@@ -1,4 +1,6 @@
 //! Failures and their exit codes (API_AND_CLI.md §1.3).
+use std::io::Write;
+
 use sparkplug_core::error::{ArchError, BackendError, EngineError, StateError};
 use sparkplug_format::FormatError;
 use sparkplug_ssd_cache::SsdCacheError;
@@ -28,6 +30,23 @@ impl Fail {
     pub fn usage(message: impl Into<String>) -> Fail {
         Fail::new(USAGE, message)
     }
+    /// The last line on stderr.
+    pub fn say(&self) {
+        say(format_args!("sparkplug: {}", self.message));
+    }
+}
+
+/// A line on stderr. If it cannot be written it is lost: `eprintln!` would panic, and the exit code of a server
+/// whose log is on a full disk would be that of the panic.
+pub fn say(line: impl std::fmt::Display) {
+    let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
+}
+
+/// Ends the process now. Nothing is waited for: not a thread that hangs in the driver, and not what the driver
+/// does when a process exits.
+pub fn leave(code: u8) -> ! {
+    // SAFETY: `_exit` takes nothing but the code, and does not return.
+    unsafe { libc::_exit(code.into()) }
 }
 
 pub type Result<T> = std::result::Result<T, Fail>;

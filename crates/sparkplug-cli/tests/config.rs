@@ -102,6 +102,23 @@ fn the_shipped_example_configures_serve() {
     assert!(models.contains("\"id\":\"nemochonk-nano\"") && models.contains("\"id\":\"spark\""), "{models}");
 }
 
+/// What the example leaves commented out, a `#key = value` a line, is as good as the rest once the `#` is gone.
+#[test]
+fn what_the_shipped_example_leaves_out_works_as_well() {
+    let dir = tempfile::tempdir().unwrap();
+    let example = include_str!("../../../deploy/systemd/sparkplug.toml.example").replace("/var/cache/sparkplug", s(dir.path()));
+    let left_out = |line: &&str| line.strip_prefix('#').is_some_and(|l| l.starts_with(|c: char| c.is_ascii_lowercase()) && l.contains(" = "));
+    let keys: Vec<&str> = example.lines().filter(left_out).map(|l| l[1..].split(" = ").next().unwrap()).collect();
+    assert_eq!(keys, ["ssd_cache", "ssd_cache_budget"]);
+    let all: Vec<&str> = example.lines().map(|l| if left_out(&l) { &l[1..] } else { l }).collect();
+    let file = dir.path().join("sparkplug.toml");
+    std::fs::write(&file, all.join("\n")).unwrap();
+    let server = Server::start(&["--config", s(&file)]);
+    let sets = server.log.iter().find(|l| l.contains("[serve] sets")).unwrap_or_else(|| panic!("{:?}", server.log));
+    assert!(keys.iter().all(|key| sets.contains(key)), "{sets}");
+    assert!(server.log.iter().any(|l| l.contains("SSD prefix cache")), "{:?}", server.log);
+}
+
 /// The report of `bench --suite cold-start` lists the flags its servers ran with. They get no others:
 /// `[serve]` of the file is not read behind its back.
 #[test]

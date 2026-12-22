@@ -10,6 +10,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use serde_json::{json, Value};
 use sparkplug_core::weights::TensorRole;
 use sparkplug_format::convert::qwen4::Form;
 use sparkplug_format::fixture::{self, TinyPaths};
@@ -150,6 +151,21 @@ pub fn faulty_artifact(dir: &Path) -> PathBuf {
     path
 }
 
+/// Turns the sign of the final norm in `artifact`: from its next step on, a server that has the file mapped takes
+/// the least likely token for the likeliest. Done twice, everything is as it was.
+pub fn turn(artifact: &Path) {
+    use std::os::unix::fs::FileExt;
+    let (index, _) = sparkplug_format::Artifact::open(artifact).unwrap();
+    let norm = index.tensors.iter().find(|t| t.role() == Some(TensorRole::FinalNorm)).expect("a final norm");
+    let width = (norm.bytes / u64::from(norm.shape[0])) as usize;
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(artifact).unwrap();
+    let mut values = vec![0; norm.bytes as usize];
+    file.read_exact_at(&mut values, norm.offset).unwrap();
+    // Little-endian: the sign is the top bit of the last byte.
+    values.iter_mut().skip(width - 1).step_by(width).for_each(|b| *b ^= 0x80);
+    file.write_all_at(&values, norm.offset).unwrap();
+}
+
 /// A tiny checkpoint and the artifact the CLI converted from it with the default recipe.
 pub struct Converted {
     pub dir: tempfile::TempDir,
@@ -247,6 +263,23 @@ pub fn long_answer(tokens: u32, stream: bool) -> String {
         "{{\"model\":\"nemochonk-nano\",\"stream\":{stream},\"max_tokens\":{tokens},\"temperature\":0,\"logit_bias\":{{\"{letter}\":100}},\
          \"messages\":[{{\"role\":\"user\",\"content\":\"hello\"}}]}}"
     )
+}
+
+/// The answer to one chat request, how many tokens its prompt has, and how many of them came from the
+/// prefix cache.
+pub fn chat(srv: &Server, text: &str) -> (Value, u64, u64) {
+    chat_with(srv, json!({"max_tokens": 24, "messages": [{"role": "user", "content": text}]}))
+}
+
+/// [`chat`] with a request of the test's own.
+pub fn chat_with(srv: &Server, mut request: Value) -> (Value, u64, u64) {
+    (request["model"], request["temperature"]) = (json!("nemochonk-nano"), json!(0));
+    let body = request.to_string();
+    let (_, answer) = http_post(&srv.addr, "/v1/chat/completions", &body);
+    let answer: Value = serde_json::from_str(&answer).unwrap_or_else(|e| panic!("{e}: {answer}"));
+    let tokens = |v: &Value| v.as_u64().unwrap_or_else(|| panic!("{answer}"));
+    let usage = &answer["usage"];
+    (answer["choices"][0]["message"].clone(), tokens(&usage["prompt_tokens"]), tokens(&usage["prompt_tokens_details"]["cached_tokens"]))
 }
 
 /// The value of one series of a Prometheus exposition, named with its labels.

@@ -1,7 +1,7 @@
 //! `sparkplug serve` as a process at `--max-concurrency 8` (ROADMAP M3 items 8 and 9): the
-//! start-up timeline it logs and exports, the drain on the first signal, the exit on the second,
-//! clients that go away or never finish what they began, and what the prefix cache keeps beyond the
-//! slots: `--ram-tier` when a slot is reused, `--ssd-cache` over a restart.
+//! start-up timeline it logs and exports, the drain on the first signal, the exit on the second, an
+//! engine that fails or hangs, clients that go away or never finish what they began, and what the
+//! prefix cache keeps beyond the slots: `--ram-tier` when a slot is reused, `--ssd-cache` over a restart.
 mod common;
 
 use std::io::{Read, Write};
@@ -10,7 +10,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::{
-    code, dense_fixture, exchange, faulty_artifact, fixture, http_post, long_answer, metric, request, run, s, says_close, status, stderr, stdout, Server,
+    chat, chat_with, code, dense_fixture, exchange, faulty_artifact, fixture, http_post, long_answer, metric, request, run, s, says_close, status, stderr,
+    stdout, Server,
 };
 use serde_json::{json, Value};
 
@@ -62,6 +63,14 @@ fn serve_logs_its_start_stage_by_stage_and_exports_it() {
     // The whole payload is read from the page cache by the CPU oracle.
     let weights = metric(&metrics, "sparkplug_weights_bytes{residency=\"host\"}").expect("the weights series");
     assert!(weights > 0.0 && weights <= std::fs::metadata(&fixture().artifact).unwrap().len() as f64);
+    // What the server's memory is to be held against, later on.
+    let planned = |part: &str| metric(&metrics, &format!("sparkplug_memory_plan_bytes{{part=\"{part}\"}}")).unwrap_or_else(|| panic!("no {part}"));
+    assert_eq!(planned("weights"), weights);
+    assert!(planned("slots") > 0.0 && planned("checkpoints") >= (64 << 20) as f64 && planned("scratch") > 0.0 && planned("ram_tier") == 0.0, "{metrics}");
+    for own in ["committed", "anonymous", "file"] {
+        let series = format!("sparkplug_process_memory_bytes{{kind=\"{own}\"}}");
+        assert!(metric(&metrics, &series).is_some_and(|bytes| bytes > 0.0), "no {series} in\n{metrics}");
+    }
     // The 2 MiB-page gauge is read off the start-up path and arrives a moment later.
     let deadline = Instant::now() + Duration::from_secs(10);
     while metric(&srv.get("/metrics").1, "sparkplug_weights_pmd_mapped_bytes").is_none() {
@@ -254,6 +263,120 @@ fn a_fault_in_the_warm_up_step_is_exit_code_9_before_the_socket_opens() {
     assert!(log.contains("sparkplug: warm-up step: ") && log.contains("non-finite logits"), "{log}");
 }
 
+/// Holds a thread where it is, as a driver that does not answer holds whoever has called it. Only the thread
+/// that made this can let it go.
+struct Held(libc::pid_t);
+
+impl Held {
+    /// The engine's thread of `srv`; `None` where one process may not do that to another.
+    fn engine(srv: &Server) -> Option<Held> {
+        let name = |task: &std::fs::DirEntry| std::fs::read_to_string(task.path().join("comm")).unwrap_or_default();
+        // The kernel keeps 15 characters of a thread's name.
+        let mut tasks = std::fs::read_dir(format!("/proc/{}/task", srv.child.id())).unwrap().map(|t| t.unwrap());
+        let task = tasks.find(|t| name(t).trim() == "sparkplug-engin").expect("no thread of the engine");
+        let thread: libc::pid_t = task.file_name().to_str().unwrap().parse().unwrap();
+        let none = std::ptr::null_mut::<libc::c_void>();
+        // SAFETY: neither request reads or writes memory of this process; the thread is one of our own child's.
+        let held = unsafe { libc::ptrace(libc::PTRACE_SEIZE, thread, none, none) == 0 && libc::ptrace(libc::PTRACE_INTERRUPT, thread, none, none) == 0 };
+        if !held {
+            eprintln!("skipped: ptrace: {}", std::io::Error::last_os_error());
+            return None;
+        }
+        let held = Held(thread);
+        assert!(held.changes(Duration::from_secs(10)), "it does not stop");
+        Some(held)
+    }
+
+    /// Waits until the thread has stopped, or has ended: before somebody has asked for that, its process is
+    /// not over for its parent.
+    fn changes(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut status = 0;
+        // SAFETY: `status` outlives the call.
+        while unsafe { libc::waitpid(self.0, &mut status, libc::__WALL | libc::WNOHANG) } == 0 {
+            if Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+}
+
+/// The engine is in a call that does not come back. It cannot say so; the server notices that nothing comes of its
+/// requests, answers them, and ends for a supervisor to start another one.
+#[test]
+fn an_engine_that_hangs_ends_the_server_with_exit_code_9() {
+    let mut srv = Server::start(&["--stall-timeout", "2"]);
+    let Some(engine) = Held::engine(&srv) else { return };
+    // Nobody wants anything from it: that is no reason to end.
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(srv.child.try_wait().unwrap().is_none(), "{}", srv.log.join("\n"));
+    let t = Instant::now();
+    let (status, body) = http_post(&srv.addr, "/v1/chat/completions", &ask(1));
+    assert!(t.elapsed() >= Duration::from_secs(2), "{:?}", t.elapsed());
+    assert!(status == 500 && body.contains("\"device_fault\""), "{status}: {body}");
+    assert!(engine.changes(Duration::from_secs(20)), "the process does not end:\n{}", srv.log.join("\n"));
+    assert_eq!(srv.wait(Duration::from_secs(10)), Some(9), "{}", srv.log.join("\n"));
+    assert!(t.elapsed() < Duration::from_secs(15), "{:?}", t.elapsed());
+    let log = srv.log.join("\n");
+    assert!(log.contains("sparkplug: the engine stands still: nothing has come of ") && !log.contains("\nstopped"), "{log}");
+}
+
+/// The same in a drain, where nobody has asked for anything: it ends a moment after its grace, and not when the
+/// supervisor loses its patience and kills it.
+#[test]
+fn an_engine_that_hangs_does_not_hold_up_the_drain() {
+    let mut srv = Server::start(&["--stall-timeout", "1", "--shutdown-grace", "1"]);
+    let Some(engine) = Held::engine(&srv) else { return };
+    let t = Instant::now();
+    srv.signal(SIGTERM);
+    assert!(engine.changes(Duration::from_secs(20)), "the process does not end:\n{}", srv.log.join("\n"));
+    assert_eq!(srv.wait(Duration::from_secs(10)), Some(9), "{}", srv.log.join("\n"));
+    assert!(t.elapsed() > Duration::from_secs(2) && t.elapsed() < Duration::from_secs(12), "{:?}", t.elapsed());
+    assert!(srv.log.iter().any(|l| l.contains("sparkplug: the engine hangs: it has not stopped at the end of the drain")), "{}", srv.log.join("\n"));
+}
+
+/// The disk of the flight record is full. No request suffers for that: what is lost is counted, and the exit code
+/// says that the file is not what was asked for.
+#[test]
+fn a_flight_record_that_cannot_be_written_costs_no_request() {
+    let mut srv = Server::start(&["--trace-out", "/dev/full"]);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    // The recorder notices at its first write, which is a moment after the start.
+    while metric(&srv.get("/metrics").1, "sparkplug_telemetry_records_dropped_total") == Some(0.0) {
+        let (status, body) = http_post(&srv.addr, "/v1/chat/completions", &ask(1));
+        assert_eq!(status, 200, "{body}");
+        assert!(Instant::now() < deadline, "no record is lost on a full disk");
+    }
+    assert_eq!(srv.get("/healthz").0, 200);
+    srv.signal(SIGTERM);
+    assert_eq!(srv.wait(Duration::from_secs(20)), Some(6), "{}", srv.log.join("\n"));
+    let log = srv.log.join("\n");
+    assert!(log.contains("sparkplug: --trace-out: No space left on device"), "{log}");
+}
+
+/// `--queue-timeout`: whoever waits for longer is told, and may ask another server.
+#[test]
+fn a_request_waits_no_longer_than_the_queue_timeout() {
+    let mut command = common::bin();
+    command.args(["serve", s(&fixture().artifact), "--port", "0", "--checkpoint-budget", "64MiB", "--max-context", "4096"]);
+    command.args(["--max-concurrency", "1", "--queue-timeout", "1"]);
+    let srv = Server::try_start(command).unwrap_or_else(|e| panic!("{e:?}"));
+    let addr = srv.addr.clone();
+    let first = std::thread::spawn(move || exchange(&addr, &request("POST", "/v1/chat/completions", &long_answer(3_900, true))));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while metric(&srv.get("/metrics").1, "sparkplug_active_requests") != Some(1.0) {
+        assert!(Instant::now() < deadline, "the first request never ran");
+    }
+    let t = Instant::now();
+    let (status, body) = http_post(&srv.addr, "/v1/chat/completions", &long_answer(3, false));
+    let waited = t.elapsed();
+    assert!(status == 503 && body.contains("\"queue_timeout\"") && waited >= Duration::from_secs(1), "{status} after {waited:?}: {body}");
+    drop(srv);
+    let _ = first.join().unwrap();
+}
+
 #[test]
 fn clients_that_go_away_leave_the_server_whole() {
     let mut srv = Server::start(&C8);
@@ -367,27 +490,6 @@ fn verify_payload_catches_a_damaged_payload_that_a_normal_start_does_not_read() 
     assert!(ok.log.iter().any(|l| l.contains("startup verify-payload") && l.contains("outside the budget")), "{}", ok.log.join("\n"));
 }
 
-/// The answer to one chat request, how many tokens its prompt has, and how many of them came from the
-/// prefix cache.
-fn chat(srv: &Server, text: &str) -> (Value, u64, u64) {
-    chat_with(srv, json!({"max_tokens": 24, "messages": [{"role": "user", "content": text}]}))
-}
-
-fn chat_with(srv: &Server, mut request: Value) -> (Value, u64, u64) {
-    (request["model"], request["temperature"]) = (json!("nemochonk-nano"), json!(0));
-    let body = request.to_string();
-    let mut c = TcpStream::connect(&srv.addr).unwrap();
-    c.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
-    let head = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: application/json";
-    write!(c, "{head}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-    let mut answer = String::new();
-    c.read_to_string(&mut answer).unwrap();
-    let answer: Value = serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1).unwrap_or_else(|e| panic!("{e}: {answer}"));
-    let tokens = |v: &Value| v.as_u64().unwrap_or_else(|| panic!("{answer}"));
-    let usage = &answer["usage"];
-    (answer["choices"][0]["message"].clone(), tokens(&usage["prompt_tokens"]), tokens(&usage["prompt_tokens_details"]["cached_tokens"]))
-}
-
 /// `--ram-tier` (ADR-006): there is one slot, another conversation takes it, and the first goes on
 /// where it was.
 #[test]
@@ -491,6 +593,64 @@ fn a_conversation_resumes_after_a_restart() {
         assert_eq!(srv.wait(Duration::from_secs(60)), Some(0), "{}", srv.log.join("\n"));
     }
     assert!(answers.iter().all(|a| *a == answers[0]), "{answers:#?}");
+}
+
+/// `--ssd-cache-write-rate` is for a server that others share the drive with. One that is shutting down has nothing
+/// left to be considerate for: at 4 KiB a second this conversation would take minutes.
+#[test]
+fn a_drain_saves_as_fast_as_it_can() {
+    let dir = tempfile::tempdir().unwrap();
+    let flags = ["--ssd-cache", s(dir.path()), "--ssd-cache-write-rate", "4KiB"];
+    let text = "A tiny model reads the text and writes it back. ".repeat(16);
+    let mut srv = Server::start(&flags);
+    assert_eq!(metric(&srv.get("/metrics").1, "sparkplug_ssd_prefix_cache_write_rate_limit_bytes"), Some(4096.0));
+    // The first save of a server is free, and what comes after it waits.
+    for start in ["", "Another one. ", "And one more. "] {
+        chat(&srv, &format!("{start}{text}"));
+    }
+    let t = Instant::now();
+    srv.signal(SIGTERM);
+    assert_eq!(srv.wait(Duration::from_secs(60)), Some(0), "{}", srv.log.join("\n"));
+    assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+    let srv = Server::start(&flags);
+    for start in ["", "Another one. ", "And one more. "] {
+        let (_, prompt, cached) = chat(&srv, &format!("{start}{text}"));
+        assert_eq!(cached, prompt - 1, "{start:?}");
+    }
+}
+
+/// The log goes to a file on a disk that is full. That costs its lines, and nothing else: no request, and not the
+/// exit code.
+#[test]
+fn a_log_that_cannot_be_written_is_no_reason_to_stop() {
+    let full = || std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port().to_string();
+    let command = |artifact: &Path| {
+        let mut c = common::bin();
+        c.args(["serve", s(artifact), "--port", &port, "--max-context", "1024", "--checkpoint-budget", "64MiB", "--shutdown-grace", "20"]);
+        c.env("SPARKPLUG_LOG_LEVEL", "info").stdin(std::process::Stdio::null()).stderr(full());
+        c
+    };
+    let mut server = command(&fixture().artifact).spawn().unwrap();
+    let addr = format!("127.0.0.1:{port}");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while TcpStream::connect(&addr).is_err() {
+        assert!(server.try_wait().unwrap().is_none() && Instant::now() < deadline, "it does not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (address, answer) = (addr.clone(), request("POST", "/v1/chat/completions", &long_answer(900, true)));
+    let open = std::thread::spawn(move || exchange(&address, &answer).unwrap());
+    while !common::http_get(&addr, "/healthz").1.contains("\"active\":1") {
+        assert!(Instant::now() < deadline, "the request never ran");
+    }
+    // SAFETY: `kill` takes a pid and a signal number; the pid is our own child's, not yet waited for.
+    unsafe { libc::kill(server.id() as libc::pid_t, SIGTERM) };
+    let raw = open.join().unwrap();
+    assert!(raw.contains("\"finish_reason\":\"length\"") && raw.contains("[DONE]"), "the drain cut it off: {raw}");
+    assert_eq!(server.wait().unwrap().code(), Some(0));
+    // A failure keeps its exit code, which tells the supervisor what to do.
+    let missing = command(Path::new("/no/such.splug")).status().unwrap();
+    assert_eq!(missing.code(), Some(6));
 }
 
 /// The operator asked for the SSD prefix cache: a server that cannot use the directory does not

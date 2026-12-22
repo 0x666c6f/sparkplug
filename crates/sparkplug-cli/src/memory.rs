@@ -1,0 +1,192 @@
+//! The memory a start takes, and whether the machine has it.
+//!
+//! A server that starts on a machine whose memory something else has filled may come up and answer nonsense
+//! (docs/M2_NOTES.md §11, item 5). So `serve` holds its plan against what is available before it takes any of
+//! it, and `doctor` says the same without starting.
+use sparkplug_core::backend::{SpkSlotView, SpkStepCtl};
+use sparkplug_core::engine::EngineConfig;
+use sparkplug_core::profile::ResolvedProfile;
+use sparkplug_core::speculation::{program_rows, Operands};
+use sparkplug_core::state::MAX_PASS_CHECKPOINTS;
+use sparkplug_core::telemetry::{MemInfo, Telemetry};
+use sparkplug_core::{Limits, ModelArch};
+use sparkplug_format::reader::MmapStore;
+
+use crate::cli::EngineArgs;
+use crate::fail::{Fail, Result, OUT_OF_MEMORY};
+use crate::model::PoolArgs;
+
+/// `29.61 GiB`, `3.2 MiB`.
+pub fn size(bytes: u64) -> String {
+    match bytes as f64 / (1u64 << 20) as f64 {
+        mib if mib >= 1024.0 => format!("{:.2} GiB", mib / 1024.0),
+        mib => format!("{mib:.1} MiB"),
+    }
+}
+
+/// The memory `serve` takes before its first request, by the formulas of `HostStatePool::new` and of
+/// the engine's start. Left out: the draft head's screen (some 40 MiB) and what CUDA keeps for itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Plan {
+    /// A copy in device memory, or the pages of the file.
+    pub weights: u64,
+    /// KV rows, indexer keys and recurrent rings of the slots.
+    pub slots: u64,
+    pub checkpoints: u64,
+    /// The budget of `--ram-tier`. It is taken whole at start-up, less what makes no whole frame.
+    pub ram_tier: u64,
+    pub scratch: u64,
+    /// The machine gives the memory when it is written to, and not at the start: so it is on the reference
+    /// backend, whose weights are pages of the file besides.
+    pub comes_with_use: bool,
+}
+
+/// The entries and the rows of a step program at most, on a backend that takes `entries` and `rows`.
+pub fn step_size(arch: &dyn ModelArch, profile: ResolvedProfile, entries: u32, rows: u32) -> (u32, u32) {
+    let rows = program_rows(profile, rows, Operands::One);
+    (entries.min(arch.max_step_entries()).min(rows), rows)
+}
+
+impl Plan {
+    /// Of the weights in `store`, run by `arch` in step programs of [`step_size`] `step`, in slots of
+    /// `max_context` tokens, on a device.
+    pub fn new(store: &MmapStore, arch: &dyn ModelArch, step: (u32, u32), e: &EngineArgs, p: &PoolArgs, max_context: u32) -> Plan {
+        let (geometry, spec) = (arch.state_geometry(), arch.spec());
+        let (slots, record) = (p.slots.max(1), geometry.recurrent_bytes.max(1));
+        let kv = geometry.kv_layers as u64 * max_context as u64 * (geometry.kv_row_bytes + geometry.index_key_bytes) as u64;
+        // The records of the budget, those a prefill pass writes, and the empty one.
+        let records = (p.checkpoint_budget / record).max(4) + MAX_PASS_CHECKPOINTS as u64 + 1;
+        let (entries, max_program_rows) = step;
+        let entries = e.step_batch.min(entries).clamp(1, p.max_concurrency.min(slots).max(1));
+        // The largest window: the MTP drafter's or the host's.
+        let mut cfg = EngineConfig::default();
+        e.drafts.configure(&mut cfg, p.k_policy);
+        let k = spec.max_k.max(cfg.host_drafts.max_k.min(spec.max_window_k));
+        let limits = Limits { max_prefill_rows: p.max_prefill_rows, max_step_rows: 1 + k as u32, max_step_entries: entries, max_program_rows, max_context };
+        let control = entries as u64 * (SpkStepCtl::BYTES + SpkSlotView::BYTES) as u64 + (p.max_prefill_rows as u64 + 1) * 4 + 16;
+        Plan {
+            weights: store.artifact().payload_span(),
+            slots: slots as u64 * (kv + geometry.ring_entries.max(1) as u64 * record),
+            checkpoints: if geometry.recurrent_bytes > 0 { records * record } else { 0 },
+            ram_tier: e.ram_tier,
+            scratch: arch.scratch_plan(&limits).total() + control,
+            comes_with_use: false,
+        }
+    }
+
+    /// Its parts, by the name `/metrics` has for them.
+    fn parts(&self) -> [(&'static str, u64); 5] {
+        [("weights", self.weights), ("slots", self.slots), ("checkpoints", self.checkpoints), ("ram_tier", self.ram_tier), ("scratch", self.scratch)]
+    }
+
+    pub fn total(&self) -> u64 {
+        self.parts().iter().fold(0, |sum, (_, bytes)| sum.saturating_add(*bytes))
+    }
+
+    /// `sparkplug_memory_plan_bytes`: what the memory of a server that has run for a while is held against.
+    pub fn publish(&self, telemetry: &Telemetry) {
+        const HELP: &str = "Memory that a start takes for all requests to come, by what it is for.";
+        for (part, bytes) in self.parts() {
+            telemetry.set_gauge("memory_plan_bytes", HELP, &format!("{{part=\"{part}\"}}"), bytes as f64);
+        }
+    }
+
+    /// Whether the server may start on a machine with `total` bytes of memory, of which `available` are free: `reserve`
+    /// bytes have to be left when it has taken what it needs. What comes with use only has to fit into the machine; who
+    /// has the rest of it now may be gone when it is wanted, and until then requests are refused.
+    pub fn fits(&self, total: u64, available: u64, reserve: u64) -> Result<()> {
+        let late = Plan { weights: 0, ..*self };
+        let (needed, room) = match self.comes_with_use {
+            true if late.total().saturating_add(reserve) > total => (Some(late), format!("the machine has {}", size(total))),
+            true if reserve > available => (None, format!("{} are available", size(available))),
+            false if self.total().saturating_add(reserve) > available => (Some(*self), format!("{} are available", size(available))),
+            _ => return Ok(()),
+        };
+        let needed = needed.map_or(String::new(), |plan| {
+            let parts: Vec<String> = plan.parts().iter().filter(|(_, bytes)| *bytes > 0).map(|(part, bytes)| format!("{part} {}", size(*bytes))).collect();
+            format!("{} are needed ({}) and ", size(plan.total()), parts.join(", ").replace('_', " "))
+        });
+        Err(Fail::new(
+            OUT_OF_MEMORY,
+            format!(
+                "not enough memory: {needed}{} have to stay free (--memory-reserve), and {room}; `sparkplug doctor` with the same flags names \
+                 values that fit",
+                size(reserve)
+            ),
+        ))
+    }
+}
+
+/// What `serve` leaves of a machine's memory if `--memory-reserve` does not say.
+const RESERVE: u64 = 2 << 30;
+
+/// The share of a small machine that is as good as [`RESERVE`] of a large one: one part in so many.
+const RESERVE_SHARE: u64 = 32;
+
+/// The bytes that have to stay free on a machine with `total` bytes of memory.
+pub fn reserve(asked: Option<u64>, total: u64) -> u64 {
+    asked.unwrap_or(RESERVE.min(total / RESERVE_SHARE))
+}
+
+/// [`Plan::fits`] on this machine, now. Where the kernel does not say what is available, it does.
+pub fn check(plan: &Plan, reserve: u64) -> Result<()> {
+    MemInfo::read().map_or(Ok(()), |info| plan.fits(info.total, info.available, reserve))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn a_start_leaves_the_reserve() {
+        let plan = Plan { weights: 30 * GIB, slots: 6 * GIB, checkpoints: 4 * GIB, ram_tier: 0, scratch: GIB, comes_with_use: false };
+        assert_eq!(plan.total(), 41 * GIB);
+        let spark = 121 * GIB;
+        assert!(plan.fits(spark, 43 * GIB, 2 * GIB).is_ok());
+        let f = plan.fits(spark, 43 * GIB - 1, 2 * GIB).unwrap_err();
+        assert_eq!(f.code, OUT_OF_MEMORY);
+        assert_eq!(
+            f.message,
+            "not enough memory: 41.00 GiB are needed (weights 30.00 GiB, slots 6.00 GiB, checkpoints 4.00 GiB, scratch 1.00 GiB) and 2.00 GiB have to \
+             stay free (--memory-reserve), and 43.00 GiB are available; `sparkplug doctor` with the same flags names values that fit"
+        );
+        assert!(plan.fits(spark, 41 * GIB, 0).is_ok(), "0 asks for nothing beyond the plan");
+        assert!(plan.fits(u64::MAX, u64::MAX, u64::MAX).is_err(), "and too much is not taken for little");
+    }
+
+    /// The start takes none of it. But what no machine of this size can ever give is not waited for: the pool would
+    /// try to make it.
+    #[test]
+    fn what_comes_with_use_has_to_fit_into_the_machine() {
+        let late = Plan { weights: 30 * GIB, slots: 6 * GIB, checkpoints: 4 * GIB, ram_tier: 0, scratch: GIB, comes_with_use: true };
+        assert!(late.fits(13 * GIB, 3 * GIB, 2 * GIB).is_ok(), "the weights are pages of the file");
+        let f = late.fits(121 * GIB, GIB, 2 * GIB).unwrap_err();
+        assert!(f.code == OUT_OF_MEMORY && f.message.starts_with("not enough memory: 2.00 GiB have to stay free"), "{}", f.message);
+        let f = late.fits(13 * GIB - 1, 13 * GIB - 1, 2 * GIB).unwrap_err();
+        let why = "not enough memory: 11.00 GiB are needed (slots 6.00 GiB, checkpoints 4.00 GiB, scratch 1.00 GiB) and 2.00 GiB have to stay free \
+                   (--memory-reserve), and the machine has 13.00 GiB; ";
+        assert!(f.code == OUT_OF_MEMORY && f.message.starts_with(why), "{}", f.message);
+        assert!(Plan { checkpoints: u64::MAX, ..late }.fits(u64::MAX, u64::MAX, 1).is_err(), "and too much is not taken for little");
+    }
+
+    #[test]
+    fn a_small_machine_keeps_less_free() {
+        assert_eq!(reserve(None, 121 * GIB), 2 * GIB);
+        assert_eq!(reserve(None, 16 * GIB), GIB / 2);
+        assert_eq!(reserve(Some(7), 121 * GIB), 7);
+        assert_eq!(reserve(Some(0), 121 * GIB), 0);
+    }
+
+    #[test]
+    fn every_part_is_on_the_page() {
+        let t = Telemetry::default();
+        Plan { weights: 5, slots: 4, checkpoints: 3, ram_tier: 2, scratch: 1, comes_with_use: true }.publish(&t);
+        let mut page = String::new();
+        t.render_prometheus(&mut page);
+        for line in ["{part=\"weights\"} 5\n", "{part=\"slots\"} 4\n", "{part=\"checkpoints\"} 3\n", "{part=\"ram_tier\"} 2\n", "{part=\"scratch\"} 1\n"] {
+            assert!(page.contains(&format!("sparkplug_memory_plan_bytes{line}")), "{line} in {page}");
+        }
+    }
+}

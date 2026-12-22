@@ -8,10 +8,12 @@ mod convert;
 mod doctor;
 mod fail;
 mod interactive;
+mod memory;
 mod model;
 #[cfg(feature = "cuda")]
 mod residency;
 mod run;
+mod selfcheck;
 mod serve;
 mod startup;
 mod wire;
@@ -40,7 +42,8 @@ fn init_logging(level: LogLevel, format: LogFormat, ansi: bool) {
         LogLevel::Trace => "trace",
     };
     let filter = tracing_subscriber::EnvFilter::new(level);
-    let b = tracing_subscriber::fmt().with_env_filter(filter).with_ansi(ansi).with_writer(std::io::stderr);
+    // Not its own errors: it says those with `eprintln!`, which panics where a line could not be written.
+    let b = tracing_subscriber::fmt().with_env_filter(filter).with_ansi(ansi).with_writer(std::io::stderr).log_internal_errors(false);
     let _ = match format {
         LogFormat::Text => b.try_init(),
         LogFormat::Json => b.json().try_init(),
@@ -58,7 +61,7 @@ fn dispatch(cli: Cli, colour: bool) -> fail::Result<u8> {
 }
 
 fn exit_with(f: Fail) -> ExitCode {
-    eprintln!("sparkplug: {}", f.message);
+    f.say();
     ExitCode::from(f.code)
 }
 
