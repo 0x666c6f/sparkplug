@@ -456,7 +456,8 @@ screen, K = 2 still emits K = 0's tokens, and the drafts are the full draft head
 | 2 | mode 1 with an evict-first cache policy (`createpolicy`) |
 | 3 | a plain load |
 
-K03's decode kernels and K06's `k_expert_line` default to mode 2. The two Q2 screens keep mode 0, and
+K03's decode kernels and K06's `k_expert_line` default to mode 2. The two Q2 screens keep mode 0 (K13's took
+mode 2 later, §14), and
 prefill and K08's `k_expert` are unchanged. A family's mode is a build define (`SPK_L2HINT_{K03,K06,K13,L1}`)
 for A/B builds. G-D1 protocol:
 
@@ -885,3 +886,22 @@ the lanes add up to more than the step:
 Such a step reads 6.25 GB of weights and moves 0.70 GB of state and keys, 29.9 ms at 233 GB/s `[ESTIMATE]`. So
 about 8 ms are lost, and in no one place: about 1.2 in the in-projections, 0.8 in W2 of the experts, 0.7 in the
 head's screen, and the rest in the many small kernels.
+
+## 14. The memory kept busier
+
+What is left of a c1 step is mostly the memory's: on a calm host (nsys, load 5–18) it takes 18.2 ms, and the
+3.8 GB it moves take 16.3 ms at 233 GB/s `[ESTIMATE]`. The changes here therefore look for the places where the
+memory waits. They were measured on a calm host, with the other lanes' builds held back, because a busy one
+hides differences of this size.
+
+**The head screen reads its parameters by the line** (K13; [CUDA_KERNELS.md](CUDA_KERNELS.md)). A call with its
+rescore, alone, in turn with 6d795e7, medians of three (load 6–7):
+
+| Rows | 6d795e7 | by the line |
+|---:|---:|---:|
+| 1 | 1,127 µs | 1,064 µs |
+| 3 | 1,194 µs | 1,098 µs |
+| 8 (the screen alone) | 1,408 µs | 1,281 µs |
+
+At c1 (the G-D1 protocol, four runs each in turn, load 2–6) the median went from 117.4 to 118.1 tok/s including
+TTFT, and ITL p50 from 18.02 to 17.94 ms.
