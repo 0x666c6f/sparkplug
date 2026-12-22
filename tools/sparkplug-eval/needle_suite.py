@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Needle in a haystack at 32K, 64K and 128K tokens, at five depths.
+"""Needle in a haystack of 64K tokens, at five depths.
 
 Each case hides one sentence, "The archival identifier for project Willow is <code>.", among delivery
 rows and asks for the identifier. It passes when the reply, stripped of surrounding whitespace, is the
 code and nothing else, as the W25 v3 study judged it. The report gives the recall, the time to the first
 token, the prefill rate behind it and the decode rate.
 
-SPEC §10's gate G-A2 (32K, depths 10, 50 and 90 %, the study's own three prompts) stays with
-``prod-bench needle``. This suite uses the same rows and sentence at any length and depth, with two
-differences: no row occurs twice, and each prompt starts with a number of its own, so that no case finds
-the beginning of another in the prefix cache and every first token is that of a cold prompt.
+prod-bench has the other lengths: ``needle`` is SPEC §10's gate G-A2 (32K, the study's own three prompts), and
+``long`` fills windows of 131,072 and 524,288 tokens. ``--contexts`` takes any length all the same. This suite uses the
+study's rows and sentence with two differences: no row occurs twice, and each prompt starts with a number of its own, so
+that no case finds the beginning of another in the prefix cache and every first token is that of a cold prompt.
 
     needle_suite.py --out-dir results/needle --gate
-    needle_suite.py --contexts 32k --depths 10,50,90
+    needle_suite.py --contexts 48k,96k --depths 10,50,90
 """
 
 from __future__ import annotations
@@ -210,7 +210,7 @@ def percent(text: str) -> float:
 def main(argv: list[str] | None = None) -> int:
     p = kit.parser("Needle in a haystack: exact recall, TTFT and tok/s over contexts and depths.")
     p.add_argument(
-        "--contexts", type=kit.list_of(size), default="32k,64k,128k", metavar="LIST",
+        "--contexts", type=kit.list_of(size), default="64k", metavar="LIST",
         help="prompt lengths in tokens; k is 1,000 (default: %(default)s)",
     )
     p.add_argument(

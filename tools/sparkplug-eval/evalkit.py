@@ -2,8 +2,8 @@
 
 Only the standard library is used, so the harness runs wherever Python 3.10 or later does. The
 definitions are those of ``tools/prod_bench``: when a request's clock starts, which chunks carry
-text, how a percentile is interpolated, what an exit code means. A number from one tool can
-therefore stand next to a number from the other.
+text, what an exit code means. A number from one tool can therefore stand next to a number from the
+other.
 """
 
 from __future__ import annotations
@@ -15,7 +15,6 @@ import math
 import os
 import re
 import socket
-import statistics
 import subprocess
 import sys
 import time
@@ -37,6 +36,8 @@ END_TIMEOUT = 10.0
 """How long a stream may take to end once it has said [DONE]."""
 EARLY_LEAVE = 0.01
 """When a client that leaves before the first token hangs up. Sooner, the server may not have read the request."""
+MAX_REFUSALS = 120
+"""How often one request is sent again after a 429 before it counts as failed."""
 
 
 class RunFailed(Exception):
@@ -182,12 +183,28 @@ class Client:
     def post(self, path: str, body) -> Reply:
         return self.request("POST", path, body)
 
+    def post_patiently(self, path: str, body) -> tuple[Reply, int]:
+        """The same, but a 429 is waited out as long as the server asks for. Also says how many there were."""
+        refusals = 0
+        while (reply := self.post(path, body)).status == 429 and refusals < MAX_REFUSALS:
+            refusals += 1
+            time.sleep(retry_after(reply))
+        return reply, refusals
+
     def stream(self, path: str, body) -> "SseStream":
         return SseStream(self, path, body)
 
 
 def header_dict(resp) -> dict[str, str]:
     return {name.lower(): value for name, value in resp.getheaders()}
+
+
+def retry_after(reply: Reply) -> float:
+    """The seconds a 429 asks to wait, within reason."""
+    try:
+        return min(max(float(reply.headers.get("retry-after", 1)), 0.0), 30.0)
+    except ValueError:
+        return 1.0
 
 
 # --- Server-sent events -------------------------------------------------------------------------
@@ -489,11 +506,6 @@ class ChatStream:
         return (self.text_at[0] - self.sent) * 1000 if self.text_at else None
 
     @property
-    def gaps_ms(self) -> list[float]:
-        """Between consecutive text chunks. One chunk can hold several tokens."""
-        return [(b - a) * 1000 for a, b in zip(self.text_at, self.text_at[1:])]
-
-    @property
     def tpot_ms(self) -> float | None:
         """Time per output token after the first."""
         if len(self.text_at) < 2 or self.tokens < 2:
@@ -576,31 +588,6 @@ def _add_event(out: ChatStream, data: str) -> bool:
 # --- Statistics ---------------------------------------------------------------------------------
 
 
-def percentile(values, p: float) -> float:
-    """The ``p``-th percentile, interpolated linearly between the closest ranks as numpy does by default."""
-    ordered = sorted(values)
-    rank = p / 100 * (len(ordered) - 1)
-    low, high = math.floor(rank), math.ceil(rank)
-    return ordered[low] + (ordered[high] - ordered[low]) * (rank - low)
-
-
-def dist(values) -> dict | None:
-    """A distribution as the reports show it; ``sd`` is the sample standard deviation."""
-    values = [v for v in values if v is not None]
-    if not values:
-        return None
-    return {
-        "n": len(values),
-        "mean": statistics.fmean(values),
-        "sd": statistics.stdev(values) if len(values) > 1 else None,
-        "min": min(values),
-        "max": max(values),
-        "p50": percentile(values, 50),
-        "p95": percentile(values, 95),
-        "p99": percentile(values, 99),
-    }
-
-
 def mcnemar_exact(b: int, c: int) -> float:
     """The exact two-sided McNemar test on ``b`` and ``c`` discordant pairs.
 
@@ -608,6 +595,83 @@ def mcnemar_exact(b: int, c: int) -> float:
     """
     n = b + c
     return min(1.0, 2 * sum(math.comb(n, k) for k in range(min(b, c) + 1)) / 2**n)
+
+
+POWER = 0.8
+
+
+@functools.lru_cache(maxsize=None)
+def fewest_lost(gained: int, alpha: float) -> int:
+    """How many lost items it takes, beside so many gained ones, until ``mcnemar_exact`` is below ``alpha``."""
+    too_few, enough = gained, 2 * gained + 8
+    while mcnemar_exact(enough, gained) >= alpha:
+        too_few, enough = enough, 2 * enough
+    while enough - too_few > 1:
+        middle = (too_few + enough) // 2
+        if mcnemar_exact(middle, gained) < alpha:
+            enough = middle
+        else:
+            too_few = middle
+    return enough
+
+
+def chance_of(k: int, n: int, p: float) -> float:
+    """The probability of exactly ``k`` hits in ``n`` tries."""
+    if not 0 < p < 1:
+        return float(k == (n if p >= 1 else 0))
+    ways = math.lgamma(n + 1) - math.lgamma(k + 1) - math.lgamma(n - k + 1)
+    return math.exp(ways + k * math.log(p) + (n - k) * math.log1p(-p))
+
+
+def chance_of_at_least(k: int, n: int, p: float) -> float:
+    """The probability of ``k`` hits or more in ``n`` tries."""
+    if k <= 0 or p >= 1:
+        return float(k <= n)
+    if k > n or p <= 0:
+        return 0.0
+    if k < n * p:
+        # The other side of the peak has the smaller numbers, so nothing is lost to rounding.
+        return 1 - chance_of_at_least(n - k + 1, n, 1 - p)
+    total, term = 0.0, chance_of(k, n, p)
+    while term > total * 1e-17:
+        total += term
+        term *= (n - k) / (k + 1) * p / (1 - p)
+        k += 1
+    return total
+
+
+def chance_to_see(loss: float, items: int, churn: float, alpha: float) -> float:
+    """The probability that ``items`` pairs show a loss: more lost than gained, and ``mcnemar_exact`` below ``alpha``.
+
+    An item is lost with probability ``churn + loss`` and gained with probability ``churn``. So ``churn`` is what
+    changes sides for no reason, as often one way as the other, and ``loss`` is what is gone for good.
+    """
+    seen = 0.0
+    for gained in range(items):
+        chance = chance_of(gained, items, churn)
+        if chance > 1e-12:
+            lost = min(1.0, (churn + loss) / (1 - churn))  # of the items that are not gained
+            seen += chance * chance_of_at_least(fewest_lost(gained, alpha), items - gained, lost)
+    return seen
+
+
+def detectable_loss(items: int, churn: float, alpha: float) -> float | None:
+    """The smallest loss that ``items`` pairs show in 80 % of runs, as a share of the items. ``None`` if they are too
+    few to show any.
+
+    ``chance_to_see`` only grows with the loss, since one more lost item never turns "worse" into "no difference". So
+    the answer is found by halving.
+    """
+    low, high = 0.0, 1 - 2 * churn
+    if high <= 0 or chance_to_see(high, items, churn, alpha) < POWER:
+        return None
+    while high - low > 1e-5:
+        middle = (low + high) / 2
+        if chance_to_see(middle, items, churn, alpha) < POWER:
+            low = middle
+        else:
+            high = middle
+    return high
 
 
 # --- Prometheus ---------------------------------------------------------------------------------
@@ -655,9 +719,14 @@ def counted(before: Metrics | None, after: Metrics | None) -> dict:
     for accepted, drafted in (
         ("vllm:spec_decode_num_accepted_tokens_total", "vllm:spec_decode_num_draft_tokens_total"),
         ("sparkplug_mtp_accepted_total", "sparkplug_mtp_drafted_total"),
+        # The drafts of the host drafter too. A server that never drafted does not have these yet.
+        ("sparkplug_draft_tokens_accepted_total", "sparkplug_draft_tokens_total"),
     ):
-        if delta(drafted):
-            out["acceptance"] = (delta(accepted) or 0.0) / delta(drafted)
+        tokens = delta(drafted)
+        if tokens is not None:
+            out["drafted"] = int(tokens)
+        if tokens:
+            out["acceptance"] = (delta(accepted) or 0.0) / tokens
     cancelled = delta("sparkplug_requests_total", outcome="cancelled")
     if cancelled is not None:
         out["cancelled"] = int(cancelled)
