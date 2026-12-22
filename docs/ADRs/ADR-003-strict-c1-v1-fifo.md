@@ -3,12 +3,14 @@
 **Status:** accepted (2026-12-20) as "strictly one active request in version 1, with a FIFO queue";
 **revised 2026-12-21** — the strict-c1 lock-in is superseded by multi-slot continuous batching;
 **revised 2026-12-22** — batched steps run on the device, and measurements there replaced the rule
-"K = 0 above B = 2" ([MTP policy](#the-mtp-policy-measured)). The filename is kept so that every
+"K = 0 above B = 2" ([MTP policy](#the-mtp-policy-measured)); then the engine began to pick K for each
+program ([what a row is worth](#what-a-row-is-worth)), to give every stream one step a round, and to read
+a document once for all requests that arrive with it. The filename is kept so that every
 existing link resolves; the original decision is summarised under [History](#history).
 
 Version 1 generates for up to `--max-concurrency` requests at once (default **8**, configurable
 **1 … 16**), each in its own state slot, advanced together by one engine thread: **continuous
-batching**. A request arriving while others decode is admitted at the next engine tick if a slot is
+batching**. A request arriving while others decode is admitted in the next round if a slot is
 free; otherwise it waits in the bounded FIFO queue. A single active request runs a **dedicated
 zero-overhead B = 1 fast path** — the full-step CUDA graph with MTP K = 2 — so the c1 headline number
 of [SPEC.md](../SPEC.md) §10 (G-D1) is unaffected by the batching machinery.
@@ -48,12 +50,31 @@ acceptance ([SPEC.md](../SPEC.md) §4.3); a scheduler on the c1 path would eat i
 - **Admission.** At most `min(--max-concurrency, --slots)` requests are between `Admitted` and
   `Finalizing` (invariant I1, revised). Requests are admitted in arrival order (I2 unchanged); the
   bounded FIFO queue (`--queue-capacity`, default 8) holds the rest and answers HTTP 429 with
-  `Retry-After` when full. `--max-concurrency 1` is the original strict-c1 FIFO.
-- **The engine tick.** One engine thread runs, per tick, one prefill pass (≤ 8,192 rows, the Track 2
-  chunk) of the prompt that has had the fewest, then one decode step of every decoding slot. Long
-  prefills are therefore chunked, and the running streams wait for one pass at most between two of
-  their steps, whatever the number of prompts.
-- **The batch step.** The decoding slots of a tick that can share a program (same sampler site, head and
+  `Retry-After` when full. A request that a free slot is there for does not count towards it, whether or
+  not the engine has looked yet: as many can arrive at once as there are slots and places in the queue.
+  `--max-concurrency 1` is the original strict-c1 FIFO.
+- **The round.** One engine thread runs rounds: a prefill pass, if there is a prompt to read, then one
+  step of *every* decoding stream, in as many programs as that takes. So 16 streams have two programs of
+  8 a round and one step each, and no stream gets ahead of another. The slots that have waited longest
+  are in the first program, which also keeps the programs' slots together from round to round. A stream
+  whose client does not read takes no steps until it does, and holds up nobody.
+- **Prefill between the steps.** A pass has at most 8,192 rows (the Track 2 chunk) while nobody decodes,
+  and 1,024 (`interleaved_prefill_rows`) between two tokens of the streams, about 0.4 s
+  `[ESTIMATE: 2.28 s for 8,139 rows, at 70 % of the rows per second]`. The passes go by turns to the
+  request that came first and to the one with the fewest rows left: a short prompt behind a long one
+  waits for one pass, and the long one still gets every other. Several short prompts are read in one round
+  if they end there and take no longer than one long pass; each counts 192 rows on top of its own, which is
+  what a pass costs whatever its length `[ESTIMATE]`.
+- **What several prompts share is read once.** A request takes its slot, and the longest cached prefix with
+  it, when it is admitted — unless a request ahead of it is still reading a part that both prompts begin
+  with, and that part saves more than the 192 rows a pass costs. Then it waits, without a slot, until the
+  part is read and a checkpoint stands at the end of it. Its turns go to the reader meanwhile, so waiting
+  costs it nothing.
+- **Where a request resumes.** At a checkpoint of the longest cached prefix, as before; one that drafts
+  resumes *before* the position where a cached conversation parts from its prompt, not at it. The MTP
+  drafter's KV row of a position is made with the token after it, so the row at the very end of the shared
+  part belongs to the other conversation.
+- **The batch step.** The decoding slots of a round that can share a program (same sampler site, head and
   drafter, and room for a window) run as one, up to `--step-batch` (8) entries. A program of B entries
   with windows of E rows runs B · E rows. The kernel families that touch only rows (K02–K04, K06–K08)
   see a longer window; the others take `entry_rows` = E: row r is row `r % E` of the window of entry
@@ -65,11 +86,22 @@ acceptance ([SPEC.md](../SPEC.md) §4.3); a scheduler on the c1 path would eat i
   head — is captured the first time it runs and replayed from then on. B is the exact number of entries:
   no padding entries. Graph addresses (control blocks, slot records, scratch) are engine-lifetime
   constants, so changing the batch composition rewrites data, never a graph.
-- **MTP concurrency policy.** Programs of up to **three** entries make K = `--mtp-k` (2) drafts a slot,
-  larger ones **one** (`SPK_FULL_K_ENTRIES`, `--mtp-full-batch`). Whatever K is, a program has at most 24 rows
-  (`SPK_STEP_ROWS`), so B entries make at most 24 ÷ B − 1 drafts each. The policy is evaluated per batch step
-  and recorded per step and per request (`k_effective_max`), and the telemetry mode tag keeps
-  speculative and K = 0 numbers apart ([ADR-007](ADR-007-telemetry.md)).
+- **The K of a program.** The engine picks it for each program, up to `--mtp-k` (2): a draft gets a row if
+  it is right more often than the row costs ([what a row is worth](#what-a-row-is-worth)). A request that
+  names its K has that one, or 1 in a program of more than **three** entries (`SPK_FULL_K_ENTRIES`,
+  `--mtp-full-batch`), and so has every request under `KPolicy::Fixed`: the same requests then run the
+  same programs every time, which is what gates and comparisons need. Whatever K is, a program has at most
+  24 rows (`SPK_STEP_ROWS`), so B entries make at most 24 ÷ B − 1 drafts each. K is recorded per step and per
+  request (`k_effective_max`), and the telemetry mode tag keeps speculative and K = 0 numbers apart
+  ([ADR-007](ADR-007-telemetry.md)).
+- **Drafts of the host.** A window can also be written by the host: by a drafter that copies from the text
+  (`HostDrafter`), which then says whether the MTP drafter should draft behind its window, or by the
+  constraint of a request (`Constraint`), which drafts the text that is certain and cuts the drafts that
+  would break its rules. They are drafts like any other, under the same rule, and rolled back alike.
+- **Constrained requests.** A sampled token that the constraint of a request does not allow is drawn again
+  on the host, among those that are allowed and with a second variate of the seed and the position; all
+  others are served as without one, by the screen and K14. Both are functions of the text before, so what a
+  request emits still does not depend on K or on its neighbours.
 - **The B = 1 fast path** is the M2 full-step graph with MTP K = 2 exactly as specified before this
   revision: one graph launch per step, the device advances position, window and ring base itself, and
   the host writes nothing between steps (the slot record and control block are swapped only when the
@@ -115,8 +147,44 @@ slots, 33 % from five on, because the rows of a large batch no longer share much
 The first draft adds 0.69 tokens for 57 % more time at eight slots. A text whose drafts are accepted more
 often than these moves the crossover up: K = 2 is the better choice at 8 slots when the second draft
 is accepted in more than about 82 % of the cases in which the first one is, at a first-draft acceptance of
-69 % `[ESTIMATE: from the step times above]`. A rule that follows each stream's acceptance could gain a
-few percent on such texts; it is not built.
+69 % `[ESTIMATE: from the step times above]`.
+
+## What a row is worth
+
+So K follows the text and the program instead of the number of slots alone. K never decides which tokens a
+request emits, only how many a step does: the rule is about time, and it may change from one step to the
+next.
+
+- **What rows cost.** A line through the step times above and those of a lone slot (`StepCosts`): a pass over
+  the weights 11.4 ms, every row 1.74 ms, 2.1 ms once if there is more than one entry, 0.14 ms for each
+  entry, and 0.85 ms for each draft made for the next step, plus 0.11 ms for every further entry. It
+  misses none of the 14 timed steps by more than 4 %, and those of a lone slot at K = 3 to 7
+  ([M2_NOTES.md](../M2_NOTES.md) §12) by at most 6 % `[ESTIMATE]`. The costs are configuration: another
+  machine, or faster kernels, have others.
+- **How often drafts are right.** For each request and each place in the window, starting from the average
+  (0.69 for the first MTP draft, 0.62 for the next one behind a right one) and following the text; half
+  of what is known is forgotten after 34 windows. A draft counts whether a row verified it or not, because the
+  tokens that came tell. A host drafter may say how sure it is of each proposal.
+- **The rule.** Of all K that a program has rows for, take the one that emits the most tokens per ms if
+  every step makes and verifies that many. That is the best the slots can do, and what a row has to beat:
+  a draft at hand gets one if it brings more tokens per ms than that rate. The slots of a program share one
+  K, so what counts is the sum over them, and a slot with fewer drafts pads.
+- **Probes.** One program in 17 makes one draft more than pays. Nobody verifies it unless it turns out to
+  be worth a row, but the next tokens show whether it was right. So a text that has become easy to predict
+  is noticed, even by a stream at K = 0.
+
+At the default costs, the first draft pays from this acceptance on, and a second one, if it is right as
+often as the first `[ESTIMATE: the costs above]`:
+
+| Slots in the program | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| first draft | 0.12 | 0.19 | 0.26 | 0.31 | 0.36 | 0.40 | 0.43 | 0.46 |
+| second draft | 0.49 | 0.57 | 0.64 | 0.69 | 0.72 | 0.75 | 0.78 | 0.80 |
+
+At the averages that is K = 2 up to three slots and K = 1 from four on, the fixed rule. It stays K = 2 for
+a lone slot when seven drafts are allowed, and it was K = 2 that was fastest there. What the rule gains over
+the fixed one, on texts that are easier or harder to predict than the average, has not been measured on
+the device.
 
 ## Consequences
 
@@ -126,9 +194,11 @@ few percent on such texts; it is not built.
   request the engine runs the B = 1 fast path, so batching costs the c1 step nothing.
 - Every step and every request records its batch size and effective K; numbers measured at B > 1 are
   never reported as c1 numbers, and `lossless_k0` numbers are never mixed with speculative ones.
-- Fairness is per tick and in arrival order; there is no priority or pre-emption. A long prefill is
-  chunked at 8,192 rows and interleaved, so it delays the other slots by one chunk per tick, not by the
-  whole prompt.
+- Fairness is per round: every stream has one step in it, and prompts are read by turns. There is no
+  priority or pre-emption. A long prompt delays the streams by 1,024 rows a round, not by the whole of it, and
+  takes longer to read itself: about 70 % of the rows per second of 8,192-row passes `[ESTIMATE]`.
+- Where the engine picks K, two runs of the same requests may run different programs, because they arrive
+  differently; their tokens are the same. What has to run the same programs names its K.
 - The engine thread still owns all GPU objects; there are no locks around the model.
 - Memory: one KV arena and one GDP ring per slot. With the defaults (8 slots, 131,072 tokens) the arenas
   reserve 6,228,541,440 B, touched lazily, and the rings 909,115,392 B (ARCHITECTURE.md §6).
