@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use smallvec::SmallVec;
 
+use super::constraint::Constraint;
 use crate::error::EngineError;
 use crate::ids::{RequestId, TokenId};
 use crate::sampler::SamplingParams;
@@ -32,6 +33,9 @@ pub struct GenerateRequest {
     pub cache: CachePolicy,
     /// Do not stop at the architecture's EOS (fixed-budget benchmarks; `stop_token_ids` still apply).
     pub ignore_eos: bool,
+    /// What the text may be, for structured output. It ends with a stop token, where the constraint
+    /// allows one, so `ignore_eos` does not go with it.
+    pub constraint: Option<Box<dyn Constraint>>,
 }
 
 impl GenerateRequest {
@@ -45,6 +49,7 @@ impl GenerateRequest {
             logprobs: None,
             cache: CachePolicy::UseAndStore,
             ignore_eos: false,
+            constraint: None,
         }
     }
 }

@@ -62,7 +62,7 @@ impl Wait {
 
 impl Runner {
     /// Admitted: configures the control block and the sampler.
-    pub(super) fn admit(&mut self, sh: &Shared, q: Queued) -> Active {
+    pub(super) fn admit(&mut self, sh: &Shared, mut q: Queued) -> Active {
         let t_admit = Instant::now();
         // K14 samples what it supports (ARCHITECTURE.md §3.5): greedy, and on a device whose K14
         // draws, temperature > 0 — from the screen's candidates or from the full logits.
@@ -73,9 +73,11 @@ impl Runner {
         let mut sampler: Box<dyn Sampler> = if in_graph { Box::new(GraphSampler) } else { Box::new(HostSampler::default()) };
         let mut ctl = SpkStepCtl { k_drafts: 0, rows: 1, ..Default::default() };
         sampler.configure(&q.req.sampling, &mut ctl);
+        // The architecture's EOS first: a block has room for 16.
         let mut stops: Vec<TokenId> = q.req.stop_token_ids.to_vec();
-        if !q.req.ignore_eos && !stops.contains(&self.eos) {
-            stops.push(self.eos);
+        if !q.req.ignore_eos {
+            stops.retain(|&t| t != self.eos);
+            stops.insert(0, self.eos);
         }
         stops.truncate(16);
         ctl.n_stop_ids = stops.len() as u32;
@@ -90,7 +92,7 @@ impl Runner {
             sampler,
             screened: in_graph && self.screen,
             speculates: mtp_k > 0,
-            drafting: Drafting::new(mtp_k, host_k, None),
+            drafting: Drafting::new(mtp_k, host_k, q.req.constraint.take()),
             stepped: 0,
             lease: None,
             slot: 0,

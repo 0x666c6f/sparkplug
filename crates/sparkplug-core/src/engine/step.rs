@@ -34,7 +34,7 @@ use super::admit::Wait;
 use super::batch::{plan_steps, BatchPlan, StepClass, StepEntry};
 use super::draft::window_ks;
 use super::fifo::{Next, Queued};
-use super::host::{numeric_fault, HostHead};
+use super::host::{numeric_fault, HostHead, Path};
 use super::k::{Drafts, KRule};
 use super::prefill::Turns;
 use super::window::Drafting;
@@ -225,8 +225,16 @@ pub(super) struct Trace {
     pub(super) max_batch: u32,
 }
 
-/// What became of the entries of a step program: still decoding, finished, or cancelled.
-type Outcomes = SmallVec<[(RequestId, Result<Option<FinishReason>, Stop>); 8]>;
+/// What becomes of a request after its step.
+enum After {
+    Step,
+    Finish(FinishReason),
+    /// Its constraint allows no token where its text stands, and the text is not at its end.
+    DeadEnd,
+}
+
+/// What becomes of the entries of a step program.
+type Outcomes = SmallVec<[(RequestId, After); 8]>;
 
 /// The control blocks of a program's entries.
 type Ctls = SmallVec<[SpkStepCtl; 8]>;
@@ -246,6 +254,9 @@ struct Sampled {
     /// The Q2 screen served it.
     screened: bool,
     logprobs: Option<Vec<TokenLogprobs>>,
+    /// Its constraint allows nothing behind these tokens: they are the last ones, and what the program made
+    /// of the window does not count.
+    dead_end: Option<SmallVec<[TokenId; 8]>>,
 }
 
 impl Sampled {
@@ -669,15 +680,16 @@ impl Runner {
                 Err(Stop::Cancelled) => unreachable!("a client gone ends its own request"),
             };
             drop(run);
-            for (id, r) in outcomes {
-                let reason = match r {
-                    Ok(None) => continue,
-                    Ok(Some(reason)) => reason,
-                    Err(_) => FinishReason::Cancelled,
-                };
+            for (id, after) in outcomes {
+                if let After::Step = after {
+                    continue;
+                }
                 let i = active.iter().position(|a| a.q.id == id).expect("an entry of the plan is active");
                 let a = active.remove(i);
-                self.finalize(sh, a, reason);
+                match after {
+                    After::Finish(reason) => self.finalize(sh, a, reason),
+                    _ => self.refuse(sh, a),
+                }
             }
         }
         let (entries, k) = plans.iter().map(|p| (p.entries() as u32, p.k)).max().unwrap_or_default();
@@ -762,7 +774,7 @@ impl Runner {
         let shape = StepShape { entries: run.len() as u8, k: plan.k, head, part: StepPart::Whole, drafter: plan.drafter };
         let mut sampled = if plan.class.host { self.host_sampled(sh, run, &pre, shape)? } else { self.graph_sampled(sh, run, &pre, shape)? };
         self.programs += 1;
-        for ((a, e), &k) in run.iter_mut().zip(&sampled).zip(&plan.drafts) {
+        for ((a, e), &k) in run.iter_mut().zip(&sampled).zip(&plan.drafts).filter(|((_, e), _)| e.dead_end.is_none()) {
             a.drafting.observe(k as usize, e.kept(k), e.stopped(), e.emitted());
         }
         let left = match plan.drafter {
@@ -772,16 +784,28 @@ impl Runner {
         let dur = t.elapsed();
         let mut out = Outcomes::new();
         for (b, (a, e)) in run.iter_mut().zip(sampled).enumerate() {
+            if let Some(last) = e.dead_end {
+                a.emitted.extend_from_slice(&last);
+                if !last.is_empty() {
+                    // The client may be gone: the request ends either way.
+                    let _ = a.emit(sh, last, e.logprobs);
+                }
+                out.push((a.q.id, After::DeadEnd));
+                continue;
+            }
             a.ctl = e.ctl;
             a.drafting.leave(&a.ctl.window_ids, left);
             a.stepped = self.programs;
             a.tr.drafter |= plan.drafter != Drafter::Off && !a.emitted.is_empty();
             let word =
                 StepShapeWord { batch: batch as u8, graph_batch: plan.entries() as u8, k: plan.drafts[b], rows: plan.window() as u8, n_emit: 0, n_acc: 0 };
-            match self.commit_step(sh, a, &pre[b], e, word, (t, dur)) {
+            let after = match self.commit_step(sh, a, &pre[b], e, word, (t, dur)) {
                 Err(Stop::Fatal(e)) => return Err(Stop::Fatal(e)),
-                r => out.push((a.q.id, r)),
-            }
+                Err(Stop::Cancelled) => After::Finish(FinishReason::Cancelled),
+                Ok(None) => After::Step,
+                Ok(Some(reason)) => After::Finish(reason),
+            };
+            out.push((a.q.id, after));
         }
         Ok(out)
     }
@@ -798,7 +822,7 @@ impl Runner {
     fn draft_on_demand(&mut self, sh: &Shared, run: &mut [&mut Active], pre: &[SpkStepCtl], sampled: &mut [Sampled], plan: &BatchPlan) -> Result<u8, Stop> {
         let asked = |(b, (a, e)): (usize, (&mut &mut Active, &Sampled))| {
             let left = Self::tokens_left(a).saturating_sub(e.ctl.n_emit);
-            let goes_on = !e.stopped() && self.room_to_speculate(e.ctl.position);
+            let goes_on = !e.stopped() && e.dead_end.is_none() && self.room_to_speculate(e.ctl.position);
             let drafts = if goes_on { a.drafting.on_demand(plan.drafts[b] as usize, left) } else { Drafts::default() };
             Drafts { fixed: a.fixed_k, ..drafts }
         };
@@ -836,7 +860,7 @@ impl Runner {
         (t, dur): (Instant, Duration),
     ) -> Result<Option<FinishReason>, Stop> {
         let (k, kept, stopped) = (shape.k, step.kept(shape.k), step.stopped());
-        let Sampled { ctl, host, screened, logprobs } = step;
+        let Sampled { ctl, host, screened, logprobs, .. } = step;
         let n_emit = ctl.n_emit as usize;
         // Commit: the tokens fed to the kept rows — the input and the accepted drafts before the
         // commit row — are final. Rows after the commit row are rolled back by `context_len` and
@@ -917,16 +941,16 @@ impl Runner {
         self.backend.sync()?;
         let ctls = self.ctls_after(n)?;
         self.read_logits(0, n * window)?;
-        let mut tokens = Vec::with_capacity(n * window);
-        for (b, a) in run.iter_mut().enumerate() {
-            tokens.extend(self.sample_on_host(a, b * window, window, pre[b].position + 1));
-        }
+        let mut tokens = vec![0; n * window];
+        let draw = |(b, a): (usize, &mut &mut Active)| self.draw(sh, b * window, &[], a, &pre[b], &mut tokens[b * window..]);
+        let paths: SmallVec<[Path; 8]> = run.iter_mut().enumerate().map(draw).collect();
         let ctls = self.verify(sh, ctls, &tokens, shape)?;
-        let logprobs = |b: usize, a: &Active, ctl: &SpkStepCtl| {
-            let one = |r: usize, top: u8| self.head.logprobs(r, tokens[r], top);
-            a.q.req.logprobs.map(|top| (b * window..).take(ctl.n_emit as usize).map(|r| one(r, top)).collect())
+        let sampled = |(b, (ctl, path)): (usize, (SpkStepCtl, Path))| {
+            let one = |(r, &token): (usize, &TokenId), top: u8| self.head.logprobs(b * window + r, token, top);
+            let logprobs = run[b].q.req.logprobs.map(|top| path.tokens.iter().enumerate().map(|t| one(t, top)).collect());
+            Sampled { ctl, host: true, screened: false, logprobs, dead_end: path.dead_end.then_some(path.tokens) }
         };
-        Ok(ctls.into_iter().enumerate().map(|(b, ctl)| Sampled { ctl, host: true, screened: false, logprobs: logprobs(b, run[b], &ctl) }).collect())
+        Ok(ctls.into_iter().zip(paths).enumerate().map(sampled).collect())
     }
 
     /// The step program of requests K14 samples, from the screen's candidates or from the full
@@ -938,24 +962,30 @@ impl Runner {
         let mut ctls = self.ctls_after(n)?;
         // A screen that kept more candidates than its cap in a row the step emits, a draw of K14
         // that kept more tokens than its working set, or a screen whose tokens are not the full
-        // head's, does not serve this step.
-        let mut failed: SmallVec<[bool; 8]> = SmallVec::from_elem(false, n);
+        // head's, does not serve this step. Nor does K14 where the request's constraint refuses a
+        // token: then those it drew stand, as far as they are allowed. For each entry that is not
+        // served, how many of them do.
+        let mut failed: SmallVec<[Option<usize>; 8]> = SmallVec::from_elem(None, n);
         for b in 0..n {
             let reason = if self.overflow_is_emitted(head, &ctls[b]) {
                 HeadFallback::Overflow
             } else if head == HeadMode::Audit && self.audit_disagrees(sh, run[b], b * window, &pre[b], &ctls[b])? {
                 HeadFallback::Audit
             } else {
+                let drawn = ctls[b].n_emit as usize;
+                failed[b] = (!run[b].drafting.allows(&ctls[b].emit_ids[..drawn])).then_some(drawn);
                 continue;
             };
-            failed[b] = true;
+            failed[b] = Some(0);
             sh.tel.head_fallback(reason);
-            sh.stat(|s| s.host_sampler_steps += 1);
         }
         if head == HeadMode::Audit {
             self.since_audit = 0;
         }
-        if failed.contains(&true) {
+        let mut dead_ends: SmallVec<[Option<SmallVec<[TokenId; 8]>>; 8]> = SmallVec::from_elem(None, n);
+        let redone = failed.iter().flatten().count();
+        if redone > 0 {
+            sh.stat(|s| s.host_sampler_steps += redone as u64);
             // The step again from its head on: the control blocks as the step found them (the
             // counts of the trunk's routes and the screen's candidates stand), the full logits over
             // the readout the trunk left, the host's samples from them — K14's tokens where the
@@ -968,14 +998,29 @@ impl Runner {
                 redo = self.ctls_after(n)?;
             }
             let mut tokens = self.read_sampled(n * window)?;
-            for b in (0..n).filter(|&b| failed[b]) {
-                self.read_logits(b * window, window)?;
-                let drawn = self.sample_on_host(run[b], 0, window, pre[b].position + 1);
-                tokens[b * window..(b + 1) * window].copy_from_slice(&drawn);
+            for (b, drawn) in failed.iter().enumerate().filter_map(|(b, drawn)| Some((b, (*drawn)?))) {
+                self.read_logits(b * window, 1 + pre[b].k_drafts as usize)?;
+                let path = self.draw(sh, 0, &ctls[b].emit_ids[..drawn], run[b], &pre[b], &mut tokens[b * window..]);
+                dead_ends[b] = path.dead_end.then_some(path.tokens);
             }
             ctls = self.verify(sh, redo, &tokens, shape)?;
         }
-        Ok(ctls.into_iter().zip(failed).map(|(ctl, host)| Sampled { ctl, host, screened: head != HeadMode::Full && !host, logprobs: None }).collect())
+        let sampled = |((ctl, failed), dead_end): ((SpkStepCtl, Option<usize>), _)| {
+            let host = failed.is_some();
+            Sampled { ctl, host, screened: head != HeadMode::Full && !host, logprobs: None, dead_end }
+        };
+        Ok(ctls.into_iter().zip(failed).zip(dead_ends).map(sampled).collect())
+    }
+
+    /// The tokens of the window that `pre` was the control block of ([`HostHead::path`]), from the logits
+    /// read last, into `tokens`, which has a place for each of its rows.
+    fn draw(&mut self, sh: &Shared, first: usize, known: &[TokenId], a: &mut Active, pre: &SpkStepCtl, tokens: &mut [TokenId]) -> Path {
+        let path = self.head.path(first, known, a, pre);
+        tokens[..path.tokens.len()].copy_from_slice(&path.tokens);
+        if path.redrawn > 0 {
+            sh.stat(|s| s.redrawn += path.redrawn);
+        }
+        path
     }
 
     /// The audit of a screened step (`--head-audit`) for the entry whose window starts at `row`:
@@ -984,16 +1029,9 @@ impl Runner {
     fn audit_disagrees(&mut self, sh: &Shared, a: &mut Active, row: usize, pre: &SpkStepCtl, ctl: &SpkStepCtl) -> Result<bool, Stop> {
         let n = ctl.n_emit as usize;
         self.read_logits(row, n)?;
-        let sampled = self.sample_on_host(a, 0, n, pre.position + 1);
-        let disagrees = sampled[..] != ctl.emit_ids[..n];
+        let disagrees = (0..n).any(|r| self.head.token(r, a, pre.position + 1 + r as Position) != ctl.emit_ids[r]);
         sh.tel.head_audit(disagrees);
         Ok(disagrees)
-    }
-
-    /// One token for each of `rows` rows of the logits read last, from row `first` on, for the
-    /// positions from `at` on.
-    fn sample_on_host(&mut self, a: &mut Active, first: usize, rows: usize, at: Position) -> SmallVec<[TokenId; 8]> {
-        self.head.sample(first, rows, a.sampler.as_mut(), &a.q.req, &a.emitted, at)
     }
 
     /// Verification of the tokens sampled for the windows `ctls` describe (`tokens`: every
@@ -1056,13 +1094,8 @@ impl Runner {
     /// only then sends the last event: whoever reads them because the request ended finds it there.
     pub(super) fn finalize(&mut self, sh: &Shared, mut a: Active, reason: FinishReason) {
         a.state(sh, RequestState::Finalizing);
-        self.displace(a.q.id);
-        self.drafters.extend(a.drafting.host.take());
         let cancelled = reason == FinishReason::Cancelled;
-        if let Some(lease) = a.lease.take() {
-            self.pool.release(lease, if cancelled { Outcome::Cancelled } else { Outcome::Ok });
-        }
-        self.publish_state(sh);
+        self.vacate(sh, &mut a, if cancelled { Outcome::Cancelled } else { Outcome::Ok });
         a.usage.completion_tokens = a.emitted.len() as u32;
         a.timings.decode = a.t_admit.elapsed().saturating_sub(a.timings.ttft);
         let (finish, done) = match reason {
@@ -1090,8 +1123,25 @@ impl Runner {
         let _ = a.send(Event::Finished { reason, usage: a.usage, timings: a.timings });
     }
 
-    /// Finalizing → Done for a request the engine's fault ends: recorded, counted and told. Asks
-    /// nothing of the pool or the backend, either of which may be what broke.
+    /// Takes back what a request was lent: its place in control memory, its drafter and its slot.
+    fn vacate(&mut self, sh: &Shared, a: &mut Active, outcome: Outcome) {
+        self.displace(a.q.id);
+        self.drafters.extend(a.drafting.host.take());
+        if let Some(lease) = a.lease.take() {
+            self.pool.release(lease, outcome);
+        }
+        self.publish_state(sh);
+    }
+
+    /// Ends a request whose constraint allows no token where its text stands. That is an error of the
+    /// request alone, and what it said so far stays in the slot for the next one that begins with it.
+    fn refuse(&mut self, sh: &Shared, mut a: Active) {
+        self.vacate(sh, &mut a, Outcome::Ok);
+        self.fail(sh, &a, &EngineError::Config("the request's constraint allows no token after the text so far".into()));
+    }
+
+    /// Finalizing → Done for a request that an error ends, the engine's or its own: recorded, counted
+    /// and told. Asks nothing of the pool or the backend, either of which may be what broke.
     fn fail(&self, sh: &Shared, a: &Active, e: &EngineError) {
         a.state(sh, RequestState::Finalizing);
         sh.tel.finish_request(self.record(a, "failed"));

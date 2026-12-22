@@ -412,6 +412,9 @@ impl Engine {
             return Err(Rejected::Invalid(format!("token id {bad} outside the vocabulary")));
         }
         req.sampling.validate().map_err(Rejected::Invalid)?;
+        if req.constraint.is_some() && req.ignore_eos {
+            return Err(Rejected::Invalid("a text under a constraint ends with a stop token: `ignore_eos` does not go with it".into()));
+        }
         if req.prompt.len() as u64 + 1 > self.info.max_context as u64 {
             return Err(Rejected::TooLong { prompt: req.prompt.len(), max_context: self.info.max_context });
         }

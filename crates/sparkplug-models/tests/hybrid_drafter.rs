@@ -2,7 +2,8 @@
 //! at seam S1 on the tiny fixture and the reference backend. The host drafter takes a step with a
 //! window of its own, or leaves it to the MTP drafter and says how deep that one drafts; behind a step
 //! of its own it may ask for MTP drafts, which a program of their own then makes. (`lookup_alloc` has
-//! HD-10; HD-7, HD-8 and HD-11 are about the drafter of `sparkplug-spec`.)
+//! HD-10; HD-7, HD-8 and HD-11 are about the drafter of `sparkplug-spec`.) C-6: requests under constraints
+//! beside others.
 //!
 //! The reference for every test is the same request at K = 0. The host drafter is scripted
 //! ([`directed`]) and so are the MTP drafts ([`DraftScript`]), so every order of windows and every
@@ -15,6 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use common::Draft::{Natural, Right, Wrong};
 use common::*;
+use sparkplug_core::arch::WindowLimits;
 use sparkplug_core::backend::{Backend, KernelCall, SpkStepCtl, SPK_HEAD_ARGMAX, SPK_SV_SAMPLE};
 use sparkplug_core::engine::{emitted_tokens, finish_reason, Event, FinishReason, GenerateRequest, HeadConfig, HostDrafterFactory, KPolicy, StepCosts};
 use sparkplug_core::ids::{Position, RecipeId, TokenId};
@@ -363,6 +365,21 @@ fn beside_one_another(requests: &[GenerateRequest], want: &[Vec<TokenId>], host:
     (r, script)
 }
 
+/// Every slot holds the conversation of its request, and the rows that one prefill of it writes: the
+/// trunk's, and the MTP block's but for the requests of `k0`, which run without it.
+fn assert_slots_hold(r: &Rig, script: &DraftScript, whole: &[Vec<TokenId>], k0: &[usize], at: &str) {
+    for (i, conversation) in whole.iter().enumerate() {
+        let n = conversation.len() - 1;
+        assert_eq!(r.pool.history(i as u32), conversation[..n], "request {i}, {at}");
+        let (p, pscript) = scripted_rig(2, RigOptions::default());
+        p.run(fixed(conversation, 1));
+        let (got, prefilled) = (script.view_of(i as u32), p.slot_view(&pscript));
+        for (layer, whose) in [(0, "trunk"), (1, "MTP block")].into_iter().filter(|l| l.0 == 0 || !k0.contains(&i)) {
+            assert!(r.kv(&got, layer, n as Position) == p.kv(&prefilled, layer, n as Position), "request {i}, {at}: the {whose}'s rows");
+        }
+    }
+}
+
 /// HD-12: in one program, slots with windows of the host's, of the MTP drafter's and of one row; slots of
 /// requests that the host samples, that name a K, and that leave it to the engine. Each emits what it
 /// emits alone at K = 0, and its slot holds the MTP rows of its conversation, whoever drafted in the
@@ -385,16 +402,52 @@ fn hd12_slots_of_every_kind_share_a_program() {
         let s = r.engine.stats();
         assert_eq!(((s.host_drafted, s.host_accepted), log.of(2)), (log.observed(), vec![]), "{plan:?}: {k_policy:?}");
         assert!(s.host_accepted > 0 && r.engine.telemetry().mtp_accepted(0) > 0, "{plan:?}, {k_policy:?}: {s:?}");
-        for (i, conversation) in whole.iter().enumerate().filter(|&(i, _)| i != 2) {
-            let n = conversation.len() - 1;
-            assert_eq!(r.pool.history(i as u32), conversation[..n], "request {i}, {plan:?}");
-            let (p, pscript) = scripted_rig(2, RigOptions::default());
-            p.run(fixed(conversation, 1));
-            let (got, prefilled) = (script.view_of(i as u32), p.slot_view(&pscript));
-            for (layer, whose) in [(0, "trunk"), (1, "MTP block")] {
-                assert!(r.kv(&got, layer, n as Position) == p.kv(&prefilled, layer, n as Position), "request {i}, {plan:?}, {k_policy:?}: the {whose}'s rows");
-            }
+        assert_slots_hold(&r, &script, &whole, &[2], &format!("{plan:?}, {k_policy:?}"));
+    }
+}
+
+/// C-6: requests under constraints share their programs with others and with one another: K14's and the
+/// host's, at K = 0, at 1 and at the engine's choice, with windows that begin with drafts of the host's, of
+/// the MTP drafter's or of the constraint's own. Each emits what it emits alone at K = 0, and leaves its slot
+/// as if nobody had drafted.
+#[test]
+fn c6_slots_with_and_without_constraints_share_a_program() {
+    let (mut requests, _, _) = conversations(8, 46);
+    requests[1].k = Some(1);
+    requests[2].k = Some(0);
+    requests[4].logprobs = Some(2);
+    for (i, q) in requests.iter_mut().enumerate().skip(5) {
+        q.sampling = SamplingParams { temperature: 0.8, min_p: 0.05, seed: i as u64, ..SamplingParams::greedy() };
+    }
+    let base = rig();
+    let alone = |q: &GenerateRequest| emitted_tokens(&base.run(GenerateRequest { k: Some(0), ..q.clone() }));
+    // Two without a constraint. The third form's guesses are often wrong.
+    for (i, q) in requests.iter_mut().enumerate().filter(|(i, _)| i % 4 != 3) {
+        let rule = form(4 + i % 2, 6, [THIRD, HALF][i % 2]);
+        *q = under(&rule, q.clone()).0;
+        if i % 3 == 0 {
+            *q = under(&guessing(&rule, &alone(q)), q.clone()).0;
         }
+    }
+    let want: Vec<_> = requests.iter().map(alone).collect();
+    assert_eq!(want.iter().filter(|w| w.last() == Some(&END)).count(), 6);
+    let whole: Vec<_> = requests.iter().zip(&want).map(|(q, w)| [q.prompt.clone(), w.clone()].concat()).collect();
+    let (short, long) = (WindowLimits::V1, WindowLimits::with_ring(2, 9).unwrap());
+    let cases = [
+        (PLANS[0], KPolicy::Fixed, short, true),
+        (PLANS[2], KPolicy::Fixed, long, false),
+        (PLANS[0], KPolicy::default(), long, true),
+        (PLANS[3], KPolicy::default(), short, false),
+    ];
+    for (plan, k_policy, window, on) in cases {
+        let at = format!("{plan:?}, {k_policy:?}, {window:?}, screen {on}");
+        let (host, log) = directed(&whole, plan);
+        let o = RigOptions { k_policy, window, head: screen(on), ..Default::default() };
+        let (r, script) = beside_one_another(&requests, &want, host, &[[Right, Right], [Right, Wrong]], o);
+        let (s, mtp) = (r.engine.stats(), r.engine.telemetry().mtp_accepted(0));
+        assert_eq!((s.host_drafted, s.host_accepted), log.observed(), "{at}");
+        assert!(s.host_accepted > 0 && s.forced_accepted > 0 && s.redrawn > 0 && mtp > 0, "{at}: {mtp} MTP drafts, {s:?}");
+        assert_slots_hold(&r, &script, &whole, &[2], &at);
     }
 }
 

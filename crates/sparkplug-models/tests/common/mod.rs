@@ -6,13 +6,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use sparkplug_core::arch::WindowLimits;
-use sparkplug_core::backend::{Backend, Dev, KernelCall, SpkSlotView, SpkStepCtl, SPK_HEAD_ARGMAX};
+use sparkplug_core::backend::{Backend, Dev, KernelCall, SpkSlotView, SpkStepCtl, SPK_HEAD_ARGMAX, SPK_HEAD_FULL};
 use sparkplug_core::engine::{
-    emitted_tokens, finish_reason, Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, Generation, HeadConfig, HostDraftConfig,
-    HostDrafter, HostDrafterFactory, KPolicy, MtpWindow, Precapture, RouterConfig,
+    emitted_tokens, finish_reason, Constraint, Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, Generation, HeadConfig,
+    HostDraftConfig, HostDrafter, HostDrafterFactory, KPolicy, MtpWindow, Precapture, RouterConfig,
 };
 use sparkplug_core::geometry::GdpGeom;
 use sparkplug_core::ids::{Position, RecipeId, SlotId, TokenId};
+use sparkplug_core::numerics::f32_slice;
 use sparkplug_core::reference::k09::{committed_state, GdpState};
 use sparkplug_core::telemetry::Mode;
 use sparkplug_core::testing::{AfterLaunch, CallFilter, Gate, InterposedBackend, LaneLog, SampleRewrite, SharedBackend, SharedPool};
@@ -444,6 +445,32 @@ pub fn committed_gdp_state(backend: &SharedBackend, view: &SpkSlotView, ctl: &Sp
     (0..view.recurrent_bytes / g.state_bytes()).map(mixer).collect()
 }
 
+/// The logits the full head gave a lone request, by the position of the token they are for.
+#[derive(Clone, Default)]
+pub struct HeadLogits(Arc<Mutex<HashMap<Position, Vec<f32>>>>);
+
+impl HeadLogits {
+    pub fn at(&self, position: Position) -> Vec<f32> {
+        self.0.lock().unwrap()[&position].clone()
+    }
+
+    pub fn hook(&self) -> AfterLaunch {
+        let rows = self.0.clone();
+        Box::new(move |call: &KernelCall<'_>, backend: &mut dyn Backend| match call {
+            // The draft head has no control block.
+            KernelCall::HeadScreen(a) if a.ops & SPK_HEAD_FULL != 0 && a.ctl != 0 => {
+                let (mut ctl, mut row) = ([0u8; SpkStepCtl::BYTES], [0u8; 4 * 512]);
+                backend.read(a.ctl, &mut ctl).unwrap();
+                for r in 0..a.rows as u64 {
+                    backend.read(a.logits + r * row.len() as u64, &mut row).unwrap();
+                    rows.lock().unwrap().insert(SpkStepCtl::from_bytes(&ctl).position + 1 + r, f32_slice(&row));
+                }
+            }
+            _ => {}
+        })
+    }
+}
+
 /// What a finished request left in slot 0: the trunk's and the drafter's KV rows and indexer keys
 /// of the committed positions, and the GDP state the next step would start from.
 pub struct SlotState {
@@ -710,5 +737,154 @@ impl HostDrafter for Copying {
     }
     fn mtp_on_demand(&mut self, most: u8) -> u8 {
         self.behind.min(most)
+    }
+}
+
+/// The token that ends a text: the fixture's EOS.
+pub const END: TokenId = 2;
+
+/// What may come next in a text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Next {
+    /// One bit for each of the fixture's 512 tokens.
+    pub may: [u64; 8],
+    /// The token a constraint drafts there. It may be another one that comes.
+    pub certain: Option<TokenId>,
+}
+
+impl Next {
+    pub fn of(may: impl Fn(TokenId) -> bool) -> Next {
+        let word = |w: usize| (0..64).fold(0, |word, i| word | (may((w * 64 + i) as TokenId) as u64) << i);
+        Next { may: std::array::from_fn(word), certain: None }
+    }
+    pub fn only(token: TokenId) -> Next {
+        Next { certain: Some(token), ..Next::of(|t| t == token) }
+    }
+    pub fn has(&self, token: TokenId) -> bool {
+        self.may[token as usize / 64] >> (token % 64) & 1 == 1
+    }
+}
+
+/// What may come after a text, for every text.
+pub type Rule = Arc<dyn Fn(&[TokenId]) -> Next + Send + Sync>;
+
+/// Which token may follow another in the free text of a [`form`].
+pub type Pair = fn(TokenId, TokenId) -> bool;
+/// A third of the vocabulary, another one behind every token: the model's own choice seldom is in it, and
+/// the token next to it never is.
+pub const THIRD: Pair = |before, t| t >= 16 && (t + before) % 3 == 0;
+/// Half of it, and the token next to one that may come mostly may, too.
+pub const HALF: Pair = |_, t| t >= 256;
+
+/// A form of so many fields: a label of three tokens, for which there is one text, then `free` tokens of
+/// which each `may` follow the one before; behind the last field the end, and nothing else.
+pub fn form(fields: usize, free: usize, may: Pair) -> Rule {
+    Arc::new(move |text| {
+        let (field, at) = (text.len() / (3 + free), text.len() % (3 + free));
+        if field == fields {
+            Next::only(END)
+        } else if at < 3 {
+            Next::only((20 + 40 * field + at) as TokenId)
+        } else {
+            let before = text[text.len() - 1];
+            Next::of(|t| may(before, t))
+        }
+    })
+}
+
+/// How long the text of a [`form`] is, the end included.
+pub const fn form_len(fields: usize, free: usize) -> usize {
+    fields * (3 + free) + 1
+}
+
+/// `rule`, certain of a token wherever it allows one: of `text`'s, which is what comes, or, behind a token
+/// in three, of another one that may.
+pub fn guessing(rule: &Rule, text: &[TokenId]) -> Rule {
+    let (rule, comes) = (rule.clone(), text.to_vec());
+    Arc::new(move |text| {
+        let next = rule(text);
+        let right = comes.get(text.len()).copied().filter(|&t| next.has(t));
+        let wrong = (0..512).find(|&t| next.has(t) && Some(t) != right);
+        Next { certain: if text.last().is_some_and(|t| t % 3 == 0) { wrong.or(right) } else { right.or(wrong) }, ..next }
+    })
+}
+
+/// `req` for a text that goes by `rule`, and what the engine asks and says about it.
+pub fn under(rule: &Rule, req: GenerateRequest) -> (GenerateRequest, Arc<Asked>) {
+    let c = Ruled::new(rule);
+    let asked = c.asked.clone();
+    (GenerateRequest { constraint: Some(Box::new(c)), ignore_eos: false, ..req }, asked)
+}
+
+/// What the engine asked of a [`Ruled`] constraint and its copies.
+#[derive(Debug, Default)]
+pub struct Asked {
+    /// The windows it wanted masks for, as so many drafts.
+    pub masks: Mutex<Vec<usize>>,
+    /// The tokens it said were emitted.
+    pub commits: Mutex<Vec<TokenId>>,
+}
+
+/// A constraint that goes by a rule, and holds the engine to what it promises.
+#[derive(Clone)]
+pub struct Ruled {
+    rule: Rule,
+    text: Vec<TokenId>,
+    pub asked: Arc<Asked>,
+}
+
+impl std::fmt::Debug for Ruled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Ruled after {:?}", self.text)
+    }
+}
+
+impl Ruled {
+    pub fn new(rule: &Rule) -> Ruled {
+        Ruled { rule: rule.clone(), text: vec![], asked: Arc::default() }
+    }
+
+    fn after(&self, drafts: &[TokenId]) -> Next {
+        let text = [&self.text, drafts].concat();
+        // Nothing follows the end.
+        if text.last() == Some(&END) {
+            Next::of(|_| false)
+        } else {
+            (self.rule)(&text)
+        }
+    }
+}
+
+impl Constraint for Ruled {
+    fn masks(&mut self, drafts: &[TokenId], masks: &mut [u64]) {
+        assert_eq!(masks.len(), 8 * (1 + drafts.len()));
+        assert!(masks.iter().all(|&w| w == 0), "the masks are empty at first");
+        for (i, mask) in masks.chunks_exact_mut(8).enumerate() {
+            assert!(i == 0 || self.after(&drafts[..i - 1]).has(drafts[i - 1]), "a draft that `draft` would have cut: {drafts:?}");
+            mask.copy_from_slice(&self.after(&drafts[..i]).may);
+        }
+        self.asked.masks.lock().unwrap().push(drafts.len());
+    }
+    fn draft(&mut self, drafts: &mut [TokenId], len: usize) -> usize {
+        let mut n = 0;
+        while n < len && self.after(&drafts[..n]).has(drafts[n]) {
+            n += 1;
+        }
+        while n < drafts.len() {
+            let Some(certain) = self.after(&drafts[..n]).certain else { break };
+            drafts[n] = certain;
+            n += 1;
+        }
+        n
+    }
+    fn commit(&mut self, emitted: &[TokenId]) {
+        for &t in emitted {
+            assert!(self.after(&[]).has(t), "{t} after {:?}", self.text);
+            self.text.push(t);
+        }
+        self.asked.commits.lock().unwrap().extend(emitted);
+    }
+    fn boxed(&self) -> Box<dyn Constraint> {
+        Box::new(self.clone())
     }
 }

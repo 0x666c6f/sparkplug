@@ -1,6 +1,6 @@
 //! H-1…H-13 and H-15: windows whose drafts the host wrote ([`HostDrafter`], docs/V2_SPEC_TREE.md
 //! §7.1), at seam S1 on the tiny fixture and the reference backend. (`lookup_alloc` has H-14,
-//! `hybrid_drafter` the host's windows between the MTP drafter's.)
+//! `hybrid_drafter` the host's windows between the MTP drafter's.) C-5: the windows a constraint writes.
 //!
 //! The reference for every test is the same request at K = 0: a host drafter changes how many tokens
 //! a step commits, never which. The tiny fixture's random weights seldom repeat themselves, so most
@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use common::*;
+use sparkplug_core::arch::WindowLimits;
 use sparkplug_core::engine::{emitted_tokens, finish_reason, Event, FinishReason, GenerateRequest, HeadConfig, HostDraftConfig, HostDrafterFactory, KPolicy};
 use sparkplug_core::ids::{Position, RecipeId, TokenId};
 use sparkplug_core::telemetry::Mode;
@@ -378,5 +379,57 @@ fn h15_host_drafts_run_where_they_pay() {
             let s = r.engine.stats();
             assert_eq!(((s.host_drafted, s.host_accepted), refusals(&log)), (log.observed(), 0), "{n} slots, {sure} sure");
         }
+    }
+}
+
+/// C-5: text that a constraint is certain of is drafted, whether or not there is a drafter: the label of a
+/// form takes one step, which brings the first token behind it along. A draft that the rules allow and the
+/// model refuses leaves no trace: the text, within every budget, and the slot's rows, state and checkpoints
+/// are those of K = 0.
+#[test]
+fn c5_certain_text_is_drafted_and_a_refused_draft_leaves_no_trace() {
+    let rule = form(8, 5, THIRD);
+    let (plain, pscript) = scripted_rig(0, RigOptions::default());
+    let prompt = long_prompt(&plain, 90);
+    let request = |rule: &Rule, k| GenerateRequest { k, ..under(rule, GenerateRequest::greedy(prompt.clone(), 80)).0 };
+    let ev = plain.run(request(&rule, Some(0)));
+    let want = emitted_tokens(&ev);
+    assert_eq!((token_events(&ev), finish_reason(&ev), mode_of(&ev)), (vec![1; form_len(8, 5)], Some(FinishReason::Stop), Mode::LosslessK0));
+    assert_eq!(plain.engine.stats().forced_drafted, 0, "K = 0 is a window of one row");
+    let (state, grid) = (slot_state(&plain, &pscript), checkpoint_bytes(&plain, 128));
+    let fields = |field: &[usize]| [&[1, 3, 1, 1, 1, 1], &field.repeat(7)[..], &[1]].concat();
+    let (short, long) = (WindowLimits::V1, WindowLimits::with_ring(2, 9).unwrap());
+    // The windows of a form whose labels are certain; `None` where the constraint only guesses.
+    let certain = [
+        (short, None, Some(fields(&[3, 1, 1, 1, 1, 1]))),
+        (long, None, Some(fields(&[4, 1, 1, 1, 1]))),
+        (long, Some(1), Some([&[1][..], &[2, 1, 1, 1, 1, 1], &[2, 2, 1, 1, 1, 1].repeat(7), &[1]].concat())),
+    ];
+    let guessed = [(short, None, None), (long, None, None), (long, Some(1), None), (long, Some(4), None)];
+    for (window, k, steps) in certain.into_iter().chain(guessed) {
+        for host in [None, Some(Copying::factory(want.clone(), 0))] {
+            let script = DraftScript::default();
+            let at = format!("{window:?}, K = {k:?}, certain {}, a host drafter {}", steps.is_some(), host.is_some());
+            let copies = host.is_some();
+            let r = rig_with(RigOptions { window, host, after: Some(script.hook()), ..Default::default() });
+            let rule = if steps.is_some() { rule.clone() } else { guessing(&rule, &want) };
+            let ev = r.run(request(&rule, k));
+            assert_eq!((emitted_tokens(&ev), finish_reason(&ev), mode_of(&ev)), (want.clone(), Some(FinishReason::Stop), Mode::Speculative), "{at}");
+            let s = r.engine.stats();
+            match &steps {
+                // The drafter copies the whole text.
+                _ if copies => assert!(s.host_accepted > 10 && s.forced_accepted <= s.forced_drafted, "{at}: {s:?}"),
+                Some(steps) => assert_eq!((&token_events(&ev), s.forced_accepted), (steps, s.forced_drafted), "{at}"),
+                None => assert!(s.forced_accepted > 10 && s.forced_drafted > s.forced_accepted + 5, "{at}: {s:?}"),
+            }
+            let got = slot_state(&r, &script);
+            assert_eq!((got.context_len, r.pool.history(0)), (state.context_len, plain.pool.history(0)), "{at}");
+            assert!(got.trunk == state.trunk && got.gdp == state.gdp && checkpoint_bytes(&r, 128) == grid, "{at}");
+        }
+    }
+    let r = rig_with(RigOptions { window: long, ..Default::default() });
+    for budget in 1..=24 {
+        let ev = r.run(GenerateRequest { max_new_tokens: budget, ..request(&rule, None) });
+        assert_eq!((emitted_tokens(&ev), finish_reason(&ev)), (want[..budget as usize].to_vec(), Some(FinishReason::Length)), "budget {budget}");
     }
 }

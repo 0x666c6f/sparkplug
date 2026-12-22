@@ -2,10 +2,12 @@
 //! and log-probabilities found in them.
 use smallvec::SmallVec;
 
+use super::constraint::{allowed, redrawn};
+use super::step::Active;
 use super::*;
-use crate::backend::{Backend, Dev};
+use crate::backend::{Backend, Dev, SpkStepCtl};
 use crate::ids::{Position, TokenId};
-use crate::sampler::{model_logprobs, History, LogitRows, RowSampler, Sampler, SamplerSite};
+use crate::sampler::{model_logprobs, History, LogitRows, RowSampler, SamplerSite};
 
 /// The memory of a step's logits on the host, kept from one step to the next: a row of 262,144 is
 /// a megabyte, and a step of eight slots at K = 2 has 24.
@@ -16,6 +18,17 @@ pub(super) struct HostHead {
     vocab: usize,
     /// Samples the rows of requests whose sampler is K14.
     rows: RowSampler,
+    /// What a constraint allows at each row of a window.
+    masks: Vec<u64>,
+}
+
+/// The tokens the host found for a window: one for each row that its step emits a token of.
+pub(super) struct Path {
+    pub tokens: SmallVec<[TokenId; 8]>,
+    /// The request's constraint allows none behind them.
+    pub dead_end: bool,
+    /// How many were drawn again, among the tokens it allows.
+    pub redrawn: u64,
 }
 
 impl HostHead {
@@ -49,24 +62,64 @@ impl HostHead {
         LogitRows { data: &self.logits[first * self.vocab..(first + n) * self.vocab], vocab: self.vocab }
     }
 
-    /// One token for each of `n` rows from row `first` on, for the positions from `at` on: by
-    /// `sampler`, or — for a request K14 samples, whose parameters involve no history — by the same
-    /// algorithm from the same seed and positions.
-    pub fn sample(
-        &mut self,
-        first: usize,
-        n: usize,
-        sampler: &mut dyn Sampler,
-        req: &GenerateRequest,
-        emitted: &[TokenId],
-        at: Position,
-    ) -> SmallVec<[TokenId; 8]> {
-        let row = |r: usize| (first + r) * self.vocab..(first + r + 1) * self.vocab;
-        if sampler.site() == SamplerSite::Host {
-            let positions: SmallVec<[Position; 8]> = (0..n as Position).map(|r| at + r).collect();
-            return sampler.tokens(self.rows(first, n), &positions, History { prompt: &req.prompt, emitted });
+    /// The token of row `row` for the position `at`: by the request's sampler, or — for a request K14
+    /// samples, whose parameters involve no history — by the same algorithm from the same seed.
+    pub fn token(&mut self, row: usize, a: &mut Active, at: Position) -> TokenId {
+        let logits = &self.logits[row * self.vocab..(row + 1) * self.vocab];
+        if a.sampler.site() == SamplerSite::InGraph {
+            return self.rows.token(logits, &a.q.req.sampling, at);
         }
-        (0..n).map(|r| self.rows.token(&self.logits[row(r)], &req.sampling, at + r as Position)).collect()
+        let history = History { prompt: &a.q.req.prompt, emitted: &a.emitted };
+        a.sampler.tokens(LogitRows { data: logits, vocab: self.vocab }, &[at], history)[0]
+    }
+
+    /// The same from the tokens of `mask` alone; `None` if it has none.
+    fn token_among(&mut self, row: usize, mask: &[u64], a: &mut Active, at: Position) -> Option<TokenId> {
+        let logits = &self.logits[row * self.vocab..(row + 1) * self.vocab];
+        if a.sampler.site() == SamplerSite::InGraph {
+            return self.rows.token_among(logits, mask, &a.q.req.sampling, at);
+        }
+        a.sampler.token_among(logits, mask, at, History { prompt: &a.q.req.prompt, emitted: &a.emitted })
+    }
+
+    /// The tokens of a window, whose rows are the ones from row `first` on and whose control block was
+    /// `ctl` when its program began. Row by row, each token as if those before it had been emitted, and no
+    /// further than the step emits any: what a row behind a wrong draft or a stop token holds is nobody's.
+    /// `known`: what K14 drew for the first rows, in place of the host.
+    ///
+    /// A token the request's constraint does not allow is drawn again among those it does
+    /// (`constraint`).
+    pub fn path(&mut self, first: usize, known: &[TokenId], a: &mut Active, ctl: &SpkStepCtl) -> Path {
+        let (drafts, stops) = (&ctl.window_ids[1..=ctl.k_drafts as usize], &ctl.stop_ids[..ctl.n_stop_ids as usize]);
+        let (words, mut masks) = (self.vocab.div_ceil(64), std::mem::take(&mut self.masks));
+        masks.clear();
+        let (before, mut again, mut dead_end) = (a.emitted.len(), 0, false);
+        for r in 0..=drafts.len() {
+            let at = ctl.position + 1 + r as Position;
+            let mut token = known.get(r).copied().unwrap_or_else(|| self.token(first + r, a, at));
+            a.emitted.push(token);
+            if let Some(c) = a.drafting.constraint.as_mut() {
+                if allowed(c.as_mut(), &a.emitted[before..]) <= r {
+                    if masks.is_empty() {
+                        // Of the whole window at once: a row is reached only along its drafts.
+                        masks.resize((1 + drafts.len()) * words, 0);
+                        c.masks(drafts, &mut masks);
+                    }
+                    a.emitted.pop();
+                    let Some(other) = self.token_among(first + r, &masks[r * words..][..words], a, redrawn(at)) else {
+                        dead_end = true;
+                        break;
+                    };
+                    (token, again) = (other, again + 1);
+                    a.emitted.push(token);
+                }
+            }
+            if drafts.get(r) != Some(&token) || stops.contains(&token) {
+                break;
+            }
+        }
+        self.masks = masks;
+        Path { tokens: a.emitted.drain(before..).collect(), dead_end, redrawn: again }
     }
 
     /// What a client asked for with `logprobs` about `token`, drawn from row `row`.

@@ -144,6 +144,9 @@ pub trait Sampler: Send {
     fn tokens(&mut self, logits: LogitRows<'_>, positions: &[Position], history: History<'_>) -> SmallVec<[TokenId; 8]> {
         self.sample(logits, positions, history).iter().map(|s| s.token).collect()
     }
+    /// Host site only: a token for one row from those of `mask` alone ([`RowSampler::token_among`]), as
+    /// bias and penalties leave their logits. `None` if the mask has none.
+    fn token_among(&mut self, logits: &[f32], mask: &[u64], position: Position, history: History<'_>) -> Option<TokenId>;
 }
 
 /// The weight of a logit relative to the best one at temperature `t`: `exp(logit/t − best/t)`,
@@ -292,6 +295,27 @@ fn each<T: Copy>(row: &[T], is: impl Fn(T) -> bool, mut found: impl FnMut(usize)
     }
 }
 
+/// The tokens of one word of a mask that are among the first `n`, as places in the word.
+fn places(word: u64, n: usize) -> impl Iterator<Item = usize> {
+    let mut left = if n < 64 { word & ((1 << n) - 1) } else { word };
+    std::iter::from_fn(move || {
+        let at = (left != 0).then(|| left.trailing_zeros() as usize);
+        left &= left.wrapping_sub(1);
+        at
+    })
+}
+
+/// The `nth` token of a mask.
+fn token_of(mask: &[u64], mut nth: usize) -> Option<TokenId> {
+    let word = mask.iter().position(|w| {
+        let n = w.count_ones() as usize;
+        let here = nth < n;
+        nth -= if here { 0 } else { n };
+        here
+    })?;
+    places(mask[word], 64).nth(nth).map(|at| (word * 64 + at) as TokenId)
+}
+
 /// The `nth` token, by id, whose logit is `l`.
 fn token_at(row: &[f32], l: f32, mut nth: usize) -> TokenId {
     let mut at = 0;
@@ -418,6 +442,8 @@ pub struct RowSampler {
     keys: Vec<u32>,
     spare: Vec<u32>,
     weights: Vec<f64>,
+    /// The logits of the tokens of a mask, one after the other.
+    allowed: Vec<f32>,
 }
 
 impl RowSampler {
@@ -440,6 +466,25 @@ impl RowSampler {
                 selected.unwrap_or_else(|| self.in_order(logits, p, best_over_t, position).token)
             }
         }
+    }
+
+    /// The token at `position` drawn from the tokens of `mask`, as [`token`](Self::token) draws from all
+    /// of them: `min_p` and `top_p` are relative to the best one of the mask. Bit `t % 64` of word `t / 64`
+    /// is token `t`'s. `None` if there is none.
+    pub fn token_among(&mut self, logits: &[f32], mask: &[u64], p: &SamplingParams, position: Position) -> Option<TokenId> {
+        let mut allowed = std::mem::take(&mut self.allowed);
+        allowed.clear();
+        for (&word, logits) in mask.iter().zip(logits.chunks(64)) {
+            match word {
+                0 => {}
+                u64::MAX => allowed.extend_from_slice(logits),
+                _ => allowed.extend(places(word, logits.len()).map(|i| logits[i])),
+            }
+        }
+        // They are in the order of the vocabulary, so equal logits come out in the same order, too.
+        let nth = (!allowed.is_empty()).then(|| self.token(&allowed, p, position) as usize);
+        self.allowed = allowed;
+        token_of(mask, nth?)
     }
 
     /// The tokens to draw from, if they are few.
@@ -772,6 +817,9 @@ impl Sampler for GraphSampler {
     fn sample(&mut self, _: LogitRows<'_>, _: &[Position], _: History<'_>) -> SmallVec<[Sampled; 4]> {
         unreachable!("the graph sampler samples on the device")
     }
+    fn token_among(&mut self, _: &[f32], _: &[u64], _: Position, _: History<'_>) -> Option<TokenId> {
+        unreachable!("the graph sampler samples on the device")
+    }
 }
 
 /// The host sampler: everything, including logit bias, penalties, temperature > 1 and logprobs.
@@ -827,8 +875,29 @@ impl HostSampler {
         }
     }
 
-    /// Calls `draw` with every row as bias and penalties leave it, for its token. A row without
-    /// either is read where it is.
+    /// Puts `row` into `shaped`, as bias and penalties leave it. False without either: then it is read
+    /// where it is.
+    fn shape(&mut self, row: &[f32]) -> bool {
+        let penalties = self.params.has_penalties();
+        if !penalties && self.params.logit_bias.is_empty() {
+            return false;
+        }
+        let mut shaped = std::mem::take(&mut self.shaped);
+        shaped.clear();
+        shaped.extend_from_slice(row);
+        for &(id, b) in &self.params.logit_bias {
+            if let Some(v) = shaped.get_mut(id as usize) {
+                *v += b;
+            }
+        }
+        if penalties {
+            self.penalise(&mut shaped);
+        }
+        self.shaped = shaped;
+        true
+    }
+
+    /// Calls `draw` with every row as bias and penalties leave it, for its token.
     fn each_row(
         &mut self,
         logits: LogitRows<'_>,
@@ -842,22 +911,7 @@ impl HostSampler {
         }
         let mut drawn: SmallVec<[TokenId; 8]> = SmallVec::new();
         for (r, &at) in positions.iter().enumerate() {
-            let mut row = logits.row(r);
-            if penalties || !self.params.logit_bias.is_empty() {
-                let mut shaped = std::mem::take(&mut self.shaped);
-                shaped.clear();
-                shaped.extend_from_slice(row);
-                for &(id, b) in &self.params.logit_bias {
-                    if let Some(v) = shaped.get_mut(id as usize) {
-                        *v += b;
-                    }
-                }
-                if penalties {
-                    self.penalise(&mut shaped);
-                }
-                self.shaped = shaped;
-                row = &self.shaped;
-            }
+            let row = if self.shape(logits.row(r)) { &self.shaped } else { logits.row(r) };
             let token = draw(&mut self.rows, row, &self.params, at);
             // The next row of the window sees this token as emitted.
             if penalties {
@@ -905,6 +959,13 @@ impl Sampler for HostSampler {
             token
         });
         out
+    }
+    fn token_among(&mut self, logits: &[f32], mask: &[u64], position: Position, history: History<'_>) -> Option<TokenId> {
+        if self.params.has_penalties() {
+            self.sync(history);
+        }
+        let row = if self.shape(logits) { &self.shaped } else { logits };
+        self.rows.token_among(row, mask, &self.params, position)
     }
 }
 
@@ -1276,6 +1337,66 @@ mod tests {
         // A draw that falls between two tokens whatever the order, and one from the last bucket.
         assert!(selected > 99_000 && refused > 0, "{selected} by buckets, {refused} not");
         assert!(drawn.len() > 1_000, "{} tokens drawn", drawn.len());
+    }
+
+    /// 100,000 rows under a mask: the token is the one [`sample_candidates`] draws from the tokens the mask
+    /// has, whatever is behind the vocabulary's end in it, and there is none if it has none.
+    #[test]
+    fn a_row_is_sampled_among_the_tokens_of_a_mask() {
+        let (mut rng, mut rows) = (Rng(5), RowSampler::default());
+        let (mut none, mut refused) = (0, 0);
+        for case in 0..100_000u64 {
+            let n = 1 + rng.below(if case % 100 == 0 { 9_000 } else { 300 }) as usize;
+            let row = random_row(&mut rng, n);
+            let p = SamplingParams {
+                temperature: rng.of(&[0.0f32, 1e-3, 0.3, 0.7, 1.0, 1.6]),
+                top_k: rng.of(&[0u32, 0, 1, 7, 300]),
+                top_p: rng.of(&[1.0f32, 0.95, 0.5]),
+                min_p: rng.of(&[0.0f32, 0.0, SCREEN_MIN_P, 0.1]),
+                seed: rng.next(),
+                ..Default::default()
+            };
+            let at = rng.next();
+            // Words that allow nothing, everything, half of the tokens, or one.
+            let share = rng.below(5);
+            let mask: Vec<u64> = (0..n.div_ceil(64))
+                .map(|_| match if share == 4 { rng.below(4) } else { share } {
+                    0 => 0,
+                    1 => u64::MAX,
+                    2 => rng.next(),
+                    _ => 1 << rng.below(64),
+                })
+                .collect();
+            let allowed: Vec<(TokenId, f32)> =
+                row.iter().enumerate().filter(|(t, _)| mask[t / 64] >> (t % 64) & 1 == 1).map(|(t, &l)| (t as TokenId, l)).collect();
+            // Of tokens that are all ruled out, the first.
+            let first = allowed.iter().all(|c| c.1 == f32::NEG_INFINITY).then(|| allowed.first().map(|c| c.0));
+            let want = first.unwrap_or_else(|| Some(sample_candidates(&allowed, p.temperature, p.top_k, p.top_p, p.min_p, p.seed, at).token));
+            assert_eq!(rows.token_among(&row, &mask, &p, at), want, "case {case}: {} of {n} tokens, {p:?}", allowed.len());
+            none += u32::from(want.is_none());
+            refused += u32::from(want.is_some_and(|t| t != rows.token(&row, &p, at)));
+        }
+        assert!(none > 1_000 && refused > 10_000, "{none} without a token, {refused} other than the whole row's");
+    }
+
+    #[test]
+    fn the_host_sampler_draws_from_a_mask_what_bias_and_penalties_leave() {
+        let logits = [3.0, 2.9, 2.0, 1.0];
+        let among = |p: SamplingParams, mask: u64, emitted: &[TokenId]| host(p).token_among(&logits, &[mask], 9, History { prompt: &[], emitted });
+        assert_eq!([0b1111, 0b1110, 0b1100, 0b1000, 0].map(|mask| among(SamplingParams::greedy(), mask, &[])), [Some(0), Some(1), Some(2), Some(3), None]);
+        // The bias decides among them, and never lets another in.
+        let biased = |mask| among(SamplingParams { logit_bias: vec![(0, 100.0), (3, 1.5)], ..Default::default() }, mask, &[]);
+        assert_eq!([0b1111, 0b1100, 0b0110].map(biased), [Some(0), Some(3), Some(1)]);
+        // So does what was emitted.
+        let p = SamplingParams { presence_penalty: 1.5, ..Default::default() };
+        assert_eq!([&[][..], &[1], &[1, 2]].map(|e| among(p.clone(), 0b1110, e)), [Some(1), Some(2), Some(1)]);
+        // It counts as `tokens` does, and leaves nothing behind for it.
+        let (mut s, h) = (host(p), |emitted| History { prompt: &[], emitted });
+        let row = LogitRows { data: &logits, vocab: 4 };
+        assert_eq!(s.tokens(row, &[9], h(&[])), [0].into());
+        assert_eq!((s.token_among(&logits, &[0b1110], 9, h(&[])), s.token_among(&logits, &[0b1110], 10, h(&[1]))), (Some(1), Some(2)));
+        assert_eq!(s.tokens(row, &[11], h(&[1, 2])), [0].into());
+        assert_eq!(s.tokens(row, &[12], h(&[1, 2, 0])), [0].into(), "1.5 against 1.4, 0.5 and 1.0");
     }
 
     /// The log-probabilities as they were computed before, with a sort of the whole row.

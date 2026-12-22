@@ -18,6 +18,8 @@ pub struct EngineStats {
     pub prefill_passes: u64,
     pub steps: u64,
     pub host_sampler_steps: u64,
+    /// Tokens drawn again because a [`Constraint`](super::Constraint) does not allow the first one.
+    pub redrawn: u64,
     /// Steps with drafts of a [`HostDrafter`](super::HostDrafter), the drafts that ran and the ones kept.
     pub host_draft_steps: u64,
     pub host_drafted: u64,

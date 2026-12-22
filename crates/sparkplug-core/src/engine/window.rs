@@ -67,6 +67,11 @@ impl Drafting {
         }
     }
 
+    /// Whether the request's constraint, if it has one, allows `tokens` one after the other.
+    pub fn allows(&mut self, tokens: &[TokenId]) -> bool {
+        self.constraint.as_mut().is_none_or(|c| allowed(c.as_mut(), tokens) == tokens.len())
+    }
+
     /// Whether the host may write windows for the request.
     pub fn takes_host_drafts(&self) -> bool {
         self.host_k > 0
