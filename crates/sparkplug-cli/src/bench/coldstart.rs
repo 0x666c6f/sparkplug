@@ -17,8 +17,8 @@ use serde_json::{json, Value};
 use sparkplug_core::ids::RecipeId;
 
 use super::http::Endpoint;
-use super::report::{Cmp, Criterion, Gate, Section, Table, TargetInfo, Why};
-use super::{min_median_max, target};
+use super::report::{Cmp, Criterion, Gate, Section, Table, TargetInfo};
+use super::{min_median_max, off_default, target, DEFAULT_CHECKPOINT_BUDGET, DEFAULT_CONCURRENCY};
 use crate::cli::{BenchArgs, EngineArgs};
 use crate::fail::{Fail, Result, IO, UNCLASSIFIED, USAGE};
 use crate::startup::{Startup, STAGES, TOTAL_BUDGET_S};
@@ -29,6 +29,17 @@ const GATE_RUNS: usize = 5;
 const START_DEADLINE: Duration = Duration::from_secs(600);
 /// A drain with nothing active is immediate; past this the child is killed and the run says so.
 const STOP_DEADLINE: Duration = Duration::from_secs(30);
+
+/// What `runs` starts of this command's server did that G-C3 does not.
+fn off_protocol(a: &BenchArgs, runs: usize) -> Vec<String> {
+    let served = [
+        ("--max-concurrency", a.max_concurrency != DEFAULT_CONCURRENCY),
+        ("--checkpoint-budget", a.checkpoint_budget != DEFAULT_CHECKPOINT_BUDGET),
+        ("--serve-arg", !a.serve_args.is_empty()),
+    ];
+    let few = (runs < GATE_RUNS).then(|| format!("the gate is the median of {GATE_RUNS} starts; this run made {runs}"));
+    few.into_iter().chain(off_default(&a.engine, &[], &served)).collect()
+}
 
 /// The engine flags of this command as `serve` takes them.
 fn engine_argv(e: &EngineArgs) -> Vec<String> {
@@ -389,9 +400,8 @@ pub fn run(a: &BenchArgs) -> Result<Section> {
     if !unclean.is_empty() {
         s.notes.push(format!("SIGTERM did not end every start with exit 0: {}", unclean.join(", ")));
     }
-    let protocol = (runs < GATE_RUNS).then(|| Why::Protocol(format!("the gate is the median of {GATE_RUNS} starts; this run made {runs}")));
     let c = Criterion::new(format!("exec → first 200 from /healthz, median of {runs}"), median, Cmp::Below, TOTAL_BUDGET_S, "s");
-    s.gates.push(Gate::new("G-C3", "cold start < 3 s with the artifact in the page cache", vec![c.withheld(info.unjudged().or(protocol))]));
+    s.gates.push(Gate::new("G-C3", "cold start < 3 s with the artifact in the page cache", vec![c.withheld(info.withheld(off_protocol(a, runs)))]));
     s.metric("total_median_s", median);
     s.metric("total_min_s", min);
     s.metric("total_max_s", max);
@@ -438,6 +448,12 @@ mod tests {
         let mut full = vec!["sparkplug".to_string()];
         full.extend(v);
         assert!(matches!(crate::cli::Cli::try_parse_from(full).map(|c| c.command), Ok(crate::cli::Command::Serve(_))));
+        // A smaller server starts sooner: its start is not the gate's.
+        let off = off_protocol(&a, GATE_RUNS);
+        assert!(off.len() == 1 && off[0].ends_with("changed --max-context, --no-head-screen, --checkpoint-budget, --serve-arg"), "{off:?}");
+        let crate::cli::Command::Bench(plain) = crate::cli::Cli::parse_from(&argv[..5]).command else { unreachable!() };
+        assert!(off_protocol(&plain, GATE_RUNS).is_empty());
+        assert_eq!(off_protocol(&plain, 2), ["the gate is the median of 5 starts; this run made 2"]);
     }
 
     /// `/bin/sh -c script`, as a server that starts `kind`.

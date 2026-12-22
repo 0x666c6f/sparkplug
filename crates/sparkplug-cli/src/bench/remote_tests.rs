@@ -126,6 +126,11 @@ fn a_prefill_slower_than_its_bound_fails_its_gate() {
     let s = prefill::run(&args(&stub.url, &["--suite", "prefill", "--prefill-tokens", "5960", "--passes", "1"])).unwrap();
     assert_eq!((s.gates[0].id, s.gates[0].verdict()), ("G-P1", Verdict::Fail), "{}", s.gates[0].line());
     assert!(matches!(gate_outcome(std::slice::from_ref(&s)), GateOutcome::Failed(l) if l[0].contains("G-P1") && l[0].contains("FAIL")));
+    // A server that prunes its router further is fast enough, and its prefill is another one.
+    let lossy = Stub::start(Options { lossy: true, ..Options::default() });
+    let s = prefill::run(&args(&lossy.url, &["--suite", "prefill", "--prefill-tokens", "5960", "--passes", "1"])).unwrap();
+    assert_eq!((s.mode.as_str(), s.gates[0].verdict()), ("lossy", Verdict::NotJudged));
+    assert!(s.gates[0].line().contains("this server answered in mode lossy"), "{}", s.gates[0].line());
 }
 
 #[test]

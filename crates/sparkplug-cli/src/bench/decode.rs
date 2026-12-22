@@ -18,6 +18,7 @@ use serde_json::{json, Map, Value};
 use sparkplug_core::telemetry::Quantiles;
 use sparkplug_core::tokenizer::Tokenizer;
 
+use super::off_default;
 use super::report::{Cmp, Criterion, Gate, Section, Table, TargetInfo, Why};
 use super::target::{self, Pass, Remote};
 use crate::cli::BenchArgs;
@@ -170,25 +171,15 @@ fn remote(a: &BenchArgs, text: &str, temperature: f32) -> Result<Measured> {
     Ok(Measured { info: r.info.clone(), passes, prompt_tokens, k: ran.or(r.k), mode: Some(mode), extra, notes })
 }
 
-/// Why a verdict is withheld: the target, and every way the run left the protocol — so that one more
-/// run is enough to be judged.
-fn withheld(target: Option<Why>, off: Vec<String>) -> Option<Why> {
-    match target {
-        Some(Why::Protocol(first)) => Some(Why::Protocol(std::iter::once(first).chain(off).collect::<Vec<_>>().join("; "))),
-        Some(Why::Backend) => Some(Why::Backend),
-        None => (!off.is_empty()).then(|| Why::Protocol(off.join("; "))),
-    }
-}
-
 /// G-D0 out of its two halves: a rate of the decode suite and the bandwidths of the kernels suite.
 fn g_d0(rate: Criterion, bandwidth: Vec<Criterion>) -> Gate {
     let title = "exact decode at c1 (K = 0, full head, eager): ≥ 60 tok/s decode-only, and K03, K06 and K13 at ≥ 200 GB/s";
     Gate::new("G-D0", title, std::iter::once(rate).chain(bandwidth).collect())
 }
 
-/// What a run with this prompt and head did that G-D0 does not, in either of its halves.
+/// What a run of this configuration and prompt did that G-D0 does not, in either of its halves.
 fn off_g_d0(a: &BenchArgs, prompt: &str) -> Vec<String> {
-    let mut off = vec![];
+    let mut off: Vec<String> = off_default(&a.engine, &["--mtp-k", "--no-head-screen", "--precapture"], &[]).into_iter().collect();
     if prompt != BENCH.blake3_16 {
         off.push(BENCH.not(prompt));
     }
@@ -216,7 +207,7 @@ pub fn kernels_gate(a: &BenchArgs, info: &TargetInfo, k: u8, prompt: &str, gb_s:
         off.push(format!("the gate decodes {GATE_MAX_TOKENS} tokens, this profile {}", a.max_tokens));
     }
     off.extend(off_g_d0(a, prompt));
-    let why = withheld(info.unjudged(), off);
+    let why = info.withheld(off);
     let bandwidth = G_D0_FAMILIES.iter().map(|f| {
         let measured = gb_s.iter().find(|(family, _)| family == f).map(|x| x.1);
         let missing = measured.is_none().then(|| Why::Protocol(format!("no launch of {f} was profiled")));
@@ -277,8 +268,11 @@ impl Ran<'_> {
         if self.a.seeds != GATE_SEEDS {
             off.push(format!("the gate's seeds are 42 to 46, this run's {:?}", self.a.seeds));
         }
+        if self.a.url.is_none() {
+            off.extend(off_default(&self.a.engine, &[], &[]));
+        }
         let c = Criterion::new("tok/s incl. TTFT, warm mean", self.incl_tok_s, Cmp::AtLeast, limit, "");
-        Gate::new(id, title, vec![c.withheld(withheld(self.m.info.unjudged(), off))])
+        Gate::new(id, title, vec![c.withheld(self.m.info.withheld(off))])
     }
 
     /// The half of G-D0 this suite measures; the other one is reported as not measured.
@@ -292,7 +286,7 @@ impl Ran<'_> {
                 off.push("the gate launches every step kernel by kernel (--precapture none), and this run replayed step graphs".into());
             }
         }
-        let rate = Criterion::new(G_D0_RATE, self.decode_tok_s, Cmp::AtLeast, G_D0_TOK_S, "").withheld(withheld(self.m.info.unjudged(), off));
+        let rate = Criterion::new(G_D0_RATE, self.decode_tok_s, Cmp::AtLeast, G_D0_TOK_S, "").withheld(self.m.info.withheld(off));
         let elsewhere = Why::Protocol("`bench --suite kernels --gate` measures its bandwidths and judges it whole".into());
         let bandwidth = Criterion::new("K03, K06 and K13 while decoding", f64::NAN, Cmp::AtLeast, G_D0_GB_S, "GB/s");
         g_d0(rate, vec![bandwidth.withheld(self.m.info.unjudged().filter(|w| *w == Why::Backend).or(Some(elsewhere)))])
@@ -566,6 +560,7 @@ mod tests {
             (args(&[]), with(&|m| m.info.recipe = Some("mxfp4".into())), &BASELINE_C1, "this is nemochonk_nano in mxfp4"),
             (args(&[]), with(&|m| m.info.arch = Some("tiny_fixture".into())), &BASELINE_C1, "this is tiny_fixture in w25-int4-mxfp8"),
             (args(&[]), with(&|m| m.info.arch = None), &BASELINE_C1, "does not say which model and recipe it runs"),
+            (args(&["--no-telemetry", "--max-context", "8192"]), measured(Some(2)), &BASELINE_C1, "this run changed --max-context, --no-telemetry"),
         ];
         for (a, m, prompt, says) in &runs {
             let g = fast(a, m, prompt);
@@ -605,6 +600,7 @@ mod tests {
             (args(&EXACT), measured(Some(0)), &BASELINE_C1, "the gate's prompt is the built-in one"),
             (args(&EXACT), lossy, &BENCH, "the gate's mode is lossless_k0, this run's lossy"),
             (args(&["--url", "http://x"]), measured(Some(0)), &BENCH, "G-D0 is judged on the artifact"),
+            (args(&[&EXACT[..], &["--no-dual-stream"]].concat()), measured(Some(0)), &BENCH, "this run changed --no-dual-stream"),
         ];
         for (a, m, prompt, says) in &runs {
             for tok_s in [1.0, 500.0] {
@@ -641,6 +637,7 @@ mod tests {
             (&["--no-head-screen"][..], 2, "the gate is K = 0 at temperature 0 (--mtp-k 0), this profile K = 2 at 0"),
             (&["--mtp-k", "0"][..], 0, "the gate runs the full head"),
             (&["--mtp-k", "0", "--no-head-screen", "--max-tokens", "8"][..], 0, "the gate decodes 256 tokens, this profile 8"),
+            (&["--mtp-k", "0", "--no-head-screen", "--max-context", "8192"][..], 0, "this run changed --max-context"),
         ] {
             let g = judge(extra, k, &good, None);
             assert!(g.verdict() == Verdict::NotJudged && g.line().contains(says), "{says:?} in {}", g.line());

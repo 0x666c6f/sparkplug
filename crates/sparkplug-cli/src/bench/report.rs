@@ -339,6 +339,16 @@ impl TargetInfo {
         }
     }
 
+    /// Why a verdict is withheld: the target, and every way the run left the gate's protocol — so
+    /// that one more run is enough to be judged.
+    pub fn withheld(&self, off: Vec<String>) -> Option<Why> {
+        match self.unjudged() {
+            Some(Why::Protocol(first)) => Some(Why::Protocol(std::iter::once(first).chain(off).collect::<Vec<_>>().join("; "))),
+            Some(Why::Backend) => Some(Why::Backend),
+            None => (!off.is_empty()).then(|| Why::Protocol(off.join("; "))),
+        }
+    }
+
     /// The target every gate is measured on.
     #[cfg(test)]
     pub fn of_the_gates() -> TargetInfo {

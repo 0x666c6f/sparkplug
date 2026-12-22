@@ -32,7 +32,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use clap::ValueEnum;
 use serde_json::{json, Value};
 
-use crate::cli::{BenchArgs, Suite};
+use crate::cli::{BenchArgs, EngineArgs, PrecaptureArg, Suite};
 use crate::fail::{Fail, Result, DEVICE_UNSUPPORTED, GATE_FAILED, IO, OK, UNCLASSIFIED, USAGE};
 use report::{GateOutcome, Section};
 
@@ -104,6 +104,35 @@ fn config(a: &BenchArgs) -> Value {
             "head_audit": e.head_audit, "no_telemetry": e.no_telemetry, "precapture": name_of(&e.precapture),
         },
     })
+}
+
+/// `--checkpoint-budget` and `--max-concurrency` as `serve` and `bench` default them.
+const DEFAULT_CHECKPOINT_BUDGET: u64 = 4 << 30;
+const DEFAULT_CONCURRENCY: u32 = 8;
+
+/// What an in-process run changed of the default configuration, which SPEC.md §10 measures its gates
+/// on "unless stated". Each of these flags has an environment variable too, and that one changes a
+/// run without showing in its command. `own` are the flags the gate's protocol sets itself, `more`
+/// the further flags that shape the suite. Where the weights are kept (`--residency`, `--mlock`) and
+/// how the process starts is the machine's to choose.
+fn off_default(e: &EngineArgs, own: &[&str], more: &[(&'static str, bool)]) -> Option<String> {
+    let engine = [
+        ("--max-context", e.max_context != 131_072),
+        ("--mtp-k", e.mtp_k != 2),
+        ("--router-min-k", e.router_min_k != 6),
+        ("--router-cum-mass", e.router_cum_mass != 0.90),
+        ("--router-unpruned-blocks", e.router_unpruned_blocks != [27]),
+        ("--no-router-pruning", e.no_router_pruning),
+        ("--no-head-screen", e.no_head_screen),
+        ("--no-draft-screen", e.no_draft_screen),
+        ("--no-dual-stream", e.no_dual_stream),
+        ("--step-batch", e.step_batch != 8),
+        ("--head-audit", e.head_audit != 0),
+        ("--precapture", e.precapture == PrecaptureArg::None),
+        ("--no-telemetry", e.no_telemetry),
+    ];
+    let changed: Vec<&str> = engine.iter().chain(more).filter(|(flag, changed)| *changed && !own.contains(flag)).map(|x| x.0).collect();
+    (!changed.is_empty()).then(|| format!("the gate is measured at the default configuration, and this run changed {}", changed.join(", ")))
 }
 
 #[cfg(feature = "cuda")]
@@ -267,6 +296,47 @@ mod tests {
         assert_eq!(min_median_max(&[4.0, 1.0, 3.0, 2.0]), Some((1.0, 2.5, 4.0)));
         assert_eq!(min_median_max(&[f64::NAN, 2.0]), Some((2.0, 2.0, 2.0)));
         assert_eq!(min_median_max(&[]), None);
+    }
+
+    #[test]
+    fn a_changed_flag_is_named_unless_the_gate_sets_it() {
+        use clap::Parser;
+        let off = |extra: &[&str], own: &[&str]| {
+            let argv = ["sparkplug", "bench", "x.splug", "--suite", "decode"].iter().chain(extra);
+            let crate::cli::Command::Bench(a) = crate::cli::Cli::parse_from(argv).command else { unreachable!() };
+            assert_eq!((a.checkpoint_budget, a.max_concurrency), (DEFAULT_CHECKPOINT_BUDGET, DEFAULT_CONCURRENCY));
+            off_default(&a.engine, own, &[])
+        };
+        assert_eq!(off(&[], &[]), None, "the flags' own defaults are the default configuration");
+        // What the machine chooses, and what only says where to write, changes nothing.
+        assert_eq!(off(&["--residency", "pinned", "--mlock", "off", "--backend", "reference", "--trace-out", "t.jsonl", "--precapture", "all"], &[]), None);
+        for flag in [
+            &["--max-context", "4096"][..],
+            &["--mtp-k", "0"],
+            &["--router-min-k", "4"],
+            &["--router-cum-mass", "0.8"],
+            &["--router-unpruned-blocks", "3,27"],
+            &["--no-router-pruning"],
+            &["--no-head-screen"],
+            &["--no-draft-screen"],
+            &["--no-dual-stream"],
+            &["--step-batch", "1"],
+            &["--head-audit", "64"],
+            &["--precapture", "none"],
+            &["--no-telemetry"],
+        ] {
+            assert_eq!(off(flag, &[]), Some(format!("the gate is measured at the default configuration, and this run changed {}", flag[0])));
+            assert_eq!(off(flag, &[flag[0]]), None, "the gate's own setting");
+        }
+        let two = off(&["--no-telemetry", "--mtp-k", "0", "--max-context", "64"], &["--mtp-k"]).unwrap();
+        assert!(two.ends_with("changed --max-context, --no-telemetry"), "{two}");
+        assert_eq!(off_default(&engine_defaults(), &[], &[("--serve-arg", true), ("--max-concurrency", false)]).unwrap().matches("--").count(), 1);
+    }
+
+    fn engine_defaults() -> EngineArgs {
+        use clap::Parser;
+        let crate::cli::Command::Bench(a) = crate::cli::Cli::parse_from(["sparkplug", "bench", "x.splug", "--suite", "soak"]).command else { unreachable!() };
+        a.engine
     }
 
     #[test]

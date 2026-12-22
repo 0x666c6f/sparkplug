@@ -13,6 +13,7 @@ use sparkplug_core::engine::{Event, GenerateRequest};
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::state::CachePolicy;
 
+use super::off_default;
 use super::report::{Cmp, Criterion, Gate, Section, Table, Why};
 use super::target;
 use crate::cli::BenchArgs;
@@ -194,7 +195,8 @@ pub fn run(a: &BenchArgs) -> Result<Section> {
     ));
     let builtin = texts.iter().map(String::as_str).eq(PROMPTS);
     let full_head = a.engine.no_head_screen;
-    s.gates = vec![gate(Compared { differing, k, prompts: texts.len(), builtin, max_tokens: a.max_tokens, short, full_head }, info.unjudged())];
+    let unjudged = info.withheld(off_default(&a.engine, &["--mtp-k", "--no-head-screen"], &[]).into_iter().collect());
+    s.gates = vec![gate(Compared { differing, k, prompts: texts.len(), builtin, max_tokens: a.max_tokens, short, full_head }, unjudged)];
     let b = &mut s.body;
     b.insert("full_head".into(), json!(full_head));
     b.insert("prompt_source".into(), json!(source));
