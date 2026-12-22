@@ -18,7 +18,7 @@ one of these tags:
 | `[SCU:path]` | Read from `<spark-cu-tree>/` |
 | `[STUDY §n]` | `/tmp/spark-a-fable-study/STUDY.md`, section n |
 | `[TOOL]` | Computed by `tools/byte_budget.py` (this repository) from `[CKPT]` headers and `[W25BIN]`; reproducible with the command in §8.4 |
-| `[HF]` | Read from the files of a released model on Hugging Face: its configuration, SafeTensors headers and tokenizer ([ADR-014](ADR-014-MUSE-QWEN4.md) has the revisions) |
+| `[HF]` | Read from the files of a released model on Hugging Face: its configuration, SafeTensors headers and tokenizer ([ADR-014](ADRs/ADR-014-muse-qwen4.md) has the revisions) |
 | `[TEST]` | Asserted by a test of this repository |
 | `[ESTIMATE]` | Projection; derivation given inline |
 | `[UNVERIFIED]` | Depends on GB10/CUDA behaviour that could not be probed while this was written (the GPU was busy) |
@@ -397,7 +397,7 @@ artifact's attention is full, which is exact inside it).
 ### 4.5 Muse-Glimmer text models (`dense_gqa` with a `muse_glimmer` block)
 
 Muse-Glimmer-1.5-30B (`model_type` `muse_glimmer`) is a vision-language model whose text side is dense GQA with
-a block of its own ([ADR-014](ADR-014-MUSE-QWEN4.md) §2): RMS-normalised queries and keys, a sigmoid gate on the
+a block of its own ([ADR-014](ADRs/ADR-014-muse-qwen4.md) §2): RMS-normalised queries and keys, a sigmoid gate on the
 attention's output, a norm after each sublayer as well as before it, three layers with a sliding window to every
 one that sees everything and has no positions, normalised embeddings, and a multiplier and a softcap on the
 logits. It converts to a `dense_gqa` artifact with §4.4's roles, names, order and sections. What a table can
@@ -441,8 +441,8 @@ looked at.
 
 Qwen4-35B-A3B (`model_type` `qwen4_moe`) has 40 blocks of a recurrent mixer (Gated DeltaNet) or a sparse attention
 and an MoE of full-width SwiGLU experts, a residual of four streams that every sublayer mixes for itself, an
-n-gram table before block 1 and a draft layer. [ADR-014](ADR-014-MUSE-QWEN4.md) §3 is the model, this section is
-what an artifact holds of it. **No engine runs it yet** ([ADR-014](ADR-014-MUSE-QWEN4.md) §5.2 is the kernel work
+n-gram table before block 1 and a draft layer. [ADR-014](ADRs/ADR-014-muse-qwen4.md) §3 is the model, this section is
+what an artifact holds of it. **No engine runs it yet** ([ADR-014](ADRs/ADR-014-muse-qwen4.md) §5.2 is the kernel work
 owed): `sparkplug run` and `serve` refuse the architecture. What runs from the artifact is the model's CPU reference,
 `sparkplug_models::qwen4`.
 
@@ -492,7 +492,7 @@ Shapes are the released model's. Sources are under `model.language_model.layers.
 head.
 
 **Four rules arrange what the checkpoint has otherwise.** They let kernels that exist read this model
-([ADR-014](ADR-014-MUSE-QWEN4.md) §5.3), and change no value:
+([ADR-014](ADRs/ADR-014-muse-qwen4.md) §5.3), and change no value:
 
 1. *A mix fills whole tiles.* With `R` the residual's rank and `R'` the next multiple of 32, a `MIX_IN` has the
    checkpoint's `R` rows, zeros up to row `R'`, a row per stream for its gain, and zeros up to a multiple of 16
@@ -569,7 +569,7 @@ the one the engine stops at by itself (`ArchSpec::eos`; a server adds the others
 
 An artifact without `block` is the plain dense model of §4.4, and its parameters have none of the three.
 
-A Qwen4 MoE artifact (§4.6) stores the canonical parameters of [ADR-014](ADR-014-MUSE-QWEN4.md) §4.2, with
+A Qwen4 MoE artifact (§4.6) stores the canonical parameters of [ADR-014](ADRs/ADR-014-muse-qwen4.md) §4.2, with
 `sparkplug_arch` `qwen4_moe` or `tiny_qwen4`. Both released forms of the model give the same ones.
 
 **Converter and runtime refuse a canonical parameter they do not know**, a `block` of another kind, and one with a

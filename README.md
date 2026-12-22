@@ -243,11 +243,13 @@ Decision records:
 | [ADR-005](docs/ADRs/ADR-005-two-milestone-m1-m2-mtp-cuda-graph.md) | Exact decode first (M1), then MTP and the step graph (M2) |
 | [ADR-006](docs/ADRs/ADR-006-64-token-hybrid-kv-gdp-prefix-cache.md) | Prefix cache: positional KV plus GDP checkpoints on a 64-token grid |
 | [ADR-007](docs/ADRs/ADR-007-telemetry.md) | High-precision telemetry, on by default from M0, with a mode tag on every number |
+| [ADR-008](docs/ADRs/ADR-008-ssd-prefix-cache.md) | The prefix cache continued on an SSD, off by default (`--ssd-cache DIR`): a conversation resumes after a restart |
 | [ADR-009](docs/ADRs/ADR-009-tp2-connectx7-gpu-rdma.md) | Version 2, proposed: TP = 2 over ConnectX-7 — rank views of one artifact, all-reduce inside the step graph, fallback to TP = 1 |
 | [ADR-010](docs/ADRs/ADR-010-exl3-trellis-quantization.md) | Version 2, proposed: optional trellis recipes for routed experts, in half-bit steps |
 | [ADR-011](docs/ADRs/ADR-011-dual-runtime-profiles-moe-dense.md) | Version 2, proposed: two runtime profiles, `moe` and `dense`, resolved once per engine (`--profile`; the CPU-side plumbing is built) |
 | [ADR-012](docs/ADRs/ADR-012-200tps-c1-roofline-and-rd-plan.md) | Version 2, proposed: the GB10 roofline for 200 tok/s at c1 and the R&D plan towards it |
 | [ADR-013](docs/ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) | Version 2, proposed: an EAGLE-3 3-tap drafter, dual-stream MoE ∥ mixer step graphs, L2 load hints and MXFP4-S2 expert scales (the M2 step runs dual stream and the load hints, [M2_NOTES](docs/M2_NOTES.md) §9; the drafter and MXFP4-S2 are CPU halves) |
+| [ADR-014](docs/ADRs/ADR-014-muse-qwen4.md) | Version 3, proposed: Muse-Glimmer-1.5-30B under the `dense` profile, and Qwen4-35B-A3B's artifact and CPU reference (both on the CPU only) |
 
 ## Roadmap
 
@@ -264,8 +266,8 @@ Details: [docs/ROADMAP.md](docs/ROADMAP.md).
 
 More than 16 concurrent requests, pre-emption or priorities; tensor parallelism across two Sparks, a
 persistent SSD prefix cache, EXL3 quantization, what the `dense` runtime profile executes and the
-200 tok/s programme (version 2 tracks; `--profile` itself is built and labels every number); any
-device other than the GB10; architectures other than NemoChonk-Nano
+200 tok/s programme (version 2 tracks; `--profile` itself is built and labels every number, and the SSD
+prefix cache is built behind `--ssd-cache`); any device other than the GB10; architectures other than NemoChonk-Nano
 (the `ModelArch` trait is there for Qwen3 MoE and Llama later); vision input; a web UI; endpoints beyond
 chat completions, models, health and metrics. Full list: [SPEC §11](docs/SPEC.md).
 

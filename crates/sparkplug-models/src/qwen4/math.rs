@@ -69,7 +69,7 @@ mod tests {
 
     /// K15 turns element `i` with `i + hd / 2` by a table of `hd / 2` frequencies. Rotating a part of
     /// a head is that, bit for bit, on a head whose elements were put in another order and with zeros
-    /// for the frequencies of those that do not turn (docs/ADR-014-MUSE-QWEN4.md §5). An artifact has
+    /// for the frequencies of those that do not turn (docs/ADRs/ADR-014-muse-qwen4.md §5). An artifact has
     /// its q and k heads in that order.
     #[test]
     fn a_partial_rotation_is_a_whole_one_in_another_order() {

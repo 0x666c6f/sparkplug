@@ -299,7 +299,7 @@ fn a_batch_gives_each_stream_its_own_prompt_and_expects_its_own_text() {
         s.spawn(|| {
             let (code, verdicts, e, err, at_once) = batch(sixteen(), &[]);
             assert_eq!((code, at_once), (0, 16), "{err}");
-            is(&verdicts, &[("G-B4", "pass"), ("G-B8", "pass"), ("G-B16", "pass"), ("G-X2", "pass")]);
+            is(&verdicts, &[("G-B4", "pass"), ("G-B8", "pass"), ("G-B16", "pass"), ("G-I1", "pass")]);
             let keys: Vec<&str> = e["results"]["settings"].as_array().unwrap().iter().map(|s| s["key"].as_str().unwrap()).collect();
             assert_eq!(keys, ["c4_t0_suite", "c8_t0_suite", "c16_t0_suite"], "the batches the gates are defined on, by default");
             assert_eq!(e["results"]["solo"].as_array().unwrap().len(), 16);
@@ -309,13 +309,13 @@ fn a_batch_gives_each_stream_its_own_prompt_and_expects_its_own_text() {
         s.spawn(|| {
             let (code, verdicts, e, err, _) = batch(MockConfig { mixes_streams: true, ..sixteen() }, &[]);
             assert_eq!(code, 8, "a batch that is fast and wrong: {err}");
-            is(&verdicts, &[("G-B4", "pass"), ("G-B8", "pass"), ("G-B16", "pass"), ("G-X2", "fail")]);
+            is(&verdicts, &[("G-B4", "pass"), ("G-B8", "pass"), ("G-B16", "pass"), ("G-I1", "fail")]);
             assert!(e["gates"][3]["reason"].as_str().unwrap().starts_with("c4 pass 0 stream "), "{}", e["gates"][3]);
         });
         s.spawn(|| {
             let (code, verdicts, _, err, _) = batch(quick(), &["--concurrency", "8,16"]);
             assert_eq!(code, 4, "{err}");
-            is(&verdicts, &[("G-B8", "pass"), ("G-B16", "not judged"), ("G-X2", "not judged")]);
+            is(&verdicts, &[("G-B8", "pass"), ("G-B16", "not judged"), ("G-I1", "not judged")]);
             assert!(err.contains("the server runs at most 8 sequences at once, not 16"), "{err}");
         });
     });

@@ -10,7 +10,7 @@ results carry the gates of [SPEC §10](../../docs/SPEC.md) and [those it doesn't
   (gates G-D1 and G-D2).
 - **Batches**: c4/c8/c16 with a prompt of its own for each stream: aggregate tok/s against the
   baseline's, and each stream's text against what its prompt gets alone (gates G-B4, G-B8, G-B16
-  and G-X2).
+  and G-I1).
 - **GSM8K-300**: the baseline harness's prompt and answer extraction, per-item rows in its schema,
   exact McNemar test against the baseline's per-item results (gate G-Q1).
 - **Needle at 32K**: three depths, exact-match answers (gate G-A2).
@@ -289,14 +289,15 @@ prod-bench real-bench --url http://127.0.0.1:8000 --label sparkplug --out-dir re
 | G-D2 | the same at T = 0.6, ≥ 79.74 | as G-D1, with `--temperatures` including 0.6 |
 | G-B4, G-B8 | c4 and c8 on suite prompts, T = 0: aggregate tok/s incl. TTFT, mean of 5 warm passes ≥ 180.69 and ≥ 237.96, the baseline's historical rates | the run followed the decode protocol on suite prompts 0 to c − 1, by fingerprint, each counted as its own number of tokens, and a sparkplug server runs at least c sequences at once |
 | G-B16 | the same at c16, ≥ 237.96. Provisional: the baseline was never measured at c16, so its c8 rate stands in | as G-B4 |
-| G-X2 | c4, c8 and c16, T = 0: every stream, warm-up included, emits the text its prompt gets alone | all three batches qualify for their own gate. Only sparkplug servers: the baseline rounds differently in a batch and claims nothing |
+| G-I1 | c4, c8 and c16, T = 0: every stream, warm-up included, emits the text its prompt gets alone | all three batches qualify for their own gate. Only sparkplug servers: the baseline rounds differently in a batch and claims nothing |
 | G-Q1 | GSM8K-300: ≥ 285 correct and exact McNemar p ≥ 0.05 against the baseline's per-item rows | 300 items at concurrency 1, `max_tokens 1024`, paired with a baseline over the same items of which no request failed, and which isn't itself a sparkplug server. A request the candidate fails fails the gate, and so does a count below 285 without any pairing. |
 | G-Q2 | spark-real-bench: passes ≥ the median of the baseline's three runs − 2, and exact McNemar p ≥ 0.05 against the tasks most of them pass | the 30 tasks at temperature 0, concurrency 1 and `max_tokens 4096`, paired with three different runs of the same task set by a server that isn't sparkplug, none with a failed request. A request the candidate fails fails the gate. |
 | G-A2 | Needle at 32K: 3 / 3 | the study's three prompts, by fingerprint, each counted as 31,000 tokens or more; `max_tokens 256`, T = 0. A failed request fails the gate. |
 | G-L128, G-L512 | a context of 131,072 or 524,288 tokens: the three identifiers, 3 / 3, and no failed request. Provisional: the baseline was never asked at these lengths. TTFT and decode tok/s are reported, not gated (SPEC §4.6) | the pinned prompts, each counted as its own number of tokens |
 
 G-D1, G-D2, G-Q1, G-Q2 and G-A2 are SPEC §10's. The others are this harness's own: the specification has no
-gate yet above one stream or above 32K tokens.
+gate yet above one stream or above 32K tokens. Older results call G-I1 G-X2, which is the name of a gate
+on exactness in ADR-012.
 
 A gate that cannot be judged says why. With `--gate` the command exits 4 if any gate wasn't
 judged (or none applies) and 8 if one failed.

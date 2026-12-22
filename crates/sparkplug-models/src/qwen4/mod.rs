@@ -1,7 +1,7 @@
 //! Qwen4 MoE's text model (Qwen4-35B-A3B) on the CPU: the reference its kernels will be held to.
 //!
 //! **This is not a program the engine runs.** The engine runs kernels, and this model needs some, and
-//! slot state, that do not exist yet (docs/ADR-014-MUSE-QWEN4.md §4 and §5). It is the model in f32,
+//! slot state, that do not exist yet (docs/ADRs/ADR-014-muse-qwen4.md §4 and §5). It is the model in f32,
 //! one token at a time, over the weights of a `.splug` artifact ([`Artifact`]) or of a checkpoint
 //! (`sparkplug_format::convert::qwen4`), with every part callable by itself: a kernel's test can feed
 //! both the same numbers. `tests/qwen4.rs` holds it to what transformers computes.

@@ -42,7 +42,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Decode throughput: c1/c4/c8 on the cached 5,633-token bench prompt, 256 tokens, ignore_eos (gates G-D1, G-D2);
-    /// with --prompts suite, c4/c8/c16 on a prompt of its own for each stream (gates G-B4, G-B8, G-B16, G-X2).
+    /// with --prompts suite, c4/c8/c16 on a prompt of its own for each stream (gates G-B4, G-B8, G-B16, G-I1).
     Decode(DecodeArgs),
     /// GSM8K-300 as the baseline's harness ran it, paired against a baseline's per-item rows (gate G-Q1).
     Gsm8k(Gsm8kArgs),

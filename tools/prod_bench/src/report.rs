@@ -268,7 +268,7 @@ fn off_batch_protocol(e: &Value, setting: &Value, c: usize) -> Vec<String> {
 /// G-B4, G-B8 and G-B16: the aggregate rate of c streams on c prompts at temperature 0, against the
 /// baseline's historical rate and, in a comparison, against what the control reached there.
 ///
-/// G-X2: speed is worth nothing if the streams of a batch disturb each other. Every one of them must
+/// G-I1: speed is worth nothing if the streams of a batch disturb each other. Every one of them must
 /// emit the text its prompt gets alone. Only sparkplug claims that (the baseline's kernels round
 /// differently in a batch), so only sparkplug is judged on it.
 fn batch_gates(e: &Value) -> Vec<Gate> {
@@ -315,7 +315,7 @@ fn batch_gates(e: &Value) -> Vec<Gate> {
         };
         let batches = G_B.map(|(_, c, _)| format!("c{c}")).join(", ");
         let criterion = format!("{batches}, temperature 0: every stream emits the text its prompt gets alone");
-        out.push(Gate::new("G-X2", criterion, format!("{differing} of {streams} streams differ"), verdict, reason));
+        out.push(Gate::new("G-I1", criterion, format!("{differing} of {streams} streams differ"), verdict, reason));
     }
     out
 }
@@ -1162,12 +1162,12 @@ mod tests {
     fn a_batch_is_judged_on_its_rate_and_on_what_each_stream_says() {
         use Verdict::{Fail, NotJudged, Pass};
         let good = batch_env("sparkplug", [181.0, 238.0, 238.0]);
-        assert_eq!(verdicts(&gates(&good)), [("G-B4", Pass), ("G-B8", Pass), ("G-B16", Pass), ("G-X2", Pass)]);
+        assert_eq!(verdicts(&gates(&good)), [("G-B4", Pass), ("G-B8", Pass), ("G-B16", Pass), ("G-I1", Pass)]);
         let slow = batch_env("sparkplug", [180.6, 147.0, 237.9]);
-        assert_eq!(verdicts(&gates(&slow)), [("G-B4", Fail), ("G-B8", Fail), ("G-B16", Fail), ("G-X2", Pass)], "slow and right");
+        assert_eq!(verdicts(&gates(&slow)), [("G-B4", Fail), ("G-B8", Fail), ("G-B16", Fail), ("G-I1", Pass)], "slow and right");
         let c8 = |field: &str| format!("/results/settings/1/{field}");
         let mixed = with(&good, &[(&c8("summary/as_solo"), json!({"streams": 48, "differing": 2, "first": "pass 3 stream 5 leaves …"}))]);
-        assert_eq!(verdicts(&gates(&mixed)), [("G-B4", Pass), ("G-B8", Pass), ("G-B16", Pass), ("G-X2", Fail)], "fast and wrong");
+        assert_eq!(verdicts(&gates(&mixed)), [("G-B4", Pass), ("G-B8", Pass), ("G-B16", Pass), ("G-I1", Fail)], "fast and wrong");
         assert_eq!((gates(&mixed)[3].value.as_str(), gates(&mixed)[3].reason.as_deref()), ("2 of 168 streams differ", Some("c8 pass 3 stream 5 leaves …")));
 
         for (changed, value, reason) in [
@@ -1179,19 +1179,19 @@ mod tests {
             (c8("summary/modes"), json!(["lossy"]), "in mode lossy"),
         ] {
             let g = gates(&with(&good, &[(&changed, value.clone())]));
-            assert_eq!(verdicts(&g), [("G-B4", Pass), ("G-B8", NotJudged), ("G-B16", Pass), ("G-X2", NotJudged)], "{changed} = {value}");
+            assert_eq!(verdicts(&g), [("G-B4", Pass), ("G-B8", NotJudged), ("G-B16", Pass), ("G-I1", NotJudged)], "{changed} = {value}");
             for g in [&g[1], &g[3]] {
                 assert!(g.reason.as_ref().is_some_and(|r| r.contains(reason)), "{changed} = {value}: {:?}", g.reason);
             }
         }
         let eight_slots = gates(&with(&good, &[("/target/x_sparkplug/max_concurrency", json!(8))]));
-        assert_eq!(verdicts(&eight_slots), [("G-B4", Pass), ("G-B8", Pass), ("G-B16", NotJudged), ("G-X2", NotJudged)]);
+        assert_eq!(verdicts(&eight_slots), [("G-B4", Pass), ("G-B8", Pass), ("G-B16", NotJudged), ("G-I1", NotJudged)]);
         assert_eq!(eight_slots[2].reason.as_deref(), Some("the server runs at most 8 sequences at once, not 16"));
         let unheld = gates(&with(&good, &[(&c8("summary/as_solo"), Value::Null)]));
         assert_eq!((unheld[3].verdict, unheld[3].reason.as_deref()), (NotJudged, Some("c8 was not held against its prompts alone")));
         let mut partial = good.clone();
         partial["results"]["settings"].as_array_mut().unwrap().truncate(2);
-        assert_eq!(verdicts(&gates(&partial)), [("G-B4", Pass), ("G-B8", Pass), ("G-X2", NotJudged)]);
+        assert_eq!(verdicts(&gates(&partial)), [("G-B4", Pass), ("G-B8", Pass), ("G-I1", NotJudged)]);
         // The baseline makes no claim about its texts, and one stream makes no batch.
         assert_eq!(verdicts(&gates(&batch_env("vllm", [180.69, 237.96, 238.0]))), [("G-B4", Pass), ("G-B8", Pass), ("G-B16", Pass)]);
         assert!(gates(&with(&decode_env(111.0), &[("/config/prompts", json!("suite"))])).is_empty(), "c1 on suite prompt 0 is not G-D1");
@@ -1202,7 +1202,7 @@ mod tests {
         let candidate = batch_env("sparkplug", [185.0, 245.0, 245.0]);
         let against = |control: Value| compare(std::slice::from_ref(&control), std::slice::from_ref(&candidate)).gates;
         let g = against(batch_env("vllm", [184.0, 250.0, 240.0]));
-        assert_eq!(verdicts(&g), [("G-B4", Verdict::Pass), ("G-B8", Verdict::Fail), ("G-B16", Verdict::Pass), ("G-X2", Verdict::Pass)]);
+        assert_eq!(verdicts(&g), [("G-B4", Verdict::Pass), ("G-B8", Verdict::Fail), ("G-B16", Verdict::Pass), ("G-I1", Verdict::Pass)]);
         assert_eq!(g[1].value, "245.00 tok/s · control vllm 250.00 tok/s");
         // A slower control does not lower the floor, and an earlier sparkplug is no baseline.
         assert_eq!(against(batch_env("vllm", [100.0; 3]))[1].verdict, Verdict::Pass);

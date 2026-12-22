@@ -2,7 +2,7 @@
 //! [`Backend::read`] and [`Backend::write`].
 //!
 //! Each stands in for one launch, and is named for the kernel that should do it
-//! (docs/ADR-014-MUSE-QWEN4.md §5):
+//! (docs/ADRs/ADR-014-muse-qwen4.md §5):
 //!
 //! | Here | Kernel work owed |
 //! |---|---|

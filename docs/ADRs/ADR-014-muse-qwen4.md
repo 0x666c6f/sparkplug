@@ -2,15 +2,15 @@
 
 **Status:** proposed (2026-12-22). Version 3. **Built with this ADR, on the CPU:** Muse-Glimmer's text model
 as a `dense_gqa` artifact and program (§2); the reader of both models' `tokenizer.json`
-([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §5.2) and the renderers of their chat formats
-([API_AND_CLI.md](API_AND_CLI.md) §6.4); and for Qwen4 a strict reader of both released checkpoint forms, a
+([WEIGHT_FORMAT.md](../WEIGHT_FORMAT.md) §5.2) and the renderers of their chat formats
+([API_AND_CLI.md](../API_AND_CLI.md) §6.4); and for Qwen4 a strict reader of both released checkpoint forms, a
 `.splug` form with its converter (§4), and an f32 reference of the whole text model, its n-gram layer and its
 draft layer, which runs from a checkpoint or from an artifact (§3). **Specified, not built:** the kernels both
 models need, and the program that would run Qwen4 on them (§5). **Nothing here has run on a GPU, and nobody has
 converted or run the released weights here.** Parameters, names, types and shapes come from the released files'
 configuration and headers; of their payload only Qwen4's hash constants and one scale were read. The numbers come
 from a tiny checkpoint of each architecture that transformers ran too. **Both checkpoints convert as released, as
-far as their headers and their tokenizers show** (§2.3, §4.1). Tags as in [SPEC.md](SPEC.md), plus:
+far as their headers and their tokenizers show** (§2.3, §4.1). Tags as in [SPEC.md](../SPEC.md), plus:
 
 | Tag | Meaning |
 |---|---|
@@ -82,7 +82,7 @@ logits = 20 · tanh(0.19612 · W_head · (rms(h, ε) · w_final) / 20)      afte
 | Sliding window | — | host math in the sliding layers; K16 runs the global ones |
 | Output multiplier, softcap | — | host math after K13 |
 
-[WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.5 and §5.1 are the exact layout. The vision tower (809 tensors) is left
+[WEIGHT_FORMAT.md](../WEIGHT_FORMAT.md) §4.5 and §5.1 are the exact layout. The vision tower (809 tensors) is left
 out by name, and any other tensor the converter does not read is an error.
 
 ### 2.2 How it was checked
@@ -108,7 +108,7 @@ its tokenizer, the model's chat format, its end of turn `[TEST]`.
 
 **One token per step is about 15 tokens per second at best.** The dense profile's windows are what makes this
 model usable: a pass over 8 rows reads the weights once, like a pass over one, and 16 are planned
-([ADR-011](ADRs/ADR-011-dual-runtime-profiles-moe-dense.md)).
+([ADR-011](ADR-011-dual-runtime-profiles-moe-dense.md)).
 
 **Three quarters of the KV rows die young.** 39 of the 52 layers never look back more than 2,048 positions, and
 the arena keeps all their rows. A context of 131,072 tokens costs 6.98 GB per slot; with a ring of 2,048
@@ -283,7 +283,7 @@ stored is not in it: both releases give the same object `[TEST]`.
 | `SectionKind` | 21 | `NGRAM`: not `HOT`, never copied by a residency tier |
 | `TensorRole` | 0x00A0–0x00AE | fifteen that no other model has: the mixes of the residual, the norms and the index of the attention, the n-gram layer, the draft layer's projections and norms |
 
-**[WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.6 is the list of tensors**, with shape, format and source of each. Every
+**[WEIGHT_FORMAT.md](../WEIGHT_FORMAT.md) §4.6 is the list of tensors**, with shape, format and source of each. Every
 role that NemoChonk-Nano or Muse-Glimmer has keeps its meaning, with this model's shapes: the recurrent mixer has
 the `GDP_*` roles, the attention `ATTN_QKV` with its gate last, as in Muse. The draft layer's block is layer 40, as
 NemoChonk-Nano's drafter is. The released model has 662 tensors `[TEST]`.
@@ -292,8 +292,8 @@ NemoChonk-Nano's drafter is. The released model has 662 tensors `[TEST]`.
 
 The released bytes, concatenated: 2,097,152 codes of gate and up projection, 512 B of scales, 1,048,576 codes of the
 down projection, 256 B of scales; 3,146,496 B, padded to a stride of 3,149,824 (769 pages). A weight is
-`e4m3(code) · scale[row / 128, column / 128]` ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §6.9). A 128-byte load of one row
-has exactly one scale, so the stock order already obeys the whole-lines rule of [CUDA_KERNELS.md](CUDA_KERNELS.md)
+`e4m3(code) · scale[row / 128, column / 128]` ([WEIGHT_FORMAT.md](../WEIGHT_FORMAT.md) §6.9). A 128-byte load of one row
+has exactly one scale, so the stock order already obeys the whole-lines rule of [CUDA_KERNELS.md](../CUDA_KERNELS.md)
 §1.2.
 
 ### 4.5 The n-gram table
@@ -335,13 +335,13 @@ Of the target's weights, K = 0. The last two columns use the converter's own til
 | tok/s at 233 GB/s `[ROOFLINE]` | 40 | 90 | 108 |
 
 The launches are counted from the program of §3: 15 per recurrent block, 17 per sparse one, and 10 outside.
-M1 measured 6–11 µs of fixed cost per launch where the model says 2.5 ([CUDA_KERNELS.md](CUDA_KERNELS.md) §1.3),
+M1 measured 6–11 µs of fixed cost per launch where the model says 2.5 ([CUDA_KERNELS.md](../CUDA_KERNELS.md) §1.3),
 so these are the step model's figures, not a forecast.
 
 - **Stock FP8 is a slow way to run this model.** The release leaves everything but experts and table in BF16,
   and that is 4.6 of the 5.6 GB.
 - **A row more costs a lot.** Its experts are up to 1,007 MB, 42% of the weights of a K = 0 step;
-  NemoChonk-Nano's are 205–379 MB of 3,070 ([ADR-012](ADRs/ADR-012-200tps-c1-roofline-and-rd-plan.md)). With
+  NemoChonk-Nano's are 205–379 MB of 3,070 ([ADR-012](ADR-012-200tps-c1-roofline-and-rd-plan.md)). With
   the draft pass and a 44,800-row draft head like NemoChonk-Nano's, a step with one draft reads 1.25 GB more
   than one without: **a draft pays when it is accepted about every other time** `[ESTIMATE: 1,249 ÷ 2,580 MB,
   no expert shared between rows]`. Longer windows need better than that, so K stays small, as the `moe` profile
@@ -362,7 +362,7 @@ machine for everything else.
 
 - KV rows are BF16 because the reference's are: 692 MB at 32,768 tokens, 5.5 GB at 262,144.
 - The recurrent states are 62.9 MB of the 64.5. The 4 GiB checkpoint budget of
-  [ADR-006](ADRs/ADR-006-64-token-hybrid-kv-gdp-prefix-cache.md) holds 66 checkpoints instead of 151.
+  [ADR-006](ADR-006-64-token-hybrid-kv-gdp-prefix-cache.md) holds 66 checkpoints instead of 151.
 - **An index key cannot be taken apart.** It is the norm of a mean of four, so going back into the middle of a
   group needs the raw keys of its tokens: 768 B per sparse block, part of the figure above. On the 64-token grid
   no group is ever unfinished.
@@ -437,7 +437,7 @@ The converter does all three. The reference, which reads an artifact, undoes the
 | G-QW1 | CPU | both released inventories, the hash constants, and transformers' logits, groups and rows on the fixture | **passed** |
 | G-QW2 | CPU | a `.splug` of the fixture, run by a program on the reference backend, gives what `models::qwen4` gives on the same (INT4) weights | half: `models::qwen4` runs from the `.splug` `[TEST]`. The program is open |
 | G-QW3 | GPU | each kernel of §5.2 against its part of `models::qwen4` | open |
-| G-QW4 | GPU | the harnesses of G-Q1 and G-Q2 ([SPEC.md](SPEC.md) §10), `int4-fp8` paired with the stock form instead of the baseline: McNemar p ≥ 0.05 on both. The KL per token is reported with the residual mixes alone in INT4; they stay BF16 if they are what fails | open |
+| G-QW4 | GPU | the harnesses of G-Q1 and G-Q2 ([SPEC.md](../SPEC.md) §10), `int4-fp8` paired with the stock form instead of the baseline: McNemar p ≥ 0.05 on both. The KL per token is reported with the residual mixes alone in INT4; they stay BF16 if they are what fails | open |
 | G-QW5 | CPU | 16 random rows of the mapped table, resident and cold: p99 below the time of block 0 (0.3 ms `[ESTIMATE]`) | open: needs the table |
 | G-QW6 | GPU, CPU | the draft layer's acceptance on real prompts is above the break-even of §4.6: the target's streams captured on the device, the draft layer run by `models::qwen4` | open |
 | G-QW7 | CPU | the released FP8 checkpoint converts and `--verify` holds it to its source; 56,133,456,128 B of tensors | open: needs the weights. The plan is held to the released headers `[TEST]` |
@@ -445,7 +445,7 @@ The converter does all three. The reference, which reads an artifact, undoes the
 ## 7. Order of work
 
 1. ~~A `tokenizer.json` reader (CPU).~~ **Done.** Llama-3's file is of the family it reads; what a plain dense
-   model lacks is a chat format other than Mistral's ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.4).
+   model lacks is a chat format other than Mistral's ([WEIGHT_FORMAT.md](../WEIGHT_FORMAT.md) §4.4).
 2. **K03's two epilogues** (GPU). Every model in this ADR needs them.
 3. **K15, K16 and K13 for Muse** (GPU, G-MG3), then G-MG4. Muse is a dense program that already runs, so this is
    the shortest way to a second stock model.
@@ -465,7 +465,7 @@ The converter does all three. The reference, which reads an artifact, undoes the
 | Host math for Muse on a device | four round trips per layer and token |
 | **Qwen4 as a program of its own over shared kernel families** | **chosen** |
 | Qwen4 inside `HybridArch` | that program is built on NemoChonk's inventory: three streams, latent MoE, shortcut reads. Nearly every launch would sit behind a switch |
-| An artifact of Qwen4 only once its kernels exist | a kernel's test needs the tensors it will be given and a reference on the same ones. Version 1.0 lets sections, roles and formats be added ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §3.1), and no other branch had taken the ids |
+| An artifact of Qwen4 only once its kernels exist | a kernel's test needs the tensors it will be given and a reference on the same ones. Version 1.0 lets sections, roles and formats be added ([WEIGHT_FORMAT.md](../WEIGHT_FORMAT.md) §3.1), and no other branch had taken the ids |
 | **The FP8 release as the source** | **chosen** |
 | The BF16 release as the source | 112.8 GB to read, and its experts would have to be quantized here: another model than either release. It stays readable, to compare with |
 | INT4 experts by default | 425 MB less per token `[TEST]`, but requantized without calibration. A recipe for later, behind G-QW4 |
@@ -481,7 +481,7 @@ The converter does all three. The reference, which reads an artifact, undoes the
 - **A chat with either model needs two things from its server:** the other ids of `eos_token_ids` as stop tokens
   of the request (the engine stops by itself on the first one only; a Muse turn ends on 200008, which is the
   second), and the model's chat format. `sparkplug_format::chat` renders both formats, held to the models' own
-  renderers `[TEST]` ([API_AND_CLI.md](API_AND_CLI.md) §6.4). The server and the CLI do not call it yet, and
+  renderers `[TEST]` ([API_AND_CLI.md](../API_AND_CLI.md) §6.4). The server and the CLI do not call it yet, and
   nobody has written the parsers of the models' output.
 - **On any backend but the reference one, Muse is refused**, by the names of the missing kernels.
 - Qwen4 has an artifact, a reference that runs from it and golden numbers, and no program: **an engine refuses its
@@ -489,7 +489,7 @@ The converter does all three. The reference, which reads an artifact, undoes the
   it is for fixtures.
 - The converter refuses a checkpoint with a tensor it does not read, for every dense model, not only for these.
 - The dense rotation is now read from every spelling the released files use, YaRN included
-  ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.4, §5.1). **An artifact converted before that from a transformers-5
+  ([WEIGHT_FORMAT.md](../WEIGHT_FORMAT.md) §4.4, §5.1). **An artifact converted before that from a transformers-5
   `config.json` or from a Mistral `params.json` with `yarn` may hold the wrong frequencies**; `--verify` with
   its checkpoint tells.
 - `[UNVERIFIED]`: every speed in this ADR; the quality of INT4 in the residual mixes; the latency of the n-gram

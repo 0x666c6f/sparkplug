@@ -1,5 +1,5 @@
 //! The 3-tap drafter end to end on synthetic tensors with the HF names and layout (ADR-013 gate
-//! G-E1): HF tensors → `.splug` → loader → reference forward, against the same forward on the HF
+//! G-TAP1): HF tensors → `.splug` → loader → reference forward, against the same forward on the HF
 //! values directly.
 use std::collections::HashMap;
 

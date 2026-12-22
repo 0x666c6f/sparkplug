@@ -4,7 +4,7 @@
 //!
 //! - [`decode`]: c1/c4/c8 decode on the cached 5,633-token bench prompt, 256 tokens with
 //!   `ignore_eos`, decode-only tok/s = 255 · c ÷ (t_last − t_first), TTFT, ITL p50/p95/p99 (G-D1,
-//!   G-D2); or c4/c8/c16 with a prompt of its own for each stream (G-B4, G-B8, G-B16, G-X2).
+//!   G-D2); or c4/c8/c16 with a prompt of its own for each stream (G-B4, G-B8, G-B16, G-I1).
 //! - [`gsm8k`]: GSM8K-300 with the baseline harness's prompt, extraction and paired McNemar (G-Q1).
 //! - [`needle`]: Needle at 32K, three depths (G-A2).
 //! - [`long`]: Needle and decode in a context of 131,072 or 524,288 tokens (G-L128, G-L512).

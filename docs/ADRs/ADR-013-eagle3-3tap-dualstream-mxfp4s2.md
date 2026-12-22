@@ -149,7 +149,7 @@ from the commit row, chains K − 1 passes and truncates the chained KV rows aft
 
 `convert` maps the HF tensors onto the converter's MTP inventory at the recipe's precisions, so the
 drafter keeps the format family of the existing MTP block. `Precision::Bf16` keeps every matrix BF16 for
-the acceptance A/B of G-E3.
+the acceptance A/B of G-TAP3.
 
 | sparkplug tensor | Role | Format | Shape | Bytes | From |
 |---|---|---|---|---:|---|
@@ -167,7 +167,7 @@ the acceptance A/B of G-E3.
 The overlay is 77.5 MB, of which 16.4 MB is new. Three F32 qscales are checked to be powers of two and
 then dropped, because the INT4 quantizer derives its own scales: `mtp_linear` and shared `w1`/`w2`.
 **Loader rule:** `fc_3tap` is used only when `MtpTaps` is present and equals the taps the trunk captures.
-A drafter without it is the plain MTP drafter. Seven integration tests cover the path (G-E1, passed):
+A drafter without it is the plain MTP drafter. Seven integration tests cover the path (G-TAP1, passed):
 HF layout → `.splug` (`ImageBuilder`) → reader checks → loader → forward equals the forward on the HF
 values bit for bit. The loader refuses wrong taps, missing tensors and wrong formats. MXFP4-S2 drafter
 experts change no draft.
@@ -195,7 +195,7 @@ published value), or ≥ 2.67 `[ESTIMATE]` (+14.8%). 180 tok/s needs 3.37 `[ROOF
 a high-acceptance category, not an average. At K = 2 even full acceptance stays under 180. With
 π_j = 0.9^j at K = 4 (text the drafter almost always predicts) the roofline passes 195. "130–180+ tok/s on one Spark"
 therefore means **≈ 113–124 on average with this drafter and these weights, and 130–200 on predictable
-categories** `[ROOFLINE]`. A higher average needs a better drafter (G-E3 measures what this one does on
+categories** `[ROOFLINE]`. A higher average needs a better drafter (G-TAP3 measures what this one does on
 sparkplug's trunk), TP = 2 ([ADR-009](ADR-009-tp2-connectx7-gpu-rdma.md)), or lossy levers this ADR
 does not propose.
 
@@ -268,7 +268,7 @@ wall. The loaded drafter equals the HF values put through the converter's quanti
 and drafts bit for bit like them. On synthetic rows through a synthetic head (not trunk activations),
 the stored formats move the first draft's normalized output to cosine 0.963 against the BF16 values,
 and the third draft's token changes. That is a sensitivity check, not an acceptance number
-`[MEASURED, synthetic]`. G-E3 measures acceptance.
+`[MEASURED, synthetic]`. G-TAP3 measures acceptance.
 
 **On `nemochonk-nano.splug`** `[ESTIMATE]`: the output is the base plus 16.4 MB of new tensors, rounded
 up to the 2 MiB section alignment; `--dry-run` prints the exact size. The graft reads the base once,
@@ -281,7 +281,7 @@ the converter puts them, and it does not look for `MtpFc3Tap` / `MtpTaps`. A 3-t
 drafts with the fine-tuned block fed `fin`, not `h_fused`. Speculation stays lossless: through
 `sparkplug run`, the K = 2 tokens of a grafted tiny artifact equal its K = 0 tokens (`tests/eagle3_graft.rs`
 in `sparkplug-cli`). But that acceptance is not this drafter's, because the block was trained with its
-fusion. G-E3 needs §8.4. K = 3 also needs the engine's bound raised: `--mtp-k` and `x_mtp_k` stop at 2.
+fusion. G-TAP3 needs §8.4. K = 3 also needs the engine's bound raised: `--mtp-k` and `x_mtp_k` stop at 2.
 
 ## 3. Dual-stream MoE ∥ mixer capture
 
@@ -324,7 +324,7 @@ The validator works over ops in issue order, the way stream capture builds the g
   stream. That is two per block: the router after the fork and `shared_w2` after the join. How capture
   treats mixed programmatic and event in-edges is `[UNVERIFIED]` on CUDA 13, so these are warnings.
 
-G-D1 (passed, CPU) covers it. `Split::DUAL` validates over GDP and DSA blocks, with and without L4, and
+G-DS1 (passed, CPU) covers it. `Split::DUAL` validates over GDP and DSA blocks, with and without L4, and
 one stream needs no edges. Each wrong variant is caught where it should be:
 
 | Variant | Found |
@@ -361,7 +361,7 @@ per DSA mixer, and the bound shrinks to about −1.29 ms at K = 2 and −1.34 ms
 step of §2.5 then goes from 20.55 to about 19.2 ms, about 121 tok/s at the published acceptance
 `[ESTIMATE, best case]`. The bound is for kernels at the step model. At M1 most matrices ran below 225 GB/s
 (85 to 213 GB/s by matrix, the head at 224 `[MEASURED: M1_NOTES.md §3]`), so an overlap measured on such
-kernels can win more, and the excess shrinks as they improve. G-D2 therefore measures after L4 and the
+kernels can win more, and the excess shrinks as they improve. G-DS2 therefore measures after L4 and the
 hints.
 
 Four things can take it away:
@@ -419,7 +419,7 @@ scale bytes of fallback rows only. `transcode` (MXFP4 → S2) and `to_mxfp4` (S2
 inverses. `verify_record` rejects a changed S2 byte or non-zero padding, and `validate_desc` rejects any
 descriptor whose shape, stride, offsets, `aux` or group disagree.
 
-G-S1 (passed, CPU, 12 tests) covers it. Decoded exponents are bit-identical to the original bytes for
+G-MX1 (passed, CPU, 12 tests) covers it. Decoded exponents are bit-identical to the original bytes for
 the real geometry and two small ones, including NaN exponents (255) and forced fallbacks. A real-geometry
 expert forward into a 64-way softmax gives a **KL of exactly 0.0**. A format-22 image passes the reader's
 checks and its expert rule, and `to_mxfp4` gives back the original bytes.
@@ -442,7 +442,7 @@ The reference's numbers against these:
 - **"0.78 GiB VRAM"** is the S2 tables of 28 layers (28 × 512 × 58,112 B = 0.776 GiB). Ours is larger
   (0.85 GiB for 29 layers) because the record keeps the MXFP4 bytes for fallbacks and pages its tail.
 - **"564,224 routed expert rows"** is not this model's row count, 29 × 512 × (4,096 + 768) = 72.2 M.
-  The packable fraction is G-S2's to measure.
+  The packable fraction is G-MX2's to measure.
 - **"0.00000 KL"** is what exact exponents give. The reference's own table shows 0.00037 for "strict
   BF16 + MXFP4-S2 + 3-tap", which must come from something other than the scales.
 
@@ -495,30 +495,33 @@ efficient on GB10, and whether 256-bit loads stream faster than 128-bit ones, is
 
 ## 6. Gates
 
+Until December 2026 the gates G-TAP, G-MX and G-DS were called G-E, G-S and G-D here, names that
+[SPEC.md](../SPEC.md) §10 and [ADR-010](ADR-010-exl3-trellis-quantization.md) use for other gates.
+
 | Gate | Where | Passes when | Status |
 |---|---|---|---|
-| G-E1 | CPU | HF layout → `.splug` → loader → forward equals the forward on the HF values; the real headers match the inventory; the stock file's payload: SHA-256, metadata, scales (§2.6) | **passed** |
-| G-E4 | CPU | the published file grafts (`convert --base … --eagle3 …`): `verify` passes, every other section keeps its digest, the loaded drafter is the HF values through the converter's quantizers bit for bit, and a plain graft is the conversion of the patched checkpoint | **passed** on a synthetic base with the real drafter interface; on `nemochonk-nano.splug`: the first step of §8.7 |
-| G-E2 | GPU | the CUDA drafter (captures, fusion, MTP body) matches `forward.rs` bit for bit on the synthetic artifact | open |
-| G-E3 | GPU | on the bench prompt, with the INT4 and the BF16 `fc_3tap`: `E[L]`₂ beats the MTP head by ≥ 0.43%, and K = 3 beats the MTP head's K = 2 L1–L4 tok/s by ≥ 2% measured (the estimate is +1.9%) | open |
-| G-S1 | CPU | exponents bit-identical, KL exactly 0, `.splug` round trip | **passed** |
-| G-S2 | CPU | packable fraction over the real 29 × 512 MXFP4 experts (`PackStats`) ≥ 99.9% | open (needs the checkpoint, read-only) |
-| G-S3 | GPU | K08 with format 22 decodes the same exponents as `decode_exponents`; recipe `mxfp4` K = 2 step −0.19 ms or better (half the roofline) | open |
-| G-D1 | CPU | the split validates; every variant of §3.2 is caught | **passed** |
-| G-D2 | GPU | the dual-stream graph captures and instantiates, its outputs equal the one-stream graph's bit for bit, and the step is ≥ 2% faster after L4 and the hints; otherwise not built | open |
+| G-TAP1 | CPU | HF layout → `.splug` → loader → forward equals the forward on the HF values; the real headers match the inventory; the stock file's payload: SHA-256, metadata, scales (§2.6) | **passed** |
+| G-TAP4 | CPU | the published file grafts (`convert --base … --eagle3 …`): `verify` passes, every other section keeps its digest, the loaded drafter is the HF values through the converter's quantizers bit for bit, and a plain graft is the conversion of the patched checkpoint | **passed** on a synthetic base with the real drafter interface; on `nemochonk-nano.splug`: the first step of §8.7 |
+| G-TAP2 | GPU | the CUDA drafter (captures, fusion, MTP body) matches `forward.rs` bit for bit on the synthetic artifact | open |
+| G-TAP3 | GPU | on the bench prompt, with the INT4 and the BF16 `fc_3tap`: `E[L]`₂ beats the MTP head by ≥ 0.43%, and K = 3 beats the MTP head's K = 2 L1–L4 tok/s by ≥ 2% measured (the estimate is +1.9%) | open |
+| G-MX1 | CPU | exponents bit-identical, KL exactly 0, `.splug` round trip | **passed** |
+| G-MX2 | CPU | packable fraction over the real 29 × 512 MXFP4 experts (`PackStats`) ≥ 99.9% | open (needs the checkpoint, read-only) |
+| G-MX3 | GPU | K08 with format 22 decodes the same exponents as `decode_exponents`; recipe `mxfp4` K = 2 step −0.19 ms or better (half the roofline) | open |
+| G-DS1 | CPU | the split validates; every variant of §3.2 is caught | **passed** |
+| G-DS2 | GPU | the dual-stream graph captures and instantiates, its outputs equal the one-stream graph's bit for bit, and the step is ≥ 2% faster after L4 and the hints; otherwise not built | open |
 | G-L1 | CPU | every generated form assembles; the SASS keeps the hint; the blueprint header compiles | **passed** |
 | G-L2 | GPU | per kernel (K03, K06/K08, K05, K13) A/B: ≥ 1% faster, else that kernel keeps plain loads | open |
 
 ## 7. Order of work
 
-1. **G-S2 (CPU)**: run `PackStats` over the checkpoint's experts, read-only. It decides whether
+1. **G-MX2 (CPU)**: run `PackStats` over the checkpoint's experts, read-only. It decides whether
    MXFP4-S2 is worth a kernel.
 2. **L2 hints in K03 (GPU, G-L2)**: one kernel, one A/B, no format change. It is the cheapest
    experiment and it calibrates §3's bound.
-3. **MXFP4-S2 in K08 (GPU, G-S3)**, for the drafter's experts and recipe `mxfp4`.
-4. **The 3-tap drafter (GPU, G-E2, G-E3)**: the artifact from the graft (§8.7), then captures, fusion,
-   loader. G-E3 decides K = 3.
-5. **Dual stream (GPU, G-D2)** last. Its gain overlaps with steps 2 and L4. It needs graphs on the c1
+3. **MXFP4-S2 in K08 (GPU, G-MX3)**, for the drafter's experts and recipe `mxfp4`.
+4. **The 3-tap drafter (GPU, G-TAP2, G-TAP3)**: the artifact from the graft (§8.7), then captures, fusion,
+   loader. G-TAP3 decides K = 3.
+5. **Dual stream (GPU, G-DS2)** last. Its gain overlaps with steps 2 and L4. It needs graphs on the c1
    path, which exist since `c3bc99f`.
 
 ## 8. CUDA patch blueprint (for the GPU worker, on main)
@@ -587,7 +590,7 @@ order.
 - **Decode:** the codes and their offsets are identical, and `SpkWeight.aux` is the S2 offset. W1: one
   `u64` load per row before the K loop replaces 24 scale bytes, and only fallback rows (bit 56) read
   their bytes. W2: lane `l` loads its delta byte once, and the row's base is one byte. The decode must
-  equal `sparkplug_mxfp4s2::record::decode_exponents` (G-S3).
+  equal `sparkplug_mxfp4s2::record::decode_exponents` (G-MX3).
 
 ### 8.6 L2 hints
 
@@ -611,7 +614,7 @@ sparkplug convert --base $A/nemochonk-nano.splug --eagle3 $D/eagle3_v7_stock_wil
   -o $A/nemochonk-nano-eagle3.splug --reproducible --dry-run
 sparkplug convert --base $A/nemochonk-nano.splug --eagle3 $D/eagle3_v7_stock_wild_full3600.safetensors \
   -o $A/nemochonk-nano-eagle3.splug --reproducible
-# The BF16 fusion for G-E3's A/B.
+# The BF16 fusion for G-TAP3's A/B.
 sparkplug convert --base $A/nemochonk-nano.splug --eagle3 $D/eagle3_v7_stock_wild_full3600.safetensors \
   -o $A/nemochonk-nano-eagle3-fcbf16.splug --reproducible --eagle3-fc bf16
 
@@ -630,12 +633,12 @@ Then, on the device:
 
 1. **Before §8.4:** `sparkplug bench $A/nemochonk-nano-eagle3.splug --suite exactness` and `--suite decode`
    run the fine-tuned block without its fusion. Speculation stays lossless, but the acceptance is not
-   G-E3's (§2.6). It is a smoke test that the grafted artifact loads and binds on the GB10.
-2. **G-E2:** the captures, the fusion epilogue and the load rule of §8.4. Check them against
+   G-TAP3's (§2.6). It is a smoke test that the grafted artifact loads and binds on the GB10.
+2. **G-TAP2:** the captures, the fusion epilogue and the load rule of §8.4. Check them against
    `forward::unit_rms_bf16`, `forward::Taps::capture` / `hcat`, `forward::fuse`, `forward::block` and
    `forward::draft` on the synthetic artifacts that `tests/parity.rs` and `tests/graft.rs` write.
    `sparkplug_eagle3::fixture::base_artifact` and `fixture::safetensors` make more.
-3. **G-E3:** `bench --suite decode` with `--mtp-k 2` and, once the engine allows it, K = 3, on
+3. **G-TAP3:** `bench --suite decode` with `--mtp-k 2` and, once the engine allows it, K = 3, on
    `nemochonk-nano.splug` (the MTP head), `nemochonk-nano-eagle3.splug` and
    `nemochonk-nano-eagle3-fcbf16.splug`.
 
@@ -648,12 +651,12 @@ plan alone. `splug::load(store, &arch)` returns the drafter weights the CPU forw
 | Option | Why not |
 |---|---|
 | **3-tap drafter from the published stock file, INT4 `fc_3tap`, all trunk-paired rows, K = 3** | **chosen** |
-| BF16 `fc_3tap` | 56.6 MB instead of 16.4 MB per step (+0.18 ms `[ROOFLINE]`); kept as `--eagle3-fc bf16` (and `Precision::Bf16` on the CPU) to measure the INT4 loss in G-E3 |
+| BF16 `fc_3tap` | 56.6 MB instead of 16.4 MB per step (+0.18 ms `[ROOFLINE]`); kept as `--eagle3-fc bf16` (and `Precision::Bf16` on the CPU) to measure the INT4 loss in G-TAP3 |
 | MXFP8 `fc_3tap` | 29.2 MB; only if INT4 loses acceptance and BF16 is too slow (`--eagle3-fc mxfp8`) |
 | The Blackfrost file | trained against another checkpoint |
-| Train our own drafter on the W25 trunk | the right answer if G-E3 finds the stock file degraded by W25's hidden states; out of scope for CPU work |
+| Train our own drafter on the W25 trunk | the right answer if G-TAP3 finds the stock file degraded by W25's hidden states; out of scope for CPU work |
 | **Two streams, routed path on the side, join before `shared_w2`** | **chosen** |
-| Router on a third stream | 195 µs against 203 µs `[MEASURED: M1_NOTES.md §5.2]`, for one more fork/join and a 3 MB kernel; after the two-stream split if G-D2 leaves room |
+| Router on a third stream | 195 µs against 203 µs `[MEASURED: M1_NOTES.md §5.2]`, for one more fork/join and a 3 MB kernel; after the two-stream split if G-DS2 leaves room |
 | Overlap consecutive blocks | `xb`, the route buffers and `lat_up` are reused per block: the validator reports the races |
 | **MXFP4-S2 stored in the artifact (format 22)** | **chosen** |
 | Derive the S2 tables at load (the reference's "zero files") | 0.86 GB (29 × 512 × 58,112 B) allocated and computed at every start; breaks the zero-copy load of [ADR-002](ADR-002-gb10-unified-memory-mmap-format.md) and its checksums |
@@ -700,7 +703,7 @@ there is +6.6%.
 **2. The drafter claims +14.6% `E[L]`. Why do you get no gain at K = 2?** The claim is relative to the
 reference's MTP head, at K up to 5, on its held-out set. The file's own numbers give 2.055 at K = 2,
 which is sparkplug's live MTP figure, 2.054, though not on the same prompts. The gain grows with K, but
-so does the step (§2.5): K = 3 wins by about 2% `[ESTIMATE]` and K = 4 already loses some of it. G-E3
+so does the step (§2.5): K = 3 wins by about 2% `[ESTIMATE]` and K = 4 already loses some of it. G-TAP3
 measures both on our prompt; nothing here assumes the claim.
 
 **3. The validator reasons about bytes, not time. Could a graph still race?** A captured graph orders
@@ -710,7 +713,7 @@ allocation today; an arena that reuses bytes must declare its ranges in the IR.
 
 **4. The bound is 7.6% and M1 measured 6%. Why build the dual stream last?** Because the 7.6% is the
 whole gap between the step model and the roofline on those blocks. L4 removes launch gaps from the same
-gap, and the hints chase the same bandwidth. After both, the overlap may have under 2% left, and G-D2
+gap, and the hints chase the same bandwidth. After both, the overlap may have under 2% left, and G-DS2
 does not build it then. It is also the riskiest change: two streams, two persistent-grid
 co-residencies, new capture semantics.
 
@@ -719,7 +722,7 @@ proven: the decoded exponents equal the original bytes for every row, fallbacks 
 receives identical weights. Whatever produced 0.00037 in the reference, it was not the packing.
 
 **6. What if the real checkpoint has many fallback rows?** The format stays exact; only the saving
-shrinks, linearly in the packed fraction. G-S2 measures that on CPU before any kernel work.
+shrinks, linearly in the packed fraction. G-MX2 measures that on CPU before any kernel work.
 
 **7. Why evict-first on weights the next step reads again?** A step streams 4 GB through a 24 MiB L2,
 so no weight line survives to the next step either way. Evict-first decides what else survives within

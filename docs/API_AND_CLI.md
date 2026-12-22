@@ -531,7 +531,7 @@ reasoning keeps its trailing spaces ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §7).
 
 #### Muse-Glimmer and Qwen4
 
-The two stock models of [ADR-014](ADR-014-MUSE-QWEN4.md) have chat formats of their own, which
+The two stock models of [ADR-014](ADRs/ADR-014-muse-qwen4.md) have chat formats of their own, which
 `sparkplug_format::chat` renders: `ChatFormat::of` says which one an artifact's model speaks,
 `Request::from_json` reads the fields of §6.1 that a prompt is made of. **The server and the CLI do not call it
 yet:** for such a model the server puts the messages' bare text one after the other (`ChatDialect::Raw`), and

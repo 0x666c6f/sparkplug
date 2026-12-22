@@ -1,4 +1,4 @@
-//! The canonical parameters of a Qwen4 MoE model (docs/ADR-014-MUSE-QWEN4.md §4), as
+//! The canonical parameters of a Qwen4 MoE model (docs/ADRs/ADR-014-muse-qwen4.md §4), as
 //! `sparkplug_format::convert::qwen4` writes them.
 use serde_json::{Map, Value};
 use sparkplug_core::error::ArchError;

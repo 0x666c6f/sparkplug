@@ -12,7 +12,7 @@
 //!
 //! This is the hybrid's GDP mixer with one key per head: K09's step for `householder = 1`, except
 //! that a key head serves two value heads here, that the norm comes before the gate, and that the
-//! gate is a sigmoid (docs/ADR-014-MUSE-QWEN4.md §5).
+//! gate is a sigmoid (docs/ADRs/ADR-014-muse-qwen4.md §5).
 use sparkplug_core::error::ArchError;
 use sparkplug_core::numerics::{sigmoid, silu, softplus};
 

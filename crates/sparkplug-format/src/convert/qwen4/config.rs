@@ -237,7 +237,7 @@ impl Config {
         })
     }
 
-    /// What a program reads (`docs/ADR-014-MUSE-QWEN4.md` §4). Nothing in it depends on how the
+    /// What a program reads (`docs/ADRs/ADR-014-muse-qwen4.md` §4). Nothing in it depends on how the
     /// checkpoint stores its weights.
     pub fn to_canonical(&self) -> Value {
         let (d, a, m) = (&self.delta_net, &self.attention, &self.moe);

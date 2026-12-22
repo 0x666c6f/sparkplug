@@ -1,5 +1,5 @@
 //! MXFP4-S2 against MXFP4: bit-identical weights, a KL divergence of exactly 0, and a `.splug`
-//! round trip through the reader's checks (ADR-013 gate G-S1).
+//! round trip through the reader's checks (ADR-013 gate G-MX1).
 use sparkplug_core::layouts::{mxfp4_expert_decode, ExpertGeom};
 use sparkplug_core::numerics::clamped_relu2_f32;
 use sparkplug_core::weights::{TensorFormat, TensorRole, WeightStore};
