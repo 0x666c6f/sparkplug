@@ -244,12 +244,19 @@ against theirs.
 - **What it says.** First a grid, streams × K, of tok/s including TTFT. Each cell has its change
   against the reference, the fastest K of a row is bold, and `auto` is put against the best fixed K.
   Below it stands how many drafts a step made where K doesn't say: at `auto`, and at K = 2 from four
-  streams on. Then what got worse, by the [rules of `diff`](#what-got-worse), and the full table.
+  streams on. Then how large a loss this run could have found, what got worse, by the
+  [rules of `diff`](#what-got-worse), and the full table.
 - **Slower twice.** Some twenty rates are compared, each at two standard errors. On a server whose
   passes vary by 1 %, noise alone puts one of them beyond that in 46 runs of 100. So what came out
   slower is measured once more, and only what is slower both times counts. That leaves 11 runs of 100,
   or 1 of 1,000 where passes vary by 0.5 %, and still finds a loss of 3 % in 99 of 100. (Simulated, for
   an unchanged server and five passes a side.) A wrong text is no noise: one is enough.
+- **A quiet machine.** Other work on the CPUs shows in the passes. With compilers running beside the
+  server, the passes of a DGX Spark varied by 1.6 to 2.0 %; on a quiet one, those of one stream by
+  0.15 % ([M2_NOTES §10](../../docs/M2_NOTES.md)). At 2 %, 17 runs of 100 blame an unchanged server, and a
+  loss of 3 % is found in only half of them. At 0.15 %, a loss of 1.2 % is found nine times in ten.
+  This holds for the reference as well: one recorded on a busy machine hides losses from every later
+  run.
 - **Exit code.** 8 if anything got worse. 4 if something could not be compared, or has no reference.
 
 **The reference.** There is none yet: `matrix.json` is empty until the matrix has run on the machine it

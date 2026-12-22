@@ -20,6 +20,7 @@ use crate::diff::{self, Diff};
 use crate::k::{self, K};
 use crate::openai::Target;
 use crate::report;
+use crate::stats;
 
 /// The rows.
 pub const CONCURRENCY: [usize; 5] = [1, 2, 4, 8, 16];
@@ -220,6 +221,30 @@ fn drafts(e: &Value) -> String {
     of.iter().map(|(k, cells)| format!("Drafts a step the engine made at K = {k}: {}.\n", cells.join(", "))).collect()
 }
 
+/// How many standard errors a loss lies beyond the margin of the verdict if it is found in both measurements
+/// nine times in ten (simulated: 86 to 92 of 100, for passes that vary by 0.15 to 2 %).
+const NINE_IN_TEN: f64 = 1.64;
+
+/// How much the passes of a setting vary, and how large a loss has to be for this run to find it. Without
+/// that, a run on a busy machine that finds nothing looks like one that would have.
+fn spread(reference: &Value, e: &Value) -> String {
+    let rates = |s: &Value| -> Vec<f64> { s["summary"]["tok_s_incl_ttft"]["values"].as_array().into_iter().flatten().filter_map(Value::as_f64).collect() };
+    let median = |xs: Vec<f64>| stats::percentile(&xs, 50.0).map(|x| 100.0 * x);
+    let (now, was) = (report::settings(e), report::settings(reference));
+    let varies = |s: &&Value| Some(stats::sample_sd(&rates(s))? / stats::mean(&rates(s))?);
+    let found = |s: &&Value| {
+        let d = stats::difference(&rates(was.iter().find(|r| r["key"] == s["key"])?), &rates(s))?;
+        let se = d.se / d.control_mean;
+        Some((stats::SE_MULTIPLE * se).max(stats::REGRESSION_REL) + NINE_IN_TEN * se)
+    };
+    let Some(sd) = median(now.iter().filter_map(varies).collect()) else { return String::new() };
+    let mut line = format!("The passes of a setting vary by {sd:.1} % (standard deviation, median of the settings).");
+    if let Some(loss) = median(now.iter().filter_map(found).collect()) {
+        let _ = write!(line, " A loss of about {loss:.1} % is found nine times in ten; a smaller one may go unnoticed.");
+    }
+    line + "\n"
+}
+
 /// The settings the reference does not have, by key.
 pub fn without_reference(d: &Diff) -> Vec<&str> {
     d.after_only.iter().map(|name| name.strip_prefix("decode ").unwrap_or(name)).collect()
@@ -236,6 +261,10 @@ pub fn markdown(reference: &Value, e: &Value, d: &Diff) -> String {
     let chosen = drafts(e);
     if !chosen.is_empty() {
         let _ = writeln!(md, "{chosen}");
+    }
+    let spread = spread(reference, e);
+    if !spread.is_empty() {
+        let _ = writeln!(md, "{spread}");
     }
     if !d.after_only.is_empty() {
         let _ = writeln!(md, "**No reference** for {}: record one with `--write-reference FILE`.\n", without_reference(d).join(", "));
@@ -375,6 +404,27 @@ mod tests {
                     | 4 | 245.00 (-2.00 %) | 230.00 | **246.00** | +0.41 % (K = 1) |\n";
         assert_eq!(grid(&reference, &now), want);
         assert_eq!(grid(&reference, &reference).lines().next(), Some("| streams | K = 1 | K = 2 |"), "nothing to choose from");
+    }
+
+    #[test]
+    fn the_report_says_how_large_a_loss_the_run_could_have_seen() {
+        // Five passes around 100 with a standard deviation of `sd`.
+        let cell = |key: &str, sd: f64| {
+            let values = [-sd, -sd, 0.0, sd, sd].map(|off| 100.0 + off);
+            json!({"key": key, "summary": {"tok_s_incl_ttft": {"values": values}}})
+        };
+        let env = |settings: &[Value]| json!({"results": {"settings": settings}});
+        let (busy, quiet) = (env(&[cell("a", 2.0), cell("b", 0.2), cell("c", 2.0)]), env(&[cell("a", 0.2), cell("b", 0.2), cell("c", 0.2)]));
+        let varies = "The passes of a setting vary by";
+        let of = "(standard deviation, median of the settings).";
+        let found = |loss: &str| format!("A loss of about {loss} % is found nine times in ten; a smaller one may go unnoticed.\n");
+        assert_eq!(spread(&busy, &busy), format!("{varies} 2.0 % {of} {}", found("4.6")));
+        assert_eq!(spread(&quiet, &quiet), format!("{varies} 0.2 % {of} {}", found("1.2")));
+        // A reference from a busy machine hides losses from a run on a quiet one.
+        assert_eq!(spread(&busy, &quiet), format!("{varies} 0.2 % {of} {}", found("3.3")));
+        assert_eq!(spread(&env(&[]), &busy), format!("{varies} 2.0 % {of}\n"), "nothing to compare with");
+        let one_pass = env(&[json!({"key": "a", "summary": {"tok_s_incl_ttft": {"values": [100.0]}}})]);
+        assert_eq!(spread(&one_pass, &one_pass), "");
     }
 
     #[test]
