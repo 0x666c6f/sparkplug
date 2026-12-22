@@ -32,6 +32,7 @@ use sparkplug_core::ids::TokenId;
 use sparkplug_core::tokenizer::Tokenizer;
 
 use super::http::{HttpError, SseEnd};
+use super::k::{self, K};
 use super::report::{Cmp, Criterion, Gate, Held, Section, Table, TargetInfo, Why};
 use super::target::{self, Remote};
 use super::{off_default, Rng, DEFAULT_CHECKPOINT_BUDGET, DEFAULT_CONCURRENCY, WORDS};
@@ -39,9 +40,8 @@ use crate::cli::BenchArgs;
 use crate::fail::{Fail, Result, USAGE};
 use crate::model::{self, PoolArgs};
 
-/// G-S1 is a soak of this length at the default configuration, which drafts at this K.
+/// G-S1 is a soak of this length at the default configuration.
 const GATE_DURATION_S: u64 = 1800;
-const GATE_K: u8 = 2;
 /// The gate's first and last five minutes are the first and the last window. A longer soak has more
 /// windows of that length, a shorter one [`WINDOWS`] shorter ones.
 const WINDOW_S: u64 = 300;
@@ -746,7 +746,7 @@ struct Measured {
     info: TargetInfo,
     mode: String,
     /// The K that ran, when the target says.
-    k: Option<u8>,
+    k: Option<K>,
     clients: usize,
     samples: Vec<Sample>,
     /// State bytes the start-up plan reserved (in-process only).
@@ -844,7 +844,7 @@ fn local(a: &BenchArgs, ledger: &Ledger, duration: Duration) -> Result<Measured>
     });
     let drain_s = t.elapsed().as_secs_f64();
     m.finish_trace()?;
-    let k = m.engine.info().effective_k(a.engine.mtp_k);
+    let k = K::of(&a.engine).on(m.engine.info().max_k);
     let modes = ledger.inner.lock().unwrap().modes.clone();
     let mode = match modes.len() {
         0 => "none".to_string(),
@@ -1220,7 +1220,7 @@ fn remote(a: &BenchArgs, ledger: &Ledger, duration: Duration) -> Result<Measured
         extra.insert("mtp".into(), d.to_json());
     }
     let notes = vec![format!("over HTTP: {clients} client streams (--max-concurrency); a client does not see the server's memory plan")];
-    Ok(Measured { info: r.info.clone(), mode, k: drafts.map(|d| d.k()).or(r.k), clients, samples, plan_bytes: None, extra, notes })
+    Ok(Measured { info: r.info.clone(), mode, k: k::of_run(r.k, drafts.map(|d| d.k()), a.max_concurrency), clients, samples, plan_bytes: None, extra, notes })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1323,7 +1323,7 @@ fn memory_clause(m: &Memory, limit: Option<u64>, outside: &Option<Why>) -> Vec<C
 /// What the run did that G-S1 does not: a shorter soak, or another configuration than the default.
 /// The mode tells nothing here: requests too short to draft count as `lossless_k0`, so a soak at
 /// K = 2 is `mixed`.
-fn off_protocol(a: &BenchArgs, k: Option<u8>) -> Vec<String> {
+fn off_protocol(a: &BenchArgs, k: Option<K>) -> Vec<String> {
     let mut off = vec![];
     if a.duration < GATE_DURATION_S {
         off.push(format!("G-S1 is a soak of {GATE_DURATION_S} s; this one ran {} s", a.duration));
@@ -1336,7 +1336,7 @@ fn off_protocol(a: &BenchArgs, k: Option<u8>) -> Vec<String> {
     }
     match k {
         None => off.push("the server does not say which K it runs".into()),
-        Some(k) if k != GATE_K => off.push(format!("the gate's soak drafts at the default K = {GATE_K}, this one ran at K = {k}")),
+        Some(k) if !k.is_gated() => off.push(format!("the gate's soak drafts at the default K = {}, this one ran at K = {k}", k::GATE_K)),
         Some(_) => {}
     }
     off
@@ -1359,7 +1359,7 @@ pub fn run(a: &BenchArgs) -> Result<Section> {
         "sparkplug bench · suite soak · {} · mode {} · k {} · {} clients · max_concurrency {} · {} s",
         m.info.describe(),
         m.mode,
-        m.k.map_or("?".to_string(), |k| k.to_string()),
+        k::show(m.k),
         m.clients,
         a.max_concurrency,
         a.duration
@@ -1675,7 +1675,7 @@ mod tests {
         let off = |extra: &[&str], k: Option<u8>| {
             let argv = ["sparkplug", "bench", "--suite", "soak"].iter().chain(extra);
             let crate::cli::Command::Bench(a) = crate::cli::Cli::parse_from(argv).command else { unreachable!() };
-            off_protocol(&a, k)
+            off_protocol(&a, k.map(K::Fixed))
         };
         assert!(off(&["x.splug"], Some(2)).is_empty(), "the suite's defaults are the gate's protocol");
         assert!(off(&["x.splug", "--duration", "7200"], Some(2)).is_empty(), "a longer soak holds more");
@@ -1683,6 +1683,8 @@ mod tests {
         let lighter = off(&["x.splug", "--max-concurrency", "1", "--checkpoint-budget", "64MiB", "--max-context", "4096"], Some(2));
         assert!(lighter.len() == 1 && lighter[0].ends_with("changed --max-context, --max-concurrency, --checkpoint-budget"), "{lighter:?}");
         assert_eq!(off(&["x.splug"], Some(0)), ["the gate's soak drafts at the default K = 2, this one ran at K = 0"], "an artifact without a drafter");
+        let default = crate::cli::Cli::parse_from(["sparkplug", "bench", "--suite", "soak", "x.splug"]).command;
+        assert!(matches!(default, crate::cli::Command::Bench(a) if off_protocol(&a, Some(K::Auto)).is_empty()), "nor does the engine's choice change it");
         let http = off(&["--url", "http://x:1", "--max-concurrency", "4"], None);
         assert_eq!(http, ["the gate's soak has 8 client streams (--max-concurrency), this one 4", "the server does not say which K it runs"]);
     }

@@ -8,6 +8,8 @@
 //! compares two runs of one in-process engine. `kernels`, `parity` and `residency` measure the
 //! device itself and exist in builds with the CUDA backend.
 //!
+//! `SPARKPLUG_BENCH_K=0,1,2,auto` runs the decode suite once for each K ([`k`]).
+//!
 //! `--gate` exits 0 only when at least one gate was judged and all of them passed. A run no gate
 //! applies to, or one that left the protocol of its gate, establishes nothing and exits 8.
 mod coldstart;
@@ -16,6 +18,7 @@ mod decode;
 mod device;
 mod exactness;
 pub mod http;
+pub mod k;
 mod prefill;
 #[cfg(test)]
 mod remote_tests;
@@ -34,7 +37,9 @@ use serde_json::{json, Value};
 
 use crate::cli::{BenchArgs, EngineArgs, PrecaptureArg, Suite};
 use crate::fail::{Fail, Result, DEVICE_UNSUPPORTED, GATE_FAILED, IO, OK, UNCLASSIFIED, USAGE};
+use k::K;
 use report::{GateOutcome, Section};
+use target::Remote;
 
 /// Common words, each likely a single token to any tokenizer: the text of never-seen prompts.
 pub(crate) const WORDS: [&str; 64] = [
@@ -84,8 +89,8 @@ fn name_of<T: ValueEnum>(v: &T) -> String {
     v.to_possible_value().map(|p| p.get_name().to_string()).unwrap_or_default()
 }
 
-/// Every flag that shaped the run — never the API key.
-fn config(a: &BenchArgs) -> Value {
+/// Every flag that shaped the run — never the API key — and the axis of K, if it had one.
+fn config(a: &BenchArgs, axis: &[K]) -> Value {
     let e = &a.engine;
     let prompt = match (&a.prompt, &a.prompt_file) {
         (Some(_), _) => "flag".to_string(),
@@ -97,8 +102,9 @@ fn config(a: &BenchArgs) -> Value {
         "max_tokens": a.max_tokens, "warm_passes": a.warm_passes, "seeds": a.seeds, "temperature": a.temperature,
         "prefill_tokens": a.prefill_tokens, "duration_s": a.duration, "max_concurrency": a.max_concurrency,
         "checkpoint_budget": a.checkpoint_budget, "no_cold_disk": a.no_cold_disk, "serve_args": a.serve_args,
+        "k": (!axis.is_empty()).then(|| axis.iter().map(|k| k.json()).collect::<Vec<_>>()),
         "engine": {
-            "backend": name_of(&e.backend), "profile": e.runtime_profile.name(), "max_context": e.max_context, "mtp_k": e.mtp_k,
+            "backend": name_of(&e.backend), "profile": e.runtime_profile.name(), "max_context": e.max_context, "mtp_k": K::of(e).json(),
             "residency": e.residency.name(), "mlock": name_of(&e.mlock),
             "serial_start": e.serial_start, "router_min_k": e.router_min_k, "router_cum_mass": e.router_cum_mass,
             "router_unpruned_blocks": e.router_unpruned_blocks, "no_router_pruning": e.no_router_pruning, "no_head_screen": e.no_head_screen, "no_draft_screen": e.no_draft_screen, "no_dual_stream": e.no_dual_stream, "step_batch": e.step_batch, "mtp_full_batch": e.mtp_full_batch,
@@ -119,7 +125,7 @@ const DEFAULT_CONCURRENCY: u32 = 8;
 fn off_default(e: &EngineArgs, own: &[&str], more: &[(&'static str, bool)]) -> Option<String> {
     let engine = [
         ("--max-context", e.max_context != 131_072),
-        ("--mtp-k", e.mtp_k != 2),
+        ("--mtp-k", !K::of(e).is_gated()),
         ("--router-min-k", e.router_min_k != 6),
         ("--router-cum-mass", e.router_cum_mass != 0.90),
         ("--router-unpruned-blocks", e.router_unpruned_blocks != [27]),
@@ -128,6 +134,7 @@ fn off_default(e: &EngineArgs, own: &[&str], more: &[(&'static str, bool)]) -> O
         ("--no-draft-screen", e.no_draft_screen),
         ("--no-dual-stream", e.no_dual_stream),
         ("--step-batch", e.step_batch != 8),
+        ("--mtp-full-batch", e.mtp_full_batch != 3),
         ("--head-audit", e.head_audit != 0),
         ("--precapture", e.precapture == PrecaptureArg::None),
         ("--no-telemetry", e.no_telemetry),
@@ -173,6 +180,55 @@ fn gate_exit(sections: &[Section]) -> Result<u8> {
     }
 }
 
+/// Refuses, before anything runs, an axis this suite or its target has no use for.
+fn check_axis(a: &BenchArgs, axis: &[K]) -> Result<()> {
+    if axis.is_empty() {
+        return Ok(());
+    }
+    if !matches!(a.suite, Suite::Decode | Suite::All) {
+        return Err(Fail::usage(format!("{} is the axis of the decode suite: it goes with --suite decode or all, not {}", k::AXIS, name_of(&a.suite))));
+    }
+    if a.url.is_some() {
+        let server = Remote::connect(a)?;
+        axis.iter().try_for_each(|k| server.takes(*k))
+    } else {
+        let mut engine = a.engine.clone();
+        axis.iter().try_for_each(|k| k.configure(&mut engine))
+    }
+}
+
+/// The decode suite once for each K of the axis, or once at the target's own K. In process each K gets
+/// an engine of its own, which makes its section what `--mtp-k` alone would give; a server is asked for
+/// it in every request.
+fn decode_over(a: &mut BenchArgs, axis: &[K], temperature: f32, name: &str, emit: &mut dyn FnMut(Section)) -> Result<()> {
+    if axis.is_empty() {
+        emit(decode::run(a, None, temperature, name)?);
+    }
+    let (own, gated, mut side_by_side) = (a.engine.clone(), k::gated_of(axis), vec![]);
+    for k in axis {
+        if a.url.is_none() {
+            k.configure(&mut a.engine)?;
+        }
+        let mut s = decode::run(a, Some(*k), temperature, &format!("{name}-k{k}"))?;
+        // One K carries the gate, the one its users get. The others are there to be held against it, and
+        // would leave every `--gate` open: no run follows the protocols of K = 0 and of K = 2 at once.
+        if let Some(gated) = gated.filter(|g| g != k && !s.gates.is_empty()) {
+            s.gates.clear();
+            s.notes.push(format!("measured next to K = {gated}, which carries the gate"));
+        }
+        let rate = |of: &str| s.metrics.iter().find(|(name, _)| name.ends_with(of)).map_or("—".into(), |(_, v)| format!("{v:.1}"));
+        side_by_side.push(format!("K = {k}: {} ({} decode)", rate("warm.tok_s_incl_ttft"), rate("warm.decode_tok_s")));
+        emit(s);
+        a.engine.trace_out = None;
+    }
+    if !side_by_side.is_empty() {
+        println!("suite {name} over K, warm tok/s incl. TTFT: {}\n", side_by_side.join(" · "));
+    }
+    // One trace file holds one engine's run: the first.
+    a.engine = EngineArgs { trace_out: None, ..own };
+    Ok(())
+}
+
 /// The exactness suite within `--suite all`: its gate has its own prompts and its own head, whatever
 /// the other suites were given.
 fn exactness_of_all(a: &mut BenchArgs) -> Result<Section> {
@@ -202,15 +258,18 @@ pub fn run(mut a: BenchArgs) -> Result<u8> {
         // The gate's protocol: the full head. Set before `config` so the report says what ran.
         a.engine.no_head_screen = true;
     }
+    let axis = k::axis()?;
+    check_axis(&a, &axis)?;
     let (started, t0) = (SystemTime::now(), Instant::now());
-    let config = config(&a);
+    let config = config(&a, &axis);
     let mut sections: Vec<Section> = vec![];
     let mut emit = |s: Section| {
         println!("{}", s.text());
         sections.push(s);
     };
+    let temperature = a.temperature;
     match a.suite {
-        Suite::Decode => emit(decode::run(&a, a.temperature, "decode")?),
+        Suite::Decode => decode_over(&mut a, &axis, temperature, "decode", &mut emit)?,
         Suite::Prefill => emit(prefill::run(&a)?),
         Suite::ColdStart => emit(coldstart::run(&a)?),
         Suite::Soak => emit(soak::run(&a)?),
@@ -221,11 +280,9 @@ pub fn run(mut a: BenchArgs) -> Result<u8> {
             emit(exactness::run(&a)?)
         }
         _ => {
-            emit(decode::run(&a, a.temperature, "decode")?);
-            // One trace file holds one engine's run: the first decode suite's.
-            a.engine.trace_out = None;
-            if (a.temperature - 0.6).abs() > 1e-6 {
-                emit(decode::run(&a, 0.6, "decode-t0.6")?);
+            decode_over(&mut a, &axis, temperature, "decode", &mut emit)?;
+            if (temperature - 0.6).abs() > 1e-6 {
+                decode_over(&mut a, &axis, 0.6, "decode-t0.6", &mut emit)?;
             }
             emit(prefill::run(&a)?);
             if a.url.is_none() {
@@ -322,6 +379,7 @@ mod tests {
             &["--no-draft-screen"],
             &["--no-dual-stream"],
             &["--step-batch", "1"],
+            &["--mtp-full-batch", "8"],
             &["--head-audit", "64"],
             &["--precapture", "none"],
             &["--no-telemetry"],
@@ -360,7 +418,8 @@ mod tests {
             "off",
         ];
         let crate::cli::Command::Bench(a) = crate::cli::Cli::parse_from(argv).command else { unreachable!() };
-        let c = config(&a);
+        let c = config(&a, &[]);
+        assert_eq!((&c["k"], &config(&a, &[K::Fixed(0), K::Auto])["k"]), (&Value::Null, &json!([0, "auto"])));
         assert_eq!((c["suite"].as_str(), c["seeds"].to_string(), c["prefill_tokens"].to_string()), (Some("cold-start"), "[1,2]".into(), "[64]".into()));
         assert_eq!((c["engine"]["mlock"].as_str(), c["engine"]["backend"].as_str(), c["prompt"].as_str()), (Some("off"), Some("auto"), Some("builtin")));
         assert!(!c.to_string().contains("sekrit"));
@@ -372,7 +431,7 @@ mod tests {
         let asked = |extra: &[&str]| {
             let argv = ["sparkplug", "bench", "x.splug", "--suite", "decode"];
             let crate::cli::Command::Bench(a) = crate::cli::Cli::parse_from(argv.iter().chain(extra)).command else { unreachable!() };
-            config(&a)["engine"]["profile"].as_str().map(str::to_string)
+            config(&a, &[])["engine"]["profile"].as_str().map(str::to_string)
         };
         assert_eq!(asked(&[]), Some("auto".into()), "what was asked for, not what the artifact resolved it to");
         assert_eq!(asked(&["--profile", "dense"]), Some("dense".into()));

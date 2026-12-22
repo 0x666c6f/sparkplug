@@ -9,6 +9,10 @@
 //! `#### <its last integer>`, a Needle prompt with the identifier it asks for. A request that sets
 //! `ignore_eos` gets placeholder tokens whatever it asks. Its prefix cache never forgets a prompt.
 //!
+//! A request runs at the K it names (`x_mtp_k`), else at the mock's own. With more than
+//! [`FULL_K_STREAMS`] streams at once each of them gets one draft at most, as sparkplug does it. A mock
+//! that chooses for itself ([`K::Auto`]) draws that line one stream later, so that the two differ.
+//!
 //! The mock says it runs the model `mock`, on which no gate is judged ([`crate::report`]): a dry
 //! run passes nothing. The tests give it the real model's name.
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -20,7 +24,11 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::gsm8k::INSTRUCTION;
+use crate::k::{self, K};
 use crate::prompts;
+
+/// The most streams at once that get two drafts a step (`--mtp-full-batch` of `sparkplug serve`).
+pub const FULL_K_STREAMS: usize = 3;
 
 /// Whose dialect the mock speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,14 +46,17 @@ pub struct MockConfig {
     /// `x_sparkplug`: what the server says it runs.
     pub arch: String,
     pub recipe: String,
-    pub mtp_k: u64,
+    /// The K of a request that names none.
+    pub mtp_k: K,
     pub max_concurrency: u64,
     pub max_model_len: u64,
     /// Requests are tagged `lossy` instead of `speculative` or `lossless_k0`.
     pub lossy: bool,
+    /// Runs every request at its own K and says nothing about it.
+    pub ignores_k: bool,
     pub first_token_ms: u64,
     pub chunk_ms: u64,
-    /// Tokens per streamed chunk: 1 + accepted drafts, as a server with MTP sends them.
+    /// Tokens per streamed chunk: 1 + accepted drafts, as a server with MTP sends them. At most 1 + K.
     pub tokens_per_chunk: u64,
     /// Whether `ignore_eos` is obeyed; if not, a stream stops with `stop` after `natural_tokens`.
     pub honor_ignore_eos: bool,
@@ -66,10 +77,11 @@ impl Default for MockConfig {
             model: "mock-model".into(),
             arch: "mock".into(),
             recipe: "mock".into(),
-            mtp_k: 2,
+            mtp_k: K::Fixed(2),
             max_concurrency: 8,
             max_model_len: 131_072,
             lossy: false,
+            ignores_k: false,
             first_token_ms: 5,
             chunk_ms: 2,
             tokens_per_chunk: 1,
@@ -83,12 +95,16 @@ impl Default for MockConfig {
     }
 }
 
+const MODES: [&str; 3] = ["lossless_k0", "speculative", "lossy"];
+
 /// What the mock saw.
 #[derive(Debug, Default)]
 struct State {
     requests: AtomicU64,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
+    /// Requests by mode, in the order of [`MODES`].
+    modes: [AtomicU64; 3],
     steps: AtomicU64,
     drafted: [AtomicU64; 2],
     accepted: [AtomicU64; 2],
@@ -213,11 +229,22 @@ fn handle(cfg: &MockConfig, st: &State, mut s: TcpStream) -> io::Result<()> {
             if body["model"] != cfg.model.as_str() {
                 return error(&mut s, 404, &format!("the model `{}` does not exist", body["model"]));
             }
+            let k = match &body["x_mtp_k"] {
+                _ if cfg.ignores_k => cfg.mtp_k,
+                Value::Null => cfg.mtp_k,
+                v => match v.as_u64().filter(|k| *k <= k::MAX) {
+                    Some(k) => K::Fixed(k),
+                    None => return error(&mut s, 400, "`x_mtp_k` must be 0, 1 or 2"),
+                },
+            };
             st.requests.fetch_add(1, Ordering::SeqCst);
+            // Counted at admission, so that a scrape right after a stream's [DONE] sees it.
+            let mode = if cfg.lossy { 2 } else { usize::from(k != K::Fixed(0)) };
+            st.modes[mode].fetch_add(1, Ordering::SeqCst);
             st.bodies.lock().unwrap_or_else(|e| e.into_inner()).push(body.clone());
             let now = st.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             st.max_in_flight.fetch_max(now, Ordering::SeqCst);
-            let r = if body["stream"] == true { stream(cfg, st, &mut s, &body) } else { complete(cfg, st, &mut s, &body) };
+            let r = if body["stream"] == true { stream(cfg, st, &mut s, &body, k) } else { complete(cfg, st, &mut s, &body) };
             st.in_flight.fetch_sub(1, Ordering::SeqCst);
             r
         }
@@ -229,7 +256,7 @@ fn models(cfg: &MockConfig) -> Value {
     let entry = match cfg.flavor {
         Flavor::Sparkplug => json!({
             "id": cfg.model, "object": "model", "owned_by": "sparkplug", "max_model_len": cfg.max_model_len,
-            "x_sparkplug": {"arch": cfg.arch, "recipe": cfg.recipe, "artifact_uuid": "00000000000000000000000000000000", "mtp_k": cfg.mtp_k,
+            "x_sparkplug": {"arch": cfg.arch, "recipe": cfg.recipe, "artifact_uuid": "00000000000000000000000000000000", "mtp_k": cfg.mtp_k.json(),
                             "residency": "host", "max_concurrency": cfg.max_concurrency},
         }),
         Flavor::Vllm => json!({"id": cfg.model, "object": "model", "owned_by": "vllm", "max_model_len": cfg.max_model_len}),
@@ -242,18 +269,8 @@ fn metrics(cfg: &MockConfig, st: &State) -> String {
     let steps = st.steps.load(Ordering::SeqCst);
     match cfg.flavor {
         Flavor::Sparkplug => {
-            // Counted at admission, so that a scrape right after a stream's [DONE] sees it.
-            let requests = st.requests.load(Ordering::SeqCst);
-            let ran = if cfg.lossy {
-                "lossy"
-            } else if cfg.mtp_k == 0 {
-                "lossless_k0"
-            } else {
-                "speculative"
-            };
-            let modes: String = ["lossless_k0", "speculative", "lossy"]
-                .map(|m| format!("sparkplug_requests_by_mode_total{{mode=\"{m}\"}} {}\n", if m == ran { requests } else { 0 }))
-                .concat();
+            let count = |(mode, n): (&str, &AtomicU64)| format!("sparkplug_requests_by_mode_total{{mode=\"{mode}\"}} {}\n", n.load(Ordering::SeqCst));
+            let modes: String = MODES.into_iter().zip(&st.modes).map(count).collect();
             format!(
                 "# TYPE sparkplug_build_info gauge\nsparkplug_build_info{{version=\"0.0.0\",git_sha=\"mock\",arch=\"{}\",recipe=\"{}\",artifact_uuid=\"0\"}} 1\n\
                  # TYPE sparkplug_decode_step_seconds histogram\nsparkplug_decode_step_seconds_count {steps}\n\
@@ -274,9 +291,13 @@ fn metrics(cfg: &MockConfig, st: &State) -> String {
     }
 }
 
-/// The user's text: every message's content.
+/// The user's text: every message's content, and right behind it the start of the answer, if it is given.
 fn prompt_text(body: &Value) -> String {
-    body["messages"].as_array().into_iter().flatten().filter_map(|m| m["content"].as_str()).collect::<Vec<_>>().join("\n")
+    let messages: Vec<&str> = body["messages"].as_array().into_iter().flatten().filter_map(|m| m["content"].as_str()).collect();
+    match messages.split_last() {
+        Some((start, asked)) if body["continue_final_message"] == true => asked.join("\n") + start,
+        _ => messages.join("\n"),
+    }
 }
 
 /// Tokens of a prompt: the real count of a protocol prompt, else the bench prompt's ratio of 5,633
@@ -305,7 +326,7 @@ fn sse(s: &mut TcpStream, event: &Value) -> io::Result<()> {
     s.flush()
 }
 
-fn stream(cfg: &MockConfig, st: &State, s: &mut TcpStream, body: &Value) -> io::Result<()> {
+fn stream(cfg: &MockConfig, st: &State, s: &mut TcpStream, body: &Value, k: K) -> io::Result<()> {
     let max = body["max_tokens"].as_u64().or_else(|| body["max_completion_tokens"].as_u64()).unwrap_or(16);
     let prompt = prompt_text(body);
     // The tokens of an answer, if the prompt asks for one: a word each, the reasoning's first.
@@ -325,10 +346,17 @@ fn stream(cfg: &MockConfig, st: &State, s: &mut TcpStream, body: &Value) -> io::
     let chunk = |delta: Value, finish: Option<&str>| json!({"id": "mock", "object": "chat.completion.chunk", "model": cfg.model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
     sse(s, &chunk(json!({"role": "assistant", "content": ""}), None))?;
     std::thread::sleep(Duration::from_millis(cfg.first_token_ms));
-    let per = cfg.tokens_per_chunk.max(1);
     let tag = prompts::fingerprint(&prompt)[..4].to_string();
     let mut sent = 0u64;
     while sent < n {
+        let streams = st.in_flight.load(Ordering::SeqCst);
+        let drafts = match k {
+            K::Fixed(k) if streams <= FULL_K_STREAMS => k,
+            K::Fixed(k) => k.min(1),
+            K::Auto if streams <= FULL_K_STREAMS + 1 => 2,
+            K::Auto => 1,
+        };
+        let per = cfg.tokens_per_chunk.clamp(1, 1 + drafts);
         // The first chunk is the prefill's one token; later chunks carry `per` tokens, of one kind.
         let reasoning = reply.as_ref().map_or(cfg.reasoning_tokens, |(r, _)| r.len() as u64);
         let k = if sent == 0 { 1 } else { per.min(n - sent).min(if sent < reasoning { reasoning - sent } else { u64::MAX }) };
@@ -342,7 +370,7 @@ fn stream(cfg: &MockConfig, st: &State, s: &mut TcpStream, body: &Value) -> io::
         sse(s, &chunk(json!({ field: text }), None))?;
         if sent > 0 {
             st.steps.fetch_add(1, Ordering::SeqCst);
-            for p in 0..cfg.mtp_k.min(2) as usize {
+            for p in 0..drafts as usize {
                 st.drafted[p].fetch_add(1, Ordering::SeqCst);
                 if k > p as u64 + 1 {
                     st.accepted[p].fetch_add(1, Ordering::SeqCst);
@@ -433,6 +461,10 @@ mod tests {
         assert_eq!(v["data"][0]["x_sparkplug"]["mtp_k"], 2);
         let r = keyed.post_json("/v1/chat/completions", r#"{"model":"other","messages":[]}"#, t).unwrap();
         assert_eq!(r.status, 404);
+        for bad in ["3", "\"auto\""] {
+            let r = keyed.post_json("/v1/chat/completions", &format!(r#"{{"model":"mock-model","messages":[],"x_mtp_k":{bad}}}"#), t).unwrap();
+            assert_eq!(r.status, 400, "a request names a number or nothing, as in crates/sparkplug-server/src/schema.rs");
+        }
         let vllm = MockServer::start(MockConfig { flavor: Flavor::Vllm, ..MockConfig::default() }, 0).unwrap();
         let ep = Endpoint::parse(&vllm.url(), None).unwrap();
         let v: Value = serde_json::from_slice(&ep.get("/v1/models", t).unwrap().body).unwrap();

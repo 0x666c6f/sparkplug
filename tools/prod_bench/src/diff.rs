@@ -6,6 +6,9 @@
 //! worse, better or the same. What the two did not measure in the same way is *not compared*: its
 //! numbers are shown, and `--gate` does not pass over it. What changed in the server (its revision, its
 //! artifact, its K) is the point of a diff, so it is listed and withholds nothing.
+//!
+//! A later result can hold a second measurement of a decode setting ([`crate::matrix`] takes one of
+//! whatever came out slower). A rate or a latency of it is then worse only if it is worse both times.
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -74,6 +77,10 @@ pub struct Diff {
     pub not_compared: usize,
     /// How many have a verdict: worse, better or the same.
     pub compared: usize,
+    /// The decode settings, by key, of which a rate or a latency is worse.
+    pub slower: Vec<String>,
+    /// What only the later side measured.
+    pub after_only: Vec<String>,
 }
 
 /// One thing a side measured: the result it is in, and the part of it (a decode setting, or all of it).
@@ -200,18 +207,24 @@ impl Rows {
         }
     }
 
-    /// One value a pass on each side.
-    fn series(&mut self, of: &str, metric: &str, before: &[f64], after: &[f64], verdict: fn(&Difference) -> Verdict) {
+    /// One value a pass on each side, and those of a second measurement of the later one, if there was one.
+    fn series(&mut self, of: &str, metric: &str, before: &[f64], after: &[f64], again: &[f64], verdict: fn(&Difference) -> Verdict) {
         if before.is_empty() && after.is_empty() {
             return;
         }
         let show = |v: &[f64]| report::pm(&json!({"mean": stats::mean(v), "sd": stats::sample_sd(v)}), 2);
         let d = stats::difference(before, after);
-        let change = d.as_ref().map_or("—".into(), |d| format!("{:+.2} %", 100.0 * d.rel));
-        let row = self.push(of, metric, (show(before), show(after)), change, d.as_ref().map_or(Verdict::NotCompared, verdict));
-        match d {
-            Some(d) => row.detail = json!({"before": d.control_mean, "after": d.candidate_mean, "rel": d.rel, "se": d.se}),
-            None => row.note = "needs at least 2 passes a side".into(),
+        let change = |d: &Difference| format!("{:+.2} %", 100.0 * d.rel);
+        let row = self.push(of, metric, (show(before), show(after)), d.as_ref().map_or("—".into(), change), d.as_ref().map_or(Verdict::NotCompared, verdict));
+        let Some(d) = d else {
+            row.note = "needs at least 2 passes a side".into();
+            return;
+        };
+        row.detail = json!({"before": d.control_mean, "after": d.candidate_mean, "rel": d.rel, "se": d.se});
+        if let Some(second) = stats::difference(before, again).filter(|_| row.verdict == Verdict::Worse) {
+            row.verdict = if verdict(&second) == Verdict::Worse { Verdict::Worse } else { Verdict::Same };
+            row.note = format!("measured once more: {} ({})", show(again), change(&second));
+            row.detail["again"] = json!({"after": second.candidate_mean, "rel": second.rel, "se": second.se});
         }
     }
 
@@ -280,14 +293,22 @@ impl Rows {
                 off.push(format!("the passes {side} did not follow the protocol ({})", notes.join("; ")));
             }
         }
-        self.rates(of, a, b);
-        for (metric, field, percentile) in [("TTFT p50, ms", "ttft_ms", "p50"), ("ITL p50, ms", "itl_ms", "p50"), ("ITL p99, ms", "itl_ms", "p99")] {
-            self.series(of, metric, &per_pass(x.1, field, percentile), &per_pass(y.1, field, percentile), latency_verdict);
+        // A setting of a sweep over K is named after its K, so it must be what a server makes of that K.
+        for (side, (e, s)) in [("before", x), ("after", y)] {
+            off.extend(report::off_asked_k(e, s).filter(|_| !s["k"].is_null()).map(|why| format!("{side}: {why}")));
         }
-        // Greedy streams are held to the text their prompt gets alone. Only sparkplug promises it.
-        let (alone_a, alone_b) = (&a["as_solo"], &b["as_solo"]);
+        let again = y.0["results"]["again"].as_array().into_iter().flatten().find(|s| s["key"] == y.1["key"]).unwrap_or(&Value::Null);
+        self.rates(of, a, b, &again["summary"]);
+        for (metric, field, percentile) in [("TTFT p50, ms", "ttft_ms", "p50"), ("ITL p50, ms", "itl_ms", "p50"), ("ITL p99, ms", "itl_ms", "p99")] {
+            let of_passes = |s: &Value| per_pass(s, field, percentile);
+            self.series(of, metric, &of_passes(x.1), &of_passes(y.1), &of_passes(again), latency_verdict);
+        }
+        // Greedy streams are held to the text their prompt gets alone. Only sparkplug promises it, and a
+        // wrong text is no noise: once is enough.
+        let share = |s: &Value| s["differing"].as_f64().unwrap_or(0.0) / s["streams"].as_f64().unwrap_or(1.0).max(1.0);
+        let (alone_a, alone_b) = (&a["as_solo"], [&again["summary"]["as_solo"], &b["as_solo"]].into_iter().max_by(|a, b| share(a).total_cmp(&share(b))));
+        let alone_b = alone_b.filter(|_| b["as_solo"].is_object()).unwrap_or(&Value::Null);
         if alone_a.is_object() && alone_b.is_object() && [x.0, y.0].iter().all(|e| e["target"]["server"] == "sparkplug") {
-            let share = |s: &Value| s["differing"].as_f64().unwrap_or(0.0) / s["streams"].as_f64().unwrap_or(1.0).max(1.0);
             let verdict = match share(alone_b).total_cmp(&share(alone_a)) {
                 std::cmp::Ordering::Greater => Verdict::Worse,
                 std::cmp::Ordering::Less => Verdict::Better,
@@ -310,9 +331,9 @@ impl Rows {
         off
     }
 
-    fn rates(&mut self, of: &str, a: &Value, b: &Value) {
+    fn rates(&mut self, of: &str, a: &Value, b: &Value, again: &Value) {
         for (metric, field) in [("decode tok/s", "decode_tok_s"), ("tok/s incl. TTFT", "tok_s_incl_ttft")] {
-            self.series(of, metric, &report::values(&a[field]), &report::values(&b[field]), rate_verdict);
+            self.series(of, metric, &report::values(&a[field]), &report::values(&b[field]), &report::values(&again[field]), rate_verdict);
         }
     }
 
@@ -380,7 +401,7 @@ impl Rows {
         let (a, b) = (&x["results"]["decode"], &y["results"]["decode"]);
         match (a["error"].as_str(), b["error"].as_str()) {
             (None, None) => {
-                self.rates(of, &a["summary"], &b["summary"]);
+                self.rates(of, &a["summary"], &b["summary"], &Value::Null);
                 self.decoding(of, &a["summary"], &b["summary"]);
             }
             (a, b) => {
@@ -574,7 +595,12 @@ fn render(before: &[Value], after: &[Value], t: &Rows, only_after: &[&str]) -> D
         "changed": t.changed.iter().map(|(what, a, b)| json!({"what": what, "before": a, "after": b})).collect::<Vec<_>>(), "after_only": only_after,
     });
     let (worse, not_compared) = (of(Verdict::Worse).count(), of(Verdict::NotCompared).count());
-    Diff { json, markdown: md, summary, worse, not_compared, compared: t.rows.len() - not_compared }
+    // Only what is measured pass by pass has a standard error.
+    let mut slower: Vec<String> =
+        of(Verdict::Worse).filter(|r| r.detail["se"].is_number()).filter_map(|r| r.of.strip_prefix("decode ").map(str::to_string)).collect();
+    slower.dedup();
+    let after_only = only_after.iter().map(|s| s.to_string()).collect();
+    Diff { json, markdown: md, summary, worse, not_compared, compared: t.rows.len() - not_compared, slower, after_only }
 }
 
 #[cfg(test)]
@@ -645,6 +671,49 @@ mod tests {
         let one = |e: Value| with(e, "/results/settings/0/summary/decode_tok_s/values", json!([50.0]));
         let d = diff(&before, &[one(decode(FLAT, FLAT))]);
         assert_eq!(row(&d, "decode c1_t0", "decode tok/s"), ("not compared".into(), "—".into(), "needs at least 2 passes a side".into()));
+    }
+
+    #[test]
+    fn a_setting_measured_twice_is_slower_only_if_it_is_slower_both_times() {
+        let after = |first: f64, second: f64| {
+            let mut e = decode(around(first), FLAT);
+            e["results"]["again"] = decode(around(second), FLAT)["results"]["settings"].clone();
+            e
+        };
+        let judge = |first: f64, second: f64| {
+            let d = diff(&[decode(FLAT, FLAT)], &[after(first, second)]);
+            (row(&d, "decode c1_t0", "decode tok/s"), d.slower)
+        };
+        let one = ["c1_t0".to_string()];
+        assert_eq!(judge(97.0, 96.0), (("worse".into(), "-3.00 %".into(), "measured once more: 96.00 ± 0.10 (-4.00 %)".into()), one.to_vec()));
+        assert_eq!(judge(97.0, 99.5), (("the same".into(), "-3.00 %".into(), "measured once more: 99.50 ± 0.10 (-0.50 %)".into()), vec![]));
+        assert_eq!(judge(99.5, 90.0).0 .0, "the same", "what was not slower is not looked at again");
+        // A wrong text is no noise.
+        let solo = |differing: u64| json!({"streams": 6, "differing": differing, "first": null});
+        let mut e = with(after(100.0, 100.0), "/results/settings/0/summary/as_solo", solo(0));
+        e["results"]["again"][0]["summary"]["as_solo"] = solo(1);
+        let before = with(decode(FLAT, FLAT), "/results/settings/0/summary/as_solo", solo(0));
+        let d = diff(&[before], &[e]);
+        assert_eq!(row(&d, "decode c1_t0", "streams that leave the text of their prompt alone").0, "worse");
+        assert!(d.slower.is_empty(), "and measuring it again would not make it right");
+    }
+
+    #[test]
+    fn a_setting_named_after_a_k_must_have_run_at_it() {
+        let at = |k: Value, drafts: f64| {
+            let mut e = decode(FLAT, FLAT);
+            let s = &mut e["results"]["settings"][0];
+            (s["k"], s["summary"]["drafts_per_step"]) = (k, json!(drafts));
+            e
+        };
+        let judge = |after: Value| row(&diff(&[at(json!(1), 0.99)], &[after]), "decode c1_t0", "decode tok/s");
+        assert_eq!(judge(at(json!(1), 0.98)).0, "the same");
+        assert_eq!(judge(at(json!(1), 1.98)).2, "after: the server drafted 1.98 tokens a step, not 1");
+        // How many drafts a batch gets for K = 2 is the engine's to decide: a new rule is held against the old one.
+        let batch = |drafts: f64| with(at(json!(2), drafts), "/results/settings/0/concurrency", json!(8));
+        let d = diff(&[batch(1.98)], &[with(batch(1.01), "/results/settings/0/key", json!("c1_t0"))]);
+        assert_eq!((d.worse, d.not_compared), (0, 0), "{}", d.markdown);
+        assert!(d.markdown.contains("decode c1_t0: drafts/step") && d.markdown.contains("1.98") && d.markdown.contains("1.01"), "{}", d.markdown);
     }
 
     #[test]

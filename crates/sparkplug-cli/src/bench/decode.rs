@@ -7,7 +7,8 @@
 //! runtime profile the engine ran, when the target says (ADR-011).
 //!
 //! Which gate a run can carry follows from what ran: G-D0 at K = 0 and temperature 0 (decode-only
-//! tok/s); G-D1 at K = 2 and temperature 0, G-D2 at K = 2 and temperature 0.6 (tokens ÷ wall time).
+//! tok/s); G-D1 at temperature 0 and G-D2 at 0.6 (tokens ÷ wall time), at K = 2 or at the K the engine
+//! chooses ([`super::k`], which also makes K an axis of this suite).
 //! Whether it is judged follows from the protocol: five warm passes of 256 tokens with the seeds
 //! 42–46 on the gate's own prompt, known by its fingerprint, in the mode its K names. A run that
 //! leaves the protocol in anything, or a server that does not say (the baseline's says neither its
@@ -19,9 +20,10 @@ use serde_json::{json, Map, Value};
 use sparkplug_core::telemetry::Quantiles;
 use sparkplug_core::tokenizer::Tokenizer;
 
+use super::k::{self, K};
 use super::off_default;
 use super::report::{Cmp, Criterion, Gate, Section, Table, TargetInfo, Why};
-use super::target::{self, Pass, Remote};
+use super::target::{self, Drafts, Pass, Remote};
 use crate::cli::BenchArgs;
 use crate::fail::{Fail, Result, USAGE};
 use crate::model::{self, PoolArgs};
@@ -79,14 +81,16 @@ struct Measured {
     passes: Vec<Pass>,
     prompt_tokens: u64,
     /// The K that ran, when the target says.
-    k: Option<u8>,
-    /// The mode of a target that does not tag each pass.
-    mode: Option<String>,
+    k: Option<K>,
+    /// The steps it took and their drafts, when the target counts them.
+    drafts: Option<Drafts>,
+    /// The modes its requests ran in, each once; none for a target that does not say.
+    modes: Vec<String>,
     extra: Map<String, Value>,
     notes: Vec<String>,
 }
 
-fn local(a: &BenchArgs, text: &str, temperature: f32) -> Result<Measured> {
+fn local(a: &BenchArgs, asked: Option<K>, text: &str, temperature: f32) -> Result<Measured> {
     let artifact = a.artifact.as_deref().ok_or_else(|| Fail::new(USAGE, "bench needs an artifact or --url"))?;
     let mut m = model::open_ready(artifact, &a.engine, &PoolArgs::single())?;
     let prompt = crate::chat::render(&m.tokenizer, None, text, None);
@@ -97,9 +101,6 @@ fn local(a: &BenchArgs, text: &str, temperature: f32) -> Result<Measured> {
         passes.push(p);
     }
     m.finish_trace()?;
-    let tel = m.engine.telemetry();
-    let (drafted, accepted) = ([tel.mtp_drafted(0), tel.mtp_drafted(1)], [tel.mtp_accepted(0), tel.mtp_accepted(1)]);
-    let rate = |p: usize| if drafted[p] > 0 { json!(accepted[p] as f64 / drafted[p] as f64) } else { Value::Null };
     let l = &m.load;
     let (pmd, payload) = (m.pmd_mapped_bytes(), m.payload_bytes());
     let mut extra = Map::new();
@@ -109,7 +110,6 @@ fn local(a: &BenchArgs, text: &str, temperature: f32) -> Result<Measured> {
                "alloc_s": l.alloc_s, "copy_s": l.copy_s, "check_s": l.check_s, "weights_s": l.total_s, "pmd_mapped_bytes": pmd, "payload_bytes": payload,
                "timeline": m.startup.to_json()}),
     );
-    extra.insert("mtp".into(), json!({"drafted": drafted, "accepted": accepted, "acceptance_by_position": [rate(0), rate(1)]}));
     // The router's route and row counters are not exported by this build.
     extra.insert("mean_active_k".into(), Value::Null);
     let mut notes = vec![format!(
@@ -132,21 +132,31 @@ fn local(a: &BenchArgs, text: &str, temperature: f32) -> Result<Measured> {
                 .into(),
         );
     }
-    let k = m.engine.info().effective_k(a.engine.mtp_k);
-    Ok(Measured { info: target::local_info(&m, artifact), passes, prompt_tokens: prompt.len() as u64, k: Some(k), mode: None, extra, notes })
+    let (wanted, k) = (K::of(&a.engine), K::of(&a.engine).on(m.engine.info().max_k));
+    if asked.is_some() && k != wanted {
+        notes.push(format!("asked for K = {wanted}: this artifact and backend run K = {k}"));
+    }
+    let mut modes: Vec<String> = vec![];
+    for mode in passes.iter().filter_map(|p| p.mode.as_ref()) {
+        if !modes.contains(mode) {
+            modes.push(mode.clone());
+        }
+    }
+    let drafts = Drafts::of(m.engine.telemetry());
+    Ok(Measured { info: target::local_info(&m, artifact), passes, prompt_tokens: prompt.len() as u64, k: Some(k), drafts, modes, extra, notes })
 }
 
-fn remote(a: &BenchArgs, text: &str, temperature: f32) -> Result<Measured> {
+fn remote(a: &BenchArgs, asked: Option<K>, text: &str, temperature: f32) -> Result<Measured> {
     let r = Remote::connect(a)?;
     let before = r.metrics();
     let mut passes = vec![];
     for i in 0..=a.warm_passes {
-        let p = target::generate_remote(&r, text, a.max_tokens, temperature, seed_of(&a.seeds, i))
+        let p = target::generate_remote(&r, text, a.max_tokens, temperature, seed_of(&a.seeds, i), asked)
             .map_err(|f| Fail::new(f.code, format!("bench pass {i}: {}", f.message)))?;
         passes.push(p);
     }
     let after = r.metrics();
-    let mode = target::mode_between(before.as_deref(), after.as_deref());
+    let modes = target::modes_between(before.as_deref(), after.as_deref());
     let mut notes = vec![];
     if passes.iter().any(|p| !p.counted) {
         notes.push("the server sent no usage: tokens are counted as stream events, a lower bound when one event carries several tokens".into());
@@ -160,17 +170,15 @@ fn remote(a: &BenchArgs, text: &str, temperature: f32) -> Result<Measured> {
     }
     // The K the server drafted at while the passes ran, where it counts its steps, else the K it says it runs.
     let drafts = target::drafts_between(before.as_deref(), after.as_deref());
-    let ran = drafts.map(|d| d.k());
-    if let (Some(ran), Some(says)) = (ran, r.k) {
-        if ran != says {
-            notes.push(format!("the server says it runs K = {says}, and its counters show it drafted at K = {ran}"));
+    let k = k::of_run(asked.or(r.k), drafts.map(|d| d.k()), 1);
+    if let (Some(wanted), Some(ran)) = (asked.or(r.k), k) {
+        if ran != wanted {
+            let who = if asked.is_some() { "the requests asked for" } else { "the server says it runs" };
+            notes.push(format!("{who} K = {wanted}, and its counters show it drafted at K = {ran}"));
         }
     }
-    if let Some(d) = drafts {
-        extra.insert("mtp".into(), d.to_json());
-    }
     let prompt_tokens = passes.first().map_or(0, |p| p.prompt_tokens);
-    Ok(Measured { info: r.info.clone(), passes, prompt_tokens, k: ran.or(r.k), mode: Some(mode), extra, notes })
+    Ok(Measured { info: r.info.clone(), passes, prompt_tokens, k, drafts, modes, extra, notes })
 }
 
 /// G-D0 out of its two halves: a rate of the decode suite and the bandwidths of the kernels suite.
@@ -200,9 +208,9 @@ impl GatePrompt {
 /// G-D0 as `bench --suite kernels` judges it: `gb_s` is the bandwidth of each family's launches while
 /// decoding, `decode` the decode suite run for the gate's rate, if it was.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-pub fn kernels_gate(a: &BenchArgs, info: &TargetInfo, k: u8, prompt: &str, gb_s: &[(&str, f64)], decode: Option<&Section>) -> Gate {
+pub fn kernels_gate(a: &BenchArgs, info: &TargetInfo, k: K, prompt: &str, gb_s: &[(&str, f64)], decode: Option<&Section>) -> Gate {
     let mut off = vec![];
-    if k != 0 || a.temperature != 0.0 {
+    if k != K::Fixed(0) || a.temperature != 0.0 {
         off.push(format!("the gate is K = 0 at temperature 0 (--mtp-k 0), this profile K = {k} at {}", a.temperature));
     }
     if a.max_tokens != GATE_MAX_TOKENS {
@@ -226,8 +234,6 @@ pub fn kernels_gate(a: &BenchArgs, info: &TargetInfo, k: u8, prompt: &str, gb_s:
 struct Ran<'a> {
     a: &'a BenchArgs,
     m: &'a Measured,
-    /// The mode all its passes ran in, `mixed`, or `external` for a server that does not say.
-    mode: &'a str,
     temperature: f32,
     /// The fingerprint of its prompt.
     prompt: &'a str,
@@ -237,8 +243,8 @@ struct Ran<'a> {
 }
 
 impl Ran<'_> {
-    /// What the run did that no decode gate does; `mode` is the tag of the gate's own requests.
-    fn off(&self, mode: &str) -> Vec<String> {
+    /// What the run did that no decode gate does.
+    fn off(&self) -> Vec<String> {
         let (a, warm) = (self.a, self.m.passes.iter().skip(1));
         let mut off = vec![];
         if a.warm_passes != GATE_WARM_PASSES || a.max_tokens != GATE_MAX_TOKENS {
@@ -250,20 +256,25 @@ impl Ran<'_> {
         if warm.clone().any(|p| !p.counted) {
             off.push("the server does not count the tokens it sends".into());
         }
-        if self.m.k.is_none() {
-            off.push("the server does not say which K it runs".into());
+        match self.m.k {
+            None => off.push("the server does not say which K it runs".into()),
+            Some(K::Auto) if self.m.drafts.is_none() => off.push("the engine chose K, and no counter of its steps says which".into()),
+            Some(_) => {}
         }
-        match self.mode {
-            "external" => off.push("the server does not say in which mode it answered".into()),
-            ran if ran != mode => off.push(format!("the gate's mode is {mode}, this run's {ran}")),
-            _ => {}
+        let (k, modes) = (self.m.k.unwrap_or(k::GATE_K), &self.m.modes);
+        if modes.is_empty() {
+            off.push("the server does not say in which mode it answered".into());
+        } else if !modes.iter().all(|m| k.allows_mode(m)) {
+            let own = ["speculative", "lossless_k0"].into_iter().filter(|m| k.allows_mode(m)).collect::<Vec<_>>().join(" or ");
+            off.push(format!("the gate's mode is {own}, this run's {}", modes.join(" and ")));
         }
         off
     }
 
-    /// G-D1 or G-D2: tokens ÷ wall time at K = 2.
-    fn throughput(&self, id: &'static str, title: &str, limit: f64) -> Gate {
-        let mut off = self.off("speculative");
+    /// G-D1 or G-D2: tokens ÷ wall time at the K a speculating engine is judged at.
+    fn throughput(&self, id: &'static str, temperature: f32, limit: f64) -> Gate {
+        let title = format!("decode at c1 ≥ {limit} tok/s incl. TTFT, K = {}, temperature {temperature}", self.m.k.unwrap_or(k::GATE_K));
+        let mut off = self.off();
         if self.prompt != BASELINE_C1.blake3_16 {
             off.push(BASELINE_C1.not(self.prompt));
         }
@@ -279,7 +290,7 @@ impl Ran<'_> {
 
     /// The half of G-D0 this suite measures; the other one is reported as not measured.
     fn exact(&self) -> Gate {
-        let mut off = self.off("lossless_k0");
+        let mut off = self.off();
         if self.a.url.is_some() {
             off.push("a server does not say which head ran, nor how its steps were launched: G-D0 is judged on the artifact".into());
         } else {
@@ -297,18 +308,14 @@ impl Ran<'_> {
     /// The gate this configuration can carry, or why it carries none.
     fn gates(&self) -> (Vec<Gate>, Option<String>) {
         match self.m.k {
-            Some(0) if self.temperature == 0.0 => (vec![self.exact()], None),
-            Some(2) | None if self.temperature == 0.0 => {
-                (vec![self.throughput("G-D1", "decode at c1 ≥ 110 tok/s incl. TTFT, K = 2, temperature 0", G_D1_TOK_S)], None)
-            }
-            Some(2) | None if (self.temperature - 0.6).abs() < 1e-6 => {
-                (vec![self.throughput("G-D2", "decode at c1 ≥ 79.74 tok/s incl. TTFT, K = 2, temperature 0.6", G_D2_TOK_S)], None)
-            }
+            Some(K::Fixed(0)) if self.temperature == 0.0 => (vec![self.exact()], None),
+            k if k.is_none_or(K::is_gated) && self.temperature == 0.0 => (vec![self.throughput("G-D1", 0.0, G_D1_TOK_S)], None),
+            k if k.is_none_or(K::is_gated) && (self.temperature - 0.6).abs() < 1e-6 => (vec![self.throughput("G-D2", 0.6, G_D2_TOK_S)], None),
             k => (
                 vec![],
                 Some(format!(
-                    "no decode gate is judged at K = {}, temperature {}: G-D0 is K = 0 at temperature 0; G-D1 and G-D2 are K = 2 at temperature 0 and 0.6",
-                    k.map_or("?".to_string(), |k| k.to_string()),
+                    "no decode gate is judged at K = {}, temperature {}: G-D0 is K = 0 at temperature 0; G-D1 and G-D2 are K = 2, or the engine's choice, at temperature 0 and 0.6",
+                    k::show(k),
                     self.temperature
                 )),
             ),
@@ -317,18 +324,13 @@ impl Ran<'_> {
 }
 
 /// Runs the suite at one temperature; `name` is the section's (`decode`, or `decode-t0.6` as the
-/// second run of `--suite all`).
-pub fn run(a: &BenchArgs, temperature: f32, name: &str) -> Result<Section> {
+/// second run of `--suite all`). `asked` is a K of the axis, which a request to a server names; the
+/// engine in process was given it by `a`.
+pub fn run(a: &BenchArgs, asked: Option<K>, temperature: f32, name: &str) -> Result<Section> {
     let (text, source) = target::bench_prompt(a)?;
-    let m = if a.url.is_some() { remote(a, &text, temperature)? } else { local(a, &text, temperature)? };
-    let modes: Vec<String> = m.passes.iter().filter_map(|p| p.mode.clone()).collect();
-    let mode = match (&m.mode, modes.first()) {
-        (Some(mode), _) => mode.clone(),
-        (None, Some(first)) if modes.iter().all(|x| x == first) => first.clone(),
-        (None, Some(_)) => "mixed".into(),
-        (None, None) => "external".into(),
-    };
-    let k = m.k.map_or("?".to_string(), |k| k.to_string());
+    let m = if a.url.is_some() { remote(a, asked, &text, temperature)? } else { local(a, asked, &text, temperature)? };
+    let mode = target::mode_of(&m.modes);
+    let k = k::show(m.k);
     let warm = || m.passes.iter().skip(1);
     let (warm_ttft_ms, warm_incl, warm_decode) =
         (mean(warm().map(|p| p.ttft_s * 1e3)), mean(warm().map(Pass::tok_s_incl_ttft)), mean(warm().map(Pass::decode_tok_s)));
@@ -390,7 +392,7 @@ pub fn run(a: &BenchArgs, temperature: f32, name: &str) -> Result<Section> {
             p.completion_tokens.to_string(),
         ]);
         passes.push(json!({
-            "pass": i, "kind": kind, "mode": pass_mode, "runtime_profile": m.info.runtime_profile, "k": m.k, "seed": seed, "cache": p.cache,
+            "pass": i, "kind": kind, "mode": pass_mode, "runtime_profile": m.info.runtime_profile, "k": m.k.map(K::json), "seed": seed, "cache": p.cache,
             "finish": p.finish,
             "prompt_tokens": p.prompt_tokens, "cached_tokens": p.cached_tokens, "completion_tokens": p.completion_tokens, "tokens_counted": p.counted,
             "ttft_ms": p.ttft_s * 1e3, "total_s": p.total_s, "tok_s_incl_ttft": p.tok_s_incl_ttft(), "decode_tok_s": p.decode_tok_s(),
@@ -405,11 +407,14 @@ pub fn run(a: &BenchArgs, temperature: f32, name: &str) -> Result<Section> {
         "warm mean ({} passes, mode {mode}): ttft {warm_ttft_ms:.3} ms, {warm_incl:.1} tok/s incl. TTFT, {warm_decode:.1} decode tok/s",
         a.warm_passes
     ));
+    if let (Some(K::Auto), Some(d)) = (m.k, m.drafts) {
+        s.notes.push(format!("the engine chose K: {:.2} drafts a step", d.per_step()));
+    }
     if let Some(g) = graphs_note(&m.passes) {
         s.notes.push(g);
     }
     let prompt = target::fingerprint(&text);
-    let ran = Ran { a, m: &m, mode: &mode, temperature, prompt: &prompt, decode_tok_s: warm_decode, incl_tok_s: warm_incl };
+    let ran = Ran { a, m: &m, temperature, prompt: &prompt, decode_tok_s: warm_decode, incl_tok_s: warm_incl };
     let (gates, no_gate) = ran.gates();
     s.gates = gates;
     s.notes.extend(no_gate);
@@ -425,6 +430,9 @@ pub fn run(a: &BenchArgs, temperature: f32, name: &str) -> Result<Section> {
     b.insert("passes".into(), json!(passes));
     b.insert("warm_mean".into(), json!({"ttft_ms": warm_ttft_ms, "tok_s_incl_ttft": warm_incl, "decode_tok_s": warm_decode}));
     b.insert("lossless_k0".into(), json!(mode == "lossless_k0"));
+    if let Some(d) = m.drafts {
+        b.insert("mtp".into(), d.to_json());
+    }
     for (key, v) in m.extra {
         b.insert(key, v);
     }
@@ -483,18 +491,17 @@ mod tests {
         }
     }
 
-    /// Five warm passes of 256 tokens at `k`, on the artifact the gates are measured on.
+    /// Five warm passes of 256 tokens at K = `k`, on the artifact the gates are measured on.
     fn measured(k: Option<u8>) -> Measured {
-        let mode = if k == Some(0) { "lossless_k0" } else { "speculative" };
+        let modes = vec![if k == Some(0) { "lossless_k0" } else { "speculative" }.to_string()];
         let pass = Pass { completion_tokens: 256, ttft_s: 0.1, total_s: 2.0, counted: true, graphs: Some((0, 0, 0)), ..Pass::default() };
-        let pass = Pass { mode: Some(mode.into()), ..pass };
-        Measured { info: TargetInfo::of_the_gates(), passes: vec![pass; 6], prompt_tokens: 100, k, mode: None, extra: Map::new(), notes: vec![] }
+        let (k, info) = (k.map(K::Fixed), TargetInfo::of_the_gates());
+        Measured { info, passes: vec![pass; 6], prompt_tokens: 100, k, drafts: None, modes, extra: Map::new(), notes: vec![] }
     }
 
     /// `decode` and `incl` tok/s on the prompt with this fingerprint.
     fn judge(a: &BenchArgs, m: &Measured, temperature: f32, prompt: &GatePrompt, decode: f64, incl: f64) -> (Option<Gate>, bool) {
-        let mode = m.mode.clone().or(m.passes[0].mode.clone()).unwrap();
-        let ran = Ran { a, m, mode: &mode, temperature, prompt: prompt.blake3_16, decode_tok_s: decode, incl_tok_s: incl };
+        let ran = Ran { a, m, temperature, prompt: prompt.blake3_16, decode_tok_s: decode, incl_tok_s: incl };
         let (gates, note) = ran.gates();
         assert!(gates.len() < 2);
         (gates.into_iter().next(), note.is_some())
@@ -539,6 +546,28 @@ mod tests {
         assert_eq!(judge(&a, &reference, 0.0, &BENCH, 1e6, 1e6).0.unwrap().why(), Some(Why::Backend));
     }
 
+    /// They promise a rate, not a K: where the engine chooses, its users get what it chose.
+    #[test]
+    fn the_throughput_gates_are_judged_on_the_k_the_engine_chooses() {
+        let chosen = |change: &dyn Fn(&mut Measured)| {
+            let mut m = measured(None);
+            (m.k, m.drafts) = (Some(K::Auto), Some(Drafts { steps: 100, drafted: [90, 40], accepted: [70, 20] }));
+            change(&mut m);
+            m
+        };
+        let at = |m: &Measured, t: f32, incl: f64| judge(&args(&[]), m, t, &BASELINE_C1, 0.0, incl).0.unwrap();
+        let g = at(&chosen(&|_| ()), 0.0, 115.0);
+        assert_eq!((g.verdict(), g.title.as_str()), (Verdict::Pass, "decode at c1 ≥ 110 tok/s incl. TTFT, K = auto, temperature 0"));
+        assert_eq!((at(&chosen(&|_| ()), 0.0, 109.0).verdict(), at(&chosen(&|_| ()), 0.6, 80.0).verdict()), (Verdict::Fail, Verdict::Pass));
+        assert_eq!(at(&chosen(&|m| m.modes.push("lossless_k0".into())), 0.0, 115.0).verdict(), Verdict::Pass, "some requests took no draft");
+        let lossy = at(&chosen(&|m| m.modes.push("lossy".into())), 0.0, 115.0);
+        assert!(lossy.line().contains("the gate's mode is speculative or lossless_k0, this run's speculative and lossy"), "{}", lossy.line());
+        let uncounted = at(&chosen(&|m| m.drafts = None), 0.0, 115.0);
+        assert!(uncounted.line().contains("the engine chose K, and no counter of its steps says which"), "{}", uncounted.line());
+        // At temperature 0 it is no G-D0, which is K = 0 and nothing else.
+        assert_eq!((g.id, at(&measured(Some(0)), 0.0, 115.0).id), ("G-D1", "G-D0"));
+    }
+
     #[test]
     fn a_throughput_gate_is_judged_on_its_protocol_and_nothing_else() {
         let fast = |a: &BenchArgs, m: &Measured, prompt: &GatePrompt| judge(a, m, 0.0, prompt, 500.0, 500.0).0.unwrap();
@@ -557,9 +586,9 @@ mod tests {
             (args(&[]), measured(Some(2)), &BENCH, "--prompt-file crates/sparkplug-cli/src/bench/baseline_c1.txt"),
             (args(&["--seeds", "1,2,3,4,5"]), measured(Some(2)), &BASELINE_C1, "seeds are 42 to 46, this run's [1, 2, 3, 4, 5]"),
             (args(&[]), measured(None), &BASELINE_C1, "the server does not say which K it runs"),
-            (args(&[]), with(&|m| m.mode = Some("external".into())), &BASELINE_C1, "does not say in which mode it answered"),
-            (args(&[]), with(&|m| m.mode = Some("lossy".into())), &BASELINE_C1, "the gate's mode is speculative, this run's lossy"),
-            (args(&[]), with(&|m| m.mode = Some("mixed".into())), &BASELINE_C1, "this run's mixed"),
+            (args(&[]), with(&|m| m.modes = vec![]), &BASELINE_C1, "does not say in which mode it answered"),
+            (args(&[]), with(&|m| m.modes = vec!["lossy".into()]), &BASELINE_C1, "the gate's mode is speculative, this run's lossy"),
+            (args(&[]), with(&|m| m.modes.insert(0, "lossless_k0".into())), &BASELINE_C1, "speculative, this run's lossless_k0 and speculative"),
             (args(&[]), with(&|m| m.info.recipe = Some("mxfp4".into())), &BASELINE_C1, "this is nemochonk_nano in mxfp4"),
             (args(&[]), with(&|m| m.info.arch = Some("tiny_fixture".into())), &BASELINE_C1, "this is tiny_fixture in w25-int4-mxfp8"),
             (args(&[]), with(&|m| m.info.arch = None), &BASELINE_C1, "does not say which model and recipe it runs"),
@@ -596,7 +625,7 @@ mod tests {
         let mut graphs = measured(Some(0));
         graphs.passes[2].graphs = Some((0, 0, 255));
         let mut lossy = measured(Some(0));
-        lossy.passes.iter_mut().for_each(|p| p.mode = Some("lossy".into()));
+        lossy.modes = vec!["lossy".into()];
         let runs = [
             (args(&["--mtp-k", "0", "--precapture", "none"]), measured(Some(0)), &BENCH, "the gate runs the full head (--no-head-screen)"),
             (args(&["--mtp-k", "0", "--no-head-screen"]), graphs, &BENCH, "the gate launches every step kernel by kernel (--precapture none)"),
@@ -620,7 +649,8 @@ mod tests {
             let (gates, _) = (judge(&args(&EXACT), &measured(Some(0)), 0.0, &BENCH, tok_s, tok_s), ());
             Section { gates: vec![gates.0.unwrap()], ..Section::default() }
         };
-        let judge = |extra: &[&str], k: u8, gb_s: &[(&str, f64)], rate: Option<&Section>| kernels_gate(&args(extra), &info, k, BENCH.blake3_16, gb_s, rate);
+        let judge =
+            |extra: &[&str], k: u8, gb_s: &[(&str, f64)], rate: Option<&Section>| kernels_gate(&args(extra), &info, K::Fixed(k), BENCH.blake3_16, gb_s, rate);
         let good = [("K02", 3.0), ("K03", 201.0), ("K06", 200.0), ("K13", 208.7)];
         let whole = judge(&EXACT, 0, &good, Some(&section(70.0)));
         assert_eq!((whole.verdict(), whole.criteria.len()), (Verdict::Pass, 4), "{}", whole.line());

@@ -1,0 +1,18 @@
+These are the notes of the night shift, one incident a line:
+
+02:14 gateway-3 in Lyon: disk latency above 40 ms for 12 minutes, went away after a restart by Inès
+02:31 cache-11 in Paris: 7 % of requests timed out for 4 minutes, traffic moved to cache-12 by Tomasz
+02:58 billing-2 in Nantes: certificate expired, renewed by hand after 26 minutes by Inès
+03:07 gateway-1 in Lyon: packet loss of 3 % for 9 minutes, cable replaced by Oumar
+03:22 search-5 in Geneva: index 41 minutes behind, caught up after 18 minutes by itself
+03:40 billing-1 in Nantes: queue grew to 12,400 messages in 15 minutes, two more workers started by Tomasz
+03:55 cache-12 in Paris: memory at 97 % for 6 minutes, limit raised to 48 GB by Tomasz
+04:12 mail-4 in Geneva: 310 messages rejected in 11 minutes, sender list corrected by Oumar
+04:29 search-2 in Geneva: node lost its disk, replaced by a spare after 33 minutes by Inès
+04:51 gateway-3 in Lyon: disk latency above 40 ms for 21 minutes, disk taken out of the array by Inès
+05:03 mail-1 in Paris: clock 4 seconds ahead for 52 minutes, time service restarted by Oumar
+05:27 billing-2 in Nantes: 18 payments sent twice within 3 minutes, refunded by Tomasz
+05:46 search-5 in Geneva: index 25 minutes behind, caught up after 14 minutes by itself
+05:58 cache-11 in Paris: back in service after 207 minutes, checked by Oumar
+
+Turn all fourteen lines into a JSON array with one object for each incident, in the same order. Every object has exactly these keys: "time", "host", "site", "problem", "minutes" (a number), "resolution" and "by" (null if nobody did anything). Indent with two spaces. Return the JSON alone, without a code block and without any explanation.

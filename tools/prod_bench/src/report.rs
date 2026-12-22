@@ -12,9 +12,11 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
+use crate::decode;
 use crate::gsm8k::{self, Paired};
+use crate::k::K;
 use crate::long;
-use crate::prompts;
+use crate::prompts::{self, KINDS};
 use crate::real_bench;
 use crate::stats::{self, Difference, Dist};
 
@@ -29,6 +31,8 @@ pub const G_D2_TOK_S: f64 = 79.74;
 pub const GATE_WARM_PASSES: u64 = 5;
 pub const GATE_MAX_TOKENS: u64 = 256;
 pub const GATE_SEEDS: [u64; 5] = [42, 43, 44, 45, 46];
+/// The K of the speed gates on a server that runs one K. They promise a rate, not a K: where the
+/// engine chooses K itself, that is what its users get, and the gates are judged on it.
 pub const GATE_K: u64 = 2;
 /// What a sparkplug server must run, as `/v1/models` names it.
 pub const GATE_ARCH: &str = "nemochonk_nano";
@@ -103,6 +107,8 @@ impl Gate {
 pub fn gates(e: &Value) -> Vec<Gate> {
     match e["kind"].as_str() {
         Some("decode") if e["config"]["prompts"] == "suite" => batch_gates(e),
+        // No gate is defined on a kind of text.
+        Some("decode") if e["config"]["prompts"] == "kinds" => vec![],
         Some("decode") => decode_gates(e),
         Some("gsm8k") => gsm8k_gates(e),
         Some("needle") => needle_gates(e),
@@ -116,8 +122,17 @@ pub(crate) fn settings(e: &Value) -> Vec<&Value> {
     e["results"]["settings"].as_array().map(|a| a.iter().collect()).unwrap_or_default()
 }
 
-fn find_setting(e: &Value, c: usize, temperature: f64) -> Option<&Value> {
-    settings(e).into_iter().find(|s| s["concurrency"].as_u64() == Some(c as u64) && s["temperature"].as_f64().is_some_and(|t| (t - temperature).abs() < 1e-9))
+/// The settings of c streams at a temperature, one for each K that ran. The first is the one a speed
+/// gate is judged on: the engine's choice where it was measured, else the gates' fixed K.
+fn settings_of(e: &Value, c: usize, temperature: f64) -> Vec<&Value> {
+    let is = |s: &&Value| s["concurrency"].as_u64() == Some(c as u64) && s["temperature"].as_f64().is_some_and(|t| (t - temperature).abs() < 1e-9);
+    let mut found: Vec<&Value> = settings(e).into_iter().filter(is).collect();
+    found.sort_by_key(|s| match asked_k(e, s) {
+        Some(K::Auto) => 0,
+        Some(K::Fixed(GATE_K)) | None => 1,
+        Some(K::Fixed(_)) => 2,
+    });
+    found
 }
 
 /// Why a result's server is not what the gates are defined on. Only sparkplug says what it runs.
@@ -131,34 +146,73 @@ pub(crate) fn off_model(e: &Value) -> Option<String> {
     ((arch, recipe) != (GATE_ARCH, GATE_RECIPE)).then(|| format!("the server runs {arch} / {recipe}, the gate is defined on {GATE_ARCH} / {GATE_RECIPE}"))
 }
 
-/// The K a run asked for: the request's own, else the server's.
-fn declared_k(e: &Value) -> Option<u64> {
-    e["config"]["extra_body"]["x_mtp_k"].as_u64().or(e["target"]["mtp_k"].as_u64())
+/// The K a setting asked for: the sweep's, else the one in `--extra-body`, else the server's own.
+fn asked_k(e: &Value, setting: &Value) -> Option<K> {
+    [&setting["k"], &e["config"]["extra_body"]["x_mtp_k"], &e["target"]["mtp_k"]].into_iter().find_map(K::from_json)
 }
 
-/// Why a setting did not run at the gates' K, or is not known to have. What was asked for and what
-/// the server's counters saw must both agree, where there is one; where there is neither, nothing
-/// says which K the numbers belong to.
-fn off_k(e: &Value, setting: &Value) -> Option<String> {
-    let ran = setting["summary"]["drafts_per_step"].as_f64();
-    match (declared_k(e), ran) {
+/// Whether steps that drafted `ran` tokens on average can be those of requests for K = `k`. K is the most
+/// a step drafts, not a promise: in a program over many streams the engine makes one draft for each,
+/// because a second does not pay there (ADR-003). It never makes more than it was asked for, nor none,
+/// and a stream alone gets its K.
+fn drafted_for(k: u64, ran: f64, streams: u64) -> bool {
+    let ran = ran.round() as u64;
+    ran == k || (streams > 1 && (1..k).contains(&ran))
+}
+
+/// Why a setting is not known to have run at the K it asked for. What was asked for and what the
+/// server's counters saw must agree, where there is both; where there is neither, nothing says which
+/// K the numbers belong to. What the engine chose, only its counters can say.
+pub(crate) fn off_asked_k(e: &Value, setting: &Value) -> Option<String> {
+    let streams = setting["concurrency"].as_u64().unwrap_or(1);
+    match (asked_k(e, setting), setting["summary"]["drafts_per_step"].as_f64()) {
         (None, None) => Some("K is not known: the server does not say it, and no counter of its steps was read".into()),
-        (Some(k), _) if k != GATE_K => Some(format!("the server ran K = {k}")),
-        (_, Some(d)) if d.round() != GATE_K as f64 => Some(format!("the server drafted {d:.2} tokens a step, not {GATE_K}")),
+        (Some(K::Auto), None) => Some("the server chose K, and no counter of its steps was read to say which".into()),
+        (Some(K::Fixed(k)), Some(ran)) if !drafted_for(k, ran, streams) => Some(format!("the server drafted {ran:.2} tokens a step, not {k}")),
         _ => None,
     }
 }
 
-/// Why a setting's requests did not all decode losslessly at K > 0. Only sparkplug tags its requests.
+/// Why a setting ran at a K the speed gates are not judged at.
+fn off_gate_k(e: &Value, setting: &Value) -> Option<String> {
+    match (asked_k(e, setting), setting["summary"]["drafts_per_step"].as_f64()) {
+        (Some(K::Fixed(k)), _) if k != GATE_K => Some(format!("the server ran K = {k}")),
+        (None, Some(ran)) if ran.round() != GATE_K as f64 => Some(format!("the server drafted {ran:.2} tokens a step, not {GATE_K}")),
+        _ => None,
+    }
+}
+
+/// Why a setting's requests did not all decode in a lossless mode of its K. Only sparkplug tags its requests.
 fn off_mode(e: &Value, setting: &Value) -> Option<String> {
     if e["target"]["server"] != "sparkplug" {
         return None;
     }
     let modes: Vec<&str> = setting["summary"]["modes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    match modes[..] {
-        ["speculative"] => None,
-        [] => Some("the mode the server decoded in is not known: /metrics was not read".into()),
-        _ => Some(format!("the server decoded in mode {}, not speculative", modes.join(" and "))),
+    let k = asked_k(e, setting).unwrap_or(K::Fixed(GATE_K));
+    if modes.is_empty() {
+        Some("the mode the server decoded in is not known: /metrics was not read".into())
+    } else if modes.iter().all(|m| k.allows_mode(m)) {
+        None
+    } else {
+        let expected = ["speculative", "lossless_k0"].into_iter().filter(|m| k.allows_mode(m)).collect::<Vec<_>>().join(" or ");
+        Some(format!("the server decoded in mode {}, not {expected}", modes.join(" and ")))
+    }
+}
+
+/// The drafts a step of a setting made, where its K does not say: the engine chose them, or made fewer
+/// than it was asked for.
+pub(crate) fn chosen_drafts(e: &Value, setting: &Value) -> Option<(K, f64)> {
+    let (k, ran) = (asked_k(e, setting)?, setting["summary"]["drafts_per_step"].as_f64()?);
+    (k == K::Auto || k != K::Fixed(ran.round() as u64)).then_some((k, ran))
+}
+
+/// A rate as a gate shows it: with the drafts a step made, where K does not say.
+fn rate_value(e: &Value, setting: &Value) -> String {
+    let rate = setting["summary"]["tok_s_incl_ttft"]["mean"].as_f64().map_or("—".into(), |m| format!("{m:.2} tok/s"));
+    match (chosen_drafts(e, setting), asked_k(e, setting)) {
+        (Some((k, ran)), _) => format!("{rate} at K = {k}, {ran:.2} drafts a step"),
+        (None, Some(K::Auto)) => format!("{rate} at K = auto"),
+        _ => rate,
     }
 }
 
@@ -183,24 +237,33 @@ pub(crate) fn off_fields(e: &Value, temperature: f64, streams: bool) -> Option<S
     (!odd.is_empty()).then(|| format!("--extra-body changes the requests ({})", odd.join(", ")))
 }
 
-/// What keeps a decode setting from being judged besides its prompt: the passes, the seeds, the
-/// tokens, the server, its K and its mode.
-fn off_decode_protocol(e: &Value, setting: &Value) -> Vec<String> {
-    let (cfg, sum) = (&e["config"], &setting["summary"]);
+/// What keeps every setting of a run from being judged, whatever it measures: its passes, tokens and seeds, the
+/// fields it adds and the model the server runs. All of it is known before the first request, from the `config`
+/// and the `target` of a result.
+pub(crate) fn off_plan(e: &Value, warm_passes: &Value, temperature: f64) -> Vec<String> {
+    let cfg = &e["config"];
     let mut why = vec![];
-    let warm = sum["warm_passes"].as_u64();
-    if warm != Some(GATE_WARM_PASSES) || cfg["warmup_passes"].as_u64().unwrap_or(0) == 0 || cfg["max_tokens"].as_u64() != Some(GATE_MAX_TOKENS) {
-        why.push(format!("this run: {} warm-up and {} warm passes, max_tokens {}", cfg["warmup_passes"], sum["warm_passes"], cfg["max_tokens"]));
+    if warm_passes.as_u64() != Some(GATE_WARM_PASSES) || cfg["warmup_passes"].as_u64().unwrap_or(0) == 0 || cfg["max_tokens"].as_u64() != Some(GATE_MAX_TOKENS)
+    {
+        why.push(format!("this run: {} warm-up and {warm_passes} warm passes, max_tokens {}", cfg["warmup_passes"], cfg["max_tokens"]));
     }
     if cfg["seeds"] != json!(GATE_SEEDS) {
         why.push(format!("seeds {}, not {}", cfg["seeds"], json!(GATE_SEEDS)));
     }
-    why.extend(off_fields(e, setting["temperature"].as_f64().unwrap_or(0.0), true));
+    why.extend(off_fields(e, temperature, true));
+    why.extend(off_model(e));
+    why
+}
+
+/// What keeps a decode setting from being judged besides its prompt, at whichever K it ran: the
+/// passes, the seeds, the tokens, the server, the K that ran against the one asked for, and the mode.
+fn off_decode_protocol(e: &Value, setting: &Value) -> Vec<String> {
+    let sum = &setting["summary"];
+    let mut why = off_plan(e, &sum["warm_passes"], setting["temperature"].as_f64().unwrap_or(0.0));
     if sum["conformance"]["ok"] != true || sum["conformance"]["usage_reported"] != true {
         why.push("the passes did not follow the protocol (see the conformance notes)".into());
     }
-    why.extend(off_model(e));
-    why.extend(off_k(e, setting));
+    why.extend(off_asked_k(e, setting));
     why.extend(off_mode(e, setting));
     why
 }
@@ -216,14 +279,14 @@ fn judged(why: Vec<String>, mean: Option<f64>, floor: f64) -> (Verdict, Option<S
 }
 
 /// G-D1 and G-D2: c1 decode on the bench prompt, tokens ÷ wall time including TTFT, mean of 5 warm
-/// passes of 256 tokens, K = 2.
+/// passes of 256 tokens, at K = 2 or at the K the engine chooses.
 fn decode_gates(e: &Value) -> Vec<Gate> {
     let cfg = &e["config"];
     let mut out = vec![];
     for (id, temperature, limit) in [("G-D1", 0.0, G_D1_TOK_S), ("G-D2", 0.6, G_D2_TOK_S)] {
-        let Some(s) = find_setting(e, 1, temperature) else { continue };
+        let Some(&s) = settings_of(e, 1, temperature).first() else { continue };
         let criterion = format!(
-            "c1, temperature {temperature}, K = {GATE_K}, bench prompt {}: tok/s incl. TTFT, mean of {GATE_WARM_PASSES} warm passes of {GATE_MAX_TOKENS} tokens ≥ {limit}",
+            "c1, temperature {temperature}, K = {GATE_K} or the engine's choice, bench prompt {}: tok/s incl. TTFT, mean of {GATE_WARM_PASSES} warm passes of {GATE_MAX_TOKENS} tokens ≥ {limit}",
             prompts::BENCH_PROMPT_BLAKE3_16
         );
         let mean = s["summary"]["tok_s_incl_ttft"]["mean"].as_f64();
@@ -240,14 +303,15 @@ fn decode_gates(e: &Value) -> Vec<Gate> {
             why.push(format!("the server counted {seen} prompt tokens, not {}", prompts::BENCH_PROMPT_TOKENS));
         }
         why.extend(off_decode_protocol(e, s));
+        why.extend(off_gate_k(e, s));
         let (verdict, reason) = judged(why, mean, limit);
-        out.push(Gate::new(id, criterion, mean.map_or("—".into(), |m| format!("{m:.2} tok/s")), verdict, reason));
+        out.push(Gate::new(id, criterion, rate_value(e, s), verdict, reason));
     }
     out
 }
 
-/// What keeps a setting from being the batch its gate is defined on.
-fn off_batch_protocol(e: &Value, setting: &Value, c: usize) -> Vec<String> {
+/// What keeps a setting from being the batch its gate is defined on, at whichever K it ran.
+pub(crate) fn off_batch_protocol(e: &Value, setting: &Value, c: usize) -> Vec<String> {
     let mut why = vec![];
     if setting["prompts_blake3_16"] != json!(prompts::SUITE_BLAKE3_16[..c]) {
         why.push(format!("the gate is measured on suite prompts 0 to {}, one a stream; this run sent others", c - 1));
@@ -268,33 +332,39 @@ fn off_batch_protocol(e: &Value, setting: &Value, c: usize) -> Vec<String> {
 /// G-B4, G-B8 and G-B16: the aggregate rate of c streams on c prompts at temperature 0, against the
 /// baseline's historical rate and, in a comparison, against what the control reached there.
 ///
-/// G-I1: speed is worth nothing if the streams of a batch disturb each other. Every one of them must
-/// emit the text its prompt gets alone. Only sparkplug claims that (the baseline's kernels round
-/// differently in a batch), so only sparkplug is judged on it.
+/// G-I1, isolation: speed is worth nothing if the streams of a batch disturb each other. Every one of
+/// them must emit the text its prompt gets alone, at every K that ran. Only sparkplug claims that (the
+/// baseline's kernels round differently in a batch), so only sparkplug is judged on it.
 fn batch_gates(e: &Value) -> Vec<Gate> {
     let mut out = vec![];
     let (mut streams, mut differing, mut first, mut off) = (0, 0, None, vec![]);
     for (id, c, floor) in G_B {
-        let Some(s) = find_setting(e, c, 0.0) else {
+        let ran = settings_of(e, c, 0.0);
+        if ran.is_empty() {
             off.push(format!("c{c} did not run"));
             continue;
-        };
-        let mut why = off_batch_protocol(e, s, c);
-        for w in &why {
-            if !off.contains(w) {
-                off.push(w.clone());
+        }
+        for s in &ran {
+            for w in off_batch_protocol(e, s, c) {
+                if !off.contains(&w) {
+                    off.push(w);
+                }
             }
+            let name = K::from_json(&s["k"]).map_or(format!("c{c}"), |k| format!("c{c} at K = {k}"));
+            let alone = &s["summary"]["as_solo"];
+            if alone.is_null() {
+                off.push(format!("{name} was not held against its prompts alone"));
+            }
+            streams += alone["streams"].as_u64().unwrap_or(0);
+            differing += alone["differing"].as_u64().unwrap_or(0);
+            first = first.or(alone["first"].as_str().map(|f| format!("{name} {f}")));
         }
-        let alone = &s["summary"]["as_solo"];
-        if alone.is_null() {
-            off.push(format!("c{c} was not held against its prompts alone"));
-        }
-        streams += alone["streams"].as_u64().unwrap_or(0);
-        differing += alone["differing"].as_u64().unwrap_or(0);
-        first = first.or(alone["first"].as_str().map(|f| format!("c{c} {f}")));
 
+        let s = ran[0];
+        let mut why = off_batch_protocol(e, s, c);
+        why.extend(off_gate_k(e, s));
         let mean = s["summary"]["tok_s_incl_ttft"]["mean"].as_f64();
-        let mut value = mean.map_or("—".into(), |m| format!("{m:.2} tok/s"));
+        let mut value = rate_value(e, s);
         let control = &s["control"];
         let reached = control["tok_s_incl_ttft"].as_f64();
         if control.is_object() {
@@ -302,7 +372,7 @@ fn batch_gates(e: &Value) -> Vec<Gate> {
             why.extend(control["off"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|w| format!("the control: {w}")));
         }
         let criterion = format!(
-            "c{c}, temperature 0, K = {GATE_K}, suite prompt i on stream i: tok/s incl. TTFT, mean of {GATE_WARM_PASSES} warm passes of {GATE_MAX_TOKENS} tokens a stream ≥ {floor}, and in a comparison ≥ the control's"
+            "c{c}, temperature 0, K = {GATE_K} or the engine's choice, suite prompt i on stream i: tok/s incl. TTFT, mean of {GATE_WARM_PASSES} warm passes of {GATE_MAX_TOKENS} tokens a stream ≥ {floor}, and in a comparison ≥ the control's"
         );
         let (verdict, reason) = judged(why, mean, reached.map_or(floor, |r| r.max(floor)));
         out.push(Gate::new(id, criterion, value, verdict, reason));
@@ -314,10 +384,17 @@ fn batch_gates(e: &Value) -> Vec<Gate> {
             (true, _) => (Verdict::Fail, first),
         };
         let batches = G_B.map(|(_, c, _)| format!("c{c}")).join(", ");
-        let criterion = format!("{batches}, temperature 0: every stream emits the text its prompt gets alone");
+        let criterion = format!("{batches}, temperature 0, every K that ran: every stream emits the text its prompt gets alone");
         out.push(Gate::new("G-I1", criterion, format!("{differing} of {streams} streams differ"), verdict, reason));
     }
     out
+}
+
+/// A setting's key without the K it asked for. Only a sparkplug server can be asked for one, so this
+/// is what the same setting is called on any other.
+fn key_of_any_k(s: &Value) -> &str {
+    let key = s["key"].as_str().unwrap_or("?");
+    K::from_json(&s["k"]).and_then(|k| key.strip_suffix(&format!("_k{k}"))).unwrap_or(key)
 }
 
 /// Puts next to each batch setting what the control reached there. A sparkplug control is not the baseline.
@@ -326,10 +403,12 @@ fn attach_control(e: &mut Value, control: &BTreeMap<String, (&Value, &Value)>) {
         return;
     }
     for s in e["results"]["settings"].as_array_mut().into_iter().flatten() {
-        let Some((ce, cs)) = control.get(s["key"].as_str().unwrap_or_default()).filter(|(ce, _)| ce["target"]["server"] != "sparkplug") else { continue };
+        let Some((ce, cs)) = control.get(key_of_any_k(s)).filter(|(ce, _)| ce["target"]["server"] != "sparkplug") else { continue };
         let c = s["concurrency"].as_u64().unwrap_or(0) as usize;
         if G_B.iter().any(|g| g.1 == c) {
-            s["control"] = json!({"label": ce["label"], "tok_s_incl_ttft": cs["summary"]["tok_s_incl_ttft"]["mean"], "off": off_batch_protocol(ce, cs, c)});
+            let mut off = off_batch_protocol(ce, cs, c);
+            off.extend(off_gate_k(ce, cs));
+            s["control"] = json!({"label": ce["label"], "tok_s_incl_ttft": cs["summary"]["tok_s_incl_ttft"]["mean"], "off": off});
         }
     }
 }
@@ -556,7 +635,7 @@ pub(crate) fn target_line(e: &Value) -> String {
     let t = &e["target"];
     let mut s =
         format!("`{}` · model `{}` · server {}", t["url"].as_str().unwrap_or("?"), t["model"].as_str().unwrap_or("?"), t["server"].as_str().unwrap_or("?"));
-    if let Some(k) = t["mtp_k"].as_u64() {
+    if let Some(k) = K::from_json(&t["mtp_k"]) {
         let _ = write!(s, " (mtp_k {k})");
     }
     if let Some(sha) = t["build_info"]["git_sha"].as_str() {
@@ -576,16 +655,22 @@ fn dist(v: &Value) -> Option<Dist> {
 pub fn decode_markdown(e: &Value) -> String {
     let cfg = &e["config"];
     let mut md = String::new();
-    let own = cfg["prompts"] == "suite";
-    let _ = writeln!(md, "## Decode — {}\n", if own { "a prompt of its own for each stream" } else { "W25 v3 protocol" });
+    let (title, of) = match cfg["prompts"].as_str() {
+        Some("suite") => ("a prompt of its own for each stream", " (stream 0)"),
+        Some("kinds") => ("five kinds of text, one stream", " (the first)"),
+        _ => ("W25 v3 protocol", ""),
+    };
+    let ks: Vec<String> = cfg["k"].as_array().into_iter().flatten().filter_map(K::from_json).map(|k| k.to_string()).collect();
+    let _ = writeln!(md, "## Decode — {title}\n");
     let _ = writeln!(md, "Target: {}  ", target_line(e));
     let _ = writeln!(
         md,
-        "Prompt: {} · BLAKE3 `{}`{} · {} prompt set · max_tokens {} · ignore_eos {} · {} warm-up + {} warm passes · seeds {} · order interleaved\n",
+        "Prompt: {} · BLAKE3 `{}`{} · {} prompt set · {}max_tokens {} · ignore_eos {} · {} warm-up + {} warm passes · seeds {} · order interleaved\n",
         cfg["prompt_source"].as_str().unwrap_or("?"),
         cfg["prompt_blake3_16"].as_str().unwrap_or("?"),
-        if own { " (stream 0)" } else { "" },
+        of,
         cfg["prompts"].as_str().unwrap_or("?"),
+        if ks.is_empty() { String::new() } else { format!("K {} · ", ks.join(", ")) },
         cfg["max_tokens"],
         cfg["ignore_eos"],
         cfg["warmup_passes"],
@@ -641,11 +726,63 @@ pub fn decode_markdown(e: &Value) -> String {
             let _ = writeln!(md, "- {}: {} of {}{first}", key.as_str().unwrap_or("?"), a["differing"], a["streams"]);
         }
     }
+    if cfg["prompts"] == "kinds" {
+        md.push_str(&kinds_markdown(e));
+    }
     if !notes.is_empty() {
         let _ = writeln!(md, "\nProtocol notes:\n");
         for n in notes {
             let _ = writeln!(md, "- {n}");
         }
+    }
+    md
+}
+
+/// What the kinds of text turned out to be, and how far the edit is from the rate the project aims for.
+fn kinds_markdown(e: &Value) -> String {
+    let mut md = String::from(
+        "\nWhat was written, in the last pass:\n\n| setting | asked for | from the prompt | said before | against the first K | begins |\n|---|---|---:|---:|---|---|\n",
+    );
+    let all = settings(e);
+    let share = |x: &Value| x.as_f64().map_or("—".into(), |x| format!("{:.0} %", 100.0 * x));
+    let mut best: Option<(f64, &str)> = None;
+    for s in &all {
+        let pin = &s["prompts_blake3_16"][0];
+        let kind = KINDS.iter().find(|k| *pin == k.blake3_16);
+        let (key, text) = (s["key"].as_str().unwrap_or("?"), s["text"].as_str().unwrap_or_default());
+        // At temperature 0 speculation changes no token, so neither does K.
+        let reference = all.iter().find(|r| r["prompts_blake3_16"][0] == *pin && r["temperature"] == s["temperature"]);
+        let same = match reference.filter(|r| r["key"] != s["key"] && s["temperature"].as_f64() == Some(0.0)) {
+            None => "—".into(),
+            Some(r) => match decode::leaves_at(r["text"].as_str().unwrap_or_default(), text) {
+                None => "the same text".into(),
+                Some(at) => format!("**another text** from character {at}"),
+            },
+        };
+        let _ = writeln!(
+            md,
+            "| {key} | {} | {} | {} | {same} | `{}` |",
+            kind.map_or("?", |k| k.what),
+            share(&s["copied"]),
+            share(&s["repeated"]),
+            cell(text.trim(), 60).replace('`', "'")
+        );
+        if kind == Some(&KINDS[0]) {
+            let rate = s["summary"]["tok_s_incl_ttft"]["mean"].as_f64().filter(|r| best.is_none_or(|(b, _)| *r > b));
+            best = rate.map(|r| (r, key)).or(best);
+        }
+    }
+    let _ = writeln!(
+        md,
+        "\nAn edit or a quotation is mostly from the prompt, new text is not. Text that mostly repeats what it said before is a model going round in circles: its rate means nothing."
+    );
+    if let Some((rate, key)) = best {
+        let aim = prompts::EDIT_AIM_TOK_S;
+        let _ = writeln!(
+            md,
+            "\nAimed for on a whole-file edit, and not a gate: {aim:.0} tok/s incl. TTFT. Best here: {rate:.2} ({key}), {:.0} % of it.",
+            100.0 * rate / aim
+        );
     }
     md
 }
@@ -749,7 +886,7 @@ pub fn needle_markdown(e: &Value) -> String {
     md
 }
 
-fn gates_markdown(gates: &[Gate]) -> String {
+pub(crate) fn gates_markdown(gates: &[Gate]) -> String {
     let mut md = String::new();
     if gates.is_empty() {
         return md;
@@ -870,9 +1007,14 @@ pub fn compare(control: &[Value], candidate: &[Value]) -> Comparison {
             "| setting | decode tok/s control | candidate | Δ | SE | verdict | tok/s incl. TTFT control | candidate | Δ | verdict | TTFT p50 ms ctl / cand | ITL p50 ms ctl / cand | ITL p99 ms ctl / cand |"
         );
         let _ = writeln!(md, "|---|---:|---:|---:|---:|---|---:|---:|---:|---|---:|---:|---:|");
-        for (key, (ea, sa)) in &a {
-            let Some((eb, sb)) = b.get(key) else {
-                warnings.push(format!("decode {key}: measured on the control only"));
+        // A control that runs one K stands against each K of the candidate.
+        let of = |sb: &Value| [sb["key"].as_str().unwrap_or("?"), key_of_any_k(sb)].into_iter().find_map(|k| a.get_key_value(k));
+        for key in a.keys().filter(|k| !b.values().any(|(_, sb)| of(sb).is_some_and(|(key, _)| key == *k))) {
+            warnings.push(format!("decode {key}: measured on the control only"));
+        }
+        for (key, (eb, sb)) in &b {
+            let Some((_, (ea, sa))) = of(sb) else {
+                warnings.push(format!("decode {key}: measured on the candidate only"));
                 continue;
             };
             for field in ["prompt_blake3_16", "max_tokens", "ignore_eos", "prompts", "warm_passes"] {
@@ -909,9 +1051,6 @@ pub fn compare(control: &[Value], candidate: &[Value]) -> Comparison {
                 q(mb, "itl_ms", |d| d.p99),
             );
             decode_rows.push(json!({"key": key, "control": ma, "candidate": mb, "decode_tok_s": diff_json(&dd), "tok_s_incl_ttft": diff_json(&di)}));
-        }
-        for key in b.keys().filter(|k| !a.contains_key(*k)) {
-            warnings.push(format!("decode {key}: measured on the candidate only"));
         }
         judged.iter_mut().filter(|e| e["kind"] == "decode").for_each(|e| attach_control(e, &a));
         md.push('\n');
@@ -1132,6 +1271,59 @@ mod tests {
         assert_eq!(verdict(&vllm), Verdict::Fail);
     }
 
+    #[test]
+    fn a_speed_gate_is_judged_at_k_2_and_at_the_ks_the_engine_chooses() {
+        let judge = |e: &Value| (gates(e)[0].verdict, gates(e)[0].value.clone(), gates(e)[0].reason.clone().unwrap_or_default());
+        let at = |field: &str| format!("{SUMMARY}/{field}");
+        let auto = with(&decode_env(111.0), &[("/target/mtp_k", json!("auto")), (&at("drafts_per_step"), json!(1.21))]);
+        assert_eq!(judge(&auto), (Verdict::Pass, "111.00 tok/s at K = auto, 1.21 drafts a step".into(), String::new()));
+        assert_eq!(judge(&with(&auto, &[(&at("modes"), json!(["lossless_k0", "speculative"]))])).0, Verdict::Pass, "some requests took no draft");
+        for (field, value, reason) in [
+            ("modes", json!(["lossy"]), "in mode lossy, not speculative or lossless_k0"),
+            ("drafts_per_step", Value::Null, "the server chose K, and no counter of its steps was read to say which"),
+        ] {
+            let (verdict, _, why) = judge(&with(&auto, &[(&at(field), value)]));
+            assert!(verdict == Verdict::NotJudged && why.contains(reason), "{field}: {why}");
+        }
+
+        // A sweep over K is judged once: at the engine's choice, else at K = 2, and at nothing else.
+        let sweep = |ran: &[(Value, f64, f64)]| {
+            let mut e = decode_env(0.0);
+            let one = e["results"]["settings"][0].clone();
+            let settings = ran.iter().map(|(k, drafts, rate)| {
+                let mut s = one.clone();
+                s["k"] = k.clone();
+                s["summary"]["drafts_per_step"] = json!(drafts);
+                s["summary"]["modes"] = json!([if *drafts == 0.0 { "lossless_k0" } else { "speculative" }]);
+                s["summary"]["tok_s_incl_ttft"]["mean"] = json!(rate);
+                s
+            });
+            e["results"]["settings"] = settings.collect();
+            e
+        };
+        let (k0, k1, k2, chosen) = ((json!(0), 0.0, 60.0), (json!(1), 0.99, 109.0), (json!(2), 1.98, 115.0), (json!("auto"), 1.98, 114.0));
+        assert_eq!(judge(&sweep(&[k0.clone(), k1.clone(), k2.clone()])), (Verdict::Pass, "115.00 tok/s".into(), String::new()));
+        assert_eq!(judge(&sweep(&[k0.clone(), k2, chosen])).1, "114.00 tok/s at K = auto, 1.98 drafts a step");
+        assert_eq!(gates(&sweep(&[k0.clone(), k1.clone()])).len(), 1);
+        assert_eq!(judge(&sweep(&[k1])), (Verdict::NotJudged, "109.00 tok/s".into(), "the server ran K = 1".into()));
+        let ignored = judge(&sweep(&[(json!(2), 0.99, 115.0)]));
+        assert_eq!((ignored.0, ignored.2.as_str()), (Verdict::NotJudged, "the server drafted 0.99 tokens a step, not 2"), "it was asked for 2 and ran 1");
+    }
+
+    #[test]
+    fn in_a_batch_the_engine_may_draft_less_than_it_was_asked_for() {
+        let streams = [1, 8];
+        let ran = |k: u64, ran: f64| streams.map(|c| drafted_for(k, ran, c));
+        assert_eq!((ran(2, 1.98), ran(1, 0.99), ran(0, 0.0)), ([true, true], [true, true], [true, true]));
+        assert_eq!(ran(2, 1.02), [false, true], "one draft a slot in a large program; a stream alone gets both");
+        assert_eq!((ran(2, 0.0), ran(1, 1.98), ran(0, 0.99), ran(0, 1.98)), ([false; 2], [false; 2], [false; 2], [false; 2]), "none, or more than asked for");
+
+        // The rate is then judged, with the drafts next to it.
+        let c8 = "/results/settings/1/summary/drafts_per_step";
+        let g = &gates(&with(&batch_env("sparkplug", [181.0, 290.0, 290.0]), &[(c8, json!(1.02))]))[1];
+        assert_eq!((g.verdict, g.value.as_str()), (Verdict::Pass, "290.00 tok/s at K = 2, 1.02 drafts a step"));
+    }
+
     /// A sweep of c4, c8 and c16 on the suite prompts that follows the protocol of the batch gates in everything.
     fn batch_env(server: &str, rates: [f64; 3]) -> Value {
         let mut e = decode_env(0.0);
@@ -1195,6 +1387,69 @@ mod tests {
         // The baseline makes no claim about its texts, and one stream makes no batch.
         assert_eq!(verdicts(&gates(&batch_env("vllm", [180.69, 237.96, 238.0]))), [("G-B4", Pass), ("G-B8", Pass), ("G-B16", Pass)]);
         assert!(gates(&with(&decode_env(111.0), &[("/config/prompts", json!("suite"))])).is_empty(), "c1 on suite prompt 0 is not G-D1");
+    }
+
+    #[test]
+    fn a_batch_keeps_its_streams_apart_at_every_k_that_ran() {
+        use Verdict::{Fail, NotJudged, Pass};
+        // c4, c8 and c16 at K = 0, then at K = 2.
+        let mut e = batch_env("sparkplug", [181.0, 238.0, 238.0]);
+        let twos: Vec<Value> = settings(&e).into_iter().cloned().collect();
+        let of_k = |k: u64, drafts: f64, mode: &str| {
+            let mut all = twos.clone();
+            for s in &mut all {
+                s["key"] = json!(format!("{}_k{k}", s["key"].as_str().unwrap()));
+                (s["k"], s["summary"]["drafts_per_step"], s["summary"]["modes"]) = (json!(k), json!(drafts), json!([mode]));
+            }
+            all
+        };
+        e["results"]["settings"] = json!([of_k(0, 0.0, "lossless_k0"), of_k(2, 1.98, "speculative")].concat());
+        let slow_exact = with(&e, &[("/results/settings/0/summary/tok_s_incl_ttft/mean", json!(100.0))]);
+        assert_eq!(verdicts(&gates(&slow_exact)), [("G-B4", Pass), ("G-B8", Pass), ("G-B16", Pass), ("G-I1", Pass)], "K = 0 has no floor");
+        let mixed = with(&e, &[("/results/settings/1/summary/as_solo", json!({"streams": 48, "differing": 1, "first": "pass 0 stream 3 leaves …"}))]);
+        let g = gates(&mixed);
+        assert_eq!(
+            (g[3].verdict, g[3].value.as_str(), g[3].reason.as_deref()),
+            (Fail, "1 of 336 streams differ", Some("c8 at K = 0 pass 0 stream 3 leaves …"))
+        );
+        // Without the gates' K the rates are not judged, and the isolation still is.
+        e["results"]["settings"] = json!(of_k(1, 0.99, "speculative"));
+        assert_eq!(verdicts(&gates(&e)), [("G-B4", NotJudged), ("G-B8", NotJudged), ("G-B16", NotJudged), ("G-I1", Pass)]);
+
+        // The baseline runs one K, and stands against each of them.
+        let candidate = with(&slow_exact, &[("/results/settings/3/summary/tok_s_incl_ttft/mean", json!(185.0))]);
+        let c = compare(&[batch_env("vllm", [184.0, 200.0, 200.0])], &[candidate]);
+        assert_eq!(c.gates[0].value, "185.00 tok/s · control vllm 184.00 tok/s");
+        assert_eq!((c.json["decode"].as_array().unwrap().len(), &c.json["warnings"]), (6, &json!([])));
+    }
+
+    #[test]
+    fn the_kinds_of_text_are_shown_with_what_was_written_and_carry_no_gate() {
+        let setting = |kind: usize, k: u64, rate: f64, text: &str| {
+            json!({"key": format!("c1_t0_{}_k{k}", KINDS[kind].name), "concurrency": 1, "temperature": 0.0, "k": k, "prompts_blake3_16": [KINDS[kind].blake3_16],
+                   "summary": {"tok_s_incl_ttft": {"mean": rate}}, "text": text, "copied": 0.95, "repeated": 0.1})
+        };
+        let mut e = decode_env(0.0);
+        e["config"]["prompts"] = json!("kinds");
+        e["config"]["k"] = json!([0, 2]);
+        e["results"]["settings"] = json!([
+            setting(0, 0, 60.0, "class Rack:\n    pass"),
+            setting(3, 0, 60.0, "The `sea` | the wind"),
+            setting(0, 2, 170.0, "class Rack:\n    pass"),
+            setting(3, 2, 90.0, "The `sea` | a storm"),
+        ]);
+        assert!(gates(&e).is_empty());
+        let md = decode_markdown(&e);
+        for part in [
+            "## Decode — five kinds of text, one stream",
+            " · K 0, 2 · ",
+            "| c1_t0_edit_k0 | a whole file with two names changed | 95 % | 10 % | — | `class Rack:     pass` |",
+            "| c1_t0_edit_k2 | a whole file with two names changed | 95 % | 10 % | the same text | ",
+            "| **another text** from character 12 | `The 'sea' \\| a storm` |",
+            "200 tok/s incl. TTFT. Best here: 170.00 (c1_t0_edit_k2), 85 % of it.",
+        ] {
+            assert!(md.contains(part), "{part}: {md}");
+        }
     }
 
     #[test]

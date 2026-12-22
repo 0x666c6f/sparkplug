@@ -105,7 +105,7 @@ fn remote(a: &BenchArgs, rng: &mut Rng) -> Result<(TargetInfo, Vec<Probe>, Strin
             if p.runs.len() == runs {
                 break;
             }
-            let pass = target::generate_remote(&r, &shuffled(&mut words, rng), 1, 0.0, 0)
+            let pass = target::generate_remote(&r, &shuffled(&mut words, rng), 1, 0.0, 0, None)
                 .map_err(|f| Fail::new(f.code, format!("prefill probe {tokens}: {}", f.message)))?;
             if !pass.counted || pass.prompt_tokens == 0 {
                 return Err(Fail::new(

@@ -1,0 +1,8 @@
+{
+  "tool": "prod-bench",
+  "kind": "decode",
+  "label": "no reference yet",
+  "config": {"prompts": "suite"},
+  "results": {"settings": [
+  ]}
+}

@@ -54,7 +54,7 @@ impl LongConfig {
 /// next one would cost minutes to fail the same way.
 pub fn run(t: &Target, cfg: &LongConfig, log: &mut dyn FnMut(String)) -> Value {
     let archives = prompts::long_context(cfg.long.rows);
-    let prompt = |i: usize| Prompt { text: format!("{archives}{}", prompts::long_endings()[i]), suite: None, tokens: Some(cfg.long.prompts[i].1) };
+    let prompt = |i: usize| Prompt { text: format!("{archives}{}", prompts::long_endings()[i]), start: None, suite: None, tokens: Some(cfg.long.prompts[i].1) };
     let seed = cfg.decode().seeds[0];
     let mut cases = vec![];
     for (i, project) in prompts::LONG_PROJECTS.into_iter().enumerate() {
@@ -64,7 +64,7 @@ pub fn run(t: &Target, cfg: &LongConfig, log: &mut dyn FnMut(String)) -> Value {
             prompts::NEEDLE_DEPTHS[i],
             if i == 0 { ", after a cold prefill" } else { "" }
         ));
-        let mut s = Setting::new(format!("needle_{project}"), vec![prompt(i)], 0.0);
+        let mut s = Setting::new(format!("needle_{project}"), vec![prompt(i)], 0.0, None);
         let error = s.run_pass(t, &cfg.question(), seed, 0, false).err();
         let answered = s.passes.pop().and_then(|p| p.streams.into_iter().next()).unwrap_or_default();
         let usage = answered.usage.clone().unwrap_or_default();
@@ -89,7 +89,7 @@ pub fn run(t: &Target, cfg: &LongConfig, log: &mut dyn FnMut(String)) -> Value {
             return json!({"cases": cases, "decode": null});
         }
     }
-    let mut s = Setting::new("c1_t0_long".into(), vec![prompt(prompts::LONG_PROJECTS.len())], 0.0);
+    let mut s = Setting::new("c1_t0_long".into(), vec![prompt(prompts::LONG_PROJECTS.len())], 0.0, None);
     for number in 0..cfg.decode_passes {
         match s.run_pass(t, &cfg.decode(), seed, number, false) {
             Ok(p) => log(format!("long {}: decode pass {number}: {} tok/s", cfg.long.window, report::num(p.decode_tok_s, 2))),

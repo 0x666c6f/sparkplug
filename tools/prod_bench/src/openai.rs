@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Map, Value};
 
 use crate::http::{Endpoint, HttpError};
+use crate::k::K;
 
 /// What kind of server answered, as far as `/v1/models` tells.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,9 +106,29 @@ impl Target {
         Ok(Target { ep, model, kind, entry, timeout })
     }
 
-    /// The K a sparkplug server runs (`x_sparkplug.mtp_k`); `None` for any other server.
-    pub fn mtp_k(&self) -> Option<u64> {
-        self.entry["x_sparkplug"]["mtp_k"].as_u64()
+    /// The K a sparkplug server runs a request at that names none (`x_sparkplug.mtp_k`); `None` for
+    /// any other server.
+    pub fn mtp_k(&self) -> Option<K> {
+        K::from_json(&self.entry["x_sparkplug"]["mtp_k"])
+    }
+
+    /// Whether requests can be run at each of `ks`: a K is a field of sparkplug's, and the engine's
+    /// choice is there only on a server that makes one.
+    pub fn takes(&self, ks: &[K]) -> Result<(), String> {
+        if ks.is_empty() {
+            return Ok(());
+        }
+        if self.kind != ServerKind::Sparkplug {
+            return Err(format!("only a sparkplug server takes a K from a request, and this one is {}", self.kind.name()));
+        }
+        match self.mtp_k() {
+            Some(K::Auto) => Ok(()),
+            own if ks.contains(&K::Auto) => {
+                let own = own.map_or("does not say which K it runs".into(), |k| format!("runs K = {k}"));
+                Err(format!("auto is the engine's own choice, and this server {own} when a request names none (x_sparkplug.mtp_k)"))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// The Prometheus exposition, if the server has one.
@@ -123,7 +144,7 @@ impl Target {
             "model": self.model,
             "server": self.kind.name(),
             "max_model_len": self.entry["max_model_len"],
-            "mtp_k": self.mtp_k(),
+            "mtp_k": self.mtp_k().map(K::json),
             "x_sparkplug": self.entry["x_sparkplug"],
             "build_info": build,
         })
@@ -352,6 +373,25 @@ mod tests {
         assert!(build_info(VLLM).is_empty());
         assert_eq!(label("a=\"1\",mode=\"lossy\"", "mode"), Some("lossy"));
         assert_eq!(label("a=\"1\"", "mode"), None);
+    }
+
+    #[test]
+    fn a_server_says_which_k_it_runs_and_takes_no_other_auto() {
+        let target = |kind: ServerKind, mtp_k: Value| Target {
+            ep: Endpoint::parse("http://h:1", None).unwrap(),
+            model: "m".into(),
+            kind,
+            entry: json!({"x_sparkplug": {"mtp_k": mtp_k}}),
+            timeout: Duration::from_secs(1),
+        };
+        let ours = |mtp_k: Value| target(ServerKind::Sparkplug, mtp_k);
+        assert_eq!([json!(2), json!("auto"), json!(null)].map(|k| ours(k).mtp_k()), [Some(K::Fixed(2)), Some(K::Auto), None]);
+        let (fixed, auto) = ([K::Fixed(0), K::Fixed(2)], [K::Fixed(0), K::Auto]);
+        assert_eq!((ours(json!(2)).takes(&fixed), ours(json!("auto")).takes(&auto)), (Ok(()), Ok(())));
+        assert!(ours(json!(2)).takes(&auto).unwrap_err().contains("this server runs K = 2 when a request names none"));
+        assert!(ours(json!(null)).takes(&auto).unwrap_err().contains("does not say which K it runs"));
+        let vllm = target(ServerKind::Vllm, json!(null));
+        assert_eq!((vllm.takes(&[]), vllm.takes(&fixed).unwrap_err().contains("this one is vllm")), (Ok(()), true));
     }
 
     #[test]
