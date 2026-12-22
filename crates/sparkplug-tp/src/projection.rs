@@ -1,5 +1,6 @@
-//! The step-time model behind the figures of ADR-009: the roofline of SPEC.md §4 with the
-//! streamed bytes of one rank and the cost of the exchanges added.
+//! The step-time model behind the first figures of ADR-009: the roofline of SPEC.md §4 with the
+//! streamed bytes of one rank and the cost of the exchanges added. The ADR's tables come from
+//! [`crate::overlap`] and [`crate::measured`] today; this is the arithmetic to check them with.
 //!
 //! `TP = 1 step = (split + duplicated) ÷ bandwidth + launches × 2.5 µs`
 //! `TP = 2 step = (split ÷ 2 + duplicated) ÷ bandwidth + launches × 2.5 µs + exchanges`

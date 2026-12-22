@@ -12,7 +12,7 @@
 //!   loaded with `Acquire`: the host analogue of `st.release.sys` and `ld.acquire.sys`.
 //! - [`allreduce`], [`session`] and [`projection`]: the one-shot and ring all-reduce, a toy
 //!   rank-split decode loop that falls back to one rank after a fault, and the step-time model
-//!   behind the figures of ADR-009.
+//!   behind the first figures of ADR-009.
 //! - [`rankview`]: the rank views of every tensor of NemoChonk-Nano-95B-A7B — which rows,
 //!   columns, experts and state each rank computes — with the bytes a rank holds and the bytes
 //!   it streams per step, and the exchange points of the step graph.

@@ -978,6 +978,48 @@ mod tests {
         close(exact + 2_994_688.0 * 8.0 / 98e3 / 111.0, projection::c1_k2().break_even_exchange_us(PRACTICAL_GB_S), 0.2, "break-even per exchange");
     }
 
+    /// The tables of ADR-009, whose exchanges carry two sums behind a latent MoE: whole lines, with
+    /// the launch order of TP = 1 and with the one that hides exchanges.
+    #[test]
+    fn the_projections_of_adr_009() {
+        let plan = Plan::nemochonk_nano().as_run();
+        let both = [Schedule::Blocking, Schedule::Overlapped];
+        let step = |shape: &StepShape, gb_per_s: f64, link: &LinkModel| {
+            both.map(|s| steady(&plan, shape, s, Accounting::Lines, &Machine { gb_per_s, ..GB10 }, Wire::from_model(link), 16).step_ms())
+        };
+        let check = |ms: f64, tokens: f64, want: (f64, f64), what: &str| {
+            close(ms, want.0, 0.006, what);
+            close(tokens * 1e3 / ms, want.1, 0.06, what);
+        };
+        // The second row has the live acceptance of 52.71%. ms and tok/s of TP = 1, then of both orders.
+        for (shape, gb_per_s, tokens, one, two) in [
+            (StepShape::C1_K2, 225.0, 2.143, (19.31, 111.0), [(12.31, 174.1), (11.68, 183.5)]),
+            (StepShape::C1_K2, 225.0, 2.054, (19.31, 106.4), [(12.31, 166.8), (11.68, 175.9)]),
+            (StepShape::C1_K2, 273.0, 2.143, (16.15, 132.7), [(10.61, 202.0), (9.97, 214.8)]),
+            (StepShape::C1_K0, 225.0, 1.0, (15.14, 66.1), [(9.66, 103.5), (9.14, 109.4)]),
+            (StepShape::C8_K0, 225.0, 8.0, (25.93, 308.5), [(16.28, 491.5), (15.51, 515.8)]),
+        ] {
+            check(plan.ledger(&shape).tp1_ms(gb_per_s), tokens, one, "TP = 1");
+            for (ms, want) in step(&shape, gb_per_s, &LINK).into_iter().zip(two) {
+                check(ms, tokens, want, shape.name);
+            }
+        }
+        let k2 = StepShape::C1_K2;
+        for (link, two) in [(LINK_FAST, [(11.67, 183.7), (11.35, 188.8)]), (LINK_SLOW, [(14.23, 150.6), (12.56, 170.6)])] {
+            for (ms, want) in step(&k2, 225.0, &link).into_iter().zip(two) {
+                check(ms, 2.143, want, "another link");
+            }
+        }
+        for (schedule, base_us) in both.into_iter().zip([71.8, 114.2]) {
+            close(break_even_base_us(&plan, &k2, schedule, Accounting::Lines, &GB10, 98e9), base_us, 0.1, "break-even");
+        }
+        for (context, two) in [(131_072, [164.2, 172.6]), (524_288, [139.6, 145.6])] {
+            for (ms, want) in step(&StepShape { context, ..k2 }, 225.0, &LINK).into_iter().zip(two) {
+                close(2.143e3 / ms, want, 0.06, "a long context");
+            }
+        }
+    }
+
     /// Gate G-T3 of ADR-009 (c1: `speculative` ≥ 165 tok/s, `lossless_k0` ≥ 90 tok/s) in terms
     /// of the one number nobody has measured: the base time of an exchange.
     #[test]

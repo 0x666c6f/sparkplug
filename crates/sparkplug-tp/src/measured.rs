@@ -21,7 +21,7 @@
 //! The tests hold the first three against steps that nothing was fitted to. The fourth cannot be
 //! checked on one Spark, and the link is still that of ADR-009: a time at TP = 2 is an `[ESTIMATE]`.
 use crate::overlap::{greatest_base_us, Schedule};
-use crate::rankview::{ExchangePoint, Ffn, Geometry, Head, Mixer, MoeSplit, Plan, Split, StepShape};
+use crate::rankview::{ExchangePoint, Ffn, Geometry, Head, Mixer, MoeSplit, Plan, StepShape};
 use crate::simlink::Wire;
 
 /// The kernels whose time grows with the weights they stream.
@@ -191,8 +191,6 @@ pub enum Lanes {
         gb_per_s: f64,
         /// Parts of it that go to the experts for each part that goes to the mixer.
         experts: f64,
-        /// The shared expert's second matrix waits for the other lane, whose result it adds.
-        w2_after_join: bool,
     },
 }
 
@@ -200,10 +198,10 @@ pub enum Lanes {
 /// p50 of the time between events was 19.39 to 19.44 ms in five runs `[MEASURED]`. The experts have
 /// the greater stream priority; with two parts to one, both lanes are at work for as long as in a
 /// profile.
-pub const A011A9B: Lanes = Lanes::Two { gb_per_s: 186.3, experts: 2.0, w2_after_join: true };
+pub const A011A9B: Lanes = Lanes::Two { gb_per_s: 186.3, experts: 2.0 };
 /// `main` at b809f2a, fitted to 18.45 ms at K = 2 `[MEASURED]`. Some of its kernels are faster than
 /// the ones timed here; that is in the bandwidth too.
-pub const B809F2A: Lanes = Lanes::Two { gb_per_s: 213.8, experts: 2.0, w2_after_join: false };
+pub const B809F2A: Lanes = Lanes::Two { gb_per_s: 213.8, experts: 2.0 };
 
 /// `(streams, tokens/s of all, ms between events)` of `main` at b809f2a with K = 2 `[MEASURED]`.
 pub const B809F2A_STREAMS: [(u32, f64, f64); 3] = [(1, 114.8, 18.45), (4, 229.3, 35.9), (8, 283.5, 58.6)];
@@ -220,18 +218,16 @@ impl Timed {
     /// The launch on a rank that streams `share` of its bytes; 1 is the launch as timed.
     fn cost(&self, share: f64) -> Cost {
         let gb_per_s = self.kernel.gb_per_s();
-        Cost { fixed_us: self.us - GRAPH_CREDIT_US - self.mb * 1e3 / gb_per_s, mb: self.mb * share, gb_per_s }
+        let fixed_us = self.us - GRAPH_CREDIT_US - self.mb * 1e3 / gb_per_s;
+        assert!(fixed_us >= 0.0, "{} took less time than its bytes at the rate of {:?}", self.role, self.kernel);
+        Cost { fixed_us, mb: self.mb * share, gb_per_s }
     }
 }
 
 /// The part of a tensor that a rank streams, in whole lines: the same on both.
 fn share(plan: &Plan, role: &str) -> f64 {
-    let (tensor, g) = (plan.tensor(role), &plan.geometry);
-    if tensor.split == Split::Hidden {
-        tensor.record_view(0, g).lines as f64 / tensor.unit_bytes(g) as f64
-    } else {
-        tensor.view(0, g).lines as f64 / tensor.bytes as f64
-    }
+    let tensor = plan.tensor(role);
+    tensor.view(0, &plan.geometry).lines as f64 / tensor.bytes as f64
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -310,11 +306,10 @@ impl Builder<'_> {
             Lanes::One(Schedule::Overlapped) => {
                 self.run(&[mixer, &post_mixer, &routed, &post_latent, &await_mixer, &read, &w1, &w2, &await_latent, &up]);
             }
-            Lanes::Two { w2_after_join, .. } => {
-                let (beside, after) = if w2_after_join { (Vec::new(), w2) } else { (w2, Vec::new()) };
+            // On a011a9b `w2` still waits for the other lane. That one ends first, so it is the same.
+            Lanes::Two { .. } => {
                 let routed = [routed, post_latent, await_latent, up].concat();
-                self.stretches.push([[mixer, &post_mixer, &await_mixer, &read, &w1, &beside].concat(), routed]);
-                self.run(&[&after]);
+                self.stretches.push([[mixer, &post_mixer, &await_mixer, &read, &w1, &w2].concat(), routed]);
             }
         }
         self.run(&[&post_update, &await_update]);
@@ -590,7 +585,7 @@ mod tests {
         let (launches, ms) = synced(&Program::new(&K2, ONE_LANE, None));
         assert_eq!(launches, 435);
         close(ms, K2.synced_ms, 0.012);
-        // Lanes change the order, not the launches.
+        // Lanes change who runs beside whom, not the launches.
         for lanes in [Lanes::One(Schedule::Overlapped), A011A9B, B809F2A] {
             assert_eq!(synced(&Program::new(&K2, lanes, None)).0, 435);
         }
@@ -650,7 +645,7 @@ mod tests {
 
     #[test]
     fn a_lane_leaves_what_it_does_not_need() {
-        let lanes = |gb_per_s, experts| Lanes::Two { gb_per_s, experts, w2_after_join: false };
+        let lanes = |gb_per_s, experts| Lanes::Two { gb_per_s, experts };
         assert_eq!(lanes(180.0, 2.0).rates([200.0, 200.0]), [60.0, 120.0]);
         assert_eq!(lanes(180.0, 2.0).rates([200.0, 100.0]), [80.0, 100.0], "the experts' kernel cannot take its two parts");
         assert_eq!(lanes(180.0, 1.0).rates([30.0, 200.0]), [30.0, 150.0], "the mixer's cannot take its one");
@@ -665,7 +660,7 @@ mod tests {
         let launch = |fixed_us, mb| Act::Launch(Cost { fixed_us, mb, gb_per_s: 200.0 });
         // 12,500 bytes: 1 µs on a rail of 100 Gb/s.
         let point = |point| ExchangePoint { point, site: Site::MlpUpdate, block: None, draft: None, collective: Collective::AllReduce, rows: 1, width: 3_125 };
-        let lanes = Lanes::Two { gb_per_s: 240.0, experts: 2.0, w2_after_join: false };
+        let lanes = Lanes::Two { gb_per_s: 240.0, experts: 2.0 };
         let run = |acts: [Vec<Act>; 2]| {
             let time = Program { stretches: vec![acts] }.time(lanes, Wire { base_ps: 10_000_000, bits_per_s: 100e9 });
             [time.ms, time.both_ms, time.mixer_ms, time.experts_ms, time.idle_ms].map(|ms| (ms * 1e9).round() / 1e6)
@@ -677,6 +672,8 @@ mod tests {
         // Both post at once: the second message leaves when the first has, 1 µs later.
         let send = |p| vec![launch(5.0, 0.0), Act::Post(point(p)), Act::Await(point(p))];
         assert_eq!(run([send(0), send(1)]), [17.0, 16.0, 0.0, 1.0, 12.0]);
+        // One lane waits while the other works: nobody is idle.
+        assert_eq!(run([vec![Act::Post(point(0)), Act::Await(point(0))], vec![launch(30.0, 0.0)]]), [30.0, 11.0, 0.0, 19.0, 0.0]);
         // Work behind a post hides the message: 11 µs of link behind 30 of work.
         assert_eq!(run([vec![Act::Post(point(0)), launch(30.0, 0.0), Act::Await(point(0))], vec![]]), [30.0, 0.0, 30.0, 0.0, 0.0]);
     }
@@ -746,9 +743,9 @@ mod tests {
     fn the_estimate_with_other_parts_for_the_lanes() {
         let (plan, wire) = (plan(), Wire::from_model(&LINK));
         let mut rates = Vec::new();
-        for (ms, w2_after_join) in [(19.42, true), (18.45, false)] {
+        for ms in [19.42, 18.45] {
             for experts in [0.5, 1.0, 2.0, 4.0, 8.0] {
-                let lanes = |gb_per_s| Lanes::Two { gb_per_s, experts, w2_after_join };
+                let lanes = |gb_per_s| Lanes::Two { gb_per_s, experts };
                 let (mut low, mut high) = (100.0, 300.0);
                 for _ in 0..40 {
                     let middle = (low + high) / 2.0;
