@@ -6,7 +6,7 @@
     python3 -IB tools/kernel_lab/k06_order.py --samples 256   more sums for the second table
 
 k_expert_line (crates/sparkplug-cuda/kernels/k06_experts.cu) reads W2 once per route and W1 once per three
-routes. From five rows on, W25 experts run through k_expert_batch_w1 and _w2 (k06_batch.cu, commit 5368f1c),
+routes. From five rows on, W25 experts run through k_expert_batch_w1 and _w2 (k06_batch.cu, commit bbb05c4),
 called R4 here after the ideation backlog: they read an expert once for up to eight of the routes that picked
 it, eight to an MMA. A slot's tokens must not depend on the company it decodes in, so R4 has to give every row
 and route the bits the line kernel gives it.

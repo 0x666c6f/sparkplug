@@ -456,18 +456,18 @@ at least eight groups and warps that end on a scale line; anything else, M > 1 a
 `k_expert<FMT, STAGE, NB>`, the m16 layout with decode in registers.
 
 **As built (M2, device).** `k_expert_line` also takes a decode window of up to `kLineRows` = 4 rows
-(2c31827). Its rounds are of equal width, and a window launches without programmatic dependence
-(e8a2f2a, 31ab062; [M2_NOTES.md](M2_NOTES.md) §7). In W1 an item of a window takes up to `kLineShare` = 3
-routes of one expert (390dc3a). Each code line is loaded and decoded into A fragments once. Every route
+(408e7b2). Its rounds are of equal width, and a window launches without programmatic dependence
+(aff17de, 4ee3d53; [M2_NOTES.md](M2_NOTES.md) §7). In W1 an item of a window takes up to `kLineShare` = 3
+routes of one expert (4e4c3c1). Each code line is loaded and decoded into A fragments once. Every route
 keeps its own activations, MMAs and sums, so each row is bit for bit the row alone. W2 and one-row calls
 take one route an item, because a sharing block holds 55 registers, not 40. The grid is what the device
 holds at once (`cudaOccupancyMaxActiveBlocksPerMultiprocessor`): at one row, 576 blocks for W1 and 480
-for W2. Each warp keeps two code lines in flight. Measured with a sync per launch on 390dc3a:
+for W2. Each warp keeps two code lines in flight. Measured with a sync per launch on 4e4c3c1:
 
 - K = 0, the bench prompt: 91.7 µs and 158.7 GB/s a call;
 - K = 2, the baseline's c1 prompt, three rows: 201.2 µs and 169.5 GB/s.
 
-MXFP4 (K08, the drafter) takes the same kernel since a011a9b.
+MXFP4 (K08, the drafter) takes the same kernel since 2762403.
 
 **As built (M2, two lines an MMA).** `mma.m16n8k16` has sixteen A rows, and one code line fills eight. The
 other eight now hold the line with the same columns of a row further down (the next row, or the second
@@ -578,7 +578,7 @@ The baseline also keeps a sparse-W2 copy of the drafter's experts (855.6 MB) tha
 160.8 MB `[STUDY §2.1, §3.1]`; sparkplug's dense-W2 draft step is 176.5 MB `[TOOL]`. Adopting the sparse
 copy is lever L2 in [SPEC.md](SPEC.md) §4.
 
-**As built (M2, device, a011a9b).** A decode window of up to four rows runs K06's line kernel,
+**As built (M2, device, 2762403).** A decode window of up to four rows runs K06's line kernel,
 `k_expert_line<X_MXFP4>`, when the records are line-aligned and a warp's rows end on a scale line
 (`lines_fit<FMT>`). Otherwise it runs the general `k_expert`.
 

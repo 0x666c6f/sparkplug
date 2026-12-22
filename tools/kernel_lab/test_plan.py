@@ -19,17 +19,17 @@ from lab import export  # noqa: E402
 from plan import Build, Prefill, Shape, Step  # noqa: E402
 
 TODAY = Build()
-COPIES = Build(k11="one, three or four rows a copy")  # main before 83323cb
-NO_ROOM = replace(COPIES, k03="48 blocks")  # main before 4b12075
-WIDE_SCREEN = replace(NO_ROOM, heads="512 threads")  # main before 40d532e
-SPILLING = replace(NO_ROOM, heads="spilling")  # main before 6d795e7
-WARPS_24 = replace(SPILLING, k03="24 warps")  # main before 571e5f4
-BY_ROUTE = replace(WARPS_24, k06="by route")  # main before 5368f1c
-FOUR_ROWS = replace(BY_ROUTE, k09="three records")  # main before f24d4d4
-ONE_LOAD = replace(FOUR_ROWS, k05="one load at a time")  # main before 110b3c2
-EAGLE_TWICE = replace(ONE_LOAD, k03="reads eagle twice")  # main before b6f4d18
-NO_QUEUE = replace(EAGLE_TWICE, k06="by route, dealt out")  # main before a738908
-B809F2A = replace(NO_QUEUE, k05="by entry")  # main before 20abb17
+COPIES = Build(k11="one, three or four rows a copy")  # main before 6562d82
+NO_ROOM = replace(COPIES, k03="48 blocks")  # main before 5fcf539
+WIDE_SCREEN = replace(NO_ROOM, heads="512 threads")  # main before 6687771
+SPILLING = replace(NO_ROOM, heads="spilling")  # main before 7a314ff
+WARPS_24 = replace(SPILLING, k03="24 warps")  # main before 5b6fe71
+BY_ROUTE = replace(WARPS_24, k06="by route")  # main before bbb05c4
+FOUR_ROWS = replace(BY_ROUTE, k09="three records")  # main before 3a718e6
+ONE_LOAD = replace(FOUR_ROWS, k05="one load at a time")  # main before 919bb23
+EAGLE_TWICE = replace(ONE_LOAD, k03="reads eagle twice")  # main before 63a3761
+NO_QUEUE = replace(EAGLE_TWICE, k06="by route, dealt out")  # main before 2c9914d
+B809F2A = replace(NO_QUEUE, k05="by entry")  # main before cc72df5
 K11_BY_ENTRY = replace(B809F2A, k09="prep + scan")
 HEADS_BY_ENTRY = replace(K11_BY_ENTRY, heads="by entry")
 K03_BY_WINDOW = replace(HEADS_BY_ENTRY, k03="by window")
@@ -130,7 +130,7 @@ class Launches(unittest.TestCase):
         self.assertFalse([c for c in Step(Shape(8, 2, 2), ONE_LANE).calls if c.lane == "side"])
 
     def test_the_first_matrix_behind_a_fork_leaves_sms_to_the_side_lane(self):
-        """4b12075: 36 blocks in a batch, for that one alone and only where there is a side lane."""
+        """5fcf539: 36 blocks in a batch, for that one alone and only where there is a side lane."""
 
         def blocks(build, shape, block):
             calls = [c for c in Step(Shape(*shape), build).calls if c.block == block and c.lane == "main" and plan.FAMILY_OF[c.what] == "K03 linear"]
@@ -213,7 +213,7 @@ class Bytes(unittest.TestCase):
             self.assertEqual((calls["dsa append"].read / calls["dsa append"].once, calls["router"].read / calls["router"].once), (projections, gates), str(build))
 
     def test_a_window_too_wide_for_its_kernel(self):
-        """Since b6f4d18 three or four rows of `eagle` take one pass, not two: the window of one stream, and the second
+        """Since 63a3761 three or four rows of `eagle` take one pass, not two: the window of one stream, and the second
         draft of three or four."""
 
         def passes(build, shape, block):
@@ -257,7 +257,7 @@ class Bytes(unittest.TestCase):
         measured = {2: (22.4, 25.5), 3: (26.2, 30.8), 4: (28.9, 36.2), 5: (33.3, 44.5), 6: (37.4, 49.7), 8: (44.2, 59.1)}
         for streams, steps in measured.items():
             for k, ms in zip((1, 2), steps):
-                calls = Step(Shape(streams, k, k), NO_QUEUE).calls  # 4546809, which it measured
+                calls = Step(Shape(streams, k, k), NO_QUEUE).calls  # d97241c, which it measured
                 planned = (total(calls, "read") + total(calls, "state")) / plan.PRACTICAL_BW * 1e3
                 self.assertTrue(0.865 <= planned / ms <= 0.945, (streams, k, planned, ms))
 

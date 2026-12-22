@@ -54,35 +54,35 @@ HISTORY = {
     "dual": (True, False),  # the routed experts run on a side lane
     "k09": (
         "step",
-        "three records",  # f24d4d4: windows of four rows at most
+        "three records",  # 3a718e6: windows of four rows at most
         "step, no factors",  # SPK_GDP_FACTOR_COMMIT
         "prep + scan",  # two kernels per entry
     ),
     "k05": (
         "in flight",  # K05 reads the gate of a batch in one launch, and K11 and K12 take a batch in one call
-        "one load at a time",  # 110b3c2: other blocks for the gate of up to eight rows
-        "by entry",  # 20abb17: K11 and K12 ran entry by entry, and the gate had a launch per eight rows
+        "one load at a time",  # 919bb23: other blocks for the gate of up to eight rows
+        "by entry",  # cc72df5: K11 and K12 ran entry by entry, and the gate had a launch per eight rows
     ),
     "k06": (
         "batch",  # from five rows on, up to eight routes of an expert share one read of it
-        "by route",  # 5368f1c: k_expert_line for any number of rows
-        "by route, dealt out",  # a738908: its blocks had their items from the start and not from a queue, in K08 too
+        "by route",  # bbb05c4: k_expert_line for any number of rows
+        "by route, dealt out",  # 2c9914d: its blocks had their items from the start and not from a queue, in K08 too
     ),
     "k11": (
         "one to four rows a copy",  # of the keys, in the scan
-        "one, three or four rows a copy",  # 83323cb: and the head weights were not beside the queries
+        "one, three or four rows a copy",  # 6562d82: and the head weights were not beside the queries
     ),
     "k03": (
         "once",  # a matrix is read once a step, and the first one behind a fork leaves SMs to the side lane
-        "48 blocks",  # 4b12075: that one took them all too
-        "24 warps",  # 571e5f4: other blocks for 9 to 16 rows
-        "reads eagle twice",  # b6f4d18: the one window that is too wide for its kernel
+        "48 blocks",  # 5fcf539: that one took them all too
+        "24 warps",  # 5b6fe71: other blocks for 9 to 16 rows
+        "reads eagle twice",  # 63a3761: the one window that is too wide for its kernel
         "by window",  # the batch had no kernels of its own
     ),
     "heads": (
         "once",  # K13 and L1 read their head once for all entries
-        "512 threads",  # 40d532e: larger blocks in K13 for up to four rows
-        "spilling",  # 6d795e7: and other blocks for 5 to 12 rows and for more than 16
+        "512 threads",  # 6687771: larger blocks in K13 for up to four rows
+        "spilling",  # 7a314ff: and other blocks for 5 to 12 rows and for more than 16
         "by entry",
     ),
     "draft_screen": (True, False),  # lever L1; without it the whole INT4 draft head is read

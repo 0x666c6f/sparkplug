@@ -1,9 +1,9 @@
 # P1, P2 and P3: what is ready for the GPU lane
 
-Written on 2026-12-22, on branch `feat/w7-p1-ptx` from `main` 9237063. Everything here is compiled for sm_121a with
+Written on 2026-12-22, on branch `feat/w7-p1-ptx` from `main` 816f28d. Everything here is compiled for sm_121a with
 CUDA 13.0 and tested on the CPU. **Nothing has run on a GPU, so no gain below is measured.** Tags:
 `[MEASURED-COMPILE]` read from the compiler's output, `[ROOFLINE]` bytes divided by 233 GB/s, `[REPORTED]` from the
-notes named, as they are in `main` 94a846d (gates on 83323cb), `[ESTIMATE]` arithmetic with an assumption.
+notes named, as they are in `main` 9563432 (gates on 6562d82), `[ESTIMATE]` arithmetic with an assumption.
 
 ## 1. In short
 
@@ -11,7 +11,7 @@ notes named, as they are in `main` 94a846d (gates on 83323cb), `[ESTIMATE]` arit
 |---|---|---|---|
 | **P1**, prefill on the FP4 tensor core | **It cannot move G-P1 or G-P2 as they stand.** Those gates run `w25-int4-mxfp8`, whose prefill contains no MXFP4 matrix. It applies to the recipe `mxfp4`. There it is within the parity bound only with four FP4 digits per activation, and then it needs as many MMAs as the FP16 path | prototype, 30 kernels, 0 spill; CPU tests; benchmark | open. It hangs on the rate of the `mxf4` MMA, which NVIDIA's peak figure alone does not settle (§2.4) |
 | **P2**, the drafter's indexer | Three patches. The emitted tokens cannot change (§4.3); the first patch does not even change a draft | patches with CPU tests | about 0.4%, 0.2% and, for short contexts, 0.8% of a step `[ESTIMATE]` |
-| **P3**, one K02 launch that writes and reads twice | **Already in `main`** since the first GPU commit (ee1a81f); the backlog's "absent" is wrong. One step further is ready: a prefill stores the wide residual once a block instead of twice | patch with CPU tests | 10.5 ms of G-P1's 1.624 s, 14.4 ms of G-P2's 2.235 s `[ROOFLINE]` |
+| **P3**, one K02 launch that writes and reads twice | **Already in `main`** since the first GPU commit (8b70b3f); the backlog's "absent" is wrong. One step further is ready: a prefill stores the wide residual once a block instead of twice | patch with CPU tests | 10.5 ms of G-P1's 1.624 s, 14.4 ms of G-P2's 2.235 s `[ROOFLINE]` |
 | **K03**, small matrices | Cutting K finer and dropping a barrier should halve `dsa.indexer.wq_b`, but the finer cuts change a row's last bits. The stagger gives nothing here | sketch, 2 kernels, 0 spill; CPU tests; benchmark | about 10 of 20 µs a launch, 10 launches a K = 2 step: at most 0.5% `[ESTIMATE]` |
 | **Spill audit** | One spill matters: W2 of the W25 experts in prefill | one-pragma patch | 4 to 14 ms of G-P1 `[ESTIMATE]` |
 
@@ -240,7 +240,7 @@ What the proof does not cover is a kernel that breaks step 1 on the device. G-X1
 
 `k_resid_norm` applies the pending update to the three streams, stores them, forms one or two read mixes from the
 values in its registers, norms both and stores them: one launch, one read and one write of the streams. `trunk` has
-used it that way since ee1a81f, with the second read for the 28 blocks with experts. What it saves against separate
+used it that way since 8b70b3f, with the second read for the 28 blocks with experts. What it saves against separate
 launches, per row (d = 3,072, a BF16 row is 6,144 B):
 
 | | Separate | Fused, as in `main` | Saved |
@@ -305,9 +305,9 @@ every launch that still needs it.
 
 | | G-P1, 5,960 tokens, gate 1.703 s | G-P2, 8,139 tokens, gate 2.325 s |
 |---|---|---|
-| 617613d | 1.644 s, 3,625 tok/s | 2.270 s, 3,585 tok/s |
-| b3b8fd6 | 1.618 s, 3,684 tok/s | 2.231 s, 3,648 tok/s |
-| **83323cb**, a calm host | **1.624 s, 3,670 tok/s** | **2.235 s, 3,642 tok/s** |
+| e9a437f | 1.644 s, 3,625 tok/s | 2.270 s, 3,585 tok/s |
+| dbc4368 | 1.618 s, 3,684 tok/s | 2.231 s, 3,648 tok/s |
+| **6562d82**, a calm host | **1.624 s, 3,670 tok/s** | **2.235 s, 3,642 tok/s** |
 | a busy host | 1.714 to 1.792 s: **fails** | 2.440 to 2.445 s: **fails** |
 
 **None of these may be compared with a P1 figure.** They belong to a recipe without MXFP4 matrices in its prefill. A
@@ -345,12 +345,12 @@ All of it on the CPU, on the reference backend, on 2026-12-22.
 | **P1 and K03**, `prototypes/check.sh` | 12 and 9 tests pass. 32 kernels: no spill, no stack frame. The FP4 MMA is in the machine code of all 24 GEMMs (`OMMA…E2M1.E2M1.E8`), and in no PTX for plain compute_121 |
 | Six rules of P1's operand maps and of its grouping, broken one at a time | five fail the tests, one does not compile |
 | `proto_bench` | compiles and links without a warning |
-| **P2 and P3 together** on `main` 83323cb | all 91 tests of `sparkplug-models` and all 135 of `sparkplug-core` pass |
-| P2 alone, on 9237063 | `sparkplug-core`, and of the models' tests batching, long windows, the drafter and step graphs (43) pass |
-| P3 alone, on 9237063 | `sparkplug-core`, and of the models' tests the engine, generation, long windows, the prefix cache, the drafter and step graphs (53) pass |
+| **P2 and P3 together** on `main` 6562d82 | all 91 tests of `sparkplug-models` and all 135 of `sparkplug-core` pass |
+| P2 alone, on 816f28d | `sparkplug-core`, and of the models' tests batching, long windows, the drafter and step graphs (43) pass |
+| P3 alone, on 816f28d | `sparkplug-core`, and of the models' tests the engine, generation, long windows, the prefix cache, the drafter and step graphs (53) pass |
 | Three faults put into P2 and four into P3 | each fails at least one of the new tests |
 | `cargo fmt --check` and `cargo clippy -D warnings`, whole workspace and CUDA crate, after each of the four patches and for P3 alone | clean |
-| Kernels with P2 | on `main` K03 and K11 keep their registers and spills, and the new `k_dsa_extend` has 30 registers and no spill. On 9237063 K11's scan of three rows, which spills there already, goes from 8 to 16 bytes |
+| Kernels with P2 | on `main` K03 and K11 keep their registers and spills, and the new `k_dsa_extend` has 30 registers and no spill. On 816f28d K11's scan of three rows, which spills there already, goes from 8 to 16 bytes |
 | Kernel with P3 | no spill in any variant: 54 registers for the new one, 63 for d above 4,096. **The one a step runs is the same machine code as today**, line for line |
 | The device tests that come with the patches | compile (types only) |
 

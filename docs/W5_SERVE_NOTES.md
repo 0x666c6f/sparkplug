@@ -1,6 +1,6 @@
 # W5 serve notes
 
-Branch `feat/w5-serve-p2-hardening`, started from `feat/w4-serve-p0-p1-fixes` at `c1a9af4`. Written on
+Branch `feat/w5-serve-p2-hardening`, started from `feat/w4-serve-p0-p1-fixes` at `914462b`. Written on
 2026-12-22. It fixes the P2 findings of the code review of 2026-12-21 on the server, the drain, the
 readiness probe and the SSD prefix cache, and adds tests of all that under load. It changes
 `sparkplug-server`, `sparkplug-cli`, `sparkplug-ssd-cache`, `deploy/` and `docs/`, no other crate, and one
@@ -13,17 +13,17 @@ notice, and what is open.
 
 | Finding | Commit | Before | Now |
 |---|---|---|---|
-| P2-2 | `530df56`, `ff7295d` | a stream nobody read was queued without limit and kept its slot to the end | cancelled when its client has taken nothing for `--client-timeout`, or is 8 MiB behind |
-| P2-3 | `8f98e90` | who connected during a drain waited until its end and was then reset | answered: 503, and `Connection: close` |
-| P2-4 | `2660515` | a stream kept every log-probability it had sent | keeps what is not sent yet |
-| P2-5 | `530df56` | a client that left was not noticed if a byte followed its request | noticed, whatever it sent |
-| P2-6 | `86ecb12` | three kinds of answers were refused as history | accepted |
-| P2-7 | `1c21a48` | `tool_calls` came back where none were allowed | the answer ends where the call begins |
-| P2-8 | `347f1f6` | the server started on settings that made it refuse every request | exit code 2 or 6 before the artifact is read |
-| P2-10 | `793bd6f` | a large body held up a worker of the runtime, a hopeless prompt was tokenised first | read on the blocking pool; refused by its length |
-| P2-20 | `09e6993` (W4) | the probe polled for 290 s after the server had died | it was fixed already; `b96c7aa` adds a test with a server that dies while the probe waits |
-| P2-22 | `f360b7e` | a clean restart could lose committed entries | it loses none |
-| P2-23 | `5994688` | a manifest that could not be read emptied the cache | the open fails and deletes nothing |
+| P2-2 | `8acbc45`, `149470d` | a stream nobody read was queued without limit and kept its slot to the end | cancelled when its client has taken nothing for `--client-timeout`, or is 8 MiB behind |
+| P2-3 | `777ac25` | who connected during a drain waited until its end and was then reset | answered: 503, and `Connection: close` |
+| P2-4 | `7cf2769` | a stream kept every log-probability it had sent | keeps what is not sent yet |
+| P2-5 | `8acbc45` | a client that left was not noticed if a byte followed its request | noticed, whatever it sent |
+| P2-6 | `517fec5` | three kinds of answers were refused as history | accepted |
+| P2-7 | `c56fae3` | `tool_calls` came back where none were allowed | the answer ends where the call begins |
+| P2-8 | `f4f36eb` | the server started on settings that made it refuse every request | exit code 2 or 6 before the artifact is read |
+| P2-10 | `8938e23` | a large body held up a worker of the runtime, a hopeless prompt was tokenised first | read on the blocking pool; refused by its length |
+| P2-20 | `30d58f4` (W4) | the probe polled for 290 s after the server had died | it was fixed already; `ab42e21` adds a test with a server that dies while the probe waits |
+| P2-22 | `381f392` | a clean restart could lose committed entries | it loses none |
+| P2-23 | `a4b4957` | a manifest that could not be read emptied the cache | the open fails and deletes nothing |
 
 | CPU, test profile | Before | Now |
 |---|---:|---:|
@@ -58,7 +58,7 @@ notice, and what is open.
 sockets: every slot taken by a client that stopped reading; conversations side by side on the prefix cache,
 with `/metrics` held against the usage the clients were sent and every answer against the one from an empty
 cache; two clients for each slot of every kind until the server drains; and the binary under SIGTERM with a
-full queue, with time to finish and without. `stress.rs` found the gap that `ff7295d` closes: at the pace of
+full queue, with time to finish and without. `stress.rs` found the gap that `149470d` closes: at the pace of
 a model the kernel gives up a stalled client before the server does, and such a stream was not counted.
 
 They take 5 s and 3 s. Faults put in on purpose, which they find: a refusal or an ending counted wrongly, no
@@ -72,13 +72,13 @@ again if it failed while its process stood still. It says so in its output.
 
 As the branches were on 2026-12-22:
 
-- **`feat/w5-ssd-cache` fixes P2-22 and P2-23 as well** (`972e3a4`, `70f683b`), in the same way, and builds on
+- **`feat/w5-ssd-cache` fixes P2-22 and P2-23 as well** (`3847c08`, `c9b4a2b`), in the same way, and builds on
   that. The two conflict in five files of `sparkplug-ssd-cache/src`: `index.rs`, `os.rs`, `vfs.rs`,
   `store/recover.rs` and `store/tests.rs`. Take that branch's five and keep `tests/histories.rs` from here:
   it compiles there and passes, 20,000 histories without a loss.
 - **`feat/w5-ci-docs`** conflicts in the table of flags in `API_AND_CLI.md`. The rows of
   `--default-temperature`, `--max-body-bytes` and `--client-timeout` are this branch's.
-- **`main`** conflicts in twelve files, and in the same twelve with `c1a9af4`: nothing here adds to them.
+- **`main`** conflicts in twelve files, and in the same twelve with `914462b`: nothing here adds to them.
 - `feat/w5-spec-adaptive-batched` and `feat/w5-models-tokenizer-qwen4-muse` merge without a conflict.
 
 ## 5. Open

@@ -1,6 +1,6 @@
 # Registers, shared memory and spills of the CUDA kernels on sm_121a
 
-What the compiler does with every kernel in `crates/sparkplug-cuda/kernels/*.cu`, at `main` 9237063 (2026-12-22), CUDA 13.0
+What the compiler does with every kernel in `crates/sparkplug-cuda/kernels/*.cu`, at `main` 816f28d (2026-12-22), CUDA 13.0
 (ptxas V13.0.88), with the flags of `build.rs`. Nothing here ran on the GPU. Numbers without a tag are `[MEASURED-COMPILE]`;
 `[REPORTED]` ones come from M1_NOTES.md or M2_NOTES.md, `[ESTIMATE]` ones are arithmetic. §9 has what `main` changed since.
 
@@ -36,7 +36,7 @@ around it, so the last column decides.
 | `k_linear_u4_batch<4, 24>` | K03, INT4, a batch | 80 of 80 | 8 | 8 / 12 | none |
 | `k_router_gate<1, 12>` | K05, 1 row | 64 of 255 | 8 | 12 / 16 | none |
 | `k_router_gate_rows` | K05, a window | 64 of 128 | 16 | 12 / 16 | 2 LDL in 1,532 |
-| `k_dsa_scan<3>` | K11, 3 rows; clean since 83323cb (§9) | 64 of 255 | 8 | 8 / 8 | none |
+| `k_dsa_scan<3>` | K11, 3 rows; clean since 6562d82 (§9) | 64 of 255 | 8 | 8 / 8 | none |
 | `k_smqa` | K12, a head dimension that is no multiple of 32: not this model | 128 of 128 | 64 | 0 / 0 | array `acc[16]`, 9 LDL |
 | `k_dsa_select` | K11 | 62 of 128 | 32 | 0 / 0 | array `c[8]`; one warp, four times a row |
 
@@ -285,13 +285,13 @@ all the time.
 | `k_head_screen<3>` | 2 / 2 | 2 | 10 | 2 / 0 in 1054 instructions; 2 / 0 in 1185 instructions; 2 / 0 in 1193 instructions; 2 / 0 in 1204 instructions; 2 / 0 in 1215 instructions |
 | `k_head_screen<2>` | 1 / 1 | 1 | 5 | 1 / 0 in 896 instructions; 1 / 0 in 1018 instructions; 1 / 0 in 1027 instructions; 1 / 0 in 1038 instructions; 1 / 0 in 1049 instructions |
 
-## 9. `main` since 9237063
+## 9. `main` since 816f28d
 
-`main` has since changed five of the kernel files (83323cb; its head 94a846d changes documents only). They were compiled again.
+`main` has since changed five of the kernel files (6562d82; its head 9563432 changes documents only). They were compiled again.
 In registers, spills and shared memory they differ from the table in K11's scan alone, which now has launch bounds of four
 blocks an SM, or two for four rows:
 
-| Kernel | At 9237063 | At 83323cb |
+| Kernel | At 816f28d | At 6562d82 |
 |---|---|---|
 | `k_dsa_scan<1>` | 40 registers of 255 | 63 of 64 |
 | `k_dsa_scan<2>` | – | 64 of 64 |
@@ -301,5 +301,5 @@ blocks an SM, or two for four rows:
 So `main` has 110 kernels: 11 spill, and 2 more keep an array on the stack. The scans of one to three rows now belong in §3.
 ptxas 13.5 gives 101 of the 110 the same registers and spills, and spills more in 3.
 
-M2_NOTES.md §14 (94a846d) says that an SM offers its blocks 2,048 threads. The device reports 1,536 (M0_NOTES.md §4.2), and
+M2_NOTES.md §14 (9563432) says that an SM offers its blocks 2,048 threads. The device reports 1,536 (M0_NOTES.md §4.2), and
 `fit/SM` is computed with that.

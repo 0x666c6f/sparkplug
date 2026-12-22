@@ -60,7 +60,7 @@ FAULTS = frozenset("""
 
 FEATURES = frozenset("model_page n format prediction completions responses tokenize error_bodies".split())
 MAIN_LACKS = FEATURES
-"""What the server did not have at 419038a. Since Wave 6 it only lacks ``format``."""
+"""What the server did not have at eb5799b. Since Wave 6 it only lacks ``format``."""
 
 
 class ApiError(Exception):

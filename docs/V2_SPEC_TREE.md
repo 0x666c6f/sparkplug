@@ -112,7 +112,7 @@ lets any accepted path, not only a prefix of the window, become the committed st
 
   That is the drafter by itself, at the prices of the line (§2.6). Under the engine's plan and by the engine's table a stream
   alone gains 24.5 % and 4.0 %. So E-M2 of ADR-012 says GO for one stream with windows of 4 rows or more, which the device's
-  kernels take since f24d4d4. With 3 rows the grounded scenarios gain 4.2 % and the JSON answers 1.8 %, which is no GO. It
+  kernels take since 3a718e6. With 3 rows the grounded scenarios gain 4.2 % and the JSON answers 1.8 %, which is no GO. It
   says the same at every price a row may have. `--drafter hybrid` opens the engine with the drafter and windows of 8 rows.
 - **The depth and the shape of a window are picked anew every step** (§4.5): by what is known of each draft
   before it is verified, and by what its row costs. Chains that join the drafts of both drafters gain 0.2 %
@@ -143,7 +143,7 @@ lets any accepted path, not only a prefix of the window, become the committed st
   dropping whole rows.
 - **A chain of up to 7 lookup drafts needs no new kernel and no new ABI record** (§7.1): a step part without
   draft steps, a host turn between steps and a longer state ring. The CUDA kernels compute all 8 rows of such a
-  window as they compute a row alone, since f24d4d4 (`Backend::max_window_rows`). A request that keeps the MTP
+  window as they compute a row alone, since 3a718e6 (`Backend::max_window_rows`). A request that keeps the MTP
   drafter as well owes the MTP block its KV rows in every step, at most 0.85 ms.
 - **Trees need a tree form of K09, of K11's selection and of K14, and a small copy behind K14** (§7.2). The
   reference backend has all four, with tests that hold a row of a tree to the bits of a chain (§7.5). A
@@ -163,7 +163,7 @@ lets any accepted path, not only a prefix of the window, become the committed st
 function of the window. A **pass** is one run of the decode kernels: they take windows of at most 8 rows
 ([CUDA_KERNELS.md](CUDA_KERNELS.md) §2, §7.1 here), so a window of more rows is `ceil(rows ÷ 8)` passes
 (`rows_per_launch`), each streaming the dense trunk again. The batch kernels serve 24 rows in a pass, for
-the entries of several streams (38a3be6, 20abb17). A window still has 8 at most, the rows of the step
+the entries of several streams (234f9ff, cc72df5). A window still has 8 at most, the rows of the step
 control block, so this section holds for it as it stands; the programs of a batch are in §7.6.
 
 | Part | Streamed | MB | Source |
@@ -297,10 +297,10 @@ this crate counts with:
 - **The batch fit** (`census::BatchCosts::device`), the price list of the verdict on trees (§7.8): **11.4 ms** for a pass
   over the weights and **1.74 ms per row**, and apart from those 2.1 ms for a program of more than one stream, 0.14 ms for
   an entry, and 0.85 ms (1 stream) to 1.62 ms (8 streams) for every draft the MTP drafter makes. It was fitted to the
-  steps of 2 to 8 streams at 4546809.
+  steps of 2 to 8 streams at d97241c.
 
-ITL p50 `[MEASURED]`, from main's ADR-003 (4546809), but for one stream (K = 0: 617613d, the runs `solo-T0.6-*`;
-K = 2: b809f2a; K = 3 to 7: f24d4d4, [M2_NOTES.md](M2_NOTES.md) §12 there) and for 2 streams at K = 0 (one pass,
+ITL p50 `[MEASURED]`, from main's ADR-003 (d97241c), but for one stream (K = 0: e9a437f, the runs `solo-T0.6-*`;
+K = 2: 411c82a; K = 3 to 7: 3a718e6, [M2_NOTES.md](M2_NOTES.md) §12 there) and for 2 streams at K = 0 (one pass,
 `i1a-c2-k0.json`; these raw files are not part of this repository). A step
 makes as many MTP drafts as it verifies. The other columns are `[ESTIMATE]`:
 
@@ -339,9 +339,9 @@ makes as many MTP drafts as it verifies. The other columns are `[ESTIMATE]`:
   and for the 8 rows of a stream alone, 5 % high. The step model is within 5 % for a stream alone, whatever its K, and 35 %
   too fast for 24 rows: it has the bytes of a step, and next to nothing for what the kernels compute for every row. Of a
   step of 16 rows main's profile charges 12.7 ms to the kernels of the experts, where the model has 15.6, and 29.8 to all
-  the others `[MEASURED]` (110b3c2, [M2_NOTES.md](M2_NOTES.md) §10), where it has 17.3. It is still what there is for the
+  the others `[MEASURED]` (919bb23, [M2_NOTES.md](M2_NOTES.md) §10), where it has 17.3. It is still what there is for the
   shape of trees, for TP = 2 and for kernels that do not exist.
-- **Main's sweep through its server bears both out** `[MEASURED]`: 617613d, with a prompt of its own for every stream and a
+- **Main's sweep through its server bears both out** `[MEASURED]`: e9a437f, with a prompt of its own for every stream and a
   host load of 15 to 23. ITL p50 was 19.18 ms for one stream with two drafts, 29.25 for four streams with one draft and
   45.55 for eight. The batch fit is 3.7, 0.1 and 3.3 % below that, and the line 3.6, 4.1 and 4.8 %. So the two price lists
   stay as they are.
@@ -349,7 +349,7 @@ makes as many MTP drafts as it verifies. The other columns are `[ESTIMATE]`:
   time the line has in its rows. In main's run of longer windows the step climbed from 18.15 ms at 3 rows to 29.87 at 8, by
   2.34 ms for a row **with its MTP draft**. If each draft takes the step model's 0.85 ms, the step of 8 rows takes 23.9 ms
   without its seven, or 24.8 with the MTP block's KV rows. Another run says the same: eight prompts alone on one build
-  (617613d, T = 0.6) took 14.91 ms without drafts and 19.06 with two, which makes 1.22 ms for a row by itself, and 23.5 or
+  (e9a437f, T = 0.6) took 14.91 ms without drafts and 19.06 with two, which makes 1.22 ms for a row by itself, and 23.5 or
   24.3 for 8 of them. The step model has 24.05 and 24.90 for that window, the batch fit 25.46 and 26.31, the line 28.05. No
   step with lookup drafts has been timed (§10.3).
 - **The hybrid drafter's own prices are the line's all the same**, the dearest of the three. In the replays of one stream it
@@ -936,7 +936,7 @@ row, and a `verify_commit` that counts leading matches whatever K is. The verifi
 the reference backend's `verify_commit` for K = 0…7 (`tests/seam.rs`). No kernel entry point and no
 record of the ABI changes.
 
-**The kernels take all 8 rows of a window** since f24d4d4: a row has the bits that it has alone, which the
+**The kernels take all 8 rows of a window** since 3a718e6: a row has the bits that it has alone, which the
 device tests hold every kernel to. With 7 MTP drafts to a window, 32 of 32 prompts gave the tokens of K = 0
 over 256 tokens each `[MEASURED]` ([M2_NOTES.md](M2_NOTES.md) §12). Before that they took 4. A longer window
 failed on the device or was computed in another arithmetic than K = 0, which breaks the parity this document
@@ -981,7 +981,7 @@ What the engine needs:
 | Nothing else | no weight, no artifact section, no kernel arithmetic, no ABI field. |
 
 Scope: one stream. For several in one step: §7.6. As built, `emit_step` runs windows of 1 + K rows, M2's
-step ([ROADMAP.md](ROADMAP.md) §5; K = 0 only when this section was written, before main's 2c31827), and
+step ([ROADMAP.md](ROADMAP.md) §5; K = 0 only when this section was written, before main's 408e7b2), and
 this section adds to M2's step, not to M1's.
 
 **As built**, on the CPU reference backend. The tests are `crates/sparkplug-models/tests/lookup.rs`
@@ -1286,9 +1286,9 @@ What follows is a chain's again: the MTP drafter's passes over one row at the ne
 - **The host answers for the record.** The reference checks it (`SpkTreeWindow::check`), its tokens against
   the control block's, and the rows of the launch against its own (TV-9). A kernel takes them on trust.
 
-**Lowering it to CUDA.** Read from the kernel sources of this branch and of main 34c2c3f, which has rewritten
+**Lowering it to CUDA.** Read from the kernel sources of this branch and of main c4dafdd, which has rewritten
 K11 with the same semantics. Nothing here was compiled or run. Main has changed K05, K09, K11 and K12 again since
-(b809f2a, 20abb17, f24d4d4): read them anew before starting.
+(411c82a, cc72df5, 3a718e6): read them anew before starting.
 
 | Kernel | What assumes a chain | For a tree |
 |---|---|---|
@@ -1304,7 +1304,7 @@ K11 with the same semantics. Nothing here was compiled or run. Main has changed 
 - **L3 stays off.** `k_gdp_scan<true>` stores the rows after row 0 as the factors of a chain.
 - **The dual stream.** `Backend` has `fork`, `lane` and `join`, whose defaults run the calls in issue order.
   `TreeSink` forwards them, so a tree's step keeps the overlap.
-- **Several slots in one program.** Since 3683102 the calls that `TreeSink` rewrites have an `entry_rows`. A
+- **Several slots in one program.** Since c3aec67 the calls that `TreeSink` rewrites have an `entry_rows`. A
   tree's step is a program of one entry, and the sink refuses any other.
 
 **The tests a lowering has to pass** are in `crates/sparkplug-models/tests/tree_window.rs`: nine shapes of up
@@ -1427,11 +1427,11 @@ The fourth column is the fixed K: every draft there is in programs of up to thre
   sixteen `[ESTIMATE]`. No option bounds that yet.
 - **Ragged programs.** If a program held the rows its windows ask for, and no padding, it would be worth another 10 % to 12 %
   at four streams and 7 % to 9 % at eight. The kernels find the entry of a row as `row ÷ entry_rows`; they would have to look
-  it up in a table. `[ESTIMATE]`: replayed at the step times of 4546809 with the coordinator, a planner of this crate that no
-  engine called and whose search is now the engine's (its last version: 7798403).
+  it up in a table. `[ESTIMATE]`: replayed at the step times of d97241c with the coordinator, a planner of this crate that no
+  engine called and whose search is now the engine's (its last version: 62ffaa6).
 - **More step graphs.** Programs of up to 24 rows come in 44 combinations of entries and depth, or 30 with windows of up to 4
   rows, where K ≤ 2 has 24; each of them with `Track`, `Draft(1)` and `Draft(2)`. A shape is captured the first time it runs,
-  for 2.2 to 2.5 ms at c1 (c3bc99f). For batches this is `[UNVERIFIED]`.
+  for 2.2 to 2.5 ms at c1 (9f6d1cd). For batches this is `[UNVERIFIED]`.
 
 ### 7.7 How deep windows go
 
@@ -1468,7 +1468,7 @@ from 0 to 7):
 - **Nobody has to say what kind of text a request will write.** The engine changes the depth from step to step. That puts it
   up to 6 % ahead of the best fixed bound, and never more than 0.4 % behind it, in three sets of draws.
 - **Against the fixed K** that the gates go by, `--k-policy fixed`: two MTP drafts up to three streams and one for more
-  (4546809). With the MTP drafter alone the plan makes up to 5 % more at four streams on this repository's texts, where two of
+  (d97241c). With the MTP drafter alone the plan makes up to 5 % more at four streams on this repository's texts, where two of
   its drafts pay in larger programs as well, and up to 0.5 % less for a stream alone.
 
 ### 7.8 The census, and when trees are built
@@ -1495,7 +1495,7 @@ And it starts from another GDP state than the row before it left, which is 0.11 
 **What an expert costs**, one more in each of the 28 blocks, is known less well. The two fits take the two ends:
 
 - **0.20 ms by its kernel** goes with the batch fit. K06 reads an expert in two launches. For 24 routes over 24 experts they
-  take 99.1 and 98.3 µs, and for 24 over 12 they take 52.7 and 59.0 `[MEASURED]` (main at 617613d).
+  take 99.1 and 98.3 µs, and for 24 over 12 they take 52.7 and 59.0 `[MEASURED]` (main at e9a437f).
 - **0.13 ms by whole steps** goes with the line. In the sweep of §2.6 main also gave all streams one and the same prompt. By
   the times of their chunks (`f1-std.json`) the streams then were at two places of one text, a step
   apart. So a step had 4 different rows, not 8 or 16, and in every block some 19.6 or 42.6 experts fewer. It was 3.77 ms
@@ -1556,7 +1556,7 @@ unless it says otherwise):
   a row costs, a third draft makes a lone stream 3.4 % (batch fit) or 0.2 % (line) slower; behind the 67.6 % and 59.6 %
   above it is 2.4 % slower or 0.9 % faster `[ESTIMATE]`.
 - **Main has tried it since, and K = 2 stays.** A lone stream made 116.6 tok/s with two drafts, and 1.5 %, 4.1 %, 15.4 %
-  and 23.2 % less with 3, 4, 5 and 7 `[MEASURED]` (f24d4d4, the c1 prompt at T = 0, three warm passes each). That answers
+  and 23.2 % less with 3, 4, 5 and 7 `[MEASURED]` (3a718e6, the c1 prompt at T = 0, three warm passes each). That answers
   E-S1.
 
 ## 8. Replay: what the lookup drafter would have drafted

@@ -162,7 +162,7 @@ def probe(target: kit.Target, level: int, config: dict) -> dict:
 
 
 def refused(level: int) -> str:
-    """What to do about 429s. Before 5d1af9c, sparkplug's queue also holds the requests that a free slot is there for
+    """What to do about 429s. Before af2c76c, sparkplug's queue also holds the requests that a free slot is there for
     until the engine picks them up, which it does between two steps. So a burst can overflow it."""
     return f"the server refused some with 429; for {level} at once, start sparkplug with --queue-capacity {level}"
 

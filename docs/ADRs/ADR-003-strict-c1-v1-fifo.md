@@ -133,7 +133,7 @@ engine does not use.
 
 ## The MTP policy, measured
 
-GB10, stock artifact, `sparkplug serve` (working tree of 3abf9e1), c streams with distinct prompts of
+GB10, stock artifact, `sparkplug serve` (working tree of 12cb969), c streams with distinct prompts of
 4,973 to 7,254 tokens, temperature 0, 256 tokens a stream. Aggregate tok/s including TTFT; step times are
 the median gap between two chunks of a stream `[MEASURED]`:
 
@@ -158,7 +158,7 @@ is accepted in more than about 82 % of the cases in which the first one is, at a
 69 % `[ESTIMATE: from the step times above]`.
 
 **The kernels have become faster since**, the more so the more rows a step has ([M2_NOTES.md](../M2_NOTES.md)
-§13). The same gap between two chunks with the kernels of 6d795e7, medians of two to four runs `[MEASURED]`. One
+§13). The same gap between two chunks with the kernels of 7a314ff, medians of two to four runs `[MEASURED]`. One
 stream runs G-D1's prompt, several run the prompts of the decode suite with 128 tokens each:
 
 | Streams | K | Rows | Step before | Step now |
@@ -187,13 +187,13 @@ next.
   build, with the steps that were timed on the device beside those of its model, and `--step-costs FILE`
   reads it (`sparkplug_spec::engine::step_costs`). Without a file the engine has a table of its own. Nine steps
   in it are as they were timed: for one slot 14.4 ms at K = 0 `[MEASURED: G-D0]` and 18.2, 20.9, 23.2, 26.7 and
-  29.9 ms at K = 2, 3, 4, 5 and 7 `[MEASURED: M2_NOTES §12, 2026-12-22]`, kernels of f24d4d4; for four and eight slots
+  29.9 ms at K = 2, 3, 4, 5 and 7 `[MEASURED: M2_NOTES §12, 2026-12-22]`, kernels of 3a718e6; for four and eight slots
   the last three of the table above. The other shapes come from the model of `tools/step_sim` for the kernels of
-  9237063 `[ESTIMATE]`: what lies between two steps that were timed, or beyond them, is off by as much as they
+  816f28d `[ESTIMATE]`: what lies between two steps that were timed, or beyond them, is off by as much as they
   are, in proportion. Six numbers do as well for a machine nobody has a model of (`CostLine`, `--step-costs
   row=1.6,pass=10.9`): a pass over the weights 12.7 ms, every row 1.3 ms, 2.7 ms once if there is more than one
   entry, 0.09 ms for each entry, and 0.85 ms for each draft made for the next step, plus 0.11 ms for every further
-  entry, which misses none of the steps of 6d795e7 by more than 3 %. Only what the times are in proportion to each
+  entry, which misses none of the steps of 7a314ff by more than 3 %. Only what the times are in proportion to each
   other decides a K: a machine that is slower by the same factor everywhere picks the same one.
 - **How often drafts are right.** For each request, each kind of draft and each place in the window, starting
   from the average (0.71 for the first MTP draft, 0.56 for the next one behind a right one) and following the
@@ -231,14 +231,14 @@ right as often as the first `[ESTIMATE: the costs above]`:
 
 At the averages that is K = 2 up to three slots and K = 1 from four on, as with the fixed rule. It stays K = 2 for
 a lone slot when seven drafts are allowed, and it was K = 2 that was fastest there. Which kernels the table is
-of matters: by the steps of 83323cb, which has faster ones for a batch, a second draft pays up to five slots
+of matters: by the steps of 6562d82, which has faster ones for a batch, a second draft pays up to five slots
 `[ESTIMATE: tools/step_sim]`.
 
 **How the rule was chosen.** There were two before it. The engine had one that asked of every draft whether it paid
 in the program that its slot was in, with the slots in the order they had waited, and every host drafter decided
 alone what to propose. `sparkplug-spec` had a coordinator, which searched as above and which no engine called. Both ran
 over the same requests, beside the same stand-in for the MTP drafter and at the same step times (`compare_policies`,
-e14760e); the search went into the engine and was compared once more (7798403). Tokens per second of all streams
+1d47228); the search went into the engine and was compared once more (62ffaa6). Tokens per second of all streams
 `[ESTIMATE]`, with the hybrid drafter and up to 7 of its drafts in a window:
 
 | Text | Streams | MTP drafts alone | The engine's first rule | The coordinator | The engine now |
@@ -255,7 +255,7 @@ e14760e); the search went into the engine and was compared once more (7798403). 
 - **The first rule lost to MTP drafts alone from eight streams on**, because one slot's long copy made a row for
   everybody, and because nobody asked who should share a program.
 - **It holds at other prices, draws and stand-ins**: on the repository's texts the engine gains 28.4, 6.9, 2.7 and
-  5.8 % at the step times of 83323cb, and 43.3, 22.5, 11.9 and 17.2 % beside an MTP drafter that is no better at copies
+  5.8 % at the step times of 6562d82, and 43.3, 22.5, 11.9 and 17.2 % beside an MTP drafter that is no better at copies
   than elsewhere.
 - **Tried and left out** `[ESTIMATE]`, in the same replays: at least one MTP draft behind every program, no probes
   (0.3 % more on new text at eight and sixteen streams, but nothing would notice a text that has become easy), three
@@ -304,5 +304,5 @@ self-contained slots, the slot record, `slot_of_row[8]`, 8-row decode kernels, p
 sampling parameters — are exactly what this revision builds on.
 
 The rule for K has had four forms: K = 0 above two slots, on the strength of the `oMLX` finding; `--mtp-k` up to three
-slots and 1 above, from measurements (4546809), which is what `KPolicy::Fixed` still does; a price for each draft in the
-program that its slot is in (1f13177 to a852bba); and the plan of a whole round, above.
+slots and 1 above, from measurements (d97241c), which is what `KPolicy::Fixed` still does; a price for each draft in the
+program that its slot is in (1755e1a to 8949f34); and the plan of a whole round, above.

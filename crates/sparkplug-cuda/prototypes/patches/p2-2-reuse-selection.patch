@@ -2,7 +2,7 @@ P2, patch 2 of 3, on top of patch 1. With --mtp-reuse-selection (off by default)
 no indexer: they attend to what pass 0 selected and to the drafts since (SPK_DSA_EXTEND in K11).
 
 The emitted tokens never change. Drafts are the same up to a context of 2,048 tokens and may differ beyond.
-Base: main 83323cb. Tests: x2, x4, x14, x16 with the switch on and off, x20; on the device
+Base: main 6562d82. Tests: x2, x4, x14, x16 with the switch on and off, x20; on the device
 an_extended_selection_is_exact_and_can_be_attended_to in sparkplug-cuda/tests/dsa.rs.
 
 diff --git a/crates/sparkplug-cli/src/bench/coldstart.rs b/crates/sparkplug-cli/src/bench/coldstart.rs

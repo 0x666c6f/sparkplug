@@ -101,7 +101,7 @@ A `[MEASURED]` figure comes with:
 
 For example:
 
-> Decode at c1, K = 2: 118.02 tok/s, ITL p50 17.96 ms `[MEASURED: DGX Spark (GB10, sm_121a), commit 83323cb, CUDA
+> Decode at c1, K = 2: 118.02 tok/s, ITL p50 17.96 ms `[MEASURED: DGX Spark (GB10, sm_121a), commit 6562d82, CUDA
 > 13.0.88, stock NemoChonk-Nano-95B-A7B, single stream]`
 
 Compare two builds with the same protocol, on the same machine, in turn. Check that they wrote the same texts before

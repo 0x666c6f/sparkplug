@@ -606,7 +606,7 @@ class Model(unittest.TestCase):
 
     def test_who_takes_the_experts_of_a_step(self):
         """The line kernel up to four rows, then the batch kernel; for the drafter's experts and another shape always the
-        line kernel, and so for every row before 5368f1c."""
+        line kernel, and so for every row before bbb05c4."""
 
         def kernels(launches):
             return [x.kernel.partition("<")[0] for x in launches[:2]]

@@ -1,6 +1,6 @@
 # W7 server stress
 
-Branch `feat/w7-server-stress`, started from `feat/w6-openai-parity` at `3b4059e`. Written on 2026-12-22. It is
+Branch `feat/w7-server-stress`, started from `feat/w6-openai-parity` at `7bbaa52`. Written on 2026-12-22. It is
 an audit of `sparkplug-server` with four, eight and sixteen clients at once: clients that leave, a server that
 stops, a full queue, and requests that no client should send. It has the fixes that came of it, and a suite
 that holds the server to all of that. It changes `crates/sparkplug-server/` and this file, nothing else.
@@ -15,23 +15,23 @@ from such a number and not measured. The commit messages say what was done and w
 | Commit | Before | Now |
 |---|---|---|
 | **Clients that leave, or stop** | | |
-| `330fd68` | a client that left while its large body was read was not noticed if so much as a line break followed the body; its request got a slot | noticed on every endpoint from the moment the request is there; nothing is submitted |
-| `430d011`, `0933168` | half a request kept its connection for ever, and with it a server that wanted to stop; so did half of a second request that came along with a whole one | given up after `--client-timeout`, and one second after the server closes |
-| `4e87d45` | a panic ended a stream like a whole one, only without `[DONE]`, and cut a plain request's connection; both counted as `cancelled` | the stream gets its error event, the plain request 500 `internal_error`; both count as `failed` |
+| `69f4471` | a client that left while its large body was read was not noticed if so much as a line break followed the body; its request got a slot | noticed on every endpoint from the moment the request is there; nothing is submitted |
+| `e52fb9c`, `16d6040` | half a request kept its connection for ever, and with it a server that wanted to stop; so did half of a second request that came along with a whole one | given up after `--client-timeout`, and one second after the server closes |
+| `378469e` | a panic ended a stream like a whole one, only without `[DONE]`, and cut a plain request's connection; both counted as `cancelled` | the stream gets its error event, the plain request 500 `internal_error`; both count as `failed` |
 | **The queue** | | |
-| `6a5f267` | a client that came straight back after a stop string got 429 from its own last request, whose place the engine had not taken back yet | a place on its way back counts as free, for one request |
-| `bd5a4a5` | two requests with `n: 24` took all slots and the whole queue: everybody else got 429 for as long as they ran | further choices take free slots, and at most half of the queue |
-| `d712698`, `b1df8f4` | a queued request waited as long as it took | `ServerConfig::queue_timeout` ends that with 503 `queue_timeout`; off by default |
-| `330fd68` | large bodies were tokenised, up to a second of a core each, and then refused because the queue was full or a drain had begun | refused first |
+| `d2533f9` | a client that came straight back after a stop string got 429 from its own last request, whose place the engine had not taken back yet | a place on its way back counts as free, for one request |
+| `b09f96c` | two requests with `n: 24` took all slots and the whole queue: everybody else got 429 for as long as they ran | further choices take free slots, and at most half of the queue |
+| `275757f`, `89f7f76` | a queued request waited as long as it took | `ServerConfig::queue_timeout` ends that with 503 `queue_timeout`; off by default |
+| `69f4471` | large bodies were tokenised, up to a second of a core each, and then refused because the queue was full or a drain had begun | refused first |
 | **A drain** | | |
-| `aa48d67` | a request whose next choice came too late for a drain counted as `failed`: an ordinary restart looked like a fault | `cancelled`, like all that a drain ends |
+| `aa6632f` | a request whose next choice came too late for a drain counted as `failed`: an ordinary restart looked like a fault | `cancelled`, like all that a drain ends |
 | **Requests** | | |
-| `68e017c` | a tool's schema of 6 KB that refers to itself 256 times took 27 s of a runtime worker | read once per depth |
-| `8e35bba` | every answer of a request had its own copy of the stop strings, every prompt its own `logit_bias`; a long stop string was searched for in every piece of text | one copy, and no search for what is longer than the text |
-| `3085913` | `/tokenize` with `return_token_strs` built a value for each token before it wrote one | writes them as it goes |
-| `61e62bd` | with `echo`, `n` answers to a few long prompts repeated them without end: a body of 9 MB could ask for more than a gigabyte | the answers together repeat no more than `--max-body-bytes`, else 400 for `echo`; one answer to each text always fits |
-| `a9d9774` | a body announced as too large was received up to the limit, or waited for | 413 at once, and no `100 Continue` for it |
-| `5caf73e` | `GET /v1/models/%ff` got a line of plain text from axum | 404 in the format of all errors |
+| `2281ef9` | a tool's schema of 6 KB that refers to itself 256 times took 27 s of a runtime worker | read once per depth |
+| `cbdc83f` | every answer of a request had its own copy of the stop strings, every prompt its own `logit_bias`; a long stop string was searched for in every piece of text | one copy, and no search for what is longer than the text |
+| `93c9161` | `/tokenize` with `return_token_strs` built a value for each token before it wrote one | writes them as it goes |
+| `44377ad` | with `echo`, `n` answers to a few long prompts repeated them without end: a body of 9 MB could ask for more than a gigabyte | the answers together repeat no more than `--max-body-bytes`, else 400 for `echo`; one answer to each text always fits |
+| `813cfc7` | a body announced as too large was received up to the limit, or waited for | 413 at once, and no `100 Continue` for it |
+| `94966b6` | `GET /v1/models/%ff` got a line of plain text from axum | 404 in the format of all errors |
 
 | [MEASURED-CPU] | Before | Now |
 |---|---:|---:|
@@ -49,7 +49,7 @@ What follows from them:
 - **[ESTIMATE]** `/tokenize` with strings at the default limit of 32 MiB: 53 and 27 times the length are
   1,700 MiB before and 860 MiB now, and up to four such bodies are read at a time.
 - **[ESTIMATE]** A client that comes straight back to a full server waits for the engine's next tick. `main`
-  measured 23.95 ms for a step with eight streams (`docs/M2_NOTES.md` at `f24d4d4`), so that is about 24 ms, and
+  measured 23.95 ms for a step with eight streams (`docs/M2_NOTES.md` at `3a718e6`), so that is about 24 ms, and
   more if the tick also reads a prompt. After ten seconds it is refused after all.
 - **[ESTIMATE]** A request with `echo` takes 6.7 times the length of its answers at its peak, measured at 8 MB of
   them. With the new limit that is at most 215 MiB by default. Before, 9 MB of body could ask for 7 GB.
@@ -116,7 +116,7 @@ and the order of the parts of an answer.
 
 - **No other branch gets a conflict from these commits.** Fourteen were tried with `git merge-tree`, `main` and
   `feat/w6-0-integration` among them: each is in conflict in the same files as with the parity branch alone.
-- **`feat/w6-0-integration`** (`9e1cbc7`) has one, in `docs/M3_SERVER_NOTES.md`, where both sides added a part and
+- **`feat/w6-0-integration`** (`7d7680f`) has one, in `docs/M3_SERVER_NOTES.md`, where both sides added a part and
   both parts stay. A trial merge there passes clippy and all 306 tests of this crate, and the command line builds,
   although the engine of that branch makes the first token in a decode step and restores a prompt up to its last
   token.

@@ -187,7 +187,7 @@ pub struct CostLine {
 
 impl Default for CostLine {
     /// A line through steps of 1 to 8 slots at K = 0 to 7, timed on a GB10 with the stock artifact and the
-    /// kernels of 6d795e7 (ADR-003 has the table). It misses none of them by more than 3 % `[ESTIMATE]`.
+    /// kernels of 7a314ff (ADR-003 has the table). It misses none of them by more than 3 % `[ESTIMATE]`.
     fn default() -> Self {
         CostLine { pass_ms: 12.7, row_ms: 1.3, batch_ms: 2.7, entry_ms: 0.09, draft_ms: 0.85, draft_entry_ms: 0.11 }
     }
@@ -219,7 +219,7 @@ impl CostLine {
 }
 
 /// `(slots, window, off, track, draft)`: the programs of the device as `tools/step_sim` has them for the
-/// kernels of 9237063 `[ESTIMATE: tools/step_sim, bytes at 233 GB/s and times of single kernels]`.
+/// kernels of 816f28d `[ESTIMATE: tools/step_sim, bytes at 233 GB/s and times of single kernels]`.
 type Shape = (usize, usize, f64, f64, &'static [f64]);
 
 #[rustfmt::skip]
@@ -271,8 +271,8 @@ const SHAPES: [Shape; 44] = [
 ];
 
 /// `(slots, K, ms)`: steps timed on a GB10 with the stock artifact and the MTP drafter. One slot at K = 2, 3,
-/// 4, 5 and 7: `[MEASURED: M2_NOTES §12, 2026-12-22]`, kernels of f24d4d4; at K = 0: `[MEASURED: G-D0]`. Four and
-/// eight slots: `[MEASURED: ADR-003]`, kernels of 6d795e7.
+/// 4, 5 and 7: `[MEASURED: M2_NOTES §12, 2026-12-22]`, kernels of 3a718e6; at K = 0: `[MEASURED: G-D0]`. Four and
+/// eight slots: `[MEASURED: ADR-003]`, kernels of 7a314ff.
 const TIMED: [(usize, usize, f64); 9] =
     [(1, 0, 14.4), (1, 2, 18.2), (1, 3, 20.9), (1, 4, 23.2), (1, 5, 26.7), (1, 7, 29.9), (4, 1, 27.4), (8, 1, 38.7), (8, 2, 50.1)];
 
@@ -404,7 +404,7 @@ mod tests {
         assert!(!timed(step) && timed(TimedStep { ms: 0.0, ..step }) && timed(TimedStep { window: 0, ..step }) && timed(TimedStep { drafts: 8, ..step }));
     }
 
-    /// ADR-003's table of the steps of 6d795e7: slots, K, and the ms of a step.
+    /// ADR-003's table of the steps of 7a314ff: slots, K, and the ms of a step.
     const ADR_003: [(usize, usize, f64); 9] =
         [(1, 0, 14.4), (1, 2, 18.3), (1, 3, 20.9), (1, 4, 22.95), (1, 7, 28.45), (2, 1, 22.4), (4, 1, 27.4), (8, 1, 38.7), (8, 2, 50.1)];
 

@@ -1,6 +1,6 @@
 # W3 integration notes
 
-Branch `feat/w3-full-integration`, started from `feat/v2-cpu-integration` at `e10519e`. Written on
+Branch `feat/w3-full-integration`, started from `feat/v2-cpu-integration` at `035ab23`. Written on
 Spark A on 2026-12-21. Six branches were merged one at a time with `git merge --no-ff`. Each merge was
 checked on the CPU before the next one began. Conflict resolutions and semantic fixes went into the merge
 commit itself; each merge commit's message has the full account. Every test count below was measured
@@ -16,13 +16,13 @@ program ([M2_STEPGRAPH_NOTES.md](M2_STEPGRAPH_NOTES.md)). `mtp_k_for_batch`, `ho
 
 | # | Merge commit | Brought in | Tests passed / failed |
 |---|---|---|---|
-| | `e10519e` | the base, `feat/v2-cpu-integration` | 1017 / 0 |
-| 1 | `1dac61c` | `main` at `ba91158`: M2 on the device, K13's Q2 screen on the device, [M2_NOTES.md](M2_NOTES.md) | 1019 / 0 |
-| 2 | `4ee9121` | `feat/v2-dense-profile-impl` `aae5c92`: ADR-011's dense profile, `DenseArch`, K15/K16 on the reference backend, `--profile` | 1054 / 0 |
-| 3 | `1095a30` | `feat/v2-lookup-engine-seam` `7af527b`: host drafts in the engine (`HostDrafter`, `WindowLimits`), `LookupDrafter`, [V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md) | 1079 / 0 |
-| 4 | `5eb446e` | `feat/m3-prod-bench-parity` `7df0464`: `tools/prod_bench`, the systemd unit, [OPS_DEPLOY.md](OPS_DEPLOY.md) | 1125 / 0 |
-| 5 | `9faf186` | `feat/v2-rdma-transport-prep` `491fb74`: `TcpTransport`, verbs discovery behind `rdma`, `sparkplug-tp-bench`, [V2_RDMA_TRANSPORT.md](V2_RDMA_TRANSPORT.md) | 1169 / 0 |
-| 6 | `028d763` | `feat/v2-eagle3-dualstream-mxfp4s2` `94b5fef`: [ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md), `sparkplug-eagle3`, `sparkplug-mxfp4s2`, `sparkplug-dualstream` | 1215 / 0 |
+| | `035ab23` | the base, `feat/v2-cpu-integration` | 1017 / 0 |
+| 1 | `4dccf6b` | `main` at `cdc87c3`: M2 on the device, K13's Q2 screen on the device, [M2_NOTES.md](M2_NOTES.md) | 1019 / 0 |
+| 2 | `e058d54` | `feat/v2-dense-profile-impl` `08694bd`: ADR-011's dense profile, `DenseArch`, K15/K16 on the reference backend, `--profile` | 1054 / 0 |
+| 3 | `17d6792` | `feat/v2-lookup-engine-seam` `47ef1dc`: host drafts in the engine (`HostDrafter`, `WindowLimits`), `LookupDrafter`, [V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md) | 1079 / 0 |
+| 4 | `154d73c` | `feat/m3-prod-bench-parity` `3f4b90f`: `tools/prod_bench`, the systemd unit, [OPS_DEPLOY.md](OPS_DEPLOY.md) | 1125 / 0 |
+| 5 | `df5791c` | `feat/v2-rdma-transport-prep` `db30297`: `TcpTransport`, verbs discovery behind `rdma`, `sparkplug-tp-bench`, [V2_RDMA_TRANSPORT.md](V2_RDMA_TRANSPORT.md) | 1169 / 0 |
+| 6 | `1b40a42` | `feat/v2-eagle3-dualstream-mxfp4s2` `b86a4e3`: [ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md), `sparkplug-eagle3`, `sparkplug-mxfp4s2`, `sparkplug-dualstream` | 1215 / 0 |
 
 **Total: 1215 tests pass, 0 fail, 0 are ignored**, across 92 test binaries and doc-test runs of 16
 packages:
@@ -51,16 +51,16 @@ the same tree. All three commands were run again after this file was written and
 
 **Nothing was dropped.** Every `#[test]` function on the seven source tips still exists at HEAD under
 the same name, with three exceptions. They are M0 tests in `sparkplug-server/tests/http.rs` that
-`5ca337c` (M3's HTTP contract) had already replaced in the base's history. The RDMA branch forked
+`c698217` (M3's HTTP contract) had already replaced in the base's history. The RDMA branch forked
 before that commit and never changed the server, so git kept the base's file. Every flag, environment
 variable and field in `sparkplug-cli/src/cli.rs` on the seven tips is also in HEAD's `cli.rs`.
 
 ## 2. Overlaps resolved
 
-- **sparkplug-spec, the overlap flagged beforehand (merge 3).** `c0cc345` on this branch and `d2b5e97` on the
+- **sparkplug-spec, the overlap flagged beforehand (merge 3).** `44b8db9` on this branch and `d01f89f` on the
   seam each ported the crate to K14's M2 draw. Git merged both copies without a conflict, so `verify.rs`
   would have imported `rng::weight` and also defined its own `weight`. Now there is one `exp64` and one
-  `weight`, both in `rng.rs`. `verify.rs` keeps `c0cc345`'s `distribution()`, the code
+  `weight`, both in `rng.rs`. `verify.rs` keeps `44b8db9`'s `distribution()`, the code
   [V2_SPEC_TREE.md](V2_SPEC_TREE.md) §9 was measured on. `tests/seam.rs` keeps both sides' tests, and
   `tests/exactness.rs` keeps one copy of the oracle `kept`. V2_SPEC_TREE.md now has the measured count:
   62 unit tests and 29 integration tests.
@@ -90,7 +90,7 @@ variable and field in `sparkplug-cli/src/cli.rs` on the seven tips is also in HE
   `cargo metadata --locked` accepts it.
 - **Docs.**
   - [M2_CPU_NOTES.md](M2_CPU_NOTES.md) links M2_NOTES.md again. Its claim that K13 returns
-    `SPK_E_UNSUPPORTED` stopped being true with `f39ed4a`.
+    `SPK_E_UNSUPPORTED` stopped being true with `0c38706`.
   - V2_SPEC_TREE.md has the module table and §5/§7 updated for `rng::exp64`.
   - The README lists ADR-013.
 
@@ -99,9 +99,9 @@ variable and field in `sparkplug-cli/src/cli.rs` on the seven tips is also in HE
 - **The `cuda` feature was not built and no test of it ran.** This includes the device tests of
   `sparkplug-cuda` (such as `tests/head_screen.rs`) and the CUDA backend in `sparkplug-cli`. I checked
   the feature-gated code against the merged interfaces by reading it:
-  - `crates/sparkplug-cuda` is byte for byte main's `ba91158`.
+  - `crates/sparkplug-cuda` is byte for byte main's `cdc87c3`.
   - The `Backend` trait it implements gained only `has_dense_kernels` and `launch_dense`, and both have
-    default bodies. `KernelCall`, `DeviceCaps` and `Engine::open` are unchanged since `ba91158`.
+    default bodies. `KernelCall`, `DeviceCaps` and `Engine::open` are unchanged since `cdc87c3`.
   - The only structs it builds without `..Default::default()` are `DeviceCaps` and `EngineParts`, and
     neither has new fields.
   - `BatchPlan::new`, the one public signature that changed, is not called from the gated code.
@@ -120,12 +120,12 @@ variable and field in `sparkplug-cli/src/cli.rs` on the seven tips is also in HE
 - **ADR-013's crates are CPU halves.** The engine does not use them yet, and `sparkplug convert` does not
   write roles 0x0075 and 0x0076 or format 22.
 
-## 4. Merge 7: `main` at `534ef7c`
+## 4. Merge 7: `main` at `537703c`
 
-Made on `feat/w4-serve-p0-p1-fixes`, which starts from this branch's `d2bea75`; the rest of that branch is
-in [W4_SERVE_NOTES.md](W4_SERVE_NOTES.md). It brings `main`'s ten commits since `ba91158`: the draft head's
+Made on `feat/w4-serve-p0-p1-fixes`, which starts from this branch's `b4a27b1`; the rest of that branch is
+in [W4_SERVE_NOTES.md](W4_SERVE_NOTES.md). It brings `main`'s ten commits since `cdc87c3`: the draft head's
 Q2 screen, the L2 load hints, K05 over decode windows, dual stream in the step and in the drafter, K08 as
-lines, prod-bench and the systemd unit (already here through merge 4), and M2 measured at `a011a9b`.
+lines, prod-bench and the systemd unit (already here through merge 4), and M2 measured at `2762403`.
 
 - **Three textual conflicts, six hunks.** Both sides had added lines at the same place, so both are
   kept: the workspace members in `Cargo.toml`, `EngineConfig` in `engine/mod.rs` (`runtime_profile`,
@@ -140,4 +140,4 @@ lines, prod-bench and the systemd unit (already here through merge 4), and M2 me
   `SPARKPLUG_CUDA_CHECK_ONLY=1 cargo clippy -p sparkplug-cuda -p sparkplug-cli --features
   sparkplug-cuda/cuda,sparkplug-cli/cuda --all-targets -- -D warnings` is clean on the merged tree.
   That runs no `nvcc`, links nothing and touches no GPU: the CUDA build and its suite are still owed.
-  `crates/sparkplug-cuda` is byte for byte `main`'s `534ef7c`.
+  `crates/sparkplug-cuda` is byte for byte `main`'s `537703c`.

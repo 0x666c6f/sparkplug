@@ -1,7 +1,7 @@
 # W4 serve notes
 
-Branch `feat/w4-serve-p0-p1-fixes`, started from `feat/w3-full-integration` at `d2bea75`. Written on
-2026-12-22. It merges `main` at `534ef7c` and fixes six findings of the code review of 2026-12-21: P0-1,
+Branch `feat/w4-serve-p0-p1-fixes`, started from `feat/w3-full-integration` at `b4a27b1`. Written on
+2026-12-22. It merges `main` at `537703c` and fixes six findings of the code review of 2026-12-21: P0-1,
 P0-2, P1-1, P1-2, P1-4 and P1-5. Everything here was built, tested and measured on the CPU, with the
 reference backend and the tiny fixture; the GPU was not used. The commit messages say what was done and
 why. This file has the numbers, what the device still has to show, and what is open.
@@ -10,13 +10,13 @@ why. This file has the numbers, what the device still has to show, and what is o
 
 | Finding | Commit | Before | Now |
 |---|---|---|---|
-| P0-2 | `7017310` | `main` and w3 merged into a test build that did not compile | merged ([W3_INTEGRATION_NOTES.md](W3_INTEGRATION_NOTES.md) §4) |
-| P0-1 | `5698d6d` | the shipped unit sets `SPARKPLUG_WARMUP=1`, and `serve` exited 2 on it | boolean variables take 1 and 0; `sparkplug-cli/tests/deploy.rs` runs the unit and its environment example against the real binary |
-| P1-1, P1-2 | `09e6993` | after a device fault the server stayed up and answered 500; after an engine panic `/healthz` said ready and requests hung | either ends the process with exit code 9, which the unit restarts; until then `/healthz` and `/health` answer 503 |
-| P1-4 | `5d1af9c`, `5a0cc73` | between two tokens of a stream, a pass of up to 8,192 rows for every request with a prompt to read | one pass of at most 1,024 rows (`--interleaved-prefill-rows`), or a few short prompts that take no longer |
-| P1-5 | `5d1af9c` | 16 requests at once on 8 slots and a queue of 8: seven 429s | none: a request is refused when there is one for every slot and `--queue-capacity` more |
+| P0-2 | `2fd7a35` | `main` and w3 merged into a test build that did not compile | merged ([W3_INTEGRATION_NOTES.md](W3_INTEGRATION_NOTES.md) §4) |
+| P0-1 | `b3a5a33` | the shipped unit sets `SPARKPLUG_WARMUP=1`, and `serve` exited 2 on it | boolean variables take 1 and 0; `sparkplug-cli/tests/deploy.rs` runs the unit and its environment example against the real binary |
+| P1-1, P1-2 | `30d58f4` | after a device fault the server stayed up and answered 500; after an engine panic `/healthz` said ready and requests hung | either ends the process with exit code 9, which the unit restarts; until then `/healthz` and `/health` answer 503 |
+| P1-4 | `af2c76c`, `6c80791` | between two tokens of a stream, a pass of up to 8,192 rows for every request with a prompt to read | one pass of at most 1,024 rows (`--interleaved-prefill-rows`), or a few short prompts that take no longer |
+| P1-5 | `af2c76c` | 16 requests at once on 8 slots and a queue of 8: seven 429s | none: a request is refused when there is one for every slot and `--queue-capacity` more |
 
-**One bug the review does not list**, fixed in `09e6993`: the head that ends a prefill had no control
+**One bug the review does not list**, fixed in `30d58f4`: the head that ends a prefill had no control
 block, so K13 could not raise a numeric fault for the first token. A one-token request over logits that
 are not numbers "succeeded" with token 0, and so did the warm-up step of the unit.
 
@@ -26,9 +26,9 @@ in here.
 
 ## 2. Numbers
 
-`sparkplug serve --max-context 16384`, all else at its default, at `09e6993` and with the new scheduler:
+`sparkplug serve --max-context 16384`, all else at its default, at `30d58f4` and with the new scheduler:
 
-| CPU, tiny fixture | `09e6993` | now |
+| CPU, tiny fixture | `30d58f4` | now |
 |---|---:|---:|
 | prod-bench at c16 | exit 1, seven 429s | exit 0, none |
 | a stream beside seven prompts of 1,705 tokens: longest wait between two of its steps | 2,124 ms (7 passes, 11,935 rows) | 169 ms (1 pass, 1,024 rows) |
@@ -45,7 +45,7 @@ column: one step, then a pass for everyone) they give:
 | c8 | 340 ms (measured: p95 342 ms) | 736 ms | 424 ms |
 | c16 | 660 ms | 2.4 s | 0.9 s |
 
-The middle column is what the review proposes and `5d1af9c` did. It is why short prompts share a tick
+The middle column is what the review proposes and `af2c76c` did. It is why short prompts share a tick
 ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md)).
 
 ## 3. Owed on the device
@@ -63,7 +63,7 @@ The middle column is what the review proposes and `5d1af9c` did. It is why short
   of the M2 notes (c4 116 and 180 ms, c8 219 and 342 ms). If ticks get too long, raise `PASS_ROWS`
   (`engine/prefill.rs`), the 192 rows a pass counts for itself.
 - **Several slots in the device suite.** Its tests run one request at a time; c4 and c8 have only been run
-  by prod-bench, on a011a9b.
+  by prod-bench, on 2762403.
 - **The unit under systemd**: a start, a stop, and a restart after exit code 9. (Done in W7 on the CPU, as a
   unit of a user: [OPS_DEPLOY.md](OPS_DEPLOY.md) §6.)
 

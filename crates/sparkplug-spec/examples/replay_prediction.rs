@@ -3,7 +3,7 @@
 //! request, and with the answer itself, which nobody has but which is the most a prediction can be worth.
 //!
 //! ```text
-//! cargo run --release -p sparkplug-spec --features engine --example replay_prediction -- --rev d2bea75 --tekken path/to/tekken.json
+//! cargo run --release -p sparkplug-spec --features engine --example replay_prediction -- --rev b4a27b1 --tekken path/to/tekken.json
 //! cargo run --release -p sparkplug-spec --features engine --example replay_prediction -- --text run1.json --text run2.json --tekken path/to/tekken.json
 //! ```
 //!

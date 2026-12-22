@@ -255,9 +255,9 @@ against theirs.
   or 1 of 1,000 where passes vary by 0.5 %, and still finds a loss of 3 % in 99 of 100. (Simulated, for
   an unchanged server and five passes a side.) A wrong text is no noise: one is enough.
 - **A quiet machine.** Other work on the CPUs shows in the passes. With compilers running beside the
-  server, the passes of a DGX Spark varied by 1.6 to 2.0 % (617613d; §10 of
-  `git show 2ec826e:docs/M2_NOTES.md`). On a quiet one they varied by 0.1 to 0.3 %, at one, four and
-  eight streams (83323cb, [M2_NOTES §10](../../docs/M2_NOTES.md)). At 2 %, 17 runs of 100 blame an
+  server, the passes of a DGX Spark varied by 1.6 to 2.0 % (e9a437f; §10 of
+  `git show 6562d82:docs/M2_NOTES.md`). On a quiet one they varied by 0.1 to 0.3 %, at one, four and
+  eight streams (6562d82, [M2_NOTES §10](../../docs/M2_NOTES.md)). At 2 %, 17 runs of 100 blame an
   unchanged server, and a loss of 3 % is found in only half of them. At 0.15 %, a loss of 1.2 % is found
   nine times in ten.
   This holds for the reference as well: one recorded on a busy machine hides losses from every later

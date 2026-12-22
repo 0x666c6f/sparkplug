@@ -42,7 +42,7 @@ server's address, `$B` a directory with results of the baseline.
 | What got slower between two results? | prod-bench | `prod-bench diff --before OLD --after NEW --gate` | worse, better, the same |
 
 GSM8K at eight questions a time had a script here that judged it by the rules of G-Q1. Two judges of one gate can
-disagree, so it is gone (`git show 110f0b9:tools/sparkplug-eval/batched_gsm8k.py`). `prod-bench gsm8k
+disagree, so it is gone (`git show 5d4feb6:tools/sparkplug-eval/batched_gsm8k.py`). `prod-bench gsm8k
 --gsm8k-concurrency 8` measures the same, pairs it with the baseline and holds it to the same limits as `G-Q1@c8`; G-Q1
 itself is judged at one at a time.
 
@@ -272,7 +272,7 @@ Where the figures come from:
   tokenizer in prompts of known length. What the cache has is not in them.
 - **Expected answers** `[ESTIMATE]`: from the right answers alone, without any reasoning, to 305 tokens each, which is
   what a GSM8K answer took at a higher effort. The most is the budget of every answer; no run can pass it.
-- **Times** `[ESTIMATE: tokens ÷ rate]`, with the rates that [M2_NOTES.md](M2_NOTES.md) has on `main` at 94a846d:
+- **Times** `[ESTIMATE: tokens ÷ rate]`, with the rates that [M2_NOTES.md](M2_NOTES.md) has on `main` at 9563432:
   345.65 tok/s for eight streams with prompts of their own (§10), 105.3 for one (§10, GSM8K-300 on an older engine), and
   3,642 for a prompt that nobody has read yet (§1, G-P2). A busy host costs 5 to 13 % of the rate (§10). Nobody has
   timed prompts and answers of these lengths side by side.
@@ -341,7 +341,7 @@ not (invariant I8). On any other server these are notes.
 **Eight checks need a model that follows instructions**, such as "the model calls the function the question needs".
 `--wire-only` leaves them out, and does not judge what is said in the others.
 
-**What `sparkplug serve` says today** `[MEASURED-CPU]`: on 2026-12-22, `feat/w6-1-integration` at 187e4fd passed
+**What `sparkplug serve` says today** `[MEASURED-CPU]`: on 2026-12-22, `feat/w6-1-integration` at 5a9727b passed
 `--wire-only` with exit code 0, with a tiny model of random weights in NemoChonk's chat format and with one in Qwen4's.
 53 checks pass, and 54 on a server with an API key. In Muse's format 49 pass and four are not judged, because that model
 never says a word. Beyond that:
@@ -408,7 +408,7 @@ under a constraint, and switches that the server takes and ignores. Each shows o
 
 **How the harness was checked** `[MEASURED-CPU]`, on 2026-12-22:
 
-- **On the real server**: `sparkplug serve` at 187e4fd with tiny models of random weights, on the reference backend.
+- **On the real server**: `sparkplug serve` at 5a9727b with tiny models of random weights, on the reference backend.
   48 questions went through four arms, and 20 made-up ones of GSM8K's kind through prod-bench. By the server's own
   counters each switch did what its name says: no drafts with `x_mtp_k: 0`; nothing from the cache with `bypass`, and at
   least 97 % of the prompt tokens otherwise; 5.0 to 6.9 requests at once on average, and exactly one. Every text was the

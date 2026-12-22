@@ -5,7 +5,7 @@ by change in [V2_TP2_NOTES.md](../V2_TP2_NOTES.md) §6. The decision is the same
 [ROADMAP.md](../ROADMAP.md) §11 track 1. No version 1 interface changes, and no work on it in the engine
 starts before G-D1 passes (grill question 8 says why). On `main` it has, with 112.8 tok/s against 110 at a host
 load of 4–6. On a fully busy host (load 20–22) the same code made 105.6, below the gate
-`[MEASURED: docs/M2_NOTES.md §1 on main, 419038a]`. Tags as in [SPEC.md](../SPEC.md), plus
+`[MEASURED: docs/M2_NOTES.md §1 on main, eb5799b]`. Tags as in [SPEC.md](../SPEC.md), plus
 `[PUBLISHED: source]`: read from a public document, not checked on Spark A, and `[MEASURED-CPU: test]`: a test
 of `crates/sparkplug-tp`, which shows bits, bytes and counts, and never a time of the link.
 
@@ -248,16 +248,16 @@ the full head above:
 | Step at c1 | Lanes, build | TP = 1 ms, tok/s | TP = 2 ms, tok/s | × |
 |---|---|---:|---:|---:|
 | K = 2, 2.16 tokens per step | one, reordered | 21.49, 100.6 | 14.16, 152.6 | 1.52 |
-| | two, a011a9b | 19.42, 111.3 | 11.66, **185.3** | 1.66 |
-| | two, b809f2a | 18.45, 117.1 | 11.31, **191.1** | 1.63 |
+| | two, 2762403 | 19.42, 111.3 | 11.66, **185.3** | 1.66 |
+| | two, 411c82a | 18.45, 117.1 | 11.31, **191.1** | 1.63 |
 | K = 0 | one, reordered | 15.31, 65.3 | 9.74, 102.7 | 1.57 |
-| | two, a011a9b | 14.20, 70.4 | 8.63, 115.9 | 1.65 |
-| | two, b809f2a | 13.69, 73.1 | 8.37, 119.5 | 1.64 |
+| | two, 2762403 | 14.20, 70.4 | 8.63, 115.9 | 1.65 |
+| | two, 411c82a | 13.69, 73.1 | 8.37, 119.5 | 1.64 |
 
-`main` counts 2.12 tokens per step since the first token is a step of its own (34c2c3f). In that count the
-b809f2a row reads 115 → 187 tok/s.
+`main` counts 2.12 tokens per step since the first token is a step of its own (c4dafdd). In that count the
+411c82a row reads 115 → 187 tok/s.
 
-| c1, K = 2, tok/s if… | Roofline, order of TP = 1 | Roofline, reordered | Measured kernels, b809f2a |
+| c1, K = 2, tok/s if… | Roofline, order of TP = 1 | Roofline, reordered | Measured kernels, 411c82a |
 |---|---:|---:|---:|
 | the link is as assumed | 174.1 | 183.5 | 191.1 |
 | the exchange base is 4.4 µs and both rails carry payload | 183.7 | 188.8 | 199.9 |
@@ -284,7 +284,7 @@ Where they stand before any hardware:
 - **G-T3** needs the engine's two lanes: on one lane the measured kernels miss 165 tok/s over any link. On two
   it holds up to an exchange base of 26–30 µs at K = 2 and 43–47 µs at K = 0 `[ESTIMATE]`.
 - **G-T4** has a first clause that the estimates meet (× 1.64) and a second that they miss: two engines at c4
-  make 2 × 225.8 tok/s today `[MEASURED: docs/M2_NOTES.md §10 on main, 617613d]`, so it asks for × 1.77 over one
+  make 2 × 225.8 tok/s today `[MEASURED: docs/M2_NOTES.md §10 on main, e9a437f]`, so it asks for × 1.77 over one
   Spark at c8 (question 7).
 
 ## Consequences
@@ -366,7 +366,7 @@ nothing, and c1 is what this project is measured on. At eight requests it is a b
 version of this record said. The roofline gives two engines with four slots each 391.0 tok/s and TP = 2
 491.5–515.8 (× 1.26–1.32): a TP = 2 step streams the 2,204.4 MB dense trunk once for eight rows, two engines
 stream it twice. Today's engine spends its time differently. Its step takes 13 ms and 2.0 ms more for every row,
-from 3 rows to 16 `[MEASURED: c1, c4 and c8 in docs/M2_NOTES.md §10 on main, 617613d]`: every row brings
+from 3 rows to 16 `[MEASURED: c1, c4 and c8 in docs/M2_NOTES.md §10 on main, e9a437f]`: every row brings
 experts of its own, its recurrent state and its attention. Two engines share the rows and lose only the 13 ms.
 At c4 each they make 2 × 225.8 = 452 tok/s; TP = 2 at c8 would make about 480 `[ESTIMATE: 292.6 × 1.64]`, and
 G-T4 wants 519. **So for many streams replication is what ships** until that changes, and G-T4 is defined

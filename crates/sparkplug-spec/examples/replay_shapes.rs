@@ -3,7 +3,7 @@
 //! with trees; and how often a second guess is right where the first is wrong, on which trees turn.
 //!
 //! ```text
-//! cargo run --release -p sparkplug-spec --example replay_shapes -- --rev d2bea75 --tekken path/to/tekken.json
+//! cargo run --release -p sparkplug-spec --example replay_shapes -- --rev b4a27b1 --tekken path/to/tekken.json
 //! ```
 //!
 //! The scenarios, the tokenizers and the simulated MTP drafter are those of `replay_corpus`. How

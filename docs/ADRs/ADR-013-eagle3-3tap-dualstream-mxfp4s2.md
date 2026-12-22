@@ -6,7 +6,7 @@ integrate them. The CPU halves exist: `crates/sparkplug-eagle3`, `crates/sparkpl
 `crates/sparkplug-dualstream` and `sparkplug_format::image`. Nothing in the engine depends on these
 crates, and nothing in this document was measured on a GPU: another worker owned the GB10 while it was
 written. Since then `main` has built two of the ideas into the M2 step and measured them on the device,
-the load hints (1d0b042) and dual stream (b3b8fd6, aa39acc, 7a06dff): [M2_NOTES.md](../M2_NOTES.md) §9.
+the load hints (051b4fb) and dual stream (dbc4368, 1a637e5, 5150fc1): [M2_NOTES.md](../M2_NOTES.md) §9.
 The 3-tap drafter and MXFP4-S2 have still not run on a GPU. The changes to existing crates are additive:
 two tensor roles (`MtpFc3Tap` 0x0075, `MtpTaps` 0x0076), one tensor format (`MXFP4_S2` = 22), a
 test-only image writer, and `sparkplug convert --base … --eagle3 …`, which grafts the published drafter
@@ -58,7 +58,7 @@ streaming at the practical 225 GB/s and 1.32 ms is launches. 233 GB/s has been m
 233 GB/s roofline (dual stream, L2 hints): 19.31 against 17.38 ms `[ROOFLINE]`.
 
 **Measured today**, before any of this: 76.2 tok/s at K = 2 on the bench prompt (temperature 0, 256
-tokens) `[MEASURED: commits e8a2f2a, 31ab062]`. The kernels do not reach the step model yet. Every
+tokens) `[MEASURED: commits aff17de, 4ee3d53]`. The kernels do not reach the step model yet. Every
 tok/s in this ADR is therefore the step model's: what an idea adds once the kernels do, not a forecast
 for today's binary. The GPU gates of §6 are relative, against the same build without the idea.
 
@@ -523,7 +523,7 @@ Until December 2026 the gates G-TAP, G-MX and G-DS were called G-E, G-S and G-D 
 4. **The 3-tap drafter (GPU, G-TAP2, G-TAP3)**: the artifact from the graft (§8.7), then captures, fusion,
    loader. G-TAP3 decides K = 3.
 5. **Dual stream (GPU, G-DS2)** last. Its gain overlaps with steps 2 and L4. It needs graphs on the c1
-   path, which exist since `c3bc99f`.
+   path, which exist since `9f6d1cd`.
 
 ## 8. CUDA patch blueprint (for the GPU worker, on main)
 

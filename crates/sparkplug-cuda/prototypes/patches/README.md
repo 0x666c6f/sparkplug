@@ -16,7 +16,7 @@ changes what the engine does, tested on the reference backend; `cargo fmt` and `
 
 ## Applying them
 
-They are made against `main` 83323cb and apply there with plain `git apply`, in the order below. The two for K06 and K08 fit anywhere.
+They are made against `main` 6562d82 and apply there with plain `git apply`, in the order below. The two for K06 and K08 fit anywhere.
 
 ```
 P=crates/sparkplug-cuda/prototypes/patches
@@ -25,10 +25,10 @@ git apply $P/p2-1-verify-first.patch $P/p2-2-reuse-selection.patch $P/p2-3-skip-
 git apply $P/p3-one-store-after-p2.patch                                                             # without P2: p3-one-store.patch
 ```
 
-- On another commit use `git apply -3`; 9237063 takes all of them that way. **After a 3-way merge count the entries of `constants` in
+- On another commit use `git apply -3`; 816f28d takes all of them that way. **After a 3-way merge count the entries of `constants` in
   `sparkplug-cuda/build.rs`**: P2 and P3 each add two, and git merges both changes of the array's length to 59 where it has to be 61.
   The build stops on it, so it cannot go unnoticed.
-- `feat/w6-1-integration` (c2b2fde), which waits to go into `main`: with `-3` the kernels, the core and the models merge. Conflicts remain in
+- `feat/w6-1-integration` (9b342fb), which waits to go into `main`: with `-3` the kernels, the core and the models merge. Conflicts remain in
   the models' test files, where both sides add tests (that branch has an X-18 and an X-19 of its own), and in one line of
   `sparkplug-cli/src/bench/mod.rs`. Nothing has been built there.
 - One patch, one measurement: each is a change of its own, and together they hide which one helped.

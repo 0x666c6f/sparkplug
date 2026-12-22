@@ -113,7 +113,7 @@ that is computed on the spot, and `input_scale` is the static scale above those 
 **Why not W4A4.** It is there to reach an instruction: Blackwell's tensor core multiplies FP4 matrices only if both
 sides are FP4. Where a large batch waits for arithmetic, that is a gain. A Spark that decodes one text waits for its
 memory. The routed experts of a token are 1.0 · 10⁹ multiply-adds: 0.12 ms even at the 8.2 · 10¹² a second that FP32
-arithmetic reaches on the GB10 `[MEASURED: CUDA_KERNELS.md on main, 83323cb]`, against 2.5 ms for reading them
+arithmetic reaches on the GB10 `[MEASURED: CUDA_KERNELS.md on main, 6562d82]`, against 2.5 ms for reading them
 `[ESTIMATE: 566 MB at 225 GB/s]`. FP4 activations would shorten the shorter of the two.
 
 **What it means for the answers.** They are not vLLM's, token for token: its W4A4 kernels round what sparkplug's
@@ -201,7 +201,7 @@ These continue the gates of [ADR-014](ADR-014-muse-qwen4.md) §6. **G-QW7** is t
 | G-QW10 | GPU | K18 `experts` streams `nvfp4` at more than 127 GB/s where it streams `fp8` at 225 | the arithmetic of unpacking eats what the bytes save, and `fp8` is as fast without drafts |
 
 The third is not a formality. NemoChonk-Nano's expert kernels stream at 166 GB/s over `W25Q2` records (K06, K = 0) and
-at 192 GB/s over `MXFP4` ones (K08, K = 2) `[MEASURED: M2_NOTES.md §9 on main (94a846d), build 83323cb, Spark A]`. NVFP4
+at 192 GB/s over `MXFP4` ones (K08, K = 2) `[MEASURED: M2_NOTES.md §9 on main (9563432), build 6562d82, Spark A]`. NVFP4
 has more to do for a byte than `MXFP4`: a scale is no power of two, and an MMA takes two of them
 ([ADR-014](ADR-014-muse-qwen4.md) §11.5).
 

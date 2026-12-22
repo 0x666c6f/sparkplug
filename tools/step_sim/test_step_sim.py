@@ -51,14 +51,14 @@ class Measured(unittest.TestCase):
     def test_one_step_is_known_to_be_further_off(self):
         """If this fails, the README's list of what is wrong has to change."""
         known = [(c.what, c.commit, error) for c, _, error in step_sim.checked() if c.within != 0.05]
-        self.assertEqual([k[:2] for k in known], [("c4, one prompt", "419038a")])
+        self.assertEqual([k[:2] for k in known], [("c4, one prompt", "eb5799b")])
         self.assertAlmostEqual(known[0][2], 0.08, delta=0.01)
 
     def test_the_steps_the_task_names_are_among_them(self):
         c1 = {c.shape: c.ms for c in step_sim.CASES if c.shape[0] == 1 and c.source == step_sim.SWEEP}
         self.assertEqual({w - 1: round(ms, 1) for (_, w, _), ms in c1.items()}, {2: 18.1, 3: 20.9, 4: 23.2, 5: 26.7, 7: 29.9})
-        # c4 and c8 of M2_NOTES.md §10, as it stood at 83323cb and as it is now
-        for commit, notes in (("617613d", [(4, 25.48), (4, 29.25), (8, 40.02), (8, 45.55)]), ("83323cb", [(4, 20.64), (4, 26.30), (8, 25.98), (8, 38.29)])):
+        # c4 and c8 of M2_NOTES.md §10, as it stood at 6562d82 and as it is now
+        for commit, notes in (("e9a437f", [(4, 25.48), (4, 29.25), (8, 40.02), (8, 45.55)]), ("6562d82", [(4, 20.64), (4, 26.30), (8, 25.98), (8, 38.29)])):
             self.assertLessEqual(set(notes), {(c.shape[0], c.ms) for c in step_sim.CASES if c.commit == commit}, commit)
 
     def test_the_ledger_has_the_steps(self):
@@ -83,7 +83,7 @@ class Measured(unittest.TestCase):
 
     def test_the_jump_to_six_rows_is_not_in_the_model(self):
         """If this fails, the README's list of what is wrong has to change."""
-        steps = [step_ms(1, k + 1, k, BUILDS["f24d4d4"]) for k in (3, 4, 5)]
+        steps = [step_ms(1, k + 1, k, BUILDS["3a718e6"]) for k in (3, 4, 5)]
         self.assertAlmostEqual(steps[2] - steps[1], steps[1] - steps[0], delta=0.15)
         self.assertGreater(26.66 - 23.21, steps[2] - steps[1] + 1.0)
 
@@ -112,7 +112,7 @@ class Model(unittest.TestCase):
 
     def test_what_a_fork_takes_beyond_its_bytes(self):
         """More with every row, and above 16 rows more for each. One row has a constant, and so has one older build."""
-        for commit, us in (("83323cb", [28, 9, 54, 72, 84, 168]), ("5368f1c", [28, 9, 54, 160, 84, 168]), ("f24d4d4", [28, 9, 54, 72, 76.5, 108])):
+        for commit, us in (("6562d82", [28, 9, 54, 72, 84, 168]), ("bbb05c4", [28, 9, 54, 160, 84, 168]), ("3a718e6", [28, 9, 54, 72, 76.5, 108])):
             self.assertEqual([step_sim.fork_us(rows, BUILDS[commit]) for rows in (1, 2, 12, 16, 17, 24)], us, commit)
 
     def test_outside_a_fork_calls_follow_each_other(self):
@@ -137,8 +137,8 @@ class Model(unittest.TestCase):
         self.assertGreater(in_blocks, sum(p.us for p in t.parts if p.forked and p.block.startswith("b")) + 28 * step_sim.NORM_US)
 
     def test_the_index_scan_of_each_build(self):
-        """The drafter's pass at eight streams took 115 µs before 83323cb and 69 since [MEASURED: nsys]."""
-        for commit, us in (("4b12075", 115), ("83323cb", 69)):
+        """The drafter's pass at eight streams took 115 µs before 6562d82 and 69 since [MEASURED: nsys]."""
+        for commit, us in (("5fcf539", 115), ("6562d82", 69)):
             step = Step(Shape(8, 1, 1), BUILDS[commit])
             call = next(c for c in step.calls if (c.what, c.block) == ("dsa top-k", "mtp rows"))
             self.assertAlmostEqual(cost(call, 16, 8, build=step.build)[1], us, delta=4)
@@ -155,7 +155,7 @@ class Model(unittest.TestCase):
 
 
 class WhatIf(unittest.TestCase):
-    step = Step(Shape(8, 1, 1), BUILDS["f24d4d4"])
+    step = Step(Shape(8, 1, 1), BUILDS["3a718e6"])
 
     def test_experts_read_once(self):
         now, then = Timed(self.step), Timed(self.step, {"experts": "once"})
@@ -245,9 +245,9 @@ class CommandLine(unittest.TestCase):
         self.assertIn("1 x 8 rows, no drafts: ", run("--streams", 1, "--k", 7, "--drafts", 0)[1])
 
     def test_an_older_build(self):
-        now, then = (float(run("--streams", 8, "--k", 1, *args)[1].split(": ")[1].split()[0]) for args in ((), ("--build", "f24d4d4")))
+        now, then = (float(run("--streams", 8, "--k", 1, *args)[1].split(": ")[1].split()[0]) for args in ((), ("--build", "3a718e6")))
         self.assertGreater(then, now + 3)
-        self.assertIn("by the kernels of f24d4d4", run("--streams", "1,8", "--build", "f24d4d4")[1])
+        self.assertIn("by the kernels of 3a718e6", run("--streams", "1,8", "--build", "3a718e6")[1])
 
     def test_what_it_refuses(self):
         for args, said in (

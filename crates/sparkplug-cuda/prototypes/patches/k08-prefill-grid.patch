@@ -8,7 +8,7 @@ limit it was. NB = 1 (up to 8 rows, the drafter's K08) fits 8 and launches what 
 The numbers are arithmetic from [MEASURED-COMPILE] registers and the launch's shared memory. Not run. If a block's time does not
 depend on its neighbours, W2 goes from two rounds to 4/3 of one, a third less; if the SM was saturated, nothing changes
 [ESTIMATE]. No bit of a result depends on the grid. The recipe `w25-int4-mxfp8` does not run this path in prefill.
-Measure the K08 baseline of P1 with this patch applied. Applies to main at 9237063.
+Measure the K08 baseline of P1 with this patch applied. Applies to main at 816f28d.
 
 --- a/crates/sparkplug-cuda/kernels/k06_experts.cu
 +++ b/crates/sparkplug-cuda/kernels/k06_experts.cu

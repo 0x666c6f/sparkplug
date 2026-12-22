@@ -7,14 +7,14 @@ without the GPU** (another worker had it exclusively). Nothing here was executed
 side is tested; the CUDA side is compiled by nvcc for `sm_121a`, passes the SASS lint of `build.rs`, and
 has device tests that were written and type-checked but not run.
 
-**Merged into `main` on 2026-12-21** (merge commit 0231ccd). The device tests ran for the first time then,
+**Merged into `main` on 2026-12-21** (merge commit b89fecb). The device tests ran for the first time then,
 on the GB10. The merge commit records `m2_glue` 3, `m2_l1` 13, `m2_l2` 5 (plus one timing aid) and `m2_l3` 4,
 all passing, and `cargo test --release -p sparkplug-cuda --features cuda` at 122 passed, 2 ignored. This
 file records no timing from that run.
 
 Three `m2_l1` tests failed on the device at first. L1's rescore of one row (§3) copied K03's integer path as
 it was before the M1 performance pass, which put candidate logits 1–2 ulp off the full head's. The merge
-brought the rescore up to date with `k_linear_u4` and added two cases. Later, 2c31827 put K03's decode
+brought the rescore up to date with `k_linear_u4` and added two cases. Later, 408e7b2 put K03's decode
 windows of 2 … 4 rows on the integer path too (`k_linear_u4_rows`), and the rescore followed. The header of
 `kernels/l1_draft_screen.cu` describes the rescore as it is now; §3 describes it as the branch built it.
 
@@ -23,11 +23,11 @@ levers:
 
 - **L1** as it is described here (§3).
 - **L3**, which moved into K09 itself. The entry points and the ring bookkeeping of §5 are gone; what is
-  left of them is the flag `SPK_GDP_FACTOR_COMMIT` (b809f2a).
+  left of them is the flag `SPK_GDP_FACTOR_COMMIT` (411c82a).
 
 L2 is not in the step because the stock artifact carries no sparse copy. L4 is not in it because a replayed
 graph gains nothing from the fused entry points (§6). The engine captures its step graphs itself
-(`Runner::run_step`, since c3bc99f), one a step shape, with one entry a decoding slot and no padding entries
+(`Runner::run_step`, since 9f6d1cd), one a step shape, with one entry a decoding slot and no padding entries
 ([CUDA_KERNELS.md](CUDA_KERNELS.md) §1.4). It does not drive the control memory, graph keys and graph table
 of §2, and their graph sizes 1, 2, 4 and 8 are not the engine's. The rest of this document describes the
 parts as they were built.
@@ -38,7 +38,7 @@ parts as they were built.
 | Control memory, graph keys and policy, graph table | `step_graph/{control,key,table}.rs` | backend-agnostic Rust, runs on any `M2Backend` | covered through the glue test; no end-to-end device run |
 | L1 `spk_m2_draft_head_screen` | `levers/l1_draft_screen.rs` | `kernels/l1_draft_screen.cu` | `tests/m2_l1.rs` (run at the merge: 13 pass) |
 | L2 `spk_m2_mxfp4_w2_sparse` | `levers/l2_sparse_w2.rs` | `kernels/l2_sparse_w2.cu` | `tests/m2_l2.rs` (run at the merge: 5 pass, plus a timing aid) |
-| L3, since b809f2a a flag of K09 (§5) | `sparkplug-core/src/reference/k09.rs` | `kernels/k09_decode.cu` | `tests/gdp_factor.rs` |
+| L3, since 411c82a a flag of K09 (§5) | `sparkplug-core/src/reference/k09.rs` | `kernels/k09_decode.cu` | `tests/gdp_factor.rs` |
 | L4 `spk_m2_router_latent`, `spk_m2_dsa_select`, `spk_m2_experts_latent_up` | `levers/l4_fusion.rs`, `levers/sink.rs` | `kernels/l4_fused.cu` | identical by construction (§6) |
 | `M2Backend` for `CudaBackend` | `step_graph/launch.rs` (trait), `step_graph/reference.rs` (`RefM2`) | `step_graph/ffi.rs` | through the tests above |
 
@@ -195,7 +195,7 @@ inside a capture; the speed of `k_q2_screen` (about 160 µs for 43 MB is the tar
 may balance badly); and the rescore at large candidate counts (the worst case, cap 512 × 4 rows, reads
 about 58 MB).
 
-**In the engine's step** (c1c672a; measured in [M2_NOTES.md](M2_NOTES.md) §9). The step runs L1 for
+**In the engine's step** (02f3a8b; measured in [M2_NOTES.md](M2_NOTES.md) §9). The step runs L1 for
 every draft. It does not use this scaffold's `StepGraphs`: it uses the engine's own step graphs.
 
 - **The Q2 copy.** The draft head is the LM head's rows at the shortlist's ids, so its Q2 copy is the
@@ -245,7 +245,7 @@ route are the first knob.
 
 ## 5. L3: factor commit of the GDP state ring (item 9)
 
-**Replaced (b809f2a).** Factor commit is now a flag of K09, `SPK_GDP_FACTOR_COMMIT`, which every step
+**Replaced (411c82a).** Factor commit is now a flag of K09, `SPK_GDP_FACTOR_COMMIT`, which every step
 program sets; [CUDA_KERNELS.md](CUDA_KERNELS.md) K09 describes it. The entry points, the files
 `levers/l3_factor_commit.rs` and `kernels/l3_gdp_factor.cu` and the test `tests/m2_l3.rs` that this section
 names no longer exist. A later step needs no materialised state: a state on the checkpoint grid is always
@@ -352,8 +352,8 @@ item 5. Item 4 was not built (§6).
    first if one fails. *Done when the branch was merged into `main` (see the note at the top).*
 2. Wire the engine to `StepGraphs` with the drafter program (items 1, 2), so that G-X1 can run: K = 2
    against K = 0 at temperature 0 on the full head. *Still open for `StepGraphs`. On `main`, G-X1 runs
-   without it (2c31827, `bench --suite exactness`), and step shapes are captured as CUDA graphs by
-   `Runner::run_step` (c3bc99f).*
+   without it (408e7b2, `bench --suite exactness`), and step shapes are captured as CUDA graphs by
+   `Runner::run_step` (9f6d1cd).*
 3. Measure graph replay against eager steps (item 6, the step trace) and the lever deltas against
    SPEC.md §4.5.
 4. L4 proper: merge the kernels of each fused run (§6).

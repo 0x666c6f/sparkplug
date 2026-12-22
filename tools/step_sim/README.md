@@ -9,14 +9,14 @@ python3 -IB tools/step_sim/step_sim.py                               # 1 to 8 st
 python3 -IB tools/step_sim/step_sim.py --streams 8 --k 1             # one step: where its time goes
 python3 -IB tools/step_sim/step_sim.py --streams 1 --k 7 --drafts 0  # eight rows that the host drafted
 python3 -IB tools/step_sim/step_sim.py --streams 8 --k 1 --if "head screen=0.5"   # a call in half its time
-python3 -IB tools/step_sim/step_sim.py --streams 8 --k 1 --build f24d4d4 --if experts=once   # each byte read once
+python3 -IB tools/step_sim/step_sim.py --streams 8 --k 1 --build 3a718e6 --if experts=once   # each byte read once
 python3 -IB tools/step_sim/step_sim.py --check                       # against the steps timed so far
 python3 -IB tools/step_sim/step_sim.py --against <export.sqlite>     # against the steps of an nsys export
 python3 -IB tools/step_sim/step_sim.py --json <file>                 # the costs of all steps
 ```
 
-Every time it prints is an `[ESTIMATE]` for a quiet host, by the kernels of 83323cb unless `--build` names
-another commit: 617613d, 419038a, f24d4d4, 5368f1c, 571e5f4, 6d795e7, 9237063 or 4b12075.
+Every time it prints is an `[ESTIMATE]` for a quiet host, by the kernels of 6562d82 unless `--build` names
+another commit: e9a437f, eb5799b, 3a718e6, bbb05c4, 5b6fe71, 7a314ff, 816f28d or 5fcf539.
 
 ## The model
 
@@ -40,41 +40,41 @@ How many different experts a step needs is a fit to counted ones (docs/KERNEL_LA
 
 `--check` compares it with 49 steps timed without nsys, on nine builds. 48 of the errors lie between −4.4 and +4.2 %.
 One step is 8.0 % too long (see [below](#where-it-is-wrong)); any other beyond 5 % fails the check. The table has the
-steps of M2_NOTES.md as it was at 83323cb and as it is now, the same device code as 617613d on a calm host (419038a),
+steps of M2_NOTES.md as it was at 6562d82 and as it is now, the same device code as e9a437f on a calm host (eb5799b),
 and today's kernels:
 
 | Step | Kernels | Streams × rows | Host load | Measured | Model | Error |
 |---|---|---:|---:|---:|---:|---:|
-| c1, K = 2 | f24d4d4 | 1 × 3 | 3–4 | 18.15 ms | 18.56 ms | +2.3 % |
-| c1, K = 3 | f24d4d4 | 1 × 4 | 3–4 | 20.89 ms | 21.29 ms | +1.9 % |
-| c1, K = 4 | f24d4d4 | 1 × 5 | 3–4 | 23.21 ms | 23.35 ms | +0.6 % |
-| c1, K = 5 | f24d4d4 | 1 × 6 | 3–4 | 26.66 ms | 25.50 ms | −4.4 % |
-| c1, K = 7 | f24d4d4 | 1 × 8 | 3–4 | 29.87 ms | 29.61 ms | −0.9 % |
-| c4, eight prompts | 617613d | 4 × 2 | 15–23 | 29.25 ms | 29.58 ms | +1.1 % |
-| c8, eight prompts | 617613d | 8 × 2 | 15–23 | 45.55 ms | 44.23 ms | −2.9 % |
-| c4, one prompt | 617613d | 4 × 2 | 13–21 | 25.48 ms | 26.56 ms | +4.2 % |
-| c8, one prompt | 617613d | 8 × 2 | 13–21 | 40.02 ms | 38.57 ms | −3.6 % |
-| c4, eight prompts | 419038a | 4 × 2 | 2 | 27.18 ms | 27.99 ms | +3.0 % |
-| c8, eight prompts | 419038a | 8 × 2 | 2 | 41.77 ms | 41.85 ms | +0.2 % |
-| c4, one prompt | 419038a | 4 × 2 | 2 | 23.17 ms | 25.03 ms | +8.0 % |
-| c8, one prompt | 419038a | 8 × 2 | 2 | 34.96 ms | 36.35 ms | +4.0 % |
-| c1, K = 0 | 83323cb | 1 × 1 | 3 | 13.81 ms | 14.12 ms | +2.3 % |
-| c1, K = 2 | 83323cb | 1 × 3 | 2 | 17.96 ms | 18.48 ms | +2.9 % |
-| c1, K = 4 | 83323cb | 1 × 5 | 2 | 21.91 ms | 22.27 ms | +1.6 % |
-| c1, K = 7 | 83323cb | 1 × 8 | 1 | 27.11 ms | 27.31 ms | +0.7 % |
-| c4, eight prompts | 83323cb | 4 × 2 | 2 | 26.30 ms | 26.37 ms | +0.3 % |
-| c8, eight prompts | 83323cb | 8 × 2 | 2 | 38.29 ms | 37.29 ms | −2.6 % |
-| c4, one prompt | 83323cb | 4 × 2 | 2 | 20.64 ms | 21.41 ms | +3.7 % |
-| c8, one prompt | 83323cb | 8 × 2 | 2 | 25.98 ms | 26.53 ms | +2.1 % |
-| c8, K = 2 | 83323cb | 8 × 3 | 1–2 | 47.69 ms | 47.48 ms | −0.5 % |
+| c1, K = 2 | 3a718e6 | 1 × 3 | 3–4 | 18.15 ms | 18.56 ms | +2.3 % |
+| c1, K = 3 | 3a718e6 | 1 × 4 | 3–4 | 20.89 ms | 21.29 ms | +1.9 % |
+| c1, K = 4 | 3a718e6 | 1 × 5 | 3–4 | 23.21 ms | 23.35 ms | +0.6 % |
+| c1, K = 5 | 3a718e6 | 1 × 6 | 3–4 | 26.66 ms | 25.50 ms | −4.4 % |
+| c1, K = 7 | 3a718e6 | 1 × 8 | 3–4 | 29.87 ms | 29.61 ms | −0.9 % |
+| c4, eight prompts | e9a437f | 4 × 2 | 15–23 | 29.25 ms | 29.58 ms | +1.1 % |
+| c8, eight prompts | e9a437f | 8 × 2 | 15–23 | 45.55 ms | 44.23 ms | −2.9 % |
+| c4, one prompt | e9a437f | 4 × 2 | 13–21 | 25.48 ms | 26.56 ms | +4.2 % |
+| c8, one prompt | e9a437f | 8 × 2 | 13–21 | 40.02 ms | 38.57 ms | −3.6 % |
+| c4, eight prompts | eb5799b | 4 × 2 | 2 | 27.18 ms | 27.99 ms | +3.0 % |
+| c8, eight prompts | eb5799b | 8 × 2 | 2 | 41.77 ms | 41.85 ms | +0.2 % |
+| c4, one prompt | eb5799b | 4 × 2 | 2 | 23.17 ms | 25.03 ms | +8.0 % |
+| c8, one prompt | eb5799b | 8 × 2 | 2 | 34.96 ms | 36.35 ms | +4.0 % |
+| c1, K = 0 | 6562d82 | 1 × 1 | 3 | 13.81 ms | 14.12 ms | +2.3 % |
+| c1, K = 2 | 6562d82 | 1 × 3 | 2 | 17.96 ms | 18.48 ms | +2.9 % |
+| c1, K = 4 | 6562d82 | 1 × 5 | 2 | 21.91 ms | 22.27 ms | +1.6 % |
+| c1, K = 7 | 6562d82 | 1 × 8 | 1 | 27.11 ms | 27.31 ms | +0.7 % |
+| c4, eight prompts | 6562d82 | 4 × 2 | 2 | 26.30 ms | 26.37 ms | +0.3 % |
+| c8, eight prompts | 6562d82 | 8 × 2 | 2 | 38.29 ms | 37.29 ms | −2.6 % |
+| c4, one prompt | 6562d82 | 4 × 2 | 2 | 20.64 ms | 21.41 ms | +3.7 % |
+| c8, one prompt | 6562d82 | 8 × 2 | 2 | 25.98 ms | 26.53 ms | +2.1 % |
+| c8, K = 2 | 6562d82 | 8 × 3 | 1–2 | 47.69 ms | 47.48 ms | −0.5 % |
 
 Measured is the median time between a stream's chunks, and at K = 0 what 72.4 tok/s come to. The first five are
 M2_NOTES.md §12; all others stand in docs/PERF_LEDGER.md.
 
-- **Thirteen steps were timed after the model was set,** and nothing was fitted to them: all eight of 419038a, and those
-  of 83323cb from M2_NOTES.md §1 and §10. The one at 8.0 % is among them. The others are off by −2.6 to +4.0 %.
-- **A busy host** makes every step longer, and more so the more streams it has. Against 419038a at a load of 2, the same
-  device code at 13 to 23 (617613d) took 6 % longer at c1, 8 to 10 % at c4 and 9 to 14 % at c8. The rows of 617613d
+- **Thirteen steps were timed after the model was set,** and nothing was fitted to them: all eight of eb5799b, and those
+  of 6562d82 from M2_NOTES.md §1 and §10. The one at 8.0 % is among them. The others are off by −2.6 to +4.0 %.
+- **A busy host** makes every step longer, and more so the more streams it has. Against eb5799b at a load of 2, the same
+  device code at 13 to 23 (e9a437f) took 6 % longer at c1, 8 to 10 % at c4 and 9 to 14 % at c8. The rows of e9a437f
   scale the model by their c1 step alone: 19.18 and 19.26 ms instead of 18.15.
 - **One prompt in every stream** is faster, because the streams need the same experts. prod-bench also gives them the
   same seed, so they run one text, and its raw reports show them at two places of it, one step apart. The model
@@ -84,35 +84,35 @@ M2_NOTES.md §12; all others stand in docs/PERF_LEDGER.md.
   part is within 0.3 ms. Two of the ten, `x-f8-a` and `x-f8-b`, were not quiet: their head screen took 0.2 ms longer than
   in the other two of eight streams.
 - **ADR-003's 13 steps** (2 to 8 streams, K = 0 to 2) ran on an older build with slower kernels. They took 0.99 to
-  1.10 times what the model gives for f24d4d4, so it follows them over streams and K.
+  1.10 times what the model gives for 3a718e6, so it follows them over streams and K.
 
 ## Where it is wrong
 
-- **Four streams with one prompt on 419038a: 8.0 % too long,** 25.03 ms instead of 23.17. Two smaller misses add up. On
+- **Four streams with one prompt on eb5799b: 8.0 % too long,** 25.03 ms instead of 23.17. Two smaller misses add up. On
   these kernels four streams come out 0.8 to 0.9 ms too long with different prompts as well, and on today's kernels
   equal texts are 0.8 ms too long. A cheaper second read of an expert does not explain it: four streams would need a
-  price of 31 % and eight one of 56 %. Since 5368f1c a step reads each expert once.
+  price of 31 % and eight one of 56 %. Since bbb05c4 a step reads each expert once.
 - **From five rows to six a c1 step got 3.45 ms longer, and the model says 2.1.** Nobody knows why yet. It is 0.6 % too
-  long at five rows and 4.4 % too short at six. That was f24d4d4; six rows at c1 have not been timed since.
+  long at five rows and 4.4 % too short at six. That was 3a718e6; six rows at c1 have not been timed since.
 - **What a change to a kernel saves is known less well than a step.** The measured ones are medians of nsys recordings
   `[MEASURED: MEASURED.md, R4, R6 and R8]` and of runs through the server in turn (docs/PERF_LEDGER.md):
 
   | Change | Step | Model | nsys | Server |
   |---|---|---:|---:|---:|
-  | experts read once, 5368f1c | 4 × 2 | −1.4 ms | −1.1 ms | −0.9 ms |
+  | experts read once, bbb05c4 | 4 × 2 | −1.4 ms | −1.1 ms | −0.9 ms |
   | | 8 × 2 | −2.1 ms | −3.0 to −3.2 ms | −2.4 ms |
   | | 8 × 3 | −7.2 ms | −4.9 ms | −6.4 ms |
-  | K03's blocks for 16 rows, 571e5f4 | 8 × 2 | −2.5 ms | −3.1 ms | −1.1 ms |
-  | weights asked for earlier, 9237063 | 8 × 2 | 0 | | −0.4 ms |
-  | experts start earlier, 4b12075 | 8 × 2 | 0 | −0.8 ms | −0.6 ms |
+  | K03's blocks for 16 rows, 5b6fe71 | 8 × 2 | −2.5 ms | −3.1 ms | −1.1 ms |
+  | weights asked for earlier, 816f28d | 8 × 2 | 0 | | −0.4 ms |
+  | experts start earlier, 5fcf539 | 8 × 2 | 0 | −0.8 ms | −0.6 ms |
 
 - **Equal bytes do not give equal times.** Trials of the kernel that reads each expert once took 37.5 to 44.8 ms for an
   8 × 2 step, only by how many blocks shared an SM. The model does not know about blocks, nor about how far ahead a
   kernel asks for its weights, nor about which kernel of a block starts first.
 - **Where nobody has counted or timed.** Experts were counted for three rows of one text and for 9 to 16 rows of several.
   The 30 to 39 of five to eight rows of one text and the 89 of 24 rows continue that fit. Between 17 and 23 rows no step
-  has been timed on kernels newer than f24d4d4.
-- **A step of one row** has a constant of its own, from one measurement (G-D0, 14.3 ms on a011a9b). On today's kernels it
+  has been timed on kernels newer than 3a718e6.
+- **A step of one row** has a constant of its own, from one measurement (G-D0, 14.3 ms on 2762403). On today's kernels it
   is 0.3 ms too long. In recordings such steps, the first ones of a request, come out 4 to 7 % too short.
 - **Windows drafted by the host have not run yet.** The nearest that has are last steps of requests: two rows and a
   drafter that only keeps its KV rows, 15.2 to 15.3 ms with nsys where the model has 15.4. Eight rows would take
@@ -129,7 +129,7 @@ choice of K:
 {
   "format": "sparkplug-step-costs/1",
   "unit": "ms",
-  "kernels": "83323cb",
+  "kernels": "6562d82",
   "measured": [{"streams": 1, "window": 3, "drafts": 2, "ms": 17.96, "load": "2", "source": "…"}],
   "steps": [{"streams": 1, "window": 3, "rows": 3, "off": 16.95, "track": 17.11, "draft": [17.78, 18.48, …]}]
 }

@@ -376,7 +376,7 @@ random. It times the mask at every token: the median of 7 batches of 8 calls. "C
 after 64 MB of other data went through the caches, as after a step of the model. The synthetic vocabulary
 is made from a fixed seed by the splitting rules of BPE tokenizers, and has more tokens with quotes than
 the real ones. A tree is the window of 8 with up to eight more drafts for each place. All numbers
-`[MEASURED-CPU]`, at c1b0e79, with a load of 6 to 25 on 20 cores.
+`[MEASURED-CPU]`, at cc95375, with a load of 6 to 25 on 20 cores.
 
 **By vocabulary, in µs:**
 
@@ -392,7 +392,7 @@ the index takes 103 ms and 22 MB for the first vocabulary, 96 ms and 27 MB for t
 
 **When the memory is busy.** With cold caches a mask waits for the memory, which the CPU shares with the
 GPU and with everything else on the machine. The table above is for a quiet memory. When other work kept
-it busy, cold masks took two to four times as long. In µs, at 30fcc41:
+it busy, cold masks took two to four times as long. In µs, at 72d73ce:
 
 | Vocabulary | Memory | 64 MB written in | One mask, cold: p50 / p99 / max | Window of 8 rows, cold: p50 / p99 / max |
 |---|---|---:|---|---|
@@ -448,7 +448,7 @@ last member, so all 150 stay alive until then.
 their own, and 4.2 ms for one of 4,000 (32,000 tokens).
 
 **Arguments between tags** (§3.9) cost what the same arguments cost as JSON. The call of "tool: search" as each
-of the two formats writes it, at ee6f385, at a load of 33 and with a quiet memory (64 MB written in 2.4 ms)
+of the two formats writes it, at adef490, at a load of 33 and with a quiet memory (64 MB written in 2.4 ms)
 `[MEASURED-CPU]`:
 
 | The call in | In a tag: p50 (p99), µs | In a value: p50 (p99), µs | Compile | `advance` and `commit` | Bytes that are certain |
@@ -505,7 +505,7 @@ of 25 for the row of today's sampler `[MEASURED-CPU]`:
 ### 5.3 The masks of a step
 
 `step_latency` lets a thread stand in for the device. It is busy for as long as a step takes there
-`[MEASURED: M2_NOTES.md at 419038a]`, and writes to memory all the while, so the host works with cold caches.
+`[MEASURED: M2_NOTES.md at eb5799b]`, and writes to memory all the while, so the host works with cold caches.
 The host makes the masks for three rows per stream, after the step or during it. Then it copies the rows of
 logits it samples from, a megabyte each, and draws the tokens. The hard schema is a union of 4,000 types.
 Medians in ms, at a load of 32 to 74 `[MEASURED-CPU]`:
@@ -536,7 +536,7 @@ too: nested, recursive, with every assertion of §4.1. Texts are written with ra
 number forms and member orders, and cut into tokens at random places. `GRAMMAR_FUZZ=n` runs n times as many,
 and `GRAMMAR_SEED` picks others.
 
-The last long run was on the final code (ee6f385), with seeds 91 to 93 and 40 times as many cases. Everything
+The last long run was on the final code (adef490), with seeds 91 to 93 and 40 times as many cases. Everything
 passed:
 
 | Property | Checked |
@@ -653,8 +653,8 @@ What a step does with it:
 5. **`commit`** takes what the step emitted.
 
 - **A refused token costs a seventh of a step** at c1 `[ESTIMATE: the full head 2.19 ms, M2_NOTES.md §8 at
-  f24d4d4; three rows to read, 0.08 ms each; masks and draw 0.2 ms; of a step of 18.3 ms, ADR-003 at
-  1f13177]`. In a batch the other requests of the program wait for it too. If a model is refused once in
+  3a718e6; three rows to read, 0.08 ms each; masks and draw 0.2 ms; of a step of 18.3 ms, ADR-003 at
+  1755e1a]`. In a batch the other requests of the program wait for it too. If a model is refused once in
   twenty steps, that is 0.7 %.
 - **Where nothing may follow,** the request ends with an error of its own and the engine goes on. The server
   refuses schemas that have such places (§3.1).
@@ -730,7 +730,7 @@ client, or by a cancellation. Only a text that ended by itself is certain to be 
 For the GPU lane. **None of this is built.** It says what K13 and K14 have to do so that a refused token is
 drawn again inside the step's own program, and what has to hold so that the answer stays the one the host
 gives today. The names are those of `backend.rs`, `sparkplug_cuda.h` and
-[CUDA_KERNELS.md](CUDA_KERNELS.md) K13 and K14, at bf3c36e.
+[CUDA_KERNELS.md](CUDA_KERNELS.md) K13 and K14, at 48e97d0.
 
 **What it gains.** A refused token costs about 2.6 ms today: the full head, two more waits, and the host's work
 on every row (§7.2). With the mask in the program that would be about 0.05 ms (§8.4). Steps without a refusal

@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! cargo run --release -p sparkplug-spec --example replay_corpus
-//! cargo run --release -p sparkplug-spec --example replay_corpus -- --rev d2bea75 --tekken path/to/tekken.json
+//! cargo run --release -p sparkplug-spec --example replay_corpus -- --rev b4a27b1 --tekken path/to/tekken.json
 //! cargo run --release -p sparkplug-spec --example replay_corpus -- --text a_quality_run.json --text math=answers.jsonl
 //! ```
 //!

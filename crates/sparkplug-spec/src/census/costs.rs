@@ -72,13 +72,13 @@ impl BatchCosts {
         BatchCosts { rows_ms: std::array::from_fn(|r| passes(r) * pass_ms + r as f64 * row_ms), ..Self::of(&StepModel::REFERENCE, Head::Screen) }
     }
 
-    /// The batch fit: the device as main has it at 4546809 `[ESTIMATE]`. A line through the steps it
+    /// The batch fit: the device as main has it at d97241c `[ESTIMATE]`. A line through the steps it
     /// timed there, of 2 to 8 streams at K = 0, 1 and 2 (ADR-003), which misses none by more than 4 %.
-    /// The step of a lone slot, 18.45 ms at K = 2 (ITL p50, b809f2a), is faster than such a line has
+    /// The step of a lone slot, 18.45 ms at K = 2 (ITL p50, 411c82a), is faster than such a line has
     /// it, so a program of several streams takes 2.1 ms more than its rows and entries.
     ///
     /// An expert is what K06 takes for it, in 28 blocks. Its two launches take 99.1 and 98.3 µs for 24
-    /// routes over 24 experts, and 52.7 and 59.0 for 24 over 12 `[MEASURED]` (main at 617613d).
+    /// routes over 24 experts, and 52.7 and 59.0 for 24 over 12 `[MEASURED]` (main at e9a437f).
     pub fn device() -> Self {
         let expert_ms = 28.0 * ((0.0991 + 0.0983) - (0.0527 + 0.0590)) / 12.0;
         BatchCosts { batch_ms: 2.1, expert_ms, ..Self::line(11.4, 1.74) }
@@ -92,7 +92,7 @@ impl BatchCosts {
     ///
     /// An expert is what whole steps show at the least. Eight streams with one draft each took 45.55 ms
     /// with a text of their own and 40.02 when they were at two places of one text `[MEASURED]` (main at
-    /// 617613d): 4 different rows for 16.
+    /// e9a437f): 4 different rows for 16.
     pub fn measured() -> Self {
         let (line, model) = (Self::line(12.75, 1.913), &StepModel::REFERENCE);
         let expert_ms = (45.55 - 40.02) / (model.distinct_experts(16.0) - model.distinct_experts(4.0));

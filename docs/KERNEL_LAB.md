@@ -1,6 +1,6 @@
 # sparkplug — the Kernel Lab
 
-Status: as built. Date: 2026-12-22. It describes the kernels and the step of `main` at `83323cb`.
+Status: as built. Date: 2026-12-22. It describes the kernels and the step of `main` at `6562d82`.
 Vocabulary: [GLOSSARY.md](GLOSSARY.md). Kernels: [CUDA_KERNELS.md](CUDA_KERNELS.md). Dual stream, that is a
 step's main lane and side lane: [M2_NOTES.md](M2_NOTES.md) §9. Drafts per stream:
 [ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md).
@@ -34,7 +34,7 @@ windows of eight rows, one read per expert for all rows, and a faster head scree
 - **A step of eight streams needs 75 different experts a layer** for its 135 routes. That was counted. This document
   used to say about 85, read off the time of the forks (§3.4).
 - **At eight streams the experts end last:** for 2.8 of 36.1 ms only they run. It was 5.7 of 37.2 before they started
-  earlier in a block, 4b12075 (§3.5).
+  earlier in a block, 5fcf539 (§3.5).
 - **16 streams in one step:** three launchers the engine uses refuse 16 × 1 rows, two more refuse 16 × 2, and K03
   and K08 change to other kernels without a word (§3.7).
 
@@ -158,21 +158,21 @@ behind the kernels skips a test as well, and the reason names them.
 
 Such changes came while the lab was being built, and since:
 
-- 20abb17 made K05, K11 and K12 serve a batch in one call. `--check` named three new kernels and three that had
+- cc72df5 made K05, K11 and K12 serve a batch in one call. `--check` named three new kernels and three that had
   grown.
-- a738908 lets the blocks of `k_expert_line` take their items from a queue. `test_limits.py` named the call and
+- 2c9914d lets the blocks of `k_expert_line` take their items from a queue. `test_limits.py` named the call and
   its four bytes more a block, `test_k06_order.py` named `atomicAdd`. No grid, register or sum changed.
-- b6f4d18 gives a window that is too wide for K03's window kernel to its batch kernels. `--check` named the new
+- 63a3761 gives a window that is too wide for K03's window kernel to its batch kernels. `--check` named the new
   kernel, `test_limits.py` the call: the drafter's `eagle` at three rows.
-- 110b3c2 and f24d4d4 came before the lab was merged with them. K05's gate for up to eight rows is another kernel
+- 919bb23 and 3a718e6 came before the lab was merged with them. K05's gate for up to eight rows is another kernel
   since, and K09, K12 and K13 take windows of eight rows. `plan.py --check` on an export of that build then
   matched at the first try.
-- 5368f1c, 571e5f4 and 6d795e7: the batch kernel of K06, and other blocks in K03 and K13. `test_limits.py` named
+- bbb05c4, 5b6fe71 and 7a314ff: the batch kernel of K06, and other blocks in K03 and K13. `test_limits.py` named
   each call, and `plan.py --check` each kernel of a new export.
-- 40d532e: `test_limits.py` named the grid and the 480 threads of `k_head_screen`. 9237063 changed when K03 asks
+- 6687771: `test_limits.py` named the grid and the 480 threads of `k_head_screen`. 816f28d changed when K03 asks
   for its weights, which no launch shows.
-- 83323cb: `test_limits.py` named the scan's copy for two rows and its 16 bytes more a block, `--check` its registers.
-  4b12075 gives K03 36 blocks for the stream's first matrix behind a fork, and nothing named that, because no call
+- 6562d82: `test_limits.py` named the scan's copy for two rows and its 16 bytes more a block, `--check` its registers.
+  5fcf539 gives K03 36 blocks for the stream's first matrix behind a fork, and nothing named that, because no call
   of `test_limits.py` was behind one. It has such calls now (`first`). `plan.py --check` tells older exports from
   today's by both, and says so (`K03 48 blocks`, `DSA scan with one, three or four rows a copy`).
 
@@ -195,7 +195,7 @@ Such changes came while the lab was being built, and since:
 3. The factor records are staged there too, as many at a time as fit where `x` was.
 
 This document had proposed to stage the gates' inputs in quarters. The GPU lane built that and dropped it: at eight
-rows it took 36.0 µs a launch, against 29.6 for layout 3 `[MEASURED: f24d4d4]`.
+rows it took 36.0 µs a launch, against 29.6 for layout 3 `[MEASURED: 3a718e6]`.
 
 ### 3.2 K06 and K08: what an expert batch kernel has to keep (R4)
 
@@ -236,9 +236,9 @@ GB10 it holds: `tests/experts.rs` compares the two kernels there for 1 to 24 row
 
 ### 3.3 What R4 and R6 saved
 
-Since 4546809 a batch of four streams or more makes one draft a stream, so eight streams run 16 rows a step, not
+Since d97241c a batch of four streams or more makes one draft a stream, so eight streams run 16 rows a step, not
 24. `plan.py` gives the bytes of the experts, trunk and drafter `[ESTIMATE: §3.4]`; `step_sim` the time between
-f24d4d4 and 5368f1c; the last column is what the step lost in time, in nsys, one run each `[MEASURED: MEASURED.md, R4]`:
+3a718e6 and bbb05c4; the last column is what the step lost in time, in nsys, one run each `[MEASURED: MEASURED.md, R4]`:
 
 | Step | Rows | Needed, MB | Line kernel read, MB | Batch kernel reads, MB | `step_sim` | Measured |
 |---|---:|---:|---:|---:|---:|---:|
@@ -249,7 +249,7 @@ f24d4d4 and 5368f1c; the last column is what the step lost in time, in nsys, one
 
 - **A second read had cost half as much as a first one, or less.** What the kernel saved is 0.37 to 0.50 of its bytes'
   time at 233 GB/s for 8 rows, 0.43 to 0.46 for 16 and 0.36 for 24. The rest had come from the L2 cache. In the server,
-  in turn with f24d4d4, c4 gained 3 %, c8 6 %, and c8 with 24 rows 13 % decode tok/s `[MEASURED: M2_NOTES.md §13]`.
+  in turn with 3a718e6, c4 gained 3 %, c8 6 %, and c8 with 24 rows 13 % decode tok/s `[MEASURED: M2_NOTES.md §13]`.
 - **How its blocks are placed counts as much as its bytes.** 8 × 2 steps of trials that load the same bytes took
   37.5 to 44.8 ms `[MEASURED: the exports x-w1-4 and x-fit]`. Four blocks of W1 and one of W2 an SM landed, where
   five and two would fit.
@@ -272,13 +272,13 @@ Launches are what the source does; bytes and times are `[ESTIMATE]`s:
 | 8 × 2 | 795 | 6,488 | 6,797 | 704 | 33.3 ms | 37.2 ms |
 | 8 × 3 | 827 | 7,495 | 7,946 | 837 | 39.0 ms | 47.7 ms |
 
-Measured without nsys on 83323cb, [PERF_LEDGER.md](PERF_LEDGER.md), where nothing else is said.
+Measured without nsys on 6562d82, [PERF_LEDGER.md](PERF_LEDGER.md), where nothing else is said.
 
 - **The plan matches what ran.** Every kernel of the 1,874 steps in the fifteen exports of `test_plan.py` is where
   `plan.py` has it `[MEASURED]`. Twelve are of earlier builds. `f1a`, `x-f4-b` and `x-f8-b`, which the GPU lane
   recorded on 2026-12-22, are of today's: grids, threads and shared memory of their 349 steps are as planned too, for 1
   to 8 streams.
-- **Bytes predict time.** Over ADR-003's twelve cases (2 to 8 streams, K = 1 and 2, measured before a738908),
+- **Bytes predict time.** Over ADR-003's twelve cases (2 to 8 streams, K = 1 and 2, measured before 2c9914d),
   the bytes loaded, at 225 GB/s, are 87 to 94 % of the measured step. The steps in the table are at 82 to 99 %, and
   the more rows, the less.
 - **How many different experts a layer reads** was counted on real text `[MEASURED: kern2.out for one stream,
@@ -299,15 +299,15 @@ Measured without nsys on 83323cb, [PERF_LEDGER.md](PERF_LEDGER.md), where nothin
   1,000 `[MEASURED: f1a, f1b, x-f4-*, x-end4*, x-f8-*, x-end8*, at 233 GB/s with the experts of plan.py]`. This document
   had taken that time for more experts, 87 a layer at eight streams, before anybody counted them.
 - **What a second read cost** is in §3.3. `step_sim` takes 0.65 of a first one for all, which fits the whole steps
-  best. Outside the experts one call shows the full price by itself: since b6f4d18 a window of three rows reads
+  best. Outside the experts one call shows the full price by itself: since 63a3761 a window of three rows reads
   `eagle` once, not twice. That is 10.9 MB less, 48 µs at 225 GB/s `[ESTIMATE]`, and nsys saw 49 µs less (102 to 52.7,
   its commit message).
-- **Batching K05, K11 and K12** (20abb17) took an 8 × 3 step from 1,303 launches to 827.
+- **Batching K05, K11 and K12** (cc72df5) took an 8 × 3 step from 1,303 launches to 827.
 
 ### 3.5 Where a step's time goes
 
-`anatomy.py`, means over the steady steps `[MEASURED: exports of 2026-12-22]`. `f1a` and `x-end8a` are of 83323cb,
-`c8line` is of f24d4d4, before experts were read once.
+`anatomy.py`, means over the steady steps `[MEASURED: exports of 2026-12-22]`. `f1a` and `x-end8a` are of 6562d82,
+`c8line` is of 3a718e6, before experts were read once.
 
 | | 1 × 3 rows, `f1a` | 8 × 2 rows, `c8line` | 8 × 2 rows, `x-end8a` |
 |---|---:|---:|---:|
@@ -335,7 +335,7 @@ ran alone: it was 24.1 ms and is 11.1. K09 takes longer than before because it n
 
 **Since R4 the experts end last.** At 8 × 2 rows it used to be the mixer. The side lane has the higher priority, its
 grid filled every SM, and the mixer's next kernel found no room: over a step's forks it ended 3.6 ms after the
-experts. The batch kernels leave it room, and then the experts ended 5.6 ms after the mixer (`x-q8-r7`). Since 4b12075
+experts. The batch kernels leave it room, and then the experts ended 5.6 ms after the mixer (`x-q8-r7`). Since 5fcf539
 they start earlier in a block, and it is 2.7 ms. M2_NOTES §9 tried to favour the main lane and lost, but at one stream,
 where the experts are far shorter.
 
@@ -360,9 +360,9 @@ Spills, bytes per thread, stores and loads `[MEASURED: nvcc 13.0.88]`. They say 
 | `k_router_gate_rows`, `k_router_gate<1,12>` | 12 | 16 | steps of more than 8 rows, and of 1 |
 | `k_head_screen<3>`, `<4>`, and `<2>` | 16, 8 | 16, 8 | steps of 2 to 4 rows |
 
-K03's `k_linear_u4_batch<4,24>`, for 7 and 8 rows, spills 8 and 12 bytes. The index scan no longer spills (83323cb),
-and the shapes of K13 and K03 that spilled the most are gone (6d795e7, 571e5f4). The head screen's few bytes are the
-price of 40d532e, which keeps a line of parameters in registers and is faster all the same: three rows 1,194 → 1,098
+K03's `k_linear_u4_batch<4,24>`, for 7 and 8 rows, spills 8 and 12 bytes. The index scan no longer spills (6562d82),
+and the shapes of K13 and K03 that spilled the most are gone (7a314ff, 5b6fe71). The head screen's few bytes are the
+price of 6687771, which keeps a line of parameters in registers and is faster all the same: three rows 1,194 → 1,098
 µs. For more than 16 rows K13 has 240 registers a thread; 255 is the most.
 
 ### 3.7 Steps of 16 streams and of 32 rows

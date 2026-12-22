@@ -455,8 +455,8 @@ reference backend: 51 tensors, and the tokens, the logits and the drafts of 80 g
 the 32 prompts of G-X1 at K = 0 and at K = 2, and 16 with scripted drafts, of which most are right. With the
 sums as built (`Sums::AsBuilt`) one rank gives every digest `[MEASURED-CPU:
 "one_rank_as_built_is_the_engine"]`. `crates/sparkplug-models/tests/tp_golden.rs` writes this file and compares it
-with the live engine, so a change of the engine's arithmetic does not go unnoticed here. It passed at d2bea75, on
-`main` at 314c9ad, and with the engine of Wave 6 `[MEASURED-CPU: 2026-12-22]`.
+with the live engine, so a change of the engine's arithmetic does not go unnoticed here. It passed at b4a27b1, on
+`main` at 1582b84, and with the engine of Wave 6 `[MEASURED-CPU: 2026-12-22]`.
 
 **Two ranks are one rank.** Against one rank that adds in rank-root order they agree in every bit of every
 exchanged sum, every hidden state, their own halves of the logits, all KV rows and their own heads of the
@@ -745,7 +745,7 @@ Both rows are estimates from two numbers of a build that is two milestones old. 
 
 `overlap` gives a kernel its bytes at 225 GB/s and 2.5 µs per launch: the build the design aims at. `measured`
 starts from the engine there is: the time of every launch of a step at c1, `[MEASURED: GPU lane]` on
-2026-12-21 (build a011a9b, `bench --suite kernels`, a sync after every launch; docs/M2_NOTES.md §9 on `main`
+2026-12-21 (build 2762403, `bench --suite kernels`, a sync after every launch; docs/M2_NOTES.md §9 on `main`
 has the totals per family). Four steps lead from there to two Sparks:
 
 1. **A launch is a fixed time and its bytes at the rate of its kernel.** The rate is the slope through
@@ -765,8 +765,8 @@ has the totals per family). Four steps lead from there to two Sparks:
 2. **In a step graph every launch costs 5.5 µs less** than with a sync behind it. This one number is fitted
    to one step.
 3. **Two lanes share the memory.** The engine runs the routed experts beside the mixer and the shared expert
-   (ADR-013 §3). The bandwidth both get together is fitted to one step of a build: 186 GB/s for a011a9b, 214
-   for `main` at b809f2a, whose faster kernels are in that number too. The commits up to 617613d were measured
+   (ADR-013 §3). The bandwidth both get together is fitted to one step of a build: 186 GB/s for 2762403, 214
+   for `main` at 411c82a, whose faster kernels are in that number too. The commits up to e9a437f were measured
    at 18.5 to 18.7 ms on a busier host, so that row still stands for `main`.
 4. **A rank streams the whole lines of its view, and every fixed time stays.** The last part is on the safe
    side: of the GDP scan, the attention and the candidate search a rank also has only half to do.
@@ -778,9 +778,9 @@ Against steps of one Spark (tests "one_number_takes_the_launches_into_the_graph"
 |---|---|---:|---:|---|
 | K = 2 | one | 21.49 | 21.73 | an older K08, 0.24 ms slower; the 5.5 µs are fitted here |
 | K = 0 | one | **15.31** | **15.03–15.08** | not fitted |
-| K = 2 | two, a011a9b | 19.42 | 19.39–19.44 | the bandwidth is fitted here |
-| K = 0 | two, a011a9b | **14.20** | **14.29** | not fitted |
-| K = 2 | two, b809f2a | 18.45 | 18.45 | the bandwidth is fitted here |
+| K = 2 | two, 2762403 | 19.42 | 19.39–19.44 | the bandwidth is fitted here |
+| K = 0 | two, 2762403 | **14.20** | **14.29** | not fitted |
+| K = 2 | two, 411c82a | 18.45 | 18.45 | the bandwidth is fitted here |
 
 The K = 0 steps are close to the roofline's 15.14 ms, and under it on two lanes, because they stream less: the
 engine reads the certified Q2 screen of the head (252 MB), and the full head (466 MB) only where the
@@ -796,15 +796,15 @@ recurrence of §5.1 says for the same acts.
 |---|---|---|---:|---:|---:|---:|---:|---:|
 | K = 2 | one, blocking | 21.49, 100.6 | 14.79 | 146.1 | 1.45 | 1.30 | 69 µs | never |
 | | one, overlapped | 21.49, 100.6 | 14.16 | 152.6 | 1.52 | 0.67 | 113 µs | never |
-| | two, a011a9b | 19.42, 111.3 | 11.66 | **185.3** | 1.66 | 0.95 | 104 µs | 25.7 µs |
-| | two, b809f2a | 18.45, 117.1 | 11.31 | **191.1** | 1.63 | 0.95 | 97 µs | 30.1 µs |
+| | two, 2762403 | 19.42, 111.3 | 11.66 | **185.3** | 1.66 | 0.95 | 104 µs | 25.7 µs |
+| | two, 411c82a | 18.45, 117.1 | 11.31 | **191.1** | 1.63 | 0.95 | 97 µs | 30.1 µs |
 | K = 0 | one, blocking | 15.31, 65.3 | 10.26 | 97.5 | 1.49 | 0.99 | 59 µs | 17.1 µs |
 | | one, overlapped | 15.31, 65.3 | 9.74 | 102.7 | 1.57 | 0.46 | 97 µs | 39.1 µs |
-| | two, a011a9b | 14.20, 70.4 | 8.63 | **115.9** | 1.65 | 0.74 | 86 µs | 43.5 µs |
-| | two, b809f2a | 13.69, 73.1 | 8.37 | **119.5** | 1.64 | 0.74 | 82 µs | 47.0 µs |
+| | two, 2762403 | 14.20, 70.4 | 8.63 | **115.9** | 1.65 | 0.74 | 86 µs | 43.5 µs |
+| | two, 411c82a | 13.69, 73.1 | 8.37 | **119.5** | 1.64 | 0.74 | 82 µs | 47.0 µs |
 
-Rates are decode only, at the 2.16 tokens per step of the measured run. `main` counts 2.12 since 34c2c3f,
-where the first token is a step of its own: the b809f2a row then reads 114.9 → 187.4 tok/s.
+Rates are decode only, at the 2.16 tokens per step of the measured run. `main` counts 2.12 since c4dafdd,
+where the first token is a step of its own: the 411c82a row then reads 114.9 → 187.4 tok/s.
 
 - **G-T3 needs the two lanes.** On one lane K = 2 misses 165 tok/s on any link, because 13.5 ms of kernels
   are left. On two it holds with a margin: at the slowest link that passes G-T1 (a base time of 12 µs) K = 2
@@ -815,7 +815,7 @@ where the first token is a step of its own: the b809f2a row then reads 114.9 →
   "the_estimate_with_other_parts_for_the_lanes").
 
 **Several streams: gate G-T4.** At c8 the gate asks two Sparks for 1.5 × one Spark and for 1.15 × two
-independent engines at c4 each. This is what one Spark serves on `main` at 617613d, with different prompts, two
+independent engines at c4 each. This is what one Spark serves on `main` at e9a437f, with different prompts, two
 drafts a slot at c1 and one from c4 on `[MEASURED: GPU lane; docs/M2_NOTES.md §10 on main]`:
 
 | Streams | Rows per step | ms between events, median | Decode tok/s of all streams |
@@ -843,7 +843,7 @@ as two. With eight copies of one prompt, whose rows share experts, the gate want
 The first ADR-009 expected 1.29 × two engines, because in its roofline the rows share more: a step takes 15.0 ms
 and 1.4 ms a row `[ROOFLINE: 4 to 8 rows]`, where the engine takes 13.0 and 2.0. Every row brings its own
 experts, its recurrent state and its attention: 12.7, 4.5 and 5.5 ms of a c8 step of 42.5 `[MEASURED: GPU lane,
-nsys on 110b3c2]`. Most of that halves on two Sparks, but it halves on two engines as well, and what is left to
+nsys on 919bb23]`. Most of that halves on two Sparks, but it halves on two engines as well, and what is left to
 gain is the part that the rows share. Today a second Spark is worth its link for the speed of one stream.
 
 ## 6. What ADR-009 had to change

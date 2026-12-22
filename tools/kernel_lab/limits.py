@@ -282,7 +282,7 @@ def launch_tiles(m, rows, commit, steps, hint=1):
 
 def linear_batch_takes(m, rows, commit=False, hint=1, wide_window=True):
     """Whether the batch kernels take a step's rows, in one pass over the matrix (`spk_linear_batch_takes`).
-    wide_window: also a window that `k_linear_u4_rows` cannot hold. Before b6f4d18 that took two launches of it."""
+    wide_window: also a window that `k_linear_u4_rows` cannot hold. Before 63a3761 that took two launches of it."""
     if commit or rows < 2 or rows > STEP_ROWS or m.n % 16 or m.k % 32 or m.fmt == "bf16":
         return False
     u4 = u4_applies(m, 1)
@@ -329,8 +329,8 @@ def linear_batch(m, rows, hint=1, warps=16, first=False):
 
 def linear(m, rows, steps=True, commit=False, hint=1, wide_window=True, warps=16, first=False):
     """K03 (`steps`, the rows of a step program, and the full head) or K04 (prefill, and the router's gate there).
-    `warps`: of a batch kernel's block for 9 to 16 rows; 24 before 571e5f4. `first`: the stream's first matrix
-    behind a fork, for which the batch kernels had a block per SM before 4b12075, as for any other."""
+    `warps`: of a batch kernel's block for 9 to 16 rows; 24 before 5b6fe71. `first`: the stream's first matrix
+    behind a fork, for which the batch kernels had a block per SM before 5fcf539, as for any other."""
     if m.fmt != "bf16" and (m.n % 16 or m.k % 32) or m.wht64 and m.n % 64:
         raise DoesNotFit(f"K03: malformed {m.name} [{m.n}, {m.k}]")
     if m.fmt == "bf16":
@@ -346,7 +346,7 @@ def linear(m, rows, steps=True, commit=False, hint=1, wide_window=True, warps=16
 
 
 def router_gate(g, rows, in_flight=True):
-    """The gate for up to eight rows. `in_flight`: False for the builds before 110b3c2, whose kernel had twice the
+    """The gate for up to eight rows. `in_flight`: False for the builds before 919bb23, whose kernel had twice the
     lanes to a block and one load of each in flight."""
     if not in_flight:
         return launch("k_router_gate", ceil_div(g.experts, 8), 256)
@@ -354,7 +354,7 @@ def router_gate(g, rows, in_flight=True):
 
 
 def k05(g, rows, entry_rows=0, gate_once=True, in_flight=True):
-    """`gate_once`: False for the builds up to b809f2a, which read the gate of a batch once per eight rows."""
+    """`gate_once`: False for the builds up to 411c82a, which read the gate of a batch once per eight rows."""
     if rows > 8 and entry_rows and gate_once and 8 * g.d_model * 2 <= BLOCK_SHARED_DEFAULT:
         out = [launch("k_router_gate_rows", (ceil_div(g.experts, 32), ceil_div(rows, 8)), 512, 8 * g.d_model * 2)]
     elif rows <= 8 or entry_rows:
@@ -442,7 +442,7 @@ def expert_batch(g, rows):
 
 def experts(g, fmt, rows, line_rows, queue=True, batch=False, packed=False):
     """queue: k_expert_line's blocks take their items from a queue and hold the next one in a word of shared
-    memory. Before a738908 each block had its items from the start. batch: k06_batch.cu may take the call.
+    memory. Before 2c9914d each block had its items from the start. batch: k06_batch.cu may take the call.
     packed: MXFP4 experts with S2 planes (--packed-scales), whose kernels k08_s2.cu has for one shape."""
     n_mid, k_lat, routes = g.expert_hidden, g.expert_latent, rows * g.top_k
     if packed and (n_mid, k_lat) != S2_SHAPE:
@@ -478,7 +478,7 @@ def experts(g, fmt, rows, line_rows, queue=True, batch=False, packed=False):
 
 
 def k06(g, rows, queue=True, batch=True):
-    """batch: False for the builds before 5368f1c, whose line kernel took any number of rows."""
+    """batch: False for the builds before bbb05c4, whose line kernel took any number of rows."""
     return experts(g, W25, rows, LINE_ROWS["k06"], queue, batch)
 
 
@@ -611,7 +611,7 @@ def k11_append(g, rows, from_ctl=True, max_context=MAX_CONTEXT, entry_rows=0):
 
 def k11_topk(g, rows, start=None, entry_rows=0, pairs=True):
     """`start`: the position of row 0 where the launcher knows it (prefill); None in a step. `pairs`: False for the
-    builds before 83323cb, whose scan had no copy for two rows, nor the head weights beside the queries."""
+    builds before 6562d82, whose scan had no copy for two rows, nor the head weights beside the queries."""
 
     def fits(share):
         return keys + share * q <= BLOCK_SHARED_DEFAULT
@@ -680,7 +680,7 @@ def rescore(m, rows, cap):
     return launch("k_rescore_u4" if u4 else "k_rescore_mma", (min(cap, 128), rows), 32 * max(ks, 4))
 
 
-# k_head_screen_rows<rows, tiles a warp, warps>, by the most rows it takes; and what it was before 6d795e7.
+# k_head_screen_rows<rows, tiles a warp, warps>, by the most rows it takes; and what it was before 7a314ff.
 SCREEN_ROWS = {8: (8, 2, 12), 12: (12, 2, 12), 16: (16, 2, 12), STEP_ROWS: (24, 2, 8)}
 SCREEN_ROWS_THAT_SPILL = {8: (8, 1, 32), 12: (12, 2, 16), 16: (16, 2, 12), STEP_ROWS: (24, 2, 12)}
 

@@ -532,7 +532,7 @@ mod tests {
         };
         // K = 2: tokens ÷ wall time.
         assert_eq!(id(&measured(Some(2)), 0.0, 110.0), (Some(("G-D1", Verdict::Pass)), false));
-        assert_eq!(id(&measured(Some(2)), 0.0, 108.1), (Some(("G-D1", Verdict::Fail)), false), "a011a9b");
+        assert_eq!(id(&measured(Some(2)), 0.0, 108.1), (Some(("G-D1", Verdict::Fail)), false), "2762403");
         assert_eq!(id(&measured(Some(2)), 0.6, 79.74), (Some(("G-D2", Verdict::Pass)), false));
         assert_eq!(id(&measured(Some(2)), 0.6, 79.7), (Some(("G-D2", Verdict::Fail)), false));
         // Sampling at K = 0, or any other K or temperature: a number, no gate.
@@ -654,7 +654,7 @@ mod tests {
         let good = [("K02", 3.0), ("K03", 201.0), ("K06", 200.0), ("K13", 208.7)];
         let whole = judge(&EXACT, 0, &good, Some(&section(70.0)));
         assert_eq!((whole.verdict(), whole.criteria.len()), (Verdict::Pass, 4), "{}", whole.line());
-        // The profile of a011a9b (M2_NOTES.md §5): the rate holds, two bandwidths do not.
+        // The profile of 2762403 (M2_NOTES.md §5): the rate holds, two bandwidths do not.
         let slow = judge(&EXACT, 0, &[("K03", 187.3), ("K06", 161.8), ("K13", 208.7)], Some(&section(70.0)));
         assert_eq!(slow.verdict(), Verdict::Fail);
         assert!(slow.line().ends_with("FAIL (K03 while decoding 187.3 GB/s ≥ 200; K06 while decoding 161.8 GB/s ≥ 200)"), "{}", slow.line());

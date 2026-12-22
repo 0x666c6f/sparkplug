@@ -22,7 +22,7 @@
 
 ## Verified Benchmarks
 
-All figures below are `[MEASURED]` on a single calm **NVIDIA DGX Spark (GB10, `sm_121a`)** running stock `NemoChonk-Nano-95B-A7B` (CUDA 13.0.88, commit `83323cb`, except cold prefill measured on `617613d`):
+All figures below are `[MEASURED]` on a single calm **NVIDIA DGX Spark (GB10, `sm_121a`)** running stock `NemoChonk-Nano-95B-A7B` (CUDA 13.0.88, commit `6562d82`, except cold prefill measured on `e9a437f`):
 
 | Workload | Configuration | Result | Latency / Notes |
 |---|---|---:|---|
@@ -31,9 +31,9 @@ All figures below are `[MEASURED]` on a single calm **NVIDIA DGX Spark (GB10, `s
 | **Decode `c8`** | 8 concurrent streams, `K = 1`, `T = 0` | **362.5 tok/s** | Aggregate; ITL p50 **37.18 ms** (24-row `--mtp-full-batch 8`: **347.8 tok/s**) |
 | **Decode `c16`** | 16 distinct prompts, `K = 1`, `T = 0` | **366.5 tok/s** | Aggregate; ITL p50 **74.37 ms** |
 | **`prod-bench` `c8`** | Shared prompt across 8 streams | **505 tok/s** | Aggregate decode throughput |
-| **Cold prefill** | G-P1 / G-P2 (`617613d`) | **3,625 / 3,585 tok/s** | Meets ≥ 3,500 tok/s gate |
+| **Cold prefill** | G-P1 / G-P2 (`e9a437f`) | **3,625 / 3,585 tok/s** | Meets ≥ 3,500 tok/s gate |
 
-**Verification gates on `83323cb` `[MEASURED]`:**
+**Verification gates on `6562d82` `[MEASURED]`:**
 - Numerical parity: **5,542 / 5,542** comparisons passed (0 failures).
 - Long-context retrieval (Needle 32K, G-A2): **3 / 3** pass (31,729–31,730 prompt tokens per case).
 - Cross-build determinism: **1,768** identical generated texts across `K`, batch sizes, and 7 builds.

@@ -1,5 +1,5 @@
 P3, as p3-one-store.patch, on top of the three P2 patches (one line of the trunk and the length of the constants'
-array in build.rs differ). Base: main 83323cb with p2-1, p2-2 and p2-3.
+array in build.rs differ). Base: main 6562d82 with p2-1, p2-2 and p2-3.
 
 diff --git a/crates/sparkplug-core/src/backend.rs b/crates/sparkplug-core/src/backend.rs
 index e139831..497a4db 100644

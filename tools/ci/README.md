@@ -15,7 +15,7 @@ No stage uses the GPU. `kernels` uses the CUDA toolkit where there is one; no ot
 | `test` | the CPU suite, run by [cpu_suite.py](cpu_suite.py), where a skipped test is a failure |
 | `kernels` | the tests of the [Kernel Lab](../../docs/KERNEL_LAB.md), and the registers and spills of the CUDA kernels against its budget. This one compiles the kernels with nvcc; without nvcc it says what it leaves out |
 | `soak` | [deploy/soak/soak.py](../../deploy/soak/soak.py) for five minutes on the reference backend and a tiny model: gate G-S1 but for its last clause, the speed, which means something on a device only. `test` has the same for half a minute |
-| `sdk` | the Python client and `sdk/openapi.json` against the real `sparkplug serve`, on tiny models. One test skips by name for as long as the server refuses `response_format` |
+| `sdk` | the Python client and `sdk/openapi.json` against the real `sparkplug serve`, on tiny models |
 | `tools` | the tests of [step_sim](../step_sim) and of the [ledger](../prod_bench/ledger.py), whose rows are checked too |
 
 ## Skipping is a failure

@@ -4,7 +4,7 @@
 //! else the drafts are weighed by, and where the priors come from.
 //!
 //! ```text
-//! cargo run --release -p sparkplug-spec --example tune_lookup -- --rev d2bea75 --tekken path/to/tekken.json
+//! cargo run --release -p sparkplug-spec --example tune_lookup -- --rev b4a27b1 --tekken path/to/tekken.json
 //! ```
 //!
 //! The scenarios, the tokenizers and the simulated MTP drafter are those of `replay_corpus`. Tokens

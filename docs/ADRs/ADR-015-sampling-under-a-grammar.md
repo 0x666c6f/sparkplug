@@ -27,7 +27,7 @@ it.
   one: the best *allowed* token may not be among them. A sampler that applies the mask first therefore
   needs the logits of the full head on the host in every step of a constrained request.
 - **That costs every step.** The full head takes 2.19 ms for three rows and the screen 1.25 ms
-  `[MEASURED: M2_NOTES.md §8 at f24d4d4]`. On top come, for every row, a megabyte to read, 0.06 to
+  `[MEASURED: M2_NOTES.md §8 at 3a718e6]`. On top come, for every row, a megabyte to read, 0.06 to
   0.09 ms, and the draw, 0.04 ms inside a string
   `[MEASURED-CPU: V2_GRAMMAR_CONSTRAINED.md §5.2, made-up logits in the host's memory]`.
 - **Speculation must change no token** ([ADR-005](ADR-005-two-milestone-m1-m2-mtp-cuda-graph.md)). A

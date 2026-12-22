@@ -67,7 +67,7 @@ pub struct StepCosts {
 }
 
 impl StepCosts {
-    /// The device as main has it since b809f2a: the line 12.75 ms + 1.913 ms per row (docs/V2_SPEC_TREE.md
+    /// The device as main has it since 411c82a: the line 12.75 ms + 1.913 ms per row (docs/V2_SPEC_TREE.md
     /// §2.6). It was fitted to the steps timed at K = 2 with 1, 4 and 8 streams, and is within 3 % of
     /// those timed along with them for that many at K = 0 and 1. A row in it has the time of its MTP
     /// draft, which a lookup draft does not take. So the 28.05 ms it has for 7 lookup drafts are the
@@ -602,7 +602,7 @@ mod tests {
         for (k, ms) in [14.66, 16.58, 18.49, 20.40, 22.32, 24.23, 26.14, 28.05].into_iter().enumerate() {
             assert!((c.window_ms[k] - ms).abs() < 0.006, "{k} drafts: {}", c.window_ms[k]);
         }
-        // The step of a lone stream with its two MTP drafts was timed at 18.45 ms, b809f2a. The line has
+        // The step of a lone stream with its two MTP drafts was timed at 18.45 ms, 411c82a. The line has
         // the drafts in it; the step model's price for them on top would make it 20.19 ms.
         let (cycle, tok_s) = cycle_of(c);
         let model = StepCosts::of(&StepModel::REFERENCE, Head::Screen);

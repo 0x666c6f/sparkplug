@@ -4,7 +4,7 @@ write to the next block's read, which makes both (SPK_RN_HOLD, SPK_RN_CARRY).
 No bit changes; decode does not change, and its launches keep their machine code. For d above 4,096 (no stock
 model) the block's width becomes a constant: without it the new variant spills there.
 
-Base: main 83323cb without the P2 patches (on top of them take
+Base: main 6562d82 without the P2 patches (on top of them take
 p3-one-store-after-p2.patch). Tests: k02_a_held_write_is_made_by_the_launch_that_carries_it in
 sparkplug-core, a_prefill_stores_the_streams_once_a_block in sparkplug-models; on the device
 a_held_write_of_k02_is_made_by_the_launch_that_carries_it in sparkplug-cuda/tests/linear.rs.

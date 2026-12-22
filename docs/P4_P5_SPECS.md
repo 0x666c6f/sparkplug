@@ -2,7 +2,7 @@
 
 Status: built, compiled for `sm_121a` and tested on the CPU. **Nothing here has run on a GPU.** Date: 2026-12-22. Both
 leads are in the engine behind switches that are off by default, `--expert-ring` (P4) and `--packed-scales` (P5). `main`
-stands below for the engine without them, as it was at 9237063 and 83323cb. P4 and P5 are two leads of a performance
+stands below for the engine without them, as it was at 816f28d and 6562d82. P4 and P5 are two leads of a performance
 backlog that is not in the repository. Vocabulary: [GLOSSARY.md](GLOSSARY.md). Kernels:
 [CUDA_KERNELS.md](CUDA_KERNELS.md).
 
@@ -78,7 +78,7 @@ The patch is complete and tested, behind `SPK_K06_COMPACT`: with 0 the machine c
 | 8,192 | 671,088,640 | 18,874,368 | 568 | 31.8 | 141 |
 
 That is about as much as the expert weights such a pass reads, 25.4 GB. Today G-P1 (5,960 tokens) takes 1,624 ms and
-G-P2 (8,139 tokens) 2,235 ms `[MEASURED: M2_NOTES.md §1 at 94a846d, on 83323cb]`.
+G-P2 (8,139 tokens) 2,235 ms `[MEASURED: M2_NOTES.md §1 at 9563432, on 6562d82]`.
 
 **The ring.** One grid runs both stages. A *chunk* is up to 96 routes of one expert, and `h` has room for 24 chunks:
 24 × 96 × 8,192 = 18,874,368 B, which fits L2 (25,165,824 B). The engine allocates whole rows, 231 of them:
@@ -320,7 +320,7 @@ The kernels are `kernels/k07_ring.cu` and `kernels/k08_s2.cu` of `crates/sparkpl
   takes.
 
 **Beside the patches of [P1_P2_P3_PREP.md](P1_P2_P3_PREP.md)**, in `crates/sparkplug-cuda/prototypes/patches`. All of
-them and both leads went onto 83323cb together, in either order, and gave one tree. It passed clippy, the type check of
+them and both leads went onto 6562d82 together, in either order, and gave one tree. It passed clippy, the type check of
 the `cuda` code and the tests of core and models `[MEASURED-CPU]`, and nvcc built it `[MEASURED-COMPILE]`. Three things
 to know when measuring:
 
@@ -357,8 +357,8 @@ SPARKPLUG_NO_PDL=1 cargo test --release -p sparkplug-cuda --features cuda --test
 | K-3 | `expert_ring`: `y` and `out` bit for bit in every one of the 25 runs, nothing written behind the ring | P4 stops here. One failure in 25 runs is a failure: it means §1.3's order in memory does not hold |
 | K-4 | without a switch: G-X1 with 32 of 32, and the rates of the last commit without the two leads, measured in turn with the commands of §6.2 on `$W` | something is not behind its switch: stop |
 
-**What K-4 should find.** In G-D1's protocol 83323cb made 118.0 tok/s including TTFT
-`[MEASURED: M2_NOTES.md §14 at 94a846d]`. With prod-bench's suite prompts and a server of eight slots, the default, it
+**What K-4 should find.** In G-D1's protocol 6562d82 made 118.0 tok/s including TTFT
+`[MEASURED: M2_NOTES.md §14 at 9563432]`. With prod-bench's suite prompts and a server of eight slots, the default, it
 made 250.1 and 251.8 at c4 and 345.7 and 347.5 at c8 in two series
 `[MEASURED: PERF_LEDGER.md]`. The 258.6 and 362.3 of M2_NOTES.md §14 come from another
 client and another protocol: beside them, prod-bench would seem to have lost 3 to 5%.
@@ -413,8 +413,8 @@ target/release/sparkplug bench $W --suite prefill --warm-passes 4 [--expert-ring
 |---|---|
 | T-2 (a block alone) | through the ring is faster at 5,960 and 8,139 rows. At 512 and 2,048 it may be even |
 | G-X1 | 32 of 32; and `same tokens` above |
-| G-P1, G-P2 | ≤ 1.703 s and ≤ 2.325 s with the switch (today 1.624 and 2.235 s `[MEASURED: M2_NOTES.md §1 at 94a846d]`) |
-| To be the default | G-P2's median falls by more than its runs differ: 14 ms on a calm host (2.226 to 2.240 s), 61 ms on a busier one (617613d) |
+| G-P1, G-P2 | ≤ 1.703 s and ≤ 2.325 s with the switch (today 1.624 and 2.235 s `[MEASURED: M2_NOTES.md §1 at 9563432]`) |
+| To be the default | G-P2's median falls by more than its runs differ: 14 ms on a calm host (2.226 to 2.240 s), 61 ms on a busier one (e9a437f) |
 | Memory | the process takes 622 MiB less on the device |
 
 If T-2 shows no gain, try other shapes before giving up. Up to 24 places they need no change of a file:

@@ -705,7 +705,7 @@ transformers says, of the reference and of the program alike (§3.7).
 
 For whoever writes the kernels of §5.2 for the GB10 (G-QW3). What an operation computes stands beside its struct in
 `backend_v3.rs`, and its reference kernel computes it. This section has the rest: what a launch reads and where that
-lies, what the nearest kernel on `main` (`83323cb`) does otherwise, a layout with its shared memory, and numbers to
+lies, what the nearest kernel on `main` (`6562d82`) does otherwise, a layout with its shared memory, and numbers to
 check a first version by. **Nothing of it has run on a device.** Bytes follow from the released shapes. Times are
 `[ESTIMATE: bytes at 225 GB/s]`, the layouts and the shared memory `[ESTIMATE: drawn up from the shapes, not compiled]`.
 What is said of the device comes from [CUDA_KERNELS.md](../CUDA_KERNELS.md) §1 and [M1_NOTES.md](../M1_NOTES.md) §5.2 as they

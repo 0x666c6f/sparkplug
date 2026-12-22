@@ -134,7 +134,7 @@ Libraries and prototypes that `sparkplug serve` does not offer yet:
 ### Measured
 
 `[MEASURED]` on one calm NVIDIA DGX Spark (GB10, `sm_121a`) with stock `NemoChonk-Nano-95B-A7B`, CUDA 13.0.88, commit
-`83323cb`. Throughput is the total over all streams.
+`6562d82`. Throughput is the total over all streams.
 
 | Workload | Configuration | Throughput | ITL p50 |
 |---|---|---:|---:|

@@ -729,9 +729,9 @@ fn measured_kernels(plan: &Plan) {
     for (profile, lanes, name, measured, note) in [
         (&K2, BLOCKING, "one", "21.73", "other K08, 0.24 ms slower; the graph credit is fitted to it"),
         (&K0, BLOCKING, "one", "15.03–15.08", "not fitted"),
-        (&K2, A011A9B, "two, a011a9b", "19.39–19.44", "the shared bandwidth is fitted to it"),
-        (&K0, A011A9B, "two, a011a9b", "14.29", "not fitted"),
-        (&K2, B809F2A, "two, b809f2a", "18.45", "the shared bandwidth is fitted to it"),
+        (&K2, A011A9B, "two, 2762403", "19.39–19.44", "the shared bandwidth is fitted to it"),
+        (&K0, A011A9B, "two, 2762403", "14.29", "not fitted"),
+        (&K2, B809F2A, "two, 411c82a", "18.45", "the shared bandwidth is fitted to it"),
     ] {
         println!("| {} | {name} | {:.2} | {measured} | {note} |", profile.shape.name, one_spark(profile, lanes).ms);
     }
@@ -743,7 +743,7 @@ fn measured_kernels(plan: &Plan) {
     let gate = |profile: &Profile| if profile.shape.drafts > 0 { 165.0 } else { 90.0 };
     for profile in [&K2, &K0] {
         for (name, lanes) in
-            [("one, blocking", BLOCKING), ("one, overlapped", Lanes::One(Schedule::Overlapped)), ("two, a011a9b", A011A9B), ("two, b809f2a", B809F2A)]
+            [("one, blocking", BLOCKING), ("one, overlapped", Lanes::One(Schedule::Overlapped)), ("two, 2762403", A011A9B), ("two, 411c82a", B809F2A)]
         {
             let (one, two) = (one_spark(profile, lanes), two_sparks(profile, lanes, plan, wire_of(&LINK)));
             let base = |target_ms: f64| measured::base_us_at(profile, lanes, plan, LINK.rail_gbit_s * 1e9, target_ms);
@@ -763,7 +763,7 @@ fn measured_kernels(plan: &Plan) {
         }
     }
 
-    println!("\n### 7.3 Sensitivity to the link, c1, K = 2, two lanes as on b809f2a\n");
+    println!("\n### 7.3 Sensitivity to the link, c1, K = 2, two lanes as on 411c82a\n");
     println!("| Link | Base µs | Rail Gb/s | TP = 2 ms | tok/s |");
     println!("|---|---:|---:|---:|---:|");
     // G-T1 allows a median of 15 µs for 36,864 B, of which the payload takes 3.0.
@@ -778,7 +778,7 @@ fn measured_kernels(plan: &Plan) {
     let needed = 1.15 * 2.0 * c4;
     let shape = StepShape { slots, drafts, ..K2.shape };
     let gain = |s| plan.ledger(&shape).tp1_ms(PRACTICAL_GB_S) / steady(plan, &shape, s, Accounting::Lines, &Machine::GB10, wire_of(&LINK), 16).step_ms();
-    println!("- one Spark, 617613d, different prompts, one draft a slot [MEASURED]: {c4} tok/s at c4, {c8} at c8 ({ms} ms per step)");
+    println!("- one Spark, e9a437f, different prompts, one draft a slot [MEASURED]: {c4} tok/s at c4, {c8} at c8 ({ms} ms per step)");
     println!("- the gate at c8: 1.5 × TP = 1 is {:.0} tok/s, a step of {:.1} ms", 1.5 * c8, ms / 1.5);
     println!("- 1.15 × two engines at c4 is {needed:.0} tok/s, a step of {:.1} ms: {:.2} × TP = 1", ms * c8 / needed, needed / c8);
     println!("- the roofline of this step gains × {:.2} blocking, × {:.2} overlapped [ESTIMATE]", gain(Schedule::Blocking), gain(Schedule::Overlapped));

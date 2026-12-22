@@ -1,7 +1,7 @@
 P2, patch 1 of 3. In a program of one window K14 verifies first; the drafter's attention then runs for the
 commit row only, beside draft 0's routed experts, where it ran for every row before K14.
 
-No bit changes, not even in a draft. Base: main 83323cb. Tests: x18 and x19 in tests/speculation.rs.
+No bit changes, not even in a draft. Base: main 6562d82. Tests: x18 and x19 in tests/speculation.rs.
 
 diff --git a/crates/sparkplug-core/src/backend.rs b/crates/sparkplug-core/src/backend.rs
 index f671ade..685cb45 100644

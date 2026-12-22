@@ -199,7 +199,7 @@ fn section_2_4_windows_that_keep_the_mtp_drafter() {
 #[test]
 fn section_2_6_the_step_as_measured() {
     // Streams, K, and ms of the step on main: ITL p50, ADR-003 there but for the steps of a lone stream
-    // (617613d, b809f2a, and f24d4d4 from K = 3 on), 2 streams at K = 0 (one pass), and the middle of 28.0 to 28.5 for
+    // (e9a437f, 411c82a, and 3a718e6 from K = 3 on), 2 streams at K = 0 (one pass), and the middle of 28.0 to 28.5 for
     // 8. Then its rows, the step model, the line and the batch fit, the last two with how far they are off in percent.
     let want = [
         (1, 0, 14.91, ["1", "14.19", "14.66", "-1.7", "13.28", "-10.9"]),
@@ -249,7 +249,7 @@ fn section_2_6_the_step_as_measured() {
     // but for the two smallest steps without drafts and a lone stream's 8 rows; the step model for a stream alone, and
     // for several.
     assert_eq!(worst.map(|w| fig(w, 1)), ["2.9", "9.1", "3.4", "4.8", "35.3"]);
-    // Main's sweep at 617613d, a prompt of its own for every stream: how far off the batch fit and the line are.
+    // Main's sweep at e9a437f, a prompt of its own for every stream: how far off the batch fit and the line are.
     let sweep = [(1, 2, 19.18), (4, 1, 29.25), (8, 1, 45.55)].map(|(streams, k, ms)| {
         let rows = streams * (1 + k);
         [fit.program_ms(rows, streams, Some(k)), line.window_ms[0] + (rows - 1) as f64 * row_ms].map(|x| format!("{:+.1}", 100.0 * (x / ms - 1.0)))
@@ -266,21 +266,21 @@ fn section_2_6_the_step_as_measured() {
     let row = fit.rows_ms[2] - fit.rows_ms[1];
     assert_eq!([climb, row, climb - row, row_ms].map(|ms| fig(ms, 2)), ["1.96", "1.74", "0.22", "1.91"]);
     assert_eq!([fit.entry_ms, fit.draft_ms[1], fit.draft_ms[8]].map(|ms| fig(ms, 2)), ["0.14", "0.85", "1.62"]);
-    // Main's run of longer windows (f24d4d4): a row and its MTP draft, from 3 rows to 8. If a draft costs what the
+    // Main's run of longer windows (3a718e6): a row and its MTP draft, from 3 rows to 8. If a draft costs what the
     // step model has for it: a row by itself, and the step of 8 rows without its drafts, then with the KV rows of the
     // MTP block.
     let (short, long) = (18.15, 29.87);
     let climb = (long - short) / 5.0;
     assert_eq!([climb, climb - line.behind_ms].map(|ms| fig(ms, 2)), ["2.34", "1.49"]);
     assert_eq!([long - 7.0 * line.behind_ms, long - 6.0 * line.behind_ms].map(|ms| fig(ms, 1)), ["23.9", "24.8"]);
-    // The same from a lone stream over eight prompts, without drafts and with two (617613d).
+    // The same from a lone stream over eight prompts, without drafts and with two (e9a437f).
     let (none, two) = (14.91, 19.06);
     let row = (two - none) / 2.0 - line.behind_ms;
     assert_eq!([(two - none) / 2.0, row].map(|ms| fig(ms, 2)), ["2.07", "1.22"]);
     assert_eq!([none + 7.0 * row, none + 7.0 * row + line.behind_ms].map(|ms| fig(ms, 1)), ["23.5", "24.3"]);
     assert_eq!([line.window_ms[0] / none, line.window_ms[2] / two].map(|x| format!("{:+.1}", 100.0 * (x - 1.0))), ["-1.7", "-3.0"]);
     // Where the step model falls short: of the 16 rows of eight streams, the experts and all the rest. Main's
-    // profile charges the expert kernels 12.67 ms of 42.5 (110b3c2).
+    // profile charges the expert kernels 12.67 ms of 42.5 (919bb23).
     let (rows, experts) = (BatchCosts::of(&M, Head::Screen).program_ms(16, 8, Some(1)), M.distinct_experts(16.0) * BatchCosts::of(&M, Head::Screen).expert_ms);
     assert_eq!([experts, rows - experts, 42.5 - 12.67].map(|ms| fig(ms, 1)), ["15.6", "17.3", "29.8"]);
     // The MTP drafter charged twice.
@@ -289,7 +289,7 @@ fn section_2_6_the_step_as_measured() {
     // The acceptance that makes 200 tok/s with 6 and with 7 drafts.
     assert_eq!([6, 7].map(|k| acceptance_for(k, 0.2 * line.window_ms[k])), ["0.90", "0.90"]);
     // What a row costs next to the tokens of the step as measured: the acceptance a draft needs for its
-    // row, at the tokens per second of one, four and eight streams with two MTP drafts (1, 4: b809f2a and
+    // row, at the tokens per second of one, four and eight streams with two MTP drafts (1, 4: 411c82a and
     // ADR-003, 8: ADR-003).
     assert_eq!([114.8, 229.3, 283.5].map(|tok_s| fig(row_ms * tok_s / 1e3, 2)), ["0.22", "0.44", "0.54"]);
 }
@@ -519,7 +519,7 @@ fn section_7_8_what_a_tree_has_to_show() {
     assert_eq!([1.0, 0.8, 0.5].map(|shared| of_all(shared, 1, &longer)), ["0.13", "0.16", "0.20"]);
     // What the third row of a window is expected to add of experts, and a jump.
     assert_eq!([fig(M.distinct_experts(3.0) - M.distinct_experts(2.0), 2), fig(fits[0].alone().jump_ms, 2)], ["6.72", "0.11"]);
-    // An expert: by K06, by whole steps, by the step model. The second is what main's steps at 617613d are
+    // An expert: by K06, by whole steps, by the step model. The second is what main's steps at e9a437f are
     // shorter where four and eight streams with a draft each are at two places of one text, not in a text
     // each: the experts a block reads fewer, the ms, and those of an expert.
     assert_eq!([fits[0].expert_ms, fits[1].expert_ms, BatchCosts::of(&M, Head::Screen).expert_ms].map(|ms| fig(ms, 2)), ["0.20", "0.13", "0.22"]);
@@ -541,7 +541,7 @@ fn section_7_8_what_a_tree_has_to_show() {
     assert_eq!(both(&third), "-3.4 / -0.2");
     let third = |c: &BatchCosts| format!("{:+.1}", 100.0 * (chain(&[0.676, 0.596, 0.583], 3, 1, c).rate() / chain(&right, 2, 1, c).rate() - 1.0));
     assert_eq!(both(&third), "-2.4 / +0.9");
-    // What main timed: tok/s of a lone stream with 3, 4, 5 and 7 drafts against two (f24d4d4).
+    // What main timed: tok/s of a lone stream with 3, 4, 5 and 7 drafts against two (3a718e6).
     assert_eq!([114.8, 111.8, 98.7, 89.5].map(|tok_s| format!("{:+.1}", 100.0 * (tok_s / 116.6 - 1.0))), ["-1.5", "-4.1", "-15.4", "-23.2"]);
 }
 

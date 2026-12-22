@@ -38,7 +38,7 @@ written rule for when one Spark is declared at its limit.
 
 ## Context
 
-**Where the engine is** (`main` at `b52d3fd`, 2026-12-21). Exact decode (K = 0, eager, full head) runs
+**Where the engine is** (`main` at `ebdbb79`, 2026-12-21). Exact decode (K = 0, eager, full head) runs
 at **60.9 tok/s**: a 16.4 ms step that streams 3,135.3 MB, an effective bandwidth of 190.9 GB/s
 `[MEASURED: M1_NOTES.md §1, §3, Spark A]`. Gate G-D0 passes on tok/s; its bandwidth clause — K03, K06
 and K13 at ≥ 200 GB/s — is not met: in the kernel profile K03 streams at 188.9 GB/s, K06 at 149.0 and

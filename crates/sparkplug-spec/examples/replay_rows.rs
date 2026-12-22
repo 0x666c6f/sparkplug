@@ -3,7 +3,7 @@
 //! row where its draft is right more often than the row costs (docs/ADRs/ADR-003).
 //!
 //! ```text
-//! cargo run --release -p sparkplug-spec --features engine --example replay_rows -- --rev d2bea75 --tekken path/to/tekken.json
+//! cargo run --release -p sparkplug-spec --features engine --example replay_rows -- --rev b4a27b1 --tekken path/to/tekken.json
 //! cargo run --release -p sparkplug-spec --features engine --example replay_rows -- --text a_quality_run.json --tekken path/to/tekken.json
 //! ```
 //!

@@ -420,13 +420,13 @@ Done since, and once on this list:
 
 - **JSON output and `strict` tools** (W7): §3.6.
 - **Warm TTFT on the device** (ROADMAP item 4 quotes Spark A Track 1: repeat TTFT 369 → 234 ms): 40.1 ms p50
-  at c1 through HTTP, on a011a9b ([M2_NOTES.md](M2_NOTES.md) §10).
-- **`--shutdown-grace`** is applied (0ea8a8d). After the first signal the active requests get that long to
+  at c1 through HTTP, on 2762403 ([M2_NOTES.md](M2_NOTES.md) §10).
+- **`--shutdown-grace`** is applied (ab4ebb9). After the first signal the active requests get that long to
   finish and are then cancelled; connections still open 2 s later are dropped. A second signal exits at
   once (`sparkplug-cli/src/serve.rs`, `tests/lifecycle.rs`).
 - **Five series** that were missing: `cold_start_seconds` and `weights_bytes`, which `sparkplug serve` sets
-  (0ea8a8d), and `head_steps_total`, `head_screen_fallback_total` and `head_audit_disagreements_total`,
-  which the engine counts (2e6e61a).
+  (ab4ebb9), and `head_steps_total`, `head_screen_fallback_total` and `head_audit_disagreements_total`,
+  which the engine counts (05a4e22).
 - **Two more:** `router_routes_total` and `router_rows_total`, which the engine adds up in every step.
 - **What came of a `prediction`**: `usage` has `accepted_prediction_tokens` and `rejected_prediction_tokens`.
   The engine's host drafter counts them, so both are 0 without `--drafter hybrid`.

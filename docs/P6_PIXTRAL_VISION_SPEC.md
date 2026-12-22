@@ -1,6 +1,6 @@
 # P6 — Pixtral Vision: CPU-first design spec
 
-Status: **spec only** (no code, no build, no weights). Branch \`feat/w7-p6-pixtral\` off \`main@94a846d\`.
+Status: **spec only** (no code, no build, no weights). Branch \`feat/w7-p6-pixtral\` off \`main@9563432\`.
 Priority: **below the c1 text north star**. Nothing here may touch the text decode path.
 Model rule: 100 % stock checkpoints (no fine-tune, no re-quant, no download by this lane).
 
@@ -81,7 +81,7 @@ Parity gates for merge: (1)–(7) green on CPU; existing text gates unchanged (p
 - **Phase B — CUDA**: patch-embed as GEMM (im2col), RoPE-2D fused into QK, flash-style attention with block-diagonal mask, BF16 GEMMs (stock dtype), adapter GEMMs; separate CUDA graph run once per image at prefill. Target to beat: spark.cu v7 714 ms Pixtral prefill \`[REPORTED]\`.
 - **Phase C — E2E**: embedding-injection in prefill kernel, encoded-image cache keyed by blake3 of bytes (reuse \`sparkplug-ssd-cache\` hashing?), scheduler admission by image-token count, bench on Spark A only.
 
-**c1 text-path impact: must be zero.** Concretely: no change to the decode step graph, no new branch in the per-token embedding kernel when \`images\` is empty (injection is a separate scatter after lookup, only launched if non-empty), feature off by default; gate = c1/c4/c8/c16 within noise of \`83323cb\` numbers (c1 K=2 117.7 tok/s \`[MEASURED]\`) and binary-identical outputs on text gates.
+**c1 text-path impact: must be zero.** Concretely: no change to the decode step graph, no new branch in the per-token embedding kernel when \`images\` is empty (injection is a separate scatter after lookup, only launched if non-empty), feature off by default; gate = c1/c4/c8/c16 within noise of \`6562d82\` numbers (c1 K=2 117.7 tok/s \`[MEASURED]\`) and binary-identical outputs on text gates.
 
 ## 6. Open risks / unknowns
 

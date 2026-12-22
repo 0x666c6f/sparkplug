@@ -11,7 +11,7 @@
 //! - Temperature 0: one safe candidate proves the argmax ([`Proof::Top1`]).
 //! - Temperature above 0: the sampler's decisions depend on the rows left out only through the
 //!   weight `top_p` is measured against, the weight `min_p` and `top_k` keep (K14 as main has it
-//!   since 9a036e7). Where neither cuts it is the normalizer `z`, the sum of the weights of the
+//!   since 5b86c77). Where neither cuts it is the normalizer `z`, the sum of the weights of the
 //!   vocabulary, and the intervals bound it; where their cut lies among the safe candidates the
 //!   rows left out do not enter at all. The kept count and the drawn index are monotone in that
 //!   weight, so evaluating both ends of its bound brackets them.

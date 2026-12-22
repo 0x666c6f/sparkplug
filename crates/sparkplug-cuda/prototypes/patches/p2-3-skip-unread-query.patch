@@ -1,7 +1,7 @@
 P2, patch 3 of 3, on top of patch 2. While a context is shorter than the top-k (2,048) the selection is every
 position, and nobody reads the indexer's query: K03 returns before it asks for a line of wq_b.
 
-No bit changes. Base: main 83323cb. Test: x21 in tests/speculation.rs; the reference backend fills the
+No bit changes. Base: main 6562d82. Test: x21 in tests/speculation.rs; the reference backend fills the
 query it skips with NaN.
 
 diff --git a/crates/sparkplug-core/src/backend.rs b/crates/sparkplug-core/src/backend.rs

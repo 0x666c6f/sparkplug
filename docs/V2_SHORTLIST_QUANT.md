@@ -44,7 +44,7 @@ Three notes on names, because the task statement behind this work and the reposi
    `sparkplug_core::sampler` on the exact logits: a certified step because the certificate is a proof, any
    other step because the full head runs. 34,560 decisions on a head of [131,072, 3,072] and 17,280 on
    [262,144, 3,072], 9,691 of them certified, **0 different from the reference sampler**
-   `[MEASURED: synthetic]`. That run predates the integration with main, whose 9a036e7 changed what
+   `[MEASURED: synthetic]`. That run predates the integration with main, whose 5b86c77 changed what
    `top_p` is measured against (§2.5); it was not repeated. The certificate follows the new rule, and its
    33 unit and 3 integration tests pass against today's sampler.
 2. **One number decides whether a screen certifies**: its relative row error `‖w − q‖ / ‖w‖` against the
@@ -208,7 +208,7 @@ At a temperature above 0 the reference sampler turns logits into weights `exp((z
 `numerics::exp64`, the bits K14 has on the device), keeps by `min_p`, sorts what it kept, cuts by `top_k`
 and `top_p`, and draws by inverse CDF from a seeded uniform. The rows left out enter its decisions in one
 way only: through `W₁`, the weight `min_p` and `top_k` keep, which `top_p` is measured against (as main
-has it since 9a036e7; before, `top_p` was measured against the whole vocabulary). Where neither cuts,
+has it since 5b86c77; before, `top_p` was measured against the whole vocabulary). Where neither cuts,
 `W₁` is the normalizer `Z`, the sum of the weights of the whole vocabulary, and the intervals of the rows
 left out bound it: `Z ∈ [rescored + Σ exp(lower), rescored + Σ exp(upper)]`. Where their cut lies among
 the safe candidates, `W₁` is the weight of the safe candidates up to it, and the rows left out do not

@@ -272,7 +272,7 @@ mod tests {
     use super::super::costs::CostLine;
     use super::*;
 
-    /// What the steps of 6d795e7 take by the line of ADR-003, whose figures the tests below go by.
+    /// What the steps of 7a314ff take by the line of ADR-003, whose figures the tests below go by.
     fn line() -> StepCosts {
         CostLine::default().costs().unwrap()
     }

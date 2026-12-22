@@ -145,7 +145,7 @@ here.
 
 ### 2.4 Corpus and scenarios
 
-**This repository**, revision `d2bea75009d2`, read with `git ls-tree`, `git show` and `git log`: 303 `.rs` files under
+**This repository**, revision `b4a27b13ec49`, read with `git ls-tree`, `git show` and `git log`: 303 `.rs` files under
 `crates/` (4,909,686 B), 35 `.md` files under `docs/` (1,098,949 B), and 362 modifications of such files by its 96
 non-merge commits. The edit, chat and JSON scenarios wrap their prompts in `[INST] … [/INST]`. Those with 64
 sequences are drawn with fixed `SplitMix64` seeds; the others take everything the corpus has.
@@ -373,7 +373,7 @@ What it replaced, and what drafting without a price would do, beside the simple 
 
 By the most lookup drafts a window may hold, with the gain over the MTP drafter alone. K ≤ 2 is the default architecture,
 with version 1's windows and its four ring entries. K ≤ 3 is `WindowLimits::for_k(3)`: one more GDP state per slot,
-28.4 MB. K ≤ 7 is `for_k(7)`: five more, 142 MB. Neither needs a new kernel: since f24d4d4 the device's compute all 8
+28.4 MB. K ≤ 7 is `for_k(7)`: five more, 142 MB. Neither needs a new kernel: since 3a718e6 the device's compute all 8
 rows of a window exactly ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.1).
 
 | Kind of text | MTP alone, tok/s | K ≤ 2: tok/s | K ≤ 3: tok/s | K ≤ 7: tok/s |
@@ -441,7 +441,7 @@ and the rates that explain all of them best are, first draft and second behind a
 - **Copies from the prompt are not among them**, since nobody kept the prompts. They count as "elsewhere".
 - **One request shows it directly**: its answer is one sentence over and over. In five runs of the baseline 75 of its 84
   first drafts were right, and all 75 second ones `[MEASURED]`.
-- **sparkplug's own MTP drafter is about as good.** In main's sweep at 617613d ([M2_NOTES.md](M2_NOTES.md) §10, T = 0) 65.8
+- **sparkplug's own MTP drafter is about as good.** In main's sweep at e9a437f ([M2_NOTES.md](M2_NOTES.md) §10, T = 0) 65.8
   to 68.1 % of the first drafts were right at four and eight streams. With two drafts at one stream, its two prompts made
   2.05 and 2.13 tokens per step `[MEASURED]`, where 0.676 and 0.596 make 2.08.
 
@@ -729,7 +729,7 @@ of one kind of text.
 
 | In the tables | What runs |
 |---|---|
-| MTP drafts, fixed K | The MTP drafter alone, with two drafts in programs of up to three streams and one in larger ones. That was the engine's rule at 4546809, and gates still go by it (`KPolicy::Fixed`). |
+| MTP drafts, fixed K | The MTP drafter alone, with two drafts in programs of up to three streams and one in larger ones. That was the engine's rule at d97241c, and gates still go by it (`KPolicy::Fixed`). |
 | MTP drafts | The MTP drafter alone, up to two drafts, under the engine's plan: `--drafter mtp`, the default. **Every gain is over this one**, unless it says otherwise. |
 | Hybrid, fixed K | Every draft that the hybrid drafter has, up to seven, in programs of up to three streams, and one in larger ones. |
 | Hybrid | The hybrid drafter under the engine's plan: `--drafter hybrid`. It opens windows of up to 7 drafts; fewer are `--host-drafts`. |
@@ -837,7 +837,7 @@ them. Longer windows take a longer state ring ([V2_SPEC_TREE.md](V2_SPEC_TREE.md
 rows than for those of 3, and five more for those of 8. At one stream windows of 4 rows have half of what there is to gain.
 
 **The bounds of a program.** What follows was replayed before the search moved into the engine, on the two fits to the steps of
-4546809 ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §2.6). The code for it is gone since; it is in the history up to 7798403 `[ESTIMATE]`:
+d97241c ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §2.6). The code for it is gone since; it is in the history up to 62ffaa6 `[ESTIMATE]`:
 
 - **Windows as deep as each stream asks for**, without the padding to the deepest of the program, would add 10 % to 12 % at four
   streams and 7 % to 9 % at eight. The kernels would have to look up the entry of a row in a table.
@@ -981,7 +981,7 @@ drafter without a prediction `[ESTIMATE]`:
 |---|---|---|---|
 | E-M2, lookup drafts on grounded work | ≥ +10 % at ≤ 50 µs of CPU per step; < +3 % | §4.6: +4.2 % and +1.8 % with windows of 3 rows, +17.0 % and +10.3 % with 4, +42.8 % and +21.4 % with 8; 0.9 µs per step | **GO for one stream with windows of 4 rows or more**, as `--drafter hybrid` has them; not with 3 |
 | E-S2, lookup drafts on the device | ≥ +10 % on grounded work and ≥ −1 % on the bench prompt | §4.6: −0.4 %, +0.8 % and +1.3 % on text behind that prompt with windows of 3, 4 and 8 rows, over six sets of draws | to be run, with windows of 4 rows or more |
-| E-S1, more MTP drafts | K = 3 where it is faster; otherwise K = 2 stays | main has run it with a stream alone: 114.8 tok/s with three drafts and 111.8 with four, against 116.6 with two `[MEASURED]` (f24d4d4) | **K = 2 stays** |
+| E-S1, more MTP drafts | K = 3 where it is faster; otherwise K = 2 stays | main has run it with a stream alone: 114.8 tok/s with three drafts and 111.8 with four, against 116.6 with two `[MEASURED]` (3a718e6) | **K = 2 stays** |
 | E-M3 (a), the experts that M rows read | at most 10 % more than the model has at M = 5 and 8; more than 25 % withdraws K > 2 | 3 rows read 11.6 % fewer at T = 0 and 15.5 % fewer at T = 0.6 `[MEASURED]` | no objection as far as 3 rows go; 5 and 8 are open |
 | E-M3 (b), the experts that siblings share | ≥ 50 %; less closes trees | nothing | open |
 | E-M4, drafts by position | the third right ≥ 0.55 of the time; < 0.45 | 0.583 behind 0.615 and 0.554 `[MEASURED]` | passes its bar, and a third draft does not pay all the same (E-S1) |
@@ -1037,7 +1037,7 @@ The figures of E-M3 and E-M4 are the baseline's, and [V2_SPEC_TREE.md](V2_SPEC_T
 
 ```text
 run() { cargo run --release -p sparkplug-spec --features engine --example "$@"; }
-TEK="--tekken path/to/tekken.json"; REPO="--rev d2bea75 $TEK"
+TEK="--tekken path/to/tekken.json"; REPO="--rev b4a27b1 $TEK"
 TEXTS="$TEK --text $RUN1 --text $RUN2 --text $PASS --prompts $PROMPTS --text math=$GSM8K --text $BENCH"
 
 run replay_corpus -- $REPO                       # §3.1 to §3.3, §4.1, and K ≤ 3 and K ≤ 7 of §4.2 and §4.6
@@ -1045,7 +1045,7 @@ run replay_corpus -- $REPO --k 2                 # K ≤ 2 of §4.2 and §4.6
 run replay_corpus -- $REPO --mtp 0.5205,0.4342   # §4.3
 run replay_corpus -- $REPO --costs fit           # the price lists of §4.6: also `model`, with $TEXTS, and with --k 2
 run replay_corpus -- $REPO --costs fit --go-by line   # §4.6, by which list the drafter does best: every pair, and $TEXTS
-run replay_corpus -- --rev d2bea75               # pieces and tiny of §4.4
+run replay_corpus -- --rev b4a27b1               # pieces and tiny of §4.4
 run replay_corpus -- $TEXTS                      # §3.4 and §4.6; with --k 2 its first line
 run census -- --utc-offset 1 --run $LOG1 $RUN1 --run $LOG2 $RUN2 $TEK   # §4.5
 run tune_lookup -- $REPO                         # §5; with $TEXTS what it says of the model's own
@@ -1091,6 +1091,11 @@ the line of ADR-003.
 - `--conversations N`: sequences of each scenario that is drawn (default 64).
 
 A run prints its tables as Markdown and the same ones every time. It reads the corpus with `git` from the current
-repository. On a machine that was doing other work `replay_corpus` took 8 s with `--tekken` and 20 s without,
+repository. The tables here are from before this history was written once more for its publication. Since then 13 files
+of the corpus have placeholders where a local path stood (4,909,450 B and 1,098,648 B instead of the sizes in §2.4), and
+`json-records` quotes other commit names. With `pieces` and `tiny` no percentage moves by more than 0.4 points for it,
+or 1.3 in `json-records` `[MEASURED-CPU-REPLAY]`.
+
+On a machine that was doing other work `replay_corpus` took 8 s with `--tekken` and 20 s without,
 `tune_lookup` 23 s, `replay_shapes` 14 s, and the three of §7 15 to 20 s with 6 threads. On the model's own texts they took
 1 to 15 s `[MEASURED-CPU]`.

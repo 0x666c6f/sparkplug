@@ -32,7 +32,7 @@ from exports import BadExport, Export  # noqa: E402
 from lab import table  # noqa: E402
 from plan import FAMILY_OF, MAX_ENTRIES, MAX_WINDOW, NANO, STEP_ROWS, Build, DoesNotFit, Shape, Step, most_k, numbers  # noqa: E402
 
-KERNELS = "83323cb"  # the commit whose kernels the tables are for
+KERNELS = "6562d82"  # the commit whose kernels the tables are for
 TOLERANCE = 0.05
 
 # ---- what the model knows --------------------------------------------------------------------------------------
@@ -60,9 +60,9 @@ DRAFT_HEAD_US = {1: 50, 2: 90, 3: 120, 4: 150, 8: 180}
 # rows, 25 to 37 at 8 and 48 to 78 at 16, of forks that last 430, 680 and 1,000. More rows were recorded on older kernels
 # only, with 200 at 24.
 FORK_US_PER_ROW = 4.5, 12.0
-SPILLED_FORK_US = 160.0  # 13 to 16 rows on 5368f1c, before K03 had blocks for them that do not spill (571e5f4)
+SPILLED_FORK_US = 160.0  # 13 to 16 rows on bbb05c4, before K03 had blocks for them that do not spill (5b6fe71)
 # A fork of one row alone: its lanes hardly overlap (K03 has the device to itself for 140 of its 163 µs). A lone
-# stream without drafts took 14.3 ms a step [MEASURED: G-D0 on a011a9b, 70.0 tok/s], where the bytes give 13.5.
+# stream without drafts took 14.3 ms a step [MEASURED: G-D0 on 2762403, 70.0 tok/s], where the bytes give 13.5.
 ONE_ROW_FORK_US = 28.0
 
 
@@ -191,15 +191,15 @@ def step_ms(streams, window, drafts, build=Build(), same_text=False):
 BEFORE = Build(k11="one, three or four rows a copy", k03="48 blocks")
 FIRST = replace(BEFORE, k09="three records", k06="by route", k03="24 warps", heads="spilling")
 BUILDS = {
-    "617613d": FIRST,
-    "419038a": FIRST,  # the same device code
-    "f24d4d4": replace(BEFORE, k06="by route", k03="24 warps", heads="spilling"),
-    "5368f1c": replace(BEFORE, k03="24 warps", heads="spilling"),  # experts read once
-    "571e5f4": replace(BEFORE, heads="spilling"),
-    "6d795e7": replace(BEFORE, heads="512 threads"),
-    "9237063": BEFORE,
-    "4b12075": Build(k11="one, three or four rows a copy"),
-    "83323cb": Build(),
+    "e9a437f": FIRST,
+    "eb5799b": FIRST,  # the same device code
+    "3a718e6": replace(BEFORE, k06="by route", k03="24 warps", heads="spilling"),
+    "bbb05c4": replace(BEFORE, k03="24 warps", heads="spilling"),  # experts read once
+    "5b6fe71": replace(BEFORE, heads="spilling"),
+    "7a314ff": replace(BEFORE, heads="512 threads"),
+    "816f28d": BEFORE,
+    "5fcf539": Build(k11="one, three or four rows a copy"),
+    "6562d82": Build(),
 }
 # load: the host's 1-minute load. c1: what a c1 step at K = 2 took in the same session, for the busy hosts. Its ratio to
 # the quiet one says how much slower everything ran. within: the error allowed, more only for one that README.md explains.
@@ -207,58 +207,58 @@ Case = namedtuple("Case", "what shape ms commit load c1 same_text source within"
 QUIET_C1 = 18.15
 SWEEP, GATES, NOTES, LEDGER = "docs/M2_NOTES.md §12", "docs/M2_NOTES.md §1", "docs/M2_NOTES.md §10", "docs/PERF_LEDGER.md"
 CASES = [
-    Case("c1, K = 2", (1, 3, 2), 18.15, "f24d4d4", "3–4", source=SWEEP),
-    Case("c1, K = 3", (1, 4, 3), 20.89, "f24d4d4", "3–4", source=SWEEP),
-    Case("c1, K = 4", (1, 5, 4), 23.21, "f24d4d4", "3–4", source=SWEEP),
-    Case("c1, K = 5", (1, 6, 5), 26.66, "f24d4d4", "3–4", source=SWEEP),
-    Case("c1, K = 7", (1, 8, 7), 29.87, "f24d4d4", "3–4", source=SWEEP),
-    Case("c4, eight prompts", (4, 2, 1), 29.25, "617613d", "15–23", 19.18, source=LEDGER),
-    Case("c8, eight prompts", (8, 2, 1), 45.55, "617613d", "15–23", 19.18, source=LEDGER),
-    Case("c4, one prompt", (4, 2, 1), 25.48, "617613d", "13–21", 19.26, True, LEDGER),
-    Case("c8, one prompt", (8, 2, 1), 40.02, "617613d", "13–21", 19.26, True, LEDGER),
-    Case("c1, K = 2", (1, 3, 2), 18.09, "419038a", "2–3", source=LEDGER),
-    Case("c4, eight prompts", (4, 2, 1), 27.18, "419038a", "2", source=LEDGER),
-    Case("c8, eight prompts", (8, 2, 1), 41.77, "419038a", "2", source=LEDGER),
-    Case("c4, one prompt", (4, 2, 1), 23.17, "419038a", "2", None, True, LEDGER, within=0.10),
-    Case("c8, one prompt", (8, 2, 1), 34.96, "419038a", "2", None, True, LEDGER),
-    Case("c4, eight prompts", (4, 2, 1), 27.06, "419038a", "2", source=LEDGER),
-    Case("c8, eight prompts", (8, 2, 1), 41.33, "419038a", "2", source=LEDGER),
-    Case("c8, K = 2", (8, 3, 2), 54.33, "419038a", "3", source=LEDGER),
-    Case("c4, eight prompts", (4, 2, 1), 27.36, "f24d4d4", "2–4", source=LEDGER),
-    Case("c8, eight prompts", (8, 2, 1), 41.27, "f24d4d4", "2–4", source=LEDGER),
-    Case("c8, eight prompts", (8, 2, 1), 39.88, "5368f1c", "5–22", source=LEDGER),
-    Case("c8, eight prompts", (8, 2, 1), 38.75, "571e5f4", "5–16", source=LEDGER),
-    Case("c1, K = 2", (1, 3, 2), 18.02, "6d795e7", "3–6", source=LEDGER),
-    Case("c1, K = 4", (1, 5, 4), 22.95, "6d795e7", "4", source=LEDGER),
-    Case("c1, K = 7", (1, 8, 7), 28.45, "6d795e7", "3–4", source=LEDGER),
-    Case("c4, eight prompts", (4, 2, 1), 26.46, "6d795e7", "2–3", source=LEDGER),
-    Case("c8, eight prompts", (8, 2, 1), 38.49, "6d795e7", "2–3", source=LEDGER),
-    Case("c1, K = 2", (1, 3, 2), 17.94, "9237063", "2–5", source=LEDGER),
-    Case("c4, eight prompts", (4, 2, 1), 26.13, "9237063", "2", source=LEDGER),
-    Case("c8, eight prompts", (8, 2, 1), 38.08, "9237063", "2", source=LEDGER),
-    Case("c1, K = 2", (1, 3, 2), 17.99, "9237063", "1–2", source=LEDGER),
-    Case("c1, K = 4", (1, 5, 4), 22.32, "9237063", "1–2", source=LEDGER),
-    Case("c1, K = 7", (1, 8, 7), 27.65, "9237063", "1–2", source=LEDGER),
-    Case("c4, eight prompts", (4, 2, 1), 26.18, "9237063", "2–5", source=LEDGER),
-    Case("c8, eight prompts", (8, 2, 1), 37.86, "9237063", "2–4", source=LEDGER),
-    Case("c8, K = 2", (8, 3, 2), 48.62, "9237063", "1–2", source=LEDGER),
-    Case("c1, K = 2", (1, 3, 2), 17.95, "4b12075", "1–2", source=LEDGER),
-    Case("c4, eight prompts", (4, 2, 1), 26.03, "4b12075", "2–4", source=LEDGER),
-    Case("c8, eight prompts", (8, 2, 1), 37.24, "4b12075", "2–4", source=LEDGER),
-    Case("c1, K = 2", (1, 3, 2), 17.96, "83323cb", "2", source=LEDGER),
-    Case("c1, K = 4", (1, 5, 4), 21.91, "83323cb", "2", source=LEDGER),
-    Case("c1, K = 7", (1, 8, 7), 27.11, "83323cb", "1", source=LEDGER),
-    Case("c4, eight prompts", (4, 2, 1), 25.97, "83323cb", "2–3", source=LEDGER),
-    Case("c8, eight prompts", (8, 2, 1), 37.18, "83323cb", "2–3", source=LEDGER),
-    Case("c8, K = 2", (8, 3, 2), 47.69, "83323cb", "1–2", source=LEDGER),
-    Case("c1, K = 0", (1, 1, -1), 13.81, "83323cb", "3", source=GATES),  # 72.4 decode tok/s, one token a step
-    Case("c4, eight prompts", (4, 2, 1), 26.30, "83323cb", "2", source=NOTES),
-    Case("c8, eight prompts", (8, 2, 1), 38.29, "83323cb", "2", source=NOTES),
-    Case("c4, one prompt", (4, 2, 1), 20.64, "83323cb", "2", None, True, NOTES),
-    Case("c8, one prompt", (8, 2, 1), 25.98, "83323cb", "2", None, True, NOTES),
+    Case("c1, K = 2", (1, 3, 2), 18.15, "3a718e6", "3–4", source=SWEEP),
+    Case("c1, K = 3", (1, 4, 3), 20.89, "3a718e6", "3–4", source=SWEEP),
+    Case("c1, K = 4", (1, 5, 4), 23.21, "3a718e6", "3–4", source=SWEEP),
+    Case("c1, K = 5", (1, 6, 5), 26.66, "3a718e6", "3–4", source=SWEEP),
+    Case("c1, K = 7", (1, 8, 7), 29.87, "3a718e6", "3–4", source=SWEEP),
+    Case("c4, eight prompts", (4, 2, 1), 29.25, "e9a437f", "15–23", 19.18, source=LEDGER),
+    Case("c8, eight prompts", (8, 2, 1), 45.55, "e9a437f", "15–23", 19.18, source=LEDGER),
+    Case("c4, one prompt", (4, 2, 1), 25.48, "e9a437f", "13–21", 19.26, True, LEDGER),
+    Case("c8, one prompt", (8, 2, 1), 40.02, "e9a437f", "13–21", 19.26, True, LEDGER),
+    Case("c1, K = 2", (1, 3, 2), 18.09, "eb5799b", "2–3", source=LEDGER),
+    Case("c4, eight prompts", (4, 2, 1), 27.18, "eb5799b", "2", source=LEDGER),
+    Case("c8, eight prompts", (8, 2, 1), 41.77, "eb5799b", "2", source=LEDGER),
+    Case("c4, one prompt", (4, 2, 1), 23.17, "eb5799b", "2", None, True, LEDGER, within=0.10),
+    Case("c8, one prompt", (8, 2, 1), 34.96, "eb5799b", "2", None, True, LEDGER),
+    Case("c4, eight prompts", (4, 2, 1), 27.06, "eb5799b", "2", source=LEDGER),
+    Case("c8, eight prompts", (8, 2, 1), 41.33, "eb5799b", "2", source=LEDGER),
+    Case("c8, K = 2", (8, 3, 2), 54.33, "eb5799b", "3", source=LEDGER),
+    Case("c4, eight prompts", (4, 2, 1), 27.36, "3a718e6", "2–4", source=LEDGER),
+    Case("c8, eight prompts", (8, 2, 1), 41.27, "3a718e6", "2–4", source=LEDGER),
+    Case("c8, eight prompts", (8, 2, 1), 39.88, "bbb05c4", "5–22", source=LEDGER),
+    Case("c8, eight prompts", (8, 2, 1), 38.75, "5b6fe71", "5–16", source=LEDGER),
+    Case("c1, K = 2", (1, 3, 2), 18.02, "7a314ff", "3–6", source=LEDGER),
+    Case("c1, K = 4", (1, 5, 4), 22.95, "7a314ff", "4", source=LEDGER),
+    Case("c1, K = 7", (1, 8, 7), 28.45, "7a314ff", "3–4", source=LEDGER),
+    Case("c4, eight prompts", (4, 2, 1), 26.46, "7a314ff", "2–3", source=LEDGER),
+    Case("c8, eight prompts", (8, 2, 1), 38.49, "7a314ff", "2–3", source=LEDGER),
+    Case("c1, K = 2", (1, 3, 2), 17.94, "816f28d", "2–5", source=LEDGER),
+    Case("c4, eight prompts", (4, 2, 1), 26.13, "816f28d", "2", source=LEDGER),
+    Case("c8, eight prompts", (8, 2, 1), 38.08, "816f28d", "2", source=LEDGER),
+    Case("c1, K = 2", (1, 3, 2), 17.99, "816f28d", "1–2", source=LEDGER),
+    Case("c1, K = 4", (1, 5, 4), 22.32, "816f28d", "1–2", source=LEDGER),
+    Case("c1, K = 7", (1, 8, 7), 27.65, "816f28d", "1–2", source=LEDGER),
+    Case("c4, eight prompts", (4, 2, 1), 26.18, "816f28d", "2–5", source=LEDGER),
+    Case("c8, eight prompts", (8, 2, 1), 37.86, "816f28d", "2–4", source=LEDGER),
+    Case("c8, K = 2", (8, 3, 2), 48.62, "816f28d", "1–2", source=LEDGER),
+    Case("c1, K = 2", (1, 3, 2), 17.95, "5fcf539", "1–2", source=LEDGER),
+    Case("c4, eight prompts", (4, 2, 1), 26.03, "5fcf539", "2–4", source=LEDGER),
+    Case("c8, eight prompts", (8, 2, 1), 37.24, "5fcf539", "2–4", source=LEDGER),
+    Case("c1, K = 2", (1, 3, 2), 17.96, "6562d82", "2", source=LEDGER),
+    Case("c1, K = 4", (1, 5, 4), 21.91, "6562d82", "2", source=LEDGER),
+    Case("c1, K = 7", (1, 8, 7), 27.11, "6562d82", "1", source=LEDGER),
+    Case("c4, eight prompts", (4, 2, 1), 25.97, "6562d82", "2–3", source=LEDGER),
+    Case("c8, eight prompts", (8, 2, 1), 37.18, "6562d82", "2–3", source=LEDGER),
+    Case("c8, K = 2", (8, 3, 2), 47.69, "6562d82", "1–2", source=LEDGER),
+    Case("c1, K = 0", (1, 1, -1), 13.81, "6562d82", "3", source=GATES),  # 72.4 decode tok/s, one token a step
+    Case("c4, eight prompts", (4, 2, 1), 26.30, "6562d82", "2", source=NOTES),
+    Case("c8, eight prompts", (8, 2, 1), 38.29, "6562d82", "2", source=NOTES),
+    Case("c4, one prompt", (4, 2, 1), 20.64, "6562d82", "2", None, True, NOTES),
+    Case("c8, one prompt", (8, 2, 1), 25.98, "6562d82", "2", None, True, NOTES),
 ]
-# docs/ADRs/ADR-003, §"K by the number of streams": {(streams, K): ms} on an older build (3abf9e1), load 4 to 14.
-# Its kernels were slower than those of f24d4d4, so the check looks at how evenly the model of these misses them.
+# docs/ADRs/ADR-003, §"K by the number of streams": {(streams, K): ms} on an older build (12cb969), load 4 to 14.
+# Its kernels were slower than those of 3a718e6, so the check looks at how evenly the model of these misses them.
 OLDER = {(2, 1): 22.4, (2, 2): 25.5, (3, 1): 26.2, (3, 2): 30.8, (4, 1): 28.9, (4, 2): 36.2, (5, 1): 33.3, (5, 2): 44.5, (6, 1): 37.4, (6, 2): 49.7, (8, 0): 28.25, (8, 1): 44.2, (8, 2): 59.1}
 
 
@@ -273,7 +273,7 @@ def checked():
 
 def older():
     """{(streams, K): measured over modelled}."""
-    return {(n, k): ms / step_ms(n, 1 + k, k or -1, BUILDS["f24d4d4"]) for (n, k), ms in OLDER.items()}
+    return {(n, k): ms / step_ms(n, 1 + k, k or -1, BUILDS["3a718e6"]) for (n, k), ms in OLDER.items()}
 
 
 def check():
@@ -283,7 +283,7 @@ def check():
     print(table(["step", "kernels", "rows", "host load", "factor", "measured ms", "model ms", "error", "", "source"], rows, left=2))
     ratios = older()
     print(f"\nfactor: the c1 step of that session over {QUIET_C1} ms, 1 where it is not known. One prompt: every stream runs the same text.")
-    print(f"ADR-003's {len(ratios)} steps of an older build took {min(ratios.values()):.2f} to {max(ratios.values()):.2f} times what the model gives f24d4d4.")
+    print(f"ADR-003's {len(ratios)} steps of an older build took {min(ratios.values()):.2f} to {max(ratios.values()):.2f} times what the model gives 3a718e6.")
     known = sum(said(c, e) == "known" for c, _, e in found)
     print(f"{len(found)} steps on {len({c.commit for c in CASES})} builds, {sum(abs(e) <= TOLERANCE for _, _, e in found)} of them within {TOLERANCE:.0%}" + (f"; {known} known to be further off: README.md, 'Where it is wrong'" if known else "") + ".")
     return all(abs(e) <= c.within for c, _, e in found)

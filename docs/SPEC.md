@@ -215,7 +215,7 @@ Each is an `[ESTIMATE]`; time deltas are at 225 GB/s.
 |---|---|---:|---:|---|---|
 | L1 | Q2 screen for the draft head | −73 MB | −0.32 ms | no (drafts only) | `[STUDY §1.7]` |
 | L2 | Sparse-W2 copy of the drafter's experts (+855.6 MB of memory) | −29.8 MB | −0.13 ms | no (drafts only) | `[STUDY §2.1, §3.1]`; 2 × (176.5 − 160.8) MB − 2 × 0.81 MB |
-| L3 | Factor commit of the GDP state ring | −43 MB | −0.19 ms (in the step since b809f2a: ITL p50 −0.29 ms `[MEASURED: M2_NOTES.md §9]`) | no (bit-identical) | [CUDA_KERNELS.md](CUDA_KERNELS.md) K09 |
+| L3 | Factor commit of the GDP state ring | −43 MB | −0.19 ms (in the step since 411c82a: ITL p50 −0.29 ms `[MEASURED: M2_NOTES.md §9]`) | no (bit-identical) | [CUDA_KERNELS.md](CUDA_KERNELS.md) K09 |
 | L4 | Launch fusion, 526 → ≤ 450 | — | −0.19 ms | no | [CUDA_KERNELS.md](CUDA_KERNELS.md) §4.1 |
 | L5 | Small-M W25 kernels | — | (assumed) | no | already assumed by using 225 GB/s for K06; without it +0.40 ms |
 | | **L1–L4 together** | −146 MB | **−0.83 ms** | no | step 18.48 ms → **116.0 tok/s** at 57.14%, **111.1** at 52.71% |

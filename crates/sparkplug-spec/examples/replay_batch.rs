@@ -3,7 +3,7 @@
 //! alone and with the hybrid drafter beside it.
 //!
 //! ```text
-//! cargo run --release -p sparkplug-spec --features engine --example replay_batch -- --rev d2bea75 --tekken path/to/tekken.json
+//! cargo run --release -p sparkplug-spec --features engine --example replay_batch -- --rev b4a27b1 --tekken path/to/tekken.json
 //! ```
 //!
 //! The requests are those of `replay_corpus`, cut at 384 tokens: one of every scenario in turn, or those of

@@ -22,10 +22,10 @@ otherwise, and every deviation names the code that carries it.
 Most of the device work that §5 lists was done on `main` after this file was written, and is
 recorded in [M2_NOTES.md](M2_NOTES.md):
 
-- 2c31827: K02 `PAIR`, K11's offset and packed norms, K14 keeping the head's flags, the shadow
+- 408e7b2: K02 `PAIR`, K11's offset and packed norms, K14 keeping the head's flags, the shadow
   backend, and `DeviceCaps` in place of the M1 gate;
-- 9a036e7: K14 draws at temperature > 0 (M2_NOTES.md §4);
-- f39ed4a: K13's `SCREEN` and `RESCORE` run on the device, and the CUDA backend reports
+- 5b86c77: K14 draws at temperature > 0 (M2_NOTES.md §4);
+- 0c38706: K13's `SCREEN` and `RESCORE` run on the device, and the CUDA backend reports
   `head_screen: true` (M2_NOTES.md §8).
 
 **No GPU was used.** The GB10 was running the M1 performance benchmarks, so nothing here was executed
@@ -226,7 +226,7 @@ W25, 117 with MXFP4). Q-5 uses margin 0.0 on purpose.
 
 **What a device runs is unchanged.** The launcher calls of three K = 0 requests on both recipes
 (greedy, logprobs through the host sampler, a continuation from the prefix cache; 1,436 calls with
-their arguments) were dumped from this branch and from its base `09ea4ad` and compared line by line,
+their arguments) were dumped from this branch and from its base `2517d54` and compared line by line,
 each integer of six digits or more — the addresses — replaced by its order of appearance in its line:
 no line differs and the tokens are equal `[MEASURED: a probe run on both trees, not kept]`. The
 comparison is per line, so it does not prove that an address means the same buffer in two different
@@ -266,7 +266,7 @@ marked **decision wanted** change what a user or the CUDA work sees.
      after the final norm;
    - a draft pass `j ≥ 1` pairs the previous pass's block output with the embedding of draft
      `j − 1`, and appends its own KV row before attending. As first built the output was paired
-     before `mtp_norm`; the first device runs (commit 2c31827, [M2_NOTES.md](M2_NOTES.md) §3)
+     before `mtp_norm`; the first device runs (commit 408e7b2, [M2_NOTES.md](M2_NOTES.md) §3)
      measured both on the real model and the output after `mtp_norm` — what the draft head read —
      is accepted more often at the second position on every one of 18 prompts, so that is what the
      program pairs now;

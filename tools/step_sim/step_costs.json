@@ -2,7 +2,7 @@
   "format": "sparkplug-step-costs/1",
   "unit": "ms",
   "kind": "[ESTIMATE: tools/step_sim, bytes at 233 GB/s and times of single kernels] on a quiet host; within 5% of the steps under `measured`",
-  "kernels": "83323cb",
+  "kernels": "6562d82",
   "about": {
     "off": "ms of a step without a drafter in its program",
     "track": "ms if the drafter only keeps its KV rows, as behind a window drafted by the host, whose own work is not in it. Only windows of two rows have run this way so far: the last step of a request",

@@ -3,7 +3,7 @@
 //!
 //! [`crate::overlap`] gives a kernel its bytes at 225 GB/s and 2.5 µs per launch: the build that the
 //! design aims at. This module starts from the build there is. [`K2`] and [`K0`] have the time of
-//! every launch of a step, `[MEASURED]` by the GPU lane on 2026-12-21 (build a011a9b,
+//! every launch of a step, `[MEASURED]` by the GPU lane on 2026-12-21 (build 2762403,
 //! `bench --suite kernels`, a sync after every launch; docs/M2_NOTES.md §9 on `main` has the totals).
 //! They are copied: nothing in this crate runs on a GPU.
 //!
@@ -199,12 +199,12 @@ pub enum Lanes {
 /// the greater stream priority; with two parts to one, both lanes are at work for as long as in a
 /// profile.
 pub const A011A9B: Lanes = Lanes::Two { gb_per_s: 186.3, experts: 2.0 };
-/// `main` at b809f2a, fitted to 18.45 ms at K = 2 `[MEASURED]`. Some of its kernels are faster than
-/// the ones timed here; that is in the bandwidth too. The commits since then, up to 617613d, were
+/// `main` at 411c82a, fitted to 18.45 ms at K = 2 `[MEASURED]`. Some of its kernels are faster than
+/// the ones timed here; that is in the bandwidth too. The commits since then, up to e9a437f, were
 /// measured at 18.50 ms and more, on a busier host.
 pub const B809F2A: Lanes = Lanes::Two { gb_per_s: 213.8, experts: 2.0 };
 
-/// What `main` at 617613d serves to one, four and eight streams with different prompts, two drafts a
+/// What `main` at e9a437f serves to one, four and eight streams with different prompts, two drafts a
 /// slot in the first case and one in the others `[MEASURED: docs/M2_NOTES.md §10 on `main`]`:
 /// `(streams, drafts, decode tokens/s of all, median ms between the events of a stream)`.
 pub const STREAMS: [(u32, u32, f64, f64); 3] = [(1, 2, 111.6, 19.18), (4, 1, 225.78, 29.25), (8, 1, 292.64, 45.55)];
@@ -309,7 +309,7 @@ impl Builder<'_> {
             Lanes::One(Schedule::Overlapped) => {
                 self.run(&[mixer, &post_mixer, &routed, &post_latent, &await_mixer, &read, &w1, &w2, &await_latent, &up]);
             }
-            // On a011a9b `w2` still waits for the other lane. That one ends first, so it is the same.
+            // On 2762403 `w2` still waits for the other lane. That one ends first, so it is the same.
             Lanes::Two { .. } => {
                 let routed = [routed, post_latent, await_latent, up].concat();
                 self.stretches.push([[mixer, &post_mixer, &await_mixer, &read, &w1, &w2].concat(), routed]);
@@ -599,7 +599,7 @@ mod tests {
         // The step it is fitted to had another kernel for the drafter's experts: 0.585 ms, twice K08 here.
         let k08 = 2.0 * (177.6 - GRAPH_CREDIT_US) / 1e3;
         close(one_spark(&K2, ONE_LANE).ms - k08 + 0.585, 21.73, 0.02);
-        // Not fitted: 15.03 to 15.08 ms at K = 0 on one lane (build 390dc3a) `[MEASURED]`.
+        // Not fitted: 15.03 to 15.08 ms at K = 0 on one lane (build 4e4c3c1) `[MEASURED]`.
         close(one_spark(&K0, ONE_LANE).ms, 15.31, 0.01);
         close(one_spark(&K0, ONE_LANE).ms / 15.055, 1.0, 0.02);
     }
@@ -638,7 +638,7 @@ mod tests {
         // Not fitted: the same build at K = 0, 70.0 tok/s `[MEASURED]`.
         close(one_spark(&K0, A011A9B).ms, 14.20, 0.01);
         close(one_spark(&K0, A011A9B).ms / (1e3 / 70.0), 1.0, 0.007);
-        // Not fitted but for the parts of a lane: an nsys profile shortly before b809f2a has both lanes
+        // Not fitted but for the parts of a lane: an nsys profile shortly before 411c82a has both lanes
         // at work for 9.6 of 18.7 ms, the mixer's alone for 8.5 and the experts' for 0.6 `[MEASURED]`.
         let time = one_spark(&K2, B809F2A);
         close(time.both_ms, 9.29, 0.01);
