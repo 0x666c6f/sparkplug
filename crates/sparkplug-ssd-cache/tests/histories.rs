@@ -23,7 +23,7 @@ use sparkplug_ssd_cache::format::{segment_file_name, RECORD_HEADER_BYTES};
 use sparkplug_ssd_cache::key::chain;
 use sparkplug_ssd_cache::sim::{DirOps, SimFs, Unsynced};
 use sparkplug_ssd_cache::testing::{audit, exact, fill_payload, prompt, restore, spill, Collected};
-use sparkplug_ssd_cache::{Entry, IoMode, Key, Kind, Namespace, NamespaceBuilder, Observer, Restore, SsdCacheConfig, SsdPrefixCache};
+use sparkplug_ssd_cache::{Entry, Key, Kind, Namespace, NamespaceBuilder, Observer, Restore, SsdCacheConfig, SsdPrefixCache};
 
 const STRIDE: u64 = 8;
 const BLOCK: u64 = 4096;
@@ -150,8 +150,8 @@ impl History<'_> {
             read_buffer_bytes: 16 << 10,
             hash_threads: 1,
             manifest_slack_bytes: slack,
-            io: IoMode::Auto,
             observer: Some(acks.clone()),
+            ..Default::default()
         };
         History { rng, sim: SimFs::new(), acks, cfg, prompts, cache: None, held: None, cover }
     }
