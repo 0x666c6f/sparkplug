@@ -8,7 +8,7 @@ use sparkplug_core::engine::{Engine, EngineConfig, EngineParts, GenerateRequest,
 use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::telemetry::{CacheOutcome, DraftSource, Mode};
 use sparkplug_core::weights::WeightStore;
-use sparkplug_core::{HostStatePool, Limits, ModelArch, PoolConfig, RecipeId, TokenId};
+use sparkplug_core::{ArchSpec, HostStatePool, Limits, ModelArch, PoolConfig, RecipeId, TokenId};
 use sparkplug_format::MemStore;
 
 use crate::events::{Event, Step, What};
@@ -69,11 +69,16 @@ pub(crate) fn arch() -> Arc<dyn ModelArch> {
     sparkplug_models::arch_from_store(store().as_ref(), &RouterConfig::default()).unwrap()
 }
 
+/// What a backend was built for. The only place in these tests that names every field of `Limits`.
+pub(crate) fn limits(max_prefill_rows: u32, spec: &ArchSpec, max_step_entries: u32, max_context: u32) -> Limits {
+    Limits { max_prefill_rows, max_step_rows: 1 + spec.max_k as u32, max_step_entries, max_context }
+}
+
 /// Everything that [`Live`](crate::Live) wants of such an engine.
 pub(crate) fn sources(engine: &Arc<Engine>) -> Sources {
     let (store, arch) = (store(), arch());
     let (geometry, spec) = (arch.state_geometry(), arch.spec().clone());
-    let limits = Limits { max_prefill_rows: 64, max_step_rows: 1 + spec.max_k as u32, max_step_entries: 4, max_context: 1024 };
+    let limits = limits(64, &spec, 4, 1024);
     let telemetry = engine.telemetry().clone();
     Sources {
         engine: engine.clone(),

@@ -15,7 +15,7 @@ use sparkplug_core::{Limits, ModelArch, StateGeometry};
 use crate::host::{Machine, Process};
 use crate::prom::Page;
 use crate::rates::SECOND;
-use crate::schema::{EngineFacts, Memory, MemoryRow, Place, SlotUse, Vram, SCHEMA};
+use crate::schema::{EngineFacts, Memory, MemoryRow, Place, SlotUse, Vram, Weights, SCHEMA};
 
 /// What the CUDA shim allocates beside the engine's buffers.
 const SHIM_BYTES: u64 = 8_131_088;
@@ -126,8 +126,11 @@ pub(crate) struct Ledger {
 }
 
 impl Ledger {
-    pub fn new(plan: MemoryPlan, facts: &EngineFacts, tensors: u64) -> Ledger {
-        let parts = plan.parts(plan.slots, plan.limits.max_context);
+    pub fn new(mut plan: MemoryPlan, facts: &EngineFacts, weights: &Weights) -> Ledger {
+        if plan.on_device {
+            plan.payload_span = plan.payload_span.saturating_sub(weights.in_file());
+        }
+        let (parts, tensors) = (plan.parts(plan.slots, plan.limits.max_context), weights.bytes - weights.in_file());
         Ledger { plan, parts, tensors, ring_per_slot: facts.ring_bytes_per_slot, trend: Trend::default(), next_minute: 0, worked: false }
     }
 
@@ -351,10 +354,10 @@ impl Trend {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::model::tests::{facts, GEOMETRY, PAYLOAD_SPAN};
+    use crate::model::tests::{facts, nemochonk, weights, GEOMETRY, PAYLOAD_SPAN};
     use serde_json::Value;
     use sparkplug_core::backend::SPK_MAX_ENTRIES;
-    use sparkplug_core::weights::WeightStore;
+    use sparkplug_core::weights::{TensorDesc, WeightStore};
     use sparkplug_core::{ArchError, ArchId, ArchSpec, BoundArch, RecipeId, ScratchMap, ScratchPlan, TensorReq};
 
     /// The stock model as far as its memory goes. Its scratch is made up, but grows with the same settings as the real one.
@@ -408,8 +411,7 @@ pub(crate) mod tests {
         // The records of the budget, those a prefill pass writes, and the empty one.
         let records = (a.checkpoint_budget / record).max(4) + MAX_PASS_CHECKPOINTS as u64 + 1;
         let entries = a.step_batch.min(SPK_MAX_ENTRIES).clamp(1, a.max_concurrency.min(slots).max(1));
-        let limits =
-            Limits { max_prefill_rows: a.max_prefill_rows, max_step_rows: 1 + spec.max_k as u32, max_step_entries: entries, max_context: a.max_context };
+        let limits = crate::testing::limits(a.max_prefill_rows, spec, entries, a.max_context);
         let control = entries as u64 * (SpkStepCtl::BYTES + SpkSlotView::BYTES) as u64 + (a.max_prefill_rows as u64 + 1) * 4 + 16;
         [
             payload_span,
@@ -421,8 +423,7 @@ pub(crate) mod tests {
 
     fn plan(arch: Arc<dyn ModelArch>, payload_span: u64, a: &Flags) -> MemoryPlan {
         let entries = a.step_batch.min(SPK_MAX_ENTRIES).clamp(1, a.max_concurrency.min(a.slots).max(1));
-        let max_step_rows = 1 + arch.spec().max_k as u32;
-        let limits = Limits { max_prefill_rows: a.max_prefill_rows, max_step_rows, max_step_entries: entries, max_context: a.max_context };
+        let limits = crate::testing::limits(a.max_prefill_rows, arch.spec(), entries, a.max_context);
         MemoryPlan::new(arch, payload_span, true, a.slots, a.checkpoint_budget, limits)
     }
 
@@ -432,7 +433,7 @@ pub(crate) mod tests {
     }
 
     fn ledger(plan: MemoryPlan) -> Ledger {
-        Ledger::new(plan, &facts(), 31_754_837_438)
+        Ledger::new(plan, &facts(), &weights())
     }
 
     fn readings(page: &Page) -> Readings<'_> {
@@ -512,6 +513,21 @@ pub(crate) mod tests {
         assert!(m.rows.iter().all(|r| r.place != Place::Device && r.id != "shim" && r.id != "staging"));
         assert_eq!(m.rows[0], MemoryRow { id: "weights".into(), place: Place::PageCache, reserved_bytes: PAYLOAD_SPAN, used_bytes: None });
         assert_eq!(m.unexplained_bytes, Some((1i64 << 30) - (400 << 20)));
+    }
+
+    /// The n-gram table of a Qwen4 is part of the payload, and no machine copies it.
+    #[test]
+    fn what_stays_in_the_file_takes_no_memory_of_the_device() {
+        const TABLE: u64 = 20_480_458_752;
+        let mut tensors = nemochonk();
+        tensors.push(TensorDesc { role: 0xAC, layer: 1, bytes: TABLE, ..tensors[0].clone() });
+        let (w, page) = (Weights::of(&tensors, 40, 0), Page::default());
+        let row = |on_device| {
+            let plan = MemoryPlan { on_device, ..plan(stock(), PAYLOAD_SPAN + TABLE, &DEFAULTS) };
+            Ledger::new(plan, &facts(), &w).rows(&readings(&page)).swap_remove(0)
+        };
+        assert_eq!((row(true).reserved_bytes, row(true).used_bytes), (PAYLOAD_SPAN, Some(31_754_837_438)));
+        assert_eq!((row(false).reserved_bytes, row(false).used_bytes), (PAYLOAD_SPAN + TABLE, None));
     }
 
     #[test]

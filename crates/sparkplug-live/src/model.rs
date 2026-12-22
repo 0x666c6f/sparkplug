@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 
 use sparkplug_core::engine::{EngineConfig, ModelInfo};
-use sparkplug_core::weights::{TensorDesc, TensorRole};
+use sparkplug_core::weights::TensorDesc;
 use sparkplug_core::StateGeometry;
 
 use crate::schema::{EngineFacts, Integrity, MoeFacts, WeightPart, Weights};
@@ -17,28 +17,34 @@ const EMBEDDING: &str = "embedding";
 const HEAD: &str = "lm_head";
 const SCREEN: &str = "head_screen";
 const DRAFTER: &str = "drafter";
+const NGRAM_TABLE: &str = "ngram_table";
 
-/// The component a tensor belongs to. The drafter's tensors have the roles of the trunk's; the layer behind the last block tells
-/// them apart.
+/// The component a tensor belongs to, by the number of its role (WEIGHT_FORMAT.md §4): the file fixes that, and a role may be newer
+/// than the engine's list of names. The drafter's tensors have the roles of the trunk's; the layer behind the last block tells them
+/// apart.
 fn component(t: &TensorDesc, n_blocks: u16) -> &'static str {
-    use TensorRole::*;
-    let Some(role) = t.role() else { return "other" };
+    const MOE_EXPERTS: u16 = 0x57;
     if t.layer().is_some_and(|layer| layer >= n_blocks) {
-        return if role == MoeExperts { DRAFTER_EXPERTS } else { DRAFTER };
+        return if t.role == MOE_EXPERTS { DRAFTER_EXPERTS } else { DRAFTER };
     }
-    match role {
-        MoeExperts => EXPERTS,
-        EmbedTok => EMBEDDING,
-        GdpWqkvGate | GdpDecayBeta | GdpConv | GdpDecayParams | GdpOnorm | GdpOproj => "gdp",
-        HeadInt4 => HEAD,
-        MoeSharedW1 | MoeSharedW2 => "shared_experts",
-        HeadQ2Codes | HeadQ2Params => SCREEN,
-        DsaQkv | DsaOproj | DsaIdxWq | DsaIdxWkWp | DsaIdxQnorm | DsaIdxKnorm => "dsa",
-        MlpW1 | MlpW2 => "dense_mlp",
-        MoeLatentDown | MoeLatentNorm | MoeLatentUp => "latent",
-        MoeGate | MoeRouterBias => "routers",
-        FinalNorm | ResidMixerNorm | ResidMixerLogits | ResidFfnNorm | ResidFfnLogits | MoeShortcut => "norms",
-        MtpNorms | MtpEagle | MtpDraftHead | MtpShortlistIds | MtpIdxNorms => DRAFTER,
+    match t.role {
+        MOE_EXPERTS => EXPERTS,
+        0x01 => EMBEDDING,
+        0x02 | 0x10..=0x14 => "norms",
+        0x20..=0x25 => "gdp",
+        0x30..=0x35 => "dsa",
+        0x40..=0x42 => "dense_mlp",
+        0x50..=0x51 => "routers",
+        0x52..=0x54 => "latent",
+        0x55..=0x56 => "shared_experts",
+        0x60 => HEAD,
+        0x61..=0x62 => SCREEN,
+        0x70..=0x76 | 0xAD..=0xAE => DRAFTER,
+        0x80..=0x82 | 0xA6..=0xA8 => "attention",
+        0xA0..=0xA5 => "residual",
+        0xA9..=0xAB => "ngram",
+        0xAC => NGRAM_TABLE,
+        _ => "other",
     }
 }
 
@@ -79,6 +85,11 @@ impl Weights {
 
     fn component(&self, name: &str) -> u64 {
         self.parts.iter().filter(|p| p.component == name).map(|p| p.bytes).sum()
+    }
+
+    /// What no machine copies: a table of which a token reads a few rows. It stays in the file.
+    pub(crate) fn in_file(&self) -> u64 {
+        self.component(NGRAM_TABLE)
     }
 }
 
@@ -163,18 +174,19 @@ pub(crate) struct StepModel {
     drafter_expert: u64,
     /// One recurrent state of a stream: read once, and written for every row.
     state: u64,
+    /// What a layer reads of every position: its index key, or without an index the keys and values themselves.
     key: u64,
-    /// Layers that search the keys of all positions, in the trunk and in the drafter.
+    /// Layers that do so, in the trunk and in the drafter.
     scans: u64,
     drafter_scans: u64,
 }
 
 impl StepModel {
     pub fn new(facts: &EngineFacts, weights: &Weights, geometry: &StateGeometry) -> StepModel {
-        let special = [EXPERTS, DRAFTER_EXPERTS, EMBEDDING, HEAD, SCREEN, DRAFTER].map(|c| weights.component(c));
-        let [_, drafter_experts, _, head, screen, drafter] = special;
+        let special = [EXPERTS, DRAFTER_EXPERTS, EMBEDDING, HEAD, SCREEN, DRAFTER, NGRAM_TABLE].map(|c| weights.component(c));
+        let [_, drafter_experts, _, head, screen, drafter, _] = special;
         let moe = facts.moe.as_ref();
-        let drafter_scans = (drafter > 0 && geometry.kv_layers > 0) as u64;
+        let drafter_scans = (drafter > 0 && geometry.kv_layers > 1) as u64;
         StepModel {
             dense: weights.bytes - special.iter().sum::<u64>() + if screen > 0 { screen } else { head },
             blocks: moe.map_or(0, |m| m.blocks.len() as u64),
@@ -183,13 +195,13 @@ impl StepModel {
             drafter,
             drafter_expert: moe.map_or(0, |m| drafter_experts / m.experts.max(1) as u64),
             state: geometry.recurrent_bytes,
-            key: geometry.index_key_bytes as u64,
+            key: if geometry.index_key_bytes > 0 { geometry.index_key_bytes } else { geometry.kv_row_bytes } as u64,
             scans: geometry.kv_layers as u64 - drafter_scans,
             drafter_scans,
         }
     }
 
-    /// Bytes of the index keys that a program searches: they grow with the context.
+    /// Bytes that a program reads of all positions: they grow with the context.
     pub fn keys(&self, p: &Program) -> u64 {
         (self.scans + p.drafts as u64 * self.drafter_scans) * self.key * p.positions
     }
@@ -210,7 +222,7 @@ impl StepModel {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use sparkplug_core::weights::{TensorFormat, LAYER_GLOBAL};
+    use sparkplug_core::weights::{TensorFormat, TensorRole, LAYER_GLOBAL};
     use std::sync::OnceLock;
 
     pub(crate) const PAYLOAD_SPAN: u64 = 31_757_172_736;
@@ -304,6 +316,16 @@ pub(crate) mod tests {
         assert_eq!(LAYER_GLOBAL, 65_535, "the layer that the test file gives to the model as a whole");
     }
 
+    /// The names of the engine this is built with, and the numbers that the file format gave out later.
+    #[test]
+    fn every_role_has_a_component() {
+        let of = |role: u16, layer: u16| component(&TensorDesc { role, layer, ..nemochonk().swap_remove(0) }, 40);
+        let without: Vec<&TensorRole> = TensorRole::ALL.iter().filter(|r| of(**r as u16, 1) == "other").collect();
+        assert!(without.is_empty(), "{without:?}");
+        assert_eq!([0x80, 0x82, 0xA0, 0xA8, 0xA9, 0xAC].map(|r| of(r, 1)), ["attention", "attention", "residual", "attention", "ngram", "ngram_table"]);
+        assert_eq!([of(0x57, 39), of(0x57, 40), of(0x80, 40), of(0x7FFF, 1)], ["experts", "drafter_experts", "drafter", "other"]);
+    }
+
     #[test]
     fn the_facts_come_from_the_tensors_and_the_geometry() {
         let f = facts();
@@ -340,5 +362,18 @@ pub(crate) mod tests {
         let dense = StepModel::new(&EngineFacts { moe: None, ..other }, &weights(), &GEOMETRY);
         // The trunk and the screen once; for each stream a state read and one written; eight scans over ten positions.
         assert_eq!(dense.bytes(&p), Some(2_205_295_038 + 251_658_240 + 2 * 2 * 28_409_856 + 8 * 132 * 10));
+    }
+
+    /// As with Muse-Glimmer: one row holds the keys and values of all blocks, and there is no index, no state and no drafter.
+    #[test]
+    fn without_an_index_a_step_reads_the_keys_and_values_of_all_positions() {
+        let mut tensors = nemochonk();
+        tensors.retain(|t| ["embedding", "lm_head", "dense_mlp"].contains(&component(t, 40)));
+        let w = Weights::of(&tensors, 40, FILE_BYTES);
+        let geometry = StateGeometry { kv_layers: 1, kv_row_bytes: 204_800, index_key_bytes: 0, recurrent_bytes: 0, checkpoint_grid: 64, ring_entries: 0 };
+        let m = StepModel::new(&EngineFacts { arch: "muse_glimmer".into(), moe: None, ..facts() }, &w, &geometry);
+        let p = Program { entries: 8, window: 1, drafts: 0, positions: 48_000 };
+        assert_eq!(m.keys(&p), 9_830_400_000);
+        assert_eq!(m.bytes(&p), Some(465_567_744 + 174_587_904 + 9_830_400_000));
     }
 }

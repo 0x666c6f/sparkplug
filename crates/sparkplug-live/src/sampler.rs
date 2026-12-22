@@ -150,7 +150,7 @@ impl Sampler {
         Sampler {
             build,
             model: StepModel::new(&facts, &weights, &geometry),
-            ledger: Ledger::new(plan, &facts, weights.bytes),
+            ledger: Ledger::new(plan, &facts, &weights),
             table: Table::new(sizes, facts.slots as usize),
             facts,
             weights,

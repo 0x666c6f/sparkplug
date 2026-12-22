@@ -41,7 +41,7 @@ const COUNT: usize = 17;
 kinds! {
     EngineFailed "engine_failed" "" "The engine has failed.",
     EngineStuck "engine_stuck" "seconds" "A request waits for the engine, which has recorded nothing for 10 s.",
-    StepSlow "step_slow" "times the best" "The median step of 10 s, without the time for index keys, takes 1.15 times the best median of its shape; 1.30 times with several streams.",
+    StepSlow "step_slow" "times the best" "The median step of 10 s, less the time that grows with the context, takes 1.15 times the best median of its shape; 1.30 times with several streams.",
     StepStall "step_stall" "times the median" "One step takes more than 3 times the median of its shape, and no graph was captured.",
     DraftsWasted "drafts_wasted" "ratio" "At least 500 drafts in 60 s, and 3 points fewer are right than would pay for their rows.",
     MemoryLow "memory_low" "ratio" "Less than 5 % of the memory is available for a minute, or programs wait for memory more than 10 % of the time; critical below 2 %.",

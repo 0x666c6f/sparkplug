@@ -116,7 +116,7 @@ pub(crate) struct Minute {
     pub by_source: [Drafts; SOURCES],
 }
 
-/// The median of one shape over the last ten seconds, beside the best it has had, both without the time for the index keys.
+/// The median of one shape over the last ten seconds, beside the best it has had, both without the time that grows with the context.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Pace {
     pub streams: u32,
