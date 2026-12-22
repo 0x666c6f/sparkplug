@@ -1384,6 +1384,7 @@ async fn a_server_that_closes_answers_what_it_was_asked(slots: u32) {
     while TcpStream::connect(addr).await.is_ok() {
         tokio::time::sleep(MS).await;
     }
+    assert!(!server.is_finished(), "whoever ends with the server would take the answers along");
     stage.rig.gate.open();
     let asked: Vec<_> = streams.into_iter().chain(queued).collect();
     let outcomes: Vec<_> = asked.iter().map(|(_, take)| take.outcome).collect();
