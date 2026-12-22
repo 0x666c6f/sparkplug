@@ -1146,6 +1146,13 @@ pub fn stream_checksum(bytes: &[u8]) -> u64 {
     x as u64 | (s as u64) << 32
 }
 
+/// Rows of one decode launch for which the CUDA window kernels compute each row as a launch of
+/// that row alone computes it: the sampled row and three drafts. A longer window is refused by
+/// K13's screens, and K03's 4-bit path, K06's line kernel and K12 hand it to kernels that round or
+/// sum in another order (`SPK_M2_SCREEN_ROWS`, `kU4MaxRows`, `kLineRows` and `kSmqaDecodeRows` of
+/// `sparkplug-cuda`, all 4).
+pub const EXACT_WINDOW_ROWS: u32 = 4;
+
 /// Who executes kernel calls: the CUDA backend or the CPU reference backend.
 pub trait Backend: Send {
     fn caps(&self) -> &DeviceCaps;
@@ -1226,6 +1233,24 @@ pub trait Backend: Send {
     /// [`Backend::launch`].
     fn launch_dense(&mut self, call: &DenseCall<'_>) -> Result<(), BackendError> {
         Err(BackendError::Unsupported(format!("{} {} (dense GQA) on {}", call.family(), call.name(), self.caps().name)))
+    }
+    /// The most rows one decode launch may hold and still compute, for each of them, what a launch
+    /// of that row alone computes. The engine keeps its windows within it, the MTP drafter's and
+    /// the host's: a longer window could fail on the device, or emit other tokens than K = 0.
+    ///
+    /// The default is what the CUDA window kernels take ([`EXACT_WINDOW_ROWS`]). A backend whose
+    /// kernels are exact over more rows says so; nothing else has to change for longer windows.
+    fn max_window_rows(&self) -> u32 {
+        EXACT_WINDOW_ROWS
+    }
+    /// Whether [`Backend::launch_tree`] runs the launches of a draft tree's step.
+    fn has_tree_kernels(&self) -> bool {
+        false
+    }
+    /// One launch of a draft tree's step that is not a chain's ([`crate::tree`]). Recorded into a
+    /// graph like a [`Backend::launch`].
+    fn launch_tree(&mut self, call: &crate::tree::TreeCall<'_>) -> Result<(), BackendError> {
+        Err(BackendError::Unsupported(format!("{} {} (draft trees) on {}", call.family(), call.name(), self.caps().name)))
     }
 }
 

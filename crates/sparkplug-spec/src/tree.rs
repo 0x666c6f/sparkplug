@@ -450,7 +450,9 @@ impl Iterator for Children<'_> {
 
 /// The window of one decode step as kernels would read it: the tree-shaped counterpart of
 /// `window_ids` and `rows` in `SpkStepCtl` (ARCHITECTURE.md §5.3). 1,152 bytes, nine lines of
-/// 128; fixed layout, little-endian. A proposal: no kernel reads it yet (docs/V2_SPEC_TREE.md §7).
+/// 128; fixed layout, little-endian. The tree launches of the engine read it
+/// (`sparkplug_core::tree`, docs/V2_SPEC_TREE.md §7.5); the reference backend has them, the CUDA
+/// backend not yet.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpkTreeWindow {
@@ -764,6 +766,18 @@ impl TreeBuilder {
         self.nodes[node.0 as usize].depth as usize
     }
 
+    /// The drafts proposed after `parent`, in the order they were.
+    pub fn children(&self, parent: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        let listed = |c: u16| (c != NONE).then_some(NodeId(c));
+        std::iter::successors(listed(self.nodes[parent.0 as usize].first_child), move |c| listed(self.nodes[c.0 as usize].next_sibling))
+    }
+
+    /// The probability that none of the drafts proposed after `parent` is right: 1 when there are
+    /// none.
+    pub fn left(&self, parent: NodeId) -> f32 {
+        unit(1.0 - self.children(parent).map(|c| self.nodes[c.0 as usize].conf).sum::<f32>())
+    }
+
     /// Proposes `token` after `parent` with confidence `conf`. A token already proposed there is
     /// merged, not added. `None` when the builder is full or the draft would be deeper than a
     /// window can hold.
@@ -943,6 +957,18 @@ impl TreeBuilder {
             c = n.next_sibling;
         }
         false
+    }
+
+    /// Where the parent of the `i`-th ranked draft is in the ranking: before `i`, or `None` when it
+    /// is row 0.
+    pub fn ranked_parent(&self, i: usize) -> Option<usize> {
+        let parent = self.nodes[self.ranked[i] as usize].parent as usize;
+        (self.nodes[parent].sel as usize).checked_sub(1)
+    }
+
+    /// The drafters that proposed the `i`-th ranked draft.
+    pub fn ranked_sources(&self, i: usize) -> Sources {
+        Sources(self.nodes[self.ranked[i] as usize].sources)
     }
 
     /// Lays out the first `k` ranked drafts as a window.

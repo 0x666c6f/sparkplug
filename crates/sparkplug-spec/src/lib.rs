@@ -1,6 +1,7 @@
 //! sparkplug-spec: speculation beyond K = 2 and the routed-expert cost that comes with it
 //! (docs/V2_SPEC_TREE.md). A CPU reference with no dependency; with feature `engine` its lookup
-//! drafter is the engine's host drafter (`sparkplug_core::engine::HostDrafter`).
+//! drafter and its hybrid drafter are host drafters of the engine
+//! (`sparkplug_core::engine::HostDrafter`).
 //!
 //! A decode step reads the dense trunk once whatever its window holds, so a longer or wider
 //! window is paid for almost entirely in routed experts: every row routes to its own experts and
@@ -23,33 +24,56 @@
 //!   the rows it serves), counts the bytes that streams, and can hold the union under a budget by
 //!   dropping the rows that are not worth their experts.
 //!
-//! [`drafter`] runs the lookup index as a decode loop does — one chain per step, cut by a policy,
-//! calibrated by what verification accepted — for the engine and for [`replay`], which measures
-//! what the lookup drafter would have drafted on a recorded token sequence. [`projection`] is the
-//! step model of SPEC.md §4 with the window as a parameter, [`rng`] is the counter-based generator
-//! of the engine and [`stats`] the tests' goodness-of-fit arithmetic.
+//! Two host drafters are built on the lookup index. [`drafter`] runs it as a decode loop does: one
+//! chain per step, cut by a policy, calibrated by what verification accepted. [`hybrid`] runs it
+//! beside the stock MTP drafter: lookup drafts where they beat the MTP window, MTP drafts
+//! elsewhere, each as deep as its acceptance pays for. What the hybrid drafter knows comes from
+//! [`offer`], the chains a sequence has on offer: behind its longest match, and in a copy that
+//! broke, which [`trace`] follows. [`acceptance`] rates their drafts by the kind of match behind
+//! them, and [`shape`] makes one window of several chains, joined or branching. [`automaton`] is
+//! the index's rival, a suffix automaton: the tests and the replay hold the index to it.
+//!
+//! For several streams in one step, [`pool`] lends every stream a hybrid drafter of its own and
+//! [`batch`] picks the windows of all of them together, and the programs they share.
+//!
+//! [`replay`] measures what any of these would have drafted on recorded token sequences, without a
+//! model. [`projection`] is the step model of SPEC.md §4 with the window as a parameter, [`rng`] is
+//! the counter-based generator of the engine and [`stats`] the tests' goodness-of-fit arithmetic.
 //!
 //! **No allocation after construction.** Every structure takes its capacities when it is built;
 //! `tests/no_alloc.rs` runs each per-step entry point under a counting allocator.
 #![forbid(unsafe_code)]
 
+pub mod acceptance;
+pub mod automaton;
+pub mod batch;
 pub mod coroute;
 pub mod drafter;
 #[cfg(feature = "engine")]
 pub mod engine;
+pub mod hybrid;
 pub mod lookup;
+pub mod offer;
+pub mod pool;
 pub mod projection;
 pub mod replay;
 pub mod rng;
+pub mod shape;
 pub mod stats;
+pub mod trace;
 pub mod tree;
 pub mod verify;
 
 mod frontier;
 
+pub use automaton::SuffixAutomaton;
+pub use batch::{Ask, BatchConfig, BatchCosts, Coordinator, Packing, Plan};
 pub use coroute::{ByteReport, CoRoutePolicy, CoRouter, ExpertFormat, RouterConfig};
 pub use drafter::{DraftPolicy, LookupDrafter};
+pub use hybrid::{HybridConfig, HybridDrafter, MtpBeside, MtpDrafts, StepCosts};
 pub use lookup::{LookupConfig, LookupIndex, LookupMatch};
+pub use pool::{DrafterPool, Lease};
+pub use shape::Shape;
 pub use tree::{DraftTree, NodeId, Sources, SpkTreeWindow, TreeBuilder, TreeShape};
 pub use verify::{Draw, Outcome, Rollback, Row, Rule, SamplingParams, StepState, TargetRows, Verifier, VerifyInput};
 
@@ -78,6 +102,8 @@ pub enum SpecError {
     Draft(&'static str),
     /// A state ring too small for the window.
     Ring(&'static str),
+    /// A drafter of a pool that is no longer the stream's.
+    Lease(&'static str),
 }
 
 impl fmt::Display for SpecError {

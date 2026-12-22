@@ -6,6 +6,8 @@ use std::cell::Cell;
 use std::hint::black_box;
 use std::mem::size_of;
 
+use sparkplug_spec::automaton::Occurrence;
+use sparkplug_spec::batch::{Ask, BatchConfig, Coordinator, Packing, Plan};
 use sparkplug_spec::coroute::{CoRoutePolicy, CoRouter, ExpertFormat, RouterConfig};
 use sparkplug_spec::lookup::{LookupCandidate, LookupConfig, LookupIndex};
 use sparkplug_spec::projection::{chain_tokens_per_step, Drafter, Head, StepModel, Window, LINK};
@@ -15,7 +17,9 @@ use sparkplug_spec::tree::{DraftTree, RankBy, Sources, SpkTreeWindow, TreeBuilde
 use sparkplug_spec::verify::{
     gumbel_top_k, sample_children, DenseRows, DraftDists, Draw, Outcome, Row, Rule, SamplingParams, SparseRows, StepState, Verifier, VerifyInput,
 };
-use sparkplug_spec::{LookupDrafter, SpecError, TokenId, MAX_ROWS};
+use sparkplug_spec::{
+    DrafterPool, HybridConfig, HybridDrafter, Lease, LookupDrafter, MtpBeside, MtpDrafts, Shape, SpecError, SuffixAutomaton, TokenId, MAX_ROWS,
+};
 
 thread_local! {
     static CALLS: Cell<u64> = const { Cell::new(0) };
@@ -87,6 +91,23 @@ fn the_counter_sees_an_allocation() {
 fn a_structure_holds_the_bytes_it_reports() {
     let (_, bytes, lookup) = measured(|| LookupIndex::new(LookupConfig::default()).unwrap());
     assert_eq!((bytes, lookup.memory_bytes()), (2_621_440, 2_621_440), "65,536 tokens, three orders, two heads per token");
+    let (_, bytes, hybrid) = measured(|| HybridDrafter::new(HybridConfig::default()).unwrap());
+    assert_eq!((bytes, hybrid.memory_bytes()), (2_686_976, 2_686_976), "the index, and a mark for each of its tokens");
+    let (_, bytes, automaton) = measured(|| SuffixAutomaton::new(1 << 16, Occurrence::Newest).unwrap());
+    assert_eq!((bytes, automaton.memory_bytes()), (7_077_888, 7_077_888), "65,536 tokens");
+    for streams in [1, 8] {
+        let (_, bytes, pool) = measured(|| DrafterPool::new(streams, HybridConfig::default()).unwrap());
+        assert_eq!(bytes as usize, pool.memory_bytes());
+        let each = bytes as usize / streams - hybrid.memory_bytes();
+        assert!((3_500..4_500).contains(&each), "{each} B for a stream beside its drafter's tables");
+    }
+    for streams in [1, 8, 16] {
+        let lookup = LookupConfig { capacity: 1 << 8, ..Default::default() };
+        let pool = DrafterPool::new(streams, HybridConfig { lookup, ..Default::default() }).unwrap();
+        let pool_bytes = pool.memory_bytes();
+        let (_, bytes, c) = measured(|| Coordinator::new(pool, BatchConfig::new(streams)).unwrap());
+        assert!(bytes as usize == c.memory_bytes() - pool_bytes && bytes < 1_000 * streams as u64, "{bytes} B beside a pool of {streams}");
+    }
     let (_, bytes, builder) = measured(|| TreeBuilder::new(256));
     assert_eq!((bytes, builder.memory_bytes()), (12_716, 12_716), "256 proposals per step");
     let (_, bytes, router) = measured(|| CoRouter::new(512, 10, MAX_ROWS, 16).unwrap());
@@ -131,6 +152,204 @@ fn the_host_drafter_of_the_engine_allocates_nothing() {
             }
         }
         assert!(accepted > 1_000 && proposed > accepted, "{:?}: {accepted} of {proposed} drafts accepted", d.policy());
+    }
+}
+
+/// The same turn with the hybrid drafter (§7.4), and what it is asked beside the MTP drafter: how
+/// deep that one drafts, whether it makes drafts up behind a step, and what came of them.
+#[test]
+fn the_hybrid_drafter_allocates_nothing() {
+    let lookup = LookupConfig { capacity: 4_096, ..LookupConfig::default() };
+    let (_, bytes, mut d) = measured(|| HybridDrafter::new(HybridConfig { lookup, ..Default::default() }).unwrap());
+    assert_eq!((bytes as usize, d.memory_bytes()), (d.memory_bytes(), d.copies().index().memory_bytes() + 4_096), "the index and a mark per token");
+    let requests = [synth::records(3, 120, 6), synth::code(4, 300), synth::quoting(5, 600, 6, 40, 0.1), synth::prose(6, 1_500)];
+    let mut out = [0 as TokenId; 7];
+    let (mut proposed, mut accepted, mut behind) = (0usize, 0usize, 0usize);
+    for (r, (recorded, prompt)) in requests.iter().enumerate() {
+        let (n, _, ()) = measured(|| d.begin(&recorded[..*prompt]));
+        assert_eq!(n, 0, "begin");
+        let (mut pos, mut at_hand) = (*prompt, 2);
+        while pos < recorded.len() {
+            let room = 7.min(recorded.len() - pos - 1);
+            // The last request runs without the MTP drafter.
+            let mtp = (r < 3).then_some(MtpBeside { at_hand, most: 2 });
+            let (n, _, k) = measured(|| d.propose(mtp, &mut out[..room]));
+            assert_eq!(n, 0, "propose at {pos}");
+            let ok = out[..k].iter().zip(&recorded[pos..]).take_while(|(a, b)| a == b).count();
+            let emitted = &recorded[pos..pos + ok + 1];
+            let (n, _, made) = measured(|| {
+                if k == 0 {
+                    d.observe_mtp(pos % 3, pos % 3 < at_hand);
+                }
+                d.extend(emitted);
+                match (mtp, k) {
+                    (None, _) => 0,
+                    (_, 0) => d.mtp_drafts(2),
+                    _ => d.mtp_on_demand(2),
+                }
+            });
+            assert_eq!(n, 0, "the feedback at {pos}");
+            behind += (k > 0 && made > 0) as usize;
+            (proposed, accepted, pos, at_hand) = (proposed + k, accepted + ok, pos + ok + 1, made);
+        }
+    }
+    assert!(accepted > 700 && proposed > accepted && behind > 50, "{accepted} of {proposed} drafts accepted, MTP drafts on demand {behind} times");
+}
+
+/// The same turn where the drafter is told the MTP drafts and its windows take every shape (§4.5):
+/// chains that start with them, and trees.
+#[test]
+fn windows_of_every_shape_allocate_nothing() {
+    let lookup = LookupConfig { capacity: 4_096, ..LookupConfig::default() };
+    let requests = [synth::records(3, 120, 6), synth::code(4, 600), synth::quoting(5, 600, 6, 40, 0.1), synth::prose(6, 3_000)];
+    let mut tree = DraftTree::new(0);
+    for shape in [Shape::Joined, Shape::Tree] {
+        let (_, bytes, mut d) = measured(|| HybridDrafter::new(HybridConfig { lookup, shape, ..Default::default() }).unwrap());
+        assert_eq!(bytes as usize, d.memory_bytes(), "{shape:?}");
+        let (mut windows, mut branched, mut accepted) = (0usize, 0usize, 0usize);
+        for (recorded, prompt) in &requests {
+            let (n, _, ()) = measured(|| d.begin(&recorded[..*prompt]));
+            assert_eq!(n, 0, "begin");
+            let mut pos = *prompt;
+            while pos < recorded.len() {
+                let room = 7.min(recorded.len() - pos - 1);
+                // The first MTP draft is right two times in three, the second never.
+                let at_hand = [recorded[pos] + (pos % 3 == 0) as TokenId, TokenId::MAX];
+                let mtp = Some(MtpDrafts { tokens: &at_hand, most: 2 });
+                let (n, _, k) = measured(|| match shape {
+                    Shape::Tree => d.propose_tree(mtp, room, &mut tree),
+                    _ => {
+                        let mut out = [0 as TokenId; 7];
+                        let k = d.propose_chain(mtp, &mut out[..room]);
+                        tree = DraftTree::chain(recorded[pos - 1], &out[..k]).unwrap();
+                        k
+                    }
+                });
+                assert_eq!(n, 0, "{shape:?}: propose at {pos}");
+                let (mut row, mut ok) = (0, 0);
+                while let Some(next) = tree.child_with_token(row, recorded[pos + ok]) {
+                    (row, ok) = (next, ok + 1);
+                }
+                let (n, _, _) = measured(|| {
+                    if k == 0 {
+                        d.observe_mtp(ok, true);
+                    }
+                    d.extend(&recorded[pos..=pos + ok]);
+                    d.mtp_on_demand(2)
+                });
+                assert_eq!(n, 0, "{shape:?}: the feedback at {pos}");
+                (windows, branched, accepted, pos) = (windows + (k > 0) as usize, branched + (tree.jumps() > 0) as usize, accepted + ok, pos + ok + 1);
+            }
+        }
+        assert!(windows > 500 && accepted > 1_000, "{shape:?}: {windows} windows, {accepted} drafts accepted");
+        assert!((branched > 50) == (shape == Shape::Tree), "{shape:?}: {branched} of {windows} windows branched");
+    }
+}
+
+/// A batch from its first stream to its last (§7.6): admissions into used slots, steps planned over
+/// whoever is there, what they emitted, streams that end and streams that are evicted.
+#[test]
+fn a_batch_allocates_nothing() {
+    let hybrid = HybridConfig { lookup: LookupConfig { capacity: 4_096, ..LookupConfig::default() }, ..Default::default() };
+    let texts: Vec<_> =
+        (0..10).flat_map(|i| [synth::records(i, 40, 6), synth::code(i, 200), synth::quoting(i, 400, 4, 40, 0.1), synth::prose(i, 800)]).collect();
+    for packing in [Packing::Uniform, Packing::Ragged] {
+        const STREAMS: usize = 16;
+        let (_, bytes, mut c) = measured(|| {
+            let pool = DrafterPool::new(STREAMS, hybrid).unwrap();
+            Coordinator::new(pool, BatchConfig { packing, ..BatchConfig::new(STREAMS) }).unwrap()
+        });
+        assert_eq!(bytes as usize, c.memory_bytes(), "{packing:?}");
+        let mut plan = Plan::new(STREAMS);
+        // Of each stream: its text, its drafter, the position of its next token, and its MTP drafts.
+        let mut streams: [Option<(usize, Option<Lease>, usize)>; STREAMS] = [None; STREAMS];
+        let mut made = [[TokenId::MAX; 2]; STREAMS];
+        let (mut next, mut steps, mut lookup, mut mtp, mut evicted) = (0, 0usize, 0usize, 0usize, 0usize);
+        while next < texts.len() || streams.iter().any(Option::is_some) {
+            let (n, _, ()) = measured(|| {
+                for s in &mut streams {
+                    // Every third step a slot may be taken again, so that batches of all sizes run.
+                    if s.is_none() && next < texts.len() && steps % 3 == 0 {
+                        let (tokens, prompt) = &texts[next];
+                        *s = Some((next, Some(c.pool_mut().admit(&tokens[..*prompt]).unwrap()), *prompt));
+                        next += 1;
+                        break;
+                    }
+                }
+                if steps % 97 == 96 {
+                    let lost = c.pool_mut().evict_idle();
+                    for (_, lease, _) in streams.iter_mut().flatten() {
+                        *lease = lease.filter(|l| Some(*l) != lost);
+                    }
+                    evicted += 1;
+                }
+                let mut asks = [Ask { lease: None, class: 0, room: 0, mtp: None }; STREAMS];
+                let mut of = [0; STREAMS];
+                let mut n = 0;
+                for (i, (s, made)) in streams.iter().zip(&mut made).enumerate() {
+                    let Some((text, lease, at)) = *s else { continue };
+                    let ahead = &texts[text].0[at..];
+                    // The first draft is right two times in three, the second never.
+                    made[0] = ahead[0] + (at % 3 == 0) as TokenId;
+                    let left = ahead.len() - 1;
+                    asks[n] = Ask {
+                        lease,
+                        class: (text % 5 == 0) as u32,
+                        room: left.min(7),
+                        mtp: Some(MtpDrafts { tokens: &made[..left.min(2)], most: left.min(2) }),
+                    };
+                    of[n] = i;
+                    n += 1;
+                }
+                c.plan(&asks[..n], &mut plan).unwrap();
+                for p in plan.programs() {
+                    for e in plan.entries(p) {
+                        let s = &mut streams[of[e.ask]];
+                        let (text, lease, at) = s.as_mut().unwrap();
+                        let ahead = &texts[*text].0[*at..];
+                        let ok = e.window.tokens[..e.window.drafts].iter().zip(ahead).take_while(|(a, b)| a == b).count();
+                        *(if e.copies() { &mut lookup } else { &mut mtp }) += ok;
+                        *at += ok + 1;
+                        let ended = ok + 1 == ahead.len();
+                        if let Some(lease) = *lease {
+                            c.extend(lease, &ahead[..=ok]).unwrap();
+                            if ended {
+                                c.pool_mut().release(lease).unwrap();
+                            }
+                        }
+                        if ended {
+                            *s = None;
+                        }
+                    }
+                }
+            });
+            assert_eq!(n, 0, "{packing:?}: step {steps}");
+            steps += 1;
+        }
+        assert!(steps > 1_000 && lookup > 5_000 && mtp > 1_000 && evicted > 10, "{steps} steps, {lookup} and {mtp} drafts accepted, {evicted} evicted");
+        assert_eq!(c.pool().held(), 0);
+    }
+}
+
+/// The automaton the index is compared with (§3.5).
+#[test]
+fn the_suffix_automaton_allocates_nothing() {
+    let (recorded, _) = synth::code(4, 600);
+    let (_, bytes, mut a) = measured(|| SuffixAutomaton::new(recorded.len(), Occurrence::Newest).unwrap());
+    assert_eq!(bytes as usize, a.memory_bytes());
+    let mut out = [0 as TokenId; 7];
+    for _ in 0..2 {
+        let (n, _, drafted) = measured(|| {
+            a.clear();
+            let mut drafted = 0;
+            for &t in &recorded {
+                a.push(t).unwrap();
+                drafted += a.longest_match().map_or(0, |m| a.continuation(&m, &mut out));
+            }
+            drafted
+        });
+        assert_eq!(n, 0);
+        assert!(drafted > recorded.len(), "{drafted} drafts");
     }
 }
 

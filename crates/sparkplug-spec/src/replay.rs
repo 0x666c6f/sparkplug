@@ -13,12 +13,23 @@
 //!
 //! The acceptance it reports is measured on the transcript it is given. The tokens per second
 //! are the step model's and so are `[ESTIMATE]`.
+//!
+//! [`replay_hybrid`] does the same for [`HybridDrafter`]. What the MTP drafter would have drafted
+//! needs the model: [`SimulatedMtp`] stands in for it, and what depends on it is `[ESTIMATE]` too.
+//! [`replay_mtp`] is the MTP drafter alone, to compare with, and [`replay_trees`] the same drafter
+//! with windows that may branch. [`replay_batch`] runs requests side by side on the streams of a
+//! batch.
 pub use crate::drafter::DraftPolicy;
-use crate::drafter::LookupDrafter;
+use crate::drafter::{LookupDrafter, MIN_MATCH};
+use crate::hybrid::{HybridDrafter, MtpBeside, MtpDrafts, StepCosts, MAX_WINDOW_DRAFTS};
 use crate::lookup::{LookupConfig, LookupIndex, LEN_BUCKETS};
 use crate::projection::{Drafter, Head, Link, StepModel, Window};
-use crate::rng::SplitMix64;
-use crate::{SpecError, TokenId, MAX_ROWS};
+use crate::rng::{uniform_at, SplitMix64};
+use crate::tree::DraftTree;
+use crate::{Position, SpecError, TokenId, MAX_ROWS};
+
+mod batch;
+pub use batch::{replay_batch, BatchReport, Request};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ReplayConfig {
@@ -28,6 +39,8 @@ pub struct ReplayConfig {
     pub max_drafts: usize,
     pub policy: DraftPolicy,
     pub lookup: LookupConfig,
+    /// The shortest match drafted from ([`LookupDrafter::with_min_match`]).
+    pub min_match: u32,
     pub model: StepModel,
     pub head: Head,
     /// `Some`: the steps are timed at TP = 2 over this link ([`StepModel::tp2_step_ms`]).
@@ -43,6 +56,7 @@ impl ReplayConfig {
             max_drafts: 7,
             policy: DraftPolicy::Fixed,
             lookup: LookupConfig::default(),
+            min_match: MIN_MATCH,
             model: StepModel::REFERENCE,
             head: Head::Screen,
             link: None,
@@ -81,8 +95,9 @@ pub struct ReplayReport {
     pub draft_ms: f64,
     /// Modelled time of the steps without a draft (one token each).
     pub plain_ms: f64,
-    /// Steps without a draft right after a step with one. Beside the MTP drafter, as the engine
-    /// is built, such a step has no MTP drafts at hand: the step before drafted none.
+    /// Steps without a draft right after a step with one. Beside the MTP drafter such a step has
+    /// no MTP drafts at hand, because the step before made none, unless they are made on demand:
+    /// [`HybridDrafter`] asks the engine for them, [`LookupDrafter`] does not.
     pub resumes: u64,
     pub drafted: u64,
     pub accepted: u64,
@@ -135,11 +150,11 @@ impl ReplayReport {
         self.emitted as f64 * 1e3 / ms.max(f64::MIN_POSITIVE)
     }
 
-    /// [`blended_tok_s`](Self::blended_tok_s) as the engine is built, without the MTP drafter on
-    /// demand (docs/V2_SPEC_TREE.md §7.1): each step that resumes the other drafter after lookup
-    /// drafts ([`resumes`](Self::resumes)) emits one token in `resume_ms`, the drafts it runs for
-    /// the next step included `[ESTIMATE]`.
-    pub fn blended_tok_s_as_built(&self, step_ms: f64, tokens_per_step: f64, upkeep_ms: f64, resume_ms: f64) -> f64 {
+    /// [`blended_tok_s`](Self::blended_tok_s) as the engine runs [`LookupDrafter`], which has no
+    /// MTP drafts made on demand (docs/V2_SPEC_TREE.md §7.4): each step that resumes the other
+    /// drafter after lookup drafts ([`resumes`](Self::resumes)) emits one token in `resume_ms`,
+    /// the drafts it runs for the next step included `[ESTIMATE]`.
+    pub fn blended_tok_s_without_on_demand(&self, step_ms: f64, tokens_per_step: f64, upkeep_ms: f64, resume_ms: f64) -> f64 {
         let plain_tokens = (self.emitted - self.draft_tokens - self.resumes) as f64;
         let ms = self.draft_ms + self.draft_steps as f64 * upkeep_ms + self.resumes as f64 * resume_ms + plain_tokens / tokens_per_step * step_ms;
         self.emitted as f64 * 1e3 / ms.max(f64::MIN_POSITIVE)
@@ -150,7 +165,7 @@ impl ReplayConfig {
     /// The drafter this configuration replays: a fresh index, `max_drafts`, the policy over the
     /// step model's times.
     pub fn drafter(&self) -> Result<LookupDrafter, SpecError> {
-        let d = LookupDrafter::new(self.lookup, self.max_drafts)?;
+        let d = LookupDrafter::new(self.lookup, self.max_drafts)?.with_min_match(self.min_match);
         match self.policy {
             DraftPolicy::Fixed => Ok(d),
             DraftPolicy::Economic => {
@@ -242,6 +257,259 @@ pub fn replay_with(drafter: &mut LookupDrafter, tokens: &[TokenId], cfg: &Replay
         *slot = (a - observed_before[b].0, v - observed_before[b].1);
     }
     Ok(rep)
+}
+
+/// A stand-in for the stock MTP drafter, which a replay cannot run: its drafts are right with a
+/// fixed probability by depth, drawn from the position of the text they are for, so that every
+/// policy over one text meets the same drafter. A real one is right more often where the text is
+/// easy, which is where lookup drafts are right as well.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SimulatedMtp {
+    /// Of the first draft, and of the second where the first is right.
+    pub acceptance: [f32; 2],
+    pub seed: u64,
+}
+
+impl SimulatedMtp {
+    /// The acceptance of the stock drafter as SPEC.md §4.3 has it, live: 2.054 tokens per step.
+    pub const LIVE: SimulatedMtp = SimulatedMtp { acceptance: [0.6501, 0.6214], seed: 0 };
+
+    /// How many of `drafts` drafts for the tokens from `position` on are right.
+    pub fn right(&self, position: Position, drafts: usize) -> usize {
+        let held = |(i, a): (u64, &f32)| uniform_at(self.seed, 2 * position + i) < *a;
+        (0..).zip(&self.acceptance).take(drafts).take_while(|&d| held(d)).count()
+    }
+
+    /// The drafts themselves for the tokens `ahead`, the first of which is at `position`: as many as
+    /// `out` holds. One that is wrong is [`WRONG_TOKEN`](Self::WRONG_TOKEN).
+    pub fn drafts(&self, position: Position, ahead: &[TokenId], out: &mut [TokenId]) {
+        let right = self.right(position, out.len());
+        out.fill(Self::WRONG_TOKEN);
+        out[..right].copy_from_slice(&ahead[..right]);
+    }
+
+    /// No token of any vocabulary: a wrong draft of this drafter is never the lookup drafter's too.
+    pub const WRONG_TOKEN: TokenId = TokenId::MAX;
+}
+
+/// Steps whose window held drafts of one drafter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Windows {
+    pub steps: u64,
+    pub drafted: u64,
+    pub accepted: u64,
+}
+
+impl Windows {
+    fn add(&mut self, drafted: usize, accepted: usize) {
+        self.steps += 1;
+        self.drafted += drafted as u64;
+        self.accepted += accepted as u64;
+    }
+
+    /// Accepted ÷ drafted.
+    pub fn acceptance_rate(&self) -> f64 {
+        self.accepted as f64 / self.drafted.max(1) as f64
+    }
+
+    /// Tokens per step of these: the accepted drafts and one more.
+    pub fn tokens_per_step(&self) -> f64 {
+        1.0 + self.accepted as f64 / self.steps.max(1) as f64
+    }
+}
+
+/// What [`replay_hybrid`] counted, over every sequence it was given.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct HybridReport {
+    pub lookup: Windows,
+    pub mtp: Windows,
+    /// Steps without a draft: one token each.
+    pub plain: u64,
+    /// Programs that made MTP drafts behind a step of lookup drafts.
+    pub on_demand: u64,
+    /// `depths[n]`: steps with `n` lookup drafts.
+    pub depths: [u64; MAX_WINDOW_DRAFTS + 1],
+    /// Modelled time of the steps and of those programs.
+    pub ms: f64,
+}
+
+impl HybridReport {
+    pub fn steps(&self) -> u64 {
+        self.lookup.steps + self.mtp.steps + self.plain
+    }
+
+    /// Tokens the steps emitted.
+    pub fn emitted(&self) -> u64 {
+        self.steps() + self.lookup.accepted + self.mtp.accepted
+    }
+
+    pub fn tokens_per_step(&self) -> f64 {
+        self.emitted() as f64 / self.steps().max(1) as f64
+    }
+
+    /// Tokens per second under the drafter's step costs `[ESTIMATE]`.
+    pub fn tok_s(&self) -> f64 {
+        self.emitted() as f64 * 1e3 / self.ms.max(f64::MIN_POSITIVE)
+    }
+}
+
+/// Replays `tokens`, whose first `prompt_tokens` `drafter` has indexed, as the engine runs a
+/// request beside the MTP drafter, `mtp` standing in for it (docs/V2_SPEC_TREE.md §7.4): the same
+/// calls with the same arguments in the same order (`hybrid_drafter.rs` HD-11). `None` replays a
+/// request that runs without it: then only the lookup drafter drafts, and only its time is a model.
+///
+/// The first token after the prompt is the prefill's, and in no step. The counts are added to
+/// `into`; what the drafter learns stays with it, as from one request of an engine slot to the next.
+pub fn replay_hybrid(
+    drafter: &mut HybridDrafter,
+    tokens: &[TokenId],
+    prompt_tokens: usize,
+    mtp: Option<SimulatedMtp>,
+    into: &mut HybridReport,
+) -> Result<(), SpecError> {
+    let window_ms = drafter.config().costs.window_ms;
+    let mut drafts = [0 as TokenId; MAX_WINDOW_DRAFTS];
+    replay_steps(drafter, tokens, prompt_tokens, mtp, into, |d, beside, room, at| {
+        let n = d.propose(beside, &mut drafts[..room]);
+        let accepted = drafts[..n].iter().zip(&tokens[at..]).take_while(|(d, t)| d == t).count();
+        HostWindow { drafts: n, accepted, ms: window_ms[n] }
+    })
+}
+
+/// What [`replay_trees`] counted.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TreeReport {
+    /// As for chains; `lookup` are the windows of host drafts, whatever else is in them.
+    pub steps: HybridReport,
+    /// Windows with more than one path, and the rows in them whose parent is not the row before.
+    pub branched: u64,
+    pub jumps: u64,
+    /// Windows of which another path than the first one was accepted.
+    pub rescued: u64,
+}
+
+/// [`replay_hybrid`] with windows that may branch ([`HybridDrafter::propose_tree`]), on a backend
+/// that runs them. Of the drafter's [`Shape`](crate::shape::Shape), chains count as they do there.
+pub fn replay_trees(
+    drafter: &mut HybridDrafter,
+    tokens: &[TokenId],
+    prompt_tokens: usize,
+    mtp: Option<SimulatedMtp>,
+    into: &mut TreeReport,
+) -> Result<(), SpecError> {
+    let costs = drafter.config().costs;
+    let mut tree = DraftTree::new(0);
+    let TreeReport { steps, branched, jumps, rescued } = into;
+    replay_steps(drafter, tokens, prompt_tokens, mtp, steps, |d, beside, room, at| {
+        let mut ids = [0 as TokenId; MAX_WINDOW_DRAFTS];
+        let at_hand = &mut ids[..beside.map_or(0, |b| b.at_hand)];
+        if let Some(m) = mtp {
+            m.drafts(at as Position, &tokens[at..], at_hand);
+        }
+        let n = d.propose_tree(beside.map(|b| MtpDrafts { tokens: at_hand, most: b.most }), room, &mut tree);
+        let (mut row, mut accepted) = (0, 0);
+        while let Some(next) = tree.child_with_token(row, tokens[at + accepted]) {
+            (row, accepted) = (next, accepted + 1);
+        }
+        *branched += u64::from(tree.jumps() > 0);
+        *jumps += tree.jumps() as u64;
+        *rescued += u64::from(row != accepted);
+        HostWindow { drafts: n, accepted, ms: costs.window_ms[n] + tree.jumps() as f64 * costs.jump_ms }
+    })
+}
+
+/// A window of host drafts that ran; none when it holds none.
+struct HostWindow {
+    drafts: usize,
+    accepted: usize,
+    /// Without the MTP block.
+    ms: f64,
+}
+
+/// The steps of a request. `host(drafter, MTP drafter beside the step, room, position of the next
+/// token)` proposes and verifies the step's window of host drafts.
+fn replay_steps(
+    drafter: &mut HybridDrafter,
+    tokens: &[TokenId],
+    prompt_tokens: usize,
+    mtp: Option<SimulatedMtp>,
+    into: &mut HybridReport,
+    mut host: impl FnMut(&mut HybridDrafter, Option<MtpBeside>, usize, usize) -> HostWindow,
+) -> Result<(), SpecError> {
+    if prompt_tokens == 0 || prompt_tokens > tokens.len() {
+        return Err(SpecError::Config("the prompt is 1 token to the whole sequence"));
+    }
+    if prompt_tokens == tokens.len() {
+        return Ok(());
+    }
+    let cfg = *drafter.config();
+    // The most drafts the MTP drafter may make for a window that is to emit at most `left` tokens.
+    let most = |left: usize| if mtp.is_some() { left.saturating_sub(1).min(SimulatedMtp::LIVE.acceptance.len()) } else { 0 };
+    // The prefill's program drafts as a step's does, for the window behind the token it emits.
+    let mut at_hand = drafter.mtp_drafts(most(tokens.len() - prompt_tokens - 1));
+    drafter.extend(&tokens[prompt_tokens..=prompt_tokens]);
+    let mut at = prompt_tokens + 1;
+    while at < tokens.len() {
+        let left = tokens.len() - at;
+        let (k, next) = (at_hand.min(left - 1), most(left - 1));
+        let window = host(drafter, mtp.map(|_| MtpBeside { at_hand: k, most: next }), cfg.max_drafts.min(left - 1), at);
+        let accepted;
+        if window.drafts > 0 {
+            accepted = window.accepted;
+            into.lookup.add(window.drafts, accepted);
+            into.depths[window.drafts] += 1;
+            into.ms += window.ms + if mtp.is_some() { cfg.costs.track_ms } else { 0.0 };
+            drafter.extend(&tokens[at..=at + accepted]);
+            at_hand = drafter.mtp_on_demand(most(left - accepted - 1));
+            if at_hand > 0 {
+                into.on_demand += 1;
+                into.ms += at_hand as f64 * cfg.costs.draft_ms + cfg.costs.on_demand_ms;
+            }
+        } else {
+            at_hand = drafter.mtp_drafts(next);
+            accepted = mtp.map_or(0, |m| m.right(at as Position, k));
+            if k > 0 {
+                into.mtp.add(k, accepted);
+                drafter.observe_mtp(accepted, accepted < k);
+            } else {
+                into.plain += 1;
+            }
+            into.ms += cfg.costs.window_ms[k];
+            if mtp.is_some() {
+                into.ms += if at_hand > 0 { at_hand as f64 * cfg.costs.draft_ms } else { cfg.costs.track_ms };
+            }
+            drafter.extend(&tokens[at..=at + accepted]);
+        }
+        at += accepted + 1;
+    }
+    Ok(())
+}
+
+/// Replays `tokens` as the engine runs a request with the stock MTP drafter alone: two drafts in
+/// every step, `mtp` standing in for the drafter, the same accounts as [`replay_hybrid`]'s. A draft
+/// for a position is right in both replays or in neither, so what one gains on the other is not the
+/// luck of the draws.
+pub fn replay_mtp(tokens: &[TokenId], prompt_tokens: usize, mtp: SimulatedMtp, costs: &StepCosts, into: &mut HybridReport) -> Result<(), SpecError> {
+    if prompt_tokens == 0 || prompt_tokens > tokens.len() {
+        return Err(SpecError::Config("the prompt is 1 token to the whole sequence"));
+    }
+    let most = |left: usize| left.saturating_sub(1).min(mtp.acceptance.len());
+    // The first token is the prefill's, whose program makes the drafts of the first step.
+    let mut at = prompt_tokens + 1;
+    let mut at_hand = most(tokens.len().saturating_sub(at));
+    while at < tokens.len() {
+        let left = tokens.len() - at;
+        let (k, next) = (at_hand.min(left - 1), most(left - 1));
+        let accepted = mtp.right(at as Position, k);
+        if k > 0 {
+            into.mtp.add(k, accepted);
+        } else {
+            into.plain += 1;
+        }
+        into.ms += costs.window_ms[k] + if next > 0 { next as f64 * costs.draft_ms } else { costs.track_ms };
+        (at, at_hand) = (at + accepted + 1, next);
+    }
+    Ok(())
 }
 
 /// How often the first lookup draft is the next token, position by position and whatever K is:
@@ -376,6 +644,8 @@ pub mod synth {
 mod tests {
     use super::*;
     use crate::drafter::economic_prefix;
+    use crate::hybrid::HybridConfig;
+    use crate::shape::Shape;
 
     fn run(seq: &synth::Sequence, policy: DraftPolicy) -> ReplayReport {
         replay(&seq.0, &ReplayConfig { policy, ..ReplayConfig::new(seq.1) }).unwrap()
@@ -432,6 +702,10 @@ mod tests {
         check_accounts(&rep, &s);
         // Random tokens of a 50,000-token vocabulary: a bigram repeats by chance a few times.
         assert!(rep.coverage() < 0.01 && rep.mean_a() < 1.01, "{rep:?}");
+        // Behind single tokens, which repeat by chance one time in twenty, nothing is accepted.
+        let one = replay(&s.0, &ReplayConfig { min_match: 1, ..ReplayConfig::new(s.1) }).unwrap();
+        check_accounts(&one, &s);
+        assert!(one.coverage() > 0.04 && one.accepted == rep.accepted && one.tok_s() < 0.98 * rep.tok_s(), "{one:?}");
         // Then the step is the K = 0 step and the rate its rate.
         let k0 = StepModel::REFERENCE.tok_s(&Window::chain(0), Drafter::None, Head::Screen, 1.0);
         assert!((rep.tok_s() - k0).abs() < 1.0, "{} against {k0}", rep.tok_s());
@@ -450,7 +724,7 @@ mod tests {
         // step of one token.
         assert!(rep.resumes > 30 && rep.resumes <= 41, "{}", rep.resumes);
         let resume_ms = 14.19 + 2.0 * upkeep;
-        let built = rep.blended_tok_s_as_built(19.31, 2.054, upkeep, resume_ms);
+        let built = rep.blended_tok_s_without_on_demand(19.31, 2.054, upkeep, resume_ms);
         assert!((ms(built) - ms(with) - rep.resumes as f64 * (resume_ms - 19.31 / 2.054)).abs() < 1e-6);
         assert!(built < with);
     }
@@ -489,9 +763,99 @@ mod tests {
         assert!((two.step_ms(2) - 11.11).abs() < 0.01 && (one.step_ms(2) - 17.61).abs() < 0.01);
     }
 
+    fn hybrid(seq: &synth::Sequence, max_drafts: usize, mtp: Option<SimulatedMtp>) -> HybridReport {
+        let mut d = HybridDrafter::new(HybridConfig { max_drafts, ..HybridConfig::default() }).unwrap();
+        d.begin(&seq.0[..seq.1]);
+        let mut rep = HybridReport::default();
+        replay_hybrid(&mut d, &seq.0, seq.1, mtp, &mut rep).unwrap();
+        // The prefill's token is in no step.
+        assert_eq!(rep.emitted() as usize, seq.0.len() - seq.1 - 1);
+        assert!(rep.on_demand <= rep.lookup.steps && rep.depths[max_drafts + 1..].iter().all(|&n| n == 0));
+        let drafts = |of: &[u64]| of.iter().zip(0u64..).map(|(&steps, n)| steps * n).sum::<u64>();
+        assert_eq!((rep.depths.iter().sum::<u64>(), drafts(&rep.depths)), (rep.lookup.steps, rep.lookup.drafted));
+        rep
+    }
+
+    #[test]
+    fn the_hybrid_drafter_leaves_new_text_to_the_mtp_drafter() {
+        let s = synth::prose(4, 50_000);
+        let rep = hybrid(&s, 7, Some(SimulatedMtp::LIVE));
+        // SPEC.md §4.3: 65.0 % of first drafts, 62.1 % of second ones, 2.054 tokens per 19.31 ms.
+        assert!(rep.lookup.steps * 100 < rep.steps(), "{rep:?}");
+        assert!((rep.mtp.tokens_per_step() - 2.054).abs() < 0.02 && (rep.tok_s() - 106.4).abs() < 1.0, "{} tok/s", rep.tok_s());
+        // The MTP drafter alone, over the same draws. The two part where the hybrid drafter drafts
+        // less than two deep or takes a step, and meet again at the next position both stand at.
+        let mut mtp = HybridReport::default();
+        replay_mtp(&s.0, s.1, SimulatedMtp::LIVE, &StepCosts::default(), &mut mtp).unwrap();
+        assert_eq!((mtp.emitted(), mtp.lookup.steps, mtp.on_demand), (rep.emitted(), 0, 0));
+        assert!((mtp.mtp.tokens_per_step() - 2.054).abs() < 0.02 && (mtp.tok_s() - 106.4).abs() < 1.0, "{} tok/s", mtp.tok_s());
+        assert!((rep.tok_s() / mtp.tok_s() - 1.0).abs() < 0.002, "{} tok/s against {}", rep.tok_s(), mtp.tok_s());
+        // Without it every token is a plain step.
+        let alone = hybrid(&s, 7, None);
+        assert_eq!((alone.mtp.steps, alone.on_demand), (0, 0));
+        assert!((alone.tok_s() - 70.5).abs() < 0.5, "{} tok/s", alone.tok_s());
+    }
+
+    #[test]
+    fn the_hybrid_drafter_drafts_copies_deep_and_beats_the_gate_it_replaces() {
+        let resume_ms = 14.19 + 2.0 * 0.85;
+        // Copies without a change leave the gate little to lose; those that break do. They are
+        // drafted as deep as the window goes, and in the records up to the next field that varies.
+        let quotes = |noise| synth::quoting(1, 2_000, 40, 48, noise);
+        for (seq, gain, deep) in [(quotes(0.0), 1.04, 6.9), (quotes(0.1), 1.15, 6.8), (synth::records(2, 60, 8), 1.2, 5.9)] {
+            let gate = ReplayConfig::new(seq.1);
+            let beside: Vec<f64> = (0..=7).map(|n| gate.step_ms(n) + if n > 0 { gate.draft_step_ms() } else { 0.0 }).collect();
+            let mut d = LookupDrafter::new(gate.lookup, 7).unwrap().economic_over(&beside, 106.4).unwrap();
+            d.begin(&seq.0[..seq.1]);
+            let before = replay_with(&mut d, &seq.0, &gate).unwrap().blended_tok_s_without_on_demand(19.31, 2.054, gate.draft_step_ms(), resume_ms);
+            let rep = hybrid(&seq, 7, Some(SimulatedMtp::LIVE));
+            assert!(rep.tok_s() > gain * before, "{} tok/s against {before}", rep.tok_s());
+            assert!(rep.lookup.drafted as f64 > deep * rep.lookup.steps as f64, "{:?}", rep.depths);
+        }
+    }
+
+    #[test]
+    fn trees_are_accounted_for_like_chains() {
+        let replay = |seq: &synth::Sequence, shape, mtp| {
+            let mut d = HybridDrafter::new(HybridConfig { shape, ..Default::default() }).unwrap();
+            let mut r = TreeReport::default();
+            d.begin(&seq.0[..seq.1]);
+            replay_trees(&mut d, &seq.0, seq.1, mtp, &mut r).unwrap();
+            r
+        };
+        for seq in [synth::records(2, 60, 8), synth::code(3, 600), synth::quoting(1, 2_000, 40, 48, 0.05)] {
+            for mtp in [None, Some(SimulatedMtp::LIVE)] {
+                let chains = replay(&seq, Shape::Chain, mtp);
+                assert_eq!(chains, TreeReport { steps: hybrid(&seq, MAX_WINDOW_DRAFTS, mtp), ..Default::default() }, "chains are the other replay's");
+                let joined = replay(&seq, Shape::Joined, mtp);
+                assert_eq!((joined.steps.emitted(), joined.branched), (chains.steps.emitted(), 0));
+                assert!(mtp.is_none() || joined != chains, "the simulated drafter's drafts are in some of its windows");
+                let trees = replay(&seq, Shape::Tree, mtp);
+                assert_eq!(trees.steps.emitted(), chains.steps.emitted());
+                assert!(trees.jumps >= trees.branched && trees.branched >= trees.rescued && trees.steps.lookup.steps >= trees.branched, "{trees:?}");
+                assert!(trees.rescued > 0, "{trees:?}");
+            }
+        }
+        // The simulated drafter's drafts by their tokens.
+        let ahead = [5, 6, 7];
+        for position in 0..200 {
+            let mut ids = [0; 2];
+            SimulatedMtp::LIVE.drafts(position, &ahead, &mut ids);
+            let right = ids.iter().zip(&ahead).take_while(|(a, b)| a == b).count();
+            assert_eq!(right, SimulatedMtp::LIVE.right(position, 2));
+            assert!(ids[right..].iter().all(|&t| t == SimulatedMtp::WRONG_TOKEN));
+        }
+    }
+
     #[test]
     fn bad_inputs_are_refused() {
         let s = synth::prose(1, 100);
+        let mut d = HybridDrafter::new(HybridConfig::default()).unwrap();
+        let mut rep = HybridReport::default();
+        assert!([0, 101].iter().all(|&p| replay_hybrid(&mut d, &s.0, p, None, &mut rep).is_err()));
+        assert!(replay_hybrid(&mut d, &s.0, 100, None, &mut rep).is_ok() && rep == HybridReport::default());
+        let mut mtp = |p| replay_mtp(&s.0, p, SimulatedMtp::LIVE, &StepCosts::default(), &mut rep);
+        assert!(mtp(0).is_err() && mtp(101).is_err() && mtp(100).is_ok() && rep == HybridReport::default());
         assert!(replay(&s.0, &ReplayConfig::new(0)).is_err() && replay(&s.0, &ReplayConfig::new(101)).is_err());
         assert!(replay(&s.0, &ReplayConfig { max_drafts: 64, ..ReplayConfig::new(10) }).is_err());
         assert!(next_token_hits(&s.0, 0, LookupConfig::default()).is_err());

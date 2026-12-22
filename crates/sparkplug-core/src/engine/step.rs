@@ -24,18 +24,20 @@
 //! for the tokens after its last one, and a proposal becomes the window — `window_ids[1…K]`,
 //! written with the control block — of a step that runs no draft step (the drafter program
 //! `Off`, or `Track` while the request keeps its MTP block's KV rows). Verification and the
-//! commit are those of every window.
+//! commit are those of every window. When the host drafter has nothing for the step after, it can
+//! ask for the MTP drafts such a step did not make: the drafter's half of the same step's program
+//! runs once more, this time with its draft steps ([`Runner::draft_on_demand`]).
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use smallvec::SmallVec;
 
 use super::batch::BatchPlan;
-use super::draft::{host_k_for_batch, HostDrafter, HostDrafterFactory};
+use super::draft::{host_k_for_batch, window_ks, HostDrafter, HostDrafterFactory, MtpWindow};
 use super::fifo::{Next, Queued};
 use super::prefill::{pass_rows, Turns};
 use super::*;
@@ -73,11 +75,13 @@ struct Runner {
     resident: Option<RequestId>,
     /// `DeviceCaps::in_graph_stochastic` of the backend.
     stochastic_in_graph: bool,
-    /// The largest K a step runs with: the architecture's, or 0 on a backend whose kernels do
-    /// not run the drafter's program (`DeviceCaps::mtp_drafter`).
+    /// The largest K a step runs with: the architecture's, within the rows the backend computes
+    /// exactly, or 0 on a backend whose kernels do not run the drafter's program
+    /// ([`window_ks`]).
     k_max: u8,
     /// The largest K of a host window: `EngineConfig::host_drafts` within the architecture's
-    /// windows, or 0 without a host drafter or on a backend whose kernels cannot verify drafts.
+    /// windows and the backend's rows, or 0 without a host drafter or on a backend whose kernels
+    /// cannot verify drafts.
     host_k_max: u8,
     /// The host drafters no active request holds: one per request the engine can hold active,
     /// built at start-up and lent at admission.
@@ -286,6 +290,16 @@ impl Active {
     fn state(&self, sh: &Shared, s: RequestState) {
         sh.transition(self.q.id, s);
     }
+    /// `drafter` with as many draft steps as the host drafter lets the MTP drafter run.
+    fn mtp_depth(&mut self, drafter: Drafter) -> Drafter {
+        match (drafter, self.host.as_mut()) {
+            (Drafter::Draft(most), Some(h)) => match h.mtp_drafts(most).min(most) {
+                0 => Drafter::Track,
+                n => Drafter::Draft(n),
+            },
+            _ => drafter,
+        }
+    }
     fn mode(&self, lossy: bool) -> Mode {
         Mode::of(self.tr.k_max, lossy)
     }
@@ -336,8 +350,11 @@ impl Runner {
                 spec.max_window_k, spec.max_k, geom.ring_entries
             )));
         }
-        // The largest window: the MTP drafter's or the host's.
-        let limits = Limits { max_prefill_rows: cfg.max_prefill_rows, max_step_rows: 1 + spec.max_window_k as u32, max_context: cfg.max_context };
+        // The largest window: the MTP drafter's or the host's, within the rows the backend
+        // computes exactly. The program refuses a step of more rows than it has scratch for, so
+        // no window the kernels would compute differently can run, whoever asks for it.
+        let max_step_rows = (1 + spec.max_window_k as u32).min(backend.max_window_rows()).max(1);
+        let limits = Limits { max_prefill_rows: cfg.max_prefill_rows, max_step_rows, max_context: cfg.max_context };
         let mut scratch = ScratchMap { control, ..Default::default() };
         for (name, bytes) in arch.scratch_plan(&limits).buffers {
             scratch.buffers.insert(name, backend.alloc(bytes, MemClass::Scratch)?);
@@ -347,12 +364,8 @@ impl Runner {
         let stochastic_in_graph = backend.caps().in_graph_stochastic;
         // The drafter's program and the screened head use kernel operations a backend may lack
         // (docs/M2_NOTES.md): without them a device runs K = 0, or the full head.
-        let (drafter, head_screen) = (backend.caps().mtp_drafter, backend.caps().head_screen);
-        let k_max = if drafter { spec.max_k } else { 0 };
-        let host_k_max = match &host {
-            Some(_) if drafter => cfg.host_drafts.max_k.min(spec.max_window_k),
-            _ => 0,
-        };
+        let head_screen = backend.caps().head_screen;
+        let (k_max, host_k_max) = window_ks(&spec, backend.as_ref(), host.is_some().then_some(cfg.host_drafts.max_k));
         let drafters = match &host {
             Some(build) if host_k_max > 0 => (0..slots).map(|_| build()).collect(),
             _ => vec![],
@@ -811,6 +824,7 @@ impl Runner {
         // (CUDA_KERNELS.md K14). A draw that does not fit its working set is the host's, as is
         // every token of a request the host samples.
         let mut host = a.sampler.site() == SamplerSite::Host;
+        let drafter = a.mtp_depth(drafter);
         if !host {
             self.bound.emit_first(rows, FirstToken { sample: true, drafter }, self.backend.as_mut())?;
             self.backend.sync()?;
@@ -878,10 +892,15 @@ impl Runner {
         // the room in the slot allow.
         let left = Self::tokens_left(a);
         let k_policy = self.k_of(a, plan.batch_size());
+        let mtp_k = if self.room_to_speculate(a.ctl.position) { a.drafts.min(k_policy).min((left - 1).min(u8::MAX as u32) as u8) } else { 0 };
+        let mtp_next = self.drafter_for(a, k_policy, left, a.ctl.position);
         let room = self.host_room(a, plan.batch_size(), left) as usize;
         let mut proposal = [0 as TokenId; WindowLimits::MAX_ROWS as usize - 1];
         let proposed = match a.host.as_mut() {
-            Some(h) if room > 0 => h.propose(&mut proposal[..room]).min(room),
+            Some(h) if room > 0 => {
+                let mtp = a.speculates.then(|| MtpWindow { drafts: &a.ctl.window_ids[1..=mtp_k as usize], most: mtp_next.drafts() });
+                h.propose_beside(mtp, &mut proposal[..room]).min(room)
+            }
             _ => 0,
         };
         let (k, drafter) = if proposed > 0 {
@@ -890,8 +909,7 @@ impl Runner {
             // with it in other steps.
             (proposed as u8, if a.speculates { Drafter::Track } else { Drafter::Off })
         } else {
-            let k = if self.room_to_speculate(a.ctl.position) { a.drafts.min(k_policy).min((left - 1).min(u8::MAX as u32) as u8) } else { 0 };
-            (k, self.drafter_for(a, k_policy, left, a.ctl.position))
+            (mtp_k, a.mtp_depth(mtp_next))
         };
         let rows = 1 + k as u32;
         // The control block names the window; the host writes it when the window changes, and
@@ -961,7 +979,7 @@ impl Runner {
             }
             ctl
         };
-        let dur = t.elapsed();
+        let mut dur = t.elapsed();
         a.ctl = ctl;
         a.drafts = drafter.drafts();
         a.timings.steps += 1;
@@ -981,12 +999,19 @@ impl Runner {
         let ids: SmallVec<[TokenId; 8]> = ctl.emit_ids[..n_emit].iter().copied().collect();
         a.emitted.extend_from_slice(&ids);
         let n_acc = ctl.n_acc.min(k as u32) as u8;
+        let stopped = ctl.flags_out & CTL_STOP_HIT != 0;
         if let Some(h) = a.host.as_mut() {
+            // A stop token ends the request: the draft after it was not refused.
+            let refused = n_acc < k && !stopped;
             if proposed > 0 {
-                // A stop token ends the request: the draft after it was not refused.
-                h.observe(proposed, n_acc as usize, n_acc < k && ctl.flags_out & CTL_STOP_HIT == 0);
+                h.observe(proposed, n_acc as usize, refused);
+            } else if k > 0 {
+                h.observe_mtp(k as usize, n_acc as usize, refused);
             }
             h.extend(&ids);
+        }
+        if proposed > 0 && a.speculates && !stopped {
+            dur += self.draft_on_demand(sh, a, &pre, k_policy)?;
         }
         sh.stat(|s| {
             s.steps += 1;
@@ -1012,6 +1037,8 @@ impl Runner {
                 a.tr.accepted[p] += acc[p];
             }
         }
+        // So does the record's K: a window of host drafts is one of K = 0 with more rows than one.
+        let shape = if proposed > 0 { StepShapeWord { k: 0, ..shape } } else { shape };
         a.tr.committed += 1 + n_acc as u64;
         a.tr.candidates += candidates;
         a.tr.step_us.push(dur.as_micros() as u64);
@@ -1019,10 +1046,47 @@ impl Runner {
         sh.tel.head_step(screened);
         sh.tel.step(a.mode(self.lossy), a.q.id.0, a.slot, t, dur, pre.position, shape, candidates);
         a.emit(sh, ids, logprobs)?;
-        if ctl.flags_out & CTL_STOP_HIT != 0 {
+        if stopped {
             return Ok(Some(FinishReason::Stop));
         }
         Ok(self.budget_left(a))
+    }
+
+    /// MTP drafts behind a step of host drafts, which made none: as many as the host drafter asks
+    /// for ([`HostDrafter::mtp_on_demand`]) and the next window can verify. `a.ctl` is the control
+    /// block after the step and `pre` the one the step started from. Returns the time it took.
+    ///
+    /// The drafter reads the readout of the window's rows and the tokens sampled for them, which
+    /// the step left and nothing has overwritten: what runs is the drafter's half of the step's
+    /// own program, as it runs behind host-sampled tokens ([`Self::verify`]). It writes the MTP
+    /// block's KV rows of the window again, with the same values, and verifies the window again,
+    /// with the same result; the drafts follow the token the step emitted last.
+    fn draft_on_demand(&mut self, sh: &Shared, a: &mut Active, pre: &SpkStepCtl, k_policy: u8) -> Result<Duration, Stop> {
+        let most = k_policy.min(Self::tokens_left(a).saturating_sub(1).min(u8::MAX as u32) as u8);
+        if most == 0 || !self.room_to_speculate(a.ctl.position) {
+            return Ok(Duration::ZERO);
+        }
+        let n = a.host.as_mut().map_or(0, |h| h.mtp_on_demand(most)).min(most);
+        if n == 0 {
+            return Ok(Duration::ZERO);
+        }
+        let t = Instant::now();
+        let done = a.ctl;
+        self.write_ctl(&SpkStepCtl { active_routes: done.active_routes, ..*pre })?;
+        self.run_step(sh, StepShape { k: pre.k_drafts as u8, head: HeadMode::Full, part: StepPart::DraftOnly, drafter: Drafter::Draft(n) })?;
+        self.backend.sync()?;
+        let ctl = self.ctl_after()?;
+        // The tokens are committed: a second verification that came to another end would leave
+        // the slot at a position they did not reach.
+        let end = |c: &SpkStepCtl| (c.n_emit, c.n_acc, c.commit_row, c.position, c.context_len, c.ring_base, c.window_ids[0]);
+        let emitted = ..done.n_emit as usize;
+        if end(&ctl) != end(&done) || ctl.emit_ids[emitted] != done.emit_ids[emitted] {
+            return Err(Stop::Fatal(EngineError::Device("the drafter behind a step verified its window differently".into())));
+        }
+        a.ctl = ctl;
+        a.drafts = n;
+        sh.stat(|s| s.mtp_on_demand += 1);
+        Ok(t.elapsed())
     }
 
     /// The audit of a screened step (`--head-audit`): the tokens K14 emitted from the screen's

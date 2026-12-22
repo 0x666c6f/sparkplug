@@ -4,13 +4,15 @@
 use std::hint::black_box;
 use std::time::Instant;
 
+use sparkplug_spec::automaton::{Occurrence, SuffixAutomaton};
+use sparkplug_spec::batch::MAX_ENTRIES;
 use sparkplug_spec::coroute::{CoRoutePolicy, CoRouter, ExpertFormat, RouterConfig};
 use sparkplug_spec::lookup::{LookupConfig, LookupIndex};
 use sparkplug_spec::replay::synth;
 use sparkplug_spec::rng::SplitMix64;
 use sparkplug_spec::tree::{DraftTree, Sources, SpkTreeWindow, TreeBuilder};
 use sparkplug_spec::verify::{gumbel_top_k, sample_children, DraftDists, Row, Rule, SamplingParams, SparseRows, StepState, Verifier, VerifyInput};
-use sparkplug_spec::{TokenId, MAX_ROWS};
+use sparkplug_spec::{Ask, BatchConfig, Coordinator, DrafterPool, HybridConfig, HybridDrafter, Lease, MtpDrafts, Packing, Plan, Shape, TokenId, MAX_ROWS};
 
 const EXPERTS: usize = 512;
 const TOP_K: usize = 10;
@@ -74,6 +76,111 @@ fn fresh_index(prompt: &[TokenId]) -> LookupIndex {
     ix
 }
 
+/// Two MTP drafts for the tokens `ahead`: the first is right every other time.
+fn mtp_drafts(ahead: &[TokenId], at: usize) -> [TokenId; 2] {
+    [if at & 1 == 1 { ahead[0] } else { TokenId::MAX }, TokenId::MAX]
+}
+
+/// A request on the hybrid drafter, step after step as the engine runs it: `text` is its prompt
+/// and then the tokens it emits.
+struct Turns<'a> {
+    drafter: HybridDrafter,
+    text: &'a [TokenId],
+    at: usize,
+    at_hand: usize,
+    window: DraftTree,
+    lookup_steps: u64,
+    tokens: u64,
+}
+
+impl<'a> Turns<'a> {
+    fn new(text: &'a [TokenId], prompt: usize, shape: Shape) -> Self {
+        let mut drafter = HybridDrafter::new(HybridConfig { shape, ..Default::default() }).unwrap();
+        drafter.begin(&text[..prompt]);
+        Turns { drafter, text, at: prompt, at_hand: 2, window: DraftTree::new(0), lookup_steps: 0, tokens: 0 }
+    }
+
+    /// Everything the host does for the drafter in one step.
+    fn step(&mut self) {
+        let ahead = &self.text[self.at..];
+        let drafts = mtp_drafts(ahead, self.at);
+        let mtp = Some(MtpDrafts { tokens: &drafts[..self.at_hand], most: 2 });
+        let mut out = [0; 7];
+        let (n, mut accepted) = if self.drafter.config().shape == Shape::Tree {
+            let n = self.drafter.propose_tree(mtp, 7, &mut self.window);
+            let (mut row, mut accepted) = (0, 0);
+            while let Some(next) = self.window.child_with_token(row, ahead[accepted]).filter(|_| n > 0) {
+                (row, accepted) = (next, accepted + 1);
+            }
+            (n, accepted)
+        } else {
+            let n = self.drafter.propose_chain(mtp, &mut out);
+            (n, out[..n].iter().zip(ahead).take_while(|(a, b)| a == b).count())
+        };
+        if n == 0 {
+            accepted = (self.at & 1).min(self.at_hand);
+            self.drafter.observe_mtp(accepted, accepted < self.at_hand);
+        }
+        self.drafter.extend(&ahead[..=accepted]);
+        self.at_hand = if n > 0 { self.drafter.mtp_on_demand(2) } else { self.drafter.mtp_drafts(2) };
+        self.at += accepted + 1;
+        self.lookup_steps += (n > 0) as u64;
+        self.tokens += accepted as u64 + 1;
+    }
+}
+
+/// The streams of a batch, each with a text of its own, step after step.
+struct Batch<'a> {
+    coordinator: Coordinator,
+    plan: Plan,
+    texts: &'a [Vec<TokenId>],
+    leases: Vec<Lease>,
+    at: [usize; MAX_ENTRIES],
+    at_hand: usize,
+    lookup_windows: u64,
+    tokens: u64,
+}
+
+impl<'a> Batch<'a> {
+    const PROMPT: usize = 2_000;
+
+    fn new(texts: &'a [Vec<TokenId>], packing: Packing) -> Self {
+        let mut pool = DrafterPool::new(texts.len(), HybridConfig::default()).unwrap();
+        let leases = texts.iter().map(|t| pool.admit(&t[..Self::PROMPT]).unwrap()).collect();
+        let coordinator = Coordinator::new(pool, BatchConfig { packing, ..BatchConfig::new(texts.len()) }).unwrap();
+        let plan = Plan::new(texts.len());
+        Batch { coordinator, plan, texts, leases, at: [Self::PROMPT; MAX_ENTRIES], at_hand: 2, lookup_windows: 0, tokens: 0 }
+    }
+
+    /// What the step of all streams runs.
+    fn plan(&mut self) {
+        let mut drafts = [[0; 2]; MAX_ENTRIES];
+        for ((drafts, text), &at) in drafts.iter_mut().zip(self.texts).zip(&self.at) {
+            *drafts = mtp_drafts(&text[at..], at);
+        }
+        let ask =
+            |i: usize| Ask { lease: self.leases.get(i).copied(), class: 0, room: 7, mtp: Some(MtpDrafts { tokens: &drafts[i][..self.at_hand], most: 2 }) };
+        let asks: [Ask<'_>; MAX_ENTRIES] = std::array::from_fn(ask);
+        self.coordinator.plan(&asks[..self.texts.len()], &mut self.plan).unwrap();
+    }
+
+    /// Everything the host does for the drafters of all streams in one step.
+    fn step(&mut self) {
+        self.plan();
+        for p in self.plan.programs() {
+            for e in self.plan.entries(p) {
+                let ahead = &self.texts[e.ask][self.at[e.ask]..];
+                let accepted = e.window.tokens[..e.window.drafts].iter().zip(ahead).take_while(|(a, b)| a == b).count();
+                self.coordinator.extend(self.leases[e.ask], &ahead[..=accepted]).unwrap();
+                self.at[e.ask] += accepted + 1;
+                self.lookup_windows += e.copies() as u64;
+                self.tokens += accepted as u64 + 1;
+            }
+            self.at_hand = p.mtp.unwrap_or(0);
+        }
+    }
+}
+
 fn main() {
     println!("{:<62} {:>11} {:>11}", "ns per call", "median", "best");
 
@@ -81,7 +188,7 @@ fn main() {
     let (records, _) = synth::records(1, 4_000, 8);
     let (quoted, prompt) = synth::quoting(2, 8_000, 400, 48, 0.02);
     let (code, _) = synth::code(3, 20_000);
-    bench("lookup: push (orders 2, 4, 8)", records.len() as u64, || fresh_index(&[]), |ix, i| ix.push(records[i as usize]));
+    bench("lookup: push (orders 1, 2, 4)", records.len() as u64, || fresh_index(&[]), |ix, i| ix.push(records[i as usize]));
     let mut chain = [(0, 0.0f32); 7];
     let (per_token, ix) = bench(
         "lookup: push and a 7-draft query, quoted text",
@@ -114,6 +221,85 @@ fn main() {
         100.0 * s.hits as f64 / s.queries as f64,
         s.chain_steps as f64 / s.queries as f64
     );
+
+    // The other way to find the longest match, on the part of a text it has room for. Then what a push
+    // of either can cost: in a run of one token, and where a token that thousands of others followed
+    // comes up in a new place.
+    let automaton = |text: &[TokenId]| {
+        let mut all = SuffixAutomaton::new(1 << 16, Occurrence::Newest).unwrap();
+        text.iter().for_each(|&t| all.push(t).unwrap());
+        all
+    };
+    let mut drafts = [0; 7];
+    for (name, text, prompt) in [("quoted text", &quoted[..], prompt), ("code", &code[..code.len().min(1 << 16)], 0)] {
+        bench(
+            &format!("automaton: push and a 7-draft query, {name}"),
+            (text.len() - prompt) as u64,
+            || automaton(&text[..prompt]),
+            |all, i| {
+                all.push(text[prompt + i as usize]).unwrap();
+                black_box(all.longest_match().map(|m| all.continuation(&m, &mut drafts)));
+            },
+        );
+    }
+    let run = vec![7; 8_192];
+    bench("lookup: push, 8,192 tokens into a run of one token", 1, || fresh_index(&run), |ix, _| ix.push(7));
+    bench("automaton: push, 8,192 tokens into a run of one token", 1, || automaton(&run), |all, _| all.push(7).unwrap());
+    let fan: Vec<TokenId> = (0..10_000).flat_map(|i| [1, 2, 100 + i]).collect();
+    bench("lookup: push of a token that 10,000 others followed", 1, || fresh_index(&fan), |ix, _| ix.push(2));
+    bench("automaton: push of a token that 10,000 others followed", 1, || automaton(&fan), |all, _| all.push(2).unwrap());
+
+    // The hybrid drafter takes a prompt: it looks every token up before it pushes it.
+    let mut drafter = HybridDrafter::new(HybridConfig::default()).unwrap();
+    for (name, text) in [("records", &records), ("code", &code), ("a document", &quoted)] {
+        // A prompt of the benchmark's length, 5,633 tokens.
+        let (ns, _) = bench(&format!("hybrid: begin a prompt of 5,633 tokens, {name}"), 20, || (), |_, _| drafter.begin(&text[..5_633]));
+        println!("    {:.0} ns per token", ns / 5_633.0);
+    }
+    // The hybrid drafter's whole turn, per step.
+    for shape in [Shape::Chain, Shape::Joined, Shape::Tree] {
+        for (name, text, prompt) in [("quoted text", &quoted, prompt), ("records", &records, 2_000), ("code", &code, 20_000)] {
+            // Every step emits at most 8 tokens: these many stay inside the text.
+            let steps = ((text.len() - prompt - 8) / 8) as u64;
+            let (_, t) = bench(&format!("hybrid: a step's turn, {name}, {shape:?}"), steps, || Turns::new(text, prompt, shape), |t, _| t.step());
+            println!(
+                "    {:.0} % of the steps ran lookup drafts, {:.2} tokens per step",
+                100.0 * t.lookup_steps as f64 / steps as f64,
+                t.tokens as f64 / steps as f64
+            );
+        }
+    }
+
+    // The coordinator's, for all streams of a batch: a quarter of them of every kind of text.
+    let texts: Vec<Vec<TokenId>> = (0..MAX_ENTRIES as u64)
+        .map(|i| match i % 4 {
+            0 => synth::records(i, 1_200, 8).0,
+            1 => synth::quoting(i, 8_000, 400, 48, 0.02).0,
+            2 => synth::code(i, 6_000).0,
+            _ => synth::prose(i, 9_000).0,
+        })
+        .collect();
+    let steps = texts.iter().map(|t| (t.len() - Batch::PROMPT - 8) / 8).min().unwrap() as u64;
+    for packing in [Packing::Uniform, Packing::Ragged] {
+        for streams in [1, 4, 8, 16] {
+            let texts = &texts[..streams];
+            let (ns, b) = bench(&format!("batch: a step of {streams} streams, {packing:?}"), steps, || Batch::new(texts, packing), |b, _| b.step());
+            println!(
+                "    {:.0} ns per stream; {:.0} % of the windows held lookup drafts, {:.2} tokens per stream",
+                ns / streams as f64,
+                100.0 * b.lookup_windows as f64 / (steps * streams as u64) as f64,
+                b.tokens as f64 / (steps * streams as u64) as f64
+            );
+            // With every drafter's offer known, what is left is the choice of windows and programs.
+            let known = || {
+                let mut b = Batch::new(texts, packing);
+                (0..steps / 2).for_each(|_| b.step());
+                b.plan();
+                b
+            };
+            bench(&format!("batch: the plan alone, {streams} streams, {packing:?}"), 2_000, known, |b, _| b.plan());
+        }
+    }
 
     // The window: seven lookup drafts, two drafts of another drafter and two alternatives, merged,
     // ranked and laid out; then the record a device reads. The index stands inside a quote.

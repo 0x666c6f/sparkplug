@@ -16,11 +16,13 @@ mod k14;
 pub mod k15;
 mod k16;
 pub mod mem;
+mod tree;
 
 use std::collections::BTreeMap;
 
 use crate::backend::*;
 use crate::error::BackendError;
+use crate::tree::TreeCall;
 use crate::weights::HostRegion;
 pub use mem::Mem;
 
@@ -29,6 +31,7 @@ pub use mem::Mem;
 enum Op {
     Call(Box<OwnedCall>),
     Dense(Box<OwnedDense>),
+    Tree(Box<tree::OwnedTree>),
     Copy(BufSlice, BufSlice),
 }
 
@@ -182,6 +185,11 @@ impl ReferenceBackend {
             DenseCall::GqaAttend(a) => k16::gqa_attend(&mut self.mem, a),
         }
     }
+
+    fn execute_tree(&mut self, call: &TreeCall<'_>) -> Result<(), BackendError> {
+        *self.launches.entry(call.family()).or_default() += 1;
+        tree::execute(&mut self.mem, call)
+    }
 }
 
 impl Backend for ReferenceBackend {
@@ -234,6 +242,7 @@ impl Backend for ReferenceBackend {
             match op {
                 Op::Call(c) => self.execute(&c.as_call())?,
                 Op::Dense(c) => self.execute_dense(&c.as_call())?,
+                Op::Tree(c) => self.execute_tree(&c.as_call())?,
                 Op::Copy(d, s) => self.mem.copy(d.dev, s.dev, s.bytes)?,
             }
         }
@@ -260,6 +269,21 @@ impl Backend for ReferenceBackend {
             return Ok(());
         }
         self.execute_dense(call)
+    }
+    /// Every row is computed on its own, whatever the launch holds: a window is as long as the
+    /// step control block allows.
+    fn max_window_rows(&self) -> u32 {
+        crate::arch::WindowLimits::MAX_ROWS
+    }
+    fn has_tree_kernels(&self) -> bool {
+        true
+    }
+    fn launch_tree(&mut self, call: &TreeCall<'_>) -> Result<(), BackendError> {
+        if let Some(rec) = &mut self.recording {
+            rec.push(Op::Tree(Box::new(tree::OwnedTree::from(call))));
+            return Ok(());
+        }
+        self.execute_tree(call)
     }
 }
 

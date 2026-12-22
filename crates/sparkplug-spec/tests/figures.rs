@@ -3,7 +3,7 @@
 use sparkplug_spec::projection::{chain_tokens_per_step, Drafter, Head, Link, ModelShape, StepModel, Window, LINK, NEMOCHONK};
 use sparkplug_spec::replay::{next_token_hits, replay, synth, DraftPolicy, ReplayConfig};
 use sparkplug_spec::tree::{DraftTree, RankBy, Sources, SpkTreeWindow, TreeBuilder, TreeShape};
-use sparkplug_spec::{CoRouter, LookupConfig};
+use sparkplug_spec::{BatchConfig, BatchCosts, CoRouter, LookupConfig};
 
 const M: StepModel = StepModel::REFERENCE;
 const LOOKUP: Drafter = Drafter::None;
@@ -284,12 +284,68 @@ fn section_7_what_the_seam_costs() {
     });
     assert_eq!(bytes, [201_708, 202_708, 208_708]);
     assert_eq!(std::mem::size_of::<SpkTreeWindow>(), 1_152);
-    // The host's turn against the shortest step of §2.1 (K = 0 at TP = 2), in percent: 0.42 µs of
+    // The host's turn against the shortest step of §2.1 (K = 0 at TP = 2), in percent: 0.40 µs of
     // CPU measured (§9), 3.62 µs with the verification, each with one write of the control block
     // through `spk_rt_copy` (about 4 µs as built, ARCHITECTURE.md §5.2).
     let shortest = M.tp2_step_ms(&Window::chain(0), LOOKUP, Head::Screen, &LINK);
     assert_eq!(fig(shortest, 2), "9.21");
-    assert_eq!([0.42e-3 + 4e-3, 3.62e-3 + 4e-3].map(|ms| fig(100.0 * ms / shortest, 2)), ["0.05", "0.08"]);
+    assert_eq!([0.40e-3 + 4e-3, 3.62e-3 + 4e-3].map(|ms| fig(100.0 * ms / shortest, 2)), ["0.05", "0.08"]);
+}
+
+#[test]
+fn section_7_5_a_fourth_row_behind_a_jump() {
+    // What it takes for a second candidate beside a chain of two drafts to pay for its row. The
+    // share of the routed experts the row would add that are in the window already; its ms; then,
+    // at the acceptance the MTP drafter is published with and at the bench prompt's (M2_NOTES.md
+    // §3): the path probability that is worth it, and for a second candidate of the first draft
+    // how often it has to be right where the first one is wrong.
+    let want =
+        [["0.0", "1.62", "0.17", "0.49", "0.15", "0.31"], ["0.5", "0.94", "0.10", "0.29", "0.09", "0.18"], ["0.8", "0.54", "0.06", "0.16", "0.05", "0.10"]];
+    let three = Window::chain(2);
+    let four = Window::of(&DraftTree::from_parents(0, &[1, 2, 3], &[0, 1, 0]).unwrap());
+    assert_eq!((four.rows, four.jumps), (4.0, 1.0));
+    let mtp_ms = M.step_ms(&three, MTP, Head::Screen);
+    for want in want {
+        let shared: f64 = want[0].parse().unwrap();
+        let experts = M.distinct_experts(3.0) + (1.0 - shared) * (M.distinct_experts(4.0) - M.distinct_experts(3.0));
+        let ms = M.step_ms(&four.with_experts(experts), LOOKUP, Head::Screen) - M.step_ms(&three, LOOKUP, Head::Screen);
+        let mut got = vec![fig(shared, 1), fig(ms, 2)];
+        for [first, second] in [[0.6501, 0.6214], [228.0 / 438.0, 99.0 / 228.0]] {
+            let needed = ms * (1.0 + first + first * second) / mtp_ms;
+            got.extend([fig(needed, 2), fig(needed / (1.0 - first), 2)]);
+        }
+        assert_eq!(got, want);
+    }
+}
+
+#[test]
+fn section_7_6_what_a_program_costs() {
+    let models = [BatchCosts::of(&M, Head::Screen), BatchCosts::device()];
+    // Streams, drafts per window, MTP drafts made behind it; its rows, and its ms under both.
+    let want = [
+        (1, 2, Some(2), 3, ["19.31", "18.46"]),
+        (1, 7, Some(0), 8, ["24.90", "26.31"]),
+        (3, 7, Some(0), 24, ["35.42", "56.80"]),
+        (4, 2, Some(2), 12, ["30.57", "37.43"]),
+        (4, 3, Some(0), 16, ["32.01", "43.14"]),
+        (8, 0, None, 8, ["25.02", "28.53"]),
+        (8, 1, Some(1), 16, ["32.94", "44.06"]),
+        (8, 2, Some(2), 24, ["38.22", "59.60"]),
+    ];
+    let c = BatchConfig::new(16);
+    for (streams, k, mtp, rows, ms) in want {
+        assert_eq!(streams * (1 + k), rows);
+        assert!(streams <= c.entries(k), "{streams} windows of {k} drafts in one program");
+        assert_eq!(models.map(|m| fig(m.program_ms(rows, streams, mtp), 2)), ms, "{streams} streams, {k} drafts");
+    }
+    // What a row adds: to a program of one, of 11, and of 23. The 25th opens another pass.
+    let row = |m: &BatchCosts, r: usize| fig(m.rows_ms[r] - m.rows_ms[r - 1], 2);
+    assert_eq!([2, 12, 24, 25].map(|r| row(&models[0], r)), ["1.78", "0.80", "0.37", "21.93"]);
+    assert_eq!([2, 12, 24, 25].map(|r| row(&models[1], r)), ["1.74", "1.74", "1.74", "13.14"]);
+    // The entries a program of 24 rows holds, and with that the shapes of uniform programs.
+    let entries: Vec<usize> = (0..8).map(|k| c.entries(k)).collect();
+    assert_eq!(entries, [8, 8, 8, 6, 4, 4, 3, 3]);
+    assert_eq!((entries.iter().sum::<usize>(), entries[..4].iter().sum::<usize>()), (44, 30));
 }
 
 #[test]
@@ -312,8 +368,8 @@ fn section_8_replays_of_the_synthetic_sequences() {
         ),
         ("records", synth::records(2, 60, 8), DraftPolicy::Fixed, ["1733", "2.48", "0.498", "0.426", "3.98", "135.0", "155.2", "158.8"]),
         ("records", synth::records(2, 60, 8), DraftPolicy::Economic, ["1739", "2.47", "0.535", "0.428", "3.76", "136.4", "156.9", "160.7"]),
-        ("code", synth::code(3, 600), DraftPolicy::Fixed, ["2210", "2.01", "0.170", "0.851", "6.95", "89.1", "89.0", "92.0"]),
-        ("code", synth::code(3, 600), DraftPolicy::Economic, ["2382", "1.87", "0.394", "0.862", "3.20", "104.6", "104.2", "108.6"]),
+        ("code", synth::code(3, 600), DraftPolicy::Fixed, ["2208", "2.01", "0.170", "0.851", "6.95", "89.2", "89.1", "92.1"]),
+        ("code", synth::code(3, 600), DraftPolicy::Economic, ["2382", "1.87", "0.393", "0.862", "3.20", "104.5", "104.1", "108.6"]),
         ("text that does not repeat", synth::prose(4, 5_000), DraftPolicy::Fixed, ["4000", "1.00", "0.000", "0.000", "1.00", "70.5", "106.4", "106.4"]),
     ];
     let mtp_alone = 2.054e3 / 19.31;
@@ -337,7 +393,7 @@ fn section_8_replays_of_the_synthetic_sequences() {
     }
     // Against the MTP drafter alone (106.4 tok/s): quoted text, with changes, records and code
     // under the economic policy.
-    assert_eq!([&gains[0], &gains[1], &gains[3], &gains[5]], [&["156.4", "163.7"], &["59.6", "63.1"], &["50.6", "54.3"], &["-2.2", "2.3"]]);
+    assert_eq!([&gains[0], &gains[1], &gains[3], &gains[5]], [&["156.4", "163.7"], &["59.6", "63.1"], &["50.6", "54.3"], &["-2.3", "2.2"]]);
     // The same on two Sparks (ADR-009): steps, mean_a, rows per step, tok/s with the lookup drafter
     // alone, tok/s with the MTP drafter on the rest (12.18 ms a step), with and without the
     // upkeep. The economic policy cuts against the step times of two Sparks, hence its other
@@ -351,7 +407,7 @@ fn section_8_replays_of_the_synthetic_sequences() {
             ["826", "2.49", "3.52", "221.4", "266.6", "272.3"],
         ),
         ("records", synth::records(2, 60, 8), DraftPolicy::Economic, ["1738", "2.48", "3.77", "216.0", "252.3", "258.3"]),
-        ("code", synth::code(3, 600), DraftPolicy::Economic, ["2370", "1.88", "3.41", "164.0", "164.0", "170.8"]),
+        ("code", synth::code(3, 600), DraftPolicy::Economic, ["2371", "1.87", "3.41", "164.0", "163.9", "170.8"]),
         ("text that does not repeat", synth::prose(4, 5_000), DraftPolicy::Fixed, ["4000", "1.00", "1.00", "108.6", "168.6", "168.6"]),
     ];
     for (name, seq, policy, want) in cases {
@@ -367,7 +423,7 @@ fn section_8_replays_of_the_synthetic_sequences() {
     }
     // How often the suffix has a match, and how often its first draft is the next token.
     for (seq, want) in
-        [(synth::quoting(1, 2_000, 40, 48, 0.0), ["0.915", "0.972"]), (synth::records(2, 60, 8), ["0.769", "0.797"]), (synth::code(3, 600), ["0.926", "0.549"])]
+        [(synth::quoting(1, 2_000, 40, 48, 0.0), ["0.937", "0.970"]), (synth::records(2, 60, 8), ["0.843", "0.777"]), (synth::code(3, 600), ["0.998", "0.526"])]
     {
         let (matched, right, positions) = next_token_hits(&seq.0, seq.1, LookupConfig::default()).unwrap();
         assert_eq!([fig(matched as f64 / positions as f64, 3), fig(right as f64 / matched as f64, 3)], want);

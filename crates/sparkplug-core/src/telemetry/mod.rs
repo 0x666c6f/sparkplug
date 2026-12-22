@@ -857,6 +857,10 @@ mod tests {
         assert_eq!((t.mtp_drafted(0), t.mtp_drafted(1), t.mtp_accepted(0), t.mtp_accepted(1)), (2, 2, 1, 1));
         assert_eq!(t.decode_step.snapshot().count, 2);
         assert_eq!(t.ring.written(), 2);
+        // A host drafter's window commits tokens and says nothing about the MTP drafter.
+        t.step(Mode::Speculative, 1, 0, now, Duration::from_micros(9_000), 14, StepShapeWord { rows: 8, ..shape(0, 4) }, 0);
+        assert_eq!(t.mean_accepted_tokens(), 3.0, "(3 + 1 + 5) / 3");
+        assert_eq!((t.mtp_drafted(0), t.mtp_drafted(1), t.mtp_accepted(0), t.mtp_accepted(1)), (2, 2, 1, 1));
     }
 
     #[test]

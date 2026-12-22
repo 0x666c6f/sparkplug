@@ -20,7 +20,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub use batch::{BatchPlan, DEFAULT_MAX_CONCURRENCY, MAX_CONCURRENCY};
-pub use draft::{host_k_for_batch, HostDraftConfig, HostDrafter, HostDrafterFactory};
+pub use draft::{host_k_for_batch, HostDraftConfig, HostDrafter, HostDrafterFactory, MtpWindow};
 pub use metrics::{EngineStats, TransitionLog};
 pub use prefill::{DEFAULT_INTERLEAVED_PREFILL_ROWS, DEFAULT_PREFILL_CHUNK_ROWS};
 pub use request::*;
@@ -329,7 +329,8 @@ impl Engine {
     /// [`Engine::open`] with a host drafter: `drafter` builds one [`HostDrafter`] per request the
     /// engine can hold active, at start-up, and the engine lends one to each admitted request.
     /// Its drafts fill windows of up to `cfg.host_drafts.max_k` drafts, within the
-    /// architecture's windows (`ArchSpec::max_window_k`); the tokens emitted are those of K = 0.
+    /// architecture's windows (`ArchSpec::max_window_k`) and the rows the backend computes
+    /// exactly (`Backend::max_window_rows`); the tokens emitted are those of K = 0.
     pub fn open_with_drafter(cfg: EngineConfig, parts: EngineParts, drafter: Option<HostDrafterFactory>) -> Result<Engine, EngineError> {
         if cfg.max_context < 64 || cfg.max_context > 524_288 || cfg.max_context % 64 != 0 {
             return Err(EngineError::Config("max_context must be a multiple of 64 in [64, 524288]".into()));
@@ -349,7 +350,7 @@ impl Engine {
             cfg.host_drafts.validate().map_err(EngineError::Config)?;
         }
         let spec = parts.arch.spec().clone();
-        let verifies = parts.backend.caps().mtp_drafter;
+        let (max_k, max_host_k) = draft::window_ks(&spec, parts.backend.as_ref(), drafter.is_some().then_some(cfg.host_drafts.max_k));
         let info = ModelInfo {
             name: spec.name.to_string(),
             arch: parts.arch.id(),
@@ -359,8 +360,8 @@ impl Engine {
             bos: spec.bos,
             eos: spec.eos,
             backend: parts.backend.caps().name.clone(),
-            max_k: if verifies { spec.max_k } else { 0 },
-            max_host_k: if verifies && drafter.is_some() { cfg.host_drafts.max_k.min(spec.max_window_k) } else { 0 },
+            max_k,
+            max_host_k,
             runtime_profile,
         };
         let slots = cfg.max_concurrency.min(parts.pool.stats().slots).max(1) as usize;
