@@ -160,7 +160,8 @@ Requests go on from the end of a conversation far more often than they go back i
 with exactly one way on, to another restore point, counts for **1/8** of its tokens. At full weight (1 in the
 table) the tier fills up with old turns. Simulated chat traffic through the real pool: 8 slots, 4 GiB of
 checkpoints, three histories of 4,000 requests one after the other; prompt tokens computed again per
-request, beyond those that are new `[MEASURED: simulation, 2026-12-22]`:
+request, beyond those that are new
+`[MEASURED: cargo run --release -p sparkplug-ssd-cache --example ram_tier_bench, 2026-12-22]`:
 
 | Traffic | Without a tier | Budget | LRU | 1 | 1/4 | **1/8** | 1/16 |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -178,17 +179,20 @@ request, beyond those that are new `[MEASURED: simulation, 2026-12-22]`:
 | | | 16 GiB | 1,492 | 655 | 243 | **255** | 331 |
 
 Anything from 1/16 to 1/4 does about as well. The traffic is made up: no log of real use exists yet, and the
-order of the columns is what to take from the table, not the figures.
+order of the columns is what to take from the table, not the figures. The bench prints the pool as it is,
+without a tier and with one; its header says what to change for the other columns.
 
 ### What it costs
 
 - **Nothing on the step path and in a prefill pass.** All of it is in `acquire`, and without `--ram-tier`
   only the tree is left.
-- **On the CPU**, `acquire` with 4 GiB takes 0.35 ms at p99 and 1.35 ms with 16 GiB, in the traffic where it
-  takes longest, and 3.5 ms in the worst case of all runs `[MEASURED: the same simulation]`.
+- **On the CPU**, `acquire` with 4 GiB takes 0.35–2.4 ms at p99, and with 16 GiB 1.3–6.8 ms, in the traffic
+  where it takes longest: five runs, and what else ran on the machine makes the difference. The longest
+  single call says more about the scheduler, with up to 25 ms, and 16 ms without a tier
+  `[MEASURED: the same bench]`.
 - **On the device**, copies. In the traffic that has the most of them, and with budgets from 1 to 16 GiB, an
   `acquire` copies 128–154 MiB in 145–355 calls at the median, and 0.9–1.25 GiB or 1,056–4,092 calls at p99;
-  without a tier it is one call with 27 MiB, and 100 MiB or 20 calls `[MEASURED: the same simulation]`.
+  without a tier it is one call with 27 MiB, and 100 MiB or 20 calls `[MEASURED: the same bench]`.
   **Nobody has timed them on a GPU.** At 4 µs a call, launching those of the p99 takes 4–16 ms `[ESTIMATE]`,
   besides moving the bytes. What they replace is prefill: with 60 conversations and 4 GiB 2,948 tokens a
   request, 0.8 s `[ESTIMATE: (3,789 − 841) ÷ 3,500 tok/s]`.
