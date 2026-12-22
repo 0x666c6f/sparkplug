@@ -15,6 +15,9 @@
 //! The schedule is a fixed cycle per client, not a random draw, so the traffic of the last window
 //! is the traffic of the first and their tok/s can be held against each other (G-S1: within 2 %).
 //!
+//! Memory is watched from two sides: what the process holds in anonymous memory, and what the
+//! machine has left, the only place a leak in device memory shows ([`memory_clause`]).
+//!
 //! In-process the clients speak tokens to the engine. With `--url` they speak HTTP: streaming and
 //! not, stop strings, a tool, disconnects mid-stream.
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -29,20 +32,31 @@ use sparkplug_core::ids::TokenId;
 use sparkplug_core::tokenizer::Tokenizer;
 
 use super::http::{HttpError, SseEnd};
-use super::report::{Cmp, Criterion, Gate, Section, Table, TargetInfo, Why};
+use super::report::{Cmp, Criterion, Gate, Held, Section, Table, TargetInfo, Why};
 use super::target::{self, Remote};
-use super::{Rng, WORDS};
+use super::{off_default, Rng, DEFAULT_CHECKPOINT_BUDGET, DEFAULT_CONCURRENCY, WORDS};
 use crate::cli::BenchArgs;
 use crate::fail::{Fail, Result, USAGE};
 use crate::model::{self, PoolArgs};
 
-/// G-S1 is a soak of this length; the first and the last of the [`WINDOWS`] are its five minutes.
+/// G-S1 is a soak of this length at the default configuration, which drafts at this K.
 const GATE_DURATION_S: u64 = 1800;
-pub const WINDOWS: usize = 6;
+const GATE_K: u8 = 2;
+/// The gate's first and last five minutes are the first and the last window. A longer soak has more
+/// windows of that length, a shorter one [`WINDOWS`] shorter ones.
+const WINDOW_S: u64 = 300;
+pub const WINDOWS: usize = (GATE_DURATION_S / WINDOW_S) as usize;
 /// G-S1: tok/s of the last window within this of the first.
 const DRIFT_LIMIT_PCT: f64 = 2.0;
-/// What a process may gain beyond the state its start-up plan reserved.
+/// What the process may gain in anonymous memory after its first request, beside state it had yet to
+/// use: step graphs, the driver's buffers, what the clients keep of the answers.
 const MEMORY_SLACK: u64 = 256 << 20;
+/// And over the second half of the soak, when everything has been used once: a warm-up is over by
+/// then, a leak is not.
+const LATE_SLACK: u64 = 64 << 20;
+/// How far the machine's available memory may move over the second half, beside what the process
+/// gained, and still show that nothing leaks outside its anonymous memory.
+const MACHINE_SLACK: u64 = 512 << 20;
 /// A stream silent for this long is reported as hung.
 const EVENT_DEADLINE: Duration = Duration::from_secs(120);
 /// How long past the end the clients may take to finish what they started.
@@ -721,6 +735,8 @@ impl Local<'_> {
 struct Measured {
     info: TargetInfo,
     mode: String,
+    /// The K that ran, when the target says.
+    k: Option<u8>,
     clients: usize,
     samples: Vec<Sample>,
     /// State bytes the start-up plan reserved (in-process only).
@@ -817,6 +833,7 @@ fn local(a: &BenchArgs, ledger: &Ledger, duration: Duration) -> Result<Measured>
     });
     let drain_s = t.elapsed().as_secs_f64();
     m.finish_trace()?;
+    let k = m.engine.info().effective_k(a.engine.mtp_k);
     let modes = ledger.inner.lock().unwrap().modes.clone();
     let mode = match modes.len() {
         0 => "none".to_string(),
@@ -830,7 +847,7 @@ fn local(a: &BenchArgs, ledger: &Ledger, duration: Duration) -> Result<Measured>
     extra.insert("queue_capacity".into(), json!(QUEUE_CAPACITY));
     extra.insert("long_prompt_tokens".into(), json!(long_tokens));
     let notes = vec![format!("in-process: {clients} clients on an engine of {mc} slots and a queue of {QUEUE_CAPACITY}; long prompts of {long_tokens} tokens")];
-    Ok(Measured { info, mode, clients, samples, plan_bytes: Some(m.state_plan_bytes), extra, notes })
+    Ok(Measured { info, mode, k: Some(k), clients, samples, plan_bytes: Some(m.state_plan_bytes), extra, notes })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1185,8 +1202,14 @@ fn remote(a: &BenchArgs, ledger: &Ledger, duration: Duration) -> Result<Measured
         ledger.check(x <= b, || format!("the server counts {} requests failed during the soak", x - b));
     }
     let mode = target::mode_between(before.as_deref(), after.as_deref());
-    let notes = vec![format!("over HTTP: {clients} client streams (--max-concurrency); the server's memory plan is not known to a client")];
-    Ok(Measured { info: r.info.clone(), mode, clients, samples, plan_bytes: None, extra: Map::new(), notes })
+    // The K the server drafted at during the soak, where it counts its steps, else the K it says it runs.
+    let drafts = target::drafts_between(before.as_deref(), after.as_deref());
+    let mut extra = Map::new();
+    if let Some(d) = drafts {
+        extra.insert("mtp".into(), d.to_json());
+    }
+    let notes = vec![format!("over HTTP: {clients} client streams (--max-concurrency); a client does not see the server's memory plan")];
+    Ok(Measured { info: r.info.clone(), mode, k: drafts.map(|d| d.k()).or(r.k), clients, samples, plan_bytes: None, extra, notes })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1194,6 +1217,118 @@ fn remote(a: &BenchArgs, ledger: &Ledger, duration: Duration) -> Result<Measured
 /// The sample nearest to `t`.
 fn at(samples: &[Sample], t: f64) -> Option<&Sample> {
     samples.iter().min_by(|a, b| (a.t - t).abs().total_cmp(&(b.t - t).abs()))
+}
+
+fn in_mib(bytes: i64) -> f64 {
+    bytes as f64 / (1u64 << 20) as f64
+}
+
+/// What the samples saw of memory, in bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Memory {
+    /// Anonymous memory of the process at the first request and at the end.
+    first: Option<u64>,
+    last: Option<u64>,
+    /// What the process gained in it: at its peak since the first request, and from halfway to the end.
+    gained: Option<i64>,
+    gained_late: Option<i64>,
+    /// How the machine's available memory changed since the first request and since halfway: a loss
+    /// is negative.
+    machine: Option<i64>,
+    machine_late: Option<i64>,
+}
+
+impl Memory {
+    fn of(samples: &[Sample], duration_s: f64) -> Memory {
+        let half = at(samples, duration_s / 2.0);
+        let change = |from: Option<u64>, to: Option<u64>| Some(to? as i64 - from? as i64);
+        let rss: Vec<u64> = samples.iter().filter_map(|x| x.rss_anon).collect();
+        let left: Vec<u64> = samples.iter().filter_map(|x| x.mem_available).collect();
+        let (first, last) = (rss.first().copied(), rss.last().copied());
+        Memory {
+            first,
+            last,
+            gained: change(first, rss.iter().max().copied()),
+            gained_late: change(half.and_then(|x| x.rss_anon), last),
+            machine: change(left.first().copied(), left.last().copied()),
+            machine_late: change(half.and_then(|x| x.mem_available), left.last().copied()),
+        }
+    }
+
+    /// What the machine lost (positive) or got back over the second half that is not this process's
+    /// anonymous memory: device memory, or another process.
+    fn beside_late(&self) -> Option<i64> {
+        Some(-self.machine_late? - self.gained_late?)
+    }
+
+    /// A line on the process and one on the machine, of each what the target says.
+    fn notes(&self, plan_bytes: Option<u64>) -> Vec<String> {
+        let plan = plan_bytes.map_or(String::new(), |p| format!(" (the plan reserves {:.1} MiB of state)", in_mib(p as i64)));
+        let process = self.gained.zip(self.gained_late).map(|(all, late)| {
+            format!("anonymous memory: +{:.1} MiB at its peak since the first request, {:+.1} MiB over the second half{plan}", in_mib(all), in_mib(late))
+        });
+        let machine = self.machine.zip(self.machine_late).map(|(all, late)| {
+            format!("available on the machine: {:+.1} MiB since the first request, {:+.1} MiB over the second half", in_mib(all), in_mib(late))
+        });
+        process.into_iter().chain(machine).collect()
+    }
+}
+
+/// What the process may gain in anonymous memory after its first request; `None` for a server, whose
+/// memory a client does not see. On the device the state is device memory, all of it allocated before
+/// that request: none of its plan excuses a gain, or a leak of the size of the state would pass. The
+/// reference backend keeps its state in host memory, whose pages may count only once they are used:
+/// what of the plan the process did not hold at its first request, it may still gain.
+fn growth_limit(info: &TargetInfo, plan_bytes: Option<u64>, first: Option<u64>) -> Option<u64> {
+    let unused = |plan: u64| if info.judged { 0 } else { plan.saturating_sub(first.unwrap_or(0)) };
+    plan_bytes.map(|plan| unused(plan) + MEMORY_SLACK)
+}
+
+/// G-S1's "no growth of committed memory beyond the start-up plan", in the three parts a soak can
+/// see: what the process gained since its first request, what it still gained in the second half,
+/// and what the machine lost beside it. The last one is where a leak in device memory shows, and
+/// where any other process does: it leaves the gate open and fails nothing.
+fn memory_clause(m: &Memory, limit: Option<u64>, outside: &Option<Why>) -> Vec<Criterion> {
+    let bound = |what: &str, value: Option<i64>, limit: u64| Criterion::new(what, value.map_or(f64::NAN, in_mib), Cmp::AtMost, in_mib(limit as i64), "MiB");
+    let gained = bound("anonymous memory gained since the first request", m.gained, limit.unwrap_or(MEMORY_SLACK));
+    let late = bound("anonymous memory gained over the second half", m.gained_late, LATE_SLACK);
+    let beside = bound("available memory moved over the second half, beside the process's", m.beside_late().map(i64::abs), MACHINE_SLACK);
+    if limit.is_none() {
+        let unseen = Why::Protocol("a client does not see what memory a server holds: the memory clause is judged in-process".into());
+        let why = outside.clone().filter(|w| *w == Why::Backend).unwrap_or(unseen);
+        return [gained, late, beside].map(|c| c.withheld(Some(why.clone()))).into();
+    }
+    let open = (beside.held == Held::No).then(|| match m.beside_late() {
+        Some(b) => Why::Protocol(format!(
+            "over the second half the machine {} {:.0} MiB that this process's anonymous memory does not explain: a leak in device memory, or another process; soak on a machine with nothing else running",
+            if b > 0 { "lost" } else { "got back" },
+            in_mib(b.abs())
+        )),
+        None => Why::Protocol("the machine does not say what memory it has left".into()),
+    });
+    vec![gained.withheld_if_held(outside.clone()), late.withheld(outside.clone()), beside.withheld(outside.clone().or(open))]
+}
+
+/// What the run did that G-S1 does not: a shorter soak, or another configuration than the default.
+/// The mode tells nothing here: requests too short to draft count as `lossless_k0`, so a soak at
+/// K = 2 is `mixed`.
+fn off_protocol(a: &BenchArgs, k: Option<u8>) -> Vec<String> {
+    let mut off = vec![];
+    if a.duration < GATE_DURATION_S {
+        off.push(format!("G-S1 is a soak of {GATE_DURATION_S} s; this one ran {} s", a.duration));
+    }
+    if a.url.is_none() {
+        let pool = [("--max-concurrency", a.max_concurrency != DEFAULT_CONCURRENCY), ("--checkpoint-budget", a.checkpoint_budget != DEFAULT_CHECKPOINT_BUDGET)];
+        off.extend(off_default(&a.engine, &[], &pool));
+    } else if a.max_concurrency != DEFAULT_CONCURRENCY {
+        off.push(format!("the gate's soak has {DEFAULT_CONCURRENCY} client streams (--max-concurrency), this one {}", a.max_concurrency));
+    }
+    match k {
+        None => off.push("the server does not say which K it runs".into()),
+        Some(k) if k != GATE_K => off.push(format!("the gate's soak drafts at the default K = {GATE_K}, this one ran at K = {k}")),
+        Some(_) => {}
+    }
+    off
 }
 
 pub fn run(a: &BenchArgs) -> Result<Section> {
@@ -1206,18 +1341,19 @@ pub fn run(a: &BenchArgs) -> Result<Section> {
     let elapsed_s = ledger.now();
     let checks = ledger.checks.load(Ordering::Relaxed);
     let inner = ledger.inner.into_inner().unwrap();
-    let win = windows(&inner.done, duration.as_secs_f64(), WINDOWS);
+    let win = windows(&inner.done, duration.as_secs_f64(), WINDOWS.max((a.duration / WINDOW_S) as usize));
     let drift = drift_pct(&win);
-    let mut s = Section { name: "soak".into(), target: m.info.clone(), mode: m.mode.clone(), k: None, ..Section::default() };
+    let mut s = Section { name: "soak".into(), target: m.info.clone(), mode: m.mode.clone(), k: m.k, ..Section::default() };
     s.headline = format!(
-        "sparkplug bench · suite soak · {} · mode {} · {} clients · max_concurrency {} · {} s",
+        "sparkplug bench · suite soak · {} · mode {} · k {} · {} clients · max_concurrency {} · {} s",
         m.info.describe(),
         m.mode,
+        m.k.map_or("?".to_string(), |k| k.to_string()),
         m.clients,
         a.max_concurrency,
         a.duration
     );
-    let mib = |b: u64| format!("{:.1}", b as f64 / (1u64 << 20) as f64);
+    let mib = |b: u64| format!("{:.1}", in_mib(b as i64));
     let mut wt = Table::new(
         "",
         &[
@@ -1294,54 +1430,33 @@ pub fn run(a: &BenchArgs) -> Result<Section> {
     ));
     s.notes.extend(inner.error_lines.iter().map(|l| format!("error: {l}")));
     s.notes.extend(inner.violation_lines.iter().map(|l| format!("violation: {l}")));
-    // Memory: what the process gained since the first request, against what the plan reserved.
-    let rss: Vec<(f64, u64)> = m.samples.iter().filter_map(|x| x.rss_anon.map(|r| (x.t, r))).collect();
-    let growth = rss.first().zip(rss.iter().map(|x| x.1).max()).map(|(first, peak)| peak.saturating_sub(first.1));
-    let half = duration.as_secs_f64() / 2.0;
-    let second_half = at(&m.samples, half).and_then(|x| x.rss_anon).zip(rss.last()).map(|(mid, last)| last.1 as i64 - mid as i64);
-    if let (Some(g), Some(h)) = (growth, second_half) {
-        s.notes.push(format!(
-            "anonymous memory: +{} MiB at its peak since the first request, {:+.1} MiB over the second half{}",
-            mib(g),
-            h as f64 / (1u64 << 20) as f64,
-            m.plan_bytes.map_or(String::new(), |p| format!(" (the plan reserves {} MiB of state)", mib(p)))
-        ));
-    }
+    let memory = Memory::of(&m.samples, duration.as_secs_f64());
+    s.notes.extend(memory.notes(m.plan_bytes));
+    let (first_tok_s, last_tok_s) = (win[0].tok_s(), win[win.len() - 1].tok_s());
     if let Some(d) = drift {
-        s.notes.push(format!("tok/s: {:.1} in the first window, {:.1} in the last: {d:+.2} %", win[0].tok_s(), win[WINDOWS - 1].tok_s()));
+        s.notes.push(format!("tok/s: {first_tok_s:.1} in the first window, {last_tok_s:.1} in the last: {d:+.2} %"));
     }
     // G-S1.
-    let short = (a.duration < GATE_DURATION_S).then(|| Why::Protocol(format!("G-S1 is a soak of {GATE_DURATION_S} s; this one ran {} s", a.duration)));
-    let outside = m.info.unjudged().or(short);
-    const GAINED: &str = "anonymous memory gained since the first request";
-    let in_mib = |b: u64| b as f64 / (1u64 << 20) as f64;
-    let memory = match (growth, m.plan_bytes) {
-        (Some(g), Some(plan)) => Criterion::new(GAINED, in_mib(g), Cmp::AtMost, in_mib(plan + MEMORY_SLACK), "MiB").withheld_if_held(outside.clone()),
-        (g, _) => Criterion::new(GAINED, g.map_or(f64::NAN, in_mib), Cmp::AtMost, 0.0, "MiB").withheld(Some(
-            outside.clone().filter(|w| *w == Why::Backend).unwrap_or(Why::Protocol("the memory plan of this target is not known to the client".into())),
-        )),
-    };
-    s.gates.push(Gate::new(
-        "G-S1",
-        "30-minute soak: no error, no invariant violation, no memory growth beyond the plan, tok/s within 2 %",
-        vec![
-            Criterion::new("errors", inner.errors as f64, Cmp::AtMost, 0.0, "").withheld_if_held(outside.clone()),
-            Criterion::new("invariant violations", inner.violations as f64, Cmp::AtMost, 0.0, "").withheld_if_held(outside.clone()),
-            memory,
-            Criterion::new("tok/s change, last window against the first", drift.map_or(f64::NAN, f64::abs), Cmp::AtMost, DRIFT_LIMIT_PCT, "%")
-                .withheld(outside),
-        ],
-    ));
+    let limit = growth_limit(&m.info, m.plan_bytes, memory.first);
+    let outside = m.info.withheld(off_protocol(a, m.k));
+    let mut criteria = vec![
+        Criterion::new("errors", inner.errors as f64, Cmp::AtMost, 0.0, "").withheld_if_held(outside.clone()),
+        Criterion::new("invariant violations", inner.violations as f64, Cmp::AtMost, 0.0, "").withheld_if_held(outside.clone()),
+    ];
+    criteria.extend(memory_clause(&memory, limit, &outside));
+    let change = Criterion::new("tok/s change, last window against the first", drift.map_or(f64::NAN, f64::abs), Cmp::AtMost, DRIFT_LIMIT_PCT, "%");
+    criteria.push(change.withheld(outside));
+    s.gates.push(Gate::new("G-S1", "30-minute soak: no error, no invariant violation, no memory growth beyond the plan, tok/s within 2 %", criteria));
     s.metric("errors", inner.errors as f64);
     s.metric("invariant_violations", inner.violations as f64);
     s.metric("requests", requests as f64);
     s.metric("tokens", tokens as f64);
-    s.metric("tok_s_first_window", win[0].tok_s());
-    s.metric("tok_s_last_window", win[WINDOWS - 1].tok_s());
+    s.metric("tok_s_first_window", first_tok_s);
+    s.metric("tok_s_last_window", last_tok_s);
     if let Some(d) = drift {
         s.metric("drift_pct", d);
     }
-    if let Some(g) = growth {
+    if let Some(g) = memory.gained {
         s.metric("rss_anon_growth_bytes", g as f64);
     }
     let b = &mut s.body;
@@ -1361,8 +1476,10 @@ pub fn run(a: &BenchArgs) -> Result<Section> {
     b.insert("drift_pct".into(), json!(drift));
     b.insert(
         "memory".into(),
-        json!({"rss_anon_first_bytes": rss.first().map(|x| x.1), "rss_anon_last_bytes": rss.last().map(|x| x.1), "rss_anon_peak_growth_bytes": growth,
-               "rss_anon_second_half_growth_bytes": second_half, "state_plan_bytes": m.plan_bytes, "slack_bytes": MEMORY_SLACK, "samples": m.samples.len()}),
+        json!({"rss_anon_first_bytes": memory.first, "rss_anon_last_bytes": memory.last, "rss_anon_peak_growth_bytes": memory.gained,
+               "rss_anon_second_half_growth_bytes": memory.gained_late, "growth_limit_bytes": limit, "second_half_limit_bytes": LATE_SLACK,
+               "available_change_bytes": memory.machine, "available_second_half_change_bytes": memory.machine_late,
+               "state_plan_bytes": m.plan_bytes, "slack_bytes": MEMORY_SLACK, "samples": m.samples.len()}),
     );
     for (key, v) in m.extra {
         b.insert(key, v);
@@ -1458,6 +1575,105 @@ mod tests {
             assert!(has(&REMOTE_CYCLE, k), "{k:?}");
         }
         assert!(!has(&LOCAL_CYCLE, Kind::Tools) && !has(&REMOTE_CYCLE, Kind::Burst));
+    }
+
+    const MIB: u64 = 1 << 20;
+
+    /// A soak of 1,800 s by a process of 2,000 MiB on a machine with 51,200 MiB available: what the
+    /// process gained by halfway and by the end, and what the machine lost beside it by the end, in MiB.
+    fn memory(halfway: u64, end: u64, beside: i64) -> Memory {
+        let sample = |t: f64, gained: u64, beside: i64| Sample {
+            t,
+            rss_anon: Some((2_000 + gained) * MIB),
+            mem_available: Some((51_200 - gained as i64 - beside) as u64 * MIB),
+            ..Sample::default()
+        };
+        Memory::of(&[sample(0.0, 0, 0), sample(5.0, halfway, 0), sample(900.0, halfway, 0), sample(1800.1, end, beside)], 1800.0)
+    }
+
+    /// The memory clause on this target, with a start-up plan of 11,700 MiB of state.
+    fn clause(info: &TargetInfo, m: &Memory) -> Gate {
+        Gate::new("G-S1", "soak", memory_clause(m, growth_limit(info, Some(11_700 * MIB), m.first), &info.withheld(vec![])))
+    }
+
+    #[test]
+    fn memory_is_watched_from_both_sides() {
+        let m = memory(100, 120, 30);
+        let mib = |b: Option<i64>| b.map(|b| b / MIB as i64);
+        assert_eq!((mib(m.gained), mib(m.gained_late)), (Some(120), Some(20)));
+        assert_eq!((mib(m.machine), mib(m.machine_late), mib(m.beside_late())), (Some(-150), Some(-50), Some(30)));
+        // What the process gave back is not lost to the machine, and its peak still counts.
+        let back = memory(300, 100, 0);
+        assert_eq!((mib(back.gained), mib(back.gained_late), mib(back.beside_late())), (Some(300), Some(-200), Some(0)));
+        assert_eq!(back.notes(None)[0], "anonymous memory: +300.0 MiB at its peak since the first request, -200.0 MiB over the second half");
+        // A target that says nothing of its memory, and one that says only what is left (a server).
+        let silent = Memory::of(&[Sample::default(), Sample { t: 2.0, ..Sample::default() }], 2.0);
+        assert!(silent == Memory::default() && silent.notes(None).is_empty());
+        let left = |t: f64, mib: u64| Sample { t, mem_available: Some(mib * MIB), ..Sample::default() };
+        let server = Memory::of(&[left(0.0, 900), left(1.0, 800), left(2.0, 750)], 2.0);
+        assert_eq!(server.notes(None), ["available on the machine: -150.0 MiB since the first request, -50.0 MiB over the second half"]);
+        assert_eq!(server.beside_late(), None);
+    }
+
+    #[test]
+    fn a_leak_the_size_of_the_state_fails_the_gate_on_the_device() {
+        let device = TargetInfo::of_the_gates();
+        let fine = clause(&device, &memory(100, 120, 30));
+        assert_eq!((fine.verdict(), fine.criteria.len()), (Verdict::Pass, 3), "{}", fine.line());
+        // A tenth of the state: the plan is device memory, and does not excuse what the process gained.
+        let leak = clause(&device, &memory(1_010, 1_024, 0));
+        assert_eq!(leak.verdict(), Verdict::Fail);
+        assert!(leak.line().ends_with("FAIL (anonymous memory gained since the first request 1024 MiB ≤ 256)"), "{}", leak.line());
+        // Little so far, and still growing after a quarter of an hour.
+        let slow = clause(&device, &memory(100, 200, 0));
+        assert!(slow.line().ends_with("FAIL (anonymous memory gained over the second half 100 MiB ≤ 64)"), "{}", slow.line());
+        // The reference backend keeps its state in host memory. It held 2,000 of the 11,700 MiB at the
+        // first request: using the rest is no leak, and more than the rest is one there too.
+        let reference = TargetInfo { judged: false, ..TargetInfo::of_the_gates() };
+        let used = clause(&reference, &memory(8_000, 9_900, 0));
+        assert_eq!((used.verdict(), used.why()), (Verdict::NotJudged, Some(Why::Backend)), "{}", used.line());
+        assert_eq!(clause(&reference, &memory(8_000, 10_000, 0)).verdict(), Verdict::Fail);
+        assert_eq!(growth_limit(&reference, Some(64 * MIB), Some(70 * MIB)), Some(MEMORY_SLACK), "a small state is all in use from the start");
+    }
+
+    #[test]
+    fn a_loss_the_process_does_not_explain_leaves_the_gate_open() {
+        let device = TargetInfo::of_the_gates();
+        for (beside, says) in [(8_192, "the machine lost 8192 MiB"), (-8_192, "the machine got back 8192 MiB")] {
+            let g = clause(&device, &memory(100, 120, beside));
+            assert!(
+                g.verdict() == Verdict::NotJudged && g.line().contains(says) && g.line().contains("a leak in device memory, or another process"),
+                "{}",
+                g.line()
+            );
+        }
+        // It hides no failure.
+        assert_eq!(clause(&device, &memory(1_000, 1_024, 8_192)).verdict(), Verdict::Fail);
+        let unseen = clause(&device, &Memory { machine_late: None, ..memory(100, 120, 0) });
+        assert!(unseen.verdict() == Verdict::NotJudged && unseen.line().contains("does not say what memory it has left"), "{}", unseen.line());
+        // Over HTTP nothing of the process is seen, whatever a server's metrics say.
+        for m in [Memory::default(), memory(100, 120, 0), memory(1_000, 1_024, 0)] {
+            let g = Gate::new("G-S1", "soak", memory_clause(&m, growth_limit(&device, None, m.first), &None));
+            assert!(g.verdict() == Verdict::NotJudged && g.line().contains("the memory clause is judged in-process"), "{}", g.line());
+        }
+    }
+
+    #[test]
+    fn a_soak_is_judged_at_the_gates_length_and_configuration() {
+        use clap::Parser;
+        let off = |extra: &[&str], k: Option<u8>| {
+            let argv = ["sparkplug", "bench", "--suite", "soak"].iter().chain(extra);
+            let crate::cli::Command::Bench(a) = crate::cli::Cli::parse_from(argv).command else { unreachable!() };
+            off_protocol(&a, k)
+        };
+        assert!(off(&["x.splug"], Some(2)).is_empty(), "the suite's defaults are the gate's protocol");
+        assert!(off(&["x.splug", "--duration", "7200"], Some(2)).is_empty(), "a longer soak holds more");
+        assert_eq!(off(&["x.splug", "--duration", "60"], Some(2)), ["G-S1 is a soak of 1800 s; this one ran 60 s"]);
+        let lighter = off(&["x.splug", "--max-concurrency", "1", "--checkpoint-budget", "64MiB", "--max-context", "4096"], Some(2));
+        assert!(lighter.len() == 1 && lighter[0].ends_with("changed --max-context, --max-concurrency, --checkpoint-budget"), "{lighter:?}");
+        assert_eq!(off(&["x.splug"], Some(0)), ["the gate's soak drafts at the default K = 2, this one ran at K = 0"], "an artifact without a drafter");
+        let http = off(&["--url", "http://x:1", "--max-concurrency", "4"], None);
+        assert_eq!(http, ["the gate's soak has 8 client streams (--max-concurrency), this one 4", "the server does not say which K it runs"]);
     }
 
     #[test]

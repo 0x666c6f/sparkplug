@@ -15,7 +15,7 @@ use sparkplug_core::tokenizer::Tokenizer;
 
 use super::report::{Cmp, Criterion, Gate, Section, Table, TargetInfo, Why};
 use super::target::{self, Pass, Remote};
-use super::{min_median_max, Rng, WORDS};
+use super::{min_median_max, off_default, Rng, WORDS};
 use crate::cli::BenchArgs;
 use crate::fail::{Fail, Result, UNCLASSIFIED, USAGE};
 use crate::model::{self, PoolArgs};
@@ -136,6 +136,24 @@ fn remote(a: &BenchArgs, rng: &mut Rng) -> Result<(TargetInfo, Vec<Probe>, Strin
     Ok((r.info.clone(), probes, mode))
 }
 
+/// What the runs of a probe did that its gate does not: `warm_cache` of them restored cached tokens.
+/// Over HTTP the configuration is the server's, which says of it only the `mode` it answered in.
+fn off_protocol(a: &BenchArgs, p: &Probe, warm_cache: usize, mode: &str) -> Vec<String> {
+    let mut off = vec![];
+    if p.runs.is_empty() {
+        off.push(format!("no run of exactly {} tokens", p.tokens));
+    }
+    if warm_cache > 0 {
+        off.push("a run restored cached tokens".into());
+    }
+    if a.url.is_none() {
+        off.extend(off_default(&a.engine, &[], &[]));
+    } else if matches!(mode, "lossy" | "mixed") {
+        off.push(format!("the gate is measured at the default configuration, and this server answered in mode {mode}"));
+    }
+    off
+}
+
 pub fn run(a: &BenchArgs) -> Result<Section> {
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64) ^ ((std::process::id() as u64) << 32);
     let mut rng = Rng::new(nonce);
@@ -229,15 +247,9 @@ pub fn run(a: &BenchArgs) -> Result<Section> {
             s.notes.push(format!("probe {}: {warm_cache} run(s) restored cached tokens — not a cold prefill", p.tokens));
         }
         if let Some(&(_, id, limit)) = GATES.iter().find(|g| g.0 == p.tokens) {
-            let protocol = if stats.is_none() {
-                Some(Why::Protocol(format!("no run of exactly {} tokens", p.tokens)))
-            } else if warm_cache > 0 {
-                Some(Why::Protocol("a run restored cached tokens".into()))
-            } else {
-                None
-            };
+            let off = off_protocol(a, p, warm_cache, &mode);
             let c = Criterion::new(format!("TTFT, median of {} cold runs", p.runs.len()), stats.map_or(f64::NAN, |x| x.1), Cmp::AtMost, limit, "s");
-            s.gates.push(Gate::new(id, format!("cold prefill of {} tokens: TTFT ≤ {limit} s", p.tokens), vec![c.withheld(info.unjudged().or(protocol))]));
+            s.gates.push(Gate::new(id, format!("cold prefill of {} tokens: TTFT ≤ {limit} s", p.tokens), vec![c.withheld(info.withheld(off))]));
         }
         body.push(entry);
     }
@@ -276,6 +288,26 @@ mod tests {
         // Without chat markers the prompt is still cut to length.
         let bare = ByteTokenizer { n_special: 2, specials: vec!["<unk>".into(), "<s>".into()] };
         assert_eq!(never_seen(&bare, 100, &mut rng).len(), 100);
+    }
+
+    #[test]
+    fn a_probe_is_judged_as_the_gate_runs_it_and_nothing_else() {
+        use clap::Parser;
+        let off = |extra: &[&str], runs: usize, warm: usize, mode: &str| {
+            let argv = ["sparkplug", "bench", "--suite", "prefill"].iter().chain(extra);
+            let crate::cli::Command::Bench(a) = crate::cli::Cli::parse_from(argv).command else { unreachable!() };
+            let p = Probe { tokens: 5960, runs: vec![Pass::default(); runs], sizing: vec![], skipped: None };
+            off_protocol(&a, &p, warm, mode)
+        };
+        assert!(off(&["x.splug"], 5, 0, "speculative").is_empty());
+        assert_eq!(off(&["x.splug"], 0, 0, "none"), ["no run of exactly 5960 tokens"]);
+        // A router that prunes more prefills faster: every reason is named, that one too.
+        let two = off(&["x.splug", "--router-min-k", "4"], 5, 1, "lossy");
+        assert!(two.len() == 2 && two[0] == "a run restored cached tokens" && two[1].ends_with("this run changed --router-min-k"), "{two:?}");
+        // The flags of this command are not the server's; what it says of itself is its mode.
+        let http = ["--url", "http://x:1", "--router-min-k", "4"];
+        assert!(off(&http, 5, 0, "speculative").is_empty());
+        assert_eq!(off(&http, 5, 0, "lossy"), ["the gate is measured at the default configuration, and this server answered in mode lossy"]);
     }
 
     #[test]

@@ -1,6 +1,7 @@
-//! Results on disk and on screen: the JSON envelope every runner writes, the gates of SPEC §10 that
-//! a result can carry, a Markdown rendering of one side's results, and the comparison of a
-//! candidate against a control measured with the same protocol.
+//! Results on disk and on screen: the JSON envelope every runner writes, the gates a result can
+//! carry (SPEC §10, and those of README.md that the specification does not have yet), a Markdown
+//! rendering of one side's results, and the comparison of a candidate against a control measured
+//! with the same protocol.
 //!
 //! Every envelope names the tool and its git revision, the target (URL, model, what the server
 //! said about itself — never the API key), the full configuration and the raw results, so two
@@ -12,6 +13,9 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use crate::gsm8k::{self, Paired};
+use crate::long;
+use crate::prompts;
+use crate::real_bench;
 use crate::stats::{self, Difference, Dist};
 
 pub const TOOL: &str = "prod-bench";
@@ -20,9 +24,22 @@ pub const GIT_SHA: &str = env!("PROD_BENCH_GIT_SHA");
 /// SPEC §10 thresholds.
 pub const G_D1_TOK_S: f64 = 110.0;
 pub const G_D2_TOK_S: f64 = 79.74;
+/// And the protocol they hold for. A gate is judged on nothing else: a result that differs in any
+/// of it, or does not say, is *not judged*, whatever its numbers are.
 pub const GATE_WARM_PASSES: u64 = 5;
 pub const GATE_MAX_TOKENS: u64 = 256;
+pub const GATE_SEEDS: [u64; 5] = [42, 43, 44, 45, 46];
+pub const GATE_K: u64 = 2;
+/// What a sparkplug server must run, as `/v1/models` names it.
+pub const GATE_ARCH: &str = "nemochonk_nano";
+pub const GATE_RECIPE: &str = "w25-int4-mxfp8";
+/// The gates of a batch, `(id, streams, tok/s incl. TTFT)`: every stream on a suite prompt of its own,
+/// against the baseline's rates in the study's table. The baseline was never measured at c16: until
+/// it is, sixteen streams must reach what it gave eight.
+pub const G_B: [(&str, usize, f64); 3] = [("G-B4", 4, 180.69), ("G-B8", 8, 237.96), ("G-B16", 16, 237.96)];
 pub const G_A2_CASES: usize = 3;
+/// A server that counts fewer prompt tokens did not read a 32K context (the study's counted 31,729 and 31,730).
+pub const G_A2_MIN_PROMPT_TOKENS: u64 = 31_000;
 
 /// The envelope of one run.
 pub fn envelope(kind: &str, label: &str, target: Value, config: Value, results: Value, started_unix: u64, elapsed_s: f64) -> Value {
@@ -62,7 +79,7 @@ pub struct Gate {
 }
 
 impl Gate {
-    fn new(id: &'static str, criterion: impl Into<String>, value: impl Into<String>, verdict: Verdict, reason: Option<String>) -> Gate {
+    pub(crate) fn new(id: &'static str, criterion: impl Into<String>, value: impl Into<String>, verdict: Verdict, reason: Option<String>) -> Gate {
         Gate { id, criterion: criterion.into(), value: value.into(), verdict, reason }
     }
 
@@ -85,57 +102,284 @@ impl Gate {
 /// The gates a result carries.
 pub fn gates(e: &Value) -> Vec<Gate> {
     match e["kind"].as_str() {
+        Some("decode") if e["config"]["prompts"] == "suite" => batch_gates(e),
         Some("decode") => decode_gates(e),
         Some("gsm8k") => gsm8k_gates(e),
         Some("needle") => needle_gates(e),
+        Some("long") => long::gates(e),
+        Some("real-bench") => real_bench::gates(e),
         _ => vec![],
     }
 }
 
-fn settings(e: &Value) -> Vec<&Value> {
+pub(crate) fn settings(e: &Value) -> Vec<&Value> {
     e["results"]["settings"].as_array().map(|a| a.iter().collect()).unwrap_or_default()
 }
 
-fn find_setting(e: &Value, c: u64, temperature: f64) -> Option<&Value> {
-    settings(e).into_iter().find(|s| s["concurrency"].as_u64() == Some(c) && s["temperature"].as_f64().is_some_and(|t| (t - temperature).abs() < 1e-9))
+fn find_setting(e: &Value, c: usize, temperature: f64) -> Option<&Value> {
+    settings(e).into_iter().find(|s| s["concurrency"].as_u64() == Some(c as u64) && s["temperature"].as_f64().is_some_and(|t| (t - temperature).abs() < 1e-9))
+}
+
+/// Why a result's server is not what the gates are defined on. Only sparkplug says what it runs.
+pub(crate) fn off_model(e: &Value) -> Option<String> {
+    let t = &e["target"];
+    if t["server"] != "sparkplug" {
+        return None;
+    }
+    let name = |k: &str| t["x_sparkplug"][k].as_str().unwrap_or("?");
+    let (arch, recipe) = (name("arch"), name("recipe"));
+    ((arch, recipe) != (GATE_ARCH, GATE_RECIPE)).then(|| format!("the server runs {arch} / {recipe}, the gate is defined on {GATE_ARCH} / {GATE_RECIPE}"))
+}
+
+/// The K a run asked for: the request's own, else the server's.
+fn declared_k(e: &Value) -> Option<u64> {
+    e["config"]["extra_body"]["x_mtp_k"].as_u64().or(e["target"]["mtp_k"].as_u64())
+}
+
+/// Why a setting did not run at the gates' K, or is not known to have. What was asked for and what
+/// the server's counters saw must both agree, where there is one; where there is neither, nothing
+/// says which K the numbers belong to.
+fn off_k(e: &Value, setting: &Value) -> Option<String> {
+    let ran = setting["summary"]["drafts_per_step"].as_f64();
+    match (declared_k(e), ran) {
+        (None, None) => Some("K is not known: the server does not say it, and no counter of its steps was read".into()),
+        (Some(k), _) if k != GATE_K => Some(format!("the server ran K = {k}")),
+        (_, Some(d)) if d.round() != GATE_K as f64 => Some(format!("the server drafted {d:.2} tokens a step, not {GATE_K}")),
+        _ => None,
+    }
+}
+
+/// Why a setting's requests did not all decode losslessly at K > 0. Only sparkplug tags its requests.
+fn off_mode(e: &Value, setting: &Value) -> Option<String> {
+    if e["target"]["server"] != "sparkplug" {
+        return None;
+    }
+    let modes: Vec<&str> = setting["summary"]["modes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    match modes[..] {
+        ["speculative"] => None,
+        [] => Some("the mode the server decoded in is not known: /metrics was not read".into()),
+        _ => Some(format!("the server decoded in mode {}, not speculative", modes.join(" and "))),
+    }
+}
+
+/// `--extra-body` fields that change what a request measures. Harmless are a per-request K (checked
+/// on its own), a floor on the tokens of a stream that must emit all of them anyway (`streams`),
+/// sampling fields at temperature 0, and at any temperature the values sparkplug applies by default.
+pub(crate) fn off_fields(e: &Value, temperature: f64, streams: bool) -> Option<String> {
+    let extra = e["config"]["extra_body"].as_object()?;
+    let odd: Vec<String> = extra
+        .iter()
+        .filter(|(k, v)| match k.as_str() {
+            "x_mtp_k" => false,
+            "min_tokens" => !streams,
+            "top_p" | "min_p" | "top_k" if temperature == 0.0 => false,
+            "top_p" => v.as_f64() != Some(1.0),
+            "min_p" => v.as_f64() != Some(0.005),
+            "reasoning_effort" => *v != "high",
+            _ => true,
+        })
+        .map(|(k, v)| format!("`{k}`: {v}"))
+        .collect();
+    (!odd.is_empty()).then(|| format!("--extra-body changes the requests ({})", odd.join(", ")))
+}
+
+/// What keeps a decode setting from being judged besides its prompt: the passes, the seeds, the
+/// tokens, the server, its K and its mode.
+fn off_decode_protocol(e: &Value, setting: &Value) -> Vec<String> {
+    let (cfg, sum) = (&e["config"], &setting["summary"]);
+    let mut why = vec![];
+    let warm = sum["warm_passes"].as_u64();
+    if warm != Some(GATE_WARM_PASSES) || cfg["warmup_passes"].as_u64().unwrap_or(0) == 0 || cfg["max_tokens"].as_u64() != Some(GATE_MAX_TOKENS) {
+        why.push(format!("this run: {} warm-up and {} warm passes, max_tokens {}", cfg["warmup_passes"], sum["warm_passes"], cfg["max_tokens"]));
+    }
+    if cfg["seeds"] != json!(GATE_SEEDS) {
+        why.push(format!("seeds {}, not {}", cfg["seeds"], json!(GATE_SEEDS)));
+    }
+    why.extend(off_fields(e, setting["temperature"].as_f64().unwrap_or(0.0), true));
+    if sum["conformance"]["ok"] != true || sum["conformance"]["usage_reported"] != true {
+        why.push("the passes did not follow the protocol (see the conformance notes)".into());
+    }
+    why.extend(off_model(e));
+    why.extend(off_k(e, setting));
+    why.extend(off_mode(e, setting));
+    why
+}
+
+/// A measured mean against a floor, if nothing in `why` keeps it from being judged.
+fn judged(why: Vec<String>, mean: Option<f64>, floor: f64) -> (Verdict, Option<String>) {
+    match mean {
+        _ if !why.is_empty() => (Verdict::NotJudged, Some(why.join("; "))),
+        None => (Verdict::NotJudged, Some("no warm pass".into())),
+        Some(m) if m >= floor => (Verdict::Pass, None),
+        Some(_) => (Verdict::Fail, None),
+    }
 }
 
 /// G-D1 and G-D2: c1 decode on the bench prompt, tokens ÷ wall time including TTFT, mean of 5 warm
-/// passes of 256 tokens, K = 2 (a server that does not say which K it runs is held to them).
+/// passes of 256 tokens, K = 2.
 fn decode_gates(e: &Value) -> Vec<Gate> {
     let cfg = &e["config"];
     let mut out = vec![];
     for (id, temperature, limit) in [("G-D1", 0.0, G_D1_TOK_S), ("G-D2", 0.6, G_D2_TOK_S)] {
         let Some(s) = find_setting(e, 1, temperature) else { continue };
-        let criterion =
-            format!("c1, temperature {temperature}, K = 2: tok/s incl. TTFT, mean of {GATE_WARM_PASSES} warm passes of {GATE_MAX_TOKENS} tokens ≥ {limit}");
+        let criterion = format!(
+            "c1, temperature {temperature}, K = {GATE_K}, bench prompt {}: tok/s incl. TTFT, mean of {GATE_WARM_PASSES} warm passes of {GATE_MAX_TOKENS} tokens ≥ {limit}",
+            prompts::BENCH_PROMPT_BLAKE3_16
+        );
         let mean = s["summary"]["tok_s_incl_ttft"]["mean"].as_f64();
-        let value = mean.map_or("—".into(), |m| format!("{m:.2} tok/s"));
         let mut why = vec![];
-        if cfg["warm_passes"].as_u64() != Some(GATE_WARM_PASSES) || cfg["max_tokens"].as_u64() != Some(GATE_MAX_TOKENS) {
-            why.push(format!("this run: {} warm passes, max_tokens {}", cfg["warm_passes"], cfg["max_tokens"]));
+        if cfg["prompts"] != "same" || cfg["prompt_blake3_16"] != prompts::BENCH_PROMPT_BLAKE3_16 {
+            why.push(format!(
+                "the gate is measured on the bench prompt, BLAKE3 {}; this run sent {}",
+                prompts::BENCH_PROMPT_BLAKE3_16,
+                cfg["prompt_blake3_16"].as_str().unwrap_or("an unnamed prompt")
+            ));
+        } else if s["summary"]["conformance"]["prompt_tokens"] != json!([prompts::BENCH_PROMPT_TOKENS]) {
+            // The text is the bench prompt; what the server made of it is not.
+            let seen = &s["summary"]["conformance"]["prompt_tokens"];
+            why.push(format!("the server counted {seen} prompt tokens, not {}", prompts::BENCH_PROMPT_TOKENS));
         }
-        if cfg["prompts"] != "same" || !cfg["prompt_source"].as_str().is_some_and(|p| p.starts_with("builtin: W25 v3 bench prompt")) {
-            why.push("the gate is measured on the builtin bench prompt".into());
-        }
-        if s["summary"]["conformance"]["ok"] != true {
-            why.push("the passes did not follow the protocol (see the conformance notes)".into());
-        }
-        if let Some(k) = e["target"]["mtp_k"].as_u64().filter(|k| *k != 2) {
-            why.push(format!("the server runs K = {k}"));
-        }
-        let (verdict, reason) = match mean {
-            _ if !why.is_empty() => (Verdict::NotJudged, Some(why.join("; "))),
-            None => (Verdict::NotJudged, Some("no warm pass".into())),
-            Some(m) if m >= limit => (Verdict::Pass, None),
-            Some(_) => (Verdict::Fail, None),
-        };
-        out.push(Gate::new(id, criterion, value, verdict, reason));
+        why.extend(off_decode_protocol(e, s));
+        let (verdict, reason) = judged(why, mean, limit);
+        out.push(Gate::new(id, criterion, mean.map_or("—".into(), |m| format!("{m:.2} tok/s")), verdict, reason));
     }
     out
 }
 
-/// G-Q1: GSM8K-300, ≥ 285 correct and McNemar p ≥ 0.05 against the baseline's per-item results.
+/// What keeps a setting from being the batch its gate is defined on.
+fn off_batch_protocol(e: &Value, setting: &Value, c: usize) -> Vec<String> {
+    let mut why = vec![];
+    if setting["prompts_blake3_16"] != json!(prompts::SUITE_BLAKE3_16[..c]) {
+        why.push(format!("the gate is measured on suite prompts 0 to {}, one a stream; this run sent others", c - 1));
+    } else if setting["summary"]["conformance"]["prompt_tokens_ok"] != true {
+        why.push("the server is not known to have counted the prompts' own tokens".into());
+    }
+    if e["target"]["server"] == "sparkplug" {
+        match e["target"]["x_sparkplug"]["max_concurrency"].as_u64() {
+            Some(n) if n >= c as u64 => {}
+            Some(n) => why.push(format!("the server runs at most {n} sequences at once, not {c}")),
+            None => why.push("the server does not say how many sequences it runs at once".into()),
+        }
+    }
+    why.extend(off_decode_protocol(e, setting));
+    why
+}
+
+/// G-B4, G-B8 and G-B16: the aggregate rate of c streams on c prompts at temperature 0, against the
+/// baseline's historical rate and, in a comparison, against what the control reached there.
+///
+/// G-X2: speed is worth nothing if the streams of a batch disturb each other. Every one of them must
+/// emit the text its prompt gets alone. Only sparkplug claims that (the baseline's kernels round
+/// differently in a batch), so only sparkplug is judged on it.
+fn batch_gates(e: &Value) -> Vec<Gate> {
+    let mut out = vec![];
+    let (mut streams, mut differing, mut first, mut off) = (0, 0, None, vec![]);
+    for (id, c, floor) in G_B {
+        let Some(s) = find_setting(e, c, 0.0) else {
+            off.push(format!("c{c} did not run"));
+            continue;
+        };
+        let mut why = off_batch_protocol(e, s, c);
+        for w in &why {
+            if !off.contains(w) {
+                off.push(w.clone());
+            }
+        }
+        let alone = &s["summary"]["as_solo"];
+        if alone.is_null() {
+            off.push(format!("c{c} was not held against its prompts alone"));
+        }
+        streams += alone["streams"].as_u64().unwrap_or(0);
+        differing += alone["differing"].as_u64().unwrap_or(0);
+        first = first.or(alone["first"].as_str().map(|f| format!("c{c} {f}")));
+
+        let mean = s["summary"]["tok_s_incl_ttft"]["mean"].as_f64();
+        let mut value = mean.map_or("—".into(), |m| format!("{m:.2} tok/s"));
+        let control = &s["control"];
+        let reached = control["tok_s_incl_ttft"].as_f64();
+        if control.is_object() {
+            let _ = write!(value, " · control {} {} tok/s", control["label"].as_str().unwrap_or("?"), num(reached, 2));
+            why.extend(control["off"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|w| format!("the control: {w}")));
+        }
+        let criterion = format!(
+            "c{c}, temperature 0, K = {GATE_K}, suite prompt i on stream i: tok/s incl. TTFT, mean of {GATE_WARM_PASSES} warm passes of {GATE_MAX_TOKENS} tokens a stream ≥ {floor}, and in a comparison ≥ the control's"
+        );
+        let (verdict, reason) = judged(why, mean, reached.map_or(floor, |r| r.max(floor)));
+        out.push(Gate::new(id, criterion, value, verdict, reason));
+    }
+    if !out.is_empty() && e["target"]["server"] == "sparkplug" {
+        let (verdict, reason) = match (off.is_empty(), differing) {
+            (false, _) => (Verdict::NotJudged, Some(off.join("; "))),
+            (true, 0) => (Verdict::Pass, None),
+            (true, _) => (Verdict::Fail, first),
+        };
+        let batches = G_B.map(|(_, c, _)| format!("c{c}")).join(", ");
+        let criterion = format!("{batches}, temperature 0: every stream emits the text its prompt gets alone");
+        out.push(Gate::new("G-X2", criterion, format!("{differing} of {streams} streams differ"), verdict, reason));
+    }
+    out
+}
+
+/// Puts next to each batch setting what the control reached there. A sparkplug control is not the baseline.
+fn attach_control(e: &mut Value, control: &BTreeMap<String, (&Value, &Value)>) {
+    if e["config"]["prompts"] != "suite" {
+        return;
+    }
+    for s in e["results"]["settings"].as_array_mut().into_iter().flatten() {
+        let Some((ce, cs)) = control.get(s["key"].as_str().unwrap_or_default()).filter(|(ce, _)| ce["target"]["server"] != "sparkplug") else { continue };
+        let c = s["concurrency"].as_u64().unwrap_or(0) as usize;
+        if G_B.iter().any(|g| g.1 == c) {
+            s["control"] = json!({"label": ce["label"], "tok_s_incl_ttft": cs["summary"]["tok_s_incl_ttft"]["mean"], "off": off_batch_protocol(ce, cs, c)});
+        }
+    }
+}
+
+/// What keeps a GSM8K result from being judged at all: another run than the gate's.
+fn off_gsm8k_protocol(e: &Value) -> Vec<String> {
+    let (cfg, n) = (&e["config"], e["results"]["summary"]["n"].as_u64().unwrap_or(0));
+    let mut why = vec![];
+    if n != gsm8k::GATE_ITEMS as u64 {
+        why.push(format!("the gate is {} items; this run has {n}", gsm8k::GATE_ITEMS));
+    }
+    if cfg["concurrency"].is_null() {
+        why.push("per-item rows alone do not say how they were measured".into());
+    } else {
+        for (field, want) in [("concurrency", json!(gsm8k::GATE_CONCURRENCY)), ("max_tokens", json!(gsm8k::GATE_MAX_TOKENS)), ("temperature", json!(0.0))] {
+            if cfg[field] != want {
+                why.push(format!("{field} {}, not {want}", cfg[field]));
+            }
+        }
+        if cfg["instruction"] != gsm8k::INSTRUCTION {
+            why.push("another instruction than the baseline harness's".into());
+        }
+    }
+    why.extend(off_fields(e, 0.0, false));
+    why.extend(off_model(e));
+    why
+}
+
+/// What keeps a pairing from standing for the baseline: a pairing that does not exist, or one whose
+/// control is incomplete or not the baseline.
+fn off_pairing(paired: &Value) -> Option<String> {
+    let some = |k: &str| list_len(&paired[k]) > 0;
+    if !paired.is_object() {
+        Some("no baseline per-item results to pair with (--gsm8k-baseline FILE)".into())
+    } else if some("only_control") || some("only_candidate") {
+        Some("the baseline's items are not this run's items".into())
+    } else if !paired["control_failed"].is_array() {
+        Some("the pairing does not say whether every baseline request succeeded: pair again with `compare`".into())
+    } else if some("control_failed") {
+        Some(format!("{} baseline request(s) failed, which is not a wrong answer: measure the baseline again", list_len(&paired["control_failed"])))
+    } else if paired["control_server"] == "sparkplug" {
+        Some("the control is a sparkplug server, not the baseline".into())
+    } else {
+        None
+    }
+}
+
+/// G-Q1: GSM8K-300 at concurrency 1, ≥ 285 correct and McNemar p ≥ 0.05 against the baseline's
+/// per-item results. What the run shows by itself (a failed request, too few correct) fails it
+/// without a pairing.
 fn gsm8k_gates(e: &Value) -> Vec<Gate> {
     let r = &e["results"];
     let s = &r["summary"];
@@ -143,8 +387,9 @@ fn gsm8k_gates(e: &Value) -> Vec<Gate> {
     let paired = &r["paired"];
     let p = paired["exact_two_sided_p"].as_f64();
     let criterion = format!(
-        "GSM8K-{}: ≥ {} correct and exact McNemar p ≥ {} against the baseline's per-item results",
+        "GSM8K-{} at concurrency {}: ≥ {} correct and exact McNemar p ≥ {} against the baseline's per-item results",
         gsm8k::GATE_ITEMS,
+        gsm8k::GATE_CONCURRENCY,
         gsm8k::GATE_MIN_CORRECT,
         gsm8k::GATE_ALPHA
     );
@@ -158,41 +403,54 @@ fn gsm8k_gates(e: &Value) -> Vec<Gate> {
             list_len(&paired["gained"])
         );
     }
-    let (verdict, reason) = if n != gsm8k::GATE_ITEMS as u64 {
-        (Verdict::NotJudged, Some(format!("the gate is {} items; this run has {n}", gsm8k::GATE_ITEMS)))
+    let why = off_gsm8k_protocol(e);
+    let (verdict, reason) = if !why.is_empty() {
+        (Verdict::NotJudged, Some(why.join("; ")))
     } else if errors > 0 {
         (Verdict::Fail, Some(format!("{errors} request(s) failed")))
     } else if correct < gsm8k::GATE_MIN_CORRECT {
         (Verdict::Fail, Some(format!("{correct} < {}", gsm8k::GATE_MIN_CORRECT)))
-    } else if paired["only_control"].as_array().is_some_and(|a| !a.is_empty()) || paired["only_candidate"].as_array().is_some_and(|a| !a.is_empty()) {
-        (Verdict::NotJudged, Some("the baseline's items are not this run's items".into()))
     } else {
-        match p {
-            None => (Verdict::NotJudged, Some("no baseline per-item results to pair with (--baseline FILE.jsonl)".into())),
-            Some(p) if p >= gsm8k::GATE_ALPHA => (Verdict::Pass, None),
-            Some(p) => (Verdict::Fail, Some(format!("p = {p:.4} < {}", gsm8k::GATE_ALPHA))),
+        match (off_pairing(paired), p) {
+            (Some(why), _) => (Verdict::NotJudged, Some(why)),
+            (None, None) => (Verdict::NotJudged, Some("the pairing has no p".into())),
+            (None, Some(p)) if p >= gsm8k::GATE_ALPHA => (Verdict::Pass, None),
+            (None, Some(p)) => (Verdict::Fail, Some(format!("p = {p:.4} < {}", gsm8k::GATE_ALPHA))),
         }
     };
     vec![Gate::new("G-Q1", criterion, value, verdict, reason)]
 }
 
-fn list_len(v: &Value) -> usize {
+pub(crate) fn list_len(v: &Value) -> usize {
     v.as_array().map_or(0, Vec::len)
 }
 
-/// G-A2: Needle at 32K, 3 / 3.
+/// G-A2: Needle at 32K, 3 / 3, on the study's three prompts.
 fn needle_gates(e: &Value) -> Vec<Gate> {
+    let cfg = &e["config"];
     let cases = e["results"]["cases"].as_array().cloned().unwrap_or_default();
     let passed = cases.iter().filter(|c| c["passed"] == true).count();
     let errors = cases.iter().filter(|c| c["error"].is_string()).count();
-    let (verdict, reason) = if cases.len() < G_A2_CASES {
-        (Verdict::NotJudged, Some(format!("{} of {G_A2_CASES} cases ran", cases.len())))
+    let mut why = vec![];
+    if cases.len() != G_A2_CASES {
+        why.push(format!("{} of {G_A2_CASES} cases ran", cases.len()));
+    } else if cases.iter().zip(prompts::NEEDLE_BLAKE3_16).any(|(c, pin)| c["prompt_blake3_16"] != pin) {
+        why.push(format!("the prompts are not the gate's (BLAKE3 {})", prompts::NEEDLE_BLAKE3_16.join(", ")));
+    }
+    if cfg["max_tokens"].as_u64() != Some(GATE_MAX_TOKENS) || cfg["temperature"].as_f64() != Some(0.0) {
+        why.push(format!("max_tokens {} and temperature {}, not {GATE_MAX_TOKENS} and 0", cfg["max_tokens"], cfg["temperature"]));
+    }
+    if let Some(n) = cases.iter().filter_map(|c| c["prompt_tokens"].as_u64()).min().filter(|n| *n < G_A2_MIN_PROMPT_TOKENS) {
+        why.push(format!("the server counted {n} prompt tokens: not a 32K context"));
+    }
+    why.extend(off_fields(e, 0.0, false));
+    why.extend(off_model(e));
+    let (verdict, reason) = if !why.is_empty() {
+        (Verdict::NotJudged, Some(why.join("; ")))
     } else if passed == G_A2_CASES {
         (Verdict::Pass, None)
-    } else if errors > 0 {
-        (Verdict::Fail, Some(format!("{errors} request(s) failed")))
     } else {
-        (Verdict::Fail, None)
+        (Verdict::Fail, (errors > 0).then(|| format!("{errors} request(s) failed")))
     };
     vec![Gate::new("G-A2", "Needle at 32K: 3 / 3 (depths 0.1, 0.5, 0.9; temperature 0; 256 tokens)", format!("{passed} / {}", cases.len()), verdict, reason)]
 }
@@ -205,21 +463,27 @@ pub fn all_gates(results: &[Value]) -> Vec<Gate> {
 // ---------------------------------------------------------------------------------------------
 // Loading.
 
-/// Results from files and directories: a directory contributes every `*.json` envelope in it
-/// (and its `*.jsonl` GSM8K rows when it has no GSM8K envelope); a `.jsonl` file is read as
-/// GSM8K per-item rows — this tool's or the baseline harness's own `gsm.jsonl`.
+/// Results from files and directories: a directory contributes every `*.json` envelope in it (and,
+/// where it has no envelope of the kind, its `*.jsonl` GSM8K rows and the run files of
+/// `spark-real-bench`); a `.jsonl` file is read as GSM8K per-item rows — this tool's or the baseline
+/// harness's own `gsm.jsonl`.
 pub fn load(paths: &[PathBuf]) -> Result<Vec<Value>, String> {
     let mut out = vec![];
     for p in paths {
         if p.is_dir() {
             let mut files: Vec<PathBuf> = std::fs::read_dir(p).map_err(|e| format!("{}: {e}", p.display()))?.filter_map(|d| d.ok().map(|d| d.path())).collect();
             files.sort();
-            let mut here: Vec<Value> = vec![];
+            let (mut here, mut run_files): (Vec<Value>, Vec<Value>) = (vec![], vec![]);
             for f in files.iter().filter(|f| f.extension().is_some_and(|x| x == "json")) {
                 let v = read_json(f)?;
                 if v["tool"] == TOOL {
                     here.push(v);
+                } else if v["schema"] == real_bench::RUN_SCHEMA {
+                    run_files.push(v);
                 }
+            }
+            if !here.iter().any(|v| v["kind"] == "real-bench") {
+                here.extend(run_files.iter().map(real_bench::envelope_of_run_file));
             }
             if !here.iter().any(|v| v["kind"] == "gsm8k") {
                 for f in files.iter().filter(|f| f.extension().is_some_and(|x| x == "jsonl")) {
@@ -236,16 +500,19 @@ pub fn load(paths: &[PathBuf]) -> Result<Vec<Value>, String> {
             out.push(gsm8k_rows_envelope(p)?);
         } else {
             let v = read_json(p)?;
-            if v["tool"] != TOOL {
+            if v["schema"] == real_bench::RUN_SCHEMA {
+                out.push(real_bench::envelope_of_run_file(&v));
+            } else if v["tool"] == TOOL {
+                out.push(v);
+            } else {
                 return Err(format!("{}: not a prod-bench result", p.display()));
             }
-            out.push(v);
         }
     }
     Ok(out)
 }
 
-fn read_json(p: &Path) -> Result<Value, String> {
+pub(crate) fn read_json(p: &Path) -> Result<Value, String> {
     let text = std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
     serde_json::from_str(&text).map_err(|e| format!("{}: not JSON: {e}", p.display()))
 }
@@ -261,11 +528,11 @@ fn gsm8k_rows_envelope(p: &Path) -> Result<Value, String> {
 // ---------------------------------------------------------------------------------------------
 // Markdown.
 
-fn num(x: Option<f64>, decimals: usize) -> String {
+pub(crate) fn num(x: Option<f64>, decimals: usize) -> String {
     x.filter(|v| v.is_finite()).map_or("—".into(), |v| format!("{v:.decimals$}"))
 }
 
-fn pm(series: &Value, decimals: usize) -> String {
+pub(crate) fn pm(series: &Value, decimals: usize) -> String {
     match (series["mean"].as_f64(), series["sd"].as_f64()) {
         (Some(m), Some(sd)) => format!("{m:.decimals$} ± {sd:.decimals$}"),
         (Some(m), None) => format!("{m:.decimals$}"),
@@ -273,19 +540,19 @@ fn pm(series: &Value, decimals: usize) -> String {
     }
 }
 
-fn pct(x: Option<f64>) -> String {
+pub(crate) fn pct(x: Option<f64>) -> String {
     x.map_or("—".into(), |v| format!("{:.2} %", 100.0 * v))
 }
 
 /// Text that is safe in a Markdown table cell.
-fn cell(s: &str, max: usize) -> String {
+pub(crate) fn cell(s: &str, max: usize) -> String {
     let flat: String = s.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }).collect();
     let cut: String = flat.chars().take(max).collect();
     let cut = if flat.chars().count() > max { format!("{cut}…") } else { cut };
     cut.replace('|', "\\|")
 }
 
-fn target_line(e: &Value) -> String {
+pub(crate) fn target_line(e: &Value) -> String {
     let t = &e["target"];
     let mut s =
         format!("`{}` · model `{}` · server {}", t["url"].as_str().unwrap_or("?"), t["model"].as_str().unwrap_or("?"), t["server"].as_str().unwrap_or("?"));
@@ -309,13 +576,15 @@ fn dist(v: &Value) -> Option<Dist> {
 pub fn decode_markdown(e: &Value) -> String {
     let cfg = &e["config"];
     let mut md = String::new();
-    let _ = writeln!(md, "## Decode — W25 v3 protocol\n");
+    let own = cfg["prompts"] == "suite";
+    let _ = writeln!(md, "## Decode — {}\n", if own { "a prompt of its own for each stream" } else { "W25 v3 protocol" });
     let _ = writeln!(md, "Target: {}  ", target_line(e));
     let _ = writeln!(
         md,
-        "Prompt: {} · BLAKE3 `{}` · {} prompt set · max_tokens {} · ignore_eos {} · {} warm-up + {} warm passes · seeds {} · order interleaved\n",
+        "Prompt: {} · BLAKE3 `{}`{} · {} prompt set · max_tokens {} · ignore_eos {} · {} warm-up + {} warm passes · seeds {} · order interleaved\n",
         cfg["prompt_source"].as_str().unwrap_or("?"),
         cfg["prompt_blake3_16"].as_str().unwrap_or("?"),
+        if own { " (stream 0)" } else { "" },
         cfg["prompts"].as_str().unwrap_or("?"),
         cfg["max_tokens"],
         cfg["ignore_eos"],
@@ -325,9 +594,9 @@ pub fn decode_markdown(e: &Value) -> String {
     );
     let _ = writeln!(
         md,
-        "| setting | warm passes | decode tok/s (mean ± SD) | tok/s incl. TTFT (mean ± SD) | TTFT p50 / p95 ms | ITL p50 / p95 / p99 ms | TPOT ms | tokens/chunk | MTP acceptance | cached (min) | protocol |"
+        "| setting | warm passes | decode tok/s (mean ± SD) | tok/s incl. TTFT (mean ± SD) | TTFT p50 / p95 ms | ITL p50 / p95 / p99 ms | TPOT ms | tokens/chunk | MTP acceptance | drafts/step | mode | cached (min) | protocol |"
     );
-    let _ = writeln!(md, "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|");
+    let _ = writeln!(md, "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---|");
     let mut notes = vec![];
     for s in settings(e) {
         let sm = &s["summary"];
@@ -339,7 +608,7 @@ pub fn decode_markdown(e: &Value) -> String {
         }
         let _ = writeln!(
             md,
-            "| {key} | {} | {} | {} | {} / {} | {} / {} / {} | {} | {} | {} | {} | {} |",
+            "| {key} | {} | {} | {} | {} / {} | {} / {} / {} | {} | {} | {} | {} | {} | {} | {} |",
             sm["warm_passes"],
             pm(&sm["decode_tok_s"], 2),
             pm(&sm["tok_s_incl_ttft"], 2),
@@ -351,6 +620,10 @@ pub fn decode_markdown(e: &Value) -> String {
             num(tpot.as_ref().map(|d| d.mean), 2),
             num(sm["tokens_per_chunk"].as_f64(), 2),
             pct(sm["acceptance"].as_f64()),
+            num(sm["drafts_per_step"].as_f64(), 2),
+            Some(sm["modes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
+                .filter(|m| !m.is_empty())
+                .unwrap_or("—".into()),
             pct(conf["min_cached_ratio"].as_f64()),
             if conf["ok"] == true { "ok" } else { "**not comparable**" },
         );
@@ -360,6 +633,14 @@ pub fn decode_markdown(e: &Value) -> String {
         "\ndecode tok/s = Σ(completion_tokens − 1) ÷ (t_last − t_first) over the c streams of a pass = 255 · c ÷ (t_last − t_first) at 256 tokens a stream; \
          tok/s incl. TTFT = Σ completion_tokens ÷ (last stream end − first request sent). TTFT = request sent → first chunk with text. ITL = gap between consecutive chunks with text (with MTP a chunk can carry several tokens: tokens/chunk); TPOT = (t_last − t_first) ÷ (completion_tokens − 1) per stream. Percentiles interpolate linearly; TTFT, ITL and TPOT pool every stream of every warm pass."
     );
+    let held: Vec<(&Value, &Value)> = settings(e).into_iter().map(|s| (&s["key"], &s["summary"]["as_solo"])).filter(|(_, a)| a.is_object()).collect();
+    if !held.is_empty() {
+        let _ = writeln!(md, "\nStreams whose text is not what their prompt gets alone at temperature 0:\n");
+        for (key, a) in held {
+            let first = a["first"].as_str().map(|f| format!("; the first: {f}")).unwrap_or_default();
+            let _ = writeln!(md, "- {}: {} of {}{first}", key.as_str().unwrap_or("?"), a["differing"], a["streams"]);
+        }
+    }
     if !notes.is_empty() {
         let _ = writeln!(md, "\nProtocol notes:\n");
         for n in notes {
@@ -413,8 +694,11 @@ pub fn gsm8k_markdown(e: &Value) -> String {
 
 fn paired_table(p: &Value, control: &str, candidate: &str) -> String {
     let mut md = String::new();
-    let _ = writeln!(md, "| items paired | {control} correct | {candidate} correct | both correct | both wrong | lost | gained | exact McNemar p |");
-    let _ = writeln!(md, "|---:|---:|---:|---:|---:|---|---|---:|");
+    let _ = writeln!(
+        md,
+        "| items paired | {control} correct | {candidate} correct | both correct | both wrong | lost | gained | {control} failed | exact McNemar p |"
+    );
+    let _ = writeln!(md, "|---:|---:|---:|---:|---:|---|---|---|---:|");
     let ids = |v: &Value| {
         let a: Vec<String> = v.as_array().into_iter().flatten().map(|x| x.to_string()).collect();
         if a.is_empty() {
@@ -425,7 +709,7 @@ fn paired_table(p: &Value, control: &str, candidate: &str) -> String {
     };
     let _ = writeln!(
         md,
-        "| {} | {} | {} | {} | {} | {} | {} | {} |",
+        "| {} | {} | {} | {} | {} | {} | {} | {} | {} |",
         p["items"],
         p["control_correct"],
         p["candidate_correct"],
@@ -433,6 +717,7 @@ fn paired_table(p: &Value, control: &str, candidate: &str) -> String {
         p["both_wrong"],
         ids(&p["lost"]),
         ids(&p["gained"]),
+        ids(&p["control_failed"]),
         num(p["exact_two_sided_p"].as_f64(), 4)
     );
     md
@@ -469,7 +754,7 @@ fn gates_markdown(gates: &[Gate]) -> String {
     if gates.is_empty() {
         return md;
     }
-    let _ = writeln!(md, "## Gates (SPEC §10)\n");
+    let _ = writeln!(md, "## Gates\n");
     let _ = writeln!(md, "| gate | criterion | value | verdict |");
     let _ = writeln!(md, "|---|---|---|---|");
     for g in gates {
@@ -496,6 +781,8 @@ pub fn markdown(results: &[Value]) -> String {
             Some("decode") => decode_markdown(e),
             Some("gsm8k") => gsm8k_markdown(e),
             Some("needle") => needle_markdown(e),
+            Some("long") => long::markdown(e),
+            Some("real-bench") => real_bench::markdown(e),
             _ => continue,
         });
         md.push('\n');
@@ -511,9 +798,11 @@ pub fn markdown(results: &[Value]) -> String {
 pub struct Comparison {
     pub json: Value,
     pub markdown: String,
+    /// The candidate's gates, judged with what this comparison measured.
+    pub gates: Vec<Gate>,
 }
 
-fn label_of(side: &[Value]) -> String {
+pub(crate) fn label_of(side: &[Value]) -> String {
     side.iter().find_map(|e| e["label"].as_str()).unwrap_or("?").to_string()
 }
 
@@ -521,11 +810,11 @@ fn of_kind<'a>(side: &'a [Value], kind: &str) -> Vec<&'a Value> {
     side.iter().filter(|e| e["kind"] == kind).collect()
 }
 
-fn values(series: &Value) -> Vec<f64> {
+pub(crate) fn values(series: &Value) -> Vec<f64> {
     series["values"].as_array().map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default()
 }
 
-fn diff_json(d: &Option<Difference>) -> Value {
+pub(crate) fn diff_json(d: &Option<Difference>) -> Value {
     match d {
         Some(d) => {
             json!({"control_mean": d.control_mean, "candidate_mean": d.candidate_mean, "diff": d.diff, "rel": d.rel, "se": d.se, "verdict": d.verdict.name()})
@@ -534,7 +823,7 @@ fn diff_json(d: &Option<Difference>) -> Value {
     }
 }
 
-fn diff_cells(d: &Option<Difference>) -> (String, String, String) {
+pub(crate) fn diff_cells(d: &Option<Difference>) -> (String, String, String) {
     match d {
         Some(d) => (format!("{:+.2} %", 100.0 * d.rel), format!("{:.2}", d.se), d.verdict.name().to_string()),
         None => ("—".into(), "—".into(), "needs ≥ 2 passes a side".into()),
@@ -554,6 +843,8 @@ fn decode_settings(side: &[Value]) -> BTreeMap<String, (&Value, &Value)> {
 
 pub fn compare(control: &[Value], candidate: &[Value]) -> Comparison {
     let (cl, dl) = (label_of(control), label_of(candidate));
+    // The candidate as it is judged here: its files may hold a pairing with another control.
+    let mut judged: Vec<Value> = candidate.to_vec();
     let mut warnings: Vec<String> = vec![];
     let mut md = format!("# prod-bench comparison — {dl} (candidate) against {cl} (control)\n\n");
     if let (Some(a), Some(b)) = (control.iter().find(|e| e["target"]["url"].is_string()), candidate.iter().find(|e| e["target"]["url"].is_string())) {
@@ -589,6 +880,9 @@ pub fn compare(control: &[Value], candidate: &[Value]) -> Comparison {
                     warnings.push(format!("decode {key}: `{field}` differs ({} against {}): not the same protocol", ea["config"][field], eb["config"][field]));
                 }
             }
+            if sa["prompts_blake3_16"] != sb["prompts_blake3_16"] {
+                warnings.push(format!("decode {key}: the streams did not send the same prompts"));
+            }
             for (side, s) in [("control", sa), ("candidate", sb)] {
                 if s["summary"]["conformance"]["ok"] != true {
                     warnings.push(format!("decode {key}: the {side}'s passes did not follow the protocol"));
@@ -619,6 +913,7 @@ pub fn compare(control: &[Value], candidate: &[Value]) -> Comparison {
         for key in b.keys().filter(|k| !a.contains_key(*k)) {
             warnings.push(format!("decode {key}: measured on the candidate only"));
         }
+        judged.iter_mut().filter(|e| e["kind"] == "decode").for_each(|e| attach_control(e, &a));
         md.push('\n');
     }
 
@@ -627,8 +922,9 @@ pub fn compare(control: &[Value], candidate: &[Value]) -> Comparison {
     let mut gsm = Value::Null;
     if let (Some(x), Some(y)) = (ga.first(), gb.first()) {
         let _ = writeln!(md, "## GSM8K (paired by idx)\n");
-        let rows = |e: &Value| e["results"]["rows"].as_array().cloned().unwrap_or_default();
-        match gsm8k::pair(&rows(x), &rows(y)) {
+        let against = Control::of(x);
+        let mut paired: Vec<_> = judged.iter_mut().filter(|e| e["kind"] == "gsm8k").map(|e| attach_pairing(e, &against)).collect();
+        match paired.remove(0) {
             Ok(p) => {
                 let _ = writeln!(md, "| | {cl} (control) | {dl} (candidate) |");
                 let _ = writeln!(md, "|---|---:|---:|");
@@ -646,6 +942,10 @@ pub fn compare(control: &[Value], candidate: &[Value]) -> Comparison {
                 md.push_str(&paired_table(&p.json(), "control", "candidate"));
                 if !p.only_control.is_empty() || !p.only_candidate.is_empty() {
                     warnings.push(format!("gsm8k: {} item(s) on the control only, {} on the candidate only", p.only_control.len(), p.only_candidate.len()));
+                }
+                if !p.control_failed.is_empty() {
+                    warnings
+                        .push(format!("gsm8k: {} control request(s) failed and are paired with nothing: measure the control again", p.control_failed.len()));
                 }
                 gsm = json!({"control": sx, "candidate": sy, "paired": p.json()});
             }
@@ -673,8 +973,37 @@ pub fn compare(control: &[Value], candidate: &[Value]) -> Comparison {
         md.push('\n');
     }
 
-    let gates = all_gates(candidate);
-    md.push_str(&gates_markdown(&gates).replace("## Gates (SPEC §10)", "## Gates of the candidate (SPEC §10)"));
+    // Long contexts, by window.
+    let mut longs = vec![];
+    for y in of_kind(candidate, "long") {
+        let Some(x) = of_kind(control, "long").into_iter().find(|x| x["config"]["window"] == y["config"]["window"]) else { continue };
+        if longs.is_empty() {
+            let _ = writeln!(md, "## Long contexts\n");
+            let _ = writeln!(md, "| tokens | answers control | candidate | first TTFT s ctl / cand | decode tok/s control | candidate | Δ | verdict |");
+            let _ = writeln!(md, "|---:|---|---|---:|---:|---:|---:|---|");
+        }
+        let (row, j) = long::comparison(x, y);
+        md.push_str(&row);
+        longs.push(j);
+    }
+    if !longs.is_empty() {
+        md.push('\n');
+    }
+
+    // spark-real-bench, paired by task with the control's runs.
+    let runs = of_kind(control, "real-bench");
+    let mut real = vec![];
+    if !runs.is_empty() {
+        for e in judged.iter_mut().filter(|e| e["kind"] == "real-bench") {
+            real_bench::attach_baseline(e, &runs);
+            md.push_str(&real_bench::markdown(e));
+            md.push('\n');
+            real.push(json!({"candidate": e["results"]["summary"], "paired": e["results"]["paired"]}));
+        }
+    }
+
+    let gates = all_gates(&judged);
+    md.push_str(&gates_markdown(&gates).replace("## Gates", "## Gates of the candidate"));
     if !warnings.is_empty() {
         let _ = writeln!(md, "\n## Warnings\n");
         for w in &warnings {
@@ -685,78 +1014,330 @@ pub fn compare(control: &[Value], candidate: &[Value]) -> Comparison {
         "tool": TOOL, "version": env!("CARGO_PKG_VERSION"), "git_sha": GIT_SHA, "kind": "comparison",
         "control": {"label": cl, "target": control.first().map(|e| e["target"].clone())},
         "candidate": {"label": dl, "target": candidate.first().map(|e| e["target"].clone())},
-        "decode": decode_rows, "gsm8k": gsm, "needle": needle,
+        "decode": decode_rows, "gsm8k": gsm, "needle": needle, "long": longs, "real_bench": real,
         "gates": gates.iter().map(Gate::json).collect::<Vec<_>>(), "warnings": warnings,
     });
-    Comparison { json, markdown: md }
+    Comparison { json, markdown: md, gates }
 }
 
-/// Adds the pairing of a GSM8K run against a control's rows to its results.
-pub fn attach_pairing(results: &mut Value, control_label: &str, p: &Paired) {
-    let mut j = p.json();
-    j["control_label"] = json!(control_label);
-    results["paired"] = j;
+/// The control side of a GSM8K pairing: its per-item rows and what is known of where they are from.
+pub struct Control {
+    pub rows: Vec<Value>,
+    pub label: String,
+    /// The kind of server that gave the answers; a file of bare rows does not say.
+    pub server: Option<String>,
+}
+
+impl Control {
+    /// The control a GSM8K result makes.
+    pub fn of(e: &Value) -> Control {
+        Control { rows: rows_of(e), label: e["label"].as_str().unwrap_or("baseline").to_string(), server: e["target"]["server"].as_str().map(str::to_string) }
+    }
+}
+
+fn rows_of(e: &Value) -> Vec<Value> {
+    e["results"]["rows"].as_array().cloned().unwrap_or_default()
+}
+
+/// Pairs a GSM8K result with a control and keeps the pairing in it, in place of any it had: a
+/// result that cannot be paired with this control is left without one.
+pub fn attach_pairing(e: &mut Value, control: &Control) -> Result<Paired, String> {
+    let paired = gsm8k::pair(&control.rows, &rows_of(e));
+    if let Some(results) = e["results"].as_object_mut() {
+        results.remove("paired");
+        if let Ok(p) = &paired {
+            let mut j = p.json();
+            j["control_label"] = json!(control.label);
+            j["control_server"] = json!(control.server);
+            results.insert("paired".into(), j);
+        }
+    }
+    paired
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn decode_env(mean_incl: f64, warm: u64, k: Option<u64>, ok: bool) -> Value {
-        let s = json!({"key": "c1_t0", "concurrency": 1, "temperature": 0.0,
-            "summary": {"warm_passes": warm, "tok_s_incl_ttft": {"values": [mean_incl], "mean": mean_incl, "sd": null},
-                        "decode_tok_s": {"values": [mean_incl + 3.0], "mean": mean_incl + 3.0, "sd": null}, "conformance": {"ok": ok, "notes": []}}});
+    /// A c1 result at temperature 0 that follows the protocol of G-D1 in everything.
+    fn decode_env(mean_incl: f64) -> Value {
+        let series = |m: f64| json!({"values": [m], "mean": m, "sd": null});
+        let summary = json!({
+            "warm_passes": 5, "tok_s_incl_ttft": series(mean_incl), "decode_tok_s": series(mean_incl + 3.0), "drafts_per_step": 1.98, "modes": ["speculative"],
+            "conformance": {"ok": true, "usage_reported": true, "prompt_tokens": [5633], "notes": []},
+        });
         envelope(
             "decode",
             "x",
-            json!({"url": "http://h:1", "model": "m", "server": "sparkplug", "mtp_k": k}),
-            json!({"warm_passes": warm, "max_tokens": 256, "prompts": "same", "prompt_source": "builtin: W25 v3 bench prompt (suite prompt 2)"}),
-            json!({"settings": [s]}),
+            json!({"url": "http://h:1", "model": "m", "server": "sparkplug", "mtp_k": 2, "x_sparkplug": {"arch": GATE_ARCH, "recipe": GATE_RECIPE}}),
+            json!({"warmup_passes": 1, "warm_passes": 5, "seeds": [42, 43, 44, 45, 46], "max_tokens": 256, "prompts": "same",
+                   "prompt_blake3_16": prompts::BENCH_PROMPT_BLAKE3_16, "extra_body": {}}),
+            json!({"settings": [{"key": "c1_t0", "concurrency": 1, "temperature": 0.0, "summary": summary}]}),
             0,
             0.0,
         )
     }
 
+    /// `e` with the values at some JSON pointers replaced.
+    fn with(e: &Value, changes: &[(&str, Value)]) -> Value {
+        let mut e = e.clone();
+        for (at, v) in changes {
+            *e.pointer_mut(at).unwrap_or_else(|| panic!("{at}")) = v.clone();
+        }
+        e
+    }
+
+    const SUMMARY: &str = "/results/settings/0/summary";
+
     #[test]
     fn g_d1_is_judged_only_on_its_protocol() {
+        let good = decode_env(111.0);
         let verdict = |e: &Value| gates(e)[0].verdict;
-        assert_eq!(verdict(&decode_env(111.0, 5, Some(2), true)), Verdict::Pass);
-        assert_eq!(verdict(&decode_env(92.94, 5, None, true)), Verdict::Fail, "the baseline's number, K unknown");
-        assert_eq!(verdict(&decode_env(200.0, 3, Some(2), true)), Verdict::NotJudged, "three warm passes");
-        assert_eq!(verdict(&decode_env(200.0, 5, Some(0), true)), Verdict::NotJudged, "K = 0");
-        assert_eq!(verdict(&decode_env(200.0, 5, Some(2), false)), Verdict::NotJudged, "the passes stopped early");
-        let e = decode_env(111.0, 5, Some(2), true);
-        assert_eq!(e["gates"][0]["id"], "G-D1");
-        assert!(decode_markdown(&e).contains("| c1_t0 | 5 | 114.00 | 111.00 |"), "{}", decode_markdown(&e));
+        assert_eq!((verdict(&good), verdict(&decode_env(109.9))), (Verdict::Pass, Verdict::Fail));
+        assert_eq!((&good["gates"][0]["id"], &good["gates"][0]["verdict"]), (&json!("G-D1"), &json!("pass")));
+        assert!(decode_markdown(&good).contains("| c1_t0 | 5 | 114.00 | 111.00 |"), "{}", decode_markdown(&good));
+        let at = |field: &str| format!("{SUMMARY}/{field}");
+        for (changed, value, reason) in [
+            ("/config/prompt_blake3_16", json!("c1ee811437de8471"), "this run sent c1ee811437de8471"),
+            ("/config/prompt_blake3_16", Value::Null, "this run sent an unnamed prompt"),
+            (&at("conformance/prompt_tokens"), json!([128]), "the server counted [128] prompt tokens, not 5633"),
+            (&at("warm_passes"), json!(3), "3 warm passes"),
+            ("/config/warmup_passes", json!(0), "0 warm-up and 5 warm passes"),
+            ("/config/max_tokens", json!(16), "max_tokens 16"),
+            ("/config/seeds", json!([1, 2, 3, 4, 5]), "seeds [1,2,3,4,5], not [42,43,44,45,46]"),
+            (&at("conformance/ok"), json!(false), "did not follow the protocol"),
+            (&at("conformance/usage_reported"), json!(false), "did not follow the protocol"),
+            ("/target/x_sparkplug/arch", json!("tiny_fixture"), "the server runs tiny_fixture / w25-int4-mxfp8"),
+            ("/target/x_sparkplug", Value::Null, "the server runs ? / ?"),
+            ("/target/mtp_k", json!(0), "the server ran K = 0"),
+            ("/config/extra_body", json!({"x_mtp_k": 0}), "the server ran K = 0"),
+            (&at("drafts_per_step"), json!(0.4), "the server drafted 0.40 tokens a step, not 2"),
+            (&at("modes"), json!([]), "/metrics was not read"),
+            (&at("modes"), json!(["lossy"]), "in mode lossy, not speculative"),
+            (&at("modes"), json!(["lossy", "speculative"]), "in mode lossy and speculative"),
+            ("/config/extra_body", json!({"stop": ["a"]}), "--extra-body changes the requests (`stop`: [\"a\"])"),
+        ] {
+            let g = &gates(&with(&good, &[(changed, value.clone())]))[0];
+            assert_eq!(g.verdict, Verdict::NotJudged, "{changed} = {value}");
+            assert!(g.reason.as_ref().is_some_and(|r| r.contains(reason)), "{changed} = {value}: {:?}", g.reason);
+        }
+        // K said by one side alone is known; said by neither it is not.
+        let k = |claimed: Value, ran: Value| verdict(&with(&good, &[("/target/mtp_k", claimed), (&at("drafts_per_step"), ran)]));
+        assert_eq!((k(json!(2), Value::Null), k(Value::Null, json!(2.0)), k(Value::Null, Value::Null)), (Verdict::Pass, Verdict::Pass, Verdict::NotJudged));
+        for harmless in [json!({"x_mtp_k": 2}), json!({"min_tokens": 256, "top_p": 0.9, "min_p": 0.1, "top_k": 1}), json!({"reasoning_effort": "high"})] {
+            assert_eq!(verdict(&with(&good, &[("/config/extra_body", harmless.clone())])), Verdict::Pass, "{harmless}");
+        }
+        // The baseline says neither its model nor a mode; its counters say K = 2.
+        let vllm = with(&decode_env(92.94), &[("/target/server", json!("vllm")), ("/target/mtp_k", Value::Null), (&at("modes"), json!([]))]);
+        assert_eq!(verdict(&vllm), Verdict::Fail);
+    }
+
+    /// A sweep of c4, c8 and c16 on the suite prompts that follows the protocol of the batch gates in everything.
+    fn batch_env(server: &str, rates: [f64; 3]) -> Value {
+        let mut e = decode_env(0.0);
+        e["label"] = json!(server);
+        e["target"]["server"] = json!(server);
+        e["target"]["x_sparkplug"]["max_concurrency"] = json!(16);
+        e["config"]["prompts"] = json!("suite");
+        let one = e["results"]["settings"][0].clone();
+        let settings = G_B.iter().zip(rates).map(|((_, c, _), rate)| {
+            let mut s = one.clone();
+            s["key"] = json!(format!("c{c}_t0_suite"));
+            s["concurrency"] = json!(c);
+            s["prompts_blake3_16"] = json!(prompts::SUITE_BLAKE3_16[..*c]);
+            s["summary"]["tok_s_incl_ttft"] = json!({"values": [rate], "mean": rate, "sd": null});
+            s["summary"]["conformance"]["prompt_tokens_ok"] = json!(true);
+            s["summary"]["as_solo"] = json!({"streams": 6 * c, "differing": 0, "first": null});
+            s
+        });
+        e["results"]["settings"] = settings.collect();
+        e
+    }
+
+    fn verdicts(gates: &[Gate]) -> Vec<(&'static str, Verdict)> {
+        gates.iter().map(|g| (g.id, g.verdict)).collect()
+    }
+
+    #[test]
+    fn a_batch_is_judged_on_its_rate_and_on_what_each_stream_says() {
+        use Verdict::{Fail, NotJudged, Pass};
+        let good = batch_env("sparkplug", [181.0, 238.0, 238.0]);
+        assert_eq!(verdicts(&gates(&good)), [("G-B4", Pass), ("G-B8", Pass), ("G-B16", Pass), ("G-X2", Pass)]);
+        let slow = batch_env("sparkplug", [180.6, 147.0, 237.9]);
+        assert_eq!(verdicts(&gates(&slow)), [("G-B4", Fail), ("G-B8", Fail), ("G-B16", Fail), ("G-X2", Pass)], "slow and right");
+        let c8 = |field: &str| format!("/results/settings/1/{field}");
+        let mixed = with(&good, &[(&c8("summary/as_solo"), json!({"streams": 48, "differing": 2, "first": "pass 3 stream 5 leaves …"}))]);
+        assert_eq!(verdicts(&gates(&mixed)), [("G-B4", Pass), ("G-B8", Pass), ("G-B16", Pass), ("G-X2", Fail)], "fast and wrong");
+        assert_eq!((gates(&mixed)[3].value.as_str(), gates(&mixed)[3].reason.as_deref()), ("2 of 168 streams differ", Some("c8 pass 3 stream 5 leaves …")));
+
+        for (changed, value, reason) in [
+            (c8("prompts_blake3_16"), json!(prompts::SUITE_BLAKE3_16[..7]), "suite prompts 0 to 7, one a stream; this run sent others"),
+            (c8("prompts_blake3_16"), json!(vec![prompts::BENCH_PROMPT_BLAKE3_16; 8]), "this run sent others"),
+            (c8("summary/conformance/prompt_tokens_ok"), Value::Null, "not known to have counted the prompts' own tokens"),
+            (c8("summary/conformance/ok"), json!(false), "did not follow the protocol"),
+            (c8("summary/drafts_per_step"), json!(0.0), "the server drafted 0.00 tokens a step"),
+            (c8("summary/modes"), json!(["lossy"]), "in mode lossy"),
+        ] {
+            let g = gates(&with(&good, &[(&changed, value.clone())]));
+            assert_eq!(verdicts(&g), [("G-B4", Pass), ("G-B8", NotJudged), ("G-B16", Pass), ("G-X2", NotJudged)], "{changed} = {value}");
+            for g in [&g[1], &g[3]] {
+                assert!(g.reason.as_ref().is_some_and(|r| r.contains(reason)), "{changed} = {value}: {:?}", g.reason);
+            }
+        }
+        let eight_slots = gates(&with(&good, &[("/target/x_sparkplug/max_concurrency", json!(8))]));
+        assert_eq!(verdicts(&eight_slots), [("G-B4", Pass), ("G-B8", Pass), ("G-B16", NotJudged), ("G-X2", NotJudged)]);
+        assert_eq!(eight_slots[2].reason.as_deref(), Some("the server runs at most 8 sequences at once, not 16"));
+        let unheld = gates(&with(&good, &[(&c8("summary/as_solo"), Value::Null)]));
+        assert_eq!((unheld[3].verdict, unheld[3].reason.as_deref()), (NotJudged, Some("c8 was not held against its prompts alone")));
+        let mut partial = good.clone();
+        partial["results"]["settings"].as_array_mut().unwrap().truncate(2);
+        assert_eq!(verdicts(&gates(&partial)), [("G-B4", Pass), ("G-B8", Pass), ("G-X2", NotJudged)]);
+        // The baseline makes no claim about its texts, and one stream makes no batch.
+        assert_eq!(verdicts(&gates(&batch_env("vllm", [180.69, 237.96, 238.0]))), [("G-B4", Pass), ("G-B8", Pass), ("G-B16", Pass)]);
+        assert!(gates(&with(&decode_env(111.0), &[("/config/prompts", json!("suite"))])).is_empty(), "c1 on suite prompt 0 is not G-D1");
+    }
+
+    #[test]
+    fn a_comparison_holds_a_batch_against_the_control_too() {
+        let candidate = batch_env("sparkplug", [185.0, 245.0, 245.0]);
+        let against = |control: Value| compare(std::slice::from_ref(&control), std::slice::from_ref(&candidate)).gates;
+        let g = against(batch_env("vllm", [184.0, 250.0, 240.0]));
+        assert_eq!(verdicts(&g), [("G-B4", Verdict::Pass), ("G-B8", Verdict::Fail), ("G-B16", Verdict::Pass), ("G-X2", Verdict::Pass)]);
+        assert_eq!(g[1].value, "245.00 tok/s · control vllm 250.00 tok/s");
+        // A slower control does not lower the floor, and an earlier sparkplug is no baseline.
+        assert_eq!(against(batch_env("vllm", [100.0; 3]))[1].verdict, Verdict::Pass);
+        assert_eq!(verdicts(&against(batch_env("sparkplug", [999.0; 3])))[..3], [("G-B4", Verdict::Pass), ("G-B8", Verdict::Pass), ("G-B16", Verdict::Pass)]);
+        let sloppy = with(&batch_env("vllm", [100.0; 3]), &[("/config/seeds", json!([1]))]);
+        let g = against(sloppy);
+        assert_eq!((g[0].verdict, g[0].reason.as_deref()), (Verdict::NotJudged, Some("the control: seeds [1], not [42,43,44,45,46]")));
+    }
+
+    #[test]
+    fn g_d2_takes_the_default_sampling_and_no_other() {
+        let sampled = with(&decode_env(85.0), &[("/results/settings/0/temperature", json!(0.6))]);
+        let judged = |extra: Value| gates(&with(&sampled, &[("/config/extra_body", extra)])).remove(0);
+        assert_eq!((judged(json!({})).id, judged(json!({})).verdict), ("G-D2", Verdict::Pass));
+        assert_eq!(judged(json!({"top_p": 1.0, "min_p": 0.005})).verdict, Verdict::Pass, "the pins of docs/OPS_DEPLOY.md §9");
+        for narrowed in [json!({"top_k": 1}), json!({"top_p": 0.1}), json!({"min_p": 0.9})] {
+            assert_eq!(judged(narrowed.clone()).verdict, Verdict::NotJudged, "{narrowed} makes the tokens easier to draft");
+        }
+    }
+
+    /// GSM8K rows right on every idx but `wrong`.
+    fn gsm_rows(n: u64, wrong: &[u64]) -> Vec<Value> {
+        (0..n).map(|i| json!({"idx": i, "gold": "1", "correct": !wrong.contains(&i), "finish_reason": "stop"})).collect()
+    }
+
+    /// A GSM8K result that follows the protocol of G-Q1, not yet paired.
+    fn gsm_env(server: &str, rows: Vec<Value>) -> Value {
+        envelope(
+            "gsm8k",
+            server,
+            json!({"url": "http://h:1", "server": server, "x_sparkplug": {"arch": GATE_ARCH, "recipe": GATE_RECIPE}}),
+            json!({"concurrency": 1, "max_tokens": 1024, "temperature": 0.0, "instruction": gsm8k::INSTRUCTION, "extra_body": {}}),
+            json!({"summary": gsm8k::summary(&rows, None), "rows": rows}),
+            0,
+            0.0,
+        )
+    }
+
+    fn paired_with(mut e: Value, control: &Value) -> Value {
+        attach_pairing(&mut e, &Control::of(control)).unwrap();
+        e
     }
 
     #[test]
     fn g_q1_needs_300_items_the_floor_and_the_pairing() {
-        let env = |n: u64, correct: u64, errors: u64, p: Option<f64>| {
-            let mut r = json!({"summary": {"n": n, "correct": correct, "errors": errors}});
-            if let Some(p) = p {
-                r["paired"] = json!({"exact_two_sided_p": p, "lost": [1], "gained": [], "only_control": [], "only_candidate": []});
-            }
-            envelope("gsm8k", "x", json!({}), json!({}), r, 0, 0.0)
-        };
-        let v = |e: Value| gates(&e)[0].verdict;
-        assert_eq!(v(env(300, 289, 0, Some(0.73))), Verdict::Pass);
-        assert_eq!(v(env(300, 289, 0, None)), Verdict::NotJudged);
-        assert_eq!(v(env(300, 284, 0, None)), Verdict::Fail, "below the floor fails without a pairing");
-        assert_eq!(v(env(300, 290, 0, Some(0.01))), Verdict::Fail);
-        assert_eq!(v(env(300, 299, 1, Some(1.0))), Verdict::Fail, "a failed request fails the gate");
-        assert_eq!(v(env(30, 30, 0, Some(1.0))), Verdict::NotJudged);
+        let gate = |e: &Value| gates(e).remove(0);
+        let judge = |e: &Value| (gate(e).verdict, gate(e).reason.unwrap_or_default());
+        let control = gsm_env("vllm", gsm_rows(300, &(0..11).collect::<Vec<_>>()));
+        let good = paired_with(gsm_env("sparkplug", gsm_rows(300, &(5..15).collect::<Vec<_>>())), &control);
+        assert_eq!(judge(&good), (Verdict::Pass, String::new()));
+        let (verdict, reason) = judge(&gsm_env("sparkplug", gsm_rows(300, &[])));
+        assert!(verdict == Verdict::NotJudged && reason.contains("--gsm8k-baseline"), "{reason}");
+        // What the run shows by itself fails without a pairing.
+        assert_eq!(judge(&gsm_env("sparkplug", gsm_rows(300, &(0..16).collect::<Vec<_>>()))), (Verdict::Fail, "284 < 285".into()));
+        let mut broken = gsm_rows(300, &[]);
+        broken[7]["error"] = json!("HTTP 500");
+        assert_eq!(judge(&gsm_env("sparkplug", broken)), (Verdict::Fail, "1 request(s) failed".into()));
+        // Eleven items lost and none gained: p = 2 / 2^11.
+        let perfect = gsm_env("vllm", gsm_rows(300, &[]));
+        let (verdict, reason) = judge(&paired_with(gsm_env("sparkplug", gsm_rows(300, &(0..11).collect::<Vec<_>>())), &perfect));
+        assert!(verdict == Verdict::Fail && reason.starts_with("p = 0.0010 <"), "{reason}");
+        for (changed, value, reason) in [
+            ("/config/concurrency", json!(8), "concurrency 8, not 1"),
+            ("/config/concurrency", Value::Null, "do not say how they were measured"),
+            ("/config/max_tokens", json!(4096), "max_tokens 4096, not 1024"),
+            ("/config/temperature", json!(0.6), "temperature 0.6, not 0"),
+            ("/config/instruction", json!("Think hard."), "another instruction"),
+            ("/config/extra_body", json!({"min_tokens": 5}), "--extra-body changes the requests"),
+            ("/results/summary/n", json!(30), "this run has 30"),
+            ("/target/x_sparkplug/recipe", json!("mxfp4"), "the server runs nemochonk_nano / mxfp4"),
+            ("/results/paired/only_control", json!([300]), "not this run's items"),
+            ("/results/paired/control_failed", json!([1, 2]), "2 baseline request(s) failed"),
+            ("/results/paired/control_failed", Value::Null, "does not say whether every baseline request succeeded"),
+            ("/results/paired/control_server", json!("sparkplug"), "not the baseline"),
+        ] {
+            let (verdict, why) = judge(&with(&good, &[(changed, value.clone())]));
+            assert!(verdict == Verdict::NotJudged && why.contains(reason), "{changed} = {value}: {verdict:?} {why}");
+        }
     }
 
     #[test]
-    fn g_a2_is_three_of_three() {
-        let env = |passed: &[bool]| {
-            let cases: Vec<Value> = passed.iter().map(|p| json!({"passed": p, "depth": 0.5})).collect();
-            envelope("needle", "x", json!({}), json!({}), json!({"cases": cases}), 0, 0.0)
+    fn a_comparison_judges_the_pairing_it_makes() {
+        // The file holds a pairing with a control the candidate matches; the control at hand is one
+        // it loses 11 items to.
+        let matched = gsm_env("vllm", gsm_rows(300, &(0..11).collect::<Vec<_>>()));
+        let candidate = paired_with(gsm_env("sparkplug", gsm_rows(300, &(0..11).collect::<Vec<_>>())), &matched);
+        assert_eq!(gates(&candidate)[0].verdict, Verdict::Pass);
+        let gate_against = |control: &Value| {
+            let c = compare(std::slice::from_ref(control), std::slice::from_ref(&candidate));
+            assert_eq!(c.json["gates"][0]["verdict"], c.gates[0].verdict.name());
+            (c.gates[0].verdict, c.gates[0].reason.clone().unwrap_or_default(), c.json["warnings"].to_string())
         };
-        assert_eq!(gates(&env(&[true, true, true]))[0].verdict, Verdict::Pass);
+        assert_eq!(gate_against(&gsm_env("vllm", gsm_rows(300, &[]))).0, Verdict::Fail);
+        // A control that cannot be paired leaves the gate without a pairing, not with the old one.
+        let mut other = gsm_rows(300, &[]);
+        other[3]["gold"] = json!("2");
+        let (verdict, reason, warnings) = gate_against(&gsm_env("vllm", other));
+        assert!(verdict == Verdict::NotJudged && reason.contains("no baseline per-item results") && warnings.contains("not the same test set"), "{reason}");
+        let mut failing = gsm_rows(300, &[]);
+        failing[0] = json!({"idx": 0, "gold": "1", "correct": false, "finish_reason": "error", "error": "HTTP 500"});
+        let (verdict, reason, warnings) = gate_against(&gsm_env("vllm", failing));
+        assert!(
+            verdict == Verdict::NotJudged && reason.contains("1 baseline request(s) failed") && warnings.contains("1 control request(s) failed"),
+            "{reason}"
+        );
+        // Without a GSM8K result on the control's side the candidate's own pairing stands.
+        assert_eq!(compare(&[], std::slice::from_ref(&candidate)).gates[0].verdict, Verdict::Pass);
+    }
+
+    #[test]
+    fn g_a2_is_three_of_three_on_the_studys_prompts() {
+        let env = |passed: &[bool]| {
+            let case = |(i, p): (usize, &bool)| json!({"passed": p, "depth": 0.5, "prompt_tokens": 31_730, "prompt_blake3_16": prompts::NEEDLE_BLAKE3_16[i], "error": null});
+            let cases: Vec<Value> = passed.iter().enumerate().map(case).collect();
+            let config = json!({"max_tokens": 256, "temperature": 0.0, "extra_body": {}});
+            envelope("needle", "x", json!({"server": "vllm"}), config, json!({"cases": cases}), 0, 0.0)
+        };
+        let good = env(&[true, true, true]);
+        assert_eq!(gates(&good)[0].verdict, Verdict::Pass);
         assert_eq!(gates(&env(&[true, false, true]))[0].verdict, Verdict::Fail);
         assert_eq!(gates(&env(&[true]))[0].verdict, Verdict::NotJudged);
+        assert_eq!(
+            gates(&with(&env(&[true, true, false]), &[("/results/cases/2/error", json!("HTTP 500"))]))[0].reason.as_deref(),
+            Some("1 request(s) failed")
+        );
+        for (changed, value, reason) in [
+            ("/results/cases/1/prompt_blake3_16", json!("dd3d9ff2d2ea746c"), "the prompts are not the gate's"),
+            ("/results/cases/0/prompt_tokens", json!(4096), "counted 4096 prompt tokens: not a 32K context"),
+            ("/config/max_tokens", json!(4096), "max_tokens 4096"),
+            ("/config/temperature", json!(1.0), "temperature 1"),
+            ("/config/extra_body", json!({"logit_bias": {"1": 9}}), "--extra-body changes the requests"),
+        ] {
+            let g = &gates(&with(&good, &[(changed, value.clone())]))[0];
+            assert!(g.verdict == Verdict::NotJudged && g.reason.as_ref().is_some_and(|r| r.contains(reason)), "{changed} = {value}: {g:?}");
+        }
     }
 
     #[test]

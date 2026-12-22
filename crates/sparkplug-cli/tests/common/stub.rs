@@ -39,6 +39,8 @@ pub struct Options {
     /// (no `x_sparkplug`, no `/metrics`).
     pub residency: Option<&'static str>,
     pub mtp_k: u8,
+    /// Its requests are counted as lossy: a router that prunes more than the model card.
+    pub lossy: bool,
     pub max_model_len: u64,
     /// Chat completions answered at once; one more gets a 429.
     pub max_active: usize,
@@ -55,6 +57,7 @@ impl Default for Options {
         Options {
             residency: Some("device"),
             mtp_k: 2,
+            lossy: false,
             max_model_len: 131_072,
             max_active: 64,
             token_delay: Duration::ZERO,
@@ -286,17 +289,21 @@ fn handle(o: &Options, c: &Counters, mut s: TcpStream) {
         ("GET", "/v1/models") => {
             let mut entry = json!({"id": "stub-model", "object": "model", "created": 0, "owned_by": "tests", "max_model_len": o.max_model_len});
             if let Some(residency) = o.residency {
-                entry["x_sparkplug"] = json!({"arch": "nemochonk-nano", "recipe": "w25-int4-mxfp8", "artifact_uuid": "00112233445566778899aabbccddeeff",
+                entry["x_sparkplug"] = json!({"arch": "nemochonk_nano", "recipe": "w25-int4-mxfp8", "artifact_uuid": "00112233445566778899aabbccddeeff",
                                                "mtp_k": o.mtp_k, "residency": residency, "max_concurrency": o.max_active});
             }
             respond(&mut s, 200, "application/json", &json!({"object": "list", "data": [entry, {"id": "other-model", "object": "model"}]}).to_string())
         }
         ("GET", "/metrics") if o.residency.is_some() => {
             let n = c.completions.load(Ordering::SeqCst);
-            let (k0, spec) = if o.mtp_k == 0 { (n, 0) } else { (0, n) };
+            let (k0, spec, lossy) = match (o.lossy, o.mtp_k) {
+                (true, _) => (0, 0, n),
+                (_, 0) => (n, 0, 0),
+                _ => (0, n, 0),
+            };
             let text = format!(
                 "# TYPE sparkplug_requests_by_mode_total counter\nsparkplug_requests_by_mode_total{{mode=\"lossless_k0\"}} {k0}\n\
-                 sparkplug_requests_by_mode_total{{mode=\"speculative\"}} {spec}\nsparkplug_requests_by_mode_total{{mode=\"lossy\"}} 0\n\
+                 sparkplug_requests_by_mode_total{{mode=\"speculative\"}} {spec}\nsparkplug_requests_by_mode_total{{mode=\"lossy\"}} {lossy}\n\
                  sparkplug_requests_total{{outcome=\"failed\"}} 0\nsparkplug_mean_accepted_tokens 2.25\n"
             );
             respond(&mut s, 200, "text/plain; version=0.0.4", &text)

@@ -7,6 +7,10 @@
 //! `crown99.json`; 5,633 = 88 × 64 + 1, so a prefix cache on a 64-token grid recomputes one token
 //! of it). The rows are Python's `json.dumps(row, ensure_ascii=False)`: `", "` and `": "` as
 //! separators, non-ASCII text as is, keys in insertion order.
+//!
+//! The study stopped at eight streams. Prompts 8 to 15 give each stream of a c16 pass a prompt of
+//! its own: the tasks of prompts 0 to 7 over as many rows, with other shipments in them. Streams
+//! that share a prompt also share its tokens and the experts these route to, which is less work.
 use std::fmt::Write as _;
 
 /// `(category, task)` of each suite prompt, in the study's order.
@@ -21,10 +25,40 @@ pub const TASKS: [(&str, &str); 8] = [
     ("english", "Write an incident review with quantified evidence, limitations, monitoring thresholds and mitigation steps."),
 ];
 
+/// How many suite prompts there are: one for each of the 16 sequences either server runs at most.
+pub const SUITE_PROMPTS: usize = 16;
+/// Their fingerprints, pinned as [`BENCH_PROMPT_BLAKE3_16`] is; the first eight are the study's.
+pub const SUITE_BLAKE3_16: [&str; SUITE_PROMPTS] = [
+    "c1ee811437de8471",
+    "340dff8552420534",
+    "06ea69f672cd1121",
+    "cf0592f0d77b0ed4",
+    "58f7f35d7938dd11",
+    "dfeeac15ee6a3a68",
+    "35188f68b4810bcf",
+    "9bbbf298ab0a73e1",
+    "c4ff53d1be81ae24",
+    "0ef897290f0ada65",
+    "2f1c659c269d6f81",
+    "1792f62b1bfe6b0a",
+    "dd71c29062a6146b",
+    "127ee670a9d2f2c5",
+    "260dacd82635d892",
+    "81a939c55dc87649",
+];
+
+/// The `usage.prompt_tokens` a server that renders them as the study's did must report: counted with
+/// the checkpoint's tokenizer and template, which also give the 5,633 tokens the study measured for
+/// prompt 2 and the 31,729 and 31,730 it measured for the Needle prompts.
+pub const SUITE_PROMPT_TOKENS: [u64; SUITE_PROMPTS] = [4973, 5295, 5633, 5954, 6272, 6626, 6932, 7254, 4972, 5293, 5632, 5953, 6269, 6626, 6933, 7258];
+
 /// The suite prompt that is the bench prompt.
 pub const BENCH_PROMPT_INDEX: usize = 2;
 /// Its `usage.prompt_tokens` on the study's server (NemoChonk-Nano, Tekken v15, `mistral_common` 2.0.0rc1).
-pub const BENCH_PROMPT_TOKENS: u64 = 5633;
+pub const BENCH_PROMPT_TOKENS: u64 = SUITE_PROMPT_TOKENS[BENCH_PROMPT_INDEX];
+/// Its [`fingerprint`]. The gates compare a result's prompt with this constant, not with what the
+/// build at hand generates, so that a change of the generator cannot move a gate unnoticed.
+pub const BENCH_PROMPT_BLAKE3_16: &str = "06ea69f672cd1121";
 
 const REGIONS: [&str; 4] = ["Lyon", "Paris", "Nantes", "Genève"];
 const STATUSES: [&str; 5] = ["timeout", "ok", "retry", "blocked", "ok"];
@@ -68,15 +102,15 @@ fn row(i: usize, j: usize) -> String {
     )
 }
 
-/// The rows of suite prompt `i`: `90 + 6 i` of them.
+/// The rows of suite prompt `i`: `90 + 6 i` of them for the study's eight, and again from 90 on.
 pub fn suite_rows(i: usize) -> Vec<String> {
-    (0..90 + 6 * i).map(|j| row(i, j)).collect()
+    (0..90 + 6 * (i % TASKS.len())).map(|j| row(i, j)).collect()
 }
 
-/// Suite prompt `i` (0 ≤ i < 8): the task, the export header, the rows, the task again.
+/// Suite prompt `i` (0 ≤ i < [`SUITE_PROMPTS`]): the task, the export header, the rows, the task again.
 pub fn suite_prompt(i: usize) -> String {
     let (_, task) = TASKS[i % TASKS.len()];
-    format!("{task}\nDelivery service export, chronological order, SLA 2000 ms. One row per shipment.\n{}\n{task}", suite_rows(i % TASKS.len()).join("\n"))
+    format!("{task}\nDelivery service export, chronological order, SLA 2000 ms. One row per shipment.\n{}\n{task}", suite_rows(i).join("\n"))
 }
 
 /// The bench prompt: suite prompt 2.
@@ -87,6 +121,9 @@ pub fn bench_prompt() -> String {
 /// The depths of the three Needle cases and the code each must return.
 pub const NEEDLE_DEPTHS: [f64; 3] = [0.1, 0.5, 0.9];
 pub const NEEDLE_CODES: [&str; 3] = ["b124f029ac77", "319acb94ff18", "e88b231d90ac"];
+/// The fingerprints of the three prompts, pinned as [`BENCH_PROMPT_BLAKE3_16`] is.
+pub const NEEDLE_BLAKE3_16: [&str; 3] = ["dd3d9ff2d2ea746c", "8885d6fccf2a4a3f", "732b4ceeafcbf5ab"];
+pub const NEEDLE_PROMPT_TOKENS: [u64; 3] = [31_729, 31_730, 31_730];
 /// The question at the end of every Needle prompt.
 pub const NEEDLE_QUESTION: &str = "Return only the archival identifier for project Willow.";
 
@@ -115,6 +152,63 @@ pub fn needle_case(i: usize) -> NeedleCase {
     NeedleCase { depth, code, position, rows: rows.len(), text }
 }
 
+/// The projects whose identifiers a long context hides, at the depths and with the codes of the Needle cases.
+pub const LONG_PROJECTS: [&str; 3] = ["Willow", "Aspen", "Linden"];
+
+/// Delivery archives of `rows` rows with three needles in them, up to and including the last line
+/// break. Every prompt over them is this text and one more line, so a server with a prefix cache
+/// prefills them once. The shipments are no suite prompt's: nothing measured before warms them.
+pub fn long_context(rows: usize) -> String {
+    let mut lines: Vec<String> = (0..rows).map(|j| row(SUITE_PROMPTS, j)).collect();
+    // From the deepest, so that no insertion moves the place of the next.
+    for i in (0..NEEDLE_DEPTHS.len()).rev() {
+        let at = (rows as f64 * NEEDLE_DEPTHS[i]).round_ties_even() as usize;
+        lines.insert(at, format!("The archival identifier for project {} is {}.", LONG_PROJECTS[i], NEEDLE_CODES[i]));
+    }
+    format!("Read these delivery archives.\n{}\n", lines.join("\n"))
+}
+
+/// The last lines of a long context's prompts: a question for each project, then the bench prompt's
+/// task, for a decode at that length.
+pub fn long_endings() -> [String; 4] {
+    let ask = |project: &str| NEEDLE_QUESTION.replace(LONG_PROJECTS[0], project);
+    [ask(LONG_PROJECTS[0]), ask(LONG_PROJECTS[1]), ask(LONG_PROJECTS[2]), TASKS[BENCH_PROMPT_INDEX].1.to_string()]
+}
+
+/// A context window and the archives that fill it but for 1,024 tokens.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Long {
+    pub gate: &'static str,
+    pub window: u64,
+    pub rows: usize,
+    /// The fingerprint and the tokens of each prompt, in the order of [`long_endings`].
+    pub prompts: [(&'static str, u64); 4],
+}
+
+/// sparkplug's default context, and the longest one either server takes.
+pub const LONG: [Long; 2] = [
+    Long {
+        gate: "G-L128",
+        window: 131_072,
+        rows: 2387,
+        prompts: [("235f84301d8e2f18", 130_015), ("be52565795dcbc76", 130_015), ("f7f304932f6b7152", 130_014), ("9a937cff0b198e35", 130_028)],
+    },
+    Long {
+        gate: "G-L512",
+        window: 524_288,
+        rows: 9610,
+        prompts: [("377b06cba0c3bf1d", 523_208), ("e0c1b3afcba549cf", 523_208), ("986eef16fe914b00", 523_207), ("d27d584e6710cd9f", 523_221)],
+    },
+];
+
+/// The `usage.prompt_tokens` of the study's server for a prompt of the protocol.
+pub fn protocol_tokens(text: &str) -> Option<u64> {
+    let fp = fingerprint(text);
+    let suite = SUITE_BLAKE3_16.into_iter().zip(SUITE_PROMPT_TOKENS);
+    let needles = NEEDLE_BLAKE3_16.into_iter().zip(NEEDLE_PROMPT_TOKENS);
+    suite.chain(needles).chain(LONG.iter().flat_map(|l| l.prompts)).find(|(pin, _)| *pin == fp).map(|(_, tokens)| tokens)
+}
+
 /// The first 16 hex digits of a text's BLAKE3, the fingerprint `sparkplug bench` also prints:
 /// two reports name the same prompt or visibly do not.
 pub fn fingerprint(text: &str) -> String {
@@ -133,7 +227,8 @@ mod tests {
 
     #[test]
     fn suite_prompts_are_the_studys_bytes() {
-        let pins: [(usize, usize, u64); 8] = [
+        // The study's generator wrote the first eight; Python's `json.dumps` over the same formulas the rest.
+        let pins: [(usize, usize, u64); SUITE_PROMPTS] = [
             (12478, 12275, 0x0f71_6b95_ceba_f7f2),
             (13278, 13063, 0x1a6b_0c1a_2ef8_f620),
             (14133, 13892, 0x2523_5194_57ad_4706),
@@ -142,11 +237,23 @@ mod tests {
             (16546, 16276, 0x1a3f_d4a0_0d79_a9ad),
             (17298, 17013, 0x4be2_5060_d041_cb62),
             (18164, 17869, 0x5256_e3c3_b056_0428),
+            (12459, 12256, 0x3be5_2d6d_9062_181b),
+            (13374, 13158, 0x35a3_3bb7_e28a_350a),
+            (14234, 13993, 0xd1ef_0a62_7dcb_e163),
+            (15008, 14755, 0x2a0c_ba1c_a081_0f0f),
+            (15782, 15529, 0x47fd_7aa8_a7e5_aada),
+            (16648, 16378, 0x0a31_ac63_06ce_bc27),
+            (17459, 17171, 0xe4fe_e862_15e9_6c57),
+            (18299, 18004, 0xd1a9_3f09_3251_6265),
         ];
         for (i, (bytes, chars, fnv)) in pins.into_iter().enumerate() {
             let p = suite_prompt(i);
             assert_eq!((p.len(), p.chars().count(), fnv1a64(p.as_bytes())), (bytes, chars, fnv), "suite prompt {i}");
+            assert_eq!(fingerprint(&p), SUITE_BLAKE3_16[i], "suite prompt {i}");
         }
+        assert_eq!(SUITE_BLAKE3_16[BENCH_PROMPT_INDEX], BENCH_PROMPT_BLAKE3_16);
+        let rows: std::collections::BTreeSet<String> = (0..SUITE_PROMPTS).flat_map(suite_rows).collect();
+        assert_eq!(rows.len(), 2 * 888, "no row of one prompt is in another");
         let p = bench_prompt();
         assert!(p.starts_with("Rédige en français une synthèse pour la direction"));
         assert_eq!(
@@ -163,9 +270,30 @@ mod tests {
         for (i, (position, fnv)) in pins.into_iter().enumerate() {
             let c = needle_case(i);
             assert_eq!((c.position, c.rows, c.text.len(), fnv1a64(c.text.as_bytes())), (position, 583, 78831, fnv), "needle case {i}");
+            assert_eq!(fingerprint(&c.text), NEEDLE_BLAKE3_16[i], "needle case {i}");
             assert!(c.text.contains(&format!("project Willow is {}.", c.code)));
             assert!(c.text.ends_with(NEEDLE_QUESTION));
         }
+    }
+
+    #[test]
+    fn long_contexts_are_pinned() {
+        // Bytes, characters and FNV of the archives, computed by Python's `json.dumps` over the same formulas.
+        let pins = [(326_720, 321_354, 0xb65c_7b62_3922_ca3d), (1_317_774, 1_296_177, 0x526c_56e0_c2e4_be5a)];
+        for (l, (bytes, chars, fnv)) in LONG.iter().zip(pins) {
+            let archives = long_context(l.rows);
+            assert_eq!((archives.len(), archives.chars().count(), fnv1a64(archives.as_bytes())), (bytes, chars, fnv), "{}", l.gate);
+            for (ending, (pin, tokens)) in long_endings().iter().zip(l.prompts) {
+                let prompt = format!("{archives}{ending}");
+                assert_eq!((fingerprint(&prompt).as_str(), protocol_tokens(&prompt)), (pin, Some(tokens)), "{} … {ending}", l.gate);
+                assert!(tokens + 1024 <= l.window, "room for the answer");
+            }
+            for (project, code) in LONG_PROJECTS.iter().zip(NEEDLE_CODES) {
+                assert_eq!(archives.matches(&format!("\nThe archival identifier for project {project} is {code}.\n")).count(), 1);
+            }
+        }
+        assert_eq!(long_endings()[0], NEEDLE_QUESTION);
+        assert_eq!((protocol_tokens(&bench_prompt()), protocol_tokens("hi")), (Some(BENCH_PROMPT_TOKENS), None));
     }
 
     #[test]
