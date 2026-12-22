@@ -285,11 +285,11 @@ fn section_7_what_the_seam_costs() {
     assert_eq!(bytes, [201_708, 202_708, 208_708]);
     assert_eq!(std::mem::size_of::<SpkTreeWindow>(), 1_152);
     // The host's turn against the shortest step of §2.1 (K = 0 at TP = 2), in percent: 0.40 µs of
-    // CPU measured (§9), 3.58 µs with the verification, each with one write of the control block
+    // CPU measured (§9), 3.62 µs with the verification, each with one write of the control block
     // through `spk_rt_copy` (about 4 µs as built, ARCHITECTURE.md §5.2).
     let shortest = M.tp2_step_ms(&Window::chain(0), LOOKUP, Head::Screen, &LINK);
     assert_eq!(fig(shortest, 2), "9.21");
-    assert_eq!([0.40e-3 + 4e-3, 3.58e-3 + 4e-3].map(|ms| fig(100.0 * ms / shortest, 2)), ["0.05", "0.08"]);
+    assert_eq!([0.40e-3 + 4e-3, 3.62e-3 + 4e-3].map(|ms| fig(100.0 * ms / shortest, 2)), ["0.05", "0.08"]);
 }
 
 #[test]

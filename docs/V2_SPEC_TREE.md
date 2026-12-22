@@ -124,7 +124,7 @@ lets any accepted path, not only a prefix of the window, become the committed st
   reference backend has all four, with tests that hold a row of a tree to the bits of a chain (§7.5). A
   budget changes K05 as well.
 - **The host's turn is under half a microsecond of CPU per step** `[MEASURED]`: 0.40 µs through the tree builder
-  and the window record, 0.15 to 0.21 µs with the hybrid drafter as the engine runs it, 3.58 µs if the host also
+  and the window record, 0.15 to 0.21 µs with the hybrid drafter as the engine runs it, 3.62 µs if the host also
   verifies (§9). Then comes one write of the control block, about 4 µs as built. The turn of a batch of eight
   streams is 2.9 µs, its plan included.
 - **Not known:** what any of this does on a device, and the acceptance of lookup drafts on served
@@ -358,10 +358,10 @@ never enter verification, so a wrong calibration costs speed and nothing else. W
 
 | | Bound | Measured (§9) |
 |---|---|---|
-| Push | one token, three hashes, three links | 9.4 ns |
+| Push | one token, three hashes, three links | 9.3 ns |
 | Push and a 7-draft query, quoted text | no search while the match runs | 24.5 ns; 0.20 occurrences examined per query |
-| Push and a 7-draft query, code | at most `max_chain` occurrences per order, each compared up to `max_match` tokens | 38.5 ns; 2.28 occurrences examined per query |
-| Push with its mark, a prompt of 5,633 tokens | the push, and one search where no match runs | 17 to 21 ns |
+| Push and a 7-draft query, code | at most `max_chain` occurrences per order, each compared up to `max_match` tokens | 39.6 ns; 2.28 occurrences examined per query |
+| Push with its mark, a prompt of 5,633 tokens | the push, and one search where no match runs | 16 to 20 ns |
 | Memory | fixed at construction | 2,621,440 B, and 65,536 B of marks; unchanged after 300,016 pushes into a ring of 65,536 |
 
 ### 3.5 A suffix automaton, for comparison
@@ -377,9 +377,9 @@ and over the replay corpus. No drafter uses it.
 | Memory | 40 B per token | 108 B per token: two states, and four slots for its transitions |
 | The oldest tokens | make room for new ones | stay: a full automaton has to be built anew |
 | A push | three hashes and three links | unbounded: splitting a state copies its transitions, and keeping the most recent occurrence walks the suffix links |
-| Push and a 7-draft query, quoted text and code | 24.5 and 38.5 ns | 47.8 and 81.2 ns |
-| Push behind a run of 8,192 equal tokens | 32 ns | 21 µs |
-| Push of a token that 10,000 others followed | 32 ns | 65 µs |
+| Push and a 7-draft query, quoted text and code | 24.5 and 39.6 ns | 56.8 and 97.4 ns |
+| Push behind a run of 8,192 equal tokens | 32 ns | 19 µs |
+| Push of a token that 10,000 others followed | 32 ns | 71 µs |
 | How far the occurrences agree | `followed_by` | not known |
 
 Both copy from the most recent of equally long matches: the first of them gives 0.9 % fewer tokens per step
@@ -806,7 +806,7 @@ What the engine needs:
 | The KV rows of the MTP block | The MTP block is a KV layer of its own, the ninth, and the first draft step writes its rows for the window. A request that never runs the MTP drafter can leave them unwritten. A request that will run it again owes them in every step: the first six launches of a draft step (K01, the norms, `eagle`, `qkv`, `dsa_append`) over the rows of the window. That is less than one draft step, so at most 0.85 ms; its own size is `[UNVERIFIED]`. |
 | The MTP drafter on demand | the `DraftOnly` part of host-sampler steps, launched after a step whose bonus token the lookup drafter has no match for: the 1.70 ms a version 1 step spends on its two draft steps. |
 | A longer state ring | `rows + 1` entries of 28,409,856 B (`ring_entries = max_k + 2`, as in version 1): 9 entries, 255.7 MB per slot at 8 rows, against 4 entries and 113.6 MB at 3 rows. |
-| One drafter per slot | 2.7 MB by default (§9), rebuilt from the slot's token history after a prefix-cache restore at 17 to 21 ns per token `[MEASURED]`. |
+| One drafter per slot | 2.7 MB by default (§9), rebuilt from the slot's token history after a prefix-cache restore at 16 to 20 ns per token `[MEASURED]`. |
 | Nothing else | no weight, no artifact section, no kernel arithmetic, no ABI field. |
 
 Scope: one stream. For several in one step: §7.6. As built, `emit_step` runs windows of 1 + K rows, M2's
@@ -1214,7 +1214,7 @@ allocates nothing later.
 
 | When | Call | What happens |
 |---|---|---|
-| a request gets its slot | `admit(tokens)` returns a `Lease` | A free drafter forgets everything of its last stream, what it learned about acceptance included, and indexes the prompt: 94 to 116 µs for 5,633 tokens `[MEASURED]`. With none free: `SpecError::Capacity`. |
+| a request gets its slot | `admit(tokens)` returns a `Lease` | A free drafter forgets everything of its last stream, what it learned about acceptance included, and indexes the prompt: 88 to 115 µs for 5,633 tokens `[MEASURED]`. With none free: `SpecError::Capacity`. |
 | after its first token and after every step | `extend(lease, emitted)` | The drafter compares what was on offer with the tokens, learns from it and indexes them. |
 | it ends, in whatever way | `release(lease)` | The drafter is free. |
 | another stream is to have its drafter | `evict_idle()` returns a `Lease` | The stream that has gone longest without emitting loses its drafter. The lease returned names it. |
@@ -1247,8 +1247,8 @@ it, and fills a `Plan` with programs that hold each stream once:
 - **Bounds**: 8 entries and 24 rows to a program and 8 rows to a window by default (`BatchConfig`), and 16 entries
   at most. Every stream has one row at least.
 
-For eight streams the plan takes 1.7 µs on an X925 core and 3.3 µs on an A725 core, and the whole turn of the host,
-with what the streams emitted, 2.9 and 6.0 µs `[MEASURED]` (§9).
+For eight streams the plan takes 1.7 µs on an X925 core and 3.4 µs on an A725 core, and the whole turn of the host,
+with what the streams emitted, 2.9 and 6.1 µs `[MEASURED]` (§9).
 
 **What it is worth** `[ESTIMATE]`: tokens per second of all streams together, over the replay corpus beside the
 simulated MTP drafter, with the difference from the better of one and two MTP drafts for every stream
@@ -1376,56 +1376,56 @@ The examples `replay_corpus`, `tune_lookup`, `replay_shapes` and `replay_batch` 
 
 `[MEASURED: cargo bench -p sparkplug-spec, Spark A, 2026-12-22]`. Median of seven timings, nanoseconds per call, on
 a Cortex-X925 core (7) and on a Cortex-A725 core (2) of the GB10, both pinned with `taskset` and running at once. A
-CPU benchmark: no device is involved. The inputs are synthetic. Other work ran on the machine, load average 14 to
-19 on its 20 cores; every figure is of one run, the quietest of eight.
+CPU benchmark: no device is involved. The inputs are synthetic. Other work ran on the machine, load average 12 to
+14 on its 20 cores; every figure is of one run, the quietest of eight.
 
 | Entry point | X925 | A725 |
 |---|---:|---:|
-| Lookup: push (orders 1, 2, 4) | 9.4 | 19.0 |
-| Lookup: push and a 7-draft query, quoted text | 24.5 | 62.5 |
-| Lookup: push and a 7-draft query, code | 38.5 | 92.5 |
-| Automaton: push and a 7-draft query, quoted text | 47.8 | 116.3 |
-| Automaton: push and a 7-draft query, code | 81.2 | 130.4 |
-| Push behind a run of 8,192 equal tokens: index / automaton | 32.0 / 21,136 | 48.0 / 17,936 |
-| Push of a token that 10,000 others followed: index / automaton | 32.0 / 65,376 | 48.0 / 122,913 |
-| Hybrid: begin a prompt of 5,633 tokens: records / code / a document | 95,898 / 115,590 / 93,563 | 196,708 / 263,465 / 179,201 |
-| Hybrid: a step's turn, quoted text: `Chain` / `Joined` / `Tree` (81 % of the steps of `Chain` ran lookup drafts, 5.03 tokens per step) | 153.4 / 294.1 / 354.0 | 347.1 / 570.4 / 750.1 |
-| Hybrid: a step's turn, records: `Chain` / `Joined` / `Tree` (57 % of the steps of `Chain` ran lookup drafts, 3.71 tokens per step) | 173.2 / 379.7 / 522.2 | 370.9 / 729.5 / 1,088 |
-| Hybrid: a step's turn, code: `Chain` / `Joined` / `Tree` (77 % of the steps of `Chain` ran lookup drafts, 2.64 tokens per step) | 212.9 / 451.4 / 744.8 | 456.0 / 869.8 / 1,391 |
-| Batch of 1 / 4 / 8 / 16 streams: a step's turn, uniform programs | 313.6 / 1,296 / 2,877 / 6,883 | 616.2 / 2,714 / 6,044 / 13,039 |
-| Batch of 1 / 4 / 8 / 16 streams: the plan alone, uniform programs | 151.7 / 711.3 / 1,671 / 3,188 | 287.5 / 1,406 / 3,255 / 6,082 |
-| Batch of 1 / 4 / 8 / 16 streams: a step's turn, ragged programs | 300.2 / 1,214 / 2,547 / 5,791 | 632.9 / 2,489 / 5,210 / 11,082 |
-| Batch of 1 / 4 / 8 / 16 streams: the plan alone, ragged programs | 134.0 / 422.7 / 917.3 / 1,843 | 265.2 / 836.3 / 1,808 / 3,783 |
-| Tree: propose, merge, rank and lay out a 12-row window with 2 jumps | 316.6 | 485.4 |
-| Tree: fill the window record | 25.5 | 55.0 |
-| Verify an 8-row chain, 40 candidates per row, greedy | 502.6 | 868.5 |
-| Verify an 8-row chain, 40 candidates per row, T = 0.8 | 3,175 | 8,696 |
-| Verify an 8-row chain, 512 candidates per row, greedy | 6,097 | 9,634 |
-| Verify an 8-row chain, 512 candidates per row, T = 0.8 | 52,307 | 158,604 |
-| Draw 3 children and reject (§5.3), 40 candidates | 2,249 | 4,975 |
-| Co-routing, 8 rows: select the routes (K05) | 10,386 | 29,455 |
-| Co-routing, 8 rows: plan every route | 573.9 | 1,223 |
-| Co-routing, 8 rows: plan under a budget of 24 routed experts | 432.2 | 942.2 |
-| Co-routing, 8 rows: write `Groups` | 20.7 | 46.5 |
-| Co-routing, 16 rows: select, plan, plan under a budget of 36, write | 21,082 / 924.5 / 678.9 / 43.4 | 60,528 / 1,900 / 1,417 / 75.5 |
+| Lookup: push (orders 1, 2, 4) | 9.3 | 19.0 |
+| Lookup: push and a 7-draft query, quoted text | 24.5 | 61.5 |
+| Lookup: push and a 7-draft query, code | 39.6 | 95.5 |
+| Automaton: push and a 7-draft query, quoted text | 56.8 | 121.8 |
+| Automaton: push and a 7-draft query, code | 97.4 | 128.2 |
+| Push behind a run of 8,192 equal tokens: index / automaton | 32.0 / 19,152 | 32.0 / 17,873 |
+| Push of a token that 10,000 others followed: index / automaton | 32.0 / 70,960 | 64.0 / 141,393 |
+| Hybrid: begin a prompt of 5,633 tokens: records / code / a document | 94,140 / 115,305 / 87,957 | 196,294 / 263,063 / 180,134 |
+| Hybrid: a step's turn, quoted text: `Chain` / `Joined` / `Tree` (81 % of the steps of `Chain` ran lookup drafts, 5.03 tokens per step) | 151.4 / 288.9 / 353.5 | 343.1 / 575.0 / 706.5 |
+| Hybrid: a step's turn, records: `Chain` / `Joined` / `Tree` (57 % of the steps of `Chain` ran lookup drafts, 3.71 tokens per step) | 175.2 / 379.8 / 519.1 | 377.0 / 702.3 / 987.2 |
+| Hybrid: a step's turn, code: `Chain` / `Joined` / `Tree` (77 % of the steps of `Chain` ran lookup drafts, 2.64 tokens per step) | 213.0 / 449.6 / 747.5 | 452.1 / 829.8 / 1,433 |
+| Batch of 1 / 4 / 8 / 16 streams: a step's turn, uniform programs | 318.3 / 1,230 / 2,896 / 6,859 | 654.9 / 2,722 / 6,063 / 13,657 |
+| Batch of 1 / 4 / 8 / 16 streams: the plan alone, uniform programs | 154.8 / 730.4 / 1,705 / 3,252 | 303.5 / 1,442 / 3,392 / 6,404 |
+| Batch of 1 / 4 / 8 / 16 streams: a step's turn, ragged programs | 309.9 / 1,226 / 2,513 / 5,570 | 587.4 / 2,165 / 4,953 / 10,810 |
+| Batch of 1 / 4 / 8 / 16 streams: the plan alone, ragged programs | 136.0 / 429.8 / 917.7 / 1,853 | 271.9 / 846.4 / 1,844 / 3,860 |
+| Tree: propose, merge, rank and lay out a 12-row window with 2 jumps | 314.5 | 466.4 |
+| Tree: fill the window record | 25.5 | 56.0 |
+| Verify an 8-row chain, 40 candidates per row, greedy | 504.5 | 830.0 |
+| Verify an 8-row chain, 40 candidates per row, T = 0.8 | 3,223 | 8,640 |
+| Verify an 8-row chain, 512 candidates per row, greedy | 6,044 | 9,561 |
+| Verify an 8-row chain, 512 candidates per row, T = 0.8 | 51,727 | 162,096 |
+| Draw 3 children and reject (§5.3), 40 candidates | 2,256 | 4,976 |
+| Co-routing, 8 rows: select the routes (K05) | 10,414 | 29,646 |
+| Co-routing, 8 rows: plan every route | 569.3 | 1,280 |
+| Co-routing, 8 rows: plan under a budget of 24 routed experts | 423.9 | 984.1 |
+| Co-routing, 8 rows: write `Groups` | 20.5 | 47.1 |
+| Co-routing, 16 rows: select, plan, plan under a budget of 36, write | 21,143 / 915.4 / 662.6 / 43.5 | 60,920 / 1,973 / 1,475 / 76.6 |
 
 - **The host's turn** (§7.1): 2.5 pushes with their queries, the builder and the window record: **0.40 µs** on an
   X925 core. With the verification of an 8-row chain at 40 candidates and T = 0.8, as a host-sampler step does it:
-  **3.58 µs**, 9.39 µs on an A725 core. The hybrid drafter, as the engine runs it, builds no tree and no record:
-  **0.15 to 0.21 µs**, 0.35 to 0.46 µs on an A725 core. A turn is everything the engine asks of the drafter in one
+  **3.62 µs**, 9.32 µs on an A725 core. The hybrid drafter, as the engine runs it, builds no tree and no record:
+  **0.15 to 0.21 µs**, 0.34 to 0.45 µs on an A725 core. A turn is everything the engine asks of the drafter in one
   step: `extend`, how the MTP drafter is to draft, `propose`. CPU work only: the write of the control block that
   ends the turn, about 4 µs as built, is not in these figures.
 - **A batch's turn** (§7.6) is everything the coordinator does in one step: it asks every drafter, plans, and takes
-  in what the streams emitted. That is 300 to 430 ns per stream on an X925 core. The streams have records, quoted
+  in what the streams emitted. That is 307 to 429 ns per stream on an X925 core. The streams have records, quoted
   text, code and text that does not repeat, a quarter of them each. "The plan alone" is the choice of windows and
   programs, with every drafter's offer known.
 - **The code before the tuning of §3**, with orders 2, 4 and 8, 32 occurrences per order and no marks, was run
   right before the new one on the same cores. On the X925 core a push took 13.4 ns against 9.2, a push and a query
   on code 74.1 against 38.8, and a step's turn 123.8 ns against 154.2 on quoted text, 216.2 against 178.1 on
   records and 341.3 against 212.5 on code.
-- **A busy memory costs more than a busy core.** In the noisiest run the rows that read large tables took up to 2.2
-  times as long as here, and those of the automaton up to 5 times. The rest stayed within 14 %.
-- **The co-routing planner** over the 28 latent MoEs of a step is 308 µs at 8 rows and 617 µs at 16 on an X925
+- **A busy memory costs more than a busy core.** In the noisiest run the rows that read large tables took up to 2.3
+  times as long as here, and those of the automaton up to 5 times. The rest stayed within 6 %.
+- **The co-routing planner** over the 28 latent MoEs of a step is 308 µs at 8 rows and 619 µs at 16 on an X925
   core: a reference, not a host stage (§6.3).
 
 Memory, fixed at construction (`a_structure_holds_the_bytes_it_reports`):
