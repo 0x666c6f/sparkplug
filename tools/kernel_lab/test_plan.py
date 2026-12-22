@@ -5,6 +5,7 @@ import io
 import sys
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -15,11 +16,14 @@ from lab import EXPORTS  # noqa: E402
 from plan import Build, Prefill, Shape, Step  # noqa: E402
 
 TODAY = Build()
+# Exports of one stream do not show how a build takes a batch: they count as the nearest to today's.
 NO_FACTORS = Build(k09="step, no factors")
 OLD_K09 = Build(k09="prep + scan")
 ONE_LANE = Build(dual=False, k09="prep + scan")
-HEADS_BY_ENTRY = Build(k09="prep + scan", head_batch=False)
-K03_BY_WINDOW = Build(k09="prep + scan", linear_batch=False, head_batch=False)
+K11_BY_ENTRY = Build(k09="prep + scan", dsa_batch=False)
+HEADS_BY_ENTRY = Build(k09="prep + scan", dsa_batch=False, head_batch=False)
+K03_BY_WINDOW = Build(k09="prep + scan", dsa_batch=False, linear_batch=False, head_batch=False)
+B809F2A = Build(dsa_batch=False)  # main before 20abb17
 
 # Kernels in the two graphs of the steps that ran, [MEASURED] in nsys exports of 2026-12-21 and -22.
 RECORDED = [
@@ -34,15 +38,15 @@ RECORDED = [
     (ONE_LANE, (1, 1, 0), (18, 529)),  # one4
     (ONE_LANE, (1, 2, 1), (18, 553)),
     (ONE_LANE, (1, 2, 2), (18, 581)),
-    (OLD_K09, (2, 1, 0), (24, 644)),  # g4b-c8
-    (OLD_K09, (3, 1, 0), (34, 874)),
-    (OLD_K09, (2, 2, 2), (30, 825)),
-    (OLD_K09, (3, 2, 2), (34, 1087)),
-    (OLD_K09, (4, 2, 2), (38, 1209)),
-    (OLD_K09, (5, 2, 2), (42, 1335)),
-    (OLD_K09, (6, 2, 2), (46, 1485)),
-    (OLD_K09, (7, 2, 2), (50, 1607)),
-    (OLD_K09, (8, 2, 2), (54, 1729)),
+    (K11_BY_ENTRY, (2, 1, 0), (24, 644)),  # g4b-c8
+    (K11_BY_ENTRY, (3, 1, 0), (34, 874)),
+    (K11_BY_ENTRY, (2, 2, 2), (30, 825)),
+    (K11_BY_ENTRY, (3, 2, 2), (34, 1087)),
+    (K11_BY_ENTRY, (4, 2, 2), (38, 1209)),
+    (K11_BY_ENTRY, (5, 2, 2), (42, 1335)),
+    (K11_BY_ENTRY, (6, 2, 2), (46, 1485)),
+    (K11_BY_ENTRY, (7, 2, 2), (50, 1607)),
+    (K11_BY_ENTRY, (8, 2, 2), (54, 1729)),
     (HEADS_BY_ENTRY, (3, 1, 0), (34, 882)),  # g4a-c8
     (HEADS_BY_ENTRY, (2, 2, 2), (30, 837)),
     (HEADS_BY_ENTRY, (5, 2, 2), (42, 1383)),
@@ -72,9 +76,17 @@ class Launches(unittest.TestCase):
             self.assertEqual(Step(Shape(*shape), build).graphs(), graphs, (str(build), shape))
 
     def test_todays_source(self):
-        """No export has K09 with factor records; it launches as often as the one before it."""
-        for streams, k, launches in [(1, 0, 568), (1, 2, 569), (8, 2, 1303)]:
-            self.assertEqual(len(Step(Shape(streams, k, 2)).launches), launches)
+        """No export is as new. The step's lists as they are, for whoever changes them."""
+        for build, streams, k, drafts, launches in [(TODAY, 1, 0, 2, 568), (TODAY, 1, 2, 2, 569), (TODAY, 8, 1, 1, 795), (TODAY, 8, 2, 2, 827), (B809F2A, 1, 2, 2, 569), (B809F2A, 8, 2, 2, 1303)]:
+            self.assertEqual(len(Step(Shape(streams, k, drafts), build).launches), launches, (str(build), streams, k))
+
+    def test_only_the_sampler_still_grows_by_the_stream(self):
+        """From three streams of three rows on, more streams add launches of K14, and of K03 where its groups split."""
+        few, many = (Counter(c.what for c in Step(Shape(n, 2, 2)).calls for _ in c.launches) for n in (5, 8))
+        self.assertEqual({w for w in few if few[w] != many[w]} - {w for w in few if plan.FAMILY_OF[w] == "K03 linear"}, {"sample", "verify"})
+
+    def test_the_engines_default_drafts(self):
+        self.assertEqual([plan.default_k(n) for n in range(1, 9)], [2, 2, 2, 1, 1, 1, 1, 1])
 
     def test_recorded_prefill(self):
         for rows, mtp, start, launches in [(4960, True, 0, 865), (4961, False, 0, 858), (33, False, 4961, 626), (5294, True, 0, 881), (5953, True, 0, 929), (7253, True, 0, 1009)]:
@@ -82,7 +94,7 @@ class Launches(unittest.TestCase):
 
     def test_calls_do_not_depend_on_the_streams(self):
         """A step program is one list of calls, however many slots it serves; only their launches grow."""
-        for build in TODAY, OLD_K09:
+        for build in TODAY, B809F2A, K11_BY_ENTRY:
             calls = {tuple((c.lane, c.block, c.what) for c in Step(Shape(n, 2, 2), build).calls) for n in range(1, 9)}
             self.assertEqual(len(calls), 1)
 
@@ -146,6 +158,12 @@ class Bytes(unittest.TestCase):
         self.assertGreater(one.read, 1.8 * one.once)
         self.assertLess(one.read, routes * plan.W25_EXPERT)
 
+    def test_a_batch_shares_the_passes_over_small_matrices(self):
+        """24 rows: K11 projects four rows a pass and K05 scores eight, where each row or eight had a launch."""
+        for build, projections, gates in ((TODAY, 6, 3), (B809F2A, 24, 3)):
+            calls = {c.what: c for c in Step(Shape(8, 2, 2), build).calls[:40]}
+            self.assertEqual((calls["dsa append"].read / calls["dsa append"].once, calls["router"].read / calls["router"].once), (projections, gates), str(build))
+
     def test_groups_of_three(self):
         self.assertAlmostEqual(plan.groups_of_three(1e-6), 1e-6)  # a single route is a group
         self.assertGreater(plan.groups_of_three(203), plan.distinct_experts(203))
@@ -177,12 +195,12 @@ class AgainstAnExport(unittest.TestCase):
         status, out = self.check(prefill + self.steps((1, 0, 2), (8, 2, 2), (8, 2, 2), (3, 1, 0)))
         self.assertEqual(status, 0, out)
         self.assertIn("4 steps, 4 as planned; build: today's source", out)
-        self.assertIn("8 x 3 rows, 2 drafts 2 1303 24 + 1279 24 + 1279", " ".join(out.split()))
+        self.assertIn("8 x 3 rows, 2 drafts 2 827 24 + 803 24 + 803", " ".join(out.split()))
         self.assertIn(f"rows (kernels): 100 ({len(prefill)})", out)
         self.assertIn("0 in steps cut off by the trace, 0 others", out)
 
     def test_an_earlier_build(self):
-        for build in ONE_LANE, HEADS_BY_ENTRY, K03_BY_WINDOW:
+        for build in B809F2A, ONE_LANE, K11_BY_ENTRY, HEADS_BY_ENTRY, K03_BY_WINDOW:
             self.path.unlink(missing_ok=True)
             status, out = self.check(self.steps((1, 0, 2), (4, 2, 2), build=build))
             self.assertEqual(status, 0, out)
@@ -248,10 +266,12 @@ class CommandLine(unittest.TestCase):
     def test_tables(self):
         status, out = run()
         self.assertEqual(status, 0)
-        self.assertEqual(len([line for line in out.splitlines() if line.strip()[:1].isdigit()]), 12)
+        lines = [line.split() for line in out.splitlines() if line.strip()[:1].isdigit()]
+        self.assertEqual(len(lines), 12)
+        self.assertEqual([words[:2] for words in lines if words[-1] == "yes"], [["1", "2"], ["2", "2"], ["4", "1"], ["8", "1"]])
         status, out = run("--streams", 8, "--k", 2)
         self.assertEqual(status, 0)
-        self.assertIn("8 x 3 rows, 2 drafts: 439 launcher calls, 1303 launches in graphs of 24 + 1279", out)
+        self.assertIn("8 x 3 rows, 2 drafts: 439 launcher calls, 827 launches in graphs of 24 + 803", out)
 
     def test_list(self):
         status, out = run("--streams", 1, "--k", 2, "--list")
@@ -269,7 +289,7 @@ class CommandLine(unittest.TestCase):
 
 class Recorded(unittest.TestCase):
     def test_every_step_of_every_export(self):
-        for name, build in [("h2a-c1", NO_FACTORS), ("g4b-c1", OLD_K09), ("dsa3", OLD_K09), ("k2-base", OLD_K09), ("one4", ONE_LANE), ("g4b-c8", OLD_K09), ("g4a-c8", HEADS_BY_ENTRY), ("g3a-c8d", K03_BY_WINDOW)]:
+        for name, build in [("h2a-c1", NO_FACTORS), ("g4b-c1", OLD_K09), ("dsa3", OLD_K09), ("k2-base", OLD_K09), ("one4", ONE_LANE), ("g4b-c8", K11_BY_ENTRY), ("g4a-c8", HEADS_BY_ENTRY), ("g3a-c8d", K03_BY_WINDOW)]:
             with self.subTest(name):
                 path = EXPORTS / f"{name}.sqlite"
                 if not path.is_file():

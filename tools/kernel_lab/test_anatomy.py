@@ -148,7 +148,7 @@ class CommandLine(unittest.TestCase):
         self.assertIn("4 steps; lanes from plan.py; build: today's source", out)
         self.assertRegex(out, r"(?m)^1  8 x 3 rows, 2 drafts +3 +3 ")
         self.assertRegex(out, r"(?m)^2  1 x 3 rows, 2 drafts +1 +1 ")
-        self.assertRegex(out, r"(?m)^step +1303 ")
+        self.assertRegex(out, r"(?m)^step +827 ")
         self.assertRegex(self.anatomy("--step", 2)[1], r"(?m)^step +569 ")
 
     def test_by_call_and_block(self):
@@ -156,7 +156,7 @@ class CommandLine(unittest.TestCase):
         self.assertRegex(by_call, r"(?m)^experts +side +90 .* [\d,.]+ +\d+$")
         step = Step(Shape(8, 2, 2))
         planned = sum(c.read + c.state for c in step.calls) / 1e6
-        self.assertRegex(by_call, rf"(?m)^step +1303 .* {planned:,.1f} +\d+$")
+        self.assertRegex(by_call, rf"(?m)^step +827 .* {planned:,.1f} +\d+$")
         blocks = [line.split()[0] for line in self.anatomy("--by", "block")[1].splitlines() if line.startswith("b") and line[1:3].isdigit()]
         self.assertEqual(blocks, sorted(blocks))
         self.assertEqual(len(set(blocks)), 40)
@@ -168,7 +168,7 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertIn("no plan for these steps, lanes by kernel name", out)
         self.assertIn("NOT AS PLANNED: kernel", out)
-        self.assertRegex(out, r"(?m)^1  24 rows, 1303 kernels ")
+        self.assertRegex(out, r"(?m)^1  24 rows, 827 kernels ")
         self.assertRegex(out, r"(?m)^k_router_gate +side ")
         self.assertRegex(out, r"(?m)^k_expert_once<8> +side ")
         status, out, err = self.anatomy("--by", "call")
@@ -180,7 +180,7 @@ class CommandLine(unittest.TestCase):
         for lanes in ("plan", "name"):
             status, out, err = self.anatomy("--lanes", lanes)
             self.assertEqual((status, out), (2, ""))
-            self.assertIn("none of its 4474 kernels is k_head_order", err)
+            self.assertIn("none of its 3046 kernels is k_head_order", err)
             self.assertIn("k_expert_reduce", err)
         # Another kernel may serve, if every step has it.
         self.assertEqual(self.anatomy("--lanes", "name", "--boundary", "k_head_collect")[0], 0)

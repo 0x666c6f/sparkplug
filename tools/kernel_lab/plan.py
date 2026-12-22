@@ -16,6 +16,7 @@ Launches are what the source does. Bytes follow from the tensors' sizes, except 
 different ones the rows pick is the occupancy fit of byte_budget.py, an [ESTIMATE].
 """
 import argparse
+import functools
 import itertools
 import math
 import sys
@@ -34,6 +35,12 @@ from limits import MAX_ENTRIES, NANO, STEP_ROWS, DoesNotFit, ceil_div, launch  #
 PATTERN = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"  # docs/WEIGHT_FORMAT.md §4.2
 HEAD_PART_CALLS = 16  # device.rs: a step's graph is cut after this many launcher calls
 MAX_K = 2  # hybrid.rs: RING_ENTRIES - 2
+DEFAULT_K, FULL_K_STREAMS = 2, 3  # engine/mod.rs `default_k`; SPK_FULL_K_ENTRIES: more streams make one draft each
+
+
+def default_k(streams):
+    """The drafts of a step under the engine's defaults (engine/batch.rs `drafts_for_batch`)."""
+    return DEFAULT_K if streams <= FULL_K_STREAMS else 1
 
 
 @dataclass(frozen=True)
@@ -42,6 +49,7 @@ class Build:
 
     dual: bool = True  # the routed experts run on a side lane
     k09: str = "step"  # "step, no factors": before SPK_GDP_FACTOR_COMMIT; "prep + scan": two kernels per entry
+    dsa_batch: bool = True  # K11 and K12 take a batch in one call, and K05 reads its gate in one launch
     linear_batch: bool = True  # K03 reads a matrix once for all rows of a batch
     head_batch: bool = True  # K13 and L1 read their head once for all entries
     draft_screen: bool = True  # lever L1; without it the whole INT4 draft head is read
@@ -50,6 +58,7 @@ class Build:
         said = [
             "" if self.dual else "one lane",
             "" if self.k09 == "step" else f"K09 as {self.k09}",
+            "" if self.dsa_batch else "K11 and K12 by entry",
             "" if self.linear_batch else "K03 by window",
             "" if self.head_batch else "heads by entry",
             "" if self.draft_screen else "whole draft head",
@@ -189,8 +198,14 @@ class Step(Program):
             self.dsa_attend(self.window)
 
     def per_entry(self, plan):
-        """device.rs launches K11, K12, K14 and the whole head of a batch entry by entry."""
+        """device.rs launches K14 and the whole head of a batch entry by entry."""
         return plan * self.streams
+
+    def by_batch(self, plan, window, batch):
+        """One call for all entries where the build's launcher takes a `batch`, else one per entry."""
+        if batch:
+            return plan(self.g, self.streams * window, entry_rows=window if self.streams > 1 else 0)
+        return self.per_entry(plan(self.g, window))
 
     def gdp(self):
         g, n, w = self.g, self.streams, self.window
@@ -210,14 +225,17 @@ class Step(Program):
         self.call("gdp", launches, weights, n * weights, n * (state + conv + state + (w - 1) * later + w * conv))
 
     def dsa_append(self, window):
-        rows, projection = self.streams * window, weight_bytes(self.m["wk_wp"])  # every row reads it
-        self.call("dsa append", self.per_entry(limits.k11_append(self.g, window)), projection, rows * projection, rows * (self.kv_row + self.index_key))
+        rows, projection = self.streams * window, weight_bytes(self.m["wk_wp"])
+        launches = self.by_batch(limits.k11_append, window, self.build.dsa_batch)
+        passes = sum(x.grid[1] for x in launches if x.kernel.startswith("k_dsa_dots"))  # one per row, or per four
+        self.call("dsa append", launches, projection, passes * projection, rows * (self.kv_row + self.index_key))
 
     def dsa_attend(self, window):
         rows = self.streams * window
         self.linear("wq_b", rows)
-        self.call("dsa top-k", self.per_entry(limits.k11_topk(self.g, window)), state=self.streams * self.context * self.index_key)
-        self.call("attention", self.per_entry(limits.k12(self.g, window)), state=rows * min(self.g.idx_topk, self.context) * self.kv_row)
+        batch = self.build.dsa_batch
+        self.call("dsa top-k", self.by_batch(limits.k11_topk, window, batch), state=self.streams * self.context * self.index_key)
+        self.call("attention", self.by_batch(limits.k12, window, batch), state=rows * min(self.g.idx_topk, self.context) * self.kv_row)
         self.linear("dsa_o_proj", rows)
 
     @property
@@ -237,8 +255,11 @@ class Step(Program):
         self.linear("latent_up")
 
     def router(self, rows, window):
-        launches, gate = limits.k05(self.g, rows, window if self.streams > 1 else 0), weight_bytes(self.m["router_gate"])
-        self.call("router", launches, gate, gate * sum(x.kernel == "k_router_gate" for x in launches))
+        launches = limits.k05(self.g, rows, window if self.streams > 1 else 0, gate_once=self.build.dsa_batch)
+        # Blocks for eight rows each read the gate, in launches of their own or side by side in one grid.
+        passes = sum(x.grid[1] for x in launches if x.kernel.startswith("k_router_gate"))
+        gate = weight_bytes(self.m["router_gate"])
+        self.call("router", launches, gate, passes * gate)
 
     def experts(self, launches, rows, routes_per_row, expert):
         """`expert`: the bytes of one, half of them W1's. The line kernels read W1 once for up to three routes
@@ -257,15 +278,9 @@ class Step(Program):
             launches = self.per_entry(limits.k13_full(g, w))
             self.call("whole head", launches, whole, whole * sum(x.kernel != "k_head_post" for x in launches))
         if self.head_mode != "full":
-            launches = self.by_batch(limits.k13_screen, w)
+            launches = self.by_batch(limits.k13_screen, w, self.build.head_batch)
             q2 = self.q2_bytes(g.vocab)
             self.call("head screen", launches, q2, q2 * sum(x.kernel.startswith("k_head_screen") for x in launches))
-
-    def by_batch(self, plan, window):
-        """A screened head: one pass for all entries, or one per entry in earlier builds."""
-        if self.build.head_batch:
-            return plan(self.g, self.streams * window, window if self.streams > 1 else 0)
-        return self.per_entry(plan(self.g, window))
 
     def q2_bytes(self, rows):
         return rows * self.g.d_model // 4 + rows * self.g.d_model // 16
@@ -334,7 +349,7 @@ class Step(Program):
 
     def draft_head(self):
         if self.build.draft_screen:
-            launches, once, kernel = self.by_batch(limits.l1, 1), self.q2_bytes(self.g.shortlist), "k_q2_screen"
+            launches, once, kernel = self.by_batch(limits.l1, 1, self.build.head_batch), self.q2_bytes(self.g.shortlist), "k_q2_screen"
         else:
             launches, once, kernel = self.per_entry(limits.l1_full(self.g, 1)), weight_bytes(self.m["draft_head"]), "k_linear"
         self.call("draft head", launches, once, once * sum(x.kernel.startswith(kernel) for x in launches))
@@ -399,8 +414,9 @@ K09_BUILDS = ("step", "step, no factors", "prep + scan")
 
 def builds():
     """Today's source, then the earlier builds, the nearest first."""
-    every = [Build(*b) for b in itertools.product((True, False), K09_BUILDS, (True, False), (True, False))]
-    return sorted(every, key=lambda b: (not b.dual) + K09_BUILDS.index(b.k09) + (not b.linear_batch) + (not b.head_batch))
+    yes_no = True, False
+    every = [Build(*b) for b in itertools.product(yes_no, K09_BUILDS, yes_no, yes_no, yes_no)]
+    return sorted(every, key=lambda b: (not b.dual) + K09_BUILDS.index(b.k09) + (not b.dsa_batch) + (not b.linear_batch) + (not b.head_batch))
 
 
 def same_kernel(ran, planned):
@@ -431,17 +447,21 @@ def first_difference(ran, planned, exact=True):
     return None
 
 
+@functools.lru_cache(maxsize=None)
+def step_or_none(shape, build):
+    try:
+        return Step(shape, build)
+    except (ValueError, DoesNotFit):
+        return None
+
+
 def planned_step(kernels, build, exact=True):
     """(the step of `build` that launches these kernels in this order, or None; where the closest differs)."""
     rows = kernels[0].grid[1]  # of the embedding
-    windows = {k.grid[0] for k in kernels if k.name == "k_smqa_tc"} or {rows}
-    closest = -1, "no step has as many rows"
-    for window, drafts in itertools.product(sorted(windows, reverse=True), (2, 1, 0, -1)):
-        if rows % window:
-            continue
-        try:
-            step = Step(Shape(rows // window, window - 1, drafts), build)
-        except (ValueError, DoesNotFit):
+    closest = -1, f"no step has {rows} rows"
+    for window, drafts in itertools.product(range(MAX_K + 1, 0, -1), (2, 1, 0, -1)):
+        step = None if rows % window else step_or_none(Shape(rows // window, window - 1, drafts), build)
+        if not step:
             continue
         planned = step.launches
         i = first_difference(kernels, planned, exact)
@@ -575,8 +595,8 @@ def grid_table(streams, ks, context):
             refused.append(f"streams {n}, K {k}: {e}")
             continue
         once, read, state = (total(s, f) for f in ("once", "read", "state"))
-        rows.append([n, k, s.rows, len(s.calls), len(s.launches), " + ".join(map(str, s.graphs())), mb(once), mb(read), mb(state), f"{(read + state) / PRACTICAL_BW * 1e3:.1f}"])
-    head = ["streams", "K", "rows", "calls", "launches", "in graphs of", "weights MB", "as read MB", "state MB", "ms at 225 GB/s"]
+        rows.append([n, k, s.rows, len(s.calls), len(s.launches), " + ".join(map(str, s.graphs())), mb(once), mb(read), mb(state), f"{(read + state) / PRACTICAL_BW * 1e3:.1f}", "yes" if k == default_k(n) else ""])
+    head = ["streams", "K", "rows", "calls", "launches", "in graphs of", "weights MB", "as read MB", "state MB", "ms at 225 GB/s", "default"]
     return "\n".join([table(head, rows, left=0), *refused])
 
 
@@ -602,7 +622,9 @@ def launch_table(step):
 NOTES = """
 weights: every tensor and expert once. As read: every pass of every launch, so more than DRAM delivers where a
 second pass hits the L2 cache. Vectors (norms, biases), activations and rescored head rows are not counted.
-Expert bytes rest on the occupancy fit, and the times assume 225 GB/s and nothing else: both are [ESTIMATE]s."""
+state: GDP states, KV rows and indexer keys, read and written; the keys once per stream. default: the drafts the
+engine makes for so many streams. Expert bytes rest on the occupancy fit, and the times assume 225 GB/s and
+nothing else: both are [ESTIMATE]s."""
 
 
 def numbers(text):

@@ -11,6 +11,7 @@ to link with the launchers; it is a test aid, and without nvcc these tests are s
 import contextlib
 import io
 import random
+import re
 import sys
 import tempfile
 import unittest
@@ -20,6 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import limits  # noqa: E402
+import plan  # noqa: E402
 from lab import CUDA_CRATE, kernel_name, wait_until_quiet_flag_clears  # noqa: E402
 from limits import NANO, DoesNotFit, Geometry, Matrix  # noqa: E402
 from report import MAX_JOBS, CannotMeasure, Toolchain, parse_ptxas, sources  # noqa: E402
@@ -175,7 +177,7 @@ static SpkStatus call(SpkRt* rt, const char* op) {
   }
   if (!std::strcmp(op, "dsa")) {
     SpkDsaIndexArgs a = {};
-    a.ops = u() ? SPK_DSA_TOPK : SPK_DSA_APPEND, a.rows = u(), a.from_ctl = u(), a.start_position = u();
+    a.ops = u() ? SPK_DSA_TOPK : SPK_DSA_APPEND, a.rows = u(), a.entry_rows = u(), a.from_ctl = u(), a.start_position = u();
     a.q_heads = u(), a.head_dim = u(), a.idx_heads = u(), a.idx_dim = u(), a.topk = u();
     const uint32_t d = u();
     a.scores_rows = u(), a.scores_stride = u();
@@ -186,7 +188,7 @@ static SpkStatus call(SpkRt* rt, const char* op) {
   }
   if (!std::strcmp(op, "smqa")) {
     SpkSmqaArgs a = {};
-    a.rows = u(), a.heads = u(), a.head_dim = u(), a.topk = u(), a.parts_floats = u();
+    a.rows = u(), a.entry_rows = u(), a.heads = u(), a.head_dim = u(), a.topk = u(), a.parts_floats = u();
     a.parts = a.parts_floats ? mem() : nullptr, a.row_sel = SPK_ROWS_ALL;
     a.qkv = mem(), a.sel = mem(), a.out = mem(), a.ctl = (const SpkStepCtl*)mem(), a.slot = (const SpkSlotView*)mem();
     return spk_k_smqa_attend(rt, &a);
@@ -262,8 +264,10 @@ class Recorder:
         with ThreadPoolExecutor(MAX_JOBS) as pool:
             built = list(pool.map(build, srcs))
         self._must(tools.run([tools.nvcc, "-cudart=none", *(obj for obj, _ in built), "-o", self.program]))
-        mangled = [m for _, kernels in built for m in kernels]
-        self.names = dict(zip(mangled, map(kernel_name, tools.demangle(mangled))))
+        numbers = {m: k for _, kernels in built for m, k in kernels.items()}
+        self.names = dict(zip(numbers, map(kernel_name, tools.demangle(list(numbers)))))
+        # The registers of this source, whatever budget.json says: that is report.py's to compare.
+        limits.load({"": {self.names[m]: k for m, k in numbers.items()}})
         self.tools = tools
 
     @staticmethod
@@ -330,22 +334,25 @@ def step_calls(g):
                 yield linear_call(m, rows)
         yield f"experts 6 {moe} {rows} {g.top_k}", lambda r=rows: limits.k06(g, r)
         yield f"experts 8 {moe} {rows} {g.top_k}", lambda r=rows: limits.k08(g, r)
-        for window in (0, 1, 2, 3, 4, 8):
+        for window in (0, 1, 2, 3, 4, 8, 12, 16):
             if window and (rows % window or rows // window > limits.MAX_ENTRIES):
                 continue
             yield f"router {g.experts} {g.d_model} {g.top_k} {rows} {window}", lambda r=rows, w=window: limits.k05(g, r, w)
             yield f"head {g.vocab} {g.d_model} {rows} {window} 512 0", lambda r=rows, w=window: limits.k13_screen(g, r, w)
             yield f"draft {g.shortlist} {g.d_model} {rows} {window} 256 0", lambda r=rows, w=window: limits.l1(g, r, w, cap=256)
+            yield f"dsa 0 {rows} {window} 1 0 {dsa}", lambda r=rows, w=window: limits.k11_append(g, r, entry_rows=w)
+            yield f"dsa 1 {rows} {window} 1 0 {dsa}", lambda r=rows, w=window: limits.k11_topk(g, r, entry_rows=w)
+            for floats in (parts, parts // 5, 0):
+                yield (
+                    f"smqa {rows} {window} {g.attn_heads} {g.head_dim} {g.idx_topk} {floats}",
+                    lambda r=rows, w=window, f=floats: limits.k12(g, r, parts_floats=f, entry_rows=w),
+                )
             for factor in (0, 1):
                 yield (
                     f"gdp {rows} {window} {factor} {gdp}",
                     lambda r=rows, w=window, f=factor: limits.k09(g, w or r, r // w if w else 1, bool(f)),
                 )
     for rows in range(1, 9):
-        yield f"dsa 0 {rows} 1 0 {dsa}", lambda r=rows: limits.k11_append(g, r)
-        yield f"dsa 1 {rows} 1 0 {dsa}", lambda r=rows: limits.k11_topk(g, r)
-        yield f"smqa {rows} {g.attn_heads} {g.head_dim} {g.idx_topk} {parts}", lambda r=rows: limits.k12(g, r)
-        yield f"smqa {rows} {g.attn_heads} {g.head_dim} {g.idx_topk} 0", lambda r=rows: limits.k12(g, r, parts_floats=0)
         yield f"sample {rows} {g.vocab} 0", lambda r=rows: limits.k14(g, r)
         yield f"sample {rows} {g.vocab} 1", lambda r=rows: limits.k14(g, r, logits=True)
         yield f"head {g.vocab} {g.d_model} {rows} 0 512 1", lambda r=rows: limits.k13_full(g, r)
@@ -365,10 +372,10 @@ def prefill_calls(g, passes=(1, 3, 4, 8, 9, 15, 16, 97, 255, 256, 2047, 2049, 49
         yield f"router {g.experts} {g.d_model} {g.top_k} {rows} 0", lambda r=rows: limits.k05(g, r)
         yield f"experts 7 {g.expert_hidden} {g.expert_latent} {g.experts} {rows} {g.top_k}", lambda r=rows: limits.k07(g, r)
         yield f"gdp_prefill {rows} {gdp}", lambda r=rows: limits.k10(g, r)
-        yield f"dsa 0 {rows} 0 0 {dsa}", lambda r=rows: limits.k11_append(g, r, from_ctl=False)
+        yield f"dsa 0 {rows} 0 0 0 {dsa}", lambda r=rows: limits.k11_append(g, r, from_ctl=False)
         for start in (0, 1000, 8192):
-            yield f"dsa 1 {rows} 0 {start} {dsa}", lambda r=rows, s=start: limits.k11_topk(g, r, start=s)
-        yield f"smqa {rows} {g.attn_heads} {g.head_dim} {g.idx_topk} {parts}", lambda r=rows: limits.k12(g, r)
+            yield f"dsa 1 {rows} 0 0 {start} {dsa}", lambda r=rows, s=start: limits.k11_topk(g, r, start=s)
+        yield f"smqa {rows} 0 {g.attn_heads} {g.head_dim} {g.idx_topk} {parts}", lambda r=rows: limits.k12(g, r)
 
 
 def random_geometry(rng):
@@ -463,6 +470,35 @@ class AgainstTheLaunchers(unittest.TestCase):
         self.compare(calls)
 
 
+class Constants(unittest.TestCase):
+    """The numbers limits.py and plan.py repeat are still those of the source."""
+
+    SAID = [
+        (limits.STEP_ROWS, "sparkplug-cuda/shim/rt_internal.h", r"#define SPK_STEP_ROWS (\d+)"),
+        (limits.MAX_BATCH, "sparkplug-cuda/include/sparkplug_cuda.h", r"SPK_MAX_BATCH = (\d+)"),
+        (limits.MAX_ENTRIES, "sparkplug-cuda/include/sparkplug_cuda.h", r"SPK_MAX_ENTRIES = (\d+)"),
+        (plan.FULL_K_STREAMS, "sparkplug-cuda/include/sparkplug_cuda.h", r"SPK_FULL_K_ENTRIES = (\d+)"),
+        (limits.LINEAR_SMEM, "sparkplug-cuda/kernels/k03_linear.cuh", r" kSmemLimit = (\d+)"),
+        (limits.GDP_SMEM, "sparkplug-cuda/kernels/k09_decode.cu", r" kSmemLimit = (\d+)"),
+        (limits.GDP_MAX_ROWS, "sparkplug-cuda/kernels/k09_decode.cu", r" kMaxRows = (\d+)"),
+        (limits.GDP_MAX_CHAIN, "sparkplug-cuda/kernels/k09_decode.cu", r" kMaxChain = (\d+)"),
+        (limits.SMQA_DECODE_ROWS, "sparkplug-cuda/kernels/k11_dsa.cu", r" kSmqaDecodeRows = (\d+)"),
+        (limits.BLOCK_SHARED, "sparkplug-cuda/kernels/k13_screen.cu", r" kRowsSmem = (\d+)"),
+        (limits.BLOCK_SHARED, "sparkplug-cuda/kernels/l1_draft_screen.cu", r" kDraftSmem = (\d+)"),
+        (limits.SCORE_ROWS, "sparkplug-models/src/hybrid.rs", r"const SCORE_ROWS: u32 = (\d+)"),
+        (limits.MAX_CONTEXT, "sparkplug-models/src/hybrid.rs", r"const MAX_CONTEXT_CAP: u32 = ([\d_]+)"),
+        (plan.MAX_K + 2, "sparkplug-models/src/hybrid.rs", r"const RING_ENTRIES: u8 = (\d+)"),
+        (plan.HEAD_PART_CALLS, "sparkplug-cuda/src/device.rs", r"const HEAD_PART_CALLS: u32 = (\d+)"),
+        (plan.DEFAULT_K, "sparkplug-core/src/engine/mod.rs", r"\bdefault_k: (\d+),"),
+    ]
+
+    def test_against_the_source(self):
+        for ours, file, pattern in self.SAID:
+            with self.subTest(pattern):
+                found = re.findall(pattern, (CUDA_CRATE.parent / file).read_text())
+                self.assertEqual([int(x) for x in found], [ours], f"{file}: {pattern}")
+
+
 class Model(unittest.TestCase):
     def test_k09_rows(self):
         fits = {}
@@ -492,6 +528,11 @@ class Model(unittest.TestCase):
             most[pieces] = sum(n <= limits.GDP_SMEM for n in need), need[-1]
         self.assertEqual(most, {1: (3, 167_792), 2: (5, 130_928), 4: (6, 112_496), 8: (7, 103_280), 16: (8, 98_672)})
         self.assertEqual(limits.k09_parts(NANO, 4), limits.k09_parts(NANO, 4, pieces=1))
+
+    def test_a_kernel_the_budget_does_not_have(self):
+        with self.assertRaises(LookupError) as e:
+            limits.compiled("k_brand_new<1>")
+        self.assertIn("k_brand_new<1>: for a new kernel, run report.py --write", str(e.exception))
 
     def test_occupancy(self):
         """Blocks on the device for 128 threads, as nsys saw k_expert_line's grids at these registers and bytes."""

@@ -40,6 +40,7 @@
     "k05_router.cu": {
       "k_router_fill": {"registers": 34, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 2048},
       "k_router_gate": {"registers": 40, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 0},
+      "k_router_gate_rows": {"registers": 64, "stack": 16, "spill_stores": 12, "spill_loads": 16, "static_smem": 0, "dynamic_smem": 49152},
       "k_router_select": {"registers": 36, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 19488}
     },
     "k06_experts.cu": {
@@ -82,12 +83,13 @@
       "k_gdp_scan_rows<16>": {"registers": 123, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 23936}
     },
     "k11_dsa.cu": {
-      "k_dsa_append": {"registers": 63, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 1200, "dynamic_smem": 0},
+      "k_dsa_append": {"registers": 64, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 1200, "dynamic_smem": 0},
       "k_dsa_dots": {"registers": 40, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 6144},
       "k_dsa_dots_rows": {"registers": 40, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 24576},
       "k_dsa_scan<1>": {"registers": 40, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 35840},
-      "k_dsa_scan<4>": {"registers": 61, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 41984},
-      "k_dsa_select": {"registers": 40, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 1168, "dynamic_smem": 0},
+      "k_dsa_scan<3>": {"registers": 64, "stack": 8, "spill_stores": 8, "spill_loads": 8, "static_smem": 0, "dynamic_smem": 39936},
+      "k_dsa_scan<4>": {"registers": 74, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 41984},
+      "k_dsa_select": {"registers": 62, "stack": 32, "spill_stores": 0, "spill_loads": 0, "static_smem": 1168, "dynamic_smem": 0},
       "k_smqa": {"registers": 128, "stack": 64, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null},
       "k_smqa_merge": {"registers": 64, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 576},
       "k_smqa_tc": {"registers": 128, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 26440}
@@ -135,6 +137,7 @@
       "k_sg_end": {"registers": 36, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 4096, "dynamic_smem": 0}
     },
     "stream.cu": {
+      "k_stream_crc": {"registers": 40, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 4100, "dynamic_smem": null},
       "k_stream_read": {"registers": 23, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 16, "dynamic_smem": null}
     }
   }

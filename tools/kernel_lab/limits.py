@@ -11,7 +11,7 @@ shared memory. A launcher that would refuse the rows raises DoesNotFit. test_lim
 launchers against a recording stand-in for the CUDA runtime and compares launch by launch, so a
 change of a launcher's plan that is not repeated here fails there.
 
-"Rows" are the activation rows of one call: for K09, K11, K12 and K14 the window of one entry (1 + K),
+"Rows" are the activation rows of one call: for K09, K14 and the full head the window of one entry (1 + K),
 for the drafter's launchers one row per entry, for the others all rows of a step (entries x window), and
 in prefill the rows of a pass.
 """
@@ -30,7 +30,7 @@ from lab import LAB, table  # noqa: E402
 SM_REGISTERS, SM_THREADS, SM_SHARED = 65536, 1536, 102400
 BLOCK_SHARED = 101376  # with cudaFuncAttributeMaxDynamicSharedMemorySize; static and dynamic together
 BLOCK_SHARED_DEFAULT = 49152
-STEP_ROWS, MAX_ENTRIES, MAX_BATCH = 24, 8, 8  # rt_internal.h, sparkplug_cuda.h
+STEP_ROWS, MAX_ENTRIES, MAX_BATCH = 24, 8, 16  # rt_internal.h, sparkplug_cuda.h
 
 
 def ceil_div(a, b):
@@ -129,6 +129,8 @@ def compiled(kernel):
         for kernels in json.loads((LAB / "budget.json").read_text())["kernels"].values():
             for name, numbers in kernels.items():
                 _compiled.setdefault(name, numbers)
+    if kernel not in _compiled:
+        raise LookupError(f"budget.json has no {kernel}: for a new kernel, run report.py --write")
     return _compiled[kernel]
 
 
@@ -334,8 +336,11 @@ def linear(m, rows, steps=True, commit=False, hint=1):
 # ---- K05 ------------------------------------------------------------------------------------------
 
 
-def k05(g, rows, entry_rows=0):
-    if rows <= 8 or entry_rows:
+def k05(g, rows, entry_rows=0, gate_once=True):
+    """`gate_once`: False for the builds up to b809f2a, which read the gate of a batch once per eight rows."""
+    if rows > 8 and entry_rows and gate_once and 8 * g.d_model * 2 <= BLOCK_SHARED_DEFAULT:
+        out = [launch("k_router_gate_rows", (ceil_div(g.experts, 32), ceil_div(rows, 8)), 512, 8 * g.d_model * 2)]
+    elif rows <= 8 or entry_rows:
         out = [launch("k_router_gate", ceil_div(g.experts, 8), 256) for _ in split_rows(rows, 8)]
     else:
         out = linear(matrices(g)["router_gate"], rows, steps=False)
@@ -459,6 +464,8 @@ def k09(g, rows, entries=1, factor=True, max_chain=GDP_MAX_CHAIN, pieces=1):
     per_row, threads = gdp_threads(g)
     if rows > GDP_MAX_ROWS:
         raise DoesNotFit(f"K09: {rows} rows per entry; a window has at most {GDP_MAX_ROWS}")
+    if factor and g.householder * (g.key_dim + g.value_dim) + 1 > g.value_dim * g.key_dim:
+        raise DoesNotFit("K09: a factor record does not fit a head's state")
     need = sum(b for _, b in k09_parts(g, rows, factor, max_chain, pieces))
     if g.value_dim > PREP_WARPS * 32 or need > GDP_SMEM:
         raise DoesNotFit(f"K09: {rows} rows need {need:,} B of shared memory; a block has {GDP_SMEM:,}", need)
@@ -496,11 +503,11 @@ MAX_CONTEXT = 524288  # hybrid.rs MAX_CONTEXT_CAP; the engine may serve less
 SMQA_DECODE_ROWS, SMQA_CHUNK, SMQA_HEADS = 4, 32, 16
 
 
-def k11_append(g, rows, from_ctl=True, max_context=MAX_CONTEXT):
+def k11_append(g, rows, from_ctl=True, max_context=MAX_CONTEXT, entry_rows=0):
     nout = g.idx_dim + g.idx_heads
     out = []
     for group in split_rows(rows, SCORE_ROWS * max_context // nout):
-        if not from_ctl and group >= 4 and 4 * g.d_model * 2 <= BLOCK_SHARED_DEFAULT:
+        if (entry_rows or not from_ctl) and group >= 4 and 4 * g.d_model * 2 <= BLOCK_SHARED_DEFAULT:
             out.append(launch("k_dsa_dots_rows", (ceil_div(nout, 8), ceil_div(group, 4)), 256, 4 * g.d_model * 2))
         else:
             out.append(launch("k_dsa_dots", (ceil_div(nout, 8), group), 256, g.d_model * 2))
@@ -508,15 +515,20 @@ def k11_append(g, rows, from_ctl=True, max_context=MAX_CONTEXT):
     return out
 
 
-def k11_topk(g, rows, start=None):
+def k11_topk(g, rows, start=None, entry_rows=0):
     """`start`: the position of row 0 where the launcher knows it (prefill); None in a step."""
+
+    def fits(share):
+        return keys + share * q <= BLOCK_SHARED_DEFAULT
+
     span = 256 if 256 * (g.idx_dim + 4) <= 40 * 1024 else 128
     keys, q = span * (g.idx_dim + 4), g.idx_heads * g.idx_dim * 4
     out, first = [], 0
     for group in split_rows(rows, SCORE_ROWS):
         if start is None or start + first + group > g.idx_topk:
-            four = group >= 4 and keys + 4 * q <= BLOCK_SHARED_DEFAULT
-            out.append(launch(f"k_dsa_scan<{4 if four else 1}>", g.sm_count * 2, 256, keys + q * (4 if four else 1)))
+            own = entry_rows or group  # the rows that see the same keys; a copy of the keys serves `share` of them
+            share = 4 if own >= 4 and fits(4) else 3 if own >= 2 and entry_rows and fits(3) else 1
+            out.append(launch(f"k_dsa_scan<{share}>", g.sm_count * 2, 256, keys + share * q))
         out.append(launch("k_dsa_select", group, 512))
         first += group
     return out
@@ -526,17 +538,22 @@ def smqa_row_floats(heads, head_dim, blocks):
     return up(2 * heads * blocks, 32) + blocks * heads * up(head_dim, 32)
 
 
-def k12(g, rows, parts_floats=None):
-    """`parts_floats`: the scratch for partial sums; by default what hybrid.rs plans for a batched engine."""
+def k12(g, rows, parts_floats=None, entry_rows=0):
+    """`parts_floats`: the scratch for partial sums; by default what hybrid.rs plans for a batched engine.
+    A row of a batch is split over as many blocks as if its entry were the whole call: that split is the
+    order of its sums."""
     if g.head_dim % 4 or g.head_dim > 256 or g.attn_heads > SMQA_HEADS:
         raise DoesNotFit(f"K12: {g.attn_heads} heads of {g.head_dim}")
     chunks = ceil_div(g.idx_topk, SMQA_CHUNK)
     if parts_floats is None:
         parts_floats = STEP_ROWS * smqa_row_floats(g.attn_heads, g.head_dim, chunks)
-    blocks = min(g.sm_count * 2 // (1 if rows <= SMQA_DECODE_ROWS else rows), chunks) if parts_floats else 1
-    while blocks > 1 and rows * smqa_row_floats(g.attn_heads, g.head_dim, blocks) > parts_floats:
+    own = entry_rows or rows
+    blocks = min(g.sm_count * 2 // (1 if own <= SMQA_DECODE_ROWS else own), chunks) if parts_floats else 1
+    while blocks > 1 and own * smqa_row_floats(g.attn_heads, g.head_dim, blocks) > parts_floats:
         blocks -= 1
     blocks = ceil_div(chunks, ceil_div(chunks, max(blocks, 1)))
+    if blocks > 1 and rows * smqa_row_floats(g.attn_heads, g.head_dim, blocks) > parts_floats:
+        raise DoesNotFit(f"K12: the scratch for partial sums is too small for {rows} rows")
     ng = ceil_div(g.head_dim, 128)
     row = (2 * g.head_dim + 8 * ng) // 4
     if g.head_dim % 32 == 0:
@@ -646,7 +663,7 @@ def glue(entries):
 
 
 def _batched(rows):
-    """`entry_rows` that lets a head screen take `rows` rows: whole entries of at most three."""
+    """`entry_rows` of a step of `rows` rows: one entry's window up to four, then whole entries of at most three."""
     return 0 if rows <= 4 else next((w for w in (3, 2, 1) if rows % w == 0 and rows // w <= MAX_ENTRIES), 1)
 
 
@@ -663,9 +680,9 @@ def launchers(max_chain=GDP_MAX_CHAIN, pieces=1):
         "k06 W25 experts": ("step", k06),
         "k08 MXFP4 experts": ("step", k08),
         "k09 gdp": ("window", lambda g, r: k09(g, r, max_chain=max_chain, pieces=pieces)),
-        "k11 append": ("window", k11_append),
-        "k11 top-k": ("window", k11_topk),
-        "k12 attention": ("window", k12),
+        "k11 append": ("step", lambda g, r: k11_append(g, r, entry_rows=_batched(r))),
+        "k11 top-k": ("step", lambda g, r: k11_topk(g, r, entry_rows=_batched(r))),
+        "k12 attention": ("step", lambda g, r: k12(g, r, entry_rows=_batched(r))),
         "k13 screen": ("step", lambda g, r: k13_screen(g, r, _batched(r))),
         "k13 full head": ("window", k13_full),
         "k14 sample": ("window", k14),
