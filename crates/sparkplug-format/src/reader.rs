@@ -43,9 +43,9 @@ pub enum Validation {
     /// Rules 1–6 of §9, and the CRC32C and BLAKE3 of every metadata section.
     #[default]
     Full,
-    /// Rules 1–6 only: the serving path (§7.4 step 3). `index_blake3` covers every byte of the
-    /// metadata sections, so their own checksums can disagree only if the writer was wrong, and
-    /// that is `convert --verify`'s to find.
+    /// Rules 1–6 only: the serving path (§7.4 step 3), which goes on to rule 8. `index_blake3`
+    /// covers every byte of the metadata sections, so their own checksums can disagree only if the
+    /// writer was wrong, and that is `convert --verify`'s to find.
     Serving,
 }
 
@@ -185,9 +185,18 @@ impl Artifact {
                         return invalid(format!("{n}: W25 sign mask {:#x} is not the one the kernels are built for", t.aux));
                     }
                 }
+                Some(TensorFormat::RawE4M3) => {
+                    let scale = u32::try_from(t.aux).ok().map(f32::from_bits).filter(|s| s.is_finite() && *s > 0.0);
+                    if scale.is_none() {
+                        return invalid(format!("{n}: {:#x} is not the scale of its codes, a positive FP32", t.aux));
+                    }
+                }
                 _ => {}
             }
-            idx.insert((t.role, t.layer), i);
+            // Only one of the two would be served. A role of a later version may have several.
+            if let (Some(first), Some(role)) = (idx.insert((t.role, t.layer), i), t.role()) {
+                return invalid(format!("{n}: a second {role:?} in layer {}, after {}", t.layer, tensors[first].name));
+            }
         }
         Ok(Artifact { header, footer, sections, tensors, index: idx })
     }
@@ -603,9 +612,9 @@ impl MmapStore {
     }
 
     /// Steps 1–4 of §7.4, in order: the header and footer checks, the 2 MiB-congruent mapping,
-    /// the index check and the tables, the advice. It needs no backend and touches no payload
-    /// byte (unless `opts.verify_payload`), so a caller may run it beside device creation and
-    /// finish with [`MmapStore::place_on`]. The store it returns is the host mapping.
+    /// the index check, the tables and the inventory, the advice. It needs no backend and touches
+    /// no payload byte (unless `opts.verify_payload`), so a caller may run it beside device creation
+    /// and finish with [`MmapStore::place_on`]. The store it returns is the host mapping.
     pub fn prepare(path: &Path, opts: &OpenOptions) -> Result<(MmapStore, LoadReport), FormatError> {
         let t0 = Instant::now();
         let (header, footer, file) = Artifact::open_head(path)?;
@@ -616,6 +625,8 @@ impl MmapStore {
         let t = Instant::now();
         let p0 = header.payload_offset;
         let art = Artifact::parse_index(header, footer, &map.bytes()[4096..p0 as usize], opts.validation)?;
+        let params = meta(&art, map.bytes(), MetaKind::Params).ok_or_else(|| FormatError::Invalid("no META_PARAMS".into()))?;
+        crate::contents::check(&art, params)?;
         let verify_s = head_s + t.elapsed().as_secs_f64();
         let span = art.payload_span();
         // Failures are not fatal: the kernel may not support huge pages here. With the advice, a
@@ -672,10 +683,12 @@ impl MmapStore {
         Ok((self, rep))
     }
 
-    /// Payload sections, hot ones first, then by offset.
+    /// The payload sections a tier makes resident, hot ones first, then by offset. The n-gram table
+    /// is none of them: larger than all of a model but its experts, and read a few rows a token, it
+    /// stays in the mapping, and in the page cache as far as there is room.
     fn payload_sections(&self) -> Vec<(usize, SectionEntry)> {
-        let mut order: Vec<(usize, SectionEntry)> =
-            self.art.sections.iter().cloned().enumerate().filter(|(_, s)| s.kind().is_some_and(|k| !k.is_meta()) && s.bytes > 0).collect();
+        let resident = |s: &SectionEntry| s.bytes > 0 && s.kind().is_some_and(|k| !k.is_meta() && k != SectionKind::Ngram);
+        let mut order: Vec<(usize, SectionEntry)> = self.art.sections.iter().cloned().enumerate().filter(|(_, s)| resident(s)).collect();
         order.sort_by_key(|(_, s)| (s.flags & SECTION_HOT == 0, s.offset));
         order
     }
@@ -742,10 +755,16 @@ impl MmapStore {
         Ok((want, t.elapsed().as_secs_f64()))
     }
 
-    /// Step 8: `EMBED` is read one row at a time.
+    /// Step 8: `EMBED` and `NGRAM` are read one row at a time. Nothing has read `NGRAM` in, and where
+    /// huge pages are advised the kernel reads 2 MiB for a row of 128 bytes, whatever else it is told.
     fn advise_random_access(&self) {
-        for s in self.art.sections.iter().filter(|s| s.kind() == Some(SectionKind::Embed) && s.bytes > 0) {
-            self.map.advise(s.offset, s.bytes, libc::MADV_RANDOM);
+        for s in self.art.sections.iter().filter(|s| s.bytes > 0) {
+            if s.kind() == Some(SectionKind::Ngram) {
+                self.map.advise(s.offset, s.bytes, libc::MADV_NOHUGEPAGE);
+            }
+            if matches!(s.kind(), Some(SectionKind::Embed | SectionKind::Ngram)) {
+                self.map.advise(s.offset, s.bytes, libc::MADV_RANDOM);
+            }
         }
     }
 
@@ -873,9 +892,13 @@ impl MmapStore {
         }
         if !zero_copy.is_empty() {
             if policy == ResidencyPolicy::Registered {
-                // One registration of the whole payload span, rounded up to a page.
+                // One registration from the start of the payload to the end of the last section served,
+                // rounded up to a page. Registering reads the pages in where a device walks the host's
+                // page tables, so the n-gram table, which comes after them all, is left out of it.
                 let t = Instant::now();
-                let (p0, span) = (store.art.header.payload_offset, store.art.payload_span().next_multiple_of(4096));
+                let end = zero_copy.iter().map(|(_, s)| s.offset + s.bytes).max().expect("there are some");
+                let p0 = store.art.header.payload_offset;
+                let span = (end - p0).next_multiple_of(4096);
                 let region = HostRegion { addr: store.map.base as u64 + p0, bytes: span.min(store.map.len as u64 - p0) };
                 let dev = backend.adopt(region, true).map_err(backend_err)?;
                 if dev != region.addr {

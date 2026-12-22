@@ -208,6 +208,51 @@ fn a_checkpoint_that_differs_from_its_params_exits_7() {
     assert_eq!(code(&o), 7, "{}", String::from_utf8_lossy(&o.stderr));
 }
 
+/// `--force` replaces an artifact once the new one has verified (P2-15 of the W4 review): it used to
+/// rename first. Every way of not getting there leaves the old file, and no temporary one.
+#[test]
+fn convert_force_replaces_an_artifact_only_by_one_that_verified() {
+    use sparkplug_format::convert::safetensors::Checkpoint;
+    use std::os::unix::fs::FileExt;
+    let dir = tempfile::tempdir().unwrap();
+    let ckpt = |name: &str, seed| fixture::dense::write_checkpoint(&dir.path().join(name), seed, fixture::dense::Variant::NATIVE).unwrap();
+    let (first, second, poisoned) = (ckpt("a", 7), ckpt("b", 8), ckpt("c", 9));
+    {
+        let ck = Checkpoint::open(&poisoned).unwrap();
+        let e = ck.entry("output.weight").unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&ck.shards[e.shard].path).unwrap();
+        f.write_all_at(&0x7FC0u16.to_le_bytes(), e.start).unwrap();
+    }
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let target = out.join("model.splug");
+    let convert = |ck: &std::path::Path, flags: &[&str]| {
+        let mut args = vec!["convert", "--from-safetensors", s(ck), "-o", s(&target), "--reproducible", "--threads", "2"];
+        args.extend_from_slice(flags);
+        run(&args)
+    };
+    let o = convert(&first, &[]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let old = std::fs::read(&target).unwrap();
+    for (ck, flags, exit, why) in [
+        (&second, &[][..], 6, "use --force to overwrite"),
+        (&second, &["--force", "--no-verify"], 6, "only an artifact that has verified replaces it"),
+        (&poisoned, &["--force"], 7, "output.weight[0, 0] is NaN"),
+    ] {
+        let o = convert(ck, flags);
+        assert_eq!(code(&o), exit, "{flags:?}: {}", stderr(&o));
+        assert!(stderr(&o).contains(why), "{flags:?}: {}", stderr(&o));
+        assert!(std::fs::read(&target).unwrap() == old, "{flags:?} changed the output");
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1, "{flags:?} left a file behind");
+    }
+    let o = convert(&second, &["--force"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(stdout(&o).contains("verified:"), "{}", stdout(&o));
+    assert!(std::fs::read(&target).unwrap() != old);
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
+    assert_eq!(code(&run(&["convert", "--verify", s(&target), "--from-safetensors", s(&second)])), 0);
+}
+
 #[test]
 fn run_generates_greedily_and_reports_json() {
     let f = fixture();

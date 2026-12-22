@@ -1,9 +1,16 @@
-//! `sparkplug convert` (WEIGHT_FORMAT.md §8): inventory → plan → transform + write → seal → verify.
+//! `sparkplug convert` (WEIGHT_FORMAT.md §8): inventory → plan → transform + write → seal → verify →
+//! publish.
 pub mod dense;
 pub mod inspect;
 pub mod inventory;
+pub mod keys;
+pub mod muse;
 pub mod plan;
+pub mod qwen4;
+pub mod rope;
 pub mod safetensors;
+pub mod staged;
+pub mod tokenizer;
 pub mod verify;
 pub mod write;
 
@@ -11,10 +18,10 @@ use std::path::{Path, PathBuf};
 
 use sparkplug_core::{ArchId, RecipeId};
 
-pub use inventory::{Dims, Planned, SecKey, Src};
+pub use inventory::{Dims, LeftOut, Planned, SecKey, Src};
 pub use plan::Plan;
 pub use verify::{verify, VerifyReport, VerifySources};
-pub use write::{convert, ConvertReport};
+pub use write::{convert, stage, ConvertReport, Staged};
 
 use crate::formats::raw::check_shortlist;
 use crate::formats::w25::{W25Expect, W25File};
@@ -42,6 +49,10 @@ pub struct ConvertOptions {
     /// Test hook: stop after the payload, before sealing (simulates a crash; CV-6).
     #[doc(hidden)]
     pub crash_before_seal: bool,
+    /// Test hook: flip a payload byte of the sealed file, as a bad disk would, so that its
+    /// verification fails.
+    #[doc(hidden)]
+    pub damage_before_verify: bool,
 }
 
 impl ConvertOptions {
@@ -59,6 +70,7 @@ impl ConvertOptions {
             q2_screen: true,
             force: false,
             crash_before_seal: false,
+            damage_before_verify: false,
         }
     }
 }
@@ -68,7 +80,8 @@ pub struct Inputs {
     pub ckpt: Checkpoint,
     pub dims: Dims,
     pub params: Vec<u8>,
-    pub tekken_json: Vec<u8>,
+    /// The checkpoint's tokenizer file, stored as it is, and the table made of it.
+    pub tokenizer_json: Vec<u8>,
     pub toktab: TokTab,
     pub w25: Option<W25File>,
     pub shortlist: Option<Vec<u32>>,
@@ -80,11 +93,27 @@ pub fn read_shortlist(path: &Path) -> Result<Vec<u32>, FormatError> {
 }
 
 /// The parameters `META_PARAMS` stores, and the dimensions read from them: a hybrid checkpoint's
-/// `params.json` verbatim; a dense checkpoint's canonical parameters, from its `params.json` or its
-/// Hugging Face `config.json` ([`dense`]).
+/// `params.json` verbatim; any other checkpoint's canonical parameters, from its `params.json` or its
+/// Hugging Face `config.json` ([`dense`], [`muse`], [`qwen4`]).
 fn read_params(ckpt: &Checkpoint) -> Result<(Vec<u8>, Dims), FormatError> {
     let (params, layout) = match ckpt.layout {
-        dense::SourceLayout::Hf => (dense::canonical_from_hf(&ckpt.file("config.json")?)?, dense::SourceLayout::Hf),
+        dense::SourceLayout::Hf | dense::SourceLayout::MuseGlimmer => {
+            let config = ckpt.file("config.json")?;
+            let v = serde_json::from_slice(&config).unwrap_or_default();
+            if qwen4::is_qwen4(&v) {
+                let c = qwen4::convertible(ckpt)?;
+                let params = serde_json::to_vec_pretty(&c.to_canonical()).expect("serialisable");
+                // The canonical parameters do not say in how many parts the checkpoint has the table.
+                let dims = Dims { qwen4: Some(c), ..Dims::from_params(&params)? };
+                return Ok((params, dims));
+            }
+            if muse::is_muse(&v) {
+                let generation = ckpt.file("generation_config.json").ok();
+                (muse::canonical_from_config(&config, generation.as_deref())?, dense::SourceLayout::MuseGlimmer)
+            } else {
+                (dense::canonical_from_hf(&config)?, dense::SourceLayout::Hf)
+            }
+        }
         dense::SourceLayout::Consolidated => {
             let raw = ckpt.file("params.json")?;
             let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| FormatError::Inventory(format!("params.json: {e}")))?;
@@ -103,10 +132,14 @@ fn read_params(ckpt: &Checkpoint) -> Result<(Vec<u8>, Dims), FormatError> {
 }
 
 /// The recipe a checkpoint converts with when none is named: `int4` for a dense model (it has no
-/// routed experts), `w25-int4-mxfp8` for the hybrid.
+/// routed experts), `int4-fp8` for Qwen4 MoE, `w25-int4-mxfp8` for the hybrid.
 pub fn default_recipe(checkpoint: &Path) -> Result<RecipeId, FormatError> {
     let (_, dims) = read_params(&Checkpoint::open(checkpoint)?)?;
-    Ok(if dims.dense.is_some() { RecipeId::INT4 } else { RecipeId::W25_INT4_MXFP8 })
+    Ok(match (&dims.dense, &dims.qwen4) {
+        (Some(_), _) => RecipeId::INT4,
+        (_, Some(_)) => RecipeId::INT4_FP8,
+        _ => RecipeId::W25_INT4_MXFP8,
+    })
 }
 
 /// Inventory (§8.2 step 1) and plan (step 2). `dry` allows a missing W25 file and a
@@ -114,24 +147,11 @@ pub fn default_recipe(checkpoint: &Path) -> Result<RecipeId, FormatError> {
 pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), FormatError> {
     let ckpt = Checkpoint::open(&opts.checkpoint)?;
     let (params, dims) = read_params(&ckpt)?;
-    let tekken_json = ckpt.file("tekken.json").map_err(|e| match &dims.dense {
-        Some(_) => FormatError::Inventory(format!(
-            "a dense checkpoint converts with its Tekken tokenizer, tekken.json (a Hugging Face tokenizer.json is not read): {e}"
-        )),
-        None => e,
-    })?;
-    if dims.dense.is_some() && opts.w25.is_some() {
-        return Err(FormatError::Inventory("--w25 holds routed experts; a dense checkpoint has none".into()));
+    if opts.w25.is_some() && !dims.is_hybrid() {
+        let why = if dims.qwen4.is_some() { "a Qwen4 MoE artifact has the checkpoint's own" } else { "a dense checkpoint has none" };
+        return Err(FormatError::Inventory(format!("--w25 holds routed experts; {why}")));
     }
-    let toktab = TokTab::from_tekken_json(&tekken_json)?;
-    if (toktab.n_regular() + toktab.n_special()) as u64 != dims.vocab {
-        return Err(FormatError::Inventory(format!(
-            "tekken.json has {} + {} tokens, params.json vocab_size is {}",
-            toktab.n_special(),
-            toktab.n_regular(),
-            dims.vocab
-        )));
-    }
+    let (tokenizer_json, toktab) = tokenizer::read(&ckpt, &dims, &params)?;
     let shortlist = match &opts.shortlist {
         Some(p) => {
             let ids = read_shortlist(p)?;
@@ -149,7 +169,7 @@ pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), Forma
         (None, None) => None,
     };
     let w25 = match (&opts.w25, opts.recipe) {
-        (Some(p), RecipeId::W25_INT4_MXFP8) if dims.dense.is_none() => {
+        (Some(p), RecipeId::W25_INT4_MXFP8) if dims.is_hybrid() => {
             let f = W25File::open(p)?;
             f.validate(&W25Expect {
                 num_experts: dims.experts as u32,
@@ -159,10 +179,10 @@ pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), Forma
             })?;
             Some(f)
         }
-        (None, RecipeId::W25_INT4_MXFP8) if !dry && dims.dense.is_none() => {
+        (None, RecipeId::W25_INT4_MXFP8) if !dry && dims.is_hybrid() => {
             return Err(FormatError::Inventory("recipe w25-int4-mxfp8 needs --w25 FILE".into()));
         }
-        (_, r) if r != RecipeId::W25_INT4_MXFP8 && r != RecipeId::MXFP4 && r != RecipeId::INT4 => {
+        (_, r) if ![RecipeId::W25_INT4_MXFP8, RecipeId::MXFP4, RecipeId::INT4, RecipeId::INT4_FP8].contains(&r) => {
             return Err(FormatError::Unsupported(format!("recipe id {}", r.0)));
         }
         _ => None,
@@ -171,13 +191,18 @@ pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), Forma
     if !opts.q2_screen {
         tensors.retain(|t| !matches!(t.src, Src::Q2Codes | Src::Q2Params));
     }
-    let meta = [params.len() as u64, tekken_json.len() as u64, toktab.encoded_len() as u64];
-    let plan = Plan::layout(dims.clone(), opts.recipe, tensors, meta);
-    Ok((Inputs { ckpt, dims, params, tekken_json, toktab, w25, shortlist }, plan))
+    let left_out = match (&dims.dense, &dims.qwen4) {
+        (Some(dd), _) => inventory::left_out(dd, &tensors, &ckpt)?,
+        (_, Some(c)) => qwen4::left_out(c, qwen4::Form::Fp8, &ckpt)?,
+        _ => None,
+    };
+    let meta = [params.len() as u64, tokenizer_json.len() as u64, toktab.encoded_len() as u64];
+    let plan = Plan { left_out, ..Plan::layout(dims.clone(), opts.recipe, tensors, meta) };
+    Ok((Inputs { ckpt, dims, params, tokenizer_json, toktab, w25, shortlist }, plan))
 }
 
-/// `convert --dry-run`: the plan, nothing written. Reads SafeTensors headers, `params.json`,
-/// `tekken.json` and the W25 header and directory only.
+/// `convert --dry-run`: the plan, nothing written. Reads SafeTensors headers, the parameters, the
+/// tokenizer file and the W25 header and directory only.
 pub fn dry_run(opts: &ConvertOptions) -> Result<Plan, FormatError> {
     Ok(prepare(opts, true)?.1)
 }

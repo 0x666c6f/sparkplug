@@ -1,26 +1,57 @@
-//! `META_TOKTAB` (§5.3): the tokenizer pre-parsed once by the converter.
+//! `META_TOKTAB` (§5.3): the tokenizer pre-parsed once by the converter, from a `tekken.json` or a
+//! Hugging Face `tokenizer.json` ([`crate::tokenizer_json`]).
 use base64::Engine as _;
+use serde::de::IgnoredAny;
 use serde::Deserialize;
 
 use crate::checksum::crc32c;
-use crate::FormatError;
+use crate::{tokenizer_json, FormatError};
 
 pub const MAGIC: [u8; 8] = *b"SPTOKTAB";
-pub const VERSION: u32 = 1;
 pub const HEADER_BYTES: usize = 64;
 pub const SPECIAL_RECORD_BYTES: usize = 64;
 pub const SPECIAL_TEXT_MAX: usize = 56;
 
+/// Where the special tokens have their ids: the one thing the two versions of the table differ in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdLayout {
+    /// `tekken.json`'s (version 1): the special tokens have the ids from 0 on, the regular token of
+    /// rank `r` has `n_special + r`.
+    SpecialsFirst,
+    /// `tokenizer.json`'s (version 2): the regular token of rank `r` has the id `r`, each special
+    /// token one of its own above them all. Ids may be left without a token.
+    RegularFirst,
+}
+
+impl IdLayout {
+    /// The version of a table with these ids.
+    pub fn version(self) -> u32 {
+        match self {
+            IdLayout::SpecialsFirst => 1,
+            IdLayout::RegularFirst => 2,
+        }
+    }
+
+    fn of_version(v: u32) -> Option<IdLayout> {
+        [IdLayout::SpecialsFirst, IdLayout::RegularFirst].into_iter().find(|l| l.version() == v)
+    }
+}
+
+/// A token that encoding a text never makes: only a chat template puts one into a prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Special {
     pub id: u32,
     pub is_control: bool,
+    /// Decodes to its text, as a regular token does (`special: false` in a `tokenizer.json`). The
+    /// others decode to nothing, Tekken's `[THINK]` too, which that file does not call a control token.
+    pub is_text: bool,
     pub text: String,
 }
 
-/// Regular tokens by rank (id = rank + n_special), the special tokens and the split pattern.
+/// Regular tokens by rank, the special tokens by id, and the split pattern.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokTab {
+    pub layout: IdLayout,
     /// Prefix offsets into `bytes`, `n_regular + 1` entries.
     pub offsets: Vec<u32>,
     pub bytes: Vec<u8>,
@@ -71,6 +102,36 @@ impl TokTab {
         self.specials.len() as u32
     }
 
+    /// The id of the regular token of rank 0.
+    pub fn first_regular(&self) -> u32 {
+        match self.layout {
+            IdLayout::SpecialsFirst => self.n_special(),
+            IdLayout::RegularFirst => 0,
+        }
+    }
+
+    /// One more than the highest id of a token. A model's vocabulary may be larger.
+    pub fn vocab_size(&self) -> u32 {
+        let regular = self.first_regular() + self.n_regular();
+        self.specials.last().map_or(regular, |s| regular.max(s.id + 1))
+    }
+
+    /// The table of a tokenizer file, whichever of the two it is: a `tekken.json` has a `config`, a
+    /// `tokenizer.json` has a `model`.
+    pub fn from_json(json: &[u8]) -> Result<TokTab, FormatError> {
+        #[derive(Deserialize)]
+        struct Kind {
+            config: Option<IgnoredAny>,
+            model: Option<IgnoredAny>,
+        }
+        let k: Kind = serde_json::from_slice(json).map_err(|e| FormatError::Inventory(format!("the tokenizer file: {e}")))?;
+        match (k.config, k.model) {
+            (Some(_), None) => TokTab::from_tekken_json(json),
+            (None, Some(_)) => tokenizer_json::read(json),
+            _ => Err(FormatError::Inventory("the tokenizer file is neither a tekken.json nor a tokenizer.json".into())),
+        }
+    }
+
     /// The bytes of the regular token of rank `r`.
     pub fn token(&self, rank: u32) -> &[u8] {
         &self.bytes[self.offsets[rank as usize] as usize..self.offsets[rank as usize + 1] as usize]
@@ -117,9 +178,9 @@ impl TokTab {
             if s.token_str.len() > SPECIAL_TEXT_MAX {
                 return Err(FormatError::Inventory(format!("tekken.json: special token {i} longer than {SPECIAL_TEXT_MAX} bytes")));
             }
-            specials.push(Special { id: s.rank, is_control: s.is_control, text: s.token_str.clone() });
+            specials.push(Special { id: s.rank, is_control: s.is_control, is_text: false, text: s.token_str.clone() });
         }
-        Ok(TokTab { offsets, bytes, specials, pattern: tk.config.pattern })
+        Ok(TokTab { layout: IdLayout::SpecialsFirst, offsets, bytes, specials, pattern: tk.config.pattern })
     }
 
     /// `64 + 4·(n_regular + 1) + Σ token bytes + 64·n_special + pattern bytes`.
@@ -134,7 +195,7 @@ impl TokTab {
         let pattern_off = specials_off + SPECIAL_RECORD_BYTES * self.specials.len();
         let mut b = vec![0u8; self.encoded_len()];
         b[0..8].copy_from_slice(&MAGIC);
-        b[8..12].copy_from_slice(&VERSION.to_le_bytes());
+        b[8..12].copy_from_slice(&self.layout.version().to_le_bytes());
         b[12..16].copy_from_slice(&self.n_regular().to_le_bytes());
         b[16..20].copy_from_slice(&self.n_special().to_le_bytes());
         b[20..24].copy_from_slice(&self.max_token_bytes().to_le_bytes());
@@ -150,7 +211,7 @@ impl TokTab {
         for (i, s) in self.specials.iter().enumerate() {
             let r = &mut b[specials_off + SPECIAL_RECORD_BYTES * i..specials_off + SPECIAL_RECORD_BYTES * (i + 1)];
             r[0..4].copy_from_slice(&s.id.to_le_bytes());
-            r[4..6].copy_from_slice(&(s.is_control as u16).to_le_bytes());
+            r[4..6].copy_from_slice(&(s.is_control as u16 | (s.is_text as u16) << 1).to_le_bytes());
             r[6..8].copy_from_slice(&(s.text.len() as u16).to_le_bytes());
             r[8..8 + s.text.len()].copy_from_slice(s.text.as_bytes());
         }
@@ -165,9 +226,7 @@ impl TokTab {
         if b.len() < HEADER_BYTES || b[0..8] != MAGIC {
             return Err(bad("bad magic"));
         }
-        if u32_at(b, 8) != VERSION {
-            return Err(bad("unsupported version"));
-        }
+        let Some(layout) = IdLayout::of_version(u32_at(b, 8)) else { return Err(bad("unsupported version")) };
         if crc32c(&b[HEADER_BYTES..]) != u32_at(b, 60) {
             return Err(FormatError::Checksum("META_TOKTAB toktab_crc32c".into()));
         }
@@ -190,10 +249,21 @@ impl TokTab {
                 return Err(bad("special token text too long"));
             }
             let text = std::str::from_utf8(&r[8..8 + len]).map_err(|_| bad("special token is not UTF-8"))?;
-            specials.push(Special { id: u32_at(r, 0), is_control: r[4] & 1 == 1, text: text.to_string() });
+            let flags = u16::from_le_bytes([r[4], r[5]]);
+            if flags > if layout == IdLayout::SpecialsFirst { 1 } else { 2 } {
+                return Err(bad("unknown flags of a special token"));
+            }
+            specials.push(Special { id: u32_at(r, 0), is_control: flags & 1 != 0, is_text: flags & 2 != 0, text: text.to_string() });
+        }
+        let placed = match layout {
+            IdLayout::SpecialsFirst => specials.iter().enumerate().all(|(i, s)| s.id as usize == i),
+            IdLayout::RegularFirst => specials.first().is_none_or(|s| s.id as usize >= n_regular) && specials.windows(2).all(|w| w[0].id < w[1].id),
+        };
+        if !placed {
+            return Err(bad("special token ids out of place"));
         }
         let pattern = std::str::from_utf8(&b[po..]).map_err(|_| bad("pattern is not UTF-8"))?.to_string();
-        Ok(TokTab { offsets, bytes: b[bo..so].to_vec(), specials, pattern })
+        Ok(TokTab { layout, offsets, bytes: b[bo..so].to_vec(), specials, pattern })
     }
 }
 
@@ -240,6 +310,37 @@ mod tests {
         let mut bad = b.clone();
         bad[81] ^= 1;
         assert!(matches!(TokTab::decode(&bad), Err(FormatError::Checksum(_))));
+        assert_eq!((t.layout, t.first_regular(), t.vocab_size()), (IdLayout::SpecialsFirst, 2, 5));
+    }
+
+    /// The table of a `tokenizer.json`: the version says that ids are ranks, and the special tokens'
+    /// records which ids they have.
+    #[test]
+    fn version_2_has_the_regular_tokens_first() {
+        let special = |id, is_text: bool, text: &str| Special { id, is_control: !is_text, is_text, text: text.into() };
+        let t = TokTab {
+            layout: IdLayout::RegularFirst,
+            specials: vec![special(3, false, "<|end|>"), special(7, true, "<|sep|>")],
+            ..TokTab::from_tekken_json(small_json().as_bytes()).unwrap()
+        };
+        assert_eq!((t.first_regular(), t.n_regular(), t.vocab_size()), (0, 3, 8), "ids 4 to 6 have no token");
+        let b = t.encode();
+        assert_eq!((u32_at(&b, 8), &b[84 + 4..84 + 6], &b[84 + 64 + 4..84 + 64 + 6]), (2, &[1u8, 0][..], &[2u8, 0][..]));
+        assert_eq!(TokTab::decode(&b).unwrap(), t);
+
+        // The reasons a table is refused, each with a right checksum.
+        let refusal = |change: &dyn Fn(&mut Vec<u8>)| {
+            let mut b = b.clone();
+            change(&mut b);
+            let crc = crc32c(&b[HEADER_BYTES..]);
+            b[60..64].copy_from_slice(&crc.to_le_bytes());
+            TokTab::decode(&b).unwrap_err().to_string()
+        };
+        assert!(refusal(&|b| b[8] = 3).contains("unsupported version"));
+        assert!(refusal(&|b| b[8] = 1).contains("flags"), "version 1 has no tokens that decode to their text");
+        assert!(refusal(&|b| b[84 + 4] = 4).contains("flags"));
+        assert!(refusal(&|b| b[84] = 2).contains("out of place"), "the id of a regular token");
+        assert!(refusal(&|b| b[84 + 64] = 3).contains("out of place"), "the same id twice");
     }
 
     #[test]

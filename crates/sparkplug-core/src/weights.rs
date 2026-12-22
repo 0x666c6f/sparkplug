@@ -58,10 +58,33 @@ pub enum TensorRole {
     AttnOproj = 0x0081,
     /// RAW_F32 `[head_dim / 2]`: the RoPE inverse frequencies, scaling included (global).
     RopeInvFreq = 0x0082,
+    /// The gated residual before a mixer (Qwen4 MoE, ADR-014 §3.1; WEIGHT_FORMAT.md §4.6 has the
+    /// shapes of this role and of those below). `W_in`, then a row per stream for its gain.
+    ResidMixerMixIn = 0x00A0,
+    /// `W_out`: row `b·i + s` weighs element `i` of stream `s` of `b`.
+    ResidMixerMixOut = 0x00A1,
+    ResidFfnMixIn = 0x00A2,
+    ResidFfnMixOut = 0x00A3,
+    /// The last mix, before the head: it has no gains.
+    FinalMixIn = 0x00A4,
+    FinalMixOut = 0x00A5,
+    /// The norm weights of a q head and of a k head, in the row order of `ATTN_QKV`.
+    AttnQkNorm = 0x00A6,
+    /// The sparse attention's index: its q heads, then its key.
+    AttnIdxQk = 0x00A7,
+    AttnIdxNorm = 0x00A8,
+    /// The n-gram layer: a key per stream and the value they share, from a token's rows of the table.
+    NgramProj = 0x00A9,
+    NgramNorms = 0x00AA,
+    NgramConv = 0x00AB,
+    NgramTable = 0x00AC,
+    /// The draft layer's projections of the next token's embedding and of the streams.
+    DraftProj = 0x00AD,
+    DraftNorms = 0x00AE,
 }
 
 impl TensorRole {
-    pub const ALL: [TensorRole; 43] = [
+    pub const ALL: [TensorRole; 58] = [
         TensorRole::EmbedTok,
         TensorRole::FinalNorm,
         TensorRole::ResidMixerNorm,
@@ -105,6 +128,21 @@ impl TensorRole {
         TensorRole::AttnQkv,
         TensorRole::AttnOproj,
         TensorRole::RopeInvFreq,
+        TensorRole::ResidMixerMixIn,
+        TensorRole::ResidMixerMixOut,
+        TensorRole::ResidFfnMixIn,
+        TensorRole::ResidFfnMixOut,
+        TensorRole::FinalMixIn,
+        TensorRole::FinalMixOut,
+        TensorRole::AttnQkNorm,
+        TensorRole::AttnIdxQk,
+        TensorRole::AttnIdxNorm,
+        TensorRole::NgramProj,
+        TensorRole::NgramNorms,
+        TensorRole::NgramConv,
+        TensorRole::NgramTable,
+        TensorRole::DraftProj,
+        TensorRole::DraftNorms,
     ];
 
     pub fn from_u16(v: u16) -> Option<TensorRole> {
@@ -119,6 +157,8 @@ pub enum TensorFormat {
     RawBf16 = 1,
     RawF32 = 2,
     RawU32 = 3,
+    /// E4M3 codes with one scale for the whole tensor: `aux` holds its FP32 bits.
+    RawE4M3 = 4,
     Int4G32T16 = 16,
     Mxfp8T16 = 17,
     W25Q2 = 18,
@@ -128,12 +168,15 @@ pub enum TensorFormat {
     /// An `MXFP4` expert record followed by its scales in MXFP4-S2 form: a base exponent and
     /// 2-bit deltas per row (ADR-013, crate `sparkplug-mxfp4s2`).
     Mxfp4S2 = 22,
+    /// A SwiGLU expert's E4M3 codes as released, with an FP32 scale per block of 128 × 128
+    /// ([`crate::layouts::fp8_expert_decode`]).
+    Fp8B128 = 23,
 }
 
 impl TensorFormat {
     pub fn from_u16(v: u16) -> Option<TensorFormat> {
         use TensorFormat::*;
-        [RawBf16, RawF32, RawU32, Int4G32T16, Mxfp8T16, W25Q2, Mxfp4, Q2G64Codes, Q2G64Params, Mxfp4S2].into_iter().find(|f| *f as u16 == v)
+        [RawBf16, RawF32, RawU32, RawE4M3, Int4G32T16, Mxfp8T16, W25Q2, Mxfp4, Q2G64Codes, Q2G64Params, Mxfp4S2, Fp8B128].into_iter().find(|f| *f as u16 == v)
     }
 
     pub fn name(self) -> &'static str {
@@ -142,6 +185,7 @@ impl TensorFormat {
             RawBf16 => "RAW_BF16",
             RawF32 => "RAW_F32",
             RawU32 => "RAW_U32",
+            RawE4M3 => "RAW_E4M3",
             Int4G32T16 => "INT4G32_T16",
             Mxfp8T16 => "MXFP8_T16",
             W25Q2 => "W25Q2",
@@ -149,6 +193,7 @@ impl TensorFormat {
             Q2G64Codes => "Q2G64_CODES",
             Q2G64Params => "Q2G64_PARAMS",
             Mxfp4S2 => "MXFP4_S2",
+            Fp8B128 => "FP8B128",
         }
     }
 
@@ -157,7 +202,7 @@ impl TensorFormat {
     }
 
     pub fn is_expert(self) -> bool {
-        matches!(self, TensorFormat::W25Q2 | TensorFormat::Mxfp4 | TensorFormat::Mxfp4S2)
+        matches!(self, TensorFormat::W25Q2 | TensorFormat::Mxfp4 | TensorFormat::Mxfp4S2 | TensorFormat::Fp8B128)
     }
 }
 
@@ -279,12 +324,15 @@ mod tests {
         assert_eq!(TensorRole::from_u16(0x0057), Some(TensorRole::MoeExperts));
         assert_eq!(TensorRole::from_u16(0x0099), None);
         assert_eq!(TensorFormat::from_u16(18), Some(TensorFormat::W25Q2));
-        assert_eq!(TensorFormat::from_u16(4), None);
+        assert_eq!(TensorFormat::from_u16(5), None);
         assert!(TensorFormat::Mxfp8T16.is_tiled() && TensorFormat::Mxfp4.is_expert());
         assert_eq!(TensorRole::from_u16(0x0075), Some(TensorRole::MtpFc3Tap));
         assert_eq!(TensorRole::from_u16(0x0076), Some(TensorRole::MtpTaps));
         assert_eq!(TensorFormat::from_u16(22), Some(TensorFormat::Mxfp4S2));
         assert!(TensorFormat::Mxfp4S2.is_expert() && !TensorFormat::Mxfp4S2.is_tiled());
         assert_eq!(TensorFormat::Mxfp4S2.name(), "MXFP4_S2");
+        assert_eq!((TensorRole::from_u16(0x00A0), TensorRole::from_u16(0x00AE)), (Some(TensorRole::ResidMixerMixIn), Some(TensorRole::DraftNorms)));
+        assert_eq!((TensorFormat::from_u16(4), TensorFormat::from_u16(23)), (Some(TensorFormat::RawE4M3), Some(TensorFormat::Fp8B128)));
+        assert!(TensorFormat::Fp8B128.is_expert() && !TensorFormat::RawE4M3.is_expert() && !TensorFormat::RawE4M3.is_tiled());
     }
 }

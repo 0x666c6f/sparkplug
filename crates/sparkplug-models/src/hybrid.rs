@@ -1,9 +1,9 @@
 //! `HybridArch`: the GDP / DSA / latent-MoE hybrid as a program over K01–K14
 //! (ARCHITECTURE.md §3.2, CUDA_KERNELS.md §4).
 //!
-//! One implementation serves NemoChonk-Nano and the tiny fixture: the block structure is read from
-//! the artifact's tensor inventory (which roles exist for which layer) and the dimensions from its
-//! `params.json`, so both architectures run the same program.
+//! One implementation serves NemoChonk-Nano and the tiny fixture: the block structure and the
+//! dimensions come from the artifact's `params.json`, so both architectures run the same program, and
+//! an artifact without one of the tensors they call for does not open.
 //!
 //! M2 adds the windows of `1 + K` rows, the MTP drafter ([`MtpPlan`]: one DSA + latent-MoE block
 //! behind the trunk, with its own KV layer and a draft head over a shortlist) and the Q2 screen of
@@ -21,6 +21,8 @@ use sparkplug_core::layouts::q2_gather_rows;
 use sparkplug_core::numerics::{bf16_slice_to_f32, sigmoid};
 use sparkplug_core::reference::k13::{DRAFT_SCREEN_BLOCKS, DRAFT_SCREEN_CAP, DRAFT_SCREEN_MAX_D, DRAFT_SCREEN_MAX_VOCAB};
 use sparkplug_core::weights::{MetaKind, TensorFormat, TensorRole, TensorView, WeightStore, LAYER_GLOBAL};
+
+use crate::check_tensors;
 
 /// The largest context any hybrid model is served at in M0.
 pub const MAX_CONTEXT_CAP: u32 = 524_288;
@@ -146,6 +148,39 @@ impl HybridDims {
     }
 }
 
+/// The blocks of `hybrid_layer_pattern`, one character per sublayer of the checkpoint
+/// (WEIGHT_FORMAT.md §4.2): `M` a GDP mixer or `*` a DSA mixer, then the block's FFN if it has one,
+/// `-` a dense MLP or `E` a latent MoE.
+fn blocks_from_params(json: &[u8]) -> Result<Vec<BlockPlan>, ArchError> {
+    let v: Value = serde_json::from_slice(json).map_err(|e| ArchError::BadShape(format!("params.json: {e}")))?;
+    let pattern = v["hybrid_layer_pattern"].as_str().ok_or_else(|| ArchError::BadShape("params.json: no hybrid_layer_pattern".into()))?;
+    let (mut blocks, mut gdp, mut dsa) = (Vec::<BlockPlan>::new(), 0, 0);
+    for (i, c) in pattern.chars().enumerate() {
+        let mixer = match c {
+            'M' => {
+                gdp += 1;
+                MixerKind::Gdp { ordinal: gdp - 1 }
+            }
+            '*' => {
+                dsa += 1;
+                MixerKind::Dsa { kv_layer: dsa - 1 }
+            }
+            '-' | 'E' => {
+                let block = blocks.last_mut().filter(|b| b.ffn == FfnKind::None);
+                let block = block.ok_or_else(|| ArchError::BadShape(format!("params.json: pattern {pattern:?}: an FFN at {i} without a mixer")))?;
+                block.ffn = if c == '-' { FfnKind::Dense } else { FfnKind::Moe };
+                continue;
+            }
+            _ => return Err(ArchError::Unsupported(format!("params.json: pattern {pattern:?}: unknown sublayer {c:?}"))),
+        };
+        blocks.push(BlockPlan { index: blocks.len() as u16, mixer, ffn: FfnKind::None });
+    }
+    if blocks.is_empty() || blocks.len() >= LAYER_GLOBAL as usize {
+        return Err(ArchError::BadShape(format!("params.json: a pattern of {} blocks", blocks.len())));
+    }
+    Ok(blocks)
+}
+
 /// Adaptive routing configuration as the program applies it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Routing {
@@ -185,51 +220,24 @@ pub struct HybridArch {
 }
 
 impl HybridArch {
-    /// Reads the block structure from the store's inventory and the dimensions from its params.
+    /// Reads the block structure and the dimensions from the store's params, and checks that every
+    /// tensor they call for is there. What a conversion leaves out by choice is read off the
+    /// inventory: the Q2 screen, and the draft head with its shortlist (`convert --shortlist`),
+    /// without which the model runs at K = 0. Half of either is an error.
     pub fn from_store(store: &dyn WeightStore, routing: Routing) -> Result<HybridArch, ArchError> {
         let params = store.metadata(MetaKind::Params).ok_or_else(|| ArchError::MissingTensor("params.json metadata".into()))?;
         let dims = HybridDims::from_params(params)?;
-        let has = |role: TensorRole, layer: u16| store.tensor(role, Some(layer)).is_ok();
-        let (mut blocks, mut gdp, mut dsa) = (vec![], 0, 0);
-        for index in 0..LAYER_GLOBAL {
-            if !has(TensorRole::ResidMixerNorm, index) {
-                break;
-            }
-            let mixer = if has(TensorRole::GdpWqkvGate, index) {
-                gdp += 1;
-                MixerKind::Gdp { ordinal: gdp - 1 }
-            } else if has(TensorRole::DsaQkv, index) {
-                dsa += 1;
-                MixerKind::Dsa { kv_layer: dsa - 1 }
-            } else {
-                return Err(ArchError::MissingTensor(format!("block {index} has neither a GDP nor a DSA mixer")));
-            };
-            let ffn = if has(TensorRole::MlpW1, index) {
-                FfnKind::Dense
-            } else if has(TensorRole::MoeGate, index) {
-                FfnKind::Moe
-            } else {
-                FfnKind::None
-            };
-            blocks.push(BlockPlan { index, mixer, ffn });
-        }
-        if blocks.is_empty() {
-            return Err(ArchError::MissingTensor("no blocks in the artifact".into()));
-        }
+        let blocks = blocks_from_params(params)?;
+        let dsa = blocks.iter().filter(|b| matches!(b.mixer, MixerKind::Dsa { .. })).count() as u32;
         if dsa > 16 {
             return Err(ArchError::Unsupported(format!("{dsa} DSA layers (at most 16)")));
         }
-        // The drafter's tensors carry the layer value after the last block. Without all of them, or
-        // without a KV layer left for it, the model runs at K = 0.
+        // The drafter's tensors carry the layer value after the last block. Without a KV layer left
+        // for it, the model runs at K = 0 too.
         let ml = blocks.len() as u16;
-        let mtp_roles = [TensorRole::MtpNorms, TensorRole::MtpEagle, TensorRole::DsaQkv, TensorRole::MtpIdxNorms, TensorRole::MoeGate, TensorRole::MoeExperts];
-        let mtp = match (store.tensor(TensorRole::MtpDraftHead, Some(ml)), store.tensor(TensorRole::MtpShortlistIds, Some(ml))) {
-            (Ok(head), Ok(_)) if dsa < 16 && mtp_roles.iter().all(|&r| has(r, ml)) => {
-                Some(MtpPlan { layer: ml, kv_layer: dsa, shortlist: head.desc.dims()[0] })
-            }
-            _ => None,
-        };
-        let screen = store.tensor(TensorRole::HeadQ2Codes, None).is_ok() && store.tensor(TensorRole::HeadQ2Params, None).is_ok();
+        let drafts = [TensorRole::MtpDraftHead, TensorRole::MtpShortlistIds].into_iter().find_map(|r| store.tensor(r, Some(ml)).ok());
+        let mtp = drafts.filter(|_| dsa < 16).map(|t| MtpPlan { layer: ml, kv_layer: dsa, shortlist: t.desc.shape[0] });
+        let screen = [TensorRole::HeadQ2Codes, TensorRole::HeadQ2Params].into_iter().any(|r| store.tensor(r, None).is_ok());
         let id = store.arch_id();
         // Version 1's windows: the MTP drafter's two drafts, or row 0 alone without it.
         let window = WindowLimits { max_k: if mtp.is_some() { WindowLimits::V1.max_k } else { 0 }, ..WindowLimits::V1 };
@@ -245,7 +253,9 @@ impl HybridArch {
             eos: 2,
             dialect: ChatDialect::MistralV15,
         };
-        Ok(HybridArch { id, spec, dims, blocks, routing, mtp, screen, window })
+        let arch = HybridArch { id, spec, dims, blocks, routing, mtp, screen, window };
+        check_tensors(&arch, store)?;
+        Ok(arch)
     }
 
     /// The architecture with windows of up to `w.max_k` drafts over a state ring of
@@ -472,6 +482,7 @@ impl ModelArch for HybridArch {
         if recipe != weights.recipe() {
             return Err(ArchError::Unsupported(format!("binding recipe {} to an artifact of recipe {}", recipe.name(), weights.recipe().name())));
         }
+        check_tensors(self, weights)?;
         let get = |role: TensorRole, layer: Option<u16>| -> Result<TensorView<'_>, ArchError> {
             weights.tensor(role, layer).map_err(|e| ArchError::MissingTensor(format!("{role:?} layer {layer:?}: {e}")))
         };

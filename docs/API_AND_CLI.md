@@ -38,11 +38,11 @@ the command line a boolean flag takes no value. Sizes accept a plain byte count 
 | 0 | success |
 | 1 | unclassified failure |
 | 2 | usage error (bad flag, bad value, missing file argument) |
-| 3 | invalid artifact (magic, version, checksum, truncated, wrong architecture or recipe) |
+| 3 | invalid artifact (magic, version, checksum, truncated, wrong architecture or recipe, a tensor missing or not the one its parameters call for) |
 | 4 | device unsupported or CUDA initialisation failed |
 | 5 | insufficient memory for the requested configuration |
 | 6 | I/O error |
-| 7 | conversion source mismatch (shape, dtype, count or magic differs from what the architecture declares) |
+| 7 | conversion source mismatch (shape, dtype, count or magic differs from what the architecture declares, a weight is NaN or infinite, or a quantisation scale does not fit its weights) |
 | 8 | verification or gate failed (`convert --verify`, `bench --gate`) |
 | 9 | device fault during serving: a device error, a non-finite logit or a crash of the engine, while answering requests, while draining, or in the `--warmup` step |
 | 130 / 143 | terminated by SIGINT / SIGTERM after a second signal |
@@ -244,32 +244,65 @@ tier and the full configuration, so that two reports are comparable or visibly n
 
 ```
 sparkplug convert --from-safetensors DIR [--w25 FILE] [--shortlist FILE.json] [--recipe NAME] -o OUT.splug [flags]
+sparkplug convert --base BASE.splug --eagle3 DRAFTER.safetensors -o OUT.splug [--eagle3-fc F] [--eagle3-taps L0,L1,LAST] [flags]
 sparkplug convert --verify  FILE.splug
 sparkplug convert --inspect FILE.splug [--json]
 ```
 
-Specified in [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §8. CPU only.
+Specified in [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §8. CPU only. The output is written under a temporary
+name beside `OUT.splug` and renamed once it has verified: a conversion that fails changes nothing.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--from-safetensors DIR` | required | checkpoint directory (`params.json`, `tekken.json`, `consolidated-*.safetensors`; for a dense GQA model also Hugging Face's `config.json`, `tekken.json`, `model-*.safetensors`, [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.4) |
+| `--from-safetensors DIR` | required | checkpoint directory (`params.json`, `tekken.json`, `consolidated-*.safetensors`; for a dense GQA model also Hugging Face's `config.json`, `tekken.json`, `model-*.safetensors`, [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.4; for Muse-Glimmer its `tokenizer.json` instead of a `tekken.json`, §4.5; for Qwen4 MoE the FP8 release, whose tokenizer is `tokenizer-compat/tokenizer.json`, §4.6) |
 | `--w25 FILE` | required for recipe `w25-int4-mxfp8` | CHW25V01 routed-expert file |
 | `--shortlist FILE.json` | none | draft-head shortlist; without it the artifact supports only K = 0 |
-| `--recipe auto\|w25-int4-mxfp8\|mxfp4\|int4` | `auto` | `auto`: `int4` for a checkpoint without routed experts (dense GQA), `w25-int4-mxfp8` otherwise; `int4` is refused for the hybrid, the others for a dense checkpoint |
+| `--recipe auto\|w25-int4-mxfp8\|mxfp4\|int4\|int4-fp8` | `auto` | `auto`: `int4` for a checkpoint without routed experts (dense GQA), `int4-fp8` for Qwen4 MoE, `w25-int4-mxfp8` for the hybrid; a recipe of another model is refused |
 | `-o`, `--output FILE.splug` | required | must end in `.splug` |
 | `--threads N` | all cores | worker pool size |
 | `--dry-run` | off | print the layout plan and byte budget; write nothing |
 | `--reproducible` | off | deterministic `uuid` and zero timestamp |
-| `--no-verify` | off | skip the verification pass after writing |
+| `--no-verify` | off | skip the verification pass; refused together with `--force` when the output exists |
 | `--no-q2-screen` | off | omit the Q2 screen (the engine then always uses the full head) |
-| `--force` | off | overwrite an existing output |
-| `--verify FILE.splug` | | verify an existing artifact (all checksums, padding, tokenizer table, sampled dequantisation where sources are given); exit 0 or 8 |
+| `--force` | off | replace an existing output, once the new artifact has verified under a temporary name: on any failure the old one stays ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §8.2) |
+| `--verify FILE.splug` | | verify an existing artifact (every tensor its parameters call for, all checksums, padding, finite values, the tokenizer and its table, sampled dequantisation where sources are given); exit 0 or 8 |
 | `--inspect FILE.splug` | | print header, sections, tensors, provenance |
+| `--json` | off | JSON output for `--inspect`, `--dry-run` and `--eagle3` |
 
 ```
 sparkplug convert --from-safetensors ~/hf/nemochonk-nano \
     --w25 ~/spark-cu/moe_wht64_ldlq_225.bin --shortlist shortlist_union_fr_44800.json \
     -o nemochonk-nano.splug
+```
+
+**Grafting an EAGLE-3 drafter** ([ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §2.6,
+§8.7). `--eagle3` takes a SafeTensors file of an MTP block under the Hugging Face names, for example
+`andginja/Mistral-5-Nano-95B-A7B-EAGLE3-3Tap`'s `eagle3_v7_stock_wild_full3600.safetensors`, with
+(3-tap) or without (plain) `mtp_fc_3tap.weight`. The output is `--base` with that MTP block: every
+other section is copied byte for byte and keeps its digest. A 3-tap drafter adds `mtp.eagle3.fc_3tap`
+and `mtp.eagle3.taps`, and the provenance records the file's SHA-256 and training metadata. It takes
+`-o`, `--threads`, `--dry-run`, `--reproducible`, `--no-verify`, `--force` and `--json`, and conflicts
+with the conversion's source flags.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--base FILE.splug` | required with `--eagle3` | the artifact whose trunk, head, embedding and experts the output keeps |
+| `--eagle3 FILE.safetensors` | | the drafter |
+| `--eagle3-fc int4\|mxfp8\|bf16` | `int4` | storage of `mtp_fc_3tap` (3-tap drafters only) |
+| `--eagle3-taps L0,L1,LAST` | `2,20,39` on a 40-block NemoChonk-Nano base, else required | the trunk layers the 3-tap drafter reads (3-tap drafters only) |
+| `--drop-base-cache` | off | drop the base's cached pages once copied; leave it off while a server maps the base |
+
+Exit codes: 2 for options that cannot work (including a 3-tap drafter without taps, and taps or
+`--eagle3-fc` given for a plain drafter); 3 for a damaged base; 6 for I/O, including an existing output
+without `--force` or with `--no-verify`; 7 for a drafter whose names, shapes or scales do not fit the
+base, or with a value that is not finite; 8 for a file that fails its verification, which leaves the
+output as it was. Verify a grafted artifact without `--from-safetensors`: its MTP tensors
+are no longer the checkpoint's.
+
+```
+sparkplug convert --base nemochonk-nano.splug \
+    --eagle3 ~/.cache/sparkplug-eagle3-3tap/5d434e0318b4f472a320b29fa1c497232aeb57e4/eagle3_v7_stock_wild_full3600.safetensors \
+    -o nemochonk-nano-eagle3.splug --reproducible
 ```
 
 ---
@@ -473,6 +506,41 @@ and the tokenizer accepts `low`, `high` and `max` only, so it refuses `"none"`. 
 what this text leaves out. Consecutive user messages, and consecutive assistant messages, are merged
 with `"\n\n"`. A system message right after an assistant message is refused. A prefix that carries
 reasoning keeps its trailing spaces ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §7).
+
+#### Muse-Glimmer and Qwen4
+
+The two stock models of [ADR-014](ADR-014-MUSE-QWEN4.md) have chat formats of their own, which
+`sparkplug_format::chat` renders: `ChatFormat::of` says which one an artifact's model speaks,
+`Request::from_json` reads the fields of §6.1 that a prompt is made of. **The server and the CLI do not call it
+yet:** for such a model the server puts the messages' bare text one after the other (`ChatDialect::Raw`), and
+`sparkplug run` starts a prompt with token 1 where the tokenizer has no `<s>`.
+
+```
+Muse-Glimmer  <|begin_of_text|><|start|>system<|message|>S<|eot|>
+              <|start|>user<|message|>…<|eot|>
+              <|start|>assistant to=self<|message|>reasoning<|eom|><|start|>assistant to=user<|message|>answer<|eot|>
+              <|start|>assistant to=NAME<|message|><atem:function_calls>…<|eot|><|start|>tool NAME<|message|>…<|eot|>
+              <|start|>assistant                                                    ← generation starts here
+Qwen4         <|im_start|>system\nReasoning effort is set to high.<|im_end|>\n      ← tools go into this message
+              <|im_start|>user\n…<|im_end|>\n
+              <|im_start|>assistant\n<think>reasoning</think>answer<tool_call>\n…</tool_call><|im_end|>\n
+              <|im_start|>assistant\n<think>                                        ← generation starts here
+```
+
+| | Muse-Glimmer | Qwen4 |
+|---|---|---|
+| Arbiter | `chat_template.jinja` (`4bc2b405`), run by transformers 5.27.1 | `encoding_qwen4.py` (`c93e56b8`), the model's own encoder; its jinja template tokenises some texts otherwise |
+| `S`, or the first system message | the model's own preamble, the date if one is given, the client's instructions, the tools, a JSON schema for the answer, the reasoning strength, the valid recipients | the effort, then the tools; the client's instructions are a message of their own |
+| `reasoning_effort` | `low` 8, `medium` 32, `high` 256, `xhigh` 512 (default); left out if the instructions name a strength | `off`, `low`, `high` (default), `xhigh`; `enable_thinking: false` is `off` |
+| What a text is tokenised with | everything up to the next control token | nothing: what the client wrote is tokenised apart from the format's words |
+| A generation ends on | `<\|eot\|>`, `<\|end_of_text\|>`; `<\|eom\|>` only ends a message | `<\|im_end\|>`, `<\|endoftext\|>` |
+
+`tests/chat.rs` of `sparkplug-format` holds both to their arbiters on 57 requests, 81 prompts and 13 refusals: the
+same segments, the same ids with the released tokenizers, and a refusal where the arbiter refuses `[TEST]`. Whatever a
+client spells, its text makes no control token; Muse-Glimmer's template also breaks `<|` in it into `< |`, and so does
+this one, since that is the prompt the model knows. **Refused by name:** images, audio and video (the artifacts hold
+the text models), unknown roles, and Muse-Glimmer's tool namespaces, deferred tools and message timestamps. The parser
+of the models' output (§6.5) is not written for either.
 
 ### 6.5 Parsing the model's output
 

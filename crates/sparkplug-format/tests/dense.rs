@@ -11,7 +11,7 @@ use sparkplug_core::{ArchId, ProfileEvidence, RecipeId};
 use sparkplug_format::convert::default_recipe;
 use sparkplug_format::convert::dense::{self as conv, rope_source_row, SourceLayout};
 use sparkplug_format::convert::safetensors::Checkpoint;
-use sparkplug_format::fixture::dense::{self as fx, Variant};
+use sparkplug_format::fixture::dense::{self as fx, ConfigStyle, RopeKind, Variant};
 use sparkplug_format::fixture::{self, D, HIDDEN, VOCAB};
 use sparkplug_format::{convert, dry_run, verify, Artifact, ConvertOptions, MemStore, VerifySources};
 
@@ -90,7 +90,7 @@ fn both_layouts_convert_to_one_payload_exactly() {
 #[test]
 fn tied_heads_and_llama3_scaling_convert() {
     let dir = tempfile::tempdir().unwrap();
-    let v = Variant { tied: true, llama3_rope: true, ..Variant::HF };
+    let v = Variant { tied: true, rope: RopeKind::Llama3, ..Variant::HF };
     let (ck, r) = build(dir.path(), v);
     let (_, native) = build(dir.path(), v.with_layout(SourceLayout::Consolidated));
     assert_eq!(r.payload_blake3, native.payload_blake3);
@@ -107,6 +107,68 @@ fn tied_heads_and_llama3_scaling_convert() {
     assert_eq!(f[7], (fx::ROPE_THETA.powf(-7.0 / 8.0) / 8.0) as f32);
     let params: Value = serde_json::from_slice(s.metadata(MetaKind::Params).unwrap()).unwrap();
     assert_eq!((params["tied_embeddings"].as_bool(), params["rope_scaling"]["rope_type"].as_str()), (Some(true), Some("llama3")));
+}
+
+/// One model, one artifact, however its file spells the rotation: transformers 4's top-level keys,
+/// transformers 5's `rope_parameters`, Mistral's `rope_theta` and `yarn`. The bases are not the
+/// 10,000 a reader that misses them falls back to.
+#[test]
+fn every_spelling_of_the_rotation_converts_to_one_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut payloads = std::collections::BTreeSet::new();
+    for rope in [RopeKind::Theta1M, RopeKind::Llama3, RopeKind::Yarn, RopeKind::YarnUnscaled] {
+        let native = Variant { rope, ..Variant::NATIVE };
+        let v4 = Variant { rope, ..Variant::HF };
+        let v5 = Variant { style: ConfigStyle::V5, ..v4 };
+        let built: Vec<_> = [native, v4, v5].map(|v| build(dir.path(), v).1).into();
+        let params: Vec<_> = built.iter().map(|r| MemStore::open(&r.output).unwrap().metadata(MetaKind::Params).unwrap().to_vec()).collect();
+        for i in 1..3 {
+            assert_eq!(params[i], params[0], "{rope:?}: canonical parameters");
+            assert_eq!(built[i].payload_blake3, built[0].payload_blake3, "{rope:?}");
+        }
+        assert!(built.iter().all(|r| r.verify.is_some()));
+        payloads.insert(built[0].payload_blake3);
+    }
+    assert_eq!(payloads.len(), 4, "four rotations, four payloads");
+}
+
+/// YaRN's attention factor multiplies the q and k rows of the source, and those only; without one
+/// the rows are the source's.
+#[test]
+fn yarn_scales_the_q_and_k_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let (q, kv) = (fx::Q_HEADS * fx::HEAD_DIM, fx::KV_HEADS * fx::HEAD_DIM);
+    let rows = q + 2 * kv;
+    let gain = (0.1 * 16f64.ln() + 1.0) as f32;
+    for (rope, gain) in [(RopeKind::Yarn, gain), (RopeKind::YarnUnscaled, 1.0)] {
+        let (ck, r) = build(dir.path(), Variant { rope, ..Variant::HF });
+        let s = MemStore::open(&r.output).unwrap();
+        let got = int4_decode(s.tensor(TensorRole::AttnQkv, Some(2)).unwrap().host, rows, D).dense();
+        let names: Vec<String> = ["q", "k", "v"].iter().map(|p| format!("model.layers.2.self_attn.{p}_proj.weight")).collect();
+        let src = stack(&Checkpoint::open(&ck).unwrap(), &names);
+        for (i, (g, w)) in got.iter().zip(&src).enumerate() {
+            let want = if i / D < q + kv { w * gain } else { *w };
+            // The scaled groups' steps round to BF16: 2^-9 of 10 steps at most (zero points 6..=9).
+            assert!((g - want).abs() <= want.abs() / 256.0, "{rope:?} row {} col {}: {g} vs {want}", i / D, i % D);
+        }
+        let prov: Value = serde_json::from_slice(s.metadata(MetaKind::Provenance).unwrap()).unwrap();
+        assert_eq!(prov["notes"].to_string().contains("attention factor"), gain != 1.0, "{}", prov["notes"]);
+        // Only the scaled rows can round.
+        assert_eq!(r.lossless_tensors, r.tensors - 2 - if gain != 1.0 { fx::LAYERS } else { 0 });
+    }
+}
+
+/// An artifact whose parameters were misread agrees with itself. Checked against its checkpoint it
+/// does not pass: this is how artifacts of the converter that skipped `rope_parameters` are found.
+#[test]
+fn verification_reads_the_parameters_of_the_checkpoint_again() {
+    let dir = tempfile::tempdir().unwrap();
+    // The same weights under the base that converter fell back to, and under their own.
+    let (_, misread) = build(dir.path(), Variant::HF);
+    let ck = fx::write_checkpoint(dir.path(), 7, Variant { rope: RopeKind::Theta1M, style: ConfigStyle::V5, ..Variant::HF }).unwrap();
+    verify(&misread.output, None).unwrap();
+    let m = verify(&misread.output, Some(&VerifySources { checkpoint: Some(ck), w25: None })).unwrap_err().to_string();
+    assert!(m.contains("rope_theta 10000.0 (the checkpoint: 1000000.0)") && m.contains("convert it again"), "{m}");
 }
 
 /// The dry run is the file the converter writes; `auto` recipes follow the checkpoint.
@@ -157,7 +219,7 @@ fn what_a_dense_checkpoint_cannot_be_is_refused() {
     let mut h = ConvertOptions::new(&hybrid.checkpoint, dir.path().join("hybrid.splug"));
     h.recipe = RecipeId::INT4;
     assert!(err(&h).contains("w25-int4-mxfp8 or mxfp4"));
-    // A Hugging Face tokenizer.json is not read: the Tekken file is required.
+    // A tokenizer.json has no tokens for the chat format of a plain dense artifact: the Tekken file is required.
     std::fs::remove_file(ck.join("tekken.json")).unwrap();
     let m = err(&o);
     assert!(m.contains("tekken.json") && m.contains("tokenizer.json"), "{m}");

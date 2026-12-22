@@ -7,15 +7,23 @@
 //!
 //! - [`arch`]: the taps and the dimensions;
 //! - [`inventory`]: the 25 tensors of the Hugging Face files, their payload layout, header checks;
+//! - [`sha256`]: the files' identity (the LFS object id the Hub publishes);
 //! - [`splug`]: HF tensor → sparkplug tensor and format, the conversion, the loader;
+//! - [`graft`]: a base `.splug` + a drafter file → a `.splug` with that drafter (`sparkplug convert
+//!   --base … --eagle3 …`);
+//! - [`fixture`]: synthetic drafters, drafter files and base artifacts for tests;
 //! - [`forward`]: the CPU reference: capture, fusion, block, head, chained drafts;
 //! - [`budget`]: the step's bytes for any K, `[ROOFLINE]` and `[ESTIMATE]` times.
 pub mod arch;
 pub mod budget;
+pub mod fixture;
 pub mod forward;
+pub mod graft;
 pub mod inventory;
+pub mod sha256;
 pub mod splug;
 
 pub use arch::{Eagle3Arch, TapPoint};
 pub use forward::{draft, BlockOut, DraftKv, DrafterWeights, Taps, TrunkRow};
-pub use splug::{convert, load, plan, Precision};
+pub use graft::{graft, GraftError, GraftOptions, GraftReport};
+pub use splug::{convert, load, plan, FcFormat, Precision};

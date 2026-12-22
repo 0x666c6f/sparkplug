@@ -3,7 +3,7 @@
 use sparkplug_core::layouts::up;
 use sparkplug_core::RecipeId;
 
-use super::inventory::{Dims, Planned, SecKey};
+use super::inventory::{Dims, LeftOut, Planned, SecKey};
 use crate::header::{ALIGN_SECTION, ALIGN_TENSOR, SECTION_ENTRY_BYTES, TENSOR_DESC_BYTES};
 use crate::tables::SectionKind;
 
@@ -43,12 +43,14 @@ pub struct Plan {
     pub payload_offset: u64,
     pub footer_offset: u64,
     pub file_bytes: u64,
+    /// What of the checkpoint does not go into the artifact.
+    pub left_out: Option<LeftOut>,
 }
 
 impl Plan {
     /// `meta` are the sizes of `params.json`, `tekken.json` and `META_TOKTAB`.
     pub fn layout(dims: Dims, recipe: RecipeId, mut tensors: Vec<Planned>, meta: [u64; 3]) -> Plan {
-        // Payload order of §3: TRUNK, HEAD, MTP, EMBED, then EXPERTS in block order.
+        // Payload order of §3: TRUNK, HEAD, MTP, EMBED, EXPERTS in block order, NGRAM.
         tensors.sort_by_key(|t| t.section);
         let mut keys: Vec<SecKey> = tensors.iter().map(|t| t.section).collect();
         keys.dedup();
@@ -87,13 +89,7 @@ impl Plan {
                 off += tensors[i].bytes;
                 i += 1;
             }
-            let (kind, index) = match key {
-                SecKey::Trunk => (SectionKind::Trunk, 0),
-                SecKey::Head => (SectionKind::Head, 0),
-                SecKey::Mtp => (SectionKind::Mtp, 0),
-                SecKey::Embed => (SectionKind::Embed, 0),
-                SecKey::Experts(b) => (SectionKind::Experts, b as u32),
-            };
+            let (kind, index) = key.kind_and_index();
             sections.push(PlannedSection { kind, index, key: Some(key), offset: start, bytes: off - start, tensors: i - first });
         }
         let footer_offset = up(off, page);
@@ -111,6 +107,7 @@ impl Plan {
             payload_offset,
             footer_offset,
             file_bytes: footer_offset + page,
+            left_out: None,
         }
     }
 
@@ -151,6 +148,9 @@ impl Plan {
             let name = if sec.kind == SectionKind::Experts { format!("EXPERTS[{}]", sec.index) } else { sec.kind.name().to_string() };
             let _ = writeln!(s, "{:<16} {:>16} {:>16} {:>8}", name, group(sec.offset), group(sec.bytes), sec.tensors);
         }
+        if let Some(l) = &self.left_out {
+            let _ = writeln!(s, "{}: {} tensors, {} B", l.what, l.tensors, group(l.bytes));
+        }
         let _ = writeln!(s, "footer offset {}", group(self.footer_offset));
         let _ = writeln!(s, "tensor bytes {}", group(self.tensor_bytes()));
         let _ = writeln!(
@@ -164,7 +164,7 @@ impl Plan {
     }
 
     pub fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut v = serde_json::json!({
             "arch": self.dims.arch.name(),
             "recipe": self.recipe.name(),
             "file_bytes": self.file_bytes,
@@ -179,7 +179,11 @@ impl Plan {
                 "name": t.name, "role": t.role as u16, "layer": t.layer, "format": t.format.name(),
                 "shape": t.shape, "offset": t.offset, "bytes": t.bytes,
             })).collect::<Vec<_>>(),
-        })
+        });
+        if let Some(l) = &self.left_out {
+            v["left_out"] = serde_json::json!({"what": l.what, "prefixes": l.prefixes, "tensors": l.tensors, "bytes": l.bytes});
+        }
+        v
     }
 }
 
