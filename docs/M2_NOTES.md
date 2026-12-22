@@ -459,7 +459,8 @@ screen, K = 2 still emits K = 0's tokens, and the drafts are the full draft head
 | 2 | mode 1 with an evict-first cache policy (`createpolicy`) |
 | 3 | a plain load |
 
-K03's decode kernels and K06's `k_expert_line` default to mode 2. The two Q2 screens keep mode 0, and
+K03's decode kernels and K06's `k_expert_line` default to mode 2. The two Q2 screens keep mode 0 (K13's took
+mode 2 later, §14), and
 prefill and K08's `k_expert` are unchanged. A family's mode is a build define (`SPK_L2HINT_{K03,K06,K13,L1}`)
 for A/B builds. G-D1 protocol:
 
@@ -862,3 +863,66 @@ The first explanation was another one: that 24 warps fill the registers of an SM
 experts' lane fits beside them. It was wrong. The build for 16 warps uses 118 to 122 registers a thread and
 fills an SM just as well. Held to 80 registers, 16 warps are as slow as 24 alone. At c4 (8 rows) 16 warps
 gained nothing (243.1 against 247.1), so up to eight rows it stays at 24.
+
+**The head screen has fewer warps a block** (`k_head_screen_rows`, K13). The shapes for up to 8, 12 and 24 rows
+spilled registers. Blocks of 12 warps, 8 at 24 rows, do not. A call alone went from 1,514 to 1,462 µs at 8
+rows, from 1,815 to 1,721 at 12 and from 3,615 to 3,264 at 24. The shape for 16 rows, that of c8, was
+already the best of those tried. In the server 0.05 to 0.35 ms of a step is within the noise.
+
+**Where a c8 step goes now** (nsys, the build of this section, 30 steps of eight slots at K = 1, host load 19). The
+step takes 37.7 ms, 41.4 before this section. Each kernel is given the time for which it holds its lane, so
+the lanes add up to more than the step:
+
+| Kernel | Launches / step | ms / step |
+|---|---:|---:|
+| `k_expert_batch_w1`, `_w2` (K06) | 56 | 20.40 |
+| `k_linear_u4_batch` (K03, INT4) | 126 | 15.61 |
+| `k_linear_fp16_batch` (K03) | 87 | 3.61 |
+| `k_gdp_step` (K09) | 32 | 3.57 |
+| `k_smqa_tc`, `k_smqa_merge` (K12) | 18 | 3.71 |
+| `k_head_screen_rows` (K13) | 1 | 1.76 |
+| K05 | 85 | 2.15 |
+| `k_dsa_scan`, `k_dsa_select` (K11) | 18 | 1.57 |
+| `k_linear_parts` | 164 | 0.99 |
+| `k_expert_line` (the drafter's) | 2 | 0.95 |
+
+Such a step reads 6.25 GB of weights and moves 0.70 GB of state and keys, 29.9 ms at 233 GB/s `[ESTIMATE]`. So
+about 8 ms are lost, and in no one place: about 1.2 in the in-projections, 0.8 in W2 of the experts, 0.7 in the
+head's screen, and the rest in the many small kernels.
+
+## 14. The memory kept busier
+
+What is left of a c1 step is mostly the memory's: on a calm host (nsys, load 5–18) it takes 18.2 ms, and the
+3.8 GB it moves take 16.3 ms at 233 GB/s `[ESTIMATE]`. The changes here therefore look for the places where the
+memory waits. They were measured on a calm host, with the other lanes' builds held back, because a busy one
+hides differences of this size.
+
+**The head screen reads its parameters by the line** (K13; [CUDA_KERNELS.md](CUDA_KERNELS.md)). A call with its
+rescore, alone, in turn with 6d795e7, medians of three (load 6–7):
+
+| Rows | 6d795e7 | by the line |
+|---:|---:|---:|
+| 1 | 1,127 µs | 1,064 µs |
+| 3 | 1,194 µs | 1,098 µs |
+| 8 (the screen alone) | 1,408 µs | 1,281 µs |
+
+At c1 (the G-D1 protocol, four runs each in turn, load 2–6) the median went from 117.4 to 118.1 tok/s including
+TTFT, and ITL p50 from 18.02 to 17.94 ms.
+
+**K03 asks for its weights later, but starts asking earlier** (`k_linear_u4_batch`, the INT4 layers of 5 to 24
+rows). A warp stays four groups ahead of its loads instead of 16 to 23. Alone, that takes 9% off an in-projection
+of 16 rows (174.5 → 158.6 µs, launches on twelve copies of the matrix in turn). In the step it first gained
+nothing. The old kernel asked for 16 groups before it waited for the norm, and the new one only for the first
+four or eight, so what it won at the end it lost at the start. With 16 groups before the wait and four after it,
+the time from the end of the norm to the end of the in-projection became (nsys, medians over a step's blocks, two
+runs each in turn, load 3–8):
+
+| | before | now |
+|---|---:|---:|
+| c8 (16 rows), blocks without experts | 169–171 µs | 156–157 µs |
+| c8, blocks with experts | 173–174 µs | 166 µs |
+| c4 (8 rows), all GDP blocks | 158–160 µs | 148–150 µs |
+
+Through the server, together with the head screen's change, in turn with 6d795e7 (three runs each, medians, load
+1.6–2.8): c4 253.0 → 256.2 and c8 350.8 → 353.5 decode tok/s. A harness that launches one kernel after the other
+has no norm before it and no wait, and could not show the difference.

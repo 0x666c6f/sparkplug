@@ -62,7 +62,7 @@ struct SpkRt {
 #define SPK_EXPERT_NEXT_BYTES 128
 #define SPK_PICK_PARTS 64
 #define SPK_PICK_ROWS 8
-#define SPK_SCREEN_MAX_BLOCKS 1024 /* screen blocks of 64 tiles: heads up to 1,048,576 rows */
+#define SPK_SCREEN_MAX_BLOCKS 1093 /* screen blocks of 60 tiles: heads up to 1,048,576 rows */
 #define SPK_SCREEN_TMAX 4096       /* rows >= the collect bound one call keeps per activation row */
 #define SPK_SCREEN_SCRATCH_BYTES (1024u * 1024u)
 #define SPK_LINEAR_PARTS_BYTES (4u * SPK_STEP_ROWS * 16u * 2304u) /* f32: the rows of 2,304 tiles × column ranges */

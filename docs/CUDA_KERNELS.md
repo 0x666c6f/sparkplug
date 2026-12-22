@@ -325,6 +325,11 @@ and leaves the range's sums in a scratch buffer (`rt->linear_parts`). A second, 
   (`time_the_int4_layers_of_a_step`).
   With 16 warps held to 80 registers the times are those of 24 warps, so it is the registers that count. Rows
   above 16 have always had 16 warps.
+- A warp asks L2 for its first 16 groups before the wait, while the grids before this one still compute, and
+  from then on for the group four after the one it computes. It used to stay 16 to 23 groups ahead. The likely
+  reason why less is better: whatever has been asked for early still has to be computed at the end of the
+  launch, when there is nothing left to ask for and the memory stands still. Asking for 4 or 8 groups before the
+  wait instead of 16 loses part of the gain again, because the time under the norm and the staging is free.
 - `k_linear_fp16_batch` is for MXFP8, and for `[3072 × 12288]`, which has too many columns for that path.
 - A window that `k_linear_u4_rows` cannot stage takes `k_linear_u4_batch` as well: the drafter's `eagle`
   `[3072 × 6144]`, which would need 120 KB at three rows. It used to be streamed twice (two rows, then
@@ -805,15 +810,24 @@ the candidate ids and `ctl` byte for byte, and the candidates' logits bit for bi
 
 | Launch | Does | Grid |
 |---|---|---|
-| `k_head_screen` | `approx` of every row: the 4 FP16 values of a row and group from `q2_half` and `q2_decode`'s multiply-then-add, times the FP32 activation staged in shared memory, one `fmaf` chain per (row, activation row) in column order from −0.0 (the reference's sequential sum); the block maxima | ⌈tiles / 64⌉ × 512, two blocks per SM; the next group's weights prefetched in registers |
+| `k_head_screen` | `approx` of every row: the 4 FP16 values of a row and group from `q2_half` and `q2_decode`'s multiply-then-add, times the FP32 activation staged in shared memory, one `fmaf` chain per (row, activation row) in column order from −0.0 (the reference's sequential sum); the block maxima | ⌈tiles / 60⌉ × 480, two blocks per SM; the next group's codes and the next line of parameters are in flight in registers |
 | `k_head_collect` | per row: best = the largest block maximum, the `min_rank`-th largest block maximum bounds the rank floor from below; appends every row with `approx ≥ min(best − margin, that bound)` | (16, rows) × 1024 |
 | `k_head_order` | sorts the appended rows by (approx descending, id ascending) — a bitonic sort in shared memory for up to 4,096, otherwise a bisection for the cut and a sort of what is above it — and keeps the reference's candidates: the first `min_rank`, then all with `approx ≥ best − margin`; cut to `cap` with `SCREEN_OVERFLOW` | rows × 1024 |
 | rescore | exact logits of the candidates: the L1 rescore kernels, moved to `kernels/head_rescore.cuh` and shared | as L1 |
 
-Per call at the LM head's shape, 16 candidates, the device to itself: 1.21 ms for one row and 1.25 ms
-for three, against 2.16 / 2.19 ms for `head_int4_full` (`time_the_head_screen`, ignored timing aid).
-The screen streams the 251.7 MB at about 201 GB/s. A NaN activation is a `NUMERIC_FAULT`, as is a
+Per call at the LM head's shape, 16 candidates, the device to itself: 1.06 ms for one row and 1.10 ms
+for three, against 2.1 ms for `head_int4_full` (`time_the_head_screen`, ignored timing aid; host load 6–7).
+The screen streams the 251.7 MB at about 230 GB/s. A NaN activation is a `NUMERIC_FAULT`, as is a
 non-finite exact logit.
+
+**Parameters by the line.** The step and offset of a tile's 16 rows take 64 bytes a group, so a line holds
+two groups. A lane used to load its four words of them one by one. Now the eight lanes of a tile load the
+line whole, 16 bytes each, and hand each other the words by shuffles (`turn_params`). Codes and parameters
+then both arrive in whole lines, and the screen takes the L2 hint it had not gained from before (mode 2 of
+`spk_ld_weight`). In turn with the version before, one row went from 1.13 to 1.06 ms and three from 1.19 to
+1.10. `k_head_screen_rows` does the same up to 8 rows. With 16 and 24 rows the sums need the registers, and
+whole lines were slower there. The block of 480 threads is the fastest of the sizes tried (three rows: 1,150 µs
+with 512 threads, 1,128 with 480, 1,182 with 448, 1,140 with 416); why, I did not find out.
 
 **Overflow is judged per row.** The engine finishes a step from the full head only if a row it *emits*
 overflowed: rows `0 ..= commit_row` (`Runner::overflow_is_emitted`). A window row after the first
@@ -827,6 +841,23 @@ entries, and counts and flags go to each entry's own control block. The draft he
 (`l1_draft_screen.cu`) takes up to eight rows, one per entry. An entry's window has up to eight rows, one
 `cand_count` each. At 16 rows the main head's screen is no longer
 bound by the stream of codes but by its FP32 sums: 2.0 ms against 1.2–1.3 ms for one to three rows (nsys).
+
+Its blocks are as many warps as an SM's registers hold without a spill, each on eight tiles (T = 2). The
+earlier shapes for 8, 12 and 24 rows spilled. A call alone, medians of three (`time_the_screen_of_a_step`):
+
+| Rows | Before | Now |
+|---:|---|---|
+| 5 … 8 | 32 warps, T = 1: 1,514 µs | 12 warps, T = 2: 1,462 µs |
+| 9 … 12 | 16 warps: 1,815 µs | 12 warps: 1,721 µs |
+| 13 … 16 | 12 warps: 2,196 µs | the same |
+| 17 … 24 | 12 warps: 3,615 µs | 8 warps: 3,264 µs |
+
+These were taken on a busy host (load 20–47). On a calm one (load 6–7) the shapes of the right column take
+1,408, 1,441, 1,768 and 2,671 µs, and with parameters by the line 5 … 8 rows take 1,281.
+
+The FP32 units are the bound, and their rate depends on what they multiply. A kernel of nothing but fused
+multiply-adds with one operand in shared memory made 11.1 · 10^12 a second on zeros and 8.2 · 10^12 on
+ordinary numbers, 7.4 · 10^12 with the 2-bit table lookup. Time such kernels on real activations.
 
 ### K14 `sample_verify`
 

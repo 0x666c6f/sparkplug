@@ -126,8 +126,8 @@ __device__ __forceinline__ void spk_prefetch_l2(const void* base, uint64_t bytes
  *   3  a plain load (what the compiler emits for `*p`)
  * A family's mode is a build define (SPK_L2HINT_K03, _K06, _K13, _L1), set through
  * SPARKPLUG_NVCC_FLAGS for an A/B. K03's decode kernels and K06's line kernel take mode 2, which
- * measured +1.6% on the K = 2 step (M2_NOTES.md §9); the screens keep mode 0, where the hint
- * measured nothing. */
+ * measured +1.6% on the K = 2 step (M2_NOTES.md §9). So does K13's screen where it reads whole lines
+ * (up to 8 rows, §14); the draft head's keeps mode 0, where the hint measured nothing. */
 __device__ __forceinline__ uint64_t spk_l2_policy_evict_first() {
   uint64_t p;
   asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
