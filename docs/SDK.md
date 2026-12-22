@@ -159,6 +159,7 @@ python3 json_output.py "Ada Lovelace was born in London in 1815."
 | `models`, `model` | `GET /v1/models`, `GET /v1/models/{id}` | the names of the model. `raw["x_sparkplug"]` says which artifact it is and how it runs |
 | `health` | `GET /healthz`, also as `GET /health` | whether the server is ready, and how many requests are running and waiting |
 | `metrics` | `GET /metrics` | counters and measurements, as Prometheus reads them |
+| no method | `POST /selfcheck` | whether the server still computes the right tokens: for whoever runs it |
 
 ```python
 print(client.respond("Why is the sky blue?", instructions="Answer in one sentence.").text)

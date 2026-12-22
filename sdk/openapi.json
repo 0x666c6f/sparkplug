@@ -599,6 +599,99 @@
         "x-sparkplug-extension": true
       }
     },
+    "/selfcheck": {
+      "post": {
+        "operationId": "selfCheck",
+        "tags": [
+          "Server"
+        ],
+        "summary": "Whether the server still computes the right tokens",
+        "description": "Asks the model for the answers that are known (`--self-check`), one after the other and beside the other requests, and waits for them. The body is ignored. A wrong answer ends the server: the open requests get `device_fault`, and it exits. One check runs at a time: whoever asks while one runs waits for a turn.",
+        "responses": {
+          "200": {
+            "description": "Every answer was the known one.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelfCheckPassed"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "The server has no known answers.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "properties": {
+                        "error": {
+                          "properties": {
+                            "type": {
+                              "const": "invalid_request_error"
+                            },
+                            "code": {
+                              "enum": [
+                                "no_self_check"
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "500": {
+            "description": "`self_check_failed`: an answer is wrong, and the message says which. `device_fault`: the device or the arithmetic failed before that was known. The server exits.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "properties": {
+                        "error": {
+                          "properties": {
+                            "type": {
+                              "const": "server_error"
+                            },
+                            "code": {
+                              "enum": [
+                                "self_check_failed",
+                                "device_fault"
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-sparkplug-extension": true
+      }
+    },
     "/metrics": {
       "get": {
         "operationId": "getMetrics",
@@ -870,7 +963,7 @@
         }
       },
       "QueueFull": {
-        "description": "As many requests as may wait (`--queue-capacity`) are waiting. Send it again after `Retry-After`.",
+        "description": "`queue_full`: as many requests as may wait (`--queue-capacity`) are waiting. `memory_full`: the machine has no memory for the state of this request (`--memory-reserve`). Send it again after `Retry-After`.",
         "headers": {
           "Retry-After": {
             "required": true,
@@ -896,7 +989,8 @@
                         },
                         "code": {
                           "enum": [
-                            "queue_full"
+                            "queue_full",
+                            "memory_full"
                           ]
                         }
                       }
@@ -1018,12 +1112,15 @@
                   "invalid_api_key",
                   "model_not_found",
                   "not_found",
+                  "no_self_check",
                   "method_not_supported",
                   "request_timeout",
                   "request_too_large",
                   "queue_full",
+                  "memory_full",
                   "internal_error",
                   "device_fault",
+                  "self_check_failed",
                   "not_ready",
                   "queue_timeout",
                   "shutting_down"
@@ -4805,6 +4902,35 @@
               "$ref": "#/components/schemas/Model"
             },
             "minItems": 1
+          }
+        }
+      },
+      "SelfCheckPassed": {
+        "type": "object",
+        "required": [
+          "status",
+          "prompts",
+          "tokens",
+          "seconds"
+        ],
+        "properties": {
+          "status": {
+            "const": "passed"
+          },
+          "prompts": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Prompts with known answers."
+          },
+          "tokens": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Tokens of the answers together."
+          },
+          "seconds": {
+            "type": "number",
+            "minimum": 0,
+            "description": "What the check took."
           }
         }
       },

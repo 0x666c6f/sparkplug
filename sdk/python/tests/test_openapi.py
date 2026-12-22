@@ -3,6 +3,8 @@
 Nothing of the client is used here. Requests go out by `http.client`, and `schema.Schemas` checks them
 and the replies.
 """
+import contextlib
+import functools
 import http.client
 import json
 import re
@@ -10,7 +12,8 @@ import socket
 import subprocess
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple
 from urllib.parse import urlsplit
 
 from schema import Schemas
@@ -382,7 +385,7 @@ LONG = {"temperature": 0, "logit_bias": {"113": 100}}
 UNSEEN = {
     '= "internal_error"$': "a bug of the server",
     '= "not_ready"$|NotReady/oneOf/0/properties/status = "starting"$': "`sparkplug serve` listens once the model is loaded: until then there is no connection",
-    '= "queue_timeout"$': "no flag of `serve` sets a limit for the wait",
+    '= "memory_full"$': "the machine would have to be short of memory",
     "NotReady/oneOf/1": "the process ends with the answers to the requests that failed",
     'StreamError/.*(= "invalid_value"|= "invalid_request_error")$': "the tokenizers of the tests have a token for every byte, so no answer comes to an end too early",
 }
@@ -397,6 +400,45 @@ def replies_of_the_file() -> Iterator[str]:
     for response in responses:
         for kind in SCHEMAS.at(response).get("content", {}):
             yield f"{response}/content/{kind.replace('/', '~1')}/schema"
+
+
+@functools.lru_cache(maxsize=None)
+def with_known_answers() -> Path:
+    """A copy of the tiny model with the file of its known answers beside it, where the server looks for it."""
+    copy = new_directory() / "known.splug"
+    copy.write_bytes(tiny_fixture().read_bytes())
+    # A file that is there keeps its prompts and gets new answers: one short prompt, and not the six of `serve`.
+    counting = {"name": "counting", "text": "1, 2, 3, 4,", "prompt": [1], "tokens": [1]}
+    copy.with_suffix(".selfcheck.json").write_text(json.dumps({"sparkplug_self_check": 1, "artifact_uuid": "", "prompts": [counting]}))
+    subprocess.run([built()["sparkplug"], "serve", str(copy), "--self-check-record"], capture_output=True, check=True)
+    return copy
+
+
+@contextlib.contextmanager
+def final_norm(artifact: Path, change: Callable[[bytes, int], bytes]) -> Iterator[None]:
+    """Changes the final norm for as long as this lasts, also under a server that has the file mapped. `change` gets its
+    bytes, and how many of them make a number."""
+    inspected = subprocess.run([built()["sparkplug"], "convert", "--inspect", str(artifact), "--json"], capture_output=True, check=True)
+    norm = next(tensor for tensor in json.loads(inspected.stdout)["tensors"] if tensor["name"] == "final.norm")
+
+    def write(data: bytes) -> None:
+        with artifact.open("r+b") as file:
+            file.seek(norm["offset"])
+            file.write(data)
+
+    with artifact.open("rb") as file:
+        file.seek(norm["offset"])
+        before = file.read(norm["bytes"])
+    write(change(before, norm["bytes"] // norm["shape"][0]))
+    try:
+        yield
+    finally:
+        write(before)
+
+
+def turned(numbers: bytes, width: int) -> bytes:
+    """All of them with the other sign: the answers are others then, and nothing looks broken."""
+    return bytes(byte ^ 0x80 if i % width == width - 1 else byte for i, byte in enumerate(numbers))
 
 
 def damaged(artifact: Any) -> Any:
@@ -417,7 +459,7 @@ class Replies(unittest.TestCase):
 
     def test_replies(self):
         self.met: Set[str] = set()
-        scenarios = [self.answers, self.echoes, self.the_examples_of_the_file, self.tokens_and_models, self.refusals, self.the_key, self.half_a_request, self.a_full_queue_and_the_end, self.a_fault]
+        scenarios = [self.answers, self.echoes, self.the_examples_of_the_file, self.tokens_and_models, self.refusals, self.the_key, self.half_a_request, self.a_full_queue_and_the_end, self.a_long_wait, self.a_fault, self.the_self_check]
         for scenario in scenarios:
             with self.subTest(scenario.__name__):
                 scenario()
@@ -535,7 +577,7 @@ class Replies(unittest.TestCase):
             self.assertEqual(tiny.ask(path, body, 400).json["error"]["code"], code)
 
     def the_key(self) -> None:
-        guarded = self.serve(tiny_fixture(), "--api-key", "secret")
+        guarded = self.serve(with_known_answers(), "--api-key", "secret")
         for path, operations in PATHS.items():
             for verb, operation in operations.items():
                 path = path.replace("{id}", MODEL)
@@ -576,6 +618,36 @@ class Replies(unittest.TestCase):
             self.assertEqual(waiting.result().events[-1][0], "response.failed")
         self.assertEqual(one.server.wait(), 0)
 
+    def a_long_wait(self) -> None:
+        """Whoever waits for a slot for longer than `--queue-timeout`. A stream has begun by then, and says so at its end."""
+        one = self.serve(tiny_fixture(), "--max-concurrency", "1", "--slots", "1", "--queue-timeout", "1", "--shutdown-grace", "0")
+        generating = [path for path in REQUESTS if path.startswith("/v1")]
+        with ThreadPoolExecutor(1 + 2 * len(generating)) as pool:
+            running = pool.submit(one.ask, CHAT, {"messages": [USER], **LONG, "stream": True})
+            wait_until(lambda: one.send("GET", "/healthz").json["active"] == 1)
+            # All at once: that one takes a second, and the answer they wait for several.
+            waiting = [(path, stream, pool.submit(one.ask, path, {**REQUESTS[path], "stream": stream}, 200 if stream else 503)) for path in generating for stream in (False, True)]
+            for path, stream, reply in waiting:
+                self.assertEqual(self.code_of(path, stream, reply.result()), "server_error" if path == RESPONSES and stream else "queue_timeout")
+            one.server.terminate()
+            running.result()
+        self.assertEqual(one.server.wait(), 0)
+
+    def code_of(self, path: str, stream: bool, reply: Reply) -> str:
+        """The error that a request ended with. In a stream it is the last event, and `/v1/responses` has codes of its own."""
+        said = json.loads(reply.events[-1][1]) if stream else reply.json
+        return (said["response"]["error"] if path == RESPONSES and stream else said["error"])["code"]
+
+    def the_self_check(self) -> None:
+        self.assertEqual(self.serve(tiny_fixture()).send("POST", "/selfcheck").status, 404)
+        artifact = with_known_answers()
+        for change, code in ((turned, "self_check_failed"), (lambda norm, _: b"\xff" * len(norm), "device_fault")):
+            server = self.serve(artifact)
+            self.assertEqual(server.send("POST", "/selfcheck").json["status"], "passed")
+            with final_norm(artifact, change):
+                self.assertEqual(server.send("POST", "/selfcheck").json["error"]["code"], code)
+                self.assertEqual(server.server.wait(), 9)
+
     def a_fault(self) -> None:
         artifact = damaged(tiny_fixture())
         for path, body in REQUESTS.items():
@@ -584,9 +656,7 @@ class Replies(unittest.TestCase):
             for stream in (False, True):
                 broken = self.serve(artifact)
                 reply = broken.ask(path, {**body, "stream": stream}, 200 if stream else 500)
-                said = json.loads(reply.events[-1][1]) if stream else reply.json
-                error = said["response"]["error"] if path == RESPONSES and stream else said["error"]
-                self.assertEqual(error["code"], "server_error" if path == RESPONSES and stream else "device_fault")
+                self.assertEqual(self.code_of(path, stream, reply), "server_error" if path == RESPONSES and stream else "device_fault")
                 self.assertEqual(broken.server.wait(), 9)
 
 
