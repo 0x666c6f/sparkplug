@@ -1,4 +1,5 @@
 """What the Kernel Lab tools share: where the sources are, kernel names, tables, and the quiet flag."""
+import os
 import re
 import sys
 import time
@@ -7,6 +8,7 @@ from pathlib import Path
 LAB = Path(__file__).resolve().parent
 ROOT = LAB.parents[1]
 CUDA_CRATE = ROOT / "crates" / "sparkplug-cuda"
+EXPORTS = Path(os.environ.get("KLAB_EXPORTS", "/tmp/w6-ideation/prof"))  # nsys exports, for the tests that have them
 QUIET_FLAG = Path("/tmp/sparkplug-quiet")
 QUIET_MINUTES = 30
 
