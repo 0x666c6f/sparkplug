@@ -36,6 +36,8 @@ All notable changes to this project are documented in this file. The format is b
   as the disk may be busy.
 - `sparkplug convert` refuses the BF16 release of Muse-Glimmer, which it used to quantize to `int4` itself, and names
   the INT4 release instead. Artifacts made that way still open.
+- The warning `gpu_throttled` of `sparkplug-live`, and the finding of that name in a diagnostic bundle, leave out the
+  software power limit, which many discrete GPUs reach under full load. `/metrics` still has it as a reason.
 
 ### Fixed
 

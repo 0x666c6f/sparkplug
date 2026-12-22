@@ -46,7 +46,7 @@ kinds! {
     DraftsWasted "drafts_wasted" "ratio" "At least 500 drafts in 60 s, and 3 points fewer are right than would pay for their rows.",
     MemoryLow "memory_low" "ratio" "Less than 5 % of the memory is available for a minute, or programs wait for memory more than 10 % of the time; critical below 2 %.",
     MemoryLeak "memory_leak" "bytes" "The process grows by 64 MiB in 30 minutes with four of five pairs of minutes rising, or by 256 MiB since the first request; or 512 MiB of the machine go, minute by minute, that nothing explains.",
-    GpuThrottled "gpu_throttled" "" "The GPU slows down for heat or power for 5 s, or its clock is below 80 % of its best for 10 s while it works.",
+    GpuThrottled "gpu_throttled" "" "The GPU slows down for heat or power for 5 s, or its clock is below 80 % of its best for 10 s while it works. Its software power limit does not count: many GPUs reach it under full load.",
     StartedUnderPressure "started_under_pressure" "bytes" "At the start less memory was free than the plan and 5 % need, or another program used the GPU.",
     HeadScreenWrong "head_screen_wrong" "audits" "The full head disagrees with the screen about a token.",
     Panic "panic" "panics" "The engine, a handler or a background task has panicked.",
@@ -237,9 +237,11 @@ impl Rules {
             }
             Kind::MemoryLeak => self.leak(&s.leak),
             Kind::GpuThrottled => {
-                let Some(why) = s.gpu.and_then(|g| g.throttle.as_ref()).filter(|t| !t.is_empty()) else { return Reading::default() };
-                let guessed = why.iter().any(|w| w == "low_clock");
-                Reading::default().when(true, Serious, if guessed { 10 } else { 5 }, || match s.gpu.and_then(|g| g.sm_clock_mhz) {
+                // Many discrete GPUs work at their power limit under full load. `/metrics` and the page say so all the same.
+                let why = s.gpu.and_then(|g| g.throttle.as_ref()).into_iter().flatten().map(String::as_str);
+                let why: Vec<&str> = why.filter(|w| *w != "sw_power_cap").collect();
+                let guessed = why.contains(&"low_clock");
+                Reading::default().when(!why.is_empty(), Serious, if guessed { 10 } else { 5 }, || match s.gpu.and_then(|g| g.sm_clock_mhz) {
                     Some(mhz) if guessed => format!("The GPU works at {mhz} MHz, less than 80 % of the best clock it has had."),
                     _ => format!("The GPU has lowered its clock: {}.", why.join(", ")),
                 })
@@ -445,7 +447,7 @@ mod tests {
         Pace { streams, k: 1, source: DraftSource::Mtp, median, best: 10_000, usual: median }
     }
 
-    fn gpu(throttle: Option<&str>, others: u32) -> Gpu {
+    fn gpu(throttle: &[&str], others: u32) -> Gpu {
         Gpu {
             name: "NVIDIA GB10".into(),
             temperature_c: Some(88.0),
@@ -454,7 +456,7 @@ mod tests {
             sm_clock_mhz: Some(1_200),
             sm_clock_max_mhz: None,
             memory_clock_mhz: None,
-            throttle: Some(throttle.into_iter().map(String::from).collect()),
+            throttle: Some(throttle.iter().map(|w| w.to_string()).collect()),
             other_processes: Some(others),
         }
     }
@@ -500,11 +502,14 @@ mod tests {
         assert_eq!(opens(Kind::MemoryLeak, &leak(Leak { since_first: Some(Leak::SINCE_FIRST), ..none })), Some(1));
         assert_eq!(opens(Kind::MemoryLeak, &leak(Leak { machine: Some(Leak::MACHINE), ..none })), Some(1));
 
-        let with = |kind, throttle, others| opens(kind, &Signs { gpu: Some(&gpu(throttle, others)), ..Signs::default() });
-        assert_eq!(with(Kind::GpuThrottled, Some("hw_thermal"), 0), Some(5));
-        assert_eq!(with(Kind::GpuThrottled, Some("low_clock"), 0), Some(10));
-        assert_eq!(with(Kind::GpuThrottled, None, 0), None);
-        assert_eq!(with(Kind::StartedUnderPressure, None, 2), Some(1), "at the first look");
+        let with = |kind, throttle: &[&str], others| opens(kind, &Signs { gpu: Some(&gpu(throttle, others)), ..Signs::default() });
+        for why in ["hw_slowdown", "sw_thermal", "hw_thermal", "power_brake"] {
+            assert_eq!(with(Kind::GpuThrottled, &[why], 0), Some(5), "{why}");
+            assert_eq!(with(Kind::GpuThrottled, &["sw_power_cap", why], 0), Some(5), "{why} beside the power limit");
+        }
+        assert_eq!(with(Kind::GpuThrottled, &["low_clock"], 0), Some(10));
+        assert_eq!((with(Kind::GpuThrottled, &[], 0), with(Kind::GpuThrottled, &["sw_power_cap"], 0)), (None, None));
+        assert_eq!(with(Kind::StartedUnderPressure, &[], 2), Some(1), "at the first look");
         assert_eq!(opens(Kind::StartedUnderPressure, &Signs { tight_start: Some((1 << 30, 2 << 30)), ..s.clone() }), Some(1));
 
         let totals = |totals| Signs { totals, ..s.clone() };

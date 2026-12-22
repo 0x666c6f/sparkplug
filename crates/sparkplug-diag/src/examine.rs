@@ -312,10 +312,11 @@ impl<'b> Case<'b> {
         finding("memory_low", if share < 0.02 { Severity::Critical } else { Severity::Warning }, text)
     }
 
-    /// A bundle shows one moment, and a clock may be low while it rises. After some seconds the server says it itself.
+    /// A bundle shows one moment, and a clock may be low while it rises. After some seconds the server says it itself. Its software
+    /// power limit is no finding: many GPUs reach it under full load.
     fn gpu_throttled(&self) -> Option<Finding> {
         let why = self.snapshot.pointer("/frame/gpu/throttle")?.as_array()?;
-        let why: Vec<String> = why.iter().filter_map(|w| w.as_str().map(plain)).collect();
+        let why: Vec<String> = why.iter().filter_map(Value::as_str).filter(|w| *w != "sw_power_cap").map(plain).collect();
         (!why.is_empty()).then(|| finding("gpu_throttled", Severity::Info, format!("the GPU was slowed down at that moment: {}", why.join(", "))))?
     }
 

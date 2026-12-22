@@ -337,6 +337,10 @@ fn what_the_snapshot_and_the_metrics_say() {
     s = healthy();
     s.set("/frame/gpu/throttle", json!(["sw_thermal", "low_clock"]));
     assert_eq!(s.finding("gpu_throttled", Severity::Info).text, "the GPU was slowed down at that moment: sw_thermal, low_clock");
+    s.set("/frame/gpu/throttle", json!(["sw_power_cap"]));
+    assert_eq!(s.findings(), [], "full load reaches the power limit of many GPUs");
+    s.set("/frame/gpu/throttle", json!(["sw_power_cap", "hw_thermal"]));
+    assert_eq!(s.finding("gpu_throttled", Severity::Info).text, "the GPU was slowed down at that moment: hw_thermal");
     let since_unix_ms = s.meta().created_unix_ms - 8000;
     s.set("/anomalies/0", json!({"kind": "gpu_throttled", "severity": "serious", "since_unix_ms": since_unix_ms, "ended_unix_ms": null, "text": "It is hot."}));
     assert_eq!(s.finding("gpu_throttled", Severity::Serious).text, "It is hot (open for 8.0 s)");
