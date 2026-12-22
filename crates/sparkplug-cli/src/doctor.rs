@@ -469,10 +469,10 @@ fn self_check(a: &ServeArgs, m: Option<&Model>) -> Check {
     if a.guard.self_check == SelfCheckArg::Off {
         return Check::new(NAME, Status::Skipped, "--self-check off: nobody would notice an engine that computes the wrong tokens");
     }
-    let known = selfcheck::find(&a.guard.self_check, &m.path).and_then(|found| {
-        let Some((path, known)) = found else { return Ok(None) };
+    let known = selfcheck::find(&a.guard.self_check, &m.path).map(|found| {
+        let (path, known) = found?;
         let uuid = sparkplug_format::checksum::hex(&m.store.artifact().header.uuid);
-        Ok(Some((known.meant_for(&uuid, &a.engine), path, known)))
+        Some((known.meant_for(&uuid, &a.engine), path, known))
     });
     let data = |path: &Path, known: &KnownAnswers| json!({"path": path, "prompts": known.prompts()});
     match known {
