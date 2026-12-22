@@ -19,6 +19,8 @@ results carry the gates of [SPEC §10](../../docs/SPEC.md) and [those it doesn't
 - **Needle at 32K**: three depths, exact-match answers (gate G-A2).
 - **Long contexts**: Needle, cold prefill and decode in 131,072 or 524,288 tokens (gates G-L128 and
   G-L512).
+- **Load**: requests that arrive at random, so many a second, whether the server keeps up or not:
+  TTFT, time between tokens, refusals, and the highest rate that keeps two limits.
 - **spark-real-bench**: its own harness, run against the server and paired by task with three runs
   of the baseline (gate G-Q2).
 - **Report and compare**: JSON and Markdown, and the study's win/parity/regression verdicts.
@@ -88,13 +90,14 @@ prod-bench diff --before results/sparkplug-old --after results/sparkplug --gate
 | `gsm8k` | GSM8K; `--dataset`, `--gsm8k-baseline`, `--out-jsonl` (per-item rows as they finish) |
 | `needle` | Needle at 32K |
 | `long` | [Needle and decode in a long context](#long-contexts): `--context 524288` (the default) or `131072`, `--decode-passes` |
+| `load` | [requests that arrive at random](#load): `--rate 0.5,1,2`; with `--limit-ttft-ms` and `--limit-itl-ms`, the highest rate that keeps both |
 | `real-bench` | [spark-real-bench](#spark-real-bench): `--harness DIR`, `--runs`, `--baseline PATHS…`, `--out-dir` |
-| `suite` | decode, the batch sweep, Needle, then GSM8K (if `--gsm8k-dataset`). Writes `decode.json`, `batch.json`, `needle.json`, `gsm8k.json`, `gsm8k.jsonl` and `report.md` to `--out-dir`; `--skip-decode`, `--skip-batch`, `--skip-needle`, `--skip-gsm8k`. With `--gate`, GSM8K is left out only by its flag. `--batch-concurrency 4,8` leaves out c16. `long` and `real-bench` aren't part of it: one needs a server with a larger context, the other half an hour a run |
+| `suite` | decode, the batch sweep, Needle, then GSM8K (if `--gsm8k-dataset`). Writes `decode.json`, `batch.json`, `needle.json`, `gsm8k.json`, `gsm8k.jsonl` and `report.md` to `--out-dir`; `--skip-decode`, `--skip-batch`, `--skip-needle`, `--skip-gsm8k`. With `--gate`, GSM8K is left out only by its flag. `--batch-concurrency 4,8` leaves out c16. `long`, `load` and `real-bench` aren't part of it: one needs a server with a larger context, one your limits, the last half an hour a run |
 | `report PATHS…` | renders saved results (files or directories) as Markdown and judges their gates |
 | `compare --baseline PATHS… --candidate PATHS…` | candidate against control: decode verdicts, paired GSM8K, Needle, the candidate's gates |
 | `diff --before PATHS… --after PATHS…` | [what got worse](#what-got-worse) between two results of a server; `--out-md`, `--out-json`, `--gate` |
 | `prompt` | prints the bench prompt (`--suite N`, `--needle N`, `--kind NAME`; `--info` for size and BLAKE3) |
-| `mock-serve` | the CPU-only mock server (`--flavor sparkplug\|vllm`, `--mtp-k`, timing flags, the limits it announces) |
+| `mock-serve` | the CPU-only mock server (`--flavor sparkplug\|vllm`, `--mtp-k`, timing flags, the limits it announces). It answers all requests at once, unless `--slots` and `--queue` give it a queue |
 
 Options shared by every runner:
 
@@ -115,7 +118,7 @@ Exit codes:
 | 1 | a run failed: server unreachable, a request failed, an output file could not be written |
 | 2 | usage: bad flags, unreadable inputs, a baseline from a different test set, or a K or a concurrency the server doesn't run |
 | 4 | with `--gate`: a gate could not be judged and none failed, or no gate applies. `diff`: nothing got worse, but not everything could be compared |
-| 8 | with `--gate`: a judged gate failed. `diff`: something got worse |
+| 8 | with `--gate`: a judged gate failed. `diff`: something got worse. `load`, without a flag: no rate it tried keeps the limits |
 
 `matrix` returns 4 and 8 as `diff --gate` does, without a flag.
 
@@ -252,9 +255,11 @@ against theirs.
   or 1 of 1,000 where passes vary by 0.5 %, and still finds a loss of 3 % in 99 of 100. (Simulated, for
   an unchanged server and five passes a side.) A wrong text is no noise: one is enough.
 - **A quiet machine.** Other work on the CPUs shows in the passes. With compilers running beside the
-  server, the passes of a DGX Spark varied by 1.6 to 2.0 %; on a quiet one, those of one stream by
-  0.15 % ([M2_NOTES §10](../../docs/M2_NOTES.md)). At 2 %, 17 runs of 100 blame an unchanged server, and a
-  loss of 3 % is found in only half of them. At 0.15 %, a loss of 1.2 % is found nine times in ten.
+  server, the passes of a DGX Spark varied by 1.6 to 2.0 % (617613d; §10 of
+  `git show 2ec826e:docs/M2_NOTES.md`). On a quiet one they varied by 0.1 to 0.3 %, at one, four and
+  eight streams (83323cb, [M2_NOTES §10](../../docs/M2_NOTES.md)). At 2 %, 17 runs of 100 blame an
+  unchanged server, and a loss of 3 % is found in only half of them. At 0.15 %, a loss of 1.2 % is found
+  nine times in ten.
   This holds for the reference as well: one recorded on a busy machine hides losses from every later
   run.
 - **Exit code.** 8 if anything got worse. 4 if something could not be compared, or has no reference.
@@ -300,6 +305,60 @@ baseline*), and use the historical table only as context.
   averages short streams.
 - **vLLM** honours `ignore_eos`. It streams reasoning as `reasoning_content` or `reasoning`, and
   both count as text.
+
+## Load
+
+Every command above keeps a fixed number of requests open, and sends the next one when one is answered.
+A server that falls behind is then asked less, and the wait for a free slot never shows. Users don't
+wait for each other. `prod-bench load` sends requests by a clock: so many a second on average, whatever
+the server makes of them.
+
+```sh
+prod-bench load --url http://127.0.0.1:8000 --rate 0.5,1,2
+prod-bench load --url http://127.0.0.1:8000 --limit-ttft-ms 2000 --limit-itl-ms 60
+```
+
+The first command measures three rates. The second looks for the highest rate at which 95 % of the
+requests have their first token within 2 s, and 95 % of the later ones come within 60 ms.
+
+- **Arrivals.** A Poisson process, as independent users make it: requests bunch and pause, and only their
+  average is fixed. Of n requests at a rate r, each arrives at a moment drawn evenly from n ÷ r seconds.
+- **Prompts.** `--prompt-tokens 256:4,1024:3,4096:2,8192:1` (the default) are lengths and their weights: of
+  100 requests, 40 have 256 tokens. `--max-tokens` takes such a mix for the answers. The text is the
+  suite's: a task over so many delivery rows. Its tokens are about right, and the result has the server's
+  own count.
+- **Shared prefixes.** `--shared 50` puts one of four shared texts (`--prefixes`) of 2,048 tokens
+  (`--prefix-tokens`) before half of the requests, as an application puts its instructions before a
+  question. A prefix cache can find those. All other text is new to it, at every rate.
+- **Seed.** The same `--seed` sends the same requests at the same moments, to this server or another. Two
+  rates have the same requests too, with other texts and closer together. A server that has seen a seed
+  before may have its prompts in its cache: the report says so, and another seed helps.
+- **What counts.** `--requests 100` count at each rate. Ten more arrive before them and ten after them
+  (`--edge-requests`), so that the server is as busy for the first and the last as for the others.
+
+| metric | definition |
+|---|---|
+| served/s, tok/s | requests answered and tokens received a second, while the requests that count arrived. Below the rate asked for, the server doesn't keep up |
+| open | requests sent and not yet answered at the same time, waiting or running |
+| TTFT | from the moment the request was due to its first token, with the wait for a slot. Where the client itself is late, that is in it, and the report says how much |
+| between tokens | the gaps between two chunks of a stream, all requests together, as ITL above |
+| refused | answered with HTTP 429 or 503, over all requests sent. sparkplug refuses what its queue has no room for (`--queue-capacity`) |
+| failed | anything else that went wrong, an answer without text among it |
+
+**The highest rate.** A rate keeps the limits if the percentile of `--limit-at` (95) does for both times, and
+no request was refused or failed. The search starts from the given rates. It doubles the highest that kept
+the limits, or halves the lowest that didn't, then tries rates between the two until they are within 10 %.
+A rate that kept the limits above one that didn't was lucky, and doesn't count. If a rate breaks them
+although its requests hardly ever met another one, no lower rate would help, and the search ends. Without a
+rate that keeps them the command exits 8. `--no-search` measures the given rates only.
+
+**How many requests.** One rate takes (100 + 20) ÷ rate seconds: two minutes at one a second. The p95 of 100
+requests is the fifth-slowest, and their p99 the slowest but one: for a p99 to rely on, take
+`--requests 1000`. At a rate the server can't hold, the queue grows as long as requests come. The times
+measured there say how long the run was, not how fast the server is, and the report marks them.
+
+`compare` puts two such results side by side, at the rates both have. There is no gate on them, and `diff`
+gives no verdict: a rate is measured once, so nothing says how much of a difference is chance.
 
 ## GSM8K
 
@@ -484,8 +543,10 @@ or not compared.
 Every result is a JSON envelope with these fields:
 
 - `tool`, `version`, `git_sha`: prod-bench's own revision;
-- `kind`: `decode`, `gsm8k`, `needle`, `long` or `real-bench`;
+- `kind`: `decode`, `gsm8k`, `needle`, `long`, `load` or `real-bench`;
 - `label`, `started_unix`, `elapsed_s`;
+- `host_load`: the load averages (1, 5 and 15 minutes) of the client's machine `before` and `after`. With
+  the client on the server's host, as it should be, they tell a quiet run from a busy one;
 - `target`: URL, model, server kind, `max_model_len`, `mtp_k`, sparkplug's `x_sparkplug` and
   `sparkplug_build_info`. Never the key.
 - `config`: every protocol parameter, the prompt's BLAKE3 and the dataset's BLAKE3;
@@ -497,6 +558,29 @@ Decode results keep every pass and every stream, down to each text chunk's arriv
 files and directories. A `.jsonl` file is read as GSM8K per-item rows and a `spark-real-bench` run file
 as a `real-bench` result, so the baseline harness's own files can be the control side of a
 comparison.
+
+## Keeping a number
+
+[docs/PERF_LEDGER.md](../../docs/PERF_LEDGER.md) has one row for each measurement: date, commit, host load, method,
+numbers. `ledger.py`, beside this file, makes the row from a result file, or from a report of `sparkplug bench`
+(`--report`). It needs Python 3 and git.
+
+```sh
+python3 -IB tools/prod_bench/ledger.py show run.json     # prints the row and writes nothing
+python3 -IB tools/prod_bench/ledger.py add run.json      # writes it below the last one
+python3 -IB tools/prod_bench/ledger.py check             # holds every row to the rules
+```
+
+Add the row right after the run. `--note` says what the result does not know, such as a flag of its server. A result
+is refused, and then nothing is written, if
+
+- its server does not say which commit it was built from (`sparkplug_build_info` in `/metrics`), or this repository
+  does not have that commit;
+- it has no `host_load`, as results of older builds of prod-bench, or its server ran on another machine, whose load
+  nobody wrote down;
+- its server is not sparkplug, or it is a comparison or a diff.
+
+`test_ledger.py` tests the script and holds the ledger to its own rules.
 
 ## Limits
 

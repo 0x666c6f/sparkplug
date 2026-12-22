@@ -4,11 +4,11 @@
 //! be written); 2 usage; with `--gate`, 8 when a judged gate failed and 4 when a gate of what ran
 //! could not be judged (and none failed). `diff --gate`: 8 when something got worse, 4 when nothing
 //! did but not everything could be compared. `matrix` says the same of its reference, without a flag:
-//! it is what the command is for.
+//! it is what the command is for. So does `load` of its limits: 8 when no rate it tried keeps them.
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{json, Map, Value};
@@ -17,6 +17,7 @@ use prod_bench::decode::{self, DecodeConfig, ExpectTokens, PromptSet, Sweep};
 use prod_bench::diff::{self, Diff};
 use prod_bench::gsm8k::{self, GsmConfig};
 use prod_bench::k::K;
+use prod_bench::load::{self, Limits, LoadConfig, Mix};
 use prod_bench::long::{self, LongConfig};
 use prod_bench::matrix;
 use prod_bench::mock::{Flavor, MockConfig, MockServer};
@@ -24,7 +25,7 @@ use prod_bench::needle::{self, NeedleConfig};
 use prod_bench::openai::{self, Target};
 use prod_bench::prompts;
 use prod_bench::real_bench::{self, RealBenchConfig};
-use prod_bench::report::{self, Control, Gate, Verdict};
+use prod_bench::report::{self, Control, Gate, Run, Verdict};
 
 const FAILURE: u8 = 1;
 const USAGE: u8 = 2;
@@ -57,6 +58,9 @@ enum Command {
     Needle(NeedleArgs),
     /// Needle and decode in a context of 524,288 tokens (gate G-L512) or 131,072 (gate G-L128).
     Long(LongArgs),
+    /// Requests that arrive at random, so many a second, whether the server keeps up or not: TTFT, time between tokens, what
+    /// was served and what was refused. With two limits, the highest rate that keeps them; exits 8 if none does.
+    Load(LoadArgs),
     /// spark-real-bench, 30 tasks run by its own harness, against three runs of the baseline (gate G-Q2).
     RealBench(RealBenchArgs),
     /// Decode, a batch sweep, Needle and GSM8K in sequence, every result and a report in one directory.
@@ -263,6 +267,64 @@ struct LongArgs {
 }
 
 #[derive(Args)]
+struct LoadArgs {
+    #[command(flatten)]
+    target: TargetArgs,
+    /// Requests a second, on average. Each rate is measured in turn.
+    #[arg(long, value_delimiter = ',', default_value = "1", value_name = "LIST")]
+    rate: Vec<f64>,
+    /// Requests that count at each rate.
+    #[arg(long, default_value_t = 100, value_name = "N")]
+    requests: usize,
+    /// Requests sent before those that count, and as many again after them, so that the server is as busy for the first and
+    /// the last of them as for the others.
+    #[arg(long, default_value_t = 10, value_name = "N")]
+    edge_requests: usize,
+    /// The lengths of the prompts in tokens, each with its weight. The tokens are about right; the report has the server's count.
+    #[arg(long, default_value = "256:4,1024:3,4096:2,8192:1", value_name = "MIX")]
+    prompt_tokens: Mix,
+    /// The lengths of the answers: one, or a mix like that of the prompts.
+    #[arg(long, default_value = "128", value_name = "MIX")]
+    max_tokens: Mix,
+    /// Percent of the requests that begin with a text others begin with too. It comes on top of their own.
+    #[arg(long, default_value_t = 50.0, value_name = "PERCENT")]
+    shared: f64,
+    /// How many such texts there are.
+    #[arg(long, default_value_t = 4, value_name = "N")]
+    prefixes: usize,
+    /// Tokens of each.
+    #[arg(long, default_value_t = 2048, value_name = "N")]
+    prefix_tokens: u64,
+    /// The longest TTFT to accept. With both limits, the highest rate that keeps them is looked for: from the given rates on,
+    /// up or down by a factor of two, then between the two rates that enclose it until they are within 10 %.
+    #[arg(long, requires = "limit_itl_ms", value_name = "MS")]
+    limit_ttft_ms: Option<f64>,
+    /// The longest time between tokens to accept.
+    #[arg(long, requires = "limit_ttft_ms", value_name = "MS")]
+    limit_itl_ms: Option<f64>,
+    /// The percentile that has to keep the limits.
+    #[arg(long, default_value_t = 95.0, value_name = "P")]
+    limit_at: f64,
+    /// Measure the given rates and no others.
+    #[arg(long)]
+    no_search: bool,
+    #[arg(long, default_value_t = 0.0)]
+    temperature: f64,
+    /// What is sent and when. The same seed is the same requests: ask a server that has seen them with another.
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    /// Leave `ignore_eos` out of the requests (for a server that rejects unknown fields).
+    #[arg(long)]
+    no_ignore_eos: bool,
+    /// Write the result as JSON.
+    #[arg(long, value_name = "FILE.json")]
+    out: Option<PathBuf>,
+    /// Write the result as Markdown.
+    #[arg(long, value_name = "FILE.md")]
+    out_md: Option<PathBuf>,
+}
+
+#[derive(Args)]
 struct RealBenchArgs {
     #[command(flatten)]
     target: TargetArgs,
@@ -395,8 +457,17 @@ struct MockArgs {
     flavor: FlavorArg,
     #[arg(long, default_value = "mock-model")]
     model: String,
+    /// Requests it runs at once; the others wait. By default all run.
+    #[arg(long, value_name = "N")]
+    slots: Option<usize>,
+    /// Requests that may wait for a slot, beyond which it answers 429. By default any number.
+    #[arg(long, requires = "slots", value_name = "N")]
+    queue: Option<usize>,
     #[arg(long, default_value_t = 5)]
     first_token_ms: u64,
+    /// Prompt tokens it reads a second, on top of --first-token-ms. By default a prompt costs no time.
+    #[arg(long, value_name = "N")]
+    prefill_tok_s: Option<u64>,
     #[arg(long, default_value_t = 2)]
     chunk_ms: u64,
     /// At most 1 + K of the request.
@@ -430,10 +501,6 @@ fn usage(m: impl Into<String>) -> Fail {
 
 fn failure(m: impl Into<String>) -> Fail {
     Fail(FAILURE, m.into())
-}
-
-fn now_unix() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 fn log(line: String) {
@@ -582,8 +649,8 @@ fn check_k(t: &Target, cfg: &DecodeConfig) -> Result<()> {
 
 /// Runs what gives a sweep, and makes its result of it.
 fn sweep_envelope<'a>(t: &'a Target, label: &'a str, cfg: &'a DecodeConfig) -> impl Fn(&Sweep) -> Value + 'a {
-    let (started, t0) = (now_unix(), Instant::now());
-    move |sweep| report::envelope("decode", label, t.describe(), cfg.json(), sweep.json(cfg), started, t0.elapsed().as_secs_f64())
+    let run = Run::start();
+    move |sweep| run.envelope("decode", label, t.describe(), cfg.json(), sweep.json(cfg))
 }
 
 fn run_decode(t: &Target, label: &str, cfg: &DecodeConfig) -> Result<Value> {
@@ -652,9 +719,9 @@ fn run_matrix(a: MatrixArgs) -> Result<u8> {
 }
 
 fn run_needle(t: &Target, label: &str, cfg: &NeedleConfig) -> Value {
-    let (started, t0) = (now_unix(), Instant::now());
+    let run = Run::start();
     let cases = needle::run(t, cfg, &mut log);
-    report::envelope("needle", label, t.describe(), cfg.json(), json!({"cases": cases}), started, t0.elapsed().as_secs_f64())
+    run.envelope("needle", label, t.describe(), cfg.json(), json!({"cases": cases}))
 }
 
 /// The control a GSM8K run pairs with.
@@ -711,7 +778,7 @@ fn run_gsm8k(t: &Target, label: &str, plan: &GsmPlan, extra: Map<String, Value>,
         }
         None => None,
     };
-    let (started, t0) = (now_unix(), Instant::now());
+    let started = Run::start();
     log(format!("gsm8k: {} items, concurrency {}, max_tokens {}", items.len(), cfg.concurrency, cfg.max_tokens));
     let mut logger = log;
     let (rows, wall_s) = gsm8k::run(t, items, &cfg, file.as_mut().map(|f| f as &mut (dyn Write + Send)), &mut logger);
@@ -727,7 +794,7 @@ fn run_gsm8k(t: &Target, label: &str, plan: &GsmPlan, extra: Map<String, Value>,
         "concurrency": cfg.concurrency, "max_tokens": cfg.max_tokens, "temperature": 0.0, "instruction": gsm8k::INSTRUCTION,
         "baseline": o.gsm8k_baseline.as_ref().map(|p| p.display().to_string()), "extra_body": cfg.extra_body,
     });
-    Ok(report::envelope("gsm8k", label, t.describe(), config, run["results"].take(), started, t0.elapsed().as_secs_f64()))
+    Ok(started.envelope("gsm8k", label, t.describe(), config, run["results"].take()))
 }
 
 fn run(cli: Cli) -> Result<u8> {
@@ -769,10 +836,39 @@ fn run(cli: Cli) -> Result<u8> {
             if let Some(max) = t.entry["max_model_len"].as_u64().filter(|max| *max < long.window) {
                 return Err(usage(format!("--context {}: the server takes {max} tokens (sparkplug serve --max-context {})", long.window, long.window)));
             }
-            let (started, t0) = (now_unix(), Instant::now());
+            let run = Run::start();
             let results = long::run(&t, &cfg, &mut log);
-            let e = report::envelope("long", &label(&a.target, &t), t.describe(), cfg.json(), results, started, t0.elapsed().as_secs_f64());
+            let e = run.envelope("long", &label(&a.target, &t), t.describe(), cfg.json(), results);
             emit(&[e], &a.outputs)
+        }
+        Command::Load(a) => {
+            let cfg = LoadConfig {
+                rates: a.rate,
+                requests: a.requests,
+                edge: a.edge_requests,
+                prompts: a.prompt_tokens,
+                answers: a.max_tokens,
+                shared: a.shared / 100.0,
+                prefixes: a.prefixes,
+                prefix_tokens: a.prefix_tokens,
+                temperature: a.temperature,
+                seed: a.seed,
+                ignore_eos: !a.no_ignore_eos,
+                limits: a.limit_ttft_ms.zip(a.limit_itl_ms).map(|(ttft_ms, itl_ms)| Limits { ttft_ms, itl_ms, at: a.limit_at }),
+                search: !a.no_search,
+                extra_body: extra_body(&a.target)?,
+            };
+            cfg.check().map_err(usage)?;
+            let t = connect(&a.target)?;
+            if let Some(max) = t.entry["max_model_len"].as_u64().filter(|max| *max < cfg.longest()) {
+                return Err(usage(format!("the longest request has {} tokens with its answer, and the server takes {max}", cfg.longest())));
+            }
+            let run = Run::start();
+            let results = load::run(&t, &cfg, &mut log).map_err(failure)?;
+            let e = run.envelope("load", &label(&a.target, &t), t.describe(), cfg.json(), results);
+            let none = cfg.limits.is_some() && load::highest(&e).is_none();
+            emit(&[e], &Outputs { out: a.out, out_md: a.out_md, gate: false })?;
+            Ok(if none { GATE_FAILED } else { 0 })
         }
         Command::RealBench(a) => {
             let cfg = RealBenchConfig { harness: a.harness, python: a.python, max_tokens: a.max_tokens, extra_body: extra_body(&a.target)? };
@@ -794,10 +890,10 @@ fn run(cli: Cli) -> Result<u8> {
                 let n = (1..).find(|n| files(*n).iter().all(|f| !f.exists())).unwrap_or(1);
                 let [file, run_file] = files(n);
                 log(format!("spark-real-bench: run {n} of {name}, max_tokens {}", cfg.max_tokens));
-                let (started, t0) = (now_unix(), Instant::now());
+                let started = Run::start();
                 let run = real_bench::run(&t, &cfg, &name, a.target.api_key.as_deref(), &run_file).map_err(failure)?;
                 let (config, res) = real_bench::from_run_file(&run);
-                let mut e = report::envelope("real-bench", &name, t.describe(), config, res, started, t0.elapsed().as_secs_f64());
+                let mut e = started.envelope("real-bench", &name, t.describe(), config, res);
                 if !baseline.is_empty() {
                     real_bench::attach_baseline(&mut e, &baseline);
                 }
@@ -925,7 +1021,10 @@ fn run(cli: Cli) -> Result<u8> {
                     FlavorArg::Vllm => Flavor::Vllm,
                 },
                 model: a.model,
+                slots: a.slots,
+                queue: a.queue,
                 first_token_ms: a.first_token_ms,
+                prefill_tok_s: a.prefill_tok_s,
                 chunk_ms: a.chunk_ms,
                 tokens_per_chunk: a.tokens_per_chunk,
                 mtp_k: a.mtp_k,

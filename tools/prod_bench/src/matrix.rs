@@ -158,7 +158,7 @@ fn slim(e: &Value) -> Value {
         slim["passes"] = s["passes"].as_array().into_iter().flatten().filter(|p| p["kind"] == "warm").map(pass).collect();
         rounded(&slim)
     };
-    let mut r = keep(e, &["tool", "version", "git_sha", "kind", "label", "started_unix", "target", "config"]);
+    let mut r = keep(e, &["tool", "version", "git_sha", "kind", "label", "started_unix", "host_load", "target", "config"]);
     if let Some(target) = r["target"].as_object_mut() {
         target.remove("url");
     }

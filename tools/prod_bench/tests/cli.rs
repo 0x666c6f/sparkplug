@@ -740,6 +740,132 @@ fn a_long_context_is_prefilled_once_and_asked_three_times() {
     });
 }
 
+/// A mock that runs one request at a time, 50 ms each at the least.
+fn one_at_a_time(queue: Option<usize>) -> MockServer {
+    MockServer::start(MockConfig { slots: Some(1), queue, first_token_ms: 22, chunk_ms: 4, ..quick() }, 0).unwrap()
+}
+
+/// `load` with answers of eight tokens to short prompts.
+fn load(m: &MockServer, out: &Path, more: &[&str]) -> (i32, Value, Output) {
+    let o = run(&[&["load", "--url", &m.url(), "--prompt-tokens", "150", "--shared", "0", "--max-tokens", "8", "--out", path(out)], more].concat());
+    (code(&o), if out.exists() { read_json(out) } else { Value::Null }, o)
+}
+
+#[test]
+fn load_sends_by_its_own_clock_whatever_the_server_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let (out, md) = (dir.path().join("load.json"), dir.path().join("load.md"));
+    // Twelve requests in an eighth of a second, to a server that takes at least 0.6 s for them.
+    let m = one_at_a_time(None);
+    let (c, e, o) = load(&m, &out, &["--rate", "96", "--requests", "12", "--edge-requests", "0", "--out-md", path(&md)]);
+    assert_eq!(c, 0, "{}", stderr(&o));
+    assert_eq!((e["kind"].as_str(), &e["gates"], m.requests()), (Some("load"), &json!([]), 12));
+    let r = &e["results"]["rates"][0];
+    assert_eq!((&r["sent"], &r["refused"], &r["failed"], &r["broken"]), (&json!(12), &json!(0), &json!(0), &Value::Null));
+    let of = |field: &str| r["requests"].as_array().unwrap().iter().map(|r| r[field].as_f64().unwrap()).collect::<Vec<_>>();
+    assert!(of("due_s").iter().all(|due| *due < 0.125), "{:?}", of("due_s"));
+    assert!(of("end_s").into_iter().fold(0.0, f64::max) >= 0.6, "{:?}", of("end_s"));
+    // A client that waits for an answer before it sends the next would send the last one half a second late.
+    assert!(of("late_ms").iter().all(|late| *late < 300.0), "{:?}", of("late_ms"));
+    assert!(r["in_flight"]["max"].as_u64().unwrap() >= 6 && m.max_in_flight() == 1, "{}", r["in_flight"]);
+    // The wait for the slot is in the TTFT, and the report says that it grew.
+    let halves = &r["ttft_p50_ms_by_half"];
+    assert!(halves[1].as_f64().unwrap() > 2.0 * halves[0].as_f64().unwrap(), "{halves}");
+    let text = std::fs::read_to_string(&md).unwrap();
+    assert!(text.contains("## Load — requests that arrive at random") && text.contains("- At 96 the server fell behind: "), "{text}");
+    assert!(!cfg!(target_os = "linux") || (e["host_load"]["before"][0].is_number() && text.contains("Load average of this machine")), "{text}");
+
+    // Saved results are read back; two of them are put side by side, and no change is read into them.
+    assert_eq!(stdout(&run(&["report", path(&out)])).trim(), text.trim());
+    let side_by_side = stdout(&run(&["compare", "--baseline", path(&out), "--candidate", path(&out)]));
+    assert!(side_by_side.contains("## Load") && side_by_side.contains("| 96 | "), "{side_by_side}");
+    let d = run(&["diff", "--before", path(&out), "--after", path(&out), "--gate"]);
+    assert!(code(&d) == 4 && stdout(&d).contains("a rate is measured once"), "{}", stdout(&d));
+}
+
+#[test]
+fn a_refused_request_is_counted_and_breaks_the_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("load.json");
+    let m = one_at_a_time(Some(2));
+    let limits = ["--limit-ttft-ms", "60000", "--limit-itl-ms", "60000", "--limit-at", "50"];
+    let (c, e, o) = load(&m, &out, &[&["--rate", "200", "--requests", "16", "--edge-requests", "2", "--no-search"], &limits[..]].concat());
+    let r = &e["results"]["rates"][0];
+    let refused = r["refused"].as_u64().unwrap();
+    assert!(refused >= 8 && refused == m.refused() && refused + m.requests() == 20, "{refused} of 20, the server says {}", m.refused());
+    assert_eq!((&r["failed"], &r["first_error"], &r["broken"]), (&json!(0), &Value::Null, &json!([format!("{refused} refused")])));
+    assert_eq!((c, &e["results"]["highest"]), (8, &json!({"kept": null, "broken": 200.0})), "{}", stderr(&o));
+    assert!(stdout(&o).contains("**No rate that was tried is within the limits**"), "{}", stdout(&o));
+
+    // A server that refuses the key answers nothing at all: there is no result.
+    let closed = MockServer::start(MockConfig { api_key: Some("k".into()), ..quick() }, 0).unwrap();
+    let o = run(&["load", "--url", &closed.url(), "--requests", "4", "--edge-requests", "0", "--rate", "100"]);
+    assert!(code(&o) == 1 && stderr(&o).contains("401"), "{}", stderr(&o));
+}
+
+#[test]
+fn load_finds_the_highest_rate_within_the_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("load.json");
+    // Two at a time and 40 ms each: 50 a second at the most.
+    let m = MockServer::start(MockConfig { slots: Some(2), first_token_ms: 12, chunk_ms: 4, ..quick() }, 0).unwrap();
+    let limits = ["--limit-ttft-ms", "120", "--limit-itl-ms", "60", "--requests", "30", "--edge-requests", "4"];
+    let (c, e, o) = load(&m, &out, &[&["--rate", "20"], &limits[..]].concat());
+    assert_eq!(c, 0, "{}", stderr(&o));
+    let (kept, broken) = (e["results"]["highest"]["kept"].as_f64().unwrap(), e["results"]["highest"]["broken"].as_f64().unwrap());
+    assert!(kept < 100.0 && kept < broken && broken / kept <= 1.1, "{kept} to {broken}: {}", stderr(&o));
+    let rates = e["results"]["rates"].as_array().unwrap();
+    assert!(rates[0]["rate"] == 20.0 && rates.len() > 3, "{}", stderr(&o));
+    for r in rates {
+        let rate = r["rate"].as_f64().unwrap();
+        assert!((rate <= kept && r["broken"] == json!([])) || rate >= broken, "{rate}: {}", r["broken"]);
+    }
+    assert!(stdout(&o).contains(&format!("**Highest rate within the limits: {kept} requests a second** (TTFT p95 ≤ 120 ms")), "{}", stdout(&o));
+}
+
+#[test]
+fn the_same_seed_sends_the_same_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let sent = |more: &[&str]| {
+        let (m, out) = (MockServer::start(quick(), 0).unwrap(), dir.path().join("load.json"));
+        let mix = ["--prompt-tokens", "100:3,300:1", "--shared", "50", "--prefixes", "2", "--prefix-tokens", "200", "--max-tokens", "4:1,8:1"];
+        let rate = ["--rate", "400", "--requests", "16", "--edge-requests", "2"];
+        let o = run(&[&["load", "--url", &m.url(), "--out", path(&out)], &mix[..], &rate[..], more].concat());
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        let mut bodies: Vec<String> = m.bodies().iter().map(Value::to_string).collect();
+        bodies.sort();
+        (bodies, read_json(&out))
+    };
+    let ((a, e), (b, _), (other, _)) = (sent(&[]), sent(&[]), sent(&["--seed", "7"]));
+    assert_eq!((a.len(), &a), (20, &b));
+    assert!(a.iter().all(|body| !other.contains(body)));
+    let fields: Value = serde_json::from_str(&a[0]).unwrap();
+    assert_eq!((&fields["stream"], &fields["ignore_eos"], &fields["temperature"]), (&json!(true), &json!(true), &json!(0.0)));
+    // The mock reports what it found in its cache: the shared text, from its second request on.
+    let kinds = e["results"]["rates"][0]["by_prompt"].as_array().unwrap();
+    let cached = |shared: bool| kinds.iter().filter(|k| k["shared"] == shared).map(|k| k["cached_tokens"].as_f64().unwrap()).fold(0.0, f64::max);
+    assert!(kinds.len() == 4 && cached(true) > 100.0 && cached(false) < 16.0, "{kinds:?}");
+}
+
+#[test]
+fn load_refuses_what_it_cannot_measure() {
+    for (bad, why) in [
+        (&["--rate", "0"][..], "--rate"),
+        (&["--prompt-tokens", "256:x"], "not a mix"),
+        (&["--shared", "120"], "--shared"),
+        (&["--limit-ttft-ms", "100"], "--limit-itl-ms"),
+        (&["--limit-ttft-ms", "100", "--limit-itl-ms", "50", "--requests", "10"], "it takes 20"),
+        (&["--extra-body", r#"{"max_tokens": 8}"#], "--extra-body"),
+    ] {
+        let o = run(&[&["load", "--url", "http://127.0.0.1:9"], bad].concat());
+        assert!(code(&o) == 2 && stderr(&o).contains(why), "{bad:?} is checked before connecting: {}", stderr(&o));
+    }
+    let m = MockServer::start(MockConfig { max_model_len: 8192, ..quick() }, 0).unwrap();
+    let o = run(&["load", "--url", &m.url()]);
+    assert_eq!((code(&o), m.requests()), (2, 0));
+    assert!(stderr(&o).contains("the longest request has 10368 tokens with its answer, and the server takes 8192"), "{}", stderr(&o));
+}
+
 /// A stand-in for the external harness: a directory with its package, and a `python` that writes down
 /// its arguments and its key and hands back a run file that passes the first `passes` of 30 tasks.
 fn harness(dir: &Path, passes: usize) -> std::path::PathBuf {
@@ -880,6 +1006,49 @@ fn a_diff_names_what_got_worse_and_its_exit_code_says_so() {
     assert_eq!(diff(&["decode.json"], &["needle.json"]).0, 4);
     let o = run(&["diff", "--before", path(&file("decode.json")), "--after", path(&file("none.json"))]);
     assert_eq!(code(&o), 2, "{}", stderr(&o));
+}
+
+/// docs/PERF_LEDGER.md is filled by a script that reads these results: it finds its way in every kind.
+/// Of each it wants the load of the machine, which comes from /proc.
+#[test]
+#[cfg(target_os = "linux")]
+fn every_kind_of_result_gives_the_ledger_a_row() {
+    let m = MockServer::start(quick(), 0).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    dataset(dir.path(), &[true, false, true]);
+    let python = harness(&dir.path().join("harness"), 22);
+    let real = format!("real-bench --harness harness --python {} --out-dir .", path(&python));
+    for (result, call, row) in [
+        (
+            "decode.json",
+            "decode --concurrency 1,2 --warm-passes 1 --max-tokens 8 --out decode.json",
+            "| prod-bench decode, prod-bench's bench prompt, 8 tokens, T = 0, K up to 2, 1 warm passes | c1: ",
+        ),
+        (
+            "load.json",
+            "load --rate 100 --requests 20 --edge-requests 0 --shared 0 --limit-ttft-ms 60000 --limit-itl-ms 60000 --no-search --out load.json",
+            "| highest rate within TTFT p95 60000 ms and p95 between tokens 60000 ms: 100 requests/s; at 100/s: ",
+        ),
+        ("needle.json", "needle --out needle.json", "| prod-bench needle, prompts of up to 31,730 tokens | 3 of 3 found |"),
+        (
+            "long.json",
+            "long --context 131072 --decode-passes 1 --out long.json",
+            "| prod-bench long, window 131,072 tokens, K up to 2 | 3 of 3 found, first prompt read in ",
+        ),
+        ("gsm8k.json", "gsm8k --dataset gsm8k-test.jsonl --gsm8k-limit 3 --out gsm8k.json", ", max_tokens 1024 | 2 of 3 correct, "),
+        ("real-bench-1.json", &real, "| prod-bench real-bench, c1, T = 0 | 22 of 30 passed, 0 errors |"),
+    ] {
+        let o = command().current_dir(dir.path()).args(call.split(' ')).args(["--url", &m.url()]).output().unwrap();
+        assert_eq!(code(&o), 0, "{call}: {}", stderr(&o));
+        // It also wants a commit of this repository. The mock names none, so it gets prod-bench's own.
+        let result = dir.path().join(result);
+        let mut e = read_json(&result);
+        e["target"]["build_info"]["git_sha"] = json!(prod_bench::report::GIT_SHA);
+        std::fs::write(&result, e.to_string()).unwrap();
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/ledger.py");
+        let o = Command::new("python3").args(["-IB", script, "show", path(&result)]).output().expect("python3 runs");
+        assert!(code(&o) == 0 && stdout(&o).contains(row), "{call}: {}{}", stdout(&o), stderr(&o));
+    }
 }
 
 #[test]

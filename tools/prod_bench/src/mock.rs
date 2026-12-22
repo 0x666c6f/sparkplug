@@ -13,12 +13,16 @@
 //! [`FULL_K_STREAMS`] streams at once each of them gets one draft at most, as sparkplug does it. A mock
 //! that chooses for itself ([`K::Auto`]) draws that line one stream later, so that the two differ.
 //!
+//! It answers every request at once, unless it is given slots: then so many run and the others wait in
+//! the order they came, and with a limit on that queue the next is refused with HTTP 429, as sparkplug does.
+//!
 //! The mock says it runs the model `mock`, on which no gate is judged ([`crate::report`]): a dry
 //! run passes nothing. The tests give it the real model's name.
+use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -48,13 +52,20 @@ pub struct MockConfig {
     pub recipe: String,
     /// The K of a request that names none.
     pub mtp_k: K,
+    /// What it says it runs at once.
     pub max_concurrency: u64,
     pub max_model_len: u64,
     /// Requests are tagged `lossy` instead of `speculative` or `lossless_k0`.
     pub lossy: bool,
     /// Runs every request at its own K and says nothing about it.
     pub ignores_k: bool,
+    /// Requests it does run at once; `None`: all of them.
+    pub slots: Option<usize>,
+    /// Requests that may wait for a slot; `None`: any number.
+    pub queue: Option<usize>,
     pub first_token_ms: u64,
+    /// Prompt tokens it reads a second, those in its prefix cache aside; `None`: a prompt costs no time.
+    pub prefill_tok_s: Option<u64>,
     pub chunk_ms: u64,
     /// Tokens per streamed chunk: 1 + accepted drafts, as a server with MTP sends them. At most 1 + K.
     pub tokens_per_chunk: u64,
@@ -82,7 +93,10 @@ impl Default for MockConfig {
             max_model_len: 131_072,
             lossy: false,
             ignores_k: false,
+            slots: None,
+            queue: None,
             first_token_ms: 5,
+            prefill_tok_s: None,
             chunk_ms: 2,
             tokens_per_chunk: 1,
             honor_ignore_eos: true,
@@ -97,9 +111,20 @@ impl Default for MockConfig {
 
 const MODES: [&str; 3] = ["lossless_k0", "speculative", "lossy"];
 
+/// Who runs and who waits.
+#[derive(Debug, Default)]
+struct Line {
+    running: usize,
+    waiting: VecDeque<u64>,
+    came: u64,
+}
+
 /// What the mock saw.
 #[derive(Debug, Default)]
 struct State {
+    line: Mutex<Line>,
+    moved: Condvar,
+    refused: AtomicU64,
     requests: AtomicU64,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
@@ -110,6 +135,40 @@ struct State {
     accepted: [AtomicU64; 2],
     seen_prompts: Mutex<Vec<String>>,
     bodies: Mutex<Vec<Value>>,
+}
+
+impl State {
+    /// Waits for a slot, first come first served; `false` if the queue is full.
+    fn enter(&self, cfg: &MockConfig) -> bool {
+        let slots = cfg.slots.unwrap_or(usize::MAX);
+        let mut line = self.line.lock().unwrap_or_else(|e| e.into_inner());
+        if line.running >= slots && line.waiting.len() >= cfg.queue.unwrap_or(usize::MAX) {
+            return false;
+        }
+        line.came += 1;
+        let me = line.came;
+        line.waiting.push_back(me);
+        while line.running >= slots || line.waiting.front() != Some(&me) {
+            line = self.moved.wait(line).unwrap_or_else(|e| e.into_inner());
+        }
+        line.waiting.pop_front();
+        line.running += 1;
+        // The next in line may have a slot as well.
+        self.moved.notify_all();
+        true
+    }
+
+    fn leave(&self) {
+        self.line.lock().unwrap_or_else(|e| e.into_inner()).running -= 1;
+        self.moved.notify_all();
+    }
+
+    /// The part of a prompt that begins like one seen before.
+    fn known(&self, prompt: &str) -> f64 {
+        let seen = self.seen_prompts.lock().unwrap_or_else(|e| e.into_inner());
+        let common = |s: &String| s.bytes().zip(prompt.bytes()).take_while(|(a, b)| a == b).count();
+        seen.iter().map(common).max().unwrap_or(0) as f64 / prompt.len().max(1) as f64
+    }
 }
 
 /// A running mock; stops accepting when dropped.
@@ -151,7 +210,12 @@ impl MockServer {
         self.state.requests.load(Ordering::SeqCst)
     }
 
-    /// The most chat requests that were in flight at once.
+    /// Chat requests turned away because the queue was full.
+    pub fn refused(&self) -> u64 {
+        self.state.refused.load(Ordering::SeqCst)
+    }
+
+    /// The most chat requests that ran at once.
     pub fn max_in_flight(&self) -> usize {
         self.state.max_in_flight.load(Ordering::SeqCst)
     }
@@ -237,6 +301,10 @@ fn handle(cfg: &MockConfig, st: &State, mut s: TcpStream) -> io::Result<()> {
                     None => return error(&mut s, 400, "`x_mtp_k` must be 0, 1 or 2"),
                 },
             };
+            if !st.enter(cfg) {
+                st.refused.fetch_add(1, Ordering::SeqCst);
+                return error(&mut s, 429, "the request queue is full; retry shortly");
+            }
             st.requests.fetch_add(1, Ordering::SeqCst);
             // Counted at admission, so that a scrape right after a stream's [DONE] sees it.
             let mode = if cfg.lossy { 2 } else { usize::from(k != K::Fixed(0)) };
@@ -246,6 +314,7 @@ fn handle(cfg: &MockConfig, st: &State, mut s: TcpStream) -> io::Result<()> {
             st.max_in_flight.fetch_max(now, Ordering::SeqCst);
             let r = if body["stream"] == true { stream(cfg, st, &mut s, &body, k) } else { complete(cfg, st, &mut s, &body) };
             st.in_flight.fetch_sub(1, Ordering::SeqCst);
+            st.leave();
             r
         }
         _ => error(&mut s, 404, "no such route"),
@@ -307,11 +376,8 @@ pub fn prompt_tokens(text: &str) -> u64 {
 }
 
 fn usage(cfg: &MockConfig, st: &State, prompt: &str, completion: u64) -> Value {
-    let p = prompt_tokens(prompt);
-    let mut seen = st.seen_prompts.lock().unwrap_or_else(|e| e.into_inner());
-    let common = |s: &String| s.bytes().zip(prompt.bytes()).take_while(|(a, b)| a == b).count();
-    let known = seen.iter().map(common).max().unwrap_or(0) as f64 / prompt.len().max(1) as f64;
-    seen.push(prompt.to_string());
+    let (p, known) = (prompt_tokens(prompt), st.known(prompt));
+    st.seen_prompts.lock().unwrap_or_else(|e| e.into_inner()).push(prompt.to_string());
     let details = match cfg.flavor {
         // The last token is always computed.
         Flavor::Sparkplug => json!({"cached_tokens": ((p as f64 * known) as u64).min(p.saturating_sub(1))}),
@@ -345,7 +411,8 @@ fn stream(cfg: &MockConfig, st: &State, s: &mut TcpStream, body: &Value, k: K) -
     write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")?;
     let chunk = |delta: Value, finish: Option<&str>| json!({"id": "mock", "object": "chat.completion.chunk", "model": cfg.model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
     sse(s, &chunk(json!({"role": "assistant", "content": ""}), None))?;
-    std::thread::sleep(Duration::from_millis(cfg.first_token_ms));
+    let read = cfg.prefill_tok_s.map_or(0.0, |rate| prompt_tokens(&prompt) as f64 * (1.0 - st.known(&prompt)) / rate as f64);
+    std::thread::sleep(Duration::from_millis(cfg.first_token_ms) + Duration::from_secs_f64(read));
     let tag = prompts::fingerprint(&prompt)[..4].to_string();
     let mut sent = 0u64;
     while sent < n {

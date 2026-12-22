@@ -10,6 +10,7 @@
 //! - [`gsm8k`]: GSM8K-300 with the baseline harness's prompt, extraction and paired McNemar (G-Q1).
 //! - [`needle`]: Needle at 32K, three depths (G-A2).
 //! - [`long`]: Needle and decode in a context of 131,072 or 524,288 tokens (G-L128, G-L512).
+//! - [`load`]: requests that arrive at random, and the highest rate that keeps two limits.
 //! - [`real_bench`]: `spark-real-bench` run by its own harness, against three baseline runs (G-Q2).
 //! - [`report`]: JSON envelopes, Markdown, gates, and the comparison of a candidate with a control.
 //! - [`diff`]: what got worse between two results of a server, before and after a change.
@@ -21,6 +22,7 @@ pub mod diff;
 pub mod gsm8k;
 pub mod http;
 pub mod k;
+pub mod load;
 pub mod long;
 pub mod matrix;
 pub mod mock;

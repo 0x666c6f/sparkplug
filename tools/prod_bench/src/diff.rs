@@ -97,7 +97,7 @@ fn measured(side: &[Value]) -> Vec<(String, Vec<Part<'_>>)> {
         match e["kind"].as_str().unwrap_or_default() {
             "decode" => report::settings(e).into_iter().for_each(|s| add(format!("decode {}", s["key"].as_str().unwrap_or("?")), (e, s))),
             "long" => add(format!("long {}", e["config"]["window"]), (e, e)),
-            kind @ ("gsm8k" | "needle" | "real-bench") => add(kind.into(), (e, e)),
+            kind @ ("gsm8k" | "needle" | "load" | "real-bench") => add(kind.into(), (e, e)),
             _ => {}
         }
     }
@@ -521,6 +521,8 @@ pub fn diff(before: &[Value], after: &[Value]) -> Diff {
                 off_config(x.0, y.0, &["max_tokens", "temperature", "seed"])
             }
             ("long", [x], [y]) => t.long(name, x.0, y.0),
+            // Each rate is measured once, and nothing says how much of a difference is chance.
+            ("load", ..) => vec!["a rate is measured once: `compare` puts the two side by side, without a verdict".into()],
             _ => vec![format!("{} results before and {} after: name one of each", x.len(), y.len())],
         };
         if !off.is_empty() {

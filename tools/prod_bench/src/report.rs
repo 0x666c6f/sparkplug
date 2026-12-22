@@ -4,17 +4,19 @@
 //! with the same protocol.
 //!
 //! Every envelope names the tool and its git revision, the target (URL, model, what the server
-//! said about itself — never the API key), the full configuration and the raw results, so two
-//! reports are comparable or visibly not.
+//! said about itself — never the API key), how busy the client's machine was, the full configuration
+//! and the raw results, so two reports are comparable or visibly not.
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
 use crate::decode;
 use crate::gsm8k::{self, Paired};
 use crate::k::K;
+use crate::load;
 use crate::long;
 use crate::prompts::{self, KINDS};
 use crate::real_bench;
@@ -53,6 +55,48 @@ pub fn envelope(kind: &str, label: &str, target: Value, config: Value, results: 
     });
     e["gates"] = Value::Array(gates(&e).iter().map(Gate::json).collect());
     e
+}
+
+/// A run from its first request on: when that was, and how busy this machine was then.
+pub struct Run {
+    started: Instant,
+    started_unix: u64,
+    load: Value,
+}
+
+impl Run {
+    pub fn start() -> Run {
+        let started_unix = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        Run { started: Instant::now(), started_unix, load: load_average() }
+    }
+
+    /// The envelope of what was measured since.
+    pub fn envelope(&self, kind: &str, label: &str, target: Value, config: Value, results: Value) -> Value {
+        let mut e = envelope(kind, label, target, config, results, self.started_unix, self.started.elapsed().as_secs_f64());
+        e["host_load"] = json!({"before": self.load, "after": load_average()});
+        e
+    }
+}
+
+/// This machine's load averages over 1, 5 and 15 minutes; `null` where the system does not say.
+fn load_average() -> Value {
+    let text = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+    let of: Vec<f64> = text.split_whitespace().take(3).filter_map(|x| x.parse().ok()).collect();
+    if of.len() == 3 {
+        json!(of)
+    } else {
+        Value::Null
+    }
+}
+
+/// How busy the client's machine was around each result, as far as they say.
+fn load_line(results: &[Value]) -> Option<String> {
+    let one = |e: &Value| {
+        let minute = |when: &str| e["host_load"][when][0].as_f64();
+        Some(format!("{:.2} → {:.2} ({})", minute("before")?, minute("after")?, e["kind"].as_str()?))
+    };
+    let of: Vec<String> = results.iter().filter_map(one).collect();
+    (!of.is_empty()).then(|| format!("Load average of this machine, before → after: {}.", of.join(", ")))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -913,12 +957,16 @@ pub fn markdown(results: &[Value]) -> String {
     if let Some(e) = results.first() {
         let _ = writeln!(md, "Harness: {} {} (git {}).\n", TOOL, e["version"].as_str().unwrap_or("?"), e["git_sha"].as_str().unwrap_or("?"));
     }
+    if let Some(line) = load_line(results) {
+        let _ = writeln!(md, "{line}\n");
+    }
     for e in results {
         md.push_str(&match e["kind"].as_str() {
             Some("decode") => decode_markdown(e),
             Some("gsm8k") => gsm8k_markdown(e),
             Some("needle") => needle_markdown(e),
             Some("long") => long::markdown(e),
+            Some("load") => load::markdown(e),
             Some("real-bench") => real_bench::markdown(e),
             _ => continue,
         });
@@ -1129,6 +1177,15 @@ pub fn compare(control: &[Value], candidate: &[Value]) -> Comparison {
         md.push('\n');
     }
 
+    // Requests that arrive at random.
+    let mut loads = Value::Null;
+    if let (Some(x), Some(y)) = (of_kind(control, "load").first(), of_kind(candidate, "load").first()) {
+        let (table, differs, j) = load::comparison(x, y);
+        let _ = writeln!(md, "## Load\n\n{table}");
+        warnings.extend(differs);
+        loads = j;
+    }
+
     // spark-real-bench, paired by task with the control's runs.
     let runs = of_kind(control, "real-bench");
     let mut real = vec![];
@@ -1153,7 +1210,7 @@ pub fn compare(control: &[Value], candidate: &[Value]) -> Comparison {
         "tool": TOOL, "version": env!("CARGO_PKG_VERSION"), "git_sha": GIT_SHA, "kind": "comparison",
         "control": {"label": cl, "target": control.first().map(|e| e["target"].clone())},
         "candidate": {"label": dl, "target": candidate.first().map(|e| e["target"].clone())},
-        "decode": decode_rows, "gsm8k": gsm, "needle": needle, "long": longs, "real_bench": real,
+        "decode": decode_rows, "gsm8k": gsm, "needle": needle, "long": longs, "load": loads, "real_bench": real,
         "gates": gates.iter().map(Gate::json).collect::<Vec<_>>(), "warnings": warnings,
     });
     Comparison { json, markdown: md, gates }

@@ -23,6 +23,8 @@ All notable changes to this project are documented in this file. The format is b
 - [docs/PERF_LEDGER.md](docs/PERF_LEDGER.md) lists what was measured, each number with its commit and the load of the
   machine. `tools/prod_bench/ledger.py` makes a row from a report.
 - `tools/step_sim` tells how long a decode step takes, from the bytes it reads and the kernels it launches.
+- `prod-bench load` sends requests at random times, so many a second, and looks for the highest rate that keeps a limit
+  for the first token and one for the time between tokens.
 
 ### Changed
 

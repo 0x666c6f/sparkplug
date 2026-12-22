@@ -42,6 +42,7 @@ use std::time::Instant;
 
 use serde_json::{json, Map, Value};
 
+use crate::http::{Connection, HttpError, SseEnd};
 use crate::k::K;
 use crate::openai::{self, ServerKind, SpecCounters, Target};
 use crate::prompts::{self, KINDS};
@@ -246,6 +247,8 @@ pub struct Stream {
     pub reasoning: String,
     pub content: String,
     pub error: Option<String>,
+    /// The status the server answered with, where that was all it answered.
+    pub status: Option<u16>,
 }
 
 impl Stream {
@@ -265,6 +268,58 @@ impl Stream {
     pub fn tpot_ms(&self) -> Option<f64> {
         let (first, last) = (self.chunks.first()?, self.chunks.last()?);
         (self.tokens() > 1 && last > first).then(|| (last - first) * 1e3 / (self.tokens() - 1) as f64)
+    }
+
+    /// Writes the request on an open connection and reads every event of the answer.
+    pub(crate) fn ask(&mut self, conn: Result<Connection, HttpError>, body: &str, epoch: Instant) {
+        let since = |at: Instant| at.saturating_duration_since(epoch).as_secs_f64();
+        let mut bad = None;
+        let mut event = |data: &str, at: Instant| {
+            let v: Value = match serde_json::from_str(data) {
+                Ok(v) => v,
+                Err(_) => {
+                    bad = Some(format!("an event that is not JSON: {}", data.chars().take(160).collect::<String>()));
+                    return false;
+                }
+            };
+            if let Some(e) = v.get("error") {
+                bad = Some(format!("the stream carried an error: {e}"));
+                return false;
+            }
+            if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+                self.usage = Some(Usage {
+                    prompt_tokens: u["prompt_tokens"].as_u64(),
+                    completion_tokens: u["completion_tokens"].as_u64(),
+                    cached_tokens: u["prompt_tokens_details"]["cached_tokens"].as_u64(),
+                });
+            }
+            if let Some(c) = v["choices"].get(0) {
+                if openai::delta_has_text(&c["delta"]) {
+                    self.chunks.push(since(at));
+                    let (reasoning, content) = openai::delta_text(&c["delta"]);
+                    self.reasoning.push_str(reasoning);
+                    self.content.push_str(content);
+                }
+                if let Some(f) = c["finish_reason"].as_str() {
+                    self.finish_reason = Some(f.to_string());
+                }
+            }
+            true
+        };
+        let out = conn.and_then(|c| c.post_sse("/v1/chat/completions", body, &mut event));
+        self.end = epoch.elapsed().as_secs_f64();
+        match out {
+            Ok(o) => {
+                self.sent = since(o.sent);
+                self.error = bad.or_else(|| (o.end != SseEnd::Done).then(|| "the stream ended without [DONE]".into()));
+            }
+            Err(e) => {
+                self.error = Some(e.to_string());
+                if let HttpError::Status { status, .. } = e {
+                    self.status = Some(status);
+                }
+            }
+        }
     }
 
     /// What was generated: the reasoning, then the answer.
@@ -448,7 +503,7 @@ impl Pass {
 }
 
 /// The streamed request body of one stream.
-fn stream_body(t: &Target, cfg: &DecodeConfig, prompt: &Prompt, temperature: f64, seed: u64, k: Option<K>) -> String {
+pub(crate) fn stream_body(t: &Target, cfg: &DecodeConfig, prompt: &Prompt, temperature: f64, seed: u64, k: Option<K>) -> String {
     let mut messages = vec![json!({"role": "user", "content": prompt.text})];
     messages.extend(prompt.start.map(|start| json!({"role": "assistant", "content": start})));
     let mut fields = json!({
@@ -477,60 +532,7 @@ fn run_stream(t: &Target, index: usize, prompt: &Prompt, body: &str, epoch: Inst
     let conn = t.ep.connect(t.timeout);
     // Every stream reaches the barrier, connected or not, so that none waits forever.
     barrier.wait();
-    let conn = match conn {
-        Ok(c) => c,
-        Err(e) => {
-            s.error = Some(e.to_string());
-            s.end = epoch.elapsed().as_secs_f64();
-            return s;
-        }
-    };
-    let since = |at: Instant| at.saturating_duration_since(epoch).as_secs_f64();
-    let mut bad = None;
-    let out = conn.post_sse("/v1/chat/completions", body, &mut |data, at| {
-        let v: Value = match serde_json::from_str(data) {
-            Ok(v) => v,
-            Err(_) => {
-                bad = Some(format!("an event that is not JSON: {}", data.chars().take(160).collect::<String>()));
-                return false;
-            }
-        };
-        if let Some(e) = v.get("error") {
-            bad = Some(format!("the stream carried an error: {e}"));
-            return false;
-        }
-        if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
-            s.usage = Some(Usage {
-                prompt_tokens: u["prompt_tokens"].as_u64(),
-                completion_tokens: u["completion_tokens"].as_u64(),
-                cached_tokens: u["prompt_tokens_details"]["cached_tokens"].as_u64(),
-            });
-        }
-        if let Some(c) = v["choices"].get(0) {
-            if openai::delta_has_text(&c["delta"]) {
-                s.chunks.push(since(at));
-                let (reasoning, content) = openai::delta_text(&c["delta"]);
-                s.reasoning.push_str(reasoning);
-                s.content.push_str(content);
-            }
-            if let Some(f) = c["finish_reason"].as_str() {
-                s.finish_reason = Some(f.to_string());
-            }
-        }
-        true
-    });
-    s.end = epoch.elapsed().as_secs_f64();
-    match out {
-        Ok(o) => {
-            s.sent = since(o.sent);
-            if let Some(b) = bad {
-                s.error = Some(b);
-            } else if o.end != crate::http::SseEnd::Done {
-                s.error = Some("the stream ended without [DONE]".into());
-            }
-        }
-        Err(e) => s.error = Some(e.to_string()),
-    }
+    s.ask(conn, body, epoch);
     s
 }
 

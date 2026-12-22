@@ -116,6 +116,19 @@ pub fn suite_prompt(i: usize) -> String {
     format!("{task}\nDelivery service export, chronological order, SLA 2000 ms. One row per shipment.\n{}\n{task}", suite_rows(i).join("\n"))
 }
 
+/// Tokens of a row. The counts pinned here have the same at 90 rows and at 9,610.
+const ROW_TOKENS: f64 = 54.4;
+/// And of the line above the rows.
+const HEADER_TOKENS: f64 = 30.0;
+
+/// A delivery export of about `tokens` tokens. Its name is among its first words: a prefix cache finds
+/// nothing of one export in another, even if they list the same shipments (those of `number`).
+pub fn export(name: &str, number: usize, tokens: u64) -> String {
+    let rows = ((tokens as f64 - HEADER_TOKENS) / ROW_TOKENS).round().max(0.0) as usize;
+    let rows: String = (0..rows).map(|j| row(number, j) + "\n").collect();
+    format!("Delivery service export {name}, chronological order, SLA 2000 ms. One row per shipment.\n{rows}")
+}
+
 /// The bench prompt: suite prompt 2.
 pub fn bench_prompt() -> String {
     suite_prompt(BENCH_PROMPT_INDEX)
