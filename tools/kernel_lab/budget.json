@@ -19,6 +19,7 @@
       "k_linear_fp16_batch<1,3,16>": {"registers": 103, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 74752},
       "k_linear_parts": {"registers": 40, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 6144, "dynamic_smem": 0},
       "k_linear_u4_batch<12,16>": {"registers": 126, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 87040},
+      "k_linear_u4_batch<2,24>": {"registers": 78, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 61440},
       "k_linear_u4_batch<3,24>": {"registers": 80, "stack": 8, "spill_stores": 4, "spill_loads": 12, "static_smem": 0, "dynamic_smem": 89088},
       "k_linear_u4_batch<4,24>": {"registers": 80, "stack": 8, "spill_stores": 4, "spill_loads": 8, "static_smem": 0, "dynamic_smem": 82176},
       "k_linear_u4_batch<6,24>": {"registers": 80, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": 89088},

@@ -1,6 +1,6 @@
 # sparkplug — the Kernel Lab
 
-Status: as built. Date: 2026-12-22. It describes the kernels and the step of `main` at `a738908`.
+Status: as built. Date: 2026-12-22. It describes the kernels and the step of `main` at `b6f4d18`.
 Vocabulary: [GLOSSARY.md](GLOSSARY.md). Kernels: [CUDA_KERNELS.md](CUDA_KERNELS.md). Dual stream, that is a
 step's main lane and side lane: [M2_NOTES.md](M2_NOTES.md) §9. Drafts per stream:
 [ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md).
@@ -48,7 +48,7 @@ python3 -IB tools/kernel_lab/report.py --write    # record today's numbers as th
 ```
 
 It compiles every `crates/sparkplug-cuda/kernels/*.cu` with the flags of `build.rs`, to device code only. The
-budget, `tools/kernel_lab/budget.json`, holds six numbers for each of the 103 kernels: registers, stack, spill
+budget, `tools/kernel_lab/budget.json`, holds six numbers for each of the 104 kernels: registers, stack, spill
 stores, spill loads, static shared memory, and the most dynamic shared memory a launcher gives it (from
 `limits.py`). `--check` fails if a number grew, if a kernel is not in the budget, or if a kernel in the budget is
 gone. A number that shrank is reported and passes. Another nvcc than the budget's 13.0.88 is reported too.
@@ -139,10 +139,14 @@ the kernel. What a machine lacks is skipped, and the last line then says `OK (sk
 | the CUDA built-ins `k_expert_line` uses | g++ names the missing one in `test_k06_order.py`. Add it to `RUNNER` |
 | any of these, once the GPU is free | Record an export and run `plan.py --check` on it |
 
-Two such changes came while the lab was being built. 20abb17 made K05, K11 and K12 serve a batch in one call:
-`--check` named three new kernels and three that had grown. a738908 lets the blocks of `k_expert_line` take
-their items from a queue: `test_limits.py` named the call and its four bytes more a block, and
-`test_k06_order.py` named `atomicAdd`. No grid, register or sum changed.
+Three such changes came while the lab was being built:
+
+- 20abb17 made K05, K11 and K12 serve a batch in one call. `--check` named three new kernels and three that had
+  grown.
+- a738908 lets the blocks of `k_expert_line` take their items from a queue. `test_limits.py` named the call and
+  its four bytes more a block, `test_k06_order.py` named `atomicAdd`. No grid, register or sum changed.
+- b6f4d18 gives a window that is too wide for K03's window kernel to its batch kernels. `--check` named the new
+  kernel, `test_limits.py` the call: the drafter's `eagle` at three rows.
 
 ## 3. Findings
 
@@ -235,7 +239,7 @@ bytes and times are `[ESTIMATE]`s:
 
 | Streams × rows | Launches | Weights, MB | As loaded, MB | State, MB | At 225 GB/s | Measured step |
 |---|---:|---:|---:|---:|---:|---:|
-| 1 × 3 | 569 | 3,835 | 3,940 | 105 | 18.0 ms | 18.7 ms, `h2a-c1` |
+| 1 × 3 | 569 | 3,835 | 3,929 | 105 | 17.9 ms | 18.7 ms, `h2a-c1` |
 | 2 × 3 | 699 | 4,722 | 5,057 | 209 | 23.4 ms | 25.5 ms, ADR-003 |
 | 4 × 2 | 674 | 5,045 | 5,640 | 352 | 26.6 ms | 28.9 ms, ADR-003 |
 | 8 × 2 | 795 | 6,253 | 8,312 | 704 | 40.1 ms | 44.2 ms, ADR-003 |
@@ -247,7 +251,10 @@ bytes and times are `[ESTIMATE]`s:
   the bytes loaded, at 225 GB/s, are 86 to 94 % of the measured step. A straight line through them gives 5.1 ms
   per GB, off by 1.5 ms at most.
 - **Re-reads seem to cost full price.** Counting each expert once, the line is off by up to 4.3 ms. This is no
-  proof: 1.9 ms a row fits as well, and in these steps bytes and rows grow together.
+  proof: 1.9 ms a row fits as well, and in these steps bytes and rows grow together. One call shows it by
+  itself: since b6f4d18 a window of three rows reads `eagle` once, not twice. That is 10.9 MB less, 48 µs at
+  225 GB/s `[ESTIMATE]`, and nsys saw 49 µs less (102 to 52.7, its commit message). The second draft of three or
+  four streams saves as many bytes.
 - **Batching K05, K11 and K12** (20abb17) took an 8 × 3 step from 1,303 launches to 827.
 
 ### 3.5 Where a step's time goes

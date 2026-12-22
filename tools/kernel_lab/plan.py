@@ -51,7 +51,8 @@ class Build:
     k09: str = "step"  # "step, no factors": before SPK_GDP_FACTOR_COMMIT; "prep + scan": two kernels per entry
     expert_queue: bool = True  # the blocks of k_expert_line take their items from a queue
     dsa_batch: bool = True  # K11 and K12 take a batch in one call, and K05 reads its gate in one launch
-    linear_batch: bool = True  # K03 reads a matrix once for all rows of a batch
+    k03: str = "once"  # a matrix is read once a step; "reads eagle twice": for the one window too wide for its
+    # kernel; "by window": the batch has no kernels of its own
     head_batch: bool = True  # K13 and L1 read their head once for all entries
     draft_screen: bool = True  # lever L1; without it the whole INT4 draft head is read
 
@@ -61,7 +62,7 @@ class Build:
             "" if self.k09 == "step" else f"K09 as {self.k09}",
             "" if self.expert_queue else "K06's items dealt out",
             "" if self.dsa_batch else "K11 and K12 by entry",
-            "" if self.linear_batch else "K03 by window",
+            "" if self.k03 == "once" else f"K03 {self.k03}",
             "" if self.head_batch else "heads by entry",
             "" if self.draft_screen else "whole draft head",
         ]
@@ -97,6 +98,7 @@ def weight_bytes(m):
     return int4(m.n, m.k) if m.fmt == "int4" else mxfp8(m.n, m.k) if m.fmt == "mxfp8" else 2 * m.n * m.k
 
 
+@functools.lru_cache(maxsize=None)
 def groups_of_three(routes):
     """Groups of up to three routes of one expert, for the 92 equally likely experts of `distinct_experts`."""
     p = math.exp(-routes / 92.0)
@@ -105,6 +107,13 @@ def groups_of_three(routes):
         p *= routes / 92.0 / n
         total += p * ceil_div(n, 3)
     return 92.0 * total
+
+
+@functools.lru_cache(maxsize=None)
+def linear_launches(m, rows, steps, k03):
+    if steps and k03 == "by window":
+        return tuple(limits.launch_tiles(m, rows, commit=False, steps=True))
+    return tuple(limits.linear(m, rows, steps, wide_window=k03 == "once"))
 
 
 class Program:
@@ -130,10 +139,7 @@ class Program:
 
     def linear(self, name, rows=None):
         m, rows = self.m[name], rows or self.rows
-        if self.steps and not self.build.linear_batch:
-            launches = limits.launch_tiles(m, rows, commit=False, steps=True)
-        else:
-            launches = limits.linear(m, rows, self.steps)
+        launches = linear_launches(m, rows, self.steps, self.build.k03)
         passes = sum(x.kernel != "k_linear_parts" for x in launches)
         self.call(name.removeprefix("mtp_"), launches, weight_bytes(m), passes * weight_bytes(m))
 
@@ -412,13 +418,14 @@ class Prefill(Program):
 # ---- against an export ---------------------------------------------------------------------------------------
 
 K09_BUILDS = ("step", "step, no factors", "prep + scan")
+K03_BUILDS = ("once", "reads eagle twice", "by window")
 
 
 def builds():
     """Today's source, then the earlier builds, the nearest first."""
     yes_no = True, False
-    every = [Build(*b) for b in itertools.product(yes_no, K09_BUILDS, yes_no, yes_no, yes_no, yes_no)]
-    return sorted(every, key=lambda b: (not b.dual) + K09_BUILDS.index(b.k09) + (not b.expert_queue) + (not b.dsa_batch) + (not b.linear_batch) + (not b.head_batch))
+    every = [Build(*b) for b in itertools.product(yes_no, K09_BUILDS, yes_no, yes_no, K03_BUILDS, yes_no)]
+    return sorted(every, key=lambda b: (not b.dual) + K09_BUILDS.index(b.k09) + (not b.expert_queue) + (not b.dsa_batch) + K03_BUILDS.index(b.k03) + (not b.head_batch))
 
 
 def same_kernel(ran, planned):
@@ -478,9 +485,9 @@ def planned_step(kernels, build, exact=True):
 class Reading:
     """The steps of an export beside the plan of each.
 
-    build: the one that plans the export's widest step (of those that have a plan), or None. exact: its grids,
-    threads and shared memory are as planned too, not only its kernels. steps: [(kernels by graph, Step or
-    None)]. why: how the others differ."""
+    build: the nearest to today's that plans every kind of step, but for those no build plans; None if it is
+    all of them. exact: its grids, threads and shared memory are as planned too, not only its kernels.
+    steps: [(kernels by graph, Step or None)]. why: how the others differ."""
 
     def __init__(self, export, boundary=STEP_BOUNDARY):
         graphs = export.steps(boundary)
@@ -495,9 +502,15 @@ class Reading:
 
     @staticmethod
     def find_build(kinds):
-        for exact, kernels, build in itertools.product((True, False), kinds, builds()):
-            if planned_step(kernels, build, exact)[0]:
-                return build, exact
+        """Each kind narrows the builds down, the widest first: no single step shows all that differs."""
+        for exact in (True, False):
+            left, found = builds(), False
+            for kernels in kinds:
+                these = [b for b in left if planned_step(kernels, b, exact)[0]]
+                if these:
+                    left, found = these, True
+            if found:
+                return left[0], exact
         return None, True
 
     def other_shapes(self):

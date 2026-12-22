@@ -18,14 +18,15 @@ from plan import Build, Prefill, Shape, Step  # noqa: E402
 
 TODAY = Build()
 # Exports of one stream do not show how a build takes a batch: they count as the nearest to today's.
-NO_QUEUE = Build(expert_queue=False)  # main before a738908
+EAGLE_TWICE = Build(k03="reads eagle twice")  # main before b6f4d18
+NO_QUEUE = replace(EAGLE_TWICE, expert_queue=False)  # main before a738908
 B809F2A = replace(NO_QUEUE, dsa_batch=False)  # main before 20abb17
 NO_FACTORS = replace(NO_QUEUE, k09="step, no factors")
 OLD_K09 = replace(NO_QUEUE, k09="prep + scan")
 ONE_LANE = replace(OLD_K09, dual=False)
 K11_BY_ENTRY = replace(OLD_K09, dsa_batch=False)
 HEADS_BY_ENTRY = replace(K11_BY_ENTRY, head_batch=False)
-K03_BY_WINDOW = replace(HEADS_BY_ENTRY, linear_batch=False)
+K03_BY_WINDOW = replace(HEADS_BY_ENTRY, k03="by window")
 
 # Kernels in the two graphs of the steps that ran, [MEASURED] in nsys exports of 2026-12-21 and -22.
 RECORDED = [
@@ -166,6 +167,16 @@ class Bytes(unittest.TestCase):
             calls = {c.what: c for c in Step(Shape(8, 2, 2), build).calls[:40]}
             self.assertEqual((calls["dsa append"].read / calls["dsa append"].once, calls["router"].read / calls["router"].once), (projections, gates), str(build))
 
+    def test_a_window_too_wide_for_its_kernel(self):
+        """Since b6f4d18 three or four rows of `eagle` take one pass, not two: the window of one stream, and the second
+        draft of three or four."""
+
+        def passes(build, shape, block):
+            return next(c.read / c.once for c in Step(Shape(*shape), build).calls if (c.what, c.block) == ("eagle", block))
+
+        for shape, block, before in [((1, 1, 2), "mtp rows", 1), ((1, 2, 2), "mtp rows", 2), ((3, 2, 2), "draft 1", 2), ((4, 2, 2), "draft 1", 2), ((4, 2, 2), "mtp rows", 1)]:
+            self.assertEqual((passes(TODAY, shape, block), passes(EAGLE_TWICE, shape, block)), (1, before), (shape, block))
+
     def test_groups_of_three(self):
         self.assertAlmostEqual(plan.groups_of_three(1e-6), 1e-6)  # a single route is a group
         self.assertGreater(plan.groups_of_three(203), plan.distinct_experts(203))
@@ -177,7 +188,7 @@ class Bytes(unittest.TestCase):
         measured = {2: (22.4, 25.5), 3: (26.2, 30.8), 4: (28.9, 36.2), 5: (33.3, 44.5), 6: (37.4, 49.7), 8: (44.2, 59.1)}
         for streams, steps in measured.items():
             for k, ms in zip((1, 2), steps):
-                calls = Step(Shape(streams, k, k)).calls
+                calls = Step(Shape(streams, k, k), NO_QUEUE).calls  # 4546809, which it measured
                 planned = (total(calls, "read") + total(calls, "state")) / plan.PRACTICAL_BW * 1e3
                 self.assertTrue(0.86 <= planned / ms <= 0.945, (streams, k, planned, ms))
 
@@ -212,9 +223,17 @@ class AgainstAnExport(unittest.TestCase):
         self.assertIn("0 in steps cut off by the trace, 0 others", out)
 
     def test_an_earlier_build(self):
-        for build in NO_QUEUE, B809F2A, ONE_LANE, K11_BY_ENTRY, HEADS_BY_ENTRY, K03_BY_WINDOW:
+        for build in EAGLE_TWICE, NO_QUEUE, B809F2A, ONE_LANE, K11_BY_ENTRY, HEADS_BY_ENTRY, K03_BY_WINDOW:
             self.path.unlink(missing_ok=True)
-            status, out = self.check(self.steps((1, 0, 2), (4, 2, 2), build=build))
+            status, out = self.check(self.steps((1, 2, 2), (4, 2, 2), build=build))
+            self.assertEqual(status, 0, out)
+            self.assertIn(f"build: {build}\n", out)
+
+    def test_the_build_fits_every_step(self):
+        """Eight streams do not show whether a build reads `eagle` twice; three do."""
+        for shapes, build in ([(8, 2, 2)], TODAY), ([(8, 2, 2), (3, 2, 2)], EAGLE_TWICE):
+            self.path.unlink(missing_ok=True)
+            status, out = self.check(self.steps(*shapes, build=EAGLE_TWICE))
             self.assertEqual(status, 0, out)
             self.assertIn(f"build: {build}\n", out)
 

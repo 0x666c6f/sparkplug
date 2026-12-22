@@ -279,14 +279,17 @@ def launch_tiles(m, rows, commit, steps, hint=1):
     return [launch(f"k_linear_gemm<{FMT[m.fmt]}>", (slab, ceil_div(tiles, GEMM_WARPS), ceil_div(blocks, slab)), GEMM_WARPS * 32, GEMM_SMEM, LINEAR_SMEM)]
 
 
-def linear_batch_takes(m, rows, commit=False, hint=1):
-    """Whether a step's rows go through the matrix in one pass (`spk_linear_batch_takes`)."""
-    if commit or rows <= 4 or rows > STEP_ROWS or m.n % 16 or m.k % 32 or m.fmt == "bf16":
+def linear_batch_takes(m, rows, commit=False, hint=1, wide_window=True):
+    """Whether the batch kernels take a step's rows, in one pass over the matrix (`spk_linear_batch_takes`).
+    wide_window: also a window that `k_linear_u4_rows` cannot hold. Before b6f4d18 that took two launches of it."""
+    if commit or rows < 2 or rows > STEP_ROWS or m.n % 16 or m.k % 32 or m.fmt == "bf16":
         return False
     u4 = u4_applies(m, 1)
     ks = u4_ksplit(m.n // 16, m.k // 32) if u4 else decode_ksplit(m, hint)
     if m.n * rows * ks * 4 > LINEAR_PARTS_BYTES:
         return False
+    if rows <= U4_MAX_ROWS:
+        return wide_window and u4 and u4_rows_smem(m.k // 32, rows, U4_WARPS) > LINEAR_SMEM
     return u4 or rows > 8 or decode_smem(m.fmt, ks, rows, m.k) > LINEAR_SMEM
 
 
@@ -308,7 +311,7 @@ def plan_units(tiles, groups, ks, warps, cap):
 def linear_batch(m, rows, hint=1):
     tiles, groups = m.n // 16, m.k // 32
     if u4_applies(m, 1):
-        ns, w = next(v for most, v in [(6, (3, 24)), (8, (4, 24)), (12, (6, 24)), (16, (8, 24)), (STEP_ROWS, (12, 16))] if rows <= most)
+        ns, w = next(v for most, v in [(4, (2, 24)), (6, (3, 24)), (8, (4, 24)), (12, (6, 24)), (16, (8, 24)), (STEP_ROWS, (12, 16))] if rows <= most)
         per_group = ns * 72 * 4
         grid, rb, tb, window = plan_units(tiles, groups, u4_ksplit(tiles, groups), w, (LINEAR_SMEM - w * 256) // per_group)
         first = launch(f"k_linear_u4_batch<{ns},{w}>", grid, rb * tb * 32, window * per_group + rb * tb * 256, LINEAR_SMEM)
@@ -320,7 +323,7 @@ def linear_batch(m, rows, hint=1):
     return [first, launch("k_linear_parts", ceil_div(m.n, 64), 512)]
 
 
-def linear(m, rows, steps=True, commit=False, hint=1):
+def linear(m, rows, steps=True, commit=False, hint=1, wide_window=True):
     """K03 (`steps`, the rows of a step program) or K04 (prefill, the router's gate there, the full head)."""
     if m.fmt != "bf16" and (m.n % 16 or m.k % 32) or m.wht64 and m.n % 64:
         raise DoesNotFit(f"K03: malformed {m.name} [{m.n}, {m.k}]")
@@ -328,7 +331,7 @@ def linear(m, rows, steps=True, commit=False, hint=1):
         if not commit and not steps and rows > 8 and m.n % 16 == 0 and m.k % 32 == 0:
             return launch_tiles(m, rows, commit, steps, hint)
         return [launch("k_linear_decode_bf16", ceil_div(m.n, 64), 256) for _ in split_rows(1 if commit else rows, 8)]
-    if steps and linear_batch_takes(m, rows, commit, hint):
+    if steps and linear_batch_takes(m, rows, commit, hint, wide_window):
         return linear_batch(m, rows, hint)
     return launch_tiles(m, rows, commit, steps, hint)
 
