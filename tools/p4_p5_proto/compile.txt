@@ -45,4 +45,4 @@ ring       k07_ring.cu     k_expert_ring                             80       56
 SASS lint of build.rs (32-bit uniform LEA used as an address): 10 objects, none
 k06_experts.cu: with SPK_K06_COMPACT=0 the machine code is main’s, instruction for instruction
 k06_batch.cu: with SPK_K06_COMPACT=0 the machine code is main’s, instruction for instruction
-compile time: main/k06_experts.cu 26.5 s, main/k06_batch.cu 9.9 s, s2/k06_experts.cu 30.2 s, s2/k08_s2.cu 15.3 s, compact/k06_experts.cu 24.4 s, compact/k06_batch.cu 14.7 s, compact=0/k06_experts.cu 24.5 s, compact=0/k06_batch.cu 7.1 s, ring/k06_experts.cu 16.1 s, ring/k07_ring.cu 5.2 s
+compile time: main/k06_experts.cu 17.0 s, main/k06_batch.cu 9.7 s, s2/k06_experts.cu 15.7 s, s2/k08_s2.cu 8.5 s, compact/k06_experts.cu 15.3 s, compact/k06_batch.cu 8.7 s, compact=0/k06_experts.cu 15.4 s, compact=0/k06_batch.cu 5.2 s, ring/k06_experts.cu 16.7 s, ring/k07_ring.cu 7.6 s

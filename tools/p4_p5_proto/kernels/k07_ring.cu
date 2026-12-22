@@ -21,7 +21,8 @@
  * An item waits only for items before it in the queue, and those are finished or in the hands of a block that
  * waits only for items before them: there is no deadlock, however many of the blocks are resident. Counts
  * go up behind a fence of all the block's threads, and a fence follows a wait (it also empties the SM's L1, where
- * a line of the place's last tenant could be left). The last block out sets the state back to zero.
+ * a line of the place's last tenant could be left). The last block out sets the state back to zero. No test on the
+ * device can be trusted to miss a fence that is not there: tools/p4_p5_proto's p4_order walks through the orders.
  *
  * The geometry is NemoChonk-Nano's, W25: W1 [4096, 768], W2 [768, 4096]. */
 #include "k06_experts.cuh"
@@ -322,9 +323,16 @@ __global__ void __launch_bounds__(kThreads, 1) k_expert_ring(RingP p) {
     if (tid == 0) take[0] = nx;
     __syncthreads();
   }
-  if (tid == 0 && atomicAdd(&p.st->left, 1u) + 1u == gridDim.x) {
-    uint32_t* const st = (uint32_t*)p.st;
-    for (uint32_t i = 0; i < sizeof(RingState) / 4u; i++) st[i] = 0u;
+  /* A count goes up by an add whose result nobody takes, so this block's last one may still be on its way. The
+   * first fence puts it before the block's sign-out, the second the zeros behind all sign-outs: an add that came
+   * after the zeros would be a false count in the next launch. */
+  if (tid == 0) {
+    __threadfence();
+    if (atomicAdd(&p.st->left, 1u) + 1u == gridDim.x) {
+      __threadfence();
+      uint32_t* const st = (uint32_t*)p.st;
+      for (uint32_t i = 0; i < sizeof(RingState) / 4u; i++) st[i] = 0u;
+    }
   }
 }
 

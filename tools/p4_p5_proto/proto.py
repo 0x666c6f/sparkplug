@@ -51,6 +51,17 @@ TESTS = {
     "p4_ring3": ("p4_ring", ["main", "ring3"]),
     "p4_ring1": ("p4_ring", ["main", "ring1"]),
 }
+# What p4_order has to know about k07_ring.cu: option → its values, and the text that says so. One of them must be there.
+COUNT = "  __syncthreads();\n  if (threadIdx.x == 0) atomicAdd(count, 1u);"
+PROTOCOL = {
+    "announce": {"all": "{\n  __threadfence();\n" + COUNT, "zero": "{\n  if (threadIdx.x == 0) __threadfence();\n" + COUNT, "none": "{\n" + COUNT},
+    "await": {"1": "  } while (!there);\n  __threadfence();\n}", "0": "  } while (!there);\n}"},
+    "exit": {"1": "  if (tid == 0) {\n    __threadfence();\n    if (atomicAdd(&p.st->left, 1u)", "0": "  if (tid == 0) {\n    if (atomicAdd(&p.st->left, 1u)"},
+    "w1": {"1": "await(&p.st->free[place], kItems2 * lap, seen);\n          item_write<1>"},
+    "w2": {"1": "await(&p.st->full[place], kItems1 * (lap + 1u), seen);\n          item_sums<2>"},
+    "marks": {"1": "if (lap == 0) await(&p.st->marked, kMarks, seen);\n          await"},
+    "early": {"0": "ch = first ? j : j - kLag;", "1": "ch = first ? j : j + 1u - kLag;"},
+}
 # Kernels with a bug put in, each of which its test must see: (what is wrong, test, file, old, new)
 MUTANTS = [
     ("line kernel, W1: a far row is read as a packed one", "s2_kernels", "k08_s2.cu", "if (hi & kFar) {\n            const uint8_t* const o", "if (false) {\n            const uint8_t* const o"),
@@ -69,6 +80,10 @@ MUTANTS = [
     ("W2 does not wait until its chunk is written", "p4_ring1", "k07_ring.cu", "await(&p.st->full[place], kItems1 * (lap + 1u), seen);", ""),
     ("W2 waits for ten of the eleven that write its chunk", "p4_ring1", "k07_ring.cu", "await(&p.st->full[place], kItems1 * (lap + 1u), seen);", "await(&p.st->full[place], kItems1 * (lap + 1u) - 1u, seen);"),
     ("the first lap does not wait for the marks in y", "p4_ring1", "k07_ring.cu", "if (lap == 0) await(&p.st->marked, kMarks, seen);", ""),
+    ("a block's last count may come after the zeros", "p4_order", "k07_ring.cu", "    __threadfence();\n    if (atomicAdd(&p.st->left", "    if (atomicAdd(&p.st->left"),
+    ("only the thread that counts fences before a count", "p4_order", "k07_ring.cu", "  __threadfence();\n" + COUNT, "  if (threadIdx.x == 0) __threadfence();\n" + COUNT),
+    ("no fence behind a wait", "p4_order", "k07_ring.cu", "  } while (!there);\n  __threadfence();", "  } while (!there);"),
+    ("W2 of a chunk comes a step too early in the queue", "p4_order", "k07_ring.cu", "ch = first ? j : j - kLag;", "ch = first ? j : j + 1u - kLag;"),
     ("the ring's state is not set back", "p4_ring3", "k07_ring.cu", "atomicAdd(&p.st->left, 1u) + 1u == gridDim.x", "atomicAdd(&p.st->left, 1u) == gridDim.x"),
     ("the windows are added in another order", "p4_ring3", "k07_ring.cu", "for (uint32_t w = 0; w < K / kWindow; w++) {", "for (uint32_t w = K / kWindow; w-- > 0;) {"),
 ]
@@ -192,49 +207,66 @@ def plain(test):
     return exe
 
 
-def exhaustive():
+def exhaustive(quick):
     """The packing on its own, then ADR-013's Rust code over the rows it wrote."""
     out, code, dt = execute(plain("s2_exhaustive"), BUILD / "rows.bin", BUILD / "packed.bin")
-    print(f"== s2_exhaustive ({dt:.0f} s)\n{out}", end="", flush=True)
     if code:
-        return False
+        return out, code, dt
     rustc = shutil.which("rustc") or Path.home() / ".cargo/bin/rustc"
     scales = subprocess.run(["git", "-C", ROOT, "show", "94b5fef:crates/sparkplug-mxfp4s2/src/scales.rs"], capture_output=True, text=True)
     if scales.returncode or not Path(rustc).exists():
-        print("SKIPPED: the comparison with ADR-013's code needs commit 94b5fef and rustc")
-        return True
+        return out + "SKIPPED: the comparison with ADR-013's code needs commit 94b5fef and rustc\n", 0, dt
     (BUILD / "scales.rs").write_text(scales.stdout)
     shutil.copy(HERE / "tests/s2_cross.rs", BUILD / "s2_cross.rs")
     run([rustc, "--edition", "2021", "-O", "-o", BUILD / "s2_cross", BUILD / "s2_cross.rs"])
-    out, code, _ = execute(BUILD / "s2_cross", BUILD / "rows.bin", BUILD / "packed.bin")
-    print(out, end="", flush=True)
-    return code == 0
+    more, code, more_dt = execute(BUILD / "s2_cross", BUILD / "rows.bin", BUILD / "packed.bin")
+    return out + more, code, dt + more_dt
+
+
+def order(text, quick):
+    """p4_order with the fences and waits that `text`, k07_ring.cu's, has."""
+    said = []
+    for option, values in PROTOCOL.items():
+        there = [v for v, t in values.items() if t in text]
+        if len(there) > 1 or (not there and len(values) > 1):
+            raise SystemExit(f"k07_ring.cu: `{option}` is in no form p4_order knows. Change PROTOCOL, and the model if it has to")
+        said.append(f"{option}={there[0] if there else 0}")
+    return execute(BUILD / "p4_order", *quick, *said)
+
+
+# Tests that need no kernels in the emulator: each builds its program and runs it.
+PLAIN = {
+    "s2_exhaustive": exhaustive,
+    "p4_layouts": lambda quick: execute(plain("p4_layouts")),
+    "p4_order": lambda quick: plain("p4_order") and order((HERE / "kernels/k07_ring.cu").read_text(), quick),
+}
 
 
 def test(args):
     quick = ["--quick"] if "--quick" in args else []
-    names = [a for a in args if a != "--quick"] or ["s2_exhaustive", "p4_layouts", *TESTS]
+    names = [a for a in args if a != "--quick"] or [*PLAIN, *TESTS]
+    unknown = [n for n in names if n not in PLAIN and n not in TESTS]
+    if unknown:
+        raise SystemExit(f"no such test: {', '.join(unknown)}. There are {', '.join([*PLAIN, *TESTS])}")
     BUILD.mkdir(parents=True, exist_ok=True)
+    emulator = [n for n in names if n in TESTS]
+    trees = {t: emulated(t, tree(t)) for t in sorted({t for n in emulator for t in TESTS[n][1]})}
+    if emulator:
+        compile_all([j for jobs in trees.values() for j in jobs] + common_objects(emulator))
+    # A test waits for its longest part: several at a time fill the gap.
+    at_once = min(AT_ONCE, len(names))
+
+    def one(n):
+        if n in PLAIN:
+            return PLAIN[n](quick)
+        return execute(link(n, [trees[t] for t in TESTS[n][1]], BUILD / n), *quick, jobs=max(JOBS // at_once, 1))
+
     failed = []
-    if "s2_exhaustive" in names and not exhaustive():
-        failed.append("s2_exhaustive")
-    if "p4_layouts" in names:
-        out, code, dt = execute(plain("p4_layouts"))
-        print(f"== p4_layouts ({dt:.0f} s)\n{out}", end="", flush=True)
-        if code:
-            failed.append("p4_layouts")
-    names = [n for n in names if n in TESTS]
-    if names:
-        trees = {t: emulated(t, tree(t)) for t in sorted({t for n in names for t in TESTS[n][1]})}
-        compile_all([j for jobs in trees.values() for j in jobs] + common_objects(names))
-        # A test waits for its longest part: several at a time fill the gap.
-        at_once = min(AT_ONCE, len(names))
-        with ThreadPoolExecutor(at_once) as pool:
-            ran = pool.map(lambda n: execute(link(n, [trees[t] for t in TESTS[n][1]], BUILD / n), *quick, jobs=max(JOBS // at_once, 1)), names)
-            for n, (out, code, dt) in zip(names, ran):
-                print(f"== {n} ({dt:.0f} s)\n{out}", end="", flush=True)
-                if code:
-                    failed.append(n)
+    with ThreadPoolExecutor(at_once) as pool:
+        for n, (out, code, dt) in zip(names, pool.map(one, names)):
+            print(f"== {n} ({dt:.0f} s)\n{out}", end="", flush=True)
+            if code:
+                failed.append(n)
     print("FAILED: " + ", ".join(failed) if failed else "all passed")
     return 1 if failed else 0
 
@@ -242,16 +274,21 @@ def test(args):
 def mutants(args):
     """Every bug of MUTANTS, one at a time, in its test's --quick form: the test must fail."""
     BUILD.mkdir(parents=True, exist_ok=True)
-    tests = sorted({m[1] for m in MUTANTS})
+    tests = sorted({m[1] for m in MUTANTS} & set(TESTS))
     main = emulated("main", tree("main"))
+    plain("p4_order")
     built = []
     for i, (_, t, file, old, new) in enumerate(MUTANTS):
-        name = TESTS[t][1][1]
-        built.append(emulated(name, tree(name, f"mutants/{i}", [(file, old, new)])))
-    compile_all([j for jobs in [main, *built] for j in jobs] + common_objects(tests))
+        name = TESTS[t][1][1] if t in TESTS else "ring"
+        src = tree(name, f"mutants/{i}", [(file, old, new)])
+        built.append(emulated(name, src) if t in TESTS else (src / "kernels" / file).read_text())
+    compile_all([j for jobs in [main, *(b for b in built if not isinstance(b, str))] for j in jobs] + common_objects(tests))
 
     def one(i):
-        out, code, dt = execute(link(MUTANTS[i][1], [main, built[i]], BUILD / f"mutants/{i}/test"), "--quick", jobs=max(JOBS // AT_ONCE, 1))
+        if isinstance(built[i], str):
+            out, code, dt = order(built[i], ["--quick"])
+        else:
+            out, code, dt = execute(link(MUTANTS[i][1], [main, built[i]], BUILD / f"mutants/{i}/test"), "--quick", jobs=max(JOBS // AT_ONCE, 1))
         said = [line for line in out.splitlines() if "FAILED" in line or line.startswith("emulator:")]
         return code != 0, said[0] if said else out.strip()[-200:], dt
 

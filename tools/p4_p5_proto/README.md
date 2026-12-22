@@ -8,7 +8,7 @@ g++ 13, nvcc 13.0 for `compile`, rustc for one comparison.
 ./proto.py test                  # every CPU test, in full
 ./proto.py test --quick          # the same tests, smaller
 ./proto.py test p4_ring s2_exhaustive   # some of them
-./proto.py mutants               # 18 kernels with a bug put in, one at a time: a test must fail for each
+./proto.py mutants               # 22 kernels with a bug put in, one at a time: a test must fail for each
 ./proto.py compile --log FILE    # nvcc -c for sm_121a: registers, stack, spills, and build.rs's lint of the SASS
 ./savings.py                     # the byte tables of the document
 ./savings.py --check ../../docs/P4_P5_SPECS.md
@@ -38,11 +38,12 @@ The kernels are the same files as in the engine patches (`/tmp/sparkplug-w7-p4-p
 | `p4_layouts` | four layouts of `y` over 240 random routings (no kernels) | one sum for all layouts; another for another order of adding |
 | `p4_compact` | `main`'s step kernels with those of `p4-compact.patch` | the same `out`, and each entry's `h` and `y` |
 | `p4_ring`, `p4_ring3`, `p4_ring1` | `k_expert_ring` with 24, 3 and 1 places with `main`'s `k_expert_gemm` | the same `y` and `out`, whatever order the blocks come in |
+| `p4_order` | nothing: it goes through every order in which small rings can run on a machine with weak memory, with the waits, counts and fences it finds in `k07_ring.cu` (no kernels) | no order gives a wrong `h`, `y` or counter, or a deadlock |
 | `emulator` | kernels with known bugs; `main`'s kernels with the plain definition of an expert | the emulator sees diverged warps, writes outside shared memory, data used before it is there, a missing barrier |
 
 What the emulator does not have: time, caches, the order in which one block's writes become visible to another (memory
-is sequentially consistent), and the rounding of the tensor core. It has three rounding rules instead; the comparisons
-hold under each.
+is sequentially consistent; `p4_order` is there for that), and the rounding of the tensor core. It has three rounding
+rules instead; the comparisons hold under each.
 
 **A test must be able to fail.** `mutants` puts one bug at a time into a kernel or a patch, such as a wait that is
 missing, a far row read as a packed one, or windows added in another order, and runs the test that is meant to see it.
