@@ -6,6 +6,7 @@ use std::path::Path;
 use serde_json::Value;
 use sparkplug_core::layouts::int4_decode;
 use sparkplug_core::numerics::{bf16_slice_to_f32, f32_slice, round_bf16};
+use sparkplug_core::tokenizer::Tokenizer;
 use sparkplug_core::weights::{MetaKind, TensorRole, WeightStore};
 use sparkplug_core::{ArchId, ProfileEvidence, RecipeId};
 use sparkplug_format::convert::inventory::{tensors, Dims};
@@ -13,7 +14,8 @@ use sparkplug_format::convert::safetensors::{self, Checkpoint};
 use sparkplug_format::convert::{default_recipe, muse};
 use sparkplug_format::fixture::muse::{self as fx, Variant};
 use sparkplug_format::fixture::{D, HIDDEN, VOCAB};
-use sparkplug_format::{convert, dry_run, verify, ConvertOptions, MemStore, Plan, VerifySources};
+use sparkplug_format::toktab::IdLayout;
+use sparkplug_format::{convert, dry_run, tokenizer_json, verify, ConvertOptions, FormatError, MemStore, Plan, Tekken, VerifySources};
 
 const SEED: u64 = 7;
 
@@ -126,11 +128,72 @@ fn the_text_model_converts_and_the_vision_tower_is_left_out_by_name() {
     let p: Value = serde_json::from_slice(s.metadata(MetaKind::Params).unwrap()).unwrap();
     assert_eq!(p["block"]["layer_windows"], serde_json::json!([null, 8, 8, 8, null]));
     assert_eq!(p["block"]["layer_rotary"], serde_json::json!([false, true, true, true, false]));
-    assert_eq!((&p["bos_token_id"], &p["eos_token_ids"]), (&serde_json::json!(1), &serde_json::json!(fx::EOS)));
+    assert_eq!((&p["bos_token_id"], &p["eos_token_ids"]), (&serde_json::json!(fx::BOS), &serde_json::json!(fx::EOS)));
     let prov: Value = serde_json::from_slice(s.metadata(MetaKind::Provenance).unwrap()).unwrap();
     let notes = prov["notes"].to_string();
     assert!(notes.contains(&format!("the vision encoder and its projection, left out: {} tensors", fx::VISION_TENSORS)), "{notes}");
     assert!(notes.contains("1 + w") && notes.contains("divided by their RMS"), "{notes}");
+}
+
+/// The tokenizer is the checkpoint's `tokenizer.json`: stored as it is, and as the table the runtime
+/// reads, which encodes as the file does (`tests/tokenizer_json.rs` compares that with the reference).
+#[test]
+fn the_checkpoint_converts_with_its_tokenizer_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let (ck, r) = fx::build_artifact(dir.path(), SEED, Variant::default()).unwrap();
+    assert!(!ck.join("tekken.json").exists());
+    let s = MemStore::open(&r.output).unwrap();
+    assert_eq!(s.metadata(MetaKind::TokenizerJson).unwrap(), std::fs::read(ck.join("tokenizer.json")).unwrap());
+    let t = Tekken::from_store(&s).unwrap();
+    assert_eq!((t.vocab_size() as usize, t.toktab().layout), (VOCAB, IdLayout::RegularFirst));
+    assert_eq!(t.toktab(), &tokenizer_json::read(fx::TOKENIZER_JSON.as_bytes()).unwrap());
+    assert_eq!(["<|begin_of_text|>", "<|end_of_text|>", "<|eot|>"].map(|n| t.special(n).unwrap()), [fx::BOS, fx::EOS[0], fx::EOS[1]]);
+}
+
+/// Another model's tokenizer would give every text other ids, and an end of turn that never comes.
+#[test]
+fn a_tokenizer_that_is_not_the_models_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let ck = fx::write_checkpoint(dir.path(), SEED, Variant::default()).unwrap();
+    let refused = |file: &str, bytes: &[u8]| {
+        let old = std::fs::read(ck.join(file)).unwrap();
+        std::fs::write(ck.join(file), bytes).unwrap();
+        let e = dry_run(&options(&ck, dir.path(), "x.splug")).map(|_| panic!("planned")).unwrap_err();
+        std::fs::write(ck.join(file), old).unwrap();
+        assert!(matches!(e, FormatError::Inventory(_)));
+        e.to_string()
+    };
+    // A token more than the model has rows for; one less is a row without a token.
+    let mut file: Value = serde_json::from_str(fx::TOKENIZER_JSON).unwrap();
+    file["added_tokens"][15]["id"] = 512.into();
+    let m = refused("tokenizer.json", file.to_string().as_bytes());
+    assert!(m.contains("tokenizer.json is not this model's tokenizer") && m.contains("ids up to 512, and the model's vocab_size is 512"), "{m}");
+    file["added_tokens"].as_array_mut().unwrap().pop();
+    std::fs::write(ck.join("tokenizer.json"), file.to_string()).unwrap();
+    dry_run(&options(&ck, dir.path(), "x.splug")).unwrap();
+    std::fs::write(ck.join("tokenizer.json"), fx::TOKENIZER_JSON).unwrap();
+    // First and last tokens that are pieces of text there: a configuration for a Tekken vocabulary.
+    let config: Value = serde_json::from_slice(&std::fs::read(ck.join("config.json")).unwrap()).unwrap();
+    let mut c = config.clone();
+    c["text_config"]["bos_token_id"] = 1.into();
+    let m = refused("config.json", c.to_string().as_bytes());
+    assert!(m.contains("the model's bos_token_id 1 is not a control token of it"), "{m}");
+    let m = refused("generation_config.json", br#"{"eos_token_id": [497, 2]}"#);
+    assert!(m.contains("the model's eos_token_ids 2 is not a control token of it"), "{m}");
+    // The same vocabulary's `special: false` tokens are text too.
+    let mut file: Value = serde_json::from_str(fx::TOKENIZER_JSON).unwrap();
+    file["added_tokens"][3]["special"] = false.into();
+    let m = refused("tokenizer.json", file.to_string().as_bytes());
+    assert!(m.contains("eos_token_ids 499"), "{m}");
+    // A setting the runtime does not implement, by the reader's own message.
+    let mut file: Value = serde_json::from_str(fx::TOKENIZER_JSON).unwrap();
+    file["normalizer"] = serde_json::json!({"type": "NFC"});
+    let m = refused("tokenizer.json", file.to_string().as_bytes());
+    assert!(m.contains("a normalizer, NFC"), "{m}");
+    // The Tekken file is not a stand-in.
+    std::fs::rename(ck.join("tokenizer.json"), ck.join("tekken.json")).unwrap();
+    let m = convert(&options(&ck, dir.path(), "x.splug")).unwrap_err().to_string();
+    assert!(m.contains("a Muse-Glimmer checkpoint converts with its tokenizer.json") && m.contains("No such file"), "{m}");
 }
 
 /// The per-layer lists may be left to their defaults, and a text-only checkpoint is the same model.

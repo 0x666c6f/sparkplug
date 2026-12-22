@@ -219,7 +219,7 @@ fn what_a_dense_checkpoint_cannot_be_is_refused() {
     let mut h = ConvertOptions::new(&hybrid.checkpoint, dir.path().join("hybrid.splug"));
     h.recipe = RecipeId::INT4;
     assert!(err(&h).contains("w25-int4-mxfp8 or mxfp4"));
-    // A Hugging Face tokenizer.json is not read: the Tekken file is required.
+    // A tokenizer.json has no tokens for the chat format of a plain dense artifact: the Tekken file is required.
     std::fs::remove_file(ck.join("tekken.json")).unwrap();
     let m = err(&o);
     assert!(m.contains("tekken.json") && m.contains("tokenizer.json"), "{m}");

@@ -14,7 +14,7 @@ use sparkplug_format::fixture::{self, dense, muse};
 use sparkplug_format::formats::w25::W25File;
 use sparkplug_format::header::{FLAG_HAS_MTP, FLAG_HAS_Q2_SCREEN};
 use sparkplug_format::tables::SectionKind;
-use sparkplug_format::{convert, verify, ConvertOptions, FormatError, VerifyReport, VerifySources};
+use sparkplug_format::{convert, verify, ConvertOptions, FormatError, TokTab, VerifyReport, VerifySources};
 
 /// The converted fixtures, by name: both recipes of the hybrid, the dense model and Muse-Glimmer's.
 fn artifacts(dir: &Path) -> Vec<(&'static str, Vec<u8>)> {
@@ -168,6 +168,34 @@ fn verify_needs_both_tokenizer_blobs() {
         let m = refusal(dir.path(), &p);
         assert!(m.contains(kind.name()), "{m}");
     }
+}
+
+/// The two blobs may agree with each other and be another model's.
+#[test]
+fn verify_refuses_another_models_tokenizer() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = Parts::of(&std::fs::read(muse::build_artifact(dir.path(), 7, muse::Variant::default()).unwrap().1.output).unwrap()).unwrap();
+    let with = |json: &str| {
+        let mut p = good.clone();
+        let tab = TokTab::from_json(json.as_bytes()).unwrap().encode();
+        for (kind, blob) in &mut p.meta {
+            match kind {
+                SectionKind::MetaTokenizerJson => *blob = json.as_bytes().to_vec(),
+                SectionKind::MetaTokTab => blob.clone_from(&tab),
+                _ => {}
+            }
+        }
+        p
+    };
+    check(dir.path(), &with(muse::TOKENIZER_JSON).seal().unwrap()).unwrap();
+    // The hybrid's has as many tokens, and its control tokens are the first ones.
+    let m = refusal(dir.path(), &with(&fixture::tekken_json()));
+    assert!(m.contains("META_TOKENIZER_JSON is not this model's tokenizer") && m.contains("bos_token_id 496"), "{m}");
+    // One table with the other file.
+    let mut p = with(&fixture::tekken_json());
+    p.meta.iter_mut().find(|(k, _)| *k == SectionKind::MetaTokenizerJson).unwrap().1 = muse::TOKENIZER_JSON.into();
+    let m = refusal(dir.path(), &p);
+    assert!(m.contains("META_TOKTAB does not match META_TOKENIZER_JSON"), "{m}");
 }
 
 /// Overwrites `bytes` at `at` of `path`, and returns what was there.

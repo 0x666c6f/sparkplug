@@ -1,6 +1,7 @@
-//! The tiny Muse-Glimmer fixture: a seeded, scaled-down checkpoint with the names, the shapes and the
-//! `config.json` of the released model — text model, vision tower and projector — which converts to
-//! a `tiny_dense` artifact with Muse-Glimmer's block ([`crate::convert::muse`]).
+//! The tiny Muse-Glimmer fixture: a seeded, scaled-down checkpoint with the names, the shapes, the
+//! `config.json` and the kind of `tokenizer.json` of the released model — text model, vision tower and
+//! projector — which converts to a `tiny_dense` artifact with Muse-Glimmer's block
+//! ([`crate::convert::muse`]).
 //!
 //! Five layers, so that the pattern counted back from the last one (global, local × 3, global) is
 //! not the one counted from the first; a window of 8 positions, so that a prompt of a few dozen
@@ -18,7 +19,7 @@ use sparkplug_core::numerics::round_bf16;
 use sparkplug_core::RecipeId;
 
 use super::dense::{bf16_bytes, frequency, grid_matrix, matvec, rms_norm, rope};
-use super::{tekken_json, Rng, D, HIDDEN, VOCAB};
+use super::{Rng, D, HIDDEN, VOCAB};
 use crate::convert::safetensors::{self, Checkpoint};
 use crate::convert::{convert, ConvertOptions, ConvertReport};
 use crate::FormatError;
@@ -29,7 +30,14 @@ pub const KV_HEADS: usize = 2;
 pub const HEAD_DIM: usize = 16;
 pub const WINDOW: u64 = 8;
 pub const MAX_POSITION: u64 = 4096;
-pub const EOS: [u32; 2] = [2, 4];
+
+/// The checkpoint's tokenizer: 512 ids, with the settings and the names of the released file's
+/// (`tests/data/tokenizer_json/generate.py`).
+pub const TOKENIZER_JSON: &str = include_str!("../../tests/data/tokenizer_json/muse_mini.json");
+/// `<|begin_of_text|>`.
+pub const BOS: u32 = 496;
+/// `<|end_of_text|>` and `<|eot|>`, which end a text and a turn.
+pub const EOS: [u32; 2] = [497, 499];
 
 /// Which checkpoint [`write_checkpoint`] writes. The weights are the seed's alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,7 +73,7 @@ pub fn config_json(v: Variant) -> String {
         "rms_norm_eps": 1e-5, "post_norm_eps": 1e-8, "qk_scale_factor": 3.87, "output_multiplier": 0.5, "final_logit_softcapping": 20.0,
         "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"}, "max_position_embeddings": MAX_POSITION,
         "sliding_window": v.window, "initializer_range": 0.02, "use_cache": true,
-        "bos_token_id": 1, "eos_token_id": 2, "pad_token_id": 10,
+        "bos_token_id": BOS, "eos_token_id": EOS[0], "pad_token_id": 500,
     });
     if !v.implied_layers {
         text["layer_types"] = (0..LAYERS).map(|l| if is_global(l) { "full_attention" } else { "sliding_attention" }).collect();
@@ -73,7 +81,7 @@ pub fn config_json(v: Variant) -> String {
     }
     let c = json!({
         "architectures": ["MuseGlimmerForConditionalGeneration"], "model_type": "muse_glimmer", "sparkplug_arch": "tiny_dense", "dtype": "bfloat16",
-        "image_token_id": 11, "video_token_id": 12, "out_hidden_size": 4 * VISION_D, "projector_hidden_size": 16, "projector_hidden_act": "gelu",
+        "image_token_id": 505, "video_token_id": 504, "out_hidden_size": 4 * VISION_D, "projector_hidden_size": 16, "projector_hidden_act": "gelu",
         "text_config": text,
         "vision_config": {
             "model_type": "muse_glimmer_vision", "hidden_size": VISION_D, "intermediate_size": 16, "num_attention_heads": 2, "num_hidden_layers": 1,
@@ -185,8 +193,8 @@ pub fn write_checkpoint(dir: &Path, seed: u64, variant: Variant) -> Result<PathB
     let total: usize = list.iter().map(|t| t.3.len()).sum();
     w("model.safetensors.index.json", json!({"metadata": {"total_size": total}, "weight_map": map}).to_string().as_bytes())?;
     w("config.json", config_json(variant).as_bytes())?;
-    w("generation_config.json", json!({"bos_token_id": 1, "eos_token_id": EOS, "do_sample": true, "top_p": 0.95}).to_string().as_bytes())?;
-    w("tekken.json", tekken_json().as_bytes())?;
+    w("generation_config.json", json!({"bos_token_id": BOS, "eos_token_id": EOS, "do_sample": true, "top_p": 0.95}).to_string().as_bytes())?;
+    w("tokenizer.json", TOKENIZER_JSON.as_bytes())?;
     Ok(ck)
 }
 

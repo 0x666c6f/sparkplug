@@ -12,8 +12,8 @@ use sparkplug_core::numerics::{bf16_slice_to_f32, f32_slice, round_bf16};
 use sparkplug_core::weights::{TensorDesc, TensorFormat, TensorRole};
 
 use super::inventory::{tensors, Dims, Planned, Src};
-use super::muse;
 use super::safetensors::Checkpoint;
+use super::{muse, tokenizer};
 use crate::checksum::{blake3, crc32c_append};
 use crate::formats::int4;
 use crate::formats::w25::W25File;
@@ -217,7 +217,8 @@ pub fn verify(path: &Path, sources: Option<&VerifySources>) -> Result<VerifyRepo
     let params = meta(&mut r, SectionKind::MetaParams)?;
     let provenance: serde_json::Value =
         serde_json::from_slice(&meta(&mut r, SectionKind::MetaProvenance)?).map_err(|e| FormatError::Invalid(format!("META_PROVENANCE: {e}")))?;
-    check_inventory(&art, &expected(&art, &Dims::from_params(&params)?, &provenance)?)?;
+    let dims = Dims::from_params(&params)?;
+    check_inventory(&art, &expected(&art, &dims, &provenance)?)?;
 
     // Header page and footer page padding.
     r.zeros(256, 4096 - 256, "the header page")?;
@@ -306,10 +307,14 @@ pub fn verify(path: &Path, sources: Option<&VerifySources>) -> Result<VerifyRepo
         return Err(bad("payload_blake3".into()));
     }
 
-    // META_TOKTAB against META_TOKENIZER_JSON.
-    let (json, tab) = (meta(&mut r, SectionKind::MetaTokenizerJson)?, meta(&mut r, SectionKind::MetaTokTab)?);
-    if TokTab::from_tekken_json(&json)?.encode() != tab {
+    // META_TOKTAB against META_TOKENIZER_JSON, and the tokenizer against the model.
+    let (json, stored) = (meta(&mut r, SectionKind::MetaTokenizerJson)?, meta(&mut r, SectionKind::MetaTokTab)?);
+    let tab = TokTab::from_json(&json)?;
+    if tab.encode() != stored {
         return Err(FormatError::Invalid("META_TOKTAB does not match META_TOKENIZER_JSON".into()));
+    }
+    if let Some(why) = tokenizer::misfit(&tab, &dims, &params) {
+        return Err(FormatError::Invalid(format!("META_TOKENIZER_JSON is not this model's tokenizer: {why}")));
     }
 
     // Shortlist rules hold regardless of sources.

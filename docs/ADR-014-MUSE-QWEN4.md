@@ -1,14 +1,16 @@
 # ADR-014: Muse-Glimmer-1.5-30B as a dense tenant, Qwen4-35B-A3B as the next hybrid
 
-**Status:** proposed (2026-12-22). Version 2. **Built with this ADR, on the CPU:** Muse-Glimmer's text model
-as a `dense_gqa` artifact and program (§2), and for Qwen4 a strict reader of both released checkpoint forms
+**Status:** proposed (2026-12-22). Version 3. **Built with this ADR, on the CPU:** Muse-Glimmer's text model
+as a `dense_gqa` artifact and program (§2), the reader of both models' `tokenizer.json`
+([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §5.2), and for Qwen4 a strict reader of both released checkpoint forms
 and an f32 reference of the whole text model, its n-gram layer and its draft layer (§3). **Specified, not
 built:** the kernels both models need (§5) and the `.splug` form of Qwen4 (§4), whose ids belong to
 `sparkplug-core`. **Nothing here has run on a GPU, and nobody has run the released weights here.** Parameters,
 names, types and shapes come from the released files' configuration and headers; of their payload only Qwen4's
 hash constants and one scale were read. The numbers come from a tiny checkpoint of each architecture that
-transformers ran too. **Neither stock checkpoint converts today** (§2.3, §4.1). Tags as in [SPEC.md](SPEC.md),
-plus:
+transformers ran too. **Muse-Glimmer's checkpoint converts as released, as far as its headers and its tokenizer
+show; nobody has converted its weights yet** (§2.3). Qwen4's has no artifact (§4.1). Tags as in
+[SPEC.md](SPEC.md), plus:
 
 | Tag | Meaning |
 |---|---|
@@ -113,8 +115,10 @@ against 14.0 GB.
 before anyone compares. K13 with the softcap built in (§5.1) can screen first and cap last, which saves
 up to 357 MB per step.
 
-**The stock checkpoint does not convert yet:** its tokenizer is a `tokenizer.json`, and the converter reads
-`tekken.json`. With a `tekken.json` beside it the rest is planned and checked from the released headers.
+**The stock checkpoint has all that the converter asks for.** Its tokenizer is a `tokenizer.json`, which the
+converter reads: 200,000 regular and 2,048 special tokens, and the ids of Hugging Face's `tokenizers` on every
+text compared `[TEST]`. The layout is planned and checked from the released headers. The weights, 59.6 GB with the
+vision tower, have not been downloaded here (G-MG2).
 
 ## 3. Qwen4-35B-A3B, exactly
 
@@ -232,8 +236,10 @@ index. transformers does not run it: it ignores `mtp.*` `[SRC]`. This is vLLM's 
 
 `sparkplug convert` reads such a checkpoint, checks all of it (`convert::qwen4::check`), writes nothing, and
 says what is wrong with it or that the format has no place for it yet. `Source` gives a program its parameters
-as f32 by name. When the ids of §4.3 exist, the converter is this reader plus a plan. The tokenizer is missing
-here too: the repository ships `tiktoken.model` and a `tokenizer.json`, no `tekken.json`.
+as f32 by name. When the ids of §4.3 exist, the converter is this reader plus a plan. The tokenizer is no longer
+in the way: the repository ships `tiktoken.model` and, for transformers, `tokenizer-compat/tokenizer.json`. The two
+have the same 248,044 regular tokens, the reader takes the second, and it gives the ids of `tokenizers` and of
+`tiktoken` on every text compared `[TEST]`.
 
 ### 4.2 Canonical parameters
 
@@ -436,7 +442,7 @@ the shared expert: they come first.
 | Gate | Where | Passes when | Status |
 |---|---|---|---|
 | G-MG1 | CPU | transformers = oracle = engine on the fixture, and no part of the block can be missing | **passed** |
-| G-MG2 | CPU | the released checkpoint converts and `--verify` holds it to its source; 18,437,965,824 B of tensors | open: needs a `tokenizer.json` reader and the weights |
+| G-MG2 | CPU | the released checkpoint converts and `--verify` holds it to its source; 18,437,965,824 B of tensors | open: needs the weights. The tokenizer is read and compared `[TEST]` |
 | G-MG3 | GPU | the four operations as kernels, against `dense/host.rs` on the fixture | open |
 | G-MG4 | GPU | on the released model, a pass of 8 rows takes at most 10% longer than a pass of one (16 rows: ADR-012's G-W16) | open |
 | G-QW1 | CPU | both released inventories, the hash constants, and transformers' logits, groups and rows on the fixture | **passed** |
@@ -448,7 +454,8 @@ the shared expert: they come first.
 
 ## 7. Order of work
 
-1. **A `tokenizer.json` reader** (CPU). Both stock checkpoints wait for it, and so does Llama-3's.
+1. ~~A `tokenizer.json` reader (CPU).~~ **Done.** Llama-3's file is of the family it reads; what a plain dense
+   model lacks is a chat format other than Mistral's ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.4).
 2. **K03's two epilogues** (GPU). Every model in this ADR needs them.
 3. **K15, K16 and K13 for Muse** (GPU, G-MG3), then G-MG4. Muse is a dense program that already runs, so this is
    the shortest way to a second stock model.
@@ -478,8 +485,8 @@ the shared expert: they come first.
 
 ## 9. Consequences
 
-- **`sparkplug convert` writes artifacts of Muse-Glimmer** where a `tekken.json` is present, text only. An image
-  token has no meaning in them.
+- **`sparkplug convert` writes artifacts of Muse-Glimmer**, text only, with the checkpoint's own `tokenizer.json`.
+  An image token has no meaning in them.
 - **A Muse chat needs two things from its server:** 200008 as a stop token of the request (the engine stops by
   itself on the first id of `eos_token_ids` only), and the model's chat template, which is not rendered here.
 - **On any backend but the reference one, Muse is refused**, by the names of the missing kernels.
@@ -528,4 +535,4 @@ accepted lookup or drafter tokens a step returns several for the same bytes, and
 is for. A drafter that shares the target's embeddings needs the raw ones: the artifact stores them normalised.
 
 **9. Why does the FP8 release not simply load?** It does, up to the last step: every tensor is checked and can
-be read by name today. What is missing is a format to write, a program to run it and a tokenizer.
+be read by name today, and so can its tokenizer. What is missing is a format to write and a program to run it.

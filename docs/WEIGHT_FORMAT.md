@@ -149,7 +149,7 @@ sections and roles it does not know.
 | `kind` | Name | Content |
 |---:|---|---|
 | 1 | `META_PARAMS` | the checkpoint's `params.json`, byte for byte |
-| 2 | `META_TOKENIZER_JSON` | the checkpoint's `tekken.json`, byte for byte |
+| 2 | `META_TOKENIZER_JSON` | the checkpoint's tokenizer file, `tekken.json` or `tokenizer.json`, byte for byte (§5.2) |
 | 3 | `META_TOKTAB` | pre-parsed tokenizer table (§5.3) |
 | 4 | `META_PROVENANCE` | UTF-8 JSON (§5.4) |
 | 16 | `TRUNK` | dense trunk tensors of all 40 blocks, in block order, in execution order inside a block |
@@ -381,11 +381,12 @@ rotation tables that some checkpoints store and every reader computes), or the c
 **Not converted:** projection biases (`attention_bias`, `mlp_bias`), activations other than SiLU,
 vision encoders (`vision_encoder`, `model_type` `mistral3`), `model_type`s other than `llama`, `mistral`,
 `ministral3` (only with `llama_4_scaling_beta: 0`) and `muse_glimmer` (§4.5), quantized checkpoints (`quantization`,
-`quantization_config`), F16 or F32 sources (BF16 only, as for the hybrid), and Hugging Face's
-`tokenizer.json`: the converter reads the Tekken tokenizer (`tekken.json`), so Llama-3 checkpoints and Mistral
-releases with a SentencePiece tokenizer (`tokenizer.model.v3`) do not convert yet. A sliding window — one, or
-the shortest of a `params.json`'s list — caps the served context at the window (the artifact's attention is
-full, which is exact inside it).
+`quantization_config`), and F16 or F32 sources (BF16 only, as for the hybrid). A model of this section also needs
+a Tekken tokenizer (`tekken.json`): its artifact speaks Mistral's chat format, whose control tokens no
+`tokenizer.json` of these releases has under the same names. So Llama-3 checkpoints and Mistral releases with a
+SentencePiece tokenizer (`tokenizer.model.v3`) do not convert yet, though the file format itself is read (§5.2).
+A sliding window — one, or the shortest of a `params.json`'s list — caps the served context at the window (the
+artifact's attention is full, which is exact inside it).
 
 ### 4.5 Muse-Glimmer text models (`dense_gqa` with a `muse_glimmer` block)
 
@@ -425,8 +426,10 @@ implementation reads the list only as rotated or not), and an explicit null wher
 
 The released checkpoint, planned from its headers: 1,436 tensors, of which 627 of text (27,854,780,928
 parameters) become 370 tensors in a file of 18,437,965,824 bytes, and 809 of vision (1,921,845,760 parameters)
-are left out. A decoded token reads 15,328,042,496 bytes of it. **It does not convert as released:** like
-Llama-3's, its tokenizer is a `tokenizer.json`, and the converter reads `tekken.json`.
+are left out. A decoded token reads 15,328,042,496 bytes of it.
+
+**The tokenizer** is the checkpoint's `tokenizer.json` (§5.2), and only that file: a `tekken.json` next to it is not
+looked at.
 
 ### 4.6 Qwen4 MoE: read, not written
 
@@ -480,9 +483,33 @@ key missing or unknown: each would be a part of the model left out.
 
 ### 5.2 `META_TOKENIZER_JSON`
 
-The checkpoint's `tekken.json` verbatim (33,528,416 B `[CKPT]`). It is the authoritative tokenizer
-definition and is what `sparkplug convert --verify` checks `META_TOKTAB` against. The engine does not
-parse it on the serving path.
+The checkpoint's tokenizer file verbatim. It is the authoritative tokenizer definition and is what
+`sparkplug convert --verify` checks `META_TOKTAB` against. The engine does not parse it on the serving path. The
+file is one of two, told apart by their content (one has a `config`, the other a `model`):
+
+- **`tekken.json`** (33,528,416 B `[CKPT]`), for the hybrid and for the dense models of §4.4.
+- **Hugging Face's `tokenizer.json`**, for Muse-Glimmer (28,129,897 B `[HF]`). The reader takes one family of these
+  files: byte-level BPE behind a split by a regular expression, which is what Muse-Glimmer-1.5-30B and
+  Qwen4-35B-A3B ship.
+
+**Every setting of a `tokenizer.json` is one the runtime implements, or the file is refused by the setting's name
+(exit 7):** a normalizer; any pre-tokenizer but `Split` (`Isolated`, not inverted) and then `ByteLevel` (no prefix
+space, no pattern of its own); dropout, an unknown token, subword affixes, a byte fallback; a decoder that is not
+`ByteLevel`; a post-processor that is neither `ByteLevel` nor `TemplateProcessing`; added tokens that strip blanks
+or want a whole word; regular ids that are not 0, 1, 2 and so on; a byte without a token. Truncation and padding
+are passed over, and so is what a `TemplateProcessing` puts around a text: that is the chat template's to say.
+
+**The list of merges is checked, not stored.** The runtime merges the neighbours that join to the token of the
+lowest rank, as tiktoken does; `tokenizers` merges the pairs of a list, in its order. The two agree on every text if
+the list is in the order of the ids it makes and holds, for every token, the two parts through which merging its
+bytes by rank passes. `tokenizer_json.rs` has the argument; the converter checks both for every token of the
+file and refuses one that fails. 200 random vocabularies hold the check to what the two libraries do, and both
+released files pass it: the runtime gives the ids of `tokenizers` 0.23.3 on every text of the corpus `[TEST]`.
+
+**The tokenizer must be the model's.** The converter and `--verify` refuse a file with an id beyond the model's
+vocabulary (Tekken's has to fill it), and one in which `bos_token_id` or one of `eos_token_ids` of the canonical
+parameters (§5.1) is not a control token: the ids of another vocabulary are pieces of text in this one, and a
+generation would not end where it should.
 
 ### 5.3 `META_TOKTAB` — pre-parsed tokenizer table
 
@@ -492,7 +519,7 @@ changes, so the converter does it once.
 ```
 TokTabHeader (64 B)
    0  8  bytes  magic = "SPTOKTAB"
-   8  4  u32    version = 1
+   8  4  u32    version = 1 or 2     (where the ids are; see below)
   12  4  u32    n_regular            (261,144)
   16  4  u32    n_special            (1,000)
   20  4  u32    max_token_bytes      (1,024)
@@ -504,14 +531,27 @@ TokTabHeader (64 B)
   60  4  u32    toktab_crc32c        (CRC32C of everything after this header)
 offsets   u32[n_regular + 1]   prefix offsets into `bytes`; token of rank r is bytes[offsets[r] .. offsets[r+1])
 bytes     u8[offsets[n_regular]]   concatenated token byte strings, rank order   (2,127,923 B)
-specials  n_special × 64 B     { u32 id; u16 flags (bit 0 is_control); u16 len; char text[56] }
-pattern   UTF-8 split regex of the tokenizer (`config.pattern`)
+specials  n_special × 64 B     { u32 id; u16 flags (bit 0 is_control, bit 1 is_text); u16 len; char text[56] }
+pattern   UTF-8 split regex of the tokenizer (`config.pattern`; the `Split` pre-tokenizer's in a `tokenizer.json`)
 ```
 
-Counts and sizes are `[CKPT: tekken.json, via TOOL]`: version `v15`, 261,144 regular tokens, 1,000 special
+The version says which ids the tokens have:
+
+| `version` | From | A regular token's id | A special token's id |
+|---:|---|---|---|
+| 1 | `tekken.json` | its rank + `n_special` | 0 to `n_special` − 1, in the order of the records |
+| 2 | `tokenizer.json` | its rank | its record's `id`: ascending, above every regular one. Ids between and after them may have no token |
+
+`is_text` is version 2's: a token that decodes to its text (`special: false` in the file, like Qwen4's
+`<|fim_prefix|>`). Every other special token decodes to nothing, and so does an id without a token. **Encoding a
+text never makes a special token**, whatever the text spells; only a chat template puts one into a prompt. A
+reader refuses a version it does not know, a flag its version does not have, and ids out of place.
+
+The counts and sizes above are `[CKPT: tekken.json, via TOOL]`: version `v15`, 261,144 regular tokens, 1,000 special
 tokens, 2,127,923 token bytes in total, longest token 1,024 bytes, pattern 253 bytes. The table is
 64 + 4 × 261,145 + 2,127,923 + 64 × 1,000 + 253 = **3,236,820 B**. A regular token's id is its rank plus
-1,000 `[WT: mistral_common tekken.py]`.
+1,000 `[WT: mistral_common tekken.py]`. Muse-Glimmer-1.5-30B's (200,000 regular and 2,048 special tokens) is
+2,344,060 B and Qwen4-35B-A3B's (248,044 and 33) 2,837,523 B `[TEST]`.
 
 ### 5.4 `META_PROVENANCE`
 
@@ -933,7 +973,7 @@ changes in this section:
 
 | Input | Flag | Required for | Notes |
 |---|---|---|---|
-| Checkpoint directory | `--from-safetensors DIR` | always | `params.json`, `tekken.json`, `consolidated-*.safetensors` — or, for a dense GQA model in Hugging Face's layout (§4.4), `config.json`, `tekken.json`, `model-*.safetensors` (consolidated shards win when a directory holds both). Only headers are parsed up front; tensors are read by `pread`, one at a time. |
+| Checkpoint directory | `--from-safetensors DIR` | always | `params.json`, `tekken.json`, `consolidated-*.safetensors` — or, for a dense GQA model in Hugging Face's layout (§4.4), `config.json`, `tekken.json`, `model-*.safetensors` (consolidated shards win when a directory holds both); Muse-Glimmer (§4.5) has a `tokenizer.json` instead of the `tekken.json`. Only headers are parsed up front; tensors are read by `pread`, one at a time. |
 | W25 expert file | `--w25 FILE` | recipe `w25-int4-mxfp8` | A CHW25V01 file. The converter imports it; it does **not** run Hessian calibration or LDLQ. |
 | Shortlist | `--shortlist FILE.json` | MTP (`K > 0`) | JSON array of token ids; strictly increasing; length a multiple of 256. Without it the artifact has no draft head and the engine refuses `K > 0`. |
 | Recipe | `--recipe NAME` | always | `auto` (default: `int4` for a checkpoint without routed experts, `w25-int4-mxfp8` with), `w25-int4-mxfp8`, `mxfp4` or `int4` (dense GQA only, §4.4). |
@@ -965,7 +1005,7 @@ changes in this section:
    - `MXFP4`: copy the four checkpoint tensors of each expert into one record.
    - `Q2G64_*`: derive from the INT4 head (§6.7).
    - Draft head: select rows, quantize, pack (§6.8).
-   - `META_TOKTAB`: parse `tekken.json`, build §5.3.
+   - `META_TOKTAB`: parse the tokenizer file, build §5.3.
    Each worker computes the tensor's CRC32C; a per-section BLAKE3 is computed over the written bytes.
 
    **Every weight is finite.** A NaN or an infinity in a BF16 or F32 source, a UE8M0 scale of `0xFF`, an
@@ -983,9 +1023,10 @@ changes in this section:
    [ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §2.4. The Q2 screen and the draft head may be
    left out by choice, each as a whole; the header's flags and the provenance say whether they were.) Then
    re-read the whole file, check every CRC32C and BLAKE3, check zero padding, check that every `RAW_BF16` and
-   `RAW_F32` value is finite, check `META_TOKTAB` against `META_TOKENIZER_JSON`, and decode a deterministic
-   sample of 4,096 weights per tensor back to floating point to compare against the source within the format's
-   bound (exact for `W25Q2`, `MXFP4`, `RAW_*`; `|ŵ − w| ≤ scale/2` for unclipped `INT4G32_T16` groups).
+   `RAW_F32` value is finite, check `META_TOKTAB` against `META_TOKENIZER_JSON` and the tokenizer against the
+   model (§5.2), and decode a deterministic sample of 4,096 weights per tensor back to floating point to
+   compare against the source within the format's bound (exact for `W25Q2`, `MXFP4`, `RAW_*`;
+   `|ŵ − w| ≤ scale/2` for unclipped `INT4G32_T16` groups).
 6. **Publish.** `rename` the verified file to the output's name, then `fsync` the directory. Whatever fails
    before that, the output is what it was: absent, or the artifact it held; the temporary file is removed (a
    process that is killed leaves `OUT.splug.tmp.<pid>`, never a broken `OUT.splug`). An existing output is
@@ -1148,7 +1189,9 @@ the reference the engine is held to (`crates/sparkplug-models/tests/dense.rs`).
 The tiny Muse-Glimmer fixture (`sparkplug_format::fixture::muse`, also arch id `0x8000_0002`) is a 5-layer
 checkpoint with the released model's names, `config.json` and vision tower, a window of 8 and layers 0 and 4
 global, so that a prompt of a few dozen tokens is several windows long and every part of the block shows in the
-logits. Its f64 oracle is itself held to a reference: `crates/sparkplug-format/tests/data/muse_glimmer_ref.py` runs
+logits. Its `tokenizer.json` has the released file's settings and token names over 512 ids; `generate.py` in
+`crates/sparkplug-format/tests/data/tokenizer_json/` writes it, a second one like Qwen4's, and the ids that
+`tokenizers` and `tiktoken` give for some thirty texts with these and with the released files. Its f64 oracle is itself held to a reference: `crates/sparkplug-format/tests/data/muse_glimmer_ref.py` runs
 transformers' own model on the checkpoint, which `cargo run -p sparkplug-format --example fixture_checkpoint`
 writes, and the oracle is within 2·10⁻⁵ of its logits (which span ±20). With the oracle's vectors rounded to BF16
 where the program stores them, the engine agrees with it in every rounding (`crates/sparkplug-models/tests/muse.rs`).

@@ -238,7 +238,7 @@ fn the_spec_comes_from_the_artifact() {
     assert_eq!((arch.id(), s.vocab_size, s.d_model, s.n_blocks, s.max_context), (ArchId::TINY_DENSE, 512, 64, 5, 4096));
     // The context is the model's, not the window's. The engine stops at the first end token; the
     // others are the request's to name.
-    assert_eq!((s.bos, s.eos, arch.dims.eos.as_slice(), s.dialect), (1, 2, &fx::EOS[..], ChatDialect::Raw));
+    assert_eq!((s.bos, s.eos, arch.dims.eos.as_slice(), s.dialect), (fx::BOS, fx::EOS[0], &fx::EOS[..], ChatDialect::Raw));
     assert_eq!((arch.dims.qkv_rows(), arch.dims.gate_rows()), (12 * 16, 8 * 16));
     let b = arch.dims.block.as_ref().unwrap();
     assert_eq!(b.windows, [None, Some(8), Some(8), Some(8), None]);
@@ -270,7 +270,7 @@ fn incomplete_or_unknown_parameters_are_refused() {
     refuse(&|v| v["block"]["layer_windows"] = json!([8]), "not a list of 5 layers");
     refuse(&|v| v["block"]["layer_rotary"][1] = json!(1), "layer_rotary holds 1");
     refuse(&|v| v["eos_token_ids"] = json!([]), "special tokens");
-    refuse(&|v| v["eos_token_ids"] = json!([2, 512]), "special tokens");
+    refuse(&|v| v["eos_token_ids"] = json!([497, 512]), "special tokens");
 }
 
 /// The rotation of a layer without positions is a row of zeros, and the runtime checks that it is.

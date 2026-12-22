@@ -236,7 +236,7 @@ Specified in [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §8. CPU only.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--from-safetensors DIR` | required | checkpoint directory (`params.json`, `tekken.json`, `consolidated-*.safetensors`; for a dense GQA model also Hugging Face's `config.json`, `tekken.json`, `model-*.safetensors`, [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.4) |
+| `--from-safetensors DIR` | required | checkpoint directory (`params.json`, `tekken.json`, `consolidated-*.safetensors`; for a dense GQA model also Hugging Face's `config.json`, `tekken.json`, `model-*.safetensors`, [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.4; for Muse-Glimmer its `tokenizer.json` instead of a `tekken.json`, §4.5) |
 | `--w25 FILE` | required for recipe `w25-int4-mxfp8` | CHW25V01 routed-expert file |
 | `--shortlist FILE.json` | none | draft-head shortlist; without it the artifact supports only K = 0 |
 | `--recipe auto\|w25-int4-mxfp8\|mxfp4\|int4` | `auto` | `auto`: `int4` for a checkpoint without routed experts (dense GQA), `w25-int4-mxfp8` otherwise; `int4` is refused for the hybrid, the others for a dense checkpoint |
@@ -247,7 +247,7 @@ Specified in [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §8. CPU only.
 | `--no-verify` | off | skip the verification pass; refused together with `--force` when the output exists |
 | `--no-q2-screen` | off | omit the Q2 screen (the engine then always uses the full head) |
 | `--force` | off | replace an existing output, once the new artifact has verified under a temporary name: on any failure the old one stays ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §8.2) |
-| `--verify FILE.splug` | | verify an existing artifact (every tensor its parameters call for, all checksums, padding, finite values, tokenizer table, sampled dequantisation where sources are given); exit 0 or 8 |
+| `--verify FILE.splug` | | verify an existing artifact (every tensor its parameters call for, all checksums, padding, finite values, the tokenizer and its table, sampled dequantisation where sources are given); exit 0 or 8 |
 | `--inspect FILE.splug` | | print header, sections, tensors, provenance |
 
 ```

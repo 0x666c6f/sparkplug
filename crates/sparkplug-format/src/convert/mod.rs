@@ -9,6 +9,7 @@ pub mod plan;
 pub mod qwen4;
 pub mod rope;
 pub mod safetensors;
+pub mod tokenizer;
 pub mod verify;
 pub mod write;
 
@@ -78,7 +79,8 @@ pub struct Inputs {
     pub ckpt: Checkpoint,
     pub dims: Dims,
     pub params: Vec<u8>,
-    pub tekken_json: Vec<u8>,
+    /// The checkpoint's tokenizer file, stored as it is, and the table made of it.
+    pub tokenizer_json: Vec<u8>,
     pub toktab: TokTab,
     pub w25: Option<W25File>,
     pub shortlist: Option<Vec<u32>>,
@@ -136,24 +138,10 @@ pub fn default_recipe(checkpoint: &Path) -> Result<RecipeId, FormatError> {
 pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), FormatError> {
     let ckpt = Checkpoint::open(&opts.checkpoint)?;
     let (params, dims) = read_params(&ckpt)?;
-    let tekken_json = ckpt.file("tekken.json").map_err(|e| match &dims.dense {
-        Some(_) => FormatError::Inventory(format!(
-            "a dense checkpoint converts with its Tekken tokenizer, tekken.json (a Hugging Face tokenizer.json is not read): {e}"
-        )),
-        None => e,
-    })?;
     if dims.dense.is_some() && opts.w25.is_some() {
         return Err(FormatError::Inventory("--w25 holds routed experts; a dense checkpoint has none".into()));
     }
-    let toktab = TokTab::from_tekken_json(&tekken_json)?;
-    if (toktab.n_regular() + toktab.n_special()) as u64 != dims.vocab {
-        return Err(FormatError::Inventory(format!(
-            "tekken.json has {} + {} tokens, params.json vocab_size is {}",
-            toktab.n_special(),
-            toktab.n_regular(),
-            dims.vocab
-        )));
-    }
+    let (tokenizer_json, toktab) = tokenizer::read(&ckpt, &dims, &params)?;
     let shortlist = match &opts.shortlist {
         Some(p) => {
             let ids = read_shortlist(p)?;
@@ -194,13 +182,13 @@ pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), Forma
         tensors.retain(|t| !matches!(t.src, Src::Q2Codes | Src::Q2Params));
     }
     let left_out = dims.dense.as_ref().map(|dd| inventory::left_out(dd, &tensors, &ckpt)).transpose()?.flatten();
-    let meta = [params.len() as u64, tekken_json.len() as u64, toktab.encoded_len() as u64];
+    let meta = [params.len() as u64, tokenizer_json.len() as u64, toktab.encoded_len() as u64];
     let plan = Plan { left_out, ..Plan::layout(dims.clone(), opts.recipe, tensors, meta) };
-    Ok((Inputs { ckpt, dims, params, tekken_json, toktab, w25, shortlist }, plan))
+    Ok((Inputs { ckpt, dims, params, tokenizer_json, toktab, w25, shortlist }, plan))
 }
 
-/// `convert --dry-run`: the plan, nothing written. Reads SafeTensors headers, `params.json`,
-/// `tekken.json` and the W25 header and directory only.
+/// `convert --dry-run`: the plan, nothing written. Reads SafeTensors headers, the parameters, the
+/// tokenizer file and the W25 header and directory only.
 pub fn dry_run(opts: &ConvertOptions) -> Result<Plan, FormatError> {
     Ok(prepare(opts, true)?.1)
 }

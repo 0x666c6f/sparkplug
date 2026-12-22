@@ -448,7 +448,7 @@ fn seal(opts: &ConvertOptions, inp: &Inputs, plan: &Plan, written: &[Written], f
             SectionKind::MetaParams | SectionKind::MetaTokenizerJson | SectionKind::MetaTokTab | SectionKind::MetaProvenance => {
                 let blob: &[u8] = match s.kind {
                     SectionKind::MetaParams => &inp.params,
-                    SectionKind::MetaTokenizerJson => &inp.tekken_json,
+                    SectionKind::MetaTokenizerJson => &inp.tokenizer_json,
                     SectionKind::MetaTokTab => &toktab,
                     _ => &prov,
                 };
