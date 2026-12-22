@@ -648,20 +648,29 @@ mod tests {
                 }
             }
         });
-        let ask = |what: &str| {
-            let (t0, mut n) = (Instant::now(), 0);
-            let conn = Endpoint::parse(&url, None).unwrap().connect(Duration::from_millis(400)).unwrap();
-            let r = conn.post_sse("/x", what, &mut |_, _| {
-                n += 1;
-                true
-            });
-            (r.map(|o| o.end), n, t0.elapsed())
+        // On a machine with more work than cores, the server's thread may not run for 0.4 s. A report
+        // of that (`starved`) says nothing about events and comments, so the client asks again.
+        let ask = |what: &str, starved: fn(&str) -> bool| {
+            let mut tries = 0;
+            loop {
+                tries += 1;
+                let (t0, mut n) = (Instant::now(), 0);
+                let conn = Endpoint::parse(&url, None).unwrap().connect(Duration::from_millis(400)).unwrap();
+                let r = conn.post_sse("/x", what, &mut |_, _| {
+                    n += 1;
+                    true
+                });
+                let r = r.map(|o| o.end);
+                if tries == 20 || !matches!(&r, Err(HttpError::Io(m)) if starved(m)) {
+                    return (r, n, t0.elapsed());
+                }
+            }
         };
-        let (r, n, took) = ask("events");
+        let (r, n, took) = ask("events", |m| m.starts_with("timed out"));
         assert_eq!((r, n), (Ok(SseEnd::Done), 6));
         assert!(took >= Duration::from_millis(600), "{took:?}");
         for what in ["comments", "one endless line"] {
-            let (r, n, took) = ask(what);
+            let (r, n, took) = ask(what, |m| m == "timed out waiting for the server");
             let Err(HttpError::Io(m)) = r else { panic!("{what}: {r:?}") };
             assert_eq!((m.as_str(), n), ("timed out waiting for the server: no event for 0.4 s, keep-alive comments aside", 0), "{what}");
             assert!(took >= Duration::from_millis(400) && took < T, "{what}: {took:?}");
