@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+//
+// Derived in part from spark.cu (https://github.com/andginja/spark.cu): the scales of its MXFP8 export.
+// Copyright (c) 2026 André Ginja, MIT License; the full text is in NOTICE.
+
 //! The Hugging Face drafter files, tensor by tensor (ADR-013 §2.2).
 //!
 //! `andginja/Mistral-5-Nano-95B-A7B-EAGLE3-3Tap` at revision `5d434e03…` holds two SafeTensors

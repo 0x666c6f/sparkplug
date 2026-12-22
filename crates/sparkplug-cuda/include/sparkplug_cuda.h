@@ -88,8 +88,8 @@ enum { SPK_ADVISE_READ_MOSTLY = 1 };
 /* Concurrency (ADR-003 revised): up to SPK_MAX_BATCH slots decode in one step. A program over at
  * most SPK_FULL_K_ENTRIES of them drafts at the requests' K, a larger one one token an entry. */
 enum { SPK_MAX_BATCH = 16, SPK_FULL_K_ENTRIES = 3 };
-enum { SPK_MAX_ENTRIES = 8,                             /* entries of one step program */
-       SPK_STEP_ROWS = 24 };                            /* and its rows, all entries' windows of up to 8 together */
+enum { SPK_MAX_ENTRIES = 16,                            /* entries of one step program */
+       SPK_STEP_ROWS = 32 };                            /* and its rows, all entries' windows of up to 8 together */
 #define SPK_STAGING_BYTES 16777216ull                   /* 16 MiB pinned readback staging */
 
 /* Runtime functions (16: the 15 of ARCHITECTURE.md §5.2 and the residency probe's streaming read). */
@@ -181,7 +181,7 @@ typedef struct SpkSlotView {
  * [batch_size, graph_batch) are padding. */
 typedef struct SpkBatchView {               /* 256 bytes */
   uint32_t batch_size;          /*   0  B, 1..SPK_MAX_BATCH */
-  uint32_t graph_batch;         /*   4  B of the captured graph: 1, 2, 4, 8 */
+  uint32_t graph_batch;         /*   4  B of the captured graph: 1, 2, 4, 8, 16 */
   uint32_t k_drafts;            /*   8  K of every slot this step; at most 1 when B > SPK_FULL_K_ENTRIES */
   uint32_t flags;               /*  12 */
   uint32_t slot_ids[16];        /*  16 */
@@ -203,6 +203,19 @@ typedef struct SpkStagingView {             /* 64 bytes */
   uint32_t records;             /*  44 */
   uint8_t  pad[16];             /*  48 */
 } SpkStagingView;
+
+#ifdef __cplusplus
+#define SPK_LAYOUT(T, bytes, field, off) static_assert(sizeof(T) == bytes && alignof(T) == 8 && offsetof(T, field) == off, #T " layout")
+#else
+#define SPK_LAYOUT(T, bytes, field, off) _Static_assert(sizeof(T) == bytes && _Alignof(T) == 8 && offsetof(T, field) == off, #T " layout")
+#endif
+SPK_LAYOUT(SpkStepCtl, 512, batch_index, 196);
+SPK_LAYOUT(SpkStepCtl, 512, batch, 200);
+SPK_LAYOUT(SpkSlotView, 288, ring, 256);
+SPK_LAYOUT(SpkBatchView, 256, slot_ids, 16);
+SPK_LAYOUT(SpkBatchView, 256, ctls, 80);
+SPK_LAYOUT(SpkStagingView, 64, write_seq, 24);
+#undef SPK_LAYOUT
 
 /* Launcher arguments (§5.4). */
 enum { SPK_ROWS_ALL = 0, SPK_ROWS_COMMIT = 1 };

@@ -814,7 +814,7 @@ impl OnPaper {
 fn nor_does_a_lane_of_the_reference_model() {
     for recipe in [RecipeId::W25_INT4_MXFP8, RecipeId::MXFP4] {
         let model = OnPaper::new(recipe);
-        for (entries, k) in (1..=SPK_MAX_ENTRIES).flat_map(|e| (0..=2).map(move |k| (e, k))) {
+        for (entries, k) in (1..=SPK_MAX_ENTRIES).flat_map(|e| (0..=2.min((SPK_STEP_ROWS / e - 1) as u8)).map(move |k| (e, k))) {
             let at = format!("{} at K = {k}, {entries} entries", recipe.name());
             let seen = model.step(&model.scratch, entries, k);
             assert!(seen.problems.is_empty(), "{at}: {:#?}", seen.problems);

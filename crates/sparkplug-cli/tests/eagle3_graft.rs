@@ -6,7 +6,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use common::{code, fixture, run, s, stderr, stdout};
+use common::{code, fixture, revision, run, s, stderr, stdout};
 use serde_json::Value;
 use sparkplug_core::weights::{MetaKind, WeightStore};
 use sparkplug_core::ArchId;
@@ -73,6 +73,7 @@ fn a_plain_drafter_grafted_by_the_cli_verifies_and_run_speculates_losslessly_wit
     let e = &i["provenance"]["eagle3"];
     let sha = sparkplug_format::checksum::hex(&sparkplug_eagle3::sha256::sha256(&std::fs::read(&plain).unwrap()));
     assert_eq!(e["drafter"]["sha256"].as_str(), Some(sha.as_str()), "{e}");
+    assert_eq!(e["grafted_by"]["git_sha"], revision(), "{e}");
     let base = json(&run(&["convert", "--inspect", s(&f.artifact), "--json"]));
     assert_eq!(e["base"]["file_bytes"], base["header"]["file_bytes"], "{e}");
     assert_eq!(e["base"]["payload_blake3"], base["header"]["payload_blake3"], "{e}");

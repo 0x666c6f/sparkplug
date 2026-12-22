@@ -7,7 +7,7 @@
 //! (ADR-003 revised). So every stream has as many steps as any other, however many programs a round
 //! takes, and waits for no more than one pass between two of them. Which decoding slots share a step
 //! program, and how long its windows are, is [`plan_steps`]' to say: a program has up to `step_batch`
-//! entries, so sixteen streams take two of eight at least. The windows of all its slots go through the
+//! entries, up to sixteen on the device. The windows of all its slots go through the
 //! weights together, and every slot's state is reached through its own step control block and slot
 //! record, entry by entry behind the control addresses. A block is written only when the host changed
 //! it or another request was there, so a stable set of slots writes nothing between steps. What a
@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use smallvec::SmallVec;
 
 use super::admit::Wait;
-use super::batch::{plan_steps, BatchPlan, StepClass, StepEntry};
+use super::batch::{plan_steps, BatchPlan, StepClass, StepEntry, MAX_STEP_BATCH};
 use super::draft::window_ks;
 use super::fifo::{Next, Queued};
 use super::host::{numeric_fault, HostHead, Path};
@@ -260,13 +260,13 @@ enum After {
 }
 
 /// What becomes of the entries of a step program.
-type Outcomes = SmallVec<[(RequestId, After); 8]>;
+type Outcomes = SmallVec<[(RequestId, After); MAX_STEP_BATCH as usize]>;
 
 /// The control blocks of a program's entries.
-type Ctls = SmallVec<[SpkStepCtl; 8]>;
+type Ctls = SmallVec<[SpkStepCtl; MAX_STEP_BATCH as usize]>;
 
 /// The entries of a step program after sampling and verification.
-type Samples = SmallVec<[Sampled; 8]>;
+type Samples = SmallVec<[Sampled; MAX_STEP_BATCH as usize]>;
 
 /// The control block a program found, with what the trunk and the head counted in it since: for another
 /// program over the same window.
@@ -794,7 +794,7 @@ impl Runner {
         let batch = decoding.len() as u32;
         let plans = plan_steps(&decoding, self.step_batch, &self.rule());
         for plan in &plans {
-            let mut run: SmallVec<[&mut Active; 8]> = active.iter_mut().filter(|a| plan.ids.contains(&a.q.id)).collect();
+            let mut run: SmallVec<[&mut Active; MAX_STEP_BATCH as usize]> = active.iter_mut().filter(|a| plan.ids.contains(&a.q.id)).collect();
             let outcomes = match self.decode_step(sh, &mut run, plan, batch) {
                 Ok(o) => o,
                 // A program that failed fails the engine, and with it every active request.
@@ -957,7 +957,7 @@ impl Runner {
             let (windows, right) = a.drafting.behind(left, self.room_to_speculate(e.ctl.position));
             Need::behind(&windows, right, a.fixed_k)
         };
-        let needs: SmallVec<[Need; 8]> = run.iter_mut().zip(&*sampled).map(need).collect();
+        let needs: SmallVec<[Need; MAX_STEP_BATCH as usize]> = run.iter_mut().zip(&*sampled).map(need).collect();
         let n = self.rule().make(&needs, false);
         if n == 0 {
             return Ok(0);
@@ -1074,7 +1074,7 @@ impl Runner {
         self.read_logits(0, n * window)?;
         let mut tokens = vec![0; n * window];
         let draw = |(b, a): (usize, &mut &mut Active)| self.draw(sh, b * window, &[], a, &pre[b], &mut tokens[b * window..]);
-        let paths: SmallVec<[Path; 8]> = run.iter_mut().enumerate().map(draw).collect();
+        let paths: SmallVec<[Path; MAX_STEP_BATCH as usize]> = run.iter_mut().enumerate().map(draw).collect();
         let ctls = self.verify(sh, ctls, &tokens, shape)?;
         let sampled = |(b, (ctl, path)): (usize, (SpkStepCtl, Path))| {
             let one = |(r, &token): (usize, &TokenId), top: u8| self.head.logprobs(b * window + r, token, top);
@@ -1101,7 +1101,7 @@ impl Runner {
         // head's, does not serve this step. Nor does K14 where the request's constraint refuses a
         // token: then those it drew stand, as far as they are allowed. For each entry that is not
         // served, how many of them do.
-        let mut failed: SmallVec<[Option<usize>; 8]> = SmallVec::from_elem(None, n);
+        let mut failed: SmallVec<[Option<usize>; MAX_STEP_BATCH as usize]> = SmallVec::from_elem(None, n);
         for b in 0..n {
             let reason = if self.overflow_is_emitted(head, &ctls[b]) {
                 HeadFallback::Overflow
@@ -1118,7 +1118,7 @@ impl Runner {
         if head == HeadMode::Audit {
             self.since_audit = 0;
         }
-        let mut dead_ends: SmallVec<[Option<SmallVec<[TokenId; 8]>>; 8]> = SmallVec::from_elem(None, n);
+        let mut dead_ends: SmallVec<[Option<SmallVec<[TokenId; 8]>>; MAX_STEP_BATCH as usize]> = SmallVec::from_elem(None, n);
         let redone = failed.iter().flatten().count();
         if redone > 0 {
             sh.stat(|s| s.host_sampler_steps += redone as u64);

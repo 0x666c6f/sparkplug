@@ -812,7 +812,7 @@ fn the_launches_of_a_tree_stay_out_of_the_state_of_other_slots() {
     };
     let (kv, ring) = (w.state[&1][0], w.state[&1][2 * LAYERS]);
     let before = w.state_of(1);
-    let strays = [
+    for (stray, says) in [
         (TreeCall::GdpDecode(&SpkGdpDecodeArgs { out: ring.0, ..gdp }, record), "K09 tree for slot 0 writes the state of slot 1 at"),
         (TreeCall::DsaIndex(&SpkDsaIndexArgs { sel: kv.0, ..dsa }, record), "K11 tree for slot 0 writes the state of slot 1 at"),
         // Without a slot record a launch runs for no slot.
@@ -822,9 +822,8 @@ fn the_launches_of_a_tree_stay_out_of_the_state_of_other_slots() {
             TreeCall::KvCommit(&SpkTreeCommitArgs { slot: w.records + SpkSlotView::BYTES as u64, ..commit }),
             "KV tree: the control block names slot 0, the slot record the state of slot 1",
         ),
-    ];
-    for (stray, says) in &strays {
-        let e = w.b.launch_tree(stray).unwrap_err().to_string();
+    ] {
+        let e = w.b.launch_tree(&stray).unwrap_err().to_string();
         assert!(e.contains(says), "{e}");
     }
     assert_eq!(difference(&w.state_of(1), &before), None);

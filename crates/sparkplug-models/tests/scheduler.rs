@@ -484,13 +484,13 @@ fn s9_short_prompts_that_arrive_together_share_a_round() {
     }
 }
 
-/// S-10: sixteen streams in programs of eight take their steps together, while some end and others come
+/// S-10: sixteen streams take their steps together, while some end and others come
 /// from the queue: nobody has two steps to another's one, and nobody waits for more programs than the
 /// others need for one step each. Also when some need a program of another kind.
 #[test]
-fn s10_sixteen_streams_in_programs_of_eight_advance_together() {
-    for (k, mixed) in [(0, false), (2, false), (0, true), (2, true)] {
-        let o = RigOptions { slots: 16, max_concurrency: Some(16), queue_capacity: 8, default_k: k, ..Default::default() };
+fn s10_sixteen_streams_advance_together() {
+    for (k, mixed, step_batch) in [(0, false, 16), (2, false, 16), (0, true, 16), (2, true, 16), (2, false, 8), (2, true, 8)] {
+        let o = RigOptions { slots: 16, max_concurrency: Some(16), queue_capacity: 8, default_k: k, step_batch, ..Default::default() };
         let (r, stream, go) = held_stream(o, 30);
         let request = |i: usize| {
             let q = fixed(&distinct(&r, i, 12 + 5 * i), 20 + 3 * (i as u32 * 7 % 11));
@@ -508,10 +508,11 @@ fn s10_sixteen_streams_in_programs_of_eight_advance_together() {
         let full = rounds.iter().filter(|r| r.streams().len() == 16).count();
         assert!(full > 10, "K = {k}: sixteen decoded together in {full} rounds");
         if mixed {
-            assert!(rounds.iter().any(|r| sizes(r).len() == 3), "K = {k}: two kinds, one of them more than eight");
+            let programs = if step_batch == 16 { 2 } else { 3 };
+            assert!(rounds.iter().any(|r| sizes(r).len() == programs && r.streams().len() == 16), "K = {k}, batch {step_batch}");
         } else {
             // As few programs as hold them all, and full ones first.
-            let want = |n: usize| [vec![8; n / 8], if n % 8 > 0 { vec![n % 8] } else { vec![] }].concat();
+            let want = |n: usize| (0..n).step_by(step_batch as usize).map(|i| (n - i).min(step_batch as usize)).collect::<Vec<_>>();
             assert!(rounds.iter().all(|r| sizes(r) == want(r.streams().len())), "K = {k}: {:?}", rounds.iter().map(sizes).collect::<Vec<_>>());
         }
     }

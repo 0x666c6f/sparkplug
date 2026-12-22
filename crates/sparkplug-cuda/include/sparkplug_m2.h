@@ -53,9 +53,9 @@ enum { SPK_SG_ADVANCE = 1u,   /* move next_drafts[] into the window: the next st
 /* The staging buffer starts with its SpkStagingView; the record ring follows at this offset. */
 #define SPK_SG_RING_OFFSET 128u
 
-/* Largest batch of one graph here. The engine's own step programs take up to 8 entries of up to 3
- * rows (SpkStepCtl per entry, `entry_rows` in the launcher structs). */
-enum { SPK_SG_MAX_ENTRIES = 8 };
+/* Largest batch of one graph, with room for one draft per slot. */
+enum { SPK_SG_MAX_ENTRIES = 16 };
+SPK_M2_ASSERT((int)SPK_SG_MAX_ENTRIES == (int)SPK_MAX_ENTRIES && 2 * SPK_SG_MAX_ENTRIES <= SPK_STEP_ROWS, "step graph capacity");
 
 /* Arguments of the two glue launchers. `ctls` and `entry_slots` are the working records a step
  * graph bakes into its kernels: entry b of the graph runs on ctls[b] and entry_slots[b].
@@ -69,7 +69,7 @@ typedef struct SpkSgArgs {              /* 48 bytes */
   SpkBatchView*       batch;            /*   8  NULL = B = 1 fast path */
   SpkSlotView*        entry_slots;      /*  16  SpkSlotView[entries], working; may be NULL when batch is */
   SpkStagingView*     staging;          /*  24  NULL = nothing is published */
-  uint32_t            entries;          /*  32  B of the graph: 1, 2, 4 or 8 */
+  uint32_t            entries;          /*  32  B of the graph: 1, 2, 4, 8 or 16 */
   uint32_t            k;                /*  36  K: drafts the graph's drafter proposes per slot */
   uint32_t            verify;           /*  40  L: drafts the graph verifies per slot (rows = 1 + L) */
   uint32_t            flags;            /*  44  SPK_SG_* */
@@ -94,6 +94,11 @@ typedef struct SpkSgRecord {            /* 128 bytes: one line */
   uint32_t reserved;                    /* 124 */
 } SpkSgRecord;
 
+#ifdef __cplusplus
+SPK_M2_ASSERT(alignof(SpkSgArgs) == 8 && alignof(SpkSgRecord) == 8, "step graph alignment");
+#else
+SPK_M2_ASSERT(_Alignof(SpkSgArgs) == 8 && _Alignof(SpkSgRecord) == 8, "step graph alignment");
+#endif
 SPK_M2_ASSERT(sizeof(SpkSgArgs) == 48, "SpkSgArgs: size");
 SPK_M2_ASSERT(offsetof(SpkSgArgs, batch) == 8, "SpkSgArgs.batch");
 SPK_M2_ASSERT(offsetof(SpkSgArgs, entry_slots) == 16, "SpkSgArgs.entry_slots");

@@ -50,6 +50,9 @@ pub struct ConvertOptions {
     pub verify: bool,
     pub q2_screen: bool,
     pub force: bool,
+    /// The commit the calling program was built from, for the provenance. This crate cannot know it:
+    /// a build script sets variables for its own crate only.
+    pub git_sha: String,
     /// Test hook: stop after the payload, before sealing (simulates a crash; CV-6).
     #[doc(hidden)]
     pub crash_before_seal: bool,
@@ -74,6 +77,7 @@ impl ConvertOptions {
             verify: true,
             q2_screen: true,
             force: false,
+            git_sha: "unknown".into(),
             crash_before_seal: false,
             damage_before_verify: false,
         }

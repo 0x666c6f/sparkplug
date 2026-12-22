@@ -1,3 +1,8 @@
+/* SPDX-License-Identifier: Apache-2.0 AND MIT
+ *
+ * Derived in part from spark.cu (https://github.com/andginja/spark.cu): decode and prefill of W25 and MXFP4 experts.
+ * Copyright (c) 2026 André Ginja, MIT License; the full text is in NOTICE. */
+
 /* K06 w25_decode / K07 w25_prefill / K08 mxfp4_moe — routed experts over a Groups record, then the
  * slot reduction fused with the latent RMSNorm (CUDA_KERNELS.md K06–K08; semantics:
  * sparkplug-core/src/reference/k06.rs).

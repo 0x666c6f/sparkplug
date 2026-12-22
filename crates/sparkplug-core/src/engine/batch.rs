@@ -102,9 +102,9 @@ pub struct StepEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchPlan {
     pub class: StepClass,
-    pub ids: SmallVec<[RequestId; 8]>,
+    pub ids: SmallVec<[RequestId; MAX_STEP_BATCH as usize]>,
     /// The drafts each entry verifies, at most `k`.
-    pub drafts: SmallVec<[u8; 8]>,
+    pub drafts: SmallVec<[u8; MAX_STEP_BATCH as usize]>,
     /// The program's windows have `1 + k` rows.
     pub k: u8,
     /// What the drafter does once the rows are sampled.
@@ -194,7 +194,7 @@ struct Search<'a> {
 
 impl<'a> Search<'a> {
     fn new(slots: &'a [StepEntry], max_entries: usize, rule: &'a KRule) -> Self {
-        let most = max_entries.clamp(1, rule.rows.max(1));
+        let most = max_entries.clamp(1, rule.rows.clamp(1, MAX_STEP_BATCH as usize));
         let work: SmallVec<[[f64; DEPTHS]; 16]> = slots
             .iter()
             .map(|s| {
@@ -323,7 +323,7 @@ pub fn plan_steps(decoding: &[StepEntry], max_entries: usize, rule: &KRule) -> P
     let mut plans = Plans::new();
     for g in turns {
         let Group { of, k } = groups[g].clone();
-        let mut entries: SmallVec<[usize; 8]> = search.order[of].into();
+        let mut entries: SmallVec<[usize; MAX_STEP_BATCH as usize]> = search.order[of].into();
         // In admission order, a set of slots that stays together keeps its places.
         entries.sort_unstable();
         let class = decoding[entries[0]].class;
@@ -337,7 +337,7 @@ pub fn plan_steps(decoding: &[StepEntry], max_entries: usize, rule: &KRule) -> P
     }
     for (i, p) in plans.iter_mut().enumerate() {
         let needs = decoding.iter().filter(|e| p.ids.contains(&e.id)).map(|e| Need::before(e.windows[p.k as usize].needs, e.next, e.fixed));
-        let needs: SmallVec<[Need; 8]> = needs.collect();
+        let needs: SmallVec<[Need; MAX_STEP_BATCH as usize]> = needs.collect();
         // Where every slot may go on without them, it is known behind the step who needs some
         // (`Runner::draft_on_demand`), and otherwise the drafter only keeps its KV rows.
         if p.class.speculates && needs.iter().any(|n| n.chance == 1.0) {
@@ -424,7 +424,7 @@ mod tests {
         assert_eq!((sizes(4), sizes(1), sizes(0)), (vec![4, 1], vec![1; 5], vec![1; 5]));
         assert!(planned(&[], 8, 8).is_empty());
         assert_eq!((DEFAULT_MAX_CONCURRENCY, MAX_CONCURRENCY), (8, 16));
-        assert_eq!((DEFAULT_STEP_BATCH, MAX_STEP_BATCH), (8, 16));
+        assert_eq!((DEFAULT_STEP_BATCH, MAX_STEP_BATCH), (16, 16));
     }
 
     #[test]
@@ -473,8 +473,28 @@ mod tests {
     }
 
     #[test]
-    fn a_program_has_at_most_24_rows() {
-        let deepest = [7, 7, 7, 5, 3, 3, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0];
+    fn compatible_streams_fill_one_program_before_splitting() {
+        for n in (1..=17).chain([31, 32, 33]) {
+            for k in [0, 1] {
+                let slots = all(n, |i| own(i, k, k));
+                let plans = planned(&slots, DEFAULT_STEP_BATCH as usize, 3);
+                let ids: Vec<_> = (0..n).collect();
+                let expected: Vec<_> = ids.chunks(16).map(|group| (group.to_vec(), k as u8)).collect();
+                assert_eq!(cut(&plans), expected);
+                assert!(plans.iter().all(|p| p.drafts.len() == p.entries() && p.entries() * p.window() <= ROWS));
+            }
+        }
+        for n in 9..=16 {
+            let slots = all(n, |i| slot(i, &USUAL[..1], &USUAL));
+            assert_eq!(cut(&planned(&slots, 16, 3)), [((0..n).collect(), 1)]);
+        }
+        let slots = all(17, |i| own(i, 1, 1));
+        assert_eq!(planned(&slots, 17, 3).len(), 2);
+    }
+
+    #[test]
+    fn a_program_has_at_most_32_rows() {
+        let deepest = [7, 7, 7, 7, 5, 4, 3, 3, 2, 2, 1, 1, 1, 1, 1, 1];
         assert_eq!(std::array::from_fn(|i| drafts_for_rows(i + 1, ROWS)), deepest);
         for (n, k) in (1..=16u64).zip(deepest) {
             // Seven drafts at hand, and room to make seven more, at every size: the requests' own, and those of
@@ -568,7 +588,7 @@ mod tests {
         assert!(ids == (0..8).collect::<Vec<_>>() && k <= 2, "{ids:?} {k}");
         // Another program for three that copy would cost all of them a pass over the weights. Where there has to be
         // another one, it is theirs.
-        assert_eq!((plan(3, 5), plan(3, 8)), (vec![((0..8).collect(), 2)], vec![(vec![0, 1, 2], 7), ((3..11).collect(), 1)]));
+        assert_eq!((plan(3, 5), plan(3, 8)), (vec![((0..8).collect(), 2)], vec![(vec![0, 1, 2], 7), ((3..11).collect(), 2)]));
     }
 
     /// Random numbers from a seed: SplitMix64.

@@ -6,7 +6,7 @@
  * those. The CPU definition is src/levers/l1_draft_screen.rs (`screen`, `select`); tests/m2_l1.rs
  * holds this file to it and to the device full head.
  *
- * Four launches, nothing read back by the host (CUDA_KERNELS.md §1.2):
+ * Four stages, nothing read back by the host (CUDA_KERNELS.md §1.2):
  *
  *   k_q2_screen<R>  <<<64, 16 · ⌈tiles/64⌉>>>   block b owns tiles [b·T/64, (b+1)·T/64), one
  *                   thread per head row. The thread streams its row's codes (two 16-byte words
@@ -71,8 +71,8 @@
  *
  * The rows of a call are one entry's, or those of up to SPK_MAX_ENTRIES entries of a step program
  * (SpkHeadArgs::entry_rows; the drafter's have one row each): the copy is streamed once for up to
- * kDraftRows rows, each with its own bits, and an entry's fault goes to its own control block. More
- * than four rows leave no shared memory for a second block on an SM, so the grid is then 48 blocks.
+ * kScreenRows rows per launch, each with its own bits, and an entry's fault goes to its own control block. More
+ * than four rows leave no shared memory for a second block on an SM, so a 44,800-token shortlist uses 48 blocks.
  *
  * Rows are found by a base and a byte stride (common.cuh, row_at).
  */
@@ -92,7 +92,7 @@ constexpr uint32_t kBlocks = SPK_M2_SCREEN_BLOCKS;
 constexpr uint32_t kLevels = SPK_M2_SCREEN_LEVELS;
 constexpr uint32_t kSelectThreads = 1024;
 constexpr uint32_t kPickThreads = 128;
-constexpr uint32_t kDraftRows = SPK_MAX_ENTRIES;
+constexpr uint32_t kScreenRows = 8; /* k_q2_screen<8> stages (d + 32) * 8 floats */
 constexpr uint32_t kDraftBlocks = 48;      /* the grid over more than four rows: one block per SM */
 constexpr uint32_t kDraftSmem = 101376;    /* what the device allows a block */
 
@@ -367,8 +367,10 @@ SpkStatus launch_screen(SpkRt* rt, const ScreenP& p) {
     SPK_CUDA(rt, cudaFuncSetAttribute(k_q2_screen<R>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)(R <= 4 ? SPK_M2_SCREEN_MAX_D * 4u * 4u : kDraftSmem - 32u * 4u * R)));
     allowed = true;
   }
-  const uint32_t blocks = R <= 4 ? kBlocks : kDraftBlocks;
+  /* A wider vocabulary needs all 64 blocks to stay within 1024 threads. */
+  const uint32_t blocks = R <= 4 || p.tiles > kDraftBlocks * 64u ? kBlocks : kDraftBlocks;
   const uint32_t threads = (uint32_t)spk_up(16u * ((p.tiles + blocks - 1u) / blocks), 32);
+  SPK_REQUIRE(rt, threads <= 1024u && p.rows <= R && smem + 32u * R * sizeof(float) <= kDraftSmem, "L1: invalid screen tile");
   k_q2_screen<R><<<blocks, threads, smem, spk_stream(rt)>>>(p);
   return spk_launched(rt, "L1 q2_screen");
 }
@@ -393,7 +395,7 @@ extern "C" SpkStatus spk_m2_draft_head_screen(SpkRt* rt, const SpkHeadArgs* a) {
               "L1: the Q2 tensors do not match the head's shape");
   /* One entry of up to four rows, or whole entries. */
   const uint32_t entry_rows = a->entry_rows ? a->entry_rows : rows;
-  SPK_REQUIRE(rt, rows >= 1 && rows <= (a->entry_rows ? kDraftRows : kRows) && rows % entry_rows == 0 && cap >= 1 && cap <= SPK_M2_SCREEN_CAP && a->row_sel == SPK_ROWS_ALL,
+  SPK_REQUIRE(rt, rows >= 1 && rows <= (a->entry_rows ? SPK_MAX_ENTRIES : kRows) && rows % entry_rows == 0 && cap >= 1 && cap <= SPK_M2_SCREEN_CAP && a->row_sel == SPK_ROWS_ALL,
               "L1: %u rows (%u per entry), cap %u (1..=%u rows of one entry, cap 1..=%u, all rows)", rows, a->entry_rows, cap, kRows, (uint32_t)SPK_M2_SCREEN_CAP);
   SPK_REQUIRE(rt, !a->draft_index || (a->draft_index <= 7 && entry_rows == 1 && a->argmax_stride == sizeof(SpkStepCtl)),
               "L1: draft index requires one window_ids[1..7] output per control block");
@@ -416,7 +418,7 @@ extern "C" SpkStatus spk_m2_draft_head_screen(SpkRt* rt, const SpkHeadArgs* a) {
   sp.d = d;
   sp.rows = rows;
   /* Eight rows of a wider head than the model's do not fit a block: four at a time. */
-  const uint32_t per = d * 8u * 4u <= kDraftSmem - 32u * 4u * 8u && rows > kRows ? kDraftRows : kRows;
+  const uint32_t per = (d + 32u) * kScreenRows * sizeof(float) <= kDraftSmem ? kScreenRows : kRows;
   for (uint32_t r = 0; r < rows; r += per) {
     ScreenP q = sp;
     q.x = row_at(sp.x, sp.x_stride, r);
@@ -428,7 +430,7 @@ extern "C" SpkStatus spk_m2_draft_head_screen(SpkRt* rt, const SpkHeadArgs* a) {
       case 2: SPK_TRY(launch_screen<2>(rt, q)); break;
       case 3: SPK_TRY(launch_screen<3>(rt, q)); break;
       case 4: SPK_TRY(launch_screen<4>(rt, q)); break;
-      default: SPK_TRY(launch_screen<8>(rt, q)); break;
+      default: SPK_TRY(launch_screen<kScreenRows>(rt, q)); break;
     }
   }
 

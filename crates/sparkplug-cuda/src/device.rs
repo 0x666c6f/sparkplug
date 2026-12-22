@@ -111,13 +111,18 @@ impl Device {
         &self.info
     }
 
+    /// The error of a call on this runtime, with the reason that the shim recorded for it.
     fn check(&self, s: SpkStatus, what: &str) -> Result<(), BackendError> {
         status(s, what).map_err(|e| {
             // SAFETY: `rt` is live; the returned string is valid until the next call on `rt`.
-            let msg = unsafe { CStr::from_ptr(ffi::spk_rt_last_error(self.rt)) }.to_string_lossy().into_owned();
+            let msg = unsafe { CStr::from_ptr(ffi::spk_rt_last_error(self.rt)) }.to_string_lossy();
+            let why = format!("{what}: {msg}");
             match e {
-                BackendError::Device(_) => BackendError::Device(format!("{what}: {msg}")),
-                other => other,
+                BackendError::Device(_) => BackendError::Device(why),
+                BackendError::Unsupported(_) => BackendError::Unsupported(why),
+                BackendError::Invalid(_) => BackendError::Invalid(why),
+                BackendError::Capture(_) => BackendError::Capture(why),
+                BackendError::OutOfMemory(bytes) => BackendError::OutOfMemory(bytes),
             }
         })
     }

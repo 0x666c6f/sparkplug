@@ -74,7 +74,7 @@ impl Toy {
         let shortlist = be.alloc(V as u64 * 4, MemClass::Scratch).unwrap().dev;
         be.write(shortlist, &(0..V).flat_map(|v| cut(v).to_le_bytes()).collect::<Vec<_>>()).unwrap();
         let mut alloc = |bytes: u64| be.alloc(bytes, MemClass::Scratch).unwrap().dev;
-        let bufs = (0..8)
+        let bufs = (0..SPK_MAX_ENTRIES)
             .map(|_| EntryBufs {
                 plain: alloc(8 * V as u64 * 2),
                 logits: alloc(8 * V as u64 * 4),
@@ -189,7 +189,7 @@ impl Rig {
         }
         if starts.len() > 1 {
             let k = self.graphs.policy().k_for_batch(starts.len() as u32);
-            self.control.write_batch(&mut self.be, &slots, k, graph_batch(starts.len().min(8) as u32)).unwrap();
+            self.control.write_batch(&mut self.be, &slots, k, graph_batch(starts.len() as u32)).unwrap();
         }
     }
 
@@ -413,21 +413,20 @@ fn two_slots_keep_mtp_and_verify_the_longest_draft() {
 }
 
 #[test]
-fn more_than_eight_slots_run_as_two_launches() {
-    let mut r = rig(mtp(16), 11, Toy::perfect);
-    r.graphs.startup(&mut r.be, &r.toy).unwrap();
-    let starts: Vec<u32> = (0..11).map(|s| (3 * s + 1) % V).collect();
-    r.start(&starts);
-    let plan = r.graphs.policy().plan(11, &[]);
-    assert_eq!(plan.iter().map(|l| (l.key.batch, l.first, l.live)).collect::<Vec<_>>(), [(8, 0, 8), (4, 8, 3)]);
-    let (out, _) = r.decode(11, 6);
-    for (s, &start) in starts.iter().enumerate() {
-        assert_eq!(out[s][..6], stream(start, 6)[..], "slot {s}");
+fn wide_batches_replay_once_per_step_and_publish_every_live_slot() {
+    for slots in 9..=16 {
+        let mut r = rig(mtp(16), slots, Toy::perfect);
+        r.graphs.startup(&mut r.be, &r.toy).unwrap();
+        let starts: Vec<u32> = (0..slots).map(|s| (3 * s + 1) % V).collect();
+        r.start(&starts);
+        let (out, _) = r.decode(slots as usize, 6);
+        for (s, &start) in starts.iter().enumerate() {
+            assert_eq!(out[s][..6], stream(start, 6)[..], "slot {s}");
+        }
+        // One draft each gives 1 + 2 + 2 + 2 tokens in four steps.
+        assert_eq!((r.graphs.stats().replays, r.control.read_seq()), (4, 4 * u64::from(slots)));
+        assert_eq!(r.control.read_batch(&mut r.be).unwrap().flags, 0);
     }
-    // One draft each: 1 + 2 + 2 + 2 tokens in 4 steps × (the B = 8 graph, then the B = 4 graph on
-    // the last three slots).
-    assert_eq!((r.graphs.stats().replays, r.control.read_seq()), (8, 44));
-    assert_eq!(r.control.read_batch(&mut r.be).unwrap().flags, 0);
 }
 
 #[test]

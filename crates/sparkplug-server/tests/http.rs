@@ -547,6 +547,30 @@ async fn api_key_guards_the_api_but_not_health_or_metrics() {
     }
 }
 
+/// `bearer` and `BEARER` name the scheme as `Bearer` does (RFC 9110 §11.1). What follows is the key to the
+/// letter, behind one space.
+#[tokio::test]
+async fn the_bearer_scheme_may_be_written_in_any_case_and_the_key_may_not() {
+    let guarded = app(Some("s3cret"));
+    let spaced = app(Some("two words"));
+    let models = |authorization: &str| Request::get("/v1/models").header("authorization", authorization).body(Body::empty()).unwrap();
+    for scheme in ["Bearer", "bearer", "BEARER", "bEaReR"] {
+        assert_eq!(call(&guarded, models(&format!("{scheme} s3cret"))).await.0, StatusCode::OK, "{scheme}");
+        assert_eq!(call(&spaced, models(&format!("{scheme} two words"))).await.0, StatusCode::OK, "{scheme}");
+        for token in ["s3cre", "s3cret2", "S3CRET", " s3cret", "s3cret ", "two words", ""] {
+            let (status, _, body) = call(&guarded, models(&format!("{scheme} {token}"))).await;
+            assert_eq!((status, code(&body).as_str()), (StatusCode::UNAUTHORIZED, "invalid_api_key"), "{scheme} {token:?}");
+        }
+    }
+    // Without the scheme, without a key, with another scheme, or not in the form of any.
+    let malformed = ["", "s3cret", " s3cret", "bearer", "bearers3cret", "bearer\ts3cret", "bearer:s3cret", " bearer s3cret", "Basic s3cret", "Bear s3cret"];
+    for authorization in malformed {
+        let (status, _, body) = call(&guarded, models(authorization)).await;
+        assert_eq!((status, code(&body).as_str()), (StatusCode::UNAUTHORIZED, "invalid_api_key"), "{authorization:?}");
+    }
+    assert_eq!(call(&spaced, models("bearer two")).await.0, StatusCode::UNAUTHORIZED);
+}
+
 #[tokio::test]
 async fn unknown_paths_and_oversized_bodies_use_the_error_format() {
     let app = app(None);
