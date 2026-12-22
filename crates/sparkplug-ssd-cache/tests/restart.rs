@@ -22,7 +22,7 @@ use sparkplug_core::testing::{SharedBackend, SharedPool};
 use sparkplug_core::{Backend, HostStatePool, ModelArch, PoolConfig, SamplingParams, StatePool};
 use sparkplug_format::MemStore;
 use sparkplug_models::arch_from_store;
-use sparkplug_ssd_cache::pool::namespace;
+use sparkplug_ssd_cache::pool::{namespace, this_build};
 use sparkplug_ssd_cache::{SsdCacheConfig, SsdPoolStats, SsdStatePool};
 
 /// The bytes of a tiny artifact, converted once per test binary. Two seeds are two models of one
@@ -61,7 +61,9 @@ impl Life {
             None => (Box::new(ram), None),
             Some(dir) => {
                 let a = weights.artifact();
-                let ns = namespace(a.header.uuid, a.arch(), a.recipe(), &geometry, backend.caps(), "test", &router).unwrap();
+                static BUILD: OnceLock<String> = OnceLock::new();
+                let build = BUILD.get_or_init(|| this_build().unwrap());
+                let ns = namespace(a.header.uuid, a.arch(), a.recipe(), &geometry, backend.caps(), build, &router).unwrap();
                 let cfg = SsdCacheConfig { idle_delay: Duration::ZERO, segment_bytes: 16 << 20, chunk_bytes: 1 << 20, ..Default::default() };
                 let (pool, report) = SsdStatePool::open(ram, dir, &ns, cfg).unwrap();
                 assert!(report.is_some(), "the fixture has GDP state");

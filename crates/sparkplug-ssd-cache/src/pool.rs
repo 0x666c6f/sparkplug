@@ -46,7 +46,7 @@ use crate::{
 const WRITER_IS_BUSY: Duration = Duration::from_millis(1);
 
 /// The namespace of an engine's slots: everything their bytes depend on besides the tokens
-/// (ADR-008, "Names"). `build` names the binary, by its version and git revision.
+/// (ADR-008, "Names"). `build` names the binary that computes them: [`this_build`].
 pub fn namespace(
     artifact_uuid: [u8; 16],
     arch: ArchId,
@@ -64,6 +64,21 @@ pub fn namespace(
         // one setting continue under another.
         .label("router", &format!("{router:?}"))
         .build()
+}
+
+/// A name for the running binary that no other binary has: the digest of its executable.
+///
+/// Two builds may compute different state for the same tokens, and state outlives the build that
+/// computed it. A version and a git revision do not tell all builds apart: one from a modified tree
+/// has the revision of its last commit, and a build script that asks git may not run again when the
+/// code has changed.
+pub fn this_build() -> Result<String, SsdCacheError> {
+    let failed = |e| SsdCacheError::io("reading the running executable", e);
+    // On Linux this link leads to the file that is running, also once another has taken its place.
+    let path = if cfg!(target_os = "linux") { "/proc/self/exe".into() } else { std::env::current_exe().map_err(failed)? };
+    let mut digest = blake3::Hasher::new();
+    digest.update_reader(std::fs::File::open(path).map_err(failed)?).map_err(failed)?;
+    Ok(digest.finalize().to_hex().to_string())
 }
 
 /// A state pool with an SSD prefix cache behind it.

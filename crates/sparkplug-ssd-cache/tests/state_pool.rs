@@ -14,7 +14,7 @@ use sparkplug_core::error::StateError;
 use sparkplug_core::ids::{ArchId, Position, RecipeId};
 use sparkplug_core::state::{CachePolicy, HostStatePool, Outcome, StatePool};
 
-use sparkplug_ssd_cache::pool::namespace;
+use sparkplug_ssd_cache::pool::{namespace, this_build};
 use sparkplug_ssd_cache::sim::{Fault, OpKind, SimFs};
 use sparkplug_ssd_cache::{Key, Kind, Observer, SsdCacheError, SsdMonitor, SsdPrefixCache, SsdStatePool};
 
@@ -640,6 +640,12 @@ fn a_directory_that_cannot_be_opened_is_an_error() {
     let opened = SsdStatePool::open(inner, tmp.path(), &names(&geometry()), Setup::default().ssd);
     assert!(matches!(opened, Err(SsdCacheError::NotACacheDir(_))));
     assert_eq!(std::fs::read_to_string(tmp.path().join("notes.txt")).unwrap(), "mine");
+}
+
+#[test]
+fn a_build_is_named_by_the_bytes_of_its_executable() {
+    let exe = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+    assert_eq!(this_build().unwrap(), blake3::hash(&exe).to_hex().to_string());
 }
 
 #[test]
