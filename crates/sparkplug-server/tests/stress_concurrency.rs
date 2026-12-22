@@ -831,6 +831,7 @@ macro_rules! at_c4_c8_and_c16 {
 at_c4_c8_and_c16!(
     everybody_gets_their_own_answer,
     those_who_leave_take_nothing_along,
+    who_leaves_is_noticed_at_once,
     a_drain_lets_every_stream_finish,
     a_drain_without_time_tells_every_stream,
     a_server_that_closes_answers_what_it_was_asked,
@@ -1391,6 +1392,31 @@ async fn a_server_that_closes_answers_what_it_was_asked(slots: u32) {
     stage.leaves_nothing_behind(server).await;
 }
 
+/// Whoever leaves is noticed at once, and not when the next word finds nobody: here the engine stands still.
+/// The places in its queue are there for others at once, and the slots when it goes on.
+async fn who_leaves_is_noticed_at_once(slots: u32) {
+    let mut busy = Busy::with(slots, 30).await;
+    let (engine, state) = (busy.stage.rig.engine.clone(), busy.stage.rig.state.clone());
+    let mut gone = 0;
+    for way in WAYS {
+        gone += 6;
+        together(busy.queued.drain(..).map(|(client, _)| client.leaves(way))).await;
+        until("they are counted", || state.metrics().outcome(Outcome::Cancelled) == gone).await;
+        until("nobody waits any more", || engine.stats().queued == 0).await;
+        busy.queued = busy.stage.six_ask(busy.addr, &format!("{way:?}")).await;
+        until("the next six wait", || engine.stats().queued == 6).await;
+    }
+    gone += slots as u64;
+    together(busy.streams.drain(..).zip(WAYS.into_iter().cycle()).map(|((client, _), way)| client.leaves(way))).await;
+    until("the streams are counted", || state.metrics().outcome(Outcome::Cancelled) == gone).await;
+    busy.stage.rig.gate.open();
+    let mut outcomes = vec![Outcome::Cancelled; gone as usize];
+    outcomes.extend(busy.queued.iter().map(|(_, take)| take.outcome));
+    busy.idle.extend(together(busy.queued.drain(..).map(hears_it_all)).await);
+    drop((engine, state));
+    busy.close(&outcomes).await;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Clients that leave.
 // ---------------------------------------------------------------------------------------------
@@ -1416,6 +1442,22 @@ enum Way {
     HangsUp,
     /// With half of its next request sent, so that hyper has something to read and does not see it go.
     AmidARequest,
+}
+
+const WAYS: [Way; 4] = [Way::Closes, Way::Resets, Way::HangsUp, Way::AmidARequest];
+
+impl Client {
+    async fn leaves(mut self, way: Way) {
+        match way {
+            Way::Closes => {}
+            Way::Resets => self.s.set_zero_linger().unwrap(),
+            Way::HangsUp => {
+                self.s.shutdown().await.unwrap();
+                while self.hears_more().await {}
+            }
+            Way::AmidARequest => self.s.write_all(b"POST /v1/chat/completions HTT").await.unwrap(),
+        }
+    }
 }
 
 /// All the ways to be in the middle of something: answers that say "on and " so many times, and how much of
@@ -1500,15 +1542,7 @@ async fn those_who_leave_take_nothing_along(slots: u32) {
                     }
                 }
                 left += 1;
-                match [Way::Closes, Way::Resets, Way::HangsUp, Way::AmidARequest][(at + at / long.len()) % 4] {
-                    Way::Closes => {}
-                    Way::Resets => client.s.set_zero_linger().unwrap(),
-                    Way::HangsUp => {
-                        client.s.shutdown().await.unwrap();
-                        while client.hears_more().await {}
-                    }
-                    Way::AmidARequest => client.s.write_all(b"POST /v1/chat/completions HTT").await.unwrap(),
-                }
+                client.leaves(WAYS[(at + at / long.len()) % 4]).await;
             }
             (left, seen)
         }
