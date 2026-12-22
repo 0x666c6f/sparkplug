@@ -7,6 +7,10 @@
 //! `crown99.json`; 5,633 = 88 × 64 + 1, so a prefix cache on a 64-token grid recomputes one token
 //! of it). The rows are Python's `json.dumps(row, ensure_ascii=False)`: `", "` and `": "` as
 //! separators, non-ASCII text as is, keys in insertion order.
+//!
+//! The study stopped at eight streams. Prompts 8 to 15 give each stream of a c16 pass a prompt of
+//! its own: the tasks of prompts 0 to 7 over as many rows, with other shipments in them. Streams
+//! that share a prompt also share its tokens and the experts these route to, which is less work.
 use std::fmt::Write as _;
 
 /// `(category, task)` of each suite prompt, in the study's order.
@@ -19,6 +23,28 @@ pub const TASKS: [(&str, &str); 8] = [
     ("json", "Produce a JSON array of 15 tool calls for urgent cases. Each needs function name, arguments, case ID and idempotency key."),
     ("english", "Design a PostgreSQL migration for these records including deduplication, backfill, and rollback."),
     ("english", "Write an incident review with quantified evidence, limitations, monitoring thresholds and mitigation steps."),
+];
+
+/// How many suite prompts there are: one for each of the 16 sequences either server runs at most.
+pub const SUITE_PROMPTS: usize = 16;
+/// Their fingerprints, pinned as [`BENCH_PROMPT_BLAKE3_16`] is; the first eight are the study's.
+pub const SUITE_BLAKE3_16: [&str; SUITE_PROMPTS] = [
+    "c1ee811437de8471",
+    "340dff8552420534",
+    "06ea69f672cd1121",
+    "cf0592f0d77b0ed4",
+    "58f7f35d7938dd11",
+    "dfeeac15ee6a3a68",
+    "35188f68b4810bcf",
+    "9bbbf298ab0a73e1",
+    "c4ff53d1be81ae24",
+    "0ef897290f0ada65",
+    "2f1c659c269d6f81",
+    "1792f62b1bfe6b0a",
+    "dd71c29062a6146b",
+    "127ee670a9d2f2c5",
+    "260dacd82635d892",
+    "81a939c55dc87649",
 ];
 
 /// The suite prompt that is the bench prompt.
@@ -71,15 +97,15 @@ fn row(i: usize, j: usize) -> String {
     )
 }
 
-/// The rows of suite prompt `i`: `90 + 6 i` of them.
+/// The rows of suite prompt `i`: `90 + 6 i` of them for the study's eight, and again from 90 on.
 pub fn suite_rows(i: usize) -> Vec<String> {
-    (0..90 + 6 * i).map(|j| row(i, j)).collect()
+    (0..90 + 6 * (i % TASKS.len())).map(|j| row(i, j)).collect()
 }
 
-/// Suite prompt `i` (0 ≤ i < 8): the task, the export header, the rows, the task again.
+/// Suite prompt `i` (0 ≤ i < [`SUITE_PROMPTS`]): the task, the export header, the rows, the task again.
 pub fn suite_prompt(i: usize) -> String {
     let (_, task) = TASKS[i % TASKS.len()];
-    format!("{task}\nDelivery service export, chronological order, SLA 2000 ms. One row per shipment.\n{}\n{task}", suite_rows(i % TASKS.len()).join("\n"))
+    format!("{task}\nDelivery service export, chronological order, SLA 2000 ms. One row per shipment.\n{}\n{task}", suite_rows(i).join("\n"))
 }
 
 /// The bench prompt: suite prompt 2.
@@ -138,7 +164,8 @@ mod tests {
 
     #[test]
     fn suite_prompts_are_the_studys_bytes() {
-        let pins: [(usize, usize, u64); 8] = [
+        // The study's generator wrote the first eight; Python's `json.dumps` over the same formulas the rest.
+        let pins: [(usize, usize, u64); SUITE_PROMPTS] = [
             (12478, 12275, 0x0f71_6b95_ceba_f7f2),
             (13278, 13063, 0x1a6b_0c1a_2ef8_f620),
             (14133, 13892, 0x2523_5194_57ad_4706),
@@ -147,13 +174,24 @@ mod tests {
             (16546, 16276, 0x1a3f_d4a0_0d79_a9ad),
             (17298, 17013, 0x4be2_5060_d041_cb62),
             (18164, 17869, 0x5256_e3c3_b056_0428),
+            (12459, 12256, 0x3be5_2d6d_9062_181b),
+            (13374, 13158, 0x35a3_3bb7_e28a_350a),
+            (14234, 13993, 0xd1ef_0a62_7dcb_e163),
+            (15008, 14755, 0x2a0c_ba1c_a081_0f0f),
+            (15782, 15529, 0x47fd_7aa8_a7e5_aada),
+            (16648, 16378, 0x0a31_ac63_06ce_bc27),
+            (17459, 17171, 0xe4fe_e862_15e9_6c57),
+            (18299, 18004, 0xd1a9_3f09_3251_6265),
         ];
         for (i, (bytes, chars, fnv)) in pins.into_iter().enumerate() {
             let p = suite_prompt(i);
             assert_eq!((p.len(), p.chars().count(), fnv1a64(p.as_bytes())), (bytes, chars, fnv), "suite prompt {i}");
+            assert_eq!(fingerprint(&p), SUITE_BLAKE3_16[i], "suite prompt {i}");
         }
+        assert_eq!(SUITE_BLAKE3_16[BENCH_PROMPT_INDEX], BENCH_PROMPT_BLAKE3_16);
+        let rows: std::collections::BTreeSet<String> = (0..SUITE_PROMPTS).flat_map(suite_rows).collect();
+        assert_eq!(rows.len(), 2 * 888, "no row of one prompt is in another");
         let p = bench_prompt();
-        assert_eq!(fingerprint(&p), BENCH_PROMPT_BLAKE3_16);
         assert!(p.starts_with("Rédige en français une synthèse pour la direction"));
         assert_eq!(
             p.lines().nth(2),

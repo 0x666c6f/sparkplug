@@ -1,6 +1,7 @@
-//! Results on disk and on screen: the JSON envelope every runner writes, the gates of SPEC §10 that
-//! a result can carry, a Markdown rendering of one side's results, and the comparison of a
-//! candidate against a control measured with the same protocol.
+//! Results on disk and on screen: the JSON envelope every runner writes, the gates a result can
+//! carry (SPEC §10, and those of README.md that the specification does not have yet), a Markdown
+//! rendering of one side's results, and the comparison of a candidate against a control measured
+//! with the same protocol.
 //!
 //! Every envelope names the tool and its git revision, the target (URL, model, what the server
 //! said about itself — never the API key), the full configuration and the raw results, so two
@@ -30,6 +31,12 @@ pub const GATE_K: u64 = 2;
 /// What a sparkplug server must run, as `/v1/models` names it.
 pub const GATE_ARCH: &str = "nemochonk_nano";
 pub const GATE_RECIPE: &str = "w25-int4-mxfp8";
+/// The gates of a batch, `(id, streams, tok/s incl. TTFT)`: every stream on a suite prompt of its own,
+/// against the baseline's rates in the study's table. The baseline was never measured at c16: until
+/// it is, sixteen streams must reach what it gave eight.
+pub const G_B: [(&str, usize, f64); 3] = [("G-B4", 4, 180.69), ("G-B8", 8, 237.96), ("G-B16", 16, 237.96)];
+/// Below the shortest suite prompt as the study's server counted it (prompt 0: 4,961 tokens).
+pub const G_B_MIN_PROMPT_TOKENS: u64 = 4_800;
 pub const G_A2_CASES: usize = 3;
 /// A server that counts fewer prompt tokens did not read a 32K context (the study's counted 31,729 and 31,730).
 pub const G_A2_MIN_PROMPT_TOKENS: u64 = 31_000;
@@ -95,6 +102,7 @@ impl Gate {
 /// The gates a result carries.
 pub fn gates(e: &Value) -> Vec<Gate> {
     match e["kind"].as_str() {
+        Some("decode") if e["config"]["prompts"] == "suite" => batch_gates(e),
         Some("decode") => decode_gates(e),
         Some("gsm8k") => gsm8k_gates(e),
         Some("needle") => needle_gates(e),
@@ -106,8 +114,8 @@ fn settings(e: &Value) -> Vec<&Value> {
     e["results"]["settings"].as_array().map(|a| a.iter().collect()).unwrap_or_default()
 }
 
-fn find_setting(e: &Value, c: u64, temperature: f64) -> Option<&Value> {
-    settings(e).into_iter().find(|s| s["concurrency"].as_u64() == Some(c) && s["temperature"].as_f64().is_some_and(|t| (t - temperature).abs() < 1e-9))
+fn find_setting(e: &Value, c: usize, temperature: f64) -> Option<&Value> {
+    settings(e).into_iter().find(|s| s["concurrency"].as_u64() == Some(c as u64) && s["temperature"].as_f64().is_some_and(|t| (t - temperature).abs() < 1e-9))
 }
 
 /// Why a result's server is not what the gates are defined on. Only sparkplug says what it runs.
@@ -222,7 +230,7 @@ fn decode_gates(e: &Value) -> Vec<Gate> {
             why.push(format!(
                 "the gate is measured on the bench prompt, BLAKE3 {}; this run sent {}",
                 prompts::BENCH_PROMPT_BLAKE3_16,
-                if cfg["prompts"] == "same" { cfg["prompt_blake3_16"].as_str().unwrap_or("an unnamed prompt") } else { "several prompts" }
+                cfg["prompt_blake3_16"].as_str().unwrap_or("an unnamed prompt")
             ));
         } else if s["summary"]["conformance"]["prompt_tokens"] != json!([prompts::BENCH_PROMPT_TOKENS]) {
             // The text is the bench prompt; what the server made of it is not.
@@ -234,6 +242,95 @@ fn decode_gates(e: &Value) -> Vec<Gate> {
         out.push(Gate::new(id, criterion, mean.map_or("—".into(), |m| format!("{m:.2} tok/s")), verdict, reason));
     }
     out
+}
+
+/// What keeps a setting from being the batch its gate is defined on.
+fn off_batch_protocol(e: &Value, setting: &Value, c: usize) -> Vec<String> {
+    let mut why = vec![];
+    let tokens = setting["summary"]["conformance"]["prompt_tokens"].as_array().into_iter().flatten().filter_map(Value::as_u64).min();
+    if setting["prompts_blake3_16"] != json!(prompts::SUITE_BLAKE3_16[..c]) {
+        why.push(format!("the gate is measured on suite prompts 0 to {}, one a stream; this run sent others", c - 1));
+    } else if let Some(n) = tokens.filter(|n| *n < G_B_MIN_PROMPT_TOKENS) {
+        why.push(format!("the server counted {n} tokens in a prompt of at least {G_B_MIN_PROMPT_TOKENS}"));
+    }
+    if e["target"]["server"] == "sparkplug" {
+        match e["target"]["x_sparkplug"]["max_concurrency"].as_u64() {
+            Some(n) if n >= c as u64 => {}
+            Some(n) => why.push(format!("the server runs at most {n} sequences at once, not {c}")),
+            None => why.push("the server does not say how many sequences it runs at once".into()),
+        }
+    }
+    why.extend(off_decode_protocol(e, setting));
+    why
+}
+
+/// G-B4, G-B8 and G-B16: the aggregate rate of c streams on c prompts at temperature 0, against the
+/// baseline's historical rate and, in a comparison, against what the control reached there.
+///
+/// G-X2: speed is worth nothing if the streams of a batch disturb each other. Every one of them must
+/// emit the text its prompt gets alone. Only sparkplug claims that (the baseline's kernels round
+/// differently in a batch), so only sparkplug is judged on it.
+fn batch_gates(e: &Value) -> Vec<Gate> {
+    let mut out = vec![];
+    let (mut streams, mut differing, mut first, mut off) = (0, 0, None, vec![]);
+    for (id, c, floor) in G_B {
+        let Some(s) = find_setting(e, c, 0.0) else {
+            off.push(format!("c{c} did not run"));
+            continue;
+        };
+        let mut why = off_batch_protocol(e, s, c);
+        for w in &why {
+            if !off.contains(w) {
+                off.push(w.clone());
+            }
+        }
+        let alone = &s["summary"]["as_solo"];
+        if alone.is_null() {
+            off.push(format!("c{c} was not held against its prompts alone"));
+        }
+        streams += alone["streams"].as_u64().unwrap_or(0);
+        differing += alone["differing"].as_u64().unwrap_or(0);
+        first = first.or(alone["first"].as_str().map(|f| format!("c{c} {f}")));
+
+        let mean = s["summary"]["tok_s_incl_ttft"]["mean"].as_f64();
+        let mut value = mean.map_or("—".into(), |m| format!("{m:.2} tok/s"));
+        let control = &s["control"];
+        let reached = control["tok_s_incl_ttft"].as_f64();
+        if control.is_object() {
+            let _ = write!(value, " · control {} {} tok/s", control["label"].as_str().unwrap_or("?"), num(reached, 2));
+            why.extend(control["off"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|w| format!("the control: {w}")));
+        }
+        let criterion = format!(
+            "c{c}, temperature 0, K = {GATE_K}, suite prompt i on stream i: tok/s incl. TTFT, mean of {GATE_WARM_PASSES} warm passes of {GATE_MAX_TOKENS} tokens a stream ≥ {floor}, and in a comparison ≥ the control's"
+        );
+        let (verdict, reason) = judged(why, mean, reached.map_or(floor, |r| r.max(floor)));
+        out.push(Gate::new(id, criterion, value, verdict, reason));
+    }
+    if !out.is_empty() && e["target"]["server"] == "sparkplug" {
+        let (verdict, reason) = match (off.is_empty(), differing) {
+            (false, _) => (Verdict::NotJudged, Some(off.join("; "))),
+            (true, 0) => (Verdict::Pass, None),
+            (true, _) => (Verdict::Fail, first),
+        };
+        let batches = G_B.map(|(_, c, _)| format!("c{c}")).join(", ");
+        let criterion = format!("{batches}, temperature 0: every stream emits the text its prompt gets alone");
+        out.push(Gate::new("G-X2", criterion, format!("{differing} of {streams} streams differ"), verdict, reason));
+    }
+    out
+}
+
+/// Puts next to each batch setting what the control reached there. A sparkplug control is not the baseline.
+fn attach_control(e: &mut Value, control: &BTreeMap<String, (&Value, &Value)>) {
+    if e["config"]["prompts"] != "suite" {
+        return;
+    }
+    for s in e["results"]["settings"].as_array_mut().into_iter().flatten() {
+        let Some((ce, cs)) = control.get(s["key"].as_str().unwrap_or_default()).filter(|(ce, _)| ce["target"]["server"] != "sparkplug") else { continue };
+        let c = s["concurrency"].as_u64().unwrap_or(0) as usize;
+        if G_B.iter().any(|g| g.1 == c) {
+            s["control"] = json!({"label": ce["label"], "tok_s_incl_ttft": cs["summary"]["tok_s_incl_ttft"]["mean"], "off": off_batch_protocol(ce, cs, c)});
+        }
+    }
 }
 
 /// What keeps a GSM8K result from being judged at all: another run than the gate's.
@@ -469,13 +566,15 @@ fn dist(v: &Value) -> Option<Dist> {
 pub fn decode_markdown(e: &Value) -> String {
     let cfg = &e["config"];
     let mut md = String::new();
-    let _ = writeln!(md, "## Decode — W25 v3 protocol\n");
+    let own = cfg["prompts"] == "suite";
+    let _ = writeln!(md, "## Decode — {}\n", if own { "a prompt of its own for each stream" } else { "W25 v3 protocol" });
     let _ = writeln!(md, "Target: {}  ", target_line(e));
     let _ = writeln!(
         md,
-        "Prompt: {} · BLAKE3 `{}` · {} prompt set · max_tokens {} · ignore_eos {} · {} warm-up + {} warm passes · seeds {} · order interleaved\n",
+        "Prompt: {} · BLAKE3 `{}`{} · {} prompt set · max_tokens {} · ignore_eos {} · {} warm-up + {} warm passes · seeds {} · order interleaved\n",
         cfg["prompt_source"].as_str().unwrap_or("?"),
         cfg["prompt_blake3_16"].as_str().unwrap_or("?"),
+        if own { " (stream 0)" } else { "" },
         cfg["prompts"].as_str().unwrap_or("?"),
         cfg["max_tokens"],
         cfg["ignore_eos"],
@@ -524,6 +623,14 @@ pub fn decode_markdown(e: &Value) -> String {
         "\ndecode tok/s = Σ(completion_tokens − 1) ÷ (t_last − t_first) over the c streams of a pass = 255 · c ÷ (t_last − t_first) at 256 tokens a stream; \
          tok/s incl. TTFT = Σ completion_tokens ÷ (last stream end − first request sent). TTFT = request sent → first chunk with text. ITL = gap between consecutive chunks with text (with MTP a chunk can carry several tokens: tokens/chunk); TPOT = (t_last − t_first) ÷ (completion_tokens − 1) per stream. Percentiles interpolate linearly; TTFT, ITL and TPOT pool every stream of every warm pass."
     );
+    let held: Vec<(&Value, &Value)> = settings(e).into_iter().map(|s| (&s["key"], &s["summary"]["as_solo"])).filter(|(_, a)| a.is_object()).collect();
+    if !held.is_empty() {
+        let _ = writeln!(md, "\nStreams whose text is not what their prompt gets alone at temperature 0:\n");
+        for (key, a) in held {
+            let first = a["first"].as_str().map(|f| format!("; the first: {f}")).unwrap_or_default();
+            let _ = writeln!(md, "- {}: {} of {}{first}", key.as_str().unwrap_or("?"), a["differing"], a["streams"]);
+        }
+    }
     if !notes.is_empty() {
         let _ = writeln!(md, "\nProtocol notes:\n");
         for n in notes {
@@ -637,7 +744,7 @@ fn gates_markdown(gates: &[Gate]) -> String {
     if gates.is_empty() {
         return md;
     }
-    let _ = writeln!(md, "## Gates (SPEC §10)\n");
+    let _ = writeln!(md, "## Gates\n");
     let _ = writeln!(md, "| gate | criterion | value | verdict |");
     let _ = writeln!(md, "|---|---|---|---|");
     for g in gates {
@@ -761,6 +868,9 @@ pub fn compare(control: &[Value], candidate: &[Value]) -> Comparison {
                     warnings.push(format!("decode {key}: `{field}` differs ({} against {}): not the same protocol", ea["config"][field], eb["config"][field]));
                 }
             }
+            if sa["prompts_blake3_16"] != sb["prompts_blake3_16"] {
+                warnings.push(format!("decode {key}: the streams did not send the same prompts"));
+            }
             for (side, s) in [("control", sa), ("candidate", sb)] {
                 if s["summary"]["conformance"]["ok"] != true {
                     warnings.push(format!("decode {key}: the {side}'s passes did not follow the protocol"));
@@ -791,6 +901,7 @@ pub fn compare(control: &[Value], candidate: &[Value]) -> Comparison {
         for key in b.keys().filter(|k| !a.contains_key(*k)) {
             warnings.push(format!("decode {key}: measured on the candidate only"));
         }
+        judged.iter_mut().filter(|e| e["kind"] == "decode").for_each(|e| attach_control(e, &a));
         md.push('\n');
     }
 
@@ -851,7 +962,7 @@ pub fn compare(control: &[Value], candidate: &[Value]) -> Comparison {
     }
 
     let gates = all_gates(&judged);
-    md.push_str(&gates_markdown(&gates).replace("## Gates (SPEC §10)", "## Gates of the candidate (SPEC §10)"));
+    md.push_str(&gates_markdown(&gates).replace("## Gates", "## Gates of the candidate"));
     if !warnings.is_empty() {
         let _ = writeln!(md, "\n## Warnings\n");
         for w in &warnings {
@@ -948,7 +1059,6 @@ mod tests {
         for (changed, value, reason) in [
             ("/config/prompt_blake3_16", json!("c1ee811437de8471"), "this run sent c1ee811437de8471"),
             ("/config/prompt_blake3_16", Value::Null, "this run sent an unnamed prompt"),
-            ("/config/prompts", json!("suite"), "this run sent several prompts"),
             (&at("conformance/prompt_tokens"), json!([128]), "the server counted [128] prompt tokens, not 5633"),
             (&at("warm_passes"), json!(3), "3 warm passes"),
             ("/config/warmup_passes", json!(0), "0 warm-up and 5 warm passes"),
@@ -979,6 +1089,86 @@ mod tests {
         // The baseline says neither its model nor a mode; its counters say K = 2.
         let vllm = with(&decode_env(92.94), &[("/target/server", json!("vllm")), ("/target/mtp_k", Value::Null), (&at("modes"), json!([]))]);
         assert_eq!(verdict(&vllm), Verdict::Fail);
+    }
+
+    /// A sweep of c4, c8 and c16 on the suite prompts that follows the protocol of the batch gates in everything.
+    fn batch_env(server: &str, rates: [f64; 3]) -> Value {
+        let mut e = decode_env(0.0);
+        e["label"] = json!(server);
+        e["target"]["server"] = json!(server);
+        e["target"]["x_sparkplug"]["max_concurrency"] = json!(16);
+        e["config"]["prompts"] = json!("suite");
+        let one = e["results"]["settings"][0].clone();
+        let settings = G_B.iter().zip(rates).map(|((_, c, _), rate)| {
+            let mut s = one.clone();
+            s["key"] = json!(format!("c{c}_t0_suite"));
+            s["concurrency"] = json!(c);
+            s["prompts_blake3_16"] = json!(prompts::SUITE_BLAKE3_16[..*c]);
+            s["summary"]["tok_s_incl_ttft"] = json!({"values": [rate], "mean": rate, "sd": null});
+            s["summary"]["conformance"]["prompt_tokens"] = json!([4961, 5633]);
+            s["summary"]["as_solo"] = json!({"streams": 6 * c, "differing": 0, "first": null});
+            s
+        });
+        e["results"]["settings"] = settings.collect();
+        e
+    }
+
+    fn verdicts(gates: &[Gate]) -> Vec<(&'static str, Verdict)> {
+        gates.iter().map(|g| (g.id, g.verdict)).collect()
+    }
+
+    #[test]
+    fn a_batch_is_judged_on_its_rate_and_on_what_each_stream_says() {
+        use Verdict::{Fail, NotJudged, Pass};
+        let good = batch_env("sparkplug", [181.0, 238.0, 238.0]);
+        assert_eq!(verdicts(&gates(&good)), [("G-B4", Pass), ("G-B8", Pass), ("G-B16", Pass), ("G-X2", Pass)]);
+        let slow = batch_env("sparkplug", [180.6, 147.0, 237.9]);
+        assert_eq!(verdicts(&gates(&slow)), [("G-B4", Fail), ("G-B8", Fail), ("G-B16", Fail), ("G-X2", Pass)], "slow and right");
+        let c8 = |field: &str| format!("/results/settings/1/{field}");
+        let mixed = with(&good, &[(&c8("summary/as_solo"), json!({"streams": 48, "differing": 2, "first": "pass 3 stream 5 leaves …"}))]);
+        assert_eq!(verdicts(&gates(&mixed)), [("G-B4", Pass), ("G-B8", Pass), ("G-B16", Pass), ("G-X2", Fail)], "fast and wrong");
+        assert_eq!((gates(&mixed)[3].value.as_str(), gates(&mixed)[3].reason.as_deref()), ("2 of 168 streams differ", Some("c8 pass 3 stream 5 leaves …")));
+
+        for (changed, value, reason) in [
+            (c8("prompts_blake3_16"), json!(prompts::SUITE_BLAKE3_16[..7]), "suite prompts 0 to 7, one a stream; this run sent others"),
+            (c8("prompts_blake3_16"), json!(vec![prompts::BENCH_PROMPT_BLAKE3_16; 8]), "this run sent others"),
+            (c8("summary/conformance/prompt_tokens"), json!([128, 5633]), "the server counted 128 tokens in a prompt"),
+            (c8("summary/conformance/ok"), json!(false), "did not follow the protocol"),
+            (c8("summary/drafts_per_step"), json!(0.0), "the server drafted 0.00 tokens a step"),
+            (c8("summary/modes"), json!(["lossy"]), "in mode lossy"),
+        ] {
+            let g = gates(&with(&good, &[(&changed, value.clone())]));
+            assert_eq!(verdicts(&g), [("G-B4", Pass), ("G-B8", NotJudged), ("G-B16", Pass), ("G-X2", NotJudged)], "{changed} = {value}");
+            for g in [&g[1], &g[3]] {
+                assert!(g.reason.as_ref().is_some_and(|r| r.contains(reason)), "{changed} = {value}: {:?}", g.reason);
+            }
+        }
+        let eight_slots = gates(&with(&good, &[("/target/x_sparkplug/max_concurrency", json!(8))]));
+        assert_eq!(verdicts(&eight_slots), [("G-B4", Pass), ("G-B8", Pass), ("G-B16", NotJudged), ("G-X2", NotJudged)]);
+        assert_eq!(eight_slots[2].reason.as_deref(), Some("the server runs at most 8 sequences at once, not 16"));
+        let unheld = gates(&with(&good, &[(&c8("summary/as_solo"), Value::Null)]));
+        assert_eq!((unheld[3].verdict, unheld[3].reason.as_deref()), (NotJudged, Some("c8 was not held against its prompts alone")));
+        let mut partial = good.clone();
+        partial["results"]["settings"].as_array_mut().unwrap().truncate(2);
+        assert_eq!(verdicts(&gates(&partial)), [("G-B4", Pass), ("G-B8", Pass), ("G-X2", NotJudged)]);
+        // The baseline makes no claim about its texts, and one stream makes no batch.
+        assert_eq!(verdicts(&gates(&batch_env("vllm", [180.69, 237.96, 238.0]))), [("G-B4", Pass), ("G-B8", Pass), ("G-B16", Pass)]);
+        assert!(gates(&with(&decode_env(111.0), &[("/config/prompts", json!("suite"))])).is_empty(), "c1 on suite prompt 0 is not G-D1");
+    }
+
+    #[test]
+    fn a_comparison_holds_a_batch_against_the_control_too() {
+        let candidate = batch_env("sparkplug", [185.0, 245.0, 245.0]);
+        let against = |control: Value| compare(std::slice::from_ref(&control), std::slice::from_ref(&candidate)).gates;
+        let g = against(batch_env("vllm", [184.0, 250.0, 240.0]));
+        assert_eq!(verdicts(&g), [("G-B4", Verdict::Pass), ("G-B8", Verdict::Fail), ("G-B16", Verdict::Pass), ("G-X2", Verdict::Pass)]);
+        assert_eq!(g[1].value, "245.00 tok/s · control vllm 250.00 tok/s");
+        // A slower control does not lower the floor, and an earlier sparkplug is no baseline.
+        assert_eq!(against(batch_env("vllm", [100.0; 3]))[1].verdict, Verdict::Pass);
+        assert_eq!(verdicts(&against(batch_env("sparkplug", [999.0; 3])))[..3], [("G-B4", Verdict::Pass), ("G-B8", Verdict::Pass), ("G-B16", Verdict::Pass)]);
+        let sloppy = with(&batch_env("vllm", [100.0; 3]), &[("/config/seeds", json!([1]))]);
+        let g = against(sloppy);
+        assert_eq!((g[0].verdict, g[0].reason.as_deref()), (Verdict::NotJudged, Some("the control: seeds [1], not [42,43,44,45,46]")));
     }
 
     #[test]

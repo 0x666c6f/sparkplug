@@ -290,10 +290,10 @@ pub fn delta_has_text(delta: &Value) -> bool {
         || delta["tool_calls"].as_array().is_some_and(|a| !a.is_empty())
 }
 
-/// Characters of generated text in a delta.
-pub fn delta_chars(delta: &Value) -> usize {
-    ["content", "reasoning_content"].iter().map(|k| delta[*k].as_str().map_or(0, |s| s.chars().count())).sum::<usize>()
-        + if delta["reasoning_content"].is_string() { 0 } else { delta["reasoning"].as_str().map_or(0, |s| s.chars().count()) }
+/// The generated text of a delta: its reasoning, under whichever name (some servers send both), then its content.
+pub fn delta_text(delta: &Value) -> String {
+    let reasoning = delta["reasoning_content"].as_str().filter(|s| !s.is_empty()).or(delta["reasoning"].as_str());
+    [reasoning, delta["content"].as_str()].into_iter().flatten().collect()
 }
 
 #[cfg(test)]
@@ -376,8 +376,8 @@ mod tests {
         assert!(delta_has_text(&json!({"reasoning": "Let me"})));
         assert!(delta_has_text(&json!({"reasoning_content": "Let me"})));
         assert!(delta_has_text(&json!({"tool_calls": [{"index": 0, "function": {"arguments": "{"}}]})));
-        assert_eq!(delta_chars(&json!({"content": "é!"})), 2);
-        assert_eq!(delta_chars(&json!({"reasoning": "abc", "reasoning_content": "abc"})), 3, "a server that sends both is counted once");
-        assert_eq!(delta_chars(&json!({"reasoning": "abcd"})), 4);
+        assert_eq!(delta_text(&json!({"reasoning": "abc", "reasoning_content": "abc"})), "abc", "a server that sends both is read once");
+        assert_eq!(delta_text(&json!({"reasoning": "ab", "content": "é!"})), "abé!");
+        assert_eq!(delta_text(&json!({"role": "assistant"})), "");
     }
 }

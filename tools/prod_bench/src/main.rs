@@ -37,13 +37,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Decode throughput: c1/c4/c8 on the cached 5,633-token bench prompt, 256 tokens, ignore_eos.
+    /// Decode throughput: c1/c4/c8 on the cached 5,633-token bench prompt, 256 tokens, ignore_eos (gates G-D1, G-D2);
+    /// with --prompts suite, c4/c8/c16 on a prompt of its own for each stream (gates G-B4, G-B8, G-B16, G-X2).
     Decode(DecodeArgs),
     /// GSM8K-300 as the baseline's harness ran it, paired against a baseline's per-item rows (gate G-Q1).
     Gsm8k(Gsm8kArgs),
     /// Needle at 32K: depths 0.1, 0.5 and 0.9 (gate G-A2).
     Needle(NeedleArgs),
-    /// Decode, Needle and GSM8K in sequence, every result and a report in one directory.
+    /// Decode, a batch sweep, Needle and GSM8K in sequence, every result and a report in one directory.
     Suite(SuiteArgs),
     /// Render saved results as Markdown and judge their gates.
     Report(ReportArgs),
@@ -82,15 +83,15 @@ struct TargetArgs {
 enum PromptsArg {
     /// Every stream sends the bench prompt (or --prompt-file).
     Same,
-    /// Stream i sends suite prompt i mod 8, the study's historical sweep.
+    /// Stream i sends suite prompt i, one of 16: the study's sweep up to c8, and the gates of a batch.
     Suite,
 }
 
 #[derive(Args, Clone)]
 struct DecodeOpts {
-    /// Concurrencies to measure.
-    #[arg(long, value_delimiter = ',', default_value = "1,4,8", value_name = "LIST")]
-    concurrency: Vec<usize>,
+    /// Concurrencies to measure. Default: 1,4,8, or 4,8,16 with --prompts suite.
+    #[arg(long, value_delimiter = ',', value_name = "LIST")]
+    concurrency: Option<Vec<usize>>,
     /// Temperatures to measure (the study reports 0.6 next to the gated 0).
     #[arg(long, value_delimiter = ',', default_value = "0", value_name = "LIST")]
     temperatures: Vec<f64>,
@@ -193,7 +194,7 @@ struct SuiteArgs {
     target: TargetArgs,
     #[command(flatten)]
     opts: DecodeOpts,
-    /// Where decode.json, needle.json, gsm8k.json, gsm8k.jsonl and report.md go.
+    /// Where decode.json, batch.json, needle.json, gsm8k.json, gsm8k.jsonl and report.md go.
     #[arg(long, value_name = "DIR")]
     out_dir: PathBuf,
     /// The GSM8K test set; without it the suite skips GSM8K, which --gate accepts only with --skip-gsm8k.
@@ -201,8 +202,13 @@ struct SuiteArgs {
     gsm8k_dataset: Option<PathBuf>,
     #[command(flatten)]
     gsm: GsmOpts,
+    /// Concurrencies of the batch sweep (as `decode --prompts suite`, at temperature 0). Default: 4,8,16.
+    #[arg(long, value_delimiter = ',', value_name = "LIST")]
+    batch_concurrency: Option<Vec<usize>>,
     #[arg(long)]
     skip_decode: bool,
+    #[arg(long)]
+    skip_batch: bool,
     #[arg(long)]
     skip_needle: bool,
     #[arg(long)]
@@ -243,7 +249,7 @@ struct CompareArgs {
 
 #[derive(Args)]
 struct PromptArgs {
-    /// Suite prompt 0–7 instead of the bench prompt (suite prompt 2).
+    /// Suite prompt 0–15 instead of the bench prompt (suite prompt 2); the study had 0–7.
     #[arg(long, conflicts_with = "needle", value_name = "N")]
     suite: Option<usize>,
     /// Needle case 0–2 (depths 0.1, 0.5, 0.9).
@@ -359,7 +365,7 @@ fn gate_code(gates: &[Gate], gate: bool) -> u8 {
         return 0;
     }
     if gates.is_empty() {
-        log("no SPEC §10 gate applies to these results (G-D1 and G-D2 need a c1 setting at temperature 0 and 0.6)".into());
+        log("no gate applies to these results (G-D1 and G-D2 need c1 at temperature 0 and 0.6, the batch gates --prompts suite at c4, c8 and c16)".into());
         return NOT_JUDGED;
     }
     if gates.iter().any(|g| g.verdict == Verdict::Fail) {
@@ -371,8 +377,18 @@ fn gate_code(gates: &[Gate], gate: bool) -> u8 {
     }
 }
 
+/// The concurrencies the batch gates are defined on.
+fn batches() -> Vec<usize> {
+    report::G_B.map(|(_, c, _)| c).to_vec()
+}
+
 fn decode_config(o: &DecodeOpts, extra: Map<String, Value>) -> Result<DecodeConfig> {
-    if o.concurrency.is_empty() || o.concurrency.contains(&0) {
+    let prompts = match o.prompts {
+        PromptsArg::Same => PromptSet::Same,
+        PromptsArg::Suite => PromptSet::Suite,
+    };
+    let concurrency = o.concurrency.clone().unwrap_or(if prompts == PromptSet::Suite { batches() } else { vec![1, 4, 8] });
+    if concurrency.is_empty() || concurrency.contains(&0) {
         return Err(usage("--concurrency: one or more concurrencies of at least 1"));
     }
     if o.temperatures.is_empty() || o.temperatures.iter().any(|t| !t.is_finite() || *t < 0.0) {
@@ -391,8 +407,8 @@ fn decode_config(o: &DecodeOpts, extra: Map<String, Value>) -> Result<DecodeConf
         Some(f) => Some((std::fs::read_to_string(f).map_err(|e| usage(format!("--prompt-file {}: {e}", f.display())))?, format!("file:{}", f.display()))),
         None => None,
     };
-    let builtin_same = matches!(o.prompts, PromptsArg::Same) && prompt_text.is_none();
-    if prompt_text.is_some() && matches!(o.prompts, PromptsArg::Suite) {
+    let builtin_same = prompts == PromptSet::Same && prompt_text.is_none();
+    if prompt_text.is_some() && prompts == PromptSet::Suite {
         return Err(usage("--prompt-file goes with --prompts same"));
     }
     let expect_prompt_tokens = match o.expect_prompt_tokens {
@@ -401,17 +417,14 @@ fn decode_config(o: &DecodeOpts, extra: Map<String, Value>) -> Result<DecodeConf
         None => builtin_same.then_some(prompts::BENCH_PROMPT_TOKENS),
     };
     Ok(DecodeConfig {
-        concurrency: o.concurrency.clone(),
+        concurrency,
         temperatures: o.temperatures.clone(),
         warmup_passes: o.warmup_passes,
         warm_passes: o.warm_passes,
         seeds: o.seeds.clone(),
         max_tokens: o.max_tokens,
         ignore_eos: !o.no_ignore_eos,
-        prompts: match o.prompts {
-            PromptsArg::Same => PromptSet::Same,
-            PromptsArg::Suite => PromptSet::Suite,
-        },
+        prompts,
         prompt_text,
         expect_prompt_tokens,
         extra_body: extra,
@@ -421,9 +434,8 @@ fn decode_config(o: &DecodeOpts, extra: Map<String, Value>) -> Result<DecodeConf
 
 fn run_decode(t: &Target, label: &str, cfg: &DecodeConfig) -> Result<Value> {
     let (started, t0) = (now_unix(), Instant::now());
-    let settings = decode::run(t, cfg, &mut log).map_err(failure)?;
-    let results = json!({"settings": settings.iter().map(|s| s.json(cfg)).collect::<Vec<_>>()});
-    Ok(report::envelope("decode", label, t.describe(), cfg.json(), results, started, t0.elapsed().as_secs_f64()))
+    let sweep = decode::run(t, cfg, &mut log).map_err(failure)?;
+    Ok(report::envelope("decode", label, t.describe(), cfg.json(), sweep.json(cfg), started, t0.elapsed().as_secs_f64()))
 }
 
 fn run_needle(t: &Target, label: &str, cfg: &NeedleConfig) -> Value {
@@ -529,6 +541,19 @@ fn run(cli: Cli) -> Result<u8> {
         Command::Suite(a) => {
             let extra = extra_body(&a.target)?;
             let cfg = decode_config(&a.opts, extra.clone())?;
+            // The gates of a batch, unless the decode sweep is already that.
+            let batch = DecodeConfig {
+                concurrency: a.batch_concurrency.clone().unwrap_or_else(batches),
+                temperatures: vec![0.0],
+                prompts: PromptSet::Suite,
+                prompt_text: None,
+                expect_prompt_tokens: None,
+                ..cfg.clone()
+            };
+            let skip_batch = a.skip_batch || (cfg.prompts == PromptSet::Suite && !a.skip_decode);
+            if batch.concurrency.is_empty() || batch.concurrency.contains(&0) {
+                return Err(usage("--batch-concurrency: one or more concurrencies of at least 1"));
+            }
             if a.gate && a.gsm8k_dataset.is_none() && !a.skip_gsm8k {
                 return Err(usage("--gate judges G-Q1 too: give --gsm8k-dataset, or leave it out with --skip-gsm8k"));
             }
@@ -541,6 +566,11 @@ fn run(cli: Cli) -> Result<u8> {
             if !a.skip_decode {
                 let e = run_decode(&t, &name, &cfg)?;
                 write_json(&dir.join("decode.json"), &e)?;
+                results.push(e);
+            }
+            if !skip_batch {
+                let e = run_decode(&t, &name, &batch)?;
+                write_json(&dir.join("batch.json"), &e)?;
                 results.push(e);
             }
             if !a.skip_needle {
@@ -586,8 +616,8 @@ fn run(cli: Cli) -> Result<u8> {
         }
         Command::Prompt(a) => {
             let text = match (a.suite, a.needle) {
-                (Some(i), _) if i < prompts::TASKS.len() => prompts::suite_prompt(i),
-                (Some(i), _) => return Err(usage(format!("--suite {i}: there are {} suite prompts", prompts::TASKS.len()))),
+                (Some(i), _) if i < prompts::SUITE_PROMPTS => prompts::suite_prompt(i),
+                (Some(i), _) => return Err(usage(format!("--suite {i}: there are {} suite prompts", prompts::SUITE_PROMPTS))),
                 (None, Some(i)) if i < prompts::NEEDLE_DEPTHS.len() => prompts::needle_case(i).text,
                 (None, Some(i)) => return Err(usage(format!("--needle {i}: there are {} needle cases", prompts::NEEDLE_DEPTHS.len()))),
                 (None, None) => prompts::bench_prompt(),

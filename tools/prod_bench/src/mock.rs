@@ -55,6 +55,8 @@ pub struct MockConfig {
     pub api_key: Option<String>,
     /// Needle answers wrapped in a sentence (an answer the study's check rejects).
     pub chatty_needle: bool,
+    /// The second half of a stream comes out wrong when other streams run next to it.
+    pub mixes_streams: bool,
 }
 
 impl Default for MockConfig {
@@ -76,6 +78,7 @@ impl Default for MockConfig {
             reasoning_tokens: 4,
             api_key: None,
             chatty_needle: false,
+            mixes_streams: false,
         }
     }
 }
@@ -317,7 +320,8 @@ fn stream(cfg: &MockConfig, st: &State, s: &mut TcpStream, body: &Value) -> io::
     while sent < n {
         // The first chunk is the prefill's one token; later chunks carry `per` tokens.
         let k = if sent == 0 { 1 } else { per.min(n - sent) };
-        let text: String = (sent..sent + k).map(|i| format!(" {tag}.{i}")).collect();
+        let mixed = cfg.mixes_streams && sent > n / 2 && st.in_flight.load(Ordering::SeqCst) > 1;
+        let text: String = (sent..sent + k).map(|i| format!(" {tag}{}{i}", if mixed { '!' } else { '.' })).collect();
         let field = if sent < cfg.reasoning_tokens { reasoning_field } else { "content" };
         sse(s, &chunk(json!({ field: text }), None))?;
         if sent > 0 {

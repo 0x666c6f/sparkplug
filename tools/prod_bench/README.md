@@ -3,10 +3,14 @@
 An apples-to-apples benchmark and quality-gate harness for any OpenAI-compatible HTTP server:
 `sparkplug serve`, the vLLM W25 v3 baseline, or anything else that speaks `/v1/chat/completions`.
 Every server is measured with the same requests, the same prompts and the same arithmetic, and the
-results carry the gates of [SPEC §10](../../docs/SPEC.md).
+results carry the gates of [SPEC §10](../../docs/SPEC.md) and [those it doesn't have yet](#gates).
 
 - **Decode**: c1/c4/c8 on the cached 5,633-token bench prompt, 256 tokens with `ignore_eos`,
-  decode-only tok/s = 255 · c ÷ (t_last − t_first), tok/s including TTFT, TTFT, ITL p50/p95/p99.
+  decode-only tok/s = 255 · c ÷ (t_last − t_first), tok/s including TTFT, TTFT, ITL p50/p95/p99
+  (gates G-D1 and G-D2).
+- **Batches**: c4/c8/c16 with a prompt of its own for each stream: aggregate tok/s against the
+  baseline's, and each stream's text against what its prompt gets alone (gates G-B4, G-B8, G-B16
+  and G-X2).
 - **GSM8K-300**: the baseline harness's prompt and answer extraction, per-item rows in its schema,
   exact McNemar test against the baseline's per-item results (gate G-Q1).
 - **Needle at 32K**: three depths, exact-match answers (gate G-A2).
@@ -36,7 +40,8 @@ prod-bench suite --url http://127.0.0.1:18999 --label dry-run --out-dir /tmp/dry
 kill %1
 ```
 
-A real run of every gate against a server on port 8000:
+A real run of every gate against a server on port 8000. A sparkplug server needs
+`--max-concurrency 16` for G-B16:
 
 ```sh
 prod-bench suite --url http://127.0.0.1:8000 --label sparkplug \
@@ -57,10 +62,10 @@ prod-bench compare --baseline results/vllm-w25v3 --candidate results/sparkplug \
 
 | command | does |
 |---|---|
-| `decode` | the decode sweep; `--out FILE.json`, `--out-md FILE.md` |
+| `decode` | the decode sweep; `--out FILE.json`, `--out-md FILE.md`. With `--prompts suite`, the [batch sweep](#batches) |
 | `gsm8k` | GSM8K; `--dataset`, `--gsm8k-baseline`, `--out-jsonl` (per-item rows as they finish) |
 | `needle` | Needle at 32K |
-| `suite` | decode, Needle, then GSM8K (if `--gsm8k-dataset`). Writes `decode.json`, `needle.json`, `gsm8k.json`, `gsm8k.jsonl` and `report.md` to `--out-dir`; `--skip-decode`, `--skip-needle`, `--skip-gsm8k`. With `--gate`, GSM8K is left out only by its flag |
+| `suite` | decode, the batch sweep, Needle, then GSM8K (if `--gsm8k-dataset`). Writes `decode.json`, `batch.json`, `needle.json`, `gsm8k.json`, `gsm8k.jsonl` and `report.md` to `--out-dir`; `--skip-decode`, `--skip-batch`, `--skip-needle`, `--skip-gsm8k`. With `--gate`, GSM8K is left out only by its flag. `--batch-concurrency 4,8` leaves out c16 |
 | `report PATHS…` | renders saved results (files or directories) as Markdown and judges their gates |
 | `compare --baseline PATHS… --candidate PATHS…` | candidate against control: decode verdicts, paired GSM8K, Needle, the candidate's gates |
 | `prompt` | prints the bench prompt (`--suite N`, `--needle N`; `--info` for size and BLAKE3) |
@@ -92,8 +97,8 @@ Exit codes:
 **Bench prompt.** This is suite prompt 2 of the W25 v3 study's generator (`prompt(2)` in
 `run_bench_config.py`): a French synthesis task over 102 JSON rows. It is 14,133 bytes and 13,892
 characters, and measured 5,633 prompt tokens on the study's server. The harness rebuilds it byte
-for byte. The tests pin all eight suite prompts and the three Needle prompts against the output of
-the study's own generator. `prod-bench prompt --info` prints its size and fingerprint.
+for byte. The tests pin the study's eight suite prompts and three Needle prompts against the output
+of its own generator. `prod-bench prompt --info` prints its size and fingerprint.
 
 **Settings.** Concurrency 1, 4 and 8 at temperature 0 by default. `--temperatures 0,0.6` adds the
 settings of gate G-D2.
@@ -132,6 +137,23 @@ and, with the bench prompt, reported 5,633 prompt tokens. Otherwise the report m
 comparable** and no gate is judged on it. `--expect-prompt-tokens N` changes the expected count,
 and 0 turns the check off. `--prompt-file` replaces the bench prompt.
 
+### Batches
+
+Streams that share the bench prompt share its tokens, and the experts these route to. They say
+little about a server with c users. `decode --prompts suite` measures those: stream i sends suite
+prompt i, at c4, c8 and c16 by default. Everything else is the decode protocol above.
+
+- **Prompts.** 0 to 7 are the study's, so c4 and c8 repeat its sweep. The study stopped at eight
+  streams. Prompts 8 to 15 are the same tasks over as many rows, with other shipments in them.
+- **Alone first.** At temperature 0 every prompt first runs alone: one discarded pass, then a
+  reference pass whose text is kept (`results.solo`). Each stream of each batch is then held against
+  its prompt's reference. The report counts the streams that differ and says where the first one
+  leaves its reference; the JSON keeps the text of each.
+- **Why it matters.** A server that hands one conversation the state of another is fast and wrong.
+  No throughput number shows it, and on eight copies of one prompt no text shows it either.
+
+These settings are named `c4_t0_suite`, so `compare` never confuses them with `c4_t0`.
+
 ### How the historical numbers differ
 
 The headline W25 v3 throughput is 92.94 / 180.69 / 237.96 tok/s at c1/c4/c8, T = 0. 92.94 is the
@@ -144,7 +166,7 @@ G-D1 baseline. The study's `measure()` produced these numbers in a different way
 - The warm mean of passes 2–3 of a three-pass sweep with seeds 42–44, after a single warm-up
   request.
 
-`--prompts suite` reproduces the prompt choice, but the other differences remain. The study's own
+`--prompts suite --concurrency 1,4,8` reproduces the prompt choice, but the other differences remain. The study's own
 rule applies here: historical numbers are not an acceptable control. Measure the control and the
 candidate with prod-bench in the same session (docs/OPS_DEPLOY.md, *Benchmarking against the
 baseline*), and use the historical table only as context.
@@ -205,8 +227,14 @@ The study measured 31,729 to 31,730 prompt tokens per case and passed 3 / 3.
 |---|---|---|
 | G-D1 | c1, T = 0: tok/s incl. TTFT, mean of 5 warm passes of 256 tokens ≥ 110 | the run followed the decode protocol to the letter (below) on the bench prompt, BLAKE3 `06ea69f672cd1121`, counted as 5,633 tokens |
 | G-D2 | the same at T = 0.6, ≥ 79.74 | as G-D1, with `--temperatures` including 0.6 |
+| G-B4, G-B8 | c4 and c8 on suite prompts, T = 0: aggregate tok/s incl. TTFT, mean of 5 warm passes ≥ 180.69 and ≥ 237.96, the baseline's historical rates | the run followed the decode protocol on suite prompts 0 to c − 1, by fingerprint, each counted as 4,800 tokens or more, and a sparkplug server runs at least c sequences at once |
+| G-B16 | the same at c16, ≥ 237.96. Provisional: the baseline was never measured at c16, so its c8 rate stands in | as G-B4 |
+| G-X2 | c4, c8 and c16, T = 0: every stream, warm-up included, emits the text its prompt gets alone | all three batches qualify for their own gate. Only sparkplug servers: the baseline rounds differently in a batch and claims nothing |
 | G-Q1 | GSM8K-300: ≥ 285 correct and exact McNemar p ≥ 0.05 against the baseline's per-item rows | 300 items at concurrency 1, `max_tokens 1024`, paired with a baseline over the same items of which no request failed, and which isn't itself a sparkplug server. A request the candidate fails fails the gate, and so does a count below 285 without any pairing. |
 | G-A2 | Needle at 32K: 3 / 3 | the study's three prompts, by fingerprint, each counted as 31,000 tokens or more; `max_tokens 256`, T = 0. A failed request fails the gate. |
+
+G-D1, G-D2, G-Q1 and G-A2 are SPEC §10's. G-B4, G-B8, G-B16 and G-X2 are this harness's own: the
+specification has no gate above one stream yet.
 
 A gate that cannot be judged says why. With `--gate` the command exits 4 if any gate wasn't
 judged (or none applies) and 8 if one failed.
@@ -240,7 +268,9 @@ SE = √(sd²ₐ ÷ nₐ + sd²ᵦ ÷ nᵦ):
 - **parity**: anything else.
 
 GSM8K is paired by `idx`, Needle compared per depth, and the candidate's gates listed. G-Q1 is judged on
-the pairing with *this* control: one the candidate's file holds from its own run is replaced. The study's
+the pairing with *this* control: one the candidate's file holds from its own run is replaced. The
+batch gates ask for the control's own mean as well as the historical rate, whichever is higher. A
+sparkplug control isn't a baseline and changes nothing there. The study's
 numbers give a sense of scale: the c4 SD is 2.15–3.62 tok/s, so a 5-against-5 difference has an SE
 of about 0.8–1.3 %. Gains under 2 % need more passes (`--warm-passes 10 --seeds 42,…,51`).
 

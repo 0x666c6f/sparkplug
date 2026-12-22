@@ -23,7 +23,13 @@
 //! has its chunks counted instead, and the pass says so. Every pass checks the protocol: each
 //! stream emitted exactly `max_tokens` tokens and finished on `length`, the prompt has the
 //! expected token count, and the prompt was served from the prefix cache when the server says.
-use std::collections::BTreeSet;
+//!
+//! **Batches.** Streams that share the bench prompt share its tokens, so they say little about a
+//! server with c users. With [`PromptSet::Suite`] stream i sends suite prompt i, as the study's own
+//! sweep did, at c4, c8 and c16. At temperature 0 every prompt first runs alone (one discarded pass,
+//! then the reference), and each stream of a batch is held against the text its prompt got alone:
+//! a server that hands one conversation the state of another is fast and wrong.
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Barrier;
 use std::time::Instant;
 
@@ -38,7 +44,7 @@ use crate::stats::{self, Dist};
 pub enum PromptSet {
     /// Every stream sends the same prompt: the bench prompt, or `--prompt-file`.
     Same,
-    /// Stream i sends suite prompt i mod 8: the study's historical sweep (`measure(c)`).
+    /// Stream i sends suite prompt i: up to c8 the study's historical sweep (`measure(c)`).
     Suite,
 }
 
@@ -94,7 +100,17 @@ impl DecodeConfig {
         match (&self.prompts, &self.prompt_text) {
             (PromptSet::Same, Some((text, _))) => (text.clone(), None),
             (PromptSet::Same, None) => (prompts::bench_prompt(), Some(prompts::BENCH_PROMPT_INDEX)),
-            (PromptSet::Suite, _) => (prompts::suite_prompt(i % prompts::TASKS.len()), Some(i % prompts::TASKS.len())),
+            (PromptSet::Suite, _) => (prompts::suite_prompt(i % prompts::SUITE_PROMPTS), Some(i % prompts::SUITE_PROMPTS)),
+        }
+    }
+
+    /// How many suite prompts run alone first: those a batch at temperature 0 is held against.
+    fn solo_prompts(&self) -> usize {
+        let largest = self.concurrency.iter().copied().max().unwrap_or(0);
+        if self.prompts == PromptSet::Suite && self.temperatures.contains(&0.0) && largest > 1 {
+            largest.min(prompts::SUITE_PROMPTS)
+        } else {
+            0
         }
     }
 
@@ -102,7 +118,7 @@ impl DecodeConfig {
         match (&self.prompts, &self.prompt_text) {
             (PromptSet::Same, Some((_, source))) => source.clone(),
             (PromptSet::Same, None) => format!("builtin: W25 v3 bench prompt (suite prompt {})", prompts::BENCH_PROMPT_INDEX),
-            (PromptSet::Suite, _) => "builtin: W25 v3 suite prompts, stream i sends prompt i mod 8".into(),
+            (PromptSet::Suite, _) => "builtin: W25 v3 suite prompts, stream i sends prompt i".into(),
         }
     }
 
@@ -137,7 +153,8 @@ pub struct Stream {
     pub end: f64,
     pub usage: Option<Usage>,
     pub finish_reason: Option<String>,
-    pub text_chars: usize,
+    /// What was generated, reasoning included.
+    pub text: String,
     pub error: Option<String>,
 }
 
@@ -160,19 +177,35 @@ impl Stream {
         (self.tokens() > 1 && last > first).then(|| (last - first) * 1e3 / (self.tokens() - 1) as f64)
     }
 
-    fn json(&self) -> Value {
+    /// Where the text leaves the one its prompt got alone, among the `solo` texts.
+    fn leaves_solo_at(&self, solo: &Solo) -> Option<usize> {
+        leaves_at(solo.get(&self.prompt?)?, &self.text)
+    }
+
+    fn json(&self, solo: &Solo) -> Value {
         let u = self.usage.clone().unwrap_or_default();
         let round = |x: f64| (x * 1e6).round() / 1e6;
+        let leaves = self.leaves_solo_at(solo);
         json!({
             "stream": self.index, "prompt": self.prompt, "sent_s": round(self.sent), "first_s": self.chunks.first().map(|x| round(*x)),
             "last_s": self.chunks.last().map(|x| round(*x)), "end_s": round(self.end), "ttft_ms": self.ttft_ms(), "tpot_ms": self.tpot_ms(),
             "completion_tokens": u.completion_tokens, "prompt_tokens": u.prompt_tokens, "cached_tokens": u.cached_tokens,
             "usage_reported": self.usage.is_some(), "finish_reason": self.finish_reason, "content_chunks": self.chunks.len(),
-            "text_chars": self.text_chars, "error": self.error,
+            "text_chars": self.text.chars().count(), "text_blake3_16": prompts::fingerprint(&self.text), "error": self.error,
+            // The text itself only as the evidence of a stream that did not get what its prompt gets alone.
+            "leaves_solo_at": leaves, "text": leaves.map(|_| &self.text),
             // Raw evidence: every chunk's arrival after the request was written, ms.
             "chunk_offsets_ms": self.chunks.iter().map(|t| ((t - self.sent) * 1e6).round() / 1e3).collect::<Vec<f64>>(),
         })
     }
+}
+
+/// The text each suite prompt got when it ran alone, by the prompt's index.
+pub type Solo = BTreeMap<usize, String>;
+
+/// The first character where `text` is not `alone` any more; `None` when it is the same text.
+pub fn leaves_at(alone: &str, text: &str) -> Option<usize> {
+    (alone != text).then(|| alone.chars().zip(text.chars()).take_while(|(a, b)| a == b).count())
 }
 
 /// What one pass measured.
@@ -300,7 +333,7 @@ pub struct Pass {
 }
 
 impl Pass {
-    fn json(&self, max_tokens: u64, expect_prompt_tokens: Option<u64>) -> Value {
+    fn json(&self, max_tokens: u64, expect_prompt_tokens: Option<u64>, solo: &Solo) -> Value {
         let s = pass_stats(&self.streams);
         let refs: Vec<&Stream> = self.streams.iter().collect();
         json!({
@@ -312,7 +345,7 @@ impl Pass {
             "spec": self.spec.map(SpecCounters::json),
             "modes": self.modes,
             "conformance": Conformance::of(&refs, max_tokens, expect_prompt_tokens).json(),
-            "streams": self.streams.iter().map(Stream::json).collect::<Vec<_>>(),
+            "streams": self.streams.iter().map(|s| s.json(solo)).collect::<Vec<_>>(),
         })
     }
 }
@@ -367,7 +400,7 @@ fn run_stream(t: &Target, index: usize, prompt: Option<usize>, body: &str, epoch
         if let Some(c) = v["choices"].get(0) {
             if openai::delta_has_text(&c["delta"]) {
                 s.chunks.push(since(at));
-                s.text_chars += openai::delta_chars(&c["delta"]);
+                s.text.push_str(&openai::delta_text(&c["delta"]));
             }
             if let Some(f) = c["finish_reason"].as_str() {
                 s.finish_reason = Some(f.to_string());
@@ -390,52 +423,77 @@ fn run_stream(t: &Target, index: usize, prompt: Option<usize>, body: &str, epoch
     s
 }
 
-/// One pass of c concurrent streams.
-pub fn run_pass(t: &Target, cfg: &DecodeConfig, c: usize, temperature: f64, seed: u64, number: usize, warmup: bool) -> Result<Pass, String> {
-    let before = cfg.scrape_metrics.then(|| t.metrics()).flatten();
-    let prompts: Vec<(String, Option<usize>)> = (0..c).map(|i| cfg.prompt(i)).collect();
-    let bodies: Vec<String> = prompts.iter().map(|(p, _)| stream_body(t, cfg, p, temperature, seed)).collect();
-    let barrier = Barrier::new(c);
-    let epoch = Instant::now();
-    let streams: Vec<Stream> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..c)
-            .map(|i| {
-                let (body, prompt, barrier) = (&bodies[i], prompts[i].1, &barrier);
-                scope.spawn(move || run_stream(t, i, prompt, body, epoch, barrier))
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Stream { error: Some("the stream's thread panicked".into()), ..Stream::default() })).collect()
-    });
-    if let Some(s) = streams.iter().find(|s| s.error.is_some()) {
-        return Err(format!("c{c} temperature {temperature} pass {number}: stream {} failed: {}", s.index, s.error.as_deref().unwrap_or_default()));
-    }
-    let after = cfg.scrape_metrics.then(|| t.metrics()).flatten();
-    let (spec, modes) = match (before.as_deref(), after.as_deref()) {
-        (Some(b), Some(a)) => (
-            openai::spec_counters(b).zip(openai::spec_counters(a)).map(|(b, a)| a.since(b)),
-            openai::modes_between(&openai::mode_counts(b), &openai::mode_counts(a)),
-        ),
-        _ => (None, vec![]),
-    };
-    Ok(Pass { number, warmup, seed, streams, spec, modes })
+/// `c1_t0`, `c4_t0.6`: the study's names for a setting; `c4_t0_suite` when each stream has its own prompt.
+pub fn setting_key(c: usize, temperature: f64, prompts: &PromptSet) -> String {
+    format!("c{c}_t{temperature}{}", if *prompts == PromptSet::Suite { "_suite" } else { "" })
 }
 
-/// `c1_t0`, `c4_t0.6`: the study's names for a setting.
-pub fn setting_key(c: usize, temperature: f64) -> String {
-    format!("c{c}_t{temperature}")
-}
-
-/// One (concurrency, temperature) setting and its passes.
+/// One measurement: what its streams send at once, and its passes.
 #[derive(Debug, Clone)]
 pub struct Setting {
-    pub concurrency: usize,
+    pub key: String,
+    /// The prompt of each stream, and its index among the suite prompts when it is one.
+    pub prompts: Vec<(String, Option<usize>)>,
     pub temperature: f64,
     pub passes: Vec<Pass>,
 }
 
 impl Setting {
+    /// Runs one pass and keeps it: every stream at once.
+    fn run_pass(&mut self, t: &Target, cfg: &DecodeConfig, seed: u64, number: usize, warmup: bool) -> Result<PassStats, String> {
+        let before = cfg.scrape_metrics.then(|| t.metrics()).flatten();
+        let bodies: Vec<String> = self.prompts.iter().map(|(p, _)| stream_body(t, cfg, p, self.temperature, seed)).collect();
+        let barrier = Barrier::new(bodies.len());
+        let epoch = Instant::now();
+        let streams: Vec<Stream> = std::thread::scope(|scope| {
+            let handles: Vec<_> = bodies
+                .iter()
+                .zip(&self.prompts)
+                .enumerate()
+                .map(|(i, (body, (_, prompt)))| {
+                    let (barrier, prompt) = (&barrier, *prompt);
+                    scope.spawn(move || run_stream(t, i, prompt, body, epoch, barrier))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Stream { error: Some("the stream's thread panicked".into()), ..Stream::default() }))
+                .collect()
+        });
+        if let Some(s) = streams.iter().find(|s| s.error.is_some()) {
+            return Err(format!("{} pass {number}: stream {} failed: {}", self.key, s.index, s.error.as_deref().unwrap_or_default()));
+        }
+        let after = cfg.scrape_metrics.then(|| t.metrics()).flatten();
+        let (spec, modes) = match (before.as_deref(), after.as_deref()) {
+            (Some(b), Some(a)) => (
+                openai::spec_counters(b).zip(openai::spec_counters(a)).map(|(b, a)| a.since(b)),
+                openai::modes_between(&openai::mode_counts(b), &openai::mode_counts(a)),
+            ),
+            _ => (None, vec![]),
+        };
+        let stats = pass_stats(&streams);
+        self.passes.push(Pass { number, warmup, seed, streams, spec, modes });
+        Ok(stats)
+    }
+
+    /// Every stream of every pass, the warm-up included, held against the text its prompt got alone;
+    /// null without a reference.
+    fn as_solo(&self, solo: &Solo) -> Value {
+        let streams: Vec<(&Pass, &Stream)> = self.passes.iter().flat_map(|p| p.streams.iter().map(move |s| (p, s))).collect();
+        if !streams.iter().all(|(_, s)| s.prompt.is_some_and(|i| solo.contains_key(&i))) {
+            return Value::Null;
+        }
+        let differing: Vec<String> = streams
+            .iter()
+            .filter_map(|(p, s)| {
+                Some(format!("pass {} stream {} leaves the text of its prompt alone at character {}", p.number, s.index, s.leaves_solo_at(solo)?))
+            })
+            .collect();
+        json!({"streams": streams.len(), "differing": differing.len(), "first": differing.first()})
+    }
+
     /// The warm passes' numbers and the protocol checks over all of them.
-    pub fn summary(&self, cfg: &DecodeConfig) -> Value {
+    pub fn summary(&self, cfg: &DecodeConfig, solo: &Solo) -> Value {
         let warm: Vec<&Pass> = self.passes.iter().filter(|p| !p.warmup).collect();
         let stats: Vec<PassStats> = warm.iter().map(|p| pass_stats(&p.streams)).collect();
         let decode: Vec<f64> = stats.iter().filter_map(|s| s.decode_tok_s).collect();
@@ -461,33 +519,82 @@ impl Setting {
             "drafts_per_step": spec.and_then(SpecCounters::drafts_per_step),
             "spec": spec.map(SpecCounters::json),
             "modes": modes,
+            "as_solo": self.as_solo(solo),
             "conformance": conformance.json(),
         })
     }
 
-    pub fn json(&self, cfg: &DecodeConfig) -> Value {
+    pub fn json(&self, cfg: &DecodeConfig, solo: &Solo) -> Value {
         json!({
-            "key": setting_key(self.concurrency, self.temperature),
-            "concurrency": self.concurrency,
+            "key": self.key,
+            "concurrency": self.prompts.len(),
             "temperature": self.temperature,
-            "summary": self.summary(cfg),
-            "passes": self.passes.iter().map(|p| p.json(cfg.max_tokens, cfg.expect_prompt_tokens)).collect::<Vec<_>>(),
+            "prompts_blake3_16": self.prompts.iter().map(|(p, _)| prompts::fingerprint(p)).collect::<Vec<_>>(),
+            "summary": self.summary(cfg, solo),
+            "passes": self.passes.iter().map(|p| p.json(cfg.max_tokens, cfg.expect_prompt_tokens, solo)).collect::<Vec<_>>(),
         })
     }
 }
 
-/// The whole sweep: every warm-up pass first, then warm pass p of every setting before pass p + 1.
-pub fn run(t: &Target, cfg: &DecodeConfig, log: &mut dyn FnMut(String)) -> Result<Vec<Setting>, String> {
+/// What a sweep measured.
+#[derive(Debug, Clone)]
+pub struct Sweep {
+    /// Each suite prompt alone at temperature 0, when a batch is held against it.
+    pub solo: Vec<Setting>,
+    pub settings: Vec<Setting>,
+}
+
+impl Sweep {
+    pub fn json(&self, cfg: &DecodeConfig) -> Value {
+        let (none, mut texts) = (Solo::new(), Solo::new());
+        let mut solo = vec![];
+        for s in &self.solo {
+            let mut j = s.json(cfg, &none);
+            // An empty text is no reference: any number of streams can agree on nothing.
+            if let Some(Stream { prompt: Some(i), text, .. }) = s.passes.last().and_then(|p| p.streams.first()).filter(|s| !s.text.is_empty()) {
+                j["text"] = json!(text);
+                texts.insert(*i, text.clone());
+            }
+            solo.push(j);
+        }
+        // The reference is greedy: it says nothing of a sampled text.
+        let settings = self.settings.iter().map(|s| s.json(cfg, if s.temperature == 0.0 { &texts } else { &none }));
+        json!({"solo": solo, "settings": settings.collect::<Vec<_>>()})
+    }
+}
+
+/// The whole sweep: the prompts alone, then every warm-up pass, then warm pass p of every setting
+/// before pass p + 1.
+pub fn run(t: &Target, cfg: &DecodeConfig, log: &mut dyn FnMut(String)) -> Result<Sweep, String> {
     if cfg.seeds.is_empty() || cfg.concurrency.is_empty() || cfg.temperatures.is_empty() {
         return Err("decode needs at least one seed, one concurrency and one temperature".into());
     }
     if cfg.concurrency.contains(&0) {
         return Err("a concurrency of 0 sends nothing".into());
     }
+    let mut pass = |s: &mut Setting, seed: u64, number: usize, last: usize, warmup: bool| -> Result<(), String> {
+        let st = s.run_pass(t, cfg, seed, number, warmup)?;
+        log(format!(
+            "{} pass {number}/{last} ({}) seed {seed}: decode {:.2} tok/s · incl. TTFT {:.2} tok/s · TTFT p50 {:.1} ms · {} tokens",
+            s.key,
+            if warmup { "warm-up" } else { "warm" },
+            st.decode_tok_s.unwrap_or(0.0),
+            st.tok_s_incl_ttft.unwrap_or(0.0),
+            stats::percentile(&st.ttft_ms, 50.0).unwrap_or(0.0),
+            st.completion_tokens
+        ));
+        Ok(())
+    };
+    let setting = |key: String, prompts: Vec<_>, temperature: f64| Setting { key, prompts, temperature, passes: vec![] };
+    let mut solo: Vec<Setting> = (0..cfg.solo_prompts()).map(|i| setting(format!("solo_p{i}"), vec![cfg.prompt(i)], 0.0)).collect();
+    for s in solo.iter_mut() {
+        pass(s, cfg.seeds[0], 0, 1, true)?;
+        pass(s, cfg.seeds[0], 1, 1, false)?;
+    }
     let mut settings: Vec<Setting> = vec![];
     for &temperature in &cfg.temperatures {
         for &c in &cfg.concurrency {
-            settings.push(Setting { concurrency: c, temperature, passes: vec![] });
+            settings.push(setting(setting_key(c, temperature, &cfg.prompts), (0..c).map(|i| cfg.prompt(i)).collect(), temperature));
         }
     }
     let total = cfg.warmup_passes + cfg.warm_passes;
@@ -495,22 +602,10 @@ pub fn run(t: &Target, cfg: &DecodeConfig, log: &mut dyn FnMut(String)) -> Resul
         let warmup = number < cfg.warmup_passes;
         let seed = if warmup { cfg.seeds[0] } else { cfg.seeds[(number - cfg.warmup_passes) % cfg.seeds.len()] };
         for s in settings.iter_mut() {
-            let p = run_pass(t, cfg, s.concurrency, s.temperature, seed, number, warmup)?;
-            let st = pass_stats(&p.streams);
-            log(format!(
-                "{} pass {number}/{} ({}) seed {seed}: decode {:.2} tok/s · incl. TTFT {:.2} tok/s · TTFT p50 {:.1} ms · {} tokens",
-                setting_key(s.concurrency, s.temperature),
-                total - 1,
-                if warmup { "warm-up" } else { "warm" },
-                st.decode_tok_s.unwrap_or(0.0),
-                st.tok_s_incl_ttft.unwrap_or(0.0),
-                stats::percentile(&st.ttft_ms, 50.0).unwrap_or(0.0),
-                st.completion_tokens
-            ));
-            s.passes.push(p);
+            pass(s, seed, number, total - 1, warmup)?;
         }
     }
-    Ok(settings)
+    Ok(Sweep { solo, settings })
 }
 
 #[cfg(test)]
@@ -583,14 +678,54 @@ mod tests {
 
     #[test]
     fn settings_are_named_as_the_study_named_them() {
-        assert_eq!(setting_key(1, 0.0), "c1_t0");
-        assert_eq!(setting_key(4, 0.6), "c4_t0.6");
+        assert_eq!(setting_key(1, 0.0, &PromptSet::Same), "c1_t0");
+        assert_eq!(setting_key(4, 0.6, &PromptSet::Same), "c4_t0.6");
+        assert_eq!(setting_key(4, 0.0, &PromptSet::Suite), "c4_t0_suite", "not the setting of the bench prompt four times over");
         let cfg = DecodeConfig::protocol();
         assert_eq!(cfg.prompt(3), (prompts::bench_prompt(), Some(2)));
         let suite = DecodeConfig { prompts: PromptSet::Suite, ..DecodeConfig::protocol() };
         assert_eq!(suite.prompt(3).1, Some(3));
-        assert_eq!(suite.prompt(9).1, Some(1));
+        assert_eq!((suite.prompt(9).1, suite.prompt(16).1), (Some(9), Some(0)), "sixteen prompts, then again from the first");
         let file = DecodeConfig { prompt_text: Some(("hi".into(), "file:x".into())), ..DecodeConfig::protocol() };
         assert_eq!((file.prompt(0), file.prompt_source()), (("hi".to_string(), None), "file:x".to_string()));
+    }
+
+    #[test]
+    fn a_batch_is_held_against_its_prompts_alone() {
+        let suite = |concurrency: &[usize], temperatures: &[f64]| DecodeConfig {
+            prompts: PromptSet::Suite,
+            concurrency: concurrency.to_vec(),
+            temperatures: temperatures.to_vec(),
+            ..DecodeConfig::protocol()
+        };
+        assert_eq!(suite(&[4, 16], &[0.6, 0.0]).solo_prompts(), 16);
+        assert_eq!(suite(&[32], &[0.0]).solo_prompts(), 16);
+        assert_eq!((suite(&[1], &[0.0]).solo_prompts(), suite(&[4], &[0.6]).solo_prompts()), (0, 0), "nothing to hold against anything");
+        assert_eq!(DecodeConfig::protocol().solo_prompts(), 0);
+
+        assert_eq!((leaves_at("a b", "a b"), leaves_at("é b", "é c"), leaves_at("abc", "ab")), (None, Some(2), Some(2)));
+        let with = |index: usize, text: &str| Stream { index, prompt: Some(index), text: text.into(), ..stream(0.0, vec![0.1, 0.2], 256, 0.3) };
+        let pass = |number: usize, texts: [&str; 2]| Pass {
+            number,
+            warmup: number == 0,
+            seed: 42,
+            streams: vec![with(0, texts[0]), with(1, texts[1])],
+            spec: None,
+            modes: vec![],
+        };
+        let batch = Setting {
+            key: "c2_t0_suite".into(),
+            prompts: vec![("p0".into(), Some(0)), ("p1".into(), Some(1))],
+            temperature: 0.0,
+            passes: vec![pass(0, ["zero", "one"]), pass(1, ["zero", "ozero"])],
+        };
+        let solo = Solo::from([(0, "zero".into()), (1, "one".into())]);
+        assert_eq!(batch.as_solo(&solo), json!({"streams": 4, "differing": 1, "first": "pass 1 stream 1 leaves the text of its prompt alone at character 1"}));
+        assert!(batch.as_solo(&Solo::from([(0, "zero".into())])).is_null(), "a prompt without a reference");
+        let j = batch.json(&suite(&[2], &[0.0]), &solo);
+        let streams = &j["passes"][1]["streams"];
+        assert_eq!((&streams[1]["leaves_solo_at"], &streams[1]["text"]), (&json!(1), &json!("ozero")), "the evidence stays in the result");
+        assert_eq!((&streams[0]["leaves_solo_at"], &streams[0]["text"]), (&Value::Null, &Value::Null));
+        assert_eq!(j["prompts_blake3_16"], json!([prompts::fingerprint("p0"), prompts::fingerprint("p1")]));
     }
 }
