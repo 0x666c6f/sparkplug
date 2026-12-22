@@ -176,3 +176,32 @@ async fn what_the_answers_of_a_request_share_is_not_copied_for_each() {
         assert!(asked.await.unwrap_err().is_cancelled());
     }
 }
+
+/// `/tokenize` answers with two lists as long as the text. Written as they are made they take what they
+/// are; as a value for each token they took fifty times the text.
+#[tokio::test]
+async fn the_lists_of_tokenize_take_little_more_than_their_text() {
+    let _turn = TURN.lock().await;
+    const LEN: usize = 1 << 20;
+    let rig = scripted(server_config());
+    // One token a byte, some of which JSON has to escape.
+    let text = "\u{1}\u{2}x\"".repeat(LEN / 4);
+    for (strings, most) in [(false, 24), (true, 40)] {
+        let body = json!({"prompt": text, "return_token_strs": strings, "add_special_tokens": false}).to_string();
+        let before = live();
+        PEAK.store(before, Ordering::Relaxed);
+        let (status, _, answer) = call(&rig.app, to("/tokenize", &body)).await;
+        let took = (PEAK.load(Ordering::Relaxed) - before) as usize;
+        println!(
+            "a text of a megabyte, strings: {strings}: {} times its length, for an answer of {}",
+            took as f64 / LEN as f64,
+            answer.len() as f64 / LEN as f64
+        );
+        let v: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!((status.as_u16(), v["count"].as_u64()), (200, Some(LEN as u64)));
+        if strings {
+            assert_eq!(v["token_strs"].as_array().unwrap()[..5], ["\u{1}", "\u{2}", "x", "\"", "\u{1}"]);
+        }
+        assert!(took < most * LEN, "strings: {strings}: {} times the text", took / LEN);
+    }
+}

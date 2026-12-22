@@ -38,8 +38,9 @@ pub(crate) async fn tokenize(State(s): State<AppState>, body: Result<Bytes, Byte
         let ids = tokens(s, &mut body)?;
         let info = s.engine().info();
         let t = s.tokenizer().as_ref();
-        let strings = with_strings.then(|| Json::Array(ids.iter().map(|&id| token_text(t, id).into()).collect()));
-        Ok(Json::object([("count", ids.len().into()), ("max_model_len", info.max_context.into()), ("tokens", list(&ids)), ("token_strs", strings.into())]))
+        let strings = with_strings.then(|| list(ids.iter().map(|&id| token_text(t, id))));
+        let tokens = list(ids.iter().copied());
+        Ok(Json::object([("count", ids.len().into()), ("max_model_len", info.max_context.into()), ("tokens", tokens), ("token_strs", strings.into())]))
     })
     .await
 }
@@ -66,14 +67,18 @@ fn tokens(s: &AppState, body: &mut Fields) -> Result<Vec<TokenId>, ApiError> {
     }
 }
 
-/// A list of ids, written at once: a [`Json`] each would take twenty times the memory.
-fn list(ids: &[TokenId]) -> Json {
-    let mut out = String::with_capacity(2 + 7 * ids.len());
-    for id in ids {
-        out.push(if out.is_empty() { '[' } else { ',' });
-        out.push_str(&id.to_string());
+/// A list with something for every token, written as that is made: a [`Json`] each would take many times
+/// the memory.
+fn list<T: Into<Json>>(items: impl ExactSizeIterator<Item = T>) -> Json {
+    let mut out = String::with_capacity(2 + 7 * items.len());
+    out.push('[');
+    for (i, item) in items.enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        item.into().write(&mut out);
     }
-    out.push_str(if ids.is_empty() { "[]" } else { "]" });
+    out.push(']');
     Json::Written(out)
 }
 
@@ -93,9 +98,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_list_of_ids_is_written_as_json() {
-        for ids in [&[][..], &[7], &[0, 131_071, 4_294_967_295]] {
-            assert_eq!(list(ids).compact(), Json::Array(ids.iter().map(|&id| id.into()).collect()).compact());
+    fn a_list_is_written_as_json() {
+        for ids in [&[][..], &[7u32], &[0, 131_071, 4_294_967_295]] {
+            assert_eq!(list(ids.iter().copied()).compact(), Json::Array(ids.iter().map(|&id| id.into()).collect()).compact());
         }
+        assert_eq!(list(["a", "", "\"\n\u{1}\u{e9}"].into_iter()).compact(), r#"["a","","\"\n\u0001é"]"#);
     }
 }
