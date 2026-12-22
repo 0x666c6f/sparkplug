@@ -7,7 +7,8 @@
 use crate::decimal::{Bound, Range};
 use crate::error::{Reason, SchemaError};
 use crate::json::Value;
-use std::collections::HashMap;
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// The kinds of JSON values, as bits. A constant has one value to itself.
@@ -47,6 +48,8 @@ pub(crate) type Place = u32;
 /// The place of the schema `false`.
 pub(crate) const NEVER: Place = 0;
 static FALSE_SCHEMA: Value = Value::Bool(false);
+/// Instead of the place of a schema whose reference is being followed.
+const FOLLOWING: Place = Place::MAX;
 
 #[derive(Clone, Copy)]
 enum Source<'a> {
@@ -84,10 +87,13 @@ pub(crate) struct Rule<'a> {
     pub all_of: Vec<Place>,
     pub any_of: Option<Vec<Place>>,
     pub one_of: Option<Vec<Place>>,
+    /// `members` and `values` to look things up in, made when first needed.
+    places: OnceCell<HashMap<&'a str, Place>>,
+    constants: OnceCell<HashSet<&'a Value>>,
 }
 
-impl Rule<'_> {
-    fn free() -> Rule<'static> {
+impl<'a> Rule<'a> {
+    fn free() -> Rule<'a> {
         Rule {
             kinds: EVERY,
             integer: false,
@@ -104,17 +110,21 @@ impl Rule<'_> {
             all_of: vec![],
             any_of: None,
             one_of: None,
+            places: OnceCell::new(),
+            constants: OnceCell::new(),
         }
     }
 
     /// The place that the member `name` must conform to, if any.
     pub fn member(&self, name: &str) -> Option<Place> {
-        self.members.iter().find(|(n, _)| *n == name).map(|(_, p)| *p).or(self.undeclared)
+        let places = self.places.get_or_init(|| self.members.iter().copied().collect());
+        places.get(name).copied().or(self.undeclared)
     }
 
     /// Whether `value` is one of the constants, if the place has any.
     pub fn has(&self, value: &Value) -> bool {
-        self.values.as_ref().is_none_or(|values| values.iter().any(|v| v.same(value)))
+        let Some(values) = &self.values else { return true };
+        self.constants.get_or_init(|| values.iter().copied().collect()).contains(value)
     }
 
     /// How much there is to look at.
@@ -147,6 +157,8 @@ pub(crate) struct Schemas<'a> {
     rules: Vec<Option<Rc<Rule<'a>>>>,
     by_address: HashMap<(bool, *const Value), Place>,
     without: HashMap<&'a str, Place>,
+    /// Bytes of pointers written.
+    spelled: usize,
     /// Questions asked of [`Schemas::conforms`].
     asked: usize,
     pub ignored: Vec<Ignored>,
@@ -154,6 +166,10 @@ pub(crate) struct Schemas<'a> {
 
 /// The most questions about constants that a schema may take.
 const MAX_ASKED: usize = 1_000_000;
+/// Combinators and containers that a constant is followed through.
+const MAX_FOLLOWED: usize = 1000;
+/// The bytes of the pointers to all places. A long name is part of every pointer below it.
+const MAX_SPELLED: usize = 1 << 25;
 
 fn fail<T>(pointer: &str, reason: Reason) -> Result<T, SchemaError> {
     Err(SchemaError { pointer: pointer.to_string(), reason })
@@ -188,7 +204,8 @@ const UNSUPPORTED: [&str; 18] = [
 
 impl<'a> Schemas<'a> {
     pub fn new(root: &'a Value) -> Schemas<'a> {
-        let mut s = Schemas { root, sources: vec![], rules: vec![], by_address: HashMap::new(), without: HashMap::new(), asked: 0, ignored: vec![] };
+        let (by_address, without) = (HashMap::new(), HashMap::new());
+        let mut s = Schemas { root, sources: vec![], rules: vec![], by_address, without, spelled: 0, asked: 0, ignored: vec![] };
         s.add(Source::Schema(&FALSE_SCHEMA), String::new());
         s
     }
@@ -210,31 +227,37 @@ impl<'a> Schemas<'a> {
 
     /// The place of a schema, after its references.
     fn schema(&mut self, mut value: &'a Value, mut pointer: String) -> Result<Place, SchemaError> {
-        let mut followed = 0;
-        while let Some(to) = value.get("$ref") {
+        let mut followed = vec![];
+        let place = loop {
+            self.spell(&pointer)?;
+            if *value == FALSE_SCHEMA {
+                break NEVER;
+            }
+            match self.by_address.get(&(false, value as *const Value)) {
+                Some(&FOLLOWING) => return fail(&pointer, Reason::Circular),
+                Some(place) => break *place,
+                None => {}
+            }
+            let (Value::Object(members), Some(to)) = (value, value.get("$ref")) else {
+                let place = self.add(Source::Schema(value), pointer);
+                self.by_address.insert((false, value), place);
+                break place;
+            };
             let Value::String(to) = to else {
                 return fail(&pointer, Reason::Malformed { keyword: "$ref".into(), wants: "a string" });
             };
             // Draft 7 ignores what stands next to a reference.
-            let Value::Object(members) = value else { unreachable!("it has a member") };
             for (keyword, _) in members.iter().filter(|(k, _)| !ANNOTATIONS.contains(&k.as_str())) {
-                self.ignore(&pointer, keyword);
+                self.ignore(&pointer, keyword)?;
             }
             let Some(target) = self.resolve(to) else { return fail(&pointer, Reason::Reference(to.clone())) };
+            self.by_address.insert((false, value), FOLLOWING);
+            followed.push(value);
             (value, pointer) = (target, to.clone());
-            followed += 1;
-            if followed > 1000 {
-                return fail(&pointer, Reason::Circular);
-            }
+        };
+        for value in followed {
+            self.by_address.insert((false, value), place);
         }
-        if *value == FALSE_SCHEMA {
-            return Ok(NEVER);
-        }
-        if let Some(place) = self.by_address.get(&(false, value as *const Value)) {
-            return Ok(*place);
-        }
-        let place = self.add(Source::Schema(value), pointer);
-        self.by_address.insert((false, value), place);
         Ok(place)
     }
 
@@ -263,11 +286,18 @@ impl<'a> Schemas<'a> {
         self.add(Source::Objects, String::new())
     }
 
-    fn ignore(&mut self, pointer: &str, keyword: &str) {
-        let ignored = Ignored { pointer: pointer.into(), keyword: keyword.into() };
-        if !self.ignored.contains(&ignored) {
-            self.ignored.push(ignored);
+    fn ignore(&mut self, pointer: &str, keyword: &str) -> Result<(), SchemaError> {
+        self.spell(pointer)?;
+        self.ignored.push(Ignored { pointer: pointer.into(), keyword: keyword.into() });
+        Ok(())
+    }
+
+    fn spell(&mut self, pointer: &str) -> Result<(), SchemaError> {
+        self.spelled += pointer.len();
+        if self.spelled > MAX_SPELLED {
+            return fail(pointer, Reason::TooComplex);
         }
+        Ok(())
     }
 
     /// The schema at a JSON pointer in a URI fragment.
@@ -374,15 +404,16 @@ impl<'a> Schemas<'a> {
                 "properties" => {
                     let Value::Object(members) = value else { return Err(malformed("an object of schemas")) };
                     rule.declares = true;
-                    for (name, schema) in members {
+                    for (name, schema) in members.iter() {
                         rule.members.push((name, self.schema(schema, below(name))?));
                     }
                 }
                 "required" => {
                     let Value::Array(names) = value else { return Err(malformed("an array of names")) };
+                    let mut seen = HashSet::new();
                     for name in names {
                         let Value::String(name) = name else { return Err(malformed("an array of names")) };
-                        if !rule.required.contains(&name.as_str()) {
+                        if seen.insert(name) {
                             rule.required.push(name);
                         }
                     }
@@ -413,7 +444,7 @@ impl<'a> Schemas<'a> {
                 "$id" => {}
                 k if UNSUPPORTED.contains(&k) => return fail(pointer, Reason::Unsupported(keyword.clone())),
                 k if ANNOTATIONS.contains(&k) => {}
-                _ => self.ignore(pointer, keyword),
+                _ => self.ignore(pointer, keyword)?,
             }
         }
         // `additionalItems` speaks of the items after an array of schemas, and of none without one.
@@ -424,7 +455,7 @@ impl<'a> Schemas<'a> {
         };
         if let Some(constant) = constant {
             rule.values = Some(match rule.values.take() {
-                Some(values) => values.into_iter().filter(|v| v.same(constant)).collect(),
+                Some(values) => values.into_iter().filter(|v| *v == constant).collect(),
                 None => vec![constant],
             });
         }
@@ -434,7 +465,7 @@ impl<'a> Schemas<'a> {
     /// Whether `value` conforms to a place. This decides which constants of a schema can occur; the
     /// grammar itself never looks at whole values.
     pub fn conforms(&mut self, place: Place, value: &Value, depth: usize) -> Result<bool, SchemaError> {
-        if depth > 2000 {
+        if depth > MAX_FOLLOWED {
             return fail(self.pointer(place), Reason::Circular);
         }
         self.asked += 1;
@@ -488,7 +519,7 @@ impl<'a> Schemas<'a> {
                 if !rule.required.iter().all(|name| value.get(name).is_some()) {
                     return Ok(false);
                 }
-                for (name, member) in members {
+                for (name, member) in members.iter() {
                     if let Some(place) = rule.member(name) {
                         if !self.conforms(place, member, depth + 1)? {
                             return Ok(false);

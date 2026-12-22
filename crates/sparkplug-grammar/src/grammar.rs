@@ -11,6 +11,11 @@ use crate::schema::Ignored;
 use crate::text::Strings;
 use crate::NONE;
 
+/// The words that the threads of one level may take. A container that would need more cannot
+/// begin. No schema that is meant to be used comes near: this keeps a step from taking long, and a
+/// state from growing, when a schema was made to multiply its alternatives.
+pub(crate) const MAX_LEVEL: usize = 1 << 16;
+
 /// A part of one of the lists of a grammar.
 pub(crate) type Span = (u32, u32);
 
@@ -113,6 +118,8 @@ pub struct Grammar {
     pub(crate) strings: Strings,
     /// Words of the largest set of names.
     pub(crate) name_words: usize,
+    /// No level can need more than [`MAX_LEVEL`].
+    pub(crate) roomy: bool,
     pub(crate) ignored: Vec<Ignored>,
 }
 
@@ -139,11 +146,23 @@ impl Grammar {
         &self.ignored
     }
 
-    /// Whether every state has a continuation. If not — a `oneOf` has branches that could not be
-    /// told apart while compiling — what the grammar accepts still conforms, but a text may reach
-    /// a point where nothing can follow.
+    /// Whether it is certain that every state has a continuation. If not — a `oneOf` has branches
+    /// that could not be told apart while compiling, or there are thousands of alternatives — what
+    /// the grammar accepts still conforms, but a text may reach a point where nothing can follow.
     pub fn is_free_of_dead_ends(&self) -> bool {
-        self.formulas.is_empty()
+        self.formulas.is_empty() && self.roomy
+    }
+
+    /// How many of the leaves are for arrays, and how many for objects.
+    pub(crate) fn containers(&self, leaves: Span) -> (usize, usize) {
+        let leaves = part(&self.leaves, leaves);
+        (leaves.iter().filter(|l| l.array != NONE).count(), leaves.iter().filter(|l| l.object != NONE).count())
+    }
+
+    /// The most words that the threads of a level take if they are of these leaves.
+    pub(crate) fn words(&self, leaves: Span) -> usize {
+        let (arrays, objects) = self.containers(leaves);
+        (arrays * 2).max(objects * (2 + self.name_words))
     }
 
     pub(crate) fn number_reachable(&self, leaf: &Leaf, n: &Num) -> bool {

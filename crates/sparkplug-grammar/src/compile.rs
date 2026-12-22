@@ -9,24 +9,29 @@
 //! it, and sets are nodes: the same set is the same node, which is what closes the recursion.
 use crate::decimal::{Decimal, Range};
 use crate::error::{Reason, SchemaError};
-use crate::grammar::{insert, Array, Grammar, Leaf, Node, Object, Op, Span};
+use crate::grammar::{insert, Array, Grammar, Leaf, Node, Object, Op, Span, MAX_LEVEL};
 use crate::json::Value;
 use crate::number::{finite, Digits, Interval, Point};
 use crate::options::{Escapes, GrammarOptions, MemberOrder, NumberForm, Undeclared};
 use crate::schema::{kind, Place, Rule, Schemas, ARRAY, EVERY, FALSE, KINDS, NULL, NUMBER, OBJECT, STRING, TRUE};
 use crate::text::Strings;
 use crate::NONE;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 /// Limits. Alternatives multiply, and a short schema can ask for more of them than there is
 /// memory; so the cells of a node are limited, and the work on all nodes together, which is
 /// counted in places and members looked at.
 const MAX_CELLS: usize = 5_000;
-const MAX_WORK: usize = 5_000_000;
-/// Of that, what goes into telling the branches of `oneOf`s apart, and how deep it looks.
-const MAX_COMPARING: usize = 1_000_000;
+const MAX_WORK: usize = 2_000_000;
+/// `allOf`, `anyOf` and `oneOf` inside each other, references included.
+const MAX_NESTING: usize = 200;
+/// What may go into telling the branches of `oneOf`s apart, and how deep it looks. Beyond that a
+/// `oneOf` stays undecided, which is no error.
+const MAX_COMPARING: usize = 200_000;
 const LOOK_DEPTH: usize = 6;
+/// The same for a `oneOf` of names.
+const MAX_WAYS: usize = 100_000;
 
 const LITERALS: u8 = NULL | FALSE | TRUE;
 
@@ -151,6 +156,8 @@ struct Merged<'a> {
     prefix: Vec<Vec<Place>>,
     rest: Vec<Place>,
     members: Vec<Member<'a>>,
+    /// Where each name is among the members.
+    index: HashMap<&'a str, usize>,
     /// Has `properties`; has `additionalProperties`.
     declares: bool,
     says: bool,
@@ -158,7 +165,12 @@ struct Merged<'a> {
     values: Option<Vec<&'a Value>>,
 }
 
-impl Merged<'_> {
+impl<'a> Merged<'a> {
+    /// The member of this name if it is required.
+    fn required(&self, name: &str) -> Option<&Member<'a>> {
+        self.index.get(name).map(|i| &self.members[*i]).filter(|m| m.required)
+    }
+
     /// Whether every value of one `kind` that these assertions allow is known to follow `rule`.
     fn implies(&self, rule: &Rule, kind: u8) -> bool {
         let inside = |(least, most): (u32, u32), of: (u32, u32)| of.0 <= least && most <= of.1;
@@ -166,10 +178,7 @@ impl Merged<'_> {
             NUMBER => (self.integer || !rule.integer) && rule.range.contains_all(&self.range),
             STRING => inside(self.length, rule.length),
             ARRAY => inside(self.items, rule.items) && (rule.prefix.is_empty() && rule.rest.is_none() || self.items.1 == 0),
-            OBJECT => {
-                let required = |name: &&str| self.members.iter().any(|m| m.required && m.name == *name);
-                rule.members.is_empty() && rule.undeclared.is_none() && rule.required.iter().all(required)
-            }
+            OBJECT => rule.members.is_empty() && rule.undeclared.is_none() && rule.required.iter().all(|name| self.required(name).is_some()),
             _ => true,
         };
         follows && rule.kinds & kind != 0 && rule.values.is_none()
@@ -192,7 +201,7 @@ struct LeafDraft<'a> {
     hopeless: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ArrayDraft {
     least: u32,
     most: u32,
@@ -200,7 +209,7 @@ struct ArrayDraft {
     rest: u32,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct ObjectDraft<'a> {
     names: Vec<(&'a str, u32, bool)>,
     extra: u32,
@@ -262,7 +271,11 @@ pub(crate) fn compile(schema: &str, options: &GrammarOptions, objects_only: bool
     if heights[root as usize] == NONE {
         return Err(SchemaError { pointer: "#".into(), reason: Reason::Unsatisfiable });
     }
-    Ok(build(drafts, &heights, root, options, std::mem::take(&mut c.schemas.ignored)))
+    let grammar = build(drafts, &heights, root, options, std::mem::take(&mut c.schemas.ignored));
+    match grammar.nodes.iter().position(|node| grammar.words(node.leaves) > MAX_LEVEL) {
+        Some(node) => c.too_complex(&c.sets[node].0),
+        None => Ok(grammar),
+    }
 }
 
 fn union(a: &[Place], b: &[Place]) -> Vec<Place> {
@@ -309,6 +322,9 @@ impl<'a> Compiler<'a> {
         if within.contains(&place) {
             return Err(SchemaError { pointer: self.schemas.pointer(place).into(), reason: Reason::Circular });
         }
+        if within.len() == MAX_NESTING {
+            return self.too_complex(&[place]);
+        }
         within.push(place);
         let rule = self.schemas.rule(place)?;
         let mut tree = Tree::Cell(Cell { parts: vec![place], kinds: rule.kinds, hopeless: false });
@@ -354,17 +370,20 @@ impl<'a> Compiler<'a> {
             return Ok(None);
         }
         let mut alternatives = vec![];
+        let mut size = 0;
         for (i, rule) in rules.iter().enumerate() {
+            let has: HashSet<&str> = rule.required.iter().copied().collect();
             // Ways to lack something of every other branch.
             let mut ways: Vec<Vec<Place>> = vec![vec![places[i]]];
             for (_, other) in rules.iter().enumerate().filter(|(j, _)| *j != i) {
-                let lacking: Vec<Place> = other.required.iter().filter(|n| !rule.required.contains(n)).map(|n| self.schemas.without(n)).collect();
+                size += other.required.len() + ways.iter().map(Vec::len).sum::<usize>();
+                if ways.len() > 64 || size > MAX_WAYS {
+                    return Ok(None);
+                }
+                let lacking: Vec<Place> = other.required.iter().filter(|n| !has.contains(**n)).map(|n| self.schemas.without(n)).collect();
                 ways = ways.iter().flat_map(|w| lacking.iter().map(|l| union(w, &[*l]))).collect();
                 ways.sort_unstable();
                 ways.dedup();
-                if ways.len() > 64 {
-                    return Ok(None);
-                }
             }
             alternatives.extend(ways.into_iter().map(|parts| Tree::Cell(Cell { parts, kinds: OBJECT, hopeless: false })));
         }
@@ -414,6 +433,7 @@ impl<'a> Compiler<'a> {
             prefix: vec![],
             rest: rules.iter().filter_map(|r| r.rest).collect(),
             members: vec![],
+            index: HashMap::new(),
             declares: rules.iter().any(|r| r.declares),
             says: rules.iter().any(|r| r.undeclared.is_some()),
             extra: rules.iter().filter_map(|r| r.undeclared).collect(),
@@ -429,12 +449,25 @@ impl<'a> Compiler<'a> {
         }
         let prefix = rules.iter().map(|r| r.prefix.len()).max().unwrap_or(0).min(m.items.1 as usize);
         m.prefix = (0..prefix).map(|i| rules.iter().filter_map(|r| r.item(i)).collect()).collect();
-        let mut index = HashMap::new();
         for name in rules.iter().flat_map(|r| r.members.iter().map(|(n, _)| *n)).chain(rules.iter().flat_map(|r| r.required.iter().copied())) {
-            index.entry(name).or_insert_with(|| {
-                let places = rules.iter().filter_map(|r| r.member(name)).collect();
-                m.members.push(Member { name, places, required: rules.iter().any(|r| r.required.contains(&name)) });
+            m.index.entry(name).or_insert_with(|| {
+                m.members.push(Member { name, places: vec![], required: false });
+                m.members.len() - 1
             });
+        }
+        for rule in &rules {
+            let mut declared = vec![false; m.members.len()];
+            for (name, place) in &rule.members {
+                m.members[m.index[name]].places.push(*place);
+                declared[m.index[name]] = true;
+            }
+            if let Some(place) = rule.undeclared {
+                let others = m.members.iter_mut().zip(&declared).filter(|(_, declared)| !**declared);
+                others.for_each(|(member, _)| member.places.push(place));
+            }
+            for name in &rule.required {
+                m.members[m.index[name]].required = true;
+            }
         }
         for (kind, empty) in [(NUMBER, m.range.is_empty()), (STRING, m.length.0 > m.length.1), (ARRAY, m.items.0 > m.items.1)] {
             if empty {
@@ -470,6 +503,8 @@ impl<'a> Compiler<'a> {
             }
             Tree::Any(trees) => Ok(Tree::any(trees.iter().map(|t| self.settle(t)).collect::<Result<Vec<_>, _>>()?)),
             Tree::One(trees) => {
+                let cells = tree.all_cells();
+                self.spend(cells.len() * KINDS.len(), &cells[0].parts)?;
                 let branches = trees.iter().map(|t| self.settle(t)).collect::<Result<Vec<_>, _>>()?;
                 let branches = match Tree::one(branches) {
                     Tree::One(branches) => branches,
@@ -501,10 +536,12 @@ impl<'a> Compiler<'a> {
     fn without_hopeless(&mut self, branches: Vec<Tree>) -> Result<Tree, SchemaError> {
         let mut hopeless = vec![false; branches.len()];
         for (i, a) in branches.iter().enumerate() {
-            for (j, b) in branches.iter().enumerate() {
-                if i != j && !hopeless[i] && !b.has_one() {
-                    hopeless[i] = self.within(a, b)?;
+            for (_, b) in branches.iter().enumerate().filter(|(j, _)| *j != i) {
+                self.comparing += 1;
+                if hopeless[i] || self.comparing > MAX_COMPARING {
+                    break;
                 }
+                hopeless[i] = !b.has_one() && self.within(a, b)?;
             }
         }
         if !hopeless.contains(&false) {
@@ -530,6 +567,7 @@ impl<'a> Compiler<'a> {
 
     fn cell_within(&mut self, x: &Cell, y: &Cell) -> Result<bool, SchemaError> {
         let m = self.merge(&x.parts)?;
+        self.comparing += y.parts.len() * (1 + m.values.as_ref().map_or(0, Vec::len));
         for part in y.parts.iter().filter(|p| !x.parts.contains(p)) {
             let rule = self.schemas.rule(*part)?;
             if let Some(values) = &m.values {
@@ -547,19 +585,62 @@ impl<'a> Compiler<'a> {
 
     /// Whether it is certain that no value conforms to two of the branches.
     fn exclusive(&mut self, branches: &[Tree]) -> Result<bool, SchemaError> {
-        for (i, a) in branches.iter().enumerate() {
-            for b in &branches[..i] {
-                for x in a.all_cells() {
-                    for y in b.all_cells() {
-                        self.comparing += x.parts.len() + y.parts.len();
-                        if x.kinds & y.kinds != 0 && self.possible(&union(&x.parts, &y.parts), x.kinds & y.kinds, 0)? {
-                            return Ok(false);
-                        }
+        let cells: Vec<Vec<&Cell>> = branches.iter().map(Tree::all_cells).collect();
+        if self.tagged(&cells)? {
+            return Ok(true);
+        }
+        for (i, a) in cells.iter().enumerate() {
+            for x in a {
+                for y in cells[..i].iter().flatten() {
+                    self.comparing += x.parts.len() + y.parts.len();
+                    let kinds = x.kinds & y.kinds;
+                    if self.comparing > MAX_COMPARING || kinds != 0 && self.possible(&union(&x.parts, &y.parts), kinds, 0)? {
+                        return Ok(false);
                     }
                 }
             }
         }
         Ok(true)
+    }
+
+    /// Whether a member tells the branches apart: each of them requires it and allows other
+    /// constants for it than the rest. Looking at two branches at a time finds that too, but not
+    /// when there are a thousand.
+    fn tagged(&mut self, branches: &[Vec<&Cell>]) -> Result<bool, SchemaError> {
+        let Some(first) = branches.iter().flatten().next() else { return Ok(true) };
+        let first = self.merge(&first.parts)?;
+        for member in first.members.iter().filter(|m| m.required) {
+            if self.tells_apart(member.name, branches)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn tells_apart(&mut self, name: &str, branches: &[Vec<&Cell>]) -> Result<bool, SchemaError> {
+        let mut taken: HashMap<&'a Value, usize> = HashMap::new();
+        for (i, cell) in branches.iter().enumerate().flat_map(|(i, cells)| cells.iter().map(move |c| (i, *c))) {
+            let before = self.work;
+            let m = self.merge(&cell.parts)?;
+            let Some(member) = m.required(name).filter(|_| cell.kinds == OBJECT) else { return Ok(false) };
+            let Some(constants) = self.constants(&member.places)? else { return Ok(false) };
+            self.comparing += self.work - before + constants.len() + 1;
+            if self.comparing > MAX_COMPARING || constants.into_iter().any(|c| *taken.entry(c).or_insert(i) != i) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The constants that a value which conforms to all of the places may be, if they are given.
+    fn constants(&mut self, set: &[Place]) -> Result<Option<Vec<&'a Value>>, SchemaError> {
+        let tree = self.tree(set)?;
+        let mut constants = vec![];
+        for cell in tree.all_cells() {
+            let Some(values) = &self.merge(&cell.parts)?.values else { return Ok(None) };
+            constants.extend(values);
+        }
+        Ok(Some(constants))
     }
 
     /// False if it is certain that no value of these kinds conforms to all parts.
@@ -647,10 +728,10 @@ impl<'a> Compiler<'a> {
     fn leaves(&mut self, cells: &[Cell], exact: bool) -> Result<Vec<LeafDraft<'a>>, SchemaError> {
         let mut scalars = LeafDraft { exact, hopeless: cells.iter().any(|c| c.hopeless), ..LeafDraft::default() };
         let mut leaves: Vec<LeafDraft<'a>> = vec![];
-        let add = |leaves: &mut Vec<_>, array, object| {
-            let leaf = LeafDraft { array, object, exact, ..LeafDraft::default() };
-            if !leaves.contains(&leaf) {
-                leaves.push(leaf);
+        let (mut containers, mut intervals) = (HashSet::new(), HashSet::new());
+        let mut add = |leaves: &mut Vec<_>, array: Option<ArrayDraft>, object: Option<ObjectDraft<'a>>| {
+            if cells.len() == 1 || containers.insert((array.clone(), object.clone())) {
+                leaves.push(LeafDraft { array, object, exact, ..LeafDraft::default() });
             }
         };
         for cell in cells {
@@ -676,7 +757,7 @@ impl<'a> Compiler<'a> {
                 continue;
             }
             scalars.literals |= cell.kinds & LITERALS;
-            if cell.kinds & NUMBER != 0 && !scalars.intervals.contains(&(m.range.clone(), m.integer)) {
+            if cell.kinds & NUMBER != 0 && intervals.insert((m.range.clone(), m.integer)) {
                 scalars.intervals.push((m.range.clone(), m.integer));
             }
             if cell.kinds & STRING != 0 {
@@ -797,6 +878,7 @@ fn build(drafts: Vec<Draft>, heights: &[u32], root: u32, options: &GrammarOption
         arrays: vec![],
         objects: vec![],
         name_words: 0,
+        roomy: true,
         ignored,
         strings: Strings::new(&texts),
         digits,
@@ -847,6 +929,10 @@ fn build(drafts: Vec<Draft>, heights: &[u32], root: u32, options: &GrammarOption
         object.open.resize(g.name_words, 0);
         object.required.resize(g.name_words, 0);
     }
+    // Where no node has two leaves of a kind a level has one thread. Otherwise it may have any of
+    // the leaves, as far as is known here.
+    let one_each = |node: &Node| matches!(g.containers(node.leaves), (0 | 1, 0 | 1));
+    g.roomy = g.nodes.iter().all(one_each) || g.words((0, g.leaves.len() as u32)) <= MAX_LEVEL;
     g
 }
 

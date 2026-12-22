@@ -9,7 +9,7 @@
 //! The levels live in a heap that is only appended to. A level that changes is written anew, so a
 //! cursor and the length of the heap are the whole state: copying the cursor saves it, and
 //! truncating the heap brings it back.
-use crate::grammar::{has, part, Array, Grammar, Leaf, Object};
+use crate::grammar::{has, part, Array, Grammar, Leaf, Object, MAX_LEVEL};
 use crate::number::Num;
 use crate::options::Whitespace;
 use crate::schema::{FALSE, NULL, TRUE};
@@ -131,6 +131,20 @@ impl Level {
     fn threads(self) -> impl Iterator<Item = usize> {
         (0..self.threads).map(move |i| self.thread(i))
     }
+
+    /// The thread of a leaf of the container. The threads are in the order of their leaves.
+    fn thread_of(&self, heap: &[u32], leaf: u32) -> Option<usize> {
+        let (mut from, mut to) = (0, self.threads);
+        while from < to {
+            let middle = (from + to) / 2;
+            if heap[self.thread(middle)] < leaf {
+                from = middle + 1;
+            } else {
+                to = middle;
+            }
+        }
+        (from < self.threads).then(|| self.thread(from)).filter(|t| heap[*t] == leaf)
+    }
 }
 
 fn mix(hash: u64, char: u32) -> u64 {
@@ -159,7 +173,7 @@ impl Grammar {
             },
             At::InNumber(n) => {
                 if n.step(b, &self.digits) {
-                    return n.is_free() || self.any_leaf(heap, c.level, |leaf| !leaf.hopeless && self.number_reachable(leaf, n));
+                    return n.is_free() || self.expected(heap, c.level).any(|leaf| !leaf.hopeless && self.number_reachable(leaf, n));
                 }
                 // The byte is not of the number, so the number has ended.
                 self.end_number(heap, c) && self.structure(heap, c, b)
@@ -269,25 +283,20 @@ impl Grammar {
         &heap[t + 2..t + 2 + self.name_words]
     }
 
-    /// Visits the leaves that the value now being written may be.
-    fn each_leaf(&self, heap: &[u32], level: u32, visit: impl FnMut(&Leaf)) {
-        let nodes = self.level(heap, level).threads().map(|t| heap[t + 1]).filter(|node| *node != NONE);
-        nodes.flat_map(|node| part(&self.leaves, self.nodes[node as usize].leaves)).for_each(visit);
-    }
-
-    /// Whether `test` holds for a leaf that the value now being written may be.
-    fn any_leaf(&self, heap: &[u32], level: u32, test: impl Fn(&Leaf) -> bool) -> bool {
-        self.level(heap, level).threads().any(|t| {
-            let node = heap[t + 1];
-            node != NONE && part(&self.leaves, self.nodes[node as usize].leaves).iter().any(&test)
-        })
+    /// The leaves that the value now being written may be. Threads that expect the same often
+    /// follow each other, and then its leaves come once.
+    fn expected<'h>(&'h self, heap: &'h [u32], level: u32) -> impl Iterator<Item = &'h Leaf> {
+        let mut last = NONE;
+        let nodes = self.level(heap, level).threads().map(|t| heap[t + 1]);
+        let nodes = nodes.filter(move |node| *node != NONE && std::mem::replace(&mut last, *node) != *node);
+        nodes.flat_map(|node| part(&self.leaves, self.nodes[node as usize].leaves))
     }
 
     fn begin_value(&self, heap: &mut Vec<u32>, c: &mut Cursor, b: u8) -> bool {
         match b {
             b'"' => {
                 let (mut room, mut constants, mut hopeful) = (0, false, false);
-                self.each_leaf(heap, c.level, |leaf| {
+                self.expected(heap, c.level).for_each(|leaf| {
                     let has_constants = leaf.constants.0 < leaf.constants.1;
                     constants |= has_constants;
                     if !leaf.hopeless {
@@ -305,7 +314,7 @@ impl Grammar {
                 let Some(mut n) = Num::first(b, &self.digits) else { return false };
                 n.set_free(|negative| {
                     let mut free = 0;
-                    self.each_leaf(heap, c.level, |leaf| {
+                    self.expected(heap, c.level).for_each(|leaf| {
                         if !leaf.hopeless {
                             free |= part(&self.intervals, leaf.intervals).iter().fold(0, |free, i| free | i.free(negative, leaf.plain));
                         }
@@ -313,12 +322,12 @@ impl Grammar {
                     free
                 });
                 c.at = At::InNumber(n);
-                self.any_leaf(heap, c.level, |leaf| !leaf.hopeless && self.number_reachable(leaf, &n))
+                self.expected(heap, c.level).any(|leaf| !leaf.hopeless && self.number_reachable(leaf, &n))
             }
             _ => {
                 let Some(word) = WORDS.iter().position(|(text, _)| text[0] == b) else { return false };
                 c.at = At::InWord { word: word as u8, read: 1 };
-                self.any_leaf(heap, c.level, |leaf| leaf.literals & WORDS[word].1 != 0)
+                self.expected(heap, c.level).any(|leaf| leaf.literals & WORDS[word].1 != 0)
             }
         }
     }
@@ -336,7 +345,7 @@ impl Grammar {
                 !(object.needed && text.odd) && self.strings.reachable(text.node, &text.chars, object.needed, open)
             });
         }
-        self.any_leaf(heap, c.level, |leaf| {
+        self.expected(heap, c.level).any(|leaf| {
             let constant = |lo, hi| self.constant_within(leaf, lo, hi);
             !leaf.hopeless && !(leaf.needed && text.odd) && self.strings.reachable(text.node, &text.chars, leaf.needed, constant)
         })
@@ -365,8 +374,13 @@ impl Grammar {
             kept = self.passes(heap[level.thread(0) + 1], |leaf| leaf_passes(heap, leaf)) as usize;
         } else {
             heap.extend_from_within(level.at..level.at + HEADER);
+            let mut last = (NONE, false);
             for t in level.threads() {
-                if self.passes(heap[t + 1], |leaf| leaf_passes(heap, leaf)) {
+                let node = heap[t + 1];
+                if node != last.0 {
+                    last = (node, self.passes(node, |leaf| leaf_passes(heap, leaf)));
+                }
+                if last.1 {
                     heap.extend_from_within(t..t + level.stride);
                     kept += 1;
                 }
@@ -385,13 +399,19 @@ impl Grammar {
     fn open_container(&self, heap: &mut Vec<u32>, c: &mut Cursor, kind: u32) -> bool {
         let level = self.level(heap, c.level);
         let left = self.left(c);
+        // What the threads expect, in order and each once: two that expect the same share what
+        // becomes of it. The leaves of nodes in order are in order.
+        let nodes = heap.len();
+        for t in level.threads() {
+            heap.push(heap[t + 1]);
+        }
+        heap[nodes..].sort_unstable();
         let at = heap.len();
         heap.extend([c.level, kind, 0, if kind == OBJECT { NONE } else { 0 }]);
         let mut threads = 0;
-        for t in level.threads() {
-            let node = heap[t + 1];
-            // Two threads that expect the same share what becomes of it.
-            if node == NONE || level.threads().take_while(|u| *u < t).any(|u| heap[u + 1] == node) {
+        for i in nodes..at {
+            let node = heap[i];
+            if node == NONE || i > nodes && heap[i - 1] == node {
                 continue;
             }
             let (from, to) = self.nodes[node as usize].leaves;
@@ -411,6 +431,9 @@ impl Grammar {
                         threads += 1;
                     }
                 }
+            }
+            if heap.len() - at > MAX_LEVEL + HEADER {
+                return false;
             }
         }
         heap[at + 2] = threads;
@@ -490,7 +513,7 @@ impl Grammar {
         };
         c.level = inner.around;
         c.depth -= 1;
-        self.finish(heap, c, |heap, leaf| inner.threads().any(|t| heap[t] == leaf && complete(heap, t)))
+        self.finish(heap, c, |heap, leaf| inner.thread_of(heap, leaf).is_some_and(|t| complete(heap, t)))
     }
 
     /// The quote after a name. Every thread takes it as the name it declares or as one it does not,
@@ -575,7 +598,7 @@ impl Grammar {
         if let At::InName(_) = c.at {
             return;
         }
-        self.each_leaf(heap, c.level, |leaf| {
+        self.expected(heap, c.level).for_each(|leaf| {
             let mut passing = 0u64;
             for (least, most) in part(&self.lengths, leaf.lengths) {
                 let (from, to) = (least.saturating_sub(text.count), most.checked_sub(text.count).map(|n| n.min(63)));
@@ -603,7 +626,7 @@ impl Grammar {
                     && visit(b'\\')
                     && self.strings.first_bytes(text.node).all(|b| {
                         // The others are only written with an escape.
-                        let new = b != last && b > b' ' - 1 && b != b'"' && b != b'\\';
+                        let new = b != last && b >= b' ' && b != b'"' && b != b'\\';
                         last = b;
                         !new || visit(b)
                     })

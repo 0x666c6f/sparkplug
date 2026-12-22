@@ -1,21 +1,74 @@
 //! The reader of schemas. `serde_json` would do but for two things a grammar needs and it drops:
 //! the order of an object's members and the exact digits of a number.
 use crate::decimal::Decimal;
+use std::collections::btree_map::{BTreeMap, Entry};
 use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::ops::Deref;
 
 /// The nesting a schema may have: what the server allows in a request.
 const MAX_DEPTH: usize = 256;
 
-/// A JSON value with its members in the order of the text.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A JSON value. Two are equal as JSON Schema has it: numbers by what they are worth, objects
+/// whatever the order of their members.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Value {
     Null,
     Bool(bool),
     Number(Decimal),
     String(String),
     Array(Vec<Value>),
-    /// Names are unique: of two members with one name the last counts, in the place of the first.
-    Object(Vec<(String, Value)>),
+    Object(Members),
+}
+
+/// The members of an object, each name once, in the order of the text.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Members {
+    list: Vec<(String, Value)>,
+    /// Where each name is in the list.
+    at: BTreeMap<String, u32>,
+}
+
+impl Members {
+    /// Of two members with one name the last counts, in the place of the first.
+    fn insert(&mut self, name: String, value: Value) {
+        match self.at.entry(name) {
+            Entry::Occupied(at) => self.list[*at.get() as usize].1 = value,
+            Entry::Vacant(at) => {
+                self.list.push((at.key().clone(), value));
+                at.insert(self.list.len() as u32 - 1);
+            }
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Value> {
+        self.at.get(name).map(|at| &self.list[*at as usize].1)
+    }
+}
+
+impl Deref for Members {
+    type Target = [(String, Value)];
+
+    fn deref(&self) -> &[(String, Value)] {
+        &self.list
+    }
+}
+
+impl PartialEq for Members {
+    fn eq(&self, other: &Members) -> bool {
+        self.len() == other.len() && self.iter().all(|(name, value)| other.get(name) == Some(value))
+    }
+}
+
+impl Eq for Members {}
+
+impl Hash for Members {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.len().hash(state);
+        for (name, at) in &self.at {
+            (name, &self.list[*at as usize].1).hash(state);
+        }
+    }
 }
 
 /// Where a text stops being JSON.
@@ -47,17 +100,8 @@ impl Value {
 
     pub fn get(&self, name: &str) -> Option<&Value> {
         match self {
-            Value::Object(members) => members.iter().find(|(n, _)| n == name).map(|(_, v)| v),
+            Value::Object(members) => members.get(name),
             _ => None,
-        }
-    }
-
-    /// Equality as JSON Schema has it: numbers by value, objects whatever the order of members.
-    pub fn same(&self, other: &Value) -> bool {
-        match (self, other) {
-            (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.same(y)),
-            (Value::Object(a), Value::Object(b)) => a.len() == b.len() && a.iter().all(|(n, x)| other.get(n).is_some_and(|y| x.same(y))),
-            _ => self == other,
         }
     }
 }
@@ -131,7 +175,7 @@ impl Reader<'_> {
     fn object(&mut self, depth: usize) -> Result<Value, JsonError> {
         self.at += 1;
         self.space();
-        let mut members: Vec<(String, Value)> = vec![];
+        let mut members = Members::default();
         if self.take(b'}') {
             return Ok(Value::Object(members));
         }
@@ -146,10 +190,7 @@ impl Reader<'_> {
                 return Err(self.error("no colon after a name"));
             }
             let value = self.value(depth + 1)?;
-            match members.iter_mut().find(|(n, _)| *n == name) {
-                Some(member) => member.1 = value,
-                None => members.push((name, value)),
-            }
+            members.insert(name, value);
             self.space();
             if self.take(b'}') {
                 return Ok(Value::Object(members));
@@ -256,6 +297,7 @@ impl Reader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 
     #[test]
     fn members_keep_the_order_of_the_text() {
@@ -313,7 +355,12 @@ mod tests {
 
     #[test]
     fn equal_values_are_the_same_whatever_their_text() {
-        let same = |a: &str, b: &str| Value::parse(a).unwrap().same(&Value::parse(b).unwrap());
+        let hash = |v: &Value| BuildHasherDefault::<DefaultHasher>::default().hash_one(v);
+        let same = |a: &str, b: &str| {
+            let (a, b) = (Value::parse(a).unwrap(), Value::parse(b).unwrap());
+            assert_eq!(a == b, hash(&a) == hash(&b));
+            a == b
+        };
         assert!(same(r#"{"a":1,"b":[1.0,"x"]}"#, r#"{"b":[1e0,"\u0078"],"a":1.00}"#));
         assert!(!same(r#"{"a":1}"#, r#"{"a":1,"b":2}"#) && !same("[1,2]", "[2,1]") && !same("1", "\"1\"") && !same("0", "false") && !same("[]", "{}"));
     }

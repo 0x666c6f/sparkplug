@@ -160,7 +160,7 @@ impl fmt::Display for Decimal {
 }
 
 /// One end of a range of numbers.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Bound {
     pub at: Decimal,
     /// The end itself belongs to the range.
@@ -168,7 +168,7 @@ pub(crate) struct Bound {
 }
 
 /// The numbers between two ends; a missing end is an infinity.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Hash)]
 pub(crate) struct Range {
     pub lo: Option<Bound>,
     pub hi: Option<Bound>,

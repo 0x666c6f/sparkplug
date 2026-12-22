@@ -27,7 +27,7 @@ pub enum Reason {
     Circular,
     /// No JSON value conforms, or none within the allowed nesting.
     Unsatisfiable,
-    /// The alternatives multiply beyond the limits of the compiler.
+    /// The alternatives multiply, or nest, beyond the limits of the compiler.
     TooComplex,
 }
 
@@ -40,7 +40,7 @@ impl fmt::Display for SchemaError {
             Reason::Reference(to) => write!(f, "`$ref` to {to:?} is not a place in this schema")?,
             Reason::Circular => write!(f, "the schema refers to itself for the same value")?,
             Reason::Unsatisfiable => write!(f, "no JSON value conforms to the schema")?,
-            Reason::TooComplex => write!(f, "the schema has too many alternatives")?,
+            Reason::TooComplex => write!(f, "the schema is too complex: too many alternatives, or too deep")?,
         }
         write!(f, " (at {})", self.pointer)
     }
