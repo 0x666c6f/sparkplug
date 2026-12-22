@@ -155,7 +155,7 @@ fn an_artifact_that_differs_from_its_own_parameters_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let good = Unsealed::read(&build(dir.path(), RecipeId::W25_INT4_MXFP8)).unwrap();
     type Edit = fn(&mut Unsealed);
-    let cases: [(&str, Edit); 14] = [
+    let cases: [(&str, Edit); 15] = [
         ("blk.0.mlp.w1: name is \"blk.0.mlp.w7\", not \"blk.0.mlp.w1\"", |u| u.tensor("blk.0.mlp.w1").name = "blk.0.mlp.w7".into()),
         // A format of a later version in a role this one requires (§3.1).
         ("mtp.moe.experts: format is 22, not 19", |u| u.tensor("mtp.moe.experts").format = 22),
@@ -164,6 +164,7 @@ fn an_artifact_that_differs_from_its_own_parameters_is_refused() {
         ("final.norm: stride is 2, not 134", |u| u.tensor("final.norm").stride_bytes = 2),
         ("blk.0.mlp.w1: sub-offsets is [0, 512, 512, 0], not [0, 512, 576, 0]", |u| u.tensor("blk.0.mlp.w1").sub_offsets[2] = 512),
         ("head.q2.codes: group is 32, not 64", |u| u.tensor("head.q2.codes").group = 32),
+        ("final.norm: tile height is 16, not 0", |u| u.tensor("final.norm").tile_rows = 16),
         ("mtp.moe.experts: aux is 1, not 0", |u| u.tensor("mtp.moe.experts").aux = 1),
         ("blk.1.moe.experts: section (kind, index) is (20, 0), not (20, 1)", |u| {
             u.sections.iter_mut().find(|s| s.kind() == Some(SectionKind::Experts)).unwrap().index = 0;

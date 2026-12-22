@@ -809,7 +809,8 @@ changes in this section:
    `W25Q2`, `MXFP4`, `RAW_*`; `|ŵ − w| ≤ scale/2` for unclipped `INT4G32_T16` groups).
 6. **Publish.** `rename` to the final name, then `fsync` the directory. Steps 3–5 work on
    `<output>.tmp.<pid>`, so an artifact that `--force` replaces is untouched until the new one has
-   verified, and a conversion that fails deletes its temporary file. Only a killed one leaves it behind.
+   verified (with `--no-verify` it is not replaced at all), and a conversion that fails deletes its
+   temporary file. Only a killed one leaves it behind.
 
 The converter needs **no GPU**. It is the first deliverable (M0) precisely because it can be built and
 verified while the GPU of Spark A is in use.

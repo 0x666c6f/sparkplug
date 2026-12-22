@@ -237,7 +237,7 @@ name beside `OUT.splug` and renamed once it has verified: a conversion that fail
 | `--threads N` | all cores | worker pool size |
 | `--dry-run` | off | print the layout plan and byte budget; write nothing |
 | `--reproducible` | off | deterministic `uuid` and zero timestamp |
-| `--no-verify` | off | skip the verification pass: the output gets its name unverified |
+| `--no-verify` | off | skip the verification pass: the output gets its name unverified. Replaces nothing, also with `--force` |
 | `--no-q2-screen` | off | omit the Q2 screen (the engine then always uses the full head) |
 | `--force` | off | replace an existing output, once the new one has verified |
 | `--verify FILE.splug` | | verify an existing artifact (all checksums, padding, tokenizer table, sampled dequantisation where sources are given); exit 0 or 8 |

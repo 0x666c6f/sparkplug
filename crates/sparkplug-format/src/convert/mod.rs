@@ -15,7 +15,7 @@ use sparkplug_core::{ArchId, RecipeId};
 pub use inventory::{Dims, Planned, SecKey, Src};
 pub use plan::Plan;
 pub use verify::{verify, VerifyReport, VerifySources};
-pub use write::{convert, stage, ConvertReport};
+pub use write::{convert, finish, stage, ConvertReport};
 
 use crate::formats::raw::check_shortlist;
 use crate::formats::w25::{W25Expect, W25File};

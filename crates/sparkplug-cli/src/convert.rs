@@ -1,7 +1,7 @@
 //! `sparkplug convert` (API_AND_CLI.md §5, WEIGHT_FORMAT.md §8).
 use sparkplug_core::ids::RecipeId;
 use sparkplug_format::convert::inspect::{inspect_json, inspect_text};
-use sparkplug_format::convert::{stage, staged::Staged};
+use sparkplug_format::convert::{finish, stage, staged::Staged};
 use sparkplug_format::{dry_run, verify, ConvertOptions, FormatError, VerifyReport, VerifySources};
 
 use crate::cli::ConvertArgs;
@@ -50,7 +50,7 @@ pub fn run(a: ConvertArgs) -> Result<u8> {
     o.threads = a.threads;
     o.reproducible = a.reproducible;
     o.q2_screen = !a.no_q2_screen;
-    o.force = a.force;
+    (o.force, o.verify) = (a.force, !a.no_verify);
     if a.dry_run {
         let plan = dry_run(&o)?;
         if a.json {
@@ -61,7 +61,7 @@ pub fn run(a: ConvertArgs) -> Result<u8> {
         return Ok(OK);
     }
     let (staged, r) = stage(&o)?;
-    let verified = finish(staged, (!a.no_verify).then_some(&sources))?;
+    let verified = publish(staged, o.verify.then_some(&sources))?;
     println!("wrote {} ({} bytes, {} tensors, {} lossless)", r.output.display(), r.file_bytes, r.tensors, r.lossless_tensors);
     println!("payload_blake3 {}", sparkplug_format::checksum::hex(&r.payload_blake3));
     if let Some(v) = verified {
@@ -70,15 +70,10 @@ pub fn run(a: ConvertArgs) -> Result<u8> {
     Ok(OK)
 }
 
-/// Verifies a sealed conversion against `sources` (`None`: `--no-verify`) and gives it its final
-/// name. A failure exits with 8 rather than a conversion's code, and the output is as it was.
-fn finish(staged: Staged, sources: Option<&VerifySources>) -> Result<Option<VerifyReport>> {
-    let report = match sources {
-        Some(s) => Some(verify(staged.path(), Some(s)).map_err(verification).map_err(|f| Fail::new(f.code, format!("{}; nothing was written", f.message)))?),
-        None => None,
-    };
-    staged.publish()?;
-    Ok(report)
+/// [`finish`] for the command line: a conversion that does not verify exits with 8, not with a
+/// conversion's code. `sources` is `None` with `--no-verify`.
+fn publish(staged: Staged, sources: Option<&VerifySources>) -> Result<Option<VerifyReport>> {
+    finish(staged, sources).map_err(verification).map_err(|f| Fail::new(f.code, format!("{}; nothing was written", f.message)))
 }
 
 #[cfg(test)]
@@ -108,7 +103,7 @@ mod tests {
         let (at, mut byte) = (r.file_bytes / 2, [0u8]);
         file.read_exact_at(&mut byte, at).unwrap();
         file.write_all_at(&[byte[0] ^ 1], at).unwrap();
-        let e = finish(staged, Some(&sources)).unwrap_err();
+        let e = publish(staged, Some(&sources)).unwrap_err();
         assert_eq!(e.code, GATE_FAILED, "{}", e.message);
         assert!(e.message.contains("verification failed") && e.message.contains("nothing was written"), "{}", e.message);
         assert_eq!(std::fs::read(&built.output).unwrap(), old);
@@ -116,13 +111,17 @@ mod tests {
 
         // The same conversion, undamaged.
         let (staged, _) = stage(&o).unwrap();
-        let v = finish(staged, Some(&sources)).unwrap().expect("verified");
+        let v = publish(staged, Some(&sources)).unwrap().expect("verified");
         assert!(v.sampled_tensors > 20);
         assert_ne!(std::fs::read(&built.output).unwrap(), old, "without a shortlist the artifact differs");
         assert_eq!(names(), before);
-        // `--no-verify` publishes what was sealed.
+        // `--no-verify` publishes what was sealed, under a name that is free.
         let (staged, _) = stage(&o).unwrap();
-        assert!(finish(staged, None).unwrap().is_none());
+        let e = publish(staged, None).unwrap_err();
+        assert!(e.code == IO && e.message.contains("--no-verify"), "{}: {}", e.code, e.message);
+        std::fs::remove_file(&built.output).unwrap();
+        let (staged, _) = stage(&o).unwrap();
+        assert!(publish(staged, None).unwrap().is_none());
         verify(&built.output, Some(&sources)).unwrap();
     }
 }

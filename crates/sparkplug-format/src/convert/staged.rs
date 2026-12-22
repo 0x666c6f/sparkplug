@@ -22,11 +22,11 @@ fn tmp_path(output: &Path) -> PathBuf {
 }
 
 impl Staged {
-    /// Refuses an `output` that exists, unless `force`. A conversion asks before it reads anything;
-    /// [`Staged::publish`] asks again.
-    pub fn check_free(output: &Path, force: bool) -> Result<(), FormatError> {
-        if output.exists() && !force {
-            return Err(FormatError::Io(format!("{} exists (use --force to overwrite)", output.display())));
+    /// Refuses an `output` that exists, unless it may be replaced. A conversion asks before it reads
+    /// anything; [`Staged::publish`] asks again.
+    pub fn check_free(output: &Path, replace: bool) -> Result<(), FormatError> {
+        if output.exists() && !replace {
+            return Err(FormatError::Io(format!("{} exists (--force replaces it, but not together with --no-verify)", output.display())));
         }
         Ok(())
     }
@@ -44,10 +44,11 @@ impl Staged {
         &self.tmp
     }
 
-    /// Gives the file its final name, replacing what has it, and syncs the directory.
-    pub fn publish(mut self) -> Result<(), FormatError> {
+    /// Gives the file its final name and syncs the directory. Only a file that has `verified`
+    /// replaces what has that name, and only with `force`.
+    pub fn publish(mut self, verified: bool) -> Result<(), FormatError> {
         // A conversion takes minutes: something else may have taken the name since `create`.
-        Staged::check_free(&self.output, self.force)?;
+        Staged::check_free(&self.output, self.force && verified)?;
         std::fs::rename(&self.tmp, &self.output).map_err(|e| FormatError::io(self.output.display(), e))?;
         self.published = true;
         let dir = self.output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -86,7 +87,7 @@ mod tests {
         f.write_all(b"new").unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), b"old", "the output is untouched until the file is published");
         assert_eq!(s.path().parent(), out.parent(), "a rename needs the same directory");
-        s.publish().unwrap();
+        s.publish(true).unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), b"new");
         assert_eq!(names(dir.path()), ["a.splug"]);
     }
@@ -104,13 +105,28 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_has_not_verified_replaces_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("a.splug");
+        std::fs::write(&out, b"old").unwrap();
+        let (s, _f) = Staged::create(&out, true).unwrap();
+        assert!(matches!(s.publish(false), Err(FormatError::Io(m)) if m.contains("--no-verify")));
+        assert_eq!(std::fs::read(&out).unwrap(), b"old");
+        // A name nobody has is there to be taken.
+        std::fs::remove_file(&out).unwrap();
+        let (s, _f) = Staged::create(&out, false).unwrap();
+        s.publish(false).unwrap();
+        assert_eq!(names(dir.path()), ["a.splug"]);
+    }
+
+    #[test]
     fn without_force_an_existing_output_is_kept_at_both_ends() {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("a.splug");
         let (s, _f) = Staged::create(&out, false).unwrap();
         // Another process finishes first.
         std::fs::write(&out, b"theirs").unwrap();
-        assert!(matches!(s.publish(), Err(FormatError::Io(m)) if m.contains("--force")));
+        assert!(matches!(s.publish(true), Err(FormatError::Io(m)) if m.contains("--force")));
         assert_eq!(std::fs::read(&out).unwrap(), b"theirs");
         assert_eq!(names(dir.path()), ["a.splug"], "the loser cleans up");
         assert!(matches!(Staged::create(&out, false), Err(FormatError::Io(m)) if m.contains("--force")));

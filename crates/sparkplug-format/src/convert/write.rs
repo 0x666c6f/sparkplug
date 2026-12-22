@@ -255,21 +255,28 @@ fn section_flags(key: SecKey) -> u32 {
 /// gets its final name: a conversion that fails anywhere leaves `opts.output` as it was.
 pub fn convert(opts: &ConvertOptions) -> Result<ConvertReport, FormatError> {
     let (staged, mut report) = stage(opts)?;
-    if opts.verify {
-        let src = VerifySources { checkpoint: Some(opts.checkpoint.clone()), w25: opts.w25.clone() };
-        report.verify = Some(verify(staged.path(), Some(&src))?);
-    }
-    staged.publish()?;
+    let sources = VerifySources { checkpoint: Some(opts.checkpoint.clone()), w25: opts.w25.clone() };
+    report.verify = finish(staged, opts.verify.then_some(&sources))?;
+    Ok(report)
+}
+
+/// Steps 5 and 6 of §8.2: verifies a sealed artifact against `sources` and only then gives it its
+/// final name. Without `sources` it is not verified, and replaces nothing. On any failure the output
+/// is what it was.
+pub fn finish(staged: Staged, sources: Option<&VerifySources>) -> Result<Option<VerifyReport>, FormatError> {
+    let report = sources.map(|s| verify(staged.path(), Some(s))).transpose()?;
+    staged.publish(report.is_some())?;
     Ok(report)
 }
 
 /// The conversion up to the seal (§8.2 steps 1–4): the artifact is complete at [`Staged::path`]
-/// and waits for [`Staged::publish`]. The caller verifies in between; `opts.verify` is not read.
+/// and waits for [`finish`]. An existing output is refused here, before any work, unless
+/// `opts.force` and `opts.verify` allow replacing it.
 pub fn stage(opts: &ConvertOptions) -> Result<(Staged, ConvertReport), FormatError> {
     if opts.output.extension().and_then(|e| e.to_str()) != Some("splug") {
         return Err(FormatError::Invalid(format!("output {} must end in .splug", opts.output.display())));
     }
-    Staged::check_free(&opts.output, opts.force)?;
+    Staged::check_free(&opts.output, opts.force && opts.verify)?;
     let (inp, plan) = prepare(opts, false)?;
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(opts.threads.unwrap_or(0))

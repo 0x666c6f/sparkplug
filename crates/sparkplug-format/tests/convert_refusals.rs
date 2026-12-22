@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use sparkplug_core::numerics::f32_to_bf16;
 use sparkplug_core::RecipeId;
 use sparkplug_format::convert::safetensors::Checkpoint;
+use sparkplug_format::convert::{finish, stage};
 use sparkplug_format::fixture::{self, TinyPaths};
 use sparkplug_format::formats::w25::W25File;
-use sparkplug_format::{convert, ConvertOptions, ConvertReport, FormatError};
+use sparkplug_format::{convert, Artifact, ConvertOptions, ConvertReport, FormatError, VerifySources};
 
 /// A tiny checkpoint a test may damage, and where its artifact goes.
 struct Tiny {
@@ -92,6 +93,40 @@ fn a_failed_conversion_leaves_the_output_as_it_was() {
     std::fs::remove_file(t.output()).unwrap();
     assert!(t.convert().is_err());
     assert_eq!(t.artifacts(), Vec::<String>::new());
+}
+
+/// P2-15, the last step: an artifact that was damaged on its way to the disk never has the output's name.
+#[test]
+fn an_artifact_that_does_not_verify_is_not_published() {
+    let t = Tiny::new();
+    t.convert().unwrap();
+    let old = std::fs::read(t.output()).unwrap();
+    // Without a shortlist the new artifact is another one.
+    let mut o = t.options();
+    (o.force, o.shortlist) = (true, None);
+    let sources = VerifySources { checkpoint: Some(o.checkpoint.clone()), w25: None };
+
+    let (staged, _) = stage(&o).unwrap();
+    let at = Artifact::open(staged.path()).unwrap().0.by_name("embed.tok").unwrap().offset;
+    let byte = overwrite(staged.path(), at, &[0])[0];
+    overwrite(staged.path(), at, &[byte ^ 1]);
+    assert_eq!(finish(staged, Some(&sources)).unwrap_err(), FormatError::Checksum("tensor embed.tok CRC32C".into()));
+    assert_eq!(std::fs::read(t.output()).unwrap(), old);
+    assert_eq!(t.artifacts(), ["out.splug"]);
+
+    // Nor does one that nobody verified replace an artifact, and `convert` says so before it reads anything.
+    let (staged, _) = stage(&o).unwrap();
+    assert!(matches!(finish(staged, None), Err(FormatError::Io(m)) if m.contains("--no-verify")));
+    let nowhere = ConvertOptions { verify: false, checkpoint: "/nonexistent".into(), ..o.clone() };
+    assert!(matches!(convert(&nowhere), Err(FormatError::Io(m)) if m.contains("--no-verify")));
+    assert_eq!(std::fs::read(t.output()).unwrap(), old);
+    assert_eq!(t.artifacts(), ["out.splug"]);
+
+    let (staged, _) = stage(&o).unwrap();
+    assert_eq!(std::fs::read(t.output()).unwrap(), old, "untouched until the new artifact has verified");
+    assert!(finish(staged, Some(&sources)).unwrap().is_some());
+    assert_ne!(std::fs::read(t.output()).unwrap(), old);
+    assert_eq!(t.artifacts(), ["out.splug"]);
 }
 
 /// P2-14: a NaN or an infinity in a checkpoint tensor stops the conversion and is named. One case for
