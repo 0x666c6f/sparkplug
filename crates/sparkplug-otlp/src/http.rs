@@ -3,6 +3,7 @@
 //!
 //! HTTP/1.1 with a connection per request: there is at most one a second, mostly to a collector on
 //! the same machine. Everything ends at a deadline, however slowly the other side reads or writes.
+use std::borrow::Cow;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
@@ -112,17 +113,9 @@ struct Reply {
 
 /// `None` until the head is there, and for what is not HTTP.
 fn parse(bytes: &[u8]) -> Option<Reply> {
-    let end = find(bytes, b"\r\n\r\n")?;
-    let head = String::from_utf8_lossy(&bytes[..end]);
-    let rest = &bytes[end + 4..];
-    let mut lines = head.split("\r\n");
-    let (version, status) = lines.next()?.split_once(' ')?;
-    if !version.starts_with("HTTP/1.") {
-        return None;
-    }
-    let status: u16 = status.get(..3)?.parse().ok()?;
-    if (100..200).contains(&status) {
-        return parse(rest); // interim: the answer follows
+    let (mut status, mut head, mut rest) = split_head(bytes)?;
+    while (100..200).contains(&status) {
+        (status, head, rest) = split_head(rest)?; // interim: the answer follows
     }
     let field = |name: &str| {
         let value = |l: &'_ str| l.split_once(':').filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string());
@@ -139,6 +132,18 @@ fn parse(bytes: &[u8]) -> Option<Reply> {
         }
     };
     Some(Reply { status, retry_after, body, complete })
+}
+
+/// The status of a head, its lines, and what follows it.
+fn split_head(bytes: &[u8]) -> Option<(u16, Cow<'_, str>, &[u8])> {
+    let end = find(bytes, b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&bytes[..end]);
+    let (version, status) = head.split("\r\n").next()?.split_once(' ')?;
+    if !version.starts_with("HTTP/1.") {
+        return None;
+    }
+    let status = status.get(..3)?.parse().ok()?;
+    Some((status, head, &bytes[end + 4..]))
 }
 
 /// The data of a chunked body as far as it has arrived, and whether its last chunk has.
@@ -288,6 +293,14 @@ mod tests {
         for a in ["", "\r\n\r\n", "SSH-2.0-OpenSSH_9.6\r\n\r\n", "HTTP/1.1\r\n\r\n", "HTTP/1.1 2\r\n\r\n", "HTTP/1.1 abc\r\n\r\n", "HTTP/2 200\r\n\r\n"] {
             assert_eq!(meaning(a), None, "{a:?}");
         }
+    }
+
+    /// Any number of interim answers is read in the same stack space.
+    #[test]
+    fn interim_answers_without_end_are_no_answer() {
+        let flood = "HTTP/1.1 100 X\r\n\r\n".repeat(100_000);
+        assert_eq!(meaning(&flood), None);
+        assert_eq!(meaning(&format!("{flood}HTTP/1.1 200 OK\r\n\r\n")), taken(0, ""));
     }
 
     /// Whatever a peer sends, reading it ends and does not panic.
