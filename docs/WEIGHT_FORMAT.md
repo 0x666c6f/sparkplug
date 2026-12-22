@@ -444,8 +444,7 @@ and an MoE of full-width SwiGLU experts, a residual of four streams that every s
 n-gram table before block 1 and a draft layer. [ADR-014](ADRs/ADR-014-muse-qwen4.md) §3 is the model, this section is
 what an artifact holds of it. **An engine runs an `fp8` artifact on the reference backend only**
 ([ADR-014](ADRs/ADR-014-muse-qwen4.md) §3.8; §5.2 is the kernel work owed for a device), and refuses an `int4-fp8` one.
-`sparkplug run` and `serve` refuse the architecture. The model's CPU reference, `sparkplug_models::qwen4`, runs from
-either.
+The model's CPU reference, `sparkplug_models::qwen4`, runs from either.
 
 **The source is the FP8 release** (`Qwen/Qwen4-35B-A3B-FP8`). Its experts and its n-gram table are E4M3 codes and
 go in as they are. Everything else is BF16 there, and two recipes differ in what becomes of it:

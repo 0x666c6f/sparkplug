@@ -5,7 +5,7 @@ mod common;
 use std::net::TcpListener;
 use std::path::PathBuf;
 
-use common::{bin, code, dense_fixture, fixture, run, s, stderr, stdout, three_tap_artifact};
+use common::{bin, code, dense_fixture, fixture, qwen4_fixture, run, s, stderr, stdout, three_tap_artifact};
 use serde_json::Value;
 use sparkplug_core::ids::ArchId;
 use sparkplug_format::header::FileHeader;
@@ -100,6 +100,8 @@ fn doctor_ends_with_the_exit_code_of_serve() {
         (vec![s(good), "--profile", "dense"], 2, "artifact"),
         (vec![s(good), "--residency", "hybrid"], 4, "driver"),
         (vec![s(&dense_fixture().artifact), "--backend", "cuda"], 4, "driver"),
+        (vec![s(&qwen4_fixture().artifact), "--backend", "cuda"], 4, "driver"),
+        (vec![s(&qwen4_fixture().artifact), "--router-min-k", "4"], 4, "artifact"),
         (vec![s(&junk), "--port", &port], 6, "port"),
         (vec![s(good), "--trace-out", "/no/such/folder/trace.jsonl"], 6, "trace_out"),
         (vec![s(good), "--trace-out", s(dir.path())], 6, "trace_out"),

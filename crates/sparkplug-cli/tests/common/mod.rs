@@ -11,7 +11,9 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use sparkplug_core::weights::TensorRole;
+use sparkplug_format::convert::qwen4::Form;
 use sparkplug_format::fixture::{self, TinyPaths};
+use sparkplug_format::FormatError;
 
 pub fn bin() -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_sparkplug"));
@@ -148,25 +150,39 @@ pub fn faulty_artifact(dir: &Path) -> PathBuf {
     path
 }
 
-/// The tiny dense checkpoint (consolidated layout) and the artifact the CLI converted from it
-/// with the default recipe (once per test binary).
-pub struct DenseFixture {
+/// A tiny checkpoint and the artifact the CLI converted from it with the default recipe.
+pub struct Converted {
     pub dir: tempfile::TempDir,
     pub checkpoint: PathBuf,
     pub artifact: PathBuf,
     pub convert_output: String,
 }
 
-pub fn dense_fixture() -> &'static DenseFixture {
-    static F: OnceLock<DenseFixture> = OnceLock::new();
-    F.get_or_init(|| {
-        let dir = tempfile::tempdir().unwrap();
-        let checkpoint = fixture::dense::write_checkpoint(dir.path(), 7, fixture::dense::Variant::NATIVE).unwrap();
-        let artifact = dir.path().join("tiny-dense.splug");
-        let o = run(&["convert", "--from-safetensors", s(&checkpoint), "-o", s(&artifact), "--reproducible", "--threads", "2"]);
-        assert_eq!(code(&o), 0, "{}", stderr(&o));
-        DenseFixture { convert_output: stdout(&o), dir, checkpoint, artifact }
-    })
+fn converted(write: impl FnOnce(&Path) -> Result<PathBuf, FormatError>) -> Converted {
+    let dir = tempfile::tempdir().unwrap();
+    let checkpoint = write(dir.path()).unwrap();
+    let artifact = dir.path().join("tiny.splug");
+    let o = run(&["convert", "--from-safetensors", s(&checkpoint), "-o", s(&artifact), "--reproducible", "--threads", "2"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    Converted { convert_output: stdout(&o), dir, checkpoint, artifact }
+}
+
+/// The tiny dense model, from its consolidated layout (once per test binary).
+pub fn dense_fixture() -> &'static Converted {
+    static F: OnceLock<Converted> = OnceLock::new();
+    F.get_or_init(|| converted(|dir| fixture::dense::write_checkpoint(dir, 7, fixture::dense::Variant::NATIVE)))
+}
+
+/// The tiny Muse-Glimmer (once per test binary).
+pub fn muse_fixture() -> &'static Converted {
+    static F: OnceLock<Converted> = OnceLock::new();
+    F.get_or_init(|| converted(|dir| fixture::muse::write_checkpoint(dir, 7, fixture::muse::Variant::default())))
+}
+
+/// The tiny Qwen4 MoE, from its FP8 release (once per test binary).
+pub fn qwen4_fixture() -> &'static Converted {
+    static F: OnceLock<Converted> = OnceLock::new();
+    F.get_or_init(|| converted(|dir| fixture::qwen4::write_checkpoint(dir, 7, Form::Fp8)))
 }
 
 /// One POST of a JSON body on a fresh connection: status and body.

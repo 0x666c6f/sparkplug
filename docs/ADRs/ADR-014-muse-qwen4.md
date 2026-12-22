@@ -540,8 +540,8 @@ artifact, undoes them and has the checkpoint's order back `[TEST]`.
 - **On any backend but the reference one, both models are refused**, by the names of the missing kernels.
 - **An engine runs Qwen4 from an `fp8` artifact on the reference backend** `[TEST]`. That is for fixtures and for
   comparing kernels: two blocks at the released widths take about 0.4 s a token in cargo's test profile, and 7 s in
-  its dev profile, which leaves the workspace's own crates unoptimised. `sparkplug run` and `serve` still refuse the
-  architecture, which is not on the CLI's list.
+  its dev profile, which leaves the workspace's own crates unoptimised. `sparkplug run`, `serve` and `bench` choose
+  that backend for it, and refuse a device (exit code 4) `[TEST]`.
 - The reference model runs one token at a time over weights in FP32, 144 GB of them for the released model: it is
   for fixtures, too.
 - The converter refuses a checkpoint with a tensor it does not read, for every dense model, not only for these.

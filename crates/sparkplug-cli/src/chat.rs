@@ -32,7 +32,7 @@ pub fn render(t: &dyn Tokenizer, system: Option<&str>, user: &str, reasoning_eff
                         dropped_until = None;
                     }
                 } else if *name == "<s>" {
-                    ids.push(t.special(name).unwrap_or(1));
+                    ids.push(start(t));
                 } else if let Some((_, close)) = BLOCKS.iter().find(|(open, close)| open == name && !(has(open) && has(close))) {
                     dropped_until = Some(close);
                 } else if inst || !matches!(*name, "[INST]" | "[/INST]") {
@@ -59,9 +59,14 @@ pub fn turn(t: &dyn Tokenizer, user: &str) -> Vec<TokenId> {
     ids
 }
 
-/// `--raw`: `<s>` followed by the tokenised text.
+/// The token a text starts with: `<s>`, or what Muse-Glimmer's and Qwen4's tokenizers have for it.
+fn start(t: &dyn Tokenizer) -> TokenId {
+    ["<s>", "<|begin_of_text|>", "<|endoftext|>"].iter().find_map(|name| t.special(name)).unwrap_or(1)
+}
+
+/// `--raw`: the token a text starts with, followed by the tokenised text.
 pub fn raw(t: &dyn Tokenizer, text: &str) -> Vec<TokenId> {
-    let mut ids = vec![t.special("<s>").unwrap_or(1)];
+    let mut ids = vec![start(t)];
     t.encode(text, &mut ids);
     ids
 }

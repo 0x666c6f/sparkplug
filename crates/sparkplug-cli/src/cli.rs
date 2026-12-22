@@ -146,8 +146,8 @@ pub enum PrecaptureArg {
 /// Which backend runs the kernels.
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 pub enum BackendChoice {
-    /// CUDA for NemoChonk-Nano; the reference backend for the tiny fixtures and for dense GQA
-    /// artifacts (their attention kernels, K15 and K16, are the reference backend's alone so far).
+    /// CUDA for NemoChonk-Nano; the reference backend for the tiny fixtures, for dense GQA and for
+    /// Qwen4 MoE artifacts (their kernels, K15 to K18, are the reference backend's alone so far).
     Auto,
     /// The CPU FP32 oracle (tiny fixtures only at useful speed).
     Reference,
@@ -524,8 +524,9 @@ pub struct ConvertArgs {
     /// Plan-only stand-in for --shortlist in a dry run (default 44,800 for NemoChonk-Nano).
     #[arg(long, value_name = "N", requires = "dry_run")]
     pub shortlist_rows: Option<u64>,
-    /// w25-int4-mxfp8 or mxfp4 (the hybrid), int4 (a dense GQA model); `auto` picks from the
-    /// checkpoint: int4 without routed experts, w25-int4-mxfp8 with.
+    /// w25-int4-mxfp8 or mxfp4 (the hybrid), int4 (a dense GQA model), fp8 or int4-fp8 (Qwen4 MoE);
+    /// `auto` picks from the checkpoint: int4 without routed experts, fp8 for Qwen4 MoE,
+    /// w25-int4-mxfp8 for the hybrid.
     #[arg(long, default_value = "auto")]
     pub recipe: String,
     #[arg(short, long, value_name = "FILE.splug")]

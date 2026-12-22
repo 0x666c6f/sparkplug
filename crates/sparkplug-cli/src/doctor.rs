@@ -226,7 +226,7 @@ fn driver(machine: &Machine, e: &EngineArgs, declared: Option<&Result<ArchId>>) 
     };
     let choice = model::choose_backend(e, id.unwrap_or(ArchId::NEMOCHONK_NANO));
     if let Some(why) = id.and_then(|id| model::no_kernels_for(choice, id)) {
-        return fail(why).advise("leave --backend out: `auto` runs a dense model on the reference backend");
+        return fail(why).advise("leave --backend out: `auto` runs this model on the reference backend");
     }
     if choice == BackendChoice::Reference {
         let policy = model::residency_policy(e);
@@ -236,7 +236,10 @@ fn driver(machine: &Machine, e: &EngineArgs, declared: Option<&Result<ArchId>>) 
         return match id {
             Some(id) if !id.is_test_fixture() => {
                 Check::new("driver", Status::Warn, "not used: the reference backend is a CPU oracle and takes seconds per token on this artifact").advise(
-                    if id.is_dense() { "nothing to set: dense models have no GPU kernels yet (K15, K16)" } else { "leave --backend out to run on the GPU" },
+                    match model::host_only_kernels(id) {
+                        Some(kernels) => format!("nothing to set: {kernels} have no CUDA build yet"),
+                        None => "leave --backend out to run on the GPU".into(),
+                    },
                 )
             }
             _ => Check::new("driver", Status::Skipped, "not needed: the reference backend computes on the CPU"),
@@ -774,10 +777,12 @@ mod tests {
         assert_eq!(check(&machine, &[], tiny).status, Status::Skipped);
         assert_eq!(check(&machine, &["--backend", "reference"], None).status, Status::Skipped);
         assert_eq!(check(&machine, &["--backend", "reference"], nano).status, Status::Warn, "seconds per token");
-        let dense = Some(ArchId::DENSE_GQA);
-        assert_eq!(check(&machine, &[], dense).status, Status::Warn, "auto is the reference backend");
-        let c = check(&machine, &["--backend", "cuda"], dense);
-        assert!(c.status == Status::Fail(4) && c.detail.contains("K15") && advised(&c).contains("--backend"), "{c:?}");
+        for (id, kernels) in [(ArchId::DENSE_GQA, "K15"), (ArchId::QWEN4_MOE, "K17")] {
+            let c = check(&machine, &[], Some(id));
+            assert!(c.status == Status::Warn && advised(&c).contains(kernels), "auto is the reference backend: {c:?}");
+            let c = check(&machine, &["--backend", "cuda"], Some(id));
+            assert!(c.status == Status::Fail(4) && c.detail.contains(kernels) && advised(&c).contains("--backend"), "{c:?}");
+        }
         let c = check(&machine, &["--residency", "registered"], tiny);
         assert!(c.status == Status::Fail(4) && c.detail.contains("Registered") && advised(&c).contains("--residency"), "{c:?}");
         // The files are all there. What CUDA says of them is another matter: this test has none.

@@ -108,7 +108,7 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--interleaved-prefill-rows N` | `1024` | rows of prompt read between two tokens of a stream, 1 ≤ N ≤ 8,192, `--max-prefill-rows` at most: one pass of N rows, about 0.4 s at 1,024 against 2.3 s at 8,192 `[ESTIMATE]`, or a few short prompts that take no longer together ([ARCHITECTURE.md](ARCHITECTURE.md) §7.3). Fewer rows keep the streams smoother, more read the prompts that arrive under load sooner. A request that has the engine to itself is read in full passes either way |
 | `--residency auto\|hybrid\|registered\|pageable\|pinned\|device` | `auto` | residency tier ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §7.3, §7.6); `auto` is `device` on CUDA; on the reference backend any tier but `auto` exits 4 |
 | `--profile auto\|moe\|dense` | `auto` | **runtime profile** ([ADR-011](ADRs/ADR-011-dual-runtime-profiles-moe-dense.md)): the execution path over the weights. `auto` follows the artifact's tensor table — `moe` if any block holds a router or routed experts, `dense` otherwise. `dense` on an artifact with routed experts exits 2; so does a changed router flag where the resolved profile is `dense`; `moe` on an artifact without routed experts runs with a warning (a control arm). Fixed for the life of the engine; not the kernel profiler (`--profile-kernels`) |
-| `--backend auto\|reference\|cuda\|shadow` | `auto` | `auto`: CUDA for NemoChonk-Nano, the reference backend for the tiny fixtures and for a dense GQA artifact (its attention kernels K15 and K16 have no CUDA build: `cuda` and `shadow` exit 4 on one). `shadow` runs every launch on CUDA and on the reference backend over the same memory and holds each output to its tolerance ([CUDA_KERNELS.md](CUDA_KERNELS.md) §6.1); slow, needs `--residency registered`. Also on `run` and `bench` |
+| `--backend auto\|reference\|cuda\|shadow` | `auto` | `auto`: CUDA for NemoChonk-Nano, the reference backend for the tiny fixtures, for a dense GQA artifact and for a Qwen4 MoE one (their kernels, K15 and K16, K17 and K18, have no CUDA build: `cuda` and `shadow` exit 4 on one). `shadow` runs every launch on CUDA and on the reference backend over the same memory and holds each output to its tolerance ([CUDA_KERNELS.md](CUDA_KERNELS.md) §6.1); slow, needs `--residency registered`. Also on `run` and `bench` |
 | `--mlock auto\|on\|off` | `auto` | lock artifact pages |
 | `--verify-payload` | off | verify every payload checksum at start (slow; breaks the cold-start gate by design) |
 | `--warmup` | off | run one decode step before reporting ready, so that the first request does not pay for what the device loads lazily; the systemd unit sets it |
@@ -168,7 +168,7 @@ One-shot generation in the terminal, through the same engine and the same chat t
 | `-p`, `--prompt TEXT` | stdin if absent | the user message |
 | `--prompt-file FILE` | | read the user message from a file |
 | `--system TEXT` | none | system prompt |
-| `--raw` | off | no chat template: `<s>` followed by the tokenised text |
+| `--raw` | off | no chat template: the token a text starts with (`<s>`; `<\|begin_of_text\|>` for Muse-Glimmer, `<\|endoftext\|>` for Qwen4), then the tokenised text |
 | `--max-tokens N` | `512` | |
 | `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--seed` | server defaults; seed random | sampling |
 | `--mtp-k N` | `2` | as on `serve`, 0 ≤ N ≤ 7 |
@@ -283,7 +283,7 @@ name beside `OUT.splug` and renamed once it has verified: a conversion that fail
 | `--from-safetensors DIR` | required | checkpoint directory (`params.json`, `tekken.json`, `consolidated-*.safetensors`; for a dense GQA model also Hugging Face's `config.json`, `tekken.json`, `model-*.safetensors`, [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.4; for Muse-Glimmer its `tokenizer.json` instead of a `tekken.json`, §4.5; for Qwen4 MoE the FP8 release, whose tokenizer is `tokenizer-compat/tokenizer.json`, §4.6) |
 | `--w25 FILE` | required for recipe `w25-int4-mxfp8` | CHW25V01 routed-expert file |
 | `--shortlist FILE.json` | none | draft-head shortlist; without it the artifact supports only K = 0 |
-| `--recipe auto\|w25-int4-mxfp8\|mxfp4\|int4\|int4-fp8` | `auto` | `auto`: `int4` for a checkpoint without routed experts (dense GQA), `int4-fp8` for Qwen4 MoE, `w25-int4-mxfp8` for the hybrid; a recipe of another model is refused |
+| `--recipe auto\|w25-int4-mxfp8\|mxfp4\|int4\|fp8\|int4-fp8` | `auto` | `auto`: `int4` for a checkpoint without routed experts (dense GQA), `fp8` for Qwen4 MoE, `w25-int4-mxfp8` for the hybrid; a recipe of another model is refused, and Qwen4's `int4-fp8` is converted but not run ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.6) |
 | `-o`, `--output FILE.splug` | required | must end in `.splug` |
 | `--threads N` | all cores | worker pool size |
 | `--dry-run` | off | print the layout plan and byte budget; write nothing |
@@ -542,8 +542,8 @@ reasoning keeps its trailing spaces ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §7).
 The two stock models of [ADR-014](ADRs/ADR-014-muse-qwen4.md) have chat formats of their own, which
 `sparkplug_format::chat` renders: `ChatFormat::of` says which one an artifact's model speaks,
 `Request::from_json` reads the fields of §6.1 that a prompt is made of. `sparkplug serve` lays its chats out with
-it, whether they come in as messages or as the items of `/v1/responses`. **`sparkplug run` does not call it yet:** it
-starts a prompt with token 1 where the tokenizer has no `<s>`.
+it, whether they come in as messages or as the items of `/v1/responses`. **`sparkplug run` does not call it yet:** such a
+model gets the bare text, behind the token that starts one in its tokenizer (`<|begin_of_text|>`, `<|endoftext|>`).
 
 ```
 Muse-Glimmer  <|begin_of_text|><|start|>system<|message|>S<|eot|>

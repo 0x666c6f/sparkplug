@@ -119,7 +119,7 @@ pub(crate) fn peek_arch(path: &Path) -> Result<ArchId> {
 /// [`peek_arch`], for an architecture that this build has a program for.
 pub fn declared_arch(path: &Path) -> Result<ArchId> {
     let arch_id = peek_arch(path)?;
-    if !matches!(arch_id, ArchId::TINY_FIXTURE | ArchId::NEMOCHONK_NANO | ArchId::TINY_DENSE | ArchId::DENSE_GQA) {
+    if !(arch_id == ArchId::NEMOCHONK_NANO || arch_id.is_dense() || arch_id.is_qwen4() || arch_id.is_test_fixture()) {
         return Err(Fail::new(crate::fail::INVALID_ARTIFACT, format!("{}: unknown architecture id {:#x}", path.display(), arch_id.0)));
     }
     Ok(arch_id)
@@ -187,21 +187,29 @@ pub fn residency_policy(e: &EngineArgs) -> ResidencyPolicy {
     }
 }
 
-/// The backend that `--backend` means for an artifact of this architecture: never `auto`, which runs a
-/// dense artifact on the reference backend.
-pub fn choose_backend(e: &EngineArgs, arch_id: ArchId) -> BackendChoice {
-    match (e.backend, arch_id) {
-        (BackendChoice::Auto, id) if id.is_test_fixture() || id.is_dense() => BackendChoice::Reference,
-        (BackendChoice::Auto, _) => BackendChoice::Cuda,
-        (other, _) => other,
+/// The kernels of an architecture's program that exist on the reference backend only.
+pub fn host_only_kernels(arch_id: ArchId) -> Option<&'static str> {
+    match arch_id {
+        id if id.is_dense() => Some("the dense GQA kernels (K15, K16)"),
+        id if id.is_qwen4() => Some("Qwen4 MoE's kernels (K17, K18)"),
+        _ => None,
     }
 }
 
-/// Why this architecture cannot run on that backend, known before a device is opened: the dense GQA
-/// program's attention families (K15, K16) exist on the reference backend only.
+/// The backend that `--backend` means for an artifact of this architecture: never `auto`, which runs a
+/// program on the reference backend if only that one has its kernels.
+pub fn choose_backend(e: &EngineArgs, arch_id: ArchId) -> BackendChoice {
+    match e.backend {
+        BackendChoice::Auto if arch_id.is_test_fixture() || host_only_kernels(arch_id).is_some() => BackendChoice::Reference,
+        BackendChoice::Auto => BackendChoice::Cuda,
+        other => other,
+    }
+}
+
+/// Why this architecture cannot run on that backend, known before a device is opened.
 pub fn no_kernels_for(choice: BackendChoice, arch_id: ArchId) -> Option<String> {
-    (choice != BackendChoice::Reference && arch_id.is_dense())
-        .then(|| format!("{} needs the dense GQA kernels (K15, K16), which have no CUDA build yet: use --backend reference (or auto)", arch_id.name()))
+    let kernels = host_only_kernels(arch_id).filter(|_| choice != BackendChoice::Reference)?;
+    Some(format!("{} needs {kernels}, which have no CUDA build yet: use --backend reference (or auto)", arch_id.name()))
 }
 
 /// The router as the flags set it.
@@ -258,6 +266,7 @@ fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, p: &PoolArgs, check
                 ArchId::DENSE_GQA => {
                     tracing::warn!("the reference backend is a CPU FP32 oracle: a dense GQA model of billions of parameters runs at seconds per token on it")
                 }
+                ArchId::QWEN4_MOE => tracing::warn!("the reference backend is a CPU FP32 oracle: Qwen4 MoE runs at seconds per token on it"),
                 _ => tracing::warn!("the reference backend is a CPU FP32 oracle: NemoChonk-Nano runs at seconds per token on it"),
             }
             // A device tier asked of the CPU oracle is refused (exit code 4) before the file is read.
