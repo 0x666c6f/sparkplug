@@ -141,13 +141,9 @@ impl Signatures {
         let mut all = HashMap::new();
         for function in tools.iter().map(|tool| tool.get("function").unwrap_or(tool)) {
             let (Some(name), Some(schema)) = (function.get("name").and_then(Value::as_str), function.get("parameters")) else { continue };
-            let types = |property: &Value| {
-                let mut types = vec![];
-                collect(schema, property, DEEPEST, &mut types);
-                types
-            };
+            let mut schemas = Schemas { root: schema, members: HashMap::new(), read: HashMap::new() };
             let properties = schema.get("properties").and_then(Value::as_object).unwrap_or_default();
-            all.insert(name.to_owned(), properties.iter().map(|(key, property)| (key.clone(), types(property))).collect());
+            all.insert(name.to_owned(), properties.iter().map(|(key, property)| (key.clone(), schemas.types(property, DEEPEST, false))).collect());
         }
         Signatures(all)
     }
@@ -157,42 +153,69 @@ impl Signatures {
     }
 }
 
-/// The types a schema allows, in its order. `root` is where its references point into.
-fn collect(root: &Value, schema: &Value, deepest: usize, types: &mut Vec<Type>) {
-    let mut add = |t: Type| {
+/// Adds the types that are not in the list yet.
+fn add(types: &mut Vec<Type>, more: impl IntoIterator<Item = Type>) {
+    for t in more {
         if !types.contains(&t) {
             types.push(t);
         }
-    };
-    match schema.get("type") {
-        Some(Value::Str(name)) => Type::named(name).into_iter().for_each(&mut add),
-        Some(Value::Array(names)) => names.iter().filter_map(|n| Type::named(n.as_str()?)).for_each(&mut add),
-        _ => {}
     }
-    if types.is_empty() {
-        // A schema can say it by other means.
-        let values = schema.get("enum").and_then(Value::as_array).unwrap_or_default().iter().chain(schema.get("const"));
-        for t in values.map(Type::of) {
-            if !types.contains(&t) {
-                types.push(t);
+}
+
+/// The schemas of one tool. They come from the client, and may refer to each other and to themselves as
+/// often as they like: each is read a few times at most, whatever leads to it.
+struct Schemas<'a> {
+    /// Where the references point into.
+    root: &'a Value,
+    /// By name, the members of the objects that references lead through.
+    members: HashMap<*const Value, HashMap<&'a str, &'a Value>>,
+    /// The types of a schema that was referred to, by how far they were looked for and whether one was
+    /// known before.
+    read: HashMap<(*const Value, usize, bool), Vec<Type>>,
+}
+
+impl<'a> Schemas<'a> {
+    /// The types a schema allows, in its order. `known`: a type is known already.
+    fn types(&mut self, schema: &'a Value, deepest: usize, known: bool) -> Vec<Type> {
+        let mut types = vec![];
+        match schema.get("type") {
+            Some(Value::Str(name)) => add(&mut types, Type::named(name)),
+            Some(Value::Array(names)) => add(&mut types, names.iter().filter_map(|n| Type::named(n.as_str()?))),
+            _ => {}
+        }
+        if !known && types.is_empty() {
+            // A schema can say it by other means.
+            let values = schema.get("enum").and_then(Value::as_array).unwrap_or_default().iter().chain(schema.get("const"));
+            add(&mut types, values.map(Type::of));
+            add(&mut types, schema.get("properties").map(|_| Type::Object));
+            add(&mut types, schema.get("items").map(|_| Type::Array));
+        }
+        if deepest > 0 {
+            for one in ["anyOf", "oneOf", "allOf"].iter().filter_map(|key| schema.get(key).and_then(Value::as_array)).flatten() {
+                let more = self.types(one, deepest - 1, known || !types.is_empty());
+                add(&mut types, more);
+            }
+            if let Some(one) = schema.get("$ref").and_then(Value::as_str).and_then(|path| self.referred(path)) {
+                let key = (one as *const Value, deepest - 1, known || !types.is_empty());
+                if !self.read.contains_key(&key) {
+                    let found = self.types(one, key.1, key.2);
+                    self.read.insert(key, found);
+                }
+                add(&mut types, self.read[&key].iter().copied());
             }
         }
-        if schema.get("properties").is_some() {
-            types.push(Type::Object);
+        if schema.get("nullable") == Some(&Value::Bool(true)) {
+            add(&mut types, [Type::Null]);
         }
-        if schema.get("items").is_some() {
-            types.push(Type::Array);
-        }
+        types
     }
-    if deepest > 0 {
-        let within = ["anyOf", "oneOf", "allOf"].iter().filter_map(|key| schema.get(key).and_then(Value::as_array)).flatten();
-        // `#/$defs/Name`, as the generators of schemas write it.
-        let named = schema.get("$ref").and_then(Value::as_str).and_then(|path| path.strip_prefix("#/"));
-        let referred = named.and_then(|path| path.split('/').try_fold(root, |at, key| at.get(key)));
-        within.chain(referred).for_each(|s| collect(root, s, deepest - 1, types));
-    }
-    if schema.get("nullable") == Some(&Value::Bool(true)) && !types.contains(&Type::Null) {
-        types.push(Type::Null);
+
+    /// The schema at `#/$defs/Name`, as the generators of schemas write it.
+    fn referred(&mut self, path: &str) -> Option<&'a Value> {
+        path.strip_prefix("#/")?.split('/').try_fold(self.root, |at, key| {
+            let by_name = || at.as_object().unwrap_or_default().iter().map(|(name, value)| (name.as_str(), value)).collect();
+            self.members.entry(at).or_insert_with(by_name).get(key).copied()
+        })
     }
 }
 
@@ -583,6 +606,122 @@ mod tests {
             (r#"{}"#, "", r#""""#),
         ] {
             assert_eq!(one(schema, text), json, "{schema} {text:?}");
+        }
+    }
+
+    /// [`Signatures::of`] as the rule has it: every schema is read wherever it is referred to.
+    fn by_the_rule(root: &Value, schema: &Value, deepest: usize, types: &mut Vec<Type>) {
+        let add = |types: &mut Vec<Type>, more: &mut dyn Iterator<Item = Type>| {
+            for t in more {
+                if !types.contains(&t) {
+                    types.push(t);
+                }
+            }
+        };
+        match schema.get("type") {
+            Some(Value::Str(name)) => add(types, &mut Type::named(name).into_iter()),
+            Some(Value::Array(names)) => add(types, &mut names.iter().filter_map(|n| Type::named(n.as_str()?))),
+            _ => {}
+        }
+        if types.is_empty() {
+            add(types, &mut schema.get("enum").and_then(Value::as_array).unwrap_or_default().iter().chain(schema.get("const")).map(Type::of));
+            add(types, &mut schema.get("properties").map(|_| Type::Object).into_iter());
+            add(types, &mut schema.get("items").map(|_| Type::Array).into_iter());
+        }
+        if deepest > 0 {
+            let within = ["anyOf", "oneOf", "allOf"].iter().filter_map(|key| schema.get(key).and_then(Value::as_array)).flatten();
+            let named = schema.get("$ref").and_then(Value::as_str).and_then(|path| path.strip_prefix("#/"));
+            let referred = named.and_then(|path| path.split('/').try_fold(root, |at, key| at.get(key)));
+            within.chain(referred).for_each(|s| by_the_rule(root, s, deepest - 1, types));
+        }
+        if schema.get("nullable") == Some(&Value::Bool(true)) {
+            add(types, &mut [Type::Null].into_iter());
+        }
+    }
+
+    /// A schema that `next` makes up, out of a few definitions that refer to each other and themselves.
+    fn made_up(next: &mut impl FnMut(usize) -> usize, deep: usize) -> String {
+        let names = ["string", "integer", "number", "boolean", "null", "object", "array", "colour"];
+        let mut members = vec![];
+        match next(6) {
+            0 | 1 => members.push(format!(r#""type": "{}""#, names[next(8)])),
+            2 => members.push(format!(r#""type": ["{}", "{}"]"#, names[next(8)], names[next(8)])),
+            _ => {}
+        }
+        match next(8) {
+            0 => members.push(r#""enum": [1, "a", null, {}]"#.to_owned()),
+            1 => members.push(r#""const": 1.5"#.to_owned()),
+            2 => members.push(r#""properties": {}"#.to_owned()),
+            3 => members.push(r#""items": {}"#.to_owned()),
+            4 => members.push(format!(r#""nullable": {}"#, next(2) == 0)),
+            _ => {}
+        }
+        if next(3) == 0 {
+            members.push(format!(r##""$ref": "#/$defs/{}""##, next(5)));
+        }
+        if deep > 0 && next(2) == 0 {
+            let within: Vec<String> = (0..1 + next(2)).map(|_| made_up(next, deep - 1)).collect();
+            members.push(format!(r#""{}": [{}]"#, ["anyOf", "oneOf", "allOf"][next(3)], within.join(", ")));
+        }
+        format!("{{{}}}", members.join(", "))
+    }
+
+    #[test]
+    fn the_types_of_a_schema_are_those_of_the_rule_however_it_refers_to_itself() {
+        let mut state = 7;
+        let mut next = |n: usize| crate::parser::next_random(&mut state) as usize % n;
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..3_000 {
+            // Four definitions: a reference to a fifth leads nowhere.
+            let definitions: Vec<String> = (0..4).map(|i| format!(r#""{i}": {}"#, made_up(&mut next, 1))).collect();
+            let schema =
+                format!(r#"{{"properties": {{"p": {}, "q": {}}}, "$defs": {{{}}}}}"#, made_up(&mut next, 2), made_up(&mut next, 2), definitions.join(", "));
+            let tools = pyjson::parse(&format!(r#"[{{"name": "f", "parameters": {schema}}}]"#)).unwrap();
+            let signatures = Signatures::of(tools.as_array().unwrap());
+            let root = tools.as_array().unwrap()[0].get("parameters").unwrap();
+            for name in ["p", "q"] {
+                let mut types = vec![];
+                by_the_rule(root, root.get("properties").unwrap().get(name).unwrap(), DEEPEST, &mut types);
+                assert_eq!(signatures.types("f", name), types, "`{name}` of {schema}");
+                seen.insert(format!("{types:?}"));
+            }
+        }
+        assert!(seen.len() > 100, "the schemas say much the same: {} different answers", seen.len());
+    }
+
+    /// The schemas are the client's: none of a few megabytes takes a second.
+    #[test]
+    fn a_schema_is_read_in_the_time_its_length_takes() {
+        let list = |n: usize, one: &dyn Fn(usize) -> String| (0..n).map(one).collect::<Vec<_>>().join(", ");
+        for (what, properties, definitions, want) in [
+            // Each of its alternatives is itself, eight levels deep.
+            (
+                "refers to itself",
+                r##""p": {"$ref": "#/$defs/a"}"##.to_owned(),
+                format!(r#""a": {{"anyOf": [{}]}}"#, list(256, &|_| r##"{"$ref": "#/$defs/a"}"##.to_owned())),
+                vec![],
+            ),
+            (
+                "one definition for all",
+                list(20_000, &|i| format!(r##""p{i}": {{"$ref": "#/$defs/a"}}"##)) + r##", "p": {"$ref": "#/$defs/a"}"##,
+                format!(r#""a": {{"anyOf": [{}, {{"type": "integer"}}]}}"#, list(20_000, &|_| r#"{"type": "null"}"#.to_owned())),
+                vec![Type::Null, Type::Integer],
+            ),
+            (
+                "a definition for each",
+                list(100_000, &|i| format!(r##""p{i}": {{"$ref": "#/$defs/d{i}"}}"##)) + r##", "p": {"$ref": "#/$defs/d9"}"##,
+                list(100_000, &|i| format!(r#""d{i}": {{"type": "integer"}}"#)),
+                vec![Type::Integer],
+            ),
+        ] {
+            let tools = format!(r#"[{{"name": "f", "parameters": {{"properties": {{{properties}}}, "$defs": {{{definitions}}}}}}}]"#);
+            let tools = pyjson::parse(&tools).unwrap();
+            let since = std::time::Instant::now();
+            let signatures = Signatures::of(tools.as_array().unwrap());
+            let took = since.elapsed();
+            println!("{what}: {took:?}");
+            assert!(took < std::time::Duration::from_secs(1), "{what}: {took:?}");
+            assert_eq!(signatures.types("f", "p"), want, "{what}");
         }
     }
 
