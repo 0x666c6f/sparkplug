@@ -159,6 +159,36 @@ For `respond` a conversation is a list of items, and `response.output` is what g
 `response.run_tools(...)`. `tokenize` takes the options of `chat`, and its `count` is then the length of the prompt that
 `chat` would send to the model.
 
+## Prompts as the model reads them
+
+A server lays a conversation out in the form that its model was trained on, and reads the answer in that form. The
+client can do both too: to see what the model is given, and to go on from there with `complete`.
+
+```python
+from sparkplug_client import MISTRAL
+
+prompt = MISTRAL.render("How is the weather in Paris?", tools=[get_weather])
+print(prompt)
+answer = prompt.read(client.complete(prompt, logprobs=0, max_tokens=500))
+print(answer.reasoning, answer.tool_calls)
+```
+
+| Model | Its format | Efforts, the default in bold | What ends an answer |
+|---|---|---|---|
+| NemoChonk | `MISTRAL` | `none`, `low`, **`high`**, `max` | `</s>` (2) |
+| Muse-Glimmer | `MUSE_GLIMMER` | `low`, `medium`, `high`, **`xhigh`** | `<\|eot\|>` (200008), `<\|end_of_text\|>` (200001) |
+| Qwen4 | `QWEN4` | `none` or `off`, `low`, **`high`**, `xhigh` | `<\|im_end\|>` (248046), `<\|endoftext\|>` (248044) |
+
+`render` takes the options of `chat` that a prompt depends on, and makes the prompt that `chat` would send to the model
+with them. Muse-Glimmer has `current_date` besides, and Qwen4 `enable_thinking` and `preserve_thinking`; for `chat` those
+go into `chat_template_kwargs`. `read` makes of a completion what `chat` would have answered, `message` included.
+
+- **Give `complete` the prompt itself, not `str(prompt)`.** It goes to the server as tokens. In a text nobody could tell a
+  control token from a user who writes `[/INST]`. If the server has another model, there is a `ValueError`.
+- **`read` needs `logprobs=0`.** The text of a completion has no control tokens, and so does not say what is reasoning and
+  what is a call. The server draws the tokens of such a request more slowly: where `chat` will do, use `chat`.
+- `tokenize` takes such a prompt too.
+
 ## asyncio
 
 `AsyncClient` has the same methods. Those that stream need no `await`:

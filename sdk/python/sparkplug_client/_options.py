@@ -8,10 +8,11 @@ from __future__ import annotations
 import difflib
 from typing import Any, Callable, Dict, Iterable, Literal, Mapping, Sequence, TypedDict, Union
 
+from ._formats import Prompt
 from ._tools import Tool, tool_for_chat, tool_for_response
 
 Messages = Union[str, Sequence[Mapping[str, Any]]]
-Prompt = Union[str, Sequence[str], Sequence[int], Sequence[Sequence[int]]]
+Text = Union[str, Sequence[str], Sequence[int], Sequence[Sequence[int]], Prompt]
 ToolChoice = Union[Literal["auto", "none", "required"], Callable[..., Any], Mapping[str, Any]]
 
 
@@ -88,13 +89,18 @@ class ResponseOptions(SamplingOptions, total=False):
     background: bool
 
 
-class TextOptions(TypedDict, total=False):
-    """What `tokenize` takes for a text."""
+class PromptOptions(TypedDict, total=False):
+    """What `tokenize` takes for a prompt that is laid out: its control tokens are in it."""
 
     model: str
-    add_special_tokens: bool
     return_token_strs: bool
     extra: Mapping[str, Any]
+
+
+class TextOptions(PromptOptions, total=False):
+    """What `tokenize` takes for a text."""
+
+    add_special_tokens: bool
 
 
 class TokenizeOptions(ChatOptions, TextOptions, total=False):
@@ -112,7 +118,7 @@ def chat_body(messages: Messages, options: Mapping[str, Any]) -> Dict[str, Any]:
     return _with_tools(body, tool_for_chat, lambda name: {"type": "function", "function": {"name": name}})
 
 
-def completion_body(prompt: Prompt, options: Mapping[str, Any]) -> Dict[str, Any]:
+def completion_body(prompt: Text, options: Mapping[str, Any]) -> Dict[str, Any]:
     return _body("complete", CompletionOptions, {"prompt": prompt}, options)
 
 
@@ -121,9 +127,9 @@ def response_body(input: Messages, options: Mapping[str, Any]) -> Dict[str, Any]
     return _with_tools(body, tool_for_response, lambda name: {"type": "function", "name": name})
 
 
-def tokenize_body(text: Messages, options: Mapping[str, Any]) -> Dict[str, Any]:
-    if isinstance(text, str):
-        return _body("tokenize", TextOptions, {"prompt": text}, options)
+def tokenize_body(text: Union[Messages, Prompt], options: Mapping[str, Any]) -> Dict[str, Any]:
+    if isinstance(text, (str, Prompt)):
+        return _body("tokenize", TextOptions if isinstance(text, str) else PromptOptions, {"prompt": text}, options)
     # A chat request, and what the endpoint has besides.
     chat = {name: options[name] for name in options if name in ChatOptions.__optional_keys__}
     own = {name: options[name] for name in options if name not in chat}
@@ -138,6 +144,8 @@ def _body(call: str, known: Any, first: Dict[str, Any], options: Mapping[str, An
         hint = ""
         if name in ("stream", "stream_options") and call != "tokenize":
             hint = f": `{call}_stream` gives the answer as it is written"
+        elif known is PromptOptions and name in TokenizeOptions.__optional_keys__:
+            hint = " for a prompt that is laid out: give it to `render`"
         elif known is TextOptions and name in TokenizeOptions.__optional_keys__:
             hint = " for a text: give it the messages of the conversation in a list"
         elif close := difflib.get_close_matches(name, names, 1):

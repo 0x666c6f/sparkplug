@@ -4,14 +4,15 @@ from __future__ import annotations
 import os
 import ssl
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, Generic, List, Optional, Sequence, TypeVar
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, Generic, List, Optional, Sequence, TypeVar, Union
 
 from ._answers import ChatAnswer, ChatReader, Chunk, Completion, CompletionReader, Response, ResponseEvent, ResponseReader
 from ._core import Core, next_item
 from ._errors import TransportError
+from ._formats import Prompt
 from ._http import Reply
 from ._net import AsyncConnection, BlockingConnection, run
-from ._options import Messages, Prompt, chat_body, completion_body, response_body, tokenize_body
+from ._options import Messages, Text, chat_body, completion_body, response_body, tokenize_body
 
 if TYPE_CHECKING:
     from typing_extensions import Unpack
@@ -239,12 +240,14 @@ class Client(_Settings):
         """`chat`, piece by piece as the model writes."""
         return Stream(run(self._core.stream(CHAT, chat_body(messages, options), WITH_USAGE)), ChatReader())
 
-    def complete(self, prompt: Prompt, **options: Unpack[CompletionOptions]) -> Completion:
+    def complete(self, prompt: Text, **options: Unpack[CompletionOptions]) -> Completion:
         """Goes on with a text, with no conversation around it. The options are those of
-        `POST /v1/completions`; without `max_tokens` it ends after 16 tokens."""
+        `POST /v1/completions`; without `max_tokens` it ends after 16 tokens.
+
+        The prompt may also be tokens, a list of either, or one that a `ChatFormat` has laid out."""
         return Completion.of(run(self._core.generate(COMPLETIONS, completion_body(prompt, options))))
 
-    def complete_stream(self, prompt: Prompt, **options: Unpack[CompletionOptions]) -> Stream[Chunk, Completion]:
+    def complete_stream(self, prompt: Text, **options: Unpack[CompletionOptions]) -> Stream[Chunk, Completion]:
         """`complete`, piece by piece as the model writes."""
         return Stream(run(self._core.stream(COMPLETIONS, completion_body(prompt, options), WITH_USAGE)), CompletionReader())
 
@@ -256,10 +259,10 @@ class Client(_Settings):
         """`respond`, event by event as the model writes."""
         return Stream(run(self._core.stream(RESPONSES, response_body(input, options), {})), ResponseReader())
 
-    def tokenize(self, text: Messages, **options: Unpack[TokenizeOptions]) -> Tokens:
+    def tokenize(self, text: Union[Messages, Prompt], **options: Unpack[TokenizeOptions]) -> Tokens:
         """The tokens of a text, or of a conversation as `chat` would send it to the model: with the same
-        options, its `count` is the length of that prompt."""
-        return Tokens.of(run(self._core.ask("POST", "/tokenize", tokenize_body(text, options))))
+        options, its `count` is the length of that prompt. Also those of a prompt that is laid out already."""
+        return Tokens.of(run(self._core.tokenize(tokenize_body(text, options))))
 
     def detokenize(self, tokens: Sequence[int]) -> str:
         """The text of some tokens."""
@@ -297,10 +300,10 @@ class AsyncClient(_Settings):
         body = chat_body(messages, options)
         return AsyncStream(lambda: self._core.stream(CHAT, body, WITH_USAGE), ChatReader())
 
-    async def complete(self, prompt: Prompt, **options: Unpack[CompletionOptions]) -> Completion:
+    async def complete(self, prompt: Text, **options: Unpack[CompletionOptions]) -> Completion:
         return Completion.of(await self._core.generate(COMPLETIONS, completion_body(prompt, options)))
 
-    def complete_stream(self, prompt: Prompt, **options: Unpack[CompletionOptions]) -> AsyncStream[Chunk, Completion]:
+    def complete_stream(self, prompt: Text, **options: Unpack[CompletionOptions]) -> AsyncStream[Chunk, Completion]:
         body = completion_body(prompt, options)
         return AsyncStream(lambda: self._core.stream(COMPLETIONS, body, WITH_USAGE), CompletionReader())
 
@@ -311,8 +314,8 @@ class AsyncClient(_Settings):
         body = response_body(input, options)
         return AsyncStream(lambda: self._core.stream(RESPONSES, body, {}), ResponseReader())
 
-    async def tokenize(self, text: Messages, **options: Unpack[TokenizeOptions]) -> Tokens:
-        return Tokens.of(await self._core.ask("POST", "/tokenize", tokenize_body(text, options)))
+    async def tokenize(self, text: Union[Messages, Prompt], **options: Unpack[TokenizeOptions]) -> Tokens:
+        return Tokens.of(await self._core.tokenize(tokenize_body(text, options)))
 
     async def detokenize(self, tokens: Sequence[int]) -> str:
         return (await self._core.ask("POST", "/detokenize", {"tokens": list(tokens)}))["prompt"]

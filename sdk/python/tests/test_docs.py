@@ -27,6 +27,7 @@ class TheGuide(unittest.TestCase):
             ("def get_weather", r"It is 18 °C and clear in Paris\.\n"),
             ("document =", r"\d\d? of 1\d{3} tokens were in the cache\n1\d{3} of 1\d{3} tokens were in the cache\n"),
             ("from sparkplug_client import UnsupportedError", r"(response_format .*\n)?"),
+            ("from sparkplug_client import MISTRAL", r"<s>\[AVAILABLE_TOOLS\].*\[INST\]How is the weather in Paris\?\[/INST\]\nI need the weather\. \[ToolCall\("),
             ("from sparkplug_client import ApiError", "400 invalid_value temperature .*\n"),
         ]:
             (at,) = [i for i, code in enumerate(BLOCKS) if code.startswith(beginning)]
@@ -52,6 +53,26 @@ class TheGuide(unittest.TestCase):
         table = {name for line in re.findall(r"^\| (.*?) \| `(?:GET|POST) ", GUIDE, re.MULTILINE) for name in re.findall(r"`(\w+)`", line)}
         for kind in (sparkplug_client.Client, sparkplug_client.AsyncClient):
             self.assertEqual({name for name in dir(kind) if not name.startswith("_")}, table)
+
+    def test_it_has_every_chat_format(self):
+        formats = {name: value for name, value in vars(sparkplug_client).items() if isinstance(value, sparkplug_client.ChatFormat)}
+        table = re.findall(r"^\| ([\w-]+) \| `([A-Z\d_]+)` \| (.*?) \| (.*) \|$", GUIDE, re.MULTILINE)
+        self.assertEqual({name: value.name for name, value in formats.items()}, {constant: model for model, constant, _, _ in table})
+
+        def knows(format, effort):
+            try:
+                return bool(format.render("Hi", reasoning_effort=effort))
+            except ValueError:
+                return False
+
+        efforts = {effort for row in table for effort in re.findall(r"`(\w+)`", row[2])}
+        for _, constant, listed, ends in table:
+            format = formats[constant]
+            self.assertEqual(set(re.findall(r"`(\w+)`", listed)), {effort for effort in efforts if knows(format, effort)}, constant)
+            (default,) = re.findall(r"\*\*`(\w+)`\*\*", listed)
+            self.assertEqual(str(format.render("Hi")), str(format.render("Hi", reasoning_effort=default)))
+            ends = [(name.replace("\\|", "|"), int(id)) for name, id in re.findall(r"`(\S+)` \((\d+)\)", ends)]
+            self.assertEqual(ends, [(name, format.control_tokens[name]) for name in format.end_tokens])
 
     def test_it_names_every_exception(self):
         errors = {name for name in sparkplug_client.__all__ if isinstance(getattr(sparkplug_client, name), type) and issubclass(getattr(sparkplug_client, name), Exception)}

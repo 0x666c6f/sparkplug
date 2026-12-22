@@ -17,13 +17,13 @@ import subprocess
 from pathlib import Path
 from typing import Sequence
 
+from sparkplug_client import MISTRAL
+
 WIDTH = 128
 HIDDEN = 32
-SPECIALS = [
-    "<unk>", "<s>", "</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]",
-    "[TOOL_CALLS]", "<pad>", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[THINK]", "[/THINK]", "[ARGS]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]",
-    "[CALL_ID]",
-]
+# Every control token has the id that the released model gives it: a prompt of `MISTRAL` is made of these.
+_NAMES = {id: name for name, id in MISTRAL.control_tokens.items()}
+SPECIALS = [_NAMES.get(id, f"<SPECIAL_{id}>") for id in range(max(_NAMES) + 1)]
 # The split pattern of the released model's tokenizer.
 PATTERN = (
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
