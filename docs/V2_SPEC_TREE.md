@@ -660,6 +660,12 @@ longer window is refused before a launch (`sparkplug-models/tests/window_rows.rs
 device a lookup window therefore holds at most 3 drafts**, whatever `host_drafts.max_k` says. Once the
 four kernels compute 8 rows exactly, the backend overrides `max_window_rows` and nothing else changes.
 
+**The bound is on the rows of a launch, whoever they belong to.** Here a program runs one slot, so a launch
+holds one window. main's 3683102 puts the windows of up to `DeviceCaps::step_entries` slots into one program,
+whose K03 and K06 see entries × (1 + K) rows: two slots at K = 2 are six. The CUDA backend still takes one entry
+per program. Before it takes more, either these kernels compute that many rows exactly, or the planner has to
+keep entries × (1 + K) within `max_window_rows`.
+
 What the engine needs:
 
 | Need | Detail |
@@ -954,6 +960,8 @@ K11 with the same semantics. Nothing here was compiled or run.
 - **The dual stream.** main's `Backend` has `fork`, `lane` and `join`, whose defaults run the calls in issue
   order. `TreeSink` has to forward them after the merge; until then a tree's step is right and loses the
   overlap.
+- **Several slots in one program.** main's 3683102 gives the calls that `TreeSink` rewrites an `entry_rows`. A
+  tree's step is a program of one entry (`entry_rows` = 0). After the merge the sink has to refuse any other.
 
 **The tests a lowering has to pass** are in `crates/sparkplug-models/tests/tree_window.rs`: nine shapes of up
 to 8 rows, four of them within 4, both recipes, contexts on both sides of `topk`. The oracle is the same
