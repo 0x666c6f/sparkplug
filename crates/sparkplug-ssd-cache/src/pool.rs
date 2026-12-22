@@ -23,6 +23,7 @@
 //! state that was written with care. So a slot is written only if its state is beyond doubt: not
 //! after its lease ended in a fault, and none at all once the device has failed a call.
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -273,6 +274,91 @@ pub struct SsdPoolStats {
     /// copied.
     pub aborted_spills: u64,
     pub store: Stats,
+}
+
+impl SsdPoolStats {
+    /// Writes them to a page of `/metrics`: `sparkplug_ssd_prefix_cache_*`.
+    pub fn render_prometheus(&self, out: &mut String) {
+        // Every field by name: one that is added later has to find its place here.
+        let &SsdPoolStats { restores, restored_tokens, failed_restores, unsaved_slots, aborted_spills, ref store } = self;
+        let &Stats {
+            lookups,
+            lookup_hits,
+            restores: reads,
+            restore_failures,
+            restored_strips,
+            restored_bytes,
+            spilled_strips,
+            spilled_checkpoints,
+            spilled_bytes,
+            txns_committed,
+            txns_aborted,
+            txns_refused,
+            duplicate_records,
+            evicted_checkpoints,
+            evicted_strips,
+            evicted_bytes,
+            corrupt_records,
+            write_errors,
+            manifest_rewrites,
+            stale_namespaces_removed,
+            live_bytes,
+            live_strips,
+            live_checkpoints,
+            dead_bytes,
+            foreign_bytes,
+            manifest_bytes,
+            manifest_generation,
+            segments,
+            writes_disabled,
+            budget_bytes,
+        } = store;
+        let gauges = [
+            ("budget_bytes", "Bytes the SSD prefix cache may occupy in its directory.", budget_bytes),
+            ("live_bytes", "Bytes of the KV strips and GDP checkpoints that can be restored from the SSD.", live_bytes),
+            ("live_strips", "KV strips that can be restored from the SSD.", live_strips),
+            ("live_checkpoints", "GDP checkpoints on the SSD: the points where a prompt can resume.", live_checkpoints),
+            ("dead_bytes", "Bytes of evicted records whose room the file system does not have back yet.", dead_bytes),
+            ("foreign_bytes", "Bytes in the directory that belong to another model, build or configuration.", foreign_bytes),
+            ("segments", "Log segments of the SSD prefix cache.", segments),
+            ("manifest_bytes", "Bytes of the manifest of the SSD prefix cache.", manifest_bytes),
+            ("manifest_generation", "Number of the manifest in use; each rewrite raises it by one.", manifest_generation),
+            ("unsaved_slots", "Slots with restore points that are not on the SSD: what a crash would lose now.", unsaved_slots),
+            ("writes_disabled", "1 once a write or flush has failed: nothing more is written until a restart.", writes_disabled as u64),
+        ];
+        let counters = [
+            ("restores_total", "Requests that resumed from the SSD.", restores),
+            ("restored_tokens_total", "Prompt tokens the SSD saved, beyond what the prefix cache in RAM would have.", restored_tokens),
+            ("failed_restores_total", "Restore points found on the SSD that could not be used: the prefix was computed.", failed_restores),
+            ("aborted_spills_total", "Saves given up because a request took or evicted the slot before its last byte was copied.", aborted_spills),
+            ("lookups_total", "Prompts looked up in the index: those the SSD could gain something for.", lookups),
+            ("lookup_hits_total", "Lookups that found a restore point worth reading.", lookup_hits),
+            ("reads_total", "Prefixes read from the SSD whole, every record verified.", reads),
+            ("failed_reads_total", "Reads given up: a record could not be read, failed its check or could not be copied.", restore_failures),
+            ("restored_strips_total", "KV strips read from the SSD.", restored_strips),
+            ("restored_bytes_total", "Bytes read from the SSD into slots.", restored_bytes),
+            ("spilled_strips_total", "KV strips saved on the SSD.", spilled_strips),
+            ("spilled_checkpoints_total", "GDP checkpoints saved on the SSD.", spilled_checkpoints),
+            ("spilled_bytes_total", "Bytes of the records saved on the SSD.", spilled_bytes),
+            ("txns_committed_total", "Transactions made durable.", txns_committed),
+            ("txns_aborted_total", "Transactions that did not commit: given up, refused for want of room, or failed.", txns_aborted),
+            ("txns_refused_total", "Transactions refused: no room within the budget and above the free-space reserve.", txns_refused),
+            ("duplicate_records_total", "Records written that the SSD had already; their room is given back.", duplicate_records),
+            ("evicted_checkpoints_total", "GDP checkpoints evicted from the SSD.", evicted_checkpoints),
+            ("evicted_strips_total", "KV strips evicted from the SSD.", evicted_strips),
+            ("evicted_bytes_total", "Bytes evicted from the SSD.", evicted_bytes),
+            ("corrupt_records_total", "Records that failed their check when read, and were dropped.", corrupt_records),
+            ("write_errors_total", "Writes and flushes that failed.", write_errors),
+            ("manifest_rewrites_total", "Times the manifest was rewritten to drop what it no longer needs.", manifest_rewrites),
+            ("stale_namespaces_removed_total", "Namespaces of another model, build or configuration emptied to make room.", stale_namespaces_removed),
+        ];
+        for (kind, series) in [("gauge", &gauges[..]), ("counter", &counters[..])] {
+            for (name, help, value) in series {
+                let name = format!("sparkplug_ssd_prefix_cache_{name}");
+                let _ = writeln!(out, "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}");
+            }
+        }
+    }
 }
 
 /// Reads the counters of the SSD prefix cache of a running engine, from any thread. It does not keep

@@ -56,8 +56,8 @@ use crate::error::StateError;
 use crate::ids::{floor64, Position, SlotId, TokenId};
 
 use arena::Arena;
-pub use tier::TierStats;
 use tier::{Hit, Losing, Tier};
+pub use tier::{TierMonitor, TierStats};
 use tree::{common, NodeId, Tree, STRIP};
 
 /// How a request uses the prefix cache.
@@ -350,6 +350,11 @@ impl HostStatePool {
     pub fn with_ram_tier(mut self, budget: u64, backend: &mut dyn Backend) -> Result<Self, StateError> {
         self.tier = Tier::new(&self.geom, budget, backend)?;
         Ok(self)
+    }
+
+    /// Reads the RAM tier's counters while an engine has the pool; `None` without a RAM tier.
+    pub fn ram_tier_monitor(&self) -> Option<TierMonitor> {
+        self.tier.as_ref().map(Tier::monitor)
     }
 
     /// The prefixes that end at a restore point of the RAM tier (observability and tests). On an
@@ -679,8 +684,7 @@ impl HostStatePool {
         let ring = self.grid().then(|| self.ring_entry(slot, 0));
         if let Some(tier) = &mut self.tier {
             tier.load(&mut self.tree, hit, from, &self.slots[slot as usize].arena, ring, sink)?;
-            tier.stats.restores += 1;
-            tier.stats.restored_tokens += hit.at - found.slot.map_or(0, |m| m.restore);
+            tier.resumed(hit.at - found.slot.map_or(0, |m| m.restore));
         }
         self.refill(slot, &prompt[from as usize..hit.at as usize]);
         if let Some(state) = ring {
@@ -1744,6 +1748,26 @@ mod tests {
         assert_eq!((s.p.stats().tier.restores, s.p.stats().in_place), (1, 1));
         // The other conversation went the same way.
         assert_eq!(s.turn(&cat(&[&seq(3, 300), &seq(4, 5)]), &seq(8, 5)).restored, 256);
+    }
+
+    /// A page of `/metrics` is written on another thread, while the pool is the engine's.
+    #[test]
+    fn the_ram_tiers_counters_can_be_read_from_any_thread() {
+        let s = Sim::new(1, 64, 8);
+        assert!(s.p.ram_tier_monitor().is_none());
+        let mut s = s.ram_tier(1 << 20);
+        let monitor = s.p.ram_tier_monitor().unwrap();
+        let read = || {
+            let m = monitor.clone();
+            std::thread::spawn(move || m.stats()).join().unwrap()
+        };
+        assert_eq!(read(), TierStats { budget_bytes: 1 << 20, ..Default::default() });
+        s.turn(&seq(1, 500), &seq(2, 100));
+        s.turn(&seq(3, 300), &seq(4, 5));
+        let first = read();
+        assert_eq!((first, first.points, first.restores), (s.p.stats().tier, 2, 0));
+        s.turn(&cat(&[&seq(1, 500), &seq(2, 100), &seq(5, 40)]), &seq(6, 5));
+        assert_eq!((read(), read().restores), (s.p.stats().tier, 1));
     }
 
     /// The branch an edit leaves behind can be gone back to, and what both have in common stays where

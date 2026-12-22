@@ -16,7 +16,7 @@ use sparkplug_core::state::{CachePolicy, CheckpointKind, HostStatePool, Outcome,
 
 use sparkplug_ssd_cache::pool::{namespace, this_build};
 use sparkplug_ssd_cache::sim::{Fault, OpKind, SimFs};
-use sparkplug_ssd_cache::{Key, Kind, Observer, SsdCacheError, SsdMonitor, SsdPrefixCache, SsdStatePool};
+use sparkplug_ssd_cache::{Key, Kind, Observer, SsdCacheError, SsdMonitor, SsdPoolStats, SsdPrefixCache, SsdStatePool, Stats};
 
 use common::*;
 use CachePolicy::{Bypass, UseAndStore, UseOnly};
@@ -831,4 +831,91 @@ fn the_monitor_reads_a_running_pool_and_does_not_keep_the_store_open() {
     let e = e.restart();
     assert_eq!(read(&monitor), None);
     drop(e);
+}
+
+/// Dashboards and alerts depend on these names.
+#[test]
+fn every_counter_has_its_series() {
+    let store = Stats {
+        budget_bytes: 1,
+        live_bytes: 2,
+        live_strips: 3,
+        live_checkpoints: 4,
+        dead_bytes: 5,
+        foreign_bytes: 6,
+        segments: 7,
+        manifest_bytes: 8,
+        manifest_generation: 9,
+        writes_disabled: true,
+        lookups: 15,
+        lookup_hits: 16,
+        restores: 17,
+        restore_failures: 18,
+        restored_strips: 19,
+        restored_bytes: 20,
+        spilled_strips: 21,
+        spilled_checkpoints: 22,
+        spilled_bytes: 23,
+        txns_committed: 24,
+        txns_aborted: 25,
+        txns_refused: 26,
+        duplicate_records: 27,
+        evicted_checkpoints: 28,
+        evicted_strips: 29,
+        evicted_bytes: 30,
+        corrupt_records: 31,
+        write_errors: 32,
+        manifest_rewrites: 33,
+        stale_namespaces_removed: 34,
+    };
+    let stats = SsdPoolStats { unsaved_slots: 10, restores: 11, restored_tokens: 12, failed_restores: 13, aborted_spills: 14, store };
+    let mut page = String::new();
+    stats.render_prometheus(&mut page);
+    let gauges = [
+        "budget_bytes 1",
+        "live_bytes 2",
+        "live_strips 3",
+        "live_checkpoints 4",
+        "dead_bytes 5",
+        "foreign_bytes 6",
+        "segments 7",
+        "manifest_bytes 8",
+        "manifest_generation 9",
+        "unsaved_slots 10",
+        "writes_disabled 1",
+    ];
+    let counters = [
+        "restores_total 11",
+        "restored_tokens_total 12",
+        "failed_restores_total 13",
+        "aborted_spills_total 14",
+        "lookups_total 15",
+        "lookup_hits_total 16",
+        "reads_total 17",
+        "failed_reads_total 18",
+        "restored_strips_total 19",
+        "restored_bytes_total 20",
+        "spilled_strips_total 21",
+        "spilled_checkpoints_total 22",
+        "spilled_bytes_total 23",
+        "txns_committed_total 24",
+        "txns_aborted_total 25",
+        "txns_refused_total 26",
+        "duplicate_records_total 27",
+        "evicted_checkpoints_total 28",
+        "evicted_strips_total 29",
+        "evicted_bytes_total 30",
+        "corrupt_records_total 31",
+        "write_errors_total 32",
+        "manifest_rewrites_total 33",
+        "stale_namespaces_removed_total 34",
+    ];
+    let lines: Vec<&str> = page.lines().collect();
+    assert_eq!(lines.len(), 3 * (gauges.len() + counters.len()));
+    let samples = gauges.iter().map(|s| (s, "gauge")).chain(counters.iter().map(|s| (s, "counter")));
+    for (l, (sample, kind)) in lines.chunks(3).zip(samples) {
+        let name = sample.split(' ').next().unwrap();
+        assert!(l[0].starts_with(&format!("# HELP sparkplug_ssd_prefix_cache_{name} ")) && l[0].ends_with('.'), "{}", l[0]);
+        assert_eq!((l[1], l[2]), (&*format!("# TYPE sparkplug_ssd_prefix_cache_{name} {kind}"), &*format!("sparkplug_ssd_prefix_cache_{sample}")));
+    }
 }

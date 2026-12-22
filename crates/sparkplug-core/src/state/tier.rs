@@ -28,6 +28,10 @@
 //!
 //! A newcomer is held to the same measure: while there is no room, the cheapest goes, and that may be
 //! the newcomer. It is then refused, and nothing is given up for it. That ages what is there, too.
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
+
 use crate::arch::StateGeometry;
 use crate::backend::{Backend, BufSlice};
 use crate::error::{BackendError, StateError};
@@ -46,7 +50,7 @@ const TOKEN_BYTES: u64 = 4 * GRID;
 const GOING_BACK: f64 = 1.0 / 8.0;
 
 /// What the RAM tier holds and what it did.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TierStats {
     /// 0 without a RAM tier.
     pub budget_bytes: u64,
@@ -67,6 +71,75 @@ pub struct TierStats {
     pub refused: u64,
 }
 
+impl TierStats {
+    /// Writes them to a page of `/metrics`: `sparkplug_ram_tier_*`.
+    pub fn render_prometheus(&self, out: &mut String) {
+        // Every field by name: one that is added later has to find its place here.
+        let &TierStats { budget_bytes, used_bytes, strips, points, restores, restored_tokens, saved, evicted, refused } = self;
+        let gauges = [
+            ("budget_bytes", "Bytes the RAM tier of the prefix cache may hold.", budget_bytes),
+            ("used_bytes", "Bytes the RAM tier holds: KV strips, GDP states and token ids.", used_bytes),
+            ("strips", "KV strips of 64 tokens in the RAM tier.", strips),
+            ("restore_points", "Prefixes that can resume from the RAM tier.", points),
+        ];
+        let counters = [
+            ("restores_total", "Requests that resumed from the RAM tier.", restores),
+            ("restored_tokens_total", "Prompt tokens the RAM tier saved, beyond what a slot would have.", restored_tokens),
+            ("saved_total", "Restore points the RAM tier took over from slots.", saved),
+            ("evicted_total", "Restore points the RAM tier gave up to make room.", evicted),
+            ("refused_total", "Restore points not taken over: the room they need is worth more as it is used.", refused),
+        ];
+        for (kind, series) in [("gauge", &gauges[..]), ("counter", &counters[..])] {
+            for (name, help, value) in series {
+                let _ = writeln!(out, "# HELP sparkplug_ram_tier_{name} {help}\n# TYPE sparkplug_ram_tier_{name} {kind}\nsparkplug_ram_tier_{name} {value}");
+            }
+        }
+    }
+}
+
+/// What the tier counts, where any thread can read it.
+struct Counts {
+    budget_bytes: u64,
+    /// Bytes of the budget one frame takes.
+    frame_bytes: u64,
+    /// Frames of one GDP state.
+    state_frames: u32,
+    strips: AtomicU64,
+    points: AtomicU64,
+    restores: AtomicU64,
+    restored_tokens: AtomicU64,
+    saved: AtomicU64,
+    evicted: AtomicU64,
+    refused: AtomicU64,
+}
+
+impl Counts {
+    fn stats(&self) -> TierStats {
+        let (strips, points) = (self.strips.load(Relaxed), self.points.load(Relaxed));
+        TierStats {
+            budget_bytes: self.budget_bytes,
+            used_bytes: (strips + points * self.state_frames as u64) * self.frame_bytes,
+            strips,
+            points,
+            restores: self.restores.load(Relaxed),
+            restored_tokens: self.restored_tokens.load(Relaxed),
+            saved: self.saved.load(Relaxed),
+            evicted: self.evicted.load(Relaxed),
+            refused: self.refused.load(Relaxed),
+        }
+    }
+}
+
+/// Reads the counters of the RAM tier of a running engine, from any thread.
+#[derive(Clone)]
+pub struct TierMonitor(Arc<Counts>);
+
+impl TierMonitor {
+    pub fn stats(&self) -> TierStats {
+        self.0.stats()
+    }
+}
+
 /// Where a prompt can resume from the RAM tier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Hit {
@@ -81,12 +154,10 @@ pub(super) struct Tier {
     recurrent_bytes: u64,
     /// Frames of one GDP state.
     state_frames: u32,
-    /// Bytes of the budget one frame takes.
-    frame_bytes: u64,
     inflation: f64,
     /// Counts uses: of two restore points worth the same, the one used longer ago goes first.
     tick: u64,
-    pub stats: TierStats,
+    counts: Arc<Counts>,
     /// Views made: each is a walk through the whole tier.
     #[cfg(test)]
     views: u64,
@@ -121,10 +192,20 @@ impl Tier {
             frames: Frames::new(frames),
             recurrent_bytes: geom.recurrent_bytes,
             state_frames,
-            frame_bytes,
             inflation: 0.0,
             tick: 0,
-            stats: TierStats { budget_bytes: budget, ..Default::default() },
+            counts: Arc::new(Counts {
+                budget_bytes: budget,
+                frame_bytes,
+                state_frames,
+                strips: AtomicU64::new(0),
+                points: AtomicU64::new(0),
+                restores: AtomicU64::new(0),
+                restored_tokens: AtomicU64::new(0),
+                saved: AtomicU64::new(0),
+                evicted: AtomicU64::new(0),
+                refused: AtomicU64::new(0),
+            }),
             #[cfg(test)]
             views: 0,
         }))
@@ -136,8 +217,17 @@ impl Tier {
     }
 
     pub fn stats(&self) -> TierStats {
-        let used = (self.frames.total() - self.frames.left()) as u64;
-        TierStats { used_bytes: used * self.frame_bytes, ..self.stats.clone() }
+        self.counts.stats()
+    }
+
+    pub fn monitor(&self) -> TierMonitor {
+        TierMonitor(self.counts.clone())
+    }
+
+    /// A request resumed from here, `gain` tokens beyond what a slot would have saved it.
+    pub fn resumed(&self, gain: Position) {
+        self.counts.restores.fetch_add(1, Relaxed);
+        self.counts.restored_tokens.fetch_add(gain, Relaxed);
     }
 
     // ---- lookup --------------------------------------------------------------------------------
@@ -193,7 +283,7 @@ impl Tier {
             // older than it.
             empty => {
                 *empty = Some(Point { state: vec![], base, used });
-                self.stats.points += 1;
+                self.counts.points.fetch_add(1, Relaxed);
             }
         }
     }
@@ -296,7 +386,7 @@ impl Tier {
         let held = way.partition_point(|&n| tree[n].frame.is_some());
         let new = (way.len() - held) as u32;
         if new as u64 + self.state_frames as u64 > self.frames.total() as u64 || !self.make_room(tree, &way, held, plan) {
-            self.stats.refused += 1;
+            self.counts.refused.fetch_add(1, Relaxed);
             tree.prune(node);
             return Ok(());
         }
@@ -314,9 +404,9 @@ impl Tier {
         for (&n, frame) in way[held..].iter().zip(kv.into_iter().flatten()) {
             tree[n].frame = Some(frame);
         }
-        self.stats.strips += new as u64;
-        self.stats.points += 1;
-        self.stats.saved += 1;
+        self.counts.strips.fetch_add(new as u64, Relaxed);
+        self.counts.points.fetch_add(1, Relaxed);
+        self.counts.saved.fetch_add(1, Relaxed);
         tree[node].point = Some(point);
         self.touch(tree, node);
         plan.used(tree, node);
@@ -407,14 +497,14 @@ impl Tier {
             tree.prune(at);
             at = up;
         }
-        self.stats.strips -= strips as u64;
+        self.counts.strips.fetch_sub(strips as u64, Relaxed);
         if shortened {
             // The path ends here now.
             tree[at].point = Some(point);
         } else {
-            self.stats.points -= 1;
+            self.counts.points.fetch_sub(1, Relaxed);
         }
-        self.stats.evicted += 1;
+        self.counts.evicted.fetch_add(1, Relaxed);
     }
 
     /// Everything the tier holds, read off the tree and not looked up in it.
@@ -475,8 +565,9 @@ impl Tier {
         assert_eq!(used, (0..self.frames.total()).collect::<Vec<_>>(), "every frame is free or holds one thing");
         let s = self.stats();
         assert_eq!((s.strips, s.points), (strips, points));
-        assert_eq!(s.used_bytes, (strips + points * self.state_frames as u64) * self.frame_bytes);
-        assert!(s.used_bytes <= s.budget_bytes && self.frames.total() as u64 * self.frame_bytes <= s.budget_bytes, "{s:?}");
+        let frame_bytes = self.counts.frame_bytes;
+        assert_eq!(s.used_bytes, (self.frames.total() - self.frames.left()) as u64 * frame_bytes);
+        assert!(s.used_bytes <= s.budget_bytes && self.frames.total() as u64 * frame_bytes <= s.budget_bytes, "{s:?}");
         if self.grid() {
             assert_eq!(s.saved, points + s.evicted, "what came in is there or was given up");
         }
@@ -845,6 +936,23 @@ mod tests {
         assert!(Tier::new(&StateGeometry { kv_layers: 0, ..g }, 1 << 20, &mut b).unwrap().is_none());
     }
 
+    /// Dashboards and alerts depend on these names.
+    #[test]
+    fn every_counter_has_its_series() {
+        let s = TierStats { budget_bytes: 1, used_bytes: 2, strips: 3, points: 4, restores: 5, restored_tokens: 6, saved: 7, evicted: 8, refused: 9 };
+        let mut page = String::new();
+        s.render_prometheus(&mut page);
+        let gauges = ["budget_bytes 1", "used_bytes 2", "strips 3", "restore_points 4"].map(|s| (s, "gauge"));
+        let counters = ["restores_total 5", "restored_tokens_total 6", "saved_total 7", "evicted_total 8", "refused_total 9"].map(|s| (s, "counter"));
+        let lines: Vec<&str> = page.lines().collect();
+        assert_eq!(lines.len(), 3 * 9);
+        for (l, (sample, kind)) in lines.chunks(3).zip(gauges.into_iter().chain(counters)) {
+            let name = sample.split(' ').next().unwrap();
+            assert!(l[0].starts_with(&format!("# HELP sparkplug_ram_tier_{name} ")) && l[0].ends_with('.'), "{}", l[0]);
+            assert_eq!((l[1], l[2]), (&*format!("# TYPE sparkplug_ram_tier_{name} {kind}"), &*format!("sparkplug_ram_tier_{sample}")));
+        }
+    }
+
     #[test]
     fn a_shared_prefix_is_held_once() {
         let mut r = Rig::new(64, 2);
@@ -1144,7 +1252,8 @@ mod tests {
                 assert!(got == want, "seed {seed}, step {step}: {len} tokens lose {points:?}, {} restore points stay, not {}", got.len(), want.len());
                 assert_eq!((r.tier.inflation, r.tier.frames.left() as usize), (naive.inflation, naive.frames - naive.used()), "seed {seed}, step {step}");
             }
-            (evicted, refused) = (evicted + r.tier.stats.evicted, refused + r.tier.stats.refused);
+            let s = r.tier.stats();
+            (evicted, refused) = (evicted + s.evicted, refused + s.refused);
         }
         println!("RAM tier against its policy: {histories} histories, {evicted} given up, {refused} refused, {touched} resumed");
         assert!(histories < 100 || evicted > 10 * histories && refused > histories && touched > histories);
