@@ -3,7 +3,7 @@
 
     python3 -IB tools/kernel_lab/anatomy.py <export.sqlite>               each kind of step by lane, the commonest by kernel
     python3 -IB tools/kernel_lab/anatomy.py <export.sqlite> --step 3      … another line of that list by kernel
-    python3 -IB tools/kernel_lab/anatomy.py <export.sqlite> --by call     by what the step program calls them (wqkv_gate, experts, …)
+    python3 -IB tools/kernel_lab/anatomy.py <export.sqlite> --by call     by what the step program calls them, with their GB/s
     python3 -IB tools/kernel_lab/anatomy.py <export.sqlite> --by block    block by block
 
 The export: `nsys export --type sqlite` of a run traced with `--cuda-graph-trace=node`. One without the step
@@ -141,13 +141,16 @@ class Kind:
         return ns / len(self.steady) / 1e6
 
     def by(self, what):
-        """{key: [launches, ms, alone, share, traced]}; what: "kernel", "call" or "block"."""
+        """{key: [launches, ms, alone, share, traced, MB]}; what: "kernel", "call" or "block". MB: weights as read
+        and state, from the plan."""
         out = {}
         one = self.steady[0]
         for i, (k, lane) in enumerate(zip(one.kernels, one.lanes)):
-            key = (k.name, lane) if what == "kernel" else (self.calls[i].what, lane) if what == "call" else (self.calls[i].block, lane)
-            t = out.setdefault(key, [0, 0, 0, 0, 0])
-            for j, v in enumerate((1, self.ms(self.own[i]), self.ms(self.alone[i]), self.ms(self.own[i] + self.alone[i]) / 2, self.ms(self.traced[i]))):
+            call = self.calls[i] if self.calls else None
+            key = (k.name if what == "kernel" else getattr(call, "what" if what == "call" else "block"), lane)
+            moved = (call.read + call.state) / len(call.launches) / 1e6 if call else 0
+            t = out.setdefault(key, [0, 0, 0, 0, 0, 0])
+            for j, v in enumerate((1, self.ms(self.own[i]), self.ms(self.alone[i]), self.ms(self.own[i] + self.alone[i]) / 2, self.ms(self.traced[i]), moved)):
                 t[j] += v
         return out
 
@@ -169,15 +172,18 @@ def overview(found):
 
 
 def detail(kind, what):
-    rows, sums = [], [0] * 5
+    rows, sums = [], [0] * 6
+    planned = what != "kernel"  # a call's bytes are not those of one of its kernels
     items = sorted(kind.by(what).items(), key=(lambda x: 0) if what == "block" else (lambda x: -x[1][3]))
     for (name, lane), t in items:
-        launches, ms, alone, share, traced = t
-        rows.append([name, lane, launches, f"{ms:.3f}", f"{ms * 1e3 / launches:.1f}", f"{alone:.3f}", f"{share:.3f}", f"{share / kind.mean:.1%}", f"{traced:.3f}"])
+        launches, ms, alone, share, traced, moved = t
+        bytes_ = [f"{moved:,.1f}", f"{moved / ms:.0f}"] if moved else ["-", "-"]
+        rows.append([name, lane, launches, f"{ms:.3f}", f"{ms * 1e3 / launches:.1f}", f"{alone:.3f}", f"{share:.3f}", f"{share / kind.mean:.1%}", f"{traced:.3f}", *(bytes_ if planned else [])])
         sums = [a + b for a, b in zip(sums, t)]
-    rows.append(["idle", "", "", "", "", "", f"{kind.lanes['idle']:.3f}", f"{kind.lanes['idle'] / kind.mean:.1%}", ""])
-    rows.append(["step", "", sums[0], f"{sums[1]:.3f}", "", f"{sums[2]:.3f}", f"{sums[3] + kind.lanes['idle']:.3f}", "", f"{sums[4]:.3f}"])
-    return table([what, "lane", "launches", "ms", "us each", "alone ms", "share ms", "share", "traced ms"], rows, left=2)
+    idle = kind.lanes["idle"]
+    rows.append(["idle", "", "", "", "", "", f"{idle:.3f}", f"{idle / kind.mean:.1%}", ""] + [""] * 2 * planned)
+    rows.append(["step", "", sums[0], f"{sums[1]:.3f}", "", f"{sums[2]:.3f}", f"{sums[3] + idle:.3f}", "", f"{sums[4]:.3f}"] + ([f"{sums[5]:,.1f}", f"{sums[5] / kind.mean:.0f}"] if planned else []))
+    return table([what, "lane", "launches", "ms", "us each", "alone ms", "share ms", "share", "traced ms"] + ["MB", "GB/s"] * planned, rows, left=2)
 
 
 NOTES = """
@@ -186,6 +192,8 @@ the other that lane reached the joins, summed over the step's forks. The lanes s
 because the other found no room to start, and not because a join waits for it.
 ms: a lane's time by its oldest running kernel. alone ms: the part of it with the other lane idle. share ms:
 alone, plus half of the time with both lanes busy."""
+MOVED = """MB: weights as read, and state, from plan.py; the experts' are an [ESTIMATE]. GB/s: MB per ms of the lane, so a
+kernel that shares the memory with the other lane has a higher rate than it gets here."""
 
 
 def main(argv=None):
@@ -211,7 +219,7 @@ def main(argv=None):
     print(f"{a.export}: {len(played)} steps; {said}\n")
     print(overview(found))
     print(f"\n{kind.name}: {kind.mean:.2f} ms" + (" = " + " + ".join(f"{name} {ms:.2f}" for name, ms in kind.parts.items()) if kind.parts else ""))
-    print(f"\n{detail(kind, a.by)}\n{NOTES}")
+    print(f"\n{detail(kind, a.by)}\n{NOTES}" + (f"\n{MOVED}" if a.by != "kernel" else ""))
     return 0
 
 

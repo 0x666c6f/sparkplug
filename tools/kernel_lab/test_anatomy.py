@@ -152,7 +152,11 @@ class CommandLine(unittest.TestCase):
         self.assertRegex(self.anatomy("--step", 2)[1], r"(?m)^step +569 ")
 
     def test_by_call_and_block(self):
-        self.assertRegex(self.anatomy("--by", "call")[1], r"(?m)^experts +side +90 ")
+        by_call = self.anatomy("--by", "call")[1]
+        self.assertRegex(by_call, r"(?m)^experts +side +90 .* [\d,.]+ +\d+$")
+        step = Step(Shape(8, 2, 2))
+        planned = sum(c.read + c.state for c in step.calls) / 1e6
+        self.assertRegex(by_call, rf"(?m)^step +1303 .* {planned:,.1f} +\d+$")
         blocks = [line.split()[0] for line in self.anatomy("--by", "block")[1].splitlines() if line.startswith("b") and line[1:3].isdigit()]
         self.assertEqual(blocks, sorted(blocks))
         self.assertEqual(len(set(blocks)), 40)
