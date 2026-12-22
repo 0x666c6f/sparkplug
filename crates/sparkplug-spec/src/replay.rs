@@ -159,7 +159,7 @@ impl ReplayReport {
 
     /// Tokens per second when the tokens no lookup draft covered come from steps of another
     /// drafter instead, each `step_ms` long and committing `tokens_per_step` `[ESTIMATE]`: the MTP
-    /// drafter of version 1 is 19.31 ms and 2.054 tokens. `upkeep_ms` is what every step with
+    /// drafter is 19.31 ms on the step model and 2.054 tokens. `upkeep_ms` is what every step with
     /// lookup drafts spends so that the other drafter can draft a later step: the MTP block keeps
     /// KV rows of its own for the positions a step commits, which costs at most one draft step
     /// ([`ReplayConfig::draft_step_ms`]). It assumes that drafter does as well on those tokens as

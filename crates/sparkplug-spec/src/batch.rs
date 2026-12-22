@@ -109,9 +109,10 @@ impl BatchCosts {
         BatchCosts { rows_ms: std::array::from_fn(|r| passes(r) * pass_ms + r as f64 * row_ms), ..Self::of(&StepModel::REFERENCE, Head::Screen) }
     }
 
-    /// The device as main has it at 4546809 `[ESTIMATE]`: a line through the steps it timed there, of
-    /// 2 to 8 streams at K = 0, 1 and 2 (ADR-003), which misses none by more than 4 %. The step of a
-    /// lone slot, 18.45 ms at K = 2 (ITL p50, b809f2a), is faster than such a line has it.
+    /// The batch fit: the device as main has it at 4546809 `[ESTIMATE]`. A line through the steps it
+    /// timed there, of 2 to 8 streams at K = 0, 1 and 2 (ADR-003), which misses none by more than 4 %.
+    /// The step of a lone slot, 18.45 ms at K = 2 (ITL p50, b809f2a), is faster than such a line has
+    /// it, so a program of several streams takes 2.1 ms more than its rows and entries.
     pub fn device() -> Self {
         BatchCosts { batch_ms: 2.1, ..Self::line(11.4, 1.74) }
     }
@@ -829,15 +830,15 @@ mod tests {
     }
 
     #[test]
-    fn the_device_s_line_goes_through_what_main_measured() {
+    fn the_batch_fit_goes_through_what_main_measured() {
         let c = BatchCosts::device();
         assert!((c.program_ms(3, 1, Some(2)) - 18.45).abs() < 0.02, "{}", c.program_ms(3, 1, Some(2)));
         // Streams, and their steps at K = 1 and K = 2 (ADR-003 at 4546809).
         let steps = [(2, 22.4, 25.5), (3, 26.2, 30.8), (4, 28.9, 36.2), (5, 33.3, 44.5), (6, 37.4, 49.7), (8, 44.2, 59.1)];
         for (streams, one, two) in steps {
             for (k, ms) in [(1, one), (2, two)] {
-                let line = c.program_ms(streams * (1 + k), streams, Some(k));
-                assert!((line / ms - 1.0).abs() < 0.04, "{streams} streams, K = {k}: {line} against {ms}");
+                let fit = c.program_ms(streams * (1 + k), streams, Some(k));
+                assert!((fit / ms - 1.0).abs() < 0.04, "{streams} streams, K = {k}: {fit} against {ms}");
             }
         }
         // Without drafts it measured 28.0 to 28.5 ms at 8.
