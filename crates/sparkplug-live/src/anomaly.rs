@@ -48,7 +48,7 @@ kinds! {
     MemoryLeak "memory_leak" "bytes" "The process grows by 64 MiB in 30 minutes with four of five pairs of minutes rising, or by 256 MiB since the first request; or 512 MiB of the machine go, minute by minute, that nothing explains.",
     GpuThrottled "gpu_throttled" "" "The GPU slows down for heat or power for 5 s, or its clock is below 80 % of its best for 10 s while it works. Its software power limit does not count: many GPUs reach it under full load.",
     StartedUnderPressure "started_under_pressure" "bytes" "At the start less memory was free than the plan and 5 % need, or another program used the GPU.",
-    HeadScreenWrong "head_screen_wrong" "audits" "The full head disagrees with the screen about a token.",
+    HeadScreenWrong "head_screen_wrong" "audits" "The full head disagrees with the screen about a token. After three of them within a minute the warning stays until the server is started again.",
     Panic "panic" "panics" "The engine, a handler or a background task has panicked.",
     StreamStalled "stream_stalled" "streams" "A client does not read its stream.",
     OutputRepeats "output_repeats" "requests" "The last 128 tokens of an answer are a loop of at most 64 tokens that went round 4 times.",
@@ -60,6 +60,10 @@ kinds! {
 
 /// How long the condition of an open rule has to be gone.
 const ENDS_AFTER: u64 = 10 * SECOND;
+/// So many wrong tokens of the head screen within [`WRONG_HEADS_IN`] are no accident: that warning does not end, and `/readyz` says 503
+/// until the server is started again.
+const WRONG_HEADS: f64 = 3.0;
+const WRONG_HEADS_IN: u64 = 60 * SECOND;
 /// Rules that have ended and are kept.
 const ENDED: usize = 64;
 
@@ -151,6 +155,10 @@ pub(crate) struct Rules {
     /// The last value and limit of each.
     readings: [(Option<f64>, Option<f64>); COUNT],
     before: Option<Totals>,
+    /// When the head screen was wrong of late, and about how many tokens.
+    wrong_heads: VecDeque<(u64, f64)>,
+    /// It was wrong about [`WRONG_HEADS`] of them within [`WRONG_HEADS_IN`].
+    head_distrusted: bool,
     /// Other programs on the GPU when it was first looked at.
     others: Option<u32>,
 }
@@ -176,6 +184,7 @@ impl Rules {
     pub fn second(&mut self, now: u64, unix_ms: u64, s: &Signs) {
         self.others = self.others.or(s.gpu.and_then(|g| g.other_processes));
         let before = self.before.replace(s.totals).unwrap_or(s.totals);
+        self.count_wrong_heads(now, s.totals.head_wrong - before.head_wrong);
         for kind in Kind::ALL {
             match kind {
                 Kind::OutputRepeats => self.outputs(kind, now, unix_ms, s.verdicts, watch::REPEATS, "repeats itself"),
@@ -189,6 +198,14 @@ impl Rules {
             }
         }
         self.end(now, unix_ms);
+    }
+
+    fn count_wrong_heads(&mut self, now: u64, more: f64) {
+        self.wrong_heads.retain(|(at, _)| at + WRONG_HEADS_IN > now);
+        if more > 0.0 {
+            self.wrong_heads.push_back((now, more));
+        }
+        self.head_distrusted |= self.wrong_heads.iter().map(|(_, n)| n).sum::<f64>() >= WRONG_HEADS;
     }
 
     fn read(&self, kind: Kind, s: &Signs, before: &Totals) -> Reading {
@@ -252,6 +269,12 @@ impl Rules {
                 Reading::new(free, needed).when(others.is_some() || free.is_some(), Warning, 0, || match (s.tight_start, others) {
                     (Some((free, needed)), _) => format!("The server started with {} free and needs {}, a reserve included.", gib(free), gib(needed)),
                     (None, n) => format!("The server started while other programs used the GPU ({}).", n.unwrap_or(0)),
+                })
+            }
+            Kind::HeadScreenWrong if self.head_distrusted => {
+                let wrong = s.totals.head_wrong;
+                Reading::new(wrong, None).when(true, Critical, 0, || {
+                    format!("The full head did not confirm {wrong} tokens that the screen let through, {WRONG_HEADS} or more of them within a minute. The server counts as not ready until it is started again.")
                 })
             }
             Kind::HeadScreenWrong => {
@@ -541,6 +564,29 @@ mod tests {
         assert_eq!((rules.open(), rules.total(Kind::EngineStuck), rules.all().len()), (0, 1, 1));
         rules.second(16 * SECOND, T + 11_000, &bad);
         assert_eq!((rules.active(Kind::EngineStuck), rules.total(Kind::EngineStuck), rules.all().len()), (1, 2, 2));
+    }
+
+    #[test]
+    fn a_head_screen_that_was_wrong_three_times_in_a_minute_stays_in_doubt() {
+        // The seconds at which one more token was wrong; whether the warning is open at 19, 20 and 1,000 s.
+        for (wrong, open) in [
+            (&[10][..], [true, false, false]),
+            (&[10, 11], [true, true, false]),
+            (&[10, 30, 70, 90, 130], [true, false, false]),
+            (&[10, 30, 69], [true, false, true]),
+            (&[10, 10, 10], [true, true, true]),
+        ] {
+            let mut rules = Rules::default();
+            let mut seen = vec![];
+            for i in 0..=1_000 {
+                let head_wrong = wrong.iter().filter(|at| **at <= i).count() as f64;
+                rules.second(i * SECOND, T + 1000 * i, &Signs { totals: Totals { head_wrong, ..Totals::default() }, ..Signs::default() });
+                if [19, 20, 1_000].contains(&i) {
+                    seen.push(rules.is_open(Kind::HeadScreenWrong));
+                }
+            }
+            assert_eq!(seen, open, "wrong at {wrong:?}");
+        }
     }
 
     #[test]

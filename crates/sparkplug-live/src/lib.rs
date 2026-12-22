@@ -325,7 +325,8 @@ impl Live {
         self.shared.sampler().rules()
     }
 
-    /// Why this server should get no requests; empty if it should.
+    /// Why this server should get no requests; empty if it should. A wrong token of the head screen is a reason for ten seconds; three
+    /// of them within a minute are one until the server is started again.
     pub fn not_ready(&self) -> Vec<String> {
         let sampler = self.shared.sampler();
         let bad = [Kind::EngineStuck, Kind::HeadScreenWrong, Kind::WeightsDamaged].into_iter().filter(|k| sampler.is_open(*k));

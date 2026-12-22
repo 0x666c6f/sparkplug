@@ -38,6 +38,8 @@ All notable changes to this project are documented in this file. The format is b
   the INT4 release instead. Artifacts made that way still open.
 - The warning `gpu_throttled` of `sparkplug-live`, and the finding of that name in a diagnostic bundle, leave out the
   software power limit, which many discrete GPUs reach under full load. `/metrics` still has it as a reason.
+- `sparkplug-live` holds a server for not ready until its next start once the head screen was wrong about three tokens
+  within a minute. After a single one it is ready again in ten seconds, as before.
 
 ### Fixed
 
