@@ -7,6 +7,7 @@ members = [
     "crates/sparkplug-models",
     "crates/sparkplug-ssd-cache",
     "crates/sparkplug-server",
+    "crates/sparkplug-otlp",
     "crates/sparkplug-cli",
     "crates/sparkplug-exl3",
     "crates/sparkplug-grammar",

@@ -10,10 +10,12 @@ mod hist;
 mod jsonl;
 mod meminfo;
 mod ring;
+mod shape;
+mod trace;
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, Sender, SyncSender};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -22,11 +24,14 @@ pub use hist::{us_to_secs, HistSnapshot, Histogram, Quantiles, BATCH_BUCKETS, LA
 pub use jsonl::FlightRecorder;
 pub use meminfo::MemInfo;
 pub use ring::{Span, SpanKind, SpanRing, StepShapeWord};
+use shape::ShapeTable;
+pub use shape::{DraftSource, ShapeSteps};
+pub use trace::{Field, TraceContext, TraceExport};
 
 use crate::profile::{ProfileResolution, ResolvedProfile};
 
-/// Draft positions tracked by the MTP counters (K ≤ 2).
-pub const MTP_POSITIONS: usize = 2;
+/// Draft positions counted: a window holds the request's last token and up to seven drafts.
+pub const MTP_POSITIONS: usize = 7;
 
 /// What a number was measured under. K = 0 lossless numbers are never mixed with the others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
@@ -251,8 +256,14 @@ fn json_f64(v: f64) -> String {
     }
 }
 
-/// One span as a JSON object.
+/// One record of the ring as a JSON object: a span, or the trace context of a request.
 pub fn span_json(s: &Span) -> String {
+    if let Some(c) = s.trace_context() {
+        return format!(
+            "{{\"type\":\"trace_parent\",\"t_us\":{},\"request\":{},\"trace_id\":\"{:032x}\",\"span_id\":\"{:016x}\",\"sampled\":{}}}",
+            s.start_us, s.request, c.trace_id, c.span_id, c.sampled
+        );
+    }
     let mut o = format!(
         "{{\"type\":\"span\",\"kind\":\"{}\",\"t_us\":{},\"dur_us\":{},\"request\":{},\"slot\":{},\"mode\":\"{}\"",
         s.kind.name(),
@@ -262,29 +273,12 @@ pub fn span_json(s: &Span) -> String {
         s.slot,
         Mode::from_code(s.mode).name()
     );
-    let a = s.args;
-    let _ = match s.kind {
-        SpanKind::QueueWait => write!(o, ",\"prompt_tokens\":{}", a[0]),
-        SpanKind::Restore => write!(
-            o,
-            ",\"cached_tokens\":{},\"shared_prefix\":{},\"prompt_tokens\":{},\"cache\":\"{}\"",
-            a[0],
-            a[1],
-            a[2],
-            CacheOutcome::from_code(a[3]).name()
-        ),
-        SpanKind::PrefillChunk => write!(o, ",\"start\":{},\"rows\":{},\"index\":{}", a[0], a[1], a[2]),
-        SpanKind::FirstToken => write!(o, ",\"position\":{}", a[0]),
-        SpanKind::DecodeStep => {
-            let w = StepShapeWord::unpack(a[1]);
-            write!(
-                o,
-                ",\"position\":{},\"batch\":{},\"graph_batch\":{},\"k\":{},\"rows\":{},\"n_emit\":{},\"n_acc\":{},\"candidates\":{}",
-                a[0], w.batch, w.graph_batch, w.k, w.rows, w.n_emit, w.n_acc, a[2]
-            )
-        }
-        SpanKind::BatchStep => write!(o, ",\"batch\":{},\"graph_batch\":{},\"k\":{}", a[0], a[1], a[2]),
-    };
+    for (name, v) in s.fields() {
+        let _ = match v {
+            Field::Int(n) => write!(o, ",\"{name}\":{n}"),
+            Field::Name(n) => write!(o, ",\"{name}\":\"{n}\""),
+        };
+    }
     o.push('}');
     o
 }
@@ -344,6 +338,7 @@ pub struct Telemetry {
     cached_tokens: AtomicU64,
     mtp_drafted: [AtomicU64; MTP_POSITIONS],
     mtp_accepted: [AtomicU64; MTP_POSITIONS],
+    by_shape: ShapeTable,
     decode_steps: AtomicU64,
     committed_tokens: AtomicU64,
     head_candidates: AtomicU64,
@@ -356,7 +351,10 @@ pub struct Telemetry {
     sampler_steps: [AtomicU64; 2],
     state: [AtomicU64; 9],
     records: OnceLock<Sender<RequestRecord>>,
+    /// The trace exporter's records. Bounded: a full channel drops the record.
+    trace_records: OnceLock<SyncSender<RequestRecord>>,
     records_dropped: AtomicU64,
+    pub trace_export: TraceExport,
     /// Gauges the embedding binary sets at start-up (cold-start stages, weight bytes by tier).
     startup: Mutex<Vec<StartupGauge>>,
 }
@@ -405,6 +403,7 @@ impl Telemetry {
             cached_tokens: AtomicU64::new(0),
             mtp_drafted: Default::default(),
             mtp_accepted: Default::default(),
+            by_shape: ShapeTable::new(cfg.enabled),
             decode_steps: AtomicU64::new(0),
             committed_tokens: AtomicU64::new(0),
             head_candidates: AtomicU64::new(0),
@@ -415,7 +414,9 @@ impl Telemetry {
             sampler_steps: Default::default(),
             state: Default::default(),
             records: OnceLock::new(),
+            trace_records: OnceLock::new(),
             records_dropped: AtomicU64::new(0),
+            trace_export: TraceExport::default(),
             startup: Mutex::new(Vec::new()),
         }
     }
@@ -475,20 +476,43 @@ impl Telemetry {
         }
     }
 
-    /// One decode step of one slot.
+    /// One decode step of one slot, whose drafts, if any, are the MTP drafter's.
     #[allow(clippy::too_many_arguments)]
     pub fn step(&self, mode: Mode, request: u64, slot: u32, start: Instant, dur: Duration, position: u64, shape: StepShapeWord, candidates: u64) {
+        let source = if shape.k > 0 { DraftSource::Mtp } else { DraftSource::None };
+        self.step_from(source, mode, request, slot, start, dur, position, shape, candidates);
+    }
+
+    /// One decode step of one slot, with who proposed its `shape.k` drafts. The `mtp_*` counters
+    /// take the MTP drafter's only.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_from(
+        &self,
+        source: DraftSource,
+        mode: Mode,
+        request: u64,
+        slot: u32,
+        start: Instant,
+        dur: Duration,
+        position: u64,
+        shape: StepShapeWord,
+        candidates: u64,
+    ) {
         if !self.enabled {
             return;
         }
-        self.span(SpanKind::DecodeStep, mode, request, slot, start, dur, [position, shape.pack(), candidates, 0]);
-        self.decode_step.observe(dur.as_micros() as u64);
+        let us = dur.as_micros() as u64;
+        self.span(SpanKind::DecodeStep, mode, request, slot, start, dur, [position, shape.pack(), candidates, source as u64]);
+        self.decode_step.observe(us);
+        self.by_shape.observe(source, shape, us);
         self.decode_steps.fetch_add(1, Relaxed);
         self.committed_tokens.fetch_add(1 + shape.n_acc as u64, Relaxed);
-        let (d, a) = mtp_observe(shape.k, shape.n_acc);
-        for p in 0..MTP_POSITIONS {
-            self.mtp_drafted[p].fetch_add(d[p] as u64, Relaxed);
-            self.mtp_accepted[p].fetch_add(a[p] as u64, Relaxed);
+        if source == DraftSource::Mtp {
+            let (d, a) = mtp_observe(shape.k, shape.n_acc);
+            for p in 0..MTP_POSITIONS {
+                self.mtp_drafted[p].fetch_add(d[p] as u64, Relaxed);
+                self.mtp_accepted[p].fetch_add(a[p] as u64, Relaxed);
+            }
         }
     }
 
@@ -540,7 +564,14 @@ impl Telemetry {
         }
     }
 
-    /// Folds a finished request into the counters and hands it to the flight recorder, if any.
+    /// Notes that `request` belongs to a trace of its caller. For the thread that submits it,
+    /// before the engine can see it, so that the note comes before the request's spans.
+    pub fn trace_parent(&self, request: u64, caller: TraceContext) {
+        self.span(SpanKind::TraceParent, Mode::default(), request, 0, Instant::now(), Duration::ZERO, caller.to_args());
+    }
+
+    /// Folds a finished request into the counters and hands it to the readers of the records: the
+    /// trace exporter and the flight recorder, if any. Waits for neither.
     pub fn finish_request(&self, r: RequestRecord) {
         if !self.enabled {
             return;
@@ -557,6 +588,11 @@ impl Telemetry {
         }
         if r.completion_tokens > 1 {
             self.tpot.observe(r.tpot_us);
+        }
+        if let Some(tx) = self.trace_records.get() {
+            if tx.try_send(r.clone()).is_err() {
+                self.records_dropped.fetch_add(1, Relaxed);
+            }
         }
         if let Some(tx) = self.records.get() {
             if tx.send(r).is_err() {
@@ -588,6 +624,15 @@ impl Telemetry {
     /// Connects the flight recorder's channel; only one recorder per engine.
     pub(crate) fn attach(&self, tx: Sender<RequestRecord>) -> bool {
         self.records.set(tx).is_ok()
+    }
+
+    /// The records of finished requests for a trace exporter, which reads their spans from
+    /// [`Telemetry::ring`]: a request's are all there when its record is. At most `unread` records
+    /// wait; the engine drops the next one rather than wait for room. `None` when an exporter has
+    /// them already.
+    pub fn attach_exporter(&self, unread: usize) -> Option<Receiver<RequestRecord>> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(unread);
+        self.trace_records.set(tx).is_ok().then_some(rx)
     }
 
     pub fn requests_by_mode(&self, m: Mode) -> u64 {
@@ -627,6 +672,10 @@ impl Telemetry {
         } else {
             self.committed_tokens.load(Relaxed) as f64 / n as f64
         }
+    }
+    /// Decode steps by streams, K and draft source, for the shapes that ran.
+    pub fn steps_by_shape(&self) -> Vec<ShapeSteps> {
+        self.by_shape.steps()
     }
     pub fn records_dropped(&self) -> u64 {
         self.records_dropped.load(Relaxed)
@@ -689,6 +738,7 @@ impl Telemetry {
         render_hist(out, "decode_step_seconds", "", &self.decode_step.snapshot(), true);
         histogram_header(out, "batch_step_seconds", "The decode steps of one engine tick, over every decoding slot.");
         render_hist(out, "batch_step_seconds", "", &self.batch_step.snapshot(), true);
+        self.by_shape.render(out);
         histogram_header(out, "tpot_seconds", "Mean time per output token after the first, per request.");
         render_hist(out, "tpot_seconds", "", &self.tpot.snapshot(), true);
         histogram_header(out, "batch_size", "Decoding slots per engine tick.");
@@ -711,8 +761,8 @@ impl Telemetry {
         let tok_ratio = if self.prompt_tokens_total() == 0 { 0.0 } else { self.cached_tokens_total() as f64 / self.prompt_tokens_total() as f64 };
         gauge(out, "prefix_cache_token_hit_ratio", "Cached prompt tokens ÷ prompt tokens.", &[(String::new(), format!("{tok_ratio}"))]);
         let pos = |f: &dyn Fn(usize) -> u64| (0..MTP_POSITIONS).map(|p| (format!("{{position=\"{p}\"}}"), f(p))).collect::<Vec<_>>();
-        counter(out, "mtp_drafted_total", "Draft tokens verified, by draft position.", &pos(&|p| self.mtp_drafted(p)));
-        counter(out, "mtp_accepted_total", "Draft tokens accepted, by draft position.", &pos(&|p| self.mtp_accepted(p)));
+        counter(out, "mtp_drafted_total", "Draft tokens of the MTP drafter verified, by draft position.", &pos(&|p| self.mtp_drafted(p)));
+        counter(out, "mtp_accepted_total", "Draft tokens of the MTP drafter accepted, by draft position.", &pos(&|p| self.mtp_accepted(p)));
         gauge(
             out,
             "mean_accepted_tokens",
@@ -779,7 +829,20 @@ impl Telemetry {
             );
         }
         counter(out, "telemetry_spans_total", "Spans written to the flight-recorder ring.", &[(String::new(), self.ring.written())]);
-        counter(out, "telemetry_records_dropped_total", "Request records the flight recorder could not take.", &[(String::new(), self.records_dropped())]);
+        counter(
+            out,
+            "telemetry_records_dropped_total",
+            "Finished requests a reader of the records (flight recorder, trace exporter) did not take.",
+            &[(String::new(), self.records_dropped())],
+        );
+        let x = &self.trace_export;
+        counter(
+            out,
+            "trace_export_spans_total",
+            "Spans of exported traces by what became of them.",
+            &[("{result=\"accepted\"}".into(), x.accepted()), ("{result=\"rejected\"}".into(), x.rejected()), ("{result=\"dropped\"}".into(), x.dropped())],
+        );
+        counter(out, "trace_export_failures_total", "Attempts to reach the trace collector that failed.", &[(String::new(), x.failures())]);
         let startup = self.gauges();
         let mut names: Vec<&'static str> = Vec::new();
         for g in &startup {
@@ -839,11 +902,11 @@ mod tests {
 
     #[test]
     fn mtp_counts_drafts_and_acceptances_by_position() {
-        assert_eq!(mtp_observe(0, 0), ([0, 0], [0, 0]));
-        assert_eq!(mtp_observe(2, 0), ([1, 1], [0, 0]));
-        assert_eq!(mtp_observe(2, 1), ([1, 1], [1, 0]));
-        assert_eq!(mtp_observe(2, 2), ([1, 1], [1, 1]));
-        assert_eq!(mtp_observe(1, 1), ([1, 0], [1, 0]));
+        assert_eq!(mtp_observe(0, 0), ([0; 7], [0; 7]));
+        assert_eq!(mtp_observe(2, 0), ([1, 1, 0, 0, 0, 0, 0], [0; 7]));
+        assert_eq!(mtp_observe(2, 1), ([1, 1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(mtp_observe(1, 1), ([1, 0, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(mtp_observe(7, 5), ([1; 7], [1, 1, 1, 1, 1, 0, 0]));
     }
 
     #[test]
@@ -861,6 +924,27 @@ mod tests {
         t.step(Mode::Speculative, 1, 0, now, Duration::from_micros(9_000), 14, StepShapeWord { rows: 8, ..shape(0, 4) }, 0);
         assert_eq!(t.mean_accepted_tokens(), 3.0, "(3 + 1 + 5) / 3");
         assert_eq!((t.mtp_drafted(0), t.mtp_drafted(1), t.mtp_accepted(0), t.mtp_accepted(1)), (2, 2, 1, 1));
+    }
+
+    /// Drafts of the host move the step and token counts, and say nothing about the MTP drafter.
+    #[test]
+    fn a_step_counts_for_the_source_of_its_drafts() {
+        let t = Telemetry::default();
+        let shape = |k, n_acc| StepShapeWord { batch: 1, graph_batch: 1, k, rows: 1 + k, n_emit: 1 + n_acc, n_acc };
+        let step = |source, s| t.step_from(source, Mode::Speculative, 1, 0, Instant::now(), Duration::from_micros(20_000), 10, s, 0);
+        step(DraftSource::Lookup, shape(5, 4));
+        step(DraftSource::Mtp, shape(2, 1));
+        assert_eq!((0..MTP_POSITIONS).map(|p| t.mtp_drafted(p)).collect::<Vec<_>>(), [1, 1, 0, 0, 0, 0, 0]);
+        assert_eq!((0..MTP_POSITIONS).map(|p| t.mtp_accepted(p)).collect::<Vec<_>>(), [1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(t.mean_accepted_tokens(), 3.5, "(5 + 2) / 2");
+        let by = t.steps_by_shape();
+        assert_eq!(
+            by.iter().map(|s| (s.k, s.source, s.accepted)).collect::<Vec<_>>(),
+            [(2, DraftSource::Mtp, [1, 0, 0, 0, 0, 0, 0]), (5, DraftSource::Lookup, [1, 1, 1, 1, 0, 0, 0])]
+        );
+        let mut spans = vec![];
+        t.ring.read_from(&mut 0, &mut spans);
+        assert!(span_json(&spans[0]).ends_with("\"source\":\"lookup\"}") && span_json(&spans[1]).ends_with("\"source\":\"mtp\"}"));
     }
 
     #[test]
@@ -892,7 +976,7 @@ mod tests {
         assert!(dense.contains("\"runtime_profile\":\"dense\""), "{dense}");
         assert!(j.contains("\"prefill_chunks\":[{\"start\":0,\"rows\":64,\"dur_us\":10},{\"start\":64,\"rows\":86,\"dur_us\":12}]"), "{j}");
         assert!(j.contains("\"itl_us\":{\"count\":3,\"p50\":2,\"p95\":3,\"p99\":3,\"max\":3,\"mean\":2}"), "{j}");
-        assert!(j.contains("\"mtp\":{\"drafted\":[0, 0],\"accepted\":[0, 0]}"), "{j}");
+        assert!(j.contains("\"mtp\":{\"drafted\":[0, 0, 0, 0, 0, 0, 0],\"accepted\":[0, 0, 0, 0, 0, 0, 0]}"), "{j}");
         assert_eq!(json_f64(f64::NAN), "0.0");
         assert_eq!(json_f64(1.25), "1.25");
     }
@@ -903,8 +987,52 @@ mod tests {
         let s = Span { kind: SpanKind::DecodeStep, mode: 0, slot: 1, request: 3, start_us: 100, dur_us: 9, args: [42, w, 0, 0] };
         assert_eq!(
             span_json(&s),
-            "{\"type\":\"span\",\"kind\":\"decode_step\",\"t_us\":100,\"dur_us\":9,\"request\":3,\"slot\":1,\"mode\":\"lossless_k0\",\"position\":42,\"batch\":2,\"graph_batch\":2,\"k\":0,\"rows\":1,\"n_emit\":1,\"n_acc\":0,\"candidates\":0}"
+            "{\"type\":\"span\",\"kind\":\"decode_step\",\"t_us\":100,\"dur_us\":9,\"request\":3,\"slot\":1,\"mode\":\"lossless_k0\",\"position\":42,\"batch\":2,\"graph_batch\":2,\"k\":0,\"rows\":1,\"n_emit\":1,\"n_acc\":0,\"candidates\":0,\"source\":\"none\"}"
         );
+    }
+
+    #[test]
+    fn a_callers_trace_is_a_line_of_its_own_in_the_flight_record() {
+        let t = Telemetry::default();
+        let caller = TraceContext { trace_id: 0x4bf9_2f35_77b3_4da6_a3ce_929d_0e0e_4736, span_id: 0x00f0_67aa_0ba9_02b7, sampled: true };
+        t.trace_parent(7, caller);
+        let mut spans = vec![];
+        t.ring.read_from(&mut 0, &mut spans);
+        assert_eq!(spans[0].trace_context(), Some(caller));
+        assert_eq!(
+            span_json(&Span { start_us: 100, ..spans[0] }),
+            "{\"type\":\"trace_parent\",\"t_us\":100,\"request\":7,\"trace_id\":\"4bf92f3577b34da6a3ce929d0e0e4736\",\"span_id\":\"00f067aa0ba902b7\",\"sampled\":true}"
+        );
+    }
+
+    /// A reader that never reads costs its own records, not the engine's time: `finish_request`
+    /// would hang here if it waited for room.
+    #[test]
+    fn a_stuck_exporter_loses_records_and_holds_up_nobody() {
+        let t = Telemetry::default();
+        let rx = t.attach_exporter(4).unwrap();
+        assert!(t.attach_exporter(4).is_none(), "one exporter per engine");
+        for request in 0..1_000 {
+            t.finish_request(RequestRecord { request, ..Default::default() });
+        }
+        assert_eq!((t.requests_by_mode(Mode::LosslessK0), t.records_dropped()), (1_000, 996));
+        assert_eq!(rx.try_iter().map(|r| r.request).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        t.finish_request(RequestRecord { request: 1_000, ..Default::default() });
+        assert_eq!(rx.try_recv().unwrap().request, 1_000, "room again");
+        drop(rx);
+        t.finish_request(RequestRecord::default());
+        assert_eq!(t.records_dropped(), 997, "an exporter that is gone");
+    }
+
+    #[test]
+    fn the_flight_recorder_and_an_exporter_both_get_every_record() {
+        let t = Telemetry::default();
+        let (tx, recorder) = std::sync::mpsc::channel();
+        assert!(t.attach(tx));
+        let exporter = t.attach_exporter(16).unwrap();
+        (0..3).for_each(|request| t.finish_request(RequestRecord { request, ..Default::default() }));
+        let ids = |rx: &Receiver<RequestRecord>| rx.try_iter().map(|r| r.request).collect::<Vec<_>>();
+        assert_eq!((ids(&recorder), ids(&exporter), t.records_dropped()), (vec![0, 1, 2], vec![0, 1, 2], 0));
     }
 
     #[test]

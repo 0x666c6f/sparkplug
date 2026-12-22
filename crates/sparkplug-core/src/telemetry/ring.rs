@@ -17,10 +17,13 @@ pub enum SpanKind {
     /// Last prompt row's head + first sample. `args`: position.
     FirstToken = 3,
     /// One decode step of one slot. `args`: position, packed shape (see [`StepShapeWord`]),
-    /// head candidates.
+    /// head candidates, `DraftSource` code.
     DecodeStep = 4,
     /// The decode steps of one engine tick, over every decoding slot. `args`: batch size, graph batch, K.
     BatchStep = 5,
+    /// The caller's trace context of a request: a note, not a span of time. `args`: trace id (high
+    /// and low half), span id, 1 when the caller samples.
+    TraceParent = 6,
 }
 
 impl SpanKind {
@@ -32,12 +35,12 @@ impl SpanKind {
             SpanKind::FirstToken => "first_token",
             SpanKind::DecodeStep => "decode_step",
             SpanKind::BatchStep => "batch_step",
+            SpanKind::TraceParent => "trace_parent",
         }
     }
     fn from_code(c: u8) -> Option<SpanKind> {
-        [SpanKind::QueueWait, SpanKind::Restore, SpanKind::PrefillChunk, SpanKind::FirstToken, SpanKind::DecodeStep, SpanKind::BatchStep]
-            .get(c as usize)
-            .copied()
+        use SpanKind::*;
+        [QueueWait, Restore, PrefillChunk, FirstToken, DecodeStep, BatchStep, TraceParent].get(c as usize).copied()
     }
 }
 
