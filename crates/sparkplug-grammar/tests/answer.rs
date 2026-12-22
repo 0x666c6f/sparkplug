@@ -768,12 +768,25 @@ fn an_answer_goes_on_with_what_the_prompt_has_of_it() {
         assert!(row == mask && step.late() == late + 2, "after {}", show(tokens));
     }
 
-    // Any text goes on with any text, and the beginning of a text is none of a call.
+    // Any text goes on with any text, reasoning too, and the beginning of a text is none of a call.
     let free = Request::new(None, vec![("get", None)], 1);
     assert!(free.rules.begin(AnswerStart::Text).unwrap().resume("Oslo is"));
-    for start in [AnswerStart::Reasoning, AnswerStart::Name, AnswerStart::Arguments("get")] {
+    let mut answer = begin(AnswerStart::Reasoning);
+    assert!(answer.resume("Oslo is") && answer.commit(&encode(r#"cold.[/THINK]{"city": "Oslo"}[END]"#)) && answer.is_ended());
+    for start in [AnswerStart::Name, AnswerStart::Arguments("get")] {
         assert!(!begin(start).resume("Oslo") && begin(start).resume(""));
     }
+}
+
+#[test]
+fn a_session_can_be_written_to_a_log() {
+    // As part of a request, say: with the way it has come, and without the vocabulary.
+    let request = Request::new(of(PLACE), vec![("get", of(PLACE))], 1);
+    let mut answer = request.rules.begin(AnswerStart::Text).unwrap();
+    assert!(answer.commit(&encode(r#"{"city": "Os"#)));
+    let written = format!("{answer:?}");
+    assert!(written.contains(&format!("VocabMaskIndex {{ tokens: {}, .. }}", index().tokens())), "{written}");
+    assert!(written.len() < 10_000, "{} bytes", written.len());
 }
 
 #[test]

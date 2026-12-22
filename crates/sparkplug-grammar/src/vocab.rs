@@ -13,6 +13,7 @@ use crate::grammar::Grammar;
 use crate::state::GrammarState;
 use crate::text::{after, BROKEN, CLOSED, PLAIN, STATES};
 use crate::NONE;
+use std::fmt;
 use std::ops::Range;
 
 /// Bits of a token number. The others hold the characters before a closing quote.
@@ -328,7 +329,6 @@ fn closes_a_string(bytes: &[u8]) -> bool {
 ///
 /// It does not depend on the grammar: one index serves all requests. It is made once per
 /// vocabulary, and nothing it does afterwards allocates.
-#[derive(Debug)]
 pub struct VocabMaskIndex {
     /// The bytes of all tokens, and where those of each begin.
     bytes: Vec<u8>,
@@ -340,6 +340,14 @@ pub struct VocabMaskIndex {
     /// By state of the string automaton.
     inside: Vec<Inside>,
     openings: Vec<Inside>,
+}
+
+/// Its size alone. Sessions have the index in them, and requests have sessions: whoever writes one of
+/// them to a log does not mean the vocabulary.
+impl fmt::Debug for VocabMaskIndex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VocabMaskIndex").field("tokens", &self.tokens()).finish_non_exhaustive()
+    }
 }
 
 impl VocabMaskIndex {

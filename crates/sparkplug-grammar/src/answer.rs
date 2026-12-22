@@ -225,8 +225,9 @@ impl AnswerSession {
         matches!(self.part, Part::Ended)
     }
 
-    /// Goes on with a text that the prompt has the beginning of. Returns false, and does not move, if
-    /// the text cannot begin like that or if the answer does not begin with a text.
+    /// Goes on with what the prompt has the beginning of: a text, or reasoning, which may be anything.
+    /// Returns false, and does not move, if the text cannot begin like that or if the answer begins with
+    /// a call.
     #[must_use]
     pub fn resume(&mut self, beginning: &str) -> bool {
         self.id = number();
@@ -236,7 +237,7 @@ impl AnswerSession {
                 *begun |= taken && !beginning.is_empty();
                 taken
             }
-            Part::Free { arguments: false } => true,
+            Part::Free { arguments: false } | Part::Reasoning => true,
             _ => beginning.is_empty(),
         }
     }
