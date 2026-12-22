@@ -4,15 +4,19 @@
 //! only fails here and not on a Spark.
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{bin, code, faulty_artifact, fixture, http_get_with, metric, s, stderr, stdout, Server};
+use common::{bin, code, faulty_artifact, fixture, http_get_with, http_post, long_answer, metric, s, stderr, stdout, Server};
 
 const UNIT: &str = include_str!("../../../deploy/systemd/sparkplug.service");
 const ENV_EXAMPLE: &str = include_str!("../../../deploy/systemd/sparkplug.env.example");
+const DASHBOARD: &str = include_str!("../../../deploy/observability/grafana/sparkplug.json");
+const RULES: &str = include_str!("../../../deploy/observability/prometheus/sparkplug.rules.yml");
 const WAIT_READY: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy/systemd/sparkplug-wait-ready");
+
+const GIB: f64 = (1u64 << 30) as f64;
 
 type Env = BTreeMap<String, String>;
 
@@ -113,15 +117,23 @@ fn the_unit_as_shipped_starts_the_server_and_stops_it_cleanly() {
 /// and does what they say.
 #[test]
 fn every_commented_example_works_when_it_is_uncommented() {
-    let trace = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
     let mut env = here(shipped_environment());
     let examples = commented_examples();
     assert!(examples.len() >= 8, "{examples:?}");
     env.extend(examples);
-    // What only the operator can fill in, and a directory the unit creates (`LogsDirectory=`).
+    // What only the operator can fill in, and directories the unit creates (`LogsDirectory=`, `CacheDirectory=`).
     assert_eq!(env.insert("SPARKPLUG_API_KEY".into(), "s3cret".into()).as_deref(), Some(""));
-    let trace_out = trace.path().join("trace.jsonl");
-    env.insert("SPARKPLUG_TRACE_OUT".into(), s(&trace_out).into());
+    let (trace_out, ssd_cache) = (dir.path().join("trace.jsonl"), dir.path().join("prefix"));
+    for (variable, unit_creates, here) in
+        [("SPARKPLUG_TRACE_OUT", "/var/log/sparkplug/", &trace_out), ("SPARKPLUG_SSD_CACHE", "/var/cache/sparkplug/", &ssd_cache)]
+    {
+        let example = env.insert(variable.into(), s(here).into()).unwrap_or_else(|| panic!("no example of {variable}"));
+        assert!(example.starts_with(unit_creates), "{variable}={example}");
+    }
+    assert_eq!((service("LogsDirectory"), service("CacheDirectory")), ("sparkplug", "sparkplug"));
+    // Taken at the start, and this machine has other uses for it.
+    assert!(env.insert("SPARKPLUG_RAM_TIER".into(), "64MiB".into()).is_some());
 
     let srv = Server::try_start(unit_command(&env)).unwrap_or_else(|(code, log)| panic!("serve exits with {code:?}:\n{log}"));
     assert_eq!(srv.get("/v1/models").0, 401, "the API key is on");
@@ -131,6 +143,11 @@ fn every_commented_example_works_when_it_is_uncommented() {
         assert!(models.contains(&format!("\"id\":\"{name}\"")), "SPARKPLUG_EXTRA_ARGS serves both names: {models}");
     }
     assert!(trace_out.exists(), "SPARKPLUG_TRACE_OUT is written");
+    let page = srv.get("/metrics").1;
+    let is = |series: &str| metric(&page, series).unwrap_or_else(|| panic!("no {series} in\n{page}"));
+    assert_eq!(is("sparkplug_ssd_prefix_cache_budget_bytes"), 64.0 * GIB, "SPARKPLUG_SSD_CACHE_BUDGET");
+    assert_eq!(is("sparkplug_ssd_prefix_cache_write_rate_limit_bytes"), GIB / 4.0, "SPARKPLUG_SSD_CACHE_WRITE_RATE");
+    assert_eq!(is("sparkplug_memory_reserve_bytes"), 2.0 * GIB, "SPARKPLUG_MEMORY_RESERVE");
 }
 
 /// A variable `serve` does not read is ignored without a word, so a renamed flag would silently
@@ -152,6 +169,32 @@ fn every_variable_of_the_deployment_is_one_serve_reads() {
         }
         assert!(help.contains(&format!("[env: {name}=")) || help.contains(&format!("[env: {name}]")), "serve reads no {name}:\n{help}");
     }
+}
+
+/// What the dashboard and the alert rules read is on the page of the program. The server's own tests check the
+/// queries (`sparkplug-server`, `--test metrics`); some of the series come from outside that crate.
+#[test]
+fn every_series_the_dashboard_and_the_alerts_read_is_on_the_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut env = here(shipped_environment());
+    env.insert("SPARKPLUG_SSD_CACHE".into(), s(dir.path()).into());
+    let srv = Server::try_start(unit_command(&env)).unwrap_or_else(|(code, log)| panic!("serve exits with {code:?}:\n{log}"));
+    let (status, answer) = http_post(&srv.addr, "/v1/chat/completions", &long_answer(24, false));
+    assert_eq!(status, 200, "{answer}");
+    // The last step of an answer is counted after the answer has gone out.
+    let idle = |page: &str| metric(page, "sparkplug_engine_state{state=\"ready\"}") == Some(1.0);
+    let since = Instant::now();
+    let mut page = srv.get("/metrics").1;
+    while !idle(&page) {
+        assert!(since.elapsed() < Duration::from_secs(20), "the engine is still busy with an answer that has ended");
+        page = srv.get("/metrics").1;
+    }
+    let on_the_page = |series: &str| page.lines().any(|l| l.strip_prefix(series).is_some_and(|rest| rest.starts_with(['{', ' '])));
+    let name = |text: &str| text.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect::<String>();
+    let read: BTreeSet<String> = [DASHBOARD, RULES].iter().flat_map(|file| file.match_indices("sparkplug_").map(|(at, _)| name(&file[at..]))).collect();
+    assert!(read.len() > 40 && read.contains("sparkplug_ssd_prefix_cache_writes_disabled"), "{read:?}");
+    let missing: Vec<&String> = read.iter().filter(|series| !on_the_page(series)).collect();
+    assert!(missing.is_empty(), "{missing:?} are not in\n{page}");
 }
 
 /// The unit's restart rules against the exit codes of API_AND_CLI.md §1.3: what a restart cannot
@@ -244,15 +287,16 @@ fn the_probe_gives_up_when_the_server_dies_while_it_waits() {
     assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
 }
 
-/// The unit's time limits leave room for what they bound: the drain (the grace, then two seconds
-/// for the connections) before SIGKILL, and the readiness probe before the start times out.
+/// The unit's time limits leave room for what they bound: the end of a server before SIGKILL, also of one whose
+/// engine hangs at the worst moment (the grace, ten seconds to save, five for the self-check, two until nobody waits
+/// for the engine any more, and ten for the process to end), and the readiness probe before the start times out.
 #[test]
 fn the_units_time_limits_leave_room_for_what_they_bound() {
     let seconds = |v: &str| v.parse::<u64>().unwrap_or_else(|_| panic!("{v:?} is not a number of seconds"));
     let unit_only: Env = directives("Service", "Environment").into_iter().map(assignment).collect();
     for env in [unit_only, shipped_environment()] {
         let grace = seconds(&env["SPARKPLUG_SHUTDOWN_GRACE"]);
-        assert!(seconds(service("TimeoutStopSec")) > grace + 2, "a drain of {grace} s is cut short");
+        assert!(seconds(service("TimeoutStopSec")) >= grace + 30, "a drain of {grace} s may be cut short");
     }
     let mut probe = service("ExecStartPost").split_whitespace();
     assert_eq!(probe.next(), Some("/opt/sparkplug/bin/sparkplug-wait-ready"));

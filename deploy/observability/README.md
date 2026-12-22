@@ -53,15 +53,19 @@ Critical: nobody is served. Warning: clients notice. Info: worth a look.
 | Alert | Severity | What to do |
 |---|---|---|
 | `SparkplugDown` | critical | `systemctl status sparkplug`, then its journal. The exit codes are in [OPS_DEPLOY.md](../../docs/OPS_DEPLOY.md). |
-| `SparkplugEngineFailed` | critical | Read the fault in the log. A failed engine does not recover: restart the server, unless its supervisor has. |
-| `SparkplugEngineStuck` | critical | Look for a hung device with `nvidia-smi` and `dmesg`, then restart. |
-| `SparkplugRestarts` | warning | The journal has how each run ended. A signal 9 is the kernel's, for want of memory. |
-| `SparkplugRejecting` | warning | Fewer clients, more slots (`--max-concurrency`) or a longer queue (`--queue-capacity`). |
+| `SparkplugEngineFailed` | critical | Read the reason in the log. The server ends itself with exit code 9 and its supervisor starts it again; if the alert stays, restart it by hand. |
+| `SparkplugEngineStuck` | critical | Look for a hung device with `nvidia-smi` and `dmesg`, then restart. A server with `--stall-timeout` (120 s on a GPU) ends itself before this alert. |
+| `SparkplugRestarts` | warning | The journal has how each run ended. A signal 9 is the kernel's, for want of memory; exit code 9 is the server's own, and its last line says why. |
+| `SparkplugRejecting` | warning | Fewer clients, more slots (`--max-concurrency`) or a longer queue (`--queue-capacity`). If `sparkplug_memory_refused_total` grows, the machine is short of memory. |
 | `SparkplugBacklog` | info | As above, before clients are turned away. |
 | `SparkplugStreamsStall` | warning | See "One prefill pass". Running streams wait for each pass of a long prompt; lower `--max-prefill-rows`. |
 | `SparkplugStepSlower` | warning | Look at the shape it names in "Steps by shape". Longer contexts, other load on the machine and a lower clock come before a slower build. |
 | `SparkplugDraftsRejected` | warning | Try the same prompts with `x_mtp_k` 0 and 2. If the text is not to blame, the drafter is broken. |
 | `SparkplugLowMemory` | warning | Find what else uses the unified memory; `--max-context` and `--max-concurrency` set the KV space. |
+| `SparkplugMemoryGrows` | warning | Restart it before the machine runs out, and keep the metrics: a server on a GPU takes all its memory at the start. |
+| `SparkplugSelfCheckOverdue` | warning | `curl -X POST` its `/selfcheck`. If the answer comes, the server was busy; if it does not, the engine hangs. |
+| `SparkplugNoKnownAnswers` | info | Record them once ([OPS_DEPLOY.md](../../docs/OPS_DEPLOY.md) §6). Without them a server that computes nonsense goes on. |
+| `SparkplugSsdCacheNotSaving` | info | Make room on the drive or raise `--ssd-cache-budget`. After a failed write saving resumes with the next start. |
 | `SparkplugHeadScreenWrong` | warning | Serve with `--no-head-screen` and keep the prompt. Only a server with `--head-audit N` can notice. |
 | `SparkplugRecordsLost` | info | The disk of `--trace-out` or the trace exporter is too slow. Serving is not affected. |
 | `SparkplugTracesLost` | info | The collector's address and its own log. Serving is not affected. |
@@ -74,6 +78,7 @@ become the day before.
 
 `cargo test -p sparkplug-server --test metrics` runs a small engine and reads its `/metrics`. Every series, label and
 label value that the dashboard or the rules name must be there, and every query must be one that can match. The test
-is a check of names and labels, not a Prometheus: it does not say whether a threshold is right.
+is a check of names and labels, not a Prometheus: it does not say whether a threshold is right. `cargo test -p
+sparkplug-cli --test deploy` looks for the same names on the page of `sparkplug serve`, which adds some of them.
 
 Edit the dashboard in Grafana, export it with "Export for sharing externally" off, and replace the file.

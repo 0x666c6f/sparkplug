@@ -25,7 +25,7 @@ groups:
           severity: critical
         annotations:
           summary: "The engine on {{ $labels.instance }} has failed"
-          description: "The process is up and answers every request with 503. The log has the device or numeric fault; restart the server."
+          description: "The log has the reason: a fault of the device, an engine that hangs, a wrong answer in the self-check. The server ends itself with exit code 9 within 10 seconds of it, and its supervisor starts it again. If this alert stays, nothing did: restart it."
 
       - alert: SparkplugEngineStuck
         expr: |
@@ -37,7 +37,7 @@ groups:
           severity: critical
         annotations:
           summary: "The engine on {{ $labels.instance }} makes no progress"
-          description: "Requests are active, but no prefill pass and no decode step has ended for 5 minutes. A pass takes 2 to 3 seconds. Look for a hung device (nvidia-smi, dmesg)."
+          description: "Requests are active, but no prefill pass and no decode step has ended for 5 minutes. A pass takes 2 to 3 seconds. A server ends itself after --stall-timeout (120 seconds) of this; that one does not or cannot. Look for a hung device (nvidia-smi, dmesg)."
 
       - alert: SparkplugRestarts
         expr: resets(sparkplug_telemetry_spans_total[1h]) > 1
@@ -55,7 +55,7 @@ groups:
           severity: warning
         annotations:
           summary: "sparkplug on {{ $labels.instance }} turns requests away"
-          description: "The queue is full (429), or the engine is not accepting (503). More slots (--max-concurrency) cost each stream speed, a longer queue (--queue-capacity) costs waiting time."
+          description: "The queue is full or the machine has no memory for another request (429), or the engine is not accepting (503). More slots (--max-concurrency) cost each stream speed, a longer queue (--queue-capacity) costs waiting time. sparkplug_memory_refused_total counts the ones refused for memory."
 
       - alert: SparkplugBacklog
         expr: min_over_time(sparkplug_queue_depth[10m]) > 0
@@ -117,7 +117,42 @@ groups:
           summary: "{{ $labels.instance }} runs out of memory"
           description: "{{ $value | humanizePercentage }} of the unified memory is available. CPU and GPU share it: the kernel drops the weights' page cache next, and then kills processes."
 
+      # Everything a server needs for its requests it takes at the start. What it takes later is lost: 1e9
+      # bytes a day are the 2 GiB of --memory-reserve in two days.
+      - alert: SparkplugMemoryGrows
+        expr: |
+          sparkplug_process_memory_bytes{kind="anonymous"} -
+            min_over_time(sparkplug_process_memory_bytes{kind="anonymous"}[1d]) > 1e9
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "sparkplug on {{ $labels.instance }} takes more and more memory"
+          description: "It holds {{ $value | humanize1024 }}B more than at its lowest within a day. A server of the reference backend takes memory as its slots fill, and then stops; on a device nothing should grow. Restart it before the machine runs out, and keep the metrics."
+
       # ------------------------------------------------------------------------------ is it right
+      # The interval is --self-check-interval, an hour unless it was changed: twice that. A server with the
+      # interval 0 checks itself at the start and on request only; delete this rule for it.
+      - alert: SparkplugSelfCheckOverdue
+        expr: |
+          time() - sparkplug_self_check_last_pass_timestamp_seconds > 7200
+            and sparkplug_self_check_prompts > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Nobody knows whether {{ $labels.instance }} still answers right"
+          description: "The last self-check that passed was {{ $value | humanizeDuration }} ago. A check waits for a free slot like any other request, so the server may just be full; POST /selfcheck asks at once and says how it went."
+
+      - alert: SparkplugNoKnownAnswers
+        expr: sparkplug_self_check_prompts == 0
+        for: 1h
+        labels:
+          severity: info
+        annotations:
+          summary: "{{ $labels.instance }} would not notice wrong answers"
+          description: "It has no known answers to check itself with. sparkplug serve ARTIFACT --self-check-record makes the file of them, beside the artifact."
+
       - alert: SparkplugHeadScreenWrong
         expr: increase(sparkplug_head_audit_disagreements_total[1h]) > 0
         labels:
@@ -126,6 +161,18 @@ groups:
           summary: "The head screen on {{ $labels.instance }} lost a token"
           description: "The audit found steps whose tokens the full head does not sample, and redid them. The steps between two audits went out as they were. Serve with --no-head-screen until it is understood."
 
+      # ----------------------------------------------------------------- does a restart cost nothing
+      - alert: SparkplugSsdCacheNotSaving
+        expr: |
+          sparkplug_ssd_prefix_cache_writes_disabled == 1
+            or increase(sparkplug_ssd_prefix_cache_txns_refused_total[1h]) > 0
+        for: 5m
+        labels:
+          severity: info
+        annotations:
+          summary: "Conversations on {{ $labels.instance }} are not saved on the SSD"
+          description: "The next restart forgets them, and nothing else is lost. Either a write to --ssd-cache failed, and nothing is written until the next start, or there is no room: in --ssd-cache-budget, or on a drive with less than 16 GiB free. The log says which."
+
       # ------------------------------------------------------------------------- does it tell all
       - alert: SparkplugRecordsLost
         expr: increase(sparkplug_telemetry_records_dropped_total[15m]) > 0
@@ -133,7 +180,7 @@ groups:
           severity: info
         annotations:
           summary: "Request records on {{ $labels.instance }} are lost"
-          description: "The flight recorder or the trace exporter does not keep up. The metrics are complete; the flight record or the traces are not."
+          description: "The flight recorder or the trace exporter does not keep up, or the disk of --trace-out is full: after a write that failed nothing more is recorded until the next start. The metrics are complete; the flight record or the traces are not."
 
       - alert: SparkplugTracesLost
         expr: increase(sparkplug_trace_export_spans_total{result!="accepted"}[15m]) > 0
