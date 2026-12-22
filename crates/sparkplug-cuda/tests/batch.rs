@@ -717,6 +717,48 @@ fn the_head_screen_of_a_batch_is_its_entries_screens() {
     }
 }
 
+/// `NUMERIC_FAULT` says whose logits were not numbers: the engine ends that request, and the others go on
+/// (ARCHITECTURE.md §9.4). Whatever head a step has, a NaN raises it in the block of its own entry and in no other.
+#[test]
+fn a_nan_is_the_fault_of_its_own_entry() {
+    let mut b = CudaBackend::new().unwrap();
+    let (v, d, entries, e, cap) = (1040usize, 1088usize, 4usize, 3usize, 256usize);
+    let (h, rows) = (head(&mut b, v, d, 3), entries * e);
+    let screen = SPK_HEAD_SCREEN | SPK_HEAD_RESCORE;
+    for ops in [screen, SPK_HEAD_FULL, SPK_HEAD_FULL | screen] {
+        for bad in 0..=rows {
+            let mut x: Vec<f32> = (0..rows * d).map(|i| noise(i * 31 + 5)).collect();
+            if bad < rows {
+                x[bad * d + 77] = f32::NAN;
+            }
+            let a = SpkHeadArgs {
+                head: h.head,
+                q2_codes: h.codes,
+                q2_params: h.params,
+                x: put(&mut b, &f32_to_bf16_bytes(&x), MemClass::Scratch),
+                logits: put(&mut b, &vec![0u8; rows * v * 4], MemClass::Scratch),
+                approx: put(&mut b, &vec![0u8; rows * v * 4], MemClass::Scratch),
+                cand_ids: put(&mut b, &vec![0u8; rows * cap * 4], MemClass::Scratch),
+                cand_logits: put(&mut b, &vec![0u8; rows * cap * 4], MemClass::Scratch),
+                ctl: put(&mut b, &control_blocks(entries), MemClass::Control),
+                margin: 1.5,
+                min_rank: 16,
+                ops,
+                rows: rows as u32,
+                cap: cap as u32,
+                row_sel: SPK_ROWS_ALL,
+                entry_rows: e as u32,
+                ..Default::default()
+            };
+            launch(&mut b, KernelCall::HeadScreen(&a), false);
+            let ctl = read(&mut b, a.ctl, entries * SpkStepCtl::BYTES);
+            let faulty = |i: &usize| SpkStepCtl::from_bytes(&ctl[i * SpkStepCtl::BYTES..][..SpkStepCtl::BYTES]).flags_out & CTL_NUMERIC_FAULT != 0;
+            let own: &[usize] = if bad < rows { &[bad / e] } else { &[] };
+            assert_eq!((0..entries).filter(faulty).collect::<Vec<_>>(), own, "ops {ops:#x}, a NaN in row {bad} of {rows}");
+        }
+    }
+}
+
 /// L1's screen of the draft head: one row per entry, the pick into a field of every control block.
 #[test]
 fn the_draft_screen_of_a_batch_is_its_entries_screens() {
