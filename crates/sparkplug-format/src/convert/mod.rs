@@ -1,5 +1,4 @@
-//! `sparkplug convert` (WEIGHT_FORMAT.md §8): inventory → plan → transform + write → seal → verify
-//! → publish.
+//! `sparkplug convert` (WEIGHT_FORMAT.md §8): inventory → plan → transform + write → seal → verify.
 pub mod inspect;
 pub mod inventory;
 pub mod plan;

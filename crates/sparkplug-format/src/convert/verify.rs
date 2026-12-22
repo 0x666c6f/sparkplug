@@ -84,6 +84,18 @@ fn bad(m: String) -> FormatError {
     FormatError::Checksum(m)
 }
 
+/// The provenance has an entry for every tensor the converter wrote. One without its tensor is what
+/// remains of a pair that an artifact may lack (`contents`) but this one had.
+fn check_provenance(art: &Artifact, json: &[u8]) -> Result<(), FormatError> {
+    let v: serde_json::Value = serde_json::from_slice(json).map_err(|e| FormatError::Invalid(format!("META_PROVENANCE: {e}")))?;
+    let stored: HashSet<&str> = art.tensors.iter().map(|t| t.name.as_str()).collect();
+    let written = v["per_tensor"].as_array().into_iter().flatten().filter_map(|e| e["name"].as_str());
+    match written.into_iter().find(|n| !stored.contains(n)) {
+        Some(n) => Err(FormatError::Invalid(format!("tensors missing: {n}, which META_PROVENANCE lists"))),
+        None => Ok(()),
+    }
+}
+
 /// Deterministic sample of row indices: first, last, and a stride walk.
 fn sample_rows(n: usize, k: usize, salt: u64) -> Vec<usize> {
     let want = (4096 / k.max(1)).clamp(1, n);
@@ -119,18 +131,6 @@ fn source_row(ck: &Checkpoint, parts: &[String], r: usize) -> Result<Vec<f32>, F
         base += n;
     }
     Err(FormatError::Invalid(format!("row {r} beyond the sources")))
-}
-
-/// The provenance has an entry for every tensor the converter wrote. One without its tensor is what
-/// remains of a pair that an artifact may lack (`contents`) but this one had.
-fn check_provenance(art: &Artifact, json: &[u8]) -> Result<(), FormatError> {
-    let v: serde_json::Value = serde_json::from_slice(json).map_err(|e| FormatError::Invalid(format!("META_PROVENANCE: {e}")))?;
-    let stored: HashSet<&str> = art.tensors.iter().map(|t| t.name.as_str()).collect();
-    let written = v["per_tensor"].as_array().into_iter().flatten().filter_map(|e| e["name"].as_str());
-    match written.into_iter().find(|n| !stored.contains(n)) {
-        Some(n) => Err(FormatError::Invalid(format!("tensors missing: {n}, which META_PROVENANCE lists"))),
-        None => Ok(()),
-    }
 }
 
 /// Verifies an artifact. With `sources`, also re-derives a sample of every tensor.
