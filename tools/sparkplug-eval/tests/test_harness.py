@@ -27,6 +27,7 @@ sys.path[:0] = [str(TOOLS), str(HERE)]
 
 import batched_gsm8k as gsm8k  # noqa: E402
 import evalkit as kit  # noqa: E402
+import needle_suite as needle  # noqa: E402
 import openai_parity as parity  # noqa: E402
 from mock_openai import FAULTS, MAIN_LACKS, MockServer  # noqa: E402
 
@@ -465,6 +466,25 @@ class TargetTest(unittest.TestCase):
 
 
 class ReportTest(HarnessTest):
+    def test_the_envelope_is_prod_benchs_and_holds_no_key(self):
+        with MockServer(api_key="sekrit") as server:
+            args = ("--url", server.url, "--api-key", "sekrit", "--out-dir", self.scratch / "out", "--label", "mine")
+            self.assertEqual(self.run_tool(needle, *args, "--contexts", "1k", "--depths", "50"), kit.OK)
+            again = self.run_tool(needle, *args, "--contexts", "1k", "--depths", "50")
+            self.assertEqual((again, "already holds needle.json, needle.md" in self.err), (kit.USAGE, True))
+            self.assertEqual(self.run_tool(needle, *args, "--contexts", "1k", "--depths", "0", "--overwrite"), kit.OK)
+        report = self.report("needle")
+        self.assertEqual(list(report), [
+            "tool", "version", "git_sha", "kind", "label", "started_unix", "elapsed_s", "host", "target", "config",
+            "results", "gates",
+        ])
+        self.assertEqual((report["tool"], report["kind"], report["label"]), ("sparkplug-eval", "needle", "mine"))
+        self.assertEqual(report["target"]["build_info"]["git_sha"], "mock")
+        self.assertEqual(set(report["gates"][0]), {"id", "criterion", "value", "verdict", "reason"})
+        self.assertEqual((self.scratch / "out/needle.md").read_text(encoding="utf-8"), self.out)
+        for path in (self.scratch / "out").iterdir():
+            self.assertNotIn("sekrit", path.read_text(encoding="utf-8"))
+
     def test_exit_codes(self):
         passed, failed, unjudged = (kit.Gate("g", "", "", verdict) for verdict in (kit.PASS, kit.FAIL, kit.UNJUDGED))
         for gates, strict, code in (
@@ -731,6 +751,144 @@ class Gsm8kRunTest(HarnessTest):
             code = self.run_gsm8k(server, self.questions(3), "--baseline", base)
             self.assertEqual((code, server.seen), (kit.USAGE, []))
         self.assertIn("two test sets", self.err)
+
+
+# --- Needle -------------------------------------------------------------------------------------
+
+
+def fnv1a64(data: bytes) -> int:
+    value = 0xCBF29CE484222325
+    for byte in data:
+        value = (value ^ byte) * 0x100000001B3 % 2**64
+    return value
+
+
+class NeedleCaseTest(unittest.TestCase):
+    def test_the_rows_are_the_studys(self):
+        # Two of the prompts prod-bench pins by the study's own generator, rebuilt from the rows here.
+        rows = kit.delivery_rows(888)
+        first = (
+            "Write Python asyncio code to retry transient failures with jitter and an overall deadline. Include tests."
+        )
+        third = (
+            "Rédige en français une synthèse pour la direction sur les retards et leurs conséquences financières. "
+            "Cite des dossiers précis."
+        )
+        for task, block, size, pin in (
+            (first, rows[:90], 12478, 0x0F716B95CEBAF7F2),
+            (third, rows[186:288], 14133, 0x2523519457AD4706),
+        ):
+            header = "Delivery service export, chronological order, SLA 2000 ms. One row per shipment."
+            text = "\n".join([task, header, *block, task]).encode()
+            self.assertEqual((len(text), fnv1a64(text)), (size, pin))
+
+    def test_no_row_repeats_at_any_length(self):
+        rows = kit.delivery_rows(5000)
+        self.assertEqual((len(rows), len(set(rows))), (5000, 5000))
+
+    def test_the_needle_is_where_the_depth_says(self):
+        for context, depth, position in (
+            (32000, 0, 0), (32000, 10, 58), (32000, 25, 146), (32000, 50, 291), (32000, 75, 436), (32000, 90, 524),
+            (32000, 100, 582), (64000, 50, 582), (128000, 100, 2327),
+        ):
+            with self.subTest(context=context, depth=depth):
+                case = needle.build(context, depth, 42, 55)
+                lines = case.prompt.split("\n")
+                sentence = f"The archival identifier for project Willow is {case.code}."
+                self.assertEqual((case.position, lines.count(sentence)), (position, 1))
+                self.assertEqual(lines.index(sentence), 1 + position)
+                self.assertEqual(lines[-1], "Return only the archival identifier for project Willow.")
+                self.assertEqual(len(lines), case.rows + 3)
+                self.assertRegex(case.code, "^[0-9a-f]{12}$")
+
+    def test_cases_are_fixed_and_share_no_beginning(self):
+        ask = [(context, depth) for context in (32000, 64000, 128000) for depth in (0, 25, 50, 75, 100)]
+        cases = [needle.build(*one, 42, 55) for one in ask]
+        self.assertEqual(cases, [needle.build(*one, 42, 55) for one in ask])
+        self.assertEqual(len({case.code for case in cases}), 15)
+        self.assertEqual(len({case.prompt[:16] for case in cases}), 15, "or one would find another in the prefix cache")
+        self.assertNotEqual(needle.build(32000, 0, 43, 55).code, cases[0].code)
+
+    def test_lengths_and_depths_as_typed(self):
+        self.assertEqual([needle.size(text) for text in ("32k", "128K", "32768")], [32000, 128000, 32768])
+        self.assertEqual([needle.size_name(size) for size in (32000, 32768)], ["32k", "32768"])
+        self.assertEqual([needle.percent(text) for text in ("0", "12.5", "100%")], [0, 12.5, 100])
+        for bad in ("", "k", "0", "-1", "1.5k", "32m"):
+            self.assertRaises(needle.argparse.ArgumentTypeError, needle.size, bad)
+        for bad in ("", "-1", "101", "half", "nan"):
+            self.assertRaises(needle.argparse.ArgumentTypeError, needle.percent, bad)
+
+
+class NeedleRunTest(HarnessTest):
+    def run_needle(self, server: MockServer, *args) -> int:
+        code = self.run_tool(needle, "--url", server.url, "--out-dir", self.scratch / "out", "--overwrite", *args)
+        self.results = self.report("needle")["results"]
+        return code
+
+    def test_every_length_and_depth(self):
+        with MockServer(max_model_len=200_000) as server:  # the mock's words make more tokens than the real ones
+            self.assertEqual(self.run_needle(server, "--gate"), kit.OK, self.err)
+            body = server.seen[0]
+        self.assertEqual({key: body[key] for key in body if key != "messages"}, {
+            "model": "mock", "temperature": 0.0, "seed": 42, "max_tokens": 1024, "stream": True,
+            "stream_options": {"include_usage": True},
+        })
+        cases = self.results["cases"]
+        self.assertEqual([(c["context"], c["depth"]) for c in cases],
+                         [(k * 1000, d) for k in (32, 64, 128) for d in (0, 25, 50, 75, 100)])
+        found = {(c["outcome"], c["contained"], c["finish_reason"], c["error"]) for c in cases}
+        self.assertEqual(found, {(kit.PASS, True, "stop", None)})
+        for case in cases:
+            self.assertGreater(case["ttft_ms"], 0)
+            self.assertAlmostEqual(case["prefill_tok_s"], case["prompt_tokens"] * 1000 / case["ttft_ms"])
+            self.assertGreater(case["decode_tok_s"], 0)
+        self.assertEqual([(s["exact"], s["cases"]) for s in self.results["summary"]], [(5, 5)] * 3)
+        gates = [gate["id"] for gate in self.report("needle")["gates"]]
+        self.assertEqual(gates, ["needle-32k", "needle-64k", "needle-128k"])
+
+    def test_the_code_with_words_around_it_is_a_miss(self):
+        with MockServer(faults=["needle_missed"]) as server:
+            self.assertEqual(self.run_needle(server, "--contexts", "2k", "--depths", "0,50%"), kit.GATE_FAILED)
+        self.assertEqual([(c["outcome"], c["contained"]) for c in self.results["cases"]], [("miss", True)] * 2)
+        self.assertIn("depth 0 %: miss; depth 50 %: miss", self.out)
+
+    def test_a_budget_too_small_for_the_answer_is_said(self):
+        with MockServer() as server:
+            code = self.run_needle(server, "--contexts", "2k", "--depths", "50", "--max-tokens", 5)
+            self.assertEqual(code, kit.GATE_FAILED)
+        self.assertIn("nothing (cut off by max_tokens)", self.out)
+
+    def test_what_does_not_fit_is_not_judged_and_never_shortened(self):
+        with MockServer(max_model_len=40000) as server:
+            fits = ("--contexts", "2k,64k", "--depths", "50")
+            self.assertEqual(self.run_needle(server, *fits), kit.OK)
+            self.assertEqual(len(server.seen), 1, "the long one is not sent")
+            self.assertEqual(self.run_needle(server, *fits, "--gate"), kit.NOT_JUDGED)
+            self.assertIn("| 64k | – | – |", self.out, "no recall, which is not a recall of zero")
+            self.assertIn("**needle-64k: not judged**: nothing asked", self.out)
+            self.assertIn("the server's context is 40,000 tokens", self.out)
+            # Here the harness thinks that it fits, and the server's own count says no.
+            self.assertEqual(self.run_needle(server, "--contexts", "36k", "--depths", "50", "--gate"), kit.NOT_JUDGED)
+        self.assertRegex(self.results["cases"][0]["error"], r"HTTP 400 context_length_exceeded: prompt is \d+ tokens")
+
+    def test_a_failed_request_is_a_failure(self):
+        with MockServer(faults=["cut_streams"]) as server:
+            self.assertEqual(self.run_needle(server, "--contexts", "2k", "--depths", "50"), kit.GATE_FAILED)
+        self.assertEqual(self.results["cases"][0]["outcome"], "failed")
+        self.assertIn("the connection closed before the reply ended", self.out)
+
+    def test_a_cached_prompt_is_not_passed_off_as_a_cold_one(self):
+        stream = kit.ChatStream(sent=0.0, end=3.0, text_at=[2.0, 3.0])
+        stream.chunks.usage = {
+            "prompt_tokens": 1000, "completion_tokens": 5, "prompt_tokens_details": {"cached_tokens": 600},
+        }
+        case = needle.build(1000, 50, 42, 55)
+        target = kit.Target(kit.Client("http://127.0.0.1:9"), {"id": "m"})
+        with mock.patch.object(kit, "stream_chat", return_value=stream):
+            result = needle.ask(target, case, 16)
+        self.assertEqual((result["cached_tokens"], result["prefill_tok_s"]), (600, 200), "400 tokens in 2 s")
+        page = needle.render(needle.summarize([result]), [result])
+        self.assertIn("1 of 1 prompts were partly in the prefix cache", page)
 
 
 # --- Conformance --------------------------------------------------------------------------------
