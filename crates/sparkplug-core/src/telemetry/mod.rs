@@ -710,9 +710,9 @@ impl Telemetry {
         render_hist(out, "itl_seconds", "", &self.itl.snapshot(), true);
         histogram_header(out, "decode_step_seconds", "One decode step of one slot.");
         render_hist(out, "decode_step_seconds", "", &self.decode_step.snapshot(), true);
-        self.by_shape.render(out);
         histogram_header(out, "batch_step_seconds", "One engine tick over every decoding slot.");
         render_hist(out, "batch_step_seconds", "", &self.batch_step.snapshot(), true);
+        self.by_shape.render(out);
         histogram_header(out, "tpot_seconds", "Mean time per output token after the first, per request.");
         render_hist(out, "tpot_seconds", "", &self.tpot.snapshot(), true);
         histogram_header(out, "batch_size", "Decoding slots per engine tick.");
