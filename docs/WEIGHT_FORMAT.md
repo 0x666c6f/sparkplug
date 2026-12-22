@@ -1363,4 +1363,5 @@ checkpoint: `wide::artifact` draws the weights in the formats they are stored in
 decides which kernel a device runs. The tiny fixture's 64 to 192 columns do not fill the lines of scales that the 4-bit
 path of K03 and the decode path of K06 ask for, nor the blocks of the latter's prefill path; these do. The one thing
 they lack is a head of many rows, which K03 computes in several rounds. The reference backend runs a token of them in
-0.4 to 2 seconds.
+0.4 to 2 seconds in cargo's test profile; the dev profile, which leaves the workspace's own crates unoptimised, took
+15 times as long for Qwen4.
