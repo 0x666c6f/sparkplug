@@ -7,13 +7,26 @@ without the GPU** (another worker had it exclusively). Nothing here was executed
 side is tested; the CUDA side is compiled by nvcc for `sm_121a`, passes the SASS lint of `build.rs`, and
 has device tests that were written and type-checked but not run.
 
+**What became of it (2026-12-22, [M2_NOTES.md](M2_NOTES.md)).** The device tests have run since, and they
+pass. The step on the device uses two of the levers:
+
+- **L1** as it is described here (§3).
+- **L3**, which moved into K09 itself. The entry points and the ring bookkeeping of §5 are gone; what is
+  left of them is the flag `SPK_GDP_FACTOR_COMMIT` (b809f2a).
+
+L2 is not in the step because the stock artifact carries no sparse copy. L4 is not in it because a replayed
+graph gains nothing from the fused entry points (§6). The engine captures its step graphs itself, one a
+step shape, with one entry a decoding slot and no padding ([CUDA_KERNELS.md](CUDA_KERNELS.md) §1.4). It
+does not drive the control memory, graph keys and graph table of §2, and their graph sizes 1, 2, 4 and 8
+are not the engine's. The rest of this document describes the parts as they were built.
+
 | Part | CPU definition and tests | CUDA | Device test |
 |---|---|---|---|
 | Glue: `spk_sg_begin`, `spk_sg_end` | `step_graph/glue.rs` | `kernels/step_graph_ffi.cu` | `tests/m2_glue.rs` (not run) |
 | Control memory, graph keys and policy, graph table | `step_graph/{control,key,table}.rs` | backend-agnostic Rust, runs on any `M2Backend` | covered through the glue test; no end-to-end device run |
 | L1 `spk_m2_draft_head_screen` | `levers/l1_draft_screen.rs` | `kernels/l1_draft_screen.cu` | `tests/m2_l1.rs` (not run) |
 | L2 `spk_m2_mxfp4_w2_sparse` | `levers/l2_sparse_w2.rs` | `kernels/l2_sparse_w2.cu` | `tests/m2_l2.rs` (not run) |
-| L3 `spk_m2_gdp_decode_factor`, `spk_m2_gdp_materialize` | `levers/l3_factor_commit.rs` | `kernels/l3_gdp_factor.cu` | `tests/m2_l3.rs` (not run) |
+| L3, since b809f2a a flag of K09 (§5) | `sparkplug-core/src/reference/k09.rs` | `kernels/k09_decode.cu` | `tests/gdp_factor.rs` |
 | L4 `spk_m2_router_latent`, `spk_m2_dsa_select`, `spk_m2_experts_latent_up` | `levers/l4_fusion.rs`, `levers/sink.rs` | `kernels/l4_fused.cu` | identical by construction (§6) |
 | `M2Backend` for `CudaBackend` | `step_graph/launch.rs` (trait), `step_graph/reference.rs` (`RefM2`) | `step_graph/ffi.rs` | through the tests above |
 
@@ -23,14 +36,14 @@ drafter program on the device, which is not wired yet (§9).
 ## 1. The interface
 
 Everything is additive. `include/sparkplug_cuda.h` is unchanged, its 30 functions keep their meaning and
-`SPK_ABI_VERSION` stays 1. `include/sparkplug_m2.h` declares nine new functions and two new structs:
+`SPK_ABI_VERSION` stays 1. `include/sparkplug_m2.h` declares seven new functions for this (it was nine
+before L3 moved into K09) and two new structs:
 
 | Function | Arguments | Section |
 |---|---|---|
 | `spk_sg_begin`, `spk_sg_end` | `SpkSgArgs` (48 B) | §2 |
 | `spk_m2_draft_head_screen` | `SpkHeadArgs` | §3 |
 | `spk_m2_mxfp4_w2_sparse` | `SpkExpertArgs` | §4 |
-| `spk_m2_gdp_decode_factor`, `spk_m2_gdp_materialize` | `SpkGdpDecodeArgs` | §5 |
 | `spk_m2_router_latent`, `spk_m2_dsa_select`, `spk_m2_experts_latent_up` | two launcher structs each | §6 |
 
 `SpkSgRecord` (128 B, one line) is what the host reads per slot and step. Every other entry point takes
@@ -219,6 +232,13 @@ route are the first knob.
 
 ## 5. L3: factor commit of the GDP state ring (item 9)
 
+**Replaced (b809f2a).** Factor commit is now a flag of K09, `SPK_GDP_FACTOR_COMMIT`, which every step
+program sets; [CUDA_KERNELS.md](CUDA_KERNELS.md) K09 describes it. The entry points, the files
+`levers/l3_factor_commit.rs` and `kernels/l3_gdp_factor.cu` and the test `tests/m2_l3.rs` that this section
+names no longer exist. A later step needs no materialised state: a state on the checkpoint grid is always
+stored in full, and those are the only ones the engine copies out. The section stays because its argument
+for bit identity is still the kernel's.
+
 K09 writes the whole recurrent state of every row to the ring (786 KB per mixer and row for
 NemoChonk-Nano). A draft row's state is read again only if the draft is accepted, and it differs from the
 state before it by a decay and `nh` rank-one updates. With factor commit, row 0 still stores its full state,
@@ -285,13 +305,13 @@ replay, so until the kernels merge, L4's effect on a graph replay is nil; its ef
 
 | File | What |
 |---|---|
-| `include/sparkplug_m2.h` | the nine functions, `SpkSgArgs`, `SpkSgRecord`, constants, layout asserts |
+| `include/sparkplug_m2.h` | the seven functions, `SpkSgArgs`, `SpkSgRecord`, constants, layout asserts |
 | `kernels/step_graph_ffi.cu` | `k_sg_begin`, `k_sg_end`, `spk_m2_abi_table` |
-| `kernels/l1_draft_screen.cu`, `l2_sparse_w2.cu`, `l3_gdp_factor.cu`, `l4_fused.cu` | the lever entry points |
-| `kernels/k09_gdp.cuh`; `k09_gdp.cu`, `k06_experts.cu`, `common.cuh` (additive) | K09's scan shared with L3; K08's reduction shared with L2 |
+| `kernels/l1_draft_screen.cu`, `l2_sparse_w2.cu`, `l4_fused.cu` | the lever entry points |
+| `kernels/k06_experts.cu`, `common.cuh` (additive) | K08's reduction shared with L2 |
 | `src/step_graph/{glue,control,key,table,launch,reference,ffi}.rs` | §1, §2 |
-| `src/levers/{l1_draft_screen,l2_sparse_w2,l3_factor_commit,l4_fusion,sink}.rs` | §3–§6 |
-| `tests/m2_glue.rs`, `tests/m2_l1.rs`, `tests/m2_l2.rs`, `tests/m2_l3.rs` | device tests (feature `cuda`) |
+| `src/levers/{l1_draft_screen,l2_sparse_w2,l4_fusion,sink}.rs` | §3, §4, §6 |
+| `tests/m2_glue.rs`, `tests/m2_l1.rs`, `tests/m2_l2.rs` | device tests (feature `cuda`) |
 
 ## 8. How it was checked
 
@@ -308,6 +328,10 @@ On this branch, without the GPU:
 Not done: any run of a device test, any timing.
 
 ## 9. What is owed, in order
+
+Items 1, 2, 3 and 5 are settled ([M2_NOTES.md](M2_NOTES.md)): the device tests pass, the engine runs
+graphs with the drafter program, the levers were measured in the step, and L3 no longer has the limit of
+item 5. Item 4 was not built (§6).
 
 1. Run the device tests on the GPU: `cargo test -p sparkplug-cuda --features cuda --test m2_glue --test
    m2_l1 --test m2_l2 --test m2_l3`. Each file's header says what it compares; §3–§5 say what to look at
