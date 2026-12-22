@@ -733,56 +733,90 @@ fn an_architecture_without_gdp_state_leaves_the_directory_alone() {
     assert!(report.is_none() && pool.monitor().is_none() && pool.cache().is_none() && !dir.exists());
 }
 
-/// A pool that passes everything through passes on idle work too, for whatever pool is behind it.
+/// The pool behind the SSD prefix cache may keep work for idle time too. It is asked in every call,
+/// and the engine waits no longer than either of the two allows.
 #[test]
-fn a_pool_that_passes_through_leaves_idle_work_to_the_inner_pool() {
-    struct Busy(StateGeometry, u64);
-    impl StatePool for Busy {
-        fn geometry(&self) -> &StateGeometry {
-            &self.0
-        }
-        fn maintain(&mut self, _: &mut dyn Backend) -> Option<Duration> {
-            self.1 = self.1.checked_sub(1)?;
-            Some(Duration::from_millis(self.1))
-        }
-        fn acquire(&mut self, _: &[TokenId], _: CachePolicy, _: &mut dyn Backend) -> Result<SlotLease, StateError> {
-            unimplemented!()
-        }
-        fn commit(&mut self, _: &mut SlotLease, _: &[TokenId], _: Position) {}
-        fn prefill_pass_rows(&self, _: &SlotLease, _: Position, _: u32) -> u32 {
-            unimplemented!()
-        }
-        fn wanted_checkpoints(&self, _: &SlotLease, _: Position, _: u32) -> GridBitmap {
-            unimplemented!()
-        }
-        fn store_checkpoint(&mut self, _: &mut SlotLease, _: Position, _: CheckpointKind, _: u8, _: &mut dyn Backend) -> Result<(), StateError> {
-            unimplemented!()
-        }
-        fn checkpoint_staging(&self) -> Dev {
-            unimplemented!()
-        }
-        fn absorb_checkpoints(&mut self, _: &mut SlotLease, _: &[Position], _: &mut dyn Backend) -> Result<(), StateError> {
-            unimplemented!()
-        }
-        fn release(&mut self, _: SlotLease, _: Outcome) {}
-        fn slot_view(&self, _: &SlotLease) -> SpkSlotView {
-            unimplemented!()
-        }
-        fn stats(&self) -> PoolStats {
-            unimplemented!()
-        }
-        fn history(&self, _: SlotId) -> Vec<TokenId> {
-            unimplemented!()
-        }
-        fn checkpoints(&self, _: SlotId) -> Vec<(Position, CheckpointKind, Dev)> {
-            unimplemented!()
+fn idle_work_of_the_inner_pool_is_not_forgotten() {
+    const HOUR: Duration = Duration::from_secs(3_600);
+    /// Has two units of idle work, and says how long the engine may wait after each.
+    struct Busy(HostStatePool, Vec<Duration>);
+    impl Busy {
+        fn new(g: StateGeometry, device: &mut Device) -> Busy {
+            Busy(HostStatePool::new(g, Setup::default().pool, device).unwrap(), vec![3 * HOUR, HOUR])
         }
     }
-    let g = StateGeometry { recurrent_bytes: 0, ..geometry() };
-    let (mut pool, _) = SsdStatePool::open(Busy(g, 2), Path::new("/nowhere"), &names(&g), Setup::default().ssd).unwrap();
+    impl StatePool for Busy {
+        fn maintain(&mut self, _: &mut dyn Backend) -> Option<Duration> {
+            self.1.pop()
+        }
+        // All else is up to the host pool.
+        fn geometry(&self) -> &StateGeometry {
+            self.0.geometry()
+        }
+        fn acquire(&mut self, prompt: &[TokenId], policy: CachePolicy, sink: &mut dyn Backend) -> Result<SlotLease, StateError> {
+            self.0.acquire(prompt, policy, sink)
+        }
+        fn commit(&mut self, lease: &mut SlotLease, tokens: &[TokenId], upto: Position) {
+            self.0.commit(lease, tokens, upto)
+        }
+        fn prefill_pass_rows(&self, lease: &SlotLease, start: Position, max_rows: u32) -> u32 {
+            self.0.prefill_pass_rows(lease, start, max_rows)
+        }
+        fn wanted_checkpoints(&self, lease: &SlotLease, start: Position, len: u32) -> GridBitmap {
+            self.0.wanted_checkpoints(lease, start, len)
+        }
+        fn store_checkpoint(
+            &mut self,
+            lease: &mut SlotLease,
+            at: Position,
+            kind: CheckpointKind,
+            ring_entry: u8,
+            sink: &mut dyn Backend,
+        ) -> Result<(), StateError> {
+            self.0.store_checkpoint(lease, at, kind, ring_entry, sink)
+        }
+        fn checkpoint_staging(&self) -> Dev {
+            self.0.checkpoint_staging()
+        }
+        fn absorb_checkpoints(&mut self, lease: &mut SlotLease, positions: &[Position], sink: &mut dyn Backend) -> Result<(), StateError> {
+            self.0.absorb_checkpoints(lease, positions, sink)
+        }
+        fn release(&mut self, lease: SlotLease, outcome: Outcome) {
+            self.0.release(lease, outcome)
+        }
+        fn slot_view(&self, lease: &SlotLease) -> SpkSlotView {
+            self.0.slot_view(lease)
+        }
+        fn stats(&self) -> PoolStats {
+            self.0.stats()
+        }
+        fn history(&self, slot: SlotId) -> Vec<TokenId> {
+            self.0.history(slot)
+        }
+        fn checkpoints(&self, slot: SlotId) -> Vec<(Position, CheckpointKind, Dev)> {
+            self.0.checkpoints(slot)
+        }
+    }
     let mut device = Device::new();
-    let asked: Vec<_> = (0..3).map(|_| pool.maintain(&mut device).map(|wait| wait.as_millis())).collect();
-    assert_eq!(asked, [Some(1), Some(0), None]);
+
+    // An architecture without GDP state: there is no other work.
+    let g = StateGeometry { recurrent_bytes: 0, ..geometry() };
+    let inner = Busy::new(g, &mut device);
+    let (mut pool, _) = SsdStatePool::open(inner, Path::new("/nowhere"), &names(&g), Setup::default().ssd).unwrap();
+    assert_eq!([(); 3].map(|_| pool.maintain(&mut device)), [Some(HOUR), Some(3 * HOUR), None]);
+
+    // Here there is, two hours from now: a slot to save.
+    let mut setup = Setup::default();
+    setup.ssd.idle_delay = 2 * HOUR;
+    let (cache, _) = SsdPrefixCache::open_on(Arc::new(SimFs::new()), Path::new(DIR), &names(&geometry()), setup.ssd.clone()).unwrap();
+    let mut pool = SsdStatePool::new(Busy::new(geometry(), &mut device), cache, &setup.ssd).unwrap();
+    let prompt = stream(1, 300);
+    let mut lease = pool.acquire(&prompt, UseAndStore, &mut device).unwrap();
+    pool.commit(&mut lease, &prompt, 300);
+    pool.release(lease, Outcome::Ok);
+    let waits = [(); 3].map(|_| pool.maintain(&mut device).unwrap());
+    assert_eq!(waits[0], HOUR);
+    assert!(waits[1..].iter().all(|w| (HOUR..=2 * HOUR).contains(w)), "{waits:?}");
 }
 
 #[test]
