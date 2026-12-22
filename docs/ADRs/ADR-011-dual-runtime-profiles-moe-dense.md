@@ -303,13 +303,14 @@ B = 1 plan; the request record gained one key and lost none.
 
 **8. The speculation policy is in the profile. What is `--mtp-k` for, then?** It stays what it is: the K
 a request asks for. The profile supplies the bound and the rule that turns a requested K into the K of a
-batch — K for B ≤ 2 under `moe`, ⌊R ÷ B⌋ − 1 under `dense`. A request can always ask for less.
+batch — K for B ≤ 3 and at most 1 beyond under `moe`, ⌊R ÷ B⌋ − 1 under `dense`. A request can always ask
+for less.
 
 **9. Under `dense`, more concurrency means shorter windows. Is that not a regression for each user?** It
 is the trade the operand forces, and it is the right one: at B = 4 four tokens are certain every step,
 where four more draft rows for one slot would add fewer than four expected tokens. Total tok/s rises
-with B; per-request tok/s falls, as it does today when K drops to 0 above two slots. The rule makes the
-exchange rate explicit instead of fixing it at "MTP off above two".
+with B; per-request tok/s falls, as it does under `moe` when K drops to 1 above three slots. The rule
+makes the exchange rate explicit instead of fixing it at "one draft above three".
 
 **10. Why no per-request override?** Because a profile is a set of captured step graphs and a row rule,
 not a sampling parameter. Two profiles in one engine would capture both sets, could not share a batch,

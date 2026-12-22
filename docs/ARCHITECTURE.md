@@ -154,7 +154,7 @@ pub struct EngineParts {
 
 pub struct EngineConfig {
     pub max_context: u32,          // default 131_072; at most 524_288
-    pub default_k: u8,             // 0 | 1 | 2; default 2
+    pub default_k: u8,             // 0..=7, within the model's max_k; default 2
     pub queue_capacity: usize,     // default 8: requests waiting beside the active ones (§7.3)
     pub max_concurrency: u32,      // default 8, 1..=16: requests active at once (ADR-003 revised)
     pub max_prefill_rows: u32,     // default 8_192 (Spark A Track 2: +4.25 % at 8K prefill)
@@ -212,6 +212,9 @@ pub trait ModelArch: Send + Sync + 'static {
     /// was read from the tensors present, so it is the check at open that finds every missing one.
     fn bind(&self, weights: &dyn WeightStore, scratch: &ScratchMap, recipe: RecipeId)
         -> Result<Box<dyn BoundArch>, ArchError>;
+    /// The most slots one step program advances (`StepShape::entries`): 1 unless the architecture says more, because a
+    /// program that overlooks the entries would leave the other slots whatever its scratch held.
+    fn max_step_entries(&self) -> u32 { 1 }
 }
 
 pub trait BoundArch: Send {
@@ -245,7 +248,7 @@ pub struct StateGeometry {
     pub ring_entries: u8,            // max_k + 2, at least 4 (WindowLimits)
 }
 
-pub struct StepShape { pub k: u8, pub head: HeadMode, pub part: StepPart, pub drafter: Drafter }
+pub struct StepShape { pub entries: u8, pub k: u8, pub head: HeadMode, pub part: StepPart, pub drafter: Drafter }   // entries: slots
 pub enum HeadMode { Screen, Full, Audit }               // Audit = Screen plus the full logits, for the host to compare
 pub enum StepPart { Whole, TargetOnly, DraftOnly, HeadOnly }   // Whole = single fused step graph
 pub enum Drafter { Off, Track, Draft(u8) }              // nothing; the MTP block's KV rows only; then n drafts
@@ -408,10 +411,11 @@ pub trait Tokenizer: Send + Sync {
 
 The FIFO queue is the bounded command channel into the engine thread: there is no lock around the model.
 The engine thread admits requests from it in arrival order while fewer than
-`min(max_concurrency, slots)` are active and runs one **tick** at a time: a decode step for every request
-that decodes, then a prefill pass for one that does not yet, or for a few with little to read (§7.3). The decoding requests of a
-tick form one batch (`BatchPlan`: slot ids, graph batch size, MTP K) — continuous batching without a
-separate scheduler thread ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised). With one active
+`min(max_concurrency, slots)` are active and runs one **tick** at a time: a prefill pass for a request whose
+prompt is not read yet, or for a few with little left to read, then a decode step for every request that
+decodes (§7.3). The decoding requests of a tick share as few step programs as their needs allow, a
+`BatchPlan` each (slot ids, window, drafter) — continuous batching without a separate scheduler thread
+([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised). With one active
 request the tick is the **B = 1 fast path**: nothing is re-planned, the control block and slot record are
 rewritten only when the resident request changes. Telemetry is recorded by the engine thread into
 lock-free atomics and a seqlock span ring (< 0.5 % overhead, [ADR-007](ADRs/ADR-007-telemetry.md)). All CUDA calls come from one thread, so no CUDA object is ever shared. The baseline pins

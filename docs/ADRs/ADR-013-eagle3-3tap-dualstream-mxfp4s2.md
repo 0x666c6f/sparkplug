@@ -281,7 +281,8 @@ the converter puts them, and it does not look for `MtpFc3Tap` / `MtpTaps`. A 3-t
 drafts with the fine-tuned block fed `fin`, not `h_fused`. Speculation stays lossless: through
 `sparkplug run`, the K = 2 tokens of a grafted tiny artifact equal its K = 0 tokens (`tests/eagle3_graft.rs`
 in `sparkplug-cli`). But that acceptance is not this drafter's, because the block was trained with its
-fusion. G-TAP3 needs §8.4. K = 3 also needs the engine's bound raised: `--mtp-k` and `x_mtp_k` stop at 2.
+fusion. G-TAP3 needs §8.4. The engine's own bound is no longer in the way of K = 3: `--mtp-k` goes up to 7.
+A request's `x_mtp_k` still stops at 2.
 
 ## 3. Dual-stream MoE ∥ mixer capture
 

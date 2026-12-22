@@ -320,7 +320,7 @@ _Avoid_: batch element, sequence
 The rows of one decode step: the last emitted token followed by the K draft tokens.
 
 **K**:
-The number of draft tokens per step (0, 1 or 2; default 2).
+The number of draft tokens per step (0 to 7; default 2).
 _Avoid_: MTP depth (the checkpoint's `depth` field means something else), speculative length
 
 **Draft**:

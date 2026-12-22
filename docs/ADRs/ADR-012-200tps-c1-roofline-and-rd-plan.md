@@ -530,8 +530,8 @@ with the shipped drafter on lossless levers `[ROOFLINE]`.
   largest bound and the least evidence, so its first step is a census.
 - "≤ 300 µs per block" is a gate at K = 0 and under TP = 2. At K ≥ 2 on one Spark it is below the floor
   of the memory system, and this ADR replaces it there with a residual bar.
-- The glossary's K (0, 1 or 2) grows when E-S1 or E-S3 starts: to 7 with one activation operand, to 15
-  with two. A window is then described by its longest path K and its node count N, never by "depth".
+- The glossary's K goes up to 7 with one activation operand, which `--mtp-k` allows by now, and to 15 with
+  two. A window is described by its longest path K and its node count N, never by "depth".
 - Two measurements become prerequisites of every quality decision: N₀ and D_W25.
 - Unverified, and each named in an experiment: the occupancy model beyond three rows; acceptance beyond
   the second position; sibling co-routing; the cost of a node inside a graph; multi-row weight kernels
