@@ -550,24 +550,50 @@ impl Drop for Run {
     }
 }
 
-/// Validates, renders and submits; `Err` is the response of a request that never ran.
-fn start(s: &AppState, body: &[u8]) -> Result<(Run, Vec<Piece>), ApiError> {
-    let e = s.engine();
-    match e.health() {
-        Health::Ready | Health::Busy => {}
-        Health::Starting => return Err(ApiError::not_ready()),
-        Health::Draining | Health::Stopped => return Err(ApiError::shutting_down()),
-        Health::Failed => return Err(ApiError::engine_failed()),
+/// Whether the server takes a request now.
+fn accepting(s: &AppState) -> Result<(), ApiError> {
+    match s.engine().health() {
+        Health::Ready | Health::Busy => Ok(()),
+        Health::Starting => Err(ApiError::not_ready()),
+        Health::Draining | Health::Stopped => Err(ApiError::shutting_down()),
+        Health::Failed => Err(ApiError::engine_failed()),
     }
-    let (cfg, info) = (s.config(), e.info());
+}
+
+/// A request that was read: what the engine is asked for, and what its answer depends on.
+struct Asked {
+    req: ChatRequest,
+    start: Start,
+    generate: GenerateRequest,
+}
+
+/// Bodies up to this size are read by the worker of the runtime that received them. A larger one
+/// can take up to a second, during which that worker would serve no stream and no health check.
+const READ_IN_PLACE: usize = 16 << 10;
+
+/// Reads a request's body, away from the runtime's workers if it is large.
+async fn read(s: &AppState, body: Bytes) -> Result<Asked, ApiError> {
+    if body.len() <= READ_IN_PLACE {
+        return ask(s, &body);
+    }
+    // The permit goes along: whoever reads needs it until the end, also when nobody waits any more.
+    let permit = s.large_bodies().clone().acquire_owned().await.expect("never closed");
+    let s = s.clone();
+    let read = tokio::task::spawn_blocking(move || {
+        let asked = ask(&s, &body);
+        drop((body, permit));
+        asked
+    });
+    read.await.unwrap_or_else(|e| Err(ApiError::internal(format!("reading the request: {e}"))))
+}
+
+/// Validates the body, lays the prompt out and tokenises it.
+fn ask(s: &AppState, body: &[u8]) -> Result<Asked, ApiError> {
+    let (cfg, info) = (s.config(), s.engine().info());
     let mut req = ChatRequest::parse(body, &Limits { served: &cfg.served_model_names, strict: cfg.strict_requests, vocab_size: info.vocab_size })?;
-    let Prompt { tokens, start } = s.renderer().render(s.tokenizer().as_ref(), &mut req.prompt, req.reasoning_effort)?;
-    // One generated token has to fit after the prompt.
-    let prompt_tokens = tokens.len();
-    if prompt_tokens as u64 + 1 > info.max_context as u64 {
-        return Err(ApiError::context_length_exceeded(prompt_tokens, info.max_context));
-    }
-    let remaining = info.max_context - prompt_tokens as u32;
+    let Prompt { tokens, start } = s.renderer().render(s.tokenizer().as_ref(), &mut req.prompt, req.reasoning_effort, info.max_context)?;
+    req.prompt.messages.clear(); // The tokens are all that is needed of them.
+    let remaining = info.max_context - tokens.len() as u32;
     let mut generate = GenerateRequest::greedy(tokens, req.max_tokens.map_or(remaining, |n| n.min(remaining)));
     generate.sampling = SamplingParams {
         temperature: req.temperature.unwrap_or(cfg.default_temperature),
@@ -581,6 +607,13 @@ fn start(s: &AppState, body: &[u8]) -> Result<(Run, Vec<Piece>), ApiError> {
         logit_bias: req.logit_bias.clone(),
     };
     (generate.k, generate.logprobs, generate.cache) = (req.mtp_k, req.logprobs, req.cache);
+    Ok(Asked { req, start, generate })
+}
+
+/// Submits a request; `Err` is the response of one that never ran.
+fn start(s: &AppState, Asked { req, start, generate }: Asked) -> Result<(Run, Vec<Piece>), ApiError> {
+    let (e, cfg) = (s.engine(), s.config());
+    let prompt_tokens = generate.prompt.len() as u32;
     let mut ids = fresh_seed();
     let meta = Meta {
         id: format!("chatcmpl-{}", random_alphanumeric(&mut ids, 22)),
@@ -610,7 +643,7 @@ fn start(s: &AppState, body: &[u8]) -> Result<(Run, Vec<Piece>), ApiError> {
         generation: Some(generation),
         stream: req.stream,
         include_usage: req.include_usage,
-        prompt_tokens: prompt_tokens as u32,
+        prompt_tokens,
         cached_tokens: 0,
         queue_wait: Duration::ZERO,
         t_submit,
@@ -635,7 +668,11 @@ pub(crate) async fn chat_completions(State(s): State<AppState>, conn: Option<Ext
         Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => return ApiError::request_too_large(s.config().max_body_bytes).into_response(),
         Err(e) => return ApiError::invalid_json(e.body_text()).into_response(),
     };
-    let (run, first) = match start(&s, &body) {
+    let started = match accepting(&s) {
+        Ok(()) => read(&s, body).await.and_then(|asked| start(&s, asked)),
+        Err(e) => Err(e),
+    };
+    let (run, first) = match started {
         Ok(started) => started,
         Err(e) => return e.into_response(),
     };

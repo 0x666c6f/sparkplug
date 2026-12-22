@@ -116,6 +116,15 @@ impl Rendered {
         self.special(close);
     }
 
+    /// The fewest tokens the prompt can be, if none stands for more than `longest` bytes of text.
+    pub fn at_least(&self, longest: usize) -> usize {
+        let tokens = |segment: &Segment| match segment {
+            Segment::Special(_) => 1,
+            Segment::Text(text) => text.len().div_ceil(longest),
+        };
+        self.segments.iter().map(tokens).sum()
+    }
+
     /// The token ids of the prompt. Fails if the tokenizer lacks one of the control tokens.
     pub fn tokens(&self, tokenizer: &dyn Tokenizer) -> Result<Vec<TokenId>> {
         let mut ids = Vec::new();

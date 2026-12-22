@@ -25,6 +25,7 @@ use axum::Router;
 use serde_json::{json, Value};
 use sparkplug_core::engine::{Engine, GenerateRequest, Generation};
 use sparkplug_core::{ChatDialect, Health, Rejected, Tokenizer};
+use tokio::sync::Semaphore;
 
 mod chat;
 mod conn;
@@ -160,7 +161,12 @@ struct Inner {
     started: Instant,
     conn: Arc<ConnCounters>,
     metrics: ServerMetrics,
+    large_bodies: Arc<Semaphore>,
 }
+
+/// Large request bodies read at the same time. Each takes a core, which the engine's thread needs
+/// too, and several times its size in memory.
+const LARGE_BODIES: usize = 4;
 
 /// Accepted connections, and how many got `TCP_NODELAY`.
 #[derive(Debug, Default)]
@@ -186,7 +192,8 @@ impl AppState {
         let specials = Specials::of(tokenizer.as_ref(), info.eos);
         let renderer = Renderer::new(tokenizer.as_ref(), cfg.dialect, info.bos, cfg.default_reasoning_effort);
         let (started, conn, metrics) = (Instant::now(), Arc::default(), ServerMetrics::default());
-        AppState(Arc::new(Inner { engine, source, tokenizer, specials, renderer, cfg, started, conn, metrics }))
+        let large_bodies = Arc::new(Semaphore::new(LARGE_BODIES));
+        AppState(Arc::new(Inner { engine, source, tokenizer, specials, renderer, cfg, started, conn, metrics, large_bodies }))
     }
 
     pub fn connections(&self) -> &ConnCounters {
@@ -217,6 +224,10 @@ impl AppState {
     /// How prompts are laid out for the served model.
     pub fn renderer(&self) -> &Renderer {
         &self.0.renderer
+    }
+
+    pub(crate) fn large_bodies(&self) -> &Arc<Semaphore> {
+        &self.0.large_bodies
     }
 
     pub(crate) fn source(&self) -> &dyn TokenSource {

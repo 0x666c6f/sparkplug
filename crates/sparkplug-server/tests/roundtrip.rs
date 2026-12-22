@@ -194,7 +194,7 @@ async fn conversation(rig: &Rig, seed: u64) -> usize {
 #[tokio::test]
 async fn whatever_the_model_writes_can_be_sent_back() {
     let conversations: u64 = std::env::var("SPARKPLUG_ROUNDTRIPS").ok().map_or(1_500, |n| n.parse().expect("a number of conversations"));
-    let context = || EngineOptions { max_context: 1 << 16, ..Default::default() };
+    let context = || EngineOptions { max_context: 4096, ..Default::default() };
     let mut calls = 0;
     for (i, reasoning_field) in [ReasoningField::Reasoning, ReasoningField::Both].into_iter().enumerate() {
         let stream_granularity = [StreamGranularity::Step, StreamGranularity::Token][i];

@@ -56,6 +56,14 @@ impl ApiError {
         ApiError::bad_request("context_length_exceeded", Some("messages"), format!("prompt is {prompt_tokens} tokens; the context limit is {max_context}"))
     }
 
+    /// [`ApiError::context_length_exceeded`] for a prompt so long that nobody counted its tokens.
+    pub fn context_length_exceeded_by_far(at_least: usize, max_context: u32) -> ApiError {
+        ApiError {
+            message: format!("prompt is at least {at_least} tokens; the context limit is {max_context}"),
+            ..ApiError::context_length_exceeded(at_least, max_context)
+        }
+    }
+
     /// 401.
     pub fn invalid_api_key() -> ApiError {
         ApiError::new(StatusCode::UNAUTHORIZED, "authentication_error", "invalid_api_key", "missing or invalid bearer token")

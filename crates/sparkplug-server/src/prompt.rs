@@ -3,6 +3,8 @@
 //! corpus holds to `mistral_common` — and tokenised with the served tokenizer. What the server
 //! adds is its own: the default reasoning effort (`--default-reasoning-effort`), the state the
 //! output parser starts in (§6.5), and the §6.9 error of a request the template refuses.
+use std::sync::OnceLock;
+
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::{ChatDialect, Tokenizer};
 
@@ -111,6 +113,9 @@ pub struct Renderer {
     bos: TokenId,
     /// The effort of a request that names none; `None`: no effort is rendered for it.
     default_effort: Option<ReasoningEffort>,
+    /// The most bytes one token of the vocabulary stands for; looked up for the first prompt long
+    /// enough to need it.
+    longest_token: OnceLock<usize>,
 }
 
 impl Renderer {
@@ -122,26 +127,64 @@ impl Renderer {
         let settings = if has_settings { SettingsBuilder::nemochonk() } else { SettingsBuilder::none() };
         // `reasoning_effort: "none"` is part of the API (§6.1): it leaves the effort out. So are the
         // server's own answers in the history.
-        Renderer { dialect, template: MistralV15 { settings, effort_none: true, own_answers: true }, bos, default_effort }
+        Renderer { dialect, template: MistralV15 { settings, effort_none: true, own_answers: true }, bos, default_effort, longest_token: OnceLock::new() }
     }
 
     /// Lays `request` out and tokenises it. `effort` is the request's `reasoning_effort`; the
-    /// server's default stands in for an absent one.
-    pub fn render(&self, tokenizer: &dyn Tokenizer, request: &mut template::ChatRequest, effort: Option<ReasoningEffort>) -> Result<Prompt, ApiError> {
-        if self.dialect == ChatDialect::Raw {
-            return self.raw(tokenizer, request);
+    /// server's default stands in for an absent one. A prompt that leaves no room in `max_context`
+    /// for one generated token is refused, and one that cannot leave any is not tokenised.
+    pub fn render(
+        &self,
+        tokenizer: &dyn Tokenizer,
+        request: &mut template::ChatRequest,
+        effort: Option<ReasoningEffort>,
+        max_context: u32,
+    ) -> Result<Prompt, ApiError> {
+        let prompt = if self.dialect == ChatDialect::Raw {
+            self.raw(tokenizer, request, max_context)?
+        } else {
+            self.conversation(tokenizer, request, effort, max_context)?
+        };
+        if prompt.tokens.len() >= max_context as usize {
+            return Err(ApiError::context_length_exceeded(prompt.tokens.len(), max_context));
         }
+        Ok(prompt)
+    }
+
+    fn conversation(
+        &self,
+        tokenizer: &dyn Tokenizer,
+        request: &mut template::ChatRequest,
+        effort: Option<ReasoningEffort>,
+        max_context: u32,
+    ) -> Result<Prompt, ApiError> {
         // The template would give a request without an effort the tokenizer's default; the server's
         // default is the one that counts, so the effort is always spelled out.
         let effort = effort.or(self.default_effort).unwrap_or(ReasoningEffort::None);
         request.reasoning_effort = Some(effort.as_str().to_owned());
         let rendered = self.template.render(request).map_err(render_error)?;
+        self.can_fit(tokenizer, max_context, |longest| rendered.at_least(longest))?;
         let tokens = rendered.tokens(tokenizer).map_err(render_error)?;
         Ok(Prompt { tokens, start: Start::of(&rendered) })
     }
 
+    /// Tokenising takes a second for 32 MiB of text: that is not spent on a prompt whose length alone
+    /// says that it is too long, whatever its tokens are. `at_least(n)`: the fewest tokens it can be
+    /// if none stands for more than `n` bytes.
+    fn can_fit(&self, tokenizer: &dyn Tokenizer, max_context: u32, at_least: impl Fn(usize) -> usize) -> Result<(), ApiError> {
+        // No token stands for less than a byte: that many are the most it can be.
+        if at_least(1) < max_context as usize {
+            return Ok(());
+        }
+        let longest = *self.longest_token.get_or_init(|| (0..tokenizer.vocab_size()).map(|id| tokenizer.token_bytes(id).len()).max().unwrap_or(0).max(1));
+        match at_least(longest) {
+            n if n >= max_context as usize => Err(ApiError::context_length_exceeded_by_far(n, max_context)),
+            _ => Ok(()),
+        }
+    }
+
     /// `ChatDialect::Raw`: `<s>` and the messages' text, one after the other.
-    fn raw(&self, tokenizer: &dyn Tokenizer, request: &template::ChatRequest) -> Result<Prompt, ApiError> {
+    fn raw(&self, tokenizer: &dyn Tokenizer, request: &template::ChatRequest, max_context: u32) -> Result<Prompt, ApiError> {
         if request.tools.as_ref().is_some_and(|t| !t.is_empty()) && request.tool_choice != ToolChoice::None {
             return Err(ApiError::unsupported_parameter("tools", "this model has no chat template for tools"));
         }
@@ -158,6 +201,7 @@ impl Renderer {
                 Message::Assistant { content, .. } => content.iter().for_each(&mut add),
             }
         }
+        self.can_fit(tokenizer, max_context, |longest| 1 + text.len().div_ceil(longest))?;
         let mut tokens = vec![tokenizer.special("<s>").unwrap_or(self.bos)];
         tokenizer.encode(&text, &mut tokens);
         Ok(Prompt { tokens, start: Start::Content })
@@ -255,7 +299,7 @@ pub(crate) mod tests {
 
     fn render_with(t: &ByteTokenizer, default: Option<ReasoningEffort>, body: &str) -> Result<(String, Start), ApiError> {
         let mut req = request(body);
-        let prompt = Renderer::new(t, ChatDialect::MistralV15, 1, default).render(t, &mut req.prompt, req.reasoning_effort)?;
+        let prompt = Renderer::new(t, ChatDialect::MistralV15, 1, default).render(t, &mut req.prompt, req.reasoning_effort, u32::MAX)?;
         Ok((show(t, &prompt.tokens), prompt.start))
     }
 
@@ -410,15 +454,70 @@ pub(crate) mod tests {
             r#"{"model": "m", "messages": [{"role": "system", "content": "S. "}, {"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]},
                 {"role": "assistant", "content": " c", "prefix": true}]}"#,
         );
-        let prompt = raw.render(&t, &mut req.prompt, None).unwrap();
+        let prompt = raw.render(&t, &mut req.prompt, None, 1024).unwrap();
         assert_eq!((show(&t, &prompt.tokens), prompt.start), ("<s>S. ab c".to_string(), Start::Content));
         let mut tools =
             request(r#"{"model": "m", "messages": [{"role": "user", "content": "q"}], "tools": [{"type": "function", "function": {"name": "f"}}]}"#);
-        let e = raw.render(&t, &mut tools.prompt, None).unwrap_err();
+        let e = raw.render(&t, &mut tools.prompt, None, 1024).unwrap_err();
         assert_eq!((e.code, e.param.as_deref()), ("unsupported_parameter", Some("tools")));
         // A tokenizer that does not name <s>: the architecture's BOS.
         let nameless = ByteTokenizer { n_special: 3, specials: vec![] };
         let mut req = request(r#"{"model": "m", "messages": [{"role": "user", "content": "a"}]}"#);
-        assert_eq!(Renderer::new(&nameless, ChatDialect::Raw, 1, None).render(&nameless, &mut req.prompt, None).unwrap().tokens, vec![1, 3 + u32::from(b'a')]);
+        assert_eq!(
+            Renderer::new(&nameless, ChatDialect::Raw, 1, None).render(&nameless, &mut req.prompt, None, 1024).unwrap().tokens,
+            vec![1, 3 + u32::from(b'a')]
+        );
+    }
+
+    /// Bytes are tokens, and so are runs of eight times the same byte.
+    struct Runs(ByteTokenizer);
+
+    impl Tokenizer for Runs {
+        fn encode(&self, text: &str, out: &mut Vec<TokenId>) {
+            let mut bytes = text.as_bytes();
+            while let Some(&b) = bytes.first() {
+                let run = bytes.len() >= 8 && bytes[..8].iter().all(|&x| x == b);
+                out.push(self.0.n_special + b as u32 + if run { 256 } else { 0 });
+                bytes = &bytes[if run { 8 } else { 1 }..];
+            }
+        }
+        fn special(&self, name: &str) -> Option<TokenId> {
+            self.0.special(name)
+        }
+        fn decode_stream(&self) -> Box<dyn sparkplug_core::StreamDecoder> {
+            self.0.decode_stream()
+        }
+        fn is_special(&self, id: TokenId) -> bool {
+            self.0.is_special(id)
+        }
+        fn vocab_size(&self) -> u32 {
+            self.0.vocab_size() + 256
+        }
+        fn token_bytes(&self, id: TokenId) -> Vec<u8> {
+            match id.checked_sub(self.0.vocab_size()) {
+                Some(b) => vec![b as u8; 8],
+                None => self.0.token_bytes(id),
+            }
+        }
+    }
+
+    #[test]
+    fn a_prompt_too_long_whatever_its_tokens_are_is_not_counted() {
+        let t = Runs(tekken_like());
+        for (dialect, around) in [(ChatDialect::MistralV15, 3), (ChatDialect::Raw, 1)] {
+            let r = Renderer::new(&t, dialect, 1, None);
+            let render = |text: &str| {
+                let mut req = request(&format!(r#"{{"model": "m", "messages": [{{"role": "user", "content": "{text}"}}]}}"#));
+                r.render(&t, &mut req.prompt, None, 100).map(|p| p.tokens.len()).map_err(|e| (e.code, e.message))
+            };
+            let refused = |n: usize, how: &str| Err(("context_length_exceeded", format!("prompt is {how}{n} tokens; the context limit is 100")));
+            // The longest tokens there are: one token has to fit after the prompt, and does.
+            assert_eq!(render(&"x".repeat(8 * (99 - around))), Ok(99), "{dialect:?}");
+            // The same length in the shortest tokens is too long, which only tokenising tells.
+            assert_eq!(render(&"xy".repeat(4 * (99 - around))), refused(8 * (99 - around) + around, ""), "{dialect:?}");
+            // One byte more is too long in any tokens.
+            assert_eq!(render(&"x".repeat(8 * (99 - around) + 1)), refused(100, "at least "), "{dialect:?}");
+            assert_eq!(render(&"xy".repeat(4_000)), refused(1_000 + around, "at least "), "{dialect:?}");
+        }
     }
 }
