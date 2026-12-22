@@ -1,4 +1,4 @@
-//! ISO-1…ISO-10: at seam S1, with 4, 8 and 16 slots, every stream is bit for bit the stream it is
+//! ISO-1…ISO-11: at seam S1, with 1, 4, 8 and 16 slots, every stream is bit for bit the stream it is
 //! alone.
 //!
 //! A case is drawn from a seed: how the engine is set up, and more requests than it has slots.
@@ -14,9 +14,10 @@
 //!
 //! **Who picks the windows.** In ISO-1 to ISO-6 the requests do. Every program drafts at their K
 //! (`KPolicy::Fixed`), a request takes the same steps alone and together, and they are compared step by
-//! step. In ISO-7 to ISO-10 the engine does, as it is meant to run: each program has as many drafts as
+//! step. In ISO-7 to ISO-11 the engine does, as it is meant to run: each program has as many drafts as
 //! pay for its slots (`KPolicy::Priced`), host drafters propose windows of their own and say how many
-//! drafts the MTP drafter makes, and constraints cut them and go on with text that is certain. How the
+//! drafts the MTP drafter makes, some requests say what they expect to answer, which is drafted from the
+//! first token on, and constraints cut the drafts and go on with text that is certain. How the
 //! tokens of a request fall into steps then depends on who runs beside it. What each *position* of its
 //! conversation has does not, and that is compared: with the request alone at K = 0, and, for the
 //! drafter, alone at a K of its own.
@@ -585,7 +586,7 @@ fn run(s: &Setup, asks: &[Ask], fault: Option<Fault>, guarded: bool) -> Result<R
         max_concurrency: s.slots,
         step_batch: s.step_batch.min(MAX_STEP_BATCH),
         default_k: s.default_k,
-        k_policy: s.policy,
+        k_policy: s.policy.clone(),
         full_k_batch: MAX_STEP_BATCH,
         queue_capacity: asks.len(),
         max_prefill_rows: s.max_prefill_rows,
@@ -710,6 +711,8 @@ fn run(s: &Setup, asks: &[Ask], fault: Option<Fault>, guarded: bool) -> Result<R
             ("drafts made behind a step", st.mtp_on_demand),
             ("drafts of the hybrid drafter kept", if shipped(asks) { st.host_accepted } else { 0 }),
             ("drafts it had made behind a step", if shipped(asks) { st.mtp_on_demand } else { 0 }),
+            ("drafts from a prediction kept", st.predicted_accepted),
+            ("first steps of several tokens", events.iter().filter(|e| matches!(e.get(1), Some(Event::Tokens { ids, .. }) if ids.len() > 1)).count() as u64),
         ]);
         // The slots were empty: what one of the first requests found there was read by one beside it.
         let shared = |e: &Vec<Event>| matches!(e.first(), Some(Event::Started { cached_tokens: 192.., .. }));
@@ -1074,6 +1077,11 @@ impl Ask {
             1 if some > 0 => self.leaves = Some(some),
             _ => {}
         }
+        if !s.named() && below(r, 3) == 0 {
+            // It says what it expects to answer, and is right but for one token in 25.
+            let expected = self.truth.iter().enumerate().map(|(i, &t)| if i % 25 == 24 { (t + 1) % VOCAB as u32 } else { t });
+            self.request.prediction = expected.collect();
+        }
         alone
     }
 }
@@ -1084,7 +1092,7 @@ fn draw(slots: u32, case: usize, named: bool) -> (Setup, Vec<Ask>, Vec<Alone>) {
     let s = if named { Setup::draw(slots, case, &mut r) } else { Setup::chosen(slots, case, &mut r) };
     let n = slots as usize;
     // Most cases have more requests than slots, some leave slots idle.
-    let (first, more) = if case % 7 == 5 { (n / 2, 0) } else { (n, n / 2) };
+    let (first, more) = if case % 7 == 5 && n > 1 { (n / 2, 0) } else { (n, (n / 2).max(2)) };
     let settle = |asks: Vec<Ask>, r: &mut Rng| -> Vec<(Ask, Alone)> {
         let own: Vec<(Ask, u64)> = asks.into_iter().map(|a| (a, r.next_u64())).collect();
         parallel(&own, |(a, seed)| {
@@ -1123,7 +1131,7 @@ fn draw(slots: u32, case: usize, named: bool) -> (Setup, Vec<Ask>, Vec<Alone>) {
         let base = match below(r, 4) {
             0 => return Ask::fresh(&s, r, i),
             1 => below(r, first),
-            _ => ends[i - first],
+            _ => ends[(i - first) % first],
         };
         Ask::continuing(&s, r, i, &settled[base].0)
     };
@@ -1144,7 +1152,9 @@ fn hold(slots: u32, cases: usize, named: bool) {
         ran.into_iter().for_each(|(what, n)| *seen.entry(what).or_default() += n);
     }
     println!("{slots} slots: {seen:?}");
-    let missing: Vec<_> = seen.iter().filter(|(_, n)| **n == 0).collect();
+    // A lone slot has no neighbour that pads its windows, forks from it or reads for it.
+    let of_others = ["rows no entry verifies", "prefixes forked", "documents read by another request"];
+    let missing: Vec<_> = seen.iter().filter(|(what, n)| **n == 0 && (slots > 1 || !of_others.contains(what))).collect();
     assert!(missing.is_empty(), "{slots} slots: the cases have no {missing:?}");
 }
 
@@ -1277,6 +1287,12 @@ fn iso8_eight_slots_and_the_engines_windows() {
 #[test]
 fn iso9_sixteen_slots_and_the_engines_windows() {
     hold(16, 8, false);
+}
+
+/// ISO-11: one, which its requests have one after the other.
+#[test]
+fn iso11_one_slot_and_the_engines_windows() {
+    hold(1, 24, false);
 }
 
 /// ISO-10: without the guard, a comparison by position finds the faults of ISO-4 and ISO-5 too. A step whose windows the

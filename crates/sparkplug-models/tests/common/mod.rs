@@ -16,7 +16,7 @@ use sparkplug_core::arch::WindowLimits;
 use sparkplug_core::backend::{Backend, Dev, ExpertRing, KernelCall, SpkSlotView, SpkStepCtl, SPK_HEAD_ARGMAX, SPK_HEAD_FULL};
 use sparkplug_core::engine::{
     emitted_tokens, finish_reason, Constraint, Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, Generation, HeadConfig,
-    HostDraftConfig, HostDrafter, HostDrafterFactory, KPolicy, MtpWindow, Precapture, RouterConfig,
+    HostDraftConfig, HostDrafter, HostDrafterFactory, KPolicy, MtpWindow, Precapture, Predicted, RouterConfig, Timings, Usage,
 };
 use sparkplug_core::geometry::GdpGeom;
 use sparkplug_core::ids::{Position, RecipeId, SlotId, TokenId};
@@ -301,11 +301,22 @@ pub fn token_events(ev: &[Event]) -> Vec<usize> {
     ev.iter().filter_map(|e| if let Event::Tokens { ids, .. } = e { Some(ids.len()) } else { None }).collect()
 }
 
-pub fn mode_of(ev: &[Event]) -> Mode {
+pub fn timings_of(ev: &[Event]) -> Timings {
     match ev.last() {
-        Some(Event::Finished { timings, .. }) => timings.mode,
+        Some(Event::Finished { timings, .. }) => *timings,
         other => panic!("{other:?}"),
     }
+}
+
+pub fn usage_of(ev: &[Event]) -> Usage {
+    match ev.last() {
+        Some(Event::Finished { usage, .. }) => *usage,
+        other => panic!("{other:?}"),
+    }
+}
+
+pub fn mode_of(ev: &[Event]) -> Mode {
+    timings_of(ev).mode
 }
 
 /// Submits `requests` so that they decode side by side from the first rounds on: the engine waits in its
@@ -809,11 +820,20 @@ impl<D: HostDrafter> HostDrafter for Quoting<D> {
     fn predict(&mut self, prediction: &[TokenId]) {
         self.inner.predict(prediction);
     }
+    fn predicted(&self) -> Predicted {
+        self.inner.predicted()
+    }
     fn extend(&mut self, emitted: &[TokenId]) {
         self.inner.extend(emitted);
     }
     fn propose(&mut self, out: &mut [TokenId]) -> usize {
         self.inner.propose(out)
+    }
+    fn chances(&mut self, out: &mut [f32]) -> bool {
+        self.inner.chances(out)
+    }
+    fn from_prediction(&self) -> bool {
+        self.inner.from_prediction()
     }
     fn propose_beside(&mut self, mtp: Option<MtpWindow<'_>>, out: &mut [TokenId]) -> usize {
         self.inner.propose_beside(mtp, out)

@@ -95,7 +95,10 @@ impl StepCosts {
             let known = (1..=SLOTS).contains(&s.slots) && (1..=WINDOWS).contains(&s.window);
             let times = [s.off, s.track].into_iter().chain(s.draft.iter().copied());
             if !known || s.draft.len() < 2 || !times.clone().all(|ms| ms.is_finite() && ms > 0.0) {
-                return Err(format!("{}: 1 to {SLOTS} streams, 1 to {WINDOWS} rows, a time above 0 for each, and for two drafts at least", named(s.slots, s.window)));
+                return Err(format!(
+                    "{}: 1 to {SLOTS} streams, 1 to {WINDOWS} rows, a time above 0 for each, and for two drafts at least",
+                    named(s.slots, s.window)
+                ));
             }
             let to = &mut ms[s.slots - 1][s.window - 1];
             if !to[0].is_nan() {

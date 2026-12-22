@@ -106,6 +106,8 @@ pub struct KRule {
     pub costs: StepCosts,
     /// Step programs run so far.
     pub programs: u64,
+    /// The tokens per ms that the streams had of late: a row has to be worth that much at least.
+    pub floor: f64,
 }
 
 impl KRule {
@@ -136,7 +138,7 @@ impl KRule {
     /// How many drafts the windows of a program verify, at `rate` tokens per ms. `at_hand`: what each
     /// slot has.
     pub(super) fn verify(&self, at_hand: &[Drafts], rate: f64) -> u8 {
-        let (n, rows) = (at_hand.len(), drafts_for_rows(at_hand.len(), self.rows) as usize);
+        let (n, rows, rate) = (at_hand.len(), drafts_for_rows(at_hand.len(), self.rows) as usize, rate.max(self.floor));
         let most = |of: fn(&Drafts) -> bool| Drafts::most(at_hand, of).min(rows);
         let picked = if at_hand.iter().all(|d| d.fixed) { 0 } else { self.costs.depth(n, most(|_| true), rate, |k| Drafts::right(at_hand, k)) };
         most(|d| d.fixed).max(picked) as u8
@@ -352,7 +354,7 @@ mod tests {
     /// measured against, and not the seven they would have if they could.
     #[test]
     fn a_row_is_measured_against_programs_that_can_run() {
-        let rule = KRule { full: 3, rows: 24, costs: line(), programs: 0 };
+        let rule = KRule { full: 3, rows: 24, costs: line(), programs: 0, floor: 0.0 };
         let of = |most, chances| [Drafts { most, chances, fixed: false }; 8];
         let sure = of(7, [0.99; MAX_DRAFTS]);
         let (make, rate) = rule.make(&sure, false);
@@ -373,7 +375,7 @@ mod tests {
         for programs in 1..=16usize {
             let mut probed = vec![0; programs];
             for round in 0..17 {
-                let rule = KRule { full: 3, rows: 24, costs: line(), programs: (round * programs) as u64 };
+                let rule = KRule { full: 3, rows: 24, costs: line(), programs: (round * programs) as u64, floor: 0.0 };
                 (0..programs).filter(|&i| rule.probes(i)).for_each(|i| probed[i] += 1);
             }
             assert_eq!(probed, vec![1; programs], "rounds of {programs}");

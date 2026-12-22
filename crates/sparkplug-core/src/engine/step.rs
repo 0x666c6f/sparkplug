@@ -37,7 +37,7 @@ use super::fifo::{Next, Queued};
 use super::host::{numeric_fault, HostHead, Path};
 use super::k::{Drafts, KRule};
 use super::prefill::Turns;
-use super::window::Drafting;
+use super::window::{Drafting, Kept};
 use super::*;
 use crate::arch::{BoundArch, ControlAddrs, Drafter, HeadMode, Limits, PackedScales, ProgramOutputs, ScratchMap, StepPart, StepShape, WindowLimits};
 use crate::backend::{Backend, GraphId, MemClass, SpkSlotView, SpkStepCtl, CTL_NUMERIC_FAULT, CTL_SCREEN_OVERFLOW, CTL_STOP_HIT};
@@ -214,6 +214,10 @@ pub(super) enum Phase {
     Decode,
 }
 
+/// The tokens of an answer whose steps allocate nothing: the lists that grow with it have room for as many
+/// from the start. A longer one grows them now and then.
+pub(super) const ROOM: usize = 4_096;
+
 /// What telemetry accumulates about one request (exact samples; folded into a `RequestRecord`).
 #[derive(Default)]
 pub(super) struct Trace {
@@ -248,6 +252,9 @@ type Outcomes = SmallVec<[(RequestId, After); 8]>;
 
 /// The control blocks of a program's entries.
 type Ctls = SmallVec<[SpkStepCtl; 8]>;
+
+/// The entries of a step program after sampling and verification.
+type Samples = SmallVec<[Sampled; 8]>;
 
 /// The control block a program found, with what the trunk and the head counted in it since: for another
 /// program over the same window.
@@ -800,7 +807,7 @@ impl Runner {
 
     /// What the K of the next programs goes by.
     fn rule(&self) -> KRule {
-        KRule { full: self.full_k, rows: self.step_rows, costs: self.costs.clone().unwrap_or_default(), programs: self.programs }
+        KRule { full: self.full_k, rows: self.step_rows, costs: self.costs.clone().unwrap_or_default(), programs: self.programs, floor: 0.0 }
     }
 
     /// Gives the request a host drafter, if the engine has them and the request takes what they draft. It
@@ -822,7 +829,8 @@ impl Runner {
     fn step_entry(&self, a: &mut Active) -> StepEntry {
         let host = a.sampler.site() == SamplerSite::Host;
         let room = self.room_to_speculate(a.ctl.position);
-        let (at_hand, written, next) = a.drafting.look(Self::tokens_left(a), room, a.emitted.is_empty());
+        let first = a.emitted.is_empty() && a.q.req.prediction.is_empty();
+        let (at_hand, written, next) = a.drafting.look(Self::tokens_left(a), room, first);
         StepEntry {
             id: a.q.id,
             class: StepClass { host, screened: a.screened, speculates: a.speculates, room },
@@ -976,6 +984,20 @@ impl Runner {
         a.tr.candidates += candidates;
         sh.tel.sampler_step(host);
         sh.tel.head_step(screened, candidates);
+        a.tr.k_max = a.tr.k_max.max(k);
+        let (hosts, forced) = a.drafting.shares(k as usize, kept);
+        let predicted = if a.drafting.from_prediction() { hosts } else { Kept::default() };
+        sh.stat(|s| {
+            s.steps += !first as u64;
+            s.step_time_total_s += if first { 0.0 } else { dur.as_secs_f64() };
+            s.host_draft_steps += (hosts.ran > 0) as u64;
+            s.host_drafted += hosts.ran as u64;
+            s.host_accepted += hosts.kept as u64;
+            s.predicted_drafted += predicted.ran as u64;
+            s.predicted_accepted += predicted.kept as u64;
+            s.forced_drafted += forced.ran as u64;
+            s.forced_accepted += forced.kept as u64;
+        });
         if first {
             // Its time is the first token's, not a decode step's: `steps` and what is averaged
             // over it begin with the next one.
@@ -991,27 +1013,10 @@ impl Runner {
             return Ok(self.budget_left(a));
         }
         a.timings.steps += 1;
-        let (hosts, forced) = a.drafting.shares(k as usize, kept);
-        sh.stat(|s| {
-            s.steps += 1;
-            s.step_time_total_s += dur.as_secs_f64();
-            s.host_draft_steps += (hosts.ran > 0) as u64;
-            s.host_drafted += hosts.ran as u64;
-            s.host_accepted += hosts.kept as u64;
-            s.forced_drafted += forced.ran as u64;
-            s.forced_accepted += forced.kept as u64;
-        });
         // Telemetry: one decode-step record, exact per-request samples.
-        a.tr.k_max = a.tr.k_max.max(k);
         a.tr.max_batch = a.tr.max_batch.max(shape.batch as u32);
         (shape.n_emit, shape.n_acc) = (n_emit as u8, kept as u8);
-        // A window has one source: the constraint, if it was certain of any token in it.
-        let source = match (a.drafting.written(k as usize), forced.ran) {
-            (true, 0) => DraftSource::Lookup,
-            (true, _) => DraftSource::Forced,
-            (false, _) if k > 0 => DraftSource::Mtp,
-            (false, _) => DraftSource::None,
-        };
+        let source = a.drafting.source(k as usize);
         // How often the MTP drafter is right, place by place, is counted over its own windows.
         if source == DraftSource::Mtp {
             let (d, acc) = mtp_observe(k, kept as u8);
@@ -1032,7 +1037,7 @@ impl Runner {
 
     /// The step program of requests the host samples: the full head's logits, each request's
     /// sampler, then verification of what they drew.
-    fn host_sampled(&mut self, sh: &Shared, run: &mut [&mut Active], pre: &[SpkStepCtl], shape: StepShape) -> Result<Vec<Sampled>, Stop> {
+    fn host_sampled(&mut self, sh: &Shared, run: &mut [&mut Active], pre: &[SpkStepCtl], shape: StepShape) -> Result<Samples, Stop> {
         let (n, window) = (run.len(), 1 + shape.k as usize);
         sh.stat(|s| s.host_sampler_steps += n as u64);
         self.run_step(sh, StepShape { part: StepPart::TargetOnly, ..shape })?;
@@ -1054,7 +1059,7 @@ impl Runner {
 
     /// The step program of requests K14 samples, from the screen's candidates or from the full
     /// logits; for the entries it does not serve, the host's samples from the full logits.
-    fn graph_sampled(&mut self, sh: &Shared, run: &mut [&mut Active], pre: &[SpkStepCtl], shape: StepShape) -> Result<Vec<Sampled>, Stop> {
+    fn graph_sampled(&mut self, sh: &Shared, run: &mut [&mut Active], pre: &[SpkStepCtl], shape: StepShape) -> Result<Samples, Stop> {
         let (n, window, head) = (run.len(), 1 + shape.k as usize, shape.head);
         self.run_step(sh, shape)?;
         // With the logits there, a token refused is drawn again at once, so what may come there is found out
@@ -1203,6 +1208,9 @@ impl Runner {
     pub(super) fn finalize(&mut self, sh: &Shared, mut a: Active, reason: FinishReason) {
         a.state(sh, RequestState::Finalizing);
         let cancelled = reason == FinishReason::Cancelled;
+        // While the request still has its drafter.
+        let came = a.drafting.host.as_ref().map(|h| h.predicted()).unwrap_or_default();
+        (a.usage.accepted_prediction_tokens, a.usage.rejected_prediction_tokens) = (came.accepted, came.rejected);
         self.vacate(sh, &mut a, if cancelled { Outcome::Cancelled } else { Outcome::Ok });
         a.usage.completion_tokens = a.emitted.len() as u32;
         a.timings.decode = a.t_admit.elapsed().saturating_sub(a.timings.ttft);

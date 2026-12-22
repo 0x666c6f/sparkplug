@@ -181,7 +181,7 @@ mod tests {
     }
 
     fn rule(full: usize, programs: u64) -> KRule {
-        KRule { full, rows: ROWS, costs: CostLine::default().costs().unwrap(), programs }
+        KRule { full, rows: ROWS, costs: CostLine::default().costs().unwrap(), programs, floor: 0.0 }
     }
 
     fn planned(decoding: &[StepEntry], max_entries: usize, full: usize) -> SmallVec<[BatchPlan; 2]> {

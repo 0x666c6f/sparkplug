@@ -25,6 +25,10 @@ pub struct EngineStats {
     pub host_draft_steps: u64,
     pub host_drafted: u64,
     pub host_accepted: u64,
+    /// Of these, the ones copied from what their request said it would answer
+    /// (`GenerateRequest::prediction`).
+    pub predicted_drafted: u64,
+    pub predicted_accepted: u64,
     /// The same of the tokens a [`Constraint`](super::Constraint) was certain of. They are counted by
     /// themselves: nearly all are kept, which says nothing of the drafters.
     pub forced_drafted: u64,

@@ -8,9 +8,10 @@
 //!
 //! The engine builds one drafter for every request that can be active, once, and lends one to each
 //! request it admits: [`HostDrafter::begin`] with its prompt, [`HostDrafter::extend`] with every token it
-//! emits, [`HostDrafter::propose_beside`] before each step but the first, and [`HostDrafter::observe`]
-//! after a step that ran the proposal. The calls take and fill borrowed slices: with a drafter that
-//! allocates nothing in them, nothing is allocated between two launches.
+//! emits, [`HostDrafter::propose_beside`] before each step, and [`HostDrafter::observe`] after a step that
+//! ran the proposal. The step that emits the first token has no drafts, and nobody is asked for any, unless
+//! the request says what it expects to answer ([`HostDrafter::predict`]). The calls take and fill borrowed
+//! slices: with a drafter that allocates nothing in them, nothing is allocated between two launches.
 //!
 //! **In a program over several slots.** A draft has a row in the window of every slot, so the engine runs
 //! as many of a proposal's drafts as pay there (`k`), and that can be none. What the drafter hears of is
@@ -30,6 +31,13 @@ use crate::arch::ArchSpec;
 use crate::backend::Backend;
 use crate::ids::TokenId;
 
+/// What came of the tokens of a request's prediction: the answer said them too, or it did not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Predicted {
+    pub accepted: u32,
+    pub rejected: u32,
+}
+
 /// Drafts for the windows of one request at a time.
 pub trait HostDrafter: Send {
     /// A new request: forgets the last one and takes its prompt.
@@ -39,6 +47,11 @@ pub trait HostDrafter: Send {
     /// that; one that has no use for it leaves it out, as here.
     fn predict(&mut self, prediction: &[TokenId]) {
         let _ = prediction;
+    }
+    /// What came of that prediction so far, for the request's usage. Nothing from a drafter that does not
+    /// count it.
+    fn predicted(&self) -> Predicted {
+        Predicted::default()
     }
     /// Tokens the request emitted, in order: each step's, the first token's among them.
     fn extend(&mut self, emitted: &[TokenId]);
@@ -63,6 +76,10 @@ pub trait HostDrafter: Send {
     /// how often its drafts for the request were right so far.
     fn chances(&mut self, out: &mut [f32]) -> bool {
         let _ = out;
+        false
+    }
+    /// Whether the last proposal is copied from the request's prediction: for the counters.
+    fn from_prediction(&self) -> bool {
         false
     }
     /// How many drafts, at most `most`, the MTP drafter makes in the step that emits the first token, or

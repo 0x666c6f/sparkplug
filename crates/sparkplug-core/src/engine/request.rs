@@ -81,8 +81,9 @@ pub struct Usage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
     pub cached_tokens: u32,
-    /// How many tokens of the request's `prediction` the text took, and how many it did not. The engine does
-    /// not count them yet: both are 0, and the server says nothing of them.
+    /// How many tokens of the request's `prediction` the answer said too, and how many it did not. The host
+    /// drafter counts them (`HostDrafter::predicted`): where none drafted for the request nobody looked at its
+    /// prediction, and both are 0.
     pub accepted_prediction_tokens: u32,
     pub rejected_prediction_tokens: u32,
 }

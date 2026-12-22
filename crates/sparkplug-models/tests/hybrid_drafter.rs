@@ -2,7 +2,7 @@
 //! at seam S1 on the tiny fixture and the reference backend. The host drafter takes a step with a
 //! window of its own, or leaves it to the MTP drafter and says how deep that one drafts; behind a step
 //! of its own it may ask for MTP drafts, which a program of their own then makes. (`lookup_alloc` has
-//! HD-10; HD-7, HD-8, HD-11 and HD-15, in `shipped`, are about the drafter of `sparkplug-spec`.) C-6:
+//! HD-10; HD-7, HD-8, HD-11, HD-15 and HD-16, in `shipped`, are about the drafter of `sparkplug-spec`.) C-6:
 //! requests under constraints beside others.
 //!
 //! The reference for every test is the same request at K = 0. The host drafter is scripted
@@ -402,7 +402,8 @@ fn hd12_slots_of_every_kind_share_a_program() {
     let whole: Vec<_> = requests.iter().zip(&want).map(|(q, w)| [q.prompt.clone(), w.clone()].concat()).collect();
     for (plan, k_policy) in [(PLANS[0], KPolicy::Fixed), (PLANS[2], KPolicy::Fixed), (PLANS[0], KPolicy::default()), (PLANS[3], KPolicy::default())] {
         let (host, log) = directed(&whole, plan);
-        let (r, script) = beside_one_another(&requests, &want, host, &[[Right, Right], [Right, Wrong]], RigOptions { k_policy: k_policy.clone(), ..Default::default() });
+        let (r, script) =
+            beside_one_another(&requests, &want, host, &[[Right, Right], [Right, Wrong]], RigOptions { k_policy: k_policy.clone(), ..Default::default() });
         let s = r.engine.stats();
         assert_eq!(((s.host_drafted, s.host_accepted), log.of(2)), (log.observed(), vec![]), "{plan:?}: {k_policy:?}");
         assert!(s.host_accepted > 0 && r.engine.telemetry().mtp_accepted(0) > 0, "{plan:?}, {k_policy:?}: {s:?}");
@@ -499,8 +500,8 @@ fn hd14_drafts_made_for_a_neighbour_are_a_slot_s_to_use() {
     }
 }
 
-/// HD-7, HD-8, HD-11 and HD-15: the drafter that ships, `sparkplug_spec::HybridDrafter`, over windows of up
-/// to seven host drafts.
+/// HD-7, HD-8, HD-11, HD-15 and HD-16: the drafter that ships, `sparkplug_spec::HybridDrafter`, over
+/// windows of up to seven host drafts.
 mod shipped {
     use super::*;
     use sparkplug_core::engine::HostDraftConfig;
@@ -694,11 +695,41 @@ mod shipped {
                     (token_events(&ev).len() - 1, r.engine.stats().host_accepted)
                 };
                 let (none, all, most, wrong) = (steps(&[]), steps(&want), steps(&edited), steps(&other));
-                // 120 tokens behind the first, and 8 rows to a window.
+                // Fifteen windows of 8 rows, that of the first token too, and one token behind them.
                 assert_eq!(all, (15, 105), "T = {temperature}: the answer itself");
                 assert!(most.0 <= 30, "T = {temperature}: the answer but for four tokens, in {} steps", most.0);
                 assert!(none.0 > 100 && wrong.0 <= none.0 + 2, "T = {temperature}: {} steps, and {} with another text", none.0, wrong.0);
             }
+        }
+    }
+
+    /// HD-16: the end of a request says what came of its prediction, token by token, and the counters have
+    /// the drafts that were copied from one. Nothing of either where nobody drafts from it: for a request at
+    /// K = 0, and on an engine without a host drafter.
+    #[test]
+    fn hd16_a_request_says_what_came_of_its_prediction() {
+        let base = rig();
+        let prompt = long_prompt(&base, 40);
+        let want = emitted_tokens(&base.run(fixed(&prompt, 90)));
+        let run = |host: Option<HostDrafterFactory>, k: Option<u8>, prediction: &[TokenId]| {
+            let r = rig_with(RigOptions { default_k: 2, host, window: WindowLimits::for_k(7).unwrap(), ..Default::default() });
+            let ev = r.run(GenerateRequest { prediction: prediction.to_vec(), k, ..fixed(&prompt, 90) });
+            assert_eq!(emitted_tokens(&ev), want, "K = {k:?}");
+            let (s, u) = (r.engine.stats(), usage_of(&ev));
+            assert!(s.predicted_drafted <= s.host_drafted && s.predicted_accepted <= s.host_accepted, "{s:?}");
+            ((u.accepted_prediction_tokens, u.rejected_prediction_tokens), (s.predicted_drafted, s.predicted_accepted))
+        };
+        let shipped = || Some(sparkplug_spec::engine::factory(hybrid()));
+        // Eleven windows of 8 rows and one of 2; and the same of an answer that was to be longer.
+        assert_eq!(run(shipped(), None, &want), ((90, 0), (78, 78)));
+        assert_eq!(run(shipped(), None, &[&want[..], &[7; 25]].concat()), ((90, 25), (78, 78)));
+        // A request that names its K has windows of so many drafts, those of its prediction too.
+        assert_eq!(run(shipped(), Some(1), &want), ((90, 0), (45, 45)));
+        let edited: Vec<TokenId> = want.iter().enumerate().map(|(i, &t)| if i % 30 == 20 { (t + 1) % 512 } else { t }).collect();
+        let (came, (drafted, accepted)) = run(shipped(), None, &edited);
+        assert!(came.0 >= 78 && came.0 + came.1 == 90 && accepted >= 50 && drafted > accepted, "{came:?}, {accepted} of {drafted}");
+        for (host, k, prediction) in [(shipped(), Some(0), &want[..]), (None, None, &want), (shipped(), None, &[])] {
+            assert_eq!(run(host, k, prediction), ((0, 0), (0, 0)), "K = {k:?}");
         }
     }
 }

@@ -41,13 +41,16 @@ pub struct Chain {
     /// Tokens before the first draft that speak for it: of the match, or of the copy that came
     /// back and one more.
     pub len: u32,
+    /// It is copied from what the request said it would emit ([`Copies::predict`]).
+    pub predicted: bool,
     pub drafts: usize,
     pub tokens: [TokenId; MAX_WINDOW_DRAFTS],
     pub given: [f64; MAX_WINDOW_DRAFTS],
 }
 
 impl Chain {
-    pub const NONE: Chain = Chain { source: Source::Match, len: 0, drafts: 0, tokens: [0; MAX_WINDOW_DRAFTS], given: [0.0; MAX_WINDOW_DRAFTS] };
+    pub const NONE: Chain =
+        Chain { source: Source::Match, len: 0, predicted: false, drafts: 0, tokens: [0; MAX_WINDOW_DRAFTS], given: [0.0; MAX_WINDOW_DRAFTS] };
 
     /// The probability that all of its drafts hold: 1 for none.
     pub fn holds(&self) -> f64 {
@@ -235,7 +238,7 @@ impl Copies {
     /// the end of the sequence goes on from its own start.
     fn chain(&self, source: Source, from: u64, len: u32, first: Kind) -> (Chain, Kinds) {
         let period = self.index.len() - from;
-        let mut chain = Chain { source, len, drafts: MAX_WINDOW_DRAFTS, ..Chain::NONE };
+        let mut chain = Chain { source, len, predicted: self.trace.is_predicted(from), drafts: MAX_WINDOW_DRAFTS, ..Chain::NONE };
         let mut kinds = [first; MAX_WINDOW_DRAFTS];
         for (i, kind) in kinds.iter_mut().enumerate() {
             let at = from + i as u64 % period;

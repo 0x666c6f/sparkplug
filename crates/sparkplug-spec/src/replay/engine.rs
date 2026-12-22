@@ -25,6 +25,10 @@ pub struct Steps<'a> {
     /// `full_k` slots.
     pub goes_by: Option<StepCosts>,
     pub full_k: usize,
+    /// The slots with the most use for deep windows share a program, instead of those that waited longest.
+    pub by_depth: bool,
+    /// A row has to be worth what the last programs brought at least, not only what the next ones will.
+    pub floored: bool,
     pub host: Option<&'a HostDrafterFactory>,
     /// What the steps take.
     pub costs: StepCosts,
@@ -33,6 +37,8 @@ pub struct Steps<'a> {
 impl Steps<'_> {
     /// What a program of its own takes besides its drafts: `hybrid::StepCosts::on_demand_ms`.
     pub const ON_DEMAND_MS: f64 = 0.1;
+    /// What a program's tokens and time still count in the floor once the next one is through.
+    const MEMORY: f64 = 0.9;
 }
 
 /// A request that has a stream.
@@ -72,6 +78,7 @@ pub fn replay_engine(e: &Steps<'_>, requests: &[Request<'_>], mtp: StandIn) -> R
     let mut running: Vec<Running> = vec![];
     let mut report = BatchReport::default();
     let mut programs = 0;
+    let (mut won, mut spent) = (0.0, 0.0);
     loop {
         while running.len() < e.streams {
             let Some(request) = waiting.next() else { return Ok(report) };
@@ -80,6 +87,7 @@ pub fn replay_engine(e: &Steps<'_>, requests: &[Request<'_>], mtp: StandIn) -> R
             drafting.host = e.host.map(|new| new());
             if let Some(h) = drafting.host.as_mut() {
                 h.begin(&r.tokens[..r.prompt_tokens]);
+                h.predict(r.prediction);
             }
             let simulated = mtp.of_request(request).over(r.tokens, r.prompt_tokens);
             let mut new = Running { request, drafting, simulated, at: r.prompt_tokens, window_ids: [0; MAX_DRAFTS + 1], stepped: programs };
@@ -94,9 +102,17 @@ pub fn replay_engine(e: &Steps<'_>, requests: &[Request<'_>], mtp: StandIn) -> R
             let (at_hand, written, next) = r.drafting.look((requests[r.request].tokens.len() - r.at) as u32, true, false);
             StepEntry { id: RequestId(r.request as u64), class: CLASS, at_hand: fixed(at_hand), written, next: fixed(next), stepped: r.stepped }
         };
-        let decoding: Vec<StepEntry> = running.iter_mut().map(look).collect();
+        let mut decoding: Vec<StepEntry> = running.iter_mut().map(look).collect();
+        if e.by_depth {
+            let gain = |s: &StepEntry| s.at_hand.chances[..s.at_hand.most as usize].iter().sum::<f32>();
+            let mut order: Vec<usize> = (0..decoding.len()).collect();
+            order.sort_by(|&a, &b| gain(&decoding[b]).total_cmp(&gain(&decoding[a])));
+            // By this the plan fills its programs.
+            order.into_iter().zip(0..).for_each(|(i, place)| decoding[i].stepped = place);
+        }
         let costs = e.goes_by.clone().unwrap_or_default();
-        let rule = KRule { full: e.full_k, rows: e.step_rows, costs, programs };
+        let floor = if e.floored && spent > 0.0 { won / spent } else { 0.0 };
+        let rule = KRule { full: e.full_k, rows: e.step_rows, costs, programs, floor };
         report.steps += 1;
         for plan in &plan_steps(&decoding, e.step_batch, &rule) {
             programs += 1;
@@ -105,6 +121,7 @@ pub fn replay_engine(e: &Steps<'_>, requests: &[Request<'_>], mtp: StandIn) -> R
             report.rows += (entries * window) as u64;
             report.depths[plan.k as usize] += 1;
             report.ms += e.costs.program_ms(entries, window, plan.drafter);
+            (won, spent) = (won * Steps::MEMORY, spent * Steps::MEMORY + e.costs.program_ms(entries, window, plan.drafter));
             let mut run: Vec<&mut Running> = running.iter_mut().filter(|r| plan.ids.contains(&RequestId(r.request as u64))).collect();
             let mut asked = vec![];
             for (r, &k) in run.iter_mut().zip(&plan.drafts) {
@@ -119,6 +136,7 @@ pub fn replay_engine(e: &Steps<'_>, requests: &[Request<'_>], mtp: StandIn) -> R
                 }
                 r.drafting.observe(k as usize, kept, false, &ahead[..=kept]);
                 r.at += kept + 1;
+                won += (kept + 1) as f64;
                 r.stepped = programs;
                 let left = (tokens.len() - r.at) as u32;
                 let behind = if plan.drafter == Drafter::Track && left > 0 { r.drafting.on_demand(k as usize, left) } else { Drafts::default() };

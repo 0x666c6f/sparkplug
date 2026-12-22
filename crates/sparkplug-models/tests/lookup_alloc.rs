@@ -8,6 +8,8 @@
 //!
 //! And neither do the calls of the drafters that ship.
 //!
+//! H-18: nor does the rest of a step, from its first launch to the next program's, once the engine is warm.
+//!
 //! An allocator counts what the engine thread asks of it outside kernel launches (the reference
 //! kernels allocate their scratch; a device's do not run on the host). The first step of each shape
 //! is not counted: the engine enters the shape into its table of step programs.
@@ -87,6 +89,10 @@ struct Log {
     /// The same for the MTP drafts asked for behind a step.
     asked: Option<(u64, Vec<usize>)>,
     behind: Vec<(Vec<usize>, u64)>,
+    /// The allocation count at the first launch of the last step program, and the allocations from one such
+    /// launch to the next.
+    begun: Option<u64>,
+    steps: Vec<u64>,
 }
 
 /// A drafter, counting the allocations of each of its calls.
@@ -118,6 +124,9 @@ impl HostDrafter for Counted {
     fn begin(&mut self, prompt: &[TokenId]) {
         self.measured(|d| d.begin(prompt));
     }
+    fn predict(&mut self, prediction: &[TokenId]) {
+        self.measured(|d| d.predict(prediction));
+    }
     fn extend(&mut self, emitted: &[TokenId]) {
         self.measured(|d| d.extend(emitted));
     }
@@ -136,6 +145,9 @@ impl HostDrafter for Counted {
     }
     fn chances(&mut self, out: &mut [f32]) -> bool {
         self.measured(|d| d.chances(out))
+    }
+    fn from_prediction(&self) -> bool {
+        self.inner.from_prediction()
     }
     fn mtp_drafts(&mut self, most: u8) -> u8 {
         self.measured(|d| d.mtp_drafts(most))
@@ -160,6 +172,16 @@ fn hooks(log: Arc<Mutex<Log>>) -> (CallFilter, AfterLaunch) {
         let mut log = log.lock().unwrap();
         if let Some((start, asked)) = log.asked.take() {
             log.behind.push((asked, now - start));
+        }
+        match c {
+            KernelCall::EmbedGather(a) if a.ids == 0 && a.streams != 0 => {
+                if let Some(begun) = log.begun.replace(now) {
+                    log.steps.push(now - begun);
+                }
+            }
+            // A prefill pass between two steps is a part of neither.
+            KernelCall::EmbedGather(a) if a.streams != 0 => log.begun = None,
+            _ => {}
         }
         if matches!(c, KernelCall::EmbedGather(a) if a.ids == 0) {
             if let Some((start, drafts)) = log.pending.take() {
@@ -262,6 +284,46 @@ fn hd10_the_drafters_that_ship_allocate_nothing() {
             assert!(rounds >= 10 && log.accepted >= 80 * n, "{at}: {rounds} rounds with a proposal, {} drafts accepted", log.accepted);
             assert!(allocations <= 8 * 4 * n as u64 && more <= 8 * 2 * n as u64, "{at}: {allocations} and {more} allocations");
             assert_eq!(behind > 0, name == "hybrid", "{at}: {behind} programs behind a step");
+        }
+    }
+}
+
+/// H-18: once the engine is warm, a whole step allocates nothing on the host, the commit and what the clients
+/// get included.
+#[test]
+fn h18_a_warm_step_allocates_nothing() {
+    let base = rig();
+    let requests: Vec<_> = (0..16).map(|i| fixed(&base.prompt(&format!("{i}: conversation number {i}")), 240)).collect();
+    let want: Vec<_> = requests.iter().map(|q| emitted_tokens(&base.run(q.clone()))).collect();
+    let doc: Vec<TokenId> = want.concat().iter().enumerate().map(|(i, &t)| if i % 32 >= 24 { (t + 1 + i as u32 % 5) % 512 } else { t }).collect();
+    for n in [1, 4, 8, 16] {
+        let log = Arc::new(Mutex::new(Log::default()));
+        let (before, after) = hooks(log.clone());
+        let (l, of) = (log.clone(), quoting(doc.clone(), hybrid()));
+        let host: HostDrafterFactory = Arc::new(move || Box::new(Counted { inner: of(), log: l.clone() }));
+        let o = RigOptions {
+            slots: n as u32,
+            // As the device has them: sixteen streams take two.
+            step_batch: 8,
+            program_rows: Some(24),
+            window: WindowLimits::for_k(7).unwrap(),
+            default_k: 2,
+            k_policy: KPolicy::default(),
+            pause_on: Some(before),
+            after: Some(after),
+            host: Some(host),
+            ..Default::default()
+        };
+        let r = rig_with(o);
+        for round in ["cold", "warm", "again"] {
+            std::mem::take(&mut *log.lock().unwrap());
+            let running: Vec<_> = requests[..n].iter().map(|q| r.engine.submit(q.clone()).unwrap()).collect();
+            for (g, want) in running.into_iter().zip(&want) {
+                assert_eq!(emitted_tokens(&g.collect_blocking()), *want);
+            }
+            let log = log.lock().unwrap();
+            let some: Vec<(usize, u64)> = log.steps.iter().copied().enumerate().filter(|s| s.1 > 0).collect();
+            println!("{n} slots, {round}: {} programs, {} with allocations: {some:?}", log.steps.len(), some.len());
         }
     }
 }

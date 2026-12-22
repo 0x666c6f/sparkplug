@@ -128,6 +128,11 @@ impl CopyTrace {
         !self.prediction.is_empty()
     }
 
+    /// Whether the token at `position` is one of the prediction's.
+    pub fn is_predicted(&self, position: u64) -> bool {
+        self.prediction.contains(&position)
+    }
+
     /// Pushes `token` to `index` and records what the longest match had said of it.
     pub fn push(&mut self, index: &mut LookupIndex, token: TokenId) {
         let said = index.current_match().filter(|m| m.len >= 2);

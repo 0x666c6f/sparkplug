@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 pub use crate::constraint::Constraint;
 pub use batch::{drafts_for_batch, drafts_for_rows, DEFAULT_MAX_CONCURRENCY, DEFAULT_STEP_BATCH, MAX_CONCURRENCY, MAX_STEP_BATCH};
 pub use costs::{CostLine, ShapeCosts, StepCosts, TimedStep};
-pub use draft::{HostDraftConfig, HostDrafter, HostDrafterFactory, MtpWindow};
+pub use draft::{HostDraftConfig, HostDrafter, HostDrafterFactory, MtpWindow, Predicted};
 pub use k::KPolicy;
 pub use metrics::{EngineStats, TransitionLog};
 pub use prefill::{DEFAULT_INTERLEAVED_PREFILL_ROWS, DEFAULT_PREFILL_CHUNK_ROWS};
@@ -233,6 +233,9 @@ pub struct ModelInfo {
     /// The most drafts of a window the host writes, a host drafter's or forced ones: 0 on a backend whose
     /// kernels cannot verify drafts.
     pub max_host_k: u8,
+    /// The engine picks the K of a request that does not name one, program by program
+    /// ([`KPolicy::Priced`]). Otherwise that is `EngineConfig::default_k`, as far as `max_k` goes.
+    pub auto_k: bool,
     /// The runtime profile this engine runs, what was asked for and what the artifact showed (ADR-011).
     pub runtime_profile: ProfileResolution,
 }
@@ -401,6 +404,7 @@ impl Engine {
             backend: parts.backend.caps().name.clone(),
             max_k,
             max_host_k,
+            auto_k: cfg.k_policy != KPolicy::Fixed && cfg.default_k.min(max_k) > 0,
             runtime_profile,
         };
         let slots = cfg.max_concurrency.min(parts.pool.stats().slots).max(1) as usize;
@@ -437,7 +441,8 @@ impl Engine {
         if req.max_new_tokens == 0 {
             return Err(Rejected::Invalid("max_new_tokens must be at least 1".into()));
         }
-        if let Some(&bad) = req.prompt.iter().find(|&&t| t >= self.info.vocab_size) {
+        // A predicted token is a draft, which goes through the embedding as the prompt's do.
+        if let Some(&bad) = req.prompt.iter().chain(&req.prediction).find(|&&t| t >= self.info.vocab_size) {
             return Err(Rejected::Invalid(format!("token id {bad} outside the vocabulary")));
         }
         req.sampling.validate().map_err(Rejected::Invalid)?;

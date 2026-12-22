@@ -206,6 +206,8 @@ pub struct HybridDrafter {
     copies: Copies,
     /// The room of the last proposal: what the next one will have, short of a request's end.
     room: usize,
+    /// The last proposal ([`proposal`](Self::proposal)).
+    proposal: Chain,
     mtp: [Cell; MAX_WINDOW_DRAFTS],
     shapes: Option<Shapes>,
     /// The MTP drafts whose outcome the next tokens tell: those the window proposed last could hold,
@@ -225,6 +227,7 @@ impl HybridDrafter {
         Ok(HybridDrafter {
             copies: Copies::new(cfg.lookup, cfg.evidence, cfg.priors)?,
             room: cfg.max_drafts,
+            proposal: Chain::NONE,
             mtp: Default::default(),
             shapes: (cfg.shape != Shape::Chain).then(Shapes::new),
             beside: None,
@@ -312,18 +315,24 @@ impl HybridDrafter {
     /// looked up.
     pub fn propose(&mut self, mtp: Option<MtpBeside>, out: &mut [TokenId]) -> usize {
         self.room = out.len().min(self.cfg.max_drafts);
+        self.proposal = Chain::NONE;
         if self.room == 0 {
             return 0;
         }
         let cycle = self.cycle(mtp.map(|m| m.most));
         let otherwise = self.otherwise(mtp.map_or(0, |m| m.at_hand), &cycle);
-        match self.best_window(&cycle) {
-            Some(best) if best.value > otherwise => {
-                out[..best.drafts].copy_from_slice(&best.chain.tokens[..best.drafts]);
-                best.drafts
-            }
-            _ => 0,
+        if let Some(best) = self.best_window(&cycle).filter(|best| best.value > otherwise) {
+            out[..best.drafts].copy_from_slice(&best.chain.tokens[..best.drafts]);
+            self.proposal = Chain { drafts: best.drafts, ..best.chain };
         }
+        self.proposal.drafts
+    }
+
+    /// The window that [`propose`](Self::propose) returned last: where its drafts come from, and how likely
+    /// each holds behind the ones before it. Without a draft if it proposed none, or a window joined from
+    /// several chains.
+    pub fn proposal(&self) -> &Chain {
+        &self.proposal
     }
 
     /// [`propose`](Self::propose) told the MTP drafts at hand. Unless windows are chains of lookup
@@ -354,7 +363,7 @@ impl HybridDrafter {
         let root = index.len().checked_sub(1).and_then(|last| index.token(last)).unwrap_or_default();
         out.reset(root);
         self.room = room.min(self.cfg.max_drafts);
-        self.beside = None;
+        (self.proposal, self.beside) = (Chain::NONE, None);
         if self.room == 0 {
             return 0;
         }
@@ -370,6 +379,7 @@ impl HybridDrafter {
             }
         }
         let Some(best) = alone else { return 0 };
+        self.proposal = Chain { drafts: best.drafts, ..best.chain };
         for i in 0..best.drafts {
             out.push(i, best.chain.tokens[i], best.chain.given[i] as f32, Sources::LOOKUP).expect("a chain of at most 7 drafts");
         }

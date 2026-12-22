@@ -14,6 +14,7 @@ use super::draft::{HostDrafter, MtpWindow};
 use super::k::{Acceptance, Average, Drafts, MAX_DRAFTS};
 use crate::constraint::Constraint;
 use crate::ids::TokenId;
+use crate::telemetry::DraftSource;
 
 /// Whose drafts a window begins with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +46,8 @@ pub struct Drafting {
     by: By,
     own: usize,
     forced: usize,
+    /// The host drafter's last proposal is copied from what the request said it would answer.
+    predicted: bool,
     /// How often each kind was right.
     mtp_right: Acceptance,
     host_right: Acceptance,
@@ -64,6 +67,7 @@ impl Drafting {
             by: By::Mtp,
             own: 0,
             forced: 0,
+            predicted: false,
             mtp_right: Acceptance::of(Average::MTP),
             host_right: Acceptance::of(Average::COPY),
             forced_right: Acceptance::of(Average::FORCED),
@@ -82,8 +86,8 @@ impl Drafting {
 
     /// The drafts for the next window, whether the host writes it, and those the MTP drafter could make
     /// for the window after it. `most_left`: the tokens the request may still emit, the next step's
-    /// included. `room`: whether windows fit into the slot. `first`: the next step emits the first token,
-    /// from a window of one row.
+    /// included. `room`: whether windows fit into the slot. `first`: the next step emits the first token, and
+    /// the request has not said what that will be: the host drafter is not asked.
     ///
     /// Asks the host drafter and the constraint: to be called once for every step.
     pub fn look(&mut self, most_left: u32, room: bool, first: bool) -> (Drafts, bool, Drafts) {
@@ -98,6 +102,7 @@ impl Drafting {
         if let Some(h) = self.host.as_mut().filter(|_| most > 0) {
             let mtp = MtpWindow { drafts: &self.mtp[..at_hand], most: next };
             proposed = h.propose_beside((self.mtp_k > 0).then_some(mtp), &mut proposal[..most]).min(most);
+            self.predicted = proposed > 0 && h.from_prediction();
         }
         if proposed > 0 {
             (self.by, self.window, self.own) = (By::Host, proposal, proposed);
@@ -153,6 +158,22 @@ impl Drafting {
             window_ids[1..=k].copy_from_slice(&self.window[..k]);
         }
         self.written(k)
+    }
+
+    /// Who drafted a window whose first `k` drafts ran. It has one source: the constraint, if it was certain
+    /// of any token in it.
+    pub fn source(&self, k: usize) -> DraftSource {
+        match self.by {
+            _ if k == 0 => DraftSource::None,
+            _ if k > self.own => DraftSource::Forced,
+            By::Mtp => DraftSource::Mtp,
+            By::Host => DraftSource::Lookup,
+        }
+    }
+
+    /// Whether the host drafter's drafts in the window are copied from the request's prediction.
+    pub fn from_prediction(&self) -> bool {
+        self.by == By::Host && self.predicted
     }
 
     /// Of a window whose first `k` drafts ran and `kept` of them were kept: the host drafter's, and the
@@ -219,6 +240,8 @@ mod tests {
     struct Told {
         proposal: Vec<TokenId>,
         sure: Option<f32>,
+        /// It copies from the request's prediction.
+        foretold: bool,
         makes: Option<u8>,
         behind: u8,
         heard: Arc<Mutex<Vec<String>>>,
@@ -246,6 +269,9 @@ mod tests {
         }
         fn chances(&mut self, out: &mut [f32]) -> bool {
             self.sure.map(|p| out.fill(p)).is_some()
+        }
+        fn from_prediction(&self) -> bool {
+            self.foretold
         }
         fn observe(&mut self, drafted: usize, accepted: usize, refused: bool) {
             self.hear(format!("observe {drafted} {accepted} {refused}"));
@@ -420,6 +446,28 @@ mod tests {
         assert_eq!(d.shares(3, 3), (Kept { ran: 1, kept: 1 }, Kept { ran: 2, kept: 2 }));
         d.observe(3, 3, false, &[5, 6, 7, 8]);
         assert_eq!(heard(&h), ["propose 3 beside Some(([], 2))", "observe 1 1 false", "extend [5, 6, 7, 8]"]);
+    }
+
+    #[test]
+    fn a_window_says_who_drafted_it() {
+        let text = |certain| Some(Only { text: vec![5, 6, 7, 8, 9], at: 0, certain });
+        let of = |host: Option<Told>, constraint| {
+            let mut d = drafting((2, 4), host, constraint);
+            d.leave(&[1, 5, 6, 0, 0, 0, 0, 0], 2);
+            let at_hand = d.look(50, true, false).0.most as usize;
+            ((0..=at_hand).map(|k| d.source(k)).collect::<Vec<_>>(), d.from_prediction())
+        };
+        use DraftSource::{Forced, Lookup, Mtp, None as Nobody};
+        let copies = |foretold| Some(Told { proposal: vec![5, 6, 7], foretold, ..Default::default() });
+        assert_eq!(of(None, None), (vec![Nobody, Mtp, Mtp], false));
+        assert_eq!(of(copies(false), None), (vec![Nobody, Lookup, Lookup, Lookup], false));
+        assert_eq!(of(copies(true), None), (vec![Nobody, Lookup, Lookup, Lookup], true));
+        // One token the constraint is certain of makes the window the constraint's.
+        assert_eq!(of(None, text(1)), (vec![Nobody, Mtp, Mtp, Forced, Forced], false));
+        assert_eq!(of(copies(true), text(1)), (vec![Nobody, Lookup, Lookup, Lookup, Forced], true));
+        // A prediction against the rules is nobody's draft: the window is the MTP drafter's.
+        let against = Some(Told { proposal: vec![40], foretold: true, ..Default::default() });
+        assert_eq!(of(against, text(5)), (vec![Nobody, Mtp, Mtp], false));
     }
 
     #[test]

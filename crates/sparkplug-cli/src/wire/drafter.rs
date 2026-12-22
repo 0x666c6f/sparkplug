@@ -128,11 +128,7 @@ impl DraftArgs {
     /// them: with `--mtp-k` it says at which K a bench measures, and the gates have a rule for that
     /// (`bench::k::K::is_gated`).
     pub fn changed(&self) -> [(&'static str, bool); 3] {
-        [
-            ("--step-costs", self.step_costs.is_some()),
-            ("--drafter", self.drafter != DrafterArg::Mtp),
-            ("--host-drafts", self.host_drafts.is_some()),
-        ]
+        [("--step-costs", self.step_costs.is_some()), ("--drafter", self.drafter != DrafterArg::Mtp), ("--host-drafts", self.host_drafts.is_some())]
     }
 }
 
@@ -173,7 +169,10 @@ fn table_of(path: &str) -> std::result::Result<StepCosts, String> {
 fn table_in(file: &Value) -> std::result::Result<StepCosts, String> {
     const FORMAT: &str = "sparkplug-step-costs/1";
     if file["format"] != FORMAT || file["unit"] != "ms" {
-        return Err(format!("not a table of step costs: its format has to be {FORMAT:?} and its unit \"ms\", and they are {} and {}", file["format"], file["unit"]));
+        return Err(format!(
+            "not a table of step costs: its format has to be {FORMAT:?} and its unit \"ms\", and they are {} and {}",
+            file["format"], file["unit"]
+        ));
     }
     let ms = |of: &Value, name: &str| of[name].as_f64().ok_or_else(|| format!("{name:?} is not a number in {of}"));
     let count = |of: &Value, name: &str| of[name].as_u64().map(|n| n as usize).ok_or_else(|| format!("{name:?} is not a count in {of}"));
@@ -309,11 +308,9 @@ mod tests {
 
     #[test]
     fn a_server_that_a_command_starts_gets_the_same_flags() {
-        for args in [
-            &[][..],
-            &["--k-policy", "fixed"],
-            &["--drafter", "hybrid", "--host-drafts", "5", "--k-policy", "auto", "--step-costs", "draft-entry=0.2,batch=0"],
-        ] {
+        for args in
+            [&[][..], &["--k-policy", "fixed"], &["--drafter", "hybrid", "--host-drafts", "5", "--k-policy", "auto", "--step-costs", "draft-entry=0.2,batch=0"]]
+        {
             let d = given(args).unwrap();
             let again = given(&d.argv().iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
             assert_eq!(format!("{again:?}"), format!("{d:?}"));

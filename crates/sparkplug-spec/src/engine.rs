@@ -3,7 +3,7 @@
 //! `EngineConfig::host_drafts.max_k` drafts from it (docs/V2_SPEC_TREE.md §7.1, §7.4).
 use std::sync::Arc;
 
-use sparkplug_core::engine::{HostDrafter, HostDrafterFactory, MtpWindow};
+use sparkplug_core::engine::{HostDrafter, HostDrafterFactory, MtpWindow, Predicted};
 
 use crate::drafter::LookupDrafter;
 use crate::hybrid::{HybridDrafter, MtpDrafts, MAX_WINDOW_DRAFTS};
@@ -43,6 +43,11 @@ impl HostDrafter for HybridDrafter {
         HybridDrafter::predict(self, prediction);
     }
 
+    fn predicted(&self) -> Predicted {
+        let came = self.copies().trace().predicted();
+        Predicted { accepted: came.accepted as u32, rejected: came.rejected as u32 }
+    }
+
     fn extend(&mut self, emitted: &[TokenId]) {
         HybridDrafter::extend(self, emitted);
     }
@@ -58,6 +63,21 @@ impl HostDrafter for HybridDrafter {
     /// Nothing: [`HybridDrafter::extend`] compares the drafts with the tokens emitted, those of
     /// steps that did not run them included, and the MTP drafts of a window that held some.
     fn observe(&mut self, _drafted: usize, _accepted: usize, _refused: bool) {}
+
+    /// Unless the window is joined from several chains.
+    fn chances(&mut self, out: &mut [f32]) -> bool {
+        let chain = self.proposal();
+        let mut path = 1.0;
+        for (chance, given) in out.iter_mut().zip(&chain.given[..chain.drafts]) {
+            path *= given;
+            *chance = path as f32;
+        }
+        chain.drafts == out.len()
+    }
+
+    fn from_prediction(&self) -> bool {
+        self.proposal().predicted
+    }
 
     fn mtp_drafts(&mut self, most: u8) -> u8 {
         HybridDrafter::mtp_drafts(self, most as usize) as u8

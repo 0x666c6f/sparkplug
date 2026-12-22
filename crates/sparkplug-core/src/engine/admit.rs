@@ -9,7 +9,7 @@ use smallvec::SmallVec;
 
 use super::prefill::{pass_rows, Reading};
 use super::prefix::{meeting_point, Offer, WORTH_WAITING};
-use super::step::{Active, Phase, Runner, Stop, Trace};
+use super::step::{Active, Phase, Runner, Stop, Trace, ROOM};
 use super::window::Drafting;
 use super::*;
 use crate::arch::PrefillRows;
@@ -88,6 +88,7 @@ impl Runner {
         // The host writes as many drafts as the engine allows, and the K of a request that names one: at
         // K = 0 it writes none.
         let host_k = self.host_k_max.min(q.req.k.unwrap_or(u8::MAX));
+        let room = ROOM.min(q.req.max_new_tokens as usize);
         let a = Active {
             sampler,
             screened: in_graph && self.screen,
@@ -103,13 +104,13 @@ impl Runner {
             wait: Wait::default(),
             read: 0,
             base: 0,
-            emitted: vec![],
+            emitted: Vec::with_capacity(room),
             usage: Usage { prompt_tokens: q.req.prompt.len() as u32, ..Default::default() },
             timings: Timings { queue_wait: t_admit - q.enqueued, ..Default::default() },
             t_admit,
             k_requested,
             fixed_k,
-            tr: Trace::default(),
+            tr: Trace { step_us: Vec::with_capacity(room), itl_us: Vec::with_capacity(room), ..Default::default() },
             q,
         };
         a.state(sh, RequestState::Admitted);
