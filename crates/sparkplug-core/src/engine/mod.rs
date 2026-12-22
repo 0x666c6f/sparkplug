@@ -81,6 +81,7 @@ impl RouterConfig {
 pub struct HeadConfig {
     pub margin: f32,
     pub cap: u32,
+    /// Check every N-th screened step against the full head. Zero disables auditing.
     pub audit_every: u32,
     pub screen: bool,
     /// The drafter reads its head through a Q2 screen too (lever L1), with the same margin and
@@ -90,7 +91,7 @@ pub struct HeadConfig {
 
 impl Default for HeadConfig {
     fn default() -> Self {
-        HeadConfig { margin: 10.0, cap: 512, audit_every: 0, screen: true, draft_screen: true }
+        HeadConfig { margin: 10.0, cap: 512, audit_every: 128, screen: true, draft_screen: true }
     }
 }
 
@@ -601,6 +602,13 @@ impl Drop for Engine {
 mod tests {
     use super::*;
     use crate::telemetry::PanicSite;
+
+    #[test]
+    fn default_head_screen_is_audited() {
+        let head = EngineConfig::default().head;
+        assert!(head.screen);
+        assert_eq!(head.audit_every, 128);
+    }
 
     #[test]
     fn defaults_are_lossless_multi_slot_with_telemetry_on() {

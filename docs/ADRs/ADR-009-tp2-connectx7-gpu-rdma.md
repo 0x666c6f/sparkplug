@@ -242,8 +242,10 @@ rank's half of a launch is its fixed time plus its bytes at the rate its kernel 
 sizes ([V2_TP2_NOTES.md](../V2_TP2_NOTES.md) §5.8). Two numbers are fitted, both at K = 2: what a launch saves
 inside a graph, and for each build the bandwidth its two lanes share. The K = 0 step then comes out at 14.20 ms,
 where 14.29 were measured. Two lanes are the engine's dual stream
-([ADR-013](ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §3). K = 0 reads the head's certified Q2 screen here and
-the full head above:
+([ADR-013](ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §3). K = 0 reads the Q2 screen here and the full head above.
+The screen uses an empirically validated margin of 10.0 without a certified bound
+([V2_SHORTLIST_QUANT.md](../V2_SHORTLIST_QUANT.md)). Periodic audits now check this tuned margin
+by comparing emitted tokens with full-head samples and repairing disagreements before emission.
 
 | Step at c1 | Lanes, build | TP = 1 ms, tok/s | TP = 2 ms, tok/s | × |
 |---|---|---:|---:|---:|

@@ -896,7 +896,7 @@ impl Runner {
         let mut head = HeadMode::Full;
         if plan.class.screened {
             let every = self.cfg.head.audit_every;
-            self.since_audit += 1;
+            self.since_audit = self.since_audit.saturating_add(1);
             head = if every > 0 && self.since_audit >= every { HeadMode::Audit } else { HeadMode::Screen };
         }
         let shape = StepShape { entries: run.len() as u8, k: plan.k, head, part: StepPart::Whole, drafter: plan.drafter };

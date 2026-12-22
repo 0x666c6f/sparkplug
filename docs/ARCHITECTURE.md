@@ -168,7 +168,7 @@ pub struct EngineConfig {
     pub interleaved_prefill_rows: u32, // default 1_024: rows read between two tokens of the streams (§7.3)
     pub precapture: Precapture,    // Default | All | None
     pub router: RouterConfig,      // min_k 6, cum_mass 0.90, unpruned_blocks [27]
-    pub head: HeadConfig,          // screen margin 10.0, cap 512, audit_every 0
+    pub head: HeadConfig,          // screen margin 10.0, cap 512, audit_every 128
     pub cache: CacheConfig,        // slots 8, checkpoint_budget 4 GiB, anchor_interval 4_096, turn_keep 8
     pub telemetry: TelemetryConfig,// enabled: true, ring_capacity 16_384 spans (ADR-007)
 }
