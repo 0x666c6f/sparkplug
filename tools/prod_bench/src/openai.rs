@@ -43,6 +43,28 @@ pub struct Target {
     pub timeout: Duration,
 }
 
+/// The fields of a chat request that the runners fill in or have a flag for, and that flag:
+/// `--extra-body` may not name them, or a run would measure something else than its report says.
+pub const PROTOCOL_FIELDS: [(&str, &str); 9] = [
+    ("model", "--model"),
+    ("messages", "the protocol's prompts"),
+    ("max_tokens", "--max-tokens"),
+    ("max_completion_tokens", "--max-tokens"),
+    ("temperature", "--temperatures"),
+    ("seed", "--seeds"),
+    ("stream", "the runner"),
+    ("stream_options", "the runner"),
+    ("ignore_eos", "--no-ignore-eos"),
+];
+
+/// Refuses an `--extra-body` that names a field of the protocol.
+pub fn check_extra_body(extra: &Map<String, Value>) -> Result<(), String> {
+    match PROTOCOL_FIELDS.iter().find(|(field, _)| extra.contains_key(*field)) {
+        Some((field, setter)) => Err(format!("`{field}` is part of the protocol, set by {setter}, not by extra fields")),
+        None => Ok(()),
+    }
+}
+
 /// One non-streaming chat completion.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ChatReply {
@@ -107,14 +129,15 @@ impl Target {
         })
     }
 
-    /// A chat request with the model filled in and `extra` merged over it at the top level.
+    /// A chat request: `extra` at the top level, under the model and the runner's own `fields`,
+    /// which nothing in `extra` replaces.
     pub fn body(&self, fields: Value, extra: &Map<String, Value>) -> Value {
-        let mut b = json!({"model": self.model});
-        if let (Some(o), Value::Object(f)) = (b.as_object_mut(), fields) {
-            o.extend(f);
-            o.extend(extra.clone());
+        let mut b = extra.clone();
+        b.insert("model".into(), json!(self.model));
+        if let Value::Object(f) = fields {
+            b.extend(f);
         }
-        b
+        Value::Object(b)
     }
 
     /// One non-streaming chat completion; any status but 200 is an error carrying the body.
@@ -279,6 +302,20 @@ mod tests {
         assert!(build_info(VLLM).is_empty());
         assert_eq!(label("a=\"1\",mode=\"lossy\"", "mode"), Some("lossy"));
         assert_eq!(label("a=\"1\"", "mode"), None);
+    }
+
+    #[test]
+    fn extra_fields_add_to_a_request_and_never_replace_its_own() {
+        let ep = Endpoint::parse("http://h:1", None).unwrap();
+        let t = Target { ep, model: "spark".into(), kind: ServerKind::Vllm, entry: Value::Null, timeout: Duration::from_secs(1) };
+        let extra = |v: Value| v.as_object().unwrap().clone();
+        let b = t.body(json!({"max_tokens": 256, "temperature": 0.0}), &extra(json!({"max_tokens": 8, "model": "x", "top_p": 1.0})));
+        assert_eq!(b, json!({"model": "spark", "max_tokens": 256, "temperature": 0.0, "top_p": 1.0}));
+        assert_eq!(check_extra_body(&extra(json!({"top_p": 1.0, "min_p": 0.005, "x_mtp_k": 2, "min_tokens": 256}))), Ok(()));
+        for (field, _) in PROTOCOL_FIELDS {
+            let e = check_extra_body(&Map::from_iter([(field.to_string(), json!(1))])).unwrap_err();
+            assert!(e.starts_with(&format!("`{field}` is part of the protocol")), "{e}");
+        }
     }
 
     #[test]

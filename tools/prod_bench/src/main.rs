@@ -15,7 +15,7 @@ use prod_bench::decode::{self, DecodeConfig, PromptSet};
 use prod_bench::gsm8k::{self, GsmConfig};
 use prod_bench::mock::{Flavor, MockConfig, MockServer};
 use prod_bench::needle::{self, NeedleConfig};
-use prod_bench::openai::Target;
+use prod_bench::openai::{self, Target};
 use prod_bench::prompts;
 use prod_bench::report::{self, Verdict};
 
@@ -72,7 +72,8 @@ struct TargetArgs {
     /// Seconds a request may stay silent before it fails.
     #[arg(long, default_value_t = 900, value_name = "SECS")]
     request_timeout: u64,
-    /// A JSON object merged into every request body, e.g. '{"x_mtp_k":2}' or '{"min_tokens":256}'.
+    /// A JSON object added to every request body, e.g. '{"top_p":1.0,"min_p":0.005}'. It cannot name a field the
+    /// protocol sets, and the gates are not judged with fields that change what they measure.
     #[arg(long, value_name = "JSON")]
     extra_body: Option<String>,
 }
@@ -306,7 +307,7 @@ fn extra_body(a: &TargetArgs) -> Result<Map<String, Value>> {
     match &a.extra_body {
         None => Ok(Map::new()),
         Some(text) => match serde_json::from_str::<Value>(text) {
-            Ok(Value::Object(m)) => Ok(m),
+            Ok(Value::Object(m)) => openai::check_extra_body(&m).map(|()| m).map_err(|e| usage(format!("--extra-body: {e}"))),
             Ok(_) => Err(usage("--extra-body must be a JSON object")),
             Err(e) => Err(usage(format!("--extra-body: not JSON: {e}"))),
         },

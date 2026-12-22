@@ -514,7 +514,12 @@ fn prompts_and_usage_errors() {
     assert!(stdout(&o).contains(&prompts::fingerprint(&prompts::needle_case(2).text)), "{}", stdout(&o));
     assert_eq!(code(&run(&["prompt", "--suite", "8"])), 2);
     assert_eq!(code(&run(&["decode"])), 2, "--url is required");
-    assert_eq!(code(&run(&["decode", "--url", "http://127.0.0.1:9", "--extra-body", "[1]"])), 2, "checked before connecting");
+    for extra in ["[1]", r#"{"max_tokens": 8}"#, r#"{"temperature": 1}"#, r#"{"max_completion_tokens": 8}"#] {
+        for command in ["decode", "needle"] {
+            let o = run(&[command, "--url", "http://127.0.0.1:9", "--extra-body", extra]);
+            assert_eq!(code(&o), 2, "{command} {extra} is checked before connecting: {}", stderr(&o));
+        }
+    }
     for bad in [["--concurrency", "0"], ["--warm-passes", "0"], ["--max-tokens", "1"], ["--temperatures", "-1"]] {
         assert_eq!(code(&run(&["decode", "--url", "http://127.0.0.1:9", bad[0], bad[1]])), 2, "{bad:?} is checked before connecting");
     }
