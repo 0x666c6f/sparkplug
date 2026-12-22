@@ -62,6 +62,7 @@ pub fn run(a: ConvertArgs) -> Result<u8> {
     o.threads = a.threads;
     o.reproducible = a.reproducible;
     o.q2_screen = !a.no_q2_screen;
+    o.git_sha = env!("SPARKPLUG_GIT_SHA").into();
     (o.force, o.verify) = (a.force, !a.no_verify);
     if a.dry_run {
         let plan = dry_run(&o)?;
@@ -105,6 +106,7 @@ fn graft(a: &ConvertArgs) -> Result<u8> {
     o.reproducible = a.reproducible;
     o.verify = !a.no_verify;
     o.drop_base_cache = a.drop_base_cache;
+    o.git_sha = env!("SPARKPLUG_GIT_SHA").into();
     if a.dry_run {
         let plan = sparkplug_eagle3::graft::dry_run(&o).map_err(graft_failure)?;
         if a.json {

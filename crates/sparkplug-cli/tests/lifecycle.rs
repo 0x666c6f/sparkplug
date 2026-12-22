@@ -10,8 +10,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use common::{
-    chat, chat_with, code, dense_fixture, exchange, faulty_artifact, fixture, http_post, long_answer, metric, request, run, s, says_close, status, stderr,
-    stdout, Server,
+    chat, chat_with, code, dense_fixture, exchange, faulty_artifact, fixture, http_post, long_answer, metric, request, revision, run, s, says_close, status,
+    stderr, Server,
 };
 use serde_json::{json, Value};
 
@@ -49,9 +49,8 @@ fn serve_logs_its_start_stage_by_stage_and_exports_it() {
     assert!(health.contains("\"status\":\"ready\"") && health.contains("\"max_concurrency\":8"), "{health}");
     let (status, metrics) = srv.get("/metrics");
     assert_eq!(status, 200);
-    let version = stdout(&run(&["--version"]));
-    let revision = version.split_once("(git ").and_then(|(_, rest)| rest.split_once(';')).unwrap().0;
-    assert!(metrics.contains(&format!("git_sha=\"{revision}\"")), "/metrics names another revision than {version}");
+    let revision = revision();
+    assert!(metrics.contains(&format!("git_sha=\"{revision}\"")), "/metrics names another revision than {revision}");
     let stage =
         |name: &str| metric(&metrics, &format!("sparkplug_cold_start_seconds{{stage=\"{name}\"}}")).unwrap_or_else(|| panic!("no stage {name} in\n{metrics}"));
     let total = stage("total");

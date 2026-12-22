@@ -86,6 +86,9 @@ All notable changes to this project are documented in this file. The format is b
 - A stop lets the engine finish every request that it has taken. One that it had taken a moment before was refused with
   503 `shutting_down`, or its stream ended with that error, as if it still waited for a slot.
 - `Bearer` in `Authorization: Bearer KEY` may be written in any case, as RFC 9110 has it. `bearer` was refused with 401.
+- An artifact names the commit of the `sparkplug` that wrote it (`converter.git_sha` in its provenance, and
+  `eagle3.grafted_by.git_sha` after a graft), which was always `unknown`. With `--reproducible`, two commits that convert
+  alike therefore write files that differ there; the payload, its digest and the `uuid` are the same.
 
 ## [0.1.0] - 2026-12-22
 

@@ -12,11 +12,13 @@ use std::ptr::null_mut;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
 
-use common::{bin, code, dense_fixture, fixture, http_get, http_post, qwen4_fixture, qwen4_nvfp4_fixture, run, s, stderr, stdout, three_tap_artifact, Server};
+use common::{
+    bin, code, dense_fixture, fixture, http_get, http_post, qwen4_fixture, qwen4_nvfp4_fixture, revision, run, s, stderr, stdout, three_tap_artifact, Server,
+};
 use serde_json::Value;
 use sparkplug_core::ids::{RecipeId, TokenId};
 use sparkplug_core::Tokenizer;
-use sparkplug_format::{fixture, MemStore, Tekken};
+use sparkplug_format::{fixture, ConvertOptions, MemStore, Tekken};
 use sparkplug_models::qwen4;
 
 #[test]
@@ -176,7 +178,10 @@ fn convert_writes_the_same_artifact_as_the_library() {
     let f = fixture();
     assert!(f.convert_output.contains("verified:"), "{}", f.convert_output);
     let dir = tempfile::tempdir().unwrap();
-    let (_, lib) = fixture::build_artifact(dir.path(), 7, RecipeId::W25_INT4_MXFP8).unwrap();
+    let mut o = ConvertOptions::new(&f.paths.checkpoint, dir.path().join("library.splug"));
+    (o.w25, o.shortlist) = (Some(f.paths.w25.clone()), Some(f.paths.shortlist.clone()));
+    (o.reproducible, o.git_sha) = (true, revision());
+    let lib = sparkplug_format::convert(&o).unwrap();
     assert_eq!(std::fs::read(&f.artifact).unwrap(), std::fs::read(&lib.output).unwrap());
 }
 
@@ -247,7 +252,8 @@ fn inspect_prints_text_and_json() {
     let j = run(&["convert", "--inspect", s(&f.artifact), "--json"]);
     assert_eq!(code(&j), 0);
     let v: Value = serde_json::from_slice(&j.stdout).unwrap();
-    assert!(v.is_object());
+    let made_by = serde_json::json!({"name": "sparkplug", "version": env!("CARGO_PKG_VERSION"), "git_sha": revision()});
+    assert_eq!(v["provenance"]["converter"], made_by, "an artifact names the build that made it");
 }
 
 /// Muse-Glimmer's INT4 release and its drafter's are two directories and make one artifact, which verifies
@@ -809,7 +815,9 @@ fn convert_picks_int4_for_a_dense_checkpoint_in_either_layout() {
     let f = dense_fixture();
     assert!(f.convert_output.contains("verified:"), "{}", f.convert_output);
     let dir = tempfile::tempdir().unwrap();
-    let (_, lib) = fx::build_artifact(dir.path(), 7, Variant::NATIVE).unwrap();
+    let mut o = ConvertOptions::new(&f.checkpoint, dir.path().join("library.splug"));
+    (o.recipe, o.reproducible, o.git_sha) = (RecipeId::INT4, true, revision());
+    let lib = sparkplug_format::convert(&o).unwrap();
     assert_eq!(std::fs::read(&f.artifact).unwrap(), std::fs::read(&lib.output).unwrap());
     let hf = fx::write_checkpoint(dir.path(), 7, Variant::HF).unwrap();
     let out = dir.path().join("hf.splug");

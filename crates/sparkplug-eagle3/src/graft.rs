@@ -66,6 +66,8 @@ pub struct GraftOptions {
     /// Advise the kernel to drop the base's pages once copied. Off by default: the base may be the
     /// artifact a running server maps.
     pub drop_base_cache: bool,
+    /// The commit the calling program was built from, for the provenance.
+    pub git_sha: String,
 }
 
 impl GraftOptions {
@@ -81,6 +83,7 @@ impl GraftOptions {
             reproducible: false,
             verify: true,
             drop_base_cache: false,
+            git_sha: "unknown".into(),
         }
     }
 }
@@ -644,7 +647,7 @@ fn identity_json(d: &DrafterIdentity) -> serde_json::Value {
 
 /// The provenance of the result: the base's (JSON) with the per-tensor entries of the MTP tensors
 /// replaced, removed or added, and an `eagle3` record. `conv` is `None` for the estimate.
-fn provenance(p: &Prepared, conv: Option<&[Converted]>) -> Vec<u8> {
+fn provenance(p: &Prepared, git_sha: &str, conv: Option<&[Converted]>) -> Vec<u8> {
     let plan = plan_with(&p.arch, p.formats);
     let entries: Vec<serde_json::Value> = plan
         .iter()
@@ -673,7 +676,7 @@ fn provenance(p: &Prepared, conv: Option<&[Converted]>) -> Vec<u8> {
     v["per_tensor"] = serde_json::Value::Array(per);
     let h = &p.art.header;
     v["eagle3"] = serde_json::json!({
-        "grafted_by": {"name": "sparkplug", "version": env!("CARGO_PKG_VERSION"), "git_sha": option_env!("SPARKPLUG_GIT_SHA").unwrap_or("unknown")},
+        "grafted_by": {"name": "sparkplug", "version": env!("CARGO_PKG_VERSION"), "git_sha": git_sha},
         "drafter": identity_json(&p.identity),
         "taps": (p.formats.kind == DrafterKind::ThreeTap).then_some(p.arch.taps),
         "fc_3tap_format": (p.formats.kind == DrafterKind::ThreeTap).then_some(p.formats.fc.name()),
@@ -724,7 +727,7 @@ fn capacity(estimate: &[u8], page: u64) -> u64 {
 /// metadata and the drafter's header, scales and weights (for the SHA-256 and the scale checks).
 pub fn dry_run(opts: &GraftOptions) -> Result<GraftPlan, GraftError> {
     let p = prepare(opts)?;
-    let est = provenance(&p, None);
+    let est = provenance(&p, &opts.git_sha, None);
     let cap = capacity(&est, p.art.header.align_tensor as u64);
     let lay = layout(&p, None, est, cap)?;
     Ok(plan_of(&p, opts, &lay))
@@ -904,8 +907,8 @@ pub fn graft(opts: &GraftOptions) -> Result<GraftReport, GraftError> {
 
     let t0 = Instant::now();
     let conv = pool.install(|| convert_with(&p.arch, p.formats, &p.overlay))?;
-    let cap = capacity(&provenance(&p, None), page);
-    let mut lay = layout(&p, Some(&conv), provenance(&p, Some(&conv)), cap)?;
+    let cap = capacity(&provenance(&p, &opts.git_sha, None), page);
+    let mut lay = layout(&p, Some(&conv), provenance(&p, &opts.git_sha, Some(&conv)), cap)?;
     let plan = plan_of(&p, opts, &lay);
     let t_convert = t0.elapsed().as_secs_f64();
 

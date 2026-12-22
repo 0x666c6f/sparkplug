@@ -335,7 +335,7 @@ fn provenance(opts: &ConvertOptions, inp: &Inputs, plan: &Plan, written: &[Writt
         }),
     };
     let v = serde_json::json!({
-        "converter": {"name": "sparkplug", "version": env!("CARGO_PKG_VERSION"), "git_sha": option_env!("SPARKPLUG_GIT_SHA").unwrap_or("unknown")},
+        "converter": {"name": "sparkplug", "version": env!("CARGO_PKG_VERSION"), "git_sha": opts.git_sha},
         "arch": plan.dims.arch.name(),
         "recipe": plan.recipe.name(),
         "sources": sources,
