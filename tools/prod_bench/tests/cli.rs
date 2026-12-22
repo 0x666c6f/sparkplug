@@ -478,14 +478,15 @@ fn the_matrix_is_held_against_a_reference_and_its_exit_code_says_what_got_worse(
             // Off the protocol nothing is compared, and nothing is kept.
             let (code, _, err, _) = matrix(&fast, &["--concurrency", "1", "--k", "2", "--max-tokens", "16", "--reference", path(&slow_ref)]);
             assert_eq!(code, 4, "{err}");
-            let (code, _, err, _) = matrix(
-                &fast,
-                &["--concurrency", "1", "--k", "2", "--max-tokens", "16", "--reference", path(&empty), "--write-reference", path(&file("no.json"))],
-            );
-            assert!(
-                code == 4 && err.contains("this run is no reference: this run: 1 warm-up and 5 warm passes, max_tokens 16") && !file("no.json").exists(),
-                "{err}"
-            );
+            // What cannot become a reference is refused before the first request, not after a quarter of an hour.
+            let keep = ["--concurrency", "2", "--k", "2", "--reference", path(&empty), "--write-reference", path(&file("no.json"))].map(String::from);
+            let keep: Vec<&str> = keep.iter().map(String::as_str).collect();
+            let (code, _, err, requests) = matrix(&fast, &[&keep[..], &["--max-tokens", "16"]].concat());
+            assert_eq!((code, requests), (2, 0), "{err}");
+            assert!(err.contains("this run cannot become a reference: this run: 1 warm-up and 5 warm passes, max_tokens 16"), "{err}");
+            // A wrong text shows only when it is there.
+            let (code, _, err, _) = matrix(&mock(MockConfig { chunk_ms: 0, mixes_streams: true, ..quick() }), &keep);
+            assert!(code == 4 && err.contains("no.json not written, this run is no reference: ") && !file("no.json").exists(), "{err}");
             // A server that cannot run it, or runs something else, is told so before the first request.
             let eight = MockServer::start(quick(), 0).unwrap();
             let other = mock(MockConfig { arch: "mock".into(), ..quick() });

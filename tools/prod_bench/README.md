@@ -261,10 +261,11 @@ prod-bench matrix --url http://127.0.0.1:8000 --label "<machine, driver>" \
 ```
 
 It is written only if every setting followed the protocol and every stream kept to the text of its
-prompt. The file has one line for each setting, and it doesn't say at which URL it was measured. It
-holds for one machine. On another, record a reference there and name it with `--reference`. The report
-says how old it is: a machine drifts by more than 1 % over days, so after a surprise measure the old
-revision again next to the new one.
+prompt. What rules a run out beforehand, such as another model or fewer passes, ends the command
+before the first request (exit code 2). The file has one line for each setting, and it doesn't say
+at which URL it was measured. It holds for one machine. On another, record a reference there and
+name it with `--reference`. The report says how old it is: a machine drifts by more than 1 % over
+days, so after a surprise measure the old revision again next to the new one.
 
 ### How the historical numbers differ
 

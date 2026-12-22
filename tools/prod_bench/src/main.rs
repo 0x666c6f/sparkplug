@@ -189,7 +189,8 @@ struct MatrixArgs {
     #[arg(long, value_name = "FILE.json")]
     reference: Option<PathBuf>,
     /// Keep this run as the reference of later ones (tools/prod_bench/matrix.json in the repository; --label names the
-    /// machine). Exits 0 whatever changed, and 4 without writing if the run did not follow the protocol.
+    /// machine). Exits 0 whatever changed, and 4 without writing if the run did not follow the protocol; what rules it
+    /// out beforehand is said before the first request.
     #[arg(long, value_name = "FILE.json")]
     write_reference: Option<PathBuf>,
     /// Write the whole result as JSON: a decode result like any other.
@@ -612,6 +613,9 @@ fn run_matrix(a: MatrixArgs) -> Result<u8> {
     }
     check_k(&t, &cfg)?;
     matrix::check(&t, &cfg, &reference).map_err(usage)?;
+    if a.write_reference.is_some() {
+        matrix::check_kept(&t, &cfg).map_err(|why| usage(format!("--write-reference: this run cannot become a reference: {why}")))?;
+    }
     if !whole {
         matrix::narrow(&mut reference, &cfg);
     }

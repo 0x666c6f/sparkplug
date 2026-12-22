@@ -67,6 +67,21 @@ pub fn check(t: &Target, cfg: &DecodeConfig, reference: &Value) -> Result<(), St
     Ok(())
 }
 
+/// Why no run of `cfg` on this server could become a reference, whatever it measures. Asked before the first
+/// request of one that is to be kept: afterwards the answer would cost a quarter of an hour.
+pub fn check_kept(t: &Target, cfg: &DecodeConfig) -> Result<(), String> {
+    let e = json!({"target": t.describe(), "config": cfg.json()});
+    let mut why = report::off_plan(&e, &e["config"]["warm_passes"], 0.0);
+    if !cfg.scrape_metrics {
+        why.push("with --no-metrics nothing says in which mode the server decoded".into());
+    }
+    if why.is_empty() {
+        Ok(())
+    } else {
+        Err(why.join("; "))
+    }
+}
+
 /// Measures the matrix and holds it against the reference; what came out slower is measured once more.
 /// `envelope` makes the result of a sweep.
 pub fn run(
@@ -317,7 +332,19 @@ mod tests {
         let of = |arch: &str| json!({"target": {"x_sparkplug": {"arch": arch, "recipe": GATE_RECIPE}}, "results": {"settings": [{"key": "c1_t0_suite_k0"}]}});
         assert_eq!(check(&t, &sweep(&[1], &[]), &of(GATE_ARCH)), Ok(()));
         assert!(check(&t, &sweep(&[1], &[]), &of("qwen4")).unwrap_err().contains("the reference was measured on qwen4 / "));
-        assert_eq!(m.requests(), 0);
+        // To be kept, a run has to follow the protocol on the model of the gates.
+        let gate = || DecodeConfig { prompts: PromptSet::Suite, ..DecodeConfig::protocol() };
+        assert_eq!(check_kept(&t, &gate()), Ok(()));
+        let mock = MockServer::start(MockConfig::default(), 0).unwrap();
+        for (t, cfg, why) in [
+            (&t, sweep(&[1], &[]), "1 warm-up and 2 warm passes, max_tokens 12"),
+            (&t, DecodeConfig { seeds: vec![1, 2, 3, 4, 5], ..gate() }, "seeds [1,2,3,4,5], not [42,43,44,45,46]"),
+            (&t, DecodeConfig { scrape_metrics: false, ..gate() }, "--no-metrics"),
+            (&target(&mock), gate(), "the server runs mock / mock, the gate is defined on"),
+        ] {
+            assert!(check_kept(t, &cfg).unwrap_err().contains(why), "{why}: {:?}", check_kept(t, &cfg));
+        }
+        assert_eq!((m.requests(), mock.requests()), (0, 0));
     }
 
     #[test]

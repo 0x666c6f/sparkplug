@@ -237,23 +237,32 @@ pub(crate) fn off_fields(e: &Value, temperature: f64, streams: bool) -> Option<S
     (!odd.is_empty()).then(|| format!("--extra-body changes the requests ({})", odd.join(", ")))
 }
 
-/// What keeps a decode setting from being judged besides its prompt, at whichever K it ran: the
-/// passes, the seeds, the tokens, the server, the K that ran against the one asked for, and the mode.
-fn off_decode_protocol(e: &Value, setting: &Value) -> Vec<String> {
-    let (cfg, sum) = (&e["config"], &setting["summary"]);
+/// What keeps every setting of a run from being judged, whatever it measures: its passes, tokens and seeds, the
+/// fields it adds and the model the server runs. All of it is known before the first request, from the `config`
+/// and the `target` of a result.
+pub(crate) fn off_plan(e: &Value, warm_passes: &Value, temperature: f64) -> Vec<String> {
+    let cfg = &e["config"];
     let mut why = vec![];
-    let warm = sum["warm_passes"].as_u64();
-    if warm != Some(GATE_WARM_PASSES) || cfg["warmup_passes"].as_u64().unwrap_or(0) == 0 || cfg["max_tokens"].as_u64() != Some(GATE_MAX_TOKENS) {
-        why.push(format!("this run: {} warm-up and {} warm passes, max_tokens {}", cfg["warmup_passes"], sum["warm_passes"], cfg["max_tokens"]));
+    if warm_passes.as_u64() != Some(GATE_WARM_PASSES) || cfg["warmup_passes"].as_u64().unwrap_or(0) == 0 || cfg["max_tokens"].as_u64() != Some(GATE_MAX_TOKENS)
+    {
+        why.push(format!("this run: {} warm-up and {warm_passes} warm passes, max_tokens {}", cfg["warmup_passes"], cfg["max_tokens"]));
     }
     if cfg["seeds"] != json!(GATE_SEEDS) {
         why.push(format!("seeds {}, not {}", cfg["seeds"], json!(GATE_SEEDS)));
     }
-    why.extend(off_fields(e, setting["temperature"].as_f64().unwrap_or(0.0), true));
+    why.extend(off_fields(e, temperature, true));
+    why.extend(off_model(e));
+    why
+}
+
+/// What keeps a decode setting from being judged besides its prompt, at whichever K it ran: the
+/// passes, the seeds, the tokens, the server, the K that ran against the one asked for, and the mode.
+fn off_decode_protocol(e: &Value, setting: &Value) -> Vec<String> {
+    let sum = &setting["summary"];
+    let mut why = off_plan(e, &sum["warm_passes"], setting["temperature"].as_f64().unwrap_or(0.0));
     if sum["conformance"]["ok"] != true || sum["conformance"]["usage_reported"] != true {
         why.push("the passes did not follow the protocol (see the conformance notes)".into());
     }
-    why.extend(off_model(e));
     why.extend(off_asked_k(e, setting));
     why.extend(off_mode(e, setting));
     why
