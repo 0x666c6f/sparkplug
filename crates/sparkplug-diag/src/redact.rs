@@ -1,20 +1,25 @@
 //! Takes out of the parts of a bundle what is nobody's business: keys, tokens and passwords, the text of
-//! requests, the home directory and the name of the host.
+//! requests, the home directory, the name of the host and IP addresses.
 //!
 //! A secret is known in one of three ways: the caller names it, it stands beside a name that says so
 //! (`api_key`, `--api-key`, `Authorization:`), or it has a shape that nothing else has (`sk-…`, a JWT). One that
 //! was found in one part is taken out of all of them, also where nothing gives it away, as in a path, unless it
-//! might be a word.
+//! might be a word. The name that `--host` gives a server is treated the same.
+//!
+//! An IP address is known by its shape alone, wherever it stands, and becomes `address`. A port behind it stays, and so
+//! do the addresses that every machine has, such as 127.0.0.1.
 //!
 //! JSON is read as JSON, so that a value ends where it ends. Anything else, and JSON that cannot be read, is
 //! searched as text. What is not private stays as it is, byte for byte.
 use std::borrow::Cow;
+use std::net::IpAddr;
 use std::ops::Range;
 use std::path::Path;
 
 const SET: &[u8] = b"set";
 const REMOVED: &[u8] = b"removed";
 const HOST: &[u8] = b"host";
+const ADDRESS: &[u8] = b"address";
 /// JSON nested deeper than this is searched as text.
 const MAX_DEPTH: u32 = 64;
 /// Values found beside a name that are then looked for everywhere. A server has one or two.
@@ -24,7 +29,7 @@ const MAX_FOUND: usize = 256;
 #[derive(Clone, Default)]
 pub struct Redactor {
     secrets: Vec<Vec<u8>>,
-    found: Vec<Vec<u8>>,
+    found: Vec<Needle>,
     home: Vec<u8>,
     host: Vec<u8>,
 }
@@ -94,9 +99,9 @@ impl Redactor {
     /// The parts of one bundle without what is private. A secret that one of them gives away goes from all.
     pub fn clean<'a>(&self, parts: &[&'a [u8]]) -> Vec<Cow<'a, [u8]>> {
         let mut found = Vec::new();
-        let pass = |search: Search<'_>, found: &mut Vec<Vec<u8>>| parts.iter().map(|p| search.part(p, found)).collect();
+        let pass = |search: Search<'_>, found: &mut Vec<Needle>| parts.iter().map(|p| search.part(p, found)).collect();
         let clean = pass(Search::new(self, &[]), &mut found);
-        if found.iter().all(|v| self.found.contains(v) || self.secrets.contains(v)) {
+        if found.iter().all(|n| self.found.contains(n) || self.secrets.contains(&n.text)) {
             return clean;
         }
         pass(Search::new(self, &found), &mut Vec::new())
@@ -115,6 +120,8 @@ enum Name {
     Key,
     /// Who somebody is.
     Person,
+    /// Where a server is. An address is known without that, so this is about a name.
+    Host,
     /// Words of a request.
     Text,
     /// Its tokens, or how many there are: a number stays.
@@ -156,6 +163,7 @@ impl Name {
                 }
             }
             b"user" | b"username" | b"logname" | b"email" => Name::Person,
+            b"host" => Name::Host,
             b"prompt" | b"prompts" | b"messages" | b"content" | b"contents" | b"completion" | b"completions" | b"input" | b"inputs" | b"arguments"
             | b"reasoning" | b"delta" | b"logprobs" => Name::Text,
             b"text" | b"calls" | b"ids" => {
@@ -181,10 +189,10 @@ impl Name {
 
     /// What is written in place of the value.
     fn mark(self) -> &'static [u8] {
-        if matches!(self, Name::Text | Name::Tokens) {
-            REMOVED
-        } else {
-            SET
+        match self {
+            Name::Text | Name::Tokens => REMOVED,
+            Name::Host => HOST,
+            _ => SET,
         }
     }
 
@@ -198,6 +206,7 @@ impl Name {
             Name::Nothing => false,
             Name::Secret | Name::Person | Name::Text | Name::Tokens => true,
             Name::Token => !is_number(value),
+            Name::Host => is_name_of_host(value),
             Name::Key => {
                 let plain = |b: &u8| b.is_ascii_alphanumeric() || b"-_+=".contains(b);
                 value.len() >= 16 && value.iter().all(plain) && value.iter().any(u8::is_ascii_digit) && value.iter().any(u8::is_ascii_alphabetic)
@@ -244,6 +253,13 @@ fn is_number(v: &[u8]) -> bool {
     v.len() < 8 && v.iter().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b',' | b'_' | b'-' | b'+'))
 }
 
+/// Whether this names a machine, perhaps with a port. `localhost` is what each of them calls itself.
+fn is_name_of_host(v: &[u8]) -> bool {
+    let (name, port) = v.split_at(until(v, 0, |b| b == b':'));
+    let own = name.rsplit(|b| *b == b'.').next().is_some_and(|last| last.eq_ignore_ascii_case(b"localhost")) || [HOST, ADDRESS].contains(&name);
+    !own && name.iter().any(u8::is_ascii_alphabetic) && name.iter().all(|b| in_name(*b)) && port.iter().skip(1).all(u8::is_ascii_digit)
+}
+
 /// Whether a value is long and odd enough to be looked for everywhere.
 fn is_distinct(v: &[u8]) -> bool {
     v.len() >= 16 || v.len() >= 8 && !v.iter().all(u8::is_ascii_alphabetic)
@@ -278,6 +294,7 @@ impl<'a> Edits<'a> {
 }
 
 /// Something to look for, and what to put in its place.
+#[derive(Clone, PartialEq, Eq)]
 struct Needle {
     text: Vec<u8>,
     found: Found,
@@ -304,11 +321,11 @@ struct Search<'r> {
 }
 
 impl<'r> Search<'r> {
-    fn new(r: &'r Redactor, found: &[Vec<u8>]) -> Search<'r> {
+    fn new(r: &'r Redactor, found: &[Needle]) -> Search<'r> {
         let mut s = Search { needles: std::array::from_fn(|_| Vec::new()), home: &r.home, host: &r.host, starts: [false; 256] };
-        // Of the flags, headers and paths; then the first letters of the shapes.
-        for b in b"=:-/bBshgxAne" {
-            s.starts[*b as usize] = true;
+        // Of the flags, headers and paths; then the first letters of the shapes and the digits of an address.
+        for b in (0..=u8::MAX).filter(|b| b"=:-/shgxn".contains(b) || b.is_ascii_hexdigit()) {
+            s.starts[b as usize] = true;
         }
         if let Some(first) = r.host.first() {
             s.starts[first.to_ascii_lowercase() as usize] = true;
@@ -317,8 +334,8 @@ impl<'r> Search<'r> {
         for v in r.secrets.iter().filter(|v| v.len() >= 4) {
             s.add(v, if is_distinct(v) { Found::Anywhere } else { Found::Apart }, SET);
         }
-        for v in r.found.iter().chain(found) {
-            s.add(v, Found::Anywhere, SET);
+        for n in r.found.iter().chain(found) {
+            s.add(&n.text, n.found, n.with);
         }
         // Whoever has a directory under /home has its name also in other places: /data/ada/models.
         if let Some(user) = r.home.strip_prefix(b"/home/").or(r.home.strip_prefix(b"/Users/")) {
@@ -350,7 +367,7 @@ impl<'r> Search<'r> {
         }
     }
 
-    fn part<'a>(&self, part: &'a [u8], found: &mut Vec<Vec<u8>>) -> Cow<'a, [u8]> {
+    fn part<'a>(&self, part: &'a [u8], found: &mut Vec<Needle>) -> Cow<'a, [u8]> {
         let seen = found.len();
         let json = std::str::from_utf8(part).ok().and_then(|_| Json { search: self, at: 0, out: Edits::new(part), found }.document());
         json.unwrap_or_else(|| {
@@ -360,7 +377,7 @@ impl<'r> Search<'r> {
     }
 
     /// `words` is false for a name in a schema, where a host called `memory` changes nothing.
-    fn text<'a>(&self, t: &'a [u8], words: bool, found: &mut Vec<Vec<u8>>) -> Cow<'a, [u8]> {
+    fn text<'a>(&self, t: &'a [u8], words: bool, found: &mut Vec<Needle>) -> Cow<'a, [u8]> {
         let mut out = Edits::new(t);
         let mut i = 0;
         while i < t.len() {
@@ -404,7 +421,11 @@ impl<'r> Search<'r> {
     }
 
     /// What has to go that is found out at byte `i`. It never begins before that byte.
-    fn at(&self, t: &[u8], i: usize, words: bool, found: &mut Vec<Vec<u8>>) -> Option<(Range<usize>, &'static [u8])> {
+    fn at(&self, t: &[u8], i: usize, words: bool, found: &mut Vec<Needle>) -> Option<(Range<usize>, &'static [u8])> {
+        // First, as a user may be called ada, and ada:0::5 is an address.
+        if let Some(end) = address(t, i) {
+            return Some((i..end, ADDRESS));
+        }
         if let Some(n) = self.known(t, i, words) {
             return Some((i..i + n.text.len(), n.with));
         }
@@ -475,15 +496,23 @@ fn is_scheme(word: &[u8]) -> bool {
     [&b"bearer"[..], b"basic", b"token", b"digest", b"apikey"].iter().any(|s| word.eq_ignore_ascii_case(s))
 }
 
-/// Notes a secret, so that it goes from the other places too, without the word before it in a header.
-fn find(found: &mut Vec<Vec<u8>>, value: &[u8]) {
+/// Notes what stands beside a name of this kind, so that it goes from the other places too: a secret, without the word
+/// before it in a header, or a host, without its port. Not one that might be a word.
+fn find(found: &mut Vec<Needle>, value: &[u8], kind: Name) {
     let mut v = value.trim_ascii();
-    let first = until(v, 0, |b| b.is_ascii_whitespace());
-    if is_scheme(&v[..first]) {
-        v = v[first..].trim_ascii();
-    }
-    if is_distinct(v) && found.len() < MAX_FOUND && !found.iter().any(|f| f == v) {
-        found.push(v.into());
+    let needle = if kind == Name::Host {
+        v = &v[..until(v, 0, |b| b == b':')];
+        let odd = v.len() >= 4 && !v.iter().all(u8::is_ascii_alphabetic);
+        odd.then(|| Needle { text: v.into(), found: Found::AsWord, with: HOST })
+    } else {
+        let first = until(v, 0, |b| b.is_ascii_whitespace());
+        if is_scheme(&v[..first]) {
+            v = v[first..].trim_ascii();
+        }
+        is_distinct(v).then(|| Needle { text: v.into(), found: Found::Anywhere, with: SET })
+    };
+    if let Some(needle) = needle.filter(|n| found.len() < MAX_FOUND && !found.contains(n)) {
+        found.push(needle);
     }
 }
 
@@ -535,7 +564,7 @@ fn value_end(t: &[u8], start: usize) -> usize {
 }
 
 /// The value of `name=value`, `name: value`, `"name":"value"` and the like, with the separator at `i`.
-fn named(t: &[u8], i: usize, found: &mut Vec<Vec<u8>>) -> Option<(Range<usize>, &'static [u8])> {
+fn named(t: &[u8], i: usize, found: &mut Vec<Needle>) -> Option<(Range<usize>, &'static [u8])> {
     let colon = t[i] == b':';
     // `auth::check` is a path of Rust.
     if colon && (t.get(i + 1) == Some(&b':') || i > 0 && t[i - 1] == b':') {
@@ -584,6 +613,8 @@ fn named(t: &[u8], i: usize, found: &mut Vec<Vec<u8>>) -> Option<(Range<usize>, 
         // Prose has these words before a colon. JSON that cannot be read has quotes around them.
         Name::Text | Name::Tokens if !quoted || !opened && !list => return None,
         Name::Person if !quoted && !given => return None,
+        // `Host: x` may be prose as well.
+        Name::Host if colon && !quoted && !opened => return None,
         _ => {}
     }
     let end = if opened {
@@ -595,6 +626,8 @@ fn named(t: &[u8], i: usize, found: &mut Vec<Vec<u8>>) -> Option<(Range<usize>, 
         until(t, start, |b| b == 0)
     } else if matches!(before, Some(b'?' | b'&')) {
         until(t, start, |b| b.is_ascii_whitespace() || is_quote(b) || b"&#".contains(&b))
+    } else if kind == Name::Host {
+        word_end(t, start)
     } else if !quoted && before.is_some_and(is_quote) && (!colon || kind == Name::Secret) {
         // "DB_PASSWORD=a b" and 'X-API-Key: a b': the quotes are around the whole of it.
         closing(t, from).min(line_end(t, start))
@@ -610,8 +643,8 @@ fn named(t: &[u8], i: usize, found: &mut Vec<Vec<u8>>) -> Option<(Range<usize>, 
     if prose || !kind.hides(value.trim_ascii()) {
         return None;
     }
-    if kind.mark() == SET && !list {
-        find(found, value);
+    if kind.mark() != REMOVED && !list {
+        find(found, value, kind);
     }
     Some((start..end, kind.mark()))
 }
@@ -632,7 +665,7 @@ fn bracket_end(t: &[u8], start: usize) -> usize {
 
 /// The argument behind a flag such as `--api-key`, in a command line, in /proc/<pid>/cmdline or in a list
 /// of quoted ones. With `=` between them, [`named`] sees it.
-fn flag(t: &[u8], i: usize, found: &mut Vec<Vec<u8>>) -> Option<(Range<usize>, &'static [u8])> {
+fn flag(t: &[u8], i: usize, found: &mut Vec<Needle>) -> Option<(Range<usize>, &'static [u8])> {
     let name_end = until(t, i, |b| !in_name(b));
     let kind = Name::of(&t[i..name_end]).given();
     if kind == Name::Nothing {
@@ -654,7 +687,8 @@ fn flag(t: &[u8], i: usize, found: &mut Vec<Vec<u8>>) -> Option<(Range<usize>, &
         let word = if quoted { closing(t, start) } else { word_end(t, start) };
         // Advice names the flag in a sentence.
         let prose = [&b"KEY"[..], b"TOKEN", b"and", b"for", b"has", b"if", b"in", b"is", b"needs", b"or", b"the", b"to", b"with"];
-        if prose.contains(&&t[start..word]) {
+        let a_word = !quoted && t[start..word].iter().all(u8::is_ascii_alphabetic);
+        if prose.contains(&&t[start..word]) || kind == Name::Host && a_word {
             return None;
         }
         end = if quoted { word } else { value_end(t, start) };
@@ -663,18 +697,18 @@ fn flag(t: &[u8], i: usize, found: &mut Vec<Vec<u8>>) -> Option<(Range<usize>, &
     if !kind.hides(value) {
         return None;
     }
-    if kind.mark() == SET {
-        find(found, value);
+    if kind.mark() != REMOVED {
+        find(found, value, kind);
     }
     Some((start..end, kind.mark()))
 }
 
 /// The name and the password in `scheme://name:password@host`.
-fn login(t: &[u8], start: usize, found: &mut Vec<Vec<u8>>) -> Option<(Range<usize>, &'static [u8])> {
+fn login(t: &[u8], start: usize, found: &mut Vec<Needle>) -> Option<(Range<usize>, &'static [u8])> {
     let end = until(t, start, |b| b.is_ascii_whitespace() || is_quote(b) || b"/\\?#<>,".contains(&b) || b == 0);
     let at = start + t[start..end].iter().rposition(|b| *b == b'@')?;
     if let Some(colon) = t[start..at].iter().position(|b| *b == b':') {
-        find(found, &t[start + colon + 1..at]);
+        find(found, &t[start + colon + 1..at], Name::Secret);
     }
     (at > start).then_some((start..at, SET))
 }
@@ -688,6 +722,62 @@ fn pem(t: &[u8], i: usize) -> Option<(Range<usize>, &'static [u8])> {
     }
     let end = t[start..].windows(9).position(|w| w == b"-----END ").map_or(t.len(), |n| start + n);
     Some((start..end, SET))
+}
+
+/// Where an IP address ends that begins at byte `i`. Those that every machine has stay: 127.0.0.1 and ::1, which are
+/// itself, and 0.0.0.0 and ::, which are all that it has. They say whether others can reach a server.
+///
+/// Three numbers are a version, such as 13.0.88. Four may be one as well. Nobody can tell, so they go, unless there is
+/// more before or behind them: `v1.2.3.4`, `libcublas.so.13.0.2.14`.
+fn address(t: &[u8], i: usize) -> Option<usize> {
+    // What is behind the first number tells nearly everything else apart.
+    let digits = t[i..].iter().take(5).take_while(|b| b.is_ascii_hexdigit()).count();
+    let v6 = match t.get(i + digits)? {
+        b'.' if digits > 0 && digits < 4 => false,
+        b':' if digits > 0 && digits < 5 || t[i..].starts_with(b"::") => true,
+        _ => return None,
+    };
+    let begins = match &t[..i] {
+        [] => true,
+        // An escape: `\n10.0.0.5`, `%2F10.0.0.5`.
+        [.., b'\\', b'n' | b'r' | b't'] => true,
+        [.., b'%', a, b] if a.is_ascii_hexdigit() && b.is_ascii_hexdigit() => true,
+        // The rest of a number, or of a path in Rust: `1.3.6.1.4.1`, `foo::dead::beef`, `<f32 as Add>::add`.
+        [.., before, b'.'] if !v6 => !before.is_ascii_alphanumeric(),
+        [.., b':', b':'] => t[i].is_ascii_digit(),
+        [.., b':' | b'_' | b'>'] if digits == 0 => false,
+        [.., before] => !before.is_ascii_alphanumeric(),
+    };
+    if !begins {
+        return None;
+    }
+    // The longest one is ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255. A port or the end of a sentence may look like more of it.
+    let run = t[i..].iter().take(45).take_while(|b| b.is_ascii_hexdigit() || matches!(b, b'.' | b':')).count();
+    let mut ends = (i + 2..=i + run).rev().filter(|end| !t.get(*end).is_some_and(u8::is_ascii_alphanumeric));
+    let (end, text, ip) = ends.find_map(|end| {
+        let text = std::str::from_utf8(&t[i..end]).ok()?;
+        Some((end, text, text.parse::<IpAddr>().ok()?))
+    })?;
+    let is_name = |n: &str| !n.contains(':') && !n.starts_with(|c: char| c.is_ascii_digit());
+    let other = match (ip, &t[end..]) {
+        // A fifth number.
+        (IpAddr::V4(_), [b'.', b'0'..=b'9', ..]) => true,
+        // The kernel of WSL 2 is called 5.15.167.4-microsoft-standard-WSL2, and `host/kernel` begins with that.
+        (IpAddr::V4(_), [b'-', next, ..]) => i == 0 && next.is_ascii_alphabetic(),
+        // `f32::add` is a path as well. The first number of an address that somebody has is not as short.
+        (IpAddr::V6(_), _) => digits < 4 && text.split("::").all(is_name),
+        _ => false,
+    };
+    let every_machine_has_it = match ip.to_canonical() {
+        IpAddr::V4(ip) => matches!(ip.octets()[0], 0 | 127),
+        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unspecified(),
+    };
+    if other || every_machine_has_it {
+        return None;
+    }
+    // The interface behind a `%` belongs to it, and may be named after its hardware address.
+    let zone = if ip.is_ipv6() && t.get(end) == Some(&b'%') { t[end + 1..].iter().take_while(|b| b.is_ascii_alphanumeric()).count() } else { 0 };
+    Some(if zone > 0 { end + 1 + zone } else { end })
 }
 
 /// A secret by its looks alone. `i` begins a word.
@@ -740,7 +830,7 @@ struct Json<'s, 'r, 'a> {
     search: &'s Search<'r>,
     at: usize,
     out: Edits<'a>,
-    found: &'s mut Vec<Vec<u8>>,
+    found: &'s mut Vec<Needle>,
 }
 
 impl<'a> Json<'_, '_, 'a> {
@@ -787,8 +877,8 @@ impl<'a> Json<'_, '_, 'a> {
             b'"' => {
                 let was = self.string()?;
                 let new = if kind.hides(&was) {
-                    if kind.mark() == SET {
-                        find(self.found, &was);
+                    if kind.mark() != REMOVED {
+                        find(self.found, &was, kind);
                     }
                     Cow::Borrowed(kind.mark())
                 } else {
@@ -805,7 +895,7 @@ impl<'a> Json<'_, '_, 'a> {
                 self.at = until(from, start, |b| !(b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E')));
                 let number = &from[start..self.at];
                 if kind == Name::Secret {
-                    find(self.found, number);
+                    find(self.found, number, kind);
                 }
                 if kind == Name::Secret || (0..number.len()).any(|i| self.search.known(number, i, false).is_some()) {
                     self.out.put(start..self.at, b"\"set\"");

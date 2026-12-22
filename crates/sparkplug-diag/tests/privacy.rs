@@ -1,6 +1,8 @@
 //! Nothing private is in a bundle, and everything else is there as it was.
 mod common;
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
 use common::{meta, part, Random};
 use sparkplug_core::telemetry::{Span, SpanKind, Telemetry};
 use sparkplug_diag::{host_parts, read, write, Part, Reason, Redactor};
@@ -142,6 +144,150 @@ fn directories_and_names_of_people_and_machines_go() {
     assert_eq!(&*of_a_service.clean(&[b"/etc/x"])[0], b"/etc/x");
 }
 
+/// What has to stay as it is.
+#[track_caller]
+fn unchanged(texts: &[&str]) {
+    for text in texts {
+        assert_eq!(clean(text), *text);
+    }
+}
+
+#[test]
+fn ip_addresses_go_wherever_they_stand() {
+    check(&[
+        // What a server was told, and what it says of it.
+        ("sparkplug serve --host 192.168.1.5 --port 80", "sparkplug serve --host address --port 80"),
+        ("sparkplug serve --host=fd12:3456::5 --port 80", "sparkplug serve --host=address --port 80"),
+        ("SPARKPLUG_HOST=192.168.1.5 sparkplug serve", "SPARKPLUG_HOST=address sparkplug serve"),
+        ("serve\0--host\x00192.168.1.5\0--port\x0080\0", "serve\0--host\0address\0--port\x0080\0"),
+        (r#"{"host": "192.168.1.5", "port": 8080}"#, r#"{"host": "address", "port": 8080}"#),
+        (r#"{"host": "fd12:3456::5", "of": ["10.0.0.5", "[fe80::1]:80"]}"#, r#"{"host": "address", "of": ["address", "[address]:80"]}"#),
+        (r#"["serve", "--host", "192.168.1.5"]"#, r#"["serve", "--host", "address"]"#),
+        ("192.168.1.5:8080 is free", "address:8080 is free"),
+        ("[fd12:3456::5]:8080: Cannot assign requested address (os error 99)", "[address]:8080: Cannot assign requested address (os error 99)"),
+        // Others that it speaks to.
+        ("rank 1 at 10.0.0.2:51234: Connection reset by peer", "rank 1 at address:51234: Connection reset by peer"),
+        ("rank 1 at [fe80::2%3]:51234, timed out", "rank 1 at [address]:51234, timed out"),
+        ("--otlp-endpoint http://10.0.0.9:4318/v1/traces", "--otlp-endpoint http://address:4318/v1/traces"),
+        ("GET http://ada:letmein@[2001:db8::9]/x HTTP/1.1", "GET http://set@[address]/x HTTP/1.1"),
+        ("?to=http%3A%2F%2F10.0.0.9%3A4318", "?to=http%3A%2F%2Faddress%3A4318"),
+        (r#"{"by_peer": {"10.0.0.9": 3}, "said": "a\n10.0.0.9"}"#, r#"{"by_peer": {"address": 3}, "said": "a\naddress"}"#),
+        ("sparkplug_x{peer=\"10.0.0.9:80\"} 1.5", "sparkplug_x{peer=\"address:80\"} 1.5"),
+        // The unit of a connection has both ends in its name.
+        ("0::/system.slice/sshd@1-10.0.0.5:22-10.0.0.9:51234.service", "0::/system.slice/sshd@1-address:22-address:51234.service"),
+        ("0::/system.slice/sshd@1-fe80::5:22-fe80::9:51234.service", "0::/system.slice/sshd@1-address-address:51234.service"),
+        // In a sentence, and with a network, a range or an interface behind it.
+        ("It is 10.0.0.5. Or 10.0.0.6, (10.0.0.7) or 2001:db8::1.", "It is address. Or address, (address) or address."),
+        ("10.0.0.0/8 fd00::/8 10.0.0.1-10.0.0.9", "address/8 address/8 address-address"),
+        ("fe80::1%enx001122334455 is up, fe80::1% is not", "address is up, address% is not"),
+        // In every way to write one of version 6.
+        ("2001:0db8:85a3:0000:0000:8a2e:0370:7334 2001:DB8::A 1:2:3:4:5:6:7:8", "address address address"),
+        ("::ffff:10.0.0.5 ::FFFF:a00:5 64:ff9b::10.0.0.5 fddd::a", "address address address address"),
+        // What is known may be the beginning of one, or go on behind it.
+        ("[ada:0::5]:80 of ada", "[address]:80 of *"),
+        ("A_KEY=10.0.0.5/Zq81\nopened /run/10.0.0.5/Zq81/x", "A_KEY=set\nopened /run/address/x"),
+        // JSON that is cut off, and a text within a text.
+        ("{\"host\": \"10.0.0.5\", \"said\": \"one\\n10.0.0.6\", \"n\":", "{\"host\": \"address\", \"said\": \"one\\naddress\", \"n\":"),
+    ]);
+}
+
+#[test]
+fn what_only_looks_like_an_ip_address_stays() {
+    unchanged(&[
+        // Every machine has these. They say whether others can reach a server.
+        "listening on 127.0.0.1:8080 or 127.0.1.1, [::1]:8080, ::1, 0.0.0.0:8080, [::]:8080, :::8080 and ::ffff:127.0.0.1",
+        "--host must be an address of this machine: 127.0.0.1, or 0.0.0.0 for all of them",
+        r#"{"host": "0.0.0.0", "of": "::", "otlp_endpoint": "http://[::1]:4318"}"#,
+        // Versions.
+        "sparkplug 0.1.0, CUDA 13.0.88, V13.0.88, driver 580.95.05 and 580.196.07, 1.10.100-rc.1, 24.04.1, 0.7.0.0",
+        "/usr/lib/libcublas.so.13.0.2.14, v1.2.3.4, 0ubuntu0.22.10.1, 1.2.3.4rc1, 1.3.6.1.4.1.8072, 1.2.3.256, 1.2.3.04",
+        "7.0.0-1027-nvidia",
+        "5.15.167.4-microsoft-standard-WSL2\n",
+        // Times and numbers.
+        "2026-12-22T08:45:00.123Z 20261222T084500.123Z 2026-12-22 08:45:00,123 08:45 12:34:56:78 1797926400.123 16:9 1.5e-3 -0.25",
+        // Places in a source, paths of Rust, and what the kernel says of a group.
+        "crates/sparkplug-core/src/engine/mod.rs:31:5: core::fmt, f32::add, a::b, <f32 as Add>::add, ::add, foo::dead::beef",
+        "0::/user.slice/user-1000.slice/session-3.scope\n12:cpu,cpuacct:/\n",
+        // Names of other things.
+        "7d8a4c1e-0d4f-4e0a-9b43-5d2c8f3f6a11 4bf92f3577b34da6a3ce929d0e0e4736 00:11:22:aa:bb:cc sha256:abcdef0123 fe80 cafe:",
+        r#"{"at": 5.5, "abc": [1.5, 2], "crc32": "0a1b2c3d", "a.b.c.d": "1.2.3"}"#,
+    ]);
+}
+
+/// Any address in any form that a program gives it, in any surrounding; and any version, date and time as it was.
+#[test]
+fn every_ip_address_goes_and_no_version_or_time() {
+    let is_name = |n: &str| !n.contains(':') && !n.starts_with(|c: char| c.is_ascii_digit());
+    let mut random = Random(43);
+    let around = [("", ""), ("at ", " it"), ("[", "]:443"), ("(", ")."), ("peer=\"", "\""), ("http://[", "]/x"), ("a/", "/24"), ("x-", ","), ("x: ", "\n")];
+    for i in 0..20_000 {
+        let (before, after) = around[i % around.len()];
+        let bits = [random.next(), random.next()];
+        // Most of the numbers in an address are zero, as in those that people choose.
+        let some: Vec<u16> = (0..8).map(|n| if bits[1] >> n & 1 == 0 { 0 } else { random.next() as u16 }).collect();
+        let v4 = Ipv4Addr::from(bits[0] as u32);
+        let v6 = Ipv6Addr::from(<[u16; 8]>::try_from(some).unwrap());
+        let full = v6.segments().map(|n| format!("{n:04x}")).join(":");
+        for (text, ip) in [
+            (v4.to_string(), IpAddr::V4(v4)),
+            (v6.to_string(), IpAddr::V6(v6)),
+            (v6.to_string().to_uppercase(), IpAddr::V6(v6)),
+            (full, IpAddr::V6(v6)),
+            (v4.to_ipv6_mapped().to_string(), IpAddr::V4(v4)),
+        ] {
+            let stays = match ip.to_canonical() {
+                IpAddr::V4(v4) => matches!(v4.octets()[0], 0 | 127),
+                // `f32::add` is a path of Rust, and an address that nobody has.
+                IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified() || v6.segments()[0] < 0x1000 && text.split("::").all(is_name),
+            };
+            let expected = if stays { text.as_str() } else { "address" };
+            assert_eq!(clean(&format!("{before}{text}{after}")), format!("{before}{expected}{after}"), "{before}{text}{after}");
+        }
+        let [a, b, c, d] = [0, 12, 24, 36].map(|bit| bits[0] >> bit & 0xfff);
+        let version = format!("{before}{}.{}.{}{after}", a % 700, b % 300, c % 200);
+        assert_eq!(clean(&version), version);
+        let time = format!("{before}20{:02}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z{after}", a % 100, 1 + b % 12, 1 + c % 28, d % 24, a % 60, b % 60, c % 1000);
+        assert_eq!(clean(&time), time);
+    }
+}
+
+/// Under which name others reach a server. The machine may have another one for itself.
+#[test]
+fn the_name_that_a_server_was_given_goes() {
+    check(&[
+        (r#"{"host": "llm.corp.example.com", "port": 8080}"#, r#"{"host": "host", "port": 8080}"#),
+        (r#"{"host": "einstein", "of": {"host": ["einstein:80", "10.0.0.5.nip.io"]}}"#, r#"{"host": "host", "of": {"host": ["host", "host"]}}"#),
+        (r#"["serve", "--host", "einstein", "--port", "80"]"#, r#"["serve", "--host", "host", "--port", "80"]"#),
+        (r#"{"name": "SPARKPLUG_HOST", "value": "einstein"}"#, r#"{"name": "SPARKPLUG_HOST", "value": "host"}"#),
+        ("sparkplug serve --host llm.corp --port 80", "sparkplug serve --host host --port 80"),
+        ("sparkplug serve --host 'einstein' --port 80", "sparkplug serve --host 'host' --port 80"),
+        ("sparkplug serve --host=einstein, --port 80", "sparkplug serve --host=host, --port 80"),
+        ("serve\0--host\0einstein\0--port\x0080\0", "serve\0--host\0host\0--port\x0080\0"),
+        ("SPARKPLUG_HOST=einstein sparkplug serve", "SPARKPLUG_HOST=host sparkplug serve"),
+        ("A=1\nSPARKPLUG_HOST=einstein\nB=2", "A=1\nSPARKPLUG_HOST=host\nB=2"),
+        ("Endpoint { host: \"collector.corp\", port: 4318 }", "Endpoint { host: \"host\", port: 4318 }"),
+        // The doctor names it in a sentence, where nothing says what it is.
+        (
+            r#"{"detail": "llm-7.corp:8080 is free", "data": {"host": "llm-7.corp", "port": 8080}}"#,
+            r#"{"detail": "host:8080 is free", "data": {"host": "host", "port": 8080}}"#,
+        ),
+    ]);
+    unchanged(&[
+        r#"{"host": "localhost", "of": {"host": ["LOCALHOST:8080", "spark.localhost", "[::1]:80", "", "none", "*"]}, "n": {"host": null}}"#,
+        "--host localhost --port 80, --host needs a value, --host ADDR, --host <ADDR>, --host",
+        "--host must be an address",
+        "--host-drafter hybrid --host-drafts 4",
+        "the host: a machine",
+        r#"{"host": {"cpus": 20}, "place": "host", "host_anon": "a", "id": "host_anon"}"#,
+        "sparkplug_weights_bytes{residency=\"host\"} 4096",
+    ]);
+    // It goes from every part, whatever their order.
+    let parts = [&br#"{"detail": "llm-7.corp:8080 and 10.0.0.5"}"#[..], br#"{"host": "llm-7.corp"}"#];
+    let expected = [&br#"{"detail": "host:8080 and address"}"#[..], br#"{"host": "host"}"#];
+    assert_eq!(redactor().clean(&parts), expected);
+    assert_eq!(redactor().clean(&[parts[1], parts[0]]), [expected[1], expected[0]]);
+}
+
 /// A span of every kind with large numbers in it, and the line in which a later recorder names the trace of the caller.
 fn a_trace() -> Part {
     let tel = Telemetry::default();
@@ -161,7 +307,8 @@ fn honest_parts() -> Vec<Part> {
     let mut metrics = String::new();
     Telemetry::default().render_prometheus(&mut metrics);
     assert!(metrics.lines().count() > 100);
-    let config = r#"{"api_key": null, "host": "127.0.0.1", "port": 8080, "max_new_tokens": 4096, "token_watch": "on", "model": "/srv/models/x.splug"}"#;
+    let config = r#"{"api_key": null, "host": "127.0.0.1", "port": 8080, "max_new_tokens": 4096, "token_watch": "on", "model": "/srv/models/x.splug",
+        "otlp_endpoint": "http://[::1]:4318", "of_all": "0.0.0.0"}"#;
     let mut parts = host_parts();
     // A kernel may be without pressure, and a container without a group. The others are always there.
     for path in ["host/meminfo", "host/status", "host/limits", "host/kernel"] {
@@ -189,13 +336,17 @@ fn what_is_not_private_stays_byte_for_byte() {
 }
 
 /// In every part: secrets of its own as a flag, as a variable, in a header and in a path; others that are beside their name
-/// in one part and only in a path in the next; one that the caller knows; the home directory and the host.
+/// in one part and only in a path in the next; one that the caller knows; the home directory and the host; addresses, and
+/// the name that the server was given, which one part names as such.
 #[test]
 fn a_secret_is_nowhere_in_the_file() {
     const FLAG: &str = "flag-Zq81vXw0";
     const VARIABLE: &str = "variable Zq82/vXw0";
     const HEADER: &str = "header+Zq83\"vXw0";
     const KNOWN: &str = "kn0wn";
+    const V4: &str = "203.0.113.77";
+    const V6: &str = "2001:db8:77::5";
+    const GIVEN: &str = "llm-77.corp";
     let line = |i: usize| match i % 3 {
         0 => format!("sparkplug serve --api-key {FLAG} --port 80\nopened /run/{HEADER}/log and /srv/{KNOWN}/x\n"),
         1 => format!("SPARKPLUG_API_KEY={VARIABLE}\nGET /{FLAG}/x?q=variable%20Zq82%2FvXw0 of {KNOWN}\n"),
@@ -205,7 +356,8 @@ fn a_secret_is_nowhere_in_the_file() {
     for (i, p) in parts.iter_mut().enumerate() {
         let own =
             format!("sparkplug --api-key own{i}a-Zq9x --port 80\nMY_TOKEN=own{i}b-Zq9x\nAuthorization: Bearer own{i}c-Zq9x\n/srv/own{i}c-Zq9x/own{i}a-Zq9x\n");
-        let planted = format!("{}{own}ada@dgx-lab7:/home/ada/{KNOWN}\n", line(i));
+        let reached = format!("{V4}:80, [{V6}]:80 and {GIVEN}:80\n{}", if i == 3 { format!("SPARKPLUG_HOST={GIVEN}\n") } else { String::new() });
+        let planted = format!("{}{own}{reached}ada@dgx-lab7:/home/ada/{KNOWN}\n", line(i));
         if p.path.ends_with(".json") {
             // As a member of the document, so that it is still JSON.
             let text = String::from_utf8(p.bytes.clone()).unwrap();
@@ -216,12 +368,12 @@ fn a_secret_is_nowhere_in_the_file() {
             p.bytes.extend(planted.as_bytes());
         }
     }
-    let message = format!("cannot open /home/ada/{HEADER} on dgx-lab7: {}", line(1));
+    let message = format!("cannot open /home/ada/{HEADER} on dgx-lab7: {}rank 1 at {V4}:51234", line(1));
     let mut out = vec![];
     write(&parts, &meta(Reason::Fault { message }), &redactor().secret(KNOWN), &mut out).unwrap();
 
     let found = |what: &str| out.windows(what.len()).any(|w| w.eq_ignore_ascii_case(what.as_bytes()));
-    for what in ["Zq81", "Zq82", "Zq83", "Zq9x", "vXw0", KNOWN, "dgx-lab7", "/home/ada", "ada@"] {
+    for what in ["Zq81", "Zq82", "Zq83", "Zq9x", "vXw0", KNOWN, "dgx-lab7", "/home/ada", "ada@", V4, V6, GIVEN] {
         assert!(!found(what), "{what} is in the file");
     }
     // The rest is there, and the documents can still be read.
@@ -229,10 +381,11 @@ fn a_secret_is_nowhere_in_the_file() {
     assert_eq!(bundle.parts().count(), parts.len());
     for (path, bytes) in bundle.parts().filter(|(path, _)| path.ends_with(".json")) {
         let v: serde_json::Value = serde_json::from_slice(bytes).unwrap_or_else(|e| panic!("{path}: {e}"));
-        assert!(v["planted"].as_str().unwrap().contains("host:~/set"), "{path}: {}", v["planted"]);
+        let planted = v["planted"].as_str().unwrap();
+        assert!(planted.contains("host:~/set") && planted.contains("address:80, [address]:80 and host:80"), "{path}: {planted}");
     }
     let Reason::Fault { message } = &bundle.manifest.reason else { panic!() };
-    assert!(message.starts_with("cannot open ~/set on host: SPARKPLUG_API_KEY=set\n"), "{message}");
+    assert!(message.starts_with("cannot open ~/set on host: SPARKPLUG_API_KEY=set\n") && message.ends_with("rank 1 at address:51234"), "{message}");
 }
 
 #[test]
@@ -279,6 +432,14 @@ fn a_text_of_any_kind_is_taken() {
         "?token=",
         "&",
         "K3YK3YK3Y",
+        "10.0.0.5",
+        "fe80::1",
+        "::",
+        "%2F",
+        "%eth0",
+        "--host",
+        "\"host\"",
+        "llm-7.corp",
     ]
     .iter()
     .map(|w| w.as_bytes())

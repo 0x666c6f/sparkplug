@@ -4,7 +4,7 @@
 //! - The server collects [`Part`]s: [`trace`], [`host_parts`], the answers of `/v1/telemetry/*`, the text of
 //!   `/metrics`, its settings, the report of `sparkplug doctor`, and after a fault [`fault`].
 //! - [`write()`] packs them. A [`Redactor`] goes over every part first, so that nothing private is in the file:
-//!   no key, no home directory, no name of the host and no text of a request.
+//!   no key, no home directory, no name of the host, no IP address and no text of a request.
 //! - A [`Shelf`] keeps the last ones on disk. The server puts one there by itself when its engine fails.
 //! - [`examine()`] says what is wrong in a bundle, and [`Report`] is all of it for `sparkplug doctor --bundle`.
 //!

@@ -6,7 +6,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
-Nothing yet.
+### Changed
+
+- Diagnostic bundles hold no IP address and no name given with `--host` any more: they become `address` and `host`. The
+  addresses that every machine has stay, such as 127.0.0.1 and 0.0.0.0.
 
 ## [0.1.0] - 2026-12-22
 
