@@ -27,11 +27,9 @@ stage() {
   case $1 in
     fmt) cargo fmt --all -- --check ;;
     clippy) cargo clippy --workspace --all-targets --locked -- -D warnings ;;
-    # Type-checks the FFI layer and the device tests. build.rs does not call nvcc: no toolkit is needed.
-    cuda)
-      SPARKPLUG_CUDA_CHECK_ONLY=1 cargo clippy -p sparkplug-cuda -p sparkplug-cli --features sparkplug-cuda/cuda,sparkplug-cli/cuda \
-        --all-targets --locked -- -D warnings
-      ;;
+    # Type-checks the FFI layer and the device tests, and the code behind every other opt-in feature. build.rs
+    # does not call nvcc: no toolkit is needed.
+    cuda) SPARKPLUG_CUDA_CHECK_ONLY=1 cargo clippy --workspace --all-features --all-targets --locked -- -D warnings ;;
     test) python3 -IB tools/ci/test_cpu_suite.py && python3 -IB tools/ci/cpu_suite.py "${suite_args[@]}" ;;
   esac
 }

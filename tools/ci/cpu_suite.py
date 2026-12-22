@@ -12,8 +12,12 @@ passed. This runs the tests of the workspace with the output of the passing ones
   * a file under `tests/` runs no test at all. Files for the `cuda` feature are exempt: they need the
     device, and the `cuda` stage of ci.sh type-checks them.
 
-`--no-model-files` is for machines without the model, such as a hosted runner: the tests named in
-NEED_MODEL_FILES may then skip, and are listed. No other test may.
+A crate with other opt-in features, such as `rdma` of sparkplug-tp, is then tested once more with them,
+by the same rules. What it leaves out without them is judged there.
+
+The tests named in WAIVED need what no CI machine is given. They may skip or be ignored, and are listed.
+`--no-model-files` is for machines without the released files of the models, such as a hosted runner:
+the tests named in NEED_MODEL_FILES may then skip as well. No other test may.
 """
 import argparse
 import json
@@ -24,22 +28,43 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-CARGO_TEST = ["cargo", "test", "--workspace", "--locked"]
+WORKSPACE = ["--workspace"]
 DEVICE_TESTS = '#![cfg(feature = "cuda")]'
+# What a crate may have besides opt-in features this machine can test.
+NOT_OPT_IN = {"default", "cuda"}
 
-# They read the model's tekken.json, the headers of its checkpoint, or the 2.25-bit expert file.
+# They read files that were released with a model: tekken.json or tokenizer.json, params.json, the headers
+# of a checkpoint, or the 2.25-bit expert file.
 NEED_MODEL_FILES = {
     "cv1_real_checkpoint_dry_run_if_present",
     "formats::w25::tests::real_w25_file_validates_if_present",
     "long_texts_equal_mistral_common_with_the_model_tokenizer",
+    "real_mistral_metadata_canonicalizes_if_present",
     "t_tok_corpus_without_tools",
     "tekken::tests::real_tokenizer_round_trips_if_present",
+    "the_reference_model_s_plan_has_what_the_program_needs_if_present",
+    "the_released_models_ids_are_their_own_renderers_if_present",
+    "the_released_tokenizers_encode_as_the_reference_does_if_present",
     "token_ids_equal_mistral_common_with_the_model_tokenizer",
     "toktab::tests::real_tekken_json_if_present",
 }
 
+# README.md says what each needs and how to run it by hand.
+WAIVED = {
+    # `#[ignore]`: they read the published EAGLE-3 drafter, 220 MB, and some build a base as large.
+    "the_drafter_is_a_fine_tune_of_the_checkpoint_s_mtp_block",
+    "the_published_drafter_grafts_through_the_cli_with_the_v7_defaults",
+    "the_published_file_is_what_the_inventory_says",
+    "the_real_drafter_grafts_and_loads_exactly",
+    "the_real_scales_are_the_reference_exporter_s",
+    # They skip unless a variable names the directory they need: the CUDA toolkit's, or that drafter's headers.
+    "inventory::tests::the_real_headers_match_when_given",
+    "l2hint::tests::nvcc_compiles_the_blueprint_header",
+    "l2hint::tests::ptxas_accepts_every_generated_form",
+}
+
 BINARY = re.compile(r"^ +(?:Running .*\((.+)\)|Doc-tests .*)$")
-VERDICT = re.compile(r"^test (.+?) \.\.\. (ok|FAILED|ignored)\b")
+VERDICT = re.compile(r"^test (.+?) \.\.\. ((ok|FAILED|ignored)\b.*)$")
 OUTPUT_OF = re.compile(r"^---- (.+) stdout ----$")
 LIST = re.compile(r"^(?:successes|failures):$")
 NAME_IN_LIST = re.compile(r"^    \S+(?: - .*\(line \d+\))?$")  # the second form is a doc test's
@@ -47,11 +72,13 @@ TOTALS = re.compile(r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) igno
 SKIPPED = re.compile(r"\bskipped\b|\bnothing to check\b", re.IGNORECASE)
 
 
-def judge(log, test_files, may_skip=frozenset()):
+def judge(log, test_files, may_skip=frozenset(), again={}):
     """Reads the output of `cargo test -- --show-output`.
 
     `test_files` maps the executables of the files under `tests/` that must run tests to those files.
-    Returns the reasons to fail, the skips that `may_skip` covers, and the number of tests that passed.
+    `may_skip` names the tests that may skip or be ignored. `again` maps the executables that are built and run
+    once more with features to those features: what one leaves out for want of them is not judged here.
+    Returns the reasons to fail, what `may_skip` covers, and the number of tests that passed.
     """
     problems, excused = [], []
     counted = dict.fromkeys(test_files, 0)
@@ -66,63 +93,95 @@ def judge(log, test_files, may_skip=frozenset()):
             passed += int(m[1])
             if binary in counted:
                 counted[binary] += sum(map(int, m.groups()))
-            if m[3] != "0":
-                problems.append(f"ignored: {', '.join(ignored) or m[3] + ' tests'}")
+            excused += [f"{t}: {why}" for t, why in ignored if t in may_skip]
+            if len(ignored) != int(m[3]):
+                problems.append(f"ignored: {m[3]} tests")
+            elif names := [t for t, _ in ignored if t not in may_skip]:
+                problems.append(f"ignored: {', '.join(names)}")
         elif m := VERDICT.match(line):
-            if m[2] == "ignored":
-                ignored.append(m[1])
+            if m[3] == "ignored":
+                ignored.append((m[1], m[2]))
         elif m := OUTPUT_OF.match(line):
             test = m[1]
         elif LIST.match(line):
             test = None
         elif SKIPPED.search(line) and (test or not NAME_IN_LIST.match(line)):
+            if any(f"--features {feature}" in line for feature in again.get(binary, ())):
+                continue
             if test in may_skip:
                 excused.append(f"{test}: {line.strip()}")
             else:
                 problems.append(f"{test or 'a test whose output is not captured'} did not run: {line.strip()}")
     if not ran:
         problems.append("no test ran")
-    problems += [f"{test_files[exe]} runs no test" for exe, n in counted.items() if n == 0]
+    problems += [f"{test_files[exe]} runs no test" for exe, n in counted.items() if n == 0 and exe not in again]
     return problems, excused, passed
 
 
-def build():
-    """Builds the tests; returns the executables of the files under `tests/`, with those files."""
-    out = subprocess.run(CARGO_TEST + ["--no-run", "--message-format=json-render-diagnostics"], cwd=ROOT, stdout=subprocess.PIPE, text=True)
+def opt_in(metadata):
+    """The crates of a workspace that have opt-in features: the name of each, and the features."""
+    crates = {p["id"]: (p["name"], sorted(set(p["features"]) - NOT_OPT_IN)) for p in metadata["packages"]}
+    return {crate: (name, features) for crate, (name, features) in crates.items() if features}
+
+
+def cargo_test(what, *rest):
+    return ["cargo", "test", "--locked", *what, *rest]
+
+
+def build(what):
+    """Builds the tests of `what`; returns each executable, with its crate and its file if that is one under `tests/`."""
+    out = subprocess.run(cargo_test(what, "--no-run", "--message-format=json-render-diagnostics"), cwd=ROOT, stdout=subprocess.PIPE, text=True)
     if out.returncode:
         sys.exit("cpu suite: FAILED: the tests do not build")
-    messages = map(json.loads, out.stdout.splitlines())
-    return {m["executable"]: Path(m["target"]["src_path"]) for m in messages if m["reason"] == "compiler-artifact" and m["executable"] and m["target"]["kind"] == ["test"]}
+    built = [m for m in map(json.loads, out.stdout.splitlines()) if m["reason"] == "compiler-artifact" and m["executable"]]
+    return {m["executable"]: (m["package_id"], Path(m["target"]["src_path"]) if m["target"]["kind"] == ["test"] else None) for m in built}
+
+
+def run(what, may_skip, once_more={}):
+    """Builds and runs the tests of `what` and judges them; `once_more` are the crates of [`opt_in`]."""
+    built = build(what)
+    files = {exe: src for exe, (_, src) in built.items() if src}
+    device = {exe for exe, src in files.items() if DEVICE_TESTS in src.read_text().splitlines()}
+    must_run = {exe: src.relative_to(ROOT) for exe, src in files.items() if exe not in device}
+    log = []
+    test = subprocess.Popen(cargo_test(what, "--no-fail-fast", "--", "--show-output"), cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    for line in test.stdout:
+        sys.stdout.write(line)
+        log.append(line)
+    status = test.wait()
+    again = {exe: once_more[crate][1] for exe, (crate, _) in built.items() if crate in once_more}
+    problems, excused, passed = judge(log, must_run, may_skip, again)
+    if status:
+        problems.insert(0, f"cargo test ended with status {status}")
+    return problems, excused, passed, len(device)
 
 
 def main():
     p = argparse.ArgumentParser(description="The CPU test suite, with skipping turned into failure.")
-    p.add_argument("--no-model-files", action="store_true", help="the tests that read the model's files may skip")
+    p.add_argument("--no-model-files", action="store_true", help="the tests that read released model files may skip")
     args = p.parse_args()
     os.environ["CARGO_TERM_COLOR"] = "never"
     os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    may_skip = WAIVED | NEED_MODEL_FILES if args.no_model_files else WAIVED
 
-    files = build()
-    device = {exe for exe, src in files.items() if DEVICE_TESTS in src.read_text().splitlines()}
-    must_run = {exe: src.relative_to(ROOT) for exe, src in files.items() if exe not in device}
+    metadata = subprocess.run(["cargo", "metadata", "--no-deps", "--format-version=1", "--locked"], cwd=ROOT, stdout=subprocess.PIPE, text=True, check=True)
+    once_more = opt_in(json.loads(metadata.stdout))
+    problems, excused, passed, device = run(WORKSPACE, may_skip, once_more)
+    counts = [f"{passed} tests passed"]
+    for name, features in once_more.values():
+        what = ["-p", name, "--features", ",".join(features)]
+        more, also_excused, passed, _ = run(what, may_skip)
+        counts.append(f"{passed} with {' '.join(what)}")
+        problems += [f"{e} ({' '.join(what)})" for e in more]
+        excused += [e for e in also_excused if e not in excused]
 
-    log = []
-    run = subprocess.Popen(CARGO_TEST + ["--no-fail-fast", "--", "--show-output"], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-    for line in run.stdout:
-        sys.stdout.write(line)
-        log.append(line)
-    status = run.wait()
-
-    problems, excused, passed = judge(log, must_run, NEED_MODEL_FILES if args.no_model_files else frozenset())
-    if status:
-        problems.insert(0, f"cargo test ended with status {status}")
-    print(f"\ncpu suite: {passed} tests passed; {len(device)} files of device tests need the `cuda` feature and were not run")
+    print(f"\ncpu suite: {'; '.join(counts)}; {device} files of device tests need the `cuda` feature and were not run")
     for e in excused:
-        print(f"  skipped, needs the model's files: {e}")
+        print(f"  not run, {'waived' if e.split(': ')[0] in WAIVED else 'needs released model files'}: {e}")
     for e in problems:
         print(f"  FAILED: {e}")
     if any(e.split(" did not run: ")[0] in NEED_MODEL_FILES for e in problems):
-        print("  (on a machine without the model's files, pass --no-model-files)")
+        print("  (on a machine without the released model files, pass --no-model-files)")
     print("cpu suite: " + ("FAILED" if problems else "ok"))
     return 1 if problems else 0
 

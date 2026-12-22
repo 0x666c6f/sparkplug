@@ -707,7 +707,9 @@ mod tests {
     /// header JSON of each published file), checks the real headers; otherwise does nothing.
     #[test]
     fn the_real_headers_match_when_given() {
-        let Some(dir) = std::env::var_os("SPARKPLUG_EAGLE3_HF_HEADERS") else { return };
+        let Some(dir) = std::env::var_os("SPARKPLUG_EAGLE3_HF_HEADERS") else {
+            return eprintln!("skipped: SPARKPLUG_EAGLE3_HF_HEADERS names no directory with the published headers");
+        };
         let a = Eagle3Arch::nemochonk_nano();
         for f in HF_FILES {
             let p = Path::new(&dir).join(f.name.replace(".safetensors", ".header.json"));

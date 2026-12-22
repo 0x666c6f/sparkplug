@@ -356,7 +356,7 @@ mod tests {
     #[test]
     fn ptxas_accepts_every_generated_form() {
         let Some(bin) = cuda_bin() else {
-            eprintln!("SPARKPLUG_CUDA_BIN unset: the generated PTX is not assembled");
+            eprintln!("skipped: SPARKPLUG_CUDA_BIN is not set, so the generated PTX was not assembled");
             return;
         };
         let mut ptx = String::from(".version 9.0\n.target sm_121a\n.address_size 64\n");
@@ -418,7 +418,7 @@ mod tests {
     #[test]
     fn nvcc_compiles_the_blueprint_header() {
         let Some(bin) = cuda_bin() else {
-            eprintln!("SPARKPLUG_CUDA_BIN unset: the blueprint header is not compiled");
+            eprintln!("skipped: SPARKPLUG_CUDA_BIN is not set, so the blueprint header was not compiled");
             return;
         };
         let dir = scratch("cuh");
