@@ -565,7 +565,11 @@ async fn model(State(s): State<AppState>, id: Result<Path<String>, PathRejection
 }
 
 /// `POST /selfcheck`: asks the engine for the answers that are known, and waits for them.
-async fn self_check(State(s): State<AppState>) -> Response {
+async fn self_check(State(s): State<AppState>, req: Request) -> Response {
+    // Whatever body it has is not read. The answer may take longer than a client may be silent before that.
+    if let Some(conn) = conn::of(&req) {
+        conn.arrived();
+    }
     let guard = s.guard();
     if guard.known_answers() == 0 {
         return ApiError::no_self_check().into_response();

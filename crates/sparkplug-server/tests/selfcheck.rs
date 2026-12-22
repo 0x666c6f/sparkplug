@@ -16,6 +16,8 @@ use sparkplug_core::ids::TokenId;
 use sparkplug_core::testing::AfterLaunch;
 use sparkplug_core::Tokenizer;
 use sparkplug_server::{Checked, Guard, KnownAnswer, ServerConfig};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 
 const PATH: &str = "/selfcheck";
 
@@ -179,6 +181,33 @@ async fn a_check_waits_for_its_turn() {
         assert_eq!(status, StatusCode::OK, "{body}");
     }
     assert!(rig.metrics().await.contains("sparkplug_self_checks_total{result=\"passed\"} 2\n"));
+}
+
+/// A check can take longer than a client may be silent in the middle of a request. Whoever has asked for one has
+/// nothing more to say.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn whoever_waits_for_a_check_is_not_given_up() {
+    const PATIENCE: Duration = Duration::from_millis(300);
+    let o = EngineOptions { pause_on: Some(prefill_start()), ..Default::default() };
+    let rig = guarded(ServerConfig { client_timeout: Some(PATIENCE), ..server_config() }, o, checking);
+    let (addr, stop, server) = serve_rig(&rig).await;
+    let mut clients = vec![];
+    for rest in ["\r\n", "Content-Length: 0\r\n\r\n", "Content-Length: 2\r\n\r\n{}"] {
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(format!("POST {PATH} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{rest}").as_bytes()).await.unwrap();
+        clients.push((rest, client));
+    }
+    let gate = rig.gate.clone();
+    tokio::task::spawn_blocking(move || gate.wait_paused()).await.unwrap();
+    tokio::time::sleep(4 * PATIENCE).await;
+    rig.gate.open();
+    for (rest, mut client) in clients {
+        let mut answer = String::new();
+        tokio::time::timeout(STUCK, client.read_to_string(&mut answer)).await.expect("the self-check hangs").unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200 ") && answer.contains("\"passed\""), "{rest:?}: {answer:?}");
+    }
+    let _ = stop.send(());
+    server.await.unwrap().unwrap();
 }
 
 /// The last check comes when nobody else is served any more, and has to be heard.
