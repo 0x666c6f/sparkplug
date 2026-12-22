@@ -5,7 +5,6 @@
 //! data on every 64-bit host and `Send`. Sizes and field offsets are asserted at compile time below
 //! and checked against the C header by `sparkplug-cuda`'s ABI test.
 use crate::error::BackendError;
-use crate::tree::TreeCall;
 use crate::weights::HostRegion;
 
 /// A device address (`void*` in the C header). 0 is NULL.
@@ -1225,7 +1224,7 @@ pub trait Backend: Send {
     }
     /// One launch of a draft tree's step that is not a chain's ([`crate::tree`]). Recorded into a
     /// graph like a [`Backend::launch`].
-    fn launch_tree(&mut self, call: &TreeCall<'_>) -> Result<(), BackendError> {
+    fn launch_tree(&mut self, call: &crate::tree::TreeCall<'_>) -> Result<(), BackendError> {
         Err(BackendError::Unsupported(format!("{} {} (draft trees) on {}", call.family(), call.name(), self.caps().name)))
     }
 }

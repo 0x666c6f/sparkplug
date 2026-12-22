@@ -754,11 +754,11 @@ impl Runner {
         let t = Instant::now();
         // This request joins the decoding ones in the next tick.
         let drafter = self.drafter_for(a, self.k_of(a, decoding + 1), Self::tokens_left(a), l - 1);
-        let drafter = a.mtp_depth(drafter);
         // K14 samples the first token as it samples any other, from the full head's logits
         // (CUDA_KERNELS.md K14). A draw that does not fit its working set is the host's, as is
         // every token of a request the host samples.
         let mut host = a.sampler.site() == SamplerSite::Host;
+        let drafter = a.mtp_depth(drafter);
         if !host {
             self.bound.emit_first(rows, FirstToken { sample: true, drafter }, self.backend.as_mut())?;
             self.backend.sync()?;
