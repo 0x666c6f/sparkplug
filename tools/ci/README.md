@@ -11,7 +11,7 @@ No stage uses the GPU or needs the CUDA toolkit.
 |---|---|
 | `fmt` | `cargo fmt --all -- --check` |
 | `clippy` | clippy over the workspace and its tests, with warnings as errors |
-| `cuda` | clippy over `sparkplug-cuda` and `sparkplug-cli` with the `cuda` feature: the FFI layer and the device tests type-check. `SPARKPLUG_CUDA_CHECK_ONLY=1` keeps `build.rs` from calling nvcc, so the kernels are not compiled |
+| `cuda` | the same clippy with every feature on: the FFI layer and the device tests type-check, and so does the code behind `rdma` and other opt-in features. `SPARKPLUG_CUDA_CHECK_ONLY=1` keeps `build.rs` from calling nvcc, so the kernels are not compiled |
 | `test` | the CPU suite, run by [cpu_suite.py](cpu_suite.py), where a skipped test is a failure |
 
 ## Skipping is a failure
