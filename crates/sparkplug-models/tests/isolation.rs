@@ -1040,12 +1040,6 @@ impl Ask {
         a.request.prompt = [&base.request.prompt[..], &base.truth[..kept], &own].concat();
         a.request.prompt.truncate(s.max_context as usize - 2);
         a.request.cache = CachePolicy::UseAndStore;
-        // The drafter's rows are only there if every request of the conversation kept them.
-        a.request.k = match (base.speculates(s), s.named()) {
-            (false, _) => base.request.k,
-            (true, true) => Some(pick(r, &[1, 2])),
-            (true, false) => None,
-        };
         a
     }
 
@@ -1111,14 +1105,13 @@ fn draw(slots: u32, case: usize, named: bool) -> (Setup, Vec<Ask>, Vec<Alone>) {
         }
     }
     if !s.named() && s.max_context == 1024 && case % 2 == 0 {
-        // Half of the requests ask about one document, which ends at a grid position or behind one. The
-        // drafter's rows of it are only there if whoever reads it keeps them.
+        // Half of the requests ask about one document, which ends at a grid position or behind one.
         let n = pick(&mut r, &[256, 257, 256 + 63, 300]);
         let document = tokens(&mut r, VOCAB - 17, n);
         for a in asks.iter_mut().step_by(2) {
             a.request.prompt.truncate(40);
             a.request.prompt.splice(0..0, document.iter().copied());
-            (a.request.k, a.request.cache) = (None, CachePolicy::UseAndStore);
+            a.request.cache = CachePolicy::UseAndStore;
         }
     }
     let mut settled = settle(asks, &mut r);

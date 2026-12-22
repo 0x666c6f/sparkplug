@@ -55,6 +55,39 @@ fn a_restarted_engine_resumes_the_prompt_and_the_next_turn_where_the_last_one_le
     assert_eq!(e.ssd().store.lookups, before);
 }
 
+/// A slot without the drafter's KV rows is saved for the requests that need none. One that drafts does not find it,
+/// and what it computes itself is there for all.
+#[test]
+fn a_request_that_drafts_does_not_restore_a_prefix_without_the_drafters_rows() {
+    /// One request of an engine that has only the drive, which then has what the request leaves too.
+    fn run(e: Engine, drafts: bool, prompt: &[TokenId], response: &[TokenId]) -> (Engine, Position) {
+        let mut e = Engine { drafts, ..e.restart() };
+        let resumed = e.request(prompt, response);
+        assert_eq!(e.ssd().restores, (resumed > 0) as u64);
+        e.idle();
+        (e, resumed)
+    }
+    let (prompt, response) = (stream(1, 300), stream(2, 100));
+    let next = cat(&[&prompt, &response, &stream(3, 100)]);
+    let mut e = Engine::new();
+    for (drafts, prompt, resumes_at) in [
+        (false, &prompt, 0),
+        (false, &prompt, 299),
+        (true, &prompt, 0),
+        (true, &prompt, 299),
+        (false, &prompt, 299),
+        // The next turn is computed without: with drafts it goes on from the turn before.
+        (false, &next, 384),
+        (false, &next, 499),
+        (true, &next, 384),
+        (true, &next, 499),
+    ] {
+        let (next, resumed) = run(e, drafts, prompt, &response);
+        assert_eq!(resumed, resumes_at, "drafts: {drafts}, {} tokens", prompt.len());
+        e = next;
+    }
+}
+
 #[test]
 fn a_restore_may_be_longer_than_a_prefill_pass() {
     let mut setup = Setup::default();
@@ -889,8 +922,8 @@ fn idle_work_of_the_inner_pool_is_not_forgotten() {
         fn geometry(&self) -> &StateGeometry {
             self.0.geometry()
         }
-        fn acquire(&mut self, prompt: &[TokenId], policy: CachePolicy, sink: &mut dyn Backend) -> Result<SlotLease, StateError> {
-            self.0.acquire(prompt, policy, sink)
+        fn acquire_for(&mut self, prompt: &[TokenId], policy: CachePolicy, drafts: bool, sink: &mut dyn Backend) -> Result<SlotLease, StateError> {
+            self.0.acquire_for(prompt, policy, drafts, sink)
         }
         fn commit(&mut self, lease: &mut SlotLease, tokens: &[TokenId], upto: Position) {
             self.0.commit(lease, tokens, upto)
@@ -928,6 +961,9 @@ fn idle_work_of_the_inner_pool_is_not_forgotten() {
         }
         fn history(&self, slot: SlotId) -> Vec<TokenId> {
             self.0.history(slot)
+        }
+        fn drafted(&self, slot: SlotId) -> Position {
+            self.0.drafted(slot)
         }
         fn checkpoints(&self, slot: SlotId) -> Vec<(Position, CheckpointKind, Dev)> {
             self.0.checkpoints(slot)
