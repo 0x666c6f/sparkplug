@@ -125,6 +125,10 @@ impl BatchPlan {
 /// The depths of a window: 0 to 7 drafts.
 const DEPTHS: usize = MAX_DRAFTS + 1;
 
+/// Rounds of a search at the most. It takes a few; the bound is there for figures that nobody can reckon with, from
+/// a table of costs or a drafter: they make a poor plan, and must not keep the engine at it.
+const ROUNDS: usize = 32;
+
 /// Slots that share a program: a stretch of the order, and the drafts their windows have rows for.
 #[derive(Debug, Clone, PartialEq)]
 struct Group {
@@ -232,7 +236,7 @@ impl<'a> Search<'a> {
     fn best(&self) -> Groups {
         let mut groups = Groups::new();
         let mut rate = 0.0;
-        loop {
+        for _ in 0..ROUNDS {
             groups.clear();
             for class in &self.classes {
                 if class.turns {
@@ -246,10 +250,11 @@ impl<'a> Search<'a> {
             let ms: f64 = groups.iter().map(|g| ms(self.rule, g.of.len(), g.k, speculates(g))).sum();
             // Each round's programs do more per ms than the last one's, until there are no better ones.
             if work <= rate * ms * (1.0 + 1e-9) {
-                return groups;
+                break;
             }
             rate = work / ms;
         }
+        groups
     }
 
     fn work(&self, of: Range<usize>, k: usize) -> f64 {
@@ -274,7 +279,7 @@ impl<'a> Search<'a> {
         let mut cuts: SmallVec<[Cut; 17]> = SmallVec::new();
         cuts.push(Cut { value: 0.0, from: start, k: 0 });
         for to in start + 1..=class.of.end {
-            let mut best = Cut { value: f64::NEG_INFINITY, from: start, k: 0 };
+            let mut best = Cut { value: f64::NEG_INFINITY, from: to - 1, k: 0 };
             let mut own = Own::default();
             for from in (start.max(to.saturating_sub(self.most))..to).rev() {
                 own.add(&self.slots[self.order[from]]);
@@ -650,6 +655,27 @@ mod tests {
                 }
                 assert!(short < 1e-3 * trials as f64, "{rows} rows: {short} plans' worth is lost in {trials}");
                 assert!(parted >= parts, "{rows} rows: {parted} of {trials} part by choice");
+            }
+        }
+    }
+
+    #[test]
+    fn figures_that_make_no_sense_make_a_plan_too() {
+        let odd = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.0, 1e308, 5e-324];
+        let line = |ms| CostLine { pass_ms: ms, row_ms: ms, batch_ms: 0.0, entry_ms: 0.0, draft_ms: 0.0, draft_entry_ms: 0.0 };
+        let costs = [StepCosts::default(), line(1e308).costs().unwrap(), line(5e-324).costs().unwrap()];
+        let mut rng = Rng(9);
+        for trial in 0..500 {
+            let mut slots: Vec<StepEntry> = (0..1 + rng.below(16)).map(|i| StepEntry { fixed: rng.below(3) == 0, ..rng.slot(i, 1) }).collect();
+            for w in slots.iter_mut().flat_map(|e| &mut e.windows) {
+                if rng.below(4) == 0 {
+                    w.tokens = odd[rng.below(odd.len() as u64) as usize];
+                }
+            }
+            for costs in costs {
+                let plans = plan_steps(&slots, 8, &KRule { costs, ..rule(3, trial) });
+                assert_eq!(plans.iter().map(|p| p.entries()).sum::<usize>(), slots.len(), "trial {trial}");
+                assert!(plans.iter().all(|p| p.entries() <= 8 && p.entries() * p.window() <= ROWS), "trial {trial}: {plans:?}");
             }
         }
     }

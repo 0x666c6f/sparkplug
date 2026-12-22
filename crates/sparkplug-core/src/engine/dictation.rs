@@ -22,6 +22,7 @@ pub struct Dictation {
 }
 
 impl Dictation {
+    /// `text`: tokens of the vocabulary. The engine tests those of a request's prompt, and not these.
     pub fn of(text: &[TokenId]) -> Dictation {
         Dictation { text: text.into(), said: 0 }
     }
