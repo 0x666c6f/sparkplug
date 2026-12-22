@@ -113,9 +113,10 @@ header is small enough to mirror by hand and is checked by size/offset assertion
 
 **Build.** `build.rs` compiles each `kernels/*.cu` and `shim/rt.cpp` with
 `nvcc -arch=sm_121a -O3 -std=c++17 -Xcompiler -fPIC` (the baseline's flags `[WT:w25/Makefile]`), archives
-them into one static library, and links `cudart`. The feature `cuda` is on by default; without it the
+them into one static library, and links `cudart`. The feature `cuda` is off by default; without it the
 workspace builds with the reference backend only (CI on machines without a GPU, and all seam-S1 and
-seam-S3 tests).
+seam-S3 tests). With it, `SPARKPLUG_CUDA_CHECK_ONLY=1` skips `nvcc` and type-checks the Rust code behind the
+feature, as CI does ([tools/ci](../tools/ci/README.md)); the kernels are then not compiled.
 
 ---
 
@@ -415,9 +416,11 @@ for the engine thread, is not built ([API_AND_CLI.md](API_AND_CLI.md) §1.4).
 
 ## 5. The FFI
 
-The complete C interface is one header, `crates/sparkplug-cuda/include/sparkplug_cuda.h`: **16 runtime
-functions + 14 launchers = 30 functions** (15 runtime functions as designed, plus the residency probe's
-`spk_rt_stream_read`, added in M0 pass 3). Nothing else crosses the language line. All structs are plain
+The C interface is one header, `crates/sparkplug-cuda/include/sparkplug_cuda.h`: **19 runtime
+functions + 14 launchers = 33 functions** (15 runtime functions as designed, the residency probe's
+`spk_rt_stream_read`, added in M0 pass 3, and three for the dual stream, added in M2). `sparkplug_m2.h`
+beside it adds ten: the step-graph glue, the variants of levers L1–L4 and a test's view of K14's weights
+([M2_STEPGRAPH_NOTES.md](M2_STEPGRAPH_NOTES.md)). Nothing else crosses the language line. All structs are plain
 old data, fixed layout, little-endian, with explicit padding; `build.rs` emits `static_assert`s for every
 size and field offset against the Rust `#[repr(C)]` mirrors in `sparkplug-core::backend`.
 
@@ -467,7 +470,7 @@ enum { SPK_MEM_STATE = 0, SPK_MEM_SCRATCH = 1, SPK_MEM_CONTROL = 2,    /* CONTRO
 enum { SPK_ADVISE_READ_MOSTLY = 1 };
 ```
 
-### 5.2 Runtime functions (16)
+### 5.2 Runtime functions (19)
 
 ```c
 SpkStatus   spk_rt_probe(SpkDeviceInfo* out);                    /* cudaDeviceGetAttribute only; no context */
@@ -486,6 +489,9 @@ SpkStatus   spk_rt_graph_launch(SpkRt* rt, SpkGraph* g);         /* cudaGraphLau
 void        spk_rt_graph_destroy(SpkRt* rt, SpkGraph* g);
 SpkStatus   spk_rt_sync(SpkRt* rt);                              /* cudaStreamSynchronize */
 const char* spk_rt_last_error(SpkRt* rt);                        /* valid until the next call on rt */
+SpkStatus   spk_rt_fork(SpkRt* rt);                              /* dual stream (ADR-013 §3): fork the side stream */
+SpkStatus   spk_rt_lane(SpkRt* rt, uint32_t side);               /* where launches go: 0 the stream, 1 the side */
+SpkStatus   spk_rt_join(SpkRt* rt);                              /* join the side back, return to lane 0 */
 SpkStatus   spk_rt_stream_read(SpkRt* rt, const void* dev, uint64_t bytes, uint32_t blocks,
                                void* copy_to, uint64_t* checksum, double* seconds);
                                                                  /* streaming read (and copy) of a range; waits */

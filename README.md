@@ -87,8 +87,9 @@ possible.
 - **The baseline's recipe, byte for byte.** W25 routed experts at 2.25 bpw, INT4-g32 and MXFP8 for the
   dense trunk and the head; pure MXFP4 as a secondary recipe.
   → [ADR-004](docs/ADRs/ADR-004-w25-int4-mxfp8-quantization-recipe.md)
-- **14 kernel families, 30 entry points, nothing else on the GPU.** Each family is one `.cu` file with one
-  launcher; a decode step is a fixed program of 526 launches captured as one CUDA Graph.
+- **14 kernel families, one launcher each.** A decode step is a fixed program over them, about 600 kernel
+  launches at K = 2 (526 in the design), captured as CUDA graphs the first time its shape runs and replayed
+  after that.
   → [CUDA_KERNELS.md](docs/CUDA_KERNELS.md)
 - **Speculation that cannot change the answer.** A multi-token-prediction drafter proposes K = 2 tokens;
   the trunk verifies them by equality with its own sampled token, inside the graph.
@@ -119,7 +120,7 @@ possible.
             ┌─────────────┼──────────────────────┐
      sparkplug-models   sparkplug-format      sparkplug-cuda                      seam S2
      NemoChonkNano      .splug · converter    build.rs · 14 kernel families · extern "C"
-     TinyFixture        Tekken tokenizer      30 C functions in one header
+     TinyFixture        Tekken tokenizer      43 C functions in two headers
                               │  .splug file                                      seam S3
 ```
 
