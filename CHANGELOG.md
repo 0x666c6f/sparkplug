@@ -6,6 +6,11 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added
+
+- `sparkplug doctor --bundle FILE.tar.gz [--json]` reads a diagnostic bundle on any machine: the state of the server that
+  it is from, what was wrong with it, and how long its last steps took.
+
 ### Changed
 
 - Diagnostic bundles hold no IP address and no name given with `--host` any more: they become `address` and `host`. The
