@@ -23,13 +23,15 @@ use crate::key::Namespace;
 use crate::vfs::{DirEntry, OpenOpts, VFile, Vfs};
 use crate::SsdCacheError;
 
+/// What recovery hands to the writer, besides the state it shares with the readers.
 pub(crate) struct Recovered {
-    pub state: State,
     pub manifest: Manifest,
     pub next_seq: u64,
     pub next_segment: u32,
     /// Allocated bytes no live record covers and no punch could return.
     pub dead_bytes: u64,
+    /// Whether the report's `foreign_bytes` are all of them.
+    pub foreign_counted: bool,
     pub lock: Arc<dyn VFile>,
     pub report: OpenReport,
 }
@@ -38,27 +40,45 @@ pub(crate) fn is_namespace_dir(name: &str) -> bool {
     name.strip_prefix("ns-").is_some_and(|h| h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// Another namespace in the same SSD prefix cache directory.
+/// Another namespace in the same SSD prefix cache directory, with the storage it occupies.
 pub(crate) struct Foreign {
     pub name: String,
     pub bytes: u64,
     pub modified: u64,
 }
 
-/// The other namespaces of `root`, with the storage each occupies.
-pub(crate) fn foreign_namespaces(vfs: &Arc<dyn Vfs>, root: &Path, own: &str) -> Vec<Foreign> {
-    let Ok(entries) = vfs.list(root) else { return vec![] };
-    entries
-        .into_iter()
-        .filter(|e| e.is_dir && is_namespace_dir(&e.name) && e.name != own)
-        .map(|e| {
-            let files = vfs.list(&root.join(&e.name)).unwrap_or_default();
-            Foreign { bytes: files.iter().map(|f| f.allocated).sum(), modified: files.iter().map(|f| f.modified).max().unwrap_or(0), name: e.name }
-        })
-        .collect()
+pub(crate) struct Others {
+    pub namespaces: Vec<Foreign>,
+    /// Whether every other namespace could be looked at. One that could not is missing above, and
+    /// its bytes are unknown, not zero.
+    pub complete: bool,
 }
 
-pub(crate) fn recover(vfs: &Arc<dyn Vfs>, root: &Path, ns: &Namespace, io: IoMode) -> Result<Recovered, SsdCacheError> {
+impl Others {
+    pub fn bytes(&self) -> u64 {
+        self.namespaces.iter().map(|f| f.bytes).sum()
+    }
+}
+
+/// The other namespaces of `root`.
+pub(crate) fn foreign_namespaces(vfs: &Arc<dyn Vfs>, root: &Path, own: &str) -> Others {
+    let mut others = Others { namespaces: vec![], complete: true };
+    let Ok(entries) = vfs.list(root) else { return Others { complete: false, ..others } };
+    for e in entries.into_iter().filter(|e| e.is_dir && is_namespace_dir(&e.name) && e.name != own) {
+        match vfs.list(&root.join(&e.name)) {
+            Ok(files) => others.namespaces.push(Foreign {
+                bytes: files.iter().map(|f| f.allocated).sum(),
+                modified: files.iter().map(|f| f.modified).max().unwrap_or(0),
+                name: e.name,
+            }),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => others.complete = false,
+        }
+    }
+    others
+}
+
+pub(crate) fn recover(vfs: &Arc<dyn Vfs>, root: &Path, ns: &Namespace, io: IoMode) -> Result<(Recovered, State), SsdCacheError> {
     let layout = ns.layout();
     let own = ns.dir_name();
     let at = |what: &str| format!("{what} in {}", root.display());
@@ -252,7 +272,8 @@ pub(crate) fn recover(vfs: &Arc<dyn Vfs>, root: &Path, ns: &Namespace, io: IoMod
         segments.insert(id, Segment { file, live: live.len() as u32, pending: 0, dead_bytes: dead, len: end });
     }
 
-    report.foreign_bytes = foreign_namespaces(vfs, root, &own).iter().map(|f| f.bytes).sum();
+    let others = foreign_namespaces(vfs, root, &own);
+    report.foreign_bytes = others.bytes();
 
     // The result becomes a new generation; only then do the old one and any leftovers go.
     let generation = generations.first().copied().unwrap_or(0) + 1;
@@ -265,13 +286,6 @@ pub(crate) fn recover(vfs: &Arc<dyn Vfs>, root: &Path, ns: &Namespace, io: IoMod
         let _ = vfs.remove_file(&dir.join(name));
     }
     report.generation = generation;
-    Ok(Recovered {
-        state: State { index, segments, drops: vec![], touched: vec![], prune: vec![] },
-        manifest,
-        next_seq,
-        next_segment,
-        dead_bytes,
-        lock,
-        report,
-    })
+    let state = State { index, segments, drops: vec![], touched: vec![], prune: vec![] };
+    Ok((Recovered { manifest, next_seq, next_segment, dead_bytes, foreign_counted: others.complete, lock, report }, state))
 }

@@ -704,7 +704,7 @@ impl SsdPrefixCache {
             .thread_name(|i| format!("spk-ssd-hash-{i}"))
             .build()
             .map_err(|e| SsdCacheError::Config(format!("hash pool: {e}")))?;
-        let recovered = recover::recover(&vfs, dir, ns, cfg.io)?;
+        let (recovered, state) = recover::recover(&vfs, dir, ns, cfg.io)?;
         let mut report = recovered.report.clone();
         let free_chunks = (0..cfg.chunks).map(|_| ChunkBuf { buf: AlignedBuf::new(sizes.chunk as usize), recs: Vec::with_capacity(64) }).collect();
         let sh = Arc::new(Shared {
@@ -716,19 +716,18 @@ impl SsdPrefixCache {
             sizes,
             io: cfg.io,
             observer: cfg.observer.clone(),
-            state: Mutex::new(recovered.state),
+            state: Mutex::new(state),
             counters: Counters::default(),
             free_chunks: Mutex::new(free_chunks),
             read_buf: Mutex::new(AlignedBuf::new(sizes.read_buffer as usize)),
             hash_pool,
             writes_disabled: AtomicBool::new(false),
             next_txn: AtomicU64::new(1),
-            _lock: recovered.lock,
+            _lock: recovered.lock.clone(),
         });
         // Every chunk can be in flight at once, each with its transaction's control messages.
         let (tx, rx) = sync_channel(cfg.chunks * 4 + 16);
-        let mut w =
-            writer::Writer::new(sh.clone(), rx, recovered.manifest, recovered.next_seq, recovered.next_segment, recovered.dead_bytes, report.foreign_bytes);
+        let mut w = writer::Writer::new(sh.clone(), rx, recovered);
         // A budget lowered since the last run is enforced before the first request.
         w.settle();
         w.publish_gauges();

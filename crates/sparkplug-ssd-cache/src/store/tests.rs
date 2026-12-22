@@ -802,6 +802,26 @@ fn a_stale_namespace_is_emptied_before_anything_live_is_evicted() {
 }
 
 #[test]
+fn a_namespace_that_could_not_be_counted_still_counts_against_the_budget() {
+    let rig = Rig::new();
+    let old = Rig { sim: rig.sim.clone(), root: rig.root.clone(), ns: ns("an older build") };
+    let (cache, _) = old.open(cfg(1 << 20));
+    spill(&cache, &path(1, 4), &[32]);
+    drop(cache);
+    let budget = PATH + PATH / 2 + 8192;
+    // At the open, and at the count before an eviction: the other namespace cannot be listed.
+    rig.sim.inject(Fault { kind: OpKind::List, path_contains: old.ns.dir_name(), nth: 0, error: std::io::ErrorKind::Other });
+    let (cache, report) = rig.open(cfg(budget));
+    assert_eq!(report.foreign_bytes, 0, "the open could not look");
+    assert_eq!(cache.stats().foreign_bytes, PATH + 4096, "the writer looked again");
+    rig.sim.inject(Fault { kind: OpKind::List, path_contains: old.ns.dir_name(), nth: 0, error: std::io::ErrorKind::Other });
+    assert_eq!(spill(&cache, &path(2, 4), &[32]), 1);
+    let s = cache.stats();
+    assert_eq!((s.stale_namespaces_removed, s.foreign_bytes, s.txns_committed), (1, 0, 1));
+    assert!(rig.log_bytes() + old.log_bytes() <= budget, "{} B and {} B", rig.log_bytes(), old.log_bytes());
+}
+
+#[test]
 fn only_a_directory_that_is_ours_or_empty_is_used() {
     let rig = Rig::new();
     // A directory with someone else's files and no marker is refused, and nothing in it is touched.

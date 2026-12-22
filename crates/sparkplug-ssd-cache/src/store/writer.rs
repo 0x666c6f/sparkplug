@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use rayon::prelude::*;
 
 use super::manifest::{snapshot_bytes, snapshot_ops, write_generation, Manifest};
-use super::recover::foreign_namespaces;
+use super::recover::{foreign_namespaces, Recovered};
 use super::{add, set, Chunk, ChunkRec, IoMode, Msg, Segment, Shared};
 use crate::format::{
     manifest_file_name, parse_manifest_file_name, parse_segment_file_name, segment_file_name, Kind, Loc, Op, RecordHeader, LOCK_FILE, MAX_FRAME_BODY,
@@ -77,23 +77,24 @@ pub(crate) struct Writer {
     txn: Option<OpenTxn>,
     dead_bytes: u64,
     foreign_bytes: u64,
-    foreign_scanned: Instant,
+    /// When the other namespaces were last counted; `None` if one of them could not be looked at.
+    foreign_scanned: Option<Instant>,
     scratch: Vec<u8>,
 }
 
 impl Writer {
-    pub fn new(sh: Arc<Shared>, rx: Receiver<Msg>, manifest: Manifest, next_seq: u64, next_segment: u32, dead_bytes: u64, foreign_bytes: u64) -> Writer {
+    pub fn new(sh: Arc<Shared>, rx: Receiver<Msg>, r: Recovered) -> Writer {
         Writer {
             sh,
             rx,
-            manifest,
+            manifest: r.manifest,
             active: None,
-            next_seq,
-            next_segment,
+            next_seq: r.next_seq,
+            next_segment: r.next_segment,
             txn: None,
-            dead_bytes,
-            foreign_bytes,
-            foreign_scanned: Instant::now(),
+            dead_bytes: r.dead_bytes,
+            foreign_bytes: r.report.foreign_bytes,
+            foreign_scanned: r.foreign_counted.then(Instant::now),
             scratch: vec![],
         }
     }
@@ -610,7 +611,7 @@ impl Writer {
         // from a fresh one before anything is evicted on their account.
         let mut fresh = false;
         loop {
-            if !fresh && self.foreign_scanned.elapsed() > FOREIGN_SCAN_INTERVAL {
+            if !fresh && self.foreign_scanned.is_none_or(|at| at.elapsed() > FOREIGN_SCAN_INTERVAL) {
                 self.scan_foreign();
                 fresh = true;
             }
@@ -644,8 +645,10 @@ impl Writer {
     }
 
     fn scan_foreign(&mut self) {
-        self.foreign_bytes = foreign_namespaces(&self.sh.vfs, &self.sh.root_dir, &self.sh.ns.dir_name()).iter().map(|f| f.bytes).sum();
-        self.foreign_scanned = Instant::now();
+        let others = foreign_namespaces(&self.sh.vfs, &self.sh.root_dir, &self.sh.ns.dir_name());
+        // What could not be looked at is not gone: it counts as it did, and is counted again next time.
+        self.foreign_bytes = if others.complete { others.bytes() } else { others.bytes().max(self.foreign_bytes) };
+        self.foreign_scanned = others.complete.then(Instant::now);
     }
 
     /// Empties the stalest other namespace that no process holds, to make room. Only files of
@@ -655,7 +658,7 @@ impl Writer {
     /// process is about to lock it would let two processes serve one namespace.
     fn remove_stale_namespace(&mut self) -> bool {
         let sh = self.sh.clone();
-        let mut others = foreign_namespaces(&sh.vfs, &sh.root_dir, &sh.ns.dir_name());
+        let mut others = foreign_namespaces(&sh.vfs, &sh.root_dir, &sh.ns.dir_name()).namespaces;
         others.retain(|f| f.bytes > 0);
         others.sort_by_key(|f| f.modified);
         let mut removed = false;
