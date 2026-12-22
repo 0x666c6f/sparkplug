@@ -1,0 +1,80 @@
+diff --git a/crates/sparkplug-cuda/include/sparkplug_cuda.h b/crates/sparkplug-cuda/include/sparkplug_cuda.h
+index 1315831..cff98b8 100644
+--- a/crates/sparkplug-cuda/include/sparkplug_cuda.h
++++ b/crates/sparkplug-cuda/include/sparkplug_cuda.h
+@@ -246,7 +246,8 @@ typedef struct SpkExpertArgs {                        /* K06, K07, K08 */
+   const void* a;  const void* groups;
+   void* h;  void* y;  void* out;
+   const void* latent_norm_weight;  float eps, clamp;
+-  uint32_t rows, chunk_rows, flags;                   /* flags: bit 0 skip reduce+norm */
++  uint32_t rows, chunk_rows, flags;                   /* flags: bit 0 skip reduce+norm. chunk_rows: h has
++                                                       * chunk_rows · top_k slots; 0: one for every route */
+   uint32_t top_k;                                     /* M0: routes per row */
+ } SpkExpertArgs;
+ 
+diff --git a/crates/sparkplug-cuda/kernels/k06_experts.cu b/crates/sparkplug-cuda/kernels/k06_experts.cu
+index 045f6fb..3b95560 100644
+--- a/crates/sparkplug-cuda/kernels/k06_experts.cu
++++ b/crates/sparkplug-cuda/kernels/k06_experts.cu
+@@ -1004,6 +1004,8 @@ SpkStatus launch_experts(SpkRt* rt, const SpkExpertArgs* a, const char* what, ui
+   } else if (a->rows <= 8u) {
+     SPK_TRY((launch_stage<FMT, 1, 1>(rt, p1, what)));
+     SPK_TRY((launch_stage<FMT, 2, 1>(rt, p2, what)));
++  } else if (FMT == X_W25 && a->chunk_rows != 0 && a->chunk_rows < a->rows) { /* h has no slot for every route: k07_ring.cu */
++    return spk_expert_ring(rt, a, (char*)rt->expert_next + 4u * SPK_EXPERT_NEXT_BYTES);
+   } else if (FMT == X_W25 && xg_fits(p1, p2)) {
+     SPK_TRY(launch_gemm<1>(rt, p1));
+     SPK_TRY(launch_gemm<2>(rt, p2));
+diff --git a/crates/sparkplug-cuda/kernels/k06_experts.cuh b/crates/sparkplug-cuda/kernels/k06_experts.cuh
+index 279ccc3..3cfe39e 100644
+--- a/crates/sparkplug-cuda/kernels/k06_experts.cuh
++++ b/crates/sparkplug-cuda/kernels/k06_experts.cuh
+@@ -114,4 +114,11 @@ SpkStatus expert_stages(SpkRt* rt, const SpkExpertArgs* a, const char* what, Exp
+ bool spk_expert_batch_takes(const SpkExpertArgs* a);
+ SpkStatus spk_expert_batch(SpkRt* rt, const SpkExpertArgs* a);
+ 
++/* K07 with h in a ring (k07_ring.cu), for W25 experts of [4096, 768]: the slots of h it needs, 8,192 bytes
++ * each; whether it takes a call, by its experts and by the room in its h (chunk_rows · top_k slots); the call.
++ * `state`: SPK_EXPERT_RING_BYTES of device memory that are zero between launches. */
++uint32_t spk_expert_ring_slots();
++bool spk_expert_ring_takes(const SpkExpertArgs* a);
++SpkStatus spk_expert_ring(SpkRt* rt, const SpkExpertArgs* a, void* state);
++
+ #endif
+diff --git a/crates/sparkplug-cuda/shim/rt.cpp b/crates/sparkplug-cuda/shim/rt.cpp
+index e031f70..b10c7d1 100644
+--- a/crates/sparkplug-cuda/shim/rt.cpp
++++ b/crates/sparkplug-cuda/shim/rt.cpp
+@@ -186,8 +186,8 @@ extern "C" SpkStatus spk_rt_create(uint32_t flags, SpkRt** out) {
+     }
+   }
+   if (e == cudaSuccess) {
+-    e = cudaMalloc(&rt->expert_next, 4u * SPK_EXPERT_NEXT_BYTES);
+-    if (e == cudaSuccess) e = cudaMemset(rt->expert_next, 0, 4u * SPK_EXPERT_NEXT_BYTES);
++    e = cudaMalloc(&rt->expert_next, 4u * SPK_EXPERT_NEXT_BYTES + SPK_EXPERT_RING_BYTES);
++    if (e == cudaSuccess) e = cudaMemset(rt->expert_next, 0, 4u * SPK_EXPERT_NEXT_BYTES + SPK_EXPERT_RING_BYTES);
+     if (e != cudaSuccess) {
+       cudaFree(rt->expert_next);
+       cudaFree(rt->linear_parts[0]);
+diff --git a/crates/sparkplug-cuda/shim/rt_internal.h b/crates/sparkplug-cuda/shim/rt_internal.h
+index 0e8b333..888b9cd 100644
+--- a/crates/sparkplug-cuda/shim/rt_internal.h
++++ b/crates/sparkplug-cuda/shim/rt_internal.h
+@@ -44,7 +44,8 @@ struct SpkRt {
+    * two launches, one buffer per lane. Device memory, SPK_LINEAR_PARTS_BYTES each. */
+   void*        linear_parts[2];
+   /* K06's work queues (k06_experts.cu, k_expert_line): the next item of a stage, per lane and stage,
+-   * SPK_EXPERT_NEXT_BYTES apart. A stage's launch leaves the other stage's at zero. */
++   * SPK_EXPERT_NEXT_BYTES apart. A stage's launch leaves the other stage's at zero. Behind the four,
++   * the state of K07's ring (k07_ring.cu), SPK_EXPERT_RING_BYTES, zero between launches. */
+   void*        expert_next;
+   char         err[512];
+   /* SPARKPLUG_KERNEL_TRACE (rt.cpp): wall time per kernel name. */
+@@ -60,6 +61,7 @@ struct SpkRt {
+ };
+ 
+ #define SPK_EXPERT_NEXT_BYTES 128
++#define SPK_EXPERT_RING_BYTES 256
+ #define SPK_PICK_PARTS 64
+ #define SPK_PICK_ROWS 8
+ #define SPK_SCREEN_MAX_BLOCKS 1093 /* screen blocks of 60 tiles: heads up to 1,048,576 rows */

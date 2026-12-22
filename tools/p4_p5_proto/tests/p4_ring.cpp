@@ -1,0 +1,80 @@
+/* p4_ring.cpp — K07 with h in a ring (k07_ring.cu) against main's K07 (k_expert_gemm), run by the emulator: y
+ * and out must be the same bits, whatever the order the blocks come in and however far some of them fall
+ * behind, and h must stay inside the ring. proto.py also builds it for a ring of three places and for one of
+ * a single place, where every chunk's W1 has to wait for the W2 of the chunk before, and its W2 for its W1. */
+#include "harness.h"
+
+DECLARE_LAUNCHERS(ring)
+uint32_t ring_expert_ring_slots();
+
+/* Prefill windows whose experts have the given numbers of routes: `sizes[e]` rows chose expert e. */
+static std::vector<Route> routes_of(Rng& rng, const std::vector<uint32_t>& sizes, uint32_t rows, uint32_t top_k) {
+  std::vector<uint32_t> used(rows, 0);
+  std::vector<Route> r;
+  for (uint32_t e = 0; e < sizes.size(); e++) {
+    std::vector<uint32_t> free;
+    for (uint32_t t = 0; t < rows; t++)
+      if (used[t] < top_k) free.push_back(t);
+    CHECK(free.size() >= sizes[e], "expert %u wants %u of %zu rows", e, sizes[e], free.size());
+    for (uint32_t i = 0; i < sizes[e]; i++) {
+      std::swap(free[i], free[i + rng.below((uint32_t)free.size() - i)]);
+      const uint32_t t = free[i];
+      r.push_back({t, e, used[t]++, 0.02f + 0.3f * (float)rng.unit()});
+    }
+  }
+  return r;
+}
+
+static void compare(uint32_t seed, int rounding, int sms, int resident, const std::vector<uint32_t>& sizes, uint32_t rows, uint32_t top_k, const char* what) {
+  Runtime rt;
+  rt.rt.sm_count = sms;
+  emu::cfg.rounding = rounding;
+  emu::cfg.seed = seed;
+  emu::cfg.resident = resident;
+  emu::cfg.pauses = 50;
+  Rng rng(seed);
+  const Experts x(W25, (uint32_t)sizes.size(), rng);
+  const Groups g(routes_of(rng, sizes, rows, top_k), x.n, rows, top_k);
+  Call a(x, g, rng, true);
+  Call b(a);
+  /* A ring takes its slots of h; the test's rows are fewer than a real pass has, so its room is given by hand. */
+  Memory h((size_t)ring_expert_ring_slots() * kMid * 2);
+  b.args.h = h.as();
+  b.args.chunk_rows = rows - 1;
+  run(rt, main_k_w25_prefill, a, "main");
+  for (uint32_t again = 0; again < 2; again++) { /* the second call finds the state the first one left */
+    b.scribble();
+    run(rt, ring_k_w25_prefill, b, "ring");
+    CHECK(same(a.y, b.y, a.y.bytes(), "y") && same(a.out, b.out, a.out.bytes(), "out"), "%s, call %u", what, again);
+  }
+  CHECK(kl_of_outputs(a.out, b.out, min(rows, 32u)) == 0.0, "%s: KL", what);
+  uint32_t chunks = 0;
+  for (uint32_t n : sizes) chunks += (n + 95) / 96;
+  ok("%s: %zu routes in %u chunks over %u places, %d blocks, %d resident, rounding %d: y and out have main's bits", what, g.routes.size(), chunks, ring_expert_ring_slots() / 96, sms,
+     resident, rounding);
+}
+
+int main(int argc, char** argv) {
+  const bool quick = argc > 1 && !strcmp(argv[1], "--quick");
+  std::vector<std::function<void()>> parts;
+  if (quick) {
+    for (uint32_t seed = 1; seed <= 6; seed++) parts.push_back([=] { compare(seed, seed % 3, 2 + seed % 4, 5, {5, 100, 3, 17, 0, 9, 2, 30}, 240, 10, "a few chunks"); });
+  } else {
+    /* Groups of one route, of a full chunk, of one more, and nobody. */
+    const std::vector<uint32_t> edges = {1, 96, 97, 0, 8, 49, 200, 3};
+    parts.push_back([=] { compare(1, 0, 3, 5, edges, 256, 10, "chunks at their limits"); });
+    parts.push_back([=] { compare(2, 1, 7, 7, edges, 256, 10, "more blocks"); });
+    parts.push_back([=] { compare(3, 2, 6, 2, edges, 256, 10, "blocks that are not resident at once"); });
+    parts.push_back([=] { compare(4, 0, 1, 1, {5, 100, 20}, 240, 10, "one block"); });
+    /* Many small chunks: laps of the ring. */
+    for (uint32_t seed = 5; seed < 11; seed++)
+      parts.push_back([=] {
+        Rng rng(77 + seed);
+        std::vector<uint32_t> small(ring_expert_ring_slots() / 96 + 24);
+        for (uint32_t& n : small) n = 1 + rng.below(12);
+        compare(seed, seed % 3, 2 + seed % 5, 6, small, 240, 10, "small chunks, more than one lap");
+      });
+  }
+  parallel(parts);
+  return 0;
+}

@@ -1,0 +1,203 @@
+diff --git a/crates/sparkplug-cuda/kernels/k06_batch.cu b/crates/sparkplug-cuda/kernels/k06_batch.cu
+index 492e821..b073849 100644
+--- a/crates/sparkplug-cuda/kernels/k06_batch.cu
++++ b/crates/sparkplug-cuda/kernels/k06_batch.cu
+@@ -124,11 +124,15 @@ __device__ __forceinline__ Item item_of(const ExpP& p, const uint32_t* pre, uint
+   return it;
+ }
+ 
+-/* The (row, slot) index of route j of an item, kNoSlot without one. */
++/* The (row, slot) index of route j of an item (SPK_K06_COMPACT: its entry), kNoSlot without one. */
+ __device__ __forceinline__ uint32_t slot_of(const ExpP& p, const Item& it, uint32_t j) {
+   if (j >= it.n_ent || it.expert >= p.n_experts) return kNoSlot;
+   const uint32_t t = (uint32_t)p.g_token[it.ent0 + j], s = (uint32_t)p.g_slot[it.ent0 + j];
++#if SPK_K06_COMPACT
++  return t < p.rows && s < p.top_k ? it.ent0 + j : kNoSlot;
++#else
+   return t < p.rows && s < p.top_k ? t * p.top_k + s : kNoSlot;
++#endif
+ }
+ 
+ /* W1: an item is a 64-row block, 16 rows a warp. A row is one and a half code lines, twelve scales.
+@@ -155,10 +159,9 @@ __global__ void __launch_bounds__(128) k_expert_batch_w1(ExpP p) {
+     if (blockIdx.x == 0u) *p.other = 0u;
+     take[0] = atomicAdd(p.next, 1u);
+   }
+-  if (blockIdx.x == 0) {
+-    for (uint32_t i = tid; i < p.rows * p.top_k; i += 128u) ((uint32_t*)p.y)[(uint64_t)i * p.k_lat] = kAbsent;
+-  }
++  if (blockIdx.x == 0) mark_absent(p, tid);
+   __syncthreads();
++  if (blockIdx.x == 0) map_entries(p, tid, pre[2u * size + 1u]);
+   const uint32_t total = pre[2u * size];
+   const uint32_t* const xl = xs + route_at(q, kW1Pairs) + kWordPairs * tq;
+   /* The lane's two output rows of a tile, and their scales. */
+diff --git a/crates/sparkplug-cuda/kernels/k06_experts.cu b/crates/sparkplug-cuda/kernels/k06_experts.cu
+index 045f6fb..cbacbfc 100644
+--- a/crates/sparkplug-cuda/kernels/k06_experts.cu
++++ b/crates/sparkplug-cuda/kernels/k06_experts.cu
+@@ -634,10 +634,9 @@ __global__ void __launch_bounds__(128) k_expert_line(ExpP p) {
+     if (blockIdx.x == 0u) *p.other = 0u;
+     take[0] = blockIdx.x < active ? atomicAdd(p.next, 1u) : 0xFFFFFFFFu;
+   }
+-  if (STAGE == 1 && blockIdx.x == 0) {
+-    for (uint32_t i = tid; i < p.rows * p.top_k; i += 128u) ((uint32_t*)p.y)[(uint64_t)i * p.k_lat] = kAbsent;
+-  }
++  if (STAGE == 1 && blockIdx.x == 0) mark_absent(p, tid);
+   __syncthreads();
++  if (STAGE == 1 && blockIdx.x == 0) map_entries(p, tid, pre[2u * size + 1u]);
+   const uint32_t total = pre[2u * size];
+   const uint32_t q = lane >> 2, tq = lane & 3u;
+   const bool diag = tq == (q >> 1);
+@@ -707,7 +706,11 @@ __global__ void __launch_bounds__(128) k_expert_line(ExpP p) {
+ #pragma unroll
+     for (uint32_t j = 0; j < EP; j++) {
+       if ((live >> j) & 1u) {
++#if SPK_K06_COMPACT
++        const uint64_t slot = ent0 + j;
++#else
+         const uint64_t slot = (uint64_t)p.g_token[ent0 + j] * p.top_k + (uint32_t)p.g_slot[ent0 + j];
++#endif
+         const uint32_t* x32 = (const uint32_t*)(p.x + (STAGE == 1 ? (uint64_t)p.g_token[ent0 + j] : slot) * p.k);
+         uint32_t* xj = xs + j * PW * kw;
+         for (uint32_t i = tid; i < p.k / 2u; i += 128u) xj[(i % PW) * kw + i / PW] = x32[i];
+@@ -889,6 +892,51 @@ __global__ void __launch_bounds__(256) k_expert_reduce(RedP p) {
+   }
+ }
+ 
++#if SPK_K06_COMPACT
++/* The same over a scratch by entry. Shared: sum[k_lat] | partial[8] | entry[top_k]. */
++__global__ void __launch_bounds__(256) k_expert_gather(RedP p, const int32_t* entry_of) {
++  spk_pdl_entry();
++  extern __shared__ float sum_s[];
++  const uint32_t tid = threadIdx.x, t = blockIdx.x, KL = p.k_lat;
++  float* const part = sum_s + KL;
++  int32_t* const entry = (int32_t*)(part + 8);
++  if (tid < p.top_k) entry[tid] = entry_of[t * p.top_k + tid];
++  __syncthreads();
++  float sq = 0.0f;
++  for (uint32_t j = tid; j < KL; j += 256u) {
++    float acc = 0.0f;
++    for (uint32_t s = 0; s < p.top_k; s++) {
++      const int32_t e = entry[s];
++      if (e >= 0) acc += p.y[(uint64_t)(uint32_t)e * KL + j];
++    }
++    sum_s[j] = acc;
++    sq += acc * acc;
++  }
++  if (p.skip_norm) return;
++  for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xFFFFFFFFu, sq, o);
++  if ((tid & 31u) == 0) part[tid >> 5] = sq;
++  __syncthreads();
++  float ms = 0.0f;
++  for (uint32_t w = 0; w < 8u; w++) ms += part[w];
++  const float r = 1.0f / sqrtf(ms / (float)KL + p.eps);
++  for (uint32_t j = tid; j < KL; j += 256u) {
++    p.out[(uint64_t)t * KL + j] = f32_to_bf16(sum_s[j] * r * bf16_to_f32(p.weight[j]));
++  }
++}
++#endif
++
++RedP reduce_args(const SpkExpertArgs* a, uint32_t k_lat) {
++  RedP r;
++  r.y = (float*)a->y;
++  r.out = (uint16_t*)a->out;
++  r.weight = (const uint16_t*)a->latent_norm_weight;
++  r.eps = a->eps;
++  r.k_lat = k_lat;
++  r.top_k = a->top_k;
++  r.skip_norm = (a->flags & 1u) ? 1u : 0u;
++  return r;
++}
++
+ template <int FMT, int STAGE, int NB>
+ SpkStatus launch_stage(SpkRt* rt, const ExpP& p, const char* what) {
+   constexpr uint32_t TILES = STAGE == 1 ? 4u : 1u, CAP = 8u * NB;
+@@ -1001,6 +1049,10 @@ SpkStatus launch_experts(SpkRt* rt, const SpkExpertArgs* a, const char* what, ui
+       if (!rt->capturing) (void)cudaMemsetAsync(p1.next, 0, 2u * SPK_EXPERT_NEXT_BYTES, spk_stream(rt));
+       return s;
+     }
++#if SPK_K06_COMPACT
++    spk_launch(rt, k_expert_gather, a->rows, 256, 4u * (p1.k + 8u + a->top_k), reduce_args(a, p1.k), p1.entry_of);
++    return spk_launched(rt, "expert gather_norm");
++#endif
+   } else if (a->rows <= 8u) {
+     SPK_TRY((launch_stage<FMT, 1, 1>(rt, p1, what)));
+     SPK_TRY((launch_stage<FMT, 2, 1>(rt, p2, what)));
+@@ -1018,15 +1070,7 @@ SpkStatus launch_experts(SpkRt* rt, const SpkExpertArgs* a, const char* what, ui
+ 
+ /* Also the last stage of L2 (l2_sparse_w2.cu), which therefore reduces exactly as K08 does. */
+ SpkStatus spk_expert_reduce_launch(SpkRt* rt, const SpkExpertArgs* a, uint32_t k_lat) {
+-  RedP r;
+-  r.y = (float*)a->y;
+-  r.out = (uint16_t*)a->out;
+-  r.weight = (const uint16_t*)a->latent_norm_weight;
+-  r.eps = a->eps;
+-  r.k_lat = k_lat;
+-  r.top_k = a->top_k;
+-  r.skip_norm = (a->flags & 1u) ? 1u : 0u;
+-  spk_launch(rt, k_expert_reduce, a->rows, 256, 4u * (k_lat + 8u), r);
++  spk_launch(rt, k_expert_reduce, a->rows, 256, 4u * (k_lat + 8u), reduce_args(a, k_lat));
+   return spk_launched(rt, "expert reduce_norm");
+ }
+ 
+diff --git a/crates/sparkplug-cuda/kernels/k06_experts.cuh b/crates/sparkplug-cuda/kernels/k06_experts.cuh
+index 279ccc3..8f6ddb6 100644
+--- a/crates/sparkplug-cuda/kernels/k06_experts.cuh
++++ b/crates/sparkplug-cuda/kernels/k06_experts.cuh
+@@ -10,6 +10,15 @@
+ #endif
+ #define K06_LDW(ptr) spk_ld_weight<SPK_L2HINT_K06>(ptr)
+ 
++/* 1: a step keeps h and y by the entries of its Groups record, one after another, and not by (row, slot):
++ * a pruned slot takes no room and is not filled with zeros, and block 0 of W1 leaves the entry of every
++ * slot in the record's tail for the reduction, which still adds a row's slots in their order
++ * (docs/P4_P5_SPECS.md, P4). Prefill keeps the slots: its map would not fit the tail. An A/B define like
++ * SPK_L2HINT_K06; 0 is the machine code of before. */
++#ifndef SPK_K06_COMPACT
++#define SPK_K06_COMPACT 0
++#endif
++
+ namespace {
+ 
+ enum { X_W25 = 0, X_MXFP4 = 1 };
+@@ -39,8 +48,29 @@ struct ExpP {
+   uint32_t n_experts, maxg;
+   uint32_t* next;          /* the line and batch kernels: the stage's queue (its next item), 0 when the grid starts … */
+   uint32_t* other;         /* … and the other stage's, which the grid sets back to 0 */
++#if SPK_K06_COMPACT
++  int32_t* entry_of;       /* i32 [rows·top_k]: a slot's entry, −1 without one */
++#endif
+ };
+ 
++/* Block 0 of the line and batch kernels' W1, thread `tid` of 128: marks every slot as absent … */
++__device__ __forceinline__ void mark_absent(const ExpP& p, uint32_t tid) {
++#if SPK_K06_COMPACT
++  for (uint32_t i = tid; i < p.rows * p.top_k; i += 128u) p.entry_of[i] = -1;
++#else
++  for (uint32_t i = tid; i < p.rows * p.top_k; i += 128u) ((uint32_t*)p.y)[(uint64_t)i * p.k_lat] = kAbsent;
++#endif
++}
++/* … and, past a barrier, leaves the others' entries. */
++__device__ __forceinline__ void map_entries(const ExpP& p, uint32_t tid, uint32_t entries) {
++#if SPK_K06_COMPACT
++  for (uint32_t i = tid; i < entries; i += 128u) {
++    const uint32_t t = (uint32_t)p.g_token[i], s = (uint32_t)p.g_slot[i];
++    if (t < p.rows && s < p.top_k) p.entry_of[t * p.top_k + s] = (int32_t)i;
++  }
++#endif
++}
++
+ __device__ __forceinline__ uint32_t w25_pair(uint32_t two_codes) { return __byte_perm(0xB73FBE0Bu, 0x3E0B373Fu, two_codes * 0x22u + 0x1010u); }
+ 
+ /* The A fragment of one MMA from W25 code words of two output rows (w0: the lane's row in the upper
+@@ -97,6 +127,9 @@ SpkStatus expert_stages(SpkRt* rt, const SpkExpertArgs* a, const char* what, Exp
+   p.top_k = a->top_k;
+   p.n_experts = (uint32_t)(w.bytes / record);
+   p.maxg = p.n_experts < a->rows * a->top_k ? p.n_experts : a->rows * a->top_k;
++#if SPK_K06_COMPACT
++  p.entry_of = (int32_t*)gv.tail;
++#endif
+ 
+   uint32_t* queue = (uint32_t*)((char*)rt->expert_next + (rt->lane ? 2u * SPK_EXPERT_NEXT_BYTES : 0u));
+   p1 = p2 = p;
