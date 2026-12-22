@@ -22,6 +22,8 @@
 //!   machine a test runs on.
 //! - [`rankops`]: the CPU reference of the operations a rank view cuts, on one rank and on two.
 //!   `tests/parity.rs` holds the two against each other.
+//! - [`fixture`] and [`scalar`]: the weights of the engine's tiny fixture and its number formats,
+//!   and what one rank may read of them.
 //! - [`overlap`]: a step on one time axis — kernels at the roofline, exchanges over the link —
 //!   under the blocking schedule of ADR-009 and under one that hides exchanges behind work.
 //! - `tcp` (Linux): `TcpTransport`, the [`Transport`] between processes — loopback or LAN —
@@ -44,12 +46,14 @@ pub mod allreduce;
 pub mod bench;
 pub mod collective;
 pub mod dl;
+pub mod fixture;
 pub mod histogram;
 pub mod overlap;
 pub mod projection;
 pub mod provider;
 pub mod rankops;
 pub mod rankview;
+pub mod scalar;
 pub mod session;
 pub mod simlink;
 #[cfg(target_os = "linux")]
