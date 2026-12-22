@@ -163,6 +163,12 @@ impl Index {
         self.clock
     }
 
+    /// Makes room for this many more KV strips at once: a map that grows as it is filled moves all
+    /// it holds each time it doubles.
+    pub fn reserve(&mut self, strips: usize) {
+        self.nodes.reserve(strips);
+    }
+
     /// Every node but the root.
     pub fn nodes(&self) -> impl Iterator<Item = (&Key, &Node)> {
         self.nodes.iter().filter(|(k, _)| **k != self.root)
@@ -178,6 +184,10 @@ impl Index {
             return Err(InsertError::Position);
         }
         if position % self.stride == 0 {
+            // Nearly every node has one child, and a vector starts with room for four.
+            if p.children.is_empty() {
+                p.children.reserve_exact(1);
+            }
             p.children.push(key);
         } else {
             let at = p.ends.partition_point(|e| e.0 > position);
