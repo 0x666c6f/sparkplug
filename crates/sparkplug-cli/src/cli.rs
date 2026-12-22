@@ -214,10 +214,12 @@ pub struct EngineArgs {
     pub router_unpruned_blocks: Vec<u16>,
     #[arg(long, env = "SPARKPLUG_NO_ROUTER_PRUNING", value_parser = boolean())]
     pub no_router_pruning: bool,
+    /// Run the LM head and the draft head in full, without their Q2 screens: the baseline of an A/B
+    /// against the screens.
     #[arg(long, env = "SPARKPLUG_NO_HEAD_SCREEN", value_parser = boolean())]
     pub no_head_screen: bool,
-    /// Draft from the full draft head instead of its Q2 screen (lever L1). The drafts may differ,
-    /// the emitted tokens do not.
+    /// Draft from the full draft head instead of its Q2 screen (lever L1); the LM head keeps its own.
+    /// The drafts may differ, the emitted tokens do not.
     #[arg(long, env = "SPARKPLUG_NO_DRAFT_SCREEN", value_parser = boolean())]
     pub no_draft_screen: bool,
     /// Run every step on one stream instead of running its routed experts beside the mixer on a
