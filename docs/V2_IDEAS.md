@@ -72,8 +72,12 @@ transport seam and its verifier are `crates/sparkplug-tp`.
   TP = 1 possible.
 - The last row is why it waits for G-D1: a second machine divides only the time a step spends streaming
   at the bound. Its TP = 1 column is measured ([M1_NOTES.md](M1_NOTES.md) §3: 16.4 ms, 12.7 ms of it at
-  the bound); TP = 2 is ADR-009's formula on that step `[ESTIMATE]`. ADR-009 quotes the step from before
-  M1's performance pass, 19.2 ms: 52.1 → 69.8 tok/s, × 1.34.
+  the bound); TP = 2 is ADR-009's first formula on that step `[ESTIMATE]`.
+- **Revised 2026-12-22.** This table and every "under TP = 2" on this page use ADR-009 as first written. It now
+  counts whole lines, what a rank waits for, and two sums behind every latent MoE: c1 `speculative` makes
+  174.1 tok/s with the launch order of TP = 1 and 183.5 reordered, c1 `lossless_k0` 103.5 and 109.4, c8 491.5 and
+  515.8 `[ESTIMATE]`. On the measured kernel times of today's engine c1 `speculative` goes from 111–117 to
+  185–191 tok/s `[ESTIMATE]`. For eight streams two independent engines are nearly as fast (ADR-009, question 7).
 
 ### 3.2 L6: fewer routes (rank 2)
 
