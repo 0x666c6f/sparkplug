@@ -48,6 +48,7 @@ fn a_plain_drafter_grafted_by_the_cli_verifies_and_run_speculates_losslessly_wit
     let out = dir.path().join("grafted.splug");
     let o = run(&["convert", "--base", s(&f.artifact), "--eagle3", s(&plain), "-o", s(&out), "--reproducible", "--threads", "2"]);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(!stderr(&o).contains("3-tap"), "a plain drafter has no fusion: {}", stderr(&o));
     let text = stdout(&o);
     for want in ["plain MTP drafter", "MTP section: 10 replaced, 0 added, 0 removed", "mtp.eagle INT4G32_T16", "payload_blake3 ", "verified: "] {
         assert!(text.contains(want), "{want:?} not in\n{text}");
@@ -131,7 +132,10 @@ fn a_3tap_drafter_is_grafted_with_its_fusion_and_taps() {
     // Taps that are not two mixer inputs in order and the final layer: usage.
     let o = run(&[&base_args[..], &["--eagle3-taps", "3,1,5"]].concat());
     assert_eq!(code(&o), 2, "{}", stderr(&o));
-    let r = json(&run(&[&base_args[..], &["--eagle3-taps", "1,3,5", "--eagle3-fc", "bf16", "--json"]].concat()));
+    let o = run(&[&base_args[..], &["--eagle3-taps", "1,3,5", "--eagle3-fc", "bf16", "--json"]].concat());
+    // No program runs the fusion yet (ADR-013 §8.4): whoever writes such an artifact is told, once.
+    assert_eq!(stderr(&o).lines().filter(|l| l.contains("WARN") && l.contains("3-tap")).count(), 1, "{}", stderr(&o));
+    let r = json(&o);
     assert_eq!(r["kind"], "3-tap EAGLE-3");
     assert_eq!(r["taps"], serde_json::json!([1, 3, 5]));
     assert_eq!(r["fc_3tap_format"], "bf16");
