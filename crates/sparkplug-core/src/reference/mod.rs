@@ -178,4 +178,6 @@ impl Backend for ReferenceBackend {
 }
 
 #[cfg(test)]
+mod batched;
+#[cfg(test)]
 mod tests;
