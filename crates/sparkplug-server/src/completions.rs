@@ -118,8 +118,9 @@ struct Prompts {
 }
 
 /// `prompt`: a text or a list of token ids, or a list of either. Ids are taken as they are, a text gets
-/// the token in front that every text of the model begins with. `answers`: how many each prompt will have.
-fn prompts(s: &AppState, body: &Fields, answers: usize) -> Result<Prompts, ApiError> {
+/// the token in front that every text of the model begins with. `answers`: how many each prompt will have,
+/// of which `n` are returned.
+fn prompts(s: &AppState, body: &Fields, n: usize, answers: usize) -> Result<Prompts, ApiError> {
     let invalid = |message: String| Err(ApiError::invalid_value("prompt", message));
     let (t, limits, max_context) = (s.tokenizer().as_ref(), s.limits(), s.engine().info().max_context);
     let special = body.boolean("add_special_tokens")?.unwrap_or(true);
@@ -132,6 +133,7 @@ fn prompts(s: &AppState, body: &Fields, answers: usize) -> Result<Prompts, ApiEr
         return invalid(format!("{} prompts with {answers} answers each: a request can have {MOST_ANSWERS} answers", list.len()));
     }
     let mut prompts = Prompts { tokens: vec![], echo: vec![] };
+    let (mut echoed, most) = (0, s.config().max_body_bytes);
     for (i, v) in list.iter().enumerate() {
         let name = if several.is_some() { format!("prompt[{i}]") } else { "prompt".to_owned() };
         let (tokens, text) = match v {
@@ -148,7 +150,13 @@ fn prompts(s: &AppState, body: &Fields, answers: usize) -> Result<Prompts, ApiEr
         }
         if echo {
             // A text as it was sent, not as its tokens spell it.
-            prompts.echo.push(text.cloned().unwrap_or_else(|| text_of(t, &tokens)));
+            let text = text.cloned().unwrap_or_else(|| text_of(t, &tokens));
+            // Many answers to a few long prompts would be gigabytes. One to each is no more than was sent.
+            echoed += text.len() * n;
+            if echoed > most {
+                return Err(ApiError::invalid_value("echo", format!("the answers would repeat more than {most} bytes of their prompts")));
+            }
+            prompts.echo.push(text);
         }
         prompts.tokens.push(tokens);
     }
@@ -182,7 +190,7 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Completions>, ApiError> {
     if logprobs.is_some() && body.boolean("echo")? == Some(true) {
         return Err(ApiError::unsupported_parameter("echo", "`echo` with `logprobs` is not supported: the tokens of the prompt have no log-probabilities"));
     }
-    let Prompts { tokens, echo } = prompts(s, &body, candidates)?;
+    let Prompts { tokens, echo } = prompts(s, &body, n, candidates)?;
     // The likeliest cannot be told without the log-probabilities.
     let reported = logprobs.or((candidates > n).then_some(0));
     let prompts = tokens.into_iter().map(|tokens| s.generate(tokens, Some(max_tokens), reported, &common)).collect();

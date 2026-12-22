@@ -320,6 +320,31 @@ async fn echo_puts_the_prompt_in_front() {
     }
 }
 
+/// Together the answers repeat no more of the prompts than a request can bring: a few long prompts with many
+/// answers would be gigabytes. One answer to each always fits.
+#[tokio::test]
+async fn what_echo_repeats_has_a_limit() {
+    let rig = scripted(ServerConfig { max_body_bytes: 10_000, ..server_config() });
+    let ask = |more: Value| {
+        let mut fields = json!({"prompt": ["a".repeat(1_000), "b".repeat(1_000)], "echo": true});
+        fields.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        body(fields)
+    };
+    // `best_of` generates more answers than are returned.
+    for fits in [json!({}), json!({"n": 5}), json!({"n": 5, "best_of": 20}), json!({"n": 6, "echo": false})] {
+        let v = rig.answer(PATH, &ask(fits)).await;
+        assert!(texts(&v).iter().all(|text| [0, 1_000].contains(&text.len())));
+    }
+    for too_many in [json!({"n": 6}), json!({"n": 6, "stream": true}), json!({"n": 128})] {
+        assert_eq!(rig.refusal(PATH, &ask(too_many)).await, (400, "invalid_value".into(), Some("echo".into())));
+    }
+    // Token ids are shorter than their texts, or longer: it is the texts that are repeated.
+    let ids = rig.tok_text(&"a".repeat(1_000));
+    let of_ids = |n: usize| body(json!({"prompt": ids, "echo": true, "n": n}));
+    assert_eq!(texts(&rig.answer(PATH, &of_ids(10)).await), vec!["a".repeat(1_000); 10]);
+    assert_eq!(rig.refusal(PATH, &of_ids(11)).await, (400, "invalid_value".into(), Some("echo".into())));
+}
+
 #[tokio::test]
 async fn a_request_that_is_wrong_says_what_is() {
     let rig = scripted(ServerConfig { strict_requests: true, ..server_config() });
