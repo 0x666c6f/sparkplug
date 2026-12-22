@@ -170,10 +170,11 @@ fn steps_that_became_slow() {
     let mut s = healthy();
     s.steps(1, 1500, |_| 24_000);
     let text = s.finding("step_slow", Severity::Warning).text;
-    assert!(text.starts_with("steps with 1 stream, K = 2 took 24.0 ms in the middle, and 18."), "{text}");
+    let (start, rest) = text.split_once(" s of the last 2 min: a median of 24.0 ms, against 18.").unwrap_or_else(|| panic!("{text}"));
+    assert!(rest.ends_with(" ms at their best"), "{text}");
     // 1,500 steps take 36 s. The window in which they begin has others too.
-    let lasted: f64 = text.split_once("(for ").unwrap().1.split(' ').next().unwrap().parse().unwrap();
-    assert!((30.0..45.0).contains(&lasted) && text.ends_with(" s of the last 2 min)"), "{text}");
+    let lasted: f64 = start.strip_prefix("steps with 1 stream, K = 2 were slow for ").unwrap().parse().unwrap();
+    assert!((30.0..45.0).contains(&lasted), "{text}");
     // As much as this comes from the mix of prompts, with several streams.
     s = healthy();
     s.steps(2, 1500, |_| 30_000);
@@ -181,7 +182,7 @@ fn steps_that_became_slow() {
     // The best one was before the trace begins, and only the snapshot has it.
     s = healthy();
     s.set("/frame/latency/steps/1/best_p50_us", json!(15_000));
-    assert!(s.finding("step_slow", Severity::Warning).text.contains("and 15.0 ms at their best"));
+    assert!(s.finding("step_slow", Severity::Warning).text.contains(", against 15.0 ms at their best"));
 }
 
 #[test]

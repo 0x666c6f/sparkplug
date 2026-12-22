@@ -8,6 +8,8 @@
 //! - A [`Shelf`] keeps the last ones on disk. The server puts one there by itself when its engine fails.
 //! - [`examine`] says what is wrong in a bundle, and [`Report`] is all of it for `sparkplug doctor --bundle`.
 //!
+//! `tests/after_a_fault.rs` does all of that in the order in which a server does it.
+//!
 //! Nothing here runs in the engine's thread, and nothing here panics on a file that somebody else made.
 #![forbid(unsafe_code)]
 

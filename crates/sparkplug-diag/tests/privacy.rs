@@ -2,7 +2,7 @@
 mod common;
 
 use common::{meta, part, Random};
-use sparkplug_core::telemetry::Telemetry;
+use sparkplug_core::telemetry::{Span, SpanKind, Telemetry};
 use sparkplug_diag::{host_parts, read, write, Part, Reason, Redactor};
 
 /// A made-up user on a made-up machine.
@@ -134,6 +134,20 @@ fn directories_and_names_of_people_and_machines_go() {
     assert_eq!(&*of_a_service.clean(&[b"/etc/x"])[0], b"/etc/x");
 }
 
+/// A span of every kind with large numbers in it, and the line in which a later recorder names the trace of the caller.
+fn a_trace() -> Part {
+    let tel = Telemetry::default();
+    for kind in [SpanKind::QueueWait, SpanKind::Restore, SpanKind::PrefillChunk, SpanKind::FirstToken, SpanKind::DecodeStep, SpanKind::BatchStep] {
+        let (start_us, args) = (98_765_432_109, [262_144, u64::MAX, 4096, 1]);
+        tel.ring.push(&Span { kind, mode: 1, slot: 3, request: 12_345_678, start_us, dur_us: 18_421, args });
+    }
+    let mut trace = sparkplug_diag::trace(&tel, &[("runtime_profile", "balanced")]);
+    let parent = r#"{"type":"trace_parent","t_us":5,"request":7,"trace_id":"4bf92f3577b34da6a3ce929d0e0e4736","span_id":"00f067aa0ba902b7","sampled":true}"#;
+    trace.bytes.extend(format!("{parent}\n").bytes());
+    assert_eq!(trace.bytes.iter().filter(|b| **b == b'\n').count(), 9);
+    trace
+}
+
 /// Everything a server puts into a bundle, on a machine with nothing private in it.
 fn honest_parts() -> Vec<Part> {
     let mut metrics = String::new();
@@ -141,14 +155,17 @@ fn honest_parts() -> Vec<Part> {
     assert!(metrics.lines().count() > 100);
     let config = r#"{"api_key": null, "host": "127.0.0.1", "port": 8080, "max_new_tokens": 4096, "token_watch": "on", "model": "/srv/models/x.splug"}"#;
     let mut parts = host_parts();
-    assert_eq!(parts.len(), 6, "a Linux has them all");
+    // A kernel may be without pressure, and a container without a group. The others are always there.
+    for path in ["host/meminfo", "host/status", "host/limits", "host/kernel"] {
+        assert!(parts.iter().any(|p| p.path == path && !p.bytes.is_empty()), "{path}");
+    }
     parts.extend([
         part("doctor.json", include_str!("data/doctor.json")),
         part("snapshot.json", include_str!("data/snapshot.json")),
         part("history.json", r#"{"schema": 1, "res_s": 1, "end_unix_ms": 1797926400000, "columns": {"itl_p50_us": [null, 18200]}}"#),
         part("metrics.prom", metrics),
         part("config.json", config),
-        sparkplug_diag::trace(&Telemetry::default(), &[("runtime_profile", "balanced")]),
+        a_trace(),
         sparkplug_diag::fault("K05: the device does not answer", &Telemetry::default()),
     ]);
     parts

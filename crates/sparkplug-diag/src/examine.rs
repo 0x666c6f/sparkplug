@@ -301,12 +301,12 @@ impl<'b> Case<'b> {
         };
         let slow = self.trace.slow(best)?;
         let text = format!(
-            "steps with {} took {} in the middle, and {} at their best (for {} of the last {})",
+            "steps with {} were slow for {} of the last {}: a median of {}, against {} at their best",
             slow.shape,
-            time(slow.now),
-            time(slow.best),
             time(slow.lasted),
-            time(self.trace.lasted())
+            time(self.trace.lasted()),
+            time(slow.now),
+            time(slow.best)
         );
         finding("step_slow", Severity::Warning, text)
     }
