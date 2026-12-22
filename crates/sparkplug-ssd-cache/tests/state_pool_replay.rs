@@ -1,0 +1,544 @@
+//! Random traffic over `SsdStatePool`.
+//!
+//! `state_pool.rs` tests the situations its author thought of. Here the traffic is random:
+//! conversations that share documents, branch, take turns and overlap on a few slots, under every
+//! cache policy, cancelled half-way or not, with idle work in between, under budgets for GDP
+//! checkpoints and for the drive that are often too small. The engine stops cleanly, is killed or
+//! loses its power, in the middle of a commit too; records rot; the drive fails a call, or the
+//! device does.
+//!
+//! The driver (`common`) checks every byte of every lease, slot and record. On top of that:
+//!
+//! - a lease resumes exactly where the better of RAM and drive allows, and nowhere else;
+//! - when the idle work is done, every restore point worth keeping is on the drive, so that an
+//!   engine that starts now resumes each conversation where this one would;
+//! - the idle work ends, whatever failed.
+//!
+//! A history is a function of its seed, except that the writer thread runs freely in some of them.
+//! A failure prints the seed and what was done; `SPARKPLUG_SSD_SEED=n` runs that history alone,
+//! `SPARKPLUG_SSD_HISTORIES=n` runs more of them.
+mod common;
+
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::io::ErrorKind;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use sparkplug_core::arch::StateGeometry;
+use sparkplug_core::error::StateError;
+use sparkplug_core::ids::{Position, TokenId};
+use sparkplug_core::state::{CachePolicy, CheckpointKind, Outcome, PoolConfig, StatePool};
+
+use sparkplug_ssd_cache::key::chain;
+use sparkplug_ssd_cache::sim::{DirOps, Fault, OpKind, SimFs, Unsynced};
+use sparkplug_ssd_cache::testing::{replay_histories, Rng};
+use sparkplug_ssd_cache::{Entry, Key, Kind, SsdCacheConfig};
+
+use common::*;
+use CachePolicy::{Bypass, UseAndStore, UseOnly};
+
+/// Histories per run, and steps in each: about two seconds of work on four threads.
+const HISTORIES: u64 = 300;
+const STEPS: usize = 200;
+
+/// What the histories did, so that a change that stops them from doing it does not go unnoticed.
+#[derive(Default)]
+struct Tally {
+    steps: AtomicU64,
+    requests: AtomicU64,
+    from_ram: AtomicU64,
+    from_drive: AtomicU64,
+    /// Restores from the drive on top of a prefix in RAM.
+    extended: AtomicU64,
+    failed_restores: AtomicU64,
+    aborted_spills: AtomicU64,
+    complete: AtomicU64,
+    evictions: AtomicU64,
+    clean_restarts: AtomicU64,
+    crashes: AtomicU64,
+    device_failures: AtomicU64,
+    drive_failures: AtomicU64,
+}
+
+fn count(c: &AtomicU64, n: u64) {
+    c.fetch_add(n, Ordering::Relaxed);
+}
+
+/// A request that holds a slot.
+struct Open {
+    request: Request,
+    /// What it will answer, last token first.
+    response: Vec<TokenId>,
+    policy: CachePolicy,
+}
+
+struct World<'a> {
+    rng: Rng,
+    tally: &'a Tally,
+    log: &'a Mutex<String>,
+    engine: Option<Engine>,
+    open: Vec<Open>,
+    /// The token sequences requests are made from: documents, prompts and answers so far.
+    talks: Vec<Vec<TokenId>>,
+    /// The conversation the last request was about.
+    focus: usize,
+    next_stream: u32,
+    /// The writer finishes everything before the next step: the history repeats exactly, and what
+    /// the drive holds is known at every step.
+    lockstep: bool,
+    /// No fault was injected since this engine started: everything has to work.
+    sound: bool,
+    /// Per slot: its last request was one whose state is kept.
+    keeps: Vec<bool>,
+}
+
+fn geometry(rng: &mut Rng) -> StateGeometry {
+    StateGeometry {
+        kv_layers: 1 + rng.below(3) as u16,
+        kv_row_bytes: 24,
+        index_key_bytes: 8,
+        recurrent_bytes: *rng.pick(&[500, 3_840, 5_000]),
+        checkpoint_grid: 64,
+        ring_entries: 2 + rng.below(3) as u8,
+    }
+}
+
+fn setup(rng: &mut Rng, geometry: StateGeometry) -> Setup {
+    // Stored: a KV strip is one or two blocks, a GDP checkpoint one or two.
+    let path = 20 * 8_192;
+    Setup {
+        geometry,
+        pool: PoolConfig {
+            slots: 1 + rng.below(4) as u32,
+            capacity_tokens: 1_600,
+            checkpoint_budget: (4 + rng.below(30)) * geometry.recurrent_bytes,
+            turn_keep: 1 + rng.below(8) as u32,
+        },
+        anchor_interval: *rng.pick(&[0, 128, 256, 640]),
+        max_rows: *rng.pick(&[64, 100, 500, 8_192]),
+        ssd: SsdCacheConfig {
+            budget_bytes: *rng.pick(&[path, 2 * path, 4 * path, 64 << 20, 64 << 20, 64 << 20]),
+            min_free_bytes: 0,
+            segment_bytes: *rng.pick(&[32 << 10, 256 << 10]),
+            chunk_bytes: *rng.pick(&[0, 32 << 10, 200 << 10]),
+            chunks: 1 + rng.below(3) as usize,
+            read_buffer_bytes: *rng.pick(&[0, 64 << 10]),
+            hash_threads: 1,
+            manifest_slack_bytes: *rng.pick(&[0, 16 << 10]),
+            min_gain: *rng.pick(&[0, 1, 64, 128, 300]),
+            idle_delay: Duration::ZERO,
+            staging_bytes: *rng.pick(&[0, 10_000, 1 << 20]),
+            ..SsdCacheConfig::default()
+        },
+    }
+}
+
+impl World<'_> {
+    fn e(&mut self) -> &mut Engine {
+        self.engine.as_mut().unwrap()
+    }
+
+    fn note(&self, what: impl std::fmt::Display) {
+        writeln!(self.log.lock().unwrap_or_else(|e| e.into_inner()), "  {what}").unwrap();
+    }
+
+    fn fresh(&mut self, most: u64) -> Vec<TokenId> {
+        self.next_stream += 1;
+        stream(self.next_stream, 1 + self.rng.below(most) as usize)
+    }
+
+    /// Everything handed to the writer so far is on the drive, or never will be.
+    fn settle_writer(&mut self) {
+        assert!(self.e().cache().flush(WAIT));
+    }
+
+    fn step(&mut self) {
+        count(&self.tally.steps, 1);
+        if self.lockstep {
+            self.settle_writer();
+        }
+        let slots = self.e().setup.pool.slots as usize;
+        match self.rng.below(200) {
+            0..=59 if self.open.len() < slots => self.arrive(),
+            0..=119 if !self.open.is_empty() => self.advance(),
+            120..=164 => self.units(),
+            165..=183 if self.open.is_empty() => self.drain(),
+            184..=187 => self.restart(),
+            188..=190 if self.lockstep => self.crash(),
+            191..=193 => self.fault(),
+            194..=196 => self.rot(),
+            _ if self.open.len() < slots => self.arrive(),
+            _ => self.advance(),
+        }
+    }
+
+    // ---- requests --------------------------------------------------------------------------------
+
+    fn arrive(&mut self) {
+        let mut prompt = match self.talks.len() as u64 {
+            0 => vec![],
+            n => {
+                // Often the same conversation again: a short branch of it first, all of it next.
+                if !self.rng.one_in(3) {
+                    self.focus = self.rng.below(n) as usize;
+                }
+                let talk = &self.talks[self.focus.min(n as usize - 1)];
+                // Another conversation, the next turn, a repeat of an old prompt, a branch.
+                let keep = match self.rng.below(10) {
+                    0..=1 => 0,
+                    2..=6 => talk.len(),
+                    _ => 1 + self.rng.below(talk.len() as u64) as usize,
+                };
+                talk[..keep].to_vec()
+            }
+        };
+        if prompt.is_empty() || self.rng.below(10) < 7 {
+            let most = *self.rng.pick(&[30, 150, 700]);
+            prompt.extend(self.fresh(most));
+        }
+        prompt.truncate(1_300);
+        let mut response = self.fresh(200);
+        response.reverse();
+        let policy = *self.rng.pick(&[UseAndStore, UseAndStore, UseAndStore, UseAndStore, UseAndStore, UseAndStore, UseOnly, Bypass]);
+        let expected = (self.lockstep && self.sound).then(|| self.expected(&prompt, policy));
+        let before = self.e().ssd();
+        let request = match self.e().acquire(&prompt, policy) {
+            Ok(r) => r,
+            Err(e) => return self.device_failed(e),
+        };
+        let after = self.e().ssd();
+        let (slot, at) = (request.lease.slot, request.restored);
+        let from_drive = after.restores > before.restores;
+        self.note(format_args!(
+            "request on slot {slot}: {policy:?}, {} tokens, resumed at {at}{}",
+            prompt.len(),
+            if from_drive { " from the drive" } else { "" }
+        ));
+        if let Some((ram, want)) = expected {
+            assert_eq!(at, want, "with {ram} in RAM");
+            assert_eq!(from_drive, want > ram);
+        }
+        count(&self.tally.requests, 1);
+        count(if from_drive { &self.tally.from_drive } else { &self.tally.from_ram }, (at > 0) as u64);
+        if from_drive {
+            count(&self.tally.extended, (after.restored_tokens - before.restored_tokens < at) as u64);
+        }
+        self.keeps[slot as usize] = false;
+        self.open.push(Open { request, response, policy });
+    }
+
+    /// Where a lease for `prompt` has to start: the restore point RAM has for it, and the better one
+    /// of that and the drive's.
+    fn expected(&mut self, prompt: &[TokenId], policy: CachePolicy) -> (Position, Position) {
+        if policy == Bypass {
+            return (0, 0);
+        }
+        let e = self.engine.as_ref().unwrap();
+        let limit = prompt.len() as Position - 1;
+        let mut ram = 0;
+        for slot in 0..e.setup.pool.slots {
+            let shared = e.pool.history(slot).iter().zip(prompt).take_while(|(a, b)| a == b).count() as Position;
+            ram = e.pool.checkpoints(slot).iter().map(|c| c.0).filter(|&at| at <= shared.min(limit)).fold(ram, Position::max);
+        }
+        let on_drive: HashSet<(Kind, Key)> = e.cache().entries().iter().map(|r| (r.kind, r.key)).collect();
+        let good = |kind, key: &Key| e.cache().read(kind, key).is_ok();
+        let (mut at, mut drive, mut readable, mut strips) = (0, 0, false, true);
+        for key in chain(e.cache().root(), prompt, GRID as usize) {
+            at += GRID;
+            if at > limit || !on_drive.contains(&(Kind::Kv, key)) {
+                break;
+            }
+            // Of the KV strips, only those beyond the prefix in RAM are read.
+            strips &= at <= ram || good(Kind::Kv, &key);
+            if on_drive.contains(&(Kind::Checkpoint, key)) {
+                (drive, readable) = (at, strips && good(Kind::Checkpoint, &key));
+            }
+        }
+        let worth_it = drive >= ram + e.setup.ssd.min_gain.max(1);
+        (ram, if worth_it && readable { drive } else { ram })
+    }
+
+    /// One pass or a few decode steps of one request; it ends when it has said everything, or when
+    /// its client leaves.
+    fn advance(&mut self) {
+        let i = self.rng.below(self.open.len() as u64) as usize;
+        let mut open = self.open.swap_remove(i);
+        let slot = open.request.lease.slot;
+        let mut done = Ok(false);
+        for _ in 0..1 + self.rng.below(80) {
+            let e = self.engine.as_mut().unwrap();
+            done = match e.pass(&mut open.request) {
+                Ok(true) => Ok(false),
+                Ok(false) => match open.response.pop() {
+                    Some(next) => e.step(&mut open.request, next).map(|()| false),
+                    None => Ok(true),
+                },
+                Err(e) => Err(e),
+            };
+            if !matches!(done, Ok(false)) {
+                break;
+            }
+        }
+        match done {
+            Err(e) => {
+                self.open.push(open);
+                self.device_failed(e)
+            }
+            Ok(false) if !self.rng.one_in(8) => self.open.push(open),
+            Ok(done) => {
+                self.note(format_args!("slot {slot} {} at {}", if done { "finished" } else { "cancelled" }, open.request.len));
+                self.release(open, if done { Outcome::Ok } else { Outcome::Cancelled });
+            }
+        }
+    }
+
+    fn release(&mut self, open: Open, outcome: Outcome) {
+        let r = open.request;
+        if r.len > 0 && outcome != Outcome::Faulted {
+            self.talks.push(r.tokens.clone());
+            if self.talks.len() > 12 {
+                let i = self.rng.below(12) as usize;
+                self.talks.remove(i);
+            }
+        }
+        self.keeps[r.lease.slot as usize] = open.policy == UseAndStore && outcome != Outcome::Faulted;
+        self.e().release(r, outcome);
+    }
+
+    // ---- idle work -------------------------------------------------------------------------------
+
+    fn units(&mut self) {
+        for _ in 0..1 + self.rng.below(12) {
+            if self.lockstep {
+                self.settle_writer();
+            }
+            if self.e().unit().is_none() {
+                break;
+            }
+        }
+    }
+
+    /// The engine is idle for long enough. What is worth keeping is on the drive then.
+    fn drain(&mut self) {
+        // Idle work reads nothing, but the audit after it does: the fault is for a restore.
+        self.e().fs.forget_faults(OpKind::Read);
+        let units = self.e().idle();
+        let s = self.e().ssd();
+        self.note(format_args!("idle: {units} units, {} restore points on the drive", s.store.live_checkpoints));
+        let nothing_lost = s.store.evicted_checkpoints + s.store.txns_refused + s.store.corrupt_records == 0;
+        if !self.sound || !nothing_lost {
+            return;
+        }
+        assert_eq!(s.unsaved_slots, 0);
+        let e = self.engine.as_ref().unwrap();
+        let on_drive: HashMap<Key, Entry> = e.cache().entries().into_iter().filter(|r| r.kind == Kind::Checkpoint).map(|r| (r.key, r)).collect();
+        for slot in (0..e.setup.pool.slots).filter(|&s| self.keeps[s as usize]) {
+            let keys: Vec<Key> = chain(e.cache().root(), &e.pool.history(slot), GRID as usize).collect();
+            let held = e.pool.checkpoints(slot);
+            let deepest = held.iter().map(|c| c.0).filter(|at| at % GRID == 0).max();
+            for (at, kind, _) in held {
+                // A path that is longer than the whole budget is not written.
+                let kept = at % GRID == 0 && (kind != CheckpointKind::Tail || Some(at) == deepest) && e.cache().fits_path(at);
+                if kept {
+                    assert!(on_drive.contains_key(&keys[(at / GRID) as usize - 1]), "the {kind:?} checkpoint of slot {slot} at {at} is not on the drive");
+                    count(&self.tally.complete, 1);
+                }
+            }
+        }
+    }
+
+    // ---- when something ends or fails ------------------------------------------------------------
+
+    /// This engine is over. The requests it had are not.
+    fn bury(&mut self) -> Engine {
+        let e = self.engine.take().unwrap();
+        let s = e.ssd();
+        count(&self.tally.failed_restores, s.failed_restores);
+        count(&self.tally.aborted_spills, s.aborted_spills);
+        count(&self.tally.evictions, (s.store.evicted_checkpoints > 0) as u64);
+        self.open.clear();
+        e
+    }
+
+    fn start(&mut self, old: Engine, fs: SimFs, setup: Setup) {
+        self.keeps = vec![false; setup.pool.slots as usize];
+        let e = old.restart_on(fs, setup);
+        e.audit();
+        self.engine = Some(e);
+        self.sound = true;
+    }
+
+    fn next_setup(&mut self) -> Setup {
+        let geometry = self.e().setup.geometry;
+        if self.rng.one_in(3) {
+            setup(&mut self.rng, geometry)
+        } else {
+            self.e().setup.clone()
+        }
+    }
+
+    fn restart(&mut self) {
+        if self.rng.one_in(2) {
+            // Let it say everything first, as a shutdown does.
+            while let Some(open) = self.open.pop() {
+                self.release(open, Outcome::Cancelled);
+            }
+            self.drain();
+        }
+        self.note("restart");
+        self.e().fs.cancel_crash();
+        let (fs, setup) = (self.e().fs.clone(), self.next_setup());
+        if fs.clear_faults() == 0 && !fs.has_crashed() {
+            count(&self.tally.clean_restarts, 1);
+        }
+        let fs = match fs.crash_image() {
+            Some(image) => SimFs::resume(&image),
+            None => fs,
+        };
+        let old = self.bury();
+        self.start(old, fs, setup);
+    }
+
+    /// The process or the power goes at one of the next file operations.
+    fn crash(&mut self) {
+        let at = self.rng.below(30);
+        self.e().fs.crash_at(at);
+        self.sound = false;
+        for _ in 0..200 {
+            if self.e().fs.has_crashed() || self.e().unit().is_none() {
+                break;
+            }
+            self.settle_writer();
+        }
+        let e = self.e();
+        e.fs.cancel_crash();
+        let image = e.fs.crash_image().unwrap_or_else(|| e.fs.image());
+        let seed = self.rng.next_u64();
+        let fs = match self.rng.below(5) {
+            0 => SimFs::resume(&image),
+            1 => image.materialize(Unsynced::Kept, DirOps::Undone),
+            2 => image.materialize(Unsynced::Dropped, DirOps::Kept),
+            3 => image.materialize(Unsynced::Torn(seed), DirOps::Prefix(seed)),
+            _ => image.materialize(Unsynced::Noise(seed), DirOps::Prefix(seed)),
+        };
+        self.note(format_args!("crash at file operation {at} from here"));
+        count(&self.tally.crashes, 1);
+        let setup = self.next_setup();
+        let old = self.bury();
+        self.start(old, fs, setup);
+    }
+
+    fn fault(&mut self) {
+        self.sound = false;
+        let nth = self.rng.below(12);
+        if self.rng.one_in(2) {
+            self.note(format_args!("device fault in {nth} transfers"));
+            self.e().device.fail_in = Some(nth);
+        } else {
+            let kind = *self.rng.pick(&[OpKind::Read, OpKind::Read, OpKind::Write, OpKind::Sync, OpKind::Create, OpKind::Punch]);
+            self.note(format_args!("drive fault: {kind:?} in {nth} operations"));
+            self.e().fs.inject(Fault { kind, path_contains: String::new(), nth, error: ErrorKind::Other });
+            count(&self.tally.drive_failures, 1);
+        }
+    }
+
+    /// The engine stops at the first call the device fails, and every request with it.
+    fn device_failed(&mut self, error: StateError) {
+        assert!(!self.sound && matches!(error, StateError::Backend(_)), "{error}");
+        self.note("the device failed");
+        count(&self.tally.device_failures, 1);
+        while let Some(open) = self.open.pop() {
+            // Its slot holds half a pass: only the inner pool's word that it is gone counts.
+            let r = open.request;
+            self.e().pool.release(r.lease, Outcome::Faulted);
+        }
+        let old = self.bury();
+        let (fs, setup) = (old.fs.clone(), old.setup.clone());
+        fs.clear_faults();
+        self.start(old, fs, setup);
+    }
+
+    /// A record on the drive goes bad.
+    fn rot(&mut self) {
+        self.settle_writer();
+        let mut entries = self.e().cache().entries();
+        entries.sort_by_key(|r| (r.loc.segment, r.loc.offset));
+        if entries.is_empty() || self.e().fs.has_crashed() {
+            return;
+        }
+        let record = &entries[self.rng.below(entries.len() as u64) as usize];
+        self.note(format_args!("the {} at {} goes bad", record.kind.name(), record.position));
+        self.e().damage(record);
+    }
+}
+
+fn replay(seed: u64, tally: &Tally) -> Result<(), String> {
+    let log = Mutex::new(String::new());
+    let played = catch_unwind(AssertUnwindSafe(|| {
+        let mut rng = Rng::new(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x7373_6470_6f6f_6c21);
+        let geometry = geometry(&mut rng);
+        let setup = setup(&mut rng, geometry);
+        let lockstep = !rng.one_in(4);
+        let slots = setup.pool.slots as usize;
+        writeln!(log.lock().unwrap(), "  {geometry:?}\n  {:?}, anchors every {}, {:?}, lockstep: {lockstep}", setup.pool, setup.anchor_interval, setup.ssd)
+            .unwrap();
+        let engine = Some(Engine::with(setup));
+        let mut w =
+            World { rng, tally, log: &log, engine, open: vec![], talks: vec![], focus: 0, next_stream: 0, lockstep, sound: true, keeps: vec![false; slots] };
+        for _ in 0..STEPS {
+            w.step();
+        }
+        w.restart();
+        w.bury();
+    }));
+    played.map_err(|panic| {
+        let why = panic.downcast_ref::<String>().cloned().or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+        format!("SPARKPLUG_SSD_SEED={seed}: {why}\n{}", log.into_inner().unwrap_or_else(|e| e.into_inner()))
+    })
+}
+
+#[test]
+fn random_traffic_resumes_where_it_should_and_never_sees_a_wrong_byte() {
+    let tally = Tally::default();
+    let histories = replay_histories(HISTORIES, |seed| replay(seed, &tally));
+    let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
+    let t = &tally;
+    eprintln!(
+        "{histories} histories, {} steps, {} requests: {} resumed from RAM and {} from the drive, {} of them on top of a prefix in RAM; {} failed restores, \
+         {} aborted spills, {} runs that evicted; {} restore points checked after idle work; {} clean restarts, {} crashes, {} device and {} drive failures",
+        n(&t.steps),
+        n(&t.requests),
+        n(&t.from_ram),
+        n(&t.from_drive),
+        n(&t.extended),
+        n(&t.failed_restores),
+        n(&t.aborted_spills),
+        n(&t.evictions),
+        n(&t.complete),
+        n(&t.clean_restarts),
+        n(&t.crashes),
+        n(&t.device_failures),
+        n(&t.drive_failures)
+    );
+    if histories >= HISTORIES {
+        for (what, c, least) in [
+            ("requests", &t.requests, 10 * histories),
+            ("requests that resumed from RAM", &t.from_ram, 2 * histories),
+            ("requests that resumed from the drive", &t.from_drive, histories),
+            ("restores on top of a prefix in RAM", &t.extended, histories / 10),
+            ("failed restores", &t.failed_restores, histories / 10),
+            ("aborted spills", &t.aborted_spills, histories / 4),
+            ("runs that evicted", &t.evictions, histories / 4),
+            ("restore points checked after idle work", &t.complete, 4 * histories),
+            ("clean restarts", &t.clean_restarts, histories),
+            ("crashes", &t.crashes, histories / 2),
+            ("device failures", &t.device_failures, histories / 10),
+            ("drive failures", &t.drive_failures, histories / 4),
+        ] {
+            assert!(n(c) >= least, "only {} {what} in {histories} histories", n(c));
+        }
+    }
+}
