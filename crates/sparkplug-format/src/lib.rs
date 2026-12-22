@@ -1,5 +1,5 @@
-//! The `.splug` artifact: byte layout, quantizers, the converter, the readers and the Tekken
-//! tokenizer (WEIGHT_FORMAT.md). Every byte offset, alignment and checksum lives here.
+//! The `.splug` artifact: byte layout, quantizers, the converter, the readers and the tokenizer
+//! (WEIGHT_FORMAT.md). Every byte offset, alignment and checksum lives here.
 pub mod checksum;
 pub mod convert;
 pub mod fixture;
@@ -11,6 +11,7 @@ pub mod pagecache;
 pub mod reader;
 pub mod tables;
 pub mod tekken;
+pub mod tokenizer_json;
 pub mod toktab;
 
 pub use convert::{convert, dry_run, verify, ConvertOptions, ConvertReport, Plan, VerifyReport, VerifySources};
