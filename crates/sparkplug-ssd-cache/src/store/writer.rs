@@ -126,7 +126,10 @@ impl Writer {
                 }
                 Msg::Wake => {}
                 Msg::Distrust { since, done } => {
-                    let _ = done.send(self.distrust(since));
+                    let gone = self.distrust(since);
+                    // Whoever asked for it looks at the counts next.
+                    self.publish_gauges();
+                    let _ = done.send(gone);
                 }
                 Msg::Barrier(reply) => waiter = Some(reply),
                 Msg::Shutdown => break,
