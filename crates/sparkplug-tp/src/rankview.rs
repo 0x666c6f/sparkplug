@@ -326,6 +326,22 @@ pub enum MoeSplit {
     ExpertsBalanced,
 }
 
+/// What the exchanges of a step carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exchanges {
+    /// As ADR-009 first had it: one sum for the update of a latent MoE, one row per slot in every
+    /// exchange of a draft step. [`projection`] has these figures, and a [`Plan`] unless it is
+    /// asked for the others.
+    AsWritten,
+    /// What [`crate::step`] found that a step needs to give the tokens of TP = 1:
+    ///
+    /// - the update of a latent MoE is **two** sums, `latent_up` and the shared expert. The engine
+    ///   rounds the first to BF16 before it adds the second; a rank that gets one sum of both cannot;
+    /// - the first draft step fuses and attends with every row of the window, because the engine does
+    ///   so before the verification says which row counts.
+    AsRun,
+}
+
 /// What one rank reads of a tensor, a record or a step, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct View {
@@ -704,7 +720,7 @@ pub enum Site {
     DsaMixer,
     /// The routed experts' sum, before the latent norm.
     MoeLatent,
-    /// `latent_up` plus the shared expert: the block's update.
+    /// `latent_up` and the shared expert, which add up to the block's update ([`Exchanges`]).
     MoeUpdate,
     MlpUpdate,
     /// The head's candidates of both vocabulary halves.
@@ -821,6 +837,7 @@ impl Footprint {
 pub struct Plan {
     pub geometry: Geometry,
     pub moe: MoeSplit,
+    pub exchanges: Exchanges,
     pub tensors: Vec<Tensor>,
 }
 
@@ -855,9 +872,14 @@ impl Plan {
     }
 
     pub fn new(geometry: Geometry, moe: MoeSplit) -> Plan {
-        let plan = Plan { geometry, moe, tensors: inventory(&geometry, moe) };
+        let plan = Plan { geometry, moe, exchanges: Exchanges::AsWritten, tensors: inventory(&geometry, moe) };
         plan.check();
         plan
+    }
+
+    /// The same split with the exchanges of [`Exchanges::AsRun`].
+    pub fn as_run(self) -> Plan {
+        Plan { exchanges: Exchanges::AsRun, ..self }
     }
 
     /// Every run of a row split is whole tiles and whole units, and the cut of a halved run lies
@@ -1086,6 +1108,11 @@ impl Plan {
             points.push(ExchangePoint { point, site, block, draft, collective, rows, width });
         };
         let rows = shape.rows();
+        // The sums that the update of a latent MoE carries, and the rows of the first draft step.
+        let (sums, fed) = match self.exchanges {
+            Exchanges::AsWritten => (1, shape.slots),
+            Exchanges::AsRun => (2, rows),
+        };
         for b in g.blocks() {
             let site = if b.mixer == Mixer::Gdp { Site::GdpMixer } else { Site::DsaMixer };
             push(site, Some(b.index), None, Collective::AllReduce, rows, g.d_model);
@@ -1094,17 +1121,18 @@ impl Plan {
                 Ffn::DenseMlp => push(Site::MlpUpdate, Some(b.index), None, Collective::AllReduce, rows, g.d_model),
                 Ffn::LatentMoe => {
                     push(Site::MoeLatent, Some(b.index), None, Collective::AllReduce, rows, g.moe_latent);
-                    push(Site::MoeUpdate, Some(b.index), None, Collective::AllReduce, rows, g.d_model);
+                    push(Site::MoeUpdate, Some(b.index), None, Collective::AllReduce, rows, sums * g.d_model);
                 }
             }
         }
         // A candidate is a token id and a logit.
         push(Site::HeadCandidates, None, None, Collective::AllGather, rows, 2 * CANDIDATES);
         for d in 0..shape.drafts {
-            push(Site::Eagle, None, Some(d), Collective::AllReduce, shape.slots, g.d_model);
-            push(Site::DraftMixer, None, Some(d), Collective::AllReduce, shape.slots, g.d_model);
+            let window = if d == 0 { fed } else { shape.slots };
+            push(Site::Eagle, None, Some(d), Collective::AllReduce, window, g.d_model);
+            push(Site::DraftMixer, None, Some(d), Collective::AllReduce, window, g.d_model);
             push(Site::DraftLatent, None, Some(d), Collective::AllReduce, shape.slots, g.moe_latent);
-            push(Site::DraftUpdate, None, Some(d), Collective::AllReduce, shape.slots, g.d_model);
+            push(Site::DraftUpdate, None, Some(d), Collective::AllReduce, shape.slots, sums * g.d_model);
             push(Site::DraftCandidates, None, Some(d), Collective::AllGather, shape.slots, 2 * CANDIDATES);
         }
         points
@@ -1141,7 +1169,8 @@ impl Plan {
         // The graph with the most points: every draft step present.
         let widest = StepShape { name: "window", slots: 1, drafts: 2, head: Head::Screen, context: 0 };
         let points = self.exchange_points(&widest);
-        let areas: u64 = points.iter().map(|p| 4 * p.width as u64 * if p.draft.is_some() { d.max_draft_rows } else { d.max_rows } as u64).sum();
+        // An exchange with a row for each token of the window, or with one per slot.
+        let areas: u64 = points.iter().map(|p| 4 * p.width as u64 * if p.rows == widest.rows() { d.max_rows } else { d.max_draft_rows } as u64).sum();
         (crate::collective::BANKS as u64 * (2 * areas + 16 * points.len() as u64) + 16).div_ceil(4096) * 4096
     }
 
@@ -1229,6 +1258,9 @@ impl Plan {
                 Split::ExpertsById => hash.word(4),
                 Split::ExpertsBalanced => hash.word(5),
             }
+        }
+        if self.exchanges == Exchanges::AsRun {
+            hash.word(6);
         }
         hash.0
     }
@@ -1787,6 +1819,37 @@ mod tests {
             .map(|&s| stage_launches(s))
             .sum();
         assert_eq!(draft, DRAFT_STEP_LAUNCHES);
+    }
+
+    /// What [`crate::step`] needs on top of the exchanges that ADR-009 first had: the same points
+    /// in the same order, some of them wider.
+    #[test]
+    fn the_exchanges_as_run_carry_two_sums_and_the_window_of_the_first_draft() {
+        let (written, run) = (Plan::nemochonk_nano(), Plan::nemochonk_nano().as_run());
+        let points = written.exchange_points(&StepShape::C1_K2);
+        let wider = run.exchange_points(&StepShape::C1_K2);
+        assert_eq!(points.len(), wider.len());
+        for (a, b) in points.iter().zip(&wider) {
+            assert_eq!((a.point, a.site, a.block, a.draft, a.collective), (b.point, b.site, b.block, b.draft, b.collective));
+            let factor = match (a.site, a.draft) {
+                (Site::MoeUpdate | Site::DraftUpdate, _) => 2,
+                (Site::Eagle | Site::DraftMixer, Some(0)) => 3,
+                _ => 1,
+            };
+            assert_eq!(b.bytes(), factor * a.bytes(), "{:?} of draft {:?}", a.site, a.draft);
+        }
+        let bytes = |plan: &Plan, shape: &StepShape| plan.exchange_points(shape).iter().map(|p| p.bytes()).sum::<u64>();
+        // A sum more in 28 blocks and in both draft steps, and two rows more twice in the first.
+        assert_eq!(bytes(&run, &StepShape::C1_K2), 2_994_688 + 28 * 36_864 + 2 * 12_288 + 2 * 24_576);
+        assert_eq!(bytes(&run, &StepShape::C1_K2), 4_100_608);
+        assert_eq!((bytes(&run, &StepShape::C1_K0), bytes(&run, &StepShape::C8_K0)), (1_315_328, 10_522_624));
+        assert_eq!((run.ledger(&StepShape::C1_K2).payload_bytes, written.ledger(&StepShape::C1_K2).payload_bytes), (4_100_608, 2_994_688));
+        // Nothing moves on either rank but the mailboxes, and a peer with the other exchanges is another plan.
+        assert_eq!((&run.tensors, run.state()), (&written.tensors, written.state()));
+        // 28 areas of 16 rows, two of 2 rows, and 14 rows more in the two of the first draft; two
+        // banks, to send and to receive.
+        assert_eq!(run.exchange_window_bytes(&Deployment::DEFAULT), 62_812_160 + 4 * (28 * 16 + 2 * 2 + 2 * 14) * 12_288);
+        assert_ne!(run.digest(), written.digest());
     }
 
     #[test]
