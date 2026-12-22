@@ -51,10 +51,13 @@ pub fn mask_has(mask: &[u64], token: u32) -> bool {
 /// The tokens of a mask, ascending. The iterator can be cloned, for a sampler that goes through its
 /// candidates more than once.
 pub fn mask_tokens(mask: &[u64]) -> impl Iterator<Item = u32> + Clone + '_ {
-    mask.iter().enumerate().flat_map(|(i, word)| {
-        let rest = |w: &u64| Some(w & (w - 1)).filter(|w| *w != 0);
-        std::iter::successors(Some(*word).filter(|w| *w != 0), rest).map(move |w| i as u32 * 64 + w.trailing_zeros())
-    })
+    mask.iter().enumerate().flat_map(|(i, word)| bits(*word).map(move |bit| i as u32 * 64 + bit))
+}
+
+/// The places of the bits that are set, ascending.
+pub(crate) fn bits(word: u64) -> impl Iterator<Item = u32> + Clone {
+    let some = |w: u64| Some(w).filter(|w| *w != 0);
+    std::iter::successors(some(word), move |w| some(w & (w - 1))).map(u64::trailing_zeros)
 }
 
 pub(crate) fn put(mask: &mut [u64], token: u32, allowed: bool) {

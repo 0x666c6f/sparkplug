@@ -13,3 +13,5 @@ rust-version.workspace = true
 [dev-dependencies]
 # A JSON reader that is not this crate's: what the soundness tests ask whether an output is JSON.
 serde_json = { workspace = true }
+# The sampler whose draws the candidates of a masked row must not change.
+sparkplug-core = { workspace = true }

@@ -5,6 +5,8 @@ mod bpe;
 mod counting;
 #[path = "common/documents.rs"]
 mod documents;
+#[path = "common/logits.rs"]
+mod logits;
 #[path = "common/rng.rs"]
 mod rng;
 
@@ -54,6 +56,22 @@ fn a_step_of_a_decoder_allocates_nothing() {
             assert!(session.commit(&[2]) && session.is_ended());
         });
         assert_eq!(counted.allocations, 0, "{document}");
+    }
+}
+
+#[test]
+fn candidates_are_found_without_allocating() {
+    let mut rng = Rng(2);
+    let (mut row, mask) = (vec![0.0; 20_000], vec![u64::MAX; 313]);
+    let mut found = Candidates::new();
+    // The first row makes room for all that come.
+    assert!(found.find(&row, &mask, 1.0, 0.0) && found.len() == row.len());
+    for sure_of in [None, Some(700)] {
+        logits::fill(&mut row, &mut rng, sure_of);
+        for (temperature, min_p) in [(0.0, 0.0), (1.0, 0.01), (1.0, 0.0)] {
+            let (any, counted) = measured(|| found.find(&row, &mask, temperature, min_p));
+            assert!(any && counted.allocations == 0);
+        }
     }
 }
 

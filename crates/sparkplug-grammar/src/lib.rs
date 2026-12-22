@@ -45,6 +45,7 @@
 #![forbid(unsafe_code)]
 
 mod automaton;
+mod candidates;
 mod compile;
 mod decimal;
 mod error;
@@ -58,6 +59,7 @@ mod state;
 mod text;
 mod vocab;
 
+pub use candidates::Candidates;
 pub use error::{Reason, SchemaError};
 pub use grammar::Grammar;
 pub use json::JsonError;
