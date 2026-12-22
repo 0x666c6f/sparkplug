@@ -186,7 +186,8 @@ pub struct HybridDrafter {
     room: usize,
     mtp: [Cell; MAX_WINDOW_DRAFTS],
     shapes: Option<Shapes>,
-    /// The MTP drafts that the window proposed last could hold.
+    /// The MTP drafts whose outcome the next tokens tell: those the window proposed last could hold,
+    /// or those of a stream of a batch.
     beside: Option<Chain>,
 }
 
@@ -394,12 +395,14 @@ impl HybridDrafter {
     }
 
     /// The MTP drafts as a chain.
-    fn mtp_chain(&self, tokens: &[TokenId]) -> Option<Chain> {
-        let mut chain = Chain { source: Source::Mtp, len: 1, drafts: tokens.len().min(MAX_WINDOW_DRAFTS), ..Chain::NONE };
-        for (i, &token) in tokens.iter().take(chain.drafts).enumerate() {
-            (chain.tokens[i], chain.given[i]) = (token, self.mtp_acceptance(i));
-        }
-        (chain.drafts > 0).then_some(chain)
+    pub(crate) fn mtp_chain(&self, tokens: &[TokenId]) -> Option<Chain> {
+        mtp_chain(tokens, |i| self.mtp_acceptance(i))
+    }
+
+    /// The MTP drafts at hand for the next tokens: [`extend`](Self::extend) tells what became of
+    /// them, whether or not they ran.
+    pub(crate) fn expect(&mut self, mtp: &[TokenId]) {
+        self.beside = self.mtp_chain(mtp);
     }
 
     /// Ranks the drafts of all there is to go on with, and returns the best window of them: its
@@ -457,6 +460,15 @@ impl HybridDrafter {
         }
         best
     }
+}
+
+/// The MTP drafts `tokens`, draft `i` accepted with `acceptance(i)`, as a chain. `None` for none.
+pub(crate) fn mtp_chain(tokens: &[TokenId], acceptance: impl Fn(usize) -> f64) -> Option<Chain> {
+    let mut chain = Chain { source: Source::Mtp, len: 1, drafts: tokens.len().min(MAX_WINDOW_DRAFTS), ..Chain::NONE };
+    for (i, &token) in tokens.iter().take(chain.drafts).enumerate() {
+        (chain.tokens[i], chain.given[i]) = (token, acceptance(i));
+    }
+    (chain.drafts > 0).then_some(chain)
 }
 
 /// The best of `chains`, cut where it is worth most, at `room` drafts at the latest.

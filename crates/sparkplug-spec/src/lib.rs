@@ -38,6 +38,7 @@
 
 pub mod acceptance;
 pub mod automaton;
+pub mod batch;
 pub mod coroute;
 pub mod drafter;
 #[cfg(feature = "engine")]
@@ -58,6 +59,7 @@ pub mod verify;
 mod frontier;
 
 pub use automaton::SuffixAutomaton;
+pub use batch::{Ask, BatchConfig, BatchCosts, Coordinator, Packing, Plan};
 pub use coroute::{ByteReport, CoRoutePolicy, CoRouter, ExpertFormat, RouterConfig};
 pub use drafter::{DraftPolicy, LookupDrafter};
 pub use hybrid::{HybridConfig, HybridDrafter, MtpBeside, MtpDrafts, StepCosts};

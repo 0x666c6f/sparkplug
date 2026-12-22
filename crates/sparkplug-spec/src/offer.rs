@@ -48,6 +48,20 @@ pub struct Chain {
 
 impl Chain {
     pub const NONE: Chain = Chain { source: Source::Match, len: 0, drafts: 0, tokens: [0; MAX_WINDOW_DRAFTS], given: [0.0; MAX_WINDOW_DRAFTS] };
+
+    /// The probability that all of its drafts hold: 1 for none.
+    pub fn holds(&self) -> f64 {
+        self.given[..self.drafts].iter().product()
+    }
+
+    /// The tokens a window of its drafts is expected to emit.
+    pub fn expected_tokens(&self) -> f64 {
+        let mut path = 1.0;
+        self.given[..self.drafts].iter().fold(1.0, |tokens, given| {
+            path *= given;
+            tokens + path
+        })
+    }
 }
 
 /// The kinds of a chain's drafts.
