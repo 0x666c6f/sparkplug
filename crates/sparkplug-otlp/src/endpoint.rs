@@ -17,13 +17,6 @@ pub struct Endpoint {
     pub(crate) path: String,
 }
 
-impl Default for Endpoint {
-    /// A collector on this machine.
-    fn default() -> Self {
-        Endpoint { host: "127.0.0.1".into(), port: PORT, path: TRACES.into() }
-    }
-}
-
 impl FromStr for Endpoint {
     type Err = String;
 
@@ -104,8 +97,6 @@ mod tests {
         ] {
             assert_eq!(given.parse::<Endpoint>().unwrap().to_string(), want, "{given}");
         }
-        assert_eq!(Endpoint::default().to_string(), "http://127.0.0.1:4318/v1/traces");
-        assert_eq!("127.0.0.1:4318".parse(), Ok(Endpoint::default()));
     }
 
     #[test]

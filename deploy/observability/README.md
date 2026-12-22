@@ -29,8 +29,8 @@ rule_files:
 Prometheus data source and the server at the top. Set the data source's scrape interval to that of the job: the
 rates follow it.
 
-**Traces.** Run a collector on the same machine and start the server with `--otlp-endpoint` (by default
-`127.0.0.1:4318`, OTLP over HTTP with JSON). A request that carries a `traceparent` header joins its caller's trace.
+**Traces.** Run a collector on the same machine and start the server with `--otlp-endpoint 127.0.0.1:4318` (OTLP over
+HTTP with JSON). A request that carries a `traceparent` header joins its caller's trace.
 
 ## Reading the decode panels
 

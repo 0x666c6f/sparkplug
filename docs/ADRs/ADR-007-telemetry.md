@@ -90,8 +90,8 @@ speculative or lossy ones.
   the ring every 2 ms and writes one JSON object per line — a `meta` header (clock, epoch), `span`
   lines, `request` lines and an `end` trailer with lost/dropped counts. The engine never formats or
   writes.
-- **Traces over OTLP** (`--otlp-endpoint`, crate `sparkplug-otlp`). Each finished request is one trace,
-  sent as **OTLP over HTTP with JSON**, by default to `127.0.0.1:4318`.
+- **Traces over OTLP** (`--otlp-endpoint HOST:PORT`, crate `sparkplug-otlp`), off unless given. Each
+  finished request is one trace, sent to that collector as **OTLP over HTTP with JSON**.
   - *Why not gRPC,* as this ADR first said: it takes HTTP/2 and protobuf, and neither a protobuf nor an
     OpenTelemetry crate is in the lock file or the offline registry. The JSON encoding is part of the
     same protocol and is one `POST` that `std` can send.
