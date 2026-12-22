@@ -1254,7 +1254,7 @@ fn k15_and_k16_stay_out_of_the_state_of_other_slots() {
     let (pass_kv, pass) = (SpkGqaKvArgs { from_ctl: 0, ..kv(0, record) }, SpkGqaAttendArgs { from_ctl: 0, ..attend(0, record) });
     b.launch_dense(&DenseCall::GqaKv(&pass_kv)).unwrap();
     b.launch_dense(&DenseCall::GqaAttend(&pass)).unwrap();
-    let strays = [
+    for (stray, says) in [
         (DenseCall::GqaKv(&kv(ctl, others_record)), "K15: the control block names slot 0, the slot record the state of slot 1"),
         (DenseCall::GqaAttend(&attend(ctl, others_record)), "K16: the control block names slot 0, the slot record the state of slot 1"),
         // The rotated queries go back to where the projection left them.
@@ -1262,9 +1262,8 @@ fn k15_and_k16_stay_out_of_the_state_of_other_slots() {
         (DenseCall::GqaAttend(&SpkGqaAttendArgs { out: other, ..attend(ctl, record) }), "K16 for slot 0 writes the state of slot 1 at"),
         (DenseCall::GqaKv(&SpkGqaKvArgs { qkv: other, ..pass_kv }), "K15 for slot 0 reads the state of slot 1 at"),
         (DenseCall::GqaAttend(&SpkGqaAttendArgs { out: other, ..pass }), "K16 for slot 0 writes the state of slot 1 at"),
-    ];
-    for (stray, says) in &strays {
-        let e = b.launch_dense(stray).unwrap_err().to_string();
+    ] {
+        let e = b.launch_dense(&stray).unwrap_err().to_string();
         assert!(e.contains(says), "{e}");
     }
     assert_eq!(b.mem().read(other, 8 * rb as usize).unwrap(), before);
