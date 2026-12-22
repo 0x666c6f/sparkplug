@@ -12,11 +12,11 @@ MAIN, SIDE = 13, 21  # stream ids
 
 
 def play(step, at=0, correlation=1, us=lambda call, launch: 10, gap=1):
-    """The kernels of one step from `at` (µs): one after the other, `gap` µs apart, the lanes of a fork side by
-    side. A fork ends with its block. Two graph launches, as device.rs makes them."""
+    """The kernels of one step from `at` (µs): one after the other, `gap` µs apart (or -gap µs of overlap), the
+    lanes of a fork side by side. Two graph launches, as device.rs makes them."""
     kernels, now, cut = [], at, step.graphs()[0]
     pairs = zip(step.call_of_each, step.launches)
-    for _, block in itertools.groupby(enumerate(pairs), key=lambda x: x[1][0].block):
+    for _, block in itertools.groupby(enumerate(pairs), key=lambda x: (x[1][0].block, x[1][0].forked)):
         ends = {"main": now, "side": now}
         for i, (call, launch) in block:
             start = ends[call.lane]

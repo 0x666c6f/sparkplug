@@ -91,6 +91,9 @@ class Launches(unittest.TestCase):
         side = {c.what for c in step.calls if c.lane == "side"}
         self.assertEqual(side, {"router", "latent_down", "experts", "latent_up", "shortcut norm"})
         self.assertEqual(len({c.block for c in step.calls if c.lane == "side"}), 28 + 2)
+        self.assertTrue(all(c.forked for c in step.calls if c.lane == "side"))
+        joined = [c.what for c in step.calls if c.block == "draft 1" and not c.forked]
+        self.assertEqual(joined, ["embed", "eagle norms", "eagle", "latent_up", "shared_w2", "output norm", "draft head"])
         self.assertFalse([c for c in Step(Shape(8, 2, 2), ONE_LANE).calls if c.lane == "side"])
 
     def test_refuses_what_the_source_refuses(self):

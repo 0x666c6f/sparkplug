@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import limits  # noqa: E402
 from byte_budget import MEAN_ROUTES, MXFP4_EXPERT, PRACTICAL_BW, W25_EXPERT, distinct_experts, int4, mxfp8, parse_pattern  # noqa: E402
-from exports import BadExport, Export  # noqa: E402
+from exports import STEP_BOUNDARY, BadExport, Export  # noqa: E402
 from lab import table  # noqa: E402
 from limits import MAX_ENTRIES, NANO, STEP_ROWS, DoesNotFit, ceil_div, launch  # noqa: E402
 
@@ -76,9 +76,10 @@ class Shape:
         return f"{self.streams} x {self.window} row{'s' * (self.window > 1)}, {drafter}"
 
 
-# lane: "main" or "side". once: bytes of the weights the call needs. read: bytes its launches load, pass by
-# pass. state: GDP states, KV rows and indexer keys, read and written. guess: both rest on the occupancy fit.
-Call = namedtuple("Call", "lane block what launches once read state guess", defaults=(0, 0, 0, False))
+# lane: "main" or "side". forked: between a fork and its join, of which a block has at most one. once: bytes
+# of the weights the call needs. read: bytes its launches load, pass by pass. state: GDP states, KV rows and
+# indexer keys, read and written. guess: once and read rest on the occupancy fit.
+Call = namedtuple("Call", "lane block forked what launches once read state guess", defaults=(0, 0, 0, False))
 
 
 def weight_bytes(m):
@@ -102,10 +103,10 @@ class Program:
         self.g, self.build, self.rows, self.window, self.steps = g, build, rows, window, steps
         self.m = limits.matrices(g)
         self.calls = []
-        self.lane, self.block = "main", ""
+        self.lane, self.block, self.forked = "main", "", False
 
     def call(self, what, launches, once=0, read=None, state=0, guess=False):
-        self.calls.append(Call(self.lane, self.block, what, tuple(launches), once, once if read is None else read, state, guess))
+        self.calls.append(Call(self.lane, self.block, self.forked, what, tuple(launches), once, once if read is None else read, state, guess))
 
     @property
     def launches(self):
@@ -155,10 +156,10 @@ class Step(Program):
         self.block = "embed"
         self.embed()
         for b in parse_pattern(PATTERN):
-            self.block = f"b{b['block']:02d}"
+            self.block, self.forked = f"b{b['block']:02d}", False
             self.norm("mixer norm")
-            fork = self.build.dual and b["ffn"] == "E"
-            if fork:
+            self.forked = self.build.dual and b["ffn"] == "E"
+            if self.forked:
                 self.lane = "side"
                 self.moe_routed()
                 self.lane = "main"
@@ -170,11 +171,11 @@ class Step(Program):
                 self.linear("mlp_w1")
                 self.linear("mlp_w2")
                 continue
-            if not fork:
+            if not self.forked:
                 self.moe_routed()
             self.linear("shared_w1")
             self.linear("shared_w2")
-        self.block = "readout"
+        self.block, self.forked = "readout", False
         self.norm("readout norm")
 
     def mixer(self, kind):
@@ -307,22 +308,24 @@ class Step(Program):
     def mtp_ffn(self, beside):
         n = self.streams
         if self.build.dual:
-            self.lane = "side"
+            self.lane, self.forked = "side", True
             self.norm("shortcut norm", n)
             self.mtp_experts()
             self.lane = "main"
             beside()
             self.norm("ffn norm", n)
-            order = "shared_w1", "latent_up", "shared_w2"
+            self.linear("shared_w1", n)
+            self.forked = False
+            self.linear("latent_up", n)
         else:
             beside()
             self.norm("ffn norm", n)
             if n > 1:
                 self.norm("shortcut norm", n)
             self.mtp_experts()
-            order = "latent_up", "shared_w1", "shared_w2"
-        for name in order:
-            self.linear(name, n)
+            self.linear("latent_up", n)
+            self.linear("shared_w1", n)
+        self.linear("shared_w2", n)
 
     def mtp_experts(self):
         self.router(self.streams, 1)
@@ -457,8 +460,8 @@ class Reading:
     threads and shared memory are as planned too, not only its kernels. steps: [(kernels by graph, Step or
     None)]. why: how the others differ."""
 
-    def __init__(self, export):
-        graphs = export.steps()
+    def __init__(self, export, boundary=STEP_BOUNDARY):
+        graphs = export.steps(boundary)
         kinds = {}  # equal steps are planned once
         for step in graphs:
             kernels = [k for nodes in step for k in nodes]
