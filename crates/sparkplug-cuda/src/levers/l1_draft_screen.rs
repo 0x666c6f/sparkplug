@@ -340,6 +340,52 @@ mod tests {
     }
 
     #[test]
+    fn draft_confidence_uses_the_exact_candidates_of_each_entry_and_depth() {
+        let mut r = rig(256, 128, 4, 64, 4);
+        let stride = SpkStepCtl::BYTES as u64;
+        let m = r.be.mem_mut();
+        let base = m.alloc(4 * stride);
+        for b in 0..4 {
+            let flags_in = if b == 1 { 0 } else { CTL_IN_DRAFT_CONFIDENCE };
+            m.write(base + b * stride, &SpkStepCtl { flags_in, ..Default::default() }.to_bytes()).unwrap();
+        }
+        // Tied logits in the third entry, no candidates in the fourth.
+        m.put_bf16(r.args.x + 4 * r.d as u64, &vec![0.0; r.d]).unwrap();
+        m.put_bf16(r.args.x + 6 * r.d as u64, &vec![f32::NAN; r.d]).unwrap();
+        for draft_index in [1, 7] {
+            let args = SpkHeadArgs {
+                ctl: 0,
+                entry_rows: 1,
+                draft_index,
+                argmax_out: base + SpkStepCtl::window_id_offset(draft_index as usize),
+                argmax_stride: stride as u32,
+                ..r.args
+            };
+            r.be.launch(&KernelCall::HeadScreen(&args)).unwrap();
+        }
+        for b in 0..4 {
+            let m = r.be.mem();
+            let c = SpkStepCtl::from_bytes(&m.read(base + b * stride, stride as usize).unwrap());
+            let n = r.candidates(b as usize).len();
+            let exact = m.f32s(r.args.cand_logits + b * 64 * 4, n).unwrap();
+            let want = match b {
+                1 | 3 => 0.0,
+                2 => 1.0 / 64.0,
+                _ => {
+                    let weights = exact.iter().map(|&x| (x as f64).exp());
+                    weights.clone().fold(0.0, f64::max) / weights.sum::<f64>()
+                }
+            };
+            assert!((c.draft_confidence[0] as f64 - want).abs() < 1e-6);
+            assert_eq!(c.draft_confidence[6], c.draft_confidence[0]);
+            assert_eq!(c.draft_confidence[1..6], [0.0; 5]);
+            assert_eq!(c.window_ids[1], c.window_ids[7]);
+            assert_eq!(c.window_ids[1] == SPK_NO_DRAFT, b == 3);
+            assert_eq!(c.flags_out, 0);
+        }
+    }
+
+    #[test]
     fn a_margin_above_twice_the_screens_error_keeps_the_true_argmax() {
         let mut r = rig(256, 192, 4, 512, 8);
         let (logits, argmax) = r.full();
@@ -384,6 +430,8 @@ mod tests {
         for (bad, why) in [
             (SpkHeadArgs { ops: SPK_HEAD_FULL | SPK_HEAD_ARGMAX, ..ok }, "the full head"),
             (SpkHeadArgs { rows: 5, ..ok }, "too many rows"),
+            (SpkHeadArgs { draft_index: 1, ..ok }, "not a control block stride"),
+            (SpkHeadArgs { draft_index: 8, argmax_stride: 512, ..ok }, "outside window_ids"),
             (SpkHeadArgs { cap: 513, ..ok }, "cap over the limit"),
             (SpkHeadArgs { cap: 0, ..ok }, "no cap"),
             (SpkHeadArgs { margin: -1.0, ..ok }, "a negative margin"),

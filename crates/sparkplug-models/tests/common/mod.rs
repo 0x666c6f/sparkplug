@@ -502,7 +502,7 @@ impl DraftScript {
                         let mut bytes = [0u8; SpkStepCtl::BYTES];
                         backend.read(st.ctl + e * SpkStepCtl::BYTES as u64, &mut bytes).unwrap();
                         let Some((kind, token)) = st.draft(&SpkStepCtl::from_bytes(&bytes), j) else { continue };
-                        backend.write(a.argmax_out + e * a.argmax_stride as u64, &token.to_le_bytes()).unwrap();
+                        replace_draft(backend, st.ctl + e * SpkStepCtl::BYTES as u64, j, token);
                         st.rewritten[(kind == Draft::Wrong) as usize] += 1;
                     }
                 }
@@ -510,6 +510,13 @@ impl DraftScript {
             }
         })
     }
+}
+
+/// A scripted token has no confidence of its own. Discard the score of the token it replaces.
+pub fn replace_draft(backend: &mut dyn Backend, ctl: Dev, j: usize, token: TokenId) {
+    backend.write(ctl + SpkStepCtl::window_id_offset(1 + j), &token.to_le_bytes()).unwrap();
+    let offset = std::mem::offset_of!(SpkStepCtl, draft_confidence) + 4 * j;
+    backend.write(ctl + offset as u64, &0.0f32.to_le_bytes()).unwrap();
 }
 
 /// A rig that speculates at `k`, with its drafts scripted.

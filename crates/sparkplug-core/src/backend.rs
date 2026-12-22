@@ -110,6 +110,9 @@ pub const SPK_SV_VERIFY: u32 = 2;
 /// `SpkSampleArgs.cap`, when K14 draws from the logits and it is not 0, lowers the limit.
 pub const SPK_SV_KEEP_MAX: u32 = 2048;
 
+/// `flags_in` bit requesting per-token confidence from the screened MTP head.
+pub const CTL_IN_DRAFT_CONFIDENCE: u32 = 1 << 1;
+
 /// `flags_out` bits of the step control block.
 pub const CTL_SCREEN_OVERFLOW: u32 = 1;
 pub const CTL_STOP_HIT: u32 = 2;
@@ -211,7 +214,10 @@ pub struct SpkStepCtl {
     pub cand_count: [u32; 8],
     pub active_routes: u32,
     pub prev_ring_base: u32,
-    pub pad1: [u8; 128],
+    pub pad1: [u8; 100],
+    /// For `window_ids[1 + j]`, the winning softmax probability over the exact L1 candidates.
+    /// Zero means unavailable. K14 clears these before the next drafts are made.
+    pub draft_confidence: [f32; 7],
 }
 
 impl Default for SpkStepCtl {
@@ -247,7 +253,8 @@ impl Default for SpkStepCtl {
             cand_count: [0; 8],
             active_routes: 0,
             prev_ring_base: 0,
-            pad1: [0; 128],
+            pad1: [0; 100],
+            draft_confidence: [0.0; 7],
         }
     }
 }
@@ -311,7 +318,9 @@ impl SpkStepCtl {
         self.cand_count.iter().for_each(|&v| w.u32(v));
         w.u32(self.active_routes);
         w.u32(self.prev_ring_base);
-        debug_assert_eq!(w.at, 384);
+        w.at += self.pad1.len();
+        self.draft_confidence.iter().for_each(|&v| w.f32(v));
+        debug_assert_eq!(w.at, Self::BYTES);
         out
     }
 
@@ -345,6 +354,8 @@ impl SpkStepCtl {
         c.cand_count.iter_mut().for_each(|v| *v = r.u32());
         c.active_routes = r.u32();
         c.prev_ring_base = r.u32();
+        r.at += c.pad1.len();
+        c.draft_confidence.iter_mut().for_each(|v| *v = r.f32());
         c
     }
 }
@@ -816,7 +827,23 @@ pub struct SpkHeadArgs {
     /// Bytes from a row's `argmax_out` to the next row's (0: 4). With `SpkStepCtl::BYTES` the
     /// draft head writes one field of every entry's control block.
     pub argmax_stride: u32,
-    pub reserved2: u32,
+    /// L1 only. If nonzero, `argmax_out` points into `window_ids[draft_index]` of the
+    /// first control block, with one row per block. Independent of `ctl` for fault reporting.
+    pub draft_index: u32,
+}
+
+impl SpkHeadArgs {
+    /// Control block and zero-based confidence slot of a single MTP entry after splitting.
+    pub fn draft_control(&self) -> Result<Option<(Dev, usize)>, BackendError> {
+        if self.draft_index == 0 {
+            return Ok(None);
+        }
+        let i = self.draft_index as usize;
+        if i > 7 || self.rows != 1 || self.argmax_stride as usize != SpkStepCtl::BYTES || self.argmax_out <= SpkStepCtl::window_id_offset(i) {
+            return Err(BackendError::Invalid("L1 needs one window_ids[1..7] output per control block".into()));
+        }
+        Ok(Some((self.argmax_out - SpkStepCtl::window_id_offset(i), i - 1)))
+    }
 }
 
 /// K14 arguments.
@@ -993,7 +1020,8 @@ pub fn abi_layout() -> AbiLayout {
                 cand_count,
                 active_routes,
                 prev_ring_base,
-                pad1
+                pad1,
+                draft_confidence
             ]
         ),
         layout!(SpkSlotView, "SpkSlotView", [kv_rows, index_keys, ring, capacity_tokens, kv_layers, ring_entries, recurrent_bytes]),
@@ -1144,7 +1172,7 @@ pub fn abi_layout() -> AbiLayout {
                 reserved,
                 entry_rows,
                 argmax_stride,
-                reserved2
+                draft_index
             ]
         ),
         layout!(SpkSampleArgs, "SpkSampleArgs", [ctl, cand_ids, cand_logits, logits, sampled, ops, rows, cap, vocab, ring_entries, entry_rows]),
@@ -1152,7 +1180,13 @@ pub fn abi_layout() -> AbiLayout {
 }
 
 // The documented sizes (ARCHITECTURE.md §5.3, and the derived sizes of the other structs).
-const _: () = assert!(std::mem::size_of::<SpkStepCtl>() == 512);
+const _: () = {
+    use std::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<SpkStepCtl>() == 512 && align_of::<SpkStepCtl>() == 8);
+    assert!(offset_of!(SpkStepCtl, window_ids) == 24);
+    assert!(offset_of!(SpkStepCtl, pad1) == 384);
+    assert!(offset_of!(SpkStepCtl, draft_confidence) == 484);
+};
 const _: () = assert!(std::mem::offset_of!(SpkStepCtl, n_emit) == 256);
 const _: () = assert!(std::mem::offset_of!(SpkStepCtl, context_len) == 176);
 const _: () = assert!(std::mem::offset_of!(SpkStepCtl, prev_ring_base) == 380);
@@ -1633,6 +1667,31 @@ mod tests {
         assert_eq!(u32::from_le_bytes(b[380..384].try_into().unwrap()), 9);
         let back = SpkStepCtl::from_bytes(&b);
         assert_eq!(back.to_bytes(), b);
+    }
+
+    #[test]
+    fn draft_confidence_uses_only_the_tail_of_the_control_block() {
+        let layout = abi_layout();
+        let (_, size, fields) = layout.iter().find(|t| t.0 == "SpkStepCtl").unwrap();
+        assert_eq!((*size, std::mem::align_of::<SpkStepCtl>()), (512, 8));
+        assert_eq!(
+            fields.iter().map(|f| f.1).collect::<Vec<_>>(),
+            [
+                0, 8, 16, 20, 24, 56, 88, 92, 96, 100, 104, 108, 112, 176, 184, 188, 192, 196, 200, 208, 256, 260, 264, 296, 328, 332, 336, 344, 376, 380, 384,
+                484
+            ]
+        );
+        let mut ctl = SpkStepCtl { prev_ring_base: 9, ..Default::default() };
+        let legacy = ctl.to_bytes();
+        assert_eq!(legacy[384..], [0; 128]);
+        assert_eq!(SpkStepCtl::from_bytes(&legacy).draft_confidence, [0.0; 7]);
+        ctl.draft_confidence = std::array::from_fn(|i| (i + 1) as f32 / 7.0);
+        let bytes = ctl.to_bytes();
+        assert_eq!(bytes[..484], legacy[..484]);
+        for (i, p) in ctl.draft_confidence.iter().enumerate() {
+            assert_eq!(bytes[484 + i * 4..488 + i * 4], p.to_le_bytes());
+        }
+        assert_eq!(SpkStepCtl::from_bytes(&bytes).draft_confidence, ctl.draft_confidence);
     }
 
     #[test]

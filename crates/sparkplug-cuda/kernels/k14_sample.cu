@@ -277,6 +277,7 @@ __global__ void __launch_bounds__(1024) k_sample_verify(SpkStepCtl* ctl, const u
     ctl->position += n_emit;
     ctl->ring_base = (ctl->ring_base + 1u + commit) % (ring_entries ? ring_entries : 1u);
     ctl->window_ids[0] = sampled[commit];
+    for (float& confidence : ctl->draft_confidence) confidence = 0.0f;
   }
 }
 

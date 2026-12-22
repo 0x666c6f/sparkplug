@@ -373,6 +373,10 @@ impl ShadowBackend {
                         o.push(Out { label: "argmax", dev: a.argmax_out + first * 4, bytes: count * 4, check: Check::Exact });
                     }
                 } else if a.reserved == SPK_M2_HEAD_DRAFT && a.ops & SPK_HEAD_ARGMAX != 0 {
+                    if let Some((addr, j)) = a.draft_control()? {
+                        let dev = addr + (std::mem::offset_of!(SpkStepCtl, draft_confidence) + 4 * j) as u64;
+                        o.push(Out { label: "draft_confidence", dev, bytes: 4, check: Check::F32 { rel: 2e-3, cos: 0.0 } });
+                    }
                     // The draft screen's pick (lever L1): the argmax of its candidates' exact logits.
                     o.push(Out { label: "argmax", dev: a.argmax_out + first * 4, bytes: count * 4, check: Check::Exact });
                 }

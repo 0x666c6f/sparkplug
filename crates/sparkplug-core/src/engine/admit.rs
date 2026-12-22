@@ -13,7 +13,7 @@ use super::step::{Active, Phase, Runner, Stop, Trace, ROOM};
 use super::window::Drafting;
 use super::*;
 use crate::arch::PrefillRows;
-use crate::backend::{SpkSlotView, SpkStepCtl};
+use crate::backend::{SpkSlotView, SpkStepCtl, CTL_IN_DRAFT_CONFIDENCE};
 use crate::engine::fifo::Queued;
 use crate::ids::{Position, TokenId};
 use crate::sampler::{GraphSampler, HostSampler, Sampler};
@@ -85,6 +85,9 @@ impl Runner {
         let k_requested = q.req.k.unwrap_or(self.cfg.default_k);
         let fixed_k = q.req.k.is_some() || self.costs.is_none();
         let mtp_k = k_requested.min(self.k_max);
+        if !fixed_k && mtp_k > 0 {
+            ctl.flags_in |= CTL_IN_DRAFT_CONFIDENCE;
+        }
         // The host writes as many drafts as the engine allows, and the K of a request that names one: at
         // K = 0 it writes none.
         let host_k = self.host_k_max.min(q.req.k.unwrap_or(u8::MAX));

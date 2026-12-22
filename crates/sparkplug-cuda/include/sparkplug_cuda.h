@@ -8,7 +8,7 @@
  * M0 additions to the ARCHITECTURE.md §5 text, each in former tail padding or as a trailing field:
  *   SPK_EPI_HALF; SpkExpertArgs.top_k; SpkGdpDecodeArgs.d_model + reserved;
  *   SpkGdpPrefillArgs.reserved is used as d_model; SpkDsaIndexArgs.q_heads/head_dim/idx_heads/idx_dim;
- *   SpkLinearArgs.reserved, SpkHeadArgs.reserved2 (explicit tail padding);
+ *   SpkLinearArgs.reserved, SpkHeadArgs.draft_index (formerly reserved2);
  *   SpkSampleArgs.ring_entries + reserved.
  *
  * Multi-slot continuous batching (ADR-003 revised), layout-compatible with ABI 1: every existing
@@ -32,6 +32,7 @@
 #ifndef SPARKPLUG_CUDA_H
 #define SPARKPLUG_CUDA_H
 
+#include <stddef.h>
 #include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
@@ -74,6 +75,8 @@ typedef struct SpkWeight {
 enum { SPK_FMT_RAW_BF16 = 1, SPK_FMT_RAW_F32 = 2, SPK_FMT_RAW_U32 = 3, SPK_FMT_INT4G32_T16 = 16,
        SPK_FMT_MXFP8_T16 = 17, SPK_FMT_W25Q2 = 18, SPK_FMT_MXFP4 = 19, SPK_FMT_Q2G64_CODES = 20,
        SPK_FMT_Q2G64_PARAMS = 21 };
+enum { SPK_CTL_IN_DRAFT_CONFIDENCE = 1u << 1 };
+
 /* SpkStepCtl.flags_out bits (M1: named here so that kernels and the engine share them). */
 enum { SPK_CTL_SCREEN_OVERFLOW = 1u, SPK_CTL_STOP_HIT = 2u, SPK_CTL_NUMERIC_FAULT = 4u };
 
@@ -138,7 +141,7 @@ typedef struct SpkStepCtl {                 /* 512 bytes */
   uint32_t stop_ids[16];        /* 112 */
   uint64_t context_len;         /* 176  positions with committed KV rows */
   uint32_t ring_base;           /* 184  ring entry holding the committed GDP state */
-  uint32_t flags_in;            /* 188  bit 0 HEAD_AUDIT */
+  uint32_t flags_in;            /* 188  bit 0 HEAD_AUDIT, bit 1 DRAFT_CONFIDENCE */
   uint32_t slot_id;             /* 192  the slot this block drives; never implicitly 0 */
   uint32_t batch_index;         /* 196  entry in the batch view; 0 on the B = 1 fast path */
   const struct SpkBatchView* batch; /* 200  NULL = B = 1 fast path */
@@ -153,8 +156,15 @@ typedef struct SpkStepCtl {                 /* 512 bytes */
   uint32_t cand_count[8];       /* 344 */
   uint32_t active_routes;       /* 376 */
   uint32_t prev_ring_base;      /* 380 */
-  uint8_t  pad1[128];           /* 384 */
+  uint8_t  pad1[100];           /* 384 */
+  float    draft_confidence[7]; /* 484  L1 top probability for window_ids[1..7], zero if absent */
 } SpkStepCtl;
+
+#ifdef __cplusplus
+static_assert(sizeof(SpkStepCtl) == 512 && alignof(SpkStepCtl) == 8, "step control block layout");
+static_assert(offsetof(SpkStepCtl, window_ids) == 24 && offsetof(SpkStepCtl, pad1) == 384 &&
+              offsetof(SpkStepCtl, draft_confidence) == 484, "draft offsets");
+#endif
 
 typedef struct SpkSlotView {
   void*    kv_rows[16];
@@ -331,7 +341,7 @@ typedef struct SpkHeadArgs {
   uint32_t ops, rows, cap, min_rank, row_sel, reserved;
   uint32_t entry_rows;
   uint32_t argmax_stride;                             /* bytes from one row's argmax_out to the next (0: 4) */
-  uint32_t reserved2;
+  uint32_t draft_index;                               /* L1 only, 0 or the index in window_ids of argmax_out */
 } SpkHeadArgs;
 
 /* M2: K14 draws at a temperature in (0, 1] with min_p in [0.005, 1] (anything else it is asked to

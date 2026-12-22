@@ -5,7 +5,7 @@
 //! are right, and it makes the program take longer: time in which the streams would have had tokens
 //! without it. So a row runs only if its draft is right more often than the row costs. The engine knows
 //! both sides: what programs take, from steps timed on the device ([`StepCosts`]), and how often the
-//! drafts for a request were right so far ([`Acceptance`]) or how sure its host drafter is of them. A lone
+//! drafts for a request were right so far ([`Acceptance`]) or how sure its drafter is of them. A lone
 //! slot has a pass over the weights to itself, and another row adds a tenth to its step; with eight slots in
 //! the program, a row in each of them adds a third. For a text that the drafter is as good at as it is on
 //! average, that makes two drafts a slot up to three slots, and one from four on.
@@ -259,7 +259,26 @@ impl Acceptance {
 
     /// How likely the first draft is right, the first two are, and so on, up to `most`; 0 behind them.
     pub fn right(&self, most: usize) -> [f64; MAX_DRAFTS] {
-        let (chances, mut path) = (self.chances(), 1.0);
+        Self::prefixes(self.chances(), most)
+    }
+
+    /// The current draft has a score of its own. For the next window the score only
+    /// hints at local predictability, so give it equal weight with past acceptance at
+    /// the same depth. Never train the acceptance history on predictions.
+    pub(super) fn estimate(&self, confidence: &[f32], most: usize) -> (Chances, [f64; MAX_DRAFTS]) {
+        let mut current = self.chances();
+        let mut next = current;
+        for (i, &p) in confidence.iter().enumerate() {
+            if p > 0.0 && p <= 1.0 {
+                current[i] = p;
+                next[i] = (next[i] + p) * 0.5;
+            }
+        }
+        (current, Self::prefixes(next, most))
+    }
+
+    fn prefixes(chances: Chances, most: usize) -> [f64; MAX_DRAFTS] {
+        let mut path = 1.0;
         std::array::from_fn(|j| {
             path = if j < most { path * chances[j] as f64 } else { 0.0 };
             path

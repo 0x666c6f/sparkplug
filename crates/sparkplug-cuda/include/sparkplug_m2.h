@@ -163,6 +163,10 @@ enum { SPK_M2_SCREEN_ROWS = 4,            /* activation rows of a call of one en
  *   ctl          optional; gets NUMERIC_FAULT on a non-finite exact logit or a row with no
  *                candidate (every approximate logit NaN), whose argmax_out is SPK_NO_DRAFT.
  *                cand_count[] is the trunk's and is not written.
+ *   draft_index  0 for ordinary outputs. For 1..7, argmax_out points to window_ids[draft_index]
+ *                in the first SpkStepCtl, one row per entry and argmax_stride = sizeof(SpkStepCtl).
+ *                With SPK_CTL_IN_DRAFT_CONFIDENCE the block also receives the top probability
+ *                over the exact candidates, or zero on an empty or non-finite row.
  *   logits, min_rank are ignored.
  *
  * It never sets SCREEN_OVERFLOW: a draft the screen misses costs an accepted token, never a wrong

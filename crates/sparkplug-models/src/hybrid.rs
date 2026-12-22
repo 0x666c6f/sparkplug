@@ -1578,7 +1578,7 @@ impl BoundHybrid {
     fn mtp_head(&self, m: &MtpW, one: Pass, j: u8, sink: &mut dyn Backend) -> Result<(), ArchError> {
         let (b, c) = (&self.bufs, &self.control);
         self.norm(sink, one.rows(), self.mtp_rows(one, 2), m.out_norm, b.xa)?;
-        // No control block: what the drafter computes is never a fault of the step, and a draft
+        // No fault reporting via ctl: what the drafter computes is never a fault of the step, and a draft
         // that is not a number's argmax is just a draft that verification rejects.
         let mut a = SpkHeadArgs {
             head: m.draft_head,
@@ -1599,6 +1599,7 @@ impl BoundHybrid {
             (a.ops, a.reserved, a.logits) = (SPK_HEAD_SCREEN | SPK_HEAD_RESCORE | SPK_HEAD_ARGMAX, SPK_M2_HEAD_DRAFT, 0);
             (a.q2_codes, a.q2_params, a.approx, a.cand_ids, a.cand_logits) = (codes, params, b.mtp_approx, b.mtp_cand_ids, b.mtp_cand_logits);
             (a.margin, a.cap) = (s.margin, s.cap);
+            a.draft_index = 1 + u32::from(j);
         }
         sink.launch(&KernelCall::HeadScreen(&a))?;
         Ok(())

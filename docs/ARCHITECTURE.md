@@ -548,7 +548,7 @@ typedef struct SpkStepCtl {                 /* 512 bytes */
   uint32_t stop_ids[16];        /* 112 */
   uint64_t context_len;         /* 176  positions with committed KV rows */
   uint32_t ring_base;           /* 184  ring entry holding the committed GDP state */
-  uint32_t flags_in;            /* 188  bit 0 HEAD_AUDIT */
+  uint32_t flags_in;            /* 188  bit 0 HEAD_AUDIT, bit 1 DRAFT_CONFIDENCE */
   uint32_t slot_id;             /* 192  slot this control block drives */
   uint32_t batch_index;         /* 196  its index in the batch view (0 at B = 1) */
   const struct SpkBatchView* batch; /* 200  NULL on the B = 1 fast path */
@@ -564,7 +564,8 @@ typedef struct SpkStepCtl {                 /* 512 bytes */
   uint32_t cand_count[8];       /* 344 */
   uint32_t active_routes;       /* 376  routes kept by the trunk's routers this step */
   uint32_t prev_ring_base;      /* 380 */
-  uint8_t  pad1[128];           /* 384 */
+  uint8_t  pad1[100];           /* 384 */
+  float    draft_confidence[7]; /* 484  L1 top probability for window_ids[1..7], zero if absent */
 } SpkStepCtl;
 
 typedef struct SpkSlotView {                /* one per slot, rewritten by the host when the slot's request changes */
@@ -1031,6 +1032,17 @@ Drafts go straight into `window_ids`; `next_drafts` is unused. A step that wants
 a request that speculates runs 5a without attention, so that the MTP block's KV rows cover the whole
 context (`Drafter::Track`). The launch list, and what in it is an assumption about the baseline, is in
 [M2_CPU_NOTES.md](M2_CPU_NOTES.md) §2.2 and §4.
+
+With `--k-policy auto` and no request-level K, the screened draft head also writes
+`draft_confidence[j]` for `window_ids[1 + j]`. For exact candidate logits `z`, the winning
+probability is `1 / sum(exp(z - max(z)))`. This estimates confidence within the screened set
+and can overstate acceptance when the screen misses a competitor. K14 clears all seven scores
+at verification. An empty or non-finite row leaves zero, the same as an unscreened draft.
+
+The planner multiplies the conditional scores along a prefix to price its verification rows.
+For the cost of making drafts for the following window, it averages each score with the historical
+acceptance at that depth before multiplying. Missing scores use historical acceptance alone.
+Fixed K and requests that name K ignore scores. Only actual token matches update acceptance.
 
 The drafter follows the baseline `[STUDY §3.1; WT:…/nvidia/mtp.py:195-224, 315-361]`: input
 `eagle_linear(concat(norm_e(embedding), norm_h(trunk hidden)))`; one block (`input_layernorm` → sparse

@@ -876,6 +876,7 @@ pub(crate) fn commit_path(ctl: &mut SpkStepCtl, sampled: &[TokenId], ring_entrie
     ctl.position += n_emit as u64;
     ctl.ring_base = (ctl.ring_base + 1 + commit as u32) % ring_entries.max(1);
     ctl.window_ids[0] = sampled[commit];
+    ctl.draft_confidence.fill(0.0);
 }
 
 /// The in-graph sampler (K14): greedy, and temperature ≤ 1 sampling with `min_p ≥ 0.005`.
@@ -1097,11 +1098,12 @@ mod tests {
 
     #[test]
     fn verify_commit_at_k0_emits_one_token_and_advances() {
-        let mut ctl = SpkStepCtl { position: 10, context_len: 10, ring_base: 3, ..Default::default() };
+        let mut ctl = SpkStepCtl { position: 10, context_len: 10, ring_base: 3, draft_confidence: [0.8; 7], ..Default::default() };
         verify_commit(&mut ctl, &[77], 4);
         assert_eq!((ctl.n_emit, ctl.n_acc, ctl.emit_ids[0]), (1, 0, 77));
         assert_eq!((ctl.position, ctl.context_len, ctl.ring_base, ctl.prev_ring_base), (11, 11, 0, 3));
         assert_eq!(ctl.window_ids[0], 77);
+        assert_eq!(ctl.draft_confidence, [0.0; 7]);
     }
 
     #[test]

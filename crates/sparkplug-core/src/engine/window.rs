@@ -138,21 +138,29 @@ impl Drafting {
     ///
     /// To be called once for every step.
     pub fn look(&mut self, most_left: u32, room: bool, first: bool) -> (Windows, [f64; MAX_DRAFTS]) {
-        self.gather(most_left, room, first);
+        self.look_with_confidence(most_left, room, first, None)
+    }
+
+    /// Only automatic K uses the screened head's scores. Ignore any tail left by a deeper window.
+    pub(super) fn look_with_confidence(&mut self, most_left: u32, room: bool, first: bool, confidence: Option<&Chances>) -> (Windows, [f64; MAX_DRAFTS]) {
         // A step emits one token more than the drafts it keeps, and so does the step before it.
-        (self.windows, self.mtp_right.right(within(self.mtp_k, most_left, 2, room)))
+        let most = within(self.mtp_k, most_left, 2, room);
+        let scores = confidence.map_or(&[][..], |p| &p[..self.left]);
+        let (current, next) = self.mtp_right.estimate(scores, most);
+        self.gather(most_left, room, first, current);
+        (self.windows, next)
     }
 
     /// Behind a step whose program made no MTP drafts, once its tokens are observed: what the next window can hold
     /// without any, and how likely they would be right. `most_left` and `room` are as in [`look`](Self::look),
     /// for the next step.
     pub fn behind(&mut self, most_left: u32, room: bool) -> (Windows, [f64; MAX_DRAFTS]) {
-        self.gather(most_left, room, false);
+        self.gather(most_left, room, false, self.mtp_right.chances());
         (self.windows, self.mtp_right.right(within(self.mtp_k, most_left, 1, room)))
     }
 
     /// The chains there are for the next window, and the best windows out of them.
-    fn gather(&mut self, most_left: u32, room: bool, first: bool) {
+    fn gather(&mut self, most_left: u32, room: bool, first: bool, chances: Chances) {
         let at_hand = self.left.min(within(self.mtp_k, most_left, 1, room));
         let most = if first { 0 } else { within(self.host_k, most_left, 1, room) };
         let forced = self.forced_right.chances();
@@ -161,7 +169,7 @@ impl Drafting {
             None => self.ask(most, &forced),
         };
         self.proposed = Some(hosts);
-        let mut mtp = Chain { by: By::Mtp, drafts: self.mtp, chances: self.mtp_right.chances(), own: at_hand, forced: 0 };
+        let mut mtp = Chain { by: By::Mtp, drafts: self.mtp, chances, own: at_hand, forced: 0 };
         if let Some(c) = self.constraint.as_mut().filter(|_| most.max(at_hand) > 0) {
             mtp.follow(c.as_mut(), &forced, most.max(at_hand));
         }
@@ -421,6 +429,43 @@ mod tests {
         near(next[1], 0.71 * 0.56);
         d.observe(2, 1, false, &[5, 9]);
         assert_eq!(d.ran(), Ran { source: DraftSource::Mtp, ..Default::default() });
+    }
+
+    #[test]
+    fn confidence_prices_both_the_available_window_and_the_next_draft_passes() {
+        use crate::engine::batch::{plan_steps, StepClass, StepEntry};
+        use crate::engine::k::KRule;
+        use crate::ids::RequestId;
+
+        let plan = |scores: Chances| {
+            let mut d = Drafting::new(7, 0, None);
+            d.leave(&[9, 1, 2, 3, 4, 5, 6, 7], 7);
+            let (windows, next) = d.look_with_confidence(50, true, false, Some(&scores));
+            let class = StepClass { host: false, screened: true, speculates: true, room: true };
+            let slot = StepEntry { id: RequestId(1), windows, next, class, fixed: false, stepped: 0 };
+            let rule = KRule { full: 8, rows: 24, costs: Default::default(), programs: 0 };
+            let plans = plan_steps(&[slot], 1, &rule);
+            (plans[0].k, plans[0].drafter.drafts())
+        };
+        let usual = plan([0.0; 7]);
+        let high = plan([0.99; 7]);
+        let low = plan([0.01; 7]);
+        assert_eq!((low.0, high.0), (0, 7));
+        assert!(low.1 < usual.1 && usual.1 < high.1, "{low:?}, {usual:?}, {high:?}");
+        assert_eq!(plan([0.99, 0.01, 0.99, 0.99, 0.99, 0.99, 0.99]).0, 1);
+    }
+
+    #[test]
+    fn absent_invalid_and_out_of_window_scores_leave_acceptance_unchanged() {
+        let look = |scores| drafting((7, 0), None, None).look_with_confidence(50, true, false, Some(&scores));
+        let baseline = drafting((7, 0), None, None).look(50, true, false);
+        assert_eq!(look([0.0; 7]), baseline);
+        assert_eq!(look([f32::NAN, -0.5, 1.0, 1.0, 1.0, 1.0, 1.0]), baseline);
+        assert_eq!(look([1.1, f32::INFINITY, 0.0, 0.0, 0.0, 0.0, 0.0]), baseline);
+        let (windows, next) = look([0.0, 0.9, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(windows[1], baseline.0[1]);
+        near(windows[2].tokens, 1.71 + 0.71 * 0.9);
+        near(next[1], 0.71 * (0.56 + 0.9) * 0.5);
     }
 
     #[test]
