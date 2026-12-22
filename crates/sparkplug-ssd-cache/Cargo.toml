@@ -6,15 +6,21 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+# The command-line flags of ADR-008, for the CLI (`flags.rs`).
+flags = ["dep:clap"]
+
 [dependencies]
 sparkplug-core = { workspace = true }
 blake3 = { workspace = true, features = ["rayon"] }
+clap = { workspace = true, optional = true }
 crc32c = { workspace = true }
 libc = { workspace = true }
 rayon = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+clap = { workspace = true }
 sparkplug-format = { workspace = true }
 sparkplug-models = { workspace = true }
 tempfile = { workspace = true }

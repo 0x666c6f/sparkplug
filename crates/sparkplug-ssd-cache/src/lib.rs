@@ -3,6 +3,8 @@
 //! Prefix nodes — a KV strip per checkpoint-grid position, a GDP checkpoint at restore points — are
 //! appended to log segments and exist only once an fsync'd manifest transaction names them. Every
 //! byte read back is verified before it reaches a slot.
+#[cfg(any(feature = "flags", test))]
+pub mod flags;
 pub mod format;
 mod index;
 pub mod key;
