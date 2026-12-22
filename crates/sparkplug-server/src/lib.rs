@@ -6,6 +6,7 @@
 //! - [`prompt`]: the server's use of it — default reasoning effort, where the answer starts;
 //! - [`parser`]: the output parser over token ids (§6.5) — reasoning, content, tool calls;
 //! - [`stop`]: stop strings; [`chat`]: the non-streaming body and the SSE stream (§6.2, §6.3);
+//! - `tokenize`: `/tokenize` and `/detokenize`;
 //! - `outbox`, `conn`: a stream's way to its client, and the client's connection — how a client
 //!   that left or stopped reading is noticed;
 //! - [`errors`]: the error table (§6.9); [`metrics`]: `/metrics` (§6.8);
@@ -41,6 +42,7 @@ pub mod prompt;
 pub mod schema;
 pub mod stop;
 pub mod template;
+mod tokenize;
 
 pub use conn::configure_socket;
 pub use errors::ApiError;
@@ -317,6 +319,8 @@ pub fn router(state: AppState) -> Router {
         // A name can have slashes in it, which a client may send as they are.
         .route("/v1/models/{*id}", get(model))
         .route("/v1/chat/completions", post(chat::chat_completions))
+        .route("/tokenize", post(tokenize::tokenize))
+        .route("/detokenize", post(tokenize::detokenize))
         // Before the layer, so that this answer too is for those who have the key.
         .method_not_allowed_fallback(method_not_allowed)
         .layer(middleware::from_fn_with_state(state.clone(), authenticate));

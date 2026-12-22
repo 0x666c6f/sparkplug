@@ -87,6 +87,16 @@ pub fn control_token_name(t: &dyn Tokenizer, id: TokenId) -> Option<&'static str
     CONTROL_TOKENS.into_iter().chain(END_TOKENS).chain(Grammar::TOKENS).find(|name| t.special(name) == Some(id))
 }
 
+/// A token as a text to read: a control token by its name, any other token as what it stands for, with
+/// U+FFFD for bytes that are no character by themselves.
+pub fn token_text(t: &dyn Tokenizer, id: TokenId) -> String {
+    if t.is_special(id) {
+        control_token_name(t, id).map_or_else(|| format!("<special_{id}>"), str::to_owned)
+    } else {
+        String::from_utf8_lossy(&t.token_bytes(id)).into_owned()
+    }
+}
+
 /// Where the model's output begins: the state the output parser starts in (§6.5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Start {
@@ -194,13 +204,14 @@ impl Renderer {
         Ok(prompt)
     }
 
-    /// Tokenises a text that is no conversation (`prompt` of `/v1/completions`), behind the token that
-    /// every text of the model begins with, if there is one. It is held to the same limit.
-    pub fn text(&self, tokenizer: &dyn Tokenizer, text: &str, max_context: u32) -> Result<Vec<TokenId>, ApiError> {
-        let mut tokens: Vec<TokenId> = match &self.format {
-            Some(format) => format.grammar.bos().and_then(|name| tokenizer.special(name)).into_iter().collect(),
-            None => vec![tokenizer.special("<s>").unwrap_or(self.bos)],
+    /// Tokenises a text that is no conversation (`prompt` of `/v1/completions`), with `special` behind the
+    /// token that every text of the model begins with, if there is one. It is held to the same limit.
+    pub fn text(&self, tokenizer: &dyn Tokenizer, text: &str, special: bool, max_context: u32) -> Result<Vec<TokenId>, ApiError> {
+        let first = match &self.format {
+            Some(format) => format.grammar.bos().and_then(|name| tokenizer.special(name)),
+            None => Some(tokenizer.special("<s>").unwrap_or(self.bos)),
         };
+        let mut tokens: Vec<TokenId> = first.filter(|_| special).into_iter().collect();
         self.can_fit("prompt", tokenizer, max_context, |longest| tokens.len() + text.len().div_ceil(longest))?;
         tokenizer.encode(text, &mut tokens);
         check_length("prompt", &tokens, max_context)?;

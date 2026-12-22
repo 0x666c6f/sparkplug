@@ -26,7 +26,7 @@ use crate::json::Json;
 use crate::metrics::{Outcome, Rates};
 use crate::outbox::{outbox, Gone, Outbox};
 use crate::parser::{next_random, push_piece, random_alphanumeric, Flow, Markup, Piece, Reader};
-use crate::prompt::{control_token_name, Prompt, Start};
+use crate::prompt::{token_text, Prompt, Start};
 use crate::schema::ChatRequest;
 use crate::stop::StopMatcher;
 use crate::{AppState, ReasoningField, StreamGranularity};
@@ -279,14 +279,12 @@ impl Turn {
         Some(Json::object([("content", Json::Written(format!("[{entries}]")))]))
     }
 
-    /// `{"token", "logprob", "bytes"}` of a token: a regular token is its bytes, a special token
-    /// its name.
+    /// `{"token", "logprob", "bytes"}` of a token. A special token has no bytes.
     fn token_json(&self, id: TokenId, logprob: f32) -> Json {
-        let (text, bytes) = if self.tok.is_special(id) {
-            (control_token_name(self.tok.as_ref(), id).map_or_else(|| format!("<special_{id}>"), str::to_owned), Json::Null)
-        } else {
-            let bytes = self.tok.token_bytes(id);
-            (String::from_utf8_lossy(&bytes).into_owned(), Json::Array(bytes.iter().map(|&b| Json::from(b as u32)).collect()))
+        let text = token_text(self.tok.as_ref(), id);
+        let bytes = match self.tok.is_special(id) {
+            true => Json::Null,
+            false => Json::Array(self.tok.token_bytes(id).iter().map(|&b| Json::from(b as u32)).collect()),
         };
         // A token the sampler had ruled out has no finite log-probability; OpenAI reports -9999.0.
         let logprob = if logprob.is_finite() { logprob as f64 } else { -9999.0 };

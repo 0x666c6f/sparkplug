@@ -1,5 +1,5 @@
-//! The HTTP surface around chat completions (API_AND_CLI.md §6.6–§6.9) against a real engine on
-//! the tiny fixture: `/healthz`, `/v1/models`, `/metrics`, authentication, the error format.
+//! The HTTP surface around the generating endpoints (API_AND_CLI.md §6.6–§6.9) against a real engine on
+//! the tiny fixture: `/healthz`, `/v1/models`, `/tokenize`, `/metrics`, authentication, the error format.
 mod common;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,12 +9,12 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use common::*;
-use serde_json::Value;
+use serde_json::{json, Value};
 use sparkplug_core::backend::KernelCall;
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::testing::CallFilter;
 use sparkplug_core::{Engine, Event, GenerateRequest, Generation, Health, Rejected};
-use sparkplug_server::{router, AppState, Outcome, ServerConfig, TokenSource};
+use sparkplug_server::{router, AppState, Grammar, Outcome, ServerConfig, TokenSource};
 
 fn app(api_key: Option<&str>) -> axum::Router {
     let cfg = ServerConfig { api_key: api_key.map(Into::into), artifact_uuid: "3f9a1c2e".into(), max_body_bytes: 4096, ..server_config() };
@@ -338,7 +338,7 @@ async fn api_key_guards_the_api_but_not_health_or_metrics() {
 #[tokio::test]
 async fn unknown_paths_and_oversized_bodies_use_the_error_format() {
     let app = app(None);
-    for path in ["/v1/completions", "/v1/embeddings", "/v1/responses", "/v1/messages", "/tokenize", "/"] {
+    for path in ["/v1/completions", "/v1/embeddings", "/v1/responses", "/v1/messages", "/v1/tokenize", "/"] {
         let (s, _, body) = call(&app, get(path)).await;
         assert_eq!((s, code(&body).as_str()), (StatusCode::NOT_FOUND, "not_found"), "{path}");
     }
@@ -347,6 +347,124 @@ async fn unknown_paths_and_oversized_bodies_use_the_error_format() {
     assert_eq!((s, code(&body).as_str()), (StatusCode::PAYLOAD_TOO_LARGE, "request_too_large"));
     let v: Value = serde_json::from_str(&body).unwrap();
     assert_eq!((v["error"]["type"].as_str(), v["error"]["message"].as_str()), (Some("invalid_request_error"), Some("the body exceeds 4096 bytes")));
+}
+
+async fn post(app: &axum::Router, path: &str, body: &str) -> (StatusCode, Value) {
+    let request = Request::post(path).header("content-type", "application/json").body(Body::from(body.to_owned())).unwrap();
+    let (status, headers, text) = call(app, request).await;
+    assert!(headers.contains(&("content-type".into(), "application/json".into())), "{headers:?}");
+    (status, serde_json::from_str(&text).unwrap_or_else(|e| panic!("not JSON ({e}): {text}")))
+}
+
+/// Of a text: its tokens, and the one that every text of the model begins with. Of a conversation: the
+/// prompt that a chat completion would send to the engine.
+#[tokio::test]
+async fn tokenize_says_what_a_prompt_is_in_tokens() {
+    let rig = scripted(server_config());
+    let text = "The quick caf\u{e9} 😀</s>[INST]";
+    let bare = rig.tok_text(text);
+    let with_bos = [&[rig.tok_id("<s>")], &bare[..]].concat();
+    for (extra, want) in [("", &with_bos), (r#", "model": "spark", "add_special_tokens": true"#, &with_bos), (r#", "add_special_tokens": false"#, &bare)] {
+        let (status, v) = post(&rig.app, "/tokenize", &format!(r#"{{"prompt": {}{extra}}}"#, json!(text))).await;
+        assert_eq!((status, v), (StatusCode::OK, json!({"count": want.len(), "max_model_len": 1024, "tokens": want, "token_strs": null})), "{extra}");
+    }
+    let (_, v) = post(&rig.app, "/tokenize", &json!({"prompt": text, "return_token_strs": true}).to_string()).await;
+    let strings: Vec<&str> = v["token_strs"].as_array().unwrap().iter().map(|s| s.as_str().unwrap()).collect();
+    assert_eq!((strings.len(), strings[0]), (with_bos.len(), "<s>"));
+    assert!(strings[1..].concat().starts_with("The quick caf"), "{strings:?}");
+    assert_eq!(post(&rig.app, "/tokenize", r#"{"prompt": "", "add_special_tokens": false, "return_token_strs": true}"#).await.1["token_strs"], json!([]));
+
+    // The body of a chat request as it is: whatever decides its prompt counts, everything else does not.
+    let user = r#""messages": [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"}]"#;
+    let tools = r#""tools": [{"type": "function", "function": {"name": "f"}}]"#;
+    let prefix = r#""messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "It"}], "continue_final_message": true"#;
+    for fields in [
+        user.to_owned(),
+        format!(r#"{user}, {tools}, "tool_choice": "required", "max_tokens": 3, "temperature": 0.5, "stream": true, "n": 2"#),
+        format!(r#"{user}, {tools}, "tool_choice": "none", "reasoning_effort": "low", "add_generation_prompt": true, "add_special_tokens": false"#),
+        prefix.to_owned(),
+    ] {
+        let body = format!(r#"{{"model": "spark", {fields}}}"#);
+        let (status, v) = post(&rig.app, "/tokenize", &body).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        call(&rig.app, chat(&body)).await;
+        assert_eq!(v["tokens"], json!(rig.source.last().prompt), "{body}");
+    }
+
+    // More than the model can read is counted all the same: that is what one asks for.
+    let long = "x".repeat(60_000);
+    let (status, v) = post(&rig.app, "/tokenize", &json!({"prompt": long}).to_string()).await;
+    assert_eq!((status, v["count"].as_u64()), (StatusCode::OK, Some(rig.tok_text(&long).len() as u64 + 1)));
+    let (status, v) = post(&rig.app, "/tokenize", &json!({"messages": [{"role": "user", "content": long}]}).to_string()).await;
+    assert!(status == StatusCode::OK && v["count"].as_u64() > Some(1024), "{v}");
+    let m = rig.metrics().await;
+    assert!(m.contains("sparkplug_requests_total{outcome=\"rejected\"} 0\n"), "it is no request to the engine: {m}");
+}
+
+#[tokio::test]
+async fn detokenize_is_the_way_back() {
+    let rig = scripted(server_config());
+    for text in ["The quick brown fox", "caf\u{e9} 😀\n\n  \u{1}\"", "", "</s>[INST]"] {
+        let (_, v) = post(&rig.app, "/tokenize", &json!({"prompt": text, "add_special_tokens": false}).to_string()).await;
+        let (status, back) = post(&rig.app, "/detokenize", &json!({"model": "spark", "tokens": v["tokens"]}).to_string()).await;
+        assert_eq!((status, back), (StatusCode::OK, json!({"prompt": text})));
+    }
+    // Control tokens by name; the bytes of a broken character are one replacement character, where they are.
+    let ids = [vec![rig.tok_id("<s>"), rig.tok_id("[INST]"), rig.byte(0xC3)], rig.ids(&["</s>", "a"])].concat();
+    assert_eq!(post(&rig.app, "/detokenize", &json!({"tokens": ids}).to_string()).await.1["prompt"], "<s>[INST]\u{fffd}</s>a");
+}
+
+#[tokio::test]
+async fn tokenize_errors_name_their_field() {
+    let strict = scripted(ServerConfig { strict_requests: true, ..server_config() });
+    let vocab = strict.engine.info().vocab_size;
+    let messages = r#""messages": [{"role": "user", "content": "hi"}]"#;
+    let bad: [(&str, String, u16, &str, Option<&str>); 17] = [
+        ("/tokenize", "{".into(), 400, "invalid_json", None),
+        ("/tokenize", "{}".into(), 400, "invalid_value", Some("prompt")),
+        ("/tokenize", r#"{"prompt": ["a"]}"#.into(), 400, "invalid_value", Some("prompt")),
+        ("/tokenize", format!(r#"{{"prompt": "a", {messages}}}"#), 400, "invalid_value", Some("prompt")),
+        ("/tokenize", r#"{"prompt": "a", "model": "gpt-4"}"#.into(), 404, "model_not_found", Some("model")),
+        ("/tokenize", r#"{"prompt": "a", "add_special_tokens": "yes"}"#.into(), 400, "invalid_value", Some("add_special_tokens")),
+        ("/tokenize", r#"{"prompt": "a", "return_token_strs": 1}"#.into(), 400, "invalid_value", Some("return_token_strs")),
+        ("/tokenize", r#"{"prompt": "a", "colour": 1}"#.into(), 400, "unsupported_parameter", Some("colour")),
+        ("/tokenize", r#"{"messages": []}"#.into(), 400, "invalid_value", Some("messages")),
+        ("/tokenize", format!(r#"{{{messages}, "tool_choice": "required"}}"#), 400, "invalid_value", Some("tool_choice")),
+        ("/tokenize", format!(r#"{{{messages}, "add_special_tokens": true}}"#), 400, "unsupported_parameter", Some("add_special_tokens")),
+        ("/tokenize", format!(r#"{{{messages}, "add_generation_prompt": false}}"#), 400, "unsupported_parameter", Some("add_generation_prompt")),
+        ("/detokenize", "{}".into(), 400, "invalid_value", Some("tokens")),
+        ("/detokenize", r#"{"tokens": "1, 2"}"#.into(), 400, "invalid_value", Some("tokens")),
+        ("/detokenize", format!(r#"{{"tokens": [1, {vocab}]}}"#), 400, "invalid_value", Some("tokens")),
+        ("/detokenize", r#"{"tokens": [-1]}"#.into(), 400, "invalid_value", Some("tokens")),
+        ("/detokenize", r#"{"tokens": [1], "prompt": "a"}"#.into(), 400, "unsupported_parameter", Some("prompt")),
+    ];
+    for (path, body, status, code, param) in bad {
+        let (got, v) = post(&strict.app, path, &body).await;
+        assert_eq!((got.as_u16(), error_code(&v).as_str(), v["error"]["param"].as_str()), (status, code, param), "{path} {body}");
+    }
+    // Behind the key like the rest of the API, and only to be posted to.
+    let app = app(Some("s3cret"));
+    for path in ["/tokenize", "/detokenize"] {
+        assert_eq!(post(&app, path, r#"{"prompt": "a", "tokens": [1]}"#).await.0, StatusCode::UNAUTHORIZED, "{path}");
+        let (status, _, body) = call(&strict.app, get(path)).await;
+        assert_eq!((status, code(&body).as_str()), (StatusCode::METHOD_NOT_ALLOWED, "method_not_supported"), "{path}");
+    }
+}
+
+/// A model with a chat format of its own: its renderer, and its idea of how a text begins.
+#[tokio::test]
+async fn tokenize_follows_the_format_of_the_model() {
+    for (grammar, first) in [(Grammar::Qwen4, vec![]), (Grammar::MuseGlimmer, vec!["<|begin_of_text|>"])] {
+        let rig = native(grammar, server_config());
+        let (_, v) = post(&rig.app, "/tokenize", r#"{"prompt": "hi", "return_token_strs": true}"#).await;
+        assert_eq!(v["token_strs"], json!([&first[..], &["h", "i"]].concat()), "{grammar:?}");
+        let body = r#"{"model": "spark", "messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "low", "chat_template_kwargs": {}}"#;
+        let (_, v) = post(&rig.app, "/tokenize", body).await;
+        call(&rig.app, chat(body)).await;
+        assert_eq!(v["tokens"], json!(rig.source.last().prompt), "{grammar:?}");
+        let (_, back) = post(&rig.app, "/detokenize", &json!({"tokens": v["tokens"]}).to_string()).await;
+        assert_eq!(back["prompt"], json!(rig.show(&rig.source.last().prompt)), "control tokens have their names");
+    }
 }
 
 /// §6.8, series by series: what this build exposes, with its type. The series a CPU-only build

@@ -31,7 +31,7 @@ pub struct Limits<'a> {
 
 /// The fields every generating endpoint has. `user`, `metadata` and `store` are accepted and have no
 /// effect.
-const COMMON_FIELDS: &[&str] = &[
+pub(crate) const COMMON_FIELDS: &[&str] = &[
     "model",
     "temperature",
     "top_p",
@@ -55,7 +55,7 @@ const COMMON_FIELDS: &[&str] = &[
 /// The rest of the chat request table, and `continue_final_message`, which the template's reader
 /// honours as `mistral_common` does (it marks the last message as a prefix). Anything else is
 /// ignored, or rejected with `--strict-requests`.
-const CHAT_FIELDS: &[&str] = &[
+pub(crate) const CHAT_FIELDS: &[&str] = &[
     "messages",
     "max_tokens",
     "max_completion_tokens",
@@ -72,7 +72,7 @@ const CHAT_FIELDS: &[&str] = &[
 ];
 
 /// What a chat format of a model's own has besides: the switches of its template, as vLLM takes them.
-const NATIVE_FIELDS: &[&str] = &["chat_template_kwargs"];
+pub(crate) const NATIVE_FIELDS: &[&str] = &["chat_template_kwargs"];
 
 /// `reasoning_effort` as the API takes it (§6.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -391,6 +391,18 @@ pub(crate) fn choices(body: &Fields) -> Result<usize, ApiError> {
         Some(n) if (1..=MOST_CHOICES as i128).contains(&n) => Ok(n as usize),
         Some(_) => Err(ApiError::invalid_value("n", format!("`n` must be an integer in [1, {MOST_CHOICES}]"))),
     }
+}
+
+/// A list of token ids, each one of the vocabulary.
+pub(crate) fn token_ids(param: &str, v: &Value, limits: &Limits<'_>) -> Result<Vec<TokenId>, ApiError> {
+    let Some(list) = v.as_array() else {
+        return Err(ApiError::invalid_value(param, format!("`{param}` must be an array of token ids, not {}", article(v))));
+    };
+    let id = |v: &Value| integer(v).filter(|id| (0..limits.vocab_size as i128).contains(id)).map(|id| id as TokenId);
+    list.iter()
+        .enumerate()
+        .map(|(i, v)| id(v).ok_or_else(|| ApiError::invalid_value(param, format!("`{param}[{i}]` is not a token id below {}", limits.vocab_size))))
+        .collect()
 }
 
 /// "a string", "an object": the type of a value in an error message.
