@@ -166,11 +166,10 @@ pub struct BatchConfig {
 
 impl BatchConfig {
     /// Uniform programs of up to 8 entries and 24 rows, what the device takes on main, with windows of
-    /// up to 8 rows, on the reference step model.
+    /// up to 8 rows, at what main has timed ([`BatchCosts::device`]).
     pub fn new(streams: usize) -> Self {
-        let costs = BatchCosts::of(&StepModel::REFERENCE, Head::Screen);
         let max_rows = BatchCosts::ROWS_PER_LAUNCH as usize;
-        BatchConfig { streams, packing: Packing::Uniform, max_entries: 8, max_rows, max_window_rows: WINDOW_ROWS, costs }
+        BatchConfig { streams, packing: Packing::Uniform, max_entries: 8, max_rows, max_window_rows: WINDOW_ROWS, costs: BatchCosts::device() }
     }
 
     /// The most entries of a program whose windows hold `k` drafts each.
@@ -898,12 +897,16 @@ mod tests {
         assert_eq!(depths(1, 1, Packing::Uniform), (vec![7], vec![8]));
         assert_eq!(depths(3, 3, Packing::Uniform), (vec![7; 3], vec![24]));
         assert_eq!(depths(8, 8, Packing::Uniform), (vec![2; 8], vec![24]));
-        // Beside seven that do not, its depth costs eight rows a draft: only as much as they use too.
-        assert_eq!(depths(8, 1, Packing::Uniform), (vec![2; 8], vec![24]));
-        // Where a row is its stream's alone it has them all, and second MTP drafts of the others fill
-        // what is left of the program.
-        let (ragged, rows) = depths(8, 1, Packing::Ragged);
-        assert!(ragged[0] == 7 && ragged[1..].iter().all(|k| (1..=2).contains(k)) && rows == [24], "{ragged:?}");
+        // Beside seven that do not, its depth costs eight rows a draft: no more than pay for them too.
+        // Three that copy carry a second draft for all eight.
+        assert_eq!(depths(8, 1, Packing::Uniform), (vec![1; 8], vec![16]));
+        assert_eq!(depths(8, 3, Packing::Uniform), (vec![2; 8], vec![24]));
+        // Where a row is its stream's alone it has them all.
+        assert_eq!(depths(8, 1, Packing::Ragged), (vec![7, 1, 1, 1, 1, 1, 1, 1], vec![22]));
+        // Streams that draft with the MTP drafter alone: a second draft for up to four of them, and one
+        // from five on.
+        let alone = |streams| depths(streams, 0, Packing::Uniform).0;
+        assert_eq!([1, 3, 4, 5, 8].map(|n| alone(n)[0]), [2, 2, 2, 1, 1]);
     }
 
     #[test]
@@ -920,7 +923,7 @@ mod tests {
             c.plan(&asks, &mut plan).unwrap();
             plan.programs()[0].mtp.unwrap()
         };
-        assert_eq!((made(false, 0.62, 2, 8), made(false, 0.2, 2, 8)), (2, 1), "a second one only where it holds");
+        assert_eq!((made(false, 0.9, 2, 8), made(false, 0.62, 2, 8)), (2, 1), "eight streams take a second one only where it holds");
         assert_eq!(made(true, 0.62, 2, 8), 1, "copies that go on have no use for it, and one is made to stay in touch");
         assert_eq!((made(false, 0.62, 0, 8), made(false, 0.62, 1, 8)), (0, 1));
         assert_eq!((made(false, 0.62, 2, 1), made(false, 0.62, 2, 2)), (0, 1), "no more than a window holds");
