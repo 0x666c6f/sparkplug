@@ -1,0 +1,1005 @@
+"""What the sparkplug-eval tools share: the HTTP client, the stream reader, the statistics, the reports.
+
+Only the standard library is used, so the harness runs wherever Python 3.10 or later does. The
+definitions are those of ``tools/prod_bench``: when a request's clock starts, which chunks carry
+text, how a percentile is interpolated, what an exit code means. A number from one tool can
+therefore stand next to a number from the other.
+"""
+
+from __future__ import annotations
+
+import argparse
+import functools
+import json
+import math
+import os
+import re
+import socket
+import statistics
+import subprocess
+import sys
+import time
+from dataclasses import asdict, dataclass, field
+from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnection, IncompleteRead
+from pathlib import Path
+from typing import NamedTuple
+from urllib.parse import urlsplit
+
+TOOL = "sparkplug-eval"
+VERSION = "0.1.0"
+
+# Exit codes, as prod-bench's.
+OK, RUN_FAILED, USAGE, NOT_JUDGED, GATE_FAILED = 0, 1, 2, 4, 8
+
+CHAT = "/v1/chat/completions"
+CONNECT_TIMEOUT = 30.0
+END_TIMEOUT = 10.0
+"""How long a stream may take to end once it has said [DONE]."""
+EARLY_LEAVE = 0.01
+"""When a client that leaves before the first token hangs up. Sooner, the server may not have read the request."""
+
+
+class RunFailed(Exception):
+    """The server could not be reached, or did not answer as an API server does. Exit code 1."""
+
+
+class UsageError(Exception):
+    """The run was asked for something it cannot do. Exit code 2."""
+
+
+def shorten(text, limit: int = 240) -> str:
+    """One line of at most ``limit`` characters, for messages."""
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", "replace")
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def explain(error: BaseException) -> str:
+    """A connection's exception in words."""
+    if isinstance(error, TimeoutError):
+        return "no answer within the timeout"
+    if isinstance(error, IncompleteRead):
+        return "the connection closed before the reply ended"
+    return shorten(str(error) or type(error).__name__)
+
+
+def log(message: str) -> None:
+    """Progress goes to stderr, so that stdout is the report and nothing else."""
+    print(message, file=sys.stderr, flush=True)
+
+
+# --- HTTP ---------------------------------------------------------------------------------------
+
+
+def encode(body) -> bytes | None:
+    """A request body as bytes: JSON, unless it is bytes already."""
+    if body is None or isinstance(body, bytes):
+        return body
+    return json.dumps(body, ensure_ascii=False, allow_nan=False).encode()
+
+
+@dataclass(frozen=True)
+class Reply:
+    """A whole reply. Header names are lower case."""
+
+    status: int
+    headers: dict[str, str]
+    body: bytes
+    seconds: float
+
+    def json(self):
+        try:
+            return json.loads(self.body)
+        except ValueError:
+            body = shorten(self.body) or "an empty body"
+            raise RunFailed(f"the reply (HTTP {self.status}) is not JSON: {body}") from None
+
+    def error(self) -> dict:
+        """The OpenAI error object, or an empty dict if the reply does not carry one."""
+        try:
+            found = json.loads(self.body)["error"]
+        except (ValueError, KeyError, TypeError):
+            return {}
+        return found if isinstance(found, dict) else {}
+
+    def describe(self) -> str:
+        error = self.error()
+        detail = f"{error.get('code') or error.get('type')}: {error.get('message')}" if error else self.body
+        return f"HTTP {self.status} {shorten(detail)}".rstrip()
+
+
+class TidyResponse(HTTPResponse):
+    """Closes its half of the socket when the status line never comes. The standard one leaves that to chance."""
+
+    def begin(self) -> None:
+        try:
+            super().begin()
+        except BaseException:
+            self.close()
+            raise
+
+
+class Client:
+    """One OpenAI-compatible server. Every request has its own connection, as separate users would."""
+
+    def __init__(self, url: str, api_key: str | None = None, timeout: float = 900.0):
+        parts = urlsplit(url if "://" in url else f"http://{url}")
+        try:
+            port = parts.port
+        except ValueError:
+            raise UsageError("--url has a port that is not a number") from None
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise UsageError("--url must be an http:// or https:// address")
+        if parts.username or parts.password:
+            raise UsageError("--url carries credentials; give the key with --api-key")
+        self.tls = parts.scheme == "https"
+        self.host = parts.hostname
+        self.port = port or (443 if self.tls else 80)
+        self.prefix = parts.path.rstrip("/").removesuffix("/v1")
+        self.api_key = api_key or None
+        self.timeout = timeout
+        host = f"[{self.host}]" if ":" in self.host else self.host
+        self.url = f"{parts.scheme}://{host}:{self.port}{self.prefix}"
+
+    def connect(self, timeout: float | None = None) -> HTTPConnection:
+        """An open connection on which a read may stay silent for ``timeout`` seconds."""
+        timeout = timeout or self.timeout
+        kind = HTTPSConnection if self.tls else HTTPConnection
+        conn = kind(self.host, self.port, timeout=min(CONNECT_TIMEOUT, timeout))
+        conn.response_class = TidyResponse
+        conn.connect()
+        conn.sock.settimeout(timeout)
+        return conn
+
+    def headers(self, accept: str = "application/json") -> dict[str, str]:
+        headers = {"Accept": accept, "Content-Type": "application/json", "Connection": "close"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        return headers
+
+    def request(self, method: str, path: str, body=None, timeout: float | None = None) -> Reply:
+        """Sends a request and reads the whole reply, whatever its status."""
+        data = encode(body)
+        started = time.perf_counter()
+        conn = resp = None
+        try:
+            conn = self.connect(timeout)
+            conn.request(method, self.prefix + path, body=data, headers=self.headers())
+            resp = conn.getresponse()
+            payload = resp.read()
+        except (OSError, HTTPException) as e:
+            raise RunFailed(f"{method} {self.url}{path}: {explain(e)}") from e
+        finally:
+            for opened in (resp, conn):
+                if opened is not None:
+                    opened.close()
+        return Reply(resp.status, header_dict(resp), payload, time.perf_counter() - started)
+
+    def get(self, path: str, timeout: float = 30.0) -> Reply:
+        return self.request("GET", path, timeout=timeout)
+
+    def post(self, path: str, body) -> Reply:
+        return self.request("POST", path, body)
+
+    def stream(self, path: str, body) -> "SseStream":
+        return SseStream(self, path, body)
+
+
+def header_dict(resp) -> dict[str, str]:
+    return {name.lower(): value for name, value in resp.getheaders()}
+
+
+# --- Server-sent events -------------------------------------------------------------------------
+
+
+class SseEvent(NamedTuple):
+    name: str
+    data: str
+
+
+class SseParser:
+    """Cuts a byte stream into server-sent events, however the bytes were split on the way.
+
+    Lines end in LF, CRLF or CR, several ``data:`` lines join with a line feed, and a line that starts
+    with a colon is a comment (servers send those to keep a connection open).
+    """
+
+    def __init__(self):
+        self._tail = b""
+        self._after_cr = False
+        self._name = ""
+        self._data: list[bytes] = []
+
+    def feed(self, chunk: bytes) -> list[SseEvent]:
+        """The events that ``chunk`` completes."""
+        if self._after_cr and chunk[:1] == b"\n":
+            chunk = chunk[1:]
+            self._after_cr = False
+        if not chunk:
+            return []
+        self._after_cr = chunk.endswith(b"\r")
+        *lines, self._tail = re.split(rb"\r\n|\r|\n", self._tail + chunk)
+        return [event for event in map(self._line, lines) if event]
+
+    def _line(self, line: bytes) -> SseEvent | None:
+        if not line:
+            event = SseEvent(self._name or "message", b"\n".join(self._data).decode()) if self._data else None
+            self._name, self._data = "", []
+            return event
+        # A comment has an empty name, so it is passed over like any field that is not ours.
+        name, _, value = line.partition(b":")
+        value = value.removeprefix(b" ")
+        if name == b"data":
+            self._data.append(value)
+        elif name == b"event":
+            self._name = value.decode()
+        return None
+
+
+class SseStream:
+    """A streamed POST. The connection opens at once, so that a barrier can release many requests together.
+
+    Iterating yields ``(event, at)``, where ``at`` is the ``time.perf_counter()`` reading taken as soon
+    as the bytes that completed the event were read. A reply that is not an event stream yields nothing
+    and is in ``reply``.
+    """
+
+    def __init__(self, client: Client, path: str, body):
+        self.where = f"POST {client.url}{path}"
+        self.sent: float | None = None
+        self.status: int | None = None
+        self.headers: dict[str, str] = {}
+        self.reply: Reply | None = None
+        self.parser = SseParser()
+        self._request = (client.prefix + path, encode(body), client.headers("text/event-stream"))
+        self._resp = None
+        try:
+            self._conn = client.connect()
+        except OSError as e:
+            raise RunFailed(f"{self.where}: {explain(e)}") from e
+        # getresponse() drops the connection's own reference to its socket.
+        self._sock = self._conn.sock
+
+    def __enter__(self) -> "SseStream":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+    def send(self) -> None:
+        path, data, headers = self._request
+        try:
+            self._conn.request("POST", path, body=data, headers=headers)
+        except (OSError, HTTPException) as e:
+            raise RunFailed(f"{self.where}: {explain(e)}") from e
+        self.sent = time.perf_counter()
+
+    def __iter__(self):
+        if self.sent is None:
+            self.send()
+        try:
+            self._resp = resp = self._conn.getresponse()
+            self.status, self.headers = resp.status, header_dict(resp)
+            if resp.status != 200 or not self.headers.get("content-type", "").startswith("text/event-stream"):
+                self.reply = Reply(resp.status, self.headers, resp.read(), time.perf_counter() - self.sent)
+                return
+            while data := resp.read1(65536):
+                at = time.perf_counter()
+                for event in self.parser.feed(data):
+                    yield event, at
+        except (OSError, HTTPException) as e:
+            raise RunFailed(f"{self.where}: {explain(e)}") from e
+        except UnicodeDecodeError:
+            raise RunFailed(f"{self.where}: an event is not UTF-8") from None
+
+    def expect_end(self) -> None:
+        """Nothing more is due: a server that leaves the reply open is not waited for as long as a slow one."""
+        self._sock.settimeout(END_TIMEOUT)
+
+    def close(self) -> None:
+        """Hangs up, whether or not the reply was read to its end."""
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass  # The server hung up first.
+        if self._resp is not None:
+            self._resp.close()
+        self._conn.close()
+
+
+# --- Chat streams -------------------------------------------------------------------------------
+
+
+def carries_text(delta) -> bool:
+    """Whether a delta holds something generated. The role chunk does not: servers send it before the first token."""
+    if not isinstance(delta, dict):
+        return False
+    return any(delta.get(key) for key in ("content", "reasoning", "reasoning_content", "refusal", "tool_calls"))
+
+
+def reasoning_of(message: dict) -> str:
+    """The reasoning of a message or a delta. Servers name the field differently, and some send it under both names."""
+    return message.get("reasoning_content") or message.get("reasoning") or ""
+
+
+class ChunkAssembler:
+    """Puts a chat completion back together from its chunks, as OpenAI's SDKs do.
+
+    ``problems`` collects where the chunks break the streaming protocol. A client that concatenates
+    deltas blindly, as the SDKs do, would misread such a stream.
+    """
+
+    def __init__(self):
+        self.usage: dict | None = None
+        self.has_usage_chunk = False
+        """Whether the usage came as it should, in a chunk without choices."""
+        self.problems: list[str] = []
+        self._head: dict = {}
+        self._choices: dict[int, dict] = {}
+
+    def problem(self, text: str) -> None:
+        if text not in self.problems:
+            self.problems.append(text)
+
+    def add(self, chunk) -> bool:
+        """Merges one chunk; true if it carried text."""
+        if not isinstance(chunk, dict) or not isinstance(chunk.get("choices"), list):
+            self.problem(f"a chunk without `choices`: {shorten(json.dumps(chunk), 120)}")
+            return False
+        if self.has_usage_chunk:
+            self.problem("a chunk came after the usage chunk")
+        if chunk.get("object") != "chat.completion.chunk":
+            self.problem(f"a chunk's `object` is {chunk.get('object')!r}, not \"chat.completion.chunk\"")
+        for key in ("id", "created", "model"):
+            if self._head.setdefault(key, chunk.get(key)) != chunk.get(key):
+                self.problem(f"`{key}` changes from chunk to chunk")
+        if isinstance(chunk.get("usage"), dict):
+            self.usage = chunk["usage"]
+            if not chunk["choices"]:
+                self.has_usage_chunk = True
+        # Every choice is merged, so this is a list and not a generator that any() would leave early.
+        return any([self._add_choice(choice) for choice in chunk["choices"]])
+
+    def _add_choice(self, choice) -> bool:
+        index, delta = choice.get("index"), choice.get("delta")
+        if not isinstance(index, int) or not isinstance(delta, dict):
+            self.problem("a choice has no integer `index` or no `delta`")
+            return False
+        state = self._choices.get(index)
+        if state is None:
+            state = self._choices[index] = {
+                "role": None, "content": "", "reasoning": "", "calls": {}, "logprobs": [], "finish_reason": None,
+            }
+            if delta.get("role") != "assistant":
+                self.problem(f"choice {index} does not start with the role \"assistant\"")
+        if delta.get("role"):
+            state["role"] = delta["role"]
+        if state["finish_reason"] and (carries_text(delta) or choice.get("finish_reason")):
+            self.problem(f"choice {index} goes on after its finish_reason")
+        state["content"] += delta.get("content") or ""
+        state["reasoning"] += reasoning_of(delta)
+        for call in delta.get("tool_calls") or []:
+            self._add_call(index, state["calls"], call)
+        state["logprobs"] += (choice.get("logprobs") or {}).get("content") or []
+        state["finish_reason"] = state["finish_reason"] or choice.get("finish_reason")
+        return carries_text(delta)
+
+    def _add_call(self, choice: int, calls: dict[int, dict], delta: dict) -> None:
+        index, function = delta.get("index"), delta.get("function") or {}
+        if not isinstance(index, int):
+            self.problem(f"choice {choice}: a tool call delta has no `index`, which clients merge by")
+            index = max(calls, default=0) if not delta.get("id") else len(calls)
+        call = calls.get(index)
+        if call is None:
+            if index != len(calls):
+                self.problem(f"choice {choice}: tool call {index} starts before tool call {len(calls)}")
+            head = {"id": delta.get("id"), "type": delta.get("type"), "name": function.get("name")}
+            for name in (name for name, value in head.items() if not value):
+                self.problem(f"choice {choice}: the first delta of tool call {index} has no `{name}`")
+            call = calls[index] = {
+                "id": head["id"],
+                "type": head["type"],
+                "function": {"name": head["name"], "arguments": ""},
+            }
+        elif delta.get("id") or function.get("name"):
+            self.problem(f"choice {choice}: tool call {index} repeats its id or name, which the SDKs concatenate")
+        arguments = function.get("arguments")
+        if arguments is not None and not isinstance(arguments, str):
+            self.problem(f"choice {choice}: tool call {index} streams its `arguments` as something else than text")
+            arguments = json.dumps(arguments)
+        call["function"]["arguments"] += arguments or ""
+
+    def completion(self) -> dict:
+        """The completion in the shape a non-streaming reply has."""
+        choices = []
+        for index in sorted(self._choices):
+            state = self._choices[index]
+            message = {"role": state["role"], "content": state["content"]}
+            if state["reasoning"]:
+                message["reasoning"] = state["reasoning"]
+            if state["calls"]:
+                message["tool_calls"] = [state["calls"][i] for i in sorted(state["calls"])]
+                message["content"] = message["content"] or None
+            choices.append({
+                "index": index,
+                "message": message,
+                "logprobs": {"content": state["logprobs"]} if state["logprobs"] else None,
+                "finish_reason": state["finish_reason"],
+            })
+        return {**self._head, "object": "chat.completion", "choices": choices, "usage": self.usage}
+
+
+@dataclass
+class ChatStream:
+    """One streamed chat completion as the client saw it. Times are ``time.perf_counter()`` readings."""
+
+    sent: float | None = None
+    end: float | None = None
+    text_at: list[float] = field(default_factory=list)
+    """When each chunk that carried text arrived."""
+    status: int | None = None
+    headers: dict[str, str] = field(default_factory=dict)
+    reply: Reply | None = None
+    """The whole reply, if it was not an event stream."""
+    error: str | None = None
+    left: bool = False
+    """The client hung up on purpose."""
+    chunks: ChunkAssembler = field(default_factory=ChunkAssembler)
+
+    @property
+    def completion(self) -> dict:
+        return self.chunks.completion()
+
+    @property
+    def message(self) -> dict:
+        """The first choice's message, empty if the stream had none."""
+        choices = self.completion["choices"]
+        return choices[0]["message"] if choices else {}
+
+    @property
+    def finish_reason(self) -> str | None:
+        choices = self.completion["choices"]
+        return choices[0]["finish_reason"] if choices else None
+
+    @property
+    def text(self) -> str:
+        """Everything the first choice generated, to compare two streams by."""
+        message = self.message
+        calls = [call["function"] for call in message.get("tool_calls", [])]
+        return "\n".join([message.get("reasoning", ""), message.get("content") or "", json.dumps(calls)])
+
+    def usage(self, key: str) -> int | None:
+        value = (self.chunks.usage or {}).get(key)
+        return value if isinstance(value, int) else None
+
+    @property
+    def cached_tokens(self) -> int | None:
+        return ((self.chunks.usage or {}).get("prompt_tokens_details") or {}).get("cached_tokens")
+
+    @property
+    def tokens(self) -> int:
+        """Completion tokens by the server's count, else the text chunks, which are a lower bound."""
+        counted = self.usage("completion_tokens")
+        return len(self.text_at) if counted is None else counted
+
+    @property
+    def ttft_ms(self) -> float | None:
+        """From the request being written to the first chunk with text."""
+        return (self.text_at[0] - self.sent) * 1000 if self.text_at else None
+
+    @property
+    def gaps_ms(self) -> list[float]:
+        """Between consecutive text chunks. One chunk can hold several tokens."""
+        return [(b - a) * 1000 for a, b in zip(self.text_at, self.text_at[1:])]
+
+    @property
+    def tpot_ms(self) -> float | None:
+        """Time per output token after the first."""
+        if len(self.text_at) < 2 or self.tokens < 2:
+            return None
+        return (self.text_at[-1] - self.text_at[0]) * 1000 / (self.tokens - 1)
+
+    @property
+    def decode_tok_s(self) -> float | None:
+        return 1000 / self.tpot_ms if self.tpot_ms else None
+
+
+def stream_chat(client: Client, body: dict, ready=None, leave_after: int | None = None) -> ChatStream:
+    """Runs one streamed chat completion. What goes wrong is in the result's ``error``; nothing is raised.
+
+    ``ready`` is called once the connection is open, or has failed to open: a barrier there releases
+    many streams together and never waits for one that could not connect. With ``leave_after`` the
+    client hangs up after that many text chunks; 0 means shortly after asking, without reading a thing.
+    """
+    out = ChatStream()
+    stream = None
+    done = False
+    try:
+        try:
+            stream = client.stream(CHAT, body)
+        finally:
+            if ready is not None:
+                ready()
+        stream.send()
+        out.sent = stream.sent
+        if leave_after == 0:
+            time.sleep(EARLY_LEAVE)
+            out.left = True
+            return out
+        for event, at in stream:
+            if done:
+                out.chunks.problem("an event came after [DONE]")
+            elif event.data == "[DONE]":
+                done, out.end = True, at
+                stream.expect_end()
+            elif _add_event(out, event.data):
+                out.text_at.append(at)
+                if len(out.text_at) == leave_after:
+                    out.left = True
+                    return out
+            if out.error:
+                return out
+        out.reply = stream.reply
+        if out.reply is not None:
+            out.error = out.reply.describe()
+        elif not done:
+            out.error = "the stream ended without [DONE]"
+    except RunFailed as e:
+        if done:
+            out.chunks.problem(f"the reply did not end properly after [DONE]: {e}")
+        else:
+            out.error = str(e)
+    finally:
+        if stream is not None:
+            out.status, out.headers = stream.status, stream.headers
+            stream.close()
+        out.end = out.end or time.perf_counter()
+    return out
+
+
+def _add_event(out: ChatStream, data: str) -> bool:
+    """Merges one event into ``out``; true if it carried text."""
+    try:
+        chunk = json.loads(data)
+        if isinstance(chunk, dict) and chunk.get("error"):
+            out.error = f"the stream carried an error: {shorten(json.dumps(chunk['error'], ensure_ascii=False))}"
+            return False
+        return out.chunks.add(chunk)
+    except ValueError:
+        out.error = f"an event is not JSON: {shorten(data)}"
+    except (AttributeError, KeyError, TypeError):
+        out.error = f"a chunk is not shaped as one: {shorten(data)}"
+    return False
+
+
+# --- Statistics ---------------------------------------------------------------------------------
+
+
+def percentile(values, p: float) -> float:
+    """The ``p``-th percentile, interpolated linearly between the closest ranks as numpy does by default."""
+    ordered = sorted(values)
+    rank = p / 100 * (len(ordered) - 1)
+    low, high = math.floor(rank), math.ceil(rank)
+    return ordered[low] + (ordered[high] - ordered[low]) * (rank - low)
+
+
+def dist(values) -> dict | None:
+    """A distribution as the reports show it; ``sd`` is the sample standard deviation."""
+    values = [v for v in values if v is not None]
+    if not values:
+        return None
+    return {
+        "n": len(values),
+        "mean": statistics.fmean(values),
+        "sd": statistics.stdev(values) if len(values) > 1 else None,
+        "min": min(values),
+        "max": max(values),
+        "p50": percentile(values, 50),
+        "p95": percentile(values, 95),
+        "p99": percentile(values, 99),
+    }
+
+
+def mcnemar_exact(b: int, c: int) -> float:
+    """The exact two-sided McNemar test on ``b`` and ``c`` discordant pairs.
+
+    ``min(1, 2 · Σ_{k ≤ min(b, c)} C(b + c, k) / 2^(b + c))``, summed in integers.
+    """
+    n = b + c
+    return min(1.0, 2 * sum(math.comb(n, k) for k in range(min(b, c) + 1)) / 2**n)
+
+
+# --- Prometheus ---------------------------------------------------------------------------------
+
+SAMPLE = re.compile(r"([A-Za-z_:][\w:]*)(?:\{((?:[^\"}]|\"(?:[^\"\\]|\\.)*\")*)\})?[ \t]+(\S+)")
+LABEL = re.compile(r"(\w+)=\"((?:[^\"\\]|\\.)*)\"")
+
+
+class Metrics:
+    """The samples of a Prometheus exposition."""
+
+    def __init__(self, text: str):
+        self.samples: list[tuple[str, dict[str, str], float]] = []
+        for line in text.splitlines():
+            match = SAMPLE.match(line)
+            if match:
+                try:
+                    value = float(match[3])
+                except ValueError:
+                    continue
+                self.samples.append((match[1], dict(LABEL.findall(match[2] or "")), value))
+
+    def total(self, name: str, **labels: str) -> float | None:
+        """The sum of a family's samples that have ``labels``; ``None`` if there are none."""
+        found = [v for n, have, v in self.samples if n == name and labels.items() <= have.items()]
+        return sum(found) if found else None
+
+    def labels(self, name: str) -> list[dict[str, str]]:
+        return [have for n, have, _ in self.samples if n == name]
+
+
+def counted(before: Metrics | None, after: Metrics | None) -> dict:
+    """What the server's own counters say happened between two scrapes. Absent counters are left out."""
+    if before is None or after is None:
+        return {}
+
+    def delta(name: str, **labels: str) -> float | None:
+        new = after.total(name, **labels)
+        return None if new is None else new - (before.total(name, **labels) or 0.0)
+
+    out = {}
+    steps = delta("sparkplug_batch_size_count")
+    if steps:
+        out["mean_batch"] = delta("sparkplug_batch_size_sum") / steps
+    for accepted, drafted in (
+        ("vllm:spec_decode_num_accepted_tokens_total", "vllm:spec_decode_num_draft_tokens_total"),
+        ("sparkplug_mtp_accepted_total", "sparkplug_mtp_drafted_total"),
+    ):
+        if delta(drafted):
+            out["acceptance"] = (delta(accepted) or 0.0) / delta(drafted)
+    cancelled = delta("sparkplug_requests_total", outcome="cancelled")
+    if cancelled is not None:
+        out["cancelled"] = int(cancelled)
+    modes = {have.get("mode") for have in after.labels("sparkplug_requests_by_mode_total")}
+    ran = sorted(mode for mode in modes if mode and delta("sparkplug_requests_by_mode_total", mode=mode))
+    if ran:
+        out["modes"] = ran
+    return out
+
+
+# --- The server under test ----------------------------------------------------------------------
+
+
+class Target:
+    """A server, the model on it that a run measures, and the fields every request to it carries."""
+
+    def __init__(self, client: Client, entry: dict, extra: dict | None = None):
+        self.client = client
+        self.entry = entry
+        self.model: str = entry["id"]
+        self.extra = extra or {}
+
+    @property
+    def x_sparkplug(self) -> dict:
+        found = self.entry.get("x_sparkplug")
+        return found if isinstance(found, dict) else {}
+
+    @property
+    def server(self) -> str:
+        """``sparkplug``, ``vllm``, or whatever the model says it is owned by."""
+        return "sparkplug" if self.x_sparkplug else self.entry.get("owned_by") or "unknown"
+
+    @property
+    def is_sparkplug(self) -> bool:
+        return self.server == "sparkplug"
+
+    @property
+    def max_model_len(self) -> int | None:
+        return self.entry.get("max_model_len")
+
+    @property
+    def max_concurrency(self) -> int | None:
+        return self.x_sparkplug.get("max_concurrency")
+
+    def body(self, **fields) -> dict:
+        return {"model": self.model, **fields, **self.extra}
+
+    def metrics(self) -> Metrics | None:
+        """The server's counters, if it has any."""
+        try:
+            reply = self.client.get("/metrics")
+        except RunFailed:
+            return None
+        return Metrics(reply.body.decode("utf-8", "replace")) if reply.status == 200 else None
+
+    def health(self) -> dict | None:
+        """``/healthz`` of a sparkplug server."""
+        try:
+            reply = self.client.get("/healthz")
+            found = reply.json()
+        except RunFailed:
+            return None
+        return found if reply.status == 200 and isinstance(found, dict) else None
+
+    def describe(self) -> dict:
+        """What a report says about the server: never the key."""
+        metrics = self.metrics()
+        build = metrics.labels("sparkplug_build_info") if metrics else []
+        return {
+            "url": self.client.url,
+            "model": self.model,
+            "server": self.server,
+            "max_model_len": self.max_model_len,
+            "mtp_k": self.x_sparkplug.get("mtp_k"),
+            "x_sparkplug": self.x_sparkplug or None,
+            "build_info": build[0] if build else {},
+        }
+
+
+def connect(client: Client, model: str | None = None, extra: dict | None = None) -> Target:
+    """Asks ``/v1/models`` what the server serves: ``model`` if it is listed, else the first."""
+    reply = client.get("/v1/models")
+    if reply.status != 200:
+        raise RunFailed(f"{client.url}/v1/models: {reply.describe()}")
+    listed = reply.json()
+    data = listed.get("data") if isinstance(listed, dict) else None
+    entries = {e["id"]: e for e in data or [] if isinstance(e, dict) and isinstance(e.get("id"), str)}
+    if not entries:
+        raise RunFailed(f"{client.url}/v1/models lists no model")
+    if model is not None and model not in entries:
+        raise UsageError(f"--model {model}: the server serves {', '.join(entries)}")
+    return Target(client, entries[model or next(iter(entries))], extra)
+
+
+# --- Prompts ------------------------------------------------------------------------------------
+
+# The delivery export of the W25 v3 study, from which its bench and Needle prompts are cut.
+REGIONS = ("Lyon", "Paris", "Nantes", "Genève")
+STATUSES = ("timeout", "ok", "retry", "blocked", "ok")
+NOTES = ("échéance dépassée", "en cours", "à vérifier")
+
+
+def delivery_row(block: int, row: int) -> str:
+    k = (37 * row + 13 * block) % 101
+    record = {
+        "id": f"D-{block + 1}{row:03}",
+        "region": REGIONS[k % 4],
+        "status": STATUSES[k % 5],
+        "attempts": k % 4 + 1,
+        "latency_ms": 80 + k * 47,
+        "amount_eur": k * 31,
+        "note": NOTES[k % 3],
+    }
+    return json.dumps(record, ensure_ascii=False)
+
+
+def delivery_rows(count: int) -> list[str]:
+    """The first ``count`` rows of the export: 90 + 6 i rows of block i, for i = 0, 1, …
+
+    The first 888 are the rows of the study's eight prompts. The study repeated those to fill 32K
+    tokens; here the blocks go on, so no two rows are the same at any length.
+    """
+    rows: list[str] = []
+    block = 0
+    while len(rows) < count:
+        rows += (delivery_row(block, row) for row in range(90 + 6 * block))
+        block += 1
+    return rows[:count]
+
+
+# --- Gates and reports --------------------------------------------------------------------------
+
+PASS, FAIL, UNJUDGED = "pass", "fail", "not judged"
+
+
+@dataclass(frozen=True)
+class Gate:
+    """A criterion and what the run says about it, in prod-bench's form."""
+
+    id: str
+    criterion: str
+    value: str
+    verdict: str
+    reason: str | None = None
+
+    def line(self) -> str:
+        reason = f" ({self.reason})" if self.reason else ""
+        return f"- **{self.id}: {self.verdict}**: {self.value}. Criterion: {self.criterion}{reason}"
+
+
+def exit_code(gates: list[Gate], strict: bool) -> int:
+    """8 if a judged criterion failed; 4 if ``strict`` and one could not be judged, or there was none."""
+    verdicts = {gate.verdict for gate in gates}
+    if FAIL in verdicts:
+        return GATE_FAILED
+    if strict and (UNJUDGED in verdicts or not verdicts):
+        return NOT_JUDGED
+    return OK
+
+
+def git_revision() -> str:
+    """The harness's own commit, with ``-dirty`` if its files differ from it."""
+    here = Path(__file__).resolve().parent
+
+    def git(*args: str) -> str:
+        # Without the optional locks, a report never gets in the way of another git command.
+        command = ["git", "--no-optional-locks", "-C", str(here), *args]
+        return subprocess.run(command, capture_output=True, text=True, check=True, timeout=10).stdout.strip()
+
+    try:
+        return git("rev-parse", "--short=12", "HEAD") + ("-dirty" if git("status", "--porcelain", "--", ".") else "")
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def load_1m() -> float | None:
+    """The host's load average. Client and server share the host, so a busy one makes a run slower."""
+    try:
+        return os.getloadavg()[0]
+    except OSError:
+        return None
+
+
+class Report:
+    """One run's result: prod-bench's JSON envelope and a Markdown page, printed and optionally saved."""
+
+    def __init__(self, kind: str, args: argparse.Namespace):
+        self.kind = kind
+        self.label = args.label
+        self.out_dir = Path(args.out_dir) if args.out_dir else None
+        self._started = time.time()
+        self._clock = time.perf_counter()
+        self._load = load_1m()
+        if self.out_dir is None:
+            log("nothing will be saved: pass --out-dir to keep the results")
+            return
+        taken = [p.name for p in (self.path("json"), self.path("md"), self.path("jsonl")) if p.exists()]
+        if taken and not args.overwrite:
+            raise UsageError(f"{self.out_dir} already holds {', '.join(taken)}: choose another or pass --overwrite")
+        try:
+            self.out_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            raise UsageError(f"--out-dir {self.out_dir}: {e.strerror}") from e
+
+    def path(self, suffix: str) -> Path:
+        return self.out_dir / f"{self.kind}.{suffix}"
+
+    def finish(self, target: dict, config: dict, results: dict, gates: list[Gate], markdown: str) -> None:
+        """Prints the Markdown page and writes both files."""
+        envelope = {
+            "tool": TOOL,
+            "version": VERSION,
+            "git_sha": git_revision(),
+            "kind": self.kind,
+            "label": self.label or "-".join(filter(None, (target.get("server"), target.get("model")))),
+            "started_unix": int(self._started),
+            "elapsed_s": time.perf_counter() - self._clock,
+            "host": {"load_1m_before": self._load, "load_1m_after": load_1m(), "cpus": os.cpu_count()},
+            "target": target,
+            "config": config,
+            "results": results,
+            "gates": [asdict(gate) for gate in gates],
+        }
+        page = "\n".join([f"# {envelope['label']}: {self.kind}", "", self._about(envelope), "", markdown.strip()])
+        if gates:
+            page += "\n\n" + "\n".join(gate.line() for gate in gates)
+        page += "\n"
+        if self.out_dir is not None:
+            try:
+                text = json.dumps(envelope, ensure_ascii=False, indent=1)
+                self.path("json").write_text(text + "\n", encoding="utf-8")
+                self.path("md").write_text(page, encoding="utf-8")
+            except OSError as e:
+                raise RunFailed(f"the results could not be written: {e}") from e
+            log(f"wrote {self.path('json')} and {self.path('md')}")
+        print(page, end="", flush=True)
+
+    @staticmethod
+    def _about(envelope: dict) -> str:
+        target, host = envelope["target"], envelope["host"]
+        when = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(envelope["started_unix"]))
+        loads = [f"{load:.1f}" for load in (host["load_1m_before"], host["load_1m_after"]) if load is not None]
+        about = "saved results"
+        if target.get("url"):
+            about = f"{target['server']} serving `{target['model']}` at {target['url']}"
+        about += f" · {when}, {envelope['elapsed_s']:.0f} s · {TOOL} {VERSION} ({envelope['git_sha']})"
+        if loads:
+            about += f" · host load {' → '.join(loads)} on {host['cpus']} CPUs"
+        return about
+
+
+def number(value, digits: int = 1) -> str | None:
+    """A number as a table shows it; the table writes ``None`` as a dash."""
+    return None if value is None else f"{value:,.{digits}f}"
+
+
+def table(header: list[str], rows: list[list]) -> str:
+    def text(cell) -> str:
+        return "–" if cell is None else str(cell).replace("|", "\\|").replace("\n", " ")
+
+    def line(cells) -> str:
+        return "| " + " | ".join(map(text, cells)) + " |"
+
+    return "\n".join([line(header), "|" + "---|" * len(header), *map(line, rows)])
+
+
+# --- Command line -------------------------------------------------------------------------------
+
+
+def json_object(text: str) -> dict:
+    try:
+        value = json.loads(text)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(f"not JSON: {e}") from None
+    if not isinstance(value, dict):
+        raise argparse.ArgumentTypeError("not a JSON object")
+    return value
+
+
+def positive(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        value = 0
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a positive integer")
+    return value
+
+
+def list_of(kind):
+    """An argparse type for a comma-separated list of ``kind``."""
+
+    def parse(text: str) -> list:
+        items = [kind(item.strip()) for item in text.split(",") if item.strip()]
+        if not items:
+            raise argparse.ArgumentTypeError("an empty list")
+        return list(dict.fromkeys(items))
+
+    return parse
+
+
+def parser(description: str) -> argparse.ArgumentParser:
+    """A parser with the options every tool has. The names are prod-bench's."""
+    p = argparse.ArgumentParser(description=description)
+    p.add_argument("--url", "--base-url", default="http://127.0.0.1:8000", help="the server (default: %(default)s)")
+    p.add_argument("--model", help="a model the server lists (default: the first)")
+    p.add_argument("--api-key", help="bearer token (default: $SPARKPLUG_API_KEY); never written to a report")
+    p.add_argument("--label", help="this side's name in the report (default: <server>-<model>)")
+    p.add_argument(
+        "--request-timeout", type=float, default=900.0, metavar="S",
+        help="seconds a request may stay silent (default: %(default)g)",
+    )
+    p.add_argument("--extra-body", type=json_object, default={}, metavar="JSON", help="fields added to every request")
+    p.add_argument("--out-dir", metavar="DIR", help="where to write the JSON and Markdown reports")
+    p.add_argument("--overwrite", action="store_true", help="replace an earlier run's files in --out-dir")
+    p.add_argument("--gate", action="store_true", help="exit 4 if a criterion could not be judged")
+    return p
+
+
+def target_of(args: argparse.Namespace) -> Target:
+    """The server the command line names. Fails if it does not answer."""
+    client = Client(args.url, args.api_key or os.environ.get("SPARKPLUG_API_KEY"), args.request_timeout)
+    target = connect(client, args.model, args.extra_body)
+    log(f"{target.server} at {client.url} serves {target.model}")
+    return target
+
+
+def cli(main):
+    """Turns what a tool's ``main`` raises into a message and an exit code."""
+
+    @functools.wraps(main)
+    def wrapped(argv: list[str] | None = None) -> int:
+        try:
+            return main(argv)
+        except UsageError as e:
+            log(f"error: {e}")
+            return USAGE
+        except RunFailed as e:
+            log(f"error: {e}")
+            return RUN_FAILED
+        except KeyboardInterrupt:
+            log("interrupted")
+            return 130
+
+    return wrapped
