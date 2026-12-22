@@ -23,25 +23,19 @@
 //! at hand is what it has to beat. The last term is what a copy that breaks costs: the step after
 //! it needs MTP drafts that the step did not make.
 //!
-//! **What it learns.** The probabilities are Beta posteriors that forget: lookup drafts by the
-//! length of the match they continue and by how far the earlier occurrences agree
-//! ([`Agreement`]), MTP drafts by depth. Every chain is compared with the tokens that were
-//! emitted, whether it ran or not, so a kind of match that stopped paying is taken up again when
-//! it would have paid.
+//! **What it learns.** The probabilities are Beta posteriors that forget: lookup drafts by what is
+//! known of them before they are verified ([`crate::acceptance`]), MTP drafts by depth.
 //!
 //! Nothing is allocated after [`HybridDrafter::new`] (`tests/no_alloc.rs`).
-use crate::lookup::{len_bucket, Calibrator, LookupConfig, LookupIndex, LEN_BUCKETS};
+use crate::acceptance::{Cell, Priors};
+use crate::lookup::LookupConfig;
+pub use crate::offer::MAX_WINDOW_DRAFTS;
+use crate::offer::{Chain, Copies, Evidence};
 use crate::projection::{Drafter, Head, StepModel, Window};
 use crate::{SpecError, TokenId};
 
-/// The most drafts one window holds: the step control block has 8 rows (`SpkStepCtl`).
-pub const MAX_WINDOW_DRAFTS: usize = 7;
-
-/// The weight of a prior, in observations.
-const PRIOR_WEIGHT: f32 = 8.0;
-/// What an observation of a lookup cell keeps of its weight at the cell's next one, and what one
-/// of the MTP drafter keeps at the next MTP window: memories of 50 and 33.
-const LOOKUP_DECAY: f32 = 0.98;
+/// What an observation of the MTP drafter keeps of its weight at the next MTP window: a memory of
+/// 33.
 const MTP_DECAY: f32 = 0.97;
 
 /// What the steps of a request cost, in ms: the prices the drafter weighs tokens against.
@@ -90,6 +84,9 @@ impl Default for StepCosts {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HybridConfig {
     pub lookup: LookupConfig,
+    pub evidence: Evidence,
+    /// What the lookup drafts are taken to be accepted with until the text has shown it.
+    pub priors: Priors,
     /// The most lookup drafts in one window, 1 to [`MAX_WINDOW_DRAFTS`].
     pub max_drafts: usize,
     pub costs: StepCosts,
@@ -104,7 +101,14 @@ impl Default for HybridConfig {
     fn default() -> Self {
         let mut mtp_acceptance = [0.6214; MAX_WINDOW_DRAFTS];
         mtp_acceptance[0] = 0.6501;
-        HybridConfig { lookup: LookupConfig::default(), max_drafts: MAX_WINDOW_DRAFTS, costs: StepCosts::default(), mtp_acceptance }
+        HybridConfig {
+            lookup: LookupConfig::default(),
+            evidence: Evidence::default(),
+            priors: Priors::default(),
+            max_drafts: MAX_WINDOW_DRAFTS,
+            costs: StepCosts::default(),
+            mtp_acceptance,
+        }
     }
 }
 
@@ -115,79 +119,6 @@ pub struct MtpBeside {
     pub at_hand: usize,
     /// The most drafts it may make for the step after.
     pub most: usize,
-}
-
-/// How far the earlier occurrences of the suffix agree on the first draft of a chain
-/// ([`LookupIndex::followed_by`]). It splits what match length alone cannot: a two-token match
-/// seen once, and one seen thirty times with as many continuations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Agreement {
-    /// At most one occurrence. Drafts after the first are counted here too: their suffix has not
-    /// been looked up.
-    Sole = 0,
-    /// Several, all followed by the draft.
-    Unanimous = 1,
-    /// At least half of them.
-    Majority = 2,
-    Minority = 3,
-}
-
-impl Agreement {
-    const CLASSES: usize = 4;
-
-    fn of((same, all): (u32, u32)) -> Self {
-        match all {
-            0 | 1 => Agreement::Sole,
-            _ if same == all => Agreement::Unanimous,
-            _ if 2 * same >= all => Agreement::Majority,
-            _ => Agreement::Minority,
-        }
-    }
-}
-
-/// Accepted and verified drafts of one kind, each weighing less the longer ago it was.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-struct Cell {
-    accepted: f32,
-    verified: f32,
-}
-
-impl Cell {
-    fn fade(&mut self, decay: f32) {
-        self.accepted *= decay;
-        self.verified *= decay;
-    }
-
-    fn observe(&mut self, accepted: bool) {
-        self.accepted += f32::from(u8::from(accepted));
-        self.verified += 1.0;
-    }
-
-    fn rate(&self, prior: f32) -> f64 {
-        ((prior * PRIOR_WEIGHT + self.accepted) / (PRIOR_WEIGHT + self.verified)) as f64
-    }
-}
-
-/// The lookup drafts that follow the current suffix.
-#[derive(Debug, Clone, Copy)]
-struct Chain {
-    /// Looked up since the sequence last changed.
-    known: bool,
-    drafts: usize,
-    tokens: [TokenId; MAX_WINDOW_DRAFTS],
-    /// Tokens of the suffix the chain's occurrence matches.
-    len: u32,
-    agreement: Agreement,
-}
-
-impl Chain {
-    const UNKNOWN: Chain = Chain { known: false, drafts: 0, tokens: [0; MAX_WINDOW_DRAFTS], len: 0, agreement: Agreement::Sole };
-
-    /// The calibration cell of draft `i`: the match it continues is `i` tokens longer.
-    fn cell(&self, i: usize) -> (usize, usize) {
-        let class = if i == 0 { self.agreement } else { Agreement::Sole };
-        (class as usize, len_bucket(self.len.saturating_add(i as u32)))
-    }
 }
 
 /// The cycle of the MTP drafter at its best depth: a step that verifies `drafts` drafts and makes
@@ -204,16 +135,22 @@ struct Cycle {
     on_demand_ms: f64,
 }
 
+/// A window of host drafts: the first `drafts` of a chain, and what they are worth beside the MTP
+/// drafter's cycle, in tokens.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Best {
+    chain: Chain,
+    drafts: usize,
+    value: f64,
+}
+
 /// The lookup index and the MTP drafter as one drafter.
 #[derive(Debug, Clone)]
 pub struct HybridDrafter {
     cfg: HybridConfig,
-    index: LookupIndex,
-    chain: Chain,
+    copies: Copies,
     /// The room of the last proposal: what the next one will have, short of a request's end.
     room: usize,
-    prior: [f32; LEN_BUCKETS],
-    lookup: [[Cell; LEN_BUCKETS]; Agreement::CLASSES],
     mtp: [Cell; MAX_WINDOW_DRAFTS],
 }
 
@@ -226,30 +163,21 @@ impl HybridDrafter {
         if cfg.mtp_acceptance.iter().any(|a| !(0.0..=1.0).contains(a)) {
             return Err(SpecError::Config("MTP acceptance between 0 and 1"));
         }
-        Ok(HybridDrafter {
-            index: LookupIndex::new(cfg.lookup)?,
-            chain: Chain::UNKNOWN,
-            room: cfg.max_drafts,
-            prior: Calibrator::default().prior,
-            lookup: Default::default(),
-            mtp: Default::default(),
-            cfg,
-        })
+        Ok(HybridDrafter { copies: Copies::new(cfg.lookup, cfg.evidence, cfg.priors)?, room: cfg.max_drafts, mtp: Default::default(), cfg })
     }
 
     pub fn config(&self) -> &HybridConfig {
         &self.cfg
     }
 
-    pub fn index(&self) -> &LookupIndex {
-        &self.index
+    /// The lookup side: the index, the marks of its copies, what is on offer and what was learned.
+    pub fn copies(&self) -> &Copies {
+        &self.copies
     }
 
-    /// The acceptance expected of a lookup draft that follows a match of `len` tokens, by what
-    /// the occurrences say of it.
-    pub fn lookup_acceptance(&self, agreement: Agreement, len: u32) -> f64 {
-        let b = len_bucket(len);
-        self.lookup[agreement as usize][b].rate(self.prior[b])
+    /// Bytes held outside the value itself, fixed at construction.
+    pub fn memory_bytes(&self) -> usize {
+        self.copies.memory_bytes()
     }
 
     /// The acceptance expected of the MTP drafter's draft `i` (0 is the first), given the one
@@ -261,26 +189,26 @@ impl HybridDrafter {
     /// A new sequence: forgets the last one (what was learned about acceptance stays) and
     /// indexes `prompt`.
     pub fn begin(&mut self, prompt: &[TokenId]) {
-        self.index.clear();
-        self.index.extend(prompt);
-        self.chain = Chain::UNKNOWN;
+        self.copies.clear();
+        self.copies.extend(prompt);
+    }
+
+    /// Forgets everything: what it does from here on is what a new drafter would do.
+    pub fn reset(&mut self) {
+        self.copies.reset();
+        self.mtp = Default::default();
+        self.room = self.cfg.max_drafts;
     }
 
     /// Tokens the sequence emitted, in order: the first one, then each step's. If the lookup
     /// drafts for them are known, they are compared, whether or not the step ran them.
     pub fn extend(&mut self, emitted: &[TokenId]) {
-        let chain = self.chain;
-        for (i, (draft, token)) in chain.tokens[..chain.drafts].iter().zip(emitted).enumerate() {
-            let (class, bucket) = chain.cell(i);
-            let cell = &mut self.lookup[class][bucket];
-            cell.fade(LOOKUP_DECAY);
-            cell.observe(draft == token);
-            if draft != token {
-                break;
-            }
-        }
-        self.index.extend(emitted);
-        self.chain = Chain::UNKNOWN;
+        self.copies.extend(emitted);
+    }
+
+    /// The chains the sequence offers for the tokens after the last one.
+    pub fn offer(&mut self) -> &[Chain] {
+        self.copies.offer()
     }
 
     /// Up to `out.len()` lookup drafts for the tokens after the last one, where they beat what the
@@ -292,16 +220,16 @@ impl HybridDrafter {
         if self.room == 0 {
             return 0;
         }
-        self.look_up();
         let cycle = self.cycle(mtp.map(|m| m.most));
         let at_hand = mtp.map_or(0, |m| m.at_hand.min(MAX_WINDOW_DRAFTS));
         let otherwise = 1.0 + self.mtp_tokens(at_hand) - cycle.rate * (self.cfg.costs.window_ms[at_hand] + cycle.draft_ms);
-        let (n, value) = self.best_window(&cycle);
-        if n == 0 || value <= otherwise {
-            return 0;
+        match self.best_window(&cycle) {
+            Some(best) if best.value > otherwise => {
+                out[..best.drafts].copy_from_slice(&best.chain.tokens[..best.drafts]);
+                best.drafts
+            }
+            _ => 0,
         }
-        out[..n].copy_from_slice(&self.chain.tokens[..n]);
-        n
     }
 
     /// How many drafts, up to `most`, the MTP drafter should make for the next step: 1 where the
@@ -319,13 +247,10 @@ impl HybridDrafter {
         if cycle.drafts == 0 {
             return 0;
         }
-        self.look_up();
         // With the MTP drafts made, the next step is the cycle's: it is worth 0, less their time.
-        let (n, value) = self.best_window(&cycle);
-        if n > 0 && value > -cycle.rate * cycle.on_demand_ms {
-            0
-        } else {
-            cycle.drafts
+        match self.best_window(&cycle) {
+            Some(best) if best.value > -cycle.rate * cycle.on_demand_ms => 0,
+            _ => cycle.drafts,
         }
     }
 
@@ -344,31 +269,14 @@ impl HybridDrafter {
         }
     }
 
-    /// Looks the current suffix up, once per change of the sequence: at full depth, so that what
-    /// a deeper window would have accepted is learned from every step.
-    fn look_up(&mut self) {
-        if self.chain.known {
-            return;
-        }
-        self.chain = Chain { known: true, ..Chain::UNKNOWN };
-        let Some(m) = self.index.longest_match() else { return };
-        self.chain.drafts = self.index.continuation(&m, &mut self.chain.tokens);
-        self.chain.len = m.len;
-        self.chain.agreement = Agreement::of(self.index.followed_by(self.chain.tokens[0], m.len));
-    }
-
-    /// The best prefix of the chain within the room, and what it is worth: `(0, _)` without one.
-    fn best_window(&self, cycle: &Cycle) -> (usize, f64) {
-        let mut best = (0, f64::NEG_INFINITY);
-        let (mut path, mut tokens) = (1.0f64, 1.0f64);
-        for i in 0..self.chain.drafts.min(self.room) {
-            let (class, bucket) = self.chain.cell(i);
-            path *= self.lookup[class][bucket].rate(self.prior[bucket]);
-            tokens += path;
-            let ms = self.cfg.costs.window_ms[i + 1] + cycle.track_ms + (1.0 - path) * cycle.on_demand_ms;
-            let value = tokens - cycle.rate * ms;
-            if value > best.1 {
-                best = (i + 1, value);
+    /// The best prefix of a chain on offer within the room. `None` when nothing is on offer.
+    fn best_window(&mut self, cycle: &Cycle) -> Option<Best> {
+        let (costs, room) = (self.cfg.costs, self.room);
+        let mut best: Option<Best> = None;
+        for chain in self.copies.offer() {
+            let (drafts, value) = best_prefix(&chain.given[..chain.drafts.min(room)], &costs, cycle);
+            if drafts > 0 && best.is_none_or(|b| value > b.value) {
+                best = Some(Best { chain: *chain, drafts, value });
             }
         }
         best
@@ -401,9 +309,28 @@ impl HybridDrafter {
     }
 }
 
+/// How many drafts of a chain to run, and what they are worth beside `cycle`: `given[i]` is the
+/// probability that draft `i + 1` holds given the ones before it. `(0, _)` for an empty chain.
+fn best_prefix(given: &[f64], costs: &StepCosts, cycle: &Cycle) -> (usize, f64) {
+    let mut best = (0, f64::NEG_INFINITY);
+    let (mut path, mut tokens) = (1.0, 1.0);
+    for (i, p) in given.iter().enumerate() {
+        path *= p;
+        tokens += path;
+        let ms = costs.window_ms[i + 1] + cycle.track_ms + (1.0 - path) * cycle.on_demand_ms;
+        let value = tokens - cycle.rate * ms;
+        if value > best.1 {
+            best = (i + 1, value);
+        }
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acceptance::{Agreement, Kind};
+    use crate::trace::Mark;
 
     const MTP: Option<MtpBeside> = Some(MtpBeside { at_hand: 2, most: 2 });
 
@@ -454,14 +381,8 @@ mod tests {
     /// with the same probability, what it is worth, and the least probability it is taken at.
     #[test]
     fn section_7_4_what_a_window_is_worth() {
-        fn best(a: f64, room: usize, cycle: &Cycle) -> (usize, f64) {
-            let mut d = drafter();
-            d.lookup = [[Cell { accepted: 1e6 * a as f32, verified: 1e6 }; LEN_BUCKETS]; Agreement::CLASSES];
-            d.chain = Chain { known: true, drafts: MAX_WINDOW_DRAFTS, len: 4, ..Chain::UNKNOWN };
-            d.room = room;
-            d.best_window(cycle)
-        }
         let d = drafter();
+        let best = |a: f64, room: usize, cycle: &Cycle| best_prefix(&[a; MAX_WINDOW_DRAFTS][..room], &d.cfg.costs, cycle);
         let beside = d.cycle(Some(2));
         // Probability; then drafts and worth in tokens with room for 3 drafts, and for 7.
         let want = [
@@ -552,51 +473,89 @@ mod tests {
 
     #[test]
     fn a_gate_that_shut_opens_again() {
-        let mut d = drafter();
-        let doc = text(1_000, 400);
+        let lookup = LookupConfig { capacity: 1 << 14, ..Default::default() };
+        let mut d = HybridDrafter::new(HybridConfig { lookup, ..Default::default() }).unwrap();
+        let doc = text(1_000, 10_000);
         d.begin(&doc);
-        walk(&mut d, &doc[..60]);
-        let sure = d.lookup_acceptance(Agreement::Sole, 40);
+        // Every quote is of a part that was never quoted before: all first drafts are of one kind.
+        let kind = Kind::matched(Agreement::Sole, Mark::New, 40);
+        let sure = d.copies().acceptance().rate(kind);
+        assert!(sure > 0.95);
+        let quote = |i: usize| &doc[50 * i..50 * i + 48];
         // Text that keeps starting copies and leaving them: long matches stop paying.
         for i in 0..120 {
-            d.extend(&doc[100..140]);
+            d.extend(&quote(i)[..40]);
             d.propose(MTP, &mut [0; 7]);
-            d.extend(&[20_000 + i]);
+            d.extend(&[20_000 + i as TokenId]);
         }
-        let shut = d.lookup_acceptance(Agreement::Sole, 40);
-        d.extend(&doc[100..140]);
+        let shut = d.copies().acceptance().rate(kind);
+        d.extend(&quote(120)[..40]);
         assert_eq!(d.propose(MTP, &mut [0; 7]), 0, "{sure} before, {shut} now: not proposed");
         // Copies that hold again are noticed although none of them is proposed at first.
-        for _ in 0..40 {
+        for i in 121..160 {
             d.extend(&[30_000]);
-            d.extend(&doc[200..240]);
+            d.extend(&quote(i)[..40]);
             d.propose(MTP, &mut [0; 7]);
-            d.extend(&doc[240..248]);
+            d.extend(&quote(i)[40..]);
         }
         d.extend(&[30_001]);
-        d.extend(&doc[200..240]);
-        assert!(d.propose(MTP, &mut [0; 7]) > 0, "back at {}", d.lookup_acceptance(Agreement::Sole, 40));
+        d.extend(&quote(160)[..40]);
+        assert!(d.propose(MTP, &mut [0; 7]) > 0, "back at {}", d.copies().acceptance().rate(kind));
+    }
+
+    #[test]
+    fn a_place_that_varies_is_left_alone_until_it_settles() {
+        let mut d = drafter();
+        let (key, rest) = (text(1_000, 12), text(2_000, 12));
+        d.begin(&[key.as_slice(), &[50], &rest].concat());
+        let mut out = [0; 7];
+        let mut field = |value: TokenId| {
+            d.extend(&key);
+            let n = d.propose(MTP, &mut out);
+            d.extend(&[value]);
+            let behind = d.propose(MTP, &mut out);
+            d.extend(&rest);
+            (n, behind)
+        };
+        // Another value every time. Behind it the copy is resumed, once that has held a few times.
+        let varies: Vec<_> = (0..40).map(|i| field(60 + i)).collect();
+        assert!(varies[20..].iter().all(|&(n, behind)| n == 0 && behind == 7), "{varies:?}");
+        // The same value from now on.
+        let settles: Vec<_> = (0..12).map(|_| field(500)).collect();
+        assert!(settles[4..].iter().all(|&(n, _)| n == 7), "{settles:?}");
     }
 
     #[test]
     fn occurrences_that_disagree_are_told_from_those_that_agree() {
-        assert_eq!(Agreement::of((0, 0)), Agreement::Sole);
-        assert_eq!(Agreement::of((1, 1)), Agreement::Sole);
-        assert_eq!(Agreement::of((3, 3)), Agreement::Unanimous);
-        assert_eq!(Agreement::of((2, 4)), Agreement::Majority);
-        assert_eq!(Agreement::of((1, 4)), Agreement::Minority);
         // `7 8` is followed by something else each time, `3 4 5` always continues the same way.
         let mut d = drafter();
         d.begin(&[1]);
         for i in 0..60 {
             d.extend(&[100 + i, 7, 8]);
-            d.look_up();
+            d.offer();
             d.extend(&[200 + i, 3, 4]);
-            d.look_up();
+            d.offer();
             d.extend(&[5, 6, 300 + i]);
         }
-        let (split, agreed) = (d.lookup_acceptance(Agreement::Minority, 2), d.lookup_acceptance(Agreement::Unanimous, 2));
+        let rate = |agreement, mark| d.copies().acceptance().rate(Kind::matched(agreement, mark, 2));
+        let (split, agreed) = (rate(Agreement::Minority, Mark::Changed), rate(Agreement::Unanimous, Mark::Copied));
         assert!(split < 0.1 && agreed > 0.8, "{split} against {agreed}: both are matches of two tokens");
+    }
+
+    #[test]
+    fn a_reset_drafter_is_a_new_one() {
+        let doc = text(1_000, 300);
+        let (mut used, mut fresh) = (drafter(), drafter());
+        used.begin(&doc);
+        walk(&mut used, &doc[..200]);
+        (0..40).for_each(|_| used.observe_mtp(0, true));
+        assert_eq!((used.mtp_drafts(2), fresh.mtp_drafts(2)), (1, 2));
+        used.reset();
+        for d in [&mut used, &mut fresh] {
+            d.begin(&doc);
+        }
+        assert_eq!(walk(&mut used, &doc[40..240]), walk(&mut fresh, &doc[40..240]));
+        assert_eq!((used.copies().acceptance(), used.mtp, used.room), (fresh.copies().acceptance(), fresh.mtp, fresh.room));
     }
 
     #[test]
@@ -635,5 +594,8 @@ mod tests {
         assert!(HybridDrafter::new(HybridConfig { costs: StepCosts { on_demand_ms: -1.0, ..ok.costs }, ..ok }).is_err());
         assert!(HybridDrafter::new(HybridConfig { costs: StepCosts { draft_ms: f64::NAN, ..ok.costs }, ..ok }).is_err());
         assert!(HybridDrafter::new(HybridConfig { mtp_acceptance: [1.1; 7], ..ok }).is_err());
+        let mut priors = Priors::default();
+        priors.0[0] = f32::NAN;
+        assert!(HybridDrafter::new(HybridConfig { priors, ..ok }).is_err());
     }
 }

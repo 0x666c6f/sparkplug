@@ -36,6 +36,7 @@
 //! `tests/no_alloc.rs` runs each per-step entry point under a counting allocator.
 #![forbid(unsafe_code)]
 
+pub mod acceptance;
 pub mod automaton;
 pub mod coroute;
 pub mod drafter;
@@ -43,6 +44,7 @@ pub mod drafter;
 pub mod engine;
 pub mod hybrid;
 pub mod lookup;
+pub mod offer;
 pub mod projection;
 pub mod replay;
 pub mod rng;

@@ -713,8 +713,10 @@ mod tests {
     #[test]
     fn the_hybrid_drafter_drafts_copies_deep_and_beats_the_gate_it_replaces() {
         let resume_ms = 14.19 + 2.0 * 0.85;
-        // Copies without a change leave the gate nothing to lose; those that break do.
-        for (seq, gain) in [(synth::quoting(1, 2_000, 40, 48, 0.0), 0.99), (synth::quoting(1, 2_000, 40, 48, 0.1), 1.07), (synth::records(2, 60, 8), 1.07)] {
+        // Copies without a change leave the gate little to lose; those that break do. They are
+        // drafted as deep as the window goes, and in the records up to the next field that varies.
+        let quotes = |noise| synth::quoting(1, 2_000, 40, 48, noise);
+        for (seq, gain, deep) in [(quotes(0.0), 1.04, 6.9), (quotes(0.1), 1.15, 6.8), (synth::records(2, 60, 8), 1.2, 5.9)] {
             let gate = ReplayConfig::new(seq.1);
             let beside: Vec<f64> = (0..=7).map(|n| gate.step_ms(n) + if n > 0 { gate.draft_step_ms() } else { 0.0 }).collect();
             let mut d = LookupDrafter::new(gate.lookup, 7).unwrap().economic_over(&beside, 106.4).unwrap();
@@ -722,7 +724,7 @@ mod tests {
             let before = replay_with(&mut d, &seq.0, &gate).unwrap().blended_tok_s_without_on_demand(19.31, 2.054, gate.draft_step_ms(), resume_ms);
             let rep = hybrid(&seq, 7, Some(SimulatedMtp::LIVE));
             assert!(rep.tok_s() > gain * before, "{} tok/s against {before}", rep.tok_s());
-            assert!(rep.depths[7] * 4 > rep.lookup.steps * 3, "{:?}", rep.depths);
+            assert!(rep.lookup.drafted as f64 > deep * rep.lookup.steps as f64, "{:?}", rep.depths);
         }
     }
 

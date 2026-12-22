@@ -152,6 +152,13 @@ fn main() {
         s.chain_steps as f64 / s.queries as f64
     );
 
+    // The hybrid drafter takes a prompt: it looks every token up before it pushes it.
+    let mut drafter = HybridDrafter::new(HybridConfig::default()).unwrap();
+    for (name, text) in [("records", &records), ("code", &code), ("a document", &quoted)] {
+        // A prompt of the benchmark's length, 5,633 tokens.
+        let (ns, _) = bench(&format!("hybrid: begin a prompt of 5,633 tokens, {name}"), 20, || (), |_, _| drafter.begin(&text[..5_633]));
+        println!("    {:.0} ns per token", ns / 5_633.0);
+    }
     // The hybrid drafter's whole turn, per step.
     for (name, text, prompt) in [("quoted text", &quoted, prompt), ("records", &records, 2_000), ("code", &code, 20_000)] {
         // Every step emits at most 8 tokens: these many stay inside the text.

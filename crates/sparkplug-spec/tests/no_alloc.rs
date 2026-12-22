@@ -135,13 +135,12 @@ fn the_host_drafter_of_the_engine_allocates_nothing() {
 }
 
 /// The same turn with the hybrid drafter (§7.4), and what it is asked beside the MTP drafter: how
-/// deep that one drafts, whether it makes drafts up behind a step, and what came of them. Its
-/// index is all it holds.
+/// deep that one drafts, whether it makes drafts up behind a step, and what came of them.
 #[test]
 fn the_hybrid_drafter_allocates_nothing() {
     let lookup = LookupConfig { capacity: 4_096, ..LookupConfig::default() };
     let (_, bytes, mut d) = measured(|| HybridDrafter::new(HybridConfig { lookup, ..Default::default() }).unwrap());
-    assert_eq!(bytes as usize, d.index().memory_bytes());
+    assert_eq!((bytes as usize, d.memory_bytes()), (d.memory_bytes(), d.copies().index().memory_bytes() + 4_096), "the index and a mark per token");
     let requests = [synth::records(3, 120, 6), synth::code(4, 300), synth::quoting(5, 600, 6, 40, 0.1), synth::prose(6, 1_500)];
     let mut out = [0 as TokenId; 7];
     let (mut proposed, mut accepted, mut behind) = (0usize, 0usize, 0usize);
