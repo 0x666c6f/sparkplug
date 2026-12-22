@@ -386,6 +386,19 @@ fn a_chat_keeps_the_conversation_and_resumes_it_from_the_prefix_cache() {
     assert_eq!(token_counts(&stderr(&o)), counts[..2]);
 }
 
+/// `--ssd-cache`: a chat leaves what it has read for the next one, as a one-shot run does.
+#[test]
+fn a_chat_resumes_from_the_chat_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "A tiny model reads the text and writes it back. ".repeat(8);
+    let cached = [(); 2].map(|()| {
+        let o = chat(&["--max-context", "1024", "--max-tokens", "24", "--ssd-cache", s(dir.path())], &text);
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        token_counts(&stderr(&o))[0].1
+    });
+    assert!(cached[0] == 0 && cached[1] >= 128, "{cached:?}");
+}
+
 /// Without --max-tokens an answer has what the context leaves; a conversation that has filled it takes
 /// no more messages.
 #[test]

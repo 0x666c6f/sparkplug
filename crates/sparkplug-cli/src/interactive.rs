@@ -22,7 +22,7 @@ use tokio::sync::mpsc;
 use crate::cli::RunArgs;
 use crate::fail::{Fail, Result, DEVICE_FAULT, IO, OK, UNCLASSIFIED, USAGE};
 use crate::model::{self, Loaded, PoolArgs};
-use crate::run::{effort, sampling, Stats};
+use crate::run::{effort, sampling, save_prefix, Stats};
 
 const HELP: &str = "\
 /reset         a new conversation
@@ -298,7 +298,9 @@ pub fn run(a: &RunArgs, first: Option<String>, colour: bool) -> Result<u8> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| Fail::new(UNCLASSIFIED, format!("tokio runtime: {e}")))?;
     let ended = rt.block_on(chat(&m, a, first, colour));
     m.finish_trace()?;
-    ended.map(|()| OK)
+    ended?;
+    save_prefix(&m, a)?;
+    Ok(OK)
 }
 
 async fn chat(m: &Loaded, a: &RunArgs, first: Option<String>, colour: bool) -> Result<()> {

@@ -135,6 +135,7 @@ systemd-run --quiet --pipe --wait --collect -p User=sparkplug -p LimitMEMLOCK=in
 | `huge_pages` | the THP mode (§7) |
 | `memlock` | the locked-memory limit against what `--mlock` has to lock (§7) |
 | `memory` | the available memory against the weights, the slots, the prefix cache and the scratch space |
+| `ssd_cache` | with `--ssd-cache` only: that directory can be used. A cache that another server has open is not noticed |
 | `trace_out` | with `--trace-out` only: that file can be written |
 | `port` | the address is free |
 

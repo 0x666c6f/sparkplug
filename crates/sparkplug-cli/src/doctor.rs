@@ -511,6 +511,33 @@ fn trace_out(path: &Path) -> Check {
     .data(json!({"path": path}))
 }
 
+/// Whether `--ssd-cache` could use its directory: one with its marker, an empty one, or one that it can
+/// make. Doctor makes nothing and takes no lock, so it does not see that another server has the cache open.
+fn ssd_cache(dir: &Path) -> Check {
+    let stranger = || {
+        let there = dir.ancestors().find(|p| p.exists()).unwrap_or(Path::new("."));
+        if !there.is_dir() {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
+        access(there, libc::W_OK | libc::X_OK)?;
+        if there != dir {
+            return Ok(None);
+        }
+        let names = std::fs::read_dir(dir)?.map(|e| Ok(e?.file_name())).collect::<std::io::Result<Vec<_>>>()?;
+        let marked = names.iter().any(|n| n == sparkplug_ssd_cache::format::MARKER_FILE);
+        Ok(names.into_iter().find(|n| !marked && n != "lost+found" && !n.as_bytes().starts_with(b"ns-")))
+    };
+    let shown = dir.display();
+    match stranger() {
+        Ok(None) => Check::new("ssd_cache", Status::Ok, format!("{shown} can be used")),
+        Ok(Some(name)) => Check::new("ssd_cache", Status::Fail(IO), format!("{shown} holds {name:?} and is not an SSD prefix cache"))
+            .advise("--ssd-cache must name an empty directory, one that it has used before, or a new one"),
+        Err(e) => Check::new("ssd_cache", Status::Fail(IO), format!("{shown}: {e}"))
+            .advise("--ssd-cache must name a directory that the user `serve` runs as can make or write"),
+    }
+    .data(json!({"path": dir}))
+}
+
 /// Whether `serve` could listen: binds the address and lets it go.
 fn port(host: &str, port: u16) -> Check {
     use std::io::ErrorKind::{AddrInUse, PermissionDenied};
@@ -547,6 +574,7 @@ fn examine(machine: &Machine, a: &ServeArgs) -> Vec<Check> {
     let on_device = m.is_none_or(|m| model::choose_backend(&a.engine, m.id) != BackendChoice::Reference);
     checks.push(memlock(machine, a.engine.mlock, on_device, m.map(|m| m.read_in_place(&a.engine))));
     checks.push(memory(machine, a, m));
+    checks.extend(a.engine.ssd_cache.dir.as_deref().map(ssd_cache));
     checks
 }
 

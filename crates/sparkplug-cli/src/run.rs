@@ -11,10 +11,19 @@ use sparkplug_core::SamplingParams;
 
 use crate::cli::{ReasoningEffort, RunArgs};
 use crate::fail::{Fail, Result, DEVICE_FAULT, IO, OK, USAGE};
-use crate::model::{self, PoolArgs};
+use crate::model::{self, Loaded, PoolArgs};
 
 /// `--ssd-cache`: how long the end of a run may take to save its prefix.
 const SAVE_GRACE: Duration = Duration::from_secs(30);
+
+/// The end of a run and of a chat: with `--ssd-cache`, the next one resumes from what this one leaves
+/// on the drive.
+pub fn save_prefix(m: &Loaded, a: &RunArgs) -> Result<()> {
+    if a.engine.ssd_cache.dir.is_some() {
+        m.engine.drain(SAVE_GRACE).map_err(|e| Fail::new(DEVICE_FAULT, format!("--ssd-cache: {e}")))?;
+    }
+    Ok(())
+}
 
 /// `--reasoning-effort` as the template takes it: `none` leaves the settings block out.
 pub fn effort(a: &RunArgs) -> Option<&'static str> {
@@ -146,9 +155,6 @@ pub fn run(a: RunArgs, colour: bool) -> Result<u8> {
     if a.stats {
         eprintln!("{}", Stats { profile, reason, usage: u, timings: &tm, ttft, elapsed });
     }
-    if a.engine.ssd_cache.dir.is_some() {
-        // The next run resumes from what this one leaves on the drive.
-        m.engine.drain(SAVE_GRACE).map_err(|e| Fail::new(DEVICE_FAULT, format!("--ssd-cache: {e}")))?;
-    }
+    save_prefix(&m, &a)?;
     Ok(OK)
 }

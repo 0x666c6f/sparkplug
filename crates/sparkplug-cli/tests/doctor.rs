@@ -103,6 +103,8 @@ fn doctor_ends_with_the_exit_code_of_serve() {
         (vec![s(&junk), "--port", &port], 6, "port"),
         (vec![s(good), "--trace-out", "/no/such/folder/trace.jsonl"], 6, "trace_out"),
         (vec![s(good), "--trace-out", s(dir.path())], 6, "trace_out"),
+        (vec![s(good), "--ssd-cache", s(dir.path())], 6, "ssd_cache"),
+        (vec![s(good), "--ssd-cache", s(&junk)], 6, "ssd_cache"),
         (vec![s(good), "--port", &port], 6, "port"),
         (vec![s(good), "--host", "203.0.113.7"], 6, "port"),
     ];
@@ -146,6 +148,21 @@ fn the_trace_file_is_left_alone() {
     }
     assert!(!new.exists());
     assert_eq!(std::fs::read_to_string(&old).unwrap(), "a record");
+}
+
+/// `serve` makes the directory of --ssd-cache and marks it. Doctor only looks.
+#[test]
+fn the_cache_directory_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (new, empty, used) = (dir.path().join("a/new"), dir.path().join("empty"), dir.path().join("used"));
+    std::fs::create_dir(&empty).unwrap();
+    let first = run(&["run", s(&fixture().artifact), "-p", "hello", "--max-tokens", "2", "--ssd-cache", s(&used)]);
+    assert_eq!(code(&first), 0, "{}", stderr(&first));
+    for cache in [&new, &empty, &used] {
+        let (exit, v) = doctor(&[s(&fixture().artifact), "--port", "0", "--ssd-cache", s(cache)]);
+        assert_eq!((exit, check(&v, "ssd_cache")["status"].as_str()), (0, Some("ok")), "{v}");
+    }
+    assert!(!dir.path().join("a").exists() && std::fs::read_dir(&empty).unwrap().next().is_none());
 }
 
 /// More than any machine has: said, and not tried.
