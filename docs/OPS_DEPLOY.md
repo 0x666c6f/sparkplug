@@ -258,13 +258,13 @@ reference backend and a debug build `[MEASURED-CPU]`. The times are those of the
 
 | case | result |
 |---|---|
-| a start | active and ready after 2.1 s; stopped while idle, it ends in 0.5 s with 0 |
-| a wrong answer | the request for a check gets `self_check_failed`, the process ends with 9, one restart; serving again 7.5 s after the wrong answer, of which `RestartSec` is 5 s |
-| a fault that stays | three servers end with 9, then the unit stays failed, 19.6 s after the first wrong answer; the journal names the prompt |
+| a start | active and ready after 2.1 s; stopped while idle, it ends in 0.3 s with 0 |
+| a wrong answer | the request for a check gets `self_check_failed`, the process ends with 9, one restart; serving again 7.4 s after the wrong answer, of which `RestartSec` is 5 s |
+| a fault that stays | three servers end with 9, then the unit stays failed, 19.5 s after the first wrong answer; the journal names the prompt |
 | a mistake in the configuration | exit code 2 and no restart |
 | a kill (SIGKILL) | back by itself, with the same answer and 444 of 445 prompt tokens from the SSD |
 | a stop under load | 8 answers under way, a grace of 5 s: all 8 are cut off and told so, exit code 0 after 5.5 s |
-| a restart | 8 conversations, half of them in the middle of an answer, a grace of 2 s: ready again after 7.5 s in one run and 14.9 s in another, in which builds kept the drive busy while the conversations were saved; all 8 go on from the SSD (3,280 of 3,288 prompt tokens) |
+| a restart | 8 conversations, half of them in the middle of an answer, a grace of 2 s: ready again after 5.3 to 17.6 s in four runs, the longer ones while builds kept the drive busy: the conversations are saved first; all 8 go on from the SSD (3,280 of 3,288 prompt tokens) |
 
 ### Is it still right?
 
@@ -486,9 +486,10 @@ was no soak because the server did not start. `--out` has `soak.json` with the v
 memory and cache series over time, `bench.json` with the clients' report, and each server's log.
 
 **What five minutes on the CPU gave** `[MEASURED-CPU: --minutes 5, a tiny model, a debug build, on a DGX Spark that was
-busy with other work]`: no error in 33,647 requests with 514,121 tokens, beside 560 clients that left or stopped reading,
-and none of 201,869 invariants broken. All 13 self-checks passed. The server's anonymous memory grew by 53 MiB, all of it
-in the first minutes: over the second half it was 2.5 MiB less. A full disk cost nobody an answer. After the restart and
-after the kill the four conversations that had an answer got the same again, and all eight had their prompts from the SSD
-but for the last token. **The 30 minutes on a device, which gate G-S1 asks for, are still to be done**, and with them the
-only word on speed.
+busy with other work]`: no error in 31,776 requests with 485,557 tokens, beside 560 clients that left or stopped reading,
+and none of 190,642 invariants broken. All 13 self-checks passed. The server's anonymous memory grew by 53 MiB, all of it
+in the first half: over the second it was 32 MiB less. A full disk cost nobody an answer. After the restart and after the
+kill the four conversations that had an answer got the same again, and all eight had their prompts from the SSD but for the
+last token. In a run of 24 s with `--disk`, on a file system of 20 GiB, the server refused six saves while that was full to
+the last byte, answered all the same, and had saved everything 30 s after there was room. **The 30 minutes on a device,
+which gate G-S1 asks for, are still to be done**, and with them the only word on speed.
