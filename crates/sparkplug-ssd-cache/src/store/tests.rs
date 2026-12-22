@@ -335,6 +335,40 @@ fn evicting_a_restore_point_keeps_the_strips_another_one_needs() {
     assert_eq!(audit(&cache).unwrap(), 6 + 1 + 4 + 1);
 }
 
+/// A transaction pins the branch point it hangs from. When making room for it evicts the only
+/// restore point below that node, the strips above stay (they are pinned) and the new records are
+/// committed below them. The next open replays those frames with no pins to go by.
+#[test]
+fn a_branch_whose_sibling_was_evicted_to_make_room_for_it_survives_a_reopen() {
+    let rig = Rig::new();
+    let mut config = cfg(10 * BLOCK);
+    // The manifest keeps its history: a rewrite would replace the frames this test is about.
+    config.manifest_slack_bytes = 1 << 20;
+    let (cache, _) = rig.open(config.clone());
+    let one = path(1, 4);
+    let mut two = one.clone();
+    two[2 * STRIDE as usize] ^= 1; // leaves the path after two strips
+    assert_eq!(spill(&cache, &one, &[32]), 1);
+    assert_eq!(spill(&cache, &two, &[32]), 1);
+    let s = cache.stats();
+    assert_eq!((s.txns_committed, s.evicted_checkpoints, s.evicted_strips), (2, 1, 2), "the two shared strips stay");
+    assert_eq!((s.live_strips, s.live_checkpoints, s.manifest_rewrites), (4, 1, 0));
+    assert_eq!((restored(&cache, &one), restored(&cache, &two)), (None, Some(32)));
+    let sorted = |cache: &SsdPrefixCache| {
+        let mut all = cache.entries();
+        all.sort_by_key(|e| e.seq);
+        all
+    };
+    let before = sorted(&cache);
+    drop(cache);
+
+    let (cache, report) = rig.open(config);
+    assert_eq!((report.strips, report.checkpoints, report.dropped_records, report.orphan_segments), (4, 1, 0, 0), "{report:?}");
+    assert_eq!(sorted(&cache), before, "a clean restart changes nothing");
+    assert_eq!(restored(&cache, &two), Some(32));
+    assert_eq!(audit(&cache).unwrap(), 5);
+}
+
 #[test]
 fn a_restore_point_in_use_is_never_evicted() {
     let rig = Rig::new();
