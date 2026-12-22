@@ -315,10 +315,11 @@ print(answer.choices[0].message.content)
 
 ## The description, and its test
 
-[`sdk/openapi.json`](../sdk/openapi.json) is OpenAPI 3.1. `x-sparkplug-extension` marks the fields and endpoints that
-OpenAI's API does not have, and `x-sparkplug-stream` says how a stream ends. The tests hold it against the real server
-in both directions: for every field, values around its limits have to be accepted or refused as the file says, and
-every reply has to be as the file describes it, with nothing in it that is not described.
+[`sdk/openapi.json`](../sdk/openapi.json) is OpenAPI 3.1. A server has it too, at `GET /openapi.json`.
+`x-sparkplug-extension` marks the fields and endpoints that OpenAI's API does not have, and `x-sparkplug-stream` says
+how a stream ends. The tests hold it against the real server in both directions: for every field, values around its
+limits have to be accepted or refused as the file says, and every reply has to be as the file describes it, with nothing
+in it that is not described.
 
 ```
 python3 -m unittest discover -s sdk/python/tests -v

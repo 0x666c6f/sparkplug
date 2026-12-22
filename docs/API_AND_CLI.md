@@ -445,6 +445,7 @@ The same contract is in [sdk/openapi.json](../sdk/openapi.json) (OpenAPI 3.1), w
 | GET | `/v1/models`, `/v1/models/{id}` | served model names |
 | GET | `/healthz` (alias `/health`) | liveness and readiness |
 | GET | `/metrics` | Prometheus text exposition |
+| GET | `/openapi.json` | this contract as OpenAPI 3.1, the file [sdk/openapi.json](../sdk/openapi.json) |
 
 Not provided in version 1: `/v1/embeddings`, Anthropic `/v1/messages` ([SPEC.md](SPEC.md) §11).
 

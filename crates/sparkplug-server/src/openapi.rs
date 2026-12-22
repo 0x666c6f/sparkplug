@@ -1,10 +1,9 @@
-//! `GET /openapi.json`: the description of this API, `sdk/openapi.json`. The file is not served yet: the path
-//! answers as one that does not exist, whatever the method.
-use axum::routing::{any, MethodRouter};
+//! `GET /openapi.json`: the description of this API, `sdk/openapi.json`. The tests of the SDK hold it against the server.
+use axum::http::header;
+use axum::routing::{get, MethodRouter};
 
-use crate::errors::ApiError;
 use crate::AppState;
 
 pub(crate) fn route() -> MethodRouter<AppState> {
-    any(|| async { ApiError::not_found() })
+    get(|| async { ([(header::CONTENT_TYPE, "application/json")], include_str!("../../../sdk/openapi.json")) })
 }

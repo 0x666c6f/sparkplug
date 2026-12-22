@@ -11,6 +11,10 @@
   },
   "servers": [
     {
+      "url": "/",
+      "description": "The server that this file comes from."
+    },
+    {
       "url": "http://127.0.0.1:8000",
       "description": "The default of `--host` and `--port`."
     }
@@ -710,6 +714,35 @@
                 }
               }
             }
+          },
+          "405": {
+            "$ref": "#/components/responses/MethodNotAllowed"
+          }
+        },
+        "x-sparkplug-extension": true
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "operationId": "getDescription",
+        "tags": [
+          "Server"
+        ],
+        "summary": "This description",
+        "responses": {
+          "200": {
+            "description": "The interface as OpenAPI 3.1.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "405": {
             "$ref": "#/components/responses/MethodNotAllowed"

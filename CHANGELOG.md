@@ -22,6 +22,8 @@ All notable changes to this project are documented in this file. The format is b
   `finished`), also for one that never ran.
 - `sparkplug-server` serves a program's own routes beside the API (`serve_with`, `router_with`), as the dashboard needs
   it, and has the text of `/metrics` for the program itself (`metrics::render`).
+- `GET /openapi.json`: a server gives its own description, for tools that know only its address. It needs the key, where
+  the server has one.
 - `--step-costs` also takes a file: the times of a machine's decode steps, which `--k-policy auto` goes by.
 - `sparkplug doctor --bundle FILE.tar.gz [--json]` reads a diagnostic bundle on any machine: the state of the server that
   it is from, what was wrong with it, and how long its last steps took.

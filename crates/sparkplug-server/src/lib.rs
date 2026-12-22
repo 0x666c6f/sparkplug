@@ -447,6 +447,7 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .route("/v1/models/{*id}", get(model))
         .route("/tokenize", post(tokenize::tokenize))
         .route("/detokenize", post(tokenize::detokenize))
+        .route("/openapi.json", openapi::route())
         // Before the layer, so that this answer too is for those who have the key.
         .method_not_allowed_fallback(method_not_allowed)
         .layer(middleware::from_fn(note_caller))
@@ -455,7 +456,6 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .route("/healthz", get(healthz))
         .route("/health", get(healthz))
         .route("/metrics", get(metrics_page))
-        .route("/openapi.json", openapi::route())
         .method_not_allowed_fallback(method_not_allowed)
         .merge(api)
         .merge(extra)

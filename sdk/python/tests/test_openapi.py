@@ -542,6 +542,7 @@ class Replies(unittest.TestCase):
         for path in [*(f"/v1/models/{name}" for name in names), *(path for path, operations in PATHS.items() if "get" in operations and "{" not in path)]:
             for method in ("GET", "HEAD"):
                 self.assertEqual(tiny.send(method, path).status, 200, f"{method} {path}")
+        self.assertEqual(tiny.send("GET", "/openapi.json").body, DESCRIPTION.read_bytes())
 
     def refusals(self) -> None:
         tiny = self.serve(tiny_fixture(), "--max-body-bytes", "20000", "--strict-requests")

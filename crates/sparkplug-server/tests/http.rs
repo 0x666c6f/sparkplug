@@ -480,6 +480,17 @@ async fn a_model_is_found_by_its_name() {
     }
 }
 
+/// Whoever has only the address of a server can ask it what it speaks.
+#[tokio::test]
+async fn the_description_of_the_interface_is_that_of_the_repository() {
+    let (status, headers, body) = call(&app(None), get("/openapi.json")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(headers.contains(&("content-type".into(), "application/json".into())), "{headers:?}");
+    assert!(body == include_str!("../../../sdk/openapi.json"), "it is another file");
+    let (status, _, body) = call(&app(Some("s3cret")), get("/openapi.json")).await;
+    assert_eq!((status, code(&body).as_str()), (StatusCode::UNAUTHORIZED, "invalid_api_key"));
+}
+
 /// A path that is known, asked in a way it does not have, says which ways it has.
 #[tokio::test]
 async fn a_wrong_method_is_a_405_that_names_the_right_one() {
