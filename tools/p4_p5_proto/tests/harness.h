@@ -139,6 +139,10 @@ typedef SpkStatus (*Launcher)(SpkRt*, const SpkExpertArgs*);
 /* Runs a launcher; anything but SPK_OK, or a work queue in a state the next call cannot use, ends the test. */
 void run(Runtime& rt, Launcher launch, Call& c, const char* what);
 
+/* A call that says its h has too little room (`chunk_rows`) must be an error that says so, before anything is
+ * written: a kernel that took it would write behind h. */
+void refused(Runtime& rt, Launcher launch, Call& c, const char* what);
+
 /* Whether two buffers hold the same bits; otherwise says where they part. */
 bool same(const Memory& a, const Memory& b, size_t bytes, const char* what);
 

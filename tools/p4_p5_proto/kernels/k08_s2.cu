@@ -544,6 +544,7 @@ SpkStatus spk_s2_experts(SpkRt* rt, const SpkExpertArgs* a, uint32_t line_rows) 
   SPK_TRY(expert_stages<X_MXFP4>(rt, a, "K08 S2", s1.e, s2.e));
   const SpkWeight& w = a->experts;
   SPK_REQUIRE(rt, packs(w), "K08 S2: experts [%u, %u] have no S2 planes", w.n, w.k);
+  SPK_REQUIRE(rt, a->chunk_rows == 0 || a->chunk_rows >= a->rows, "K08 S2: h has room for %u of %u rows", a->chunk_rows, a->rows);
   const uint8_t* const plane = (const uint8_t*)(uintptr_t)w.aux;
   s1.plane = s2.plane = plane;
   s1.plane_stride = s2.plane_stride = plane == s1.e.rec + s1.e.off_scales ? s1.e.stride : kPlane;

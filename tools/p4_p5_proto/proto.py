@@ -5,10 +5,10 @@
     proto.py mutants                   the tests on kernels with a bug put in, one at a time: every one must fail
     proto.py compile [--log FILE]      nvcc -c for sm_121a: registers, spills, stack, and the SASS lint of build.rs
 
-A tree is the kernel sources of crates/sparkplug-cuda with some of patches/ applied; the tests link one build
-of each tree they compare. Everything is made in build/ (P4P5_BUILD), nothing in the crate; two runs at once
-need two of these. Every step that loads the machine first waits for the GPU lane (/tmp/sparkplug-quiet)
-and runs at nice 15, P4P5_JOBS (6) at a time.
+A tree is the kernel sources of crates/sparkplug-cuda as they were before the two leads, with some of patches/
+applied; the tests link one build of each tree they compare. Everything is made in build/ (P4P5_BUILD), nothing in
+the crate; two runs at once need two of these. Every step that loads the machine first waits for the GPU lane
+(/tmp/sparkplug-quiet) and runs at nice 15, P4P5_JOBS (6) at a time.
 """
 import hashlib
 import os
@@ -32,6 +32,8 @@ QUIET = Path("/tmp/sparkplug-quiet")
 K06 = ["k06_experts.cu", "k06_batch.cu"]
 S2 = {"k08_s2.cu": "kernels", "k08_s2.cuh": "kernels", "sparkplug_s2.h": "include"}
 RING = {"k07_ring.cu": "kernels"}
+# The crate has these patches: they are taken out of the copy that a tree begins with.
+IN_CRATE = ["p4-ring-hook.patch", "p5-hook.patch"]
 # tree → (files of kernels/ and where they go, patches, sources, defines)
 TREES = {
     "main": ({}, [], K06, []),
@@ -72,6 +74,7 @@ MUTANTS = [
     ("wide kernel, W2: the deltas of the next quarter", "s2_kernels", "k08_s2.cu", "o.deltas = w2_deltas(d, part);", "o.deltas = w2_deltas(d, part ^ 1u);"),
     ("packing: a span of four counts as near", "s2_kernels", "k08_s2.cuh", "return hi - lo <= kSpan;", "return hi - lo <= kSpan + 1u;"),
     ("packing: deltas of W2 in the wrong order", "s2_kernels", "k08_s2.cuh", "(e[i + 8u] - lo) << 2 | (e[i + 16u] - lo) << 4", "(e[i + 8u] - lo) << 4 | (e[i + 16u] - lo) << 2"),
+    ("K08 with packed scales takes a call whose h has too little room", "s2_kernels", "k08_s2.cu", "a->chunk_rows == 0 || a->chunk_rows >= a->rows", "true"),
     ("a slot without a route counts as the first entry", "p4_compact", "k06_experts.cuh", "p.entry_of[i] = -1;", "p.entry_of[i] = 0;"),
     ("a row's slots are added from the last to the first", "p4_compact", "k06_experts.cu", "const int32_t e = entry[s];", "const int32_t e = entry[p.top_k - 1u - s];"),
     ("the slots are marked empty while the entries are mapped", "p4_compact", "k06_experts.cu", "if (STAGE == 1 && blockIdx.x == 0) mark_absent(p, tid);\n  __syncthreads();", "__syncthreads();\n  if (STAGE == 1 && blockIdx.x == 0) mark_absent(p, tid);"),
@@ -86,6 +89,7 @@ MUTANTS = [
     ("W2 of a chunk comes a step too early in the queue", "p4_order", "k07_ring.cu", "ch = first ? j : j - kLag;", "ch = first ? j : j + 1u - kLag;"),
     ("the ring's state is not set back", "p4_ring3", "k07_ring.cu", "atomicAdd(&p.st->left, 1u) + 1u == gridDim.x", "atomicAdd(&p.st->left, 1u) == gridDim.x"),
     ("the windows are added in another order", "p4_ring3", "k07_ring.cu", "for (uint32_t w = 0; w < K / kWindow; w++) {", "for (uint32_t w = K / kWindow; w-- > 0;) {"),
+    ("K08 takes a call whose h has too little room", "p4_ring3", "k06_experts.cu", "if (a->chunk_rows != 0 && a->chunk_rows < a->rows) {", "if (FMT == X_W25 && a->chunk_rows != 0 && a->chunk_rows < a->rows) {"),
 ]
 # What a launcher file exports, renamed per tree: spk_k_mxfp4_moe is main_k_mxfp4_moe in the tree main.
 EXPORTS = """spk_k_w25_decode spk_k_w25_prefill spk_k_mxfp4_moe spk_expert_batch_takes spk_expert_batch
@@ -117,8 +121,8 @@ def tree(name, where=None, edits=()):
         shutil.copytree(CRATE / d, out / d)
     for f, d in files.items():
         shutil.copy(HERE / "kernels" / f, out / d)
-    for p in patches:
-        run(["patch", "-p3", "--no-backup-if-mismatch", "-d", out, "-i", HERE / "patches" / p])
+    for p, *back in [(p, "-R") for p in IN_CRATE] + [(p,) for p in patches]:
+        run(["patch", *back, "-p3", "--no-backup-if-mismatch", "-d", out, "-i", HERE / "patches" / p])
     for file, old, new in edits:
         text = (out / "kernels" / file).read_text()
         if text.count(old) != 1:
@@ -213,10 +217,9 @@ def exhaustive(quick):
     if code:
         return out, code, dt
     rustc = shutil.which("rustc") or Path.home() / ".cargo/bin/rustc"
-    scales = subprocess.run(["git", "-C", ROOT, "show", "94b5fef:crates/sparkplug-mxfp4s2/src/scales.rs"], capture_output=True, text=True)
-    if scales.returncode or not Path(rustc).exists():
-        return out + "SKIPPED: the comparison with ADR-013's code needs commit 94b5fef and rustc\n", 0, dt
-    (BUILD / "scales.rs").write_text(scales.stdout)
+    if not Path(rustc).exists():
+        return out + "SKIPPED: the comparison with ADR-013's code needs rustc\n", 0, dt
+    shutil.copy(ROOT / "crates/sparkplug-mxfp4s2/src/scales.rs", BUILD / "scales.rs")
     shutil.copy(HERE / "tests/s2_cross.rs", BUILD / "s2_cross.rs")
     run([rustc, "--edition", "2021", "-O", "-o", BUILD / "s2_cross", BUILD / "s2_cross.rs"])
     more, code, more_dt = execute(BUILD / "s2_cross", BUILD / "rows.bin", BUILD / "packed.bin")

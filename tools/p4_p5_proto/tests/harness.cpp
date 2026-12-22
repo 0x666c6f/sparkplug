@@ -63,6 +63,15 @@ void run(Runtime& rt, Launcher launch, Call& c, const char* what) {
   for (size_t i = 0; i < rt.next.bytes(); i++) CHECK(i / SPK_EXPERT_NEXT_BYTES == 1 || rt.next.as()[i] == 0, "%s left byte %zu of the queues at another value than zero", what, i);
 }
 
+void refused(Runtime& rt, Launcher launch, Call& c, const char* what) {
+  c.scribble();
+  const SpkStatus s = launch(&rt.rt, &c.args);
+  CHECK(s != SPK_OK, "%s: taken with room in h for %u of %u rows", what, c.args.chunk_rows, c.args.rows);
+  CHECK(strstr(rt.rt.err, "room"), "%s: refused for another reason: %s", what, rt.rt.err);
+  for (const Memory* m : {&c.h, &c.y, &c.out})
+    for (size_t i = 0; i < m->bytes(); i++) CHECK(m->as()[i] == 0xC5, "%s: refused after something was written", what);
+}
+
 bool same(const Memory& a, const Memory& b, size_t bytes, const char* what) {
   if (memcmp(a.as(), b.as(), bytes) == 0) return true;
   size_t n = 0, first = bytes;

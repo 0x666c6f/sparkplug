@@ -4,10 +4,10 @@
     savings.py                 print the tables
     savings.py --check FILE    exit 1 unless FILE has every table as it is printed here
 
-Bytes are what the layouts say. How many experts a step reads is a model [ESTIMATE]: a row of one text picks 8.46
-of a layer's 512 experts, all of them from 92 equally likely ones (STUDY.md §2.3, §3.6); different texts have
-different 92, which come from a pool of 150 (docs/KERNEL_LAB.md §3.4 on feat/w6-1-integration). Milliseconds are
-bytes at 225 GB/s [ROOFLINE].
+Bytes are what the layouts say. How many different experts of a layer a step reads was counted on real text for
+1 × 3 and 8 × 2 rows [MEASURED: docs/KERNEL_LAB.md §3.4]. For other steps it is that section's fit
+[ESTIMATE]: a row picks 8.46 of the 512, the rows of one text from 55 equally likely ones, and those of all texts lie
+among 112. Milliseconds are bytes at 225 GB/s [ROOFLINE].
 """
 import argparse
 import math
@@ -15,7 +15,8 @@ import sys
 from pathlib import Path
 
 MID, LAT, EXPERTS, LAYERS, TOP_K = 4096, 768, 512, 28, 10  # trunk layers with experts; the drafter has one more
-MEAN_ROUTES, LIKELY, POOL = 8.46, 92, 150
+MEAN_ROUTES, LIKELY, POOL = 8.46, 55, 112
+COUNTED = {(1, 3): 19.3, (8, 2): 75.2}  # (streams, rows) → different experts a layer
 BANDWIDTH = 225e9
 
 WEIGHTS = 2 * MID * LAT  # of an expert: W1 [4096, 768] and W2 [768, 4096]
@@ -34,7 +35,7 @@ assert (S2_W1 + S2_W2, SAVED) == (58_112, 138_496)
 
 
 def experts_read(texts, rows):
-    """Different experts of a layer for `texts` streams of `rows` rows each."""
+    """Different experts of a layer for `texts` streams of `rows` rows each, by the fit."""
     hit = LIKELY / POOL * (1 - math.exp(-rows * MEAN_ROUTES / LIKELY))
     return POOL * (1 - (1 - hit) ** texts)
 
@@ -59,17 +60,16 @@ def steps():
     rows = []
     for name, texts, n in [
         ("c1, K = 2: 1 × 3", 1, 3),
-        ("c4, K = 1: 4 × 2, one text", 1, 8),
-        ("c4: 4 × 2, different texts", 4, 2),
-        ("c8, K = 1: 8 × 2, one text", 1, 16),
-        ("c8: 8 × 2, different texts", 8, 2),
-        ("c8, `--mtp-full-batch 8`: 8 × 3, different texts", 8, 3),
+        ("c4, K = 1: 4 × 2", 4, 2),
+        ("c8, K = 1: 8 × 2, and each of c16's two programs", 8, 2),
+        ("c8, `--mtp-full-batch 8`: 8 × 3", 8, 3),
         ("a prefill pass that needs every expert", None, None),
     ]:
-        read = EXPERTS if texts is None else experts_read(texts, n)
+        counted = COUNTED.get((texts, n))
+        read = EXPERTS if texts is None else counted or experts_read(texts, n)
         mb = {f: read * LAYERS * sum(b) / 1e6 for f, b in FORMATS.items()}
         saved = read * LAYERS * SAVED
-        rows.append([name, f"{read:.0f}" if texts is None else f"{read:.1f}", *(f"{v:,.0f}" for v in mb.values()), f"{saved / 1e6:,.1f}", f"{saved / BANDWIDTH * 1e3:.2f}"])
+        rows.append([name, f"{read:.0f}" if texts is None else f"{read:.1f} {'counted' if counted else 'fit'}", *(f"{v:,.0f}" for v in mb.values()), f"{saved / 1e6:,.1f}", f"{saved / BANDWIDTH * 1e3:.2f}"])
     return table(["Step: streams × rows", "Experts a layer", *(f"{f}, MB" for f in FORMATS), "S2 saves, MB", "ms at 225 GB/s"], rows)
 
 

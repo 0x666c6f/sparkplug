@@ -54,9 +54,28 @@ static void compare(uint32_t seed, int rounding, int sms, int resident, const st
      resident, rounding);
 }
 
+/* A call with fewer slots in h than it has routes is the ring's, and where they are too few for a ring or the
+ * experts are not W25, an error. */
+static void too_little_room() {
+  Runtime rt;
+  Rng rng(91);
+  const Experts w25(W25, 4, rng), fp4(MXFP4, 4, rng);
+  const struct { const char* what; const Experts& x; Launcher launch; uint32_t rows; } calls[] = {
+      {"K06, one stream", w25, ring_k_w25_decode, 3},   {"K06, eight streams", w25, ring_k_w25_decode, 16}, {"K07, a short pass", w25, ring_k_w25_prefill, 8},
+      {"K07, a long pass", w25, ring_k_w25_prefill, 240}, {"K08, a step", fp4, ring_k_mxfp4_moe, 3},          {"K08, a pass", fp4, ring_k_mxfp4_moe, 40},
+  };
+  for (const auto& c : calls) {
+    const Groups g(random_routes(rng, c.rows, 10, c.x.n, 1, c.x.n, false), c.x.n, c.rows, 10);
+    Call a(c.x, g, rng, false);
+    a.args.chunk_rows = min(c.rows - 1, (ring_expert_ring_slots() - 1) / 10);
+    refused(rt, c.launch, a, c.what);
+  }
+  ok("K06, K07 and K08 refuse a call whose h has too little room, before they write");
+}
+
 int main(int argc, char** argv) {
   const bool quick = argc > 1 && !strcmp(argv[1], "--quick");
-  std::vector<std::function<void()>> parts;
+  std::vector<std::function<void()>> parts = {too_little_room};
   if (quick) {
     for (uint32_t seed = 1; seed <= 6; seed++) parts.push_back([=] { compare(seed, seed % 3, 2 + seed % 4, 5, {5, 100, 3, 17, 0, 9, 2, 30}, 240, 10, "a few chunks"); });
   } else {

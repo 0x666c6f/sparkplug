@@ -1,4 +1,4 @@
-//! ADR-013's own packing (`crates/sparkplug-mxfp4s2/src/scales.rs` at 94b5fef, taken from git by proto.py)
+//! ADR-013's own packing (`crates/sparkplug-mxfp4s2/src/scales.rs`, copied here by proto.py)
 //! over the rows s2_exhaustive wrote: words, bases and delta bytes must be the ones k08_s2.cuh made.
 #[path = "scales.rs"]
 #[allow(dead_code)]

@@ -13,18 +13,20 @@ index 1315831..cff98b8 100644
  } SpkExpertArgs;
  
 diff --git a/crates/sparkplug-cuda/kernels/k06_experts.cu b/crates/sparkplug-cuda/kernels/k06_experts.cu
-index 045f6fb..3b95560 100644
+index 045f6fb..4e38f97 100644
 --- a/crates/sparkplug-cuda/kernels/k06_experts.cu
 +++ b/crates/sparkplug-cuda/kernels/k06_experts.cu
-@@ -1004,6 +1004,8 @@ SpkStatus launch_experts(SpkRt* rt, const SpkExpertArgs* a, const char* what, ui
-   } else if (a->rows <= 8u) {
-     SPK_TRY((launch_stage<FMT, 1, 1>(rt, p1, what)));
-     SPK_TRY((launch_stage<FMT, 2, 1>(rt, p2, what)));
-+  } else if (FMT == X_W25 && a->chunk_rows != 0 && a->chunk_rows < a->rows) { /* h has no slot for every route: k07_ring.cu */
+@@ -990,6 +990,10 @@ static bool lines_fit(const ExpP& w1, const ExpP& w2) {
+ 
+ template <int FMT>
+ SpkStatus launch_experts(SpkRt* rt, const SpkExpertArgs* a, const char* what, uint32_t line_rows) {
++  if (a->chunk_rows != 0 && a->chunk_rows < a->rows) { /* h has no slot for every route: a pass for k07_ring.cu, or an error */
++    SPK_REQUIRE(rt, FMT == X_W25, "%s: h has room for %u of %u rows", what, a->chunk_rows, a->rows);
 +    return spk_expert_ring(rt, a, (char*)rt->expert_next + 4u * SPK_EXPERT_NEXT_BYTES);
-   } else if (FMT == X_W25 && xg_fits(p1, p2)) {
-     SPK_TRY(launch_gemm<1>(rt, p1));
-     SPK_TRY(launch_gemm<2>(rt, p2));
++  }
+   ExpP p1, p2;
+   SPK_TRY(expert_stages<FMT>(rt, a, what, p1, p2));
+   if (a->rows <= line_rows && lines_fit<FMT>(p1, p2)) {
 diff --git a/crates/sparkplug-cuda/kernels/k06_experts.cuh b/crates/sparkplug-cuda/kernels/k06_experts.cuh
 index 279ccc3..3cfe39e 100644
 --- a/crates/sparkplug-cuda/kernels/k06_experts.cuh
@@ -42,35 +44,38 @@ index 279ccc3..3cfe39e 100644
 +
  #endif
 diff --git a/crates/sparkplug-cuda/shim/rt.cpp b/crates/sparkplug-cuda/shim/rt.cpp
-index e031f70..b10c7d1 100644
+index e031f70..055bd10 100644
 --- a/crates/sparkplug-cuda/shim/rt.cpp
 +++ b/crates/sparkplug-cuda/shim/rt.cpp
-@@ -186,8 +186,8 @@ extern "C" SpkStatus spk_rt_create(uint32_t flags, SpkRt** out) {
+@@ -186,8 +186,10 @@ extern "C" SpkStatus spk_rt_create(uint32_t flags, SpkRt** out) {
      }
    }
    if (e == cudaSuccess) {
 -    e = cudaMalloc(&rt->expert_next, 4u * SPK_EXPERT_NEXT_BYTES);
 -    if (e == cudaSuccess) e = cudaMemset(rt->expert_next, 0, 4u * SPK_EXPERT_NEXT_BYTES);
 +    e = cudaMalloc(&rt->expert_next, 4u * SPK_EXPERT_NEXT_BYTES + SPK_EXPERT_RING_BYTES);
-+    if (e == cudaSuccess) e = cudaMemset(rt->expert_next, 0, 4u * SPK_EXPERT_NEXT_BYTES + SPK_EXPERT_RING_BYTES);
++    /* On a stream of the launches and waited for: nothing orders the default stream before the first of them. */
++    if (e == cudaSuccess) e = cudaMemsetAsync(rt->expert_next, 0, 4u * SPK_EXPERT_NEXT_BYTES + SPK_EXPERT_RING_BYTES, rt->stream);
++    if (e == cudaSuccess) e = cudaStreamSynchronize(rt->stream);
      if (e != cudaSuccess) {
        cudaFree(rt->expert_next);
        cudaFree(rt->linear_parts[0]);
 diff --git a/crates/sparkplug-cuda/shim/rt_internal.h b/crates/sparkplug-cuda/shim/rt_internal.h
-index 0e8b333..888b9cd 100644
+index 0e8b333..a9e70fc 100644
 --- a/crates/sparkplug-cuda/shim/rt_internal.h
 +++ b/crates/sparkplug-cuda/shim/rt_internal.h
-@@ -44,7 +44,8 @@ struct SpkRt {
+@@ -44,7 +44,9 @@ struct SpkRt {
     * two launches, one buffer per lane. Device memory, SPK_LINEAR_PARTS_BYTES each. */
    void*        linear_parts[2];
    /* K06's work queues (k06_experts.cu, k_expert_line): the next item of a stage, per lane and stage,
 -   * SPK_EXPERT_NEXT_BYTES apart. A stage's launch leaves the other stage's at zero. */
 +   * SPK_EXPERT_NEXT_BYTES apart. A stage's launch leaves the other stage's at zero. Behind the four,
-+   * the state of K07's ring (k07_ring.cu), SPK_EXPERT_RING_BYTES, zero between launches. */
++   * the state of K07's ring (k07_ring.cu), SPK_EXPERT_RING_BYTES, zero between launches: one for both
++   * lanes, which never run two rings at once (these would share h as well). */
    void*        expert_next;
    char         err[512];
    /* SPARKPLUG_KERNEL_TRACE (rt.cpp): wall time per kernel name. */
-@@ -60,6 +61,7 @@ struct SpkRt {
+@@ -60,6 +62,7 @@ struct SpkRt {
  };
  
  #define SPK_EXPERT_NEXT_BYTES 128

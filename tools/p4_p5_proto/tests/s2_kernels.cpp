@@ -203,9 +203,25 @@ static void too_many_far() {
   ok("%u far rows of W1 in one expert: not usable, and nothing is installed", st.most_w1_far);
 }
 
+/* With packed scales too, a call whose h has too little room is an error: up to eight rows, and above. */
+static void too_little_room() {
+  Runtime rt;
+  Rng rng(61);
+  const Experts x(MXFP4, 4, rng, {0.1, false});
+  const Pair p(rt, x);
+  for (uint32_t rows : {3u, 16u}) {
+    const Groups g(random_routes(rng, rows, 4, x.n, 1, x.n, false), x.n, rows, 4);
+    Call a(p.plain, g, rng, false);
+    a.args.experts = p.weight(false);
+    a.args.chunk_rows = rows - 1;
+    refused(rt, s2_k_mxfp4_moe, a, "K08 with packed scales");
+  }
+  ok("K08 with packed scales refuses a call whose h has too little room, before it writes");
+}
+
 int main(int argc, char** argv) {
   const bool quick = argc > 1 && !strcmp(argv[1], "--quick");
-  std::vector<std::function<void()>> parts;
+  std::vector<std::function<void()>> parts = {too_little_room};
   if (quick) {
     for (uint32_t rows : {1u, 3u, 9u}) parts.push_back([=] { windows(0, rows, 6); });
   } else {
