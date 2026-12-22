@@ -20,7 +20,7 @@ use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::speculation::{program_rows, Operands};
 use sparkplug_core::state::MAX_PASS_CHECKPOINTS;
 use sparkplug_core::telemetry::MemInfo;
-use sparkplug_core::{Limits, ModelArch};
+use sparkplug_core::{Limits, ModelArch, WeightStore};
 use sparkplug_format::reader::{MmapStore, OpenOptions, ResidencyPolicy};
 use sparkplug_format::tables::SECTION_HOT;
 
