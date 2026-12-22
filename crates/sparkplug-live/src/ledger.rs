@@ -1,0 +1,569 @@
+//! The ledger: a row for everything the server holds, and whether it grows.
+//!
+//! What the engine takes it takes once, before its first request, by the formulas that `sparkplug doctor` plans with. After that only
+//! the use of those rows moves, and the memory of the process.
+use std::collections::{BTreeMap, VecDeque};
+use std::ops::Range;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde::Serialize;
+use sparkplug_core::backend::{SpkSlotView, SpkStepCtl, SPK_STAGING_BYTES};
+use sparkplug_core::state::MAX_PASS_CHECKPOINTS;
+use sparkplug_core::{Limits, ModelArch, StateGeometry};
+
+use crate::host::{Machine, Process};
+use crate::prom::Page;
+use crate::rates::SECOND;
+use crate::schema::{EngineFacts, Memory, MemoryRow, Place, SlotUse, Vram, SCHEMA};
+
+/// What the CUDA shim allocates beside the engine's buffers.
+const SHIM_BYTES: u64 = 8_131_088;
+const MIB: f64 = (1 << 20) as f64;
+
+/// A part of a file that is read through the page cache: `artifact_cache`, or a table that stays in its file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileRow {
+    pub id: String,
+    pub path: PathBuf,
+    pub range: Range<u64>,
+}
+
+/// What the engine allocates at its start.
+#[derive(Clone)]
+pub struct MemoryPlan {
+    arch: Arc<dyn ModelArch>,
+    payload_span: u64,
+    on_device: bool,
+    slots: u32,
+    checkpoint_budget: u64,
+    limits: Limits,
+    /// `MemAvailable` before the first allocation. Without it nobody can say what else took memory since.
+    pub available_before: Option<u64>,
+    /// How much of them is in memory is only counted with `profile_mem`.
+    pub files: Vec<FileRow>,
+}
+
+/// The rows of a plan in bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Parts {
+    weights: u64,
+    kv: u64,
+    rings: u64,
+    checkpoints: u64,
+    pass_records: u64,
+    scratch: Vec<(String, u64)>,
+    control: u64,
+}
+
+impl Parts {
+    fn scratch(&self) -> u64 {
+        self.scratch.iter().map(|b| b.1).sum()
+    }
+
+    fn total(&self) -> u64 {
+        self.weights + self.kv + self.rings + self.checkpoints + self.pass_records + self.scratch() + self.control
+    }
+}
+
+impl MemoryPlan {
+    /// `payload_span` is that of the artifact, `limits` are those the engine sizes its scratch by. `on_device` says that the engine runs
+    /// on the GPU with a copy of the weights; the reference backend has its rows in the process and reads the weights from the file.
+    pub fn new(arch: Arc<dyn ModelArch>, payload_span: u64, on_device: bool, slots: u32, checkpoint_budget: u64, limits: Limits) -> MemoryPlan {
+        MemoryPlan { arch, payload_span, on_device, slots, checkpoint_budget, limits, available_before: None, files: vec![] }
+    }
+
+    pub(crate) fn geometry(&self) -> StateGeometry {
+        self.arch.state_geometry()
+    }
+
+    pub(crate) fn on_device(&self) -> bool {
+        self.on_device
+    }
+
+    fn parts(&self, slots: u32, max_context: u32) -> Parts {
+        let g = self.arch.state_geometry();
+        let (n, record) = (slots.max(1) as u64, g.recurrent_bytes.max(1));
+        let records = |n: u64| if g.recurrent_bytes > 0 { n * record } else { 0 };
+        let entries = self.limits.max_step_entries.clamp(1, slots.max(1));
+        let limits = Limits { max_step_entries: entries, max_context, ..self.limits };
+        Parts {
+            weights: self.payload_span,
+            kv: n * g.kv_layers as u64 * max_context as u64 * (g.kv_row_bytes + g.index_key_bytes) as u64,
+            rings: n * g.ring_entries.max(1) as u64 * record,
+            checkpoints: records((self.checkpoint_budget / record).max(4)),
+            // Those that a pass over a prompt writes, and the empty one.
+            pass_records: records(MAX_PASS_CHECKPOINTS as u64 + 1),
+            scratch: self.arch.scratch_plan(&limits).buffers,
+            control: entries as u64 * (SpkStepCtl::BYTES + SpkSlotView::BYTES) as u64 + (limits.max_prefill_rows as u64 + 1) * 4 + 16,
+        }
+    }
+}
+
+/// What the rows are filled from.
+pub(crate) struct Readings<'a> {
+    pub machine: Machine,
+    pub process: Process,
+    pub vram: Option<Vram>,
+    pub page: &'a Page,
+    /// Bytes of the checkpoints that the pool keeps.
+    pub checkpoints: u64,
+    pub leased: u32,
+    pub slots: Vec<SlotUse>,
+    /// Bytes in memory of each of the plan's files, where that was counted.
+    pub cached: &'a [Option<u64>],
+}
+
+pub(crate) struct Ledger {
+    plan: MemoryPlan,
+    parts: Parts,
+    /// Bytes of the tensors, which are less than the span they lie in.
+    tensors: u64,
+    ring_per_slot: u64,
+    trend: Trend,
+    next_minute: u64,
+    worked: bool,
+}
+
+impl Ledger {
+    pub fn new(plan: MemoryPlan, facts: &EngineFacts, tensors: u64) -> Ledger {
+        let parts = plan.parts(plan.slots, plan.limits.max_context);
+        Ledger { plan, parts, tensors, ring_per_slot: facts.ring_bytes_per_slot, trend: Trend::default(), next_minute: 0, worked: false }
+    }
+
+    /// Bytes that the engine reserved outside the process, the pinned buffer included.
+    fn reserved(&self) -> u64 {
+        if self.plan.on_device {
+            self.parts.total() + SHIM_BYTES + SPK_STAGING_BYTES
+        } else {
+            0
+        }
+    }
+
+    fn rows(&self, r: &Readings) -> Vec<MemoryRow> {
+        let p = &self.parts;
+        let place = if self.plan.on_device { Place::Device } else { Place::Host };
+        let row = |id: &str, place, reserved_bytes, used_bytes| MemoryRow { id: id.into(), place, reserved_bytes, used_bytes };
+        let all = |id: &str, place, bytes| row(id, place, bytes, Some(bytes));
+        let mut out = vec![
+            if self.plan.on_device { row("weights", place, p.weights, Some(self.tensors)) } else { row("weights", Place::PageCache, p.weights, None) },
+            row("kv", place, p.kv, Some(r.slots.iter().map(|s| s.kv_bytes).sum())),
+            row("rings", place, p.rings, Some(r.leased as u64 * self.ring_per_slot)),
+            row("checkpoints", place, p.checkpoints, Some(r.checkpoints)),
+            all("pass_records", place, p.pass_records),
+            all("scratch", place, p.scratch()),
+            all("control", place, p.control),
+        ];
+        if self.plan.on_device {
+            out.extend([all("shim", Place::Device, SHIM_BYTES), all("staging", Place::Host, SPK_STAGING_BYTES)]);
+        }
+        out.push(row("host_anon", Place::Host, 0, Some(r.process.anonymous)));
+        let tiers = [
+            ("prefix_ram", Place::Host, ["sparkplug_ram_tier_budget_bytes", RAM_TIER_USED]),
+            ("prefix_ssd", Place::Ssd, ["sparkplug_ssd_prefix_cache_budget_bytes", "sparkplug_ssd_prefix_cache_live_bytes"]),
+        ];
+        for (id, place, [budget, used]) in tiers {
+            if let Some(budget) = r.page.get(budget).filter(|b| *b > 0.0) {
+                out.push(row(id, place, budget as u64, r.page.get(used).map(|v| v as u64)));
+            }
+        }
+        for (i, f) in self.plan.files.iter().enumerate() {
+            out.push(row(&f.id, Place::PageCache, f.range.end - f.range.start, r.cached.get(i).copied().flatten()));
+        }
+        out
+    }
+
+    /// The fall of `MemAvailable` since before the first allocation that no row explains: what CUDA and its graphs took, the driver,
+    /// and every other program on the machine.
+    fn unexplained(&self, r: &Readings) -> Option<i64> {
+        // A GPU with memory of its own holds the engine's rows there.
+        let device = if r.vram.is_some() { SPK_STAGING_BYTES.min(self.reserved()) } else { self.reserved() };
+        Some(self.plan.available_before? as i64 - r.machine.available as i64 - device as i64 - r.process.anonymous as i64)
+    }
+
+    pub fn memory(&self, r: Readings) -> Memory {
+        Memory {
+            total_bytes: r.machine.total,
+            available_bytes: r.machine.available,
+            page_cache_bytes: r.machine.page_cache,
+            dirty_bytes: r.machine.dirty,
+            swap_free_bytes: r.machine.swap_free,
+            pressure_avg10: r.machine.pressure,
+            rows: self.rows(&r),
+            unexplained_bytes: self.unexplained(&r),
+            host_trend_bytes_per_h: self.trend.per_hour(),
+            vram: r.vram,
+            slots: r.slots,
+        }
+    }
+
+    /// Takes down one value a minute for the trend. `worked` says that requests have come. The memory of the reference backend lies in
+    /// the process and grows as it is first used, which is no leak: nothing is taken down for it.
+    pub fn second(&mut self, now: u64, r: &Readings, worked: bool) {
+        let first = worked && !self.worked;
+        if !self.plan.on_device || self.next_minute > now && !first {
+            return;
+        }
+        (self.worked, self.next_minute) = (worked, now + 60 * SECOND);
+        let tier = r.page.get(RAM_TIER_USED).unwrap_or(0.0);
+        self.trend.push(r.process.anonymous as f64 - tier, self.unexplained(r).map(|b| b as f64), worked);
+    }
+
+    pub fn leak(&self) -> Leak {
+        self.trend.leak()
+    }
+
+    /// Whether the start left the machine less than a twentieth of its memory: the memory that was free, and what it took.
+    pub fn tight_start(&self, total: u64) -> Option<(u64, u64)> {
+        let needed = self.parts.total() + total / 20;
+        self.plan.available_before.map(|free| (free, needed)).filter(|(free, needed)| free < needed)
+    }
+
+    /// `/debug/memory`: the rows, the scratch by buffer, and what other settings would leave room for.
+    pub fn json(&self, memory: &Memory, mappings: &[(String, u64)]) -> String {
+        #[derive(Serialize)]
+        struct Fits {
+            /// At the context of now, and at the slots of now.
+            slots: Option<u32>,
+            max_context: Option<u32>,
+        }
+        #[derive(Serialize)]
+        struct Page<'a> {
+            schema: u32,
+            memory: &'a Memory,
+            planned_bytes: u64,
+            available_before_bytes: Option<u64>,
+            one_more_slot_bytes: u64,
+            fits: Fits,
+            scratch: BTreeMap<&'a str, u64>,
+            mappings: BTreeMap<&'a str, u64>,
+        }
+        let (slots, context) = (self.plan.slots, self.plan.limits.max_context);
+        // What a new start would find: what is available now, and what this one would give back.
+        let free = memory.available_bytes + self.reserved();
+        let fits = |slots, context| self.plan.parts(slots, context).total() + memory.total_bytes / 20 <= free;
+        let longest = self.plan.arch.spec().max_context / 1024;
+        let page = Page {
+            schema: SCHEMA,
+            memory,
+            planned_bytes: self.parts.total(),
+            available_before_bytes: self.plan.available_before,
+            one_more_slot_bytes: (self.parts.kv + self.parts.rings) / slots.max(1) as u64,
+            fits: Fits { slots: (1..=64).rev().find(|&n| fits(n, context)), max_context: (1..=longest).rev().map(|k| k * 1024).find(|&c| fits(slots, c)) },
+            scratch: self.parts.scratch.iter().map(|(name, bytes)| (name.as_str(), *bytes)).collect(),
+            mappings: mappings.iter().map(|(name, bytes)| (name.as_str(), *bytes)).collect(),
+        };
+        serde_json::to_string(&page).unwrap_or_default()
+    }
+}
+
+const RAM_TIER_USED: &str = "sparkplug_ram_tier_used_bytes";
+
+/// The memory of the process, as the leak rule sees it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct Leak {
+    /// Growth in half an hour by the median slope, and whether four of five pairs of minutes rise.
+    pub half_hour: Option<(f64, bool)>,
+    /// Growth since the first request.
+    pub since_first: Option<f64>,
+    /// The same of what no row explains, while four of five pairs rise: another program that starts takes its memory once.
+    pub machine: Option<f64>,
+}
+
+impl Leak {
+    /// The limits of the soak test, so that both judge alike.
+    pub const HALF_HOUR: f64 = 64.0 * MIB;
+    pub const SINCE_FIRST: f64 = 256.0 * MIB;
+    pub const MACHINE: f64 = 512.0 * MIB;
+}
+
+/// One value a minute over half an hour.
+#[derive(Debug, Default)]
+struct Series {
+    minutes: VecDeque<f64>,
+    /// As it was when the first request came.
+    first: Option<f64>,
+    last: f64,
+    /// The median of the slopes of all pairs, and the share of pairs that rise.
+    slope: Option<(f64, f64)>,
+}
+
+impl Series {
+    const MINUTES: usize = 30;
+    /// Fewer values give no trend.
+    const ENOUGH: usize = 10;
+
+    fn push(&mut self, v: f64, working: bool) {
+        if working && self.first.is_none() {
+            self.first = Some(self.minutes.back().copied().unwrap_or(v));
+        }
+        if self.minutes.len() > Self::MINUTES {
+            self.minutes.pop_front();
+        }
+        self.minutes.push_back(v);
+        self.last = v;
+        self.slope = (self.minutes.len() >= Self::ENOUGH).then(|| {
+            let m = &self.minutes;
+            let mut all: Vec<f64> = (0..m.len()).flat_map(|b| (0..b).map(move |a| (m[b] - m[a]) / (b - a) as f64)).collect();
+            all.sort_by(f64::total_cmp);
+            let rising = all.iter().filter(|s| **s > 0.0).count();
+            ((all[(all.len() - 1) / 2] + all[all.len() / 2]) / 2.0, rising as f64 / all.len() as f64)
+        });
+    }
+
+    fn rises(&self) -> bool {
+        self.minutes.len() > Self::MINUTES && self.slope.is_some_and(|(_, rising)| rising >= 0.8)
+    }
+
+    fn since_first(&self) -> Option<f64> {
+        Some(self.last - self.first?)
+    }
+}
+
+#[derive(Debug, Default)]
+struct Trend {
+    host: Series,
+    machine: Series,
+}
+
+impl Trend {
+    fn push(&mut self, host: f64, unexplained: Option<f64>, working: bool) {
+        self.host.push(host, working);
+        if let Some(bytes) = unexplained {
+            self.machine.push(bytes, working);
+        }
+    }
+
+    fn per_hour(&self) -> Option<f64> {
+        self.host.slope.map(|(per_minute, _)| 60.0 * per_minute)
+    }
+
+    fn leak(&self) -> Leak {
+        let half_hour = self.host.slope.filter(|_| self.host.minutes.len() > Series::MINUTES);
+        Leak {
+            half_hour: half_hour.map(|(per_minute, _)| (per_minute * Series::MINUTES as f64, self.host.rises())),
+            since_first: self.host.since_first(),
+            machine: self.machine.since_first().filter(|_| self.machine.rises()),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::model::tests::{facts, GEOMETRY, PAYLOAD_SPAN};
+    use serde_json::Value;
+    use sparkplug_core::backend::SPK_MAX_ENTRIES;
+    use sparkplug_core::weights::WeightStore;
+    use sparkplug_core::{ArchError, ArchId, ArchSpec, BoundArch, RecipeId, ScratchMap, ScratchPlan, TensorReq};
+
+    /// The stock model as far as its memory goes. Its scratch is made up, but grows with the same settings as the real one.
+    struct Stock(ArchSpec);
+
+    fn stock() -> Arc<dyn ModelArch> {
+        let spec = crate::testing::arch().spec().clone();
+        Arc::new(Stock(ArchSpec { max_context: 131_072, n_blocks: 40, max_k: 2, ..spec }))
+    }
+
+    impl ModelArch for Stock {
+        fn id(&self) -> ArchId {
+            ArchId::NEMOCHONK_NANO
+        }
+        fn spec(&self) -> &ArchSpec {
+            &self.0
+        }
+        fn required_tensors(&self, _: RecipeId) -> Vec<TensorReq> {
+            vec![]
+        }
+        fn state_geometry(&self) -> StateGeometry {
+            GEOMETRY
+        }
+        fn scratch_plan(&self, l: &Limits) -> ScratchPlan {
+            let rows = l.max_prefill_rows.max(l.max_step_entries * l.max_step_rows) as u64;
+            ScratchPlan { buffers: vec![("streams".into(), rows * 300_000), ("idx_scores".into(), 256 * l.max_context as u64)] }
+        }
+        fn bind(&self, _: &dyn WeightStore, _: &ScratchMap, _: RecipeId) -> Result<Box<dyn BoundArch>, ArchError> {
+            unreachable!("nothing runs")
+        }
+    }
+
+    /// The flags of `serve` that its memory depends on.
+    #[derive(Clone, Copy)]
+    struct Flags {
+        slots: u32,
+        max_concurrency: u32,
+        step_batch: u32,
+        max_context: u32,
+        checkpoint_budget: u64,
+        max_prefill_rows: u32,
+    }
+    const DEFAULTS: Flags = Flags { slots: 8, max_concurrency: 8, step_batch: 8, max_context: 131_072, checkpoint_budget: 4 << 30, max_prefill_rows: 8_192 };
+
+    /// `Plan::new` of the doctor (`crates/sparkplug-cli/src/doctor.rs` on feat/w6-cli), word for word but for the names of its
+    /// arguments: weights, slots, checkpoints, scratch.
+    fn doctor(arch: &dyn ModelArch, payload_span: u64, a: &Flags) -> [u64; 4] {
+        let (geometry, spec) = (arch.state_geometry(), arch.spec());
+        let (slots, record) = (a.slots.max(1), geometry.recurrent_bytes.max(1));
+        let kv = geometry.kv_layers as u64 * a.max_context as u64 * (geometry.kv_row_bytes + geometry.index_key_bytes) as u64;
+        // The records of the budget, those a prefill pass writes, and the empty one.
+        let records = (a.checkpoint_budget / record).max(4) + MAX_PASS_CHECKPOINTS as u64 + 1;
+        let entries = a.step_batch.min(SPK_MAX_ENTRIES).clamp(1, a.max_concurrency.min(slots).max(1));
+        let limits =
+            Limits { max_prefill_rows: a.max_prefill_rows, max_step_rows: 1 + spec.max_k as u32, max_step_entries: entries, max_context: a.max_context };
+        let control = entries as u64 * (SpkStepCtl::BYTES + SpkSlotView::BYTES) as u64 + (a.max_prefill_rows as u64 + 1) * 4 + 16;
+        [
+            payload_span,
+            slots as u64 * (kv + geometry.ring_entries.max(1) as u64 * record),
+            if geometry.recurrent_bytes > 0 { records * record } else { 0 },
+            arch.scratch_plan(&limits).total() + control,
+        ]
+    }
+
+    fn plan(arch: Arc<dyn ModelArch>, payload_span: u64, a: &Flags) -> MemoryPlan {
+        let entries = a.step_batch.min(SPK_MAX_ENTRIES).clamp(1, a.max_concurrency.min(a.slots).max(1));
+        let max_step_rows = 1 + arch.spec().max_k as u32;
+        let limits = Limits { max_prefill_rows: a.max_prefill_rows, max_step_rows, max_step_entries: entries, max_context: a.max_context };
+        MemoryPlan::new(arch, payload_span, true, a.slots, a.checkpoint_budget, limits)
+    }
+
+    /// The plan of the stock model with so many slots, made when 120 GiB were free.
+    pub(crate) fn stock_plan(slots: u32) -> MemoryPlan {
+        MemoryPlan { available_before: Some(120 << 30), ..plan(stock(), PAYLOAD_SPAN, &Flags { slots, ..DEFAULTS }) }
+    }
+
+    fn ledger(plan: MemoryPlan) -> Ledger {
+        Ledger::new(plan, &facts(), 31_754_837_438)
+    }
+
+    fn readings(page: &Page) -> Readings<'_> {
+        Readings {
+            machine: Machine { total: 128 << 30, available: 70 << 30, ..Default::default() },
+            process: Process { anonymous: 400 << 20, ..Default::default() },
+            vram: None,
+            page,
+            checkpoints: 28_409_856 * 3,
+            leased: 2,
+            slots: vec![SlotUse { request: Some(1), active: true, kv_bytes: 5_940 * 100 }, SlotUse::default()],
+            cached: &[],
+        }
+    }
+
+    #[test]
+    fn the_device_rows_are_the_doctors_plan_to_the_byte() {
+        let small = Flags { slots: 3, max_concurrency: 2, step_batch: 8, max_context: 16_384, checkpoint_budget: 1 << 20, max_prefill_rows: 512 };
+        let wide = Flags { slots: 16, max_concurrency: 16, step_batch: 4, checkpoint_budget: 9_000_000_000, max_prefill_rows: 4_096, ..DEFAULTS };
+        for arch in [stock(), crate::testing::arch()] {
+            for flags in [DEFAULTS, small, wide] {
+                let page = Page::default();
+                let rows = ledger(plan(arch.clone(), PAYLOAD_SPAN, &flags)).rows(&readings(&page));
+                let of = |ids: &[&str]| rows.iter().filter(|r| ids.contains(&r.id.as_str())).map(|r| r.reserved_bytes).sum::<u64>();
+                let got = [of(&["weights"]), of(&["kv", "rings"]), of(&["checkpoints", "pass_records"]), of(&["scratch", "control"])];
+                let want = doctor(arch.as_ref(), PAYLOAD_SPAN, &flags);
+                assert_eq!(got, want);
+                let device: u64 = rows.iter().filter(|r| r.place == Place::Device).map(|r| r.reserved_bytes).sum();
+                assert_eq!(device, want.iter().sum::<u64>() + SHIM_BYTES);
+            }
+        }
+    }
+
+    /// The figures of the design for the stock model with the default flags.
+    #[test]
+    fn the_stock_model_has_the_rows_of_the_design() {
+        let mut page = Page::default();
+        page.read("sparkplug_ram_tier_budget_bytes 8e9\nsparkplug_ram_tier_used_bytes 5e8\nsparkplug_ssd_prefix_cache_budget_bytes 0\n");
+        let mut plan = plan(stock(), PAYLOAD_SPAN, &DEFAULTS);
+        plan.files.push(FileRow { id: "artifact_cache".into(), path: "/none".into(), range: 0..31_794_925_568 });
+        plan.available_before = Some(120 << 30);
+        let l = ledger(plan);
+        let m = l.memory(readings(&page));
+        let row = |id: &str| m.rows.iter().find(|r| r.id == id).map(|r| (r.place, r.reserved_bytes, r.used_bytes)).unwrap();
+        assert_eq!(row("weights"), (Place::Device, 31_757_172_736, Some(31_754_837_438)));
+        assert_eq!(row("kv"), (Place::Device, 6_228_541_440, Some(594_000)));
+        assert_eq!(row("rings"), (Place::Device, 909_115_392, Some(227_278_848)));
+        assert_eq!(row("checkpoints"), (Place::Device, 4_289_888_256, Some(85_229_568)));
+        assert_eq!(row("pass_records"), (Place::Device, 142_049_280, Some(142_049_280)));
+        assert_eq!(row("control"), (Place::Device, 39_188, Some(39_188)));
+        assert_eq!((row("shim").1, row("staging")), (8_131_088, (Place::Host, 16_777_216, Some(16_777_216))));
+        assert_eq!(row("host_anon"), (Place::Host, 0, Some(400 << 20)));
+        assert_eq!(row("prefix_ram"), (Place::Host, 8_000_000_000, Some(500_000_000)));
+        assert_eq!(row("artifact_cache"), (Place::PageCache, 31_794_925_568, None));
+        assert!(m.rows.iter().all(|r| r.id != "prefix_ssd"), "a tier without a budget is off");
+        let device: u64 = m.rows.iter().filter(|r| r.place == Place::Device || r.id == "staging").map(|r| r.reserved_bytes).sum();
+        assert_eq!(m.unexplained_bytes, Some((50i64 << 30) - device as i64 - (400 << 20)));
+
+        let v: Value = serde_json::from_str(&l.json(&m, &[("Rss".into(), 5)])).unwrap();
+        assert_eq!((&v["one_more_slot_bytes"], &v["mappings"]["Rss"], &v["schema"]), (&892_207_104u64.into(), &5.into(), &1.into()));
+        assert_eq!(v["scratch"]["idx_scores"], 256 * 131_072);
+        // 70 GiB are free, and a start would give the plan back: the search is the doctor's, on those figures.
+        let fits = |slots, max_context| {
+            let flags = Flags { slots, max_context, ..DEFAULTS };
+            doctor(stock().as_ref(), PAYLOAD_SPAN, &flags).iter().sum::<u64>() + (128 << 30) / 20 <= (70 << 30) + l.reserved()
+        };
+        let slots = v["fits"]["slots"].as_u64().unwrap() as u32;
+        assert!(fits(slots, 131_072) && (slots == 64 || !fits(slots + 1, 131_072)) && slots > 8, "{slots}");
+        assert_eq!(v["fits"]["max_context"], 131_072);
+    }
+
+    #[test]
+    fn the_rows_of_the_reference_backend_are_in_the_process() {
+        let page = Page::default();
+        let l = ledger(MemoryPlan { on_device: false, available_before: Some(71 << 30), ..plan(stock(), PAYLOAD_SPAN, &DEFAULTS) });
+        let m = l.memory(readings(&page));
+        assert!(m.rows.iter().all(|r| r.place != Place::Device && r.id != "shim" && r.id != "staging"));
+        assert_eq!(m.rows[0], MemoryRow { id: "weights".into(), place: Place::PageCache, reserved_bytes: PAYLOAD_SPAN, used_bytes: None });
+        assert_eq!(m.unexplained_bytes, Some((1i64 << 30) - (400 << 20)));
+    }
+
+    #[test]
+    fn a_gpu_with_memory_of_its_own_holds_the_rows_there() {
+        let page = Page::default();
+        let l = ledger(MemoryPlan { available_before: Some(71 << 30), ..plan(stock(), PAYLOAD_SPAN, &DEFAULTS) });
+        let vram = Some(Vram { total_bytes: 80 << 30, used_bytes: 45 << 30, free_bytes: 35 << 30 });
+        let m = l.memory(Readings { vram, ..readings(&page) });
+        assert_eq!((m.vram, m.unexplained_bytes), (vram, Some((1i64 << 30) - (16 << 20) - (400 << 20))));
+    }
+
+    #[test]
+    fn a_start_with_little_memory_left_is_tight() {
+        let start = |before: u64| ledger(MemoryPlan { available_before: Some(before), ..plan(stock(), PAYLOAD_SPAN, &DEFAULTS) });
+        let total = 128u64 << 30;
+        let needed = doctor(stock().as_ref(), PAYLOAD_SPAN, &DEFAULTS).iter().sum::<u64>() + total / 20;
+        assert_eq!(start(needed).tight_start(total), None);
+        assert_eq!(start(needed - 1).tight_start(total), Some((needed - 1, needed)));
+        assert_eq!(ledger(plan(stock(), PAYLOAD_SPAN, &DEFAULTS)).tight_start(total), None, "nobody looked");
+    }
+
+    /// Minutes of `at(minute)` MiB, all with requests.
+    fn trend(minutes: usize, host: impl Fn(usize) -> f64, machine: impl Fn(usize) -> f64) -> Trend {
+        let mut t = Trend::default();
+        (0..minutes).for_each(|i| t.push(MIB * host(i), Some(MIB * machine(i)), true));
+        t
+    }
+
+    #[test]
+    fn the_trend_is_the_median_of_all_slopes() {
+        assert_eq!(trend(9, |i| i as f64, |_| 0.0).per_hour(), None);
+        // Two MiB a minute, with one minute far off: a mean would follow it.
+        let t = trend(31, |i| if i == 20 { 9_000.0 } else { 2.0 * i as f64 }, |_| 0.0);
+        assert_eq!(t.per_hour(), Some(120.0 * MIB));
+        assert_eq!(t.leak(), Leak { half_hour: Some((60.0 * MIB, true)), since_first: Some(60.0 * MIB), machine: None });
+    }
+
+    #[test]
+    fn memory_that_goes_up_and_down_does_not_rise() {
+        let t = trend(200, |i| 100.0 + 50.0 * (i % 3) as f64, |i| [0.0, 4_000.0][(i > 180) as usize]);
+        let l = t.leak();
+        assert!(!l.half_hour.unwrap().1);
+        assert_eq!(l.machine, None, "a program that starts takes its memory once");
+        assert_eq!(trend(31, |_| 0.0, |i| 20.0 * i as f64).leak().machine, Some(600.0 * MIB));
+    }
+
+    #[test]
+    fn growth_counts_from_the_first_request() {
+        let mut t = Trend::default();
+        for (mib, working) in [(100.0, false), (400.0, false), (450.0, true), (700.0, true)] {
+            t.push(MIB * mib, None, working);
+        }
+        assert_eq!(t.leak(), Leak { half_hour: None, since_first: Some(300.0 * MIB), machine: None });
+    }
+}

@@ -1,0 +1,729 @@
+//! The table of requests, from their spans: who waits, who runs, how the last ones went.
+//!
+//! The first span of a request opens a row and its last one closes it. When spans were lost, or the engine does not write that last
+//! span, the engine's own count of its requests says that a row is left over, and its log how the request ended.
+use std::collections::{BTreeMap, VecDeque};
+
+use sparkplug_core::telemetry::{CacheOutcome, Mode};
+
+use crate::dist::dist;
+use crate::events::{Event, Step, What, CONSTRAINED, IGNORE_EOS, LOGPROBS, STREAM};
+use crate::rates::SECOND;
+use crate::schema::{Dist, Phase, Request, SlotUse};
+
+/// Open rows in a frame.
+const SHOWN: usize = 64;
+/// Open rows at all. Of more, those that wait are not listed before it is their turn.
+const OPEN: usize = 4096;
+/// Finished requests that are kept, and how many of them may be refused ones: a client that tries again and again must not push out
+/// everything else.
+const RECENT: usize = 256;
+const REFUSED: usize = 64;
+/// Times between tokens that a row keeps, the last ones.
+const GAPS: usize = 4096;
+/// Points of a row's output over time, and the least time between two: they cover the two seconds of its rate.
+const POINTS: usize = 128;
+const POINT_EVERY: u64 = 20_000;
+/// A stream that takes no step for this long while others do has a client that does not read.
+const STALLED: u64 = SECOND;
+/// First tokens and answers whose times are kept, for this long.
+const WAITS: usize = 4096;
+const WAITS_S: u64 = 300;
+
+/// The course of one answer. Reused, because a new one for every request would be 18 kB each.
+struct Trail {
+    gaps: Vec<u32>,
+    next: usize,
+    points: VecDeque<(u64, u32)>,
+}
+
+impl Trail {
+    fn new() -> Trail {
+        Trail { gaps: Vec::with_capacity(GAPS), next: 0, points: VecDeque::with_capacity(POINTS) }
+    }
+
+    fn clear(&mut self) {
+        self.gaps.clear();
+        self.points.clear();
+        self.next = 0;
+    }
+
+    fn gap(&mut self, us: u32) {
+        if self.gaps.len() < GAPS {
+            self.gaps.push(us);
+        } else {
+            self.gaps[self.next] = us;
+            self.next = (self.next + 1) % GAPS;
+        }
+    }
+
+    fn point(&mut self, at: u64, output: u32) {
+        if self.points.back().is_some_and(|p| at < p.0 + POINT_EVERY) && self.points.len() > 1 {
+            self.points.pop_back(); // the newest point is always the newest step
+        } else if self.points.len() == POINTS {
+            self.points.pop_front();
+        }
+        self.points.push_back((at, output));
+    }
+
+    /// Tokens per second over the two seconds before `until`.
+    fn rate(&self, until: u64) -> Option<f64> {
+        let last = self.points.back()?;
+        let until = until.max(last.0);
+        let first = self.points.iter().find(|p| p.0 + 2 * SECOND >= until).unwrap_or(last);
+        let (tokens, time) = (last.1.saturating_sub(first.1), until - first.0);
+        match time {
+            0 => None,
+            _ if first.0 == last.0 => Some(0.0),
+            _ => Some(tokens as f64 * SECOND as f64 / time as f64),
+        }
+    }
+}
+
+struct Row {
+    id: u64,
+    phase: Phase,
+    slot: Option<u32>,
+    mode: Mode,
+    cache: Option<CacheOutcome>,
+    flags: u64,
+    prompt: u32,
+    cached: u32,
+    /// Position reached in the prompt.
+    reached: u32,
+    max_new: u32,
+    k: u32,
+    output: u32,
+    /// Tokens that were seen, which are fewer after a loss.
+    counted: u32,
+    drafted: u32,
+    accepted: u32,
+    steps: u32,
+    /// Positions that its slot holds.
+    positions: u32,
+    submitted: u64,
+    admitted: Option<u64>,
+    first: Option<u64>,
+    /// End of its last token.
+    last: u64,
+    /// Its last sign of life.
+    seen: u64,
+    restore: u64,
+    prefill: u64,
+    itl_p95: Option<u32>,
+    trail: Option<Trail>,
+}
+
+impl Row {
+    fn new(id: u64, at: u64) -> Row {
+        Row {
+            id,
+            phase: Phase::Queued,
+            slot: None,
+            mode: Mode::default(),
+            cache: None,
+            flags: 0,
+            prompt: 0,
+            cached: 0,
+            reached: 0,
+            max_new: 0,
+            k: 0,
+            output: 0,
+            counted: 0,
+            drafted: 0,
+            accepted: 0,
+            steps: 0,
+            positions: 0,
+            submitted: at,
+            admitted: None,
+            first: None,
+            last: at,
+            seen: at,
+            restore: 0,
+            prefill: 0,
+            itl_p95: None,
+            trail: None,
+        }
+    }
+}
+
+/// What a request had to wait for, and when.
+#[derive(Clone, Copy)]
+struct Wait {
+    at: u64,
+    us: u32,
+    cache: CacheOutcome,
+}
+
+/// A slot of the pool, which keeps its positions for a next turn when its request is over.
+#[derive(Debug, Clone, Copy, Default)]
+struct Slot {
+    request: Option<u64>,
+    active: bool,
+    positions: u32,
+}
+
+/// Bytes that do not change while the server runs.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Sizes {
+    pub kv_per_position: u64,
+    pub ring_per_slot: u64,
+    pub epoch_unix_us: u64,
+}
+
+pub(crate) struct Table {
+    sizes: Sizes,
+    open: Vec<Row>,
+    recent: VecDeque<Request>,
+    /// Requests that ended since the last call of [`Table::done`].
+    done: Vec<Request>,
+    slots: Vec<Slot>,
+    spare: Vec<Trail>,
+    first_tokens: VecDeque<Wait>,
+    answers: VecDeque<Wait>,
+    /// End of the last step of any stream.
+    stepped: u64,
+    /// Tokens of finished requests that no span told.
+    missed: i64,
+    restored: u64,
+    scratch: Vec<u32>,
+}
+
+impl Table {
+    pub fn new(sizes: Sizes, slots: usize) -> Table {
+        Table {
+            sizes,
+            open: Vec::with_capacity(SHOWN),
+            recent: VecDeque::with_capacity(RECENT),
+            done: Vec::new(),
+            slots: vec![Slot::default(); slots],
+            spare: Vec::new(),
+            first_tokens: VecDeque::with_capacity(WAITS),
+            answers: VecDeque::with_capacity(WAITS),
+            stepped: 0,
+            missed: 0,
+            restored: 0,
+            scratch: Vec::with_capacity(GAPS),
+        }
+    }
+
+    /// Takes in what happened to a request. For a token after another one: how long after.
+    pub fn apply(&mut self, e: &Event) -> Option<u32> {
+        if e.what == What::Tick {
+            return None;
+        }
+        if let What::Finished { finish, tokens, cached, kv_bytes } = e.what {
+            self.finish(e, finish, [tokens, cached], kv_bytes);
+            return None;
+        }
+        let i = self.row(e)?;
+        let r = &mut self.open[i];
+        r.seen = r.seen.max(e.end);
+        r.mode = e.mode;
+        let mut gap = None;
+        match e.what {
+            What::Submitted { prompt, max_new, k, flags } => {
+                (r.prompt, r.max_new, r.k, r.flags, r.submitted) = (prompt, max_new, k, flags, e.start);
+            }
+            What::Admitted { prompt } => {
+                (r.prompt, r.submitted, r.admitted, r.phase) = (prompt, e.start, Some(e.end), Phase::Restoring);
+            }
+            What::Restored { cached, prompt, cache } => {
+                (r.prompt, r.cached, r.reached, r.positions, r.cache) = (prompt, cached, cached, cached, Some(cache));
+                r.restore += e.end - e.start;
+                r.phase = Phase::Prefilling;
+                self.restored += cached as u64;
+            }
+            What::Prefilled { reached, .. } => {
+                (r.reached, r.positions, r.phase) = (reached, reached, Phase::Prefilling);
+                r.prefill += e.end - e.start;
+            }
+            What::First { positions } => {
+                (r.reached, r.positions, r.phase, r.output) = (positions, positions, Phase::Decoding, 1);
+                r.prompt = r.prompt.max(positions);
+                r.counted += 1;
+                (r.first, r.last) = (Some(e.end), e.end);
+                let cache = r.cache.unwrap_or_default();
+                r.trail.get_or_insert_with(|| self.spare.pop().unwrap_or_else(Trail::new)).point(e.end, 1);
+                self.stepped = self.stepped.max(e.end);
+                let us = micros(e.end - r.submitted.min(e.end));
+                keep(&mut self.first_tokens, Wait { at: e.end, us, cache });
+            }
+            What::Step(s) => gap = Some(self.step(i, e, &s)),
+            What::Tick | What::Finished { .. } => {}
+        }
+        let positions = self.open[i].positions;
+        if let Some(slot) = self.slot(e) {
+            *slot = Slot { request: Some(e.request), active: true, positions };
+            self.open[i].slot = Some(e.slot);
+        }
+        gap
+    }
+
+    fn step(&mut self, i: usize, e: &Event, s: &Step) -> u32 {
+        let r = &mut self.open[i];
+        r.phase = Phase::Decoding;
+        r.positions = s.position + s.emitted;
+        // A prompt of `n` tokens and an answer of `m` hold n + m − 1 positions: the last token is not in the slot yet. So the position
+        // says how long the answer is, also after some of its steps were lost.
+        r.output = match r.prompt {
+            0 => r.output + s.emitted,
+            prompt => (s.position + 1).saturating_sub(prompt) + s.emitted,
+        };
+        r.counted += s.emitted;
+        r.k = r.k.max(s.drafted);
+        (r.drafted, r.accepted, r.steps) = (r.drafted + s.drafted, r.accepted + s.accepted, r.steps + 1);
+        let gap = micros(e.end.saturating_sub(r.last));
+        r.last = e.end;
+        let trail = r.trail.get_or_insert_with(|| self.spare.pop().unwrap_or_else(Trail::new));
+        trail.gap(gap);
+        trail.point(e.end, r.output);
+        self.stepped = self.stepped.max(e.end);
+        gap
+    }
+
+    /// The slot that `e` is about. Spans of a request that has none yet, and those from before it had one, say nothing about it.
+    fn slot(&mut self, e: &Event) -> Option<&mut Slot> {
+        match e.what {
+            What::Restored { .. } | What::Prefilled { .. } | What::First { .. } | What::Step(_) => self.slots.get_mut(e.slot as usize),
+            _ => None,
+        }
+    }
+
+    /// The row of the request that `e` is about. One that nobody knows gets a row, unless it is known to be over.
+    fn row(&mut self, e: &Event) -> Option<usize> {
+        if let Some(i) = self.open.iter().position(|r| r.id == e.request) {
+            return Some(i);
+        }
+        if self.open.len() == OPEN || self.recent.iter().any(|r| r.id == e.request) {
+            return None;
+        }
+        self.open.push(Row::new(e.request, e.start));
+        Some(self.open.len() - 1)
+    }
+
+    fn finish(&mut self, e: &Event, finish: &'static str, [tokens, cached]: [u32; 2], kv_bytes: u64) {
+        let Some(i) = self.open.iter().position(|r| r.id == e.request) else {
+            // Closed already, by the engine's log: its own last word is better.
+            if let Some(r) = self.recent.iter_mut().find(|r| r.id == e.request) {
+                self.missed += tokens as i64 - r.output_tokens as i64;
+                (r.output_tokens, r.cached_tokens, r.kv_bytes, r.finish) = (tokens, cached, kv_bytes, Some(finish.into()));
+                r.age_ms = (e.end - e.start) / 1000;
+            }
+            return;
+        };
+        let r = &mut self.open[i];
+        self.missed += tokens as i64 - r.counted as i64;
+        (r.output, r.cached, r.submitted) = (tokens, cached, e.start);
+        if let Some(positions) = kv_bytes.checked_div(self.sizes.kv_per_position) {
+            r.positions = positions as u32;
+        }
+        self.close(i, e.end, Some(finish));
+    }
+
+    /// Row `i` is over since `at`; `None` if nobody knows how it ended.
+    fn close(&mut self, i: usize, at: u64, finish: Option<&'static str>) {
+        self.p95(i);
+        let row = self.open.remove(i);
+        if let Some(first) = row.first.filter(|&first| row.output > 1 && row.last > first) {
+            let us = micros((row.last - first) / (row.output as u64 - 1));
+            keep(&mut self.answers, Wait { at, us, cache: row.cache.unwrap_or_default() });
+        }
+        let mut done = self.show(&row, at, at, false);
+        (done.state, done.finish) = (Phase::Done, finish.map(Into::into));
+        if let Some(slot) = row.slot.and_then(|s| self.slots.get_mut(s as usize)).filter(|s| s.request == Some(row.id)) {
+            (slot.active, slot.positions) = (false, row.positions);
+        }
+        if let Some(mut t) = row.trail {
+            t.clear();
+            self.spare.push(t);
+        }
+        let refused = |r: &Request| r.finish.as_deref() == Some("rejected");
+        if refused(&done) && self.recent.iter().filter(|r| refused(r)).count() == REFUSED {
+            self.recent.remove(self.recent.iter().rposition(refused).unwrap_or(0));
+        }
+        self.recent.truncate(RECENT - 1);
+        self.recent.push_front(done.clone());
+        if self.done.len() < RECENT {
+            self.done.push(done);
+        }
+    }
+
+    /// Closes rows that the engine does not know as waiting or active any more. `running` is its count of both, taken after the
+    /// spans were read; `ending` asks its log how a request ended: `None` while it runs, `Some(None)` if the log does not go back
+    /// that far.
+    pub fn reconcile(&mut self, now: u64, running: usize, lost: bool, ending: &dyn Fn(u64) -> Option<Option<&'static str>>) {
+        // A request that has just ended may still have a span on its way.
+        let quiet = |r: &Row| lost || r.seen + SECOND < now;
+        let mut forgotten = vec![];
+        let (mut i, mut asked) = (0, 0);
+        while self.open.len() > running && i < self.open.len() && asked < SHOWN {
+            let r = &self.open[i];
+            let answer = if quiet(r) { ending(r.id) } else { None };
+            asked += quiet(r) as usize;
+            match answer {
+                Some(Some(finish)) => {
+                    self.close(i, self.open[i].seen, Some(finish));
+                    continue;
+                }
+                Some(None) => forgotten.push((r.seen, r.id)),
+                None => {}
+            }
+            i += 1;
+        }
+        // The log has forgotten requests that run for long as well. Those without a sign of life for the longest are over.
+        forgotten.sort_unstable();
+        for (seen, id) in forgotten {
+            if self.open.len() <= running {
+                break;
+            }
+            if let Some(i) = self.open.iter().position(|r| r.id == id) {
+                self.close(i, seen, None);
+            }
+        }
+    }
+
+    fn p95(&mut self, i: usize) {
+        let r = &mut self.open[i];
+        if let Some(t) = &r.trail {
+            self.scratch.clear();
+            self.scratch.extend_from_slice(&t.gaps);
+            r.itl_p95 = dist(&mut self.scratch, 0).map(|d| d.p95);
+        }
+    }
+
+    /// The percentiles of the open rows. Once a second is often enough.
+    pub fn percentiles(&mut self) {
+        (0..self.open.len()).for_each(|i| self.p95(i));
+    }
+
+    fn show(&self, r: &Row, now: u64, known: u64, repeats: bool) -> Request {
+        let ms = |us: u64| us as f64 / 1000.0;
+        let now = now.max(r.submitted);
+        let stalled = r.phase == Phase::Decoding && r.last + STALLED < now && r.last + STALLED < self.stepped;
+        let flags = [
+            (r.flags & STREAM != 0, "stream"),
+            (r.flags & CONSTRAINED != 0, "constrained"),
+            (r.flags & LOGPROBS != 0, "logprobs"),
+            (r.flags & IGNORE_EOS != 0, "ignore_eos"),
+            (stalled, "stalled"),
+            (repeats, "repeats"),
+        ];
+        Request {
+            id: r.id,
+            state: r.phase,
+            slot: r.slot,
+            submitted_unix_ms: (self.sizes.epoch_unix_us + r.submitted) / 1000,
+            age_ms: (now - r.submitted) / 1000,
+            prompt_tokens: r.prompt,
+            cached_tokens: r.cached,
+            prefilled_tokens: r.reached,
+            output_tokens: r.output,
+            max_new_tokens: r.max_new,
+            k: r.k,
+            mode: r.mode.name().into(),
+            cache: r.cache.map(|c| c.name().into()),
+            flags: flags.iter().filter(|(on, _)| *on).map(|(_, name)| name.to_string()).collect(),
+            tokens_per_s: r.trail.as_ref().and_then(|t| t.rate(known)),
+            acceptance: (r.drafted > 0).then(|| r.accepted as f64 / r.drafted as f64),
+            ttft_ms: r.first.map(|first| ms(first - r.submitted.min(first))),
+            itl_p95_us: r.itl_p95,
+            kv_bytes: r.positions as u64 * self.sizes.kv_per_position,
+            ring_bytes: r.slot.map_or(0, |_| self.sizes.ring_per_slot),
+            queue_ms: ms(r.admitted.unwrap_or(now) - r.submitted.min(r.admitted.unwrap_or(now))),
+            restore_ms: ms(r.restore),
+            prefill_ms: ms(r.prefill),
+            decode_ms: r.first.map_or(0.0, |first| ms(now.max(first) - first)),
+            finish: None,
+        }
+    }
+
+    /// Waiting and active requests, the oldest first. `known` is up to when it is known which steps ran; `repeats` says whose text
+    /// goes in circles.
+    pub fn open(&self, now: u64, known: u64, repeats: impl Fn(u64) -> bool) -> Vec<Request> {
+        self.open.iter().take(SHOWN).map(|r| self.show(r, now, known, repeats(r.id))).collect()
+    }
+
+    /// Finished requests, newest first.
+    pub fn recent(&self) -> impl Iterator<Item = &Request> {
+        self.recent.iter()
+    }
+
+    /// The requests that ended since the last call.
+    pub fn done(&mut self) -> impl Iterator<Item = Request> + '_ {
+        self.done.drain(..)
+    }
+
+    pub fn request(&self, id: u64, now: u64) -> Option<Request> {
+        let open = self.open.iter().find(|r| r.id == id).map(|r| self.show(r, now, now, false));
+        open.or_else(|| self.recent.iter().find(|r| r.id == id).cloned())
+    }
+
+    /// One entry per slot.
+    pub fn slots(&self) -> Vec<SlotUse> {
+        let of = |s: &Slot| SlotUse { request: s.request, active: s.active, kv_bytes: s.positions as u64 * self.sizes.kv_per_position };
+        self.slots.iter().map(of).collect()
+    }
+
+    /// Requests that run, and requests that wait.
+    pub fn counts(&self) -> [u32; 2] {
+        let queued = self.open.iter().filter(|r| r.phase == Phase::Queued).count();
+        [(self.open.len() - queued) as u32, queued as u32]
+    }
+
+    /// Prompt tokens that did not have to be read again.
+    pub fn restored(&self) -> u64 {
+        self.restored
+    }
+
+    /// Tokens of finished requests that no span of a step told: those of a loss, and the end of an answer that its constraint cut.
+    pub fn missed(&self) -> i64 {
+        self.missed
+    }
+
+    pub fn rows(&self) -> usize {
+        self.open.len()
+    }
+
+    /// Whether some open request could only be waiting for the engine. One whose answer has gone on for `events` steps may be waiting
+    /// for its own client: that many the engine holds for it, and then it stops.
+    pub fn waits_for_the_engine(&self, events: u32) -> bool {
+        self.open.iter().any(|r| r.phase != Phase::Decoding || r.steps < events)
+    }
+
+    /// Times to the first token of the last five minutes, by what the cache had.
+    pub fn first_tokens(&mut self, now: u64) -> BTreeMap<String, Dist> {
+        expire(&mut self.first_tokens, now);
+        let mut out = BTreeMap::new();
+        for class in [None, Some(CacheOutcome::Miss), Some(CacheOutcome::Repeat), Some(CacheOutcome::Continuation)] {
+            self.scratch.clear();
+            self.scratch.extend(self.first_tokens.iter().filter(|w| class.is_none_or(|c| c == w.cache)).map(|w| w.us));
+            if let Some(d) = dist(&mut self.scratch, WAITS_S as u32) {
+                out.insert(class.map_or("all", CacheOutcome::name).to_string(), d);
+            }
+        }
+        out
+    }
+
+    /// Mean times per token of the answers of the last five minutes.
+    pub fn tokens(&mut self, now: u64) -> Option<Dist> {
+        expire(&mut self.answers, now);
+        self.scratch.clear();
+        self.scratch.extend(self.answers.iter().map(|w| w.us));
+        dist(&mut self.scratch, WAITS_S as u32)
+    }
+}
+
+fn micros(us: u64) -> u32 {
+    us.min(u32::MAX as u64) as u32
+}
+
+fn keep(waits: &mut VecDeque<Wait>, w: Wait) {
+    if waits.len() == WAITS {
+        waits.pop_front();
+    }
+    waits.push_back(w);
+}
+
+fn expire(waits: &mut VecDeque<Wait>, now: u64) {
+    while waits.front().is_some_and(|w| w.at + WAITS_S * SECOND < now) {
+        waits.pop_front();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EPOCH: u64 = 1_797_926_400_000_000;
+    const MS: u64 = 1_000;
+
+    fn table() -> Table {
+        Table::new(Sizes { kv_per_position: 10, ring_per_slot: 700, epoch_unix_us: EPOCH }, 4)
+    }
+
+    fn event(request: u64, slot: u32, [start, end]: [u64; 2], what: What) -> Event {
+        Event { request, slot, mode: Mode::Speculative, start: start * MS, end: end * MS, what }
+    }
+
+    fn step(position: u32, emitted: u32) -> What {
+        What::Step(Step { position, streams: 1, rows: 3, drafted: 2, emitted, accepted: emitted - 1, source: Default::default() })
+    }
+
+    /// From its arrival to its first token: 100 tokens of prompt, 40 of them cached. It came at `at` ms and got its token 30 ms later.
+    fn begin(t: &mut Table, id: u64, slot: u32, at: u64) {
+        let cache = CacheOutcome::Continuation;
+        t.apply(&event(id, 0, [at, at], What::Submitted { prompt: 100, max_new: 500, k: 2, flags: STREAM | LOGPROBS }));
+        t.apply(&event(id, slot, [at, at + 5], What::Admitted { prompt: 100 }));
+        t.apply(&event(id, slot, [at + 5, at + 7], What::Restored { cached: 40, prompt: 100, cache }));
+        t.apply(&event(id, slot, [at + 7, at + 20], What::Prefilled { reached: 100, rows: 60 }));
+        t.apply(&event(id, slot, [at + 20, at + 30], What::First { positions: 100 }));
+    }
+
+    fn row(t: &Table, id: u64, now: u64) -> Request {
+        t.request(id, now * MS).unwrap()
+    }
+
+    #[test]
+    fn a_row_follows_its_request_from_the_queue_to_its_end() {
+        let mut t = table();
+        t.apply(&event(7, 0, [10, 10], What::Submitted { prompt: 100, max_new: 500, k: 2, flags: STREAM | CONSTRAINED }));
+        let r = row(&t, 7, 60);
+        assert_eq!((r.state, r.slot, r.age_ms, r.queue_ms, r.prompt_tokens, r.max_new_tokens, r.k), (Phase::Queued, None, 50, 50.0, 100, 500, 2));
+        assert_eq!((r.flags, r.cache, r.ring_bytes, r.submitted_unix_ms), (vec!["stream".into(), "constrained".into()], None, 0, EPOCH / 1000 + 10));
+        assert_eq!(t.counts(), [0, 1]);
+
+        begin(&mut t, 7, 2, 10);
+        let r = row(&t, 7, 45);
+        assert_eq!((r.state, r.slot, r.cached_tokens, r.prefilled_tokens, r.output_tokens), (Phase::Decoding, Some(2), 40, 100, 1));
+        assert_eq!((r.queue_ms, r.restore_ms, r.prefill_ms, r.decode_ms, r.ttft_ms), (5.0, 2.0, 13.0, 5.0, Some(30.0)));
+        assert_eq!((r.cache.as_deref(), r.kv_bytes, r.ring_bytes, r.mode.as_str()), (Some("continuation"), 1000, 700, "speculative"));
+        assert_eq!((t.counts(), t.restored()), ([1, 0], 40));
+
+        // The gap runs from the end of the token before, whatever the engine did in between.
+        assert_eq!(t.apply(&event(7, 2, [50, 60], step(100, 3))), Some(20_000));
+        assert_eq!(t.apply(&event(7, 2, [61, 71], step(103, 1))), Some(11_000));
+        t.percentiles();
+        let r = row(&t, 7, 71);
+        assert_eq!((r.output_tokens, r.kv_bytes, r.acceptance, r.itl_p95_us, r.finish.clone()), (5, 1040, Some(0.5), Some(20_000), None));
+        assert_eq!(t.slots()[2], SlotUse { request: Some(7), active: true, kv_bytes: 1040 });
+
+        t.apply(&event(7, 2, [10, 72], What::Finished { finish: "stop", tokens: 5, cached: 40, kv_bytes: 1040 }));
+        assert_eq!((t.rows(), t.counts(), t.missed()), (0, [0, 0], 0));
+        let done: Vec<Request> = t.done().collect();
+        assert_eq!((done.len(), done[0].state, done[0].finish.as_deref(), done[0].age_ms, done[0].output_tokens), (1, Phase::Done, Some("stop"), 62, 5));
+        assert_eq!((t.done().count(), row(&t, 7, 5_000)), (0, done[0].clone()), "it does not get older");
+        assert_eq!(t.slots()[2], SlotUse { request: Some(7), active: false, kv_bytes: 1040 }, "held for the next turn");
+        assert_eq!(t.first_tokens(100 * MS)["continuation"].p50, 30_000);
+        assert_eq!(t.tokens(100 * MS).unwrap().p50, 31_000 / 4, "31 ms for the four tokens after the first");
+        assert!(t.first_tokens(400 * SECOND).is_empty() && t.tokens(400 * SECOND).is_none(), "five minutes later");
+    }
+
+    #[test]
+    fn a_request_that_never_ran_has_a_row_and_an_end() {
+        let mut t = table();
+        t.apply(&event(1, 0, [0, 0], What::Submitted { prompt: 9, max_new: 5, k: 0, flags: 0 }));
+        t.apply(&event(1, 0, [0, 90], What::Finished { finish: "cancelled", tokens: 0, cached: 0, kv_bytes: 0 }));
+        let r = row(&t, 1, 100);
+        assert_eq!((r.finish.as_deref(), r.queue_ms, r.decode_ms, r.ttft_ms, r.slot), (Some("cancelled"), 90.0, 0.0, None, None));
+        assert!(t.tokens(MS).is_none() && t.slots().iter().all(|s| s.request.is_none()));
+    }
+
+    /// An engine that writes neither the first span nor the last: its log closes the row.
+    #[test]
+    fn the_log_of_the_engine_closes_what_no_span_does() {
+        let mut t = table();
+        t.apply(&event(3, 1, [0, 5], What::Admitted { prompt: 100 }));
+        t.apply(&event(3, 1, [20, 30], What::First { positions: 100 }));
+        t.apply(&event(3, 1, [30, 40], step(100, 2)));
+        let over = |id: u64| (id == 3).then_some(Some("length"));
+        t.reconcile(900 * MS, 0, false, &over);
+        assert_eq!(t.rows(), 1, "its last span may still be on its way");
+        t.reconcile(1_100 * MS, 1, false, &over);
+        assert_eq!(t.rows(), 1, "the engine counts one that runs");
+        t.reconcile(1_100 * MS, 0, false, &over);
+        let r = row(&t, 3, 2_000);
+        assert_eq!((t.rows(), r.finish.as_deref(), r.output_tokens, r.age_ms), (0, Some("length"), 3, 40));
+        // Its own last word comes later after all, and knows better.
+        t.apply(&event(3, 1, [0, 45], What::Finished { finish: "stop", tokens: 4, cached: 0, kv_bytes: 1030 }));
+        let r = row(&t, 3, 2_000);
+        assert_eq!((t.rows(), r.finish.as_deref(), r.output_tokens, r.age_ms, t.missed()), (0, Some("stop"), 4, 45, 1));
+        t.apply(&event(3, 1, [40, 44], step(102, 1)));
+        assert_eq!(t.rows(), 0, "a straggler opens nothing");
+    }
+
+    #[test]
+    fn after_a_loss_the_position_says_how_long_the_answer_is() {
+        let mut t = table();
+        begin(&mut t, 1, 0, 0);
+        t.apply(&event(1, 0, [30, 40], step(100, 1)));
+        // 50 tokens that nobody saw.
+        t.apply(&event(1, 0, [600, 610], step(151, 2)));
+        assert_eq!(row(&t, 1, 610).output_tokens, 54);
+        t.apply(&event(1, 0, [0, 611], What::Finished { finish: "length", tokens: 54, cached: 40, kv_bytes: 1530 }));
+        assert_eq!(t.missed(), 50);
+    }
+
+    #[test]
+    fn after_a_loss_only_requests_without_a_sign_of_life_are_dropped() {
+        let mut t = table();
+        // 1 is over by the log. 2 runs. 3 and 4 the log has forgotten: 4 runs, and has been heard of last.
+        for (id, seen) in [(1, 500), (2, 100), (3, 200), (4, 900)] {
+            begin(&mut t, id, id as u32 - 1, 0);
+            t.apply(&event(id, id as u32 - 1, [seen - 10, seen], step(100, 1)));
+        }
+        let log = |id: u64| match id {
+            1 => Some(Some("cancelled")),
+            2 => None,
+            _ => Some(None),
+        };
+        t.reconcile(901 * MS, 2, true, &log);
+        assert_eq!(t.open(901 * MS, 901 * MS, |_| false).iter().map(|r| r.id).collect::<Vec<_>>(), [2, 4]);
+        assert_eq!(t.recent().map(|r| (r.id, r.finish.as_deref())).collect::<Vec<_>>(), [(3, None), (1, Some("cancelled"))]);
+        t.reconcile(901 * MS, 2, true, &|_| panic!("the numbers agree: nobody is asked"));
+    }
+
+    #[test]
+    fn a_client_that_tries_again_and_again_does_not_push_out_the_others() {
+        let mut t = table();
+        for id in 0..100 {
+            begin(&mut t, id, 0, id);
+            t.apply(&event(id, 0, [id, id + 40], What::Finished { finish: "length", tokens: 1, cached: 0, kv_bytes: 1000 }));
+        }
+        for id in 100..2_000 {
+            t.apply(&event(id, 0, [id, id], What::Submitted { prompt: 9, max_new: 5, k: 0, flags: 0 }));
+            t.apply(&event(id, 0, [id, id], What::Finished { finish: "rejected", tokens: 0, cached: 0, kv_bytes: 0 }));
+        }
+        assert_eq!((t.recent().count(), t.recent().filter(|r| r.finish.as_deref() == Some("length")).count()), (164, 100));
+        assert_eq!(t.recent().next().unwrap().id, 1_999);
+        assert_eq!(t.done().count(), RECENT, "nobody took them");
+        for id in 5_000..5_300 {
+            begin(&mut t, id, 0, id);
+            t.apply(&event(id, 0, [id, id + 40], What::Finished { finish: "stop", tokens: 1, cached: 0, kv_bytes: 1000 }));
+        }
+        assert_eq!((t.recent().count(), t.first_tokens(6 * SECOND)["all"].n), (256, 400));
+    }
+
+    #[test]
+    fn a_stream_whose_client_does_not_read_is_shown_as_stalled() {
+        let mut t = table();
+        begin(&mut t, 1, 0, 0);
+        begin(&mut t, 2, 1, 0);
+        let mut position = 100;
+        for ms in (40..3_000).step_by(20) {
+            t.apply(&event(2, 1, [ms - 20, ms], step(position, 2)));
+            position += 2;
+        }
+        let shown = t.open(3_000 * MS, 2_980 * MS, |id| id == 2);
+        assert_eq!(shown.iter().map(|r| r.flags.last().unwrap().as_str()).collect::<Vec<_>>(), ["stalled", "repeats"]);
+        assert_eq!((shown[0].tokens_per_s, shown[1].tokens_per_s), (Some(0.0), Some(100.0)));
+        assert!(t.waits_for_the_engine(200) && !t.waits_for_the_engine(0), "an answer of so many steps may wait for its client");
+        // Nobody else gets anything either: that is the engine.
+        let alone = t.open(9_000 * MS, 9_000 * MS, |_| false);
+        assert!(alone[1].flags.iter().all(|f| f != "stalled"));
+    }
+
+    #[test]
+    fn a_long_answer_keeps_its_last_gaps() {
+        let mut t = table();
+        begin(&mut t, 1, 0, 0);
+        let mut at = 30;
+        for i in 0..6_000u32 {
+            let gap = if i < 1_000 { 90 } else { 20 };
+            t.apply(&event(1, 0, [at, at + gap], step(100 + i, 1)));
+            at += gap;
+        }
+        t.percentiles();
+        assert_eq!(row(&t, 1, at).itl_p95_us, Some(20_000), "the slow beginning is out of sight");
+        assert_eq!(row(&t, 1, at).tokens_per_s, Some(50.0));
+    }
+
+    #[test]
+    fn no_more_than_64_rows_are_shown_and_4096_are_kept() {
+        let mut t = table();
+        for id in 0..5_000 {
+            t.apply(&event(id, 0, [0, 0], What::Submitted { prompt: 9, max_new: 5, k: 0, flags: 0 }));
+        }
+        assert_eq!((t.rows(), t.open(SECOND, SECOND, |_| false).len()), (OPEN, SHOWN));
+    }
+}
