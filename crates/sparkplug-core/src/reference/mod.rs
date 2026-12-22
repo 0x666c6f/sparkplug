@@ -123,6 +123,10 @@ impl ReferenceBackend {
             KernelCall::ResidNorm(a) => k02::resid_norm(m, a),
             KernelCall::LinearDecode(a) | KernelCall::LinearPrefill(a) => k03::linear(m, a),
             KernelCall::RouterTopk(a) => k05::router_topk(m, a),
+            // Only K07 has a ring; the other two write a slot of `h` for every route.
+            KernelCall::W25Decode(a) | KernelCall::Mxfp4Moe(a) if !a.h_has_every_slot() => {
+                common::invalid(format!("{}: h has room for {} of {} rows", call.family(), a.chunk_rows, a.rows))
+            }
             KernelCall::W25Decode(a) | KernelCall::W25Prefill(a) => k06::experts(m, a, k06::Kind::W25),
             KernelCall::Mxfp4Moe(a) => k06::experts(m, a, k06::Kind::Mxfp4),
             KernelCall::GdpDecode(a) => k09::gdp_decode(m, a),

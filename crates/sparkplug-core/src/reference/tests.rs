@@ -573,6 +573,17 @@ fn k06_w25_single_route_matches_a_hand_decoded_expert() {
     assert!(b.mem().bf16(out, 64).unwrap().iter().all(|&v| (v - 1.0).abs() < 1e-2));
 }
 
+/// Only K07 has a ring for the hidden activations; K06 and K08 write a slot of `h` for every route.
+#[test]
+fn k06_and_k08_refuse_a_call_whose_h_has_too_few_slots() {
+    let mut b = ReferenceBackend::new();
+    let a = SpkExpertArgs { rows: 3, chunk_rows: 2, top_k: 10, ..Default::default() };
+    for call in [KernelCall::W25Decode(&a), KernelCall::Mxfp4Moe(&a)] {
+        let e = b.launch(&call).unwrap_err().to_string();
+        assert!(e.contains("room for 2 of 3 rows"), "{}: {e}", call.family());
+    }
+}
+
 #[test]
 fn graphs_record_without_executing_and_replay_on_demand() {
     let mut b = ReferenceBackend::new();

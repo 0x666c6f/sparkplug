@@ -543,6 +543,25 @@ scale (`__hmul2`), WMMA `m16n16k16` with FP32 accumulation. Epilogues: W1 →
 | Bytes | one stream of the layer's distinct experts per chunk; with one chunk, at most 905,969,664 B per layer, 25.4 GB per pass (113 ms at 225 GB/s `[STUDY §4.4]`) |
 | Next step (P2) | replace the shared-memory decode with the register-resident pattern of K04; `[STUDY §5, Rank 2]` |
 
+**Through a ring (`k07_ring.cu`; `--expert-ring`, off).** `k_expert_gemm` keeps the hidden activations of
+every route, 8 KB each, between its two launches: 564 MB a layer for a prompt of 8,139 tokens, which go to
+memory and come back, in 640 MiB of scratch. When `h` has slots for fewer rows than the pass has
+(`chunk_rows < rows`), one grid runs both stages instead, and `h` goes through 24 places of 96 routes
+(18,874,368 B) that are used over and over and stay in L2.
+
+- A chunk is up to 96 routes of one expert. Eleven items of W1 make its `h`, two items of W2 read it; an
+  item is 24 tiles of 16 output rows. One block an SM takes items in order from a counter in device
+  memory: in step j the W1 items of chunk j and the W2 items of chunk j − 4.
+- W2 waits until its chunk's eleven items have written, W1 until the place's last tenant has been read. An
+  item waits only for items before it, so there is no deadlock. The counts live behind the line stages'
+  counters (`rt->expert_next`), zero before and after every call.
+- The columns of an MMA and the order of the sums are `k_expert_gemm`'s, so `y` and `out` have its bits
+  (`tests/expert_ring.rs`).
+- W25 records of [4,096, 768] only. A pass of other experts keeps a slot for every route, and so do K06
+  and K08: a call whose `h` has fewer is an error.
+- 768 threads, 80 registers `[MEASURED-COMPILE]`, 80,912 B of shared memory with 512 experts. Its time on a
+  device is not measured yet, which is why it is off.
+
 ### K08 `mxfp4_moe`
 
 MXFP4 routed experts ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §6.6): the MTP drafter in both recipes, the

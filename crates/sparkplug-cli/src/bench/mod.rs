@@ -105,7 +105,7 @@ fn config(a: &BenchArgs, axis: &[K]) -> Value {
         "k": (!axis.is_empty()).then(|| axis.iter().map(|k| k.json()).collect::<Vec<_>>()),
         "engine": {
             "backend": name_of(&e.backend), "profile": e.runtime_profile.name(), "max_context": e.max_context, "mtp_k": e.mtp_k,
-            "residency": e.residency.name(), "mlock": name_of(&e.mlock),
+            "residency": e.residency.name(), "mlock": name_of(&e.mlock), "expert_ring": e.expert_ring,
             "serial_start": e.serial_start, "router_min_k": e.router_min_k, "router_cum_mass": e.router_cum_mass,
             "router_unpruned_blocks": e.router_unpruned_blocks, "no_router_pruning": e.no_router_pruning, "no_head_screen": e.no_head_screen, "no_draft_screen": e.no_draft_screen, "no_dual_stream": e.no_dual_stream, "step_batch": e.step_batch, "mtp_full_batch": e.mtp_full_batch,
             "drafts": e.drafts.argv(),
@@ -140,6 +140,7 @@ fn off_default(e: &EngineArgs, own: &[&str], more: &[(&'static str, bool)]) -> O
         ("--mtp-full-batch", e.mtp_full_batch != 3),
         ("--head-audit", e.head_audit != 0),
         ("--precapture", e.precapture == PrecaptureArg::None),
+        ("--expert-ring", e.expert_ring),
         ("--no-telemetry", e.no_telemetry),
     ];
     let drafts = e.drafts.changed();
@@ -388,6 +389,7 @@ mod tests {
             &["--mtp-full-batch", "8"],
             &["--head-audit", "64"],
             &["--precapture", "none"],
+            &["--expert-ring"],
             &["--no-telemetry"],
         ] {
             assert_eq!(off(flag, &[]), Some(format!("the gate is measured at the default configuration, and this run changed {}", flag[0])));

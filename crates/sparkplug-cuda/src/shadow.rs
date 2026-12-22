@@ -352,7 +352,7 @@ impl ShadowBackend {
             KernelCall::W25Decode(a) | KernelCall::W25Prefill(a) | KernelCall::Mxfp4Moe(a) => {
                 let (nm, kl) = (a.experts.n as u64, a.experts.k as u64);
                 let routes = a.rows as u64 * a.top_k as u64;
-                if a.h != 0 {
+                if a.h != 0 && a.h_has_every_slot() {
                     o.push(Out { label: "h", dev: a.h, bytes: routes * nm * 2, check: Check::F16 { rel: 5e-3, cos: 0.0 } });
                 }
                 if a.y != 0 {
@@ -751,6 +751,9 @@ impl Backend for ShadowBackend {
     }
     fn max_window_rows(&self) -> u32 {
         self.cuda.max_window_rows()
+    }
+    fn expert_ring(&self) -> Option<ExpertRing> {
+        self.cuda.expert_ring()
     }
     fn alloc(&mut self, bytes: u64, class: MemClass) -> Result<Buf, BackendError> {
         let buf = self.cuda.alloc(bytes, class)?;

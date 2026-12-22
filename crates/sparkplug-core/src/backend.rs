@@ -605,6 +605,15 @@ pub struct SpkRouterArgs {
     pub reserved: u32,
 }
 
+/// K07 with the experts' hidden activations in a ring of fixed size (CUDA_KERNELS.md K07): the W25 experts
+/// it takes, and the slots of `h` it needs, whatever the number of rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpertRing {
+    pub n_mid: u32,
+    pub k_lat: u32,
+    pub slots: u32,
+}
+
 /// K06 / K07 / K08 arguments.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -619,10 +628,21 @@ pub struct SpkExpertArgs {
     pub eps: f32,
     pub clamp: f32,
     pub rows: u32,
+    /// The rows `h` has room for, `top_k` slots each: the hidden activations of route `s` of row `t` are in
+    /// slot `t · top_k + s`. 0 stands for `rows`. With fewer rows than the call has, `h` is scratch
+    /// for K07's ring ([`Backend::expert_ring`]), and what it holds afterwards says nothing; a kernel
+    /// that has no ring refuses the call.
     pub chunk_rows: u32,
     pub flags: u32,
     /// M0 addition (in the former tail padding): routes per row.
     pub top_k: u32,
+}
+
+impl SpkExpertArgs {
+    /// Whether `h` has a slot for every route (see `chunk_rows`).
+    pub fn h_has_every_slot(&self) -> bool {
+        self.chunk_rows == 0 || self.chunk_rows >= self.rows
+    }
 }
 
 /// [`SpkGdpDecodeArgs::flags`] bit 0: factor commit (lever L3, CUDA_KERNELS.md K09). A state differs from the
@@ -1530,6 +1550,11 @@ pub trait Backend: Send {
     /// to change for longer windows.
     fn max_window_rows(&self) -> u32 {
         EXACT_WINDOW_ROWS
+    }
+    /// The ring K07 can take a pass through whose `h` has fewer slots than the pass has routes
+    /// ([`SpkExpertArgs::chunk_rows`]); `None` when it needs a slot for every route.
+    fn expert_ring(&self) -> Option<ExpertRing> {
+        None
     }
     /// CRC32C of the `bytes` bytes of backend memory at `dev`, 16-byte aligned, as a kernel reads
     /// them: the loader holds its copies against the artifact's checksums. `None` when the backend

@@ -57,7 +57,7 @@ pub fn experts(m: &mut Mem, a: &SpkExpertArgs, kind: Kind) -> Result<(), Backend
                 wht64_rotate(&mut h, a.experts.aux);
             }
             let h: Vec<f32> = h.into_iter().map(round_f16).collect();
-            if a.h != 0 {
+            if a.h != 0 && a.h_has_every_slot() {
                 m.put_f16(a.h + ((t * k + s) * nm * 2) as u64, &h)?;
             }
             for j in 0..kl {

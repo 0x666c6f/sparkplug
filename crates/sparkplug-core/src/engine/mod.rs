@@ -141,6 +141,10 @@ pub struct EngineConfig {
     /// Rows read between two tokens of the streams, 1 ..= 8,192 and never more than
     /// `max_prefill_rows`: one pass, or a few short prompts that take no longer.
     pub interleaved_prefill_rows: u32,
+    /// K07 through a ring (`--expert-ring`; off): a prefill pass keeps the hidden activations of a few
+    /// chunks of routes instead of those of every route, in 19 MB of scratch that stay in the device's
+    /// L2 instead of 640 MiB that do not (`Backend::expert_ring`). The tokens are the same either way.
+    pub expert_ring: bool,
     pub precapture: Precapture,
     pub router: RouterConfig,
     pub head: HeadConfig,
@@ -178,6 +182,7 @@ impl Default for EngineConfig {
             queue_capacity: 8,
             max_prefill_rows: DEFAULT_PREFILL_CHUNK_ROWS,
             interleaved_prefill_rows: DEFAULT_INTERLEAVED_PREFILL_ROWS,
+            expert_ring: false,
             precapture: Precapture::Default,
             router: RouterConfig::default(),
             head: HeadConfig::default(),

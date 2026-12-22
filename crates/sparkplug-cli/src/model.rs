@@ -473,6 +473,7 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs, reserve: Option<u64>) -> 
     cfg.dual_stream = !e.no_dual_stream;
     cfg.step_batch = e.step_batch;
     cfg.full_k_batch = e.mtp_full_batch;
+    cfg.expert_ring = e.expert_ring;
     e.drafts.configure(&mut cfg, p.k_policy);
     cfg.precapture = match e.precapture {
         crate::cli::PrecaptureArg::Default => sparkplug_core::engine::Precapture::Default,

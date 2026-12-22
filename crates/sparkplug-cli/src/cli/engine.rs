@@ -152,6 +152,11 @@ pub struct EngineArgs {
     /// the same either way.
     #[arg(long, env = "SPARKPLUG_MTP_FULL_BATCH", default_value_t = SPK_FULL_K_ENTRIES, value_parser = clap::value_parser!(u32).range(0..=8))]
     pub mtp_full_batch: u32,
+    /// Send the experts' hidden activations of a prefill pass through a ring that fits the device's L2
+    /// instead of writing all of them to memory first: 622 MiB less scratch. The tokens are the same
+    /// either way.
+    #[arg(long, env = "SPARKPLUG_EXPERT_RING", value_parser = boolean())]
+    pub expert_ring: bool,
     #[command(flatten)]
     pub drafts: crate::wire::drafter::DraftArgs,
     /// Audit every N-th screened step against the full head (0: never); a step that disagrees is

@@ -1,7 +1,7 @@
 //! `ModelArch`: an architecture is a program over kernel families (ARCHITECTURE.md §3.2).
 use std::collections::HashMap;
 
-use crate::backend::{Backend, Buf, Dev};
+use crate::backend::{Backend, Buf, Dev, ExpertRing};
 use crate::backend_v3::V3Op;
 use crate::error::ArchError;
 use crate::ids::{ArchId, Position, RecipeId, TokenId};
@@ -263,6 +263,12 @@ pub trait ModelArch: Send + Sync + 'static {
     fn required_tensors(&self, recipe: RecipeId) -> Vec<TensorReq>;
     fn state_geometry(&self) -> StateGeometry;
     fn scratch_plan(&self, limits: &Limits) -> ScratchPlan;
+    /// Shrinks a plan for `limits` to what K07's ring needs (`Backend::expert_ring`) in place of the
+    /// hidden activations of every route of a prefill pass. Without effect when the ring does not take
+    /// the architecture's experts.
+    fn plan_for_ring(&self, plan: &mut ScratchPlan, limits: &Limits, ring: ExpertRing) {
+        let _ = (plan, limits, ring);
+    }
     fn bind(&self, weights: &dyn WeightStore, scratch: &ScratchMap, recipe: RecipeId) -> Result<Box<dyn BoundArch>, ArchError>;
     /// Whether every row of the recurrent state stands where its position says, as in a ring of the K and V
     /// of layers with a window. A refused draft then leaves nothing to put back, and the state ring has one

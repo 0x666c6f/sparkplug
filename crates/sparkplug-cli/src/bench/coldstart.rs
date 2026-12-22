@@ -77,6 +77,7 @@ fn engine_argv(e: &EngineArgs) -> Vec<String> {
     }
     for (on, flag) in [
         (e.serial_start, "--serial-start"),
+        (e.expert_ring, "--expert-ring"),
         (e.no_router_pruning, "--no-router-pruning"),
         (e.packed_scales, "--packed-scales"),
         (e.no_head_screen, "--no-head-screen"),

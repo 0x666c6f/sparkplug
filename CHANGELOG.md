@@ -17,6 +17,9 @@ All notable changes to this project are documented in this file. The format is b
 - `--packed-scales` packs the scales of MXFP4 experts in device memory at start-up, so that a step reads 4% fewer bytes
   of them. The tokens are the same either way. It is off by default and has not run on a GPU yet
   ([docs/P4_P5_SPECS.md](docs/P4_P5_SPECS.md)).
+- `--expert-ring` sends the experts' hidden activations of a prefill pass through a ring that fits the L2 cache: 622 MiB
+  less scratch memory, and the same tokens. It is off by default until its order in memory has been reviewed, and has
+  not run on a GPU yet ([docs/P4_P5_SPECS.md](docs/P4_P5_SPECS.md)).
 
 ### Changed
 

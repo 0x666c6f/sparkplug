@@ -217,6 +217,8 @@ pub struct HybridArch {
     pub mtp: Option<MtpPlan>,
     /// The artifact carries the Q2 screen of the LM head.
     pub screen: bool,
+    /// The trunk's experts are W25.
+    pub w25: bool,
     /// The windows a step runs and the state ring they need.
     window: WindowLimits,
 }
@@ -255,7 +257,9 @@ impl HybridArch {
             eos: 2,
             dialect: ChatDialect::MistralV15,
         };
-        let arch = HybridArch { id, spec, dims, blocks, routing, mtp, screen, window };
+        let moe = blocks.iter().find(|b| b.ffn == FfnKind::Moe).and_then(|b| store.tensor(TensorRole::MoeExperts, Some(b.index)).ok());
+        let w25 = moe.is_some_and(|t| t.desc.format() == Some(TensorFormat::W25Q2));
+        let arch = HybridArch { id, spec, dims, blocks, routing, mtp, screen, w25, window };
         check_tensors(&arch, store)?;
         Ok(arch)
     }
@@ -301,6 +305,13 @@ const PART_ROWS: u32 = WindowLimits::MAX_ROWS;
 const MTP_ROWS: u32 = 5;
 const BF16: u64 = 2;
 const F32: u64 = 4;
+
+/// The rows of the largest step program: every entry's window, or as many rows of long ones as a
+/// program has.
+fn most_step_rows(limits: &Limits) -> u32 {
+    let window = limits.max_step_rows.max(1);
+    (limits.max_step_entries.max(1) * window).min(limits.max_program_rows.max(window))
+}
 
 impl ModelArch for HybridArch {
     fn id(&self) -> ArchId {
@@ -416,10 +427,7 @@ impl ModelArch for HybridArch {
     fn scratch_plan(&self, limits: &Limits) -> ScratchPlan {
         let d = &self.dims;
         let entries = limits.max_step_entries.max(1);
-        // The rows of the largest step program: every entry's window, or as many rows of long ones
-        // as a program has.
-        let window = limits.max_step_rows.max(1);
-        let all_rows = (entries * window).min(limits.max_program_rows.max(window));
+        let all_rows = most_step_rows(limits);
         let m = limits.max_prefill_rows.max(all_rows) as u64;
         let dm = d.d_model as u64;
         let mut b: Vec<(String, u64)> = vec![];
@@ -495,6 +503,18 @@ impl ModelArch for HybridArch {
             }
         }
         ScratchPlan { buffers: b }
+    }
+
+    /// `moe_h` with the ring's slots, and never fewer than a step has routes.
+    fn plan_for_ring(&self, plan: &mut ScratchPlan, limits: &Limits, ring: ExpertRing) {
+        let d = &self.dims;
+        if !self.w25 || (ring.n_mid, ring.k_lat) != (d.expert_hidden, d.expert_latent) {
+            return;
+        }
+        let rows = ring.slots.div_ceil(d.top_k).max(most_step_rows(limits));
+        for (_, bytes) in plan.buffers.iter_mut().filter(|b| b.0 == "moe_h") {
+            *bytes = (*bytes).min(rows as u64 * d.top_k as u64 * d.expert_hidden as u64 * 2);
+        }
     }
 
     fn bind(&self, weights: &dyn WeightStore, scratch: &ScratchMap, recipe: RecipeId) -> Result<Box<dyn BoundArch>, ArchError> {
@@ -642,6 +662,7 @@ impl ModelArch for HybridArch {
             groups: opt("groups"),
             lat_a: opt("lat_a"),
             moe_h: opt("moe_h"),
+            moe_h_rows: scratch.buffers.get("moe_h").map_or(0, |b| (b.bytes / (self.dims.top_k as u64 * self.dims.expert_hidden as u64 * 2)) as u32),
             moe_y: opt("moe_y"),
             lat_out: opt("lat_out"),
             lat_up: opt("lat_up"),
@@ -822,6 +843,8 @@ struct Bufs {
     groups: Dev,
     lat_a: Dev,
     moe_h: Dev,
+    /// Rows `moe_h` has slots for; a longer prefill pass goes through K07's ring.
+    moe_h_rows: u32,
     moe_y: Dev,
     lat_out: Dev,
     lat_up: Dev,
@@ -1373,7 +1396,7 @@ impl BoundHybrid {
             eps: dm.eps,
             clamp: dm.clamp,
             rows,
-            chunk_rows: rows,
+            chunk_rows: rows.min(b.moe_h_rows),
             flags: 0,
             top_k: dm.top_k,
         };

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use sparkplug_core::arch::WindowLimits;
-use sparkplug_core::backend::{Backend, Dev, KernelCall, SpkSlotView, SpkStepCtl, SPK_HEAD_ARGMAX, SPK_HEAD_FULL};
+use sparkplug_core::backend::{Backend, Dev, ExpertRing, KernelCall, SpkSlotView, SpkStepCtl, SPK_HEAD_ARGMAX, SPK_HEAD_FULL};
 use sparkplug_core::engine::{
     emitted_tokens, finish_reason, Constraint, Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, Generation, HeadConfig,
     HostDraftConfig, HostDrafter, HostDrafterFactory, KPolicy, MtpWindow, Precapture, RouterConfig,
@@ -117,6 +117,8 @@ pub struct RigOptions {
     /// The rows of a step program the backend says it takes; `None`: as many as the reference backend
     /// does, which is more than the device (`SPK_STEP_ROWS`).
     pub program_rows: Option<u32>,
+    /// `EngineConfig::expert_ring`, on a backend whose K07 has this ring.
+    pub expert_ring: Option<ExpertRing>,
 }
 
 impl Default for RigOptions {
@@ -156,6 +158,7 @@ impl Default for RigOptions {
             window: WindowLimits::V1,
             window_rows: None,
             program_rows: None,
+            expert_ring: None,
         }
     }
 }
@@ -221,6 +224,9 @@ pub fn rig_with(o: RigOptions) -> Rig {
     if let Some(rows) = o.program_rows {
         ib = ib.program_rows(rows);
     }
+    if let Some(ring) = o.expert_ring {
+        ib = ib.expert_ring(ring);
+    }
     let gate = ib.gate.clone();
     let backend: Box<dyn Backend> = Box::new(ib);
     let mut cfg = EngineConfig {
@@ -235,6 +241,7 @@ pub fn rig_with(o: RigOptions) -> Rig {
         full_k_batch: o.full_k_batch,
         host_drafts: o.host_drafts,
         runtime_profile: o.runtime_profile,
+        expert_ring: o.expert_ring.is_some(),
         dual_stream: o.dual_stream,
         ..Default::default()
     };

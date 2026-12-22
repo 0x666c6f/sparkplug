@@ -436,7 +436,11 @@ impl Runner {
             max_context: cfg.max_context,
         };
         let mut scratch = ScratchMap { control, ..Default::default() };
-        for (name, bytes) in arch.scratch_plan(&limits).buffers {
+        let mut plan = arch.scratch_plan(&limits);
+        if let Some(ring) = backend.expert_ring().filter(|_| cfg.expert_ring) {
+            arch.plan_for_ring(&mut plan, &limits, ring);
+        }
+        for (name, bytes) in plan.buffers {
             scratch.buffers.insert(name, backend.alloc(bytes, MemClass::Scratch)?);
         }
         let mut bound = arch.bind(weights.as_ref(), &scratch, weights.recipe())?;

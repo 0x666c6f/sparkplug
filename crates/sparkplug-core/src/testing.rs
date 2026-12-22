@@ -135,6 +135,7 @@ pub struct InterposedBackend<B: Backend> {
     side: bool,
     window_rows: Option<u32>,
     program_rows: Option<u32>,
+    expert_ring: Option<ExpertRing>,
 }
 
 impl<B: Backend> InterposedBackend<B> {
@@ -150,7 +151,13 @@ impl<B: Backend> InterposedBackend<B> {
             side: false,
             window_rows: None,
             program_rows: None,
+            expert_ring: None,
         }
+    }
+    /// Says that K07 has the ring `ring`, whatever `inner` says.
+    pub fn expert_ring(mut self, ring: ExpertRing) -> Self {
+        self.expert_ring = Some(ring);
+        self
     }
     /// Says that the kernels compute windows of up to `rows` rows exactly, whatever `inner` says.
     pub fn window_rows(mut self, rows: u32) -> Self {
@@ -273,6 +280,9 @@ impl<B: Backend> Backend for InterposedBackend<B> {
     }
     fn max_window_rows(&self) -> u32 {
         self.window_rows.unwrap_or_else(|| self.inner.max_window_rows())
+    }
+    fn expert_ring(&self) -> Option<ExpertRing> {
+        self.expert_ring.or_else(|| self.inner.expert_ring())
     }
     fn copy(&mut self, dst: BufSlice, src: BufSlice) -> Result<(), BackendError> {
         self.inner.copy(dst, src)
