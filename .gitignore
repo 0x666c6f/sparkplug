@@ -1,5 +1,26 @@
+# Build output and logs
 /target/
 **/*.rs.bk
+*.log
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Secrets and local settings
+.env
+.env.*
+
+# Model weights and converted artifacts
+*.safetensors
+*.gguf
 *.splug
 *.splug.tmp*
-__pycache__/
+
+# Editors and operating systems
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo

@@ -4,6 +4,7 @@ description = "CPU prototype of the EXL3-style half-bit trellis quantizer for ro
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]

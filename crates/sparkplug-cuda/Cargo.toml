@@ -4,6 +4,7 @@ description = "sparkplug CUDA backend: the extern \"C\" interface, FFI bindings 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 build = "build.rs"
 links = "sparkplug_kernels"

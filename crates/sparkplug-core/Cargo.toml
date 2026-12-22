@@ -4,6 +4,7 @@ description = "sparkplug domain types, the six traits, the engine and the CPU re
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]

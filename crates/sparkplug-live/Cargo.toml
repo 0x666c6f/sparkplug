@@ -4,6 +4,7 @@ description = "sparkplug's live numbers: rates, latencies, a memory ledger, a ta
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]

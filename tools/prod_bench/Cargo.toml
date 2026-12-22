@@ -4,6 +4,7 @@ description = "Standalone apples-to-apples benchmark and quality-gate harness fo
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 # Standalone on purpose: no sparkplug crate is a dependency, so the binary builds in seconds on

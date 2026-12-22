@@ -4,6 +4,7 @@ description = "The live page of a sparkplug server and the routes behind it"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]

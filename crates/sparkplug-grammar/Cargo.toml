@@ -4,6 +4,7 @@ description = "Constrained decoding for structured output: JSON and JSON Schema 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 # The library has no dependency: the server and the engine can both take it without taking each

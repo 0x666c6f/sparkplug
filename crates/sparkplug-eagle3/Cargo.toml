@@ -4,6 +4,7 @@ description = "EAGLE-3 3-tap drafter for the MTP block: architecture, HF invento
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]

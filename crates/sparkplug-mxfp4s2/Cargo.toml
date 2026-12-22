@@ -4,6 +4,7 @@ description = "MXFP4-S2: MXFP4 expert scales as a per-row base exponent and 2-bi
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]

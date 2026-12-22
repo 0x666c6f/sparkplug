@@ -4,6 +4,7 @@ description = "Speculation for the version 2 decode step: lookup drafter, draft 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 # The library has no dependency: it is the oracle a device implementation is held to, and it

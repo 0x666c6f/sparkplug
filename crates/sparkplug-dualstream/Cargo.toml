@@ -4,6 +4,7 @@ description = "Dual-stream step programs: a fork/join IR with byte-range hazards
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
