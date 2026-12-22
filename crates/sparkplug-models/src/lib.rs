@@ -1,7 +1,7 @@
 //! sparkplug-models: architecture adapters (ARCHITECTURE.md §3.2).
 //!
 //! NemoChonk-Nano and the tiny fixture are one hybrid program ([`HybridArch`]) over different
-//! dimensions; the block structure comes from the artifact's inventory. Dense GQA models (the
+//! dimensions; the block structure comes from the artifact's parameters. Dense GQA models (the
 //! Llama-3 / Mistral-dense family, and Muse-Glimmer's text model) and the tiny dense fixtures are
 //! one dense program ([`DenseArch`], ADR-011's `dense` runtime profile). [`model_from_store`] picks the program an
 //! artifact's architecture id names. [`qwen4`] is a model without a program yet: a CPU reference.
@@ -28,6 +28,20 @@ pub fn model_from_store(store: &dyn WeightStore, router: &RouterConfig) -> Resul
         return Ok(dense::dense_from_store(store)?);
     }
     Ok(arch_from_store(store, router)?)
+}
+
+/// Every tensor `arch` needs is in `store`, in the format and shape its program reads. Opening a
+/// model asks, and binding it: an artifact that lacks a tensor is refused by name before anything
+/// runs, instead of running as a smaller model.
+pub(crate) fn check_tensors(arch: &dyn ModelArch, store: &dyn WeightStore) -> Result<(), ArchError> {
+    for req in arch.required_tensors(store.recipe()) {
+        let at = format!("{:?} layer {:?}", req.role, req.layer);
+        let d = store.tensor(req.role, req.layer).map_err(|e| ArchError::MissingTensor(format!("{at}: {e}")))?.desc;
+        if d.format() != Some(req.format) || d.dims() != req.shape.as_slice() {
+            return Err(ArchError::BadShape(format!("{at}: {:?} {:?}, expected {:?} {:?}", d.format(), d.dims(), req.format, req.shape)));
+        }
+    }
+    Ok(())
 }
 
 /// The tiny dense test architecture: three blocks of GQA (4 q heads over 2 KV heads, head_dim 16)

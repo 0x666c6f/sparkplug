@@ -1,24 +1,26 @@
-//! `convert --verify` (§8.2 step 5): re-read the whole file, check every CRC32C and BLAKE3 and all
-//! zero padding, check `META_TOKTAB` against `META_TOKENIZER_JSON`, and re-derive a deterministic
-//! sample of every tensor from its sources (exact equality: the converter is deterministic).
-use std::collections::HashMap;
+//! `convert --verify` (§8.2 step 5): check that the artifact holds exactly the tensors its own
+//! parameters call for, re-read the whole file, check every CRC32C and BLAKE3 and all zero padding,
+//! check `META_TOKTAB` against `META_TOKENIZER_JSON`, and re-derive a deterministic sample of every
+//! tensor from its sources (exact equality: the converter is deterministic).
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use sparkplug_core::layouts::{int4_decode, mxfp8_decode, GroupMatrix};
 use sparkplug_core::numerics::{bf16_slice_to_f32, f32_slice, round_bf16};
-use sparkplug_core::weights::{MetaKind, TensorDesc, TensorFormat, TensorRole};
+use sparkplug_core::weights::{TensorDesc, TensorFormat, TensorRole};
 
-use super::inventory::{tensors, Dims, Src};
+use super::inventory::{tensors, Dims, Planned, Src};
 use super::muse;
 use super::safetensors::Checkpoint;
 use crate::checksum::{blake3, crc32c_append};
 use crate::formats::int4;
 use crate::formats::w25::W25File;
 use crate::formats::{mxfp4, mxfp8, q2};
-use crate::header::FOOTER_BYTES;
+use crate::header::{FLAG_HAS_Q2_SCREEN, FOOTER_BYTES};
 use crate::reader::Artifact;
+use crate::tables::SectionKind;
 use crate::toktab::TokTab;
 use crate::FormatError;
 
@@ -130,11 +132,92 @@ fn same_params(stored: &[u8], source: &[u8]) -> Result<(), FormatError> {
     Err(FormatError::Invalid(format!("META_PARAMS is not what this checkpoint converts to: {}; convert it again", differ.join(", "))))
 }
 
+/// The tensors that `art` has to hold: the converter's own list for its parameters and recipe.
+///
+/// Two things a conversion may leave out by choice, and the artifact says which it did. The Q2
+/// screen is expected if the header's flag or a part of it is there; the draft head and its
+/// shortlist if one of the two is, or if the provenance names a shortlist.
+fn expected(art: &Artifact, dims: &Dims, provenance: &serde_json::Value) -> Result<Vec<Planned>, FormatError> {
+    let first = |role: TensorRole| art.tensors.iter().find(|t| t.role == role as u16);
+    let given = provenance["sources"]["shortlist"]["rows"].as_u64();
+    let rows = first(TensorRole::MtpShortlistIds).or_else(|| first(TensorRole::MtpDraftHead)).map(|t| t.shape[0] as u64).or(given);
+    let mut planned = tensors(dims, art.recipe(), rows, None)?;
+    let parts = [TensorRole::HeadQ2Codes, TensorRole::HeadQ2Params];
+    if art.header.flags & FLAG_HAS_Q2_SCREEN == 0 && parts.iter().all(|&r| first(r).is_none()) {
+        planned.retain(|p| !parts.contains(&p.role));
+    }
+    Ok(planned)
+}
+
+/// `art` holds the expected tensors, each as the converter lays it out, and no others. A reader that
+/// only walks the tensors it finds takes an artifact with a block missing for a smaller model.
+fn check_inventory(art: &Artifact, expected: &[Planned]) -> Result<(), FormatError> {
+    let invalid = |m: String| Err(FormatError::Invalid(m));
+    let present: HashSet<&str> = art.tensors.iter().map(|t| t.name.as_str()).collect();
+    let missing: Vec<&str> = expected.iter().map(|p| p.name.as_str()).filter(|n| !present.contains(n)).collect();
+    if let Some((first, rest)) = missing.split_first() {
+        let more = match rest {
+            [] => String::new(),
+            [second] => format!(", and so is {second}"),
+            _ => format!(", and {} more ({}, …)", rest.len(), rest[0]),
+        };
+        return invalid(format!("{first} is missing{more}: the {} model of its META_PARAMS needs it", art.arch().name()));
+    }
+    let mut expected: HashMap<&str, &Planned> = expected.iter().map(|p| (p.name.as_str(), p)).collect();
+    for t in &art.tensors {
+        match (expected.remove(t.name.as_str()), t.role()) {
+            (Some(p), _) => {
+                if let Some(d) = difference(art, t, p) {
+                    return invalid(format!("{}: {d}", t.name));
+                }
+            }
+            // Of a later version (§4.1), or an EAGLE-3 drafter's, which replaces the MTP block's
+            // tensors in place and adds these two (ADR-013 §2.4).
+            (None, None | Some(TensorRole::MtpFc3Tap | TensorRole::MtpTaps)) => {}
+            (None, Some(role)) => {
+                return invalid(format!("{} ({role:?}, layer {:#x}) is a tensor the {} model does not have", t.name, t.layer, art.arch().name()))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The first field in which a descriptor differs from the converter's plan for it.
+fn difference(art: &Artifact, t: &TensorDesc, p: &Planned) -> Option<String> {
+    let role = |r: u16| TensorRole::from_u16(r).map_or(format!("{r:#06x}"), |r| format!("{r:?}"));
+    let format = |f: u16| TensorFormat::from_u16(f).map_or(f.to_string(), |f| f.name().into());
+    let place = |kind: Option<SectionKind>, index: u32| format!("{} {index}", kind.map_or("?", |k| k.name()));
+    let section = &art.sections[t.section_index as usize];
+    let (kind, index) = p.section.kind_and_index();
+    let fields = [
+        ("role", role(t.role), role(p.role as u16)),
+        ("layer", format!("{:#x}", t.layer), format!("{:#x}", p.layer)),
+        ("format", format(t.format), p.format.name().into()),
+        ("shape", format!("{:?}", t.dims()), format!("{:?}", p.shape)),
+        ("section", place(section.kind(), section.index), place(Some(kind), index)),
+        ("bytes", t.bytes.to_string(), p.bytes.to_string()),
+        ("stride", t.stride_bytes.to_string(), p.stride.to_string()),
+        ("sub-offsets", format!("{:?}", t.sub_offsets), format!("{:?}", p.sub_offsets)),
+        ("group", t.group.to_string(), p.group.to_string()),
+        ("rows per tile", t.tile_rows.to_string(), p.tile_rows.to_string()),
+        ("aux", format!("{:#x}", t.aux), format!("{:#x}", p.aux)),
+    ];
+    fields.into_iter().find(|(_, got, want)| got != want).map(|(what, got, want)| format!("{what} {got}, this model's is {want}"))
+}
+
 /// Verifies an artifact. With `sources`, also re-derives a sample of every tensor.
 pub fn verify(path: &Path, sources: Option<&VerifySources>) -> Result<VerifyReport, FormatError> {
     let (art, file) = Artifact::open(path)?;
     let h = art.header.clone();
     let mut r = Reader { f: &file, path, read: 0 };
+    let meta = |r: &mut Reader, k: SectionKind| -> Result<Vec<u8>, FormatError> {
+        let s = art.sections.iter().find(|s| s.kind() == Some(k)).ok_or_else(|| FormatError::Invalid(format!("{} is missing", k.name())))?;
+        r.at(s.offset, s.bytes)
+    };
+    let params = meta(&mut r, SectionKind::MetaParams)?;
+    let provenance: serde_json::Value =
+        serde_json::from_slice(&meta(&mut r, SectionKind::MetaProvenance)?).map_err(|e| FormatError::Invalid(format!("META_PROVENANCE: {e}")))?;
+    check_inventory(&art, &expected(&art, &Dims::from_params(&params)?, &provenance)?)?;
 
     // Header page and footer page padding.
     r.zeros(256, 4096 - 256, "the header page")?;
@@ -211,15 +294,9 @@ pub fn verify(path: &Path, sources: Option<&VerifySources>) -> Result<VerifyRepo
     }
 
     // META_TOKTAB against META_TOKENIZER_JSON.
-    let meta = |r: &mut Reader, k: MetaKind| -> Result<Vec<u8>, FormatError> {
-        let s = art.meta_section(k).ok_or_else(|| FormatError::Invalid(format!("missing {k:?}")))?;
-        r.at(s.offset, s.bytes)
-    };
-    let params = meta(&mut r, MetaKind::Params)?;
-    if let (Ok(json), Ok(tab)) = (meta(&mut r, MetaKind::TokenizerJson), meta(&mut r, MetaKind::TokTab)) {
-        if TokTab::from_tekken_json(&json)?.encode() != tab {
-            return Err(FormatError::Invalid("META_TOKTAB does not match META_TOKENIZER_JSON".into()));
-        }
+    let (json, tab) = (meta(&mut r, SectionKind::MetaTokenizerJson)?, meta(&mut r, SectionKind::MetaTokTab)?);
+    if TokTab::from_tekken_json(&json)?.encode() != tab {
+        return Err(FormatError::Invalid("META_TOKTAB does not match META_TOKENIZER_JSON".into()));
     }
 
     // Shortlist rules hold regardless of sources.

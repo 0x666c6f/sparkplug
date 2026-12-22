@@ -21,6 +21,7 @@ use crate::FormatError;
 
 pub mod dense;
 pub mod muse;
+pub mod parts;
 pub mod qwen4;
 
 pub const D: usize = 64;

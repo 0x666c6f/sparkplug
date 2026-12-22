@@ -969,11 +969,17 @@ changes in this section:
    Each worker computes the tensor's CRC32C; a per-section BLAKE3 is computed over the written bytes.
 4. **Seal.** Write the index region, the footer, `fsync`, then the header, `fsync`, then `rename` to the
    final name. A crash at any point leaves no file with a valid header and footer.
-5. **Verify** (`--verify`, on by default after a conversion; also `sparkplug convert --verify FILE.splug`
-   on an existing artifact): re-read the whole file, check every CRC32C and BLAKE3, check zero padding,
-   check `META_TOKTAB` against `META_TOKENIZER_JSON`, and decode a deterministic sample of 4,096 weights
-   per tensor back to floating point to compare against the source within the format's bound (exact for
-   `W25Q2`, `MXFP4`, `RAW_*`; `|ŵ − w| ≤ scale/2` for unclipped `INT4G32_T16` groups).
+5. **Verify** (on by default after a conversion; also `sparkplug convert --verify FILE.splug` on an existing
+   artifact). Hold the tensor table against the inventory that the converter plans for the artifact's own
+   `META_PARAMS` and recipe: a tensor that is missing, one the model does not have, and one whose role, layer,
+   format, shape, section, size, strides or `aux` differ are each refused by name, before anything is
+   streamed. (Tensors of roles this version does not know are passed over, §3.1; so are the two that an
+   EAGLE-3 drafter adds, [ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §2.4. The Q2 screen and the
+   draft head may be left out by choice, each as a whole; the header's flags and the provenance say whether
+   they were.) Then re-read the whole file, check every CRC32C and BLAKE3, check zero padding, check
+   `META_TOKTAB` against `META_TOKENIZER_JSON`, and decode a deterministic sample of 4,096 weights per tensor
+   back to floating point to compare against the source within the format's bound (exact for `W25Q2`, `MXFP4`,
+   `RAW_*`; `|ŵ − w| ≤ scale/2` for unclipped `INT4G32_T16` groups).
 
 The converter needs **no GPU**. It is the first deliverable (M0) precisely because it can be built and
 verified while the GPU of Spark A is in use.
@@ -1102,7 +1108,11 @@ A conforming reader MUST:
    `bytes ≠ (shape[0] / tile_rows) × stride_bytes`;
 5. reject an expert tensor whose `bytes ≠ shape[0] × stride_bytes`;
 6. reject a `W25Q2` tensor whose `aux` is not the sign mask its kernels were built for;
-7. never write to the file or to its mapping.
+7. never write to the file or to its mapping;
+8. before running a model, reject an artifact without one of the tensors that the model's `META_PARAMS` calls
+   for, or with one in another format or shape. The number of layers comes from the parameters and never from
+   the tensors that happen to be there: read off the table, an artifact with its last block missing is a
+   smaller model that runs.
 
 A conforming writer MUST produce zero padding, sorted tables, and checksums for every tensor and section.
 

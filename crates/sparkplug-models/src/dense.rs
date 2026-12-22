@@ -41,6 +41,7 @@ use sparkplug_core::ids::{ArchId, RecipeId, TokenId};
 use sparkplug_core::numerics::f32_slice;
 use sparkplug_core::weights::{MetaKind, TensorFormat, TensorRole, TensorView, WeightStore};
 
+use crate::check_tensors;
 use crate::hybrid::{spk_weight, SCREEN_CAP, SCREEN_MIN_RANK};
 use crate::rope::RopeParams;
 
@@ -163,7 +164,8 @@ pub struct DenseArch {
 }
 
 impl DenseArch {
-    /// The architecture of a dense GQA artifact (`DENSE_GQA` or `TINY_DENSE`).
+    /// The architecture of a dense GQA artifact (`DENSE_GQA` or `TINY_DENSE`) that has every tensor
+    /// it needs.
     pub fn from_store(store: &dyn WeightStore) -> Result<DenseArch, ArchError> {
         let id = store.arch_id();
         if !id.is_dense() {
@@ -178,7 +180,8 @@ impl DenseArch {
                 dims.check_rope_table(&f32_slice(t.host))?;
             }
         }
-        let screen = store.tensor(TensorRole::HeadQ2Codes, None).is_ok() && store.tensor(TensorRole::HeadQ2Params, None).is_ok();
+        // Left out by choice as a whole; half a screen is an error.
+        let screen = [TensorRole::HeadQ2Codes, TensorRole::HeadQ2Params].into_iter().any(|r| store.tensor(r, None).is_ok());
         let spec = ArchSpec {
             name: id.name(),
             vocab_size: dims.vocab,
@@ -194,7 +197,9 @@ impl DenseArch {
             // Muse-Glimmer's chat format is not one this engine renders.
             dialect: if dims.block.is_some() { ChatDialect::Raw } else { ChatDialect::MistralV15 },
         };
-        Ok(DenseArch { id, spec, dims, screen })
+        let arch = DenseArch { id, spec, dims, screen };
+        check_tensors(&arch, store)?;
+        Ok(arch)
     }
 
     /// [`ModelArch::bind`] without the box: the windows of [`BoundDense`] are not part of the
@@ -203,26 +208,11 @@ impl DenseArch {
         if recipe != weights.recipe() {
             return Err(ArchError::Unsupported(format!("binding recipe {} to an artifact of recipe {}", recipe.name(), weights.recipe().name())));
         }
+        check_tensors(self, weights)?;
         let d = &self.dims;
         let get = |role: TensorRole, layer: Option<u16>| -> Result<TensorView<'_>, ArchError> {
             weights.tensor(role, layer).map_err(|e| ArchError::MissingTensor(format!("{role:?} layer {layer:?}: {e}")))
         };
-        // Every tensor as `required_tensors` describes it: a converter of another layout is caught
-        // here, not by a kernel reading the wrong rows.
-        for req in self.required_tensors(recipe) {
-            let v = get(req.role, req.layer)?;
-            if v.desc.format() != Some(req.format) || v.desc.dims() != req.shape.as_slice() {
-                return Err(ArchError::BadShape(format!(
-                    "{:?} layer {:?}: {:?} {:?}, expected {:?} {:?}",
-                    req.role,
-                    req.layer,
-                    v.desc.format(),
-                    v.desc.dims(),
-                    req.format,
-                    req.shape
-                )));
-            }
-        }
         let w = |role, layer| get(role, layer).map(|v| spk_weight(&v));
         let addr = |role, layer| get(role, layer).map(|v| v.device_addr);
         let mut layers = vec![];
