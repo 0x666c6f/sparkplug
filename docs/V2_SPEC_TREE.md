@@ -509,8 +509,8 @@ says what a window may make of them:
 | `Shape` | A window holds | What it takes beyond §7.4 |
 |---|---|---|
 | `Chain`, the default | the drafts of one source: the chain that is worth most, cut where it is worth most | nothing |
-| `Joined` | one chain of all that the sources agree on. Where two say the same it goes by the surer one, and where one ends another goes on, so a window can start with the MTP drafts and go on with lookup drafts. | the ids of the MTP drafts on the host, before the step |
-| `Tree` | the same, and branches where another chain goes on differently | those ids, and the tree kernels of §7.2 |
+| `Joined` | one chain of all that the sources agree on. Where two say the same it goes by the surer one, and where one ends another goes on, so a window can start with the MTP drafts and go on with lookup drafts. | nothing: the seam tells the drafter the MTP drafts |
+| `Tree` | the same, and branches where another chain goes on differently | the tree kernels of §7.2, and a call of the seam that takes a tree (§7.5) |
 
 How a joined chain or a tree is made:
 
@@ -1005,9 +1005,13 @@ runs alone:
 | `mtp_on_demand(most)` | behind a step of host drafts, once its tokens are given: the same, in a program of its own | 0 |
 | `observe_mtp(drafted, accepted, refused)` | after a window of MTP drafts | nothing |
 
-The seam tells the drafter how many MTP drafts are at hand, not which. Joined chains and trees (§4.5) need their
-ids: `HybridDrafter::propose_chain` and `propose_tree` take them. The host has them after every step, in
-`window_ids[1…]` of the control block it reads back, so `propose_beside` needs one more argument and no more reads.
+The MTP drafts come by their ids (`MtpWindow::drafts`), which the last program left in `window_ids[1…]` of the
+control block. So a joined chain (§4.5) goes through the seam as it is: with `HybridConfig::shape` at
+`Shape::Joined`, `propose_beside` returns one. The engine runs it like any window of host drafts, with `Track` and
+with drafts on demand behind it, and from what `extend` is given the drafter learns what became of the MTP drafts
+in it. The tests below run chains of lookup drafts. Joined windows went through a copy of HD-7 and HD-11 once, by
+hand: they emitted the tokens of K = 0, in the steps that `replay_trees` counts. A tree takes a call of its own
+(§7.5).
 
 **To run it** on a device as its kernels are, with windows of 4 rows and a ring of 5 entries, one GDP state
 (28.4 MB) per slot more than version 1. The default architecture has version 1's windows and holds lookup
@@ -1485,8 +1489,9 @@ lookup.extend(out.emitted());                                     // out.rollbac
 
 ### 10.2 Tests and what they establish
 
-`cargo test -p sparkplug-spec`: 116 unit tests and 43 integration tests, CPU only. The engine's host windows, the
-hybrid drafter in the engine and the step of a draft tree are tested in `sparkplug-models` (§7.1, §7.4, §7.5).
+`cargo test -p sparkplug-spec`: 116 unit tests and 43 integration tests, CPU only, and with `--features engine` one
+more for the seam of §7.4. The engine's host windows, the hybrid drafter in the engine and the step of a draft tree
+are tested in `sparkplug-models` (§7.1, §7.4, §7.5).
 
 | File | Establishes | Size |
 |---|---|---|

@@ -75,3 +75,36 @@ impl HostDrafter for HybridDrafter {
 pub fn factory<D: HostDrafter + Clone + Sync + 'static>(proto: D) -> HostDrafterFactory {
     Arc::new(move || Box::new(proto.clone()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hybrid::HybridConfig;
+    use crate::lookup::LookupConfig;
+    use crate::shape::Shape;
+
+    #[test]
+    fn a_joined_window_holds_the_mtp_drafts_the_engine_hands_over() {
+        let propose = |shape, mtp: &[TokenId]| {
+            let lookup = LookupConfig { capacity: 1 << 12, ..Default::default() };
+            let mut d = HybridDrafter::new(HybridConfig { lookup, shape, ..Default::default() }).unwrap();
+            HostDrafter::begin(&mut d, &[7, 8, 9, 10, 11, 12, 13, 14, 15, 1, 2, 7, 8]);
+            let mut out = [0; MAX_WINDOW_DRAFTS];
+            let n = d.propose_beside(Some(MtpWindow { drafts: mtp, most: 2 }), &mut out);
+            (d, out[..n].to_vec())
+        };
+        // Behind a match of two tokens lookup drafts are not worth the step of two MTP drafts.
+        assert_eq!(propose(Shape::Chain, &[9, 10]).1, []);
+        assert_eq!(propose(Shape::Joined, &[30, 31]).1, []);
+        // Where these say the same they are, and the window goes on where the MTP drafts end.
+        let (mut d, window) = propose(Shape::Joined, &[9, 10]);
+        assert!(window.len() > 2 && [9, 10, 11, 12, 13, 14, 15].starts_with(&window), "{window:?}");
+        // What became of the MTP drafts in it is seen from the tokens, once.
+        let acceptance = |d: &HybridDrafter| [0, 1].map(|i| d.mtp_acceptance(i));
+        let before = acceptance(&d);
+        HostDrafter::observe(&mut d, window.len(), 2, true);
+        assert_eq!(acceptance(&d), before);
+        HostDrafter::extend(&mut d, &[9, 50]);
+        assert!(acceptance(&d)[0] > before[0] && acceptance(&d)[1] < before[1]);
+    }
+}

@@ -458,8 +458,8 @@ occurrence of the same suffix, and from the MTP drafter. §4 runs the best of th
 ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §4.5) make more of the rest:
 
 - **Joined**: one chain of all that the drafts at hand agree on. It can start with the MTP drafts and go on with
-  lookup drafts, and takes the word of the surer one where they say the same. It runs on any backend once the host
-  is told the MTP drafts.
+  lookup drafts, and takes the word of the surer one where they say the same. It runs on any backend: the
+  engine's seam tells the drafter the MTP drafts.
 - **Trees**: branches too, where another chain goes on differently, each priced with the row and the jump it
   costs. They need tree kernels ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.2).
 
