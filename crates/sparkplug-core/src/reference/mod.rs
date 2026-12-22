@@ -1,7 +1,6 @@
 //! `ReferenceBackend`: the 14 kernel families in scalar FP32 — the oracle every CUDA kernel is
 //! tested against (seam S2). Calls execute immediately; `begin_graph`/`end_graph`/`run_graph`
 //! record and replay the call list, so graph-shaped control flow is testable without a GPU.
-//! A kernel that would reach another slot's state is refused ([`guard`]).
 mod common;
 mod guard;
 mod k01;
@@ -79,7 +78,8 @@ impl ReferenceBackend {
 
     fn execute(&mut self, call: &KernelCall<'_>) -> Result<(), BackendError> {
         *self.launches.entry(call.family()).or_default() += 1;
-        // A batched call is, by definition, the calls of its entries.
+        // A batched call is, by definition, the calls of its entries. A kernel that would reach the
+        // state of another slot is refused (`guard`).
         match call.split_entries()? {
             Some(entries) => guard::entries(&mut self.mem, &entries, Self::run),
             None => guard::call(&mut self.mem, call, Self::run),
