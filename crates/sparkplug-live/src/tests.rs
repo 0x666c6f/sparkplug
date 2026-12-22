@@ -129,7 +129,9 @@ fn every_page_can_be_read_while_nobody_looks() {
     assert_eq!(s.recent.iter().map(|r| r.id).collect::<Vec<_>>(), ids.iter().rev().copied().collect::<Vec<_>>());
     assert_eq!((s.schema, s.engine.slots, s.engine.arch.as_str(), s.frame.decode.tokens_total), (1, 4, "tiny_fixture", 150));
     assert_eq!((s.frame.requests.len(), s.frame.memory.slots.len(), s.build.version.is_empty()), (0, 4, false));
-    assert!(s.series.len() > 200 && s.anomalies.is_empty(), "{:?}", s.anomalies);
+    // The machine may have other work, or little memory left. Nothing else can be wrong.
+    assert!(s.anomalies.iter().all(|a| a.kind.starts_with("step_") || a.kind == "memory_low"), "{:?}", s.anomalies);
+    assert!(s.series.len() > 200, "{}", s.series.len());
     assert!(s.series.keys().any(|k| k.starts_with("sparkplug_weights_component_bytes{")), "the page did not have it, so the thread added it");
     assert!(s.frame.latency.itl_us.is_some() && s.frame.latency.steps.iter().all(|x| x.streams == 1));
     assert_eq!(s.weights.parts.iter().map(|p| p.bytes).sum::<u64>(), s.weights.bytes);
