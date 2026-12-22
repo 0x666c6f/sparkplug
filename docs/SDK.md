@@ -90,8 +90,9 @@ change = "Double the timeout. Answer with the whole file, and with nothing else.
 print(client.chat(f"{change}\n\n{code}", prediction=code, temperature=0).text)
 ```
 
-The prediction never changes the answer. It is there to make it faster, and **today it does not do that yet**: the
-server reads and checks it, and the engine does not use it. Programs that send it need no change when it does.
+The prediction never changes the answer. It makes it faster on a server that runs with `--host-drafter hybrid`: that
+drafter copies from it, so a step can emit several tokens where the answer goes as predicted. Without that option, the
+default, the server reads and checks a prediction and does nothing with it.
 
 [`edit_file.py`](../sdk/python/examples/edit_file.py) shows the difference, and writes the file with `--write`:
 
