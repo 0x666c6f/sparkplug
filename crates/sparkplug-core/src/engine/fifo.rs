@@ -132,6 +132,11 @@ impl Fifo {
         g.items.drain(..).collect()
     }
 
+    /// Whether request `id` waits here: until the moment it counts as active.
+    pub fn holds(&self, id: RequestId) -> bool {
+        locked(&self.inner).items.iter().any(|q| q.id == id)
+    }
+
     /// The requests that wait and the active ones, at one moment.
     pub fn depth(&self) -> (usize, usize) {
         // Cancelled entries stay queued until the engine pops and finishes them (I2).
@@ -167,7 +172,9 @@ mod tests {
         assert_eq!((push(6), f.depth()), (Err(Rejected::QueueFull), (5, 0)));
         // Taking a request moves it from the queue to a slot; it makes no room for another.
         let taken = |n| matches!(n, Some(Next::Request(_)));
-        assert!(taken(f.try_pop()) && matches!(f.pop(), Next::Request(q) if q.id == RequestId(2)));
+        assert!(f.holds(RequestId(1)) && taken(f.try_pop()));
+        assert_eq!((f.holds(RequestId(1)), f.holds(RequestId(2)), f.depth()), (false, true, (4, 1)), "it waits or it is active");
+        assert!(matches!(f.pop(), Next::Request(q) if q.id == RequestId(2)));
         assert_eq!((push(7), f.depth()), (Err(Rejected::QueueFull), (3, 2)));
         // An active request that ends does.
         f.give_back();

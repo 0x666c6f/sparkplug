@@ -62,6 +62,7 @@ fn b2_requests_beyond_the_slots_wait_queued() {
     }
     assert_eq!(r.engine.request_log(gb.id).last(), Some(&S::Decoding));
     assert_eq!(r.engine.request_log(gc.id), vec![S::Queued]);
+    assert_eq!([ga.id, gb.id, gc.id].map(|id| r.engine.is_queued(id)), [false, false, true]);
     on.store(false, Ordering::SeqCst);
     r.gate.release();
     for g in [ga, gb, gc] {

@@ -24,7 +24,7 @@ use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use sparkplug_core::arch::StateGeometry;
-use sparkplug_core::engine::{Engine, EngineStats, Event, GenerateRequest, Generation, RequestState};
+use sparkplug_core::engine::{Engine, EngineStats, Event, GenerateRequest, Generation};
 use sparkplug_core::ids::{RequestId, TokenId};
 use sparkplug_core::telemetry::{MemInfo, ProcessMemory};
 use sparkplug_core::{EngineError, Health, Rejected};
@@ -92,7 +92,7 @@ impl Orders {
     /// Resolves when request `id` of a client has to end because the server shuts down.
     async fn shutdown(&self, engine: &Engine, id: RequestId) {
         self.closed.heard().await;
-        if engine.request_log(id) != [RequestState::Queued] {
+        if !engine.is_queued(id) {
             self.cut_off.heard().await;
         }
     }

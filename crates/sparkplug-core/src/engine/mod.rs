@@ -544,6 +544,12 @@ impl Engine {
         EngineStats { queued: queued as u32, active: active as u32, ..locked(&self.shared.stats).clone() }
     }
 
+    /// Whether request `id` still waits in the queue. Once [`Engine::stats`] counts it as active it does not:
+    /// its transitions say so only a moment later, and are forgotten after a while.
+    pub fn is_queued(&self, id: RequestId) -> bool {
+        self.shared.fifo.holds(id)
+    }
+
     /// The state transitions recorded for a request.
     pub fn request_log(&self, id: RequestId) -> Vec<RequestState> {
         locked(&self.shared.log).of(id)

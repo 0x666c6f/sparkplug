@@ -16,7 +16,6 @@ use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{FromRequest, Request};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use sparkplug_core::engine::request::RequestState;
 use sparkplug_core::engine::{Dictation, Event, FinishReason, GenerateRequest, Generation, Predicted, TokenLogprobs};
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::telemetry::TraceContext;
@@ -768,7 +767,7 @@ impl Run {
     /// when the prompt has been read.
     fn has_a_slot(&self) -> bool {
         self.live.iter().any(|&i| match &self.choices[i].stage {
-            Stage::Generating(generation, _) => self.s.engine().request_log(generation.id) != [RequestState::Queued],
+            Stage::Generating(generation, _) => !self.s.engine().is_queued(generation.id),
             _ => false,
         })
     }
