@@ -429,6 +429,11 @@ async fn a_model_is_found_by_its_name() {
         assert_eq!(v["error"]["param"], "model");
         assert!(v["error"]["message"].as_str().unwrap().contains(&format!("{path:?}")), "{v}");
     }
+    // What is no name at all.
+    for path in ["%ff", "spark%C3", "org%2F%80"] {
+        let (status, v) = ask(&format!("/v1/models/{path}")).await;
+        assert_eq!((status, error_code(&v).as_str()), (StatusCode::NOT_FOUND, "not_found"), "{path}");
+    }
 }
 
 /// A path that is known, asked in a way it does not have, says which ways it has.

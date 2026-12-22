@@ -20,6 +20,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use axum::extract::rejection::PathRejection;
 use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, Uri};
 use axum::middleware::{self, Next};
@@ -488,7 +489,9 @@ async fn models(State(s): State<AppState>) -> axum::Json<Value> {
 }
 
 /// `GET /v1/models/{id}`: the entry of one name.
-async fn model(State(s): State<AppState>, Path(id): Path<String>) -> Response {
+async fn model(State(s): State<AppState>, id: Result<Path<String>, PathRejection>) -> Response {
+    // Bytes that are no text are nobody's name.
+    let Ok(Path(id)) = id else { return ApiError::not_found().into_response() };
     let served = &s.0.cfg.served_model_names;
     if served.contains(&id) {
         axum::Json(model_json(&s, &id)).into_response()
