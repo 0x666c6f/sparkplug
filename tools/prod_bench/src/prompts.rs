@@ -25,6 +25,9 @@ pub const TASKS: [(&str, &str); 8] = [
 pub const BENCH_PROMPT_INDEX: usize = 2;
 /// Its `usage.prompt_tokens` on the study's server (NemoChonk-Nano, Tekken v15, `mistral_common` 2.0.0rc1).
 pub const BENCH_PROMPT_TOKENS: u64 = 5633;
+/// Its [`fingerprint`]. The gates compare a result's prompt with this constant, not with what the
+/// build at hand generates, so that a change of the generator cannot move a gate unnoticed.
+pub const BENCH_PROMPT_BLAKE3_16: &str = "06ea69f672cd1121";
 
 const REGIONS: [&str; 4] = ["Lyon", "Paris", "Nantes", "Genève"];
 const STATUSES: [&str; 5] = ["timeout", "ok", "retry", "blocked", "ok"];
@@ -87,6 +90,8 @@ pub fn bench_prompt() -> String {
 /// The depths of the three Needle cases and the code each must return.
 pub const NEEDLE_DEPTHS: [f64; 3] = [0.1, 0.5, 0.9];
 pub const NEEDLE_CODES: [&str; 3] = ["b124f029ac77", "319acb94ff18", "e88b231d90ac"];
+/// The fingerprints of the three prompts, pinned as [`BENCH_PROMPT_BLAKE3_16`] is.
+pub const NEEDLE_BLAKE3_16: [&str; 3] = ["dd3d9ff2d2ea746c", "8885d6fccf2a4a3f", "732b4ceeafcbf5ab"];
 /// The question at the end of every Needle prompt.
 pub const NEEDLE_QUESTION: &str = "Return only the archival identifier for project Willow.";
 
@@ -148,6 +153,7 @@ mod tests {
             assert_eq!((p.len(), p.chars().count(), fnv1a64(p.as_bytes())), (bytes, chars, fnv), "suite prompt {i}");
         }
         let p = bench_prompt();
+        assert_eq!(fingerprint(&p), BENCH_PROMPT_BLAKE3_16);
         assert!(p.starts_with("Rédige en français une synthèse pour la direction"));
         assert_eq!(
             p.lines().nth(2),
@@ -163,6 +169,7 @@ mod tests {
         for (i, (position, fnv)) in pins.into_iter().enumerate() {
             let c = needle_case(i);
             assert_eq!((c.position, c.rows, c.text.len(), fnv1a64(c.text.as_bytes())), (position, 583, 78831, fnv), "needle case {i}");
+            assert_eq!(fingerprint(&c.text), NEEDLE_BLAKE3_16[i], "needle case {i}");
             assert!(c.text.contains(&format!("project Willow is {}.", c.code)));
             assert!(c.text.ends_with(NEEDLE_QUESTION));
         }

@@ -9,6 +9,7 @@ use std::process::{Child, Command, Output, Stdio};
 use prod_bench::gsm8k::INSTRUCTION;
 use prod_bench::mock::{Flavor, MockConfig, MockServer};
 use prod_bench::prompts;
+use prod_bench::report::{GATE_ARCH, GATE_RECIPE};
 use prod_bench::stats::mcnemar_exact;
 use serde_json::{json, Value};
 
@@ -47,9 +48,10 @@ fn read_json(p: &Path) -> Value {
     serde_json::from_str(&std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))).expect("JSON")
 }
 
-/// A mock fast enough for tests: 3 ms to the first token, 1 ms a chunk.
+/// A mock fast enough for tests: 3 ms to the first token, 1 ms a chunk. It says it runs the model
+/// the gates are defined on.
 fn quick() -> MockConfig {
-    MockConfig { first_token_ms: 3, chunk_ms: 1, ..MockConfig::default() }
+    MockConfig { arch: GATE_ARCH.into(), recipe: GATE_RECIPE.into(), first_token_ms: 3, chunk_ms: 1, ..MockConfig::default() }
 }
 
 fn values(v: &Value) -> Vec<f64> {
@@ -177,6 +179,32 @@ fn the_full_protocol_judges_g_d1() {
     assert!(stderr(&o).contains("G-D1 pass"), "{}", stderr(&o));
     let seeds: Vec<u64> = m.bodies().iter().map(|b| b["seed"].as_u64().unwrap()).collect();
     assert_eq!(seeds, [42, 42, 43, 44, 45, 46]);
+}
+
+#[test]
+fn a_decode_gate_is_not_judged_on_another_model_k_mode_or_sampling() {
+    let g_d1 = |cfg: MockConfig, more: &[&str]| {
+        let m = MockServer::start(cfg, 0).unwrap();
+        let o = run(&[&["decode", "--url", &m.url(), "--concurrency", "1", "--gate"], more].concat());
+        (code(&o), stderr(&o))
+    };
+    std::thread::scope(|s| {
+        let runs = [
+            (MockConfig { arch: "mock".into(), ..quick() }, vec![], "the server runs mock / w25-int4-mxfp8"),
+            (MockConfig { mtp_k: 0, ..quick() }, vec![], "the server ran K = 0"),
+            (MockConfig { lossy: true, ..quick() }, vec![], "in mode lossy, not speculative"),
+            (quick(), vec!["--no-metrics"], "/metrics was not read"),
+            (quick(), vec!["--extra-body", r#"{"stop": ["x"]}"#], "--extra-body changes the requests"),
+            (quick(), vec!["--seeds", "1,2,3,4,5"], "seeds [1,2,3,4,5]"),
+        ];
+        for (cfg, more, reason) in runs {
+            s.spawn(move || {
+                let (code, err) = g_d1(cfg, &more);
+                assert_eq!(code, 4, "{more:?}: {err}");
+                assert!(err.contains("G-D1 not judged") && err.contains(reason), "{more:?}: {err}");
+            });
+        }
+    });
 }
 
 #[test]

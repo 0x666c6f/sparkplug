@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use crate::gsm8k::{self, Paired};
+use crate::prompts;
 use crate::stats::{self, Difference, Dist};
 
 pub const TOOL: &str = "prod-bench";
@@ -20,8 +21,15 @@ pub const GIT_SHA: &str = env!("PROD_BENCH_GIT_SHA");
 /// SPEC §10 thresholds.
 pub const G_D1_TOK_S: f64 = 110.0;
 pub const G_D2_TOK_S: f64 = 79.74;
+/// And the protocol they hold for. A gate is judged on nothing else: a result that differs in any
+/// of it, or does not say, is *not judged*, whatever its numbers are.
 pub const GATE_WARM_PASSES: u64 = 5;
 pub const GATE_MAX_TOKENS: u64 = 256;
+pub const GATE_SEEDS: [u64; 5] = [42, 43, 44, 45, 46];
+pub const GATE_K: u64 = 2;
+/// What a sparkplug server must run, as `/v1/models` names it.
+pub const GATE_ARCH: &str = "nemochonk_nano";
+pub const GATE_RECIPE: &str = "w25-int4-mxfp8";
 pub const G_A2_CASES: usize = 3;
 
 /// The envelope of one run.
@@ -100,37 +108,128 @@ fn find_setting(e: &Value, c: u64, temperature: f64) -> Option<&Value> {
     settings(e).into_iter().find(|s| s["concurrency"].as_u64() == Some(c) && s["temperature"].as_f64().is_some_and(|t| (t - temperature).abs() < 1e-9))
 }
 
+/// Why a result's server is not what the gates are defined on. Only sparkplug says what it runs.
+fn off_model(e: &Value) -> Option<String> {
+    let t = &e["target"];
+    if t["server"] != "sparkplug" {
+        return None;
+    }
+    let name = |k: &str| t["x_sparkplug"][k].as_str().unwrap_or("?");
+    let (arch, recipe) = (name("arch"), name("recipe"));
+    ((arch, recipe) != (GATE_ARCH, GATE_RECIPE)).then(|| format!("the server runs {arch} / {recipe}, the gate is defined on {GATE_ARCH} / {GATE_RECIPE}"))
+}
+
+/// The K a run asked for: the request's own, else the server's.
+fn declared_k(e: &Value) -> Option<u64> {
+    e["config"]["extra_body"]["x_mtp_k"].as_u64().or(e["target"]["mtp_k"].as_u64())
+}
+
+/// Why a setting did not run at the gates' K, or is not known to have. What was asked for and what
+/// the server's counters saw must both agree, where there is one; where there is neither, nothing
+/// says which K the numbers belong to.
+fn off_k(e: &Value, setting: &Value) -> Option<String> {
+    let ran = setting["summary"]["drafts_per_step"].as_f64();
+    match (declared_k(e), ran) {
+        (None, None) => Some("K is not known: the server does not say it, and no counter of its steps was read".into()),
+        (Some(k), _) if k != GATE_K => Some(format!("the server ran K = {k}")),
+        (_, Some(d)) if d.round() != GATE_K as f64 => Some(format!("the server drafted {d:.2} tokens a step, not {GATE_K}")),
+        _ => None,
+    }
+}
+
+/// Why a setting's requests did not all decode losslessly at K > 0. Only sparkplug tags its requests.
+fn off_mode(e: &Value, setting: &Value) -> Option<String> {
+    if e["target"]["server"] != "sparkplug" {
+        return None;
+    }
+    let modes: Vec<&str> = setting["summary"]["modes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    match modes[..] {
+        ["speculative"] => None,
+        [] => Some("the mode the server decoded in is not known: /metrics was not read".into()),
+        _ => Some(format!("the server decoded in mode {}, not speculative", modes.join(" and "))),
+    }
+}
+
+/// `--extra-body` fields that change what a request measures. Harmless are a per-request K (checked
+/// on its own), a floor on the tokens of a stream that must emit all of them anyway (`streams`),
+/// sampling fields at temperature 0, and at any temperature the values sparkplug applies by default.
+fn off_fields(e: &Value, temperature: f64, streams: bool) -> Option<String> {
+    let extra = e["config"]["extra_body"].as_object()?;
+    let odd: Vec<String> = extra
+        .iter()
+        .filter(|(k, v)| match k.as_str() {
+            "x_mtp_k" => false,
+            "min_tokens" => !streams,
+            "top_p" | "min_p" | "top_k" if temperature == 0.0 => false,
+            "top_p" => v.as_f64() != Some(1.0),
+            "min_p" => v.as_f64() != Some(0.005),
+            "reasoning_effort" => *v != "high",
+            _ => true,
+        })
+        .map(|(k, v)| format!("`{k}`: {v}"))
+        .collect();
+    (!odd.is_empty()).then(|| format!("--extra-body changes the requests ({})", odd.join(", ")))
+}
+
+/// What keeps a decode setting from being judged besides its prompt: the passes, the seeds, the
+/// tokens, the server, its K and its mode.
+fn off_decode_protocol(e: &Value, setting: &Value) -> Vec<String> {
+    let (cfg, sum) = (&e["config"], &setting["summary"]);
+    let mut why = vec![];
+    let warm = sum["warm_passes"].as_u64();
+    if warm != Some(GATE_WARM_PASSES) || cfg["warmup_passes"].as_u64().unwrap_or(0) == 0 || cfg["max_tokens"].as_u64() != Some(GATE_MAX_TOKENS) {
+        why.push(format!("this run: {} warm-up and {} warm passes, max_tokens {}", cfg["warmup_passes"], sum["warm_passes"], cfg["max_tokens"]));
+    }
+    if cfg["seeds"] != json!(GATE_SEEDS) {
+        why.push(format!("seeds {}, not {}", cfg["seeds"], json!(GATE_SEEDS)));
+    }
+    why.extend(off_fields(e, setting["temperature"].as_f64().unwrap_or(0.0), true));
+    if sum["conformance"]["ok"] != true || sum["conformance"]["usage_reported"] != true {
+        why.push("the passes did not follow the protocol (see the conformance notes)".into());
+    }
+    why.extend(off_model(e));
+    why.extend(off_k(e, setting));
+    why.extend(off_mode(e, setting));
+    why
+}
+
+/// A measured mean against a floor, if nothing in `why` keeps it from being judged.
+fn judged(why: Vec<String>, mean: Option<f64>, floor: f64) -> (Verdict, Option<String>) {
+    match mean {
+        _ if !why.is_empty() => (Verdict::NotJudged, Some(why.join("; "))),
+        None => (Verdict::NotJudged, Some("no warm pass".into())),
+        Some(m) if m >= floor => (Verdict::Pass, None),
+        Some(_) => (Verdict::Fail, None),
+    }
+}
+
 /// G-D1 and G-D2: c1 decode on the bench prompt, tokens ÷ wall time including TTFT, mean of 5 warm
-/// passes of 256 tokens, K = 2 (a server that does not say which K it runs is held to them).
+/// passes of 256 tokens, K = 2.
 fn decode_gates(e: &Value) -> Vec<Gate> {
     let cfg = &e["config"];
     let mut out = vec![];
     for (id, temperature, limit) in [("G-D1", 0.0, G_D1_TOK_S), ("G-D2", 0.6, G_D2_TOK_S)] {
         let Some(s) = find_setting(e, 1, temperature) else { continue };
-        let criterion =
-            format!("c1, temperature {temperature}, K = 2: tok/s incl. TTFT, mean of {GATE_WARM_PASSES} warm passes of {GATE_MAX_TOKENS} tokens ≥ {limit}");
+        let criterion = format!(
+            "c1, temperature {temperature}, K = {GATE_K}, bench prompt {}: tok/s incl. TTFT, mean of {GATE_WARM_PASSES} warm passes of {GATE_MAX_TOKENS} tokens ≥ {limit}",
+            prompts::BENCH_PROMPT_BLAKE3_16
+        );
         let mean = s["summary"]["tok_s_incl_ttft"]["mean"].as_f64();
-        let value = mean.map_or("—".into(), |m| format!("{m:.2} tok/s"));
         let mut why = vec![];
-        if cfg["warm_passes"].as_u64() != Some(GATE_WARM_PASSES) || cfg["max_tokens"].as_u64() != Some(GATE_MAX_TOKENS) {
-            why.push(format!("this run: {} warm passes, max_tokens {}", cfg["warm_passes"], cfg["max_tokens"]));
+        if cfg["prompts"] != "same" || cfg["prompt_blake3_16"] != prompts::BENCH_PROMPT_BLAKE3_16 {
+            why.push(format!(
+                "the gate is measured on the bench prompt, BLAKE3 {}; this run sent {}",
+                prompts::BENCH_PROMPT_BLAKE3_16,
+                if cfg["prompts"] == "same" { cfg["prompt_blake3_16"].as_str().unwrap_or("an unnamed prompt") } else { "several prompts" }
+            ));
+        } else if s["summary"]["conformance"]["prompt_tokens"] != json!([prompts::BENCH_PROMPT_TOKENS]) {
+            // The text is the bench prompt; what the server made of it is not.
+            let seen = &s["summary"]["conformance"]["prompt_tokens"];
+            why.push(format!("the server counted {seen} prompt tokens, not {}", prompts::BENCH_PROMPT_TOKENS));
         }
-        if cfg["prompts"] != "same" || !cfg["prompt_source"].as_str().is_some_and(|p| p.starts_with("builtin: W25 v3 bench prompt")) {
-            why.push("the gate is measured on the builtin bench prompt".into());
-        }
-        if s["summary"]["conformance"]["ok"] != true {
-            why.push("the passes did not follow the protocol (see the conformance notes)".into());
-        }
-        if let Some(k) = e["target"]["mtp_k"].as_u64().filter(|k| *k != 2) {
-            why.push(format!("the server runs K = {k}"));
-        }
-        let (verdict, reason) = match mean {
-            _ if !why.is_empty() => (Verdict::NotJudged, Some(why.join("; "))),
-            None => (Verdict::NotJudged, Some("no warm pass".into())),
-            Some(m) if m >= limit => (Verdict::Pass, None),
-            Some(_) => (Verdict::Fail, None),
-        };
-        out.push(Gate::new(id, criterion, value, verdict, reason));
+        why.extend(off_decode_protocol(e, s));
+        let (verdict, reason) = judged(why, mean, limit);
+        out.push(Gate::new(id, criterion, mean.map_or("—".into(), |m| format!("{m:.2} tok/s")), verdict, reason));
     }
     out
 }
@@ -706,32 +805,89 @@ pub fn attach_pairing(results: &mut Value, control_label: &str, p: &Paired) {
 mod tests {
     use super::*;
 
-    fn decode_env(mean_incl: f64, warm: u64, k: Option<u64>, ok: bool) -> Value {
-        let s = json!({"key": "c1_t0", "concurrency": 1, "temperature": 0.0,
-            "summary": {"warm_passes": warm, "tok_s_incl_ttft": {"values": [mean_incl], "mean": mean_incl, "sd": null},
-                        "decode_tok_s": {"values": [mean_incl + 3.0], "mean": mean_incl + 3.0, "sd": null}, "conformance": {"ok": ok, "notes": []}}});
+    /// A c1 result at temperature 0 that follows the protocol of G-D1 in everything.
+    fn decode_env(mean_incl: f64) -> Value {
+        let series = |m: f64| json!({"values": [m], "mean": m, "sd": null});
+        let summary = json!({
+            "warm_passes": 5, "tok_s_incl_ttft": series(mean_incl), "decode_tok_s": series(mean_incl + 3.0), "drafts_per_step": 1.98, "modes": ["speculative"],
+            "conformance": {"ok": true, "usage_reported": true, "prompt_tokens": [5633], "notes": []},
+        });
         envelope(
             "decode",
             "x",
-            json!({"url": "http://h:1", "model": "m", "server": "sparkplug", "mtp_k": k}),
-            json!({"warm_passes": warm, "max_tokens": 256, "prompts": "same", "prompt_source": "builtin: W25 v3 bench prompt (suite prompt 2)"}),
-            json!({"settings": [s]}),
+            json!({"url": "http://h:1", "model": "m", "server": "sparkplug", "mtp_k": 2, "x_sparkplug": {"arch": GATE_ARCH, "recipe": GATE_RECIPE}}),
+            json!({"warmup_passes": 1, "warm_passes": 5, "seeds": [42, 43, 44, 45, 46], "max_tokens": 256, "prompts": "same",
+                   "prompt_blake3_16": prompts::BENCH_PROMPT_BLAKE3_16, "extra_body": {}}),
+            json!({"settings": [{"key": "c1_t0", "concurrency": 1, "temperature": 0.0, "summary": summary}]}),
             0,
             0.0,
         )
     }
 
+    /// `e` with the values at some JSON pointers replaced.
+    fn with(e: &Value, changes: &[(&str, Value)]) -> Value {
+        let mut e = e.clone();
+        for (at, v) in changes {
+            *e.pointer_mut(at).unwrap_or_else(|| panic!("{at}")) = v.clone();
+        }
+        e
+    }
+
+    const SUMMARY: &str = "/results/settings/0/summary";
+
     #[test]
     fn g_d1_is_judged_only_on_its_protocol() {
+        let good = decode_env(111.0);
         let verdict = |e: &Value| gates(e)[0].verdict;
-        assert_eq!(verdict(&decode_env(111.0, 5, Some(2), true)), Verdict::Pass);
-        assert_eq!(verdict(&decode_env(92.94, 5, None, true)), Verdict::Fail, "the baseline's number, K unknown");
-        assert_eq!(verdict(&decode_env(200.0, 3, Some(2), true)), Verdict::NotJudged, "three warm passes");
-        assert_eq!(verdict(&decode_env(200.0, 5, Some(0), true)), Verdict::NotJudged, "K = 0");
-        assert_eq!(verdict(&decode_env(200.0, 5, Some(2), false)), Verdict::NotJudged, "the passes stopped early");
-        let e = decode_env(111.0, 5, Some(2), true);
-        assert_eq!(e["gates"][0]["id"], "G-D1");
-        assert!(decode_markdown(&e).contains("| c1_t0 | 5 | 114.00 | 111.00 |"), "{}", decode_markdown(&e));
+        assert_eq!((verdict(&good), verdict(&decode_env(109.9))), (Verdict::Pass, Verdict::Fail));
+        assert_eq!((&good["gates"][0]["id"], &good["gates"][0]["verdict"]), (&json!("G-D1"), &json!("pass")));
+        assert!(decode_markdown(&good).contains("| c1_t0 | 5 | 114.00 | 111.00 |"), "{}", decode_markdown(&good));
+        let at = |field: &str| format!("{SUMMARY}/{field}");
+        for (changed, value, reason) in [
+            ("/config/prompt_blake3_16", json!("c1ee811437de8471"), "this run sent c1ee811437de8471"),
+            ("/config/prompt_blake3_16", Value::Null, "this run sent an unnamed prompt"),
+            ("/config/prompts", json!("suite"), "this run sent several prompts"),
+            (&at("conformance/prompt_tokens"), json!([128]), "the server counted [128] prompt tokens, not 5633"),
+            (&at("warm_passes"), json!(3), "3 warm passes"),
+            ("/config/warmup_passes", json!(0), "0 warm-up and 5 warm passes"),
+            ("/config/max_tokens", json!(16), "max_tokens 16"),
+            ("/config/seeds", json!([1, 2, 3, 4, 5]), "seeds [1,2,3,4,5], not [42,43,44,45,46]"),
+            (&at("conformance/ok"), json!(false), "did not follow the protocol"),
+            (&at("conformance/usage_reported"), json!(false), "did not follow the protocol"),
+            ("/target/x_sparkplug/arch", json!("tiny_fixture"), "the server runs tiny_fixture / w25-int4-mxfp8"),
+            ("/target/x_sparkplug", Value::Null, "the server runs ? / ?"),
+            ("/target/mtp_k", json!(0), "the server ran K = 0"),
+            ("/config/extra_body", json!({"x_mtp_k": 0}), "the server ran K = 0"),
+            (&at("drafts_per_step"), json!(0.4), "the server drafted 0.40 tokens a step, not 2"),
+            (&at("modes"), json!([]), "/metrics was not read"),
+            (&at("modes"), json!(["lossy"]), "in mode lossy, not speculative"),
+            (&at("modes"), json!(["lossy", "speculative"]), "in mode lossy and speculative"),
+            ("/config/extra_body", json!({"stop": ["a"]}), "--extra-body changes the requests (`stop`: [\"a\"])"),
+        ] {
+            let g = &gates(&with(&good, &[(changed, value.clone())]))[0];
+            assert_eq!(g.verdict, Verdict::NotJudged, "{changed} = {value}");
+            assert!(g.reason.as_ref().is_some_and(|r| r.contains(reason)), "{changed} = {value}: {:?}", g.reason);
+        }
+        // K said by one side alone is known; said by neither it is not.
+        let k = |claimed: Value, ran: Value| verdict(&with(&good, &[("/target/mtp_k", claimed), (&at("drafts_per_step"), ran)]));
+        assert_eq!((k(json!(2), Value::Null), k(Value::Null, json!(2.0)), k(Value::Null, Value::Null)), (Verdict::Pass, Verdict::Pass, Verdict::NotJudged));
+        for harmless in [json!({"x_mtp_k": 2}), json!({"min_tokens": 256, "top_p": 0.9, "min_p": 0.1, "top_k": 1}), json!({"reasoning_effort": "high"})] {
+            assert_eq!(verdict(&with(&good, &[("/config/extra_body", harmless.clone())])), Verdict::Pass, "{harmless}");
+        }
+        // The baseline says neither its model nor a mode; its counters say K = 2.
+        let vllm = with(&decode_env(92.94), &[("/target/server", json!("vllm")), ("/target/mtp_k", Value::Null), (&at("modes"), json!([]))]);
+        assert_eq!(verdict(&vllm), Verdict::Fail);
+    }
+
+    #[test]
+    fn g_d2_takes_the_default_sampling_and_no_other() {
+        let sampled = with(&decode_env(85.0), &[("/results/settings/0/temperature", json!(0.6))]);
+        let judged = |extra: Value| gates(&with(&sampled, &[("/config/extra_body", extra)])).remove(0);
+        assert_eq!((judged(json!({})).id, judged(json!({})).verdict), ("G-D2", Verdict::Pass));
+        assert_eq!(judged(json!({"top_p": 1.0, "min_p": 0.005})).verdict, Verdict::Pass, "the pins of docs/OPS_DEPLOY.md §9");
+        for narrowed in [json!({"top_k": 1}), json!({"top_p": 0.1}), json!({"min_p": 0.9})] {
+            assert_eq!(judged(narrowed.clone()).verdict, Verdict::NotJudged, "{narrowed} makes the tokens easier to draft");
+        }
     }
 
     #[test]

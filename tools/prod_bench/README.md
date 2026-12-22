@@ -200,13 +200,27 @@ The study measured 31,729 to 31,730 prompt tokens per case and passed 3 / 3.
 
 | gate | criterion | judged only when |
 |---|---|---|
-| G-D1 | c1, T = 0: tok/s incl. TTFT, mean of 5 warm passes of 256 tokens ≥ 110 | 5 warm passes, `max_tokens 256`, the built-in bench prompt for every stream, conformance ok, and the server reports K = 2 (a server that doesn't report K is held to it) |
+| G-D1 | c1, T = 0: tok/s incl. TTFT, mean of 5 warm passes of 256 tokens ≥ 110 | the run followed the decode protocol to the letter (below) on the bench prompt, BLAKE3 `06ea69f672cd1121`, counted as 5,633 tokens |
 | G-D2 | the same at T = 0.6, ≥ 79.74 | as G-D1, with `--temperatures` including 0.6 |
 | G-Q1 | GSM8K-300: ≥ 285 correct and exact McNemar p ≥ 0.05 against the baseline's per-item rows | 300 items, paired against a baseline over the same items. A failed request fails the gate. |
 | G-A2 | Needle at 32K: 3 / 3 | all three cases ran. A failed request fails the gate. |
 
 A gate that cannot be judged says why. With `--gate` the command exits 4 if any gate wasn't
 judged (or none applies) and 8 if one failed.
+
+A gate never passes on something else than what it is defined on. A decode gate is judged only if:
+
+- there was a warm-up pass, then 5 warm passes with seeds 42–46, and `max_tokens` was 256;
+- every warm stream emitted exactly 256 tokens by the server's own `usage`;
+- the run is known to have used K = 2: the K asked for (`x_mtp_k`, else the server's `mtp_k`) and
+  the drafts/step of its counters agree where both exist, and at least one of them does;
+- a sparkplug server ran `nemochonk_nano` / `w25-int4-mxfp8`, and tagged its requests `speculative`
+  and nothing else. So `lossy` runs are not judged, and neither is a run with `--no-metrics`;
+- `--extra-body` left the requests alone. It may carry `x_mtp_k`, `min_tokens`,
+  `reasoning_effort "high"`, `top_p 1.0` and `min_p 0.005`, and at T = 0 any `top_p`, `min_p` or
+  `top_k`. A field of the protocol itself (`temperature`, `max_tokens`, …) is refused outright.
+
+The mock server says it runs the model `mock`, so a dry run is never judged.
 
 ## Comparing two servers
 
