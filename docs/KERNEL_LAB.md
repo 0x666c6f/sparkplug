@@ -1,6 +1,6 @@
 # sparkplug — the Kernel Lab
 
-Status: as built. Date: 2026-12-22. It describes the kernels and the step of `main` at `9237063`.
+Status: as built. Date: 2026-12-22. It describes the kernels and the step of `main` at `83323cb`.
 Vocabulary: [GLOSSARY.md](GLOSSARY.md). Kernels: [CUDA_KERNELS.md](CUDA_KERNELS.md). Dual stream, that is a
 step's main lane and side lane: [M2_NOTES.md](M2_NOTES.md) §9. Drafts per stream:
 [ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md).
@@ -51,7 +51,7 @@ python3 -IB tools/kernel_lab/report.py --write    # record today's numbers as th
 ```
 
 It compiles every `crates/sparkplug-cuda/kernels/*.cu` with the flags of `build.rs`, to device code only. The
-budget, `tools/kernel_lab/budget.json`, holds six numbers for each kernel, 109 today: registers, stack, spill
+budget, `tools/kernel_lab/budget.json`, holds six numbers for each kernel, 110 today: registers, stack, spill
 stores, spill loads, static shared memory, and the most dynamic shared memory a launcher gives it (from
 `limits.py`). `--check` fails if a number grew, if a kernel is not in the budget, or if a kernel in the budget is
 gone. A number that shrank is reported and passes. Another nvcc than the budget's 13.0.88 is reported too.
@@ -170,6 +170,9 @@ Such changes came while the lab was being built, and since:
   each call, and `plan.py --check` each kernel of a new export.
 - 40d532e: `test_limits.py` named the grid and the 480 threads of `k_head_screen`. 9237063 changed when K03 asks
   for its weights, which no launch shows.
+- 83323cb: `test_limits.py` named the scan's copy for two rows and its 16 bytes more a block, `--check` its registers.
+  4b12075 gives K03 36 blocks for the stream's first matrix behind a fork, and nothing named that, because no call
+  of `test_limits.py` was behind one. It has such calls now (`first`).
 
 ## 3. Findings
 
@@ -267,9 +270,10 @@ Launches are what the source does; bytes and times are `[ESTIMATE]`s:
 | 8 × 2 | 795 | 7,093 | 7,393 | 704 | 36.0 ms | 37.1 ms, `x-z8-z2a` |
 | 8 × 3 | 827 | 8,460 | 8,892 | 837 | 43.2 ms | 48.8 ms, nsys, 5368f1c |
 
-- **The plan matches what ran.** Every kernel of the 1,473 steps in the eleven exports of `test_plan.py` is where
-  `plan.py` has it `[MEASURED]`. Ten are of earlier builds. `x-z8-z2a`, which the GPU lane recorded on 2026-12-22,
-  is of today's: grids, threads and shared memory of its 55 steps are as planned too, for 1 to 8 streams.
+- **The plan matches what ran.** Every kernel of the 1,528 steps in the twelve exports of `test_plan.py` is where
+  `plan.py` has it `[MEASURED]`. Eleven are of earlier builds. `x-f8-b`, which the GPU lane recorded on 2026-12-22,
+  is of today's: grids, threads and shared memory of its 55 steps are as planned too, for 1 to 8 streams. So are
+  those of the 642 steps in five more of its recordings (`x-f8-a`, `x-f4-a`, `x-f4-b`, `f1a`, `f1b`).
 - **Bytes predict time.** Over ADR-003's twelve cases (2 to 8 streams, K = 1 and 2, measured before a738908),
   the bytes loaded, at 225 GB/s, are 89 to 96 % of the measured step. The steps in the table are at 89 to 99 %.
 - **Different texts share fewer experts.** One text's rows pick from about 92 equally likely experts of a layer's
@@ -347,10 +351,10 @@ Spills, bytes per thread, stores and loads `[MEASURED: nvcc 13.0.88]`. They say 
 | `k_router_gate_rows`, `k_router_gate<1,12>` | 12 | 16 | steps of more than 8 rows, and of 1 |
 | `k_head_screen<3>`, `<4>`, and `<2>` | 16, 8 | 16, 8 | steps of 2 to 4 rows |
 
-`k_dsa_scan<3>` and K03's `k_linear_u4_batch<4,24>`, for 7 and 8 rows, spill 12 bytes or less. The shapes of K13 and
-K03 that spilled the most are gone (6d795e7, 571e5f4). The head screen's few bytes are the price of 40d532e, which
-keeps a line of parameters in registers and is faster all the same: three rows 1,194 → 1,098 µs. For more than 16
-rows K13 has 240 registers a thread; 255 is the most.
+K03's `k_linear_u4_batch<4,24>`, for 7 and 8 rows, spills 12 bytes or less. `k_dsa_scan<3>` spills none since 83323cb,
+and the shapes of K13 and K03 that spilled the most are gone (6d795e7, 571e5f4). The head screen's few bytes are the
+price of 40d532e, which keeps a line of parameters in registers and is faster all the same: three rows 1,194 → 1,098
+µs. For more than 16 rows K13 has 240 registers a thread; 255 is the most.
 
 ### 3.7 Steps of 16 streams and of 32 rows
 
@@ -380,9 +384,6 @@ of eight. What one program would need:
 
 ## 4. What is still open
 
-- **A budget of today's kernels.** `report.py --check` names 33 numbers over `budget.json`, all of kernels that
-  changed since it was written: K03, K05, K06, K09 and K13. Run `python3 -IB tools/kernel_lab/report.py --write` and
-  commit the file with the kernels.
 - **Experts per step.** Bytes rest on two fits: 8.46 routes a row over 92 equally likely experts for one text, and
   a pool of 150 for several (§3.4). Counting the different experts of a layer in one run with eight prompts
   would replace the second, and settle what a second read cost.

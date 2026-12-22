@@ -294,14 +294,17 @@ def linear_batch_takes(m, rows, commit=False, hint=1, wide_window=True):
     return u4 or rows > 8 or decode_smem(m.fmt, ks, rows, m.k) > LINEAR_SMEM
 
 
-def plan_units(tiles, groups, ks, warps, cap):
+BATCH_LINEAR_BLOCKS, FIRST_BLOCKS = 48, 36  # of a matrix; of the stream's first behind a fork, which leaves SMs to the side
+
+
+def plan_units(tiles, groups, ks, warps, cap, blocks=BATCH_LINEAR_BLOCKS):
     """`plan_units`: (grid, column ranges per block, tiles per block and round, groups staged at a time)."""
     reach = ceil_div(groups, ks)
     rb = min(ks, warps)
     while rb > 1 and (rb * reach > cap or ks % rb or warps % rb):
         rb -= 1
     jb = ceil_div(ks, rb)
-    ib, most = max(48 // jb, 1), warps // rb
+    ib, most = max(blocks // jb, 1), warps // rb
     rounds = ceil_div(tiles, ib * most)
     tb = ceil_div(tiles, ib * rounds)
     have = rb * reach
@@ -309,24 +312,25 @@ def plan_units(tiles, groups, ks, warps, cap):
     return (ceil_div(tiles, rounds * tb), jb), rb, tb, window
 
 
-def linear_batch(m, rows, hint=1, warps=16):
-    tiles, groups = m.n // 16, m.k // 32
+def linear_batch(m, rows, hint=1, warps=16, first=False):
+    tiles, groups, blocks = m.n // 16, m.k // 32, FIRST_BLOCKS if first else BATCH_LINEAR_BLOCKS
     if u4_applies(m, 1):
         ns, w = next(v for most, v in [(4, (2, 24)), (6, (3, 24)), (8, (4, 24)), (12, (6, warps)), (16, (8, warps)), (STEP_ROWS, (12, 16))] if rows <= most)
         per_group = ns * 72 * 4
-        grid, rb, tb, window = plan_units(tiles, groups, u4_ksplit(tiles, groups), w, (LINEAR_SMEM - w * 256) // per_group)
-        first = launch(f"k_linear_u4_batch<{ns},{w}>", grid, rb * tb * 32, window * per_group + rb * tb * 256, LINEAR_SMEM)
+        grid, rb, tb, window = plan_units(tiles, groups, u4_ksplit(tiles, groups), w, (LINEAR_SMEM - w * 256) // per_group, blocks)
+        units = launch(f"k_linear_u4_batch<{ns},{w}>", grid, rb * tb * 32, window * per_group + rb * tb * 256, LINEAR_SMEM)
     else:
         nb = 1 if rows <= 8 else 2 if rows <= 16 else 3
         per_group = nb * (512 + (32 if m.fmt == "int4" else 0))
-        grid, rb, tb, window = plan_units(tiles, groups, decode_ksplit(m, hint), 16, (LINEAR_SMEM - 1024) // per_group)
-        first = launch(f"k_linear_fp16_batch<{FMT[m.fmt]},{nb},16>", grid, rb * tb * 32, 1024 + window * per_group, LINEAR_SMEM)
-    return [first, launch("k_linear_parts", ceil_div(m.n, 64), 512)]
+        grid, rb, tb, window = plan_units(tiles, groups, decode_ksplit(m, hint), 16, (LINEAR_SMEM - 1024) // per_group, blocks)
+        units = launch(f"k_linear_fp16_batch<{FMT[m.fmt]},{nb},16>", grid, rb * tb * 32, 1024 + window * per_group, LINEAR_SMEM)
+    return [units, launch("k_linear_parts", ceil_div(m.n, 64), 512)]
 
 
-def linear(m, rows, steps=True, commit=False, hint=1, wide_window=True, warps=16):
+def linear(m, rows, steps=True, commit=False, hint=1, wide_window=True, warps=16, first=False):
     """K03 (`steps`, the rows of a step program, and the full head) or K04 (prefill, and the router's gate there).
-    `warps`: of a batch kernel's block for 9 to 16 rows; 24 before 571e5f4."""
+    `warps`: of a batch kernel's block for 9 to 16 rows; 24 before 571e5f4. `first`: the stream's first matrix
+    behind a fork, for which the batch kernels had a block per SM before 4b12075, as for any other."""
     if m.fmt != "bf16" and (m.n % 16 or m.k % 32) or m.wht64 and m.n % 64:
         raise DoesNotFit(f"K03: malformed {m.name} [{m.n}, {m.k}]")
     if m.fmt == "bf16":
@@ -334,7 +338,7 @@ def linear(m, rows, steps=True, commit=False, hint=1, wide_window=True, warps=16
             return launch_tiles(m, rows, commit, steps, hint)
         return [launch("k_linear_decode_bf16", ceil_div(m.n, 64), 256) for _ in split_rows(1 if commit else rows, 8)]
     if steps and linear_batch_takes(m, rows, commit, hint, wide_window):
-        return linear_batch(m, rows, hint, warps)
+        return linear_batch(m, rows, hint, warps, first)
     return launch_tiles(m, rows, commit, steps, hint)
 
 
@@ -579,20 +583,26 @@ def k11_append(g, rows, from_ctl=True, max_context=MAX_CONTEXT, entry_rows=0):
     return out
 
 
-def k11_topk(g, rows, start=None, entry_rows=0):
-    """`start`: the position of row 0 where the launcher knows it (prefill); None in a step."""
+def k11_topk(g, rows, start=None, entry_rows=0, pairs=True):
+    """`start`: the position of row 0 where the launcher knows it (prefill); None in a step. `pairs`: False for the
+    builds before 83323cb, whose scan had no copy for two rows, nor the head weights beside the queries."""
 
     def fits(share):
         return keys + share * q <= BLOCK_SHARED_DEFAULT
 
     k11_entries(rows, entry_rows)
     span = 256 if 256 * (g.idx_dim + 4) <= 40 * 1024 else 128
-    keys, q = span * (g.idx_dim + 4), g.idx_heads * g.idx_dim * 4
+    keys, q = span * (g.idx_dim + 4), g.idx_heads * (g.idx_dim + pairs) * 4
     out, first = [], 0
     for group in split_rows(rows, SCORE_ROWS):
         if start is None or start + first + group > g.idx_topk:
             own = entry_rows or group  # the rows that see the same keys; a copy of the keys serves `share` of them
-            share = 4 if own >= 4 and fits(4) else 3 if own >= 2 and entry_rows and fits(3) else 1
+            if pairs:
+                share = 4 if own >= 4 else own if entry_rows else 1
+                while share > 1 and not fits(share):
+                    share -= 1
+            else:
+                share = 4 if own >= 4 and fits(4) else 3 if own >= 2 and entry_rows and fits(3) else 1
             out.append(launch(f"k_dsa_scan<{share}>", g.sm_count * 2, 256, keys + share * q))
         out.append(launch("k_dsa_select", group, 512))
         first += group

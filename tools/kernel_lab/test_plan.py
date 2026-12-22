@@ -2,6 +2,7 @@
 """Tests of plan.py and exports.py. The last class reads the exports in lab.EXPORTS, and skips those not there."""
 import contextlib
 import io
+import math
 import random
 import sys
 import tempfile
@@ -19,8 +20,10 @@ from lab import export  # noqa: E402
 from plan import Build, Prefill, Shape, Step  # noqa: E402
 
 TODAY = Build()
-WIDE_SCREEN = Build(heads="512 threads")  # main before 40d532e
-SPILLING = Build(heads="spilling")  # main before 6d795e7
+COPIES = Build(k11="one, three or four rows a copy")  # main before 83323cb
+NO_ROOM = replace(COPIES, k03="48 blocks")  # main before 4b12075
+WIDE_SCREEN = replace(NO_ROOM, heads="512 threads")  # main before 40d532e
+SPILLING = replace(NO_ROOM, heads="spilling")  # main before 6d795e7
 WARPS_24 = replace(SPILLING, k03="24 warps")  # main before 571e5f4
 BY_ROUTE = replace(WARPS_24, k06="by route")  # main before 5368f1c
 FOUR_ROWS = replace(BY_ROUTE, k09="three records")  # main before f24d4d4
@@ -126,6 +129,18 @@ class Launches(unittest.TestCase):
         joined = [c.what for c in step.calls if c.block == "draft 1" and not c.forked]
         self.assertEqual(joined, ["embed", "eagle norms", "eagle", "latent_up", "shared_w2", "output norm", "draft head"])
         self.assertFalse([c for c in Step(Shape(8, 2, 2), ONE_LANE).calls if c.lane == "side"])
+
+    def test_the_first_matrix_behind_a_fork_leaves_sms_to_the_side_lane(self):
+        """4b12075: 36 blocks in a batch, for that one alone and only where there is a side lane."""
+
+        def blocks(build, shape, block):
+            calls = [c for c in Step(Shape(*shape), build).calls if c.block == block and c.lane == "main" and plan.FAMILY_OF[c.what] == "K03 linear"]
+            return {c.what: math.prod(c.launches[0].grid) for c in calls}
+
+        self.assertEqual(blocks(TODAY, (8, 1, 1), "b05"), blocks(NO_ROOM, (8, 1, 1), "b05") | {"wqkv_gate": 36})
+        self.assertEqual(blocks(TODAY, (8, 1, 1), "draft 0"), blocks(NO_ROOM, (8, 1, 1), "draft 0") | {"shared_w1": 36})
+        for build, shape, block in [(TODAY, (8, 1, 1), "b00"), (TODAY, (1, 2, 2), "b05"), (replace(TODAY, dual=False), (8, 1, 1), "b05")]:
+            self.assertEqual(blocks(build, shape, block), blocks(replace(build, k03="48 blocks"), shape, block), (build, shape, block))
 
     def test_refuses_what_the_source_refuses(self):
         with self.assertRaises(ValueError):
@@ -284,17 +299,19 @@ class AgainstAnExport(unittest.TestCase):
 
     def test_any_mix_of_options_is_found(self):
         """Trial builds mix old and new ways. A step of 24 rows and one of three streams show every option but K05's
-        gate for few rows, which the step of one stream shows."""
+        gate for few rows, which the step of one stream shows. Without a side lane there is no first matrix behind a fork."""
         rng = random.Random(12)
         for _ in range(12):
             build = Build(**{name: rng.choice(ways) for name, ways in plan.HISTORY.items()})
+            if not build.dual and build.k03 == "48 blocks":
+                build = replace(build, k03="once")
             kinds = [fake_export.play(Step(Shape(*shape), build)) for shape in ((8, 2, 2), (4, 2, 2), (3, 2, 2), (3, 1, 1), (1, 2, 2))]
             self.assertEqual(plan.Reading.find_build(kinds), (build, {id(ks): plan.EXACT for ks in kinds}))
 
     def test_the_build_fits_every_step(self):
         """Eight streams of three rows do not show K03's blocks for 9 to 16 rows; three streams do, and that a build
         reads `eagle` twice."""
-        for shapes, build in ([(8, 2, 2)], replace(ONE_LOAD, k03="once")), ([(8, 2, 2), (3, 2, 2)], EAGLE_TWICE):
+        for shapes, build in ([(8, 2, 2)], replace(ONE_LOAD, k03="48 blocks")), ([(8, 2, 2), (3, 2, 2)], EAGLE_TWICE):
             self.path.unlink(missing_ok=True)
             status, out = self.check(self.steps(*shapes, build=EAGLE_TWICE))
             self.assertEqual(status, 0, out)
@@ -425,7 +442,7 @@ class CommandLine(unittest.TestCase):
 
 class Recorded(unittest.TestCase):
     def test_every_step_of_every_export(self):
-        for name, build in [("h2a-c1", NO_FACTORS), ("g4b-c1", OLD_K09), ("dsa3", OLD_K09), ("k2-base", replace(OLD_K09, k06="batch", k05="in flight", heads="once")), ("one4", ONE_LANE), ("g4b-c8", K11_BY_ENTRY), ("g4a-c8", HEADS_BY_ENTRY), ("g3a-c8d", K03_BY_WINDOW), ("c8line", BY_ROUTE), ("c1-r7", WIDE_SCREEN), ("x-z8-z2a", TODAY)]:
+        for name, build in [("h2a-c1", NO_FACTORS), ("g4b-c1", OLD_K09), ("dsa3", OLD_K09), ("k2-base", replace(OLD_K09, k06="batch", k05="in flight", heads="once", k11=TODAY.k11)), ("one4", ONE_LANE), ("g4b-c8", K11_BY_ENTRY), ("g4a-c8", HEADS_BY_ENTRY), ("g3a-c8d", K03_BY_WINDOW), ("c8line", BY_ROUTE), ("c1-r7", replace(WIDE_SCREEN, k03="once")), ("x-z8-z2a", NO_ROOM), ("x-f8-b", TODAY)]:
             with self.subTest(name):
                 if not (path := export(name)):
                     self.skipTest(f"no {name}.sqlite")
