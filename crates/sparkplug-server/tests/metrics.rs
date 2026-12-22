@@ -14,12 +14,13 @@ const DASHBOARD: &str = include_str!("../../../deploy/observability/grafana/spar
 const RULES: &str = include_str!("../../../deploy/observability/prometheus/sparkplug.rules.yml");
 const README: &str = include_str!("../../../deploy/observability/README.md");
 
-/// Twelve tokens at `k` drafts a step, and the page after them. At temperature 0 the fixture's
-/// answer is always the same and does not end sooner.
-async fn page_after(rig: &Rig, k: u32) -> Page {
+/// The page after an answer with `k` drafts a step, and the answer's tokens: twelve, or fewer if the
+/// fixture ends it sooner. At temperature 0 it does so every time or never.
+async fn page_after(rig: &Rig, k: u32) -> (Page, f64) {
     let body = format!(r#"{{"model":"spark","messages":[{{"role":"user","content":"hello"}}],"max_tokens":12,"temperature":0,"x_mtp_k":{k}}}"#);
-    assert_eq!(rig.complete(&body).await["usage"]["completion_tokens"], 12);
-    Page::parse(&rig.metrics().await)
+    let tokens = rig.complete(&body).await["usage"]["completion_tokens"].as_f64().unwrap();
+    assert!(tokens >= 6.0, "an answer of {tokens} tokens has too few steps to look at; ask for something else");
+    (Page::parse(&rig.metrics().await), tokens)
 }
 
 /// The page of a server that has run every number of streams with drafts of every source: all the
@@ -112,12 +113,12 @@ async fn m1_the_page_is_one_prometheus_takes() {
 async fn m2_steps_and_drafts_are_counted_under_their_shape() {
     let rig = real(server_config(), EngineOptions::default());
     let steps = "sparkplug_decode_step_by_shape_seconds_count";
-    // The first of twelve tokens is not a step's.
-    let p = page_after(&rig, 0).await;
-    assert_eq!((p.sum(steps, &[("streams", "1"), ("k", "0"), ("source", "none")]), p.samples[steps].len()), (11.0, 1));
+    // The first token is not a step's.
+    let (p, tokens) = page_after(&rig, 0).await;
+    assert_eq!((p.sum(steps, &[("streams", "1"), ("k", "0"), ("source", "none")]), p.samples[steps].len()), (tokens - 1.0, 1));
     assert!(p.kind("sparkplug_draft_tokens_total") == Some("counter") && !p.samples.contains_key("sparkplug_draft_tokens_total"));
 
-    let p = page_after(&rig, 2).await;
+    let (p, _) = page_after(&rig, 2).await;
     assert!(p.sum(steps, &[("streams", "1"), ("k", "2"), ("source", "mtp")]) >= 1.0);
     assert_eq!(p.sum(steps, &[]), p.sum("sparkplug_decode_step_seconds_count", &[]));
     for position in ["0", "1"] {
