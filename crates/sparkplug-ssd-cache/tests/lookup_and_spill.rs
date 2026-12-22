@@ -202,7 +202,8 @@ fn a_spill_keeps_up_with_the_drive() {
     // strips deep, and fills the three chunks a store has.
     let ns = NamespaceBuilder::new([7; 16], 1, 1).geometry(9, 528, 132, 28_409_856, GRID as u32).build().unwrap();
     let (first, second) = (88, 92);
-    let cfg = SsdCacheConfig { min_free_bytes: 0, ..Default::default() };
+    // One log segment holds all rounds: a restore point in two of them takes one flush more.
+    let cfg = SsdCacheConfig { min_free_bytes: 0, segment_bytes: 1 << 30, ..Default::default() };
     let drive = Metered::default();
     let (cache, _) = SsdPrefixCache::open_on(Arc::new(drive.clone()), &dir.path().join("ssd"), &ns, cfg).unwrap();
 

@@ -442,8 +442,9 @@ fn a_slot_is_not_written_until_the_engine_has_been_idle_for_a_while() {
 /// engine waits for its writer when it is dropped, also by a test that fails.
 #[derive(Default)]
 struct Barrier {
-    closed: Mutex<bool>,
-    opened: Condvar,
+    /// Whether it is closed, and whether the writer stands before it.
+    state: Mutex<(bool, bool)>,
+    changed: Condvar,
 }
 
 impl Barrier {
@@ -454,24 +455,38 @@ impl Barrier {
     }
 
     fn close(&self) {
-        *self.closed.lock().unwrap() = true;
+        self.state.lock().unwrap().0 = true;
     }
 
     fn open(&self) {
-        *self.closed.lock().unwrap() = false;
-        self.opened.notify_all();
+        self.state.lock().unwrap().0 = false;
+        self.changed.notify_all();
+    }
+
+    /// Waits until the writer stands before it.
+    fn reached(&self) {
+        let state = self.state.lock().unwrap();
+        let waited = self.changed.wait_timeout_while(state, WAIT, |(_, there)| !*there).unwrap();
+        assert!(!waited.1.timed_out(), "the writer commits nothing");
     }
 }
 
 impl Observer for Barrier {
     fn committed(&self, _: &[(Kind, Key)]) {
-        let closed = self.closed.lock().unwrap();
-        drop(self.opened.wait_timeout_while(closed, Duration::from_secs(10), |closed| *closed).unwrap());
+        let mut state = self.state.lock().unwrap();
+        state.1 = true;
+        self.changed.notify_all();
+        let (mut state, _) = self.changed.wait_timeout_while(state, Duration::from_secs(10), |(closed, _)| *closed).unwrap();
+        state.1 = false;
     }
 }
 
-/// Idle work until only the writer has any left.
-fn hand_over(e: &mut Engine) {
+/// Idle work until only the writer has any left, which stands before the barrier: how much it has
+/// done by then does not depend on how fast it is.
+fn hand_over(e: &mut Engine, barrier: &Barrier) {
+    while e.unit() == Some(Duration::ZERO) {}
+    barrier.reached();
+    // With the chunks it has given back on the way.
     while e.unit() == Some(Duration::ZERO) {}
     assert!(e.unit() > Some(Duration::ZERO));
 }
@@ -483,7 +498,7 @@ fn a_slot_is_unsaved_until_its_restore_points_are_durable() {
     let mut e = Engine::with(setup);
     barrier.close();
     e.request(&stream(1, 300), &[]);
-    hand_over(&mut e);
+    hand_over(&mut e, &barrier);
     for _ in 0..5 {
         assert_eq!((e.unit(), e.ssd().unsaved_slots), (Some(Duration::from_millis(1)), 1));
     }
@@ -511,11 +526,11 @@ fn a_spill_whose_path_was_evicted_before_it_got_there_is_planned_again() {
     // extends that path, which is still there when it is planned.
     barrier.close();
     e.request(&stream(2, 300), &[]);
-    hand_over(&mut e);
+    hand_over(&mut e, &barrier);
     e.request(&stream(3, 1_000), &[]);
     let next = cat(&[&first, &stream(4, 200)]);
     assert_eq!(e.request(&next, &[]), 999);
-    hand_over(&mut e);
+    hand_over(&mut e, &barrier);
     barrier.open();
     e.idle();
     // Both restore points of it: the end of the prompt hangs from the grid position before it.
@@ -538,11 +553,11 @@ fn a_path_that_is_about_to_be_deleted_does_not_count_as_written() {
     // The writer is held up while a restore finds the first strip of the path damaged.
     barrier.close();
     e.request(&stream(2, 300), &[]);
-    hand_over(&mut e);
+    hand_over(&mut e, &barrier);
     let first = e.cache().entries().into_iter().find(|r| (r.kind, r.position) == (Kind::Kv, 64) && e.paths[&r.key].0[0] == 100_000).unwrap();
     e.damage(&first);
     assert_eq!((e.request(&prompt, &[]), e.ssd().failed_restores), (0, 1));
-    hand_over(&mut e);
+    hand_over(&mut e, &barrier);
     barrier.open();
     e.idle();
     let mut e = e.restart();
@@ -562,7 +577,7 @@ fn a_damaged_prompt_end_is_passed_over_before_it_is_deleted() {
     let mut e = e.restart();
     barrier.close();
     e.request(&stream(2, 300), &[]);
-    hand_over(&mut e);
+    hand_over(&mut e, &barrier);
     let end = e.cache().entries().into_iter().find(|r| (r.kind, r.position) == (Kind::Kv, 999)).unwrap();
     e.damage(&end);
     assert_eq!((e.request(&prompt, &[]), e.ssd().failed_restores), (0, 1));

@@ -257,7 +257,12 @@ fn every_conversation_goes_on_after_every_restart() {
     for turn in 0..4 {
         let life = Life::start(0, 3, Some(dir.path()));
         let request = |c: usize| MODES[(turn + c) % MODES.len()].request(&prompts[c], 40 + 13 * c as u32);
-        let running: Vec<_> = (0..3).map(|c| life.engine.submit(request(c)).unwrap()).collect();
+        // The engine cannot start the first before the pool is free again, and by then the others are in
+        // the queue. One that came later would resume from the system prompt the first has computed.
+        let running: Vec<_> = {
+            let _pool = life.ssd.as_ref().unwrap().inner.lock().unwrap();
+            (0..3).map(|c| life.engine.submit(request(c)).unwrap()).collect()
+        };
         let replies: Vec<_> = running.into_iter().map(|r| Reply::of(&r.collect_blocking())).collect();
         for (c, got) in replies.iter().enumerate() {
             got.assert_same_as(&never_stopped.run(&request(c)), &format!("conversation {c}, turn {turn}"));
