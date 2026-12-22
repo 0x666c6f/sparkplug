@@ -325,6 +325,11 @@ impl SimFs {
         g.crash_at = Some(g.ops + op);
     }
 
+    /// Cancels a scheduled crash that has not happened.
+    pub fn cancel_crash(&self) {
+        self.inner.lock().unwrap().crash_at = None;
+    }
+
     /// Mutating operations executed so far.
     pub fn ops(&self) -> u64 {
         self.inner.lock().unwrap().ops
@@ -359,9 +364,22 @@ impl SimFs {
         self.inner.lock().unwrap().faults.push(fault);
     }
 
+    /// Injected faults that have not fired.
+    pub fn pending_faults(&self) -> usize {
+        self.inner.lock().unwrap().faults.len()
+    }
+
     /// Forgets the injected faults that have not fired. Returns how many there were.
     pub fn clear_faults(&self) -> usize {
         std::mem::take(&mut self.inner.lock().unwrap().faults).len()
+    }
+
+    /// Forgets the injected faults of `kind` that have not fired. Returns whether there were any.
+    pub fn forget_faults(&self, kind: OpKind) -> bool {
+        let faults = &mut self.inner.lock().unwrap().faults;
+        let before = faults.len();
+        faults.retain(|f| f.kind != kind);
+        faults.len() < before
     }
 
     /// Total bytes the filesystem can hold; `free_bytes` is what is left of it.
@@ -895,6 +913,14 @@ mod tests {
         assert_eq!(fs.reads(), 4, "one in each round about another kind, and the one after the fault");
         fs.inject(Fault { kind: OpKind::Read, path_contains: "elsewhere".into(), nth: 0, error: io::ErrorKind::Other });
         look(OpKind::Read).unwrap();
-        assert_eq!((fs.clear_faults(), fs.clear_faults()), (1, 0));
+        assert_eq!((fs.forget_faults(OpKind::Stat), fs.pending_faults()), (false, 1));
+        assert_eq!((fs.forget_faults(OpKind::Read), fs.pending_faults()), (true, 0));
+        fs.inject(Fault { kind: OpKind::Read, path_contains: "elsewhere".into(), nth: 0, error: io::ErrorKind::Other });
+        assert_eq!((fs.clear_faults(), fs.pending_faults()), (1, 0));
+        // A crash that was scheduled and cancelled does not happen.
+        fs.crash_at(0);
+        fs.cancel_crash();
+        f.write_at(0, b"after").unwrap();
+        assert!(!fs.has_crashed());
     }
 }
