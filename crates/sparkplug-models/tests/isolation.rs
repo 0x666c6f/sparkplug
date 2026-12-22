@@ -1,28 +1,33 @@
-//! ISO-1…ISO-6: at seam S1, with 4, 8 and 16 slots, every stream is bit for bit the stream it is
+//! ISO-1…ISO-10: at seam S1, with 4, 8 and 16 slots, every stream is bit for bit the stream it is
 //! alone.
 //!
 //! A case is drawn from a seed: how the engine is set up, and more requests than it has slots.
 //! Each request first runs alone, on a fresh engine with one slot. Then all of them run together,
-//! and each has to have, step by step, what it had alone:
+//! and each has to have what it had alone:
 //!
 //! - what a step finds: its window, the KV rows and indexer keys of every committed position, and
 //!   the GDP state after the last of them;
 //! - what it computes: the GDP state after each row of the window, the readout and the head's output
 //!   for it, and the drafts for the next one;
-//! - what the client gets: the tokens of each event, their logprobs, the finish reason;
+//! - what the client gets: the tokens, their logprobs, the finish reason;
 //! - what it leaves in its slot: the state above and the checkpoints.
+//!
+//! **Who picks the windows.** In ISO-1 to ISO-6 the requests do. Every program drafts at their K
+//! (`KPolicy::Fixed`), a request takes the same steps alone and together, and they are compared step by
+//! step. In ISO-7 to ISO-10 the engine does, as it is meant to run: each program has as many drafts as
+//! pay for its slots (`KPolicy::Priced`), host drafters propose windows of their own and say how many
+//! drafts the MTP drafter makes, and constraints cut them and go on with text that is certain. How the
+//! tokens of a request fall into steps then depends on who runs beside it. What each *position* of its
+//! conversation has does not, and that is compared: with the request alone at K = 0, and, for the
+//! drafter, alone at a K of its own.
 //!
 //! A program that reaches the wrong slot, block or row computes with another conversation's
 //! numbers, or leaves its own state unwritten. Either differs in that step or in the next one, also
-//! when the tokens stay the same. ISO-4 and ISO-5 plant such faults and expect them to be found.
+//! when the tokens stay the same. ISO-4, ISO-5 and ISO-10 plant such faults and expect them to be found.
 //!
 //! A program has as many rows for every entry as the one with the most drafts needs. The rows an
 //! entry has beyond its own drafts are there only because of its neighbours, and nothing of them
 //! may reach its stream. In half of the cases, and in ISO-6, they are made as different as can be.
-//!
-//! The engine makes one draft a slot in programs over many (`EngineConfig::full_k_batch`), and a
-//! request alone gets the K it asked for. That changes how its tokens fall into steps, not the tokens
-//! (`batching.rs`, B-13). Here every program drafts at the requests' K, so that steps can be compared.
 //!
 //! `SPARKPLUG_ISOLATION_CASES=n` runs `n` times the cases.
 mod common;
@@ -32,11 +37,14 @@ use std::hash::Hasher;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use common::{artifact, committed_gdp_state, step_entries};
-use sparkplug_core::arch::StateGeometry;
+use common::{
+    artifact, committed_gdp_state, directed_each, form, guessing, hybrid, proposals, quoting, step_entries, HostPlan, Pair, Rule, Ruled, HALF, THIRD,
+};
+use sparkplug_core::arch::{StateGeometry, WindowLimits};
 use sparkplug_core::backend::*;
 use sparkplug_core::engine::{
-    emitted_tokens, finish_reason, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, Generation, HeadConfig, Health, Precapture, MAX_STEP_BATCH,
+    emitted_tokens, finish_reason, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, Generation, HeadConfig, Health, HostDrafterFactory,
+    KPolicy, Precapture, StepCosts, MAX_STEP_BATCH,
 };
 use sparkplug_core::error::BackendError;
 use sparkplug_core::ids::{Position, RecipeId, SlotId, TokenId};
@@ -49,7 +57,7 @@ use sparkplug_core::weights::HostRegion;
 use sparkplug_core::{CachePolicy, Engine, HostStatePool, ModelArch, PoolConfig, SamplingParams, StatePool};
 use sparkplug_format::fixture::{Rng, VOCAB};
 use sparkplug_format::MemStore;
-use sparkplug_models::arch_from_store;
+use sparkplug_models::arch_with_window;
 
 /// Which requests a case has. Only slots that are alike share a program: a case of one kind has
 /// programs over every slot, a mixed one has several programs side by side.
@@ -70,6 +78,10 @@ struct Setup {
     slots: u32,
     kind: Kind,
     step_batch: u32,
+    /// `Fixed`: the requests pick their windows. Otherwise the engine does, with host drafters.
+    policy: KPolicy,
+    window: WindowLimits,
+    default_k: u8,
     head: HeadConfig,
     dual_stream: bool,
     /// Step programs as replayed graphs, or launch by launch.
@@ -88,18 +100,32 @@ struct Ask {
     request: GenerateRequest,
     /// What it emits alone at K = 0.
     truth: Vec<TokenId>,
-    /// The share of its drafts that a test makes right; most of the others it makes wrong. The
+    /// The share of its MTP drafts that a test makes right; most of the others it makes wrong. The
     /// tiny drafter's own are hardly ever accepted.
     right: f32,
+    /// What its host drafter does, where the engine has one for it.
+    plan: HostPlan,
+    /// It says what an [`endless`] form allows.
+    rule: Option<Pair>,
     /// The client goes away once it has this many tokens.
     leaves: Option<usize>,
     /// The tokens it emits at least, so that it still decodes when the last request starts to.
     stays: usize,
 }
 
+/// What host drafters do: leave it to the MTP drafter, or draft windows of any length, right and wrong
+/// ones, sure of them or not, and have MTP drafts made in the step, behind it, or neither.
+const PLANS: [HostPlan; 5] = [
+    proposals(&[(0, 0)]),
+    proposals(&[(7, 7), (0, 0), (3, 2), (0, 0), (0, 0)]),
+    HostPlan { windows: &[(2, 1), (5, 5), (0, 0), (0, 0)], in_step: &[2, 1, 0], behind: &[1, 2], sure: Some(0.9) },
+    HostPlan { windows: &[(1, 0), (4, 4), (7, 3)], in_step: &[0, 3], behind: &[0, 5], sure: Some(0.5) },
+    HostPlan { windows: &[(0, 0), (0, 0), (2, 2)], in_step: &[u8::MAX], behind: &[2], sure: None },
+];
+
 impl Ask {
-    fn speculates(&self) -> bool {
-        self.request.k.unwrap_or(EngineConfig::default().default_k) > 0
+    fn speculates(&self, s: &Setup) -> bool {
+        self.request.k.unwrap_or(s.default_k) > 0
     }
 
     /// The draft planted for the token at `at` of the conversation; `None` leaves the drafter's.
@@ -125,7 +151,9 @@ struct Step {
     after: Vec<u64>,
     /// For each row of the window, the trunk's readout and the logits or candidates from it.
     readout: Vec<u64>,
-    /// The drafter's own drafts for the next step, each with the hidden state it was read from.
+    /// Where the next step starts, and the drafter's own drafts for it, each with the hidden state it
+    /// was read from.
+    next: Position,
     drafts: Vec<(TokenId, u64)>,
     /// The control block the step starts from. It tells where in the slot's ring the GDP states are,
     /// which depends on how the prompt was prefilled.
@@ -139,8 +167,7 @@ impl Step {
             return Some(format!("the window {:?} at {}, alone {:?} at {}", self.window, self.position, alone.window, alone.position));
         }
         if let Some(i) = (0..alone.state.len()).find(|&i| self.state[i] != alone.state[i]) {
-            let what = if i + 1 == alone.state.len() { "GDP state".into() } else { format!("{} of KV layer {}", ["rows", "keys"][i % 2], i / 2) };
-            return Some(format!("the {what} before position {}", self.position));
+            return Some(format!("{} before position {}", part(i, alone.state.len()), self.position));
         }
         if let Some(r) = (0..alone.after.len()).find(|&r| self.after.get(r) != Some(&alone.after[r])) {
             return Some(format!("the GDP state after row {r} at position {}", self.position));
@@ -154,13 +181,21 @@ impl Step {
     }
 }
 
-/// A wrong index, planted in a run. In a program over every slot entry `e` is the request in slot
-/// `e`.
+/// The name of part `i` of the `n` of [`Step::state`].
+fn part(i: usize, n: usize) -> String {
+    if i + 1 == n {
+        "the GDP state".into()
+    } else {
+        format!("the {} of KV layer {}", ["rows", "keys"][i % 2], i / 2)
+    }
+}
+
+/// A wrong index, planted in a run.
 #[derive(Debug, Clone, Copy)]
 enum Fault {
-    /// In the `FAULTY`-th program over every slot, the `launch`-th launch that takes slot records
-    /// finds the record of `slot` at `entry`.
-    Record { launch: usize, entry: usize, slot: SlotId },
+    /// In the `FAULTY`-th program over as many slots as one takes, the `launch`-th launch that takes
+    /// slot records finds at `entry` the record of the slot `by` places on.
+    Record { launch: usize, entry: usize, by: u32 },
     /// In the same program, from the first launch that takes slot records up to the head, two
     /// entries have changed places: control blocks and records, which agree with each other.
     Places(usize, usize),
@@ -188,6 +223,8 @@ struct Watch {
     geom: StateGeometry,
     /// The slot records, as the pool has them.
     views: Vec<SpkSlotView>,
+    /// The entries of the largest program there can be.
+    full: usize,
     /// The requests by seed, and the KV layers each keeps: without drafts, not the drafter's.
     asks: HashMap<u64, (Ask, usize)>,
     steps: HashMap<u64, Vec<Step>>,
@@ -206,7 +243,7 @@ struct Watch {
     gone: HashMap<u64, Vec<Event>>,
 }
 
-fn digest(parts: &[Vec<u8>]) -> u64 {
+fn digest(parts: &[&[u8]]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     parts.iter().for_each(|p| h.write(p));
     h.finish()
@@ -250,7 +287,7 @@ impl Watch {
     /// The ring has some states only as the factors of their update (`SPK_GDP_FACTOR_COMMIT`).
     fn gdp(&self, b: &SharedBackend, ctl: &SpkStepCtl) -> u64 {
         let bytes = |st: GdpState| st.s.iter().flat_map(|v| v.to_le_bytes()).chain(f32_to_bf16_bytes(&st.conv)).collect::<Vec<u8>>();
-        digest(&[committed_gdp_state(b, &self.views[ctl.slot_id as usize], ctl).into_iter().flat_map(bytes).collect()])
+        digest(&[&committed_gdp_state(b, &self.views[ctl.slot_id as usize], ctl).into_iter().flat_map(bytes).collect::<Vec<u8>>()])
     }
 
     /// The GDP state after each row of the window `ctl` has had computed: what the next step starts
@@ -270,9 +307,9 @@ impl Watch {
             let k = c.k_drafts as usize;
             assert_eq!(c.context_len, c.position);
             let kv = self.kv(b, c.slot_id, self.asks[&c.request_seed].1, c.position as usize);
-            let state = kv.into_iter().map(|s| digest(&[s])).chain([self.gdp(b, &c)]).collect();
+            let state = kv.iter().map(|s| digest(&[s])).chain([self.gdp(b, &c)]).collect();
             let window = c.window_ids[..=k].to_vec();
-            let step = Step { position: c.position, window, state, after: vec![], readout: vec![], drafts: vec![], ctl: c };
+            let step = Step { position: c.position, window, state, after: vec![], readout: vec![], next: 0, drafts: vec![], ctl: c };
             self.steps.entry(c.request_seed).or_default().push(step);
             self.last.insert(c.slot_id, c.request_seed);
             self.program.seeds.push(c.request_seed);
@@ -321,7 +358,7 @@ impl Watch {
                 } else {
                     parts.push(b.read_bytes(at(a.logits, n), n));
                 }
-                digest(&parts)
+                digest(&parts.iter().map(|p| &p[..]).collect::<Vec<_>>())
             };
             let after = self.after(b, &c);
             let step = self.step(e);
@@ -334,11 +371,12 @@ impl Watch {
         let j = (a.argmax_out - self.program.ctl - SpkStepCtl::window_id_offset(1)) as usize / 4;
         for e in 0..self.program.seeds.len() {
             let (c, x) = (block(b, self.program.ctl, e), a.head.k as usize * 2);
-            let from = digest(&[b.read_bytes(a.x + (e * x) as u64, x)]);
+            let from = digest(&[&b.read_bytes(a.x + (e * x) as u64, x)]);
             // A step that is redone for one of its entries drafts again for all.
-            let drafts = &mut self.step(e).drafts;
-            drafts.truncate(j);
-            drafts.push((c.window_ids[1 + j], from));
+            let step = self.step(e);
+            step.next = c.position;
+            step.drafts.truncate(j);
+            step.drafts.push((c.window_ids[1 + j], from));
             if let Some(token) = self.asks[&c.request_seed].0.draft(c.position as usize + 1 + j) {
                 b.write(a.argmax_out + e as u64 * a.argmax_stride as u64, &token.to_le_bytes())?;
             }
@@ -361,9 +399,11 @@ impl Watch {
             p.slot = records;
             p.state_launches += 1;
         }
-        let due = p.seeds.len() == self.views.len() && self.programs[&p.seeds.len()] == FAULTY;
+        let due = p.seeds.len() == self.full && self.programs[&self.full] == FAULTY;
         let (at, slot) = match self.fault {
-            Some(Fault::Record { launch, entry, slot }) if due && ctl != 0 && p.state_launches == launch + 1 => (entry, slot),
+            Some(Fault::Record { launch, entry, by }) if due && ctl != 0 && p.state_launches == launch + 1 => {
+                (entry, (block(b, p.ctl, entry).slot_id + by) % self.views.len() as SlotId)
+            }
             Some(Fault::Prefill { pass, slot }) if records != 0 && ctl == 0 && self.passes == pass + 1 => (0, slot),
             Some(Fault::Places(x, y)) if due => {
                 let head = matches!(call, KernelCall::HeadScreen(a) if a.ctl != 0 && !p.head_done);
@@ -454,7 +494,9 @@ struct Left {
     request: Option<usize>,
     /// Empty if the pool has given the conversation up, for the checkpoint records it held.
     history: Vec<TokenId>,
-    /// [`Watch::kv`] up to the end of the history; without a history, up to the last step.
+    /// [`Watch::kv`] of the first `rows` positions: all that the conversation has fed; if its client is
+    /// gone and the pool has given it up, up to the last step.
+    rows: usize,
     kv: Vec<Vec<u8>>,
     /// The GDP state after each row of the last step.
     gdp: Vec<u64>,
@@ -473,17 +515,42 @@ struct Run {
     steps: Vec<Vec<Step>>,
     slots: Vec<Left>,
     seen: Seen,
+    /// The programs over as many slots as one takes.
+    full: u64,
+}
+
+/// The tiny model with windows of `window`.
+fn model(window: WindowLimits) -> (Arc<MemStore>, Arc<dyn ModelArch>) {
+    type Models = Mutex<HashMap<WindowLimits, (Arc<MemStore>, Arc<dyn ModelArch>)>>;
+    static MODELS: OnceLock<Models> = OnceLock::new();
+    let mut models = MODELS.get_or_init(Models::default).lock().unwrap();
+    let new = || {
+        let store = Arc::new(MemStore::from_bytes(artifact(RecipeId::W25_INT4_MXFP8)).unwrap());
+        let arch: Arc<dyn ModelArch> = arch_with_window(store.as_ref(), &Default::default(), window).unwrap();
+        (store, arch)
+    };
+    models.entry(window).or_insert_with(new).clone()
+}
+
+/// Whether the hybrid drafter that ships serves `asks`, instead of the plans they have.
+fn shipped(asks: &[Ask]) -> bool {
+    asks[0].request.sampling.seed >> 8 & 1 == 1
+}
+
+/// The host drafters of an engine that serves `asks`. The one that ships has read what all of them emit, but
+/// for ten tokens in forty.
+fn drafters(asks: &[Ask]) -> HostDrafterFactory {
+    if shipped(asks) {
+        let told = asks.iter().flat_map(|a| &a.truth).enumerate();
+        return quoting(told.map(|(i, &t)| if i % 40 < 30 { t } else { (t + 1) % VOCAB as u32 }).collect(), hybrid());
+    }
+    directed_each(asks.iter().map(|a| ([&a.request.prompt[..], &a.truth].concat(), a.plan)).collect()).0
 }
 
 /// Runs `asks` on an engine of its own, all submitted before it starts on the first. An error is a
 /// request that did not get to its end.
 fn run(s: &Setup, asks: &[Ask], fault: Option<Fault>, guarded: bool) -> Result<Run, String> {
-    static MODEL: OnceLock<(Arc<MemStore>, Arc<dyn ModelArch>)> = OnceLock::new();
-    let (weights, arch) = MODEL.get_or_init(|| {
-        let store = Arc::new(MemStore::from_bytes(artifact(RecipeId::W25_INT4_MXFP8)).unwrap());
-        let arch = arch_from_store(store.as_ref(), &Default::default()).unwrap();
-        (store, arch)
-    });
+    let (weights, arch) = model(s.window);
     let geom = arch.state_geometry();
     let mut backend = SharedBackend::new();
     backend.0.lock().unwrap().mem_mut().guard_slots(guarded);
@@ -494,11 +561,12 @@ fn run(s: &Setup, asks: &[Ask], fault: Option<Fault>, guarded: bool) -> Result<R
     let views = leases.iter().map(|l| pool.slot_view(l)).collect();
     leases.into_iter().for_each(|l| pool.release(l, Outcome::Faulted));
     let pool = SharedPool::new(pool);
-    let layers = |a: &Ask| geom.kv_layers as usize - !a.speculates() as usize;
+    let layers = |a: &Ask| geom.kv_layers as usize - !a.speculates(s) as usize;
     let seed = |a: &Ask| a.request.sampling.seed;
     let watch = Watch {
         geom,
         views,
+        full: s.slots.min(MAX_STEP_BATCH) as usize,
         asks: asks.iter().map(|a| (seed(a), (a.clone(), layers(a)))).collect(),
         steps: HashMap::new(),
         last: HashMap::new(),
@@ -515,7 +583,9 @@ fn run(s: &Setup, asks: &[Ask], fault: Option<Fault>, guarded: bool) -> Result<R
     let cfg = EngineConfig {
         max_context: s.max_context,
         max_concurrency: s.slots,
-        step_batch: s.step_batch,
+        step_batch: s.step_batch.min(MAX_STEP_BATCH),
+        default_k: s.default_k,
+        k_policy: s.policy,
         full_k_batch: MAX_STEP_BATCH,
         queue_capacity: asks.len(),
         max_prefill_rows: s.max_prefill_rows,
@@ -524,9 +594,10 @@ fn run(s: &Setup, asks: &[Ask], fault: Option<Fault>, guarded: bool) -> Result<R
         dual_stream: s.dual_stream,
         ..Default::default()
     };
+    let host = (!s.named()).then(|| drafters(asks));
     let watched = Watched { inner: backend.clone(), watch: watch.clone(), graphs: vec![], capture: None };
-    let parts = EngineParts { arch: arch.clone(), weights: weights.clone(), backend: Box::new(watched), pool: Box::new(pool.clone()) };
-    let engine = Engine::open(cfg, parts).unwrap();
+    let parts = EngineParts { arch, weights, backend: Box::new(watched), pool: Box::new(pool.clone()) };
+    let engine = Engine::open_with_drafter(cfg, parts, host).unwrap();
 
     // Admission needs the backend: while it is held here, the engine waits with the first request.
     let held = backend.0.lock().unwrap();
@@ -565,19 +636,26 @@ fn run(s: &Setup, asks: &[Ask], fault: Option<Fault>, guarded: bool) -> Result<R
     let slots = (0..s.slots).map(|slot| {
         let request = w.last.get(&slot).map(|q| asks.iter().position(|a| seed(a) == *q).unwrap());
         let (history, checkpoints) = (pool.history(slot), pool.checkpoints(slot));
-        let (kv, gdp, ring) = match request {
+        let (rows, kv, gdp, ring) = match request {
             Some(i) => {
                 let last = w.steps[&seed(&asks[i])].last().unwrap();
-                let end = if history.is_empty() { last.position as usize } else { history.len() };
-                (w.kv(&backend, slot, layers(&asks[i]), end), w.after(&backend, &last.ctl), vec![])
+                let end = match (history.len(), asks[i].leaves) {
+                    // The token emitted last is no input.
+                    (0, None) => asks[i].request.prompt.len() + emitted_tokens(&events[i]).len() - 1,
+                    (0, Some(_)) => last.position as usize,
+                    (n, _) => n,
+                };
+                (end, w.kv(&backend, slot, layers(&asks[i]), end), w.after(&backend, &last.ctl), vec![])
             }
             None => {
                 let ring = backend.read_bytes(w.views[slot as usize].ring, geom.ring_entries as usize * geom.recurrent_bytes as usize);
-                (w.kv(&backend, slot, geom.kv_layers as usize, s.max_context as usize), vec![], ring)
+                let end = s.max_context as usize;
+                (end, w.kv(&backend, slot, geom.kv_layers as usize, end), vec![], ring)
             }
         };
-        let checkpoints = checkpoints.iter().map(|&(at, _, dev)| (at, digest(&[backend.read_bytes(dev, geom.recurrent_bytes as usize)]))).collect();
-        Left { request, history, kv, gdp, ring, checkpoints }
+        let state = |dev| digest(&[&backend.read_bytes(dev, geom.recurrent_bytes as usize)]);
+        let checkpoints = checkpoints.iter().map(|&(at, _, dev)| (at, state(dev))).collect();
+        Left { request, history, rows, kv, gdp, ring, checkpoints }
     });
     let slots: Vec<Left> = slots.collect();
     let steps: Vec<Vec<Step>> = asks.iter().map(|a| w.steps.get(&seed(a)).cloned().unwrap_or_default()).collect();
@@ -585,13 +663,9 @@ fn run(s: &Setup, asks: &[Ask], fault: Option<Fault>, guarded: bool) -> Result<R
     let (st, p, t) = (engine.stats(), pool.stats(), engine.telemetry());
     let drafted: usize = steps.iter().flatten().map(|s| s.window.len() - 1).sum();
     let accepted: usize = events.iter().flatten().map(|e| if let Event::Tokens { ids, .. } = e { ids.len() - 1 } else { 0 }).sum();
-    let programs = |entries: u32| w.programs.get(&(entries as usize)).map_or(0, |&n| n as u64);
-    let over_every_slot = |kind| if s.kind == kind { programs(s.slots) } else { 0 };
+    let programs = |entries: usize| w.programs.get(&entries).map_or(0, |&n| n as u64);
     let finished = |r| events.iter().filter(|e| finish_reason(e) == Some(r)).count() as u64;
     let mut seen = Seen::from([
-        ("drafting programs over every slot", over_every_slot(Kind::Drafting)),
-        ("host-sampled programs over every slot", over_every_slot(Kind::Host)),
-        ("one-row programs over every slot", over_every_slot(Kind::Plain)),
         ("replayed programs", st.graph_programs),
         ("rows no entry verifies", w.padding as u64),
         ("accepted drafts", accepted as u64),
@@ -604,36 +678,161 @@ fn run(s: &Setup, asks: &[Ask], fault: Option<Fault>, guarded: bool) -> Result<R
         ("checkpoints evicted", p.checkpoints_evicted),
         ("requests that met a stop token", finished(FinishReason::Stop)),
         ("clients gone", st.cancelled),
-        ("slots filled to the end", slots.iter().filter(|l| l.history.len() == s.max_context as usize).count() as u64),
-        ("slots nobody used", slots.iter().filter(|l| l.request.is_none()).count() as u64),
     ]);
-    if s.slots == 16 {
-        // As on the device, whose programs take eight.
-        seen.insert("programs over half of the slots", if s.step_batch == 8 { programs(8) } else { 0 });
+    let full = programs(w.full);
+    if s.named() {
+        let kinds = [
+            (Kind::Drafting, "drafting programs over every slot"),
+            (Kind::Host, "host-sampled programs over every slot"),
+            (Kind::Plain, "one-row programs over every slot"),
+        ];
+        seen.extend(kinds.map(|(kind, what)| (what, if s.kind == kind { full } else { 0 })));
+        seen.insert("slots filled to the end", slots.iter().filter(|l| l.history.len() == s.max_context as usize).count() as u64);
+        seen.insert("slots nobody used", slots.iter().filter(|l| l.request.is_none()).count() as u64);
+        if w.full > 8 {
+            // As on the device, whose programs take eight.
+            seen.insert("programs over half of the slots", if s.step_batch == 8 { programs(8) } else { 0 });
+        }
+    } else {
+        let windows = |i: usize| steps[i].iter().skip(1).map(|s| s.window.len()).collect::<std::collections::BTreeSet<_>>();
+        // Requests of any length: all of them seldom decode at once.
+        let wide: u64 = (w.full.min(8) / 2 + 1..=w.full).map(programs).sum();
+        seen.extend([
+            ("drafting programs over most slots, or over five", if s.kind == Kind::Drafting { wide } else { 0 }),
+            ("host-sampled programs over most slots, or over five", if s.kind == Kind::Host { wide } else { 0 }),
+            ("requests with windows of several lengths", (0..asks.len()).filter(|&i| windows(i).len() > 1).count() as u64),
+            ("windows of eight rows", steps.iter().flatten().filter(|s| s.window.len() == 8).count() as u64),
+            ("host drafts kept", st.host_accepted),
+            ("host drafts refused", st.host_drafted - st.host_accepted),
+            ("forced drafts kept", st.forced_accepted),
+            ("forced drafts refused", st.forced_drafted - st.forced_accepted),
+            ("tokens drawn again", st.redrawn),
+            ("drafts made behind a step", st.mtp_on_demand),
+            ("drafts of the hybrid drafter kept", if shipped(asks) { st.host_accepted } else { 0 }),
+            ("drafts it had made behind a step", if shipped(asks) { st.mtp_on_demand } else { 0 }),
+        ]);
+        // The slots were empty: what one of the first requests found there was read by one beside it.
+        let shared = |e: &Vec<Event>| matches!(e.first(), Some(Event::Started { cached_tokens: 192.., .. }));
+        seen.insert("documents read by another request", events.iter().take(s.slots as usize).filter(|e| shared(e)).count() as u64);
     }
-    Ok(Run { events, steps, slots, seen })
+    Ok(Run { events, steps, slots, seen, full })
+}
+
+/// A request alone: at K = 0, which tells what it emits; and with its drafts, if it has any.
+struct Alone {
+    plain: Run,
+    drafting: Option<Run>,
+}
+
+/// What every position of a conversation has, however its tokens fell into steps.
+struct Conversation<'a> {
+    /// The prompt, and what was emitted behind it. The last token is never an input.
+    tokens: Vec<TokenId>,
+    /// The parts of [`Step::state`] before the last, with the bytes of a position in each.
+    kv: Vec<(&'a [u8], usize)>,
+    /// The GDP state before a position, as far as a run alone had it.
+    gdp: HashMap<Position, u64>,
+    /// What the trunk and the head make of the token at a position.
+    readout: HashMap<Position, u64>,
+    /// The drafts behind the token at a position, by their place, where a run alone made them.
+    drafts: HashMap<(Position, usize), (TokenId, u64)>,
+}
+
+impl<'a> Conversation<'a> {
+    /// By a request alone, and with drafts, which has the drafter's part.
+    fn of(a: &Ask, alone: &'a Run, drafting: Option<&'a Run>) -> Conversation<'a> {
+        let (left, drafter) = (&alone.slots[0], drafting.map(|d| &d.slots[0]));
+        let part = |l: &'a Left, i: usize| (&l.kv[i][..], l.kv[i].len() / l.rows.max(1));
+        let trunk = left.kv.len();
+        let mut c = Conversation {
+            tokens: [&a.request.prompt[..], &emitted_tokens(&alone.events[0])].concat(),
+            kv: (0..trunk).map(|i| part(left, i)).chain(drafter.into_iter().flat_map(|l| (trunk..l.kv.len()).map(move |i| part(l, i)))).collect(),
+            gdp: left.checkpoints.iter().copied().collect(),
+            readout: HashMap::new(),
+            drafts: HashMap::new(),
+        };
+        for s in &alone.steps[0] {
+            c.gdp.insert(s.position, *s.state.last().unwrap());
+            for (r, at) in (s.position..).take(c.right(s)).enumerate() {
+                c.gdp.insert(at + 1, s.after[r]);
+                c.readout.insert(at, s.readout[r]);
+            }
+        }
+        for s in drafting.iter().flat_map(|d| &d.steps[0]) {
+            c.drafts.extend(s.drafts.iter().enumerate().map(|(d, draft)| ((s.next, d), *draft)));
+        }
+        c
+    }
+
+    /// The rows of a step before the first with a token that is not the conversation's. What the others
+    /// have is nobody's.
+    fn right(&self, s: &Step) -> usize {
+        let fed = self.tokens[..self.tokens.len() - 1].get(s.position as usize..).unwrap_or_default();
+        s.window.iter().zip(fed).take_while(|(w, t)| w == t).count()
+    }
+
+    /// The first thing a step has that its position did not have alone.
+    fn difference(&self, s: &Step) -> Option<String> {
+        let (at, right) = (s.position, self.right(s));
+        if right == 0 {
+            return Some(format!("the token {} at position {at}, alone {:?}", s.window[0], self.tokens.get(at as usize)));
+        }
+        for (i, (got, (bytes, width))) in s.state.iter().zip(&self.kv).enumerate() {
+            if *got != digest(&[&bytes[..at as usize * width]]) {
+                return Some(format!("{} before position {at}", part(i, s.state.len())));
+            }
+        }
+        if s.state.last() != self.gdp.get(&at) {
+            return Some(format!("the GDP state before position {at}"));
+        }
+        for (r, p) in (at..).take(right).enumerate() {
+            if s.after.get(r) != self.gdp.get(&(p + 1)) {
+                return Some(format!("the GDP state after row {r} at position {at}"));
+            }
+            if s.readout.get(r) != self.readout.get(&p) {
+                return Some(format!("the readout of row {r} at position {at}"));
+            }
+        }
+        let differs = |(d, draft): (usize, &(TokenId, u64))| self.drafts.get(&(s.next, d)).is_some_and(|alone| alone != draft);
+        let d = s.drafts.iter().enumerate().position(differs)?;
+        Some(format!("draft {d} behind position {}", s.next))
+    }
+}
+
+/// The tokens a client got, with their logprobs.
+fn said(ev: &[Event]) -> Vec<String> {
+    let each = |e: &Event| match e {
+        Event::Tokens { ids, logprobs } => ids.iter().enumerate().map(|(i, t)| format!("{t} {:?}", logprobs.as_ref().map(|l| &l[i]))).collect(),
+        _ => vec![],
+    };
+    ev.iter().flat_map(each).collect()
 }
 
 /// The first thing a request of `together` has, or leaves, that it did not alone.
-fn compare(asks: &[Ask], together: &Run, alone: &[Run]) -> Result<(), String> {
-    let tokens = |ev: &[Event]| -> Vec<String> {
-        ev.iter().filter_map(|e| if let Event::Tokens { ids, logprobs } = e { Some(format!("{ids:?} {logprobs:?}")) } else { None }).collect()
-    };
+fn compare(s: &Setup, asks: &[Ask], together: &Run, alone: &[Alone]) -> Result<(), String> {
+    let mut conversations = vec![];
     for (i, (a, alone)) in asks.iter().zip(alone).enumerate() {
-        let (got, want) = (&together.steps[i], &alone.steps[0]);
-        if let Some((n, what)) = got.iter().zip(want).enumerate().find_map(|(n, (g, w))| Some((n, g.difference(w)?))) {
+        let own = alone.drafting.as_ref().unwrap_or(&alone.plain);
+        // The same steps, or steps of any length.
+        let (c, want) =
+            if s.named() { (Conversation::of(a, own, None), own) } else { (Conversation::of(a, &alone.plain, alone.drafting.as_ref()), &alone.plain) };
+        let (got, steps) = (&together.steps[i], &want.steps[0]);
+        let by_step = || got.iter().zip(steps).enumerate().find_map(|(n, (g, w))| Some((n, g.difference(w)?)));
+        let by_position = || got.iter().enumerate().find_map(|(n, g)| Some((n, c.difference(g)?)));
+        if let Some((n, what)) = if s.named() { by_step() } else { by_position() } {
             return Err(format!("request {i} differs in step {n}: {what}"));
         }
-        let (got_events, want_events) = (tokens(&together.events[i]), tokens(&alone.events[0]));
-        // A client that goes away has had the first of the events.
-        let whole = a.leaves.is_none();
-        if !want_events.starts_with(&got_events) || (whole && got_events.len() < want_events.len()) {
-            return Err(format!("request {i} got {got_events:?}, alone {want_events:?}"));
+        let ([got_said, want_said, own_said], whole) = ([&together.events[i], &want.events[0], &own.events[0]].map(|e| said(e)), a.leaves.is_none());
+        // A client that goes away has had the first of the tokens.
+        if !want_said.starts_with(&got_said) || (whole && got_said.len() < want_said.len()) || own_said != want_said {
+            return Err(format!("request {i} got {got_said:?}, alone {want_said:?}, and with drafts {own_said:?}"));
         }
-        let (got_end, want_end) = (finish_reason(&together.events[i]), finish_reason(&alone.events[0]));
-        if got.len() > want.len() || (whole && (got.len(), got_end) != (want.len(), want_end)) {
-            return Err(format!("request {i} ended with {got_end:?} after {} steps, alone with {want_end:?} after {}", got.len(), want.len()));
+        let (got_end, want_end) = (finish_reason(&together.events[i]), finish_reason(&want.events[0]));
+        let steps_differ = s.named() && (got.len() > steps.len() || (whole && got.len() < steps.len()));
+        if steps_differ || (whole && got_end != want_end) {
+            return Err(format!("request {i} ended with {got_end:?} after {} steps, alone with {want_end:?} after {}", got.len(), steps.len()));
         }
+        conversations.push(c);
     }
     for (slot, left) in together.slots.iter().enumerate() {
         let Some(i) = left.request else {
@@ -642,26 +841,19 @@ fn compare(asks: &[Ask], together: &Run, alone: &[Run]) -> Result<(), String> {
             }
             continue;
         };
-        let (n, want) = (left.history.len(), &alone[i].slots[0]);
-        if n > 0 && (!want.history.starts_with(&left.history) || (asks[i].leaves.is_none() && n < want.history.len())) {
+        let (n, c, last) = (left.history.len(), &conversations[i], together.steps[i].last().unwrap());
+        let want = &c.tokens[..c.tokens.len() - 1];
+        if n > 0 && (!want.starts_with(&left.history) || (asks[i].leaves.is_none() && n < want.len())) {
             return Err(format!("slot {slot} holds {:?}, which is not what request {i} leaves alone", left.history));
         }
         // The rows of what the conversation has here; alone it may have gone on.
-        if let Some(p) = (0..left.kv.len()).find(|&p| left.kv[p][..] != want.kv[p][..left.kv[p].len()]) {
-            return Err(format!("slot {slot}: the {} of KV layer {} are not what request {i} leaves alone", ["rows", "keys"][p % 2], p / 2));
+        if let Some(p) = (0..left.kv.len()).find(|&p| left.kv[p][..] != c.kv[p].0[..left.rows * c.kv[p].1]) {
+            return Err(format!("slot {slot}: {} are not what request {i} leaves alone", part(p, left.kv.len() + 1)));
         }
-        let steps = &alone[i].steps[0];
-        let last = &steps[together.steps[i].len() - 1];
         if left.gdp != last.after {
-            return Err(format!("slot {slot}: the GDP states after position {} are not what request {i} leaves alone", last.position));
+            return Err(format!("slot {slot}: the GDP states after position {} are no longer those of request {i}", last.position));
         }
-        // Every GDP state known from the run alone, by position: what its steps found, what the last
-        // of them left at the end of the conversation, and its checkpoints.
-        let (end, l) = (want.history.len() as Position, steps.last().unwrap());
-        let left_there = end.checked_sub(l.position + 1).map(|row| (end, l.after[row as usize]));
-        let found = steps.iter().map(|s| (s.position, *s.state.last().unwrap()));
-        let known: HashMap<Position, u64> = found.chain(left_there).chain(want.checkpoints.iter().copied()).collect();
-        if let Some((at, _)) = left.checkpoints.iter().find(|(at, d)| known.get(at).is_some_and(|k| k != d)) {
+        if let Some((at, _)) = left.checkpoints.iter().find(|(at, d)| c.gdp.get(at).is_some_and(|k| k != d)) {
             return Err(format!("slot {slot}: the checkpoint at {at} is not what request {i} leaves alone"));
         }
     }
@@ -693,6 +885,13 @@ fn tokens(r: &mut Rng, i: usize, n: usize) -> Vec<TokenId> {
     std::iter::once(16 + i as TokenId).chain((1..n).map(|_| 16 + below(r, VOCAB - 16) as TokenId)).collect()
 }
 
+/// The text of a form that never ends: labels of three tokens that are certain, each behind five of
+/// which some may follow the one before.
+fn endless(may: Pair) -> Rule {
+    let (form, len) = (form(12, 5, may), 12 * 8);
+    Arc::new(move |text| form(&text[text.len() / len * len..]))
+}
+
 impl Setup {
     fn draw(slots: u32, case: usize, r: &mut Rng) -> Setup {
         let head = |screen, margin, cap, audit_every| HeadConfig { screen, margin, cap, audit_every, ..Default::default() };
@@ -704,6 +903,9 @@ impl Setup {
             kind: [Kind::Drafting, Kind::Mixed, Kind::Host, Kind::Plain][case % 4],
             // One program for all slots; programs of eight, as on the device; smaller ones.
             step_batch: [16, 8, 16, 16, 8, 5, 1].get(case).copied().unwrap_or_else(|| pick(r, &[16, 16, 8, 5, 3, 1])),
+            policy: KPolicy::Fixed,
+            window: WindowLimits::V1,
+            default_k: 2,
             head: heads[case % heads.len()].clone(),
             dual_stream: pick(r, &[true, false]),
             graphs: pick(r, &[true, true, false]),
@@ -716,12 +918,37 @@ impl Setup {
         }
     }
 
+    /// The same, but for the windows: the engine picks them.
+    fn chosen(slots: u32, case: usize, r: &mut Rng) -> Setup {
+        let s = Setup::draw(slots, case, r);
+        // At what a row costs on the device; at next to nothing; at so much that few drafts pay.
+        let row = |row_ms| StepCosts { row_ms, ..Default::default() };
+        // Version 1's; the host's of up to seven drafts beside the MTP drafter's of two; as many of either;
+        // a host drafter alone.
+        let nine = WindowLimits::for_k(7).unwrap();
+        let (window, default_k) = [(nine, 2), (WindowLimits::V1, 2), (WindowLimits::for_k(7).unwrap(), 7), (nine, 0)][case % 4];
+        Setup {
+            kind: [Kind::Drafting, Kind::Mixed, Kind::Host][case % 3],
+            step_batch: pick(r, &[16, 16, 8, 5]),
+            policy: KPolicy::Priced(pick(r, &[StepCosts::default(), row(0.1), row(0.5), row(6.0)])),
+            window,
+            default_k,
+            // Whether a step falls back to the full head goes by all rows it emits. Here that is no matter:
+            // a screen that is not audited keeps every token K14 could draw. The cap many rows overflow.
+            head: if case % 5 == 3 { HeadConfig { margin: 6.0, cap: 400, ..s.head } } else { s.head },
+            ..s
+        }
+    }
+
     /// One program over all slots, each of which drafts.
     fn drafting(slots: u32) -> Setup {
         Setup {
             slots,
             kind: Kind::Drafting,
             step_batch: 16,
+            policy: KPolicy::Fixed,
+            window: WindowLimits::V1,
+            default_k: 2,
             head: HeadConfig::default(),
             dual_stream: true,
             graphs: true,
@@ -732,8 +959,13 @@ impl Setup {
         }
     }
 
+    /// Whether the requests pick their windows.
+    fn named(&self) -> bool {
+        self.policy == KPolicy::Fixed
+    }
+
     fn alone(&self) -> Setup {
-        Setup { slots: 1, ..self.clone() }
+        Setup { slots: 1, policy: KPolicy::Fixed, ..self.clone() }
     }
 }
 
@@ -765,49 +997,73 @@ impl Ask {
             ignore_eos: s.kind != Kind::Mixed || below(r, 2) == 0,
             ..GenerateRequest::greedy(tokens(r, i, n), 4 + below(r, if s.max_context < 1024 { 96 } else { 24 }) as u32)
         };
-        Ask { request, truth: vec![], right: pick(r, &[0.0, 0.5, 0.9]), leaves: None, stays: 0 }
+        let mut a = Ask { request, truth: vec![], right: pick(r, &[0.0, 0.5, 0.9]), plan: PLANS[0], rule: None, leaves: None, stays: 0 };
+        if !s.named() {
+            // Most leave their K to the engine. Its programs have to come to the length of many steps.
+            a.request.k = if drafts { pick(r, &[None, None, None, None, None, Some(1)]) } else { Some(0) };
+            a.request.max_new_tokens += 24;
+            a.plan = pick(r, &PLANS);
+            if below(r, 4) == 0 {
+                a.rule = Some(pick(r, &[THIRD, HALF]));
+                a.request.ignore_eos = false;
+            }
+        }
+        if below(r, 4) == 0 {
+            // It ends at a grid position, and leaves a checkpoint there.
+            let fed = a.request.prompt.len() + a.request.max_new_tokens as usize - 1;
+            a.request.max_new_tokens += (fed.next_multiple_of(64) - fed) as u32;
+        }
+        a
     }
 
     /// A request that goes on from somewhere in what `base` emitted, with tokens of its own.
     fn continuing(s: &Setup, r: &mut Rng, i: usize, base: &Ask) -> Ask {
         let mut a = Ask::fresh(s, r, i);
-        let mut prompt = base.request.prompt.clone();
-        let mut kept = below(r, base.truth.len() + 1);
-        // Not from a grid position, where a checkpoint is: the drafter's KV row before it was made
-        // with the token `base` has there, and this request would keep it with another.
-        if (prompt.len() + kept) % 64 == 0 {
-            kept = if kept > 0 { kept - 1 } else { 1 };
-        }
-        prompt.extend(&base.truth[..kept]);
+        // One token of its own at least. It does not go on as `base` does.
+        let Some(room) = (s.max_context as usize - 3).checked_sub(base.request.prompt.len()) else { return a };
+        let (start, most) = (base.request.prompt.len(), base.truth.len().min(room));
+        let kept = match below(r, 3) {
+            0 => below(r, most + 1),
+            // From a grid position, where there may be a checkpoint: it resumes right where the two part.
+            1 => (start + below(r, most + 1)).next_multiple_of(64) - start,
+            // From the end of what was fed: which token came next is in no history.
+            _ => base.truth.len() - 1,
+        };
+        let kept = kept.min(most);
         let more = 1 + below(r, 40);
         let mut own = tokens(r, i, more);
         if base.truth.get(kept) == Some(&own[0]) {
             own[0] += 100;
         }
-        prompt.extend(own);
-        prompt.truncate(s.max_context as usize - 2);
-        a.request.prompt = prompt;
+        a.request.prompt = [&base.request.prompt[..], &base.truth[..kept], &own].concat();
+        a.request.prompt.truncate(s.max_context as usize - 2);
         a.request.cache = CachePolicy::UseAndStore;
         // The drafter's rows are only there if every request of the conversation kept them.
-        a.request.k = Some(if base.speculates() { pick(r, &[1, 2]) } else { 0 });
+        a.request.k = match (base.speculates(s), s.named()) {
+            (false, _) => base.request.k,
+            (true, true) => Some(pick(r, &[1, 2])),
+            (true, false) => None,
+        };
         a
     }
 
     /// Runs the request alone: at K = 0, for the tokens its drafts are planted from, and as it is.
-    fn alone(&mut self, s: &Setup) -> Run {
+    fn alone(&mut self, s: &Setup) -> Alone {
         let alone = |a: &Ask| run(&s.alone(), std::slice::from_ref(a), None, true).unwrap_or_else(|e| panic!("alone: {e}\n{a:?}"));
+        self.request.constraint = self.rule.map(|may| Box::new(Ruled::new(&endless(may))) as Box<_>);
         let plain = alone(&Ask { request: GenerateRequest { k: Some(0), ..self.request.clone() }, ..self.clone() });
         self.truth = emitted_tokens(&plain.events[0]);
-        if self.speculates() {
-            alone(self)
-        } else {
-            plain
+        if let Some(may) = self.rule.filter(|_| self.request.sampling.seed & 256 == 0) {
+            // Certain of every token, and wrong about some.
+            self.request.constraint = Some(Box::new(Ruled::new(&guessing(&endless(may), &self.truth))));
         }
+        let drafting = self.speculates(s).then(|| alone(self));
+        Alone { plain, drafting }
     }
 
     /// Runs the request alone, and has some requests stop at a token they emit, and the clients of
     /// others leave before the end.
-    fn settle(&mut self, s: &Setup, r: &mut Rng) -> Run {
+    fn settle(&mut self, s: &Setup, r: &mut Rng) -> Alone {
         let mut alone = self.alone(s);
         let some = self.stays + below(r, self.truth.len() - self.stays);
         match below(r, 6) {
@@ -823,13 +1079,13 @@ impl Ask {
 }
 
 /// The setup and the requests of a case, and the run of each request alone.
-fn draw(slots: u32, case: usize) -> (Setup, Vec<Ask>, Vec<Run>) {
-    let mut r = Rng::new((slots as u64) << 32 | case as u64);
-    let s = Setup::draw(slots, case, &mut r);
+fn draw(slots: u32, case: usize, named: bool) -> (Setup, Vec<Ask>, Vec<Alone>) {
+    let mut r = Rng::new((slots as u64) << 32 | case as u64 | (!named as u64) << 48);
+    let s = if named { Setup::draw(slots, case, &mut r) } else { Setup::chosen(slots, case, &mut r) };
     let n = slots as usize;
     // Most cases have more requests than slots, some leave slots idle.
     let (first, more) = if case % 7 == 5 { (n / 2, 0) } else { (n, n / 2) };
-    let settle = |asks: Vec<Ask>, r: &mut Rng| -> Vec<(Ask, Run)> {
+    let settle = |asks: Vec<Ask>, r: &mut Rng| -> Vec<(Ask, Alone)> {
         let own: Vec<(Ask, u64)> = asks.into_iter().map(|a| (a, r.next_u64())).collect();
         parallel(&own, |(a, seed)| {
             let mut a = a.clone();
@@ -838,12 +1094,24 @@ fn draw(slots: u32, case: usize) -> (Setup, Vec<Ask>, Vec<Run>) {
         })
     };
     let mut asks: Vec<Ask> = (0..first).map(|i| Ask::fresh(&s, &mut r, i)).collect();
-    if s.kind != Kind::Mixed {
-        // A tick runs one prefill pass and then a step of up to three tokens for whoever decodes.
-        let ticks: usize = asks.iter().map(|a| (a.request.prompt.len() - 1).div_ceil(s.max_prefill_rows as usize)).sum();
+    if s.named() && s.kind != Kind::Mixed {
+        // A round reads one prompt at least, and then has a step of up to three tokens for whoever
+        // decodes.
+        let rounds: usize = asks.iter().map(|a| (a.request.prompt.len() - 1).div_ceil(s.max_prefill_rows as usize)).sum();
         for a in &mut asks {
-            a.stays = ticks * if a.speculates() { 3 } else { 1 };
+            a.stays = rounds * if a.speculates(&s) { 3 } else { 1 };
             a.request.max_new_tokens += a.stays as u32;
+        }
+    }
+    if !s.named() && s.max_context == 1024 && case % 2 == 0 {
+        // Half of the requests ask about one document, which ends at a grid position or behind one. The
+        // drafter's rows of it are only there if whoever reads it keeps them.
+        let n = pick(&mut r, &[256, 257, 256 + 63, 300]);
+        let document = tokens(&mut r, VOCAB - 17, n);
+        for a in asks.iter_mut().step_by(2) {
+            a.request.prompt.truncate(40);
+            a.request.prompt.splice(0..0, document.iter().copied());
+            (a.request.k, a.request.cache) = (None, CachePolicy::UseAndStore);
         }
     }
     let mut settled = settle(asks, &mut r);
@@ -865,13 +1133,13 @@ fn draw(slots: u32, case: usize) -> (Setup, Vec<Ask>, Vec<Run>) {
     (s, asks, alone)
 }
 
-/// Draws and runs `cases` cases with `slots` slots.
-fn hold(slots: u32, cases: usize) {
+/// Draws and runs `cases` cases with `slots` slots, whose windows the requests name or the engine picks.
+fn hold(slots: u32, cases: usize, named: bool) {
     let times: usize = std::env::var("SPARKPLUG_ISOLATION_CASES").map_or(1, |n| n.parse().expect("a number of times"));
     let mut seen = Seen::new();
     for case in 0..cases * times {
-        let (s, asks, alone) = draw(slots, case);
-        let ran = run(&s, &asks, None, true).and_then(|r| compare(&asks, &r, &alone).map(|()| r.seen));
+        let (s, asks, alone) = draw(slots, case, named);
+        let ran = run(&s, &asks, None, true).and_then(|r| compare(&s, &asks, &r, &alone).map(|()| r.seen));
         let ran = ran.unwrap_or_else(|e| panic!("{slots} slots, case {case}: {e}\n{s:?}"));
         ran.into_iter().for_each(|(what, n)| *seen.entry(what).or_default() += n);
     }
@@ -883,19 +1151,19 @@ fn hold(slots: u32, cases: usize) {
 /// ISO-1: four slots.
 #[test]
 fn iso1_four_slots() {
-    hold(4, 20);
+    hold(4, 20, true);
 }
 
 /// ISO-2: eight slots.
 #[test]
 fn iso2_eight_slots() {
-    hold(8, 10);
+    hold(8, 10, true);
 }
 
 /// ISO-3: sixteen slots.
 #[test]
 fn iso3_sixteen_slots() {
-    hold(16, 6);
+    hold(16, 6, true);
 }
 
 /// A case for faults to show in: a request for each slot, all in one program for a while, and still
@@ -903,7 +1171,7 @@ fn iso3_sixteen_slots() {
 struct Telling {
     setup: Setup,
     asks: Vec<Ask>,
-    alone: Vec<Run>,
+    alone: Vec<Alone>,
 }
 
 impl Telling {
@@ -916,7 +1184,7 @@ impl Telling {
                 ignore_eos: true,
                 ..GenerateRequest::greedy(tokens(&mut r, i, 40 + 7 * i), 4 * (slots - i as u32) + 24)
             };
-            Ask { request, truth: vec![], right: 0.5, leaves: None, stays: 0 }
+            Ask { request, truth: vec![], right: 0.5, plan: PLANS[i % PLANS.len()], rule: None, leaves: None, stays: 0 }
         };
         let asks: Vec<Ask> = (0..slots as usize).map(ask).collect();
         let settled = parallel(&asks, |a| {
@@ -932,47 +1200,47 @@ impl Telling {
 
     fn with(&self, fault: Option<Fault>, guarded: bool) -> Result<(), String> {
         let r = run(&self.setup, &self.asks, fault, guarded)?;
-        assert!(r.seen["drafting programs over every slot"] > FAULTY as u64);
-        compare(&self.asks, &r, &self.alone)
+        assert!(r.full > FAULTY as u64);
+        compare(&self.setup, &self.asks, &r, &self.alone)
     }
 }
 
 /// ISO-4: one launch of one program finds an entry's slot in the record of another: what a wrong
-/// offset into the records does. The reference refuses it, whichever launch it is. Without the
-/// guard the engine goes on, and the comparison with the run alone finds it.
+/// offset into the records does. The reference refuses it, whichever launch it is. Without the guard the
+/// engine goes on, and the comparison with the run alone finds it.
 #[test]
 fn iso4_a_launch_with_another_slots_record_is_found() {
     for slots in [4, 16] {
         let t = Telling::new(Setup::drafting(slots), SamplingParams::greedy());
         let mut r = Rng::new(slots as u64);
         // The trunk's K09, K11 (append and top-k) and K12, and the K11s and K12 of either draft.
-        let faults: Vec<(usize, usize, SlotId)> = (0..10)
-            .map(|launch| {
-                let entry = below(&mut r, slots as usize);
-                (launch, entry, (entry as u32 + 1 + below(&mut r, slots as usize - 1) as u32) % slots)
-            })
-            .collect();
-        let found = parallel(&faults, |&(launch, entry, slot)| [true, false].map(|guarded| t.with(Some(Fault::Record { launch, entry, slot }), guarded)));
-        for ((launch, entry, slot), [guarded, unguarded]) in faults.into_iter().zip(found) {
-            let what = format!("{slots} slots, launch {launch}: entry {entry} with the record of slot {slot}");
-            let refused = format!("the control block names slot {entry}, the slot record the state of slot {slot}");
-            assert!(guarded.as_ref().is_err_and(|e| e.contains(&refused)), "{what}: {guarded:?}");
-            assert!(unguarded.as_ref().is_err_and(|e| e.contains("differs in step")), "{what}, unguarded: {unguarded:?}");
+        let entries = slots.min(MAX_STEP_BATCH) as usize;
+        let faults: Vec<Fault> =
+            (0..10).map(|launch| Fault::Record { launch, entry: below(&mut r, entries), by: 1 + below(&mut r, slots as usize - 1) as u32 }).collect();
+        let found = parallel(&faults, |&f| [true, false].map(|guarded| t.with(Some(f), guarded)));
+        for (fault, [guarded, unguarded]) in faults.iter().zip(found) {
+            assert!(guarded.as_ref().is_err_and(|e| e.contains("the slot record the state of slot")), "{slots} slots, {fault:?}: {guarded:?}");
+            assert!(unguarded.as_ref().is_err_and(|e| e.contains("differs in step")), "{slots} slots, {fault:?}, unguarded: {unguarded:?}");
         }
         // There is no eleventh.
-        assert_eq!(t.with(Some(Fault::Record { launch: 10, entry: 0, slot: 1 }), true), Ok(()));
+        assert_eq!(t.with(Some(Fault::Record { launch: 10, entry: 0, by: 1 }), true), Ok(()));
     }
 }
 
-/// ISO-5: what the guard cannot see, the comparison finds: two entries that run in each other's
-/// place with block and record, and a prefill pass that finds the record of a decoding slot — a
-/// prefill does not say which slot it is for.
+/// Faults that no control block contradicts: two entries that run in each other's place with block and
+/// record, and a prefill pass that finds the record of a decoding slot — a prefill does not say which
+/// slot it is for.
+fn quiet_faults(slots: u32) -> [Fault; 4] {
+    let (last, entry) = (slots as usize - 1, slots.min(MAX_STEP_BATCH) as usize - 1);
+    [Fault::Places(0, 1), Fault::Places(entry / 2, entry), Fault::Prefill { pass: last, slot: 0 }, Fault::Prefill { pass: 2, slot: 1 }]
+}
+
+/// ISO-5: what the guard cannot see, the comparison finds.
 #[test]
 fn iso5_faults_without_a_contradiction_are_found() {
     for slots in [4, 8, 16] {
         let t = Telling::new(Setup::drafting(slots), SamplingParams::greedy());
-        let last = slots as usize - 1;
-        let faults = [Fault::Places(0, 1), Fault::Places(last / 2, last), Fault::Prefill { pass: last, slot: 0 }, Fault::Prefill { pass: 2, slot: 1 }];
+        let faults = quiet_faults(slots);
         for (fault, found) in faults.iter().zip(parallel(&faults, |&f| t.with(Some(f), true))) {
             assert!(found.as_ref().is_err_and(|e| e.contains("differs in step")), "{slots} slots, {fault:?}: {found:?}");
         }
@@ -990,5 +1258,40 @@ fn iso6_the_padding_rows_do_not_choose_the_head() {
         let t = Telling::new(setup, SamplingParams { temperature: 1.0, min_p: 0.01, ..SamplingParams::greedy() });
         let padding = run(&t.setup, &t.asks, None, true).unwrap().seen["rows no entry verifies"];
         assert!(padding > 0, "{slots} slots: every row was an entry's own");
+    }
+}
+
+/// ISO-7: four slots, whose windows the engine picks, with a host drafter for each.
+#[test]
+fn iso7_four_slots_and_the_engines_windows() {
+    hold(4, 24, false);
+}
+
+/// ISO-8: eight.
+#[test]
+fn iso8_eight_slots_and_the_engines_windows() {
+    hold(8, 12, false);
+}
+
+/// ISO-9: sixteen.
+#[test]
+fn iso9_sixteen_slots_and_the_engines_windows() {
+    hold(16, 8, false);
+}
+
+/// ISO-10: without the guard, a comparison by position finds the faults of ISO-4 and ISO-5 too. A step whose windows the
+/// host wrote makes no drafts, so of the launches only the trunk's are there in every program.
+#[test]
+fn iso10_faults_are_found_whoever_picks_the_windows() {
+    for slots in [4, 8, 16] {
+        // Rows that cost little: one program over all slots, with windows for whoever has drafts.
+        let policy = KPolicy::Priced(StepCosts { row_ms: 0.1, ..Default::default() });
+        let t = Telling::new(Setup { policy, ..Setup::drafting(slots) }, SamplingParams::greedy());
+        let record = |launch| Fault::Record { launch, entry: launch, by: 1 + launch as u32 % (slots - 1) };
+        let faults = [&[0, 1, 2, 3].map(record)[..], &quiet_faults(slots)].concat();
+        for (fault, found) in faults.iter().zip(parallel(&faults, |&f| t.with(Some(f), false))) {
+            // The host drafter knows what its request emits, and stops the engine at another token.
+            assert!(found.is_err(), "{slots} slots, {fault:?}");
+        }
     }
 }

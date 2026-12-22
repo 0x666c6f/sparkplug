@@ -264,7 +264,8 @@ fn a_request_resumes_what_one_with_another_k_left() {
 fn every_conversation_goes_on_after_every_restart() {
     let dir = tempfile::tempdir().unwrap();
     let never_stopped = Life::start(0, 3, None);
-    let system = stream(1, 199);
+    // Too short for one request to wait until another has read it.
+    let system = stream(1, 189);
     let mut prompts: Vec<_> = (0..3).map(|c| prompt_of(&[&system, &stream(10 + c, 70 + 30 * c as usize)])).collect();
     let mut contexts = [0u64; 3];
     for turn in 0..4 {

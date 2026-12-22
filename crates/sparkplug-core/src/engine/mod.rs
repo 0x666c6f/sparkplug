@@ -2,17 +2,23 @@
 //!
 //! One OS thread owns the backend, the state pool and the bound architecture; the bounded FIFO
 //! queue is its command channel. Up to `min(max_concurrency, slots)` requests are active at once,
-//! each in its own slot. An engine tick is one prefill pass for a prompt that is not read yet, or a
-//! few short ones, and then a decode step for every request that decodes, up to `step_batch` slots
-//! to a step program — multi-slot continuous batching (ADR-003 revised). There is no lock around
-//! the model.
+//! each in its own slot. The engine works in rounds: one prefill pass for a prompt that is not read
+//! yet, or a few short ones, and then one step for every stream, up to `step_batch` of them to a
+//! step program — multi-slot continuous batching (ADR-003 revised). There is no lock around the
+//! model.
+mod admit;
 pub mod batch;
+mod constraint;
 mod draft;
 mod fifo;
+mod host;
+pub mod k;
 mod metrics;
 mod prefill;
+mod prefix;
 pub mod request;
 mod step;
+mod window;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -20,7 +26,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub use batch::{drafts_for_batch, drafts_for_rows, DEFAULT_MAX_CONCURRENCY, DEFAULT_STEP_BATCH, MAX_CONCURRENCY, MAX_STEP_BATCH};
+pub use constraint::Constraint;
 pub use draft::{HostDraftConfig, HostDrafter, HostDrafterFactory, MtpWindow};
+pub use k::{KPolicy, StepCosts};
 pub use metrics::{EngineStats, TransitionLog};
 pub use prefill::{DEFAULT_INTERLEAVED_PREFILL_ROWS, DEFAULT_PREFILL_CHUNK_ROWS};
 pub use request::*;
@@ -109,6 +117,7 @@ impl Default for CacheConfig {
 #[derive(Debug, Clone, PartialEq)]
 pub struct EngineConfig {
     pub max_context: u32,
+    /// The K of a request that does not name one, or the most the engine picks for it (`k_policy`).
     pub default_k: u8,
     /// Requests active at once (`--max-concurrency`, 1 ..= 16, default 8), bounded by the slots.
     pub max_concurrency: u32,
@@ -116,10 +125,15 @@ pub struct EngineConfig {
     /// bounded by what the backend takes (`DeviceCaps::step_entries`) and the architecture's program
     /// (`ModelArch::max_step_entries`). 1 runs a program per slot. The tokens are the same either way.
     pub step_batch: u32,
-    /// The most slots of a step program that makes `default_k` (or the request's K) drafts for
-    /// each; a larger one makes one (`--mtp-full-batch`, 0 ..= 8). The tokens are the same either
-    /// way.
+    /// Who picks the K of a request that does not name one: the engine, program by program, or nobody.
+    /// The tokens are the same either way.
+    pub k_policy: KPolicy,
+    /// Where nobody picks it: the most slots of a step program that makes `default_k` (or the request's
+    /// K) drafts for each; a larger one makes one (`--mtp-full-batch`, 0 ..= 8). The tokens are the same
+    /// either way.
     pub full_k_batch: u32,
+    /// Windows of drafts the host writes.
+    pub host_drafts: HostDraftConfig,
     /// Requests that may wait while every slot is in use; `submit` refuses the next.
     pub queue_capacity: usize,
     /// Rows per prefill pass, 1 ..= 8,192.
@@ -134,8 +148,6 @@ pub struct EngineConfig {
     pub telemetry: TelemetryConfig,
     /// The runtime profile asked for (`--profile`, ADR-011); `auto` follows the artifact.
     pub runtime_profile: RuntimeProfile,
-    /// Windows of host drafts, for an engine opened with a drafter (`Engine::open_with_drafter`).
-    pub host_drafts: HostDraftConfig,
     /// Dual stream (ADR-013 §3; on unless `--no-dual-stream`): a step's MoE blocks run their
     /// routed experts beside the mixer, on the backend's second stream. The tokens are the same
     /// either way.
@@ -156,7 +168,9 @@ impl Default for EngineConfig {
             default_k: 2,
             max_concurrency: DEFAULT_MAX_CONCURRENCY,
             step_batch: DEFAULT_STEP_BATCH,
+            k_policy: KPolicy::default(),
             full_k_batch: SPK_FULL_K_ENTRIES,
+            host_drafts: HostDraftConfig::default(),
             queue_capacity: 8,
             max_prefill_rows: DEFAULT_PREFILL_CHUNK_ROWS,
             interleaved_prefill_rows: DEFAULT_INTERLEAVED_PREFILL_ROWS,
@@ -166,7 +180,6 @@ impl Default for EngineConfig {
             cache: CacheConfig::default(),
             telemetry: TelemetryConfig::default(),
             runtime_profile: RuntimeProfile::Auto,
-            host_drafts: HostDraftConfig::default(),
             dual_stream: true,
         }
     }
@@ -205,8 +218,8 @@ pub struct ModelInfo {
     /// exactly ([`Backend::max_window_rows`]), or 0 when the artifact has no drafter or the
     /// backend's kernels do not run its program.
     pub max_k: u8,
-    /// The most host drafts a window holds: 0 for an engine without a host drafter, or on a
-    /// backend whose kernels cannot verify drafts.
+    /// The most drafts of a window the host writes, a host drafter's or forced ones: 0 on a backend whose
+    /// kernels cannot verify drafts.
     pub max_host_k: u8,
     /// The runtime profile this engine runs, what was asked for and what the artifact showed (ADR-011).
     pub runtime_profile: ProfileResolution,
@@ -323,6 +336,10 @@ impl Shared {
     }
 }
 
+/// Events a stream holds for a client that is slow to read. A stream that is full takes no steps
+/// until its client has read on; the others go on.
+const EVENTS: usize = 4_096;
+
 pub struct Engine {
     shared: Arc<Shared>,
     info: ModelInfo,
@@ -337,11 +354,9 @@ impl Engine {
         Self::open_with_drafter(cfg, parts, None)
     }
 
-    /// [`Engine::open`] with a host drafter: `drafter` builds one [`HostDrafter`] per request the
-    /// engine can hold active, at start-up, and the engine lends one to each admitted request.
-    /// Its drafts fill windows of up to `cfg.host_drafts.max_k` drafts, within the
-    /// architecture's windows (`ArchSpec::max_window_k`) and the rows the backend computes
-    /// exactly (`Backend::max_window_rows`); the tokens emitted are those of K = 0.
+    /// [`Engine::open`] with a host drafter: `drafter` builds one [`HostDrafter`] for every request that
+    /// can be active, at start-up, and the engine lends one to each it admits. Its drafts fill windows of
+    /// up to [`ModelInfo::max_host_k`] drafts, as many as pay; the tokens emitted are those of K = 0.
     pub fn open_with_drafter(cfg: EngineConfig, parts: EngineParts, drafter: Option<HostDrafterFactory>) -> Result<Engine, EngineError> {
         if cfg.max_context < 64 || cfg.max_context > 524_288 || cfg.max_context % 64 != 0 {
             return Err(EngineError::Config("max_context must be a multiple of 64 in [64, 524288]".into()));
@@ -356,15 +371,16 @@ impl Engine {
         if cfg.step_batch == 0 || cfg.step_batch > MAX_STEP_BATCH {
             return Err(EngineError::Config(format!("step_batch must be in 1..={MAX_STEP_BATCH}")));
         }
+        if let KPolicy::Priced(costs) = cfg.k_policy {
+            costs.validate().map_err(EngineError::Config)?;
+        }
+        cfg.host_drafts.validate().map_err(EngineError::Config)?;
         if parts.weights.arch_id() != parts.arch.id() {
             return Err(EngineError::Config(format!("artifact is for {}, architecture is {}", parts.weights.arch_id().name(), parts.arch.id().name())));
         }
         let runtime_profile = resolve_runtime_profile(cfg.runtime_profile, &cfg.router, parts.weights.tensors())?;
-        if drafter.is_some() {
-            cfg.host_drafts.validate().map_err(EngineError::Config)?;
-        }
         let spec = parts.arch.spec().clone();
-        let (max_k, max_host_k) = draft::window_ks(&spec, parts.backend.as_ref(), drafter.is_some().then_some(cfg.host_drafts.max_k));
+        let (max_k, max_host_k) = draft::window_ks(&spec, parts.backend.as_ref(), cfg.host_drafts.max_k);
         let info = ModelInfo {
             name: spec.name.to_string(),
             arch: parts.arch.id(),
@@ -416,11 +432,14 @@ impl Engine {
             return Err(Rejected::Invalid(format!("token id {bad} outside the vocabulary")));
         }
         req.sampling.validate().map_err(Rejected::Invalid)?;
+        if req.constraint.is_some() && req.ignore_eos {
+            return Err(Rejected::Invalid("a text under a constraint ends with a stop token: `ignore_eos` does not go with it".into()));
+        }
         if req.prompt.len() as u64 + 1 > self.info.max_context as u64 {
             return Err(Rejected::TooLong { prompt: req.prompt.len(), max_context: self.info.max_context });
         }
         let id = RequestId(self.shared.next_id.fetch_add(1, Ordering::SeqCst));
-        let (tx, rx) = tokio::sync::mpsc::channel(4096);
+        let (tx, rx) = tokio::sync::mpsc::channel(EVENTS);
         let cancel = Arc::new(AtomicBool::new(false));
         let q = Queued { id, req, tx, cancel: cancel.clone(), enqueued: Instant::now() };
         self.shared.stat(|s| s.submitted += 1);
@@ -455,7 +474,7 @@ impl Engine {
 
     /// Resolves with the fault once the engine has failed, at once if it already has. `Failed` is
     /// terminal: a server that waits here ends its process, and whoever supervises it starts a new
-    /// one (API_AND_CLI.md §1.3, exit code 9).
+    /// one (API_AND_CLI.md §1.3).
     pub async fn failed(&self) -> EngineError {
         self.shared.failed().await
     }
@@ -525,9 +544,27 @@ mod tests {
     #[test]
     fn defaults_are_lossless_multi_slot_with_telemetry_on() {
         let c = EngineConfig::default();
-        assert_eq!((c.max_concurrency, c.max_prefill_rows), (8, 8_192));
+        assert_eq!((c.max_concurrency, c.max_prefill_rows, c.interleaved_prefill_rows), (8, 8_192, 1_024));
         assert!(c.telemetry.enabled);
         assert!(!c.is_lossy());
+    }
+
+    #[test]
+    fn approximations_beyond_the_recipe_are_lossy() {
+        let mut c = EngineConfig::default();
+        c.router.cum_mass = 0.8;
+        assert!(c.is_lossy());
+        c.router.pruning = false;
+        assert!(!c.is_lossy(), "no pruning at all is exact");
+        let mut c = EngineConfig::default();
+        c.head.margin = 4.0;
+        assert!(c.is_lossy());
+        c.head.screen = false;
+        assert!(!c.is_lossy(), "the full head is exact");
+        let mut c = EngineConfig::default();
+        c.router.min_k = 8;
+        c.router.cum_mass = 0.95;
+        assert!(!c.is_lossy(), "keeping more routes than the recipe is not lossy");
     }
 
     fn shared() -> Arc<Shared> {
@@ -659,23 +696,5 @@ mod tests {
         assert!(resolve_runtime_profile(RuntimeProfile::Moe, &tuned, &dense).is_ok());
         let e: EngineError = ProfileError::RouterSettingsWithoutRouter.into();
         assert!(matches!(e, EngineError::Config(m) if m.contains("no router")), "a profile error is a configuration error");
-    }
-
-    #[test]
-    fn approximations_beyond_the_recipe_are_lossy() {
-        let mut c = EngineConfig::default();
-        c.router.cum_mass = 0.8;
-        assert!(c.is_lossy());
-        c.router.pruning = false;
-        assert!(!c.is_lossy(), "no pruning at all is exact");
-        let mut c = EngineConfig::default();
-        c.head.margin = 4.0;
-        assert!(c.is_lossy());
-        c.head.screen = false;
-        assert!(!c.is_lossy(), "the full head is exact");
-        let mut c = EngineConfig::default();
-        c.router.min_k = 8;
-        c.router.cum_mass = 0.95;
-        assert!(!c.is_lossy(), "keeping more routes than the recipe is not lossy");
     }
 }

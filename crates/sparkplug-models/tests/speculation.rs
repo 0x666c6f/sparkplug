@@ -1,4 +1,4 @@
-//! X-1…X-16: speculation at seam S1 on the tiny fixture and the reference backend — windows of
+//! X-1…X-23: speculation at seam S1 on the tiny fixture and the reference backend — windows of
 //! `1 + K` rows, verification by equality, commit and rollback (ARCHITECTURE.md §9.3).
 //!
 //! The reference for every test is the same request at K = 0: speculation changes how many
@@ -8,15 +8,16 @@
 //! rows it then has to roll back.
 mod common;
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use common::Draft::{Natural, Right, Wrong};
 use common::*;
-use sparkplug_core::backend::KernelCall;
-use sparkplug_core::engine::{emitted_tokens, finish_reason, Event, FinishReason, GenerateRequest};
+use sparkplug_core::backend::{KernelCall, SpkSlotView};
+use sparkplug_core::engine::{emitted_tokens, finish_reason, Event, FinishReason, GenerateRequest, KPolicy, StepCosts};
 use sparkplug_core::ids::{Position, RecipeId, TokenId};
-use sparkplug_core::telemetry::Mode;
+use sparkplug_core::telemetry::{Mode, SpanKind, StepShapeWord};
 use sparkplug_core::testing::CallFilter;
 use sparkplug_core::{CachePolicy, SamplingParams, StatePool};
 
@@ -27,18 +28,6 @@ const ALL_WRONG: &[[Draft; 2]] = &[[Wrong, Wrong]];
 
 fn k0() -> Rig {
     rig()
-}
-
-/// The steps a finished event list took: one `Tokens` event per program, the first token included.
-fn token_events(ev: &[Event]) -> Vec<usize> {
-    ev.iter().filter_map(|e| if let Event::Tokens { ids, .. } = e { Some(ids.len()) } else { None }).collect()
-}
-
-fn mode_of(ev: &[Event]) -> Mode {
-    match ev.last() {
-        Some(Event::Finished { timings, .. }) => timings.mode,
-        other => panic!("{other:?}"),
-    }
 }
 
 /// X-1 (the logic of G-X1): at temperature 0, K = 1 and K = 2 emit the tokens K = 0 emits, with
@@ -137,22 +126,6 @@ fn x3_slot_history_follows_every_commit() {
     assert!(sizes.contains(&3) && sizes.contains(&2) && sizes.contains(&1), "{sizes:?}");
 }
 
-/// What a finished request left in slot 0: the trunk's and the drafter's KV rows and indexer keys
-/// of the committed positions, and the GDP state the next step would start from.
-struct SlotState {
-    context_len: Position,
-    trunk: (Vec<u8>, Vec<u8>),
-    drafter: (Vec<u8>, Vec<u8>),
-    gdp: Vec<f32>,
-}
-
-fn slot_state(r: &Rig, script: &DraftScript) -> SlotState {
-    let (ctl, view) = (r.ctl(script), r.slot_view(script));
-    assert_eq!(view.kv_layers, 2, "the trunk's DSA mixer and the drafter's");
-    let gdp = r.gdp_state(&view, &ctl);
-    SlotState { context_len: ctl.context_len, trunk: r.kv(&view, 0, ctl.context_len), drafter: r.kv(&view, 1, ctl.context_len), gdp }
-}
-
 /// X-4 (rollback, I6): after a run whose windows were rolled back again and again, the committed
 /// KV rows, indexer keys and GDP state are byte for byte those of a run that never drafted a
 /// wrong token — rows written past a commit row are rewritten before anything reads them.
@@ -201,11 +174,6 @@ fn x5_drafter_rows_of_decode_equal_those_of_a_prefill() {
     assert_eq!(n as usize, conversation.len() - 1);
     assert!(p.kv(&view, 1, n) == decoded.drafter, "the drafter's rows of positions [0, {n})");
     assert!(p.kv(&view, 0, n) == decoded.trunk, "the trunk's rows of positions [0, {n})");
-}
-
-fn checkpoint_bytes(r: &Rig, at: Position) -> Vec<u8> {
-    let (_, _, dev) = *r.pool.checkpoints(0).iter().find(|c| c.0 == at).unwrap_or_else(|| panic!("no checkpoint at {at}"));
-    r.backend.read_bytes(dev, r.recurrent_bytes as usize)
 }
 
 /// X-6 (I7 under speculation): a window that crosses the checkpoint grid stores the state after
@@ -650,4 +618,214 @@ fn x18_the_dual_stream_order_forks_the_routed_experts_and_keeps_the_tokens() {
             assert_eq!(drafter_forks > 0, k > 0, "recipe {recipe:?}, K = {k}: {drafter_forks} drafter forks");
         }
     }
+}
+
+/// The drafts each request verified in each of its decode steps, by request id.
+fn verified(r: &Rig) -> HashMap<u64, Vec<u8>> {
+    let mut spans = vec![];
+    assert_eq!(r.engine.telemetry().ring.read_from(&mut 0, &mut spans), 0, "the span ring is too small for this test");
+    let mut out: HashMap<u64, Vec<u8>> = HashMap::new();
+    for s in spans.iter().filter(|s| s.kind == SpanKind::DecodeStep) {
+        out.entry(s.request).or_default().push(StepShapeWord::unpack(s.args[1]).k);
+    }
+    out
+}
+
+/// Runs `requests` side by side, each in the slot of its number, with drafts as `pattern` has them.
+/// Checks that each emits what it emits alone at K = 0, and returns the drafts it verified, step by step.
+fn picked_ks(requests: &[GenerateRequest], pattern: &[[Draft; 2]], o: RigOptions) -> (Rig, DraftScript, Vec<Vec<u8>>) {
+    let on = Arc::new(AtomicBool::new(true));
+    let (r, script) = scripted_rig(2, RigOptions { slots: requests.len() as u32, pause_on: Some(armed(&on, prefill_start())), ..o });
+    let base = k0();
+    let want: Vec<Vec<TokenId>> = requests.iter().map(|q| emitted_tokens(&base.run(q.clone()))).collect();
+    for (i, q) in requests.iter().enumerate() {
+        script.set_slot(i as u32, q.prompt.len(), &want[i], pattern);
+    }
+    let mut ids = vec![];
+    for (i, g) in start_together(&r, &on, requests).into_iter().enumerate() {
+        ids.push(g.id.0);
+        assert_eq!(emitted_tokens(&g.collect_blocking()), want[i], "request {i}, {pattern:?}");
+    }
+    let mut ks = verified(&r);
+    let ks = ids.iter().map(|id| ks.remove(id).unwrap_or_default()).collect();
+    (r, script, ks)
+}
+
+fn conversations(n: usize, tokens: u32) -> Vec<GenerateRequest> {
+    let r = k0();
+    (0..n).map(|i| fixed(&r.prompt(&format!("{i}: conversation number {i}")), tokens)).collect()
+}
+
+/// X-19 (ADR-003): a request that names no K has as many drafts as pay, up to `default_k`. Eight slots
+/// start with one; where the drafter turns out to be always right they get two, and where it is
+/// always wrong none. The tokens are those of K = 0 all the same.
+#[test]
+fn x19_the_engine_picks_the_k_that_pays() {
+    let priced = || RigOptions { k_policy: KPolicy::default(), ..Default::default() };
+    let requests = conversations(8, 64);
+    for (pattern, start, end) in [(ALL_RIGHT, 1, 2), (ALL_WRONG, 1, 0)] {
+        let (r, script, ks) = picked_ks(&requests, pattern, priced());
+        for (i, ks) in ks.iter().enumerate() {
+            // The first steps may run beside fewer slots, and the last ones have few tokens left.
+            let ks = &ks[2..ks.len() - 2];
+            let turn = ks.iter().position(|&k| k != start).expect("the engine never changed its mind");
+            assert!((1..16).contains(&turn), "request {i}, {pattern:?}: {ks:?}");
+            assert!(ks[turn..].iter().all(|&k| k == end), "request {i}, {pattern:?}: {ks:?}");
+        }
+        if pattern == ALL_WRONG {
+            // It goes on to look now and then: one program in 17 drafts, for its eight slots.
+            let (programs, made) = (r.engine.telemetry().batch_size.snapshot().count, script.rewritten().1);
+            assert!((8 * programs / 17..8 * 12 + 8 * programs / 17).contains(&made), "{made} drafts in {programs} programs");
+        }
+    }
+    // A lone slot has two whatever they are like at first, and never more than `default_k`.
+    let (_, _, ks) = picked_ks(&requests[..1], ALL_RIGHT, priced());
+    assert_eq!(ks[0], [vec![2; 21]].concat());
+    let (_, _, ks) = picked_ks(&[GenerateRequest { k: Some(1), ..requests[0].clone() }], ALL_RIGHT, priced());
+    assert_eq!(ks[0][..31], [1; 31], "a K of its own");
+}
+
+/// X-20: where rows are too dear for any draft, every window has one row. The drafter keeps its KV rows
+/// all the while: they are those of a prefill, so a later step can draft again. The steps are not tagged
+/// as those of K = 0, because they carried the drafter.
+#[test]
+fn x20_a_request_whose_drafts_never_pay_keeps_the_drafters_rows() {
+    let costs = StepCosts { pass_ms: 0.0, row_ms: 1.0, batch_ms: 0.0, entry_ms: 0.0, draft_ms: 0.0, draft_entry_ms: 0.0 };
+    let requests = conversations(1, 60);
+    let (r, script, ks) = picked_ks(&requests, ALL_RIGHT, RigOptions { k_policy: KPolicy::Priced(costs), ..Default::default() });
+    assert_eq!(ks[0], vec![0; 59]);
+    assert_eq!(script.rewritten(), (60 / 17, 0), "one program in 17 makes a draft, which nobody verifies");
+    let conversation = [requests[0].prompt.clone(), emitted_tokens(&k0().run(requests[0].clone()))].concat();
+    let n = conversation.len() as Position - 1;
+    let (p, pscript) = scripted_rig(2, RigOptions::default());
+    p.run(fixed(&conversation, 1));
+    let (got, want) = (script.view_of(0), p.slot_view(&pscript));
+    assert!(r.kv(&got, 1, n) == p.kv(&want, 1, n), "the drafter's rows");
+    // An answer of two tokens has no step with room for a draft, and counts as one at K = 0.
+    let short = r.run(GenerateRequest { max_new_tokens: 2, ..requests[0].clone() });
+    let again = r.run(GenerateRequest { k: Some(0), ..requests[0].clone() });
+    assert_eq!([&short, &again].map(|ev| mode_of(ev)), [Mode::LosslessK0; 2]);
+    let t = r.engine.telemetry();
+    assert_eq!([Mode::Speculative, Mode::LosslessK0].map(|m| t.requests_by_mode(m)), [1, 2]);
+}
+
+/// X-21: a request with a K of its own has it in every step, whoever is beside it. The windows of the
+/// program are as long for the others, who use them; once it has left, they go by what pays.
+#[test]
+fn x21_a_request_that_names_its_k_has_it_beside_others() {
+    let costs = StepCosts { row_ms: 100.0, ..Default::default() };
+    let mut requests = conversations(4, 48);
+    requests[0] = GenerateRequest { k: Some(2), max_new_tokens: 24, ..requests[0].clone() };
+    for (full_k_batch, own) in [(8, 2), (3, 1)] {
+        let o = RigOptions { k_policy: KPolicy::Priced(costs), full_k_batch, ..Default::default() };
+        let (_, _, ks) = picked_ks(&requests, ALL_WRONG, o);
+        let named = &ks[0];
+        assert!(named[3..named.len() - 2].iter().all(|&k| k == own), "full_k_batch = {full_k_batch}: {named:?}");
+        for ks in &ks[1..] {
+            assert!(ks[4..16].iter().all(|&k| k == own), "beside it: {ks:?}");
+            assert!(ks[25..].iter().all(|&k| k == 0), "without it: {ks:?}");
+        }
+    }
+}
+
+/// X-22: where a conversation parts from a cached one exactly at a checkpoint, the drafter's KV row of
+/// the position before is the other one's: it was made with the token that came next there. A request
+/// that drafts resumes at the checkpoint before. At K = 0, and where the conversation goes on as the
+/// cached one did, it resumes right there. In every case its slot holds what a fresh engine's holds.
+#[test]
+fn x22_a_resume_where_conversations_part_leaves_no_foreign_drafter_row() {
+    let base = k0();
+    let text = long_prompt(&base, 200);
+    let own = base.prompt("goes its own way from here on, about something else altogether");
+    // One conversation that goes on behind position 192, and one of 129 tokens, whose last was never fed.
+    let (inside, ends) = (fixed(&text, 1), fixed(&text[..101], 28));
+    let ended = [text[..101].to_vec(), emitted_tokens(&base.run(ends.clone()))].concat();
+    assert!(own[0] != text[192] && own[0] != ended[128]);
+    // Where a request resumes at K = 0, and where at K = 2.
+    let cases = [
+        ("parts inside it", &inside, [&text[..192], &own].concat(), [192, 128]),
+        ("parts at its first checkpoint", &inside, [&text[..128], &own].concat(), [128, 0]),
+        ("parts behind a checkpoint", &inside, [&text[..194], &own].concat(), [192, 192]),
+        ("parts at its end", &ends, [&ended[..128], &own].concat(), [128, 100]),
+        ("goes on where it ended", &ends, [&ended[..129], &own].concat(), [128, 128]),
+    ];
+    for (what, first, prompt, cached) in &cases {
+        for (k, cached) in [0, 2].into_iter().zip(cached) {
+            let request = fixed(prompt, 40);
+            let (fresh, fscript) = scripted_rig(k, RigOptions::default());
+            let want = emitted_tokens(&fresh.run(request.clone()));
+            let state = slot_state(&fresh, &fscript);
+            for slots in [1, 2] {
+                let why = format!("{what}, K = {k}, {slots} slots");
+                let (r, script) = scripted_rig(k, RigOptions { slots, ..Default::default() });
+                r.run((*first).clone());
+                let ev = r.run(request.clone());
+                assert_eq!(cached_tokens(&ev), *cached, "{why}");
+                assert_eq!(emitted_tokens(&ev), want, "{why}");
+                let got = slot_state(&r, &script);
+                assert_eq!(got.context_len, state.context_len, "{why}");
+                assert!(got.trunk == state.trunk && got.gdp == state.gdp, "{why}: the trunk's state");
+                // At K = 0 the drafter does not run, and its rows are nobody's.
+                assert!(k == 0 || got.drafter == state.drafter, "{why}: the drafter's rows");
+            }
+        }
+    }
+}
+
+fn cached_tokens(ev: &[Event]) -> u32 {
+    match ev[0] {
+        Event::Started { cached_tokens, .. } => cached_tokens,
+        ref other => panic!("{other:?}"),
+    }
+}
+
+/// X-23: so do requests that arrive together: they wait for what the first one reads up to the grid
+/// position before the one where they part. One that comes later may have to go back far, where the pool
+/// keeps no checkpoint close by. That happens once: the pool keeps the one it passes on its way, as at any
+/// place where a prompt leaves a cached conversation.
+#[test]
+fn x23_a_document_that_ends_at_a_checkpoint_is_read_once_all_the_same() {
+    let base = k0();
+    let document = long_prompt(&base, 512);
+    // Questions so long that the pool keeps the checkpoint at 512 of each, and none before it.
+    let question = |i: usize| base.prompt(&format!("{i}, a question about it. ").repeat(20))[1..81].to_vec();
+    let about = |i: usize| fixed(&[document.clone(), question(i)].concat(), 20);
+    let requests: Vec<GenerateRequest> = std::iter::once(fixed(&base.prompt("something else first"), 3)).chain((1..=5).map(about)).collect();
+    assert!(requests[1..].windows(2).all(|q| q[0].prompt[512] != q[1].prompt[512]));
+    let fresh: Vec<_> = requests.iter().map(|q| scripted_after(2, q)).collect();
+    let same = |r: &Rig, view: SpkSlotView, i: usize, ev: &[Event]| {
+        let (f, want, tokens) = &fresh[i];
+        assert_eq!(&emitted_tokens(ev), tokens, "request {i}");
+        let n = requests[i].prompt.len() as Position + 19;
+        assert!((0..2).all(|layer| r.kv(&view, layer, n) == f.kv(want, layer, n)), "request {i}: the rows of its slot");
+    };
+    // Together: read once, up to 448.
+    let on = Arc::new(AtomicBool::new(true));
+    let (r, script) = scripted_rig(2, RigOptions { slots: 6, pause_on: Some(armed(&on, prefill_start())), ..Default::default() });
+    for (i, g) in start_together(&r, &on, &requests).into_iter().enumerate().skip(1) {
+        let ev = g.collect_blocking();
+        assert_eq!(cached_tokens(&ev), if i == 1 { 0 } else { 448 }, "request {i}");
+        same(&r, script.view_of(i as u32), i, &ev);
+    }
+    // One after the other: the document again, and then no more than 64 rows of it.
+    for slots in [1, 2, 6] {
+        let (r, script) = scripted_rig(2, RigOptions { slots, ..Default::default() });
+        for (i, q) in requests.iter().enumerate().skip(1) {
+            let ev = r.run(q.clone());
+            assert_eq!(cached_tokens(&ev), if i <= 2 { 0 } else { 448 }, "request {i}, {slots} slots");
+            same(&r, r.slot_view(&script), i, &ev);
+        }
+    }
+    // At K = 0 they part at the checkpoint itself.
+    let r = k0();
+    let cached: Vec<u32> = requests[1..].iter().map(|q| cached_tokens(&r.run(q.clone()))).collect();
+    assert_eq!(cached, [0, 512, 512, 512, 512]);
+}
+
+/// An engine of one slot that ran `q` at K = `k`, its slot record, and what it said.
+fn scripted_after(k: u8, q: &GenerateRequest) -> (Rig, SpkSlotView, Vec<TokenId>) {
+    let (r, script) = scripted_rig(k, RigOptions::default());
+    let tokens = emitted_tokens(&r.run(q.clone()));
+    let view = r.slot_view(&script);
+    (r, view, tokens)
 }

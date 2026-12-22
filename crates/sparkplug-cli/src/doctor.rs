@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 use sparkplug_core::backend::{Backend, SpkSlotView, SpkStepCtl, SPK_MAX_ENTRIES, SPK_STEP_ROWS};
-use sparkplug_core::engine::resolve_runtime_profile;
+use sparkplug_core::engine::{resolve_runtime_profile, HostDraftConfig};
 use sparkplug_core::ids::ArchId;
 use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::speculation::{program_rows, Operands};
@@ -149,7 +149,8 @@ impl Model {
             }
             _ => (SPK_MAX_ENTRIES, SPK_STEP_ROWS),
         };
-        let step = (entries.min(arch.max_step_entries()), program_rows(profile, rows, Operands::One));
+        let rows = program_rows(profile, rows, Operands::One);
+        let step = (entries.min(arch.max_step_entries()).min(rows), rows);
         Ok(Model { path: path.into(), store, id, arch, max_context, step })
     }
 
@@ -418,8 +419,9 @@ impl Plan {
         let records = (a.checkpoint_budget / record).max(4) + MAX_PASS_CHECKPOINTS as u64 + 1;
         let (entries, max_program_rows) = m.step;
         let entries = a.engine.step_batch.min(entries).clamp(1, a.max_concurrency.min(slots).max(1));
-        let limits =
-            Limits { max_prefill_rows: a.max_prefill_rows, max_step_rows: 1 + spec.max_k as u32, max_step_entries: entries, max_program_rows, max_context };
+        // The largest window: the MTP drafter's or the host's.
+        let k = spec.max_k.max(HostDraftConfig::default().max_k.min(spec.max_window_k));
+        let limits = Limits { max_prefill_rows: a.max_prefill_rows, max_step_rows: 1 + k as u32, max_step_entries: entries, max_program_rows, max_context };
         let control = entries as u64 * (SpkStepCtl::BYTES + SpkSlotView::BYTES) as u64 + (a.max_prefill_rows as u64 + 1) * 4 + 16;
         Plan {
             weights: m.store.artifact().payload_span(),

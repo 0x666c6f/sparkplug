@@ -1,4 +1,4 @@
-//! S-1…S-9: what the engine's rounds and the queue promise to several requests at once
+//! S-1…S-13: what the engine's rounds and the queue promise to several requests at once
 //! (ARCHITECTURE.md §7.3, ADR-003), at c4, c8 and c16 on the reference backend. The order of the
 //! work is read from the spans the engine recorded, so nothing here depends on how long it took.
 mod common;
@@ -6,10 +6,10 @@ mod common;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::*;
-use sparkplug_core::engine::{emitted_tokens, finish_reason, DoneReason, Event, FinishReason, GenerateRequest, Generation, RequestState as S};
+use sparkplug_core::engine::{emitted_tokens, finish_reason, DoneReason, Event, FinishReason, GenerateRequest, Generation, RequestState as S, Usage};
 use sparkplug_core::error::Rejected;
 use sparkplug_core::ids::{RequestId, TokenId};
 use sparkplug_core::sampler::SamplingParams;
@@ -119,13 +119,22 @@ fn alone(requests: &[GenerateRequest]) -> Vec<Vec<TokenId>> {
     requests.iter().map(|q| emitted_tokens(&r.run(q.clone()))).collect()
 }
 
+fn usage(events: &[Event]) -> Usage {
+    events.iter().find_map(|e| if let Event::Finished { usage, .. } = e { Some(*usage) } else { None }).expect("a finished request")
+}
+
 /// Submits `requests` and lets the engine go, then checks that each gets the answer it gets alone.
-fn answers(r: &Rig, go: impl FnOnce(&Rig), requests: &[GenerateRequest]) {
+/// Returns what the engine says of each.
+fn answers(r: &Rig, go: impl FnOnce(&Rig), requests: &[GenerateRequest]) -> Vec<(u64, Usage)> {
     let gs: Vec<_> = requests.iter().map(|q| r.engine.submit(q.clone()).unwrap()).collect();
     go(r);
-    for (i, (g, want)) in gs.into_iter().zip(alone(requests)).enumerate() {
-        assert_eq!(emitted_tokens(&g.collect_blocking()), want, "request {i}");
-    }
+    let truth = alone(requests);
+    let check = |((i, g), want): ((usize, Generation), Vec<TokenId>)| {
+        let (id, events) = (g.id.0, g.collect_blocking());
+        assert_eq!(emitted_tokens(&events), want, "request {i}");
+        (id, usage(&events))
+    };
+    gs.into_iter().enumerate().zip(truth).map(check).collect()
 }
 
 /// A stream held in its first step, so that what is submitted next arrives while it decodes; `go` lets
@@ -306,7 +315,8 @@ fn s5_a_cancelled_request_leaves_without_a_prefill_turn() {
 }
 
 /// S-6 (P1-5): requests that arrive together are taken as long as the free slots and the queue hold
-/// them, however long the engine is busy with the first one; only one more is refused.
+/// them, however long the engine is busy with the first one; only one more is refused. The counters
+/// never show more active ones than slots, nor more waiting ones than the queue holds.
 #[test]
 fn s6_a_burst_fills_the_slots_and_the_queue_before_anyone_is_refused() {
     const CAPACITY: usize = 8;
@@ -472,4 +482,144 @@ fn s9_short_prompts_that_arrive_together_share_a_round() {
         let shared: Vec<usize> = rounds[1..].iter().map(|r| r.passes.len()).filter(|&n| n > 0).collect();
         assert_eq!(shared, shares, "at c{slots}");
     }
+}
+
+/// S-10: sixteen streams in programs of eight take their steps together, while some end and others come
+/// from the queue: nobody has two steps to another's one, and nobody waits for more programs than the
+/// others need for one step each. Also when some need a program of another kind.
+#[test]
+fn s10_sixteen_streams_in_programs_of_eight_advance_together() {
+    for (k, mixed) in [(0, false), (2, false), (0, true), (2, true)] {
+        let o = RigOptions { slots: 16, max_concurrency: Some(16), queue_capacity: 8, default_k: k, ..Default::default() };
+        let (r, stream, go) = held_stream(o, 30);
+        let request = |i: usize| {
+            let q = fixed(&distinct(&r, i, 12 + 5 * i), 20 + 3 * (i as u32 * 7 % 11));
+            if mixed && i % 5 > 1 {
+                sampled(q, i as u64)
+            } else {
+                q
+            }
+        };
+        answers(&r, go, &(1..24).map(request).collect::<Vec<_>>());
+        stream.collect_blocking();
+        let rounds = rounds(&r);
+        assert_fair(&rounds, 1_024);
+        let sizes = |r: &Round| r.programs.iter().map(Vec::len).collect::<Vec<_>>();
+        let full = rounds.iter().filter(|r| r.streams().len() == 16).count();
+        assert!(full > 10, "K = {k}: sixteen decoded together in {full} rounds");
+        if mixed {
+            assert!(rounds.iter().any(|r| sizes(r).len() == 3), "K = {k}: two kinds, one of them more than eight");
+        } else {
+            // As few programs as hold them all, and full ones first.
+            let want = |n: usize| [vec![8; n / 8], if n % 8 > 0 { vec![n % 8] } else { vec![] }].concat();
+            assert!(rounds.iter().all(|r| sizes(r) == want(r.streams().len())), "K = {k}: {:?}", rounds.iter().map(sizes).collect::<Vec<_>>());
+        }
+    }
+}
+
+/// S-11: requests that arrive together with one document read it once. The first one reads it and the
+/// others wait for that; each then reads its own question. Prompts that are the same altogether take one
+/// reading and no more, and a longer conversation goes on from where a shorter one ends.
+#[test]
+fn s11_a_document_many_ask_about_is_read_once() {
+    for (n, k, busy) in [(4, 0, false), (4, 2, true), (8, 2, false), (16, 0, true), (16, 2, false)] {
+        // Beside a stream that decodes on, and once the engine has nothing else to do.
+        let slots = n as u32 + busy as u32;
+        let o = RigOptions { slots: slots.min(16), max_concurrency: Some(16), queue_capacity: 16, default_k: k, ..Default::default() };
+        let (r, stream, go) = held_stream(o, if busy { 60 } else { 1 });
+        let document = distinct(&r, 0, 600);
+        let about = |i: usize| [document.clone(), distinct(&r, i + 1, 9 + i)[1..].to_vec()].concat();
+        let requests: Vec<_> = (0..n).map(|i| fixed(&about(i), 6 + i as u32 % 5)).collect();
+        let done = answers(&r, go, &requests);
+        stream.collect_blocking();
+        let what = format!("{n} requests, K = {k}, busy: {busy}");
+        // The grid position before the first token they do not share.
+        let at = 576;
+        assert_eq!(done.iter().map(|d| d.1.cached_tokens).collect::<Vec<_>>(), [vec![0], vec![at as u32; n - 1]].concat(), "{what}");
+        let rounds = rounds(&r);
+        assert_fair(&rounds, 1_024);
+        let of = |id: u64| rounds.iter().flat_map(|r| &r.passes).filter(|p| p.request == id).map(|p| (p.start, p.rows)).collect::<Vec<_>>();
+        for (i, ((id, _), q)) in done.iter().zip(&requests).enumerate() {
+            let own = (at, q.prompt.len() as u64 - 1 - at);
+            assert_eq!(of(*id), if i == 0 { vec![(0, at), own] } else { vec![own] }, "{what}: request {i}");
+        }
+    }
+}
+
+#[test]
+fn s11_prompts_that_hold_one_another_are_read_once() {
+    for k in [0, 2] {
+        let (r, stream, go) = held_stream(RigOptions { slots: 8, default_k: k, ..Default::default() }, 1);
+        let whole = distinct(&r, 0, 900);
+        // The same prompt three times, two that go on from it, one inside it, and one that shares less than
+        // is worth waiting for.
+        let requests: Vec<_> = [500, 500, 500, 700, 900, 300, 150].iter().map(|&n| fixed(&whole[..n], 5)).collect();
+        let done = answers(&r, go, &requests);
+        stream.collect_blocking();
+        // A repeat starts with its first step, at the checkpoint before the prompt's last token, and so does
+        // what goes on from there; the one inside starts on the grid; the last one reads its own.
+        assert_eq!(done.iter().map(|d| d.1.cached_tokens).collect::<Vec<_>>(), [0, 499, 499, 499, 699, 256, 0], "K = {k}");
+        let read: u64 = passes(&rounds(&r)).iter().filter(|p| p.0 != 1).map(|p| p.1).sum();
+        assert_eq!(read, 499 + 200 + 200 + 43 + 149, "K = {k}");
+    }
+}
+
+/// S-12: whoever waits for a document does not depend on the client whose request reads it. When that
+/// one leaves, the next in line reads on from where it was; one that leaves while it waits is gone at
+/// once.
+#[test]
+fn s12_when_a_reader_leaves_the_next_one_reads_on() {
+    for k in [0, 2] {
+        let t = Ticks::new(RigOptions { slots: 6, interleaved_prefill_rows: Some(64), default_k: k, ..Default::default() });
+        let document = distinct(&t.r, 0, 600);
+        let about = |i: usize| fixed(&[document.clone(), distinct(&t.r, i, 20)[1..].to_vec()].concat(), 8);
+        let truth = alone(&[about(2), about(4)]);
+        let gs: Vec<_> = (1..=4).map(|i| t.submit(about(i))).collect();
+        // Admitted in the first round, and three passes since.
+        (0..3).for_each(|_| t.tick());
+        let states = || gs.iter().map(|g| t.state(g.id)).collect::<Vec<_>>();
+        assert_eq!(states(), [S::Prefilling, S::Admitted, S::Admitted, S::Admitted]);
+        assert_eq!(t.r.pool.stats().slots_leased, 2, "who waits has no slot yet");
+        gs[2].cancel();
+        t.tick();
+        assert_eq!(states(), [S::Prefilling, S::Admitted, S::Done(DoneReason::Cancelled), S::Admitted]);
+        gs[0].cancel();
+        t.tick();
+        assert_eq!(states(), [S::Done(DoneReason::Cancelled), S::Prefilling, S::Done(DoneReason::Cancelled), S::Admitted]);
+        let r = t.go();
+        let events: Vec<_> = gs.into_iter().map(|g| g.collect_blocking()).collect();
+        assert_eq!([emitted_tokens(&events[1]), emitted_tokens(&events[3])], truth[..], "K = {k}");
+        // The first had read four passes; the second goes on there, and the fourth has all of it.
+        assert_eq!([usage(&events[1]), usage(&events[3])].map(|u| u.cached_tokens), [256, 576], "K = {k}");
+        assert_fair(&rounds(&r), 64);
+        assert_eq!(r.pool.stats().slots_leased, 0);
+    }
+}
+
+/// S-13: a client that stops reading its stream holds up nobody. Its request takes no more steps once
+/// the stream is full, and goes on where it was when the client reads again.
+#[test]
+fn s13_a_client_that_does_not_read_holds_up_nobody() {
+    // What a stream holds before its request stops: all but two of its 4,096 places.
+    const FULL: usize = 4_094;
+    let o = || RigOptions { slots: 2, max_context: 4_096, ..Default::default() };
+    let r = rig_with(o());
+    let (deaf, other) = (fixed(&r.prompt(""), 4_096), fixed(&distinct(&r, 1, 40), 20));
+    let mut g = r.engine.submit(deaf.clone()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while g.events.len() < FULL {
+        assert!(Instant::now() < deadline, "{} events", g.events.len());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let before = r.engine.stats().steps;
+    let answer = r.run(other.clone());
+    assert_eq!(finish_reason(&answer), Some(FinishReason::Length));
+    assert_eq!((r.engine.stats().steps - before, g.events.len()), (19, FULL), "only the other stream took steps");
+    let events: Vec<_> = std::iter::from_fn(|| g.next_blocking()).collect();
+    assert_eq!((emitted_tokens(&events).len(), finish_reason(&events)), (4_096, Some(FinishReason::Length)));
+    // What a client that reads gets.
+    let r = rig_with(o());
+    let listens = r.engine.submit(deaf).unwrap();
+    assert_eq!(emitted_tokens(&r.run(other)), emitted_tokens(&answer));
+    assert_eq!(emitted_tokens(&listens.collect_blocking()), emitted_tokens(&events));
 }

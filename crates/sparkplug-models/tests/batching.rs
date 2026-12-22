@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex};
 use common::*;
 use sparkplug_core::arch::{ArchSpec, BoundArch, Limits, ModelArch, ScratchMap, ScratchPlan, StateGeometry, TensorReq};
 use sparkplug_core::backend::{KernelCall, SpkStepCtl};
-use sparkplug_core::engine::{emitted_tokens, finish_reason, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, HeadConfig, RequestState as S};
+use sparkplug_core::engine::{
+    emitted_tokens, finish_reason, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, HeadConfig, KPolicy, RequestState as S, StepCosts,
+};
 use sparkplug_core::error::ArchError;
 use sparkplug_core::ids::{ArchId, RecipeId, TokenId};
 use sparkplug_core::telemetry::{HeadFallback, Mode, SpanKind};
@@ -195,12 +197,7 @@ fn together(r: &Rig, requests: &[GenerateRequest]) -> Vec<Vec<TokenId>> {
 /// Like [`together`], but the first request's prefill waits until all are queued: they decode
 /// side by side from the first ticks on. `r` pauses at `prefill_start` while `on` is set.
 fn side_by_side(r: &Rig, on: &AtomicBool, requests: &[GenerateRequest]) -> Vec<Vec<TokenId>> {
-    let first = r.engine.submit(requests[0].clone()).unwrap();
-    r.gate.wait_paused();
-    let rest: Vec<_> = requests[1..].iter().map(|q| r.engine.submit(q.clone()).unwrap()).collect();
-    on.store(false, Ordering::SeqCst);
-    r.gate.release();
-    std::iter::once(first).chain(rest).map(|g| emitted_tokens(&g.collect_blocking())).collect()
+    start_together(r, on, requests).into_iter().map(|g| emitted_tokens(&g.collect_blocking())).collect()
 }
 
 /// B-7: slots that share a step program emit what each emits alone — greedy and sampled, drawn
@@ -318,11 +315,11 @@ fn b10_a_cancelled_entry_leaves_the_batch() {
     }
 }
 
-/// B-11: while a slot decodes, a tick runs one prefill pass, for the first in line and for the
-/// shortest prompt by turns: the slot takes a step between any two passes, and a short prompt
-/// behind a long one does not wait for all of it (`scheduler.rs` has the rest of the rule).
+/// B-11: a round runs one long prefill pass, by turns for the first prompt in line and for the
+/// shortest: a decoding slot takes a step between any two passes, and a short prompt behind a long
+/// one waits for one pass at most.
 #[test]
-fn b11_a_tick_runs_one_prefill_pass_between_two_steps() {
+fn b11_a_round_runs_one_long_prefill_pass_between_two_steps() {
     let on = Arc::new(AtomicBool::new(true));
     // The rows of each prefill pass, 0 for a step program.
     let log = Arc::new(Mutex::new(vec![]));
@@ -344,7 +341,7 @@ fn b11_a_tick_runs_one_prefill_pass_between_two_steps() {
     let want = alone(&requests);
     assert_eq!(side_by_side(&r, &on, &requests), want);
     let log = log.lock().unwrap();
-    // The first in line had the first turn, so the next one is the short prompt's.
+    // The first request was read as the first in line; the shortest is next, then by turns.
     let (first, short) = (prompts[0].len() as u32 - 1, prompts[2].len() as u32 - 1);
     let passes: Vec<u32> = log.iter().copied().filter(|&rows| rows > 0).collect();
     assert_eq!(passes, [first, short, 64, 64, 64, 64, 64, 64, 15]);
@@ -393,11 +390,12 @@ fn b13_a_large_batch_makes_one_draft_a_slot() {
         let on = Arc::new(AtomicBool::new(true));
         let r = rig_with(RigOptions { slots: 5, default_k: 2, full_k_batch, pause_on: Some(armed(&on, prefill_start())), ..Default::default() });
         assert_eq!(side_by_side(&r, &on, &requests), want, "full_k_batch = {full_k_batch}");
-        // A step verifies what the one before it drafted: behind the first of five entries, which
-        // the four short prompts joined together, that is a step of five or four.
+        // The short prompts are read in one round, so a program of one is followed by one of five,
+        // which verifies what that one drafted, and then what five drafted.
         let mut spans = vec![];
         r.engine.telemetry().ring.read_from(&mut 0, &mut spans);
         let five: Vec<u64> = spans.iter().filter(|s| s.kind == SpanKind::BatchStep && s.args[1] == 5).map(|s| s.args[2]).collect();
+        assert!(five.len() > 5, "full_k_batch = {full_k_batch}: {five:?}");
         assert_eq!(five[1..].iter().max(), Some(&most), "full_k_batch = {full_k_batch}: {five:?}");
     }
 }
@@ -447,10 +445,13 @@ fn b14_an_architecture_that_does_not_batch_gets_one_slot_a_step() {
     assert_eq!(seen.lock().unwrap().iter().max(), Some(&1));
 }
 
-/// `max_concurrency` and `step_batch` outside 1..=16 are configuration errors.
+/// `max_concurrency` and `step_batch` outside 1..=16 and costs below zero are configuration errors.
 #[test]
 fn max_concurrency_and_step_batch_are_validated() {
-    for (max_concurrency, step_batch) in [(0, 8), (17, 8), (8, 0), (8, 17)] {
+    let bad = KPolicy::Priced(StepCosts { row_ms: -1.0, ..Default::default() });
+    for (max_concurrency, step_batch, k_policy) in
+        [(0, 8, KPolicy::Fixed), (17, 8, KPolicy::Fixed), (8, 0, KPolicy::Fixed), (8, 17, KPolicy::Fixed), (8, 8, bad)]
+    {
         let store = Arc::new(sparkplug_format::MemStore::from_bytes(artifact(sparkplug_core::ids::RecipeId::W25_INT4_MXFP8)).unwrap());
         let arch = sparkplug_models::arch_from_store(store.as_ref(), &Default::default()).unwrap();
         let mut b = sparkplug_core::reference::ReferenceBackend::new();
@@ -460,9 +461,9 @@ fn max_concurrency_and_step_batch_are_validated() {
             &mut b,
         )
         .unwrap();
-        let cfg = EngineConfig { max_context: 1024, max_concurrency, step_batch, ..Default::default() };
+        let cfg = EngineConfig { max_context: 1024, max_concurrency, step_batch, k_policy, ..Default::default() };
         let e = Engine::open(cfg, EngineParts { arch, weights: store, backend: Box::new(b), pool: Box::new(pool) });
-        assert!(e.is_err(), "max_concurrency {max_concurrency}, step_batch {step_batch} accepted");
+        assert!(e.is_err(), "max_concurrency {max_concurrency}, step_batch {step_batch}, {k_policy:?} accepted");
     }
     assert_eq!((EngineConfig::default().max_concurrency, EngineConfig::default().step_batch), (8, 8));
 }

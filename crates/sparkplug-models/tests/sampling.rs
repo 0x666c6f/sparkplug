@@ -1,6 +1,8 @@
 //! H-1…H-8: the host sampler at seam S1 (ARCHITECTURE.md §3.5) — logprobs, logit bias,
 //! repetition, presence and frequency penalties, temperature above 1, and the steps it takes
 //! over from K14 — on the tiny fixture and the reference backend, alone and under speculation.
+//! C-1…C-4: the tokens of a request under a [`Constraint`](sparkplug_core::engine::Constraint).
+//! (`lookup`, `hybrid_drafter` and `faults` have C-5…C-7: its drafts, its neighbours, its dead ends.)
 //!
 //! A request the graph sampler declines runs split steps: the trunk and the full head, the host
 //! sampler over the rows' logits, then verification and the drafter. What it emits must not
@@ -9,12 +11,14 @@
 mod common;
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use common::Draft::{Natural, Right, Wrong};
 use common::*;
-use sparkplug_core::engine::{emitted_tokens, Event, GenerateRequest, TokenLogprobs};
-use sparkplug_core::ids::TokenId;
-use sparkplug_core::SamplingParams;
+use sparkplug_core::arch::WindowLimits;
+use sparkplug_core::engine::{emitted_tokens, finish_reason, Event, FinishReason, GenerateRequest, HeadConfig, KPolicy, TokenLogprobs};
+use sparkplug_core::ids::{Position, TokenId};
+use sparkplug_core::{Rejected, SamplingParams};
 
 const MIXED: &[[Draft; 2]] = &[[Right, Right], [Right, Wrong], [Wrong, Right], [Right, Right], [Wrong, Wrong], [Right, Natural], [Natural, Natural]];
 const ALL_RIGHT: &[[Draft; 2]] = &[[Right, Right]];
@@ -296,6 +300,316 @@ fn h8_a_draw_that_overflows_k14_is_redone_on_the_host() {
             assert!(redone > 5, "{pattern:?}, every {every}: {redone} steps redone");
             assert!(got == reference, "{pattern:?}, every {every}");
             assert!(pattern != ALL_RIGHT || steps == windows, "every {every}: {steps:?}");
+        }
+    }
+}
+
+/// Sampling parameters, each with the log-probabilities a request asks for: those K14 serves, and those
+/// it leaves to the host.
+fn samplings() -> Vec<(SamplingParams, Option<u8>)> {
+    let p = |temperature, top_p, top_k, min_p, seed| SamplingParams { temperature, top_p, top_k, min_p, seed, ..SamplingParams::greedy() };
+    vec![
+        (SamplingParams::greedy(), None),
+        (p(0.8, 1.0, 0, 0.01, 3), None),
+        (p(1.0, 0.9, 40, 0.02, 4), None),
+        (p(1.4, 0.95, 0, 0.0, 5), None),
+        (SamplingParams::greedy(), Some(2)),
+        (p(0.8, 1.0, 0, 0.01, 3), Some(4)),
+    ]
+}
+
+/// C-1: under a constraint the token at a position is the one sampled for it, if that is allowed; if not, it
+/// is drawn from those that are, by the request's own parameters and with another variate. K14 or the host,
+/// its log-probability is the one the model gave it.
+#[test]
+fn c1_a_token_that_is_not_allowed_is_drawn_again_from_those_that_are() {
+    use sparkplug_core::sampler::{model_logprobs, sample_candidates};
+    let prompt = long_prompt(&rig(), 30);
+    let mut kept = 0;
+    for (sampling, logprobs) in samplings() {
+        for may in [THIRD, HALF] {
+            let (rule, head) = (form(3, 8, may), HeadLogits::default());
+            let r = rig_with(RigOptions { after: Some(head.hook()), ..Default::default() });
+            let (request, asked) = under(&rule, GenerateRequest { logprobs, k: Some(0), ..sampled(&prompt, 60, sampling.clone()) });
+            let ev = r.run(request);
+            let (text, mut redrawn) = (emitted_tokens(&ev), 0);
+            for (i, &token) in text.iter().enumerate() {
+                let (next, at) = (rule(&text[..i]), (prompt.len() + i) as Position);
+                let row = head.at(at);
+                let draw = |of: &dyn Fn(TokenId) -> bool, at| {
+                    let from: Vec<_> = row.iter().enumerate().map(|(t, &l)| (t as TokenId, l)).filter(|c| of(c.0)).collect();
+                    let p = &sampling;
+                    sample_candidates(&from, p.temperature, p.top_k, p.top_p, p.min_p, p.seed, at).token
+                };
+                let first = draw(&|_| true, at);
+                let refused = !next.has(first);
+                redrawn += refused as u64;
+                assert_eq!(token, if refused { draw(&|t| next.has(t), at | 1 << 63) } else { first }, "token {i}, {sampling:?}");
+            }
+            assert_eq!((text.len(), text.last(), finish_reason(&ev)), (form_len(3, 8), Some(&END), Some(FinishReason::Stop)), "{sampling:?}");
+            // It was asked for masks where a token was refused, and told of every token once.
+            assert_eq!(*asked.masks.lock().unwrap(), vec![0; redrawn as usize], "{sampling:?}");
+            assert_eq!(*asked.commits.lock().unwrap(), text);
+            assert_eq!(r.engine.stats().redrawn, redrawn);
+            let host = if sampling.in_graph(logprobs) { redrawn } else { text.len() as u64 };
+            assert_eq!((r.engine.stats().host_sampler_steps, r.engine.telemetry().sampler_steps(true)), (host, host), "{sampling:?}");
+            if let Some(top) = logprobs {
+                let of_model =
+                    |(i, l): (usize, TokenLogprobs)| model_logprobs(&head.at((prompt.len() + i) as Position), l.token, top as usize) == (l.logprob, l.top);
+                assert!(logprobs_of(&ev).into_iter().enumerate().all(of_model), "{sampling:?}");
+            }
+            kept += text.len() as u64 - redrawn;
+        }
+    }
+    assert!(kept > 50, "{kept} tokens of the model's own choice");
+}
+
+/// C-2: where a constraint allows what the model says, the request runs as it does without: its tokens are
+/// K14's, from the candidates of the screen, and nobody is asked for a mask. One token refused is one drawn
+/// again: at T = 0 the best of the others.
+#[test]
+fn c2_a_constraint_costs_where_it_refuses_a_token() {
+    let prompt = long_prompt(&rig(), 20);
+    let with_logprobs = rig().run(GenerateRequest { logprobs: Some(2), ..GenerateRequest::greedy(prompt.clone(), 40) });
+    let (want, seconds): (Vec<_>, Vec<_>) = logprobs_of(&with_logprobs).iter().map(|l| (l.token, l.top[1].0)).unzip();
+    assert_eq!(want.len(), 40);
+    for refuse in [None, Some(0), Some(7), Some(39)] {
+        let r = rig_with(RigOptions { head: HeadConfig { screen: true, ..Default::default() }, ..Default::default() });
+        let w = want.clone();
+        let rule: Rule = Arc::new(move |text| Next::of(|t| Some(text.len()) != refuse || t != w[text.len()]));
+        let (request, asked) = under(&rule, GenerateRequest::greedy(prompt.clone(), 40));
+        let text = emitted_tokens(&r.run(request));
+        let (s, tel, n) = (r.engine.stats(), r.engine.telemetry(), refuse.iter().len() as u64);
+        assert_eq!((s.redrawn, s.host_sampler_steps, tel.sampler_steps(true), tel.head_steps(false)), (n, n, n, n), "{refuse:?}");
+        assert_eq!((asked.masks.lock().unwrap().len() as u64, tel.head_steps(true)), (n, 40 - n));
+        match refuse {
+            None => assert_eq!(text, want),
+            Some(i) => assert_eq!((&text[..i], text[i]), (&want[..i], seconds[i])),
+        }
+    }
+}
+
+/// C-3: a text under a constraint, and its log-probabilities, are those of K = 0: whatever K is and whoever
+/// picks it, with MTP drafts that are right, wrong and half right, with the screen and without, from K14 and
+/// from the host, whose bias and penalties count the tokens before each row of a window.
+#[test]
+fn c3_a_constrained_text_is_the_same_at_every_k() {
+    let base = rig();
+    let prompt = long_prompt(&base, 50);
+    let penalised = SamplingParams { repetition_penalty: 1.3, frequency_penalty: 0.4, logit_bias: vec![(300, 4.0), (21, -3.0)], ..SamplingParams::greedy() };
+    let mut accepted = [0; 2];
+    for (case, (sampling, logprobs)) in samplings().into_iter().chain([(penalised, None)]).enumerate() {
+        let rule = form(4, 9, [THIRD, HALF][case % 2]);
+        let request = || under(&rule, GenerateRequest { logprobs, ..sampled(&prompt, 90, sampling.clone()) }).0;
+        let plain = base.run(request());
+        let want = emitted_tokens(&plain);
+        assert_eq!(want.len(), form_len(4, 9));
+        for (i, pattern) in [ALL_RIGHT, MIXED, ALL_WRONG].into_iter().enumerate() {
+            for (j, (k, window)) in [(1, WindowLimits::V1), (2, WindowLimits::V1), (7, WindowLimits::for_k(7).unwrap())].into_iter().enumerate() {
+                let (screen, k_policy) = ((case + i + j) % 2 == 0, [KPolicy::Fixed, KPolicy::default()][(i + j) % 2]);
+                let at = format!("K = {k}, {pattern:?}, {k_policy:?}, screen {screen}, {sampling:?}");
+                let head = HeadConfig { screen, ..Default::default() };
+                let (r, script) = scripted_rig(k, RigOptions { window, head, k_policy, ..Default::default() });
+                script.set(prompt.len(), &want, pattern);
+                let ev = r.run(request());
+                assert_eq!((emitted_tokens(&ev), finish_reason(&ev)), (want.clone(), Some(FinishReason::Stop)), "{at}");
+                assert!(logprobs.is_none() || logprobs_of(&ev) == logprobs_of(&plain), "{at}");
+                let (s, tel) = (r.engine.stats(), r.engine.telemetry());
+                assert!((s.forced_accepted >= 4 || pattern == ALL_RIGHT) && step_sizes(&ev).len() < want.len(), "{at}: {s:?}");
+                assert!(pattern != ALL_RIGHT || k_policy != KPolicy::Fixed || step_sizes(&ev).contains(&(k as usize + 1)), "{at}: {:?}", step_sizes(&ev));
+                accepted[0] += tel.mtp_accepted(0);
+                accepted[1] += s.forced_accepted;
+            }
+        }
+    }
+    assert!(accepted[0] > 300 && accepted[1] > 300, "{accepted:?} drafts of the MTP drafter's and of the constraints'");
+}
+
+/// C-4: a clone of a request goes by the same rules from the start, and each keeps its own place in the text.
+/// The text ends where the rules let it: one that is not to end cannot be under a constraint.
+#[test]
+fn c4_a_request_takes_its_constraint_along() {
+    let r = rig();
+    let prompt = long_prompt(&r, 25);
+    let (request, asked) = under(&form(2, 6, THIRD), GenerateRequest::greedy(prompt.clone(), 40));
+    let first = emitted_tokens(&r.run(request.clone()));
+    assert_eq!((first.len(), first.last()), (form_len(2, 6), Some(&END)));
+    assert_eq!([emitted_tokens(&r.run(request.clone())), emitted_tokens(&r.run(request.clone()))], [first.clone(), first.clone()]);
+    assert_eq!(*asked.commits.lock().unwrap(), first.repeat(3));
+    // It ends with the architecture's EOS, also where the request has more stop tokens than a control block.
+    let others = (0..512).filter(|t| !first.contains(t)).take(20).collect();
+    let ev = r.run(GenerateRequest { stop_token_ids: others, ..request.clone() });
+    assert_eq!((emitted_tokens(&ev), finish_reason(&ev)), (first, Some(FinishReason::Stop)));
+    let refused = r.engine.submit(GenerateRequest { ignore_eos: true, ..request }).err();
+    assert!(matches!(&refused, Some(Rejected::Invalid(why)) if why.contains("ignore_eos")), "{refused:?}");
+}
+
+/// The vocabulary of Mistral's Tekken tokenizer.
+const VOCAB: usize = 262_144;
+
+/// SplitMix64.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let z = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    /// About normal, with mean 0 and variance 1: four uniform numbers of 16 bits.
+    fn bell(&mut self) -> f32 {
+        let x = self.next();
+        let sum: u64 = (0..4).map(|i| x >> (16 * i) & 0xFFFF).sum();
+        (sum as f32 / 65_536.0 - 2.0) * 3f32.sqrt()
+    }
+}
+
+/// A row of a whole vocabulary: a bell of width `spread`, and `likely` tokens up to 14 above it.
+fn vocabulary_row(rng: &mut Rng, row: &mut [f32], spread: f32, likely: usize) {
+    row.iter_mut().for_each(|l| *l = rng.bell() * spread);
+    for i in 0..likely {
+        row[rng.next() as usize % VOCAB] = 4.0 * spread + 14.0 * (1.0 - i as f32 / likely as f32);
+    }
+}
+
+/// The sampler as it is defined, which sorts what `min_p` keeps: what the host did for every row
+/// before `RowSampler`.
+fn sample_by_sorting(row: &[f32], p: &SamplingParams, at: u64) -> (TokenId, f32) {
+    use sparkplug_core::sampler::{draw, kept_candidates};
+    let all = || row.iter().enumerate().map(|(i, &l)| (i as TokenId, l));
+    if p.temperature == 0.0 {
+        return (all().fold((0, f32::NEG_INFINITY), |b, x| if x.1 > b.1 { x } else { b }).0, 0.0);
+    }
+    let s = draw(&kept_candidates(all(), p.temperature, p.min_p), p.top_k, p.top_p, p.seed, at);
+    (s.token, s.logprob)
+}
+
+/// The log-probabilities as the engine computed them before `model_logprobs`.
+fn logprobs_by_sorting(row: &[f32], token: TokenId, n: usize) -> (f32, Vec<(TokenId, f32)>) {
+    let m = row.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let lz = (row.iter().map(|&l| ((l - m) as f64).exp()).sum::<f64>()).ln() as f32 + m;
+    let mut idx: Vec<usize> = (0..row.len()).collect();
+    idx.sort_by(|&a, &b| row[b].partial_cmp(&row[a]).unwrap().then(a.cmp(&b)));
+    (row[token as usize] - lz, idx.iter().take(n).map(|&i| (i as TokenId, row[i] - lz)).collect())
+}
+
+/// The requests of the review's P2-1, and what else takes a way of its own through the sampler.
+fn host_requests() -> [(&'static str, SamplingParams, Option<usize>); 6] {
+    let p = |temperature, top_k, top_p, min_p| SamplingParams { temperature, top_k, top_p, min_p, ..SamplingParams::greedy() };
+    [
+        ("greedy, logprobs 5", p(0.0, 0, 1.0, 0.0), Some(5)),
+        ("T 1.2, min_p 0.005", p(1.2, 0, 1.0, 0.005), None),
+        ("T 0.7, top_p 0.9", p(0.7, 0, 0.9, 0.0), None),
+        ("T 1.0", p(1.0, 0, 1.0, 0.0), None),
+        ("T 1.0, top_k 50", p(1.0, 50, 1.0, 0.0), None),
+        ("T 1.0, top_k 20000, top_p 0.95", p(1.0, 20_000, 0.95, 0.0), None),
+    ]
+}
+
+/// H-9: rows of the whole vocabulary are sampled as the definition samples them, token and
+/// log-probability, bit for bit, and so are their log-probabilities in the model's distribution.
+/// `SPARKPLUG_SAMPLER_ROWS` rows (2,000) from seed `SPARKPLUG_SAMPLER_SEED` on, on
+/// `SPARKPLUG_SAMPLER_THREADS` threads (4). The unit tests of `sampler.rs` do 100,000 short rows
+/// in every run.
+#[test]
+#[ignore = "sorts thousands of whole vocabularies: run it in release"]
+fn h9_whole_vocabularies_are_sampled_as_with_a_sort() {
+    use sparkplug_core::sampler::{model_logprobs, RowSampler};
+    let var = |name: &str, or: u64| std::env::var(name).ok().map_or(or, |v| v.parse().unwrap());
+    let (rows, seed, threads) = (var("SPARKPLUG_SAMPLER_ROWS", 2_000), var("SPARKPLUG_SAMPLER_SEED", 0), var("SPARKPLUG_SAMPLER_THREADS", 4));
+    std::thread::scope(|s| {
+        for t in 0..threads {
+            s.spawn(move || {
+                let (mut sampler, mut row) = (RowSampler::default(), vec![0f32; VOCAB]);
+                for n in (seed + t..seed + rows).step_by(threads as usize) {
+                    let mut rng = Rng(n);
+                    let (spread, likely) = ([0.3, 1.5, 2.7, 4.0][rng.next() as usize % 4], [0, 5, 60, 3_000][rng.next() as usize % 4]);
+                    vocabulary_row(&mut rng, &mut row, spread, likely);
+                    let (_, p, top) = host_requests()[n as usize % 6].clone();
+                    let (p, at) = (SamplingParams { seed: rng.next(), ..p }, rng.next());
+                    let want = sample_by_sorting(&row, &p, at);
+                    let got = sampler.sample(&row, &p, at);
+                    assert_eq!((got.token, got.logprob.to_bits()), (want.0, want.1.to_bits()), "row {n}, {p:?}");
+                    assert_eq!(sampler.token(&row, &p, at), want.0, "row {n}, {p:?}");
+                    if let Some(top) = top {
+                        let (got, want) = (model_logprobs(&row, got.token, top), logprobs_by_sorting(&row, want.0, top));
+                        assert_eq!((got.0.to_bits(), &got.1), (want.0.to_bits(), &want.1), "row {n}");
+                    }
+                }
+            });
+        }
+    });
+    println!("{rows} rows of {VOCAB} logits from seed {seed} on: the same tokens and log-probabilities");
+}
+
+/// H-10, a timing aid: what the host does for a step at K = 2 of one request that it samples —
+/// three rows of logits taken over and sampled, and the log-probabilities of the two tokens such a
+/// step emits — with the sorts it did before and without them. Run it in release, on a core of its
+/// own: `taskset -c 7 cargo test --release -p sparkplug-models --test sampling h10 -- --ignored --nocapture`.
+#[test]
+#[ignore = "timing aid"]
+fn h10_host_sampler_timings() {
+    use sparkplug_core::sampler::{model_logprobs, RowSampler};
+    use std::hint::black_box;
+    use std::time::Instant;
+    /// The median over `n` calls, in ms.
+    fn median(n: usize, mut f: impl FnMut(usize)) -> f64 {
+        let mut t: Vec<f64> = (0..n)
+            .map(|i| {
+                let t = Instant::now();
+                f(i);
+                t.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        t.sort_by(f64::total_cmp);
+        t[n / 2]
+    }
+    const STEPS: usize = 8;
+    for (kind, spread, likely) in [("a few likely tokens", 2.7f32, 60usize), ("a flat row", 1.0, 0)] {
+        let mut rng = Rng(7);
+        let mut steps = vec![vec![0f32; 3 * VOCAB]; STEPS];
+        steps.iter_mut().flat_map(|s| s.chunks_exact_mut(VOCAB)).for_each(|row| vocabulary_row(&mut rng, row, spread, likely));
+        let bytes: Vec<Vec<u8>> = steps.iter().map(|s| s.iter().flat_map(|l| l.to_le_bytes()).collect()).collect();
+        let (mut buf, mut logits) = (vec![0u8; 12 * VOCAB], vec![0f32; 3 * VOCAB]);
+        // Taking the logits over: a copy out of device memory, the numbers, and whether they are.
+        let before = median(3 * STEPS, |i| {
+            let mut b = vec![0u8; 12 * VOCAB];
+            b.copy_from_slice(&bytes[i % STEPS]);
+            let l = sparkplug_core::numerics::f32_slice(&b);
+            assert!(!l.iter().any(|l| !l.is_finite()));
+            black_box(l);
+        });
+        let after = median(8 * STEPS, |i| {
+            buf.copy_from_slice(&bytes[i % STEPS]);
+            let mut finite = true;
+            for (l, b) in logits.iter_mut().zip(buf.chunks_exact(4)) {
+                *l = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                finite &= l.is_finite();
+            }
+            assert!(finite);
+            black_box(&logits);
+        });
+        println!("{kind}: ms of host time per step at K = 2, 3 rows of {VOCAB}\n  {:32} {:>9} {:>9}", "", "sorting", "selecting");
+        println!("  {:32} {before:9.3} {after:9.3}", "taking the logits over");
+        for (name, p, top) in host_requests() {
+            let mut sampler = RowSampler::default();
+            let p = |i: usize| SamplingParams { seed: i as u64, ..p.clone() };
+            let (mut was, mut is) = (vec![], vec![]);
+            let sorting = median(2 * STEPS, |i| {
+                let row = |r: usize| &steps[i % STEPS][r * VOCAB..(r + 1) * VOCAB];
+                let tokens: Vec<TokenId> = (0..3).map(|r| sample_by_sorting(row(r), &p(i), r as u64).0).collect();
+                let lp: Vec<_> = top.iter().flat_map(|&n| (0..2).map(move |r| (r, n))).map(|(r, n)| logprobs_by_sorting(row(r), tokens[r], n)).collect();
+                was.push((tokens, lp));
+            });
+            let selecting = median(8 * STEPS, |i| {
+                let row = |r: usize| &steps[i % STEPS][r * VOCAB..(r + 1) * VOCAB];
+                let tokens: Vec<TokenId> = (0..3).map(|r| sampler.token(row(r), &p(i), r as u64)).collect();
+                let lp: Vec<_> = top.iter().flat_map(|&n| (0..2).map(move |r| (r, n))).map(|(r, n)| model_logprobs(row(r), tokens[r], n)).collect();
+                is.push((tokens, lp));
+            });
+            assert!(is[..was.len()] == was[..], "{name}");
+            println!("  {name:32} {sorting:9.3} {selecting:9.3}   {:5.0} x", sorting / selecting);
         }
     }
 }
