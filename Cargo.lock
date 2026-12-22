@@ -850,6 +850,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparkplug-grammar"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "sparkplug-models"
 version = "0.1.0"
 dependencies = [
