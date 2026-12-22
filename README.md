@@ -173,6 +173,7 @@ Without a GPU: the whole workspace and its tests, on the reference backend and a
 
 ```
 cargo test --workspace
+tools/ci/ci.sh          # format, clippy, the `cuda` type check and the tests, with skips as failures (tools/ci/README.md)
 ```
 
 On a DGX Spark (CUDA 13, `nvcc` on the path or `CUDA_HOME` set), with the kernels:
