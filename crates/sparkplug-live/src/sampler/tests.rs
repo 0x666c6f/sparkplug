@@ -1,8 +1,9 @@
 //! The sampler on an engine that is made up, second by second, and on the reference backend.
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use sparkplug_core::engine::Engine;
+use sparkplug_core::engine::{Engine, Generation};
 
 use super::*;
 use crate::host::Host;
@@ -313,22 +314,38 @@ fn without_telemetry_the_rates_are_unknown_and_not_zero() {
 /// The requirement: a tick at sixteen streams with a viewer takes less than 2 ms on this machine. And its memory does not grow.
 #[test]
 fn a_tick_with_a_viewer_is_short_and_the_memory_stays() {
+    // What a real engine serves after one request and after two, in turns, every two seconds as the thread reads it.
+    let engine = engine();
+    let mut pages: VecDeque<String> = (0..2)
+        .map(|i| {
+            engine.submit(request(i, 50, 40)).unwrap().collect_blocking();
+            let mut text = String::new();
+            engine.telemetry().render_prometheus(&mut text);
+            text
+        })
+        .collect();
+
     let mut b = Bench::new();
     let (mut work, mut longest) = (busy(16), 0);
-    let mut watched = |b: &mut Bench, seconds: u64, times: &mut [Vec<f64>; 2]| {
+    let mut watched = |b: &mut Bench, seconds: u64, times: &mut [Vec<f64>; 3]| {
         let end = b.now + seconds * SECOND;
         while b.now < end {
             let next = b.now + 250_000;
             while b.fake.now < next {
                 work(&mut b.fake);
             }
+            let reads = next % (2 * SECOND) == 0;
+            b.input.page = if reads { pages.pop_front() } else { None };
             let t = Instant::now();
             b.tick(next, &mut |_| {});
+            let changed = if reads { serde_json::to_string(&b.s.changed()).unwrap().len() } else { usize::MAX };
             longest = longest.max(serde_json::to_string(&b.s.frame()).unwrap().len());
-            times[b.input.second as usize].push(t.elapsed().as_secs_f64() * 1e3);
+            times[if reads { 2 } else { b.input.second as usize }].push(t.elapsed().as_secs_f64() * 1e3);
+            assert!(changed > 1_000, "{changed} B of changes");
+            pages.extend(b.input.page.take());
         }
     };
-    let mut times = [vec![], vec![]];
+    let mut times = [vec![], vec![], vec![]];
     watched(&mut b, 900, &mut times);
     assert_eq!(b.s.table.recent().count(), 256);
     let before = heap();
@@ -337,14 +354,14 @@ fn a_tick_with_a_viewer_is_short_and_the_memory_stays() {
     let reserved = heap() - before;
     watched(&mut b, 900, &mut times);
     let grown = heap() - before - reserved;
-    let mut median = |i: usize| {
-        times[i].sort_by(f64::total_cmp);
-        times[i][times[i].len() / 2]
-    };
-    let (tick, second) = (median(0), median(1));
-    println!("a tick at c16 with a viewer: {tick:.3} ms, once a second {second:.3} ms; the heap has grown by {grown} B in 15 minutes");
-    println!("the longest frame has {longest} B");
-    assert!(second < 2.0 && tick < 2.0, "{tick:.3} ms, once a second {second:.3} ms");
+    let medians = times.each_mut().map(|t| {
+        t.sort_by(f64::total_cmp);
+        t[t.len() / 2]
+    });
+    let [tick, second, with_page] = medians;
+    println!("a tick at c16 with a viewer: {tick:.3} ms, once a second {second:.3} ms, with /metrics every other second {with_page:.3} ms");
+    println!("the longest frame has {longest} B; the heap has grown by {grown} B in 15 minutes");
+    assert!(medians.iter().all(|ms| *ms < 2.0), "{medians:?}");
     assert!(grown.abs() < 64 << 10, "{grown} B in 15 simulated minutes");
 }
 
@@ -432,24 +449,61 @@ fn live_tokens_are_those_of_the_records_and_no_row_stays_open() {
     }
 }
 
+/// Four slots, two places in the queue, seven requests. An engine that writes the first and the last span of every request shows those
+/// that wait, that are cancelled before they ran and that are refused. One that does not write them only counts what waits.
+#[test]
+fn requests_that_wait_are_counted_and_where_the_engine_tells_of_them_shown() {
+    let engine = Arc::new(engine_with(|c| (c.queue_capacity, c.default_k) = (2, 1)));
+    let mut w = Watching::new(&engine);
+    let mut i = 0;
+    let mut submit = |prompt, tokens| {
+        i += 1;
+        engine.submit(request(i, prompt, tokens))
+    };
+    // Once more if the machine was so slow that the four were done before the sampler looked.
+    let (f, running, waits, leaves) = (0..20)
+        .find_map(|_| {
+            // One after the other: how many may come at once is the queue's affair.
+            let begun = |mut g: Generation| {
+                while g.next_blocking().is_none() {}
+                g
+            };
+            let running: Vec<_> = (0..4).map(|_| begun(submit(20, 1_000).unwrap())).collect();
+            let (waits, leaves, refused) = (submit(30, 7), submit(40, 9), submit(50, 11));
+            w.tick();
+            let stats = engine.stats();
+            if (stats.active, stats.queued, refused.is_err()) == (4, 2, true) {
+                return Some((w.s.frame(), running, waits.unwrap(), leaves.unwrap()));
+            }
+            drop((running, waits, leaves, refused));
+            w.settle();
+            None
+        })
+        .expect("a moment in which two requests wait");
+
+    let tells = w.s.tells_waiting;
+    println!("the engine tells of requests before they run: {tells}");
+    assert_eq!((f.load.active, f.load.queued, f.requests.len()), (4, 2, if tells { 6 } else { 4 }));
+    let (waited, left) = (waits.id.0, leaves.id.0);
+    if let Some(r) = f.requests.iter().find(|r| r.id == waited) {
+        assert_eq!((r.state, r.slot, r.cache.as_deref(), r.kv_bytes, r.ring_bytes), (Phase::Queued, None, None, 0, 0));
+        assert_eq!((r.prompt_tokens, r.max_new_tokens, r.k, r.flags.join(" ").as_str()), (30, 7, 1, "ignore_eos"));
+    }
+    drop((leaves, running));
+    waits.collect_blocking();
+    w.settle();
+    let ended = |id: u64| w.s.table.recent().find(|r| r.id == id).and_then(|r| r.finish.as_deref());
+    assert_eq!((ended(waited), ended(left)), (Some("length"), tells.then_some("cancelled")));
+    let refused: Vec<_> = w.s.table.recent().filter(|r| r.finish.as_deref() == Some("rejected")).map(|r| (r.prompt_tokens, r.output_tokens, r.slot)).collect();
+    assert_eq!(refused.last().copied(), tells.then_some((50, 0, None)), "{refused:?}");
+}
+
 /// The requirement: a reader that falls a whole ring behind says so, and shows no request that is over.
 #[test]
 fn a_reader_a_whole_ring_behind_reports_the_loss_and_has_no_ghosts() {
     let engine = Arc::new(engine_with(|c| c.telemetry.ring_capacity = 64));
-    let mut w = Watching::new(&engine);
-    let mut first = engine.submit(request(1, 100, 400)).unwrap();
-    let id = first.id.0;
-    while first.next_blocking().is_none() {}
-    w.tick();
-    assert_eq!((w.s.table.rows(), w.s.frame().spans_lost), (1, 0));
-    // It ends unseen, and so do others; one that began unseen goes on.
-    first.collect_blocking();
-    (2..6).for_each(|i| _ = engine.submit(request(i, 50, 60)).unwrap().collect_blocking());
-    let mut last = engine.submit(request(9, 80, 800)).unwrap();
-    for _ in 0..4 {
-        last.next_blocking();
-    }
-    w.tick();
+    // Once more if the machine was so slow that the first look came too late, or the last request was over before the second.
+    let (mut w, id, last) = (0..20).find_map(|_| falls_behind(&engine)).expect("a reader that is in time once");
     let f = w.s.frame();
     assert!(f.spans_lost > 64, "{}", f.spans_lost);
     let open: Vec<u64> = f.requests.iter().map(|r| r.id).collect();
@@ -458,4 +512,24 @@ fn a_reader_a_whole_ring_behind_reports_the_loss_and_has_no_ghosts() {
     drop(last);
     w.settle();
     assert!(w.s.is_open(Kind::SpansLost));
+}
+
+/// A sampler that saw a request begin, missed its end and all of four others, and looks again while a last one runs: with the id of the
+/// first and the last one itself.
+fn falls_behind(engine: &Arc<Engine>) -> Option<(Watching, u64, Generation)> {
+    let mut w = Watching::new(engine);
+    w.probe.cursor = engine.telemetry().ring.written();
+    let mut first = engine.submit(request(1, 100, 400)).unwrap();
+    let id = first.id.0;
+    while first.next_blocking().is_none() {}
+    w.tick();
+    let in_time = (w.s.table.rows(), w.s.frame().spans_lost) == (1, 0);
+    first.collect_blocking();
+    (2..6).for_each(|i| _ = engine.submit(request(i, 50, 60)).unwrap().collect_blocking());
+    let mut last = engine.submit(request(9, 80, 800)).unwrap();
+    for _ in 0..4 {
+        last.next_blocking();
+    }
+    w.tick();
+    (in_time && engine.stats().active == 1).then_some((w, id, last))
 }

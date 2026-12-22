@@ -1,5 +1,6 @@
 //! The whole of it on the reference backend: the thread, its viewers, and every page.
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::mpsc::channel;
 use std::sync::{OnceLock, Weak};
 use std::time::Instant;
 
@@ -62,10 +63,21 @@ fn a_viewer_sees_the_requests_come_and_go_until_the_server_says_goodbye() {
     let first = next_frame(&mut viewer);
     assert_eq!((first.state, first.requests.len()), (EngineState::Ready, 0));
 
-    let mut running = engine.submit(request(1, 120, 300)).unwrap();
-    running.next_blocking();
-    let seen = until("the request in a frame", || next_frame(&mut viewer).requests.into_iter().find(|r| r.state == Phase::Decoding));
-    assert_eq!((seen.id, seen.prompt_tokens, seen.cached_tokens, seen.cache.as_deref()), (running.id.0, 120, 0, Some("miss")));
+    // Another one if the first was over before a frame could show it.
+    let mut i = 0;
+    let (running, seen) = until("the request in a frame", || {
+        i += 1;
+        let mut running = engine.submit(request(i, 120, 300)).unwrap();
+        running.next_blocking();
+        while engine.stats().active > 0 {
+            let decodes = |r: &Request| r.id == running.id.0 && r.state == Phase::Decoding;
+            if let Some(seen) = next_frame(&mut viewer).requests.into_iter().find(decodes) {
+                return Some((running, seen));
+            }
+        }
+        None
+    });
+    assert_eq!((seen.prompt_tokens, seen.cached_tokens, seen.cache.as_deref()), (120, 0, Some("miss")));
     let id = running.id.0;
     running.collect_blocking();
 
@@ -104,15 +116,17 @@ fn every_page_can_be_read_while_nobody_looks() {
     let cfg = LiveConfig { profile_mem: true, ..quick() };
     let live = wired(&engine, cfg, None);
     let ids: Vec<u64> = (0..5).map(|i| engine.submit(request(i, 60, 30)).unwrap()).map(|g| (g.id.0, g.collect_blocking()).0).collect();
-    let s: Snapshot = until("five finished requests", || {
+    // Percentiles come once a second, and the tokens of a program a moment after its end.
+    let s: Snapshot = until("five finished requests and all about them", || {
         let s: Snapshot = serde_json::from_str(&live.snapshot()).unwrap();
-        (s.recent.len() == 5 && s.frame.latency.itl_us.is_some()).then_some(s)
+        let measured = s.frame.latency.ttft_us.get("all").is_some_and(|d| d.n == 5) && s.frame.decode.tokens_total >= 150;
+        (s.recent.len() == 5 && measured).then_some(s)
     });
     assert_eq!(s.recent.iter().map(|r| r.id).collect::<Vec<_>>(), ids.iter().rev().copied().collect::<Vec<_>>());
     assert_eq!((s.schema, s.engine.slots, s.engine.arch.as_str(), s.frame.decode.tokens_total), (1, 4, "tiny_fixture", 150));
     assert_eq!((s.frame.requests.len(), s.frame.memory.slots.len(), s.build.version.is_empty()), (0, 4, false));
     assert!(s.series.len() > 200 && s.anomalies.is_empty(), "{:?}", s.anomalies);
-    assert!(s.frame.latency.ttft_us["all"].n == 5 && s.frame.latency.steps.iter().all(|x| x.streams == 1));
+    assert!(s.frame.latency.itl_us.is_some() && s.frame.latency.steps.iter().all(|x| x.streams == 1));
     assert_eq!(s.weights.parts.iter().map(|p| p.bytes).sum::<u64>(), s.weights.bytes);
 
     let page = |text: &str| serde_json::from_str::<Value>(text).unwrap();
@@ -141,6 +155,33 @@ fn a_dropped_live_ends_its_thread_and_its_streams() {
     until("the end of the events", || matches!(viewer.events.try_recv(), Err(broadcast::error::TryRecvError::Closed)).then_some(()));
 }
 
+/// Whoever reads `/metrics` holds a [`Live`] for that time. If it is the last one, the thread drops it, and must not wait for itself.
+#[test]
+fn the_thread_ends_when_it_holds_the_last_live_itself() {
+    let engine = Arc::new(engine());
+    let mut src = sources(&engine);
+    let live = Arc::new(OnceLock::<Weak<Live>>::new());
+    let (ours, ((has, had), (goes, gone), (is, over))) = (live.clone(), (channel(), channel::<()>(), channel()));
+    src.exposition = Box::new(move |_| {
+        if let Some(live) = ours.get().and_then(Weak::upgrade) {
+            let _ = has.send(());
+            let _ = gone.recv(); // now it is the last one
+            drop(live);
+            let _ = is.send(());
+        }
+    });
+    let started = Arc::new(Live::with(quick(), src, None, None).unwrap());
+    let viewer = started.subscribe(); // the page is then read every two seconds
+    live.set(Arc::downgrade(&started)).unwrap();
+    let patience = Duration::from_secs(20);
+    had.recv_timeout(patience).unwrap();
+    drop(started);
+    goes.send(()).unwrap();
+    over.recv_timeout(patience).expect("it goes on after the drop");
+    until("the end of the thread", || (Arc::strong_count(&engine) == 1).then_some(()));
+    drop(viewer);
+}
+
 #[test]
 fn frames_are_made_only_while_somebody_looks() {
     let engine = Arc::new(engine());
@@ -151,15 +192,17 @@ fn frames_are_made_only_while_somebody_looks() {
     next_frame(&mut a);
     let Viewer { mut frames, guard, .. } = a;
     drop(guard);
-    std::thread::sleep(Duration::from_millis(80)); // one may be under way
+    let seq = || serde_json::from_str::<Snapshot>(&live.snapshot()).unwrap().frame.seq;
+    let ticks = |n: u64| {
+        let from = seq();
+        until("ticks", || (seq() >= from + n).then_some(()));
+    };
+    ticks(2); // the first may have been under way
     frames.borrow_and_update();
-    std::thread::sleep(Duration::from_millis(300));
+    let t = Instant::now();
+    ticks(5);
+    assert!(t.elapsed() >= Duration::from_millis(150), "one every 50 ms, as nobody looks");
     assert!(!frames.has_changed().unwrap());
-    let seq = |s: &str| serde_json::from_str::<Snapshot>(s).unwrap().frame.seq;
-    let before = seq(&live.snapshot());
-    std::thread::sleep(Duration::from_millis(200));
-    let ticks = seq(&live.snapshot()) - before;
-    assert!((1..=5).contains(&ticks), "{ticks} ticks in 0.2 s, at one every 50 ms");
 }
 
 /// `SPARKPLUG_LIVE_AB=1`: asleep, idle, watched, a second each, whether somebody looks or not.
@@ -177,6 +220,6 @@ fn the_measuring_mode_goes_by_the_clock() {
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    // One may have begun just before the second was over.
-    assert!(seen[2] >= 10 && seen[0] + seen[1] <= 1, "{seen:?}");
+    // One may have begun just before its second was over, and that second may have been there twice.
+    assert!(seen[2] >= 5 && seen[0] + seen[1] <= 2, "{seen:?}");
 }

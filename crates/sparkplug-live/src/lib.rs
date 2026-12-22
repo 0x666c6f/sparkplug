@@ -55,8 +55,8 @@ pub use watch::TokenWatch;
 /// What the numbers come from.
 pub struct Sources {
     pub engine: Arc<Engine>,
-    /// Appends the text that `/metrics` serves. It may call [`Live::metrics`], through a `Weak`: a closure that owned the [`Live`] it
-    /// belongs to would keep it for ever.
+    /// Appends the text that `/metrics` serves. It may call [`Live::metrics`], through a `Weak` as in the example of [`Live`]: a closure
+    /// that owned the [`Live`] it belongs to would keep it for ever.
     pub exposition: Box<dyn Fn(&mut String) + Send>,
     pub facts: EngineFacts,
     pub weights: Weights,
@@ -100,7 +100,29 @@ pub struct Viewer {
     pub guard: Box<dyn Send>,
 }
 
-/// The live numbers of one engine. Dropping it ends its thread.
+/// The live numbers of one engine. Dropping it ends its thread, which holds the engine: so it goes before `Engine::shutdown`.
+///
+/// `/metrics` has the series from here as well, and they are read back with the others:
+///
+/// ```no_run
+/// use std::sync::{Arc, OnceLock, Weak};
+/// use sparkplug_live::{Live, LiveConfig, Sources};
+///
+/// /// `metrics` appends what `/metrics` had before. The server's route appends that and then `Live::metrics`, too.
+/// fn start(mut src: Sources, metrics: impl Fn(&mut String) + Send + 'static) -> std::io::Result<Arc<Live>> {
+///     let live = Arc::new(OnceLock::<Weak<Live>>::new());
+///     let ours = live.clone();
+///     src.exposition = Box::new(move |out| {
+///         metrics(out);
+///         if let Some(live) = ours.get().and_then(Weak::upgrade) {
+///             live.metrics(out);
+///         }
+///     });
+///     let started = Arc::new(Live::start(LiveConfig::default(), src)?);
+///     let _ = live.set(Arc::downgrade(&started));
+///     Ok(started)
+/// }
+/// ```
 pub struct Live {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
@@ -299,7 +321,8 @@ impl Live {
 impl Drop for Live {
     fn drop(&mut self) {
         self.shared.wake(|a| a.stop = true);
-        if let Some(thread) = self.thread.take() {
+        // While it reads `/metrics` the thread itself may hold the last one. It cannot wait for itself, and ends without that.
+        if let Some(thread) = self.thread.take().filter(|t| t.thread().id() != std::thread::current().id()) {
             let _ = thread.join();
         }
     }
