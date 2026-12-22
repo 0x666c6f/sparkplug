@@ -84,7 +84,7 @@ impl DrafterPool {
         self.clock += 1;
         let slot = &mut self.slots[at];
         slot.drafter.reset();
-        slot.drafter.begin(tokens);
+        slot.drafter.extend(tokens);
         slot.generation = slot.generation.wrapping_add(1);
         (slot.held, slot.used) = (true, self.clock);
         Ok(Lease { slot: at as u32, generation: slot.generation })
