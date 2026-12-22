@@ -130,7 +130,7 @@ target/release/prod-bench needle --url http://127.0.0.1:8000 --gate   # three 32
 | event | what happens |
 |---|---|
 | start | The unit stays `activating` while `sparkplug-wait-ready` polls `/healthz`. It turns `active` at the first 200, or fails if the server exits or reports `failed`, or if 300 s (`TimeoutStartSec`) pass. A slow first start from a cold disk may need a drop-in with a larger `TimeoutStartSec` and the probe's argument raised with it. |
-| stop | `systemctl stop` sends SIGTERM and the server drains: nothing new is admitted, the active requests get `SPARKPLUG_SHUTDOWN_GRACE` seconds (30) and are then cancelled, connections get 2 s to close, and serve exits 0. `TimeoutStopSec=45` leaves room for that before systemd's SIGKILL. Raise it with the grace. |
+| stop | `systemctl stop` sends SIGTERM and the server drains: new requests get 503 `shutting_down` and `/healthz` says `draining`, the active requests get `SPARKPLUG_SHUTDOWN_GRACE` seconds (30) and are then cancelled, connections get 2 s to close, and serve exits 0. `TimeoutStopSec=45` leaves room for that before systemd's SIGKILL. Raise it with the grace. |
 | restart, config change | `systemctl restart sparkplug` drains, then starts. There is no reload. |
 | device fault | The server ends itself. The requests it had are answered with 500 `device_fault`, `/healthz` says `failed`, and the process exits 9: within 2 s or so, 10 s at most. systemd then restarts it as after a crash. A fault in the warm-up step ends the start the same way, before the port opens. |
 | crash | `Restart=on-failure` after 5 s, at most 3 starts in 5 minutes, then the unit stays failed. Clear it with `systemctl reset-failed sparkplug` once the cause is fixed. |

@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderMap};
+use axum::http::{header, HeaderMap, HeaderValue};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -249,11 +249,17 @@ pub fn router(state: AppState) -> Router {
         .merge(api)
         .fallback(|| async { ApiError::not_found() })
         .layer(axum::extract::DefaultBodyLimit::max(limit))
+        .layer(middleware::from_fn_with_state(state.clone(), say_goodbye))
         .with_state(state)
 }
 
-/// Serves `router(state)` on `listener` until `shutdown` resolves. Accepted sockets get the
-/// options of [`configure_socket`] (`TCP_NODELAY` by default, and the client timeout).
+/// Serves `router(state)` on `listener` until `shutdown` resolves, then closes the listener and ends
+/// once the open connections have. Accepted sockets get the options of [`configure_socket`]
+/// (`TCP_NODELAY` by default, and the client timeout).
+///
+/// To stop without leaving anybody without an answer, drain the engine first ([`Engine::drain`]) and
+/// resolve `shutdown` when that is done: a draining server tells new requests 503 `shutting_down` and
+/// `/healthz` `draining`, a closed one can tell them nothing.
 pub async fn serve(
     listener: tokio::net::TcpListener,
     state: AppState,
@@ -261,6 +267,17 @@ pub async fn serve(
 ) -> std::io::Result<()> {
     let listener = conn::Accept { listener, cfg: state.0.cfg.clone(), counters: state.0.conn.clone() };
     axum::serve(listener, router(state).into_make_service_with_connect_info::<conn::Conn>()).with_graceful_shutdown(shutdown).await
+}
+
+/// A server that is shutting down answers, and says that the connection ends with that: what a client
+/// asks next goes over a new one, to whichever server a balancer picks, and not into a socket that is
+/// closed under it.
+async fn say_goodbye(State(s): State<AppState>, req: Request, next: Next) -> Response {
+    let mut answer = next.run(req).await;
+    if matches!(s.0.engine.health(), Health::Draining | Health::Stopped | Health::Failed) {
+        answer.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    answer
 }
 
 async fn authenticate(State(s): State<AppState>, headers: HeaderMap, req: Request, next: Next) -> Response {

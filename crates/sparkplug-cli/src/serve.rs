@@ -1,9 +1,10 @@
 //! `sparkplug serve` (API_AND_CLI.md §2): start-up against the cold-start budget, the HTTP
-//! contract, and the lifecycle of API_AND_CLI.md §1.3 — the first SIGINT or SIGTERM drains (no new
-//! request is admitted, the active ones get `--shutdown-grace` seconds, then are cancelled), the
-//! second exits at once with 130 or 143. A fault of the engine ends the process with exit code 9 as
-//! soon as the requests it failed are answered: there is no recovery inside the process
-//! (ARCHITECTURE.md §7.1), so whatever supervises it has to see it end.
+//! contract, and the lifecycle of API_AND_CLI.md §1.3 — the first SIGINT or SIGTERM drains (the
+//! active requests get `--shutdown-grace` seconds, then are cancelled; what arrives meanwhile is
+//! told 503, and the socket closes when the drain is over), the second exits at once with 130 or
+//! 143. A fault of the engine ends the process with exit code 9 as soon as the requests it failed
+//! are answered: there is no recovery inside the process (ARCHITECTURE.md §7.1), so whatever
+//! supervises it has to see it end.
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -132,12 +133,15 @@ pub fn run(a: ServeArgs) -> Result<u8> {
         eprintln!("listening on {addr}");
         m.report_huge_pages();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        let server = sparkplug_server::serve(listener, state, async move {
+        // A task of its own: it accepts and answers whatever this one is waiting for.
+        let mut server = tokio::spawn(sparkplug_server::serve(listener, state, async move {
             let _ = stopped.await;
-        });
-        tokio::pin!(server);
+        }));
         tokio::select! {
-            r = &mut server => return r.map(|()| OK).map_err(|e| Fail::new(IO, format!("server: {e}"))),
+            r = &mut server => return match r {
+                Ok(r) => r.map(|()| OK).map_err(|e| Fail::new(IO, format!("server: {e}"))),
+                Err(e) => Err(Fail::new(UNCLASSIFIED, format!("server: {e}"))),
+            },
             _ = next_signal(&mut int, &mut term) => {}
             fault = m.engine.failed() => {
                 // The requests it had are getting their errors: let the responses out, then go.
@@ -148,11 +152,12 @@ pub fn run(a: ServeArgs) -> Result<u8> {
             }
         }
         eprintln!("draining (up to {} s; a second signal exits at once)", grace.as_secs());
-        let _ = stop.send(());
         let engine = m.engine.clone();
         let drained = tokio::task::spawn_blocking(move || engine.drain(grace));
         let finish = async {
             let d = drained.await;
+            // Only now: until here the server has told whoever came that it is shutting down.
+            let _ = stop.send(());
             let _ = tokio::time::timeout(CLOSE_GRACE, &mut server).await;
             d
         };

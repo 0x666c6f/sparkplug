@@ -136,6 +136,42 @@ pub fn http_get_with(addr: &str, path: &str, headers: &str) -> (u16, String) {
     (status, r.split("\r\n\r\n").nth(1).unwrap_or("").to_string())
 }
 
+/// One request as a client that wants to keep its connection sends it.
+pub fn request(method: &str, path: &str, body: &str) -> String {
+    format!("{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+}
+
+/// Sends `request` on a fresh connection and reads until the server closes it: status line, headers
+/// and body as they came.
+pub fn exchange(addr: &str, request: &str) -> std::io::Result<String> {
+    let mut s = std::net::TcpStream::connect(addr)?;
+    s.set_read_timeout(Some(Duration::from_secs(60)))?;
+    s.write_all(request.as_bytes())?;
+    let mut raw = String::new();
+    s.read_to_string(&mut raw)?;
+    Ok(raw)
+}
+
+/// The status of a raw response.
+pub fn status(raw: &str) -> u16 {
+    raw.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or_else(|| panic!("not a response: {raw:?}"))
+}
+
+/// Whether the server said that the connection ends with this response.
+pub fn says_close(raw: &str) -> bool {
+    raw.split("\r\n\r\n").next().unwrap().lines().any(|l| l.eq_ignore_ascii_case("connection: close"))
+}
+
+/// A chat request with an answer of `tokens` tokens: the tiny model, which says whatever comes to its
+/// mind, is left one letter to say, so nothing ends the answer before.
+pub fn long_answer(tokens: u32, stream: bool) -> String {
+    let letter = fixture::N_SPECIAL + b'a' as usize;
+    format!(
+        "{{\"model\":\"nemochonk-nano\",\"stream\":{stream},\"max_tokens\":{tokens},\"temperature\":0,\"logit_bias\":{{\"{letter}\":100}},\
+         \"messages\":[{{\"role\":\"user\",\"content\":\"hello\"}}]}}"
+    )
+}
+
 /// The value of one series of a Prometheus exposition, named with its labels.
 pub fn metric(text: &str, series: &str) -> Option<f64> {
     text.lines().find_map(|l| l.strip_prefix(series)?.strip_prefix(' ')?.trim().parse().ok())

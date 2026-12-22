@@ -47,8 +47,11 @@ the command line a boolean flag takes no value. Sizes accept a plain byte count 
 | 9 | device fault during serving: a device error, a non-finite logit or a crash of the engine, while answering requests, while draining, or in the `--warmup` step |
 | 130 / 143 | terminated by SIGINT / SIGTERM after a second signal |
 
-The first SIGINT or SIGTERM starts a graceful drain (`serve`: stop admitting, finish the active request
-within `--shutdown-grace`); the second exits immediately.
+The first SIGINT or SIGTERM starts a graceful drain; the second exits immediately. While `serve` drains,
+the active requests have `--shutdown-grace` seconds to finish and are then cancelled, the queued ones are
+cancelled at once, and whoever comes is answered: 503 `shutting_down` to a chat request, 503 `draining`
+from `/healthz`, and `Connection: close` with every response. When the drain is over the socket closes, and
+the connections that are still open get 2 s to take what is left for them.
 
 ---
 

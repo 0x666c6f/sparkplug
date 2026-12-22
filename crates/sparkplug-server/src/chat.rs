@@ -550,14 +550,18 @@ impl Drop for Run {
     }
 }
 
-/// Whether the server takes a request now.
+/// Whether the server takes a request now. One that it does not take is counted like one the engine
+/// refuses.
 fn accepting(s: &AppState) -> Result<(), ApiError> {
-    match s.engine().health() {
-        Health::Ready | Health::Busy => Ok(()),
-        Health::Starting => Err(ApiError::not_ready()),
-        Health::Draining | Health::Stopped => Err(ApiError::shutting_down()),
-        Health::Failed => Err(ApiError::engine_failed()),
-    }
+    let error = match s.engine().health() {
+        Health::Ready | Health::Busy => return Ok(()),
+        Health::Starting => ApiError::not_ready(),
+        Health::Draining | Health::Stopped => ApiError::shutting_down(),
+        Health::Failed => ApiError::engine_failed(),
+    };
+    s.metrics().count(Outcome::Rejected);
+    tracing::warn!(target: "sparkplug::request", outcome = "rejected", code = error.code, "chat completion rejected");
+    Err(error)
 }
 
 /// A request that was read: what the engine is asked for, and what its answer depends on.

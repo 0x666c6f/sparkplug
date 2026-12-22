@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
-use common::{code, faulty_artifact, fixture, http_post, metric, run, s, stderr, Server};
+use common::{code, exchange, faulty_artifact, fixture, http_post, long_answer, metric, request, run, s, says_close, status, stderr, Server};
 
 const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
@@ -110,6 +110,73 @@ fn a_request_never_finished_does_not_hold_the_drain_past_its_grace() {
     // The engine drained at once; the connection got its two seconds to close, and no more.
     assert!(t.elapsed() > Duration::from_millis(1500) && t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
     assert!(srv.log.iter().any(|l| l == "stopped"), "{}", srv.log.join("\n"));
+}
+
+/// API_AND_CLI.md §1.3 and §6.7, with a drain that takes a while: whoever comes meanwhile is told at
+/// once that the server is going down. They used to be accepted by the kernel, wait until the drain was
+/// over, and be reset.
+#[test]
+fn whoever_comes_during_a_drain_is_answered_and_the_running_answers_are_finished() {
+    const TOKENS: u32 = 900;
+    let mut srv = Server::start(&C8);
+    // A connection that was there before, as a client's pool keeps it.
+    let mut pooled = TcpStream::connect(&srv.addr).unwrap();
+    pooled.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    pooled.write_all(request("GET", "/health", "").as_bytes()).unwrap();
+    let mut first = String::new();
+    while !first.ends_with('}') {
+        let mut buf = [0u8; 1024];
+        let n = pooled.read(&mut buf).unwrap();
+        first.push_str(std::str::from_utf8(&buf[..n]).unwrap());
+    }
+    assert!(status(&first) == 200 && !says_close(&first), "{first}");
+
+    let running: Vec<_> = [true, false]
+        .map(|stream| {
+            let addr = srv.addr.clone();
+            std::thread::spawn(move || (exchange(&addr, &request("POST", "/v1/chat/completions", &long_answer(TOKENS, stream))), Instant::now()))
+        })
+        .into();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !srv.get("/healthz").1.contains("\"active\":2") {
+        assert!(Instant::now() < deadline, "the requests never ran");
+    }
+    srv.signal(SIGTERM);
+    assert!(srv.line_with("draining (up to 30 s", Duration::from_secs(10)).is_some(), "{}", srv.log.join("\n"));
+    // The line comes just before the drain.
+    while srv.get("/healthz").0 == 200 {
+        assert!(Instant::now() < deadline, "the drain never began");
+    }
+
+    let chat = |stream| request("POST", "/v1/chat/completions", &long_answer(3, stream));
+    for (ask, code, says) in [
+        (request("GET", "/healthz", ""), 503, "{\"status\":\"draining\"}"),
+        (request("GET", "/health", ""), 503, "{\"status\":\"draining\"}"),
+        (chat(false), 503, "\"code\":\"shutting_down\""),
+        (chat(true), 503, "\"code\":\"shutting_down\""),
+        (request("GET", "/metrics", ""), 200, "sparkplug_requests_total{outcome=\"rejected\"} 2\n"),
+        (request("GET", "/metrics", ""), 200, "sparkplug_engine_state{state=\"draining\"} 1\n"),
+    ] {
+        let raw = exchange(&srv.addr, &ask).unwrap_or_else(|e| panic!("{ask}\nwas not answered: {e}"));
+        assert!(status(&raw) == code && raw.contains(says) && says_close(&raw), "{ask}\ngot {raw}");
+    }
+    pooled.write_all(chat(false).as_bytes()).unwrap();
+    let mut last = String::new();
+    pooled.read_to_string(&mut last).unwrap();
+    assert!(status(&last) == 503 && last.contains("\"code\":\"shutting_down\"") && says_close(&last), "{last}");
+    let all_answered = Instant::now();
+
+    for (i, r) in running.into_iter().enumerate() {
+        let (raw, ended) = r.join().unwrap();
+        let raw = raw.unwrap_or_else(|e| panic!("answer {i} was cut off: {e}"));
+        assert!(ended > all_answered, "answer {i} was over before the drain could show anything");
+        assert!(status(&raw) == 200 && raw.contains("\"finish_reason\":\"length\""), "{raw}");
+        let letters = raw.matches("\"content\":\"a\"").count() + raw.matches(&"a".repeat(TOKENS as usize)).count() * TOKENS as usize;
+        assert_eq!(letters, TOKENS as usize, "{raw}");
+    }
+    assert_eq!(srv.wait(Duration::from_secs(20)), Some(0), "{}", srv.log.join("\n"));
+    assert!(srv.log.iter().any(|l| l == "stopped"), "{}", srv.log.join("\n"));
+    assert!(TcpStream::connect(&srv.addr).is_err(), "the socket is closed");
 }
 
 /// A chat request with a prompt of about `words` words.
