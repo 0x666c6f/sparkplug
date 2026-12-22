@@ -848,3 +848,14 @@ about the prompts than about the engine.
 W2. Alone, one W2 block is as fast as two (603–611 against 605–620 µs a call at 16 rows). In the step the
 mixer's kernels run beside them. With four blocks of W1 and one of W2 a step of 16 rows took 37.6 ms (nsys,
 one run each); with five of W1 it took 38.3, with three 40.0, with two 40.7.
+
+**K03 has 16 warps a block for 9 to 16 rows** (`k_linear_u4_batch`; it had 24). A block of 24 warps leaves a
+thread 80 registers, and at 16 rows the sums and what is in flight do not fit them. With 16 warps the
+in-projection of a GDP block takes 185–190 µs instead of 199–205 at 16 rows. The step at c8 went from 40.9 to
+37.7 ms (nsys, one run each, load 19–22). In the server, in turn with the build above, c8 went from 337.5 to
+347.1 decode tok/s (medians of three, load 5–22).
+
+The first explanation was another one: that 24 warps fill the registers of an SM, so that nothing of the
+experts' lane fits beside them. It was wrong. The build for 16 warps uses 118 to 122 registers a thread and
+fills an SM just as well. Held to 80 registers, 16 warps are as slow as 24 alone. At c4 (8 rows) 16 warps
+gained nothing (243.1 against 247.1), so up to eight rows it stays at 24.

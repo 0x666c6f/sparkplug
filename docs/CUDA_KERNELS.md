@@ -304,6 +304,13 @@ and leaves the range's sums in a scratch buffer (`rt->linear_parts`). A second, 
 
 - `k_linear_u4_batch` is for INT4 matrices whose single row takes the integer path. The integers come
   from the 8-bit tensor core, two rows an MMA, and are the exact ones of `k_linear_u4`.
+- One of its blocks has an SM to itself, and with it the SM's registers: 80 a thread with 24 warps, up to 128
+  with 16. Up to eight rows it runs 24 warps. From 9 to 16 rows it runs 16, because the sums no longer fit 80
+  registers beside what is in flight (at 16 rows the build for 24 warps spilled). `[18432 × 3072]` at 16 rows
+  took 185–190 µs instead of 199–205, `[3072 × 1536]` 22–23 instead of 26–27
+  (`time_the_int4_layers_of_a_step`).
+  With 16 warps held to 80 registers the times are those of 24 warps, so it is the registers that count. Rows
+  above 16 have always had 16 warps.
 - `k_linear_fp16_batch` is for MXFP8, and for `[3072 × 12288]`, which has too many columns for that path.
 - A window that `k_linear_u4_rows` cannot stage takes `k_linear_u4_batch` as well: the drafter's `eagle`
   `[3072 × 6144]`, which would need 120 KB at three rows. It used to be streamed twice (two rows, then

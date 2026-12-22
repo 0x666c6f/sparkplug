@@ -163,6 +163,45 @@ fn bf16_rows_have_their_bits_alone() {
     rows_have_their_bits_alone(TensorFormat::RawBf16, &[(512, 3072)], &[(SPK_EPI_F32, "f32"), (SPK_EPI_NONE, "bf16")]);
 }
 
+/// Timing aid, not a check: the INT4 layers of a GDP block and the drafter's widest over the rows of
+/// a step program, copies of a matrix in turn so that none is still in a cache. `SPK_TIME_ROWS`
+/// narrows the row counts.
+#[test]
+#[ignore = "timing aid"]
+fn time_the_int4_layers_of_a_step() {
+    let only = std::env::var("SPK_TIME_ROWS").ok().map(|v| v.split(',').map(|x| x.parse::<usize>().unwrap()).collect::<Vec<_>>());
+    let mut b = CudaBackend::new().unwrap();
+    for (n, k, copies) in [(18432, 3072, 3), (3072, 1536, 24), (3072, 6144, 9)] {
+        let one = weight(&mut b, TensorFormat::Int4G32T16, n, k);
+        let bytes = read(&mut b, one.dev, one.bytes as usize);
+        let weights: Vec<SpkWeight> = (0..copies).map(|_| SpkWeight { dev: put(&mut b, &bytes, MemClass::Scratch), ..one }).collect();
+        let x: Vec<f32> = (0..MAX_ROWS * k).map(noise).collect();
+        let a = SpkLinearArgs {
+            x: put(&mut b, &f32_to_bf16_bytes(&x), MemClass::Scratch),
+            y: put(&mut b, &vec![0u8; MAX_ROWS * n * 2], MemClass::Scratch),
+            ctl: put(&mut b, &SpkStepCtl::default().to_bytes(), MemClass::Control),
+            epilogue: SPK_EPI_NONE,
+            row_sel: SPK_ROWS_ALL,
+            ..Default::default()
+        };
+        for &rows in only.as_ref().unwrap_or(&vec![1, 3, 4, 6, 8, 12, 16, 24]) {
+            let calls = copies * (72 / copies);
+            let mut times: Vec<f64> = (0..9)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    for i in 0..calls {
+                        b.launch(&KernelCall::LinearDecode(&SpkLinearArgs { w: weights[i % copies], rows: rows as u32, ..a })).unwrap();
+                    }
+                    b.sync().unwrap();
+                    t.elapsed().as_secs_f64() * 1e6 / calls as f64
+                })
+                .collect();
+            times.sort_by(f64::total_cmp);
+            eprintln!("[{n}x{k}] {rows:>2} rows: median {:>6.1} µs, best {:>6.1}, {:>5.1} GB/s", times[4], times[0], one.bytes as f64 / times[4] / 1e3);
+        }
+    }
+}
+
 /// K05: logits, routes and weights of every row of a batch are those of the row alone, and each
 /// entry's control block counts its own rows' routes.
 #[test]
