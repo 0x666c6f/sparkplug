@@ -1,0 +1,249 @@
+P2, patch 3 of 3, on top of patch 2. While a context is shorter than the top-k (2,048) the selection is every
+position, and nobody reads the indexer's query: K03 returns before it asks for a line of wq_b.
+
+No bit changes. Base: main 83323cb. Test: x21 in tests/speculation.rs; the reference backend fills the
+query it skips with NaN.
+
+diff --git a/crates/sparkplug-core/src/backend.rs b/crates/sparkplug-core/src/backend.rs
+index 293f49d..e139831 100644
+--- a/crates/sparkplug-core/src/backend.rs
++++ b/crates/sparkplug-core/src/backend.rs
+@@ -558,8 +558,9 @@ pub struct SpkLinearArgs {
+     pub rows: u32,
+     pub row_sel: u32,
+     pub ksplit: u32,
+-    /// Explicit tail padding (M0).
+-    pub reserved: u32,
++    /// Not 0: nobody reads `y` while `ctl->position` is below this, and a kernel may leave it as it
++    /// is (the reference fills it with NaN, which a reader would notice).
++    pub skip_below: u32,
+ }
+ 
+ /// K05 arguments.
+@@ -867,7 +868,7 @@ pub fn abi_layout() -> AbiLayout {
+             "SpkResidNormArgs",
+             [streams, update, out_a, out_b, plain_in, write_gain, retain, read_a, read_b, weight_a, weight_b, eps, ops, rows, d_model]
+         ),
+-        layout!(SpkLinearArgs, "SpkLinearArgs", [w, x, y, add, ctl, wht_sign_mask, clamp, epilogue, rows, row_sel, ksplit, reserved]),
++        layout!(SpkLinearArgs, "SpkLinearArgs", [w, x, y, add, ctl, wht_sign_mask, clamp, epilogue, rows, row_sel, ksplit, skip_below]),
+         layout!(
+             SpkRouterArgs,
+             "SpkRouterArgs",
+diff --git a/crates/sparkplug-core/src/reference/k03.rs b/crates/sparkplug-core/src/reference/k03.rs
+index 44fbdf5..46f82a1 100644
+--- a/crates/sparkplug-core/src/reference/k03.rs
++++ b/crates/sparkplug-core/src/reference/k03.rs
+@@ -1,6 +1,6 @@
+ //! K03 `linear_decode` / K04 `linear_prefill`: `y[r] = W · x[r]` with an epilogue. The two
+ //! families compute the same function; they differ only in how a GPU schedules it.
+-use super::common::{invalid, selected_rows, Matrix};
++use super::common::{invalid, read_ctl, selected_rows, Matrix};
+ use super::Mem;
+ use crate::backend::*;
+ use crate::error::BackendError;
+@@ -11,6 +11,11 @@ pub fn linear(m: &mut Mem, a: &SpkLinearArgs) -> Result<(), BackendError> {
+     let (n, k) = (w.n(), w.k());
+     let rows = selected_rows(m, a.rows, a.row_sel, a.ctl)?;
+     let clamp = if a.clamp == 0.0 { 16.0 } else { a.clamp };
++    if a.skip_below != 0 && read_ctl(m, a.ctl)?.position < a.skip_below as u64 {
++        let row = n * if a.epilogue == SPK_EPI_F32 { 4 } else { 2 };
++        // NaN in every format of `y`.
++        return rows.into_iter().try_for_each(|r| m.write(a.y + (r * row) as u64, &vec![0xFF; row]));
++    }
+     let mut y = vec![0.0f32; n];
+     for r in rows {
+         let x = m.bf16(a.x + (r * k * 2) as u64, k)?;
+diff --git a/crates/sparkplug-cuda/include/sparkplug_cuda.h b/crates/sparkplug-cuda/include/sparkplug_cuda.h
+index 9af99bc..d7b5242 100644
+--- a/crates/sparkplug-cuda/include/sparkplug_cuda.h
++++ b/crates/sparkplug-cuda/include/sparkplug_cuda.h
+@@ -229,7 +229,8 @@ typedef struct SpkLinearArgs {
+   const SpkStepCtl* ctl;
+   uint64_t wht_sign_mask;  float clamp;
+   uint32_t epilogue, rows, row_sel, ksplit;
+-  uint32_t reserved;                                 /* M0: explicit tail padding */
++  uint32_t skip_below;                               /* not 0: nobody reads y while ctl->position is below this,
++                                                      * and a kernel may leave it as it is */
+ } SpkLinearArgs;
+ 
+ typedef struct SpkRouterArgs {
+diff --git a/crates/sparkplug-cuda/kernels/k03_linear.cu b/crates/sparkplug-cuda/kernels/k03_linear.cu
+index 4bd82ef..78fe87d 100644
+--- a/crates/sparkplug-cuda/kernels/k03_linear.cu
++++ b/crates/sparkplug-cuda/kernels/k03_linear.cu
+@@ -42,6 +42,12 @@ namespace {
+ /* Shared memory, in 4-byte words: lut[256] | part[4·KS·128] | red[8·64] | sx[G·8] (INT4) | xs (FP16 [M][K]). */
+ template <int FMT>
+ __global__ void __launch_bounds__(1024) k_linear_decode(LinP p) {
++  /* Rows nobody reads are not computed, and not a line of the matrix is asked for. The position is
++   * that of a K14 at least two launches back, so it is there before the wait. */
++  if (p.skip_below && p.ctl->position < p.skip_below) {
++    spk_pdl_entry();
++    return;
++  }
+   extern __shared__ uint32_t smem[];
+   const uint32_t KS = p.ksplit, nthreads = blockDim.x, tid = threadIdx.x;
+   const uint32_t G = p.k / 32u, M = p.m;
+@@ -1047,6 +1053,7 @@ SpkStatus spk_linear_launch(SpkRt* rt, const SpkLinearArgs* a, const char* what,
+   SPK_REQUIRE(rt, w.dev && a->x && a->y, "%s: null weight, input or output", what);
+   SPK_REQUIRE(rt, w.n > 0 && w.k > 0 && a->rows > 0, "%s: empty shape", what);
+   SPK_REQUIRE(rt, a->epilogue <= SPK_EPI_HALF, "%s: unknown epilogue %u", what, a->epilogue);
++  SPK_REQUIRE(rt, !a->skip_below || a->ctl, "%s: skip_below needs the step control block", what);
+   SPK_REQUIRE(rt, a->epilogue != SPK_EPI_ADD_BF16 || a->add, "%s: ADD_BF16 without an addend", what);
+   SPK_REQUIRE(rt, a->epilogue != SPK_EPI_WHT64_HALF || w.n % 64u == 0, "%s: the WHT64 epilogue needs N multiple of 64", what);
+   const bool commit = a->row_sel == SPK_ROWS_COMMIT;
+diff --git a/crates/sparkplug-cuda/kernels/k03_linear.cuh b/crates/sparkplug-cuda/kernels/k03_linear.cuh
+index db3b26b..870e7d3 100644
+--- a/crates/sparkplug-cuda/kernels/k03_linear.cuh
++++ b/crates/sparkplug-cuda/kernels/k03_linear.cuh
+@@ -30,6 +30,7 @@ struct LinP {
+   float clamp;
+   uint32_t n, k, m;       /* N, K, rows of this launch */
+   uint32_t epilogue, row_sel, ksplit;
++  uint32_t skip_below;    /* k_linear_decode: nothing to do while ctl->position is below this */
+   uint32_t rounds;        /* k_linear_u4: passes of a block over its share of the tiles */
+   uint32_t slab;          /* k_linear_gemm: row blocks per slab of the grid */
+ };
+@@ -259,6 +260,7 @@ LinP linear_params(const SpkLinearArgs* a) {
+   p.m = a->rows;
+   p.epilogue = a->epilogue;
+   p.row_sel = a->row_sel;
++  p.skip_below = a->skip_below;
+   p.ksplit = 1;
+   p.rounds = 1;
+   p.slab = 1;
+diff --git a/crates/sparkplug-cuda/src/shadow.rs b/crates/sparkplug-cuda/src/shadow.rs
+index e7ac0db..6985502 100644
+--- a/crates/sparkplug-cuda/src/shadow.rs
++++ b/crates/sparkplug-cuda/src/shadow.rs
+@@ -322,6 +322,8 @@ impl ShadowBackend {
+                     }
+                 }
+             }
++            // Rows nobody reads: the device may have left them as they were.
++            KernelCall::LinearDecode(a) if a.skip_below != 0 && self.ctl(a.ctl)?.position < a.skip_below as u64 => {}
+             KernelCall::LinearDecode(a) | KernelCall::LinearPrefill(a) => {
+                 let (first, count) = self.rows(a.rows, a.row_sel, a.ctl)?;
+                 let (elem, check) = match a.epilogue {
+diff --git a/crates/sparkplug-models/src/hybrid.rs b/crates/sparkplug-models/src/hybrid.rs
+index 7b982bf..d30a098 100644
+--- a/crates/sparkplug-models/src/hybrid.rs
++++ b/crates/sparkplug-models/src/hybrid.rs
+@@ -1006,6 +1006,26 @@ const fn bf16_rows(rows: u32, width: u32) -> u64 {
+ 
+ impl BoundHybrid {
+     fn linear(&self, sink: &mut dyn Backend, pass: Pass, w: SpkWeight, x: Dev, y: Dev, epi: Epi) -> Result<(), ArchError> {
++        self.linear_from(sink, pass, w, x, y, epi, 0)
++    }
++
++    /// The indexer's query for the rows of `pass`, the first of them at `at`. K11 reads the query of a row that
++    /// sees more positions than top-k holds, and of no other: a step of one window tells K03 the
++    /// position from which it has such a row.
++    fn query(&self, sink: &mut dyn Backend, pass: Pass, at: KvAt, wq_b: SpkWeight) -> Result<(), ArchError> {
++        let topk = self.dims.idx_topk;
++        let skip_below = match (pass, at) {
++            // The last row sees position + offset + window positions.
++            (Pass::Step { entries: 1, window }, KvAt::FromCtl(offset)) => (topk + 1).saturating_sub(offset as u32 + window),
++            // The commit row is the last committed one: it sees `ctl->position` positions.
++            (Pass::Commit { .. }, _) => topk + 1,
++            _ => 0,
++        };
++        self.linear_from(sink, pass, wq_b, self.bufs.x_ln, self.bufs.q_idx, Epi::None, skip_below)
++    }
++
++    #[allow(clippy::too_many_arguments)]
++    fn linear_from(&self, sink: &mut dyn Backend, pass: Pass, w: SpkWeight, x: Dev, y: Dev, epi: Epi, skip_below: u32) -> Result<(), ArchError> {
+         let (epilogue, add, mask) = match epi {
+             Epi::None => (SPK_EPI_NONE, 0, 0),
+             Epi::ClampedRelu2 => (SPK_EPI_CLAMPED_RELU2_BF16, 0, 0),
+@@ -1026,7 +1046,7 @@ impl BoundHybrid {
+             rows: pass.rows(),
+             row_sel: pass.row_sel(),
+             ksplit: 1,
+-            reserved: 0,
++            skip_below,
+         };
+         let call = match pass {
+             Pass::Prefill(_) => KernelCall::LinearPrefill(&a),
+@@ -1253,7 +1273,7 @@ impl BoundHybrid {
+                 let attn = Attn { kv_layer: *kv_layer, wk_wp: *wk_wp, q_norm: *q_norm, k_norm: *k_norm, norm_ops: 0 };
+                 self.linear(sink, pass, *qkv, b.xa, b.qkv, Epi::None)?;
+                 self.dsa_index(sink, pass, pass.at(), &attn, SPK_DSA_APPEND)?;
+-                self.linear(sink, pass, *wq_b, b.x_ln, b.q_idx, Epi::None)?;
++                self.query(sink, pass, pass.at(), *wq_b)?;
+                 self.dsa_index(sink, pass, pass.at(), &attn, SPK_DSA_TOPK)?;
+                 self.attend(sink, pass, *kv_layer, (b.sel, dm.idx_topk))?;
+                 self.linear(sink, pass, *o_proj, b.attn, b.upd, Epi::None)
+@@ -1502,7 +1522,7 @@ impl BoundHybrid {
+     /// residual after attention (`o_proj · attention + block input`) goes to `xb`.
+     fn mtp_attend(&self, m: &MtpW, pass: Pass, at: KvAt, sink: &mut dyn Backend) -> Result<(), ArchError> {
+         let b = &self.bufs;
+-        self.linear(sink, pass, m.wq_b, b.x_ln, b.q_idx, Epi::None)?;
++        self.query(sink, pass, at, m.wq_b)?;
+         self.dsa_index(sink, pass, at, &self.mtp_attn(m), SPK_DSA_TOPK)?;
+         self.attend(sink, pass, m.kv_layer, (b.sel, self.dims.idx_topk))?;
+         self.linear(sink, pass, m.o_proj, b.attn, b.xb, Epi::Add(b.upd))
+diff --git a/crates/sparkplug-models/tests/speculation.rs b/crates/sparkplug-models/tests/speculation.rs
+index 0ce584a..e238449 100644
+--- a/crates/sparkplug-models/tests/speculation.rs
++++ b/crates/sparkplug-models/tests/speculation.rs
+@@ -195,11 +195,15 @@ fn x4_rolled_back_rows_leave_no_trace() {
+ /// the row at position q pairs the readout at q with the token at q + 1 in all three programs.
+ #[test]
+ fn x5_drafter_rows_of_decode_equal_those_of_a_prefill() {
++    decode_leaves_the_rows_of_a_prefill(90, None);
++}
++
++fn decode_leaves_the_rows_of_a_prefill(prompt_len: usize, pause_on: Option<CallFilter>) {
+     let base = k0();
+-    let prompt = long_prompt(&base, 90);
++    let prompt = long_prompt(&base, prompt_len);
+     let want = base.greedy(&prompt, 22);
+-    // Decode: prefill in three passes, the first token, then windows of every size.
+-    let (r, script) = scripted_rig(2, RigOptions { max_prefill_rows: 32, ..Default::default() });
++    // Decode: prefill in passes of 32 rows, the first token, then windows of every size.
++    let (r, script) = scripted_rig(2, RigOptions { max_prefill_rows: 32, pause_on, ..Default::default() });
+     script.set(prompt.len(), &want, MIXED);
+     assert_eq!(r.greedy(&prompt, 22), want);
+     let decoded = slot_state(&r, &script);
+@@ -704,8 +708,14 @@ fn x19_a_request_gets_the_same_drafts_alone_and_beside_another() {
+         assert_eq!(emitted_tokens(&ev), truths[i]);
+         let sizes = token_events(&ev);
+         assert!((1..=3).all(|n| sizes.contains(&n)), "windows that commit each of their rows: {sizes:?}");
+-        assert!(alone.of(0).len() > 20, "{:?}", alone.of(0));
+-        assert_eq!(beside.of(i as u32), alone.of(0), "request {i}");
++        let alone = alone.of(0);
++        assert!(alone.len() > 20, "{alone:?}");
++        // Alone, the last steps leave out the drafts no step could verify any more (`plan_steps`);
++        // beside a request that goes on they are made.
++        let last = *alone.keys().next_back().unwrap();
++        let mut beside = beside.of(i as u32);
++        beside.retain(|at, _| *at <= last);
++        assert_eq!(beside, alone, "request {i}");
+     }
+ }
+ 
+@@ -739,3 +749,23 @@ fn x20_a_reused_selection_changes_no_draft_within_top_k() {
+     }
+     assert!(differ, "beyond top-k the reused selection is another one, and shows in some draft");
+ }
++
++/// X-21 (`SpkLinearArgs::skip_below`): a step of one window tells K03 up to which position nobody
++/// reads the indexer's queries, and the reference leaves NaN there. A short conversation still
++/// leaves, up to that position and beyond, the rows of a prefill, which computes every query.
++#[test]
++fn x21_queries_nobody_reads_are_left_out() {
++    let topk = sparkplug_format::fixture::IDX_TOPK as u32;
++    let marked = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
++    let seen = marked.clone();
++    let calls: CallFilter = Box::new(move |c: &KernelCall<'_>| {
++        if let KernelCall::LinearDecode(a) = c {
++            seen.lock().unwrap().insert(a.skip_below);
++        }
++        false
++    });
++    decode_leaves_the_rows_of_a_prefill(2, Some(calls));
++    // Of a window of three rows, of its commit row alone, and of the second draft's pass.
++    let marked = marked.lock().unwrap();
++    assert!([topk - 2, topk + 1, topk].iter().all(|t| marked.contains(t)), "{marked:?}");
++}

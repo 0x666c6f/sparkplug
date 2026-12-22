@@ -1,0 +1,29 @@
+#!/bin/bash
+# build.sh [output directory]: compiles proto_bench (bench/bench.cu) with the flags of ../build.rs and links it
+# with the production kernels it is compared with. Runs nothing: the GPU's owner does, see README.md.
+#   P1_CUDA=/usr/local/cuda-13.0   the toolkit; not CUDA_HOME, whose link can move to another version
+#   P1_QUIET=0                     do not wait for /tmp/sparkplug-quiet (for whoever raised it)
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export CUDA_VISIBLE_DEVICES=""
+cuda=${P1_CUDA:-/usr/local/cuda-13.0} out=${1:-/tmp/sparkplug-prototypes}
+mkdir -p "$out"
+
+quiet() {
+  [ "${P1_QUIET:-1}" = 0 ] && return
+  while find /tmp/sparkplug-quiet -mmin -30 2>/dev/null | grep -q .; do sleep 3; done
+}
+
+objects=()
+for src in prototypes/bench/bench.cu prototypes/k03_small_m/k03_small_m.cu kernels/{k03_linear,k03_batch,k06_experts,k06_batch}.cu shim/rt.cpp; do
+  o=$out/$(basename "${src%.*}").o
+  objects+=("$o")
+  # An object is good while no source, header or script is newer.
+  if [ -e "$o" ] && [ -z "$(find include shim kernels prototypes/{bench,p1_mxf4,k03_small_m,build.sh} -type f -newer "$o" -print -quit)" ]; then continue; fi
+  quiet
+  echo "$src"
+  nice -n 15 "$cuda/bin/nvcc" -arch=sm_121a -O3 -std=c++17 -Xcompiler -fPIC -Iinclude -Ishim -Ikernels -c "$src" -o "$o.tmp"
+  mv "$o.tmp" "$o"
+done
+nice -n 15 "$cuda/bin/nvcc" -arch=sm_121a -o "$out/proto_bench" "${objects[@]}"
+echo "$out/proto_bench"

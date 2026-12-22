@@ -1,0 +1,920 @@
+P2, patch 2 of 3, on top of patch 1. With --mtp-reuse-selection (off by default) the drafter's passes j >= 1 have
+no indexer: they attend to what pass 0 selected and to the drafts since (SPK_DSA_EXTEND in K11).
+
+The emitted tokens never change. Drafts are the same up to a context of 2,048 tokens and may differ beyond.
+Base: main 83323cb. Tests: x2, x4, x14, x16 with the switch on and off, x20; on the device
+an_extended_selection_is_exact_and_can_be_attended_to in sparkplug-cuda/tests/dsa.rs.
+
+diff --git a/crates/sparkplug-cli/src/bench/coldstart.rs b/crates/sparkplug-cli/src/bench/coldstart.rs
+index 08ccf71..0fe6ca4 100644
+--- a/crates/sparkplug-cli/src/bench/coldstart.rs
++++ b/crates/sparkplug-cli/src/bench/coldstart.rs
+@@ -66,6 +66,7 @@ fn engine_argv(e: &EngineArgs) -> Vec<String> {
+         (e.no_head_screen, "--no-head-screen"),
+         (e.no_draft_screen, "--no-draft-screen"),
+         (e.no_dual_stream, "--no-dual-stream"),
++        (e.mtp_reuse_selection, "--mtp-reuse-selection"),
+         (e.no_telemetry, "--no-telemetry"),
+     ] {
+         if on {
+diff --git a/crates/sparkplug-cli/src/bench/mod.rs b/crates/sparkplug-cli/src/bench/mod.rs
+index 1ee442f..2e1f948 100644
+--- a/crates/sparkplug-cli/src/bench/mod.rs
++++ b/crates/sparkplug-cli/src/bench/mod.rs
+@@ -97,7 +97,7 @@ fn config(a: &BenchArgs) -> Value {
+         "engine": {
+             "backend": name_of(&e.backend), "max_context": e.max_context, "mtp_k": e.mtp_k, "residency": e.residency.name(), "mlock": name_of(&e.mlock),
+             "serial_start": e.serial_start, "router_min_k": e.router_min_k, "router_cum_mass": e.router_cum_mass,
+-            "router_unpruned_blocks": e.router_unpruned_blocks, "no_router_pruning": e.no_router_pruning, "no_head_screen": e.no_head_screen, "no_draft_screen": e.no_draft_screen, "no_dual_stream": e.no_dual_stream, "step_batch": e.step_batch, "mtp_full_batch": e.mtp_full_batch,
++            "router_unpruned_blocks": e.router_unpruned_blocks, "no_router_pruning": e.no_router_pruning, "no_head_screen": e.no_head_screen, "no_draft_screen": e.no_draft_screen, "no_dual_stream": e.no_dual_stream, "mtp_reuse_selection": e.mtp_reuse_selection, "step_batch": e.step_batch, "mtp_full_batch": e.mtp_full_batch,
+             "head_audit": e.head_audit, "no_telemetry": e.no_telemetry, "precapture": name_of(&e.precapture),
+         },
+     })
+diff --git a/crates/sparkplug-cli/src/cli.rs b/crates/sparkplug-cli/src/cli.rs
+index 8fc8e13..25c0120 100644
+--- a/crates/sparkplug-cli/src/cli.rs
++++ b/crates/sparkplug-cli/src/cli.rs
+@@ -189,6 +189,10 @@ pub struct EngineArgs {
+     /// second stream (ADR-013 §3). The tokens are the same either way.
+     #[arg(long, env = "SPARKPLUG_NO_DUAL_STREAM")]
+     pub no_dual_stream: bool,
++    /// Let the drafter's passes after the first reuse its attention's selection instead of running
++    /// their own indexer. The drafts may differ, the emitted tokens do not.
++    #[arg(long, env = "SPARKPLUG_MTP_REUSE_SELECTION")]
++    pub mtp_reuse_selection: bool,
+     /// The most decoding slots one step program advances together; 1 runs a program per slot, one
+     /// after the other. The tokens are the same either way.
+     #[arg(long, env = "SPARKPLUG_STEP_BATCH", default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..=8))]
+diff --git a/crates/sparkplug-cli/src/model.rs b/crates/sparkplug-cli/src/model.rs
+index 57a312f..c9e495b 100644
+--- a/crates/sparkplug-cli/src/model.rs
++++ b/crates/sparkplug-cli/src/model.rs
+@@ -339,6 +339,7 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
+     cfg.head.screen = !e.no_head_screen;
+     cfg.head.draft_screen = !e.no_draft_screen;
+     cfg.dual_stream = !e.no_dual_stream;
++    cfg.reuse_draft_selection = e.mtp_reuse_selection;
+     cfg.step_batch = e.step_batch;
+     cfg.full_k_batch = e.mtp_full_batch;
+     cfg.head.audit_every = e.head_audit;
+diff --git a/crates/sparkplug-core/src/arch.rs b/crates/sparkplug-core/src/arch.rs
+index 875ebbe..ed8e1a7 100644
+--- a/crates/sparkplug-core/src/arch.rs
++++ b/crates/sparkplug-core/src/arch.rs
+@@ -279,6 +279,13 @@ pub trait BoundArch: Send {
+         let _ = (backend, margin, cap);
+         Ok(false)
+     }
++    /// The drafter's passes `j ≥ 1` attend to what its pass 0 selected and to the drafts since
++    /// (`SPK_DSA_EXTEND`), instead of running their own indexer. Called once, before the first
++    /// step. False when the program has no such drafter. A context of more than the indexer's top-k
++    /// may get other drafts; the emitted tokens never depend on it.
++    fn reuse_draft_selection(&mut self) -> bool {
++        false
++    }
+     /// Dual stream (ADR-013 §3): steps fork the backend around the launches of each block that
+     /// may run beside its mixer (`Backend::fork`, `lane`, `join`). Called once, before the first
+     /// step. False when the program has no such blocks. The values computed never depend on it.
+diff --git a/crates/sparkplug-core/src/backend.rs b/crates/sparkplug-core/src/backend.rs
+index 685cb45..293f49d 100644
+--- a/crates/sparkplug-core/src/backend.rs
++++ b/crates/sparkplug-core/src/backend.rs
+@@ -78,6 +78,17 @@ pub const SPK_DSA_TOPK: u32 = 2;
+ /// tensor (`MTP_IDX_NORMS`: the weights `q ‖ k`, then the biases `q ‖ k`). `q_norm` points at it
+ /// and `k_norm` at its element `d_model`; each bias is `d_model + idx_dim` values after its weight.
+ pub const SPK_DSA_PACKED_NORMS: u32 = 4;
++/// An operation of its own, for a drafter's pass `j ≥ 1` that has no indexer: one row per entry, at
++/// `ctl->position + start_position` (`from_ctl == 1`, `start_position = j − 1`). It writes the row's
++/// KV row from `qkv`, and no indexer key, `head_w` or `x_ln`. Into `sel` — i32
++/// `[entries, topk + SPK_DSA_EXTRA]` — it writes the positions the entry's commit row selected, row
++/// `ctl->commit_row` of the entry's `window` rows in `x` (i32 `[entries · window, topk]`, what
++/// `SPK_DSA_TOPK` left before K14 verified the window), then the positions of the drafts so far,
++/// `ctl->position … ctl->position + j − 1`, then −1. While `position + j <= topk` that is what `SPK_DSA_TOPK`
++/// selects: every position the row sees.
++pub const SPK_DSA_EXTEND: u32 = 8;
++/// The slots `SPK_DSA_EXTEND` adds to a selection: a chunk of K12, more than a window has drafts.
++pub const SPK_DSA_EXTRA: u32 = 32;
+ 
+ pub const SPK_HEAD_SCREEN: u32 = 1;
+ pub const SPK_HEAD_RESCORE: u32 = 2;
+@@ -708,7 +719,8 @@ pub struct SpkDsaIndexArgs {
+     pub scores_rows: u32,
+     /// Rows per entry (`SPK_MAX_ENTRIES`).
+     pub entry_rows: u32,
+-    pub reserved: u32,
++    /// `SPK_DSA_EXTEND`: the rows of an entry in `x`.
++    pub window: u32,
+ }
+ 
+ /// K12 arguments.
+@@ -966,7 +978,7 @@ pub fn abi_layout() -> AbiLayout {
+                 scores_stride,
+                 scores_rows,
+                 entry_rows,
+-                reserved
++                window
+             ]
+         ),
+         layout!(SpkSmqaArgs, "SpkSmqaArgs", [qkv, sel, out, ctl, slot, rows, kv_layer, heads, head_dim, topk, row_sel, parts, parts_floats, entry_rows]),
+@@ -1086,6 +1098,18 @@ impl KernelCall<'_> {
+                     ..*a
+                 })
+             }),
++            KernelCall::DsaIndex(a) if a.ops & SPK_DSA_EXTEND != 0 => split(a.rows, a.entry_rows, &|b, r| {
++                OwnedCall::DsaIndex(SpkDsaIndexArgs {
++                    qkv: at(a.qkv, r * ((a.q_heads + 2) * a.head_dim) as u64 * 2),
++                    x: at(a.x, b as u64 * (a.window * a.topk) as u64 * 4),
++                    sel: at(a.sel, r * (a.topk + SPK_DSA_EXTRA) as u64 * 4),
++                    ctl: ctl(a.ctl, b),
++                    slot: slot(a.slot, b),
++                    rows: a.entry_rows,
++                    entry_rows: 0,
++                    ..*a
++                })
++            }),
+             KernelCall::DsaIndex(a) => split(a.rows, a.entry_rows, &|b, r| {
+                 let d = a.wk_wp.k as u64;
+                 OwnedCall::DsaIndex(SpkDsaIndexArgs {
+diff --git a/crates/sparkplug-core/src/engine/mod.rs b/crates/sparkplug-core/src/engine/mod.rs
+index 15a244d..b29b639 100644
+--- a/crates/sparkplug-core/src/engine/mod.rs
++++ b/crates/sparkplug-core/src/engine/mod.rs
+@@ -125,6 +125,9 @@ pub struct EngineConfig {
+     /// routed experts beside the mixer, on the backend's second stream. The tokens are the same
+     /// either way.
+     pub dual_stream: bool,
++    /// The drafter's passes after the first reuse its selection instead of running their indexer
++    /// (`--mtp-reuse-selection`, off). The drafts may differ, the tokens do not.
++    pub reuse_draft_selection: bool,
+ }
+ 
+ impl EngineConfig {
+@@ -150,6 +153,7 @@ impl Default for EngineConfig {
+             cache: CacheConfig::default(),
+             telemetry: TelemetryConfig::default(),
+             dual_stream: true,
++            reuse_draft_selection: false,
+         }
+     }
+ }
+diff --git a/crates/sparkplug-core/src/engine/step.rs b/crates/sparkplug-core/src/engine/step.rs
+index a0645aa..ac38211 100644
+--- a/crates/sparkplug-core/src/engine/step.rs
++++ b/crates/sparkplug-core/src/engine/step.rs
+@@ -351,6 +351,9 @@ impl Runner {
+         if cfg.dual_stream {
+             bound.enable_dual_stream();
+         }
++        if cfg.reuse_draft_selection {
++            bound.reuse_draft_selection();
++        }
+         Ok(Runner {
+             capacity: cfg.max_context.min(spec.max_context) as Position,
+             cap,
+diff --git a/crates/sparkplug-core/src/reference/k11.rs b/crates/sparkplug-core/src/reference/k11.rs
+index ce80320..0aadc4c 100644
+--- a/crates/sparkplug-core/src/reference/k11.rs
++++ b/crates/sparkplug-core/src/reference/k11.rs
+@@ -1,7 +1,7 @@
+ //! K11 `dsa_index`: KV-row and indexer-key append; indexer scoring and top-k (CUDA_KERNELS.md K11).
+ use super::common::{fp8_dequant, fp8_quant, invalid, layer_norm, read_ctl, selected_rows, Matrix};
+ use super::Mem;
+-use crate::backend::{SpkDsaIndexArgs, SpkSlotView, SPK_DSA_APPEND, SPK_DSA_PACKED_NORMS, SPK_DSA_TOPK};
++use crate::backend::{SpkDsaIndexArgs, SpkSlotView, SPK_DSA_APPEND, SPK_DSA_EXTEND, SPK_DSA_EXTRA, SPK_DSA_PACKED_NORMS, SPK_DSA_TOPK};
+ use crate::error::BackendError;
+ use crate::geometry::{index_key_bytes, kv_row_bytes};
+ 
+@@ -44,12 +44,37 @@ fn slot(m: &Mem, at: u64) -> Result<SpkSlotView, BackendError> {
+     Ok(SpkSlotView::from_bytes(&m.read(at, SpkSlotView::BYTES)?))
+ }
+ 
++/// `SPK_DSA_EXTEND` for one entry: the KV row of draft pass `start_position + 1`, and the commit row's
++/// selection with the drafts' positions behind it.
++fn extend(m: &mut Mem, a: &SpkDsaIndexArgs, sv: &SpkSlotView) -> Result<(), BackendError> {
++    let (hd, topk, drafts) = (a.head_dim as usize, a.topk as usize, a.start_position + 1);
++    let ctl = read_ctl(m, a.ctl)?;
++    if a.ops != SPK_DSA_EXTEND || a.rows != 1 || a.from_ctl != 1 || drafts > SPK_DSA_EXTRA as u64 || ctl.commit_row >= a.window {
++        return invalid("SPK_DSA_EXTEND takes the commit row of one window and a draft's position");
++    }
++    let p = ctl.position + a.start_position;
++    if p >= sv.capacity_tokens {
++        return invalid("position beyond the slot's capacity");
++    }
++    let (q, w) = (a.q_heads as usize * hd, (a.q_heads as usize + 2) * hd);
++    let qkv = m.bf16(a.qkv, w)?;
++    m.write(sv.kv_rows[a.kv_layer as usize] + p * kv_row_bytes(a.head_dim) as u64, &encode_kv_row(&qkv[q..q + hd], &qkv[q + hd..]))?;
++    let mut sel = m.i32s(a.x + (ctl.commit_row as usize * topk * 4) as u64, topk)?;
++    sel.truncate(ctl.position.min(topk as u64) as usize);
++    sel.extend((0..drafts).map(|i| (ctl.position + i) as i32));
++    sel.resize(topk + SPK_DSA_EXTRA as usize, -1);
++    m.put_i32(a.sel, &sel)
++}
++
+ pub fn dsa_index(m: &mut Mem, a: &SpkDsaIndexArgs) -> Result<(), BackendError> {
+     let sv = slot(m, a.slot)?;
+     let l = a.kv_layer as usize;
+     if l >= sv.kv_layers as usize {
+         return invalid("kv_layer out of range");
+     }
++    if a.ops & SPK_DSA_EXTEND != 0 {
++        return extend(m, a, &sv);
++    }
+     let (hd, qh, ih, idim) = (a.head_dim as usize, a.q_heads as usize, a.idx_heads as usize, a.idx_dim as usize);
+     let d = a.wk_wp.k as usize;
+     let kvb = kv_row_bytes(a.head_dim) as u64;
+diff --git a/crates/sparkplug-cuda/build.rs b/crates/sparkplug-cuda/build.rs
+index f0307cd..b52233f 100644
+--- a/crates/sparkplug-cuda/build.rs
++++ b/crates/sparkplug-cuda/build.rs
+@@ -41,7 +41,7 @@ fn main() {
+     }
+     use sparkplug_core::backend as b;
+     use sparkplug_core::weights::TensorFormat as f;
+-    let constants: [(&str, i64); 57] = [
++    let constants: [(&str, i64); 59] = [
+         ("SPK_ABI_VERSION", b::SPK_ABI_VERSION as i64),
+         ("SPK_OK", b::SPK_OK as i64),
+         ("SPK_E_CUDA", b::SPK_E_CUDA as i64),
+@@ -80,6 +80,8 @@ fn main() {
+         ("SPK_DSA_APPEND", b::SPK_DSA_APPEND as i64),
+         ("SPK_DSA_TOPK", b::SPK_DSA_TOPK as i64),
+         ("SPK_DSA_PACKED_NORMS", b::SPK_DSA_PACKED_NORMS as i64),
++        ("SPK_DSA_EXTEND", b::SPK_DSA_EXTEND as i64),
++        ("SPK_DSA_EXTRA", b::SPK_DSA_EXTRA as i64),
+         ("SPK_HEAD_SCREEN", b::SPK_HEAD_SCREEN as i64),
+         ("SPK_HEAD_RESCORE", b::SPK_HEAD_RESCORE as i64),
+         ("SPK_HEAD_FULL", b::SPK_HEAD_FULL as i64),
+diff --git a/crates/sparkplug-cuda/include/sparkplug_cuda.h b/crates/sparkplug-cuda/include/sparkplug_cuda.h
+index 96b60ff..9af99bc 100644
+--- a/crates/sparkplug-cuda/include/sparkplug_cuda.h
++++ b/crates/sparkplug-cuda/include/sparkplug_cuda.h
+@@ -293,6 +293,12 @@ typedef struct SpkGdpPrefillArgs {
+  * M2: with from_ctl == 1, start_position is an offset added to ctl->position (0 in the trunk,
+  * j − 1 in draft pass j); with from_ctl == 2, to ctl->prev_position (the window K14 has verified). */
+ enum { SPK_DSA_APPEND = 1, SPK_DSA_TOPK = 2, SPK_DSA_PACKED_NORMS = 4 };
++/* SPK_DSA_EXTEND is a call of its own, for a drafter's pass j >= 1 without an indexer: one row per
++ * entry at ctl->position + start_position (from_ctl = 1, start_position = j − 1). It writes the KV
++ * row from qkv, and into sel, i32 [entries, topk + SPK_DSA_EXTRA], what the entry's commit row
++ * selected — row ctl->commit_row of its `window` rows in x, i32 [entries · window, topk] — then
++ * the positions ctl->position … + j − 1, then −1. */
++enum { SPK_DSA_EXTEND = 8, SPK_DSA_EXTRA = 32 };
+ typedef struct SpkDsaIndexArgs {
+   const void* qkv;  const void* x;  const void* q_idx;
+   SpkWeight wk_wp;  const void* q_norm;  const void* k_norm;
+@@ -306,7 +312,7 @@ typedef struct SpkDsaIndexArgs {
+    * passes the indexer projection through it, idx_dim + idx_heads floats per row, as many rows at
+    * a time as it holds. The reference backend ignores it. */
+   void* scores;  uint32_t scores_stride, scores_rows;
+-  uint32_t entry_rows, reserved;
++  uint32_t entry_rows, window;                        /* window: SPK_DSA_EXTEND */
+ } SpkDsaIndexArgs;
+ 
+ typedef struct SpkSmqaArgs {
+diff --git a/crates/sparkplug-cuda/kernels/k11_dsa.cu b/crates/sparkplug-cuda/kernels/k11_dsa.cu
+index 50af249..66879cd 100644
+--- a/crates/sparkplug-cuda/kernels/k11_dsa.cu
++++ b/crates/sparkplug-cuda/kernels/k11_dsa.cu
+@@ -87,6 +87,7 @@ struct DsaP {
+   float* head_w;            /* [rows, ih] */
+   uint16_t* x_ln;           /* [rows, d] */
+   int32_t* sel;             /* [rows, topk] */
++  const int32_t* from;      /* SPK_DSA_EXTEND: the windows' selections, [entries · window, topk] */
+   float* scores;            /* [group, stride] */
+   const SpkStepCtl* ctl;    /* entry e's at e · ctl_stride */
+   const SpkSlotView* slot;  /* entry e's at e · slot_stride */
+@@ -97,6 +98,7 @@ struct DsaP {
+   uint32_t rows, kv_layer, topk, from_ctl, commit, qh, hd, ih, idim, d;
+   uint32_t stride, first, group;
+   uint32_t span;           /* positions a scan block takes at a time */
++  uint32_t window;         /* SPK_DSA_EXTEND: rows of an entry in `from` */
+ };
+ 
+ /* `per` of a call that is one entry: every row r has r / per = 0 and r % per = r. */
+@@ -199,6 +201,56 @@ __global__ void __launch_bounds__(256) k_dsa_dots_rows(DsaP p) {
+   }
+ }
+ 
++/* Thread tid's share of the KV row at `pos` from its key and value elements: one scale per 128
++ * elements, from the maxima of the group's four warps. */
++__device__ __forceinline__ void put_kv(const DsaP& p, const SpkSlotView* sv, uint64_t pos, uint32_t tid, float ek, float ev, const float (*red)[5]) {
++  const uint32_t hd = p.hd, ng = (hd + 127u) / 128u, g = tid >> 7;
++  float ak = 0.0f, av = 0.0f;
++  for (uint32_t w = g * 4u; w < g * 4u + 4u; w++) {
++    ak = fmaxf(ak, red[w][0]);
++    av = fmaxf(av, red[w][1]);
++  }
++  const float sk = fp8_pow2_scale(ak), svl = fp8_pow2_scale(av);
++  /* The reference rejects a position past the capacity; a kernel can only decline to store. */
++  if (pos >= sv->capacity_tokens || p.kv_layer >= sv->kv_layers) return;
++  uint8_t* row = (uint8_t*)sv->kv_rows[p.kv_layer] + pos * (uint64_t)(2u * hd + 8u * ng);
++  row[tid] = f32_to_e4m3(ek / sk);
++  row[hd + tid] = f32_to_e4m3(ev / svl);
++  if ((tid & 127u) == 0) {
++    float* sc = (float*)(row + 2u * hd);
++    sc[g] = sk;
++    sc[ng + g] = svl;
++  }
++}
++
++/* SPK_DSA_EXTEND: one block per entry. The KV row of a drafter's pass j >= 1, and its selection: what the
++ * entry's commit row selected, then the drafts' positions, in position order like any selection. */
++__global__ void __launch_bounds__(256) k_dsa_extend(DsaP p) {
++  spk_pdl_entry();
++  __shared__ float red[8][5];
++  const uint32_t tid = threadIdx.x, warp = tid >> 5, e = blockIdx.x;
++  const SpkStepCtl* ctl = row_at(p.ctl, p.ctl_stride, e);
++  const uint64_t base = ctl->position;
++  const uint32_t topk = p.topk, slots = topk + SPK_DSA_EXTRA, drafts = (uint32_t)p.start_position + 1u;
++  const uint32_t kept = base < topk ? (uint32_t)base : topk;
++  const int32_t* from = p.from + ((uint64_t)e * p.window + ctl->commit_row) * topk;
++  int32_t* sel = p.sel + (uint64_t)e * slots;
++  for (uint32_t i = tid; i < slots; i += 256u) sel[i] = i < kept ? from[i] : i - kept < drafts ? (int32_t)((uint32_t)base + (i - kept)) : -1;
++  const uint16_t* kvs = p.qkv + ((uint64_t)e * (p.qh + 2u) + p.qh) * p.hd;
++  float ek = 0.0f, ev = 0.0f;
++  if (tid < p.hd) {
++    ek = bf16_to_f32(kvs[tid]);
++    ev = bf16_to_f32(kvs[p.hd + tid]);
++  }
++  const float mk = warp_max(fabsf(ek)), mv = warp_max(fabsf(ev));
++  if ((tid & 31u) == 0) {
++    red[warp][0] = mk;
++    red[warp][1] = mv;
++  }
++  __syncthreads();
++  if (tid < p.hd) put_kv(p, row_at(p.slot, p.slot_stride, e), base + p.start_position, tid, ek, ev, red);
++}
++
+ /* K11 append: one block per row of the group. */
+ __global__ void __launch_bounds__(256) k_dsa_append(DsaP p) {
+   spk_pdl_entry();
+@@ -213,7 +265,7 @@ __global__ void __launch_bounds__(256) k_dsa_append(DsaP p) {
+   const SpkSlotView* sv = row_at(p.slot, p.slot_stride, e);
+   /* The reference rejects a position past the capacity; a kernel can only decline to store. */
+   const bool store = pos < sv->capacity_tokens && p.kv_layer < sv->kv_layers;
+-  const uint32_t hd = p.hd, ng = (hd + 127u) / 128u, d = p.d;
++  const uint32_t hd = p.hd, d = p.d;
+   const uint16_t* xr = p.x + (uint64_t)r * d;
+   const uint16_t* kvs = p.qkv + (uint64_t)r * (p.qh + 2u) * hd + (uint64_t)p.qh * hd;
+ 
+@@ -255,25 +307,7 @@ __global__ void __launch_bounds__(256) k_dsa_append(DsaP p) {
+   __syncthreads();
+ 
+   /* Phase B: the KV row; LayerNorm statistics of the key (reference order) and of x. */
+-  if (tid < hd) {
+-    const uint32_t g = tid >> 7;
+-    float ak = 0.0f, av = 0.0f;
+-    for (uint32_t w = g * 4u; w < g * 4u + 4u; w++) {
+-      ak = fmaxf(ak, red[w][0]);
+-      av = fmaxf(av, red[w][1]);
+-    }
+-    const float sk = fp8_pow2_scale(ak), svl = fp8_pow2_scale(av);
+-    if (store) {
+-      uint8_t* row = (uint8_t*)sv->kv_rows[p.kv_layer] + pos * (uint64_t)(2u * hd + 8u * ng);
+-      row[tid] = f32_to_e4m3(ek / sk);
+-      row[hd + tid] = f32_to_e4m3(ev / svl);
+-      if ((tid & 127u) == 0) {
+-        float* sc = (float*)(row + 2u * hd);
+-        sc[g] = sk;
+-        sc[ng + g] = svl;
+-      }
+-    }
+-  }
++  if (tid < hd) put_kv(p, sv, pos, tid, ek, ev, red);
+   if (tid == 0) {
+     /* In element order, eight loads at a time. */
+     float sum = 0.0f, var = 0.0f, mean = 0.0f;
+@@ -1182,6 +1216,8 @@ extern "C" SpkStatus spk_k_dsa_index(SpkRt* rt, const SpkDsaIndexArgs* a) {
+   p.head_w = (float*)a->head_w;
+   p.x_ln = (uint16_t*)a->x_ln;
+   p.sel = (int32_t*)a->sel;
++  p.from = (const int32_t*)a->x;
++  p.window = a->window;
+   p.scores = (float*)a->scores;
+   p.ctl = a->ctl;
+   p.slot = a->slot;
+@@ -1205,6 +1241,13 @@ extern "C" SpkStatus spk_k_dsa_index(SpkRt* rt, const SpkDsaIndexArgs* a) {
+    * positions of up to 160 bytes, or 128 of up to 260. */
+   p.span = 256u * (a->idx_dim + 4u) <= 40u * 1024u ? 256u : 128u;
+   const uint32_t blocks = commit ? 1u : a->rows;
++  if (a->ops & SPK_DSA_EXTEND) {
++    SPK_REQUIRE(rt, a->ops == SPK_DSA_EXTEND && a->from_ctl == 1u && !commit && (batch ? a->entry_rows : a->rows) == 1u && a->window > 0 && a->start_position < SPK_DSA_EXTRA,
++                "K11: extend takes a row per entry, a window and a draft's position");
++    SPK_REQUIRE(rt, p.qkv && p.from && p.sel && a->topk > 0, "K11: extend: null buffer");
++    spk_launch(rt, k_dsa_extend, a->rows, 256, 0, p);
++    return spk_launched(rt, "K11 dsa_extend");
++  }
+   if (a->ops & SPK_DSA_APPEND) {
+     if (a->wk_wp.format != SPK_FMT_RAW_BF16) return spk_fail(rt, SPK_E_UNSUPPORTED, "K11: wk_wp format %u (the kernel reads RAW_BF16)", a->wk_wp.format);
+     SPK_REQUIRE(rt, a->wk_wp.n == a->idx_dim + a->idx_heads && p.d > 0, "K11: wk_wp must have idx_dim + idx_heads rows");
+diff --git a/crates/sparkplug-cuda/src/shadow.rs b/crates/sparkplug-cuda/src/shadow.rs
+index 1fd25b3..e7ac0db 100644
+--- a/crates/sparkplug-cuda/src/shadow.rs
++++ b/crates/sparkplug-cuda/src/shadow.rs
+@@ -448,6 +448,11 @@ impl ShadowBackend {
+                         _ => self.ctl(a.ctl)?.position,
+                     };
+                 let l = a.kv_layer as usize;
++                if a.ops & SPK_DSA_EXTEND != 0 {
++                    let (kvb, sel) = (kv_row_bytes(a.head_dim) as u64, (a.topk + SPK_DSA_EXTRA) as u64 * 4);
++                    o.push(Out { label: "kv_rows", dev: sv.kv_rows[l] + base * kvb, bytes: kvb, check: Check::Exact });
++                    o.push(Out { label: "sel", dev: a.sel, bytes: sel, check: Check::Exact });
++                }
+                 if a.ops & SPK_DSA_APPEND != 0 {
+                     // State is bit-exact; x_ln is scratch whose LayerNorm sums are trees on the
+                     // device (stored BF16, hence the same bound as the mixer outputs).
+diff --git a/crates/sparkplug-cuda/tests/dsa.rs b/crates/sparkplug-cuda/tests/dsa.rs
+index 5c9e899..8f973c5 100644
+--- a/crates/sparkplug-cuda/tests/dsa.rs
++++ b/crates/sparkplug-cuda/tests/dsa.rs
+@@ -7,8 +7,8 @@
+ #![cfg(feature = "cuda")]
+ 
+ use sparkplug_core::backend::{
+-    smqa_parts_floats, Backend, Dev, KernelCall, MemClass, SpkDsaIndexArgs, SpkSlotView, SpkSmqaArgs, SpkStepCtl, SpkWeight, SPK_DSA_APPEND, SPK_DSA_TOPK,
+-    SPK_ROWS_ALL,
++    smqa_parts_floats, Backend, Dev, KernelCall, MemClass, SpkDsaIndexArgs, SpkSlotView, SpkSmqaArgs, SpkStepCtl, SpkWeight, SPK_DSA_APPEND, SPK_DSA_EXTEND,
++    SPK_DSA_EXTRA, SPK_DSA_TOPK, SPK_ROWS_ALL,
+ };
+ use sparkplug_core::geometry::{index_key_bytes, kv_row_bytes};
+ use sparkplug_core::numerics::{bf16_slice_to_f32, e4m3_to_f32, f32_to_bf16_bytes};
+@@ -348,3 +348,105 @@ fn attention_takes_any_selection_at_any_geometry() {
+         assert!(rep.reference_only().is_empty() && rep.families.get("K12").is_some_and(|f| f.launches == 4));
+     }
+ }
++
++/// `SPK_DSA_EXTEND` for one entry and for two, from a context that top-k holds and from a longer one,
++/// whichever row of the window was committed: the KV row and the extended selection are the
++/// reference's, and K12 attends to the selection, a chunk longer than top-k, within its tolerance.
++#[test]
++fn an_extended_selection_is_exact_and_can_be_attended_to() {
++    const WINDOW: usize = 3;
++    let h = |i: u64| i.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29).wrapping_mul(0xBF58_476D_1CE4_E5B9) >> 40;
++    let bytes = |v: &[i32]| v.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<u8>>();
++    let (mut b, parity) = ShadowBackend::new().expect("backend");
++    let (kvb, qkv_w, slots) = (kv_row_bytes(HD) as usize, ((QH + 2) * HD) as usize, TOPK + SPK_DSA_EXTRA);
++    let qkv: Vec<f32> = (0..2 * qkv_w).map(|i| (h(i as u64) % 2001) as f32 / 1000.0 - 1.0).collect();
++    let qkv = put(&mut b, &f32_to_bf16_bytes(&qkv), MemClass::Scratch);
++    // Each entry's context, the row its window committed, and what the rows of the window selected:
++    // all of a short context; of a long one TOPK positions with a gap at another place in every row.
++    let entries = [(700u64, 2u32), (CAPACITY - 8, 0)];
++    let (mut from, mut ctls, mut views) = (vec![], vec![], vec![]);
++    for (e, &(context, commit_row)) in entries.iter().enumerate() {
++        for r in 0..WINDOW {
++            let gap = context.saturating_sub(TOPK as u64) as i32;
++            from.extend((0..TOPK as i32).map(|i| {
++                if i as u64 >= context {
++                    -1
++                } else if i < 100 * (1 + r as i32) {
++                    i
++                } else {
++                    i + gap
++                }
++            }));
++        }
++        let mut kv: Vec<u8> = (0..CAPACITY as usize * kvb).map(|i| h((i + e) as u64) as u8 & 0xF7).collect();
++        for row in kv.chunks_exact_mut(kvb) {
++            row[2 * HD as usize..].chunks_exact_mut(4).for_each(|s| s.copy_from_slice(&0.0078125f32.to_le_bytes()));
++        }
++        let mut view = SpkSlotView { capacity_tokens: CAPACITY, kv_layers: 1, ..Default::default() };
++        view.kv_rows[0] = put(&mut b, &kv, MemClass::State);
++        views.extend(view.to_bytes());
++        ctls.extend(SpkStepCtl { position: context, commit_row, ..Default::default() }.to_bytes());
++    }
++    let (from, ctl, slot) = (put(&mut b, &bytes(&from), MemClass::Scratch), put(&mut b, &ctls, MemClass::Control), put(&mut b, &views, MemClass::Control));
++    let sel = put(&mut b, &vec![0u8; 2 * slots as usize * 4], MemClass::Scratch);
++    let out = put(&mut b, &vec![0u8; 2 * (QH * HD) as usize * 2], MemClass::Scratch);
++    let parts_floats = smqa_parts_floats(2, slots.div_ceil(32), QH, HD) as u32;
++    let parts = put(&mut b, &vec![0u8; parts_floats as usize * 4], MemClass::Scratch);
++    let mut calls = 0;
++    // Both entries in one call, then each alone.
++    for (first, rows, entry_rows) in [(0u64, 2u32, 1u32), (0, 1, 0), (1, 1, 0)] {
++        let (qkv, sel) = (qkv + first * qkv_w as u64 * 2, sel + first * slots as u64 * 4);
++        let (ctl, slot) = (ctl + first * SpkStepCtl::BYTES as u64, slot + first * SpkSlotView::BYTES as u64);
++        for pass in [1u64, 2, 7] {
++            let extend = SpkDsaIndexArgs {
++                qkv,
++                x: from + first * (WINDOW as u64 * TOPK as u64) * 4,
++                sel,
++                ctl,
++                slot,
++                start_position: pass - 1,
++                ops: SPK_DSA_EXTEND,
++                rows,
++                topk: TOPK,
++                from_ctl: 1,
++                row_sel: SPK_ROWS_ALL,
++                q_heads: QH,
++                head_dim: HD,
++                idx_heads: IH,
++                idx_dim: IDIM,
++                entry_rows,
++                window: WINDOW as u32,
++                ..Default::default()
++            };
++            b.launch(&KernelCall::DsaIndex(&extend)).unwrap();
++            let att = SpkSmqaArgs {
++                qkv,
++                sel,
++                out,
++                slot,
++                rows,
++                heads: QH,
++                head_dim: HD,
++                topk: slots,
++                row_sel: SPK_ROWS_ALL,
++                parts,
++                parts_floats,
++                entry_rows,
++                ..Default::default()
++            };
++            b.launch(&KernelCall::SmqaAttend(&att)).unwrap();
++            calls += 1;
++            for e in 0..rows as usize {
++                let (context, _) = entries[first as usize + e];
++                let got = read(&mut b, sel + (e * slots as usize * 4) as u64, slots as u64 * 4);
++                let got: Vec<i32> = got.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).filter(|&p| p >= 0).collect();
++                assert_eq!(got.len() as u64, context.min(TOPK as u64) + pass, "entry {e}, pass {pass}");
++                assert!(got.windows(2).all(|w| w[0] < w[1]) && got.ends_with(&(0..pass).map(|i| (context + i) as i32).collect::<Vec<_>>()));
++            }
++        }
++    }
++    let rep = parity.snapshot();
++    eprintln!("{}", rep.table());
++    assert!(rep.failures.is_empty(), "{} parity failures, first:\n{}", rep.failed, rep.failures.join("\n"));
++    assert!(rep.reference_only().is_empty() && ["K11", "K12"].iter().all(|f| rep.families.get(*f).is_some_and(|f| f.launches == calls)));
++}
+diff --git a/crates/sparkplug-models/src/hybrid.rs b/crates/sparkplug-models/src/hybrid.rs
+index ae1106f..7b982bf 100644
+--- a/crates/sparkplug-models/src/hybrid.rs
++++ b/crates/sparkplug-models/src/hybrid.rs
+@@ -467,6 +467,8 @@ impl ModelArch for HybridArch {
+             // writes goes to trunk scratch that is free by then.
+             let e = entries as u64;
+             add("mtp_row", e * MTP_ROWS as u64 * dm * BF16);
++            // The selection of a draft pass that has no indexer (`reuse_draft_selection`).
++            add("mtp_sel", e * (d.idx_topk + SPK_DSA_EXTRA) as u64 * 4);
+             add("mtp_logits", e * mtp.shortlist as u64 * F32);
+             if self.screen {
+                 // The draft head's own screen (lever L1, `enable_draft_screen`): a row of
+@@ -635,6 +637,7 @@ impl ModelArch for HybridArch {
+             approx: opt("approx"),
+             step_rows: scratch.buffers.get("logits").map(|b| (b.bytes / (self.dims.vocab as u64 * F32)) as u32).unwrap_or(1),
+             mtp_row: opt("mtp_row"),
++            mtp_sel: opt("mtp_sel"),
+             mtp_logits: opt("mtp_logits"),
+             mtp_approx: opt("mtp_approx"),
+             mtp_cand_ids: opt("mtp_cand_ids"),
+@@ -652,6 +655,7 @@ impl ModelArch for HybridArch {
+             q2,
+             screen: None,
+             draft_screen: None,
++            reuse_selection: false,
+             dual: false,
+             bufs,
+             control: scratch.control,
+@@ -820,6 +824,8 @@ struct Bufs {
+     /// Five blocks of one row per entry: the commit row's residual after attention, its block
+     /// input, a draft pass's output, and the two normed inputs of the drafter's FFN.
+     mtp_row: Dev,
++    /// i32 `[entries, topk + SPK_DSA_EXTRA]`.
++    mtp_sel: Dev,
+     mtp_logits: Dev,
+     /// The draft screen's approximate logits (rows at the device's pitch) and candidates.
+     mtp_approx: Dev,
+@@ -848,6 +854,8 @@ struct BoundHybrid {
+     screen: Option<Screen>,
+     /// The draft head's screen (lever L1) as the engine enabled it.
+     draft_screen: Option<Screen>,
++    /// The drafter's passes j ≥ 1 take pass 0's selection and the drafts since (`SPK_DSA_EXTEND`).
++    reuse_selection: bool,
+     /// Dual stream (ADR-013 §3): a step's MoE blocks run their routed experts on the side lane.
+     dual: bool,
+     bufs: Bufs,
+@@ -1247,7 +1255,7 @@ impl BoundHybrid {
+                 self.dsa_index(sink, pass, pass.at(), &attn, SPK_DSA_APPEND)?;
+                 self.linear(sink, pass, *wq_b, b.x_ln, b.q_idx, Epi::None)?;
+                 self.dsa_index(sink, pass, pass.at(), &attn, SPK_DSA_TOPK)?;
+-                self.attend(sink, pass, *kv_layer)?;
++                self.attend(sink, pass, *kv_layer, (b.sel, dm.idx_topk))?;
+                 self.linear(sink, pass, *o_proj, b.attn, b.upd, Epi::None)
+             }
+         }
+@@ -1286,19 +1294,19 @@ impl BoundHybrid {
+             scores_stride: b.score_stride,
+             scores_rows: SCORE_ROWS,
+             entry_rows: pass.entry_rows(),
+-            reserved: 0,
++            window: 0,
+         };
+         sink.launch(&KernelCall::DsaIndex(&idx))?;
+         Ok(())
+     }
+ 
+-    /// K12 over `pass.rows()` rows: the queries from `qkv`, the selection from `sel`, the result
+-    /// into `attn`.
+-    fn attend(&self, sink: &mut dyn Backend, pass: Pass, kv_layer: u32) -> Result<(), ArchError> {
++    /// K12 over `pass.rows()` rows: the queries from `qkv`, the selection of `topk` slots a row from
++    /// `sel`, the result into `attn`.
++    fn attend(&self, sink: &mut dyn Backend, pass: Pass, kv_layer: u32, (sel, topk): (Dev, u32)) -> Result<(), ArchError> {
+         let (b, c, dm) = (&self.bufs, &self.control, &self.dims);
+         let att = SpkSmqaArgs {
+             qkv: b.qkv,
+-            sel: b.sel,
++            sel,
+             out: b.attn,
+             ctl: pass.ctl(c),
+             slot: c.slot,
+@@ -1306,7 +1314,7 @@ impl BoundHybrid {
+             kv_layer,
+             heads: dm.attn_heads,
+             head_dim: dm.head_dim,
+-            topk: dm.idx_topk,
++            topk,
+             row_sel: pass.row_sel(),
+             parts: b.attn_parts,
+             parts_floats: b.attn_parts_floats,
+@@ -1496,10 +1504,43 @@ impl BoundHybrid {
+         let b = &self.bufs;
+         self.linear(sink, pass, m.wq_b, b.x_ln, b.q_idx, Epi::None)?;
+         self.dsa_index(sink, pass, at, &self.mtp_attn(m), SPK_DSA_TOPK)?;
+-        self.attend(sink, pass, m.kv_layer)?;
++        self.attend(sink, pass, m.kv_layer, (b.sel, self.dims.idx_topk))?;
+         self.linear(sink, pass, m.o_proj, b.attn, b.xb, Epi::Add(b.upd))
+     }
+ 
++    /// The attention of draft pass `j ≥ 1` without an indexer, from the block's input in `upd`: K11 writes the KV
++    /// row and extends what the commit row of the entry's `window` rows selected by the drafts so far.
++    /// The key it leaves out is of a position the next window's pass writes before anything reads it.
++    fn mtp_attend_extended(&self, m: &MtpW, one: Pass, window: u32, j: u8, sink: &mut dyn Backend) -> Result<(), ArchError> {
++        let (b, c, dm) = (&self.bufs, &self.control, &self.dims);
++        self.norm(sink, one.rows(), b.upd, m.attn_norm, b.xa)?;
++        self.linear(sink, one, m.qkv, b.xa, b.qkv, Epi::None)?;
++        let a = SpkDsaIndexArgs {
++            qkv: b.qkv,
++            x: b.sel,
++            sel: b.mtp_sel,
++            ctl: c.ctl,
++            slot: c.slot,
++            start_position: j as u64 - 1,
++            ops: SPK_DSA_EXTEND,
++            rows: one.rows(),
++            kv_layer: m.kv_layer,
++            topk: dm.idx_topk,
++            from_ctl: 1,
++            row_sel: SPK_ROWS_ALL,
++            q_heads: dm.attn_heads,
++            head_dim: dm.head_dim,
++            idx_heads: dm.idx_heads,
++            idx_dim: dm.idx_dim,
++            entry_rows: one.entry_rows(),
++            window,
++            ..Default::default()
++        };
++        sink.launch(&KernelCall::DsaIndex(&a))?;
++        self.attend(sink, one, m.kv_layer, (b.mtp_sel, dm.idx_topk + SPK_DSA_EXTRA))?;
++        self.linear(sink, one, m.o_proj, b.attn, b.xb, Epi::Add(b.upd))
++    }
++
+     /// Block `i` of `mtp_row`: a row per entry of `one`.
+     fn mtp_rows(&self, one: Pass, i: u32) -> Dev {
+         self.bufs.mtp_row + bf16_rows(i * one.entries(), self.dims.d_model)
+@@ -1586,13 +1627,16 @@ impl BoundHybrid {
+     /// Drafts `1 … n − 1`, after K14 advanced the control block: pass `j` pairs the previous
+     /// pass's normed output (`xa`) with the embedding of draft `j − 1` (`window_ids[j]`) at position
+     /// `ctl->position + j − 1`. The KV rows it writes are beyond the context: the next window's
+-    /// pass writes them again from what was sampled.
+-    fn mtp_more_drafts(&self, m: &MtpW, one: Pass, n: u8, sink: &mut dyn Backend) -> Result<(), ArchError> {
++    /// pass writes them again from what was sampled. The windows had `window` rows.
++    fn mtp_more_drafts(&self, m: &MtpW, one: Pass, window: u32, n: u8, sink: &mut dyn Backend) -> Result<(), ArchError> {
+         let b = &self.bufs;
+         for j in 1..n {
+             let at = KvAt::FromCtl(j as u64 - 1);
+             self.mtp_input(m, one, self.ctl_field(SpkStepCtl::window_id_offset(j as usize)), b.xa, sink)?;
+             let attention = |sink: &mut dyn Backend| -> Result<(), ArchError> {
++                if self.reuse_selection {
++                    return self.mtp_attend_extended(m, one, window, j, sink);
++                }
+                 self.mtp_kv(m, one, at, sink)?;
+                 self.mtp_attend(m, one, at, sink)
+             };
+@@ -1655,7 +1699,7 @@ impl BoundHybrid {
+                 self.mtp_ffn(m, one, r1, h, &|_| Ok(()), sink)?;
+             }
+             self.mtp_head(m, one, 0, sink)?;
+-            self.mtp_more_drafts(m, one, drafts, sink)?;
++            self.mtp_more_drafts(m, one, pass.rows() / pass.entries(), drafts, sink)?;
+         }
+         Ok(())
+     }
+@@ -1717,6 +1761,11 @@ impl BoundArch for BoundHybrid {
+         fits
+     }
+ 
++    fn reuse_draft_selection(&mut self) -> bool {
++        self.reuse_selection = self.mtp.is_some();
++        self.reuse_selection
++    }
++
+     fn enable_dual_stream(&mut self) -> bool {
+         self.dual = self.blocks.iter().any(|blk| matches!(blk.ffn, FfnW::Moe(_)) && blk.ffn_rn.is_some());
+         self.dual
+diff --git a/crates/sparkplug-models/tests/common/mod.rs b/crates/sparkplug-models/tests/common/mod.rs
+index b7e6c8c..29ffbee 100644
+--- a/crates/sparkplug-models/tests/common/mod.rs
++++ b/crates/sparkplug-models/tests/common/mod.rs
+@@ -62,6 +62,8 @@ pub struct RigOptions {
+     /// `EngineConfig::dual_stream`, and where the backend logs its lanes (`log_lanes`).
+     pub dual_stream: bool,
+     pub lanes: Option<LaneLog>,
++    /// `EngineConfig::reuse_draft_selection`: drafter passes after the first without an indexer.
++    pub reuse_draft_selection: bool,
+     /// The architecture's windows (version 1's), and the rows of one the backend says it computes
+     /// exactly (`None`: what the reference backend says).
+     pub window: WindowLimits,
+@@ -92,6 +94,7 @@ impl Default for RigOptions {
+             full_k_batch: 8,
+             dual_stream: EngineConfig::default().dual_stream,
+             lanes: None,
++            reuse_draft_selection: false,
+             window: WindowLimits::V1,
+             window_rows: None,
+         }
+@@ -150,6 +153,7 @@ pub fn rig_with(o: RigOptions) -> Rig {
+         step_batch: o.step_batch,
+         full_k_batch: o.full_k_batch,
+         dual_stream: o.dual_stream,
++        reuse_draft_selection: o.reuse_draft_selection,
+         ..Default::default()
+     };
+     if let Some(c) = o.max_concurrency {
+diff --git a/crates/sparkplug-models/tests/speculation.rs b/crates/sparkplug-models/tests/speculation.rs
+index afaf899..0ce584a 100644
+--- a/crates/sparkplug-models/tests/speculation.rs
++++ b/crates/sparkplug-models/tests/speculation.rs
+@@ -13,6 +13,7 @@ use std::sync::Arc;
+ 
+ use common::Draft::{Natural, Right, Wrong};
+ use common::*;
++use sparkplug_core::arch::WindowLimits;
+ use sparkplug_core::backend::KernelCall;
+ use sparkplug_core::engine::{emitted_tokens, finish_reason, Event, FinishReason, GenerateRequest};
+ use sparkplug_core::ids::{Position, RecipeId, TokenId};
+@@ -62,15 +63,25 @@ fn x1_k1_and_k2_emit_the_tokens_of_k0() {
+ }
+ 
+ /// X-2: whatever the drafts — all accepted, all rejected, or any mix — the tokens are those of
+-/// K = 0, and the steps commit what verification says.
++/// K = 0, and the steps commit what verification says; also when a second draft reuses the first
++/// one's selection.
+ #[test]
+ fn x2_scripted_drafts_never_change_the_tokens() {
+     let base = k0();
+     for len in [9, 70] {
+         let prompt = long_prompt(&base, len);
+         let want = base.greedy(&prompt, 31);
+-        for (k, pattern) in [(2, ALL_RIGHT), (2, ALL_WRONG), (2, MIXED), (1, ALL_RIGHT), (1, MIXED)] {
+-            let (r, script) = scripted_rig(k, RigOptions::default());
++        for (k, pattern, reuse_draft_selection) in [
++            (2, ALL_RIGHT, false),
++            (2, ALL_WRONG, false),
++            (2, MIXED, false),
++            (1, ALL_RIGHT, false),
++            (1, MIXED, false),
++            (2, ALL_RIGHT, true),
++            (2, ALL_WRONG, true),
++            (2, MIXED, true),
++        ] {
++            let (r, script) = scripted_rig(k, RigOptions { reuse_draft_selection, ..Default::default() });
+             script.set(len, &want, pattern);
+             let ev = r.run(GenerateRequest::greedy(prompt.clone(), 31));
+             assert_eq!(emitted_tokens(&ev), want, "prompt of {len}, K = {k}, {pattern:?}");
+@@ -155,21 +166,22 @@ fn slot_state(r: &Rig, script: &DraftScript) -> SlotState {
+ 
+ /// X-4 (rollback, I6): after a run whose windows were rolled back again and again, the committed
+ /// KV rows, indexer keys and GDP state are byte for byte those of a run that never drafted a
+-/// wrong token — rows written past a commit row are rewritten before anything reads them.
++/// wrong token — rows written past a commit row are rewritten before anything reads them. So are
++/// the indexer keys that a pass with a reused selection does not write.
+ #[test]
+ fn x4_rolled_back_rows_leave_no_trace() {
+     let base = k0();
+     let prompt = long_prompt(&base, 50);
+     let want = base.greedy(&prompt, 33);
+-    let state = |pattern: &[[Draft; 2]]| {
+-        let (r, script) = scripted_rig(2, RigOptions::default());
++    let state = |pattern: &[[Draft; 2]], reuse_draft_selection: bool| {
++        let (r, script) = scripted_rig(2, RigOptions { reuse_draft_selection, ..Default::default() });
+         script.set(prompt.len(), &want, pattern);
+         assert_eq!(r.greedy(&prompt, 33), want);
+         slot_state(&r, &script)
+     };
+-    let (right, wrong, mixed) = (state(ALL_RIGHT), state(ALL_WRONG), state(MIXED));
++    let right = state(ALL_RIGHT, false);
+     assert_eq!(right.context_len, (prompt.len() + want.len() - 1) as Position);
+-    for other in [&wrong, &mixed] {
++    for other in &[state(ALL_WRONG, false), state(MIXED, false), state(ALL_RIGHT, true), state(ALL_WRONG, true), state(MIXED, true)] {
+         assert_eq!(other.context_len, right.context_len);
+         assert!(other.trunk == right.trunk, "trunk KV rows and indexer keys");
+         assert!(other.gdp == right.gdp, "GDP state");
+@@ -431,12 +443,17 @@ fn x13_two_slots_speculate_side_by_side() {
+ /// would, and the KV rows each leaves are those of a prefill of its conversation.
+ #[test]
+ fn x14_every_batch_size_speculates() {
++    x14_three_slots(false);
++    x14_three_slots(true);
++}
++
++fn x14_three_slots(reuse_draft_selection: bool) {
+     let base = k0();
+     let prompts = [long_prompt(&base, 70), base.prompt("a completely different second request about foxes"), long_prompt(&base, 33)];
+     let budgets = [40u32, 40, 8];
+     let truths: Vec<Vec<TokenId>> = (0..3).map(|i| emitted_tokens(&k0().run(fixed(&prompts[i], budgets[i])))).collect();
+     let on = Arc::new(AtomicBool::new(true));
+-    let (r, script) = scripted_rig(2, RigOptions { slots: 3, pause_on: Some(armed(&on, prefill_start())), ..Default::default() });
++    let (r, script) = scripted_rig(2, RigOptions { slots: 3, reuse_draft_selection, pause_on: Some(armed(&on, prefill_start())), ..Default::default() });
+     for i in 0..3 {
+         script.set_slot(i as u32, prompts[i].len(), &truths[i], ALL_RIGHT);
+     }
+@@ -501,14 +518,17 @@ fn x15_gx1_32_prompts_of_256_tokens() {
+ /// for each further one, 6 to keep its KV rows only — and K14 is launched twice, sampling before
+ /// the drafter's rows and verification after them, whenever a drafter runs. Without one a program
+ /// is launch for launch what it is at K = 0. In the dual-stream order (the default) a draft takes
+-/// one call more: the FFN's two reads are two K02 launches, one on each lane.
++/// one call more: the FFN's two reads are two K02 launches, one on each lane. A further draft that
++/// reuses the selection takes two calls less: one K11 in place of two, and no K03 for the query.
+ #[test]
+ fn x16_the_drafter_adds_a_known_number_of_launches() {
+-    x16_launches(false);
+-    x16_launches(true);
++    for reuse_draft_selection in [false, true] {
++        x16_launches(false, reuse_draft_selection);
++        x16_launches(true, reuse_draft_selection);
++    }
+ }
+ 
+-fn x16_launches(dual_stream: bool) {
++fn x16_launches(dual_stream: bool, reuse_draft_selection: bool) {
+     // Launcher calls per program: a program of the trunk starts with K01 into the wide residual.
+     let counted = |k: u8| {
+         let programs = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+@@ -521,7 +541,7 @@ fn x16_launches(dual_stream: bool) {
+             *p.last_mut().unwrap() += 1;
+             false
+         });
+-        let (r, script) = scripted_rig(k, RigOptions { pause_on: Some(count), dual_stream, ..Default::default() });
++        let (r, script) = scripted_rig(k, RigOptions { pause_on: Some(count), dual_stream, reuse_draft_selection, ..Default::default() });
+         (r, script, programs)
+     };
+     let (base, _, k0) = counted(0);
+@@ -536,6 +556,7 @@ fn x16_launches(dual_stream: bool) {
+     script.set(prompt.len(), &want, ALL_WRONG);
+     assert_eq!(emitted_tokens(&r.run(fixed(&prompt, 9))), want);
+     let (draft0, draft, track, k14) = if dual_stream { (22, 20, 6, 1) } else { (21, 19, 6, 1) };
++    let draft = if reuse_draft_selection { draft - 2 } else { draft };
+     let want_calls = [
+         // The prefill pass keeps the drafter's KV rows too.
+         vec![prefill + track],
+@@ -546,7 +567,7 @@ fn x16_launches(dual_stream: bool) {
+         vec![step + k14 + track; 2],
+     ]
+     .concat();
+-    assert_eq!(*k2.lock().unwrap(), want_calls, "dual stream {dual_stream}");
++    assert_eq!(*k2.lock().unwrap(), want_calls, "dual stream {dual_stream}, reuse {reuse_draft_selection}");
+ }
+ 
+ /// X-17 (lever L1): with the draft screen on (the default) the drafter reads its head through a
+@@ -687,3 +708,34 @@ fn x19_a_request_gets_the_same_drafts_alone_and_beside_another() {
+         assert_eq!(beside.of(i as u32), alone.of(0), "request {i}");
+     }
+ }
++
++/// X-20 (`reuse_draft_selection`): passes j ≥ 1 without an indexer draft what they draft with one
++/// for as long as they see no more positions than the indexer selects, since both then attend to all
++/// of them. Beyond that a draft may differ, and the tokens still do not.
++#[test]
++fn x20_a_reused_selection_changes_no_draft_within_top_k() {
++    let topk = sparkplug_format::fixture::IDX_TOPK as u64;
++    let base = k0();
++    let prompt = long_prompt(&base, 3);
++    let want = emitted_tokens(&base.run(fixed(&prompt, 60)));
++    let mut differ = false;
++    for k in [2u8, 5] {
++        let run = |reuse_draft_selection: bool| {
++            let (drafts, script) = (DraftLog::default(), DraftScript::default());
++            script.set(prompt.len(), &want, &[[Wrong, Wrong], [Right, Natural], [Natural, Natural]]);
++            let window = WindowLimits::for_k(k).unwrap();
++            let r = rig_with(RigOptions { default_k: k, reuse_draft_selection, window, after: Some(drafts.hook(script.hook())), ..Default::default() });
++            assert_eq!(emitted_tokens(&r.run(fixed(&prompt, 60))), want, "K = {k}, reuse {reuse_draft_selection}");
++            drafts.of(0)
++        };
++        let (with, without) = (run(true), run(false));
++        // Draft j's pass runs at position + j − 1 and sees the positions up to its own.
++        let within = |d: &std::collections::BTreeMap<(Position, u64), TokenId>| {
++            d.iter().filter(|(at, _)| at.0 + at.1 <= topk).map(|(&at, &t)| (at, t)).collect::<Vec<_>>()
++        };
++        assert_eq!(within(&with), within(&without), "K = {k}");
++        assert!(within(&with).iter().filter(|(at, _)| at.1 > 0).count() >= 8, "{:?}", within(&with));
++        differ |= with != without;
++    }
++    assert!(differ, "beyond top-k the reused selection is another one, and shows in some draft");
++}

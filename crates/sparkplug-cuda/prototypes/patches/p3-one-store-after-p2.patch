@@ -1,0 +1,711 @@
+P3, as p3-one-store.patch, on top of the three P2 patches (one line of the trunk and the length of the constants'
+array in build.rs differ). Base: main 83323cb with p2-1, p2-2 and p2-3.
+
+diff --git a/crates/sparkplug-core/src/backend.rs b/crates/sparkplug-core/src/backend.rs
+index e139831..497a4db 100644
+--- a/crates/sparkplug-core/src/backend.rs
++++ b/crates/sparkplug-core/src/backend.rs
+@@ -63,6 +63,12 @@ pub const SPK_RN_PAIR: u32 = 16;
+ /// row (`SPK_EPI_F32`) and `update` a BF16 one, added in f32 and rounded once — what a K03 launch
+ /// with `SPK_EPI_ADD_BF16` would have stored. The two addends may come from different lanes.
+ pub const SPK_RN_SUM: u32 = 32;
++/// With `SPK_RN_WRITE`: the reads see the streams as written, but the streams are not stored. A later
++/// launch writes the same update again (`SPK_RN_CARRY`), or nothing reads the streams any more.
++pub const SPK_RN_HOLD: u32 = 64;
++/// With `SPK_RN_WRITE`: first the update an earlier launch held back, `carry`, with that launch's
++/// gains, then `update`: two writes, each rounded, and one store.
++pub const SPK_RN_CARRY: u32 = 128;
+ 
+ pub const SPK_EPI_NONE: u32 = 0;
+ pub const SPK_EPI_CLAMPED_RELU2_BF16: u32 = 1;
+@@ -541,6 +547,10 @@ pub struct SpkResidNormArgs {
+     pub ops: u32,
+     pub rows: u32,
+     pub d_model: u32,
++    /// `SPK_RN_CARRY`: BF16 [rows, d], and the gains of the write that was held back.
++    pub carry: Dev,
++    pub carry_gain: [f32; 3],
++    pub carry_retain: [f32; 3],
+ }
+ 
+ /// K03 / K04 arguments.
+@@ -866,7 +876,26 @@ pub fn abi_layout() -> AbiLayout {
+         layout!(
+             SpkResidNormArgs,
+             "SpkResidNormArgs",
+-            [streams, update, out_a, out_b, plain_in, write_gain, retain, read_a, read_b, weight_a, weight_b, eps, ops, rows, d_model]
++            [
++                streams,
++                update,
++                out_a,
++                out_b,
++                plain_in,
++                write_gain,
++                retain,
++                read_a,
++                read_b,
++                weight_a,
++                weight_b,
++                eps,
++                ops,
++                rows,
++                d_model,
++                carry,
++                carry_gain,
++                carry_retain
++            ]
+         ),
+         layout!(SpkLinearArgs, "SpkLinearArgs", [w, x, y, add, ctl, wht_sign_mask, clamp, epilogue, rows, row_sel, ksplit, skip_below]),
+         layout!(
+diff --git a/crates/sparkplug-core/src/reference/k02.rs b/crates/sparkplug-core/src/reference/k02.rs
+index 4e82eb7..97071c2 100644
+--- a/crates/sparkplug-core/src/reference/k02.rs
++++ b/crates/sparkplug-core/src/reference/k02.rs
+@@ -1,7 +1,7 @@
+ //! K02 `resid_norm`: wide-residual write, read mix and RMSNorm, fused (CUDA_KERNELS.md K02).
+ use super::common::{invalid, rms_norm};
+ use super::Mem;
+-use crate::backend::{SpkResidNormArgs, SPK_RN_PAIR, SPK_RN_PLAIN, SPK_RN_READ_A, SPK_RN_READ_B, SPK_RN_SUM, SPK_RN_WRITE};
++use crate::backend::{SpkResidNormArgs, SPK_RN_CARRY, SPK_RN_HOLD, SPK_RN_PAIR, SPK_RN_PLAIN, SPK_RN_READ_A, SPK_RN_READ_B, SPK_RN_SUM, SPK_RN_WRITE};
+ use crate::error::BackendError;
+ use crate::numerics::round_bf16;
+ 
+@@ -35,23 +35,34 @@ pub fn resid_norm(m: &mut Mem, a: &SpkResidNormArgs) -> Result<(), BackendError>
+     if a.ops & SPK_RN_SUM != 0 && a.ops & SPK_RN_WRITE == 0 {
+         return invalid("resid_norm: SUM goes with WRITE only");
+     }
++    if a.ops & (SPK_RN_HOLD | SPK_RN_CARRY) != 0 && a.ops & SPK_RN_WRITE == 0 {
++        return invalid("resid_norm: HOLD and CARRY go with WRITE only");
++    }
+     let wa = if a.ops & SPK_RN_READ_A != 0 { m.bf16(a.weight_a, d)? } else { vec![] };
+     let wb = if a.ops & SPK_RN_READ_B != 0 { m.bf16(a.weight_b, d)? } else { vec![] };
+     for r in 0..rows as u64 {
+         let base = a.streams + r * 3 * rb;
+         let mut st = m.bf16(base, 3 * d)?;
++        let write = |st: &mut [f32], u: &[f32], gain: &[f32; 3], retain: &[f32; 3]| {
++            for s in 0..3 {
++                for i in 0..d {
++                    st[s * d + i] = round_bf16(st[s * d + i] * retain[s] + gain[s] * u[i]);
++                }
++            }
++        };
+         if a.ops & SPK_RN_WRITE != 0 {
++            if a.ops & SPK_RN_CARRY != 0 {
++                write(&mut st, &m.bf16(a.carry + r * rb, d)?, &a.carry_gain, &a.carry_retain);
++            }
+             let mut u = m.bf16(a.update + r * rb, d)?;
+             if a.ops & SPK_RN_SUM != 0 {
+                 let v = m.f32s(a.plain_in + r * 2 * rb, d)?;
+                 u.iter_mut().zip(&v).for_each(|(u, v)| *u = round_bf16(v + *u));
+             }
+-            for s in 0..3 {
+-                for i in 0..d {
+-                    st[s * d + i] = round_bf16(st[s * d + i] * a.retain[s] + a.write_gain[s] * u[i]);
+-                }
++            write(&mut st, &u, &a.write_gain, &a.retain);
++            if a.ops & SPK_RN_HOLD == 0 {
++                m.put_bf16(base, &st)?;
+             }
+-            m.put_bf16(base, &st)?;
+         }
+         let read = |g: &[f32; 3]| -> Vec<f32> { (0..d).map(|i| g[0] * st[i] + g[1] * st[d + i] + g[2] * st[2 * d + i]).collect() };
+         if a.ops & SPK_RN_READ_A != 0 {
+diff --git a/crates/sparkplug-core/src/reference/tests.rs b/crates/sparkplug-core/src/reference/tests.rs
+index 960a93b..2520576 100644
+--- a/crates/sparkplug-core/src/reference/tests.rs
++++ b/crates/sparkplug-core/src/reference/tests.rs
+@@ -118,6 +118,74 @@ fn k02_sum_writes_what_add_bf16_would_have_stored() {
+     assert!(b.launch(&KernelCall::ResidNorm(&SpkResidNormArgs { ops: SPK_RN_SUM | SPK_RN_READ_A, ..a })).is_err());
+ }
+ 
++/// Two writes with a store each, or the first held back and carried by the second launch: the same
++/// reads and the same streams, bit for bit. Each write rounds, so the two updates cannot be summed.
++#[test]
++fn k02_a_held_write_is_made_by_the_launch_that_carries_it() {
++    const D: usize = 64;
++    const ROWS: usize = 3;
++    let noise = |seed: usize, n: usize| -> Vec<f32> { (0..n).map(|i| (((i + seed) * 7919 % 2003) as f32 / 1001.0 - 1.0) * 1.7).collect() };
++    let run = |first: u32, second: u32| {
++        let mut b = ReferenceBackend::new();
++        let start = noise(1, ROWS * 3 * D);
++        let streams = bf16_buf(&mut b, &start);
++        let (mixer, ffn) = (bf16_buf(&mut b, &noise(500, ROWS * D)), bf16_buf(&mut b, &noise(900, ROWS * D)));
++        let (wa, wb) = (bf16_buf(&mut b, &noise(40, D)), bf16_buf(&mut b, &noise(70, D)));
++        let outs: Vec<Dev> = (0..3).map(|_| buf(&mut b, (ROWS * D * 2) as u64)).collect();
++        let one = SpkResidNormArgs {
++            streams,
++            update: mixer,
++            out_a: outs[0],
++            write_gain: [0.7, 0.21, 0.05],
++            retain: [0.95, 0.83, 0.99],
++            read_a: [0.5, 0.3, 0.2],
++            weight_a: wa,
++            eps: 1e-6,
++            ops: SPK_RN_WRITE | SPK_RN_READ_A | first,
++            rows: ROWS as u32,
++            d_model: D as u32,
++            ..Default::default()
++        };
++        b.launch(&KernelCall::ResidNorm(&one)).unwrap();
++        let between = b.mem().bf16(streams, ROWS * 3 * D).unwrap();
++        let two = SpkResidNormArgs {
++            update: ffn,
++            out_a: outs[1],
++            out_b: outs[2],
++            write_gain: [1.3, 0.4, 0.11],
++            retain: [0.92, 0.97, 0.91],
++            read_a: [0.2, 0.9, 0.4],
++            read_b: [0.1, 0.2, 0.7],
++            weight_b: wb,
++            ops: SPK_RN_WRITE | SPK_RN_READ_A | SPK_RN_READ_B | second,
++            carry: if second & SPK_RN_CARRY != 0 { mixer } else { 0 },
++            carry_gain: one.write_gain,
++            carry_retain: one.retain,
++            ..one
++        };
++        b.launch(&KernelCall::ResidNorm(&two)).unwrap();
++        let reads: Vec<Vec<f32>> = outs.iter().map(|o| b.mem().bf16(*o, ROWS * D).unwrap()).collect();
++        let bf16 = |v: &[f32]| -> Vec<f32> { v.iter().map(|x| crate::numerics::round_bf16(*x)).collect() };
++        (between == bf16(&start), b.mem().bf16(streams, ROWS * 3 * D).unwrap(), reads)
++    };
++    let (untouched, streams, reads) = run(0, 0);
++    assert!(!untouched);
++    let (untouched, s, r) = run(SPK_RN_HOLD, SPK_RN_CARRY);
++    assert!(untouched, "a held write reached the streams");
++    assert_eq!((&s, &r), (&streams, &reads));
++    // Held to the end, the reads still are what they were.
++    let (_, s, r) = run(SPK_RN_HOLD, SPK_RN_CARRY | SPK_RN_HOLD);
++    assert!(s != streams && r == reads);
++    // Forgotten, the second read shows it.
++    assert_ne!(run(SPK_RN_HOLD, 0).2[1], reads[1]);
++    let mut b = ReferenceBackend::new();
++    let (streams, w, out) = (bf16_buf(&mut b, &[1.0; 6]), bf16_buf(&mut b, &[1.0; 2]), buf(&mut b, 4));
++    for bit in [SPK_RN_HOLD, SPK_RN_CARRY] {
++        let a = SpkResidNormArgs { streams, out_a: out, weight_a: w, carry: w, ops: SPK_RN_READ_A | bit, rows: 1, d_model: 2, ..Default::default() };
++        assert!(b.launch(&KernelCall::ResidNorm(&a)).is_err(), "bit {bit} goes with WRITE only");
++    }
++}
++
+ #[test]
+ fn k03_linear_epilogues() {
+     let mut b = ReferenceBackend::new();
+diff --git a/crates/sparkplug-cuda/build.rs b/crates/sparkplug-cuda/build.rs
+index b52233f..238f617 100644
+--- a/crates/sparkplug-cuda/build.rs
++++ b/crates/sparkplug-cuda/build.rs
+@@ -41,7 +41,7 @@ fn main() {
+     }
+     use sparkplug_core::backend as b;
+     use sparkplug_core::weights::TensorFormat as f;
+-    let constants: [(&str, i64); 59] = [
++    let constants: [(&str, i64); 61] = [
+         ("SPK_ABI_VERSION", b::SPK_ABI_VERSION as i64),
+         ("SPK_OK", b::SPK_OK as i64),
+         ("SPK_E_CUDA", b::SPK_E_CUDA as i64),
+@@ -70,6 +70,8 @@ fn main() {
+         ("SPK_RN_PLAIN", b::SPK_RN_PLAIN as i64),
+         ("SPK_RN_PAIR", b::SPK_RN_PAIR as i64),
+         ("SPK_RN_SUM", b::SPK_RN_SUM as i64),
++        ("SPK_RN_HOLD", b::SPK_RN_HOLD as i64),
++        ("SPK_RN_CARRY", b::SPK_RN_CARRY as i64),
+         ("SPK_EPI_NONE", b::SPK_EPI_NONE as i64),
+         ("SPK_EPI_CLAMPED_RELU2_BF16", b::SPK_EPI_CLAMPED_RELU2_BF16 as i64),
+         ("SPK_EPI_ADD_BF16", b::SPK_EPI_ADD_BF16 as i64),
+diff --git a/crates/sparkplug-cuda/include/sparkplug_cuda.h b/crates/sparkplug-cuda/include/sparkplug_cuda.h
+index d7b5242..d64ded8 100644
+--- a/crates/sparkplug-cuda/include/sparkplug_cuda.h
++++ b/crates/sparkplug-cuda/include/sparkplug_cuda.h
+@@ -211,8 +211,11 @@ typedef struct SpkEmbedGatherArgs {
+  * `weight_b` and the two normed rows are stored side by side: out_a[r] = [norm_a(plain_in[r]) ‖
+  * norm_b(update[r])], 2 · d_model values per row (the input of the drafter's `eagle`).
+  * SPK_RN_SUM goes with SPK_RN_WRITE: the update of row r is BF16(plain_in[r] + update[r]), with
+- * plain_in f32 rows, added in f32 and rounded once (what SPK_EPI_ADD_BF16 stores). */
+-enum { SPK_RN_WRITE = 1, SPK_RN_READ_A = 2, SPK_RN_READ_B = 4, SPK_RN_PLAIN = 8, SPK_RN_PAIR = 16, SPK_RN_SUM = 32 };
++ * plain_in f32 rows, added in f32 and rounded once (what SPK_EPI_ADD_BF16 stores).
++ * SPK_RN_HOLD and SPK_RN_CARRY go with SPK_RN_WRITE. HOLD: the reads see the streams as written, but
++ * the streams are not stored. CARRY: first the update an earlier launch held back (`carry`, with that
++ * launch's gains), then `update`: two writes, each rounded, and one store. */
++enum { SPK_RN_WRITE = 1, SPK_RN_READ_A = 2, SPK_RN_READ_B = 4, SPK_RN_PLAIN = 8, SPK_RN_PAIR = 16, SPK_RN_SUM = 32, SPK_RN_HOLD = 64, SPK_RN_CARRY = 128 };
+ typedef struct SpkResidNormArgs {
+   void* streams;  const void* update;  void* out_a;  void* out_b;
+   const void* plain_in;
+@@ -220,6 +223,7 @@ typedef struct SpkResidNormArgs {
+   float read_a[3], read_b[3];
+   const void* weight_a;  const void* weight_b;
+   float eps;  uint32_t ops, rows, d_model;
++  const void* carry;  float carry_gain[3], carry_retain[3];
+ } SpkResidNormArgs;
+ 
+ enum { SPK_EPI_NONE = 0, SPK_EPI_CLAMPED_RELU2_BF16 = 1, SPK_EPI_ADD_BF16 = 2,
+diff --git a/crates/sparkplug-cuda/kernels/k02_resid_norm.cu b/crates/sparkplug-cuda/kernels/k02_resid_norm.cu
+index 975597a..7bbc0e6 100644
+--- a/crates/sparkplug-cuda/kernels/k02_resid_norm.cu
++++ b/crates/sparkplug-cuda/kernels/k02_resid_norm.cu
+@@ -17,6 +17,10 @@
+  * PLAIN norms rows that are not a wide residual; PLAIN | PAIR (M2) norms two sets of plain rows,
+  * each with its own weight, and stores them side by side in rows of 2 · d (the drafter's `eagle`
+  * input and the two reads of its FFN): one launch where two would each wait for the other.
++ *
++ * HOLD and CARRY are for prefills, whose streams (18 KB a row) do not fit the L2: a launch that only
++ * needs the streams as written leaves them unstored (HOLD), and the next one makes both writes
++ * (CARRY), with the same operations and roundings, so the same bits.
+  */
+ #include "common.cuh"
+ 
+@@ -28,6 +32,9 @@ struct ResidParams {
+   float write_gain[3], retain[3], read_a[3], read_b[3];
+   float eps;
+   uint32_t ops, d;
++  /* LAZY only, and last: the parameters of the other launches stay where they were. */
++  float carry_gain[3], carry_retain[3];
++  const uint32_t* carry;
+ };
+ 
+ __device__ __forceinline__ float bf16_half(uint32_t w, int h) { return __uint_as_float(h ? w & 0xFFFF0000u : w << 16); }
+@@ -44,12 +51,17 @@ __device__ __forceinline__ float resid_mix(const float g[3], uint32_t w0, uint32
+   return __fadd_rn(__fadd_rn(__fmul_rn(g[0], bf16_half(w0, h)), __fmul_rn(g[1], bf16_half(w1, h))), __fmul_rn(g[2], bf16_half(w2, h)));
+ }
+ 
+-/* Word n of a thread: word threadIdx.x + n · blockDim.x of a row, 0 past its end. */
++/* The width of a thread's step through a row. The wide rows' blocks always have 1,024 threads: as a
++ * constant it saves the registers of twelve addresses. */
++template <int W>
++__device__ __forceinline__ uint32_t block_width() { return W > 2 ? 1024u : blockDim.x; }
++
++/* Word n of a thread: word threadIdx.x + n · block_width() of a row, 0 past its end. */
+ template <int W>
+ __device__ __forceinline__ void load_words(uint32_t v[W], const uint32_t* p, uint32_t hw) {
+ #pragma unroll
+   for (uint32_t n = 0; n < (uint32_t)W; n++) {
+-    const uint32_t i = threadIdx.x + n * blockDim.x;
++    const uint32_t i = threadIdx.x + n * block_width<W>();
+     v[n] = i < hw ? p[i] : 0u;
+   }
+ }
+@@ -58,7 +70,7 @@ template <int W>
+ __device__ __forceinline__ void store_words(uint32_t* p, const uint32_t v[W], uint32_t hw) {
+ #pragma unroll
+   for (uint32_t n = 0; n < (uint32_t)W; n++) {
+-    const uint32_t i = threadIdx.x + n * blockDim.x;
++    const uint32_t i = threadIdx.x + n * block_width<W>();
+     if (i < hw) p[i] = v[n];
+   }
+ }
+@@ -79,7 +91,7 @@ __device__ __forceinline__ float sum_squares(const float m[2 * W], uint32_t hw)
+   float s = 0.0f;
+ #pragma unroll
+   for (uint32_t n = 0; n < (uint32_t)W; n++) {
+-    if (threadIdx.x + n * blockDim.x < hw) {
++    if (threadIdx.x + n * block_width<W>() < hw) {
+       s += m[2 * n] * m[2 * n];
+       s += m[2 * n + 1] * m[2 * n + 1];
+     }
+@@ -87,8 +99,8 @@ __device__ __forceinline__ float sum_squares(const float m[2 * W], uint32_t hw)
+   return s;
+ }
+ 
+-/* W: words per thread, at least d / 2 / blockDim.x. */
+-template <int W>
++/* W: words per thread, at least d / 2 / blockDim.x. LAZY: the launch has HOLD or CARRY. */
++template <int W, bool LAZY>
+ __global__ void __launch_bounds__(1024) k_resid_norm(uint32_t* __restrict__ streams, const uint32_t* __restrict__ update, uint32_t* __restrict__ out_a,
+                                                      uint32_t* __restrict__ out_b, const uint32_t* __restrict__ plain_in,
+                                                      const uint32_t* __restrict__ weight_a, const uint32_t* __restrict__ weight_b, ResidParams p) {
+@@ -117,12 +129,15 @@ __global__ void __launch_bounds__(1024) k_resid_norm(uint32_t* __restrict__ stre
+     load_words<W>(w1, st + hw, hw);
+     load_words<W>(w2, st + 2u * hw, hw);
+     if (p.ops & SPK_RN_WRITE) {
++      const bool carried = LAZY && (p.ops & SPK_RN_CARRY) != 0u, store = !LAZY || (p.ops & SPK_RN_HOLD) == 0u;
++      uint32_t cw[W];
+       load_words<W>(uw, update + (uint64_t)r * hw, hw);
++      if (carried) load_words<W>(cw, p.carry + (uint64_t)r * hw, hw);
+       if (p.ops & SPK_RN_SUM) {
+         const float2* f = (const float2*)plain_in + (uint64_t)r * hw;
+ #pragma unroll
+         for (uint32_t n = 0; n < (uint32_t)W; n++) {
+-          const uint32_t i = tid + n * blockDim.x;
++          const uint32_t i = tid + n * block_width<W>();
+           const float2 x = i < hw ? f[i] : make_float2(0.0f, 0.0f);
+           v[2 * n] = x.x;
+           v[2 * n + 1] = x.y;
+@@ -130,15 +145,25 @@ __global__ void __launch_bounds__(1024) k_resid_norm(uint32_t* __restrict__ stre
+ #pragma unroll
+         for (int n = 0; n < W; n++) uw[n] = bf16_word(__fadd_rn(v[2 * n], bf16_half(uw[n], 0)), __fadd_rn(v[2 * n + 1], bf16_half(uw[n], 1)));
+       }
++      if (carried) {
++#pragma unroll
++        for (int n = 0; n < W; n++) {
++          w0[n] = resid_write(w0[n], cw[n], p.carry_retain[0], p.carry_gain[0]);
++          w1[n] = resid_write(w1[n], cw[n], p.carry_retain[1], p.carry_gain[1]);
++          w2[n] = resid_write(w2[n], cw[n], p.carry_retain[2], p.carry_gain[2]);
++        }
++      }
+ #pragma unroll
+       for (int n = 0; n < W; n++) {
+         w0[n] = resid_write(w0[n], uw[n], p.retain[0], p.write_gain[0]);
+         w1[n] = resid_write(w1[n], uw[n], p.retain[1], p.write_gain[1]);
+         w2[n] = resid_write(w2[n], uw[n], p.retain[2], p.write_gain[2]);
+       }
+-      store_words<W>(st, w0, hw);
+-      store_words<W>(st + hw, w1, hw);
+-      store_words<W>(st + 2u * hw, w2, hw);
++      if (store) {
++        store_words<W>(st, w0, hw);
++        store_words<W>(st + hw, w1, hw);
++        store_words<W>(st + 2u * hw, w2, hw);
++      }
+     }
+ #pragma unroll
+     for (int c = 0; c < 2 * W; c++) {
+@@ -184,7 +209,7 @@ extern "C" SpkStatus spk_k_resid_norm(SpkRt* rt, const SpkResidNormArgs* a) {
+   uint32_t threads = (uint32_t)spk_up((hw + 1u) / 2u, 32);
+   if (threads > 1024u) threads = 1024u;
+   const uintptr_t ptrs = (uintptr_t)a->streams | (uintptr_t)a->update | (uintptr_t)a->out_a | (uintptr_t)a->out_b | (uintptr_t)a->plain_in | (uintptr_t)a->weight_a |
+-                         (uintptr_t)a->weight_b;
++                         (uintptr_t)a->weight_b | (uintptr_t)a->carry;
+   if (a->d_model % 2u != 0 || hw > threads * (uint32_t)kMaxWords || (ptrs & 3u) != 0)
+     return spk_fail(rt, SPK_E_UNSUPPORTED, "K02: d_model %u is odd or above %u, or a buffer is not 4-byte aligned", a->d_model, 2048u * (uint32_t)kMaxWords);
+   ResidParams p;
+@@ -193,7 +218,10 @@ extern "C" SpkStatus spk_k_resid_norm(SpkRt* rt, const SpkResidNormArgs* a) {
+     p.retain[s] = a->retain[s];
+     p.read_a[s] = a->read_a[s];
+     p.read_b[s] = a->read_b[s];
++    p.carry_gain[s] = a->carry_gain[s];
++    p.carry_retain[s] = a->carry_retain[s];
+   }
++  p.carry = (const uint32_t*)a->carry;
+   p.eps = a->eps;
+   p.d = a->d_model;
+   if (a->ops & SPK_RN_PAIR) {
+@@ -204,16 +232,21 @@ extern "C" SpkStatus spk_k_resid_norm(SpkRt* rt, const SpkResidNormArgs* a) {
+     p.ops = SPK_RN_PLAIN;
+     SPK_REQUIRE(rt, a->plain_in && a->out_a && a->weight_a, "K02: PLAIN needs plain_in, out_a and weight_a");
+   } else {
+-    p.ops = a->ops & (SPK_RN_WRITE | SPK_RN_READ_A | SPK_RN_READ_B | SPK_RN_SUM);
++    p.ops = a->ops & (SPK_RN_WRITE | SPK_RN_READ_A | SPK_RN_READ_B | SPK_RN_SUM | SPK_RN_HOLD | SPK_RN_CARRY);
+     SPK_REQUIRE(rt, p.ops != 0, "K02: no operation");
+     SPK_REQUIRE(rt, a->streams, "K02: null streams");
+     SPK_REQUIRE(rt, !(p.ops & SPK_RN_WRITE) || a->update, "K02: WRITE needs an update");
+     SPK_REQUIRE(rt, !(p.ops & SPK_RN_SUM) || ((p.ops & SPK_RN_WRITE) && a->plain_in && ((uintptr_t)a->plain_in & 7u) == 0),
+                 "K02: SUM goes with WRITE and needs plain_in, 8-byte aligned");
++    SPK_REQUIRE(rt, !(p.ops & (SPK_RN_HOLD | SPK_RN_CARRY)) || (p.ops & SPK_RN_WRITE), "K02: HOLD and CARRY go with WRITE");
++    SPK_REQUIRE(rt, !(p.ops & SPK_RN_CARRY) || a->carry, "K02: CARRY needs carry");
+     SPK_REQUIRE(rt, !(p.ops & SPK_RN_READ_A) || (a->out_a && a->weight_a), "K02: READ_A needs out_a and weight_a");
+     SPK_REQUIRE(rt, !(p.ops & SPK_RN_READ_B) || (a->out_b && a->weight_b), "K02: READ_B needs out_b and weight_b");
+   }
+-  spk_launch(rt, hw > 2u * threads ? k_resid_norm<kMaxWords> : k_resid_norm<2>, a->rows, threads, 0, (uint32_t*)a->streams, (const uint32_t*)a->update,
+-             (uint32_t*)a->out_a, (uint32_t*)a->out_b, (const uint32_t*)a->plain_in, (const uint32_t*)a->weight_a, (const uint32_t*)a->weight_b, p);
++  /* Four words a thread only where d / 4 threads are too many for a block: it then has all 1,024 (`block_width`). */
++  const bool wide = hw > 2u * threads, lazy = (p.ops & (SPK_RN_HOLD | SPK_RN_CARRY)) != 0u;
++  spk_launch(rt, lazy ? (wide ? k_resid_norm<kMaxWords, true> : k_resid_norm<2, true>) : wide ? k_resid_norm<kMaxWords, false> : k_resid_norm<2, false>,
++             a->rows, threads, 0, (uint32_t*)a->streams, (const uint32_t*)a->update, (uint32_t*)a->out_a, (uint32_t*)a->out_b,
++             (const uint32_t*)a->plain_in, (const uint32_t*)a->weight_a, (const uint32_t*)a->weight_b, p);
+   return spk_launched(rt, "K02 resid_norm");
+ }
+diff --git a/crates/sparkplug-cuda/src/shadow.rs b/crates/sparkplug-cuda/src/shadow.rs
+index 6985502..d8798e6 100644
+--- a/crates/sparkplug-cuda/src/shadow.rs
++++ b/crates/sparkplug-cuda/src/shadow.rs
+@@ -311,7 +311,7 @@ impl ShadowBackend {
+                     let width = if a.ops & SPK_RN_PAIR != 0 { 2 * row } else { row };
+                     o.push(Out { label: "out_a", dev: a.out_a, bytes: a.rows as u64 * width, check: norm });
+                 } else {
+-                    if a.ops & SPK_RN_WRITE != 0 {
++                    if a.ops & (SPK_RN_WRITE | SPK_RN_HOLD) == SPK_RN_WRITE {
+                         o.push(Out { label: "streams", dev: a.streams, bytes: a.rows as u64 * 3 * row, check: norm });
+                     }
+                     if a.ops & SPK_RN_READ_A != 0 {
+diff --git a/crates/sparkplug-cuda/tests/linear.rs b/crates/sparkplug-cuda/tests/linear.rs
+index 00c12ad..ed9ff3b 100644
+--- a/crates/sparkplug-cuda/tests/linear.rs
++++ b/crates/sparkplug-cuda/tests/linear.rs
+@@ -296,6 +296,7 @@ fn the_late_add_of_k02_stores_what_the_epilogue_of_k03_stores() {
+             ops: SPK_RN_WRITE | SPK_RN_READ_A | SPK_RN_READ_B | if late { SPK_RN_SUM } else { 0 },
+             rows: rows as u32,
+             d_model: n as u32,
++            ..Default::default()
+         }))
+         .unwrap();
+         b.sync().unwrap();
+@@ -321,6 +322,64 @@ fn the_late_add_of_k02_stores_what_the_epilogue_of_k03_stores() {
+     }
+ }
+ 
++/// A prefill's K02 stores the streams once for two writes: the first launch holds its write back and
++/// the next one carries it. The streams have the reference's bits, and the reads are those of two
++/// launches that store, for both block shapes of the kernel (d = 3,072 and a d of four words a thread).
++#[test]
++fn a_held_write_of_k02_is_made_by_the_launch_that_carries_it() {
++    fn two<B: Backend>(b: &mut B, d: usize, rows: usize, first: u32, second: u32) -> (Vec<u8>, Vec<u8>) {
++        let bf16 = |seed: usize, n: usize, s: f32| f32_to_bf16_bytes(&(0..n).map(|i| noise(i + seed) * s).collect::<Vec<_>>());
++        let streams = put(b, &bf16(7, rows * 3 * d, 2.0), MemClass::Scratch);
++        let (mixer, ffn) = (put(b, &bf16(99, rows * d, 0.3), MemClass::Scratch), put(b, &bf16(1234, rows * d, 0.5), MemClass::Scratch));
++        let norms = put(b, &bf16(3, 2 * d, 1.0), MemClass::Scratch);
++        let row = (rows * d * 2) as u64;
++        let out = put(b, &vec![0u8; 3 * row as usize], MemClass::Scratch);
++        let one = SpkResidNormArgs {
++            streams,
++            update: mixer,
++            out_a: out,
++            write_gain: [0.7, 0.2, 0.05],
++            retain: [0.95, 0.8, 1.0],
++            read_a: [0.5, 0.3, 0.2],
++            weight_a: norms,
++            eps: 1e-6,
++            ops: SPK_RN_WRITE | SPK_RN_READ_A | first,
++            rows: rows as u32,
++            d_model: d as u32,
++            ..Default::default()
++        };
++        b.launch(&KernelCall::ResidNorm(&one)).unwrap();
++        b.launch(&KernelCall::ResidNorm(&SpkResidNormArgs {
++            update: ffn,
++            out_a: out + row,
++            out_b: out + 2 * row,
++            write_gain: [1.3, 0.4, 0.11],
++            retain: [0.92, 0.97, 0.91],
++            read_b: [0.1, 0.2, 0.7],
++            weight_b: norms + (d * 2) as u64,
++            ops: SPK_RN_WRITE | SPK_RN_READ_A | SPK_RN_READ_B | second,
++            carry: mixer,
++            carry_gain: one.write_gain,
++            carry_retain: one.retain,
++            ..one
++        }))
++        .unwrap();
++        b.sync().unwrap();
++        let mut got = (vec![0u8; rows * 3 * d * 2], vec![0u8; 3 * row as usize]);
++        b.read(streams, &mut got.0).unwrap();
++        b.read(out, &mut got.1).unwrap();
++        got
++    }
++    let mut cuda = CudaBackend::new().unwrap();
++    for (d, rows) in [(3072usize, 1usize), (3072, 131), (8192, 5)] {
++        let stored = two(&mut cuda, d, rows, 0, 0);
++        assert!(stored == two(&mut cuda, d, rows, SPK_RN_HOLD, SPK_RN_CARRY), "d {d}, {rows} rows: a held write differs from a stored one");
++        assert!(stored.0 == two(&mut ReferenceBackend::new(), d, rows, SPK_RN_HOLD, SPK_RN_CARRY).0, "d {d}, {rows} rows: not the reference's streams");
++        let last = two(&mut cuda, d, rows, SPK_RN_HOLD, SPK_RN_CARRY | SPK_RN_HOLD);
++        assert!(stored.1 == last.1, "d {d}, {rows} rows: the reads of a launch that carries and holds differ");
++    }
++}
++
+ /// Rows of a window are staged apart: each has its own fixed point per group, and a non-finite
+ /// activation poisons its own row only.
+ #[test]
+diff --git a/crates/sparkplug-models/src/hybrid.rs b/crates/sparkplug-models/src/hybrid.rs
+index d30a098..a884fe8 100644
+--- a/crates/sparkplug-models/src/hybrid.rs
++++ b/crates/sparkplug-models/src/hybrid.rs
+@@ -703,6 +703,13 @@ struct Gains {
+ enum Update {
+     Whole(Gains),
+     Split(Gains),
++    /// The mixer's update of a block with an FFN in a prefill, kept in `x_ln` for `Both`.
++    Kept(Gains),
++    /// A mixer's kept update, then its FFN's in `upd`.
++    Both {
++        mixer: Gains,
++        ffn: Gains,
++    },
+ }
+ 
+ impl Gains {
+@@ -1056,12 +1063,14 @@ impl BoundHybrid {
+         Ok(())
+     }
+ 
+-    /// K02 with an optional pending write, a read into `out_a`, and an optional second read.
++    /// K02 with an optional pending write, a read into `out_a`, and an optional second read. With
++    /// `hold` the reads see the write, but the streams keep what they had.
+     fn resid(
+         &self,
+         sink: &mut dyn Backend,
+         rows: u32,
+         write: Option<Update>,
++        hold: bool,
+         read_a: ([f32; 3], Dev, Dev),
+         read_b: Option<([f32; 3], Dev, Dev)>,
+     ) -> Result<(), ArchError> {
+@@ -1076,9 +1085,18 @@ impl BoundHybrid {
+             ..Default::default()
+         };
+         if let Some(u) = write {
+-            a.ops |= SPK_RN_WRITE;
++            a.ops |= if hold { SPK_RN_WRITE | SPK_RN_HOLD } else { SPK_RN_WRITE };
+             let g = match u {
+                 Update::Whole(g) => g,
++                Update::Kept(g) => {
++                    a.update = b.x_ln;
++                    g
++                }
++                Update::Both { mixer, ffn } => {
++                    a.ops |= SPK_RN_CARRY;
++                    (a.carry, a.carry_gain, a.carry_retain) = (b.x_ln, mixer.write, mixer.retain);
++                    ffn
++                }
+                 Update::Split(g) => {
+                     a.ops |= SPK_RN_SUM;
+                     (a.plain_in, a.update) = (b.shared_y, b.lat_up);
+@@ -1166,13 +1184,18 @@ impl BoundHybrid {
+             ..Default::default()
+         };
+         sink.launch(&KernelCall::EmbedGather(&embed))?;
++        // A prefill's streams do not fit the L2, and storing them is a third of what K02 moves. So
++        // a block stores them once: its FFN read has the mixer's update, but leaves the write to
++        // the next block's read, which has the FFN's as well. The update waits in `x_ln`, free
++        // until the next DSA mixer. The final read stores nothing: it is the streams' last.
++        let prefill = matches!(pass, Pass::Prefill(_));
+         let mut pending: Option<Update> = None;
+         for blk in &self.blocks {
+             let shortcut = match &blk.ffn {
+                 FfnW::Moe(m) => Some((m.shortcut_read, m.shortcut_norm, b.xb)),
+                 _ => None,
+             };
+-            self.resid(sink, rows, pending.take(), (blk.mixer_gains.read, blk.mixer_norm, b.xa), shortcut)?;
++            self.resid(sink, rows, pending.take(), false, (blk.mixer_gains.read, blk.mixer_norm, b.xa), shortcut)?;
+             if let (true, Pass::Step { .. }, FfnW::Moe(m), Some((norm, g))) = (self.dual, pass, &blk.ffn, blk.ffn_rn) {
+                 // The routed experts read the shortcut (`xb`) alone, which the read above wrote:
+                 // they run on the side lane beside the mixer, the FFN read and the whole shared
+@@ -1182,18 +1205,23 @@ impl BoundHybrid {
+                 sink.lane(true)?;
+                 self.moe_routed(m, pass, MoeIo { routed_x: b.xb, shared_x: b.xa, resid: None, out: b.upd, ctl: pass.ctl(c) }, sink)?;
+                 sink.lane(false)?;
+-                self.mixer(blk, pass, sink)?;
+-                self.resid(sink, rows, Some(Update::Whole(blk.mixer_gains)), (g.read, norm, b.xa), None)?;
++                self.mixer(blk, pass, b.upd, sink)?;
++                self.resid(sink, rows, Some(Update::Whole(blk.mixer_gains)), false, (g.read, norm, b.xa), None)?;
+                 self.linear(sink, pass, m.shared_w1, b.xa, b.shared_h, Epi::ClampedRelu2)?;
+                 self.linear(sink, pass, m.shared_w2, b.shared_h, b.shared_y, Epi::F32)?;
+                 sink.join()?;
+                 pending = Some(Update::Split(g));
+                 continue;
+             }
+-            self.mixer(blk, pass, sink)?;
+-            pending = Some(Update::Whole(blk.mixer_gains));
+-            let Some((norm, g)) = blk.ffn_rn else { continue };
+-            self.resid(sink, rows, pending.take(), (g.read, norm, b.xa), None)?;
++            let mixer = blk.mixer_gains;
++            let keep = prefill && blk.ffn_rn.is_some() && b.x_ln != 0;
++            self.mixer(blk, pass, if keep { b.x_ln } else { b.upd }, sink)?;
++            let Some((norm, g)) = blk.ffn_rn else {
++                pending = Some(Update::Whole(mixer));
++                continue;
++            };
++            let write = if keep { Update::Kept(mixer) } else { Update::Whole(mixer) };
++            self.resid(sink, rows, Some(write), keep, (g.read, norm, b.xa), None)?;
+             match &blk.ffn {
+                 FfnW::None => unreachable!("an FFN read without an FFN"),
+                 FfnW::Dense { w1, w2 } => {
+@@ -1202,12 +1230,13 @@ impl BoundHybrid {
+                 }
+                 FfnW::Moe(m) => self.moe(m, pass, MoeIo { routed_x: b.xb, shared_x: b.xa, resid: None, out: b.upd, ctl: pass.ctl(c) }, sink)?,
+             }
+-            pending = Some(Update::Whole(g));
++            pending = Some(if keep { Update::Both { mixer, ffn: g } } else { Update::Whole(g) });
+         }
+-        self.resid(sink, rows, pending, (self.readout, self.final_norm, b.fin), None)
++        self.resid(sink, rows, pending, prefill, (self.readout, self.final_norm, b.fin), None)
+     }
+ 
+-    fn mixer(&self, blk: &BoundBlock, pass: Pass, sink: &mut dyn Backend) -> Result<(), ArchError> {
++    /// A block's mixer on `xa`; its update goes to `out`.
++    fn mixer(&self, blk: &BoundBlock, pass: Pass, out: Dev, sink: &mut dyn Backend) -> Result<(), ArchError> {
+         let (b, c, dm) = (&self.bufs, &self.control, &self.dims);
+         let rows = pass.rows();
+         match &blk.mixer {
+@@ -1267,7 +1296,7 @@ impl BoundHybrid {
+                         sink.launch(&KernelCall::GdpDecode(&a))?;
+                     }
+                 }
+-                self.linear(sink, pass, *o_proj, b.gdp_o, b.upd, Epi::None)
++                self.linear(sink, pass, *o_proj, b.gdp_o, out, Epi::None)
+             }
+             MixerW::Dsa { kv_layer, qkv, o_proj, wq_b, wk_wp, q_norm, k_norm } => {
+                 let attn = Attn { kv_layer: *kv_layer, wk_wp: *wk_wp, q_norm: *q_norm, k_norm: *k_norm, norm_ops: 0 };
+@@ -1276,7 +1305,7 @@ impl BoundHybrid {
+                 self.query(sink, pass, pass.at(), *wq_b)?;
+                 self.dsa_index(sink, pass, pass.at(), &attn, SPK_DSA_TOPK)?;
+                 self.attend(sink, pass, *kv_layer, (b.sel, dm.idx_topk))?;
+-                self.linear(sink, pass, *o_proj, b.attn, b.upd, Epi::None)
++                self.linear(sink, pass, *o_proj, b.attn, out, Epi::None)
+             }
+         }
+     }
+diff --git a/crates/sparkplug-models/tests/engine.rs b/crates/sparkplug-models/tests/engine.rs
+index e87b0ca..49247b2 100644
+--- a/crates/sparkplug-models/tests/engine.rs
++++ b/crates/sparkplug-models/tests/engine.rs
+@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Arc, Mutex};
+ 
+ use common::*;
+-use sparkplug_core::backend::{KernelCall, SpkSlotView, SPK_DSA_APPEND};
++use sparkplug_core::backend::{KernelCall, SpkResidNormArgs, SpkSlotView, SPK_DSA_APPEND, SPK_RN_CARRY, SPK_RN_HOLD, SPK_RN_PLAIN, SPK_RN_WRITE};
+ use sparkplug_core::engine::{emitted_tokens, finish_reason, DoneReason, Event, FinishReason, GenerateRequest, Generation, RequestState as S};
+ use sparkplug_core::geometry::kv_row_bytes;
+ use sparkplug_core::ids::{Position, TokenId};
+@@ -287,3 +287,44 @@ fn e8_tokens_depend_only_on_prompt_params_and_seed() {
+     assert_eq!(emitted_tokens(&rig().run(sampled(42)(prompt.clone()))), first);
+     assert_ne!(emitted_tokens(&a.run(sampled(43)(prompt.clone()))), first);
+ }
++
++/// A prefill stores the wide residual once a block: K02 holds the mixer's update back at the FFN's
++/// read, and the launch that writes the FFN's update carries it. A step stores every write. That both
++/// leave the same KV rows, in the trunk and in the drafter, is X-5's to check (speculation.rs).
++#[test]
++fn a_prefill_stores_the_streams_once_a_block() {
++    let log: Arc<Mutex<Vec<SpkResidNormArgs>>> = Arc::default();
++    let seen = log.clone();
++    let watch: CallFilter = Box::new(move |c: &KernelCall<'_>| {
++        if let KernelCall::ResidNorm(a) = c {
++            if a.ops & SPK_RN_PLAIN == 0 {
++                seen.lock().unwrap().push(**a);
++            }
++        }
++        false
++    });
++    let r = rig_with(RigOptions { fail_on: Some(watch), ..Default::default() });
++    r.greedy(&long_prompt(&r, 100), 3);
++    let (prefill, steps): (Vec<_>, Vec<_>) = log.lock().unwrap().iter().copied().partition(|a| a.rows > 8);
++    // The fixture's two blocks have an FFN each: a read before every mixer and every FFN, and the
++    // readout. Only the second block's read stores.
++    assert_eq!(prefill.len(), 5);
++    let stores = prefill.iter().filter(|a| a.ops & (SPK_RN_WRITE | SPK_RN_HOLD) == SPK_RN_WRITE).count();
++    assert_eq!(stores, 1);
++    let mut held: Option<SpkResidNormArgs> = None;
++    for a in &prefill {
++        match held.take() {
++            Some(h) => {
++                assert!(a.ops & SPK_RN_CARRY != 0, "a held write is lost");
++                assert_eq!((a.carry, a.carry_gain, a.carry_retain), (h.update, h.write_gain, h.retain));
++                assert_ne!(a.carry, a.update);
++            }
++            None => {
++                assert_eq!(a.ops & SPK_RN_CARRY, 0);
++                held = (a.ops & SPK_RN_HOLD != 0).then_some(*a);
++            }
++        }
++    }
++    assert!(held.is_none(), "the last read misses an update");
++    assert!(!steps.is_empty() && steps.iter().all(|a| a.ops & (SPK_RN_HOLD | SPK_RN_CARRY) == 0));
++}
+diff --git a/docs/CUDA_KERNELS.md b/docs/CUDA_KERNELS.md
+index 35b8954..31d7663 100644
+--- a/docs/CUDA_KERNELS.md
++++ b/docs/CUDA_KERNELS.md
+@@ -239,6 +239,15 @@ row r is `BF16(plain_in[r] + update[r])`, `plain_in` an f32 row, added in FP32 a
+ what K03's `ADD_BF16` epilogue stores, bit for bit, so a MoE block's two outputs can come from two lanes:
+ `shared.w2` stores f32 beside the routed experts, and the next K02 adds `lat_up` after the join.
+ 
++**As built (one store for two writes, prefill).** `HOLD` (`SPK_RN_HOLD = 64`, with `WRITE`): the reads see
++the streams as written, but the streams are not stored. `CARRY` (`SPK_RN_CARRY = 128`, with `WRITE`): the
++launch first makes the write that an earlier one held back (`carry`, `carry_gain`, `carry_retain`), then its
++own, each with the reference's operations and rounding, and stores once. In a prefill the FFN read of a
++block holds, and the next block's read carries; the final read holds as well, because nothing reads the
++streams after it. That is 39 stores of the streams a pass instead of 72, for 32 more reads of an update:
++411,648 of 3,735,552 bytes a row `[ROOFLINE]`. The update that waits lies in `x_ln`, which has a row's size
++and is free from a mixer's `o_proj` to the next block. Steps do not use either bit: their streams stay in L2.
++
+ ### K03 `linear_decode`
+ 
+ The workhorse of decode: 2,086.6 MB of the 2,204.4 MB dense trunk pass through it every step.
