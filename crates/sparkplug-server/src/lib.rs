@@ -432,12 +432,12 @@ pub fn router(state: AppState) -> Router {
         .route_layer(middleware::from_fn_with_state(state.clone(), guard::ask));
     let api = Router::new()
         .merge(answers)
+        .route("/selfcheck", post(self_check))
         .route("/v1/models", get(models))
         // A name can have slashes in it, which a client may send as they are.
         .route("/v1/models/{*id}", get(model))
         .route("/tokenize", post(tokenize::tokenize))
         .route("/detokenize", post(tokenize::detokenize))
-        .route("/selfcheck", post(self_check))
         // Before the layer, so that this answer too is for those who have the key.
         .method_not_allowed_fallback(method_not_allowed)
         .layer(middleware::from_fn(note_caller))
@@ -569,6 +569,11 @@ async fn self_check(State(s): State<AppState>) -> Response {
     let guard = s.guard();
     if guard.known_answers() == 0 {
         return ApiError::no_self_check().into_response();
+    }
+    // The conversations in the slots are being saved, and a check would take slots from them. Whoever shuts the
+    // server down has it checked once more after that.
+    if guard.health() == Health::Draining {
+        return ApiError::shutting_down().into_response();
     }
     let error = match guard.self_check(1).await {
         Checked::Passed { prompts, tokens, took } => {

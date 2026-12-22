@@ -751,11 +751,12 @@ async fn metrics_expose_the_series_of_the_contract() {
         assert!(body.contains(&format!("# HELP sparkplug_{name} ")), "{name} has no HELP");
     }
     // Owed by other work (the router counters of the CUDA path), or set by the binary that
-    // embeds the server (the cold-start timeline, the weight bytes and the memory plan of
-    // `sparkplug serve`): not faked here.
-    for name in ["cold_start_seconds", "weights_bytes", "memory_plan_bytes", "router_routes_total", "router_rows_total"] {
+    // embeds the server (the cold-start timeline and the weight bytes of `sparkplug serve`): not
+    // faked here.
+    for name in ["cold_start_seconds", "weights_bytes", "router_routes_total", "router_rows_total"] {
         assert!(!body.contains(&format!("sparkplug_{name}")), "{name} appeared: move it to the list above");
     }
+    assert!(!body.contains("sparkplug_memory_plan_bytes"), "the plan is made by `sparkplug serve` too");
     // Labels of the contract.
     for line in [
         "sparkplug_engine_state{state=\"ready\"} 1\n",

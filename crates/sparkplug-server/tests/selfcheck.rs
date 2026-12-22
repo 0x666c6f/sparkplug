@@ -210,6 +210,13 @@ async fn who_gets_no_check_is_told_why() {
     let rig = guarded(server_config(), EngineOptions::default(), checking);
     let (status, _, _) = call(&rig.app, get(PATH)).await;
     assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+
+    // In a drain the slots belong to the conversations that are being saved.
+    let closed = guarded(server_config(), EngineOptions::default(), checking);
+    closed.state.guard().close();
+    assert_eq!(refusal(ask_for_a_check(&closed).await), (503, "shutting_down".into()));
+    assert_eq!(closed.engine.stats().submitted, 0, "the engine has not heard of it");
+
     let engine = rig.engine.clone();
     tokio::task::spawn_blocking(move || engine.drain(Duration::ZERO)).await.unwrap().unwrap();
     assert_eq!(refusal(ask_for_a_check(&rig).await), (503, "shutting_down".into()));
