@@ -1,49 +1,61 @@
 //! sparkplug-server: the OpenAI-compatible HTTP surface of API_AND_CLI.md §6.
 //!
 //! - [`schema`]: the request of `POST /v1/chat/completions`, every field of §6.1 validated;
-//! - [`template`]: Tekken v15 prompt rendering (§6.4), held to the T-TOK golden corpus;
+//! - [`template`]: Tekken v15 prompt rendering (§6.4), held to the T-TOK golden corpus, and the chat
+//!   formats of the models that do not speak it;
 //! - [`prompt`]: the server's use of it — default reasoning effort, where the answer starts;
 //! - [`parser`]: the output parser over token ids (§6.5) — reasoning, content, tool calls;
 //! - [`stop`]: stop strings; [`chat`]: the non-streaming body and the SSE stream (§6.2, §6.3);
+//! - `completions`: `/v1/completions`; `responses`: `/v1/responses`; `tokenize`: `/tokenize` and `/detokenize`;
 //! - `outbox`, `conn`: a stream's way to its client, and the client's connection — how a client
-//!   that left or stopped reading is noticed;
+//!   that left or stopped reading is noticed; `places`: the engine's places when it is the server that
+//!   ends an answer; `panics`: what a bug costs, and whom;
 //! - [`errors`]: the error table (§6.9); [`metrics`]: `/metrics` (§6.8);
-//! - here: routing, bearer authentication, `/healthz` (alias `/health`), `/v1/models`.
+//! - here: routing, bearer authentication, `/healthz` (alias `/health`), `/v1/models` and
+//!   `/v1/models/{id}`.
 //!
 //! Every accepted socket gets `TCP_NODELAY` (on by default) so an SSE event leaves as soon as it
 //! is written.
 use std::sync::atomic::AtomicU64;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use axum::extract::{Request, State};
-use axum::http::{header, HeaderMap, HeaderValue};
+use axum::extract::rejection::PathRejection;
+use axum::extract::{Path, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use serde_json::{json, Value};
 use sparkplug_core::engine::{Engine, GenerateRequest, Generation};
+use sparkplug_core::ids::TokenId;
 use sparkplug_core::{ChatDialect, Health, Rejected, Tokenizer};
 use tokio::sync::Semaphore;
 
 mod chat;
+mod completions;
 mod conn;
 pub mod errors;
 pub mod json;
 pub mod metrics;
 mod outbox;
+mod panics;
 pub mod parser;
+mod places;
 pub mod prompt;
+mod responses;
 pub mod schema;
 pub mod stop;
 pub mod template;
+mod tokenize;
 
 pub use conn::configure_socket;
 pub use errors::ApiError;
 pub use metrics::{Outcome, ServerMetrics};
 pub use prompt::{Renderer, Specials};
 pub use schema::ReasoningEffort;
+pub use template::{ChatFormat, Grammar};
 
 /// `--reasoning-field`: the name of the reasoning text in responses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -105,12 +117,21 @@ pub struct ServerConfig {
     /// The interval of `: keep-alive` comments while a streamed request is queued or prefilling.
     pub keep_alive: Duration,
     /// `--client-timeout`: a client that takes nothing for this long while there is something for
-    /// it, or that has vanished for this long, has given up its request. `None`: never.
+    /// it, that stops for this long in the middle of a request, or that has vanished for this long,
+    /// has given up its request. `None`: never.
     pub client_timeout: Option<Duration>,
+    /// How long a request may wait for a slot before it is refused after all. `None`, the default: until
+    /// it gets one, or its client leaves. The queue is short, but each answer before it can take minutes.
+    pub queue_timeout: Option<Duration>,
     /// The most a stream may hold for a client that reads more slowly than the model writes.
     pub max_stream_backlog_bytes: usize,
     /// The architecture's prompt dialect.
     pub dialect: ChatDialect,
+    /// The chat format of a model that has one of its own; it counts instead of the dialect.
+    pub format: Option<ChatFormat>,
+    /// The model's end tokens (`eos_token_ids` of the artifact), when the engine knows only the first.
+    /// Those the tokenizer has under a known name ([`prompt::END_TOKENS`]) need not be listed.
+    pub end_tokens: Vec<TokenId>,
 }
 
 impl Default for ServerConfig {
@@ -133,8 +154,11 @@ impl Default for ServerConfig {
             strict_requests: false,
             keep_alive: Duration::from_secs(15),
             client_timeout: Some(Duration::from_secs(30)),
+            queue_timeout: None,
             max_stream_backlog_bytes: 8 << 20,
             dialect: ChatDialect::MistralV15,
+            format: None,
+            end_tokens: vec![],
         }
     }
 }
@@ -177,15 +201,34 @@ impl ServerConfig {
     }
 }
 
-/// Where chat completions get their tokens: the engine, or a scripted source in tests of the
-/// HTTP layer.
+/// Where answers get their tokens: the engine, or a scripted source in tests of the HTTP layer.
 pub trait TokenSource: Send + Sync {
     fn submit(&self, req: GenerateRequest) -> Result<Generation, Rejected>;
+
+    /// [`TokenSource::submit`] of a request whose client says what the answer probably is
+    /// (`prediction`, §6.1), as tokens. It is a hint for the drafter and never changes the answer, so
+    /// a source may leave it: the engine does, until its request has a field for it.
+    fn submit_predicted(&self, req: GenerateRequest, prediction: &[TokenId]) -> Result<Generation, Rejected> {
+        let _ = prediction;
+        self.submit(req)
+    }
+
+    /// Whether a generation that was cancelled still gets its last event, and gets it when its place is
+    /// free for another. Then a client whose request the server has ended, and who comes back before the
+    /// source has noticed, waits for that place instead of being refused. If not, a generation is dropped
+    /// where it would be cancelled, and nobody waits for anything.
+    fn ends_what_is_cancelled(&self) -> bool {
+        false
+    }
 }
 
 impl TokenSource for Engine {
     fn submit(&self, req: GenerateRequest) -> Result<Generation, Rejected> {
         Engine::submit(self, req)
+    }
+
+    fn ends_what_is_cancelled(&self) -> bool {
+        true
     }
 }
 
@@ -200,6 +243,7 @@ struct Inner {
     conn: Arc<ConnCounters>,
     metrics: ServerMetrics,
     large_bodies: Arc<Semaphore>,
+    places: places::Places,
 }
 
 /// Large request bodies read at the same time. Each takes a core, which the engine's thread needs
@@ -227,11 +271,12 @@ impl AppState {
     /// As [`AppState::new`], with chat completions generated by `source` instead of the engine.
     pub fn with_source(engine: Arc<Engine>, source: Arc<dyn TokenSource>, tokenizer: Arc<dyn Tokenizer>, cfg: ServerConfig) -> AppState {
         let info = engine.info();
-        let specials = Specials::of(tokenizer.as_ref(), info.eos);
-        let renderer = Renderer::new(tokenizer.as_ref(), cfg.dialect, info.bos, cfg.default_reasoning_effort);
+        let ends: Vec<TokenId> = std::iter::once(info.eos).chain(cfg.end_tokens.iter().copied()).collect();
+        let specials = Specials::of(tokenizer.as_ref(), &ends);
+        let renderer = Renderer::new(tokenizer.as_ref(), cfg.dialect, info.bos, cfg.default_reasoning_effort).with_format(cfg.format.clone());
         let (started, conn, metrics) = (Instant::now(), Arc::default(), ServerMetrics::default());
-        let large_bodies = Arc::new(Semaphore::new(LARGE_BODIES));
-        AppState(Arc::new(Inner { engine, source, tokenizer, specials, renderer, cfg, started, conn, metrics, large_bodies }))
+        let (large_bodies, places) = (Arc::new(Semaphore::new(LARGE_BODIES)), places::Places::default());
+        AppState(Arc::new(Inner { engine, source, tokenizer, specials, renderer, cfg, started, conn, metrics, large_bodies, places }))
     }
 
     pub fn connections(&self) -> &ConnCounters {
@@ -264,8 +309,55 @@ impl AppState {
         &self.0.renderer
     }
 
+    /// What a request is held to.
+    pub(crate) fn limits(&self) -> schema::Limits<'_> {
+        let cfg = &self.0.cfg;
+        let grammar = cfg.format.as_ref().map(|format| format.grammar);
+        schema::Limits { served: &cfg.served_model_names, strict: cfg.strict_requests, vocab_size: self.0.engine.info().vocab_size, grammar }
+    }
+
+    /// The engine's part of a request: a prompt that leaves room for a token, and a budget cut to that room.
+    pub(crate) fn generate(&self, prompt: Vec<TokenId>, budget: Option<u32>, logprobs: Option<u8>, common: &schema::Common) -> GenerateRequest {
+        let remaining = self.0.engine.info().max_context - prompt.len() as u32;
+        let mut generate = GenerateRequest::greedy(prompt, budget.map_or(remaining, |n| n.min(remaining)));
+        generate.sampling = common.sampling(&self.0.cfg);
+        generate.stop_token_ids = self.0.specials.ends.iter().copied().collect();
+        (generate.k, generate.logprobs, generate.cache) = (common.mtp_k, logprobs, common.cache);
+        generate
+    }
+
     pub(crate) fn large_bodies(&self) -> &Arc<Semaphore> {
         &self.0.large_bodies
+    }
+
+    pub(crate) fn places(&self) -> &places::Places {
+        &self.0.places
+    }
+
+    /// Whether the engine would refuse a request now, and the server with it.
+    pub(crate) fn is_full(&self) -> bool {
+        let engine = &self.0.engine;
+        let places = engine.config().max_concurrency as usize + engine.config().queue_capacity;
+        self.0.places.none_left(|| {
+            let st = engine.stats();
+            (st.active + st.queued) as usize >= places
+        })
+    }
+
+    /// Leave to ask the engine for a further choice of a request.
+    pub(crate) fn further(&self) -> Option<places::Further> {
+        let engine = &self.0.engine;
+        self.0.places.further((engine.config().queue_capacity / 2).max(1), || {
+            let st = engine.stats();
+            st.active + st.queued < engine.config().max_concurrency
+        })
+    }
+
+    /// Gives up a generation that is not over.
+    pub(crate) fn give_up(&self, generation: Generation) {
+        if self.0.source.ends_what_is_cancelled() {
+            self.0.places.give_up(generation);
+        }
     }
 
     pub(crate) fn source(&self) -> &dyn TokenSource {
@@ -278,22 +370,33 @@ pub fn router(state: AppState) -> Router {
     let limit = state.0.cfg.max_body_bytes;
     let api = Router::new()
         .route("/v1/models", get(models))
+        // A name can have slashes in it, which a client may send as they are.
+        .route("/v1/models/{*id}", get(model))
         .route("/v1/chat/completions", post(chat::chat_completions))
+        .route("/v1/completions", post(completions::completions))
+        .route("/v1/responses", post(responses::responses))
+        .route("/tokenize", post(tokenize::tokenize))
+        .route("/detokenize", post(tokenize::detokenize))
+        // Before the layer, so that this answer too is for those who have the key.
+        .method_not_allowed_fallback(method_not_allowed)
         .layer(middleware::from_fn_with_state(state.clone(), authenticate));
     Router::new()
         .route("/healthz", get(healthz))
         .route("/health", get(healthz))
         .route("/metrics", get(metrics_page))
+        .method_not_allowed_fallback(method_not_allowed)
         .merge(api)
         .fallback(|| async { ApiError::not_found() })
         .layer(axum::extract::DefaultBodyLimit::max(limit))
+        .layer(middleware::from_fn(own_up))
         .layer(middleware::from_fn_with_state(state.clone(), say_goodbye))
         .with_state(state)
 }
 
 /// Serves `router(state)` on `listener` until `shutdown` resolves, then closes the listener and ends
-/// once the open connections have. Accepted sockets get the options of [`configure_socket`]
-/// (`TCP_NODELAY` by default, and the client timeout).
+/// once the open connections have: those without a request at once, the others with its answer. A client
+/// that is in the middle of sending one has a second for the rest. Accepted sockets get the options of
+/// [`configure_socket`] (`TCP_NODELAY` by default, and the client timeout).
 ///
 /// To stop without leaving anybody without an answer, drain the engine first ([`Engine::drain`]) and
 /// resolve `shutdown` when that is done: a draining server tells new requests 503 `shutting_down` and
@@ -303,7 +406,12 @@ pub async fn serve(
     state: AppState,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    let listener = conn::Accept { listener, cfg: state.0.cfg.clone(), counters: state.0.conn.clone() };
+    let closing = Arc::new(OnceLock::new());
+    let listener = conn::Accept { listener, cfg: state.0.cfg.clone(), counters: state.0.conn.clone(), closing: closing.clone() };
+    let shutdown = async move {
+        shutdown.await;
+        let _ = closing.set(tokio::time::Instant::now());
+    };
     axum::serve(listener, router(state).into_make_service_with_connect_info::<conn::Conn>()).with_graceful_shutdown(shutdown).await
 }
 
@@ -311,11 +419,20 @@ pub async fn serve(
 /// asks next goes over a new one, to whichever server a balancer picks, and not into a socket that is
 /// closed under it.
 async fn say_goodbye(State(s): State<AppState>, req: Request, next: Next) -> Response {
+    let conn = conn::of(&req);
     let mut answer = next.run(req).await;
+    if let Some(conn) = conn {
+        conn.arrived();
+    }
     if matches!(s.0.engine.health(), Health::Draining | Health::Stopped | Health::Failed) {
         answer.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
     }
     answer
+}
+
+/// Answers a request whose handler panicked. The task of a stream sees to that itself.
+async fn own_up(req: Request, next: Next) -> Response {
+    panics::caught(next.run(req)).await.unwrap_or_else(IntoResponse::into_response)
 }
 
 async fn authenticate(State(s): State<AppState>, headers: HeaderMap, req: Request, next: Next) -> Response {
@@ -353,24 +470,38 @@ async fn healthz(State(s): State<AppState>) -> Response {
     (code, axum::Json(body)).into_response()
 }
 
+/// One of the served names. They all stand for the one model there is.
+fn model_json(s: &AppState, name: &str) -> Value {
+    let (info, cfg) = (s.0.engine.info(), &s.0.cfg);
+    json!({
+        "id": name, "object": "model", "created": chat::unix_now(), "owned_by": "sparkplug",
+        "max_model_len": info.max_context,
+        "x_sparkplug": {"arch": info.arch.name(), "recipe": info.recipe.name(), "artifact_uuid": cfg.artifact_uuid,
+                        "mtp_k": cfg.mtp_k, "residency": cfg.residency, "max_concurrency": cfg.max_concurrency,
+                        "runtime_profile": info.runtime_profile.resolved.name(),
+                        "runtime_profile_requested": info.runtime_profile.requested.name()}
+    })
+}
+
 async fn models(State(s): State<AppState>) -> axum::Json<Value> {
-    let info = s.0.engine.info();
-    let cfg = &s.0.cfg;
-    let data: Vec<Value> = cfg
-        .served_model_names
-        .iter()
-        .map(|name| {
-            json!({
-                "id": name, "object": "model", "created": chat::unix_now(), "owned_by": "sparkplug",
-                "max_model_len": info.max_context,
-                "x_sparkplug": {"arch": info.arch.name(), "recipe": info.recipe.name(), "artifact_uuid": cfg.artifact_uuid,
-                                "mtp_k": cfg.mtp_k, "residency": cfg.residency, "max_concurrency": cfg.max_concurrency,
-                                "runtime_profile": info.runtime_profile.resolved.name(),
-                                "runtime_profile_requested": info.runtime_profile.requested.name()}
-            })
-        })
-        .collect();
+    let data: Vec<Value> = s.0.cfg.served_model_names.iter().map(|name| model_json(&s, name)).collect();
     axum::Json(json!({"object": "list", "data": data}))
+}
+
+/// `GET /v1/models/{id}`: the entry of one name.
+async fn model(State(s): State<AppState>, id: Result<Path<String>, PathRejection>) -> Response {
+    // Bytes that are no text are nobody's name.
+    let Ok(Path(id)) = id else { return ApiError::not_found().into_response() };
+    let served = &s.0.cfg.served_model_names;
+    if served.contains(&id) {
+        axum::Json(model_json(&s, &id)).into_response()
+    } else {
+        ApiError::model_not_found(&id, served).into_response()
+    }
+}
+
+async fn method_not_allowed(method: Method, uri: Uri) -> ApiError {
+    ApiError::method_not_allowed(method.as_str(), uri.path())
 }
 
 async fn metrics_page(State(s): State<AppState>) -> Response {

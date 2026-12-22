@@ -46,21 +46,17 @@ impl ApiError {
         ApiError::bad_request("unsupported_content", Some(param), message)
     }
 
-    /// 400: `n` other than 1.
-    pub fn n_not_supported() -> ApiError {
-        ApiError::bad_request("n_not_supported", Some("n"), "only n = 1 is supported")
-    }
-
-    /// 400: the rendered prompt does not leave room for one generated token.
-    pub fn context_length_exceeded(prompt_tokens: usize, max_context: u32) -> ApiError {
-        ApiError::bad_request("context_length_exceeded", Some("messages"), format!("prompt is {prompt_tokens} tokens; the context limit is {max_context}"))
+    /// 400: the rendered prompt does not leave room for one generated token. `param` is the field it
+    /// comes from: `messages`, `prompt` or `input`.
+    pub fn context_length_exceeded(param: &str, prompt_tokens: usize, max_context: u32) -> ApiError {
+        ApiError::bad_request("context_length_exceeded", Some(param), format!("prompt is {prompt_tokens} tokens; the context limit is {max_context}"))
     }
 
     /// [`ApiError::context_length_exceeded`] for a prompt so long that nobody counted its tokens.
-    pub fn context_length_exceeded_by_far(at_least: usize, max_context: u32) -> ApiError {
+    pub fn context_length_exceeded_by_far(param: &str, at_least: usize, max_context: u32) -> ApiError {
         ApiError {
             message: format!("prompt is at least {at_least} tokens; the context limit is {max_context}"),
-            ..ApiError::context_length_exceeded(at_least, max_context)
+            ..ApiError::context_length_exceeded(param, at_least, max_context)
         }
     }
 
@@ -87,6 +83,17 @@ impl ApiError {
         ApiError::new(StatusCode::NOT_FOUND, "invalid_request_error", "not_found", "unknown path")
     }
 
+    /// 405: the path is known, the method is not one it has. The answer's `Allow` header names those.
+    pub fn method_not_allowed(method: &str, path: &str) -> ApiError {
+        let message = format!("Not allowed to {method} on {path}");
+        ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "invalid_request_error", "method_not_supported", message)
+    }
+
+    /// 408: the client stopped in the middle of its request.
+    pub fn request_timeout() -> ApiError {
+        ApiError::new(StatusCode::REQUEST_TIMEOUT, "invalid_request_error", "request_timeout", "the rest of the request did not come in time")
+    }
+
     /// 413.
     pub fn request_too_large(limit: usize) -> ApiError {
         ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "invalid_request_error", "request_too_large", format!("the body exceeds {limit} bytes"))
@@ -95,6 +102,11 @@ impl ApiError {
     /// 429, with `Retry-After: 1`.
     pub fn queue_full() -> ApiError {
         ApiError::new(StatusCode::TOO_MANY_REQUESTS, "rate_limit_error", "queue_full", "the request queue is full; retry shortly")
+    }
+
+    /// 503: no slot was free for as long as the request may wait for one.
+    pub fn queue_timeout() -> ApiError {
+        ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "server_error", "queue_timeout", "the request waited too long for its turn; retry later")
     }
 
     /// 500: a bug.
@@ -131,9 +143,13 @@ impl ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let mut r = (self.status, Json(self.body())).into_response();
-        if self.code == "queue_full" {
-            r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-        }
+        let (name, value) = match self.status {
+            StatusCode::TOO_MANY_REQUESTS => (header::RETRY_AFTER, "1"),
+            // What is left of the request is not read, so the connection is of no use for another.
+            StatusCode::REQUEST_TIMEOUT | StatusCode::PAYLOAD_TOO_LARGE => (header::CONNECTION, "close"),
+            _ => return r,
+        };
+        r.headers_mut().insert(name, HeaderValue::from_static(value));
         r
     }
 }
@@ -144,31 +160,40 @@ mod tests {
 
     #[test]
     fn every_row_of_the_error_table_has_its_status_type_and_code() {
-        let rows: [(ApiError, u16, &str, &str); 14] = [
+        let rows: [(ApiError, u16, &str, &str); 16] = [
             (ApiError::invalid_json("x"), 400, "invalid_request_error", "invalid_json"),
             (ApiError::invalid_value("temperature", "x"), 400, "invalid_request_error", "invalid_value"),
             (ApiError::unsupported_parameter("response_format", "x"), 400, "invalid_request_error", "unsupported_parameter"),
             (ApiError::unsupported_content("messages[0].content[1]", "x"), 400, "invalid_request_error", "unsupported_content"),
-            (ApiError::n_not_supported(), 400, "invalid_request_error", "n_not_supported"),
-            (ApiError::context_length_exceeded(140_213, 131_072), 400, "invalid_request_error", "context_length_exceeded"),
+            (ApiError::context_length_exceeded("messages", 140_213, 131_072), 400, "invalid_request_error", "context_length_exceeded"),
             (ApiError::invalid_api_key(), 401, "authentication_error", "invalid_api_key"),
             (ApiError::model_not_found("gpt", &["a".into()]), 404, "invalid_request_error", "model_not_found"),
             (ApiError::not_found(), 404, "invalid_request_error", "not_found"),
+            (ApiError::method_not_allowed("GET", "/v1/completions"), 405, "invalid_request_error", "method_not_supported"),
+            (ApiError::request_timeout(), 408, "invalid_request_error", "request_timeout"),
             (ApiError::request_too_large(10), 413, "invalid_request_error", "request_too_large"),
             (ApiError::queue_full(), 429, "rate_limit_error", "queue_full"),
             (ApiError::internal("x"), 500, "server_error", "internal_error"),
             (ApiError::device_fault("x"), 500, "server_error", "device_fault"),
             (ApiError::not_ready(), 503, "server_error", "not_ready"),
+            (ApiError::queue_timeout(), 503, "server_error", "queue_timeout"),
         ];
         for (e, status, kind, code) in rows {
             assert_eq!((e.status.as_u16(), e.kind, e.code), (status, kind, code));
             assert_eq!(e.body()["error"]["code"], code);
         }
         assert_eq!(ApiError::shutting_down().status.as_u16(), 503);
-        let e = ApiError::context_length_exceeded(140_213, 131_072);
-        assert_eq!(e.body()["error"]["message"], "prompt is 140213 tokens; the context limit is 131072");
-        assert_eq!(e.body()["error"]["param"], "messages");
-        assert!(ApiError::queue_full().into_response().headers().get(header::RETRY_AFTER).is_some_and(|v| v == "1"));
-        assert!(ApiError::not_ready().into_response().headers().get(header::RETRY_AFTER).is_none());
+        for param in ["messages", "prompt", "input"] {
+            let e = ApiError::context_length_exceeded(param, 140_213, 131_072);
+            assert_eq!(e.body()["error"]["message"], "prompt is 140213 tokens; the context limit is 131072");
+            assert_eq!(e.body()["error"]["param"], param);
+            assert_eq!(ApiError::context_length_exceeded_by_far(param, 200_000, 131_072).body()["error"]["param"], param);
+        }
+        let header = |e: ApiError, name| e.into_response().headers().get(name).map(|v| v.to_str().unwrap().to_owned());
+        assert_eq!(header(ApiError::queue_full(), header::RETRY_AFTER).as_deref(), Some("1"));
+        assert_eq!(header(ApiError::not_ready(), header::RETRY_AFTER), None);
+        for (e, close) in [(ApiError::request_timeout(), Some("close")), (ApiError::request_too_large(1), Some("close")), (ApiError::queue_full(), None)] {
+            assert_eq!(header(e, header::CONNECTION).as_deref(), close);
+        }
     }
 }

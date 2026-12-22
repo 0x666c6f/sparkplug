@@ -18,8 +18,15 @@
 //! control token or the boundary between two segments.
 //!
 //! Known, deliberate differences from the reference are listed in `docs/M3_SERVER_NOTES.md` §3.3.
+//!
+//! Models that do not speak Mistral's dialect are served through [`ChatFormat`]: their prompts are laid
+//! out by a renderer the server is given, their answers are read here.
+mod calls;
+mod format;
+mod muse;
 mod normalize;
 pub mod pyjson;
+mod qwen4;
 mod request;
 mod schema;
 
@@ -28,12 +35,15 @@ use std::fmt;
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::tokenizer::Tokenizer;
 
+pub use calls::Signatures;
+pub(crate) use format::is_media;
+pub use format::{ChatFormat, Grammar, Request as NativeRequest};
 pub use request::{ChatRequest, Chunk, Content, Message, ResponseFormat, Tool, ToolCall, ToolChoice};
 
 use normalize::Agg;
 use pyjson::Value;
 
-/// Why a request cannot be rendered. Apart from the last two, each kind is one exception class of
+/// Why a request cannot be rendered. Apart from the last three, each kind is one exception class of
 /// `mistral_common`, so that a rejection can be compared with the reference's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ErrorKind {
@@ -58,6 +68,8 @@ pub enum ErrorKind {
     InvalidToolSchema,
     /// Well formed, but not served: an image or audio part, arguments nested too deeply.
     Unsupported,
+    /// Well formed, but nothing the chat format of the model has.
+    Unserved,
     /// The tokenizer lacks a control token the prompt needs.
     Tokenizer,
 }
@@ -107,6 +119,14 @@ impl Rendered {
         let text = text.into();
         if !text.is_empty() {
             self.segments.push(Segment::Text(text));
+        }
+    }
+
+    /// More of the text before it, if that is one: they are tokenised together.
+    fn more(&mut self, text: &str) {
+        match self.segments.last_mut() {
+            Some(Segment::Text(before)) => before.push_str(text),
+            _ => self.text(text),
         }
     }
 

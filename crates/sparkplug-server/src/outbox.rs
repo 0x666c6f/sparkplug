@@ -53,21 +53,23 @@ pub(crate) struct Outbox {
     /// The most to hold, in bytes.
     limit: usize,
     patience: Option<Duration>,
-    broken: Arc<AtomicBool>,
+    whole: Arc<AtomicBool>,
 }
 
-/// The connection's end: the body of the response.
+/// The connection's end: the body of the response. It ends as broken unless [`Outbox::finish`] was called:
+/// whoever comes back to read, or reads what a bug has cut short, must not take it for the whole answer.
 pub(crate) struct Frames {
     ready: Receiver<Bytes>,
-    broken: Arc<AtomicBool>,
+    whole: Arc<AtomicBool>,
+    over: bool,
 }
 
 /// A stream whose client may fall `limit` bytes behind and be silent for `patience` (`None`: for ever).
 pub(crate) fn outbox(limit: usize, patience: Option<Duration>) -> (Outbox, Frames) {
     let (tx, rx) = channel(READY);
-    let broken = Arc::new(AtomicBool::new(false));
-    let out = Outbox { ready: tx, held: VecDeque::new(), held_bytes: 0, moved: Instant::now(), limit, patience, broken: broken.clone() };
-    (out, Frames { ready: rx, broken })
+    let whole = Arc::new(AtomicBool::new(false));
+    let out = Outbox { ready: tx, held: VecDeque::new(), held_bytes: 0, moved: Instant::now(), limit, patience, whole: whole.clone() };
+    (out, Frames { ready: rx, whole, over: false })
 }
 
 impl Outbox {
@@ -91,6 +93,13 @@ impl Outbox {
             return Err(Gone::Behind(self.held_bytes));
         }
         Ok(())
+    }
+
+    /// Takes a frame of the end of the stream, however long. The limit is for a client that falls further
+    /// and further behind; what comes last can repeat the whole answer, and nothing comes after it.
+    pub fn push_last(&mut self, frame: Bytes) -> Result<(), Gone> {
+        self.limit = usize::MAX;
+        self.push(frame)
     }
 
     /// Whether the connection has taken everything there was.
@@ -138,10 +147,9 @@ impl Outbox {
         Ok(())
     }
 
-    /// Ends the response as broken: a client that comes back to read must not take what it finds
-    /// for the whole answer.
-    pub fn break_off(self) {
-        self.broken.store(true, Ordering::Release);
+    /// That was all of it.
+    pub fn finish(self) {
+        self.whole.store(true, Ordering::Release);
     }
 }
 
@@ -151,7 +159,8 @@ impl futures_core::Stream for Frames {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.ready.poll_recv(cx).map(|frame| match frame {
             Some(frame) => Some(Ok(frame)),
-            None => self.broken.swap(false, Ordering::AcqRel).then(|| Err(io::Error::new(io::ErrorKind::TimedOut, "the client stopped reading"))),
+            None if std::mem::replace(&mut self.over, true) || self.whole.load(Ordering::Acquire) => None,
+            None => Some(Err(io::Error::other("the answer was broken off"))),
         })
     }
 }
@@ -197,7 +206,7 @@ mod tests {
         }
         out.clear().await.unwrap();
         assert!(out.is_clear() && out.held_bytes == 0);
-        drop(out);
+        out.finish();
         assert_eq!(reader.await.unwrap(), (0..1_000).map(frame).collect::<Vec<_>>());
     }
 
@@ -221,11 +230,11 @@ mod tests {
         assert!((LIMIT..=LIMIT + MS).contains(&since.elapsed()), "{:?}", since.elapsed());
         assert_eq!(out.clear().await, Err(Gone::Silent(LIMIT)));
         // Whoever reads on finds what was handed over, and then that it is not all.
-        out.break_off();
+        drop(out);
         for _ in 0..READY {
             assert!(next(&mut frames).await.unwrap().is_ok());
         }
-        assert_eq!(next(&mut frames).await.unwrap().unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(next(&mut frames).await.unwrap().is_err());
         assert!(next(&mut frames).await.is_none());
     }
 

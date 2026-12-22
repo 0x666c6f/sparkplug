@@ -1,4 +1,6 @@
 //! The output parser (API_AND_CLI.md §6.5): token ids in, reasoning, content and tool calls out.
+//! [`Reader`] is what the server asks of one; [`Parser`] reads the markup of Tekken v15. The models
+//! with a chat format of their own have theirs in [`crate::template`].
 //!
 //! ```text
 //!                  [THINK]                    [/THINK]
@@ -13,10 +15,13 @@
 //! It consumes ids, so text that merely looks like a marker cannot confuse it, and it works one
 //! token at a time, so a marker or a character split across steps or stream chunks is no special
 //! case. Special tokens never come back as text.
+use std::sync::Arc;
+
 use sparkplug_core::ids::TokenId;
-use sparkplug_core::StreamDecoder;
+use sparkplug_core::{StreamDecoder, Tokenizer};
 
 use crate::prompt::{Specials, Start};
+use crate::template::{Grammar, Signatures};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -74,8 +79,74 @@ pub fn push_piece(out: &mut Vec<Piece>, piece: Piece) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Flow {
     Continue,
-    /// The response is complete: `</s>`, or a tool call beyond the ones it may have.
+    /// An end token: the response is complete.
     Done,
+    /// A tool call beyond the ones the response may have: it is complete without it.
+    Enough,
+}
+
+/// What an answer is written in.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Markup {
+    /// Nothing: it is a text, whatever is in it.
+    Plain,
+    /// The control tokens of Tekken v15.
+    Tekken,
+    /// The marks and tags of the model's own format, with the types its tools declare.
+    Native(Grammar, Arc<Signatures>),
+}
+
+impl Markup {
+    /// The reader of an answer that starts where the prompt left off, and what is known of the answer
+    /// before its first token. It has at most `max_calls` tool calls; `seed` feeds their ids.
+    pub fn reader(&self, t: &dyn Tokenizer, sp: &Specials, start: &Start, max_calls: usize, seed: u64) -> (Box<dyn Reader>, Vec<Piece>) {
+        let sp = match self {
+            Markup::Native(grammar, signatures) => return grammar.reader(t, &sp.ends, start, signatures.clone(), max_calls, seed),
+            Markup::Plain => sp.plain(),
+            Markup::Tekken => sp.clone(),
+        };
+        let (parser, first) = Parser::new(sp, t.decode_stream(), start, max_calls, seed);
+        (Box::new(parser), first)
+    }
+}
+
+/// Reads the tokens of one answer, in whatever markup the model writes.
+pub trait Reader: Send {
+    /// Feeds one generated token.
+    fn push(&mut self, id: TokenId, out: &mut Vec<Piece>) -> Flow;
+
+    /// The end of generation, unless [`Reader::push`] has said so. `complete` is false when the output
+    /// was cut (`max_tokens`, context, a stop string): what was still being written is then not passed
+    /// off as complete.
+    fn finish(&mut self, complete: bool, out: &mut Vec<Piece>);
+
+    /// Whether the next text goes on with the content so far: only then is there anything to wait for
+    /// if that ends like the beginning of a stop string.
+    fn in_content(&self) -> bool;
+
+    /// Whether the answer is over: nothing that follows is part of it.
+    fn over(&self) -> bool;
+
+    /// Tokens of reasoning: its text and the markup around it.
+    fn reasoning_tokens(&self) -> u32;
+}
+
+impl Reader for Parser {
+    fn push(&mut self, id: TokenId, out: &mut Vec<Piece>) -> Flow {
+        Parser::push(self, id, out)
+    }
+    fn finish(&mut self, complete: bool, out: &mut Vec<Piece>) {
+        Parser::finish(self, complete, out)
+    }
+    fn in_content(&self) -> bool {
+        self.state == State::Content
+    }
+    fn over(&self) -> bool {
+        self.state == State::End
+    }
+    fn reasoning_tokens(&self) -> u32 {
+        self.reasoning_tokens
+    }
 }
 
 pub struct Parser {
@@ -96,7 +167,7 @@ impl Parser {
     /// `max_calls` tool calls: the model is then in the middle of a call it was not to make, and has
     /// nothing else to say. `seed` feeds the tool-call ids.
     pub fn new(sp: Specials, decoder: Box<dyn StreamDecoder>, start: &Start, max_calls: usize, seed: u64) -> (Parser, Vec<Piece>) {
-        let mut p = Parser { sp, decoder, state: State::Content, max_calls, name: String::new(), calls: 0, reasoning_tokens: 0, ids: IdSource(seed) };
+        let mut p = Parser { sp, decoder, state: State::Content, max_calls, name: String::new(), calls: 0, reasoning_tokens: 0, ids: IdSource::new(seed) };
         let mut first = vec![];
         match start {
             Start::Content => {}
@@ -175,38 +246,37 @@ impl Parser {
         if self.state == State::End {
             return Flow::Done;
         }
-        let sp = self.sp;
         let is = |marker: Option<TokenId>| marker == Some(id);
-        if id == sp.eos {
+        if self.sp.ends.contains(&id) {
             self.finish(true, out);
             return Flow::Done;
         }
-        if is(sp.tool_calls) {
+        if is(self.sp.tool_calls) {
             if matches!(self.state, State::ToolName | State::ToolCallId) {
                 self.close_call(out);
             }
             self.switch(State::ToolName, out);
             if self.calls >= self.max_calls {
                 self.state = State::End;
-                return Flow::Done;
+                return Flow::Enough;
             }
             return Flow::Continue;
         }
         match self.state {
-            State::Content if is(sp.think.map(|t| t.0)) => {
+            State::Content if is(self.sp.think.map(|t| t.0)) => {
                 self.reasoning_tokens += 1;
                 self.switch(State::Reasoning, out);
             }
-            State::Reasoning if is(sp.think.map(|t| t.1)) => {
+            State::Reasoning if is(self.sp.think.map(|t| t.1)) => {
                 self.reasoning_tokens += 1;
                 self.switch(State::Content, out);
             }
-            State::ToolName if is(sp.args) => {
+            State::ToolName if is(self.sp.args) => {
                 self.switch(State::ToolName, out);
                 self.state = if self.name_read(out) { State::ToolArgs } else { State::ToolCallId };
             }
-            State::ToolName if is(sp.call_id) => self.switch(State::ToolCallId, out),
-            State::ToolCallId if is(sp.args) => {
+            State::ToolName if is(self.sp.call_id) => self.switch(State::ToolCallId, out),
+            State::ToolCallId if is(self.sp.args) => {
                 // The name was complete before the id. Without one the arguments are dropped as well.
                 self.switch(State::ToolCallId, out);
                 if self.name_read(out) {
@@ -239,10 +309,15 @@ impl Parser {
 }
 
 /// Tool-call ids: 9 alphanumeric characters, the format of the baseline's Mistral parser.
-struct IdSource(u64);
+#[derive(Debug)]
+pub(crate) struct IdSource(u64);
 
 impl IdSource {
-    fn next_id(&mut self) -> String {
+    pub fn new(seed: u64) -> IdSource {
+        IdSource(seed)
+    }
+
+    pub fn next_id(&mut self) -> String {
         random_alphanumeric(&mut self.0, 9)
     }
 }
@@ -294,11 +369,11 @@ mod tests {
 
     fn parse_with(t: &ByteTokenizer, start: Start, max_calls: usize, complete: bool, script: &[&str]) -> Parsed {
         let tokens = ids(t, script);
-        let (mut p, mut pieces) = Parser::new(Specials::of(t, 2), t.decode_stream(), &start, max_calls, 7);
+        let (mut p, mut pieces) = Parser::new(Specials::of(t, &[2]), t.decode_stream(), &start, max_calls, 7);
         let (mut consumed, mut done) = (0, false);
         for &id in &tokens {
             consumed += 1;
-            if p.push(id, &mut pieces) == Flow::Done {
+            if p.push(id, &mut pieces) != Flow::Continue {
                 done = true;
                 break;
             }
@@ -348,6 +423,25 @@ mod tests {
         let p = parse_with(&tekken_like(), Start::Content, ANY, false, &["Hello"]);
         assert_eq!((p.pieces, p.done), (vec![content("Hello")], false));
         assert_eq!(parse(&["</s>"]), vec![]);
+    }
+
+    #[test]
+    fn a_response_ends_at_any_of_its_end_tokens() {
+        let t = tekken_like();
+        // `<SPECIAL_500>` ends a turn too, by what the model says of itself; `<SPECIAL_501>` does not.
+        for (end, others) in [("</s>", "<SPECIAL_501>"), ("<SPECIAL_500>", "<SPECIAL_501>")] {
+            for (script, want) in [
+                (vec!["Hi", others, "!", end, "ignored"], vec![content("Hi!")]),
+                (vec!["[THINK]", "all", end], vec![reasoning("all")]),
+                (vec!["[TOOL_CALLS]", "now", end], vec![call(0, "now"), args(0, "{}")]),
+            ] {
+                let (mut p, mut out) = Parser::new(Specials::of(&t, &[2, 500]), t.decode_stream(), &Start::Content, ANY, 1);
+                let flows: Vec<Flow> = ids(&t, &script).into_iter().map(|id| p.push(id, &mut out)).take_while(|f| *f == Flow::Continue).collect();
+                assert_eq!((no_ids(&out), p.state()), (want, State::End), "{script:?}");
+                let before = script.iter().take_while(|item| **item != end).copied().collect::<Vec<_>>();
+                assert_eq!(flows.len(), ids(&t, &before).len(), "it ends there, not before: {script:?}");
+            }
+        }
     }
 
     #[test]
@@ -416,7 +510,7 @@ mod tests {
         assert_eq!(no_ids(&p.pieces), vec![call(0, "f"), args(0, "{}")]);
         // A named function: the prompt ended with [TOOL_CALLS] name [ARGS]; the call is announced at once.
         let start = Start::ToolArgs { name: "get_weather".into() };
-        let (parser, first) = Parser::new(Specials::of(&tekken_like(), 2), tekken_like().decode_stream(), &start, ANY, 1);
+        let (parser, first) = Parser::new(Specials::of(&tekken_like(), &[2]), tekken_like().decode_stream(), &start, ANY, 1);
         assert_eq!((no_ids(&first), parser.state(), parser.tool_calls()), (vec![call(0, "get_weather")], State::ToolArgs, 1));
         let p = parse_with(&tekken_like(), start, ANY, true, &[r#"{"city": "Paris"}"#, "[TOOL_CALLS]", "g", "[ARGS]", "1", "</s>"]);
         assert_eq!(no_ids(&p.pieces), vec![call(0, "get_weather"), args(0, r#"{"city": "Paris"}"#), call(1, "g"), args(1, "1")]);
@@ -448,9 +542,9 @@ mod tests {
         }
         // What was held back of a character that never ended belongs to the text before the call.
         let t = tekken_like();
-        let (mut p, mut out) = Parser::new(Specials::of(&t, 2), t.decode_stream(), &Start::Content, 0, 1);
+        let (mut p, mut out) = Parser::new(Specials::of(&t, &[2]), t.decode_stream(), &Start::Content, 0, 1);
         let half = 1000 + 0xC3;
-        assert_eq!((p.push(half, &mut out), p.push(9, &mut out)), (Flow::Continue, Flow::Done));
+        assert_eq!((p.push(half, &mut out), p.push(9, &mut out)), (Flow::Continue, Flow::Enough));
         assert_eq!(out, vec![content("\u{FFFD}")]);
     }
 
@@ -497,7 +591,7 @@ mod tests {
         }
         // A forced call is announced under the name the client declared, as it is.
         let start = Start::ToolArgs { name: "f\n".into() };
-        let (_, first) = Parser::new(Specials::of(&tekken_like(), 2), tekken_like().decode_stream(), &start, ANY, 1);
+        let (_, first) = Parser::new(Specials::of(&tekken_like(), &[2]), tekken_like().decode_stream(), &start, ANY, 1);
         assert_eq!(no_ids(&first), vec![call(0, "f\n")]);
     }
 
@@ -514,7 +608,7 @@ mod tests {
         let t = tekken_like();
         let mut tokens = vec![];
         t.encode("[TOOL_CALLS]f[ARGS]{}</s>", &mut tokens);
-        let (mut p, mut out) = Parser::new(Specials::of(&t, 2), t.decode_stream(), &Start::Content, ANY, 1);
+        let (mut p, mut out) = Parser::new(Specials::of(&t, &[2]), t.decode_stream(), &Start::Content, ANY, 1);
         assert!(tokens.iter().all(|&id| p.push(id, &mut out) == Flow::Continue));
         p.finish(true, &mut out);
         assert_eq!(out, vec![content("[TOOL_CALLS]f[ARGS]{}</s>")]);
@@ -526,7 +620,7 @@ mod tests {
         let mut tokens = vec![];
         t.encode("é€😀", &mut tokens);
         assert_eq!(tokens.len(), 9, "one token per byte");
-        let (mut p, _) = Parser::new(Specials::of(&t, 2), t.decode_stream(), &Start::Content, ANY, 1);
+        let (mut p, _) = Parser::new(Specials::of(&t, &[2]), t.decode_stream(), &Start::Content, ANY, 1);
         let mut per_token = vec![];
         for &id in &tokens {
             let mut out = vec![];
@@ -537,7 +631,7 @@ mod tests {
         assert_eq!(texts, ["", "é", "", "", "€", "", "", "", "😀"]);
         // A character cut by a state change or by the end is flushed as U+FFFD into the state it began in.
         let first_two = &tokens[2..4];
-        let (mut p, mut out) = Parser::new(Specials::of(&t, 2), t.decode_stream(), &Start::Content, ANY, 1);
+        let (mut p, mut out) = Parser::new(Specials::of(&t, &[2]), t.decode_stream(), &Start::Content, ANY, 1);
         p.push(first_two[0], &mut out);
         p.push(first_two[1], &mut out);
         p.push(34, &mut out); // [THINK]
@@ -567,7 +661,7 @@ mod tests {
         ];
         let tokens = ids(&t, &script);
         let whole = {
-            let (mut p, mut out) = Parser::new(Specials::of(&t, 2), t.decode_stream(), &Start::Content, ANY, 3);
+            let (mut p, mut out) = Parser::new(Specials::of(&t, &[2]), t.decode_stream(), &Start::Content, ANY, 3);
             tokens.iter().for_each(|&id| {
                 p.push(id, &mut out);
             });
@@ -580,7 +674,7 @@ mod tests {
         // Chunks of every size, as steps or stream boundaries would cut them: the pieces of each
         // chunk, merged in order, are the same.
         for size in 1..=7 {
-            let (mut p, mut all) = Parser::new(Specials::of(&t, 2), t.decode_stream(), &Start::Content, ANY, 3);
+            let (mut p, mut all) = Parser::new(Specials::of(&t, &[2]), t.decode_stream(), &Start::Content, ANY, 3);
             for chunk in tokens.chunks(size) {
                 let mut out = vec![];
                 chunk.iter().for_each(|&id| {

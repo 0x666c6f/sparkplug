@@ -1,6 +1,7 @@
 //! The rig of the server's A-tests: a real engine on the tiny fixture (reference backend, CPU),
 //! the fixture's Tekken tokenizer, and — for tests that choose what the model says — a scripted
-//! token source behind the same HTTP layer.
+//! token source behind the same HTTP layer. [`native`] has the control tokens and the chat format of
+//! another model instead.
 #![allow(dead_code)]
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -10,16 +11,17 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
-use serde_json::Value;
+use serde_json::{json, Value};
 use sparkplug_core::backend::{Backend, KernelCall};
 use sparkplug_core::engine::request::{TokenLogprobs, Usage};
 use sparkplug_core::engine::{Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, Generation, HeadConfig, RouterConfig, Timings};
 use sparkplug_core::ids::{RecipeId, TokenId};
 use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::testing::{scripted_generation, CallFilter, Gate, InterposedBackend, OpenOnDrop, ScriptedGeneration};
-use sparkplug_core::{HostStatePool, ModelArch, PoolConfig, Rejected, Tokenizer};
+use sparkplug_core::{ByteTokenizer, HostStatePool, ModelArch, PoolConfig, Rejected, Tokenizer};
 use sparkplug_format::{MemStore, Tekken};
-use sparkplug_server::{router, AppState, ServerConfig, TokenSource};
+use sparkplug_server::template::{Rendered, Segment};
+use sparkplug_server::{router, AppState, ChatFormat, Grammar, ServerConfig, TokenSource};
 use tower::ServiceExt;
 
 /// The bytes of the tiny artifact, converted once per test binary.
@@ -107,8 +109,11 @@ pub struct Scripted {
     eos: TokenId,
     vocab: u32,
     scripts: Mutex<VecDeque<Script>>,
+    usual: Mutex<Script>,
     /// Every request submitted, in order.
     pub requests: Mutex<Vec<GenerateRequest>>,
+    /// What the client of each of them predicted, as tokens.
+    pub predictions: Mutex<Vec<Vec<TokenId>>>,
     reject: Mutex<Option<Rejected>>,
     manual: Mutex<bool>,
     /// The feeding ends of generations submitted in manual mode.
@@ -122,7 +127,9 @@ impl Scripted {
             eos,
             vocab,
             scripts: Mutex::default(),
+            usual: Mutex::new(Script { steps: vec![vec![eos]], cached_tokens: 0 }),
             requests: Mutex::default(),
+            predictions: Mutex::default(),
             reject: Mutex::default(),
             manual: Mutex::new(false),
             held: Mutex::default(),
@@ -133,6 +140,11 @@ impl Scripted {
     /// Queues the script of the next request.
     pub fn script(&self, steps: Vec<Vec<TokenId>>) {
         self.scripts.lock().unwrap().push_back(Script { steps, cached_tokens: 0 });
+    }
+
+    /// The script of every request for which none is queued: without it the model says nothing.
+    pub fn usually(&self, steps: Vec<Vec<TokenId>>) {
+        self.usual.lock().unwrap().steps = steps;
     }
 
     pub fn script_cached(&self, steps: Vec<Vec<TokenId>>, cached_tokens: u32) {
@@ -228,15 +240,20 @@ impl Scripted {
 
 impl TokenSource for Scripted {
     fn submit(&self, req: GenerateRequest) -> Result<Generation, Rejected> {
+        self.submit_predicted(req, &[])
+    }
+
+    fn submit_predicted(&self, req: GenerateRequest, prediction: &[TokenId]) -> Result<Generation, Rejected> {
         if let Some(r) = self.reject.lock().unwrap().take() {
             return Err(r);
         }
         let (generation, feed) = scripted_generation(self.next_id.fetch_add(1, Ordering::SeqCst), 4096);
         self.requests.lock().unwrap().push(req.clone());
+        self.predictions.lock().unwrap().push(prediction.to_vec());
         if *self.manual.lock().unwrap() {
             self.held.lock().unwrap().push(feed);
         } else {
-            let script = self.scripts.lock().unwrap().pop_front().unwrap_or_else(|| Script { steps: vec![vec![self.eos]], cached_tokens: 0 });
+            let script = self.scripts.lock().unwrap().pop_front().unwrap_or_else(|| self.usual.lock().unwrap().clone());
             self.play(&req, &script, &feed);
         }
         Ok(generation)
@@ -244,15 +261,17 @@ impl TokenSource for Scripted {
 }
 
 /// A server and what a test needs to talk to it and to look behind it.
-pub struct Rig {
+pub struct Rig<T = Tekken> {
     /// Dropped before the engine, which waits for its thread.
     _gate_opens: OpenOnDrop,
     pub app: axum::Router,
     pub state: AppState,
     pub engine: Arc<Engine>,
-    pub tok: Tekken,
+    pub tok: T,
     pub source: Arc<Scripted>,
     pub gate: Gate,
+    /// The special tokens by id.
+    names: &'static [&'static str],
 }
 
 /// A server whose chat completions come from scripts.
@@ -263,11 +282,141 @@ pub fn scripted(cfg: ServerConfig) -> Rig {
 /// [`scripted`] with a choice of the engine behind it, whose health the server reports.
 pub fn scripted_over(cfg: ServerConfig, o: EngineOptions) -> Rig {
     let (engine, tok, gate) = engine(o);
+    with_script(cfg, engine, tok, gate, &sparkplug_format::fixture::SPECIALS)
+}
+
+fn with_script<T: Tokenizer + Clone + 'static>(cfg: ServerConfig, engine: Arc<Engine>, tok: T, gate: Gate, names: &'static [&'static str]) -> Rig<T> {
     let info = engine.info();
     let source = Arc::new(Scripted::new(info.eos, info.vocab_size));
     let state = AppState::with_source(engine.clone(), source.clone(), Arc::new(tok.clone()), cfg);
-    Rig { _gate_opens: OpenOnDrop(gate.clone()), app: router(state.clone()), state, engine, tok, source, gate }
+    Rig { _gate_opens: OpenOnDrop(gate.clone()), app: router(state.clone()), state, engine, tok, source, gate, names }
 }
+
+/// A server for a model with a chat format of its own, whose answers come from scripts. Its tokens are
+/// the control tokens of the format and the bytes.
+pub fn native(grammar: Grammar, cfg: ServerConfig) -> Rig<ByteTokenizer> {
+    // The engine's EOS is token 2.
+    let names: &[&str] = match grammar {
+        Grammar::Qwen4 => &["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<tool_call>", "</tool_call>", "<think>", "</think>"],
+        Grammar::MuseGlimmer => &["<|begin_of_text|>", "<|end_of_text|>", "<|eot|>", "<|start|>", "<|message|>", "<|eom|>"],
+    };
+    let tok = ByteTokenizer { n_special: names.len() as u32, specials: names.iter().map(|s| s.to_string()).collect() };
+    let (engine, _, gate) = engine(EngineOptions::default());
+    with_script(ServerConfig { format: Some(small_format(grammar)), ..cfg }, engine, tok, gate, names)
+}
+
+/// The renderers of the native formats are in another crate and have their tests there. This one stands
+/// in for them: the marks around a message, what is in it, the names of the tools, the end of the prompt,
+/// and refusals.
+fn small_format(grammar: Grammar) -> ChatFormat {
+    let (before, between, after): (&[&str], &str, &[&str]) = match grammar {
+        Grammar::Qwen4 => (&["<|im_start|>"], "\n", &["<|im_end|>"]),
+        Grammar::MuseGlimmer => (&["<|start|>"], "<|message|>", &["<|eot|>"]),
+    };
+    let marks = ["<|im_start|>", "<|im_end|>", "<|start|>", "<|message|>", "<|eot|>", "<think>", "</think>", "<|begin_of_text|>"];
+    ChatFormat::new(grammar, move |text| {
+        let request: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        let mut segments = vec![];
+        let mut write = |item: &str| {
+            segments.push(marks.iter().find(|m| **m == item).map_or_else(|| Segment::Text(item.to_owned()), |m| Segment::Special(m)));
+        };
+        if grammar == Grammar::MuseGlimmer {
+            write("<|begin_of_text|>");
+        }
+        let mut message = |role: &str, text: &str| {
+            before.iter().for_each(|mark| write(mark));
+            write(role);
+            write(between);
+            write(text);
+            after.iter().for_each(|mark| write(mark));
+        };
+        if let Some(tools) = request["tools"].as_array() {
+            let names: Vec<&str> = tools.iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
+            if names.contains(&"unspeakable") {
+                return Err("a tool cannot be called that".into());
+            }
+            // With all that was said of them.
+            message("system", &format!("tools: {}, {}", names.join(", "), request["tools"]));
+        }
+        for m in request["messages"].as_array().ok_or("no messages")? {
+            let role = m["role"].as_str().filter(|role| ["system", "developer", "user", "assistant", "tool"].contains(role));
+            let mut text = m["reasoning_content"].as_str().map(|t| format!("({t})")).unwrap_or_default();
+            match &m["content"] {
+                Value::String(content) => text.push_str(content),
+                Value::Array(parts) => parts.iter().for_each(|p| text.push_str(p["text"].as_str().unwrap_or("?"))),
+                _ => {}
+            }
+            for call in m["tool_calls"].as_array().into_iter().flatten() {
+                text.push_str(&format!("{}: {}({})", call["id"], call["function"]["name"], call["function"]["arguments"]));
+            }
+            text.push_str(&m["tool_call_id"].as_str().map(|id| format!(" for {id}")).unwrap_or_default());
+            message(role.ok_or_else(|| format!("no such message: {m}"))?, &text);
+        }
+        let known = ["current_date", "add_generation_prompt"];
+        if let Some((name, _)) = request["chat_template_kwargs"].as_object().and_then(|all| all.iter().find(|(name, _)| !known.contains(&name.as_str()))) {
+            return Err(format!("no such switch: {name}"));
+        }
+        let effort = request["reasoning_effort"].as_str().unwrap_or("high");
+        if !["low", "high", "off"].contains(&effort) {
+            return Err(format!("no such effort: {effort}"));
+        }
+        before.iter().for_each(|mark| write(mark));
+        write("assistant");
+        if grammar == Grammar::Qwen4 {
+            write("\n");
+            write("<think>");
+            if effort == "off" {
+                write("</think>");
+            }
+        }
+        Ok(Rendered { segments })
+    })
+}
+
+/// What a model says in its own format: an answer after some reasoning, and one with two calls.
+pub fn answers(grammar: Grammar) -> [Vec<Vec<&'static str>>; 2] {
+    match grammar {
+        Grammar::Qwen4 => [
+            vec![vec!["Two pl"], vec!["us two.", "</think>", "It is"], vec![" four.", "<|im_end|>"]],
+            vec![
+                vec!["I need it.", "</think>", "Let me see.", "<tool_call>", "\n<function=ed"],
+                vec!["it>\n<parameter=path>\n75"],
+                vec!["001\n</parameter>\n<parameter=line>\n1", "2\n</parameter>\n</function>\n", "</tool_call>", "\n", "<tool_call>"],
+                vec!["\n<function=now>\n</function>\n", "</tool_call>", "<|im_end|>"],
+            ],
+        ],
+        Grammar::MuseGlimmer => [
+            vec![
+                vec![" to=se"],
+                vec!["lf", "<|message|>", "Two plus two.", "<|eom|>", "<|start|>", "assistant to=user", "<|message|>", "It is"],
+                vec![" four.", "<|eot|>"],
+            ],
+            vec![
+                vec![" to=self", "<|message|>", "I need it.", "<|eom|>", "<|start|>", "assistant to=commentary", "<|message|>", "Let me see."],
+                vec!["<|eom|>", "<|start|>", "assistant to=edit", "<|message|>", "<atem:function_calls>\n<atem:invoke name=\"edit\">\n<atem:para"],
+                vec![
+                    "meter name=\"path\">75001</atem:parameter>\n<atem:parameter name=\"line\">1",
+                    "2</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+                ],
+                vec![
+                    "<|eom|>",
+                    "<|start|>",
+                    "assistant to=now",
+                    "<|message|>",
+                    "<atem:function_calls>\n<atem:invoke name=\"now\">\n</atem:invoke>\n</atem:function_calls>",
+                    "<|eot|>",
+                ],
+            ],
+        ],
+    }
+}
+
+pub fn script<'a>(steps: &'a [Vec<&'static str>]) -> Vec<&'a [&'static str]> {
+    steps.iter().map(Vec::as_slice).collect()
+}
+
+/// The formats besides Mistral's.
+pub const FORMATS: [Grammar; 2] = [Grammar::Qwen4, Grammar::MuseGlimmer];
 
 /// A server over the real engine.
 pub fn real(cfg: ServerConfig, o: EngineOptions) -> Rig {
@@ -276,10 +425,11 @@ pub fn real(cfg: ServerConfig, o: EngineOptions) -> Rig {
     let info = engine.info();
     let state = AppState::new(engine.clone(), Arc::new(tok.clone()), cfg);
     let source = Arc::new(Scripted::new(info.eos, info.vocab_size));
-    Rig { _gate_opens: OpenOnDrop(gate.clone()), app: router(state.clone()), state, engine, tok, source, gate }
+    let names = &sparkplug_format::fixture::SPECIALS;
+    Rig { _gate_opens: OpenOnDrop(gate.clone()), app: router(state.clone()), state, engine, tok, source, gate, names }
 }
 
-impl Rig {
+impl<T: Tokenizer> Rig<T> {
     /// Token ids of a script: an item that names a special token is that token, anything else is
     /// tokenised as text.
     pub fn ids(&self, items: &[&str]) -> Vec<TokenId> {
@@ -327,13 +477,12 @@ impl Rig {
 
     /// Token ids back to text, special tokens by name.
     pub fn show(&self, ids: &[TokenId]) -> String {
-        let names = sparkplug_format::fixture::SPECIALS;
         let mut out = String::new();
         let mut d = self.tok.decode_stream();
         for &id in ids {
             if self.tok.is_special(id) {
                 out.push_str(&d.finish());
-                out.push_str(names[id as usize]);
+                out.push_str(self.names[id as usize]);
             } else {
                 out.push_str(&d.push(id));
             }
@@ -343,23 +492,44 @@ impl Rig {
     }
 
     pub async fn post(&self, body: &str) -> (StatusCode, Value) {
-        let (status, _, text) = call(&self.app, chat(body)).await;
-        (status, serde_json::from_str(&text).unwrap_or_else(|e| panic!("not JSON ({e}): {text}")))
+        self.post_to(CHAT, body).await
     }
 
     /// A non-streaming completion that must succeed.
     pub async fn complete(&self, body: &str) -> Value {
-        let (status, v) = self.post(body).await;
-        assert_eq!(status, StatusCode::OK, "{v}");
-        v
+        self.answer(CHAT, body).await
     }
 
     /// A streamed completion: the events of the whole stream.
     pub async fn stream(&self, body: &str) -> Vec<SseEvent> {
-        let (status, headers, text) = call(&self.app, chat(body)).await;
+        sse_events(&self.stream_of(CHAT, body).await)
+    }
+
+    /// What a JSON body gets from an endpoint.
+    pub async fn post_to(&self, path: &str, body: &str) -> (StatusCode, Value) {
+        let (status, _, text) = call(&self.app, to(path, body)).await;
+        (status, serde_json::from_str(&text).unwrap_or_else(|e| panic!("not JSON ({e}): {text}")))
+    }
+
+    /// An answer in one piece, to a request that must succeed.
+    pub async fn answer(&self, path: &str, body: &str) -> Value {
+        let (status, v) = self.post_to(path, body).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        v
+    }
+
+    /// The text of a whole stream.
+    pub async fn stream_of(&self, path: &str, body: &str) -> String {
+        let (status, headers, text) = call(&self.app, to(path, body)).await;
         assert_eq!(status, StatusCode::OK, "{text}");
         assert!(headers.iter().any(|(k, v)| k == "content-type" && v == "text/event-stream; charset=utf-8"), "{headers:?}");
-        sse_events(&text)
+        text
+    }
+
+    /// What is wrong with a request: status, `error.code`, `error.param`.
+    pub async fn refusal(&self, path: &str, body: &str) -> (u16, String, Option<String>) {
+        let (status, v) = self.post_to(path, body).await;
+        (status.as_u16(), error_code(&v), v["error"]["param"].as_str().map(str::to_owned))
     }
 
     pub async fn metrics(&self) -> String {
@@ -379,8 +549,21 @@ pub fn get(path: &str) -> Request<Body> {
     Request::get(path).body(Body::empty()).unwrap()
 }
 
+pub const CHAT: &str = "/v1/chat/completions";
+
+/// A request with these fields besides the model.
+pub fn body(fields: Value) -> String {
+    let mut body = serde_json::json!({"model": "spark"});
+    body.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+    body.to_string()
+}
+
 pub fn chat(body: &str) -> Request<Body> {
-    Request::post("/v1/chat/completions").header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()
+    to(CHAT, body)
+}
+
+pub fn to(path: &str, body: &str) -> Request<Body> {
+    Request::post(path).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap()
 }
 
 /// Raw HTTP over a real socket, for the tests that need a client that goes away.
@@ -517,6 +700,23 @@ pub struct Assembled {
     pub usage: Option<Value>,
 }
 
+/// The choices of a stream with several, each as [`assemble`] has it; the usage is the last one's.
+pub fn assemble_choices(chunks: &[Value], n: usize) -> Vec<Assembled> {
+    let of = |i: usize| {
+        let own = chunks.iter().filter(|c| c.get("usage").is_some() && i + 1 == n || c["choices"][0]["index"] == i);
+        let as_the_only_one = |mut c: Value| {
+            if c.get("usage").is_none() {
+                c["choices"][0]["index"] = 0.into();
+            }
+            c
+        };
+        assemble(&own.cloned().map(as_the_only_one).collect::<Vec<_>>())
+    };
+    assert!(chunks.iter().all(|c| c["choices"].as_array().unwrap().len() <= 1), "a chunk is about one choice");
+    assert!(chunks.iter().filter_map(|c| c["choices"][0]["index"].as_u64()).all(|i| i < n as u64), "a choice nobody asked for");
+    (0..n).map(of).collect()
+}
+
 pub fn assemble(chunks: &[Value]) -> Assembled {
     let mut a = Assembled::default();
     for c in chunks {
@@ -553,4 +753,78 @@ pub fn assemble(chunks: &[Value]) -> Assembled {
         }
     }
     a
+}
+
+/// The events of a stream of `/v1/responses`, whose framing is checked: the name of each is there twice, and
+/// they are numbered.
+pub fn response_events(stream: &str) -> Vec<Value> {
+    assert!(stream.ends_with("\n\n"), "the stream ends inside a frame: {stream:?}");
+    let mut events = vec![];
+    for frame in stream.split_terminator("\n\n").filter(|frame| !frame.starts_with(':')) {
+        let (name, data) = frame.split_once('\n').unwrap_or_else(|| panic!("a name and data: {frame:?}"));
+        let data = data.strip_prefix("data: ").unwrap_or_else(|| panic!("no data: {frame:?}"));
+        let event: Value = serde_json::from_str(data).unwrap_or_else(|e| panic!("not JSON ({e}): {data}"));
+        assert_eq!((name.strip_prefix("event: "), event["sequence_number"].as_u64()), (event["type"].as_str(), Some(events.len() as u64)), "{frame}");
+        events.push(event);
+    }
+    events
+}
+
+/// The items of a response as a client puts them together from the events between the first two and the last.
+/// On the way it is checked that the items come one after the other, each with all of its events, and that
+/// what is said at the end of each is what had come.
+pub fn assembled_items(events: &[Value]) -> Vec<Value> {
+    let (first, rest) = events.split_at(2);
+    assert_eq!((&first[0]["type"], &first[1]["type"]), (&json!("response.created"), &json!("response.in_progress")));
+    let (last, rest) = rest.split_last().unwrap();
+    let mut items: Vec<Value> = vec![];
+    let mut open = false;
+    for e in rest {
+        let kind = e["type"].as_str().unwrap();
+        let at = e["output_index"].as_u64().unwrap() as usize;
+        if kind == "response.output_item.added" {
+            assert!(!open && at == items.len() && e["item"]["status"] == "in_progress", "{e}");
+            items.push(e["item"].clone());
+            open = true;
+            continue;
+        }
+        assert!(open && at + 1 == items.len(), "about the item that is open: {e}");
+        let item = &mut items[at];
+        if kind == "response.output_item.done" {
+            item["status"] = e["item"]["status"].clone();
+            assert_eq!(e["item"], *item);
+            open = false;
+            continue;
+        }
+        assert_eq!((&e["item_id"], e.get("content_index").cloned()), (&item["id"], item.get("content").map(|_| json!(0))), "{e}");
+        match kind {
+            "response.content_part.added" => item["content"].as_array_mut().unwrap().push(e["part"].clone()),
+            "response.output_text.delta" | "response.reasoning_text.delta" => {
+                let part = &mut item["content"][0];
+                assert_eq!(part["type"], kind.trim_start_matches("response.").trim_end_matches(".delta"));
+                assert_ne!(e["delta"], "", "nothing is no news");
+                part["text"] = json!(format!("{}{}", part["text"].as_str().unwrap(), e["delta"].as_str().unwrap()));
+                if let Some(new) = e.get("logprobs") {
+                    part["logprobs"].as_array_mut().unwrap().extend(new.as_array().unwrap().clone());
+                }
+            }
+            "response.output_text.done" | "response.reasoning_text.done" => {
+                let part = &mut item["content"][0];
+                assert_eq!(e["text"], part["text"]);
+                // Tokens that brought no text any more, those of a stop string, are here for the first time.
+                if let Some(all) = e.get("logprobs") {
+                    assert!(all.as_array().unwrap().starts_with(part["logprobs"].as_array().unwrap()), "{e}");
+                    part["logprobs"] = all.clone();
+                }
+            }
+            "response.content_part.done" => assert_eq!(e["part"], item["content"][0]),
+            "response.function_call_arguments.delta" => {
+                item["arguments"] = json!(format!("{}{}", item["arguments"].as_str().unwrap(), e["delta"].as_str().unwrap()));
+            }
+            "response.function_call_arguments.done" => assert_eq!((&e["arguments"], &e["name"]), (&item["arguments"], &item["name"])),
+            _ => panic!("no such event: {e}"),
+        }
+    }
+    assert!(!open || last["type"] == "response.failed", "every item ends");
+    items
 }

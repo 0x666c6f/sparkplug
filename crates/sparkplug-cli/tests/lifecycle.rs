@@ -110,8 +110,8 @@ fn a_request_never_finished_does_not_hold_the_drain_past_its_grace() {
     let t = Instant::now();
     srv.signal(SIGTERM);
     assert_eq!(srv.wait(Duration::from_secs(20)), Some(0), "{}", srv.log.join("\n"));
-    // The engine drained at once; the connection got its two seconds to close, and no more.
-    assert!(t.elapsed() > Duration::from_millis(1500) && t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
+    // The engine drained at once; half a request got one second more to become a whole one.
+    assert!(t.elapsed() > Duration::from_millis(900) && t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
     assert!(srv.log.iter().any(|l| l == "stopped"), "{}", srv.log.join("\n"));
 }
 

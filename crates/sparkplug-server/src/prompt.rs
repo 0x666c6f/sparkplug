@@ -1,6 +1,7 @@
 //! From a validated request to the engine's prompt (API_AND_CLI.md §6.4): the conversation is
 //! laid out by the Tekken v15 template of [`crate::template`] — the renderer the T-TOK golden
-//! corpus holds to `mistral_common` — and tokenised with the served tokenizer. What the server
+//! corpus holds to `mistral_common` — or by the renderer of the model's own format
+//! ([`crate::template::ChatFormat`]), and tokenised with the served tokenizer. What the server
 //! adds is its own: the default reasoning effort (`--default-reasoning-effort`), the state the
 //! output parser starts in (§6.5), and the §6.9 error of a request the template refuses.
 use std::sync::OnceLock;
@@ -9,14 +10,23 @@ use sparkplug_core::ids::TokenId;
 use sparkplug_core::{ChatDialect, Tokenizer};
 
 use crate::errors::ApiError;
+use crate::parser::Markup;
 use crate::schema::{template_error, ReasoningEffort};
-use crate::template::{self, Chunk, Content, ErrorKind, Message, MistralV15, Rendered, Segment, SettingsBuilder, TemplateError, ToolChoice};
+use crate::template::{self, ChatFormat, Chunk, Content, ErrorKind, Grammar, Message, MistralV15, NativeRequest};
+use crate::template::{Rendered, Segment, SettingsBuilder, TemplateError, ToolChoice};
+
+/// The tokens a response ends with, by the names they have in the tokenizers of the served
+/// architectures. A model can have several: a chat with Muse-Glimmer ends at `<|eot|>`, a text at
+/// `<|end_of_text|>`.
+pub const END_TOKENS: [&str; 5] = ["</s>", "<|eot|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>"];
 
 /// The control tokens the output parser reacts to (§6.5), by id. A tokenizer may lack some of
 /// them: the tiny fixture has no `[CALL_ID]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Specials {
-    pub eos: TokenId,
+    /// Every token a response ends with. The engine is given all of them: by itself it stops only
+    /// at the architecture's EOS.
+    pub ends: Vec<TokenId>,
     /// `[THINK]` and `[/THINK]`.
     pub think: Option<(TokenId, TokenId)>,
     pub tool_calls: Option<TokenId>,
@@ -25,10 +35,22 @@ pub struct Specials {
 }
 
 impl Specials {
-    /// Looks the markers up in `t`; `eos` is the architecture's when the tokenizer does not name it.
-    pub fn of(t: &dyn Tokenizer, eos: TokenId) -> Specials {
+    /// The end tokens alone: every other token is text, or nothing.
+    pub fn plain(&self) -> Specials {
+        Specials { ends: self.ends.clone(), think: None, tool_calls: None, args: None, call_id: None }
+    }
+
+    /// Looks the markers up in `t`. A response ends at the tokens of `ends`, which the model says of
+    /// itself, and at those of [`END_TOKENS`] the tokenizer has.
+    pub fn of(t: &dyn Tokenizer, ends: &[TokenId]) -> Specials {
+        let mut all: Vec<TokenId> = vec![];
+        for id in ends.iter().copied().chain(END_TOKENS.iter().filter_map(|name| t.special(name))) {
+            if !all.contains(&id) {
+                all.push(id);
+            }
+        }
         Specials {
-            eos: t.special("</s>").unwrap_or(eos),
+            ends: all,
             think: t.special("[THINK]").zip(t.special("[/THINK]")),
             tool_calls: t.special("[TOOL_CALLS]"),
             args: t.special("[ARGS]"),
@@ -62,7 +84,51 @@ pub const CONTROL_TOKENS: [&str; 19] = [
 
 /// The name of a control token, for log-probability entries (a special token has no bytes).
 pub fn control_token_name(t: &dyn Tokenizer, id: TokenId) -> Option<&'static str> {
-    CONTROL_TOKENS.into_iter().find(|name| t.special(name) == Some(id))
+    CONTROL_TOKENS.into_iter().chain(END_TOKENS).chain(Grammar::TOKENS).find(|name| t.special(name) == Some(id))
+}
+
+/// A token as a text to read: a control token by its name, any other token as what it stands for, with
+/// U+FFFD for bytes that are no character by themselves.
+pub fn token_text(t: &dyn Tokenizer, id: TokenId) -> String {
+    if t.is_special(id) {
+        control_token_name(t, id).map_or_else(|| format!("<special_{id}>"), str::to_owned)
+    } else {
+        String::from_utf8_lossy(&t.token_bytes(id)).into_owned()
+    }
+}
+
+/// Token ids as a text to read, control tokens by name. Between them, characters can go over several
+/// tokens.
+pub fn text_of(t: &dyn Tokenizer, ids: &[TokenId]) -> String {
+    let (mut text, mut decoder) = (String::new(), t.decode_stream());
+    for &id in ids {
+        if t.is_special(id) {
+            text.push_str(&decoder.finish());
+            text.push_str(&token_text(t, id));
+        } else {
+            text.push_str(&decoder.push(id));
+        }
+    }
+    text.push_str(&decoder.finish());
+    text
+}
+
+/// The longest name of a control token that is looked for in a text.
+const LONGEST_NAME: usize = 64;
+
+/// A text cut at the control tokens it names: pieces of text, each with the token behind it.
+fn at_names<'a>(t: &dyn Tokenizer, text: &'a str) -> Vec<(&'a str, Option<TokenId>)> {
+    let (mut pieces, mut from, mut at) = (vec![], 0, 0);
+    while let Some(open) = text[at..].find('<').map(|i| at + i) {
+        at = open + 1;
+        let Some(close) = text.as_bytes()[open..].iter().take(LONGEST_NAME).position(|&b| b == b'>').map(|i| open + i + 1) else { continue };
+        if let Some(id) = t.special(&text[open..close]) {
+            pieces.push((&text[from..open], Some(id)));
+            (from, at) = (close, close);
+        }
+    }
+    pieces.push((&text[from..], None));
+    pieces
 }
 
 /// Where the model's output begins: the state the output parser starts in (§6.5).
@@ -96,19 +162,43 @@ impl Start {
     }
 }
 
+/// What the prompt of a chat is laid out from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Conversation {
+    /// For the template of this crate. The `reasoning_effort` of `request` is left unset: the renderer
+    /// fills it from `effort`, which is the client's, and the server's default.
+    Mistral { request: template::ChatRequest, effort: Option<ReasoningEffort> },
+    /// For the renderer of the model's own format.
+    Native(NativeRequest),
+}
+
+impl Conversation {
+    /// Whether the model is shown tools it may call.
+    pub fn has_tools(&self) -> bool {
+        match self {
+            Conversation::Mistral { request, .. } => request.tool_choice != ToolChoice::None && request.tools.as_ref().is_some_and(|t| !t.is_empty()),
+            Conversation::Native(request) => !request.tools.is_empty(),
+        }
+    }
+}
+
 /// A prompt ready for the engine.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Prompt {
     /// BOS included.
     pub tokens: Vec<TokenId>,
     pub start: Start,
+    /// What the answer to it is written in.
+    pub markup: Markup,
 }
 
 /// How the served model's prompts are laid out; fixed when the server starts.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct Renderer {
     dialect: ChatDialect,
     template: MistralV15,
+    /// The model's own format, which then counts instead of the dialect.
+    format: Option<ChatFormat>,
     /// The architecture's BOS, for a tokenizer that does not name `<s>` (raw dialect only).
     bos: TokenId,
     /// The effort of a request that names none; `None`: no effort is rendered for it.
@@ -127,28 +217,56 @@ impl Renderer {
         let settings = if has_settings { SettingsBuilder::nemochonk() } else { SettingsBuilder::none() };
         // `reasoning_effort: "none"` is part of the API (§6.1): it leaves the effort out. So are the
         // server's own answers in the history.
-        Renderer { dialect, template: MistralV15 { settings, effort_none: true, own_answers: true }, bos, default_effort, longest_token: OnceLock::new() }
+        let template = MistralV15 { settings, effort_none: true, own_answers: true };
+        Renderer { dialect, template, format: None, bos, default_effort, longest_token: OnceLock::new() }
     }
 
-    /// Lays `request` out and tokenises it. `effort` is the request's `reasoning_effort`; the
-    /// server's default stands in for an absent one. A prompt that leaves no room in `max_context`
-    /// for one generated token is refused, and one that cannot leave any is not tokenised.
-    pub fn render(
-        &self,
-        tokenizer: &dyn Tokenizer,
-        request: &mut template::ChatRequest,
-        effort: Option<ReasoningEffort>,
-        max_context: u32,
-    ) -> Result<Prompt, ApiError> {
-        let prompt = if self.dialect == ChatDialect::Raw {
-            self.raw(tokenizer, request, max_context)?
-        } else {
-            self.conversation(tokenizer, request, effort, max_context)?
+    /// The renderer of a model with a chat format of its own, if it has one.
+    pub fn with_format(self, format: Option<ChatFormat>) -> Renderer {
+        Renderer { format, ..self }
+    }
+
+    /// Lays a conversation out and tokenises it. A prompt that leaves no room in `max_context` for one
+    /// generated token is refused, and one that cannot leave any is not tokenised.
+    pub fn render(&self, tokenizer: &dyn Tokenizer, conversation: &mut Conversation, max_context: u32) -> Result<Prompt, ApiError> {
+        let prompt = match conversation {
+            Conversation::Mistral { request, .. } if self.dialect == ChatDialect::Raw => self.raw(tokenizer, request, max_context)?,
+            Conversation::Mistral { request, effort } => self.conversation(tokenizer, request, *effort, max_context)?,
+            Conversation::Native(request) => self.native(tokenizer, request, max_context)?,
         };
-        if prompt.tokens.len() >= max_context as usize {
-            return Err(ApiError::context_length_exceeded(prompt.tokens.len(), max_context));
-        }
+        check_length("messages", &prompt.tokens, max_context)?;
         Ok(prompt)
+    }
+
+    /// Tokenises a text that is no conversation (`prompt` of `/v1/completions`), with `special` behind the
+    /// token that every text of the model begins with, if there is one. It is held to the same limit.
+    ///
+    /// It is read as the model's own tokenizer reads a text. That of a model with a format of its own
+    /// takes the name of a control token for the token, which is how a prompt that a client has laid out
+    /// itself gets them; `mistral_common` does not, and has such a client send token ids.
+    pub fn text(&self, tokenizer: &dyn Tokenizer, text: &str, special: bool, max_context: u32) -> Result<Vec<TokenId>, ApiError> {
+        let first = match &self.format {
+            Some(format) => format.grammar.bos().and_then(|name| tokenizer.special(name)),
+            None => Some(tokenizer.special("<s>").unwrap_or(self.bos)),
+        };
+        let mut tokens: Vec<TokenId> = first.filter(|_| special).into_iter().collect();
+        let pieces = if self.format.is_some() { at_names(tokenizer, text) } else { vec![(text, None)] };
+        let at_least = |longest| pieces.iter().map(|(text, control)| text.len().div_ceil(longest) + control.iter().len()).sum::<usize>();
+        self.can_fit("prompt", tokenizer, max_context, |longest| tokens.len() + at_least(longest))?;
+        for (text, control) in pieces {
+            tokenizer.encode(text, &mut tokens);
+            tokens.extend(control);
+        }
+        check_length("prompt", &tokens, max_context)?;
+        Ok(tokens)
+    }
+
+    fn native(&self, tokenizer: &dyn Tokenizer, request: &NativeRequest, max_context: u32) -> Result<Prompt, ApiError> {
+        let format = self.format.as_ref().ok_or_else(|| ApiError::internal("a request for a chat format this server has none of"))?;
+        let (rendered, start) = format.render(request).map_err(|(field, e)| template_error(field, e))?;
+        self.can_fit("messages", tokenizer, max_context, |longest| rendered.at_least(longest))?;
+        let tokens = rendered.tokens(tokenizer).map_err(render_error)?;
+        Ok(Prompt { tokens, start, markup: Markup::Native(format.grammar, request.signatures.clone()) })
     }
 
     fn conversation(
@@ -163,22 +281,42 @@ impl Renderer {
         let effort = effort.or(self.default_effort).unwrap_or(ReasoningEffort::None);
         request.reasoning_effort = Some(effort.as_str().to_owned());
         let rendered = self.template.render(request).map_err(render_error)?;
-        self.can_fit(tokenizer, max_context, |longest| rendered.at_least(longest))?;
+        self.can_fit("messages", tokenizer, max_context, |longest| rendered.at_least(longest))?;
         let tokens = rendered.tokens(tokenizer).map_err(render_error)?;
-        Ok(Prompt { tokens, start: Start::of(&rendered) })
+        Ok(Prompt { tokens, start: Start::of(&rendered), markup: Markup::Tekken })
+    }
+
+    /// The most bytes a token stands for.
+    fn longest_token(&self, tokenizer: &dyn Tokenizer) -> usize {
+        *self.longest_token.get_or_init(|| (0..tokenizer.vocab_size()).map(|id| tokenizer.token_bytes(id).len()).max().unwrap_or(0).max(1))
+    }
+
+    /// The first `most` tokens of a text that is no part of the prompt (`prediction`). Of a text that
+    /// has more whatever its tokens are, no more is read than they can stand for.
+    pub fn hint(&self, tokenizer: &dyn Tokenizer, text: &str, most: usize) -> Vec<TokenId> {
+        let mut end = text.len();
+        if end > most {
+            end = end.min(most.saturating_mul(self.longest_token(tokenizer)));
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+        }
+        let mut tokens = vec![];
+        tokenizer.encode(&text[..end], &mut tokens);
+        tokens.truncate(most);
+        tokens
     }
 
     /// Tokenising takes a second for 32 MiB of text: that is not spent on a prompt whose length alone
     /// says that it is too long, whatever its tokens are. `at_least(n)`: the fewest tokens it can be
-    /// if none stands for more than `n` bytes.
-    fn can_fit(&self, tokenizer: &dyn Tokenizer, max_context: u32, at_least: impl Fn(usize) -> usize) -> Result<(), ApiError> {
+    /// if none stands for more than `n` bytes. `param` is the field it comes from.
+    fn can_fit(&self, param: &str, tokenizer: &dyn Tokenizer, max_context: u32, at_least: impl Fn(usize) -> usize) -> Result<(), ApiError> {
         // No token stands for less than a byte: that many are the most it can be.
         if at_least(1) < max_context as usize {
             return Ok(());
         }
-        let longest = *self.longest_token.get_or_init(|| (0..tokenizer.vocab_size()).map(|id| tokenizer.token_bytes(id).len()).max().unwrap_or(0).max(1));
-        match at_least(longest) {
-            n if n >= max_context as usize => Err(ApiError::context_length_exceeded_by_far(n, max_context)),
+        match at_least(self.longest_token(tokenizer)) {
+            n if n >= max_context as usize => Err(ApiError::context_length_exceeded_by_far(param, n, max_context)),
             _ => Ok(()),
         }
     }
@@ -201,11 +339,19 @@ impl Renderer {
                 Message::Assistant { content, .. } => content.iter().for_each(&mut add),
             }
         }
-        self.can_fit(tokenizer, max_context, |longest| 1 + text.len().div_ceil(longest))?;
+        self.can_fit("messages", tokenizer, max_context, |longest| 1 + text.len().div_ceil(longest))?;
         let mut tokens = vec![tokenizer.special("<s>").unwrap_or(self.bos)];
         tokenizer.encode(&text, &mut tokens);
-        Ok(Prompt { tokens, start: Start::Content })
+        Ok(Prompt { tokens, start: Start::Content, markup: Markup::Tekken })
     }
+}
+
+/// Whether a prompt leaves room for a token.
+pub(crate) fn check_length(param: &str, tokens: &[TokenId], max_context: u32) -> Result<(), ApiError> {
+    if tokens.len() >= max_context as usize {
+        return Err(ApiError::context_length_exceeded(param, tokens.len(), max_context));
+    }
+    Ok(())
 }
 
 /// A request the template refuses to lay out: its tools, or — everything else it checks at that
@@ -278,7 +424,7 @@ pub(crate) mod tests {
 
     fn request(body: &str) -> ChatRequest {
         let served = vec!["m".to_string()];
-        ChatRequest::parse(body.as_bytes(), &Limits { served: &served, strict: false, vocab_size: 1256 }).unwrap()
+        ChatRequest::parse(body.as_bytes(), &Limits { served: &served, strict: false, vocab_size: 1256, grammar: None }).unwrap()
     }
 
     /// Token ids as text, control tokens by name.
@@ -299,7 +445,7 @@ pub(crate) mod tests {
 
     fn render_with(t: &ByteTokenizer, default: Option<ReasoningEffort>, body: &str) -> Result<(String, Start), ApiError> {
         let mut req = request(body);
-        let prompt = Renderer::new(t, ChatDialect::MistralV15, 1, default).render(t, &mut req.prompt, req.reasoning_effort, u32::MAX)?;
+        let prompt = Renderer::new(t, ChatDialect::MistralV15, 1, default).render(t, &mut req.prompt, u32::MAX)?;
         Ok((show(t, &prompt.tokens), prompt.start))
     }
 
@@ -318,13 +464,13 @@ pub(crate) mod tests {
 
     #[test]
     fn the_parser_markers_are_looked_up_by_name() {
-        let sp = Specials::of(&tekken_like(), 2);
-        assert_eq!((sp.eos, sp.think, sp.tool_calls, sp.args, sp.call_id), (2, Some((34, 35)), Some(9), Some(32), Some(33)));
-        let sp = Specials::of(&fixture_like(), 2);
-        assert_eq!((sp.eos, sp.think, sp.tool_calls, sp.args, sp.call_id), (2, Some((13, 14)), Some(9), Some(15), None));
+        let sp = Specials::of(&tekken_like(), &[2]);
+        assert_eq!((sp.ends, sp.think, sp.tool_calls, sp.args, sp.call_id), (vec![2], Some((34, 35)), Some(9), Some(32), Some(33)));
+        let sp = Specials::of(&fixture_like(), &[2]);
+        assert_eq!((sp.ends, sp.think, sp.tool_calls, sp.args, sp.call_id), (vec![2], Some((13, 14)), Some(9), Some(15), None));
         // A tokenizer without names: the architecture's EOS, and nothing to parse.
-        let sp = Specials::of(&ByteTokenizer { n_special: 3, specials: vec![] }, 2);
-        assert_eq!(sp, Specials { eos: 2, think: None, tool_calls: None, args: None, call_id: None });
+        let sp = Specials::of(&ByteTokenizer { n_special: 3, specials: vec![] }, &[2]);
+        assert_eq!(sp, Specials { ends: vec![2], think: None, tool_calls: None, args: None, call_id: None });
 
         let t = tekken_like();
         assert_eq!(control_token_name(&t, 9), Some("[TOOL_CALLS]"));
@@ -337,6 +483,23 @@ pub(crate) mod tests {
                 assert_eq!(control_token_name(&t, id), Some(name));
             }
         }
+    }
+
+    #[test]
+    fn a_response_ends_at_every_end_token_of_the_model() {
+        let with = |names: &[&str]| ByteTokenizer { n_special: names.len() as u32, specials: names.iter().map(|s| s.to_string()).collect() };
+        // As in Muse-Glimmer's and Qwen4's tokenizers: what ends a text and what ends a turn. `<|eom|>`
+        // ends a message, after which the turn goes on.
+        let muse = with(&["<|begin_of_text|>", "<|end_of_text|>", "<|start|>", "<|message|>", "<|eom|>", "<|eot|>"]);
+        assert_eq!(Specials::of(&muse, &[1]).ends, [1, 5], "the EOS, and the one it does not name");
+        assert_eq!(Specials::of(&muse, &[1, 5]).ends, [1, 5], "each once");
+        let qwen4 = with(&["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>"]);
+        assert_eq!(Specials::of(&qwen4, &[2, 0]).ends, [2, 0], "in the model's order");
+        assert_eq!(Specials::of(&qwen4, &[2]).ends, [2, 0]);
+        // What the model says counts, whatever its tokenizer calls it.
+        assert_eq!(Specials::of(&tekken_like(), &[2, 11, 12]).ends, [2, 11, 12]);
+        assert_eq!(control_token_name(&muse, 5), Some("<|eot|>"));
+        assert_eq!((control_token_name(&qwen4, 2), control_token_name(&qwen4, 3)), (Some("<|im_end|>"), Some("<think>")));
     }
 
     #[test]
@@ -454,19 +617,16 @@ pub(crate) mod tests {
             r#"{"model": "m", "messages": [{"role": "system", "content": "S. "}, {"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]},
                 {"role": "assistant", "content": " c", "prefix": true}]}"#,
         );
-        let prompt = raw.render(&t, &mut req.prompt, None, 1024).unwrap();
+        let prompt = raw.render(&t, &mut req.prompt, 1024).unwrap();
         assert_eq!((show(&t, &prompt.tokens), prompt.start), ("<s>S. ab c".to_string(), Start::Content));
         let mut tools =
             request(r#"{"model": "m", "messages": [{"role": "user", "content": "q"}], "tools": [{"type": "function", "function": {"name": "f"}}]}"#);
-        let e = raw.render(&t, &mut tools.prompt, None, 1024).unwrap_err();
+        let e = raw.render(&t, &mut tools.prompt, 1024).unwrap_err();
         assert_eq!((e.code, e.param.as_deref()), ("unsupported_parameter", Some("tools")));
         // A tokenizer that does not name <s>: the architecture's BOS.
         let nameless = ByteTokenizer { n_special: 3, specials: vec![] };
         let mut req = request(r#"{"model": "m", "messages": [{"role": "user", "content": "a"}]}"#);
-        assert_eq!(
-            Renderer::new(&nameless, ChatDialect::Raw, 1, None).render(&nameless, &mut req.prompt, None, 1024).unwrap().tokens,
-            vec![1, 3 + u32::from(b'a')]
-        );
+        assert_eq!(Renderer::new(&nameless, ChatDialect::Raw, 1, None).render(&nameless, &mut req.prompt, 1024).unwrap().tokens, vec![1, 3 + u32::from(b'a')]);
     }
 
     /// Bytes are tokens, and so are runs of eight times the same byte.
@@ -508,7 +668,7 @@ pub(crate) mod tests {
             let r = Renderer::new(&t, dialect, 1, None);
             let render = |text: &str| {
                 let mut req = request(&format!(r#"{{"model": "m", "messages": [{{"role": "user", "content": "{text}"}}]}}"#));
-                r.render(&t, &mut req.prompt, None, 100).map(|p| p.tokens.len()).map_err(|e| (e.code, e.message))
+                r.render(&t, &mut req.prompt, 100).map(|p| p.tokens.len()).map_err(|e| (e.code, e.message))
             };
             let refused = |n: usize, how: &str| Err(("context_length_exceeded", format!("prompt is {how}{n} tokens; the context limit is 100")));
             // The longest tokens there are: one token has to fit after the prompt, and does.

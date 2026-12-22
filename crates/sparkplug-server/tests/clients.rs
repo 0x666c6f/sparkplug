@@ -293,3 +293,183 @@ async fn a_pipelined_request_waits_for_the_first_and_is_answered() {
     let _ = stop.send(());
     server.await.unwrap().unwrap();
 }
+
+/// Reads until the server closes the connection.
+async fn rest(s: &mut TcpStream) -> String {
+    let mut raw = vec![];
+    tokio::time::timeout(STUCK, s.read_to_end(&mut raw)).await.expect("the connection is still open").unwrap();
+    String::from_utf8(raw).unwrap()
+}
+
+/// The head of a request with a body, but for the empty line.
+fn head(path: &str) -> String {
+    format!("POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n")
+}
+
+/// `serve` ends when it is told to, whatever its clients have sent by then, and however patient it is with
+/// them otherwise: whoever is in the middle of a request gets a moment to send the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn half_a_request_does_not_hold_a_server_that_stops() {
+    let (head, whole) = (head(CHAT), "GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n");
+    let sent = [
+        String::new(),
+        "POST /v1/cha".into(),
+        head.clone(),
+        format!("{head}Content-Length: 100\r\n\r\n"),
+        format!("{head}Content-Length: 100\r\n\r\n{{\"model\""),
+        format!("{head}Transfer-Encoding: chunked\r\n\r\n8\r\n{{\"mod"),
+        whole.into(),
+        format!("{whole}{head}"),
+        format!("{whole}{head}Content-Length: 100\r\n\r\n{{\"model\""),
+    ];
+    let stops = |sent: String, client_timeout| async move {
+        let rig = scripted(ServerConfig { client_timeout, ..server_config() });
+        let (addr, stop, server) = serve_rig(&rig).await;
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(sent.as_bytes()).await.unwrap();
+        tokio::time::sleep(50 * MS).await;
+        let _ = stop.send(());
+        tokio::time::timeout(Duration::from_secs(10), server).await.unwrap_or_else(|_| panic!("held by {sent:?}, {client_timeout:?}")).unwrap().unwrap();
+        drop(s);
+    };
+    let all: Vec<_> = sent.into_iter().flat_map(|s| [None, Some(Duration::from_secs(30))].map(|t| tokio::spawn(stops(s.clone(), t)))).collect();
+    for one in all {
+        one.await.unwrap();
+    }
+}
+
+/// Whoever says that more comes than the server takes is told before any of it has come. A client that asks
+/// first whether it may send its body, as curl does with a large one, does not send it for nothing.
+#[tokio::test]
+async fn a_body_that_is_too_large_is_refused_by_its_length() {
+    let rig = scripted(ServerConfig { max_body_bytes: 4096, ..server_config() });
+    let (addr, stop, server) = serve_rig(&rig).await;
+    for path in ["/v1/chat/completions", "/v1/completions", "/v1/responses", "/tokenize", "/detokenize"] {
+        for asks in ["", "Expect: 100-continue\r\n"] {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(format!("POST {path} HTTP/1.1\r\nHost: x\r\n{asks}Content-Length: 4097\r\n\r\n").as_bytes()).await.unwrap();
+            let answer = tokio::time::timeout(5_000 * MS, rest(&mut s)).await.unwrap_or_else(|_| panic!("{path} {asks:?}: it waits for the body"));
+            assert!(answer.starts_with("HTTP/1.1 413 ") && answer.contains("\r\nconnection: close\r\n") && answer.contains("request_too_large"), "{answer}");
+        }
+    }
+    // One that it takes is asked for.
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let request = request(addr, &body(false)).replacen("\r\n", "\r\nExpect: 100-continue\r\n", 1);
+    let (head, body) = request.split_at(request.find('{').unwrap());
+    s.write_all(head.as_bytes()).await.unwrap();
+    let mut raw = vec![];
+    read_until(&mut s, &mut raw, "\r\n\r\n").await;
+    assert_eq!(String::from_utf8_lossy(&raw), "HTTP/1.1 100 Continue\r\n\r\n");
+    s.write_all(body.as_bytes()).await.unwrap();
+    read_until(&mut s, &mut raw, "chat.completion").await;
+    drop(s);
+    let _ = stop.send(());
+    server.await.unwrap().unwrap();
+}
+
+/// A client that says nothing for `client_timeout` in the middle of a request has given it up. If the
+/// server knows by then what it is asked, it answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_stops_in_the_middle_of_a_request_is_given_up() {
+    const PATIENCE: Duration = Duration::from_millis(400);
+    let rig = scripted(ServerConfig { client_timeout: Some(PATIENCE), ..server_config() });
+    let (addr, stop, server) = serve_rig(&rig).await;
+    let given_up = |sent: String| async move {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let since = Instant::now();
+        s.write_all(sent.as_bytes()).await.unwrap();
+        let answer = rest(&mut s).await;
+        assert!(since.elapsed() >= PATIENCE, "{sent:?} was given up after {:?}", since.elapsed());
+        answer
+    };
+    for half_a_head in ["P".to_owned(), head(CHAT)] {
+        assert_eq!(given_up(half_a_head).await, "");
+    }
+    for path in [CHAT, "/v1/completions", "/v1/responses", "/tokenize", "/detokenize"] {
+        for half_a_body in ["Content-Length: 100\r\n\r\n", "Content-Length: 100\r\n\r\n{\"model\"", "Transfer-Encoding: chunked\r\n\r\n8\r\n{\"model\"\r\n"] {
+            let answer = given_up(head(path) + half_a_body).await;
+            let (head, body) = answer.split_once("\r\n\r\n").unwrap_or_else(|| panic!("{path}, {half_a_body:?}: {answer:?}"));
+            assert!(head.starts_with("HTTP/1.1 408 ") && head.to_lowercase().contains("connection: close"), "{path}, {half_a_body:?}: {head}");
+            assert_eq!(error_code(&serde_json::from_str(body).unwrap()), "request_timeout");
+        }
+    }
+    // The same of the second request of a pipeline, all of which came with the first.
+    let whole = format!("{}Content-Length: 2\r\n\r\n{{}}", head("/tokenize"));
+    let answer = given_up(whole + &head(CHAT) + "Content-Length: 100\r\n\r\n{\"model\"").await;
+    assert!(answer.starts_with("HTTP/1.1 400 ") && answer.contains("HTTP/1.1 408 "), "{answer}");
+    assert_eq!(rig.state.metrics().outcome(Outcome::Rejected), 0, "none of these was a request");
+    let _ = stop.send(());
+    server.await.unwrap().unwrap();
+}
+
+/// But one that is only slow is waited for, and one that has nothing to ask may stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_sends_slowly_or_asks_seldom_is_not_given_up() {
+    unless_it_stood_still(slow_and_seldom).await;
+}
+
+async fn slow_and_seldom() {
+    const PATIENCE: Duration = Duration::from_millis(600);
+    let rig = scripted(ServerConfig { client_timeout: Some(PATIENCE), ..server_config() });
+    let (addr, stop, server) = serve_rig(&rig).await;
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let asks = |path: &str, body: &str| format!("{}Content-Length: {}\r\n\r\n{body}", head(path), body.len());
+    // Eleven pieces of a request, which together take longer than anybody may be silent.
+    let whole = asks(CHAT, &body(false));
+    rig.say(&[&["slow"]]);
+    for piece in whole.as_bytes().chunks(whole.len() / 10) {
+        tokio::time::sleep(PATIENCE / 6).await;
+        s.write_all(piece).await.unwrap();
+    }
+    read_until(&mut s, &mut vec![], "slow").await;
+    // Whatever it was that the client asked, and with a line too many behind it.
+    let no_such = asks("/v1/embeddings", "{}");
+    for asked in ["GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n".to_owned(), asks("/tokenize", r#"{"content": "hi"}"#) + "\r\n", asks(CHAT, "{"), no_such] {
+        s.write_all(asked.as_bytes()).await.unwrap();
+        read_until(&mut s, &mut vec![], "}").await;
+        tokio::time::sleep(2 * PATIENCE).await;
+    }
+    rig.say(&[&["seldom"]]);
+    s.write_all(whole.as_bytes()).await.unwrap();
+    read_until(&mut s, &mut vec![], "seldom").await;
+    let _ = stop.send(());
+    server.await.unwrap().unwrap();
+}
+
+/// Half of the next request, sent with one or while that is answered, does not cut the answer short. Then
+/// the client has as long as anybody for the other half, where the server notices that there is one: at
+/// the latest when it stops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn half_of_the_next_request_does_not_disturb_an_answer() {
+    let cases =
+        [(true, true), (true, false), (false, true), (false, false)].map(|(stream, at_once)| tokio::spawn(answered_with_half_a_request(stream, at_once)));
+    for case in cases {
+        case.await.unwrap();
+    }
+}
+
+async fn answered_with_half_a_request(stream: bool, at_once: bool) {
+    const PATIENCE: Duration = Duration::from_millis(400);
+    let what = format!("stream: {stream}, at once: {at_once}");
+    let rig = scripted(ServerConfig { client_timeout: Some(PATIENCE), ..server_config() });
+    rig.source.manual();
+    let (addr, stop, server) = serve_rig(&rig).await;
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let (one, half) = (request(addr, &body(stream)), head(CHAT));
+    let (first, later) = if at_once { (one + &half, String::new()) } else { (one, half) };
+    s.write_all(first.as_bytes()).await.unwrap();
+    let feed = rig.source.feed(0).await;
+    s.write_all(later.as_bytes()).await.unwrap();
+    tokio::time::sleep(3 * PATIENCE).await;
+    assert!(!feed.is_closed(), "{what}");
+    assert!(talk(&rig, feed, 3, Arc::default()).await, "{what}");
+    let (mut answer, since) = (vec![], Instant::now());
+    read_until(&mut s, &mut answer, if stream { "[DONE]" } else { "000002 " }).await;
+    if stream && !at_once {
+        rest(&mut s).await;
+        assert!(since.elapsed() >= PATIENCE, "{what}: {:?}", since.elapsed());
+    }
+    let _ = stop.send(());
+    tokio::time::timeout(Duration::from_secs(10), server).await.expect(&what).unwrap().unwrap();
+    rest(&mut s).await;
+}

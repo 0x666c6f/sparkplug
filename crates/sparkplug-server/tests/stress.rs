@@ -571,6 +571,8 @@ async fn every_request_is_accounted_for(slots: u32) {
     assert!((without_answer..=without_answer + count(|s| *s == Seen::Nothing)).contains(&(cancelled + rejected)), "{without_answer} without an answer; {what}");
     assert!(stalled <= count(|s| *s == Seen::Stalled), "{what}");
     // Of those refused, the clients that read saw why: a full queue, or the drain, at least the last time.
-    assert!(st.rejected_queue_full >= count(|s| *s == Seen::Error("queue_full".into())), "{what}");
-    assert!(rejected - st.rejected_queue_full >= 2 * n, "{what}");
+    // The engine may have refused a request more than once: it asks again when a place comes back.
+    let queue_full = count(|s| *s == Seen::Error("queue_full".into()));
+    assert!(st.rejected_queue_full >= queue_full, "{what}");
+    assert!(rejected >= queue_full + 2 * n, "{queue_full} saw a full queue; {what}");
 }
