@@ -1,20 +1,22 @@
 # ADR-008: A crash-safe persistent SSD prefix cache — hash-chained prefix nodes in an append-only log behind an fsync'd manifest
 
-**Status:** accepted (2026-12-21), decided on the maintainer's behalf in a non-interactive session. The ten
+**Status:** accepted (2026-12-21), decided on the maintainer's behalf in a non-interactive session; amended
+(2026-12-22: the end of a prompt is stored too, format version 2; the store opens beside the weights). The ten
 answers of [Adversarial Grill-Me Q&A](#adversarial-grill-me-qa) are the decisions; overturning one means
 changing its answer and the consequences listed under it. Roadmap: [ROADMAP.md](../ROADMAP.md) §11,
 Version 2 Track 2 (`--ssd-cache DIR`).
 
 With `--ssd-cache DIR`, the 64-token prefix grid of finished requests is **spilled** to SSD as **prefix
-nodes**: one **KV strip** (the KV rows and indexer keys of 64 consecutive positions) per grid position,
-plus a GDP checkpoint at the grid positions the prefix cache already treats as restore points. A node is
-named by a **prefix key**, a SHA-256 chained over a **namespace** digest (artifact UUID, state geometry,
-backend, build, router) and the token ids, 64 at a time; nodes therefore form a radix tree with a
-64-token stride in which conversations sharing a prefix share its nodes. Bytes are appended to **log
-segments** with `O_DIRECT`; an entry exists only once an fsync'd **manifest** transaction names it; every
-read is checked (CRC32C, identity, BLAKE3, the token ids themselves) before it reaches a slot. After a
-restart the first request of a conversation is an **SSD restore** instead of a cold prefill, and a crash
-at any instant loses at most what was not yet acknowledged — it never yields a wrong restore.
+nodes**: one **KV strip** (the KV rows and indexer keys of 64 consecutive positions) per grid position, plus
+a GDP checkpoint at the positions the prefix cache already treats as restore points: some on the grid, and
+one directly before the last token of every prompt. A node is named by a **prefix key**, a SHA-256 chained
+over a **namespace** digest (artifact UUID, state geometry, backend, build, router) and the token ids, 64 at
+a time; nodes therefore form a radix tree with a 64-token stride in which conversations sharing a prefix
+share its nodes. Bytes are appended to **log segments** with `O_DIRECT`; an entry exists only once an
+fsync'd **manifest** transaction names it; every read is checked (CRC32C, identity, BLAKE3, the token ids
+themselves) before it reaches a slot. After a restart the first request of a conversation is an **SSD
+restore** instead of a cold prefill, and a crash at any instant loses at most what was not yet acknowledged
+— it never yields a wrong restore.
 
 Tags as in [SPEC.md](../SPEC.md): `[MEASURED: src]`, `[TOOL]`, `[ESTIMATE: derivation]`, `[ASSUMPTION]`,
 `[UNVERIFIED]`, `[GATE]`. This ADR adds no number without one.
@@ -72,21 +74,26 @@ Tags as in [SPEC.md](../SPEC.md): `[MEASURED: src]`, `[TOOL]`, `[ESTIMATE: deriv
 
 ### What is stored
 
-- A **prefix node** at grid position `P` (a multiple of 64, `P ≥ 64`) of one specific token prefix holds:
-  - a **KV strip** — the token ids of positions `[P − 64, P)`, then, for every DSA mixer and the MTP
-    drafter (`kv_layers`), the KV rows and the indexer keys of those 64 positions. 380,416 B of
-    payload, 380,928 B on disk
-    `[ESTIMATE: 64 × 4 B + 64 × 5,940 B = 380,416 B; + 256 B header, padded to 93 × 4,096 B]`: 5,952 B
-    per token against 5,940 B in the KV arena;
+- A **prefix node** at position `P` of one specific token prefix. `P` is a multiple of 64, or a **prompt
+  end**: the position before the last token of a prompt, where ADR-006 keeps a checkpoint off the grid
+  (amendment of 2026-12-22). With `G` the last multiple of 64 before `P`, the node holds:
+  - a **KV strip** — the token ids of positions `[G, P)`, then, for every DSA mixer and the MTP drafter
+    (`kv_layers`), the KV rows and the indexer keys of those positions. They are 64, or fewer at a prompt
+    end, whose record has the size of any other and zeros behind its last position. 380,416 B of payload,
+    380,928 B on disk `[ESTIMATE: 64 × 4 B + 64 × 5,940 B = 380,416 B; + 256 B header, padded to 93 × 4,096
+    B]`: 5,952 B per token against 5,940 B in the KV arena;
   - optionally a **GDP checkpoint** — the GDP state after exactly tokens `[0, P)` (invariant I7).
     28,413,952 B on disk `[ESTIMATE: 28,409,856 B + 256 B header, padded to 6,937 × 4,096 B]`.
-- Nodes form a tree: the parent of the node at `P` is the node of the same prefix at `P − 64`. The tree
+- Nodes form a tree: the parent of the node at `P` is the node of the same prefix at `G`. The tree
   is **prefix-closed** (a node exists only if all its ancestors do) and **checkpoint-terminated** (every
   node has a GDP checkpoint at or below it). Both are invariants of every committed state.
+- A prompt end is always a leaf, and always has a GDP checkpoint. The conversation that goes on from it hangs
+  its next whole strip from `G` as well, so up to 63 positions are stored twice: 0.38 MB, beside a GDP
+  checkpoint of 28.4 MB. In return no strip is ever split, and a path has one shape whoever wrote it.
 - A prefix is **restorable at `P`** iff the node at `P` has a GDP checkpoint; the KV rows of `[0, P)` are
   then the KV strips on the path from the root.
 - GDP checkpoints are spilled only where the prefix cache keeps a restore point at the end of a request:
-  the slot's **turn checkpoints** (ARCHITECTURE.md §8.2), its **anchors** once M3 builds them, and its
+  the slot's **turn checkpoints** (ARCHITECTURE.md §8.2), the prompt end among them, its **anchors**, and its
   deepest GDP checkpoint (the tail checkpoint at `floor64(context_len)`, where the next turn resumes).
   A full 131,072-token conversation is 780,140,544 B of KV strips `[ESTIMATE: 2,048 × 380,928 B]` plus
   its GDP checkpoints.
@@ -97,7 +104,8 @@ Tags as in [SPEC.md](../SPEC.md): `[MEASURED: src]`, `[TOOL]`, `[ESTIMATE: deriv
 namespace  = SHA-256("SPKS" ‖ format version ‖ artifact UUID ‖ arch id ‖ recipe id ‖ state geometry
                       ‖ stride ‖ sorted (label, value) pairs)
 key(0)     = namespace
-key(P)     = SHA-256("SPKN" ‖ key(P − 64) ‖ le32(token[P − 64]) ‖ … ‖ le32(token[P − 1]))
+key(P)     = SHA-256("SPKN" ‖ key(G) ‖ le32(token[G]) ‖ … ‖ le32(token[P − 1]))
+             where G is the last multiple of 64 before P
 ```
 
 - State geometry is `kv_layers`, `kv_row_bytes`, `index_key_bytes`, `recurrent_bytes`,
@@ -110,6 +118,8 @@ key(P)     = SHA-256("SPKN" ‖ key(P − 64) ‖ le32(token[P − 64]) ‖ … 
 - Every link hashes a fixed-length input, so a collision between two different (namespace, prefix) pairs
   is a SHA-256 collision at some link. The chain costs one link — five compression calls — per 64 tokens
   and a child's key follows from its parent's.
+- Only the link of a prompt end is shorter, with 1 to 63 token ids. The tag, the parent's key and the ids fill
+  its input exactly, so its length says how many ids there are, and a collision is one of SHA-256 again.
 - The store is one directory per namespace, so two artifacts, or the tiny fixture and the real model,
   never see each other's entries and never contend for a lock.
 
@@ -130,7 +140,7 @@ little-endian:
 | Offset | Size | Field | Meaning |
 |---:|---:|---|---|
 | 0 | 8 | `magic` | `"SPKREC\r\n"` |
-| 8 | 4 | `version` | 1 |
+| 8 | 4 | `version` | 2 (1 had no prompt ends) |
 | 12 | 4 | `header_bytes` | 256 |
 | 16 | 4 | `kind` | 1 = KV strip, 2 = GDP checkpoint |
 | 20 | 4 | `segment_id` | the log segment this record was written to |
@@ -141,11 +151,14 @@ little-endian:
 | 56 | 8 | `position` | `P` |
 | 64 | 32 | `namespace` | |
 | 96 | 32 | `key` | `key(P)` |
-| 128 | 32 | `parent` | `key(P − 64)` |
+| 128 | 32 | `parent` | `key(G)`, `G` the last multiple of 64 before `P` |
 | 160 | 32 | `payload_blake3` | BLAKE3-256 of the payload |
 | 192 | 4 | `stride` | 64 |
 | 196 | 56 | reserved | zero |
 | 252 | 4 | `header_crc32c` | CRC32C of bytes `[0, 252)` |
+
+The version is part of the namespace digest too. So the files of another version are a stale namespace, which
+goes when its room is needed, and never an error.
 
 **Manifest.** A 128-byte header (magic `"SPKMAN\r\n"`, version, generation, namespace, payload sizes,
 the number of snapshot frames, CRC32C) followed by frames. A frame is one transaction — marker, length,
@@ -156,8 +169,9 @@ transaction. The snapshot's frames are contiguous; every frame appended after th
 boundary, after zeros, so that an append never rewrites a block holding an acknowledged frame — a drive
 that tears the block it is writing when the power goes cannot take a committed transaction with it (the
 crash matrix, G-K2, found this: with frames packed, a noisy tear of the shared block lost one). The
-price is one block per transaction until the next rewrite. A new generation is written as `MANIFEST-<n>.tmp` (a snapshot of the live index),
-`fdatasync`, `rename`, `fsync` of the directory, and only then is the previous generation unlinked.
+price is one block per transaction until the next rewrite. A new generation is written as
+`MANIFEST-<n>.tmp` (a snapshot of the live index), `fdatasync`, `rename`, `fsync` of the directory, and
+only then is the previous generation unlinked.
 
 ### The commit protocol
 
@@ -204,6 +218,15 @@ prefills. The same path catches bit rot, a misdirected or lost write, and a file
 
 ### Opening
 
+**Opening does not wait for the drive in sequence.** An index of 64 GiB of KV strips opens in 0.15 s
+([Measured](#measured-by-the-bench)). About half of that is replaying the manifest; the rest is writing the
+new generation (below) and its one flush, and that took 0.005 s on a quiet drive, 0.29 s on a busy one, and
+2.2 s once. The generation cannot be put off, because nothing may be reclaimed or appended before it is durable.
+But nothing needs the store before the first request. So a command opens it on a thread of its own as soon
+as the artifact's header is checked, which is all the namespace needs, and joins that thread when it builds
+the pool. In between it loads the weights: 1.35–1.45 s `[MEASURED: M1_NOTES.md]`. The executable is read for
+its digest on that thread as well.
+
 Take the namespace lock; pick the highest manifest generation whose header validates and whose snapshot
 is complete; replay frames in order while marker, length, CRC and transaction number hold, and stop at
 the first that does not; drop entries whose log segment is missing or shorter than they claim; enforce
@@ -231,7 +254,7 @@ A restore reads the records it needs in path order, coalescing neighbours into o
 per run (the KV strips a transaction wrote are adjacent). Each record must pass, in this order: header
 CRC32C; magic, version, kind; namespace; key, parent, position, `seq`, segment id and offset equal to the
 index's; lengths equal to the namespace's geometry; BLAKE3 of the payload (large payloads hashed in
-parallel on a small dedicated pool); and, for a KV strip, the 64 stored token ids equal to the prompt's.
+parallel on a small dedicated pool); and, for a KV strip, the stored token ids equal to the prompt's.
 Any failure quarantines the entry (no later lookup returns it), is counted and logged, and abandons the
 restore as a whole; the writer thread then deletes the entry and everything below it. A restore in
 progress pins its node; a pinned node is never evicted, and with it none of its ancestors.
@@ -265,7 +288,8 @@ has no active request and an empty queue.
 - **Restore (in `acquire`, state `Restoring`).** The inner pool acquires first and reports its restore
   point `R_ram`. If the prompt leaves at least `min_gain` (128) tokens to recompute beyond it, the
   decorator walks the index along the prompt and takes the deepest restorable node `R_ssd ≤ prompt
-  length − 1`. If `R_ssd ≥ R_ram + min_gain`, it reads and verifies the KV strips of `(R_ram, R_ssd]`
+  length − 1`. If `R_ssd ≥ R_ram + min_gain`, or if `R_ssd` is `prompt length − 1` itself, it reads and
+  verifies the KV strips of `(R_ram, R_ssd]`
   and the GDP checkpoint at `R_ssd`, writes them into the slot's KV arena and state ring, commits the
   token ids, registers the state as a GDP checkpoint of the slot, and returns the lease with
   `restored_to = R_ssd`. Nothing reaches the slot unverified: KV strips are read, verified and written
@@ -292,9 +316,15 @@ has no active request and an empty queue.
   cache exists. A slot released as `Faulted` is never spilled. `CachePolicy::Bypass` neither looks up
   nor spills; `UseOnly` restores but does not spill.
 - **Memory.** Everything is allocated when the store opens: three 32 MiB chunks, one 32 MiB read buffer,
-  8 MiB of copy staging, and the index (about 250 B per node `[ESTIMATE]`).
+  8 MiB of copy staging, and the index: 365 B per KV strip, 65 MB for 64 GiB of them
+  ([Measured](#measured-by-the-bench)).
 - **Not built for.** An architecture with no recurrent state (`recurrent_bytes = 0`): the decorator
   passes through until an adapter needs it.
+- **The very end of the prompt is worth a restore however little it gains.** A prefill pass costs the same
+  whatever its length: 73 ms of TTFT for 33 rows, against 17 ms for a request that starts with its first
+  decode step `[MEASURED: ADR-006, amendment]`. So a prompt that was here before resumes at its last token and
+  prefills nothing, after a restart too. When the prefix cache in RAM leaves less than `min_gain` to
+  recompute, the walk is made only if one probe says that some prompt ended at this length.
 
 ### Configuration
 
@@ -310,6 +340,24 @@ threads 4, I/O mode `auto | direct | buffered`) are `SsdCacheConfig` fields, not
 measurement asks for one.
 
 ### Telemetry
+
+`SsdPoolStats::render_prometheus` writes the counts of the store and of the pool to a page of `/metrics`,
+each as `sparkplug_ssd_prefix_cache_…`:
+
+| Series | Type | Meaning |
+|---|---|---|
+| `restores_total`, `restored_tokens_total` | counter | requests that resumed from the SSD; the tokens it saved them beyond what the prefix cache in RAM would have |
+| `failed_restores_total` | counter | restore points that were found and could not be used: the prefix was computed |
+| `lookups_total`, `lookup_hits_total` | counter | walks through the index; those that found something worth reading |
+| `reads_total`, `failed_reads_total`, `restored_strips_total`, `restored_bytes_total` | counter | what came off the drive |
+| `spilled_strips_total`, `spilled_checkpoints_total`, `spilled_bytes_total` | counter | what was saved |
+| `aborted_spills_total` | counter | saves given up because a request took or evicted the slot |
+| `txns_committed_total`, `txns_aborted_total`, `txns_refused_total`, `duplicate_records_total` | counter | transactions, and records the SSD had already |
+| `evicted_checkpoints_total`, `evicted_strips_total`, `evicted_bytes_total`, `stale_namespaces_removed_total` | counter | what went to make room |
+| `corrupt_records_total`, `write_errors_total`, `manifest_rewrites_total` | counter | |
+| `unsaved_slots` | gauge | slots with restore points that are not on the SSD: what a crash would lose now |
+| `writes_disabled` | gauge | 1 once a write or a flush has failed; an alert belongs here |
+| `budget_bytes`, `live_bytes`, `live_strips`, `live_checkpoints`, `dead_bytes`, `foreign_bytes`, `segments`, `manifest_bytes`, `manifest_generation` | gauge | what is on the drive |
 
 The existing `restore` span and `restore_us` include the SSD restore; `cached_tokens` is `R_ssd`. The
 store counts lookups by result, restored tokens and bytes, spilled bytes and records, transactions
@@ -351,20 +399,20 @@ SHA-256 **chain** over 64-token strips, rooted in a namespace digest that covers
 depend on — and still compare the stored token ids on every restore, so that correctness never rests on
 the hash?
 
-➡️ **Yes.** `key(P) = SHA-256("SPKN" ‖ key(P − 64) ‖ 64 token ids)` is a SHA-256 over the namespace and
-the prefix; two different (namespace, prefix) pairs with one key are a SHA-256 collision at the first
-link, counted from the end, whose inputs differ. All grid keys of an `L`-token prompt cost `L ÷ 64`
-links of five compression calls: 2,048 links for 131,072 tokens, which the cores' SHA-256 instructions
-do in well under a millisecond (Q7). A record carries its parent's key, so a node can be checked against
-its parent without the prefix. The namespace includes the build: a rebuilt binary starts an empty
-namespace and the old one is deleted when its room is needed. That over-invalidates — most rebuilds do
-not change state bytes — and it is the right way round: the alternative is a version number a kernel
-developer must remember to bump, and the failure mode of forgetting is exactly the silent corruption
-this track exists to exclude. BLAKE3 is already linked and faster, but it is the integrity check of the
-payload; SHA-256 is what the roadmap names, what `sha256sum` and `hashlib` reproduce for a debugging
-session, and it is hardware-accelerated on every core of the GB10's CPU. Because the 64 token ids of
-every KV strip are stored and compared on restore, a collision — or an index bug — produces a miss, not
-a wrong restore.
+➡️ **Yes.** `key(P) = SHA-256("SPKN" ‖ key(P − 64) ‖ 64 token ids)`, with fewer ids at a prompt end, is a
+SHA-256 over the namespace and the prefix; two different (namespace, prefix) pairs with one key are a
+SHA-256 collision at the first link, counted from the end, whose inputs differ. All grid keys of an
+`L`-token prompt cost `L ÷ 64` links of five compression calls: 2,048 links for 131,072 tokens, which the
+cores' SHA-256 instructions do in well under a millisecond (Q7). A record carries its parent's key, so a
+node can be checked against its parent without the prefix. The namespace includes the build: a rebuilt
+binary starts an empty namespace and the old one is deleted when its room is needed. That over-invalidates
+— most rebuilds do not change state bytes — and it is the right way round: the alternative is a version
+number a kernel developer must remember to bump, and the failure mode of forgetting is exactly the silent
+corruption this track exists to exclude. BLAKE3 is already linked and faster, but it is the integrity
+check of the payload; SHA-256 is what the roadmap names, what `sha256sum` and `hashlib` reproduce for a
+debugging session, and it is hardware-accelerated on every core of the GB10's CPU. Because the 64 token
+ids of every KV strip are stored and compared on restore, a collision — or an index bug — produces a miss,
+not a wrong restore.
 
 ❓ **Q2 — Which GDP checkpoints.** A GDP checkpoint is 28.4 MB; the KV strip of the same 64 tokens is
 0.38 MB. A GDP checkpoint at every grid position is 443,904 B per token `[ESTIMATE: 28,409,856 ÷ 64]` —
@@ -383,6 +431,14 @@ prompts write nothing (the keys exist). The price: after a restart, branching fr
 old turn recomputes from the previous turn checkpoint. The SSD prefix cache inherits the prefix cache's
 restore points and adds none; when M3 adds anchors every 4,096 tokens, they are spilled like turn
 checkpoints and bound a deep rewind after a restart to 4,095 tokens too.
+
+**Amended (2026-12-22).** The prefix cache in RAM keeps the state before a prompt's last token now
+(ADR-006), and so does the SSD. A turn has up to three GDP checkpoints then: `floor64(L − 1)`, `L − 1`, and
+the end of the answer. At 1,000 turns a day that is about 88 GB a day instead of 60, 32 TB a year
+`[ESTIMATE: 1,000 × (3 × 28.41 MB + 500 tokens × 5,952 B)]`, a nineteenth of the assumed rating. What it
+buys is the prefill pass of every prompt that comes again, and with it that a repeat after a restart
+computes its last row with the kernels of the first run, from the same bytes. The one on the grid stays: a
+prompt that differs from an earlier one in its last few tokens resumes there.
 
 ### Round 2 — durability
 
@@ -463,7 +519,8 @@ the drive* — rather than a Bloom filter in front of an on-disk tree?
 `[ESTIMATE: 68.7 GB ÷ 380,928 B]`, a few tens of MB of RAM), rebuilt from the manifest at start-up and
 never read from disk again. Three cases. A **miss** — a new conversation — stops after the first strip:
 one link. A **continuation in a running server** is a prefix hit in RAM that leaves fewer than
-`min_gain` tokens, and never consults the SSD index at all. The **first request after a restart** walks
+`min_gain` tokens, and costs one probe: whether any prompt ended at this length. The **first request after
+a restart** walks
 from the root: 2,048 links for 131,072 tokens — the only case that grows with the prompt, and the one
 that is followed by hundreds of milliseconds of restore I/O that it makes possible. `[ESTIMATE]`: 0.3 ms
 with the SHA-256 instructions at about 2 GB/s; measured, 0.5 to 0.6 ms with cold caches
@@ -542,6 +599,10 @@ is written. Nothing in the SSD prefix cache can panic the engine thread or retur
   process that enables the SSD prefix cache.
 - Restore points on SSD are the prefix cache's (Q2). A change to GDP checkpoint retention in M3 changes
   what an SSD restore can resume from, with no change here.
+- A slot that is reused before its spill is lost to the SSD, also when the RAM tier (ADR-006) has taken over
+  what it held: the spill reads slots only.
+- The drafter's KV rows are written by requests that draft. A prefix that a request without drafts computed
+  has none, on the SSD as in a slot. That can cost the next request some accepted drafts, never a token.
 - Linux is the only platform the store is tested on; elsewhere it builds with buffered I/O and without
   hole punching.
 - Under load without a pause of `idle_delay` nothing is spilled, and a conversation evicted from RAM
@@ -549,6 +610,34 @@ is written. Nothing in the SSD prefix cache can panic the engine thread or retur
 - Owed, in order: G-K5 and G-K6 on the GPU (this track was built on the CPU only); `/metrics` series; an
   SSD cache outcome in telemetry; a device-side staging copy so that a GDP checkpoint leaves the slot at
   GPU bandwidth instead of through a host read.
+
+## Measured by the bench
+
+What the last line of the next section leaves open, on the same machine, with a load average of about 9 and
+the GPU busy at times `[MEASURED: cargo run --release -p sparkplug-ssd-cache --example ssd_bench, 2026-12-22]`:
+
+| | Median | At most |
+|---|---:|---:|
+| Open a store of 18,432 KV strips and 288 GDP checkpoints (2.4 MB of manifest) | 15 ms | 21 ms |
+| Open one of 178,176 KV strips, a full 64 GiB, and 2,784 GDP checkpoints (22.8 MB of manifest) | 0.15 s | 0.20 s |
+| The same with the page cache dropped | 0.15 s | 0.17 s |
+| The same on a busier machine | 0.30 s | 0.44 s |
+| Restore 300 tokens (30.3 MB) | 12 ms | 16 ms |
+| Restore 2,048 tokens (40.6 MB) | 16–19 ms | 20 ms |
+| Restore 8,192 tokens (77.2 MB) | 31 ms | 40 ms |
+| Restore 32,768 tokens (223.4 MB), 2.4–2.7 GB/s | 86–88 ms | 92 ms |
+| Look up 4,096 / 16,384 / 65,536 / 131,072 tokens in the large store | 22 / 75 / 284 / 561 µs | p99 26 / 82 / 294 / 632 µs |
+| BLAKE3 with 1 / 2 / 4 / 8 threads | 2.0 / 3.8 / 7.1 / 13.1 GB/s | |
+
+- **Opening is CPU time and one flush.** On the fast cores 84 ms, on the slow ones 136, without the drive in
+  the way; before the snapshot was written off an iterator, and the map made as large as it gets, it was 130
+  and 200 ms on the same store. The flush of the new manifest took 5 ms on a quiet drive and 290 ms on a
+  busy one.
+- **The index** of the large store takes 65 MB of RAM, 365 B per KV strip.
+- **A restore** is a read, a check and a copy into the slot of the reference backend, in the order of
+  "Reading". The copy into device memory is not measured yet (G-K6).
+- **G-K4's walk is not far from its limit when the machine is busy.** At a load average of 13 its p99 was 1.02
+  and 1.14 ms in two runs; it has held in every run since.
 
 ## Measured on Spark A
 

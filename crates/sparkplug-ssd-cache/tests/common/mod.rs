@@ -22,8 +22,8 @@ use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::state::{CachePolicy, CheckpointKind, HostStatePool, Outcome, PoolConfig, SlotLease, StatePool};
 use sparkplug_core::weights::HostRegion;
 
-use sparkplug_ssd_cache::format::{segment_file_name, RECORD_HEADER_BYTES};
-use sparkplug_ssd_cache::key::chain;
+use sparkplug_ssd_cache::format::{segment_file_name, strip_start, RECORD_HEADER_BYTES};
+use sparkplug_ssd_cache::key::{chain, key_of};
 use sparkplug_ssd_cache::pool::namespace;
 use sparkplug_ssd_cache::sim::SimFs;
 use sparkplug_ssd_cache::testing::Rng;
@@ -182,6 +182,8 @@ pub struct Setup {
     pub anchor_interval: u32,
     /// Rows of a prefill pass.
     pub max_rows: u32,
+    /// Bytes of the inner pool's RAM tier.
+    pub ram_tier: u64,
     pub ssd: SsdCacheConfig,
 }
 
@@ -193,6 +195,7 @@ impl Default for Setup {
             pool: PoolConfig { slots: 2, capacity_tokens: 2_048, checkpoint_budget: 32 * geometry.recurrent_bytes, turn_keep: 8 },
             anchor_interval: 4_096,
             max_rows: 8_192,
+            ram_tier: 0,
             ssd: SsdCacheConfig {
                 budget_bytes: 64 << 20,
                 min_free_bytes: 0,
@@ -254,6 +257,7 @@ impl Engine {
         let mut device = Device::new();
         let (cache, _) = SsdPrefixCache::open_on(Arc::new(fs.clone()), Path::new(DIR), &names(&setup.geometry), setup.ssd.clone())?;
         let inner = HostStatePool::new(setup.geometry, setup.pool, &mut device).unwrap().with_policy(setup.anchor_interval, 0.5);
+        let inner = inner.with_ram_tier(setup.ram_tier, &mut device).unwrap();
         let pool = SsdStatePool::new(inner, cache, &setup.ssd)?;
         Ok(Engine { views: vec![None; setup.pool.slots as usize], setup, fs, device, pool, paths: Paths::new(), damaged: HashSet::new() })
     }
@@ -279,20 +283,25 @@ impl Engine {
         self.pool.monitor().unwrap().stats().unwrap()
     }
 
-    /// Learns the prefix keys of `tokens`.
+    /// Learns the prefix keys of `tokens`: at every grid position, and at their end.
     pub fn learn(&mut self, tokens: &[TokenId]) {
-        let keys: Vec<Key> = chain(self.cache().root(), tokens, GRID as usize).collect();
-        if keys.last().is_some_and(|k| !self.paths.contains_key(k)) {
-            let tokens = Arc::new(tokens.to_vec());
-            for (i, key) in keys.into_iter().enumerate() {
-                self.paths.entry(key).or_insert_with(|| (tokens.clone(), (i as Position + 1) * GRID));
-            }
+        let root = self.cache().root();
+        let all = key_of(root, tokens, GRID as usize);
+        if all == root || self.paths.contains_key(&all) {
+            return;
         }
+        let shared = Arc::new(tokens.to_vec());
+        for (i, key) in chain(root, tokens, GRID as usize).enumerate() {
+            self.paths.entry(key).or_insert_with(|| (shared.clone(), (i as Position + 1) * GRID));
+        }
+        self.paths.insert(all, (shared, tokens.len() as Position));
     }
 
     /// Restoring. The lease holds exactly the state of the prefix it says it restored.
     pub fn acquire(&mut self, prompt: &[TokenId], policy: CachePolicy) -> Result<Request, StateError> {
         self.learn(prompt);
+        // Prefill ends before the last token, and the state there is kept.
+        self.learn(&prompt[..prompt.len() - 1]);
         let lease = self.pool.acquire(prompt, policy, &mut self.device)?;
         let (view, at) = (self.pool.slot_view(&lease), lease.restored_to);
         self.views[lease.slot as usize] = Some(view);
@@ -454,6 +463,8 @@ impl Engine {
 
     /// Every record on the drive holds the state its prefix key stands for, laid out as the ADR
     /// says: 64 token ids, then for every KV layer 64 KV rows and 64 indexer keys; or a GDP state.
+    /// Where a prompt ended there are fewer tokens, rows and keys, and zeros in place of the others:
+    /// whatever the slot had there belongs to another prefix.
     pub fn audit(&self) {
         self.cache().check().unwrap();
         for e in self.cache().entries() {
@@ -474,12 +485,16 @@ impl Engine {
         let want = match e.kind {
             Kind::Checkpoint => state_of(&g, &digests, *at),
             Kind::Kv => {
-                let from = at - GRID;
-                let mut want: Vec<u8> = tokens[from as usize..*at as usize].iter().flat_map(|t| t.to_le_bytes()).collect();
+                let from = strip_start(*at, GRID);
+                let whole = |mut bytes: Vec<u8>, each: u32| {
+                    bytes.resize(GRID as usize * each as usize, 0);
+                    bytes
+                };
+                let mut want = whole(tokens[from as usize..*at as usize].iter().flat_map(|t| t.to_le_bytes()).collect(), 4);
                 for l in 0..g.kv_layers as usize {
                     let (rows, keys) = rows_of(&g, &digests, l, from, *at);
-                    want.extend(rows);
-                    want.extend(keys);
+                    want.extend(whole(rows, g.kv_row_bytes));
+                    want.extend(whole(keys, g.index_key_bytes));
                 }
                 want
             }

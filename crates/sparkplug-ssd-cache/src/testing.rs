@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::key::chain;
+use crate::key::{chain, key_of};
 use crate::store::{Chunk, Entry, RestoreError, RestoreSink, SpillTxn, SsdPrefixCache};
 use crate::{Key, Kind, Layout};
 
@@ -107,19 +107,30 @@ pub fn checkpoint_state(layout: &Layout, key: &Key) -> Vec<u8> {
     v
 }
 
-/// Writes the payload of the record of `kind` at the node `key`: for a KV strip, the ids of its
+/// Writes the payload of the record of `kind` at the node `key`: for a whole KV strip, the ids of its
 /// `tokens` and then its state; for a GDP checkpoint, the GDP state.
 pub fn fill_payload(kind: Kind, key: &Key, tokens: &[u32], payload: &mut [u8]) {
     match kind {
-        Kind::Kv => {
-            let (ids, state) = payload.split_at_mut(tokens.len() * 4);
-            for (b, t) in ids.chunks_exact_mut(4).zip(tokens) {
-                b.copy_from_slice(&t.to_le_bytes());
-            }
-            fill(key, STRIP_SALT, state);
-        }
+        Kind::Kv => fill_strip(key, tokens, tokens.len() * 4, payload),
         Kind::Checkpoint => fill(key, CHECKPOINT_SALT, payload),
     }
+}
+
+/// [`fill_payload`], also for the strip at the end of a prompt, which has fewer `tokens` than the
+/// stride of `layout`.
+pub fn fill_node(layout: &Layout, kind: Kind, key: &Key, tokens: &[u32], payload: &mut [u8]) {
+    match kind {
+        Kind::Kv => fill_strip(key, tokens, layout.token_bytes() as usize, payload),
+        Kind::Checkpoint => fill_payload(kind, key, tokens, payload),
+    }
+}
+
+fn fill_strip(key: &Key, tokens: &[u32], token_bytes: usize, payload: &mut [u8]) {
+    let (ids, state) = payload.split_at_mut(token_bytes);
+    for (b, t) in ids.chunks_exact_mut(4).zip(tokens) {
+        b.copy_from_slice(&t.to_le_bytes());
+    }
+    fill(key, STRIP_SALT, state);
 }
 
 /// `len` token ids that depend on `seed` alone.
@@ -161,10 +172,10 @@ fn begin(cache: &SsdPrefixCache, parent: Key) -> Option<SpillTxn> {
     }
 }
 
-/// Spills the path of `tokens` with a GDP checkpoint at each of `restore_points` (ascending grid
-/// positions): one transaction per restore point, carrying the KV strips the index does not hold
-/// yet and the GDP checkpoint, exactly as the engine's pool plans it. Waits for the writer and
-/// returns the number of transactions handed to it.
+/// Spills the path of `tokens` with a GDP checkpoint at each of `restore_points` (ascending
+/// positions, on the grid or not): one transaction per restore point, carrying the KV strips the
+/// index does not hold yet and the GDP checkpoint, exactly as the engine's pool plans it. Waits for
+/// the writer and returns the number of transactions handed to it.
 pub fn spill(cache: &SsdPrefixCache, tokens: &[u32], restore_points: &[u64]) -> usize {
     let layout = cache.layout();
     let stride = layout.stride as usize;
@@ -173,32 +184,35 @@ pub fn spill(cache: &SsdPrefixCache, tokens: &[u32], restore_points: &[u64]) -> 
     let mut done = cache.present(&keys);
     let mut sent = 0;
     'points: for &p in restore_points {
+        assert!((1..=tokens.len() as u64).contains(&p), "restore point {p} is not one of this prompt");
+        // The whole strips before it, and the node itself, which is one more if it is an end.
         let n = p as usize / stride;
-        assert!(p as usize % stride == 0 && (1..=keys.len()).contains(&n), "restore point {p} is not on the grid of this prompt");
-        let node = keys[n - 1];
-        let first = done.min(n);
-        if first == n && cache.has_checkpoint(&node) {
+        let node = key_of(cache.root(), &tokens[..p as usize], stride);
+        let end = (p as usize % stride != 0).then_some(node);
+        if cache.has_checkpoint(&node) {
             continue;
         }
-        // All of its strips are there: the transaction hangs the GDP checkpoint on the node itself.
-        let parent = if first == n { node } else { above(first) };
-        let Some(mut txn) = begin(cache, parent) else { break };
+        let first = done.min(n);
+        // If all of its strips are there, the transaction hangs the GDP checkpoint on the node itself.
+        let Some(mut txn) = begin(cache, above(first)) else { break };
         let Some(mut chunk) = take_chunk(cache) else { break };
-        for (i, key) in keys.iter().enumerate().take(n).skip(first) {
+        for (i, key) in keys[..n].iter().chain(&end).enumerate().skip(first) {
             if !chunk.fits(Kind::Kv) {
                 txn.submit(chunk);
                 let Some(next) = take_chunk(cache) else { break 'points };
                 chunk = next;
             }
-            let payload = chunk.push(Kind::Kv, *key, above(i), ((i + 1) * stride) as u64).expect("a fresh chunk holds any record");
-            fill_payload(Kind::Kv, key, &tokens[i * stride..(i + 1) * stride], payload);
+            let (from, to) = (i * stride, ((i + 1) * stride).min(p as usize));
+            let payload = chunk.push(Kind::Kv, *key, above(i), to as u64).expect("a fresh chunk holds any record");
+            fill_node(&layout, Kind::Kv, key, &tokens[from..to], payload);
         }
         if !chunk.fits(Kind::Checkpoint) {
             txn.submit(chunk);
             let Some(next) = take_chunk(cache) else { break };
             chunk = next;
         }
-        fill_payload(Kind::Checkpoint, &node, &[], chunk.push(Kind::Checkpoint, node, above(n - 1), p).expect("a fresh chunk holds any record"));
+        let parent = above(layout.strip_start(p) as usize / stride);
+        fill_payload(Kind::Checkpoint, &node, &[], chunk.push(Kind::Checkpoint, node, parent, p).expect("a fresh chunk holds any record"));
         txn.submit(chunk);
         txn.commit();
         sent += 1;
@@ -246,27 +260,28 @@ pub fn restore(cache: &SsdPrefixCache, tokens: &[u32], floor: u64, limit: u64, m
     Some(found.run(tokens, &mut sink).map(|()| (position, sink)))
 }
 
-/// Whether `got` is exactly the state of `tokens` from `floor` up to `position`: every KV strip of
-/// `(floor, position]` once, ascending, then the GDP checkpoint at `position`, all byte for byte.
+/// Whether `got` is exactly the state of `tokens` from `floor` up to `position`: every KV strip that
+/// reaches above `floor` once, ascending, the last of them up to `position`, then the GDP checkpoint
+/// there, all byte for byte.
 pub fn exact(cache: &SsdPrefixCache, tokens: &[u32], floor: u64, position: u64, got: &Collected) -> Result<(), String> {
     let layout = cache.layout();
     let stride = layout.stride as u64;
-    let keys: Vec<Key> = chain(cache.root(), tokens, stride as usize).collect();
+    let key = |p: u64| key_of(cache.root(), &tokens[..p as usize], stride as usize);
     if got.strip_after_checkpoint {
         return Err("a KV strip was delivered after the GDP checkpoint".into());
     }
-    let want: Vec<u64> = (floor / stride + 1..=position / stride).map(|i| i * stride).collect();
+    let want: Vec<u64> = (floor / stride + 1..=position.div_ceil(stride)).map(|i| (i * stride).min(position)).collect();
     let have: Vec<u64> = got.strips.iter().map(|(p, _)| *p).collect();
     if want != have {
         return Err(format!("KV strips delivered at {have:?}, expected {want:?}"));
     }
     for (p, bytes) in &got.strips {
-        if *bytes != strip_state(&layout, &keys[(*p / stride) as usize - 1]) {
+        if *bytes != strip_state(&layout, &key(*p)) {
             return Err(format!("the KV strip at {p} is not the one that was spilled"));
         }
     }
     match &got.checkpoint {
-        Some((p, bytes)) if *p == position && *bytes == checkpoint_state(&layout, &keys[(position / stride) as usize - 1]) => Ok(()),
+        Some((p, bytes)) if *p == position && *bytes == checkpoint_state(&layout, &key(position)) => Ok(()),
         Some((p, _)) => Err(format!("the GDP checkpoint delivered for {p} is not the one spilled at {position}")),
         None => Err("no GDP checkpoint was delivered".into()),
     }

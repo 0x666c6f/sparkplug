@@ -221,10 +221,10 @@ fn a_restarted_engine_generates_what_one_that_never_stopped_generates() {
         let answer = compare(&first, &mode.request(&prompt, 60), 0, "the first turn");
         first.shut_down();
 
-        // The same prompt resumes at the last multiple of 64 tokens before its last token, which is
-        // always computed.
+        // The same prompt resumes before its last token, which is always computed: there is nothing
+        // to prefill.
         let second = start();
-        compare(&second, &mode.request(&prompt, 60), 256, "the same prompt");
+        compare(&second, &mode.request(&prompt, 60), 299, "the same prompt");
         assert_eq!(second.stats().restores, 1);
         second.stop();
 
@@ -259,7 +259,8 @@ fn a_request_resumes_what_one_with_another_k_left() {
 }
 
 /// Three conversations that share a system prompt, in three slots, with a restart between any two
-/// turns: each goes on from the end of its own last turn, also when all three do so at once.
+/// turns: each goes on from the end of its own last turn, also when all three do so at once. That is
+/// the last multiple of 64 tokens of the answer, or the end of the prompt if a short answer has none.
 #[test]
 fn every_conversation_goes_on_after_every_restart() {
     let dir = tempfile::tempdir().unwrap();
@@ -267,18 +268,24 @@ fn every_conversation_goes_on_after_every_restart() {
     // Too short for one request to wait until another has read it.
     let system = stream(1, 189);
     let mut prompts: Vec<_> = (0..3).map(|c| prompt_of(&[&system, &stream(10 + c, 70 + 30 * c as usize)])).collect();
-    let mut contexts = [0u64; 3];
+    let mut resumes_at = [0u64; 3];
     for turn in 0..4 {
         let life = Life::start(0, 3, Some(dir.path()));
         let request = |c: usize| MODES[(turn + c) % MODES.len()].request(&prompts[c], 40 + 13 * c as u32);
-        let running: Vec<_> = (0..3).map(|c| life.engine.submit(request(c)).unwrap()).collect();
+        // The engine cannot start the first before the pool is free again, and by then the others are in
+        // the queue. One that came later would resume from the system prompt the first has computed.
+        let running: Vec<_> = {
+            let _pool = life.ssd.as_ref().unwrap().inner.lock().unwrap();
+            (0..3).map(|c| life.engine.submit(request(c)).unwrap()).collect()
+        };
         let replies: Vec<_> = running.into_iter().map(|r| Reply::of(&r.collect_blocking())).collect();
         for (c, got) in replies.iter().enumerate() {
             got.assert_same_as(&never_stopped.run(&request(c)), &format!("conversation {c}, turn {turn}"));
-            assert_eq!(got.cached, if turn == 0 { 0 } else { floor64(contexts[c]) }, "conversation {c}, turn {turn}");
+            assert_eq!(got.cached, resumes_at[c], "conversation {c}, turn {turn}");
         }
         for (c, got) in replies.iter().enumerate() {
-            contexts[c] = (prompts[c].len() + got.tokens.len() - 1) as u64;
+            let context = (prompts[c].len() + got.tokens.len() - 1) as u64;
+            resumes_at[c] = floor64(context).max(prompts[c].len() as u64 - 1);
             prompts[c].extend(got.tokens.iter().copied().chain(stream(100 + 10 * turn as u32 + c as u32, 25)));
         }
         assert_eq!(life.stats().restores, if turn == 0 { 0 } else { 3 });
@@ -312,8 +319,9 @@ fn an_engine_stopped_in_the_middle_of_a_spill_loses_only_what_it_had_not_written
     }
     assert!(resumed_at.is_sorted(), "{resumed_at:?}");
     resumed_at.dedup();
-    // The end of the prompt, then the end of the answer: one transaction each.
-    assert_eq!(resumed_at, [0, 256, 320]);
+    // The end of the prompt, on the grid and before its last token, then the end of the answer: one
+    // transaction each.
+    assert_eq!(resumed_at, [0, 256, 299, 320]);
 }
 
 /// The state of a model is found by that model only. Here is another one of the same architecture
@@ -323,7 +331,7 @@ fn another_model_on_the_same_directory_starts_cold() {
     let dir = tempfile::tempdir().unwrap();
     let request = Mode::Greedy.request(&prompt_of(&[&stream(1, 299)]), 40);
     let mut replies = vec![];
-    for (seed, cached) in [(0, 0), (1, 0), (0, 256), (1, 256)] {
+    for (seed, cached) in [(0, 0), (1, 0), (0, 299), (1, 299)] {
         let life = Life::start(seed, 1, Some(dir.path()));
         let got = life.run(&request);
         assert_eq!(got.cached, cached, "model {seed}");

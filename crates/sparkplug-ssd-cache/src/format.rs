@@ -3,8 +3,11 @@
 //! guards everything small, BLAKE3 every payload.
 use crate::key::Key;
 
-/// Bumped when any byte layout below changes; part of the namespace digest.
-pub const FORMAT_VERSION: u32 = 1;
+/// Bumped when any byte layout below changes, or what it means; part of the namespace digest.
+///
+/// 2: a node may lie between two multiples of the stride, where a prompt ended. Its KV strip holds
+/// the positions since the last multiple, and zeros after them.
+pub const FORMAT_VERSION: u32 = 2;
 /// Records start on, and occupy whole, blocks of this size (the filesystem block and the unit of
 /// `O_DIRECT` I/O and of hole punching).
 pub const BLOCK: u64 = 4096;
@@ -23,10 +26,17 @@ pub fn align_up(n: u64, to: u64) -> u64 {
     n.div_ceil(to) * to
 }
 
+/// Where the KV strip of the node at `position` starts, and the node it hangs from is: the last
+/// multiple of `stride` before it.
+pub fn strip_start(position: u64, stride: u64) -> u64 {
+    position.saturating_sub(1) / stride * stride
+}
+
 /// The two kinds of record a prefix node is made of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Kind {
-    /// A KV strip: the token ids, KV rows and indexer keys of one stride of positions.
+    /// A KV strip: the token ids, KV rows and indexer keys of one stride of positions. Where a prompt
+    /// ended they are fewer, and the rest of the record is zeros.
     Kv = 1,
     /// A GDP checkpoint: the GDP state after exactly the tokens before the node's position.
     Checkpoint = 2,
@@ -64,6 +74,11 @@ impl Layout {
     /// Bytes of token ids at the head of a KV strip's payload.
     pub fn token_bytes(&self) -> u64 {
         self.stride as u64 * 4
+    }
+
+    /// [`strip_start`] for the stride of this layout.
+    pub fn strip_start(&self, position: u64) -> u64 {
+        strip_start(position, self.stride as u64)
     }
 
     pub fn payload_bytes(&self, kind: Kind) -> u64 {
@@ -506,9 +521,9 @@ mod tests {
         fix(&mut c);
         assert_eq!(RecordHeader::decode(&c), Err(RecordError::Magic));
         let mut c = b.clone();
-        c[8] = 2;
+        c[8] = 1;
         fix(&mut c);
-        assert_eq!(RecordHeader::decode(&c), Err(RecordError::Version(2)));
+        assert_eq!(RecordHeader::decode(&c), Err(RecordError::Version(1)), "the format before this one");
         let mut c = b.clone();
         c[16] = 9;
         fix(&mut c);
@@ -602,6 +617,13 @@ mod tests {
         for bad in ["seg-42.log", "seg-0000004x.log", "seg-00000042.log.tmp", "MANIFEST-00000007.tmp", "MANIFEST-7", "LOCK", "notes.txt"] {
             assert_eq!(parse_segment_file_name(bad), None, "{bad}");
             assert_eq!(parse_manifest_file_name(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_strip_starts_at_the_last_grid_position_before_its_end() {
+        for (position, start) in [(1, 0), (63, 0), (64, 0), (65, 64), (127, 64), (128, 64), (129, 128)] {
+            assert_eq!(strip_start(position, 64), start, "{position}");
         }
     }
 

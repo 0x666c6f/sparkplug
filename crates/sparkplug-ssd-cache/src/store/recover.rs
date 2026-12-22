@@ -102,7 +102,7 @@ pub(crate) fn recover(vfs: &Arc<dyn Vfs>, root: &Path, ns: &Namespace, io: IoMod
         }
         let marker = vfs.open(&root.join(MARKER_FILE), OpenOpts::CREATE).map_err(|e| SsdCacheError::io(at("creating the marker"), e))?;
         marker
-            .write_at(0, b"sparkplug SSD prefix cache, format 1 (ADR-008)\n")
+            .write_at(0, b"sparkplug SSD prefix cache (ADR-008)\n")
             .and_then(|_| marker.sync_data())
             .and_then(|_| vfs.sync_dir(root))
             .map_err(|e| SsdCacheError::io(at("writing the marker"), e))?;
@@ -178,6 +178,8 @@ pub(crate) fn recover(vfs: &Arc<dyn Vfs>, root: &Path, ns: &Namespace, io: IoMod
         report.replayed_frames = r.frames.len() as u64;
         report.torn_tail = r.torn_tail || !r.complete;
         next_txn = r.header.first_txn + r.frames.len() as u64;
+        let snapshot = r.frames.iter().take(r.header.snapshot_frames as usize).flat_map(|f| &f.ops);
+        index.reserve(snapshot.filter(|op| matches!(op, Op::Put { kind: Kind::Kv, .. })).count());
         let sane = |kind: Kind, loc: &Loc| loc.offset % BLOCK == 0 && loc.stored_bytes == layout.stored_bytes(kind);
         for frame in &r.frames {
             next_seq = next_seq.max(frame.next_seq);

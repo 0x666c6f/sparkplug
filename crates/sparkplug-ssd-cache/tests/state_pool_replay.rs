@@ -2,14 +2,16 @@
 //!
 //! `state_pool.rs` tests the situations its author thought of. Here the traffic is random:
 //! conversations that share documents, branch, take turns and overlap on a few slots, under every
-//! cache policy, cancelled half-way or not, with idle work in between, under budgets for GDP
-//! checkpoints and for the drive that are often too small. The engine stops cleanly, is killed or
-//! loses its power, in the middle of a commit too; records rot; the drive fails a call, or the
-//! device does.
+//! cache policy, cancelled half-way or not, with idle work in between, with a RAM tier behind the
+//! slots or without, under budgets for GDP checkpoints, for the tier and for the drive that are often
+//! too small. The engine stops cleanly, is killed or loses its power, in the middle of a commit too;
+//! records rot; the drive fails a call, or the device does.
 //!
 //! The driver (`common`) checks every byte of every lease, slot and record. On top of that:
 //!
-//! - a lease resumes exactly where the better of RAM and drive allows, and nowhere else;
+//! - a lease resumes exactly where the better of RAM and drive allows, and nowhere else: the prompt
+//!   is compared, token by token, with every prefix there is in a slot, in the RAM tier and on the
+//!   drive;
 //! - when the idle work is done, every restore point worth keeping is on the drive, so that an
 //!   engine that starts now resumes each conversation where this one would;
 //! - the idle work ends, whatever failed.
@@ -19,7 +21,7 @@
 //! `SPARKPLUG_SSD_HISTORIES=n` runs more of them.
 mod common;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io::ErrorKind;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -32,7 +34,7 @@ use sparkplug_core::error::StateError;
 use sparkplug_core::ids::{Position, TokenId};
 use sparkplug_core::state::{CachePolicy, CheckpointKind, Outcome, PoolConfig, StatePool};
 
-use sparkplug_ssd_cache::key::chain;
+use sparkplug_ssd_cache::key::key_of;
 use sparkplug_ssd_cache::sim::{DirOps, Fault, OpKind, SimFs, Unsynced};
 use sparkplug_ssd_cache::testing::{replay_histories, Rng};
 use sparkplug_ssd_cache::{Entry, Key, Kind, SsdCacheConfig};
@@ -43,6 +45,8 @@ use CachePolicy::{Bypass, UseAndStore, UseOnly};
 /// Histories per run, and steps in each: about two seconds of work on four threads.
 const HISTORIES: u64 = 300;
 const STEPS: usize = 200;
+/// Tokens of the longest prompts.
+const LONGEST: u64 = 1_300;
 
 /// What the histories did, so that a change that stops them from doing it does not go unnoticed.
 #[derive(Default)]
@@ -50,7 +54,13 @@ struct Tally {
     steps: AtomicU64,
     requests: AtomicU64,
     from_ram: AtomicU64,
+    /// Of these, the ones no slot had a prefix as long for.
+    from_tier: AtomicU64,
     from_drive: AtomicU64,
+    /// Restores from the drive of the very prompt: there was nothing to prefill.
+    whole: AtomicU64,
+    /// Restores from the drive to where another prompt ended, off the grid.
+    ends: AtomicU64,
     /// Restores from the drive on top of a prefix in RAM.
     extended: AtomicU64,
     failed_restores: AtomicU64,
@@ -113,12 +123,15 @@ fn setup(rng: &mut Rng, geometry: StateGeometry) -> Setup {
         geometry,
         pool: PoolConfig {
             slots: 1 + rng.below(4) as u32,
-            capacity_tokens: 1_600,
+            // The second leaves the last strip of the longest prompts no more room than they need.
+            capacity_tokens: *rng.pick(&[1_600, LONGEST + 5]),
             checkpoint_budget: (4 + rng.below(30)) * geometry.recurrent_bytes,
             turn_keep: 1 + rng.below(8) as u32,
         },
         anchor_interval: *rng.pick(&[0, 128, 256, 640]),
         max_rows: *rng.pick(&[64, 100, 500, 8_192]),
+        // A strip of KV rows is 2 to 6 KiB here, and a GDP state up to 5 kB.
+        ram_tier: *rng.pick(&[0, 0, 0, 20 << 10, 60 << 10, 200 << 10, 1 << 20]),
         ssd: SsdCacheConfig {
             budget_bytes: *rng.pick(&[path, 2 * path, 4 * path, 64 << 20, 64 << 20, 64 << 20]),
             min_free_bytes: 0,
@@ -199,12 +212,13 @@ impl World<'_> {
             let most = *self.rng.pick(&[30, 150, 700]);
             prompt.extend(self.fresh(most));
         }
-        prompt.truncate(1_300);
+        prompt.truncate(LONGEST as usize);
         let mut response = self.fresh(200);
+        response.truncate(self.e().setup.pool.capacity_tokens as usize - prompt.len());
         response.reverse();
         let policy = *self.rng.pick(&[UseAndStore, UseAndStore, UseAndStore, UseAndStore, UseAndStore, UseAndStore, UseOnly, Bypass]);
         let expected = (self.lockstep && self.sound).then(|| self.expected(&prompt, policy));
-        let before = self.e().ssd();
+        let (before, tier) = (self.e().ssd(), self.e().pool.stats().tier.restores);
         let request = match self.e().acquire(&prompt, policy) {
             Ok(r) => r,
             Err(e) => return self.device_failed(e),
@@ -225,13 +239,17 @@ impl World<'_> {
         count(if from_drive { &self.tally.from_drive } else { &self.tally.from_ram }, (at > 0) as u64);
         if from_drive {
             count(&self.tally.extended, (after.restored_tokens - before.restored_tokens < at) as u64);
+            let whole = at + 1 == prompt.len() as Position;
+            count(if whole { &self.tally.whole } else { &self.tally.ends }, (whole || at % GRID != 0) as u64);
         }
+        let from_tier = self.e().pool.stats().tier.restores - tier;
+        count(&self.tally.from_tier, from_tier);
         self.keeps[slot as usize] = false;
         self.open.push(Open { request, response, policy });
     }
 
-    /// Where a lease for `prompt` has to start: the restore point RAM has for it, and the better one
-    /// of that and the drive's.
+    /// Where a lease for `prompt` has to start: at the deepest restore point RAM has for it, in a slot
+    /// or in the RAM tier, and at the better one of that and the deepest on the drive.
     fn expected(&mut self, prompt: &[TokenId], policy: CachePolicy) -> (Position, Position) {
         if policy == Bypass {
             return (0, 0);
@@ -243,22 +261,28 @@ impl World<'_> {
             let shared = e.pool.history(slot).iter().zip(prompt).take_while(|(a, b)| a == b).count() as Position;
             ram = e.pool.checkpoints(slot).iter().map(|c| c.0).filter(|&at| at <= shared.min(limit)).fold(ram, Position::max);
         }
-        let on_drive: HashSet<(Kind, Key)> = e.cache().entries().iter().map(|r| (r.kind, r.key)).collect();
-        let good = |kind, key: &Key| e.cache().read(kind, key).is_ok();
-        let (mut at, mut drive, mut readable, mut strips) = (0, 0, false, true);
-        for key in chain(e.cache().root(), prompt, GRID as usize) {
-            at += GRID;
-            if at > limit || !on_drive.contains(&(Kind::Kv, key)) {
-                break;
-            }
-            // Of the KV strips, only those beyond the prefix in RAM are read.
-            strips &= at <= ram || good(Kind::Kv, &key);
-            if on_drive.contains(&(Kind::Checkpoint, key)) {
-                (drive, readable) = (at, strips && good(Kind::Checkpoint, &key));
+        for prefix in e.pool.inner().ram_tier_prefixes() {
+            let at = prefix.len() as Position;
+            if at <= limit && prompt.starts_with(&prefix) {
+                ram = ram.max(at);
             }
         }
-        let worth_it = drive >= ram + e.setup.ssd.min_gain.max(1);
-        (ram, if worth_it && readable { drive } else { ram })
+        // Every record on the drive that is of a prefix of the prompt.
+        let starts_it = |r: &Entry| {
+            let (tokens, at) = &e.paths[&r.key];
+            *at <= limit && prompt[..*at as usize] == tokens[..*at as usize]
+        };
+        let records: Vec<Entry> = e.cache().entries().into_iter().filter(starts_it).collect();
+        let drive = records.iter().filter(|r| r.kind == Kind::Checkpoint).map(|r| r.position).max().unwrap_or(0);
+        let worth_it = drive >= ram + e.setup.ssd.min_gain.max(1) || drive == limit && drive > ram;
+        // Of the KV strips, only those beyond the prefix in RAM are read, and of those that end off
+        // the grid, only the one that ends there.
+        let read = |r: &&Entry| match r.kind {
+            Kind::Checkpoint => r.position == drive,
+            Kind::Kv => r.position == drive || r.position % GRID == 0 && r.position > ram && r.position < drive,
+        };
+        let readable = || records.iter().filter(read).all(|r| e.cache().read(r.kind, &r.key).is_ok());
+        (ram, if worth_it && readable() { drive } else { ram })
     }
 
     /// One pass or a few decode steps of one request; it ends when it has said everything, or when
@@ -334,16 +358,17 @@ impl World<'_> {
         }
         assert_eq!(s.unsaved_slots, 0);
         let e = self.engine.as_ref().unwrap();
-        let on_drive: HashMap<Key, Entry> = e.cache().entries().into_iter().filter(|r| r.kind == Kind::Checkpoint).map(|r| (r.key, r)).collect();
+        let on_drive: HashSet<Key> = e.cache().entries().iter().filter(|r| r.kind == Kind::Checkpoint).map(|r| r.key).collect();
         for slot in (0..e.setup.pool.slots).filter(|&s| self.keeps[s as usize]) {
-            let keys: Vec<Key> = chain(e.cache().root(), &e.pool.history(slot), GRID as usize).collect();
-            let held = e.pool.checkpoints(slot);
-            let deepest = held.iter().map(|c| c.0).filter(|at| at % GRID == 0).max();
+            let (history, held) = (e.pool.history(slot), e.pool.checkpoints(slot));
+            let deepest = held.iter().map(|c| c.0).max();
             for (at, kind, _) in held {
-                // A path that is longer than the whole budget is not written.
-                let kept = at % GRID == 0 && (kind != CheckpointKind::Tail || Some(at) == deepest) && e.cache().fits_path(at);
+                // Off the grid is where a prompt ended. A path longer than the whole budget is not
+                // written.
+                let kept = (at % GRID != 0 || kind != CheckpointKind::Tail || Some(at) == deepest) && e.cache().fits_path(at);
                 if kept {
-                    assert!(on_drive.contains_key(&keys[(at / GRID) as usize - 1]), "the {kind:?} checkpoint of slot {slot} at {at} is not on the drive");
+                    let key = key_of(e.cache().root(), &history[..at as usize], GRID as usize);
+                    assert!(on_drive.contains(&key), "the {kind:?} checkpoint of slot {slot} at {at} is not on the drive");
                     count(&self.tally.complete, 1);
                 }
             }
@@ -507,13 +532,17 @@ fn random_traffic_resumes_where_it_should_and_never_sees_a_wrong_byte() {
     let n = |c: &AtomicU64| c.load(Ordering::Relaxed);
     let t = &tally;
     eprintln!(
-        "{histories} histories, {} steps, {} requests: {} resumed from RAM and {} from the drive, {} of them on top of a prefix in RAM; {} failed restores, \
-         {} aborted spills, {} runs that evicted; {} restore points checked after idle work; {} clean restarts, {} crashes, {} device and {} drive failures",
+        "{histories} histories, {} steps, {} requests: {} resumed from RAM and {} from the drive; the RAM tier had {} of them, {} went from the drive on top of a \
+         prefix in RAM, {} to the end of the very prompt and {} to that of another; {} failed restores, {} aborted spills, {} runs that evicted; {} restore \
+         points checked after idle work; {} clean restarts, {} crashes, {} device and {} drive failures",
         n(&t.steps),
         n(&t.requests),
         n(&t.from_ram),
         n(&t.from_drive),
+        n(&t.from_tier),
         n(&t.extended),
+        n(&t.whole),
+        n(&t.ends),
         n(&t.failed_restores),
         n(&t.aborted_spills),
         n(&t.evictions),
@@ -528,7 +557,10 @@ fn random_traffic_resumes_where_it_should_and_never_sees_a_wrong_byte() {
             ("requests", &t.requests, 10 * histories),
             ("requests that resumed from RAM", &t.from_ram, 2 * histories),
             ("requests that resumed from the drive", &t.from_drive, histories),
+            ("requests that resumed from the RAM tier", &t.from_tier, histories / 10),
             ("restores on top of a prefix in RAM", &t.extended, histories / 10),
+            ("restores to the end of the very prompt", &t.whole, histories / 10),
+            ("restores to the end of another prompt", &t.ends, histories / 10),
             ("failed restores", &t.failed_restores, histories / 10),
             ("aborted spills", &t.aborted_spills, histories / 4),
             ("runs that evicted", &t.evictions, histories / 4),

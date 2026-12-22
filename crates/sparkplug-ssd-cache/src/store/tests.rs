@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use super::*;
 use crate::format::{manifest_file_name, segment_file_name, MARKER_FILE};
-use crate::key::chain;
+use crate::key::{chain, key_of};
 use crate::sim::{DirOps, Fault, OpKind, SimFs, Unsynced};
-use crate::testing::{audit, exact, fill_payload, prompt, restore, spill, Collected};
+use crate::testing::{audit, exact, fill_node, prompt, restore, spill, Collected};
 use crate::NamespaceBuilder;
 
 const STRIDE: u64 = 8;
@@ -119,7 +119,7 @@ fn raw_txn(cache: &SsdPrefixCache, parent: Key, records: &[Raw]) -> bool {
     let mut chunk = cache.chunk().unwrap();
     for r in records {
         let payload = chunk.push(r.kind, r.key, r.parent, r.position).unwrap();
-        fill_payload(r.kind, &r.key, &r.tokens, payload);
+        fill_node(&cache.layout(), r.kind, &r.key, &r.tokens, payload);
     }
     txn.submit(chunk);
     let receipt = txn.commit().unwrap();
@@ -174,8 +174,9 @@ fn a_spilled_path_restores_byte_for_byte_and_survives_a_reopen() {
     let (position, got) = restore(&cache, &other, 0, 162, STRIDE).unwrap().unwrap();
     assert_eq!(position, 64);
     exact(&cache, &other, 0, 64, &got).unwrap();
+    // Of the seven, two could not have gained enough wherever they ended, and did not look.
     let s = cache.stats();
-    assert_eq!((s.lookups, s.lookup_hits, s.restores, s.restore_failures), (7, 4, 4, 0));
+    assert_eq!((s.lookups, s.lookup_hits, s.restores, s.restore_failures), (5, 4, 4, 0));
     assert_eq!(audit(&cache).unwrap(), 22);
     let generation = cache.stats().manifest_generation;
     drop(cache);
@@ -188,34 +189,137 @@ fn a_spilled_path_restores_byte_for_byte_and_survives_a_reopen() {
     assert!(!rig.sim.list(&rig.dir()).unwrap().iter().any(|e| e.name == manifest_file_name(generation)), "the replayed generation is removed");
 }
 
-/// A lookup makes its keys in batches of 1, 2, 4, 8 and then 16. Where the prompt leaves the path,
-/// where the limit falls and where the restore points are must make no difference.
+/// A lookup makes its keys in batches of 1, 2, 4, 8 and then 16, and looks at the ends below the nodes
+/// afterwards. Where the prompt leaves the path, where the limit falls and where the restore points
+/// are must make no difference.
 #[test]
 fn a_lookup_finds_the_deepest_restore_point_wherever_it_has_to_stop() {
     let rig = Rig::new();
     let (cache, _) = rig.open(cfg(1 << 20));
     let tokens = path(1, 40);
-    let points = [1, 3, 4, 15, 16, 31, 40].map(|strips| strips * STRIDE);
+    let len = tokens.len() as u64;
+    // On the grid, and where a prompt ended: below the root, twice below one node, below a node that
+    // is a restore point and below one that is not.
+    let ends = [5, 4 * STRIDE + 1, 4 * STRIDE + 7, 20 * STRIDE + 3, 40 * STRIDE + 2];
+    let mut points: Vec<u64> = [1, 3, 4, 15, 16, 31, 40].map(|strips| strips * STRIDE).into_iter().chain(ends).collect();
+    points.sort_unstable();
     spill(&cache, &tokens, &points);
-    let limits = (1..=41).flat_map(|strips| [strips * STRIDE - 1, strips * STRIDE]).chain([0, u64::MAX]);
-    let floors = [(0, 1), (0, 2 * STRIDE), (3 * STRIDE, 1), (15 * STRIDE, STRIDE), (15 * STRIDE + 1, 2 * STRIDE)];
-    for shared in 0..=40 {
+    let around = |at: u64| [at - 1, at, at + 1];
+    let shares = (0..=40).map(|strips| strips * STRIDE).chain(ends.into_iter().flat_map(around));
+    let limits = (1..=41).flat_map(|strips| [strips * STRIDE - 1, strips * STRIDE]).chain(ends.into_iter().flat_map(around)).chain([0, u64::MAX]);
+    let floors = [(0, 1), (0, 2 * STRIDE), (3 * STRIDE, 1), (4 * STRIDE + 1, STRIDE), (15 * STRIDE, STRIDE), (15 * STRIDE + 1, 2 * STRIDE), (0, 1000)];
+    for shared in shares.filter(|&s| s < len) {
         let mut prompt = tokens.clone();
-        prompt[(shared * STRIDE) as usize] ^= 1;
+        prompt[shared as usize] ^= 1;
         for limit in limits.clone() {
             for (floor, gain) in floors {
-                let from = floor - floor % STRIDE;
-                let want = points.into_iter().filter(|&p| p <= shared * STRIDE && p <= limit && p >= from + gain).max();
+                let worth_it = |p: u64| p > floor && (p >= floor + gain || p == limit.min(len));
+                let want = points.iter().copied().filter(|&p| p <= shared && p <= limit && worth_it(p)).max();
                 let found = cache.find(&prompt, floor, limit, gain);
-                let case = format!("{shared} strips shared, limit {limit}, floor {floor}, gain {gain}");
+                let case = format!("{shared} tokens shared, limit {limit}, floor {floor}, gain {gain}");
                 assert_eq!(found.as_ref().map(|f| f.position()), want, "{case}");
-                // The plan: every strip above the floor once, in order, then the GDP checkpoint.
+                // The plan: every strip that reaches above the floor once, in order, then the GDP checkpoint.
                 let plan: Vec<_> = found.iter().flat_map(|f| f.plan.iter().map(|r| (r.kind, r.position))).collect();
-                let strips = want.into_iter().flat_map(|p| (from / STRIDE + 1..=p / STRIDE).map(|i| (Kind::Kv, i * STRIDE)));
+                let strips = want.into_iter().flat_map(|p| (floor / STRIDE + 1..=p.div_ceil(STRIDE)).map(move |i| (Kind::Kv, (i * STRIDE).min(p))));
                 assert_eq!(plan, strips.chain(want.map(|p| (Kind::Checkpoint, p))).collect::<Vec<_>>(), "{case}");
             }
         }
     }
+}
+
+#[test]
+fn a_prompt_that_ended_off_the_grid_is_restored_to_its_end() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(1 << 20));
+    // Three prompts that share four strips and end below the fourth, two of them after as many tokens,
+    // and one that ended before its first strip was full.
+    let stem = path(1, 4)[..4 * STRIDE as usize].to_vec();
+    let prompts: Vec<Vec<u32>> = [(2, 3), (3, 3), (4, 6)].map(|(seed, n)| [&stem[..], &prompt(seed, n)].concat()).to_vec();
+    let short = prompt(5, 4);
+    for p in prompts.iter().chain([&short]) {
+        assert_eq!(spill(&cache, p, &[p.len() as u64]), 1);
+        assert_eq!(spill(&cache, p, &[p.len() as u64]), 0, "it is there");
+    }
+    let s = cache.stats();
+    assert_eq!((s.live_strips, s.live_checkpoints), (8, 4), "four shared strips, and one of every prompt's own");
+    let check = |cache: &SsdPrefixCache| {
+        for p in prompts.iter().chain([&short]) {
+            let len = p.len() as u64;
+            // The same prompt again, whose last token is new to the cache, and one that goes on.
+            for more in [1, 20] {
+                let again = [&p[..], &prompt(6, more)].concat();
+                assert_eq!(restored(cache, &again), (more == 1 || len > STRIDE).then_some(len), "{len} tokens and {more} more");
+            }
+            // With the state of the first strip already in the slot, only the rest of the path is read.
+            if len > STRIDE {
+                let (position, got) = restore(cache, &[&p[..], &[7]].concat(), STRIDE + 1, len, 1).unwrap().unwrap();
+                assert_eq!((position, got.strips.len()), (len, 4));
+                exact(cache, p, STRIDE, len, &got).unwrap();
+            }
+        }
+        // One that leaves a prompt before its end finds nothing: the four strips hold no restore point.
+        let mut other = prompts[2].clone();
+        other[4 * STRIDE as usize + 4] ^= 1;
+        assert_eq!(restored(cache, &other), None);
+        assert_eq!(audit(cache).unwrap(), 12);
+    };
+    check(&cache);
+    // A conversation about the first prompt hangs from the strips, not from its end.
+    let on = [&prompts[0][..], &prompt(8, 24)].concat();
+    assert_eq!(spill(&cache, &on, &[7 * STRIDE]), 1);
+    assert_eq!(restored(&cache, &on), Some(7 * STRIDE));
+    let s = cache.stats();
+    assert_eq!((s.live_strips, s.live_checkpoints), (11, 5));
+    drop(cache);
+
+    let (cache, report) = rig.open(cfg(1 << 20));
+    assert_eq!((report.strips, report.checkpoints, report.dropped_records), (11, 5, 0));
+    assert_eq!(restored(&cache, &on), Some(7 * STRIDE));
+    // The ends go like every other restore point, and take only their own strip with them.
+    assert_eq!(restored(&cache, &[&prompts[1][..], &[7]].concat()), Some(prompts[1].len() as u64));
+    let end = key_of(cache.root(), &prompts[1], STRIDE as usize);
+    let loc = cache.entries().into_iter().find(|e| e.key == end && e.kind == Kind::Kv).unwrap().loc;
+    rig.damage(&loc, |rec| rec[RECORD_HEADER_BYTES + 3] ^= 1);
+    let err = restore(&cache, &[&prompts[1][..], &[7]].concat(), 0, 4 * STRIDE + 3, 1).unwrap().unwrap_err();
+    assert_eq!(err, RestoreError::Corrupt { kind: Kind::Kv, position: 4 * STRIDE + 3, error: RecordError::Payload });
+    assert!(cache.flush(WAIT));
+    let s = cache.stats();
+    assert_eq!((s.live_strips, s.live_checkpoints), (10, 4));
+    assert_eq!(restored(&cache, &[&prompts[0][..], &[7]].concat()), Some(4 * STRIDE + 3), "its neighbour of the same length is still there");
+}
+
+/// The buffers records are made in are used again. What a short strip has no positions for reads as
+/// zeros, not as state of an earlier record.
+#[test]
+fn a_short_strip_is_zero_past_its_last_position() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(1 << 20));
+    let tokens = path(1, 6);
+    for _ in 0..3 {
+        assert!(raw_txn(&cache, cache.root(), &raw_path(&cache, &tokens, 6, true)), "every buffer has held whole strips");
+    }
+    let layout = cache.layout();
+    let mut chunks: Vec<Chunk> = std::iter::from_fn(|| cache.chunk()).collect();
+    assert_eq!(chunks.len(), 2);
+    for chunk in &mut chunks {
+        let payload = chunk.push(Kind::Kv, cache.root(), cache.root(), STRIDE + 3).unwrap();
+        assert_eq!(payload.len() as u64, layout.payload_bytes(Kind::Kv));
+        assert!(payload.iter().all(|&b| b == 0));
+    }
+    // A record that names another token where it should have none is not the one that was asked for.
+    drop(chunks);
+    let end = &tokens[..2 * STRIDE as usize + 3];
+    let key = key_of(cache.root(), end, STRIDE as usize);
+    let above = chain(cache.root(), end, STRIDE as usize).last().unwrap();
+    let mut ids = end[2 * STRIDE as usize..].to_vec();
+    ids.push(9);
+    let records = [
+        Raw { kind: Kind::Kv, key, parent: above, position: end.len() as u64, tokens: ids },
+        Raw { kind: Kind::Checkpoint, key, parent: above, position: end.len() as u64, tokens: vec![] },
+    ];
+    assert!(raw_txn(&cache, above, &records));
+    let err = restore(&cache, &tokens, 0, end.len() as u64, 1).unwrap().unwrap_err();
+    assert_eq!(err, RestoreError::Corrupt { kind: Kind::Kv, position: end.len() as u64, error: RecordError::Tokens });
 }
 
 #[test]
@@ -278,9 +382,24 @@ fn a_transaction_that_would_break_the_tree_is_discarded_whole() {
     let mut records = raw_path(&cache, &tokens, 4, true);
     records.remove(1);
     assert!(!raw_txn(&cache, cache.root(), &records));
+    // An end a whole strip after the node it is to hang from, one that has no GDP checkpoint, and a
+    // strip that is to hang from an end.
+    let s = STRIDE as usize;
+    let strip = |parent: Key, from: usize, to: usize| {
+        let key = child_key(&parent, &tokens[from..to]);
+        [
+            Raw { kind: Kind::Kv, key, parent, position: to as u64, tokens: tokens[from..to].iter().copied().take(s).collect() },
+            Raw { kind: Kind::Checkpoint, key, parent, position: to as u64, tokens: vec![] },
+        ]
+    };
+    assert!(!raw_txn(&cache, cache.root(), &strip(cache.root(), 0, s + 3)));
+    assert!(!raw_txn(&cache, cache.root(), &strip(cache.root(), 0, 3)[..1]));
+    let [end, end_state] = strip(cache.root(), 0, 3);
+    let [below, below_state] = strip(end.key, 3, s);
+    assert!(!raw_txn(&cache, cache.root(), &[end, end_state, below, below_state]));
 
     let s = cache.stats();
-    assert_eq!((s.txns_committed, s.txns_aborted, s.live_bytes), (0, 6, 0));
+    assert_eq!((s.txns_committed, s.txns_aborted, s.live_bytes), (0, 9, 0));
     assert!(cache.entries().is_empty());
     assert_eq!(rig.log_bytes(), 0, "what was written for them went back to the filesystem");
     cache.check().unwrap();
@@ -314,7 +433,7 @@ fn a_receipt_says_what_became_of_a_transaction() {
     let mut txn = cache.begin(cache.root()).unwrap();
     let mut chunk = cache.chunk().unwrap();
     for r in whole(&b) {
-        fill_payload(r.kind, &r.key, &r.tokens, chunk.push(r.kind, r.key, r.parent, r.position).unwrap());
+        fill_node(&cache.layout(), r.kind, &r.key, &r.tokens, chunk.push(r.kind, r.key, r.parent, r.position).unwrap());
     }
     txn.submit(chunk);
     let receipt = txn.commit().unwrap();
@@ -334,7 +453,7 @@ fn an_abandoned_transaction_leaves_no_bytes() {
     let mut txn = cache.begin(cache.root()).unwrap();
     let mut chunk = cache.chunk().unwrap();
     for r in raw_path(&cache, &tokens, 4, true) {
-        fill_payload(r.kind, &r.key, &r.tokens, chunk.push(r.kind, r.key, r.parent, r.position).unwrap());
+        fill_node(&cache.layout(), r.kind, &r.key, &r.tokens, chunk.push(r.kind, r.key, r.parent, r.position).unwrap());
     }
     txn.submit(chunk);
     assert!(cache.flush(WAIT));
@@ -348,7 +467,7 @@ fn an_abandoned_transaction_leaves_no_bytes() {
     let mut txn = cache.begin(cache.root()).unwrap();
     let mut chunk = cache.chunk().unwrap();
     let r = &raw_path(&cache, &tokens, 1, false)[0];
-    fill_payload(r.kind, &r.key, &r.tokens, chunk.push(r.kind, r.key, r.parent, r.position).unwrap());
+    fill_node(&cache.layout(), r.kind, &r.key, &r.tokens, chunk.push(r.kind, r.key, r.parent, r.position).unwrap());
     txn.submit(chunk);
     std::mem::forget(txn);
     assert_eq!(spill(&cache, &tokens, &[32]), 1);
@@ -449,7 +568,7 @@ fn a_restore_point_in_use_is_never_evicted() {
     spill(&cache, &a, &[32]);
     spill(&cache, &b, &[32]);
     let held = cache.find(&a, 0, 34, STRIDE).unwrap();
-    assert_eq!((held.position(), held.from(), held.bytes()), (32, 0, PATH));
+    assert_eq!((held.position(), held.bytes()), (32, PATH));
     // `b` is used after `a`: `a` is now the oldest, and a restore holds it.
     assert_eq!(restored(&cache, &b), Some(32));
     assert_eq!(spill(&cache, &c, &[32]), 1);
@@ -704,7 +823,7 @@ fn no_single_failed_look_at_open_loses_an_entry() {
     let mut txn = cache.begin(cache.root()).unwrap();
     let mut chunk = cache.chunk().unwrap();
     let r = &raw_path(&cache, &path(9, 1), 1, false)[0];
-    fill_payload(r.kind, &r.key, &r.tokens, chunk.push(r.kind, r.key, r.parent, r.position).unwrap());
+    fill_node(&cache.layout(), r.kind, &r.key, &r.tokens, chunk.push(r.kind, r.key, r.parent, r.position).unwrap());
     txn.submit(chunk);
     assert!(cache.flush(WAIT));
     let image = rig.sim.image();
@@ -890,7 +1009,7 @@ fn without_hole_punching_dead_bytes_count_until_their_log_segment_goes() {
     let mut txn = cache.begin(cache.root()).unwrap();
     let mut chunk = cache.chunk().unwrap();
     let r = &raw_path(&cache, &a, 1, false)[0];
-    fill_payload(r.kind, &r.key, &r.tokens, chunk.push(r.kind, r.key, r.parent, r.position).unwrap());
+    fill_node(&cache.layout(), r.kind, &r.key, &r.tokens, chunk.push(r.kind, r.key, r.parent, r.position).unwrap());
     txn.submit(chunk);
     drop(txn);
     assert!(cache.flush(WAIT));

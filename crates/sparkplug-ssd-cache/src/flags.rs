@@ -21,7 +21,8 @@ pub struct SsdCacheFlags {
 
 impl SsdCacheFlags {
     /// The directory and the configuration to open it with; `None` if no SSD prefix cache was asked
-    /// for.
+    /// for. [`crate::SsdPrefixCache::open`] takes them as well, on a thread of its own while the
+    /// weights load.
     pub fn config(&self) -> Option<(&Path, SsdCacheConfig)> {
         let dir = self.dir.as_deref()?;
         Some((dir, SsdCacheConfig { budget_bytes: self.budget, ..Default::default() }))
