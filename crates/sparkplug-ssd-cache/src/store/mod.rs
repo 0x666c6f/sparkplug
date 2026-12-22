@@ -243,6 +243,20 @@ pub(crate) struct State {
 const MAX_TOUCHED: usize = 4096;
 
 impl State {
+    /// Whether a lookup gets to the node `key`: nothing between the root and it waits to be deleted.
+    fn reachable(&self, key: &Key) -> bool {
+        // A quarantined node is in `drops` until it is deleted, and there is hardly ever one.
+        if self.drops.is_empty() {
+            return self.index.get(key).is_some();
+        }
+        let mut at = *key;
+        while at != self.index.root() {
+            let Some(n) = self.index.usable(&at) else { return false };
+            at = n.parent;
+        }
+        true
+    }
+
     fn touch(&mut self, key: &Key) {
         let tick = self.index.next_tick();
         if self.index.touch(key, tick) && self.touched.len() < MAX_TOUCHED {
@@ -821,10 +835,11 @@ impl SsdPrefixCache {
         keys.iter().take_while(|k| st.index.usable(k).is_some()).count()
     }
 
-    /// Whether the node `key` holds a GDP checkpoint; if so it counts as used now.
+    /// Whether the node `key` holds a GDP checkpoint a lookup can get to; if so it counts as used
+    /// now.
     pub fn has_checkpoint(&self, key: &Key) -> bool {
         let mut st = self.sh().lock();
-        let has = st.index.usable(key).is_some_and(|n| n.ckpt.is_some());
+        let has = st.index.get(key).is_some_and(|n| n.ckpt.is_some()) && st.reachable(key);
         if has {
             st.touch(key);
         }

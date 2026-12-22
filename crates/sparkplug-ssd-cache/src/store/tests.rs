@@ -445,8 +445,11 @@ fn a_damaged_kv_strip_is_a_miss_and_takes_what_hangs_below_it() {
     spill(&cache, &tokens, &[24, 48]);
     // One flipped bit in the state bytes of the fifth strip.
     rig.damage(&entry(&cache, Kind::Kv, 40).loc, |rec| rec[RECORD_HEADER_BYTES + 100] ^= 0x10);
+    let end = entry(&cache, Kind::Checkpoint, 48).key;
+    assert!(cache.has_checkpoint(&end));
     let err = restore(&cache, &tokens, 0, 50, STRIDE).unwrap().unwrap_err();
     assert_eq!(err, RestoreError::Corrupt { kind: Kind::Kv, position: 40, error: RecordError::Payload });
+    assert!(!cache.has_checkpoint(&end), "whether or not the writer got to it");
     assert!(cache.flush(WAIT));
     let s = cache.stats();
     assert_eq!((s.corrupt_records, s.restore_failures, s.restores), (1, 1, 0));
