@@ -17,7 +17,8 @@
 //! [`replay_hybrid`] does the same for [`HybridDrafter`]. What the MTP drafter would have drafted
 //! needs the model: [`SimulatedMtp`] stands in for it, and what depends on it is `[ESTIMATE]` too.
 //! [`replay_mtp`] is the MTP drafter alone, to compare with, and [`replay_trees`] the same drafter
-//! with windows that may branch.
+//! with windows that may branch. [`replay_batch`] runs requests side by side on the streams of a
+//! batch.
 pub use crate::drafter::DraftPolicy;
 use crate::drafter::{LookupDrafter, MIN_MATCH};
 use crate::hybrid::{HybridDrafter, MtpBeside, MtpDrafts, StepCosts, MAX_WINDOW_DRAFTS};
@@ -26,6 +27,9 @@ use crate::projection::{Drafter, Head, Link, StepModel, Window};
 use crate::rng::{uniform_at, SplitMix64};
 use crate::tree::DraftTree;
 use crate::{Position, SpecError, TokenId, MAX_ROWS};
+
+mod batch;
+pub use batch::{replay_batch, BatchReport, Request};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ReplayConfig {
