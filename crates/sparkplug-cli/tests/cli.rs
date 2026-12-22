@@ -378,8 +378,9 @@ fn run_trace_out_writes_a_jsonl_flight_record() {
     assert_eq!(lines.iter().filter(|l| l["kind"] == "decode_step").count(), 3);
 }
 
-/// `--mtp-k` is the K a request runs at unless it asks otherwise: 2 by default, and at temperature
-/// 0 the tokens are those of K = 0 (G-X1), whatever the drafter proposed.
+/// `--mtp-k` is the K a request runs at unless it asks otherwise: 2 by default, and 7 at most, over a
+/// longer state ring. At temperature 0 the tokens are those of K = 0 (G-X1), whatever the drafter
+/// proposed.
 #[test]
 fn run_speculates_by_default_and_emits_the_tokens_of_k0() {
     let f = fixture();
@@ -392,12 +393,13 @@ fn run_speculates_by_default_and_emits_the_tokens_of_k0() {
         assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stderr));
         serde_json::from_slice::<Value>(&o.stdout).unwrap()
     };
-    let (default, exact, one) = (gen(None), gen(Some("0")), gen(Some("1")));
+    let (default, exact, one, seven) = (gen(None), gen(Some("0")), gen(Some("1")), gen(Some("7")));
     assert_eq!(default["timings"]["mode"], "speculative");
     assert_eq!(exact["timings"]["mode"], "lossless_k0");
     assert_eq!(exact["timings"]["mean_a"], 1.0);
     assert_eq!(default["token_ids"].as_array().unwrap().len(), 24);
     assert_eq!(default["token_ids"], exact["token_ids"]);
+    assert_eq!((&seven["token_ids"], &seven["timings"]["mode"]), (&exact["token_ids"], &default["timings"]["mode"]));
     assert_eq!(one["token_ids"], exact["token_ids"]);
 }
 
