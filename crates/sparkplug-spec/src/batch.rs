@@ -53,9 +53,15 @@ const MAX_PROGRAM_ROWS: usize = MAX_ENTRIES * WINDOW_ROWS;
 const MTP_EXPERTS: f64 = 10.0;
 const MTP_EXPERT_MB: f64 = 3.342_336;
 
+/// The time of every uniform program, in ms: by its entries, then the rows of their windows, each from 1
+/// on, then what the MTP drafter does behind it: nothing, only its KV rows, or 1 to 7 drafts.
+pub type ProgramTimes = [[[f64; MAX_WINDOW_DRAFTS + 2]; WINDOW_ROWS]; MAX_ENTRIES];
+
 /// What a step program costs, in ms.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BatchCosts {
+    /// `Some`: uniform programs take these times, whatever the rest says.
+    pub times: Option<&'static ProgramTimes>,
     /// `rows_ms[r]`: a program over `r` rows, whichever streams they are of.
     pub rows_ms: [f64; MAX_PROGRAM_ROWS + 1],
     /// Of every entry besides its rows: the GDP state and the index keys it reads once.
@@ -98,6 +104,7 @@ impl BatchCosts {
             mb / model.bandwidth_gb_s + model.shape.mtp_step_launches * model.launch_ms
         };
         BatchCosts {
+            times: None,
             rows_ms: std::array::from_fn(rows_ms),
             entry_ms: entry_mb / model.bandwidth_gb_s,
             batch_ms: 0.0,
@@ -151,6 +158,9 @@ impl BatchCosts {
     /// A program of `rows` rows over `entries` streams. `mtp`: the drafts the MTP drafter makes behind
     /// it for each of them, `None` where it does not run.
     pub fn program_ms(&self, rows: usize, entries: usize, mtp: Option<usize>) -> f64 {
+        if let Some(times) = self.times.filter(|_| entries > 0 && rows % entries == 0) {
+            return times[entries - 1][rows / entries - 1][mtp.map_or(0, |drafts| 1 + drafts)];
+        }
         let shared = if entries > 1 { self.batch_ms } else { 0.0 };
         self.rows_ms[rows] + shared + entries as f64 * self.entry_ms + mtp.map_or(0.0, |drafts| drafts.max(1) as f64 * self.draft_ms[entries])
     }
@@ -159,7 +169,7 @@ impl BatchCosts {
     /// `entries` streams, for the row it takes in each of them to pay: the tokens that could be had in the
     /// time of such a row, where a ms is worth `rate` of them.
     pub fn row_price(&self, entries: usize, k: usize, rate: f64) -> f64 {
-        rate * (self.rows_ms[entries * (1 + k)] - self.rows_ms[entries * k]) / entries as f64
+        rate * (self.program_ms(entries * (1 + k), entries, None) - self.program_ms(entries * k, entries, None)) / entries as f64
     }
 
     /// How many drafts the windows of a program of `entries` streams hold, `most` at most, where a ms is
@@ -238,6 +248,9 @@ pub struct BatchConfig {
     pub packing: Packing,
     /// Unless it is searched for, windows are packed [`Packing::Uniform`].
     pub depth: Depth,
+    /// A program whose windows are all copies makes no MTP drafts. Who needs some behind it gets them from
+    /// a program of their own ([`Coordinator::behind`]).
+    pub on_demand: bool,
     /// Entries of a program, 1 to [`MAX_ENTRIES`]: the backend's `step_entries`.
     pub max_entries: usize,
     /// Rows of a program, one window's at least: `SPK_STEP_ROWS` of the device's kernels.
@@ -256,6 +269,7 @@ impl BatchConfig {
             streams,
             packing: Packing::Uniform,
             depth: Depth::Searched,
+            on_demand: false,
             max_entries: 8,
             max_rows,
             max_window_rows: WINDOW_ROWS,
@@ -571,6 +585,10 @@ impl Coordinator {
         let rate = plan.tokens() / plan.ms(&self.cfg.costs);
         for p in plan.programs.iter_mut().filter(|p| p.mtp.is_some()) {
             let entries = &plan.entries[p.entries.clone()];
+            if self.cfg.on_demand && entries.iter().all(Entry::copies) {
+                p.mtp = Some(0);
+                continue;
+            }
             p.mtp = Some(match self.cfg.depth {
                 Depth::Searched => self.mtp_drafts(entries, rate),
                 Depth::Priced => self.mtp_drafts(entries, self.mtp_rate(entries.iter().map(|e| e.ask))),
@@ -792,22 +810,34 @@ impl Coordinator {
     /// per ms: as many as pay for the streams that are likely to verify them, and one at least where
     /// one may be made. A drafter that is not run cannot show that it has recovered.
     fn mtp_drafts(&self, entries: &[Entry], rate: f64) -> usize {
+        // The step after a copy that goes on has no use for them.
+        self.drafts_for(entries, rate, f64::NEG_INFINITY, |e| if e.copies() { 1.0 - e.window.holds() } else { 1.0 })
+    }
+
+    /// `needs`: how likely an entry has a use for them. `least`: what they have to be worth.
+    fn drafts_for(&self, entries: &[Entry], rate: f64, least: f64, needs: impl Fn(&Entry) -> f64) -> usize {
         let (c, n) = (&self.cfg.costs, entries.len());
-        let mut best = (0, f64::NEG_INFINITY);
+        let mut best = (0, least);
         let mut worth = 0.0;
         for i in 0..self.cfg.max_window_rows - 1 {
-            // Verifying it takes another row, and the step after a copy that goes on has no use for it.
-            let row = rate * (c.rows_ms[n * (i + 2)] - c.rows_ms[n * (i + 1)]) / n as f64;
-            let needs = |e: &Entry| if e.copies() { 1.0 - e.window.holds() } else { 1.0 };
+            // Verifying it takes another row.
+            let row = c.row_price(n, i + 1, rate);
             if entries.iter().all(|e| self.offers[e.ask].next[i] == 0.0) {
                 break;
             }
-            worth += entries.iter().map(|e| needs(e) * (self.offers[e.ask].next[i] - row).max(0.0)).sum::<f64>() - rate * c.draft_ms[n];
+            let draft_ms = c.program_ms(n, n, Some(i + 1)) - c.program_ms(n, n, if i == 0 { None } else { Some(i) });
+            worth += entries.iter().map(|e| needs(e) * (self.offers[e.ask].next[i] - row).max(0.0)).sum::<f64>() - rate * draft_ms;
             if worth > best.1 {
                 best = (i + 1, worth);
             }
         }
         best.0
+    }
+
+    /// Behind a program of copies that made no MTP drafts ([`BatchConfig::on_demand`]), whose tokens its
+    /// streams have been told: how many to make now, for those of its entries that `asks` for some.
+    pub fn behind(&self, entries: &[Entry], rate: f64, asks: impl Fn(&Entry) -> bool) -> usize {
+        self.drafts_for(entries, rate, 0.0, |e| asks(e) as u8 as f64)
     }
 }
 

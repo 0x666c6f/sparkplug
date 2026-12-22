@@ -157,7 +157,8 @@ pub fn plan_steps(decoding: &[StepEntry], max_entries: usize, rule: &KRule) -> S
 
 #[cfg(test)]
 mod tests {
-    use super::super::k::{Acceptance, Average, Chances, StepCosts};
+    use super::super::costs::CostLine;
+    use super::super::k::{Acceptance, Average, Chances};
     use super::*;
 
     const SCREENED: StepClass = StepClass { host: false, screened: true, speculates: true, room: true };
@@ -180,7 +181,7 @@ mod tests {
     }
 
     fn rule(full: usize, programs: u64) -> KRule {
-        KRule { full, rows: ROWS, costs: StepCosts::default(), programs }
+        KRule { full, rows: ROWS, costs: CostLine::default().costs().unwrap(), programs }
     }
 
     fn planned(decoding: &[StepEntry], max_entries: usize, full: usize) -> SmallVec<[BatchPlan; 2]> {

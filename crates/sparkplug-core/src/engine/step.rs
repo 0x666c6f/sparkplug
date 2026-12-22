@@ -474,9 +474,9 @@ impl Runner {
             step_batch: entries as usize,
             step_rows: step_rows as usize,
             full_k: cfg.full_k_batch as usize,
-            costs: match cfg.k_policy {
+            costs: match &cfg.k_policy {
                 KPolicy::Fixed => None,
-                KPolicy::Priced(costs) => Some(costs),
+                KPolicy::Priced(costs) => Some(costs.clone()),
             },
             programs: 0,
             residents: vec![None; entries as usize],
@@ -800,7 +800,7 @@ impl Runner {
 
     /// What the K of the next programs goes by.
     fn rule(&self) -> KRule {
-        KRule { full: self.full_k, rows: self.step_rows, costs: self.costs.unwrap_or_default(), programs: self.programs }
+        KRule { full: self.full_k, rows: self.step_rows, costs: self.costs.clone().unwrap_or_default(), programs: self.programs }
     }
 
     /// Gives the request a host drafter, if the engine has them and the request takes what they draft. It

@@ -18,7 +18,7 @@ use common::Draft::{Natural, Right, Wrong};
 use common::*;
 use sparkplug_core::arch::WindowLimits;
 use sparkplug_core::backend::{Backend, KernelCall, SpkStepCtl, SPK_HEAD_ARGMAX, SPK_SV_SAMPLE};
-use sparkplug_core::engine::{emitted_tokens, finish_reason, Event, FinishReason, GenerateRequest, HeadConfig, HostDrafterFactory, KPolicy, StepCosts};
+use sparkplug_core::engine::{emitted_tokens, finish_reason, CostLine, Event, FinishReason, GenerateRequest, HeadConfig, HostDrafterFactory, KPolicy};
 use sparkplug_core::ids::{Position, RecipeId, TokenId};
 use sparkplug_core::telemetry::DraftSource;
 use sparkplug_core::testing::AfterLaunch;
@@ -402,7 +402,7 @@ fn hd12_slots_of_every_kind_share_a_program() {
     let whole: Vec<_> = requests.iter().zip(&want).map(|(q, w)| [q.prompt.clone(), w.clone()].concat()).collect();
     for (plan, k_policy) in [(PLANS[0], KPolicy::Fixed), (PLANS[2], KPolicy::Fixed), (PLANS[0], KPolicy::default()), (PLANS[3], KPolicy::default())] {
         let (host, log) = directed(&whole, plan);
-        let (r, script) = beside_one_another(&requests, &want, host, &[[Right, Right], [Right, Wrong]], RigOptions { k_policy, ..Default::default() });
+        let (r, script) = beside_one_another(&requests, &want, host, &[[Right, Right], [Right, Wrong]], RigOptions { k_policy: k_policy.clone(), ..Default::default() });
         let s = r.engine.stats();
         assert_eq!(((s.host_drafted, s.host_accepted), log.of(2)), (log.observed(), vec![]), "{plan:?}: {k_policy:?}");
         assert!(s.host_accepted > 0 && r.engine.telemetry().mtp_accepted(0) > 0, "{plan:?}, {k_policy:?}: {s:?}");
@@ -464,7 +464,7 @@ fn hd13_drafts_on_demand_are_made_for_the_slots_of_a_program_together() {
     let plan = HostPlan { windows: &[(2, 2), (0, 0)], in_step: &[0], behind: &[2], sure: Some(0.9) };
     for k_policy in [KPolicy::Fixed, KPolicy::default()] {
         let (host, log) = directed(&whole, plan);
-        let (r, _) = beside_one_another(&requests, &want, host, &[[Right, Right]], RigOptions { k_policy, ..Default::default() });
+        let (r, _) = beside_one_another(&requests, &want, host, &[[Right, Right]], RigOptions { k_policy: k_policy.clone(), ..Default::default() });
         // How many slots of each program asked. The first request is a step ahead of the other three.
         let calls = log.all();
         let asked = calls.split(|(_, c)| !matches!(c, Call::Behind { .. })).map(<[_]>::len).filter(|&n| n > 0);
@@ -475,7 +475,7 @@ fn hd13_drafts_on_demand_are_made_for_the_slots_of_a_program_together() {
         assert!(r.engine.telemetry().mtp_accepted(0) >= 3 * 8, "{k_policy:?}: the drafts were not used");
     }
     // Where no row is worth its time, neither are the drafts it would verify.
-    let costs = StepCosts { row_ms: 1_000.0, ..Default::default() };
+    let costs = CostLine { row_ms: 1_000.0, ..Default::default() }.costs().unwrap();
     let (host, log) = directed(&whole, plan);
     let (r, _) = beside_one_another(&requests, &want, host, &[[Right, Right]], RigOptions { k_policy: KPolicy::Priced(costs), ..Default::default() });
     assert_eq!((r.engine.stats().mtp_on_demand, r.engine.stats().host_drafted, log.on_demand().0), (0, 0, 0));

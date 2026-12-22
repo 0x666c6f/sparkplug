@@ -36,6 +36,8 @@ pub struct BatchReport {
     pub mtp: Windows,
     /// Windows without a draft.
     pub plain: u64,
+    /// Programs that made MTP drafts behind a step that made none.
+    pub on_demand: u64,
     /// What came of the predictions of the requests that ended.
     pub predicted: Predicted,
     /// Modelled time of the programs.
@@ -74,6 +76,9 @@ struct Running {
     at_hand: usize,
     simulated: Option<SimulatedDrafts>,
 }
+
+/// What a program of MTP drafts takes besides them: `hybrid::StepCosts::on_demand_ms`.
+const ON_DEMAND_MS: f64 = 0.1;
 
 /// Replays `requests` on the streams of `coordinator`, `mtp` standing in for the MTP drafter: a
 /// request that ends makes room for the next one at once. `plan` says what a step runs:
@@ -148,6 +153,22 @@ pub fn replay_batch(
                 coordinator.extend(r.lease, &ahead[..=accepted])?;
                 r.at += accepted + 1;
                 r.at_hand = p.mtp.unwrap_or(0);
+            }
+            let entries = step.entries(p);
+            if coordinator.config().on_demand && p.mtp == Some(0) && entries.iter().all(|e| e.copies()) {
+                let mut asks = vec![false; streams];
+                for e in entries {
+                    let r = &running[e.ask];
+                    let left = requests[r.request].tokens.len() - r.at;
+                    asks[e.ask] = left > 0 && coordinator.pool_mut().get_mut(r.lease)?.mtp_on_demand(most(left)) > 0;
+                }
+                let made = coordinator.behind(entries, step.tokens() / step.ms(&costs), |e| asks[e.ask]);
+                if made > 0 {
+                    let ms = |mtp| costs.program_ms(p.rows, entries.len(), Some(mtp));
+                    report.on_demand += 1;
+                    report.ms += ms(made) - ms(0) + ON_DEMAND_MS;
+                    entries.iter().for_each(|e| running[e.ask].at_hand = made);
+                }
             }
         }
         let ended = |r: &Running| r.at >= requests[r.request].tokens.len();

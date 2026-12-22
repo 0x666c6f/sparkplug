@@ -15,7 +15,7 @@ use std::sync::Arc;
 use common::Draft::{Natural, Right, Wrong};
 use common::*;
 use sparkplug_core::backend::{KernelCall, SpkSlotView};
-use sparkplug_core::engine::{emitted_tokens, finish_reason, Event, FinishReason, GenerateRequest, KPolicy, StepCosts};
+use sparkplug_core::engine::{emitted_tokens, finish_reason, CostLine, Event, FinishReason, GenerateRequest, KPolicy};
 use sparkplug_core::ids::{Position, RecipeId, TokenId};
 use sparkplug_core::telemetry::{Mode, SpanKind, StepShapeWord};
 use sparkplug_core::testing::CallFilter;
@@ -690,7 +690,7 @@ fn x19_the_engine_picks_the_k_that_pays() {
 /// as those of K = 0, because they carried the drafter.
 #[test]
 fn x20_a_request_whose_drafts_never_pay_keeps_the_drafters_rows() {
-    let costs = StepCosts { pass_ms: 0.0, row_ms: 1.0, batch_ms: 0.0, entry_ms: 0.0, draft_ms: 0.0, draft_entry_ms: 0.0 };
+    let costs = CostLine { pass_ms: 0.0, row_ms: 1.0, batch_ms: 0.0, entry_ms: 0.0, draft_ms: 0.0, draft_entry_ms: 0.0 }.costs().unwrap();
     let requests = conversations(1, 60);
     let (r, script, ks) = picked_ks(&requests, ALL_RIGHT, RigOptions { k_policy: KPolicy::Priced(costs), ..Default::default() });
     assert_eq!(ks[0], vec![0; 59]);
@@ -713,11 +713,11 @@ fn x20_a_request_whose_drafts_never_pay_keeps_the_drafters_rows() {
 /// program are as long for the others, who use them; once it has left, they go by what pays.
 #[test]
 fn x21_a_request_that_names_its_k_has_it_beside_others() {
-    let costs = StepCosts { row_ms: 100.0, ..Default::default() };
+    let costs = CostLine { row_ms: 100.0, ..Default::default() }.costs().unwrap();
     let mut requests = conversations(4, 48);
     requests[0] = GenerateRequest { k: Some(2), max_new_tokens: 24, ..requests[0].clone() };
     for (full_k_batch, own) in [(8, 2), (3, 1)] {
-        let o = RigOptions { k_policy: KPolicy::Priced(costs), full_k_batch, ..Default::default() };
+        let o = RigOptions { k_policy: KPolicy::Priced(costs.clone()), full_k_batch, ..Default::default() };
         let (_, _, ks) = picked_ks(&requests, ALL_WRONG, o);
         let named = &ks[0];
         assert!(named[3..named.len() - 2].iter().all(|&k| k == own), "full_k_batch = {full_k_batch}: {named:?}");

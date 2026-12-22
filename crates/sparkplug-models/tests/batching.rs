@@ -10,9 +10,7 @@ use std::sync::{Arc, Mutex};
 use common::*;
 use sparkplug_core::arch::{ArchSpec, BoundArch, Limits, ModelArch, ScratchMap, ScratchPlan, StateGeometry, TensorReq};
 use sparkplug_core::backend::{KernelCall, SpkStepCtl};
-use sparkplug_core::engine::{
-    emitted_tokens, finish_reason, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, HeadConfig, KPolicy, RequestState as S, StepCosts,
-};
+use sparkplug_core::engine::{emitted_tokens, finish_reason, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, HeadConfig, RequestState as S};
 use sparkplug_core::error::ArchError;
 use sparkplug_core::ids::{ArchId, RecipeId, TokenId};
 use sparkplug_core::telemetry::{HeadFallback, Mode, SpanKind};
@@ -445,13 +443,10 @@ fn b14_an_architecture_that_does_not_batch_gets_one_slot_a_step() {
     assert_eq!(seen.lock().unwrap().iter().max(), Some(&1));
 }
 
-/// `max_concurrency` and `step_batch` outside 1..=16 and costs below zero are configuration errors.
+/// `max_concurrency` and `step_batch` outside 1..=16 are configuration errors.
 #[test]
 fn max_concurrency_and_step_batch_are_validated() {
-    let bad = KPolicy::Priced(StepCosts { row_ms: -1.0, ..Default::default() });
-    for (max_concurrency, step_batch, k_policy) in
-        [(0, 8, KPolicy::Fixed), (17, 8, KPolicy::Fixed), (8, 0, KPolicy::Fixed), (8, 17, KPolicy::Fixed), (8, 8, bad)]
-    {
+    for (max_concurrency, step_batch) in [(0, 8), (17, 8), (8, 0), (8, 17)] {
         let store = Arc::new(sparkplug_format::MemStore::from_bytes(artifact(sparkplug_core::ids::RecipeId::W25_INT4_MXFP8)).unwrap());
         let arch = sparkplug_models::arch_from_store(store.as_ref(), &Default::default()).unwrap();
         let mut b = sparkplug_core::reference::ReferenceBackend::new();
@@ -461,9 +456,9 @@ fn max_concurrency_and_step_batch_are_validated() {
             &mut b,
         )
         .unwrap();
-        let cfg = EngineConfig { max_context: 1024, max_concurrency, step_batch, k_policy, ..Default::default() };
+        let cfg = EngineConfig { max_context: 1024, max_concurrency, step_batch, ..Default::default() };
         let e = Engine::open(cfg, EngineParts { arch, weights: store, backend: Box::new(b), pool: Box::new(pool) });
-        assert!(e.is_err(), "max_concurrency {max_concurrency}, step_batch {step_batch}, {k_policy:?} accepted");
+        assert!(e.is_err(), "max_concurrency {max_concurrency}, step_batch {step_batch} accepted");
     }
     assert_eq!((EngineConfig::default().max_concurrency, EngineConfig::default().step_batch), (8, 8));
 }

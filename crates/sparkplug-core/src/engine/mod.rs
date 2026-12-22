@@ -9,6 +9,7 @@
 mod admit;
 pub mod batch;
 mod constraint;
+pub mod costs;
 mod draft;
 mod fifo;
 mod host;
@@ -18,7 +19,7 @@ mod prefill;
 mod prefix;
 pub mod request;
 mod step;
-mod window;
+pub mod window;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -27,8 +28,9 @@ use std::time::{Duration, Instant};
 
 pub use crate::constraint::Constraint;
 pub use batch::{drafts_for_batch, drafts_for_rows, DEFAULT_MAX_CONCURRENCY, DEFAULT_STEP_BATCH, MAX_CONCURRENCY, MAX_STEP_BATCH};
+pub use costs::{CostLine, ShapeCosts, StepCosts, TimedStep};
 pub use draft::{HostDraftConfig, HostDrafter, HostDrafterFactory, MtpWindow};
-pub use k::{KPolicy, StepCosts};
+pub use k::KPolicy;
 pub use metrics::{EngineStats, TransitionLog};
 pub use prefill::{DEFAULT_INTERLEAVED_PREFILL_ROWS, DEFAULT_PREFILL_CHUNK_ROWS};
 pub use request::*;
@@ -380,9 +382,6 @@ impl Engine {
         }
         if cfg.step_batch == 0 || cfg.step_batch > MAX_STEP_BATCH {
             return Err(EngineError::Config(format!("step_batch must be in 1..={MAX_STEP_BATCH}")));
-        }
-        if let KPolicy::Priced(costs) = cfg.k_policy {
-            costs.validate().map_err(EngineError::Config)?;
         }
         cfg.host_drafts.validate().map_err(EngineError::Config)?;
         if parts.weights.arch_id() != parts.arch.id() {

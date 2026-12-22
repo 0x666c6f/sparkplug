@@ -7,7 +7,8 @@
 //!
 //! In every step of the request, in this order: [`look`](Drafting::look), and the plan of the round picks
 //! how many of the drafts run; [`write`](Drafting::write); then, with the tokens the step emitted,
-//! [`observe`](Drafting::observe) and [`leave`](Drafting::leave).
+//! [`observe`](Drafting::observe) and [`leave`](Drafting::leave). A replay of recorded texts does the same
+//! without a model (`sparkplug_spec::replay`).
 use super::constraint::allowed;
 use super::draft::{HostDrafter, MtpWindow};
 use super::k::{Acceptance, Average, Drafts, MAX_DRAFTS};
@@ -23,12 +24,13 @@ enum By {
 
 /// Of the drafts of a window, those that ran and those that were kept.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct Kept {
+pub struct Kept {
     pub ran: usize,
     pub kept: usize,
 }
 
-pub(super) struct Drafting {
+/// What a request has for its next window, and what its drafts were like so far.
+pub struct Drafting {
     /// The K of windows with drafts of the MTP drafter, and of those the host writes.
     mtp_k: u8,
     host_k: u8,

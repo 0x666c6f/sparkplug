@@ -13,7 +13,8 @@
 //! K decides how many tokens a step emits and never which: verification keeps a draft only where it is
 //! the token sampled for its position.
 use super::batch::{drafts_for_batch, drafts_for_rows};
-use crate::arch::WindowLimits;
+use super::costs::StepCosts;
+use crate::arch::{Drafter, WindowLimits};
 use crate::ids::TokenId;
 
 /// Drafts of the longest window: `SpkStepCtl::window_ids` holds eight tokens.
@@ -61,49 +62,16 @@ impl Default for KPolicy {
     }
 }
 
-/// What a step program takes, in ms.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct StepCosts {
-    /// The pass over the weights, which all its rows share.
-    pub pass_ms: f64,
-    /// Every row, whichever slot it is of.
-    pub row_ms: f64,
-    /// Once, with more than one entry: a lone slot has a faster step of its own.
-    pub batch_ms: f64,
-    /// Every entry, besides its rows: its state and its index keys.
-    pub entry_ms: f64,
-    /// Every draft the drafter makes for the next step, for the first entry and for each further one.
-    /// Where it only keeps its KV rows, that is charged as one draft, the most it can take.
-    pub draft_ms: f64,
-    pub draft_entry_ms: f64,
-}
-
-impl Default for StepCosts {
-    /// A line through steps of 1 to 8 slots at K = 0 to 7, timed on a GB10 with the stock artifact and the
-    /// kernels of 6d795e7 (ADR-003 has the table). It misses none of them by more than 3 % `[ESTIMATE]`.
-    fn default() -> Self {
-        StepCosts { pass_ms: 12.7, row_ms: 1.3, batch_ms: 2.7, entry_ms: 0.09, draft_ms: 0.85, draft_entry_ms: 0.11 }
-    }
-}
-
 impl StepCosts {
-    /// A program of `rows` rows over `entries` slots whose drafter makes `drafts` for each of them, or
-    /// does not run.
-    pub fn program_ms(&self, rows: usize, entries: usize, drafts: Option<usize>) -> f64 {
-        let shared = if entries > 1 { self.batch_ms } else { 0.0 };
-        let draft = self.draft_ms + entries.saturating_sub(1) as f64 * self.draft_entry_ms;
-        self.pass_ms + shared + rows as f64 * self.row_ms + entries as f64 * self.entry_ms + drafts.map_or(0.0, |n| n.max(1) as f64 * draft)
-    }
-
     /// How many drafts to make for each of `entries` slots, `most` at most, so that they emit the most
     /// tokens per ms if every step makes and verifies that many; and how many tokens per ms these are.
     /// `right(k)`: how many of their `k`-th drafts are expected to be right, all before them included.
     pub(super) fn cycle(&self, entries: usize, most: usize, right: impl Fn(usize) -> f64) -> (usize, f64) {
         let mut tokens = entries as f64;
-        let mut best = (0, tokens / self.program_ms(entries, entries, Some(0)));
+        let mut best = (0, tokens / self.program_ms(entries, 1, Drafter::Track));
         for k in 1..=most {
             tokens += right(k);
-            let rate = tokens / self.program_ms(entries * (1 + k), entries, Some(k));
+            let rate = tokens / self.program_ms(entries, 1 + k, Drafter::Draft(k as u8));
             if rate > best.1 {
                 best = (k, rate);
             }
@@ -111,27 +79,23 @@ impl StepCosts {
         best
     }
 
-    /// How many of the drafts at hand to verify, `most` a slot at most: as many as are right more often
-    /// than their rows cost, at `rate` tokens per ms. `right` is as in [`cycle`](Self::cycle).
+    /// How many of the drafts at hand to verify, `most` a slot at most, at `rate` tokens per ms: the rows
+    /// they take pay together, and the last of every window by itself. `right` is as in
+    /// [`cycle`](Self::cycle).
     pub(super) fn depth(&self, entries: usize, most: usize, rate: f64, right: impl Fn(usize) -> f64) -> usize {
-        let price = rate * entries as f64 * self.row_ms;
-        // A later draft is never right more often than one before it.
-        (1..=most).take_while(|&k| right(k) > price).count()
-    }
-
-    pub fn validate(&self) -> Result<(), String> {
-        let StepCosts { pass_ms, row_ms, batch_ms, entry_ms, draft_ms, draft_entry_ms } = *self;
-        let all = [pass_ms, row_ms, batch_ms, entry_ms, draft_ms, draft_entry_ms];
-        if all.iter().all(|ms| ms.is_finite() && *ms >= 0.0) && pass_ms + row_ms > 0.0 {
-            Ok(())
-        } else {
-            Err(format!("step costs in ms: none below 0, and a step takes some time: {self:?}"))
+        let (mut best, mut worth, mut depth) = (0.0, 0.0, 0);
+        for k in 1..=most {
+            worth += right(k) - rate * self.row_ms(entries, 1 + k);
+            if worth > best {
+                (best, depth) = (worth, k);
+            }
         }
+        depth
     }
 }
 
 /// What the K of the programs of a round goes by.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct KRule {
     /// Where a slot has a K of its own: the most slots of a program that makes so many drafts for it
     /// (`EngineConfig::full_k_batch`).
@@ -159,7 +123,7 @@ impl KRule {
     /// How many drafts the drafter makes for every slot of a program, and how many tokens per ms the
     /// slots are then expected to emit. `next`: what each has a use for in its next window. `probe`: one
     /// draft more than pays.
-    pub(super) fn make(&self, next: &[Drafts], probe: bool) -> (u8, f64) {
+    pub fn make(&self, next: &[Drafts], probe: bool) -> (u8, f64) {
         // What the program has no rows for is nothing to compare with either.
         let (n, rows) = (next.len(), drafts_for_rows(next.len(), self.rows) as usize);
         let own = drafts_for_batch(Drafts::most(next, |d| d.fixed) as u8, n, self.full) as usize;
@@ -257,22 +221,12 @@ impl Acceptance {
 
 #[cfg(test)]
 mod tests {
+    use super::super::costs::CostLine;
     use super::*;
 
-    const COSTS: StepCosts = StepCosts { pass_ms: 12.7, row_ms: 1.3, batch_ms: 2.7, entry_ms: 0.09, draft_ms: 0.85, draft_entry_ms: 0.11 };
-
-    /// ADR-003's table of today's steps: slots, K, and the ms of a step.
-    const TIMED: [(usize, usize, f64); 9] =
-        [(1, 0, 14.4), (1, 2, 18.3), (1, 3, 20.9), (1, 4, 22.95), (1, 7, 28.45), (2, 1, 22.4), (4, 1, 27.4), (8, 1, 38.7), (8, 2, 50.1)];
-
-    #[test]
-    fn the_default_costs_are_those_of_the_steps_timed_on_the_device() {
-        assert_eq!((KPolicy::default(), StepCosts::default()), (KPolicy::Priced(COSTS), COSTS));
-        for (slots, k, ms) in TIMED {
-            let estimate = COSTS.program_ms(slots * (1 + k), slots, (k > 0).then_some(k));
-            assert!((estimate / ms - 1.0).abs() < 0.03, "{slots} slots at K = {k}: {estimate:.2} ms for {ms}");
-        }
-        assert_eq!(COSTS.program_ms(8, 8, Some(0)), COSTS.program_ms(8, 8, Some(1)), "keeping the drafter's rows is charged as one draft");
+    /// What the steps of 6d795e7 take by the line of ADR-003, whose figures the tests below go by.
+    fn line() -> StepCosts {
+        CostLine::default().costs().unwrap()
     }
 
     /// A lone slot on the c1 prompt: K, the tokens of a step, and tok/s for each of K = 2's.
@@ -280,23 +234,29 @@ mod tests {
 
     #[test]
     fn the_costs_go_on_to_windows_of_eight_rows() {
-        let speed = |k: usize, tokens: f64| tokens / COSTS.program_ms(1 + k, 1, Some(k));
-        for (k, tokens, timed) in LONGER {
-            let priced = speed(k, tokens) / speed(2, LONGER[0].1);
-            assert!((timed - priced).abs() < 0.04, "K = {k}: {priced:.3} for {timed}");
-        }
         let average = Acceptance::of(Average::MTP).chances();
-        let best = |slots: usize| COSTS.cycle(slots, MAX_DRAFTS, |k| slots as f64 * average[k - 1] as f64).0;
-        assert_eq!([1, 2, 3, 5, 6, 8].map(best), [2, 2, 2, 1, 1, 1], "a third draft of the MTP drafter pays nowhere");
-        // One that is nearly always right pays to the end of the window.
-        assert_eq!([1, 2, 3].map(|n| COSTS.cycle(n, MAX_DRAFTS, |k| n as f64 * 0.97f64.powi(k as i32)).0), [7, 7, 7]);
+        for (costs, off) in [(line(), 0.04), (StepCosts::default(), 0.05)] {
+            let speed = |k: usize, tokens: f64| tokens / costs.program_ms(1, 1 + k, Drafter::Draft(k as u8));
+            for (k, tokens, timed) in LONGER {
+                let priced = speed(k, tokens) / speed(2, LONGER[0].1);
+                assert!((timed - priced).abs() < off, "K = {k}: {priced:.3} for {timed}");
+            }
+            let best = |slots: usize| costs.cycle(slots, MAX_DRAFTS, |k| slots as f64 * average[k - 1] as f64).0;
+            assert_eq!([1, 2, 3, 5, 6, 8].map(best), [2, 2, 2, 1, 1, 1], "a third draft of the MTP drafter pays nowhere");
+            // One that is nearly always right pays to the end of the window.
+            assert_eq!([1, 2, 3].map(|n| costs.cycle(n, MAX_DRAFTS, |k| n as f64 * 0.97f64.powi(k as i32)).0), [7, 7, 7]);
+        }
     }
 
     /// The drafts made for each of `slots` slots, and the ones verified if they are all at hand.
     fn picked(slots: usize, chances: Chances) -> (usize, usize) {
+        picked_at(&line(), slots, chances)
+    }
+
+    fn picked_at(costs: &StepCosts, slots: usize, chances: Chances) -> (usize, usize) {
         let right = |k: usize| slots as f64 * chances[k - 1] as f64;
-        let (make, rate) = COSTS.cycle(slots, 2, right);
-        (make, COSTS.depth(slots, make, rate, right))
+        let (make, rate) = costs.cycle(slots, 2, right);
+        (make, costs.depth(slots, make, rate, right))
     }
 
     #[test]
@@ -306,8 +266,10 @@ mod tests {
         // The fixed rule, which ADR-003 measured. A second draft that is there already is worth its row for
         // a little longer than one that has yet to be made.
         assert_eq!([1, 2, 3, 5, 6, 8].map(|n| picked(n, average)), [(2, 2), (2, 2), (2, 2), (1, 1), (1, 1), (1, 1)]);
+        // By the table without a file it is one from four slots on.
+        assert_eq!([1, 2, 3, 4, 5, 6, 7, 8].map(|n| picked_at(&StepCosts::default(), n, average).0), [2, 2, 2, 1, 1, 1, 1, 1]);
         // At four slots the two are as good as each other.
-        let speed = |k: usize| (1.0 + average[..k].iter().sum::<f32>() as f64) / COSTS.program_ms(4 * (1 + k), 4, Some(k));
+        let speed = |k: usize| (1.0 + average[..k].iter().sum::<f32>() as f64) / line().program_ms(4, 1 + k, Drafter::Draft(k as u8));
         assert!((speed(2) / speed(1) - 1.0).abs() < 0.01, "{}", speed(2) / speed(1));
     }
 
@@ -325,25 +287,12 @@ mod tests {
         // A lone slot's step costs so much without them that nearly every draft pays.
         assert_eq!([(0.08, 0.5), (0.10, 0.1), (0.5, 0.3), (0.5, 0.6)].map(|(a, b)| picked(1, at(a, b)).0), [0, 1, 1, 2]);
         // No drafts at hand, or none that could be used.
-        assert_eq!((COSTS.depth(8, 0, 0.3, |_| 8.0), COSTS.cycle(8, 0, |_| 8.0).0), (0, 0));
+        assert_eq!((line().depth(8, 0, 0.3, |_| 8.0), line().cycle(8, 0, |_| 8.0).0), (0, 0));
         // Where rows cost nothing, everything runs; where nothing else does, no draft that may be wrong.
-        let free = StepCosts { row_ms: 0.0, draft_ms: 0.0, draft_entry_ms: 0.0, ..COSTS };
-        assert_eq!(free.cycle(8, 2, |_| 0.1), (2, 8.2 / free.program_ms(0, 8, None)));
-        let dear = StepCosts { row_ms: 1.0, pass_ms: 0.0, batch_ms: 0.0, entry_ms: 0.0, draft_ms: 0.0, draft_entry_ms: 0.0 };
+        let free = CostLine { row_ms: 0.0, draft_ms: 0.0, draft_entry_ms: 0.0, ..CostLine::default() }.costs().unwrap();
+        assert_eq!(free.cycle(8, 2, |_| 0.1), (2, 8.2 / free.program_ms(8, 1, Drafter::Off)));
+        let dear = CostLine { row_ms: 1.0, pass_ms: 0.0, batch_ms: 0.0, entry_ms: 0.0, draft_ms: 0.0, draft_entry_ms: 0.0 }.costs().unwrap();
         assert_eq!((dear.cycle(8, 2, |_| 7.9).0, dear.depth(8, 2, 1.0, |_| 7.9)), (0, 0));
-    }
-
-    #[test]
-    fn costs_are_validated() {
-        let bad = |f: fn(&mut StepCosts)| {
-            let mut c = COSTS;
-            f(&mut c);
-            c.validate().is_err()
-        };
-        assert!(COSTS.validate().is_ok());
-        assert!(bad(|c| c.row_ms = -0.1) && bad(|c| c.draft_ms = f64::NAN) && bad(|c| c.pass_ms = f64::INFINITY));
-        assert!(bad(|c| (c.pass_ms, c.row_ms) = (0.0, 0.0)), "a step that takes no time");
-        assert!(!bad(|c| (c.batch_ms, c.entry_ms, c.draft_ms, c.draft_entry_ms) = (0.0, 0.0, 0.0, 0.0)));
     }
 
     #[test]
@@ -403,17 +352,17 @@ mod tests {
     /// measured against, and not the seven they would have if they could.
     #[test]
     fn a_row_is_measured_against_programs_that_can_run() {
-        let rule = KRule { full: 3, rows: 24, costs: COSTS, programs: 0 };
+        let rule = KRule { full: 3, rows: 24, costs: line(), programs: 0 };
         let of = |most, chances| [Drafts { most, chances, fixed: false }; 8];
         let sure = of(7, [0.99; MAX_DRAFTS]);
         let (make, rate) = rule.make(&sure, false);
         assert_eq!((make, rule.make(&sure, true).0), (2, 2));
-        let reachable = 8.0 * (1.0 + 2.0 * 0.99) / COSTS.program_ms(24, 8, Some(2));
+        let reachable = 8.0 * (1.0 + 2.0 * 0.99) / line().program_ms(8, 3, Drafter::Draft(2));
         assert!((rate - reachable).abs() < 1e-6, "{rate} tokens per ms for {reachable}");
         assert_eq!(rule.verify(&sure, rate), 2);
         // Drafts at hand that pay at that rate, and would not at the other one.
-        let (_, unreachable) = COSTS.cycle(8, 7, |_| 8.0 * 0.99);
-        let between = (0.5 * (rate + unreachable) * COSTS.row_ms) as f32;
+        let (_, unreachable) = line().cycle(8, 7, |_| 8.0 * 0.99);
+        let between = (0.5 * (rate + unreachable) * CostLine::default().row_ms) as f32;
         let fair = of(2, [between; MAX_DRAFTS]);
         assert_eq!((rule.verify(&fair, rate), rule.verify(&fair, unreachable)), (2, 0), "right {between} of the time");
     }
@@ -424,7 +373,7 @@ mod tests {
         for programs in 1..=16usize {
             let mut probed = vec![0; programs];
             for round in 0..17 {
-                let rule = KRule { full: 3, rows: 24, costs: COSTS, programs: (round * programs) as u64 };
+                let rule = KRule { full: 3, rows: 24, costs: line(), programs: (round * programs) as u64 };
                 (0..programs).filter(|&i| rule.probes(i)).for_each(|i| probed[i] += 1);
             }
             assert_eq!(probed, vec![1; programs], "rounds of {programs}");

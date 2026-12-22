@@ -43,8 +43,8 @@ use common::{
 use sparkplug_core::arch::{StateGeometry, WindowLimits};
 use sparkplug_core::backend::*;
 use sparkplug_core::engine::{
-    emitted_tokens, finish_reason, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, Generation, HeadConfig, Health, HostDrafterFactory,
-    KPolicy, Precapture, StepCosts, MAX_STEP_BATCH,
+    emitted_tokens, finish_reason, CostLine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, Generation, HeadConfig, Health,
+    HostDrafterFactory, KPolicy, Precapture, StepCosts, MAX_STEP_BATCH,
 };
 use sparkplug_core::error::BackendError;
 use sparkplug_core::ids::{Position, RecipeId, SlotId, TokenId};
@@ -922,7 +922,7 @@ impl Setup {
     fn chosen(slots: u32, case: usize, r: &mut Rng) -> Setup {
         let s = Setup::draw(slots, case, r);
         // At what a row costs on the device; at next to nothing; at so much that few drafts pay.
-        let row = |row_ms| StepCosts { row_ms, ..Default::default() };
+        let row = |row_ms| CostLine { row_ms, ..Default::default() }.costs().unwrap();
         // Version 1's; the host's of up to seven drafts beside the MTP drafter's of two; as many of either;
         // a host drafter alone.
         let nine = WindowLimits::for_k(7).unwrap();
@@ -1285,7 +1285,7 @@ fn iso9_sixteen_slots_and_the_engines_windows() {
 fn iso10_faults_are_found_whoever_picks_the_windows() {
     for slots in [4, 8, 16] {
         // Rows that cost little: one program over all slots, with windows for whoever has drafts.
-        let policy = KPolicy::Priced(StepCosts { row_ms: 0.1, ..Default::default() });
+        let policy = KPolicy::Priced(CostLine { row_ms: 0.1, ..Default::default() }.costs().unwrap());
         let t = Telling::new(Setup { policy, ..Setup::drafting(slots) }, SamplingParams::greedy());
         let record = |launch| Fault::Record { launch, entry: launch, by: 1 + launch as u32 % (slots - 1) };
         let faults = [&[0, 1, 2, 3].map(record)[..], &quiet_faults(slots)].concat();

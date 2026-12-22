@@ -31,7 +31,11 @@ use crate::tree::DraftTree;
 use crate::{Position, SpecError, TokenId, MAX_ROWS};
 
 mod batch;
+#[cfg(feature = "engine")]
+mod engine;
 pub use batch::{replay_batch, BatchReport, Request};
+#[cfg(feature = "engine")]
+pub use engine::{replay_engine, Steps};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ReplayConfig {
