@@ -24,6 +24,8 @@ RULES = {
     "cp.async.ca.shared.global [%0], [%1], 4;": "emu::cp_async({0}, {1}, 4, 4);",
     "cp.async.cg.shared.global [%0], [%1], 16, %2;": "emu::cp_async({0}, {1}, 16, {2});",
     "cp.async.ca.shared.global [%0], [%1], 4, %2;": "emu::cp_async({0}, {1}, 4, {2});",
+    # %2 is a cache policy here, not a number of bytes.
+    "cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;": "{{ emu::cp_async({0}, {1}, 16, 16); (void)({2}); }}",
     "cp.async.commit_group;": "emu::cp_commit();",
     "cp.async.wait_group %0;": "emu::cp_wait({0});",
     "griddepcontrol.wait;": ";",

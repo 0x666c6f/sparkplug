@@ -110,6 +110,9 @@ struct Block {
   std::vector<Thread> threads;
   std::vector<Meeting> warps;
   uint32_t waiting = 0, left = 0;
+  std::vector<uint32_t> order; /* the warps between two barriers, and … */
+  uint32_t ran = 0;            /* … how many of them have run */
+  uint64_t wakes = 0;          /* the turn a pause ends at */
 };
 
 static Context scheduler;
@@ -275,6 +278,10 @@ static void put_on_device(Block& b, uint32_t index, uint32_t n_threads, size_t s
   }
   b.waiting = 0;
   b.left = n_threads;
+  b.order.resize(b.warps.size());
+  for (uint32_t i = 0; i < b.order.size(); i++) b.order[i] = i;
+  b.ran = 0;
+  b.wakes = 0;
 }
 
 static void take_off(Block& b, size_t smem_bytes) {
@@ -289,13 +296,16 @@ static void take_off(Block& b, size_t smem_bytes) {
   }
 }
 
-/* Runs a block to its next barrier, or to its end. */
-static void turn(Block& b, std::vector<uint32_t>& warps, std::vector<uint32_t>& lanes) {
+/* Runs a block's warps to its next barrier, or to their end. One turn in four stops before the last of them,
+ * and other blocks see what a part of the block has done. */
+static void turn(Block& b, std::vector<uint32_t>& lanes) {
   block = &b;
   blockIdx = b.idx;
-  shuffle_order(warps);
+  const uint32_t n = (uint32_t)b.order.size();
+  if (b.ran == 0) shuffle_order(b.order);
   shuffle_order(lanes);
-  for (uint32_t w : warps) {
+  for (const uint32_t until = random_below(4) ? n : b.ran + 1 + random_below(n - b.ran); b.ran < until; b.ran++) {
+    const uint32_t w = b.order[b.ran];
     bool ran = true;
     while (ran) {
       ran = false;
@@ -310,6 +320,8 @@ static void turn(Block& b, std::vector<uint32_t>& warps, std::vector<uint32_t>& 
     }
     if (b.warps[w].came) fail("a warp diverged: %d of 32 lanes met", b.warps[w].came);
   }
+  if (b.ran < n) return;
+  b.ran = 0;
   if (b.waiting != b.left) fail("%u threads wait at a barrier, %u are left", b.waiting, b.left);
   b.waiting = 0;
   for (Thread& t : b.threads)
@@ -324,8 +336,7 @@ void launch(dim3 grid, dim3 blk, size_t smem_bytes, const std::function<void()>&
   blockDim = blk;
   body = &f;
   rng_state = 0x9E3779B97F4A7C15ull * (cfg.seed + 1000003ull * launches.size()) | 1;
-  std::vector<uint32_t> warps((n_threads + 31) / 32), lanes(32);
-  for (uint32_t i = 0; i < warps.size(); i++) warps[i] = i;
+  std::vector<uint32_t> lanes(32);
   for (uint32_t i = 0; i < 32; i++) lanes[i] = i;
   static std::vector<Block> places;
   if (places.size() < (size_t)cfg.resident) places.resize(cfg.resident);
@@ -335,10 +346,17 @@ void launch(dim3 grid, dim3 blk, size_t smem_bytes, const std::function<void()>&
     put_on_device(places[i], next++, n_threads, smem_bytes);
     on.push_back(i);
   }
-  while (!on.empty()) {
-    const uint32_t i = random_below((uint32_t)on.size());
+  for (uint64_t now = 1; !on.empty(); now++) {
+    uint32_t i = random_below((uint32_t)on.size());
+    if (cfg.pauses) { /* the next one that is awake, or the first to wake */
+      for (uint32_t k = 0; k < on.size() && places[on[i]].wakes > now; k++) i = (i + 1) % (uint32_t)on.size();
+      for (uint32_t k = 0; places[on[i]].wakes > now && k < on.size(); k++)
+        if (places[on[k]].wakes < places[on[i]].wakes) i = k;
+      now = max(now, places[on[i]].wakes);
+    }
     Block& b = places[on[i]];
-    turn(b, warps, lanes);
+    turn(b, lanes);
+    if (cfg.pauses && random_below(1000) < (uint32_t)cfg.pauses) b.wakes = now + 1 + random_below(1u << random_below(14));
     if (b.left) continue;
     take_off(b, smem_bytes);
     if (next < n) {

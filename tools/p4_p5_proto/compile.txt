@@ -1,0 +1,48 @@
+nvcc -c -arch=sm_121a -O3 -std=c++17 -Xcompiler -fPIC -Xptxas -v  (release 13.0, V13.0.88); compile only, nothing was run on a GPU
+
+tree       file            kernel                             registers  stack B spill st B spill ld B
+main       k06_experts.cu  k_expert<0, 1, 1>                         48        0          0          0
+main       k06_experts.cu  k_expert<0, 1, 4>                         72        0          0          0
+main       k06_experts.cu  k_expert<0, 2, 1>                         48        0          0          0
+main       k06_experts.cu  k_expert<0, 2, 4>                         80        0          0          0
+main       k06_experts.cu  k_expert<1, 1, 1>                         48        0          0          0
+main       k06_experts.cu  k_expert<1, 1, 4>                         68        0          0          0
+main       k06_experts.cu  k_expert<1, 2, 1>                         48        0          0          0
+main       k06_experts.cu  k_expert<1, 2, 4>                         80        0          0          0
+main       k06_experts.cu  k_expert_gemm<1, 1, 256, 1>               80       40         76         44
+main       k06_experts.cu  k_expert_gemm<2, 2, 256, 1>               80       48        188        172
+main       k06_experts.cu  k_expert_line<0, 1, 1, 1>                 40        0          0          0
+main       k06_experts.cu  k_expert_line<0, 1, 1, 2>                 40        0          0          0
+main       k06_experts.cu  k_expert_line<0, 1, 3, 1>                 56        0          0          0
+main       k06_experts.cu  k_expert_line<0, 1, 3, 2>                 64        0          0          0
+main       k06_experts.cu  k_expert_line<0, 2, 1, 1>                 40        0          0          0
+main       k06_experts.cu  k_expert_line<0, 2, 1, 2>                 40        0          0          0
+main       k06_experts.cu  k_expert_line<1, 1, 1, 1>                 40        0          0          0
+main       k06_experts.cu  k_expert_line<1, 1, 1, 2>                 40        0          0          0
+main       k06_experts.cu  k_expert_line<1, 1, 3, 1>                 48        0          0          0
+main       k06_experts.cu  k_expert_line<1, 1, 3, 2>                 56        0          0          0
+main       k06_experts.cu  k_expert_line<1, 2, 1, 1>                 40        0          0          0
+main       k06_experts.cu  k_expert_line<1, 2, 1, 2>                 40        0          0          0
+main       k06_experts.cu  k_expert_reduce                           64        0          0          0
+main       k06_batch.cu    k_expert_batch_w1                         72        0          0          0
+main       k06_batch.cu    k_expert_batch_w2                         80        0          0          0
+s2         k06_experts.cu  23 kernels with main's figures
+s2         k08_s2.cu       k_s2_check                                39        0          0          0
+s2         k08_s2.cu       k_s2_line<1, 1>                           40        0          0          0
+s2         k08_s2.cu       k_s2_line<1, 3>                           47        0          0          0
+s2         k08_s2.cu       k_s2_line<2, 1>                           40        0          0          0
+s2         k08_s2.cu       k_s2_pack                                 64        0          0          0
+s2         k08_s2.cu       k_s2_wide<1>                              70        0          0          0
+s2         k08_s2.cu       k_s2_wide<2>                              70        0          0          0
+compact    k06_experts.cu  k_expert_gather                           40        0          0          0
+compact    k06_experts.cu  23 kernels with main's figures
+compact    k06_batch.cu    2 kernels with main's figures
+compact=0  k06_experts.cu  23 kernels with main's figures
+compact=0  k06_batch.cu    2 kernels with main's figures
+ring       k06_experts.cu  23 kernels with main's figures
+ring       k07_ring.cu     k_expert_ring                             80       56        112         80
+
+SASS lint of build.rs (32-bit uniform LEA used as an address): 10 objects, none
+k06_experts.cu: with SPK_K06_COMPACT=0 the machine code is main’s, instruction for instruction
+k06_batch.cu: with SPK_K06_COMPACT=0 the machine code is main’s, instruction for instruction
+compile time: main/k06_experts.cu 26.5 s, main/k06_batch.cu 9.9 s, s2/k06_experts.cu 30.2 s, s2/k08_s2.cu 15.3 s, compact/k06_experts.cu 24.4 s, compact/k06_batch.cu 14.7 s, compact=0/k06_experts.cu 24.5 s, compact=0/k06_batch.cu 7.1 s, ring/k06_experts.cu 16.1 s, ring/k07_ring.cu 5.2 s

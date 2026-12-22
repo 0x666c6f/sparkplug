@@ -1,0 +1,49 @@
+# Prototypes for P4 and P5
+
+Kernels, patches and CPU tests for [docs/P4_P5_SPECS.md](../../docs/P4_P5_SPECS.md): the experts' scratch (P4) and
+packed MXFP4 scales (P5). Nothing here changes a file of the crates, and nothing runs a CUDA binary. Needed: Python 3,
+g++ 13, nvcc 13.0 for `compile`, rustc for one comparison.
+
+```sh
+./proto.py test                  # every CPU test, in full
+./proto.py test --quick          # the same tests, smaller
+./proto.py test p4_ring s2_exhaustive   # some of them
+./proto.py mutants               # 18 kernels with a bug put in, one at a time: a test must fail for each
+./proto.py compile --log FILE    # nvcc -c for sm_121a: registers, stack, spills, and build.rs's lint of the SASS
+./savings.py                     # the byte tables of the document
+./savings.py --check ../../docs/P4_P5_SPECS.md
+```
+
+`proto.py` waits for the GPU lane (`/tmp/sparkplug-quiet` younger than 30 minutes) before every step that loads the
+machine, and runs at nice 15, six processes at a time (`P4P5_JOBS`). It works in `build/` (`P4P5_BUILD`): two runs at
+once need two such folders.
+
+| Path | What |
+|---|---|
+| `kernels/k07_ring.cu` | P4: W1 and W2 of a prefill pass in one grid, the hidden activations in a ring that fits L2 |
+| `kernels/k08_s2.cu`, `k08_s2.cuh`, `sparkplug_s2.h` | P5: K08 for packed scales, packing them on the device, the layout, the C interface |
+| `patches/p4-ring-hook.patch`, `patches/p5-hook.patch` | how `k06_experts.cu` calls them |
+| `patches/p4-compact.patch` | P4 by entry, behind `SPK_K06_COMPACT`: tested, not recommended |
+| `emu/` | runs the kernels on the CPU: `transpile.py` makes C++ of a `.cu`, `cuda_emu.h` and `emu.cpp` run its threads as fibers |
+| `tests/` | the tests, one program each |
+
+The kernels are the same files as in the engine patches (`/tmp/sparkplug-w7-p4-p5-patches`).
+
+## The tests
+
+| Test | Compares | Proves |
+|---|---|---|
+| `s2_exhaustive` | the packing with its definition: all 32,896 pairs of a least and a greatest exponent, every delta of every group at every base; and byte for byte with the Rust code of ADR-013 | every exponent reads back, or its row is marked as far |
+| `s2_kernels` | K08 with packed scales with `main`'s K08, 1 to 24 rows and prefill, with the bytes of packed rows overwritten | `h`, `y` and `out` have the same bits; KL exactly 0 |
+| `p4_layouts` | four layouts of `y` over 240 random routings (no kernels) | one sum for all layouts; another for another order of adding |
+| `p4_compact` | `main`'s step kernels with those of `p4-compact.patch` | the same `out`, and each entry's `h` and `y` |
+| `p4_ring`, `p4_ring3`, `p4_ring1` | `k_expert_ring` with 24, 3 and 1 places with `main`'s `k_expert_gemm` | the same `y` and `out`, whatever order the blocks come in |
+| `emulator` | kernels with known bugs; `main`'s kernels with the plain definition of an expert | the emulator sees diverged warps, writes outside shared memory, data used before it is there, a missing barrier |
+
+What the emulator does not have: time, caches, the order in which one block's writes become visible to another (memory
+is sequentially consistent), and the rounding of the tensor core. It has three rounding rules instead; the comparisons
+hold under each.
+
+**A test must be able to fail.** `mutants` puts one bug at a time into a kernel or a patch, such as a wait that is
+missing, a far row read as a packed one, or windows added in another order, and runs the test that is meant to see it.
+A bug that no test sees is printed as `SURVIVED`, and the command fails.

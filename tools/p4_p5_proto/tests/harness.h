@@ -62,11 +62,12 @@ class Memory {
   uint8_t* base_;
 };
 
-/* What spk_rt_create would make, as far as the expert launchers look at it. */
+/* What spk_rt_create would make, as far as the expert launchers look at it. `next`: the four work queues of K06,
+ * then the state of K07's ring (SPK_EXPERT_RING_BYTES, patches/p4-ring-hook.patch). */
 struct Runtime {
   SpkRt rt;
   Memory next, probe;
-  Runtime() : next(4 * SPK_EXPERT_NEXT_BYTES), probe(16) {
+  Runtime() : next(4 * SPK_EXPERT_NEXT_BYTES + 256), probe(16) {
     memset(&rt, 0, sizeof rt);
     next.fill(0);
     rt.expert_next = next.as();
@@ -144,6 +145,6 @@ bool same(const Memory& a, const Memory& b, size_t bytes, const char* what);
 void ok(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 
 /* Runs the parts of a test, which share nothing, in processes of their own, a few at a time (P4P5_JOBS); a part
- * that fails ends the test. */
+ * that fails, or that computes for ten minutes (blocks that wait for each other never stop), fails the test. */
 void parallel(const std::vector<std::function<void()>>& parts);
 #endif

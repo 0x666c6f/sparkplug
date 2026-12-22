@@ -1,6 +1,7 @@
 #include "harness.h"
 
 #include <stdarg.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -36,6 +37,8 @@ void parallel(const std::vector<std::function<void()>>& parts) {
       const pid_t child = fork();
       CHECK(child >= 0, "fork");
       if (child == 0) {
+        const rlimit cpu = {600, 600};
+        setrlimit(RLIMIT_CPU, &cpu);
         parts[next]();
         fflush(stdout);
         _exit(0);
@@ -44,6 +47,7 @@ void parallel(const std::vector<std::function<void()>>& parts) {
     } else {
       int status = 0;
       wait(&status);
+      if (WIFSIGNALED(status)) printf("FAILED: a part ended with signal %d (%s)\n", WTERMSIG(status), strsignal(WTERMSIG(status)));
       failed = failed || !WIFEXITED(status) || WEXITSTATUS(status) != 0;
       running--;
     }
@@ -54,8 +58,9 @@ void parallel(const std::vector<std::function<void()>>& parts) {
 void run(Runtime& rt, Launcher launch, Call& c, const char* what) {
   const SpkStatus st = launch(&rt.rt, &c.args);
   CHECK(st == SPK_OK, "%s: status %d, %s", what, (int)st, rt.rt.err);
-  /* W2 sets W1's queue back; its own is left to the next call's W1. The other lane's two are not touched. */
-  for (size_t i = 0; i < rt.next.bytes(); i++) CHECK(i / SPK_EXPERT_NEXT_BYTES == 1 || rt.next.as()[i] == 0, "%s left W1's queue at another value than zero", what);
+  /* W2 sets W1's queue back; its own is left to the next call's W1. The other lane's two are not touched. The
+   * ring's state is zero between calls. */
+  for (size_t i = 0; i < rt.next.bytes(); i++) CHECK(i / SPK_EXPERT_NEXT_BYTES == 1 || rt.next.as()[i] == 0, "%s left byte %zu of the queues at another value than zero", what, i);
 }
 
 bool same(const Memory& a, const Memory& b, size_t bytes, const char* what) {

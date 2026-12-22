@@ -2,18 +2,21 @@
  * bit and without a GPU.
  *
  * Every CUDA thread is a fiber. A thread runs until it has to wait for others: at a barrier, a
- * shuffle or an MMA. Several blocks of a grid are resident at once and take turns at their barriers;
- * the order of blocks, warps and lanes is random (emu::cfg.seed), so code that needs a barrier it does
- * not have gives different results from seed to seed. What a run checks on the way:
+ * shuffle or an MMA. Several blocks of a grid are resident at once and take turns, some warps of one, then
+ * some of another; the order of blocks, warps and lanes is random (emu::cfg.seed), so code that needs a
+ * barrier it does not have gives different results from seed to seed. Blocks can also fall behind at
+ * random (emu::cfg.pauses), which shows code that relies on another block having come far enough. What a
+ * run checks on the way:
  *
  *   - all 32 lanes of a warp meet in the same shuffle or MMA (else: "a warp diverged");
  *   - shared memory starts as garbage, has the size the launcher asked for, and has guards around it;
  *   - cp.async data arrives when it is waited for and not before.
  *
- * What it does not model: time, caches, and how the tensor core rounds. NVIDIA does not document the
- * latter; emu::cfg.rounding chooses one of three rules, all of them functions of the operands of an element
- * and never of its place. That is what the kernels assume of the device (docs/CUDA_KERNELS.md K06) and what
- * crates/sparkplug-cuda/tests/experts.rs checks there. */
+ * What it does not model: time, caches, the order in which one thread's writes reach another (memory is
+ * sequentially consistent here, and __threadfence does nothing), and how the tensor core rounds. NVIDIA
+ * does not document the latter; emu::cfg.rounding chooses one of three rules, all of them functions of the
+ * operands of an element and never of its place. That is what the kernels assume of the device
+ * (docs/CUDA_KERNELS.md K06) and what crates/sparkplug-cuda/tests/experts.rs checks there. */
 #ifndef P4P5_CUDA_EMU_H
 #define P4P5_CUDA_EMU_H
 
@@ -54,6 +57,7 @@ struct Config {
   int rounding = 0;      /* 0: FP32 additions in order; 1: summed in FP64, rounded once; 2: a tree of FP32 additions */
   int resident = 5;      /* blocks on the device at once */
   int per_sm = 2;        /* what cudaOccupancyMaxActiveBlocksPerMultiprocessor answers */
+  int pauses = 0;        /* after so many of 1,000 turns a block pauses for 1 to 8,192 turns of the others */
 };
 extern Config cfg;
 
