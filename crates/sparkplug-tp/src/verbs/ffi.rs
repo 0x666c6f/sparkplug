@@ -7,8 +7,9 @@
 //!   `u64::from_be`.
 //! - [`layout`] lists the size of every mirrored struct and the offset of its fields, computed by
 //!   the compiler; `tests/verbs_layout.rs` turns it into one `_Static_assert` per number and
-//!   compiles them against the installed header. On Spark A (aarch64, glibc, rdma-core 50.0) all
-//!   159 numbers hold `[MEASURED: cargo test -p sparkplug-tp --features rdma --test verbs_layout]`.
+//!   compiles them against the installed header, with the values of [`constants`]. On Spark A
+//!   (aarch64, glibc, rdma-core 50.0) all 159 numbers and all constants hold
+//!   `[MEASURED: cargo test -p sparkplug-tp --features rdma --test verbs_layout]`.
 //! - `ibv_post_send` and `ibv_poll_cq` are inline in `verbs.h` and call through the function table
 //!   of the context; [`post_send`] and [`poll_cq`] do the same through the mirror of that table.
 #![allow(non_camel_case_types)]
@@ -19,97 +20,154 @@ use std::mem::{offset_of, size_of};
 pub const IBV_SYSFS_NAME_MAX: usize = 64;
 pub const IBV_SYSFS_PATH_MAX: usize = 256;
 
-// enum ibv_node_type
-pub const IBV_NODE_UNKNOWN: c_int = -1;
-pub const IBV_NODE_CA: c_int = 1;
-pub const IBV_NODE_SWITCH: c_int = 2;
-pub const IBV_NODE_ROUTER: c_int = 3;
-pub const IBV_NODE_RNIC: c_int = 4;
-pub const IBV_NODE_USNIC: c_int = 5;
-pub const IBV_NODE_USNIC_UDP: c_int = 6;
-pub const IBV_NODE_UNSPECIFIED: c_int = 7;
+/// Declares constants of `verbs.h` under their C names and lists them in [`constants`].
+macro_rules! constants {
+    ($($(#[$doc:meta])* $name:ident: $t:ty = $value:expr;)*) => {
+        $($(#[$doc])* pub const $name: $t = $value;)*
 
-// enum ibv_transport_type
-pub const IBV_TRANSPORT_UNKNOWN: c_int = -1;
-pub const IBV_TRANSPORT_IB: c_int = 0;
-pub const IBV_TRANSPORT_IWARP: c_int = 1;
-pub const IBV_TRANSPORT_USNIC: c_int = 2;
-pub const IBV_TRANSPORT_USNIC_UDP: c_int = 3;
-pub const IBV_TRANSPORT_UNSPECIFIED: c_int = 4;
+        /// Every constant mirrored here with its value, for the check against the header.
+        pub fn constants() -> Vec<(&'static str, i64)> {
+            vec![$((stringify!($name), $name as i64)),*]
+        }
+    };
+}
 
-// enum ibv_port_state
-pub const IBV_PORT_NOP: c_int = 0;
-pub const IBV_PORT_DOWN: c_int = 1;
-pub const IBV_PORT_INIT: c_int = 2;
-pub const IBV_PORT_ARMED: c_int = 3;
-pub const IBV_PORT_ACTIVE: c_int = 4;
-pub const IBV_PORT_ACTIVE_DEFER: c_int = 5;
+constants! {
+    // enum ibv_node_type
+    IBV_NODE_UNKNOWN: c_int = -1;
+    IBV_NODE_CA: c_int = 1;
+    IBV_NODE_SWITCH: c_int = 2;
+    IBV_NODE_ROUTER: c_int = 3;
+    IBV_NODE_RNIC: c_int = 4;
+    IBV_NODE_USNIC: c_int = 5;
+    IBV_NODE_USNIC_UDP: c_int = 6;
+    IBV_NODE_UNSPECIFIED: c_int = 7;
 
-// enum ibv_mtu: 256 << (value − 1) bytes
-pub const IBV_MTU_256: c_int = 1;
-pub const IBV_MTU_4096: c_int = 5;
+    // enum ibv_transport_type
+    IBV_TRANSPORT_UNKNOWN: c_int = -1;
+    IBV_TRANSPORT_IB: c_int = 0;
+    IBV_TRANSPORT_IWARP: c_int = 1;
+    IBV_TRANSPORT_USNIC: c_int = 2;
+    IBV_TRANSPORT_USNIC_UDP: c_int = 3;
+    IBV_TRANSPORT_UNSPECIFIED: c_int = 4;
 
-// link layer of a port
-pub const IBV_LINK_LAYER_UNSPECIFIED: u8 = 0;
-pub const IBV_LINK_LAYER_INFINIBAND: u8 = 1;
-pub const IBV_LINK_LAYER_ETHERNET: u8 = 2;
+    // enum ibv_port_state
+    IBV_PORT_NOP: c_int = 0;
+    IBV_PORT_DOWN: c_int = 1;
+    IBV_PORT_INIT: c_int = 2;
+    IBV_PORT_ARMED: c_int = 3;
+    IBV_PORT_ACTIVE: c_int = 4;
+    IBV_PORT_ACTIVE_DEFER: c_int = 5;
 
-// enum ibv_atomic_cap
-pub const IBV_ATOMIC_NONE: c_int = 0;
-pub const IBV_ATOMIC_HCA: c_int = 1;
-pub const IBV_ATOMIC_GLOB: c_int = 2;
+    // enum ibv_mtu: 256 << (value − 1) bytes
+    IBV_MTU_256: c_int = 1;
+    IBV_MTU_1024: c_int = 3;
+    IBV_MTU_4096: c_int = 5;
 
-// enum ibv_access_flags (the ones the exchange window needs)
-pub const IBV_ACCESS_LOCAL_WRITE: c_int = 1;
-pub const IBV_ACCESS_REMOTE_WRITE: c_int = 1 << 1;
-pub const IBV_ACCESS_REMOTE_READ: c_int = 1 << 2;
-pub const IBV_ACCESS_REMOTE_ATOMIC: c_int = 1 << 3;
-/// `IBV_ACCESS_OPTIONAL_FIRST`: the exported `ibv_reg_mr` must not see this or any higher bit
-/// (the inline wrapper of `verbs.h` routes such masks to `ibv_reg_mr_iova2`).
-pub const IBV_ACCESS_RELAXED_ORDERING: c_int = 1 << 20;
+    // link layer of a port
+    IBV_LINK_LAYER_UNSPECIFIED: u8 = 0;
+    IBV_LINK_LAYER_INFINIBAND: u8 = 1;
+    IBV_LINK_LAYER_ETHERNET: u8 = 2;
 
-// enum ibv_qp_type
-pub const IBV_QPT_RC: c_int = 2;
-pub const IBV_QPT_UC: c_int = 3;
-pub const IBV_QPT_UD: c_int = 4;
+    // enum ibv_atomic_cap
+    IBV_ATOMIC_NONE: c_int = 0;
+    IBV_ATOMIC_HCA: c_int = 1;
+    IBV_ATOMIC_GLOB: c_int = 2;
 
-// enum ibv_qp_state
-pub const IBV_QPS_RESET: c_int = 0;
-pub const IBV_QPS_INIT: c_int = 1;
-pub const IBV_QPS_RTR: c_int = 2;
-pub const IBV_QPS_RTS: c_int = 3;
-pub const IBV_QPS_ERR: c_int = 6;
+    // enum ibv_access_flags (the ones the exchange window needs)
+    IBV_ACCESS_LOCAL_WRITE: c_int = 1;
+    IBV_ACCESS_REMOTE_WRITE: c_int = 1 << 1;
+    IBV_ACCESS_REMOTE_READ: c_int = 1 << 2;
+    IBV_ACCESS_REMOTE_ATOMIC: c_int = 1 << 3;
+    /// `IBV_ACCESS_OPTIONAL_FIRST`: the exported `ibv_reg_mr` must not see this or any higher bit
+    /// (the inline wrapper of `verbs.h` routes such masks to `ibv_reg_mr_iova2`).
+    IBV_ACCESS_RELAXED_ORDERING: c_int = 1 << 20;
 
-// enum ibv_qp_attr_mask
-pub const IBV_QP_STATE: c_int = 1;
-pub const IBV_QP_ACCESS_FLAGS: c_int = 1 << 3;
-pub const IBV_QP_PKEY_INDEX: c_int = 1 << 4;
-pub const IBV_QP_PORT: c_int = 1 << 5;
-pub const IBV_QP_AV: c_int = 1 << 7;
-pub const IBV_QP_PATH_MTU: c_int = 1 << 8;
-pub const IBV_QP_TIMEOUT: c_int = 1 << 9;
-pub const IBV_QP_RETRY_CNT: c_int = 1 << 10;
-pub const IBV_QP_RNR_RETRY: c_int = 1 << 11;
-pub const IBV_QP_RQ_PSN: c_int = 1 << 12;
-pub const IBV_QP_MAX_QP_RD_ATOMIC: c_int = 1 << 13;
-pub const IBV_QP_MIN_RNR_TIMER: c_int = 1 << 15;
-pub const IBV_QP_SQ_PSN: c_int = 1 << 16;
-pub const IBV_QP_MAX_DEST_RD_ATOMIC: c_int = 1 << 17;
-pub const IBV_QP_DEST_QPN: c_int = 1 << 20;
+    // enum ibv_qp_type
+    IBV_QPT_RC: c_int = 2;
+    IBV_QPT_UC: c_int = 3;
+    IBV_QPT_UD: c_int = 4;
 
-// enum ibv_wr_opcode
-pub const IBV_WR_RDMA_WRITE: c_int = 0;
-pub const IBV_WR_RDMA_WRITE_WITH_IMM: c_int = 1;
-pub const IBV_WR_SEND: c_int = 2;
+    // enum ibv_qp_state
+    IBV_QPS_RESET: c_int = 0;
+    IBV_QPS_INIT: c_int = 1;
+    IBV_QPS_RTR: c_int = 2;
+    IBV_QPS_RTS: c_int = 3;
+    IBV_QPS_ERR: c_int = 6;
 
-// enum ibv_send_flags
-pub const IBV_SEND_FENCE: c_uint = 1;
-pub const IBV_SEND_SIGNALED: c_uint = 1 << 1;
-pub const IBV_SEND_SOLICITED: c_uint = 1 << 2;
-pub const IBV_SEND_INLINE: c_uint = 1 << 3;
+    // enum ibv_qp_attr_mask
+    IBV_QP_STATE: c_int = 1;
+    IBV_QP_ACCESS_FLAGS: c_int = 1 << 3;
+    IBV_QP_PKEY_INDEX: c_int = 1 << 4;
+    IBV_QP_PORT: c_int = 1 << 5;
+    IBV_QP_AV: c_int = 1 << 7;
+    IBV_QP_PATH_MTU: c_int = 1 << 8;
+    IBV_QP_TIMEOUT: c_int = 1 << 9;
+    IBV_QP_RETRY_CNT: c_int = 1 << 10;
+    IBV_QP_RNR_RETRY: c_int = 1 << 11;
+    IBV_QP_RQ_PSN: c_int = 1 << 12;
+    IBV_QP_MAX_QP_RD_ATOMIC: c_int = 1 << 13;
+    IBV_QP_MIN_RNR_TIMER: c_int = 1 << 15;
+    IBV_QP_SQ_PSN: c_int = 1 << 16;
+    IBV_QP_MAX_DEST_RD_ATOMIC: c_int = 1 << 17;
+    IBV_QP_DEST_QPN: c_int = 1 << 20;
 
-// enum ibv_wc_status
-pub const IBV_WC_SUCCESS: c_int = 0;
+    // enum ibv_wr_opcode
+    IBV_WR_RDMA_WRITE: c_int = 0;
+    IBV_WR_RDMA_WRITE_WITH_IMM: c_int = 1;
+    IBV_WR_SEND: c_int = 2;
+
+    // enum ibv_send_flags
+    IBV_SEND_FENCE: c_uint = 1;
+    IBV_SEND_SIGNALED: c_uint = 1 << 1;
+    IBV_SEND_SOLICITED: c_uint = 1 << 2;
+    IBV_SEND_INLINE: c_uint = 1 << 3;
+
+    // enum ibv_wc_status
+    IBV_WC_SUCCESS: c_int = 0;
+    IBV_WC_LOC_LEN_ERR: c_int = 1;
+    IBV_WC_LOC_QP_OP_ERR: c_int = 2;
+    IBV_WC_LOC_EEC_OP_ERR: c_int = 3;
+    IBV_WC_LOC_PROT_ERR: c_int = 4;
+    IBV_WC_WR_FLUSH_ERR: c_int = 5;
+    IBV_WC_MW_BIND_ERR: c_int = 6;
+    IBV_WC_BAD_RESP_ERR: c_int = 7;
+    IBV_WC_LOC_ACCESS_ERR: c_int = 8;
+    IBV_WC_REM_INV_REQ_ERR: c_int = 9;
+    IBV_WC_REM_ACCESS_ERR: c_int = 10;
+    IBV_WC_REM_OP_ERR: c_int = 11;
+    IBV_WC_RETRY_EXC_ERR: c_int = 12;
+    IBV_WC_RNR_RETRY_EXC_ERR: c_int = 13;
+    IBV_WC_FATAL_ERR: c_int = 19;
+    IBV_WC_RESP_TIMEOUT_ERR: c_int = 20;
+    IBV_WC_GENERAL_ERR: c_int = 21;
+
+    // enum ibv_wc_opcode
+    IBV_WC_RDMA_WRITE: c_int = 1;
+}
+
+/// What a completion status means, for a message (`ibv_wc_status_str` is not among the resolved
+/// functions).
+pub fn wc_status(status: c_int) -> String {
+    let (name, meaning) = match status {
+        IBV_WC_SUCCESS => ("IBV_WC_SUCCESS", "success"),
+        IBV_WC_LOC_LEN_ERR => ("IBV_WC_LOC_LEN_ERR", "a local buffer has the wrong length"),
+        IBV_WC_LOC_QP_OP_ERR => ("IBV_WC_LOC_QP_OP_ERR", "the queue pair cannot do this operation"),
+        IBV_WC_LOC_PROT_ERR => ("IBV_WC_LOC_PROT_ERR", "a local buffer is outside its registered region"),
+        IBV_WC_WR_FLUSH_ERR => ("IBV_WC_WR_FLUSH_ERR", "flushed: the queue pair failed before"),
+        IBV_WC_LOC_ACCESS_ERR => ("IBV_WC_LOC_ACCESS_ERR", "local access denied"),
+        IBV_WC_REM_INV_REQ_ERR => ("IBV_WC_REM_INV_REQ_ERR", "the peer's adapter refused the request"),
+        IBV_WC_REM_ACCESS_ERR => ("IBV_WC_REM_ACCESS_ERR", "the peer's window does not allow this write"),
+        IBV_WC_REM_OP_ERR => ("IBV_WC_REM_OP_ERR", "the peer's adapter could not do the write"),
+        IBV_WC_RETRY_EXC_ERR => ("IBV_WC_RETRY_EXC_ERR", "the peer's adapter stopped answering"),
+        IBV_WC_RNR_RETRY_EXC_ERR => ("IBV_WC_RNR_RETRY_EXC_ERR", "the peer was not ready"),
+        IBV_WC_FATAL_ERR => ("IBV_WC_FATAL_ERR", "the adapter failed"),
+        IBV_WC_RESP_TIMEOUT_ERR => ("IBV_WC_RESP_TIMEOUT_ERR", "the response timed out"),
+        IBV_WC_GENERAL_ERR => ("IBV_WC_GENERAL_ERR", "a general error of the adapter"),
+        other => return format!("completion status {other}"),
+    };
+    format!("{name} ({status}): {meaning}")
+}
 
 /// `union ibv_gid`: 16 bytes, an IPv6 address for RoCE.
 #[repr(C)]

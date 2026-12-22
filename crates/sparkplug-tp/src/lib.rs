@@ -12,7 +12,7 @@
 //!   loaded with `Acquire`: the host analogue of `st.release.sys` and `ld.acquire.sys`.
 //! - [`allreduce`], [`session`] and [`projection`]: the one-shot and ring all-reduce, a toy
 //!   rank-split decode loop that falls back to one rank after a fault, and the step-time model
-//!   behind the figures of ADR-009.
+//!   behind the first figures of ADR-009.
 //! - [`rankview`]: the rank views of every tensor of NemoChonk-Nano-95B-A7B — which rows,
 //!   columns, experts and state each rank computes — with the bytes a rank holds and the bytes
 //!   it streams per step, and the exchange points of the step graph.
@@ -22,17 +22,27 @@
 //!   machine a test runs on.
 //! - [`rankops`]: the CPU reference of the operations a rank view cuts, on one rank and on two.
 //!   `tests/parity.rs` holds the two against each other.
+//! - [`step`], [`fixture`] and [`scalar`]: the whole decode step of the engine's tiny fixture — its
+//!   weights, its number formats, its drafter — on one rank or on two over any [`Transport`].
+//!   `tests/fixture_step.rs` holds one rank to values recorded from the engine and two ranks to
+//!   one: gate G-T2 on a CPU.
 //! - [`overlap`]: a step on one time axis — kernels at the roofline, exchanges over the link —
 //!   under the blocking schedule of ADR-009 and under one that hides exchanges behind work.
+//! - [`measured`]: the same on the kernel times of today's engine, measured on one Spark, with its
+//!   two lanes: what a second Spark would make of the step there is.
 //! - `tcp` (Linux): `TcpTransport`, the [`Transport`] between processes — loopback or LAN —
 //!   with one `TCP_NODELAY` connection per pair of ranks, frames sent from the caller's buffer
 //!   and received straight into the mailbox, a handshake that refuses a peer with another plan,
 //!   and prompt errors when a peer dies. The CPU stand-in for the RDMA WRITE data plane.
-//! - `verbs` (feature `rdma`, off by default): `#[repr(C)]` mirrors of `<infiniband/verbs.h>`,
-//!   still loaded with `dlopen`, and the discovery of Mellanox adapters, ConnectX-7 included, in
-//!   the manner of `ibv_devinfo`.
+//! - `verbs` (feature `rdma`, off by default): the RDMA WRITE data plane. `RdmaTransport` is the
+//!   [`Transport`] over one reliable queue pair per rail, posted by the caller or by a pinned
+//!   proxy thread that watches the doorbells a CUDA kernel can ring. Under it are the mirrors of
+//!   `<infiniband/verbs.h>`, still loaded with `dlopen`, and the discovery of adapters in the
+//!   manner of `ibv_devinfo`; beside it is a mock verbs provider, on which its tests run.
 //! - [`bench`](mod@bench): ping-pong and all-reduce timing over any [`Transport`], every exchange checked;
 //!   the `sparkplug-tp-bench` binary runs it between two processes.
+//! - [`histogram`]: the distribution of any number of samples in 114 KiB, with exact counts and
+//!   percentiles within 0.39%, for the 10⁹ exchanges of gate G-T0.
 //!
 //! What these found is in `docs/V2_TP2_NOTES.md` and `docs/V2_RDMA_TRANSPORT.md`;
 //! `examples/tp2_report.rs` prints the figures of the first.
@@ -40,24 +50,32 @@ pub mod allreduce;
 pub mod bench;
 pub mod collective;
 pub mod dl;
+pub mod fixture;
+pub mod histogram;
+pub mod measured;
 pub mod overlap;
 pub mod projection;
 pub mod provider;
 pub mod rankops;
 pub mod rankview;
+pub mod scalar;
 pub mod session;
 pub mod simlink;
+pub mod step;
 #[cfg(target_os = "linux")]
 pub mod tcp;
 pub mod transport;
-#[cfg(feature = "rdma")]
+#[cfg(all(target_os = "linux", feature = "rdma"))]
 pub mod verbs;
 
 pub use allreduce::{all_reduce, Algorithm};
 pub use collective::{Collectives, Op};
+pub use histogram::Histogram;
 #[cfg(target_os = "linux")]
 pub use tcp::{RecvMode, TcpOptions, TcpTransport};
 pub use transport::{Fabric, Link, Loopback, MockEndpoint, Transport};
+#[cfg(all(target_os = "linux", feature = "rdma"))]
+pub use verbs::{RailSpec, RdmaOptions, RdmaTransport};
 
 use std::fmt;
 use std::time::Duration;

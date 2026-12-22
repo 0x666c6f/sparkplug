@@ -1,10 +1,13 @@
 //! Measurements of a link between two ranks: ping-pong and the double-buffered all-reduce of
 //! [`crate::collective`], timed per exchange, with every value of every exchange checked.
 //!
-//! The functions take any [`Transport`]: the `sparkplug-tp-bench` binary runs them over TCP
-//! between two processes and over the in-process [`crate::transport::Fabric`], and the RDMA data
-//! plane, once it exists, is measured by the same code. Both ranks run the same [`Case`] on a
-//! fresh transport, since sequence numbers start at 1.
+//! The functions take any [`Transport`]: the `sparkplug-tp-bench` binary runs them over TCP or
+//! the RDMA data plane between two processes, and over the in-process
+//! [`crate::transport::Fabric`]. Both ranks run the same [`Case`] on a fresh transport, since
+//! sequence numbers start at 1.
+//!
+//! Samples go into a [`Histogram`], so a run needs the same memory for 100 iterations as for the
+//! 10⁹ exchanges of gate G-T0.
 //!
 //! - **Ping-pong.** Rank 0 puts `n` values, rank 1 gets them and puts them back, rank 0 gets the
 //!   echo and compares it with what it sent. A sample is half the round trip at rank 0: the
@@ -17,6 +20,7 @@
 //! The checks run outside the timed window. They make a stale, torn or misrouted message an
 //! error instead of a fast sample (gate G-T0 asks for checked exchanges).
 use crate::collective::{self, Collectives};
+use crate::histogram::Histogram;
 use crate::transport::Transport;
 use crate::TpError;
 use std::time::{Duration, Instant};
@@ -87,10 +91,11 @@ pub fn default_iters(bytes: usize) -> usize {
     }
 }
 
-/// Order statistics of a run's samples, in nanoseconds.
+/// Order statistics of a run's samples, in nanoseconds. The percentiles are those of
+/// [`Histogram::percentile`]: at most 0.39% above the exact ones, never below.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Summary {
-    pub samples: usize,
+    pub samples: u64,
     pub min: f64,
     pub p50: f64,
     pub p90: f64,
@@ -101,23 +106,18 @@ pub struct Summary {
 }
 
 impl Summary {
-    /// Nearest-rank percentiles of `ns`; `None` without samples.
-    pub fn of(ns: &[u64]) -> Option<Summary> {
-        if ns.is_empty() {
-            return None;
-        }
-        let mut sorted = ns.to_vec();
-        sorted.sort_unstable();
-        let rank = |q: f64| sorted[((q * sorted.len() as f64).ceil() as usize).clamp(1, sorted.len()) - 1] as f64;
+    /// `None` without samples.
+    pub fn of(h: &Histogram) -> Option<Summary> {
+        let percentile = |q: f64| h.percentile(q).map(|ns| ns as f64);
         Some(Summary {
-            samples: sorted.len(),
-            min: sorted[0] as f64,
-            p50: rank(0.5),
-            p90: rank(0.9),
-            p99: rank(0.99),
-            p999: rank(0.999),
-            max: sorted[sorted.len() - 1] as f64,
-            mean: sorted.iter().map(|&x| x as f64).sum::<f64>() / sorted.len() as f64,
+            samples: h.count(),
+            min: h.min()? as f64,
+            p50: percentile(0.5)?,
+            p90: percentile(0.9)?,
+            p99: percentile(0.99)?,
+            p999: percentile(0.999)?,
+            max: h.max()? as f64,
+            mean: h.mean()?,
         })
     }
 
@@ -127,14 +127,16 @@ impl Summary {
     }
 }
 
-/// The values rank `rank` sends in iteration `i`: every bit pattern changes from one iteration
-/// to the next and differs between the ranks, values in [−1, 1).
+/// The values rank `rank` sends in iteration `i`, multiples of 2⁻²³ in [−1, 1). The two lowest
+/// bits count the iterations, so every value differs from the one at its place in each of the
+/// three iterations before: a stale message cannot pass for the right one, nor hide in a sum,
+/// which is exact.
 pub fn fill(rank: usize, i: u64, out: &mut [f32]) {
     let seed = (i as u32).wrapping_mul(2_654_435_761) ^ (rank as u32).wrapping_mul(0x9E37_79B9);
     for (j, v) in out.iter_mut().enumerate() {
         let x = seed ^ (j as u32).wrapping_mul(40_503);
         let x = (x ^ (x >> 15)).wrapping_mul(0x2C1B_3C6D);
-        *v = (x >> 8) as f32 / 8_388_608.0 - 1.0;
+        *v = ((x >> 8) & !3 | i as u32 & 3) as f32 / 8_388_608.0 - 1.0;
     }
 }
 
@@ -144,8 +146,8 @@ fn nanos(d: Duration) -> u64 {
 
 /// Runs `case` on this rank of a world of two and returns its samples in nanoseconds: rank 0's
 /// one-way times for ping-pong (rank 1, which only echoes, returns none), each rank's own calls
-/// for the all-reduce. A failed check is a [`TpError::Protocol`].
-pub fn run(t: &dyn Transport, case: &Case, timeout: Duration) -> Result<Vec<u64>, TpError> {
+/// for the all-reduce. A failed check is a [`TpError::Protocol`] and ends the run.
+pub fn run(t: &dyn Transport, case: &Case, timeout: Duration) -> Result<Histogram, TpError> {
     if t.world() != 2 {
         return Err(TpError::Unavailable(format!("the benchmark needs two ranks, not {}", t.world())));
     }
@@ -155,9 +157,26 @@ pub fn run(t: &dyn Transport, case: &Case, timeout: Duration) -> Result<Vec<u64>
     }
 }
 
-fn ping_pong(t: &dyn Transport, case: &Case, timeout: Duration) -> Result<Vec<u64>, TpError> {
+/// What is wrong with `got`, which should hold the values rank 0 sent in iteration `i`, in the
+/// words of gate G-T0: a stale read returns the message before, a torn one a mix of two.
+fn wrong_echo(got: &[f32], i: u64) -> String {
+    let same_as = |i: u64| {
+        let mut sent = vec![0f32; got.len()];
+        fill(0, i, &mut sent);
+        got.iter().zip(&sent).filter(|(a, b)| a.to_bits() == b.to_bits()).count()
+    };
+    let (right, old) = (same_as(i), if i > 0 { same_as(i - 1) } else { 0 });
+    let kind = match got.len() - right {
+        wrong if wrong == old && right == 0 => "a stale read",
+        wrong if wrong == old => "a torn read",
+        _ => "corrupted",
+    };
+    format!("the echo of iteration {i} differs from what was sent: {kind}, {right} of {} values are right and {old} are of the iteration before", got.len())
+}
+
+fn ping_pong(t: &dyn Transport, case: &Case, timeout: Duration) -> Result<Histogram, TpError> {
     let (mut sent, mut got) = (vec![0f32; case.values], vec![0f32; case.values]);
-    let mut samples = Vec::with_capacity(if t.rank() == 0 { case.iters } else { 0 });
+    let mut samples = Histogram::new();
     for i in 0..(case.warmup + case.iters) as u64 {
         let seq = i + 1;
         if t.rank() == 0 {
@@ -167,10 +186,10 @@ fn ping_pong(t: &dyn Transport, case: &Case, timeout: Duration) -> Result<Vec<u6
             t.get(1, 0, seq, &mut got, timeout)?;
             let round_trip = start.elapsed();
             if got.iter().zip(&sent).any(|(a, b)| a.to_bits() != b.to_bits()) {
-                return Err(TpError::Protocol(format!("the echo of iteration {i} differs from what was sent")));
+                return Err(TpError::Protocol(wrong_echo(&got, i)));
             }
             if i >= case.warmup as u64 {
-                samples.push(nanos(round_trip) / 2);
+                samples.record(nanos(round_trip) / 2);
             }
         } else {
             t.get(0, 0, seq, &mut got, timeout)?;
@@ -180,11 +199,11 @@ fn ping_pong(t: &dyn Transport, case: &Case, timeout: Duration) -> Result<Vec<u6
     Ok(samples)
 }
 
-fn all_reduce(t: &dyn Transport, case: &Case, timeout: Duration) -> Result<Vec<u64>, TpError> {
+fn all_reduce(t: &dyn Transport, case: &Case, timeout: Duration) -> Result<Histogram, TpError> {
     let rank = t.rank();
     let mut c = Collectives::new(t, &[case.values])?;
     let (mut mine, mut theirs, mut out) = (vec![0f32; case.values], vec![0f32; case.values], vec![0f32; case.values]);
-    let mut samples = Vec::with_capacity(case.iters);
+    let mut samples = Histogram::new();
     for i in 0..(case.warmup + case.iters) as u64 {
         fill(rank, i, &mut mine);
         let start = Instant::now();
@@ -196,7 +215,7 @@ fn all_reduce(t: &dyn Transport, case: &Case, timeout: Duration) -> Result<Vec<u
             return Err(TpError::Protocol(format!("iteration {i}: value {j} of the sum is {}, p0 + p1 is {}", out[j], p0[j] + p1[j])));
         }
         if i >= case.warmup as u64 {
-            samples.push(nanos(took));
+            samples.record(nanos(took));
         }
     }
     Ok(samples)
@@ -208,15 +227,15 @@ mod tests {
     use crate::transport::{Fabric, Link};
 
     #[test]
-    fn percentiles_are_nearest_rank() {
-        let ns: Vec<u64> = (1..=1000).rev().collect();
-        let s = Summary::of(&ns).unwrap();
-        assert_eq!((s.samples, s.min, s.p50, s.p90, s.p99, s.p999, s.max, s.mean), (1000, 1.0, 500.0, 900.0, 990.0, 999.0, 1000.0, 500.5));
-        let one = Summary::of(&[7]).unwrap();
-        assert_eq!((one.p50, one.p999), (7.0, 7.0));
-        assert_eq!(Summary::of(&[]), None);
+    fn a_summary_is_the_statistics_of_the_histogram() {
+        let mut h = Histogram::new();
+        assert_eq!(Summary::of(&h), None);
+        (1..=1000).rev().for_each(|ns| h.record(ns));
+        let s = Summary::of(&h).unwrap();
+        // Up to 511 ns the percentiles are exact; from 512 on a bucket holds two values.
+        assert_eq!((s.samples, s.min, s.p50, s.p90, s.p99, s.p999, s.max, s.mean), (1000, 1.0, 500.0, 901.0, 991.0, 999.0, 1000.0, 500.5));
         // 36,864 bytes in 3,009.306 ns is the 98 Gb/s rail of ADR-009.
-        let rail = Summary { p50: 3_009.306, ..one };
+        let rail = Summary { p50: 3_009.306, ..s };
         assert!((rail.gbit_s(36_864) - 98.0).abs() < 1e-3);
     }
 
@@ -227,6 +246,11 @@ mod tests {
         fill(0, 6, &mut b);
         fill(1, 5, &mut c);
         assert!(a.iter().zip(&b).all(|(x, y)| x != y) && a.iter().zip(&c).all(|(x, y)| x != y));
+        for (i, back) in (3..50_000).zip([1, 2, 3].into_iter().cycle()) {
+            fill(1, i, &mut a[..1]);
+            fill(1, i - back, &mut b[..1]);
+            assert_ne!(a[0], b[0], "iteration {i} against {back} before it");
+        }
         assert!(a.iter().all(|v| (-1.0..1.0).contains(v)));
         assert_eq!(default_iters(36_864), 20_000);
         assert_eq!(default_iters(4 << 20), 476);
@@ -243,8 +267,8 @@ mod tests {
                 let one = scope.spawn(|| run(&b, &case, Duration::from_secs(30)).unwrap());
                 (run(&a, &case, Duration::from_secs(30)).unwrap(), one.join().unwrap())
             });
-            assert_eq!(zero.len(), 50, "{pattern:?}");
-            assert_eq!(one.len(), if pattern == Pattern::PingPong { 0 } else { 50 });
+            assert_eq!(zero.count(), 50, "{pattern:?}");
+            assert_eq!(one.count(), if pattern == Pattern::PingPong { 0 } else { 50 });
             assert_eq!(fabric.puts(), 2 * 55);
             assert_eq!(Pattern::parse(pattern.name()), Some(pattern));
         }
@@ -254,19 +278,35 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn a_wrong_echo_is_an_error_not_a_sample() {
+    /// Rank 1 echoes iteration 0 honestly and iteration 1 through `fault`, which sees the message
+    /// before and may change the one it is about to send back.
+    fn echo_with(fault: fn(before: &[f32], echo: &mut [f32])) -> String {
         let case = Case { pattern: Pattern::PingPong, values: 4, warmup: 0, iters: 3 };
         let fabric = Fabric::new(2, 1, 4, Link { latency: Duration::ZERO });
         let (a, b) = (fabric.endpoint(0), fabric.endpoint(1));
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                let mut got = [0f32; 4];
-                b.get(0, 0, 1, &mut got, Duration::from_secs(30)).unwrap();
-                got[2] += 1.0;
-                b.put(0, 0, 1, &got).unwrap();
+                let (mut before, mut got) = ([0f32; 4], [0f32; 4]);
+                b.get(0, 0, 1, &mut before, Duration::from_secs(30)).unwrap();
+                b.put(0, 0, 1, &before).unwrap();
+                b.get(0, 0, 2, &mut got, Duration::from_secs(30)).unwrap();
+                fault(&before, &mut got);
+                b.put(0, 0, 2, &got).unwrap();
             });
-            assert!(matches!(run(&a, &case, Duration::from_secs(30)), Err(TpError::Protocol(why)) if why.contains("echo of iteration 0")));
-        });
+            match run(&a, &case, Duration::from_secs(30)) {
+                Err(TpError::Protocol(why)) => why,
+                other => panic!("a wrong echo gave {other:?}"),
+            }
+        })
+    }
+
+    #[test]
+    fn a_wrong_echo_is_an_error_that_names_the_kind_of_fault() {
+        let stale = echo_with(|before, echo| echo.copy_from_slice(before));
+        assert!(stale.contains("echo of iteration 1") && stale.contains("a stale read, 0 of 4 values are right and 4"), "{stale}");
+        let torn = echo_with(|before, echo| echo[1..].copy_from_slice(&before[1..]));
+        assert!(torn.contains("a torn read, 1 of 4 values are right and 3"), "{torn}");
+        let corrupted = echo_with(|_, echo| echo[2] += 1.0);
+        assert!(corrupted.contains("corrupted, 3 of 4 values are right and 0"), "{corrupted}");
     }
 }

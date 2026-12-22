@@ -9,6 +9,10 @@
 //!   version, the world, the mailbox geometry, the payload byte order and a 32-byte digest chosen
 //!   by the caller (ADR-009's handshake: payload hash, engine version, kernel build, plan
 //!   digest). Any difference refuses the connection on both sides: a fallback, not a warning.
+//!   Accepted connections introduce themselves side by side and without blocking the listener:
+//!   one that says nothing, or half a hello, is dropped after [`TcpOptions::hello_timeout`] and
+//!   costs the ranks nothing meanwhile. A rank whose connection ends before the answer dials
+//!   again.
 //! - **put** writes one frame — a 32-byte header, then the payload — with one `sendmsg` of two
 //!   buffers: the header on the stack and the caller's values as they lie in memory. Nothing is
 //!   staged or converted on the way out.
@@ -69,6 +73,11 @@ pub struct TcpOptions {
     pub spin: Duration,
     /// Bound of dialing, accepting and the hello together.
     pub connect_timeout: Duration,
+    /// How long an accepted connection may take to say who it is before it is dropped. It bounds
+    /// what a stray client holds, not how long a rank may take to appear: a rank has the whole of
+    /// `connect_timeout` to connect, sends its hello at once, and dials again if it is dropped
+    /// all the same.
+    pub hello_timeout: Duration,
     /// How long one write may block (`SO_SNDTIMEO`): a put into a peer that has stopped reading
     /// fails after this, or after twice this when the first part of the frame still fitted into
     /// the socket. A peer that reads slowly is not cut off as long as every write moves bytes.
@@ -81,7 +90,8 @@ pub struct TcpOptions {
 
 impl TcpOptions {
     /// `channels` mailboxes of `capacity` values per peer and direction; blocking receive, 200 µs
-    /// of spinning per wait, 10 s to connect, 10 s per send, a zero digest.
+    /// of spinning per wait, 10 s to connect, 2 s for an accepted connection's hello, 10 s per
+    /// send, a zero digest.
     pub fn new(channels: usize, capacity: usize) -> TcpOptions {
         TcpOptions {
             channels,
@@ -89,6 +99,7 @@ impl TcpOptions {
             recv: RecvMode::Block,
             spin: Duration::from_micros(200),
             connect_timeout: Duration::from_secs(10),
+            hello_timeout: Duration::from_secs(2),
             send_timeout: Duration::from_secs(10),
             digest: [0; 32],
             recv_cpu: None,
@@ -207,7 +218,9 @@ struct Shared {
 /// The sending side of one connection.
 struct Connection {
     peer: SocketAddr,
-    stream: TcpStream,
+    /// Shared with the receive thread, not duplicated: one descriptor per peer is all a rank
+    /// needs, and a leader that got its last one from `accept` can go on.
+    stream: Arc<TcpStream>,
     send: Mutex<SendState>,
     /// An abort frame waiting for the send lock ([`Connection::post_abort`]).
     abort_pending: AtomicBool,
@@ -227,7 +240,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Connection {
-    fn new(peer: SocketAddr, stream: TcpStream, channels: usize) -> Connection {
+    fn new(peer: SocketAddr, stream: Arc<TcpStream>, channels: usize) -> Connection {
         let state = SendState { last: vec![0; channels], broken: None, said_bye: false };
         Connection { peer, stream, send: Mutex::new(state), abort_pending: AtomicBool::new(false) }
     }
@@ -368,7 +381,7 @@ fn recv_exact(stream: &TcpStream, buf: &mut [u8], mode: RecvMode, closing: &Atom
 }
 
 /// The receive thread of the connection to `src`.
-fn receive(shared: Arc<Shared>, src: usize, stream: TcpStream, mode: RecvMode, cpu: Option<usize>) {
+fn receive(shared: Arc<Shared>, src: usize, stream: &TcpStream, mode: RecvMode, cpu: Option<usize>) {
     if let Some(cpu) = cpu {
         // Pinning is a request: on failure the thread runs where the scheduler puts it.
         let _ = pin_current_thread(cpu);
@@ -385,7 +398,7 @@ fn receive(shared: Arc<Shared>, src: usize, stream: TcpStream, mode: RecvMode, c
     };
     let end = loop {
         let mut bytes = [0u8; HEADER_BYTES];
-        if let Err(e) = recv_exact(&stream, &mut bytes, mode, &shared.closing) {
+        if let Err(e) = recv_exact(stream, &mut bytes, mode, &shared.closing) {
             break lost(e);
         }
         let header = match Header::decode(&bytes) {
@@ -402,7 +415,7 @@ fn receive(shared: Arc<Shared>, src: usize, stream: TcpStream, mode: RecvMode, c
                 if header.seq <= mailbox.flag() {
                     break End::Protocol(format!("sequence {} does not advance mailbox {channel} from {}", header.seq, mailbox.flag()));
                 }
-                if let Err(e) = mailbox.write(header.seq, len, |slot| recv_exact(&stream, slot, mode, &shared.closing)) {
+                if let Err(e) = mailbox.write(header.seq, len, |slot| recv_exact(stream, slot, mode, &shared.closing)) {
                     break lost(e);
                 }
                 shared.delivered.fetch_add(1, Relaxed);
@@ -451,26 +464,79 @@ fn remaining(deadline: Instant) -> Option<Duration> {
     deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
 }
 
-/// Dials `addr` until it accepts or `deadline` passes: the peer may not be listening yet.
-fn dial(addr: SocketAddr, deadline: Instant) -> Result<TcpStream, TpError> {
-    let mut last = String::from("no attempt");
+/// Dials `addr`, says who this rank is and returns the connection with the answer. Tries until
+/// `deadline`: the rank there may not be listening yet, and a connection that ends before the
+/// answer is no refusal, which comes with a hello. The rank was restarted, another process had
+/// its port for a moment, or `ours` reached it late ([`TcpOptions::hello_timeout`]).
+fn dial(addr: SocketAddr, ours: &Hello, deadline: Instant) -> Result<(TcpStream, Hello), String> {
+    let mut last = String::from("no time to dial");
     while let Some(left) = remaining(deadline) {
         match TcpStream::connect_timeout(&addr, left.min(Duration::from_secs(1))) {
-            Ok(stream) => return Ok(stream),
-            Err(e) => last = e.to_string(),
+            Ok(stream) => match exchange_hellos(&stream, ours, deadline) {
+                Ok(answer) => return Hello::decode(&answer).map(|theirs| (stream, theirs)),
+                Err(why) => last = why,
+            },
+            Err(e) => last = format!("did not accept a connection in time: {e}"),
         }
         std::thread::sleep(Duration::from_millis(10).min(remaining(deadline).unwrap_or_default()));
     }
-    Err(unavailable(format!("{addr} did not accept a connection in time: {last}")))
+    Err(last)
 }
 
-fn read_hello(stream: &TcpStream, deadline: Instant) -> Result<Hello, String> {
-    stream.set_read_timeout(Some(remaining(deadline).ok_or("the hello timed out")?)).map_err(|e| e.to_string())?;
-    let mut bytes = [0u8; HELLO_BYTES];
-    (&*stream).read_exact(&mut bytes).map_err(|e| if e.kind() == io::ErrorKind::WouldBlock { "the hello timed out".to_string() } else { e.to_string() })?;
-    stream.set_read_timeout(None).map_err(|e| e.to_string())?;
-    Hello::decode(&bytes)
+/// Sends `ours` and reads as many bytes back.
+fn exchange_hellos(mut stream: &TcpStream, ours: &Hello, deadline: Instant) -> Result<[u8; HELLO_BYTES], String> {
+    let mut answer = [0u8; HELLO_BYTES];
+    let left = remaining(deadline).ok_or("no time for a hello")?;
+    let read = stream
+        .set_read_timeout(Some(left))
+        .and_then(|()| stream.write_all(&ours.encode()))
+        .and_then(|()| stream.read_exact(&mut answer))
+        .and_then(|()| stream.set_read_timeout(None));
+    match read {
+        Ok(()) => Ok(answer),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err("sent no hello in time".into()),
+        Err(e) => Err(format!("ended the connection before its hello: {e}")),
+    }
 }
+
+/// Accepted connections whose hello is not whole yet. A rank's hello follows its connection at
+/// once, so a listener with more of them than this is being scanned, and the one that has been
+/// quiet the longest makes room.
+const MAX_GREETINGS: usize = 64;
+
+/// An accepted connection on the way to a whole hello.
+struct Greeting {
+    stream: TcpStream,
+    addr: SocketAddr,
+    since: Instant,
+    bytes: [u8; HELLO_BYTES],
+    have: usize,
+}
+
+impl Greeting {
+    fn new(stream: TcpStream, addr: SocketAddr) -> io::Result<Greeting> {
+        stream.set_nonblocking(true)?;
+        Ok(Greeting { stream, addr, since: Instant::now(), bytes: [0; HELLO_BYTES], have: 0 })
+    }
+
+    /// Takes what has arrived, without waiting and without reading past the hello: frames may
+    /// follow it. `None` while bytes are missing; an error is not a rank of this format at all.
+    fn poll(&mut self) -> Result<Option<Hello>, String> {
+        while self.have < HELLO_BYTES {
+            match (&self.stream).read(&mut self.bytes[self.have..]) {
+                Ok(0) => return Err("the connection closed before its hello".into()),
+                Ok(n) => self.have += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Hello::decode(&self.bytes).map(Some)
+    }
+}
+
+/// Connections by peer rank while a mesh is being built.
+type Streams = [Option<(TcpStream, SocketAddr)>];
 
 impl TcpTransport {
     /// Rank `rank` of `world`: dials ranks `0..rank` at `lower` (in rank order) and accepts ranks
@@ -490,9 +556,7 @@ impl TcpTransport {
         let ours = options.hello(rank, world, false);
         let mut streams: Vec<Option<(TcpStream, SocketAddr)>> = (0..world).map(|_| None).collect();
         for (peer, &addr) in lower.iter().enumerate() {
-            let stream = dial(addr, deadline)?;
-            (&stream).write_all(&ours.encode()).map_err(|e| unavailable(format!("hello to rank {peer} at {addr}: {e}")))?;
-            let theirs = read_hello(&stream, deadline).map_err(|e| unavailable(format!("hello from rank {peer} at {addr}: {e}")))?;
+            let (stream, theirs) = dial(addr, &ours, deadline).map_err(|why| unavailable(format!("rank {peer} at {addr}: {why}")))?;
             if !theirs.welcome || theirs.rank as usize != peer {
                 return Err(unavailable(format!("{addr} answered as rank {} (welcome: {}), not as rank {peer}", theirs.rank, theirs.welcome)));
             }
@@ -507,55 +571,77 @@ impl TcpTransport {
         Self::start(rank, world, options, streams)
     }
 
-    fn accept_above(
-        rank: usize,
-        world: usize,
-        listener: &TcpListener,
-        options: &TcpOptions,
-        deadline: Instant,
-        streams: &mut [Option<(TcpStream, SocketAddr)>],
-    ) -> Result<(), TpError> {
+    /// Accepts ranks `rank + 1..world` into `streams`, and leaves the listener as it found it.
+    fn accept_above(rank: usize, world: usize, listener: &TcpListener, options: &TcpOptions, deadline: Instant, streams: &mut Streams) -> Result<(), TpError> {
         listener.set_nonblocking(true).map_err(unavailable)?;
-        let welcome = options.hello(rank, world, true);
-        let result = loop {
-            if streams[rank + 1..].iter().all(Option::is_some) {
-                break Ok(());
-            }
-            let (stream, addr) = match listener.accept() {
-                Ok(accepted) => accepted,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    if remaining(deadline).is_none() {
-                        let missing: Vec<usize> = (rank + 1..world).filter(|&r| streams[r].is_none()).collect();
-                        break Err(unavailable(format!("ranks {missing:?} did not connect to rank {rank} in time")));
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                    continue;
-                }
-                Err(e) => break Err(unavailable(format!("accept: {e}"))),
-            };
-            if stream.set_nonblocking(false).is_err() {
-                continue;
-            }
-            let theirs = match read_hello(&stream, deadline) {
-                Ok(hello) => hello,
-                // Not a rank of this format at all (a stray client): keep waiting for the real ones.
-                Err(_) => continue,
-            };
-            // Answer first, so that a mismatched peer learns what this side expects.
-            if (&stream).write_all(&welcome.encode()).is_err() {
-                continue;
-            }
-            let peer = theirs.rank as usize;
-            if let Some(why) = welcome.mismatch(&theirs) {
-                break Err(unavailable(format!("handshake with rank {peer} at {addr}: {why}")));
-            }
-            if theirs.welcome || peer <= rank || peer >= world || streams[peer].is_some() {
-                break Err(unavailable(format!("{addr} introduced itself as rank {peer} (welcome: {}) to rank {rank} of {world}", theirs.welcome)));
-            }
-            streams[peer] = Some((stream, addr));
-        };
+        let result = Self::rendezvous(rank, world, listener, options, deadline, streams);
         let restored = listener.set_nonblocking(false);
         result.and(restored.map_err(unavailable))
+    }
+
+    fn rendezvous(rank: usize, world: usize, listener: &TcpListener, options: &TcpOptions, deadline: Instant, streams: &mut Streams) -> Result<(), TpError> {
+        let welcome = options.hello(rank, world, true);
+        let mut greetings: Vec<Greeting> = Vec::new();
+        let mut refused: Option<io::Error> = None;
+        while streams[rank + 1..].iter().any(Option::is_none) {
+            if remaining(deadline).is_none() {
+                let missing: Vec<usize> = (rank + 1..world).filter(|&r| streams[r].is_none()).collect();
+                let why = refused.map_or(String::new(), |e| format!(" (last error of accept: {e})"));
+                return Err(unavailable(format!("ranks {missing:?} did not connect to rank {rank} in time{why}")));
+            }
+            let mut idle = true;
+            match listener.accept() {
+                Ok((stream, addr)) => {
+                    idle = false;
+                    if greetings.len() == MAX_GREETINGS {
+                        greetings.remove(0);
+                    }
+                    greetings.extend(Greeting::new(stream, addr));
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                // About the connection that was to be accepted (it is gone already) or about this
+                // moment (no descriptor left), not about the next one: the deadline is the bound.
+                Err(e) => refused = Some(e),
+            }
+            let mut at = 0;
+            while at < greetings.len() {
+                match greetings[at].poll() {
+                    Ok(None) if greetings[at].since.elapsed() < options.hello_timeout => at += 1,
+                    // A stray client: keep waiting for the real ones.
+                    Ok(None) | Err(_) => drop(greetings.remove(at)),
+                    Ok(Some(theirs)) => {
+                        idle = false;
+                        let Greeting { stream, addr, .. } = greetings.remove(at);
+                        if let Some(peer) = Self::admit(&welcome, &theirs, &stream, addr, streams)? {
+                            streams[peer] = Some((stream, addr));
+                        }
+                    }
+                }
+            }
+            if idle {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        Ok(())
+    }
+
+    /// Answers the hello of an accepted connection and returns the rank it belongs to, or `None`
+    /// if the connection broke before the answer was out.
+    fn admit(welcome: &Hello, theirs: &Hello, mut stream: &TcpStream, addr: SocketAddr, streams: &Streams) -> Result<Option<usize>, TpError> {
+        // Blocking from here on, for `put` and the receive thread. The answer goes out before
+        // anything is compared, so that a mismatched peer learns what this side expects.
+        if stream.set_nonblocking(false).and_then(|()| stream.write_all(&welcome.encode())).is_err() {
+            return Ok(None);
+        }
+        let (rank, peer) = (welcome.rank as usize, theirs.rank as usize);
+        if let Some(why) = welcome.mismatch(theirs) {
+            return Err(unavailable(format!("handshake with rank {peer} at {addr}: {why}")));
+        }
+        if theirs.welcome || peer <= rank || peer >= streams.len() || streams[peer].is_some() {
+            let world = streams.len();
+            return Err(unavailable(format!("{addr} introduced itself as rank {peer} (welcome: {}) to rank {rank} of {world}", theirs.welcome)));
+        }
+        Ok(Some(peer))
     }
 
     fn start(rank: usize, world: usize, options: &TcpOptions, streams: Vec<Option<(TcpStream, SocketAddr)>>) -> Result<TcpTransport, TpError> {
@@ -590,15 +676,16 @@ impl TcpTransport {
         };
         for (peer, entry) in streams.into_iter().enumerate() {
             let Some((stream, addr)) = entry else { continue };
-            let reader = stream
+            stream
                 .set_nodelay(true)
                 .and_then(|()| stream.set_write_timeout(Some(options.send_timeout)))
-                .and_then(|()| stream.try_clone())
                 .map_err(|e| unavailable(format!("rank {peer} at {addr}: {e}")))?;
+            let stream = Arc::new(stream);
+            let reader = Arc::clone(&stream);
             let (shared, mode, cpu) = (Arc::clone(&shared), options.recv, options.recv_cpu);
             let thread = std::thread::Builder::new()
                 .name(format!("sparkplug-tp-rx{peer}"))
-                .spawn(move || receive(shared, peer, reader, mode, cpu))
+                .spawn(move || receive(shared, peer, &reader, mode, cpu))
                 .map_err(|e| unavailable(format!("receive thread for rank {peer}: {e}")))?;
             transport.threads.push(thread);
             transport.connections[peer] = Some(Connection::new(addr, stream, options.channels));
@@ -694,6 +781,22 @@ impl TcpTransport {
         } else {
             Err(TpError::Unavailable(problems.join("; ")))
         }
+    }
+
+    /// Why nothing more arrives from `src`: it said goodbye, or its connection is gone.
+    #[cfg(feature = "rdma")]
+    pub(crate) fn ended(&self, src: usize) -> Option<TpError> {
+        let inbox = self.shared.inboxes.get(src)?.as_ref()?;
+        inbox.ended.load(SeqCst).then(|| inbox.error(src))
+    }
+
+    /// Why nothing reaches `dst` any more. Not a goodbye: a rank that closes in order still
+    /// receives until this one has said goodbye too.
+    #[cfg(feature = "rdma")]
+    pub(crate) fn gone(&self, dst: usize) -> Option<TpError> {
+        let inbox = self.shared.inboxes.get(dst)?.as_ref()?;
+        let goodbye = || matches!(*lock(&inbox.end), Some(End::Bye));
+        (inbox.ended.load(SeqCst) && !goodbye()).then(|| inbox.error(dst))
     }
 
     fn no_mailbox(&self, src: usize, dst: usize, channel: usize) -> TpError {

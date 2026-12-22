@@ -96,6 +96,31 @@ impl Geometry {
         shortlist_rows: 44_800,
     };
 
+    /// The tiny fixture of `sparkplug-format`, which the engine's tests run on a CPU: every kind
+    /// of tensor and sublayer of the model above, small.
+    pub const TINY_FIXTURE: Geometry = Geometry {
+        d_model: 64,
+        vocab: 512,
+        pattern: "M-*E",
+        gdp_heads: 4,
+        gdp_key_dim: 16,
+        gdp_value_dim: 8,
+        gdp_householder: 3,
+        gdp_conv_kernel: 4,
+        dsa_query_heads: 2,
+        dsa_head_dim: 32,
+        dsa_kv_dim: 32,
+        dsa_indexer_heads: 2,
+        dsa_indexer_dim: 16,
+        dsa_top_k: 16,
+        moe_experts: 8,
+        moe_top_k: 2,
+        moe_latent: 64,
+        moe_hidden: 128,
+        mlp_hidden: 128,
+        shortlist_rows: 256,
+    };
+
     /// The blocks of the trunk, in order.
     pub fn blocks(&self) -> Vec<Block> {
         let mut blocks: Vec<Block> = Vec::new();
@@ -146,10 +171,10 @@ impl Geometry {
         (q + k + v) as u64 * (self.gdp_conv_kernel as u64 - 1) * 2
     }
 
-    /// Bytes of one KV row of one DSA mixer: key and value as E4M3 codes and four FP32 scales
-    /// (CUDA_KERNELS.md K11).
+    /// Bytes of one KV row of one DSA mixer: key and value as E4M3 codes, each with one FP32
+    /// scale per 128 values: four scales for the 256 values of NemoChonk-Nano (CUDA_KERNELS.md K11).
     pub fn kv_row_bytes(&self) -> u64 {
-        2 * self.dsa_kv_dim as u64 + 4 * 4
+        2 * (self.dsa_kv_dim as u64 + 4 * self.dsa_kv_dim.div_ceil(128) as u64)
     }
 
     /// Bytes of one indexer key of one DSA mixer: FP8 codes and one FP32 scale.
@@ -299,6 +324,22 @@ pub enum MoeSplit {
     ExpertsById,
     /// Expert-parallel over the step's own routes: possible because both ranks run the router.
     ExpertsBalanced,
+}
+
+/// What the exchanges of a step carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exchanges {
+    /// As ADR-009 first had it: one sum for the update of a latent MoE, one row per slot in every
+    /// exchange of a draft step. [`projection`] has these figures, and a [`Plan`] unless it is
+    /// asked for the others.
+    AsWritten,
+    /// What [`crate::step`] found that a step needs to give the tokens of TP = 1:
+    ///
+    /// - the update of a latent MoE is **two** sums, `latent_up` and the shared expert. The engine
+    ///   rounds the first to BF16 before it adds the second; a rank that gets one sum of both cannot;
+    /// - the first draft step fuses and attends with every row of the window, because the engine does
+    ///   so before the verification says which row counts.
+    AsRun,
 }
 
 /// What one rank reads of a tensor, a record or a step, in bytes.
@@ -485,8 +526,18 @@ impl Tensor {
                 View { exact: ranges.iter().map(|&(_, len)| len).sum(), lines: line_bytes(ranges) }
             }
             Split::Columns => {
-                let ranges: Vec<(u64, u64)> =
-                    tile_planes(self.format, self.cols).iter().map(|&(offset, len)| (offset + rank as u64 * (len / 2), len / 2)).collect();
+                let groups = self.cols as u64 / 32;
+                let ranges: Vec<(u64, u64)> = tile_planes(self.format, self.cols)
+                    .iter()
+                    .enumerate()
+                    .map(|(plane, &(offset, len))| {
+                        // Codes are cut anywhere on a 16-column border; the scales and zero points
+                        // of a group that the cut goes through are needed on both sides.
+                        let (parts, per) = if plane == 0 { (2 * groups, len / (2 * groups)) } else { (groups, len / groups) };
+                        let (first, end) = if rank == 0 { (0, parts.div_ceil(2)) } else { (parts / 2, parts) };
+                        (offset + first * per, (end - first) * per)
+                    })
+                    .collect();
                 let tiles = (self.rows / TILE_ROWS) as u64;
                 View { exact: tiles * ranges.iter().map(|&(_, len)| len).sum::<u64>(), lines: tiles * line_bytes(ranges) }
             }
@@ -500,6 +551,11 @@ impl Tensor {
             Split::Rows(runs) => {
                 let per = if self.is_tiled() { TILE_ROWS as u64 } else { 1 };
                 runs.iter().filter(|r| !r.halved).map(|r| r.rows as u64 / per * self.unit_bytes(g)).sum()
+            }
+            // An odd number of 32-column groups: the scales and zero points of the middle one.
+            Split::Columns if (self.cols / 32) % 2 == 1 => {
+                let per_group: u64 = tile_planes(self.format, self.cols)[1..].iter().map(|&(_, len)| len / (self.cols as u64 / 32)).sum();
+                (self.rows / TILE_ROWS) as u64 * per_group
             }
             _ => 0,
         }
@@ -664,7 +720,7 @@ pub enum Site {
     DsaMixer,
     /// The routed experts' sum, before the latent norm.
     MoeLatent,
-    /// `latent_up` plus the shared expert: the block's update.
+    /// `latent_up` and the shared expert, which add up to the block's update ([`Exchanges`]).
     MoeUpdate,
     MlpUpdate,
     /// The head's candidates of both vocabulary halves.
@@ -724,7 +780,7 @@ pub struct StatePartition {
     pub gdp_slot_bytes: u64,
     /// A rank's half of it: what the follower mirrors to the leader on the 64-token grid.
     pub gdp_rank_bytes: u64,
-    /// The recurrent part of that half alone: ADR-009's "12.6 MB per slot".
+    /// The recurrent part of that half alone: the "12.6 MB per slot" ADR-009 first had.
     pub gdp_rank_recurrent_bytes: u64,
     /// KV row and indexer key of one token in all DSA mixers, the drafter's included. Both ranks hold them.
     pub kv_bytes_per_token: u64,
@@ -781,6 +837,7 @@ impl Footprint {
 pub struct Plan {
     pub geometry: Geometry,
     pub moe: MoeSplit,
+    pub exchanges: Exchanges,
     pub tensors: Vec<Tensor>,
 }
 
@@ -815,28 +872,49 @@ impl Plan {
     }
 
     pub fn new(geometry: Geometry, moe: MoeSplit) -> Plan {
-        let plan = Plan { geometry, moe, tensors: inventory(&geometry, moe) };
+        let plan = Plan { geometry, moe, exchanges: Exchanges::AsWritten, tensors: inventory(&geometry, moe) };
         plan.check();
         plan
     }
 
-    /// Every run of a row split is whole units of whole tiles, and a halved run is an even
-    /// number of them: no head is cut and no tile is shared.
+    /// The same split with the exchanges of [`Exchanges::AsRun`].
+    pub fn as_run(self) -> Plan {
+        Plan { exchanges: Exchanges::AsRun, ..self }
+    }
+
+    /// Every run of a row split is whole tiles and whole units, and the cut of a halved run lies
+    /// between two units and between two tiles: no head is cut and no tile is shared. (A unit
+    /// need not be whole tiles: a value head of the tiny fixture has 24 rows, half of its run 48.)
+    /// A column split cuts between two 16-column halves of a group, and a routed expert between
+    /// two blocks of the 64-value rotation its hidden units go through.
     fn check(&self) {
         for t in &self.tensors {
-            let Split::Rows(runs) = &t.split else { continue };
+            let runs = match &t.split {
+                Split::Rows(runs) => runs,
+                Split::Columns => {
+                    assert!(t.cols % 32 == 0, "{}: {} columns are not whole groups", t.role, t.cols);
+                    continue;
+                }
+                Split::Hidden => {
+                    assert!(self.geometry.moe_hidden % 128 == 0, "{}: half of {} hidden units is not whole blocks of 64", t.role, self.geometry.moe_hidden);
+                    continue;
+                }
+                _ => continue,
+            };
             let tile = if t.is_tiled() { TILE_ROWS } else { 1 };
             let mut next = 0;
             for run in runs {
                 assert_eq!(run.first, next, "{}: the runs do not tile the rows", t.role);
                 assert!(
-                    run.unit > 0 && run.unit % tile == 0 && run.first % tile == 0 && run.rows % run.unit == 0,
-                    "{}: a unit of {} rows is not whole tiles of a run of {}",
+                    run.unit > 0 && run.first % tile == 0 && run.rows % tile == 0 && run.rows % run.unit == 0,
+                    "{}: a run of {} rows from row {} is not whole tiles and whole units of {} rows",
                     t.role,
-                    run.unit,
-                    run.rows
+                    run.rows,
+                    run.first,
+                    run.unit
                 );
                 assert!(!run.halved || (run.rows / run.unit) % 2 == 0, "{}: {} units of {} rows cannot be cut in two", t.role, run.rows / run.unit, run.unit);
+                assert!(!run.halved || run.rows / 2 % tile == 0, "{}: half of a run of {} rows is not whole tiles", t.role, run.rows);
                 next = run.first + run.rows;
             }
             assert_eq!(next, t.rows, "{}: the runs do not cover the rows", t.role);
@@ -1030,6 +1108,11 @@ impl Plan {
             points.push(ExchangePoint { point, site, block, draft, collective, rows, width });
         };
         let rows = shape.rows();
+        // The sums that the update of a latent MoE carries, and the rows of the first draft step.
+        let (sums, fed) = match self.exchanges {
+            Exchanges::AsWritten => (1, shape.slots),
+            Exchanges::AsRun => (2, rows),
+        };
         for b in g.blocks() {
             let site = if b.mixer == Mixer::Gdp { Site::GdpMixer } else { Site::DsaMixer };
             push(site, Some(b.index), None, Collective::AllReduce, rows, g.d_model);
@@ -1038,17 +1121,18 @@ impl Plan {
                 Ffn::DenseMlp => push(Site::MlpUpdate, Some(b.index), None, Collective::AllReduce, rows, g.d_model),
                 Ffn::LatentMoe => {
                     push(Site::MoeLatent, Some(b.index), None, Collective::AllReduce, rows, g.moe_latent);
-                    push(Site::MoeUpdate, Some(b.index), None, Collective::AllReduce, rows, g.d_model);
+                    push(Site::MoeUpdate, Some(b.index), None, Collective::AllReduce, rows, sums * g.d_model);
                 }
             }
         }
         // A candidate is a token id and a logit.
         push(Site::HeadCandidates, None, None, Collective::AllGather, rows, 2 * CANDIDATES);
         for d in 0..shape.drafts {
-            push(Site::Eagle, None, Some(d), Collective::AllReduce, shape.slots, g.d_model);
-            push(Site::DraftMixer, None, Some(d), Collective::AllReduce, shape.slots, g.d_model);
+            let window = if d == 0 { fed } else { shape.slots };
+            push(Site::Eagle, None, Some(d), Collective::AllReduce, window, g.d_model);
+            push(Site::DraftMixer, None, Some(d), Collective::AllReduce, window, g.d_model);
             push(Site::DraftLatent, None, Some(d), Collective::AllReduce, shape.slots, g.moe_latent);
-            push(Site::DraftUpdate, None, Some(d), Collective::AllReduce, shape.slots, g.d_model);
+            push(Site::DraftUpdate, None, Some(d), Collective::AllReduce, shape.slots, sums * g.d_model);
             push(Site::DraftCandidates, None, Some(d), Collective::AllGather, shape.slots, 2 * CANDIDATES);
         }
         points
@@ -1085,7 +1169,8 @@ impl Plan {
         // The graph with the most points: every draft step present.
         let widest = StepShape { name: "window", slots: 1, drafts: 2, head: Head::Screen, context: 0 };
         let points = self.exchange_points(&widest);
-        let areas: u64 = points.iter().map(|p| 4 * p.width as u64 * if p.draft.is_some() { d.max_draft_rows } else { d.max_rows } as u64).sum();
+        // An exchange with a row for each token of the window, or with one per slot.
+        let areas: u64 = points.iter().map(|p| 4 * p.width as u64 * if p.rows == widest.rows() { d.max_rows } else { d.max_draft_rows } as u64).sum();
         (crate::collective::BANKS as u64 * (2 * areas + 16 * points.len() as u64) + 16).div_ceil(4096) * 4096
     }
 
@@ -1173,6 +1258,9 @@ impl Plan {
                 Split::ExpertsById => hash.word(4),
                 Split::ExpertsBalanced => hash.word(5),
             }
+        }
+        if self.exchanges == Exchanges::AsRun {
+            hash.word(6);
         }
         hash.0
     }
@@ -1451,17 +1539,25 @@ mod tests {
     /// by both only where the plan says so.
     #[test]
     fn the_two_views_of_every_tensor_cover_it() {
-        for moe in [MoeSplit::Hidden, MoeSplit::ExpertsById, MoeSplit::ExpertsBalanced] {
-            let plan = Plan::new(Geometry::NEMOCHONK_NANO, moe);
+        let geometries = [Geometry::NEMOCHONK_NANO, Geometry::TINY_FIXTURE];
+        for (geometry, moe) in geometries.iter().flat_map(|&g| [MoeSplit::Hidden, MoeSplit::ExpertsById, MoeSplit::ExpertsBalanced].map(|moe| (g, moe))) {
+            let plan = Plan::new(geometry, moe);
             let g = &plan.geometry;
             for t in &plan.tensors {
                 let (v0, v1) = (t.view(0, g), t.view(1, g));
                 let both = t.both(g);
                 assert_eq!(v0.exact, v1.exact, "{}: the ranks read the same amount", t.role);
                 assert!(v0.lines >= v0.exact && v1.lines >= v1.exact, "{}", t.role);
+                // A tile is padded to whole lines, and nobody reads the padding of a column split.
+                // The widths of NemoChonk-Nano need none.
+                let padding = match t.split {
+                    Split::Columns => (t.rows / TILE_ROWS) as u64 * (t.unit_bytes(g) - tile_planes(t.format, t.cols).iter().map(|&(_, len)| len).sum::<u64>()),
+                    _ => 0,
+                };
+                assert!(padding == 0 || geometry == Geometry::TINY_FIXTURE, "{}", t.role);
                 match &t.split {
                     Split::ExpertsBalanced => assert_eq!(v0.exact, t.bytes, "{}", t.role),
-                    _ => assert_eq!(v0.exact + v1.exact - both, t.bytes, "{}", t.role),
+                    _ => assert_eq!(v0.exact + v1.exact - both + padding, t.bytes, "{}", t.role),
                 }
                 if let Split::Rows(_) = &t.split {
                     // Every row belongs to rank 0, to rank 1 or to both, and the ranges say which.
@@ -1563,14 +1659,14 @@ mod tests {
         assert_eq!((ledger.launches, ledger.exchanges, ledger.payload_bytes), (526, 111, 2_994_688));
         close(ledger.tp1_ms(PRACTICAL_GB_S), 19.31, 0.006, "SPEC.md §4.3 step");
 
-        // What both ranks read in full: ADR-009's list, 245.6 MB to the byte …
+        // What both ranks read in full: the first ADR-009's list, 245.6 MB to the byte …
         let rescore = state("head.lm (rescore)");
         assert_eq!(ledger.both_bytes() - rescore, 245_626_152.0);
-        close((ledger.both_bytes() - rescore) / MB, 245.7, 0.1, "ADR-009: read in full by both ranks");
-        // … and the rescore, which ADR-009 halves and which cannot be halved without an exchange.
+        close((ledger.both_bytes() - rescore) / MB, 245.7, 0.1, "the first ADR-009: read in full by both ranks");
+        // … and the rescore, which it halved and which cannot be halved without an exchange.
         let rank = ledger.rank_bytes(0, Accounting::Exact);
         assert_eq!(rank, ledger.rank_bytes(1, Accounting::Exact));
-        close((rank - rescore / 2.0) / MB, 2_147.7, 0.06, "ADR-009: MB a rank streams");
+        close((rank - rescore / 2.0) / MB, 2_147.7, 0.06, "the first ADR-009: MB a rank streams");
         close(rank / MB, 2_149.4, 0.06, "MB a rank streams, with the whole rescore");
 
         // The same step in the terms of the projection.
@@ -1579,7 +1675,7 @@ mod tests {
         close(step.tp2_mb(), adr.tp2_mb() + rescore / 2.0 / MB, 0.06, "TP = 2 MB");
         assert_eq!((step.launches, step.exchanges, step.payload_bytes), (adr.launches, adr.exchanges, adr.payload_bytes));
         close(step.tokens_per_step, adr.tokens_per_step, 0.0005, "tokens per step");
-        close(ledger.tp2_ms(Accounting::Exact, PRACTICAL_GB_S, &LINK), 12.18, 0.015, "ADR-009: TP = 2 step");
+        close(ledger.tp2_ms(Accounting::Exact, PRACTICAL_GB_S, &LINK), 12.18, 0.015, "the first ADR-009: TP = 2 step");
     }
 
     #[test]
@@ -1604,7 +1700,7 @@ mod tests {
         }
     }
 
-    /// What the whole-line rule adds to ADR-009's figure, and where.
+    /// What the whole-line rule adds to the exact bytes, and where.
     #[test]
     fn whole_lines_cost_a_rank_32_mb_per_k2_step() {
         let plan = Plan::nemochonk_nano();
@@ -1701,7 +1797,7 @@ mod tests {
         assert_eq!((count(&k2, Site::GdpMixer), count(&k2, Site::DsaMixer), count(&k2, Site::MlpUpdate)), (32, 8, 4));
         assert_eq!((count(&k2, Site::MoeLatent), count(&k2, Site::MoeUpdate), count(&k2, Site::HeadCandidates)), (28, 28, 1));
         assert_eq!((count(&k2, Site::Eagle), count(&k2, Site::DraftCandidates)), (2, 2));
-        // ADR-009: 72 × 36,864 + 28 × 9,216 + 1,536 + 2 × 40,448 B.
+        // ADR-009 first had 72 × 36,864 + 28 × 9,216 + 1,536 + 2 × 40,448 B.
         let bytes = |points: &[ExchangePoint]| points.iter().map(|p| p.bytes()).sum::<u64>();
         assert_eq!(bytes(&k2), 72 * 36_864 + 28 * 9_216 + 1_536 + 2 * 40_448);
         assert_eq!((bytes(&k0), bytes(&plan.exchange_points(&StepShape::C8_K0))), (971_264, 7_770_112));
@@ -1725,16 +1821,53 @@ mod tests {
         assert_eq!(draft, DRAFT_STEP_LAUNCHES);
     }
 
+    /// What [`crate::step`] needs on top of the exchanges that ADR-009 first had: the same points
+    /// in the same order, some of them wider.
+    #[test]
+    fn the_exchanges_as_run_carry_two_sums_and_the_window_of_the_first_draft() {
+        let (written, run) = (Plan::nemochonk_nano(), Plan::nemochonk_nano().as_run());
+        let points = written.exchange_points(&StepShape::C1_K2);
+        let wider = run.exchange_points(&StepShape::C1_K2);
+        assert_eq!(points.len(), wider.len());
+        for (a, b) in points.iter().zip(&wider) {
+            assert_eq!((a.point, a.site, a.block, a.draft, a.collective), (b.point, b.site, b.block, b.draft, b.collective));
+            let factor = match (a.site, a.draft) {
+                (Site::MoeUpdate | Site::DraftUpdate, _) => 2,
+                (Site::Eagle | Site::DraftMixer, Some(0)) => 3,
+                _ => 1,
+            };
+            assert_eq!(b.bytes(), factor * a.bytes(), "{:?} of draft {:?}", a.site, a.draft);
+        }
+        let bytes = |plan: &Plan, shape: &StepShape| plan.exchange_points(shape).iter().map(|p| p.bytes()).sum::<u64>();
+        // A sum more in 28 blocks and in both draft steps, and two rows more twice in the first.
+        assert_eq!(bytes(&run, &StepShape::C1_K2), 2_994_688 + 28 * 36_864 + 2 * 12_288 + 2 * 24_576);
+        assert_eq!(bytes(&run, &StepShape::C1_K2), 4_100_608);
+        assert_eq!((bytes(&run, &StepShape::C1_K0), bytes(&run, &StepShape::C8_K0)), (1_315_328, 10_522_624));
+        assert_eq!((run.ledger(&StepShape::C1_K2).payload_bytes, written.ledger(&StepShape::C1_K2).payload_bytes), (4_100_608, 2_994_688));
+        // Nothing moves on either rank but the mailboxes, and a peer with the other exchanges is another plan.
+        assert_eq!((&run.tensors, run.state()), (&written.tensors, written.state()));
+        // 28 areas of 16 rows, two of 2 rows, and 14 rows more in the two of the first draft; two
+        // banks, to send and to receive.
+        assert_eq!(run.exchange_window_bytes(&Deployment::DEFAULT), 62_812_160 + 4 * (28 * 16 + 2 * 2 + 2 * 14) * 12_288);
+        // A draft for each of eight slots, as the engine's batches make since 2026-12-22, adds 6 rows to
+        // what carries a row per slot: latent sum, two sums and candidates, and the second Eagle and mixer.
+        let eight = Deployment { max_draft_rows: 8, ..Deployment::DEFAULT };
+        let more = 4 * 6 * (2 * (3_072 + 24_576 + 512) + 2 * 12_288);
+        assert_eq!(run.exchange_window_bytes(&eight), (run.exchange_window_bytes(&Deployment::DEFAULT) + more).next_multiple_of(4096));
+        assert_eq!(run.exchange_window_bytes(&eight), 88_346_624);
+        assert_ne!(run.digest(), written.digest());
+    }
+
     #[test]
     fn state_is_cut_by_head_or_kept_on_both_ranks() {
         let plan = Plan::nemochonk_nano();
         let s = plan.state();
         assert_eq!((s.gdp_recurrent_per_mixer, s.gdp_conv_per_mixer, s.gdp_slot_bytes), (786_432, 101_376, 28_409_856));
         // A rank's half of the GDP state is 14.2 MB with the convolution windows that a
-        // checkpoint record holds (ARCHITECTURE.md §8: 887,808 B per mixer). ADR-009 mirrors
-        // "12.6 MB per slot": the recurrent part alone.
+        // checkpoint record holds (ARCHITECTURE.md §8: 887,808 B per mixer). ADR-009 first
+        // mirrored "12.6 MB per slot": the recurrent part alone.
         assert_eq!((s.gdp_rank_bytes, s.gdp_rank_recurrent_bytes), (14_204_928, 12_582_912));
-        close(s.gdp_rank_recurrent_bytes as f64 * 8.0 / 98e9 * 1e3, 1.03, 0.005, "ADR-009: ms of one rail per checkpoint");
+        close(s.gdp_rank_recurrent_bytes as f64 * 8.0 / 98e9 * 1e3, 1.03, 0.005, "ms of one rail for the recurrent part");
         close(s.gdp_rank_bytes as f64 * 8.0 / 98e9 * 1e3, 1.16, 0.005, "ms of one rail per whole half");
         assert_eq!(s.kv_bytes_per_token, 5_940);
     }
@@ -1749,7 +1882,7 @@ mod tests {
             // Ten scans per step: eight DSA mixers and the drafter's, twice.
             close(scan / MB, scan_mb, 0.05, "MB of indexer keys per rank");
             assert_eq!(scan, 10.0 * context as f64 * 132.0);
-            // ADR-009 halves the rescore; with that its figures follow.
+            // The first ADR-009 halved the rescore; with that its figures follow.
             let rescore = ledger.entries.iter().find(|e| e.name == "head.lm (rescore)").unwrap().tp1;
             let ms = ledger.tp2_ms(Accounting::Exact, PRACTICAL_GB_S, &LINK) - rescore / 2.0 / MB / PRACTICAL_GB_S;
             close(ledger.shape.tokens_per_step() * 1e3 / ms, adr_tps, 0.06, &format!("tok/s at {context} tokens"));
@@ -1796,6 +1929,45 @@ mod tests {
         assert_ne!(cut.digest(), a.digest());
         // Pinned: a change of the plan must be a decision.
         assert_eq!(format!("{:016x}", a.digest()), "8eb5634589238883");
+    }
+
+    /// The plan of the tiny fixture, whose heads are smaller than a tile and whose `gdp.o_proj`
+    /// has one group of columns: the cut lies between heads and between tiles all the same.
+    #[test]
+    fn the_plan_of_the_tiny_fixture_cuts_between_heads_and_between_tiles() {
+        let plan = Plan::new(Geometry::TINY_FIXTURE, MoeSplit::Hidden);
+        let g = &plan.geometry;
+        assert_eq!((g.blocks().len(), g.gdp_parts(), g.kv_row_bytes(), g.indexer_key_bytes()), (2, [64, 192, 96, 32], 72, 20));
+        let wqkv = plan.tensor("gdp.wqkv_gate");
+        assert_eq!(wqkv.rank_rows(0), [0..32, 64..160, 256..304, 352..368]);
+        assert_eq!(wqkv.rank_rows(1), [32..64, 160..256, 304..352, 368..384]);
+        let o_proj = plan.tensor("gdp.o_proj");
+        // One group: 256 B of codes per tile are cut, 32 B of scales and 8 B of zero points are not.
+        assert_eq!((o_proj.bytes, o_proj.both(g)), (4 * 384, 4 * 40));
+        for rank in 0..RANKS {
+            assert_eq!(o_proj.view(rank, g), View { exact: 4 * (128 + 40), lines: 4 * (128 + 128) }, "rank {rank}");
+        }
+        assert_eq!(o_proj.rank_columns(1), 16..32);
+        let points = |drafts| plan.exchange_points(&StepShape { name: "fixture", slots: 1, drafts, head: Head::Full, context: 0 });
+        assert_eq!((points(0).len(), points(2).len()), (6, 16));
+        assert_ne!(plan.digest(), Plan::nemochonk_nano().digest());
+    }
+
+    #[test]
+    #[should_panic(expected = "gdp.wqkv_gate: half of a run of 48 rows is not whole tiles")]
+    fn a_cut_inside_a_tile_is_refused() {
+        // Four queries of 12 rows: the cut lies between two heads, at row 24.
+        let mut odd = Geometry::TINY_FIXTURE;
+        odd.gdp_key_dim = 12;
+        let _ = Plan::new(odd, MoeSplit::Hidden);
+    }
+
+    #[test]
+    #[should_panic(expected = "moe.experts: half of 64 hidden units is not whole blocks of 64")]
+    fn a_cut_inside_a_block_of_the_rotation_is_refused() {
+        let mut narrow = Geometry::TINY_FIXTURE;
+        narrow.moe_hidden = 64;
+        let _ = Plan::new(narrow, MoeSplit::Hidden);
     }
 
     #[test]

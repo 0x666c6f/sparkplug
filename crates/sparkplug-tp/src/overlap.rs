@@ -1,7 +1,7 @@
 //! The ConnectX-7 timing and overlap simulator: what the exchanges of a TP = 2 step cost when
 //! the kernels of the two ranks and the link between them are put on one time axis.
 //!
-//! [`crate::projection`] prices an exchange at a flat mean (ADR-009: 11.9 µs) and adds it 111
+//! [`crate::projection`] prices an exchange at a flat mean (11.9 µs) and adds it 111
 //! times. That is the right first number and the wrong shape: an exchange costs a rank only
 //! the time it *waits*, and a rank waits only when it reaches the consuming kernel before the
 //! peer's partial has arrived. Here a step is a [`Program`] — per rank the kernels between
@@ -14,7 +14,7 @@
 //!   the schedule it was written for. The two agree to the picosecond.
 //!
 //! Two schedules ([`Schedule`]): the launch list of TP = 1 with every exchange waited for by
-//! the next kernel, which is ADR-009 as written, and the same launches reordered inside a
+//! the next kernel, as ADR-009 first had it, and the same launches reordered inside a
 //! latent MoE block so that what does not need a sum runs while that sum is on the wire.
 //!
 //! What the figures are: a kernel takes `bytes ÷ bandwidth + launches × 2.5 µs`, the step model
@@ -66,7 +66,7 @@ pub fn roce_v2_payload_share(mtu: u32, vlan: bool) -> f64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Schedule {
     /// The launch list of TP = 1: the kernel after a producing kernel is the consumer, so a
-    /// rank waits at every exchange. ADR-009 as written.
+    /// rank waits at every exchange. ADR-009 as first written.
     Blocking,
     /// The same launches, reordered inside a latent MoE block: the routed path (router,
     /// `latent_down`, routed experts) needs the shortcut read only, which the block's first
@@ -557,12 +557,15 @@ pub fn sampled(plan: &Plan, shape: &StepShape, sampling: &Sampling, mut perturb:
 }
 
 /// The base time of the link, in µs, up to which the TP = 2 step of `shape` takes less than
-/// `target_ms`; 0 if it does not even without a base time. Found by bisection on the
-/// recurrence, because an exchange stops hiding once the link takes longer than the work in
-/// front of it. `[ESTIMATE]`
+/// `target_ms`; 0 if it does not even without a base time. `[ESTIMATE]`
 pub fn base_us_at(plan: &Plan, shape: &StepShape, schedule: Schedule, accounting: Accounting, machine: &Machine, bits_per_s: f64, target_ms: f64) -> f64 {
     let program = Program::new(plan, shape, schedule, accounting, machine);
-    let step_ms = |base_ps: Ps| run(&program, Wire { base_ps, bits_per_s }, 4).step_ms();
+    greatest_base_us(target_ms, |base_ps| run(&program, Wire { base_ps, bits_per_s }, 4).step_ms())
+}
+
+/// The base time, in µs, up to which `step_ms` of it is less than `target_ms`. Found by bisection,
+/// because an exchange stops hiding once the link takes longer than the work in front of it.
+pub(crate) fn greatest_base_us(target_ms: f64, step_ms: impl Fn(Ps) -> f64) -> f64 {
     // The step grows with the base time: bisect between no link time and 10 ms.
     let (mut low, mut high) = (0u64, 10_000_000_000u64);
     if step_ms(low) >= target_ms {
@@ -751,8 +754,8 @@ mod tests {
         close(100.0 * roce_v2_payload_share(1_024, true), 92.3, 0.05, "Gb/s per rail at a 1,024-byte path MTU");
     }
 
-    /// The schedule of ADR-009, with balanced ranks: every exchange is waited for in full, and
-    /// the step is the ADR's figure less its allowance for skew.
+    /// The schedule ADR-009 first had, with balanced ranks: every exchange is waited for in full,
+    /// and the step is the figure it gave less its allowance for skew.
     #[test]
     fn the_blocking_schedule_is_adr_009_without_its_skew_allowance() {
         let plan = Plan::nemochonk_nano();
@@ -775,10 +778,10 @@ mod tests {
             close(lines.step_ms(), lines_ms, 0.001, shape.name);
             close(lines.tokens_per_second(&shape), lines_tps, 0.06, shape.name);
         }
-        // The exchanges of a K = 2 step at c1: 1.21 ms; ADR-009 says 1.32 ms with 1 µs of skew each.
+        // The exchanges of a K = 2 step at c1: 1.21 ms; ADR-009 first said 1.32 ms, with 1 µs of skew each.
         let t = steady(&plan, &StepShape::C1_K2, Schedule::Blocking, Accounting::Exact, &GB10, link(), 1);
         close(t.exchange_ms(), 1.210, 0.001, "exchanges of a K = 2 step");
-        close(projection::c1_k2().exchange_ms(&LINK) - t.exchange_ms(), 0.111, 0.001, "the skew allowance of ADR-009");
+        close(projection::c1_k2().exchange_ms(&LINK) - t.exchange_ms(), 0.111, 0.001, "the first ADR-009's allowance for skew");
         // Without a link the two ranks never wait: the step is the work of one.
         let free = steady(&plan, &StepShape::C1_K2, Schedule::Blocking, Accounting::Exact, &GB10, Wire::INSTANT, 1);
         assert_eq!((free.waits, free.waited_ps), ([0; RANKS], [0; RANKS]));
@@ -893,7 +896,7 @@ mod tests {
         assert!(jittered(40.0) > 115.0, "±40 µs of jitter: {}", jittered(40.0));
     }
 
-    /// Kernel times that vary: what ADR-009's flat allowance of 1 µs per exchange stands for.
+    /// Kernel times that vary: what the first ADR-009's flat allowance of 1 µs per exchange stood for.
     #[test]
     fn jitter_costs_less_than_a_flat_allowance_until_it_nears_the_link_time() {
         let (plan, shape) = (Plan::nemochonk_nano(), StepShape::C1_K2);
@@ -911,7 +914,7 @@ mod tests {
             assert!(extra(20.0) > 300.0, "{schedule:?}: {}", extra(20.0));
             assert!(extra(1.0) < extra(5.0) && extra(5.0) < extra(10.0) && extra(10.0) < extra(20.0));
         }
-        // The allowance of ADR-009 for the blocking schedule is met at about ±8 µs.
+        // For the blocking schedule that allowance is met at about ±8 µs.
         let quiet = step(Schedule::Blocking, 0.0);
         assert!((step(Schedule::Blocking, 7.0) - quiet) * 1e3 < 111.0 && (step(Schedule::Blocking, 10.0) - quiet) * 1e3 > 111.0);
         // One Spark that is 2 % slower all the time costs 1 %: the pair moves at the mean.
@@ -970,9 +973,57 @@ mod tests {
             close(break_even_base_us(&plan, &shape, Schedule::Blocking, Accounting::Lines, &GB10, 98e9), blocking, 0.1, shape.name);
             close(break_even_base_us(&plan, &shape, Schedule::Overlapped, Accounting::Lines, &GB10, 98e9), overlapped, 0.1, shape.name);
         }
-        // With exact bytes and the blocking schedule this is ADR-009's 76.2 µs per exchange, less the payload.
+        // With exact bytes and the blocking schedule this is the first ADR-009's 76.2 µs per exchange, less the payload.
         let exact = break_even_base_us(&plan, &shape, Schedule::Blocking, Accounting::Exact, &GB10, 98e9);
         close(exact + 2_994_688.0 * 8.0 / 98e3 / 111.0, projection::c1_k2().break_even_exchange_us(PRACTICAL_GB_S), 0.2, "break-even per exchange");
+    }
+
+    /// The tables of ADR-009, whose exchanges carry two sums behind a latent MoE: whole lines, with
+    /// the launch order of TP = 1 and with the one that hides exchanges.
+    #[test]
+    fn the_tables_of_adr_009() {
+        let plan = Plan::nemochonk_nano().as_run();
+        let both = [Schedule::Blocking, Schedule::Overlapped];
+        let step = |shape: &StepShape, gb_per_s: f64, link: &LinkModel| {
+            both.map(|s| steady(&plan, shape, s, Accounting::Lines, &Machine { gb_per_s, ..GB10 }, Wire::from_model(link), 16).step_ms())
+        };
+        let check = |ms: f64, tokens: f64, want: (f64, f64), what: &str| {
+            close(ms, want.0, 0.006, what);
+            close(tokens * 1e3 / ms, want.1, 0.06, what);
+        };
+        // The second row has the live acceptance of 52.71%. ms and tok/s of TP = 1, then of both orders.
+        for (shape, gb_per_s, tokens, one, two) in [
+            (StepShape::C1_K2, 225.0, 2.143, (19.31, 111.0), [(12.31, 174.1), (11.68, 183.5)]),
+            (StepShape::C1_K2, 225.0, 2.054, (19.31, 106.4), [(12.31, 166.8), (11.68, 175.9)]),
+            (StepShape::C1_K2, 273.0, 2.143, (16.15, 132.7), [(10.61, 202.0), (9.97, 214.8)]),
+            (StepShape::C1_K0, 225.0, 1.0, (15.14, 66.1), [(9.66, 103.5), (9.14, 109.4)]),
+            (StepShape::C8_K0, 225.0, 8.0, (25.93, 308.5), [(16.28, 491.5), (15.51, 515.8)]),
+        ] {
+            check(plan.ledger(&shape).tp1_ms(gb_per_s), tokens, one, "TP = 1");
+            for (ms, want) in step(&shape, gb_per_s, &LINK).into_iter().zip(two) {
+                check(ms, tokens, want, shape.name);
+            }
+        }
+        let k2 = StepShape::C1_K2;
+        for (link, two) in [(LINK_FAST, [(11.67, 183.7), (11.35, 188.8)]), (LINK_SLOW, [(14.23, 150.6), (12.56, 170.6)])] {
+            for (ms, want) in step(&k2, 225.0, &link).into_iter().zip(two) {
+                check(ms, 2.143, want, "another link");
+            }
+        }
+        for (schedule, base_us) in both.into_iter().zip([71.8, 114.2]) {
+            close(break_even_base_us(&plan, &k2, schedule, Accounting::Lines, &GB10, 98e9), base_us, 0.1, "break-even");
+        }
+        for (shape, rate, margins) in [(k2, 165.0, [14.8, 34.4]), (StepShape::C1_K0, 90.0, [23.1, 47.6])] {
+            for (schedule, base_us) in both.into_iter().zip(margins) {
+                let found = base_us_for_rate(&plan, &shape, schedule, Accounting::Lines, &GB10, 98e9, rate);
+                close(found, base_us, 0.1, "gate G-T3");
+            }
+        }
+        for (context, two) in [(131_072, [164.2, 172.6]), (524_288, [139.6, 145.6])] {
+            for (ms, want) in step(&StepShape { context, ..k2 }, 225.0, &LINK).into_iter().zip(two) {
+                close(2.143e3 / ms, want, 0.06, "a long context");
+            }
+        }
     }
 
     /// Gate G-T3 of ADR-009 (c1: `speculative` ≥ 165 tok/s, `lossless_k0` ≥ 90 tok/s) in terms
@@ -1072,6 +1123,6 @@ mod tests {
         close(overlapped, 10.95, 0.01, "as built, overlapped");
         close(1e3 / overlapped, 91.4, 0.1, "as built, overlapped, tok/s");
         // The formula of the projection, with its skew allowance and exact bytes, on the same build.
-        close(projection::as_built_tp2_ms(&projection::c1_k0(), 16.4, 12.7, &LINK), 11.52, 0.01, "ADR-009's formula on today's build");
+        close(projection::as_built_tp2_ms(&projection::c1_k0(), 16.4, 12.7, &LINK), 11.52, 0.01, "the first ADR-009's formula on M1's build");
     }
 }

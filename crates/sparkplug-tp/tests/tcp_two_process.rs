@@ -8,7 +8,7 @@ use sparkplug_tp::allreduce::{self, Algorithm, CHANNELS_PER_POINT};
 use sparkplug_tp::collective::{self, Collectives, Op};
 use sparkplug_tp::tcp::{wire, RecvMode, TcpOptions, TcpTransport};
 use sparkplug_tp::{TpError, Transport};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -364,4 +364,47 @@ fn a_reduce_scatter_sends_half_the_bytes_of_an_all_reduce() {
     body(&t);
     t.close(WAIT).unwrap();
     peer.passed();
+}
+
+/// `accept` fails while a process has no descriptor left, and the connection stays in the queue:
+/// the rendezvous goes on when one is free again, and one is enough. The limit is one of the
+/// process, so this time the second process is rank 0 and the test is rank 1.
+#[test]
+fn a_leader_that_runs_out_of_descriptors_accepts_when_it_has_one_again() {
+    const TEST: &str = "a_leader_that_runs_out_of_descriptors_accepts_when_it_has_one_again";
+    if let Some(test) = rank_one_of(TEST) {
+        let listener = listen();
+        let mut line = std::net::TcpStream::connect(test).unwrap();
+        // SAFETY: `limit` is a live `rlimit`, which both calls only read or fill.
+        unsafe {
+            let mut limit: libc::rlimit = std::mem::zeroed();
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+            limit.rlim_cur = 64;
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+        }
+        let mut held = Vec::new();
+        while let Ok(file) = std::fs::File::open("/dev/null") {
+            held.push(file);
+        }
+        assert_eq!(listener.try_clone().unwrap_err().raw_os_error(), Some(libc::EMFILE), "no descriptor is left for `accept` either");
+        line.write_all(&listener.local_addr().unwrap().port().to_le_bytes()).unwrap();
+        let t = std::thread::scope(|scope| {
+            let leader = scope.spawn(|| TcpTransport::leader(&listener, &options(1, 1)));
+            // The other rank has connected and sent its hello by now.
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!leader.is_finished(), "{:?}", leader.join().unwrap());
+            drop(held.pop());
+            leader.join().unwrap().unwrap()
+        });
+        return t.close(WAIT).unwrap();
+    }
+    let ours = listen();
+    let leader = Peer::spawn(TEST, ours.local_addr().unwrap());
+    let (mut line, _) = ours.accept().unwrap();
+    let mut port = [0u8; 2];
+    line.read_exact(&mut port).unwrap();
+    let t = TcpTransport::follower(SocketAddr::from(([127, 0, 0, 1], u16::from_le_bytes(port))), &options(1, 1)).unwrap();
+    let closed = t.close(WAIT);
+    leader.passed();
+    closed.unwrap();
 }
