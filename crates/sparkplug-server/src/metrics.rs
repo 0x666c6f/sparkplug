@@ -128,12 +128,6 @@ impl ServerMetrics {
     }
 }
 
-/// The git revision the binary was built from: `SPARKPLUG_GIT_SHA` at build time.
-pub const GIT_SHA: &str = match option_env!("SPARKPLUG_GIT_SHA") {
-    Some(sha) => sha,
-    None => "unknown",
-};
-
 struct Page(String);
 
 impl Page {
@@ -183,7 +177,7 @@ pub(crate) fn render(s: &AppState) -> String {
             format!(
                 "{{version=\"{}\",git_sha=\"{}\",arch=\"{}\",recipe=\"{}\",artifact_uuid=\"{}\"}}",
                 env!("CARGO_PKG_VERSION"),
-                label(GIT_SHA),
+                label(&cfg.git_sha),
                 info.arch.name(),
                 info.recipe.name(),
                 label(&cfg.artifact_uuid)

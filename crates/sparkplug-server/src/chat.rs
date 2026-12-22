@@ -19,6 +19,7 @@ use axum::response::{IntoResponse, Response};
 use sparkplug_core::engine::request::RequestState;
 use sparkplug_core::engine::{Event, FinishReason, GenerateRequest, Generation, TokenLogprobs};
 use sparkplug_core::ids::TokenId;
+use sparkplug_core::telemetry::TraceContext;
 use sparkplug_core::{CachePolicy, EngineError, Health, Rejected, Tokenizer};
 
 use crate::conn::{self, Conn};
@@ -32,7 +33,7 @@ use crate::places::Further;
 use crate::prompt::{token_text, Conversation, Prompt, Start};
 use crate::schema::{ChatRequest, Common};
 use crate::stop::StopMatcher;
-use crate::{AppState, ReasoningField, StreamGranularity};
+use crate::{AppState, ReasoningField, StreamGranularity, CALLER};
 
 /// A fresh 64-bit value: request ids, tool-call ids, and the sampling seed of a request that
 /// gives none.
@@ -430,6 +431,8 @@ pub(crate) struct Meta {
     pub created: u64,
     pub model: String,
     pub fingerprint: String,
+    /// The trace of the caller, for the request log.
+    pub trace_id: Option<String>,
 }
 
 impl Meta {
@@ -835,6 +838,7 @@ impl Run {
         tracing::info!(
             target: "sparkplug::request",
             id = %self.meta.id,
+            trace_id = self.meta.trace_id,
             model = %self.meta.model,
             stream = self.stream,
             choices = self.choices.len(),
@@ -876,6 +880,7 @@ impl Run {
         tracing::warn!(
             target: "sparkplug::request",
             id = %self.meta.id,
+            trace_id = self.meta.trace_id,
             model = %self.meta.model,
             stream = self.stream,
             outcome = outcome.name(),
@@ -901,6 +906,7 @@ impl Run {
         tracing::info!(
             target: "sparkplug::request",
             id = %self.meta.id,
+            trace_id = self.meta.trace_id,
             model = %self.meta.model,
             stream = self.stream,
             outcome = outcome.name(),
@@ -1001,15 +1007,18 @@ pub(crate) async fn read<T: Send + 'static>(
     read.await.unwrap_or_else(|e| Err(e.try_into_panic().map_or_else(|e| ApiError::internal(format!("reading the request: {e}")), bug)))
 }
 
-/// Submits a request; `Err` is the response of one that never ran.
-async fn start<S: Shape>(s: &AppState, asked: Asked<S>) -> Result<(Run, S), ApiError> {
-    let Asked { shape, model, stream, prompts, logit_bias, n, prediction, reading } = asked;
+/// Submits a request; `Err` is the response of one that never ran. `caller` is the span of the
+/// client's trace that made the request.
+async fn start<S: Shape>(s: &AppState, caller: Option<TraceContext>, asked: Asked<S>) -> Result<(Run, S), ApiError> {
+    let Asked { shape, model, stream, mut prompts, logit_bias, n, prediction, reading } = asked;
+    prompts.iter_mut().for_each(|p| p.trace = caller);
     let mut ids = fresh_seed();
     let meta = Meta {
         id: format!("{}{}", S::ID, random_alphanumeric(&mut ids, 22)),
         created: unix_now(),
         model,
         fingerprint: system_fingerprint(&s.config().artifact_uuid),
+        trace_id: caller.map(|c| format!("{:032x}", c.trace_id)),
     };
     let choice = |prompt: &GenerateRequest, seed: u64| {
         let (turn, first) = Turn::new(s, &reading, seed);
@@ -1056,7 +1065,7 @@ async fn start<S: Shape>(s: &AppState, asked: Asked<S>) -> Result<(Run, S), ApiE
             Rejected::Invalid(m) => return ApiError { param: None, ..ApiError::invalid_value("", m) },
         };
         s.metrics().count(Outcome::Rejected);
-        tracing::warn!(target: "sparkplug::request", id = %run.meta.id, model = %run.meta.model, outcome = "rejected", code = error.code, "{} rejected", S::NAME);
+        tracing::warn!(target: "sparkplug::request", id = %run.meta.id, trace_id = run.meta.trace_id, model = %run.meta.model, outcome = "rejected", code = error.code, "{} rejected", S::NAME);
         error
     })?;
     Ok((run, shape))
@@ -1083,10 +1092,11 @@ pub(crate) async fn unless_left(conn: Option<&Conn>, answer: impl Future<Output 
 
 /// Answers a request. `ask` reads its body: validates it, lays the prompts out and tokenises them.
 pub(crate) async fn answer<S: Shape>(Received { s, conn, body }: Received, ask: fn(&AppState, &[u8]) -> Result<Asked<S>, ApiError>) -> Response {
+    let caller = CALLER.try_with(|caller| *caller).unwrap_or_default();
     let answer = async {
         accepting(&s, S::NAME, false)?;
         let asked = read(&s, body, || accepting(&s, S::NAME, true), ask).await?;
-        let (run, shape) = start(&s, asked).await?;
+        let (run, shape) = start(&s, caller, asked).await?;
         if run.stream {
             Ok(streaming(run, shape, conn.clone()))
         } else {
@@ -1431,7 +1441,7 @@ mod tests {
         );
         let args = Piece::ToolArgs { index: 0, text: "{\"city\": \"Par".into() };
         assert_eq!(delta_json(&args, both).compact(), r#"{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\": \"Par"}}]}"#);
-        let meta = Meta { id: "chatcmpl-x".into(), created: 7, model: "m".into(), fingerprint: "spk-00000000".into() };
+        let meta = Meta { id: "chatcmpl-x".into(), created: 7, model: "m".into(), fingerprint: "spk-00000000".into(), trace_id: None };
         assert_eq!(
             String::from_utf8(sse(&chunk_json(&meta, 0, Json::Object(vec![]), None, Some("tool_calls"))).to_vec()).unwrap(),
             "data: {\"id\":\"chatcmpl-x\",\"object\":\"chat.completion.chunk\",\"created\":7,\"model\":\"m\",\"system_fingerprint\":\"spk-00000000\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"

@@ -21,6 +21,7 @@ use crate::cli::{ReasoningEffortArg, ReasoningFieldArg, ServeArgs, StreamGranula
 use crate::fail::{Fail, Result, DEVICE_FAULT, IO, OK, UNCLASSIFIED, USAGE};
 use crate::model::{self, Loaded, PoolArgs};
 use crate::wire::drafter::{stated_k, KPolicyArg};
+use crate::wire::telemetry::{export_traces, EXPORT_GRACE};
 
 /// Connections the kernel completes before the server accepts them.
 const BACKLOG: u32 = 1024;
@@ -83,6 +84,7 @@ pub fn server_config(a: &ServeArgs) -> ServerConfig {
         served_model_names: a.served_model_name.clone(),
         api_key: a.api_key.clone(),
         max_body_bytes: a.max_body_bytes as usize,
+        git_sha: env!("SPARKPLUG_GIT_SHA").into(),
         tcp_nodelay: !a.no_tcp_nodelay,
         max_concurrency: a.max_concurrency,
         default_temperature: a.default_temperature,
@@ -160,6 +162,10 @@ pub fn run(a: ServeArgs) -> Result<u8> {
     if a.warmup {
         warm_up(&m)?;
     }
+    let traces = match &a.otlp_endpoint {
+        Some(collector) => Some(export_traces(&m, collector.clone())?),
+        None => None,
+    };
     let cfg = ServerConfig {
         artifact_uuid: m.uuid_hex.clone(),
         residency: m.residency.into(),
@@ -222,6 +228,9 @@ pub fn run(a: ServeArgs) -> Result<u8> {
             },
         }
     });
+    if let Some(t) = traces {
+        t.finish(EXPORT_GRACE);
+    }
     // The flight record is complete however the server ended; the fault matters more than a record
     // that could not be written.
     let traced = m.finish_trace();

@@ -30,6 +30,7 @@ use axum::Router;
 use serde_json::{json, Value};
 use sparkplug_core::engine::{Engine, GenerateRequest, Generation};
 use sparkplug_core::ids::TokenId;
+use sparkplug_core::telemetry::TraceContext;
 use sparkplug_core::{ChatDialect, Health, Rejected, Tokenizer};
 use tokio::sync::Semaphore;
 
@@ -97,6 +98,8 @@ pub struct ServerConfig {
     pub max_body_bytes: usize,
     /// Hex of the artifact UUID (`system_fingerprint`, `/v1/models`).
     pub artifact_uuid: String,
+    /// The git revision the binary was built from (`build_info` on `/metrics`).
+    pub git_sha: String,
     pub residency: String,
     /// The K of a request that names none (`/v1/models`); `None` where the engine picks it for every step.
     pub mtp_k: Option<u8>,
@@ -142,6 +145,7 @@ impl Default for ServerConfig {
             api_key: None,
             max_body_bytes: 32 << 20,
             artifact_uuid: String::new(),
+            git_sha: "unknown".into(),
             residency: "host".into(),
             mtp_k: Some(0),
             tcp_nodelay: true,
@@ -370,6 +374,17 @@ impl AppState {
     }
 }
 
+tokio::task_local! {
+    /// The span of its caller's trace that the request being answered belongs to.
+    pub(crate) static CALLER: Option<TraceContext>;
+}
+
+/// Reads the `traceparent` header, for whichever handler answers the request.
+async fn note_caller(req: Request, next: Next) -> Response {
+    let caller = TraceContext::from_headers(req.headers().get_all("traceparent").iter().map(HeaderValue::as_bytes));
+    CALLER.scope(caller, next.run(req)).await
+}
+
 /// The HTTP application.
 pub fn router(state: AppState) -> Router {
     let limit = state.0.cfg.max_body_bytes;
@@ -384,6 +399,7 @@ pub fn router(state: AppState) -> Router {
         .route("/detokenize", post(tokenize::detokenize))
         // Before the layer, so that this answer too is for those who have the key.
         .method_not_allowed_fallback(method_not_allowed)
+        .layer(middleware::from_fn(note_caller))
         .layer(middleware::from_fn_with_state(state.clone(), authenticate));
     Router::new()
         .route("/healthz", get(healthz))
