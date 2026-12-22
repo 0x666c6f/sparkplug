@@ -40,8 +40,12 @@ impl Vfs for OsVfs {
         let mut out = vec![];
         for e in std::fs::read_dir(dir)? {
             let e = e?;
-            // A file removed between the listing and the stat is simply not listed.
-            let Ok(m) = e.metadata() else { continue };
+            let m = match e.metadata() {
+                Ok(m) => m,
+                // Removed between the listing and the stat. Any other error is not an absence.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
             out.push(DirEntry {
                 name: e.file_name().to_string_lossy().into_owned(),
                 is_dir: m.is_dir(),
@@ -250,6 +254,28 @@ mod tests {
         assert!(!b.try_lock().unwrap());
         drop(a);
         assert!(b.try_lock().unwrap());
+    }
+
+    /// A listing that leaves out a file it cannot stat says that the file does not exist, and the
+    /// store deletes what it takes for orphans.
+    #[test]
+    fn a_listing_is_complete_or_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("ns-00");
+        OsVfs.create_dir_all(&sub).unwrap();
+        for name in ["MANIFEST-1", "seg-1", "seg-2"] {
+            OsVfs.open(&sub.join(name), OpenOpts::CREATE).unwrap();
+        }
+        // Readable but not searchable: the names can be listed, none of them can be looked at.
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let listed = OsVfs.list(&sub);
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        match listed {
+            // Permissions do not bind the superuser.
+            Ok(entries) => assert_eq!(entries.len(), 3, "{entries:?}"),
+            Err(e) => assert_eq!(e.kind(), io::ErrorKind::PermissionDenied),
+        }
     }
 
     #[test]

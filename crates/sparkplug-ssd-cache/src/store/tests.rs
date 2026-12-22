@@ -8,7 +8,7 @@ use std::time::Duration;
 use super::*;
 use crate::format::{manifest_file_name, segment_file_name, MARKER_FILE};
 use crate::key::chain;
-use crate::sim::{Fault, OpKind, SimFs};
+use crate::sim::{DirOps, Fault, OpKind, SimFs, Unsynced};
 use crate::testing::{audit, exact, fill_payload, prompt, restore, spill, Collected};
 use crate::NamespaceBuilder;
 
@@ -548,6 +548,84 @@ fn a_read_error_is_a_miss_and_the_path_is_dropped() {
     assert_eq!((report.strips, report.checkpoints, report.dropped_records), (0, 0, 7));
     assert!(cache.entries().is_empty());
     assert_eq!(rig.log_bytes(), 0);
+}
+
+/// A manifest that is there but cannot be read just now names entries all the same: opening without
+/// it would take their log segments for orphans and delete them.
+#[test]
+fn a_manifest_that_cannot_be_read_fails_the_open_and_costs_nothing() {
+    // The drive, the process's file limit, the permissions, the memory.
+    for errno in [libc::EIO, libc::EMFILE, libc::EACCES, libc::ENOMEM] {
+        for kind in [OpKind::Open, OpKind::Stat, OpKind::Read] {
+            let what = format!("{kind:?} fails with {}", std::io::Error::from_raw_os_error(errno));
+            let rig = Rig::new();
+            let (cache, _) = rig.open(cfg(1 << 20));
+            let tokens = path(1, 4);
+            spill(&cache, &tokens, &[16, 32]);
+            drop(cache);
+            let (ops, files) = (rig.sim.ops(), rig.sim.list(&rig.dir()).unwrap());
+            rig.sim.inject(Fault { kind, path_contains: "MANIFEST".into(), nth: 0, error: std::io::Error::from_raw_os_error(errno).kind() });
+            let err = rig.try_open(cfg(1 << 20)).err().unwrap_or_else(|| panic!("{what}: opened without the manifest"));
+            assert!(matches!(&err, SsdCacheError::Io(s) if s.contains("MANIFEST")), "{what}: {err}");
+            assert_eq!(rig.sim.ops(), ops, "{what}: the failed open changed the filesystem");
+            assert_eq!(rig.sim.list(&rig.dir()).unwrap(), files, "{what}");
+            // Once the manifest can be read again, everything is there.
+            let (cache, report) = rig.open(cfg(1 << 20));
+            assert_eq!((report.strips, report.checkpoints, report.dropped_records, report.orphan_segments), (4, 2, 0, 0), "{what}");
+            assert_eq!(restored(&cache, &tokens), Some(32), "{what}");
+            assert_eq!(audit(&cache).unwrap(), 6, "{what}");
+        }
+    }
+}
+
+/// Whichever look at the filesystem fails while the store opens — an open, a read, a stat, a
+/// listing — nothing that was committed is lost by it.
+#[test]
+fn no_single_failed_look_at_open_loses_an_entry() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(1 << 20));
+    let prompts: Vec<Vec<u32>> = (0..4).map(|i| path(i, 6)).collect();
+    for p in &prompts {
+        assert_eq!(spill(&cache, p, &[24, 48]), 2);
+    }
+    // Something to reclaim, so that the open also has log segments to repair.
+    let mut txn = cache.begin(cache.root()).unwrap();
+    let mut chunk = cache.chunk().unwrap();
+    let r = &raw_path(&cache, &path(9, 1), 1, false)[0];
+    fill_payload(r.kind, &r.key, &r.tokens, chunk.push(r.kind, r.key, r.parent, r.position).unwrap());
+    txn.submit(chunk);
+    assert!(cache.flush(WAIT));
+    let image = rig.sim.image();
+    drop(txn);
+    drop(cache);
+    let (mut refused, mut survived) = (0, 0);
+    for kind in OpKind::LOOKS {
+        for nth in 0.. {
+            let rig = Rig { sim: image.materialize(Unsynced::Kept, DirOps::Kept), ..Rig::new() };
+            rig.sim.inject(Fault { kind, path_contains: String::new(), nth, error: std::io::Error::from_raw_os_error(libc::EIO).kind() });
+            let first = rig.try_open(cfg(1 << 20));
+            if rig.sim.clear_faults() == 1 {
+                break; // the open looks this way fewer times than that
+            }
+            match first {
+                Ok((cache, _)) => {
+                    assert_eq!(cache.entries().len(), 32, "look {nth} of kind {kind:?} failed");
+                    survived += 1;
+                }
+                Err(e) => {
+                    assert!(matches!(e, SsdCacheError::Io(_)), "look {nth} of kind {kind:?} failed: {e}");
+                    refused += 1;
+                }
+            }
+            let (cache, report) = rig.open(cfg(1 << 20));
+            assert_eq!((report.strips, report.checkpoints, report.dropped_records), (24, 8, 0), "after look {nth} of kind {kind:?} failed");
+            assert_eq!(audit(&cache).unwrap(), 32);
+            for p in &prompts {
+                assert_eq!(restored(&cache, p), Some(48));
+            }
+        }
+    }
+    assert!(refused >= 6 && survived >= 1, "{refused} refused, {survived} survived");
 }
 
 #[test]

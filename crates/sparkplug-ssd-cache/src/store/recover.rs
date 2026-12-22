@@ -4,13 +4,20 @@
 //! manifest names is kept if its segment is long enough to hold it, and proven byte for byte only
 //! when a restore reads it. Whatever no live entry covers is truncated, punched or unlinked, and
 //! the result is written as a new manifest generation before the store accepts any work.
+//!
+//! That makes every look at the filesystem a decision about what to delete. "Not there" and "could
+//! not look" are therefore never the same answer: an error other than `NotFound` fails the open
+//! before anything is deleted, and the next open finds everything where it was.
 use std::collections::HashMap;
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
 use super::manifest::{read_all, replay, snapshot_ops, write_generation, Manifest, Replayed};
 use super::{IoMode, OpenReport, Segment, State};
-use crate::format::{parse_manifest_file_name, parse_segment_file_name, segment_file_name, Kind, Loc, Op, BLOCK, LOCK_FILE, MARKER_FILE, TMP_SUFFIX};
+use crate::format::{
+    manifest_file_name, parse_manifest_file_name, parse_segment_file_name, segment_file_name, Kind, Loc, Op, BLOCK, LOCK_FILE, MARKER_FILE, TMP_SUFFIX,
+};
 use crate::index::{Index, Rec};
 use crate::key::Namespace;
 use crate::vfs::{DirEntry, OpenOpts, VFile, Vfs};
@@ -78,7 +85,7 @@ pub(crate) fn recover(vfs: &Arc<dyn Vfs>, root: &Path, ns: &Namespace, io: IoMod
 
     // The namespace and its lock.
     let dir = root.join(&own);
-    let io_err = |what: &str, e: std::io::Error| SsdCacheError::io(format!("{what} in {}", dir.display()), e);
+    let io_err = |what: &str, e: io::Error| SsdCacheError::io(format!("{what} in {}", dir.display()), e);
     vfs.create_dir_all(&dir).map_err(|e| io_err("creating the namespace", e))?;
     if !listing.iter().any(|e| e.is_dir && e.name == own) {
         vfs.sync_dir(root).map_err(|e| io_err("flushing the directory", e))?;
@@ -88,7 +95,8 @@ pub(crate) fn recover(vfs: &Arc<dyn Vfs>, root: &Path, ns: &Namespace, io: IoMod
         return Err(SsdCacheError::Locked(format!("another process serves this namespace from {}", dir.display())));
     }
     let direct = io != IoMode::Buffered;
-    report.direct_io = direct && vfs.open(&dir.join(LOCK_FILE), OpenOpts::READ.direct(true)).is_ok_and(|f| f.is_direct());
+    // A filesystem without direct I/O grants a buffered handle; an error here is something else.
+    report.direct_io = direct && vfs.open(&dir.join(LOCK_FILE), OpenOpts::READ.direct(true)).map_err(|e| io_err("probing direct I/O", e))?.is_direct();
     if io == IoMode::Direct && !report.direct_io {
         return Err(SsdCacheError::Unsupported(format!("the filesystem of {} refuses O_DIRECT", root.display())));
     }
@@ -114,7 +122,13 @@ pub(crate) fn recover(vfs: &Arc<dyn Vfs>, root: &Path, ns: &Namespace, io: IoMod
     // The highest generation that is ours and whole; failing that, the valid head of the highest.
     let mut chosen: Option<Replayed> = None;
     for &g in &generations {
-        let Ok(bytes) = read_all(vfs, &dir.join(crate::format::manifest_file_name(g))) else { continue };
+        let name = manifest_file_name(g);
+        let bytes = match read_all(vfs, &dir.join(&name)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            // It names entries this open would otherwise take for orphans and delete.
+            Err(e) => return Err(io_err(&format!("reading {name} (nothing was changed; if it stays unreadable, delete the namespace to start empty)"), e)),
+        };
         let Some(r) = replay(&bytes) else { continue };
         if r.header.generation != g || r.header.namespace != ns.key() || r.header.layout != layout {
             continue;
@@ -124,6 +138,9 @@ pub(crate) fn recover(vfs: &Arc<dyn Vfs>, root: &Path, ns: &Namespace, io: IoMod
             break;
         }
         chosen.get_or_insert(r);
+    }
+    if chosen.is_none() && !generations.is_empty() {
+        tracing::warn!(dir = %dir.display(), generations = generations.len(), "SSD prefix cache: no manifest is valid; starting empty");
     }
 
     // Replay.
@@ -210,7 +227,7 @@ pub(crate) fn recover(vfs: &Arc<dyn Vfs>, root: &Path, ns: &Namespace, io: IoMod
         let file = vfs.open(&path, OpenOpts::WRITE.direct(direct)).map_err(|e| io_err("opening a log segment", e))?;
         let end = live.last().map_or(0, |(o, l)| o + l);
         let live_bytes: u64 = live.iter().map(|(_, l)| l).sum();
-        let reconcile = || -> std::io::Result<u64> {
+        let reconcile = || -> io::Result<u64> {
             if entry.len > end {
                 file.set_len(end)?;
             }
@@ -241,7 +258,7 @@ pub(crate) fn recover(vfs: &Arc<dyn Vfs>, root: &Path, ns: &Namespace, io: IoMod
     let manifest = write_generation(vfs, &dir, ns.key(), layout, generation, next_txn, next_seq, next_segment, snapshot_ops(&index))
         .map_err(|e| io_err("writing the manifest", e))?;
     for g in generations {
-        let _ = vfs.remove_file(&dir.join(crate::format::manifest_file_name(g)));
+        let _ = vfs.remove_file(&dir.join(manifest_file_name(g)));
     }
     for name in leftovers {
         let _ = vfs.remove_file(&dir.join(name));
