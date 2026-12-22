@@ -1,0 +1,312 @@
+//! The file: other programs open it, and a damaged or a hostile one does no harm.
+mod common;
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::io::ErrorKind;
+use std::process::Command;
+
+use common::{meta, packed, part, Random};
+use sparkplug_diag::{read, write, Part, ReadError, Reason, Redactor};
+
+/// Counts what the thread of a test has allocated: now, and at most.
+struct Counting;
+
+thread_local! {
+    static NOW: Cell<isize> = const { Cell::new(0) };
+    static PEAK: Cell<isize> = const { Cell::new(0) };
+}
+
+fn count(bytes: isize) {
+    let now = NOW.get() + bytes;
+    NOW.set(now);
+    PEAK.set(PEAK.get().max(now));
+}
+
+// SAFETY: everything is passed on to the allocator of the system.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        count(l.size() as isize);
+        // SAFETY: as the caller promises.
+        unsafe { System.alloc(l) }
+    }
+    unsafe fn alloc_zeroed(&self, l: Layout) -> *mut u8 {
+        count(l.size() as isize);
+        // SAFETY: as the caller promises.
+        unsafe { System.alloc_zeroed(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        count(-(l.size() as isize));
+        // SAFETY: as the caller promises.
+        unsafe { System.dealloc(p, l) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// The result of `f`, and the most memory it had at one time.
+fn peak<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let before = NOW.get();
+    PEAK.set(before);
+    let result = f();
+    (result, (PEAK.get() - before) as usize)
+}
+
+const LONG: &str = "a/path/of/exactly/one/hundred/characters/0123456789/0123456789/0123456789/0123456789/0123456789/0123";
+
+/// Parts of every length at which something changes: nothing, a block of tar, a block of gzip.
+fn parts() -> Vec<Part> {
+    let bytes = |n: usize| (0..n).map(|i| (i * 7 % 251) as u8).collect::<Vec<u8>>();
+    vec![
+        part("empty.json", ""),
+        part("trace.jsonl", bytes(200_000)),
+        part("host/one", bytes(1)),
+        part("host/block", bytes(512)),
+        part("host/more", bytes(513)),
+        part("b65535", bytes(65_535)),
+        part("b65536", bytes(65_536)),
+        part(LONG, "the last one"),
+        part("host/empty", ""),
+    ]
+}
+
+#[test]
+fn tar_and_gzip_open_a_bundle_and_so_does_the_reader() {
+    assert_eq!(LONG.len(), 100);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(meta(Reason::Asked).file_name());
+    let bytes = packed(&parts());
+    std::fs::write(&file, &bytes).unwrap();
+    let run = |program: &str, args: &[&str]| {
+        let out = Command::new(program).args(args).arg(&file).env("LC_ALL", "C").output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{program} {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run("gzip", &["-t"]);
+    let names: Vec<&str> = std::iter::once("manifest.json").chain(parts().iter().map(|p| p.path)).collect();
+    assert_eq!(run("tar", &["-tzf"]).lines().collect::<Vec<_>>(), names);
+    let long = run("tar", &["--utc", "-tvzf"]);
+    assert!(long.lines().all(|l| l.starts_with("-rw-r--r-- 0/0 ") && l.contains(" 2026-12-22 08:00 ")), "{long}");
+
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    run("tar", &["-C", out.to_str().unwrap(), "-xzf"]);
+    let bundle = read(&bytes[..]).unwrap();
+    assert_eq!(bundle.parts().count(), parts().len());
+    for p in parts() {
+        assert!(std::fs::read(out.join(p.path)).unwrap() == p.bytes, "{} by tar", p.path);
+        assert!(bundle.part(p.path) == Some(&p.bytes), "{}", p.path);
+    }
+    assert_eq!(bundle.part("nothing"), None);
+
+    // The manifest, for whoever reads it without a program: what it is comes first, and each file has a line.
+    let manifest = std::fs::read_to_string(out.join("manifest.json")).unwrap();
+    let mut lines = manifest.lines();
+    assert_eq!(
+        lines.next(),
+        Some(r#"{"format":"sparkplug-bundle/1","created_unix_ms":1797926400123,"reason":"asked","version":"0.1.0","git_sha":"6d795e7","files":["#)
+    );
+    assert_eq!(lines.next(), Some(r#"  {"path":"empty.json","bytes":0,"crc32":"00000000"},"#));
+    let m = &bundle.manifest;
+    assert_eq!((&m.reason, m.version.as_str(), m.git_sha.as_str(), m.created_unix_ms), (&Reason::Asked, "0.1.0", "6d795e7", 1_797_926_400_123));
+    assert_eq!(m.files.iter().find(|f| f.path == "host/one").map(|f| (f.bytes, f.crc32)), Some((1, crc32(&[0]))));
+}
+
+#[test]
+fn a_bundle_without_parts_is_one() {
+    let bundle = read(&packed(&[])[..]).unwrap();
+    assert_eq!(bundle.parts().count(), 0);
+    let mut out = vec![];
+    let message = "device fault: \"Xid 79\"\n";
+    write(&[], &meta(Reason::Fault { message: message.into() }), &Redactor::new(), &mut out).unwrap();
+    assert_eq!(read(&out[..]).unwrap().manifest.reason, Reason::Fault { message: message.into() });
+}
+
+#[test]
+fn a_bundle_that_is_cut_off_or_changed_anywhere_is_refused() {
+    // A small one, at every place there is.
+    let small = packed(&[part("doctor.json", r#"{"ok":true}"#), part("host/kernel", "7.0.0\n")]);
+    let mut random = Random(22);
+    for at in 0..small.len() {
+        let (cut, most) = peak(|| read(&small[..at]).err());
+        assert!(cut.is_some(), "cut off at {at}");
+        assert!(most < small.len() + (64 << 10), "{most} bytes of memory, cut off at {at}");
+        let mut changed = small.clone();
+        changed[at] ^= 1 + random.below(255) as u8;
+        let (error, most) = peak(|| read(&changed[..]).err());
+        assert!(error.is_some(), "changed at {at}");
+        assert!(most < small.len() + (64 << 10), "{most} bytes of memory, changed at {at}");
+    }
+    // One with several blocks, at 500 places.
+    let large = packed(&parts());
+    for _ in 0..500 {
+        let at = random.below(large.len());
+        let (cut, most) = peak(|| read(&large[..at]).err());
+        assert!(cut.is_some_and(|e| !matches!(e, ReadError::Io(_))), "cut off at {at}");
+        assert!(most < large.len() + (64 << 10), "{most} bytes of memory, cut off at {at}");
+        let mut changed = large.clone();
+        changed[at] ^= 1 << random.below(8);
+        let (error, most) = peak(|| read(&changed[..]).err());
+        assert!(error.is_some(), "changed at {at}");
+        assert!(most < large.len() + (64 << 10), "{most} bytes of memory, changed at {at}");
+    }
+}
+
+/// Bit by bit, as the standard has it.
+fn crc32(data: &[u8]) -> u32 {
+    !data.iter().fold(!0, |c, b| (0..8).fold(c ^ *b as u32, |c, _| if c & 1 == 1 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 }))
+}
+
+/// The archive in a gzip file of stored blocks.
+fn unpacked(gz: &[u8]) -> Vec<u8> {
+    let (mut tar, mut at) = (vec![], 10);
+    loop {
+        let n = u16::from_le_bytes([gz[at + 1], gz[at + 2]]) as usize;
+        tar.extend(&gz[at + 5..at + 5 + n]);
+        if gz[at] == 1 {
+            return tar;
+        }
+        at += 5 + n;
+    }
+}
+
+/// A gzip file with all its sums right, whatever is in it.
+fn repacked(tar: &[u8]) -> Vec<u8> {
+    let mut gz = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
+    let blocks = tar.chunks(65_535).count();
+    for (i, block) in tar.chunks(65_535).enumerate() {
+        let n = block.len() as u16;
+        gz.push((i + 1 == blocks) as u8);
+        gz.extend(n.to_le_bytes());
+        gz.extend((!n).to_le_bytes());
+        gz.extend(block);
+    }
+    gz.extend(crc32(tar).to_le_bytes());
+    gz.extend((tar.len() as u32).to_le_bytes());
+    gz
+}
+
+/// Puts `text` into the header at `at` and makes its checksum right.
+fn with_field(tar: &mut [u8], header: usize, at: usize, text: &[u8]) {
+    let h = &mut tar[header..header + 512];
+    h[at..at + text.len()].copy_from_slice(text);
+    h[148..156].fill(b' ');
+    let sum: u32 = h.iter().map(|b| *b as u32).sum();
+    h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+}
+
+#[test]
+fn a_hostile_file_is_refused_within_the_limits() {
+    let gz = packed(&[part("doctor.json", r#"{"ok":true}"#), part("host/kernel", "7.0.0\n")]);
+    let tar = unpacked(&gz);
+    assert!(repacked(&tar) == gz);
+    let files: Vec<(String, Vec<u8>)> = read(&gz[..]).unwrap().parts().map(|(p, bytes)| (p.into(), bytes.into())).collect();
+    let (manifest, second) = (512..1024, 1024);
+    // Whoever changes the archive can make the sum of gzip right again.
+    let mut random = Random(7);
+    for at in 0..tar.len() {
+        let mut changed = tar.clone();
+        changed[at] ^= 1 + random.below(255) as u8;
+        let changed = repacked(&changed);
+        let (result, most) = peak(|| read(&changed[..]));
+        assert!(most < gz.len() + (64 << 10), "{most} bytes of memory, changed at {at}");
+        // Nobody vouches for what the manifest says of the server, but for the files it does itself.
+        let same = |b: sparkplug_diag::Bundle| b.parts().map(|(p, bytes)| (p.to_string(), bytes.to_vec())).eq(files.iter().cloned());
+        assert!(result.map_or(true, |b| manifest.contains(&at) && same(b)), "changed at {at}");
+    }
+    let refused = |change: &dyn Fn(&mut Vec<u8>)| {
+        let mut changed = tar.clone();
+        change(&mut changed);
+        let gz = repacked(&changed);
+        let (result, most) = peak(|| read(&gz[..]));
+        assert!(most < 65 << 20, "{most} bytes of memory");
+        result.err().map(|e| e.to_string()).unwrap()
+    };
+    // Lengths that nothing stands behind.
+    assert!(refused(&|t| with_field(t, second, 124, b"77777777777\0")).starts_with("too large: doctor.json has 8589934591 bytes"));
+    assert!(refused(&|t| with_field(t, second, 124, b"00170000000\0")).contains("ends too early"));
+    assert!(refused(&|t| with_field(t, 0, 124, b"00000200001\0")).starts_with("too large: manifest.json"));
+    assert!(refused(&|t| with_field(t, second, 124, b"-0000000001\0")).contains("wrong header"));
+    // Names that lead somewhere else, links, and names that the manifest does not have.
+    assert!(refused(&|t| with_field(t, second, 0, b"../../.bashrc\0")).contains("wrong header"));
+    assert!(refused(&|t| with_field(t, second, 0, b"/etc/passwd\0")).contains("wrong header"));
+    assert!(refused(&|t| with_field(t, second, 156, b"2")).contains("wrong header"));
+    assert!(refused(&|t| with_field(t, second, 0, b"Doctor.json\0")).contains("Doctor.json is not what the manifest says"));
+    // Files more or fewer than the manifest says.
+    let file = second..second + 1024;
+    assert!(refused(&|t| drop(t.drain(file.clone()))).contains("host/kernel is not what the manifest says"));
+    assert!(refused(&|t| t.truncate(tar.len() - 1024 - 1024)).contains("ends too early"));
+    assert!(refused(&|t| {
+        let again = t[file.clone()].to_vec();
+        let end = t.len() - 1024;
+        t.splice(end..end, again);
+    })
+    .contains("the manifest does not name doctor.json"));
+    assert!(refused(&|t| t.extend([0; 512])).contains("goes on after its end"));
+}
+
+#[test]
+fn what_is_no_bundle_gets_a_word_on_why() {
+    let error = |bytes: &[u8]| read(bytes).err().map(|e| e.to_string()).unwrap();
+    assert_eq!(error(b""), "damaged: it ends too early");
+    assert!(error(b"{\"schema\": 1, \"frame\": {}}").starts_with("not a bundle of sparkplug: it is no gzip file"));
+    // Made by gzip itself, which stores the time and compresses.
+    let mut gz = vec![0x1f, 0x8b, 8, 0, 1, 2, 3, 4, 0, 3];
+    gz.extend([0x4b, 0x04, 0x00]);
+    assert!(error(&gz).starts_with("not a bundle of sparkplug: another program made this gzip file"));
+
+    let tar = unpacked(&packed(&[]));
+    let with_manifest = |old: &str, new: &str| {
+        assert_eq!(old.len(), new.len());
+        let at = tar.windows(old.len()).position(|w| w == old.as_bytes()).unwrap();
+        let mut changed = tar.clone();
+        changed[at..at + new.len()].copy_from_slice(new.as_bytes());
+        error(&repacked(&changed))
+    };
+    assert_eq!(
+        with_manifest("sparkplug-bundle/1", "sparkplug-bundle/2"),
+        "not a bundle of sparkplug: its format is \"sparkplug-bundle/2\", and this sparkplug knows \"sparkplug-bundle/1\""
+    );
+    assert_eq!(with_manifest("sparkplug-bundle/1", "something-else/001"), "not a bundle of sparkplug: manifest.json is of another program");
+    assert_eq!(with_manifest("\"version\"", "\"verfion\""), "damaged: manifest.json has no version");
+    assert_eq!(with_manifest("\"asked\"", "\"askfd\""), "damaged: manifest.json has no reason");
+    assert!(with_manifest("\"files\":[]", "\"files\":[ ").starts_with("damaged: manifest.json: "));
+
+    // Any bytes at all.
+    let mut random = Random(5);
+    for n in 0..2000 {
+        let bytes: Vec<u8> = (0..n % 700).map(|_| random.next() as u8).collect();
+        assert!(read(&bytes[..]).is_err());
+        assert!(read(&[&packed(&[])[..10], &bytes].concat()[..]).is_err());
+    }
+}
+
+#[test]
+fn an_error_of_the_disk_is_none_of_the_file() {
+    struct Broken;
+    impl std::io::Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("the disk is gone"))
+        }
+    }
+    assert!(matches!(read(Broken), Err(ReadError::Io(e)) if e.to_string() == "the disk is gone"));
+}
+
+#[test]
+fn parts_that_no_reader_would_take_are_not_written() {
+    let refused = |parts: &[Part]| {
+        let mut out = vec![];
+        let e = write(parts, &meta(Reason::Asked), &Redactor::new(), &mut out).unwrap_err();
+        assert!(e.kind() == ErrorKind::InvalidInput && out.is_empty(), "{e}");
+    };
+    for path in ["", "/etc/passwd", "../up", "a//b", "manifest.json", "with space"] {
+        refused(&[part(path, "x")]);
+    }
+    refused(&[part("twice", "x"), part("other", ""), part("twice", "y")]);
+    refused(&[part("large", vec![0; (32 << 20) + 1])]);
+    refused(&[part("a", vec![0; 30 << 20]), part("b", vec![0; 30 << 20]), part("c", vec![0; 30 << 20])]);
+    let many: Vec<Part> = (0..65).map(|i| part(Box::leak(format!("f{i}").into_boxed_str()), "")).collect();
+    refused(&many);
+    assert_eq!(read(&packed(&many[..64])[..]).unwrap().parts().count(), 64);
+}

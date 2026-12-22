@@ -1,0 +1,583 @@
+//! What is wrong, told from the files of a bundle.
+//!
+//! A server that watches itself has written its open anomalies into the snapshot, and they come first. The same
+//! rules then go over the trace and the other files, as far as these say enough: a bundle may be from a
+//! server without the live page, and one from a server that hangs has no anomaly for that.
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use serde_json::Value;
+
+use crate::{part, Bundle, Reason};
+
+/// Larger documents are not looked at: read into values, they take many times their size.
+const MAX_JSON: usize = 4 << 20;
+const MAX_LINE: usize = 64 << 10;
+/// The ring of a server has 16,384.
+const MAX_SPANS: usize = 1 << 18;
+
+const SECOND: u64 = 1_000_000;
+/// So long without a span while a request is open, and the engine is stuck. Its longest pass takes 2.3 s.
+const STUCK: u64 = 10 * SECOND;
+/// Not stuck yet, but nothing that the engine does takes as long without leaving a span.
+const SILENT: u64 = SECOND;
+/// The steps are compared by medians of so much time, of so many steps at least.
+const WINDOW: u64 = 10 * SECOND;
+const FEW: usize = 20;
+
+/// How bad it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity {
+    Info,
+    Warning,
+    Serious,
+    Critical,
+}
+
+impl Severity {
+    pub fn name(self) -> &'static str {
+        match self {
+            Severity::Info => "info",
+            Severity::Warning => "warning",
+            Severity::Serious => "serious",
+            Severity::Critical => "critical",
+        }
+    }
+
+    fn of(name: &str) -> Severity {
+        let all = [Severity::Info, Severity::Serious, Severity::Critical];
+        all.into_iter().find(|s| s.name() == name).unwrap_or(Severity::Warning)
+    }
+}
+
+/// Something that is wrong.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    /// The name of the rule: one of a running server's, such as `engine_failed` or `step_slow`; `request_failed`,
+    /// `trace_gap` and `unreadable`; or `doctor_` and the name of a check.
+    pub kind: String,
+    pub severity: Severity,
+    /// What was found, in a sentence.
+    pub text: String,
+    /// What to do about it, where that is known.
+    pub advice: Option<String>,
+}
+
+/// What is wrong in a bundle, the worst first. Nothing, if it is of a healthy server.
+pub fn examine(bundle: &Bundle) -> Vec<Finding> {
+    Case::of(bundle).findings()
+}
+
+fn finding(kind: &str, severity: Severity, text: String) -> Option<Finding> {
+    Some(Finding { kind: kind.into(), severity, text, advice: None })
+}
+
+/// Text from a file that somebody sent, fit for a terminal.
+pub(crate) fn plain(text: &str) -> String {
+    let odd = |c: char| c.is_control() || matches!(c, '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    text.chars().take(600).map(|c| if odd(c) { ' ' } else { c }).collect()
+}
+
+/// `18.3 ms`, `2.4 s`, `3 h 12 min`.
+pub(crate) fn time(us: u64) -> String {
+    match us {
+        0..10_000_000 if us < SECOND => format!("{:.1} ms", us as f64 / 1e3),
+        0..120_000_000 => format!("{:.1} s", us as f64 / 1e6),
+        _ if us < 7200 * SECOND => format!("{} min", us / (60 * SECOND)),
+        _ => format!("{} h {} min", us / (3600 * SECOND), us / (60 * SECOND) % 60),
+    }
+}
+
+/// `1 request`, `3 requests`.
+pub(crate) fn count(n: u64, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
+/// The files of a bundle, opened as far as they can be.
+pub(crate) struct Case<'b> {
+    pub bundle: &'b Bundle,
+    pub snapshot: Value,
+    doctor: Value,
+    fault: Value,
+    metrics: &'b str,
+    pub trace: Trace,
+    /// The files that are there and cannot be read.
+    unreadable: Vec<&'static str>,
+}
+
+impl<'b> Case<'b> {
+    pub fn of(bundle: &'b Bundle) -> Case<'b> {
+        let mut unreadable = vec![];
+        let mut json = |path: &'static str| {
+            let Some(bytes) = bundle.part(path) else { return Value::Null };
+            let value = Some(bytes).filter(|b| b.len() <= MAX_JSON).and_then(|b| serde_json::from_slice(b).ok());
+            value.filter(Value::is_object).unwrap_or_else(|| {
+                unreadable.push(path);
+                Value::Null
+            })
+        };
+        let (snapshot, doctor, fault) = (json(part::SNAPSHOT), json(part::DOCTOR), json(part::FAULT));
+        let trace = Trace::of(bundle.part(part::TRACE).unwrap_or_default());
+        if trace.damaged {
+            unreadable.push(part::TRACE);
+        }
+        let metrics = bundle.part(part::METRICS).and_then(|b| std::str::from_utf8(b).ok()).unwrap_or_default();
+        Case { bundle, snapshot, doctor, fault, metrics, trace, unreadable }
+    }
+
+    pub fn findings(&self) -> Vec<Finding> {
+        let mut all: Vec<Finding> = self.engine_failed().into_iter().collect();
+        let known: HashSet<String> = all.iter().map(|f| f.kind.clone()).collect();
+        all.extend(self.anomalies().filter(|a| !known.contains(&a.kind)));
+        let rules = [
+            self.engine_stuck(),
+            self.trace_gap(),
+            self.panics(),
+            self.at_least_one("head_screen_wrong", Severity::Critical, "sparkplug_head_audit_disagreements_total", |n| {
+                format!("the head screen chose another token than the full head in {}", count(n, "audit"))
+            }),
+            self.weights_damaged(),
+            self.memory_low(),
+            self.gpu_throttled(),
+            self.request_failed(),
+            self.step_slow(),
+            self.drafts_wasted(),
+            self.step_stall(),
+            self.at_least_one("stream_stalled", Severity::Info, "sparkplug_streams_stalled_total", |n| {
+                format!("{} broken off because the client did not read", count(n, "stream"))
+            }),
+            self.spans_lost(),
+        ];
+        for f in rules.into_iter().flatten() {
+            // The server has said it already, and it knew more.
+            if !all.iter().any(|a| a.kind == f.kind) {
+                all.push(f);
+            }
+        }
+        all.extend(self.by_the_doctor());
+        all.extend(self.unreadable.iter().filter_map(|path| finding("unreadable", Severity::Info, format!("{path} is not what this sparkplug can read"))));
+        all.sort_by_key(|f| std::cmp::Reverse(f.severity));
+        all
+    }
+
+    fn number(&self, path: &str) -> Option<f64> {
+        self.snapshot.pointer(path)?.as_f64()
+    }
+
+    /// A sample by its name and labels, as they stand in `/metrics`.
+    fn sample(&self, key: &str) -> Option<f64> {
+        let line = |l: &str| l.strip_prefix(key)?.strip_prefix(' ')?.trim().parse().ok();
+        self.snapshot.get("series").and_then(|s| s.get(key)?.as_f64()).or_else(|| self.metrics.lines().find_map(line))
+    }
+
+    /// `ready`, `busy`, `failed` and so on, if the bundle says it.
+    pub fn state(&self) -> Option<&str> {
+        let of_snapshot = self.snapshot.pointer("/frame/state").and_then(Value::as_str);
+        let states = ["starting", "ready", "busy", "draining", "stopped", "failed"];
+        let of_metrics = || states.into_iter().find(|s| self.sample(&format!("sparkplug_engine_state{{state=\"{s}\"}}")) == Some(1.0));
+        of_snapshot.or_else(of_metrics)
+    }
+
+    fn engine_failed(&self) -> Option<Finding> {
+        let message = match &self.bundle.manifest.reason {
+            Reason::Fault { message } => Some(message.as_str()),
+            Reason::Asked => self.fault["error"].as_str(),
+        };
+        if message.is_none() && self.state() != Some("failed") {
+            return None;
+        }
+        let text = match message.filter(|m| !m.is_empty()) {
+            Some(m) => format!("the engine failed: {}", plain(m)),
+            None => "the engine has failed and answers no request any more".into(),
+        };
+        let mut f = finding("engine_failed", Severity::Critical, text)?;
+        f.advice = self.fault.is_object().then(|| format!("{} has the last spans before it", part::FAULT));
+        Some(f)
+    }
+
+    fn anomalies(&self) -> impl Iterator<Item = Finding> + '_ {
+        let all = self.snapshot["anomalies"].as_array().map(Vec::as_slice).unwrap_or_default();
+        all.iter().filter(|a| a["ended_unix_ms"].is_null()).filter_map(|a| {
+            let since = self.bundle.manifest.created_unix_ms.saturating_sub(a["since_unix_ms"].as_u64()?);
+            let request = a["request"].as_u64().map(|id| format!(", request {id}")).unwrap_or_default();
+            let text = plain(a["text"].as_str().unwrap_or("the server gave no text"));
+            let text = format!("{} (for {}{request})", text.trim_end_matches('.'), time(since.saturating_mul(1000)));
+            finding(&plain(a["kind"].as_str()?), Severity::of(a["severity"].as_str().unwrap_or_default()), text)
+        })
+    }
+
+    fn at_least_one(&self, kind: &str, severity: Severity, sample: &str, text: impl Fn(u64) -> String) -> Option<Finding> {
+        let n = self.sample(sample).filter(|n| *n >= 1.0)?;
+        finding(kind, severity, text(n as u64))
+    }
+
+    fn engine_stuck(&self) -> Option<Finding> {
+        // Within the trace a request is open that has spans on both sides. At its end only the snapshot knows.
+        let active = self.number("/frame/load/active").unwrap_or(0.0) as u64;
+        let since = (self.bundle.manifest.created_unix_ms.saturating_mul(1000)).saturating_sub(self.trace.last_unix_us()?);
+        if active > 0 && since >= STUCK && !matches!(self.state(), Some("failed" | "stopped")) {
+            let active = if active == 1 { "a request is".into() } else { format!("{active} requests are") };
+            return finding("engine_stuck", Severity::Critical, format!("no span for {}, and {active} active", time(since)));
+        }
+        let gap = self.trace.silence.filter(|g| *g >= STUCK)?;
+        finding("engine_stuck", Severity::Critical, format!("no span for {} while a request was open; then it went on", time(gap)))
+    }
+
+    fn trace_gap(&self) -> Option<Finding> {
+        let gap = self.trace.silence.filter(|g| (SILENT..STUCK).contains(g))?;
+        finding("trace_gap", Severity::Warning, format!("the trace has no span for {} while a request was open", time(gap)))
+    }
+
+    fn panics(&self) -> Option<Finding> {
+        let of = |place: &str| {
+            let in_metrics = self.sample(&format!("sparkplug_panics_total{{where=\"{place}\"}}")).map(|n| n as u64);
+            self.fault["panics"][place].as_u64().max(in_metrics).unwrap_or(0)
+        };
+        let (engine, http, background) = (of("engine"), of("http"), of("background"));
+        let n = engine.saturating_add(http).saturating_add(background);
+        if n == 0 {
+            return None;
+        }
+        let mut text = format!("{}: {engine} in the engine, {http} in handlers, {background} in the background", count(n, "panic"));
+        if let Some(last) = self.fault["panics"]["last"].as_array().and_then(|l| l.last()) {
+            let field = |name: &str| plain(last[name].as_str().unwrap_or("?"));
+            text += &format!("; the last one at {} in {}: {}", field("at"), field("thread"), field("message"));
+        }
+        finding("panic", Severity::Serious, text)
+    }
+
+    fn weights_damaged(&self) -> Option<Finding> {
+        let n = self.number("/weights/integrity/mismatches").filter(|n| *n >= 1.0)?;
+        let mut f = finding("weights_damaged", Severity::Critical, format!("{} of weights in memory does not match its checksum", count(n as u64, "part")))?;
+        f.advice = Some("restart the server; if it comes back, check the memory of the machine".into());
+        Some(f)
+    }
+
+    fn memory_low(&self) -> Option<Finding> {
+        let host = |path: &str| self.bundle.part(path).and_then(|b| std::str::from_utf8(b).ok()).unwrap_or_default();
+        let kib = |name: &str| host(part::MEMINFO).lines().find_map(|l| l.strip_prefix(name)?.trim().strip_suffix(" kB")?.parse::<f64>().ok());
+        let total = self.number("/frame/memory/total_bytes").or_else(|| Some(kib("MemTotal:")? * 1024.0)).filter(|t| *t > 0.0)?;
+        let available = self.number("/frame/memory/available_bytes").or_else(|| Some(kib("MemAvailable:")? * 1024.0))?;
+        let waits = |l: &str| l.strip_prefix("memory some avg10=")?.split(' ').next()?.parse().ok();
+        let pressure = self.number("/frame/memory/pressure_avg10").or_else(|| host("host/pressure").lines().find_map(waits)).unwrap_or(0.0);
+        let share = available / total;
+        if share >= 0.05 && pressure <= 10.0 {
+            return None;
+        }
+        let gib = |bytes: f64| bytes / (1u64 << 30) as f64;
+        let mut text = format!("{:.1} of {:.1} GiB of memory are available", gib(available), gib(total));
+        if pressure > 10.0 {
+            text += &format!(", and something waited for memory {pressure:.0} % of the time");
+        }
+        finding("memory_low", if share < 0.02 { Severity::Critical } else { Severity::Warning }, text)
+    }
+
+    fn gpu_throttled(&self) -> Option<Finding> {
+        let why = self.snapshot.pointer("/frame/gpu/throttle")?.as_array()?;
+        let why: Vec<String> = why.iter().filter_map(|w| w.as_str().map(plain)).collect();
+        (!why.is_empty()).then(|| finding("gpu_throttled", Severity::Serious, format!("the GPU is slowed down: {}", why.join(", "))))?
+    }
+
+    fn request_failed(&self) -> Option<Finding> {
+        let of = |path: &str| self.snapshot.pointer(path).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        let failed = of("/recent").iter().chain(of("/frame/requests")).filter(|r| r["finish"] == "failed");
+        let ids: std::collections::BTreeSet<u64> = failed.filter_map(|r| r["id"].as_u64()).collect();
+        let counted = self.sample("sparkplug_requests_total{outcome=\"failed\"}").unwrap_or(0.0) as u64;
+        let n = counted.max(ids.len() as u64);
+        let mut text = format!("{} failed", count(n, "request"));
+        let last: Vec<String> = ids.iter().rev().take(5).map(u64::to_string).collect();
+        if !last.is_empty() {
+            text += &format!("; the last: {}", last.join(", "));
+        }
+        (n > 0).then(|| finding("request_failed", Severity::Serious, text))?
+    }
+
+    fn step_slow(&self) -> Option<Finding> {
+        let steps = self.snapshot.pointer("/frame/latency/steps").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        let best = |shape: &Shape| {
+            let same = |s: &&Value| s["streams"] == shape.streams && s["k"] == shape.k && s["source"] == shape.source;
+            steps.iter().find(same)?["best_p50_us"].as_u64()
+        };
+        let slow = self.trace.slow(best)?;
+        let text = format!(
+            "steps with {} took {} in the middle, and {} at their best (for {} of the last {})",
+            slow.shape,
+            time(slow.now),
+            time(slow.best),
+            time(slow.lasted),
+            time(self.trace.lasted())
+        );
+        finding("step_slow", Severity::Warning, text)
+    }
+
+    fn step_stall(&self) -> Option<Finding> {
+        let (n, shape, longest, usual) = self.trace.stalls()?;
+        let text = format!("{} took more than three times as long as usual: {} with {shape}, where {} is usual", count(n, "step"), time(longest), time(usual));
+        finding("step_stall", Severity::Info, text)
+    }
+
+    fn drafts_wasted(&self) -> Option<Finding> {
+        let sources = self.snapshot.pointer("/frame/decode/by_source")?.as_object()?;
+        let sum = |what: &str| sources.values().filter_map(|s| s[what].as_f64()).sum::<f64>();
+        let (drafted, pays) = (sum("drafted"), self.number("/frame/decode/pays_above")?);
+        let acceptance = sum("accepted") / drafted;
+        if drafted < 500.0 || acceptance > pays - 0.03 {
+            return None;
+        }
+        let text = format!("{:.0} % of {drafted:.0} drafts were accepted, and they pay above {:.0} %", 100.0 * acceptance, 100.0 * pays);
+        finding("drafts_wasted", Severity::Warning, text)
+    }
+
+    /// That the ring of a bundle does not go back to the start is no loss. This is about spans that a reader missed.
+    fn spans_lost(&self) -> Option<Finding> {
+        let n = self.number("/frame/spans_lost").filter(|n| *n >= 1.0)?;
+        finding("spans_lost", Severity::Info, format!("{} came too fast for the live page: its figures leave them out", count(n as u64, "span")))
+    }
+
+    fn by_the_doctor(&self) -> Vec<Finding> {
+        // Whether there is room for a server, and its port is free, was the question before this one started.
+        let started = self.state().is_some_and(|s| s != "starting");
+        let checks = self.doctor["checks"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let found = checks.iter().filter_map(|c| {
+            let severity = match c["status"].as_str()? {
+                "fail" => Severity::Serious,
+                "warn" => Severity::Warning,
+                _ => return None,
+            };
+            let name = c["check"].as_str()?;
+            if started && matches!(name, "memory" | "port") {
+                return None;
+            }
+            let mut f = finding(&format!("doctor_{}", plain(name)), severity, plain(c["detail"].as_str().unwrap_or_default()))?;
+            f.advice = c["advice"].as_str().map(plain);
+            Some(f)
+        });
+        found.collect()
+    }
+}
+
+/// Steps that can be compared with each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Shape {
+    pub streams: u32,
+    pub k: u32,
+    /// Where the drafts come from: `none`, `mtp`, `lookup` or `forced`.
+    pub source: &'static str,
+}
+
+impl std::fmt::Display for Shape {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}, K = {}", count(self.streams.into(), "stream"), self.k)?;
+        if matches!(self.source, "none" | "mtp") {
+            return Ok(());
+        }
+        write!(f, " and drafts by {}", self.source)
+    }
+}
+
+/// One step of the engine, for all streams that were in it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Step {
+    start: u64,
+    pub us: u64,
+    pub shape: Shape,
+    /// The streams and the rows for which the graph was built. The first step of one takes longer.
+    graph: (u32, u32),
+    /// Of how many streams there are spans, and what they add up to.
+    pub seen: u32,
+    pub tokens: u32,
+    pub drafted: u32,
+    pub accepted: u32,
+}
+
+/// `trace.jsonl`, as far as the rules need it. All times are µs since the start of the engine.
+#[derive(Debug, Default)]
+pub(crate) struct Trace {
+    epoch_unix_us: u64,
+    first: u64,
+    last: u64,
+    /// In the order of time.
+    pub steps: Vec<Step>,
+    /// The longest time without a span while a request was open.
+    silence: Option<u64>,
+    damaged: bool,
+}
+
+struct Slow {
+    shape: Shape,
+    now: u64,
+    best: u64,
+    lasted: u64,
+}
+
+impl Trace {
+    fn of(text: &[u8]) -> Trace {
+        let mut t = Trace::default();
+        // What the engine did, from and to; and from when to when each request was there.
+        let mut work: Vec<(u64, u64)> = vec![];
+        let mut open: HashMap<u64, (u64, u64)> = HashMap::new();
+        for line in text.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+            let v: Value = match serde_json::from_slice(line) {
+                Ok(v) if line.len() <= MAX_LINE => v,
+                _ => {
+                    t.damaged = true;
+                    continue;
+                }
+            };
+            if let Some(epoch) = v["epoch_unix_us"].as_u64() {
+                t.epoch_unix_us = epoch;
+            }
+            if v["type"] != "span" || work.len() == MAX_SPANS {
+                continue;
+            }
+            let (Some(start), Some(us)) = (v["t_us"].as_u64(), v["dur_us"].as_u64()) else {
+                t.damaged = true;
+                continue;
+            };
+            let end = start.saturating_add(us);
+            let kind = v["kind"].as_str().unwrap_or_default();
+            if let Some(id) = v["request"].as_u64().filter(|_| kind != "batch_step") {
+                let (from, to) = open.entry(id).or_insert((start, end));
+                (*from, *to) = (start.min(*from), end.max(*to));
+            }
+            // While a request waits, the engine need not work.
+            if kind != "queue_wait" {
+                work.push((start, end));
+            }
+            if kind == "decode_step" {
+                t.steps.push(step(&v, start, us));
+            }
+        }
+        work.sort_unstable();
+        t.first = work.first().map_or(0, |w| w.0);
+        t.last = t.first;
+        let mut open: Vec<(u64, u64)> = open.into_values().collect();
+        open.sort_unstable();
+        let mut open = open.into_iter().peekable();
+        // How long the requests are there that had come before the silence.
+        let mut until = 0;
+        for (start, end) in work {
+            if start > t.last.saturating_add(SILENT) {
+                while let Some((_, to)) = open.next_if(|(from, _)| *from <= t.last) {
+                    until = until.max(to);
+                }
+                if until >= start {
+                    t.silence = t.silence.max(Some(start - t.last));
+                }
+            }
+            t.last = t.last.max(end);
+        }
+        // The streams of a step have a span each, with the same time.
+        t.steps.sort_unstable();
+        t.steps.dedup_by(|b, a| {
+            let same = (a.start, a.us, a.shape) == (b.start, b.us, b.shape);
+            if same {
+                a.seen += b.seen;
+                a.tokens = a.tokens.saturating_add(b.tokens);
+                a.drafted = a.drafted.saturating_add(b.drafted);
+                a.accepted = a.accepted.saturating_add(b.accepted);
+            }
+            same
+        });
+        t
+    }
+
+    /// The end of the last span as a time of day; `None` without spans.
+    fn last_unix_us(&self) -> Option<u64> {
+        (self.last > 0).then(|| self.epoch_unix_us.saturating_add(self.last))
+    }
+
+    /// From the first span to the last.
+    pub fn lasted(&self) -> u64 {
+        self.last - self.first
+    }
+
+    /// The steps of each shape, in the order of time.
+    pub fn by_shape(&self) -> BTreeMap<Shape, Vec<&Step>> {
+        let mut shapes: BTreeMap<Shape, Vec<&Step>> = BTreeMap::new();
+        for s in &self.steps {
+            shapes.entry(s.shape).or_default().push(s);
+        }
+        shapes
+    }
+
+    /// The shape that was slowest against its best median so far, where `best` may know an earlier one.
+    fn slow(&self, best: impl Fn(&Shape) -> Option<u64>) -> Option<Slow> {
+        let mut worst: Option<(f64, Slow)> = None;
+        for (shape, steps) in self.by_shape() {
+            // With several streams the mix of prompts alone gives 1.15.
+            let limit = if shape.streams == 1 { 1.15 } else { 1.30 };
+            let mut lowest = best(&shape).filter(|b| *b > 0);
+            let (mut now, mut ratio, mut lasted) = (0, 0.0, 0);
+            for window in steps.chunk_by(|a, b| a.start / WINDOW == b.start / WINDOW).filter(|w| w.len() >= FEW) {
+                let median = quantile(window.iter().map(|s| s.us), 0.5);
+                let r = median as f64 / lowest.unwrap_or(median).max(1) as f64;
+                if r > limit {
+                    lasted += window.iter().map(|s| s.us).sum::<u64>();
+                    if r > ratio {
+                        (now, ratio) = (median, r);
+                    }
+                }
+                lowest = Some(lowest.map_or(median, |l| l.min(median)));
+            }
+            if ratio > worst.as_ref().map_or(0.0, |w| w.0) {
+                worst = Some((ratio, Slow { shape, now, best: lowest.unwrap_or(0), lasted }));
+            }
+        }
+        worst.map(|(_, slow)| slow)
+    }
+
+    /// How many single steps took three times the median of their shape, and of the longest one the shape,
+    /// the time and the median.
+    fn stalls(&self) -> Option<(u64, Shape, u64, u64)> {
+        // The first step of a graph builds it.
+        let mut graphs = HashSet::new();
+        let first: HashSet<u64> = self.steps.iter().filter(|s| graphs.insert(s.graph)).map(|s| s.start).collect();
+        let (mut n, mut worst) = (0, None);
+        for (shape, steps) in self.by_shape().into_iter().filter(|(_, steps)| steps.len() >= FEW) {
+            let usual = quantile(steps.iter().map(|s| s.us), 0.5);
+            for s in steps.iter().filter(|s| s.us > usual.saturating_mul(3) && !first.contains(&s.start)) {
+                n += 1;
+                if worst.is_none_or(|(_, longest, _)| s.us > longest) {
+                    worst = Some((shape, s.us, usual));
+                }
+            }
+        }
+        worst.map(|(shape, longest, usual)| (n, shape, longest, usual))
+    }
+}
+
+/// The span of one stream in a step.
+fn step(v: &Value, start: u64, us: u64) -> Step {
+    let field = |name: &str| v[name].as_u64().unwrap_or(0).min(u16::MAX.into()) as u32;
+    let (k, rows, accepted) = (field("k"), field("rows"), field("n_acc"));
+    // An older trace does not name the source. Without a drafter, further rows are drafts of the host.
+    let source = match v["source"].as_str() {
+        Some("mtp") => "mtp",
+        Some("forced") => "forced",
+        Some("lookup") => "lookup",
+        Some("none") => "none",
+        _ if k > 0 => "mtp",
+        _ if rows > 1 => "lookup",
+        _ => "none",
+    };
+    Step {
+        start,
+        us,
+        shape: Shape { streams: field("batch"), k, source },
+        graph: (field("graph_batch"), rows),
+        seen: 1,
+        tokens: field("n_emit").max(1),
+        drafted: if k > 0 { k } else { rows.saturating_sub(1) },
+        accepted,
+    }
+}
+
+/// The value below which the share `q` of them is; 0 without any.
+pub(crate) fn quantile(values: impl Iterator<Item = u64>, q: f64) -> u64 {
+    let mut v: Vec<u64> = values.collect();
+    let i = (q * v.len().saturating_sub(1) as f64).round() as usize;
+    if v.is_empty() {
+        return 0;
+    }
+    *v.select_nth_unstable(i).1
+}

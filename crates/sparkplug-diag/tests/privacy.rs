@@ -1,0 +1,302 @@
+//! Nothing private is in a bundle, and everything else is there as it was.
+mod common;
+
+use common::{meta, part, Random};
+use sparkplug_core::telemetry::Telemetry;
+use sparkplug_diag::{host_parts, read, write, Part, Reason, Redactor};
+
+/// A made-up user on a made-up machine.
+fn redactor() -> Redactor {
+    Redactor::new().home("/home/ada").host("dgx-lab7.example.org")
+}
+
+fn clean(text: &str) -> String {
+    String::from_utf8(redactor().clean(&[text.as_bytes()]).remove(0).into_owned()).unwrap()
+}
+
+#[track_caller]
+fn check(cases: &[(&str, &str)]) {
+    for (text, expected) in cases {
+        let once = clean(text);
+        assert_eq!(once, *expected, "\n  from {text}");
+        assert_eq!(clean(&once), once, "\n  a second time, from {text}");
+    }
+}
+
+#[test]
+fn the_value_beside_the_name_of_a_secret_goes() {
+    check(&[
+        // Variables, alone and in a command.
+        ("SPARKPLUG_API_KEY=hunter2", "SPARKPLUG_API_KEY=set"),
+        ("A=1\nSPARKPLUG_API_KEY=correct horse battery\nB=2\n", "A=1\nSPARKPLUG_API_KEY=set\nB=2\n"),
+        ("env HF_TOKEN=abc RUST_LOG=info sparkplug serve", "env HF_TOKEN=set RUST_LOG=info sparkplug serve"),
+        ("Environment=\"DB_PASSWORD=a b\" \"PORT=1\"", "Environment=\"DB_PASSWORD=set b\" \"PORT=1\""),
+        // As /proc/<pid>/environ and /proc/<pid>/cmdline have them.
+        ("PATH=/bin\0MY_SECRET=a b\nc\0TERM=xterm\0", "PATH=/bin\0MY_SECRET=set\0TERM=xterm\0"),
+        ("sparkplug\0serve\0--api-key\0a b\0--port\x008080\0", "sparkplug\0serve\0--api-key\0set\0--port\x008080\0"),
+        ("sparkplug\0--api-key=a b\0--port\x008080\0", "sparkplug\0--api-key=set\0--port\x008080\0"),
+        // Flags.
+        ("sparkplug serve --api-key letmein --port 8080", "sparkplug serve --api-key set --port 8080"),
+        ("sparkplug serve --api-key=letmein --port 8080", "sparkplug serve --api-key=set --port 8080"),
+        ("sparkplug serve --api-key 'let me in' --port 8080", "sparkplug serve --api-key 'set' --port 8080"),
+        ("[\"serve\", \"--hf-token\", \"let me in\", \"--port\"", "[\"serve\", \"--hf-token\", \"set\", \"--port\""),
+        ("sparkplug serve --api-key \\\n  letmein \\\n  --port 8080", "sparkplug serve --api-key \\\n  set \\\n  --port 8080"),
+        ("give it --api-key\nThe next line", "give it --api-key\nThe next line"),
+        ("token=5940 of max_tokens=8192, but token=59405940", "token=5940 of max_tokens=8192, but token=set"),
+        // Headers.
+        ("Authorization: Bearer abc def\r\nAccept: */*\r\n", "Authorization: set\r\nAccept: */*\r\n"),
+        ("curl -H \"X-API-Key: abc\" -H 'authorization: Basic YTpi' http://localhost", "curl -H \"X-API-Key: set\" -H 'authorization: set' http://localhost"),
+        ("Cookie: a=b; c=d\nHost: x", "Cookie: set\nHost: x"),
+        // What a program prints of its settings.
+        ("Args { api_key: Some(\"let me in\"), port: 8080 }", "Args { api_key: Some(\"set\"), port: 8080 }"),
+        ("{\"authorization\": b\"Bearer abc\", \"accept\": \"*/*\"", "{\"authorization\": b\"set\", \"accept\": \"*/*\""),
+        ("api_key = \"let me in\"\nport = 8080", "api_key = \"set\"\nport = 8080"),
+        ("got {\\\"api_key\\\":\\\"let me in\\\",\\\"port\\\":1}", "got {\\\"api_key\\\":\\\"set\\\",\\\"port\\\":1}"),
+        // In a URL.
+        ("GET /v1/models?api_key=abc&limit=5 HTTP/1.1", "GET /v1/models?api_key=set&limit=5 HTTP/1.1"),
+        ("proxy http://ada:letmein@proxy:3128/ in use", "proxy http://set@proxy:3128/ in use"),
+        // By their shape alone.
+        ("the key sk-proj-0123456789abcdefABCDEF was refused", "the key set was refused"),
+        ("hf_abcdefghijklmnopqrstuvwxyz0123456789", "set"),
+        ("jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9P end", "jwt set end"),
+        ("sent Bearer 0123abcd-ef", "sent Bearer set"),
+        ("a\n-----BEGIN PRIVATE KEY-----\nMIIE\nabcd\n-----END PRIVATE KEY-----\nb", "a\n-----BEGIN PRIVATE KEY-----set-----END PRIVATE KEY-----\nb"),
+    ]);
+}
+
+#[test]
+fn json_is_read_as_json() {
+    check(&[
+        (r#"{"api_key": "let me in", "port": 8080}"#, r#"{"api_key": "set", "port": 8080}"#),
+        (r#"{"apiKey":"a","XApiKey":"b","openai.api-key":"c","password":1234}"#, r#"{"apiKey":"set","XApiKey":"set","openai.api-key":"set","password":"set"}"#),
+        // Whether there is one is worth to know.
+        (r#"{"api_key": null, "secret": "", "token": false, "password": "none"}"#, r#"{"api_key": null, "secret": "", "token": false, "password": "none"}"#),
+        (r#"{"password": 4711471147114711, "n": 4711471147114711, "m": 4711}"#, r#"{"password": "set", "n": "set", "m": 4711}"#),
+        (r#"{"api_keys": ["a", "b"], "credentials": {"id": "x", "n": 5}}"#, r#"{"api_keys": ["set", "set"], "credentials": {"id": "set", "n": "set"}}"#),
+        (r#"{"args": ["serve", "--api-key", "a b", "--port", "8080"]}"#, r#"{"args": ["serve", "--api-key", "set", "--port", "8080"]}"#),
+        (r#"[["authorization", "Bearer x"], ["accept", "*/*"]]"#, r#"[["authorization", "set"], ["accept", "*/*"]]"#),
+        (
+            r#"[{"name": "MY_KEY", "value": "a"}, {"name": "PORT", "value": "8080"}]"#,
+            r#"[{"name": "MY_KEY", "value": "set"}, {"name": "PORT", "value": "8080"}]"#,
+        ),
+        // The rules for text hold in a string.
+        (r#"{"cmd": "serve --api-key \"a b\" --port 1"}"#, r#"{"cmd": "serve --api-key \"set\" --port 1"}"#),
+        (r#"{"env": "A=1\nTHE_TOKEN=x y\nB=2"}"#, r#"{"env": "A=1\nTHE_TOKEN=set\nB=2"}"#),
+        (r#"{"p\u0061ssword": "l\u0065t"}"#, r#"{"p\u0061ssword": "set"}"#),
+        // Tokens that are counted, and those of a request.
+        (
+            r#"{"max_tokens": 4096, "token": "abc", "tokens": [1, 2], "eos_token": "</s>"}"#,
+            r#"{"max_tokens": 4096, "token": "set", "tokens": "removed", "eos_token": "</s>"}"#,
+        ),
+        (r#"{"messages": [{"role": "user", "content": "hi"}], "n": 1}"#, r#"{"messages": "removed", "n": 1}"#),
+        (r#"{"prompt": "hi", "prompt_tokens": 5, "text": "a step was slow"}"#, r#"{"prompt": "removed", "prompt_tokens": 5, "text": "a step was slow"}"#),
+        // JSON lines, and one that is broken: then it is searched as text.
+        ("{\"secret\":\"a\"}\n{\"n\":1}\n", "{\"secret\":\"set\"}\n{\"n\":1}\n"),
+        ("{\"secret\":\"a\"}\n{\"n\":", "{\"secret\":\"set\"}\n{\"n\":"),
+        ("{\"prompt\":\"my words\",\"messages\":[{\"content\":\"mine\"}],\"n\":", "{\"prompt\":\"removed\",\"messages\":removed,\"n\":"),
+        ("{\"headers\": {\"x\": \"a\"}, \"n\": 1,}", "{\"headers\": set, \"n\": 1,}"),
+    ]);
+    // Deeper than anybody nests, but no trouble.
+    let deep = |inner: &str| format!("{}{inner}{}", "[".repeat(5000), "]".repeat(5000));
+    assert_eq!(clean(&deep("{\"password\":\"abc\"}")), deep("{\"password\":\"set\"}"));
+}
+
+#[test]
+fn directories_and_names_of_people_and_machines_go() {
+    check(&[
+        ("/home/ada/models/x.splug", "~/models/x.splug"),
+        ("in /home/ada.", "in ~."),
+        ("/home/ada", "~"),
+        ("/home/adam/x /home/ada.old/x /Users/ada/x", "/home/*/x /home/*/x /Users/*/x"),
+        (r#"{"path": "\/home\/ada\/x", "of": "/home/eve"}"#, r#"{"path": "~/x", "of": "/home/*"}"#),
+        ("file=%2Fhome%2Fada%2Fx", "file=~%2Fx"),
+        ("/data/ada/models of ada, not adaptive or ada_x", "/data/*/models of *, not adaptive or ada_x"),
+        ("USER=ada\nLOGNAME=ada\nPWD=/tmp\n", "USER=set\nLOGNAME=set\nPWD=/tmp\n"),
+        ("http://dgx-lab7:8080 on DGX-LAB7.example.org.", "http://host:8080 on host."),
+        ("bundle_dgx-lab7_1 and dgx-lab70", "bundle_host_1 and dgx-lab70"),
+        (r#"{"node": "dgx-lab7", "at dgx-lab7": 1}"#, r#"{"node": "host", "at host": 1}"#),
+    ]);
+    // A short one that the caller knows, wherever it stands apart.
+    let known = |text: &str| String::from_utf8(Redactor::new().secret("hunter2").clean(&[text.as_bytes()]).remove(0).into_owned()).unwrap();
+    assert_eq!(
+        known(r#"{"by_key": {"hunter2": 5, "a": "log_hunter2.txt"}, "b": "xhunter21"}"#),
+        r#"{"by_key": {"set": 5, "a": "log_set.txt"}, "b": "xhunter21"}"#
+    );
+    // A secret with a space in it, once found, goes as a whole from where only its first word is seen.
+    check(&[("A_KEY=one Two3\nand then A_KEY=one Two3, or --a-key one Two3", "A_KEY=set\nand then A_KEY=set, or --a-key set")]);
+    // Names that are words as well.
+    let on = |host: &str, text: &str| String::from_utf8(Redactor::new().host(host).clean(&[text.as_bytes()]).remove(0).into_owned()).unwrap();
+    assert_eq!(on("memory", r#"{"memory": {"total": 1}, "on": "memory"}"#), r#"{"memory": {"total": 1}, "on": "host"}"#);
+    assert_eq!(on("spark", "sparkplug_up 1\nspark_x 1\nSpark"), "sparkplug_up 1\nspark_x 1\nhost");
+    assert_eq!(on("localhost", "http://localhost:8080"), "http://localhost:8080");
+    assert_eq!(on("a", "a step"), "a step");
+    let of_a_service = Redactor::new().home("/");
+    assert_eq!(&*of_a_service.clean(&[b"/etc/x"])[0], b"/etc/x");
+}
+
+/// Everything a server puts into a bundle, on a machine with nothing private in it.
+fn honest_parts() -> Vec<Part> {
+    let mut metrics = String::new();
+    Telemetry::default().render_prometheus(&mut metrics);
+    assert!(metrics.lines().count() > 100);
+    let config = r#"{"api_key": null, "host": "127.0.0.1", "port": 8080, "max_new_tokens": 4096, "token_watch": "on", "model": "/srv/models/x.splug"}"#;
+    let mut parts = host_parts();
+    assert_eq!(parts.len(), 6, "a Linux has them all");
+    parts.extend([
+        part("doctor.json", include_str!("data/doctor.json")),
+        part("snapshot.json", include_str!("data/snapshot.json")),
+        part("history.json", r#"{"schema": 1, "res_s": 1, "end_unix_ms": 1797926400000, "columns": {"itl_p50_us": [null, 18200]}}"#),
+        part("metrics.prom", metrics),
+        part("config.json", config),
+        sparkplug_diag::trace(&Telemetry::default(), &[("runtime_profile", "balanced")]),
+        sparkplug_diag::fault("K05: the device does not answer", &Telemetry::default()),
+    ]);
+    parts
+}
+
+#[test]
+fn what_is_not_private_stays_byte_for_byte() {
+    let parts = honest_parts();
+    let bytes: Vec<&[u8]> = parts.iter().map(|p| p.bytes.as_slice()).collect();
+    for (p, clean) in parts.iter().zip(redactor().clean(&bytes)) {
+        assert!(clean == p.bytes, "{}:\n{}", p.path, String::from_utf8_lossy(&clean));
+    }
+}
+
+/// In every part: secrets of its own as a flag, as a variable, in a header and in a path; others that are beside their name
+/// in one part and only in a path in the next; one that the caller knows; the home directory and the host.
+#[test]
+fn a_secret_is_nowhere_in_the_file() {
+    const FLAG: &str = "flag-Zq81vXw0";
+    const VARIABLE: &str = "variable Zq82/vXw0";
+    const HEADER: &str = "header+Zq83\"vXw0";
+    const KNOWN: &str = "kn0wn";
+    let line = |i: usize| match i % 3 {
+        0 => format!("sparkplug serve --api-key {FLAG} --port 80\nopened /run/{HEADER}/log and /srv/{KNOWN}/x\n"),
+        1 => format!("SPARKPLUG_API_KEY={VARIABLE}\nGET /{FLAG}/x?q=variable%20Zq82%2FvXw0 of {KNOWN}\n"),
+        _ => format!("X-Api-Key: {HEADER}\nfile:///tmp/{VARIABLE}/y, {FLAG}{FLAG}\n"),
+    };
+    let mut parts = honest_parts();
+    for (i, p) in parts.iter_mut().enumerate() {
+        let own =
+            format!("sparkplug --api-key own{i}a-Zq9x --port 80\nMY_TOKEN=own{i}b-Zq9x\nAuthorization: Bearer own{i}c-Zq9x\n/srv/own{i}c-Zq9x/own{i}a-Zq9x\n");
+        let planted = format!("{}{own}ada@dgx-lab7:/home/ada/{KNOWN}\n", line(i));
+        if p.path.ends_with(".json") {
+            // As a member of the document, so that it is still JSON.
+            let text = String::from_utf8(p.bytes.clone()).unwrap();
+            let member = format!("{{\"planted\": {}, \"of dgx-lab7\": 1, ", serde_json::Value::from(planted.as_str()));
+            p.bytes = text.replacen('{', &member, 1).into_bytes();
+            serde_json::from_slice::<serde_json::Value>(&p.bytes).unwrap();
+        } else {
+            p.bytes.extend(planted.as_bytes());
+        }
+    }
+    let message = format!("cannot open /home/ada/{HEADER} on dgx-lab7: {}", line(1));
+    let mut out = vec![];
+    write(&parts, &meta(Reason::Fault { message }), &redactor().secret(KNOWN), &mut out).unwrap();
+
+    let found = |what: &str| out.windows(what.len()).any(|w| w.eq_ignore_ascii_case(what.as_bytes()));
+    for what in ["Zq81", "Zq82", "Zq83", "Zq9x", "vXw0", KNOWN, "dgx-lab7", "/home/ada", "ada@"] {
+        assert!(!found(what), "{what} is in the file");
+    }
+    // The rest is there, and the documents can still be read.
+    let bundle = read(&out[..]).unwrap();
+    assert_eq!(bundle.parts().count(), parts.len());
+    for (path, bytes) in bundle.parts().filter(|(path, _)| path.ends_with(".json")) {
+        let v: serde_json::Value = serde_json::from_slice(bytes).unwrap_or_else(|e| panic!("{path}: {e}"));
+        assert!(v["planted"].as_str().unwrap().contains("host:~/set"), "{path}: {}", v["planted"]);
+    }
+    let Reason::Fault { message } = &bundle.manifest.reason else { panic!() };
+    assert!(message.starts_with("cannot open ~/set on host: SPARKPLUG_API_KEY=set\n"), "{message}");
+}
+
+#[test]
+fn a_text_of_any_kind_is_taken() {
+    let words: Vec<&[u8]> = [
+        "\"",
+        "'",
+        "\\",
+        "\\\"",
+        "{",
+        "}",
+        "[",
+        "]",
+        ":",
+        "=",
+        ",",
+        " ",
+        "\n",
+        "\0",
+        "--api-key",
+        "api_key",
+        "API_KEY",
+        "Authorization",
+        "Bearer ",
+        "sk-",
+        "://",
+        "@",
+        "/home/",
+        "/home/ada",
+        "dgx-lab7",
+        ".",
+        "..",
+        "-----BEGIN PRIVATE KEY-----",
+        "-----END ",
+        "eyJhbGciOiJI",
+        "Some(",
+        "b\"",
+        "null",
+        "1e5",
+        "\\u00",
+        "é",
+        "prompt",
+        "\"value\"",
+        "?token=",
+        "&",
+        "K3YK3YK3Y",
+    ]
+    .iter()
+    .map(|w| w.as_bytes())
+    .chain([&[0xff][..], &[0xc3]])
+    .collect();
+    let mut random = Random(41);
+    let mut documents = 0;
+    for i in 0..20_000 {
+        let some = |random: &mut Random, n: usize| -> Vec<u8> { (0..1 + random.below(n)).flat_map(|_| words[random.below(words.len())]).copied().collect() };
+        let mut text = some(&mut random, 24);
+        if i % 4 == 0 {
+            // The same as a value in a document, beside a name that is one of the words too.
+            let of = |t: Vec<u8>| serde_json::Value::from(String::from_utf8_lossy(&t)).to_string();
+            text = format!("{{{}: [{}, 1], \"n\": {}}}", of(some(&mut random, 3)), of(text), of(some(&mut random, 9))).into_bytes();
+        }
+        let r = redactor().secret("K3YK3YK3Y");
+        let clean = r.clean(&[&text]).remove(0);
+        let gone = |what: &[u8]| !clean.windows(what.len()).any(|w| w == what);
+        assert!(gone(b"K3YK3YK3Y"), "{:?}\n{:?}", String::from_utf8_lossy(&text), String::from_utf8_lossy(&clean));
+        // A document stays one.
+        let document = |t: &[u8]| serde_json::from_slice::<serde_json::Value>(t).is_ok_and(|v| v.is_object() || v.is_array());
+        documents += document(&text) as u32;
+        assert!(!document(&text) || document(&clean), "{:?}\n{:?}", String::from_utf8_lossy(&text), String::from_utf8_lossy(&clean));
+    }
+    assert!(documents >= 5000, "{documents}");
+}
+
+#[test]
+fn the_redactor_does_not_say_what_it_knows() {
+    let shown = format!("{:?}", redactor().secret("hunter2"));
+    assert_eq!(shown, "Redactor { secrets: 1, .. }");
+}
+
+/// This process has a home and a host; its arguments and variables are searched like any other text.
+#[test]
+fn a_process_knows_itself() {
+    let r = Redactor::of_this_process();
+    let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
+    let name = host.trim().split('.').next().unwrap();
+    if name.len() >= 3 && !["localhost", "sparkplug", "host"].contains(&name) {
+        assert_eq!(&*r.clean(&[format!("on {name}:").as_bytes()])[0], b"on host:");
+    }
+    if let Some(home) = std::env::var("HOME").ok().filter(|h| h.len() > 1) {
+        assert_eq!(&*r.clean(&[format!("{home}/x").as_bytes()])[0], b"~/x");
+    }
+}

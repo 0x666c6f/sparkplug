@@ -1,0 +1,110 @@
+//! The directory with the last bundles.
+mod common;
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime};
+
+use common::{full_ring, meta, part};
+use sparkplug_diag::{read, trace, Meta, Reason, Redactor, Shelf};
+
+fn soon() -> Instant {
+    Instant::now() + Duration::from_secs(30)
+}
+
+fn at(unix_ms: u64) -> Meta {
+    Meta { created_unix_ms: unix_ms, ..meta(Reason::Asked) }
+}
+
+/// The names in a directory, hidden ones too.
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_bundle_of_three_megabytes_is_on_disk_in_a_fifth_of_a_second() {
+    let dir = tempfile::tempdir().unwrap();
+    let shelf = Shelf::new(dir.path());
+    // The trace of a full ring is nearly all of it.
+    let trace = trace(&full_ring(), &[("runtime_profile", "balanced")]);
+    let config = r#"{"api_key": "a key of 16 or more"}"#;
+    let parts = vec![part("snapshot.json", include_str!("data/snapshot.json")), trace, part("config.json", config)];
+    let bytes: usize = parts.iter().map(|p| p.bytes.len()).sum();
+    assert!((3_000_000..4_000_000).contains(&bytes), "{bytes}");
+    let redactor = Redactor::new().home("/home/ada").host("dgx-lab7").secret("another key of 16");
+
+    // The best of five: a machine that builds something else at the same time says nothing about this.
+    let times = [1, 2, 3, 4, 5].map(|i| {
+        let parts = parts.clone();
+        let begin = Instant::now();
+        let path = shelf.put(parts, &at(i), &redactor, soon()).unwrap();
+        let took = begin.elapsed();
+        assert_eq!(read(std::fs::File::open(path).unwrap()).unwrap().parts().count(), 3);
+        took
+    });
+    println!("{bytes} bytes: {times:?}");
+    assert!(times.iter().min().unwrap() < &Duration::from_millis(200), "{times:?}");
+}
+
+#[test]
+fn a_deadline_that_has_passed_leaves_nothing_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let shelf = Shelf::new(dir.path());
+    let result = shelf.put(vec![part("a", "b")], &at(1), &Redactor::new(), Instant::now());
+    assert_eq!((result, names(dir.path())), (None, vec![]));
+
+    // One that passes while the file is written. Going over 48 MB takes longer than this.
+    let large = || vec![part("a", vec![b'x'; 24 << 20]), part("b", vec![b'='; 24 << 20])];
+    for ms in [1, 3, 10] {
+        let parts = large();
+        let begin = Instant::now();
+        assert_eq!(shelf.put(parts, &at(1), &Redactor::new(), begin + Duration::from_millis(ms)), None);
+        assert_eq!(names(dir.path()), [""; 0], "after {ms} ms");
+        assert!(begin.elapsed() < Duration::from_secs(2), "{:?} for a deadline of {ms} ms", begin.elapsed());
+    }
+    // Nor does anything come later, when the threads are through.
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(names(dir.path()), [""; 0]);
+}
+
+#[test]
+fn the_newest_five_stay() {
+    let dir = tempfile::tempdir().unwrap();
+    let shelf = Shelf::new(dir.path().join("a/b"));
+    let put = |ms: u64| shelf.put(vec![part("a", "b")], &at(ms), &Redactor::new(), soon()).unwrap();
+    let name = |ms: u64| at(ms).file_name();
+    for ms in 1000..1007 {
+        assert_eq!(put(ms), shelf.dir.join(name(ms)));
+    }
+    assert_eq!(names(&shelf.dir), [1002, 1003, 1004, 1005, 1006].map(name));
+    // The clock was set back: the new one is the oldest by its name, and still the one that is wanted.
+    put(5);
+    assert_eq!(names(&shelf.dir), [5, 1003, 1004, 1005, 1006].map(name));
+    // Two at the same time are two.
+    let second = put(1006);
+    assert!(second.to_str().unwrap().ends_with("-6d795e7-2.tar.gz") && names(&shelf.dir).contains(&name(1006)), "{second:?}");
+    assert_eq!(names(&shelf.dir).len(), 5);
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode(&second), mode(&shelf.dir)), (0o600, 0o700), "for the user alone");
+
+    let one = Shelf { keep: 0, ..shelf.clone() };
+    one.put(vec![], &at(2000), &Redactor::new(), soon()).unwrap();
+    assert_eq!(names(&shelf.dir), [name(2000)]);
+}
+
+#[test]
+fn files_of_others_stay_and_what_was_cut_off_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = SystemTime::now() - Duration::from_secs(300);
+    for (name, is_old) in [("notes.txt", true), (".sparkplug-bundle-1-0", true), (".sparkplug-bundle-2-0", false), ("sparkplug-bundle-mine.zip", true)] {
+        let file = std::fs::File::create(dir.path().join(name)).unwrap();
+        if is_old {
+            file.set_modified(old).unwrap();
+        }
+    }
+    Shelf::new(dir.path()).put(vec![part("a", "b")], &at(9), &Redactor::new(), soon()).unwrap();
+    // The second one may still be written by another server.
+    assert_eq!(names(dir.path()), [".sparkplug-bundle-2-0", "notes.txt", &at(9).file_name(), "sparkplug-bundle-mine.zip"]);
+}
