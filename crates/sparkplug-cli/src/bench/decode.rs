@@ -655,9 +655,9 @@ mod tests {
         let whole = judge(&EXACT, 0, &good, Some(&section(70.0)));
         assert_eq!((whole.verdict(), whole.criteria.len()), (Verdict::Pass, 4), "{}", whole.line());
         // The profile of a011a9b (M2_NOTES.md §5): the rate holds, two bandwidths do not.
-        let a011a9b = judge(&EXACT, 0, &[("K03", 187.3), ("K06", 161.8), ("K13", 208.7)], Some(&section(70.0)));
-        assert_eq!(a011a9b.verdict(), Verdict::Fail);
-        assert!(a011a9b.line().ends_with("FAIL (K03 while decoding 187.3 GB/s ≥ 200; K06 while decoding 161.8 GB/s ≥ 200)"), "{}", a011a9b.line());
+        let slow = judge(&EXACT, 0, &[("K03", 187.3), ("K06", 161.8), ("K13", 208.7)], Some(&section(70.0)));
+        assert_eq!(slow.verdict(), Verdict::Fail);
+        assert!(slow.line().ends_with("FAIL (K03 while decoding 187.3 GB/s ≥ 200; K06 while decoding 161.8 GB/s ≥ 200)"), "{}", slow.line());
         assert_eq!(judge(&EXACT, 0, &good, Some(&section(59.5))).verdict(), Verdict::Fail);
         // A half is not the whole.
         let half = judge(&EXACT, 0, &good, None);
