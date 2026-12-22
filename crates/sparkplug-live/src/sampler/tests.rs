@@ -1,0 +1,577 @@
+//! The sampler on an engine that is made up, second by second, and on the reference backend.
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use sparkplug_core::engine::{Engine, Generation};
+
+use super::*;
+use crate::host::Host;
+use crate::ledger::tests::stock_plan;
+use crate::model::tests::{facts, weights};
+use crate::testing::{engine, engine_with, heap, request, sources, Dice, Fake};
+use crate::watch::{Verdicts, COLLAPSED};
+use crate::{Probe, Sources};
+
+const EPOCH: u64 = 1_797_926_400_000_000;
+
+/// The sampler of a made-up engine that serves the stock model.
+struct Bench {
+    s: Sampler,
+    fake: Fake,
+    input: Input,
+    now: u64,
+    /// Requests that have come and are not over.
+    active: u32,
+    /// The kinds of all warnings that have opened.
+    opened: Vec<String>,
+}
+
+impl Bench {
+    fn new() -> Bench {
+        let facts = EngineFacts { slots: Fake::SLOTS, max_concurrency: Fake::SLOTS, ..facts() };
+        let s = Sampler::new(Fixed { facts, weights: weights(), plan: stock_plan(Fake::SLOTS), records: true, epoch_unix_us: EPOCH });
+        let mut input = Input::new();
+        input.state = EngineState::Busy;
+        input.sensed.machine = Machine { total: 128 << 30, available: 60 << 30, page_cache: 32 << 30, dirty: 0, swap_free: 0, pressure: Some(0.0) };
+        input.sensed.process = Process { resident: 1 << 30, anonymous: 400 << 20, ..Default::default() };
+        Bench { s, fake: Fake::new(), input, now: 0, active: 0, opened: vec![] }
+    }
+
+    /// One tick at `now`, for which the engine has worked by `work` until then.
+    fn tick(&mut self, now: u64, work: &mut dyn FnMut(&mut Fake)) {
+        while self.fake.now < now {
+            work(&mut self.fake);
+        }
+        self.fake.until(now, &mut self.input.events);
+        for e in &self.input.events {
+            match e.what {
+                What::Submitted { .. } => self.active += 1,
+                What::Finished { .. } => self.active -= 1,
+                _ => {}
+            }
+        }
+        (self.input.sensed.active, self.input.sensed.leased) = (self.active, self.active);
+        self.input.second = now / SECOND != self.now / SECOND;
+        self.input.unix_ms = (EPOCH + now) / 1000;
+        self.now = now;
+        self.s.tick(now, &mut self.input, &|_| None);
+        self.opened.extend(self.s.news().0.into_iter().filter(|a| a.ended_unix_ms.is_none()).map(|a| a.kind));
+    }
+
+    /// Ticks every `every` µs for so many seconds.
+    fn run(&mut self, seconds: u64, every: u64, work: &mut dyn FnMut(&mut Fake)) {
+        let end = self.now + seconds * SECOND;
+        while self.now < end {
+            self.tick((self.now / every + 1) * every, work);
+        }
+    }
+}
+
+/// The steps of the stock model by how many streams run and how many of them a program has: 18.2 ms for one, 37.7 ms for eight.
+fn took(streams: usize, entries: usize) -> u64 {
+    if streams == 1 {
+        18_200
+    } else {
+        17_400 + 2_540 * entries as u64
+    }
+}
+
+/// `n` streams all the time, with prompts and answers of all lengths.
+fn busy(n: usize) -> impl FnMut(&mut Fake) {
+    move |f: &mut Fake| {
+        while f.streams() < n {
+            let (prompt, tokens) = (100 + f.dice.roll(6_000) as u32, 20 + f.dice.roll(900) as u32);
+            f.begin(prompt, tokens);
+        }
+        f.round(2, took);
+    }
+}
+
+#[test]
+fn the_frame_says_what_the_engine_did() {
+    let mut b = Bench::new();
+    b.run(1, SECOND, &mut |f| f.rest(SECOND));
+    let before = b.s.frame();
+    assert_eq!((before.decode.tokens_per_s.now, before.decode.busy_ratio, before.bandwidth), (Some(0.0), 0.0, None));
+    // Eight streams that go on for a minute: no prompts in between.
+    (0..8).for_each(|_| _ = b.fake.begin(1_000, 100_000));
+    b.run(80, 250_000, &mut |f| f.round(2, took));
+    let f = b.s.frame();
+    assert_eq!((f.load.active, f.load.queued, f.load.slots_leased, f.requests.len()), (8, 0, 8, 8));
+    let near = |got: Option<f64>, want: f64, by: f64| assert!((got.unwrap() / want - 1.0).abs() < by, "{got:?}, not {want}");
+    // 8 × 1.7 tokens in 37.72 ms and the 60 µs behind them.
+    let per_s = 8.0 * 1.7 / 0.03778;
+    near(f.decode.tokens_per_s.mean60, per_s, 0.01);
+    near(f.decode.tokens_per_s.now, per_s, 0.07);
+    near(f.decode.tokens_per_step, 1.7, 0.01);
+    near(f.decode.acceptance, 0.7, 0.01);
+    near(f.load.streams_per_step, 8.0, 1e-9);
+    near(f.decode.pays_above, per_s * 1.3 / 1000.0, 0.07);
+    assert!(f.decode.busy_ratio > 0.99 && f.prefill.tokens_per_s.now.is_none());
+    assert_eq!(f.prefill.computed_total, 8_000);
+    assert_eq!(f.decode.by_source.keys().collect::<Vec<_>>(), ["mtp"]);
+    let step = &f.latency.steps[0];
+    assert_eq!((step.streams, step.k, step.source.as_str(), step.us.p50, f.latency.steps.len()), (8, 1, "mtp", 37_720, 1));
+    assert_eq!(f.latency.itl_us.unwrap().p99, 37_780);
+    let w = f.bandwidth.unwrap();
+    assert!((6.9e9..7.2e9).contains(&(w.step_bytes as f64)) && (0.6..0.8).contains(&w.of_peak.unwrap()), "{w:?}");
+    assert_eq!(w.basis, Basis::Estimated);
+    let kv = f.memory.rows.iter().find(|r| r.id == "kv").unwrap().used_bytes.unwrap();
+    assert_eq!(kv, f.requests.iter().map(|r| r.kv_bytes).sum::<u64>());
+    let r = &f.requests[0];
+    assert_eq!((r.state, r.prompt_tokens, r.k, r.flags.clone()), (Phase::Decoding, 1_000, 1, vec!["stream".to_string()]));
+    near(r.tokens_per_s, 1.7 / 0.03778, 0.25);
+    assert_eq!(b.opened, Vec::<String>::new());
+    b.run(1, SECOND, &mut |f| f.rest(SECOND));
+    assert_eq!(b.s.frame().decode.tokens_total, b.fake.written);
+}
+
+#[test]
+fn a_program_that_is_read_in_two_halves_counts_once() {
+    let run = |cut: bool| {
+        let mut b = Bench::new();
+        (0..8).for_each(|_| _ = b.fake.begin(1_000, 100_000));
+        for i in 1..200u64 {
+            b.fake.round(2, took);
+            let end = b.fake.now - 60;
+            if cut {
+                // Half of its spans are there 1 ms after its end, the others at the next tick.
+                let half = b.fake.events.len() - 5;
+                let rest = b.fake.events.split_off(half);
+                b.fake.until(end + 1_000, &mut b.input.events);
+                b.input.second = false;
+                b.s.tick(end + 1_000, &mut b.input, &|_| None);
+                b.fake.events = rest;
+            }
+            let now = end + if i % 2 == 0 { 1_500 } else { 9_000 };
+            b.fake.until(now, &mut b.input.events);
+            b.input.second = i % 20 == 0;
+            b.s.tick(now, &mut b.input, &|_| None);
+        }
+        let f = b.s.frame();
+        (f.decode.tokens_total, f.decode.busy_ratio, f.latency.steps.clone(), f.bandwidth.unwrap().step_bytes)
+    };
+    assert_eq!(run(true), run(false));
+}
+
+/// The requirement: under a load that changes all the time, where the mix of the prompts makes the same program take up to 1.15 times
+/// as long, no rule opens. That is with several streams; a stream alone has no mix, and its prompt moves its steps by 1.10.
+#[test]
+fn half_an_hour_of_changing_prompts_opens_no_rule() {
+    let mut b = Bench::new();
+    let mut dice = Dice(7);
+    let (mut streams, mut until, mut mix, mut worst) = (1, 0, 1.0, 0.0f64);
+    for minute in 0..30 {
+        b.run(60, SECOND, &mut |f| {
+            if f.now > until {
+                // Every 5 to 45 s others come and go, and with them the mix.
+                until = f.now + (5 + dice.roll(40)) * SECOND;
+                streams = [1, 1, 2, 4, 8, 8, 12, 16][dice.roll(8) as usize];
+                mix = 1.0 + dice.share() * if streams == 1 { 0.10 } else { 0.15 };
+                while f.streams() > streams {
+                    f.end(0, "cancelled");
+                }
+                if dice.roll(6) == 0 {
+                    // Nobody asks for a while.
+                    while f.streams() > 0 {
+                        f.end(0, "stop");
+                    }
+                    f.rest(dice.roll(20) * SECOND);
+                }
+            }
+            while f.streams() < streams {
+                let (prompt, tokens) = (100 + dice.roll(8_000) as u32, 20 + dice.roll(1_500) as u32);
+                f.begin(prompt, tokens);
+            }
+            f.right = 0.5 + 0.3 * (mix - 1.0) / 0.15;
+            let noise = 1.0 + 0.02 * (dice.share() - 0.5);
+            f.round(if streams == 1 { 3 } else { 2 }, |n, entries| (took(n, entries) as f64 * mix * noise) as u64);
+        });
+        // The memory of the process and of the machine goes up and down.
+        let (a, m) = (dice.roll(20), dice.roll(300));
+        (b.input.sensed.process.anonymous, b.input.sensed.machine.available) = ((400 + a) << 20, (60 << 30) - (m << 20));
+        assert_eq!(b.opened, Vec::<String>::new(), "in minute {minute}");
+        let v: serde_json::Value = serde_json::from_str(&b.s.rules()).unwrap();
+        assert_eq!(v["rules"][2]["kind"], "step_slow");
+        worst = v["rules"][2]["value"].as_f64().map_or(worst, |x| worst.max(x));
+    }
+    println!("the slowest shape took {worst:.3} times its best median");
+    assert!(worst > 1.05, "the rule had something to judge: {worst}");
+}
+
+#[test]
+fn slow_steps_a_stall_and_an_engine_that_is_stuck_are_seen() {
+    let mut b = Bench::new();
+    b.run(30, 250_000, &mut busy(8));
+    assert_eq!(b.opened, Vec::<String>::new());
+    b.fake.round(2, |_, _| 130_000);
+    b.run(3, 250_000, &mut busy(8));
+    assert_eq!(b.opened, ["step_stall"]);
+    // The same, while a graph was captured.
+    b.input.sensed.graphs = 1;
+    b.fake.round(2, |_, _| 130_000);
+    b.run(20, 250_000, &mut busy(8));
+    assert_eq!(b.opened, ["step_stall"]);
+
+    b.run(20, 250_000, &mut |f| {
+        while f.streams() < 8 {
+            f.begin(500, 300);
+        }
+        f.round(2, |n, entries| took(n, entries) * 14 / 10);
+    });
+    assert_eq!(b.opened, ["step_stall", "step_slow"]);
+
+    // It records nothing any more, though its requests are still there.
+    let last = b.fake.now;
+    b.run(9, 250_000, &mut |f| f.rest(SECOND));
+    assert!(!b.s.is_open(Kind::EngineStuck) && b.now < last + 10 * SECOND);
+    b.run(3, 250_000, &mut |f| f.rest(SECOND));
+    assert!(b.s.is_open(Kind::EngineStuck));
+    assert_eq!(b.opened, ["step_stall", "step_slow", "engine_stuck"]);
+    let f = b.s.frame();
+    assert!(f.decode.tokens_per_s.now == Some(0.0) && f.anomalies_open >= 1, "{f:?}");
+}
+
+#[test]
+fn an_idle_engine_is_not_stuck_and_neither_is_one_that_has_just_got_work() {
+    let mut b = Bench::new();
+    b.run(3, SECOND, &mut busy(2));
+    while b.fake.streams() > 0 {
+        b.fake.end(0, "cancelled");
+    }
+    b.run(300, SECOND, &mut |f| f.rest(SECOND));
+    b.fake.begin(100, 50);
+    b.run(9, SECOND, &mut |f| f.rest(SECOND));
+    assert_eq!(b.opened, Vec::<String>::new());
+    b.run(4, SECOND, &mut |f| f.rest(SECOND));
+    assert_eq!(b.opened, ["engine_stuck"]);
+}
+
+/// The engine holds 4,096 events for a client that does not read, and then waits for it. After a minute it is not that.
+#[test]
+fn with_nothing_but_very_long_answers_a_stuck_engine_is_seen_after_a_minute() {
+    let mut b = Bench::new();
+    b.run(100, SECOND, &mut |f| {
+        if f.streams() == 0 {
+            f.begin(100, 100_000);
+        }
+        f.round(2, took);
+    });
+    b.run(58, SECOND, &mut |f| f.rest(SECOND));
+    assert_eq!(b.opened, Vec::<String>::new());
+    b.run(4, SECOND, &mut |f| f.rest(SECOND));
+    assert_eq!(b.opened, ["engine_stuck"]);
+}
+
+/// The scan of the index keys makes the steps of a long context slower, and that is no fault.
+#[test]
+fn long_contexts_are_not_slow_steps() {
+    let mut b = Bench::new();
+    let long = |tokens: u32| {
+        move |f: &mut Fake| {
+            while f.streams() < 8 {
+                f.begin(tokens, 100_000);
+            }
+            // 9 scans of 132 B for each position, at 233 GB/s.
+            let keys = 9 * 132 * 8 * tokens as u64 / 233_000;
+            f.round(2, |_, _| 37_000 + keys);
+        }
+    };
+    b.run(60, SECOND, &mut long(500));
+    while b.fake.streams() > 0 {
+        b.fake.end(0, "stop");
+    }
+    // The prompts take 5 minutes to read.
+    b.run(400, SECOND, &mut long(125_000));
+    let steps = b.s.frame().latency.steps;
+    assert!(steps[0].us.p50 > 41_900 && steps[0].best_p50_us.unwrap() < 37_300, "{steps:?}");
+    assert_eq!(b.opened, Vec::<String>::new());
+}
+
+#[test]
+fn a_row_shows_what_the_token_watch_saw() {
+    let mut b = Bench::new();
+    let (a, _) = (b.fake.begin(100, 5_000), b.fake.begin(100, 5_000));
+    b.input.sensed.verdicts = vec![(a, REPEATS | COLLAPSED)];
+    b.run(2, SECOND, &mut |f| f.round(2, took));
+    let flags: Vec<_> = b.s.frame().requests.iter().map(|r| r.flags.clone()).collect();
+    assert_eq!(flags, [vec!["stream", "repeats"], vec!["stream"]]);
+    assert_eq!(b.opened, ["output_repeats", "output_collapsed"]);
+}
+
+#[test]
+fn metrics_fill_in_what_no_span_says() {
+    let mut b = Bench::new();
+    let page = "sparkplug_build_info{version=\"0.9.1\",git_sha=\"abc123\",arch=\"x\"} 1\nsparkplug_generation_tokens_total 5000\n\
+        sparkplug_prompt_tokens_cached_total 70\nsparkplug_weight_scrub_mismatches_total 2\nsparkplug_weight_scrub_last_pass_timestamp_seconds 1797926400.5\n";
+    b.input.page = Some(page.into());
+    b.run(1, SECOND, &mut |f| f.rest(SECOND));
+    let s = b.s.snapshot();
+    assert_eq!((s.build.version.as_str(), s.build.git_sha.as_str(), s.build.started_unix_ms), ("0.9.1", "abc123", EPOCH / 1000));
+    assert_eq!((s.frame.decode.tokens_total, s.frame.prefill.restored_total, s.series.len()), (5_000, 70, 5));
+    assert_eq!((s.weights.integrity.mismatches, s.weights.integrity.last_pass_unix_ms), (2, Some(1_797_926_400_500)));
+    assert!(b.opened == ["weights_damaged"] && b.s.is_open(Kind::WeightsDamaged));
+}
+
+#[test]
+fn what_nobody_records_is_unknown_and_not_zero() {
+    let mut b = Bench::new();
+    b.s.records = false;
+    // It has a request, and says nothing.
+    b.active = 1;
+    b.run(20, SECOND, &mut |f| f.rest(SECOND));
+    let f = b.s.frame();
+    assert_eq!((f.decode.tokens_per_s, f.prefill.tokens_per_s, f.latency.itl_us), (Rate::default(), Rate::default(), None));
+    let unknown = |id: &str| f.memory.rows.iter().find(|r| r.id == id).is_some_and(|r| r.reserved_bytes > 0 && r.used_bytes.is_none());
+    assert!(["kv", "checkpoints"].into_iter().all(unknown) && f.memory.available_bytes > 0, "{:?}", f.memory);
+    assert_eq!(b.opened, Vec::<String>::new(), "nobody can say that it is stuck");
+}
+
+/// The requirement: a tick at sixteen streams with a viewer takes less than 2 ms on this machine. And its memory does not grow.
+#[test]
+fn a_tick_with_a_viewer_is_short_and_the_memory_stays() {
+    // What a real engine serves after one request and after two, in turns, every two seconds as the thread reads it.
+    let engine = engine();
+    let mut pages: VecDeque<String> = (0..2)
+        .map(|i| {
+            engine.submit(request(i, 50, 40)).unwrap().collect_blocking();
+            let mut text = String::new();
+            engine.telemetry().render_prometheus(&mut text);
+            text
+        })
+        .collect();
+
+    let mut b = Bench::new();
+    let (mut work, mut longest) = (busy(16), 0);
+    let mut watched = |b: &mut Bench, seconds: u64, times: &mut [Vec<f64>; 3]| {
+        let end = b.now + seconds * SECOND;
+        while b.now < end {
+            let next = b.now + 250_000;
+            while b.fake.now < next {
+                work(&mut b.fake);
+            }
+            let reads = next % (2 * SECOND) == 0;
+            b.input.page = if reads { pages.pop_front() } else { None };
+            let t = Instant::now();
+            b.tick(next, &mut |_| {});
+            let changed = if reads { serde_json::to_string(&b.s.changed()).unwrap().len() } else { usize::MAX };
+            longest = longest.max(serde_json::to_string(&b.s.frame()).unwrap().len());
+            times[if reads { 2 } else { b.input.second as usize }].push(t.elapsed().as_secs_f64() * 1e3);
+            assert!(changed > 1_000, "{changed} B of changes");
+            pages.extend(b.input.page.take());
+        }
+    };
+    let mut times = [vec![], vec![], vec![]];
+    watched(&mut b, 900, &mut times);
+    assert_eq!(b.s.table.recent().count(), 256);
+    let before = heap();
+    times.iter_mut().for_each(Vec::clear);
+    times.iter_mut().for_each(|t| t.reserve(4_000));
+    let reserved = heap() - before;
+    watched(&mut b, 900, &mut times);
+    let grown = heap() - before - reserved;
+    let medians = times.each_mut().map(|t| {
+        t.sort_by(f64::total_cmp);
+        t[t.len() / 2]
+    });
+    let [tick, second, with_page] = medians;
+    println!("a tick at c16 with a viewer: {tick:.3} ms, once a second {second:.3} ms, with /metrics every other second {with_page:.3} ms");
+    println!("the longest frame has {longest} B; the heap has grown by {grown} B in 15 minutes");
+    assert!(medians.iter().all(|ms| *ms < 2.0), "{medians:?}");
+    assert!(grown.abs() < 64 << 10, "{grown} B in 15 simulated minutes");
+}
+
+/// The sampler of a running engine, without the thread: a tick when the test asks for one.
+struct Watching {
+    s: Sampler,
+    probe: Probe,
+    input: Input,
+}
+
+impl Watching {
+    fn new(engine: &Arc<Engine>) -> Watching {
+        let Sources { exposition, facts, weights, plan, .. } = sources(engine);
+        let telemetry = engine.telemetry();
+        let fixed = Fixed { facts, weights, plan, records: telemetry.enabled(), epoch_unix_us: telemetry.epoch_unix_us() };
+        let probe = Probe {
+            engine: engine.clone(),
+            exposition,
+            series: Arc::default(),
+            sensor: None,
+            host: Host::new("/".into()),
+            files: vec![],
+            profile_mem: false,
+            cursor: 0,
+            spans: vec![],
+            at: None,
+        };
+        Watching { s: Sampler::new(fixed), probe, input: Input::new() }
+    }
+
+    /// The first tick of a new second, whatever the clock says.
+    fn tick(&mut self) {
+        self.probe.at = None;
+        let now = self.probe.gather(&mut self.input, true, &Verdicts::default());
+        self.s.tick(now, &mut self.input, &|id| self.probe.ending(id));
+    }
+
+    /// Ticks until the engine has nothing to do and no row is open. An engine that writes no last span closes them a second later.
+    fn settle(&mut self) {
+        let t = Instant::now();
+        while self.s.table.rows() > 0 || self.probe.engine.stats().active + self.probe.engine.stats().queued > 0 {
+            assert!(t.elapsed() < Duration::from_secs(30), "{:?}", self.s.frame().requests);
+            std::thread::sleep(Duration::from_millis(20));
+            self.tick();
+        }
+        // The spans of the last program.
+        std::thread::sleep(Duration::from_millis(6));
+        self.tick();
+    }
+}
+
+/// The requirement: requests that start, end and are cancelled at random; the tokens of the spans are those of the records.
+#[test]
+fn live_tokens_are_those_of_the_records_and_no_row_stays_open() {
+    for seed in 1..=3u64 {
+        let engine = Arc::new(engine());
+        let records = engine.telemetry().attach_exporter(64).unwrap();
+        let mut w = Watching::new(&engine);
+        // Nothing but the spans.
+        w.probe.exposition = Box::new(|_| {});
+        let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut running = vec![];
+        for i in 0..16 {
+            running.push(engine.submit(request(i, 10 + dice.roll(150) as u32, 1 + dice.roll(60) as u32)).unwrap());
+            std::thread::sleep(Duration::from_millis(dice.roll(12)));
+            if dice.roll(3) == 0 {
+                drop(running.swap_remove(dice.roll(running.len() as u64) as usize));
+                // which cancels it
+            }
+            w.tick();
+        }
+        running.into_iter().for_each(|g| _ = g.collect_blocking());
+        w.settle();
+        let records: BTreeMap<u64, (u32, u32, String)> =
+            records.try_iter().map(|r| (r.request, (r.completion_tokens, r.cached_tokens, r.finish.to_string()))).collect();
+        assert!(records.len() > 8, "{records:?}");
+        let f = w.s.frame();
+        assert_eq!(f.decode.tokens_total, records.values().map(|r| r.0 as u64).sum::<u64>(), "seed {seed}");
+        assert_eq!((w.s.table.missed(), f.spans_lost, f.requests.len()), (0, 0, 0));
+        // One by one as well. A request that was cancelled before it ran has no record.
+        let of = |r: &Request| (r.id, (r.output_tokens, r.cached_tokens, r.finish.clone().unwrap()));
+        let rows: BTreeMap<u64, _> = w.s.table.recent().filter(|r| records.contains_key(&r.id)).map(of).collect();
+        assert_eq!(rows, records, "seed {seed}");
+        assert!(w.s.table.recent().filter(|r| !records.contains_key(&r.id)).all(|r| r.output_tokens == 0 && r.finish.as_deref() == Some("cancelled")));
+        assert!(f.memory.slots.iter().all(|s| !s.active));
+    }
+}
+
+/// Four slots, two places in the queue, seven requests. An engine that writes the first and the last span of every request shows those
+/// that wait, that are cancelled before they ran and that are refused. One that does not write them only counts what waits.
+#[test]
+fn requests_that_wait_are_counted_and_where_the_engine_tells_of_them_shown() {
+    let engine = Arc::new(engine_with(|c| (c.queue_capacity, c.default_k) = (2, 1)));
+    let mut w = Watching::new(&engine);
+    let mut i = 0;
+    let mut submit = |prompt, tokens| {
+        i += 1;
+        engine.submit(request(i, prompt, tokens))
+    };
+    // Once more if the machine was so slow that the four were done before the sampler looked.
+    let (f, running, waits, leaves) = (0..20)
+        .find_map(|_| {
+            // One after the other: how many may come at once is the queue's affair.
+            let begun = |mut g: Generation| {
+                while g.next_blocking().is_none() {}
+                g
+            };
+            let running: Vec<_> = (0..4).map(|_| begun(submit(20, 1_000).unwrap())).collect();
+            let (waits, leaves, refused) = (submit(30, 7), submit(40, 9), submit(50, 11));
+            w.tick();
+            let stats = engine.stats();
+            if (stats.active, stats.queued, refused.is_err()) == (4, 2, true) {
+                return Some((w.s.frame(), running, waits.unwrap(), leaves.unwrap()));
+            }
+            drop((running, waits, leaves, refused));
+            w.settle();
+            None
+        })
+        .expect("a moment in which two requests wait");
+
+    let tells = w.s.tells_waiting;
+    println!("the engine tells of requests before they run: {tells}");
+    assert_eq!((f.load.active, f.load.queued, f.requests.len()), (4, 2, if tells { 6 } else { 4 }));
+    let (waited, left) = (waits.id.0, leaves.id.0);
+    if let Some(r) = f.requests.iter().find(|r| r.id == waited) {
+        assert_eq!((r.state, r.slot, r.cache.as_deref(), r.kv_bytes, r.ring_bytes), (Phase::Queued, None, None, 0, 0));
+        assert_eq!((r.prompt_tokens, r.max_new_tokens, r.k, r.flags.join(" ").as_str()), (30, 7, 1, "ignore_eos"));
+    }
+    drop((leaves, running));
+    waits.collect_blocking();
+    w.settle();
+    let ended = |id: u64| w.s.table.recent().find(|r| r.id == id).and_then(|r| r.finish.as_deref());
+    assert_eq!((ended(waited), ended(left)), (Some("length"), tells.then_some("cancelled")));
+    let refused: Vec<_> = w.s.table.recent().filter(|r| r.finish.as_deref() == Some("rejected")).map(|r| (r.prompt_tokens, r.output_tokens, r.slot)).collect();
+    assert_eq!(refused.last().copied(), tells.then_some((50, 0, None)), "{refused:?}");
+}
+
+/// `--no-telemetry`: the engine still counts its requests and their tokens, and each request that runs holds one slot.
+#[test]
+fn an_engine_that_records_nothing_still_counts() {
+    let engine = Arc::new(engine_with(|c| c.telemetry.enabled = false));
+    let mut w = Watching::new(&engine);
+    (0..2).for_each(|_| _ = engine.submit(request(1, 40, 8)).unwrap().collect_blocking());
+    w.settle();
+    let f = w.s.frame();
+    assert_eq!((f.decode.tokens_total, f.prefill.computed_total + f.prefill.restored_total), (16, 80));
+    assert_eq!(f.prefill.restored_total, engine.stats().cached_tokens);
+    assert_eq!((f.load.slots_leased, f.requests.len(), f.decode.tokens_per_s), (0, 0, Rate::default()));
+    // Once more if the machine was so slow that the request was done before the sampler looked.
+    let seen = (0..20).any(|_| {
+        let mut g = engine.submit(request(2, 40, 1_000)).unwrap();
+        while g.next_blocking().is_none() {}
+        w.tick();
+        let f = w.s.frame();
+        let rings = f.memory.rows.iter().find(|r| r.id == "rings").unwrap();
+        assert_eq!((f.load.slots_leased, rings.used_bytes), (f.load.active, Some(f.load.active as u64 * w.s.facts.ring_bytes_per_slot)));
+        f.load.active == 1
+    });
+    assert!(seen, "a moment in which one request runs");
+}
+
+/// The requirement: a reader that falls a whole ring behind says so, and shows no request that is over.
+#[test]
+fn a_reader_a_whole_ring_behind_reports_the_loss_and_has_no_ghosts() {
+    let engine = Arc::new(engine_with(|c| c.telemetry.ring_capacity = 64));
+    // Once more if the machine was so slow that the first look came too late, or the last request was over before the second.
+    let (mut w, id, last) = (0..20).find_map(|_| falls_behind(&engine)).expect("a reader that is in time once");
+    let f = w.s.frame();
+    assert!(f.spans_lost > 64, "{}", f.spans_lost);
+    let open: Vec<u64> = f.requests.iter().map(|r| r.id).collect();
+    assert_eq!(open, [last.id.0], "the one that runs, and no ghost of those that do not");
+    assert_eq!(w.s.table.recent().find(|r| r.id == id).and_then(|r| r.finish.clone()).as_deref(), Some("length"));
+    drop(last);
+    w.settle();
+    assert!(w.s.is_open(Kind::SpansLost));
+}
+
+/// A sampler that saw a request begin, missed its end and all of four others, and looks again while a last one runs: with the id of the
+/// first and the last one itself.
+fn falls_behind(engine: &Arc<Engine>) -> Option<(Watching, u64, Generation)> {
+    let mut w = Watching::new(engine);
+    w.probe.cursor = engine.telemetry().ring.written();
+    let mut first = engine.submit(request(1, 100, 400)).unwrap();
+    let id = first.id.0;
+    while first.next_blocking().is_none() {}
+    w.tick();
+    let in_time = (w.s.table.rows(), w.s.frame().spans_lost) == (1, 0);
+    first.collect_blocking();
+    (2..6).for_each(|i| _ = engine.submit(request(i, 50, 60)).unwrap().collect_blocking());
+    let mut last = engine.submit(request(9, 80, 800)).unwrap();
+    for _ in 0..4 {
+        last.next_blocking();
+    }
+    w.tick();
+    (in_time && engine.stats().active == 1).then_some((w, id, last))
+}
