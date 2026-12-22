@@ -19,9 +19,13 @@ fn providers_are_loaded_at_run_time_or_not_at_all() {
     match &first.verbs {
         Provider::Ready(info) => {
             assert!(mapped("libibverbs"), "{} was loaded by the probe", info.library);
+            let named = |only_connectx7: bool| info.devices.iter().filter(|d| !only_connectx7 || d.is_connectx7()).map(|d| d.name.clone()).collect::<Vec<_>>();
             match plan(2, &first) {
-                Plan::Tp1(reason) => assert!(info.devices.is_empty() && reason == Tp1Reason::NoRdmaDevice, "{reason:?} with devices {:?}", info.devices),
-                Plan::Tp2 { devices, .. } => assert_eq!(&devices, &info.devices),
+                Plan::Tp1(Tp1Reason::NoRdmaDevice) => assert!(info.devices.is_empty()),
+                Plan::Tp1(reason) => {
+                    assert!(!info.devices.is_empty() && named(true).is_empty() && reason == Tp1Reason::NoConnectX7(named(false)), "{reason:?}")
+                }
+                Plan::Tp2 { devices, .. } => assert!(!devices.is_empty() && devices == named(true), "{devices:?}"),
             }
         }
         // No rdma-core, or one without the verbs of the list: one rank, with the reason.

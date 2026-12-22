@@ -17,16 +17,13 @@ pub mod ffi;
 
 use crate::dl::{DlError, Library};
 use crate::provider::VERBS_SONAMES;
+pub use crate::provider::{CONNECTX7, MELLANOX_PCI_VENDOR};
 use std::ffi::{c_char, c_int, CStr};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-/// PCI vendor id of Mellanox (NVIDIA networking).
-pub const MELLANOX_PCI_VENDOR: u32 = 0x15b3;
 /// The vendor id a Mellanox device reports to verbs: its IEEE OUI.
 pub const MELLANOX_OUI: u32 = 0x02c9;
-/// PCI device id, and verbs `vendor_part_id`, of ConnectX-7 (4129).
-pub const CONNECTX7: u32 = 0x1021;
 
 /// The adapter family of a Mellanox PCI device id (`vendor_part_id` in verbs)
 /// `[PUBLISHED: pci.ids, vendor 15b3]`.
@@ -39,7 +36,7 @@ pub fn model(device_id: u32) -> Option<&'static str> {
         0x101b => "ConnectX-6",
         0x101d => "ConnectX-6 Dx",
         0x101f => "ConnectX-6 Lx",
-        0x1021 => "ConnectX-7",
+        CONNECTX7 => "ConnectX-7",
         0x1023 => "ConnectX-8",
         0x101e => "ConnectX virtual function",
         0xa2d6 => "BlueField-2",
@@ -702,7 +699,8 @@ mod tests {
         println!("{found}");
         match (&found.devices, crate::provider::probe().verbs) {
             (Ok(devices), crate::provider::Provider::Ready(info)) => {
-                assert_eq!(devices.iter().map(|d| d.name.clone()).collect::<Vec<_>>(), info.devices);
+                let same = devices.iter().zip(&info.devices).all(|(d, p)| d.name == p.name && d.is_connectx7() == p.is_connectx7());
+                assert!(same && devices.len() == info.devices.len(), "{devices:?} against {:?}", info.devices);
                 for d in found.connectx7() {
                     assert_eq!(d.ports.len(), usize::from(d.attr.as_ref().unwrap().phys_port_cnt));
                 }

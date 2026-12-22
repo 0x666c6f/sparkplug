@@ -6,6 +6,7 @@
 //! device, creates no CUDA context and sends nothing.
 use crate::dl::Library;
 use std::ffi::{c_char, c_int, c_void, CStr};
+use std::path::Path;
 
 /// Names tried for rdma-core's verbs library.
 pub const VERBS_SONAMES: [&str; 2] = ["libibverbs.so.1", "libibverbs.so"];
@@ -40,6 +41,13 @@ pub const NCCL_WINDOW_SYMBOL: &str = "ncclCommWindowRegister";
 /// First NCCL release whose documentation lists GPU-initiated networking.
 pub const NCCL_GIN_MIN: (u32, u32, u32) = (2, 28, 7);
 
+/// PCI vendor id of Mellanox (NVIDIA networking).
+pub const MELLANOX_PCI_VENDOR: u32 = 0x15b3;
+/// PCI device id, and verbs `vendor_part_id`, of ConnectX-7 (4129).
+pub const CONNECTX7: u32 = 0x1021;
+/// Where the kernel lists RDMA devices.
+const SYSFS_INFINIBAND: &str = "/sys/class/infiniband";
+
 /// State of one provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Provider<T> {
@@ -53,12 +61,35 @@ pub enum Provider<T> {
     Ready(T),
 }
 
+/// One RDMA device, as far as it can be told without opening it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RdmaDevice {
+    /// As `ibv_devices` prints it (`rocep1s0f0`, …).
+    pub name: String,
+    /// PCI vendor and device id, from sysfs; `None` for a device without hardware (Soft-RoCE).
+    pub pci: Option<(u32, u32)>,
+}
+
+impl RdmaDevice {
+    fn under(sysfs: &Path, name: String) -> RdmaDevice {
+        let id = |file: &str| {
+            let text = std::fs::read_to_string(sysfs.join(&name).join("device").join(file)).ok()?;
+            u32::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok()
+        };
+        let pci = id("vendor").zip(id("device"));
+        RdmaDevice { name, pci }
+    }
+
+    pub fn is_connectx7(&self) -> bool {
+        self.pci == Some((MELLANOX_PCI_VENDOR, CONNECTX7))
+    }
+}
+
 /// What rdma-core reports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerbsInfo {
     pub library: String,
-    /// RDMA device names, as `ibv_devices` prints them (`rocep1s0f0`, …).
-    pub devices: Vec<String>,
+    pub devices: Vec<RdmaDevice>,
     /// Whether `ibv_reg_dmabuf_mr` is exported.
     pub dmabuf_mr: bool,
 }
@@ -133,7 +164,7 @@ fn probe_verbs(names: &[&str]) -> Provider<VerbsInfo> {
                 }
                 let text = name(device);
                 if !text.is_null() {
-                    devices.push(CStr::from_ptr(text).to_string_lossy().into_owned());
+                    devices.push(RdmaDevice::under(Path::new(SYSFS_INFINIBAND), CStr::from_ptr(text).to_string_lossy().into_owned()));
                 }
             }
             free(list);
@@ -193,17 +224,25 @@ pub enum Tp1Reason {
     VerbsIncomplete(Vec<String>),
     /// rdma-core is there and lists no device: no cable, no module, or the port is not enumerated.
     NoRdmaDevice,
+    /// rdma-core lists only these: other adapters, or Soft-RoCE, for which the link model of
+    /// ADR-009 does not hold.
+    NoConnectX7(Vec<String>),
 }
 
 /// What the engine does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Plan {
     Tp1(Tp1Reason),
-    Tp2 { devices: Vec<String>, data_plane: DataPlane },
+    /// Over these ConnectX-7 devices, by name.
+    Tp2 {
+        devices: Vec<String>,
+        data_plane: DataPlane,
+    },
 }
 
-/// Decides between TP = 1 and TP = 2 from a probe. NCCL is optional: without it, or below the
-/// first release with GPU-initiated networking, the data plane is the host proxy.
+/// Decides between TP = 1 and TP = 2 from a probe. TP = 2 needs a ConnectX-7; other RDMA devices
+/// beside one are left alone. NCCL is optional: without it, or below the first release with
+/// GPU-initiated networking, the data plane is the host proxy.
 pub fn plan(requested_ranks: usize, probe: &Probe) -> Plan {
     if requested_ranks <= 1 {
         return Plan::Tp1(Tp1Reason::Requested);
@@ -219,16 +258,29 @@ pub fn plan(requested_ranks: usize, probe: &Probe) -> Plan {
     if verbs.devices.is_empty() {
         return Plan::Tp1(Tp1Reason::NoRdmaDevice);
     }
+    let names = |devices: &mut dyn Iterator<Item = &RdmaDevice>| devices.map(|d| d.name.clone()).collect::<Vec<_>>();
+    let devices = names(&mut verbs.devices.iter().filter(|d| d.is_connectx7()));
+    if devices.is_empty() {
+        return Plan::Tp1(Tp1Reason::NoConnectX7(names(&mut verbs.devices.iter())));
+    }
     let gpu_initiated = matches!(&probe.nccl, Provider::Ready(n) if n.version >= NCCL_GIN_MIN && n.window_api);
-    Plan::Tp2 { devices: verbs.devices.clone(), data_plane: if gpu_initiated { DataPlane::GpuInitiated } else { DataPlane::CpuProxy } }
+    Plan::Tp2 { devices, data_plane: if gpu_initiated { DataPlane::GpuInitiated } else { DataPlane::CpuProxy } }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const CX7: Option<(u32, u32)> = Some((MELLANOX_PCI_VENDOR, CONNECTX7));
+
+    fn with_devices(devices: &[(&str, Option<(u32, u32)>)]) -> Provider<VerbsInfo> {
+        let devices = devices.iter().map(|&(name, pci)| RdmaDevice { name: name.into(), pci }).collect();
+        Provider::Ready(VerbsInfo { library: "libibverbs.so.1".into(), devices, dmabuf_mr: true })
+    }
+
+    /// A machine whose RDMA devices are ConnectX-7 ports.
     fn verbs(devices: &[&str]) -> Provider<VerbsInfo> {
-        Provider::Ready(VerbsInfo { library: "libibverbs.so.1".into(), devices: devices.iter().map(|d| (*d).to_string()).collect(), dmabuf_mr: true })
+        with_devices(&devices.iter().map(|&name| (name, CX7)).collect::<Vec<_>>())
     }
 
     fn nccl(version: (u32, u32, u32), window_api: bool) -> Provider<NcclInfo> {
@@ -255,6 +307,34 @@ mod tests {
         let ready = Probe { verbs: verbs(&["rocep1s0f0", "roceP2p1s0f0"]), nccl: nccl((2, 32, 6), true) };
         assert_eq!(plan(1, &ready), Plan::Tp1(Tp1Reason::Requested));
         assert_eq!(plan(3, &ready), Plan::Tp1(Tp1Reason::UnsupportedWorld(3)));
+    }
+
+    #[test]
+    fn only_a_connectx7_is_planned_for() {
+        let with = |devices: &[(&str, Option<(u32, u32)>)]| plan(2, &Probe { verbs: with_devices(devices), nccl: Provider::Missing("not found".into()) });
+        let (cx6, broadcom, soft) = (Some((MELLANOX_PCI_VENDOR, 0x101d)), Some((0x14e4, 0x1021)), None);
+        assert_eq!(
+            with(&[("rocep2s0", cx6), ("bnxt_re0", broadcom), ("rxe0", soft)]),
+            Plan::Tp1(Tp1Reason::NoConnectX7(vec!["rocep2s0".into(), "bnxt_re0".into(), "rxe0".into()]))
+        );
+        assert_eq!(
+            with(&[("rxe0", soft), ("rocep1s0f0", CX7), ("rocep2s0", cx6)]),
+            Plan::Tp2 { devices: vec!["rocep1s0f0".into()], data_plane: DataPlane::CpuProxy }
+        );
+    }
+
+    #[test]
+    fn the_pci_id_of_a_device_comes_from_sysfs() {
+        let root = std::env::temp_dir().join(format!("sparkplug-tp-provider-{}", std::process::id()));
+        let port = root.join("rocep1s0f0").join("device");
+        std::fs::create_dir_all(&port).unwrap();
+        std::fs::create_dir_all(root.join("rxe0")).unwrap();
+        std::fs::write(port.join("vendor"), "0x15b3\n").unwrap();
+        std::fs::write(port.join("device"), "0x1021\n").unwrap();
+        let (hardware, soft) = (RdmaDevice::under(&root, "rocep1s0f0".into()), RdmaDevice::under(&root, "rxe0".into()));
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(hardware.is_connectx7() && hardware.pci == CX7, "{hardware:?}");
+        assert_eq!(soft, RdmaDevice { name: "rxe0".into(), pci: None });
     }
 
     #[test]
