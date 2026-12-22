@@ -2,7 +2,9 @@
 //! (WEIGHT_FORMAT.md). Every byte offset, alignment and checksum lives here.
 pub mod chat;
 pub mod checksum;
+pub mod contents;
 pub mod convert;
+pub mod finite;
 pub mod fixture;
 pub mod formats;
 pub mod header;

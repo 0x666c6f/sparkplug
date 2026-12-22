@@ -798,10 +798,14 @@ reference model.
 - *Tensors with a checkpoint `qscale_weight`* (DSA `wq/wk/wv/wo`, indexer `wq_b`) `[CKPT]`: the checkpoint
   stores a BF16 `weight` and an F32 per-(row, 32-column) scale. The converter asserts every scale is an
   exact power of two, stores `log2(scale) + 127` as E8M0, divides the weight by the scale in FP32, clamps
-  to ±448 and rounds to E4M3 — the baseline's `quantize_weight_to_mxfp8`. It records in
-  `META_PROVENANCE` whether the result reproduces the BF16 weight exactly. Nothing in the baseline asserts
-  that checkpoint weights lie on the E4M3 grid, so `LOSSLESS_FROM_SOURCE` is *measured by the converter*,
-  not assumed.
+  to ±448 and rounds to E4M3 — the baseline's `quantize_weight_to_mxfp8`. A scale must also fit its 32
+  weights: when one of them would be stored with an error above 1/16 of the largest, the scale belongs to
+  other weights (a checkpoint trained further that kept its old scales) and the conversion stops (exit 7).
+  The scale of the online rule below gives at most 1/17, and all 7,962,624 scales of the reference
+  checkpoint are that scale `[MEASURED: scan of the DSA and MTP tensors, 2026-12-22]`. The converter
+  records in `META_PROVENANCE` whether the result reproduces the BF16 weight exactly. Nothing in the
+  baseline asserts that checkpoint weights lie on the E4M3 grid, so `LOSSLESS_FROM_SOURCE` is *measured by
+  the converter*, not assumed.
 - *Latent projections* (`routed_expert_down_proj`, `routed_expert_up_proj`): the checkpoint has no scales
   for them `[CKPT]`; the baseline, with `VLLM_ML5_KEEP_LATENT=1`, builds its MXFP8 linear method for them
   online `[WT:…/nvidia/mxfp4_routed_experts.py:544-546]`. The converter transcribes that method's scale
@@ -1022,8 +1026,9 @@ cold-start win.
    File offset and virtual address are now congruent modulo 2 MiB, which is the precondition for PMD
    mappings of large page-cache folios.
 3. Verify the index region: `index_blake3` over `[4096, payload_offset)` (37.7 MB in the reference
-   artifact), then parse the tables. Payload checksums are **not** verified on the serving path
-   (`sparkplug convert --verify` and `serve --verify-payload` do it).
+   artifact), then parse the tables and compare them with the inventory (§9 rule 8). Payload checksums
+   are **not** verified on the serving path (`sparkplug convert --verify` and `serve --verify-payload`
+   do it).
 4. Advise: `madvise(MADV_HUGEPAGE)` and `MADV_DONTDUMP` on the payload; `posix_fadvise(POSIX_FADV_WILLNEED)`
    on each payload section, hot sections first. Spark A shows file-backed huge pages in use
    (`FileHugePages: 694,272 kB`) and THP in `madvise` mode `[MEASURED: /proc/meminfo, /sys/kernel/mm/transparent_hugepage/enabled]`;
@@ -1150,12 +1155,13 @@ changes in this section:
    roles this version does not know are passed over, §3.1; so are the two that an EAGLE-3 drafter adds,
    [ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §2.4. The Q2 screen and the draft head may be
    left out by choice, each as a whole; the header's flags and the provenance say whether they were.) Then
-   re-read the whole file, check every CRC32C and BLAKE3, check zero padding, check that every `RAW_BF16`,
-   `RAW_F32`, `RAW_E4M3` and `FP8B128` value is finite, check `META_TOKTAB` against `META_TOKENIZER_JSON` and
-   the tokenizer against the model (§5.2), and decode a deterministic sample of 4,096 weights per tensor back to
-   floating point to compare against the source within the format's bound (exact for `W25Q2`, `MXFP4`, `FP8B128`, `RAW_*`;
-   `|ŵ − w| ≤ scale/2` for unclipped `INT4G32_T16` groups). Of an expert tensor these are its first, middle and last
-   record; of the n-gram table its scale, rows like any other matrix's, and the first row of every part it came in.
+   re-read the whole file, check every CRC32C and BLAKE3, check zero padding, check that every stored
+   floating-point value is finite (the codes and scales of `RAW_E4M3` and `FP8B128` too), check `META_TOKTAB`
+   against `META_TOKENIZER_JSON` and the tokenizer against the model (§5.2), and decode a deterministic sample
+   of 4,096 weights per tensor back to floating point to compare against the source within the format's bound
+   (exact for `W25Q2`, `MXFP4`, `FP8B128`, `RAW_*`; `|ŵ − w| ≤ scale/2` for unclipped `INT4G32_T16` groups).
+   Of an expert tensor these are its first, middle and last record; of the n-gram table its scale, rows like
+   any other matrix's, and the first row of every part it came in.
 6. **Publish.** `rename` the verified file to the output's name, then `fsync` the directory. Whatever fails
    before that, the output is what it was: absent, or the artifact it held; the temporary file is removed (a
    process that is killed leaves `OUT.splug.tmp.<pid>`, never a broken `OUT.splug`). An existing output is
@@ -1291,10 +1297,14 @@ A conforming reader MUST:
 6. reject a `W25Q2` tensor whose `aux` is not the sign mask its kernels were built for, and a `RAW_E4M3` tensor
    whose `aux` is not the bits of a positive, finite FP32;
 7. never write to the file or to its mapping;
-8. before running a model, reject an artifact without one of the tensors that the model's `META_PARAMS` calls
-   for, or with one in another format or shape. The number of layers comes from the parameters and never from
-   the tensors that happen to be there: read off the table, an artifact with its last block missing is a
-   smaller model that runs.
+8. before it serves, compare the tensors with the inventory that `META_PARAMS` and the recipe call for
+   (§4.1, §4.3), in both directions. Reject a tensor that is missing, one the inventory does not have, a
+   second one with the same role and layer, and one that differs in name, format, shape, section, size,
+   stride, sub-offsets, group, tile height or `aux`. Two pairs may be absent, each only as a whole: the Q2
+   screen, and the draft head with its shortlist. Header flags must agree with the content. A tensor whose
+   role the reader does not know is ignored (§3.1).
+   The number of layers comes from the parameters and never from the tensors that happen to be there: read
+   off the table, an artifact with its last block missing is a smaller model that runs.
 
 A conforming writer MUST produce zero padding, sorted tables, checksums for every tensor and section, and no
 value that is not finite.

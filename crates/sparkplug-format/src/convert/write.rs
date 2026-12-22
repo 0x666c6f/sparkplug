@@ -1,7 +1,7 @@
 //! Transform + write (§8.2 step 3), seal (step 4) and publish (step 6). Workers `pwrite` each tensor
 //! at its planned offset into a sparse temporary file; the header is written last, after the footer
 //! and `fsync`. The file takes the output's name only once it has verified ([`Staged`]).
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
@@ -12,6 +12,7 @@ use sparkplug_core::ArchId;
 use super::dense;
 use super::inventory::{Planned, SecKey, Src};
 use super::plan::Plan;
+use super::staged;
 use super::verify::{verify, VerifyReport, VerifySources};
 use super::{muse, prepare, qwen4, ConvertOptions, Inputs};
 use crate::checksum::{blake3, crc32c, crc32c_append, hex};
@@ -317,35 +318,13 @@ fn section_flags(key: SecKey) -> u32 {
     }
 }
 
-fn tmp_path(out: &Path) -> PathBuf {
-    let mut s = out.as_os_str().to_owned();
-    s.push(format!(".tmp.{}", std::process::id()));
-    PathBuf::from(s)
-}
-
-/// The converter's temporary file, which goes with the conversion that needed it: a full-size file
-/// that nobody will read is not left on the disk.
-struct TmpFile {
-    path: PathBuf,
-    /// It has the output's name now, or a test wants to look at it.
-    keep: bool,
-}
-
-impl Drop for TmpFile {
-    fn drop(&mut self) {
-        if !self.keep {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-}
-
 /// A converted and sealed artifact, still under a temporary name beside its output. [`verify`] it,
 /// then [`publish`] it; dropped before that it is removed, and the output is what it was.
 ///
 /// [`verify`]: Staged::verify
 /// [`publish`]: Staged::publish
 pub struct Staged {
-    tmp: TmpFile,
+    file: staged::Staged,
     force: bool,
     sources: VerifySources,
     report: ConvertReport,
@@ -354,26 +333,22 @@ pub struct Staged {
 impl Staged {
     /// Where the artifact is until it is published.
     pub fn path(&self) -> &Path {
-        &self.tmp.path
+        self.file.path()
     }
 
     /// Verifies the artifact against its sources (§8.2 step 5).
     pub fn verify(&mut self) -> Result<(), FormatError> {
-        self.report.verify = Some(verify(&self.tmp.path, Some(&self.sources))?);
+        self.report.verify = Some(verify(self.file.path(), Some(&self.sources))?);
         Ok(())
     }
 
     /// Gives the artifact the output's name, atomically (§8.2 step 6). Whatever has that name by
     /// now is replaced only with `force`, and only by an artifact that verified.
-    pub fn publish(mut self) -> Result<ConvertReport, FormatError> {
-        let out = &self.report.output;
-        may_write(out, self.force, self.report.verify.is_some())?;
-        std::fs::rename(&self.tmp.path, out).map_err(io(out))?;
-        self.tmp.keep = true;
-        if let Some(d) = out.parent().filter(|p| !p.as_os_str().is_empty()).and_then(|dir| File::open(dir).ok()) {
-            let _ = d.sync_all();
-        }
-        Ok(self.report.clone())
+    pub fn publish(self) -> Result<ConvertReport, FormatError> {
+        let verified = self.report.verify.is_some();
+        may_write(&self.report.output, self.force, verified)?;
+        self.file.publish(verified)?;
+        Ok(self.report)
     }
 }
 
@@ -410,9 +385,8 @@ pub fn stage(opts: &ConvertOptions) -> Result<Staged, FormatError> {
         .thread_name(|i| format!("convert-{i}"))
         .build()
         .map_err(|e| FormatError::Io(e.to_string()))?;
-    let tmp = tmp_path(&opts.output);
-    let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&tmp).map_err(io(&tmp))?;
-    let mut guard = TmpFile { path: tmp.clone(), keep: false };
+    let (staged, file) = staged::Staged::create(&opts.output, opts.force)?;
+    let tmp = staged.path().to_path_buf();
     // Sparse preallocation: every byte not written is a zero (padding is zero by construction).
     file.set_len(plan.file_bytes).map_err(io(&tmp))?;
 
@@ -436,7 +410,7 @@ pub fn stage(opts: &ConvertOptions) -> Result<Staged, FormatError> {
     let written: Vec<Written> = pool.install(|| plan.tensors.par_iter().map(|t| write_tensor(t, &inp, hd.as_ref(), &file, &tmp)).collect::<Result<_, _>>())?;
     drop(hd);
     if opts.crash_before_seal {
-        guard.keep = true;
+        std::mem::forget(staged);
         return Err(FormatError::Io(format!("simulated crash before seal; {} left unsealed", tmp.display())));
     }
     let payload_blake3 = seal(opts, &inp, &plan, &written, &file, &tmp)?;
@@ -452,7 +426,7 @@ pub fn stage(opts: &ConvertOptions) -> Result<Staged, FormatError> {
         verify: None,
     };
     let sources = VerifySources { checkpoint: Some(opts.checkpoint.clone()), w25: opts.w25.clone() };
-    Ok(Staged { tmp: guard, force: opts.force, sources, report })
+    Ok(Staged { file: staged, force: opts.force, sources, report })
 }
 
 /// [`ConvertOptions::damage_before_verify`]: the first payload byte, flipped.

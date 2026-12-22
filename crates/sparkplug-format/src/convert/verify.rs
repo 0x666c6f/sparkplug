@@ -11,18 +11,20 @@ use sparkplug_core::layouts::{int4_decode, mxfp8_decode, GroupMatrix};
 use sparkplug_core::numerics::{bf16_slice_to_f32, f32_slice, round_bf16};
 use sparkplug_core::weights::{TensorDesc, TensorFormat, TensorRole};
 
-use super::inventory::{tensors, Dims, Planned, Src};
+use super::inventory::{tensors, Dims, Src};
 use super::safetensors::Checkpoint;
 use super::{muse, qwen4, tokenizer};
 use crate::checksum::{blake3, crc32c_append};
+use crate::finite::Scan;
 use crate::formats::int4;
+use crate::formats::raw::{self, check_shortlist};
 use crate::formats::w25::W25File;
-use crate::formats::{fp8, mxfp4, mxfp8, not_finite, q2, raw};
-use crate::header::{FLAG_HAS_Q2_SCREEN, FOOTER_BYTES};
+use crate::formats::{fp8, mxfp4, mxfp8, q2};
+use crate::header::FOOTER_BYTES;
 use crate::reader::Artifact;
 use crate::tables::SectionKind;
 use crate::toktab::TokTab;
-use crate::FormatError;
+use crate::{contents, FormatError};
 
 /// Optional sources for the sampled dequantisation check.
 #[derive(Debug, Clone, Default)]
@@ -34,6 +36,8 @@ pub struct VerifySources {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyReport {
     pub tensors: usize,
+    /// Those of roles this build does not know: their checksums agree, nothing else was checked.
+    pub unknown: Vec<String>,
     pub sections: usize,
     pub bytes_read: u64,
     /// Tensors whose sample was re-derived from a source.
@@ -134,19 +138,6 @@ fn first_rows(ck: &Checkpoint, parts: &[String]) -> Result<Vec<usize>, FormatErr
     parts.iter().map(first).collect()
 }
 
-/// What is not finite in `b`, the bytes of `t` from its byte `at` on.
-fn poison(t: &TensorDesc, dims: &Dims, at: u64, b: &[u8]) -> Option<String> {
-    let shape: Vec<u64> = t.dims().iter().map(|&x| x as u64).collect();
-    let at_element = |width: usize, (i, v): (usize, f32)| not_finite(&t.name, &shape, at as usize / width + i, v);
-    match t.format()? {
-        TensorFormat::RawBf16 => raw::first_non_finite(b, 2).map(|found| at_element(2, found)),
-        TensorFormat::RawF32 => raw::first_non_finite(b, 4).map(|found| at_element(4, found)),
-        TensorFormat::RawE4M3 => fp8::first_nan(b).map(|i| at_element(1, (i, f32::NAN))),
-        TensorFormat::Fp8B128 => fp8::first_not_finite(&t.name, dims.expert_geom(), t.stride_bytes, at, b),
-        _ => None,
-    }
-}
-
 /// An artifact cannot show that its parameters were misread when it was written: its frequencies
 /// are the ones they give either way. Reading the checkpoint again can.
 fn same_params(stored: &[u8], source: &[u8]) -> Result<(), FormatError> {
@@ -160,79 +151,16 @@ fn same_params(stored: &[u8], source: &[u8]) -> Result<(), FormatError> {
     Err(FormatError::Invalid(format!("META_PARAMS is not what this checkpoint converts to: {}; convert it again", differ.join(", "))))
 }
 
-/// The tensors that `art` has to hold: the converter's own list for its parameters and recipe.
-///
-/// Two things a conversion may leave out by choice, and the artifact says which it did. The Q2
-/// screen is expected if the header's flag or a part of it is there; the draft head and its
-/// shortlist if one of the two is, or if the provenance names a shortlist.
-fn expected(art: &Artifact, dims: &Dims, provenance: &serde_json::Value) -> Result<Vec<Planned>, FormatError> {
-    let first = |role: TensorRole| art.tensors.iter().find(|t| t.role == role as u16);
-    let given = provenance["sources"]["shortlist"]["rows"].as_u64();
-    let rows = first(TensorRole::MtpShortlistIds).or_else(|| first(TensorRole::MtpDraftHead)).map(|t| t.shape[0] as u64).or(given);
-    let mut planned = tensors(dims, art.recipe(), rows, None)?;
-    let parts = [TensorRole::HeadQ2Codes, TensorRole::HeadQ2Params];
-    if art.header.flags & FLAG_HAS_Q2_SCREEN == 0 && parts.iter().all(|&r| first(r).is_none()) {
-        planned.retain(|p| !parts.contains(&p.role));
+/// The provenance has an entry for every tensor the converter wrote. One without its tensor is what
+/// remains of a pair that an artifact may lack (`contents`) but this one had.
+fn check_provenance(art: &Artifact, json: &[u8]) -> Result<(), FormatError> {
+    let v: serde_json::Value = serde_json::from_slice(json).map_err(|e| FormatError::Invalid(format!("META_PROVENANCE: {e}")))?;
+    let stored: HashSet<&str> = art.tensors.iter().map(|t| t.name.as_str()).collect();
+    let written = v["per_tensor"].as_array().into_iter().flatten().filter_map(|e| e["name"].as_str());
+    match written.into_iter().find(|n| !stored.contains(n)) {
+        Some(n) => Err(FormatError::Invalid(format!("tensors missing: {n}, which META_PROVENANCE lists"))),
+        None => Ok(()),
     }
-    Ok(planned)
-}
-
-/// `art` holds the expected tensors, each as the converter lays it out, and no others. A reader that
-/// only walks the tensors it finds takes an artifact with a block missing for a smaller model.
-fn check_inventory(art: &Artifact, expected: &[Planned]) -> Result<(), FormatError> {
-    let invalid = |m: String| Err(FormatError::Invalid(m));
-    let present: HashSet<&str> = art.tensors.iter().map(|t| t.name.as_str()).collect();
-    let missing: Vec<&str> = expected.iter().map(|p| p.name.as_str()).filter(|n| !present.contains(n)).collect();
-    if let Some((first, rest)) = missing.split_first() {
-        let more = match rest {
-            [] => String::new(),
-            [second] => format!(", and so is {second}"),
-            _ => format!(", and {} more ({}, …)", rest.len(), rest[0]),
-        };
-        return invalid(format!("{first} is missing{more}: the {} model of its META_PARAMS needs it", art.arch().name()));
-    }
-    let mut expected: HashMap<&str, &Planned> = expected.iter().map(|p| (p.name.as_str(), p)).collect();
-    for t in &art.tensors {
-        match (expected.remove(t.name.as_str()), t.role()) {
-            (Some(p), _) => {
-                if let Some(d) = difference(art, t, p) {
-                    return invalid(format!("{}: {d}", t.name));
-                }
-            }
-            // Of a later version (§4.1), or an EAGLE-3 drafter's, which replaces the MTP block's
-            // tensors in place and adds these two (ADR-013 §2.4).
-            (None, None | Some(TensorRole::MtpFc3Tap | TensorRole::MtpTaps)) => {}
-            (None, Some(role)) => {
-                return invalid(format!("{} ({role:?}, layer {:#x}) is a tensor the {} model does not have", t.name, t.layer, art.arch().name()))
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The first field in which a descriptor differs from the converter's plan for it.
-fn difference(art: &Artifact, t: &TensorDesc, p: &Planned) -> Option<String> {
-    let role = |r: u16| TensorRole::from_u16(r).map_or(format!("{r:#06x}"), |r| format!("{r:?}"));
-    let format = |f: u16| TensorFormat::from_u16(f).map_or(f.to_string(), |f| f.name().into());
-    let place = |kind: Option<SectionKind>, index: u32| format!("{} {index}", kind.map_or("?", |k| k.name()));
-    let section = &art.sections[t.section_index as usize];
-    let (kind, index) = p.section.kind_and_index();
-    // The scale of a table comes from the checkpoint; the reader has seen that it is one.
-    let aux = if p.format == TensorFormat::RawE4M3 { t.aux } else { p.aux };
-    let fields = [
-        ("role", role(t.role), role(p.role as u16)),
-        ("layer", format!("{:#x}", t.layer), format!("{:#x}", p.layer)),
-        ("format", format(t.format), p.format.name().into()),
-        ("shape", format!("{:?}", t.dims()), format!("{:?}", p.shape)),
-        ("section", place(section.kind(), section.index), place(Some(kind), index)),
-        ("bytes", t.bytes.to_string(), p.bytes.to_string()),
-        ("stride", t.stride_bytes.to_string(), p.stride.to_string()),
-        ("sub-offsets", format!("{:?}", t.sub_offsets), format!("{:?}", p.sub_offsets)),
-        ("group", t.group.to_string(), p.group.to_string()),
-        ("rows per tile", t.tile_rows.to_string(), p.tile_rows.to_string()),
-        ("aux", format!("{:#x}", t.aux), format!("{aux:#x}")),
-    ];
-    fields.into_iter().find(|(_, got, want)| got != want).map(|(what, got, want)| format!("{what} {got}, this model's is {want}"))
 }
 
 /// Verifies an artifact. With `sources`, also re-derives a sample of every tensor.
@@ -245,10 +173,8 @@ pub fn verify(path: &Path, sources: Option<&VerifySources>) -> Result<VerifyRepo
         r.at(s.offset, s.bytes)
     };
     let params = meta(&mut r, SectionKind::MetaParams)?;
-    let provenance: serde_json::Value =
-        serde_json::from_slice(&meta(&mut r, SectionKind::MetaProvenance)?).map_err(|e| FormatError::Invalid(format!("META_PROVENANCE: {e}")))?;
-    let dims = Dims::from_params(&params)?;
-    check_inventory(&art, &expected(&art, &dims, &provenance)?)?;
+    let held = contents::check(&art, &params)?;
+    check_provenance(&art, &meta(&mut r, SectionKind::MetaProvenance)?)?;
 
     // Header page and footer page padding.
     r.zeros(256, 4096 - 256, "the header page")?;
@@ -293,26 +219,30 @@ pub fn verify(path: &Path, sources: Option<&VerifySources>) -> Result<VerifyRepo
                 }
                 hasher.update(&gap);
             }
-            let (mut crc, mut done, mut found) = (0u32, 0, None);
+            let mut crc = 0u32;
+            let mut scan = Scan::new(t.format(), t.bytes, t.stride_bytes, &t.sub_offsets);
             r.stream(t.offset, t.bytes, &mut |b| {
                 crc = crc32c_append(crc, b);
                 hasher.update(b);
-                if found.is_none() {
-                    found = poison(t, &dims, done, b);
-                }
-                done += b.len() as u64;
+                scan.feed(b);
             })?;
             if crc != t.crc32c {
                 return Err(bad(format!("tensor {} CRC32C", t.name)));
             }
-            if let Some(why) = found {
-                return Err(FormatError::Invalid(why));
+            if let Some(what) = scan.found() {
+                return Err(FormatError::Invalid(format!("{}: {what}", t.name)));
             }
             cur = t.offset + t.bytes;
         }
-        if cur < s.offset + s.bytes {
-            let tail = r.at(cur, s.offset + s.bytes - cur)?;
-            hasher.update(&tail);
+        // A section without tensors (`fixture::inflate`) is content, not padding.
+        let (tail, padding) = (s.offset + s.bytes - cur, cur > s.offset);
+        let mut zero = true;
+        r.stream(cur, tail, &mut |b| {
+            hasher.update(b);
+            zero &= b.iter().all(|&x| x == 0);
+        })?;
+        if padding && !zero {
+            return Err(FormatError::Invalid(format!("non-zero padding after the last tensor of section {i}")));
         }
         if *hasher.finalize().as_bytes() != s.blake3 {
             return Err(bad(format!("section {i} ({}) BLAKE3", s.kind().map(|k| k.name()).unwrap_or("?"))));
@@ -337,7 +267,7 @@ pub fn verify(path: &Path, sources: Option<&VerifySources>) -> Result<VerifyRepo
     if tab.encode() != stored {
         return Err(FormatError::Invalid("META_TOKTAB does not match META_TOKENIZER_JSON".into()));
     }
-    if let Some(why) = tokenizer::misfit(&tab, &dims, &params) {
+    if let Some(why) = tokenizer::misfit(&tab, &held.dims, &params) {
         return Err(FormatError::Invalid(format!("META_TOKENIZER_JSON is not this model's tokenizer: {why}")));
     }
 
@@ -345,15 +275,14 @@ pub fn verify(path: &Path, sources: Option<&VerifySources>) -> Result<VerifyRepo
     let shortlist = match art.tensors.iter().find(|t| t.role == TensorRole::MtpShortlistIds as u16) {
         Some(t) => {
             let ids: Vec<u32> = r.at(t.offset, t.bytes)?.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-            if ids.windows(2).any(|w| w[0] >= w[1]) {
-                return Err(FormatError::Invalid("shortlist is not strictly increasing".into()));
-            }
+            check_shortlist(&ids, held.dims.vocab as u32).map_err(contents::own)?;
             Some(ids)
         }
         None => None,
     };
 
-    let mut report = VerifyReport { tensors: art.tensors.len(), sections: art.sections.len(), bytes_read: 0, sampled_tensors: 0, sampled_rows: 0 };
+    let (tensors, sections) = (art.tensors.len(), art.sections.len());
+    let mut report = VerifyReport { tensors, unknown: held.unknown, sections, bytes_read: 0, sampled_tensors: 0, sampled_rows: 0 };
     sample_check(&art, &mut r, &params, shortlist.as_deref(), sources, &mut report)?;
     report.bytes_read = r.read;
     Ok(report)

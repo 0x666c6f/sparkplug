@@ -795,6 +795,7 @@ dependencies = [
  "serde_json",
  "sparkplug-core",
  "sparkplug-cuda",
+ "sparkplug-eagle3",
  "sparkplug-format",
  "sparkplug-models",
  "sparkplug-server",
@@ -834,10 +835,15 @@ dependencies = [
 name = "sparkplug-eagle3"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "libc",
+ "rayon",
  "serde_json",
  "sparkplug-core",
  "sparkplug-format",
+ "sparkplug-models",
  "sparkplug-mxfp4s2",
+ "tempfile",
 ]
 
 [[package]]

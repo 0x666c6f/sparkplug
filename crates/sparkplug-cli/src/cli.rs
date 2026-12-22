@@ -482,9 +482,30 @@ pub struct ConvertArgs {
     /// Print header, sections, tensors and provenance.
     #[arg(long, value_name = "FILE.splug", conflicts_with = "dry_run")]
     pub inspect: Option<PathBuf>,
-    /// JSON output for --inspect and --dry-run.
+    /// JSON output for --inspect, --dry-run and --eagle3.
     #[arg(long)]
     pub json: bool,
+    /// Graft an EAGLE-3 drafter (SafeTensors under the Hugging Face names, 3-tap or plain) onto
+    /// --base: the output keeps every byte of the base but its MTP block (ADR-013 §2.6).
+    #[arg(
+        long,
+        value_name = "FILE.safetensors",
+        requires = "base",
+        conflicts_with_all = ["from_safetensors", "w25", "shortlist", "shortlist_rows", "recipe", "no_q2_screen", "verify", "inspect"]
+    )]
+    pub eagle3: Option<PathBuf>,
+    /// The artifact --eagle3 is grafted onto.
+    #[arg(long, value_name = "FILE.splug", requires = "eagle3")]
+    pub base: Option<PathBuf>,
+    /// How a 3-tap drafter's mtp_fc_3tap is stored: int4 (as spark.cu v7 loads it), mxfp8 or bf16 [default: int4].
+    #[arg(long, value_name = "FORMAT", requires = "eagle3", value_parser = crate::convert::parse_fc)]
+    pub eagle3_fc: Option<sparkplug_eagle3::FcFormat>,
+    /// The trunk layers a 3-tap drafter reads [default on NemoChonk-Nano: 2,20,39].
+    #[arg(long, value_name = "L0,L1,LAST", requires = "eagle3", value_parser = crate::convert::parse_taps)]
+    pub eagle3_taps: Option<[u16; 3]>,
+    /// Advise the kernel to drop the base's cached pages once copied (not while a server maps it).
+    #[arg(long, requires = "eagle3")]
+    pub drop_base_cache: bool,
 }
 
 /// A byte count with an optional `KiB`, `MiB` or `GiB` suffix.

@@ -6,13 +6,15 @@ integrate them. The CPU halves exist: `crates/sparkplug-eagle3`, `crates/sparkpl
 `crates/sparkplug-dualstream` and `sparkplug_format::image`. Nothing in the engine depends on them yet,
 and **nothing here has run on a GPU**: another worker owned the GB10 while this was written. The changes
 to existing crates are additive: two tensor roles (`MtpFc3Tap` 0x0075, `MtpTaps` 0x0076), one tensor
-format (`MXFP4_S2` = 22) and a test-only image writer. Tags as in [SPEC.md](../SPEC.md), plus:
+format (`MXFP4_S2` = 22), a test-only image writer, and `sparkplug convert --base … --eagle3 …`, which
+grafts the published drafter onto an artifact (§2.6). Tags as in [SPEC.md](../SPEC.md), plus:
 
 | Tag | Meaning |
 |---|---|
 | `[ROOFLINE]` | bytes ÷ bandwidth with no launch term: an upper bound on tokens per second |
 | `[PUBLISHED: source]` | read from a public document or file, not checked on Spark A |
-| `[HF]` | read from the SafeTensors headers of `andginja/Mistral-5-Nano-95B-A7B-EAGLE3-3Tap` at revision `5d434e03`, fetched with HTTP range requests; no payload was downloaded |
+| `[HF]` | read from the SafeTensors headers of `andginja/Mistral-5-Nano-95B-A7B-EAGLE3-3Tap` at revision `5d434e03`, fetched with HTTP range requests |
+| `[FILE]` | read from the downloaded stock file at that revision, whose SHA-256 is the Hub's LFS id (§2.6), on the CPU |
 | `[PTXAS]` | assembled by ptxas / nvcc 13.0.88 for `sm_121a` and read back with cuobjdump on the CPU: what the hardware is asked to do, not how fast it does it |
 
 **Decisions in one paragraph each.**
@@ -196,6 +198,87 @@ does not propose.
 
 Dual stream and the L2 hints move the 225 GB/s + launches column toward the 233 GB/s column. They do not
 move the roofline: the K = 3 roofline stays 124.3 tok/s.
+
+### 2.6 The published file, read, and the graft (`inventory.rs`, `graft.rs`) `[FILE]`
+
+**The file.** `eagle3_v7_stock_wild_full3600.safetensors` at revision `5d434e03` is 219,652,592 B, and
+its SHA-256 `1cb5049bc596777fc99827b242103cc43ede27d21d25e21868cd2f6cb067fbab` is the Hub's LFS id. Its
+25 tensors are in the published layout (F32 first, then BF16, each group in name order, contiguous from
+offset 0). Its metadata is the 16 strings of `fixture::V7_STOCK_METADATA`, exactly: `method`
+`eagle3_v7_3tap_hass_onpolicy`, `n_taps` 3, `use_3tap` True, `epoch` 3, `opt_step` 642, the step
+weights, `val_alpha` and `val_E_L_K3..K5`. There is no configuration and no vocabulary map: the file
+has no `d2t` / `t2d`, no `lm_head` and no embedding, and the inventory refuses a file that does. The
+drafter predicts the target's own vocabulary through the frozen head. In sparkplug that head is the MTP
+draft head over the shortlist: `MTP_DRAFT_HEAD` row r predicts token `MTP_SHORTLIST_IDS[r]`, and the
+loader checks that the ids increase strictly and stay inside the vocabulary. The tap layers are not in
+the file either. They are the engine constant `kEagle3Taps = {2, 20, 39}`. The graft writes them into
+`mtp.eagle3.taps`: the default on a 40-block NemoChonk-Nano base, or `--eagle3-taps` elsewhere.
+
+**The scales.** All seven F32 `qscale_weight` tensors (2,211,840 scales) are powers of two, and none is
+zero. Every scale equals both the reference exporter's `compute_mxfp8_qscale_f32` of its 32 weights'
+amax and sparkplug's online MXFP8 exponent of the same weights. Exponents range from 2^-13 to 2^-6,
+except the shared expert's `w1`, which reaches down to 2^-69. Only 6.05–6.25% of the BF16 weights lie on
+their scale's E4M3 grid. The file is not MXFP8-snapped, so storing its matrices in MXFP8 or INT4 is
+lossy (table below).
+
+**Against the checkpoint** (read only). The checkpoint's `params.json` matches
+`Eagle3Arch::nemochonk_nano`, and the 24 tensors other than `mtp_fc_3tap` are in the checkpoint under
+the same names, dtypes and shapes. The file is a fine-tune of the checkpoint's MTP block. Per tensor,
+‖Δ‖ / ‖checkpoint‖ is 0.0001–0.0938 and the cosine is ≥ 0.9955 (≥ 0.9988 for the matrices); 97.9–99.0%
+of the scales are unchanged.
+
+**The graft.** `sparkplug convert --base A.splug --eagle3 FILE -o B.splug` writes A with the drafter's
+MTP block:
+
+- Every payload section other than `MTP` is copied verbatim. Its BLAKE3 and each tensor's CRC32C are
+  checked while it is copied, and a damaged base is refused (exit 3).
+- The ten tensors of §2.4 are replaced in their slots: same name, role, layer, format, shape and
+  stride. Anything else is refused (exit 7).
+- `fc_3tap` and `taps` are appended at the end of the section.
+- The frozen MTP tensors are kept: indexer, router biases, draft head, shortlist and routed experts.
+- The provenance gains an `eagle3` record: file, size, SHA-256, Hub revision, training metadata and
+  scale checks.
+
+Then `verify` re-reads all of B under a temporary name, and the grafted tensors are compared with the
+conversion; only then does B get its name, so a graft that fails leaves an existing output as it was. A
+drafter with a value that is not finite, or an MXFP8 scale that does not fit its weights
+([WEIGHT_FORMAT.md](../WEIGHT_FORMAT.md) §6.4), is refused (exit 7). A plain
+drafter (one without `mtp_fc_3tap`) removes the two tensors, and its graft's payload is, digest for
+digest, the conversion of the checkpoint holding the drafter's tensors (`tests/graft.rs`, both recipes).
+
+Measured on a base with NemoChonk-Nano's drafter interface: the real MTP shapes and taps, with a
+synthetic trunk, a 2,048-token vocabulary and 64-wide routed experts (`tests/real_checkpoint.rs`)
+`[MEASURED]`:
+
+| Tensor | Format | max \|stored − HF\| |
+|---|---|---:|
+| `mtp.norms`, `mtp.moe.gate`, `mtp.moe.latent_norm`, `mtp.eagle3.taps` | RAW | 0 |
+| `mtp.eagle` | INT4G32_T16 | 8.25e-2 |
+| `mtp.dsa.qkv_proj` / `o_proj` | MXFP8_T16 | 1.56e-2 / 5.47e-2 |
+| `mtp.moe.latent_down` / `latent_up` | MXFP8_T16 | 1.56e-2 / 6.25e-2 |
+| `mtp.moe.shared.w1` / `w2` | INT4G32_T16 | 3.66e-2 / 0.215 |
+| `mtp.eagle3.fc_3tap` | INT4G32_T16 | 2.93e-3 |
+
+On that base (140 MB in, 157 MB out), conversion took 2.0–2.7 s, the write 0.1–0.2 s and the
+verification 0.2 s. Through the CLI, including the SHA-256 and the scale checks, the graft took 6.3 s
+wall. The loaded drafter equals the HF values put through the converter's quantizers by separate code,
+and drafts bit for bit like them. On synthetic rows through a synthetic head (not trunk activations),
+the stored formats move the first draft's normalized output to cosine 0.963 against the BF16 values,
+and the third draft's token changes. That is a sensitivity check, not an acceptance number
+`[MEASURED, synthetic]`. G-E3 measures acceptance.
+
+**On `nemochonk-nano.splug`** `[ESTIMATE]`: the output is the base plus 16.4 MB of new tensors, rounded
+up to the 2 MiB section alignment; `--dry-run` prints the exact size. The graft reads the base once,
+writes the output once and re-reads it from disk to verify it, so it takes about three times the base's
+size divided by the disk's bandwidth, plus about 3 s. It needs the output's size free on the output's
+file system, and it checks that before writing.
+
+**What the engine does with it today.** `HybridArch::from_store` binds the MTP block's tensors where
+the converter puts them, and it does not look for `MtpFc3Tap` / `MtpTaps`. A 3-tap artifact therefore
+drafts with the fine-tuned block fed `fin`, not `h_fused`. Speculation stays lossless: through
+`sparkplug run`, the K = 2 tokens of a grafted tiny artifact equal its K = 0 tokens (`tests/eagle3_graft.rs`
+in `sparkplug-cli`). But that acceptance is not this drafter's, because the block was trained with its
+fusion. G-E3 needs §8.4. K = 3 also needs the engine's bound raised: `--mtp-k` and `x_mtp_k` stop at 2.
 
 ## 3. Dual-stream MoE ∥ mixer capture
 
@@ -411,7 +494,8 @@ efficient on GB10, and whether 256-bit loads stream faster than 128-bit ones, is
 
 | Gate | Where | Passes when | Status |
 |---|---|---|---|
-| G-E1 | CPU | HF layout → `.splug` → loader → forward equals the forward on the HF values; the real headers match the inventory | **passed** |
+| G-E1 | CPU | HF layout → `.splug` → loader → forward equals the forward on the HF values; the real headers match the inventory; the stock file's payload: SHA-256, metadata, scales (§2.6) | **passed** |
+| G-E4 | CPU | the published file grafts (`convert --base … --eagle3 …`): `verify` passes, every other section keeps its digest, the loaded drafter is the HF values through the converter's quantizers bit for bit, and a plain graft is the conversion of the patched checkpoint | **passed** on a synthetic base with the real drafter interface; on `nemochonk-nano.splug`: the first step of §8.7 |
 | G-E2 | GPU | the CUDA drafter (captures, fusion, MTP body) matches `forward.rs` bit for bit on the synthetic artifact | open |
 | G-E3 | GPU | on the bench prompt, with the INT4 and the BF16 `fc_3tap`: `E[L]`₂ beats the MTP head by ≥ 0.43%, and K = 3 beats the MTP head's K = 2 L1–L4 tok/s by ≥ 2% measured (the estimate is +1.9%) | open |
 | G-S1 | CPU | exponents bit-identical, KL exactly 0, `.splug` round trip | **passed** |
@@ -429,7 +513,8 @@ efficient on GB10, and whether 256-bit loads stream faster than 128-bit ones, is
 2. **L2 hints in K03 (GPU, G-L2)**: one kernel, one A/B, no format change. It is the cheapest
    experiment and it calibrates §3's bound.
 3. **MXFP4-S2 in K08 (GPU, G-S3)**, for the drafter's experts and recipe `mxfp4`.
-4. **The 3-tap drafter (GPU, G-E2, G-E3)**: captures, fusion, loader. G-E3 decides K = 3.
+4. **The 3-tap drafter (GPU, G-E2, G-E3)**: the artifact from the graft (§8.7), then captures, fusion,
+   loader. G-E3 decides K = 3.
 5. **Dual stream (GPU, G-D2)** last. Its gain overlaps with steps 2 and L4. It needs graphs on the c1
    path, which exist since `c3bc99f`.
 
@@ -481,6 +566,12 @@ order.
   differ from the reference in the last bit.
 - **Use:** every `mtp_append(…, b.fin, …)` (prefill, first token, decode window) passes `h_fused` when
   the loader found `MtpTaps`. Chained drafts are unchanged.
+- **Load:** `HybridArch::from_store` looks up `MtpFc3Tap` and `MtpTaps` at the MTP layer (40), with the
+  rule of `sparkplug_eagle3::splug::load`. `mtp.eagle3.fc_3tap` is used only when `mtp.eagle3.taps` is
+  present. The taps are RAW_U32 [3] and must equal the taps the trunk captures. Taps without
+  `fc_3tap`, or other taps, are refused rather than run without the fusion. `mtp.eagle3.fc_3tap` is
+  [3072, 9216], and its columns are `[u(t0) ‖ u(t1) ‖ u(fin)]`, 3,072 each. It is INT4G32_T16 by default, or MXFP8_T16 / RAW_BF16 when grafted with `--eagle3-fc`. K03 has
+  a variant for each (`linear_decode_int4` / `_mxfp8` / `_bf16`).
 
 ### 8.5 MXFP4-S2 in K08 (`kernels/k06_experts.cu`, where K06–K08 share `launch_experts<FMT>`)
 
@@ -502,13 +593,60 @@ Include `blueprint/spk_l2hint.cuh` from `common.cuh`. Make the policy once per k
 become `spk_ld_stream16`, and K12's KV rows `spk_ld_gather16`. Do one kernel at a time, each with its
 own A/B (G-L2).
 
+### 8.7 From the published file to a benchmark: the commands
+
+Everything up to the bench runs on the CPU. `$D` is the file's directory and `$A` the artifacts directory.
+
+```
+D=~/.cache/sparkplug-eagle3-3tap/5d434e0318b4f472a320b29fa1c497232aeb57e4; mkdir -p $D
+curl -L -o $D/eagle3_v7_stock_wild_full3600.safetensors \
+  https://huggingface.co/andginja/Mistral-5-Nano-95B-A7B-EAGLE3-3Tap/resolve/5d434e0318b4f472a320b29fa1c497232aeb57e4/eagle3_v7_stock_wild_full3600.safetensors
+sha256sum $D/eagle3_v7_stock_wild_full3600.safetensors     # 1cb5049bc596777f…6cb067fbab
+
+# The plan, then the graft (INT4 fc_3tap, taps 2,20,39: the defaults on NemoChonk-Nano).
+sparkplug convert --base $A/nemochonk-nano.splug --eagle3 $D/eagle3_v7_stock_wild_full3600.safetensors \
+  -o $A/nemochonk-nano-eagle3.splug --reproducible --dry-run
+sparkplug convert --base $A/nemochonk-nano.splug --eagle3 $D/eagle3_v7_stock_wild_full3600.safetensors \
+  -o $A/nemochonk-nano-eagle3.splug --reproducible
+# The BF16 fusion for G-E3's A/B.
+sparkplug convert --base $A/nemochonk-nano.splug --eagle3 $D/eagle3_v7_stock_wild_full3600.safetensors \
+  -o $A/nemochonk-nano-eagle3-fcbf16.splug --reproducible --eagle3-fc bf16
+
+sparkplug convert --verify $A/nemochonk-nano-eagle3.splug
+sparkplug convert --inspect $A/nemochonk-nano-eagle3.splug --json | jq .provenance.eagle3
+```
+
+The graft verifies what it writes unless `--no-verify` is given. Its exit codes are those of
+API_AND_CLI.md §1.3: 2 for usage, 3 for a damaged base, 6 for I/O (including an existing output without
+`--force`, or with `--no-verify`), 7 for a drafter that does not fit, and 8 for a failed verification. Do not verify the result
+with `--from-safetensors` pointing at the original checkpoint. Its MTP tensors are no longer the
+checkpoint's, so the sampled re-derivation reports them (exit 8). The structural `--verify` checks
+every byte.
+
+Then, on the device:
+
+1. **Before §8.4:** `sparkplug bench $A/nemochonk-nano-eagle3.splug --suite exactness` and `--suite decode`
+   run the fine-tuned block without its fusion. Speculation stays lossless, but the acceptance is not
+   G-E3's (§2.6). It is a smoke test that the grafted artifact loads and binds on the GB10.
+2. **G-E2:** the captures, the fusion epilogue and the load rule of §8.4. Check them against
+   `forward::unit_rms_bf16`, `forward::Taps::capture` / `hcat`, `forward::fuse`, `forward::block` and
+   `forward::draft` on the synthetic artifacts that `tests/parity.rs` and `tests/graft.rs` write.
+   `sparkplug_eagle3::fixture::base_artifact` and `fixture::safetensors` make more.
+3. **G-E3:** `bench --suite decode` with `--mtp-k 2` and, once the engine allows it, K = 3, on
+   `nemochonk-nano.splug` (the MTP head), `nemochonk-nano-eagle3.splug` and
+   `nemochonk-nano-eagle3-fcbf16.splug`.
+
+The API under the command is `sparkplug_eagle3::graft(&GraftOptions)`, which returns a `GraftReport` with
+the plan, the per-tensor errors, the payload digest and the verification. `graft::dry_run` returns the
+plan alone. `splug::load(store, &arch)` returns the drafter weights the CPU forward runs.
+
 ## 9. Considered options
 
 | Option | Why not |
 |---|---|
 | **3-tap drafter from the published stock file, INT4 `fc_3tap`, all trunk-paired rows, K = 3** | **chosen** |
-| BF16 `fc_3tap` | 56.6 MB instead of 16.4 MB per step (+0.18 ms `[ROOFLINE]`); kept as `Precision::Bf16` to measure the INT4 loss in G-E3 |
-| MXFP8 `fc_3tap` | 29.2 MB; only if INT4 loses acceptance and BF16 is too slow |
+| BF16 `fc_3tap` | 56.6 MB instead of 16.4 MB per step (+0.18 ms `[ROOFLINE]`); kept as `--eagle3-fc bf16` (and `Precision::Bf16` on the CPU) to measure the INT4 loss in G-E3 |
+| MXFP8 `fc_3tap` | 29.2 MB; only if INT4 loses acceptance and BF16 is too slow (`--eagle3-fc mxfp8`) |
 | The Blackfrost file | trained against another checkpoint |
 | Train our own drafter on the W25 trunk | the right answer if G-E3 finds the stock file degraded by W25's hidden states; out of scope for CPU work |
 | **Two streams, routed path on the side, join before `shared_w2`** | **chosen** |
@@ -524,7 +662,8 @@ own A/B (G-L2).
 ## 10. Consequences
 
 - Three CPU crates are the references a GPU kernel must reproduce. `sparkplug-eagle3`: architecture,
-  HF inventory, `.splug` mapping and loader, forward, budget (19 tests). `sparkplug-mxfp4s2`: packing,
+  HF inventory, `.splug` mapping and loader, forward, budget and graft (30 tests, plus 4 ignored ones
+  that read the published file). `sparkplug-mxfp4s2`: packing,
   record, budget (12). `sparkplug-dualstream`: IR, validator, MoE programs, L2 hints (13; two are gated
   on `SPARKPLUG_CUDA_BIN`).
 - Additive codes: roles 0x0075 and 0x0076, and format 22 (an expert format, not tiled). The reader
@@ -532,6 +671,8 @@ own A/B (G-L2).
   S2 checks, and the drafter loader calls both.
 - `sparkplug_format::image::ImageBuilder` writes small but complete `.splug` images (checksummed index,
   aligned sections, blake3 digests) for tests and tools.
+- `sparkplug-cli` depends on `sparkplug-eagle3` for `convert --base … --eagle3 …` (5 tests in
+  `tests/eagle3_graft.rs`, one ignored). The graft writes nothing the reader does not already accept.
 - Artifact growth: 16.4 MB for the drafter's new tensors; +0.91 GB for format 22 on recipe `mxfp4`.
 - The drafter weights are under the Mistral 5 ecosystem licence. sparkplug converts a file the user
   downloaded and ships none.

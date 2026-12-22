@@ -11,3 +11,10 @@ sparkplug-core = { workspace = true }
 sparkplug-format = { workspace = true }
 sparkplug-mxfp4s2 = { workspace = true }
 serde_json = { workspace = true }
+blake3 = { workspace = true, features = ["rayon"] }
+rayon = { workspace = true }
+libc = { workspace = true }
+
+[dev-dependencies]
+sparkplug-models = { workspace = true }
+tempfile = { workspace = true }

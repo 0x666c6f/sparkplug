@@ -1,7 +1,6 @@
 //! `FP8B128` and `RAW_E4M3` (§6.9): weights in the E4M3 codes they were released with, unchanged.
 use sparkplug_core::layouts::{up, ExpertGeom};
 
-use super::{not_finite, raw};
 use crate::header::ALIGN_TENSOR;
 use crate::FormatError;
 
@@ -36,28 +35,6 @@ pub fn assemble(g: ExpertGeom, mut read: impl FnMut(&str) -> Result<Vec<u8>, For
     Ok(record)
 }
 
-/// The first code or scale that is not finite in `b`, the bytes from `at` on of the records of tensor
-/// `name`: `blk.3.moe.experts[5].W1[3, 17] is NaN: a weight must be finite`. A scale is four bytes at a
-/// multiple of four, and so must `at` be.
-pub fn first_not_finite(name: &str, g: ExpertGeom, stride: u64, at: u64, b: &[u8]) -> Option<String> {
-    let (so, size) = g.fp8_sub_offsets();
-    let (n, k, scales) = (g.n_mid as u64, g.k_lat as u64, size - so[3]);
-    let planes = [("W1", so[0], 2 * n * k, k), ("S1", so[1], 2 * scales, 0), ("W2", so[2], k * n, n), ("S2", so[3], scales, 0)];
-    (at / stride..(at + b.len() as u64).div_ceil(stride)).find_map(|e| {
-        planes.iter().find_map(|&(plane, from, len, width)| {
-            let start = (e * stride + from).max(at);
-            let end = (e * stride + from + len).min(at + b.len() as u64);
-            let part = b.get((start - at) as usize..end.checked_sub(at)? as usize)?;
-            let before = (start - e * stride - from) as usize;
-            let name = format!("{name}[{e}].{plane}");
-            match width {
-                0 => raw::first_non_finite(part, 4).map(|(i, v)| not_finite(&name, &[len / 4], before / 4 + i, v)),
-                _ => first_nan(part).map(|i| not_finite(&name, &[len / width, width], before + i, f32::NAN)),
-            }
-        })
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,33 +67,6 @@ mod tests {
         assert!(short.contains("gate_proj.weight: 22399 bytes, expected 22400"), "{short}");
         // The released model's (ADR-014 §4.4).
         assert_eq!(stride(ExpertGeom { n_mid: 512, k_lat: 2048 }), 3_149_824);
-    }
-
-    #[test]
-    fn a_nan_is_found_in_any_plane_of_any_record_however_the_bytes_arrive() {
-        let one = assemble(G, |n| Ok(parts(n))).unwrap();
-        let (so, stride) = (G.fp8_sub_offsets().0.map(|o| o as usize), one.len());
-        let whole = [one.clone(), one.clone(), one].concat();
-        for (at, bytes, want) in [
-            (0, vec![0x7F], "x[0].W1[0, 0] is NaN"),
-            (stride + 139 * 160 + 7, vec![0xFF], "x[1].W1[139, 7] is NaN"),
-            (2 * stride + 279 * 160 + 159, vec![0x7F], "x[2].W1[279, 159] is NaN"),
-            (stride + so[1] + 4 * 5, f32::INFINITY.to_le_bytes().to_vec(), "x[1].S1[5] is inf"),
-            (stride + so[2] + 140 * 3 + 1, vec![0x7F], "x[1].W2[3, 1] is NaN"),
-            (2 * stride + so[3] + 4 * 3, f32::NAN.to_le_bytes().to_vec(), "x[2].S2[3] is NaN"),
-        ] {
-            let mut b = whole.clone();
-            b[at..at + bytes.len()].copy_from_slice(&bytes);
-            for chunk in [b.len(), stride, 4096, 20_000] {
-                let found = b.chunks(chunk).enumerate().find_map(|(i, c)| first_not_finite("x", G, stride as u64, (i * chunk) as u64, c)).unwrap();
-                assert!(found.starts_with(want), "in chunks of {chunk}: {found}");
-            }
-        }
-        assert_eq!(first_not_finite("x", G, stride as u64, 0, &whole), None);
-        // Padding is not a weight.
-        let mut b = whole;
-        b[stride - 1] = 0x7F;
-        assert_eq!(first_not_finite("x", G, stride as u64, 0, &b), None);
     }
 
     #[test]

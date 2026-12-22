@@ -9,6 +9,7 @@ pub mod plan;
 pub mod qwen4;
 pub mod rope;
 pub mod safetensors;
+pub mod staged;
 pub mod tokenizer;
 pub mod verify;
 pub mod write;
