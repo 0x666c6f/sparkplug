@@ -43,6 +43,9 @@ struct SpkRt {
   /* K03 over the rows of several slots (k03_batch.cu): the sums over the column ranges between its
    * two launches, one buffer per lane. Device memory, SPK_LINEAR_PARTS_BYTES each. */
   void*        linear_parts[2];
+  /* K06's work queues (k06_experts.cu, k_expert_line): the next item of a stage, per lane and stage,
+   * SPK_EXPERT_NEXT_BYTES apart. A stage's launch leaves the other stage's at zero. */
+  void*        expert_next;
   char         err[512];
   /* SPARKPLUG_KERNEL_TRACE (rt.cpp): wall time per kernel name. */
   int          tracing, trace_n;
@@ -59,6 +62,7 @@ struct SpkRt {
 /* The most rows of a step program: SPK_MAX_ENTRIES entries of 1 + K, K <= 2. */
 #define SPK_STEP_ROWS 24
 
+#define SPK_EXPERT_NEXT_BYTES 128
 #define SPK_PICK_PARTS 64
 #define SPK_PICK_ROWS 8
 #define SPK_SCREEN_MAX_BLOCKS 1024 /* screen blocks of 64 tiles: heads up to 1,048,576 rows */
