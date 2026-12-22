@@ -8,7 +8,8 @@
 //! - [`stop`]: stop strings; [`chat`]: the non-streaming body and the SSE stream (§6.2, §6.3);
 //! - `completions`: `/v1/completions`; `responses`: `/v1/responses`; `tokenize`: `/tokenize` and `/detokenize`;
 //! - `outbox`, `conn`: a stream's way to its client, and the client's connection — how a client
-//!   that left or stopped reading is noticed; `panics`: what a bug costs, and whom;
+//!   that left or stopped reading is noticed; `places`: the engine's places when it is the server that
+//!   ends an answer; `panics`: what a bug costs, and whom;
 //! - [`errors`]: the error table (§6.9); [`metrics`]: `/metrics` (§6.8);
 //! - here: routing, bearer authentication, `/healthz` (alias `/health`), `/v1/models` and
 //!   `/v1/models/{id}`.
@@ -40,6 +41,7 @@ pub mod metrics;
 mod outbox;
 mod panics;
 pub mod parser;
+mod places;
 pub mod prompt;
 mod responses;
 pub mod schema;
@@ -204,11 +206,23 @@ pub trait TokenSource: Send + Sync {
         let _ = prediction;
         self.submit(req)
     }
+
+    /// Whether a generation that was cancelled still gets its last event, and gets it when its place is
+    /// free for another. Then a client whose request the server has ended, and who comes back before the
+    /// source has noticed, waits for that place instead of being refused. If not, a generation is dropped
+    /// where it would be cancelled, and nobody waits for anything.
+    fn ends_what_is_cancelled(&self) -> bool {
+        false
+    }
 }
 
 impl TokenSource for Engine {
     fn submit(&self, req: GenerateRequest) -> Result<Generation, Rejected> {
         Engine::submit(self, req)
+    }
+
+    fn ends_what_is_cancelled(&self) -> bool {
+        true
     }
 }
 
@@ -223,6 +237,7 @@ struct Inner {
     conn: Arc<ConnCounters>,
     metrics: ServerMetrics,
     large_bodies: Arc<Semaphore>,
+    places: places::Places,
 }
 
 /// Large request bodies read at the same time. Each takes a core, which the engine's thread needs
@@ -254,8 +269,8 @@ impl AppState {
         let specials = Specials::of(tokenizer.as_ref(), &ends);
         let renderer = Renderer::new(tokenizer.as_ref(), cfg.dialect, info.bos, cfg.default_reasoning_effort).with_format(cfg.format.clone());
         let (started, conn, metrics) = (Instant::now(), Arc::default(), ServerMetrics::default());
-        let large_bodies = Arc::new(Semaphore::new(LARGE_BODIES));
-        AppState(Arc::new(Inner { engine, source, tokenizer, specials, renderer, cfg, started, conn, metrics, large_bodies }))
+        let (large_bodies, places) = (Arc::new(Semaphore::new(LARGE_BODIES)), places::Places::default());
+        AppState(Arc::new(Inner { engine, source, tokenizer, specials, renderer, cfg, started, conn, metrics, large_bodies, places }))
     }
 
     pub fn connections(&self) -> &ConnCounters {
@@ -307,6 +322,17 @@ impl AppState {
 
     pub(crate) fn large_bodies(&self) -> &Arc<Semaphore> {
         &self.0.large_bodies
+    }
+
+    pub(crate) fn places(&self) -> &places::Places {
+        &self.0.places
+    }
+
+    /// Gives up a generation that is not over.
+    pub(crate) fn give_up(&self, generation: Generation) {
+        if self.0.source.ends_what_is_cancelled() {
+            self.0.places.give_up(generation);
+        }
     }
 
     pub(crate) fn source(&self) -> &dyn TokenSource {

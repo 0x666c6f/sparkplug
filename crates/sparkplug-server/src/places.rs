@@ -1,0 +1,191 @@
+//! Places in the engine that are on their way back.
+//!
+//! The engine runs so many requests, lets so many more wait, and refuses the next one. The place of a
+//! request that it ends itself is free before the client hears of the end, so whoever comes straight back
+//! finds it. If it is the server that ends one — at a stop string, at a tool call too many, because the
+//! client has left — the engine learns of that between two ticks, and a tick can last for seconds. A client
+//! that is back by then would be told that the queue is full, by its own last request.
+//!
+//! So a place on its way back counts as free, for one request each: that waits for it.
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::Mutex;
+
+use sparkplug_core::engine::{Event, Generation};
+use sparkplug_core::Rejected;
+use tokio::sync::mpsc::error::TryRecvError;
+
+#[derive(Default)]
+pub(crate) struct Places {
+    /// The generations that were given up, as long as the engine may still hold their places.
+    given_up: Mutex<VecDeque<Generation>>,
+    /// How many of them were forgotten because the engine is done with them.
+    returned: AtomicU64,
+}
+
+/// Whether `event` is the last of its generation. The engine takes the place back before it sends that.
+fn is_last(event: &Event) -> bool {
+    matches!(event, Event::Finished { .. } | Event::Failed(_))
+}
+
+/// Whether the engine is done with a generation. Takes everything it has said by now: while a generation
+/// is here, its events are in nobody's way.
+fn is_back(generation: &mut Generation) -> bool {
+    loop {
+        match generation.events.try_recv() {
+            Ok(event) if is_last(&event) => return true,
+            Ok(_) => {}
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => return true,
+        }
+    }
+}
+
+impl Places {
+    /// Gives up a generation that the engine may still be at.
+    pub fn give_up(&self, generation: Generation) {
+        generation.cancel();
+        let mut given_up = self.given_up.lock().unwrap();
+        given_up.push_back(generation);
+        let before = given_up.len();
+        given_up.retain_mut(|generation| !is_back(generation));
+        self.returned.fetch_add((before - given_up.len()) as u64, SeqCst);
+    }
+
+    /// Calls `submit` until it does not say that the queue is full, or there is no place to wait for.
+    pub async fn admit(&self, mut submit: impl FnMut() -> Result<(), Rejected>) -> Result<(), Rejected> {
+        loop {
+            let returned = self.returned.load(SeqCst);
+            match submit() {
+                Err(Rejected::QueueFull) => {}
+                submitted => return submitted,
+            }
+            match self.claim() {
+                Some(place) => place.back().await,
+                // There was one when the engine was asked, and it has come back since.
+                None if self.returned.load(SeqCst) != returned => {}
+                None => return Err(Rejected::QueueFull),
+            }
+        }
+    }
+
+    /// A place on its way back that nobody waits for yet.
+    fn claim(&self) -> Option<Claim<'_>> {
+        let generation = self.given_up.lock().unwrap().pop_front()?;
+        Some(Claim { places: self, generation: Some(generation) })
+    }
+}
+
+/// One of those places, for the request that waits for it. A request that gives up leaves it to others.
+struct Claim<'a> {
+    places: &'a Places,
+    /// `None` once it is back.
+    generation: Option<Generation>,
+}
+
+impl Claim<'_> {
+    /// Resolves when the engine has the place back.
+    async fn back(mut self) {
+        if let Some(generation) = &mut self.generation {
+            while generation.events.recv().await.is_some_and(|event| !is_last(&event)) {}
+        }
+        self.generation = None;
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        if let Some(generation) = self.generation.take() {
+            self.places.given_up.lock().unwrap().push_front(generation);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sparkplug_core::engine::request::Usage;
+    use sparkplug_core::engine::{FinishReason, Timings};
+    use sparkplug_core::testing::scripted_generation;
+
+    use super::*;
+
+    fn last() -> Event {
+        Event::Finished { reason: FinishReason::Cancelled, usage: Usage::default(), timings: Timings::default() }
+    }
+
+    fn started() -> Event {
+        Event::Started { prompt_tokens: 1, cached_tokens: 0, queue_wait: Default::default() }
+    }
+
+    #[tokio::test]
+    async fn a_place_is_there_for_one_claim_until_it_is_back() {
+        let places = Places::default();
+        assert!(places.claim().is_none());
+        let (generation, feed) = scripted_generation(1, 4);
+        feed.events.try_send(started()).unwrap();
+        places.give_up(generation);
+        assert!(feed.cancelled() && feed.events.capacity() == 4, "cancelled, and what it had said is out of the way");
+        let claim = places.claim().unwrap();
+        assert!(places.claim().is_none(), "it is somebody's");
+        drop(claim);
+        let mut back = Box::pin(places.claim().unwrap().back());
+        tokio::select! {
+            biased;
+            _ = &mut back => panic!("the engine is not done with it"),
+            _ = async { feed.events.send(started()).await.unwrap() } => {}
+        }
+        drop(back);
+        let back = places.claim().expect("whoever stopped waiting left it to others").back();
+        feed.events.try_send(last()).unwrap();
+        back.await;
+        assert!(places.claim().is_none());
+    }
+
+    #[tokio::test]
+    async fn what_the_engine_is_done_with_is_not_kept() {
+        let places = Places::default();
+        for i in 0..100 {
+            let (generation, feed) = scripted_generation(i, 4);
+            // Some had ended by themselves, of some the engine never says anything more.
+            if i % 2 == 0 {
+                feed.events.try_send(last()).unwrap();
+            }
+            drop(feed);
+            places.give_up(generation);
+            assert_eq!(places.given_up.lock().unwrap().len(), 0);
+        }
+        // One that ends after it was given up goes with the next.
+        let (generation, feed) = scripted_generation(100, 4);
+        places.give_up(generation);
+        assert_eq!(places.given_up.lock().unwrap().len(), 1);
+        feed.events.try_send(last()).unwrap();
+        let (generation, _feed) = scripted_generation(101, 4);
+        places.give_up(generation);
+        assert_eq!(places.given_up.lock().unwrap().len(), 1);
+    }
+
+    /// The place comes back, and somebody else gives one up, between the engine's no and the look for a
+    /// place to wait for: the one that was refused has nothing to wait for, but asks again.
+    #[tokio::test]
+    async fn a_place_that_came_back_since_the_engine_was_asked_is_not_missed() {
+        let places = Places::default();
+        let (generation, feed) = scripted_generation(1, 4);
+        places.give_up(generation);
+        let mut asked = 0;
+        let admitted = places.admit(|| {
+            asked += 1;
+            if asked > 1 {
+                return Ok(());
+            }
+            feed.events.try_send(last()).unwrap();
+            let (over, _) = scripted_generation(2, 4);
+            places.give_up(over);
+            Err(Rejected::QueueFull)
+        });
+        admitted.await.unwrap();
+        assert_eq!(asked, 2);
+        // With nothing on its way back, no is no.
+        assert!(matches!(places.admit(|| Err(Rejected::QueueFull)).await, Err(Rejected::QueueFull)));
+        assert!(matches!(places.admit(|| Err(Rejected::NotAccepting)).await, Err(Rejected::NotAccepting)));
+    }
+}

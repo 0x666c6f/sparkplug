@@ -512,9 +512,18 @@ pub(crate) struct Asked<S> {
 enum Stage {
     /// The engine has not been asked for it yet.
     Waiting,
-    /// Dropped (which cancels it) once the choice is complete.
     Generating(Generation),
     Over,
+}
+
+impl Stage {
+    /// The choice is complete, or not wanted any more. The generation, if there was one.
+    fn end(&mut self) -> Option<Generation> {
+        match std::mem::replace(self, Stage::Over) {
+            Stage::Generating(generation) => Some(generation),
+            _ => None,
+        }
+    }
 }
 
 /// One choice of an answer.
@@ -565,6 +574,10 @@ enum Step {
 /// How long until the engine is asked again whether it takes a further choice.
 const ASK_AGAIN: Duration = Duration::from_millis(50);
 
+/// How long a request waits for a place that is on its way back ([`crate::places`]): longer than any tick
+/// of an engine that works.
+const LONGEST_TICK: Duration = Duration::from_secs(10);
+
 /// One HTTP request: the engine's events in, the pieces of its choices out, and the accounting.
 ///
 /// The choices of a prompt share one evaluation of it. The first goes to the engine alone; when its
@@ -612,11 +625,12 @@ impl Run {
         self.live.iter().any(|&i| self.choices[i].begun)
     }
 
-    /// Asks the engine for choice `i`. `only_try`: a refusal is the end of it, so the prompt need not be kept.
-    fn submit(&mut self, i: usize, only_try: bool) -> Result<(), Rejected> {
+    /// Asks the engine for choice `i`.
+    fn submit(&mut self, i: usize) -> Result<(), Rejected> {
         let (at, nth) = (i / self.n, i % self.n);
         let prompt = &mut self.prompts[at];
-        let mut request = if only_try { prompt.take() } else { prompt.clone() }.expect("kept for the choices that wait");
+        // A copy: if the engine refuses it, it is asked again.
+        let mut request = prompt.clone().expect("kept for the choices that wait");
         request.sampling.seed = seed_of_choice(request.sampling.seed, nth);
         request.sampling.logit_bias.clone_from(&self.logit_bias);
         let generation = match &self.prediction[..] {
@@ -644,7 +658,7 @@ impl Run {
     fn ask_for_more(&mut self) -> Option<(usize, Option<Event>)> {
         while self.waiting > 0 && self.live.len() < self.places && self.ask_again.is_none() {
             let i = self.next_choice()?;
-            match self.submit(i, false) {
+            match self.submit(i) {
                 Ok(()) => {}
                 Err(Rejected::QueueFull) => self.ask_again = Some(Instant::now() + ASK_AGAIN),
                 Err(Rejected::NotAccepting) if self.s.engine().health() == Health::Failed => return Some((i, None)),
@@ -695,7 +709,8 @@ impl Run {
                 (choice.prompt_tokens, choice.cached_tokens, choice.begun) = (prompt_tokens, cached_tokens, true);
                 out.append(&mut choice.first);
                 if self.t_first.is_none() {
-                    (self.t_first, self.queue_wait) = (Some(Instant::now()), queue_wait);
+                    self.t_first = Some(Instant::now());
+                    self.queue_wait += queue_wait;
                 }
                 Ok(Step::Begun)
             }
@@ -734,7 +749,9 @@ impl Run {
     /// Choice `i` is complete, and with the last one the answer.
     fn end(&mut self, i: usize, engine: Option<FinishReason>) -> Step {
         let choice = &mut self.choices[i];
-        choice.stage = Stage::Over;
+        if let (Some(generation), None) = (choice.stage.end(), engine) {
+            self.s.give_up(generation);
+        }
         choice.finish = Some(choice.turn.finish_reason(engine));
         choice.cut_short = engine == Some(FinishReason::Length);
         self.live.retain(|&live| live != i);
@@ -812,10 +829,10 @@ impl Run {
         self.choices.iter().map(|c| c.turn.consumed).sum()
     }
 
-    /// Gives the slots back, and takes no more. Dropping a generation cancels it in the engine.
+    /// Gives the slots back, and takes no more.
     fn let_go(&mut self) {
         self.live.clear();
-        self.choices.iter_mut().for_each(|c| c.stage = Stage::Over);
+        self.choices.iter_mut().filter_map(|c| c.stage.end()).for_each(|generation| self.s.give_up(generation));
         self.waiting = 0;
         self.counted = true;
     }
@@ -848,18 +865,21 @@ impl Run {
         if self.counted {
             return;
         }
+        // One that still waits for a place is one the engine has refused.
+        let outcome = if self.waiting < self.choices.len() { Outcome::Cancelled } else { Outcome::Rejected };
         self.let_go();
-        self.s.metrics().count(Outcome::Cancelled);
+        self.s.metrics().count(outcome);
         tracing::info!(
             target: "sparkplug::request",
             id = %self.meta.id,
             model = %self.meta.model,
             stream = self.stream,
-            outcome = "cancelled",
+            outcome = outcome.name(),
             completion_tokens = self.consumed(),
             total_ms = self.t_submit.elapsed().as_secs_f64() * 1e3,
-            "{} cancelled: {why}",
-            self.name
+            "{} {}: {why}",
+            self.name,
+            outcome.name()
         );
     }
 }
@@ -921,7 +941,7 @@ pub(crate) async fn read<T: Send + 'static>(s: &AppState, body: Bytes, ask: fn(&
 }
 
 /// Submits a request; `Err` is the response of one that never ran.
-fn start<S: Shape>(s: &AppState, asked: Asked<S>) -> Result<(Run, S), ApiError> {
+async fn start<S: Shape>(s: &AppState, asked: Asked<S>) -> Result<(Run, S), ApiError> {
     let Asked { shape, model, stream, prompts, logit_bias, n, prediction, reading } = asked;
     let mut ids = fresh_seed();
     let meta = Meta {
@@ -958,8 +978,10 @@ fn start<S: Shape>(s: &AppState, asked: Asked<S>) -> Result<(Run, S), ApiError> 
         counted: false,
     };
     // Whether the engine takes the request is decided by its first choice.
-    let only_try = run.choices.len() == 1;
-    run.submit(0, only_try).map_err(|r| {
+    let admitted = tokio::time::timeout(LONGEST_TICK, s.places().admit(|| run.submit(0))).await;
+    // Nearly nothing, unless it waited for a place.
+    run.queue_wait = run.t_submit.elapsed();
+    admitted.unwrap_or(Err(Rejected::QueueFull)).map_err(|r| {
         run.let_go();
         let error = match r {
             Rejected::QueueFull => ApiError::queue_full(),
@@ -995,7 +1017,10 @@ pub(crate) async fn answer<S: Shape>((State(s), conn, body): Received, ask: fn(&
         Err(e) => return e.into_response(),
     };
     let started = match accepting(&s, S::NAME) {
-        Ok(()) => read(&s, body, ask).await.and_then(|asked| start(&s, asked)),
+        Ok(()) => match read(&s, body, ask).await {
+            Ok(asked) => start(&s, asked).await,
+            Err(e) => Err(e),
+        },
         Err(e) => Err(e),
     };
     match started {
