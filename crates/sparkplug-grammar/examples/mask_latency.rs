@@ -2,9 +2,10 @@
 //!
 //! `cargo run --release --offline -p sparkplug-grammar --example mask_latency [tokens | tekken.json]`
 //!
-//! It writes documents token by token under a grammar and times the mask at every token. Without a
-//! file it uses a made-up vocabulary of 131,072 tokens (see `tests/common/bpe.rs`). It uses one
-//! thread of the CPU and nothing else.
+//! It writes documents token by token under a grammar and times the mask at every token, the masks
+//! of a window with seven drafts, and those of a tree of drafts. Without a file it uses a made-up
+//! vocabulary of 131,072 tokens (see `tests/common/bpe.rs`). It uses one thread of the CPU and
+//! nothing else.
 #[path = "../tests/common/bpe.rs"]
 mod bpe;
 #[path = "../tests/common/counting.rs"]
@@ -27,6 +28,11 @@ use std::time::Instant;
 
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
+
+/// Of a window: the last token and seven drafts, the most that the engine has.
+const ROWS: usize = 8;
+/// Drafts for the same place in a tree at most: with them a window of so many levels has 64 rows.
+const WIDTH: usize = 9;
 
 struct Case {
     name: &'static str,
@@ -58,6 +64,14 @@ fn cases() -> Vec<Case> {
     let codes = format!(
         r#"{{"properties": {{"code": {{"enum": {codes:?}}}, "note": {{"type": ["string", "null"]}}}}, "required": ["code", "note"], "type": "object"}}"#
     );
+    // Types that contain each other, each named by its last member: until that is written, a value
+    // may be of any of them.
+    let kind = |i: usize| {
+        let parts = r##""parts": {"type": "array", "items": {"$ref": "#"}}"##;
+        format!(r#"{{"type": "object", "properties": {{{parts}, "kind": {{"const": "k{i}"}}}}, "required": ["kind"]}}"#)
+    };
+    let union = format!(r#"{{"oneOf": [{}]}}"#, (0..150).map(kind).collect::<Vec<_>>().join(", "));
+    let nested = r#"{"parts": [{"parts": [{"kind": "k101"}, {"parts": [], "kind": "k7"}], "kind": "k149"}, {"kind": "k0"}], "kind": "k33"}"#;
     vec![
         case("json_object", &canonical, None, &[WEATHER, SEARCH, REPORT]),
         case("json_object, any whitespace", &GrammarOptions::complete(), None, &[WEATHER, SEARCH, REPORT]),
@@ -65,6 +79,7 @@ fn cases() -> Vec<Case> {
         case("tool: search", &canonical, Some(SEARCH_TOOL), &[SEARCH]),
         case("schema: report", &canonical, Some(REPORT_SCHEMA), &[REPORT]),
         case("enum of 1,000", &canonical, Some(&codes), &[&code]),
+        case("union of 150 types", &canonical, Some(&union), &[nested]),
     ]
 }
 
@@ -138,6 +153,26 @@ fn time(mut call: impl FnMut()) -> f64 {
     batches[batches.len() / 2]
 }
 
+/// The drafts of a window, each with others that may stand in its place: tokens and parents of the
+/// rows. `masks` are those of the window.
+fn tree(drafts: &[u32], masks: &[u64], words: usize, rng: &mut Rng) -> (Vec<u32>, Vec<u32>) {
+    let (mut tokens, mut parents, mut parent) = (vec![0], vec![0], 0);
+    for (draft, mask) in drafts.iter().zip(masks.chunks(words)) {
+        let allowed: Vec<u32> = mask_tokens(mask).collect();
+        let first = tokens.len();
+        tokens.push(*draft);
+        for _ in 1..WIDTH {
+            let other = allowed[rng.below(allowed.len())];
+            if !tokens[first..].contains(&other) {
+                tokens.push(other);
+            }
+        }
+        parents.resize(tokens.len(), parent);
+        parent = first as u32;
+    }
+    (tokens, parents)
+}
+
 fn main() {
     let argument = std::env::args().nth(1);
     let vocab = match argument.as_deref() {
@@ -150,7 +185,7 @@ fn main() {
     println!("{} tokens, {quotes} with a quote, {mean:.1} bytes on average; load of the machine {}", vocab.len(), load.split(' ').next().unwrap_or("?"));
 
     let start = Instant::now();
-    let (index, made) = measured(|| VocabMaskIndex::new(&vocab));
+    let (index, made) = measured(|| Arc::new(VocabMaskIndex::new(&vocab)));
     println!("index: {:.0} ms, {:.1} MB", start.elapsed().as_secs_f64() * 1e3, made.held as f64 / 1e6);
     let tokenizer = Tokenizer::new(&vocab);
     let mut mask = vec![0u64; index.words()];
@@ -160,6 +195,9 @@ fn main() {
     println!("\n| grammar | place | states | p50 µs | p99 µs | max µs | cold p50 µs | cold p99 µs | tokens allowed, median |");
     println!("|---|---|---:|---:|---:|---:|---:|---:|---:|");
     let mut all: (Vec<f64>, Vec<f64>) = (vec![], vec![]);
+    let (mut windows, mut checks, mut trees, mut forks, mut returns) = (vec![], vec![], vec![], vec![], vec![]);
+    let mut window = vec![0u64; MAX_ROWS * index.words()];
+    let mut rows = 0;
     let (mut allocations, mut masks) = (0, 0);
     let mut lines = vec![];
     for case in cases() {
@@ -181,9 +219,10 @@ fn main() {
                 cuts.push(tokens);
             }
             for (i, tokens) in cuts.iter().enumerate() {
-                let mut state = GrammarState::new(&grammar);
+                let (mut state, mut other) = (GrammarState::new(&grammar), GrammarState::new(&grammar));
+                let mut session = SpecGrammarSession::new(&grammar, &index, &[]);
                 let mut at = 0;
-                for token in tokens {
+                for (n, token) in tokens.iter().enumerate() {
                     let mut allowed = index.mask(&mut state, &mut mask);
                     assert!(
                         mask_has(&mask, *token),
@@ -205,14 +244,42 @@ fn main() {
                         index.mask(&mut state, &mut mask);
                         entry.cold.push(start.elapsed().as_secs_f64() * 1e6);
                     }
-                    let start = Instant::now();
-                    assert!(state.advance(index.bytes(*token)));
+                    if let Some(drafts) = tokens.get(n..n + ROWS - 1) {
+                        let window = &mut window[..ROWS * index.words()];
+                        checks.push(time(|| assert_eq!(session.check_chain(drafts), ROWS - 1)));
+                        windows.push(time(|| assert_eq!(session.mask_chain(drafts, black_box(window)), ROWS - 1)));
+                    }
+                    if let Some(drafts) = tokens.get(n..n + ROWS - 1).filter(|_| rng.one_in(8)) {
+                        let (tree, parents) = tree(drafts, &window, index.words(), &mut rng);
+                        let window = &mut window[..tree.len() * index.words()];
+                        trees.push(time(|| assert_eq!(session.mask_tree(&tree, &parents, black_box(window)).count_ones() as usize, tree.len())));
+                        rows += tree.len();
+                    }
+                    assert!(session.commit(&[*token]));
+                    let bytes = index.bytes(*token);
+                    forks.push(1e3 * time(|| state.fork_into(black_box(&mut other))));
+                    returns.push(
+                        1e3 * time(|| {
+                            let before = state.checkpoint();
+                            assert!(state.advance(black_box(bytes)));
+                            state.rollback(&before);
+                        }),
+                    );
+                    assert!(state.advance(bytes));
                     state.commit();
-                    advance += start.elapsed().as_secs_f64() * 1e9;
-                    steps += 1;
-                    at += vocab[*token as usize].len();
+                    at += bytes.len();
                 }
                 assert!(state.end(), "the document ends");
+                let start = GrammarState::new(&grammar);
+                advance += 1e3
+                    * time(|| {
+                        start.fork_into(&mut state);
+                        for token in tokens {
+                            assert!(state.advance(index.bytes(*token)));
+                            state.commit();
+                        }
+                    });
+                steps += tokens.len();
             }
             // How much of the text the grammar writes by itself.
             let mut state = GrammarState::new(&grammar);
@@ -254,20 +321,21 @@ fn main() {
             100.0 * forced as f64 / bytes as f64
         ));
     }
-    all.0.sort_by(f64::total_cmp);
-    all.1.sort_by(f64::total_cmp);
-    let of = |times: &[f64]| {
-        format!(
-            "p50 {:.2}, p90 {:.2}, p99 {:.2}, max {:.2} µs",
-            percentile(times, 0.5),
-            percentile(times, 0.9),
-            percentile(times, 0.99),
-            percentile(times, 1.0)
-        )
-    };
-    println!("\nall {} states: {}", all.0.len(), of(&all.0));
-    println!("cold, {} of them: {}", all.1.len(), of(&all.1));
-    println!("{allocations} allocations in {masks} masks");
+    println!("\n| | measured | p50 | p90 | p99 | max | |\n|---|---:|---:|---:|---:|---:|---|");
+    for (what, times, unit) in [
+        ("mask", &mut all.0, "µs"),
+        ("mask, cold caches", &mut all.1, "µs"),
+        ("the masks of a window of 8 rows", &mut windows, "µs"),
+        ("which drafts of that window follow", &mut checks, "µs"),
+        ("the masks of a tree", &mut trees, "µs"),
+        ("checkpoint, a token, rollback", &mut returns, "ns"),
+        ("fork into a state that exists", &mut forks, "ns"),
+    ] {
+        times.sort_by(f64::total_cmp);
+        let at = |p| percentile(times, p);
+        println!("| {what} | {} | {:.2} | {:.2} | {:.2} | {:.2} | {unit} |", times.len(), at(0.5), at(0.9), at(0.99), at(1.0));
+    }
+    println!("\n{:.1} rows in a tree on average; {allocations} allocations in {masks} masks", rows as f64 / trees.len() as f64);
     println!("\n| grammar | compile µs | advance and commit ns per token | bytes forced |\n|---|---:|---:|---:|");
     lines.iter().for_each(|l| println!("{l}"));
 }
