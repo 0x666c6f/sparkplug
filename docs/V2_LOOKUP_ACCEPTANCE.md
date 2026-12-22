@@ -63,7 +63,7 @@ the device's kernels compute exactly today; K ≤ 7 is what the control block ho
   prose (§4.2). A batch of eight loses less than 0.1 % to it with today's programs (§7.4) `[ESTIMATE]`.
 - **For [ADR-012](ADRs/ADR-012-200tps-c1-roofline-and-rd-plan.md) E-M2**, which asks lookup drafts for +10 % on
   code edits, quoting and tool calls: this text gives +18.6 % to +82.6 % with K ≤ 3 `[ESTIMATE]`, for
-  0.16 to 0.22 µs of CPU per step ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §9) where E-M2 allows 50. But E-M2 is
+  0.15 to 0.21 µs of CPU per step ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §9) where E-M2 allows 50. But E-M2 is
   defined on transcripts the model emitted, and this text is not one: it is evidence for the GO, not the
   decision (§8).
 
