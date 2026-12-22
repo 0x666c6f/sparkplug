@@ -45,6 +45,191 @@ fn a_refusal_says_what_and_where() {
     }
 }
 
+/// Schemas around `within`, and where it stands in each.
+fn everywhere(within: &str) -> Vec<(String, &'static str)> {
+    [
+        ("@", "#"),
+        (r#"{"properties": {"a/b": @}}"#, "#/properties/a~1b"),
+        (r#"{"type": "object", "properties": {"a": {}, "b": @}, "required": ["a"]}"#, "#/properties/b"),
+        (r#"{"additionalProperties": @}"#, "#/additionalProperties"),
+        (r#"{"items": @}"#, "#/items"),
+        (r#"{"items": [{}, @]}"#, "#/items/1"),
+        (r#"{"items": [], "additionalItems": @}"#, "#/additionalItems"),
+        (r#"{"allOf": [{}, @]}"#, "#/allOf/1"),
+        (r#"{"anyOf": [{"type": "null"}, @]}"#, "#/anyOf/1"),
+        (r#"{"oneOf": [@, {"type": "null"}]}"#, "#/oneOf/0"),
+        (r##"{"$ref": "#/$defs/x", "$defs": {"x": @}}"##, "#/$defs/x"),
+        (r##"{"items": {"$ref": "#/definitions/x"}, "definitions": {"x": {"allOf": [@]}}}"##, "#/definitions/x/allOf/0"),
+        (r#"{"type": "object", "properties": {"in": {"type": "array", "items": {"anyOf": [{"type": "null"}, @]}}}}"#, "#/properties/in/items/anyOf/1"),
+    ]
+    .map(|(schema, pointer)| (schema.replace('@', within), pointer))
+    .into()
+}
+
+#[test]
+fn a_pattern_is_refused_by_name_wherever_it_stands() {
+    // Never read, and so never "not a regular expression". What is let through would not be what
+    // the schema promises, so it is not enough to ignore it.
+    for pattern in [r#""^[a-z]+$""#, r#""""#, r#"".*""#, r#""(""#, "1"] {
+        for (schema, pointer) in everywhere(&format!(r#"{{"type": "string", "pattern": {pattern}}}"#)) {
+            assert_eq!(refusal(&schema), format!("`pattern` is not supported in a constrained output (at {pointer})"), "{schema}");
+        }
+    }
+    let names = r#"{"type": "object", "patternProperties": {"^x-": {"type": "string"}}, "additionalProperties": false}"#;
+    for (schema, pointer) in everywhere(names) {
+        assert_eq!(refusal(&schema), format!("`patternProperties` is not supported in a constrained output (at {pointer})"), "{schema}");
+    }
+    // In the parameters of a tool as well.
+    let tool = |schema: &str| Grammar::tool_arguments(schema, &GrammarOptions::canonical()).map(|_| ()).map_err(|e| e.to_string());
+    let zip = r#"{"type": "object", "properties": {"zip": {"type": "string", "pattern": "^\\d{5}$"}}, "required": ["zip"], "additionalProperties": false}"#;
+    assert_eq!(tool(zip), Err("`pattern` is not supported in a constrained output (at #/properties/zip)".into()));
+    assert_eq!(tool(&zip.replace("pattern", "title")), Ok(()));
+}
+
+#[test]
+fn what_cannot_be_enforced_is_named_wherever_it_stands() {
+    for (keyword, value) in [
+        ("multipleOf", "0.01"),
+        ("uniqueItems", "true"),
+        ("contains", "{}"),
+        ("minContains", "1"),
+        ("maxContains", "1"),
+        ("prefixItems", "[{}]"),
+        ("unevaluatedItems", "false"),
+        ("minProperties", "1"),
+        ("maxProperties", "2"),
+        ("propertyNames", r#"{"maxLength": 3}"#),
+        ("dependencies", r#"{"a": ["b"]}"#),
+        ("dependentRequired", r#"{"a": ["b"]}"#),
+        ("dependentSchemas", r#"{"a": {}}"#),
+        ("unevaluatedProperties", "false"),
+        ("not", "{}"),
+        ("if", "{}"),
+        ("$dynamicRef", r##""#a""##),
+        ("$recursiveRef", r##""#""##),
+    ] {
+        for (schema, pointer) in everywhere(&format!(r#"{{"title": "x", "{keyword}": {value}}}"#)) {
+            assert_eq!(refusal(&schema), format!("`{keyword}` is not supported in a constrained output (at {pointer})"), "{schema}");
+        }
+    }
+}
+
+#[test]
+fn a_keyword_has_values_of_its_own_kind_and_no_others() {
+    let values = [
+        "null",
+        "true",
+        "false",
+        "0",
+        "1",
+        "2e1",
+        "-1",
+        "1.5",
+        r#""a""#,
+        r#""string""#,
+        "[]",
+        "[1]",
+        r#"["a"]"#,
+        r#"["string"]"#,
+        "[{}]",
+        "[[]]",
+        "{}",
+        r#"{"a": 1}"#,
+        r#"{"a": {}}"#,
+    ];
+    let schema = &["true", "false", "{}", r#"{"a": 1}"#, r#"{"a": {}}"#][..];
+    let (number, count) = (&["0", "1", "2e1", "-1", "1.5"][..], &["0", "1", "2e1"][..]);
+    for (keyword, right) in [
+        ("type", &[r#""string""#, r#"["string"]"#][..]),
+        ("enum", &["[]", "[1]", r#"["a"]"#, r#"["string"]"#, "[{}]", "[[]]"]),
+        ("const", &values),
+        ("minimum", number),
+        ("maximum", number),
+        ("exclusiveMinimum", number),
+        ("exclusiveMaximum", number),
+        ("minLength", count),
+        ("maxLength", count),
+        ("minItems", count),
+        ("maxItems", count),
+        ("items", &[schema, &["[]", "[{}]"]].concat()),
+        ("properties", &["{}", r#"{"a": {}}"#]),
+        ("required", &["[]", r#"["a"]"#, r#"["string"]"#]),
+        ("additionalProperties", schema),
+        ("allOf", &["[{}]"]),
+        ("anyOf", &["[{}]"]),
+        ("oneOf", &["[{}]"]),
+        ("$ref", &[]),
+        // The only values that restrict nothing.
+        ("uniqueItems", &["false"]),
+        ("minProperties", &["0"]),
+        ("patternProperties", &["{}"]),
+        ("dependencies", &["{}"]),
+        // Never looked at.
+        ("title", &values),
+        ("default", &values),
+        ("examples", &values),
+        ("$defs", &values),
+    ] {
+        for value in values {
+            let schema = format!(r#"{{"{keyword}": {value}}}"#);
+            // An empty list of values is a schema, if one that nothing conforms to.
+            let refused = compile(&schema).err().filter(|e| e.reason != Reason::Unsatisfiable).map(|e| e.to_string());
+            assert_eq!(refused.is_none(), right.contains(&value), "{schema}: {refused:?}");
+            if let Some(message) = refused {
+                // It names the keyword, or a place below it.
+                assert!(message.contains(&format!("`{keyword}`")) || message.contains(&format!("(at #/{keyword}")), "{schema}: {message}");
+            }
+        }
+    }
+}
+
+#[test]
+fn what_is_no_schema_does_not_pass_for_one() {
+    for (text, message) in [
+        // As Python prints a dictionary, and as people write JSON.
+        ("{'type': 'object'}", "the schema is not JSON: no name at byte 1"),
+        (r#"{"additionalProperties": False}"#, "the schema is not JSON: no value at byte 25"),
+        (r#"{"type": "object",}"#, "the schema is not JSON: no name at byte 18"),
+        (r#"{"enum": ["a", "b",]}"#, "the schema is not JSON: no value at byte 19"),
+        (r#"{"type": "object" /* any */}"#, "the schema is not JSON: no comma or brace after a member at byte 18"),
+        (r#"{"minimum": NaN}"#, "the schema is not JSON: no value at byte 12"),
+        ("\u{feff}{}", "the schema is not JSON: no value at byte 0"),
+        // The schema as a string, one level too many.
+        (r#""{\"type\": \"object\"}""#, "`schema` must be an object or a boolean (at #)"),
+        ("null", "`schema` must be an object or a boolean (at #)"),
+        ("[]", "`schema` must be an object or a boolean (at #)"),
+        // What `response_format` holds around the schema.
+        (r#"{"type": "json_schema", "json_schema": {"name": "x", "schema": {}}}"#, "`type` must be a type of JSON Schema (at #)"),
+        (r#"{"type": "json_object"}"#, "`type` must be a type of JSON Schema (at #)"),
+    ] {
+        assert_eq!(refusal(text), message, "{text}");
+    }
+    let deep = |n: usize| format!("{}{{}}{}", r#"{"items": "#.repeat(n), "}".repeat(n));
+    assert!(refusal(&deep(100_000)).starts_with("the schema is not JSON: nested too deeply at byte "));
+    // What is inside `json_schema`, instead of the schema in it: words that a schema does not
+    // know, so any value conforms. Only `ignored` shows it.
+    let wrapped = compile(r#"{"name": "event", "strict": true, "schema": {"type": "object"}}"#).unwrap();
+    let ignored: Vec<(&str, &str)> = wrapped.ignored().iter().map(|i| (&i.pointer[..], &i.keyword[..])).collect();
+    assert_eq!(ignored, [("#", "name"), ("#", "strict"), ("#", "schema")]);
+    assert!(takes(&Arc::new(wrapped), b"1"));
+}
+
+#[test]
+fn formats_and_unknown_words_are_reported_and_not_enforced() {
+    let formats = ["date-time", "time", "date", "duration", "email", "hostname", "ipv4", "ipv6", "uuid", "no-such-format"];
+    for format in formats {
+        let grammar = compile(&format!(r#"{{"type": "array", "items": {{"type": "string", "format": "{format}"}}}}"#)).unwrap();
+        assert_eq!(grammar.ignored(), [Ignored { pointer: "#/items".into(), keyword: "format".into() }]);
+        assert!(takes(&Arc::new(grammar), br#"["anything"]"#));
+    }
+    // `then` and `else` mean something only next to an `if`.
+    let words = r#"{"type": "string", "contentEncoding": "base64", "contentMediaType": "image/png", "then": false, "else": false, "x-order": 1, "propertyOrdering": []}"#;
+    let grammar = compile(words).unwrap();
+    let ignored: Vec<&str> = grammar.ignored().iter().map(|i| &i.keyword[..]).collect();
+    assert_eq!(ignored, ["contentEncoding", "contentMediaType", "then", "else", "x-order", "propertyOrdering"]);
+    assert!(takes(&Arc::new(grammar), br#""~""#));
+}
+
 #[test]
 fn a_schema_that_no_value_conforms_to_is_refused() {
     for schema in [

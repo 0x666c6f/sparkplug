@@ -786,3 +786,14 @@ pub fn cut<'t>(rng: &mut Rng, text: &'t [u8]) -> Vec<&'t [u8]> {
     }
     pieces
 }
+
+/// Calls `f` with every list of `len` of the `parts`.
+pub fn every_list<'p>(parts: &[&'p [u8]], len: usize, f: &mut impl FnMut(&[&'p [u8]])) {
+    let mut at = vec![0; len];
+    loop {
+        f(&at.iter().map(|i| parts[*i]).collect::<Vec<_>>());
+        let Some(last) = at.iter().rposition(|i| i + 1 < parts.len()) else { return };
+        at[last] += 1;
+        at[last + 1..].fill(0);
+    }
+}

@@ -7,9 +7,11 @@
 #[path = "common/bpe.rs"]
 mod bpe;
 mod common;
+#[path = "common/model.rs"]
+mod model;
 
-use bpe::Tokenizer;
 use common::*;
+use model::{model, END};
 use sparkplug_grammar::*;
 use std::sync::Arc;
 
@@ -203,69 +205,30 @@ const TOOLS: [Case; 5] = [
     Case { name: "ping", schema: "{}", right: &["{}", r#"{"anything": [1, {"at": "all"}]}"#], wrong: &[("", "[]"), ("{", "ping}")] },
 ];
 
-/// How many bytes of a text the grammar lets through.
-fn length_let_through(grammar: &Arc<Grammar>, text: &str) -> usize {
-    let mut s = GrammarState::new(grammar);
-    text.bytes().position(|b| !s.advance(&[b])).unwrap_or(text.len())
-}
-
-/// Follows the tokens of a text with masks and returns how many of them are allowed.
-fn allowed_tokens(grammar: &Arc<Grammar>, index: &VocabMaskIndex, tokens: &[u32]) -> (usize, bool) {
-    let mut s = GrammarState::new(grammar);
-    let mut mask = vec![0; index.words()];
-    for (i, token) in tokens.iter().enumerate() {
-        let allowed = index.mask(&mut s, &mut mask);
-        assert!(!allowed.is_dead_end());
-        let taken = s.advance(index.bytes(*token));
-        assert_eq!(taken, mask_has(&mask, *token), "token {i}, {}", index.bytes(*token).escape_ascii());
-        if !taken {
-            return (i, false);
-        }
-    }
-    let end = index.mask(&mut s, &mut mask).end;
-    assert_eq!(end, s.end());
-    (tokens.len(), end)
+/// The grammar of a case, as a server would compile it.
+fn compile(case: &Case, options: &GrammarOptions) -> Arc<Grammar> {
+    let is_tool = TOOLS.iter().any(|t| t.name == case.name);
+    let compiled = if is_tool { Grammar::tool_arguments(case.schema, options) } else { Grammar::json_schema(case.schema, options) };
+    Arc::new(compiled.unwrap_or_else(|e| panic!("{}: {e}", case.name)))
 }
 
 #[test]
 fn right_outputs_pass_and_wrong_ones_stop_where_they_go_wrong() {
-    let vocab = bpe::vocabulary(20_000);
-    let (index, tokenizer) = (VocabMaskIndex::new(&vocab), Tokenizer::new(&vocab));
     let mut rng = Rng(1);
-    let (canonical, complete) = (GrammarOptions::canonical(), GrammarOptions::complete());
-    let grammars = |case: &Case, options: &GrammarOptions| {
-        let compiled =
-            if TOOLS.iter().any(|t| t.name == case.name) { Grammar::tool_arguments(case.schema, options) } else { Grammar::json_schema(case.schema, options) };
-        Arc::new(compiled.unwrap_or_else(|e| panic!("{}: {e}", case.name)))
-    };
-    let mut elsewhere = vec![];
     for case in RESPONSES.iter().chain(&TOOLS) {
-        let grammar = grammars(case, &canonical);
-        assert!(grammar.is_free_of_dead_ends(), "{}", case.name);
+        println!("{}", case.name);
+        let grammar = compile(case, &GrammarOptions::canonical());
+        assert!(grammar.is_free_of_dead_ends());
+        model().check(&grammar, case.right, case.wrong);
         for text in case.right {
-            assert!(takes(&grammar, text.as_bytes()) && takes(&grammars(case, &complete), text.as_bytes()), "{}: {text}", case.name);
-            let tokens = tokenizer.encode(text.as_bytes());
-            assert_eq!(allowed_tokens(&grammar, &index, &tokens), (tokens.len(), true), "{}: {text}", case.name);
+            assert!(takes(&compile(case, &GrammarOptions::complete()), text.as_bytes()), "{text}");
             // The text of a model is not always cut where a tokenizer would cut it.
             for _ in 0..20 {
                 let mut s = GrammarState::new(&grammar);
-                assert!(cut(&mut rng, text.as_bytes()).iter().all(|piece| s.advance(piece)) && s.end(), "{}: {text}", case.name);
+                assert!(cut(&mut rng, text.as_bytes()).iter().all(|piece| s.advance(piece)) && s.end(), "{text}");
             }
-        }
-        for (good, bad) in case.wrong {
-            let text = format!("{good}{bad}");
-            let through = length_let_through(&grammar, &text);
-            if through != good.len() {
-                elsewhere.push(format!("{}: after {}\n    and not {good}", case.name, &text[..through]));
-                continue;
-            }
-            let tokens = tokenizer.encode(text.as_bytes());
-            let (allowed, _) = allowed_tokens(&grammar, &index, &tokens);
-            let bytes = |n: usize| tokens[..n].iter().map(|t| vocab[*t as usize].len()).sum::<usize>();
-            assert!(allowed < tokens.len() && bytes(allowed) <= good.len() && good.len() < bytes(allowed + 1), "{}: {text}", case.name);
         }
     }
-    assert!(elsewhere.is_empty(), "stopped\n{}", elsewhere.join("\n"));
 }
 
 #[test]
@@ -293,6 +256,39 @@ fn the_same_outputs_are_wrong_for_the_draft_itself() {
     ];
     only_form.retain(|text| !expected.contains(&&text[..]));
     assert!(only_form.is_empty(), "{only_form:?}");
+}
+
+#[test]
+fn whatever_a_model_wants_its_output_conforms() {
+    // One that wants nothing in particular: any token as much as any other, but some of those that
+    // end something, so that it comes to an end.
+    let mut rng = Rng(5);
+    let (mut mask, mut ended, mut written) = (vec![0; model().index.words()], 0, 0);
+    for case in RESPONSES.iter().chain(&TOOLS) {
+        let schema: serde_json::Value = serde_json::from_str(case.schema).unwrap();
+        for options in [GrammarOptions::canonical(), GrammarOptions::complete()] {
+            let grammar = compile(case, &options);
+            for _ in 0..25 {
+                let mut session = model().session(&grammar);
+                let mut tokens: Vec<u32> = vec![];
+                while !session.is_ended() && tokens.len() < 400 {
+                    session.mask(&mut mask);
+                    let allowed: Vec<u32> = mask_tokens(&mask).collect();
+                    let ending = |t: &&u32| matches!(model().index.bytes(**t).last(), Some(b'"' | b'}' | b']'));
+                    let ending: Vec<u32> = allowed.iter().filter(ending).copied().collect();
+                    let next = if mask_has(&mask, END) || ending.is_empty() || rng.one_in(4) { &allowed } else { &ending };
+                    let next = if mask_has(&mask, END) && rng.one_in(2) { END } else { *rng.pick(next) };
+                    assert!(session.commit(&[next]), "{}", case.name);
+                    tokens.push(next);
+                }
+                let text = model().text(&tokens);
+                assert!(!session.is_ended() || should_accept(&schema, &text) == Some(true), "{}: {}", case.name, text.escape_ascii());
+                (ended, written) = (ended + session.is_ended() as usize, written + tokens.len());
+            }
+        }
+    }
+    println!("{ended} of 600 outputs came to an end, {written} tokens");
+    assert!(ended > 300, "{ended} of 600 outputs came to an end, {written} tokens");
 }
 
 #[test]

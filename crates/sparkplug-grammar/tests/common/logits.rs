@@ -1,7 +1,7 @@
 //! Rows of logits that look like those of a language model.
 #![allow(dead_code)]
 
-use crate::rng::Rng;
+use super::Rng;
 
 /// Fills a row with noise: most of a vocabulary lies in a wide bell, far below what comes next.
 /// A model that is sure of a token has it, and a few others, well above the rest. One that is not
