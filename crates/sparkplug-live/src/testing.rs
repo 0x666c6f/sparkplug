@@ -71,7 +71,8 @@ pub(crate) fn arch() -> Arc<dyn ModelArch> {
 
 /// What a backend was built for. The only place in these tests that names every field of `Limits`.
 pub(crate) fn limits(max_prefill_rows: u32, spec: &ArchSpec, max_step_entries: u32, max_context: u32) -> Limits {
-    Limits { max_prefill_rows, max_step_rows: 1 + spec.max_k as u32, max_step_entries, max_context }
+    let max_step_rows = 1 + spec.max_k as u32;
+    Limits { max_prefill_rows, max_step_rows, max_step_entries, max_program_rows: max_step_entries * max_step_rows, max_context }
 }
 
 /// Everything that [`Live`](crate::Live) wants of such an engine.
