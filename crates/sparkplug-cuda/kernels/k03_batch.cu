@@ -55,6 +55,10 @@ __device__ __forceinline__ float pow2_or_zero(int e) {
 constexpr float kIntBias = 12582912.0f;     /* 1.5 · 2^23: a float whose low mantissa bits are an integer */
 constexpr uint32_t kIntBiasBits = 0x4B400000u;
 constexpr uint32_t kStageAhead = 4;         /* activation loads a thread has in flight */
+/* Groups a warp asks L2 for before the wait, while the grids before this one still compute, and the groups
+ * between a request and the load that takes the line from then on: as few as keep the memory busy, because
+ * what a warp has asked for early it still has to compute when there is nothing left to ask for. */
+constexpr uint32_t kFirst = 16, kAhead = 4;
 
 /* `k_linear_u4` (one row) over up to 2 · NS rows. That kernel's term of a group and digit pair is
  *
@@ -95,14 +99,15 @@ __global__ void __launch_bounds__(W * 32, 1) k_linear_u4_batch(BatchP bp) {
   const uint32_t per_round = gridDim.x * bp.tb;
   uint32_t tile = blockIdx.x * bp.tb + warp / bp.rb;
 
-  /* Groups [f, f + 8) of the warp's walk — its range of one tile after the other — into L2. */
+  /* Groups [f, f + kChunk) of the warp's walk — its range of one tile after the other — into L2. */
+  constexpr uint32_t kChunk = NS == 8 ? 8u : 4u, kCodeLines = 2u * kChunk, kLines = kCodeLines + kChunk / 4u + 1u; /* codes, scales, one of zero points */
   auto ahead = [&](uint32_t f) {
-    const uint32_t i = lane < 16u ? lane >> 1 : (lane - 16u) * 4u; /* 16 code lines, two of scales, one of zero points */
+    const uint32_t i = lane < kCodeLines ? lane >> 1 : (lane - kCodeLines) * 4u;
     const uint32_t fi = f + i, u = fi / span, g = g0 + (fi - u * span), at = tile + u * per_round;
-    if (kr < KS && at < tiles && lane < 19u) {
-      const uint32_t line = lane < 16u ? 2u * g + (lane & 1u) : lane < 18u ? G * 2u + (g >> 2) : 0u;
+    if (kr < KS && at < tiles && lane < kLines) {
+      const uint32_t line = lane < kCodeLines ? 2u * g + (lane & 1u) : G * 2u + (g >> 2);
       const uint8_t* tp = p.w + (uint64_t)at * p.stride;
-      asm volatile("prefetch.global.L2 [%0];" ::"l"(lane < 18u ? tp + (uint64_t)line * 128u : tp + (uint64_t)G * 288u + ((g0 + (f - f / span * span)) >> 4) * 128u));
+      asm volatile("prefetch.global.L2 [%0];" ::"l"(lane + 1u < kLines ? tp + (uint64_t)line * 128u : tp + (uint64_t)G * 288u + ((g0 + (f - f / span * span)) >> 4) * 128u));
     }
   };
   uint32_t n0 = 0, n1 = 0, nsc = 0, nzp = 0;
@@ -116,8 +121,8 @@ __global__ void __launch_bounds__(W * 32, 1) k_linear_u4_batch(BatchP bp) {
   /* Weights are no kernel's output: the first lines are requested before the wait for the grid
    * that wrote the activations, and arrive while the block stages them. */
   if (kr < KS && tile < tiles) request(tile, g0, true);
-  ahead(0u);
-  ahead(8u);
+#pragma unroll
+  for (uint32_t f = 0; f < kFirst; f += kChunk) ahead(f);
   spk_pdl_entry();
 
   /* Groups [w0, w0 + wc) of every row, as `k_linear_u4` stages them. Item i is (row m, group, u):
@@ -190,7 +195,7 @@ __global__ void __launch_bounds__(W * 32, 1) k_linear_u4_batch(BatchP bp) {
         } else if (r + 1u < p.rounds && tile + per_round < tiles) {
           request(tile + per_round, g0, true);
         }
-        if (((g - g0) & 7u) == 0u) ahead(g - g0 + 16u);
+        if ((g - g0) % kChunk == 0u && r * span + (g - g0) + kAhead + kChunk > kFirst) ahead(g - g0 + kAhead);
         const uint32_t* zw = scr + 32u + (g & 15u) * 2u;
         const uint32_t zl = (zw[0] >> zsh) & 15u, zh = (zw[1] >> zsh) & 15u;
         const float sl = bf16_to_f32(scl[(g & 3u) * 16u]), sh = bf16_to_f32(scl[(g & 3u) * 16u + 8u]);

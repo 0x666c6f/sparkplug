@@ -905,3 +905,21 @@ rescore, alone, in turn with 6d795e7, medians of three (load 6–7):
 
 At c1 (the G-D1 protocol, four runs each in turn, load 2–6) the median went from 117.4 to 118.1 tok/s including
 TTFT, and ITL p50 from 18.02 to 17.94 ms.
+
+**K03 asks for its weights later, but starts asking earlier** (`k_linear_u4_batch`, the INT4 layers of 5 to 24
+rows). A warp stays four groups ahead of its loads instead of 16 to 23. Alone, that takes 9% off an in-projection
+of 16 rows (174.5 → 158.6 µs, launches on twelve copies of the matrix in turn). In the step it first gained
+nothing. The old kernel asked for 16 groups before it waited for the norm, and the new one only for the first
+four or eight, so what it won at the end it lost at the start. With 16 groups before the wait and four after it,
+the time from the end of the norm to the end of the in-projection became (nsys, medians over a step's blocks, two
+runs each in turn, load 3–8):
+
+| | before | now |
+|---|---:|---:|
+| c8 (16 rows), blocks without experts | 169–171 µs | 156–157 µs |
+| c8, blocks with experts | 173–174 µs | 166 µs |
+| c4 (8 rows), all GDP blocks | 158–160 µs | 148–150 µs |
+
+Through the server, together with the head screen's change, in turn with 6d795e7 (three runs each, medians, load
+1.6–2.8): c4 253.0 → 256.2 and c8 350.8 → 353.5 decode tok/s. A harness that launches one kernel after the other
+has no norm before it and no wait, and could not show the difference.

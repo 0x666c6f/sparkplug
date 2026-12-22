@@ -311,6 +311,11 @@ and leaves the range's sums in a scratch buffer (`rt->linear_parts`). A second, 
   (`time_the_int4_layers_of_a_step`).
   With 16 warps held to 80 registers the times are those of 24 warps, so it is the registers that count. Rows
   above 16 have always had 16 warps.
+- A warp asks L2 for its first 16 groups before the wait, while the grids before this one still compute, and
+  from then on for the group four after the one it computes. It used to stay 16 to 23 groups ahead. The likely
+  reason why less is better: whatever has been asked for early still has to be computed at the end of the
+  launch, when there is nothing left to ask for and the memory stands still. Asking for 4 or 8 groups before the
+  wait instead of 16 loses part of the gain again, because the time under the norm and the staging is free.
 - `k_linear_fp16_batch` is for MXFP8, and for `[3072 × 12288]`, which has too many columns for that path.
 - A window that `k_linear_u4_rows` cannot stage takes `k_linear_u4_batch` as well: the drafter's `eagle`
   `[3072 × 6144]`, which would need 120 KB at three rows. It used to be streamed twice (two rows, then
