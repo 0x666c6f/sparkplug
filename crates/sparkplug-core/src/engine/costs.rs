@@ -60,7 +60,8 @@ pub struct HostCosts {
     /// Once: the full head reads almost twice the bytes that the Q2 screen does, and the program runs in two
     /// halves with the host between them.
     pub program_ms: f64,
-    /// For every row of its windows: the host reads its logits and draws a token from them.
+    /// For every row of its windows: one thread reads its logits and draws a token from them. That several may draw
+    /// side by side (`workers`) is left out.
     pub row_ms: f64,
 }
 

@@ -202,9 +202,10 @@ next.
   same definition from the same seed and position, so all of them can share a program of the host's. The table says what
   that program takes longer (`HostCosts`). Once, 1.05 ms: 0.95 for the full head instead of the screen `[MEASURED:
   M2_NOTES §8]`, and 0.1 for the second half of the step `[ASSUMPTION]`. And for each row 0.15 ms: 0.09 to read its
-  logits and 0.06 to draw from them `[MEASURED-CPU: one X925 core, 24 rows, logits in the host's memory]`. A round with
-  both kinds is planned with them apart, each program at its price, and with them together; the plan that gets more done
-  per ms runs. With one kind there is nothing to choose, and the plan is the one there always was.
+  logits and 0.06 to draw from them `[MEASURED-CPU: one X925 core, 24 rows, logits in the host's memory]`. That is what
+  one thread takes; that several may draw side by side ([ARCHITECTURE.md](../ARCHITECTURE.md) §9.3) is left out. A round
+  with both kinds is planned with them apart, each program at its price, and with them together; the plan that gets more
+  done per ms runs. With one kind there is nothing to choose, and the plan is the one there always was.
 - **How often drafts are right.** For each request, each kind of draft and each place in the window, starting
   from the average (0.71 for the first MTP draft, 0.56 for the next one behind a right one) and following the
   text; half of what is known is forgotten after 34 windows. A draft counts whether a row verified it or not,

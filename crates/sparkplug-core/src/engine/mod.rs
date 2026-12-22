@@ -21,6 +21,7 @@ mod prefix;
 pub mod request;
 mod step;
 pub mod window;
+mod workers;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};

@@ -1,4 +1,4 @@
-//! B-1…B-16: multi-slot continuous batching at seam S1 (ADR-003 revised): up to
+//! B-1…B-17: multi-slot continuous batching at seam S1 (ADR-003 revised): up to
 //! `min(max_concurrency, slots)` requests between `Admitted` and `Finalizing`, each in its own
 //! slot with its own GDP ring, decoding side by side in shared step programs, with outputs
 //! identical to isolated runs.
@@ -562,4 +562,41 @@ fn max_concurrency_and_step_batch_are_validated() {
         assert!(e.is_err(), "max_concurrency {max_concurrency}, step_batch {step_batch} accepted");
     }
     assert_eq!((EngineConfig::default().max_concurrency, EngineConfig::default().step_batch), (8, 8));
+}
+
+/// B-17: what the host finds for a slot does not depend on who draws it. Slots of one program are drawn side by side, by
+/// several threads; a slot that is alone is drawn by the engine's. Each gets the same tokens and the same
+/// log-probabilities, whatever it asks of the sampler, and as many of its tokens are drawn again.
+#[test]
+fn b17_slots_that_are_drawn_side_by_side_get_what_they_get_alone() {
+    let base = rig();
+    let greedy = SamplingParams::greedy;
+    let warm = |seed| SamplingParams { temperature: 0.8, min_p: 0.05, seed, ..greedy() };
+    let of = |i: usize, sampling, logprobs| GenerateRequest { sampling, logprobs, cache: CachePolicy::Bypass, ..fixed(&long_prompt(&base, 6 + 7 * i), 28) };
+    let rule: Rule = Arc::new(|_| Next::of(|t| t % 3 > 0));
+    // The first and the last are requests that K14 can sample.
+    let requests = [
+        of(0, warm(0), None),
+        of(1, greedy(), Some(3)),
+        of(2, SamplingParams { logit_bias: vec![(300, 4.0), (17, -4.0)], ..warm(2) }, Some(0)),
+        of(3, SamplingParams { repetition_penalty: 1.3, presence_penalty: 0.4, frequency_penalty: 0.1, ..warm(3) }, Some(2)),
+        of(4, SamplingParams { temperature: 1.6, ..warm(4) }, None),
+        of(5, SamplingParams { min_p: 0.0, top_p: 0.9, ..warm(5) }, Some(20)),
+        under(&rule, of(6, SamplingParams { min_p: 0.001, ..warm(6) }, Some(1))).0,
+        under(&rule, of(7, greedy(), None)).0,
+    ];
+    for k in [0, 2] {
+        let on = Arc::new(AtomicBool::new(true));
+        let one_by_one = rig_with(RigOptions { default_k: k, ..Default::default() });
+        let want: Vec<_> = requests.iter().map(|q| answer(&one_by_one.run(q.clone()))).collect();
+        let r = rig_with(RigOptions { slots: 8, default_k: k, pause_on: Some(armed(&on, prefill_start())), ..Default::default() });
+        let got: Vec<_> = start_together(&r, &on, &requests).into_iter().map(|g| answer(&g.collect_blocking())).collect();
+        for (i, (got, want)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(got, want, "K = {k}, request {i}");
+        }
+        let largest = largest_programs(&r, 8);
+        assert!(largest.len() > 5 && largest.iter().all(|&n| n == 8), "K = {k}: {largest:?}");
+        let redrawn = |r: &Rig| r.engine.stats().redrawn;
+        assert!(redrawn(&r) > 5 && redrawn(&r) == redrawn(&one_by_one), "K = {k}: {} and {}", redrawn(&r), redrawn(&one_by_one));
+    }
 }

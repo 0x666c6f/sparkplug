@@ -33,7 +33,7 @@ use super::admit::Wait;
 use super::batch::{plan_steps, BatchPlan, StepClass, StepEntry};
 use super::draft::window_ks;
 use super::fifo::{Next, Queued};
-use super::host::{numeric_fault, HostHead, Path};
+use super::host::{numeric_fault, Drawing, Drawn, HostHead, Path};
 use super::k::{KRule, Need};
 use super::prefill::Turns;
 use super::window::Drafting;
@@ -340,6 +340,16 @@ pub(super) struct Active {
 }
 
 impl Active {
+    /// What its tokens are drawn with on the host.
+    pub(super) fn drawing(&mut self) -> Drawing<'_> {
+        Drawing {
+            req: &mut self.q.req,
+            sampler: &mut self.sampler,
+            constraint: &mut self.drafting.constraint,
+            masks: &mut self.masks,
+            emitted: &mut self.emitted,
+        }
+    }
     fn interrupted(&self, sh: &Shared) -> bool {
         if self.q.cancelled() {
             return true;
@@ -1082,16 +1092,15 @@ impl Runner {
         self.backend.sync()?;
         let ctls = self.ctls_after(n)?;
         self.read_logits(0, n * window)?;
+        let drawn = self.head.draw(run, pre, window);
         let mut tokens = vec![0; n * window];
-        let draw = |(b, a): (usize, &mut &mut Active)| self.draw(sh, b * window, &[], a, &pre[b], &mut tokens[b * window..]);
-        let paths: SmallVec<[Path; 8]> = run.iter_mut().enumerate().map(draw).collect();
+        drawn.iter().zip(tokens.chunks_exact_mut(window)).for_each(|(d, tokens)| Self::take(sh, &d.path, tokens));
         let ctls = self.verify(sh, ctls, &tokens, shape)?;
-        let sampled = |(b, (ctl, path)): (usize, (SpkStepCtl, Path))| {
-            let one = |(r, &token): (usize, &TokenId), top: u8| self.head.logprobs(b * window + r, token, top);
-            let logprobs = run[b].q.req.logprobs.map(|top| path.tokens.iter().enumerate().map(|t| one(t, top)).collect());
-            Sampled { ctl, host: true, screened: false, logprobs, dead_end: path.dead_end.then_some(path.tokens) }
+        let sampled = |(ctl, Drawn { path, logprobs }): (SpkStepCtl, Drawn)| {
+            let dead_end = path.dead_end.then_some(path.tokens);
+            Sampled { ctl, host: true, screened: false, logprobs, dead_end }
         };
-        Ok(ctls.into_iter().zip(paths).enumerate().map(sampled).collect())
+        Ok(ctls.into_iter().zip(drawn).map(sampled).collect())
     }
 
     /// The step program of requests K14 samples, from the screen's candidates or from the full
@@ -1149,7 +1158,8 @@ impl Runner {
             let mut tokens = self.read_sampled(n * window)?;
             for (b, drawn) in failed.iter().enumerate().filter_map(|(b, drawn)| Some((b, (*drawn)?))) {
                 self.read_logits(b * window, 1 + pre[b].k_drafts as usize)?;
-                let path = self.draw(sh, 0, &ctls[b].emit_ids[..drawn], run[b], &pre[b], &mut tokens[b * window..]);
+                let path = self.head.path(&ctls[b].emit_ids[..drawn], run[b], &pre[b]);
+                Self::take(sh, &path, &mut tokens[b * window..]);
                 dead_ends[b] = path.dead_end.then_some(path.tokens);
             }
             ctls = self.verify(sh, redo, &tokens, shape)?;
@@ -1161,15 +1171,12 @@ impl Runner {
         Ok(ctls.into_iter().zip(failed).zip(dead_ends).map(sampled).collect())
     }
 
-    /// The tokens of the window that `pre` was the control block of ([`HostHead::path`]), from the logits
-    /// read last, into `tokens`, which has a place for each of its rows.
-    fn draw(&mut self, sh: &Shared, first: usize, known: &[TokenId], a: &mut Active, pre: &SpkStepCtl, tokens: &mut [TokenId]) -> Path {
-        let path = self.head.path(first, known, a, pre);
+    /// The tokens that the host found for a window, into `tokens`, which has a place for each of its rows.
+    fn take(sh: &Shared, path: &Path, tokens: &mut [TokenId]) {
         tokens[..path.tokens.len()].copy_from_slice(&path.tokens);
         if path.redrawn > 0 {
             sh.stat(|s| s.redrawn += path.redrawn);
         }
-        path
     }
 
     /// The audit of a screened step (`--head-audit`) for the entry whose window starts at `row`:

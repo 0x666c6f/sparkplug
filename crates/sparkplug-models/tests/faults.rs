@@ -11,7 +11,7 @@ use common::Draft::Right;
 use common::*;
 use sparkplug_core::arch::WindowLimits;
 use sparkplug_core::backend::KernelCall;
-use sparkplug_core::engine::{emitted_tokens, DoneReason, Event, GenerateRequest, Generation, HeadConfig, HostDrafter, RequestState};
+use sparkplug_core::engine::{emitted_tokens, Constraint, DoneReason, Event, GenerateRequest, Generation, HeadConfig, HostDrafter, RequestState};
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::telemetry::PanicSite;
 use sparkplug_core::testing::CallFilter;
@@ -89,6 +89,44 @@ fn a_panic_on_the_engine_thread_fails_every_request_and_the_engine() {
         assert_eq!((r.engine.stats().admitted, r.engine.telemetry().panics(PanicSite::Engine)), (2, 1));
         assert_failed_for_good(&r, 3);
     }
+}
+
+/// Allows every token, until it has seen so many.
+#[derive(Debug, Clone)]
+struct Breaks(usize);
+
+impl Constraint for Breaks {
+    fn masks(&mut self, _: &[TokenId], masks: &mut [u64]) {
+        masks.fill(u64::MAX);
+    }
+    fn draft(&mut self, _: &mut [TokenId], len: usize) -> usize {
+        assert!(self.0 > 0, "injected");
+        len
+    }
+    fn commit(&mut self, emitted: &[TokenId]) {
+        self.0 -= emitted.len();
+    }
+    fn boxed(&self) -> Box<dyn Constraint> {
+        Box::new(self.clone())
+    }
+}
+
+/// A panic while the tokens of a step are drawn, which several threads do at the same time, is one of the engine: it
+/// is counted once, and every request has its last event behind the tokens it got before.
+#[test]
+fn a_panic_while_tokens_are_drawn_fails_every_request_and_the_engine() {
+    let on = Arc::new(AtomicBool::new(true));
+    let r = rig_with(RigOptions { slots: 4, pause_on: Some(armed(&on, prefill_start())), ..Default::default() });
+    let mut requests: Vec<GenerateRequest> = (0..4).map(|i| GenerateRequest { logprobs: Some(1), ..fixed(&long_prompt(&r, 10 + i), 30) }).collect();
+    requests[2] = GenerateRequest { constraint: Some(Box::new(Breaks(6))), ignore_eos: false, stop_token_ids: Default::default(), ..requests[2].clone() };
+    let events: Vec<Vec<Event>> = start_together(&r, &on, &requests).into_iter().map(events_of).collect();
+    for ev in &events {
+        assert!(ended_by_the_panic(ev), "{ev:?}");
+    }
+    assert_eq!(emitted_tokens(&events[2]).len(), 6);
+    assert_eq!(r.engine.stats().generated_tokens, events.iter().map(|ev| emitted_tokens(ev).len() as u64).sum::<u64>());
+    assert_eq!(r.engine.telemetry().panics(PanicSite::Engine), 1);
+    assert_failed_for_good(&r, 4);
 }
 
 /// Panics over the first prompt it is given.
