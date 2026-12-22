@@ -932,7 +932,7 @@ fn batched_k13_and_k14_keep_each_entrys_candidates_flags_and_commit() {
 fn a_batched_call_is_the_calls_of_its_entries() {
     let (e, b) = (3u64, 2u64);
     let split = |c: KernelCall<'_>| {
-        let calls = c.split_entries().expect("a per-entry family");
+        let calls = c.split_entries().unwrap().expect("a per-entry family");
         assert_eq!(calls.len(), 4);
         calls[b as usize]
     };
@@ -1029,6 +1029,8 @@ fn a_batched_call_is_the_calls_of_its_entries() {
     assert_eq!((a.cand_ids, a.cand_logits, a.logits, a.sampled), ((1 << 20) + row * 28, 0, (2 << 20) + row * 640, (3 << 20) + row * 4));
     assert_eq!((a.ctl, a.rows, a.entry_rows), (ctl, 3, 0));
     // One entry, and the families whose rows are independent, are not split.
-    assert!(KernelCall::SampleVerify(&SpkSampleArgs { entry_rows: 0, ..sample }).split_entries().is_none());
-    assert!(KernelCall::EmbedGather(&SpkEmbedGatherArgs { rows: 12, entry_rows: 3, ..Default::default() }).split_entries().is_none());
+    assert!(KernelCall::SampleVerify(&SpkSampleArgs { entry_rows: 0, ..sample }).split_entries().unwrap().is_none());
+    assert!(KernelCall::EmbedGather(&SpkEmbedGatherArgs { rows: 12, entry_rows: 3, ..Default::default() }).split_entries().unwrap().is_none());
+    // Rows that are not whole entries are refused.
+    assert!(KernelCall::SampleVerify(&SpkSampleArgs { rows: 11, ..sample }).split_entries().is_err());
 }

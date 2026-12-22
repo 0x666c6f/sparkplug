@@ -8,13 +8,29 @@
 
 namespace {
 
-__global__ void __launch_bounds__(256) k_embed_gather(const SpkStepCtl* ctl, const uint32_t* ids, const uint16_t* __restrict__ table, uint32_t vocab,
-                                                      uint16_t* __restrict__ streams, uint16_t* __restrict__ plain, uint32_t d) {
+struct EmbedP {
+  const uint8_t* ids;    /* the id of row 0; row r's is `stride` bytes · r further on, plus r · step */
+  const uint8_t* ctl;    /* without ids: the control blocks, row r reading window_ids[r % entry_rows] of entry r / entry_rows */
+  const uint16_t* table; /* BF16 [vocab, d] */
+  uint16_t* streams;     /* BF16 [rows, 3, d] or NULL */
+  uint16_t* plain;       /* BF16 [rows, d] or NULL */
+  uint32_t vocab, d, stride, step, entry_rows;
+};
+
+__global__ void __launch_bounds__(256) k_embed_gather(EmbedP p) {
   spk_pdl_entry();
-  const uint32_t r = blockIdx.y;
-  const uint32_t id = ids ? ids[r] : ctl->window_ids[r];
-  const bool ok = id < vocab;   /* the engine validates ids; an invalid one yields a zero row */
-  const uint16_t* src = table + (uint64_t)id * d;
+  const uint32_t r = blockIdx.y, d = p.d;
+  uint32_t id;
+  if (p.ids) {
+    id = *(const uint32_t*)(p.ids + (uint64_t)r * p.stride) + r * p.step;
+  } else {
+    const uint32_t e = r / p.entry_rows;
+    id = ((const SpkStepCtl*)(p.ctl + (uint64_t)e * sizeof(SpkStepCtl)))->window_ids[r - e * p.entry_rows];
+  }
+  uint16_t* const streams = p.streams;
+  uint16_t* const plain = p.plain;
+  const bool ok = id < p.vocab;   /* the engine validates ids; an invalid one yields a zero row */
+  const uint16_t* src = p.table + (uint64_t)id * d;
   const uint32_t first = blockIdx.x * 2048u + threadIdx.x * 8u;
   if ((d & 7u) == 0) {
     if (first >= d) return;
@@ -46,9 +62,22 @@ extern "C" SpkStatus spk_k_embed_gather(SpkRt* rt, const SpkEmbedGatherArgs* a) 
   SPK_ARGS(rt, a, "K01");
   SPK_REQUIRE(rt, a->table.format == SPK_FMT_RAW_BF16 && a->table.k == a->d_model && a->table.dev, "K01: the embedding table must be RAW_BF16 [V, d_model]");
   SPK_REQUIRE(rt, a->rows > 0 && a->d_model > 0, "K01: empty window");
-  SPK_REQUIRE(rt, a->ids || (a->ctl && a->rows <= 8), "K01: window_ids holds at most 8 rows");
+  const uint32_t er = a->entry_rows ? a->entry_rows : a->rows;
+  SPK_REQUIRE(rt, a->ids || (a->ctl && er <= 8 && a->rows % er == 0), "K01: whole windows of at most 8 rows (window_ids)");
   if (!a->streams && !a->plain) return SPK_OK;
   const dim3 grid((a->d_model + 2047u) / 2048u, a->rows);
-  spk_launch(rt, k_embed_gather, grid, 256, 0, a->ctl, a->ids, (const uint16_t*)a->table.dev, a->table.n, (uint16_t*)a->streams, (uint16_t*)a->plain, a->d_model);
+  EmbedP p;
+  p.ids = (const uint8_t*)a->ids;
+  p.ctl = (const uint8_t*)a->ctl;
+  p.table = (const uint16_t*)a->table.dev;
+  p.streams = (uint16_t*)a->streams;
+  p.plain = (uint16_t*)a->plain;
+  p.vocab = a->table.n;
+  p.d = a->d_model;
+  p.stride = a->ids_stride ? a->ids_stride : 4u;
+  p.step = a->id_step;
+  p.entry_rows = er;
+  SPK_REQUIRE(rt, p.stride % 4u == 0, "K01: ids_stride %u is not a multiple of 4", p.stride);
+  spk_launch(rt, k_embed_gather, grid, 256, 0, p);
   return spk_launched(rt, "K01 embed_gather");
 }

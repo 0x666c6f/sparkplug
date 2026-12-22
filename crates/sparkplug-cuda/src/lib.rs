@@ -179,9 +179,9 @@ impl sparkplug_core::backend::Backend for CudaBackend {
         self.inner.copy(dst, src)
     }
     fn launch(&mut self, call: &sparkplug_core::backend::KernelCall<'_>) -> Result<(), BackendError> {
-        let Some(profile) = self.profile.clone() else { return self.launch_now(call) };
+        let Some(profile) = self.profile.clone() else { return self.inner.launch(call) };
         let t0 = std::time::Instant::now();
-        self.launch_now(call)?;
+        self.inner.launch(call)?;
         self.inner.sync()?;
         let seconds = t0.elapsed().as_secs_f64();
         let (weight_bytes, shape) = self.weight_bytes(call);
@@ -255,19 +255,6 @@ impl sparkplug_core::backend::Backend for CudaBackend {
 
 #[cfg(feature = "cuda")]
 impl CudaBackend {
-    /// Enqueues one launcher call. A K13 call tagged `SPK_M2_HEAD_DRAFT` that asks for the screen
-    /// is the draft head's screen of lever L1: it goes to `spk_m2_draft_head_screen`, whose CPU
-    /// definition is the reference K13's (`reference::k13::draft_screen`).
-    fn launch_now(&mut self, call: &sparkplug_core::backend::KernelCall<'_>) -> Result<(), BackendError> {
-        use sparkplug_core::backend::{KernelCall, SpkHeadArgs, SPK_HEAD_SCREEN, SPK_M2_HEAD_DRAFT};
-        match *call {
-            KernelCall::HeadScreen(a) if a.reserved == SPK_M2_HEAD_DRAFT && a.ops & SPK_HEAD_SCREEN != 0 => {
-                self.inner.launch_m2(&step_graph::M2Call::DraftHeadScreen(SpkHeadArgs { reserved: 0, ..*a }))
-            }
-            _ => self.inner.launch(call),
-        }
-    }
-
     /// Blocks of the streaming probe's launch plan (0 = the default, 6 per SM).
     pub fn set_probe_blocks(&mut self, blocks: u32) {
         self.inner.probe_blocks = blocks;

@@ -71,8 +71,15 @@ impl Device {
         let name = String::from_utf8_lossy(&info.name).trim_end_matches('\0').to_string();
         // The drafter's program runs on the device (K02 PAIR, K11 packed norms and offsets), K14
         // draws, and K13 screens the head through its Q2 copy (k13_screen.cu).
-        let caps =
-            DeviceCaps { name, is_reference: false, sm_count: info.sm_count, in_graph_stochastic: true, mtp_drafter: true, head_screen: true, step_entries: 1 };
+        let caps = DeviceCaps {
+            name,
+            is_reference: false,
+            sm_count: info.sm_count,
+            in_graph_stochastic: true,
+            mtp_drafter: true,
+            head_screen: true,
+            step_entries: SPK_MAX_ENTRIES,
+        };
         Ok(Device {
             rt,
             caps,
@@ -158,7 +165,17 @@ impl Device {
         self.check(unsafe { ffi::spk_rt_copy(self.rt, dst.dev as *mut c_void, src.dev as *const c_void, src.bytes) }, "spk_rt_copy")
     }
 
+    /// A batched call of a per-entry family (K09, K11–K14) is launched as the calls of its
+    /// entries, which is what it is defined as; it counts as one call of a capture.
     pub fn launch(&mut self, call: &KernelCall<'_>) -> Result<(), BackendError> {
+        match call.split_entries()? {
+            Some(entries) => entries.iter().try_for_each(|c| self.launch_entry(&c.as_call()))?,
+            None => self.launch_entry(call)?,
+        }
+        self.captured_call()
+    }
+
+    fn launch_entry(&mut self, call: &KernelCall<'_>) -> Result<(), BackendError> {
         let rt = self.rt;
         // SAFETY: every argument struct is a #[repr(C)] mirror checked against the header at build
         // time; the pointers inside are device addresses from this runtime or adopted regions.
@@ -180,8 +197,7 @@ impl Device {
                 KernelCall::SampleVerify(a) => ffi::spk_k_sample_verify(rt, a),
             }
         };
-        self.check(s, call.family())?;
-        self.captured_call()
+        self.check(s, call.family())
     }
 
     /// One M2 entry point (`step_graph::ffi`), checked like a launcher call.

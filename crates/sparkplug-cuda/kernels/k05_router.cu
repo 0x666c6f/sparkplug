@@ -1,8 +1,10 @@
 /* K05 router_topk — router scores, top-k, adaptive pruning, weights and route grouping
  * (CUDA_KERNELS.md K05; semantics: sparkplug-core/src/reference/k05.rs).
  *
- *   router_gate    decode (≤ 8 rows): one warp per expert row, FP32 FMA over 16-byte loads.
- *                  Prefill takes the BF16 path of K04 (tensor-core GEMM) instead.
+ *   router_gate    decode: one warp per expert row, FP32 FMA over 16-byte loads, up to 8 rows a
+ *                  launch. A step program over several slots (`entry_rows`) runs it as often as it
+ *                  has eights of rows: every row then has the logits it has alone. Prefill takes the
+ *                  BF16 path of K04 (tensor-core GEMM) instead.
  *   router_select  one warp per row. Each lane owns the experts ≡ lane (mod 32); a pass picks the
  *                  best remaining key (ties to the lower id), so slot s is the s-th best. Pruning,
  *                  renormalisation and the kept count are warp-synchronous: lane s is route s and
@@ -12,6 +14,8 @@
  *                  counting. More rows: the select pass counts routes per expert with atomics into
  *                  the unused tail of the record, then router_fill (one warp per expert) scans the
  *                  ids 32 tokens at a time and appends in token order.
+ *
+ * `active_routes` counts per slot: a row's kept routes go to the control block of its entry.
  *
  * The CUDA router needs a `logits` buffer (rows × experts f32) unless `logits_in` is given.
  */
@@ -35,6 +39,7 @@ struct RouterP {
   float routed_scale, cum_mass;
   uint32_t e, d, top_k, min_k, prune;
   uint32_t rows;        /* rows of the window (the Groups layout is sized by it) */
+  uint32_t entry_rows;  /* rows per entry of a batched call; 0: all rows count in *ctl */
   uint32_t row_sel;
   uint32_t wide;        /* gate: rows are 16-byte aligned */
 };
@@ -220,7 +225,9 @@ __global__ void __launch_bounds__(256) k_router_select(RouterP p, uint32_t sel_r
   }
   if (lane == 0) acc_s[warp] = kept_n;
   __syncthreads();
-  if (tid == 0 && p.ctl) {
+  if (p.ctl && p.entry_rows) {
+    if (lane == 0 && live) atomicAdd(&((SpkStepCtl*)((uint8_t*)p.ctl + (uint64_t)(local / p.entry_rows) * sizeof(SpkStepCtl)))->active_routes, kept_n);
+  } else if (tid == 0 && p.ctl) {
     uint32_t n = 0;
     for (uint32_t w = 0; w < 8u; w++) n += acc_s[w];
     atomicAdd(&p.ctl->active_routes, n);
@@ -349,6 +356,7 @@ extern "C" SpkStatus spk_k_router_topk(SpkRt* rt, const SpkRouterArgs* a) {
   const bool commit = a->row_sel == SPK_ROWS_COMMIT;
   SPK_REQUIRE(rt, !commit || a->ctl, "K05: ROWS_COMMIT needs the step control block");
   const uint32_t sel = commit ? 1u : a->rows;
+  SPK_REQUIRE(rt, a->entry_rows == 0 || (!commit && a->rows % a->entry_rows == 0), "K05: %u rows are not whole entries of %u", a->rows, a->entry_rows);
 
   RouterP p;
   p.gate = (const uint16_t*)a->gate.dev;
@@ -368,16 +376,22 @@ extern "C" SpkStatus spk_k_router_topk(SpkRt* rt, const SpkRouterArgs* a) {
   p.min_k = a->min_k;
   p.prune = a->prune;
   p.rows = a->rows;
+  p.entry_rows = a->entry_rows;
   p.row_sel = a->row_sel;
   p.wide = 0;
 
   if (!a->logits_in) {
     SPK_REQUIRE(rt, a->gate.format == SPK_FMT_RAW_BF16 && a->gate.dev && a->x, "K05: the gate must be a RAW_BF16 tensor with an input");
     SPK_REQUIRE(rt, a->logits, "K05: the CUDA router needs a logits buffer unless logits_in is given");
-    if (sel <= 8u) {
+    if (sel <= 8u || a->entry_rows) {
       p.wide = p.d % 8u == 0 && ((uintptr_t)p.gate & 15u) == 0 && ((uintptr_t)p.x & 15u) == 0;
-      spk_launch(rt, k_router_gate, (E + 7u) / 8u, 256, 0, p, sel);
-      SPK_TRY(spk_launched(rt, "K05 router_gate"));
+      for (uint32_t r = 0; r < sel; r += 8u) {
+        RouterP q = p;
+        q.x = p.x + (uint64_t)r * p.d;
+        q.logits = p.logits + (uint64_t)r * E;
+        spk_launch(rt, k_router_gate, (E + 7u) / 8u, 256, 0, q, sel - r < 8u ? sel - r : 8u);
+        SPK_TRY(spk_launched(rt, "K05 router_gate"));
+      }
     } else {
       SpkLinearArgs l = {};
       l.w = a->gate;

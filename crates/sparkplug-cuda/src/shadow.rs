@@ -286,7 +286,7 @@ impl ShadowBackend {
     /// family has no parity description yet, which is an error once its kernel exists.
     fn outputs(&self, call: &KernelCall<'_>) -> Result<Option<Vec<Out>>, BackendError> {
         let mut o = vec![];
-        if let Some(entries) = call.split_entries() {
+        if let Some(entries) = call.split_entries()? {
             for e in &entries {
                 o.extend(self.outputs(&e.as_call())?.unwrap_or_default());
             }

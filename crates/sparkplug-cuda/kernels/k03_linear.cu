@@ -1193,7 +1193,7 @@ SpkStatus launch_u4_rows(SpkRt* rt, LinP p) {
 SpkStatus launch_u4_window(SpkRt* rt, const LinP& p) {
   const uint32_t groups = p.k / 32u, rows = p.m;
   const uint64_t ybytes = p.epilogue == SPK_EPI_F32 ? 4 : 2;
-  uint32_t per = rows;
+  uint32_t per = min(rows, kU4MaxRows);
   while (per > 1u && u4_rows_smem(groups, per, kU4RowsWarps) > kSmemLimit) per--;
   for (uint32_t r = 0; r < rows; r += per) {
     LinP q = p;
@@ -1211,17 +1211,19 @@ SpkStatus launch_u4_window(SpkRt* rt, const LinP& p) {
   return SPK_OK;
 }
 
+/* `steps`: the rows of a step program (K03). Every row then has the bits it has alone, whatever the
+ * number of rows; prefill (K04) takes the GEMM over 8 rows. */
 template <int FMT>
-SpkStatus launch_tiles(SpkRt* rt, LinP p, uint32_t ksplit_hint, bool commit) {
+SpkStatus launch_tiles(SpkRt* rt, LinP p, uint32_t ksplit_hint, bool commit, bool steps) {
   SPK_TRY(allow_smem<FMT>(rt));
   const uint32_t tiles = p.n / 16u, groups = p.k / 32u;
   const uint32_t rows = p.m;
   if (FMT == W_INT4 && u4_applies(p, rows, commit)) return launch_u4(rt, p);
-  if (FMT == W_INT4 && !commit && rows <= kU4MaxRows && u4_applies(p, 1u, false)) return launch_u4_window(rt, p);
-  if (commit || rows <= 8u) {
+  if (FMT == W_INT4 && !commit && (steps || rows <= kU4MaxRows) && u4_applies(p, 1u, false)) return launch_u4_window(rt, p);
+  if (commit || steps || rows <= 8u) {
     /* Weight-stationary: as many rows per pass as the activations fit beside the tables. */
     uint32_t ks = plan_ksplit(ksplit_hint, tiles, groups);
-    uint32_t per = commit ? 1u : rows;
+    uint32_t per = commit ? 1u : min(rows, 8u);
     while (per > 1u && decode_smem(FMT, ks, per, p.k) > kSmemLimit) per--;
     while (ks > 1u && decode_smem(FMT, ks, per, p.k) > kSmemLimit) ks /= 2;
     SPK_REQUIRE(rt, decode_smem(FMT, ks, per, p.k) <= kSmemLimit, "K03: K = %u does not fit the activation staging", p.k);
@@ -1265,8 +1267,7 @@ SpkStatus launch_bf16(SpkRt* rt, LinP p, bool commit) {
 
 }  // namespace
 
-/* Shared by K03, K04 and the full head of K13. */
-SpkStatus spk_linear_launch(SpkRt* rt, const SpkLinearArgs* a, const char* what) {
+static SpkStatus linear_launch(SpkRt* rt, const SpkLinearArgs* a, const char* what, bool steps) {
   const SpkWeight& w = a->w;
   SPK_REQUIRE(rt, w.dev && a->x && a->y, "%s: null weight, input or output", what);
   SPK_REQUIRE(rt, w.n > 0 && w.k > 0 && a->rows > 0, "%s: empty shape", what);
@@ -1295,15 +1296,15 @@ SpkStatus spk_linear_launch(SpkRt* rt, const SpkLinearArgs* a, const char* what)
   switch (w.format) {
     case SPK_FMT_INT4G32_T16:
       SPK_REQUIRE(rt, w.n % 16u == 0 && w.k % 32u == 0 && w.stride_bytes >= (uint64_t)(w.k / 32u) * 296u, "%s: malformed INT4G32_T16 [%u, %u]", what, w.n, w.k);
-      return launch_tiles<W_INT4>(rt, p, a->ksplit, commit);
+      return launch_tiles<W_INT4>(rt, p, a->ksplit, commit, steps);
     case SPK_FMT_MXFP8_T16:
       SPK_REQUIRE(rt, w.n % 16u == 0 && w.k % 32u == 0 && w.stride_bytes >= (uint64_t)(w.k / 32u) * 528u, "%s: malformed MXFP8_T16 [%u, %u]", what, w.n, w.k);
-      return launch_tiles<W_MXFP8>(rt, p, a->ksplit, commit);
+      return launch_tiles<W_MXFP8>(rt, p, a->ksplit, commit, steps);
     case SPK_FMT_RAW_BF16:
       /* More than 8 rows: the tensor-core GEMM over 16-row "tiles" (the router gate in prefill). */
-      if (!commit && a->rows > 8u && w.n % 16u == 0 && w.k % 32u == 0) {
+      if (!commit && !steps && a->rows > 8u && w.n % 16u == 0 && w.k % 32u == 0) {
         p.stride = 32ull * w.k;
-        return launch_tiles<W_BF16>(rt, p, a->ksplit, commit);
+        return launch_tiles<W_BF16>(rt, p, a->ksplit, commit, steps);
       }
       return launch_bf16(rt, p, commit);
     default:
@@ -1311,9 +1312,12 @@ SpkStatus spk_linear_launch(SpkRt* rt, const SpkLinearArgs* a, const char* what)
   }
 }
 
+/* Shared by K04, the router gate of prefill and the full head of K13. */
+SpkStatus spk_linear_launch(SpkRt* rt, const SpkLinearArgs* a, const char* what) { return linear_launch(rt, a, what, false); }
+
 extern "C" SpkStatus spk_k_linear_decode(SpkRt* rt, const SpkLinearArgs* a) {
   SPK_ARGS(rt, a, "K03");
-  return spk_linear_launch(rt, a, "K03");
+  return linear_launch(rt, a, "K03", true);
 }
 
 extern "C" SpkStatus spk_k_linear_prefill(SpkRt* rt, const SpkLinearArgs* a) {

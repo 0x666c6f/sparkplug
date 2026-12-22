@@ -1025,14 +1025,19 @@ impl KernelCall<'_> {
     /// The calls of one entry each that a batched call of a per-entry family (K09, K11–K14) stands
     /// for, in entry order: what such a call computes is defined as what they compute. `None` for
     /// any other call — one entry, or a family whose rows are independent of their entries (K01
-    /// and K05 look up an entry's control block themselves). `rows` must be a multiple of
-    /// `entry_rows` ([`entry_count`]).
-    pub fn split_entries(&self) -> Option<Vec<OwnedCall>> {
+    /// and K05 look up an entry's control block themselves). An error when the rows are not whole
+    /// entries ([`entry_count`]).
+    pub fn split_entries(&self) -> Result<Option<Vec<OwnedCall>>, BackendError> {
         // Offsets of a null pointer stay null.
         let at = |p: Dev, bytes: u64| if p == 0 { 0 } else { p + bytes };
         let ctl = |p: Dev, b: u32| at(p, b as u64 * SpkStepCtl::BYTES as u64);
         let slot = |p: Dev, b: u32| at(p, b as u64 * SpkSlotView::BYTES as u64);
-        let split = |rows: u32, e: u32, f: &dyn Fn(u32, u64) -> OwnedCall| (e > 0).then(|| (0..rows / e).map(|b| f(b, (b * e) as u64)).collect());
+        let split = |rows: u32, e: u32, f: &dyn Fn(u32, u64) -> OwnedCall| {
+            if e == 0 {
+                return Ok(None);
+            }
+            Ok(Some((0..entry_count(rows, e)?).map(|b| f(b, (b * e) as u64)).collect()))
+        };
         match *self {
             KernelCall::GdpDecode(a) => split(a.rows, a.entry_rows, &|b, r| {
                 let g = GdpGeom { heads: a.heads, key_dim: a.key_dim, value_dim: a.value_dim, householder: a.householder };
@@ -1105,7 +1110,7 @@ impl KernelCall<'_> {
                     ..*a
                 })
             }),
-            _ => None,
+            _ => Ok(None),
         }
     }
 }

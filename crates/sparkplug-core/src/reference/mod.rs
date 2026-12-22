@@ -78,8 +78,7 @@ impl ReferenceBackend {
     fn execute(&mut self, call: &KernelCall<'_>) -> Result<(), BackendError> {
         *self.launches.entry(call.family()).or_default() += 1;
         // A batched call is, by definition, the calls of its entries.
-        if let Some(entries) = call.split_entries() {
-            check_entries(call)?;
+        if let Some(entries) = call.split_entries()? {
             return entries.iter().try_for_each(|c| Self::run(&mut self.mem, &c.as_call()));
         }
         Self::run(&mut self.mem, call)
@@ -100,18 +99,6 @@ impl ReferenceBackend {
             KernelCall::HeadScreen(a) => k13::head(m, a),
             KernelCall::SampleVerify(a) => k14::sample_verify(m, a),
         }
-    }
-}
-
-/// Whether the rows of a batched per-entry call are whole entries.
-fn check_entries(call: &KernelCall<'_>) -> Result<u32, BackendError> {
-    match *call {
-        KernelCall::GdpDecode(a) => entry_count(a.rows, a.entry_rows),
-        KernelCall::DsaIndex(a) => entry_count(a.rows, a.entry_rows),
-        KernelCall::SmqaAttend(a) => entry_count(a.rows, a.entry_rows),
-        KernelCall::HeadScreen(a) => entry_count(a.rows, a.entry_rows),
-        KernelCall::SampleVerify(a) => entry_count(a.rows, a.entry_rows),
-        _ => Ok(1),
     }
 }
 

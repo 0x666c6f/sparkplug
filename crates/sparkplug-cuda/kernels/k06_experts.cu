@@ -49,7 +49,9 @@ namespace {
 enum { X_W25 = 0, X_MXFP4 = 1 };
 
 constexpr uint32_t kAbsent = 0x7FC5A17Eu; /* a NaN payload no computation produces */
-constexpr uint32_t kLineRows = 4;         /* rows of a window `k_expert_line` takes: 1 + K */
+constexpr uint32_t kLineRows = 4;         /* rows of a prefill window `k_expert_line` takes */
+constexpr uint32_t kStepRows = 32;        /* rows of a step program, all of which it takes: SPK_MAX_ENTRIES windows of 1 + K */
+constexpr uint32_t kDraftRows = SPK_MAX_ENTRIES; /* the same for the drafter (K08), whose step programs have a row per entry */
 constexpr uint32_t kLineAhead = 1;        /* pairs of code lines a warp of `k_expert_line` has in flight (2: no gain) */
 constexpr uint32_t kScaleLines = 4;       /* scale lines of a warp's rows, at most */
 constexpr uint32_t kLineShare = 3;        /* routes of one expert a W1 item of a window takes */
@@ -1005,7 +1007,7 @@ static bool lines_fit(uintptr_t dev, uint64_t record, const uint64_t* so, uint32
 }
 
 template <int FMT>
-SpkStatus launch_experts(SpkRt* rt, const SpkExpertArgs* a, const char* what) {
+SpkStatus launch_experts(SpkRt* rt, const SpkExpertArgs* a, const char* what, uint32_t line_rows) {
   const SpkWeight& w = a->experts;
   const uint32_t nm = w.n, kl = w.k;
   SPK_REQUIRE(rt, w.format == (FMT == X_W25 ? (uint32_t)SPK_FMT_W25Q2 : (uint32_t)SPK_FMT_MXFP4), "%s: expert format %u", what, w.format);
@@ -1051,7 +1053,7 @@ SpkStatus launch_experts(SpkRt* rt, const SpkExpertArgs* a, const char* what) {
   ExpP p1 = p, p2 = p;
   p1.n = nm, p1.k = kl, p1.off_codes = so[0], p1.off_scales = so[1], p1.x = (const uint16_t*)a->a;
   p2.n = kl, p2.k = nm, p2.off_codes = so[2], p2.off_scales = so[3], p2.x = (const uint16_t*)a->h;
-  if (a->rows <= kLineRows && lines_fit<FMT>((uintptr_t)w.dev, record, so, nm, kl)) {
+  if (a->rows <= line_rows && lines_fit<FMT>((uintptr_t)w.dev, record, so, nm, kl)) {
     SPK_TRY((launch_line<FMT, 1>(rt, p1)));
     SPK_TRY((launch_line<FMT, 2>(rt, p2)));
   } else if (a->rows <= 8u) {
@@ -1085,15 +1087,15 @@ SpkStatus spk_expert_reduce_launch(SpkRt* rt, const SpkExpertArgs* a, uint32_t k
 
 extern "C" SpkStatus spk_k_w25_decode(SpkRt* rt, const SpkExpertArgs* a) {
   SPK_ARGS(rt, a, "K06");
-  return launch_experts<X_W25>(rt, a, "K06 w25_decode");
+  return launch_experts<X_W25>(rt, a, "K06 w25_decode", kStepRows);
 }
 
 extern "C" SpkStatus spk_k_w25_prefill(SpkRt* rt, const SpkExpertArgs* a) {
   SPK_ARGS(rt, a, "K07");
-  return launch_experts<X_W25>(rt, a, "K07 w25_prefill");
+  return launch_experts<X_W25>(rt, a, "K07 w25_prefill", kLineRows);
 }
 
 extern "C" SpkStatus spk_k_mxfp4_moe(SpkRt* rt, const SpkExpertArgs* a) {
   SPK_ARGS(rt, a, "K08");
-  return launch_experts<X_MXFP4>(rt, a, "K08 mxfp4_moe");
+  return launch_experts<X_MXFP4>(rt, a, "K08 mxfp4_moe", kDraftRows);
 }

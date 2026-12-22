@@ -231,7 +231,7 @@ static inline void spk_launch_alone(SpkRt* rt, void (*kernel)(KArgs...), dim3 gr
     if (!(a)) return spk_fail((rt), SPK_E_INVALID, name ": null arguments");           \
   } while (0)
 
-/* The dense linear launch shared by K03, K04 and the full head of K13 (k03_linear.cu). */
+/* The dense linear launch shared by K04, the router gate of prefill and the full head of K13 (k03_linear.cu). */
 SpkStatus spk_linear_launch(SpkRt* rt, const SpkLinearArgs* a, const char* what);
 
 /* K13's Q2 screen and exact rescore, SPK_HEAD_SCREEN | SPK_HEAD_RESCORE (k13_screen.cu). */
