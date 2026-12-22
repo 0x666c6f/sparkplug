@@ -157,8 +157,15 @@ impl Backend for LeverSink<'_> {
         self.inner.begin_graph()
     }
     fn end_graph(&mut self) -> Result<GraphId, BackendError> {
-        self.flush()?;
+        if let Err(e) = self.flush() {
+            self.abort_graph();
+            return Err(e);
+        }
         self.inner.end_graph()
+    }
+    fn abort_graph(&mut self) {
+        self.pending.clear();
+        self.inner.abort_graph()
     }
     fn run_graph(&mut self, g: GraphId) -> Result<(), BackendError> {
         self.flush()?;

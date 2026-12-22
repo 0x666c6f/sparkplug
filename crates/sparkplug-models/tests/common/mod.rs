@@ -16,6 +16,7 @@ use sparkplug_core::arch::WindowLimits;
 use sparkplug_core::backend::{
     Backend, Dev, ExpertRing, KernelCall, SpkEmbedGatherArgs, SpkSlotView, SpkStepCtl, SPK_HEAD_ARGMAX, SPK_HEAD_FULL, SPK_SV_VERIFY,
 };
+use sparkplug_core::cpu_affinity::CpuSet;
 use sparkplug_core::engine::{
     emitted_tokens, finish_reason, Constraint, Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, Generation, HeadConfig,
     HostDraftConfig, HostDrafter, HostDrafterFactory, KPolicy, Precapture, Predicted, Proposal, RouterConfig, Timings, Usage, MAX_PROPOSALS,
@@ -123,6 +124,8 @@ pub struct RigOptions {
     pub program_rows: Option<u32>,
     /// `EngineConfig::expert_ring`, on a backend whose K07 has this ring.
     pub expert_ring: Option<ExpertRing>,
+    /// `EngineConfig::engine_cpus`.
+    pub engine_cpus: Option<CpuSet>,
 }
 
 impl Default for RigOptions {
@@ -164,6 +167,7 @@ impl Default for RigOptions {
             window_rows: None,
             program_rows: None,
             expert_ring: None,
+            engine_cpus: None,
         }
     }
 }
@@ -251,6 +255,7 @@ pub fn rig_with(o: RigOptions) -> Rig {
         runtime_profile: o.runtime_profile,
         expert_ring: o.expert_ring.is_some(),
         dual_stream: o.dual_stream,
+        engine_cpus: o.engine_cpus,
         ..Default::default()
     };
     if let Some(c) = o.max_concurrency {

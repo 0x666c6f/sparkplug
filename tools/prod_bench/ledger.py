@@ -51,6 +51,7 @@ DEFAULTS = {
     "precapture": "default",
     "expert_ring": False,
     "no_telemetry": False,
+    "cpu_affinity": "off",
 }
 
 

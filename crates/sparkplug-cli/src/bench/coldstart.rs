@@ -70,6 +70,8 @@ fn engine_argv(e: &EngineArgs) -> Vec<String> {
         e.step_batch.to_string(),
         "--mtp-full-batch".into(),
         e.mtp_full_batch.to_string(),
+        "--cpu-affinity".into(),
+        e.cpu_affinity.to_string(),
     ];
     v.extend(e.drafts.argv());
     if !e.router_unpruned_blocks.is_empty() {
@@ -194,6 +196,9 @@ fn start_once(exe: &Path, argv: &[String], kind: &'static str, deadline: Duratio
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    // A suite before this one may have opened an engine under `--cpu-affinity`. A server that somebody else
+    // starts has all CPUs to begin with, whatever it does with them.
+    crate::cpu_affinity::give_back();
     let t0 = Instant::now();
     let child = cmd.spawn().map_err(|e| Fail::new(IO, format!("cannot start {}: {e}", exe.display())))?;
     let mut child = Reap(child);
@@ -458,7 +463,9 @@ mod tests {
     fn the_child_gets_the_engine_flags_of_this_command() {
         let argv =
             ["sparkplug", "bench", "x.splug", "--suite", "cold-start", "--max-context", "1024", "--no-head-screen", "--mlock", "off", "--backend", "reference"];
-        let a = match crate::cli::Cli::parse_from(argv.iter().chain(&["--serve-arg=--warmup", "--checkpoint-budget", "64MiB"])).command {
+        let a = match crate::cli::Cli::parse_from(argv.iter().chain(&["--serve-arg=--warmup", "--checkpoint-budget", "64MiB", "--cpu-affinity", "5-9,15-19"]))
+            .command
+        {
             crate::cli::Command::Bench(a) => a,
             _ => unreachable!(),
         };
@@ -467,6 +474,7 @@ mod tests {
         let has = |flag: &str, value: &str| v.windows(2).any(|w| w[0] == flag && w[1] == value);
         assert!(has("--max-context", "1024") && has("--mlock", "off") && has("--backend", "reference") && has("--residency", "auto"), "{v:?}");
         assert!(has("--max-concurrency", "8") && has("--checkpoint-budget", "67108864") && has("--router-unpruned-blocks", "27"), "{v:?}");
+        assert!(has("--cpu-affinity", "5-9,15-19"), "{v:?}");
         assert!(v.contains(&"--no-head-screen".to_string()) && !v.contains(&"--no-telemetry".to_string()));
         assert_eq!(v.last().unwrap(), "--warmup");
         // `serve` parses what was built.
@@ -475,7 +483,7 @@ mod tests {
         assert!(matches!(crate::cli::Cli::try_parse_from(full).map(|c| c.command), Ok(crate::cli::Command::Serve(_))));
         // A smaller server starts sooner: its start is not the gate's.
         let off = off_protocol(&a, GATE_RUNS);
-        assert!(off.len() == 1 && off[0].ends_with("changed --max-context, --no-head-screen, --checkpoint-budget, --serve-arg"), "{off:?}");
+        assert!(off.len() == 1 && off[0].ends_with("changed --max-context, --no-head-screen, --cpu-affinity, --checkpoint-budget, --serve-arg"), "{off:?}");
         let crate::cli::Command::Bench(plain) = crate::cli::Cli::parse_from(&argv[..5]).command else { unreachable!() };
         assert!(off_protocol(&plain, GATE_RUNS).is_empty());
         assert_eq!(off_protocol(&plain, 2), ["the gate is the median of 5 starts; this run made 2"]);
@@ -508,6 +516,23 @@ mod tests {
         assert_eq!((e.code, e.message.as_str()), (IO, "the server exited with Some(6) before it was ready: no such artifact"));
         let (e, _) = sh("exit 77", Duration::from_secs(60));
         assert_eq!((e.code, e.message.as_str()), (UNCLASSIFIED, "the server exited with Some(77) before it was ready: it wrote nothing"));
+    }
+
+    /// Under `--cpu-affinity` an engine that ran here before has left this thread some of the CPUs. A server
+    /// that takes them for all there are would find no better ones for its own engine.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_server_starts_with_the_cpus_this_process_started_with() {
+        use sparkplug_core::cpu_affinity::{allowed, CpuAffinity};
+        let of_a_child = std::thread::spawn(|| {
+            let ours = allowed().unwrap();
+            let one = ours.iter().last().unwrap().to_string().parse().unwrap();
+            assert_eq!((crate::cpu_affinity::apply(&CpuAffinity::List(one)).is_some(), allowed().unwrap().iter().count()), (true, 1));
+            let (e, _) = sh("grep Cpus_allowed_list: /proc/self/status >&2; exit 6", Duration::from_secs(60));
+            (e.message, format!("Cpus_allowed_list:\t{ours}"))
+        });
+        let (said, all) = of_a_child.join().unwrap();
+        assert!(said.ends_with(&all), "{said}");
     }
 
     #[test]

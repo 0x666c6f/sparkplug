@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use sparkplug_core::arch::BoundArch;
-use sparkplug_core::backend::{Backend, GraphId};
+use sparkplug_core::backend::{Backend, GraphCapture, GraphId};
 use sparkplug_core::error::{ArchError, BackendError};
 
 use super::control::ControlMap;
@@ -214,24 +214,18 @@ impl StepGraphs {
     pub fn capture(&mut self, backend: &mut dyn M2Backend, emitter: &dyn StepEmitter, key: GraphKey) -> Result<&GraphState, GraphError> {
         key.check().map_err(GraphError::Key)?;
         let is_default = key == self.policy.default_key();
-        let (state, sink) = match backend.begin_graph() {
+        let (state, sink) = match GraphCapture::begin(backend) {
             Err(BackendError::Capture(reason)) => (GraphState::Eager { reason }, SinkStats::default()),
             Err(e) => return Err(e.into()),
-            Ok(()) => match self.emit(backend, emitter, &key) {
-                Ok(sink) => match backend.end_graph() {
+            Ok(mut capture) => match self.emit(capture.backend(), emitter, &key) {
+                Ok(sink) => match capture.end() {
                     Ok(id) => (GraphState::Captured(id), sink),
                     Err(BackendError::Capture(reason)) => (GraphState::Eager { reason }, sink),
                     Err(e) => return Err(e.into()),
                 },
-                Err(e) => {
-                    // Leave capture mode whatever happened; the partial graph is never launched.
-                    let _ = backend.end_graph();
-                    match e {
-                        ArchError::Backend(BackendError::Capture(reason)) => (GraphState::Eager { reason }, SinkStats::default()),
-                        ArchError::Unsupported(reason) => (GraphState::Unavailable { reason }, SinkStats::default()),
-                        other => return Err(GraphError::Arch(other)),
-                    }
-                }
+                Err(ArchError::Backend(BackendError::Capture(reason))) => (GraphState::Eager { reason }, SinkStats::default()),
+                Err(ArchError::Unsupported(reason)) => (GraphState::Unavailable { reason }, SinkStats::default()),
+                Err(other) => return Err(GraphError::Arch(other)),
             },
         };
         match &state {

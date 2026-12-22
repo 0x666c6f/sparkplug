@@ -306,7 +306,11 @@ impl ShadowBackend {
                 let row = a.d_model as u64 * 2;
                 // §6.1: rel ≤ 1e-5 before the BF16 store, stored within 1 ulp.
                 let norm = Check::Stored { pre: 1e-5, ulp: 1 };
-                if a.ops & SPK_RN_PLAIN != 0 {
+                if a.ops == SPK_RN_TAP {
+                    for r in 0..u64::from(a.rows) {
+                        o.push(Out { label: "tap", dev: a.out_a + r * 3 * row, bytes: row, check: Check::Exact });
+                    }
+                } else if a.ops & SPK_RN_PLAIN != 0 {
                     // PAIR stores both norms side by side: rows of 2 · d.
                     let width = if a.ops & SPK_RN_PAIR != 0 { 2 * row } else { row };
                     o.push(Out { label: "out_a", dev: a.out_a, bytes: a.rows as u64 * width, check: norm });
@@ -325,6 +329,7 @@ impl ShadowBackend {
             KernelCall::LinearDecode(a) | KernelCall::LinearPrefill(a) => {
                 let (first, count) = self.rows(a.rows, a.row_sel, a.ctl)?;
                 let (elem, check) = match a.epilogue {
+                    SPK_EPI_ADD_ROUNDED_BF16 => (2, Check::Exact),
                     SPK_EPI_F32 => (4, Check::F32 { rel: 2e-3, cos: 0.99999 }),
                     SPK_EPI_WHT64_HALF | SPK_EPI_HALF => (2, Check::F16 { rel: 2e-3, cos: 0.99999 }),
                     _ => (2, Check::Bf16 { rel: 2e-3, cos: 0.99999, ulp: 0 }),

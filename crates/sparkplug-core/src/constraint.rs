@@ -25,6 +25,8 @@
 //!
 //! **Where nothing may follow** and the text is not at its end, the request fails, by itself: the error
 //! is its last event, behind the tokens up to there, and the engine and the other requests go on.
+use smallvec::SmallVec;
+
 use crate::ids::TokenId;
 
 /// Follows the text of one request and says what may come next.
@@ -41,9 +43,18 @@ pub trait Constraint: Send + Sync + std::fmt::Debug {
     fn masks(&mut self, drafts: &[TokenId], masks: &mut [u64]);
     /// Cuts `drafts[..len]` where they break the rules, writes drafts behind them for the text that is
     /// certain there, as far as `drafts` goes, and returns how many there are then. Nothing follows a
-    /// token that ends the text. The engine also asks it this way whether tokens that were sampled are
-    /// allowed: so it has to agree with [`masks`](Self::masks).
+    /// token that ends the text. It has to agree with [`masks`](Self::masks).
     fn draft(&mut self, drafts: &mut [TokenId], len: usize) -> usize;
+    /// How many of `tokens`, one after the other, may come after the tokens emitted: those that
+    /// [`draft`](Self::draft) keeps. The engine asks this of what was sampled and of drafts, several times
+    /// in a step, and reads nothing else. So a constraint that has to search for text that is certain should
+    /// answer by itself: by default `draft` does, and what it finds behind the tokens is thrown away.
+    fn allowed(&mut self, tokens: &[TokenId]) -> usize {
+        let mut drafts: SmallVec<[TokenId; 8]> = tokens.into();
+        let n = self.draft(&mut drafts, tokens.len()).min(tokens.len());
+        // In the place of a token that is not allowed there may be one that is certain.
+        tokens.iter().zip(&drafts[..n]).take_while(|(token, draft)| token == draft).count()
+    }
     /// Takes the tokens a step emitted. Each was allowed where it stands.
     fn commit(&mut self, emitted: &[TokenId]);
     /// Another one at the same place, which goes on by itself: a request can be cloned.
