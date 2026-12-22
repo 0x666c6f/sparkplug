@@ -1,6 +1,6 @@
 //! The step-graph glue on the device: `spk_sg_begin` / `spk_sg_end` (kernels/step_graph_ffi.cu)
 //! against their CPU definition (src/step_graph/glue.rs, through `RefM2`), byte for byte on every
-//! record they write, for every graph size B = 1, 2, 4, 8, batches of 1 to 16 slots, draft
+//! record they write, for every graph size B = 1, 2, 4, 8, 16, batches of 1 to 16 slots, draft
 //! lengths L = 0 … 2 and K = 0 … 2; and the same two launches captured into a graph and replayed
 //! with nothing written in between. Needs a CUDA device (feature `cuda`).
 #![cfg(feature = "cuda")]
@@ -133,6 +133,7 @@ fn keys() -> Vec<GraphKey> {
     }
     keys.push(GraphKey::batched(4, 0, 0, HeadMode::Full));
     keys.push(GraphKey::batched(8, 0, 0, HeadMode::Full));
+    keys.push(GraphKey::batched(16, 1, 1, HeadMode::Full));
     keys
 }
 

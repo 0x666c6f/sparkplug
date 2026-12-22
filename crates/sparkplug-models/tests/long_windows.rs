@@ -66,8 +66,8 @@ fn y1_windows_of_up_to_eight_rows_emit_the_tokens_of_k0() {
 }
 
 /// Y-2: a step program has at most `SPK_STEP_ROWS` rows. Slots that ask for seven drafts get what
-/// the rows hold — seven in a program of up to three slots, five in one of four, three in one of
-/// five — as the company changes under them, and emit what they emit alone.
+/// the rows hold, seven in a program of up to four slots and five in one of five,
+/// and emit what they emit alone.
 #[test]
 fn y2_the_rows_of_a_program_bound_its_windows() {
     let base = rig();
@@ -106,7 +106,7 @@ fn y2_the_rows_of_a_program_bound_its_windows() {
     let got: Vec<Vec<TokenId>> = std::iter::once(first).chain(rest).map(|g| emitted_tokens(&g.collect_blocking())).collect();
     assert_eq!(got, want);
     let widest = *widest.lock().unwrap();
-    assert_eq!(widest, [0, 8, 16, 24, 24, 20], "rows of the widest program, by entries");
+    assert_eq!(widest, [0, 8, 16, 24, 32, 30], "rows of the widest program, by entries");
     assert!(widest.iter().all(|&rows| rows <= SPK_STEP_ROWS));
 }
 

@@ -1,4 +1,4 @@
-/* k03_batch.cu — K03 over the rows of a step program for several slots: 5 … 24 of them, 1 + K per
+/* k03_batch.cu — K03 over the rows of a step program for several slots: 5 … 32 of them, 1 + K per
  * slot (ADR-003), and one slot's window over a matrix too wide for the kernel of a window. The
  * weights are streamed once for all rows.
  *
@@ -24,6 +24,7 @@
 namespace {
 
 constexpr uint32_t kBatchRows = SPK_STEP_ROWS;
+static_assert(kBatchRows <= 32, "16 pairs in U4 and four batches in FP16");
 constexpr uint32_t kWindowRows = 4;        /* the most a kernel of k03_linear.cu serves in one launch */
 constexpr uint32_t kBatchBlocks = 48;      /* one block per SM: the staging takes most of its shared memory */
 /* The stream's first matrix behind a fork, a mixer's in-projection or q ‖ k ‖ v, starts together with the
@@ -533,8 +534,11 @@ SpkStatus spk_linear_batch(SpkRt* rt, const SpkLinearArgs* a, bool first) {
       SPK_TRY((launch_u4_batch<6, 16>(rt, bp, blocks)));
     } else if (rows <= 16u) {
       SPK_TRY((launch_u4_batch<8, 16>(rt, bp, blocks)));
-    } else {
+    } else if (rows <= 24u) {
       SPK_TRY((launch_u4_batch<12, 16>(rt, bp, blocks)));
+    } else {
+      /* 64 accumulators a thread. Eight warps leave room for staging and weights. */
+      SPK_TRY((launch_u4_batch<16, 8>(rt, bp, blocks)));
     }
   } else {
     const bool int4 = a->w.format == SPK_FMT_INT4G32_T16;
@@ -543,8 +547,10 @@ SpkStatus spk_linear_batch(SpkRt* rt, const SpkLinearArgs* a, bool first) {
       SPK_TRY(int4 ? (launch_fp16_batch<W_INT4, 1>(rt, bp, blocks)) : (launch_fp16_batch<W_MXFP8, 1>(rt, bp, blocks)));
     } else if (rows <= 16u) {
       SPK_TRY(int4 ? (launch_fp16_batch<W_INT4, 2>(rt, bp, blocks)) : (launch_fp16_batch<W_MXFP8, 2>(rt, bp, blocks)));
-    } else {
+    } else if (rows <= 24u) {
       SPK_TRY(int4 ? (launch_fp16_batch<W_INT4, 3>(rt, bp, blocks)) : (launch_fp16_batch<W_MXFP8, 3>(rt, bp, blocks)));
+    } else {
+      SPK_TRY(int4 ? (launch_fp16_batch<W_INT4, 4>(rt, bp, blocks)) : (launch_fp16_batch<W_MXFP8, 4>(rt, bp, blocks)));
     }
   }
   if (first) rt->room = 2;

@@ -39,7 +39,7 @@
  *                     What bounds it is no longer the stream of codes but the FP32 units and the
  *                     loads of x from shared memory; a load of four rows' x serves the 2·T head
  *                     rows of a thread, so T = 2 halves those. W is what an SM's registers hold
- *                     without a spill: 12 warps, 8 at 24 rows. Up to 8 rows there are registers left
+ *                     without a spill: 12 warps, 8 above 16 rows. Up to 8 rows there are registers left
  *                     for parameters by the line.
  *   k_head_collect    <<<(16, rows), 1024>>>  best = the largest block maximum; lo = min(best −
  *                     margin, the min_rank-th largest block maximum). min_rank blocks reach that
@@ -65,6 +65,7 @@ namespace {
 constexpr uint32_t kScreenThreads = 480;
 constexpr uint32_t kScreenTiles = kScreenThreads / 8u; /* a thread per (tile, row pair) */
 constexpr uint32_t kMaxRows = SPK_STEP_ROWS;
+static_assert(kMaxRows <= 32, "largest head screen tile");
 constexpr uint32_t kEntryRows = sizeof(SpkStepCtl::cand_count) / sizeof(uint32_t); /* rows of a window: a count each */
 constexpr uint32_t kMaxBlocks = SPK_SCREEN_MAX_BLOCKS;
 constexpr uint32_t kTMax = SPK_SCREEN_TMAX;
@@ -680,6 +681,7 @@ SpkStatus launch_head_screen_rows(SpkRt* rt, HScreenP p, uint32_t& parts) {
   const uint32_t blocks = p.units < kRowsBlocks ? p.units : kRowsBlocks;
   p.rounds = ((p.units + blocks - 1u) / blocks + (uint32_t)W - 1u) / (uint32_t)W;
   parts = blocks * p.rounds;
+  SPK_REQUIRE(rt, parts <= kMaxBlocks && (p.win + W) * row <= kRowsSmem, "K13 screen: tile exceeds scratch or shared memory");
   spk_launch(rt, k_head_screen_rows<RB, T, W>, blocks, (uint32_t)W * 32u, (p.win + (uint32_t)W) * row, p);
   return spk_launched(rt, "K13 screen rows");
 }
@@ -701,7 +703,7 @@ SpkStatus spk_head_q2_screen(SpkRt* rt, const SpkHeadArgs* a) {
   SPK_REQUIRE(rt, a->q2_codes.dev && a->q2_params.dev && a->q2_codes.bytes >= (uint64_t)v * d / 4u && a->q2_params.bytes >= (uint64_t)v * d / 16u,
               "K13 screen: the Q2 tensors do not match the head's shape");
   const uint32_t entry_rows = a->entry_rows ? a->entry_rows : rows;
-  SPK_REQUIRE(rt, rows >= 1 && rows <= kMaxRows && entry_rows <= kEntryRows && rows % entry_rows == 0 && a->row_sel == SPK_ROWS_ALL,
+  SPK_REQUIRE(rt, rows >= 1 && rows <= kMaxRows && entry_rows <= kEntryRows && rows % entry_rows == 0 && rows / entry_rows <= SPK_MAX_ENTRIES && a->row_sel == SPK_ROWS_ALL,
               "K13 screen: %u rows, %u per entry (up to %u, %u per entry)", rows, a->entry_rows, kMaxRows, kEntryRows);
   SPK_REQUIRE(rt, a->x && a->ctl, "K13 screen: needs x and the step control block");
   if (!a->approx) return spk_fail(rt, SPK_E_UNSUPPORTED, "K13 screen: the device screen needs the approx scratch");
@@ -746,8 +748,12 @@ SpkStatus spk_head_q2_screen(SpkRt* rt, const SpkHeadArgs* a) {
     SPK_TRY((launch_head_screen_rows<12, 2, 12>(rt, sp, parts)));
   } else if (rows <= 16u) {
     SPK_TRY((launch_head_screen_rows<16, 2, 12>(rt, sp, parts)));
-  } else {
+  } else if (rows <= 24u) {
     SPK_TRY((launch_head_screen_rows<24, 2, 8>(rt, sp, parts)));
+  } else {
+    /* Eight warps keep 128 sums per thread in registers and still cover 64 tiles
+     * per block. At D = 3072 the block stages (768 + 8) * 32 * 4 bytes. */
+    SPK_TRY((launch_head_screen_rows<32, 2, 8>(rt, sp, parts)));
   }
   if (!rescore) return SPK_OK;
 

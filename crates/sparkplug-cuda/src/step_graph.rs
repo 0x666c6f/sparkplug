@@ -8,7 +8,7 @@
 //! |---|---|
 //! | [`glue`] | `SpkSgArgs`, `SpkSgRecord` and the CPU definition of `spk_sg_begin` / `spk_sg_end`: the two glue launches that load a graph's working records from the batch view and store, advance and publish them |
 //! | [`control`] | the control memory graphs are captured against (step control block, slot records, batch view, staging ring) and the host's side of it |
-//! | [`key`] | `GraphKey` — B ∈ {1, 2, 4, 8}, K, the draft length L, head, part — and `GraphPolicy`: which graphs exist at start-up, which graph a step runs, padding to the next size, two launches above eight slots |
+//! | [`key`] | `GraphKey` — B ∈ {1, 2, 4, 8, 16}, K, the draft length L, head, part — and `GraphPolicy`: which graphs exist at start-up, which graph a step runs, padding to the next size |
 //! | [`table`] | `StepGraphs`: capture, replay, capture on first use, the eager fallback |
 //! | `ffi` | (feature `cuda`) the nine C functions of `sparkplug_m2.h` and `M2Backend` for `CudaBackend` |
 //! | [`launch`] | owned launcher calls, the M2 calls, and `M2Backend`, the seam's additive extension |
@@ -17,7 +17,7 @@
 //! # A step, end to end
 //!
 //! ```text
-//! fast path (B = 1)                      batched (B = 2, 4, 8)
+//! fast path (B = 1)                      batched (B = 2, 4, 8, 16)
 //! ─────────────────                      ─────────────────────
 //!                                        spk_sg_begin   batch window → working records 0..B
 //! program of entry 0 on ctls[0]          program of entry b on ctls[b], b < B
@@ -33,7 +33,7 @@
 //!   therefore has one graph per length `L = 0 … K`, and the record says which the next step needs.
 //! * A batch runs the smallest captured size that holds it. Padding entries repeat the first
 //!   entry of the window and are marked (`SPK_CTL_IN_PADDING`); their results are dropped.
-//!   More than eight slots are two launches, and `spk_sg_end` moves the window between them.
+//!   The largest graph accommodates all sixteen slots.
 //! * A batch verifies the longest of its drafts, the shorter ones padded with a guess. Up to three
 //!   slots draft at K = 2, more at K = 1.
 //! * A shape whose capture fails runs as the same launch list, eagerly; for the default graph that

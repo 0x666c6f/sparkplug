@@ -507,7 +507,7 @@ One output row and route (the names are the source's; a group is the {W25} colum
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--rows", type=int, help="one number of rows (1 to 24) instead of all")
+    ap.add_argument("--rows", type=int, help=f"one number of rows (1 to {STEP_ROWS}) instead of all")
     ap.add_argument("--samples", type=int, default=64, help="sums per cell of the second table")
     ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args(argv)

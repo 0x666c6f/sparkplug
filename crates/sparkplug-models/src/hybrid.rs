@@ -674,6 +674,7 @@ impl ModelArch for HybridArch {
             cand_logits: opt("cand_logits"),
             approx: opt("approx"),
             step_rows: scratch.buffers.get("logits").map(|b| (b.bytes / (self.dims.vocab as u64 * F32)) as u32).unwrap_or(1),
+            mtp_entries: scratch.buffers.get("mtp_row").map_or(SPK_MAX_BATCH, |b| (b.bytes / (MTP_ROWS as u64 * self.dims.d_model as u64 * BF16)) as u32),
             mtp_row: opt("mtp_row"),
             mtp_logits: opt("mtp_logits"),
             mtp_approx: opt("mtp_approx"),
@@ -859,6 +860,8 @@ struct Bufs {
     approx: Dev,
     /// Rows `logits` and the candidate buffers hold: those of the largest step program.
     step_rows: u32,
+    /// Entry capacity is independent of row capacity when windows have several rows.
+    mtp_entries: u32,
     /// Five blocks of one row per entry: the commit row's residual after attention, its block
     /// input, a draft pass's output, and the two normed inputs of the drafter's FFN.
     mtp_row: Dev,
@@ -1685,7 +1688,10 @@ impl BoundArch for BoundHybrid {
         if window + 1 > self.ring_entries {
             return Err(ArchError::Unsupported(format!("K = {} (at most {})", shape.k, self.ring_entries - 2)));
         }
-        if entries == 0 || entries * window > self.bufs.step_rows {
+        if entries == 0 || entries > SPK_MAX_BATCH.min(self.bufs.mtp_entries) {
+            return Err(ArchError::Unsupported(format!("{entries} entries exceed the step capacity")));
+        }
+        if entries * window > self.bufs.step_rows {
             return Err(ArchError::Unsupported(format!("{entries} entries of {window} rows (scratch holds {} rows)", self.bufs.step_rows)));
         }
         let pass = Pass::Step { entries, window };

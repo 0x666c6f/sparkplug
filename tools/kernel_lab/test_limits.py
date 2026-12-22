@@ -343,7 +343,7 @@ def linear_call(m, rows, steps=True, commit=False, hint=1, first=False):
     return line, lambda: limits.linear(m, rows, steps, commit, hint, first=first)
 
 
-MOST_STREAMS, MOST_ROWS = 16, 32  # beyond what the launchers take today, to see who refuses
+MOST_STREAMS, MOST_ROWS = 17, 33  # one beyond each limit
 
 
 def step_calls(g):
@@ -481,19 +481,19 @@ class AgainstTheLaunchers(unittest.TestCase):
         self.assertEqual((refused, wide), (2, []))  # values of 80 floats, which need 1,280 threads
         self.assertIn("value dimension 80", why)
 
-    def test_the_steps_that_16_streams_need(self):
-        """What a launcher refuses of 16 x 1 and 16 x 2 rows, and what it does instead of its kernel for 24 rows."""
-        for name, line, says in [
-            ("k11 top-k", f"dsa 1 16 1 1 0 16 256 4 128 2048 3072 256 {limits.MAX_CONTEXT}", "16 rows are not up to 8 whole entries of 1"),
-            ("l1 draft screen", "draft 44800 3072 16 1 256 0", "16 rows (1 per entry)"),
-            ("k13 screen", "head 262144 3072 32 2 512 0", "32 rows, 2 per entry (up to 24, 8 per entry)"),
-            ("k12 attention", f"smqa 32 2 16 256 2048 {24 * limits.smqa_row_floats(16, 256, 64)}", "too few for the batch's 32 rows"),
-        ]:
-            ((launches, status, message),) = recorder.run([line])
-            self.assertNotEqual((status, launches), (0, []), name)
-            self.assertIn(says, message, name)
-            with self.assertRaises(DoesNotFit, msg=name):
-                limits.STEP[name][1](NANO, 16, 2 if " 32 " in f" {line} " else 1)
+    def test_wide_screens(self):
+        for entries in (1, 8, 9, 16):
+            for d, v, tile in [(3072, 44800, 8), (4096, 65536, 4), (3072, 65536, 8)]:
+                ((launches, status, message),) = recorder.run([f"draft {v} {d} {entries} 1 256 0"])
+                self.assertEqual(status, 0, message)
+                self.assertEqual(launches, limits.l1(replace(NANO, d_model=d, shortlist=v), entries, 1, 256))
+                self.assertEqual(len(launches) - 3, limits.ceil_div(entries, tile))
+                for x in launches:
+                    self.assertLessEqual(x.threads, 1024)
+                    self.assertLessEqual(x.shared, x.allowed)
+        ((launches, status, message),) = recorder.run(["head 262144 3072 32 2 512 0"])
+        self.assertEqual(status, 0, message)
+        self.assertEqual((launches[0].kernel, launches[0].shared), ("k_head_screen_rows<32,2,8>", 99_328))
 
     def test_random_geometries(self):
         rng = random.Random(6)
@@ -589,6 +589,13 @@ class Model(unittest.TestCase):
         for registers, dynamic, blocks in [(40, 2140, 576), (40, 8412, 480), (40, 9052, 480), (40, 9292, 432), (40, 10012, 432), (40, 10252, 384), (64, 6324, 384)]:
             self.assertEqual(48 * limits.blocks_per_sm(registers, 128, dynamic), blocks, (registers, dynamic))
 
+    def check_resources(self, x):
+        regs = limits.compiled(x.kernel)["registers"]
+        self.assertLessEqual(x.shared, x.allowed, x)
+        self.assertLessEqual(x.threads, 1024, x)
+        self.assertLessEqual(regs, 255, x)
+        self.assertGreaterEqual(limits.blocks_per_sm(regs, x.threads, x.shared), 1, x)
+
     def test_every_launch_fits_what_cuda_allows(self):
         unknown = set()
         for name, (kind, plan) in limits.launchers().items():
@@ -596,11 +603,9 @@ class Model(unittest.TestCase):
                 with contextlib.suppress(DoesNotFit):
                     for x in plan(NANO, rows):
                         try:
-                            shared = x.shared
+                            self.check_resources(x)
                         except LookupError:  # no nvcc here, and a kernel newer than budget.json
                             unknown.add(x.kernel)
-                            continue
-                        self.assertLessEqual(shared, x.allowed, (name, rows, x))
         if unknown:
             self.skipTest(f"budget.json has no {', '.join(sorted(unknown))}: run report.py --write")
 
@@ -628,8 +633,8 @@ class Model(unittest.TestCase):
         self.assertRegex(self.printed("k09", "--rows", "6-9"), r"(?m)^6 +k_gdp_step<0,0> +1 +24 +1024 .* 96,880 .*$")
         self.assertRegex(self.printed("k09", "--rows", "3,6,8"), r"(?m)^a block takes +94,672 +96,880 +96,000$")
         self.assertRegex(self.printed("k09", "--rows", "3,6,8"), r"(?m)^layout +1 +2 +3$")
-        self.assertRegex(self.printed("k13", "--rows", "11"), r"(?m)^11 +refused ")  # no step has eleven rows
-        self.assertNotRegex(self.printed("k13 screen"), r"(?m)^11 ")
+        self.assertRegex(self.printed("k13", "--rows", "17"), r"(?m)^17 +refused ")  # seventeen cannot form equal windows
+        self.assertNotRegex(self.printed("k13 screen"), r"(?m)^17 ")
         self.assertRegex(self.printed(), r"(?m)^k09 gdp +window .* 96,880\?? ")
         for bad in (["k99"], ["--set", "no_such=1"], ["--rows", "0"], ["--steps", "16"], ["--steps", "0x3"], ["k09", "--steps", "8x3"]):
             with quietly(), self.assertRaises(SystemExit) as e:
@@ -650,23 +655,23 @@ class Model(unittest.TestCase):
                 out.add(name)
         return out
 
-    def test_which_launchers_refuse_16_streams(self):
-        """What the backlog's 'c16 in one program' has to change."""
-        self.assertEqual(self.refused(8, 3), set())
-        one = {"k11 append", "k11 top-k", "l1 draft screen", "step graph glue"}
-        self.assertEqual(self.refused(16, 1), one)
-        self.assertEqual(self.refused(16, 2), one | {"k12 attention", "k13 screen"})
-        self.assertEqual(self.refused(4, 8), {"k12 attention", "k13 screen"})  # 32 rows of four streams
+    def test_wide_programs_fit(self):
+        # A given row count can have several entry layouts, each with its own launch plan.
+        for n in range(1, 17):
+            for window in range(1, min(8, 32 // n) + 1):
+                for name, (_, plan) in limits.STEP.items():
+                    with self.subTest(entries=n, window=window, launcher=name):
+                        for x in plan(NANO, n, window):
+                            self.check_resources(x)
+        self.assertIn("k11 top-k", self.refused(17, 1))
+        self.assertIn("k12 attention", self.refused(16, 3))
 
-    def test_what_16_streams_change_without_a_refusal(self):
-        text = self.printed("--steps", "16x1,16x2")
-        one, two = text.split("\n\n")
-        self.assertIn("16 x 1, 16 rows: 4 of 29 launchers refuse", one)
-        self.assertRegex(one, r"(?m)^k08 MXFP4 experts +3 +k_expert<1,1,4>, k_expert<1,2,4>, k_expert_reduce; not the line kernel")
-        self.assertRegex(one, r"(?m)^k11 top-k +refuses +K11: 16 entries; a step has at most 8 \(SPK_MAX_ENTRIES\)$")
-        self.assertRegex(two, r"(?m)^k03 wqkv_gate +8 +8 x k_linear_u4_rows<4>; 8 passes over the matrix$")
-        self.assertRegex(two, r"(?m)^k06 W25 experts +3 +k_expert_batch_w1, k_expert_batch_w2, k_expert_reduce$")
-        self.assertRegex(two, r"(?m)^k12 attention +refuses +K12: the scratch for partial sums holds 24 rows .* not 32$")
+    def test_wide_programs_keep_the_batch_kernels(self):
+        self.assertEqual(limits.k08(NANO, 16)[0].kernel.split("<")[0], "k_expert_line")
+        self.assertEqual(limits.linear(limits.matrices(NANO)["wqkv_gate"], 32, True)[0].kernel, "k_linear_u4_batch<16,8>")
+        self.assertEqual([x.shared for x in limits.l1(NANO, 16, 1)[:2]], [99_328, 99_328])
+        self.assertEqual([x.shared for x in limits.glue(16)], [8192, 8192])
+        self.assertEqual(limits.k11_topk(NANO, 32, entry_rows=2)[0].shared, 37_920)
 
     def test_a_kernel_newer_than_the_budget(self):
         """The command line says what it does not know; it does not guess."""
