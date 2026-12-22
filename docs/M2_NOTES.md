@@ -271,8 +271,11 @@ The device computes what the reference computes. `approx` matches bit for bit. T
 engine then redid the whole step from the full head. On the c1 prompt at K = 2 that happened 3
 times a pass (92.4 tok/s). Every one of those overflows was in window row 2 of a step whose commit row was
 1. That row emits nothing, so its candidates cannot change a token. `Runner::overflow_is_emitted`
-(`engine/step.rs`) redoes a screened step only if a row in `0 ..= commit_row` overflowed. K14 drawing from
-candidates cannot overflow its own working set, because `cap ≤ 512 < SPK_SV_KEEP_MAX = 2048`. Test Q-4b
+(`engine/step.rs`) redoes a screened step only if a row in `0 ..= commit_row` overflowed. A row that
+keeps exactly `cap` candidates counts as one that did, whatever the flag says. The flag is one bit for
+all rows of a slot, and some of these are there only because another slot of the program has more
+drafts: they do not decide which head serves this one (test Q-4c). K14 drawing from candidates cannot
+overflow its own working set, because `cap ≤ 512 < SPK_SV_KEEP_MAX = 2048`. Test Q-4b
 (`sparkplug-models/tests/screen.rs`) holds the rule on the reference backend, with forced overflows:
 
 - an overflow in a row that is not emitted does not redo the step;

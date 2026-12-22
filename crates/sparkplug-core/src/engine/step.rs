@@ -445,19 +445,24 @@ impl Runner {
         Ok(b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
     }
 
-    /// Whether a step's SCREEN_OVERFLOW reaches a token it emits. A row that overflowed the
-    /// screen keeps `cap` candidates, and the rows after the commit row emit nothing: when every
-    /// emitted row of a screened step kept fewer, the overflow was a later row's and the step
-    /// stands, its tokens the full head's. On a screened step (the audit's included: K14 draws
-    /// from the candidates there too) the flag is K13's alone — K14 draws from at most `cap`
-    /// (≤ 512) candidates, inside its working set of SPK_SV_KEEP_MAX — while from the logits it
-    /// may be K14's, of any row.
+    /// Whether an overflow reaches a token the step of an entry emits, so that the full head has to
+    /// serve it. From the full head's logits an overflow is K14's, of any row, and has its flag.
+    ///
+    /// On a screened step (the audit's included: K14 draws from the candidates there too) it is
+    /// K13's alone — K14 draws from at most `cap` (≤ 512) candidates, inside its working set of
+    /// SPK_SV_KEEP_MAX — and the candidate counts of the emitted rows tell, not the flag. A row
+    /// that overflowed the screen keeps `cap` candidates; one that had exactly `cap` looks the same
+    /// and counts as overflowed too. SCREEN_OVERFLOW cannot tell them apart, being one bit for all
+    /// rows of the entry: the rows after the commit row, which emit nothing, and those after the
+    /// entry's own drafts, which are there only because another entry of the program has more. By
+    /// the flag, the neighbours would decide which head serves the entry, and which token it emits
+    /// if the screen is a lossy one. A `cap` of the whole vocabulary cuts no row.
     fn overflow_is_emitted(&self, head: HeadMode, ctl: &SpkStepCtl) -> bool {
         if head == HeadMode::Full {
-            return true;
+            return ctl.flags_out & CTL_SCREEN_OVERFLOW != 0;
         }
-        let last = (ctl.commit_row as usize).min(ctl.cand_count.len() - 1);
-        ctl.cand_count[..=last].iter().any(|&n| n >= self.cfg.head.cap)
+        let (cap, last) = (self.cfg.head.cap, (ctl.commit_row as usize).min(ctl.cand_count.len() - 1));
+        (cap as usize) < self.vocab && ctl.cand_count[..=last].iter().any(|&n| n >= cap)
     }
 
     /// The control blocks of the first `n` entries after a program ran; a numeric fault of its
@@ -892,7 +897,7 @@ impl Runner {
         // head's, does not serve this step.
         let mut failed: SmallVec<[bool; 8]> = SmallVec::from_elem(false, n);
         for b in 0..n {
-            let reason = if ctls[b].flags_out & CTL_SCREEN_OVERFLOW != 0 && self.overflow_is_emitted(head, &ctls[b]) {
+            let reason = if self.overflow_is_emitted(head, &ctls[b]) {
                 HeadFallback::Overflow
             } else if head == HeadMode::Audit && self.audit_disagrees(sh, run[b], b * window, &pre[b], &ctls[b])? {
                 HeadFallback::Audit
