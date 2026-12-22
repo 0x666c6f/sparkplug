@@ -376,7 +376,8 @@ fn a_slot_is_not_written_until_the_engine_has_been_idle_for_a_while() {
     assert_eq!(e.restore_points(), [256]);
 }
 
-/// Holds the writer thread at the end of a commit, for as long as it is closed.
+/// Holds the writer thread at the end of a commit, for as long as it is closed. Not forever: an
+/// engine waits for its writer when it is dropped, also by a test that fails.
 #[derive(Default)]
 struct Barrier {
     closed: Mutex<bool>,
@@ -402,7 +403,8 @@ impl Barrier {
 
 impl Observer for Barrier {
     fn committed(&self, _: &[(Kind, Key)]) {
-        drop(self.opened.wait_while(self.closed.lock().unwrap(), |closed| *closed).unwrap());
+        let closed = self.closed.lock().unwrap();
+        drop(self.opened.wait_timeout_while(closed, Duration::from_secs(10), |closed| *closed).unwrap());
     }
 }
 
