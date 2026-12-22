@@ -58,6 +58,8 @@ All notable changes to this project are documented in this file. The format is b
   within a minute. After a single one it is ready again in ten seconds, as before.
 - `prod-bench gsm8k --gsm8k-concurrency 8 --gate` has a verdict: gate `G-Q1@c8`, with the limits of G-Q1, which stays
   the one for one question at a time.
+- A stop has 20 s to save conversations to the SSD (`--ssd-cache`), not 10 s: a drive that others keep busy needs them.
+- `sparkplug doctor` warns when so little of the drive is free that the SSD prefix cache would save nothing.
 
 ### Fixed
 
@@ -67,6 +69,12 @@ All notable changes to this project are documented in this file. The format is b
   longer on the default stream, which nothing orders before the first launch.
 - `sparkplug bench --suite exactness` keeps the draft head on its screen, as every user's engine has it, and turns only
   the screen of the LM head off. It had turned off both, so gate G-X1 did not cover the drafts that users get.
+- A full drive keeps no server from starting, and ends the saving to the SSD (`--ssd-cache`) only for as long as it is
+  full: what found no room is saved within 30 s once there is some. The start used to fail with exit code 6, and the
+  first write that found no room ended the saving until a restart.
+- `POST /selfcheck` gets its answer also when the check takes longer than `--client-timeout`. While the server stops it
+  is refused with 503 `shutting_down`: its prompts could have pushed out conversations that were still to be saved.
+- A stop no longer gives an engine that hangs time to save.
 
 ## [0.1.0] - 2026-12-22
 
