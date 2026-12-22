@@ -231,7 +231,8 @@ impl Plan {
         &self.programs
     }
 
-    /// The entries of one of its programs.
+    /// The entries of one of its programs; those of a program the coordinator made are in the order of
+    /// the asks.
     pub fn entries(&self, of: &Program) -> &[Entry] {
         &self.entries[of.entries.clone()]
     }
@@ -625,7 +626,11 @@ impl Coordinator {
             left = left.saturating_sub(k);
             Entry { ask: self.order[at], window: self.offers[self.order[at]].window(k) }
         });
+        let from = plan.entries.len();
         plan.push(class, self.cfg.packing, mtp.then_some(0), entries);
+        // The order of the search changes from step to step. In that of the asks, a set of streams
+        // that stays together keeps its places in the program.
+        plan.entries[from..].sort_unstable_by_key(|e| e.ask);
     }
 
     /// How many drafts the MTP drafter makes behind a program for each of its entries, at `rate` tokens
@@ -814,6 +819,7 @@ mod tests {
             for p in plan.programs() {
                 let entries = plan.entries(p);
                 assert!(!entries.is_empty() && entries.len() <= max_entries && p.rows <= max_rows && p.k < max_window_rows);
+                assert!(entries.windows(2).all(|w| w[0].ask < w[1].ask), "in the order of the asks");
                 let drafts: usize = entries.iter().map(|e| e.window.drafts).sum();
                 assert_eq!(p.rows, entries.len() + if packing == Packing::Uniform { entries.len() * p.k } else { drafts });
                 assert!(entries.iter().map(|e| e.window.drafts).max() == Some(p.k), "no row that nobody uses");
