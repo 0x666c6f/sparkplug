@@ -1351,3 +1351,15 @@ blocks wide or high. transformers' logits on it, the groups its sparse attention
 names are in `crates/sparkplug-models/tests/data/qwen4_moe_ref.json`. An `fp8` artifact gives the reference model every
 parameter as the checkpoint has it, bit for bit, and with it transformers' logits; an `int4-fp8` one gives it each
 parameter rounded to its format (`crates/sparkplug-models/tests/qwen4.rs`).
+
+What depends on a width is tested on artifacts as wide as the released models (`sparkplug_format::fixture::wide`), with
+their architecture ids: `nemochonk` for any pattern of blocks, among them `wide::BLOCKS`, a GDP and a DSA mixer each
+before a latent MoE; `qwen4` with a block for each mixer, the n-gram layer and the draft layer; `muse` with a windowed
+layer and a global one. Every tile, every expert record and every parameter that a kernel is given is the released
+model's (`crates/sparkplug-format/tests/wide.rs` compares them with the released models' plans). There are only two
+blocks, 16 experts, 512 tokens and 16,896 rows in the n-gram table, which leaves files of 260 to 573 MB. They have no
+checkpoint: `wide::artifact` draws the weights in the formats they are stored in, in one or two seconds. The width
+decides which kernel a device runs. The tiny fixture's 64 to 192 columns do not fill the lines of scales that the 4-bit
+path of K03 and the decode path of K06 ask for, nor the blocks of the latter's prefill path; these do. The one thing
+they lack is a head of many rows, which K03 computes in several rounds. The reference backend runs a token of them in
+0.4 to 2 seconds.

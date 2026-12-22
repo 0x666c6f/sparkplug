@@ -72,7 +72,7 @@ fn measured(t: &Planned, crc: u32, lossless: bool, max_abs_err: f32) -> Result<W
     Ok(Written { crc, lossless, max_abs_err })
 }
 
-fn select_rows(head: &Int4Matrix, ids: &[u32]) -> Int4Matrix {
+pub(crate) fn select_rows(head: &Int4Matrix, ids: &[u32]) -> Int4Matrix {
     let (k, g) = (head.k, head.k / 32);
     let mut m = Int4Matrix { n: ids.len(), k, codes: Vec::new(), zp: Vec::new(), scale: Vec::new(), clipped: Vec::new() };
     for &r in ids {
@@ -316,7 +316,7 @@ fn provenance(opts: &ConvertOptions, inp: &Inputs, plan: &Plan, written: &[Writt
     Ok(b)
 }
 
-fn section_flags(key: SecKey) -> u32 {
+pub(crate) fn section_flags(key: SecKey) -> u32 {
     match key {
         SecKey::Trunk | SecKey::Head => SECTION_HOT,
         SecKey::Mtp => SECTION_HOT | SECTION_OPTIONAL,
