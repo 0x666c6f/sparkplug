@@ -2,7 +2,7 @@
 //! E-M4 of ADR-012 (docs/V2_SPEC_TREE.md §7.8).
 //!
 //! - [`Census`] adds up what was seen: records of windows, one JSON object each, or the counters of a
-//!   vLLM server, which runs the same model with the same MTP drafter.
+//!   server, sparkplug's or a vLLM that runs the same model with the same MTP drafter.
 //! - [`Verdict`] says whether windows that branch beat the best chain, at what main has timed a row at.
 //! - [`AtCopies`] tells how much more often the MTP drafter is right where the text copies itself, from
 //!   the log of a server and the texts it wrote meanwhile.
@@ -104,14 +104,22 @@ impl Census {
         Ok(())
     }
 
-    /// Adds what a vLLM server counted of its windows between two readings of its `/metrics`.
+    /// Adds what a server counted of its windows between two readings of its `/metrics`: sparkplug, or a
+    /// vLLM, whose windows all have as many drafts. sparkplug's have one draft in a large batch and two in
+    /// a small one. It counts the windows with a draft at a position, and not how many of them were right
+    /// before it. That is taken to be the share that all windows were right.
     pub fn counted(&mut self, before: &str, after: &str) {
-        let since = |name, label: &str| Some(metric(after, name, label)? - metric(before, name, label).unwrap_or(0.0));
-        let mut reached = since("vllm:spec_decode_num_drafts_total", "").unwrap_or(0.0);
-        for (p, right) in self.right.iter_mut().enumerate() {
-            let Some(accepted) = since("vllm:spec_decode_num_accepted_tokens_per_pos_total", &format!("position=\"{p}\"")) else { break };
-            right.add(accepted, reached);
-            reached = accepted;
+        let since = |name: &str, label: &str| Some(metric(after, name, label)? - metric(before, name, label).unwrap_or(0.0));
+        let vllm = |p: &str| Some((since("vllm:spec_decode_num_drafts_total", "")?, since("vllm:spec_decode_num_accepted_tokens_per_pos_total", p)?));
+        let own = |p: &str| Some((since("sparkplug_mtp_drafted_total", p)?, since("sparkplug_mtp_accepted_total", p)?));
+        for server in [&vllm as &dyn Fn(&str) -> Option<(f64, f64)>, &own] {
+            // The windows with a draft at the position before, and those of them that were right there.
+            let (mut had, mut held) = (1.0, 1.0);
+            for (p, right) in self.right.iter_mut().enumerate() {
+                let Some((drafted, accepted)) = server(&format!("position=\"{p}\"")).filter(|(drafted, _)| *drafted > 0.0) else { break };
+                right.add(accepted, held * drafted / had);
+                (had, held) = (drafted, accepted);
+            }
         }
     }
 
@@ -375,9 +383,20 @@ mod tests {
         c.routed(&metrics(0, 0, 0), 3);
         assert_eq!((c.routes.get(), c.distinct[2].get(), c.distinct[1].get()), (Some(8.5), Some(19.0), None));
         assert!((c.expected_distinct(3).unwrap() - 22.27).abs() < 0.01);
+        // sparkplug's windows have one draft or two: 100 of the 400 have a second one, and 70 of those are taken
+        // to have been right before it, as 280 of all are.
+        let own = |drafted: [u32; 2], accepted: [u32; 2]| {
+            let of =
+                |name: &str, n: [u32; 2]| format!("sparkplug_{name}_total{{position=\"0\"}} {}\nsparkplug_{name}_total{{position=\"1\"}} {}\n", n[0], n[1]);
+            of("mtp_drafted", drafted) + &of("mtp_accepted", accepted)
+        };
+        let mut s = Census::default();
+        s.counted(&own([50, 50], [30, 20]), &own([450, 150], [310, 70]));
+        assert_eq!(s.right[..3], [Mean { sum: 280.0, of: 400.0 }, Mean { sum: 50.0, of: 70.0 }, Mean::default()]);
         // What was not counted changes nothing.
         let same = c.clone();
         c.counted("", "");
+        c.counted(&own([7, 7], [5, 3]), &own([7, 7], [5, 3]));
         c.routed("vllm:moe_active_k 0.0\nvllm:moe_distinct_experts_per_step 0.0\n", 3);
         assert_eq!(c, same);
     }

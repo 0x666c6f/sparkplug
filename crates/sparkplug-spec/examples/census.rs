@@ -8,7 +8,8 @@
 //!
 //! - `--records`: windows, one JSON object per line: `{"ranks": [1, 1, 3]}` or `{"chain": [[3, 17], [3,
 //!   40]], "siblings": [[3, 9]]}` ([`Census::record`]).
-//! - `--counters`: two readings of the `/metrics` of a vLLM server: what its drafter did in between.
+//! - `--counters`: two readings of the `/metrics` of a server, sparkplug's or a vLLM: what its MTP drafter
+//!   did in between.
 //! - `--routes`: a reading taken while one stream ran, each of whose windows had `--rows` rows (3).
 //! - `--run`: the log of a vLLM server and what came of the quality run it served meanwhile, four tasks at
 //!   a time: how often the MTP drafter is right where the text copies itself ([`AtCopies`]). The log
