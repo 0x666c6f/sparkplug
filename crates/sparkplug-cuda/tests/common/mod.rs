@@ -67,8 +67,17 @@ pub fn rig_cfg(backend: Box<dyn Backend>, recipe: RecipeId, cfg: EngineConfig) -
 }
 
 /// [`rig_cfg`] with windows of `window` over the state ring they need.
-pub fn rig_window(mut backend: Box<dyn Backend>, recipe: RecipeId, window: WindowLimits, cfg: EngineConfig) -> Rig {
-    let store = Arc::new(MemStore::from_bytes(artifact(recipe)).unwrap());
+pub fn rig_window(backend: Box<dyn Backend>, recipe: RecipeId, window: WindowLimits, cfg: EngineConfig) -> Rig {
+    rig_over(backend, artifact(recipe), window, cfg)
+}
+
+/// The rig over the bytes of any artifact.
+pub fn rig_of(backend: Box<dyn Backend>, bytes: &[u8], cfg: EngineConfig) -> Rig {
+    rig_over(backend, bytes, WindowLimits::V1, cfg)
+}
+
+fn rig_over(mut backend: Box<dyn Backend>, bytes: &[u8], window: WindowLimits, cfg: EngineConfig) -> Rig {
+    let store = Arc::new(MemStore::from_bytes(bytes).unwrap());
     let tokenizer = Tekken::from_store(store.as_ref()).unwrap();
     let arch = arch_with_window(store.as_ref(), &RouterConfig::default(), window).unwrap();
     let geom = arch.state_geometry();
