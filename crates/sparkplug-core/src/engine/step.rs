@@ -220,7 +220,7 @@ pub(super) struct Trace {
     pub(super) committed: u64,
     pub(super) candidates: u64,
     pub(super) k_max: u8,
-    /// The drafter ran behind a decode step, if only to keep its rows.
+    /// The drafter ran, if only to keep its rows, in a step that had room for a draft.
     pub(super) drafter: bool,
     pub(super) max_batch: u32,
 }
@@ -353,7 +353,7 @@ impl Active {
         sh.transition(self.q.id, s);
     }
     /// The steps of a request whose drafts never paid carried the drafter all the same: their times are
-    /// not those of K = 0.
+    /// not those of K = 0. An answer too short for a draft counts as K = 0, as it always has.
     pub(super) fn mode(&self, lossy: bool) -> Mode {
         Mode::of(self.tr.k_max.max(self.tr.drafter as u8), lossy)
     }
@@ -796,7 +796,7 @@ impl Runner {
             a.ctl = e.ctl;
             a.drafting.leave(&a.ctl.window_ids, left);
             a.stepped = self.programs;
-            a.tr.drafter |= plan.drafter != Drafter::Off && !a.emitted.is_empty();
+            a.tr.drafter |= plan.drafter != Drafter::Off && !a.emitted.is_empty() && Self::tokens_left(a) > 1;
             let word =
                 StepShapeWord { batch: batch as u8, graph_batch: plan.entries() as u8, k: plan.drafts[b], rows: plan.window() as u8, n_emit: 0, n_acc: 0 };
             let after = match self.commit_step(sh, a, &pre[b], e, word, (t, dur)) {

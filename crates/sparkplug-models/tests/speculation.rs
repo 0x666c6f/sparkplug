@@ -701,10 +701,12 @@ fn x20_a_request_whose_drafts_never_pay_keeps_the_drafters_rows() {
     p.run(fixed(&conversation, 1));
     let (got, want) = (script.view_of(0), p.slot_view(&pscript));
     assert!(r.kv(&got, 1, n) == p.kv(&want, 1, n), "the drafter's rows");
+    // An answer of two tokens has no step with room for a draft, and counts as one at K = 0.
+    let short = r.run(GenerateRequest { max_new_tokens: 2, ..requests[0].clone() });
     let again = r.run(GenerateRequest { k: Some(0), ..requests[0].clone() });
-    assert_eq!(mode_of(&again), Mode::LosslessK0);
+    assert_eq!([&short, &again].map(|ev| mode_of(ev)), [Mode::LosslessK0; 2]);
     let t = r.engine.telemetry();
-    assert_eq!([Mode::Speculative, Mode::LosslessK0].map(|m| t.requests_by_mode(m)), [1, 1]);
+    assert_eq!([Mode::Speculative, Mode::LosslessK0].map(|m| t.requests_by_mode(m)), [1, 2]);
 }
 
 /// X-21: a request with a K of its own has it in every step, whoever is beside it. The windows of the
@@ -808,8 +810,8 @@ fn x23_a_document_that_ends_at_a_checkpoint_is_read_once_all_the_same() {
     // One after the other: the document again, and then no more than 64 rows of it.
     for slots in [1, 2, 6] {
         let (r, script) = scripted_rig(2, RigOptions { slots, ..Default::default() });
-        for i in 1..=5 {
-            let ev = r.run(requests[i].clone());
+        for (i, q) in requests.iter().enumerate().skip(1) {
+            let ev = r.run(q.clone());
             assert_eq!(cached_tokens(&ev), if i <= 2 { 0 } else { 448 }, "request {i}, {slots} slots");
             same(&r, r.slot_view(&script), i, &ev);
         }
