@@ -257,6 +257,60 @@ async fn models_lists_every_served_name_for_the_same_artifact() {
     }
 }
 
+/// A client looks its model up by name. The answer is the list's entry; a name can have slashes, which
+/// some clients escape and others do not.
+#[tokio::test]
+async fn a_model_is_found_by_its_name() {
+    let cfg = ServerConfig { served_model_names: vec!["spark".into(), "org/nemochonk-nano:latest".into()], ..server_config() };
+    let app = real(cfg, EngineOptions::default()).app;
+    let ask = async |path: &str| {
+        let (status, _, body) = call(&app, get(path)).await;
+        (status, serde_json::from_str::<Value>(&body).unwrap())
+    };
+    let list = ask("/v1/models").await.1;
+    for (path, at) in [("spark", 0), ("org/nemochonk-nano:latest", 1), ("org%2Fnemochonk-nano:latest", 1), ("org%2Fnemochonk-nano%3Alatest", 1)] {
+        let (status, mut v) = ask(&format!("/v1/models/{path}")).await;
+        // The second may have changed since.
+        v["created"] = list["data"][at]["created"].clone();
+        assert_eq!((status, &v), (StatusCode::OK, &list["data"][at]), "{path}");
+    }
+    for path in ["gpt-4o", "spark/2", "org", "org/nemochonk-nano", "SPARK"] {
+        let (status, v) = ask(&format!("/v1/models/{path}")).await;
+        assert_eq!((status, error_code(&v).as_str()), (StatusCode::NOT_FOUND, "model_not_found"), "{path}");
+        assert_eq!(v["error"]["param"], "model");
+        assert!(v["error"]["message"].as_str().unwrap().contains(&format!("{path:?}")), "{v}");
+    }
+}
+
+/// A path that is known, asked in a way it does not have, says which ways it has.
+#[tokio::test]
+async fn a_wrong_method_is_a_405_that_names_the_right_one() {
+    let app = app(None);
+    let ask = |method: &str, path: &str| Request::builder().method(method).uri(path).body(Body::empty()).unwrap();
+    for (method, path, allowed) in [
+        ("GET", "/v1/chat/completions", "POST"),
+        ("DELETE", "/v1/chat/completions?x=1", "POST"),
+        ("POST", "/v1/models", "GET,HEAD"),
+        ("DELETE", "/v1/models/spark", "GET,HEAD"),
+        ("POST", "/healthz", "GET,HEAD"),
+        ("PUT", "/metrics", "GET,HEAD"),
+    ] {
+        let (status, headers, body) = call(&app, ask(method, path)).await;
+        assert_eq!((status, code(&body).as_str()), (StatusCode::METHOD_NOT_ALLOWED, "method_not_supported"), "{method} {path}: {body}");
+        assert!(headers.iter().any(|(k, v)| k == "allow" && v == allowed), "{method} {path}: {headers:?}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["error"]["message"], format!("Not allowed to {method} on {}", path.split('?').next().unwrap()));
+    }
+    let (status, _, body) = call(&app, ask("HEAD", "/v1/models")).await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, ""));
+    // Whoever has no key does not learn what there is.
+    let guarded = self::app(Some("s3cret"));
+    for (method, path) in [("GET", "/v1/chat/completions"), ("POST", "/v1/models"), ("GET", "/v1/models/spark"), ("POST", "/v1/models/spark")] {
+        let (status, _, body) = call(&guarded, ask(method, path)).await;
+        assert_eq!((status, code(&body).as_str()), (StatusCode::UNAUTHORIZED, "invalid_api_key"), "{method} {path}");
+    }
+}
+
 #[tokio::test]
 async fn api_key_guards_the_api_but_not_health_or_metrics() {
     let app = app(Some("s3cret"));

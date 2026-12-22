@@ -83,6 +83,12 @@ impl ApiError {
         ApiError::new(StatusCode::NOT_FOUND, "invalid_request_error", "not_found", "unknown path")
     }
 
+    /// 405: the path is known, the method is not one it has. The answer's `Allow` header names those.
+    pub fn method_not_allowed(method: &str, path: &str) -> ApiError {
+        let message = format!("Not allowed to {method} on {path}");
+        ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "invalid_request_error", "method_not_supported", message)
+    }
+
     /// 413.
     pub fn request_too_large(limit: usize) -> ApiError {
         ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "invalid_request_error", "request_too_large", format!("the body exceeds {limit} bytes"))
@@ -140,7 +146,7 @@ mod tests {
 
     #[test]
     fn every_row_of_the_error_table_has_its_status_type_and_code() {
-        let rows: [(ApiError, u16, &str, &str); 13] = [
+        let rows: [(ApiError, u16, &str, &str); 14] = [
             (ApiError::invalid_json("x"), 400, "invalid_request_error", "invalid_json"),
             (ApiError::invalid_value("temperature", "x"), 400, "invalid_request_error", "invalid_value"),
             (ApiError::unsupported_parameter("response_format", "x"), 400, "invalid_request_error", "unsupported_parameter"),
@@ -149,6 +155,7 @@ mod tests {
             (ApiError::invalid_api_key(), 401, "authentication_error", "invalid_api_key"),
             (ApiError::model_not_found("gpt", &["a".into()]), 404, "invalid_request_error", "model_not_found"),
             (ApiError::not_found(), 404, "invalid_request_error", "not_found"),
+            (ApiError::method_not_allowed("GET", "/v1/completions"), 405, "invalid_request_error", "method_not_supported"),
             (ApiError::request_too_large(10), 413, "invalid_request_error", "request_too_large"),
             (ApiError::queue_full(), 429, "rate_limit_error", "queue_full"),
             (ApiError::internal("x"), 500, "server_error", "internal_error"),

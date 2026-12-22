@@ -8,7 +8,8 @@
 //! - `outbox`, `conn`: a stream's way to its client, and the client's connection — how a client
 //!   that left or stopped reading is noticed;
 //! - [`errors`]: the error table (§6.9); [`metrics`]: `/metrics` (§6.8);
-//! - here: routing, bearer authentication, `/healthz` (alias `/health`), `/v1/models`.
+//! - here: routing, bearer authentication, `/healthz` (alias `/health`), `/v1/models` and
+//!   `/v1/models/{id}`.
 //!
 //! Every accepted socket gets `TCP_NODELAY` (on by default) so an SSE event leaves as soon as it
 //! is written.
@@ -16,8 +17,8 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::extract::{Request, State};
-use axum::http::{header, HeaderMap, HeaderValue};
+use axum::extract::{Path, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, Method, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -306,12 +307,17 @@ pub fn router(state: AppState) -> Router {
     let limit = state.0.cfg.max_body_bytes;
     let api = Router::new()
         .route("/v1/models", get(models))
+        // A name can have slashes in it, which a client may send as they are.
+        .route("/v1/models/{*id}", get(model))
         .route("/v1/chat/completions", post(chat::chat_completions))
+        // Before the layer, so that this answer too is for those who have the key.
+        .method_not_allowed_fallback(method_not_allowed)
         .layer(middleware::from_fn_with_state(state.clone(), authenticate));
     Router::new()
         .route("/healthz", get(healthz))
         .route("/health", get(healthz))
         .route("/metrics", get(metrics_page))
+        .method_not_allowed_fallback(method_not_allowed)
         .merge(api)
         .fallback(|| async { ApiError::not_found() })
         .layer(axum::extract::DefaultBodyLimit::max(limit))
@@ -381,24 +387,36 @@ async fn healthz(State(s): State<AppState>) -> Response {
     (code, axum::Json(body)).into_response()
 }
 
+/// One of the served names. They all stand for the one model there is.
+fn model_json(s: &AppState, name: &str) -> Value {
+    let (info, cfg) = (s.0.engine.info(), &s.0.cfg);
+    json!({
+        "id": name, "object": "model", "created": chat::unix_now(), "owned_by": "sparkplug",
+        "max_model_len": info.max_context,
+        "x_sparkplug": {"arch": info.arch.name(), "recipe": info.recipe.name(), "artifact_uuid": cfg.artifact_uuid,
+                        "mtp_k": cfg.mtp_k, "residency": cfg.residency, "max_concurrency": cfg.max_concurrency,
+                        "runtime_profile": info.runtime_profile.resolved.name(),
+                        "runtime_profile_requested": info.runtime_profile.requested.name()}
+    })
+}
+
 async fn models(State(s): State<AppState>) -> axum::Json<Value> {
-    let info = s.0.engine.info();
-    let cfg = &s.0.cfg;
-    let data: Vec<Value> = cfg
-        .served_model_names
-        .iter()
-        .map(|name| {
-            json!({
-                "id": name, "object": "model", "created": chat::unix_now(), "owned_by": "sparkplug",
-                "max_model_len": info.max_context,
-                "x_sparkplug": {"arch": info.arch.name(), "recipe": info.recipe.name(), "artifact_uuid": cfg.artifact_uuid,
-                                "mtp_k": cfg.mtp_k, "residency": cfg.residency, "max_concurrency": cfg.max_concurrency,
-                                "runtime_profile": info.runtime_profile.resolved.name(),
-                                "runtime_profile_requested": info.runtime_profile.requested.name()}
-            })
-        })
-        .collect();
+    let data: Vec<Value> = s.0.cfg.served_model_names.iter().map(|name| model_json(&s, name)).collect();
     axum::Json(json!({"object": "list", "data": data}))
+}
+
+/// `GET /v1/models/{id}`: the entry of one name.
+async fn model(State(s): State<AppState>, Path(id): Path<String>) -> Response {
+    let served = &s.0.cfg.served_model_names;
+    if served.contains(&id) {
+        axum::Json(model_json(&s, &id)).into_response()
+    } else {
+        ApiError::model_not_found(&id, served).into_response()
+    }
+}
+
+async fn method_not_allowed(method: Method, uri: Uri) -> ApiError {
+    ApiError::method_not_allowed(method.as_str(), uri.path())
 }
 
 async fn metrics_page(State(s): State<AppState>) -> Response {
