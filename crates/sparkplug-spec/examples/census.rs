@@ -93,7 +93,7 @@ fn drafts(c: &Census) {
 
 /// The two fits of main's timed steps.
 fn fits() -> [(&'static str, BatchCosts); 2] {
-    [("the line of batches", BatchCosts::device()), ("the line of whole steps", BatchCosts::measured())]
+    [("the batch fit", BatchCosts::device()), ("the line", BatchCosts::measured())]
 }
 
 /// E-M3: what the rows of a window share.

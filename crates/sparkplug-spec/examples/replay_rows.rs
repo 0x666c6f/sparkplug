@@ -11,9 +11,9 @@
 //! The texts are those of `replay_corpus`, grouped by what a request asks for; requests made of the
 //! repository are cut at 384 tokens, and what the model itself wrote is taken whole. How often drafts are
 //! right is counted, but for the MTP drafter's: it has two stand-ins, one as good on every text and one
-//! fitted to the baseline's logs, which is better where the text copies itself. Every time is one of the
-//! two lines through what main has timed, so tokens per second, of all streams together, are `[ESTIMATE]`.
-//! `--seed N` redraws the stand-ins.
+//! fitted to the baseline's logs, which is better where the text copies itself. Every time goes by one of the
+//! two fits to what main has timed, the batch fit or the line (docs/V2_SPEC_TREE.md §2.6), so tokens per
+//! second, of all streams together, are `[ESTIMATE]`. `--seed N` redraws the stand-ins.
 use std::process::ExitCode;
 
 use sparkplug_spec::batch::{Ask, BatchConfig, BatchCosts, Coordinator, Depth, Plan};
@@ -124,7 +124,7 @@ fn print(all: &[Scenario], whole: bool, seed: u64, threads: usize) {
             }
         })
         .collect();
-    let fits = [("the line of batches", BatchCosts::device()), ("the line of whole steps", BatchCosts::measured())];
+    let fits = [("the batch fit", BatchCosts::device()), ("the line", BatchCosts::measured())];
     let stand_ins = [("as the logs of the baseline have it", StandIn::FITTED), ("as good on every text", StandIn::LIVE)];
     let mut runs = vec![];
     for (_, costs) in fits {

@@ -319,6 +319,7 @@ fn print_estimates(measured: &Measured<'_>, tok: &str, k: usize, mtp: &MtpAlone)
         println!("| {kind} | `{name}` | {:.1} | {} | {} | {every:.1} |", t.mtp.tok_s(), side(&t.device), side(&t.full));
     }
     print_fitted(measured, tok, k);
+    print_grounded(measured, k);
     println!("\n## Tokenizer `{tok}`: by kind of text\n");
     let measure = |k| format!("K ≤ {k}: tokens per step at every match [MEASURED-CPU-REPLAY] | with MTP, tokens per step [ESTIMATE] | tok/s [ESTIMATE]");
     println!("| kind | scenarios | {} | {} |", measure(on_device(k)), measure(k));
@@ -365,6 +366,30 @@ fn print_fitted(measured: &Measured<'_>, tok: &str, k: usize) {
         mean(&|t| t.device.fitted.tok_s()),
         mean(&|t| t.full.fitted.tok_s()),
         mean(&|t| t.mtp_fitted.tok_s()),
+    );
+}
+
+/// What E-M2 of ADR-012 asks: whether lookup drafts bring 10 % over grounded work, less than 3 % being a no.
+fn print_grounded(measured: &Measured<'_>, k: usize) {
+    /// Edits of code, an answer that quotes, the arguments of a tool, and what of the model's own is like them.
+    const GROUNDED: [&str; 7] = ["edit-rs", "blocks-rs", "chat-rename", "chat-follow-up", "chat-quote", "json-edits", "answer-json"];
+    let of: Vec<_> = measured.iter().filter(|m| GROUNDED.contains(&m.0)).collect();
+    if of.is_empty() {
+        return;
+    }
+    let gain = |rates: fn(&Totals) -> (f64, f64)| {
+        let over = |t: &Totals| rates(t).0 / rates(t).1;
+        100.0 * (geomean(of.iter().map(|m| over(&m.2))) - 1.0)
+    };
+    let says = |k: usize, fitted: f64, most: f64| {
+        let verdict = if fitted >= 10.0 { "GO" } else { ["between the two bars", "NO-GO"][usize::from(fitted < 3.0)] };
+        format!("K ≤ {k} {fitted:+.1} % (at most {most:+.1} %), {verdict}")
+    };
+    println!(
+        "\nE-M2, GO from +10 % and NO-GO below +3 %, the geometric mean over {} [ESTIMATE]: {}; {}.",
+        of.iter().map(|m| format!("`{}`", m.0)).collect::<Vec<_>>().join(", "),
+        says(on_device(k), gain(|t| (t.device.fitted.tok_s(), t.mtp_fitted.tok_s())), gain(|t| (t.device.beside.tok_s(), t.mtp.tok_s())),),
+        says(k, gain(|t| (t.full.fitted.tok_s(), t.mtp_fitted.tok_s())), gain(|t| (t.full.beside.tok_s(), t.mtp.tok_s()))),
     );
 }
 

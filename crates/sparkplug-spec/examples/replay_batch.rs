@@ -9,11 +9,10 @@
 //!
 //! The requests are those of `replay_corpus`, cut at 384 tokens: one of every scenario in turn, or
 //! those of one kind of text. A drafter is forgotten between two of them. How often drafts are right
-//! is counted; every time is a model's, so tokens per second are `[ESTIMATE]`: of the two lines through
-//! what main has timed, the one fitted to batches of 2 to 8 streams (`BatchCosts::device`) and the one of
-//! whole steps (`BatchCosts::measured`; docs/V2_SPEC_TREE.md §2.6 has both). `--seed N` redraws the
-//! simulated MTP drafter, and `--fitted` takes the one that is as good at copies as the baseline's logs
-//! have it.
+//! is counted; every time goes by one of the two fits to what main has timed (docs/V2_SPEC_TREE.md §2.6),
+//! so tokens per second are `[ESTIMATE]`: the batch fit (`BatchCosts::device`), to batches of 2 to 8
+//! streams, and the line (`BatchCosts::measured`), through whole steps. `--seed N` redraws the simulated
+//! MTP drafter, and `--fitted` takes the one that is as good at copies as the baseline's logs have it.
 use std::process::ExitCode;
 
 use sparkplug_spec::batch::{Ask, BatchConfig, BatchCosts, Coordinator, Depth, Entry, Packing, Plan};
@@ -134,7 +133,7 @@ fn print(all: &[Scenario], mtp: StandIn, threads: usize) {
     let mut requests = vec![traffic(&all.iter().collect::<Vec<_>>(), 400, BUDGET)];
     requests.extend(kinds.iter().map(|k| traffic(&all.iter().filter(|s| s.kind == *k).collect::<Vec<_>>(), 160, BUDGET)));
 
-    let costs = [("the line of batches", BatchCosts::device()), ("the line of whole steps", BatchCosts::measured())];
+    let costs = [("the batch fit", BatchCosts::device()), ("the line", BatchCosts::measured())];
     let mut runs = vec![];
     for (_, costs) in costs {
         for streams in STREAMS {

@@ -12,9 +12,9 @@
 //! that an earlier file answers too, alike or not. Requests made of the repository are cut at 1,024 tokens.
 //!
 //! What came of a prediction is counted, and so is what lookup drafts are accepted with. The MTP drafter
-//! has a stand-in that is fitted to the baseline's logs, and every time is one of the two lines through what
-//! main has timed: tokens per second, of all streams together, are `[ESTIMATE]`. `--seed N` redraws the
-//! stand-in.
+//! has a stand-in that is fitted to the baseline's logs, and every time goes by one of the two fits to what
+//! main has timed, the batch fit or the line (docs/V2_SPEC_TREE.md §2.6): tokens per second, of all streams
+//! together, are `[ESTIMATE]`. `--seed N` redraws the stand-in.
 use std::process::ExitCode;
 
 use sparkplug_spec::batch::{Ask, BatchConfig, BatchCosts, Coordinator, Depth, Plan};
@@ -113,7 +113,7 @@ fn places(s: &Scenario, budget: usize, mtp: StandIn) -> [f64; 3] {
 
 fn print(all: &[Scenario], whole: bool, seed: u64, threads: usize) {
     let budget = if whole { usize::MAX } else { BUDGET };
-    let fits = [("the line of batches", BatchCosts::device()), ("the line of whole steps", BatchCosts::measured())];
+    let fits = [("the batch fit", BatchCosts::device()), ("the line", BatchCosts::measured())];
     let mut runs = vec![];
     for (_, costs) in fits {
         for of in all {
@@ -143,7 +143,7 @@ fn print(all: &[Scenario], whole: bool, seed: u64, threads: usize) {
     }
     let places = each(all, threads, Scenario::tokens, |s| places(s, budget, StandIn::FITTED.seeded(seed)));
     table(
-        "Where a prediction is put: tokens per second of one stream, steps on the line of whole steps [ESTIMATE]",
+        "Where a prediction is put: tokens per second of one stream, steps on the line [ESTIMATE]",
         &["", "no prediction", "in front of the prompt, like any text", "as what comes next"],
     );
     for (s, [none, text, next]) in all.iter().zip(places) {
