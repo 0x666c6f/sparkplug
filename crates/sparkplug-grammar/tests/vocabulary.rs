@@ -288,4 +288,6 @@ fn an_index_takes_any_vocabulary() {
     let mut mask = [u64::MAX];
     assert_eq!(twins.mask(&mut state, &mut mask), Allowed { tokens: 2, end: false });
     assert_eq!((mask, twins.bytes(1), twins.bytes(3), twins.bytes(u32::MAX)), ([0b101], &b"x"[..], &b""[..], &b""[..]));
+    let tokens = mask_tokens(&mask);
+    assert!(tokens.clone().eq([0, 2]) && tokens.eq([0, 2]));
 }

@@ -48,8 +48,9 @@ pub fn mask_has(mask: &[u64], token: u32) -> bool {
     mask[token as usize / 64] >> (token % 64) & 1 != 0
 }
 
-/// The tokens of a mask, ascending.
-pub fn mask_tokens(mask: &[u64]) -> impl Iterator<Item = u32> + '_ {
+/// The tokens of a mask, ascending. The iterator can be cloned, for a sampler that goes through its
+/// candidates more than once.
+pub fn mask_tokens(mask: &[u64]) -> impl Iterator<Item = u32> + Clone + '_ {
     mask.iter().enumerate().flat_map(|(i, word)| {
         let rest = |w: &u64| Some(w & (w - 1)).filter(|w| *w != 0);
         std::iter::successors(Some(*word).filter(|w| *w != 0), rest).map(move |w| i as u32 * 64 + w.trailing_zeros())
