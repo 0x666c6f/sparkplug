@@ -13,7 +13,7 @@ carries it, unless it says otherwise, and every deviation names the code that ca
 | Gate | Result |
 |---|---|
 | G-X1 | passes: 32 of 32 prompts identical |
-| G-D1 | passes: 112.8 tok/s including TTFT against 110 (decode 113.2), on the baseline's c1 prompt, where the baseline makes 92.94 |
+| G-D1 | passes: 112.8 tok/s including TTFT against 110 (decode 113.2), on the baseline's c1 prompt, where the baseline makes 92.94. At a host load of 4–6; on a fully busy host it made 105.6 (§1) |
 | G-D2 | passes: 107.9 tok/s against 79.74 |
 | G-Q1 | passed on 4c5d14a: 290 of 300 against the baseline's 289, exact McNemar p = 1.0 (through the server); not repeated since |
 | G-Q2 | not run: it needs the baseline's three `spark-real-bench` runs, which do not exist |
@@ -66,14 +66,19 @@ host's load is the one-minute average before and after each run.
 - G-X1 ran as `bench --suite exactness`, which runs the full head whatever the flags say.
 - G-P1 and G-P2 ran as `bench --suite prefill --warm-passes 4`.
 
-**The host's load.** The CPU and the GPU share one memory, so other work on the host slows a run, and the
-prefill gates have the least room for it:
+**The host's load.** The CPU and the GPU share one memory, so other work on the host slows a run. The verdicts
+above hold for the loads beside them, and not for a fully busy host:
 
+- **At a load of 20–22** (as many runnable tasks as cores) the same device code, built from 314c9ad, **failed**
+  G-D1 with 105.6 tok/s, G-P1 with 1.792 s and G-P2 with 2.440 s. G-D0 passed with 64.8 decode tok/s.
+- That is the host and not the code. Under such a load (17–24) the build ran in turn with 534ef7c, the commit
+  this work started from. On G-D1's protocol the medians of nine warm passes were 111.9 against 102.1 tok/s. Cold
+  prefill took 1.841 and 1.875 s against 1.908 and 1.923 s for G-P1, and 2.524 and 2.649 s against 2.553 and
+  2.624 s for G-P2.
 - 3abf9e1 passed G-D1 (110.6 tok/s at load 6.5 → 7.8), G-D2 (109.3 at load 4.9) and G-D0 (70.9 decode tok/s
   at load 4.2). While compile jobs ran, at load 3.6 → 6.2, it **failed** G-P1 with 1.714 s and G-P2 with
-  2.445 s.
-- That was the host. 534ef7c, run in turn with 3abf9e1 under the same jobs, needed 1.761 and 1.779 s for
-  G-P1 and 2.307 and 2.463 s for G-P2, against 1.684 and 1.896 s and 2.320 and 2.592 s.
+  2.445 s. In turn with it, 534ef7c needed 1.761 and 1.779 s for G-P1 and 2.307 and 2.463 s for G-P2, against
+  1.684 and 1.896 s and 2.320 and 2.592 s.
 - On a quiet host (load 1.2–1.5) the prefill of a011a9b took 1.640–1.653 s and 2.261–2.284 s.
 
 The last commits do not change what a cold prefill does, apart from its end: since 34c2c3f the prompt's
@@ -325,9 +330,10 @@ of it.
 | `k_router_gate` and `k_router_select` (K05, beside the mixer) | 60.0 | 0.4 | 0.03 | 0.11 |
 | the rest (K13's collect, order and rescore, K14, K01) | 12.0 | — | 0.14 | 0.09 |
 
-Read the K03 row together with the experts': their sum went from 12.97 to 12.71 ms. In a GDP block with
-experts the side lane now ends about 11 µs before the mixer lane on average, so most of what was charged
-to the experts is charged to the matrices that run beside them.
+Read the K03 row together with the experts': their sum went from 12.97 to 12.71 ms. The mixer lane no longer
+waits for the experts at the join. The side lane ends about 11 µs before it in a GDP block with experts, and
+about 100 µs before it in an attention block, on average. So most of what was charged to the experts is
+charged to the matrices that run beside them.
 
 | Block of the trunk (blocks a step), mean | 534ef7c | 4546809 | 110b3c2 |
 |---|---:|---:|---:|
@@ -579,8 +585,9 @@ tokens a step in all:
 | the mixer lane and the expert lane on half the SMs each, at 8 slots | the step went from 62 to 74 ms |
 
 **The margin of G-D1.** 112.8 tok/s is 2.269 s for 256 tokens, and 110 tok/s is 2.327 s. That leaves 58 ms over
-about 121 steps, 0.48 ms a step, or 2.5%. The gate ran at a host load of 4–6. The runs in turn on a busier
-host (load 11–16) had medians of 114.0 tok/s, and the best single pass made 116.8.
+about 121 steps, 0.48 ms a step, or 2.5%. The gate ran at a host load of 4–6. In the runs in turn on a busier
+host (load 11–16) the median was 114.0 tok/s, and the best single pass made 116.8. A fully busy host takes
+more than the margin (§1).
 
 **What is left** in the c1 step:
 
@@ -591,6 +598,10 @@ host (load 11–16) had medians of 114.0 tok/s, and the best single pass made 11
   the memory busy, and the blocks with experts already stream at 88% of its rate. Not built.
 - **L2, sparse W2 for the drafter's experts.** It needs a second copy of their weights in the artifact
   (855.6 MB), which the stock file does not carry. SPEC's estimate is 0.13 ms a step.
+- **The mixer lane of the attention blocks.** For the last 100 µs of each of the eight blocks it streams the
+  shared expert alone, after the experts' lane has finished. Nothing of it can move to the other lane,
+  because every kernel in it reads the result of the one before. What would shorten it is a faster chain of
+  small attention kernels.
 - **Draft 0's experts beside its attention.** They read one row of the drafter's window pass, the commit
   row, so they wait for the whole pass. Knowing that row before the pass would give about 80 µs, 0.4%
   `[ESTIMATE]`.

@@ -106,9 +106,10 @@ the projections below and what M1 measures.
 ### 1.4 Graphs, staging and kernel profiling
 
 - **Per-batch-size step graphs.** Every step shape has a graph of its own, captured the first time the
-  shape runs: one for every batch size B = 1 … 8, without padding rows. An entry makes `--mtp-k` drafts
-  (2) in programs of up to three entries and one draft in larger ones
-  ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), with the measurements behind the rule).
+  shape runs: one for every batch size B = 1 … 8, without padding entries. An entry with fewer drafts than
+  the program's window pads its own rows. An entry makes `--mtp-k` drafts (2) in programs of up to three
+  entries and one draft in larger ones ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), with the measurements
+  behind the rule).
 - **MTP verification graph per draft length L.** A window of `1 + L` rows is a step shape too, so short
   drafts do not pay for unused rows ([ARCHITECTURE.md](ARCHITECTURE.md) §9.3).
 - **The rows of several slots: `entry_rows`.** The kernels that touch a slot's state (K01, K05, K09,

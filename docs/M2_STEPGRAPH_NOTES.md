@@ -16,7 +16,7 @@ pass. The step on the device uses two of the levers:
 
 L2 is not in the step because the stock artifact carries no sparse copy. L4 is not in it because a replayed
 graph gains nothing from the fused entry points (§6). The engine captures its step graphs itself, one a
-step shape, with one entry a decoding slot and no padding ([CUDA_KERNELS.md](CUDA_KERNELS.md) §1.4). It
+step shape, with one entry a decoding slot and no padding entries ([CUDA_KERNELS.md](CUDA_KERNELS.md) §1.4). It
 does not drive the control memory, graph keys and graph table of §2, and their graph sizes 1, 2, 4 and 8
 are not the engine's. The rest of this document describes the parts as they were built.
 

@@ -10,8 +10,9 @@ are already in the order the kernels read them, a decode step that is a single C
 continuous batching for a single user's concurrent requests, and an OpenAI-compatible HTTP server in
 front.
 
-> **Status (2026-12-22): the tok/s and TTFT gates of M1 and M2 pass on a DGX Spark.** Measured with the
-> stock model ([docs/M2_NOTES.md](docs/M2_NOTES.md)):
+> **Status (2026-12-22): the tok/s and TTFT gates of M1 and M2 pass on a DGX Spark** whose CPUs are not busy
+> with other work (they share the memory with the GPU). Measured with the stock model
+> ([docs/M2_NOTES.md](docs/M2_NOTES.md)):
 >
 > - one stream, temperature 0: **112.8 tok/s** including TTFT (gate 110, baseline 92.94);
 > - cold prefill of 5,960 tokens: TTFT 1.644 s (gate 1.703 s, baseline 1.811 s);
