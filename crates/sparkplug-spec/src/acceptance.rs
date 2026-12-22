@@ -86,10 +86,16 @@ pub struct Priors(pub [f32; Kind::COUNT]);
 
 impl Priors {
     /// The rates of the replay corpus, every scenario with the same weight, as
-    /// `examples/tune_lookup.rs` prints them (docs/V2_LOOKUP_ACCEPTANCE.md §5.4); where it saw too
+    /// `examples/tune_lookup.rs` counts them (docs/V2_LOOKUP_ACCEPTANCE.md §5.4); where it saw too
     /// few drafts of a kind, a value between those beside it. Fitted without the kind of text they
-    /// are used on they do as well. Rows are the marks new, copied and changed; columns the buckets
-    /// of match length 1, 2, 3–4, 5–8, 9–16, 17–32, 33 and more.
+    /// are used on they do as well.
+    ///
+    /// They were counted with 32 occurrences examined per order. With the default of 8 some of
+    /// those that depend on the agreement come out a little lower, which moves no scenario by more
+    /// than 0.2 tok/s.
+    ///
+    /// Rows are the marks new, copied and changed; columns the buckets of match length 1, 2, 3–4,
+    /// 5–8, 9–16, 17–32, 33 and more.
     pub const CORPUS: Priors = Priors::of(
         [
             // One occurrence, or a draft after the first.
