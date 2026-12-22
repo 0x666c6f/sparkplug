@@ -424,6 +424,14 @@ async fn note_caller(req: Request, next: Next) -> Response {
 
 /// The HTTP application.
 pub fn router(state: AppState) -> Router {
+    router_with(state, Router::new())
+}
+
+/// [`router`] with routes of the program that runs the server beside its own. They get what every route
+/// has: the limit on the size of a body, an answer when a handler panics, and `Connection: close` once the
+/// server shuts down. `--api-key` does not hold for them: they ask for a key themselves if they want one.
+/// Panics if one of their paths is taken. A fallback of theirs is never asked.
+pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
     let limit = state.0.cfg.max_body_bytes;
     let answers = Router::new()
         .route("/v1/chat/completions", post(chat::chat_completions))
@@ -449,6 +457,7 @@ pub fn router(state: AppState) -> Router {
         .route("/openapi.json", openapi::route())
         .method_not_allowed_fallback(method_not_allowed)
         .merge(api)
+        .merge(extra)
         .fallback(|| async { ApiError::not_found() })
         .layer(axum::extract::DefaultBodyLimit::max(limit))
         .layer(middleware::from_fn(own_up))
@@ -469,6 +478,17 @@ pub async fn serve(
     state: AppState,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
+    serve_with(listener, state, Router::new(), shutdown).await
+}
+
+/// [`serve`] for [`router_with`]. A response of one of the `extra` routes that has no end of its own holds up
+/// the shutdown until it is broken off: it has to end by itself once the engine drains.
+pub async fn serve_with(
+    listener: tokio::net::TcpListener,
+    state: AppState,
+    extra: Router<AppState>,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
     response_format::prepare(&state);
     let closing = Arc::new(OnceLock::new());
     let listener = conn::Accept { listener, cfg: state.0.cfg.clone(), counters: state.0.conn.clone(), closing: closing.clone() };
@@ -476,7 +496,8 @@ pub async fn serve(
         shutdown.await;
         let _ = closing.set(tokio::time::Instant::now());
     };
-    axum::serve(listener, router(state).into_make_service_with_connect_info::<conn::Conn>()).with_graceful_shutdown(shutdown).await
+    let app = router_with(state, extra);
+    axum::serve(listener, app.into_make_service_with_connect_info::<conn::Conn>()).with_graceful_shutdown(shutdown).await
 }
 
 /// A server that is shutting down answers, and says that the connection ends with that: what a client

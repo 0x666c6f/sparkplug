@@ -17,7 +17,7 @@ use sparkplug_core::ids::TokenId;
 use sparkplug_core::testing::CallFilter;
 use sparkplug_core::{Engine, Event, GenerateRequest, Generation, Health, Rejected, StreamDecoder, Tokenizer};
 use sparkplug_format::Tekken;
-use sparkplug_server::{router, AppState, Grammar, Outcome, ServerConfig, TokenSource};
+use sparkplug_server::{metrics, router, router_with, serve_with, AppState, Grammar, Outcome, ServerConfig, TokenSource};
 
 /// The endpoints that take a body.
 const POSTED: [&str; 5] = ["/v1/chat/completions", "/v1/completions", "/v1/responses", "/tokenize", "/detokenize"];
@@ -890,4 +890,61 @@ async fn accepted_sockets_get_tcp_nodelay() {
     server.await.unwrap().unwrap();
     assert!(last.contains("sparkplug_http_connections_total 2\n"), "{last}");
     assert!(last.contains("sparkplug_http_connections_nodelay_total 2\n"), "{last}");
+}
+
+/// What the program around the server serves beside the API is served like the API, but for the key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extra_routes_get_what_every_route_has() {
+    use axum::extract::State;
+    use axum::routing::{get as on_get, post as on_post};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn bug() -> &'static str {
+        panic!("a secret")
+    }
+    let extra = axum::Router::new()
+        .route("/extra", on_get(|State(s): State<AppState>| async move { s.config().max_body_bytes.to_string() }))
+        .route("/extra/size", on_post(|body: String| async move { body.len().to_string() }))
+        .route("/extra/bug", on_get(bug))
+        .fallback(|| async { "a fallback of its own" });
+    let rig = real(ServerConfig { api_key: Some("s3cret".into()), max_body_bytes: 64, ..server_config() }, EngineOptions::default());
+    let app = router_with(rig.state.clone(), extra.clone());
+    let post = |body: usize| Request::post("/extra/size").body(Body::from("x".repeat(body))).unwrap();
+
+    let (status, headers, body) = call(&app, get("/extra")).await;
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "64"), "no key is asked for");
+    assert!(headers.iter().all(|(name, _)| name != "connection"), "{headers:?}");
+    assert_eq!(call(&app, post(64)).await.2, "64");
+    assert_eq!(call(&app, post(65)).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+    let (status, _, body) = call(&app, get("/extra/bug")).await;
+    assert_eq!((status, code(&body).as_str(), body.contains("secret")), (StatusCode::INTERNAL_SERVER_ERROR, "internal_error", false), "{body}");
+    // The server's own are as they were.
+    let (status, _, body) = call(&app, get("/nowhere")).await;
+    assert_eq!((status, code(&body).as_str()), (StatusCode::NOT_FOUND, "not_found"), "{body}");
+    assert_eq!(call(&app, get("/v1/models")).await.0, StatusCode::UNAUTHORIZED);
+
+    // Over a connection, and once the server is on its way out.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve_with(listener, rig.state.clone(), extra, async move {
+        let _ = stopped.await;
+    }));
+    let engine = rig.engine.clone();
+    tokio::task::spawn_blocking(move || engine.drain(Duration::ZERO)).await.unwrap().unwrap();
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    s.write_all(format!("GET /extra HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes()).await.unwrap();
+    let mut answer = String::new();
+    tokio::time::timeout(STUCK, s.read_to_string(&mut answer)).await.expect("the connection ends with the answer").unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200 ") && answer.contains("\r\nconnection: close\r\n") && answer.ends_with("\r\n\r\n64"), "{answer}");
+    let _ = stop.send(());
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn the_text_of_metrics_can_be_had_without_a_request() {
+    let rig = real(server_config(), EngineOptions::default());
+    let (_, _, page) = call(&rig.app, get("/metrics")).await;
+    let names = |text: &str| text.lines().map(|l| l.rsplit_once(' ').unwrap().0.to_owned()).collect::<Vec<_>>();
+    assert!(names(&page).len() > 100, "{page}");
+    assert_eq!(names(&metrics::render(&rig.state)), names(&page));
 }

@@ -163,8 +163,8 @@ fn label(v: &str) -> String {
     v.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n")
 }
 
-/// The whole exposition.
-pub(crate) fn render(s: &AppState) -> String {
+/// The whole exposition: the text that `/metrics` answers with.
+pub fn render(s: &AppState) -> String {
     let (e, cfg, m) = (s.engine(), s.config(), s.metrics());
     // Before the engine's own series: a page without active requests has in those what each of them left.
     let st = e.stats();
