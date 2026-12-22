@@ -112,9 +112,13 @@ impl Machine {
 }
 
 /// Whether this process may open `path` for `mode` (`access(2)`: nothing is opened).
-fn may(path: &Path, mode: libc::c_int) -> bool {
+fn access(path: &Path, mode: libc::c_int) -> std::io::Result<()> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
     // SAFETY: `path` is a NUL-terminated string that outlives the call.
-    CString::new(path.as_os_str().as_bytes()).is_ok_and(|path| unsafe { libc::access(path.as_ptr(), mode) } == 0)
+    match unsafe { libc::access(path.as_ptr(), mode) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
 }
 
 /// The artifact as `serve` has it before there is a backend: checked and mapped, not read.
@@ -241,7 +245,7 @@ fn driver(machine: &Machine, e: &EngineArgs, declared: Option<&Result<ArchId>>) 
         if !path.exists() {
             return fail(format!("{found}, but /{node} is missing")).advise("create the device files: sudo nvidia-modprobe -u -c=0").data(data);
         }
-        if !may(&path, libc::R_OK | libc::W_OK) {
+        if access(&path, libc::R_OK | libc::W_OK).is_err() {
             return fail(format!("{found}, but this user may not open /{node}"))
                 .advise(format!("give the user `serve` runs as access to it: ls -l /{node} shows its mode and group"))
                 .data(data);
@@ -283,7 +287,7 @@ fn cached(map: &[u8]) -> std::io::Result<u64> {
 fn cache_is_visible(path: &Path) -> bool {
     // SAFETY: geteuid takes nothing and cannot fail.
     let me = unsafe { libc::geteuid() };
-    me == 0 || std::fs::metadata(path).is_ok_and(|m| m.uid() == me) || may(path, libc::W_OK)
+    me == 0 || std::fs::metadata(path).is_ok_and(|m| m.uid() == me) || access(path, libc::W_OK).is_ok()
 }
 
 /// How much of the weights a start finds in memory. `None`: the kernel does not tell.
@@ -462,6 +466,24 @@ fn memory(machine: &Machine, a: &ServeArgs, m: Option<&Model>) -> Check {
     Check::new(NAME, status, detail).advise(advice).data(data)
 }
 
+/// Whether the flight recorder could have its file: `serve` creates it, or empties the one that is there.
+/// Doctor does neither.
+fn trace_out(path: &Path) -> Check {
+    let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let writable = match path.metadata() {
+        Ok(m) if m.is_dir() => Err(std::io::Error::from_raw_os_error(libc::EISDIR)),
+        Ok(_) => access(path, libc::W_OK),
+        Err(_) => access(folder, libc::W_OK | libc::X_OK),
+    };
+    let shown = path.display();
+    match writable {
+        Ok(()) => Check::new("trace_out", Status::Ok, format!("{shown} can be written")),
+        Err(e) => Check::new("trace_out", Status::Fail(IO), format!("{shown}: {e}"))
+            .advise("--trace-out must name a file that the user `serve` runs as can create or write"),
+    }
+    .data(json!({"path": path}))
+}
+
 /// Whether `serve` could listen: binds the address and lets it go.
 fn port(host: &str, port: u16) -> Check {
     use std::io::ErrorKind::{AddrInUse, PermissionDenied};
@@ -485,7 +507,8 @@ fn examine(machine: &Machine, a: &ServeArgs) -> Vec<Check> {
     let declared = a.artifact.as_deref().map(model::declared_arch);
     let (artifact, model) = artifact(a);
     let m = model.as_ref();
-    let mut checks = vec![port(&a.host, a.port), driver(machine, &a.engine, declared.as_ref()), artifact];
+    let mut checks = Vec::from_iter(a.engine.trace_out.as_deref().map(trace_out));
+    checks.extend([port(&a.host, a.port), driver(machine, &a.engine, declared.as_ref()), artifact]);
     let seen = m.filter(|m| cache_is_visible(&m.path));
     if let Some(m) = m {
         checks.push(page_cache(seen.and_then(|m| cached(m.payload()).ok()), m.payload().len() as u64));

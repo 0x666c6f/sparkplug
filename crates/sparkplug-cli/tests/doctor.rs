@@ -101,6 +101,8 @@ fn doctor_ends_with_the_exit_code_of_serve() {
         (vec![s(good), "--residency", "hybrid"], 4, "driver"),
         (vec![s(&dense_fixture().artifact), "--backend", "cuda"], 4, "driver"),
         (vec![s(&junk), "--port", &port], 6, "port"),
+        (vec![s(good), "--trace-out", "/no/such/folder/trace.jsonl"], 6, "trace_out"),
+        (vec![s(good), "--trace-out", s(dir.path())], 6, "trace_out"),
         (vec![s(good), "--port", &port], 6, "port"),
         (vec![s(good), "--host", "203.0.113.7"], 6, "port"),
     ];
@@ -116,11 +118,34 @@ fn doctor_ends_with_the_exit_code_of_serve() {
         let first = v["checks"].as_array().unwrap().iter().find(|c| c["status"] == "fail").unwrap();
         assert_eq!(first["check"], failing, "{args:?}: {v}");
     }
-    for flags in [["--max-concurrency", "17"], ["--served-model-name", "two words"]] {
+    let ranges = [
+        ["--max-concurrency", "17"],
+        ["--max-context", "10"],
+        ["--max-prefill-rows", "0"],
+        ["--max-prefill-rows", "8193"],
+        ["--queue-capacity", "0"],
+        ["--served-model-name", "two words"],
+    ];
+    for flags in ranges {
         for command in ["doctor", "serve"] {
-            assert_eq!(code(&run(&[&[command, s(good)], &flags[..]].concat())), 2, "{command} {flags:?}: the flags are serve's, with their ranges");
+            let o = run(&[&[command, s(good)], &flags[..]].concat());
+            assert_eq!((code(&o), stderr(&o).contains(flags[0])), (2, true), "{command} {flags:?}: {}", stderr(&o));
         }
     }
+}
+
+/// `serve` makes the file of --trace-out, or empties it. Doctor only looks.
+#[test]
+fn the_trace_file_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (new, old) = (dir.path().join("new.jsonl"), dir.path().join("old.jsonl"));
+    std::fs::write(&old, "a record").unwrap();
+    for file in [&new, &old] {
+        let (exit, v) = doctor(&[s(&fixture().artifact), "--port", "0", "--trace-out", s(file)]);
+        assert_eq!((exit, check(&v, "trace_out")["status"].as_str()), (0, Some("ok")), "{v}");
+    }
+    assert!(!new.exists());
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), "a record");
 }
 
 /// More than any machine has: said, and not tried.
