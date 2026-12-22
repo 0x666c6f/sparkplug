@@ -20,36 +20,42 @@ constexpr uint32_t kRescoreGrid = 128;              /* blocks per activation row
 constexpr uint32_t kMaxGroups = SPK_M2_SCREEN_MAX_D / 32u;
 constexpr uint32_t kK03SmemLimit = 98304;           /* k03_linear.cu kSmemLimit */
 constexpr uint32_t kU4Warps = 24, kU4Blocks = 96;   /* k03_linear.cu launch_u4 */
-constexpr uint32_t kU4MaxRows = 4;                  /* k03_linear.cu: rows of a window on the 4-bit path */
 constexpr uint32_t kU4MaxKs = 12;                   /* its largest column split */
-
-/* Element m of a per-row pointer array of the kernel parameters, by selection: an index that is
- * not a compile-time constant would make nvcc copy the whole parameter struct to local memory. */
-template <class T>
-__device__ __forceinline__ T row_of(const T (&arr)[kRows], uint32_t m) {
-  static_assert(kRows == 4, "row_of selects among four rows");
-  return m == 0u ? arr[0] : m == 1u ? arr[1] : m == 2u ? arr[2] : arr[3];
-}
 
 /* ---- exact logits: the device full head's arithmetic ------------------------------------------ */
 
 struct RescoreP {
   const uint8_t* head;             /* INT4G32_T16 tiles */
   uint64_t stride;                 /* bytes per tile */
-  const uint16_t* x[kRows];
-  const uint32_t* count[kRows];    /* n per row: L1's (const uint32_t*)maxima[m], K13's &ctl->cand_count[m] */
-  const uint32_t* ids[kRows];
-  float* logits[kRows];            /* cand_logits row starts */
+  const uint16_t* x;               /* row m at m · x_stride */
+  const uint32_t* count;           /* candidates of row m: element m mod entry_rows of entry m / entry_rows */
+  const uint32_t* ids;             /* row m at m · cand_stride, as are the logits */
+  float* logits;
+  SpkStepCtl* fault;               /* or NULL: entry e's at e · fault_stride gets NUMERIC_FAULT on a non-finite exact logit */
+  uint64_t x_stride, count_stride, cand_stride, fault_stride;
+  uint32_t entry_rows;
   uint32_t d, groups;              /* groups = D / 32 */
   uint32_t ks;                     /* K03's column ranges per tile on its path */
-  uint32_t per;                    /* k_rescore_mma: rows per K03 decode pass (B column = m mod per) */
-  SpkStepCtl* fault;               /* or NULL: gets NUMERIC_FAULT on a non-finite exact logit */
 };
 
-__device__ __forceinline__ void store_exact(const RescoreP& p, float* logits, uint32_t i, float v) {
-  logits[i] = v;
-  if (p.fault && !isfinite(v)) atomicOr(&p.fault->flags_out, (uint32_t)SPK_CTL_NUMERIC_FAULT);
-}
+/* What a block of either kernel works on: activation row m and its n candidates. */
+struct RescoreRow {
+  const uint16_t* x;
+  const uint32_t* ids;
+  float* logits;
+  uint32_t n, entry;
+  __device__ __forceinline__ RescoreRow(const RescoreP& p, uint32_t m) {
+    entry = m / p.entry_rows;
+    n = row_at(p.count, p.count_stride, entry)[m - entry * p.entry_rows];
+    x = row_at(p.x, p.x_stride, m);
+    ids = row_at(p.ids, p.cand_stride, m);
+    logits = row_at(p.logits, p.cand_stride, m);
+  }
+  __device__ __forceinline__ void store(const RescoreP& p, uint32_t i, float v) const {
+    logits[i] = v;
+    if (p.fault && !isfinite(v)) atomicOr(&row_at(p.fault, p.fault_stride, entry)->flags_out, (uint32_t)SPK_CTL_NUMERIC_FAULT);
+  }
+};
 
 /* k03_linear.cu `fixed_digits`, verbatim. */
 __device__ __forceinline__ uint32_t fixed_digits(uint32_t bf16, uint32_t emax) {
@@ -74,12 +80,12 @@ __global__ void __launch_bounds__(32 * kU4MaxKs) k_rescore_u4(RescoreP p) {
   __shared__ int il[4][kMaxGroups];
   __shared__ float sc[kMaxGroups];
   __shared__ float part[kU4MaxKs][4];
-  const uint32_t m = blockIdx.y, tid = threadIdx.x, nthreads = blockDim.x;
-  const uint32_t n = *row_of(p.count, m);
+  const uint32_t tid = threadIdx.x, nthreads = blockDim.x;
+  const RescoreRow row(p, blockIdx.y);
+  const uint32_t n = row.n;
   if (blockIdx.x >= n) return;
-  const uint16_t* x = row_of(p.x, m);
-  const uint32_t* ids = row_of(p.ids, m);
-  float* logits = row_of(p.logits, m);
+  const uint16_t* x = row.x;
+  const uint32_t* ids = row.ids;
   const uint32_t G = p.groups;
 
   /* Per 32-column group, as k_linear_u4 stages it: the largest exponent of the group's own
@@ -150,25 +156,26 @@ __global__ void __launch_bounds__(32 * kU4MaxKs) k_rescore_u4(RescoreP p) {
     if (tid == 0) {
       float v = 0.0f;
       for (uint32_t k = 0; k < p.ks; k++) v = __fadd_rn(v, __fadd_rn(__fadd_rn(part[k][0], part[k][1]), __fadd_rn(part[k][2], part[k][3])));
-      store_exact(p, logits, i, v);
+      row.store(p, i, v);
     }
     __syncthreads();
   }
 }
 
 /* k_linear_decode<W_INT4>'s numbers for one head row: the candidate's tile through the same
- * MMA sequence, one warp per column range, the activation row in B column m mod per. */
+ * MMA sequence, one warp per column range, the activation row in B column 0 (a column's sums do
+ * not depend on its place). */
 __global__ void __launch_bounds__(256) k_rescore_mma(RescoreP p) {
   __shared__ uint32_t lut[256];
   __shared__ uint32_t xs2[SPK_M2_SCREEN_MAX_D / 2]; /* FP16 pairs */
   __shared__ float sx[kMaxGroups];
   __shared__ float part[8];
-  const uint32_t m = blockIdx.y, tid = threadIdx.x, nthreads = blockDim.x, warp = tid >> 5, lane = tid & 31u;
-  const uint32_t n = *row_of(p.count, m);
+  const uint32_t tid = threadIdx.x, nthreads = blockDim.x, warp = tid >> 5, lane = tid & 31u;
+  const RescoreRow row(p, blockIdx.y);
+  const uint32_t n = row.n;
   if (blockIdx.x >= n) return;
-  const uint16_t* x = row_of(p.x, m);
-  const uint32_t* ids = row_of(p.ids, m);
-  float* logits = row_of(p.logits, m);
+  const uint16_t* x = row.x;
+  const uint32_t* ids = row.ids;
   const uint32_t G = p.groups;
   uint16_t* xs = (uint16_t*)xs2;
   for (uint32_t i = tid; i < 256u; i += nthreads) lut[i] = (uint32_t)f32_to_f16((float)(i & 15u)) | ((uint32_t)f32_to_f16((float)(i >> 4)) << 16);
@@ -182,9 +189,8 @@ __global__ void __launch_bounds__(256) k_rescore_mma(RescoreP p) {
   }
   __syncthreads();
 
-  const uint32_t col = m % p.per;
   const uint32_t tq = lane & 3u, r_lo = lane >> 2;
-  const uint32_t bmask = (lane >> 2) == col ? 0xFFFFFFFFu : 0u;
+  const uint32_t bmask = (lane >> 2) == 0u ? 0xFFFFFFFFu : 0u;
   const uint32_t* xb = xs2 + tq;
   for (uint32_t i = blockIdx.x; i < n; i += gridDim.x) {
     const uint32_t id = ids[i];
@@ -223,24 +229,21 @@ __global__ void __launch_bounds__(256) k_rescore_mma(RescoreP p) {
         tot[2] = fmaf(s_hi, fmaf(-z_hi, sxm, c[2]), tot[2]);
         tot[3] = fmaf(s_hi, fmaf(-z_hi, sxm, c[3]), tot[3]);
       }
-      /* Element (tile row r, B column col): lane 4(r mod 8) + col/2, slot 2(r/8) + col mod 2. */
-      if (lane == 4u * (r & 7u) + (col >> 1)) {
-        const uint32_t j = 2u * (r >> 3) + (col & 1u);
-        part[warp] = j == 0u ? tot[0] : j == 1u ? tot[1] : j == 2u ? tot[2] : tot[3];
-      }
+      /* Element (tile row r, B column 0): lane 4(r mod 8), slot 2(r/8). */
+      if (lane == 4u * (r & 7u)) part[warp] = r < 8u ? tot[0] : tot[2];
     }
     __syncthreads();
     if (tid == 0) {
       float v = 0.0f;
       for (uint32_t k = 0; k < p.ks; k++) v += part[k];
-      store_exact(p, logits, i, v);
+      row.store(p, i, v);
     }
     __syncthreads();
   }
 }
 
 
-/* k03_linear.cu decode_smem / plan_ksplit for INT4, transcribed. */
+/* k03_linear.cuh decode_smem / decode_ksplit for INT4, transcribed. */
 uint32_t k03_decode_smem(uint32_t ks, uint32_t m, uint32_t k) { return 4u * (256u + 4u * ks * 128u + 512u + (k / 32u) * 8u) + (uint32_t)spk_up((uint64_t)m * k * 2u, 4); }
 
 uint32_t k03_plan_ksplit(uint32_t tiles, uint32_t groups) {
@@ -252,12 +255,12 @@ uint32_t k03_plan_ksplit(uint32_t tiles, uint32_t groups) {
 uint32_t k03_u4_smem(uint32_t groups) { return 4u * (groups * 70u + kU4Warps * 80u); }
 
 /* The exact logits of the candidates `rp` names (rows × at most `cap`), on the path the full head
- * takes for this call (spk_linear_launch → launch_tiles): k_rescore_u4 where K03 takes the 4-bit
- * integer path, k_rescore_mma where it takes k_linear_decode<INT4>. Sets rp.ks and rp.per. */
+ * takes for one row of a step (spk_linear_launch → launch_tiles): k_rescore_u4 where K03 takes the
+ * 4-bit integer path, k_rescore_mma where it takes k_linear_decode<INT4>. Sets rp.ks. */
 SpkStatus launch_rescore(SpkRt* rt, RescoreP rp, uint32_t rows, uint32_t tiles, uint32_t cap, const char* what_u4, const char* what_mma) {
   const uint32_t groups32 = rp.groups, d = rp.d;
   const dim3 grid(cap < kRescoreGrid ? cap : kRescoreGrid, rows);
-  const bool u4 = rows <= kU4MaxRows && groups32 % 16u == 0u && k03_u4_smem(groups32) <= kK03SmemLimit;
+  const bool u4 = groups32 % 16u == 0u && k03_u4_smem(groups32) <= kK03SmemLimit;
   if (u4) {
     rp.ks = 1;
     for (uint32_t c : {12u, 8u, 6u, 4u, 3u, 2u}) {
@@ -266,15 +269,12 @@ SpkStatus launch_rescore(SpkRt* rt, RescoreP rp, uint32_t rows, uint32_t tiles, 
         break;
       }
     }
-    rp.per = 1;
     k_rescore_u4<<<grid, 32u * (rp.ks > 4u ? rp.ks : 4u), 0, spk_stream(rt)>>>(rp);
     return spk_launched(rt, what_u4);
   }
-  uint32_t ks = k03_plan_ksplit(tiles, groups32), per = rows;
-  while (per > 1u && k03_decode_smem(ks, per, d) > kK03SmemLimit) per--;
-  while (ks > 1u && k03_decode_smem(ks, per, d) > kK03SmemLimit) ks /= 2;
+  uint32_t ks = k03_plan_ksplit(tiles, groups32);
+  while (ks > 1u && k03_decode_smem(ks, 1u, d) > kK03SmemLimit) ks /= 2;
   rp.ks = ks;
-  rp.per = per;
   k_rescore_mma<<<grid, 32u * (ks > 4u ? ks : 4u), 0, spk_stream(rt)>>>(rp);
   return spk_launched(rt, what_mma);
 }

@@ -175,6 +175,16 @@ extern "C" SpkStatus spk_rt_create(uint32_t flags, SpkRt** out) {
       cudaFree(rt->probe_out);
     }
   }
+  if (e == cudaSuccess) {
+    e = cudaMalloc(&rt->linear_parts[0], 2ull * SPK_LINEAR_PARTS_BYTES);
+    if (e == cudaSuccess) {
+      rt->linear_parts[1] = (char*)rt->linear_parts[0] + SPK_LINEAR_PARTS_BYTES;
+    } else {
+      cudaFree(rt->screen_scratch);
+      cudaFree(rt->pick_parts);
+      cudaFree(rt->probe_out);
+    }
+  }
   if (e != cudaSuccess) {
     for (int i = 0; i < SPK_LANE_EVENTS; i++) cudaEventDestroy(rt->ev[i]);
     cudaStreamDestroy(rt->side);
@@ -199,6 +209,7 @@ extern "C" void spk_rt_destroy(SpkRt* rt) {
   cudaFree(rt->probe_out);
   cudaFree(rt->pick_parts);
   cudaFree(rt->screen_scratch);
+  cudaFree(rt->linear_parts[0]);
   for (int i = 0; i < SPK_LANE_EVENTS; i++) cudaEventDestroy(rt->ev[i]);
   cudaStreamDestroy(rt->side);
   cudaStreamDestroy(rt->stream);

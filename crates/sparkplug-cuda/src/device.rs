@@ -32,6 +32,16 @@ fn status(s: SpkStatus, what: &str) -> Result<(), BackendError> {
 /// rest of a step.
 pub const HEAD_PART_CALLS: u32 = 16;
 
+/// Whether the launcher of a per-entry family takes the batched call itself. The results are those
+/// of [`KernelCall::split_entries`]'s calls bit for bit (tests/batch.rs).
+fn serves_entries(call: &KernelCall<'_>) -> bool {
+    match call {
+        // The Q2 screens of the main head and of the draft head; the full head runs per entry.
+        KernelCall::HeadScreen(a) => a.ops & SPK_HEAD_FULL == 0,
+        _ => false,
+    }
+}
+
 pub struct Device {
     rt: *mut SpkRt,
     caps: DeviceCaps,
@@ -165,12 +175,13 @@ impl Device {
         self.check(unsafe { ffi::spk_rt_copy(self.rt, dst.dev as *mut c_void, src.dev as *const c_void, src.bytes) }, "spk_rt_copy")
     }
 
-    /// A batched call of a per-entry family (K09, K11–K14) is launched as the calls of its
-    /// entries, which is what it is defined as; it counts as one call of a capture.
+    /// A batched call of a per-entry family (K09, K11–K14) is defined as the calls of its entries.
+    /// Where the family's kernels serve all entries at once ([`serves_entries`]) it is launched as
+    /// it is, elsewhere as those calls; it counts as one call of a capture either way.
     pub fn launch(&mut self, call: &KernelCall<'_>) -> Result<(), BackendError> {
         match call.split_entries()? {
-            Some(entries) => entries.iter().try_for_each(|c| self.launch_entry(&c.as_call()))?,
-            None => self.launch_entry(call)?,
+            Some(entries) if !serves_entries(call) => entries.iter().try_for_each(|c| self.launch_entry(&c.as_call()))?,
+            _ => self.launch_entry(call)?,
         }
         self.captured_call()
     }

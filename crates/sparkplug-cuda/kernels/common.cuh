@@ -234,6 +234,13 @@ static inline void spk_launch_alone(SpkRt* rt, void (*kernel)(KArgs...), dim3 gr
 /* The dense linear launch shared by K04, the router gate of prefill and the full head of K13 (k03_linear.cu). */
 SpkStatus spk_linear_launch(SpkRt* rt, const SpkLinearArgs* a, const char* what);
 
+/* Element m of rows `stride` bytes apart. The stride is a 64-bit kernel parameter, never a constant
+ * the compiler could turn into a shift: see SpkGroupsView below for what ptxas does with one. */
+template <class T>
+__host__ __device__ __forceinline__ T* row_at(T* base, uint64_t stride, uint32_t m) {
+  return (T*)((uintptr_t)base + stride * (uint64_t)m);
+}
+
 /* K13's Q2 screen and exact rescore, SPK_HEAD_SCREEN | SPK_HEAD_RESCORE (k13_screen.cu). */
 SpkStatus spk_head_q2_screen(SpkRt* rt, const SpkHeadArgs* a);
 

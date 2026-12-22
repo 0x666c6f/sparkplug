@@ -68,8 +68,12 @@
  * tensors or buffers not aligned for the loads (head tiles and Q2 codes to 16 bytes, everything
  * else to 4).
  *
- * No global address is formed as `pointer parameter + parameter · scale` (common.cuh,
- * SpkGroupsView): every per-row base is resolved on the host and passed in a pointer array.
+ * The rows of a call are one entry's, or those of up to SPK_MAX_ENTRIES entries of a step program
+ * (SpkHeadArgs::entry_rows; the drafter's have one row each): the copy is streamed once for up to
+ * kDraftRows rows, each with its own bits, and an entry's fault goes to its own control block. More
+ * than four rows leave no shared memory for a second block on an SM, so the grid is then 48 blocks.
+ *
+ * Rows are found by a base and a byte stride (common.cuh, row_at).
  */
 #include "argmax.cuh"
 #include "head_rescore.cuh"
@@ -87,6 +91,9 @@ constexpr uint32_t kBlocks = SPK_M2_SCREEN_BLOCKS;
 constexpr uint32_t kLevels = SPK_M2_SCREEN_LEVELS;
 constexpr uint32_t kSelectThreads = 1024;
 constexpr uint32_t kPickThreads = 128;
+constexpr uint32_t kDraftRows = SPK_MAX_ENTRIES;
+constexpr uint32_t kDraftBlocks = 48;      /* the grid over more than four rows: one block per SM */
+constexpr uint32_t kDraftSmem = 101376;    /* what the device allows a block */
 
 static_assert(kBlocks == 64 && kLevels == 6, "the screen's block maxima and levels");
 
@@ -100,10 +107,12 @@ __device__ __forceinline__ float level_factor(uint32_t j) { return j + 1u < kLev
 struct ScreenP {
   const uint4* codes;              /* Q2G64_CODES: per (tile, group of 64) 64 words = 16 uint4 */
   const uint32_t* params;          /* Q2G64_PARAMS: per (tile, group, row) FP16 step | FP16 offset << 16 */
-  const uint16_t* x[kRows];        /* BF16 activation rows */
-  float* approx[kRows];            /* row starts of the approx scratch */
-  float* maxima[kRows];            /* approx[m] + V: the 64 block maxima */
+  const uint16_t* x;               /* BF16 activation rows, x_stride apart */
+  float* approx;                   /* row m at m · approx_stride */
+  float* maxima;                   /* approx + V: the 64 block maxima of row m, at the same stride */
+  uint64_t x_stride, approx_stride;
   uint32_t tiles, groups, d;       /* groups = D / 64 */
+  uint32_t rows;
 };
 
 /* fp16(q · step + offset), as q2_decode computes it: an f32 product, an f32 sum, one rounding. */
@@ -111,17 +120,19 @@ __device__ __forceinline__ float q2_value(float q, float step, float off) { retu
 
 template <int R>
 __global__ void __launch_bounds__(1024) k_q2_screen(ScreenP p) {
-  constexpr uint32_t RP = R == 1 ? 1u : R == 2 ? 2u : 4u;
+  constexpr uint32_t RP = R == 1 ? 1u : R == 2 ? 2u : R <= 4 ? 4u : 8u;
   extern __shared__ float xs[]; /* [d][RP]: fp16(x) as f32, padded rows zero */
   __shared__ float wmax[32][R];
   const uint32_t tid = threadIdx.x, nthreads = blockDim.x, warp = tid >> 5, lane = tid & 31u;
 #pragma unroll
   for (uint32_t m = 0; m < RP; m++) {
-    for (uint32_t c = tid; c < p.d; c += nthreads) xs[c * RP + m] = m < (uint32_t)R ? round_f16(bf16_to_f32(p.x[m][c])) : 0.0f;
+    const bool have = m < (uint32_t)R && m < p.rows;
+    const uint16_t* xm = row_at(p.x, p.x_stride, have ? m : 0u);
+    for (uint32_t c = tid; c < p.d; c += nthreads) xs[c * RP + m] = have ? round_f16(bf16_to_f32(xm[c])) : 0.0f;
   }
   __syncthreads();
 
-  const uint32_t t0 = blockIdx.x * p.tiles / kBlocks, t1 = (blockIdx.x + 1u) * p.tiles / kBlocks;
+  const uint32_t t0 = blockIdx.x * p.tiles / gridDim.x, t1 = (blockIdx.x + 1u) * p.tiles / gridDim.x;
   const uint32_t tile = t0 + (tid >> 4), r = tid & 15u;
   const bool live = tile < t1;
   float acc[R];
@@ -154,7 +165,16 @@ __global__ void __launch_bounds__(1024) k_q2_screen(ScreenP p) {
          * second code of the slot when (c/16) mod 2. */
         const uint32_t q = (w[(c >> 5) * 4u + ((c >> 1) & 3u)] >> (8u * ((c >> 3) & 1u) + 2u * (c & 1u) + 16u * ((c >> 4) & 1u))) & 3u;
         const float wv = (q & 2u) ? ((q & 1u) ? v3 : v2) : ((q & 1u) ? v1 : v0);
-        if constexpr (RP == 4u) {
+        if constexpr (RP == 8u) {
+#pragma unroll
+          for (int m = 0; m < 8; m += 4) {
+            const float4 xv = *(const float4*)(xg + c * 8u + (uint32_t)m);
+            acc[m] = fmaf(wv, xv.x, acc[m]);
+            acc[m + 1] = fmaf(wv, xv.y, acc[m + 1]);
+            acc[m + 2] = fmaf(wv, xv.z, acc[m + 2]);
+            acc[m + 3] = fmaf(wv, xv.w, acc[m + 3]);
+          }
+        } else if constexpr (RP == 4u) {
           const float4 xv = *(const float4*)(xg + c * 4u);
           acc[0] = fmaf(wv, xv.x, acc[0]);
           acc[1] = fmaf(wv, xv.y, acc[1]);
@@ -171,7 +191,9 @@ __global__ void __launch_bounds__(1024) k_q2_screen(ScreenP p) {
     }
     const uint32_t row = tile * 16u + r;
 #pragma unroll
-    for (int m = 0; m < R; m++) p.approx[m][row] = acc[m];
+    for (int m = 0; m < R; m++) {
+      if ((uint32_t)m < p.rows) row_at(p.approx, p.approx_stride, (uint32_t)m)[row] = acc[m];
+    }
   }
   /* The block's maximum per activation row; NaN is never a maximum (fmaxf), as in `select`. */
 #pragma unroll
@@ -181,19 +203,24 @@ __global__ void __launch_bounds__(1024) k_q2_screen(ScreenP p) {
     if (lane == 0) wmax[warp][m] = mv;
   }
   __syncthreads();
-  if (tid < (uint32_t)R) {
+  if (tid < (uint32_t)R && tid < p.rows) {
     float b = -INFINITY;
     for (uint32_t w = 0; w < (nthreads + 31u) / 32u; w++) b = fmaxf(b, wmax[w][tid]);
-    row_of(p.maxima, tid)[blockIdx.x] = b;
+    float* mx = row_at(p.maxima, p.approx_stride, tid);
+    mx[blockIdx.x] = b;
+    /* k_q2_select reads kBlocks maxima whatever the grid. */
+    if (blockIdx.x == 0u)
+      for (uint32_t i = gridDim.x; i < kBlocks; i++) mx[i] = -INFINITY;
   }
 }
 
 /* ---- k_q2_select ---------------------------------------------------------------------------- */
 
 struct SelectP {
-  const float* approx[kRows];
-  float* maxima[kRows];            /* in: the 64 block maxima; out: [0] = the candidate count n (u32) */
-  uint32_t* ids[kRows];            /* cand_ids row starts */
+  const float* approx;
+  float* maxima;                   /* in: the 64 block maxima; out: [0] = the candidate count n (u32) */
+  uint32_t* ids;                   /* cand_ids, `cap` per row */
+  uint64_t approx_stride, ids_stride;
   float margin;
   uint32_t v, cap, chunk;          /* chunk: rows per warp, a multiple of 32 */
 };
@@ -204,8 +231,8 @@ __global__ void __launch_bounds__(kSelectThreads) k_q2_select(SelectP p) {
   __shared__ float s_best;
   __shared__ uint32_t s_level, s_n;
   const uint32_t m = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
-  const float* a = row_of(p.approx, m);
-  float* maxima = row_of(p.maxima, m);
+  const float* a = row_at(p.approx, p.approx_stride, m);
+  float* maxima = row_at(p.maxima, p.approx_stride, m);
   if (warp == 0) {
     float b = -INFINITY;
     for (uint32_t i = lane; i < kBlocks; i += 32u) b = fmaxf(b, maxima[i]);
@@ -256,7 +283,7 @@ __global__ void __launch_bounds__(kSelectThreads) k_q2_select(SelectP p) {
   __syncthreads();
   const uint32_t level = s_level, n = s_n;
   const float t = __fsub_rn(best, __fmul_rn(p.margin, level_factor(level)));
-  uint32_t* out = row_of(p.ids, m);
+  uint32_t* out = row_at(p.ids, p.ids_stride, m);
   uint32_t base = woff[warp];
   for (uint32_t i0 = lo; i0 < hi && base < n; i0 += 32u) {
     const uint32_t i = i0 + lane;
@@ -276,45 +303,50 @@ __global__ void __launch_bounds__(kSelectThreads) k_q2_select(SelectP p) {
 /* ---- k_pick ----------------------------------------------------------------------------------- */
 
 struct PickP {
-  const uint32_t* count[kRows];
-  const uint32_t* ids[kRows];
-  const float* logits[kRows];
-  uint32_t* out[kRows];            /* &argmax_out[m] */
+  const uint32_t* count;           /* row m at m · count_stride */
+  const uint32_t* ids;
+  const float* logits;
+  uint32_t* out;                   /* argmax_out: row m at m · out_stride */
   const uint32_t* shortlist;
-  SpkStepCtl* ctl;
+  SpkStepCtl* ctl;                 /* or NULL: entry m / entry_rows gets NUMERIC_FAULT */
+  uint64_t count_stride, cand_stride, out_stride, ctl_stride;
+  uint32_t entry_rows;
 };
 
 __global__ void __launch_bounds__(kPickThreads) k_pick(PickP p) {
   __shared__ Pick red[32];
   const uint32_t m = blockIdx.x, tid = threadIdx.x;
-  const uint32_t n = *row_of(p.count, m);
-  uint32_t* out = row_of(p.out, m);
+  const uint32_t n = *row_at(p.count, p.count_stride, m);
+  uint32_t* out = row_at(p.out, p.out_stride, m);
+  SpkStepCtl* ctl = p.ctl ? row_at(p.ctl, p.ctl_stride, m / p.entry_rows) : nullptr;
   if (n == 0u) {
     if (tid == 0) {
       *out = SPK_NO_DRAFT;
-      if (p.ctl) atomicOr(&p.ctl->flags_out, (uint32_t)SPK_CTL_NUMERIC_FAULT);
+      if (ctl) atomicOr(&ctl->flags_out, (uint32_t)SPK_CTL_NUMERIC_FAULT);
     }
     return;
   }
-  const float* l = row_of(p.logits, m);
+  const float* l = row_at(p.logits, p.cand_stride, m);
   uint32_t bad = 0;
   for (uint32_t i = tid; i < n; i += blockDim.x) bad |= (uint32_t)!isfinite(l[i]);
-  const uint32_t id = block_argmax(l, row_of(p.ids, m), n, red);
+  const uint32_t id = block_argmax(l, row_at(p.ids, p.cand_stride, m), n, red);
   if (tid == 0) *out = p.shortlist ? p.shortlist[id] : id;
-  if (bad && p.ctl) atomicOr(&p.ctl->flags_out, (uint32_t)SPK_CTL_NUMERIC_FAULT);
+  if (bad && ctl) atomicOr(&ctl->flags_out, (uint32_t)SPK_CTL_NUMERIC_FAULT);
 }
 
 /* ---- launch plans ------------------------------------------------------------------------------ */
 template <int R>
-SpkStatus launch_screen(SpkRt* rt, const ScreenP& p, uint32_t threads) {
-  constexpr uint32_t RP = R == 1 ? 1u : R == 2 ? 2u : 4u;
+SpkStatus launch_screen(SpkRt* rt, const ScreenP& p) {
+  constexpr uint32_t RP = R == 1 ? 1u : R == 2 ? 2u : R <= 4 ? 4u : 8u;
   const uint32_t smem = p.d * RP * 4u;
   static bool allowed = false;
   if (!allowed) {
-    SPK_CUDA(rt, cudaFuncSetAttribute(k_q2_screen<R>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)(SPK_M2_SCREEN_MAX_D * 4u * 4u)));
+    SPK_CUDA(rt, cudaFuncSetAttribute(k_q2_screen<R>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)(R <= 4 ? SPK_M2_SCREEN_MAX_D * 4u * 4u : kDraftSmem - 32u * 4u * R)));
     allowed = true;
   }
-  k_q2_screen<R><<<kBlocks, threads, smem, spk_stream(rt)>>>(p);
+  const uint32_t blocks = R <= 4 ? kBlocks : kDraftBlocks;
+  const uint32_t threads = (uint32_t)spk_up(16u * ((p.tiles + blocks - 1u) / blocks), 32);
+  k_q2_screen<R><<<blocks, threads, smem, spk_stream(rt)>>>(p);
   return spk_launched(rt, "L1 q2_screen");
 }
 
@@ -336,54 +368,51 @@ extern "C" SpkStatus spk_m2_draft_head_screen(SpkRt* rt, const SpkHeadArgs* a) {
   const uint64_t codes_bytes = (uint64_t)v * d / 4u, params_bytes = (uint64_t)v * d / 16u;
   SPK_REQUIRE(rt, a->q2_codes.dev && a->q2_params.dev && a->q2_codes.bytes >= codes_bytes && a->q2_params.bytes >= params_bytes,
               "L1: the Q2 tensors do not match the head's shape");
-  SPK_REQUIRE(rt, rows >= 1 && rows <= kRows && cap >= 1 && cap <= SPK_M2_SCREEN_CAP && a->row_sel == SPK_ROWS_ALL,
-              "L1: %u rows, cap %u (1..=%u rows, cap 1..=%u, all rows)", rows, cap, kRows, (uint32_t)SPK_M2_SCREEN_CAP);
+  /* One entry of up to four rows, or whole entries. */
+  const uint32_t entry_rows = a->entry_rows ? a->entry_rows : rows;
+  SPK_REQUIRE(rt, rows >= 1 && rows <= (a->entry_rows ? kDraftRows : kRows) && rows % entry_rows == 0 && cap >= 1 && cap <= SPK_M2_SCREEN_CAP && a->row_sel == SPK_ROWS_ALL,
+              "L1: %u rows (%u per entry), cap %u (1..=%u rows of one entry, cap 1..=%u, all rows)", rows, a->entry_rows, cap, kRows, (uint32_t)SPK_M2_SCREEN_CAP);
   SPK_REQUIRE(rt, a->margin >= 0.0f && isfinite(a->margin), "L1: margin %g", (double)a->margin);
   SPK_REQUIRE(rt, a->x && a->approx && a->cand_ids && a->cand_logits && a->argmax_out, "L1: needs x, the approx scratch, the candidate buffers and an output");
   if (!aligned(a->head.dev, 16) || !aligned(a->q2_codes.dev, 16) || !aligned(a->q2_params.dev, 4) || !aligned(a->x, 4) || !aligned(a->approx, 4) ||
       !aligned(a->cand_ids, 4) || !aligned(a->cand_logits, 4) || !aligned(a->argmax_out, 4) || !aligned(a->shortlist, 4))
     return spk_fail(rt, SPK_E_UNSUPPORTED, "L1: the head and Q2 codes must be 16-byte aligned, every other buffer 4-byte aligned");
 
-  /* Per-row bases, resolved here (no `pointer + parameter · scale` on the device). */
-  const uint64_t pitch = (uint64_t)v + kBlocks;
-  const uint16_t* xr[kRows] = {};
-  float* ar[kRows] = {};
-  float* mr[kRows] = {};
-  uint32_t* ir[kRows] = {};
-  float* lr[kRows] = {};
-  for (uint32_t m = 0; m < rows; m++) {
-    xr[m] = (const uint16_t*)a->x + (uint64_t)m * d;
-    ar[m] = (float*)a->approx + m * pitch;
-    mr[m] = ar[m] + v;
-    ir[m] = a->cand_ids + (uint64_t)m * cap;
-    lr[m] = a->cand_logits + (uint64_t)m * cap;
-  }
-
   ScreenP sp = {};
   sp.codes = (const uint4*)a->q2_codes.dev;
   sp.params = (const uint32_t*)a->q2_params.dev;
+  sp.x = (const uint16_t*)a->x;
+  sp.approx = (float*)a->approx;
+  sp.maxima = sp.approx + v;
+  sp.x_stride = (uint64_t)d * 2u;
+  sp.approx_stride = ((uint64_t)v + kBlocks) * 4u;
   sp.tiles = tiles;
   sp.groups = groups64;
   sp.d = d;
-  for (uint32_t m = 0; m < kRows; m++) {
-    sp.x[m] = xr[m];
-    sp.approx[m] = ar[m];
-    sp.maxima[m] = mr[m];
-  }
-  const uint32_t threads = (uint32_t)spk_up(16u * ((tiles + kBlocks - 1u) / kBlocks), 32);
-  switch (rows) {
-    case 1: SPK_TRY(launch_screen<1>(rt, sp, threads)); break;
-    case 2: SPK_TRY(launch_screen<2>(rt, sp, threads)); break;
-    case 3: SPK_TRY(launch_screen<3>(rt, sp, threads)); break;
-    default: SPK_TRY(launch_screen<4>(rt, sp, threads)); break;
+  sp.rows = rows;
+  /* Eight rows of a wider head than the model's do not fit a block: four at a time. */
+  const uint32_t per = d * 8u * 4u <= kDraftSmem - 32u * 4u * 8u && rows > kRows ? kDraftRows : kRows;
+  for (uint32_t r = 0; r < rows; r += per) {
+    ScreenP q = sp;
+    q.x = row_at(sp.x, sp.x_stride, r);
+    q.approx = row_at(sp.approx, sp.approx_stride, r);
+    q.maxima = q.approx + v;
+    q.rows = rows - r < per ? rows - r : per;
+    switch (q.rows) {
+      case 1: SPK_TRY(launch_screen<1>(rt, q)); break;
+      case 2: SPK_TRY(launch_screen<2>(rt, q)); break;
+      case 3: SPK_TRY(launch_screen<3>(rt, q)); break;
+      case 4: SPK_TRY(launch_screen<4>(rt, q)); break;
+      default: SPK_TRY(launch_screen<8>(rt, q)); break;
+    }
   }
 
   SelectP se = {};
-  for (uint32_t m = 0; m < kRows; m++) {
-    se.approx[m] = ar[m];
-    se.maxima[m] = mr[m];
-    se.ids[m] = ir[m];
-  }
+  se.approx = sp.approx;
+  se.maxima = sp.maxima;
+  se.ids = a->cand_ids;
+  se.approx_stride = sp.approx_stride;
+  se.ids_stride = (uint64_t)cap * 4u;
   se.margin = a->margin;
   se.v = v;
   se.cap = cap;
@@ -391,29 +420,34 @@ extern "C" SpkStatus spk_m2_draft_head_screen(SpkRt* rt, const SpkHeadArgs* a) {
   k_q2_select<<<rows, kSelectThreads, 0, spk_stream(rt)>>>(se);
   SPK_TRY(spk_launched(rt, "L1 q2_select"));
 
-  /* The path the full head takes on this call (spk_linear_launch → launch_tiles). */
+  /* The path the full head takes for a row (spk_linear_launch → launch_tiles). */
   RescoreP rp = {};
   rp.head = (const uint8_t*)a->head.dev;
   rp.stride = stride;
+  rp.x = sp.x;
+  rp.count = (const uint32_t*)sp.maxima;
+  rp.ids = a->cand_ids;
+  rp.logits = a->cand_logits;
+  rp.x_stride = sp.x_stride;
+  rp.count_stride = sp.approx_stride;
+  rp.cand_stride = se.ids_stride;
+  rp.entry_rows = 1;
   rp.d = d;
   rp.groups = groups32;
-  for (uint32_t m = 0; m < kRows; m++) {
-    rp.x[m] = xr[m];
-    rp.count[m] = (const uint32_t*)mr[m];
-    rp.ids[m] = ir[m];
-    rp.logits[m] = lr[m];
-  }
   SPK_TRY(launch_rescore(rt, rp, rows, tiles, cap, "L1 rescore_u4", "L1 rescore_mma"));
 
   PickP pp = {};
-  for (uint32_t m = 0; m < kRows; m++) {
-    pp.count[m] = (const uint32_t*)mr[m];
-    pp.ids[m] = ir[m];
-    pp.logits[m] = lr[m];
-    pp.out[m] = m < rows ? a->argmax_out + m : nullptr;
-  }
+  pp.count = rp.count;
+  pp.ids = a->cand_ids;
+  pp.logits = a->cand_logits;
+  pp.out = a->argmax_out;
   pp.shortlist = a->shortlist;
   pp.ctl = a->ctl;
+  pp.count_stride = rp.count_stride;
+  pp.cand_stride = rp.cand_stride;
+  pp.out_stride = a->argmax_stride ? a->argmax_stride : 4u;
+  pp.ctl_stride = sizeof(SpkStepCtl);
+  pp.entry_rows = entry_rows;
   k_pick<<<rows, kPickThreads, 0, spk_stream(rt)>>>(pp);
   return spk_launched(rt, "L1 pick");
 }
