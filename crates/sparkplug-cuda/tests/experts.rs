@@ -282,7 +282,9 @@ fn a_window_whose_rows_share_experts_gives_every_row_the_bits_it_has_alone() {
 }
 
 fn window_rows_have_their_bits_alone(fmt: Fmt) {
-    for rows in [2u32, 3, 4] {
+    // Every window (1 + K rows, at most eight), and for K06 the step programs over several slots.
+    let programs: &[u32] = if fmt == Fmt::W25 { &[12, 16, 24] } else { &[] };
+    for rows in (2..=8).chain(programs.iter().copied()) {
         let r = rows as usize;
         let routes = shared_routes(rows);
         let x: Vec<f32> = (0..r * K_LAT).map(|i| (hash(313 + i as u64) % 4001) as f32 / 1000.0 - 2.0).collect();
@@ -378,19 +380,26 @@ fn time_a_decode_window() {
     args.out = put(&mut b, &vec![0u8; rows * K_LAT * 2], MemClass::Scratch);
     args.rows = ROWS;
     args.chunk_rows = ROWS;
-    let calls: Vec<SpkExpertArgs> = (0..n / 24)
-        .map(|j| {
-            let routes: Vec<(u32, u32, u32, f32)> = (0..24).map(|i| (i / 8, 24 * j + i, i % 8 + (i % 8) / 4, 0.1)).collect();
-            SpkExpertArgs { groups: window_groups(&mut b, n, ROWS, &routes), ..args }
-        })
-        .collect();
-    for pass in 0..4 {
-        let t = Instant::now();
-        for a in &calls {
-            b.launch(&KernelCall::W25Decode(a)).unwrap();
+    // The first `common` routes of every row go to the same experts.
+    for common in [0u32, 2, 4, 6, 8] {
+        let calls: Vec<SpkExpertArgs> = (0..n / 24)
+            .map(|j| {
+                let expert = |i: u32| 24 * j + if i % 8 < common { i % 8 } else { i };
+                let mut routes: Vec<(u32, u32, u32, f32)> = (0..24).map(|i| (i / 8, expert(i), i % 8 + (i % 8) / 4, 0.1)).collect();
+                routes.sort_by_key(|r| (r.1, r.0));
+                SpkExpertArgs { groups: window_groups(&mut b, n, ROWS, &routes), ..args }
+            })
+            .collect();
+        let mut best = f64::INFINITY;
+        for _ in 0..4 {
+            let t = Instant::now();
+            for a in &calls {
+                b.launch(&KernelCall::W25Decode(a)).unwrap();
+            }
+            b.sync().unwrap();
+            best = best.min(t.elapsed().as_secs_f64() * 1e6 / calls.len() as f64);
         }
-        b.sync().unwrap();
-        eprintln!("pass {pass}: {:.1} µs per call", t.elapsed().as_secs_f64() * 1e6 / calls.len() as f64);
+        eprintln!("24 routes, {} experts: {best:.1} µs per call", 24 - 2 * common);
     }
 }
 

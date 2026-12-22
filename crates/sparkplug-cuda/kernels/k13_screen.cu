@@ -21,10 +21,10 @@
  * A NaN approximate logit (a non-finite activation or screen parameter) is never a candidate and
  * raises NUMERIC_FAULT; the reference's order is not defined there.
  *
- * The rows of a call are those of one step program: 1 + K, or as many for each of up to
- * SPK_MAX_ENTRIES entries (SpkHeadArgs::entry_rows), whose counts and flags go to the entry's own
- * control block. The codes are streamed once for all of them, and a row's result does not depend
- * on the others.
+ * The rows of a call are those of one step program: 1 + K (at most 8), or as many for each of up
+ * to SPK_MAX_ENTRIES entries (SpkHeadArgs::entry_rows), whose counts and flags go to the entry's
+ * own control block. The codes are streamed once for all of them, and a row's result does not
+ * depend on the others.
  *
  * Launches, nothing read back by the host:
  *
@@ -61,6 +61,7 @@ namespace {
 constexpr uint32_t kScreenThreads = 512;
 constexpr uint32_t kScreenTiles = kScreenThreads / 8u; /* a thread per (tile, row pair) */
 constexpr uint32_t kMaxRows = SPK_STEP_ROWS;
+constexpr uint32_t kEntryRows = sizeof(SpkStepCtl::cand_count) / sizeof(uint32_t); /* rows of a window: a count each */
 constexpr uint32_t kMaxBlocks = SPK_SCREEN_MAX_BLOCKS;
 constexpr uint32_t kTMax = SPK_SCREEN_TMAX;
 constexpr uint32_t kCollectBlocks = 16;
@@ -671,10 +672,9 @@ SpkStatus spk_head_q2_screen(SpkRt* rt, const SpkHeadArgs* a) {
   SPK_REQUIRE(rt, a->head.dev && a->head.bytes >= (uint64_t)tiles * stride && a->head.stride_bytes == stride, "K13 screen: the head tensor does not match its shape");
   SPK_REQUIRE(rt, a->q2_codes.dev && a->q2_params.dev && a->q2_codes.bytes >= (uint64_t)v * d / 4u && a->q2_params.bytes >= (uint64_t)v * d / 16u,
               "K13 screen: the Q2 tensors do not match the head's shape");
-  /* One entry of up to four rows, or whole entries. */
   const uint32_t entry_rows = a->entry_rows ? a->entry_rows : rows;
-  SPK_REQUIRE(rt, rows >= 1 && rows <= (a->entry_rows ? kMaxRows : kRows) && entry_rows <= SPK_MAX_BATCH && rows % entry_rows == 0 && a->row_sel == SPK_ROWS_ALL,
-              "K13 screen: %u rows, %u per entry", rows, a->entry_rows);
+  SPK_REQUIRE(rt, rows >= 1 && rows <= kMaxRows && entry_rows <= kEntryRows && rows % entry_rows == 0 && a->row_sel == SPK_ROWS_ALL,
+              "K13 screen: %u rows, %u per entry (up to %u, %u per entry)", rows, a->entry_rows, kMaxRows, kEntryRows);
   SPK_REQUIRE(rt, a->x && a->ctl, "K13 screen: needs x and the step control block");
   if (!a->approx) return spk_fail(rt, SPK_E_UNSUPPORTED, "K13 screen: the device screen needs the approx scratch");
   if (rescore) {

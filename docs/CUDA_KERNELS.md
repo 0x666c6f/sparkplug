@@ -14,6 +14,13 @@ entry points (families that share operand decode share a file and templates), pl
 probe's `stream.cu`. Paragraphs marked "As built (M1)" below record where the implementation differs
 from this design and what was measured; the full account is [M1_NOTES.md](M1_NOTES.md).
 
+**As built (M2).** Three families have grown files of their own: K03 for the rows of several slots
+(`k03_batch.cu`), K09's decode step (`k09_decode.cu`, apart from the prefill kernels in `k10_prefill.cu`)
+and K13's Q2 screen (`k13_screen.cu`). The draft head's screen is `l1_draft_screen.cu`. `stream.cu` also
+holds the kernel that computes the CRC32C of device memory (`spk_rt_crc32c`), with which the loader checks
+its device copies of the weights against the artifact's checksums. Paragraphs marked "As built (M2 …)"
+describe the step as it runs; its measurements are in [M2_NOTES.md](M2_NOTES.md).
+
 ---
 
 ## 1. Target and ground rules
@@ -98,12 +105,25 @@ the projections below and what M1 measures.
 
 ### 1.4 Graphs, staging and kernel profiling
 
-- **Per-batch-size step graphs.** The full step is captured for B = 1, 2, 4, 8. B = 1 with K = 2 is the
-  default graph (the fast path); B = 2 also runs K = 2; B ≥ 3 runs K = 0 (MTP verify rows cost more than
-  they return above B = 2 — the oMLX finding). Padding rows repeat entry 0 and their outputs are ignored.
-- **MTP verification graph per draft length L.** For L = 0, 1, 2 a verification graph over `1 + L` rows
-  is captured as a continuation of the full-step K = 2 graph; the step launches the one matching the draft
-  just produced, so short drafts do not pay for unused rows ([ARCHITECTURE.md](ARCHITECTURE.md) §9.3).
+- **Per-batch-size step graphs.** Every step shape has a graph of its own, captured the first time the
+  shape runs: one for every batch size B = 1 … 8, without padding entries. An entry with fewer drafts than
+  the program's window pads its own rows. An entry makes `--mtp-k` drafts (2) in programs of up to three
+  entries and one draft in larger ones ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), with the measurements
+  behind the rule).
+- **MTP verification graph per draft length L.** A window of `1 + L` rows is a step shape too, so short
+  drafts do not pay for unused rows ([ARCHITECTURE.md](ARCHITECTURE.md) §9.3).
+- **The rows of several slots: `entry_rows`.** The kernels that touch a slot's state (K01, K05, K09,
+  K11–K14) take `entry_rows` = E. Row r of the call is then row `r mod E` of the window of entry `r div E`,
+  and uses that entry's control block `ctl[r div E]` and slot record `slot[r div E]`. E = 0 is a call of
+  one entry. K02–K04 and K06–K08 know no slots; they see more rows, at most 24 (`SPK_STEP_ROWS`): eight
+  entries of three rows, or three of eight.
+  - What a batched call computes is defined as what the calls of its entries compute
+    (`KernelCall::split_entries`), and the reference backend runs it that way.
+  - Every row has the bits it has alone (`tests/batch.rs`), so a slot's tokens do not depend on the
+    company it decodes in.
+  - So a batch may change which block, warp, round or launch computes something, and never the order of
+    a row's sums. That order is fixed by K03's column split (a function of the matrix), by K12's split of
+    the selected positions (that of one entry alone) and by K02's block.
 - **Pinned staging buffer.** One 16 MiB `SPK_MEM_STAGING` buffer (`SPK_STAGING_BYTES`, `SpkStagingView`)
   receives a per-step record from K14 (`emit_ids`, `n_emit`, `n_acc`, flags, per slot) and host-sampler
   logits (16 rows × 262,144 × 4 B = 16 MiB); the host streams from it without a pageable copy.
@@ -136,10 +156,10 @@ the projections below and what M1 measures.
 Entry points: 1 + 1 + 3 + 3 + 2 + 3 + 2 + 4 + 1 + 2 + 2 + 1 + 3 + 2 = **30**.
 
 Row counts: `M` is the number of rows in a pass. In a decode step `M = B × (1 + K)` for a batch of B
-slots: B = 1, K = 2 → 3 (the fast path); B = 2, K = 2 → 6; B = 3…8 at K = 0 → B (padded to the captured
-size 4 or 8). Decode kernels are written for `M ≤ 8` per launch (one `n8` tensor-core operand); a batch
-of 9–16 runs as two launches of ≤ 8 rows ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised). Row
-`r` belongs to slot `slot_of_row[r]` (from `SpkBatchView.slot_ids[]`); no kernel assumes slot 0 or B = 1.
+slots: B = 1, K = 2 → 3 (the fast path); B = 2 and 3, K = 2 → 6 and 9; B = 4 … 8, K = 1 → 8 … 16. The
+launchers accept 24 rows (`SPK_STEP_ROWS`) in windows of up to 8 (`SpkStepCtl::window_ids`): `--mtp-k` goes
+to 7, and a program of B entries makes at most 24 ÷ B − 1 drafts for each. Row `r` belongs to entry
+`r div E` (§1.4); no kernel assumes slot 0 or B = 1.
 In prefill `M ≤ 8,192` (`max_prefill_rows`, the baseline's `--max-num-batched-tokens 8192` `[STUDY §4.4]`).
 
 ---
@@ -209,6 +229,11 @@ two pairs: `[norm_e(embedding) ‖ norm_h(hidden)]`, the input of `eagle`, and
 `[ffn_norm(residual after attention) ‖ shortcut_moe_pre_norm(block input)]`, the two reads of its FFN.
 The M1 device kernel does not have it and ignores the bit ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §5).
 
+**As built (M2, round trips).** A thread stages all of its words of every input at once, and reads the norm
+weights before it waits for the kernel ahead of it (no kernel writes them). Every warp then adds the warps'
+sums itself after one barrier, where the block took two. The operations and their order are the same, so
+the bits are. Charged time of the 83 launches of a K = 2 step (nsys): 0.79 → 0.42 ms.
+
 **As built (M2, dual stream).** A sixth operation, `SUM` (`SPK_RN_SUM = 32`, with `WRITE`): the update of
 row r is `BF16(plain_in[r] + update[r])`, `plain_in` an f32 row, added in FP32 and rounded once. That is
 what K03's `ADD_BF16` epilogue stores, bit for bit, so a MoE block's two outputs can come from two lanes:
@@ -270,6 +295,23 @@ earlier 32-warp blocks a matrix whose tiles did not divide the grid ended in a r
 requests its first round's code lines into L2 before it waits for the kernel ahead (PDL). Tiles, column
 ranges and sums are unchanged, so rows stay bit for bit the rows alone.
 
+**As built (M2, the rows of several slots).** `k03_batch.cu` serves 5 … 24 rows with one pass over the
+weights. The staging of a window's kernel does not carry over: 24 rows are three times a block's shared
+memory. Here a block owns column ranges as well as tiles and stages the activations of its own columns
+only, one window at a time when a range is longer than what fits. A warp owns one tile × one column range
+and leaves the range's sums in a scratch buffer (`rt->linear_parts`). A second, short grid
+(`k_linear_parts`) adds the ranges in their order and applies the epilogue.
+
+- `k_linear_u4_batch` is for INT4 matrices whose single row takes the integer path. The integers come
+  from the 8-bit tensor core, two rows an MMA, and are the exact ones of `k_linear_u4`.
+- `k_linear_fp16_batch` is for MXFP8, and for `[3072 × 12288]`, which has too many columns for that path.
+- A window that `k_linear_u4_rows` cannot stage takes `k_linear_u4_batch` as well: the drafter's `eagle`
+  `[3072 × 6144]`, which would need 120 KB at three rows. It used to be streamed twice (two rows, then
+  one). In one pass its share of a K = 2 step went from 102 to 53 µs (nsys).
+- One window of 5 … 8 rows is a batch to K03 and runs here too. K13's full head asks for the same promise,
+  that every row has the bits it has alone (`spk_linear_launch(…, steps)`). As a prefill launch, which it
+  used to be, 5 … 8 rows took the FP16 kernel, and a rescored logit then differed from the full head's.
+
 ### K04 `linear_prefill`
 
 | | |
@@ -312,6 +354,23 @@ float weight[slots]`); 1,224,708 B at 8,192 rows.
 In prefill the logits come from `linear_prefill_bf16`. Selection is exact integer logic: given identical
 logits, the reference backend must produce identical ids. **Per step:** 28 gates = 88.1 MB → 0.39 ms at
 225 GB/s.
+
+**As built (M2, loads in flight).** In a step K05 runs beside the mixer's first matrix, whose requests fill
+the memory system's queues. There a load that waits for another costs microseconds, and both kernels were
+chains of such loads: twelve in the gate, sixteen in the select.
+
+- `k_router_gate` (up to eight rows) now has a lane's whole share of a gate row in flight at once. The
+  words are requested before the wait for the activations, and those come into the SM's L1 as whole lines,
+  all together. Its grid is `<<<128, 128>>>`: a block of four warps still fits an SM beside a block of
+  `k_linear_u4_rows`.
+- `k_router_select` loads the keys of all its rows with the threads of the block together. One selecting
+  row is ranked by the whole block, a window's rows by a warp each. It also groups the routes of up to
+  eight rows; `k_router_fill` does that for more.
+- `k_router_gate_rows` takes more than eight rows of a batch in one pass over the gate. A block stages
+  eight rows and adds the products in `k_router_gate`'s order.
+
+At three rows beside an attention mixer (nsys): gate 72 → 58 µs, select 31 → 16 µs. A whole step at c1 is
+0.2 ms shorter ([M2_NOTES.md](M2_NOTES.md) §9).
 
 ### K06 `w25_decode`
 
@@ -374,6 +433,16 @@ from shared memory; the second line's group sums are the diagonal of the lower h
 scale lines of all its rows in registers (at most four). Each row keeps its order of sums, so rows are bit
 for bit what they were. In the c1 step (K = 2) the line stages were the longest work of a MoE block; this
 is worth 0.45 ms of the 19.5 ms step.
+
+**As built (M2, the queue).** The items of a line stage are no longer dealt out beforehand (item = block +
+round × blocks). Beside the mixer's kernels on the other lane a block may get its place on an SM late, and
+it then still had its whole share to do when the others had left. The blocks now take the next item from a
+counter in device memory (`rt->expert_next`, one per lane and stage), one atomic an item, while they finish
+the item before. Block 0 of a stage sets the other stage's counter back to zero. Which block runs an item
+changes no bit of it. At c1 a block of the trunk with experts became 8–12 µs shorter, and a step 0.35 ms
+([M2_NOTES.md](M2_NOTES.md) §9). Every step program takes the line kernel, up to 24 rows. W1 shares an
+item between up to three routes of an expert; W2 leaves the lines that routes share to the L2 cache, where
+its time falls nearly with the number of distinct experts (98 µs for 24 of them, 72 µs for 16).
 
 ### K07 `w25_prefill`
 
@@ -470,7 +539,40 @@ d is eight segments, one per warp, read as whole lines and added in segment orde
 threads and thread `part` holds the values `part, part + 16, …`, so a load instruction of a warp reads
 16 consecutive values of each of its two rows. Measured per launch in decode, with a sync each: prep
 16.0 → 11.4 µs (it was one warp per role, 96 half-line pairs in a chain), scan 23.8 → 13.1 µs (it was 16
-contiguous values per thread, 256 partial-line requests per warp). Lever L3 is not implemented.
+contiguous values per thread, 256 partial-line requests per warp).
+
+**As built (M2, one kernel and lever L3).** `k_gdp_step` (`k09_decode.cu`) runs the mixer step of a decode
+window in one launch, `<<<dim3(24, B), …>>>`: a block per (head, entry) computes the gates, the conv
+vectors and their norms, the recurrence, the state stores and the gated norm. Everything it reads is staged
+in shared memory in three rounds of loads. Prefill keeps the two kernels above (`k10_prefill.cu`), and
+`k09_gdp.cuh` holds what both share, so a state reached by decode still has the bits of the one prefill
+reaches (P-11).
+
+Lever L3 is the flag `SPK_GDP_FACTOR_COMMIT`, which the planner sets for step programs. The state after a
+draft row is stored as the factors of its update (`exp(g)`, the `k̂_j` and the `v'_j`: 577 floats a head
+instead of 8,192), unless it lies on the checkpoint grid. The next step replays the records of the rows
+that were accepted, with the operations of the recurrence on the values it used, so it starts from the
+same bits. Row 0 is always stored in full. A chain is therefore at most K records long, and nothing the
+engine copies out of the ring is ever in factors (`SpkStepCtl::stores_full`).
+
+Measured: K09 took 29–32 µs a layer at one slot and takes 25; at eight slots 150–158 → 97 µs. Factor commit
+alone took 0.3 ms off a c1 step ([M2_NOTES.md](M2_NOTES.md) §9).
+
+**As built (M2, windows of up to eight rows).** A block stages its head's inputs once, whatever the rows, and
+the launcher (`lay_out`) takes the first layout that fits the 101,376 B of shared memory:
+
+| Rows | Layout | Shared memory |
+|---|---|---:|
+| 1 … 3 | every array has its own place | 94,672 B at 3 rows |
+| 4 … 6 | the gates' segments, the conv records and their norms lie over the gates' weights and `x`, which nothing reads any more when the first of them is stored | 96,880 B at 6 rows |
+| 7, 8 | also the factor records lie where `x` will: they are replayed before `x` is staged, as many at a time as fit | 96,000 B at 8 rows |
+
+- The overlay needs a warp for every segment (32 warps, 4 gates × 8 segments), so that all segments are in
+  registers when the first is stored. A smaller block refuses the window (`SPK_E_UNSUPPORTED`).
+- A chain is up to 7 records long (`kMaxChain`), and the ring has at least K + 2 entries (`WindowLimits`).
+- Staging the operands in four quarters instead was built and measured too. At 8 rows it took 36.0 µs a
+  launch without records and 39.5 µs with seven, against 29.6 and 31.1 µs for the layout above: every
+  quarter is one more round trip to memory. It was not kept.
 
 ### K10 `gdp_prefill`
 
@@ -547,6 +649,13 @@ The append loads its row of `x` once; the scan copies eight key lines a warp at 
 counts instead of one thread; K12's merge loads sixteen partial sums at a time. Every sum keeps its order,
 so keys, KV rows, scores and selections stay bit-exact. One-stream profile at 5,000 positions, three
 rows: append 11.7 → 8.7 µs, scan 27.4 → 17.0, select 27 → 11.4, K12's first stage 22.8 → 18.2.
+
+**As built (M2, the rows of several slots).** K11 and K12 take the rows of up to eight entries in one call.
+A row finds its entry's control block, slot record, position, KV rows and keys through its index. The scan
+stages a span of an entry's keys once for up to three (without entries, four) of its rows, and hands out
+as many items to every entry as the one furthest on needs; items past an entry's own keys are skipped. K12
+splits a row's selected positions as its entry alone would, because that split is the order of the row's
+sums. A pass of up to 8 rows (`kSmqaDecodeRows`, the longest window) is split as one row is; it was 4.
 
 **As built (M2, reference backend).** Two additions for the MTP block. (1) With `from_ctl != 0`,
 `start_position` is an offset added to `ctl->position`: the trunk passes 0, and the pass that makes draft
@@ -650,6 +759,13 @@ overflowed: rows `0 ..= commit_row` (`Runner::overflow_is_emitted`). A window ro
 rejected draft emits nothing, so its candidates cannot change a token. K14 cannot overflow on candidates
 either, because `cap ≤ 512 < SPK_SV_KEEP_MAX`. On the baseline's c1 prompt at K = 2 every overflow seen
 was in row 2 of a window whose commit row was 1, so the rule removed every fallback there.
+
+**As built (M2, the rows of several slots).** `k_head_screen_rows` screens up to 24 rows in one pass over
+the Q2 copy, with the sums of `k_head_screen` in its order. Collect, order and rescore take rows of many
+entries, and counts and flags go to each entry's own control block. The draft head's screen
+(`l1_draft_screen.cu`) takes up to eight rows, one per entry. An entry's window has up to eight rows, one
+`cand_count` each. At 16 rows the main head's screen is no longer
+bound by the stream of codes but by its FP32 sums: 2.0 ms against 1.2–1.3 ms for one to three rows (nsys).
 
 ### K14 `sample_verify`
 
@@ -756,6 +872,13 @@ At 2.5 µs per launch: **1.32 ms** for K = 2, 1.21 ms for K = 0 `[ESTIMATE]`. Fu
 if the measured residual needs it: the router gate into a two-job launch with the latent projection
 (−30), `dsa_append` + `wq_b` + `dsa_index_topk` into one launch (−20), `w25_reduce_norm` into the latent
 up-projection's prologue (−30); target ≤ 450 launches, −0.19 ms.
+
+**As built (M2, lever L4).** The step does not use it. The fused entry points of `l4_fused.cu` call the
+launchers of a run from one C function: they save launcher calls on the host, and the device runs as many
+kernels as before. A step is a captured graph, so the host makes none of those calls when it replays.
+Merging the kernels themselves was not built. A measured c1 step has 569 kernels over two lanes and idles
+for about 0.05 ms, because each kernel is placed while the one before it ends; a launch no longer costs
+the step 2.5 µs.
 
 ### 4.2 Streamed bytes and roofline, K = 2
 

@@ -2,10 +2,10 @@
 //! exactly (finding P1-6 of the version 1 review).
 //!
 //! The reference backend computes every row on its own, so it hides what the CUDA kernels do with more
-//! than they were written for: K13's screens refuse the call, and K03, K06 and K12 hand it to kernels
-//! that round or sum in another order. Here a decode launch that is too wide is an error, whatever its
-//! family. An engine has to keep every window and every program inside the bounds, the MTP drafter's and
-//! the host's, and to emit the tokens of K = 0.
+//! than they were written for: refuse the call, or hand it to kernels that round or sum in another order.
+//! Here a decode launch that is too wide is an error, whatever its family. An engine has to keep every
+//! window and every program inside the bounds, the MTP drafter's and the host's, and to emit the tokens of
+//! K = 0.
 mod common;
 
 use std::path::Path;
@@ -13,17 +13,14 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use common::*;
-use sparkplug_core::arch::{ControlAddrs, Drafter, HeadMode, Limits, ModelArch, ScratchMap, StepPart, StepShape};
-use sparkplug_core::backend::{Backend, KernelCall, MemClass, SPK_MAX_ENTRIES};
-use sparkplug_core::engine::{emitted_tokens, Event, GenerateRequest, HeadConfig, RouterConfig, EXACT_WINDOW_ROWS};
+use sparkplug_core::arch::{ControlAddrs, Drafter, HeadMode, Limits, ModelArch, ScratchMap, StepPart, StepShape, WindowLimits};
+use sparkplug_core::backend::{Backend, KernelCall, MemClass, EXACT_WINDOW_ROWS, SPK_STEP_ROWS};
+use sparkplug_core::engine::{drafts_for_rows, emitted_tokens, Event, GenerateRequest, HeadConfig, RouterConfig};
 use sparkplug_core::ids::RecipeId;
 use sparkplug_core::testing::{CallFilter, SharedBackend};
 use sparkplug_core::WeightStore;
 use sparkplug_format::MemStore;
 use sparkplug_models::arch_from_store;
-
-/// Rows of a step program that K03's batch kernels and K13 take: `SPK_STEP_ROWS` of the CUDA backend.
-const STEP_ROWS: u32 = 24;
 
 /// Rows of each entry, as far as the call says, and of all entries of a launch of the decode kernels;
 /// `None` for the launches of a prefill pass.
@@ -64,10 +61,19 @@ impl Widest {
 
 /// W-1: an engine asked for 7 host drafts runs windows and programs that the kernels compute exactly,
 /// screened or not, for both recipes, alone and beside the MTP drafter, for one slot and for eight; and
-/// the tokens are those of K = 0.
+/// the tokens are those of K = 0. A window ends where the first of three bounds does: the state ring,
+/// which for version 1's windows has four entries, the rows the backend says it computes exactly, and the
+/// rows of a program.
 #[test]
 fn w1_windows_and_programs_stay_inside_the_rows_the_backend_computes_exactly() {
-    for recipe in [RecipeId::W25_INT4_MXFP8, RecipeId::MXFP4] {
+    let ring = |entries| WindowLimits::with_ring(2, entries).unwrap();
+    for (recipe, window, window_rows, longest) in [
+        (RecipeId::W25_INT4_MXFP8, WindowLimits::V1, None, 3),
+        (RecipeId::MXFP4, WindowLimits::V1, None, 3),
+        // A backend that does not say how many rows it takes, and one that takes them all.
+        (RecipeId::W25_INT4_MXFP8, ring(9), Some(EXACT_WINDOW_ROWS), EXACT_WINDOW_ROWS),
+        (RecipeId::MXFP4, ring(9), None, WindowLimits::MAX_ROWS),
+    ] {
         let base = rig_with(RigOptions { recipe, ..Default::default() });
         let prompts = (0..8).map(|i| base.prompt(&format!("{i}: conversation number {i}")));
         let requests: Vec<GenerateRequest> = prompts.map(|p| fixed(&p, 28)).collect();
@@ -75,7 +81,7 @@ fn w1_windows_and_programs_stay_inside_the_rows_the_backend_computes_exactly() {
         let whole: Vec<_> = requests.iter().zip(&want).map(|(q, w)| [q.prompt.clone(), w.clone()].concat()).collect();
         for (screened, default_k) in [(false, 0), (true, 0), (false, 2), (true, 2)] {
             for slots in [1, 8] {
-                let at = format!("recipe {recipe:?}, screen {screened}, K = {default_k}, {slots} slots");
+                let at = format!("recipe {recipe:?}, {window:?}, {window_rows:?} rows, screen {screened}, K = {default_k}, {slots} slots");
                 let (widest, on) = (Widest::default(), Arc::new(AtomicBool::new(true)));
                 let (host, log) = directed(&whole, proposals(&[(7, 7)]));
                 let r = rig_with(RigOptions {
@@ -84,20 +90,27 @@ fn w1_windows_and_programs_stay_inside_the_rows_the_backend_computes_exactly() {
                     default_k,
                     head: HeadConfig { screen: screened, ..Default::default() },
                     pause_on: Some(armed(&on, prefill_start())),
-                    fail_on: Some(widest.limit(EXACT_WINDOW_ROWS, STEP_ROWS)),
+                    fail_on: Some(widest.limit(longest, SPK_STEP_ROWS)),
                     host: Some(host),
+                    window,
+                    window_rows,
                     ..Default::default()
                 });
                 assert_eq!(r.engine.config().host_drafts.max_k, 7, "the default asks for windows of 8 rows");
-                let window = 1 + r.engine.info().max_host_k as u32;
-                assert!(window <= EXACT_WINDOW_ROWS, "{at}: {window} rows, says the engine");
+                assert_eq!((1 + r.engine.info().max_host_k as u32, r.engine.info().max_k), (longest, 2), "{at}: says the engine");
+                // What a window has in a program over all the slots. One that runs a round ahead of the others
+                // is alone at first, and may have more.
+                let rows = longest.min(1 + drafts_for_rows(slots as usize) as u32);
                 for (i, g) in start_together(&r, &on, &requests[..slots as usize]).into_iter().enumerate() {
                     let ev = g.collect_blocking();
                     assert_eq!(emitted_tokens(&ev), want[i], "{at}: {:?}", ev.last());
-                    // The first token, then nine windows that commit all three rows.
-                    assert_eq!(token_events(&ev), [vec![1], vec![3; 9]].concat(), "{at}");
+                    // The first token, then windows that commit all their rows, and one of what is left.
+                    let windows = token_events(&ev)[1..].to_vec();
+                    let full = windows.iter().rev().skip(1).all(|&n| (rows..=longest).contains(&(n as u32)));
+                    assert!(full && windows.len() <= 27usize.div_ceil(rows as usize), "{at}: {windows:?}");
                 }
-                assert_eq!(widest.rows(), (window, window * slots), "{at}: the widest launch");
+                let (own, all) = widest.rows();
+                assert!((rows..=longest).contains(&own) && all == rows * slots, "{at}: the widest launch has {own} rows of a slot and {all} in all");
                 assert!(log.observed().0 > 0);
             }
         }
@@ -110,7 +123,7 @@ fn w1_windows_and_programs_stay_inside_the_rows_the_backend_computes_exactly() {
 fn w2_a_window_or_a_program_that_is_too_wide_fails_the_engine() {
     let base = rig();
     let requests: Vec<GenerateRequest> = (0..8).map(|i| fixed(&base.prompt(&format!("{i}: conversation number {i}")), 28)).collect();
-    for (slots, own, all) in [(1, 2, STEP_ROWS), (8, EXACT_WINDOW_ROWS, STEP_ROWS - 1)] {
+    for (slots, own, all) in [(1, 2, SPK_STEP_ROWS), (8, EXACT_WINDOW_ROWS, SPK_STEP_ROWS - 1)] {
         let (widest, on) = (Widest::default(), Arc::new(AtomicBool::new(true)));
         let r = rig_with(RigOptions {
             slots,
@@ -150,31 +163,55 @@ fn w5_the_program_refuses_rows_it_has_no_scratch_for() {
     assert!(backend.0.lock().unwrap().launch_counts().is_empty(), "nothing was launched");
 }
 
+/// A number a source file of the CUDA backend gives a name, there or in its header: `kRows = 4;`,
+/// `kRows = SPK_STEP_ROWS;` or `kRows = kMore - 1;`.
+fn named(file: &str, name: &str) -> u32 {
+    let of = |file: &str| {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sparkplug-cuda").join(file);
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{file}: {e}"));
+        let from = text.find(&format!("{name} = "))? + name.len() + 3;
+        Some(text[from..].split([';', ',', '}', '\n']).next().unwrap_or_default().trim().to_owned())
+    };
+    let value = of(file).or_else(|| of("include/sparkplug_cuda.h"));
+    let value = value.unwrap_or_else(|| panic!("{file} has no {name:?} any more: check what bounds the rows there"));
+    let (what, less) = value.split_once(" - ").unwrap_or((&value, "0"));
+    let number = |s: &str| s.trim_end_matches('u').parse::<u32>().ok();
+    let less = number(less).unwrap_or_else(|| panic!("{file}: {name} = {value:?}"));
+    number(what).unwrap_or_else(|| named(file, what)) - less
+}
+
 /// The bounds the engine keeps to, against the kernels as they are written: every bound on the rows of a
 /// window or of a program that they name is at least what the engine makes. A kernel that takes fewer has
 /// to lower the engine's bound; kernels that take more leave this test passing until the engine uses it.
 #[test]
-fn the_default_is_within_the_bounds_the_cuda_kernels_name() {
-    let cuda = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sparkplug-cuda");
-    let program = SPK_MAX_ENTRIES * 3;
-    assert_eq!(program, STEP_ROWS, "eight windows at K = 2");
+fn the_bounds_of_a_window_are_within_those_the_cuda_kernels_name() {
+    // What the CUDA backend says it computes exactly (`Backend::max_window_rows`): a whole control block.
+    let lib = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../sparkplug-cuda/src/lib.rs")).unwrap();
+    let says = lib.split("fn max_window_rows(&self) -> u32 {").nth(1).and_then(|body| body.split('}').next()).map(str::trim);
+    let device = match says {
+        None => EXACT_WINDOW_ROWS,
+        Some("sparkplug_core::arch::WindowLimits::MAX_ROWS") => WindowLimits::MAX_ROWS,
+        Some(other) => panic!("the CUDA backend says it takes windows of {other:?} rows: tell this test how many these are"),
+    };
+    assert!(device >= EXACT_WINDOW_ROWS, "fewer than the engine makes for a backend that says nothing");
     let bounds = [
-        ("include/sparkplug_m2.h", "SPK_M2_SCREEN_ROWS = ", EXACT_WINDOW_ROWS),
-        ("kernels/k03_linear.cu", "kU4MaxRows = ", EXACT_WINDOW_ROWS),
-        ("kernels/k06_experts.cu", "kLineRows = ", EXACT_WINDOW_ROWS),
-        ("kernels/k11_dsa.cu", "kSmqaDecodeRows = ", EXACT_WINDOW_ROWS),
-        ("kernels/k09_decode.cu", "kMaxRows = ", EXACT_WINDOW_ROWS),
+        // The kernels that take the rows of a window in one launch, which is what a backend that says
+        // nothing is held to. More rows go to their batch kernels.
+        ("include/sparkplug_m2.h", "SPK_M2_SCREEN_ROWS", EXACT_WINDOW_ROWS),
+        ("kernels/k03_linear.cu", "kU4MaxRows", EXACT_WINDOW_ROWS),
+        ("kernels/k06_experts.cu", "kLineRows", EXACT_WINDOW_ROWS),
+        ("kernels/k11_dsa.cu", "kSmqaDecodeRows", device),
+        ("kernels/k09_decode.cu", "kMaxRows", device),
         // K09 stores the state after a window's first row, and of the rows behind it only what changed.
         // The next step replays these up to the last row kept: a window has as many as rows, less one.
-        ("kernels/k09_decode.cu", "kMaxChain = ", EXACT_WINDOW_ROWS - 1),
-        ("shim/rt_internal.h", "#define SPK_STEP_ROWS ", program),
-        ("kernels/k06_experts.cu", "kStepRows = ", program),
+        ("kernels/k09_decode.cu", "kMaxChain", device - 1),
+        ("include/sparkplug_cuda.h", "SPK_STEP_ROWS", SPK_STEP_ROWS),
+        ("kernels/k03_batch.cu", "kBatchRows", SPK_STEP_ROWS),
+        ("kernels/k06_experts.cu", "kStepRows", SPK_STEP_ROWS),
+        ("kernels/k13_screen.cu", "kMaxRows", SPK_STEP_ROWS),
     ];
     for (file, name, least) in bounds {
-        let text = std::fs::read_to_string(cuda.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
-        let at = text.find(name).unwrap_or_else(|| panic!("{file} has no {name:?} any more: check what bounds the rows there"));
-        let digits: String = text[at + name.len()..].chars().take_while(char::is_ascii_digit).collect();
-        let rows: u32 = digits.parse().unwrap_or_else(|_| panic!("{file}: {name}{digits:?}"));
-        assert!(rows >= least, "{file}: {name}{rows}, and the engine makes {least}");
+        let rows = named(file, name);
+        assert!(rows >= least, "{file}: {name} is {rows}, and the engine makes {least}");
     }
 }

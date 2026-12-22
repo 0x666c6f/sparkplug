@@ -223,8 +223,8 @@ fn run_window<B: Backend>(b: &mut B, w: &SpkWeight, x: &[u8], rows: usize, first
 }
 
 /// A decode window — the sampled row and its drafts — gives every row the bits it has alone
-/// (`k_linear_u4_rows` against `k_linear_u4`): what lets K = 2 verify drafts against the tokens
-/// K = 0 emits (G-X1). Shapes: every column split of the model's INT4 matrices (8, 12, 12, 3, 2,
+/// (`k_linear_u4_rows`, and `k_linear_u4_batch` above four rows, against `k_linear_u4`): what lets
+/// K > 0 verify drafts against the tokens K = 0 emits (G-X1). Shapes: every column split of the model's INT4 matrices (8, 12, 12, 3, 2,
 /// 1 with two rounds), blocks that leave warps idle, and one whose staging holds two rows per
 /// launch only ([3072 × 6144]). The window also meets the reference.
 #[test]
@@ -234,7 +234,7 @@ fn a_window_of_rows_is_bit_for_bit_its_rows_alone() {
     for (n, k) in [(4096usize, 3072usize), (3072, 1536), (3072, 4096), (12288, 3072), (18432, 3072), (40960, 3072), (3072, 6144)] {
         let t = tiles(n, k);
         let (wc, wr) = (weight(&mut cuda, &t, n, k), weight(&mut refb, &t, n, k));
-        for rows in 2..=4usize {
+        for rows in 2..=8usize {
             let x = activations(rows, k, n + rows);
             for (epilogue, name) in EPILOGUES {
                 if n > 20000 && epilogue != SPK_EPI_F32 {
@@ -247,6 +247,10 @@ fn a_window_of_rows_is_bit_for_bit_its_rows_alone() {
                     let got = &window[r * n * width..(r + 1) * n * width];
                     let differing = got.chunks_exact(width).zip(alone.chunks_exact(width)).filter(|(a, b)| a != b).count();
                     assert_eq!(differing, 0, "[{n}x{k}] {name}: row {r} of a window of {rows} differs from the row alone in {differing} of {n} values");
+                }
+                // The reference is slow, and the rows above are the rows alone, whatever their number.
+                if (5..=7).contains(&rows) {
+                    continue;
                 }
                 let reference = run_window(&mut refb, &wr, &x, rows, 0, epilogue);
                 let e = rel(&values(&window, epilogue), &values(&reference, epilogue));

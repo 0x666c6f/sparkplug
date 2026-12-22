@@ -9,9 +9,9 @@
 //! ([`drafts_for_batch`]).
 use smallvec::SmallVec;
 
-use super::k::{Drafts, KRule};
+use super::k::{Drafts, KRule, MAX_DRAFTS};
 use crate::arch::Drafter;
-use crate::backend::{SPK_MAX_BATCH, SPK_MAX_ENTRIES};
+use crate::backend::{SPK_MAX_BATCH, SPK_MAX_ENTRIES, SPK_STEP_ROWS};
 use crate::ids::RequestId;
 
 /// `--max-concurrency` default.
@@ -34,6 +34,12 @@ pub fn drafts_for_batch(k: u8, entries: usize, full: usize) -> u8 {
     } else {
         k.min(1)
     }
+}
+
+/// The most drafts a window of a program over `entries` slots has: its rows are
+/// [`SPK_STEP_ROWS`] at most, whatever the requests ask for.
+pub fn drafts_for_rows(entries: usize) -> u8 {
+    (SPK_STEP_ROWS as usize / entries.max(1)).saturating_sub(1).min(MAX_DRAFTS) as u8
 }
 
 /// What two slots must have in common to decode in one program.
@@ -167,7 +173,7 @@ mod tests {
     }
 
     fn rule(full: usize, programs: u64) -> KRule {
-        KRule { full, costs: StepCosts::default(), rows: 24, programs }
+        KRule { full, costs: StepCosts::default(), programs }
     }
 
     fn planned(decoding: &[StepEntry], max_entries: usize, full: usize) -> SmallVec<[BatchPlan; 2]> {
@@ -239,21 +245,29 @@ mod tests {
     }
 
     #[test]
-    fn a_program_has_no_more_rows_than_the_kernels_take() {
-        // Windows of three drafts, which the host can write for a slot or a few.
-        let sure = [0.99; 7];
-        let deep = |i| {
-            let drafts = |most| Drafts { most, chances: sure, fixed: false };
-            StepEntry { at_hand: drafts(3), written: true, next: drafts(3), ..entry(i, 0, 0) }
-        };
-        let k = |n: u64, rows: usize| {
-            let e: Vec<StepEntry> = (0..n).map(deep).collect();
-            let p = &plan_steps(&e, 16, &KRule { rows, ..rule(3, 0) })[0];
-            assert!(p.entries() * p.window() <= rows.max(n as usize));
-            (p.k, p.drafter.drafts())
-        };
-        assert_eq!([1, 6, 7, 8, 16].map(|n| k(n, 24)), [(3, 3), (3, 3), (2, 2), (2, 2), (0, 0)]);
-        assert_eq!((k(16, 48), k(1, 4), k(1, 3)), ((2, 2), (3, 3), (2, 2)));
+    fn a_program_has_at_most_24_rows() {
+        let deepest = [7, 7, 7, 5, 3, 3, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0];
+        assert_eq!(std::array::from_fn(|i| drafts_for_rows(i + 1)), deepest);
+        for (n, k) in (1..=16u64).zip(deepest) {
+            // Seven drafts at hand, and room to make seven more, at every size: the requests' own, those of
+            // drafters that are nearly always right, and drafts the host wrote.
+            let sure = |e: StepEntry| {
+                let drafts = Drafts { most: 7, chances: [0.99; 7], fixed: false };
+                StepEntry { at_hand: drafts, next: drafts, ..e }
+            };
+            let own = |i| entry(i, 7, 7);
+            let kinds: [&dyn Fn(u64) -> StepEntry; 3] = [&own, &|i| sure(own(i)), &|i| StepEntry { written: true, ..sure(own(i)) }];
+            for of in kinds {
+                let e: Vec<StepEntry> = (0..n).map(of).collect();
+                let p = &planned(&e, 16, 16)[0];
+                let drafter = if k > 0 { Drafter::Draft(k) } else { Drafter::Track };
+                assert_eq!((p.k, &p.drafts[..], p.drafter), (k, &vec![k; n as usize][..], drafter), "{n} slots");
+                assert!(p.entries() * p.window() <= SPK_STEP_ROWS as usize, "{n} slots");
+            }
+        }
+        // Version 1's windows fit a program of eight.
+        let e: Vec<StepEntry> = (0..8).map(|i| entry(i, 2, 2)).collect();
+        assert_eq!((planned(&e, 8, 8)[0].k, planned(&e, 8, 8)[0].drafter), (2, Drafter::Draft(2)));
     }
 
     #[test]

@@ -86,9 +86,6 @@ pub(super) struct Runner {
     /// The largest K of a step, with drafts of the MTP drafter's and with the host's ([`window_ks`]).
     pub(super) k_max: u8,
     pub(super) host_k_max: u8,
-    /// The most rows of a step program: windows of the architecture's K for all entries, which is what
-    /// the kernels are made for, or one of the host's.
-    pub(super) step_rows: usize,
     /// The host drafters nobody has: there is one for every request that can be active.
     pub(super) drafters: Vec<Box<dyn HostDrafter>>,
     /// The Q2 screen serves the steps of eligible requests.
@@ -374,10 +371,15 @@ impl Runner {
         let bitmap = backend.alloc(16, MemClass::Control)?;
         let control = ControlAddrs { ctl: ctl.dev, slot: slot.dev, ids: ids.dev, checkpoint_bitmap: bitmap.dev, checkpoint_out: pool.checkpoint_staging() };
         let spec = arch.spec().clone();
+        // Row `r` of a window writes ring entry `ring_base + 1 + r`, and the entry at `ring_base`
+        // has to outlive the window (`WindowLimits`).
+        if geom.recurrent_bytes > 0 && (geom.ring_entries as u32) < spec.max_k as u32 + 2 {
+            return Err(EngineError::Config(format!("windows of {} drafts over {} ring entries", spec.max_k, geom.ring_entries)));
+        }
         // The drafter's program uses kernel operations a backend may lack (docs/M2_NOTES.md): without
         // them it runs K = 0.
         let (k_max, host_k_max) = window_ks(arch.as_ref(), backend.as_ref(), cfg.host_drafts.max_k);
-        let max_step_rows = 1 + spec.max_k.max(host_k_max) as u32;
+        let max_step_rows = 1 + k_max.max(host_k_max) as u32;
         let limits = Limits { max_prefill_rows: cfg.max_prefill_rows, max_step_rows, max_step_entries: entries, max_context: cfg.max_context };
         let mut scratch = ScratchMap { control, ..Default::default() };
         for (name, bytes) in arch.scratch_plan(&limits).buffers {
@@ -423,7 +425,6 @@ impl Runner {
             stochastic_in_graph,
             k_max,
             host_k_max,
-            step_rows: (entries * (1 + spec.max_k as u32)).max(max_step_rows) as usize,
             drafters: drafter.filter(|_| host_k_max > 0).map_or(vec![], |new| (0..slots).map(|_| new()).collect()),
             screen,
             since_audit: 0,
@@ -698,7 +699,7 @@ impl Runner {
 
     /// What the K of the next programs goes by.
     fn rule(&self) -> KRule {
-        KRule { full: self.full_k, costs: self.costs.unwrap_or_default(), rows: self.step_rows, programs: self.programs }
+        KRule { full: self.full_k, costs: self.costs.unwrap_or_default(), programs: self.programs }
     }
 
     /// Gives the request a host drafter, if the engine has them and the request takes what they draft. It

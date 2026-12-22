@@ -1,8 +1,9 @@
 //! K09 under factor commit (`SPK_GDP_FACTOR_COMMIT`, lever L3) on the device at NemoChonk-Nano's
 //! mixer geometry (24 heads, key 128, value 64, three Householder updates, d_model 3072), in the
-//! ring of four entries the engine allocates for K = 2: a slot stepped with the flag produces, bit
-//! for bit, the outputs of the device K09 on a full-state ring and the states it stored wherever a
-//! state is stored in full; both meet the reference within the K09 tolerances of tests/gdp.rs.
+//! ring of four entries the engine allocates for K = 2 and in that of nine for windows of eight
+//! rows: a slot stepped with the flag produces, bit for bit, the outputs of the device K09 on a
+//! full-state ring and the states it stored wherever a state is stored in full; both meet the
+//! reference within the K09 tolerances of tests/gdp.rs.
 //! Also: what a draft row writes, and what is unsupported. Needs a CUDA device (feature `cuda`).
 #![cfg(feature = "cuda")]
 
@@ -16,11 +17,10 @@ use sparkplug_format::fixture::Rng;
 
 const G: GdpGeom = GdpGeom { heads: 24, key_dim: 128, value_dim: 64, householder: 3 };
 const D: usize = 3072;
+/// The ring of K = 2, whose windows have at most three rows.
 const ENTRIES: u32 = 4;
-/// Rows of a step: K = 2, so at most three.
-const MAX_ROWS: usize = 3;
-/// Rows the buffers hold: also the four-row step a ring of four cannot take.
-const BUF_ROWS: usize = 4;
+/// Rows the buffers hold: those of the longest window.
+const BUF_ROWS: usize = 8;
 const NUMERIC_FAULT: u32 = 4;
 
 fn put<B: Backend>(b: &mut B, bytes: &[u8], class: MemClass) -> Dev {
@@ -62,11 +62,12 @@ struct Side {
 struct Rig<B> {
     b: B,
     sides: Vec<Side>,
+    entries: u32,
     entry_bytes: u64,
 }
 
 impl<B: Backend> Rig<B> {
-    fn new(mut b: B, sides: usize) -> Rig<B> {
+    fn new(mut b: B, sides: usize, entries: u32) -> Rig<B> {
         let g = G;
         let h = g.heads as usize;
         let bf = |b: &mut B, v: &[f32]| put(b, &f32_to_bf16_bytes(v), MemClass::Scratch);
@@ -78,7 +79,7 @@ impl<B: Backend> Rig<B> {
         let x = put(&mut b, &vec![0u8; BUF_ROWS * D * 2], MemClass::Scratch);
         let (ring_offset, entry_bytes) = (g.state_bytes(), 2 * g.state_bytes());
         // Entry 1 holds the start state; the other entries hold bytes no step may read.
-        let mut ring_bytes: Vec<u8> = (0..ENTRIES as u64 * entry_bytes).map(|i| (i * 31 % 251) as u8).collect();
+        let mut ring_bytes: Vec<u8> = (0..entries as u64 * entry_bytes).map(|i| (i * 31 % 251) as u8).collect();
         let s0: Vec<u8> =
             (0..(g.recurrent_bytes() / 4) as usize).flat_map(|i| (((i + 13) * 2654435761 % 1000) as f32 / 1000.0 * 0.2 - 0.1).to_le_bytes()).collect();
         let w0 = f32_to_bf16_bytes(&gen(g.conv_channels() as usize * 3, 17, 2.0, 0.0));
@@ -88,7 +89,7 @@ impl<B: Backend> Rig<B> {
         let sides = (0..sides)
             .map(|_| {
                 let ring = put(&mut b, &ring_bytes, MemClass::State);
-                let sv = SpkSlotView { ring, ring_entries: ENTRIES, recurrent_bytes: entry_bytes, ..Default::default() };
+                let sv = SpkSlotView { ring, ring_entries: entries, recurrent_bytes: entry_bytes, ..Default::default() };
                 let slot = put(&mut b, &sv.to_bytes(), MemClass::Control);
                 let ctl = put(&mut b, &SpkStepCtl { position: START, ring_base: 1, rows: 1, ..Default::default() }.to_bytes(), MemClass::Control);
                 let out = put(&mut b, &vec![0u8; BUF_ROWS * g.o_dim() as usize * 2], MemClass::Scratch);
@@ -116,7 +117,7 @@ impl<B: Backend> Rig<B> {
                 Side { a, ring, ctl }
             })
             .collect();
-        Rig { b, sides, entry_bytes }
+        Rig { b, sides, entries, entry_bytes }
     }
 
     /// The inputs of step `n`, `rows` rows.
@@ -148,7 +149,7 @@ impl<B: Backend> Rig<B> {
         for side in 0..self.sides.len() {
             let mut c = self.ctl(side);
             c.prev_ring_base = c.ring_base;
-            c.ring_base = (c.ring_base + 1 + commit) % ENTRIES;
+            c.ring_base = (c.ring_base + 1 + commit) % self.entries;
             c.commit_row = commit;
             c.position += 1 + commit as u64;
             self.set_ctl(side, &c);
@@ -162,7 +163,7 @@ impl<B: Backend> Rig<B> {
     }
 
     fn ring(&mut self, side: usize) -> Vec<u8> {
-        read(&mut self.b, self.sides[side].ring, ENTRIES as u64 * self.entry_bytes)
+        read(&mut self.b, self.sides[side].ring, self.entries as u64 * self.entry_bytes)
     }
 }
 
@@ -212,22 +213,33 @@ const FACTOR: usize = 1;
 
 #[test]
 fn a_slot_under_factor_commit_decodes_what_k09_does_on_full_states_bit_for_bit() {
-    let mut dev = Rig::new(CudaBackend::new().expect("backend"), 2);
-    let mut oracle = Rig::new(ReferenceBackend::new(), 1);
+    // Windows of up to three rows; the reference is slow and follows the first steps.
+    decodes_what_k09_does_on_full_states(ENTRIES, 160, 40);
+}
+
+#[test]
+fn a_slot_with_windows_of_up_to_eight_rows_decodes_what_k09_does_on_full_states() {
+    decodes_what_k09_does_on_full_states(9, 200, 12);
+}
+
+/// Steps of 1 to `entries − 1` rows, each committing any of them; the reference follows the first
+/// `followed`.
+fn decodes_what_k09_does_on_full_states(entries: u32, steps: usize, followed: usize) {
+    let mut dev = Rig::new(CudaBackend::new().expect("backend"), 2, entries);
+    let mut oracle = Rig::new(ReferenceBackend::new(), 1, entries);
     let mut rng = Rng::new(7);
     // Steps by the number of factor records their start state took, and drafts stored in full.
-    let (mut chains, mut full_drafts) = ([0u32; MAX_ROWS], 0);
+    let (mut chains, mut full_drafts) = (vec![0u32; entries as usize - 1], 0);
     let mut worst = (0u32, 0f64);
-    for step in 0..160usize {
-        let rows = 1 + (rng.next_u64() % MAX_ROWS as u64) as u32;
+    for step in 0..steps {
+        let rows = 1 + (rng.next_u64() % (entries as u64 - 1)) as u32;
         let ctl = dev.ctl(FACTOR);
         chains[ctl.factor_chain() as usize] += 1;
         dev.inputs(step, rows as usize);
         let want = dev.decode(K09, rows, false);
         let got = dev.decode(FACTOR, rows, true);
         assert!(got == want, "step {step}: outputs of {rows} rows differ from K09 on full states");
-        // The reference is slow; it follows the first steps.
-        let with_oracle = step < 40;
+        let with_oracle = step < followed;
         if with_oracle {
             oracle.inputs(step, rows as usize);
             let reference = oracle.decode(0, rows, true);
@@ -237,7 +249,7 @@ fn a_slot_under_factor_commit_decodes_what_k09_does_on_full_states_bit_for_bit()
         }
         // Every row stored in full is K09's record, conv window included: what a checkpoint copies.
         for r in (0..rows).filter(|&r| ctl.stores_full(r)) {
-            let entry = (ctl.ring_base + 1 + r) % ENTRIES;
+            let entry = (ctl.ring_base + 1 + r) % entries;
             let record = dev.record(FACTOR, entry);
             assert!(record == dev.record(K09, entry), "step {step}: the state after row {r}");
             if with_oracle {
@@ -254,14 +266,14 @@ fn a_slot_under_factor_commit_decodes_what_k09_does_on_full_states_bit_for_bit()
     }
     assert!(chains.iter().all(|&n| n > 0) && full_drafts > 0, "chains {chains:?}, {full_drafts} drafts on the grid");
     eprintln!(
-        "factor commit, 160 steps, chains {chains:?}, {full_drafts} drafts on the grid: against the reference ≤ {} BF16 step, output rel ≤ {:.3e}",
+        "factor commit, {steps} steps, chains {chains:?}, {full_drafts} drafts on the grid: against the reference ≤ {} BF16 step, output rel ≤ {:.3e}",
         worst.0, worst.1
     );
 }
 
 #[test]
 fn a_draft_row_writes_only_its_factors_and_the_base_entry_is_only_read() {
-    let mut dev = Rig::new(CudaBackend::new().expect("backend"), 2);
+    let mut dev = Rig::new(CudaBackend::new().expect("backend"), 2, ENTRIES);
     // Row 2 ends on the grid: its state is what a checkpoint would copy.
     for (first, full_rows) in [(START, vec![0u32]), (64 - 3, vec![0, 2])] {
         for side in [K09, FACTOR] {
@@ -295,7 +307,7 @@ fn a_draft_row_writes_only_its_factors_and_the_base_entry_is_only_read() {
 
 #[test]
 fn unsupported_calls_and_rings_the_step_does_not_fit() {
-    let mut dev = Rig::new(CudaBackend::new().expect("backend"), 2);
+    let mut dev = Rig::new(CudaBackend::new().expect("backend"), 2, ENTRIES);
     let a = SpkGdpDecodeArgs { flags: SPK_GDP_FACTOR_COMMIT, ..dev.sides[FACTOR].a };
     // A head whose factors (4·(8 + 8) + 1 = 65 floats) do not fit its share (64 floats).
     let small = SpkGdpDecodeArgs { heads: 1, key_dim: 8, value_dim: 8, householder: 4, ..a };
@@ -313,7 +325,7 @@ fn unsupported_calls_and_rings_the_step_does_not_fit() {
     // nothing and raises NUMERIC_FAULT. Four rows would overwrite the base entry; the state three
     // rows back is not in a ring of four once the step before has filled it.
     dev.inputs(0, BUF_ROWS);
-    for (rows, commit_row) in [(BUF_ROWS as u32, 0u32), (1, 3)] {
+    for (rows, commit_row) in [(ENTRIES, 0u32), (BUF_ROWS as u32, 0), (1, 3), (1, 7)] {
         let c = SpkStepCtl { flags_out: 0, commit_row, ..dev.ctl(FACTOR) };
         dev.set_ctl(FACTOR, &c);
         let ring = dev.ring(FACTOR);

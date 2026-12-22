@@ -10,15 +10,19 @@ are already in the order the kernels read them, a decode step that is a single C
 continuous batching for a single user's concurrent requests, and an OpenAI-compatible HTTP server in
 front.
 
-> **Status (2026-12-21): M0 done, M1 in progress, gates not met.** The format, converter, reference
-> backend, engine, CLI and server skeleton exist and are tested on the CPU
-> ([docs/M0_NOTES.md](docs/M0_NOTES.md)). All 14 CUDA kernel families run on a DGX Spark and agree with
-> the reference backend on the real 31.8 GB artifact, which loads in 1.9 s and generates text
-> ([docs/M1_NOTES.md](docs/M1_NOTES.md)). **Measured: exact decode (K = 0) at 52.1 tok/s against an M1
-> gate of 60; cold prefill 4.7 times slower than its gate; model parity against the baseline not yet
-> run.** No MTP, no CUDA graphs, no HTTP generation yet. Every other sparkplug figure below is still a
-> projection, tagged `[ESTIMATE]`, derived from measurements of the existing baseline. Start with
-> [docs/SPEC.md](docs/SPEC.md).
+> **Status (2026-12-22): the tok/s and TTFT gates of M1 and M2 pass on a DGX Spark** whose CPUs are not busy
+> with other work (they share the memory with the GPU). Measured with the stock model
+> ([docs/M2_NOTES.md](docs/M2_NOTES.md)):
+>
+> - one stream, temperature 0: **112.8 tok/s** including TTFT (gate 110, baseline 92.94);
+> - cold prefill of 5,960 tokens: TTFT 1.644 s (gate 1.703 s, baseline 1.811 s);
+> - through the server: 224 to 256 tok/s in all for 4 streams, and 291 to 329 tok/s for 8;
+> - GSM8K-300: 290 correct against the baseline's 289 (on an earlier commit, 4c5d14a).
+>
+> Still owed are the two comparisons that need new runs of the baseline (model parity, `spark-real-bench`),
+> the bandwidth clause of one M1 gate, and four of M3's five gates. [docs/ROADMAP.md](docs/ROADMAP.md) has the
+> state of every milestone. Figures below that are tagged `[ESTIMATE]` are the projections the design
+> started from. Start with [docs/SPEC.md](docs/SPEC.md).
 
 ---
 

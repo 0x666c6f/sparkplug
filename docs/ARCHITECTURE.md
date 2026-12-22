@@ -226,7 +226,7 @@ pub struct ArchSpec {
     pub d_model: u32,                // 3_072
     pub n_blocks: u16,               // 40
     pub max_context: u32,            // 1_048_576 (params.json max_position_embeddings)
-    pub max_k: u8,                   // 2 in v1
+    pub max_k: u8,                   // 2 by default, up to 7 (WindowLimits, --mtp-k)
     pub bos: TokenId, pub eos: TokenId,
     pub dialect: ChatDialect,        // MistralV15
 }
@@ -237,7 +237,7 @@ pub struct StateGeometry {
     pub index_key_bytes: u32,        // 132
     pub recurrent_bytes: u64,        // 28_409_856 (all 32 GDP mixers); 0 for a pure-attention model
     pub checkpoint_grid: u32,        // 64; 1 when recurrent_bytes == 0
-    pub ring_entries: u8,            // max_k + 2 = 4
+    pub ring_entries: u8,            // max_k + 2, at least 4 (WindowLimits)
 }
 
 pub struct StepShape { pub k: u8, pub head: HeadMode, pub part: StepPart, pub drafter: Drafter }
@@ -722,9 +722,9 @@ There is one physical pool; the design decides *who owns which pages*, not where
 | Weights | the `.splug` file | 31,794,925,568 B `[TOOL]` | residency tier ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §7); tier A/A′: page cache, no private copy |
 | KV arenas | per slot: 9 layers × (528 + 132) B × capacity | 778,567,680 B per slot `[TOOL]`; 6,228,541,440 B for 8 | reserved at start, touched lazily (pages appear as positions are written) |
 | GDP checkpoints | 28,409,856 B each | budget 4 GiB → 151 checkpoints `[ESTIMATE: 2³² ÷ 28,409,856]` | pool of fixed-size records |
-| State rings | per slot: 4 entries × 28,409,856 B | 113,639,424 B per slot; 909,115,392 B for 8 | once |
+| State rings | per slot: 4 entries × 28,409,856 B (K + 2 entries when `--mtp-k` is above 2) | 113,639,424 B per slot; 909,115,392 B for 8 | once |
 | Prefill scratch | W25 936.6 MB + GDP records 556.8 MB + activations | ≈ 2.5 GB `[ESTIMATE: sum of the buffers listed in CUDA_KERNELS.md K07, K10 plus [8192 × 18432] BF16 302 MB, wide residual 151 MB, dense hidden 201 MB, selection lists 67 MB and smaller ones]` | once |
-| Decode scratch, control | for ≤ 24 rows (a program of ≤ 8 entries × ≤ 3 rows): logits and the screen's approximate logits, 24 × 262,144 × 4 B each, the attention's partial sums, the drafter's rows, 8 control blocks and slot records; other activations share the prefill scratch | ≈ 79 MB `[ESTIMATE: sum of the buffers in hybrid.rs, scratch_plan]` | once |
+| Decode scratch, control | for ≤ 24 rows (`SPK_STEP_ROWS`: a program of ≤ 8 entries × ≤ 3 rows, or fewer entries with longer windows): logits and the screen's approximate logits, 24 × 262,144 × 4 B each, the attention's partial sums, the drafter's rows, 8 control blocks and slot records; other activations share the prefill scratch | ≈ 79 MB `[ESTIMATE: sum of the buffers in hybrid.rs, scratch_plan]` | once |
 | Staging | pinned host buffer (§5.3) | 16,777,216 B | once |
 
 Total ≈ 29.6 GiB of weights + ≈ 13.1 GiB of state and scratch `[ESTIMATE: 5.80 + 4.00 + 0.85 + 2.33 + 0.07 + 0.02 GiB]`, against 51.1 GiB of GPU memory
@@ -1007,6 +1007,12 @@ once for all rows ([CUDA_KERNELS.md](CUDA_KERNELS.md) §1.4). There are no paddi
 `--step-batch` (8) decoding slots run as two programs. The control blocks and slot records are data in
 control memory, so one graph serves any set of slots. Programs of up to three entries draft at K = 2,
 larger ones at K = 1 ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md) has the measurements).
+
+**Longer windows.** A window has up to eight rows, what `SpkStepCtl` holds. `WindowLimits` ties the drafts to
+the state ring: row r writes ring entry `ring_base + 1 + r`, and the entry at `ring_base` has to outlive the
+window, so K drafts need K + 2 entries. The engine's K is the smallest of three limits: the architecture's
+`max_k`, the rows the backend computes with the bits they have alone (`Backend::max_window_rows`: 8 on the
+GB10 and on the reference backend), and what a program of B entries has rows for (`drafts_for_rows`).
 
 **The scaffold of `step_graph`.** The next paragraph and the graph sizes 1, 2, 4 and 8 with padding entries
 describe `sparkplug-cuda/src/step_graph` ([M2_STEPGRAPH_NOTES.md](M2_STEPGRAPH_NOTES.md)), a table of graphs

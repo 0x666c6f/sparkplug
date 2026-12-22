@@ -596,7 +596,7 @@ __global__ void __launch_bounds__(kSelWarps * 32) k_dsa_select(DsaP p) {
 /* ---- K12 ------------------------------------------------------------------------------------ */
 
 const uint32_t kChunk = 32;     /* selected positions per chunk: one line of `sel` */
-const uint32_t kSmqaDecodeRows = 4; /* rows of a window that are split over blocks like a single row */
+const uint32_t kSmqaDecodeRows = 8; /* rows of a window (SpkStepCtl::window_ids) that are split over blocks like a single row */
 const uint32_t kSmqaHeads = 16; /* heads the register and shared-memory layouts of K12 hold */
 
 struct SmqaP {

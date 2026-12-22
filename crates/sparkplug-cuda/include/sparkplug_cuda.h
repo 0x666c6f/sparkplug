@@ -18,7 +18,7 @@
  *   SpkBatchView (256 B) lists the slots of one decode step; ctl->batch == NULL is the B = 1 fast
  *   path, so every launcher that takes a SpkStepCtl* reaches slot_ids[] / batch_size through it;
  *   SPK_MEM_STAGING + SpkStagingView: the 16 MiB pinned host staging buffer for token readback;
- *   SPK_MAX_BATCH, SPK_FULL_K_ENTRIES, SPK_STAGING_BYTES.
+ *   SPK_MAX_BATCH, SPK_FULL_K_ENTRIES, SPK_STEP_ROWS, SPK_STAGING_BYTES.
  *
  * Batched step programs (ADR-003, M2): one program advances B <= SPK_MAX_ENTRIES decoding slots.
  * It runs B * E rows, E per entry, entry by entry. K02-K04 and K06-K08 see only rows. K01, K05,
@@ -85,7 +85,8 @@ enum { SPK_ADVISE_READ_MOSTLY = 1 };
 /* Concurrency (ADR-003 revised): up to SPK_MAX_BATCH slots decode in one step. A program over at
  * most SPK_FULL_K_ENTRIES of them drafts at the requests' K, a larger one one token an entry. */
 enum { SPK_MAX_BATCH = 16, SPK_FULL_K_ENTRIES = 3 };
-enum { SPK_MAX_ENTRIES = 8 };                           /* entries of one step program */
+enum { SPK_MAX_ENTRIES = 8,                             /* entries of one step program */
+       SPK_STEP_ROWS = 24 };                            /* and its rows, all entries' windows of up to 8 together */
 #define SPK_STAGING_BYTES 16777216ull                   /* 16 MiB pinned readback staging */
 
 /* Runtime functions (16: the 15 of ARCHITECTURE.md §5.2 and the residency probe's streaming read). */

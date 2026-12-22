@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use sparkplug_core::arch::WindowLimits;
 use sparkplug_core::backend::{Backend, Dev, KernelCall, SpkSlotView, SpkStepCtl, SPK_HEAD_ARGMAX};
 use sparkplug_core::engine::{
     emitted_tokens, finish_reason, Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, Generation, HeadConfig, HostDraftConfig,
@@ -19,7 +20,7 @@ use sparkplug_core::tokenizer::Tokenizer;
 use sparkplug_core::weights::{TensorRole, WeightStore};
 use sparkplug_core::{HostStatePool, ModelArch, PoolConfig, StatePool};
 use sparkplug_format::{MemStore, Tekken};
-use sparkplug_models::arch_from_store;
+use sparkplug_models::arch_with_window;
 
 /// The bytes of a tiny artifact, converted once per test binary.
 pub fn artifact(recipe: RecipeId) -> &'static [u8] {
@@ -77,6 +78,10 @@ pub struct RigOptions {
     /// `EngineConfig::dual_stream`, and where the backend logs its lanes (`log_lanes`).
     pub dual_stream: bool,
     pub lanes: Option<LaneLog>,
+    /// The architecture's windows (version 1's), and the rows of one the backend says it computes
+    /// exactly (`None`: what the reference backend says).
+    pub window: WindowLimits,
+    pub window_rows: Option<u32>,
 }
 
 impl Default for RigOptions {
@@ -109,6 +114,8 @@ impl Default for RigOptions {
             host_drafts: HostDraftConfig::default(),
             dual_stream: EngineConfig::default().dual_stream,
             lanes: None,
+            window: WindowLimits::V1,
+            window_rows: None,
         }
     }
 }
@@ -154,7 +161,7 @@ pub fn rig_with(o: RigOptions) -> Rig {
     }
     let store = Arc::new(MemStore::from_bytes(&bytes).unwrap());
     let tokenizer = Tekken::from_store(store.as_ref()).unwrap();
-    let arch = arch_from_store(store.as_ref(), &RouterConfig::default()).unwrap();
+    let arch = arch_with_window(store.as_ref(), &RouterConfig::default(), o.window).unwrap();
     let geom = arch.state_geometry();
     let mut shared = SharedBackend::new();
     let pool_cfg = PoolConfig { slots: o.slots, capacity_tokens: o.max_context as u64, checkpoint_budget: o.checkpoint_budget, turn_keep: o.turn_keep };
@@ -174,6 +181,9 @@ pub fn rig_with(o: RigOptions) -> Rig {
     }
     if let Some(log) = o.lanes {
         ib = ib.log_lanes(log);
+    }
+    if let Some(rows) = o.window_rows {
+        ib = ib.window_rows(rows);
     }
     let gate = ib.gate.clone();
     let backend: Box<dyn Backend> = Box::new(ib);
@@ -300,8 +310,9 @@ pub enum Draft {
 struct SlotScript {
     prompt_len: usize,
     truth: Vec<TokenId>,
-    /// Per program that drafts (the first token, then each step), its two drafts; cycled.
-    pattern: Vec<[Draft; 2]>,
+    /// Per program that drafts (the first token, then each step), its drafts, the last of which
+    /// goes for those after it; cycled.
+    pattern: Vec<Vec<Draft>>,
     programs: usize,
 }
 
@@ -328,7 +339,8 @@ impl ScriptState {
         if n == 0 {
             return None;
         }
-        let kind = script.pattern[(script.programs - 1) % n][j.min(1)];
+        let drafts = &script.pattern[(script.programs - 1) % n];
+        let kind = drafts[j.min(drafts.len() - 1)];
         let at = (ctl.position as usize + 1 + j).checked_sub(script.prompt_len)?;
         let truth = *script.truth.get(at)?;
         match kind {
@@ -348,12 +360,13 @@ pub struct DraftScript(Arc<Mutex<ScriptState>>);
 impl DraftScript {
     /// Scripts the request in slot 0: `truth` are the tokens it emits after a prompt of
     /// `prompt_len` tokens (from a run without drafts).
-    pub fn set(&self, prompt_len: usize, truth: &[TokenId], pattern: &[[Draft; 2]]) {
+    pub fn set(&self, prompt_len: usize, truth: &[TokenId], pattern: &[impl AsRef<[Draft]>]) {
         self.set_slot(0, prompt_len, truth, pattern);
     }
 
-    pub fn set_slot(&self, slot: SlotId, prompt_len: usize, truth: &[TokenId], pattern: &[[Draft; 2]]) {
-        self.0.lock().unwrap().slots.insert(slot, SlotScript { prompt_len, truth: truth.to_vec(), pattern: pattern.to_vec(), programs: 0 });
+    pub fn set_slot(&self, slot: SlotId, prompt_len: usize, truth: &[TokenId], pattern: &[impl AsRef<[Draft]>]) {
+        let pattern = pattern.iter().map(|drafts| drafts.as_ref().to_vec()).collect();
+        self.0.lock().unwrap().slots.insert(slot, SlotScript { prompt_len, truth: truth.to_vec(), pattern, programs: 0 });
     }
 
     /// Drafts rewritten so far: `(right, wrong)`.

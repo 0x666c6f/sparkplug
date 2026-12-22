@@ -30,12 +30,6 @@ use crate::arch::ModelArch;
 use crate::backend::Backend;
 use crate::ids::TokenId;
 
-/// Rows of an entry's window that the kernels of the CUDA backend compute as they do one alone
-/// (docs/CUDA_KERNELS.md): the row kernels of K03, K06 and K11 and the maxima of K13 take four at once,
-/// and K09 stores the state of every row of a chain up to there. The architecture's three rows are
-/// within it, and so are host windows.
-pub const EXACT_WINDOW_ROWS: u32 = 4;
-
 /// Drafts for the windows of one request at a time.
 pub trait HostDrafter: Send {
     /// A new request: forgets the last one and takes its prompt.
@@ -102,8 +96,9 @@ pub type HostDrafterFactory = Arc<dyn Fn() -> Box<dyn HostDrafter> + Send + Sync
 /// [`Constraint`](super::Constraint) forces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostDraftConfig {
-    /// The most of them a window holds, 1 ..= 7. The entries of the state ring, the rows the backend
-    /// computes exactly ([`EXACT_WINDOW_ROWS`]) and the request's K bound it as well.
+    /// The most of them a window holds, 1 ..= 7. The entries of the state ring (`WindowLimits`: two more
+    /// than drafts, so 2 with version 1's), the rows the backend computes exactly
+    /// ([`Backend::max_window_rows`]) and the request's K bound it as well.
     pub max_k: u8,
 }
 
@@ -124,15 +119,17 @@ impl HostDraftConfig {
 }
 
 /// The largest K of a step on `backend`, for windows of the MTP drafter and for the host's: the
-/// architecture's, and `host_max_k` within what the state ring can roll back and the kernels compute
-/// exactly. Both are 0 on a backend whose kernels cannot verify drafts (`DeviceCaps::mtp_drafter`).
+/// architecture's, and `host_max_k` within what the state ring can roll back; both within the rows the
+/// kernels compute as they do one alone, and 0 on a backend whose kernels cannot verify drafts
+/// (`DeviceCaps::mtp_drafter`).
 pub(super) fn window_ks(arch: &dyn ModelArch, backend: &dyn Backend, host_max_k: u8) -> (u8, u8) {
     if !backend.caps().mtp_drafter {
         return (0, 0);
     }
+    let exact = backend.max_window_rows().saturating_sub(1).min(MAX_DRAFTS as u32) as u8;
     // The state a window starts from and the one after each of its rows are ring entries.
     let ring = arch.state_geometry().ring_entries.saturating_sub(2);
-    (arch.spec().max_k, host_max_k.min(ring).min(EXACT_WINDOW_ROWS as u8 - 1))
+    (arch.spec().max_k.min(exact), host_max_k.min(ring).min(exact))
 }
 
 #[cfg(test)]

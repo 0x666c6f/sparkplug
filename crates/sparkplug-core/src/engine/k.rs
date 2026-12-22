@@ -12,11 +12,12 @@
 //!
 //! K decides how many tokens a step emits and never which: verification keeps a draft only where it is
 //! the token sampled for its position.
-use super::batch::drafts_for_batch;
+use super::batch::{drafts_for_batch, drafts_for_rows};
+use crate::arch::WindowLimits;
 use crate::ids::TokenId;
 
 /// Drafts of the longest window: `SpkStepCtl::window_ids` holds eight tokens.
-pub const MAX_DRAFTS: usize = 7;
+pub const MAX_DRAFTS: usize = WindowLimits::MAX_ROWS as usize - 1;
 
 /// How likely the first draft of a window is right, the first two are, and so on.
 pub type Chances = [f32; MAX_DRAFTS];
@@ -79,7 +80,8 @@ pub struct StepCosts {
 
 impl Default for StepCosts {
     /// A line through the steps of 1 to 8 slots at K = 0, 1 and 2 that ADR-003 timed on a GB10 with
-    /// the stock artifact. It misses none by more than 4 % `[ESTIMATE]`.
+    /// the stock artifact. It misses none by more than 4 %, and those of a lone slot at K = 3 to 7
+    /// (docs/M2_NOTES.md §12), which it was not drawn through, by no more than 6 % `[ESTIMATE]`.
     fn default() -> Self {
         StepCosts { pass_ms: 11.4, row_ms: 1.74, batch_ms: 2.1, entry_ms: 0.1375, draft_ms: 0.85, draft_entry_ms: 0.11 }
     }
@@ -137,8 +139,6 @@ pub struct KRule {
     pub full: usize,
     /// Where the engine picks it: what a row has to be worth.
     pub costs: StepCosts,
-    /// The most rows of a program, those of all its slots together.
-    pub rows: usize,
     /// Step programs run so far.
     pub programs: u64,
 }
@@ -159,27 +159,22 @@ impl KRule {
     /// slots are then expected to emit. `next`: what each has a use for in its next window. `probe`: one
     /// draft more than pays.
     pub(super) fn make(&self, next: &[Drafts], probe: bool) -> (u8, f64) {
-        let n = next.len();
+        // What the program has no rows for is nothing to compare with either.
+        let (n, rows) = (next.len(), drafts_for_rows(next.len()) as usize);
         let own = drafts_for_batch(Drafts::most(next, |d| d.fixed) as u8, n, self.full) as usize;
-        let most = Drafts::most(next, |_| true);
+        let most = Drafts::most(next, |_| true).min(rows);
         let (best, rate) = self.costs.cycle(n, most, |k| Drafts::right(next, k));
         let picked = if next.iter().all(|d| d.fixed) { 0 } else { (best + probe as usize).min(most) };
-        (own.max(picked).min(self.deepest(n)) as u8, rate)
+        (own.min(rows).max(picked) as u8, rate)
     }
 
     /// How many drafts the windows of a program verify, at `rate` tokens per ms. `at_hand`: what each
     /// slot has.
     pub(super) fn verify(&self, at_hand: &[Drafts], rate: f64) -> u8 {
-        let n = at_hand.len();
-        let own = Drafts::most(at_hand, |d| d.fixed);
-        let picked =
-            if at_hand.iter().all(|d| d.fixed) { 0 } else { self.costs.depth(n, Drafts::most(at_hand, |_| true), rate, |k| Drafts::right(at_hand, k)) };
-        own.max(picked).min(self.deepest(n)) as u8
-    }
-
-    /// The most drafts of a window in a program over `slots` slots.
-    fn deepest(&self, slots: usize) -> usize {
-        (self.rows / slots.max(1)).saturating_sub(1).min(MAX_DRAFTS)
+        let (n, rows) = (at_hand.len(), drafts_for_rows(at_hand.len()) as usize);
+        let most = |of: fn(&Drafts) -> bool| Drafts::most(at_hand, of).min(rows);
+        let picked = if at_hand.iter().all(|d| d.fixed) { 0 } else { self.costs.depth(n, most(|_| true), rate, |k| Drafts::right(at_hand, k)) };
+        most(|d| d.fixed).max(picked) as u8
     }
 }
 
@@ -292,6 +287,30 @@ mod tests {
         assert_eq!(COSTS.program_ms(8, 8, Some(0)), COSTS.program_ms(8, 8, Some(1)), "keeping the drafter's rows is charged as one draft");
     }
 
+    /// docs/M2_NOTES.md §12, a lone slot on the c1 prompt: K, the ms between two steps, the tokens of a
+    /// step, and tok/s.
+    const TIMED_LONGER: [(usize, f64, f64, f64); 5] =
+        [(2, 18.15, 2.12, 116.6), (3, 20.89, 2.41, 114.8), (4, 23.21, 2.60, 111.8), (5, 26.66, 2.63, 98.7), (7, 29.87, 2.66, 89.5)];
+
+    #[test]
+    fn the_costs_go_on_to_windows_of_eight_rows() {
+        let step = |k: usize| COSTS.program_ms(1 + k, 1, Some(k));
+        for (k, ms, _, _) in TIMED_LONGER {
+            assert!((step(k) / ms - 1.0).abs() < 0.06, "K = {k}: {:.2} ms for {ms}", step(k));
+        }
+        // What a K brings against K = 2, as timed and by the costs: they pick the same.
+        let (_, _, tokens, speed) = TIMED_LONGER[0];
+        for (k, _, n, tok_s) in TIMED_LONGER {
+            let (timed, priced) = (tok_s / speed, (n / step(k)) / (tokens / step(2)));
+            assert!(timed <= 1.0 && priced <= 1.0 && (timed - priced).abs() < 0.04, "K = {k}: {priced:.3} for {timed:.3}");
+        }
+        let average = Acceptance::of(Average::MTP).chances();
+        let best = |slots: usize| COSTS.cycle(slots, MAX_DRAFTS, |k| slots as f64 * average[k - 1] as f64).0;
+        assert_eq!([1, 2, 3, 4, 5, 6, 8].map(best), [2, 2, 2, 1, 1, 1, 1], "a third draft of the MTP drafter pays nowhere");
+        // One that is nearly always right pays to the end of the window.
+        assert_eq!([1, 2, 3].map(|n| COSTS.cycle(n, MAX_DRAFTS, |k| n as f64 * 0.97f64.powi(k as i32)).0), [7, 7, 7]);
+    }
+
     /// The drafts made for each of `slots` slots, and the ones verified if they are all at hand.
     fn picked(slots: usize, chances: Chances) -> (usize, usize) {
         let right = |k: usize| slots as f64 * chances[k - 1] as f64;
@@ -395,13 +414,32 @@ mod tests {
         assert_eq!(of(&[], &[4]), (places(0), places(0)));
     }
 
+    /// Eight slots have two drafts each at most, for which a program has rows: that is what a row is
+    /// measured against, and not the seven they would have if they could.
+    #[test]
+    fn a_row_is_measured_against_programs_that_can_run() {
+        let rule = KRule { full: 3, costs: COSTS, programs: 0 };
+        let of = |most, chances| [Drafts { most, chances, fixed: false }; 8];
+        let sure = of(7, [0.99; MAX_DRAFTS]);
+        let (make, rate) = rule.make(&sure, false);
+        assert_eq!((make, rule.make(&sure, true).0), (2, 2));
+        let reachable = 8.0 * (1.0 + 2.0 * 0.99) / COSTS.program_ms(24, 8, Some(2));
+        assert!((rate - reachable).abs() < 1e-6, "{rate} tokens per ms for {reachable}");
+        assert_eq!(rule.verify(&sure, rate), 2);
+        // Drafts at hand that pay at that rate, and would not at the other one.
+        let (_, unreachable) = COSTS.cycle(8, 7, |_| 8.0 * 0.99);
+        let between = (0.5 * (rate + unreachable) * COSTS.row_ms) as f32;
+        let fair = of(2, [between; MAX_DRAFTS]);
+        assert_eq!((rule.verify(&fair, rate), rule.verify(&fair, unreachable)), (2, 0), "right {between} of the time");
+    }
+
     #[test]
     fn every_group_of_slots_has_its_turn_to_probe() {
         // Rounds of 1 to 16 programs, one after the other: each place probes, one program in 17.
         for programs in 1..=16usize {
             let mut probed = vec![0; programs];
             for round in 0..17 {
-                let rule = KRule { full: 3, costs: COSTS, rows: 24, programs: (round * programs) as u64 };
+                let rule = KRule { full: 3, costs: COSTS, programs: (round * programs) as u64 };
                 (0..programs).filter(|&i| rule.probes(i)).for_each(|i| probed[i] += 1);
             }
             assert_eq!(probed, vec![1; programs], "rounds of {programs}");
