@@ -35,24 +35,24 @@ const RUBBISH: u8 = 0xBB;
 
 const CAPACITY: u64 = 1024;
 
-struct Rng(u64);
+pub(super) struct Rng(pub u64);
 
 impl Rng {
-    fn below(&mut self, n: u64) -> u64 {
+    pub fn below(&mut self, n: u64) -> u64 {
         self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
         (self.0 >> 33) % n.max(1)
     }
 
-    fn one_in(&mut self, n: u64) -> bool {
+    pub fn one_in(&mut self, n: u64) -> bool {
         self.below(n) == 0
     }
 
-    fn pick<T: Copy>(&mut self, of: &[T]) -> T {
+    pub fn pick<T: Copy>(&mut self, of: &[T]) -> T {
         of[self.below(of.len() as u64) as usize]
     }
 }
 
-fn mix(mut h: u64) -> u64 {
+pub(super) fn mix(mut h: u64) -> u64 {
     h = (h ^ h >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     h = (h ^ h >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
     h ^ h >> 31
@@ -69,14 +69,23 @@ impl Model {
         std::iter::once(h).chain(tokens.iter().map(|&t| (h = mix(h ^ (t as u64 + 1)), h).1)).collect()
     }
 
-    fn spread(h: u64, what: u64, bytes: usize) -> impl Iterator<Item = u8> {
-        (0..bytes.div_ceil(8) as u64).flat_map(move |i| mix(h ^ what << 32 ^ i).to_le_bytes()).take(bytes)
+    fn spread(out: &mut Vec<u8>, h: u64, what: u64, bytes: usize) {
+        let end = out.len() + bytes;
+        for i in 0..bytes.div_ceil(8) as u64 {
+            out.extend_from_slice(&mix(h ^ what << 32 ^ i).to_le_bytes());
+        }
+        out.truncate(end);
     }
 
-    /// KV rows (`part` 0) or indexer keys (1) of positions `[from, tokens.len())` in one layer.
-    fn rows(&self, tokens: &[TokenId], from: usize, layer: usize, part: usize) -> Vec<u8> {
+    /// KV rows (`part` 0) or indexer keys (1) of the positions after `from` in one layer, given the
+    /// hash of every prefix.
+    fn rows(&self, prefixes: &[u64], from: usize, layer: usize, part: usize) -> Vec<u8> {
         let width = [self.0.kv_row_bytes, self.0.index_key_bytes][part] as usize;
-        Self::prefixes(tokens)[from + 1..].iter().flat_map(|&h| Self::spread(h, 2 + 2 * layer as u64 + part as u64, width)).collect()
+        let mut out = Vec::with_capacity((prefixes.len() - from) * width + 8);
+        for &h in &prefixes[from + 1..] {
+            Self::spread(&mut out, h, 2 + 2 * layer as u64 + part as u64, width);
+        }
+        out
     }
 
     /// The GDP state after `tokens`: zeros after none.
@@ -85,7 +94,9 @@ impl Model {
         if tokens.is_empty() {
             return vec![0; bytes];
         }
-        Self::spread(*Self::prefixes(tokens).last().unwrap(), 1, bytes).collect()
+        let mut out = Vec::with_capacity(bytes + 8);
+        Self::spread(&mut out, *Self::prefixes(tokens).last().unwrap(), 1, bytes);
+        out
     }
 }
 
@@ -128,6 +139,8 @@ struct World {
     p: HostStatePool,
     model: Model,
     max_rows: u32,
+    /// Decode steps of a request, at most.
+    most_steps: u64,
     /// Whether draft rows leave factors in the ring.
     factors: bool,
     running: Vec<Request>,
@@ -165,16 +178,20 @@ impl World {
         };
         let mut b = ReferenceBackend::new();
         let least = 1 + recurrent_bytes.div_ceil(strip);
-        let frames = match rng.below(6) {
+        let frames = match rng.below(8) {
             0 => 0,
             1 => least,
-            2 => least + rng.below(4 * least),
-            3 | 4 => 4 * least + rng.below(12 * least),
+            // Less than one long conversation.
+            2 | 3 => least + rng.below(10),
+            4 => least + rng.below(4 * least),
+            5 | 6 => 4 * least + rng.below(12 * least),
             _ => 4_000 * least,
         };
         let p = HostStatePool::new(g, cfg, &mut b).unwrap().with_policy(rng.pick(&[0, 64, 128, 256]), rng.pick(&[0.0, 0.2, 0.5, 1.0]));
         let p = p.with_ram_tier(frames * (strip + 256), &mut b).unwrap();
         let max_rows = rng.pick(&[50, 200, 1024]);
+        // Most of the traffic is short answers: they bring more turns, and more to evict.
+        let most_steps = rng.pick(&[2, 8, 60]);
         let factors = !rng.one_in(3);
         World {
             seed,
@@ -183,6 +200,7 @@ impl World {
             p,
             model: Model(g),
             max_rows,
+            most_steps,
             factors,
             running: vec![],
             texts: vec![],
@@ -245,7 +263,9 @@ impl World {
         if p.len() as u64 > CAPACITY - 300 {
             p.truncate(self.rng.below(400) as usize);
         }
-        let more = 1 + self.rng.below(if p.is_empty() { 420 } else { 130 });
+        // A conversation often begins with a line or two.
+        let most = if p.is_empty() { self.rng.pick(&[40, 420]) } else { 130 };
+        let more = 1 + self.rng.below(most);
         p.extend(self.words(more));
         p
     }
@@ -289,9 +309,10 @@ impl World {
         let b = &self.b;
         let all = tier.contents(&self.p.tree, &|s| b.mem().read(s.dev, s.bytes as usize).unwrap());
         for tier::Held { tokens, layers, state } in &all {
+            let prefixes = Model::prefixes(tokens);
             for (l, parts) in layers.iter().enumerate() {
                 for (part, bytes) in parts.iter().enumerate() {
-                    assert!(*bytes == self.model.rows(tokens, 0, l, part), "RAM tier: layer {l}, part {part} of {} tokens", tokens.len());
+                    assert!(*bytes == self.model.rows(&prefixes, 0, l, part), "RAM tier: layer {l}, part {part} of {} tokens", tokens.len());
                 }
             }
             if self.p.grid() {
@@ -326,10 +347,11 @@ impl World {
     fn check_everything(&mut self) -> Vec<Vec<TokenId>> {
         for slot in 0..self.p.slots.len() {
             let history = self.p.slots[slot].history.clone();
+            let prefixes = Model::prefixes(&history);
             for l in 0..self.model.0.kv_layers as usize {
                 for part in 0..2 {
                     let dev = self.p.slots[slot].arena.layers[l][part].dev;
-                    let want = self.model.rows(&history, 0, l, part);
+                    let want = self.model.rows(&prefixes, 0, l, part);
                     assert!(self.read(dev, want.len()) == want, "slot {slot}: layer {l}, part {part} of {} tokens", history.len());
                 }
             }
@@ -407,9 +429,10 @@ impl World {
         assert!(at < prompt.len() as Position && at <= lease.shared_prefix && lease.shared_prefix <= prompt.len() as Position, "{what}: {lease:?}");
         assert_eq!(self.p.history(lease.slot), prompt[..at as usize], "{what}: the slot holds the restored prefix and nothing else");
         let view = self.p.slot_view(&lease);
+        let prefixes = Model::prefixes(&prompt[..at as usize]);
         for l in 0..self.model.0.kv_layers as usize {
             for (part, dev) in [view.kv_rows[l], view.index_keys[l]].into_iter().enumerate() {
-                let want = self.model.rows(&prompt[..at as usize], 0, l, part);
+                let want = self.model.rows(&prefixes, 0, l, part);
                 assert!(self.read(dev, want.len()) == want, "{what}: layer {l}, part {part}");
             }
         }
@@ -438,7 +461,7 @@ impl World {
         let base = lease.ring_base;
         let stores = policy == CachePolicy::UseAndStore;
         self.prompts.push(prompt.clone());
-        self.running.push(Request { lease, view, prompt, stores, text, base, next: 0, steps: self.rng.below(60) });
+        self.running.push(Request { lease, view, prompt, stores, text, base, next: 0, steps: self.rng.below(self.most_steps) });
         self.check_everything();
         if self.rng.one_in(8) {
             self.restored_further();
@@ -453,10 +476,10 @@ impl World {
     fn write_rows(&mut self, r: usize, tokens: &[TokenId]) {
         let r = &self.running[r];
         let from = r.text.len();
-        let text = [&r.text[..], tokens].concat();
+        let prefixes = Model::prefixes(&[&r.text[..], tokens].concat());
         for l in 0..self.model.0.kv_layers as usize {
             for (part, dev) in [r.view.kv_rows[l], r.view.index_keys[l]].into_iter().enumerate() {
-                let rows = self.model.rows(&text, from, l, part);
+                let rows = self.model.rows(&prefixes, from, l, part);
                 self.b.write(dev + (from * (rows.len() / tokens.len())) as u64, &rows).unwrap();
             }
         }

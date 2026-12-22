@@ -354,7 +354,8 @@ impl Tier {
             return true;
         }
         let grows = held.checked_sub(1).map_or(ROOT, |i| way[i]);
-        let view = plan.view.take().unwrap_or_else(|| {
+        // The last view will do, unless this newcomer grows from the middle of a chain of it.
+        let view = plan.view.take().filter(|view| view.entry(grows).is_some()).unwrap_or_else(|| {
             // A joint is a strip of the slot, so most strips are not looked up.
             View::of(tree, plan.pin, |n| tree[n].slots > 0 && (n == grows || plan.ends.contains(&n)))
         });
@@ -495,7 +496,8 @@ pub(super) struct Held {
 // ---- what an eviction would leave ----------------------------------------------------------------
 
 /// What the tier holds, for as long as it takes over what one slot loses. Making it takes a walk
-/// through every strip of the tier, so it is made once, when there is no room for the first time.
+/// through every strip of the tier, so it is made when there is no room for the first time, and as a
+/// rule only then.
 struct Plan {
     /// The whole strips the lost restore points end with or right after.
     ends: Vec<NodeId>,
@@ -507,8 +509,8 @@ impl Plan {
     /// A restore point was used, or came in.
     fn used(&mut self, tree: &Tree, node: NodeId) {
         let Some(view) = &mut self.view else { return };
-        match (view.strips.iter_mut().find(|s| !s.gone && s.node == node), &tree[node].point) {
-            (Some(s), Some(p)) => s.point = Some((p.base, p.used)),
+        match (view.entry(node), &tree[node].point) {
+            (Some(i), Some(p)) => view.strips[i].point = Some((p.base, p.used)),
             // Without GDP states, that may be any strip of a chain.
             _ => self.view = None,
         }
@@ -591,6 +593,11 @@ impl View {
         view
     }
 
+    /// The entry that ends with the strip `node`. There is none if the strip is inside a chain.
+    fn entry(&self, node: NodeId) -> Option<usize> {
+        self.strips.iter().position(|s| !s.gone && s.node == node)
+    }
+
     /// Adds an entry below `strip.up`, whose entries come no earlier than `kids`.
     fn push(&mut self, tree: &Tree, kids: usize, mut strip: Strip) {
         strip.end = tree[strip.node].end;
@@ -626,7 +633,7 @@ impl View {
     /// Adds a newcomer: the strips `new` after `grows`, or none, and the restore point it ends with.
     /// Returns its entry.
     fn add(&mut self, tree: &Tree, new: &[NodeId], grows: NodeId, ends: &[NodeId], now: (f64, u64)) -> usize {
-        let mut up = self.strips.iter().position(|s| !s.gone && s.node == grows).expect("a joint of the view");
+        let mut up = self.entry(grows).expect("a joint of the view");
         let mut first = 0;
         for (i, node) in new.iter().enumerate() {
             if i + 1 == new.len() || ends.contains(node) || tree[new[i + 1]].tokens.len() < STRIP {
@@ -737,6 +744,7 @@ fn runs(strips: impl Iterator<Item = (Position, Position, u64)>) -> Vec<(Positio
 
 #[cfg(test)]
 mod tests {
+    use super::super::oracle::{mix, Rng};
     use super::*;
     use crate::backend::{Buf, MemClass};
     use crate::reference::ReferenceBackend;
@@ -767,16 +775,21 @@ mod tests {
             let (mut b, g) = (ReferenceBackend::new(), geom(state_frames));
             let tier = Tier::new(&g, frames * (512 + TOKEN_BYTES), &mut b).unwrap().unwrap();
             let state = (state_frames > 0).then(|| b.alloc(g.recurrent_bytes, MemClass::State).unwrap());
-            Rig { tier, tree: Tree::new(1), slot: Arena::new(&g, 8192, &mut b).unwrap(), state, b }
+            Rig { tier, tree: Tree::new(2), slot: Arena::new(&g, 8192, &mut b).unwrap(), state, b }
         }
 
         /// A slot loses a conversation and these restore points of it, in this order.
         fn lose(&mut self, tokens: &[TokenId], points: &[Position]) {
+            self.lose_beside(tokens, points, None);
+        }
+
+        /// The same while a restore point is pinned.
+        fn lose_beside(&mut self, tokens: &[TokenId], points: &[Position], pin: Option<NodeId>) {
             self.tree.sync(0, tokens);
             let path = self.tree.path(0).to_vec();
             let lost: Vec<_> = points.iter().map(|&at| (at, self.state.map(|s| s.all()))).collect();
             let slot = Losing { path: &path, history: tokens, arena: &self.slot };
-            self.tier.save(&mut self.tree, &slot, &lost, None, &mut self.b).unwrap();
+            self.tier.save(&mut self.tree, &slot, &lost, pin, &mut self.b).unwrap();
             self.tree.cut(0, 0);
             self.tier.check(&self.tree);
         }
@@ -947,14 +960,172 @@ mod tests {
         let (a, b) = (seq(1, 64), seq(2, 64));
         r.lose(&a, &[64]);
         let pin = r.tree.walk(&a)[0];
-        r.tree.sync(0, &b);
-        let path = r.tree.path(0).to_vec();
         for (pin, end) in [(Some(pin), 64), (None, 0)] {
-            let slot = Losing { path: &path, history: &b, arena: &r.slot };
             // It has been used longer ago than the newcomer, and is worth no more.
-            r.tier.save(&mut r.tree, &slot, &[(64, r.state.map(|s| s.all()))], pin, &mut r.b).unwrap();
+            r.lose_beside(&b, &[64], pin);
             assert_eq!((r.end(&a), r.end(&b)), (end, 64 - end));
         }
+    }
+
+    /// The deepest restore point a slot loses goes first, and may be larger than the whole tier. The
+    /// others are then planned without it, and the next ones grow from another strip than the first.
+    #[test]
+    fn a_conversation_longer_than_the_tier_loses_its_end_and_no_more() {
+        let mut r = Rig::new(4 + 1 + 1, 1);
+        let start = seq(1, 64);
+        let (there, a) = (cat(&[&start, &seq(2, 192)]), cat(&[&start, &seq(3, 768)]));
+        r.lose(&there, &[256]);
+        // The prompt that ended after 25 tokens is worth nothing once it was gone on from. The one of
+        // 256 is worth what is there, which was used longer ago.
+        r.lose(&a, &[832, 25, 256]);
+        assert_eq!((r.end(&a), r.end(&there), r.counts()), (256, 0, (4, 1, 2, 1, 2)));
+    }
+
+    /// The policy as the head of this file words it: a list of restore points, compared token by token,
+    /// and nothing remembered of one choice for the next.
+    struct Naive {
+        /// Tokens, inflation at the last use, tick of the last use.
+        points: Vec<(Vec<TokenId>, f64, u64)>,
+        inflation: f64,
+        tick: u64,
+        frames: usize,
+        state_frames: usize,
+    }
+
+    /// Whole strips two prefixes have in common.
+    fn shared(a: &[TokenId], b: &[TokenId]) -> usize {
+        a.chunks_exact(STRIP).zip(b.chunks_exact(STRIP)).take_while(|(x, y)| x == y).count()
+    }
+
+    impl Naive {
+        /// The strips that `p` needs and none of `others` does. Nobody else needs a strip that is not
+        /// whole.
+        fn only<'a>(p: &[TokenId], others: impl Iterator<Item = &'a (Vec<TokenId>, f64, u64)>) -> usize {
+            p.len().div_ceil(STRIP) - others.map(|q| shared(p, &q.0)).max().unwrap_or(0)
+        }
+
+        fn used(&self) -> usize {
+            let strips: usize = self.points.iter().enumerate().map(|(i, p)| Self::only(&p.0, self.points[..i].iter())).sum();
+            strips + self.points.len() * self.state_frames
+        }
+
+        /// Whether there is one way on from `p`, and it leads to another restore point.
+        fn leads_on(&self, p: &[TokenId]) -> bool {
+            let after: Vec<_> = self.points.iter().map(|q| &q.0[..]).filter(|q| q.len() > p.len() && q.starts_with(p)).collect();
+            let next = p.len() / STRIP * STRIP + STRIP;
+            let mut ways: Vec<_> = after.iter().filter(|q| q.len() >= next).map(|q| &q[..next]).collect();
+            ways.sort_unstable();
+            ways.dedup();
+            if p.len() % STRIP != 0 {
+                // A prompt that ended here. It was gone on from if a whole strip begins with it.
+                return !ways.is_empty();
+            }
+            match ways[..] {
+                [] => after.len() == 1,
+                [way] => self.points.iter().any(|q| q.0 == way) || self.leads_on(way),
+                _ => false,
+            }
+        }
+
+        /// The tokens to compute again without it, per frame its loss would free.
+        fn worth(&self, i: usize) -> f64 {
+            let (p, base, _) = &self.points[i];
+            let before = self.points.iter().map(|q| &q.0).filter(|q| q.len() < p.len() && q.len() % STRIP == 0 && p.starts_with(q));
+            let tokens = p.len() - before.map(Vec::len).max().unwrap_or(0);
+            let others = self.points.iter().enumerate().filter(|(k, _)| *k != i).map(|(_, q)| q);
+            let frames = self.state_frames + Self::only(p, others);
+            base + tokens as f64 * if self.leads_on(p) { GOING_BACK } else { 1.0 } / frames as f64
+        }
+
+        fn touch(&mut self, p: &[TokenId]) -> bool {
+            let Some(q) = self.points.iter_mut().find(|q| q.0 == p) else { return false };
+            self.tick += 1;
+            (q.1, q.2) = (self.inflation, self.tick);
+            true
+        }
+
+        fn lose(&mut self, p: &[TokenId], pin: Option<&[TokenId]>) {
+            if self.touch(p) || Self::only(p, self.points.iter()) + self.state_frames > self.frames {
+                return;
+            }
+            let (there, mut inflation) = (self.points.clone(), self.inflation);
+            self.points.push((p.to_vec(), self.inflation, self.tick + 1));
+            while self.used() > self.frames {
+                let free = (0..self.points.len()).filter(|&i| Some(&self.points[i].0[..]) != pin);
+                let (worth, _, i) = free.map(|i| (self.worth(i), self.points[i].2, i)).min_by(|a, b| a.partial_cmp(b).unwrap()).unwrap();
+                if self.points[i].0 == p {
+                    (self.points, self.inflation) = (there, self.inflation.max(worth));
+                    return;
+                }
+                inflation = inflation.max(worth);
+                self.points.remove(i);
+            }
+            self.inflation = inflation;
+            self.touch(p);
+        }
+    }
+
+    /// Conversations that begin alike lose restore points anywhere, in any order, into tiers of a few
+    /// frames up to a few conversations. What stays and what goes is what the policy says, down to the
+    /// last bit of what it is worth. (All the while, `Plan::check` compares the view the tier plans on
+    /// with a fresh one.)
+    #[test]
+    fn what_goes_is_what_the_policy_says() {
+        let env = |name: &str, default: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+        let (first, histories) = (env("SPARKPLUG_TREE_SEED", 0), env("SPARKPLUG_TREE_HISTORIES", 200));
+        let (mut evicted, mut refused, mut touched) = (0, 0, 0);
+        for seed in first..first + histories {
+            let mut rng = Rng(mix(seed));
+            let state_frames = 1 + rng.below(4);
+            let frames = 1 + state_frames + rng.below(40);
+            let mut r = Rig::new(frames, state_frames);
+            let mut naive = Naive { points: vec![], inflation: 0.0, tick: 0, frames: frames as usize, state_frames: state_frames as usize };
+            let conversation = |rng: &mut Rng| {
+                let whole: Vec<TokenId> = (0..rng.below(14)).flat_map(|_| seq(rng.below(2) as u32, STRIP)).collect();
+                cat(&[&whole, &seq(rng.below(2) as u32, 1 + rng.below(63) as usize)])
+            };
+            for step in 0..40 {
+                let tokens = conversation(&mut rng);
+                let len = tokens.len() as Position;
+                if rng.one_in(3) {
+                    // A request resumes, and its restore point is worth more than before.
+                    let at = r.resume(&tokens) as usize;
+                    touched += (at > 0 && naive.touch(&tokens[..at])) as u64;
+                }
+                if rng.one_in(4) {
+                    // Another slot that has some of the same strips.
+                    r.tree.cut(1, 0);
+                    r.tree.sync(1, &conversation(&mut rng));
+                }
+                let mut points: Vec<Position> = (1..=len / GRID).map(|i| i * GRID).filter(|_| rng.one_in(3)).collect();
+                points.extend((0..rng.below(4)).map(|_| 1 + rng.below(len)).filter(|at| at % GRID != 0));
+                points.sort_unstable();
+                points.dedup();
+                if rng.one_in(2) {
+                    // As the pool hands them over.
+                    let deepest = points.pop();
+                    points.splice(..0, deepest);
+                } else {
+                    (1..points.len()).rev().for_each(|i| points.swap(i, rng.below(i as u64 + 1) as usize));
+                }
+                let there: Vec<NodeId> = r.tree.restore_points().collect();
+                let pin = (!there.is_empty() && rng.one_in(3)).then(|| rng.pick(&there));
+                let pinned = pin.map(|n| r.tree.prefix(n));
+                r.lose_beside(&tokens, &points, pin);
+                points.iter().for_each(|&at| naive.lose(&tokens[..at as usize], pinned.as_deref()));
+
+                let of = |n: NodeId| r.tree[n].point.as_ref().map(|p| (r.tree.prefix(n), p.base, p.used)).unwrap();
+                let mut got: Vec<_> = r.tree.restore_points().map(of).collect();
+                let mut want = naive.points.clone();
+                got.sort_unstable_by_key(|p| p.2);
+                want.sort_unstable_by_key(|p| p.2);
+                assert!(got == want, "seed {seed}, step {step}: {len} tokens lose {points:?}, {} restore points stay, not {}", got.len(), want.len());
+                assert_eq!((r.tier.inflation, r.tier.frames.left() as usize), (naive.inflation, naive.frames - naive.used()), "seed {seed}, step {step}");
+            }
+            (evicted, refused) = (evicted + r.tier.stats.evicted, refused + r.tier.stats.refused);
+        }
+        println!("RAM tier against its policy: {histories} histories, {evicted} given up, {refused} refused, {touched} resumed");
+        assert!(histories < 100 || evicted > 10 * histories && refused > histories && touched > histories);
     }
 
     /// Without GDP states any position resumes, and a conversation is given up from its end.
