@@ -486,7 +486,7 @@ Not provided in version 1: `/v1/embeddings`, Anthropic `/v1/messages` ([SPEC.md]
 | `prediction` | `{"type":"content","content":…}` | yes | a text the answer will probably repeat, such as the file it edits: a string, or an array of text parts. The host drafts from it, from the first token on, where the server runs with `--drafter hybrid`; otherwise it has no effect. No answer changes. `usage` says how much of it the answer had (§6.2) |
 | `response_format` | `{"type":"text"}` \| `{"type":"json_object"}` \| `{"type":"json_schema","json_schema":{name, schema, strict}}` | yes | the content is JSON that conforms, or the request is refused (§6.5) |
 | `user`, `metadata`, `store` | | accepted, ignored | |
-| `x_mtp_k` | 0 \| 1 \| 2 | extension | per-request K; without it the server's `mtp_k` (§6.6) |
+| `x_mtp_k` | 0 \| 1 \| 2 | extension | per-request K; without it the server's `mtp_k` (§6.6). A request with drafts reuses nothing that only requests at 0 have computed |
 | `x_cache` | `"use_and_store"` \| `"use_only"` \| `"bypass"` | extension | prefix-cache policy |
 
 Requests whose sampling parameters the in-graph sampler supports (temperature 0, or 0 < temperature ≤ 1

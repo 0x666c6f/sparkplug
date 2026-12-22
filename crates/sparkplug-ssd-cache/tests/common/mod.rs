@@ -211,6 +211,21 @@ impl Default for Setup {
     }
 }
 
+/// Whether a KV layer is the drafter's: the last of several.
+fn is_drafters(g: &StateGeometry, layer: usize) -> bool {
+    layer > 0 && layer + 1 == g.kv_layers as usize
+}
+
+/// Set in the first token id of a prefix that is filed without the drafter's KV rows.
+const BARE: TokenId = 1 << 31;
+
+/// The name such a prefix has on the drive.
+pub fn bare(tokens: &[TokenId]) -> Vec<TokenId> {
+    let mut name = tokens.to_vec();
+    name.iter_mut().take(1).for_each(|first| *first |= BARE);
+    name
+}
+
 /// The tokens a prefix key stands for: a sequence, and how many of them.
 pub type Paths = HashMap<Key, (Arc<Vec<TokenId>>, Position)>;
 
@@ -225,6 +240,8 @@ pub struct Engine {
     pub paths: Paths,
     /// Records a test damaged: they may be unreadable. What can be read must still be right.
     pub damaged: HashSet<(Kind, Key)>,
+    /// Whether the requests from now on draft. One that does not leaves rubbish for the drafter's KV rows.
+    pub drafts: bool,
 }
 
 /// A request between `acquire` and `release`.
@@ -238,6 +255,7 @@ pub struct Request {
     pub len: Position,
     pub restored: Position,
     pub ring_base: u32,
+    pub drafts: bool,
 }
 
 impl Engine {
@@ -259,7 +277,8 @@ impl Engine {
         let inner = HostStatePool::new(setup.geometry, setup.pool, &mut device).unwrap().with_policy(setup.anchor_interval, 0.5);
         let inner = inner.with_ram_tier(setup.ram_tier, &mut device).unwrap();
         let pool = SsdStatePool::new(inner, cache, &setup.ssd)?;
-        Ok(Engine { views: vec![None; setup.pool.slots as usize], setup, fs, device, pool, paths: Paths::new(), damaged: HashSet::new() })
+        let views = vec![None; setup.pool.slots as usize];
+        Ok(Engine { views, setup, fs, device, pool, paths: Paths::new(), damaged: HashSet::new(), drafts: true })
     }
 
     /// Stops this engine and starts another one on the same drive, with nothing in RAM.
@@ -285,6 +304,11 @@ impl Engine {
 
     /// Learns the prefix keys of `tokens`: at every grid position, and at their end.
     pub fn learn(&mut self, tokens: &[TokenId]) {
+        self.learn_name(tokens);
+        self.learn_name(&bare(tokens));
+    }
+
+    fn learn_name(&mut self, tokens: &[TokenId]) {
         let root = self.cache().root();
         let all = key_of(root, tokens, GRID as usize);
         if all == root || self.paths.contains_key(&all) {
@@ -302,7 +326,8 @@ impl Engine {
         self.learn(prompt);
         // Prefill ends before the last token, and the state there is kept.
         self.learn(&prompt[..prompt.len() - 1]);
-        let lease = self.pool.acquire(prompt, policy, &mut self.device)?;
+        let drafts = self.drafts;
+        let lease = self.pool.acquire_for(prompt, policy, drafts, &mut self.device)?;
         let (view, at) = (self.pool.slot_view(&lease), lease.restored_to);
         self.views[lease.slot as usize] = Some(view);
         assert!(at < prompt.len() as Position && lease.shared_prefix >= at, "{lease:?}");
@@ -312,7 +337,7 @@ impl Engine {
         let state = self.device.peek(view.ring + lease.ring_base as u64 * g.recurrent_bytes, g.recurrent_bytes);
         assert!(state == state_of(&g, &digests, at), "the GDP state of the lease is not the state after {at} tokens");
         let ring_base = lease.ring_base;
-        let mut r = Request { lease, prompt_len: prompt.len() as Position, tokens: prompt.to_vec(), digests, len: at, restored: at, ring_base };
+        let mut r = Request { lease, prompt_len: prompt.len() as Position, tokens: prompt.to_vec(), digests, len: at, restored: at, ring_base, drafts };
         if r.len + 1 == r.prompt_len {
             self.prefilled(&mut r)?;
         }
@@ -322,7 +347,11 @@ impl Engine {
     pub fn write_rows(&mut self, r: &Request, to: Position) -> Result<(), BackendError> {
         let (g, view) = (self.setup.geometry, self.views[r.lease.slot as usize].unwrap());
         for l in 0..g.kv_layers as usize {
-            let (rows, keys) = rows_of(&g, &r.digests, l, r.len, to);
+            let (mut rows, mut keys) = rows_of(&g, &r.digests, l, r.len, to);
+            if is_drafters(&g, l) && !r.drafts {
+                rows.fill(0xBB);
+                keys.fill(0xBB);
+            }
             self.device.write(view.kv_rows[l] + r.len * g.kv_row_bytes as u64, &rows)?;
             self.device.write(view.index_keys[l] + r.len * g.index_key_bytes as u64, &keys)?;
         }
@@ -437,14 +466,15 @@ impl Engine {
         at
     }
 
-    /// Every KV row, indexer key and GDP checkpoint of a slot is the state of its history.
+    /// Every KV row, indexer key and GDP checkpoint of a slot is the state of its history, the drafter's rows and
+    /// keys as far as the pool says that they are there.
     pub fn check_slot(&self, slot: SlotId) {
         let Some(view) = self.views[slot as usize] else { return };
         let g = self.setup.geometry;
         let history = self.pool.history(slot);
         let (digests, len) = (digests(&history), history.len() as Position);
         for l in 0..g.kv_layers as usize {
-            let (rows, keys) = rows_of(&g, &digests, l, 0, len);
+            let (rows, keys) = rows_of(&g, &digests, l, 0, if is_drafters(&g, l) { self.pool.drafted(slot) } else { len });
             assert!(self.device.peek(view.kv_rows[l], rows.len() as u64) == rows, "KV rows of slot {slot}, layer {l}, are not those of its {len} tokens");
             assert!(
                 self.device.peek(view.index_keys[l], keys.len() as u64) == keys,
@@ -464,7 +494,8 @@ impl Engine {
     /// Every record on the drive holds the state its prefix key stands for, laid out as the ADR
     /// says: 64 token ids, then for every KV layer 64 KV rows and 64 indexer keys; or a GDP state.
     /// Where a prompt ended there are fewer tokens, rows and keys, and zeros in place of the others:
-    /// whatever the slot had there belongs to another prefix.
+    /// whatever the slot had there belongs to another prefix. The last layer, the drafter's, counts for nothing in
+    /// a prefix filed without it.
     pub fn audit(&self) {
         self.cache().check().unwrap();
         for e in self.cache().entries() {
@@ -481,7 +512,8 @@ impl Engine {
         };
         let (tokens, at) = self.paths.get(&e.key).unwrap_or_else(|| panic!("a {} at {} of a prefix nobody asked for", e.kind.name(), e.position));
         assert_eq!(e.position, *at);
-        let digests = digests(&tokens[..*at as usize]);
+        let bare = tokens[0] & BARE != 0;
+        let digests = digests(&[&[tokens[0] & !BARE], &tokens[1..*at as usize]].concat());
         let want = match e.kind {
             Kind::Checkpoint => state_of(&g, &digests, *at),
             Kind::Kv => {
@@ -491,7 +523,7 @@ impl Engine {
                     bytes
                 };
                 let mut want = whole(tokens[from as usize..*at as usize].iter().flat_map(|t| t.to_le_bytes()).collect(), 4);
-                for l in 0..g.kv_layers as usize {
+                for l in (0..g.kv_layers as usize).filter(|&l| !(bare && is_drafters(&g, l))) {
                     let (rows, keys) = rows_of(&g, &digests, l, from, *at);
                     want.extend(whole(rows, g.kv_row_bytes));
                     want.extend(whole(keys, g.index_key_bytes));
@@ -499,7 +531,8 @@ impl Engine {
                 want
             }
         };
-        assert!(payload == want, "the {} at {at} holds other bytes than its prefix implies", e.kind.name());
+        let checked = if bare { &payload[..want.len()] } else { &payload[..] };
+        assert!(checked == want, "the {} at {at} holds other bytes than its prefix implies", e.kind.name());
     }
 
     /// Flips a byte of the state in a record on the drive.

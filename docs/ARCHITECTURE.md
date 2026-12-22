@@ -325,8 +325,11 @@ pub trait StatePool: Send {
     fn geometry(&self) -> &StateGeometry;
     /// Finds the slot with the longest common token prefix, chooses a restore point, restores GDP state
     /// into the ring, and returns a lease. Never fails for lack of a match: it returns a cold lease.
-    fn acquire(&mut self, prompt: &[TokenId], policy: CachePolicy, sink: &mut dyn Backend)
+    /// A request that `drafts` resumes only where the prefix has the drafter's KV rows.
+    fn acquire_for(&mut self, prompt: &[TokenId], policy: CachePolicy, drafts: bool, sink: &mut dyn Backend)
         -> Result<SlotLease, StateError>;
+    /// How much of a slot's history, from its first token on, has the drafter's KV rows.
+    fn drafted(&self, slot: SlotId) -> Position;
     /// Records that positions `< upto` of the leased slot are final, with their token ids.
     fn commit(&mut self, lease: &mut SlotLease, tokens: &[TokenId], upto: Position);
     /// Which grid positions inside `[start, start+len)` the pool wants a GDP checkpoint for.
@@ -964,7 +967,8 @@ On `acquire(prompt)`:
 2. Choose the slot with the largest restore point (step 3). If there is none, take a free or
    least-recently-used slot and start cold (`restore point = 0`).
 3. **Restore point** `R` = the largest checkpoint position `≤ min(H, prompt.len − 1)`. At least one
-   prompt token is always recomputed, because the last prompt token's logits are needed.
+   prompt token is always recomputed, because the last prompt token's logits are needed. For a request that
+   drafts, `R` also stays within the part that has the drafter's KV rows: a request at K = 0 writes none.
 4. **In place or fork.** If the best slot is leased by another active request, its prefix is always
    *forked* into a free slot (KV rows `[0, R)` plus the checkpoint at `R`), never shared in place — the
    64-token prefix cache is shared across slots without aliasing mutable state. Otherwise, if
