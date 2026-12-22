@@ -1,0 +1,3 @@
+# What `pip install` leaves here.
+/build/
+/*.egg-info/
