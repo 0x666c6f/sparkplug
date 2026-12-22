@@ -365,10 +365,26 @@ __global__ void __launch_bounds__(256) k_dsa_append(DsaP p) {
  * the R rows from there, in the reference's order for each (row, head). Neighbouring rows of an
  * entry see the same keys, so a copy serves R rows, and a thread keeps R · heads independent sums:
  * one chain per thread left the scan bound by the latency of its adds. In a batch every entry has
- * as many items as the one furthest on; those past an entry's own keys are skipped. Shared:
- * keys[span][idim + 4] | q[R][heads][idim]. */
+ * as many items as the one furthest on; those past an entry's own keys are skipped.
+ *
+ * The reference adds q · (code · scale). A product of a BF16 value and an E4M3 code is exact in
+ * FP32, so it can be fused into its sum, and the key's scale is a power of two, so it can wait for
+ * the finished sum: both give the reference's bits as long as nothing leaves the normal range of
+ * FP32. The codes are decoded in pairs, to FP16, which holds every E4M3 value.
+ *
+ * Shared: keys[span][idim + 4] | q[R][heads][idim] | w'[R][heads]. */
+constexpr uint32_t kScanLines = 17; /* a warp's lines in flight: 256 records of 132 bytes are two rounds */
+
+__device__ __forceinline__ uint32_t e4m3x2_to_f16x2(uint32_t codes) {
+  uint32_t h;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h) : "h"((uint16_t)codes));
+  return h;
+}
+__device__ __forceinline__ float f16_lo(uint32_t h) { return __half2float(__ushort_as_half((uint16_t)(h & 0xFFFFu))); }
+__device__ __forceinline__ float f16_hi(uint32_t h) { return __half2float(__ushort_as_half((uint16_t)(h >> 16))); }
+
 template <uint32_t R>
-__global__ void __launch_bounds__(256) k_dsa_scan(DsaP p) {
+__global__ void __launch_bounds__(256, R < 4 ? 4 : 2) k_dsa_scan(DsaP p) {
   spk_pdl_entry();
   extern __shared__ uint32_t keysm[];
   const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
@@ -377,6 +393,7 @@ __global__ void __launch_bounds__(256) k_dsa_scan(DsaP p) {
   if (r0 >= p.rows) return;
   const uint32_t ikb = p.idim + 4u, span = p.span, ih = p.ih, idim = p.idim;
   float* q = (float*)(keysm + span * (ikb / 4u));
+  float* hw = q + R * ih * idim;
   const uint32_t own = p.per < nrows ? p.per : nrows, ne = nrows / own, nq = (own + R - 1u) / R;
   uint64_t far = 0u;
 #pragma unroll
@@ -409,6 +426,7 @@ __global__ void __launch_bounds__(256) k_dsa_scan(DsaP p) {
         const uint32_t k = i / (ih * idim);
         q[i] = k < nr ? bf16_to_f32(p.q_idx[(uint64_t)(ra + k) * ih * idim + i % (ih * idim)]) : 0.0f;
       }
+      if (tid < nr * ih) hw[tid] = p.head_w[(uint64_t)ra * ih + tid];
       staged = g;
     }
     /* The item's key records, line by line; the copy starts the first record at offset 0. */
@@ -416,54 +434,51 @@ __global__ void __launch_bounds__(256) k_dsa_scan(DsaP p) {
     const uint32_t n = vmax - c0 < span ? (uint32_t)(vmax - c0) : span, bytes = n * ikb;
     const uintptr_t a = (uintptr_t)(keys + c0 * ikb), a0 = a & ~(uintptr_t)127u;
     const uint32_t o = (uint32_t)(a - a0), nl = (o + bytes + 127u) >> 7;
-    for (uint32_t l0 = warp; l0 < nl; l0 += 64u) { /* eight lines of the warp in flight at a time */
-      uint32_t w[8];
+    for (uint32_t l0 = warp; l0 < nl; l0 += 8u * kScanLines) {
+      uint32_t w[kScanLines];
 #pragma unroll
-      for (uint32_t i = 0; i < 8u; i++) w[i] = l0 + 8u * i < nl ? ((const uint32_t*)a0)[(l0 + 8u * i) * 32u + lane] : 0u;
+      for (uint32_t i = 0; i < kScanLines; i++) w[i] = l0 + 8u * i < nl ? ((const uint32_t*)a0)[(l0 + 8u * i) * 32u + lane] : 0u;
 #pragma unroll
-      for (uint32_t i = 0; i < 8u; i++) {
-        const uint32_t l = l0 + 8u * i;
-        const int32_t at = (int32_t)(l * 128u + lane * 4u) - (int32_t)o;
-        if (l < nl && at >= 0 && (uint32_t)at < bytes) keysm[at >> 2] = w[i];
+      for (uint32_t i = 0; i < kScanLines; i++) {
+        /* Past the last line `at` is past the records as well. */
+        const int32_t at = (int32_t)((l0 + 8u * i) * 128u + lane * 4u) - (int32_t)o;
+        if (at >= 0 && (uint32_t)at < bytes) keysm[at >> 2] = w[i];
       }
     }
     __syncthreads();
     if (tid < n) {
       const uint32_t* rec = keysm + tid * (ikb / 4u);
-      const float sc = __uint_as_float(rec[idim / 4u]);
       float acc[R][kMaxIdxHeads];
 #pragma unroll
       for (uint32_t k = 0; k < R; k++)
 #pragma unroll
         for (uint32_t h = 0; h < kMaxIdxHeads; h++) acc[k][h] = 0.0f;
       for (uint32_t i = 0; i < idim; i += 4u) {
-        const uint32_t w = rec[i / 4u];
-        float kv[4];
-#pragma unroll
-        for (uint32_t b = 0; b < 4u; b++) kv[b] = __fmul_rn(e4m3_to_f32((w >> (8u * b)) & 255u), sc);
+        const uint32_t w = rec[i / 4u], lo = e4m3x2_to_f16x2(w & 0xFFFFu), hi = e4m3x2_to_f16x2(w >> 16);
+        const float kv[4] = {f16_lo(lo), f16_hi(lo), f16_lo(hi), f16_hi(hi)};
 #pragma unroll
         for (uint32_t k = 0; k < R; k++) {
 #pragma unroll
           for (uint32_t h = 0; h < kMaxIdxHeads; h++) {
             if (h < ih) {
               const float4 qv = *(const float4*)(q + (k * ih + h) * idim + i);
-              acc[k][h] = __fadd_rn(acc[k][h], __fmul_rn(qv.x, kv[0]));
-              acc[k][h] = __fadd_rn(acc[k][h], __fmul_rn(qv.y, kv[1]));
-              acc[k][h] = __fadd_rn(acc[k][h], __fmul_rn(qv.z, kv[2]));
-              acc[k][h] = __fadd_rn(acc[k][h], __fmul_rn(qv.w, kv[3]));
+              acc[k][h] = __fmaf_rn(qv.x, kv[0], acc[k][h]);
+              acc[k][h] = __fmaf_rn(qv.y, kv[1], acc[k][h]);
+              acc[k][h] = __fmaf_rn(qv.z, kv[2], acc[k][h]);
+              acc[k][h] = __fmaf_rn(qv.w, kv[3], acc[k][h]);
             }
           }
         }
       }
+      const float sc = __uint_as_float(rec[idim / 4u]);
 #pragma unroll
       for (uint32_t k = 0; k < R; k++) {
         if (!((live >> k) & 1u) || c0 + tid >= vis0 + k) continue;
-        const float* hw = p.head_w + (uint64_t)(ra + k) * ih;
         float score = 0.0f;
         /* Heads unrolled: a loop bound only known at run time put acc in local memory. */
 #pragma unroll
         for (uint32_t h = 0; h < kMaxIdxHeads; h++)
-          if (h < ih) score = __fadd_rn(score, __fmul_rn(hw[h], fmaxf(acc[k][h], 0.0f)));
+          if (h < ih) score = __fadd_rn(score, __fmul_rn(hw[k * ih + h], fmaxf(__fmul_rn(acc[k][h], sc), 0.0f)));
         p.scores[(uint64_t)(ra + k - r0) * p.stride + c0 + tid] = score;
       }
     }
@@ -1218,14 +1233,12 @@ extern "C" SpkStatus spk_k_dsa_index(SpkRt* rt, const SpkDsaIndexArgs* a) {
       if (a->from_ctl || commit || a->start_position + first + p.group > a->topk) {
         /* As many rows per copy as an entry has, up to four, when their q fits next to the keys in
          * the default 48 KB. A window on its own fills the device with one row a copy. */
-        const size_t keys = (size_t)p.span * (a->idx_dim + 4u), q1 = a->idx_heads * a->idx_dim * 4u;
-        const uint32_t own = batch ? a->entry_rows : p.group;
-        if (own >= 4u && !commit && keys + 4u * q1 <= 48u * 1024u)
-          spk_launch(rt, k_dsa_scan<4>, (uint32_t)rt->sm_count * 2u, 256, keys + 4u * q1, p);
-        else if (own >= 2u && batch && keys + 3u * q1 <= 48u * 1024u)
-          spk_launch(rt, k_dsa_scan<3>, (uint32_t)rt->sm_count * 2u, 256, keys + 3u * q1, p);
-        else
-          spk_launch(rt, k_dsa_scan<1>, (uint32_t)rt->sm_count * 2u, 256, keys + q1, p);
+        const size_t keys = (size_t)p.span * (a->idx_dim + 4u), row = (size_t)a->idx_heads * (a->idx_dim + 1u) * 4u;
+        const uint32_t own = batch ? a->entry_rows : p.group, grid = (uint32_t)rt->sm_count * 2u;
+        uint32_t per = own >= 4u ? 4u : batch ? own : 1u;
+        while (per > 1u && keys + per * row > 48u * 1024u) per--;
+        void (*const scan)(DsaP) = per == 4u ? k_dsa_scan<4> : per == 3u ? k_dsa_scan<3> : per == 2u ? k_dsa_scan<2> : k_dsa_scan<1>;
+        spk_launch(rt, scan, grid, 256, keys + per * row, p);
         SPK_TRY(spk_launched(rt, "K11 dsa_index_topk scan"));
       }
       spk_launch(rt, k_dsa_select, p.group, kSelWarps * 32u, 0, p);

@@ -726,6 +726,20 @@ as many items to every entry as the one furthest on needs; items past an entry's
 splits a row's selected positions as its entry alone would, because that split is the order of the row's
 sums. A pass of up to 8 rows (`kSmqaDecodeRows`, the longest window) is split as one row is; it was 4.
 
+**As built (M2, the scan's arithmetic).** The scan was bound by its instructions, not by memory. For two rows
+its inner loop now has 162 instructions per four key values; it was 391, because two rows took the kernel for
+three. The bits stay those of the reference, which adds `q · (code · scale)` from left to right:
+
+- a BF16 value times an E4M3 code is exact in FP32, so the product can be fused into the sum;
+- the key's scale is a power of two, so it can be applied once, to the finished sum. This holds as long as
+  nothing leaves the normal range of FP32;
+- the codes are decoded in pairs to FP16, which holds every E4M3 value (`cvt.rn.f16x2.e4m3x2`).
+
+A copy of the keys serves as many rows as an entry has, up to four, and takes two round trips to memory instead
+of five. At c8 (16 rows, nsys) the scan takes 68 µs instead of 115 with nothing beside it, and 93 instead of
+153 beside the experts. At c1 it is not on the critical path. `dsa.rs` compares every score with the
+reference's sum.
+
 **As built (M2, reference backend).** Two additions for the MTP block. (1) With `from_ctl != 0`,
 `start_position` is an offset added to `ctl->position`: the trunk passes 0, and the pass that makes draft
 `j ≥ 1` runs at `position + j − 1`. (2) `SPK_DSA_PACKED_NORMS = 4`, with the append: the two indexer
