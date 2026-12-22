@@ -66,6 +66,9 @@ pub const SPK_RN_PAIR: u32 = 16;
 /// row (`SPK_EPI_F32`) and `update` a BF16 one, added in f32 and rounded once — what a K03 launch
 /// with `SPK_EPI_ADD_BF16` would have stored. The two addends may come from different lanes.
 pub const SPK_RN_SUM: u32 = 32;
+/// Standalone EAGLE-3 capture. Unit-normalize BF16 plain_in into out_a, already
+/// offset to the selected third of the first row. Output pitch is 3 · d_model.
+pub const SPK_RN_TAP: u32 = 64;
 
 pub const SPK_EPI_NONE: u32 = 0;
 pub const SPK_EPI_CLAMPED_RELU2_BF16: u32 = 1;
@@ -79,6 +82,8 @@ pub const SPK_EPI_HALF: u32 = 5;
 /// stored BF16. `add` holds the BF16 gate rows (`N` values per row); the SiLU is taken in f32 of
 /// the BF16 gate and the product is rounded once.
 pub const SPK_EPI_SWIGLU_BF16: u32 = 6;
+/// EAGLE-3 fusion over all rows. Round the projection to BF16 before adding fin.
+pub const SPK_EPI_ADD_ROUNDED_BF16: u32 = 7;
 
 pub const SPK_DSA_APPEND: u32 = 1;
 pub const SPK_DSA_TOPK: u32 = 2;
