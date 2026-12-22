@@ -113,7 +113,7 @@ impl Span {
     /// The context a [`SpanKind::TraceParent`] record carries.
     pub fn trace_context(&self) -> Option<TraceContext> {
         let [high, low, span_id, sampled] = self.args;
-        (self.kind == SpanKind::TraceParent).then(|| TraceContext { trace_id: (high as u128) << 64 | low as u128, span_id, sampled: sampled != 0 })
+        (self.kind == SpanKind::TraceParent).then_some(TraceContext { trace_id: (high as u128) << 64 | low as u128, span_id, sampled: sampled != 0 })
     }
 }
 

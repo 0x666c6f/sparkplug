@@ -1,11 +1,12 @@
 # ADR-007: High-precision telemetry, on by default from M0
 
-**Status:** accepted (2026-12-21)
+**Status:** accepted (2026-12-21), amended (2026-12-22: step buckets as fine up to 150 ms, steps by streams, K and
+draft source, and traces over OTLP/HTTP with JSON where this ADR said gRPC)
 
 sparkplug measures itself all the time, not only in a profiling build: every request and every step
 is recorded with microsecond timestamps into a lock-free ring off the engine's hot path, aggregated
 into fine-grained histograms, exported as Prometheus `/metrics`, and optionally written as a JSONL
-flight record (`--trace-out`) or to an OTLP collector. Telemetry is **enabled by default from M0/M1**;
+flight record (`--trace-out`) or sent to an OpenTelemetry collector as traces. Telemetry is **enabled by default from M0/M1**;
 the earlier plan deferred it to M3. Every number carries a **mode tag** — `lossless_k0`,
 `speculative` or `lossy` — so that K = 0 lossless numbers are never mixed with speculative or lossy
 ones.
@@ -84,10 +85,31 @@ ones.
   the ring every 2 ms and writes one JSON object per line — a `meta` header (clock, epoch), `span`
   lines, `request` lines and an `end` trailer with lost/dropped counts. The engine never formats or
   writes.
-- **OTLP export** (M1): the same records as OTLP/gRPC to a collector, by default `127.0.0.1:4317`
-  (`--otlp-endpoint`): each request is a trace whose child spans are the span kinds above; histograms
-  and counters are OTLP metrics with the Prometheus names. The exporter is a reader of the ring like the
-  JSONL recorder; a missing collector drops data, never blocks.
+- **Traces over OTLP** (`--otlp-endpoint`, crate `sparkplug-otlp`). Each finished request is one trace,
+  sent as **OTLP over HTTP with JSON**, by default to `127.0.0.1:4318`.
+  - *Why not gRPC,* as this ADR first said: it takes HTTP/2 and protobuf, and neither a protobuf nor an
+    OpenTelemetry crate is in the lock file or the offline registry. The JSON encoding is part of the
+    same protocol and is one `POST` that `std` can send.
+  - *Shape.* `generate` (submit to the end of the last span) holds `queue_wait`, `restore`, every
+    `prefill_chunk`, `first_token` and `decode`, which holds the `decode_step`s. Attributes have the
+    names of the flight record behind `sparkplug.`; a test holds the two together. `gen_ai.usage.*` is
+    not set: OpenTelemetry defines it for the client's span, and a tool that adds up the tokens of a
+    trace would count them twice. `batch_step` is left out, because a tick belongs to every request in
+    it. Of an answer of more than 128 steps the 128 slowest are exported and `decode` says how many
+    there were; the flight record has them all.
+  - *The caller's trace.* A `traceparent` header makes `generate` a child of the caller's span. When the
+    caller does not sample, neither does sparkplug; a malformed header, or two, count as none. The thread
+    that submits the request writes the context into the span ring, so the flight record has it too.
+    `tracestate` is not read: sparkplug makes no calls it would have to hand it to.
+  - *Never in the engine's way.* The exporter reads the ring and a bounded channel of request records;
+    the engine drops a record rather than wait for room. One thread builds the traces and another talks
+    to the collector, with a queue of 16 MiB between them that drops the oldest. An attempt ends after
+    10 s, waits grow from 1 to 30 s, and a trace is given up after 5 minutes. Tests run an engine against
+    a collector that hangs, one that reads nothing and one that is not there.
+    `trace_export_spans_total{result}` and `trace_export_failures_total` count what became of the spans.
+  - *Metrics stay on `/metrics`.* This ADR first had them sent over OTLP as well. A collector can scrape
+    the Prometheus text; a second way out for the same numbers would only have to be kept equal to it.
+  - *Plain HTTP only.* `https://` is refused with a pointer to a collector on the same machine.
 - **GPU and kernel instrumentation (M1–M3).** NVTX ranges are compiled in by default around every
   launcher (`K01`–`K14`), every graph launch and every engine phase; with no profiler attached NVTX
   calls are no-ops (zero overhead when detached). `--profile-kernels` records CUDA events around each
@@ -105,4 +127,4 @@ ones.
 - Quantiles in `/metrics` are histogram estimates; exact quantiles are per request (records, `bench`).
 - Records lost by a slow reader are counted, not hidden.
 - M0 implements the core (`sparkplug-core::telemetry`), the engine wiring, `/metrics`, `--trace-out`
-  and `bench --suite decode` on the reference backend; OTLP, NVTX and `--profile-kernels` are M1.
+  and `bench --suite decode` on the reference backend; traces, NVTX and `--profile-kernels` came later.
