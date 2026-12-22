@@ -54,7 +54,7 @@ impl ReferenceBackend {
                 in_graph_stochastic: true,
                 mtp_drafter: true,
                 head_screen: true,
-                step_entries: SPK_MAX_ENTRIES,
+                step_entries: SPK_MAX_BATCH,
             },
             recording: None,
             graphs: vec![],

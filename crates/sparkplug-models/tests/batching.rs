@@ -379,10 +379,10 @@ fn b12_entries_of_one_program_verify_different_numbers_of_drafts() {
     assert_eq!(sizes(&events[2]), [vec![1], vec![3; 3], vec![1]].concat());
 }
 
-/// `max_concurrency` outside 1..=16 and `step_batch` outside 1..=8 are configuration errors.
+/// `max_concurrency` and `step_batch` outside 1..=16 are configuration errors.
 #[test]
 fn max_concurrency_and_step_batch_are_validated() {
-    for (max_concurrency, step_batch) in [(0, 8), (17, 8), (8, 0), (8, 9)] {
+    for (max_concurrency, step_batch) in [(0, 8), (17, 8), (8, 0), (8, 17)] {
         let store = Arc::new(sparkplug_format::MemStore::from_bytes(artifact(sparkplug_core::ids::RecipeId::W25_INT4_MXFP8)).unwrap());
         let arch = sparkplug_models::arch_from_store(store.as_ref(), &Default::default()).unwrap();
         let mut b = sparkplug_core::reference::ReferenceBackend::new();

@@ -15,8 +15,11 @@ use crate::ids::RequestId;
 pub const DEFAULT_MAX_CONCURRENCY: u32 = 8;
 /// `--max-concurrency` maximum.
 pub const MAX_CONCURRENCY: u32 = SPK_MAX_BATCH;
-/// `--step-batch` default and maximum: the entries of one step program.
-pub const MAX_STEP_BATCH: u32 = SPK_MAX_ENTRIES;
+/// `--step-batch` default: the entries of one step program on the device.
+pub const DEFAULT_STEP_BATCH: u32 = SPK_MAX_ENTRIES;
+/// `EngineConfig::step_batch` maximum: every active slot in one program, on a backend that takes
+/// as many entries (`DeviceCaps::step_entries`).
+pub const MAX_STEP_BATCH: u32 = MAX_CONCURRENCY;
 
 /// What two slots must have in common to decode in one program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,7 +132,8 @@ mod tests {
         let sizes = |max| plan_steps(&e, max).iter().map(|p| p.entries()).collect::<Vec<_>>();
         assert_eq!((sizes(4), sizes(1), sizes(0)), (vec![4, 1], vec![1; 5], vec![1; 5]));
         assert!(plan_steps(&[], 8).is_empty());
-        assert_eq!((DEFAULT_MAX_CONCURRENCY, MAX_CONCURRENCY, MAX_STEP_BATCH), (8, 16, 8));
+        assert_eq!((DEFAULT_MAX_CONCURRENCY, MAX_CONCURRENCY), (8, 16));
+        assert_eq!((DEFAULT_STEP_BATCH, MAX_STEP_BATCH), (8, 16));
     }
 
     #[test]
