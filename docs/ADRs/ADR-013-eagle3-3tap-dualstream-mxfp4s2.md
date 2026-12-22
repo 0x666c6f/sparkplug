@@ -25,7 +25,7 @@ onto an artifact (§2.6). Tags as in [SPEC.md](../SPEC.md), plus:
 1. **EAGLE-3 3-tap drafter: adopt it as an optional drafter, measured at K = 3.** The drafter fuses three
    trunk activations into the MTP block's input. The published file's own validation numbers give
    `E[L]` = 2.055 at K = 2 `[ESTIMATE from HF]`, the same as the MTP head's live 2.054 on another prompt
-   set. At K = 2 it therefore buys nothing we can see, for +0.43% step time. At K = 3 it gives
+   set. At K = 2 it therefore buys nothing visible, for +0.43% step time. At K = 3 it gives
    **113.3 tok/s** `[ESTIMATE]`, against 111.2 `[ESTIMATE]` for the MTP head at K = 2 with L1–L4, and
    **124.3 tok/s** `[ROOFLINE, 233 GB/s]`. **130 tok/s is above the roofline at the published
    acceptance.** 180+ is a per-category number (format, JSON) or a TP = 2 number, not a one-Spark
@@ -131,8 +131,8 @@ tensor's name, dtype, shape and byte range.
 The metadata (stock): `method` `eagle3_v7_3tap_hass_onpolicy`, `val_alpha` [0.6439, 0.5748, 0.5426,
 0.5186, 0.5034], `val_E_L_K3/K4/K5` 2.3272 / 2.5140 / 2.6473. **`val_alpha` past position 1 is not a
 chain.** As unconditional rates, K = 3 would give 1 + 0.6439 + 0.5748 + 0.5426 = 2.761. As conditional
-rates it would give 1 + 0.6439 + 0.3701 + 0.2008 = 2.215. Neither is 2.3272. We therefore take
-π₁ = α₁ = 0.6439, π₄ = 0.1868 and π₅ = 0.1333 exactly from the `E[L]` increments, and split
+rates it would give 1 + 0.6439 + 0.3701 + 0.2008 = 2.215. Neither is 2.3272. This ADR therefore takes
+π₁ = α₁ = 0.6439, π₄ = 0.1868 and π₅ = 0.1333 exactly from the `E[L]` increments, and splits
 π₂ + π₃ = 0.6833 so that the conditional rates rise geometrically. That gives
 **π = [0.6439, 0.4111, 0.2722, 0.1868, 0.1333]** `[ESTIMATE]` and **E[L]₂ = 2.055**.
 
@@ -440,7 +440,7 @@ The reference's numbers against these:
   rest would be latency: dependent scale loads in the K loop. sparkplug's K08 has the same loads, one
   `__ldg` of a scale byte per row and 32-column group (`expert_scale` in `kernels/k06_experts.cu`), so
   part of that excess may exist here too `[UNVERIFIED]`.
-- **"0.78 GiB VRAM"** is the S2 tables of 28 layers (28 × 512 × 58,112 B = 0.776 GiB). Ours is larger
+- **"0.78 GiB VRAM"** is the S2 tables of 28 layers (28 × 512 × 58,112 B = 0.776 GiB). sparkplug's is larger
   (0.85 GiB for 29 layers) because the record keeps the MXFP4 bytes for fallbacks and pages its tail.
 - **"564,224 routed expert rows"** is not this model's row count, 29 × 512 × (4,096 + 768) = 72.2 M.
   The packable fraction is G-MX2's to measure.
@@ -655,7 +655,7 @@ plan alone. `splug::load(store, &arch)` returns the drafter weights the CPU forw
 | BF16 `fc_3tap` | 56.6 MB instead of 16.4 MB per step (+0.18 ms `[ROOFLINE]`); kept as `--eagle3-fc bf16` (and `Precision::Bf16` on the CPU) to measure the INT4 loss in G-TAP3 |
 | MXFP8 `fc_3tap` | 29.2 MB; only if INT4 loses acceptance and BF16 is too slow (`--eagle3-fc mxfp8`) |
 | The Blackfrost file | trained against another checkpoint |
-| Train our own drafter on the W25 trunk | the right answer if G-TAP3 finds the stock file degraded by W25's hidden states; out of scope for CPU work |
+| Train a new drafter on the W25 trunk | the right answer if G-TAP3 finds the stock file degraded by W25's hidden states; out of scope for CPU work |
 | **Two streams, routed path on the side, join before `shared_w2`** | **chosen** |
 | Router on a third stream | 195 µs against 203 µs `[MEASURED: M1_NOTES.md §5.2]`, for one more fork/join and a 3 MB kernel; after the two-stream split if G-DS2 leaves room |
 | Overlap consecutive blocks | `xb`, the route buffers and `lat_up` are reused per block: the validator reports the races |
@@ -705,7 +705,7 @@ there is +6.6%.
 reference's MTP head, at K up to 5, on its held-out set. The file's own numbers give 2.055 at K = 2,
 which is sparkplug's live MTP figure, 2.054, though not on the same prompts. The gain grows with K, but
 so does the step (§2.5): K = 3 wins by about 2% `[ESTIMATE]` and K = 4 already loses some of it. G-TAP3
-measures both on our prompt; nothing here assumes the claim.
+measures both on sparkplug's own prompt; nothing here assumes the claim.
 
 **3. The validator reasons about bytes, not time. Could a graph still race?** A captured graph orders
 exactly what stream order and record → wait order, and that relation is the validator's. A race it

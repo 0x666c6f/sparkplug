@@ -81,11 +81,11 @@ fn the_parameters_are_the_released_ones_but_for_what_is_cut() {
     assert_eq!(differing(&muse_30b(), &wide::muse()), cut);
 }
 
-/// Where the checkpoint is, its own file says so.
+/// Where the checkpoint is (`SPARKPLUG_NEMOCHONK_DIR`), its own file says so.
 #[test]
 fn nemochonks_parameters_are_the_checkpoints_if_present() {
-    let path = "/path/to/nemochonk-nano/params.json";
-    let Ok(file) = std::fs::read(path) else {
+    let path = std::env::var("SPARKPLUG_NEMOCHONK_DIR").unwrap_or_else(|_| "/path/to/nemochonk-nano".to_owned()) + "/params.json";
+    let Ok(file) = std::fs::read(&path) else {
         eprintln!("skipped: {path} not present");
         return;
     };

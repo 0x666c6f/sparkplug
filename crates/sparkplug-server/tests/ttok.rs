@@ -10,9 +10,9 @@
 //! 1. the layout and the rejections ([`MistralV15::render`]) for every case, no tokenizer involved;
 //! 2. exact token ids with `tekken_mini.json`, a small tokenizer with the model's split pattern,
 //!    control tokens and settings builder, through sparkplug's own `Tekken`;
-//! 3. exact token ids with the model's `tekken.json` when the file is on the machine
-//!    (`SPARKPLUG_TEKKEN_JSON`, else the local Hugging Face cache). `SPARKPLUG_TTOK_REQUIRE_MODEL=1`
-//!    turns its absence into a failure, which is what gate G-A1 wants.
+//! 3. exact token ids with the model's `tekken.json`, which is not part of the repository:
+//!    `SPARKPLUG_TEKKEN_JSON` names the file. `SPARKPLUG_TTOK_REQUIRE_MODEL=1` turns its absence
+//!    into a failure, which is what gate G-A1 wants.
 use std::collections::HashSet;
 use std::path::PathBuf;
 

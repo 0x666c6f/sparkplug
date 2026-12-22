@@ -1,7 +1,8 @@
 # Prototypes for P4 and P5
 
-Kernels, patches and CPU tests for [docs/P4_P5_SPECS.md](../../docs/P4_P5_SPECS.md): the experts' scratch (P4) and
-packed MXFP4 scales (P5). Nothing here changes a file of the crates, and nothing runs a CUDA binary. Needed: Python 3,
+Kernels, patches and CPU tests for the experts' scratch (P4) and packed MXFP4 scales (P5). The design notes that the
+comments name, `P4_P5_SPECS.md`, are not part of this repository. Nothing here changes a file of the crates,
+and nothing runs a CUDA binary. Needed: Python 3,
 g++ 13, nvcc 13.0 for `compile`, rustc for one comparison.
 
 ```sh
@@ -10,8 +11,8 @@ g++ 13, nvcc 13.0 for `compile`, rustc for one comparison.
 ./proto.py test p4_ring s2_exhaustive   # some of them
 ./proto.py mutants               # 22 kernels with a bug put in, one at a time: a test must fail for each
 ./proto.py compile --log FILE    # nvcc -c for sm_121a: registers, stack, spills, and build.rs's lint of the SASS
-./savings.py                     # the byte tables of the document
-./savings.py --check ../../docs/P4_P5_SPECS.md
+./savings.py                     # the byte tables of the design notes
+./savings.py --check FILE        # exit 1 unless FILE has every table as it is printed here
 ```
 
 `proto.py` waits for the GPU lane (`/tmp/sparkplug-quiet` younger than 30 minutes) before every step that loads the
@@ -24,11 +25,11 @@ once need two such folders.
 | `kernels/k08_s2.cu`, `k08_s2.cuh`, `sparkplug_s2.h` | P5: K08 for packed scales, packing them on the device, the layout, the C interface |
 | `patches/p4-ring-hook.patch`, `patches/p5-hook.patch` | how `k06_experts.cu` calls them |
 | `patches/p4-compact.patch` | P4 by entry, behind `SPK_K06_COMPACT`: tested, not recommended |
-| `patches/s2-prefill-grid.patch` | for use with `k08-prefill-grid.patch` of lane W7-P1-PTX: the same grid with packed scales |
+| `patches/s2-prefill-grid.patch` | for use with `crates/sparkplug-cuda/prototypes/patches/k08-prefill-grid.patch`: the same grid with packed scales |
 | `emu/` | runs the kernels on the CPU: `transpile.py` makes C++ of a `.cu`, `cuda_emu.h` and `emu.cpp` run its threads as fibers |
 | `tests/` | the tests, one program each |
 
-The kernels are the same files as in the engine patches (`/tmp/sparkplug-w7-p4-p5-patches`).
+The kernels are the same files as in the engine patches, which are not part of this repository.
 
 ## The tests
 

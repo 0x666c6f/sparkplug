@@ -1,6 +1,6 @@
 # P1, P2 and P3: what is ready for the GPU lane
 
-Lane W7-P1-PTX, 2026-12-22, branch `feat/w7-p1-ptx` from `main` 9237063. Everything here is compiled for sm_121a with
+Written on 2026-12-22, on branch `feat/w7-p1-ptx` from `main` 9237063. Everything here is compiled for sm_121a with
 CUDA 13.0 and tested on the CPU. **Nothing has run on a GPU, so no gain below is measured.** Tags:
 `[MEASURED-COMPILE]` read from the compiler's output, `[ROOFLINE]` bytes divided by 233 GB/s, `[REPORTED]` from the
 notes named, as they are in `main` 94a846d (gates on 83323cb), `[ESTIMATE]` arithmetic with an assumption.

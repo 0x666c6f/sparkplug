@@ -7,7 +7,7 @@ terms with exactly these meanings. Definitions say what a thing **is**; how it i
 
 Vocabulary for describing the code itself (**module**, **interface**, **implementation**, **depth**,
 **seam**, **adapter**, **leverage**, **locality**) follows the `codebase-design` skill and is not
-redefined here. We do not say "component", "service", "API" (for a module's surface) or "boundary".
+redefined here. The words "component", "service", "API" (for a module's surface) and "boundary" are not used.
 
 ---
 
@@ -53,7 +53,7 @@ Streamed bytes divided by the practical bandwidth.
 
 **Step residual**:
 The part of a step's wall time that is not streaming time: launch gaps, compute-bound math, synchronisation and host work.
-_Avoid_: overhead (too vague), ρ (the study's per-row symbol; we always state the unit)
+_Avoid_: overhead (too vague), ρ (the study's per-row symbol; the unit is always stated)
 
 **Effective bandwidth**:
 The bytes a kernel reads divided by its measured wall time, launch included.
@@ -589,7 +589,7 @@ _Avoid_: bit width, precision
 
 ## Flagged ambiguities
 
-- "layer" is banned without qualification: say **sublayer** (checkpoint numbering, 0–71) or **block** (runtime numbering, 0–39). The MTP drafter's block is "block 40" only in baseline logs; we call it the **MTP block**.
+- "layer" is banned without qualification: say **sublayer** (checkpoint numbering, 0–71) or **block** (runtime numbering, 0–39). The MTP drafter's block is "block 40" only in baseline logs; here it is the **MTP block**.
 - "checkpoint" means the upstream SafeTensors distribution unless it is preceded by "GDP".
 - "Q2" always refers to the LM-head screen format; the 2-bit codes of W25 are "W25 codes".
 - "cache" alone is banned: say **prefix cache**, **SSD prefix cache**, **KV arena**, **page cache** or **L2 cache**.

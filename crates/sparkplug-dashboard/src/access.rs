@@ -107,7 +107,7 @@ mod tests {
             ".",
             "spark",
             "spark:8000",
-            "spark-a.local",
+            "dgx-lab7.local",
             "example.com",
             "localhost.example.com",
             "localhost.example.com:8000",

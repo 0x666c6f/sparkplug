@@ -8,8 +8,8 @@ from pathlib import Path
 LAB = Path(__file__).resolve().parent
 ROOT = LAB.parents[1]
 CUDA_CRATE = ROOT / "crates" / "sparkplug-cuda"
-# Folders with nsys exports, for the tests that have them.
-EXPORTS = [Path(p) for p in os.environ.get("KLAB_EXPORTS", "/tmp/w6-ideation/prof:/tmp/sp-gpu/w5/prof").split(os.pathsep) if p]
+# Folders with nsys exports, for the tests that read real ones; without KLAB_EXPORTS those tests are skipped.
+EXPORTS = [Path(p) for p in os.environ.get("KLAB_EXPORTS", "").split(os.pathsep) if p]
 QUIET_FLAG = Path("/tmp/sparkplug-quiet")
 QUIET_MINUTES = 30
 

@@ -650,7 +650,7 @@ mod tests {
 
     #[test]
     fn real_tokenizer_round_trips_if_present() {
-        let p = std::path::Path::new("/path/to/nemochonk-nano/tekken.json");
+        let p = std::path::PathBuf::from(std::env::var("SPARKPLUG_TEKKEN_JSON").unwrap_or_else(|_| "/path/to/nemochonk-nano/tekken.json".to_owned()));
         if !p.exists() {
             eprintln!("skipped: {} not present", p.display());
             return;

@@ -10,11 +10,12 @@ Vocabulary: [GLOSSARY.md](GLOSSARY.md). Companion documents: [ARCHITECTURE.md](A
 | Tag | Meaning |
 |---|---|
 | `[MEASURED: source]` | read from a file or instrument on Spark A |
-| `[STUDY §n]` | `/tmp/spark-a-fable-study/STUDY.md`, section n (itself tagged measurement by measurement) |
+| `[STUDY §n]` | `STUDY.md`, section n: a study of the baseline that is not part of this repository (itself tagged measurement by measurement) |
+| `<baseline-run>/` | the recorded benchmark run of the baseline (`SUMMARY.md`, `evidence/`), which is not part of this repository either |
 | `[CKPT]` | `/path/to/nemochonk-nano/` (`params.json`, SafeTensors headers, `tekken.json`, model README) |
 | `[W25BIN]` | `/path/to/moe_wht64_ldlq_225.bin` |
 | `[WT:path]` | baseline source tree `<baseline-vllm-tree>/` at commit `f3884eb` |
-| `[SCU:path]` | `<spark-cu-tree>/` |
+| `[SCU:path]` | spark.cu source tree `<spark-cu-tree>/` |
 | `[TOOL]` | computed by `tools/byte_budget.py` from `[CKPT]` and `[W25BIN]` headers |
 | `[ESTIMATE]` | a projection; its derivation from measured numbers is given in place |
 | `[ASSUMPTION]` | relied upon, read from no source, not yet measured |
@@ -25,8 +26,8 @@ Vocabulary: [GLOSSARY.md](GLOSSARY.md). Companion documents: [ARCHITECTURE.md](A
 
 ## 1. Problem statement
 
-The maintainer runs one model, for one user, on one machine: **NemoChonk-Nano** on **Spark A**, a DGX Spark
-whose **GB10** has 128 GB of **unified memory** and a 273 GB/s **peak bandwidth**. The stack serving it
+The target deployment is one model, for one user, on one machine: **NemoChonk-Nano** on **Spark A**, a
+DGX Spark whose **GB10** has 128 GB of **unified memory** and a 273 GB/s **peak bandwidth**. The stack serving it
 today — the **baseline**, vLLM at commit `f3884eb` with W25 routed experts — is a general, multi-tenant,
 Python-hosted server. On this machine and this workload it shows four problems:
 
@@ -36,7 +37,7 @@ Python-hosted server. On this machine and this workload it shows four problems:
    projects to 101–104 tok/s and its ceiling "with today's residual" at the peak bandwidth is 107 tok/s
    `[STUDY §1.7]`.
 2. **It takes 86 seconds to start.** Launch to healthy is 86.07 s, of which 58.60 s is loading weights
-   `[MEASURED: /tmp/spark-cu-exploration/stage3-v3/SUMMARY.md:9,24]`, on a machine where the weights are already in the
+   `[MEASURED: <baseline-run>/SUMMARY.md:9,24]`, on a machine where the weights are already in the
    same physical memory the GPU reads.
 3. **Its prefix cache wastes work on a hybrid model.** Hits land on 1,344-token blocks, forced by the
    layout of the GDP state; a warm request recomputes 672 tokens on average `[STUDY §4.3]`.
@@ -109,7 +110,7 @@ Block-by-block layout: [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.2.
 
 ### 3.3 The baseline: vLLM W25 v3, commit `f3884eb`
 
-Commit `f3884ebf0fa473e05ad60f027e90107a6da54d44` on branch `lead/moe-wht64-ldlq-225`; vLLM
+Commit `f3884ebf0fa473e05ad60f027e90107a6da54d44` of `<baseline-vllm-tree>/`; vLLM
 `0.1.dev1+g16916ca8d`; `mistral_common` 2.0.0rc1. Deployment: K = 2 MTP, 44,800-token draft shortlist, Q2
 head screen (margin 10.0, cap 512), adaptive router (`min_k` 6, cumulative mass 0.90), `MAX_MODEL_LEN`
 524,288, 16 sequences, 8,192 batched tokens, 12 GiB KV pool, INT4-g32 with MSE clipping for the trunk and
@@ -126,7 +127,7 @@ LM head, MXFP8 kept for attention and latent projections `[STUDY; deploy-vllm-sa
 | Weight bytes per step, c1 | 3,876.6 MB: dense trunk 2,204.4, routed experts 1,098.9, drafter 321.6, Q2 screen 251.7 | `[STUDY §2.3]` |
 | Live inter-chunk latency, c1 | 21.03 ms (≈ 96.5 tok/s decode only) | `[STUDY §1.7]` |
 | Cold prefill | 5,960 tokens: TTFT 1.811 s (**3,291 tok/s**); 8,139 tokens: 2.485 s (**3,276 tok/s**) | `[STUDY §1.4, §5]` |
-| Cold start | **86.07 s** launch → healthy; model loading 58.60 s; "34.87 GiB" loaded | `[MEASURED: /tmp/spark-cu-exploration/stage3-v3/SUMMARY.md:7,9,24]` |
+| Cold start | **86.07 s** launch → healthy; model loading 58.60 s; "34.87 GiB" loaded | `[MEASURED: <baseline-run>/SUMMARY.md:7,9,24]` |
 | GSM8K-300 | **289 / 300** (production 291; McNemar p = 0.727) | `[STUDY §2.5]` |
 | `spark-real-bench` (30 tasks) | **no recorded result** for this baseline (`results/` holds only `.gitkeep`) | `[MEASURED: /path/to/spark-real-bench/results/]` |
 | Memory | engine GPU memory 52,342 MiB; `MemAvailable` 60.05 GiB while serving | `[STUDY §4.1]` |
@@ -570,9 +571,9 @@ Plan, verification seams and effort: [ROADMAP.md](ROADMAP.md).
 | Prior art | Where | Reused as |
 |---|---|---|
 | Tensor-core vs m16 path check, tolerance `0.005 · ‖ref‖`, 513 rows, masked routes, 3,201-row chunk edge | `[WT:w25/check_batch.py]` | the tolerance and edge cases of KP-06, KP-07 |
-| `validate.py`, 13 API checks | `/path/to/validate.py` | its 6 chat-completions checks are gate G-A1 |
-| GSM8K-300 harness (limit 300, temperature 0, `max_tokens` 1,024, exact two-sided McNemar) | `/tmp/selective-trunk-quant/eval_gsm8k_ab.py` `[STUDY]` | gate G-Q1 |
-| `spark-real-bench` (30 tasks: 10 infrastructure, 10 AI, 10 security; temperature 0, `max_tokens` 4,096, concurrency 1; paired McNemar) | `/path/to/spark-real-bench/` | gate G-Q2 |
+| `validate.py`, 13 API checks | a local script, not part of this repository | its 6 chat-completions checks are gate G-A1 |
+| GSM8K-300 harness (limit 300, temperature 0, `max_tokens` 1,024, exact two-sided McNemar) | the study's `eval_gsm8k_ab.py` `[STUDY]`, not part of this repository | gate G-Q1 |
+| `spark-real-bench` (30 tasks: 10 infrastructure, 10 AI, 10 security; temperature 0, `max_tokens` 4,096, concurrency 1; paired McNemar) | a separate checkout, `/path/to/spark-real-bench/` | gate G-Q2 |
 | Needle at 32K (depths 0.1, 0.5, 0.9) | `[STUDY §5]` | gate G-A2 |
 | The study's benchmark protocol (5 warm passes, seeds 42–46, 256 tokens; cold probes; 30-minute soak) | `[STUDY §5]` | `sparkplug bench` |
 
@@ -649,7 +650,7 @@ promise a rate, or the tokens of K = 0, and not a K.
 | **G-X1** | At temperature 0 with the full head, K = 2 and K = 0 emit identical tokens on 32 prompts × 256 tokens. |
 | **G-D1** | **Decode at c1 ≥ 110 tok/s**: `bench --suite decode`, the baseline's bench prompt, temperature 0, K = 2, 256 tokens, seeds 42–46, mean of 5 warm passes, tokens ÷ wall time including TTFT. Baseline 92.94. Acceptance rate, mean active k and cached tokens are reported with it. |
 | **G-D2** | Same at temperature 0.6: **≥ 79.74 tok/s** (no regression against the baseline); the value is reported. |
-| **G-Q1** | **GSM8K-300 quality parity**: paired against the baseline's per-item results, exact two-sided McNemar **p ≥ 0.05**, and **≥ 285 correct** `[GATE: the baseline's 289 minus 4; 285–287 is the range the study calls a visible trend, STUDY §2.5]`. Tokens generated are reported next to accuracy. The harness is run with `--concurrency 1`; the baseline's run used 16 `[MEASURED: /tmp/spark-cu-exploration/stage3-v3/SUMMARY.md:18]`. |
+| **G-Q1** | **GSM8K-300 quality parity**: paired against the baseline's per-item results, exact two-sided McNemar **p ≥ 0.05**, and **≥ 285 correct** `[GATE: the baseline's 289 minus 4; 285–287 is the range the study calls a visible trend, STUDY §2.5]`. Tokens generated are reported next to accuracy. The harness is run with `--concurrency 1`; the baseline's run used 16 `[MEASURED: <baseline-run>/SUMMARY.md:18]`. |
 | **G-Q2** | **`spark-real-bench` quality parity**: the baseline is first measured three times with the same harness (no result exists today); sparkplug's pass count is **≥ the baseline's median − 2** `[GATE]` and paired McNemar **p ≥ 0.05**. |
 
 Any quality-changing lever (L6–L8, or changing the router's pruning) may be enabled by default only if

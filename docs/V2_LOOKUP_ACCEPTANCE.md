@@ -166,8 +166,9 @@ sequences are drawn with fixed `SplitMix64` seeds; the others take everything th
 | | `file-md` | the first quarter of a `.md` file, whole | the rest of the file |
 | Prose, edited | `edit-md`, `blocks-md` | as `edit-rs` and `blocks-rs`, for `.md` files | the same |
 
-**What the model itself wrote.** The stock checkpoint, in files that benches and quality runs left in `/tmp` of Spark A
-(their names are in §9): two runs of 30 tasks on the baseline at T = 0, a bench of the baseline at T = 0 and 0.6, answers
+**What the model itself wrote.** The stock checkpoint, in files that benches and quality runs left on Spark A
+(their names are in §9; they are not part of this repository): two runs of 30 tasks on the baseline at T = 0,
+a bench of the baseline at T = 0 and 0.6, answers
 to 300 questions of GSM8K, and one pass of eight greedy streams of sparkplug.
 
 | Kind | Scenario | Texts | What is known to come before | Output |
@@ -1054,16 +1055,16 @@ run replay_prediction -- $REPO                   # §7.6
 run replay_prediction -- $TEK --text $RUN1 --text $RUN2 --text math=$MATH1 --text math=$MATH2   # §7.6, the model's own
 ```
 
-The model's own texts are files in `/tmp` of Spark A, not in this repository, and may be gone:
+The model's own texts are output files of earlier runs on Spark A. They are not part of this repository:
 
 | Name | File |
 |---|---|
-| `$RUN1`, `$RUN2` | `/tmp/w25-stack-r4-r2a-r1/quality/srb_control.json`, `/tmp/fable-trio-bench/r0/quality/real.json` |
-| `$LOG1`, `$LOG2` | `/tmp/w25-stack-r4-r2a-r1/logs/control.log`, `/tmp/fable-trio-bench/r0/server.log` |
-| `$PASS`, `$PROMPTS` | `/tmp/sp-gpu2/ab/k2-c8.json`, `/tmp/sp-gpu2/prompts` |
-| `$GSM8K` | `/tmp/sp-gpu/quality/gsm8k.jsonl` |
-| `$MATH1`, `$MATH2` | `/tmp/fable-trio-bench/r0/quality/gsm1024.jsonl`, `/tmp/fable-trio-bench/r0/quality/gsm2048.jsonl` |
-| `$BENCH` | `/tmp/mtp-sample-tpos/results/control/bench.json` |
+| `$RUN1`, `$RUN2` | `srb_control.json`, `real.json` |
+| `$LOG1`, `$LOG2` | `control.log`, `server.log` |
+| `$PASS`, `$PROMPTS` | `k2-c8.json`, the folder `prompts` |
+| `$GSM8K` | `gsm8k.jsonl` |
+| `$MATH1`, `$MATH2` | `gsm1024.jsonl`, `gsm2048.jsonl` |
+| `$BENCH` | `bench.json` |
 
 What the examples take:
 

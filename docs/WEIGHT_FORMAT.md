@@ -15,8 +15,9 @@ one of these tags:
 | `[CKPT]` | Read from `/path/to/nemochonk-nano/` on Spark A (`params.json`, SafeTensors headers, `tekken.json`) |
 | `[W25BIN]` | Read from the header and directory of `/path/to/moe_wht64_ldlq_225.bin` |
 | `[WT:path]` | Read from the baseline source tree `<baseline-vllm-tree>/` (vLLM fork at commit `f3884eb`) |
-| `[SCU:path]` | Read from `<spark-cu-tree>/` |
-| `[STUDY §n]` | `/tmp/spark-a-fable-study/STUDY.md`, section n |
+| `[SCU:path]` | Read from the spark.cu source tree `<spark-cu-tree>/` |
+| `[STUDY §n]` | `STUDY.md`, section n: a study of the baseline that is not part of this repository |
+| `<baseline-run>/` | The recorded benchmark run of the baseline (`SUMMARY.md`, `evidence/`), which is not part of this repository either |
 | `[TOOL]` | Computed by `tools/byte_budget.py` (this repository) from `[CKPT]` headers and `[W25BIN]`; reproducible with the command in §8.4 |
 | `[HF]` | Read from the files of a released model on Hugging Face: its configuration, SafeTensors headers and tokenizer ([ADR-014](ADRs/ADR-014-muse-qwen4.md) has the revisions) |
 | `[TEST]` | Asserted by a test of this repository |
@@ -25,7 +26,7 @@ one of these tags:
 
 **Extension.** The canonical extension is **`.splug`**. `.spkg` was rejected: it is already the
 extension of legacy SageMath packages and is one character away from Synology `.spk` and SharePoint
-`.sppkg`. `.splug` reads as the project name and collides with nothing we know of. No other extension
+`.sppkg`. `.splug` reads as the project name and collides with no known extension. No other extension
 is recognised by any sparkplug command.
 
 ---
@@ -1067,7 +1068,7 @@ pool); registered and device memory are not managed memory and the call does not
 ### 7.5 Cold-start budget
 
 The gate is **cold start < 3 s** ([SPEC.md](SPEC.md) §10, gate G-C3). The baseline takes 86.07 s from
-launch to healthy, of which 58.60 s is model loading `[MEASURED: /tmp/spark-cu-exploration/stage3-v3/SUMMARY.md:9,24]`.
+launch to healthy, of which 58.60 s is model loading `[MEASURED: <baseline-run>/SUMMARY.md:9,24]`.
 No stage of sparkplug's start has been measured yet; the table is a **budget allocation**, not an estimate:
 
 | Stage | Budget | What bounds it |

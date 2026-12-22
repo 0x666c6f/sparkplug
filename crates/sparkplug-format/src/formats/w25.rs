@@ -309,15 +309,16 @@ mod tests {
         assert!(W25File::open(&p).unwrap().validate(&want).is_err());
     }
 
-    /// Reads only the header, the directory and 28 KiB of bit-width tables of the real file.
+    /// Reads only the header, the directory and 28 KiB of bit-width tables of the real file, which
+    /// `SPARKPLUG_W25_BIN` names.
     #[test]
     fn real_w25_file_validates_if_present() {
-        let p = Path::new("/path/to/moe_wht64_ldlq_225.bin");
+        let p = PathBuf::from(std::env::var("SPARKPLUG_W25_BIN").unwrap_or_else(|_| "/path/to/moe_wht64_ldlq_225.bin".to_owned()));
         if !p.exists() {
             eprintln!("skipped: {} not present", p.display());
             return;
         }
-        let f = W25File::open(p).unwrap();
+        let f = W25File::open(&p).unwrap();
         assert_eq!(f.file_bytes, 25_367_181_120);
         assert_eq!(f.entries[0].data_offset, 1_856);
         let layers = vec![5, 7, 9, 12, 14, 16, 18, 21, 23, 25, 27, 30, 32, 34, 36, 39, 41, 43, 45, 48, 50, 52, 54, 57, 59, 61, 64, 66];

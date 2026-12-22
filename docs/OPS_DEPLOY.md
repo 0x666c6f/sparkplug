@@ -23,7 +23,7 @@ it, and benchmarking it against the vLLM W25 v3 baseline with
 
 - **Hardware.** A DGX Spark (GB10) with the NVIDIA driver, CUDA 13, and `nvcc` on the path or
   `CUDA_HOME` set (for the build). Spark A shows 121 GiB of unified memory to the OS `[MEASURED:
-  free -h in stage3-v3/evidence/serving.md]`.
+  free -h in <baseline-run>/evidence/serving.md]`.
 - **Toolchain.** Rust 1.85 or newer (rustup).
 - **Disk.** Room for the artifact: 31.756 GB of payload `[MEASURED: M0_NOTES.md, tiers]`, plus the
   checkpoint it is converted from.
@@ -210,7 +210,7 @@ Exit codes ([API_AND_CLI.md](API_AND_CLI.md) §1.3):
 ## 8. One server on the GPU at a time
 
 The W25 v3 baseline's vLLM EngineCore held 49,481 MiB of GPU memory `[MEASURED: nvidia-smi in
-stage3-v3/evidence/serving.md]`. Memory aside, two servers share the GPU's bandwidth and SMs, so
+<baseline-run>/evidence/serving.md]`. Memory aside, two servers share the GPU's bandwidth and SMs, so
 neither one's timing means anything while the other runs. The study's rule is to benchmark only on
 a fresh server, never next to live traffic `[STUDY.md §5, common protocol]`.
 
@@ -263,8 +263,8 @@ prod-bench compare --baseline "$R/vllm" --candidate "$R/sparkplug" \
 
 **Pairing.** G-Q1 pairs against the baseline's per-item results. Pairing against the same-session
 control (as above) is the study's G3 practice. The W25 v3 reference rows (289 / 300 correct
-`[MEASURED: stage3-v3/evidence/gsm.jsonl]`) work as well: `--gsm8k-baseline <copy of gsm.jsonl>`.
-That file sits under `/tmp` on the study machine, so archive a copy with the results.
+`[MEASURED: <baseline-run>/evidence/gsm.jsonl]`) work as well: `--gsm8k-baseline <copy of gsm.jsonl>`.
+That file is not part of this repository, so archive a copy with the results.
 
 **Drift.** For a stronger result, run the order both ways (A B B A) and compare each candidate run
 with its neighbouring control.
@@ -281,7 +281,7 @@ Check that the two sides are comparable before reading the numbers:
    `min_p 0.005` unless a request sets them; vLLM applies the model's generation config. If they
    differ, pin both sides with `--extra-body '{"top_p": 1.0, "min_p": 0.005}'`. Both servers accept
    these fields.
-4. **K.** The baseline ran MTP = 2 `[MEASURED: stage3-v3/evidence/serving.md]`. The report shows
+4. **K.** The baseline ran MTP = 2 `[MEASURED: <baseline-run>/evidence/serving.md]`. The report shows
    sparkplug's `mtp_k`. G-D1 and G-D2 are judged at K = 2, or at the K the engine chooses where it
    does (`mtp_k` is `"auto"` then).
 

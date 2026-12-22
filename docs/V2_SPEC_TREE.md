@@ -292,9 +292,10 @@ and 2, and for a stream alone up to K = 7. Two lines were fitted to them, and th
   entry, and 0.85 ms (1 stream) to 1.62 ms (8 streams) for every draft the MTP drafter makes. It was fitted to the
   steps of 2 to 8 streams at 4546809.
 
-ITL p50 `[MEASURED]`, from main's ADR-003 (4546809), but for one stream (K = 0: 617613d, `/tmp/sp-gpu2/texts/solo-T0.6-*`;
+ITL p50 `[MEASURED]`, from main's ADR-003 (4546809), but for one stream (K = 0: 617613d, the runs `solo-T0.6-*`;
 K = 2: b809f2a; K = 3 to 7: f24d4d4, [M2_NOTES.md](M2_NOTES.md) §12 there) and for 2 streams at K = 0 (one pass,
-`/tmp/sp-gpu2/ab/i1a-c2-k0.json`). A step makes as many MTP drafts as it verifies. The other columns are `[ESTIMATE]`:
+`i1a-c2-k0.json`; these raw files are not part of this repository). A step
+makes as many MTP drafts as it verifies. The other columns are `[ESTIMATE]`:
 
 | Streams | K | Rows | Measured, ms | Step model | Line | Batch fit |
 |---:|---:|---:|---:|---:|---:|---:|
@@ -1545,7 +1546,7 @@ than the row before it left, which is 0.11 ms.
 - **0.20 ms by its kernel** goes with the batch fit. K06 reads an expert in two launches. For 24 routes over 24 experts they
   take 99.1 and 98.3 µs, and for 24 over 12 they take 52.7 and 59.0 `[MEASURED]` (main at 617613d).
 - **0.13 ms by whole steps** goes with the line. In the sweep of §2.6 main also gave all streams one and the same prompt. By
-  the times of their chunks (`/tmp/sp-gpu2/prodbench/f1-std.json`) the streams then were at two places of one text, a step
+  the times of their chunks (`f1-std.json`) the streams then were at two places of one text, a step
   apart. So a step had 4 different rows, not 8 or 16, and in every block some 19.6 or 42.6 experts fewer. It was 3.77 ms
   shorter at four streams (25.48 ms) and 5.53 at eight (40.02) `[MEASURED]`: 0.19 and 0.13 ms for an expert.
 - **There may be less to save than that.** In five passes of that sweep, at T = 0 and 0.6, all streams were at one place,

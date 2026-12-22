@@ -36,7 +36,7 @@ c16 on distinct prompts (§14, at the end).
 
 **Prompts.** Two prompts are used. *The bench prompt* is `bench`'s built-in 38-token prompt (the one
 M1 measured). *The baseline's c1 prompt* is what the baseline's own suite sends at concurrency 1:
-`prompt(0)` of `/tmp/spark-cu-exploration/stage3-v3/evidence/suite.py:132`. It is an instruction, then
+`prompt(0)` of `<baseline-run>/evidence/suite.py:132`. It is an instruction, then
 90 JSON rows, then the instruction again: 12,478 bytes, and 4,961 tokens with the template. The warm
 passes find 4,960 of those tokens in the prefix cache (4,928 before 34c2c3f, §9). This is the prompt of the
 baseline's 92.94 tok/s `[STUDY §1.7]`, and it is the prompt G-D1 names ("the baseline's bench prompt", [SPEC.md](SPEC.md) §10).

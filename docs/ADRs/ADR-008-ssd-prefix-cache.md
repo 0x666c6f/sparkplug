@@ -403,8 +403,8 @@ The ten hardest objections, in the order the decisions depend on each other; eac
 ❓ **Q1 — Keying.** The roadmap says entries are "keyed by the SHA-256 of the token prefix (and the
 artifact UUID)". Read literally that is one hash of the whole prefix per grid position — quadratic in
 the prompt — and it keys state by the artifact alone, although the bytes of a slot also depend on the
-backend that computed them, on the build, and on the router setting. Do we instead key each node by a
-SHA-256 **chain** over 64-token strips, rooted in a namespace digest that covers everything state bytes
+backend that computed them, on the build, and on the router setting. Should the store instead key each
+node by a SHA-256 **chain** over 64-token strips, rooted in a namespace digest that covers everything state bytes
 depend on — and still compare the stored token ids on every restore, so that correctness never rests on
 the hash?
 
@@ -426,8 +426,8 @@ not a wrong restore.
 ❓ **Q2 — Which GDP checkpoints.** A GDP checkpoint is 28.4 MB; the KV strip of the same 64 tokens is
 0.38 MB. A GDP checkpoint at every grid position is 443,904 B per token `[ESTIMATE: 28,409,856 ÷ 64]` —
 58 GB for one 131,072-token conversation, the option ADR-006 rejected for RAM — and one every 64 decoded
-tokens is 49 MB/s of writes for as long as a stream runs `[ESTIMATE: 28.4 MB × 110 tok/s ÷ 64]`. Do we
-persist KV strips for every grid position of a spilled prefix, but GDP checkpoints only where the prefix
+tokens is 49 MB/s of writes for as long as a stream runs `[ESTIMATE: 28.4 MB × 110 tok/s ÷ 64]`. Should
+the store persist KV strips for every grid position of a spilled prefix, but GDP checkpoints only where the prefix
 cache already keeps an end-of-request restore point — turn checkpoints, anchors, and the slot's deepest
 GDP checkpoint — accepting that an SSD restore can land only there?
 
@@ -485,8 +485,8 @@ visible: pending slots are counted.
 
 ### Round 3 — throughput and the engine thread
 
-❓ **Q5 — The write path.** Buffered writes are simpler and the kernel's writeback is good. Do we
-nevertheless write the log with `O_DIRECT`, as one sequential stream of block-aligned chunks of up to
+❓ **Q5 — The write path.** Buffered writes are simpler and the kernel's writeback is good. Should the
+writer nevertheless write the log with `O_DIRECT`, as one sequential stream of block-aligned chunks of up to
 32 MiB, and fall back to buffered I/O only where a filesystem refuses `O_DIRECT`?
 
 ➡️ **Yes.** Measured on this drive: 3.2 GB/s direct against 1.7 GB/s buffered, both including the final
@@ -541,7 +541,7 @@ save a probe that costs 50 ns; an on-disk tree would add a read to a lookup that
 
 ❓ **Q8 — Eviction.** LRU over log records evicts the oldest bytes first — which are the roots, the
 system prompts every conversation hangs from. A clock over whole log segments pins a 256 MiB file for
-one hot 0.38 MB strip, or has to copy it forward. Do we run **LRU over restore points only**, keep a KV
+one hot 0.38 MB strip, or has to copy it forward. Should eviction run **LRU over restore points only**, keep a KV
 strip exactly as long as some GDP checkpoint at or below it survives, and give space back by punching
 holes instead of rewriting log segments?
 
@@ -556,8 +556,8 @@ punch holes, dead bytes are reclaimed when their log segment empties, and the bu
 allocated bytes all the same. A transaction larger than the whole budget is refused and counted.
 
 ❓ **Q9 — Build or buy.** A log, a manifest, recovery and eviction are a small database. Should this be
-SQLite, RocksDB or LMDB — or just one file per GDP checkpoint, written with `rename`? Do we keep a store
-of our own, a few thousand lines of Rust with no new dependency?
+SQLite, RocksDB or LMDB — or just one file per GDP checkpoint, written with `rename`? Should sparkplug
+keep a store of its own, a few thousand lines of Rust with no new dependency?
 
 ➡️ **Yes.** The workload is degenerate for a database: tens of thousands of immutable values of 0.38 MB
 and 28.4 MB, written once, read rarely, looked up by exact key from RAM. An LSM tree writes each value
@@ -593,8 +593,8 @@ is written. Nothing in the SSD prefix cache can panic the engine thread or retur
 
 ❓ **Q11 — A device that lies.** All of the above assumes that what the engine saves is right. M2 met a server that
 computed coherent nonsense for its whole life and reported nothing ([M2_NOTES.md](../M2_NOTES.md) §11, item 5).
-With an SSD prefix cache its state survives the restart that was meant to end it. Do we delete what was saved
-since the engine was last known to be right, rather than the whole namespace, or nothing?
+With an SSD prefix cache its state survives the restart that was meant to end it. Should the store delete what
+was saved since the engine was last known to be right, rather than the whole namespace, or nothing?
 
 ➡️ **Yes, what is in doubt and no more.** Deleting nothing makes the restart worthless. Deleting everything costs
 every conversation its state for one check that failed, and a fault of the check itself would cost the same.

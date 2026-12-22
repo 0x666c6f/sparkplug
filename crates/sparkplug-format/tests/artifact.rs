@@ -328,11 +328,13 @@ fn cv3_each_corruption_is_rejected() {
 }
 
 /// CV-1 on the real checkpoint headers (CPU only: SafeTensors headers, params.json, tekken.json
-/// and 1,856 bytes of the W25 file). Skipped when the inputs are absent.
+/// and 1,856 bytes of the W25 file), which `SPARKPLUG_NEMOCHONK_DIR` and `SPARKPLUG_W25_BIN` name.
+/// Skipped when the inputs are absent.
 #[test]
 fn cv1_real_checkpoint_dry_run_if_present() {
-    let ck = Path::new("/path/to/nemochonk-nano");
-    let w25 = Path::new("/path/to/moe_wht64_ldlq_225.bin");
+    let ck = std::env::var("SPARKPLUG_NEMOCHONK_DIR").unwrap_or_else(|_| "/path/to/nemochonk-nano".to_owned());
+    let w25 = std::env::var("SPARKPLUG_W25_BIN").unwrap_or_else(|_| "/path/to/moe_wht64_ldlq_225.bin".to_owned());
+    let (ck, w25) = (Path::new(&ck), Path::new(&w25));
     if !ck.join("params.json").exists() || !w25.exists() {
         eprintln!("skipped: reference checkpoint not present");
         return;

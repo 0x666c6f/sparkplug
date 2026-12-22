@@ -49,7 +49,7 @@ and, except with `--mini-only`, the model's `tekken.json`. It writes only into t
 temporary one, and never into the Python environment (`-B`, no `.pyc`).
 
 ```sh
-PY=/path/to/venv/bin/python
+PY=/path/to/venv/bin/python   # a Python that has mistral_common
 $PY -I -B tests/golden/ttok/generate.py                      # rewrite the fixtures
 $PY -I -B tests/golden/ttok/generate.py --check              # verify they are reproduced byte for byte
 $PY -I -B tests/golden/ttok/generate.py --check --mini-only  # the same without the model's tekken.json
@@ -59,7 +59,7 @@ A run takes about ten seconds. The two texts of `long.jsonl` that the reference 
 tiktoken print a Rust panic ("RuntimeError(StackOverflow)") on stderr: that is the expected outcome,
 recorded as their `error`.
 
-`--tekken PATH` or `SPARKPLUG_TEKKEN_JSON` points at another `tekken.json`. The generator refuses to
+`--tekken PATH` or `SPARKPLUG_TEKKEN_JSON` points at the model's `tekken.json`. The generator refuses to
 run if that file's split pattern, special tokens or settings builder differ from the ones the mini
 tokenizer copies. Output is deterministic: no timestamps, fixed seeds, `ensure_ascii` JSON.
 
@@ -71,7 +71,7 @@ SPARKPLUG_TTOK_REQUIRE_MODEL=1 cargo test -p sparkplug-server --test ttok   # fa
 ```
 
 The layout, rejection and mini-tokenizer tests need nothing but this directory. The test with the
-model's tokenizer reads `SPARKPLUG_TEKKEN_JSON` or the local Hugging Face cache and is skipped, with
-a message, when the file is not there.
+model's tokenizer reads the file that `SPARKPLUG_TEKKEN_JSON` names and is skipped, with a message, when
+it is not there.
 
 Findings and the deliberate differences from the reference: `docs/M3_SERVER_NOTES.md` §3.3.

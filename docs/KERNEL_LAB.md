@@ -137,8 +137,8 @@ for t in tools/kernel_lab/test_*.py; do python3 -IB "$t" || exit 1; done    # ab
   every value of the batch kernels with the line kernel's. It also looks for fused operations in the machine code,
   with nvcc and cuobjdump.
 - `test_plan.py` and `test_anatomy.py` make small exports with invented times (`fake_export.py`). They also read
-  real ones, eleven in `test_plan.py`, in `/tmp/w6-ideation/prof` and `/tmp/sp-gpu/w5/prof` or in the folders
-  `KLAB_EXPORTS` lists, separated by colons.
+  real ones, eleven in `test_plan.py`, in the folders that `KLAB_EXPORTS` lists, separated by colons. Without it
+  those tests are skipped.
 
 The two stand-ins, `RECORDER` and `RUNNER`, are C++ inside the tests, since they must link with the launchers and
 the kernels. What a machine lacks is skipped, and the last line then says `OK (skipped=N)`. A `budget.json` that is

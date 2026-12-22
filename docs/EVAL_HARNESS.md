@@ -113,7 +113,8 @@ are read, and these are "not judged", with the reason:
 | any | too few questions, or fewer right answers to begin with than the loss that would show |
 
 With `--gate` one of these gives exit code 4. **The constraint is one of them today:** `sparkplug serve` refuses
-`response_format` until W7-STRUCT lands. Until then a run that has to exit with 0 needs `--compare k,streams,cache`.
+every `response_format` but text. Until it takes the others, a run that has to exit with 0 needs
+`--compare k,streams,cache`.
 
 A loss is a loss, even on an axis where the arms were not clean. It is reported as one.
 
@@ -194,7 +195,7 @@ same. Then the report has every figure and **every criterion is "not judged"**.
 - **Qwen4 `int4-fp8`** is sparkplug's own re-quantization, so it is out of the stock-only scope. It is there for gate
   G-QW4 and for nothing else.
 - **Muse-Glimmer `int4`** is one too: sparkplug's converter makes it from the BF16 release. So the model has no stock
-  recipe until there is one for the INT4 release of its makers (W7-MUSE). Its name then goes under `stock` in
+  recipe until there is one for the INT4 release of its makers. Its name then goes under `stock` in
   `muse-glimmer.json`.
 - **NemoChonk `mxfp4`** is another quantization than the baseline's, to which G-Q1 and G-Q2 are held.
 
@@ -343,7 +344,7 @@ not (invariant I8). On any other server these are notes.
 53 checks pass, and 54 on a server with an API key. In Muse's format 49 pass and four are not judged, because that model
 never says a word. Beyond that:
 
-- **JSON output** (`json_object`, `json_schema`) is refused by the server until W7-STRUCT lands. Until then a full run
+- **JSON output** (`json_object`, `json_schema`) is refused by the server so far. Until that changes, a full run
   is "not judged" at best, and exits 4 with `--gate`. `--wire-only` leaves those checks out.
 - **Two differences from OpenAI are reported as notes.** A tool call cut off by `max_tokens` ends with `tool_calls`, not
   `length`, which is on purpose ([M3_SERVER_NOTES.md](M3_SERVER_NOTES.md), item 10). And `usage` does not say how much

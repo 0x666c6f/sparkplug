@@ -29,8 +29,10 @@ need the device.
   but `cuda`. A file or a test that needs one of them may be left out of the first run, and is judged in the
   second. `rdma` of `sparkplug-tp` needs a C compiler and the header `<infiniband/verbs.h>`
   (`apt install libibverbs-dev`), and no adapter.
-- Some tests read files that were released with a model: `NEED_MODEL_FILES` in `cpu_suite.py`. A machine
-  without them passes `--no-model-files`; those tests may then skip, and are listed.
+- Some tests read files that were released with a model: `NEED_MODEL_FILES` in `cpu_suite.py`. For NemoChonk-Nano
+  `SPARKPLUG_NEMOCHONK_DIR` names the checkpoint's directory, `SPARKPLUG_TEKKEN_JSON` its `tekken.json` and
+  `SPARKPLUG_W25_BIN` the 2.25-bit expert file; the others look in the Hugging Face cache. A machine without them
+  passes `--no-model-files`; those tests may then skip, and are listed.
 - Ten tests need what no CI machine is given: `WAIVED` in `cpu_suite.py`. They are listed in every run, and
   run by hand ([below](#waived-tests)).
 - No other test may skip. A test that is waived or needs a file is named, never a whole file or crate.
@@ -53,9 +55,9 @@ them.
 ## Where it runs
 
 - `.github/workflows/ci.yml` runs each stage as a job on a hosted aarch64 runner, with `--no-model-files`.
-  It has not run on GitHub yet: the repository has no remote.
-- On a Spark, where the model's files are, run it without that option. While somebody measures on the same
-  machine, keep it small: `CARGO_BUILD_JOBS=2 nice tools/ci/ci.sh`.
+  As of 2026-12-22 it has not run on GitHub yet.
+- On a Spark, where the model's files are, set the three variables above and run it without that option.
+  While somebody measures on the same machine, keep it small: `CARGO_BUILD_JOBS=2 nice tools/ci/ci.sh`.
 
 What CI does not cover: the kernels as they are linked into the program (`cargo build --release -p
 sparkplug-cli --features cuda` does that) and the device tests (`cargo test --release -p sparkplug-cuda

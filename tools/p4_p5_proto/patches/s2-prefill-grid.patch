@@ -1,6 +1,6 @@
 K08 with packed scales, more than 8 rows: no more blocks than an SM holds at once.
 
-Only together with k08-prefill-grid.patch of lane W7-P1-PTX, which does the same to K08 without packed scales. With that
+Only together with k08-prefill-grid.patch (crates/sparkplug-cuda/prototypes), which does the same to K08 without packed scales. With that
 patch and without this one a comparison of the two (gate T-1 at 16 and 24 rows, and prefill) would compare two grids.
 No bit of a result depends on the grid. Applies where the P5 patches are. Not run on a GPU.
 

@@ -47,7 +47,7 @@ async fn with_a_key_the_page_loads_and_the_data_needs_it() {
     assert_eq!(error(&body), ("invalid_api_key".into(), "missing or invalid bearer token".into()));
     assert_eq!(headers["cache-control"], "no-store");
     // The key takes the place of the rule for names.
-    for host in ["spark.example.com", "spark-a:8000"] {
+    for host in ["spark.example.com", "dgx-lab7:8000"] {
         assert_eq!(status(&app, "/dashboard", &[("host", host)]).await, 200);
         assert_eq!(status(&app, DATA[0], &[("host", host), ("authorization", "Bearer s3cret")]).await, 200);
         assert_eq!(status(&app, DATA[0], &[("host", host)]).await, 401);
@@ -61,7 +61,7 @@ async fn without_a_key_a_request_names_an_address_or_this_machine() {
         for host in ["localhost", "localhost:8000", "127.0.0.1:8000", "[::1]:8000", "192.168.1.20:8000"] {
             assert_eq!(status(&app, uri, &[("host", host)]).await, 200, "{uri} at {host}");
         }
-        for host in ["example.com", "localhost.example.com:8000", "127.0.0.1.nip.io", "spark-a:8000"] {
+        for host in ["example.com", "localhost.example.com:8000", "127.0.0.1.nip.io", "dgx-lab7:8000"] {
             assert_eq!(status(&app, uri, &[("host", host)]).await, 403, "{uri} at {host}");
         }
     }

@@ -183,8 +183,7 @@ start-up when the artifact has the screen tensors and `EngineConfig.head.screen`
 ## 3. Tests
 
 All on the reference backend, tiny fixture (2 blocks, `d_model` 64, vocabulary 512, both recipes where
-it matters). `cargo test --workspace` with `CARGO_TARGET_DIR=/tmp/sparkplug-target-m2`: every suite
-passes at the head of the branch.
+it matters). `cargo test --workspace`: every suite passes at the head of the branch.
 
 | Suite | Tests | What it shows |
 |---|---|---|
@@ -252,9 +251,8 @@ marked **decision wanted** change what a user or the CUDA work sees.
    `cand_logits`; the id buffer is one id longer.
 3. **The drafter is not a transcription.** ROADMAP item 1 asks for the input pairing and the norm
    pairing "transcribed from the baseline". The baseline's source tree
-   (`<baseline-vllm-tree>`) was off limits to this worker, so the program
-   implements what the documents say of it: ARCHITECTURE §9.1, WEIGHT_FORMAT §4.1 and the study
-   (`/tmp/spark-a-fable-study/STUDY.md` §3.1, §3.4).
+   was not available to this work, so the program implements what the documents say of it:
+   ARCHITECTURE §9.1, WEIGHT_FORMAT §4.1 and the study (`[STUDY §3.1, §3.4]`).
 
    What the study states and the program does: the block's input is `eagle` over the concatenation of
    the token embedding and the trunk's hidden vector, each RMS-normed, the embedding first; in the

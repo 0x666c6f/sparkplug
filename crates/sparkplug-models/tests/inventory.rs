@@ -296,11 +296,12 @@ impl WeightStore for Planned {
 
 /// `required_tensors` was written for the reference model and never asked. The converter's plan for
 /// it, from its `params.json` alone, has every tensor the program needs, in its format and shape —
-/// so the check at open refuses no good artifact. Skipped when the file is absent.
+/// so the check at open refuses no good artifact. `SPARKPLUG_NEMOCHONK_DIR` names the checkpoint's
+/// directory; skipped when the file is absent.
 #[test]
 fn the_reference_model_s_plan_has_what_the_program_needs_if_present() {
-    let path = "/path/to/nemochonk-nano/params.json";
-    let Ok(params) = std::fs::read(path) else {
+    let path = std::env::var("SPARKPLUG_NEMOCHONK_DIR").unwrap_or_else(|_| "/path/to/nemochonk-nano".to_owned()) + "/params.json";
+    let Ok(params) = std::fs::read(&path) else {
         eprintln!("skipped: {path} not present");
         return;
     };

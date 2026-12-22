@@ -941,7 +941,7 @@ function expertPanel(moe) {
   const silent = data.counts.reduce((n, routes) => n + (routes === 0), 0);
   put('w-experts-note', ...(!data.counts.some(Boolean) ? [] : [
     `${many(seen, 'position')} seen, with ${moe.top_k} experts each. A step uses ${short(ratio(data.distinct.reduce((a, b) => a + b, 0), data.launches.reduce((a, b) => a + b, 0)))} different ones of the ${fixed(data.experts)} in a block. `,
-    data.experts === 512 && ['span', { class: 'in-chart' }, 'The dashed line is at 92, as many as share the work within one conversation in our study. '],
+    data.experts === 512 && ['span', { class: 'in-chart' }, 'The dashed line is at 92, as many as share the work within one conversation in the baseline study. '],
     // From then on one with a hundredth of an even share would be missed less than once in a thousand times.
     seen < 41_800 ? 'An expert without a route in so few positions is not a useless one.'
       : silent ? `${fixed(silent)} of all ${fixed(data.counts.length)} had no route in that time; other texts may still need them.` : 'Every one of them had a route in that time.']));

@@ -116,9 +116,9 @@ per-step decode, ITL percentiles, client-visible gaps) and tagged with its mode.
 ([SPEC.md](SPEC.md) §12.2) — Q-1 (seams), Q-4 (W25 import) and Q-5 (router) change M0 and M1 work if
 answered differently.
 
-**Housekeeping.** The baseline's per-item GSM8K results and serving evidence live under
-`/tmp/spark-cu-exploration/stage3-v3/evidence/` (`gsm.jsonl`, `paired.json`, `serving.md`); G-Q1 pairs
-against them. They should be archived somewhere durable before `/tmp` is cleared.
+**Housekeeping.** The baseline's per-item GSM8K results and serving evidence (`gsm.jsonl`, `paired.json`
+and `serving.md` in `<baseline-run>/evidence/`) are not part of this repository; G-Q1 pairs against them.
+They should be archived somewhere durable.
 
 ---
 
@@ -227,7 +227,7 @@ Lever deltas are the `[ESTIMATE]`s of [SPEC.md](SPEC.md) §4.5 at 225 GB/s. Meas
 **Notes on the quality runs.** The GSM8K harness posts non-streaming chat completions and defaults to 16
 concurrent requests; sparkplug serves up to 8 at once, but the gated runs use `--concurrency 1` so that
 every item runs on the B = 1 fast path with MTP K = 2, the configuration the gate measures. The baseline
-generated 92,777 tokens on this set `[MEASURED: /tmp/spark-cu-exploration/stage3-v3/SUMMARY.md:14]`; at
+generated 92,777 tokens on this set `[MEASURED: <baseline-run>/SUMMARY.md:14]`; at
 110 tok/s that is about 14 minutes of decode `[ESTIMATE: 92,777 ÷ 110 = 843 s]`. `spark-real-bench`
 streams and already defaults to concurrency 1.
 
@@ -268,7 +268,7 @@ reference backend.
 |---|---|
 | G-A1 | T-TOK at 100% of the golden corpus; the 6 chat-completions checks of `validate.py`; A-tests |
 | G-A2 | Needle at 32K: 3 / 3 |
-| G-C3 | cold start < 3 s, artifact in the page cache, median of 5; baseline 86.07 s `[MEASURED: /tmp/spark-cu-exploration/stage3-v3/SUMMARY.md:24]` |
+| G-C3 | cold start < 3 s, artifact in the page cache, median of 5; baseline 86.07 s `[MEASURED: <baseline-run>/SUMMARY.md:24]` |
 | G-K1 | every turn of a growing conversation recomputes ≤ 63 tokens + the tokens added; resumed ≡ uninterrupted |
 | G-S1 | 30-minute soak: no errors, no invariant violations, no memory growth, tok/s drift within 2% |
 
@@ -338,7 +338,7 @@ sparkplug's gates compare against vLLM W25 v3 (`f3884eb`). These reference data 
 | The baseline measured through `sparkplug bench --url`, same protocol, same session | M2 (G-D1 report) | yes |
 
 Already available: GSM8K-300 per-item results, c1/c4/c8 throughput, cold prefill probes, start-up time,
-Needle at 32K `[MEASURED: /tmp/spark-cu-exploration/stage3-v3/SUMMARY.md and evidence/]`.
+Needle at 32K `[MEASURED: <baseline-run>/SUMMARY.md and evidence/]`.
 
 ---
 

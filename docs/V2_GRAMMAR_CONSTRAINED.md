@@ -610,7 +610,7 @@ order.
 
 ### 7.5 What is open
 
-- **A real model.** How often is it refused, how much of the certain text does it cut as we do, what does a
+- **A real model.** How often is it refused, how much of the certain text does it cut as sparkplug does, what does a
   constrained answer cost, and how good is it? `redrawn` and `forced_accepted` answer the first two.
 - **Models with a chat format of their own.** Qwen4 and Muse-Glimmer write calls in tags, with bare values,
   and that needs rules of its own. A `response_format` alone would need nothing new here, since the control

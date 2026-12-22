@@ -57,7 +57,7 @@ variable and field in `sparkplug-cli/src/cli.rs` on the seven tips is also in HE
 
 ## 2. Overlaps resolved
 
-- **sparkplug-spec, the overlap W2-2 flagged (merge 3).** `c0cc345` on this branch and `d2b5e97` on the
+- **sparkplug-spec, the overlap flagged beforehand (merge 3).** `c0cc345` on this branch and `d2b5e97` on the
   seam each ported the crate to K14's M2 draw. Git merged both copies without a conflict, so `verify.rs`
   would have imported `rng::weight` and also defined its own `weight`. Now there is one `exp64` and one
   `weight`, both in `rng.rs`. `verify.rs` keeps `c0cc345`'s `distribution()`, the code

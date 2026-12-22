@@ -12,7 +12,7 @@ upstream SafeTensors checkpoint, a W25 expert file and a shortlist. Full specifi
 ## Context
 
 The baseline needs 86.07 s from launch to healthy, 58.60 s of it loading weights
-`[MEASURED: /tmp/spark-cu-exploration/stage3-v3/SUMMARY.md:9,24]`, on a machine where CPU and GPU share the same physical memory. Its
+`[MEASURED: <baseline-run>/SUMMARY.md:9,24]`, on a machine where CPU and GPU share the same physical memory. Its
 runtime formats are built at load time: INT4 is quantized online from BF16, MXFP8 is converted, W25 is
 read from a separate binary, tensors are re-tiled for kernels. The cold-start target is under 3 s.
 
