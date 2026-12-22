@@ -383,8 +383,16 @@ fn tokens(usage: &Value) -> Tokens {
     t
 }
 
+/// Whether the parts of an answer came as the scripts have them: thoughts, then words, then calls, which is
+/// what `order` calls them. [`Said`] does not tell.
+fn in_order<'a>(parts: impl Iterator<Item = &'a str>, order: [&str; 3]) -> bool {
+    parts.is_sorted_by_key(|part| order.iter().position(|one| *one == part))
+}
+
 /// What the items of a response say.
 fn of_items(items: &[Value]) -> Said {
+    let kinds = items.iter().map(|item| item["type"].as_str().unwrap());
+    assert!(in_order(kinds, ["reasoning", "message", "function_call"]), "{items:?}");
     let mut one = Said::default();
     for item in items {
         let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
@@ -401,6 +409,12 @@ fn of_items(items: &[Value]) -> Said {
 /// What the chunks of the other two endpoints say in each of `n` choices, and what they say it cost.
 fn of_chunks(on: Endpoint, chunks: &[Value], n: usize) -> (Vec<Said>, Option<Tokens>) {
     if on == Chat {
+        for i in 0..n {
+            const FIELDS: [&str; 3] = ["reasoning", "content", "tool_calls"];
+            let deltas = chunks.iter().map(|chunk| &chunk["choices"][0]).filter(|choice| choice["index"] == i).map(|choice| &choice["delta"]);
+            let fields = deltas.flat_map(|delta| FIELDS.into_iter().filter(|field| !delta[*field].is_null() && delta[*field] != ""));
+            assert!(in_order(fields, FIELDS), "{chunks:?}");
+        }
         let choices = assemble_choices(chunks, n);
         let usage = choices[n - 1].usage.as_ref().map(tokens);
         let one = |a: Assembled| Said {
