@@ -1,6 +1,6 @@
 //! Transform + write (§8.2 step 3) and seal (step 4). Workers `pwrite` each tensor at its planned
 //! offset into a sparse temporary file; the header is written last, after the footer and `fsync`.
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
@@ -9,9 +9,11 @@ use sparkplug_core::ArchId;
 
 use super::inventory::{Planned, SecKey, Src};
 use super::plan::Plan;
+use super::staged::Staged;
 use super::verify::{verify, VerifyReport, VerifySources};
 use super::{prepare, ConvertOptions, Inputs};
 use crate::checksum::{blake3, crc32c, crc32c_append, hex};
+use crate::finite::{worse, Scan};
 use crate::formats::int4::{self, Int4Matrix};
 use crate::formats::{mxfp4, mxfp8, q2, raw};
 use crate::header::*;
@@ -54,7 +56,7 @@ fn read_stack_f32(inp: &Inputs, parts: &[String]) -> Result<Vec<f32>, FormatErro
 }
 
 fn int4_error(m: &Int4Matrix, w: &[f32]) -> f32 {
-    (0..m.n).flat_map(|r| (0..m.k).map(move |c| (r, c))).fold(0f32, |a, (r, c)| a.max((m.value(r, c) - w[r * m.k + c]).abs()))
+    (0..m.n).flat_map(|r| (0..m.k).map(move |c| (r, c))).fold(0f32, |a, (r, c)| worse(a, (m.value(r, c) - w[r * m.k + c]).abs()))
 }
 
 fn select_rows(head: &Int4Matrix, ids: &[u32]) -> Int4Matrix {
@@ -70,10 +72,23 @@ fn select_rows(head: &Int4Matrix, ids: &[u32]) -> Int4Matrix {
     m
 }
 
+fn scan_of(t: &Planned) -> Scan {
+    Scan::new(Some(t.format), t.bytes, t.stride, &t.sub_offsets)
+}
+
+/// Checkpoint tensors are finite when they are read, but a scale computed from them can overflow
+/// its type, and a W25 file brings scales of its own.
+fn check_finite(t: &Planned, scan: &Scan) -> Result<(), FormatError> {
+    scan.found().map_or(Ok(()), |what| Err(FormatError::Inventory(format!("{} as {}: {what}", t.name, t.format.name()))))
+}
+
 fn put(file: &File, path: &Path, t: &Planned, bytes: &[u8]) -> Result<u32, FormatError> {
     if bytes.len() as u64 != t.bytes {
         return Err(FormatError::Inventory(format!("{}: produced {} bytes, planned {}", t.name, bytes.len(), t.bytes)));
     }
+    let mut scan = scan_of(t);
+    scan.feed(bytes);
+    check_finite(t, &scan)?;
     file.write_all_at(bytes, t.offset).map_err(io(path))?;
     Ok(crc32c(bytes))
 }
@@ -125,12 +140,14 @@ fn write_tensor(t: &Planned, inp: &Inputs, hd: Option<&HeadDerived>, file: &File
             let rec = w25.header.record_bytes();
             let experts = t.shape[0] as u64;
             let per = (64u64 << 20).div_ceil(rec).clamp(1, experts);
-            let mut crc = 0u32;
+            let (mut crc, mut scan) = (0u32, scan_of(t));
             let mut e = 0;
             while e < experts {
                 let cnt = per.min(experts - e);
                 let mut buf = vec![0u8; (cnt * rec) as usize];
                 w25.read_records(*layer, e, &mut buf)?;
+                scan.feed(&buf);
+                check_finite(t, &scan)?;
                 file.write_all_at(&buf, t.offset + e * rec).map_err(io(path))?;
                 crc = crc32c_append(crc, &buf);
                 e += cnt;
@@ -143,8 +160,9 @@ fn write_tensor(t: &Planned, inp: &Inputs, hd: Option<&HeadDerived>, file: &File
             for e in 0..t.shape[0] as u64 {
                 let x = format!("{prefix}.experts.{e}");
                 let mut rec = Vec::with_capacity(t.stride as usize);
-                let r = |s: &str| inp.ckpt.read(&format!("{x}.{s}"));
-                mxfp4::assemble(g, &r("w1.weight")?, &r("w1.weight_scale")?, &r("w2.weight")?, &r("w2.weight_scale")?, &mut rec)?;
+                let codes = |w: &str| inp.ckpt.read(&format!("{x}.{w}.weight"));
+                let scales = |w: &str| inp.ckpt.read_e8m0(&format!("{x}.{w}.weight_scale"));
+                mxfp4::assemble(g, &codes("w1")?, &scales("w1")?, &codes("w2")?, &scales("w2")?, &mut rec)?;
                 file.write_all_at(&rec, t.offset + e * t.stride).map_err(io(path))?;
                 crc = crc32c_append(crc, &rec);
             }
@@ -233,28 +251,40 @@ fn section_flags(key: SecKey) -> u32 {
     }
 }
 
-fn tmp_path(out: &Path) -> PathBuf {
-    let mut s = out.as_os_str().to_owned();
-    s.push(format!(".tmp.{}", std::process::id()));
-    PathBuf::from(s)
+/// Converts a checkpoint into a `.splug` artifact (§8.2) and verifies it, unless disabled, before it
+/// gets its final name: a conversion that fails anywhere leaves `opts.output` as it was.
+pub fn convert(opts: &ConvertOptions) -> Result<ConvertReport, FormatError> {
+    let (staged, mut report) = stage(opts)?;
+    let sources = VerifySources { checkpoint: Some(opts.checkpoint.clone()), w25: opts.w25.clone() };
+    report.verify = finish(staged, opts.verify.then_some(&sources))?;
+    Ok(report)
 }
 
-/// Converts a checkpoint into a `.splug` artifact (§8.2), then verifies it unless disabled.
-pub fn convert(opts: &ConvertOptions) -> Result<ConvertReport, FormatError> {
+/// Steps 5 and 6 of §8.2: verifies a sealed artifact against `sources` and only then gives it its
+/// final name. Without `sources` it is not verified, and replaces nothing. On any failure the output
+/// is what it was.
+pub fn finish(staged: Staged, sources: Option<&VerifySources>) -> Result<Option<VerifyReport>, FormatError> {
+    let report = sources.map(|s| verify(staged.path(), Some(s))).transpose()?;
+    staged.publish(report.is_some())?;
+    Ok(report)
+}
+
+/// The conversion up to the seal (§8.2 steps 1–4): the artifact is complete at [`Staged::path`]
+/// and waits for [`finish`]. An existing output is refused here, before any work, unless
+/// `opts.force` and `opts.verify` allow replacing it.
+pub fn stage(opts: &ConvertOptions) -> Result<(Staged, ConvertReport), FormatError> {
     if opts.output.extension().and_then(|e| e.to_str()) != Some("splug") {
         return Err(FormatError::Invalid(format!("output {} must end in .splug", opts.output.display())));
     }
-    if opts.output.exists() && !opts.force {
-        return Err(FormatError::Io(format!("{} exists (use --force to overwrite)", opts.output.display())));
-    }
+    Staged::check_free(&opts.output, opts.force && opts.verify)?;
     let (inp, plan) = prepare(opts, false)?;
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(opts.threads.unwrap_or(0))
         .thread_name(|i| format!("convert-{i}"))
         .build()
         .map_err(|e| FormatError::Io(e.to_string()))?;
-    let tmp = tmp_path(&opts.output);
-    let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&tmp).map_err(io(&tmp))?;
+    let (staged, file) = Staged::create(&opts.output, opts.force)?;
+    let tmp = staged.path().to_path_buf();
     // Sparse preallocation: every byte not written is a zero (padding is zero by construction).
     file.set_len(plan.file_bytes).map_err(io(&tmp))?;
 
@@ -274,29 +304,20 @@ pub fn convert(opts: &ConvertOptions) -> Result<ConvertReport, FormatError> {
     let written: Vec<Written> = pool.install(|| plan.tensors.par_iter().map(|t| write_tensor(t, &inp, hd.as_ref(), &file, &tmp)).collect::<Result<_, _>>())?;
     drop(hd);
     if opts.crash_before_seal {
+        // A process that dies runs no destructor: the temporary file stays.
+        std::mem::forget(staged);
         return Err(FormatError::Io(format!("simulated crash before seal; {} left unsealed", tmp.display())));
     }
     let payload_blake3 = seal(opts, &inp, &plan, &written, &file, &tmp)?;
-    std::fs::rename(&tmp, &opts.output).map_err(io(&opts.output))?;
-    if let Some(dir) = opts.output.parent().filter(|p| !p.as_os_str().is_empty()) {
-        if let Ok(d) = File::open(dir) {
-            let _ = d.sync_all();
-        }
-    }
-    let verify = if opts.verify {
-        let src = VerifySources { checkpoint: Some(opts.checkpoint.clone()), w25: opts.w25.clone() };
-        Some(verify(&opts.output, Some(&src))?)
-    } else {
-        None
-    };
-    Ok(ConvertReport {
+    let report = ConvertReport {
         output: opts.output.clone(),
         file_bytes: plan.file_bytes,
         tensors: plan.tensors.len(),
         lossless_tensors: written.iter().filter(|w| w.lossless).count(),
         payload_blake3,
-        verify,
-    })
+        verify: None,
+    };
+    Ok((staged, report))
 }
 
 fn seal(opts: &ConvertOptions, inp: &Inputs, plan: &Plan, written: &[Written], file: &File, path: &Path) -> Result<[u8; 32], FormatError> {

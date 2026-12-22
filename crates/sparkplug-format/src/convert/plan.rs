@@ -87,13 +87,7 @@ impl Plan {
                 off += tensors[i].bytes;
                 i += 1;
             }
-            let (kind, index) = match key {
-                SecKey::Trunk => (SectionKind::Trunk, 0),
-                SecKey::Head => (SectionKind::Head, 0),
-                SecKey::Mtp => (SectionKind::Mtp, 0),
-                SecKey::Embed => (SectionKind::Embed, 0),
-                SecKey::Experts(b) => (SectionKind::Experts, b as u32),
-            };
+            let (kind, index) = key.kind_and_index();
             sections.push(PlannedSection { kind, index, key: Some(key), offset: start, bytes: off - start, tensors: i - first });
         }
         let footer_offset = up(off, page);

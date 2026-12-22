@@ -1,7 +1,8 @@
-//! `convert --verify` (§8.2 step 5): re-read the whole file, check every CRC32C and BLAKE3 and all
-//! zero padding, check `META_TOKTAB` against `META_TOKENIZER_JSON`, and re-derive a deterministic
-//! sample of every tensor from its sources (exact equality: the converter is deterministic).
-use std::collections::HashMap;
+//! `convert --verify` (§8.2 step 5): check that the artifact holds the tensors its parameters call for,
+//! no more and no less; re-read the whole file, check every CRC32C and BLAKE3 and all zero padding;
+//! check `META_TOKTAB` against `META_TOKENIZER_JSON`; and re-derive a deterministic sample of every
+//! tensor from its sources (exact equality: the converter is deterministic).
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -13,13 +14,15 @@ use sparkplug_core::weights::{MetaKind, TensorDesc, TensorFormat, TensorRole};
 use super::inventory::{tensors, Dims, Src};
 use super::safetensors::Checkpoint;
 use crate::checksum::{blake3, crc32c_append};
+use crate::finite::Scan;
 use crate::formats::int4;
+use crate::formats::raw::check_shortlist;
 use crate::formats::w25::W25File;
 use crate::formats::{mxfp4, mxfp8, q2};
 use crate::header::FOOTER_BYTES;
 use crate::reader::Artifact;
 use crate::toktab::TokTab;
-use crate::FormatError;
+use crate::{contents, FormatError};
 
 /// Optional sources for the sampled dequantisation check.
 #[derive(Debug, Clone, Default)]
@@ -31,6 +34,8 @@ pub struct VerifySources {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyReport {
     pub tensors: usize,
+    /// Those of roles this build does not know: their checksums agree, nothing else was checked.
+    pub unknown: Vec<String>,
     pub sections: usize,
     pub bytes_read: u64,
     /// Tensors whose sample was re-derived from a source.
@@ -77,6 +82,18 @@ impl Reader<'_> {
 
 fn bad(m: String) -> FormatError {
     FormatError::Checksum(m)
+}
+
+/// The provenance has an entry for every tensor the converter wrote. One without its tensor is what
+/// remains of a pair that an artifact may lack (`contents`) but this one had.
+fn check_provenance(art: &Artifact, json: &[u8]) -> Result<(), FormatError> {
+    let v: serde_json::Value = serde_json::from_slice(json).map_err(|e| FormatError::Invalid(format!("META_PROVENANCE: {e}")))?;
+    let stored: HashSet<&str> = art.tensors.iter().map(|t| t.name.as_str()).collect();
+    let written = v["per_tensor"].as_array().into_iter().flatten().filter_map(|e| e["name"].as_str());
+    match written.into_iter().find(|n| !stored.contains(n)) {
+        Some(n) => Err(FormatError::Invalid(format!("tensors missing: {n}, which META_PROVENANCE lists"))),
+        None => Ok(()),
+    }
 }
 
 /// Deterministic sample of row indices: first, last, and a stride walk.
@@ -145,6 +162,15 @@ pub fn verify(path: &Path, sources: Option<&VerifySources>) -> Result<VerifyRepo
     }
     r.zeros(pos, h.payload_offset - pos, "the index region")?;
 
+    // The inventory, before the payload is read: an artifact may be tens of gigabytes.
+    let meta = |r: &mut Reader, k: MetaKind| -> Result<Vec<u8>, FormatError> {
+        let s = art.meta_section(k).ok_or_else(|| FormatError::Invalid(format!("missing {k:?}")))?;
+        r.at(s.offset, s.bytes)
+    };
+    let params = meta(&mut r, MetaKind::Params)?;
+    let held = contents::check(&art, &params)?;
+    check_provenance(&art, &meta(&mut r, MetaKind::Provenance)?)?;
+
     // Payload: per section, tensor CRCs, zero gaps, section BLAKE3; then payload_blake3.
     let mut payload: Vec<(usize, &_)> = art.sections.iter().enumerate().filter(|(_, s)| s.kind().is_some_and(|k| !k.is_meta())).collect();
     payload.sort_by_key(|(_, s)| s.offset);
@@ -166,18 +192,29 @@ pub fn verify(path: &Path, sources: Option<&VerifySources>) -> Result<VerifyRepo
                 hasher.update(&gap);
             }
             let mut crc = 0u32;
+            let mut scan = Scan::new(t.format(), t.bytes, t.stride_bytes, &t.sub_offsets);
             r.stream(t.offset, t.bytes, &mut |b| {
                 crc = crc32c_append(crc, b);
                 hasher.update(b);
+                scan.feed(b);
             })?;
             if crc != t.crc32c {
                 return Err(bad(format!("tensor {} CRC32C", t.name)));
             }
+            if let Some(what) = scan.found() {
+                return Err(FormatError::Invalid(format!("{}: {what}", t.name)));
+            }
             cur = t.offset + t.bytes;
         }
-        if cur < s.offset + s.bytes {
-            let tail = r.at(cur, s.offset + s.bytes - cur)?;
-            hasher.update(&tail);
+        // A section without tensors (`fixture::inflate`) is content, not padding.
+        let (tail, padding) = (s.offset + s.bytes - cur, cur > s.offset);
+        let mut zero = true;
+        r.stream(cur, tail, &mut |b| {
+            hasher.update(b);
+            zero &= b.iter().all(|&x| x == 0);
+        })?;
+        if padding && !zero {
+            return Err(FormatError::Invalid(format!("non-zero padding after the last tensor of section {i}")));
         }
         if *hasher.finalize().as_bytes() != s.blake3 {
             return Err(bad(format!("section {i} ({}) BLAKE3", s.kind().map(|k| k.name()).unwrap_or("?"))));
@@ -197,30 +234,23 @@ pub fn verify(path: &Path, sources: Option<&VerifySources>) -> Result<VerifyRepo
     }
 
     // META_TOKTAB against META_TOKENIZER_JSON.
-    let meta = |r: &mut Reader, k: MetaKind| -> Result<Vec<u8>, FormatError> {
-        let s = art.meta_section(k).ok_or_else(|| FormatError::Invalid(format!("missing {k:?}")))?;
-        r.at(s.offset, s.bytes)
-    };
-    let params = meta(&mut r, MetaKind::Params)?;
-    if let (Ok(json), Ok(tab)) = (meta(&mut r, MetaKind::TokenizerJson), meta(&mut r, MetaKind::TokTab)) {
-        if TokTab::from_tekken_json(&json)?.encode() != tab {
-            return Err(FormatError::Invalid("META_TOKTAB does not match META_TOKENIZER_JSON".into()));
-        }
+    let (json, tab) = (meta(&mut r, MetaKind::TokenizerJson)?, meta(&mut r, MetaKind::TokTab)?);
+    if TokTab::from_tekken_json(&json)?.encode() != tab {
+        return Err(FormatError::Invalid("META_TOKTAB does not match META_TOKENIZER_JSON".into()));
     }
 
     // Shortlist rules hold regardless of sources.
     let shortlist = match art.tensors.iter().find(|t| t.role == TensorRole::MtpShortlistIds as u16) {
         Some(t) => {
             let ids: Vec<u32> = r.at(t.offset, t.bytes)?.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-            if ids.windows(2).any(|w| w[0] >= w[1]) {
-                return Err(FormatError::Invalid("shortlist is not strictly increasing".into()));
-            }
+            check_shortlist(&ids, held.dims.vocab as u32).map_err(contents::own)?;
             Some(ids)
         }
         None => None,
     };
 
-    let mut report = VerifyReport { tensors: art.tensors.len(), sections: art.sections.len(), bytes_read: 0, sampled_tensors: 0, sampled_rows: 0 };
+    let (tensors, sections) = (art.tensors.len(), art.sections.len());
+    let mut report = VerifyReport { tensors, unknown: held.unknown, sections, bytes_read: 0, sampled_tensors: 0, sampled_rows: 0 };
     sample_check(&art, &mut r, &params, shortlist.as_deref(), sources, &mut report)?;
     report.bytes_read = r.read;
     Ok(report)

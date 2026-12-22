@@ -33,9 +33,14 @@ fn quantize_with(w: &[f32], w_min: f32, w_max: f32, shrink: f32) -> (Int4Group, 
     (Int4Group { codes, zp: zp as u8, scale: scale_bits, clipped: shrink != 1.0 }, err)
 }
 
-/// Quantizes one group as the baseline does, operation for operation in FP32.
+/// Quantizes one group as the baseline does, operation for operation in FP32. A code cannot say
+/// "not a number", so a group with a weight that is not finite gets a NaN scale: all of it decodes
+/// to NaN, which the converter and `verify` refuse.
 pub fn quantize_group(w: &[f32]) -> Int4Group {
     assert_eq!(w.len(), 32);
+    if w.iter().any(|x| !x.is_finite()) {
+        return Int4Group { codes: [0; 32], zp: 0, scale: f32_to_bf16(f32::NAN), clipped: false };
+    }
     let w_min = w.iter().copied().fold(f32::INFINITY, f32::min).min(0.0);
     let w_max = w.iter().copied().fold(f32::NEG_INFINITY, f32::max).max(0.0);
     let (mut best, mut best_err) = quantize_with(w, w_min, w_max, 1.0);
@@ -157,6 +162,20 @@ mod tests {
         assert!(q.clipped);
         assert_eq!((q.scale, q.zp), (0x3E51, 9));
         assert_eq!(q.codes, [10, 3, 12, 9, 6, 12, 14, 2, 8, 3, 8, 14, 15, 14, 4, 5, 11, 7, 7, 7, 9, 15, 0, 8, 10, 14, 6, 12, 7, 5, 2, 14]);
+    }
+
+    #[test]
+    fn a_group_with_a_weight_that_is_not_finite_decodes_to_nan() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut w = vec![0.25f32; 16 * 64];
+            w[3 * 64 + 40] = bad;
+            let m = quantize(&w, 16, 64);
+            let dec = int4_decode(&pack(&m), 16, 64).dense();
+            for (i, v) in dec.iter().enumerate() {
+                // Row 3, columns 32 to 63.
+                assert_eq!(v.is_nan(), i / 32 == 3 * 2 + 1, "{bad} at [3, 40]: element {i} is {v}");
+            }
+        }
     }
 
     #[test]

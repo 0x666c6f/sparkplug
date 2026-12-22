@@ -37,11 +37,11 @@ Every long flag `--some-flag` has the environment variable `SPARKPLUG_SOME_FLAG`
 | 0 | success |
 | 1 | unclassified failure |
 | 2 | usage error (bad flag, bad value, missing file argument) |
-| 3 | invalid artifact (magic, version, checksum, truncated, wrong architecture or recipe) |
+| 3 | invalid artifact (magic, version, checksum, truncated, wrong architecture or recipe, a tensor missing or not the one its parameters call for) |
 | 4 | device unsupported or CUDA initialisation failed |
 | 5 | insufficient memory for the requested configuration |
 | 6 | I/O error |
-| 7 | conversion source mismatch (shape, dtype, count or magic differs from what the architecture declares) |
+| 7 | conversion source mismatch (shape, dtype, count or magic differs from what the architecture declares, a weight is NaN or infinite, or a quantisation scale does not fit its weights) |
 | 8 | verification or gate failed (`convert --verify`, `bench --gate`) |
 | 9 | device fault during serving |
 | 130 / 143 | terminated by SIGINT / SIGTERM after a second signal |
@@ -246,7 +246,8 @@ sparkplug convert --verify  FILE.splug
 sparkplug convert --inspect FILE.splug [--json]
 ```
 
-Specified in [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §8. CPU only.
+Specified in [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §8. CPU only. The output is written under a temporary
+name beside `OUT.splug` and renamed once it has verified: a conversion that fails changes nothing.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -259,9 +260,9 @@ Specified in [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §8. CPU only.
 | `--dry-run` | off | print the layout plan and byte budget; write nothing |
 | `--shortlist-rows N` | 44,800 for NemoChonk-Nano | with `--dry-run` and without `--shortlist`: plan for a shortlist of N rows |
 | `--reproducible` | off | deterministic `uuid` and zero timestamp |
-| `--no-verify` | off | skip the verification pass after writing |
+| `--no-verify` | off | skip the verification pass: the output gets its name unverified. Replaces nothing, also with `--force` |
 | `--no-q2-screen` | off | omit the Q2 screen (the engine then always uses the full head) |
-| `--force` | off | overwrite an existing output |
+| `--force` | off | replace an existing output, once the new one has verified |
 | `--verify FILE.splug` | | verify an existing artifact (all checksums, padding, tokenizer table, sampled dequantisation where sources are given); exit 0 or 8 |
 | `--inspect FILE.splug` | | print header, sections, tensors, provenance |
 | `--json` | off | JSON output of `--inspect` and `--dry-run` |

@@ -43,9 +43,9 @@ pub enum Validation {
     /// Rules 1–6 of §9, and the CRC32C and BLAKE3 of every metadata section.
     #[default]
     Full,
-    /// Rules 1–6 only: the serving path (§7.4 step 3). `index_blake3` covers every byte of the
-    /// metadata sections, so their own checksums can disagree only if the writer was wrong, and
-    /// that is `convert --verify`'s to find.
+    /// Rules 1–6 only: the serving path (§7.4 step 3), which goes on to rule 8. `index_blake3`
+    /// covers every byte of the metadata sections, so their own checksums can disagree only if the
+    /// writer was wrong, and that is `convert --verify`'s to find.
     Serving,
 }
 
@@ -187,7 +187,10 @@ impl Artifact {
                 }
                 _ => {}
             }
-            idx.insert((t.role, t.layer), i);
+            // Only one of the two would be served. A role of a later version may have several.
+            if let (Some(first), Some(role)) = (idx.insert((t.role, t.layer), i), t.role()) {
+                return invalid(format!("{n}: a second {role:?} in layer {}, after {}", t.layer, tensors[first].name));
+            }
         }
         Ok(Artifact { header, footer, sections, tensors, index: idx })
     }
@@ -605,9 +608,9 @@ impl MmapStore {
     }
 
     /// Steps 1–4 of §7.4, in order: the header and footer checks, the 2 MiB-congruent mapping,
-    /// the index check and the tables, the advice. It needs no backend and touches no payload
-    /// byte (unless `opts.verify_payload`), so a caller may run it beside device creation and
-    /// finish with [`MmapStore::place_on`]. The store it returns is the host mapping.
+    /// the index check, the tables and the inventory, the advice. It needs no backend and touches
+    /// no payload byte (unless `opts.verify_payload`), so a caller may run it beside device creation
+    /// and finish with [`MmapStore::place_on`]. The store it returns is the host mapping.
     pub fn prepare(path: &Path, opts: &OpenOptions) -> Result<(MmapStore, LoadReport), FormatError> {
         let t0 = Instant::now();
         let (header, footer, file) = Artifact::open_head(path)?;
@@ -618,6 +621,8 @@ impl MmapStore {
         let t = Instant::now();
         let p0 = header.payload_offset;
         let art = Artifact::parse_index(header, footer, &map.bytes()[4096..p0 as usize], opts.validation)?;
+        let params = meta(&art, map.bytes(), MetaKind::Params).ok_or_else(|| FormatError::Invalid("no META_PARAMS".into()))?;
+        crate::contents::check(&art, params)?;
         let verify_s = head_s + t.elapsed().as_secs_f64();
         let span = art.payload_span();
         // Failures are not fatal: the kernel may not support huge pages here. With the advice, a

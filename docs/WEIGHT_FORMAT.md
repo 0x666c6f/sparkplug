@@ -482,10 +482,14 @@ reference model.
 - *Tensors with a checkpoint `qscale_weight`* (DSA `wq/wk/wv/wo`, indexer `wq_b`) `[CKPT]`: the checkpoint
   stores a BF16 `weight` and an F32 per-(row, 32-column) scale. The converter asserts every scale is an
   exact power of two, stores `log2(scale) + 127` as E8M0, divides the weight by the scale in FP32, clamps
-  to ±448 and rounds to E4M3 — the baseline's `quantize_weight_to_mxfp8`. It records in
-  `META_PROVENANCE` whether the result reproduces the BF16 weight exactly. Nothing in the baseline asserts
-  that checkpoint weights lie on the E4M3 grid, so `LOSSLESS_FROM_SOURCE` is *measured by the converter*,
-  not assumed.
+  to ±448 and rounds to E4M3 — the baseline's `quantize_weight_to_mxfp8`. A scale must also fit its 32
+  weights: when one of them would be stored with an error above 1/16 of the largest, the scale belongs to
+  other weights (a checkpoint trained further that kept its old scales) and the conversion stops (exit 7).
+  The scale of the online rule below gives at most 1/17, and all 7,962,624 scales of the reference
+  checkpoint are that scale `[MEASURED: scan of the DSA and MTP tensors, 2026-12-22]`. The converter
+  records in `META_PROVENANCE` whether the result reproduces the BF16 weight exactly. Nothing in the
+  baseline asserts that checkpoint weights lie on the E4M3 grid, so `LOSSLESS_FROM_SOURCE` is *measured by
+  the converter*, not assumed.
 - *Latent projections* (`routed_expert_down_proj`, `routed_expert_up_proj`): the checkpoint has no scales
   for them `[CKPT]`; the baseline, with `VLLM_ML5_KEEP_LATENT=1`, builds its MXFP8 linear method for them
   online `[WT:…/nvidia/mxfp4_routed_experts.py:544-546]`. The converter transcribes that method's scale
@@ -683,9 +687,10 @@ cold-start win.
    File offset and virtual address are now congruent modulo 2 MiB, which is the precondition for PMD
    mappings of large page-cache folios.
 3. Verify the index region: `index_blake3` over `[4096, payload_offset)` (37.7 MB in the reference
-   artifact), then parse the tables. The checksums of the payload *in the file* are **not** verified on
-   the serving path (`sparkplug convert --verify` and `serve --verify-payload` do it); the copies tier C
-   makes of it in device memory are (§7.6, "Tier C as built").
+   artifact), then parse the tables and compare them with the inventory (§9 rule 8). The checksums of
+   the payload *in the file* are **not** verified on the serving path (`sparkplug convert --verify` and
+   `serve --verify-payload` do it); the copies tier C makes of it in device memory are (§7.6, "Tier C as
+   built").
 4. Advise: `madvise(MADV_HUGEPAGE)` and `MADV_DONTDUMP` on the payload; `posix_fadvise(POSIX_FADV_WILLNEED)`
    on each payload section, hot sections first. Spark A shows file-backed huge pages in use
    (`FileHugePages: 694,272 kB`) and THP in `madvise` mode `[MEASURED: /proc/meminfo, /sys/kernel/mm/transparent_hugepage/enabled]`;
@@ -772,7 +777,7 @@ changes in this section:
 ### 8.2 Pipeline
 
 ```
- inventory ──► plan ──► transform + write ──► seal ──► verify
+ inventory ──► plan ──► transform + write ──► seal ──► verify ──► publish
 ```
 
 1. **Inventory.** Parse SafeTensors headers (8-byte length + JSON) of every shard; parse `params.json`;
@@ -796,13 +801,21 @@ changes in this section:
    - Draft head: select rows, quantize, pack (§6.8).
    - `META_TOKTAB`: parse `tekken.json`, build §5.3.
    Each worker computes the tensor's CRC32C; a per-section BLAKE3 is computed over the written bytes.
-4. **Seal.** Write the index region, the footer, `fsync`, then the header, `fsync`, then `rename` to the
-   final name. A crash at any point leaves no file with a valid header and footer.
+   A NaN or an infinity stops the conversion (exit 7) with the name of the tensor and the position:
+   in a source tensor as it is read, and in the floating-point planes of a tensor as it is written.
+4. **Seal.** Write the index region, the footer, `fsync`, then the header, `fsync`. A crash before that
+   leaves no file with a valid header and footer.
 5. **Verify** (`--verify`, on by default after a conversion; also `sparkplug convert --verify FILE.splug`
-   on an existing artifact): re-read the whole file, check every CRC32C and BLAKE3, check zero padding,
+   on an existing artifact): check that the tensors are those of the inventory, no fewer and no more (§9
+   rule 8), and that none listed in `META_PROVENANCE` is absent; re-read the whole file, check every
+   CRC32C and BLAKE3, check zero padding, check that every stored floating-point value is finite,
    check `META_TOKTAB` against `META_TOKENIZER_JSON`, and decode a deterministic sample of 4,096 weights
    per tensor back to floating point to compare against the source within the format's bound (exact for
    `W25Q2`, `MXFP4`, `RAW_*`; `|ŵ − w| ≤ scale/2` for unclipped `INT4G32_T16` groups).
+6. **Publish.** `rename` to the final name, then `fsync` the directory. Steps 3–5 work on
+   `<output>.tmp.<pid>`, so an artifact that `--force` replaces is untouched until the new one has
+   verified (with `--no-verify` it is not replaced at all), and a conversion that fails deletes its
+   temporary file. Only a killed one leaves it behind.
 
 The converter needs **no GPU**. It is the first deliverable (M0) precisely because it can be built and
 verified while the GPU of Spark A is in use.
@@ -931,7 +944,16 @@ A conforming reader MUST:
    `bytes ≠ (shape[0] / tile_rows) × stride_bytes`;
 5. reject an expert tensor whose `bytes ≠ shape[0] × stride_bytes`;
 6. reject a `W25Q2` tensor whose `aux` is not the sign mask its kernels were built for;
-7. never write to the file or to its mapping.
+7. never write to the file or to its mapping;
+8. before it serves, compare the tensors with the inventory that `META_PARAMS` and the recipe call for
+   (§4.1, §4.3), in both directions. Reject a tensor that is missing, one the inventory does not have, a
+   second one with the same role and layer, and one that differs in name, format, shape, section, size,
+   stride, sub-offsets, group, tile height or `aux`. Two pairs may be absent, each only as a whole: the Q2
+   screen, and the draft head with its shortlist. Header flags must agree with the content. A tensor whose
+   role the reader does not know is ignored (§3.1).
+
+Rule 8 is what makes a missing tensor an error: the engine takes the structure of the model from the
+tensors it finds, so without the rule it would serve a smaller model and say nothing.
 
 A conforming writer MUST produce zero padding, sorted tables, and checksums for every tensor and section.
 
