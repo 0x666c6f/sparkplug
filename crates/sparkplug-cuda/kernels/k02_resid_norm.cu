@@ -3,9 +3,11 @@
  * One block per row. A thread owns u32 words, two adjacent BF16 columns each, so that every load
  * and every store of a warp is one whole 128-byte line (M1_NOTES.md §5.2), and the block is wide
  * (d/4 threads, at most 1,024) so that a thread owns few of them: at d = 3,072, 24 warps with two
- * words per thread. Mixed values stay in registers between the two phases: (1) write the streams,
- * form the read mixes and their sums of squares; (2) after one block-wide reduction for both
- * mixes, scale and store.
+ * words per thread. A row is a few KB, so what bounds the kernel is round trips to memory, and it
+ * takes one: the norm weights, which no kernel writes, are requested before the wait for the grid
+ * before this one, and every word of the row before the first store. Then (1) the streams are
+ * written, the read mixes and their sums of squares formed in registers; (2) after one block-wide
+ * reduction for both mixes, they are scaled and stored.
  *
  * The write and the mixes use the reference's exact operation order (`__fmul_rn`/`__fadd_rn`), so
  * the stored streams are bit-identical to the reference backend's; only the order of the mean's
@@ -42,77 +44,112 @@ __device__ __forceinline__ float resid_mix(const float g[3], uint32_t w0, uint32
   return __fadd_rn(__fadd_rn(__fmul_rn(g[0], bf16_half(w0, h)), __fmul_rn(g[1], bf16_half(w1, h))), __fmul_rn(g[2], bf16_half(w2, h)));
 }
 
-/* out = m · rinv · weight for the thread's words. */
-__device__ __forceinline__ void resid_store(uint32_t* o, const uint32_t* weight, const float* m, float rinv, uint32_t hw) {
-  int n = 0;
-  for (uint32_t i = threadIdx.x; i < hw; i += blockDim.x, n += 2) {
-    const uint32_t w = weight[i];
-    o[i] = bf16_word(__fmul_rn(__fmul_rn(m[n], rinv), bf16_half(w, 0)), __fmul_rn(__fmul_rn(m[n + 1], rinv), bf16_half(w, 1)));
+/* Word n of a thread: word threadIdx.x + n · blockDim.x of a row, 0 past its end. */
+template <int W>
+__device__ __forceinline__ void load_words(uint32_t v[W], const uint32_t* p, uint32_t hw) {
+#pragma unroll
+  for (uint32_t n = 0; n < (uint32_t)W; n++) {
+    const uint32_t i = threadIdx.x + n * blockDim.x;
+    v[n] = i < hw ? p[i] : 0u;
   }
 }
 
+template <int W>
+__device__ __forceinline__ void store_words(uint32_t* p, const uint32_t v[W], uint32_t hw) {
+#pragma unroll
+  for (uint32_t n = 0; n < (uint32_t)W; n++) {
+    const uint32_t i = threadIdx.x + n * blockDim.x;
+    if (i < hw) p[i] = v[n];
+  }
+}
+
+/* out = m · rinv · weight for the thread's words. */
+template <int W>
+__device__ __forceinline__ void resid_store(uint32_t* o, const uint32_t weight[W], const float m[2 * W], float rinv, uint32_t hw) {
+  uint32_t v[W];
+#pragma unroll
+  for (int n = 0; n < W; n++)
+    v[n] = bf16_word(__fmul_rn(__fmul_rn(m[2 * n], rinv), bf16_half(weight[n], 0)), __fmul_rn(__fmul_rn(m[2 * n + 1], rinv), bf16_half(weight[n], 1)));
+  store_words<W>(o, v, hw);
+}
+
+/* Adds the squares of a thread's columns below d to `s`, in column order. */
+template <int W>
+__device__ __forceinline__ float sum_squares(const float m[2 * W], uint32_t hw) {
+  float s = 0.0f;
+#pragma unroll
+  for (uint32_t n = 0; n < (uint32_t)W; n++) {
+    if (threadIdx.x + n * blockDim.x < hw) {
+      s += m[2 * n] * m[2 * n];
+      s += m[2 * n + 1] * m[2 * n + 1];
+    }
+  }
+  return s;
+}
+
+/* W: words per thread, at least d / 2 / blockDim.x. */
+template <int W>
 __global__ void __launch_bounds__(1024) k_resid_norm(uint32_t* __restrict__ streams, const uint32_t* __restrict__ update, uint32_t* __restrict__ out_a,
                                                      uint32_t* __restrict__ out_b, const uint32_t* __restrict__ plain_in,
                                                      const uint32_t* __restrict__ weight_a, const uint32_t* __restrict__ weight_b, ResidParams p) {
-  spk_pdl_entry();
   __shared__ float red[2][32]; /* per warp: the sums of squares of the two mixes */
-  __shared__ float tot[2];
   const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5, hw = p.d / 2u, r = blockIdx.x;
-  float ma[2 * kMaxWords], mb[2 * kMaxWords];
-  float sa = 0.0f, sb = 0.0f;
-  int n = 0;
+  const bool norm_a = (p.ops & (SPK_RN_READ_A | SPK_RN_PLAIN)) != 0u, norm_b = (p.ops & (SPK_RN_READ_B | SPK_RN_PAIR)) != 0u;
+  uint32_t wa[W], wb[W];
+  if (norm_a) load_words<W>(wa, weight_a, hw);
+  if (norm_b) load_words<W>(wb, weight_b, hw);
+  spk_pdl_entry();
+  float ma[2 * W], mb[2 * W];
   if (p.ops & SPK_RN_PLAIN) {
-    const uint32_t* x = plain_in + (uint64_t)r * hw;
-    for (uint32_t i = tid; i < hw; i += blockDim.x, n += 2) {
-      const uint32_t w = x[i];
-      ma[n] = bf16_half(w, 0);
-      ma[n + 1] = bf16_half(w, 1);
-      sa += ma[n] * ma[n];
-      sa += ma[n + 1] * ma[n + 1];
-    }
-    if (p.ops & SPK_RN_PAIR) {
-      /* The second plain input: the same sums, in the same order, with its own norm. */
-      const uint32_t* u = update + (uint64_t)r * hw;
-      n = 0;
-      for (uint32_t i = tid; i < hw; i += blockDim.x, n += 2) {
-        const uint32_t w = u[i];
-        mb[n] = bf16_half(w, 0);
-        mb[n + 1] = bf16_half(w, 1);
-        sb += mb[n] * mb[n];
-        sb += mb[n + 1] * mb[n + 1];
-      }
+    uint32_t xa[W], xb[W];
+    load_words<W>(xa, plain_in + (uint64_t)r * hw, hw);
+    if (norm_b) load_words<W>(xb, update + (uint64_t)r * hw, hw);
+#pragma unroll
+    for (int c = 0; c < 2 * W; c++) {
+      ma[c] = bf16_half(xa[c >> 1], c & 1);
+      if (norm_b) mb[c] = bf16_half(xb[c >> 1], c & 1);
     }
   } else {
     uint32_t* st = streams + (uint64_t)r * 3u * hw;
-    const uint32_t* u = update + (uint64_t)r * hw;
-    const float* v = (const float*)plain_in + (uint64_t)r * p.d;   /* SUM: f32 rows */
-    for (uint32_t i = tid; i < hw; i += blockDim.x, n += 2) {
-      uint32_t w0 = st[i], w1 = st[hw + i], w2 = st[2u * hw + i];
-      if (p.ops & SPK_RN_WRITE) {
-        uint32_t uw = u[i];
-        if (p.ops & SPK_RN_SUM) uw = bf16_word(__fadd_rn(v[2u * i], bf16_half(uw, 0)), __fadd_rn(v[2u * i + 1u], bf16_half(uw, 1)));
-        w0 = resid_write(w0, uw, p.retain[0], p.write_gain[0]);
-        w1 = resid_write(w1, uw, p.retain[1], p.write_gain[1]);
-        w2 = resid_write(w2, uw, p.retain[2], p.write_gain[2]);
-        st[i] = w0;
-        st[hw + i] = w1;
-        st[2u * hw + i] = w2;
+    uint32_t w0[W], w1[W], w2[W], uw[W];
+    float v[2 * W]; /* SUM: f32 rows */
+    load_words<W>(w0, st, hw);
+    load_words<W>(w1, st + hw, hw);
+    load_words<W>(w2, st + 2u * hw, hw);
+    if (p.ops & SPK_RN_WRITE) {
+      load_words<W>(uw, update + (uint64_t)r * hw, hw);
+      if (p.ops & SPK_RN_SUM) {
+        const float2* f = (const float2*)plain_in + (uint64_t)r * hw;
+#pragma unroll
+        for (uint32_t n = 0; n < (uint32_t)W; n++) {
+          const uint32_t i = tid + n * blockDim.x;
+          const float2 x = i < hw ? f[i] : make_float2(0.0f, 0.0f);
+          v[2 * n] = x.x;
+          v[2 * n + 1] = x.y;
+        }
+#pragma unroll
+        for (int n = 0; n < W; n++) uw[n] = bf16_word(__fadd_rn(v[2 * n], bf16_half(uw[n], 0)), __fadd_rn(v[2 * n + 1], bf16_half(uw[n], 1)));
       }
 #pragma unroll
-      for (int h = 0; h < 2; h++) {
-        if (p.ops & SPK_RN_READ_A) {
-          ma[n + h] = resid_mix(p.read_a, w0, w1, w2, h);
-          sa += ma[n + h] * ma[n + h];
-        }
-        if (p.ops & SPK_RN_READ_B) {
-          mb[n + h] = resid_mix(p.read_b, w0, w1, w2, h);
-          sb += mb[n + h] * mb[n + h];
-        }
+      for (int n = 0; n < W; n++) {
+        w0[n] = resid_write(w0[n], uw[n], p.retain[0], p.write_gain[0]);
+        w1[n] = resid_write(w1[n], uw[n], p.retain[1], p.write_gain[1]);
+        w2[n] = resid_write(w2[n], uw[n], p.retain[2], p.write_gain[2]);
       }
+      store_words<W>(st, w0, hw);
+      store_words<W>(st + hw, w1, hw);
+      store_words<W>(st + 2u * hw, w2, hw);
+    }
+#pragma unroll
+    for (int c = 0; c < 2 * W; c++) {
+      if (norm_a) ma[c] = resid_mix(p.read_a, w0[c >> 1], w1[c >> 1], w2[c >> 1], c & 1);
+      if (norm_b) mb[c] = resid_mix(p.read_b, w0[c >> 1], w1[c >> 1], w2[c >> 1], c & 1);
     }
   }
-  if ((p.ops & (SPK_RN_READ_A | SPK_RN_READ_B | SPK_RN_PLAIN)) == 0) return;
-  /* Both sums: lanes, then the block's warps in warp 0. */
+  if (!norm_a && !norm_b) return;
+  /* Both sums: lanes, then the block's warps, by every warp for itself (a butterfly of
+   * commutative additions ends with the same bits in every lane). */
+  float sa = norm_a ? sum_squares<W>(ma, hw) : 0.0f, sb = norm_b ? sum_squares<W>(mb, hw) : 0.0f;
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) {
     sa += __shfl_xor_sync(0xFFFFFFFFu, sa, o);
@@ -123,29 +160,18 @@ __global__ void __launch_bounds__(1024) k_resid_norm(uint32_t* __restrict__ stre
     red[1][warp] = sb;
   }
   __syncthreads();
-  if (warp == 0) {
-    const bool on = lane < (blockDim.x >> 5);
-    float ta = on ? red[0][lane] : 0.0f, tb = on ? red[1][lane] : 0.0f;
+  const bool on = lane < (blockDim.x >> 5);
+  float ta = on ? red[0][lane] : 0.0f, tb = on ? red[1][lane] : 0.0f;
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-      ta += __shfl_xor_sync(0xFFFFFFFFu, ta, o);
-      tb += __shfl_xor_sync(0xFFFFFFFFu, tb, o);
-    }
-    if (lane == 0) {
-      tot[0] = ta;
-      tot[1] = tb;
-    }
+  for (int o = 16; o > 0; o >>= 1) {
+    ta += __shfl_xor_sync(0xFFFFFFFFu, ta, o);
+    tb += __shfl_xor_sync(0xFFFFFFFFu, tb, o);
   }
-  __syncthreads();
-  if (p.ops & SPK_RN_PAIR) {
-    /* Rows of 2 · d: the first input's norm, then the second's. */
-    uint32_t* o = out_a + (uint64_t)r * 2u * hw;
-    resid_store(o, weight_a, ma, 1.0f / sqrtf(tot[0] / (float)p.d + p.eps), hw);
-    resid_store(o + hw, weight_b, mb, 1.0f / sqrtf(tot[1] / (float)p.d + p.eps), hw);
-    return;
-  }
-  if (p.ops & (SPK_RN_READ_A | SPK_RN_PLAIN)) resid_store(out_a + (uint64_t)r * hw, weight_a, ma, 1.0f / sqrtf(tot[0] / (float)p.d + p.eps), hw);
-  if (p.ops & SPK_RN_READ_B) resid_store(out_b + (uint64_t)r * hw, weight_b, mb, 1.0f / sqrtf(tot[1] / (float)p.d + p.eps), hw);
+  /* PAIR: rows of 2 · d, the first input's norm, then the second's. */
+  const bool pair = (p.ops & SPK_RN_PAIR) != 0u;
+  uint32_t* const oa = out_a + (uint64_t)r * (pair ? 2u * hw : hw);
+  if (norm_a) resid_store<W>(oa, wa, ma, 1.0f / sqrtf(ta / (float)p.d + p.eps), hw);
+  if (norm_b) resid_store<W>(pair ? oa + hw : out_b + (uint64_t)r * hw, wb, mb, 1.0f / sqrtf(tb / (float)p.d + p.eps), hw);
 }
 
 }  // namespace
@@ -182,11 +208,12 @@ extern "C" SpkStatus spk_k_resid_norm(SpkRt* rt, const SpkResidNormArgs* a) {
     SPK_REQUIRE(rt, p.ops != 0, "K02: no operation");
     SPK_REQUIRE(rt, a->streams, "K02: null streams");
     SPK_REQUIRE(rt, !(p.ops & SPK_RN_WRITE) || a->update, "K02: WRITE needs an update");
-    SPK_REQUIRE(rt, !(p.ops & SPK_RN_SUM) || ((p.ops & SPK_RN_WRITE) && a->plain_in), "K02: SUM goes with WRITE and needs plain_in");
+    SPK_REQUIRE(rt, !(p.ops & SPK_RN_SUM) || ((p.ops & SPK_RN_WRITE) && a->plain_in && ((uintptr_t)a->plain_in & 7u) == 0),
+                "K02: SUM goes with WRITE and needs plain_in, 8-byte aligned");
     SPK_REQUIRE(rt, !(p.ops & SPK_RN_READ_A) || (a->out_a && a->weight_a), "K02: READ_A needs out_a and weight_a");
     SPK_REQUIRE(rt, !(p.ops & SPK_RN_READ_B) || (a->out_b && a->weight_b), "K02: READ_B needs out_b and weight_b");
   }
-  spk_launch(rt, k_resid_norm, a->rows, threads, 0, (uint32_t*)a->streams, (const uint32_t*)a->update, (uint32_t*)a->out_a, (uint32_t*)a->out_b,
-                                                   (const uint32_t*)a->plain_in, (const uint32_t*)a->weight_a, (const uint32_t*)a->weight_b, p);
+  spk_launch(rt, hw > 2u * threads ? k_resid_norm<kMaxWords> : k_resid_norm<2>, a->rows, threads, 0, (uint32_t*)a->streams, (const uint32_t*)a->update,
+             (uint32_t*)a->out_a, (uint32_t*)a->out_b, (const uint32_t*)a->plain_in, (const uint32_t*)a->weight_a, (const uint32_t*)a->weight_b, p);
   return spk_launched(rt, "K02 resid_norm");
 }
