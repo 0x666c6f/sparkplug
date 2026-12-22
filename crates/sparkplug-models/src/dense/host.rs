@@ -188,6 +188,61 @@ mod tests {
         }
     }
 
+    /// Every q and k head has a mean square of one after the norm, times `q_scale²` for a query, each
+    /// head by itself; v is not touched. A head of zeros stays one, and ε holds a tiny one down.
+    #[test]
+    fn qk_norm_scales_each_head_by_its_own_length() {
+        const ROWS: usize = 2;
+        const EPS: f32 = 1e-5;
+        let mut b = ReferenceBackend::new();
+        let width = (HQ + 2 * HKV) * HD;
+        let qkv = b.alloc((ROWS * width * 2) as u64, MemClass::Scratch).unwrap().dev;
+        // Heads of lengths 2^h, but for a query of zeros and a key whose square is below ε.
+        let mut x: Vec<f32> = noise(ROWS * width, 3).chunks(HD).enumerate().flat_map(|(h, c)| c.iter().map(move |v| v * (1 << (h % 8)) as f32)).collect();
+        x[HD..2 * HD].fill(0.0);
+        x[HQ * HD..(HQ + 1) * HD].fill(1.0 / 1024.0);
+        write_bf16(&mut b, qkv, &x).unwrap();
+        let x = read_bf16(&mut b, qkv, ROWS * width).unwrap();
+        let a = SpkGqaKvArgs { qkv, rows: ROWS as u32, q_heads: HQ as u32, kv_heads: HKV as u32, head_dim: HD as u32, ..Default::default() };
+        qk_norm(&mut b, &a, EPS, 3.5).unwrap();
+        let y = read_bf16(&mut b, qkv, ROWS * width).unwrap();
+        for (h, (x, y)) in x.chunks(HD).zip(y.chunks(HD)).enumerate() {
+            let head = h % (HQ + 2 * HKV);
+            if head >= HQ + HKV {
+                assert_eq!(x, y, "head {h} is a value");
+                continue;
+            }
+            let mean = x.iter().map(|&v| v as f64 * v as f64).sum::<f64>() / HD as f64;
+            let factor = if head < HQ { 3.5 } else { 1.0 } / (mean + EPS as f64).sqrt();
+            for (x, y) in x.iter().zip(y) {
+                let want = *x as f64 * factor;
+                assert!((*y as f64 - want).abs() <= want.abs() / 256.0, "head {h}: {x} became {y}, expected {want}");
+            }
+        }
+        assert!(y[HD..2 * HD].iter().all(|&v| v == 0.0), "a head of zeros");
+        // 2^-20 against an ε of 1e-5: a fifth of the length it would have without.
+        assert!((y[HQ * HD] - 0.295).abs() < 0.002, "{}", y[HQ * HD]);
+    }
+
+    /// `x · σ(g)`, element by element: half at zero, all of it and nothing at the ends, and the
+    /// exact value to BF16 between them.
+    #[test]
+    fn the_sigmoid_gate_scales_each_element_by_its_own_gate() {
+        let mut b = ReferenceBackend::new();
+        let (at, gate) = (b.alloc(64, MemClass::Scratch).unwrap().dev, b.alloc(64, MemClass::Scratch).unwrap().dev);
+        let x = [2.0f32, -3.0, 5.0, 1.5, -0.75, 8.0, 0.0, 1.0];
+        let g = [0.0f32, 200.0, -200.0, 1.0, -1.0, 0.25, 3.0, -4.0];
+        write_bf16(&mut b, at, &[&x[..], &[7.0]].concat()).unwrap();
+        b.write(gate, &g.iter().flat_map(|g| g.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        sigmoid_gate(&mut b, at, gate, 2, 4).unwrap();
+        let y = read_bf16(&mut b, at, 9).unwrap();
+        assert_eq!([y[0], y[1], y[2], y[6], y[8]], [1.0, -3.0, 0.0, 0.0, 7.0], "{y:?}");
+        for i in [3, 4, 5, 7] {
+            let want = x[i] as f64 / (1.0 + (-g[i] as f64).exp());
+            assert!((y[i] as f64 - want).abs() <= want.abs() / 256.0, "{}·σ({}) = {}, expected {want}", x[i], g[i], y[i]);
+        }
+    }
+
     /// The softcap bends what is finite and leaves a fault to be seen.
     #[test]
     fn the_softcap_does_not_hide_a_fault() {
