@@ -149,19 +149,17 @@ impl Grammar {
     /// heap may have grown.
     pub(crate) fn step(&self, heap: &mut Vec<u32>, c: &mut Cursor, b: u8) -> bool {
         match &mut c.at {
-            At::InString(text) | At::InName(text) => {
-                let turn = text.step(b, &self.strings);
-                let text = *text;
-                match turn {
-                    Turn::Broken => false,
-                    Turn::Closed => self.close_text(heap, c, &text),
-                    _ => text.is_free() || self.leads_to_declared(heap, c, &text),
+            At::InString(text) | At::InName(text) => match text.step(b, &self.strings) {
+                Turn::Broken => false,
+                Turn::Closed => {
+                    let text = *text;
+                    self.close_text(heap, c, &text)
                 }
-            }
+                _ => text.is_free() || self.leads_to_declared(heap, c),
+            },
             At::InNumber(n) => {
-                if let Some(next) = n.step(b, &self.digits) {
-                    *n = next;
-                    return self.any_leaf(heap, c.level, |leaf| !leaf.hopeless && self.number_reachable(leaf, &next));
+                if n.step(b, &self.digits) {
+                    return n.is_free() || self.any_leaf(heap, c.level, |leaf| !leaf.hopeless && self.number_reachable(leaf, n));
                 }
                 // The byte is not of the number, so the number has ended.
                 self.end_number(heap, c) && self.structure(heap, c, b)
@@ -223,9 +221,8 @@ impl Grammar {
                 let level = self.level(heap, c.level);
                 let left = self.left(c);
                 let free = level.threads().any(|t| self.may_add(heap, t, left));
-                let text = Text::new(TRIE_ROOT, if free { NONE } else { 0 });
-                c.at = At::InName(text);
-                free || self.leads_to_declared(heap, c, &text)
+                c.at = At::InName(Text::new(TRIE_ROOT, if free { NONE } else { 0 }));
+                free || self.leads_to_declared(heap, c)
             }
             (At::Colon, b':') => {
                 c.at = At::Member;
@@ -305,7 +302,16 @@ impl Grammar {
             b'{' => self.open_container(heap, c, OBJECT),
             b'[' => self.open_container(heap, c, ARRAY),
             b'-' | b'0'..=b'9' => {
-                let Some(n) = Num::first(b, &self.digits) else { return false };
+                let Some(mut n) = Num::first(b, &self.digits) else { return false };
+                n.set_free(|negative| {
+                    let mut free = 0;
+                    self.each_leaf(heap, c.level, |leaf| {
+                        if !leaf.hopeless {
+                            free |= part(&self.intervals, leaf.intervals).iter().fold(0, |free, i| free | i.free(negative, leaf.plain));
+                        }
+                    });
+                    free
+                });
                 c.at = At::InNumber(n);
                 self.any_leaf(heap, c.level, |leaf| !leaf.hopeless && self.number_reachable(leaf, &n))
             }
@@ -318,7 +324,8 @@ impl Grammar {
     }
 
     /// Whether some string or name that a leaf or a thread declares begins with the text so far.
-    fn leads_to_declared(&self, heap: &[u32], c: &Cursor, text: &Text) -> bool {
+    fn leads_to_declared(&self, heap: &[u32], c: &Cursor) -> bool {
+        let (At::InString(text) | At::InName(text)) = &c.at else { return false };
         if text.node == NONE {
             return false;
         }
@@ -586,27 +593,41 @@ impl Grammar {
         });
     }
 
+    /// Visits every byte that may follow, each once, and perhaps some that may not, as long as
+    /// `visit` returns true. Of text that need not be declared this is every byte.
+    pub(crate) fn candidates(&self, at: &At, mut visit: impl FnMut(u8) -> bool) -> bool {
+        match at {
+            At::InString(text) | At::InName(text) if text.chars.at_boundary() && !text.is_free() => {
+                let mut last = b'"';
+                visit(b'"')
+                    && visit(b'\\')
+                    && self.strings.first_bytes(text.node).all(|b| {
+                        // The others are only written with an escape.
+                        let new = b != last && b > b' ' - 1 && b != b'"' && b != b'\\';
+                        last = b;
+                        !new || visit(b)
+                    })
+            }
+            At::InString(_) | At::InName(_) => (0..=255).all(visit),
+            _ => b" \t\n\r\"{}[],:-+.0123456789nulfasetrE".iter().all(|b| visit(*b)),
+        }
+    }
+
     /// The only byte that may follow, if there is no other and the text cannot end here.
     pub(crate) fn only_byte(&self, heap: &mut Vec<u32>, c: &Cursor) -> Option<u8> {
+        if matches!(&c.at, At::InString(text) | At::InName(text) if text.chars.at_boundary() && text.room > 1) {
+            // Any letter may follow.
+            return None;
+        }
         let mut only = None;
-        // Whether the byte is not a second one that may follow.
-        let mut test = |b: u8| {
+        let single = self.candidates(&c.at, |b| {
             let len = heap.len();
-            let follows = only != Some(b) && self.step(heap, &mut c.clone(), b);
+            let follows = self.step(heap, &mut c.clone(), b);
             heap.truncate(len);
-            if follows && only.is_some() {
-                return false;
-            }
+            let second = follows && only.is_some();
             only = if follows { Some(b) } else { only };
-            true
-        };
-        let single = match c.at {
-            // At least the other letters may follow.
-            At::InString(text) | At::InName(text) if text.chars.at_boundary() && text.room > 1 => false,
-            At::InString(text) | At::InName(text) if text.chars.at_boundary() => test(b'"') && test(b'\\') && self.strings.first_bytes(text.node).all(test),
-            At::InString(_) | At::InName(_) => (0..=255).all(test),
-            _ => b" \t\n\r\"{}[],:-+.0123456789nulfasetrE".iter().all(|b| test(*b)),
-        };
+            !second
+        });
         only.filter(|_| single && !self.can_end(heap, c))
     }
 

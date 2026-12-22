@@ -6,12 +6,14 @@
 //! there the answer hardly depends on the grammar. A token without the closing quote stays inside
 //! the string, which one of a few masks says that were made with the index. The tokens with a
 //! closing quote are few. What decides about them is what follows the quote, so they make a small
-//! trie of those rests, which is walked from the state after the string.
+//! trie of those rests, which is walked from the state after the string. The same goes for the
+//! strings that open within a token.
 use crate::automaton::{At, Cursor, Text};
 use crate::grammar::Grammar;
 use crate::state::GrammarState;
 use crate::text::{after, BROKEN, CLOSED, PLAIN, STATES};
 use crate::NONE;
+use std::ops::Range;
 
 /// Bits of a token number. The others hold the characters before a closing quote.
 const TOKEN_BITS: u32 = 26;
@@ -19,6 +21,8 @@ const TOKEN_BITS: u32 = 26;
 const MOST_BEFORE: usize = 62;
 /// Masks by number of characters are made until no more tokens than this need more.
 const FEW: usize = 512;
+/// Nodes below a quote that make it worth not to walk them.
+const MANY: usize = 16;
 
 /// What a mask says in short.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,13 +62,23 @@ fn put(mask: &mut [u64], token: u32, allowed: bool) {
     *word = if allowed { *word | bit } else { *word & !bit };
 }
 
+/// Sets the bit of a token of a trie if `sets` has the bit of its small number.
+#[inline]
+fn put_if(t: &u32, sets: u64, mask: &mut [u64]) {
+    let token = t & ((1 << TOKEN_BITS) - 1);
+    mask[token as usize / 64] |= (sets >> (t >> TOKEN_BITS) & 1) << (token % 64);
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Node {
     /// The node after the last one below this one.
     skip: u32,
     /// Where the tokens that end here begin; they end where those of the next node begin.
     tokens: u32,
-    depth: u32,
+    /// For a quote with much below it, what the tokens do from there on inside a string: a number
+    /// of [`VocabMaskIndex::openings`], or [`NONE`].
+    opens: u32,
+    depth: u16,
     byte: u8,
 }
 
@@ -82,7 +96,7 @@ impl Trie {
     fn new<'a>(sorted: impl Iterator<Item = (&'a [u8], u32)>) -> Trie {
         let mut trie = Trie::default();
         let (mut open, mut last): (Vec<usize>, &[u8]) = (vec![], &[]);
-        let node = |trie: &Trie, depth: usize, byte: u8| Node { skip: 0, tokens: trie.tokens.len() as u32, depth: depth as u32, byte };
+        let node = |trie: &Trie, depth: usize, byte: u8| Node { skip: 0, tokens: trie.tokens.len() as u32, opens: NONE, depth: depth as u16, byte };
         for (bytes, token) in sorted {
             debug_assert!(last <= bytes);
             let shared = last.iter().zip(bytes).take_while(|(a, b)| a == b).count();
@@ -103,36 +117,28 @@ impl Trie {
         trie
     }
 
-    /// Sets the bit of every token whose bytes can follow `from`, if `sets` has the bit of its
-    /// small number.
-    fn walk(&self, on: &mut Walk, from: Cursor, sets: u64, mask: &mut [u64]) {
-        let set = |of: std::ops::Range<u32>, mask: &mut [u64]| {
-            for t in &self.tokens[of.start as usize..of.end as usize] {
-                let token = t & ((1 << TOKEN_BITS) - 1);
-                mask[token as usize / 64] |= (sets >> (t >> TOKEN_BITS) & 1) << (token % 64);
-            }
-        };
-        set(0..self.nodes[0].tokens, mask);
-        let base = on.heap.len();
-        on.path.clear();
-        on.path.push((from, base as u32));
-        let mut at = 0;
-        while at + 1 < self.nodes.len() {
-            let node = &self.nodes[at];
-            let (mut cursor, len) = on.path[node.depth as usize];
-            on.heap.truncate(len as usize);
-            if !on.grammar.step(on.heap, &mut cursor, node.byte) {
-                at = node.skip as usize;
-                continue;
-            }
-            at += 1;
-            set(node.tokens..self.nodes[at].tokens, mask);
-            if node.skip as usize > at {
-                on.path.truncate(node.depth as usize + 1);
-                on.path.push((cursor, on.heap.len() as u32));
-            }
+    fn all(&self) -> Range<usize> {
+        0..self.nodes.len() - 1
+    }
+
+    /// The nodes below one.
+    fn below(&self, node: usize) -> Range<usize> {
+        node + 1..self.nodes[node].skip as usize
+    }
+
+    /// Sets the bits of the tokens without bytes.
+    fn set_first(&self, sets: u64, mask: &mut [u64]) {
+        for t in &self.tokens[..self.nodes[0].tokens as usize] {
+            put_if(t, sets, mask);
         }
-        on.heap.truncate(base);
+    }
+
+    /// Sets the bits of the tokens at some nodes if `sets` has the bit of their small number.
+    #[inline]
+    fn set(&self, from: usize, to: usize, sets: u64, mask: &mut [u64]) {
+        for t in &self.tokens[self.nodes[from].tokens as usize..self.nodes[to].tokens as usize] {
+            put_if(t, sets, mask);
+        }
     }
 
     /// The first of the tokens with the most bytes that `bytes` begins with, and their number.
@@ -157,7 +163,8 @@ impl Trie {
     }
 }
 
-/// What a walk needs of a state.
+/// What a walk needs of a state. Walks may be within each other: each leaves the heap and the path
+/// as it found them.
 struct Walk<'s> {
     grammar: &'s Grammar,
     heap: &'s mut Vec<u32>,
@@ -183,13 +190,17 @@ struct Content {
     tokens: (u32, u32),
 }
 
-/// What the tokens do after one state of the string automaton.
+/// What tokens do inside a string: all of them from one state of its automaton, or those with a
+/// common beginning after it.
 #[derive(Debug, Default)]
 struct Inside {
-    /// Those that stay inside the string.
+    /// The nodes of the tokens, and how many bytes of theirs come before.
+    nodes: Range<usize>,
+    start: usize,
+    /// A mask of the tokens that stay inside the string, if they are of the whole vocabulary.
     stay: Vec<u64>,
-    /// The same as a list, by the number of characters they need: those they complete, and one
-    /// more if they end in the middle of one. The ones that need n start at `need[n]`.
+    /// The same tokens by the number of characters they need: those they complete, and one more
+    /// if they end in the middle of one. The ones that need n start at `need[n]`.
     by_need: Vec<u32>,
     need: Vec<u32>,
     /// Masks of those that need at most n characters. For the others the list does.
@@ -210,15 +221,17 @@ struct Inside {
 }
 
 impl Inside {
-    fn new(state: u8, index: &VocabMaskIndex, sorted: &[u32]) -> Inside {
-        let mut inside = Inside { stay: vec![0; index.words()], ..Inside::default() };
+    /// The tokens at `nodes` from their byte `start` on.
+    fn new(state: u8, index: &VocabMaskIndex, nodes: Range<usize>, start: usize) -> Inside {
+        let (from, to) = (index.all.nodes[nodes.start].tokens, index.all.nodes[nodes.end].tokens);
+        let mut inside = Inside { nodes, start, ..Inside::default() };
         let mut staying: Vec<(u32, u32)> = vec![];
         // What follows the quote, the token, the characters before the quote and its place.
         let mut closing: Vec<(&[u8], u32, u32, usize)> = vec![];
-        for token in sorted {
+        for token in &index.all.tokens[from as usize..to as usize] {
             let bytes = index.bytes(*token);
             let (mut at, mut chars) = (state, 0);
-            for (i, b) in bytes.iter().enumerate() {
+            for (i, b) in bytes.iter().enumerate().skip(start) {
                 at = after(at, *b);
                 if at == CLOSED {
                     closing.push((&bytes[i + 1..], *token, chars, i));
@@ -229,7 +242,6 @@ impl Inside {
                 chars += (at == PLAIN) as u32;
             }
             if at < CLOSED {
-                put(&mut inside.stay, *token, true);
                 staying.push((chars + (at != PLAIN) as u32, *token));
             }
         }
@@ -237,7 +249,11 @@ impl Inside {
         let most = staying.last().map_or(0, |(need, _)| *need);
         inside.need = (0..=most + 1).map(|n| staying.partition_point(|(need, _)| *need < n) as u32).collect();
         inside.by_need = staying.iter().map(|(_, token)| *token).collect();
-        if state == PLAIN {
+        if start == 0 {
+            inside.stay = vec![0; index.words()];
+            inside.by_need.iter().for_each(|t| put(&mut inside.stay, *t, true));
+        }
+        if start == 0 && state == PLAIN {
             let mut mask = vec![0; index.words()];
             for n in 0..=most as usize {
                 let (from, to) = (inside.need[n] as usize, inside.need[n + 1] as usize);
@@ -254,7 +270,7 @@ impl Inside {
         inside.lengths = closing.iter().fold(0, |bits, c| bits | 1 << c.2);
         closing.sort();
         inside.close = Trie::new(closing.iter().map(|(rest, token, chars, _)| (*rest, token | chars << TOKEN_BITS)));
-        let content = |c: &(&[u8], u32, u32, usize)| &index.bytes(c.1)[..c.3];
+        let content = |c: &(&[u8], u32, u32, usize)| &index.bytes(c.1)[start..c.3];
         closing.sort_by_key(|c| (c.2, content(c)));
         for same in closing.chunk_by(|a, b| content(a) == content(b)) {
             while inside.before.len() <= same[0].2 as usize {
@@ -268,22 +284,22 @@ impl Inside {
         inside
     }
 
-    /// Makes a mask of the tokens that stay inside the string and need at most so many characters.
+    /// Allows the tokens that stay inside the string and need at most so many characters. Of the
+    /// whole vocabulary this is the mask, whatever it was.
     fn stay(&self, characters: u32, mask: &mut [u64]) {
         let n = characters as usize;
-        if n + 1 >= self.need.len() {
-            mask.copy_from_slice(&self.stay);
+        let all = n + 1 >= self.need.len();
+        let (fit, others) = self.by_need.split_at(if all { self.by_need.len() } else { self.need[n + 1] as usize });
+        if self.stay.is_empty() {
+            fit.iter().for_each(|t| put(mask, *t, true));
         } else if let Some(at_most) = self.at_most.get(n) {
             mask.copy_from_slice(at_most);
+        } else if others.len() < fit.len() {
+            mask.copy_from_slice(&self.stay);
+            others.iter().for_each(|t| put(mask, *t, false));
         } else {
-            let (fit, others) = self.by_need.split_at(self.need[n + 1] as usize);
-            if others.len() < fit.len() {
-                mask.copy_from_slice(&self.stay);
-                others.iter().for_each(|t| put(mask, *t, false));
-            } else {
-                mask.fill(0);
-                fit.iter().for_each(|t| put(mask, *t, true));
-            }
+            mask.fill(0);
+            fit.iter().for_each(|t| put(mask, *t, true));
         }
     }
 }
@@ -316,8 +332,11 @@ pub struct VocabMaskIndex {
     starts: Vec<u32>,
     longest: usize,
     all: Trie,
+    /// The node per first byte, or [`NONE`].
+    first: Vec<u32>,
     /// By state of the string automaton.
     inside: Vec<Inside>,
+    openings: Vec<Inside>,
 }
 
 impl VocabMaskIndex {
@@ -325,10 +344,12 @@ impl VocabMaskIndex {
     /// not text, such as the end of the turn; it is never in a mask.
     ///
     /// # Panics
-    /// If there are more than 2²⁶ tokens.
+    /// If there are more than 2²⁶ tokens, or one of 64 KB.
     pub fn new(vocab: &[Vec<u8>]) -> VocabMaskIndex {
         assert!(vocab.len() <= 1 << TOKEN_BITS, "{} tokens", vocab.len());
-        let mut index = VocabMaskIndex { bytes: vec![], starts: vec![0], longest: 0, all: Trie::default(), inside: vec![] };
+        assert!(vocab.iter().all(|t| t.len() < 1 << 16), "a token of 64 KB");
+        let mut index =
+            VocabMaskIndex { bytes: vec![], starts: vec![0], longest: 0, all: Trie::default(), first: vec![NONE; 256], inside: vec![], openings: vec![] };
         for token in vocab {
             index.bytes.extend(token);
             index.starts.push(u32::try_from(index.bytes.len()).expect("less than 4 GB of tokens"));
@@ -337,7 +358,20 @@ impl VocabMaskIndex {
         let mut sorted: Vec<u32> = (0..vocab.len() as u32).filter(|t| !vocab[*t as usize].is_empty()).collect();
         sorted.sort_by_key(|t| &vocab[*t as usize]);
         index.all = Trie::new(sorted.iter().map(|t| (&vocab[*t as usize][..], *t)));
-        index.inside = (0..STATES as u8).map(|state| Inside::new(state, &index, &sorted)).collect();
+        index.inside = (0..STATES as u8).map(|state| Inside::new(state, &index, index.all.all(), 0)).collect();
+        let mut at = 0;
+        while at < index.all.all().end {
+            index.first[index.all.nodes[at].byte as usize] = at as u32;
+            at = index.all.nodes[at].skip as usize;
+        }
+        for at in index.all.all() {
+            let below = index.all.below(at);
+            if index.all.nodes[at].byte == b'"' && below.len() >= MANY {
+                let opening = Inside::new(PLAIN, &index, below, index.all.nodes[at].depth as usize + 1);
+                index.all.nodes[at].opens = index.openings.len() as u32;
+                index.openings.push(opening);
+            }
+        }
         index
     }
 
@@ -374,22 +408,61 @@ impl VocabMaskIndex {
         assert_eq!(mask.len(), self.words(), "words of a mask");
         let end = state.grammar.can_end(&mut state.heap, &at);
         state.path.clear();
-        state.path.reserve(self.longest + 1);
-        let mut on = Walk { grammar: &state.grammar, heap: &mut state.heap, path: &mut state.path };
+        state.path.reserve(self.longest + 4);
+        let grammar = &state.grammar;
+        let mut on = Walk { grammar, heap: &mut state.heap, path: &mut state.path };
         match at.at {
             At::Ended => mask.fill(0),
-            At::InString(text) | At::InName(text) if text.is_free() => self.text(&mut on, at, &text, mask),
+            At::InString(text) | At::InName(text) if text.is_free() => self.text(&mut on, at, &text, &self.inside[text.chars.state as usize], mask),
             _ => {
                 mask.fill(0);
-                self.all.walk(&mut on, at, 1, mask);
+                grammar.candidates(&at.at, |b| {
+                    let node = self.first[b as usize];
+                    if node != NONE {
+                        self.walk(&mut on, &self.all, node as usize..self.all.nodes[node as usize].skip as usize, at, 1, mask);
+                    }
+                    true
+                });
             }
         }
         Allowed { tokens: mask.iter().map(|w| w.count_ones() as usize).sum(), end }
     }
 
-    /// The mask inside a string or a name that need not be a declared one.
-    fn text(&self, on: &mut Walk, at: Cursor, text: &Text, mask: &mut [u64]) {
-        let inside = &self.inside[text.chars.state as usize];
+    /// Sets the bit of every token at `nodes` of a trie whose bytes, from the depth of the first
+    /// node on, can follow `from`, if `sets` has the bit of its small number.
+    fn walk(&self, on: &mut Walk, trie: &Trie, nodes: Range<usize>, from: Cursor, sets: u64, mask: &mut [u64]) {
+        let (base, bottom) = (on.heap.len(), on.path.len());
+        on.path.push((from, base as u32));
+        let top = trie.nodes[nodes.start].depth as usize;
+        let mut at = nodes.start;
+        while at < nodes.end {
+            let node = &trie.nodes[at];
+            let place = bottom + node.depth as usize - top;
+            let (mut cursor, len) = on.path[place];
+            on.heap.truncate(len as usize);
+            if !on.grammar.step(on.heap, &mut cursor, node.byte) {
+                at = node.skip as usize;
+                continue;
+            }
+            trie.set(at, at + 1, sets, mask);
+            at += 1;
+            if node.skip as usize > at {
+                on.path.truncate(place + 1);
+                on.path.push((cursor, on.heap.len() as u32));
+                if let At::InString(text) | At::InName(text) = cursor.at {
+                    if node.opens != NONE && text.is_free() {
+                        self.text(on, cursor, &text, &self.openings[node.opens as usize], mask);
+                        at = node.skip as usize;
+                    }
+                }
+            }
+        }
+        on.path.truncate(bottom);
+        on.heap.truncate(base);
+    }
+
+    /// The bits of the tokens `inside` a string or a name that need not be a declared one.
+    fn text(&self, on: &mut Walk, at: Cursor, text: &Text, inside: &Inside, mask: &mut [u64]) {
         // How many characters may follow, and that as bits.
         let most = if text.room == NONE { NONE } else { text.room - 1 };
         let fitting = if most < 63 { (2 << most) - 1 } else { u64::MAX };
@@ -402,19 +475,11 @@ impl VocabMaskIndex {
         let known = on.grammar.known_ahead(on.heap, &at, text);
         if known & sets[0] & 1 != 0 && on.grammar.is_known(on.heap, &at, text) {
             sets[0] &= !1;
-            let mut closed = at;
-            if on.grammar.close_text(on.heap, &mut closed, text) {
-                inside.close.walk(on, closed, 1, mask);
-            }
-            on.heap.truncate(base);
+            self.close(on, at, text, inside, 1, mask);
         }
         on.grammar.split_by_length(on.heap, &at, text, &mut sets, &mut len);
         for set in sets[..len].iter().filter(|set| **set != 0) {
-            let mut closed = at;
-            if on.grammar.close_text(on.heap, &mut closed, &on.grammar.unknown(&at, text, set.trailing_zeros())) {
-                inside.close.walk(on, closed, *set, mask);
-            }
-            on.heap.truncate(base);
+            self.close(on, at, &on.grammar.unknown(&at, text, set.trailing_zeros()), inside, *set, mask);
         }
 
         // The tokens for which that may be wrong, one by one.
@@ -423,32 +488,47 @@ impl VocabMaskIndex {
             let n = known.trailing_zeros() as usize;
             known &= known - 1;
             for content in &inside.contents[inside.before[n] as usize..inside.before[n + 1] as usize] {
-                self.close_as_known(on, at, text, &inside.by_content[content.tokens.0 as usize..content.tokens.1 as usize], content.quote as usize, mask);
+                self.close_as_known(on, at, text, inside, content, mask);
             }
         }
         for token in &inside.long {
-            put(mask, *token, on.allows(at, self.bytes(*token)));
+            put(mask, *token, on.allows(at, &self.bytes(*token)[inside.start..]));
         }
         if let At::InName(_) = at.at {
             // The second string may be a name of the same object, and the same as the first.
             for token in &inside.twice {
                 if mask_has(mask, *token) {
-                    put(mask, *token, on.allows(at, self.bytes(*token)));
+                    put(mask, *token, on.allows(at, &self.bytes(*token)[inside.start..]));
                 }
             }
         }
+        debug_assert_eq!(on.heap.len(), base);
         if most != NONE && text.node != NONE {
             // A declared string may be longer than the others.
-            let declared = Text { room: 0, ..*text };
-            self.all.walk(on, Cursor { at: At::InString(declared), ..at }, 1, mask);
+            let declared = Cursor { at: At::InString(Text { room: 0, ..*text }), ..at };
+            self.walk(on, &self.all, inside.nodes.clone(), declared, 1, mask);
         }
     }
 
-    /// Corrects the bits of tokens that have the same bytes before a closing quote, if these make
-    /// the text one that the grammar knows.
-    fn close_as_known(&self, on: &mut Walk, at: Cursor, text: &Text, tokens: &[u32], quote: usize, mask: &mut [u64]) {
+    /// The bits of the tokens that close the string after so many characters, if it is then `text`.
+    fn close(&self, on: &mut Walk, mut at: Cursor, text: &Text, inside: &Inside, sets: u64, mask: &mut [u64]) {
+        let base = on.heap.len();
+        if on.grammar.close_text(on.heap, &mut at, text) {
+            inside.close.set_first(sets, mask);
+            if !inside.close.all().is_empty() {
+                self.walk(on, &inside.close, inside.close.all(), at, sets, mask);
+            }
+        }
+        on.heap.truncate(base);
+    }
+
+    /// Corrects the bits of the tokens that have the same bytes before a closing quote, if these
+    /// make the text one that the grammar knows.
+    fn close_as_known(&self, on: &mut Walk, at: Cursor, text: &Text, inside: &Inside, content: &Content, mask: &mut [u64]) {
+        let tokens = &inside.by_content[content.tokens.0 as usize..content.tokens.1 as usize];
+        let quote = content.quote as usize;
         let mut text = *text;
-        for b in &self.bytes(tokens[0])[..quote] {
+        for b in &self.bytes(tokens[0])[inside.start..quote] {
             text.step(*b, &on.grammar.strings);
         }
         if !on.grammar.is_known(on.heap, &at, &text) {

@@ -107,7 +107,16 @@ pub(crate) struct Num {
     /// them after the point: what it will be if the next one is not.
     mag: i32,
     exponent: u32,
+    /// The parts of a literal, as [`WHOLE`] and [`FRACTION`], in which no digit can put it out of
+    /// reach.
+    free: u8,
 }
+
+const WHOLE: u8 = 1;
+const FRACTION: u8 = 2;
+/// Digits, and powers of ten either way, that a literal has at most while it is free: far from
+/// where the doubles end.
+const FREE: u32 = 250;
 
 /// An end of a range of magnitudes: `0.digits × 10^mag`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,6 +212,15 @@ impl Interval {
         from <= to && n.reaches(from, to, plain)
     }
 
+    /// The parts of a literal of this sign in which more digits always lead to a number of the
+    /// interval, because it goes from zero to as good as the largest double.
+    pub fn free(&self, negative: bool, plain: bool) -> u8 {
+        match if negative { &self.below } else { &self.above } {
+            Some(Side { lo: None, hi }) if hi.mag > 300 => WHOLE | if plain && self.integer { 0 } else { FRACTION },
+            _ => 0,
+        }
+    }
+
     /// Whether the literal, ending here, is a number of the interval.
     pub fn accepts(&self, n: &Num, plain: bool) -> bool {
         if !n.may_end() || plain && (n.phase == Phase::Exponent || self.integer && n.phase == Phase::Fraction) {
@@ -282,17 +300,14 @@ impl Point {
 impl Num {
     /// The state after the first byte of a literal.
     pub fn first(b: u8, table: &Digits) -> Option<Num> {
-        let start = Num { phase: Phase::Sign, negative: false, down: false, slice: (0, table.len()), digits: 0, significant: 0, mag: 0, exponent: 0 };
-        if b == b'-' {
-            Some(Num { negative: true, ..start })
-        } else {
-            start.step(b, table)
-        }
+        let slice = (0, table.len());
+        let mut n = Num { phase: Phase::Sign, negative: b == b'-', down: false, slice, digits: 0, significant: 0, mag: 0, exponent: 0, free: 0 };
+        (n.negative || n.step(b, table)).then_some(n)
     }
 
-    /// The state after one more byte, if JSON allows it.
+    /// Takes one more byte. If JSON does not allow it, it returns false and nothing changes.
     #[inline]
-    pub fn step(mut self, b: u8, table: &Digits) -> Option<Num> {
+    pub fn step(&mut self, b: u8, table: &Digits) -> bool {
         use Phase::*;
         self.phase = match (self.phase, b) {
             (Sign, b'0') => Zero,
@@ -319,9 +334,9 @@ impl Num {
                 self.exponent = self.exponent.saturating_mul(10).saturating_add((b - b'0') as u32);
                 Exponent
             }
-            _ => return None,
+            _ => return false,
         };
-        Some(self)
+        true
     }
 
     fn push(&mut self, d: u8, table: &Digits) {
@@ -330,6 +345,23 @@ impl Num {
         if d != 0 {
             self.significant = self.digits;
         }
+    }
+
+    /// Lets the literal go on without a look at the intervals where one of them
+    /// [is free](Interval::free).
+    pub fn set_free(&mut self, free: impl Fn(bool) -> u8) {
+        self.free = free(self.negative);
+    }
+
+    /// Whether it is certain, without a look at them, that some interval can be reached.
+    #[inline]
+    pub fn is_free(&self) -> bool {
+        let part = match self.phase {
+            Phase::Integer => WHOLE,
+            Phase::Point | Phase::Fraction => FRACTION,
+            _ => 0,
+        };
+        self.free & part != 0 && self.digits > 0 && self.digits < FREE && self.mag.unsigned_abs() < FREE
     }
 
     /// The literal is a number as it stands.
@@ -417,6 +449,11 @@ mod tests {
     use super::*;
     use crate::json::Value;
 
+    fn after(n: &Num, b: u8, table: &Digits) -> Option<Num> {
+        let mut next = *n;
+        next.step(b, table).then_some(next)
+    }
+
     fn d(s: &str) -> Decimal {
         match Value::parse(s) {
             Ok(Value::Number(d)) => d,
@@ -455,7 +492,7 @@ mod tests {
     fn state(text: &str, table: &Digits) -> Option<Num> {
         let mut bytes = text.bytes();
         let first = Num::first(bytes.next()?, table)?;
-        bytes.try_fold(first, |n, b| n.step(b, table))
+        bytes.try_fold(first, |n, b| after(&n, b, table))
     }
 
     /// All literals over a small alphabet up to a length.
@@ -559,7 +596,7 @@ mod tests {
             if front.iter().any(accepts) {
                 return true;
             }
-            let next = front.iter().flat_map(|n| b"0123456789.e-+".iter().filter_map(|b| n.step(*b, table)));
+            let next = front.iter().flat_map(|n| b"0123456789.e-+".iter().filter_map(|b| after(n, *b, table)));
             front = next.filter(|n| step < 2 || reachable(n)).collect();
         }
         false
