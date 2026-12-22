@@ -5,7 +5,7 @@ use sparkplug_core::arch::Drafter;
 use sparkplug_core::engine::batch::{plan_steps, StepClass, StepEntry};
 use sparkplug_core::engine::k::{Drafts, KRule, MAX_DRAFTS};
 use sparkplug_core::engine::window::Drafting;
-use sparkplug_core::engine::{HostDrafterFactory, StepCosts};
+use sparkplug_core::engine::{HostDrafter, HostDrafterFactory, StepCosts};
 use sparkplug_core::ids::RequestId;
 
 use super::batch::{BatchReport, Request};
@@ -27,8 +27,14 @@ pub struct Steps<'a> {
     pub full_k: usize,
     /// The slots with the most use for deep windows share a program, instead of those that waited longest.
     pub by_depth: bool,
-    /// A row has to be worth what the last programs brought at least, not only what the next ones will.
-    pub floored: bool,
+    /// A row has to be worth what the last programs brought at least, not only what the next ones will: what a
+    /// program's tokens and time still count once the next one is through. 0: only what the next ones will.
+    pub floor: f64,
+    /// Or what the slots would do with the MTP drafter, also while they copy.
+    pub beside_mtp: bool,
+    /// A request gets the drafter of one that has ended, with what that one's text taught it, instead of a
+    /// new one.
+    pub kept: bool,
     pub host: Option<&'a HostDrafterFactory>,
     /// What the steps take.
     pub costs: StepCosts,
@@ -37,8 +43,6 @@ pub struct Steps<'a> {
 impl Steps<'_> {
     /// What a program of its own takes besides its drafts: `hybrid::StepCosts::on_demand_ms`.
     pub const ON_DEMAND_MS: f64 = 0.1;
-    /// What a program's tokens and time still count in the floor once the next one is through.
-    const MEMORY: f64 = 0.9;
 }
 
 /// A request that has a stream.
@@ -76,6 +80,7 @@ pub fn replay_engine(e: &Steps<'_>, requests: &[Request<'_>], mtp: StandIn) -> R
     let fixed = |d: Drafts| Drafts { fixed: e.goes_by.is_none(), ..d };
     let mut waiting = (0..requests.len()).filter(|&r| requests[r].tokens.len() > requests[r].prompt_tokens + 1);
     let mut running: Vec<Running> = vec![];
+    let mut idle: Vec<Box<dyn HostDrafter>> = vec![];
     let mut report = BatchReport::default();
     let mut programs = 0;
     let (mut won, mut spent) = (0.0, 0.0);
@@ -84,7 +89,7 @@ pub fn replay_engine(e: &Steps<'_>, requests: &[Request<'_>], mtp: StandIn) -> R
             let Some(request) = waiting.next() else { return Ok(report) };
             let r = &requests[request];
             let mut drafting = Drafting::new(e.mtp_k, e.host_k, None);
-            drafting.host = e.host.map(|new| new());
+            drafting.host = e.host.map(|new| idle.pop().unwrap_or_else(|| new()));
             if let Some(h) = drafting.host.as_mut() {
                 h.begin(&r.tokens[..r.prompt_tokens]);
                 h.predict(r.prediction);
@@ -111,8 +116,8 @@ pub fn replay_engine(e: &Steps<'_>, requests: &[Request<'_>], mtp: StandIn) -> R
             order.into_iter().zip(0..).for_each(|(i, place)| decoding[i].stepped = place);
         }
         let costs = e.goes_by.clone().unwrap_or_default();
-        let floor = if e.floored && spent > 0.0 { won / spent } else { 0.0 };
-        let rule = KRule { full: e.full_k, rows: e.step_rows, costs, programs, floor };
+        let floor = if spent > 0.0 { won / spent } else { 0.0 };
+        let rule = KRule { full: e.full_k, rows: e.step_rows, costs, programs, floor, mtp: if e.beside_mtp { e.mtp_k as usize } else { 0 } };
         report.steps += 1;
         for plan in &plan_steps(&decoding, e.step_batch, &rule) {
             programs += 1;
@@ -121,7 +126,7 @@ pub fn replay_engine(e: &Steps<'_>, requests: &[Request<'_>], mtp: StandIn) -> R
             report.rows += (entries * window) as u64;
             report.depths[plan.k as usize] += 1;
             report.ms += e.costs.program_ms(entries, window, plan.drafter);
-            (won, spent) = (won * Steps::MEMORY, spent * Steps::MEMORY + e.costs.program_ms(entries, window, plan.drafter));
+            (won, spent) = (won * e.floor, spent * e.floor + if e.floor > 0.0 { e.costs.program_ms(entries, window, plan.drafter) } else { 0.0 });
             let mut run: Vec<&mut Running> = running.iter_mut().filter(|r| plan.ids.contains(&RequestId(r.request as u64))).collect();
             let mut asked = vec![];
             for (r, &k) in run.iter_mut().zip(&plan.drafts) {
@@ -150,6 +155,10 @@ pub fn replay_engine(e: &Steps<'_>, requests: &[Request<'_>], mtp: StandIn) -> R
             }
             run.iter_mut().for_each(|r| r.leave(requests[r.request].tokens, made));
         }
-        running.retain(|r| r.at < requests[r.request].tokens.len());
+        let over = |r: &Running| r.at >= requests[r.request].tokens.len();
+        if e.kept {
+            idle.extend(running.iter_mut().filter(|r| over(r)).filter_map(|r| r.drafting.host.take()));
+        }
+        running.retain(|r| !over(r));
     }
 }

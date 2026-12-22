@@ -108,6 +108,9 @@ pub struct KRule {
     pub programs: u64,
     /// The tokens per ms that the streams had of late: a row has to be worth that much at least.
     pub floor: f64,
+    /// A row has to be worth what the slots would do with so many drafts of the MTP drafter at least, also
+    /// where it makes none for the next step. 0: only what they do with those it makes.
+    pub mtp: usize,
 }
 
 impl KRule {
@@ -132,6 +135,7 @@ impl KRule {
         let most = Drafts::most(next, |_| true).min(rows);
         let (best, rate) = self.costs.cycle(n, most, |k| Drafts::right(next, k));
         let picked = if next.iter().all(|d| d.fixed) { 0 } else { (best + probe as usize).min(most) };
+        let rate = if self.mtp > 0 { self.costs.cycle(n, self.mtp.min(rows), |k| next.iter().map(|d| d.chances[k - 1] as f64).sum()).1 } else { rate };
         (own.min(rows).max(picked) as u8, rate)
     }
 
@@ -354,7 +358,7 @@ mod tests {
     /// measured against, and not the seven they would have if they could.
     #[test]
     fn a_row_is_measured_against_programs_that_can_run() {
-        let rule = KRule { full: 3, rows: 24, costs: line(), programs: 0, floor: 0.0 };
+        let rule = KRule { full: 3, rows: 24, costs: line(), programs: 0, floor: 0.0, mtp: 0 };
         let of = |most, chances| [Drafts { most, chances, fixed: false }; 8];
         let sure = of(7, [0.99; MAX_DRAFTS]);
         let (make, rate) = rule.make(&sure, false);
@@ -375,7 +379,7 @@ mod tests {
         for programs in 1..=16usize {
             let mut probed = vec![0; programs];
             for round in 0..17 {
-                let rule = KRule { full: 3, rows: 24, costs: line(), programs: (round * programs) as u64, floor: 0.0 };
+                let rule = KRule { full: 3, rows: 24, costs: line(), programs: (round * programs) as u64, floor: 0.0, mtp: 0 };
                 (0..programs).filter(|&i| rule.probes(i)).for_each(|i| probed[i] += 1);
             }
             assert_eq!(probed, vec![1; programs], "rounds of {programs}");

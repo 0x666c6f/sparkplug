@@ -8,8 +8,8 @@
 //!
 //! The requests are those of `replay_batch`: one of every scenario in turn, cut at 384 tokens. How often a
 //! copy is right is counted. The MTP drafter is a stand-in (`--live` for the one that is as good at copies
-//! as elsewhere), and every time is the engine's table of step costs or, with `--line`, the line of ADR-003:
-//! tokens per second are `[ESTIMATE]`.
+//! as elsewhere), and every time is the engine's table of step costs or, with `--line`, the line of ADR-003, or
+//! with `--step-costs FILE` one that `tools/step_sim --json` wrote: tokens per second are `[ESTIMATE]`.
 use std::process::ExitCode;
 
 mod corpus;
@@ -19,7 +19,7 @@ mod compared {
     use sparkplug_core::arch::Drafter;
     use sparkplug_core::engine::{CostLine, HostDrafter, HostDrafterFactory, MtpWindow, StepCosts};
     use sparkplug_spec::batch::{BatchConfig, BatchCosts, Coordinator, Depth, ProgramTimes};
-    use sparkplug_spec::engine::factory;
+    use sparkplug_spec::engine::{factory, step_costs};
     use sparkplug_spec::replay::{replay_batch, replay_engine, BatchReport, Request, StandIn, Steps};
     use sparkplug_spec::{hybrid, DrafterPool, HybridConfig, HybridDrafter, TokenId};
 
@@ -29,20 +29,33 @@ mod compared {
     const BUDGET: usize = 384;
     const STREAMS: [usize; 4] = [1, 4, 8, 16];
 
+    /// What the rows of a program have to be worth at least.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Worth {
+        /// What its slots do in the next steps: a token a step while they copy.
+        Next,
+        /// What the last programs brought, a program counting so much once the next one is through.
+        Last(f64),
+        /// What its slots would do with the MTP drafter alone.
+        Mtp,
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum Policy {
         /// MTP drafts alone: two a slot up to three slots and one above, or as many as pay.
         Fixed,
         Alone,
         /// The engine's rule beside the hybrid drafter, which goes by the line of its own or by the table, and
-        /// says how sure it is of its drafts or leaves that to the engine's averages. Above eight streams, those
-        /// with the most use for deep windows share a program, or those that waited longest. `floored`: a row
-        /// has to be worth what the last programs brought.
+        /// says how sure it is of its drafts or leaves that to the engine's averages.
         Engine {
             own_line: bool,
             sure: bool,
+            /// Above eight streams, those with the most use for deep windows share a program, or those that
+            /// waited longest.
             by_depth: bool,
-            floored: bool,
+            worth: Worth,
+            /// A request gets the drafter of one that has ended, as the engine lends them.
+            kept: bool,
         },
         /// The coordinator: with its search or by the price of a row, and with MTP drafts on demand.
         Coordinator {
@@ -51,15 +64,24 @@ mod compared {
         },
     }
 
-    const POLICIES: [(&str, Policy); 11] = [
+    const fn sure(by_depth: bool, worth: Worth, kept: bool) -> Policy {
+        Policy::Engine { own_line: false, sure: true, by_depth, worth, kept }
+    }
+
+    const POLICIES: [(&str, Policy); 16] = [
         ("MTP, fixed K", Policy::Fixed),
         ("MTP, engine", Policy::Alone),
-        ("engine, as it is", Policy::Engine { own_line: true, sure: false, by_depth: false, floored: false }),
-        ("engine, one table", Policy::Engine { own_line: false, sure: false, by_depth: false, floored: false }),
-        ("and chances", Policy::Engine { own_line: false, sure: true, by_depth: false, floored: false }),
-        ("chances, floor", Policy::Engine { own_line: false, sure: true, by_depth: false, floored: true }),
-        ("chances, by depth", Policy::Engine { own_line: false, sure: true, by_depth: true, floored: false }),
-        ("all three", Policy::Engine { own_line: false, sure: true, by_depth: true, floored: true }),
+        ("engine, as it is", Policy::Engine { own_line: true, sure: false, by_depth: false, worth: Worth::Next, kept: false }),
+        ("one table", Policy::Engine { own_line: false, sure: false, by_depth: false, worth: Worth::Next, kept: false }),
+        ("and chances", sure(false, Worth::Next, false)),
+        ("drafters kept", sure(false, Worth::Next, true)),
+        ("worth: last 10", sure(false, Worth::Last(0.9), false)),
+        ("worth: last 33", sure(false, Worth::Last(0.97), false)),
+        ("worth: last 100", sure(false, Worth::Last(0.99), false)),
+        ("worth: MTP", sure(false, Worth::Mtp, false)),
+        ("by depth", sure(true, Worth::Next, false)),
+        ("by depth, last 10", sure(true, Worth::Last(0.9), false)),
+        ("by depth, MTP", sure(true, Worth::Mtp, false)),
         ("coordinator, rows", Policy::Coordinator { depth: Depth::Priced, on_demand: false }),
         ("coordinator, search", Policy::Coordinator { depth: Depth::Searched, on_demand: false }),
         ("search, on demand", Policy::Coordinator { depth: Depth::Searched, on_demand: true }),
@@ -132,7 +154,7 @@ mod compared {
     fn measure(run: &Run, traffic: &[Vec<Request<'_>>], mtp: StandIn, costs: &StepCosts, times: &'static ProgramTimes) -> BatchReport {
         let requests = &traffic[run.traffic];
         let hybrid = HybridConfig { costs: alone(costs), ..HybridConfig::default() };
-        let engine = |host: Option<HostDrafterFactory>, goes_by: Option<StepCosts>, by_depth: bool, floored: bool| {
+        let engine = |host: Option<HostDrafterFactory>, goes_by: Option<StepCosts>, by_depth: bool, worth: Worth, kept: bool| {
             let steps = Steps {
                 streams: run.streams,
                 step_batch: 8,
@@ -142,19 +164,21 @@ mod compared {
                 goes_by,
                 full_k: 3,
                 by_depth,
-                floored,
+                floor: if let Worth::Last(memory) = worth { memory } else { 0.0 },
+                beside_mtp: worth == Worth::Mtp,
+                kept,
                 host: host.as_ref(),
                 costs: costs.clone(),
             };
             replay_engine(&steps, requests, mtp).unwrap()
         };
         match run.policy {
-            Policy::Fixed => engine(None, None, false, false),
-            Policy::Alone => engine(None, Some(costs.clone()), false, false),
-            Policy::Engine { own_line, sure, by_depth, floored } => {
+            Policy::Fixed => engine(None, None, false, Worth::Next, false),
+            Policy::Alone => engine(None, Some(costs.clone()), false, Worth::Next, false),
+            Policy::Engine { own_line, sure, by_depth, worth, kept } => {
                 let proto = HybridDrafter::new(if own_line { HybridConfig::default() } else { hybrid }).unwrap();
                 let host = if sure { factory(proto) } else { factory(Unsure(proto)) };
-                engine(Some(host), Some(costs.clone()), by_depth, floored)
+                engine(Some(host), Some(costs.clone()), by_depth, worth, kept)
             }
             Policy::Coordinator { depth, on_demand } => {
                 let costs = BatchCosts { times: Some(times), ..BatchCosts::device() };
@@ -213,18 +237,21 @@ mod compared {
     }
 
     pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
-        let (mut input, mut mtp, mut seed, mut line) = (Input::default(), StandIn::FITTED, 0, false);
+        let (mut input, mut mtp, mut seed, mut costs) = (Input::default(), StandIn::FITTED, 0, StepCosts::default());
         while let Some(arg) = args.next() {
             let mut value = || args.next().ok_or(format!("{arg} takes a value"));
             match arg.as_str() {
                 "--seed" => seed = value()?.parse::<u32>().map_err(|_| "--seed takes a number")?.into(),
                 "--live" => mtp = StandIn::LIVE,
-                "--line" => line = true,
+                "--line" => costs = CostLine::default().costs()?,
+                "--step-costs" => {
+                    let path = value()?;
+                    costs = step_costs(&std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?)?;
+                }
                 _ if input.take(&arg, &mut value)? => {}
-                _ => return Err(format!("usage: compare_policies {} [--seed N] [--live] [--line]", Input::USAGE)),
+                _ => return Err(format!("usage: compare_policies {} [--seed N] [--live] [--line | --step-costs FILE]", Input::USAGE)),
             }
         }
-        let costs = if line { CostLine::default().costs()? } else { StepCosts::default() };
         let (mut tokenizers, source) = input.load()?;
         for tok in &mut tokenizers {
             let all = source.scenarios(64, tok);

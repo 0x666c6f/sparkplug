@@ -3,9 +3,8 @@
 //! where a text repeats itself (docs/V2_SPEC_TREE.md §7.4). None of it changes a token, only how many tokens
 //! a step commits.
 use clap::{Args, ValueEnum};
-use serde_json::Value;
 use sparkplug_core::arch::WindowLimits;
-use sparkplug_core::engine::{CostLine, EngineConfig, HostDraftConfig, HostDrafterFactory, KPolicy, ShapeCosts, StepCosts, TimedStep};
+use sparkplug_core::engine::{CostLine, EngineConfig, HostDraftConfig, HostDrafterFactory, KPolicy, StepCosts};
 use sparkplug_spec::{HybridConfig, HybridDrafter};
 
 use crate::fail::{Fail, Result};
@@ -160,38 +159,14 @@ fn line_of(s: &str) -> std::result::Result<CostLine, String> {
 
 fn table_of(path: &str) -> std::result::Result<StepCosts, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path:?}: {e}"))?;
-    let file = serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
-    table_in(&file).map_err(|e| format!("{path}: {e}"))
-}
-
-/// The table in a file of `tools/step_sim`: the steps the model of the device has (`steps`), and in place of
-/// its times those that were `measured`, as far as there are any.
-fn table_in(file: &Value) -> std::result::Result<StepCosts, String> {
-    const FORMAT: &str = "sparkplug-step-costs/1";
-    if file["format"] != FORMAT || file["unit"] != "ms" {
-        return Err(format!(
-            "not a table of step costs: its format has to be {FORMAT:?} and its unit \"ms\", and they are {} and {}",
-            file["format"], file["unit"]
-        ));
-    }
-    let ms = |of: &Value, name: &str| of[name].as_f64().ok_or_else(|| format!("{name:?} is not a number in {of}"));
-    let count = |of: &Value, name: &str| of[name].as_u64().map(|n| n as usize).ok_or_else(|| format!("{name:?} is not a count in {of}"));
-    let shape = |s: &Value| {
-        let draft = s["draft"].as_array().and_then(|d| d.iter().map(Value::as_f64).collect()).ok_or_else(|| format!("\"draft\" is not a list of ms in {s}"))?;
-        Ok(ShapeCosts { slots: count(s, "streams")?, window: count(s, "window")?, off: ms(s, "off")?, track: ms(s, "track")?, draft })
-    };
-    let timed = |m: &Value| Ok(TimedStep { slots: count(m, "streams")?, window: count(m, "window")?, drafts: count(m, "drafts")?, ms: ms(m, "ms")? });
-    let steps = file["steps"].as_array().ok_or("it has no \"steps\"")?;
-    let shapes = steps.iter().map(shape).collect::<std::result::Result<Vec<_>, String>>()?;
-    let measured = file["measured"].as_array().into_iter().flatten().map(timed).collect::<std::result::Result<Vec<_>, String>>()?;
-    StepCosts::of(&shapes, &measured)
+    sparkplug_spec::engine::step_costs(&text).map_err(|e| format!("{path}: {e}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::Parser;
-    use serde_json::json;
+    use serde_json::{json, Value};
     use sparkplug_core::arch::Drafter;
 
     #[derive(Debug, Parser)]
@@ -289,20 +264,12 @@ mod tests {
         let mut timed = step_sim();
         timed["measured"] = json!([{"streams": 1, "window": 3, "drafts": 2, "ms": 17.94, "load": "2–5", "source": "docs/PERF_LEDGER.md"}]);
         assert!((of(&timed).unwrap().program_ms(1, 3, Drafter::Draft(2)) - 17.94).abs() < 1e-9);
-        // The command line says what is wrong with a file.
-        let refused = |change: fn(&mut Value)| {
-            let mut file = step_sim();
-            change(&mut file);
-            of(&file).unwrap_err().to_string()
-        };
-        assert!(refused(|f| f["format"] = json!("sparkplug-step-costs/2")).contains("not a table of step costs"));
-        assert!(refused(|f| f["unit"] = json!("us")).contains("not a table of step costs"));
-        assert!(refused(|f| drop(f["steps"].as_array_mut().unwrap().remove(0))).contains("no step of 1 streams with windows of 1 rows"));
-        assert!(refused(|f| f["steps"][3]["off"] = json!("fast")).contains("\"off\" is not a number"));
-        assert!(refused(|f| f["steps"][3]["draft"] = json!([1.0, null])).contains("\"draft\" is not a list of ms"));
-        assert!(refused(|f| f["measured"] = json!([{"streams": 1, "window": 3, "ms": 17.94}])).contains("\"drafts\" is not a count"));
+        // The command line says which file is wrong, and what is wrong with it.
+        timed["unit"] = json!("us");
+        let refused = of(&timed).unwrap_err().to_string();
+        assert!(refused.contains("costs.json: not a table of step costs"), "{refused}");
         std::fs::write(&path, "{").unwrap();
-        assert!(given(&["--step-costs", path.to_str().unwrap()]).unwrap_err().to_string().contains("costs.json: EOF"));
+        assert!(given(&["--step-costs", path.to_str().unwrap()]).unwrap_err().to_string().contains("costs.json: byte 1: expected"));
         assert!(given(&["--step-costs", "no-such-file.json"]).unwrap_err().to_string().contains("cannot read \"no-such-file.json\""));
     }
 

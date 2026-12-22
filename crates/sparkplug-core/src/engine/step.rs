@@ -807,7 +807,7 @@ impl Runner {
 
     /// What the K of the next programs goes by.
     fn rule(&self) -> KRule {
-        KRule { full: self.full_k, rows: self.step_rows, costs: self.costs.clone().unwrap_or_default(), programs: self.programs, floor: 0.0 }
+        KRule { full: self.full_k, rows: self.step_rows, costs: self.costs.clone().unwrap_or_default(), programs: self.programs, floor: 0.0, mtp: 0 }
     }
 
     /// Gives the request a host drafter, if the engine has them and the request takes what they draft. It
