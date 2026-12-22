@@ -3,9 +3,9 @@
 //!
 //! `SPARKPLUG_BENCH_K=0,1,2,auto` makes K an axis of the decode suite. The suite then runs once for
 //! each, as sections `decode-k0`, `decode-k1` and so on: in process on an engine opened as `--mtp-k`
-//! would open it, over HTTP with the K in every request (`x_mtp_k`). A request cannot ask for the
-//! engine's choice, it gets that by naming no K. So `auto` is refused where nothing says that the engine
-//! chooses: a section called `auto` that ran at K = 2 would mislead.
+//! and `--k-policy` would open it, over HTTP with the K in every request (`x_mtp_k`). A request cannot
+//! ask for the engine's choice, it gets that by naming no K. So `auto` is refused where the engine does
+//! not choose: a section called `auto` that ran at K = 2 would mislead.
 //!
 //! The speed gates promise a rate, not a K. They are judged at K = 2, and at the engine's choice where
 //! it makes one, because that is what its users get.
@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 
 use crate::cli::EngineArgs;
 use crate::fail::{Fail, Result, USAGE};
+use crate::wire::drafter::KPolicyArg;
 
 /// The environment variable that names the axis.
 pub const AXIS: &str = "SPARKPLUG_BENCH_K";
@@ -32,18 +33,25 @@ pub enum K {
 }
 
 impl K {
-    /// `--mtp-k` as this command was given it. This and [`K::configure`] are all that knows the flag's
-    /// type: an engine that chooses changes them and nothing else here.
+    /// What `--mtp-k` and `--k-policy` of this command come to: a bench runs the K it is given unless told
+    /// otherwise. This and [`K::configure`] are all that knows the two flags here.
     pub fn of(e: &EngineArgs) -> K {
-        K::Fixed(e.mtp_k)
+        match e.drafts.k_policy {
+            Some(KPolicyArg::Auto) if e.mtp_k > 0 => K::Auto,
+            _ => K::Fixed(e.mtp_k),
+        }
     }
 
-    /// Gives an engine this K. The engine of this build takes a number.
+    /// Gives an engine this K. Its own choice goes up to the `--mtp-k` of `e`.
     pub fn configure(self, e: &mut EngineArgs) -> Result<()> {
-        match self {
-            K::Fixed(k) => e.mtp_k = k,
-            K::Auto => return Err(Fail::new(USAGE, format!("{AXIS}: this engine drafts at the K it is given and chooses none, so there is no `auto`"))),
-        }
+        e.drafts.k_policy = Some(match self {
+            K::Fixed(k) => {
+                e.mtp_k = k;
+                KPolicyArg::Fixed
+            }
+            K::Auto if e.mtp_k == 0 => return Err(Fail::new(USAGE, format!("{AXIS}: --mtp-k 0 leaves the engine nothing to choose, so there is no `auto`"))),
+            K::Auto => KPolicyArg::Auto,
+        });
         Ok(())
     }
 
@@ -197,6 +205,28 @@ mod tests {
         let of = |axis: &str| gated_of(&parse(axis).unwrap());
         assert_eq!([of("0,1,2,auto"), of("0,1,2"), of("1,0"), of("1")], [Some(K::Auto), Some(GATE_K), Some(K::Fixed(0)), None]);
         assert_eq!([K::Fixed(0), K::Fixed(1), GATE_K, K::Auto].map(K::is_gated), [false, false, true, true]);
+    }
+
+    /// The two flags and a K are the same thing said twice, and one K does not leave anything to the next.
+    #[test]
+    fn an_engine_gets_the_k_it_is_configured_with() {
+        use clap::Parser;
+        let given = |flags: &[&str]| match crate::cli::Cli::parse_from([&["sparkplug", "bench", "x.splug"], flags].concat()).command {
+            crate::cli::Command::Bench(a) => a.engine,
+            other => panic!("{other:?}"),
+        };
+        let auto = ["--k-policy", "auto"];
+        assert_eq!([given(&[]), given(&auto), given(&["--k-policy", "fixed", "--mtp-k", "1"])].map(|e| K::of(&e)), [GATE_K, K::Auto, K::Fixed(1)]);
+        assert_eq!(K::of(&given(&["--k-policy", "auto", "--mtp-k", "0"])), K::Fixed(0));
+        for k in [K::Fixed(0), K::Fixed(1), GATE_K, K::Auto] {
+            for own in [&[][..], &auto] {
+                let mut e = given(own);
+                k.configure(&mut e).unwrap();
+                assert_eq!(K::of(&e), k, "{own:?}");
+            }
+        }
+        let e = K::Auto.configure(&mut given(&["--mtp-k", "0"])).unwrap_err();
+        assert!(e.code == USAGE && e.message.contains("--mtp-k 0 leaves the engine nothing to choose"), "{}", e.message);
     }
 
     #[test]

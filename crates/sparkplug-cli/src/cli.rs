@@ -202,7 +202,8 @@ pub struct EngineArgs {
     /// Tokens per slot; 64 ≤ N ≤ 524,288, multiple of 64.
     #[arg(long, env = "SPARKPLUG_MAX_CONTEXT", default_value_t = 131_072, value_parser = clap::value_parser!(u32).range(64..))]
     pub max_context: u32,
-    /// Default K (draft tokens per step); 0 is exact decode without the drafter. Above 2 a slot
+    /// Default K (draft tokens per step), the most of them where `--k-policy` is `auto`; 0 is exact
+    /// decode without the drafter. Above 2 a slot
     /// keeps a state ring of K + 2 entries, and a step program its 24 rows: K drafts a slot for up
     /// to 24 ÷ (1 + K) of them. The tokens are the same at every K.
     #[arg(long, env = "SPARKPLUG_MTP_K", default_value_t = 2, value_parser = clap::value_parser!(u8).range(0..=7))]
@@ -239,10 +240,13 @@ pub struct EngineArgs {
     /// after the other. The tokens are the same either way.
     #[arg(long, env = "SPARKPLUG_STEP_BATCH", default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..=8))]
     pub step_batch: u32,
-    /// The most slots a step program makes `--mtp-k` drafts for; a larger one makes one draft a
-    /// slot, which is faster (ADR-003). The tokens are the same either way.
+    /// With `--k-policy fixed`, and for requests that name their K: the most slots a step program makes
+    /// so many drafts for; a larger one makes one draft a slot, which is faster (ADR-003). The tokens are
+    /// the same either way.
     #[arg(long, env = "SPARKPLUG_MTP_FULL_BATCH", default_value_t = SPK_FULL_K_ENTRIES, value_parser = clap::value_parser!(u32).range(0..=8))]
     pub mtp_full_batch: u32,
+    #[command(flatten)]
+    pub drafts: crate::wire::drafter::DraftArgs,
     /// Audit every N-th screened step against the full head (0: never); a step that disagrees is
     /// finished from the full logits and counted as a host step.
     #[arg(long, env = "SPARKPLUG_HEAD_AUDIT", default_value_t = 0)]

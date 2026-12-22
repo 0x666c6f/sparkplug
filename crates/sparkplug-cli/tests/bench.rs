@@ -352,9 +352,21 @@ fn bench_decode_over_k_measures_each_on_an_engine_of_its_own() {
     assert_eq!((r["k"].is_null(), r["mode"].as_str()), (true, Some("mixed")), "there is no one K to name at the top");
     assert_eq!(std::fs::read_to_string(&trace).unwrap().lines().filter(|l| l.contains("\"type\":\"request\"")).count(), 2, "the first engine's");
 
+    // The engine's own choice, up to the command's `--mtp-k` and not to the K of the section before.
+    let o = bench_over_k("0,auto", &with_reports);
+    assert_eq!(code(&o), 4, "{}\n{}", stdout(&o), stderr(&o));
+    let r = json(&report);
+    let auto = &r["suites"]["decode-kauto"];
+    assert_eq!((auto["k"].as_str(), r["suites"]["decode-k0"]["k"].as_u64()), (Some("auto"), Some(0)), "{}", r["suites"]);
+    assert!(auto["mtp"]["drafted"][0].as_u64().unwrap() > 0, "{}", auto["mtp"]);
+    assert!(stderr(&o).contains("gate G-D1") && !stderr(&o).contains("gate G-D0"), "{}", stderr(&o));
+
     // What no engine here would run is refused before one is opened.
+    let mut none = args.clone();
+    none.extend(["--mtp-k", "0"]);
+    let o = bench_over_k("0,auto", &none);
+    assert!(code(&o) == 2 && stderr(&o).contains("leaves the engine nothing to choose") && stdout(&o).is_empty(), "{}\n{}", stdout(&o), stderr(&o));
     for (axis, suite, says) in [
-        ("auto", "decode", "this engine drafts at the K it is given and chooses none"),
         ("2,3", "decode", "SPARKPLUG_BENCH_K=2,3: `3` is not one of 0 to 2, or auto"),
         ("2,2", "all", "2 is there twice"),
         ("0,2", "soak", "it goes with --suite decode or all, not soak"),
@@ -370,7 +382,7 @@ fn bench_over_http_asks_a_server_for_every_k() {
     let dir = tempfile::tempdir().unwrap();
     let report = dir.path().join("k.json");
     // The real server, whose own K is 2: each request got the K it named, by the server's own counters.
-    let srv = Server::start(&[]);
+    let srv = Server::start(&["--k-policy", "fixed"]);
     let ask = |axis: &str| bench_over_k(axis, &["--url", &srv.addr, "--suite", "decode", "--max-tokens", "8", "--passes", "1", "--report", s(&report)]);
     let o = ask("0,1,2");
     assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
@@ -558,8 +570,10 @@ fn bench_over_http_records_the_k_a_sparkplug_server_drafted_at() {
     let zero = measure(&["--mtp-k", "0"]);
     assert_eq!((zero["k"].as_u64(), zero["mode"].as_str(), zero["mtp"]["drafted"].to_string()), (Some(0), Some("lossless_k0"), "[0,0]".into()));
     // Without telemetry its counters stand still: that is not K = 0, and the K it names is all there is.
-    let silent = measure(&["--no-telemetry"]);
+    let silent = measure(&["--no-telemetry", "--k-policy", "fixed"]);
     assert_eq!((silent["k"].as_u64(), silent.get("mtp").is_none()), (Some(2), true), "{}", silent["mtp"]);
+    // Where the engine picks K it names none.
+    assert!(measure(&["--no-telemetry"])["k"].is_null());
 }
 
 #[test]

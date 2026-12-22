@@ -364,7 +364,12 @@ fn verify_payload_catches_a_damaged_payload_that_a_normal_start_does_not_read() 
 
 /// The answer to one chat request, and how many tokens of its prompt came from the prefix cache.
 fn chat(srv: &Server, text: &str) -> (Value, u64) {
-    let body = json!({"model": "nemochonk-nano", "max_tokens": 24, "temperature": 0, "messages": [{"role": "user", "content": text}]}).to_string();
+    chat_with(srv, json!({"max_tokens": 24, "messages": [{"role": "user", "content": text}]}))
+}
+
+fn chat_with(srv: &Server, mut request: Value) -> (Value, u64) {
+    (request["model"], request["temperature"]) = (json!("nemochonk-nano"), json!(0));
+    let body = request.to_string();
     let mut c = TcpStream::connect(&srv.addr).unwrap();
     c.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     let head = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: application/json";
@@ -374,6 +379,38 @@ fn chat(srv: &Server, text: &str) -> (Value, u64) {
     let answer: Value = serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1).unwrap_or_else(|e| panic!("{e}: {answer}"));
     let cached = answer["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or_else(|| panic!("{answer}"));
     (answer["choices"][0]["message"].clone(), cached)
+}
+
+/// `--k-policy`, `--step-costs`, `--host-drafter` and `--host-drafts` (ADR-003): who drafts, and how much,
+/// changes the steps of an answer and not the answer. `/v1/models` says whether there is one K.
+#[test]
+fn whoever_drafts_the_answer_is_the_same() {
+    let text = "one two three four five six seven eight nine ten ".repeat(6);
+    let ask = |srv: &Server, more: Value| {
+        let mut q = json!({"max_tokens": 120, "messages": [{"role": "user", "content": text}]});
+        q.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let mut message = chat_with(srv, q).0;
+        // The id of a tool call is drawn for each answer.
+        message.get_mut("tool_calls").and_then(Value::as_array_mut).into_iter().flatten().for_each(|call| call["id"] = Value::Null);
+        message
+    };
+    let mut answers = vec![];
+    for (flags, stated) in [
+        (&["--k-policy", "fixed"][..], json!(2)),
+        (&[], json!("auto")),
+        (&["--mtp-k", "0"], json!(0)),
+        (&["--host-drafter", "hybrid", "--step-costs", "row=0.1"], json!("auto")),
+        (&["--host-drafter", "hybrid", "--host-drafts", "3", "--k-policy", "fixed", "--mtp-k", "1"], json!(1)),
+    ] {
+        let srv = Server::start(flags);
+        let models: Value = serde_json::from_str(&srv.get("/v1/models").1).unwrap();
+        assert_eq!(models["data"][0]["x_sparkplug"]["mtp_k"], stated, "{flags:?}");
+        answers.push(ask(&srv, json!({"x_mtp_k": 0, "x_cache": "bypass"})));
+        answers.push(ask(&srv, json!({"x_cache": "bypass"})));
+        // By now the text is in the prefix cache, and a request that names its K has it.
+        answers.push(ask(&srv, json!({"x_mtp_k": 1})));
+    }
+    assert!(answers.iter().all(|a| *a == answers[0]), "{answers:#?}");
 }
 
 /// `--ssd-cache` (ADR-008): what a server had in its prefix cache when it was stopped is there for

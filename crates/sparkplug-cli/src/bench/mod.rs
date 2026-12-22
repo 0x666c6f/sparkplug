@@ -104,10 +104,11 @@ fn config(a: &BenchArgs, axis: &[K]) -> Value {
         "checkpoint_budget": a.checkpoint_budget, "no_cold_disk": a.no_cold_disk, "serve_args": a.serve_args,
         "k": (!axis.is_empty()).then(|| axis.iter().map(|k| k.json()).collect::<Vec<_>>()),
         "engine": {
-            "backend": name_of(&e.backend), "profile": e.runtime_profile.name(), "max_context": e.max_context, "mtp_k": K::of(e).json(),
+            "backend": name_of(&e.backend), "profile": e.runtime_profile.name(), "max_context": e.max_context, "mtp_k": e.mtp_k,
             "residency": e.residency.name(), "mlock": name_of(&e.mlock),
             "serial_start": e.serial_start, "router_min_k": e.router_min_k, "router_cum_mass": e.router_cum_mass,
             "router_unpruned_blocks": e.router_unpruned_blocks, "no_router_pruning": e.no_router_pruning, "no_head_screen": e.no_head_screen, "no_draft_screen": e.no_draft_screen, "no_dual_stream": e.no_dual_stream, "step_batch": e.step_batch, "mtp_full_batch": e.mtp_full_batch,
+            "drafts": e.drafts.argv(),
             "head_audit": e.head_audit, "no_telemetry": e.no_telemetry, "precapture": name_of(&e.precapture),
         },
     })
@@ -139,7 +140,8 @@ fn off_default(e: &EngineArgs, own: &[&str], more: &[(&'static str, bool)]) -> O
         ("--precapture", e.precapture == PrecaptureArg::None),
         ("--no-telemetry", e.no_telemetry),
     ];
-    let changed: Vec<&str> = engine.iter().chain(more).filter(|(flag, changed)| *changed && !own.contains(flag)).map(|x| x.0).collect();
+    let drafts = e.drafts.changed();
+    let changed: Vec<&str> = engine.iter().chain(&drafts).chain(more).filter(|(flag, changed)| *changed && !own.contains(flag)).map(|x| x.0).collect();
     (!changed.is_empty()).then(|| format!("the gate is measured at the default configuration, and this run changed {}", changed.join(", ")))
 }
 
@@ -192,8 +194,7 @@ fn check_axis(a: &BenchArgs, axis: &[K]) -> Result<()> {
         let server = Remote::connect(a)?;
         axis.iter().try_for_each(|k| server.takes(*k))
     } else {
-        let mut engine = a.engine.clone();
-        axis.iter().try_for_each(|k| k.configure(&mut engine))
+        axis.iter().try_for_each(|k| k.configure(&mut a.engine.clone()))
     }
 }
 
@@ -207,6 +208,8 @@ fn decode_over(a: &mut BenchArgs, axis: &[K], temperature: f32, name: &str, emit
     let (own, gated, mut side_by_side) = (a.engine.clone(), k::gated_of(axis), vec![]);
     for k in axis {
         if a.url.is_none() {
+            // The engine's choice goes up to the command's own `--mtp-k`, not to the K before it.
+            a.engine.mtp_k = own.mtp_k;
             k.configure(&mut a.engine)?;
         }
         let mut s = decode::run(a, Some(*k), temperature, &format!("{name}-k{k}"))?;

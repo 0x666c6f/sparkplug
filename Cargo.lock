@@ -800,6 +800,7 @@ dependencies = [
  "sparkplug-models",
  "sparkplug-otlp",
  "sparkplug-server",
+ "sparkplug-spec",
  "sparkplug-ssd-cache",
  "tempfile",
  "tokio",

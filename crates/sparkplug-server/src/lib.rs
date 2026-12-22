@@ -98,7 +98,8 @@ pub struct ServerConfig {
     /// Hex of the artifact UUID (`system_fingerprint`, `/v1/models`).
     pub artifact_uuid: String,
     pub residency: String,
-    pub mtp_k: u8,
+    /// The K of a request that names none (`/v1/models`); `None` where the engine picks it for every step.
+    pub mtp_k: Option<u8>,
     /// `TCP_NODELAY` on every accepted connection (default on; `--no-tcp-nodelay` turns it off).
     pub tcp_nodelay: bool,
     /// `--max-concurrency` as configured (reported by `/healthz` and `/v1/models`).
@@ -142,7 +143,7 @@ impl Default for ServerConfig {
             max_body_bytes: 32 << 20,
             artifact_uuid: String::new(),
             residency: "host".into(),
-            mtp_k: 0,
+            mtp_k: Some(0),
             tcp_nodelay: true,
             max_concurrency: sparkplug_core::engine::DEFAULT_MAX_CONCURRENCY,
             default_temperature: 1.0,
@@ -477,7 +478,7 @@ fn model_json(s: &AppState, name: &str) -> Value {
         "id": name, "object": "model", "created": chat::unix_now(), "owned_by": "sparkplug",
         "max_model_len": info.max_context,
         "x_sparkplug": {"arch": info.arch.name(), "recipe": info.recipe.name(), "artifact_uuid": cfg.artifact_uuid,
-                        "mtp_k": cfg.mtp_k, "residency": cfg.residency, "max_concurrency": cfg.max_concurrency,
+                        "mtp_k": cfg.mtp_k.map_or(json!("auto"), |k| json!(k)), "residency": cfg.residency, "max_concurrency": cfg.max_concurrency,
                         "runtime_profile": info.runtime_profile.resolved.name(),
                         "runtime_profile_requested": info.runtime_profile.requested.name()}
     })

@@ -57,6 +57,9 @@ WAIVED = {
     "the_published_file_is_what_the_inventory_says",
     "the_real_drafter_grafts_and_loads_exactly",
     "the_real_scales_are_the_reference_exporter_s",
+    # `#[ignore]`: they sort whole vocabularies, thousands of them or against the clock: for a release build.
+    "h10_host_sampler_timings",
+    "h9_whole_vocabularies_are_sampled_as_with_a_sort",
     # They skip unless a variable names the directory they need: the CUDA toolkit's, or that drafter's headers.
     "inventory::tests::the_real_headers_match_when_given",
     "l2hint::tests::nvcc_compiles_the_blueprint_header",

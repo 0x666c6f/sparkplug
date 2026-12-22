@@ -13,6 +13,7 @@ mod residency;
 mod run;
 mod serve;
 mod startup;
+mod wire;
 
 use std::io::IsTerminal;
 use std::process::ExitCode;

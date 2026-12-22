@@ -30,20 +30,23 @@ need the device.
   (`apt install libibverbs-dev`), and no adapter.
 - Some tests read files that were released with a model: `NEED_MODEL_FILES` in `cpu_suite.py`. A machine
   without them passes `--no-model-files`; those tests may then skip, and are listed.
-- Eight tests need what no CI machine is given: `WAIVED` in `cpu_suite.py`. They are listed in every run, and
+- Ten tests need what no CI machine is given: `WAIVED` in `cpu_suite.py`. They are listed in every run, and
   run by hand ([below](#waived-tests)).
 - No other test may skip. A test that is waived or needs a file is named, never a whole file or crate.
 - The judge has its own tests, [test_cpu_suite.py](test_cpu_suite.py). The `test` stage runs them first.
 
 ### Waived tests
 
-They came with the EAGLE-3 and dual-stream crates; a tree without those has none of them.
+All but the two of `sampling.rs` came with the EAGLE-3 and dual-stream crates; a tree without those has none of
+them.
 
 | Tests | Need | Run by hand |
 |---|---|---|
 | Four in `sparkplug-eagle3/tests/real_checkpoint.rs` | the published 220 MB drafter; one also `SPARKPLUG_NEMOCHONK_DIR`, the checkpoint | `cargo test --release -p sparkplug-eagle3 --test real_checkpoint -- --ignored` |
 | One in `sparkplug-cli/tests/eagle3_graft.rs` | the same drafter | `cargo test --release -p sparkplug-cli --test eagle3_graft -- --ignored` |
 | `the_real_headers_match_when_given` | a directory with the JSON header of each published drafter file, as `<name>.header.json` | `SPARKPLUG_EAGLE3_HF_HEADERS=<dir> cargo test -p sparkplug-eagle3 the_real_headers` |
+| `h9_whole_vocabularies_…` in `sparkplug-models/tests/sampling.rs` | a release build: it sorts 2,000 whole vocabularies | `cargo test --release -p sparkplug-models --test sampling h9 -- --ignored` |
+| `h10_host_sampler_timings`, there as well: a timing aid | a release build and a quiet core | `taskset -c 7 cargo test --release -p sparkplug-models --test sampling h10 -- --ignored --nocapture` |
 | `ptxas_accepts_every_generated_form`, `nvcc_compiles_the_blueprint_header` | the CUDA toolkit, no device | `SPARKPLUG_CUDA_BIN=/usr/local/cuda/bin cargo test -p sparkplug-dualstream l2hint` |
 
 ## Where it runs

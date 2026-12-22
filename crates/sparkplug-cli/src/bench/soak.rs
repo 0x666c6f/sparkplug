@@ -39,6 +39,7 @@ use super::{off_default, Rng, DEFAULT_CHECKPOINT_BUDGET, DEFAULT_CONCURRENCY, WO
 use crate::cli::BenchArgs;
 use crate::fail::{Fail, Result, USAGE};
 use crate::model::{self, PoolArgs};
+use crate::wire::drafter::KPolicyArg;
 
 /// G-S1 is a soak of this length at the default configuration.
 const GATE_DURATION_S: u64 = 1800;
@@ -801,6 +802,7 @@ fn local(a: &BenchArgs, ledger: &Ledger, duration: Duration) -> Result<Measured>
         queue_capacity: QUEUE_CAPACITY,
         max_prefill_rows: 8192,
         interleaved_prefill_rows: DEFAULT_INTERLEAVED_PREFILL_ROWS,
+        k_policy: KPolicyArg::Fixed,
         profile: false,
         verify_payload: false,
     };
@@ -858,7 +860,7 @@ fn local(a: &BenchArgs, ledger: &Ledger, duration: Duration) -> Result<Measured>
     extra.insert("queue_capacity".into(), json!(QUEUE_CAPACITY));
     extra.insert("long_prompt_tokens".into(), json!(long_tokens));
     let notes = vec![format!("in-process: {clients} clients on an engine of {mc} slots and a queue of {QUEUE_CAPACITY}; long prompts of {long_tokens} tokens")];
-    Ok(Measured { info, mode, k: Some(k), clients, samples, plan_bytes: Some(m.state_plan_bytes), extra, notes })
+    Ok(Measured { info, mode, k, clients, samples, plan_bytes: Some(m.state_plan_bytes), extra, notes })
 }
 
 // ---------------------------------------------------------------------------------------------

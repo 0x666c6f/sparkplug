@@ -87,10 +87,14 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--served-model-name NAME…` | `nemochonk-nano` | names accepted in the `model` field and listed by `/v1/models`, one word each; repeatable (the baseline serves `spark` and `nemochonk-nano`) |
 | `--api-key KEY` | none | if set, requests need `Authorization: Bearer KEY`; visible ASCII, not empty |
 | `--max-context N` | `131072` | tokens per slot; 64 ≤ N ≤ 524,288, multiple of 64 |
-| `--mtp-k N` | `2` | default K, 0 ≤ N ≤ 7; 0 is exact decode without the drafter. The tokens are the same at every K. Above 2 every slot keeps a state ring of N + 2 entries of 28.4 MB instead of 4, and a program of B slots makes at most 24 ÷ B − 1 drafts for each. The MTP drafter is fastest at 2 ([M2_NOTES.md](M2_NOTES.md) §12) |
+| `--mtp-k N` | `2` | default K, 0 ≤ N ≤ 7, and the most drafts of a step where `--k-policy` is `auto`; 0 is exact decode without the drafter. The tokens are the same at every K. Above 2 every slot keeps a state ring of N + 2 entries of 28.4 MB instead of 4, and a program of B slots makes at most 24 ÷ B − 1 drafts for each. The MTP drafter is fastest at 2 ([M2_NOTES.md](M2_NOTES.md) §12) |
 | `--max-concurrency N` | `8` | requests decoded at once, 1 ≤ N ≤ 16 ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised); 1 = the B = 1 fast path only |
 | `--step-batch N` | `8` | the most decoding slots one step program advances together, 1 ≤ N ≤ 8; 1 = a program per slot, one after the other. The tokens are the same either way. Also on `run` and `bench` |
-| `--mtp-full-batch N` | `3` | the most slots of a step program that makes `--mtp-k` drafts for each, 0 ≤ N ≤ 8; a larger one makes one draft a slot, which is faster (ADR-003). The tokens are the same either way. Also on `run` and `bench` |
+| `--k-policy auto\|fixed` | `auto`; `fixed` on `run` and `bench` | who picks how many drafts a step verifies: the engine, for each step program, by what a row brings and costs ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md)), or nobody. A request that names its K (`x_mtp_k`) has that one. The tokens are the same either way |
+| `--step-costs NAME=MS,…` | a GB10's | what a step takes on this machine, for `--k-policy auto`: any of `pass`, `row`, `batch`, `entry`, `draft`, `draft-entry` (ADR-003). Also on `run` and `bench` |
+| `--mtp-full-batch N` | `3` | with `--k-policy fixed`, and for requests that name their K: the most slots of a step program that makes so many drafts for each, 0 ≤ N ≤ 8; a larger one makes one draft a slot, which is faster (ADR-003). The tokens are the same either way. Also on `run` and `bench` |
+| `--host-drafter off\|hybrid` | `off` | `hybrid`: where a request's text repeats itself, the host drafts the rest of the repetition ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.4). The tokens are the same either way. Also on `run` and `bench` |
+| `--host-drafts N` | `7` with a host drafter | the most drafts of a window that the host writes, 1 ≤ N ≤ 7: the host drafter's, and the text a response format leaves no choice about. Beyond 2, every slot keeps a state ring of N + 2 entries of 28.4 MB instead of 4. Also on `run` and `bench` |
 | `--slots N` | `--max-concurrency` | slots in the prefix cache, including the ones active requests hold; active requests ≤ min(max-concurrency, slots) |
 | `--checkpoint-budget SIZE` | `4GiB` | bytes for GDP checkpoints |
 | `--ssd-cache DIR` | none | continue the prefix cache on an SSD, in `DIR` ([ADR-008](ADRs/ADR-008-ssd-prefix-cache.md)): a conversation resumes after a restart. A directory that cannot be used exits 6. Also `SPARKPLUG_SSD_CACHE`, and on `run` and `bench` |
@@ -171,7 +175,7 @@ One-shot generation in the terminal, through the same engine and the same chat t
 | `--json` | off | print one JSON object: `text`, `reasoning`, `tool_calls`, `token_ids`, `usage`, `timings` (with `mode`, `runtime_profile`, `mean_a`, `cache`, `itl_us`) |
 | `--stats` | off | print the runtime profile, TTFT, decode tok/s, mode tag, `mean_a`, ITL p50/p95/p99, acceptance rate and cached tokens to stderr |
 | `--trace-out FILE.jsonl` | none | JSONL flight recorder, as `serve` |
-| `--backend`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--head-audit`, `--no-draft-screen`, `--no-dual-stream` | as `serve` | |
+| `--backend`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--host-drafter`, `--host-drafts`, `--head-audit`, `--no-draft-screen`, `--no-dual-stream` | as `serve` | |
 | `--no-telemetry` | off | as `serve` |
 | `--max-context`, `--residency`, `--mlock`, `--no-head-screen`, `--profile`, router flags | as `serve` | |
 
@@ -217,7 +221,7 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 | `--trace-out FILE.jsonl` | none | JSONL flight record of the run, as `serve` |
 | `--compare FILE.json` | none | print deltas against a saved report |
 | `--gate` | off | exit 8 if any gate of the selected suites fails; exit 4 when the backend cannot be judged (the reference backend) |
-| `--backend`, `--max-context`, `--residency`, `--mlock`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--head-audit`, `--no-head-screen`, `--no-draft-screen`, `--no-dual-stream`, `--no-telemetry`, router flags | as `serve` | |
+| `--backend`, `--max-context`, `--residency`, `--mlock`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--host-drafter`, `--host-drafts`, `--head-audit`, `--no-head-screen`, `--no-draft-screen`, `--no-dual-stream`, `--no-telemetry`, router flags | as `serve` | |
 
 | Suite | Protocol | Reports |
 |---|---|---|
@@ -619,13 +623,14 @@ second `[TOOL_CALLS]` is emitted.
   "id": "nemochonk-nano", "object": "model", "created": 1797724800, "owned_by": "sparkplug",
   "max_model_len": 131072,
   "x_sparkplug": {"arch": "nemochonk_nano", "recipe": "w25-int4-mxfp8",
-                  "artifact_uuid": "3f9a1c2e-…", "mtp_k": 2, "residency": "registered",
+                  "artifact_uuid": "3f9a1c2e-…", "mtp_k": "auto", "residency": "registered",
                   "max_concurrency": 8,
                   "runtime_profile": "moe", "runtime_profile_requested": "auto"}
 }]}
 ```
 
-One entry per served model name; all entries describe the same artifact. `runtime_profile` is the
+One entry per served model name; all entries describe the same artifact. `mtp_k` is the K of a request that
+names none: a number, or `"auto"` where the engine picks it for every step (`--k-policy`). `runtime_profile` is the
 profile the engine runs, `runtime_profile_requested` what `--profile` asked for
 ([ADR-011](ADRs/ADR-011-dual-runtime-profiles-moe-dense.md)).
 

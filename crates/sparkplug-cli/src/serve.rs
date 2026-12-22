@@ -19,6 +19,7 @@ use tokio::signal::unix::{signal, Signal, SignalKind};
 use crate::cli::{ReasoningEffortArg, ReasoningFieldArg, ServeArgs, StreamGranularityArg};
 use crate::fail::{Fail, Result, DEVICE_FAULT, IO, OK, UNCLASSIFIED, USAGE};
 use crate::model::{self, Loaded, PoolArgs};
+use crate::wire::drafter::{stated_k, KPolicyArg};
 
 /// Connections the kernel completes before the server accepts them.
 const BACKLOG: u32 = 1024;
@@ -139,6 +140,7 @@ pub fn run(a: ServeArgs) -> Result<u8> {
         queue_capacity: a.queue_capacity,
         max_prefill_rows: a.max_prefill_rows,
         interleaved_prefill_rows: a.interleaved_prefill_rows,
+        k_policy: KPolicyArg::Auto,
         profile: false,
         verify_payload: a.verify_payload,
     };
@@ -157,7 +159,8 @@ pub fn run(a: ServeArgs) -> Result<u8> {
     if a.warmup {
         warm_up(&m)?;
     }
-    let cfg = ServerConfig { artifact_uuid: m.uuid_hex.clone(), residency: m.residency.into(), mtp_k: m.engine.info().effective_k(a.engine.mtp_k), ..cfg };
+    let mtp_k = stated_k(m.engine.config(), m.engine.info().effective_k(a.engine.mtp_k));
+    let cfg = ServerConfig { artifact_uuid: m.uuid_hex.clone(), residency: m.residency.into(), mtp_k, ..cfg };
     let state = sparkplug_server::AppState::new(m.engine.clone(), Arc::new(m.tokenizer.clone()), cfg);
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| Fail::new(UNCLASSIFIED, format!("tokio runtime: {e}")))?;
     let grace = Duration::from_secs(a.shutdown_grace);

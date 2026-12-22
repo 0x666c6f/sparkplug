@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 use sparkplug_core::backend::{Backend, SpkSlotView, SpkStepCtl, SPK_MAX_ENTRIES, SPK_STEP_ROWS};
-use sparkplug_core::engine::{resolve_runtime_profile, HostDraftConfig};
+use sparkplug_core::engine::{resolve_runtime_profile, EngineConfig};
 use sparkplug_core::ids::ArchId;
 use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::speculation::{program_rows, Operands};
@@ -27,6 +27,7 @@ use sparkplug_format::tables::SECTION_HOT;
 use crate::cli::{BackendChoice, DoctorArgs, EngineArgs, Mlock, ServeArgs};
 use crate::fail::{Fail, Result, DEVICE_UNSUPPORTED, INVALID_ARTIFACT, IO, OK, OUT_OF_MEMORY, USAGE};
 use crate::model;
+use crate::wire::drafter::KPolicyArg;
 
 /// `29.61 GiB`, `3.2 MiB`.
 fn size(bytes: u64) -> String {
@@ -420,7 +421,9 @@ impl Plan {
         let (entries, max_program_rows) = m.step;
         let entries = a.engine.step_batch.min(entries).clamp(1, a.max_concurrency.min(slots).max(1));
         // The largest window: the MTP drafter's or the host's.
-        let k = spec.max_k.max(HostDraftConfig::default().max_k.min(spec.max_window_k));
+        let mut cfg = EngineConfig::default();
+        a.engine.drafts.configure(&mut cfg, KPolicyArg::Auto);
+        let k = spec.max_k.max(cfg.host_drafts.max_k.min(spec.max_window_k));
         let limits = Limits { max_prefill_rows: a.max_prefill_rows, max_step_rows: 1 + k as u32, max_step_entries: entries, max_program_rows, max_context };
         let control = entries as u64 * (SpkStepCtl::BYTES + SpkSlotView::BYTES) as u64 + (a.max_prefill_rows as u64 + 1) * 4 + 16;
         Plan {
@@ -586,7 +589,7 @@ pub fn run(a: DoctorArgs) -> Result<u8> {
 mod tests {
     use super::*;
     use clap::Parser;
-    use sparkplug_core::engine::{Engine, EngineConfig, EngineParts, HeadConfig};
+    use sparkplug_core::engine::{Engine, EngineParts, HeadConfig};
     use sparkplug_core::testing::SharedBackend;
     use sparkplug_core::{HostStatePool, PoolConfig};
     use sparkplug_format::fixture;
@@ -653,6 +656,7 @@ mod tests {
             &["--max-context", "1000", "--slots", "3", "--step-batch", "2", "--max-prefill-rows", "100", "--checkpoint-budget", "1MiB"],
             &["--max-concurrency", "16", "--checkpoint-budget", "64MiB"],
             &["--mtp-k", "7", "--max-context", "1024"],
+            &["--host-drafter", "hybrid", "--host-drafts", "4", "--max-context", "1024"],
             &["--mtp-k", "7", "--max-context", "1024", "--max-concurrency", "16", "--step-batch", "16", "--max-prefill-rows", "64"],
         ] {
             let (a, m) = tiny(dir.path(), flags);
@@ -665,7 +669,7 @@ mod tests {
             let pool = HostStatePool::new(arch.state_geometry(), pool, backend.as_mut()).unwrap();
             let allocated = || shared.0.lock().unwrap().mem().allocated_bytes();
             assert_eq!(allocated(), plan.slots + plan.checkpoints, "the pool, {flags:?}");
-            let cfg = EngineConfig {
+            let mut cfg = EngineConfig {
                 max_context,
                 max_prefill_rows: a.max_prefill_rows,
                 max_concurrency: a.max_concurrency,
@@ -674,6 +678,7 @@ mod tests {
                 router,
                 ..Default::default()
             };
+            a.engine.drafts.configure(&mut cfg, KPolicyArg::Auto);
             let engine = Engine::open(cfg, EngineParts { arch, weights: Arc::new(m.store), backend, pool: Box::new(pool) }).unwrap();
             assert_eq!(allocated(), plan.total() - plan.weights, "the pool and the engine, {flags:?}");
             drop(engine);

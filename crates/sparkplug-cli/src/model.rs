@@ -6,7 +6,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use sparkplug_core::arch::WindowLimits;
 use sparkplug_core::backend::{Backend, DeviceCaps};
 use sparkplug_core::engine::{resolve_runtime_profile, Engine, EngineConfig, EngineParts, HeadConfig, RouterConfig};
 use sparkplug_core::ids::ArchId;
@@ -21,6 +20,7 @@ use sparkplug_ssd_cache::SsdStatePool;
 use crate::cli::{BackendChoice, EngineArgs, Mlock, Residency};
 use crate::fail::{Fail, Result, DEVICE_UNSUPPORTED, UNCLASSIFIED};
 use crate::startup::{self, Startup};
+use crate::wire::drafter::KPolicyArg;
 
 /// The parity report of `--backend shadow` (CUDA builds).
 #[cfg(feature = "cuda")]
@@ -47,6 +47,8 @@ pub struct PoolArgs {
     pub max_prefill_rows: u32,
     pub interleaved_prefill_rows: u32,
     pub max_concurrency: u32,
+    /// Who picks K unless `--k-policy` says.
+    pub k_policy: KPolicyArg,
     /// Per-launch timing (`bench --suite kernels`): one stream sync per launch.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub profile: bool,
@@ -55,8 +57,8 @@ pub struct PoolArgs {
 }
 
 impl PoolArgs {
-    /// One slot, one request at a time, the default cache policy: `run` and the in-process
-    /// single-stream suites.
+    /// One slot, one request at a time, the default cache policy, and the K it is given: `run` and the
+    /// in-process single-stream suites.
     pub fn single() -> PoolArgs {
         PoolArgs {
             slots: 1,
@@ -68,6 +70,7 @@ impl PoolArgs {
             max_prefill_rows: 8192,
             interleaved_prefill_rows: sparkplug_core::engine::DEFAULT_INTERLEAVED_PREFILL_ROWS,
             max_concurrency: 1,
+            k_policy: KPolicyArg::Fixed,
             profile: false,
             verify_payload: false,
         }
@@ -224,9 +227,7 @@ pub fn architecture(store: &MmapStore, e: &EngineArgs) -> Result<(Arc<dyn ModelA
             resolution.evidence.inferred().name()
         );
     }
-    // A request may ask for the default windows whatever `--mtp-k` says.
-    let window = WindowLimits::for_k(e.mtp_k.max(WindowLimits::V1.max_k))?;
-    let arch = sparkplug_models::model_with_window(store, &router, window)?;
+    let arch = sparkplug_models::model_with_window(store, &router, e.drafts.window(e.mtp_k)?)?;
     let max_context = e.max_context.min(arch.spec().max_context);
     Ok((arch, router, runtime_profile, max_context - max_context % 64))
 }
@@ -439,6 +440,7 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
     cfg.dual_stream = !e.no_dual_stream;
     cfg.step_batch = e.step_batch;
     cfg.full_k_batch = e.mtp_full_batch;
+    e.drafts.configure(&mut cfg, p.k_policy);
     cfg.precapture = match e.precapture {
         crate::cli::PrecaptureArg::Default => sparkplug_core::engine::Precapture::Default,
         crate::cli::PrecaptureArg::All => sparkplug_core::engine::Precapture::All,
@@ -447,7 +449,7 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
     cfg.telemetry.enabled = !e.no_telemetry;
     let uuid_hex = sparkplug_format::checksum::hex(&art.header.uuid);
     let t = Instant::now();
-    let engine = Engine::open(cfg, EngineParts { arch, weights: store.clone(), backend, pool })?;
+    let engine = Engine::open_with_drafter(cfg, EngineParts { arch, weights: store.clone(), backend, pool }, e.drafts.factory()?)?;
     let k = engine.info().effective_k(e.mtp_k);
     if k != e.mtp_k {
         tracing::info!("--mtp-k {}: this artifact and backend run K = {k}", e.mtp_k);
