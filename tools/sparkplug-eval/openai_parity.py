@@ -229,6 +229,13 @@ class Suite:
                 self.room = 1024
             return
 
+    def said_nothing(self, problem: str) -> str:
+        """An answer without a word is a failure, unless the model may say anything at all: random weights can fill it
+        with tokens that its chat format does not show."""
+        if self.judge_answers:
+            return problem
+        raise Unjudged(problem)
+
     def promise(self, problem: str) -> str:
         """A failure on a server that promises better, else a note."""
         return problem if self.exact else Note(problem)
@@ -546,7 +553,7 @@ def chat_stream(s: Suite):
     if stream.chunks.usage is not None:
         yield "usage came without stream_options.include_usage"
     if not stream.text_at:
-        yield "no chunk carried any text"
+        yield s.said_nothing("no chunk carried any text")
 
 
 @check("chat.stream_usage")
@@ -966,7 +973,7 @@ def responses_sync(s: Suite):
     response = s.respond()
     yield from response_shape(response, s.room)
     if not said(response):
-        yield "no output text"
+        yield s.said_nothing("no output text")
     if s.judge_answers and "Jupiter" not in said(response):
         yield f"the answer to a simple question is {shown(said(response))}"
 

@@ -1,0 +1,38 @@
+{
+  "title": "NemoChonk-Nano",
+  "arch": "nemochonk_nano",
+  "served_as": ["nemochonk", "spark"],
+  "recipes": {
+    "stock": {
+      "w25-int4-mxfp8": "the project's baseline (ADR-004), whose answers G-Q1 and G-Q2 are held to"
+    },
+    "reference_only": {
+      "mxfp4": "another quantization of the same weights, not the baseline's"
+    }
+  },
+  "sampling": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
+  "reasoning": {
+    "efforts": ["low", "high", "max"],
+    "default": "high",
+    "suites": "low",
+    "reply_fields": ["reasoning", "reasoning_content"]
+  },
+  "end_tokens": {"</s>": 2},
+  "markers": [
+    "<s>", "</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[TOOL_RESULTS]", "[/TOOL_RESULTS]",
+    "[TOOL_CALLS]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[ARGS]", "[CALL_ID]", "[THINK]", "[/THINK]",
+    "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]"
+  ],
+  "context": 524288,
+  "suites": {"tools": 1024, "json": 1024, "quote": 1024, "gsm8k": 1024},
+  "comparisons": {"k": true, "streams": true, "cache": true, "constraint": true},
+  "notes": [
+    "`reasoning_effort` \"none\" is sparkplug's own: it leaves the effort out of the prompt. The model's tokenizer refuses it, so no suite uses it.",
+    "sparkplug sends the reasoning as `reasoning`, or as `--reasoning-field` says."
+  ],
+  "sources": {
+    "sampling": "the model card, as docs/API_AND_CLI.md §2 cites it; also the defaults of `sparkplug serve`",
+    "reasoning": "docs/API_AND_CLI.md §6.4: tekken.json's model_settings_builder",
+    "tokens": "docs/API_AND_CLI.md §6.4 and the tokenizer's control tokens"
+  }
+}

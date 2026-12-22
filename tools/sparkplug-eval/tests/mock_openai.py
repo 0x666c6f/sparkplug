@@ -2,12 +2,14 @@
 
 It answers every endpoint the harness uses in the shapes of docs/API_AND_CLI.md §6, with a toy model that
 knows a handful of answers (the planets, the weather, a sum, a needle) and makes up words for the rest,
-always the same ones for the same request.
+always the same ones for the same request. Told to, it also knows the answers of ``suites.py``.
 
-It can also be told to misbehave. Each name in ``FAULTS`` breaks one promise of the API, so that a test can
-show that the harness notices. ``without`` takes whole features away, as an older server lacks them.
+It can also be told to misbehave. Each name in ``FAULTS`` breaks one promise of the API, or makes the answers
+worse under one condition, so that a test can show that the harness notices. ``without`` takes whole features
+away, as an older server lacks them.
 
     python3 mock_openai.py --port 18999 --step-ms 8
+    python3 mock_openai.py --port 18999 --step-ms 1 --suites --wrong 10
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ import time
 from collections import Counter
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 CHAT, COMPLETIONS, RESPONSES = "/v1/chat/completions", "/v1/completions", "/v1/responses"
@@ -51,6 +54,8 @@ FAULTS = frozenset("""
     error_plain error_200 error_param error_stream_200 key_unchecked no_allow context_unchecked json_unchecked
     messages_unchecked path_unchecked
     cut_streams leaks_slots abort_breaks_others abort_breaks_later abort_changes_text needle_missed
+    drafts_hurt batch_hurts cache_hurts constraint_hurts drafts_reword batch_rewords cache_rewords
+    k_ignored bypass_ignored strict_ignored silent
 """.split())
 
 FEATURES = frozenset("model_page n format prediction completions responses tokenize error_bodies".split())
@@ -111,6 +116,21 @@ class Request:
     parallel: bool = True
     form: dict | None = None
     reasons: bool = True
+    k: int = 2
+    """How many tokens are drafted in each step."""
+    cache: str = "use_and_store"
+    cached: int = 0
+    """How many tokens of the prompt were found in the prefix cache."""
+
+    @property
+    def strict(self) -> bool:
+        return any(tool.get("strict") for tool in self.tools)
+
+    @property
+    def question(self) -> tuple:
+        """What tells one of the suites' questions from the others."""
+        last = text_of(self.messages[-1].get("content")) if self.messages else ""
+        return last, *(tool["name"] for tool in self.tools)
 
 
 @dataclass
@@ -162,17 +182,37 @@ def says(request: Request, index: int) -> str:
 def fill(schema: dict, text: str):
     """A value for a JSON schema, with what the text offers."""
     kind = schema.get("type")
+    kind = kind[0] if isinstance(kind, list) else kind
+    if "enum" in schema:
+        return schema["enum"][0]
     if kind == "object":
         return {name: fill(inner, text) for name, inner in schema.get("properties", {}).items()}
-    if kind == "integer":
+    if kind in ("integer", "number"):
         return int((re.findall(r"\d+", text) or ["7"])[0])
+    if kind in ("array", "boolean"):
+        return [fill(schema["items"], text)] if kind == "array" else True
     return next((word for word in (*CITIES, "Ada") if word in text), "Europe/Paris")
 
 
-def steps(tokens: list) -> list[list]:
-    """The tokens each decode step commits: one, two or three, as with drafted tokens."""
+def luck(question: tuple) -> int:
+    """A number below 100 that depends on the question alone."""
+    return int(hashlib.sha256(json.dumps(question).encode()).hexdigest()[:8], 16) % 100
+
+
+def misread(value, schema: dict):
+    """The value with one text in it wrong. It still conforms to the schema."""
+    if schema["type"] == "string" and "enum" not in schema:
+        return "misread"
+    for name, inner in schema.get("properties", {}).items():
+        if value[name] is not None and (wrong := misread(value[name], inner)) != value[name]:
+            return {**value, name: wrong}
+    return value
+
+
+def steps(tokens: list, k: int = 2) -> list[list]:
+    """The tokens each decode step commits: one, and with drafted tokens up to ``k`` more."""
     out, at = [], 0
-    for size in itertools.cycle((1, 2, 3)):
+    for size in itertools.cycle(range(1, k + 2)):
         if at >= len(tokens):
             return out
         out.append(tokens[at:at + size])
@@ -192,6 +232,7 @@ class MockServer(ThreadingHTTPServer):
         self, port: int = 0, *, model: str = "mock", api_key: str | None = None, max_concurrency: int = 8,
         max_model_len: int = 131072, step_s: float = 0.0, prefill_s: float = 0.0, owner: str = "sparkplug",
         faults=(), without=(), answers: dict[str, str] | None = None, gather: int = 0, refuse: int = 0,
+        arch: str = "mock", recipe: str = "mock", mtp_k: int | str = 2, git_sha: str = "mock", items=(), wrong: int = 0,
     ):
         assert FAULTS.issuperset(faults) and FEATURES.issuperset(without), (faults, without)
         super().__init__(("127.0.0.1", port), Handler)
@@ -205,6 +246,13 @@ class MockServer(ThreadingHTTPServer):
         self.faults, self.without = frozenset(faults), frozenset(without)
         self.answers = answers or {}
         """Answers for questions the toy model does not know, by a part of the question."""
+        self.arch, self.recipe, self.mtp_k, self.git_sha = arch, recipe, mtp_k, git_sha
+        self.items = {(item.messages[-1]["content"], *(tool["name"] for tool in item.tools)): item for item in items}
+        """Questions of ``suites.py`` whose answers the toy model knows."""
+        self.wrong = wrong
+        """How many of those it gets wrong all the same, in percent."""
+        self.histories: list[list[int]] = []
+        """The prompts whose state is kept, the one used last at the end. Only a server with ``items`` keeps any."""
         self.lock = threading.RLock()
         self.turn = threading.Condition(self.lock)
         self.active = self.queued = 0
@@ -288,18 +336,70 @@ class MockServer(ThreadingHTTPServer):
                     self.active -= 1
                     self.turn.notify()
 
-    def count_step(self, committed: int) -> None:
+    def count_step(self, committed: int, k: int) -> None:
         with self.lock:
             self.counters["steps"] += 1
             self.counters["lanes"] += self.active
-            self.counters["drafted"] += 2
+            self.counters["drafted"] += k
             self.counters["accepted"] += committed - 1
+
+    def look_up(self, request: Request) -> int:
+        """Finds the prompt in the prefix cache and stores it there. It can be resumed where sparkplug keeps a state:
+        before its last token, at the last multiple of 64, and at every multiple of 4,096 (docs/ARCHITECTURE.md §8.2).
+        """
+        if not self.items or (request.cache == "bypass" and "bypass_ignored" not in self.faults):
+            return 0
+        prompt, found = self.tokenize(request.prompt), 0
+        with self.lock:
+            for history in self.histories:
+                kept = {len(history) - 1, len(history) // 64 * 64, *range(4096, len(history), 4096)}
+                for at in sorted((at for at in kept if found < at < len(prompt)), reverse=True):
+                    if prompt[:at] == history[:at]:
+                        found = at
+                        break
+            if request.cache != "use_only":
+                kept = [history for history in self.histories if history != prompt]
+                self.histories = [*kept, prompt][-self.max_concurrency:]
+        return found
+
+    def has_company(self) -> bool:
+        """Whether another request is running. One that is only just coming in is waited for."""
+        with self.turn:
+            return self.turn.wait_for(lambda: self.active > 1, timeout=0.05)
+
+    def suffers(self, request: Request, hurt: str) -> bool:
+        """Whether a fault of the ``…_hurt`` or ``…_reword`` kind applies to a request, and this is one of the
+        questions it strikes."""
+        if luck(request.question) < 70:
+            return False
+        here = {
+            "drafts": lambda: request.k > 0, "batch": self.has_company, "cache": lambda: request.cached > 0,
+            "constraint": lambda: bool(request.form or request.strict),
+        }
+        found = (fault.partition("_") for fault in self.faults)
+        return any(name in here and what.startswith(hurt) and here[name]() for name, _, what in found)
+
+    def recall(self, item, request: Request) -> tuple[str, list[tuple[str, str]]]:
+        """The answer to a question of ``suites.py``: the right one, or now and then a wrong one."""
+        solution = item.solution()
+        content, calls = solution["content"] or "", [(call["name"], call["arguments"]) for call in solution["calls"]]
+        if luck(request.question) >= self.wrong and not self.suffers(request, "hurt"):
+            return content, calls
+        if item.schema:
+            return json.dumps(misread(item.expected, item.schema)), []
+        if item.tools and not calls:
+            return "", [(item.tools[0]["name"], json.dumps(fill(item.tools[0]["parameters"], "")))]
+        return "I do not know.", []
 
     def choose(self, request: Request, index: int) -> Choice:
         """The answer to a request, cut where a stop string or the budget ends it."""
         reasoning = "Let me think about that. " if request.reasons else ""
+        if self.suffers(request, "reword"):
+            reasoning = "Hm. " + reasoning
         content, calls = "", []
-        if request.form:
+        if item := self.items.get(request.question):
+            content, calls = self.recall(item, request)
+        elif request.form:
             schema = request.form.get("json_schema", {}).get("schema", {"type": "object", "properties": {}})
             value = fill(schema, request.prompt)
             if "format_extra_key" in self.faults:
@@ -312,6 +412,8 @@ class MockServer(ThreadingHTTPServer):
                 content = says(request, index) if content is None else content
         if "needle_missed" in self.faults and re.fullmatch(r"[0-9a-f]{12}", content):
             content = f"It is {content}."
+        if "silent" in self.faults:
+            content = ""
         finish = "tool_calls" if calls and "tool_finish_stop" not in self.faults else "stop"
         at = min((content.index(stop) for stop in request.stops if stop in content), default=None)
         if at is not None and "stop_included" not in self.faults:
@@ -335,6 +437,10 @@ class MockServer(ThreadingHTTPServer):
             return []
         functions = {tool["name"]: tool.get("parameters") or {} for tool in request.tools}
         question = text_of(request.messages[-1].get("content"))
+        if asked := re.fullmatch(r"Call `(\w+)` with the colour (\w+)\.", question):
+            held = request.strict and "strict_ignored" not in self.faults
+            allowed = functions[asked[1]]["properties"]["colour"]["enum"]
+            return [(asked[1], json.dumps({"colour": allowed[0] if held else asked[2]}))]
         if isinstance(choice, dict):
             cities, name = [question], choice["name"]
         else:
@@ -356,7 +462,8 @@ class MockServer(ThreadingHTTPServer):
         outcomes = ("stop", "length", "tool_calls", "cancelled", "rejected", "failed")
         lines = [
             "# TYPE sparkplug_build_info gauge",
-            'sparkplug_build_info{version="0.0.0",git_sha="mock",arch="mock",recipe="mock"} 1',
+            f'sparkplug_build_info{{version="0.0.0",git_sha="{self.git_sha}",arch="{self.arch}",'
+            f'recipe="{self.recipe}"}} 1',
             f"sparkplug_active_requests {active}",
             f"sparkplug_queue_depth {queued}",
             *(f'sparkplug_requests_total{{outcome="{o}"}} {c[o]}' for o in outcomes),
@@ -365,6 +472,7 @@ class MockServer(ThreadingHTTPServer):
             f'sparkplug_mtp_drafted_total{{position="1"}} {c["drafted"]}',
             f'sparkplug_mtp_accepted_total{{position="1"}} {c["accepted"]}',
             f'sparkplug_requests_by_mode_total{{mode="speculative"}} {c["finished"]}',
+            f'sparkplug_requests_by_mode_total{{mode="lossless_k0"}} {c["finished_k0"]}',
             'sparkplug_requests_by_mode_total{mode="lossy"} 0',
         ]
         return "\n".join(lines) + "\n"
@@ -503,7 +611,7 @@ class Handler(BaseHTTPRequestHandler):
         }
         if s.owner == "sparkplug":
             entry["x_sparkplug"] = {
-                "arch": "mock", "recipe": "mock", "mtp_k": 2, "max_concurrency": s.max_concurrency,
+                "arch": s.arch, "recipe": s.recipe, "mtp_k": s.mtp_k, "max_concurrency": s.max_concurrency,
             }
         return entry
 
@@ -589,7 +697,14 @@ class Handler(BaseHTTPRequestHandler):
             parallel=body.get("parallel_tool_calls") is not False,
             form=self.read_form(body.get("response_format"), "response_format"),
             reasons=body.get("reasoning_effort") != "none",
+            k=self.read_k(body),
+            cache=body.get("x_cache") or "use_and_store",
         )
+
+    def read_k(self, body: dict) -> int:
+        own = 2 if self.server.mtp_k == "auto" else self.server.mtp_k
+        asked = self.number(body, "x_mtp_k", 0, 2, own)
+        return own if self.bad("k_ignored") else asked
 
     def read_n(self, body: dict) -> int:
         if not self.server.has("n"):
@@ -624,23 +739,23 @@ class Handler(BaseHTTPRequestHandler):
 
     # Generating.
 
-    def run_step(self, group: list) -> None:
+    def run_step(self, group: list, k: int = 2) -> None:
         if self.server.step_s:
             time.sleep(self.server.step_s)
-        self.server.count_step(len(group))
+        self.server.count_step(len(group), k)
 
-    def count_finished(self, choices: list[Choice]) -> None:
+    def count_finished(self, choices: list[Choice], k: int = 2) -> None:
         with self.server.lock:
             for choice in choices:
                 self.server.counters[choice.finish] += 1
-                self.server.counters["finished"] += 1
+                self.server.counters["finished" if k else "finished_k0"] += 1
 
-    def usage(self, prompt_tokens: int, completion_tokens: int) -> dict:
+    def usage(self, prompt_tokens: int, completion_tokens: int, cached_tokens: int = 0) -> dict:
         return {
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "total_tokens": prompt_tokens + completion_tokens + self.bad("usage_sum"),
-            "prompt_tokens_details": {"cached_tokens": 0},
+            "prompt_tokens_details": {"cached_tokens": cached_tokens},
             "completion_tokens_details": {"reasoning_tokens": 0},
         }
 
@@ -684,21 +799,23 @@ class Handler(BaseHTTPRequestHandler):
         with server.slot(self.gone):
             if server.prefill_s:
                 time.sleep(server.prefill_s)
+            request.cached = server.look_up(request)
             choices = [server.choose(request, 0 if self.bad("n_same") else index) for index in range(request.n)]
             if predicted is not None and self.bad("prediction_echoed"):
                 choices[0].tokens = [("content", 0, piece) for piece in pieces(predicted)]
             head = {"id": self.new_id("chatcmpl-"), "created": int(time.time()), "model": body["model"]}
             times = request.n if self.bad("n_prompt_counted_each") else 1
             usage = self.usage(
-                len(server.tokenize(request.prompt)) * times, sum(len(choice.tokens) for choice in choices)
+                len(server.tokenize(request.prompt)) * times, sum(len(choice.tokens) for choice in choices),
+                request.cached,
             )
             best = (body.get("top_logprobs") or 0) if body.get("logprobs") else None
             if body.get("stream"):
-                self.stream_chat(body, head, choices, usage, best, request.stops)
+                self.stream_chat(body, head, choices, usage, best, request)
             else:
                 for choice in choices:
-                    for group in steps(choice.tokens):
-                        self.run_step(group)
+                    for group in steps(choice.tokens, request.k):
+                        self.run_step(group, request.k)
                 self.send_json({
                     **head, "object": "chat.completion", "system_fingerprint": "spk-mock", "usage": usage,
                     "choices": [{
@@ -708,7 +825,7 @@ class Handler(BaseHTTPRequestHandler):
                         "finish_reason": None if self.bad("null_finish") else choice.finish,
                     } for index, choice in enumerate(choices)],
                 })
-        self.count_finished(choices)
+        self.count_finished(choices, request.k)
 
     def logprobs(self, choice: Choice, best: int) -> list[dict]:
         entries = [self.token(piece, best) for kind, _, piece in choice.tokens if kind == "content"]
@@ -723,7 +840,7 @@ class Handler(BaseHTTPRequestHandler):
             raise invalid(param, "`prediction.type` must be \"content\"")
         return text_of(prediction.get("content"))
 
-    def stream_chat(self, body: dict, head: dict, choices: list[Choice], usage: dict, best, stops: list[str]) -> None:
+    def stream_chat(self, body: dict, head: dict, choices: list[Choice], usage: dict, best, request: Request) -> None:
         server = self.server
         cancelled = server.counters["cancelled"]
 
@@ -742,9 +859,9 @@ class Handler(BaseHTTPRequestHandler):
         for index, choice in enumerate(choices):
             role = {} if self.bad("no_role") else {"role": "assistant"}
             chunk(index, {**role, "content": ""})
-            groups = steps(choice.tokens)
+            groups = steps(choice.tokens, request.k)
             for number, group in enumerate(groups):
-                self.run_step(group)
+                self.run_step(group, request.k)
                 cut = self.bad("cut_streams") or (self.bad("abort_breaks_later") and cancelled)
                 left = self.bad("abort_breaks_others") and server.counters["cancelled"] > cancelled
                 if left or (cut and number == len(groups) // 2):
@@ -756,8 +873,8 @@ class Handler(BaseHTTPRequestHandler):
                     shown = best is not None and kind == "content"
                     entries = [self.token(word, best) for word in words] if shown else None
                     chunk(index, self.delta(kind, call, "".join(words), choice), logprobs=entries)
-            if self.bad("stop_streamed") and stops and choice.finish == "stop":
-                chunk(index, {"content": stops[0]})
+            if self.bad("stop_streamed") and request.stops and choice.finish == "stop":
+                chunk(index, {"content": request.stops[0]})
             if self.bad("stream_differs") or (self.bad("abort_changes_text") and server.counters["cancelled"]):
                 chunk(index, {"content": " etc."})
             finish = None if self.bad("no_finish") else choice.finish
@@ -1016,12 +1133,24 @@ def main() -> None:
     p.add_argument("--prefill-ms", type=float, default=0.0, help="time before the first token (default: none)")
     p.add_argument("--faults", type=names, default=[], help="how to misbehave, comma-separated")
     p.add_argument("--without", type=names, default=[], help="features to lack, comma-separated")
+    p.add_argument("--suites", action="store_true", help="know the answers of suites.py")
+    p.add_argument("--wrong", type=int, default=0, metavar="PERCENT", help="how many of those to get wrong")
+    p.add_argument("--seed", type=int, help="the seed of the suites (default: theirs)")
+    p.add_argument("--items", type=int, help="how many questions of each suite to know (default: as many as they ask)")
     args = p.parse_args()
     if unknown := {*args.faults} - FAULTS | {*args.without} - FEATURES:
         p.error(f"unknown: {', '.join(sorted(unknown))}")
+    items = []
+    if args.suites:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        import suites
+
+        seed, count = suites.SEED if args.seed is None else args.seed, args.items or suites.ITEMS
+        items = [item for suite in suites.SUITES for item in suites.build(suite, seed, count)]
     with MockServer(
         args.port, api_key=args.api_key, max_concurrency=args.max_concurrency, step_s=args.step_ms / 1000,
-        prefill_s=args.prefill_ms / 1000, faults=args.faults, without=args.without,
+        prefill_s=args.prefill_ms / 1000, faults=args.faults, without=args.without, items=items, wrong=args.wrong,
+        mtp_k="auto" if items else 2,
     ) as server:
         print(server.url, flush=True)
         with contextlib.suppress(KeyboardInterrupt):

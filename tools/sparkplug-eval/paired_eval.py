@@ -1,0 +1,877 @@
+#!/usr/bin/env python3
+"""Did the answers get worse? The same questions asked in two ways, and the verdicts compared one by one.
+
+The questions are those of ``suites.py``. They are asked first as a server's users would ask them: several at once, with
+as many drafts as the engine likes, and with prompts that the prefix cache knows. Then one thing is changed at a time:
+
+    k           no drafts at all, K = 0
+    streams     one question at a time
+    cache       every prompt read from its start
+    constraint  every reply held to its schema
+    before      the engine: an earlier run, read from its report
+
+The exact McNemar test on the questions whose verdict changed says whether answers were lost. Where it finds nothing,
+the report says how small a loss it would have found in 80 % of runs.
+
+    paired_eval.py --out-dir results/before                                  # before a change to the engine
+    paired_eval.py --out-dir results/after --before results/before --gate    # after it
+    paired_eval.py --plan                                                    # what that asks for, without a server
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import evalkit as kit  # noqa: E402
+import model_settings  # noqa: E402
+import suites  # noqa: E402
+
+ALPHA = 0.05
+MUST_SEE = 5.0
+"""A run that would miss a loss of so many points passes nothing. G-Q1 sees about as much with its 300 questions."""
+GIVE_UP = 16
+"""After so many failures in a row the server is taken for dead."""
+CACHED = 0.9
+"""The share of the prompts that has to come from the cache before a run says something about it."""
+ANSWER_TOKENS = 305
+"""What an answer of GSM8K-300 took on average (docs/M2_NOTES.md §10). A plan counts with it."""
+GSM8K_ITEMS = 300
+
+
+# --- What is compared ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Arm:
+    """One way of asking all the questions."""
+
+    name: str
+    about: str
+    fields: dict = field(default_factory=dict)
+    """What its requests have that the others' do not."""
+    alone: bool = False
+    primed: bool = True
+    """Each prompt is sent once before it counts, so that the cache has it."""
+    held: bool = False
+    gsm8k: bool = False
+    """Whether prod-bench asks its questions this way too."""
+
+
+# In the order they run. What says most comes first, and what takes longest last.
+ARMS = {arm.name: arm for arm in (
+    Arm("served", "as users get it", gsm8k=True),
+    Arm("held", "replies held to their schema", held=True),
+    Arm("k0", "no drafts", {"x_mtp_k": 0}, gsm8k=True),
+    Arm("cold", "nothing from the prefix cache", {"x_cache": "bypass"}, primed=False),
+    Arm("alone", "one question at a time", alone=True, gsm8k=True),
+)}
+
+
+@dataclass(frozen=True)
+class Axis:
+    """Two arms that differ in one thing. An answer is lost if it is right in the first and wrong in the second."""
+
+    name: str
+    way: str
+    """What the second arm has, in a sentence."""
+    against: str
+    plain: str
+    changed: str
+    same_text: bool = False
+    """Whether sparkplug promises the same text both ways (invariant I8)."""
+
+    @property
+    def about(self) -> str:
+        return f"{self.way}, against {self.against}"
+
+    @property
+    def arm(self) -> str:
+        """The arm that is run for this axis alone."""
+        return self.changed if self.plain == "served" else self.plain
+
+
+AXES = {axis.name: axis for axis in (
+    Axis("before", "now", "the run before", "before", "served"),
+    Axis("k", "with drafts", "K = 0", "k0", "served", same_text=True),
+    Axis("streams", "with several requests at once", "one at a time", "alone", "served", same_text=True),
+    Axis("cache", "with the prefix cache", "cold prompts", "cold", "served", same_text=True),
+    Axis("constraint", "with a constraint", "free replies", "served", "held"),
+)}
+
+
+class Questions:
+    """What is asked, and the fields that every arm asks it with."""
+
+    def __init__(self, args: argparse.Namespace, settings: model_settings.Settings):
+        self.settings = settings
+        asked = [*args.suites, *(["gsm8k"] if args.gsm8k else [])]
+        for name in asked:
+            if name not in settings.suites:
+                raise kit.UsageError(f"the suite {name} does not apply to {settings.title}")
+        self.items = [
+            item for suite in args.suites
+            for item in suites.build(suite, args.seed, args.items, args.document_tokens)
+        ]
+        self.sampling = {"temperature": 0.0} if args.sampling == "greedy" else settings.sampling
+        self.effort = args.effort or settings.reasoning["suites"]
+        efforts = settings.reasoning["efforts"]
+        if self.effort not in efforts:
+            raise kit.UsageError(f"--effort {self.effort}: {settings.title} knows {join(efforts)}")
+        self.config = {
+            "profile": settings.name, "suites": args.suites, "items": args.items, "seed": args.seed,
+            "document_tokens": args.document_tokens, "streams": args.streams, "sampling": self.sampling,
+            "reasoning_effort": self.effort, "max_tokens": {suite: settings.suites[suite] for suite in asked},
+            "extra_body": args.extra_body, "questions": suites.fingerprint(self.items),
+        }
+
+    def body(self, item: suites.Item, arm: Arm) -> dict:
+        body = {
+            **item.fields(constrained=arm.held), "max_tokens": self.settings.suites[item.suite],
+            "reasoning_effort": self.effort, **self.sampling, **arm.fields,
+        }
+        if self.sampling["temperature"]:
+            body["seed"] = int(item.digest[:7], 16)
+        return body
+
+
+# --- Asking -------------------------------------------------------------------------------------
+
+
+def ask(target: kit.Target, questions: Questions, arm: Arm, item: suites.Item) -> tuple[dict, dict]:
+    """One question: its row for the report, and the message that answered it."""
+    row = {"id": item.id, "kind": item.kind, "digest": item.digest, "right": False}
+    body = target.body(**questions.body(item, arm))
+    refusals = 0
+    try:
+        if arm.primed:
+            reply, refusals = target.client.post_patiently(kit.CHAT, {**body, "max_tokens": 1})
+            if reply.status != 200:
+                return {**row, "refusals": refusals, "error": reply.describe()}, {}
+        reply, more = target.client.post_patiently(kit.CHAT, body)
+        refusals += more
+        if reply.status != 200:
+            return {**row, "refusals": refusals, "error": reply.describe()}, {}
+        message, finish, usage = parts_of(reply)
+    except kit.RunFailed as e:
+        return {**row, "refusals": refusals, "error": str(e)}, {}
+    verdict = suites.judge(item, message, finish, questions.settings.markers)
+    row.update(right=verdict.right, reason=verdict.reason, detail=verdict.detail, finish_reason=finish, **usage)
+    row.update(text=text_of(message), seconds=round(reply.seconds, 3), refusals=refusals)
+    if arm.held and finish != "length":
+        row["broken"] = suites.nonconforming(item, message)
+    return row, message
+
+
+def parts_of(reply: kit.Reply) -> tuple[dict, str | None, dict]:
+    """A completion's message, why it ended, and its tokens."""
+    answer = reply.json()
+    try:
+        choice, usage = answer["choices"][0], answer.get("usage") or {}
+        message = {**choice["message"]}
+        counts = {name: usage.get(name) for name in ("prompt_tokens", "completion_tokens")}
+        counts["cached_tokens"] = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+        return message, choice.get("finish_reason"), counts
+    except (AttributeError, IndexError, KeyError, TypeError):
+        raise kit.RunFailed(f"the reply is not a chat completion: {kit.shorten(reply.body)}") from None
+
+
+def text_of(message: dict) -> str:
+    """A name for everything the model wrote, without the ids that the server made up."""
+    calls = [call.get("function") for call in message.get("tool_calls") or []]
+    written = [kit.reasoning_of(message), message.get("content") or "", calls]
+    return hashlib.sha256(json.dumps(written, sort_keys=True).encode()).hexdigest()[:12]
+
+
+def run_arm(target: kit.Target, questions: Questions, arm: Arm, streams: int, sink, gsm8k: "Gsm8k | None") -> dict:
+    """Asks every question the one way. Rows go to ``sink`` as they come in."""
+    items = [item for item in questions.items if not arm.held or item.suite in suites.CONSTRAINED]
+    streams = 1 if arm.alone else streams
+    kit.log(f"{arm.name}: {arm.about}, {len(items)} questions, {streams} at a time")
+    before, started = target.metrics(), time.perf_counter()
+    rows, failed = {}, 0
+    pool = ThreadPoolExecutor(streams)
+    try:
+        for future in as_completed([pool.submit(ask, target, questions, arm, item) for item in items]):
+            row, message = future.result()
+            rows[row["id"]] = row
+            if sink is not None:
+                sink.write(json.dumps({"arm": arm.name, **row, "message": message}, ensure_ascii=False) + "\n")
+                sink.flush()
+            failed = failed + 1 if "error" in row else 0
+            if failed:
+                kit.log(f"{arm.name} {row['id']} failed: {row['error']}")
+            if failed == GIVE_UP:
+                raise kit.RunFailed(f"{GIVE_UP} requests failed in a row, the last with {row['error']}")
+            if len(rows) % 60 == 0 or len(rows) == len(items):
+                kit.log(f"{arm.name} {len(rows)}/{len(items)}: {sum(row['right'] for row in rows.values())} right")
+    finally:
+        # After an interrupt only the requests in flight are waited for, not the ones never sent.
+        pool.shutdown(cancel_futures=True)
+    rows = [rows[item.id] for item in items]
+    own = {name: sum(row.get(name) or 0 for row in rows) for name in
+           ("prompt_tokens", "cached_tokens", "completion_tokens", "refusals")}
+    if gsm8k is not None and arm.gsm8k:
+        rows += gsm8k.run(target, arm, streams)
+        own["completion_tokens"] = sum(row.get("completion_tokens") or 0 for row in rows)
+    facts = {
+        "streams": streams, "requests": len(items) * (2 if arm.primed else 1) + len(rows) - len(items),
+        "failed": sum("error" in row for row in rows), "wall_s": time.perf_counter() - started, **own,
+        **kit.counted(before, target.metrics()),
+    }
+    return {"rows": rows, "facts": facts}
+
+
+class Gsm8k:
+    """GSM8K, asked and scored by prod-bench, which alone judges gate G-Q1. Its rows are only paired here."""
+
+    def __init__(self, args: argparse.Namespace, max_tokens: int, folder: Path | None):
+        self.dataset, self.count = Path(args.gsm8k), args.gsm8k_items
+        self.max_tokens, self.folder, self.timeout = max_tokens, folder, args.request_timeout
+        # What is missing is said now, and not when the suites have been asked for a quarter of an hour.
+        self.binary = shutil.which(args.prod_bench)
+        if self.binary is None:
+            raise kit.UsageError(f"--prod-bench {args.prod_bench}: there is no such program")
+        try:
+            data = self.dataset.read_bytes()
+        except OSError as e:
+            raise kit.UsageError(f"--gsm8k {self.dataset}: {e.strerror}") from e
+        if (there := sum(bool(line.strip()) for line in data.split(b"\n"))) < self.count:
+            raise kit.UsageError(f"--gsm8k {self.dataset}: it has {there} questions, not {self.count}")
+        self.config = {"items": self.count, "max_tokens": max_tokens, "sha256": hashlib.sha256(data).hexdigest()}
+
+    def command(self, target: kit.Target, arm: Arm, streams: int, rows: Path) -> list[str]:
+        extra = {**target.extra, **arm.fields}
+        return [
+            self.binary, "gsm8k", "--url", target.client.url, "--model", target.model, "--dataset", str(self.dataset),
+            "--gsm8k-limit", str(self.count), "--gsm8k-max-tokens", str(self.max_tokens),
+            "--gsm8k-concurrency", str(streams), "--out-jsonl", str(rows),
+            "--request-timeout", str(round(self.timeout)), *(["--extra-body", json.dumps(extra)] if extra else []),
+        ]
+
+    def run(self, target: kit.Target, arm: Arm, streams: int) -> list[dict]:
+        kit.log(f"{arm.name}: GSM8K through prod-bench, {self.count} questions, {streams} at a time")
+        with nullcontext(self.folder) if self.folder else tempfile.TemporaryDirectory() as folder:
+            rows = Path(folder) / f"gsm8k-{arm.name}.jsonl"
+            key = target.client.api_key
+            env = {**os.environ, **({"PROD_BENCH_API_KEY": key} if key else {})}
+            done = subprocess.run(
+                self.command(target, arm, streams, rows), capture_output=True, text=True, env=env,
+            )
+            if done.returncode != 0:
+                said = kit.shorten((done.stderr.strip().splitlines() or ["nothing"])[-1])
+                raise kit.RunFailed(f"prod-bench gsm8k ended with exit code {done.returncode} and said: {said}")
+            found = [json.loads(line) for line in rows.read_text(encoding="utf-8").split("\n") if line.strip()]
+        if len(found) != self.count:
+            raise kit.RunFailed(f"prod-bench gsm8k wrote {len(found)} rows, not {self.count}")
+        return [self.row(one) for one in sorted(found, key=lambda one: one["idx"])]
+
+    @staticmethod
+    def row(one: dict) -> dict:
+        """A row of prod-bench's in the form of this tool's."""
+        out = {
+            "id": f"gsm8k-{one['idx']:03}", "kind": "gsm8k", "right": one["correct"], "reason": None, "detail": None,
+            "digest": hashlib.sha256(f"{one['idx']}/{one['gold']}".encode()).hexdigest()[:12],
+            "finish_reason": one["finish_reason"], "completion_tokens": one["completion_tokens"],
+            "text": hashlib.sha256(json.dumps([one["content"], one["reasoning_len"]]).encode()).hexdigest()[:12],
+        }
+        if one["finish_reason"] == "error":
+            return {**out, "right": False, "error": one.get("error") or "the request failed"}
+        if not one["correct"]:
+            out["reason"] = "cut off" if one["truncated"] else "no answer" if one["pred"] is None else "wrong answer"
+            out["detail"] = f"{one['pred']}, not {one['gold']}"
+        return out
+
+
+# --- Whether an arm was what its name says ------------------------------------------------------
+
+PROBES = {
+    "json": suites.Item(
+        "probe-json", "json", "probe", [{"role": "user", "content": "Say hello."}], None,
+        schema=suites.record(number=suites.whole("any number")),
+    ),
+    "tools": suites.Item(
+        "probe-tools", "tools", "probe", [{"role": "user", "content": "Call `paint` with the colour blue."}], None,
+        tools=[{"name": "paint", "description": "Paints the wall.",
+                "parameters": suites.record(colour=suites.one_of(("red", "green"), "the colour"))}],
+    ),
+}
+"""Requests that lead a free model out of the schema: a greeting is no JSON, and blue is not on the list."""
+
+
+def unheld(target: kit.Target, questions: Questions, suite: str) -> str | None:
+    """Why the server does not hold replies to a schema; ``None`` if it does."""
+    probe = PROBES[suite]
+    reply, _ = target.client.post_patiently(kit.CHAT, target.body(**questions.body(probe, ARMS["held"])))
+    if reply.status in (400, 422):
+        return f"the server refuses {'`response_format`' if suite == 'json' else 'strict tools'}: {reply.describe()}"
+    if reply.status != 200:
+        raise kit.RunFailed(f"{target.client.url}{kit.CHAT}: {reply.describe()}")
+    message, finish, _ = parts_of(reply)
+    if finish == "length":
+        return "the reply that should show whether the server holds it to a schema was cut off"
+    if suite == "tools" and not message.get("tool_calls"):
+        return "no call was made that could show whether the server holds calls to their schema"
+    broken = suites.nonconforming(probe, message)
+    return broken and f"the server does not hold {suite} to a schema: {broken}"
+
+
+def lacking(axis: str, served: dict) -> str | None:
+    """Why the served arm did not have what an axis takes away, by the server's own counters; ``None`` if it had it."""
+    if axis == "k":
+        if served.get("drafted") is None:
+            return "the server does not say how many tokens it drafts"
+        if not served["drafted"]:
+            return "the engine drafted nothing on its own"
+    if axis == "streams":
+        if served.get("mean_batch") is None:
+            return "the server does not say how many requests it runs at once"
+        if served["mean_batch"] < served["streams"] / 2:
+            return f"only {served['mean_batch']:.2f} requests ran at once on average, not {served['streams']}"
+    if axis == "cache" and cached_share(served) < CACHED:
+        return f"only {100 * cached_share(served):.0f} % of the prompts came from the cache"
+    return None
+
+
+def spoiled(axis: str, plain: dict) -> str | None:
+    """Why the other arm was not without it; ``None`` if it was."""
+    if axis == "k" and plain.get("drafted"):
+        return f"the server drafted {plain['drafted']:,} tokens although it was asked for none"
+    if axis == "streams" and plain.get("mean_batch", 0) > 1.05:
+        return f"{plain['mean_batch']:.2f} requests ran at once in the arm of one: the server had other clients"
+    if axis == "cache" and plain["cached_tokens"]:
+        return f"{plain['cached_tokens']:,} tokens came from the cache although it was to be passed by"
+    return None
+
+
+def cached_share(facts: dict) -> float:
+    return facts["cached_tokens"] / facts["prompt_tokens"] if facts["prompt_tokens"] else 0.0
+
+
+# --- Pairing ------------------------------------------------------------------------------------
+
+
+def suite_of(row: dict) -> str:
+    return row["id"].partition("-")[0]
+
+
+def pair(plain: list[dict], changed: list[dict], alpha: float) -> dict:
+    """The questions that both ways were asked, one by one.
+
+    One that failed the plain way says nothing and is left out. One that failed the changed way is wrong.
+    """
+    there = {row["id"]: row for row in plain if "error" not in row}
+    both = [(there[row["id"]], row) for row in changed if row["id"] in there]
+    lost = [b["id"] for a, b in both if a["right"] and not b["right"]]
+    gained = [b["id"] for a, b in both if b["right"] and not a["right"]]
+    p = kit.mcnemar_exact(len(lost), len(gained))
+    worse, better = (p < alpha and len(more) > len(fewer) for more, fewer in ((lost, gained), (gained, lost)))
+    # Where nothing was lost, what changed sides is noise, and as much of it was to be expected each way.
+    churn = (len(lost) + len(gained)) / (2 * len(both)) if both else 0.0
+    return {
+        "items": len(both), "plain_right": sum(a["right"] for a, _ in both),
+        "changed_right": sum(b["right"] for _, b in both), "lost": lost, "gained": gained, "p": p, "alpha": alpha,
+        "worse": worse, "better": better,
+        "visible_loss": None if worse or better or not both else kit.detectable_loss(len(both), churn, alpha),
+        "changed_text": [b["id"] for a, b in both if "error" not in b and a["text"] != b["text"]],
+    }
+
+
+def compare(axis: Axis, plain: dict, changed: dict) -> dict:
+    """All questions together at ``ALPHA``, and each suite at its part of it. So an axis on which nothing was lost is
+    called worse in 5 % of runs at most: half of what the two-sided tests let through is on the side of a gain."""
+    names = list(dict.fromkeys(map(suite_of, changed["rows"])))
+    shared = [name for name in names if any(suite_of(row) == name for row in plain["rows"])]
+
+    def only(rows: list[dict], *kept: str) -> list[dict]:
+        return [row for row in rows if suite_of(row) in kept]
+
+    whole = pair(only(plain["rows"], *shared), only(changed["rows"], *shared), ALPHA)
+    kit.log(f"{axis.about}: lost {len(whole['lost'])}, gained {len(whole['gained'])}, {p_of(whole)}")
+    return {
+        "all": whole,
+        "suites": {
+            name: pair(only(plain["rows"], name), only(changed["rows"], name), ALPHA / len(shared)) for name in shared
+        },
+        "spoiled": spoiled(axis.name, plain["facts"]),
+    }
+
+
+def worse_in(found: dict) -> list[str]:
+    """Where answers were lost by more than chance."""
+    return [name for name, one in (("all suites together", found["all"]), *found["suites"].items()) if one["worse"]]
+
+
+# --- An earlier run -----------------------------------------------------------------------------
+
+
+def load_before(path: str, questions: Questions, gsm8k: Gsm8k | None, dry: bool) -> dict:
+    """The served arm of an earlier report, if it asked the same questions in the same way."""
+    file = Path(path) / "paired.json" if Path(path).is_dir() else Path(path)
+    try:
+        report = json.loads(file.read_text(encoding="utf-8"))
+        config, target, served = report["config"], report["target"], report["results"]["arms"]["served"]
+        rows = {row["id"]: row for row in served["rows"]}
+        there = {name: config[name] for name in questions.config}
+    except OSError as e:
+        raise kit.UsageError(f"--before {file}: {e.strerror}") from e
+    except (KeyError, TypeError, ValueError):
+        raise kit.UsageError(f"--before {file}: not a report of paired_eval.py with its first arm finished") from None
+    if ((target.get("x_sparkplug") or {}).get("arch") == model_settings.DRY) != dry:
+        raise kit.UsageError(f"--before {file}: one of the two runs is a dry run on the mock server")
+    here = questions.config
+    # A shorter run asks the first questions of a longer one, and a field may be what is to be tried.
+    for name in here.keys() - {"suites", "items", "questions", "max_tokens", "extra_body"}:
+        if there[name] != here[name]:
+            raise kit.UsageError(f"--before {file}: `{name}` was {json.dumps(there[name])} there and is "
+                                 f"{json.dumps(here[name])} here")
+    for suite, budget in here["max_tokens"].items():
+        if there["max_tokens"].get(suite, budget) != budget:
+            raise kit.UsageError(f"--before {file}: `max_tokens` for {suite} was {there['max_tokens'][suite]}")
+    for item in questions.items:
+        if item.id not in rows:
+            raise kit.UsageError(f"--before {file}: {item.id} was not asked there")
+        if rows[item.id]["digest"] != item.digest:
+            raise kit.UsageError(f"--before {file}: {item.id} was another question there: suites.py has changed since")
+    if gsm8k and config.get("gsm8k") and config["gsm8k"]["sha256"] != gsm8k.config["sha256"]:
+        raise kit.UsageError(f"--before {file}: GSM8K was another file there")
+    about = {name: report.get(name) for name in ("label", "started_unix")}
+    about["lacks_gsm8k"] = bool(gsm8k and not config.get("gsm8k"))
+    return {**served, "about": {**about, "target": target, "extra_body": there["extra_body"]}}
+
+
+# --- Verdicts -----------------------------------------------------------------------------------
+
+
+def points(share: float | None) -> str:
+    return "–" if share is None else f"{100 * share:.1f}"
+
+
+def p_of(found: dict) -> str:
+    return "p < 0.0001" if found["p"] < 0.0001 else f"p = {found['p']:.4f}"
+
+
+def judge(axis: Axis, found: dict, must_see: float, off: str | None) -> kit.Gate:
+    """Whether answers were lost on an axis. ``off`` is why this run is not judged at all."""
+    whole = found["all"]
+    lost, gained, share = len(whole["lost"]), len(whole["gained"]), whole["visible_loss"]
+    value = f"{whole['items']} questions, lost {lost}, gained {gained}, {p_of(whole)}"
+    if whole["better"]:
+        value += ": better, and more than chance"
+    if share is not None:
+        value += f"; a loss of {points(share)} points would show in 80 % of runs"
+    criterion = (
+        f"{axis.about}: no loss by exact McNemar, at {ALPHA} over all or {ALPHA}/{len(found['suites'])} in a suite, "
+        f"and one of {must_see:g} points would show"
+    )
+
+    def verdict(verdict: str, reason: str | None = None) -> kit.Gate:
+        return kit.Gate(f"answers@{axis.name}", criterion, value, verdict, reason)
+
+    if off:
+        return verdict(kit.UNJUDGED, off)
+    if where := worse_in(found):
+        return verdict(kit.FAIL, f"answers were lost in {join(where)}")
+    if found["spoiled"]:
+        return verdict(kit.UNJUDGED, found["spoiled"])
+    if whole["better"]:
+        return verdict(kit.PASS)
+    if share is None or 100 * share > must_see:
+        return verdict(kit.UNJUDGED, f"too few questions to see a loss of {must_see:g} points: raise --items")
+    if whole["plain_right"] < share * whole["items"]:
+        return verdict(kit.UNJUDGED, f"only {whole['plain_right']} answers were right to begin with")
+    return verdict(kit.PASS)
+
+
+def judge_text(axis: Axis, found: dict, off: str | None) -> kit.Gate:
+    """Whether the engine wrote the same text both ways, as sparkplug promises."""
+    changed, items = found["all"]["changed_text"], found["all"]["items"]
+    verdict, reason = kit.PASS, None
+    if off or found["spoiled"]:
+        verdict, reason = kit.UNJUDGED, off or found["spoiled"]
+    elif changed:
+        verdict, reason = kit.FAIL, f"changed: {', '.join(changed[:8])}{' …' if len(changed) > 8 else ''}"
+    return kit.Gate(
+        f"same-text@{axis.name}", f"{axis.about}: the same text to the letter (ARCHITECTURE §7.2, I8)",
+        f"{items - len(changed)} of {items} texts are the same", verdict, reason,
+    )
+
+
+def judge_all(
+    target: kit.Target, arms: dict, compared: dict, unasked: dict[str, str], must_see: float, off: str | None,
+) -> list[kit.Gate]:
+    gates = []
+    for name, found in compared.items():
+        gates.append(judge(AXES[name], found, must_see, off))
+        if AXES[name].same_text and target.is_sparkplug:
+            gates.append(judge_text(AXES[name], found, off))
+    for name, reason in unasked.items():
+        gates.append(kit.Gate(f"answers@{name}", AXES[name].about, "not compared", kit.UNJUDGED, reason))
+    if "held" in arms:
+        rows = arms["held"]["rows"]
+        broken = [row for row in rows if row.get("broken")]
+        verdict = kit.UNJUDGED if off else kit.FAIL if broken else kit.PASS
+        first = f"{broken[0]['id']}: {broken[0]['broken']}" if broken else None
+        gates.append(kit.Gate(
+            "conforms@constraint", "every held reply that was not cut off conforms to its schema",
+            f"{len(rows) - len(broken)} of {len(rows)} do", verdict, off or first,
+        ))
+    failed = {name: arm["facts"]["failed"] for name, arm in arms.items() if arm["facts"]["failed"]}
+    asked = sum(arm["facts"]["requests"] for arm in arms.values())
+    errors = [f"{row['id']}: {row['error']}" for arm in arms.values() for row in arm["rows"] if "error" in row]
+    gates.append(kit.Gate(
+        "requests", "no request failed", f"{sum(failed.values())} of {asked:,} failed",
+        kit.UNJUDGED if off else kit.FAIL if failed else kit.PASS,
+        off or (f"in {join([*failed])}; the first was {errors[0]}" if failed else None),
+    ))
+    return gates
+
+
+# --- The report ---------------------------------------------------------------------------------
+
+
+def join(words: list[str]) -> str:
+    return suites.join(words)
+
+
+def answer(compared: dict, gates: list[kit.Gate], saved: bool, stopped: str | None) -> str:
+    """The first line of the report: whether the answers got worse."""
+    verdicts = {gate.id: gate for gate in gates}
+    out = [f"**The run stopped before its end**: {stopped}."] if stopped else []
+    if found := compared.get("before"):
+        gate, whole = verdicts["answers@before"], found["all"]
+        counts = (f"Of {whole['items']} questions, {len(whole['lost'])} were right before and are wrong now, and "
+                  f"{len(whole['gained'])} the other way round ({p_of(whole)}).")
+        if worse_in(found):
+            out.append(f"**The answers got worse**, in {join(worse_in(found))}. {counts}")
+        elif gate.verdict == kit.PASS and whole["better"]:
+            out.append(f"**The answers got better.** {counts}")
+        elif gate.verdict == kit.PASS:
+            out.append(f"**The answers did not get worse.** {counts} A loss of {points(whole['visible_loss'])} points "
+                       "would have shown in 80 % of runs.")
+        else:
+            out.append(f"**Not judged whether the answers got worse**: {gate.reason}. {counts}")
+    else:
+        kept = " This report can be the one: give it to a later run with `--before`." if saved else ""
+        out.append(f"**Whether the answers got worse takes a run from before the change** (`--before`).{kept}")
+    others = [name for name in compared if name != "before"]
+    if worse := [name for name in others if worse_in(compared[name])]:
+        out.append(f"**Answers are lost** {join([AXES[name].way for name in worse])}.")
+    if fine := [name for name in others if verdicts[f"answers@{name}"].verdict == kit.PASS]:
+        out.append(f"None are lost {join([AXES[name].way for name in fine])}.")
+    if broken := [gate for gate in gates if gate.verdict == kit.FAIL and not gate.id.startswith("answers@")]:
+        out.append(f"**Something else failed**: {join([gate.id for gate in broken])}.")
+    return " ".join(out)
+
+
+def mark_of(one: dict) -> str:
+    return " **worse**" if one["worse"] else " better" if one["better"] else ""
+
+
+def render(first: str, target: dict, arms: dict, compared: dict, skipped: dict[str, str], before: dict | None) -> str:
+    """The Markdown page."""
+    page = [first]
+    rows = [
+        [
+            AXES[name].about if suite == "all" else "", suite, one["items"], one["changed_right"], one["plain_right"],
+            len(one["lost"]), len(one["gained"]), p_of(one).removeprefix("p = ") + mark_of(one),
+            points(one["visible_loss"]), f"{one['items'] - len(one['changed_text'])} of {one['items']}",
+        ]
+        for name, found in compared.items() for suite, one in (("all", found["all"]), *found["suites"].items())
+    ]
+    if rows:
+        page.append(kit.table([
+            "Compared", "Suite", "Questions", "Right", "Against", "Lost", "Gained", "p",
+            "Loss that would show (points)", "Same text",
+        ], rows))
+        page.append(
+            "*Right* counts for the first way named, *Against* for the second. *Lost* are right the second way and "
+            "wrong the first. Where nothing was found, the table has the smallest loss that so many questions, with as "
+            "much coming and going as there was here, would have shown in 80 % of runs."
+        )
+    page.append(f"The server: {build_of(target)}.{about_before(target, before) if before else ''}")
+    page += (f"Not compared: {AXES[name].about}. {reason[0].upper()}{reason[1:]}." for name, reason in skipped.items())
+    page.append(kit.table(
+        ["Arm", "What", "At once", "Requests", "Failed", "429s", "Right", "Prompt tokens", "From cache",
+         "Answer tokens", "Time (s)", "Mean batch", "Drafts kept"],
+        [arm_row(name, arm) for name, arm in arms.items()],
+    ))
+    wrong = {name: Counter(reason_of(row) for row in arm["rows"] if not row["right"]) for name, arm in arms.items()}
+    if reasons := sum(wrong.values(), Counter()):
+        page.append(kit.table(["What was wrong", *arms], [
+            [reason, *(wrong[name][reason] or None for name in arms)] for reason, _ in reasons.most_common()
+        ]))
+    if lost := lost_rows(arms, compared):
+        page.append(kit.table(["Lost", "Question", "Why it is wrong"], lost[:20]))
+        if len(lost) > 20:
+            page.append(f"{len(lost) - 20} more are in the JSON report.")
+    return "\n\n".join(page)
+
+
+def build_of(target: dict) -> str:
+    own, build = target.get("x_sparkplug") or {}, target.get("build_info") or {}
+    known = {"build": build.get("git_sha"), "recipe": own.get("recipe"), "K": own.get("mtp_k")}
+    return ", ".join(f"{name} `{value}`" for name, value in known.items() if value is not None) or target["server"]
+
+
+def about_before(target: dict, before: dict) -> str:
+    there = before["about"]
+    when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(there["started_unix"]))
+    out = f" The run before, `{there['label']}` of {when}: {build_of(there['target'])}."
+    build = (target.get("build_info") or {}).get("git_sha")
+    if build and build == (there["target"].get("build_info") or {}).get("git_sha"):
+        out += " **That is the same build as now**, so only a flag can have changed. Is the new one running?"
+    if there["extra_body"]:
+        out += f" Its requests had {json.dumps(there['extra_body'])} in them."
+    if there["lacks_gsm8k"]:
+        out += " GSM8K was not asked then, so this comparison leaves it out."
+    return out
+
+
+def reason_of(row: dict) -> str:
+    return "the request failed" if "error" in row else row["reason"] or ""
+
+
+def arm_row(name: str, arm: dict) -> list:
+    facts, rows = arm["facts"], arm["rows"]
+    kept = facts.get("acceptance")
+    return [
+        name, ARMS[name].about, facts["streams"], f"{facts['requests']:,}", facts["failed"], facts["refusals"],
+        f"{sum(row['right'] for row in rows)} of {len(rows)}", f"{facts['prompt_tokens']:,}",
+        f"{100 * cached_share(facts):.0f} %", f"{facts['completion_tokens']:,}", kit.number(facts["wall_s"]),
+        kit.number(facts.get("mean_batch"), 2), None if kept is None else f"{100 * kept:.0f} %",
+    ]
+
+
+def lost_rows(arms: dict, compared: dict) -> list[list]:
+    out = []
+    for name, found in compared.items():
+        rows = {row["id"]: row for row in arms[AXES[name].changed]["rows"]}
+        for one in found["all"]["lost"]:
+            detail = rows[one].get("error") or f"{rows[one]['reason']}: {rows[one]['detail']}"
+            out.append([AXES[name].way, one, detail])
+    return out
+
+
+# --- What a run asks for ------------------------------------------------------------------------
+
+
+def prompt_text(item: suites.Item) -> str:
+    return "\n".join([*(json.dumps(tool) for tool in item.tools), *(one["content"] for one in item.messages)])
+
+
+def answer_text(item: suites.Item) -> str:
+    solution = item.solution()
+    return "\n".join([solution["content"] or "", *(call["name"] + call["arguments"] for call in solution["calls"])])
+
+
+def tokens_to_read(items: list[suites.Item], cached: bool) -> int:
+    """About how many prompt tokens an arm computes. With the cache, a document is read once up to its last anchor."""
+    total, seen = 0, set()
+    for item in items:
+        tokens = suites.about_tokens(prompt_text(item))
+        if cached and item.document and item.document in seen:
+            tokens -= suites.about_tokens(item.document) // 4096 * 4096
+        seen.add(item.document)
+        total += tokens
+    return total
+
+
+def plan(questions: Questions, arms: list[Arm], streams: int, gsm8k_items: int) -> str:
+    rows = []
+    for arm in arms:
+        items = [item for item in questions.items if not arm.held or item.suite in suites.CONSTRAINED]
+        more = gsm8k_items if arm.gsm8k else 0
+        budgets = [questions.settings.suites[item.suite] for item in items]
+        rows.append([
+            arm.name, arm.about, 1 if arm.alone else streams, len(items) * (2 if arm.primed else 1) + more,
+            tokens_to_read(items, arm.primed), sum(suites.about_tokens(answer_text(item)) for item in items),
+            ANSWER_TOKENS * (len(items) + more), sum(budgets) + more * questions.settings.suites.get("gsm8k", 0),
+        ])
+    totals = ["all", "", None, *(sum(row[column] for row in rows) for column in range(3, 8))]
+    header = ["Arm", "What", "At once", "Requests", "Prompt tokens to read", "Answer tokens: right answers alone",
+              f"{ANSWER_TOKENS} an answer", "the most"]
+    shown = [[*row[:3], *(f"{value:,}" for value in row[3:])] for row in [*rows, totals]]
+    notes = (
+        f"{len(questions.items)} questions of {join(questions.config['suites'])}, for {questions.settings.title}. "
+        "[ESTIMATE: token counts by `suites.about_tokens`, 6 to 7 % above NemoChonk's tokenizer in prompts of known "
+        f"length; {ANSWER_TOKENS} is what an answer of GSM8K-300 took (docs/M2_NOTES.md §10), with more reasoning than "
+        "the suites ask for]"
+    )
+    if gsm8k_items:
+        notes += f" GSM8K's {gsm8k_items} prompts are not in the prompt tokens."
+    return f"{notes}\n\n{kit.table(header, shown)}"
+
+
+# --- Command line -------------------------------------------------------------------------------
+
+OWN_FIELDS = frozenset("""messages tools tool_choice response_format max_tokens max_completion_tokens temperature seed
+    reasoning_effort x_mtp_k x_cache stream n""".split())
+"""What the arms and the suites set themselves."""
+
+
+def comparisons(text: str) -> list[str]:
+    names = [name.strip() for name in text.split(",") if name.strip()]
+    if names == ["none"]:
+        return []
+    if unknown := set(names) - set(model_settings.COMPARISONS):
+        raise argparse.ArgumentTypeError(f"there is no {', '.join(sorted(unknown))}")
+    return list(dict.fromkeys(names))
+
+
+def suite(text: str) -> str:
+    if text not in suites.SUITES:
+        raise argparse.ArgumentTypeError(f"there is no suite {text}; there is {', '.join(suites.SUITES)}")
+    return text
+
+
+def arguments(argv: list[str] | None) -> argparse.Namespace:
+    p = kit.parser("Asks the same questions in two ways and says whether answers were lost.")
+    every = ",".join(model_settings.COMPARISONS)
+    p.add_argument("--before", metavar="REPORT", help="an earlier run's --out-dir or paired.json, to compare with")
+    p.add_argument("--compare", type=comparisons, default=comparisons(every), metavar="LIST",
+                   help=f"what to switch, or none (default: {every})")
+    p.add_argument("--profile", default="auto", metavar="NAME",
+                   help="a file of models/ or a path (default: by what the server serves)")
+    p.add_argument("--suites", type=kit.list_of(suite), default=[*suites.SUITES], metavar="LIST",
+                   help=f"(default: {','.join(suites.SUITES)})")
+    p.add_argument("--items", type=kit.positive, default=suites.ITEMS, help="questions a suite (default: %(default)s)")
+    p.add_argument("--seed", type=int, default=suites.SEED, help="another asks other questions (default: %(default)s)")
+    p.add_argument("--document-tokens", type=kit.positive, default=suites.DOCUMENT_TOKENS, metavar="N",
+                   help="about how long the documents of `quote` are (default: %(default)s)")
+    p.add_argument("--streams", type=kit.positive, default=8, help="questions at a time (default: %(default)s)")
+    p.add_argument("--sampling", choices=("greedy", "stock"), default="greedy",
+                   help="temperature 0, or what the model's makers advise, with a seed (default: %(default)s)")
+    p.add_argument("--effort", help="reasoning_effort (default: the profile's)")
+    p.add_argument("--must-see", type=float, default=MUST_SEE, metavar="POINTS",
+                   help="nothing passes that could have missed a loss of so many points (default: %(default)g)")
+    p.add_argument("--gsm8k", metavar="FILE", help="also ask GSM8K's test set, through prod-bench")
+    p.add_argument("--prod-bench", metavar="BINARY", default="prod-bench", help="(default: %(default)s)")
+    p.add_argument("--gsm8k-items", type=kit.positive, default=GSM8K_ITEMS, metavar="N", help="(default: %(default)s)")
+    p.add_argument("--reference-only", action="store_true",
+                   help="allow a recipe that is not stock; nothing is judged then")
+    p.add_argument("--plan", action="store_true", help="say how many requests and tokens this takes, and ask nothing")
+    args = p.parse_args(argv)
+    if own := OWN_FIELDS & args.extra_body.keys():
+        p.error(f"--extra-body: {', '.join(sorted(own))} is set by the runs themselves")
+    return args
+
+
+DRY_RUN = "a dry run on the mock server"
+
+
+def check_server(target: kit.Target, args: argparse.Namespace, settings: model_settings.Settings) -> str | None:
+    """Refuses a server that this run cannot be made on. Returns why the run is not judged, if it is not."""
+    limit = target.max_model_len or settings.context
+    if "quote" in args.suites and limit < args.document_tokens + settings.suites["quote"] + 500:
+        raise kit.UsageError(f"the server takes {limit} tokens: choose a smaller --document-tokens")
+    if target.max_concurrency and target.max_concurrency < args.streams:
+        raise kit.UsageError(f"the server runs {target.max_concurrency} requests at once: give --streams that many")
+    if target.x_sparkplug.get("arch") == model_settings.DRY:
+        return DRY_RUN
+    recipe = target.x_sparkplug.get("recipe")
+    why = settings.not_stock(recipe)
+    if why and not args.reference_only:
+        raise kit.UsageError(f"`{recipe}` is not a stock recipe of {settings.title}: {why}. --reference-only runs it "
+                             "all the same, and judges nothing")
+    return f"for reference only: `{recipe}` is not a stock recipe" if why else None
+
+
+def choose(target: kit.Target, args: argparse.Namespace, questions: Questions) -> tuple[list[Axis], dict, dict]:
+    """The axes to compare; those that do not apply, and those that this server cannot be judged on, with the reasons.
+    What can be known before the first question is found out here, because an arm takes long."""
+    axes, skipped, unasked = [], {}, {}
+    for name in args.compare:
+        applies = questions.settings.comparisons[name]
+        if applies is not True:
+            skipped[name] = applies
+        elif name == "streams" and args.streams == 1:
+            skipped[name] = "--streams is 1"
+        elif name in ("k", "cache") and not target.is_sparkplug:
+            skipped[name] = "only sparkplug can be asked for it"
+        elif name == "k" and target.x_sparkplug.get("mtp_k") == 0:
+            unasked[name] = "the server was started with K = 0"
+        elif name == "constraint" and (why := no_constraint(target, args.suites, questions)):
+            unasked[name] = why
+        else:
+            axes.append(AXES[name])
+    return axes, skipped, unasked
+
+
+def no_constraint(target: kit.Target, asked: list[str], questions: Questions) -> str | None:
+    held = [name for name in asked if name in suites.CONSTRAINED]
+    if not held:
+        return "neither tools nor json is asked"
+    return "; ".join(why for name in held if (why := unheld(target, questions, name))) or None
+
+
+@kit.cli
+def main(argv: list[str] | None = None) -> int:
+    args = arguments(argv)
+    if args.plan:
+        settings = model_settings.named("nemochonk-nano" if args.profile == "auto" else args.profile)
+        wanted = {"served", *(AXES[name].arm for name in args.compare if settings.comparisons[name] is True)}
+        arms = [arm for name, arm in ARMS.items() if name in wanted]
+        print(plan(Questions(args, settings), arms, args.streams, args.gsm8k_items if args.gsm8k else 0))
+        return kit.OK
+    report = kit.Report("paired", args)
+    target = kit.target_of(args)
+    settings = model_settings.of(target) if args.profile == "auto" else model_settings.named(args.profile)
+    questions = Questions(args, settings)
+    off = check_server(target, args, settings)
+    gsm8k = Gsm8k(args, settings.suites["gsm8k"], report.out_dir) if args.gsm8k else None
+    before = load_before(args.before, questions, gsm8k, off == DRY_RUN) if args.before else None
+    axes, skipped, unasked = choose(target, args, questions)
+
+    arms: dict[str, dict] = {}
+    compared: dict[str, dict] = {}
+    stopped: BaseException | None = None
+    with report.path("jsonl").open("w", encoding="utf-8") if report.out_dir else nullcontext() as sink:
+        try:
+            arms["served"] = run_arm(target, questions, ARMS["served"], args.streams, sink, gsm8k)
+            if before:
+                compared["before"] = compare(AXES["before"], before, arms["served"])
+            for axis in sorted(axes, key=lambda axis: [*ARMS].index(axis.arm)):
+                if why := lacking(axis.name, arms["served"]["facts"]):
+                    unasked[axis.name] = why
+                    continue
+                arms[axis.arm] = run_arm(target, questions, ARMS[axis.arm], args.streams, sink, gsm8k)
+                compared[axis.name] = compare(axis, arms[axis.plain], arms[axis.changed])
+        except (kit.RunFailed, KeyboardInterrupt) as e:
+            if not arms:
+                raise
+            # What is known by now took minutes to find out, so it is still reported.
+            stopped = e
+            left = [axis.name for axis in axes if axis.name not in compared and axis.name not in unasked]
+            unasked.update(dict.fromkeys(left, "the run stopped before it"))
+
+    compared = {name: compared[name] for name in AXES if name in compared}
+    said = stopped and (str(stopped) or "interrupted")
+    gates = judge_all(target, arms, compared, unasked, args.must_see, off)
+    first = answer(compared, gates, report.out_dir is not None, said)
+    config = {**questions.config, "compare": args.compare, "must_see": args.must_see,
+              "reference_only": args.reference_only, "gsm8k": gsm8k and gsm8k.config, "settings": asdict(settings)}
+    results = {"answer": first, "arms": arms, "compared": compared, "skipped": skipped, "unasked": unasked,
+               "before": before and before["about"], "stopped": said}
+    described = target.describe()
+    report.finish(described, config, results, gates, render(first, described, arms, compared, skipped, before))
+    if stopped:
+        raise stopped
+    return kit.exit_code(gates, args.gate)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

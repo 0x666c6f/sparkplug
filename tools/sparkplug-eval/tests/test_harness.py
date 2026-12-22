@@ -1,70 +1,29 @@
-"""Tests of the harness, on the CPU alone: its parsing and arithmetic by example, and every tool end to end
-against the mock server in ``mock_openai.py``.
+"""Tests of the kit that the tools share, and of the conformance suite, the needle suite and the probe: parsing and
+arithmetic by example, and every tool end to end against the mock server in ``mock_openai.py``.
 
     python3 -m unittest discover -s tools/sparkplug-eval/tests -v
 """
 
 from __future__ import annotations
 
-import contextlib
 import inspect
-import io
 import itertools
 import json
+import math
 import os
 import socket
-import subprocess
-import sys
-import tempfile
 import threading
 import time
 import unittest
-from pathlib import Path
 from unittest import mock
 
-HERE = Path(__file__).resolve().parent
-TOOLS = HERE.parent
-sys.path[:0] = [str(TOOLS), str(HERE)]
+from support import HarnessTest, target_of  # noqa: I001 - it makes the tools importable, so it comes first
 
-import batched_gsm8k as gsm8k  # noqa: E402
-import concurrency_probe as probe  # noqa: E402
-import evalkit as kit  # noqa: E402
-import needle_suite as needle  # noqa: E402
-import openai_parity as parity  # noqa: E402
-from mock_openai import FAULTS, MAIN_LACKS, MockServer  # noqa: E402
-
-
-class HarnessTest(unittest.TestCase):
-    """A scratch directory, and a way to run a tool as its command line does."""
-
-    def setUp(self):
-        scratch = tempfile.TemporaryDirectory(prefix="sparkplug-eval-test-")
-        self.addCleanup(scratch.cleanup)
-        self.scratch = Path(scratch.name)
-
-    def run_tool(self, tool, *args) -> int:
-        """The exit code. What the tool printed is in ``self.out`` and ``self.err``."""
-        out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            try:
-                code = tool.main([str(arg) for arg in args])
-            except SystemExit as e:
-                code = e.code
-        self.out, self.err = out.getvalue(), err.getvalue()
-        return code
-
-    def write(self, name: str, *rows) -> Path:
-        """A JSON-lines file of ``rows``."""
-        path = self.scratch / name
-        path.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
-        return path
-
-    def report(self, name: str) -> dict:
-        return json.loads((self.scratch / "out" / f"{name}.json").read_text(encoding="utf-8"))
-
-
-def target_of(server: MockServer, **extra) -> kit.Target:
-    return kit.connect(kit.Client(server.url, server.api_key, timeout=30), extra=extra)
+import concurrency_probe as probe
+import evalkit as kit
+import needle_suite as needle
+import openai_parity as parity
+from mock_openai import FAULTS, MAIN_LACKS, MockServer
 
 
 def chunk(delta: dict, finish: str | None = None, index: int = 0, **more) -> dict:
@@ -353,13 +312,26 @@ class ClientTest(unittest.TestCase):
     def test_rates_of_a_stream(self):
         stream = kit.ChatStream(sent=10.0, text_at=[10.5, 10.6, 10.9])
         self.assertAlmostEqual(stream.ttft_ms, 500)
-        self.assertEqual([round(gap, 6) for gap in stream.gaps_ms], [100, 300])
         self.assertAlmostEqual(stream.tpot_ms, 200, msg="without usage every chunk counts as one token")
         stream.chunks.usage = {"completion_tokens": 9}
         self.assertAlmostEqual(stream.tpot_ms, 50, msg="eight tokens after the first, in 400 ms")
         self.assertAlmostEqual(stream.decode_tok_s, 20)
         silent = kit.ChatStream(sent=1.0)
-        self.assertEqual((silent.ttft_ms, silent.gaps_ms, silent.tpot_ms, silent.decode_tok_s), (None, [], None, None))
+        self.assertEqual((silent.ttft_ms, silent.tpot_ms, silent.decode_tok_s), (None, None, None))
+
+    def test_a_full_queue_is_waited_for(self):
+        body = {"model": "mock", "messages": [{"role": "user", "content": "Hi"}]}
+        with MockServer(refuse=5) as server, mock.patch.object(time, "sleep", wraps=time.sleep) as sleep:
+            client = kit.Client(server.url)
+            with mock.patch.object(kit, "MAX_REFUSALS", 2):
+                reply, refusals = client.post_patiently(kit.CHAT, body)
+            self.assertEqual((reply.status, refusals), (429, 2), "not for ever")
+            reply, refusals = client.post_patiently(kit.CHAT, body)
+            self.assertEqual((reply.status, refusals), (200, 2))
+        self.assertEqual(sleep.call_args_list.count(mock.call(0.01)), 4, "as long as Retry-After says")
+        for headers, seconds in (({}, 1), ({"retry-after": "3"}, 3), ({"retry-after": "3600"}, 30),
+                                 ({"retry-after": "-1"}, 0), ({"retry-after": "Tue, 22 Dec 2026 07:28:00 GMT"}, 1)):
+            self.assertEqual(kit.retry_after(kit.Reply(429, headers, b"", 0.0)), seconds)
 
     def test_ready_is_called_even_if_the_connection_fails(self):
         with socket.create_server(("127.0.0.1", 0)) as unused:
@@ -371,19 +343,6 @@ class ClientTest(unittest.TestCase):
 
 
 class StatisticsTest(unittest.TestCase):
-    def test_percentiles_are_numpys(self):
-        ten = [3, 1, 2, 10, 9, 8, 7, 4, 5, 6]
-        for p, expected in ((0, 1), (50, 5.5), (95, 9.55), (99, 9.91), (100, 10)):
-            self.assertAlmostEqual(kit.percentile(ten, p), expected)
-        self.assertEqual(kit.percentile([7], 95), 7)
-
-    def test_a_distribution(self):
-        d = kit.dist([174.20, None, 177.20, 177.68, 173.70, 178.44])
-        self.assertEqual((d["n"], d["min"], d["max"], d["p50"]), (5, 173.70, 178.44, 177.20))
-        self.assertAlmostEqual(d["sd"], 2.1476, places=4, msg="the sample's, with n - 1")
-        self.assertIsNone(kit.dist([2.0])["sd"])
-        self.assertIsNone(kit.dist([None]))
-
     def test_mcnemar_values(self):
         for b, c, p in (
             (0, 0, 1.0), (4, 4, 1.0), (3, 4, 1.0), (5, 3, 0.7265625), (9, 3, 0.14599609375), (10, 0, 2 / 1024),
@@ -398,6 +357,47 @@ class StatisticsTest(unittest.TestCase):
             for b in range(n + 1):
                 uneven = sum(abs(2 * h - n) >= abs(2 * b - n) for h in heads)
                 self.assertAlmostEqual(kit.mcnemar_exact(b, n - b), uneven / 2**n, places=12)
+
+    def test_how_many_lost_items_are_more_than_chance(self):
+        self.assertEqual(kit.fewest_lost(0, 0.05), 6, "2 / 2^6 is below 0.05, and 2 / 2^5 is not")
+        for alpha in (0.05, 0.05 / 3):
+            for gained in range(0, 60, 7):
+                expected = next(b for b in itertools.count(gained) if kit.mcnemar_exact(b, gained) < alpha)
+                self.assertEqual(kit.fewest_lost(gained, alpha), expected)
+
+    def test_binomial_tails_are_the_sums_they_stand_for(self):
+        for n, p in ((1, 0.5), (12, 0.03), (40, 0.5), (240, 0.0327), (240, 0.97)):
+            exact = [math.comb(n, k) * p**k * (1 - p) ** (n - k) for k in range(n + 1)]
+            for k in range(n + 1):
+                self.assertAlmostEqual(kit.chance_of(k, n, p), exact[k], places=11)
+                self.assertAlmostEqual(kit.chance_of_at_least(k, n, p), sum(exact[k:]), places=11)
+        self.assertEqual([kit.chance_of_at_least(k, 5, 0.0) for k in (0, 1)], [1.0, 0.0])
+        self.assertEqual([kit.chance_of_at_least(k, 5, 1.0) for k in (5, 6)], [1.0, 0.0])
+
+    def test_the_chance_to_see_a_loss_counts_every_outcome_that_would_show_it(self):
+        for n, churn, loss in ((9, 0.0, 0.6), (14, 0.05, 0.4), (25, 0.1, 0.25)):
+            expected = sum(
+                math.comb(n, lost) * math.comb(n - lost, gained)
+                * (churn + loss) ** lost * churn**gained * (1 - 2 * churn - loss) ** (n - lost - gained)
+                for lost in range(n + 1) for gained in range(min(lost, n - lost + 1))
+                if kit.mcnemar_exact(lost, gained) < 0.05
+            )
+            self.assertAlmostEqual(kit.chance_to_see(loss, n, churn, 0.05), expected, places=11)
+
+    def test_the_detectable_loss_shows_in_80_percent_of_runs(self):
+        for items, churn, alpha, points in (
+            # docs/EVAL_HARNESS.md quotes these.
+            (240, 0, 0.05, 3.27), (240, 0, 0.05 / 3, 3.76), (720, 0, 0.05, 1.10), (720, 0.01, 0.05, 2.20),
+            (300, 0.0117, 0.05, 4.24), (24, 0, 0.05, 30.9),
+        ):
+            with self.subTest(items=items, churn=churn, alpha=alpha):
+                loss = kit.detectable_loss(items, churn, alpha)
+                self.assertAlmostEqual(100 * loss, points, delta=0.05)
+                self.assertAlmostEqual(kit.chance_to_see(loss, items, churn, alpha), 0.8, places=3)
+                self.assertLess(kit.chance_to_see(loss - 0.001, items, churn, alpha), 0.8)
+        self.assertIsNone(kit.detectable_loss(5, 0, 0.05), "five lost of five are p = 0.0625")
+        self.assertAlmostEqual(kit.detectable_loss(6, 0, 0.05), 0.8 ** (1 / 6), places=4, msg="all six have to go")
+        self.assertIsNone(kit.detectable_loss(240, 0.5, 0.05), "if all changes sides anyway, nothing shows")
 
 
 class MetricsTest(unittest.TestCase):
@@ -425,14 +425,22 @@ class MetricsTest(unittest.TestCase):
             'sparkplug_requests_total{outcome="cancelled"} 1\n'
         )
         self.assertEqual(kit.counted(before, kit.Metrics(self.TEXT)), {
-            "mean_batch": 5.0, "acceptance": 0.7, "cancelled": 2, "modes": ["speculative"],
+            "mean_batch": 5.0, "drafted": 10, "acceptance": 0.7, "cancelled": 2, "modes": ["speculative"],
         })
         vllm = kit.Metrics(
             'vllm:spec_decode_num_accepted_tokens_total{engine="0"} 465\n'
             'vllm:spec_decode_num_accepted_tokens_total_created{engine="0"} 1.7e9\n'
             'vllm:spec_decode_num_draft_tokens_total{engine="0"} 1000\n'
         )
-        self.assertEqual(kit.counted(kit.Metrics(""), vllm), {"acceptance": 0.465})
+        self.assertEqual(kit.counted(kit.Metrics(""), vllm), {"drafted": 1000, "acceptance": 0.465})
+        self.assertEqual(kit.counted(vllm, vllm), {"drafted": 0}, "a server that could draft and did not")
+        any_source = kit.Metrics(
+            'sparkplug_mtp_drafted_total{position="0"} 6\nsparkplug_mtp_accepted_total{position="0"} 3\n'
+            'sparkplug_draft_tokens_total{streams="1",k="2",source="mtp",position="0"} 6\n'
+            'sparkplug_draft_tokens_total{streams="1",k="2",source="lookup",position="0"} 4\n'
+            'sparkplug_draft_tokens_accepted_total{streams="1",k="2",source="lookup",position="0"} 4\n'
+        )
+        self.assertEqual(kit.counted(kit.Metrics(""), any_source), {"drafted": 10, "acceptance": 0.4})
         self.assertEqual(kit.counted(None, vllm), {}, "a server without /metrics")
 
 
@@ -499,260 +507,6 @@ class ReportTest(HarnessTest):
         shown = kit.table(["a", "b"], [["x|y", None], ["1\n2", 0]])
         self.assertEqual(shown, "| a | b |\n|---|---|\n| x\\|y | – |\n| 1 2 | 0 |")
         self.assertEqual((kit.number(1234.56), kit.number(None)), ("1,234.6", None))
-
-
-# --- GSM8K --------------------------------------------------------------------------------------
-
-
-class Gsm8kScoringTest(unittest.TestCase):
-    def test_numbers(self):
-        for text, expected in (
-            ("18", "18"), ("1,000", "1000"), ("$1,234.50", "1234.5"), ("0.000", "0"), ("+5", "5"), (".5", "0.5"),
-            ("007", "7"), ("5.", "5"), (" 42 ", "42"), ("1000000", "1000000"), ("-7", "-7"), (12, "12"),
-            ("", None), (".", None), ("abc", None), ("1.2.3", None), ("NaN", None), ("Infinity", None), (None, None),
-        ):
-            self.assertEqual(gsm8k.normalize(text), expected, repr(text))
-
-    def test_answers(self):
-        for content, expected in (
-            ("Total: 2 + 1 = 3 bolts\n\n#### 3", ("3", "hash")),
-            ("#### 5\nthen later #### $1,200.00", ("1200", "hash")),
-            ("####   -7", ("-7", "hash")),
-            ("#####9", ("9", "hash")),
-            ("So the answer is \\boxed{ 42 }.", ("42", "boxed")),
-            ("\\boxed{41} #### 42", ("42", "hash")),
-            ("\\boxed{x} but 12 and then 13.", ("13", "last_number")),
-            ("1,2345", ("5", "last_number")),
-            ("costs .75 each", ("0.75", "last_number")),
-            ("#### none, so 8", ("8", "last_number")),
-            ("no digits at all", (None, None)),
-            ("", (None, None)),
-        ):
-            self.assertEqual(gsm8k.extract(content), expected, repr(content))
-
-    def test_correct_is_equal_as_a_number(self):
-        self.assertTrue(gsm8k.is_correct("1000", "1,000.00"))
-        self.assertTrue(gsm8k.is_correct("-0", "0"))
-        self.assertFalse(gsm8k.is_correct("10", "100"))
-        self.assertFalse(gsm8k.is_correct(None, "3"))
-
-    def test_the_prompt_is_the_baseline_harnesss(self):
-        self.assertEqual(
-            gsm8k.prompt("How many?"),
-            "Solve the math problem concisely step-by-step. End with a final line of the form #### <number> with no "
-            "units or commas in the number.\n\nHow many?",
-        )
-
-
-def rows_of(*correct: bool | None, first: int = 0, gold: str = "1") -> list[dict]:
-    """Result rows; ``None`` stands for a request that failed."""
-    return [
-        {"idx": first + i, "gold": gold, "pred": gold if ok else "0", "correct": bool(ok), "content": f"#### {ok}",
-         "finish_reason": "error" if ok is None else "stop", "completion_tokens": 10}
-        for i, ok in enumerate(correct)
-    ]
-
-
-class Gsm8kPairingTest(HarnessTest):
-    def test_discordant_items_are_counted_both_ways(self):
-        paired = gsm8k.pair(rows_of(True, True, False, False, True), rows_of(True, False, True, False, True))
-        self.assertEqual((paired["lost"], paired["gained"]), ([1], [2]))
-        self.assertEqual((paired["both_correct"], paired["both_wrong"]), (2, 1))
-        self.assertEqual((paired["control_correct"], paired["candidate_correct"], paired["items"]), (3, 3, 5))
-        self.assertEqual((paired["exact_two_sided_p"], paired["same_content"]), (1.0, 3))
-
-    def test_a_failed_request_is_no_wrong_answer_on_the_baseline(self):
-        paired = gsm8k.pair(rows_of(None, True, True), rows_of(True, None, True))
-        self.assertEqual((paired["control_failed"], paired["items"]), ([0], 2))
-        self.assertEqual((paired["lost"], paired["gained"]), ([1], []), "but it is one on the candidate")
-
-    def test_other_questions(self):
-        paired = gsm8k.pair(rows_of(True, True), rows_of(True, True, first=1))
-        self.assertEqual((paired["only_control"], paired["only_candidate"], paired["items"]), ([0], [2], 1))
-        with self.assertRaisesRegex(kit.UsageError, "two test sets"):
-            gsm8k.pair(rows_of(True), rows_of(True, gold="2"))
-        with self.assertRaisesRegex(kit.UsageError, "no question in common"):
-            gsm8k.pair(rows_of(True), rows_of(True, first=9))
-
-    def test_p_is_that_of_the_discordant_pairs(self):
-        base = rows_of(*[True] * 289, *[False] * 11)
-        # The run of docs/M2_NOTES.md §10: 3 lost, 4 gained, 290 correct.
-        run = rows_of(*[False] * 3, *[True] * 286, *[True] * 4, *[False] * 7)
-        paired = gsm8k.pair(base, run)
-        self.assertEqual((paired["candidate_correct"], len(paired["lost"]), len(paired["gained"])), (290, 3, 4))
-        self.assertEqual(paired["exact_two_sided_p"], 1.0)
-
-    def test_saved_results_are_read_in_every_form(self):
-        rows = rows_of(True, False)
-        envelope = {"label": "w25", "results": {"rows": rows}, "config": {}, "target": {"server": "vllm"}}
-        for name, text in (
-            ("lines.jsonl", "\n".join(map(json.dumps, rows)) + "\n\n"),
-            ("report.json", json.dumps(envelope, indent=1)),
-            ("list.json", json.dumps(rows)),
-            ("object.json", json.dumps({"rows": rows})),
-        ):
-            path = self.scratch / name
-            path.write_text(text, encoding="utf-8")
-            loaded = gsm8k.load_rows(str(path))
-            self.assertEqual(loaded.rows, rows, name)
-            self.assertEqual(loaded.label, "w25" if name == "report.json" else name)
-        self.assertEqual(gsm8k.load_rows(str(self.write("one.jsonl", rows[0]))).rows, rows[:1])
-
-    def test_only_a_line_feed_ends_a_row(self):
-        # JSON lets these stand inside a string, and prod-bench and this tool write them as they are.
-        rows = [{**row, "content": "a\u2028b\u2029c\u0085d"} for row in rows_of(True, False)]
-        path = self.scratch / "rows.jsonl"
-        path.write_text("".join(json.dumps(row, ensure_ascii=False) + "\r\n" for row in rows), encoding="utf-8")
-        self.assertEqual(gsm8k.load_rows(str(path)).rows, rows)
-
-    def test_files_that_are_no_results_are_refused(self):
-        for expected, rows in (
-            ("no per-item GSM8K results", []),
-            ("no per-item GSM8K results", [{"results": {"cases": []}}]),
-            ("without an integer `idx`", [{"idx": True, "correct": True}, {"idx": 1, "correct": True}]),
-            ("a true or false `correct`", [{"idx": 0}, {"idx": 1}]),
-            ("occurs twice", rows_of(True) * 2),
-        ):
-            with self.subTest(expected), self.assertRaisesRegex(kit.UsageError, expected):
-                gsm8k.load_rows(str(self.write("rows.jsonl", *rows)))
-        with self.assertRaisesRegex(kit.UsageError, "No such file"):
-            gsm8k.load_rows(str(self.scratch / "missing"))
-
-    def test_the_verdict_is_g_q1s_and_nothing_passes_off_its_protocol(self):
-        config = {"concurrency": 8, "max_tokens": 1024, "extra_body": {}}
-        base = rows_of(*[True] * 289, *[False] * 11)
-
-        def verdict(run: list[dict], baseline: list[dict] | None = base, server: str = "vllm", **changed):
-            paired = None if baseline is None else {**gsm8k.pair(baseline, run), "control_server": server}
-            return gsm8k.judge(gsm8k.summarize(run, 1.0), {**config, **changed}, paired)
-
-        good = rows_of(*[True] * 285, *[False] * 15)
-        self.assertEqual((verdict(good).id, verdict(good).verdict), ("G-Q1@c8", kit.PASS))
-        self.assertEqual(verdict(good, concurrency=1).id, "G-Q1")
-        self.assertEqual(verdict(good, extra_body={"x_mtp_k": 2}).verdict, kit.PASS)
-        for expected, reason, gate in (
-            (kit.FAIL, "284 is below 285", verdict(rows_of(*[True] * 284, *[False] * 16))),
-            (kit.FAIL, "284 is below 285", verdict(rows_of(*[True] * 284, *[False] * 16), None)),
-            (kit.FAIL, "p is below 0.05: the baseline is better", verdict(good, rows_of(*[True] * 300))),
-            (kit.FAIL, "p is below 0.05: this run is better", verdict(rows_of(*[True] * 300))),
-            (kit.FAIL, "1 requests failed", verdict(rows_of(*[True] * 299, None))),
-            (kit.FAIL, "2 requests failed", verdict(rows_of(True, None, None), None)),
-            (kit.UNJUDGED, "no --baseline", verdict(good, None)),
-            (kit.UNJUDGED, "299 questions, not 300", verdict(good[:299], base[:299])),
-            (kit.UNJUDGED, "max_tokens 512", verdict(good, max_tokens=512)),
-            (kit.UNJUDGED, "--extra-body set top_p", verdict(good, extra_body={"top_p": 0.9, "x_mtp_k": 2})),
-            (kit.UNJUDGED, "do not say how they were measured", verdict(good, concurrency=None)),
-            (kit.UNJUDGED, "other questions", verdict(good, [*base, *rows_of(True, first=300)])),
-            (kit.UNJUDGED, "measure it again", verdict(good, rows_of(None, *[True] * 299))),
-            (kit.UNJUDGED, "is a sparkplug run", verdict(good, server="sparkplug")),
-        ):
-            with self.subTest(reason):
-                self.assertEqual(gate.verdict, expected, gate)
-                self.assertIn(reason, gate.reason)
-
-
-class Gsm8kRunTest(HarnessTest):
-    def questions(self, count: int) -> list[dict]:
-        return [
-            {"idx": i, "question": f"Ada has {i} and {2 * i} more. How many?", "gold": str(3 * i)} for i in range(count)
-        ]
-
-    def run_gsm8k(self, server: MockServer, items: list[dict], *args) -> int:
-        return self.run_tool(
-            gsm8k, "--url", server.url, "--dataset", self.write("test.jsonl", *items), "--limit", len(items),
-            "--out-dir", self.scratch / "out", *args,
-        )
-
-    def test_eight_at_a_time_and_paired_with_the_baseline(self):
-        items = self.questions(300)
-        base = [{**row, "gold": item["gold"]} for item, row in zip(items, rows_of(*[True] * 295, *[False] * 5))]
-        with MockServer(gather=8) as server:
-            baseline = self.write("base.jsonl", *base)
-            code = self.run_gsm8k(server, items, "--baseline", baseline, "--extra-body", '{"x_mtp_k": 2}', "--gate")
-            self.assertEqual(server.peak, 8, "eight at once, and never more")
-            sent = {body["messages"][0]["content"]: body for body in server.seen}
-        self.assertEqual(code, kit.OK, self.err)
-        self.assertEqual(len(sent), 300)
-        text = gsm8k.prompt(items[7]["question"])
-        self.assertEqual(sent[text], {
-            "model": "mock", "messages": [{"role": "user", "content": text}], "temperature": 0.0, "max_tokens": 1024,
-            "x_mtp_k": 2,
-        })
-        report = self.report("gsm8k")
-        self.assertEqual((report["gates"][0]["id"], report["gates"][0]["verdict"]), ("G-Q1@c8", kit.PASS))
-        self.assertEqual(report["results"]["summary"]["correct"], 300)
-        self.assertEqual(report["results"]["paired"]["gained"], list(range(295, 300)))
-        self.assertEqual([row["idx"] for row in report["results"]["rows"]], list(range(300)))
-        self.assertGreater(report["results"]["run"]["mean_batch"], 1)
-        self.assertIn("exact McNemar p = 0.0625", self.out)
-        with (self.scratch / "out/gsm8k.jsonl").open(encoding="utf-8") as file:
-            lines = [json.loads(line) for line in file]
-        self.assertEqual({tuple(line) for line in lines}, {gsm8k.ROW_KEYS}, "the baseline harness's keys, in its order")
-        row = next(line for line in lines if line["idx"] == 7)
-        read = (row["pred"], row["correct"], row["method"], row["finish_reason"])
-        self.assertEqual(read, ("21", True, "hash", "stop"))
-        self.assertGreater(row["reasoning_len"], 0)
-        # The rows alone pair again without a server, but do not say how they were measured.
-        saved, base_file = self.scratch / "out/gsm8k.jsonl", self.scratch / "base.jsonl"
-        self.assertEqual(self.run_tool(gsm8k, "--candidate", saved, "--baseline", base_file, "--gate"), kit.NOT_JUDGED)
-        report_file = self.scratch / "out/gsm8k.json"
-        self.assertEqual(self.run_tool(gsm8k, "--candidate", report_file, "--baseline", base_file, "--gate"), kit.OK)
-        self.assertIn("exact McNemar p = 0.0625", self.out)
-
-    def test_a_wrong_answer_and_a_missing_one(self):
-        with MockServer(answers={"Ada has 2 and": "I cannot say.", "Ada has 3 and": "#### 8"}) as server:
-            code = self.run_gsm8k(server, self.questions(4))
-        self.assertEqual(code, kit.OK, "four questions are not the gate's 300, so nothing failed")
-        summary = self.report("gsm8k")["results"]["summary"]
-        self.assertEqual((summary["correct"], summary["no_extract_count"], summary["errors"]), (2, 1, 0))
-        self.assertIn("4 questions, not 300", self.out)
-
-    def test_a_full_queue_is_waited_for(self):
-        with MockServer(refuse=5) as server, mock.patch.object(time, "sleep", wraps=time.sleep) as sleep:
-            code = self.run_gsm8k(server, self.questions(6))
-        self.assertEqual(sleep.call_args_list.count(mock.call(0.01)), 5, "as long as Retry-After says")
-        results = self.report("gsm8k")["results"]
-        self.assertEqual((code, results["run"]["refusals_429"]), (kit.OK, 5))
-        self.assertEqual((results["summary"]["correct"], results["summary"]["errors"]), (6, 0))
-        for headers, seconds in (({}, 1), ({"retry-after": "3"}, 3), ({"retry-after": "3600"}, 30),
-                                 ({"retry-after": "-1"}, 0), ({"retry-after": "Tue, 22 Dec 2026 07:28:00 GMT"}, 1)):
-            self.assertEqual(gsm8k.retry_after(kit.Reply(429, headers, b"", 0.0)), seconds)
-
-    def test_failed_requests_are_rows_too(self):
-        items = [gsm8k.Item(i, "Ada has 1 and 2 more.", "3") for i in range(2)]
-        target = kit.Target(kit.Client("http://127.0.0.1:9", timeout=5), {"id": "m"})
-        with mock.patch.object(kit, "log"):
-            rows, _ = gsm8k.run(target, items, 2, 16)
-        self.assertEqual([(row["idx"], row["correct"], row["finish_reason"]) for row in rows],
-                         [(0, False, "error"), (1, False, "error")])
-        self.assertIn("127.0.0.1:9", rows[0]["error"])
-        self.assertEqual(gsm8k.summarize(rows, 1.0)["errors"], 2)
-        for body in (b"[]", b'{"choices": []}', b'{"choices": [{"message": null}]}',
-                     b'{"choices": [{"message": {"content": ["3"]}}]}'):
-            reply = kit.Reply(200, {}, body, 0.1)
-            with mock.patch.object(kit.Client, "post", return_value=reply):
-                self.assertIn("not a chat completion", gsm8k.ask(target, items[0], 16)[0]["error"], body)
-
-    def test_datasets(self):
-        upstream = {"question": "b?", "answer": "x <<1+1=2>>\n#### 1,002"}
-        path = self.write("test.jsonl", {"idx": 4, "question": "a?", "gold": 3}, upstream)
-        self.assertEqual(gsm8k.load_dataset(str(path), 2), [gsm8k.Item(4, "a?", "3"), gsm8k.Item(1, "b?", "1002")])
-        self.assertEqual(len(gsm8k.load_dataset(str(path), 1)), 1)
-        for expected, rows in (
-            ("has 1 questions, not the 2 asked for", [upstream]),
-            (":1: no `question`", [{"gold": "1"}]),
-            ("'many' is not a number", [{"question": "c?", "gold": "many"}]),
-            ("occurs twice", [{**upstream, "idx": 1}] * 2),
-        ):
-            with self.subTest(expected), self.assertRaisesRegex(kit.UsageError, expected):
-                gsm8k.load_dataset(str(self.write("bad.jsonl", *rows)), 2)
-
-    def test_another_test_set_is_refused_before_the_first_request(self):
-        base = self.write("base.jsonl", *rows_of(True, True, True, gold="77"))
-        with MockServer() as server:
-            code = self.run_gsm8k(server, self.questions(3), "--baseline", base)
-            self.assertEqual((code, server.seen), (kit.USAGE, []))
-        self.assertIn("two test sets", self.err)
 
 
 # --- Needle -------------------------------------------------------------------------------------
@@ -827,7 +581,7 @@ class NeedleRunTest(HarnessTest):
         self.results = self.report("needle")["results"]
         return code
 
-    def test_every_length_and_depth(self):
+    def test_every_depth_of_64k(self):
         with MockServer(max_model_len=200_000) as server:  # the mock's words make more tokens than the real ones
             self.assertEqual(self.run_needle(server, "--gate"), kit.OK, self.err)
             body = server.seen[0]
@@ -836,17 +590,15 @@ class NeedleRunTest(HarnessTest):
             "stream_options": {"include_usage": True},
         })
         cases = self.results["cases"]
-        self.assertEqual([(c["context"], c["depth"]) for c in cases],
-                         [(k * 1000, d) for k in (32, 64, 128) for d in (0, 25, 50, 75, 100)])
+        self.assertEqual([(c["context"], c["depth"]) for c in cases], [(64_000, d) for d in (0, 25, 50, 75, 100)])
         found = {(c["outcome"], c["contained"], c["finish_reason"], c["error"]) for c in cases}
         self.assertEqual(found, {(kit.PASS, True, "stop", None)})
         for case in cases:
             self.assertGreater(case["ttft_ms"], 0)
             self.assertAlmostEqual(case["prefill_tok_s"], case["prompt_tokens"] * 1000 / case["ttft_ms"])
             self.assertGreater(case["decode_tok_s"], 0)
-        self.assertEqual([(s["exact"], s["cases"]) for s in self.results["summary"]], [(5, 5)] * 3)
-        gates = [gate["id"] for gate in self.report("needle")["gates"]]
-        self.assertEqual(gates, ["needle-32k", "needle-64k", "needle-128k"])
+        self.assertEqual([(s["exact"], s["cases"]) for s in self.results["summary"]], [(5, 5)])
+        self.assertEqual([gate["id"] for gate in self.report("needle")["gates"]], ["needle-64k"])
 
     def test_the_code_with_words_around_it_is_a_miss(self):
         with MockServer(faults=["needle_missed"]) as server:
@@ -865,6 +617,7 @@ class NeedleRunTest(HarnessTest):
             fits = ("--contexts", "2k,64k", "--depths", "50")
             self.assertEqual(self.run_needle(server, *fits), kit.OK)
             self.assertEqual(len(server.seen), 1, "the long one is not sent")
+            self.assertEqual([gate["id"] for gate in self.report("needle")["gates"]], ["needle-2k", "needle-64k"])
             self.assertEqual(self.run_needle(server, *fits, "--gate"), kit.NOT_JUDGED)
             self.assertIn("| 64k | – | – |", self.out, "no recall, which is not a recall of zero")
             self.assertIn("**needle-64k: not judged**: nothing asked", self.out)
@@ -896,73 +649,28 @@ class NeedleRunTest(HarnessTest):
 # --- The probe ----------------------------------------------------------------------------------
 
 
-def stream_at(sent: float, text_at: list[float], tokens: int, text: str = "x", **more) -> kit.ChatStream:
-    """A finished stream with these times."""
-    stream = kit.ChatStream(sent=sent, text_at=text_at, end=text_at[-1], status=200, **more)
-    stream.chunks.add(chunk({"role": "assistant", "content": text}))
+def finished() -> kit.ChatStream:
+    stream = kit.ChatStream(sent=0.0, text_at=[1.0, 2.0], end=2.0, status=200)
+    stream.chunks.add(chunk({"role": "assistant", "content": "x"}))
     stream.chunks.add(chunk({}, "length"))
-    stream.chunks.add({**chunk({}), "choices": [], "usage": {"prompt_tokens": 7, "completion_tokens": tokens}})
     return stream
 
 
-class ProbeAggregationTest(unittest.TestCase):
-    def test_the_rates_of_a_pass(self):
-        # Two streams of 5 and 9 tokens: 12 after the first ones, between 1.0 and 3.0 s; 14 in the 3 s from 0.0 on.
-        rates = probe.rates([stream_at(0.0, [1.0, 2.0], 5), stream_at(0.5, [1.5, 2.0, 3.0], 9)])
-        self.assertEqual((rates["decode_tok_s"], rates["completion_tokens"], rates["wall_s"]), (6.0, 14, 3.0))
-        self.assertAlmostEqual(rates["tok_s_incl_ttft"], 14 / 3)
-        self.assertIsNone(probe.rates([kit.ChatStream(error="refused")])["decode_tok_s"])
-        self.assertIsNone(probe.rates([stream_at(0.0, [1.0], 1)])["decode_tok_s"], "one chunk spans no time")
-
-    def test_sixteen_streams_are_pooled(self):
-        # Stream i starts to speak after (i + 1) · 10 ms, then a chunk of two tokens every 20 ms, the last after 40 ms.
-        def one_pass(start: float) -> list[kit.ChatStream]:
-            firsts = [start + (i + 1) / 100 for i in range(16)]
-            return [stream_at(start, [t, t + 0.02, t + 0.04, t + 0.08], 8) for t in firsts]
-
-        s = probe.summarize([one_pass(0.0), one_pass(100.0)], 8)
-        self.assertEqual((s["streams"], s["finished"], s["comparable"], s["notes"]), (32, 32, True, []))
-        self.assertEqual(s["ttft_ms"]["n"], 32)
-        self.assertAlmostEqual(s["ttft_ms"]["p50"], 85)
-        self.assertAlmostEqual(s["ttft_ms"]["p95"], 154.5)
-        self.assertEqual(s["itl_ms"]["n"], 96)
-        self.assertAlmostEqual(s["itl_ms"]["p50"], 20)
-        self.assertAlmostEqual(s["itl_ms"]["p95"], 40)
-        self.assertAlmostEqual(s["itl_ms"]["p99"], 40)
-        self.assertAlmostEqual(s["tpot_ms"]["p50"], 80 / 7)
-        self.assertAlmostEqual(s["stream_tok_s"]["p50"], 87.5)
-        self.assertEqual(s["tokens_per_chunk"], 2)
-        # 16 · 7 tokens between the first chunk at 10 ms and the last at 240 ms.
-        for mean, expected in ((s["decode_tok_s"], 112 / 0.23), (s["tok_s_incl_ttft"], 128 / 0.24)):
-            self.assertAlmostEqual(mean["mean"], expected, places=3)
-            self.assertAlmostEqual(mean["sd"], 0, places=3)
-
-    def test_streams_that_did_other_work_are_not_compared(self):
-        full, short = stream_at(0.0, [1.0, 2.0], 8), stream_at(0.0, [1.0, 2.0], 3)
+class ProbeVerdictTest(unittest.TestCase):
+    def test_the_verdict_on_a_pass_in_peace(self):
         refused, broken = kit.ChatStream(status=429, error="HTTP 429"), kit.ChatStream(status=200, error="cut")
-        for streams, note in (
-            ([full, short], "1 of 2 streams ended before 8 tokens"),
-            ([full, refused], "1 of 2 streams were refused with 429"),
-            ([full, broken], "1 of 2 streams failed: cut"),
+        odd = finished()
+        odd.chunks.problem("two roles")
+        for streams, expected, reason in (
+            ([finished(), finished()], kit.PASS, ""),
+            ([finished(), refused], kit.UNJUDGED, "for 2 at once, start sparkplug with --queue-capacity 2"),
+            ([finished(), broken], kit.FAIL, "stream 1: cut"),
+            ([refused, broken], kit.FAIL, "stream 1: cut"),
+            ([finished(), odd], kit.FAIL, "two roles"),
         ):
-            s = probe.summarize([streams], 8)
-            self.assertEqual((s["comparable"], s["notes"]), (False, [note]))
-        self.assertEqual(probe.judge_streams(2, probe.summarize([[full, broken]], 8)).verdict, kit.FAIL)
-        self.assertEqual(probe.judge_streams(2, probe.summarize([[full, refused]], 8)).verdict, kit.UNJUDGED)
-        self.assertEqual(probe.judge_streams(2, probe.summarize([[full, short]], 8)).verdict, kit.PASS)
-        full.chunks.problem("odd")
-        self.assertEqual(probe.judge_streams(1, probe.summarize([[full]], 8)).verdict, kit.FAIL)
-
-    def test_a_failure_in_the_warm_up_is_not_discarded(self):
-        full, broken = stream_at(0.0, [1.0, 2.0], 8), kit.ChatStream(status=500, error="HTTP 500")
-        target = kit.Target(kit.Client("http://127.0.0.1:9", timeout=5), {"id": "m"})
-        config = {"nonce": 1, "prompt_tokens": 100, "max_tokens": 8, "passes": 1, "aborts": False}
-        passes = [[full, broken], [full, full]]
-        with mock.patch.object(probe, "run_pass", side_effect=passes), mock.patch.object(kit, "log"):
-            summary = probe.probe(target, 2, config)["summary"]
-        self.assertEqual((summary["finished"], summary["comparable"], summary["ttft_ms"]["n"]), (2, True, 2))
-        gate = probe.judge_streams(2, summary)
-        self.assertEqual((gate.verdict, gate.reason), (kit.FAIL, "warm-up, stream 1: HTTP 500"))
+            gate = probe.judge_streams(2, probe.summarize(streams))
+            self.assertEqual(gate.verdict, expected, gate)
+            self.assertIn(reason, gate.reason or "")
 
     def test_the_verdict_on_hanging_up(self):
         fine = {
@@ -987,7 +695,7 @@ class ProbeAggregationTest(unittest.TestCase):
         self.assertEqual(others.verdict, kit.PASS, "only sparkplug promises that a stream's text is its own")
 
     def test_an_error_before_a_client_could_hang_up_counts_too(self):
-        fine, left = stream_at(0.0, [1.0, 2.0], 8), kit.ChatStream(status=200, left=True)
+        fine, left = finished(), kit.ChatStream(status=200, left=True)
         target = kit.Target(kit.Client("http://127.0.0.1:9", timeout=5), {"id": "m"})
         for status, expected, reason in ((500, kit.FAIL, "stream 1: HTTP 500"), (429, kit.UNJUDGED, "429")):
             unlucky = kit.ChatStream(status=status, error=f"HTTP {status}")
@@ -1027,27 +735,23 @@ class ProbeRunTest(HarnessTest):
         return code
 
     def test_sixteen_at_once(self):
-        with MockServer(max_concurrency=16, gather=16) as server:
-            code = self.run_probe(server, "--levels", 16, "--passes", 2, "--max-tokens", 32, "--no-aborts", "--gate")
+        with MockServer(step_s=0.001, max_concurrency=16, gather=16) as server:
+            code = self.run_probe(server, "--levels", 16, "--max-tokens", 200, "--gate")
             self.assertEqual((code, server.peak), (kit.OK, 16), self.err)
             body = server.seen[0]
         self.assertEqual({key: body[key] for key in body if key != "messages"}, {
-            "model": "mock", "temperature": 0.0, "max_tokens": 32, "ignore_eos": True, "stream": True,
+            "model": "mock", "temperature": 0.0, "max_tokens": 200, "ignore_eos": True, "stream": True,
             "stream_options": {"include_usage": True},
         })
-        summary, passes = self.levels[16]["summary"], self.levels[16]["passes"]
-        self.assertEqual((summary["finished"], summary["comparable"]), (32, True))
-        self.assertEqual((len(passes), [len(one["streams"]) for one in passes]), (2, [16, 16]))
-        chunks = [len(stream["chunk_offsets_ms"]) for one in passes for stream in one["streams"]]
-        self.assertEqual((summary["ttft_ms"]["n"], summary["itl_ms"]["n"]), (32, sum(chunks) - 32))
-        self.assertAlmostEqual(summary["tokens_per_chunk"], 32 * 32 / sum(chunks))
-        self.assertGreater(summary["mean_batch"], 1)
-        self.assertEqual(self.verdicts, {"streams@c16": kit.PASS})
-        self.assertRegex(self.out, r"\| 16 \| [\d,.]+ ± [\d.]+ \|")
+        level = self.levels[16]
+        self.assertEqual((level["summary"]["finished"], level["aborts"]["stayed_finished"]), (16, 8))
+        self.assertEqual({stream["completion_tokens"] for stream in level["streams"]}, {200})
+        self.assertEqual(self.verdicts, {"streams@c16": kit.PASS, "aborts@c16": kit.PASS})
+        self.assertIn("| 16 | 16 | 4 | 4 | 8 | 0 | 0 |", self.out)
 
     def test_all_levels_with_clients_that_hang_up(self):
         with MockServer(step_s=0.001) as server:
-            code = self.run_probe(server, "--passes", 1, "--max-tokens", 200, "--gate")
+            code = self.run_probe(server, "--max-tokens", 200, "--gate")
             cancelled = server.counters["cancelled"]
         self.assertEqual(code, kit.OK, self.err)
         self.assertEqual(list(self.levels), [1, 4, 8, 16])
@@ -1055,7 +759,7 @@ class ProbeRunTest(HarnessTest):
         left = [(a["left_mid_stream"], a["left_before_first_token"], a["stayed"]) for a in aborts]
         self.assertEqual(left, [(1, 0, 0), (1, 1, 2), (2, 2, 4), (4, 4, 8)])
         self.assertEqual(cancelled, 15, "the server noticed every one of them")
-        self.assertIn("c16: the server runs 8 streams at once", self.out)
+        self.assertIn("The server runs 8 streams at once. At c16 the others wait in its queue.", self.out)
 
     def test_a_server_that_does_not_get_over_it(self):
         for fault, reason in (
@@ -1066,19 +770,19 @@ class ProbeRunTest(HarnessTest):
         ):
             with (self.subTest(fault), mock.patch.object(probe, "DRAIN_TIMEOUT", 0.3),
                   MockServer(step_s=0.001, max_concurrency=16, faults=[fault]) as server):
-                code = self.run_probe(server, "--levels", 4, "--passes", 1, "--max-tokens", 200)
+                code = self.run_probe(server, "--levels", 4, "--max-tokens", 200)
                 self.assertEqual(code, kit.GATE_FAILED)
                 self.assertEqual(self.verdicts, {"streams@c4": kit.PASS, "aborts@c4": kit.FAIL})
                 self.assertIn(reason, self.out)
 
     def test_streams_that_break_and_requests_that_are_refused(self):
         with MockServer(faults=["cut_streams"]) as server:
-            self.assertEqual(self.run_probe(server, "--levels", 2, "--passes", 1, "--no-aborts"), kit.GATE_FAILED)
-            self.assertIn("2 of 2 streams failed", self.out)
+            self.assertEqual(self.run_probe(server, "--levels", 2), kit.GATE_FAILED)
+            self.assertEqual(self.verdicts["streams@c2"], kit.FAIL)
+            self.assertIn("0 of 2 finished", self.out)
         with MockServer(refuse=5) as server:
-            args = ("--levels", 4, "--passes", 1, "--max-tokens", 16, "--no-aborts", "--gate")
-            self.assertEqual(self.run_probe(server, *args), kit.NOT_JUDGED)
-            self.assertIn("1 of 4 streams were refused with 429", self.out)
+            self.assertEqual(self.run_probe(server, "--levels", 4, "--gate"), kit.NOT_JUDGED)
+            self.assertEqual(self.verdicts["streams@c4"], kit.UNJUDGED)
             self.assertIn("for 4 at once, start sparkplug with --queue-capacity 4", self.out)
 
 
@@ -1149,6 +853,7 @@ CAUGHT = {
     "response_text_differs": "responses.stream",
     "response_says_completed": "responses.incomplete",
     "response_no_text": "responses.sync",
+    "silent": "chat.stream responses.sync",
     "previous_ignored": "responses.previous",
     "instructions_dropped": "responses.items",
     "input_unchecked": "responses.invalid",
@@ -1169,8 +874,13 @@ CAUGHT = {
     "messages_unchecked": "errors.missing_messages errors.empty_messages",
     "path_unchecked": "errors.unknown_path",
 }
-# Faults the conformance suite does not look for: the probe and the needle suite do.
-ELSEWHERE = {"leaks_slots", "abort_breaks_others", "abort_breaks_later", "abort_changes_text", "needle_missed"}
+# Faults the conformance suite does not look for: the probe and the needle suite do, and the paired runs of
+# test_paired.py.
+ELSEWHERE = {
+    "leaks_slots", "abort_breaks_others", "abort_breaks_later", "abort_changes_text", "needle_missed",
+    "drafts_hurt", "batch_hurts", "cache_hurts", "constraint_hurts", "drafts_reword", "batch_rewords", "cache_rewords",
+    "k_ignored", "bypass_ignored", "strict_ignored",
+}
 
 
 class ParityTest(HarnessTest):
@@ -1262,6 +972,13 @@ class ParityTest(HarnessTest):
         ):
             self.assertEqual(list(parity.mismatches(value, spec, "x")), expected)
 
+    def test_a_model_with_random_weights_may_say_nothing(self):
+        with MockServer(faults=["silent"]) as server:
+            args = ("--url", server.url, "--only", "chat.stream,responses.sync", "--gate")
+            self.assertEqual(self.run_tool(parity, *args), kit.GATE_FAILED)
+            self.assertEqual(self.run_tool(parity, *args, "--wire-only"), kit.NOT_JUDGED)
+        self.assertIn("parity: not judged**: 2 not judged", self.out)
+
     def test_the_command_line(self):
         with MockServer(api_key="k", max_model_len=2000, without=["format"]) as server:
             args = ("--url", server.url + "/v1", "--api-key", "k", "--out-dir", self.scratch / "out", "--overwrite")
@@ -1282,19 +999,7 @@ class ParityTest(HarnessTest):
 
 
 class ProcessTest(HarnessTest):
-    """The tools as a user starts them: isolated from the environment, and with warnings as errors."""
-
-    SCRIPTS = ("openai_parity.py", "batched_gsm8k.py", "needle_suite.py", "concurrency_probe.py")
-
-    def start(self, script: str, *args) -> subprocess.Popen:
-        command = [sys.executable, "-I", "-W", "error", str(TOOLS / script), *map(str, args)]
-        env = {k: v for k, v in os.environ.items() if k != "SPARKPLUG_API_KEY"}
-        process = subprocess.Popen(
-            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, cwd=self.scratch,
-        )
-        self.addCleanup(process.wait)
-        self.addCleanup(process.kill)
-        return process
+    SCRIPTS = ("openai_parity.py", "paired_eval.py", "needle_suite.py", "concurrency_probe.py")
 
     def test_help_and_usage_errors(self):
         for process in [self.start(script, "--help") for script in self.SCRIPTS]:
@@ -1302,7 +1007,7 @@ class ProcessTest(HarnessTest):
             self.assertEqual((process.returncode, err), (kit.OK, ""))
             self.assertIn("--out-dir", out)
         for process in (
-            self.start("batched_gsm8k.py"), self.start("needle_suite.py", "--depths", "120"),
+            self.start("paired_eval.py", "--suites", "essays"), self.start("needle_suite.py", "--depths", "120"),
             self.start("concurrency_probe.py", "--levels", "0"), self.start("openai_parity.py", "--extra-body", "[1]"),
         ):
             _, err = process.communicate(timeout=60)
@@ -1312,9 +1017,7 @@ class ProcessTest(HarnessTest):
     def test_a_server_that_is_not_there(self):
         with socket.create_server(("127.0.0.1", 0)) as unused:
             url = f"http://127.0.0.1:{unused.getsockname()[1]}"
-        dataset = self.write("test.jsonl", {"question": "?", "gold": "1"})
-        extra = {"batched_gsm8k.py": ("--dataset", dataset, "--limit", 1)}
-        for process in [self.start(script, "--url", url, *extra.get(script, ())) for script in self.SCRIPTS]:
+        for process in [self.start(script, "--url", url) for script in self.SCRIPTS]:
             out, err = process.communicate(timeout=60)
             self.assertEqual((process.returncode, out), (kit.RUN_FAILED, ""))
             self.assertIn("Connection refused", err)
@@ -1325,7 +1028,7 @@ class ProcessTest(HarnessTest):
         url = server.stdout.readline().strip()
         runs = (
             ("openai_parity.py", "--only", "chat.*"), ("needle_suite.py", "--contexts", "4k"),
-            ("concurrency_probe.py", "--levels", "1,2", "--passes", "1", "--max-tokens", "64", "--no-aborts"),
+            ("concurrency_probe.py", "--levels", "1,2"),
         )
         for process in [self.start(script, "--url", url, "--gate", *args) for script, *args in runs]:
             out, err = process.communicate(timeout=60)

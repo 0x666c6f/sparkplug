@@ -1,0 +1,43 @@
+{
+  "title": "Qwen4-35B-A3B",
+  "arch": "qwen4_moe",
+  "served_as": ["qwen4", "qwen"],
+  "recipes": {
+    "stock": {
+      "fp8": "the release's own numbers (Qwen/Qwen4-35B-A3B-FP8), copied bit for bit"
+    },
+    "reference_only": {
+      "int4-fp8": "sparkplug's converter quantizes to it. G-QW4 pairs it with `fp8`, and until that is decided it is out of the stock-only scope"
+    }
+  },
+  "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+  "reasoning": {
+    "efforts": ["off", "low", "high", "xhigh"],
+    "default": "high",
+    "suites": "low",
+    "reply_fields": ["reasoning", "reasoning_content"]
+  },
+  "end_tokens": {"<|im_end|>": 248046, "<|endoftext|>": 248044},
+  "markers": [
+    "<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>", "<tool_call>", "</tool_call>",
+    "<tool_response>", "</tool_response>"
+  ],
+  "context": 1048576,
+  "suites": {"tools": 2048, "json": 2048, "quote": 2048, "gsm8k": 1024},
+  "comparisons": {
+    "k": "the release has a draft layer, but sparkplug's program does not run it yet",
+    "streams": true,
+    "cache": true,
+    "constraint": "sparkplug holds only NemoChonk's chat format to a schema"
+  },
+  "notes": [
+    "sparkplug has no device kernels for it yet (G-QW3): `sparkplug serve` runs it on the reference backend, which is for tests, and `int4-fp8` not at all. So nothing here has met the model.",
+    "Without reasoning (`off`, or `enable_thinking: false`) the model card asks for other sampling: temperature 0.7, top_p 0.80, top_k 20, presence_penalty 1.5.",
+    "The model card keeps earlier reasoning in the prompt (`preserve_thinking`). The suites ask one question at a time, so it does not matter to them."
+  ],
+  "sources": {
+    "sampling": "generation_config.json of Qwen/Qwen4-35B-A3B at c93e56b8 and of its FP8 release at 96ea0a85, which are the same, and the model card",
+    "reasoning": "docs/API_AND_CLI.md §6.4 and the release's encoding_qwen4.py",
+    "tokens": "generation_config.json and tokenizer_config.json of the same revisions"
+  }
+}
