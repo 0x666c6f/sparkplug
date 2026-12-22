@@ -516,12 +516,30 @@ impl Backend for Watched {
 /// The tiny fixture's two blocks, a GDP mixer with a dense FFN and attention with experts, taken apart
 /// and put together as four. In the reference model 20 of the 28 blocks with experts have a GDP mixer;
 /// the fixture has no such block.
-struct Rebuilt(MemStore);
+struct Rebuilt {
+    fixture: MemStore,
+    /// The fixture's `params.json`, with these blocks in its `hybrid_layer_pattern`: what they are can be
+    /// read there as well as off the tensors.
+    params: Vec<u8>,
+}
 
 /// The block of the fixture each block's mixer comes from, and the one its FFN comes from.
 const BLOCKS: [(u16, u16); 4] = [(0, 0), (0, 1), (1, 1), (0, 1)];
 /// The layer of the fixture's drafter: the number of its blocks.
 const FIXTURE_BLOCKS: u16 = 2;
+
+impl Rebuilt {
+    fn new(recipe: RecipeId) -> Rebuilt {
+        let fixture = MemStore::from_bytes(common::artifact(recipe)).unwrap();
+        let mut params: serde_json::Value = serde_json::from_slice(fixture.metadata(MetaKind::Params).unwrap()).unwrap();
+        let sublayers: Vec<char> = params["hybrid_layer_pattern"].as_str().unwrap().chars().collect();
+        assert_eq!(sublayers.len(), 2 * FIXTURE_BLOCKS as usize, "each block of the fixture is a mixer and an FFN");
+        let pattern: String = BLOCKS.iter().flat_map(|&(mixer, ffn)| [sublayers[2 * mixer as usize], sublayers[2 * ffn as usize + 1]]).collect();
+        params["n_layers"] = pattern.len().into();
+        params["hybrid_layer_pattern"] = pattern.into();
+        Rebuilt { fixture, params: params.to_string().into_bytes() }
+    }
+}
 
 impl WeightStore for Rebuilt {
     fn tensor(&self, role: TensorRole, layer: Option<u16>) -> Result<TensorView<'_>, WeightError> {
@@ -547,34 +565,37 @@ impl WeightStore for Rebuilt {
             Some(l) => Some(l - BLOCKS.len() as u16 + FIXTURE_BLOCKS),
             None => None,
         };
-        self.0.tensor(role, from)
+        self.fixture.tensor(role, from)
     }
     fn arch_id(&self) -> ArchId {
-        self.0.arch_id()
+        self.fixture.arch_id()
     }
     fn recipe(&self) -> RecipeId {
-        self.0.recipe()
+        self.fixture.recipe()
     }
     fn tensors(&self) -> &[TensorDesc] {
-        self.0.tensors()
+        self.fixture.tensors()
     }
     fn metadata(&self, kind: MetaKind) -> Option<&[u8]> {
-        self.0.metadata(kind)
+        if kind == MetaKind::Params {
+            return Some(&self.params);
+        }
+        self.fixture.metadata(kind)
     }
     fn residency(&self) -> Residency {
-        self.0.residency()
+        self.fixture.residency()
     }
     fn total_bytes(&self) -> u64 {
-        self.0.total_bytes()
+        self.fixture.total_bytes()
     }
     fn payload_region(&self) -> HostRegion {
-        self.0.payload_region()
+        self.fixture.payload_region()
     }
 }
 
 /// What was seen while `requests` requests generated at `k`, in one batch.
 fn generate(recipe: RecipeId, k: u8, requests: u32) -> Seen {
-    let store = Arc::new(Rebuilt(MemStore::from_bytes(common::artifact(recipe)).unwrap()));
+    let store = Arc::new(Rebuilt::new(recipe));
     let arch = arch_from_store(store.as_ref(), &RouterConfig::default()).unwrap();
     assert_eq!((arch.blocks.len(), arch.mtp.is_some()), (BLOCKS.len(), true));
     // Small, for every launch copies all of it: passes of 16 rows, a context of 64.
