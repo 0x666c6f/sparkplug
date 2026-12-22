@@ -14,17 +14,39 @@
 //! hundred, and with the hardest schemas thirty.
 use crate::spec::SpecGrammarSession;
 use crate::vocab::{Allowed, VocabMaskIndex};
+use std::fmt::Debug;
 use std::time::{Duration, Instant};
 
 /// Streams of a step at most.
 pub const MAX_STREAMS: usize = 16;
+
+/// What follows a text and knows which tokens may come next: a [`SpecGrammarSession`] for a JSON
+/// text, or an [`AnswerSession`](crate::AnswerSession) for a whole answer.
+pub trait Follower: Debug {
+    /// The mask for the token after some drafts, or none if there is no such token.
+    fn mask_after(&mut self, drafts: &[u32], mask: &mut [u64]) -> Option<Allowed>;
+
+    /// Tells this place of this text from every other: what is known of one is good as long as this is
+    /// the same.
+    fn place(&self) -> (u64, u64);
+}
+
+impl Follower for SpecGrammarSession {
+    fn mask_after(&mut self, drafts: &[u32], mask: &mut [u64]) -> Option<Allowed> {
+        SpecGrammarSession::mask_after(self, drafts, mask)
+    }
+
+    fn place(&self) -> (u64, u64) {
+        SpecGrammarSession::place(self)
+    }
+}
 
 /// One stream of a step: the text it writes, and the drafts that the step tries.
 #[derive(Debug)]
 pub struct StepWindow<'a> {
     /// Which of the streams it is: a number less than what [`StepMasks`] were made for.
     pub stream: usize,
-    pub session: &'a mut SpecGrammarSession,
+    pub session: &'a mut dyn Follower,
     pub drafts: &'a [u32],
 }
 
@@ -106,7 +128,7 @@ impl StepMasks {
     ///
     /// # Panics
     /// If there is no such stream, or if there are too many drafts.
-    pub fn row(&mut self, stream: usize, session: &mut SpecGrammarSession, drafts: &[u32]) -> Option<(&[u64], Allowed)> {
+    pub fn row(&mut self, stream: usize, session: &mut dyn Follower, drafts: &[u32]) -> Option<(&[u64], Allowed)> {
         let row = drafts.len();
         assert!(row < self.rows, "{row} drafts");
         let prepared = &mut self.streams[stream];
@@ -132,7 +154,7 @@ impl StepMasks {
 }
 
 impl Prepared {
-    fn begin(&mut self, session: &SpecGrammarSession, drafts: &[u32]) {
+    fn begin(&mut self, session: &dyn Follower, drafts: &[u32]) {
         self.place = session.place();
         self.drafts.clear();
         self.drafts.extend_from_slice(drafts);

@@ -100,6 +100,45 @@ fn a_step_of_sixteen_streams_allocates_nothing() {
 }
 
 #[test]
+fn an_answer_allocates_nothing_within_its_parts() {
+    let vocab = bpe::vocabulary(20_000);
+    let tokenizer = bpe::Tokenizer::new(&vocab);
+    let index = Arc::new(VocabMaskIndex::new(&vocab));
+    let words = index.words();
+    let grammar = |schema| Some(Arc::new(Grammar::json_schema(schema, &GrammarOptions::canonical()).unwrap()));
+    let marks = Marks { ends: vec![2], think: Some((34, 35)), call: Some((9, 32)) };
+    let rules = AnswerRules::new(&index, marks).text(grammar(REPORT_SCHEMA).unwrap());
+    let rules = Arc::new(rules.tool("search", grammar(SEARCH_TOOL)).tool("get_weather", grammar(WEATHER_TOOL)));
+    let encode = |text: &str| tokenizer.encode(text.as_bytes());
+    // Every part with the mark before it: a copy of the JSON is made at its beginning and its end.
+    let calls = [(9, encode("search")), (32, encode(SEARCH)), (9, encode("get_weather")), (32, encode(WEATHER))];
+    for parts in [&[(34, encode("Let me think about that for a moment.")), (35, encode(REPORT))][..], &calls] {
+        let mut answer = rules.begin(AnswerStart::Text).unwrap();
+        let mut masks = vec![0; 8 * words];
+        let mut step = StepMasks::new(&index, 1, 8);
+        for (mark, tokens) in parts {
+            assert!(answer.commit(&[*mark]) && answer.commit(&tokens[..1]));
+            let ((), counted) = measured(|| {
+                for (i, token) in tokens.iter().enumerate().skip(1) {
+                    let ahead = &tokens[i..tokens.len().min(i + 7)];
+                    assert!(answer.mask(&mut masks[..words]).tokens > 0 && mask_has(&masks, *token));
+                    assert_eq!(answer.check_chain(ahead), ahead.len());
+                    assert_eq!(answer.mask_chain(ahead, &mut masks[..(ahead.len() + 1) * words]), ahead.len());
+                    assert!(step.prepare([StepWindow { stream: 0, session: &mut answer, drafts: ahead }], Duration::from_secs(3600)));
+                    assert!(step.row(0, &mut answer, &ahead[..1]).is_some());
+                    if i + 8 < tokens.len() {
+                        assert!(answer.fast_forward(&mut [0; 8], 0) <= 8);
+                    }
+                    assert!(answer.commit(&[*token]));
+                }
+            });
+            assert_eq!(counted.allocations, 0, "after {mark}");
+        }
+        assert!(answer.commit(&[2]) && answer.is_ended());
+    }
+}
+
+#[test]
 fn candidates_are_found_without_allocating() {
     let mut rng = Rng(2);
     let (mut row, mask) = (vec![0.0; 20_000], vec![u64::MAX; 313]);

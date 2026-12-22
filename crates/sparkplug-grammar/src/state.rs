@@ -9,8 +9,11 @@ const HEAP: usize = 4096;
 /// Heap words beyond what is live at which a commit makes room.
 const SLACK: usize = 1024;
 
-/// Numbers the states, so that a checkpoint is known to be of another one.
-static STATES: AtomicU64 = AtomicU64::new(0);
+/// A number that nothing else has, so that a checkpoint is known to be of another state.
+pub(crate) fn number() -> u64 {
+    static NUMBERS: AtomicU64 = AtomicU64::new(0);
+    NUMBERS.fetch_add(1, Ordering::Relaxed)
+}
 
 /// A position in a grammar: the bytes so far, as far as they matter to what may follow.
 ///
@@ -53,7 +56,7 @@ impl GrammarState {
             live: heap.len(),
             heap,
             cursor,
-            id: STATES.fetch_add(1, Ordering::Relaxed),
+            id: number(),
             marks: Vec::with_capacity(64),
             serial: 0,
             at_mark: false,

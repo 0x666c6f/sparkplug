@@ -53,6 +53,10 @@ impl SpecGrammarSession {
         &self.state
     }
 
+    pub(crate) fn terminators(&self) -> &[u32] {
+        &self.terminators
+    }
+
     /// Whether a terminator has been committed: nothing follows.
     pub fn is_ended(&self) -> bool {
         self.state.is_ended()
@@ -121,6 +125,34 @@ impl SpecGrammarSession {
         self.state.commit();
         self.commits += 1;
         true
+    }
+
+    /// Takes the beginning of the text, which is there already and need not be made of tokens. Returns
+    /// false and takes nothing if no text begins like that.
+    #[must_use]
+    pub(crate) fn resume(&mut self, beginning: &[u8]) -> bool {
+        let taken = self.state.advance(beginning);
+        self.state.commit();
+        self.commits += 1;
+        taken
+    }
+
+    /// Whether the text is complete after some drafts, and nothing can be added to it.
+    pub(crate) fn is_full(&mut self, drafts: &[u32]) -> bool {
+        let len = self.state.heap.len();
+        let at = drafts.iter().try_fold(self.state.cursor, |at, token| self.after(at, *token));
+        let GrammarState { grammar, heap, .. } = &mut self.state;
+        let is_full = at.is_some_and(|at| {
+            let stops = |b: u8| {
+                let len = heap.len();
+                let follows = grammar.step(heap, &mut at.clone(), b);
+                heap.truncate(len);
+                !follows
+            };
+            grammar.candidates(&at.at, stops) && grammar.can_end(heap, &at)
+        });
+        self.state.heap.truncate(len);
+        is_full
     }
 
     /// The states after the rows of a window, which share the heap: none of them goes back.

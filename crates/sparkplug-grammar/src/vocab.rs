@@ -145,9 +145,9 @@ impl Trie {
         }
     }
 
-    /// The first of the tokens with the most bytes that `bytes` begins with, and their number.
-    fn longest(&self, bytes: &[u8]) -> Option<(u32, usize)> {
-        let mut longest = None;
+    /// Visits the tokens that `bytes` begins with, the shortest first and those with the same bytes
+    /// together, with the number of these bytes.
+    fn beginnings(&self, bytes: &[u8], mut visit: impl FnMut(&[u32], usize)) {
         let (mut at, mut end) = (0, self.nodes.len() - 1);
         for (depth, b) in bytes.iter().enumerate() {
             while at < end && self.nodes[at].byte != *b {
@@ -160,10 +160,9 @@ impl Trie {
             end = self.nodes[at].skip as usize;
             at += 1;
             if tokens < self.nodes[at].tokens {
-                longest = Some((self.tokens[tokens as usize], depth + 1));
+                visit(&self.tokens[tokens as usize..self.nodes[at].tokens as usize], depth + 1);
             }
         }
-        longest
     }
 }
 
@@ -551,14 +550,34 @@ impl VocabMaskIndex {
     pub fn fast_forward(&self, state: &mut GrammarState, drafts: &mut [u32]) -> usize {
         let mut forced = [0; 256];
         let len = state.forced(&mut forced);
-        let mut rest = &forced[..len];
+        self.cut(&forced[..len], drafts)
+    }
+
+    /// Cuts a text into tokens, each the longest that fits, as far as there is room for them and
+    /// there are such tokens. Returns how many.
+    pub(crate) fn cut(&self, mut text: &[u8], drafts: &mut [u32]) -> usize {
         let mut n = 0;
         while n < drafts.len() {
-            let Some((token, bytes)) = self.all.longest(rest) else { break };
+            let mut longest = None;
+            self.all.beginnings(text, |tokens, bytes| longest = Some((tokens[0], bytes)));
+            let Some((token, bytes)) = longest else { break };
             drafts[n] = token;
-            rest = &rest[bytes..];
+            text = &text[bytes..];
             n += 1;
         }
         n
+    }
+
+    /// Makes a mask of every token there is.
+    pub(crate) fn allow_all(&self, mask: &mut [u64]) {
+        mask.fill(u64::MAX);
+        if let (Some(last), rest @ 1..) = (mask.last_mut(), self.tokens() % 64) {
+            *last = (1 << rest) - 1;
+        }
+    }
+
+    /// Adds the tokens that a text begins with to a mask.
+    pub(crate) fn allow_beginnings(&self, text: &[u8], mask: &mut [u64]) {
+        self.all.beginnings(text, |tokens, _| tokens.iter().for_each(|t| put(mask, *t, true)));
     }
 }
