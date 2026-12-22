@@ -1,0 +1,55 @@
+//! The parts that come from the ring of the last spans: `trace.jsonl` and `fault.json`.
+use std::fmt::Write;
+
+use serde_json::{json, Value};
+use sparkplug_core::telemetry::{span_json, Telemetry};
+
+use crate::{panics, part, Part};
+
+/// The spans of `fault.json`.
+const LAST: u64 = 64;
+
+/// What `--trace-out` would have written of the spans that are still in the ring, line by line. The records of
+/// the requests are not in it: they go to the recorder and are kept nowhere.
+///
+/// `labels` are what the recorder says besides at the end of its first line, such as the runtime profile.
+///
+/// Of all parts take this one last, and [`crate::Meta::now`] right after it: [`crate::examine()`] compares the end
+/// of the trace with the time of the bundle to find an engine that is stuck.
+pub fn trace(tel: &Telemetry, labels: &[(&str, &str)]) -> Part {
+    let (mut cursor, mut spans) = (0, Vec::with_capacity(tel.ring.capacity()));
+    let lost = tel.ring.read_from(&mut cursor, &mut spans);
+    let mut s = String::with_capacity(512 + 192 * spans.len());
+    let _ = write!(
+        s,
+        "{{\"type\":\"meta\",\"version\":1,\"clock\":\"us\",\"epoch_unix_us\":{},\"sparkplug\":\"{}\",\"telemetry_enabled\":{}",
+        tel.epoch_unix_us(),
+        env!("CARGO_PKG_VERSION"),
+        tel.enabled()
+    );
+    for (name, value) in labels {
+        let _ = write!(s, ",{}:{}", Value::from(*name), Value::from(*value));
+    }
+    s.push_str("}\n");
+    for span in &spans {
+        s.push_str(&span_json(span));
+        s.push('\n');
+    }
+    // As far as it was read. The engine may be writing the next ones.
+    let _ = writeln!(s, "{{\"type\":\"end\",\"spans\":{cursor},\"lost\":{lost},\"records_dropped\":{}}}", tel.records_dropped());
+    Part { path: part::TRACE, bytes: s.into_bytes() }
+}
+
+/// What happened: the error of the engine, the panics that [`crate::count_panics`] has seen, and the last 64
+/// spans before the end.
+pub fn fault(error: &str, tel: &Telemetry) -> Part {
+    let (mut cursor, mut spans) = (tel.ring.written().saturating_sub(LAST), Vec::with_capacity(LAST as usize));
+    tel.ring.read_from(&mut cursor, &mut spans);
+    let panics = panics::panics();
+    let last: Vec<Value> =
+        panics.last.iter().map(|p| json!({"where": p.place.name(), "thread": p.thread, "message": p.message, "at": p.at, "unix_ms": p.unix_ms})).collect();
+    let panics = json!({"engine": panics.engine, "http": panics.http, "background": panics.background, "last": last});
+    let spans: Vec<String> = spans.iter().map(|s| format!("\n  {}", span_json(s))).collect();
+    let s = format!("{{\"error\":{},\n \"panics\":{panics},\n \"spans\":[{}]}}\n", Value::from(error), spans.join(","));
+    Part { path: part::FAULT, bytes: s.into_bytes() }
+}
