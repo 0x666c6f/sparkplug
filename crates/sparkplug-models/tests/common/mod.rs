@@ -17,7 +17,7 @@ use sparkplug_core::geometry::GdpGeom;
 use sparkplug_core::ids::{Position, RecipeId, SlotId, TokenId};
 use sparkplug_core::numerics::f32_slice;
 use sparkplug_core::reference::k09::{committed_state, GdpState};
-use sparkplug_core::telemetry::Mode;
+use sparkplug_core::telemetry::{DraftSource, Mode};
 use sparkplug_core::testing::{AfterLaunch, CallFilter, Gate, IdleWork, InterposedBackend, LaneLog, OpenOnDrop, SampleRewrite, SharedBackend, SharedPool};
 use sparkplug_core::tokenizer::Tokenizer;
 use sparkplug_core::weights::{TensorRole, WeightStore};
@@ -822,6 +822,12 @@ pub fn quoting<D: HostDrafter + Clone + Sync + 'static>(doc: Vec<TokenId>, proto
 /// The hybrid drafter that ships, with an index for the fixture's short texts.
 pub fn hybrid() -> HybridDrafter {
     HybridDrafter::new(HybridConfig { lookup: LookupConfig { capacity: 1 << 12, ..Default::default() }, ..Default::default() }).unwrap()
+}
+
+/// How many drafts of `source` the step series of the telemetry count, and how many of them were kept.
+pub fn drafts_by(r: &Rig, source: DraftSource) -> (u64, u64) {
+    let steps = r.engine.telemetry().steps_by_shape().into_iter().filter(|s| s.source == source);
+    steps.fold((0, 0), |(ran, kept), s| (ran + s.drafted.iter().sum::<u64>(), kept + s.accepted.iter().sum::<u64>()))
 }
 
 /// The token that ends a text: the fixture's EOS.

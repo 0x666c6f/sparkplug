@@ -20,6 +20,7 @@ use sparkplug_core::arch::WindowLimits;
 use sparkplug_core::backend::{Backend, KernelCall, SpkStepCtl, SPK_HEAD_ARGMAX, SPK_SV_SAMPLE};
 use sparkplug_core::engine::{emitted_tokens, finish_reason, Event, FinishReason, GenerateRequest, HeadConfig, HostDrafterFactory, KPolicy, StepCosts};
 use sparkplug_core::ids::{Position, RecipeId, TokenId};
+use sparkplug_core::telemetry::DraftSource;
 use sparkplug_core::testing::AfterLaunch;
 use sparkplug_core::{CachePolicy, Health, SamplingParams, StatePool};
 
@@ -75,6 +76,9 @@ fn hd1_windows_of_both_drafters_emit_the_tokens_of_k0() {
             let mtp = (tel.mtp_drafted(0) + tel.mtp_drafted(1), tel.mtp_accepted(0) + tel.mtp_accepted(1));
             assert_eq!(log.observed_mtp(), mtp, "{at}");
             assert!(mtp.1 >= if i == 0 { 5 } else { 1 }, "{at}: {} MTP drafts, made in the step or behind it, held", mtp.1);
+            // The step series tell the two drafters apart.
+            let by = [DraftSource::Lookup, DraftSource::Mtp, DraftSource::Forced].map(|source| drafts_by(&r, source));
+            assert_eq!(by, [log.observed(), mtp, (0, 0)], "{at}");
             // The slot.
             let got = slot_state(&r, &script);
             assert_eq!((got.context_len, r.pool.history(0)), (n, truth[..n as usize].to_vec()), "{at}");

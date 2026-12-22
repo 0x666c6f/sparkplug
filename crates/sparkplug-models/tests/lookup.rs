@@ -18,7 +18,7 @@ use sparkplug_core::engine::{
     emitted_tokens, finish_reason, Event, FinishReason, GenerateRequest, HeadConfig, HostDraftConfig, HostDrafter, HostDrafterFactory, KPolicy,
 };
 use sparkplug_core::ids::{Position, RecipeId, TokenId};
-use sparkplug_core::telemetry::Mode;
+use sparkplug_core::telemetry::{DraftSource, Mode};
 use sparkplug_core::{CachePolicy, SamplingParams, StatePool};
 use sparkplug_spec::{LookupConfig, LookupDrafter};
 
@@ -450,6 +450,9 @@ fn c5_certain_text_is_drafted_and_a_refused_draft_leaves_no_trace() {
                 Some(steps) => assert_eq!((&token_events(&ev), s.forced_accepted), (steps, s.forced_drafted), "{at}"),
                 None => assert!(s.forced_accepted > 10 && s.forced_drafted > s.forced_accepted + 5, "{at}: {s:?}"),
             }
+            // A step that ran certain text counts as the constraint's, whoever drafted what was before it.
+            let [host, forced] = [DraftSource::Lookup, DraftSource::Forced].map(|source| drafts_by(&r, source));
+            assert!(forced.0 >= s.forced_drafted && forced.1 >= s.forced_accepted && (host.1 > 0) == copies, "{at}: {host:?}, {forced:?}, {s:?}");
             let got = slot_state(&r, &script);
             assert_eq!((got.context_len, r.pool.history(0)), (state.context_len, plain.pool.history(0)), "{at}");
             assert!(got.trunk == state.trunk && got.gdp == state.gdp && checkpoint_bytes(&r, 128) == grid, "{at}");

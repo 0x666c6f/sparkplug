@@ -995,9 +995,10 @@ Still open:
   `--host-drafter hybrid` asks for it, and without a host drafter otherwise, until E-S2 has timed it (§10.3).
 - **Host windows for several slots, picked together.** The engine asks every drafter for itself, and runs as many of
   the drafts as pay in the program (§7.4). The coordinator of §7.6 is not wired up.
-- **Telemetry.** Host drafts appear only in `EngineStats` (`host_draft_steps`, `host_drafted`,
-  `host_accepted`, and `mtp_on_demand` for the programs behind them). In the step records a host window
-  is a step of K = 0 with more rows than one, so the MTP drafter's acceptance counts its own drafts only.
+- **Telemetry of one request.** The step records and the step series name who drafted a window
+  (`telemetry::DraftSource`: `lookup` for a host drafter, `forced` for a constraint that was certain of a token
+  in it; HD-1, C-5), and the MTP drafter's acceptance counts its own drafts only. `EngineStats` has the totals
+  (`host_draft_steps`, `host_drafted`, `host_accepted`, and `mtp_on_demand` for the programs behind them).
   Per-request counts in `RequestRecord` are not built.
 - **Host windows on a dense artifact.** `DenseArch` (ADR-011's `dense` profile) has
   `max_window_k = 0`, so the engine lends a dense request no host drafter; the dense program's own

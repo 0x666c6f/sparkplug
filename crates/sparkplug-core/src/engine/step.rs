@@ -47,7 +47,7 @@ use crate::sampler::{verify_commit, Sampler, SamplerSite};
 use crate::speculation::{program_rows, Operands};
 use crate::state::{CheckpointKind, Outcome, SlotLease, StatePool};
 use crate::telemetry::{
-    mtp_observe, CacheOutcome, ChunkRecord, HeadFallback, Mode, Quantiles, RequestRecord, SpanKind, StateGauges, StepShapeWord, MTP_POSITIONS,
+    mtp_observe, CacheOutcome, ChunkRecord, DraftSource, HeadFallback, Mode, Quantiles, RequestRecord, SpanKind, StateGauges, StepShapeWord, MTP_POSITIONS,
 };
 use crate::weights::{Residency, WeightStore};
 
@@ -984,11 +984,15 @@ impl Runner {
         a.tr.k_max = a.tr.k_max.max(k);
         a.tr.max_batch = a.tr.max_batch.max(shape.batch as u32);
         (shape.n_emit, shape.n_acc) = (n_emit as u8, kept as u8);
-        if a.drafting.written(k as usize) {
-            // How often the MTP drafter is right, place by place, is counted over its own windows, and so
-            // is the K of a record: one the host wrote is of K = 0 and more rows than one.
-            shape.k = 0;
-        } else {
+        // A window has one source: the constraint, if it was certain of any token in it.
+        let source = match (a.drafting.written(k as usize), forced.ran) {
+            (true, 0) => DraftSource::Lookup,
+            (true, _) => DraftSource::Forced,
+            (false, _) if k > 0 => DraftSource::Mtp,
+            (false, _) => DraftSource::None,
+        };
+        // How often the MTP drafter is right, place by place, is counted over its own windows.
+        if source == DraftSource::Mtp {
             let (d, acc) = mtp_observe(k, kept as u8);
             for p in 0..MTP_POSITIONS {
                 a.tr.drafted[p] += d[p];
@@ -997,7 +1001,7 @@ impl Runner {
         }
         a.tr.committed += 1 + kept as u64;
         a.tr.step_us.push(dur.as_micros() as u64);
-        sh.tel.step(a.mode(self.lossy), a.q.id.0, a.slot, t, dur, pre.position, shape, candidates);
+        sh.tel.step_from(source, a.mode(self.lossy), a.q.id.0, a.slot, t, dur, pre.position, shape, candidates);
         a.emit(sh, ids, logprobs)?;
         if stopped {
             return Ok(Some(FinishReason::Stop));
