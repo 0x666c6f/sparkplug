@@ -45,6 +45,7 @@ pub mod engine;
 pub mod hybrid;
 pub mod lookup;
 pub mod offer;
+pub mod pool;
 pub mod projection;
 pub mod replay;
 pub mod rng;
@@ -61,6 +62,7 @@ pub use coroute::{ByteReport, CoRoutePolicy, CoRouter, ExpertFormat, RouterConfi
 pub use drafter::{DraftPolicy, LookupDrafter};
 pub use hybrid::{HybridConfig, HybridDrafter, MtpBeside, MtpDrafts, StepCosts};
 pub use lookup::{LookupConfig, LookupIndex, LookupMatch};
+pub use pool::{DrafterPool, Lease};
 pub use shape::Shape;
 pub use tree::{DraftTree, NodeId, Sources, SpkTreeWindow, TreeBuilder, TreeShape};
 pub use verify::{Draw, Outcome, Rollback, Row, Rule, SamplingParams, StepState, TargetRows, Verifier, VerifyInput};
@@ -90,6 +92,8 @@ pub enum SpecError {
     Draft(&'static str),
     /// A state ring too small for the window.
     Ring(&'static str),
+    /// A drafter of a pool that is no longer the stream's.
+    Lease(&'static str),
 }
 
 impl fmt::Display for SpecError {
