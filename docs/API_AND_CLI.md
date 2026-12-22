@@ -838,7 +838,8 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `http_connections_total`, `http_connections_nodelay_total` | counter | | accepted sockets; those with `TCP_NODELAY` |
 | `prompt_tokens_total` | counter | | |
 | `prompt_tokens_cached_total` | counter | | |
-| `generation_tokens_total` | counter | | emitted tokens |
+| `generation_tokens_total` | counter | | emitted tokens of finished requests |
+| `decode_tokens_total`, `prefill_rows_total` | counter | | emitted tokens and rows of the prefill passes, counted step by step: they move while a request runs, the counters above when it ends |
 | `ttft_seconds` | histogram | `cache` (`miss`, `repeat`, `continuation`) | repeat vs continuation TTFT |
 | `itl_seconds` | histogram | | engine-side ITL |
 | `tpot_seconds` | histogram | | per-request mean time per output token after the first |
@@ -852,7 +853,7 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `mtp_drafted_total` | counter | `position` (`0` … `6`) | drafts of the MTP drafter verified |
 | `mtp_accepted_total` | counter | `position` (`0` … `6`) | those accepted |
 | `mean_accepted_tokens` | gauge | | `mean_a`: tokens committed per decode step (1 at K = 0) |
-| `router_routes_total`, `router_rows_total` | counter | | mean active k = routes ÷ rows |
+| `router_routes_total`, `router_rows_total` | counter | | of the trunk's routers in decode steps; rows are rows of the steps × MoE blocks. Mean active k = routes ÷ rows |
 | `head_steps_total` | counter | `mode` (`screen`, `full`) | |
 | `head_rescore_candidates_total` | counter | | candidates sent to the exact rescore |
 | `head_screen_fallback_total` | counter | `reason` (`overflow`, `audit`) | screened steps finished from the full head |
@@ -869,6 +870,7 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `ssd_prefix_cache_*` | both | | with `--ssd-cache`: what is on the drive, what was read and written, and what went wrong; every series is in [ADR-008](ADRs/ADR-008-ssd-prefix-cache.md), "Telemetry" |
 | `tool_call_invalid_json_total` | counter | | |
 | `device_errors_total` | counter | | |
+| `panics_total` | counter | `where` (`engine`, `http`, `background`) | |
 
 Histogram buckets. **Step-class** (`itl`, `tpot`, `decode_step`, `decode_step_by_shape`, `batch_step`,
 `sse_event_gap`): 0.00005 s, then 100 µs apart to 0.001 s, 500 µs to 0.015 s, 1 ms to 0.04 s, 2 ms to 0.1 s,

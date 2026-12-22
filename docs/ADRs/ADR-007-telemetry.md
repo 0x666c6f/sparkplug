@@ -42,9 +42,16 @@ speculative or lossy ones.
   and ten stores per record, never a lock, an allocation or a syscall. A slow reader loses the oldest
   records and counts them; the engine never waits. Budget: **< 0.5 % of a step** (45 µs of a 9 ms
   step); a record costs well under 1 µs (unit-tested bound: 5 µs).
-- **Spans:** `queue_wait`, `restore` (prefix-cache lookup and restore), `prefill_chunk` (every pass:
+- **Spans:** `submitted` (a request has come in: prompt tokens, `max_new_tokens`, K, and whether it
+  streams, has a constraint, wants logprobs, ignores EOS), `queue_wait`, `restore` (prefix-cache lookup and restore), `prefill_chunk` (every pass:
   start, rows), `first_token`, `decode_step` (position, batch size, graph batch, K, rows, `n_emit`,
-  `n_acc`, head rescore candidates, mode), `batch_step` (the decode steps of one engine tick: B, graph batch, K).
+  `n_acc`, head rescore candidates, mode), `batch_step` (the decode steps of one engine tick: B, graph
+  batch, K), `finished` (from submit to end: how it ended, completion and cached tokens, KV bytes). `submitted` and `finished`
+  are the first and the last span of every request that got an id, one that never ran included, so
+  that a reader of the ring knows at any time which requests there are.
+- **Live counters** (`Telemetry::live`): tokens, prefill rows, routes and the positions the slots hold, for
+  whoever turns them into rates while requests run. The engine's thread is their only writer, so an update
+  is a load and a store on one cache line.
 - **Exact per-request record** (`RequestRecord`, one per request, handed to the recorder over a channel
   before the client sees the end of its stream): queue wait; restore time; exact cached tokens, shared
   prefix and **cache outcome** (`miss`, `repeat` = the whole prompt was cached, `continuation` = a
@@ -96,14 +103,14 @@ speculative or lossy ones.
   an alert has to be able to tell "never checked" from "no such series".
 - **JSONL flight recorder** (`--trace-out FILE` on `run`, `serve` and `bench`): a reader thread drains
   the ring every 2 ms and writes one JSON object per line — a `meta` header (clock, epoch), `span`
-  lines, `request` lines and an `end` trailer with lost/dropped counts. The engine never formats or
-  writes.
+  lines, `request` lines and an `end` trailer with lost/dropped counts. A reader ignores a line, a kind
+  of span or a field it does not know: later versions add some. The engine never formats or writes.
 - **Traces over OTLP** (`--otlp-endpoint HOST:PORT`, crate `sparkplug-otlp`), off unless given. Each
   finished request is one trace, sent to that collector as **OTLP over HTTP with JSON**.
   - *Why not gRPC,* as this ADR first said: it takes HTTP/2 and protobuf, and neither a protobuf nor an
     OpenTelemetry crate is in the lock file or the offline registry. The JSON encoding is part of the
     same protocol and is one `POST` that `std` can send.
-  - *Shape.* `generate` (submit to the end of the last span) holds `queue_wait`, `restore`, every
+  - *Shape.* `generate` (submit to the end of the request) holds `queue_wait`, `restore`, every
     `prefill_chunk`, `first_token` and `decode`, which holds the `decode_step`s. Attributes have the
     names of the flight record behind `sparkplug.`; a test holds the two together. `gen_ai.usage.*` is
     not set: OpenTelemetry defines it for the client's span, and a tool that adds up the tokens of a

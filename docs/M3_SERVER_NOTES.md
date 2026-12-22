@@ -403,9 +403,7 @@ the decisions a client meets:
   both backends, but the CUDA path was not run here: the device suite
   (`cargo test --release -p sparkplug-cuda --features cuda`, M1_NOTES.md §2) has to be re-run on this
   branch, and the E-10 scenarios repeated on the device.
-- **The `/metrics` audit against the GPU build** (item 6). Two series of §6.8 are not emitted, on purpose,
-  until something counts them: `router_routes_total` and `router_rows_total` (counters of the CUDA path).
-  The release dashboards are not written.
+- **The `/metrics` audit against the GPU build** (item 6). The release dashboards are not written.
 - **`/healthz` while `Starting`** answers `{"status":"starting"}` without the `stage` of §6.7. No client of
   `sparkplug serve` sees either: it binds its port once the engine is open.
 - **SSE gap and per-step chunks on the device** (§6.3): `sse_event_gap_seconds` is fed and tested on the
@@ -429,6 +427,7 @@ Done since, and once on this list:
 - **Five series** that were missing: `cold_start_seconds` and `weights_bytes`, which `sparkplug serve` sets
   (0ea8a8d), and `head_steps_total`, `head_screen_fallback_total` and `head_audit_disagreements_total`,
   which the engine counts (2e6e61a).
+- **Two more:** `router_routes_total` and `router_rows_total`, which the engine adds up in every step.
 - **What came of a `prediction`**: `usage` has `accepted_prediction_tokens` and `rejected_prediction_tokens`.
   The engine's host drafter counts them, so both are 0 without `--drafter hybrid`.
 - **`echo` with `logprobs`**, which evaluation harnesses use to score a text (item 35).
