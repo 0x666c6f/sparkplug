@@ -11,10 +11,11 @@ use sparkplug_core::layouts::{int4_decode, mxfp8_decode, GroupMatrix};
 use sparkplug_core::numerics::{bf16_slice_to_f32, f32_slice, round_bf16};
 use sparkplug_core::weights::{TensorDesc, TensorFormat, TensorRole};
 
-use super::inventory::{tensors, Dims, Planned, Src};
+use super::inventory::{drafter, tensors, Dims, Planned, Src};
 use super::safetensors::Checkpoint;
 use super::{muse, qwen4, tokenizer};
 use crate::checksum::{blake3, crc32c_append};
+use crate::finite::Scan;
 use crate::formats::int4;
 use crate::formats::w25::W25File;
 use crate::formats::{fp8, mxfp4, mxfp8, not_finite, q2, raw};
@@ -134,7 +135,8 @@ fn first_rows(ck: &Checkpoint, parts: &[String]) -> Result<Vec<usize>, FormatErr
     parts.iter().map(first).collect()
 }
 
-/// What is not finite in `b`, the bytes of `t` from its byte `at` on.
+/// The first value that is not finite in `b`, the bytes of `t` from its byte `at` on, by its place in
+/// the tensor. `None` too in the formats whose groups share a scale: there a [`Scan`] says which byte.
 fn poison(t: &TensorDesc, dims: &Dims, at: u64, b: &[u8]) -> Option<String> {
     let shape: Vec<u64> = t.dims().iter().map(|&x| x as u64).collect();
     let at_element = |width: usize, (i, v): (usize, f32)| not_finite(&t.name, &shape, at as usize / width + i, v);
@@ -164,7 +166,9 @@ fn same_params(stored: &[u8], source: &[u8]) -> Result<(), FormatError> {
 ///
 /// Two things a conversion may leave out by choice, and the artifact says which it did. The Q2
 /// screen is expected if the header's flag or a part of it is there; the draft head and its
-/// shortlist if one of the two is, or if the provenance names a shortlist.
+/// shortlist if one of the two is, or if the provenance names a shortlist. And one thing no
+/// conversion writes: the pair that a 3-tap drafter adds when it is grafted on, expected if a part
+/// of it is there ([`drafter`]).
 fn expected(art: &Artifact, dims: &Dims, provenance: &serde_json::Value) -> Result<Vec<Planned>, FormatError> {
     let first = |role: TensorRole| art.tensors.iter().find(|t| t.role == role as u16);
     let given = provenance["sources"]["shortlist"]["rows"].as_u64();
@@ -173,6 +177,10 @@ fn expected(art: &Artifact, dims: &Dims, provenance: &serde_json::Value) -> Resu
     let parts = [TensorRole::HeadQ2Codes, TensorRole::HeadQ2Params];
     if art.header.flags & FLAG_HAS_Q2_SCREEN == 0 && parts.iter().all(|&r| first(r).is_none()) {
         planned.retain(|p| !parts.contains(&p.role));
+    }
+    let fusion = first(TensorRole::MtpFc3Tap);
+    if dims.is_hybrid() && dims.has_mtp && fusion.or(first(TensorRole::MtpTaps)).is_some() {
+        planned.extend(drafter(dims, fusion.and_then(|t| t.format()))?);
     }
     Ok(planned)
 }
@@ -199,9 +207,8 @@ fn check_inventory(art: &Artifact, expected: &[Planned]) -> Result<(), FormatErr
                     return invalid(format!("{}: {d}", t.name));
                 }
             }
-            // Of a later version (§4.1), or an EAGLE-3 drafter's, which replaces the MTP block's
-            // tensors in place and adds these two (ADR-013 §2.4).
-            (None, None | Some(TensorRole::MtpFc3Tap | TensorRole::MtpTaps)) => {}
+            // Of a later version (§4.1).
+            (None, None) => {}
             (None, Some(role)) => {
                 return invalid(format!("{} ({role:?}, layer {:#x}) is a tensor the {} model does not have", t.name, t.layer, art.arch().name()))
             }
@@ -294,11 +301,13 @@ pub fn verify(path: &Path, sources: Option<&VerifySources>) -> Result<VerifyRepo
                 hasher.update(&gap);
             }
             let (mut crc, mut done, mut found) = (0u32, 0, None);
+            let mut scan = Scan::new(t.format(), t.bytes, t.stride_bytes, &t.sub_offsets);
             r.stream(t.offset, t.bytes, &mut |b| {
                 crc = crc32c_append(crc, b);
                 hasher.update(b);
-                if found.is_none() {
-                    found = poison(t, &dims, done, b);
+                scan.feed(b);
+                if let (None, Some(what)) = (&found, scan.found()) {
+                    found = poison(t, &dims, done, b).or_else(|| Some(format!("{}: {what}", t.name)));
                 }
                 done += b.len() as u64;
             })?;

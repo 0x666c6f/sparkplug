@@ -1163,11 +1163,12 @@ changes in this section:
    tensor table against the inventory that the converter plans for the artifact's own `META_PARAMS` and
    recipe: a tensor that is missing, one the model does not have, and one whose role, layer, format, shape,
    section, size, strides or `aux` differ are each refused by name, before anything is streamed. (Tensors of
-   roles this version does not know are passed over, §3.1; so are the two that an EAGLE-3 drafter adds,
-   [ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §2.4. The Q2 screen and the draft head may be
-   left out by choice, each as a whole; the header's flags and the provenance say whether they were.) Then
-   re-read the whole file, check every CRC32C and BLAKE3, check zero padding, check that every `RAW_BF16`,
-   `RAW_F32`, `RAW_E4M3` and `FP8B128` value is finite, check `META_TOKTAB` against `META_TOKENIZER_JSON` and
+   roles this version does not know are passed over, §3.1. The two that a graft adds for an EAGLE-3 drafter,
+   [ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §2.4, are a pair: where one is, the other has to be,
+   and `MTP_FC_3TAP` is [d, 3·d] in `INT4G32_T16`, `MXFP8_T16` or `RAW_BF16`. The Q2 screen and the draft head may
+   be left out by choice, each as a whole; the header's flags and the provenance say whether they were.) Then
+   re-read the whole file, check every CRC32C and BLAKE3, check zero padding, check that every floating-point
+   number is finite, raw values, codes and scales alike, check `META_TOKTAB` against `META_TOKENIZER_JSON` and
    the tokenizer against the model (§5.2), and decode a deterministic sample of 4,096 weights per tensor back to
    floating point to compare against the source within the format's bound (exact for `W25Q2`, `MXFP4`, `FP8B128`, `RAW_*`;
    `|ŵ − w| ≤ scale/2` for unclipped `INT4G32_T16` groups). Of an expert tensor these are its first, middle and last

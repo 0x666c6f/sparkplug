@@ -3,6 +3,7 @@
 pub mod chat;
 pub mod checksum;
 pub mod convert;
+pub mod finite;
 pub mod fixture;
 pub mod formats;
 pub mod header;

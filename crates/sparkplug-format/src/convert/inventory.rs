@@ -589,6 +589,26 @@ fn dense_tensors(dims: &Dims, dd: &DenseDims, recipe: RecipeId, shortlist_rows: 
     Ok(b.out)
 }
 
+/// The two tensors that grafting a 3-tap EAGLE-3 drafter on adds to the MTP block (ADR-013 §2.4); the
+/// others it replaces in place. One fuses the three taps, in the `format` it has, which is one of three
+/// a graft writes (INT4 if there is nothing to go by); the other lists the layers they are taken from.
+pub fn drafter(dims: &Dims, format: Option<TensorFormat>) -> Result<Vec<Planned>, FormatError> {
+    use TensorRole as R;
+    let mut b = Builder { out: Vec::new(), ckpt: None };
+    let (d, ml, sec) = (dims.d, dims.mtp_layer(), SecKey::Mtp);
+    let (name, role, part) = (String::from("mtp.eagle3.fc_3tap"), R::MtpFc3Tap, String::from("mtp_fc_3tap.weight"));
+    match format.unwrap_or(TensorFormat::Int4G32T16) {
+        TensorFormat::Int4G32T16 => b.int4(name, role, ml, sec, d, 3 * d, Src::Int4(vec![part]))?,
+        TensorFormat::Mxfp8T16 => b.mxfp8(name, role, ml, sec, d, 3 * d, Src::Mxfp8Online(part))?,
+        TensorFormat::RawBf16 => b.raw(name, role, ml, sec, &[d, 3 * d], vec![part])?,
+        f => return Err(FormatError::Invalid(format!("{name}: format {}, a graft writes INT4G32_T16, MXFP8_T16 or RAW_BF16", f.name()))),
+    }
+    let mut taps = Builder::base("mtp.eagle3.taps".into(), R::MtpTaps, ml, TensorFormat::RawU32, &[3], sec, 12, Src::Raw(vec![]));
+    taps.stride = 12;
+    b.push(taps);
+    Ok(b.out)
+}
+
 /// A part of the source model an artifact does without, by design.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeftOut {
