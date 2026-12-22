@@ -28,7 +28,7 @@ use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -49,6 +49,10 @@ use crate::{
 
 /// How soon to ask again when only the writer has work left.
 const WRITER_IS_BUSY: Duration = Duration::from_millis(1);
+
+/// How soon idle work that waits for the write rate looks at the rate again: whoever lifts it wants the
+/// rest saved now, however low it was.
+const RATE_IS_KEPT: Duration = Duration::from_millis(100);
 
 /// The namespace of an engine's slots: everything their bytes depend on besides the tokens
 /// (ADR-008, "Names"). `build` names the binary that computes them: [`this_build`].
@@ -234,7 +238,11 @@ impl<P: StatePool> StatePool for SsdStatePool<P> {
     /// drive is durable.
     fn maintain(&mut self, backend: &mut dyn Backend) -> Option<Duration> {
         let inner = self.inner.maintain(backend);
-        let spill = self.ssd.as_mut().and_then(|ssd| ssd.maintain(&self.inner, backend));
+        let spill = self.ssd.as_mut().and_then(|ssd| {
+            let next = ssd.maintain(&self.inner, backend);
+            ssd.counters.has_work.store(next.is_some(), Ordering::Relaxed);
+            next
+        });
         [inner, spill].into_iter().flatten().min()
     }
 
@@ -270,6 +278,8 @@ struct Counters {
     aborted_spills: AtomicU64,
     /// Not a count: bytes a second that idle work may hand to the drive, 0 for no limit.
     write_rate: AtomicU64,
+    /// Not a count either: [`SsdMonitor::has_work`].
+    has_work: AtomicBool,
 }
 
 /// What the SSD prefix cache does for an engine (`sparkplug_ssd_prefix_cache_*`).
@@ -406,6 +416,12 @@ impl SsdMonitor {
     /// is served by the wait, and what is not saved by its deadline is lost.
     pub fn set_write_rate(&self, bytes: u64) {
         set(&self.pool.write_rate, bytes);
+    }
+
+    /// Whether the engine would save something now if it had nothing else to do. Not the same as an unsaved
+    /// slot: one that found no room, or that a failed drive no longer takes, stays unsaved and is no work.
+    pub fn has_work(&self) -> bool {
+        self.pool.has_work.load(Ordering::Relaxed)
     }
 
     /// [`SsdPrefixCache::mark`]: take one before a test of the device, for [`SsdMonitor::distrust`] once a
@@ -557,6 +573,7 @@ impl Ssd {
         // the GDP checkpoints that are still there are those of earlier turns.
         if note.unsaved {
             self.queue.push_back(slot);
+            self.counters.has_work.store(true, Ordering::Relaxed);
         }
         self.count_unsaved();
     }
@@ -612,7 +629,7 @@ impl Ssd {
         }
         let (now, rate) = (Instant::now(), self.counters.write_rate.load(Ordering::Relaxed));
         if rate > 0 && now < self.not_before {
-            return Some(self.not_before - now);
+            return Some((self.not_before - now).min(RATE_IS_KEPT));
         }
         let Some(mut spill) = self.spill.take() else {
             if let Some(slot) = self.queue.pop_front() {

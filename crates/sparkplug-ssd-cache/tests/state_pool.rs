@@ -447,22 +447,24 @@ fn saving_keeps_to_its_rate_until_it_is_lifted() {
     assert_eq!(e.ssd().write_rate, 1);
     e.request(&stream(1, 300), &[]);
     e.device.read.clear();
-    // The first unit goes out whole. At a byte a second the next one is hours away.
+    // The first unit goes out whole. At a byte a second the next one is hours away, but the engine looks again
+    // soon: the rate may have been lifted.
     while e.device.read.is_empty() {
         assert_eq!(e.unit(), Some(Duration::ZERO));
     }
     e.device.read.clear();
     for _ in 0..3 {
         let wait = e.unit().unwrap();
-        assert!(wait > Duration::from_secs(3_600), "{wait:?}");
+        assert!(wait > Duration::ZERO && wait <= Duration::from_millis(100), "{wait:?}");
+        std::thread::sleep(wait);
     }
-    assert!(e.device.read.is_empty());
+    assert!(e.device.read.is_empty() && monitor.has_work());
     // Requests do not wait for it, and neither does what they leave.
     assert_eq!(e.request(&stream(2, 300), &[]), 0);
     assert_eq!((e.unit().is_some(), e.ssd().unsaved_slots), (true, 2));
     monitor.set_write_rate(0);
     e.idle();
-    assert_eq!((e.ssd().unsaved_slots, e.ssd().write_rate), (0, 0));
+    assert_eq!((e.ssd().unsaved_slots, e.ssd().write_rate, monitor.has_work()), (0, 0, false));
     assert_eq!(e.restore_points(), [256, 256, 299, 299]);
 }
 
@@ -544,12 +546,13 @@ fn a_slot_is_unsaved_until_its_restore_points_are_durable() {
     barrier.close();
     e.request(&stream(1, 300), &[]);
     hand_over(&mut e, &barrier);
+    let monitor = e.pool.monitor().unwrap();
     for _ in 0..5 {
-        assert_eq!((e.unit(), e.ssd().unsaved_slots), (Some(Duration::from_millis(1)), 1));
+        assert_eq!((e.unit(), e.ssd().unsaved_slots, monitor.has_work()), (Some(Duration::from_millis(1)), 1, true));
     }
     barrier.open();
     e.idle();
-    assert_eq!((e.unit(), e.ssd().unsaved_slots), (None, 0));
+    assert_eq!((e.unit(), e.ssd().unsaved_slots, monitor.has_work()), (None, 0, false));
 }
 
 #[test]
@@ -641,11 +644,13 @@ fn a_spill_there_is_no_room_for_is_given_up_and_stays_counted() {
     let prompt = stream(1, 1_000);
     e.request(&prompt, &[]);
     e.idle();
-    let s = e.ssd();
-    assert_eq!((s.store.txns_refused, s.unsaved_slots, s.store.writes_disabled), (2, 1, false));
+    let (s, monitor) = (e.ssd(), e.pool.monitor().unwrap());
+    // Nobody need wait for it: idle time would not help.
+    assert_eq!((s.store.txns_refused, s.unsaved_slots, s.store.writes_disabled, monitor.has_work()), (2, 1, false, false));
     // The next turn brings another chance, for all of it.
     e.fs.set_capacity(64 << 20);
     e.request(&cat(&[&prompt, &stream(2, 100)]), &[]);
+    assert!(monitor.has_work());
     e.idle();
     assert_eq!((e.restore_points(), e.ssd().unsaved_slots), (vec![960, 999, 1_088, 1_099], 0));
 }
