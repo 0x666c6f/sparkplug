@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Tests of k06_order.py.
 
-`Source` runs the real k_expert_line on the CPU: its text is cut out of k06_experts.cu and compiled with g++ behind
-RUNNER, stand-ins for the CUDA built-ins it uses. `MachineCode` compiles the file with nvcc and looks for fused
-operations. Without g++ or nvcc the one or the other is skipped.
+`Source` runs the real k_expert_line and k_expert_batch_w1, _w2 on the CPU: their text is cut out of the sources and
+compiled with g++ behind RUNNER, stand-ins for the CUDA built-ins they use. `MachineCode` compiles the files with nvcc
+and looks for fused operations. Without g++ or nvcc the one or the other is skipped.
 """
+import array
 import contextlib
 import io
 import math
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 from pathlib import Path
 
@@ -25,7 +27,7 @@ from k06_order import BATCH, ROUNDINGS, STAGES, ZERO, Orders, Stage, Terms, batc
 from lab import CUDA_CRATE, kernel_name, wait_until_quiet_flag_clears  # noqa: E402
 from report import CannotMeasure, Toolchain  # noqa: E402
 
-SOURCE = CUDA_CRATE / "kernels" / "k06_experts.cu"
+SHARED, SOURCE, BATCH_SOURCE = (CUDA_CRATE / "kernels" / name for name in ("k06_experts.cuh", "k06_experts.cu", "k06_batch.cu"))
 
 
 class Expressions(unittest.TestCase):
@@ -185,7 +187,7 @@ class Numbers(unittest.TestCase):
 # ---- the source on the CPU -----------------------------------------------------------------------------------
 
 RUNNER = r"""
-// Runs k_expert_line on the CPU. The 128 threads of a block take turns; one stops where it has to wait for others:
+// Runs the expert kernels on the CPU. The threads of a block take turns; one stops where it has to wait for others:
 // at a barrier, a shuffle and an MMA. Blocks run one after the other, so the first takes every item of the queue.
 #include <algorithm>
 #include <cmath>
@@ -206,13 +208,13 @@ using std::min;
 #define SPK_MAX_ENTRIES 8
 #define K06_LDW(at) (*(at))
 
-constexpr int kThreads = 128;
-int running;
+constexpr int kMostThreads = 256;
+int threads, running;
 struct { struct { operator uint32_t() const { return (uint32_t)running; } } x; } threadIdx;
 struct { uint32_t x; } blockIdx, gridDim;
 uint32_t smem[1 << 18];
-jmp_buf thread[kThreads], scheduler;  // unlike swapcontext, a jump makes no system call
-bool finished[kThreads];
+jmp_buf thread[kMostThreads], scheduler;  // unlike swapcontext, a jump makes no system call
+bool finished[kMostThreads];
 void wait_a_turn() {
   if (!_setjmp(thread[running])) _longjmp(scheduler, 1);
 }
@@ -220,13 +222,13 @@ void wait_a_turn() {
 int at_barrier, barriers;
 void __syncthreads() {
   const int mine = barriers;
-  if (++at_barrier == kThreads) at_barrier = 0, barriers++;
+  if (++at_barrier == threads) at_barrier = 0, barriers++;
   while (barriers == mine) wait_a_turn();
 }
 
 // A shuffle or an MMA: every lane of the warp leaves its words and goes on when all have.
-struct Meeting { uint32_t words[32][6]; int came = 32; } meetings[kThreads / 32][4];
-int met[kThreads];
+struct Meeting { uint32_t words[32][6]; int came = 32; } meetings[kMostThreads / 32][4];
+int met[kMostThreads];
 template <int N> const Meeting& meet(const uint32_t (&mine)[N]) {
   Meeting& m = meetings[running / 32][met[running]++ % 4];
   if (m.came == 32) m.came = 0;
@@ -246,7 +248,9 @@ uint32_t __byte_perm(uint32_t x, uint32_t y, uint32_t s) {
   return r;
 }
 uint32_t __shfl_sync(uint32_t, uint32_t v, uint32_t lane) { const uint32_t w[1] = {v}; return meet(w).words[lane & 31][0]; }
-float __shfl_xor_sync(uint32_t, float v, int o) { const uint32_t w[1] = {bits<uint32_t>(v)}; return __uint_as_float(meet(w).words[(running % 32) ^ o][0]); }
+uint32_t __shfl_xor_sync(uint32_t, uint32_t v, int o) { const uint32_t w[1] = {v}; return meet(w).words[(running % 32) ^ o][0]; }
+float __shfl_xor_sync(uint32_t m, float v, int o) { return __uint_as_float(__shfl_xor_sync(m, bits<uint32_t>(v), o)); }
+float __fmul_rn(float x, float y) { return x * y; }
 void spk_pdl_entry() {}
 float f16_to_f32(uint16_t h) { return bits<_Float16>(h); }
 
@@ -295,19 +299,19 @@ void mma_m16n8k16(float c[4], const uint32_t a[4], const uint32_t b[2]) {
 @SOURCE@
 
 ExpP params;
-template <int FMT, int STAGE, uint32_t EP, uint32_t RG> void body() {
-  k_expert_line<FMT, STAGE, EP, RG>(params);
+template <void (*KERNEL)(ExpP)> void body() {
+  KERNEL(params);
   finished[running] = true;
   _longjmp(scheduler, 1);
 }
 
 void launch(void (*kernel)(), uint32_t grid) {
-  static std::vector<char> stacks(kThreads * 65536);
+  static std::vector<char> stacks(kMostThreads * 65536);
   gridDim.x = grid;
   for (blockIdx.x = 0; blockIdx.x < grid; blockIdx.x++) {
-    std::fill(finished, finished + kThreads, false);
+    std::fill(finished, finished + threads, false);
     static ucontext_t start;
-    for (int t = 0; t < kThreads; t++) {  // to its first wait
+    for (int t = 0; t < threads; t++) {  // to its first wait
       getcontext(&start);
       start.uc_stack.ss_sp = &stacks[t * 65536];
       start.uc_stack.ss_size = 65536;
@@ -315,8 +319,8 @@ void launch(void (*kernel)(), uint32_t grid) {
       running = t;
       if (!_setjmp(scheduler)) setcontext(&start);
     }
-    while (!std::all_of(finished, finished + kThreads, [](bool f) { return f; }))
-      for (int t = 0; t < kThreads; t++) {
+    while (!std::all_of(finished, finished + threads, [](bool f) { return f; }))
+      for (int t = 0; t < threads; t++) {
         running = t;
         if (!finished[t] && !_setjmp(scheduler)) _longjmp(thread[t], 1);
       }
@@ -350,8 +354,14 @@ int main() {
     params.h = hidden.data(), params.y = y.data(), params.wht_mask = mask[0], params.clamp = 16.0f, params.n = n, params.k = k, params.k_lat = k_lat;
     params.rows = rows, params.top_k = top_k, params.slots = slots, params.n_experts = experts, params.maxg = size;
     void (*kernel)() = nullptr;
-#define KERNEL(F, S, E, R) if (fmt == F && stage == S && ep == E && rg == R) kernel = body<F, S, E, R>;
+    threads = 128;
+#define KERNEL(F, S, E, R) if (fmt == F && stage == S && ep == E && rg == R) kernel = body<k_expert_line<F, S, E, R>>;
     KERNEL(0, 1, 1, 2) KERNEL(0, 1, 3, 2) KERNEL(0, 2, 1, 1) KERNEL(1, 1, 1, 1) KERNEL(1, 1, 3, 1) KERNEL(1, 2, 1, 1)
+    if (ep == 0 && fmt == 0) {  // the batch kernels, for [4096, 768] and [768, 4096] alone
+      if (n != (stage == 1 ? kMid : kLat) || k != (stage == 1 ? kLat : kMid)) return 6;
+      kernel = stage == 1 ? body<k_expert_batch_w1> : body<k_expert_batch_w2>;
+      threads = stage == 1 ? 128 : kW2Threads;
+    }
     if (!kernel) return 4;
     uint32_t queue[2] = {0, 1};  // the stage's, and the other stage's, which block 0 sets back
     params.next = queue, params.other = queue + 1;
@@ -365,10 +375,11 @@ int main() {
 """
 
 
-def between(text, start, end):
-    """The part of the source from `start` up to `end`."""
+def between(source, start, end):
+    """The part of a source from `start` up to `end`."""
+    text = source.read_text()
     if text.count(start) != 1 or end not in text[text.index(start) :]:
-        raise AssertionError(f"{SOURCE.name} has changed: `{start}` … `{end}` is not there once")
+        raise AssertionError(f"{source.name} has changed: `{start}` … `{end}` is not there once")
     a = text.index(start)
     return text[a : text.index(end, a)]
 
@@ -395,14 +406,33 @@ class Matrix:
         return bytes(codes + scales)
 
 
+class RandomBytes:
+    """Whole experts for one W25 stage: any byte is four codes, and a scale is an FP16 number from 0.5 to 2."""
+
+    def __init__(self, s, experts, rng):
+        self.s, self.mask, self.rows = s, rng.getrandbits(64), range(experts)
+        made = []
+        for _ in self.rows:
+            scales = array.array("H", rng.randbytes(2 * s.rows * s.groups))
+            made += [rng.randbytes(s.rows * s.columns // 4), array.array("H", [0x3800 | v & 0x07FF for v in scales]).tobytes()]
+        self.record = b"".join(made)
+
+
 @unittest.skipUnless(shutil.which("g++"), "no g++")
 class Source(unittest.TestCase):
-    """k_expert_line itself, against the model's expressions."""
+    """The kernels themselves, against the model's expressions and each other."""
 
     @classmethod
     def setUpClass(cls):
-        text = SOURCE.read_text()
-        kernel = between(text, "enum { X_W25 = 0", "/* The A fragment of a lane") + between(text, "__device__ __forceinline__ float warp_sum", "struct RedP {")
+        kernel = "".join(
+            between(*part)
+            for part in (
+                (SHARED, "enum { X_W25 = 0", "/* The two stages of a call"),
+                (SOURCE, "constexpr uint32_t kLineRows", "/* The A fragment of a lane"),
+                (SOURCE, "__device__ __forceinline__ float warp_sum", "struct RedP {"),
+                (BATCH_SOURCE, "constexpr uint32_t kRoutes", "/* A grid of `per_sm` blocks"),
+            )
+        )
         tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
         source, cls.program = Path(tmp.name, "run.cpp"), Path(tmp.name, "run")
@@ -410,10 +440,11 @@ class Source(unittest.TestCase):
         # Rounded apart, as in the machine code: see MachineCode.
         made = subprocess.run(["g++", "-std=c++17", "-O2", "-ffp-contract=off", "-U_FORTIFY_SOURCE", "-Wno-unknown-pragmas", "-o", cls.program, source], capture_output=True, text=True)
         if made.returncode:
-            raise AssertionError(f"g++ on the source of k_expert_line:\n{made.stderr[:4000]}")
+            raise AssertionError(f"g++ on the sources of the expert kernels:\n{made.stderr[:4000]}")
 
-    def run_kernel(self, launches):
-        """[(matrix, groups, rows, top_k, weights, activations, rounding)] → per launch {route: FP32 values}."""
+    def run_kernel(self, launches, batch=False):
+        """[(matrix, groups, rows, top_k, weights, activations, rounding)] → per launch {route: FP32 values}, by
+        k_expert_line or the batch kernels."""
         sent, expect = [], []
         for m, groups, rows, top_k, weights, x, rounding in launches:
             s, routes = m.s, [r for g in groups for r in g]
@@ -422,7 +453,8 @@ class Source(unittest.TestCase):
             grid = min(max(len(routes) * subs, 1), 24)
             pad = [0] * (slots - len(routes))
             for upper in (0, 1) if s.which == 1 else (0,):
-                sent.append(struct.pack("<14I", 0 if s.fmt == "W25" else 1, s.which, s.share(rows), s.walked_together, s.rows, s.columns, rows, top_k, len(m.rows), len(groups), grid, rounding, upper, 0))
+                kernel = (0, 0) if batch else (s.share(rows), s.walked_together)
+                sent.append(struct.pack("<14I", 0 if s.fmt == "W25" else 1, s.which, *kernel, s.rows, s.columns, rows, top_k, len(m.rows), len(groups), grid, rounding, upper, 0))
                 sent.append(struct.pack("<Q", m.mask) + m.record)
                 # Expert i serves group i.
                 ints = [len(groups), *range(len(groups)), *map(len, groups), *(t for t, _ in routes), *pad, *(slot for _, slot in routes), *pad]
@@ -501,6 +533,24 @@ class Source(unittest.TestCase):
                 sums = [batch[r, j] for r in range(16)]
                 self.assertEqual(self.by_model(t, sums, case, ROUNDINGS["exact sum, rounded to nearest"], [(j, 0)])[j, 0], got[j, 0], (str(s), j))
 
+    def test_the_batch_kernels_have_the_line_kernels_bits(self):
+        """Whole experts, picked by one, eight and nine routes: a lone route, a full item, and one that spills over."""
+        rng = random.Random(12)
+        groups = [[(row, 0) for row in range(9)], [(4, 2)], [(row, 1) for row in range(8)]]
+        routes = [r for g in groups for r in g]
+        for s in STAGES[:2]:
+            m = RandomBytes(s, len(groups), rng)
+            x = {i: struct.unpack(f"<{s.columns}e", struct.pack(f"<{s.columns}e", *(rng.gauss(0, 1) for _ in range(s.columns)))) for i in (range(9) if s.which == 1 else routes)}
+            launch = m, groups, 9, 3, {r: f32(rng.uniform(0.05, 1)) for r in routes}, x, 3
+            (line,), (batch,) = self.run_kernel([launch]), self.run_kernel([launch], batch=True)
+            self.assertEqual(set(batch), set(routes))
+            for route in routes:
+                self.assertEqual(batch[route], line[route], (str(s), route))
+                self.assertGreater(len(set(line[route])), s.rows * 0.9)  # numbers, and not all the same
+            if s.which == 1:  # the rounding is by the order inside an MMA, so it shows if columns swap places
+                other, *_ = self.run_kernel([(*launch[:-1], 0)])
+                self.assertNotEqual(other[0, 0], line[0, 0])
+
     def test_a_row_does_not_depend_on_the_others(self):
         """The source, 24 rows at once (8 for the drafter) and each alone: W1 then takes another kernel."""
         rng = random.Random(11)
@@ -525,19 +575,24 @@ class Source(unittest.TestCase):
 
 class MachineCode(unittest.TestCase):
     def test_what_is_fused(self):
-        """k_expert_line rounds product and sum apart; `total += scale * c` as k_expert writes it is one FFMA."""
+        """k_expert_line and the batch kernels round product and sum apart; `total += scale * c` as k_expert writes it is
+        one FFMA."""
         nvcc = Toolchain()
         dump = Path(nvcc.nvcc).with_name("cuobjdump")
         if not Path(nvcc.nvcc).is_file() or not dump.is_file():
             self.skipTest(f"no {nvcc.nvcc} or cuobjdump")
         wait_until_quiet_flag_clears()
-        with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp, "k06.cubin")
+
+        def machine_code(source):
+            out = Path(tmp, source.stem + ".cubin")
+            nvcc.compile(source, out, "-cubin")
+            return subprocess.run([dump, "-sass", out], capture_output=True, text=True, check=True).stdout
+
+        with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(2) as two:
             try:
-                nvcc.compile(SOURCE, out, "-cubin")
+                text = "".join(two.map(machine_code, (SOURCE, BATCH_SOURCE)))
             except CannotMeasure as e:
                 self.fail(str(e))
-            text = subprocess.run([dump, "-sass", out], capture_output=True, text=True, check=True).stdout
         parts = re.split(r"Function : (\S+)", text)[1:]
         names = nvcc.demangle(parts[::2])
         fused = {kernel_name(name): len(re.findall(r"\bFFMA\b", code)) for name, code in zip(names, parts[1::2])}
@@ -547,6 +602,10 @@ class MachineCode(unittest.TestCase):
             pair = 2 if fmt == 0 else 1
             self.assertEqual(fused[f"k_expert_line<{fmt},1,1,{pair}>"], fused[f"k_expert_line<{fmt},1,3,{pair}>"])
             self.assertGreaterEqual(fused[f"k_expert<{fmt},2,1>"], 4)
+        self.assertEqual(fused["k_expert_batch_w2"], 0)
+        # W1's epilogue fuses here too, but each of the four products of a scale group, of which a row has twelve, is there.
+        products = {kernel_name(name): len(re.findall(r"\bFMUL\b", code)) for name, code in zip(names, parts[1::2])}
+        self.assertGreaterEqual(products["k_expert_batch_w1"], 4 * 12)
 
 
 class CommandLine(unittest.TestCase):

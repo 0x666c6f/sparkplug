@@ -2,6 +2,7 @@
 """The launches and the bytes of a decode step, for any number of streams and drafts. No GPU.
 
     python3 -IB tools/kernel_lab/plan.py                            1, 2, 4 and 8 streams with K = 0, 1 and 2
+    python3 -IB tools/kernel_lab/plan.py --streams 1 --k 2,3,5,7    one stream with wider windows
     python3 -IB tools/kernel_lab/plan.py --streams 8 --k 2          one step, family by family
     python3 -IB tools/kernel_lab/plan.py --streams 8 --k 2 --list   every launch of it, in program order
     python3 -IB tools/kernel_lab/plan.py --check <export.sqlite>…   compare with the steps of nsys exports
@@ -13,7 +14,7 @@ memory; for a build whose kernels had other blocks, the kernels and their order 
 Exit status: 0 if all steps are as planned, 1 if not, 2 if there was nothing to compare or plan.
 
 Launches are what the source does. Bytes follow from the tensors' sizes, except the experts': how many
-different ones the rows pick is the occupancy fit of byte_budget.py, an [ESTIMATE].
+different ones the rows pick is an [ESTIMATE], `routes_of_an_expert`.
 """
 import argparse
 import functools
@@ -21,52 +22,96 @@ import itertools
 import math
 import sys
 from collections import Counter, namedtuple
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import limits  # noqa: E402
-from byte_budget import MEAN_ROUTES, MXFP4_EXPERT, PRACTICAL_BW, W25_EXPERT, distinct_experts, int4, mxfp8, parse_pattern  # noqa: E402
+from byte_budget import LIKELY_EXPERTS, MEAN_ROUTES, MXFP4_EXPERT, PRACTICAL_BW, W25_EXPERT, int4, mxfp8, parse_pattern  # noqa: E402
 from exports import STEP_BOUNDARY, BadExport, Export  # noqa: E402
 from lab import table  # noqa: E402
-from limits import MAX_ENTRIES, NANO, STEP_ROWS, DoesNotFit, ceil_div, launch  # noqa: E402
+from limits import MAX_ENTRIES, MAX_WINDOW, NANO, STEP_ROWS, DoesNotFit, ceil_div, launch  # noqa: E402
 
 PATTERN = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"  # docs/WEIGHT_FORMAT.md §4.2
 HEAD_PART_CALLS = 16  # device.rs: a step's graph is cut after this many launcher calls
-MAX_K = 2  # hybrid.rs: RING_ENTRIES - 2
+MAX_K = MAX_WINDOW - 1  # `--mtp-k` 0..=7
 DEFAULT_K, FULL_K_STREAMS = 2, 3  # engine/mod.rs `default_k`; SPK_FULL_K_ENTRIES: more streams make one draft each
+
+
+def most_k(streams):
+    """The most drafts a stream's window has room for (engine/batch.rs `drafts_for_rows`)."""
+    return min(STEP_ROWS // streams - 1, MAX_K)
 
 
 def default_k(streams):
     """The drafts of a step under the engine's defaults (engine/batch.rs `drafts_for_batch`)."""
-    return DEFAULT_K if streams <= FULL_K_STREAMS else 1
+    return min(DEFAULT_K if streams <= FULL_K_STREAMS else 1, most_k(streams))
+
+
+# What the launchers did, option by option: today's way first, then each earlier one and the commit that ended it.
+HISTORY = {
+    "dual": (True, False),  # the routed experts run on a side lane
+    "k09": (
+        "step",
+        "three records",  # f24d4d4: windows of four rows at most
+        "step, no factors",  # SPK_GDP_FACTOR_COMMIT
+        "prep + scan",  # two kernels per entry
+    ),
+    "k05": (
+        "in flight",  # K05 reads the gate of a batch in one launch, and K11 and K12 take a batch in one call
+        "one load at a time",  # 110b3c2: other blocks for the gate of up to eight rows
+        "by entry",  # 20abb17: K11 and K12 ran entry by entry, and the gate had a launch per eight rows
+    ),
+    "k06": (
+        "batch",  # from five rows on, up to eight routes of an expert share one read of it
+        "by route",  # 5368f1c: k_expert_line for any number of rows
+        "by route, dealt out",  # a738908: its blocks had their items from the start and not from a queue, in K08 too
+    ),
+    "k03": (
+        "once",  # a matrix is read once a step
+        "24 warps",  # 571e5f4: other blocks for 9 to 16 rows
+        "reads eagle twice",  # b6f4d18: the one window that is too wide for its kernel
+        "by window",  # the batch had no kernels of its own
+    ),
+    "heads": (
+        "once",  # K13 and L1 read their head once for all entries
+        "512 threads",  # 40d532e: larger blocks in K13 for up to four rows
+        "spilling",  # 6d795e7: and other blocks for 5 to 12 rows and for more than 16
+        "by entry",
+    ),
+    "draft_screen": (True, False),  # lever L1; without it the whole INT4 draft head is read
+}
 
 
 @dataclass(frozen=True)
 class Build:
-    """The defaults are today's source; the rest is what earlier builds did, whose exports are still of use."""
+    """The defaults are today's source; the rest is what earlier builds did (HISTORY), whose exports are still of use."""
 
-    dual: bool = True  # the routed experts run on a side lane
-    k09: str = "step"  # "step, no factors": before SPK_GDP_FACTOR_COMMIT; "prep + scan": two kernels per entry
-    expert_queue: bool = True  # the blocks of k_expert_line take their items from a queue
-    dsa_batch: bool = True  # K11 and K12 take a batch in one call, and K05 reads its gate in one launch
-    k03: str = "once"  # a matrix is read once a step; "reads eagle twice": for the one window too wide for its
-    # kernel; "by window": the batch has no kernels of its own
-    head_batch: bool = True  # K13 and L1 read their head once for all entries
-    draft_screen: bool = True  # lever L1; without it the whole INT4 draft head is read
+    dual: bool = True
+    k09: str = "step"
+    k05: str = "in flight"
+    k06: str = "batch"
+    k03: str = "once"
+    heads: str = "once"
+    draft_screen: bool = True
 
     def __str__(self):
-        said = [
-            "" if self.dual else "one lane",
-            "" if self.k09 == "step" else f"K09 as {self.k09}",
-            "" if self.expert_queue else "K06's items dealt out",
-            "" if self.dsa_batch else "K11 and K12 by entry",
-            "" if self.k03 == "once" else f"K03 {self.k03}",
-            "" if self.head_batch else "heads by entry",
-            "" if self.draft_screen else "whole draft head",
-        ]
-        return "; ".join(filter(None, said)) or "today's source"
+        flags = {"dual": "one lane", "draft_screen": "whole draft head"}
+        names = {"k09": "K09 as ", "k05": "K05 and DSA ", "k06": "K06 ", "k03": "K03 ", "heads": "heads "}
+        said = [flags.get(name) or names[name] + getattr(self, name) for name, ways in HISTORY.items() if getattr(self, name) != ways[0]]
+        return "; ".join(said) or "today's source"
+
+    @property
+    def age(self):
+        """How many steps back from today's source."""
+        return sum(ways.index(getattr(self, name)) for name, ways in HISTORY.items())
+
+    def older(self):
+        """The builds with one option older than this one's."""
+        for name, ways in HISTORY.items():
+            for way in ways[ways.index(getattr(self, name)) + 1 :]:
+                yield replace(self, **{name: way})
 
 
 @dataclass(frozen=True)
@@ -98,22 +143,46 @@ def weight_bytes(m):
     return int4(m.n, m.k) if m.fmt == "int4" else mxfp8(m.n, m.k) if m.fmt == "mxfp8" else 2 * m.n * m.k
 
 
+# One text's rows pick from 92 equally likely experts of a layer (byte_budget.py `distinct_experts`). Another text has
+# another 92, and all of these come from about so many of the 512. Nobody has counted them [ESTIMATE: fits the steps
+# of tools/step_sim best, and the time of the forks in four recordings to 4 or 5 experts; docs/KERNEL_LAB.md §3.4].
+POOL = 150.0
+
+
 @functools.lru_cache(maxsize=None)
-def groups_of_three(routes):
-    """Groups of up to three routes of one expert, for the 92 equally likely experts of `distinct_experts`."""
-    p = math.exp(-routes / 92.0)
-    total = 0.0
-    for n in range(1, 200):
-        p *= routes / 92.0 / n
-        total += p * ceil_div(n, 3)
-    return 92.0 * total
+def routes_of_an_expert(texts, rows, per_row):
+    """[p0, p1, ...]: how likely an expert of the pool has 0, 1, ... routes, if each of `texts` has `rows`."""
+    mean = rows * per_row / LIKELY_EXPERTS
+    if rows == 1:  # which has an expert once or not at all
+        text = [1 - mean, mean]
+    else:
+        text = [math.exp(-mean)]
+        while len(text) <= mean or text[-1] > 1e-12:
+            text.append(text[-1] * mean / len(text))
+    likely = LIKELY_EXPERTS / POOL
+    text = [likely * p for p in text]
+    text[0] += 1 - likely
+    all_ = [1.0]
+    for _ in range(texts):
+        all_ = [sum(all_[i] * text[k - i] for i in range(max(0, k - len(text) + 1), min(k + 1, len(all_)))) for k in range(len(all_) + len(text) - 1)]
+    return all_
+
+
+def groups_of(most, texts, rows, per_row=MEAN_ROUTES, copies=1):
+    """How often a layer's experts are read if one read serves up to `most` routes of an expert. `copies`: how many
+    streams make each of these routes."""
+    return POOL * sum(p * math.ceil(n * copies / most) for n, p in enumerate(routes_of_an_expert(texts, rows, per_row)))
+
+
+def different_experts(texts, rows, per_row=MEAN_ROUTES):
+    return POOL * (1 - routes_of_an_expert(texts, rows, per_row)[0])
 
 
 @functools.lru_cache(maxsize=None)
 def linear_launches(m, rows, steps, k03):
     if steps and k03 == "by window":
         return tuple(limits.launch_tiles(m, rows, commit=False, steps=True))
-    return tuple(limits.linear(m, rows, steps, wide_window=k03 == "once"))
+    return tuple(limits.linear(m, rows, steps, wide_window=k03 != "reads eagle twice", warps=16 if k03 == "once" else 24))
 
 
 class Program:
@@ -151,12 +220,15 @@ class Program:
 
 
 class Step(Program):
-    def __init__(self, shape, build=Build(), g=NANO, head="screen", context=5633):
+    def __init__(self, shape, build=Build(), g=NANO, head="screen", context=5633, same_text=False):
+        """`same_text`: the streams run one text, half of them a step ahead, as they do if prod-bench sends every
+        stream the same prompt and seed. Their rows are then those of two windows."""
         if shape.rows > STEP_ROWS or shape.streams > MAX_ENTRIES:
             raise ValueError(f"{shape.streams} x {shape.window} rows: a step has at most {STEP_ROWS} rows and {MAX_ENTRIES} streams")
         super().__init__(g, build, shape.rows, shape.window, steps=True)
         self.shape, self.head_mode, self.context = shape, head, context
         self.streams = shape.streams
+        self.same_text = same_text and shape.streams > 1
         self.trunk()
         self.block = "head"
         self.head()
@@ -217,34 +289,43 @@ class Step(Program):
 
     def gdp(self):
         g, n, w = self.g, self.streams, self.window
-        if self.build.k09 == "prep + scan":
+        build = self.build.k09
+        if build == "prep + scan":
             launches = self.per_entry([launch("k_gdp_prep", (g.gdp_heads, w * (g.householder + 1)), 256), launch("k_gdp_scan<0>", g.gdp_heads, 1024)])
-        elif self.build.k09 == "step, no factors":
-            # The gated reads (value_dim floats a row) still had a place of their own.
-            smem = sum(b for _, b in limits.k09_parts(g, w, factor=False)) + w * g.value_dim * 4
-            launches = [launch("k_gdp_step<16>", (g.gdp_heads, n), 1024, smem, limits.GDP_SMEM)]
-        else:
+        elif build == "step":
             launches = limits.k09(g, w, n)
+        else:
+            if w > 4:
+                raise DoesNotFit(f"K09 as {build}: a window had four rows at most, not {w}")
+            factors = build == "three records"
+            # Without factor records the gated reads (value_dim floats a row) had a place of their own.
+            smem = sum(limits.k09_parts(g, w, factor=factors, max_chain=3).values()) + (0 if factors else w * g.value_dim * 4)
+            kernel = "k_gdp_step<16>" if not factors else f"k_gdp_step<16,{w}>" if w in (1, 3) else "k_gdp_step<0,0>"
+            launches = [launch(kernel, (g.gdp_heads, n), 1024, smem, limits.GDP_SMEM)]
         weights = 2 * g.d_model * g.gdp_heads * (g.householder + 1) + 8 * g.conv_channels
         state, conv = 4 * g.gdp_heads * g.value_dim * g.key_dim, 6 * g.conv_channels
         # In: one state and one conv window. Out, per row: a conv window and a state, which with factor
         # records is whole for the first row only (and for one position in 64, not counted).
-        later = 4 * g.gdp_heads * (g.householder * (g.key_dim + g.value_dim) + 1) if self.build.k09 == "step" else state
+        later = 4 * g.gdp_heads * (g.householder * (g.key_dim + g.value_dim) + 1) if build in ("step", "three records") else state
         self.call("gdp", launches, weights, n * weights, n * (state + conv + state + (w - 1) * later + w * conv))
 
     def dsa_append(self, window):
         rows, projection = self.streams * window, weight_bytes(self.m["wk_wp"])
-        launches = self.by_batch(limits.k11_append, window, self.build.dsa_batch)
+        launches = self.by_batch(limits.k11_append, window, self.dsa_batch)
         passes = sum(x.grid[1] for x in launches if x.kernel.startswith("k_dsa_dots"))  # one per row, or per four
         self.call("dsa append", launches, projection, passes * projection, rows * (self.kv_row + self.index_key))
 
     def dsa_attend(self, window):
         rows = self.streams * window
         self.linear("wq_b", rows)
-        batch = self.build.dsa_batch
+        batch = self.dsa_batch
         self.call("dsa top-k", self.by_batch(limits.k11_topk, window, batch), state=self.streams * self.context * self.index_key)
         self.call("attention", self.by_batch(limits.k12, window, batch), state=rows * min(self.g.idx_topk, self.context) * self.kv_row)
         self.linear("dsa_o_proj", rows)
+
+    @property
+    def dsa_batch(self):
+        return self.build.k05 != "by entry"
 
     @property
     def kv_row(self):
@@ -256,14 +337,18 @@ class Step(Program):
 
     # ---- routed experts
 
+    @property
+    def expert_queue(self):
+        return self.build.k06 != "by route, dealt out"
+
     def moe_routed(self):
         self.router(self.rows, self.window)
         self.linear("latent_down")
-        self.experts(limits.k06(self.g, self.rows, self.build.expert_queue), self.rows, MEAN_ROUTES, W25_EXPERT)
+        self.experts(limits.k06(self.g, self.rows, self.expert_queue, self.build.k06 == "batch"), self.rows, MEAN_ROUTES, W25_EXPERT)
         self.linear("latent_up")
 
     def router(self, rows, window):
-        launches = limits.k05(self.g, rows, window if self.streams > 1 else 0, gate_once=self.build.dsa_batch)
+        launches = limits.k05(self.g, rows, window if self.streams > 1 else 0, gate_once=self.dsa_batch, in_flight=self.build.k05 == "in flight")
         # Blocks for eight rows each read the gate, in launches of their own or side by side in one grid.
         passes = sum(x.grid[1] for x in launches if x.kernel.startswith("k_router_gate"))
         gate = weight_bytes(self.m["router_gate"])
@@ -271,11 +356,19 @@ class Step(Program):
 
     def experts(self, launches, rows, routes_per_row, expert):
         """`expert`: the bytes of one, half of them W1's. The line kernels read W1 once for up to three routes
-        of an expert (one row has no two), and W2 once per route; the others read each expert once."""
-        routes = rows * routes_per_row
-        distinct, groups = (routes, routes) if rows == 1 else (distinct_experts(routes), groups_of_three(routes))
-        lines = any(x.kernel.startswith("k_expert_line") for x in launches)
-        self.call("experts", launches, distinct * expert, (groups + routes) / 2 * expert if lines else distinct * expert, guess=True)
+        of an expert (one row has no two), and W2 once per route; the batch kernels read both once for up to eight;
+        the others read each expert once."""
+        window = rows // self.streams
+        picks, copies = (self.streams, window, routes_per_row), 1
+        if self.same_text:
+            picks, copies = (1, 2 * window, routes_per_row), self.streams / 2
+        ran, different = launches[0].kernel, different_experts(*picks)
+        read = different
+        if ran.startswith("k_expert_line"):
+            read = (groups_of(3, *picks, copies) + rows * routes_per_row) / 2
+        elif ran.startswith("k_expert_batch"):
+            read = groups_of(limits.BATCH_ROUTES, *picks, copies)
+        self.call("experts", launches, different * expert, read * expert, guess=True)
 
     # ---- the head and the sampler
 
@@ -286,7 +379,10 @@ class Step(Program):
             launches = self.per_entry(limits.k13_full(g, w))
             self.call("whole head", launches, whole, whole * sum(x.kernel != "k_head_post" for x in launches))
         if self.head_mode != "full":
-            launches = self.by_batch(limits.k13_screen, w, self.build.head_batch)
+            older = {} if self.build.heads == "once" else {"threads": 512}
+            if self.build.heads in ("spilling", "by entry"):
+                older["shapes"] = limits.SCREEN_ROWS_THAT_SPILL
+            launches = self.by_batch(functools.partial(limits.k13_screen, **older), w, self.build.heads != "by entry")
             q2 = self.q2_bytes(g.vocab)
             self.call("head screen", launches, q2, q2 * sum(x.kernel.startswith("k_head_screen") for x in launches))
 
@@ -353,11 +449,11 @@ class Step(Program):
     def mtp_experts(self):
         self.router(self.streams, 1)
         self.linear("mtp_latent_down", self.streams)
-        self.experts(limits.k08(self.g, self.streams, self.build.expert_queue), self.streams, self.g.top_k, MXFP4_EXPERT)
+        self.experts(limits.k08(self.g, self.streams, self.expert_queue), self.streams, self.g.top_k, MXFP4_EXPERT)
 
     def draft_head(self):
         if self.build.draft_screen:
-            launches, once, kernel = self.by_batch(limits.l1, 1, self.build.head_batch), self.q2_bytes(self.g.shortlist), "k_q2_screen"
+            launches, once, kernel = self.by_batch(limits.l1, 1, self.build.heads != "by entry"), self.q2_bytes(self.g.shortlist), "k_q2_screen"
         else:
             launches, once, kernel = self.per_entry(limits.l1_full(self.g, 1)), weight_bytes(self.m["draft_head"]), "k_linear"
         self.call("draft head", launches, once, once * sum(x.kernel.startswith(kernel) for x in launches))
@@ -417,20 +513,13 @@ class Prefill(Program):
 
 # ---- against an export ---------------------------------------------------------------------------------------
 
-K09_BUILDS = ("step", "step, no factors", "prep + scan")
-K03_BUILDS = ("once", "reads eagle twice", "by window")
 
-
-def builds():
-    """Today's source, then the earlier builds, the nearest first."""
-    yes_no = True, False
-    every = [Build(*b) for b in itertools.product(yes_no, K09_BUILDS, yes_no, yes_no, K03_BUILDS, yes_no)]
-    return sorted(every, key=lambda b: (not b.dual) + K09_BUILDS.index(b.k09) + (not b.expert_queue) + (not b.dsa_batch) + K03_BUILDS.index(b.k03) + (not b.head_batch))
-
-
+@functools.lru_cache(maxsize=None)
 def same_kernel(ran, planned):
-    """Equal names, or fewer template arguments: k_resid_norm of an earlier build is k_resid_norm<2> now."""
-    return ran == planned or planned.startswith(ran[:-1] + "," if ran.endswith(">") else ran + "<")
+    """Equal names, or one with more template arguments than the other: k_resid_norm of an earlier build is
+    k_resid_norm<2> now, and a trial build has k_router_gate_rows<8> where the source has no argument."""
+    (a, more), (b, fewer) = sorted((name.rstrip(">").partition("<")[::2] for name in (ran, planned)), key=lambda x: -len(x[1]))
+    return a == b and (not fewer or f"{more},".startswith(f"{fewer},"))
 
 
 def shape_of(k):
@@ -444,14 +533,20 @@ def said(k):
     return f"{name} {'x'.join(map(str, grid))}, {threads} threads, {dynamic:,} B"
 
 
-def first_difference(ran, planned, exact=True):
-    """Where the kernels that ran leave the plan, or None. exact=False: only the kernels and their order count,
-    not their grids, threads and shared memory."""
+# How closely the kernels of a step are the planned ones, in the planned order: to the byte, that is with their grids,
+# threads and shared memory; by their names, as in a build with other blocks; or but for their template arguments, as in
+# a trial of another shape. The last is enough to know what a kernel does, and not enough to be as planned.
+EXACT, NAMED, ALIKE = range(3)
+
+
+def first_difference(ran, planned, fit=EXACT):
+    """Where the kernels that ran leave the plan, or None."""
     for i, (a, b) in enumerate(itertools.zip_longest(ran, planned)):
         if a is None or b is None:
             return i
         (name, *shape), (planned_name, *planned_shape) = shape_of(a), shape_of(b)
-        if not same_kernel(name, planned_name) or exact and shape != planned_shape:
+        same = name.partition("<")[0] == planned_name.partition("<")[0] if fit == ALIKE else same_kernel(name, planned_name)
+        if not same or fit == EXACT and shape != planned_shape:
             return i
     return None
 
@@ -464,16 +559,51 @@ def step_or_none(shape, build):
         return None
 
 
-def planned_step(kernels, build, exact=True):
+def drafts_made(kernels):
+    """The drafts a step made, by its embeddings: one of the trunk, one of the drafter's rows, two of the first draft
+    and one of each further draft."""
+    embeddings = sum(k.name == "k_embed_gather" for k in kernels)
+    return embeddings - 3 if embeddings > 3 else embeddings - 2
+
+
+def shapes_of(kernels):
+    """What a step may be by its first embedding, the trunk's, which tells its rows."""
+    rows, drafts = kernels[0].grid[1], drafts_made(kernels)
+    return [Shape(rows // window, window - 1, drafts) for window in range(MAX_WINDOW, 0, -1) if rows % window == 0]
+
+
+def nearest_build(kernels, build, fit=EXACT):
+    """The nearest build whose step launches these kernels, no option of it newer than in `build`; or None. A call's
+    launches depend on one option, so these are set one after the other: each time the older way that agrees with
+    the longest start of the step."""
+
+    def agrees(shape, build):
+        step = step_or_none(shape, build)
+        i = first_difference(kernels, step.launches, fit) if step else -1
+        return len(kernels) + 1 if i is None else i
+
+    found = []
+    for shape in shapes_of(kernels):
+        now, at = build, agrees(shape, build)
+        while at <= len(kernels):
+            longest, _, older = max(((agrees(shape, b), -b.age, b) for b in now.older()), key=lambda x: x[:2], default=(at, 0, now))
+            if longest <= at:
+                break
+            now, at = older, longest
+        else:
+            found.append(now)
+    return min(found, key=lambda b: b.age, default=None)
+
+
+def planned_step(kernels, build, fit=EXACT):
     """(the step of `build` that launches these kernels in this order, or None; where the closest differs)."""
-    rows = kernels[0].grid[1]  # of the embedding
-    closest = -1, f"no step has {rows} rows"
-    for window, drafts in itertools.product(range(MAX_K + 1, 0, -1), (2, 1, 0, -1)):
-        step = None if rows % window else step_or_none(Shape(rows // window, window - 1, drafts), build)
+    closest = -1, f"no step has {kernels[0].grid[1]} rows"
+    for shape in shapes_of(kernels):
+        step = step_or_none(shape, build)
         if not step:
             continue
         planned = step.launches
-        i = first_difference(kernels, planned, exact)
+        i = first_difference(kernels, planned, fit)
         if i is None:
             return step, None
         if i > closest[0]:
@@ -486,8 +616,8 @@ class Reading:
     """The steps of an export beside the plan of each.
 
     build: the nearest to today's that plans every kind of step, but for those no build plans; None if it is
-    all of them. exact: its grids, threads and shared memory are as planned too, not only its kernels.
-    steps: [(kernels by graph, Step or None)]. why: how the others differ."""
+    all of them. steps: [(kernels by graph, Step or None)]. fits: how closely each step is as planned, None if it
+    has no plan. why: how those differ."""
 
     def __init__(self, export, boundary=STEP_BOUNDARY):
         graphs = export.steps(boundary)
@@ -495,36 +625,40 @@ class Reading:
         for step in graphs:
             kernels = [k for nodes in step for k in nodes]
             kinds.setdefault(tuple(map(shape_of, kernels)), kernels)
-        self.build, self.exact = self.find_build(sorted(kinds.values(), key=lambda ks: -ks[0].grid[1]))
-        plans = {kind: planned_step(ks, self.build or Build(), self.exact) for kind, ks in kinds.items()}
+        self.build, fits = self.find_build(sorted(kinds.values(), key=lambda ks: -ks[0].grid[1]))
+        plans = {kind: planned_step(ks, self.build or Build(), fits.get(id(ks), ALIKE)) for kind, ks in kinds.items()}
         self.why = list(dict.fromkeys(differs[1] for _, differs in plans.values() if differs))
-        self.steps = [(step, plans[tuple(shape_of(k) for nodes in step for k in nodes)][0]) for step in graphs]
+        ran = [tuple(shape_of(k) for nodes in step for k in nodes) for step in graphs]
+        self.steps = [(step, plans[kind][0]) for step, kind in zip(graphs, ran)]
+        self.fits = [fits.get(id(kinds[kind])) for kind in ran]
 
     @staticmethod
     def find_build(kinds):
-        """Each kind narrows the builds down, the widest first: no single step shows all that differs."""
-        for exact in (True, False):
-            left, found = builds(), False
+        """(build, {id of a kind it plans: how closely}). Each kind may take an option further back, the widest
+        first: no single step shows all that differs."""
+        build, fits = Build(), {}
+        for fit in EXACT, NAMED, ALIKE:
             for kernels in kinds:
-                these = [b for b in left if planned_step(kernels, b, exact)[0]]
-                if these:
-                    left, found = these, True
-            if found:
-                return left[0], exact
-        return None, True
+                if id(kernels) in fits:
+                    continue
+                older = nearest_build(kernels, build, fit)
+                if older and all(planned_step(ks, older, fits[id(ks)])[0] for ks in kinds if id(ks) in fits):
+                    build = older
+                    fits[id(kernels)] = fit
+        return (build if fits else None), fits
 
     def other_shapes(self):
         """{(what ran, what is planned)} for the planned kernels that ran with another grid or block."""
         return {
             (said(a), said(b))
             for graphs, step in self.steps
-            if step and not self.exact
+            if step
             for a, b in zip((k for nodes in graphs for k in nodes), step.launches)
             if shape_of(a)[1:] != shape_of(b)[1:]
         }
 
 
-def prefill_passes(eager, exact=True):
+def prefill_passes(eager, fit=EXACT):
     """The prefill passes among the kernels launched one by one, [(rows, with the drafter's rows, kernels)],
     and a count of the kernels that are in none."""
     passes, at, loose = [], 0, Counter()
@@ -535,7 +669,7 @@ def prefill_passes(eager, exact=True):
             # Where the pass starts only shows in whether its first rows have too few positions to need a scan.
             for mtp, start in itertools.product((True, False), (0, NANO.idx_topk)):
                 planned = Prefill(k.grid[1], mtp, start).launches
-                if first_difference(eager[at : at + len(planned)], planned, exact) is None:
+                if first_difference(eager[at : at + len(planned)], planned, fit) is None:
                     found = len(planned)
                     passes.append((k.grid[1], mtp, found))
                     break
@@ -550,18 +684,22 @@ def check(path):
     export = Export(path)
     reading = Reading(export)
     counted, good = Counter(), 0
-    for graphs, step in reading.steps:
+    for (graphs, step), fit in zip(reading.steps, reading.fits):
         ran = tuple(map(len, graphs))
-        good += bool(step) and step.graphs() == ran
-        counted[(str(step.shape), step.shape.rows, step.graphs()) if step else ("no plan", 0, ()), ran] += 1
+        good += bool(step) and step.graphs() == ran and fit != ALIKE
+        counted[(str(step.shape), step.shape.rows, step.graphs()) if step else ("no plan", 0, ()), ran, fit] += 1
     print(f"{path}: {len(reading.steps)} steps, {good} as planned; build: {reading.build or 'unknown'}")
-    if not reading.exact and reading.build:
-        print("Its kernels are the planned ones in the planned order, but not all their grids and blocks (listed below).")
-    rows = [[shape, n, sum(ran), " + ".join(map(str, ran)), " + ".join(map(str, planned)) or "-"] for ((shape, _, planned), ran), n in sorted(counted.items(), key=lambda x: (x[0][0][1], x[0][0][0]))]
-    print(table(["step", "steps", "kernels", "in graphs of", "planned"], rows))
+    if {NAMED, ALIKE} & set(reading.fits):
+        print("Some have the planned kernels in the planned order, but not all their grids and blocks (listed below).")
+    but = {None: "", EXACT: "", NAMED: "but for blocks", ALIKE: "NO: other template arguments"}
+    rows = [
+        [shape, n, sum(ran), " + ".join(map(str, ran)), " + ".join(map(str, planned)) or "-", but[fit]]
+        for ((shape, _, planned), ran, fit), n in sorted(counted.items(), key=lambda x: (x[0][0][1], x[0][0][0], x[0][1]))
+    ]
+    print(table(["step", "steps", "kernels", "in graphs of", "planned", ""], rows))
     for ran, planned in sorted(reading.other_shapes()):
         print(f"ran {ran}; planned {planned}")
-    passes, loose = prefill_passes(export.eager(), reading.exact)
+    passes, loose = prefill_passes(export.eager(), max((fit for fit in reading.fits if fit is not None), default=EXACT))
     if passes:
         print("prefill as planned, rows (kernels):", ", ".join(f"{rows} ({n})" for rows, _, n in sorted(passes)))
     in_steps = sum(len(nodes) for graphs, _ in reading.steps for nodes in graphs)
@@ -650,7 +788,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--streams", type=numbers, default=[1, 2, 4, 8], help="one or more, as in 1,8")
     ap.add_argument("--k", type=numbers, default=[0, 1, 2], help="drafts the step verifies")
-    ap.add_argument("--drafts", type=int, choices=(-1, 0, 1, 2), help="drafts it makes: K unless given; 0 only stores the drafter's KV rows, -1 has no drafter")
+    ap.add_argument("--drafts", type=int, choices=range(-1, MAX_K + 1), metavar="N", help="drafts it makes: K unless given; 0 only stores the drafter's KV rows, -1 has no drafter")
     ap.add_argument("--context", type=int, default=5633, help="positions before the step, for the KV rows and the indexer")
     ap.add_argument("--list", action="store_true", help="every launch of one step")
     ap.add_argument("--check", nargs="+", metavar="EXPORT", help="nsys exports to sqlite, traced with --cuda-graph-trace=node")
@@ -663,8 +801,6 @@ def main(argv=None):
                 print()
             return 0 if all(good) else 1
         one = len(a.streams) == len(a.k) == 1
-        if max(a.k) > MAX_K:
-            print(f"K > {MAX_K} needs more ring entries than hybrid.rs has (RING_ENTRIES)\n")
         if a.list or a.drafts is not None or one:
             if not one:
                 ap.error("--list and --drafts take one --streams and one --k")

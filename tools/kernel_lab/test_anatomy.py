@@ -13,7 +13,7 @@ import anatomy  # noqa: E402
 import fake_export  # noqa: E402
 from anatomy import Kind, Played, joins, lane_by_name, parts, span, sweep  # noqa: E402
 from exports import Export  # noqa: E402
-from lab import EXPORTS  # noqa: E402
+from lab import export  # noqa: E402
 from plan import Build, Shape, Step  # noqa: E402
 
 
@@ -42,7 +42,7 @@ def by_ticks(kernels, lanes):
 
 def played(shape=(1, 2, 2), build=Build(), **kw):
     step = Step(Shape(*shape), build)
-    return Played("a step", fake_export.play(step, **kw), [c.lane for c in step.call_of_each], step.call_of_each)
+    return Played("a step", fake_export.play(step, **kw), [c.lane for c in step.call_of_each], step.call_of_each, step)
 
 
 class Time(unittest.TestCase):
@@ -102,6 +102,13 @@ class Time(unittest.TestCase):
         """In a draft, latent_up runs after the join: a long one makes nobody late."""
         plain, long = (joins(s.kernels, s.lanes, s.calls) for s in (played(), played(us=lambda c, x: 500 if c.what == "latent_up" and c.lane == "main" else 10)))
         self.assertEqual(plain, long)
+
+    def test_seven_drafts_are_the_drafters(self):
+        s = played((1, 7, 7), us=lambda c, x: 10, gap=0)
+        p = parts(s.kernels, s.calls)
+        first = next(k.start for k, c in zip(s.kernels, s.calls) if c.block == "mtp rows")
+        self.assertEqual(p["drafter"], max(k.end for k in s.kernels) - max(k.end for k, c in zip(s.kernels, s.calls) if c.block == "sampler"))
+        self.assertGreaterEqual(p["drafter"], max(k.end for k in s.kernels) - first)
 
     def test_parts_add_up(self):
         s = played(us=lambda c, x: 50 if c.block == "head" else 10, gap=0)
@@ -163,13 +170,14 @@ class CommandLine(unittest.TestCase):
 
     def test_no_plan_means_lanes_by_name(self):
         """A kernel the plan has never heard of, as after a change to K06."""
-        self.kernels = [k._replace(name="k_expert_once<8>") if k.name.startswith("k_expert_line<0") else k for k in self.kernels]
+        trunk = "k_expert_line<0", "k_expert_batch_w"
+        self.kernels = [k._replace(name="k_expert_once<8>") if k.name.startswith(trunk) else k for k in self.kernels]
         status, out, _ = self.anatomy()
         self.assertEqual(status, 0)
         self.assertIn("no plan for these steps, lanes by kernel name", out)
         self.assertIn("NOT AS PLANNED: kernel", out)
         self.assertRegex(out, r"(?m)^1  24 rows, 827 kernels ")
-        self.assertRegex(out, r"(?m)^k_router_gate +side ")
+        self.assertRegex(out, r"(?m)^k_router_gate<8,6> +side ")
         self.assertRegex(out, r"(?m)^k_expert_once<8> +side ")
         status, out, err = self.anatomy("--by", "call")
         self.assertEqual((status, out), (2, ""))
@@ -209,9 +217,8 @@ class Names(unittest.TestCase):
 
 class Recorded(unittest.TestCase):
     def kind(self, name, by_name=False):
-        path = EXPORTS / f"{name}.sqlite"
-        if not path.is_file():
-            self.skipTest(f"no {path}")
+        if not (path := export(name)):
+            self.skipTest(f"no {name}.sqlite")
         return anatomy.kinds(anatomy.play(Export(path), by_name=by_name)[0])[0]
 
     def near(self, kind, step, both, main, side):

@@ -8,9 +8,15 @@ from pathlib import Path
 LAB = Path(__file__).resolve().parent
 ROOT = LAB.parents[1]
 CUDA_CRATE = ROOT / "crates" / "sparkplug-cuda"
-EXPORTS = Path(os.environ.get("KLAB_EXPORTS", "/tmp/w6-ideation/prof"))  # nsys exports, for the tests that have them
+# Folders with nsys exports, for the tests that have them.
+EXPORTS = [Path(p) for p in os.environ.get("KLAB_EXPORTS", "/tmp/w6-ideation/prof:/tmp/sp-gpu/w5/prof").split(os.pathsep) if p]
 QUIET_FLAG = Path("/tmp/sparkplug-quiet")
 QUIET_MINUTES = 30
+
+
+def export(name):
+    """The path of a recorded export, or None if no folder of EXPORTS has it."""
+    return next((path for folder in EXPORTS if (path := folder / f"{name}.sqlite").is_file()), None)
 
 
 def kernel_name(demangled):

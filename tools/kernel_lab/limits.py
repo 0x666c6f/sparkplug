@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Rows x geometry -> the grids and the shared memory of every kernel launcher. No GPU, no compiler.
 
-    python3 -IB tools/kernel_lab/limits.py                 bytes per block, every launcher, by rows
-    python3 -IB tools/kernel_lab/limits.py k09 [k13 …]     each launch of these launchers in detail
-    python3 -IB tools/kernel_lab/limits.py k09 --rows 1-8 --max-chain 7 --pieces 2
+    python3 -IB tools/kernel_lab/limits.py                    bytes per block, every launcher, by rows
+    python3 -IB tools/kernel_lab/limits.py k09 [k13 …]        each launch of these launchers in detail
+    python3 -IB tools/kernel_lab/limits.py --steps 16x1,16x2  who refuses steps of so many streams x rows, and why
 
 Each function below is the launch plan of one launcher of crates/sparkplug-cuda, with the names it has
 there, and gives what that launcher would hand to CUDA: kernel, grid, threads per block and dynamic
@@ -13,7 +13,7 @@ change of a launcher's plan that is not repeated here fails there.
 
 "Rows" are the activation rows of one call: for K09, K14 and the full head the window of one entry (1 + K),
 for the drafter's launchers one row per entry, for the others all rows of a step (entries x window), and
-in prefill the rows of a pass.
+in prefill the rows of a pass. An entry is one stream's window in a step.
 """
 import argparse
 import json
@@ -30,7 +30,8 @@ from lab import LAB, table  # noqa: E402
 SM_REGISTERS, SM_THREADS, SM_SHARED = 65536, 1536, 102400
 BLOCK_SHARED = 101376  # with cudaFuncAttributeMaxDynamicSharedMemorySize; static and dynamic together
 BLOCK_SHARED_DEFAULT = 49152
-STEP_ROWS, MAX_ENTRIES, MAX_BATCH = 24, 8, 16  # rt_internal.h, sparkplug_cuda.h
+STEP_ROWS, MAX_ENTRIES = 24, 8  # sparkplug_cuda.h: rows and entries of one step program
+MAX_WINDOW = 8  # arch.rs WindowLimits::MAX_ROWS: a sampled token and seven drafts
 
 
 def ceil_div(a, b):
@@ -308,10 +309,10 @@ def plan_units(tiles, groups, ks, warps, cap):
     return (ceil_div(tiles, rounds * tb), jb), rb, tb, window
 
 
-def linear_batch(m, rows, hint=1):
+def linear_batch(m, rows, hint=1, warps=16):
     tiles, groups = m.n // 16, m.k // 32
     if u4_applies(m, 1):
-        ns, w = next(v for most, v in [(4, (2, 24)), (6, (3, 24)), (8, (4, 24)), (12, (6, 24)), (16, (8, 24)), (STEP_ROWS, (12, 16))] if rows <= most)
+        ns, w = next(v for most, v in [(4, (2, 24)), (6, (3, 24)), (8, (4, 24)), (12, (6, warps)), (16, (8, warps)), (STEP_ROWS, (12, 16))] if rows <= most)
         per_group = ns * 72 * 4
         grid, rb, tb, window = plan_units(tiles, groups, u4_ksplit(tiles, groups), w, (LINEAR_SMEM - w * 256) // per_group)
         first = launch(f"k_linear_u4_batch<{ns},{w}>", grid, rb * tb * 32, window * per_group + rb * tb * 256, LINEAR_SMEM)
@@ -323,8 +324,9 @@ def linear_batch(m, rows, hint=1):
     return [first, launch("k_linear_parts", ceil_div(m.n, 64), 512)]
 
 
-def linear(m, rows, steps=True, commit=False, hint=1, wide_window=True):
-    """K03 (`steps`, the rows of a step program) or K04 (prefill, the router's gate there, the full head)."""
+def linear(m, rows, steps=True, commit=False, hint=1, wide_window=True, warps=16):
+    """K03 (`steps`, the rows of a step program, and the full head) or K04 (prefill, and the router's gate there).
+    `warps`: of a batch kernel's block for 9 to 16 rows; 24 before 571e5f4."""
     if m.fmt != "bf16" and (m.n % 16 or m.k % 32) or m.wht64 and m.n % 64:
         raise DoesNotFit(f"K03: malformed {m.name} [{m.n}, {m.k}]")
     if m.fmt == "bf16":
@@ -332,19 +334,27 @@ def linear(m, rows, steps=True, commit=False, hint=1, wide_window=True):
             return launch_tiles(m, rows, commit, steps, hint)
         return [launch("k_linear_decode_bf16", ceil_div(m.n, 64), 256) for _ in split_rows(1 if commit else rows, 8)]
     if steps and linear_batch_takes(m, rows, commit, hint, wide_window):
-        return linear_batch(m, rows, hint)
+        return linear_batch(m, rows, hint, warps)
     return launch_tiles(m, rows, commit, steps, hint)
 
 
 # ---- K05 ------------------------------------------------------------------------------------------
 
 
-def k05(g, rows, entry_rows=0, gate_once=True):
+def router_gate(g, rows, in_flight=True):
+    """The gate for up to eight rows. `in_flight`: False for the builds before 110b3c2, whose kernel had twice the
+    lanes to a block and one load of each in flight."""
+    if not in_flight:
+        return launch("k_router_gate", ceil_div(g.experts, 8), 256)
+    return launch(f"k_router_gate<{'1,12' if rows == 1 else '3,12' if rows <= 3 else '8,6'}>", ceil_div(g.experts, 4), 128)
+
+
+def k05(g, rows, entry_rows=0, gate_once=True, in_flight=True):
     """`gate_once`: False for the builds up to b809f2a, which read the gate of a batch once per eight rows."""
     if rows > 8 and entry_rows and gate_once and 8 * g.d_model * 2 <= BLOCK_SHARED_DEFAULT:
         out = [launch("k_router_gate_rows", (ceil_div(g.experts, 32), ceil_div(rows, 8)), 512, 8 * g.d_model * 2)]
     elif rows <= 8 or entry_rows:
-        out = [launch("k_router_gate", ceil_div(g.experts, 8), 256) for _ in split_rows(rows, 8)]
+        out = [router_gate(g, r, in_flight) for r in split_rows(rows, 8)]
     else:
         out = linear(matrices(g)["router_gate"], rows, steps=False)
     smem = 4 * (8 * g.experts + 3 * 256 + 8)
@@ -354,10 +364,13 @@ def k05(g, rows, entry_rows=0, gate_once=True):
     return out
 
 
-# ---- K06, K07, K08: k06_experts.cu ------------------------------------------------------------------
+# ---- K06, K07, K08: k06_experts.cu, k06_batch.cu -----------------------------------------------------
 
 W25, MXFP4 = 0, 1
 LINE_ROWS = {"k06": 32, "k07": 4, "k08": MAX_ENTRIES}
+BATCH_ROWS = 5  # from here on a step's W25 experts of this shape take k06_batch.cu
+BATCH_SHAPE, BATCH_ROUTES = (4096, 768), 8  # the only [n_mid, k_lat] it has; the routes of an expert that share one read
+BATCH_BLOCKS = {1: 4, 2: 1}  # blocks an SM, by stage
 
 
 def expert_parts(fmt, n_mid, k_lat):
@@ -384,14 +397,33 @@ def gemm_words(tiles_per_warp):
     return 24 * tiles_per_warp * 16 * steps + 24 * tiles_per_warp * 8 * scales + routes * 128, routes
 
 
-def experts(g, fmt, rows, line_rows, queue=True):
+def expert_batch(g, rows):
+    """`spk_expert_batch`: W1 in items of 64 rows, whose routes' activations a block stages whole, and W2 in items of
+    128, whose activations pass through two windows of 512 columns."""
+    (n_mid, k_lat), r = BATCH_SHAPE, BATCH_ROUTES
+    routes = rows * g.top_k
+    maxg = min(g.experts, routes)
+    line = 8 * 32  # column pairs of a code line
+    w1 = r * (k_lat // 2 + 1) + 4 * 96 + r * 64 + 2 * r + 1  # activations, scales, the sums before W1's rotation, queue
+    w2 = 2 * r * (line + 1) + 8 * 16 * 33 + r + 1  # two windows of activations, scales, queue
+    out = []
+    for stage, items, threads, words in ((1, n_mid // 64, 128, w1), (2, k_lat // 128, 256, w2)):
+        grid = min((maxg + routes // r) * items, g.sm_count * BATCH_BLOCKS[stage])
+        out.append(launch(f"k_expert_batch_w{stage}", grid, threads, 4 * (words + 2 * (maxg + 1))))
+    return out
+
+
+def experts(g, fmt, rows, line_rows, queue=True, batch=False):
     """queue: k_expert_line's blocks take their items from a queue and hold the next one in a word of shared
-    memory. Before a738908 each block had its items from the start."""
+    memory. Before a738908 each block had its items from the start. batch: k06_batch.cu may take the call."""
     n_mid, k_lat, routes = g.expert_hidden, g.expert_latent, rows * g.top_k
     maxg = min(g.experts, routes)
     groups = 2 * (maxg + 1)
     out = []
-    if rows <= line_rows and lines_fit(fmt, n_mid, k_lat):
+    lines = rows <= line_rows and lines_fit(fmt, n_mid, k_lat)
+    if lines and batch and rows >= BATCH_ROWS and (n_mid, k_lat) == BATCH_SHAPE:
+        out += expert_batch(g, rows)
+    elif lines:
         for stage, n, k in ((1, n_mid, k_lat), (2, k_lat, n_mid)):
             out_rows = 64 if stage == 1 else 16
             share = 3 if stage == 1 and rows > 1 else 1
@@ -415,8 +447,9 @@ def experts(g, fmt, rows, line_rows, queue=True):
     return out
 
 
-def k06(g, rows, queue=True):
-    return experts(g, W25, rows, LINE_ROWS["k06"], queue)
+def k06(g, rows, queue=True, batch=True):
+    """batch: False for the builds before 5368f1c, whose line kernel took any number of rows."""
+    return experts(g, W25, rows, LINE_ROWS["k06"], queue, batch)
 
 
 def k07(g, rows):
@@ -429,7 +462,8 @@ def k08(g, rows, queue=True):
 
 # ---- K09, K10 ---------------------------------------------------------------------------------------
 
-GDP_SMEM, GDP_MAX_ROWS, GDP_MAX_CHAIN = 101376, 8, 3
+GDP_SMEM, GDP_MAX_ROWS = 101376, 8
+GDP_MAX_CHAIN = GDP_MAX_ROWS - 1  # factor records a state may be rebuilt from: a window's rows but the last
 STATE_PER_THREAD, SCAN_THREADS, PREP_WARPS = 8, 1024, 8
 
 
@@ -447,38 +481,53 @@ def factor_bytes(g):
     return up(b, 16) if up(b, 16) <= g.value_dim * g.key_dim * 4 else b
 
 
-def k09_parts(g, rows, factor=True, max_chain=GDP_MAX_CHAIN, pieces=1):
-    """[(what, bytes)] of a k_gdp_step block, in the order of the kernel's layout; each starts at a multiple of 16.
-
-    pieces: a kernel that stages the gates' operands, weights and x, in so many parts of d (today: whole). A gate
-    is a sum over eight segments of d, added in order, so each part's segments can join a running sum before the
-    next part takes their place: the same additions. The recurrence later keeps value_dim floats a role there."""
+def k09_parts(g, rows, factor=True, max_chain=GDP_MAX_CHAIN):
+    """{what: bytes} of a k_gdp_step block; each part starts at a multiple of 16."""
     roles, channels = g.householder + 1, g.key_dim + g.householder * (g.key_dim + g.value_dim)
-    held = PREP_WARPS * 32 if pieces == 1 else max((ceil_div(PREP_WARPS, pieces) + 1) * 32, g.value_dim)
-    return [
-        ("gate weights", up(roles * ceil_div(g.d_model, pieces) * 2, 16)),
-        ("x", up(rows * ceil_div(g.d_model, pieces) * 2, 16)),
-        ("u", up(rows * (channels + g.value_dim) * 2, 16)),
-        ("conv window", up(channels * 6, 16)),
-        ("conv weights", up(channels * 8, 16)),
-        ("o_norm", up(g.value_dim * 2, 16)),
-        ("records", up(rows * g.record_floats * 4, 16)),
-        ("1/norms", up(rows * roles * 4, 16)),
-        ("segments", up(roles * rows * held * 4, 16)),
-        ("factor records", up(max_chain * factor_bytes(g), 16) if factor else 0),
-    ]
+    return {
+        "conv window": up(channels * 6, 16),
+        "conv weights": up(channels * 8, 16),
+        "o_norm": up(g.value_dim * 2, 16),
+        "u": up(rows * (channels + g.value_dim) * 2, 16),
+        "x": up(rows * g.d_model * 2, 16),
+        "gate weights": up(roles * g.d_model * 2, 16),
+        "segments": up(roles * rows * PREP_WARPS * 32 * 4, 16),
+        "records": up(rows * g.record_floats * 4, 16),
+        "1/norms": up(rows * roles * 4, 16),
+        "factor records": up(max_chain * factor_bytes(g), 16) if factor else 0,
+    }
 
 
-def k09(g, rows, entries=1, factor=True, max_chain=GDP_MAX_CHAIN, pieces=1):
+K09_LAYOUTS = ("apart", "sums over inputs", "sums and factors over inputs")
+
+
+def k09_layout(g, rows, factor=True):
+    """(which of K09_LAYOUTS, bytes of a block): the first that fits, or else the last the launcher tries.
+
+    Every part has a place of its own; or the gates' sums and the records take the place of the gates' inputs, x and
+    weights, which needs a warp for every segment, so that all segments are in registers when the first is stored; or
+    the factor records are staged there too, as many at a time as fit where x was."""
+    parts = k09_parts(g, rows, factor)
+    inputs, sums = parts["x"] + parts["gate weights"], parts["segments"] + parts["records"] + parts["1/norms"]
+    apart = sum(parts.values())
+    if apart <= GDP_SMEM or gdp_threads(g)[1] // 32 < (g.householder + 1) * PREP_WARPS:
+        return 0, apart
+    over = apart - min(inputs, sums)
+    if over <= GDP_SMEM or not factor or rows * g.d_model * 2 < factor_bytes(g):
+        return 1, over
+    return 2, over - parts["factor records"]
+
+
+def k09(g, rows, entries=1, factor=True):
     per_row, threads = gdp_threads(g)
     if rows > GDP_MAX_ROWS:
         raise DoesNotFit(f"K09: {rows} rows per entry; a window has at most {GDP_MAX_ROWS}")
     if factor and g.householder * (g.key_dim + g.value_dim) + 1 > g.value_dim * g.key_dim:
         raise DoesNotFit("K09: a factor record does not fit a head's state")
-    need = sum(b for _, b in k09_parts(g, rows, factor, max_chain, pieces))
+    need = k09_layout(g, rows, factor)[1]
     if g.value_dim > PREP_WARPS * 32 or need > GDP_SMEM:
         raise DoesNotFit(f"K09: {rows} rows need {need:,} B of shared memory; a block has {GDP_SMEM:,}", need)
-    special = per_row == 16 and rows in (1, 3)
+    special = per_row == 16 and rows <= 3
     return [launch(f"k_gdp_step<{16 if special else 0},{rows if special else 0}>", (g.gdp_heads, entries), threads, need, GDP_SMEM)]
 
 
@@ -509,10 +558,16 @@ def k10(g, rows):
 
 SCORE_ROWS = 256  # hybrid.rs: the rows of scores the scratch holds
 MAX_CONTEXT = 524288  # hybrid.rs MAX_CONTEXT_CAP; the engine may serve less
-SMQA_DECODE_ROWS, SMQA_CHUNK, SMQA_HEADS = 4, 32, 16
+SMQA_DECODE_ROWS, SMQA_CHUNK, SMQA_HEADS = 8, 32, 16
+
+
+def k11_entries(rows, entry_rows):
+    if entry_rows and (rows % entry_rows or rows // entry_rows > MAX_ENTRIES):
+        raise DoesNotFit(f"K11: {rows // entry_rows} entries; a step has at most {MAX_ENTRIES} (SPK_MAX_ENTRIES)")
 
 
 def k11_append(g, rows, from_ctl=True, max_context=MAX_CONTEXT, entry_rows=0):
+    k11_entries(rows, entry_rows)
     nout = g.idx_dim + g.idx_heads
     out = []
     for group in split_rows(rows, SCORE_ROWS * max_context // nout):
@@ -530,6 +585,7 @@ def k11_topk(g, rows, start=None, entry_rows=0):
     def fits(share):
         return keys + share * q <= BLOCK_SHARED_DEFAULT
 
+    k11_entries(rows, entry_rows)
     span = 256 if 256 * (g.idx_dim + 4) <= 40 * 1024 else 128
     keys, q = span * (g.idx_dim + 4), g.idx_heads * g.idx_dim * 4
     out, first = [], 0
@@ -562,7 +618,7 @@ def k12(g, rows, parts_floats=None, entry_rows=0):
         blocks -= 1
     blocks = ceil_div(chunks, ceil_div(chunks, max(blocks, 1)))
     if blocks > 1 and rows * smqa_row_floats(g.attn_heads, g.head_dim, blocks) > parts_floats:
-        raise DoesNotFit(f"K12: the scratch for partial sums is too small for {rows} rows")
+        raise DoesNotFit(f"K12: the scratch for partial sums holds {parts_floats // smqa_row_floats(g.attn_heads, g.head_dim, blocks)} rows (hybrid.rs plans it), not {rows}")
     ng = ceil_div(g.head_dim, 128)
     row = (2 * g.head_dim + 8 * ng) // 4
     if g.head_dim % 32 == 0:
@@ -578,6 +634,7 @@ def k12(g, rows, parts_floats=None, entry_rows=0):
 # ---- K13, L1: k13_head.cu, k13_screen.cu, l1_draft_screen.cu, head_rescore.cuh ---------------------------
 
 SCREEN_CAP, SCREEN_MAX_D = 512, 4096
+SCREEN_THREADS, SCREEN_BLOCKS = 480, 1093  # of k_head_screen: a block has 60 tiles, eight threads each
 
 
 def rescore(m, rows, cap):
@@ -587,19 +644,24 @@ def rescore(m, rows, cap):
     return launch("k_rescore_u4" if u4 else "k_rescore_mma", (min(cap, 128), rows), 32 * max(ks, 4))
 
 
-def k13_screen(g, rows, entry_rows=0, cap=SCREEN_CAP, collect=True):
-    """The Q2 screen of the LM head and its rescore. `entry_rows` 0: one entry, which may have four rows at most."""
+# k_head_screen_rows<rows, tiles a warp, warps>, by the most rows it takes; and what it was before 6d795e7.
+SCREEN_ROWS = {8: (8, 2, 12), 12: (12, 2, 12), 16: (16, 2, 12), STEP_ROWS: (24, 2, 8)}
+SCREEN_ROWS_THAT_SPILL = {8: (8, 1, 32), 12: (12, 2, 16), 16: (16, 2, 12), STEP_ROWS: (24, 2, 12)}
+
+
+def k13_screen(g, rows, entry_rows=0, cap=SCREEN_CAP, collect=True, shapes=SCREEN_ROWS, threads=SCREEN_THREADS):
+    """The Q2 screen of the LM head and its rescore. `entry_rows` 0: the rows are one entry's."""
     m = matrices(g)["head"]
     tiles, d = m.n // 16, m.k
-    window = entry_rows or rows
-    if m.n % 16 or d % 64 or d > SCREEN_MAX_D or ceil_div(tiles, 64) > 1024:
+    window, blocks = entry_rows or rows, ceil_div(tiles, threads // 8)
+    if m.n % 16 or d % 64 or d > SCREEN_MAX_D or blocks > SCREEN_BLOCKS:
         raise DoesNotFit(f"K13 screen: head [{m.n} x {d}]")
-    if rows > (STEP_ROWS if entry_rows else 4) or window > MAX_BATCH or rows % window:
-        raise DoesNotFit(f"K13 screen: {rows} rows, {entry_rows} per entry")
+    if rows > STEP_ROWS or window > MAX_WINDOW or rows % window:
+        raise DoesNotFit(f"K13 screen: {rows} rows, {window} per entry; at most {STEP_ROWS} (SPK_STEP_ROWS) and {MAX_WINDOW}")
     if rows <= 4:
-        out = [launch(f"k_head_screen<{rows}>", ceil_div(tiles, 64), 512, d * (1, 2, 4, 4)[rows - 1] * 4, SCREEN_MAX_D * 16)]
+        out = [launch(f"k_head_screen<{rows}>", blocks, threads, d * (1, 2, 4, 4)[rows - 1] * 4, SCREEN_MAX_D * 16)]
     else:
-        rb, t, w = next(v for most, v in [(8, (8, 1, 32)), (12, (12, 2, 16)), (16, (16, 2, 12)), (STEP_ROWS, (24, 2, 12))] if rows <= most)
+        rb, t, w = next(v for most, v in shapes.items() if rows <= most)
         row = rb * 4
         most = (BLOCK_SHARED - w * row) // row // 64 * 64
         window = up(ceil_div(d, ceil_div(d, most)), 64)
@@ -616,13 +678,13 @@ def head_post(g, m, rows, argmax):
 
 def k13_full(g, rows):
     m = matrices(g)["head"]
-    return [*linear(m, rows, steps=False), head_post(g, m, rows, argmax=False)]
+    return [*linear(m, rows), head_post(g, m, rows, argmax=False)]
 
 
 def l1_full(g, rows):
     """The draft head without its screen: the full INT4 head and an argmax."""
     m = matrices(g)["draft_head"]
-    return [*linear(m, rows, steps=False), head_post(g, m, rows, argmax=True)]
+    return [*linear(m, rows), head_post(g, m, rows, argmax=True)]
 
 
 def l1(g, rows, entry_rows=0, cap=SCREEN_CAP):
@@ -631,7 +693,7 @@ def l1(g, rows, entry_rows=0, cap=SCREEN_CAP):
     if m.n % 16 or d % 64 or m.n > 65536 or d > SCREEN_MAX_D:
         raise DoesNotFit(f"L1: head [{m.n} x {d}]")
     if rows > (MAX_ENTRIES if entry_rows else 4) or rows % (entry_rows or rows):
-        raise DoesNotFit(f"L1: {rows} rows, {entry_rows} per entry")
+        raise DoesNotFit(f"L1: {rows} rows; at most {MAX_ENTRIES} of several entries (kDraftRows), 4 of one")
     wide = BLOCK_SHARED - 32 * 4 * 8
     out = []
     for r in split_rows(rows, 8 if d * 32 <= wide and rows > 4 else 4):
@@ -656,63 +718,100 @@ def k14(g, rows, logits=False):
     return out
 
 
-W2_ROUND, W2_TILE = 32, 256  # l2_sparse_w2.cu kRound, kTile
+W2_ROUND, W2_TILE, W2_MAX_ROWS = 32, 256, 16  # l2_sparse_w2.cu kRound, kTile, kMaxRows
 
 
 def l2(g, rows):
+    if rows > W2_MAX_ROWS:
+        raise DoesNotFit(f"L2: {rows} rows; at most {W2_MAX_ROWS} (kMaxRows)")
     smem = 4 * g.expert_hidden + 4 * W2_ROUND * W2_TILE
     return [launch("k_w2_sparse", (rows * g.top_k, ceil_div(g.expert_latent, W2_TILE)), 512, smem), launch("k_expert_reduce", rows, 256, 4 * (g.expert_latent + 8))]
 
 
 def glue(entries):
+    if entries > MAX_ENTRIES:
+        raise DoesNotFit(f"sg_begin: {entries} entries; at most {MAX_ENTRIES} (SPK_SG_MAX_ENTRIES)")
     return [launch("k_sg_begin", 1, 32 * entries), launch("k_sg_end", 1, 32 * entries)]
 
 
-# ---- the launchers by rows ---------------------------------------------------------------------------------
+# ---- the launchers of a step and of a prefill pass ----------------------------------------------------------
 
 
-def _batched(rows):
-    """`entry_rows` of a step of `rows` rows: one entry's window up to four, then whole entries of at most three."""
-    return 0 if rows <= 4 else next((w for w in (3, 2, 1) if rows % w == 0 and rows // w <= MAX_ENTRIES), 1)
+def _each(entries, window):
+    """`entry_rows` as hybrid.rs passes it: 0 for a single stream."""
+    return window if entries > 1 else 0
 
 
-def launchers(max_chain=GDP_MAX_CHAIN, pieces=1):
-    """{name: (what one call's rows are, plan(geometry, rows))}, in kernel order; prefill's last."""
-    out = {
-        "k01 embed": ("step", k01),
-        "k02 resid_norm": ("step", k02),
+LINEARS = "wqkv_gate", "gdp_o_proj", "mlp_w1", "mlp_w2", "shared_w1", "shared_w2", "eagle", "dsa_qkv", "dsa_o_proj", "wq_b", "latent_down", "latent_up"
+
+# {name: (what its rows are, plan(geometry, entries, window))}, in kernel order. K14 and the full head are launched
+# entry by entry (device.rs); the plan is one entry's. The engine uses neither L2 nor the glue.
+STEP = (
+    {
+        "k01 embed": ("step", lambda g, n, w: k01(g, n * w)),
+        "k02 resid_norm": ("step", lambda g, n, w: k02(g, n * w)),
     }
-    for name in ("wqkv_gate", "gdp_o_proj", "mlp_w1", "mlp_w2", "shared_w1", "shared_w2", "eagle", "dsa_qkv", "dsa_o_proj", "wq_b", "latent_down", "latent_up"):
-        out[f"k03 {name}"] = ("step", lambda g, r, name=name: linear(matrices(g)[name], r))
-    out |= {
-        "k05 router": ("step", lambda g, r: k05(g, r, _batched(r))),
-        "k06 W25 experts": ("step", k06),
-        "k08 MXFP4 experts": ("step", k08),
-        "k09 gdp": ("window", lambda g, r: k09(g, r, max_chain=max_chain, pieces=pieces)),
-        "k11 append": ("step", lambda g, r: k11_append(g, r, entry_rows=_batched(r))),
-        "k11 top-k": ("step", lambda g, r: k11_topk(g, r, entry_rows=_batched(r))),
-        "k12 attention": ("step", lambda g, r: k12(g, r, entry_rows=_batched(r))),
-        "k13 screen": ("step", lambda g, r: k13_screen(g, r, _batched(r))),
-        "k13 full head": ("window", k13_full),
-        "k14 sample": ("window", k14),
-        "k14 from logits": ("window", lambda g, r: k14(g, r, logits=True)),
-        "l1 draft screen": ("entries", lambda g, r: l1(g, r, 1 if r > 4 else 0)),
-        "l2 sparse W2": ("entries", l2),
-        "step graph glue": ("entries", lambda g, r: glue(r)),
-        "k04 every matrix": ("pass", lambda g, r: [x for m in matrices(g).values() if m.name not in NOT_IN_PREFILL for x in linear(m, r, steps=False)]),
-        "k05 router, prefill": ("pass", k05),
-        "k07 W25 experts, prefill": ("pass", k07),
-        "k10 gdp, prefill": ("pass", k10),
-        "k11 append, prefill": ("pass", lambda g, r: k11_append(g, r, from_ctl=False)),
-        "k11 top-k, prefill": ("pass", lambda g, r: k11_topk(g, r, start=0)),
-        "k12 attention, prefill": ("pass", k12),
+    | {f"k03 {name}": ("step", lambda g, n, w, name=name: linear(matrices(g)[name], n * w)) for name in LINEARS}
+    | {
+        "k05 router": ("step", lambda g, n, w: k05(g, n * w, _each(n, w))),
+        "k06 W25 experts": ("step", lambda g, n, w: k06(g, n * w)),
+        "k08 MXFP4 experts": ("entries", lambda g, n, w: k08(g, n)),
+        "k09 gdp": ("window", lambda g, n, w: k09(g, w, n)),
+        "k11 append": ("step", lambda g, n, w: k11_append(g, n * w, entry_rows=_each(n, w))),
+        "k11 top-k": ("step", lambda g, n, w: k11_topk(g, n * w, entry_rows=_each(n, w))),
+        "k12 attention": ("step", lambda g, n, w: k12(g, n * w, entry_rows=_each(n, w))),
+        "k13 screen": ("step", lambda g, n, w: k13_screen(g, n * w, _each(n, w))),
+        "k13 full head": ("window", lambda g, n, w: k13_full(g, w)),
+        "k14 sample": ("window", lambda g, n, w: k14(g, w)),
+        "k14 from logits": ("window", lambda g, n, w: k14(g, w, logits=True)),
+        "l1 draft screen": ("entries", lambda g, n, w: l1(g, n, _each(n, 1))),
+        "l2 sparse W2": ("entries", lambda g, n, w: l2(g, n)),
+        "step graph glue": ("entries", lambda g, n, w: glue(n)),
     }
-    return out
-
+)
 
 NOT_IN_PREFILL = ("router_gate", "wk_wp", "head", "draft_head", "mtp_latent_down")  # K05, K11, K13 and L1 have them, or no pass does
-MOST_ROWS = {"step": STEP_ROWS, "window": 8, "entries": MAX_ENTRIES, "pass": 8192}
-DECODE_ROWS, PASS_ROWS = [1, 2, 3, 4, 5, 6, 8, 12, 16, 24], [16, 256, 1024, 4096, 8192]
+
+# {name: plan(geometry, rows)} of a prefill pass.
+PASS = {
+    "k04 every matrix": lambda g, r: [x for m in matrices(g).values() if m.name not in NOT_IN_PREFILL for x in linear(m, r, steps=False)],
+    "k05 router, prefill": k05,
+    "k07 W25 experts, prefill": k07,
+    "k10 gdp, prefill": k10,
+    "k11 append, prefill": lambda g, r: k11_append(g, r, from_ctl=False),
+    "k11 top-k, prefill": lambda g, r: k11_topk(g, r, start=0),
+    "k12 attention, prefill": k12,
+}
+
+
+def step_of(kind, rows):
+    """(entries, window) of a step that gives a launcher so many rows, or None. For rows of a whole step: one stream
+    up to eight, or else at most eight streams of the narrowest window."""
+    if kind == "window":
+        return 1, rows
+    if kind == "entries":
+        return rows, 1
+    if rows <= MAX_WINDOW:
+        return 1, rows
+    return next(((rows // w, w) for w in range(2, MAX_WINDOW + 1) if rows % w == 0 and rows // w <= MAX_ENTRIES), None)
+
+
+def _by_rows(kind, plan):
+    def by_rows(g, rows):
+        if not (step := step_of(kind, rows)):
+            raise DoesNotFit(f"no step has {rows} rows: at most {MAX_ENTRIES} streams, all with the same window of up to {MAX_WINDOW}")
+        return plan(g, *step)
+
+    return by_rows
+
+
+def launchers():
+    """{name: (what one call's rows are, plan(geometry, rows))}; prefill's last."""
+    return {name: (kind, _by_rows(kind, plan)) for name, (kind, plan) in STEP.items()} | {name: ("pass", plan) for name, plan in PASS.items()}
+
+
+MOST_ROWS = {"step": STEP_ROWS, "window": MAX_WINDOW, "entries": MAX_ENTRIES, "pass": 8192}
+DECODE_ROWS, PASS_ROWS = [1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24], [16, 256, 1024, 4096, 8192]
 
 
 ROWS_ARE = {
@@ -723,8 +822,12 @@ ROWS_ARE = {
 }
 
 
-def largest(launches):
-    return max(launches, key=lambda x: x.shared)
+def shared_of(x):
+    """A launch's static and dynamic shared memory, or None for a kernel that budget.json does not have."""
+    try:
+        return x.shared
+    except LookupError:
+        return None
 
 
 def most_dynamic(g=NANO):
@@ -751,6 +854,13 @@ def parse_rows(text):
     return rows
 
 
+def parse_steps(text):
+    steps = [tuple(map(int, part.split("x"))) for part in text.split(",")]
+    if any(len(step) != 2 or min(step) < 1 for step in steps):
+        raise ValueError(text)
+    return steps
+
+
 def overview(g, rows, plans):
     lines = []
     for name, (kind, plan) in plans.items():
@@ -760,55 +870,96 @@ def overview(g, rows, plans):
                 cells.append("")
                 continue
             try:
-                cells.append(f"{largest(plan(g, r)).shared:,}")
+                launches = plan(g, r)
             except DoesNotFit as e:
                 cells.append(f"no: {e.need:,}" if e.need else "no")
+                continue
+            known = [n for x in launches if (n := shared_of(x)) is not None]
+            most = max(x.dynamic for x in launches) if len(known) < len(launches) else 0
+            cells.append(f"{max([most, *known]):,}" + "?" * (len(known) < len(launches)))
         lines.append([name, kind, *cells])
     return table(["launcher", "rows are", *map(str, rows)], lines, left=2)
 
 
 def detail(g, rows, name, kind, plan):
     lines = []
-    for r in rows:
+    for r in rows or (PASS_ROWS if kind == "pass" else filter(lambda r: step_of(kind, r), range(1, MOST_ROWS[kind] + 1))):
         if r > MOST_ROWS[kind]:
             continue
         try:
             for x, n in Counter(plan(g, r)).items():
                 grid = "x".join(str(n) for n in x.grid[: 3 if x.grid[2] > 1 else 2 if x.grid[1] > 1 else 1])
-                lines.append([r, x.kernel, n, grid, x.threads, f"{x.static:,}", f"{x.dynamic:,}", f"{x.shared:,}", f"{x.allowed:,}", "yes" if x.shared <= x.allowed else "NO"])
+                shared = shared_of(x)
+                static, total, allowed, fits = ("?", "?", "?", "?") if shared is None else (f"{x.static:,}", f"{shared:,}", f"{x.allowed:,}", "yes" if shared <= x.allowed else "NO")
+                lines.append([r, x.kernel, n, grid, x.threads, static, f"{x.dynamic:,}", total, allowed, fits])
         except DoesNotFit as e:
             lines.append([r, "refused", "", "", "", "", "", f"{e.need:,}" if e.need else "", f"{GDP_SMEM:,}" if e.need else "", "NO"])
     return f"{name}: {ROWS_ARE[kind]}\n" + table(["rows", "kernel", "launches", "grid", "threads", "static B", "dynamic B", "total B", "allowed B", "fits"], lines, left=2)
+
+
+def k09_table(g, rows):
+    """What fills a k_gdp_step block, by the rows of a window."""
+    rows = [r for r in rows if r <= GDP_MAX_ROWS]
+    parts, layouts = [k09_parts(g, r) for r in rows], [k09_layout(g, r) for r in rows]
+    lines = [[what, *(f"{p[what]:,}" for p in parts)] for what in parts[0]]
+    lines.append(["all of them", *(f"{sum(p.values()):,}" for p in parts)])
+    lines.append(["a block takes", *(f"{need:,}" for _, need in layouts)])
+    lines.append(["layout", *(i + 1 for i, _ in layouts)])
+    return table(["part of a block, B", *map(str, rows)], lines) + "\nlayouts: " + ", ".join(f"{i}: {what}" for i, what in enumerate(K09_LAYOUTS, 1))
+
+
+# K08 beyond its rows (kDraftRows) falls back to a kernel that adds up in another order (k06_experts.cu, at the top).
+# Only the drafter runs K08, so the text stays what it is.
+LINE_BITS = "not the line kernel, so not the bits a stream gets alone: its drafts can depend on its company"
+
+
+def step_table(g, entries, window):
+    """What each launcher does with a step of so many streams and rows a stream."""
+    lines, refused = [], 0
+    for name, (_, plan) in STEP.items():
+        try:
+            launches = plan(g, entries, window)
+        except DoesNotFit as e:
+            refused += 1
+            lines.append([name, "refuses", str(e)])
+            continue
+        kernels = Counter(x.kernel for x in launches)
+        passes = sum(n for k, n in kernels.items() if k.startswith("k_linear") and k != "k_linear_parts")
+        said = [", ".join(f"{n} x {k}" if n > 1 else k for k, n in kernels.items())]
+        said += [f"{passes} passes over the matrix"] * (passes > 1) + [LINE_BITS] * any(k.startswith("k_expert<") for k in kernels)
+        lines.append([name, len(launches), "; ".join(said)])
+    return f"{entries} x {window}, {entries * window} rows: {refused} of {len(STEP)} launchers refuse\n" + table(["launcher", "launches", "kernels, or why not"], lines, left=3)
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("only", nargs="*", help="launchers, by the start of their name: k09, 'k03 mlp', …")
     ap.add_argument("--rows", type=parse_rows, help="such as 1-8 or 1,3,24")
+    ap.add_argument("--steps", type=parse_steps, help="streams x rows a stream, such as 8x3,16x1: what every launcher does with them, or why it refuses")
     ap.add_argument("--set", action="append", default=[], metavar="NAME=N", help="another geometry: " + ", ".join(f.name for f in fields(Geometry)))
-    ap.add_argument("--max-chain", type=int, default=GDP_MAX_CHAIN, help="what if K09 staged so many factor records (kMaxChain)")
-    ap.add_argument("--pieces", type=int, default=1, help="what if K09 staged its gate weights and x in so many pieces, one after the other")
     a = ap.parse_args(argv)
     try:
         g = replace(NANO, **{k: int(v) for k, _, v in (s.partition("=") for s in a.set)})
     except (TypeError, ValueError) as e:
         ap.error(f"--set: {e}")
-    if a.pieces < 1 or a.max_chain < 1:
-        ap.error("--pieces and --max-chain are at least 1")
-    plans = launchers(a.max_chain, a.pieces)
+    plans = launchers()
+    if a.steps:
+        if a.only or a.rows:
+            ap.error("--steps shows every launcher of a step, and takes no --rows")
+        print("\n\n".join(step_table(g, *step) for step in a.steps))
+        return 0
     chosen = {n: p for n, p in plans.items() if n.startswith(tuple(a.only))} if a.only else plans
     if not chosen:
         ap.error(f"no launcher starts with {' or '.join(a.only)}; there are: {', '.join(plans)}")
     if not a.only:
         print("Shared memory of the block that takes most in a call, static and dynamic, bytes. `no`: the launcher refuses the rows.\n")
-        print(overview(g, a.rows or DECODE_ROWS, {n: p for n, p in plans.items() if p[0] != "pass"}))
-        print("\n" + overview(g, a.rows or PASS_ROWS, {n: p for n, p in plans.items() if p[0] == "pass"}))
-        return 0
-    for i, (name, (kind, plan)) in enumerate(chosen.items()):
-        print(("\n" if i else "") + detail(g, a.rows or (PASS_ROWS if kind == "pass" else range(1, MOST_ROWS[kind] + 1)), name, kind, plan))
-        if name.startswith("k09"):
-            one, two = (dict(k09_parts(g, r, max_chain=a.max_chain, pieces=a.pieces)) for r in (1, 2))
-            print("\n" + table(["part of a block, bytes", "fixed", "per row"], [[p, f"{2 * one[p] - two[p]:,}", f"{two[p] - one[p]:,}"] for p in one] + [["total", f"{2 * sum(one.values()) - sum(two.values()):,}", f"{sum(two.values()) - sum(one.values()):,}"]]))
+        out = overview(g, a.rows or DECODE_ROWS, {n: p for n, p in plans.items() if p[0] != "pass"})
+        out += "\n\n" + overview(g, a.rows or PASS_ROWS, {n: p for n, p in plans.items() if p[0] == "pass"})
+    else:
+        out = "\n\n".join(detail(g, a.rows, name, kind, plan) + (f"\n\n{k09_table(g, a.rows or range(1, GDP_MAX_ROWS + 1))}" if name == "k09 gdp" else "") for name, (kind, plan) in chosen.items())
+    print(out)
+    if "?" in out:
+        print("\n?: a kernel that is newer than budget.json, so its static shared memory is not known. `report.py --write` renews the file.")
     return 0
 
 

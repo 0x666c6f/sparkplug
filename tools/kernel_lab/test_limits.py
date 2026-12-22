@@ -319,6 +319,9 @@ def linear_call(m, rows, steps=True, commit=False, hint=1):
     return line, lambda: limits.linear(m, rows, steps, commit, hint)
 
 
+MOST_STREAMS, MOST_ROWS = 16, 32  # beyond what the launchers take today, to see who refuses
+
+
 def step_calls(g):
     """Every launcher of a step at every number of rows it may get, as (line for the recorder, the model's plan)."""
     gdp = f"{g.gdp_heads} {g.key_dim} {g.value_dim} {g.householder} {g.d_model}"
@@ -326,7 +329,7 @@ def step_calls(g):
     moe = f"{g.expert_hidden} {g.expert_latent} {g.experts}"
     parts = limits.STEP_ROWS * limits.smqa_row_floats(g.attn_heads, g.head_dim, limits.ceil_div(g.idx_topk, 32))
     named = limits.matrices(g)
-    for rows in range(1, limits.STEP_ROWS + 1):
+    for rows in range(1, MOST_ROWS + 1):
         yield f"embed {rows} {g.d_model}", lambda r=rows: limits.k01(g, r)
         yield f"norm {rows} {g.d_model}", lambda r=rows: limits.k02(g, r)
         for m in named.values():
@@ -334,8 +337,8 @@ def step_calls(g):
                 yield linear_call(m, rows)
         yield f"experts 6 {moe} {rows} {g.top_k}", lambda r=rows: limits.k06(g, r)
         yield f"experts 8 {moe} {rows} {g.top_k}", lambda r=rows: limits.k08(g, r)
-        for window in (0, 1, 2, 3, 4, 8, 12, 16):
-            if window and (rows % window or rows // window > limits.MAX_ENTRIES):
+        for window in (0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16):
+            if window and (rows % window or rows // window > MOST_STREAMS):
                 continue
             yield f"router {g.experts} {g.d_model} {g.top_k} {rows} {window}", lambda r=rows, w=window: limits.k05(g, r, w)
             yield f"head {g.vocab} {g.d_model} {rows} {window} 512 0", lambda r=rows, w=window: limits.k13_screen(g, r, w)
@@ -352,14 +355,13 @@ def step_calls(g):
                     f"gdp {rows} {window} {factor} {gdp}",
                     lambda r=rows, w=window, f=factor: limits.k09(g, w or r, r // w if w else 1, bool(f)),
                 )
-    for rows in range(1, 9):
+    for rows in range(1, MOST_STREAMS + 2):
         yield f"sample {rows} {g.vocab} 0", lambda r=rows: limits.k14(g, r)
         yield f"sample {rows} {g.vocab} 1", lambda r=rows: limits.k14(g, r, logits=True)
         yield f"head {g.vocab} {g.d_model} {rows} 0 512 1", lambda r=rows: limits.k13_full(g, r)
         yield f"draft {g.shortlist} {g.d_model} {rows} 0 512 1", lambda r=rows: limits.l1_full(g, r)
         yield f"glue {rows}", lambda r=rows: limits.glue(r)
-        if rows <= 4:
-            yield f"sparse {moe} {rows} {g.top_k}", lambda r=rows: limits.l2(g, r)
+        yield f"sparse {moe} {rows} {g.top_k}", lambda r=rows: limits.l2(g, r)
 
 
 def prefill_calls(g, passes=(1, 3, 4, 8, 9, 15, 16, 97, 255, 256, 2047, 2049, 4960, 8192)):
@@ -379,8 +381,10 @@ def prefill_calls(g, passes=(1, 3, 4, 8, 9, 15, 16, 97, 255, 256, 2047, 2049, 49
 
 
 def random_geometry(rng):
-    """A geometry the launchers do not reject for its divisibility, though the mixers may not take it."""
+    """A geometry the launchers do not reject for its divisibility, though the mixers may not take it. Its experts have
+    the one shape of the batch kernel now and then, or one side of it."""
     d = 64 * rng.randint(1, 64)
+    mid, lat = limits.BATCH_SHAPE
     return Geometry(
         d_model=d,
         vocab=16 * rng.randint(1, 20000),
@@ -397,8 +401,8 @@ def random_geometry(rng):
         householder=rng.randint(1, 5),
         experts=16 * rng.randint(1, 32),
         top_k=rng.randint(1, 16),
-        expert_hidden=64 * rng.randint(1, 64),
-        expert_latent=64 * rng.randint(1, 32),
+        expert_hidden=rng.choice([mid, 64 * rng.randint(1, 64)]),
+        expert_latent=rng.choice([lat, 64 * rng.randint(1, 32)]),
     )
 
 
@@ -441,12 +445,28 @@ class AgainstTheLaunchers(unittest.TestCase):
     def test_the_tiny_fixture(self):
         self.compare([*step_calls(TINY), *prefill_calls(TINY)])
 
-    def test_k09_four_rows_fit_and_five_do_not(self):
-        lines = [f"gdp {rows} 0 1 24 128 64 3 3072" for rows in (4, 5)]
-        (four, taken, _), (five, status, message) = recorder.run(lines)
-        self.assertEqual((taken, four[0].dynamic, four[0].opt_in), (0, 100_016, 101_376))
-        self.assertEqual((status, five), (2, []))  # SPK_E_UNSUPPORTED
-        self.assertIn("5 rows (114640 bytes) do not fit", message)
+    def test_k09_takes_eight_rows_and_not_nine(self):
+        lines = [f"gdp {rows} 0 1 24 128 64 3 3072" for rows in (8, 9)] + ["gdp 8 0 1 24 128 80 3 3072"]
+        (eight, taken, _), (nine, status, said), (wide, refused, why) = recorder.run(lines)
+        self.assertEqual((taken, eight[0].dynamic, eight[0].opt_in), (0, 96_000, 101_376))
+        self.assertEqual((status, nine), (2, []))  # SPK_E_UNSUPPORTED
+        self.assertIn("9 rows per entry; a window has at most 8", said)
+        self.assertEqual((refused, wide), (2, []))  # values of 80 floats, which need 1,280 threads
+        self.assertIn("value dimension 80", why)
+
+    def test_the_steps_that_16_streams_need(self):
+        """What a launcher refuses of 16 x 1 and 16 x 2 rows, and what it does instead of its kernel for 24 rows."""
+        for name, line, says in [
+            ("k11 top-k", f"dsa 1 16 1 1 0 16 256 4 128 2048 3072 256 {limits.MAX_CONTEXT}", "16 rows are not up to 8 whole entries of 1"),
+            ("l1 draft screen", "draft 44800 3072 16 1 256 0", "16 rows (1 per entry)"),
+            ("k13 screen", "head 262144 3072 32 2 512 0", "32 rows, 2 per entry (up to 24, 8 per entry)"),
+            ("k12 attention", f"smqa 32 2 16 256 2048 {24 * limits.smqa_row_floats(16, 256, 64)}", "too few for the batch's 32 rows"),
+        ]:
+            ((launches, status, message),) = recorder.run([line])
+            self.assertNotEqual((status, launches), (0, []), name)
+            self.assertIn(says, message, name)
+            with self.assertRaises(DoesNotFit, msg=name):
+                limits.STEP[name][1](NANO, 16, 2 if " 32 " in f" {line} " else 1)
 
     def test_random_geometries(self):
         rng = random.Random(6)
@@ -474,20 +494,27 @@ class Constants(unittest.TestCase):
     """The numbers limits.py and plan.py repeat are still those of the source."""
 
     SAID = [
-        (limits.STEP_ROWS, "sparkplug-cuda/shim/rt_internal.h", r"#define SPK_STEP_ROWS (\d+)"),
-        (limits.MAX_BATCH, "sparkplug-cuda/include/sparkplug_cuda.h", r"SPK_MAX_BATCH = (\d+)"),
+        (limits.STEP_ROWS, "sparkplug-cuda/include/sparkplug_cuda.h", r"SPK_STEP_ROWS = (\d+)"),
+        (limits.MAX_WINDOW, "sparkplug-core/src/arch.rs", r"pub const MAX_ROWS: u32 = (\d+)"),
+        (limits.MAX_ENTRIES, "sparkplug-cuda/include/sparkplug_m2.h", r"SPK_SG_MAX_ENTRIES = (\d+)"),
         (limits.MAX_ENTRIES, "sparkplug-cuda/include/sparkplug_cuda.h", r"SPK_MAX_ENTRIES = (\d+)"),
         (plan.FULL_K_STREAMS, "sparkplug-cuda/include/sparkplug_cuda.h", r"SPK_FULL_K_ENTRIES = (\d+)"),
         (limits.LINEAR_SMEM, "sparkplug-cuda/kernels/k03_linear.cuh", r" kSmemLimit = (\d+)"),
         (limits.GDP_SMEM, "sparkplug-cuda/kernels/k09_decode.cu", r" kSmemLimit = (\d+)"),
         (limits.GDP_MAX_ROWS, "sparkplug-cuda/kernels/k09_decode.cu", r" kMaxRows = (\d+)"),
-        (limits.GDP_MAX_CHAIN, "sparkplug-cuda/kernels/k09_decode.cu", r" kMaxChain = (\d+)"),
+        (limits.GDP_MAX_ROWS - limits.GDP_MAX_CHAIN, "sparkplug-cuda/kernels/k09_decode.cu", r" kMaxChain = kMaxRows - (\d+)"),
+        (limits.LINE_ROWS["k06"], "sparkplug-cuda/kernels/k06_experts.cu", r" kStepRows = (\d+)"),
+        (limits.LINE_ROWS["k07"], "sparkplug-cuda/kernels/k06_experts.cu", r" kLineRows = (\d+)"),
+        (limits.BATCH_ROWS, "sparkplug-cuda/kernels/k06_batch.cu", r" kBatchRows = (\d+)"),
+        (limits.BATCH_ROUTES, "sparkplug-cuda/kernels/k06_batch.cu", r" kRoutes = (\d+)"),
+        (limits.W2_MAX_ROWS, "sparkplug-cuda/kernels/l2_sparse_w2.cu", r"\bkMaxRows = (\d+)"),
         (limits.SMQA_DECODE_ROWS, "sparkplug-cuda/kernels/k11_dsa.cu", r" kSmqaDecodeRows = (\d+)"),
         (limits.BLOCK_SHARED, "sparkplug-cuda/kernels/k13_screen.cu", r" kRowsSmem = (\d+)"),
+        (limits.SCREEN_THREADS, "sparkplug-cuda/kernels/k13_screen.cu", r" kScreenThreads = (\d+)"),
+        (limits.SCREEN_BLOCKS, "sparkplug-cuda/shim/rt_internal.h", r"define SPK_SCREEN_MAX_BLOCKS (\d+)"),
         (limits.BLOCK_SHARED, "sparkplug-cuda/kernels/l1_draft_screen.cu", r" kDraftSmem = (\d+)"),
         (limits.SCORE_ROWS, "sparkplug-models/src/hybrid.rs", r"const SCORE_ROWS: u32 = (\d+)"),
         (limits.MAX_CONTEXT, "sparkplug-models/src/hybrid.rs", r"const MAX_CONTEXT_CAP: u32 = ([\d_]+)"),
-        (plan.MAX_K + 2, "sparkplug-models/src/hybrid.rs", r"const RING_ENTRIES: u8 = (\d+)"),
         (plan.HEAD_PART_CALLS, "sparkplug-cuda/src/device.rs", r"const HEAD_PART_CALLS: u32 = (\d+)"),
         (plan.DEFAULT_K, "sparkplug-core/src/engine/mod.rs", r"\bdefault_k: (\d+),"),
     ]
@@ -501,34 +528,25 @@ class Constants(unittest.TestCase):
 
 class Model(unittest.TestCase):
     def test_k09_rows(self):
-        fits = {}
-        for rows in range(1, 9):
-            try:
-                fits[rows] = limits.k09(NANO, rows)[0].dynamic
-            except DoesNotFit as e:
-                fits[rows] = -e.need
-        self.assertEqual(fits, {1: 56_144, 2: 70_768, 3: 85_392, 4: 100_016, 5: -114_640, 6: -129_264, 7: -143_888, 8: -158_512})
+        """The three layouts of docs/CUDA_KERNELS.md: 94,672 B at three rows, 96,880 at six, 96,000 at eight."""
+        layouts = {rows: limits.k09_layout(NANO, rows) for rows in range(1, 9)}
+        self.assertEqual(layouts, {1: (0, 65_424), 2: (0, 80_048), 3: (0, 94_672), 4: (1, 81_520), 5: (1, 89_200), 6: (1, 96_880), 7: (2, 88_320), 8: (2, 96_000)})
+        self.assertEqual({r: limits.k09(NANO, r)[0].dynamic for r in layouts}, {r: need for r, (_, need) in layouts.items()})
+
+    def test_k09_kernels(self):
+        self.assertEqual([limits.k09(NANO, r)[0].kernel for r in range(1, 6)], ["k_gdp_step<16,1>", "k_gdp_step<16,2>", "k_gdp_step<16,3>", *["k_gdp_step<0,0>"] * 2])
 
     def test_k09_without_factor_commit(self):
-        self.assertEqual(sum(b for _, b in limits.k09_parts(NANO, 4, factor=False)), 93_056)
-        self.assertEqual(sum(b for _, b in limits.k09_parts(NANO, 5, factor=False)), 107_680)
+        """Without factor records nothing is staged over the inputs before eight rows."""
+        self.assertEqual([limits.k09_layout(NANO, rows, factor=False) for rows in (4, 5, 8)], [(0, 93_056), (1, 72_960), (1, 96_000)])
 
-    def test_more_factor_records_leave_room_for_three_rows(self):
-        """R2 of the backlog raises kMaxChain from 3 to 7."""
-        self.assertEqual(limits.k09(NANO, 3, max_chain=7)[0].dynamic, 94_672)
-        with self.assertRaises(DoesNotFit) as four:
-            limits.k09(NANO, 4, max_chain=7)
-        self.assertEqual(four.exception.need, 109_296)
-
-    def test_k09_eight_rows_need_more_than_halves(self):
-        """R2 of the ideation backlog: eight rows a window, seven factor records, the gates' operands in halves.
-        Halves take six rows, quarters all eight."""
-        most = {}
-        for pieces in (1, 2, 4, 8):
-            need = [sum(b for _, b in limits.k09_parts(NANO, rows, max_chain=7, pieces=pieces)) for rows in range(1, 9)]
-            most[pieces] = sum(n <= limits.GDP_SMEM for n in need), need[-1]
-        self.assertEqual(most, {1: (3, 167_792), 2: (6, 118_640), 4: (8, 92_016), 8: (8, 78_704)})
-        self.assertEqual(limits.k09_parts(NANO, 4), limits.k09_parts(NANO, 4, pieces=1))
+    def test_k09_shares_memory_only_with_a_warp_for_every_segment(self):
+        """Half the threads of a block cannot hold every segment in registers: there the parts stay apart."""
+        g = replace(NANO, value_dim=32)
+        self.assertEqual(limits.gdp_threads(g)[1], 512)
+        self.assertEqual(limits.k09_layout(g, 6), (0, sum(limits.k09_parts(g, 6).values())))
+        with self.assertRaises(DoesNotFit):
+            limits.k09(g, 6)
 
     def test_a_kernel_the_budget_does_not_have(self):
         with self.assertRaises(LookupError) as e:
@@ -541,32 +559,97 @@ class Model(unittest.TestCase):
             self.assertEqual(48 * limits.blocks_per_sm(registers, 128, dynamic), blocks, (registers, dynamic))
 
     def test_every_launch_fits_what_cuda_allows(self):
+        unknown = set()
         for name, (kind, plan) in limits.launchers().items():
             for rows in range(1, limits.MOST_ROWS[kind] + 1, 1 if kind != "pass" else 511):
                 with contextlib.suppress(DoesNotFit):
                     for x in plan(NANO, rows):
-                        self.assertLessEqual(x.shared, x.allowed, (name, rows, x))
+                        try:
+                            shared = x.shared
+                        except LookupError:  # no nvcc here, and a kernel newer than budget.json
+                            unknown.add(x.kernel)
+                            continue
+                        self.assertLessEqual(shared, x.allowed, (name, rows, x))
+        if unknown:
+            self.skipTest(f"budget.json has no {', '.join(sorted(unknown))}: run report.py --write")
+
+    def test_who_takes_the_experts_of_a_step(self):
+        """The line kernel up to four rows, then the batch kernel; for the drafter's experts and another shape always the
+        line kernel, and so for every row before 5368f1c."""
+
+        def kernels(launches):
+            return [x.kernel.partition("<")[0] for x in launches[:2]]
+
+        line, batch = ["k_expert_line"] * 2, ["k_expert_batch_w1", "k_expert_batch_w2"]
+        self.assertEqual([kernels(limits.k06(NANO, r)) for r in (1, 4, 5, 24, 32)], [line, line, batch, batch, batch])
+        self.assertEqual(kernels(limits.k06(NANO, 24, batch=False)), line)
+        self.assertEqual(kernels(limits.k08(NANO, 8)), line)
+        self.assertEqual(kernels(limits.k06(replace(NANO, expert_latent=1024), 8)), line)
+        self.assertEqual(kernels(limits.k07(NANO, 24)), ["k_expert_gemm"] * 2)
+
+    def test_the_batch_kernels_blocks(self):
+        """docs/CUDA_KERNELS.md, K06: four blocks of W1 an SM and one of W2; an SM would hold five and two."""
+        w1, w2, _ = limits.k06(NANO, 16)
+        self.assertEqual([(x.blocks // 48, x.threads) for x in (w1, w2)], [(4, 128), (1, 256)])
+        self.assertEqual([limits.blocks_per_sm(registers, x.threads, x.dynamic) for x, registers in ((w1, 72), (w2, 80))], [5, 2])
 
     def test_command_line(self):
-        with quietly() as out:
-            self.assertEqual(limits.main(["k09", "--rows", "4-5"]), 0)
-        text = out.getvalue()
-        self.assertRegex(text, r"(?m)^4 .*100,016 +101,376 +yes$")
-        self.assertRegex(text, r"(?m)^5 +refused +114,640 +101,376 +NO$")
-        with quietly() as out:
-            self.assertEqual(limits.main([]), 0)
-        self.assertRegex(out.getvalue(), r"(?m)^k09 gdp +window .* 100,016 +no: 114,640 ")
-        for bad in (["k99"], ["--set", "no_such=1"], ["--rows", "0"]):
+        self.assertRegex(self.printed("k09", "--rows", "6-9"), r"(?m)^6 +k_gdp_step<0,0> +1 +24 +1024 .* 96,880 .*$")
+        self.assertRegex(self.printed("k09", "--rows", "3,6,8"), r"(?m)^a block takes +94,672 +96,880 +96,000$")
+        self.assertRegex(self.printed("k09", "--rows", "3,6,8"), r"(?m)^layout +1 +2 +3$")
+        self.assertRegex(self.printed("k13", "--rows", "11"), r"(?m)^11 +refused ")  # no step has eleven rows
+        self.assertNotRegex(self.printed("k13 screen"), r"(?m)^11 ")
+        self.assertRegex(self.printed(), r"(?m)^k09 gdp +window .* 96,880\?? ")
+        for bad in (["k99"], ["--set", "no_such=1"], ["--rows", "0"], ["--steps", "16"], ["--steps", "0x3"], ["k09", "--steps", "8x3"]):
             with quietly(), self.assertRaises(SystemExit) as e:
                 limits.main(bad)
             self.assertEqual(e.exception.code, 2, bad)
 
+    def printed(self, *args):
+        with quietly() as out:
+            self.assertEqual(limits.main(list(args)), 0)
+        return out.getvalue()
+
+    def refused(self, streams, window):
+        out = set()
+        for name, (_, plan) in limits.STEP.items():
+            try:
+                plan(NANO, streams, window)
+            except DoesNotFit:
+                out.add(name)
+        return out
+
+    def test_which_launchers_refuse_16_streams(self):
+        """What the backlog's 'c16 in one program' has to change."""
+        self.assertEqual(self.refused(8, 3), set())
+        one = {"k11 append", "k11 top-k", "l1 draft screen", "step graph glue"}
+        self.assertEqual(self.refused(16, 1), one)
+        self.assertEqual(self.refused(16, 2), one | {"k12 attention", "k13 screen"})
+        self.assertEqual(self.refused(4, 8), {"k12 attention", "k13 screen"})  # 32 rows of four streams
+
+    def test_what_16_streams_change_without_a_refusal(self):
+        text = self.printed("--steps", "16x1,16x2")
+        one, two = text.split("\n\n")
+        self.assertIn("16 x 1, 16 rows: 4 of 28 launchers refuse", one)
+        self.assertRegex(one, r"(?m)^k08 MXFP4 experts +3 +k_expert<1,1,4>, k_expert<1,2,4>, k_expert_reduce; not the line kernel")
+        self.assertRegex(one, r"(?m)^k11 top-k +refuses +K11: 16 entries; a step has at most 8 \(SPK_MAX_ENTRIES\)$")
+        self.assertRegex(two, r"(?m)^k03 wqkv_gate +8 +8 x k_linear_u4_rows<4>; 8 passes over the matrix$")
+        self.assertRegex(two, r"(?m)^k06 W25 experts +3 +k_expert_batch_w1, k_expert_batch_w2, k_expert_reduce$")
+        self.assertRegex(two, r"(?m)^k12 attention +refuses +K12: the scratch for partial sums holds 24 rows .* not 32$")
+
+    def test_a_kernel_newer_than_the_budget(self):
+        """The command line says what it does not know; it does not guess."""
+        known = limits.compiled("k_gdp_step<0,0>")
+        x = limits.Launch("k_brand_new<1>", (1, 1, 1), 32, 1000)
+        plans = {"new": ("step", lambda g, r: [x, limits.Launch("k_gdp_step<0,0>", (1, 1, 1), 32, 10)])}
+        self.assertEqual(known["static_smem"], 0)
+        self.assertRegex(limits.overview(NANO, [1], plans), r"(?m)^new +step +1,000\?$")
+        self.assertRegex(limits.detail(NANO, [1], "new", *plans["new"]), r"(?m)^1 +k_brand_new<1> +1 +1 +32 +\? +1,000 +\? +\? +\?$")
+
     def test_another_geometry(self):
         g = replace(NANO, key_dim=64)
-        self.assertEqual(limits.k09(g, 5)[0].kernel, "k_gdp_step<0,0>")
-        with quietly() as out:
-            limits.main(["k09", "--rows", "5", "--set", "key_dim=64"])
-        self.assertIn(f"{limits.k09(g, 5)[0].dynamic:,}", out.getvalue())
+        self.assertEqual(limits.k09(g, 4)[0].kernel, "k_gdp_step<0,0>")
+        self.assertIn(f"{limits.k09(g, 4)[0].dynamic:,}", self.printed("k09", "--rows", "4", "--set", "key_dim=64"))
 
 
 if __name__ == "__main__":

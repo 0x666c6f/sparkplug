@@ -30,10 +30,14 @@ from plan import Reading  # noqa: E402
 
 SIDE_KERNELS = "k_router_", "k_expert"  # how the names of the routed experts' kernels start
 STEADY = 0.12
-PARTS = {"head": "head", "sampler": "head", "mtp rows": "drafter", "draft 0": "drafter", "draft 1": "drafter"}  # the rest: trunk
 
-# One step: its kernels in program order, the lane of each, and the plan's call of each (None without a plan).
-Played = namedtuple("Played", "kind kernels lanes calls")
+# One step: its kernels in program order, the lane of each, the plan's call of each, and its plan (None without one).
+Played = namedtuple("Played", "kind kernels lanes calls step")
+
+
+def part_of(block):
+    """The part of a step a plan's block belongs to."""
+    return "head" if block in ("head", "sampler") else "drafter" if block.startswith(("mtp", "draft")) else "trunk"
 
 
 def lane_by_name(kernel):
@@ -86,7 +90,7 @@ def parts(kernels, calls):
     """The step's time in ns up to the end of the trunk, of the head and sampler, and of the drafter."""
     ends = {}
     for k, call in zip(kernels, calls):
-        part = PARTS.get(call.block, "trunk")
+        part = part_of(call.block)
         ends[part] = max(ends.get(part, 0), k.end)
     out, before = {}, min(k.start for k in kernels)
     for part in ("trunk", "head", "drafter"):
@@ -109,7 +113,7 @@ def play(export, boundary=STEP_BOUNDARY, by_name=False):
         calls = step.call_of_each if step else None
         lanes = [c.lane for c in calls] if step else [lane_by_name(k) for k in kernels]
         rows = kernels[0].grid[1]
-        out.append(Played(str(step.shape) if step else f"{rows} row{'s' * (rows > 1)}, {len(kernels)} kernels", kernels, lanes, calls))
+        out.append(Played(str(step.shape) if step else f"{rows} row{'s' * (rows > 1)}, {len(kernels)} kernels", kernels, lanes, calls, step))
     return out, said
 
 
@@ -121,7 +125,7 @@ class Kind:
         spans = [span(s.kernels) for s in steps]
         self.median = statistics.median(spans)
         self.steady = [s for s, ns in zip(steps, spans) if abs(ns - self.median) <= STEADY * self.median] or steps
-        self.name, self.calls = steps[0].kind, steps[0].calls
+        self.name, self.calls, self.step = steps[0].kind, steps[0].calls, steps[0].step
         lanes, late, segments = Counter(), Counter(), Counter()
         self.own, self.alone, self.traced = ([0] * len(steps[0].kernels) for _ in range(3))
         for s in self.steady:

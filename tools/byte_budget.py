@@ -59,9 +59,12 @@ assert W25_MATRIX == 884736 and W25_EXPERT == 1769472 and MXFP4_EXPERT == 334233
 MEAN_ROUTES = 8.46  # experts a trunk row keeps after pruning: STUDY.md §3.6 [MEASURED routes.log]
 
 
+LIKELY_EXPERTS = 92  # of a layer's 512: STUDY.md §2.3's occupancy model has the rows of one text pick from so many
+
+
 def distinct_experts(routes):
-    """Experts one layer reads for this many routes: STUDY.md §2.3's occupancy model, 92 equally likely experts."""
-    return 92.0 * (1 - math.exp(-routes / 92.0))
+    """Experts one layer reads for this many routes of one text. For several texts: tools/kernel_lab/plan.py."""
+    return LIKELY_EXPERTS * (1 - math.exp(-routes / LIKELY_EXPERTS))
 
 
 def parse_pattern(pattern):

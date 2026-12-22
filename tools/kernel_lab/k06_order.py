@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""The order in which K06 and K08 add up an output, and what a kernel that reads an expert once may change. No GPU.
+"""The order in which K06 and K08 add up an output, and what the kernel that reads an expert once may change. No GPU.
 
     python3 -IB tools/kernel_lab/k06_order.py               every number of rows, then what changes bits
     python3 -IB tools/kernel_lab/k06_order.py --rows 24     one number of rows
     python3 -IB tools/kernel_lab/k06_order.py --samples 256   more sums for the second table
 
-A step's experts run through k_expert_line (crates/sparkplug-cuda/kernels/k06_experts.cu), which reads W2
-once per route and W1 once per three routes. R4 of the ideation backlog reads an expert once: all routes that
-picked it are staged, eight to an MMA. A slot's tokens must not depend on the company it decodes in, so R4
-has to give every row and route the bits the line kernel gives it.
+k_expert_line (crates/sparkplug-cuda/kernels/k06_experts.cu) reads W2 once per route and W1 once per three
+routes. From five rows on, W25 experts run through k_expert_batch_w1 and _w2 (k06_batch.cu, commit 5368f1c),
+called R4 here after the ideation backlog: they read an expert once for up to eight of the routes that picked
+it, eight to an MMA. A slot's tokens must not depend on the company it decodes in, so R4 has to give every row
+and route the bits the line kernel gives it.
 
 This is a model of both on the CPU. `line_kernel` does what k_expert_line's 32 lanes do: it walks the code
 lines in pairs, loads by address, fills the MMA fragments, shuffles. `batch_kernel` is R4. Either yields an
@@ -18,8 +19,8 @@ what is added to what. Equal expressions are equal bits, given that
   1. an FP32 addition does not depend on the order of its operands, and
   2. an element of an MMA depends on its row of A, its column of B and its old value, not on their place.
 
-NVIDIA does not document (2). K03's batch kernel relies on it for the columns of B (tests/batch.rs). R4 also
-needs it for the rows of A, which nothing in the repository has tried: compare the kernels on the device.
+NVIDIA does not document (2). It holds on the GB10 [MEASURED: tests/batch.rs for the columns of B; tests/experts.rs
+for the rows of A too, 1 to 24 rows bit for bit]. test_k06_order.py runs the sources of both kernels on the CPU.
 
 The second table evaluates the expressions on random weights. How a tensor core rounds inside an MMA is not
 documented either, so it does so under four models of it. The sums compared are `rs` in the source: what
@@ -36,11 +37,11 @@ from collections import Counter
 from pathlib import Path
 from typing import NamedTuple
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1])]
+from byte_budget import LIKELY_EXPERTS, MEAN_ROUTES  # noqa: E402
 from lab import table  # noqa: E402
 from limits import MAX_ENTRIES, NANO, STEP_ROWS  # noqa: E402
 
-MEAN_ROUTES, LIKELY_EXPERTS = 8.46, 92  # of a trunk row; byte_budget.py's occupancy model
 BATCH = 8  # routes an MMA serves: the columns of B
 
 
