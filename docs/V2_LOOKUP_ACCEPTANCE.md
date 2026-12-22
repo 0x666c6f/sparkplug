@@ -2,58 +2,70 @@
 
 How often the drafts of the lookup drafter ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §3) would be accepted on real
 text, and what the hybrid drafter ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.4) would make of them beside the stock
-MTP drafter. The text is this repository's: its sources and documents, the edits of its history, and code, JSON
-and answers over documents built from them. `crates/sparkplug-spec/examples/replay_corpus.rs` replays it on the
-CPU through the drafters the engine runs. No model and no device are involved.
+MTP drafter: as it is (§4), with other settings (§5), with windows of other shapes (§6), and in a batch (§7).
+The text is this repository's: its sources and documents, the edits of its history, and code, JSON and answers
+over documents built from them. Four examples of `crates/sparkplug-spec` replay it on the CPU through the
+drafters themselves (§9). No model and no device are involved.
 
 Two tags keep what was counted apart from what was modelled:
 
 - **`[MEASURED-CPU-REPLAY]`**: what the text accepts of lookup drafts, counted at revision `d2bea75009d2`,
   teacher-forced (§2.1).
 - **`[ESTIMATE]`**: every time and every rate in tok/s, which come from the step model of
-  [V2_SPEC_TREE.md](V2_SPEC_TREE.md) §2, and **everything that depends on the MTP drafter**, tokens per step
-  included. Only the model can run that drafter: a random one with its published acceptance stands in for it
-  (§2.2).
+  [V2_SPEC_TREE.md](V2_SPEC_TREE.md) §2 and in §7 also from a line through what main measured on the device, and
+  **everything that depends on the MTP drafter**, tokens per step included. Only the model can run that drafter:
+  a random one with its published acceptance stands in for it (§2.2).
 
 ## 1. Summary
 
 The checkpoint's own vocabulary, 17 scenarios, five kinds of text; each cell is the lowest and the highest of
-its scenarios. "Every match" drafts whenever the text repeats itself. "Hybrid" is the hybrid drafter beside the
-simulated MTP drafter, which alone makes 2.054 tokens per step and 106.4 tok/s. K counts the drafts of a window
-of lookup drafts. Tokens per step count the accepted drafts and the token the trunk adds. K ≤ 3 is what the
-device's kernels compute exactly today and what a batch of two leaves a slot; K ≤ 7 is what the control block
-holds.
+its scenarios. "Every match" drafts whenever the text repeats two tokens or more. "Hybrid" is the hybrid drafter
+beside the simulated MTP drafter, which alone makes 2.054 tokens per step and 106.4 tok/s. K counts the drafts of
+a window of lookup drafts. Tokens per step count the accepted drafts and the token the trunk adds. K ≤ 3 is what
+the device's kernels compute exactly today; K ≤ 7 is what the control block holds.
 
 | Kind of text | Scenarios | Every match, K ≤ 3: tokens per step `[MEASURED-CPU-REPLAY]` | K ≤ 7 | Hybrid, K ≤ 3: tokens per step `[ESTIMATE]` | K ≤ 7 | Hybrid, K ≤ 3: tok/s `[ESTIMATE]` | K ≤ 7 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Code | 7 | 1.43 to 3.74 | 1.50 to 6.86 | 2.19 to 3.88 | 2.28 to 7.32 | 111.8 to 194.5 | 113.3 to 299.4 |
-| JSON | 3 | 1.98 to 2.63 | 2.31 to 3.64 | 2.65 to 2.99 | 3.20 to 4.08 | 133.7 to 148.6 | 147.9 to 172.4 |
-| RAG | 3 | 1.18 to 1.55 | 1.20 to 1.69 | 2.06 to 2.47 | 2.07 to 2.79 | 106.4 to 126.0 | 106.4 to 135.9 |
-| Prose | 2 | 1.07 to 1.22 | 1.08 to 1.24 | 2.07 to 2.09 | 2.07 to 2.11 | 107.0 to 107.6 | 107.1 to 107.9 |
-| Prose, edited | 2 | 2.15 to 3.48 | 2.62 to 5.88 | 2.93 to 3.76 | 3.82 to 6.73 | 148.3 to 189.1 | 177.3 to 282.5 |
-| Geometric mean | 17 | | | | | 137.3 (+29.0 %) | 159.4 (+49.8 %) |
+| Code | 7 | 1.43 to 3.74 | 1.50 to 6.86 | 2.20 to 3.88 | 2.31 to 7.32 | 112.1 to 194.4 | 113.9 to 299.3 |
+| JSON | 3 | 1.98 to 2.63 | 2.31 to 3.64 | 2.68 to 3.04 | 3.28 to 4.49 | 135.2 to 151.9 | 149.8 to 193.5 |
+| RAG | 3 | 1.18 to 1.55 | 1.20 to 1.69 | 2.06 to 2.48 | 2.08 to 2.81 | 106.3 to 126.3 | 106.3 to 136.6 |
+| Prose | 2 | 1.07 to 1.22 | 1.08 to 1.24 | 2.07 to 2.10 | 2.08 to 2.12 | 107.0 to 108.0 | 107.2 to 108.4 |
+| Prose, edited | 2 | 2.15 to 3.48 | 2.62 to 5.88 | 2.93 to 3.77 | 3.84 to 6.74 | 148.4 to 189.1 | 177.4 to 282.4 |
+| Geometric mean | 17 | | | | | 138.7 (+30.4 %) | 162.6 (+52.8 %) |
 
 - **Output that copies its prompt.** Whole-file edits, renames and revisions of an earlier answer accept 0.79 to
   0.95 of the lookup drafts, 5.2 to 6.9 tokens per step with windows of up to 7 drafts and 3.3 to 3.7 with up to
   3 `[MEASURED-CPU-REPLAY]`.
 - **Partial copies.** Search-and-replace blocks, the arguments of an edit tool, JSON made from the prompt and
   templated tests: 0.36 to 0.54, 2.3 to 3.6 tokens per step and 2.0 to 2.6 `[MEASURED-CPU-REPLAY]`.
-- **RAG answers** gain where they quote: +18.3 % with K ≤ 3, +27.6 % with K ≤ 7. Summaries and commit messages
-  are written in new words: +0.4 % to +1.4 % `[ESTIMATE]`.
-- **New text.** New code gains 5.1 % to 7.2 %, prose 0.4 % to 1.6 % `[ESTIMATE]`: there the hybrid drafter
-  leaves at least 78 % and 93 % of the steps to the MTP drafter.
+- **RAG answers** gain where they quote: +18.6 % with K ≤ 3, +28.3 % with K ≤ 7. Summaries and commit messages
+  are written in new words: +0.3 % to +2.0 % `[ESTIMATE]`.
+- **New text.** New code gains 5.4 % to 8.0 %, prose 0.4 % to 2.0 % `[ESTIMATE]`: there the hybrid drafter
+  leaves at least 73 % and 89 % of the steps to the MTP drafter.
 - **The hybrid drafter is never slower than the MTP drafter alone** in these 17 scenarios `[ESTIMATE]`: not at
   the published MTP acceptance, with ten more sets of draws, and not at the lower one of §4.3, with five.
   Drafting at every match is slower in six of them, by up to 31 %.
-- **Against the gate it replaces** (`LookupDrafter::economic_over`): +3.5 % with K ≤ 3 and +4.4 % with K ≤ 7 in
+- **Against the gate it replaces** (`LookupDrafter::economic_over`): +4.6 % with K ≤ 3 and +6.5 % with K ≤ 7 in
   the geometric mean `[ESTIMATE]`.
-- **The 4-row bound of the kernels costs copies the most.** Windows of up to 7 drafts would give 16 % more than
-  windows of up to 3 in the geometric mean, 43 % more on whole-file code edits, and nothing on prose
-  `[ESTIMATE]` (§4.2).
+- **What the tuning brought (§5).** Matches of a single token, what became of the token a draft is copied from,
+  and copies taken up again behind a change: from 137.3 to 138.7 tok/s with K ≤ 3 and from 159.4 to 162.6 with
+  K ≤ 7 in the geometric mean `[ESTIMATE]`. A suffix automaton makes no more tokens per step than the hash
+  index, which does it in 2.6 MB and a bounded time.
+- **Trees are not worth their kernels (§6).** They gain 0.4 % with K ≤ 3 and 0.8 % with K ≤ 7 on chains of lookup
+  drafts, and most of that is had without a branch, by chains that can start with the MTP drafts: 0.3 % and 0.5 %
+  `[ESTIMATE]`.
+- **In a batch the windows have to be picked together (§7).** Eight streams with one coordinator make 9 % more
+  than the better fixed number of MTP drafts on a line through main's measurements and 15 % more on the step
+  model, with step programs as main builds them. Where a program need not pad its windows to one depth it is
+  18 % and 29 %. Drafters that each act as if they were alone make 32 % to 35 % less `[ESTIMATE]`.
+- **The 4-row bound of the kernels costs one stream's copies the most.** Windows of up to 7 drafts would give
+  17 % more than windows of up to 3 in the geometric mean, 42 % more on whole-file code edits, and nothing on
+  prose (§4.2). A batch of eight loses less than 0.1 % to it with today's programs (§7.4) `[ESTIMATE]`.
 - **For [ADR-012](ADRs/ADR-012-200tps-c1-roofline-and-rd-plan.md) E-M2**, which asks lookup drafts for +10 % on
-  code edits, quoting and tool calls: this text gives +18.3 % to +82.8 % with K ≤ 3 `[ESTIMATE]`, for 0.12 to
-  0.33 µs of CPU per step ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §9) where E-M2 allows 50. But E-M2 is defined on
-  transcripts the model emitted, and this text is not one: it is evidence for the GO, not the decision (§5).
+  code edits, quoting and tool calls: this text gives +18.6 % to +82.6 % with K ≤ 3 `[ESTIMATE]`, for
+  0.16 to 0.22 µs of CPU per step ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §9) where E-M2 allows 50. But E-M2 is
+  defined on transcripts the model emitted, and this text is not one: it is evidence for the GO, not the
+  decision (§8).
 
 ## 2. Method
 
@@ -65,17 +77,18 @@ engine's host windows emit the K = 0 sequence, seeded sampling included
 (`crates/sparkplug-models/tests/lookup.rs`, H-5; `hybrid_drafter.rs`, HD-1 and HD-4).
 
 The replay walks each sequence step by step. The text after the prompt stands in for what the model emits. This
-gives the acceptance of a model that emits that text. It cannot say whether a model would emit it (§5).
+gives the acceptance of a model that emits that text. It cannot say whether a model would emit it (§8).
 
 ### 2.2 The drafters
 
 Each drafter runs over a scenario's sequences in turn, as one engine slot serves its requests. The index has the
-default `LookupConfig`: 65,536 tokens, n-gram orders 2, 4 and 8, 2,621,440 B. It starts afresh with each prompt;
-what was learned of acceptance carries over.
+default `LookupConfig`: 65,536 tokens, n-gram orders 1, 2 and 4, 2,621,440 B; the marks of its tokens (§5.4)
+take another 65,536 B. It starts afresh with each prompt; what was learned of acceptance carries over, but for
+§7, where a drafter that changes streams forgets it.
 
 | In the tables | What drafts |
 |---|---|
-| Every match | `LookupDrafter`: the whole chain of the longest match, as deep as the window, whenever the suffix has a match. |
+| Every match | `LookupDrafter`: the whole chain of the longest match, as deep as the window, whenever the suffix has a match of two tokens or more. |
 | Hybrid without MTP | `HybridDrafter` in a request that does not speculate with MTP: windows as deep as they pay against plain steps (70.5 tok/s). |
 | Hybrid | `HybridDrafter` beside the simulated MTP drafter: lookup windows where they beat the MTP drafter's, windows of one or two MTP drafts elsewhere, and MTP drafts on demand behind a copy. |
 | Gate | What the engine had before: `LookupDrafter::economic_over` the MTP drafter's rate, without MTP drafts on demand. The step after a lookup window has no drafts at hand: it emits one token in 15.89 ms. |
@@ -94,7 +107,8 @@ HD-11).
 **Time** is the step model's at c1 on one Spark: 14.19 ms without drafts, 17.61 ms with 2 lookup drafts, 19.12
 ms with 3 and 24.05 ms with 7. An MTP draft adds 0.85 ms. So does a lookup step beside the MTP drafter, for the
 MTP block's KV rows: the bound of [V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.1. MTP drafts on demand add 0.1 ms more
-`[ASSUMPTION]`. The gate and "every match" take the MTP drafter at its mean, 2.054 tokens per 19.31 ms.
+`[ASSUMPTION]`. The gate and "every match" take the MTP drafter at its mean, 2.054 tokens per 19.31 ms. The time
+of a batch is in §7.1.
 
 ### 2.3 Tokenizers
 
@@ -137,58 +151,58 @@ sequences are drawn with fixed `SplitMix64` seeds; the others take everything th
 
 ### 3.1 At every match
 
-- **Next token:** how often the suffix has a match at a position, and how often the first draft of that match is
-  the next token. Position by position, whatever K is.
+- **Next token:** how often the suffix has a match at a position, be it of one token, and how often the first
+  draft of that match is the next token. Position by position, whatever K is.
 - **p10 / p50 / p90:** quantiles of the tokens per step, sequence by sequence.
 - **Coverage:** the share of steps that ran lookup drafts.
 - The last three columns are with K ≤ 7.
 
 | Scenario | Sequences | Bytes per token | Prompt tokens | Emitted | Next token: matched | Right when matched | Tokens per step, K ≤ 3 | Tokens per step, K ≤ 7 | p10 / p50 / p90 | Coverage | Accepted ÷ drafted |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|
-| `file-rs` | 303 | 3.43 | 357,806 | 1,073,842 | 61.0 % | 56.9 % | 1.430 | 1.502 | 1.23 / 1.43 / 1.67 | 41.3 % | 0.174 |
-| `file-rs-dir` | 303 | 3.41 | 3,907,113 | 1,076,862 | 70.3 % | 55.5 % | 1.511 | 1.601 | 1.34 / 1.56 / 1.81 | 52.3 % | 0.164 |
-| `edit-rs` | 293 | 3.50 | 1,243,628 | 1,383,016 | 95.3 % | 96.3 % | 3.270 | 5.203 | 2.99 / 6.29 / 7.77 | 75.7 % | 0.793 |
-| `blocks-rs` | 293 | 3.50 | 1,243,628 | 399,170 | 82.3 % | 83.6 % | 2.168 | 2.640 | 1.94 / 3.13 / 4.75 | 53.2 % | 0.442 |
-| `chat-rename` | 64 | 3.46 | 59,126 | 57,965 | 98.1 % | 98.3 % | 3.661 | 6.555 | 5.56 / 6.42 / 7.06 | 87.5 % | 0.908 |
-| `chat-follow-up` | 64 | 3.41 | 62,170 | 60,610 | 98.3 % | 99.1 % | 3.743 | 6.858 | 5.75 / 6.89 / 7.75 | 88.6 % | 0.948 |
-| `code-tests` | 64 | 3.54 | 58,149 | 14,058 | 78.8 % | 85.5 % | 2.103 | 2.587 | 1.77 / 2.45 / 3.29 | 45.0 % | 0.512 |
-| `json-table` | 205 | 2.73 | 87,499 | 137,474 | 88.5 % | 82.1 % | 2.439 | 3.087 | 2.38 / 2.95 / 3.67 | 64.5 % | 0.465 |
-| `json-records` | 12 | 2.84 | 13,947 | 25,731 | 91.6 % | 84.3 % | 2.627 | 3.638 | 3.46 / 3.61 / 3.84 | 69.5 % | 0.543 |
-| `json-edits` | 362 | 3.42 | 1,972,336 | 579,765 | 79.2 % | 77.9 % | 1.978 | 2.309 | 1.70 / 2.40 / 3.31 | 51.9 % | 0.361 |
-| `chat-quote` | 64 | 3.19 | 85,434 | 52,528 | 57.8 % | 77.4 % | 1.548 | 1.687 | 1.44 / 1.74 / 2.20 | 28.8 % | 0.342 |
-| `doc-summary` | 17 | 3.25 | 129,703 | 9,021 | 55.4 % | 39.0 % | 1.248 | 1.271 | 1.07 / 1.19 / 1.35 | 43.3 % | 0.090 |
-| `commit-message` | 85 | 3.17 | 964,927 | 30,496 | 45.4 % | 37.4 % | 1.184 | 1.202 | 1.09 / 1.20 / 1.35 | 34.2 % | 0.085 |
-| `prose-md` | 35 | 3.61 | 12,911 | 38,783 | 24.2 % | 29.7 % | 1.071 | 1.076 | 1.00 / 1.07 / 1.10 | 18.4 % | 0.059 |
-| `file-md` | 35 | 3.29 | 83,398 | 250,254 | 49.8 % | 39.8 % | 1.221 | 1.242 | 1.06 / 1.19 / 1.31 | 37.6 % | 0.092 |
-| `edit-md` | 69 | 3.36 | 728,708 | 766,819 | 96.8 % | 97.8 % | 3.475 | 5.881 | 3.26 / 6.62 / 7.80 | 81.0 % | 0.861 |
-| `blocks-md` | 69 | 3.35 | 728,708 | 141,817 | 81.5 % | 85.2 % | 2.148 | 2.616 | 1.69 / 2.79 / 4.81 | 51.5 % | 0.449 |
+| `file-rs` | 303 | 3.43 | 357,806 | 1,073,842 | 88.8 % | 47.4 % | 1.430 | 1.502 | 1.23 / 1.43 / 1.67 | 41.3 % | 0.174 |
+| `file-rs-dir` | 303 | 3.41 | 3,907,113 | 1,076,862 | 94.4 % | 48.0 % | 1.511 | 1.602 | 1.34 / 1.57 / 1.82 | 52.3 % | 0.165 |
+| `edit-rs` | 293 | 3.50 | 1,243,628 | 1,383,016 | 98.7 % | 93.8 % | 3.269 | 5.202 | 2.99 / 6.29 / 7.77 | 75.7 % | 0.793 |
+| `blocks-rs` | 293 | 3.50 | 1,243,628 | 399,170 | 94.8 % | 76.2 % | 2.168 | 2.640 | 1.94 / 3.13 / 4.75 | 53.2 % | 0.441 |
+| `chat-rename` | 64 | 3.46 | 59,126 | 57,965 | 99.0 % | 97.7 % | 3.661 | 6.555 | 5.56 / 6.42 / 7.06 | 87.5 % | 0.908 |
+| `chat-follow-up` | 64 | 3.41 | 62,170 | 60,610 | 99.4 % | 98.4 % | 3.743 | 6.857 | 5.75 / 6.89 / 7.75 | 88.6 % | 0.947 |
+| `code-tests` | 64 | 3.54 | 58,149 | 14,058 | 90.1 % | 81.3 % | 2.103 | 2.587 | 1.77 / 2.45 / 3.29 | 45.0 % | 0.512 |
+| `json-table` | 205 | 2.73 | 87,499 | 137,474 | 96.7 % | 80.9 % | 2.439 | 3.087 | 2.38 / 2.95 / 3.66 | 64.5 % | 0.465 |
+| `json-records` | 12 | 2.84 | 13,947 | 25,731 | 98.9 % | 81.9 % | 2.627 | 3.639 | 3.46 / 3.61 / 3.84 | 69.5 % | 0.543 |
+| `json-edits` | 362 | 3.42 | 1,972,336 | 579,765 | 94.4 % | 70.3 % | 1.977 | 2.307 | 1.70 / 2.40 / 3.31 | 52.0 % | 0.360 |
+| `chat-quote` | 64 | 3.19 | 85,434 | 52,528 | 81.6 % | 60.8 % | 1.548 | 1.687 | 1.44 / 1.74 / 2.20 | 28.8 % | 0.342 |
+| `doc-summary` | 17 | 3.25 | 129,703 | 9,021 | 91.1 % | 30.1 % | 1.247 | 1.270 | 1.07 / 1.19 / 1.35 | 43.3 % | 0.089 |
+| `commit-message` | 85 | 3.17 | 964,927 | 30,496 | 87.2 % | 27.3 % | 1.184 | 1.201 | 1.09 / 1.20 / 1.35 | 34.3 % | 0.085 |
+| `prose-md` | 35 | 3.61 | 12,911 | 38,783 | 68.6 % | 17.9 % | 1.071 | 1.076 | 1.00 / 1.07 / 1.10 | 18.4 % | 0.059 |
+| `file-md` | 35 | 3.29 | 83,398 | 250,254 | 86.9 % | 30.3 % | 1.221 | 1.242 | 1.06 / 1.20 / 1.31 | 37.6 % | 0.092 |
+| `edit-md` | 69 | 3.36 | 728,708 | 766,819 | 99.2 % | 95.8 % | 3.475 | 5.880 | 3.26 / 6.61 / 7.80 | 81.0 % | 0.861 |
+| `blocks-md` | 69 | 3.35 | 728,708 | 141,817 | 95.4 % | 75.5 % | 2.148 | 2.616 | 1.69 / 2.79 / 4.82 | 51.5 % | 0.449 |
 
 ### 3.2 By depth and by match length
 
 - **Depth d:** the share of the drafts at depth d that were accepted, along with every draft before them.
 - **Match length:** conditional acceptance (accepted ÷ tested) by the length in tokens of the match the chain
-  came from, with the number of drafts tested. This is what the drafter learns. No match is shorter than the
-  smallest order, 2.
+  came from, with the number of drafts tested. No match drafted from is shorter than 2 tokens. What else tells
+  one draft from another is in §5.4.
 
 | Scenario | d 1 | d 2 | d 3 | d 4 | d 5 | d 6 | d 7 | Match 2 | 3–4 | 5–8 | 9–16 | 17–32 | 33+ |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `file-rs` | 0.44 | 0.26 | 0.17 | 0.12 | 0.09 | 0.07 | 0.06 | 0.40 (204,434) | 0.53 (204,729) | 0.69 (141,299) | 0.79 (61,202) | 0.86 (20,883) | 0.92 (4,764) |
-| `file-rs-dir` | 0.42 | 0.24 | 0.16 | 0.12 | 0.09 | 0.07 | 0.05 | 0.38 (221,145) | 0.51 (242,919) | 0.67 (169,688) | 0.78 (72,517) | 0.86 (24,487) | 0.93 (6,583) |
-| `edit-rs` | 0.86 | 0.82 | 0.79 | 0.78 | 0.77 | 0.77 | 0.76 | 0.40 (32,822) | 0.56 (35,933) | 0.76 (31,571) | 0.89 (24,352) | 0.97 (26,411) | 1.00 (1,014,106) |
-| `blocks-rs` | 0.63 | 0.51 | 0.45 | 0.41 | 0.38 | 0.36 | 0.35 | 0.43 (36,517) | 0.60 (41,739) | 0.81 (41,630) | 0.92 (38,913) | 0.95 (43,028) | 0.98 (98,616) |
-| `chat-rename` | 0.94 | 0.93 | 0.91 | 0.90 | 0.90 | 0.89 | 0.89 | 0.54 (536) | 0.76 (837) | 0.94 (1,519) | 0.97 (2,454) | 0.99 (3,989) | 0.99 (40,693) |
-| `chat-follow-up` | 0.97 | 0.96 | 0.95 | 0.94 | 0.94 | 0.94 | 0.94 | 0.69 (395) | 0.66 (657) | 0.93 (709) | 0.99 (1,154) | 1.00 (2,199) | 1.00 (47,153) |
-| `code-tests` | 0.78 | 0.57 | 0.54 | 0.52 | 0.42 | 0.38 | 0.36 | 0.72 (1,384) | 0.78 (1,904) | 0.95 (2,703) | 0.87 (2,932) | 0.80 (1,165) | 0.96 (105) |
-| `json-table` | 0.81 | 0.59 | 0.48 | 0.41 | 0.37 | 0.32 | 0.28 | 0.78 (11,409) | 0.71 (23,024) | 0.85 (34,828) | 0.82 (26,002) | 0.89 (12,151) | 0.95 (6,396) |
-| `json-records` | 0.86 | 0.75 | 0.67 | 0.55 | 0.38 | 0.32 | 0.27 | 0.91 (1,694) | 0.93 (3,445) | 0.79 (6,271) | 0.86 (7,669) | 0.76 (3,074) | 0.88 (96) |
-| `json-edits` | 0.59 | 0.45 | 0.37 | 0.32 | 0.29 | 0.27 | 0.24 | 0.43 (65,810) | 0.62 (80,823) | 0.81 (85,636) | 0.90 (70,970) | 0.94 (63,347) | 0.96 (61,036) |
-| `chat-quote` | 0.53 | 0.40 | 0.34 | 0.31 | 0.29 | 0.27 | 0.25 | 0.35 (5,737) | 0.61 (4,635) | 0.78 (3,799) | 0.92 (2,432) | 0.99 (3,182) | 0.98 (8,333) |
-| `doc-summary` | 0.30 | 0.15 | 0.08 | 0.04 | 0.02 | 0.02 | 0.01 | 0.29 (2,357) | 0.43 (1,729) | 0.54 (707) | 0.77 (133) | 0.67 (27) | – |
-| `commit-message` | 0.28 | 0.14 | 0.07 | 0.04 | 0.03 | 0.02 | 0.01 | 0.26 (7,192) | 0.45 (4,398) | 0.57 (1,870) | 0.65 (240) | 0.75 (16) | – |
-| `prose-md` | 0.22 | 0.09 | 0.05 | 0.02 | 0.02 | 0.01 | 0.01 | 0.21 (6,105) | 0.40 (2,323) | 0.54 (703) | 0.79 (184) | 0.69 (32) | – |
-| `file-md` | 0.31 | 0.15 | 0.08 | 0.05 | 0.03 | 0.02 | 0.01 | 0.27 (58,640) | 0.44 (41,508) | 0.58 (17,271) | 0.75 (4,478) | 0.84 (1,202) | 0.90 (320) |
-| `edit-md` | 0.89 | 0.87 | 0.86 | 0.85 | 0.85 | 0.85 | 0.85 | 0.27 (12,625) | 0.47 (8,823) | 0.75 (5,472) | 0.94 (4,611) | 0.98 (6,112) | 1.00 (614,824) |
-| `blocks-md` | 0.58 | 0.49 | 0.45 | 0.42 | 0.41 | 0.40 | 0.39 | 0.30 (13,540) | 0.53 (10,201) | 0.82 (7,787) | 0.95 (8,176) | 0.97 (10,846) | 0.99 (54,003) |
+| `file-rs` | 0.44 | 0.26 | 0.17 | 0.12 | 0.09 | 0.07 | 0.06 | 0.40 (207,312) | 0.54 (202,159) | 0.69 (141,160) | 0.79 (61,058) | 0.86 (20,843) | 0.92 (4,765) |
+| `file-rs-dir` | 0.43 | 0.24 | 0.16 | 0.12 | 0.09 | 0.07 | 0.05 | 0.38 (228,182) | 0.51 (236,821) | 0.67 (169,082) | 0.78 (72,141) | 0.86 (24,422) | 0.93 (6,582) |
+| `edit-rs` | 0.86 | 0.82 | 0.79 | 0.78 | 0.77 | 0.77 | 0.76 | 0.40 (33,492) | 0.56 (35,357) | 0.76 (31,547) | 0.89 (24,291) | 0.97 (26,401) | 1.00 (1,014,106) |
+| `blocks-rs` | 0.63 | 0.51 | 0.45 | 0.41 | 0.38 | 0.36 | 0.35 | 0.43 (37,273) | 0.61 (41,100) | 0.81 (41,579) | 0.92 (38,865) | 0.95 (43,000) | 0.98 (98,618) |
+| `chat-rename` | 0.94 | 0.93 | 0.91 | 0.90 | 0.90 | 0.89 | 0.89 | 0.54 (537) | 0.76 (836) | 0.94 (1,519) | 0.97 (2,454) | 0.99 (3,989) | 0.99 (40,693) |
+| `chat-follow-up` | 0.97 | 0.96 | 0.95 | 0.94 | 0.94 | 0.94 | 0.94 | 0.69 (397) | 0.66 (655) | 0.93 (709) | 0.99 (1,154) | 1.00 (2,199) | 1.00 (47,153) |
+| `code-tests` | 0.78 | 0.57 | 0.54 | 0.52 | 0.42 | 0.38 | 0.36 | 0.72 (1,385) | 0.78 (1,903) | 0.95 (2,703) | 0.87 (2,932) | 0.80 (1,165) | 0.96 (105) |
+| `json-table` | 0.81 | 0.59 | 0.48 | 0.41 | 0.37 | 0.32 | 0.28 | 0.78 (11,455) | 0.71 (23,002) | 0.85 (34,828) | 0.82 (26,003) | 0.89 (12,131) | 0.95 (6,394) |
+| `json-records` | 0.87 | 0.75 | 0.67 | 0.55 | 0.38 | 0.32 | 0.27 | 0.91 (1,706) | 0.93 (3,445) | 0.79 (6,302) | 0.86 (7,697) | 0.76 (3,006) | 0.88 (96) |
+| `json-edits` | 0.59 | 0.45 | 0.37 | 0.32 | 0.29 | 0.26 | 0.24 | 0.42 (66,983) | 0.62 (79,767) | 0.81 (85,608) | 0.90 (70,904) | 0.94 (63,325) | 0.96 (61,039) |
+| `chat-quote` | 0.53 | 0.40 | 0.34 | 0.31 | 0.29 | 0.27 | 0.25 | 0.35 (5,750) | 0.62 (4,622) | 0.78 (3,802) | 0.92 (2,429) | 0.99 (3,182) | 0.98 (8,333) |
+| `doc-summary` | 0.30 | 0.15 | 0.08 | 0.04 | 0.02 | 0.02 | 0.01 | 0.29 (2,397) | 0.43 (1,691) | 0.55 (704) | 0.76 (134) | 0.67 (27) | – |
+| `commit-message` | 0.28 | 0.14 | 0.07 | 0.04 | 0.03 | 0.02 | 0.01 | 0.26 (7,250) | 0.46 (4,346) | 0.57 (1,863) | 0.65 (240) | 0.75 (16) | – |
+| `prose-md` | 0.22 | 0.09 | 0.05 | 0.02 | 0.02 | 0.01 | 0.01 | 0.21 (6,109) | 0.40 (2,319) | 0.54 (703) | 0.79 (184) | 0.69 (32) | – |
+| `file-md` | 0.31 | 0.15 | 0.08 | 0.05 | 0.03 | 0.02 | 0.01 | 0.27 (59,430) | 0.44 (40,758) | 0.58 (17,241) | 0.75 (4,471) | 0.84 (1,198) | 0.90 (319) |
+| `edit-md` | 0.89 | 0.87 | 0.86 | 0.85 | 0.85 | 0.85 | 0.85 | 0.27 (12,829) | 0.47 (8,627) | 0.75 (5,466) | 0.94 (4,612) | 0.98 (6,114) | 1.00 (614,827) |
+| `blocks-md` | 0.58 | 0.49 | 0.45 | 0.42 | 0.41 | 0.40 | 0.39 | 0.30 (13,730) | 0.54 (10,020) | 0.82 (7,779) | 0.95 (8,174) | 0.97 (10,846) | 0.99 (54,002) |
 
 ### 3.3 In the hybrid drafter's windows, without MTP
 
@@ -196,26 +210,28 @@ Which windows it opens, and how deep, follows the step model's prices. What they
 
 | Scenario | K ≤ 3: tokens per step | Steps with drafts | Drafts per window | Accepted ÷ drafted | K ≤ 7: tokens per step | Steps with drafts | Drafts per window | Accepted ÷ drafted |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `file-rs` | 1.418 | 44.5 % | 2.52 | 0.372 | 1.465 | 42.7 % | 3.56 | 0.305 |
-| `file-rs-dir` | 1.494 | 55.4 % | 2.46 | 0.362 | 1.550 | 53.8 % | 3.40 | 0.301 |
-| `edit-rs` | 3.265 | 84.7 % | 2.94 | 0.909 | 5.164 | 75.9 % | 6.30 | 0.871 |
-| `blocks-rs` | 2.162 | 61.6 % | 2.84 | 0.664 | 2.609 | 53.7 % | 5.50 | 0.545 |
-| `chat-rename` | 3.670 | 92.9 % | 2.99 | 0.961 | 6.589 | 87.2 % | 6.92 | 0.926 |
-| `chat-follow-up` | 3.753 | 93.7 % | 2.99 | 0.982 | 6.897 | 88.5 % | 6.92 | 0.963 |
-| `code-tests` | 2.113 | 54.8 % | 2.97 | 0.684 | 2.604 | 44.4 % | 6.81 | 0.531 |
-| `json-table` | 2.441 | 71.0 % | 2.95 | 0.687 | 3.085 | 63.3 % | 6.56 | 0.502 |
-| `json-records` | 2.628 | 77.9 % | 3.00 | 0.697 | 3.639 | 69.5 % | 6.92 | 0.549 |
-| `json-edits` | 1.972 | 58.4 % | 2.82 | 0.590 | 2.282 | 51.9 % | 5.42 | 0.456 |
-| `chat-quote` | 1.542 | 34.5 % | 2.71 | 0.581 | 1.664 | 29.3 % | 4.61 | 0.493 |
-| `doc-summary` | 1.226 | 38.4 % | 2.02 | 0.292 | 1.234 | 38.0 % | 2.24 | 0.275 |
-| `commit-message` | 1.169 | 29.7 % | 2.03 | 0.280 | 1.172 | 29.5 % | 2.20 | 0.265 |
-| `prose-md` | 1.061 | 16.3 % | 1.45 | 0.257 | 1.062 | 16.2 % | 1.52 | 0.250 |
-| `file-md` | 1.200 | 35.7 % | 1.86 | 0.301 | 1.208 | 35.3 % | 2.11 | 0.280 |
-| `edit-md` | 3.467 | 88.0 % | 2.93 | 0.957 | 5.840 | 79.8 % | 6.39 | 0.949 |
-| `blocks-md` | 2.132 | 58.5 % | 2.67 | 0.725 | 2.577 | 49.9 % | 4.86 | 0.650 |
+| `file-rs` | 1.551 | 76.7 % | 2.09 | 0.343 | 1.618 | 75.7 % | 2.85 | 0.287 |
+| `file-rs-dir` | 1.620 | 83.7 % | 2.12 | 0.350 | 1.702 | 82.8 % | 2.90 | 0.292 |
+| `edit-rs` | 3.341 | 93.6 % | 2.84 | 0.881 | 5.372 | 89.7 % | 5.83 | 0.836 |
+| `blocks-rs` | 2.299 | 83.2 % | 2.54 | 0.614 | 2.826 | 79.3 % | 4.49 | 0.513 |
+| `chat-rename` | 3.734 | 95.5 % | 2.99 | 0.957 | 6.845 | 91.8 % | 6.92 | 0.920 |
+| `chat-follow-up` | 3.801 | 97.3 % | 2.99 | 0.963 | 7.077 | 95.1 % | 6.86 | 0.931 |
+| `code-tests` | 2.394 | 73.0 % | 2.82 | 0.678 | 3.051 | 65.6 % | 5.74 | 0.545 |
+| `json-table` | 2.826 | 90.3 % | 2.94 | 0.687 | 3.820 | 86.9 % | 6.38 | 0.509 |
+| `json-records` | 2.902 | 95.9 % | 2.95 | 0.673 | 4.406 | 94.8 % | 6.57 | 0.547 |
+| `json-edits` | 2.164 | 80.1 % | 2.58 | 0.563 | 2.565 | 76.4 % | 4.70 | 0.436 |
+| `chat-quote` | 1.640 | 55.1 % | 2.26 | 0.515 | 1.790 | 51.0 % | 3.53 | 0.439 |
+| `doc-summary` | 1.281 | 47.8 % | 1.84 | 0.319 | 1.296 | 47.2 % | 2.14 | 0.293 |
+| `commit-message` | 1.238 | 49.0 % | 1.78 | 0.273 | 1.247 | 48.7 % | 2.07 | 0.245 |
+| `prose-md` | 1.093 | 32.0 % | 1.35 | 0.216 | 1.095 | 31.9 % | 1.42 | 0.210 |
+| `file-md` | 1.274 | 52.5 % | 1.69 | 0.309 | 1.289 | 52.0 % | 1.95 | 0.285 |
+| `edit-md` | 3.504 | 91.6 % | 2.90 | 0.944 | 5.953 | 85.7 % | 6.20 | 0.931 |
+| `blocks-md` | 2.223 | 70.4 % | 2.48 | 0.699 | 2.718 | 63.8 % | 4.32 | 0.623 |
 
-It keeps nearly all the tokens per step of drafting at every match, with fewer and better drafts: on `file-rs`
-with K ≤ 7, 1.465 against 1.502, with 0.305 of the drafts accepted instead of 0.174.
+In every scenario it emits more tokens per step than drafting at every match does, because it also drafts behind
+single tokens and takes up a copy again behind a change. And it cuts its windows where they stop paying: on
+`file-rs` with K ≤ 7 it makes 1.618 tokens per step against 1.502, and 0.287 of its drafts are accepted instead
+of 0.174.
 
 ## 4. Tokens per second `[ESTIMATE]`
 
@@ -226,39 +242,39 @@ is 106.4 tok/s but for the luck of its draws. "Gate" and "every match" are in to
 
 | Scenario | MTP alone | K ≤ 3: lookup steps | Tokens per step | tok/s | Δ | Gate | K ≤ 7: lookup steps | Tokens per step | tok/s | Δ | Gate | Every match, K ≤ 7 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `file-rs` | 106.4 | 19.6 % | 2.193 | 111.8 | +5.1 % | 107.6 | 16.9 % | 2.281 | 113.3 | +6.4 % | 108.7 | 87.8 |
-| `file-rs-dir` | 106.3 | 22.0 % | 2.208 | 112.4 | +5.7 % | 107.2 | 19.1 % | 2.305 | 114.0 | +7.2 % | 108.2 | 85.0 |
-| `edit-rs` | 106.4 | 83.9 % | 3.613 | 181.5 | +70.6 % | 180.0 | 73.5 % | 6.065 | 258.7 | +143.1 % | 251.0 | 239.9 |
-| `blocks-rs` | 106.4 | 54.1 % | 2.837 | 143.0 | +34.4 % | 138.3 | 42.6 % | 3.616 | 165.9 | +55.9 % | 153.0 | 141.0 |
-| `chat-rename` | 106.4 | 94.5 % | 3.803 | 190.6 | +79.1 % | 189.4 | 90.4 % | 7.015 | 287.5 | +170.1 % | 284.4 | 281.9 |
-| `chat-follow-up` | 106.4 | 95.6 % | 3.880 | 194.5 | +82.8 % | 192.8 | 91.9 % | 7.322 | 299.4 | +181.3 % | 295.4 | 293.8 |
-| `code-tests` | 106.4 | 58.1 % | 2.768 | 139.0 | +30.7 % | 129.6 | 48.0 % | 3.524 | 158.6 | +49.1 % | 143.5 | 146.8 |
-| `json-table` | 106.5 | 68.4 % | 2.830 | 141.2 | +32.5 % | 130.0 | 59.9 % | 3.656 | 160.0 | +50.2 % | 143.7 | 148.7 |
-| `json-records` | 106.8 | 74.9 % | 2.988 | 148.6 | +39.2 % | 128.0 | 73.7 % | 4.083 | 172.4 | +61.5 % | 156.8 | 171.2 |
-| `json-edits` | 106.2 | 48.6 % | 2.652 | 133.7 | +25.8 % | 127.8 | 39.2 % | 3.199 | 147.9 | +39.2 % | 135.4 | 124.0 |
-| `chat-quote` | 106.5 | 28.9 % | 2.471 | 126.0 | +18.3 % | 120.7 | 20.5 % | 2.788 | 135.9 | +27.6 % | 129.3 | 113.9 |
-| `doc-summary` | 105.9 | 7.0 % | 2.081 | 107.2 | +1.2 % | 105.9 | 6.6 % | 2.091 | 107.3 | +1.4 % | 105.9 | 72.8 |
-| `commit-message` | 106.0 | 4.6 % | 2.063 | 106.4 | +0.5 % | 106.1 | 4.5 % | 2.066 | 106.4 | +0.4 % | 106.0 | 75.0 |
-| `prose-md` | 106.7 | 1.3 % | 2.069 | 107.0 | +0.4 % | 106.2 | 1.2 % | 2.072 | 107.1 | +0.4 % | 106.2 | 81.9 |
-| `file-md` | 106.2 | 7.0 % | 2.091 | 107.6 | +1.3 % | 105.8 | 6.4 % | 2.107 | 107.9 | +1.6 % | 105.9 | 75.2 |
-| `edit-md` | 106.5 | 89.0 % | 3.765 | 189.1 | +77.6 % | 188.6 | 80.5 % | 6.732 | 282.5 | +165.3 % | 281.4 | 262.9 |
-| `blocks-md` | 106.4 | 52.3 % | 2.930 | 148.3 | +39.4 % | 145.7 | 38.5 % | 3.821 | 177.3 | +66.7 % | 173.8 | 141.8 |
+| `file-rs` | 106.4 | 23.5 % | 2.201 | 112.1 | +5.4 % | 107.6 | 21.3 % | 2.306 | 113.9 | +7.0 % | 108.7 | 87.8 |
+| `file-rs-dir` | 106.3 | 26.2 % | 2.220 | 112.9 | +6.2 % | 107.2 | 23.8 % | 2.336 | 114.9 | +8.0 % | 108.3 | 85.0 |
+| `edit-rs` | 106.4 | 85.1 % | 3.615 | 181.5 | +70.5 % | 180.0 | 75.6 % | 6.084 | 258.4 | +142.8 % | 250.9 | 239.9 |
+| `blocks-rs` | 106.4 | 56.8 % | 2.846 | 143.5 | +34.9 % | 138.3 | 46.4 % | 3.650 | 166.8 | +56.8 % | 153.4 | 141.0 |
+| `chat-rename` | 106.4 | 95.5 % | 3.822 | 191.6 | +80.0 % | 189.4 | 92.7 % | 7.133 | 291.2 | +173.7 % | 284.4 | 281.9 |
+| `chat-follow-up` | 106.4 | 95.8 % | 3.877 | 194.4 | +82.6 % | 192.8 | 92.4 % | 7.324 | 299.3 | +181.3 % | 295.4 | 293.8 |
+| `code-tests` | 106.4 | 67.4 % | 2.890 | 146.2 | +37.5 % | 129.6 | 60.0 % | 3.810 | 171.1 | +60.8 % | 143.6 | 146.8 |
+| `json-table` | 106.5 | 84.1 % | 2.995 | 150.3 | +41.1 % | 130.0 | 80.3 % | 4.063 | 174.6 | +64.0 % | 143.7 | 148.6 |
+| `json-records` | 106.8 | 79.9 % | 3.041 | 151.9 | +42.2 % | 128.0 | 88.8 % | 4.489 | 193.5 | +81.2 % | 156.6 | 171.3 |
+| `json-edits` | 106.2 | 56.2 % | 2.684 | 135.2 | +27.3 % | 127.8 | 48.1 % | 3.282 | 149.8 | +41.0 % | 135.6 | 123.9 |
+| `chat-quote` | 106.5 | 31.3 % | 2.477 | 126.3 | +18.6 % | 120.7 | 23.5 % | 2.808 | 136.6 | +28.3 % | 129.3 | 113.9 |
+| `doc-summary` | 105.9 | 11.2 % | 2.091 | 107.7 | +1.7 % | 105.9 | 10.7 % | 2.111 | 107.9 | +2.0 % | 105.9 | 72.7 |
+| `commit-message` | 106.0 | 8.5 % | 2.063 | 106.3 | +0.3 % | 106.1 | 8.2 % | 2.076 | 106.3 | +0.3 % | 106.0 | 74.9 |
+| `prose-md` | 106.7 | 2.0 % | 2.069 | 107.0 | +0.4 % | 106.2 | 1.9 % | 2.075 | 107.2 | +0.5 % | 106.2 | 81.9 |
+| `file-md` | 106.2 | 10.5 % | 2.095 | 108.0 | +1.6 % | 105.7 | 9.9 % | 2.120 | 108.4 | +2.0 % | 105.8 | 75.2 |
+| `edit-md` | 106.5 | 89.3 % | 3.765 | 189.1 | +77.6 % | 188.6 | 81.1 % | 6.737 | 282.4 | +165.2 % | 281.4 | 262.8 |
+| `blocks-md` | 106.4 | 54.3 % | 2.933 | 148.4 | +39.6 % | 145.7 | 41.4 % | 3.837 | 177.4 | +66.8 % | 173.8 | 141.8 |
 
 ### 4.2 What a longer window is worth
 
 Tokens per step and tok/s of the hybrid drafter by the most lookup drafts a window may hold. K ≤ 2 is the
 default architecture, with version 1's windows and its four ring entries. K ≤ 3 is `WindowLimits::for_k(3)`: one
-more GDP state per slot, 28.4 MB, and no new kernel. K ≤ 7 waits for K03, K06, K12 and K13 to compute 8 rows
-exactly ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.1).
+more GDP state per slot, 28.4 MB, and no new kernel. K ≤ 7 waits for kernels that compute 8 rows of one window
+exactly; on main K12 is the one that is left ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.1).
 
 | Kind of text | K ≤ 2: tokens per step | tok/s | K ≤ 3: tokens per step | tok/s | K ≤ 7: tokens per step | tok/s |
 |---|---:|---:|---:|---:|---:|---:|
-| Code | 2.12 to 2.95 | 109.9 to 159.6 | 2.19 to 3.88 | 111.8 to 194.5 | 2.28 to 7.32 | 113.3 to 299.4 |
-| JSON | 2.37 to 2.51 | 124.2 to 132.6 | 2.65 to 2.99 | 133.7 to 148.6 | 3.20 to 4.08 | 147.9 to 172.4 |
-| RAG | 2.05 to 2.29 | 106.2 to 119.8 | 2.06 to 2.47 | 106.4 to 126.0 | 2.07 to 2.79 | 106.4 to 135.9 |
-| Prose | 2.07 to 2.07 | 106.9 to 107.3 | 2.07 to 2.09 | 107.0 to 107.6 | 2.07 to 2.11 | 107.1 to 107.9 |
-| Prose, edited | 2.53 to 2.91 | 134.1 to 156.9 | 2.93 to 3.76 | 148.3 to 189.1 | 3.82 to 6.73 | 177.3 to 282.5 |
-| Geometric mean | | 126.4 | | 137.3 | | 159.4 |
+| Code | 2.13 to 2.95 | 110.2 to 159.5 | 2.20 to 3.88 | 112.1 to 194.4 | 2.31 to 7.32 | 113.9 to 299.3 |
+| JSON | 2.38 to 2.55 | 125.4 to 136.9 | 2.68 to 3.04 | 135.2 to 151.9 | 3.28 to 4.49 | 149.8 to 193.5 |
+| RAG | 2.05 to 2.30 | 106.0 to 120.1 | 2.06 to 2.48 | 106.3 to 126.3 | 2.08 to 2.81 | 106.3 to 136.6 |
+| Prose | 2.07 to 2.07 | 107.0 to 107.4 | 2.07 to 2.10 | 107.0 to 108.0 | 2.08 to 2.12 | 107.2 to 108.4 |
+| Prose, edited | 2.53 to 2.91 | 134.2 to 156.9 | 2.93 to 3.77 | 148.4 to 189.1 | 3.84 to 6.74 | 177.4 to 282.4 |
+| Geometric mean | | 127.5 | | 138.7 | | 162.6 |
 
 ### 4.3 At the acceptance of M2's bench prompt
 
@@ -267,15 +283,15 @@ There the MTP drafter held 52.1 % of its first drafts and 43.4 % of the second o
 
 | Kind of text | K ≤ 3: tokens per step | tok/s | Δ against MTP alone | K ≤ 7: tokens per step | tok/s | Δ against MTP alone |
 |---|---:|---:|---:|---:|---:|---:|
-| Code | 1.93 to 3.85 | 99.1 to 193.1 | +9.5 % to +113.3 % | 2.00 to 7.23 | 100.1 to 296.2 | +10.6 % to +227.2 % |
-| JSON | 2.44 to 2.86 | 123.8 to 143.7 | +37.1 % to +58.2 % | 2.91 to 3.97 | 135.5 to 168.6 | +50.0 % to +85.6 % |
-| RAG | 1.75 to 2.18 | 91.7 to 112.5 | +1.7 % to +24.4 % | 1.76 to 2.44 | 91.7 to 120.2 | +1.7 % to +33.0 % |
-| Prose | 1.74 to 1.79 | 91.0 to 93.2 | +0.7 % to +3.0 % | 1.74 to 1.80 | 91.0 to 93.4 | +0.7 % to +3.2 % |
-| Prose, edited | 2.70 to 3.69 | 137.6 to 185.8 | +52.1 % to +105.2 % | 3.44 to 6.50 | 161.8 to 275.0 | +78.8 % to +203.7 % |
-| Geometric mean | | 126.7 | +40.2 % | | 146.4 | +61.9 % |
+| Code | 1.94 to 3.85 | 99.7 to 193.1 | +10.2 % to +113.3 % | 2.03 to 7.24 | 101.0 to 295.9 | +11.7 % to +226.9 % |
+| JSON | 2.50 to 2.96 | 126.7 to 148.7 | +40.4 % to +63.7 % | 3.03 to 4.46 | 139.1 to 190.7 | +54.0 % to +109.9 % |
+| RAG | 1.76 to 2.18 | 92.0 to 112.7 | +2.1 % to +24.6 % | 1.77 to 2.45 | 92.0 to 120.5 | +2.0 % to +33.3 % |
+| Prose | 1.74 to 1.80 | 91.1 to 93.9 | +0.8 % to +3.7 % | 1.74 to 1.82 | 91.2 to 94.3 | +0.9 % to +4.2 % |
+| Prose, edited | 2.71 to 3.69 | 138.2 to 185.7 | +52.7 % to +105.1 % | 3.47 to 6.51 | 162.6 to 274.9 | +79.7 % to +203.6 % |
+| Geometric mean | | 128.7 | +42.4 % | | 150.1 | +66.0 % |
 
-The gate comes to 122.8 and 141.3 tok/s in the geometric mean. In one scenario it is ahead of the hybrid
-drafter: `json-records` with K ≤ 7, 169.4 against 168.6.
+The gate comes to 122.9 and 141.4 tok/s in the geometric mean, and is behind the hybrid drafter in every
+scenario.
 
 ### 4.4 With other tokenizers
 
@@ -284,31 +300,340 @@ drafter's tok/s `[ESTIMATE]`:
 
 | Tokenizer | Code | JSON | RAG | Prose | Prose, edited | tok/s, K ≤ 3 | tok/s, K ≤ 7 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `pieces` | 1.46 to 6.80 | 2.22 to 3.33 | 1.16 to 1.66 | 1.06 to 1.21 | 2.55 to 5.81 | 136.1 | 157.3 |
-| `tekken` | 1.50 to 6.86 | 2.31 to 3.64 | 1.20 to 1.69 | 1.08 to 1.24 | 2.62 to 5.88 | 137.3 | 159.4 |
-| `tiny` | 2.71 to 7.38 | 3.71 to 5.19 | 1.82 to 2.12 | 1.40 to 1.79 | 3.61 to 6.60 | 148.6 | 181.1 |
+| `pieces` | 1.46 to 6.80 | 2.22 to 3.33 | 1.16 to 1.66 | 1.06 to 1.21 | 2.55 to 5.81 | 137.5 | 160.5 |
+| `tekken` | 1.50 to 6.86 | 2.31 to 3.64 | 1.20 to 1.69 | 1.08 to 1.24 | 2.62 to 5.88 | 138.7 | 162.6 |
+| `tiny` | 2.67 to 7.37 | 3.68 to 5.17 | 1.81 to 2.12 | 1.40 to 1.79 | 3.61 to 6.59 | 149.2 | 182.3 |
 
 `pieces` comes within 1.3 % of the real vocabulary, so it will do where the checkpoint's file is not at hand.
 `tiny` splits the same text into 2.4 to 3.6 times as many tokens, so its copies are longer. Its figures are
 an upper bracket, not a throughput.
 
-## 5. What this says, and what it does not
+## 5. Tuning the lookup drafter
+
+Every figure of this section is a geometric mean over the 17 scenarios, from `tune_lookup`. Tokens per step "at
+every match" say what a setting finds, tokens per second of the hybrid drafter what that is worth beside the
+simulated MTP drafter.
+
+### 5.1 The hash index or a suffix automaton
+
+A suffix automaton holds every substring of the text, so it knows the longest match of any length after every
+token ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §3.5). The hash index looks up the last tokens in tables of n-grams
+and examines a few of the places they lead to. It could miss the longest match. Drafting at every match of two
+tokens or more `[MEASURED-CPU-REPLAY]`:
+
+| What is copied | Tokens per step, K ≤ 3 | K ≤ 7 |
+|---|---:|---:|
+| Index: the most recent of the longest matches | 1.994 | 2.485 |
+| Index: what most of the longest matches were followed by | 1.995 | 2.486 |
+| Automaton: the most recent of the longest matches | 1.994 | 2.486 |
+| Automaton: the first of the longest matches | 1.978 | 2.464 |
+
+- **The automaton gains nothing.** The index's match is as long as the automaton's, up to the 64 tokens the
+  index measures, at 99.57 % of the 6,098,211 positions of the emitted text. With 32 occurrences examined per
+  order instead of 8 it is 99.93 %.
+- **Among equally long matches the most recent is the one to copy from.** The first is 0.8 % to 0.9 % worse. What
+  most of them were followed by is no better than the most recent.
+- **The automaton costs more.** It takes 108 B per token against 40. It cannot forget its oldest tokens. A push
+  has no bound: tens to hundreds of µs in the worst cases of [V2_SPEC_TREE.md](V2_SPEC_TREE.md) §9, where the
+  index takes under 0.1. And it knows one occurrence, not how many agree on what comes next, which is part of
+  what a draft is weighed by (§5.4).
+
+So the index stays, and the automaton serves to check it (`src/automaton.rs`).
+
+### 5.2 n-gram orders, and the shortest match
+
+| Orders | Bytes | Every match, K ≤ 3: tokens per step `[MEASURED-CPU-REPLAY]` | K ≤ 7 | Hybrid, K ≤ 3: tok/s `[ESTIMATE]` | K ≤ 7 |
+|---|---:|---:|---:|---:|---:|
+| 1, 2, 4, 8 | 3,407,872 | 2.135 | 2.712 | 138.7 | 162.6 |
+| **1, 2, 4** | 2,621,440 | 2.135 | 2.712 | 138.7 | 162.6 |
+| 1, 3, 8 | 2,621,440 | 2.130 | 2.704 | 138.8 | 162.7 |
+| 2, 4, 8 | 2,621,440 | 1.994 | 2.485 | 138.0 | 161.5 |
+| 2, 4, 8, 16 | 3,407,872 | 1.994 | 2.485 | 138.0 | 161.5 |
+| 2 | 1,048,576 | 1.994 | 2.484 | 138.0 | 161.6 |
+| 3, 5, 8 | 2,621,440 | 1.869 | 2.279 | 137.3 | 160.0 |
+| 4, 8 | 1,835,008 | 1.780 | 2.141 | 136.7 | 158.8 |
+| 8 | 1,048,576 | 1.587 | 1.846 | 133.8 | 153.8 |
+
+- **Single tokens are worth matching** to a drafter that weighs its drafts: 0.5 % and 0.7 % against starting at
+  two tokens. The three sets that start at 1 are within 0.1 tok/s of each other.
+- **A fourth order finds nothing.** A search compares every occurrence it examines token by token, so a longer
+  order only decides which ones it looks at first. Orders 1, 2 and 4 do what 1, 2, 4 and 8 do in 2.6 MB instead
+  of 3.4 MB. They are the default; before it was 2, 4 and 8.
+- **Starting at 4 or 8 tokens loses** 1.4 % and 3.5 % with K ≤ 3, 2.3 % and 5.4 % with K ≤ 7.
+
+A drafter that does not weigh its drafts needs a threshold instead. `LookupDrafter` with the fixed policy, every
+window as deep as it may be, beside the MTP drafter at its mean:
+
+| Shortest match | K ≤ 3: tokens per step `[MEASURED-CPU-REPLAY]` | tok/s `[ESTIMATE]` | K ≤ 7: tokens per step | tok/s |
+|---:|---:|---:|---:|---:|
+| 1 | 2.135 | 111.5 | 2.712 | 117.0 |
+| 2 | 1.994 | 121.1 | 2.485 | 133.6 |
+| 3 | 1.867 | 129.0 | 2.277 | 146.0 |
+| 4 | 1.780 | 131.8 | 2.141 | 150.9 |
+| 6 | 1.658 | 131.7 | 1.956 | 151.1 |
+| 8 | 1.587 | 131.0 | 1.846 | 149.4 |
+| 12 | 1.494 | 128.6 | 1.706 | 145.0 |
+
+Four to six tokens are best, and come close to the gate, which weighs drafts by the length of the match (132.6
+and 152.7). `LookupDrafter` keeps its threshold of 2 (`with_min_match` sets another): the engine's tests hold it
+to its drafts, and the hybrid drafter is ahead of it at any threshold.
+
+### 5.3 How far a search goes
+
+| Occurrences per order | Examined per search `[MEASURED-CPU-REPLAY]` | Hybrid, K ≤ 3: tok/s `[ESTIMATE]` | K ≤ 7 |
+|---:|---:|---:|---:|
+| 1 | 0.72 | 138.0 | 161.0 |
+| 2 | 1.23 | 138.5 | 162.3 |
+| 4 | 2.00 | 138.7 | 162.6 |
+| 8 | 3.11 | 138.7 | 162.6 |
+| 16 | 4.62 | 138.7 | 162.6 |
+| 32 | 6.52 | 138.7 | 162.5 |
+| 1,024 | 14.57 | 138.7 | 162.5 |
+
+Four occurrences per order find what there is to find; the default of 8 leaves a margin. The bound matters for
+the worst case, not for the mean: of a token that occurred ten thousand times it examines eight occurrences per
+order. How long a match is measured (16 to 255 tokens, 64 by default) makes no difference of 0.1 tok/s.
+
+### 5.4 What a draft is weighed by, and where its rate starts
+
+The hybrid drafter expects of every draft the acceptance that drafts of its kind had so far
+([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §3.3). Length and agreement alone, and what two more observations add:
+
+| Drafts are weighed by | Hybrid, K ≤ 3: tok/s `[ESTIMATE]` | K ≤ 7 |
+|---|---:|---:|
+| Length and agreement | 138.4 | 160.9 |
+| and the marks | 138.6 | 162.0 |
+| and copies that broke | 138.4 | 161.2 |
+| and both | 138.7 | 162.6 |
+
+- **The marks** say what became of the token a draft is copied from, when it was emitted: *copied* from an earlier
+  one, *changed* where the text left its copy, or *new*, without a match. A place that was changed is changed
+  again: behind a match of 3 or 4 tokens, with one occurrence, 0.31 of such drafts are accepted, and 0.78 of
+  those from a token that was itself copied `[MEASURED-CPU-REPLAY]`.
+- **Copies that broke** go on behind the change more often than not once a token of theirs has come back: 0.54
+  and 0.58 of the drafts from new and copied tokens are accepted. The index finds that place only where it is
+  the longest match as well.
+
+The rates are learned from the text as it goes, from a prior worth 8 drafts. Which prior matters only to a
+drafter that starts over with every request, as the drafters of a batch do (§7):
+
+| Priors | Carried over, K ≤ 3: tok/s `[ESTIMATE]` | K ≤ 7 | Every request afresh, K ≤ 3 | K ≤ 7 |
+|---|---:|---:|---:|---:|
+| By the length of the match alone | 138.7 | 162.8 | 136.9 | 159.5 |
+| The rates of this corpus, as built | 138.7 | 162.6 | 138.3 | 161.8 |
+| Its rates on the other kinds of text | 138.7 | 162.6 | 138.2 | 161.6 |
+
+Fitted without the kind of text they are used on, the priors do as well, so they are not fitted to this corpus in
+particular. As built they were counted with 32 occurrences examined per order. Counted with today's 8 they would
+move no scenario by more than 0.2 tok/s, so they were left as they are.
+
+Acceptance by kind of draft, every scenario with the same weight, by the tokens of the match (for a copy taken up
+again, by one more than those that have come back) `[MEASURED-CPU-REPLAY]`:
+
+| Earlier occurrences | Copied from a token | 1 | 2 | 3–4 | 5–8 | 9–16 | 17–32 | 33+ | Drafts |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| One occurrence, or a later draft | new | 0.34 | 0.47 | 0.65 | 0.79 | 0.88 | 0.92 | 0.98 | 1,702,782 |
+| One occurrence, or a later draft | copied | – | 0.67 | 0.78 | 0.87 | 0.94 | 0.96 | 0.98 | 1,331,613 |
+| One occurrence, or a later draft | changed | – | 0.22 | 0.31 | 0.46 | 0.64 | 0.75 | 0.92 | 893,518 |
+| Unanimous | new | 0.78 | – | 0.82 | 0.88 | 0.93 | 0.98 | 0.99 | 66,301 |
+| Unanimous | copied | 0.57 | 0.69 | 0.81 | 0.93 | 0.97 | 0.99 | 1.00 | 246,686 |
+| Unanimous | changed | 0.74 | 0.56 | 0.75 | 0.71 | 0.80 | 0.85 | 1.00 | 1,281 |
+| Majority | new | 0.30 | – | 0.37 | 0.62 | 0.84 | 0.94 | 0.97 | 116,459 |
+| Majority | copied | 0.29 | 0.35 | 0.53 | 0.75 | 0.88 | 0.94 | 0.98 | 165,559 |
+| Majority | changed | 0.22 | 0.18 | 0.31 | 0.50 | 0.68 | 0.79 | 0.96 | 100,247 |
+| Minority | new | 0.12 | – | 0.30 | 0.47 | 0.75 | 0.93 | 0.99 | 287,473 |
+| Minority | copied | 0.11 | 0.17 | 0.32 | 0.55 | 0.78 | 0.87 | 0.97 | 155,633 |
+| Minority | changed | 0.07 | 0.11 | 0.18 | 0.37 | 0.62 | 0.76 | 0.93 | 398,050 |
+| Right behind the token that broke a copy | new | 0.18 | | | | | | | 137,810 |
+| Right behind the token that broke a copy | copied | 0.23 | | | | | | | 110,468 |
+| Right behind the token that broke a copy | changed | 0.22 | | | | | | | 81,725 |
+| Copy taken up again | new | – | 0.54 | 0.57 | 0.59 | 0.85 | 0.40 | – | 23,928 |
+| Copy taken up again | copied | – | 0.58 | 0.67 | 0.83 | 0.93 | 0.93 | – | 22,124 |
+| Copy taken up again | changed | – | 0.28 | 0.39 | 0.38 | 0.51 | 0.59 | – | 15,285 |
+
+## 6. Shapes of a window
+
+A sequence can offer several chains at once: behind its longest match, in a copy that broke, behind another
+occurrence of the same suffix, and from the MTP drafter. §4 runs the best of them. Two other shapes
+([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §4.5) make more of the rest:
+
+- **Joined**: one chain of all that the drafts at hand agree on. It can start with the MTP drafts and go on with
+  lookup drafts, and takes the word of the surer one where they say the same. It runs on any backend once the host
+  is told the MTP drafts.
+- **Trees**: branches too, where another chain goes on differently, each priced with the row and the jump it
+  costs. They need tree kernels ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.2).
+
+A branch pays only where the first guess is wrong and the second is right. How often that is, by the tokens that
+speak for the second guess `[MEASURED-CPU-REPLAY]`:
+
+| Second guess | At large | 1 | 2 | 3–4 | 5–8 | 9–16 | 17–32 | All lengths | Seen |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| The longest match | 0.13 | 0.18 | 0.21 | 0.29 | 0.43 | 0.55 | 0.59 | 0.22 | 75,734 |
+| A copy that broke | 0.12 | 0.21 | 0.38 | 0.49 | 0.45 | 0.57 | 0.43 | 0.25 | 140,392 |
+| Another occurrence of the suffix | 0.06 | 0.11 | 0.15 | 0.20 | 0.28 | 0.28 | 0.32 | 0.13 | 972,535 |
+
+It is right in 13 % to 25 % of the cases: where a copy breaks, the text tends to be new. The next table has what
+the shapes are worth beside the simulated MTP drafter `[ESTIMATE]`, whose wrong drafts are never the ones the
+lookup drafter makes. That favours a second guess.
+
+| Kind of text | K ≤ 3: chains | Joined | Trees | Branch, saved by it | K ≤ 7: chains | Joined | Trees | Branch, saved by it |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Code | 151.1 | 151.6 (+0.3 %) | 151.7 (+0.4 %) | 2 %, 27 % | 188.4 | 189.4 (+0.6 %) | 190.0 (+0.9 %) | 10 %, 37 % |
+| JSON | 145.6 | 146.1 (+0.4 %) | 146.2 (+0.4 %) | 2 %, 29 % | 171.7 | 172.8 (+0.7 %) | 173.2 (+0.9 %) | 14 %, 28 % |
+| RAG | 113.0 | 113.4 (+0.3 %) | 113.6 (+0.5 %) | 10 %, 26 % | 116.1 | 116.7 (+0.5 %) | 117.3 (+1.0 %) | 23 %, 34 % |
+| Prose | 107.5 | 107.7 (+0.2 %) | 107.8 (+0.3 %) | 10 %, 26 % | 107.8 | 108.2 (+0.3 %) | 108.3 (+0.5 %) | 23 %, 31 % |
+| Prose, edited | 167.5 | 167.8 (+0.2 %) | 167.9 (+0.2 %) | 1 %, 37 % | 223.8 | 224.6 (+0.4 %) | 225.1 (+0.6 %) | 4 %, 44 % |
+| **All** | 138.7 | 139.1 (+0.3 %) | 139.2 (+0.4 %) | 4 %, 28 % | 162.6 | 163.4 (+0.5 %) | 163.9 (+0.8 %) | 14 %, 35 % |
+
+"Branch, saved by it" is the share of the windows of host drafts that branch, and of those the share in which the
+branch held and the first chain did not.
+
+- **Most of the gain needs no branch.** Joined chains have 0.3 % and 0.5 % of the 0.4 % and 0.8 % of trees. The
+  figures are the same over six sets of draws, to 0.1 points.
+- **Without the MTP drafter there is nothing to gain**: joined chains make what chains do, and trees 0.1 % less
+  with K ≤ 3 and 0.3 % less with K ≤ 7. The branches that looked worth their rows were not.
+- **Free jumps change nothing**: at 0 instead of 0.11 ms per row that does not follow its parent, the gains are
+  the same to 0.1 points. It is acceptance that is missing, not speed.
+
+This is no case for tree kernels. For [ADR-012](ADRs/ADR-012-200tps-c1-roofline-and-rd-plan.md) E-S4 it is the
+estimate to beat: a real MTP drafter's errors have to fall where the lookup drafter is right more often than
+these do.
+
+## 7. Batches
+
+### 7.1 What is replayed
+
+Concurrent streams, each with a request of its own and all of them in every step (`replay_batch`). A stream whose
+request ends takes the next one at once. Steps are counted while every stream is busy; prefill is left out. The
+requests are those of §2.4, one of every scenario in turn, cut at 384 emitted tokens: 408 of them, or 160 to 162
+of one kind of text. A drafter starts over with every request, as the pool gives it out
+([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.6).
+
+| In the tables | Who picks the windows |
+|---|---|
+| MTP, K = 2 and K = 1 | Main's loop: every stream verifies the MTP drafts at hand, two or one, and as many are made for the next step. |
+| Uncoordinated | Every stream's hybrid drafter fills its window as it does when it is alone, up to 7 drafts. A program pads its windows to the deepest. |
+| Uniform | The coordinator, with programs whose windows are all as deep, as main builds them. |
+| Ragged | The coordinator, with programs that hold the rows their windows ask for and no padding. No kernel does this today. |
+
+Programs hold up to 8 entries and 24 rows, main's bounds, and windows of up to 8 rows. A step's time is that of
+one of two models `[ESTIMATE]`:
+
+- **The step model** of §2.2, with rows of other streams for those of one window. A program reads the trunk's
+  weights once.
+- **The device's line**: 11.5 ms for a pass over the weights and 1.7 ms for every row, MTP drafts and the state of
+  an entry as in the step model. It goes through what main measured: 18.45 ms per step at c1 (`b809f2a`), 234 to
+  236 tok/s at c4 and 288 to 292 at c8 (`20abb17`), all with two MTP drafts, taken to emit 2.054 tokens per step
+  `[ASSUMPTION]`. A row costs more than in the step model, so drafts have to be better to pay.
+
+### 7.2 All kinds of text
+
+Tokens per second of all streams together, with the difference from the better of the two MTP columns. On the step
+model `[ESTIMATE]`:
+
+| Streams | MTP, K = 2 | MTP, K = 1 | Uncoordinated | Uniform | Ragged |
+|---|---:|---:|---:|---:|---:|
+| 1 | 106.3 | 98.0 | 152.8 | 155.4 (+46.2 %) | 155.4 (+46.2 %) |
+| 2 | 171.4 | 162.8 | 231.5 | 235.9 (+37.6 %) | 245.6 (+43.2 %) |
+| 4 | 268.2 | 256.5 | 261.7 | 343.4 (+28.0 %) | 380.5 (+41.9 %) |
+| 8 | 429.1 | 400.5 | 280.5 | 493.6 (+15.0 %) | 553.9 (+29.1 %) |
+| 16 | 429.2 | 400.5 | 280.8 | 506.1 (+17.9 %) | 549.8 (+28.1 %) |
+
+On the device's line `[ESTIMATE]`:
+
+| Streams | MTP, K = 2 | MTP, K = 1 | Uncoordinated | Uniform | Ragged |
+|---|---:|---:|---:|---:|---:|
+| 1 | 111.3 | 103.8 | 155.0 | 158.0 (+42.0 %) | 158.0 (+42.0 %) |
+| 2 | 171.0 | 168.5 | 203.6 | 214.2 (+25.2 %) | 230.9 (+35.0 %) |
+| 4 | 234.6 | 245.2 | 209.4 | 279.1 (+13.8 %) | 311.1 (+26.9 %) |
+| 8 | 289.6 | 318.4 | 217.0 | 347.9 (+9.2 %) | 376.7 (+18.3 %) |
+| 16 | 289.6 | 318.5 | 216.1 | 359.3 (+12.8 %) | 376.1 (+18.1 %) |
+
+What the coordinator's steps run, on the device's line `[ESTIMATE]`:
+
+| Streams | Packing | Step, ms | With MTP, K = 2 | Tokens per stream | Programs | Rows per stream | Windows of lookup drafts | Accepted | MTP drafts accepted |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | uniform | 20.3 | 18.4 | 3.20 | 1.00 | 4.23 | 38 % | 78 % | 50 % |
+| 1 | ragged | 20.3 | 18.4 | 3.20 | 1.00 | 4.23 | 38 % | 78 % | 50 % |
+| 2 | uniform | 24.1 | 24.0 | 2.58 | 1.00 | 3.28 | 48 % | 77 % | 56 % |
+| 2 | ragged | 25.1 | 24.0 | 2.90 | 1.00 | 3.56 | 40 % | 83 % | 55 % |
+| 4 | uniform | 30.4 | 34.9 | 2.12 | 1.00 | 2.51 | 54 % | 85 % | 60 % |
+| 4 | ragged | 34.2 | 34.9 | 2.66 | 1.00 | 3.07 | 42 % | 88 % | 60 % |
+| 8 | uniform | 42.9 | 56.6 | 1.86 | 1.01 | 2.10 | 58 % | 92 % | 59 % |
+| 8 | ragged | 50.6 | 56.6 | 2.38 | 1.00 | 2.67 | 42 % | 92 % | 59 % |
+| 16 | uniform | 93.6 | 113.3 | 2.10 | 2.00 | 2.39 | 54 % | 89 % | 60 % |
+| 16 | ragged | 100.1 | 113.3 | 2.35 | 2.00 | 2.63 | 42 % | 92 % | 59 % |
+
+- **Alone, a stream gains most** (42 % to 46 %): its drafts share a pass over the weights that a batch shares
+  already.
+- **Uncoordinated drafters lose to MTP drafts from four streams on**, by 2 % and 15 % at 4 and by 35 % and 32 %
+  at 8 (step model, device's line). A program pads its windows to the deepest, so a stream with 7 drafts leaves
+  its program room for two others.
+- **From four streams on no stream waits longer for its next tokens.** At 8 a step takes 42.9 ms with uniform
+  windows and 50.6 ms with ragged ones, against 56.6 ms with two MTP drafts for everyone.
+- **Streams beyond a program take another one**: 16 streams need two passes over the weights and make hardly
+  more than 8.
+- **One MTP draft may beat two in a batch.** On the device's line K = 1 makes 4.5 % more than K = 2 at 4 streams
+  and 9.9 % more at 8; on the step model it makes 4 % and 7 % less. Main can tell which: K is the request's.
+
+Over six sets of draws (`--seed`) the differences move by 0.3 points (1σ) or less over all text, and by less than
+0.5 for any kind of it.
+
+### 7.3 By kind of text
+
+Eight streams, all of one kind, against the better of the two MTP columns `[ESTIMATE]`:
+
+| Kind of text | Step model: MTP | Uniform | Ragged | Device's line: MTP | Uniform | Ragged |
+|---|---:|---:|---:|---:|---:|---:|
+| Code | 430.5 | 516.5 (+20.0 %) | 593.5 (+37.9 %) | 318.9 | 359.0 (+12.6 %) | 399.3 (+25.2 %) |
+| JSON | 430.5 | 517.0 (+20.1 %) | 554.4 (+28.8 %) | 319.2 | 353.6 (+10.8 %) | 372.6 (+16.7 %) |
+| RAG | 427.3 | 445.5 (+4.3 %) | 457.9 (+7.2 %) | 318.7 | 326.6 (+2.5 %) | 333.9 (+4.8 %) |
+| Prose | 430.8 | 432.7 (+0.4 %) | 432.8 (+0.5 %) | 318.5 | 319.8 (+0.4 %) | 320.4 (+0.6 %) |
+| Prose, edited | 429.3 | 575.6 (+34.1 %) | 627.7 (+46.2 %) | 318.3 | 387.2 (+21.7 %) | 424.8 (+33.5 %) |
+
+### 7.4 What the backend's bounds are worth
+
+Tokens per second `[ESTIMATE]`. "As above" is 8 entries, 24 rows and windows of up to 8; each other column changes
+one of the three.
+
+| Streams | Packing | Step model: as above | Windows of 4 rows | Any number of rows | 16 entries | Device's line: as above | Windows of 4 rows | Any number of rows | 16 entries |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4 | uniform | 343.4 | 322.9 | 343.1 | 343.4 | 279.1 | 277.7 | 279.0 | 279.1 |
+| 4 | ragged | 380.5 | 338.8 | 380.3 | 380.5 | 311.1 | 298.1 | 311.1 | 311.1 |
+| 8 | uniform | 493.6 | 493.6 | 493.9 | 493.6 | 347.9 | 347.8 | 347.9 | 347.9 |
+| 8 | ragged | 553.9 | 532.0 | 553.5 | 553.9 | 376.7 | 370.3 | 376.8 | 376.7 |
+| 16 | uniform | 506.1 | 506.1 | 506.0 | 554.1 | 359.3 | 359.5 | 359.1 | 385.9 |
+| 16 | ragged | 549.8 | 531.7 | 550.1 | 593.9 | 376.1 | 370.5 | 376.2 | 417.9 |
+
+- **Windows of 4 rows are enough for a batch.** With uniform programs they cost 6 % and 0.5 % at 4 streams, and
+  nothing at 8 and 16, where a program has three rows for each of its entries anyway. That is what the kernels
+  compute exactly today.
+- **More than 24 rows are worth nothing**, since they take another pass over the weights.
+- **Ragged programs** would add 11 % to uniform ones at 4 streams and 8 % to 12 % at 8.
+- **16 entries** would add 7 % to 11 % at 16 streams.
+
+## 8. What this says, and what it does not
 
 **What it says:**
 
 - **Lookup drafts need a price.** Drafted at every match, they cost new code 17 % to 20 % and prose 23 % to 29 %
   against the MTP drafter alone, because a lookup window takes the step away from the MTP drafter `[ESTIMATE]`.
-  The hybrid drafter gives those steps back: it runs lookup drafts in 1.2 % to 6.4 % of the steps of prose and
-  in 17 % to 19 % of those of new code (K ≤ 7).
-- **Match length is the signal.** Conditional acceptance is 0.21 to 0.91 behind a match of 2 tokens and 0.88 to
-  1.00 beyond 32, where there is one. It falls again with the length where text comes from a template: from 0.95
-  at 5–8 tokens to 0.80 at 17–32 in `code-tests`, where a repeat of the template reaches the next function's
-  name. On new text a draft at depth 7 is accepted 0.05 to 0.06 (code) and 0.01 (prose) of the time.
+  The hybrid drafter gives those steps back: it runs lookup drafts in 1.9 % to 9.9 % of the steps of prose and
+  in 21 % to 24 % of those of new code (K ≤ 7).
+- **Match length is the first signal.** Conditional acceptance is 0.21 to 0.91 behind a match of 2 tokens and
+  0.88 to 1.00 beyond 32, where there is one. It falls again with the length where text comes from a template:
+  from 0.95 at 5–8 tokens to 0.80 at 17–32 in `code-tests`, where a repeat of the template reaches the next
+  function's name. On new text a draft at depth 7 is accepted 0.05 to 0.06 (code) and 0.01 (prose) of the time.
+- **What became of the source is the second.** A token at which a copy was left before is the worse source at
+  every length: 0.22 against 0.67 for one that was copied behind 2 tokens, 0.64 against 0.94 behind 9 to 16
+  (§5.4).
 - **Files of the same directory barely help.** They raise the tokens per step on new code by 0.10 (1.502 to
-  1.601, K ≤ 7). More positions have a match (70.3 % against 61.0 %), but the matches are no better (55.5 %
-  right against 56.9 %).
-- **The output format matters.** The commits written as whole files run at 258.7 tok/s, as search-and-replace
-  blocks at 165.9 (K ≤ 7). The blocks still finish first: they take 0.29 of the tokens.
+  1.602, K ≤ 7). More positions have a match (94.4 % against 88.8 %), but the matches are hardly better
+  (48.0 % right against 47.4 %).
+- **The output format matters.** The commits written as whole files run at 258.4 tok/s, as search-and-replace
+  blocks at 166.8 (K ≤ 7). The blocks still finish first: they take 0.29 of the tokens.
+- **In a batch, rows are what streams compete for.** The same drafts are worth less beside others, and who gets
+  the rows has to be decided for all of them at once (§7).
 
 **What it does not say:**
 
@@ -319,20 +644,22 @@ an upper bracket, not a throughput.
   ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §10.3, item 1).
 - **The MTP drafter here does not read the text.** The real one is likely better where the text is predictable,
   which is where lookup drafts hold too, and worse on what is left `[ASSUMPTION]`. Then lookup gains less than
-  these tables say. Only a run on the device can tell: E-S2 of
+  these tables say, and branches and joined chains too. Only a run on the device can tell: E-S2 of
   [ADR-012](ADRs/ADR-012-200tps-c1-roofline-and-rd-plan.md).
-- **No step was timed.** M1 as built runs exact decode at 60.9 tok/s where the same step model gives 66.1
-  ([M1_NOTES.md](M1_NOTES.md)), and windows of 4 rows and the MTP block's KV rows in a step of lookup drafts
-  have never run on a device.
+- **No step of these tables was timed.** Main's step with two MTP drafts takes 18.45 ms at c1 (`b809f2a`), where
+  the step model has 19.31. Windows of 4 rows, the MTP block's KV rows in a step of lookup drafts and MTP drafts
+  on demand have not been timed on a device. The device's line of §7 rests on three measurements, all of them
+  with two MTP drafts for everyone: that a row costs 1.7 ms whoever it belongs to is what a line says, not what
+  main has measured.
 - **One repository.** 95 of its 96 non-merge commits are co-authored by a coding model, over two days, in one
   style. Another code base may repeat less.
 - **The chat turns are templated.** Their framing sentences and the edits they ask for are fixed forms, which
   flatters lookup on the template text. They show the shape of each kind of turn, not how often it occurs in a
   workload. The geometric means weigh every scenario alike for the same reason: they compare drafters, they do
-  not predict a server.
-- **c1, one Spark.** Two requests in a batch leave each K ≤ 3; TP = 2 changes every step time.
+  not predict a server. The batches of §7 mix the scenarios evenly, which no server's traffic does.
+- **One Spark.** TP = 2 changes every step time.
 
-## 6. Reproduce
+## 9. Reproduce
 
 ```text
 # §3 and §4.1, and K ≤ 3 and K ≤ 7 of §4.2
@@ -343,17 +670,27 @@ cargo run --release -p sparkplug-spec --example replay_corpus -- --rev d2bea75 -
 cargo run --release -p sparkplug-spec --example replay_corpus -- --rev d2bea75 --tekken path/to/tekken.json --k 2
 # pieces and tiny of §4.4
 cargo run --release -p sparkplug-spec --example replay_corpus -- --rev d2bea75
+# §5
+cargo run --release -p sparkplug-spec --example tune_lookup -- --rev d2bea75 --tekken path/to/tekken.json
+# §6
+cargo run --release -p sparkplug-spec --example replay_shapes -- --rev d2bea75 --tekken path/to/tekken.json
+# §7
+cargo run --release -p sparkplug-spec --example replay_batch -- --rev d2bea75 --tekken path/to/tekken.json
 ```
 
-Options:
+All four take:
 
 - `--rev REV` (default `HEAD`);
-- `--tekken PATH`: a `tekken.json`, in place of `pieces` and `tiny`;
+- `--tekken PATH`: a `tekken.json`, in place of `pieces` and `tiny`.
+
+`--seed N` draws the simulated MTP drafter anew in all but `tune_lookup`. `replay_corpus` also takes:
+
 - `--k 1..7` (default 7): the longer of the two window limits; the other is 3, or `--k` where that is less;
 - `--mtp A1,A2`: the simulated acceptance of the first MTP draft, and of the second where the first is right;
-- `--seed N`: other draws of it;
 - `--only SCENARIO`;
 - `--conversations N`: sequences of each scenario that is drawn (default 64).
 
-A run prints its tables as Markdown. It reads the corpus with `git` from the current repository and uses one
-thread: 8 to 10 s with `--tekken`, on a machine that was doing other work `[MEASURED: time]`.
+The other three take `--threads N` (default 8). A run prints its tables as Markdown and the same ones every time.
+It reads the corpus with `git` from the current repository. `replay_corpus` uses one thread and takes 8 to 12 s
+with `--tekken`, `tune_lookup` about 20 s and the other two about 10 s, on a machine that was doing other work
+`[MEASURED: time]`.
