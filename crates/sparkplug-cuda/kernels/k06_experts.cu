@@ -991,6 +991,10 @@ static bool lines_fit(const ExpP& w1, const ExpP& w2) {
 
 template <int FMT>
 SpkStatus launch_experts(SpkRt* rt, const SpkExpertArgs* a, const char* what, uint32_t line_rows) {
+  if (a->chunk_rows != 0 && a->chunk_rows < a->rows) { /* h has no slot for every route: a pass for k07_ring.cu, or an error */
+    SPK_REQUIRE(rt, FMT == X_W25, "%s: h has room for %u of %u rows", what, a->chunk_rows, a->rows);
+    return spk_expert_ring(rt, a, (char*)rt->expert_next + 4u * SPK_EXPERT_NEXT_BYTES);
+  }
   ExpP p1, p2;
   SPK_TRY(expert_stages<FMT>(rt, a, what, p1, p2));
   if (a->rows <= line_rows && lines_fit<FMT>(p1, p2)) {

@@ -186,8 +186,10 @@ extern "C" SpkStatus spk_rt_create(uint32_t flags, SpkRt** out) {
     }
   }
   if (e == cudaSuccess) {
-    e = cudaMalloc(&rt->expert_next, 4u * SPK_EXPERT_NEXT_BYTES);
-    if (e == cudaSuccess) e = cudaMemset(rt->expert_next, 0, 4u * SPK_EXPERT_NEXT_BYTES);
+    e = cudaMalloc(&rt->expert_next, 4u * SPK_EXPERT_NEXT_BYTES + SPK_EXPERT_RING_BYTES);
+    /* On a stream of the launches and waited for: nothing orders the default stream before the first of them. */
+    if (e == cudaSuccess) e = cudaMemsetAsync(rt->expert_next, 0, 4u * SPK_EXPERT_NEXT_BYTES + SPK_EXPERT_RING_BYTES, rt->stream);
+    if (e == cudaSuccess) e = cudaStreamSynchronize(rt->stream);
     if (e != cudaSuccess) {
       cudaFree(rt->expert_next);
       cudaFree(rt->linear_parts[0]);

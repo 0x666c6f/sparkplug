@@ -31,6 +31,8 @@ All notable changes to this project are documented in this file. The format is b
 
 - A float in a tool's schema or arguments that lies exactly between two shortest forms is written as Python writes
   it, so that the prompt is what the model's own template makes.
+- The counters of the experts' line kernels are zeroed on the stream of the launches, which then waits for it, and no
+  longer on the default stream, which nothing orders before the first launch.
 
 ## [0.1.0] - 2026-12-22
 

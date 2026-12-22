@@ -402,6 +402,28 @@ def gemm_words(tiles_per_warp):
     return 24 * tiles_per_warp * 16 * steps + 24 * tiles_per_warp * 8 * scales + routes * 128, routes
 
 
+RING_PLACES, RING_ROUTES, RING_STAGE = 24, 96, 19200  # k07_ring.cu: places of routes; the words a block stages
+
+
+def ring_rows(g):
+    """The rows W1's output has room for when the engine sizes it for the ring (hybrid.rs `plan_for_ring`)."""
+    return max(ceil_div(RING_PLACES * RING_ROUTES, g.top_k), STEP_ROWS)
+
+
+def expert_ring(g, rows):
+    """`spk_expert_ring` (--expert-ring): one grid runs both stages of a pass with more rows than W1's output has room
+    for. Shorter passes are K07's as before."""
+    if rows <= ring_rows(g):
+        return k07(g, rows)
+    if (g.expert_hidden, g.expert_latent) != BATCH_SHAPE:
+        raise DoesNotFit(f"K07 ring: experts [{g.expert_hidden}, {g.expert_latent}]")
+    groups = 2 * (min(g.experts, rows * g.top_k) + 1)
+    return [
+        launch("k_expert_ring", g.sm_count, 768, 4 * (RING_STAGE + 2 + groups), LINEAR_SMEM),
+        launch("k_expert_reduce", rows, 256, 4 * (g.expert_latent + 8)),
+    ]
+
+
 def expert_batch(g, rows):
     """`spk_expert_batch`: W1 in items of 64 rows, whose routes' activations a block stages whole, and W2 in items of
     128, whose activations pass through two windows of 512 columns."""
@@ -792,6 +814,7 @@ PASS = {
     "k04 every matrix": lambda g, r: [x for m in matrices(g).values() if m.name not in NOT_IN_PREFILL for x in linear(m, r, steps=False)],
     "k05 router, prefill": k05,
     "k07 W25 experts, prefill": k07,
+    "k07 through the ring": expert_ring,
     "k10 gdp, prefill": k10,
     "k11 append, prefill": lambda g, r: k11_append(g, r, from_ctl=False),
     "k11 top-k, prefill": lambda g, r: k11_topk(g, r, start=0),

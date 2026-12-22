@@ -246,7 +246,8 @@ typedef struct SpkExpertArgs {                        /* K06, K07, K08 */
   const void* a;  const void* groups;
   void* h;  void* y;  void* out;
   const void* latent_norm_weight;  float eps, clamp;
-  uint32_t rows, chunk_rows, flags;                   /* flags: bit 0 skip reduce+norm */
+  uint32_t rows, chunk_rows, flags;                   /* flags: bit 0 skip reduce+norm. chunk_rows: h has
+                                                       * chunk_rows · top_k slots; 0: one for every route */
   uint32_t top_k;                                     /* M0: routes per row */
 } SpkExpertArgs;
 

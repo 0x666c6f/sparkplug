@@ -114,4 +114,11 @@ SpkStatus expert_stages(SpkRt* rt, const SpkExpertArgs* a, const char* what, Exp
 bool spk_expert_batch_takes(const SpkExpertArgs* a);
 SpkStatus spk_expert_batch(SpkRt* rt, const SpkExpertArgs* a);
 
+/* K07 with h in a ring (k07_ring.cu), for W25 experts of [4096, 768]: the slots of h it needs, 8,192 bytes
+ * each; whether it takes a call, by its experts and by the room in its h (chunk_rows · top_k slots); the call.
+ * `state`: SPK_EXPERT_RING_BYTES of device memory that are zero between launches. */
+uint32_t spk_expert_ring_slots();
+bool spk_expert_ring_takes(const SpkExpertArgs* a);
+SpkStatus spk_expert_ring(SpkRt* rt, const SpkExpertArgs* a, void* state);
+
 #endif

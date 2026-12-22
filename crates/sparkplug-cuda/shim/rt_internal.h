@@ -47,7 +47,9 @@ struct SpkRt {
    * two launches, one buffer per lane. Device memory, SPK_LINEAR_PARTS_BYTES each. */
   void*        linear_parts[2];
   /* K06's work queues (k06_experts.cu, k_expert_line): the next item of a stage, per lane and stage,
-   * SPK_EXPERT_NEXT_BYTES apart. A stage's launch leaves the other stage's at zero. */
+   * SPK_EXPERT_NEXT_BYTES apart. A stage's launch leaves the other stage's at zero. Behind the four,
+   * the state of K07's ring (k07_ring.cu), SPK_EXPERT_RING_BYTES, zero between launches: one for both
+   * lanes, which never run two rings at once (these would share h as well). */
   void*        expert_next;
   char         err[512];
   /* SPARKPLUG_KERNEL_TRACE (rt.cpp): wall time per kernel name. */
@@ -63,6 +65,7 @@ struct SpkRt {
 };
 
 #define SPK_EXPERT_NEXT_BYTES 128
+#define SPK_EXPERT_RING_BYTES 256
 #define SPK_PICK_PARTS 64
 #define SPK_PICK_ROWS 8
 #define SPK_SCREEN_MAX_BLOCKS 1093 /* screen blocks of 60 tiles: heads up to 1,048,576 rows */

@@ -93,6 +93,7 @@ static uint32_t u() {
   if (std::scanf("%u", &v) != 1) std::exit(4);
   return v;
 }
+static uint32_t room; /* of K07's chunk_rows; 0: as many as the pass has */
 /* Nothing here is read: an address of its own for every buffer, on a page boundary. */
 static void* mem() {
   static uintptr_t at = 1ull << 32;
@@ -174,7 +175,14 @@ static SpkStatus call(SpkRt* rt, const char* op) {
     if (family == 0) a.experts.format = SPK_M2_FMT_MXFP4_W2T, a.experts.stride_bytes = codes + (uint64_t)(nm / 32) * kl;
     a.experts.bytes = a.experts.stride_bytes * e;
     a.a = mem(), a.groups = mem(), a.h = mem(), a.y = mem(), a.out = mem(), a.latent_norm_weight = mem(), a.chunk_rows = a.rows;
+    if (room && room < a.rows) a.chunk_rows = room;
     return family == 6 ? spk_k_w25_decode(rt, &a) : family == 7 ? spk_k_w25_prefill(rt, &a) : family == 8 ? spk_k_mxfp4_moe(rt, &a) : spk_m2_mxfp4_w2_sparse(rt, &a);
+  }
+  if (!std::strcmp(op, "ring")) { /* W1's output has room for so many rows */
+    room = u();
+    const SpkStatus st = call(rt, "experts");
+    room = 0;
+    return st;
   }
   if (!std::strcmp(op, "gdp")) {
     SpkGdpDecodeArgs a = {};
@@ -391,6 +399,7 @@ def prefill_calls(g, passes=(1, 3, 4, 8, 9, 15, 16, 97, 255, 256, 2047, 2049, 49
             yield linear_call(m, rows, steps=False)
         yield f"router {g.experts} {g.d_model} {g.top_k} {rows} 0", lambda r=rows: limits.k05(g, r)
         yield f"experts 7 {g.expert_hidden} {g.expert_latent} {g.experts} {rows} {g.top_k}", lambda r=rows: limits.k07(g, r)
+        yield f"ring {limits.ring_rows(g)} 7 {g.expert_hidden} {g.expert_latent} {g.experts} {rows} {g.top_k}", lambda r=rows: limits.expert_ring(g, r)
         yield f"gdp_prefill {rows} {gdp}", lambda r=rows: limits.k10(g, r)
         yield f"dsa 0 {rows} 0 0 0 {dsa}", lambda r=rows: limits.k11_append(g, r, from_ctl=False)
         for start in (0, 1000, 8192):
@@ -526,6 +535,8 @@ class Constants(unittest.TestCase):
         (limits.BATCH_ROWS, "sparkplug-cuda/kernels/k06_batch.cu", r" kBatchRows = (\d+)"),
         (limits.BATCH_ROUTES, "sparkplug-cuda/kernels/k06_batch.cu", r" kRoutes = (\d+)"),
         (limits.W2_MAX_ROWS, "sparkplug-cuda/kernels/l2_sparse_w2.cu", r"\bkMaxRows = (\d+)"),
+        (limits.RING_PLACES, "sparkplug-cuda/kernels/k07_ring.cu", r"define SPK_K07_RING (\d+)"),
+        (limits.RING_ROUTES, "sparkplug-cuda/kernels/k07_ring.cu", r" kChunk = (\d+)"),
         (limits.SMQA_DECODE_ROWS, "sparkplug-cuda/kernels/k11_dsa.cu", r" kSmqaDecodeRows = (\d+)"),
         (limits.BLOCK_SHARED, "sparkplug-cuda/kernels/k13_screen.cu", r" kRowsSmem = (\d+)"),
         (limits.SCREEN_THREADS, "sparkplug-cuda/kernels/k13_screen.cu", r" kScreenThreads = (\d+)"),
