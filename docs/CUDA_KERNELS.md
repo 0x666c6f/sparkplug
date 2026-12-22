@@ -107,10 +107,11 @@ the projections below and what M1 measures.
 - **Pinned staging buffer.** One 16 MiB `SPK_MEM_STAGING` buffer (`SPK_STAGING_BYTES`, `SpkStagingView`)
   receives a per-step record from K14 (`emit_ids`, `n_emit`, `n_acc`, flags, per slot) and host-sampler
   logits (16 rows × 262,144 × 4 B = 16 MiB); the host streams from it without a pageable copy.
-- **`--profile-kernels` (M1–M3).** A diagnostic mode that brackets every launcher with CUDA events and
-  reports the µs per family K01–K14 and per layer, plus the gap between launches. It replays the step
-  eagerly (events inside a graph would perturb what they measure) and is therefore never the measured
-  configuration of a gate; the graph's own residual comes from the step trace (ROADMAP M2 item 6).
+- **`--profile-kernels` (M1–M3, not built).** A diagnostic mode that brackets every launcher with CUDA
+  events and reports the µs per family K01–K14 and per layer, plus the gap between launches. It replays the
+  step eagerly (events inside a graph would perturb what they measure) and is therefore never the measured
+  configuration of a gate; the graph's own residual comes from the step trace (ROADMAP M2 item 6). What
+  times the launches today is in [ARCHITECTURE.md](ARCHITECTURE.md) §10.
 
 ---
 

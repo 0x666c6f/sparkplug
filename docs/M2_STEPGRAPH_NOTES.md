@@ -120,12 +120,12 @@ Host-sampler shapes (`Full`, `TargetOnly` + `DraftOnly`) are captured on first u
 
 `StepGraphs` captures a shape as `begin_graph`, `[spk_sg_begin]`, the emitter's program through the lever
 sink, `spk_sg_end`, `end_graph`, and replays it. A shape whose capture fails runs as the same launch
-list, eagerly. For the default graph that is an error unless `--allow-eager`. An error of the program
-itself is reported as such and is not mistaken for a capture failure. The CPU tests run all of this on
-`RefM2`, which records and replays launch lists exactly like a device graph (host reads, writes and syncs
-are refused inside a capture): first-use capture, the eager fallback giving the same results, padding
-leaving no trace, more than eight slots as two launches, the fast path following the draft length, B = 2
-keeping MTP, host-sampler steps as two graphs.
+list, eagerly. For the default graph that is an error unless the policy's `allow_eager` is set (the binary
+has no flag for it). An error of the program itself is reported as such and is not mistaken for a capture
+failure. The CPU tests run all of this on `RefM2`, which records and replays launch lists exactly like a
+device graph (host reads, writes and syncs are refused inside a capture): first-use capture, the eager
+fallback giving the same results, padding leaving no trace, more than eight slots as two launches, the
+fast path following the draft length, B = 2 keeping MTP, host-sampler steps as two graphs.
 
 ## 3. L1: Q2 screen for the draft head (item 7)
 

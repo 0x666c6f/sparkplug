@@ -408,8 +408,8 @@ request the tick is the **B = 1 fast path**: nothing is re-planned, the control 
 rewritten only when the resident request changes. Telemetry is recorded by the engine thread into
 lock-free atomics and a seqlock span ring (< 0.5 % overhead, [ADR-007](ADRs/ADR-007-telemetry.md)). All CUDA calls come from one thread, so no CUDA object is ever shared. The baseline pins
 its server to cores 5–9 and 15–19 (`taskset -c 5-9,15-19` `[STUDY, deploy-vllm-sanitized.json]`), the ten
-cores that report CPU part `0xd85` `[MEASURED: /proc/cpuinfo]`; `--engine-cpu N` pins the engine thread,
-default unpinned until the M2 measurement says otherwise.
+cores that report CPU part `0xd85` `[MEASURED: /proc/cpuinfo]`. sparkplug does not pin: `--engine-cpu N`,
+for the engine thread, is not built ([API_AND_CLI.md](API_AND_CLI.md) §1.4).
 
 ---
 
@@ -964,7 +964,7 @@ baseline's source: until P-12 runs, the pairing is an `[ASSUMPTION]`
 the step control block. Sampling is `GraphSampler` in greedy mode or `HostSampler`. No drafts, no screen,
 no graph. This is the configuration in which kernel parity, model parity and state invariants are
 established, because every intermediate buffer can be read back between launches and compared with the
-reference backend (`--trace-parity`).
+reference backend (`--backend shadow`, `bench --suite parity`).
 
 ### 9.3 M2 — the step graph
 
@@ -1057,7 +1057,8 @@ keep — the definition under which the restriction is exact bit for bit
 Any non-zero `SpkStatus`, or `NUMERIC_FAULT` (a kernel saw a non-finite value in logits or state), fails
 every active request with `EngineError::Device`, evicts their slots, and moves the engine to `Failed`. A
 failed capture (`SPK_E_CAPTURE`) for a non-default graph degrades that shape to eager mode and logs a
-warning; a failed capture of the default graph is fatal at start-up unless `--allow-eager` is given.
+warning. As built (§9.3), the default graph is no exception: starting does not depend on a capture, no
+warning is logged, and there is no `--allow-eager`.
 
 ---
 
@@ -1083,8 +1084,10 @@ the recording off (the `/metrics` endpoint stays, reporting `sparkplug_telemetry
 - **Client side (M0).** `sparkplug bench` measures the SSE/event inter-arrival gap p50/p95/p99/max as the
   client sees it, next to the engine's ITL, so transport stalls (Nagle, buffering) are visible; the server
   sets `TCP_NODELAY` on every accepted socket by default.
-- **OTLP (M1).** `--otlp-endpoint` (default `127.0.0.1:4317` when enabled) exports the same spans as OTLP
-  traces over gRPC; off unless given.
-- **GPU (M1–M3).** NVTX ranges are compiled into every launcher and step graph (zero overhead when no
-  profiler is attached). `--profile-kernels` brackets each kernel family K01–K14, per layer, with CUDA
-  events and reports a µs breakdown; it disables graph replay and is a diagnostic mode, never a default.
+- **OTLP (M1, not built).** `--otlp-endpoint` (default `127.0.0.1:4317` when enabled) is to export the same
+  spans as OTLP traces over gRPC; off unless given.
+- **GPU (M1–M3, not built).** NVTX ranges are to be compiled into every launcher and step graph (zero
+  overhead when no profiler is attached). `--profile-kernels` is to bracket each kernel family K01–K14, per
+  layer, with CUDA events and report a µs breakdown; it disables graph replay and is a diagnostic mode, never
+  a default. As built, two tools time the launches, with a sync after each: `bench --suite kernels` (time and
+  bytes per kernel family and weight matrix) and `SPARKPLUG_KERNEL_TRACE=1` (time per kernel, on any command).
