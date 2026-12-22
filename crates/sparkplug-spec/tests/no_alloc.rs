@@ -91,6 +91,23 @@ fn the_counter_sees_an_allocation() {
 fn a_structure_holds_the_bytes_it_reports() {
     let (_, bytes, lookup) = measured(|| LookupIndex::new(LookupConfig::default()).unwrap());
     assert_eq!((bytes, lookup.memory_bytes()), (2_621_440, 2_621_440), "65,536 tokens, three orders, two heads per token");
+    let (_, bytes, hybrid) = measured(|| HybridDrafter::new(HybridConfig::default()).unwrap());
+    assert_eq!((bytes, hybrid.memory_bytes()), (2_686_976, 2_686_976), "the index, and a mark for each of its tokens");
+    let (_, bytes, automaton) = measured(|| SuffixAutomaton::new(1 << 16, Occurrence::Newest).unwrap());
+    assert_eq!((bytes, automaton.memory_bytes()), (7_077_888, 7_077_888), "65,536 tokens");
+    for streams in [1, 8] {
+        let (_, bytes, pool) = measured(|| DrafterPool::new(streams, HybridConfig::default()).unwrap());
+        assert_eq!(bytes as usize, pool.memory_bytes());
+        let each = bytes as usize / streams - hybrid.memory_bytes();
+        assert!((3_500..4_500).contains(&each), "{each} B for a stream beside its drafter's tables");
+    }
+    for streams in [1, 8, 16] {
+        let lookup = LookupConfig { capacity: 1 << 8, ..Default::default() };
+        let pool = DrafterPool::new(streams, HybridConfig { lookup, ..Default::default() }).unwrap();
+        let pool_bytes = pool.memory_bytes();
+        let (_, bytes, c) = measured(|| Coordinator::new(pool, BatchConfig::new(streams)).unwrap());
+        assert!(bytes as usize == c.memory_bytes() - pool_bytes && bytes < 1_000 * streams as u64, "{bytes} B beside a pool of {streams}");
+    }
     let (_, bytes, builder) = measured(|| TreeBuilder::new(256));
     assert_eq!((bytes, builder.memory_bytes()), (12_716, 12_716), "256 proposals per step");
     let (_, bytes, router) = measured(|| CoRouter::new(512, 10, MAX_ROWS, 16).unwrap());

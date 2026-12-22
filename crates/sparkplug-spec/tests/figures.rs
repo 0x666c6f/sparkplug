@@ -3,7 +3,7 @@
 use sparkplug_spec::projection::{chain_tokens_per_step, Drafter, Head, Link, ModelShape, StepModel, Window, LINK, NEMOCHONK};
 use sparkplug_spec::replay::{next_token_hits, replay, synth, DraftPolicy, ReplayConfig};
 use sparkplug_spec::tree::{DraftTree, RankBy, Sources, SpkTreeWindow, TreeBuilder, TreeShape};
-use sparkplug_spec::{CoRouter, LookupConfig};
+use sparkplug_spec::{BatchConfig, BatchCosts, CoRouter, LookupConfig};
 
 const M: StepModel = StepModel::REFERENCE;
 const LOOKUP: Drafter = Drafter::None;
@@ -284,12 +284,12 @@ fn section_7_what_the_seam_costs() {
     });
     assert_eq!(bytes, [201_708, 202_708, 208_708]);
     assert_eq!(std::mem::size_of::<SpkTreeWindow>(), 1_152);
-    // The host's turn against the shortest step of §2.1 (K = 0 at TP = 2), in percent: 0.42 µs of
-    // CPU measured (§9), 3.62 µs with the verification, each with one write of the control block
+    // The host's turn against the shortest step of §2.1 (K = 0 at TP = 2), in percent: 0.40 µs of
+    // CPU measured (§9), 3.58 µs with the verification, each with one write of the control block
     // through `spk_rt_copy` (about 4 µs as built, ARCHITECTURE.md §5.2).
     let shortest = M.tp2_step_ms(&Window::chain(0), LOOKUP, Head::Screen, &LINK);
     assert_eq!(fig(shortest, 2), "9.21");
-    assert_eq!([0.42e-3 + 4e-3, 3.62e-3 + 4e-3].map(|ms| fig(100.0 * ms / shortest, 2)), ["0.05", "0.08"]);
+    assert_eq!([0.40e-3 + 4e-3, 3.58e-3 + 4e-3].map(|ms| fig(100.0 * ms / shortest, 2)), ["0.05", "0.08"]);
 }
 
 #[test]
@@ -316,6 +316,36 @@ fn section_7_5_a_fourth_row_behind_a_jump() {
         }
         assert_eq!(got, want);
     }
+}
+
+#[test]
+fn section_7_6_what_a_program_costs() {
+    let models = [BatchCosts::of(&M, Head::Screen), BatchCosts::device()];
+    // Streams, drafts per window, MTP drafts made behind it; its rows, and its ms under both.
+    let want = [
+        (1, 2, Some(2), 3, ["19.31", "18.44"]),
+        (1, 7, Some(0), 8, ["24.90", "26.09"]),
+        (3, 7, Some(0), 24, ["35.42", "53.84"]),
+        (4, 2, Some(2), 12, ["30.57", "34.95"]),
+        (4, 3, Some(0), 16, ["32.01", "40.50"]),
+        (8, 0, None, 8, ["25.02", "26.21"]),
+        (8, 1, Some(1), 16, ["32.94", "41.42"]),
+        (8, 2, Some(2), 24, ["38.22", "56.64"]),
+    ];
+    let c = BatchConfig::new(16);
+    for (streams, k, mtp, rows, ms) in want {
+        assert_eq!(streams * (1 + k), rows);
+        assert!(streams <= c.entries(k), "{streams} windows of {k} drafts in one program");
+        assert_eq!(models.map(|m| fig(m.program_ms(rows, streams, mtp), 2)), ms, "{streams} streams, {k} drafts");
+    }
+    // What a row adds: to a program of one, of 11, and of 23. The 25th opens another pass.
+    let row = |m: &BatchCosts, r: usize| fig(m.rows_ms[r] - m.rows_ms[r - 1], 2);
+    assert_eq!([2, 12, 24, 25].map(|r| row(&models[0], r)), ["1.78", "0.80", "0.37", "21.93"]);
+    assert_eq!([2, 12, 24, 25].map(|r| row(&models[1], r)), ["1.70", "1.70", "1.70", "13.20"]);
+    // The entries a program of 24 rows holds, and with that the shapes of uniform programs.
+    let entries: Vec<usize> = (0..8).map(|k| c.entries(k)).collect();
+    assert_eq!(entries, [8, 8, 8, 6, 4, 4, 3, 3]);
+    assert_eq!((entries.iter().sum::<usize>(), entries[..4].iter().sum::<usize>()), (44, 30));
 }
 
 #[test]
