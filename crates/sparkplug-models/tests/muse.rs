@@ -113,8 +113,8 @@ fn the_engine_matches_the_reference_model_and_misses_no_part_of_the_block() {
     assert!(exact < 0.15, "{exact}");
 }
 
-/// The program of each layer is its own: K16 for a global layer, the host's window for a sliding
-/// one, K15 for all of them.
+/// The program of each layer is its own: K16 for a global layer, K16 with a window for a sliding one
+/// (an operation of `backend_v3`, which this count does not see), K15 for all of them.
 #[test]
 fn global_layers_run_k16_and_sliding_layers_their_window() {
     let backend = SharedBackend::new();
@@ -132,18 +132,18 @@ fn global_layers_run_k16_and_sliding_layers_their_window() {
     assert!((5..=12).all(|k| count(&format!("K{k:02}")) == 0), "no router, no experts");
 }
 
-/// A window no context outgrows is full attention: the host's arithmetic is K16's, to the bit.
+/// A window no context outgrows is full attention: the arithmetic is K16's, to the bit.
 #[test]
 fn a_window_longer_than_the_context_is_k16() {
     let wide = convert(Variant { window: 512, ..Default::default() });
     let all_k16 = |a: &mut DenseArch| a.dims.block.as_mut().unwrap().windows.fill(None);
-    let (mut host, mut k16, mut narrow) = (Seam::new(&wide), Seam::with(&wide, all_k16), Seam::new(artifact()));
+    let (mut windows, mut k16, mut narrow) = (Seam::new(&wide), Seam::with(&wide, all_k16), Seam::new(artifact()));
     let p = prompt(41);
     let want = k16.prefill(&p);
-    assert!(same_bits(&host.prefill(&p), &want));
+    assert!(same_bits(&windows.prefill(&p), &want));
     assert!(!same_bits(&narrow.prefill(&p), &want), "a window of 8 does not see what the wide one sees");
     let draft: Vec<TokenId> = (0..12).map(|i| 30 + 7 * i).collect();
-    let (a, b) = (host.window(41, &draft, None), k16.window(41, &draft, None));
+    let (a, b) = (windows.window(41, &draft, None), k16.window(41, &draft, None));
     assert!(a.iter().zip(&b).all(|(x, y)| same_bits(x, y)));
 }
 
@@ -415,8 +415,8 @@ fn the_q2_screen_stays_off() {
     assert_eq!((t.head_steps(true), t.head_steps(false)), (0, 32));
 }
 
-/// A device has none of the four operations the block needs: a request ends with their names, not
-/// with the tokens of a model without them.
+/// A device has none of the four operations the block needs beyond K01 to K16: a request ends with
+/// their names, not with the tokens of a model without them.
 #[test]
 fn a_device_is_refused_by_the_names_of_the_kernels_it_lacks() {
     let e = open_on(artifact(), Box::new(AsDevice::new(true)), |_| ());
@@ -424,9 +424,7 @@ fn a_device_is_refused_by_the_names_of_the_kernels_it_lacks() {
     assert!(emitted_tokens(&ev).is_empty(), "{ev:?}");
     let Some(Event::Failed(e)) = ev.last() else { panic!("{ev:?}") };
     let said = e.to_string();
-    for name in ["QK-norm (K15)", "sliding window (K16)", "sigmoid gate (K03)", "softcap (K13)", "a device"] {
-        assert!(said.contains(name), "{name}: {said}");
-    }
+    assert!(said.contains("qk_norm (K15), attend_window (K16), linear_gate (K03), softcap (K13) on a device"), "{said}");
 }
 
 /// Logits that are not numbers end the request, though a softcap would make finite ones of them.
