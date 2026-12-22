@@ -43,7 +43,8 @@ fn post(rig: &Rig, way: (&'static str, bool), text: &str, tokens: u32) -> JoinHa
 fn ended_with(code: &str, (path, stream): (&str, bool), status: StatusCode, body: &str) {
     if !stream {
         let v: Value = serde_json::from_str(body).unwrap();
-        assert_eq!((status, error_code(&v).as_str()), (StatusCode::INTERNAL_SERVER_ERROR, code), "{path}: {body}");
+        let expected = if code == "shutting_down" { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::INTERNAL_SERVER_ERROR };
+        assert_eq!((status, error_code(&v).as_str()), (expected, code), "{path}: {body}");
         return;
     }
     assert!(status == StatusCode::OK && !body.contains("[DONE]"), "{path}: {status} {body}");
@@ -173,6 +174,48 @@ async fn an_engine_that_hangs_in_a_step_is_noticed_and_nobody_waits_for_it() {
     }
     // What needs no engine is still there.
     assert_eq!(call(&rig.app, get("/v1/models")).await.0, StatusCode::OK);
+}
+
+/// A server that shuts down tells those who wait at once, lets the others finish, and ends them when it has waited
+/// long enough. The engine is not stopped with them: it still has something to save, and an answer to give.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_ends_the_requests_and_not_the_engine() {
+    let (armed, count) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
+    let o = EngineOptions { slots: 6, max_concurrency: 6, pause_on: Some(launch(&armed, &count, 7)), ..Default::default() };
+    let rig = real(server_config(), o);
+    let guard = rig.state.guard().clone();
+    let ask_all = || WAYS.map(|way| (way, post(&rig, way, "hi", 900)));
+    let working = ask_all();
+    until("the first six are at work", || rig.engine.stats().admitted == 6 && rig.engine.stats().steps > 8).await;
+    let waiting = ask_all();
+    until("the others wait", || rig.engine.stats().queued == 6).await;
+    // In the middle of a step, for as long as the test looks: none of what follows is the engine's doing.
+    armed.store(true, SeqCst);
+    let gate = rig.gate.clone();
+    tokio::task::spawn_blocking(move || gate.wait_paused()).await.unwrap();
+
+    guard.close();
+    for (way, answer) in waiting {
+        let (status, body) = answer.await.unwrap();
+        ended_with("shutting_down", way, status, &body);
+    }
+    assert_eq!(health(&rig).await, (StatusCode::SERVICE_UNAVAILABLE, "draining".into()));
+    for way in WAYS {
+        let (status, body) = post(&rig, way, "hi", 3).await.unwrap();
+        ended_with("shutting_down", (way.0, false), status, &body);
+    }
+    assert!(working.iter().all(|(_, answer)| !answer.is_finished()), "they have their slots, and time");
+    assert_eq!(rig.engine.stats().active, 6);
+
+    guard.cut_off();
+    for (way, answer) in working {
+        let (status, body) = answer.await.unwrap();
+        ended_with("shutting_down", way, status, &body);
+    }
+    rig.gate.open();
+    until("the engine is idle", || rig.engine.stats().active == 0 && rig.engine.health() == Health::Ready).await;
+    assert_eq!(rig.engine.stats().failed, 0);
+    assert_eq!((rig.state.metrics().outcome(Outcome::Cancelled), rig.state.metrics().outcome(Outcome::Failed)), (12, 0));
 }
 
 /// An engine that is slow does not hang, and one that has nothing to do does not either.

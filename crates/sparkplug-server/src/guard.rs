@@ -2,15 +2,20 @@
 //!
 //! An engine that fails says so: whoever waits for it gets [`Event::Failed`], and its health is `Failed`. Two
 //! faults it cannot report. One that hangs in a call of the driver says nothing any more, and one that computes
-//! the wrong tokens believes itself healthy. Somebody else notices ([`Guard::stalled`], the self-check of the
-//! command line) and condemns the server ([`Guard::condemn`]). From then on it takes no request, and those it
-//! has end with an error in the format of their endpoint, without a word from the engine: so a generation's
-//! events go through the guard, which can end it by itself.
+//! the wrong tokens believes itself healthy. Somebody else notices ([`Guard::stalled`], [`Guard::self_check`]) and
+//! condemns the server ([`Guard::condemn`]). From then on it takes no request, and those it has end with an error
+//! in the format of their endpoint, without a word from the engine: so a generation's events go through the guard,
+//! which can end it by itself.
+//!
+//! That serves a shutdown too. An engine that is told to stop ends its requests and is gone. But it saves
+//! conversations only while it has no requests, and nobody can check what it has computed once it is gone. So the
+//! guard ends the requests ([`Guard::close`], [`Guard::cut_off`]), and leaves an engine that still answers.
 //!
 //! The guard also knows what the machine has left. Where memory is taken from the system only when it is written
 //! to, a long prompt could run the machine out of it in the middle of an answer; [`Memory`] refuses it before
 //! it starts.
 use std::cell::RefCell;
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
@@ -19,41 +24,86 @@ use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use sparkplug_core::arch::StateGeometry;
-use sparkplug_core::engine::{Engine, EngineStats, Event, GenerateRequest, Generation};
-use sparkplug_core::ids::TokenId;
+use sparkplug_core::engine::{Engine, EngineStats, Event, GenerateRequest, Generation, RequestState};
+use sparkplug_core::ids::{RequestId, TokenId};
 use sparkplug_core::telemetry::{MemInfo, ProcessMemory};
 use sparkplug_core::{EngineError, Health, Rejected};
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::Notify;
 
 use crate::errors::ENGINE_FAILED;
+use crate::selfcheck::{KnownAnswer, SelfCheck};
 use crate::{ApiError, AppState, Outcome, TokenSource};
 
 /// The engine as the server sees it. See the module.
 pub struct Guard {
     engine: Arc<Engine>,
-    verdict: Arc<Verdict>,
+    orders: Arc<Orders>,
     memory: Option<Arc<Memory>>,
+    check: SelfCheck,
 }
 
-/// Why the server may not go on, once somebody has said so.
+/// What ends requests that the engine would go on with. None of it is ever taken back.
 #[derive(Default)]
-struct Verdict {
-    why: OnceLock<String>,
-    spoken: Notify,
+struct Orders {
+    /// Why the server may not go on: all of them.
+    condemned: Order<String>,
+    /// The server shuts down: those of clients that wait for a slot.
+    closed: Order<()>,
+    /// It has waited long enough: those of clients that have one.
+    cut_off: Order<()>,
 }
 
-impl Verdict {
-    async fn spoken(&self) -> &str {
+/// Given once, and heard by everybody who waits for it, also by those who come later.
+struct Order<T> {
+    given: OnceLock<T>,
+    call: Notify,
+}
+
+impl<T> Default for Order<T> {
+    fn default() -> Order<T> {
+        Order { given: OnceLock::new(), call: Notify::new() }
+    }
+}
+
+impl<T> Order<T> {
+    fn give(&self, what: T) {
+        let _ = self.given.set(what);
+        self.call.notify_waiters();
+    }
+
+    fn get(&self) -> Option<&T> {
+        self.given.get()
+    }
+
+    async fn heard(&self) -> &T {
         loop {
-            // Registered before the look, so that a verdict between the two still wakes this.
-            let woken = self.spoken.notified();
-            if let Some(why) = self.why.get() {
-                return why;
+            // Registered before the look, so that an order between the two still wakes this.
+            let called = self.call.notified();
+            if let Some(what) = self.given.get() {
+                return what;
             }
-            woken.await;
+            called.await;
         }
     }
+}
+
+impl Orders {
+    /// Resolves when request `id` of a client has to end because the server shuts down.
+    async fn shutdown(&self, engine: &Engine, id: RequestId) {
+        self.closed.heard().await;
+        if engine.request_log(id) != [RequestState::Queued] {
+            self.cut_off.heard().await;
+        }
+    }
+}
+
+/// Whose a request is.
+pub(crate) enum Whose {
+    /// A client's, with the room it was promised where somebody counts it. It ends with the server.
+    Client(Option<Promise>),
+    /// The self-check's. It takes the memory it needs, reserve or not, and is heard for as long as the engine is.
+    SelfCheck,
 }
 
 /// Events on their way from the engine to a request, besides the ones the engine's own channel holds.
@@ -61,12 +111,22 @@ const PASSING: usize = 16;
 
 impl Guard {
     pub fn new(engine: Arc<Engine>) -> Guard {
-        Guard { engine, verdict: Arc::default(), memory: None }
+        Guard { engine, orders: Arc::default(), memory: None, check: SelfCheck::default() }
     }
 
     /// Asks `memory` before every request.
     pub fn with_memory(self, memory: Memory) -> Guard {
         Guard { memory: Some(Arc::new(memory)), ..self }
+    }
+
+    /// Checks itself with prompts whose answers are `known` ([`Guard::self_check`]). `mark` tells how far a cache is
+    /// that outlives this process; [`Guard::trusted`] gives back what it said. `None` if there is no such cache.
+    pub fn with_known_answers(self, known: Vec<KnownAnswer>, mark: impl Fn() -> Option<u64> + Send + Sync + 'static) -> Guard {
+        Guard { check: SelfCheck::new(known, Box::new(mark)), ..self }
+    }
+
+    pub(crate) fn check(&self) -> &SelfCheck {
+        &self.check
     }
 
     pub fn engine(&self) -> &Arc<Engine> {
@@ -80,25 +140,37 @@ impl Guard {
     /// The server may not go on, for the reason `why`: it takes no request from here on, and the open ones end
     /// with an error. The first reason stands. There is no way back but a new process.
     pub fn condemn(&self, why: impl Into<String>) {
-        let _ = self.verdict.why.set(why.into());
-        self.verdict.spoken.notify_waiters();
+        self.orders.condemned.give(why.into());
     }
 
     /// Why the server was condemned, if it was.
     pub fn verdict(&self) -> Option<&str> {
-        self.verdict.why.get().map(String::as_str)
+        self.orders.condemned.get().map(String::as_str)
     }
 
     /// Resolves with the reason once the server is condemned, at once if it already is.
     pub async fn condemned(&self) -> String {
-        self.verdict.spoken().await.to_owned()
+        self.orders.condemned.heard().await.to_owned()
     }
 
-    /// The engine's health, which is `Failed` too once the server is condemned.
+    /// The server shuts down: it takes no request from here on, and says so, also to those that wait for a slot.
+    /// The engine goes on with those that have one.
+    pub fn close(&self) {
+        self.orders.closed.give(());
+    }
+
+    /// Ends those that are left after [`Guard::close`], as an engine does that has to stop. This one can then save
+    /// what it knows, and be asked for a last self-check.
+    pub fn cut_off(&self) {
+        self.orders.cut_off.give(());
+    }
+
+    /// The engine's health; `Failed` too once the server is condemned, and `Draining` once it is closed.
     pub fn health(&self) -> Health {
-        match self.verdict() {
-            Some(_) => Health::Failed,
-            None => self.engine.health(),
+        match self.engine.health() {
+            _ if self.verdict().is_some() => Health::Failed,
+            Health::Ready | Health::Busy if self.orders.closed.get().is_some() => Health::Draining,
+            health => health,
         }
     }
 
@@ -127,11 +199,8 @@ impl Guard {
         }
     }
 
-    /// Hands a request to the engine, and puts the guard between the two.
+    /// Hands a request to the engine if the machine has the memory for it.
     fn take(&self, req: GenerateRequest) -> Result<Generation, Rejected> {
-        if self.verdict().is_some() {
-            return Err(Rejected::NotAccepting);
-        }
         let promise = match &self.memory {
             Some(memory) => match memory.admit(req.prompt.len(), req.max_new_tokens) {
                 Ok(promise) => Some(promise),
@@ -145,21 +214,45 @@ impl Guard {
             None => None,
         };
         why_no_place(None);
+        self.start(req, Whose::Client(promise))
+    }
+
+    /// Hands a request to the engine, and puts the guard between the two.
+    pub(crate) fn start(&self, req: GenerateRequest, whose: Whose) -> Result<Generation, Rejected> {
+        if self.verdict().is_some() {
+            return Err(Rejected::NotAccepting);
+        }
         let mut generation = self.engine.submit(req)?;
         let (to, passed_on) = tokio::sync::mpsc::channel(PASSING);
         let events = std::mem::replace(&mut generation.events, passed_on);
-        tokio::spawn(pass_on(events, to, self.verdict.clone(), promise));
+        let (goes_on, promise) = match whose {
+            Whose::Client(promise) => (false, promise),
+            Whose::SelfCheck => (true, None),
+        };
+        let (engine, orders, id) = (self.engine.clone(), self.orders.clone(), generation.id);
+        let end = async move {
+            tokio::select! {
+                biased;
+                // What is wrong is in the log. The client can only come back later.
+                _ = orders.condemned.heard() => EngineError::Device(ENGINE_FAILED.into()),
+                () = orders.shutdown(&engine, id), if !goes_on => EngineError::Stopped,
+            }
+        };
+        tokio::spawn(pass_on(events, to, end, promise));
         Ok(generation)
     }
 }
 
 impl TokenSource for Guard {
     fn submit(&self, req: GenerateRequest) -> Result<Generation, Rejected> {
+        if self.orders.closed.get().is_some() || self.verdict().is_some() {
+            return Err(Rejected::NotAccepting);
+        }
         self.take(req)
     }
 
     fn submit_predicted(&self, req: GenerateRequest, prediction: &[TokenId]) -> Result<Generation, Rejected> {
-        self.take(GenerateRequest { prediction: prediction.to_vec(), ..req })
+        self.submit(GenerateRequest { prediction: prediction.to_vec(), ..req })
     }
 
     fn ends_what_is_cancelled(&self) -> bool {
@@ -172,31 +265,32 @@ fn progress(s: &EngineStats) -> Option<[u64; 7]> {
     (s.active + s.queued > 0).then_some([s.admitted, s.prefill_passes, s.steps, s.generated_tokens, s.completed, s.cancelled, s.failed])
 }
 
-/// Passes the events of a generation on: all of them, or up to the verdict, which ends every generation.
-async fn pass_on(mut from: Receiver<Event>, to: Sender<Event>, verdict: Arc<Verdict>, mut promise: Option<Promise>) {
-    let condemned = verdict.spoken();
-    tokio::pin!(condemned);
-    loop {
-        let event = tokio::select! {
-            biased;
-            // What is wrong is in the log. The client can only come back later.
-            _ = &mut condemned => Some(Event::Failed(EngineError::Device(ENGINE_FAILED.into()))),
-            event = from.recv() => event,
-        };
-        // The channel ends without a last event if the engine's thread died: then so does this one.
-        let Some(event) = event else { return };
-        let last = matches!(event, Event::Finished { .. } | Event::Failed(_));
-        match &mut promise {
-            // Whoever comes back at the last event finds the room that this request had, as they find its slot.
-            _ if last => promise = None,
-            Some(promise) => promise.see(&event),
-            None => {}
+/// Passes the events of a generation on: all of them, or up to `end`, which says how it ends then. The engine finds
+/// its channel closed at once and cancels the request, however long the client takes to read what there is.
+async fn pass_on(mut from: Receiver<Event>, to: Sender<Event>, end: impl Future<Output = EngineError>, mut promise: Option<Promise>) {
+    let passing = async {
+        // The channel ends without a last event if the engine's thread died: then so does the other one.
+        while let Some(event) = from.recv().await {
+            let last = matches!(event, Event::Finished { .. } | Event::Failed(_));
+            match &mut promise {
+                // Whoever comes back at the last event finds the room that this request had, as they find its slot.
+                _ if last => promise = None,
+                Some(promise) => promise.see(&event),
+                None => {}
+            }
+            // Nobody is there for it any more: with the generation, the request is cancelled.
+            if to.send(event).await.is_err() || last {
+                return;
+            }
         }
-        // Nobody is there for it any more: with the generation, the request is cancelled.
-        if to.send(event).await.is_err() || last {
-            return;
-        }
-    }
+    };
+    let how = tokio::select! {
+        biased;
+        how = end => how,
+        () = passing => return,
+    };
+    drop((from, promise));
+    let _ = to.send(Event::Failed(how)).await;
 }
 
 tokio::task_local! {
@@ -337,7 +431,7 @@ impl Memory {
 }
 
 /// The room a request was given, as far as it has not taken it yet. Goes back when this is dropped.
-struct Promise {
+pub(crate) struct Promise {
     memory: Arc<Memory>,
     prompt: u64,
     answer: u64,
@@ -505,12 +599,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn events_pass_in_order_up_to_the_last_or_the_verdict() {
-        let verdict = Arc::new(Verdict::default());
+    async fn events_pass_in_order_up_to_the_last_or_the_order_to_end() {
+        let order = Arc::new(Order::default());
         let pass = |n| {
             let (engine, from) = tokio::sync::mpsc::channel(n);
             let (to, request) = tokio::sync::mpsc::channel(1);
-            (engine, request, tokio::spawn(pass_on(from, to, verdict.clone(), None)))
+            let order: Arc<Order<EngineError>> = order.clone();
+            let end = async move { order.heard().await.clone() };
+            (engine, request, tokio::spawn(pass_on(from, to, end, None)))
         };
         let (engine, mut request, passing) = pass(8);
         for event in [tokens(1), tokens(1), last()] {
@@ -529,17 +625,23 @@ mod tests {
         engine.send(tokens(1)).await.unwrap();
         passing.await.unwrap();
         assert!(engine.is_closed());
-        // The verdict ends one that is waiting for the engine, and one that comes later.
+        // The order ends one that waits for the engine, one whose client does not read, and one that comes later.
         let (_silent, mut request, passing) = pass(8);
+        let (engine, mut unread, _) = pass(8);
+        for n in 1..=3 {
+            engine.try_send(tokens(n)).unwrap();
+        }
         tokio::task::yield_now().await;
         assert!(!passing.is_finished());
-        verdict.why.set("test".into()).unwrap();
-        verdict.spoken.notify_waiters();
-        let failed = Some(Event::Failed(EngineError::Device(ENGINE_FAILED.into())));
-        assert_eq!((request.recv().await, request.recv().await), (failed.clone(), None));
+        order.give(EngineError::Stopped);
+        order.give(EngineError::Device("a second one".into()));
+        let ended = Some(Event::Failed(EngineError::Stopped));
+        assert_eq!((request.recv().await, request.recv().await), (ended.clone(), None));
+        engine.closed().await;
+        assert_eq!((unread.recv().await, unread.recv().await), (Some(tokens(1)), ended.clone()));
         let (engine, mut request, _) = pass(8);
         engine.try_send(tokens(1)).unwrap();
-        assert_eq!(request.recv().await, failed, "what the engine says does not count any more");
+        assert_eq!(request.recv().await, ended, "what the engine says does not count any more");
     }
 
     #[test]

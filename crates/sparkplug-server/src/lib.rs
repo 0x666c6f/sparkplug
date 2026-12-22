@@ -11,6 +11,7 @@
 //!   that left or stopped reading is noticed; `places`: the engine's places when it is the server that
 //!   ends an answer; `panics`: what a bug costs, and whom;
 //! - [`guard`]: a server that may not go on, an engine that hangs, and memory for the next request;
+//!   [`selfcheck`]: an engine that computes the wrong tokens;
 //! - [`errors`]: the error table (§6.9); [`metrics`]: `/metrics` (§6.8);
 //! - here: routing, bearer authentication, `/healthz` (alias `/health`), `/v1/models` and
 //!   `/v1/models/{id}`.
@@ -49,6 +50,7 @@ mod places;
 pub mod prompt;
 mod responses;
 pub mod schema;
+pub mod selfcheck;
 pub mod stop;
 pub mod template;
 mod tokenize;
@@ -59,6 +61,7 @@ pub use guard::{Guard, Memory};
 pub use metrics::{Outcome, ServerMetrics};
 pub use prompt::{Renderer, Specials};
 pub use schema::ReasoningEffort;
+pub use selfcheck::{Checked, KnownAnswer};
 pub use template::{ChatFormat, Grammar};
 
 /// `--reasoning-field`: the name of the reasoning text in responses.
@@ -418,6 +421,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/models/{*id}", get(model))
         .route("/tokenize", post(tokenize::tokenize))
         .route("/detokenize", post(tokenize::detokenize))
+        .route("/selfcheck", post(self_check))
         // Before the layer, so that this answer too is for those who have the key.
         .method_not_allowed_fallback(method_not_allowed)
         .layer(middleware::from_fn(note_caller))
@@ -540,6 +544,25 @@ async fn model(State(s): State<AppState>, id: Result<Path<String>, PathRejection
     } else {
         ApiError::model_not_found(&id, served).into_response()
     }
+}
+
+/// `POST /selfcheck`: asks the engine for the answers that are known, and waits for them.
+async fn self_check(State(s): State<AppState>) -> Response {
+    let guard = s.guard();
+    if guard.known_answers() == 0 {
+        return ApiError::no_self_check().into_response();
+    }
+    let error = match guard.self_check(1).await {
+        Checked::Passed { prompts, tokens, took } => {
+            return axum::Json(json!({"status": "passed", "prompts": prompts, "tokens": tokens, "seconds": took.as_secs_f64()})).into_response()
+        }
+        Checked::Wrong(how) => ApiError::self_check_failed(how),
+        Checked::NotRun => match guard.health() {
+            Health::Failed => ApiError::engine_failed(),
+            _ => ApiError::shutting_down(),
+        },
+    };
+    error.into_response()
 }
 
 async fn method_not_allowed(method: Method, uri: Uri) -> ApiError {

@@ -224,6 +224,13 @@ pub(crate) fn render(s: &AppState) -> String {
     p.counter("memory_refused_total", "Requests refused because the machine had no memory for their state.", memory(guard::Memory::refused));
     p.gauge("memory_promised_bytes", "What the running requests may still take of the machine's memory.", memory(guard::Memory::promised));
     p.gauge("memory_reserve_bytes", "What a request has to leave of the machine's memory; 0 where none asks for any.", memory(guard::Memory::reserve));
+    let checks = s.guard().check().tally();
+    let results = [("passed", checks.passed), ("wrong", checks.wrong)];
+    let results = results.map(|(name, n)| (format!("{{result=\"{name}\"}}"), n.to_string()));
+    p.series("self_checks_total", "counter", "Self-checks that came to a result; a wrong one ends the server.", &results);
+    p.gauge("self_check_prompts", "Prompts with known answers that a self-check asks; 0 if the server has none.", checks.prompts);
+    p.gauge("self_check_last_pass_timestamp_seconds", "When a self-check last passed, in seconds since 1970; 0 if none has.", checks.last_pass);
+    p.gauge("self_check_seconds", "What the last self-check that passed took.", checks.took.as_secs_f64());
     let c = s.connections();
     p.counter("http_connections_total", "Accepted sockets.", c.accepted.load(Relaxed));
     p.counter("http_connections_nodelay_total", "Accepted sockets with TCP_NODELAY.", c.nodelay.load(Relaxed));

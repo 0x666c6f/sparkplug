@@ -19,7 +19,7 @@ use sparkplug_core::engine::{
 };
 use sparkplug_core::ids::{RecipeId, TokenId};
 use sparkplug_core::reference::ReferenceBackend;
-use sparkplug_core::testing::{scripted_generation, CallFilter, Gate, InterposedBackend, OpenOnDrop, ScriptedGeneration};
+use sparkplug_core::testing::{scripted_generation, AfterLaunch, CallFilter, Gate, InterposedBackend, OpenOnDrop, ScriptedGeneration};
 use sparkplug_core::{ByteTokenizer, HostStatePool, ModelArch, PoolConfig, Rejected, Tokenizer};
 use sparkplug_format::{MemStore, Tekken};
 use sparkplug_server::template::{Rendered, Segment};
@@ -43,13 +43,15 @@ pub struct EngineOptions {
     pub queue_capacity: usize,
     pub pause_on: Option<CallFilter>,
     pub fail_on: Option<CallFilter>,
+    /// Sees every launch that ran, and the backend it ran on.
+    pub after: Option<AfterLaunch>,
     /// A host drafter (`Engine::open_with_drafter`).
     pub host: Option<HostDrafterFactory>,
 }
 
 impl Default for EngineOptions {
     fn default() -> Self {
-        EngineOptions { slots: 2, max_context: 1024, max_concurrency: 2, queue_capacity: 8, pause_on: None, fail_on: None, host: None }
+        EngineOptions { slots: 2, max_context: 1024, max_concurrency: 2, queue_capacity: 8, pause_on: None, fail_on: None, after: None, host: None }
     }
 }
 
@@ -77,6 +79,9 @@ pub fn engine(o: EngineOptions) -> (Arc<Engine>, Tekken, Gate) {
     }
     if let Some(f) = o.fail_on {
         backend = backend.fail_on(f);
+    }
+    if let Some(f) = o.after {
+        backend = backend.after(f);
     }
     let gate = backend.gate.clone();
     let backend: Box<dyn Backend> = Box::new(backend);

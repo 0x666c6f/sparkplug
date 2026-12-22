@@ -88,6 +88,12 @@ impl ApiError {
         ApiError::new(StatusCode::NOT_FOUND, "invalid_request_error", "not_found", "unknown path")
     }
 
+    /// 404: `POST /selfcheck` of a server that knows no answers.
+    pub fn no_self_check() -> ApiError {
+        let message = "this server has no known answers to check itself with (sparkplug serve --self-check)";
+        ApiError::new(StatusCode::NOT_FOUND, "invalid_request_error", "no_self_check", message)
+    }
+
     /// 405: the path is known, the method is not one it has. The answer's `Allow` header names those.
     pub fn method_not_allowed(method: &str, path: &str) -> ApiError {
         let message = format!("Not allowed to {method} on {path}");
@@ -133,6 +139,11 @@ impl ApiError {
         ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "device_fault", message)
     }
 
+    /// 500: the engine gives wrong answers. The server ends itself.
+    pub fn self_check_failed(how: impl Into<String>) -> ApiError {
+        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "self_check_failed", how)
+    }
+
     /// The `device_fault` of a request that finds the engine already failed, by another's fault.
     pub fn engine_failed() -> ApiError {
         ApiError::device_fault(ENGINE_FAILED)
@@ -176,7 +187,7 @@ mod tests {
 
     #[test]
     fn every_row_of_the_error_table_has_its_status_type_and_code() {
-        let rows: [(ApiError, u16, &str, &str); 17] = [
+        let rows: [(ApiError, u16, &str, &str); 19] = [
             (ApiError::invalid_json("x"), 400, "invalid_request_error", "invalid_json"),
             (ApiError::invalid_value("temperature", "x"), 400, "invalid_request_error", "invalid_value"),
             (ApiError::unsupported_parameter("response_format", "x"), 400, "invalid_request_error", "unsupported_parameter"),
@@ -185,6 +196,7 @@ mod tests {
             (ApiError::invalid_api_key(), 401, "authentication_error", "invalid_api_key"),
             (ApiError::model_not_found("gpt", &["a".into()]), 404, "invalid_request_error", "model_not_found"),
             (ApiError::not_found(), 404, "invalid_request_error", "not_found"),
+            (ApiError::no_self_check(), 404, "invalid_request_error", "no_self_check"),
             (ApiError::method_not_allowed("GET", "/v1/completions"), 405, "invalid_request_error", "method_not_supported"),
             (ApiError::request_timeout(), 408, "invalid_request_error", "request_timeout"),
             (ApiError::request_too_large(10), 413, "invalid_request_error", "request_too_large"),
@@ -192,6 +204,7 @@ mod tests {
             (ApiError::memory_full("x"), 429, "rate_limit_error", "memory_full"),
             (ApiError::internal("x"), 500, "server_error", "internal_error"),
             (ApiError::device_fault("x"), 500, "server_error", "device_fault"),
+            (ApiError::self_check_failed("x"), 500, "server_error", "self_check_failed"),
             (ApiError::not_ready(), 503, "server_error", "not_ready"),
             (ApiError::queue_timeout(), 503, "server_error", "queue_timeout"),
         ];

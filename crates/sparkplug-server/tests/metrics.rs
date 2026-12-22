@@ -15,6 +15,25 @@ const DASHBOARD: &str = include_str!("../../../deploy/observability/grafana/spar
 const RULES: &str = include_str!("../../../deploy/observability/prometheus/sparkplug.rules.yml");
 const README: &str = include_str!("../../../deploy/observability/README.md");
 
+/// What the dashboard and the rules read that `sparkplug serve` adds to the page from outside this crate: the plan
+/// of its memory, and the SSD prefix cache if it has one. That these are the names it writes is tested with the
+/// program (crates/sparkplug-cli/tests/deploy.rs).
+const OF_THE_PROGRAM: &str = "\
+# TYPE sparkplug_memory_plan_bytes gauge
+sparkplug_memory_plan_bytes{part=\"weights\"} 5
+sparkplug_memory_plan_bytes{part=\"slots\"} 4
+# TYPE sparkplug_ssd_prefix_cache_unsaved_slots gauge
+sparkplug_ssd_prefix_cache_unsaved_slots 0
+# TYPE sparkplug_ssd_prefix_cache_writes_disabled gauge
+sparkplug_ssd_prefix_cache_writes_disabled 0
+# TYPE sparkplug_ssd_prefix_cache_txns_refused_total counter
+sparkplug_ssd_prefix_cache_txns_refused_total 0
+# TYPE sparkplug_ssd_prefix_cache_spilled_bytes_total counter
+sparkplug_ssd_prefix_cache_spilled_bytes_total 0
+# TYPE sparkplug_ssd_prefix_cache_restored_bytes_total counter
+sparkplug_ssd_prefix_cache_restored_bytes_total 0
+";
+
 /// The page of the idle server after an answer with `k` drafts a step, and the answer's tokens: twelve,
 /// or fewer if the fixture ends it sooner. At temperature 0 it does so every time or never.
 async fn page_after(rig: &Rig, k: u32) -> (Page, f64) {
@@ -34,6 +53,7 @@ async fn page_after(rig: &Rig, k: u32) -> (Page, f64) {
 /// label values the code can write, whatever the fixture's engine does.
 async fn full_page() -> Page {
     let rig = real(server_config(), EngineOptions::default());
+    rig.engine.telemetry().add_source(Box::new(|page| page.push_str(OF_THE_PROGRAM)));
     page_after(&rig, 0).await;
     page_after(&rig, 2).await;
     for source in DraftSource::ALL {
@@ -272,6 +292,9 @@ impl<'a> Query<'a> {
     fn call(&mut self, name: &str) -> Result<Yields, String> {
         let by = if self.peek() == "by" { self.names_after()? } else { BTreeSet::new() };
         self.expect("(")?;
+        if name == "time" && self.accept(")") {
+            return Ok(Yields::Number);
+        }
         let mut args = vec![self.expr(1)?];
         while self.accept(",") {
             args.push(self.expr(1)?);
@@ -463,6 +486,7 @@ async fn m3_a_query_that_cannot_work_is_found() {
         ("(sparkplug_queue_depth > 1", "`)` expected"),
         ("sparkplug_queue_depth > 1)", "after the end"),
         ("sparkplug_queue_depth >", "where a value belongs"),
+        ("time(sparkplug_queue_depth)", "time does not take"),
         ("predict_linear(sparkplug_queue_depth[5m], 60)", "predict_linear does not take"),
     ] {
         let e = check(query).expect_err(query);
@@ -479,6 +503,7 @@ async fn m3_a_query_that_cannot_work_is_found() {
     );
     assert_eq!(labels("sum(1 + 2 * sparkplug_queue_depth{instance=\"$instance\"} offset 1h) or vector(0)"), "");
     assert_eq!(labels("up{job=\"sparkplug\"} == 0"), "instance job");
+    assert_eq!(labels("time() - (sparkplug_self_check_last_pass_timestamp_seconds > 0) > 60"), "instance job");
     assert_eq!(check("1 - 2 / 4"), Ok(Yields::Number));
     assert!(Query::check(&page, &[], "rate(sparkplug_requests_total[$__range])").is_err(), "a rule has no Grafana variables");
 }
