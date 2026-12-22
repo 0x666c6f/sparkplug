@@ -163,7 +163,12 @@ fn sass_uniform_lea_hazards(sass: &str) -> Vec<(String, String)> {
                 found.push((function.clone(), ins.to_string()));
             }
         }
-        narrow.retain(|r| r != dest);
+        // An instruction overwrites every register it writes, not only the one named: `.64`/`.WIDE`
+        // forms write a pair and `.128` forms (CUDA 13.5 emits `LDCU.128 UR4, c[0x0][…]`) write
+        // four consecutive registers. Forgetting the higher ones left a stale ULEA mark on, e.g.,
+        // UR5 and raised a false alarm on the next 64-bit use of UR4 (k_expert_line<0,1,3,2>).
+        let written = sass_written_registers(mnemonic, dest);
+        narrow.retain(|r| !written.contains(r));
         if mnemonic == "ULEA" && dest.starts_with("UR") {
             narrow.push(dest.to_string());
         }
@@ -177,6 +182,56 @@ fn sass_uniform_lea_hazards(sass: &str) -> Vec<(String, String)> {
         }
     }
     found
+}
+
+/// The registers an instruction writes: its destination, widened to the pair (`.64`, `.WIDE`) or
+/// quad (`.128`) the mnemonic names. Non-register destinations (predicates, memory) give one entry.
+fn sass_written_registers(mnemonic: &str, dest: &str) -> Vec<String> {
+    let width = if mnemonic.contains(".128") {
+        4
+    } else if mnemonic.contains(".64") || mnemonic.contains(".WIDE") {
+        2
+    } else {
+        1
+    };
+    let (prefix, digits) = if let Some(n) = dest.strip_prefix("UR") { ("UR", n) } else if let Some(n) = dest.strip_prefix('R') { ("R", n) } else { ("", "") };
+    match digits.parse::<u32>() {
+        Ok(n) => (n..n + width).map(|i| format!("{prefix}{i}")).collect(),
+        Err(_) => vec![dest.to_string()],
+    }
+}
+
+#[cfg(test)]
+mod sass_tests {
+    use super::*;
+
+    #[test]
+    fn ldcu_128_clears_all_four_registers() {
+        let sass = "Function : k
+        /*0010*/  ULEA UR5, UR6, UR7, 0x2 ;
+        /*0020*/  LDCU.128 UR4, c[0x0][0x380] ;
+        /*0030*/  UIADD3.64 UR8, UR4, UR10, URZ ;
+";
+        assert!(sass_uniform_lea_hazards(sass).is_empty());
+    }
+
+    #[test]
+    fn truncated_ulea_still_detected() {
+        let sass = "Function : k
+        /*0010*/  ULEA UR4, UR6, UR7, 0x2 ;
+        /*0020*/  LDG.E R2, desc[UR8][UR4.64] ;
+";
+        assert_eq!(sass_uniform_lea_hazards(sass).len(), 1);
+    }
+
+    #[test]
+    fn written_register_widths() {
+        assert_eq!(sass_written_registers("LDCU.128", "UR4"), ["UR4", "UR5", "UR6", "UR7"]);
+        assert_eq!(sass_written_registers("LDCU.64", "UR4"), ["UR4", "UR5"]);
+        assert_eq!(sass_written_registers("IMAD.WIDE.U32", "R2"), ["R2", "R3"]);
+        assert_eq!(sass_written_registers("ULEA", "UR9"), ["UR9"]);
+        assert_eq!(sass_written_registers("ISETP.GE.AND", "P0"), ["P0"]);
+    }
 }
 
 /// Disassembles a kernel object and fails the build on the uniform-LEA hazard.
