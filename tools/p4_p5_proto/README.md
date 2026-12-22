@@ -24,6 +24,7 @@ once need two such folders.
 | `kernels/k08_s2.cu`, `k08_s2.cuh`, `sparkplug_s2.h` | P5: K08 for packed scales, packing them on the device, the layout, the C interface |
 | `patches/p4-ring-hook.patch`, `patches/p5-hook.patch` | how `k06_experts.cu` calls them |
 | `patches/p4-compact.patch` | P4 by entry, behind `SPK_K06_COMPACT`: tested, not recommended |
+| `patches/s2-prefill-grid.patch` | for use with `k08-prefill-grid.patch` of lane W7-P1-PTX: the same grid with packed scales |
 | `emu/` | runs the kernels on the CPU: `transpile.py` makes C++ of a `.cu`, `cuda_emu.h` and `emu.cpp` run its threads as fibers |
 | `tests/` | the tests, one program each |
 

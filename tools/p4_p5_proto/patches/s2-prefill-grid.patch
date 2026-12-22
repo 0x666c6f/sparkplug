@@ -1,0 +1,23 @@
+K08 with packed scales, more than 8 rows: no more blocks than an SM holds at once.
+
+Only together with k08-prefill-grid.patch of lane W7-P1-PTX, which does the same to K08 without packed scales. With that
+patch and without this one a comparison of the two (gate T-1 at 16 and 24 rows, and prefill) would compare two grids.
+No bit of a result depends on the grid. Applies where the P5 patches are. Not run on a GPU.
+
+--- a/crates/sparkplug-cuda/kernels/k08_s2.cu
++++ b/crates/sparkplug-cuda/kernels/k08_s2.cu
+@@ -529,10 +529,12 @@
+ SpkStatus launch_s2_wide(SpkRt* rt, const S2P& s) {
+   constexpr uint32_t OUT = STAGE == 1 ? 64u : 16u, N = STAGE == 1 ? kMid : kLat;
+   const ExpP& p = s.e;
+-  /* The grid of launch_stage (k06_experts.cu). */
++  /* The grid of launch_stage (k06_experts.cu): no more blocks than an SM holds at once. */
+   const uint64_t worst = ((uint64_t)p.maxg + (uint64_t)p.rows * p.top_k / kWideCap) * (N / OUT);
+-  const uint32_t cap = (uint32_t)rt->sm_count * 8u;
+   const uint32_t smem = 4u * (256u + 4u * 32u * kWide * 4u + kWideCap * OUT + 2u * (p.maxg + 1u));
++  int per_sm = 0;
++  SPK_CUDA(rt, cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k_s2_wide<STAGE>, 128, smem));
++  const uint32_t cap = (uint32_t)rt->sm_count * (per_sm < 1 ? 1u : per_sm < 8 ? (uint32_t)per_sm : 8u);
+   spk_launch_alone(rt, k_s2_wide<STAGE>, (uint32_t)(worst < cap ? worst : cap), 128, smem, s);
+   return spk_launched(rt, STAGE == 1 ? "expert W1 S2" : "expert W2 S2");
+ }
