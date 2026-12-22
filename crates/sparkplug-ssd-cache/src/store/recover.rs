@@ -2,12 +2,16 @@
 //!
 //! The manifest is the only source of truth. Nothing in a log segment is read here: an entry the
 //! manifest names is kept if its segment is long enough to hold it, and proven byte for byte only
-//! when a restore reads it. Whatever no live entry covers is truncated, punched or unlinked, and
-//! the result is written as a new manifest generation before the store accepts any work.
+//! when a restore reads it. The result is written as a new manifest generation, and then whatever
+//! no live entry covers is truncated, punched or unlinked, before the store accepts any work.
 //!
-//! That makes every look at the filesystem a decision about what to delete. "Not there" and "could
-//! not look" are therefore never the same answer: an error other than `NotFound` fails the open
-//! before anything is deleted, and the next open finds everything where it was.
+//! In that order, because what is read here need not be durable: a deletion whose flush failed, or
+//! whose process was killed before it, is in the page cache and nowhere else. If its bytes went
+//! first and then the power, the manifest on the drive would still name them.
+//!
+//! Every look at the filesystem is a decision about what to delete. "Not there" and "could not
+//! look" are therefore never the same answer: an error other than `NotFound` fails the open before
+//! anything is deleted, and the next open finds everything where it was.
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
@@ -223,6 +227,21 @@ pub(crate) fn recover(vfs: &Arc<dyn Vfs>, root: &Path, ns: &Namespace, io: IoMod
     report.dropped_records = dropped + gone.len() as u64;
     debug_assert_eq!(index.check(), Ok(()));
 
+    // The result becomes a new generation; only then does anything go that it does not name.
+    let mut ids: Vec<u32> = on_disk.keys().copied().collect();
+    ids.sort_unstable();
+    next_segment = next_segment.max(ids.last().map_or(0, |last| last + 1));
+    let generation = generations.first().copied().unwrap_or(0) + 1;
+    let manifest = write_generation(vfs, &dir, ns.key(), layout, generation, next_txn, next_seq, next_segment, snapshot_ops(&index))
+        .map_err(|e| io_err("writing the manifest", e))?;
+    report.generation = generation;
+    for g in generations {
+        let _ = vfs.remove_file(&dir.join(manifest_file_name(g)));
+    }
+    for name in leftovers {
+        let _ = vfs.remove_file(&dir.join(name));
+    }
+
     // Log segments: unlink the ones nothing names; in the others keep exactly the live records.
     let mut extents: HashMap<u32, Vec<(u64, u64)>> = HashMap::new();
     for (_, n) in index.nodes() {
@@ -232,12 +251,9 @@ pub(crate) fn recover(vfs: &Arc<dyn Vfs>, root: &Path, ns: &Namespace, io: IoMod
     }
     let mut segments = HashMap::new();
     let mut dead_bytes = 0u64;
-    let mut ids: Vec<u32> = on_disk.keys().copied().collect();
-    ids.sort_unstable();
     for id in ids {
         let entry = &on_disk[&id];
         let path = dir.join(segment_file_name(id));
-        next_segment = next_segment.max(id + 1);
         let Some(live) = extents.get_mut(&id) else {
             vfs.remove_file(&path).map_err(|e| io_err("removing an orphan log segment", e))?;
             report.orphan_segments += 1;
@@ -274,18 +290,6 @@ pub(crate) fn recover(vfs: &Arc<dyn Vfs>, root: &Path, ns: &Namespace, io: IoMod
 
     let others = foreign_namespaces(vfs, root, &own);
     report.foreign_bytes = others.bytes();
-
-    // The result becomes a new generation; only then do the old one and any leftovers go.
-    let generation = generations.first().copied().unwrap_or(0) + 1;
-    let manifest = write_generation(vfs, &dir, ns.key(), layout, generation, next_txn, next_seq, next_segment, snapshot_ops(&index))
-        .map_err(|e| io_err("writing the manifest", e))?;
-    for g in generations {
-        let _ = vfs.remove_file(&dir.join(manifest_file_name(g)));
-    }
-    for name in leftovers {
-        let _ = vfs.remove_file(&dir.join(name));
-    }
-    report.generation = generation;
     let state = State { index, segments, drops: vec![], touched: vec![], prune: vec![] };
     Ok((Recovered { manifest, next_seq, next_segment, dead_bytes, foreign_counted: others.complete, lock, report }, state))
 }

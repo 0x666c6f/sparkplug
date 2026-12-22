@@ -714,6 +714,50 @@ fn a_failed_flush_is_never_retried() {
     }
 }
 
+/// The last run wrote a deletion to the manifest and its flush failed: the next open reads it from
+/// the page cache, but a power cut would take it back. The open must not reclaim a byte on its word
+/// alone, or a cut in the middle of it leaves a manifest that names records of zeros.
+#[test]
+fn an_open_reclaims_nothing_before_its_own_manifest_is_durable() {
+    let rig = Rig::new();
+    let mut config = cfg(2 * PATH + PATH / 2 + 8192);
+    config.manifest_slack_bytes = 1 << 20;
+    let (cache, _) = rig.open(config.clone());
+    let (a, b, c) = (path(1, 4), path(2, 4), path(3, 4));
+    // One log segment holds both, so that it outlives `a`: its bytes are punched out of it.
+    spill(&cache, &a, &[32]);
+    spill(&cache, &b, &[32]);
+    assert_eq!(cache.entries().iter().map(|e| e.loc.segment).collect::<std::collections::BTreeSet<_>>().len(), 1);
+    rig.sim.inject(Fault { kind: OpKind::Sync, path_contains: "MANIFEST".into(), nth: 0, error: std::io::ErrorKind::Other });
+    // `c` needs the room of `a`, whose deletion is written and not flushed.
+    spill(&cache, &c, &[32]);
+    assert!(cache.stats().writes_disabled);
+    drop(cache);
+    let left = rig.sim.image();
+    let opening = {
+        let rig = Rig { sim: SimFs::resume(&left), ..Rig::new() };
+        let (cache, _) = rig.open(config.clone());
+        assert_eq!((restored(&cache, &a), restored(&cache, &b)), (None, Some(32)), "the deletion is read back from the page cache");
+        rig.sim.ops()
+    };
+    let mut states = 0;
+    for op in 0..opening {
+        let rig = Rig { sim: SimFs::resume(&left), ..Rig::new() };
+        rig.sim.crash_at(op);
+        let _ = rig.try_open(config.clone());
+        let cut = rig.sim.crash_image().expect("the opening has that many operations");
+        for (bytes, dirs) in cut.variants(16) {
+            let rig = Rig { sim: cut.materialize(bytes, dirs), ..Rig::new() };
+            let (cache, _) = rig.open(config.clone());
+            let state = format!("power cut before operation {op} of the opening, {:?}, with {bytes:?} and {dirs:?}", cut.interrupted);
+            audit(&cache).unwrap_or_else(|e| panic!("{state}: {e}"));
+            assert_eq!(restored(&cache, &b), Some(32), "{state}");
+            states += 1;
+        }
+    }
+    assert!(states > 200, "{states} states");
+}
+
 #[test]
 fn without_hole_punching_dead_bytes_count_until_their_log_segment_goes() {
     let rig = Rig::new();

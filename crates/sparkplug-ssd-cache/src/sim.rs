@@ -294,6 +294,12 @@ impl SimFs {
         SimFs::from_tree(Tree::default())
     }
 
+    /// The filesystem of `image` as a process that starts now finds it when only the last process
+    /// went and not the power: every byte is there, and what was not flushed still is not.
+    pub fn resume(image: &CrashImage) -> SimFs {
+        SimFs::from_tree(image.tree.clone())
+    }
+
     fn from_tree(tree: Tree) -> SimFs {
         let inner = Inner {
             tree,
