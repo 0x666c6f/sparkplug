@@ -6,10 +6,12 @@ use clap::Parser;
 
 use super::report::{gate_outcome, GateOutcome, Section, Verdict, Why};
 use super::stub::{Fault, Options, Stub};
-use super::target::BENCH_PROMPT;
 use super::{decode, prefill, soak};
 use crate::cli::{BenchArgs, Cli, Command};
 use crate::fail::{IO, UNCLASSIFIED, USAGE};
+
+/// The prompt of G-D1 and G-D2.
+const C1: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/bench/baseline_c1.txt");
 
 fn args(url: &str, extra: &[&str]) -> BenchArgs {
     let mut argv = vec!["sparkplug", "bench", "--url", url];
@@ -34,13 +36,13 @@ fn count(s: &Section, key: &str) -> u64 {
 #[test]
 fn decode_over_http_times_every_pass_and_judges_the_gate_of_what_ran() {
     let stub = Stub::start(Options::default());
-    let s = decode::run(&args(&stub.url, &["--suite", "decode"]), 0.0, "decode").unwrap();
+    let s = decode::run(&args(&stub.url, &["--suite", "decode", "--prompt-file", C1]), 0.0, "decode").unwrap();
     assert_eq!(stub.completions(), 6, "one cold and five warm passes");
     assert_eq!((s.mode.as_str(), s.k), ("speculative", Some(2)), "read from /metrics and x_sparkplug");
     assert!(s.headline.contains(&format!("{} (model stub-model) · backend sparkplug, over HTTP · mode speculative · k 2", stub.url)), "{}", s.headline);
     let passes = s.body["passes"].as_array().unwrap();
     assert_eq!(passes.len(), 6);
-    let words = BENCH_PROMPT.split_whitespace().count() as u64;
+    let words = include_str!("baseline_c1.txt").split_whitespace().count() as u64;
     for p in passes {
         assert_eq!(
             (p["completion_tokens"].as_u64(), p["prompt_tokens"].as_u64(), p["tokens_counted"].as_bool()),
@@ -52,12 +54,16 @@ fn decode_over_http_times_every_pass_and_judges_the_gate_of_what_ran() {
         assert_eq!(p["finish"], "length");
     }
     assert_eq!(s.body["mean_accepted_tokens"], 2.25);
-    // K = 2 at temperature 0, five warm passes of 256 tokens: G-D1, judged.
+    // K = 2 at temperature 0, five warm passes of 256 tokens of the gate's prompt: G-D1, judged.
     assert_eq!((s.gates.len(), s.gates[0].id, s.gates[0].verdict()), (1, "G-D1", Verdict::Pass), "{}", s.gates[0].line());
     assert_eq!(gate_outcome(std::slice::from_ref(&s)), GateOutcome::Passed(1));
     // The same server at 0.6: G-D2.
-    let sampled = decode::run(&args(&stub.url, &["--suite", "decode"]), 0.6, "decode-t0.6").unwrap();
+    let sampled = decode::run(&args(&stub.url, &["--suite", "decode", "--prompt-file", C1]), 0.6, "decode-t0.6").unwrap();
     assert_eq!((sampled.name.as_str(), sampled.gates[0].id, sampled.gates[0].verdict()), ("decode-t0.6", "G-D2", Verdict::Pass));
+    // Another prompt, the built-in one: as fast, and not the gate.
+    let other = decode::run(&args(&stub.url, &["--suite", "decode"]), 0.0, "decode").unwrap();
+    assert_eq!(other.gates[0].verdict(), Verdict::NotJudged);
+    assert!(other.gates[0].line().contains("the gate's prompt is the baseline's at c1"), "{}", other.gates[0].line());
     // Fewer tokens than the protocol: the number is reported, the gate is not judged.
     let short = decode::run(&args(&stub.url, &["--suite", "decode", "--max-tokens", "16", "--passes", "1"]), 0.0, "decode").unwrap();
     assert_eq!(short.gates[0].verdict(), Verdict::NotJudged);
@@ -66,11 +72,16 @@ fn decode_over_http_times_every_pass_and_judges_the_gate_of_what_ran() {
 
 #[test]
 fn a_server_is_named_for_what_it_says_it_is() {
-    // No x_sparkplug, no /metrics: an external server, held to the K = 2 gate the baseline is compared on.
+    // No x_sparkplug, no /metrics: an external server. It is measured against the bound of the K = 2
+    // gate, as the baseline is, and passes no gate of a model and a K it does not name.
     let external = Stub::start(Options { residency: None, ..Options::default() });
-    let s = decode::run(&args(&external.url, &["--suite", "decode"]), 0.0, "decode").unwrap();
+    let s = decode::run(&args(&external.url, &["--suite", "decode", "--prompt-file", C1]), 0.0, "decode").unwrap();
     assert_eq!((s.mode.as_str(), s.k, s.target.backend.as_str(), s.target.judged), ("external", None, "external server, over HTTP", true));
-    assert_eq!((s.gates[0].id, s.gates[0].verdict()), ("G-D1", Verdict::Pass));
+    assert_eq!((s.gates[0].id, s.gates[0].verdict()), ("G-D1", Verdict::NotJudged));
+    for says in ["which model and recipe it runs", "which K it runs", "in which mode it answered", "measured: tok/s incl. TTFT, warm mean"] {
+        assert!(s.gates[0].line().contains(says), "{says:?} in {}", s.gates[0].line());
+    }
+    assert!(matches!(gate_outcome(std::slice::from_ref(&s)), GateOutcome::NotEstablished(_)));
     assert!(s.body.get("mean_accepted_tokens").is_none());
     // A sparkplug server on the reference backend: measured, never judged.
     let reference = Stub::start(Options { residency: Some("host"), mtp_k: 0, ..Options::default() });

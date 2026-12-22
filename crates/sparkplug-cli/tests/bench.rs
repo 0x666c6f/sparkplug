@@ -6,8 +6,11 @@ mod common;
 use std::path::Path;
 
 use common::stub::{Fault, Options, Stub};
-use common::{bin, code, fixture, run, s, stderr, stdout};
+use common::{bin, code, fixture, run, s, stderr, stdout, Server};
 use serde_json::Value;
+
+/// The prompt of G-D1 and G-D2, the baseline's at c1.
+const C1: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/bench/baseline_c1.txt");
 
 /// A small engine: the suites measure the harness here, not the model.
 const SMALL: [&str; 4] = ["--max-context", "1024", "--checkpoint-budget", "64MiB"];
@@ -387,7 +390,7 @@ fn bench_over_http_measures_any_openai_compatible_server() {
     let stub = Stub::start(Options { api_key: Some("sekrit-key"), ..Options::default() });
     // The key comes from the environment and stays out of the report.
     let o = bin()
-        .args(["bench", "--url", &format!("{}/v1", stub.url), "--suite", "decode", "--gate", "--report", s(&report)])
+        .args(["bench", "--url", &format!("{}/v1", stub.url), "--suite", "decode", "--prompt-file", C1, "--gate", "--report", s(&report)])
         .env("SPARKPLUG_API_KEY", "sekrit-key")
         .output()
         .unwrap();
@@ -407,14 +410,20 @@ fn bench_over_http_measures_any_openai_compatible_server() {
     );
     assert_eq!(r["artifact"]["uuid"], "00112233445566778899aabbccddeeff");
     assert_eq!(r["passes"].as_array().unwrap().len(), 6);
+    assert_eq!((r["prompt_blake3_16"].as_str(), r["prompt_source"].as_str()), (Some("c1ee811437de8471"), Some(format!("file:{C1}").as_str())));
     assert_eq!(code(&bench_url(&stub.url, "decode", &["--passes", "1"])), 2, "no key: the server's 401 is a usage error");
 
     // Every suite a client can run, in one report; a short soak leaves G-S1 open, which --gate does not let pass.
     let open = Stub::start(Options::default());
-    let all = dir.path().join("all.json");
-    let o =
-        bench_url(&open.url, "all", &["--prefill-tokens", "5960", "--passes", "5", "--duration", "1", "--max-concurrency", "4", "--report", s(&all), "--gate"]);
+    // As fast on another prompt, which is not the gate's.
+    let o = bench_url(&open.url, "decode", &["--gate"]);
     assert_eq!(code(&o), 8, "{}\n{}", stdout(&o), stderr(&o));
+    assert!(stderr(&o).contains("not established by this run") && stderr(&o).contains("baseline_c1.txt"), "{}", stderr(&o));
+    let all = dir.path().join("all.json");
+    let flags = ["--prompt-file", C1, "--prefill-tokens", "5960", "--duration", "1", "--max-concurrency", "4", "--report", s(&all), "--gate"];
+    let o = bench_url(&open.url, "all", &flags);
+    assert_eq!(code(&o), 8, "{}\n{}", stdout(&o), stderr(&o));
+    assert!(stdout(&o).contains("suite all ran decode (temperature 0 and 0.6), prefill, soak;"), "{}", stdout(&o));
     assert!(stderr(&o).contains("not established by this run") && stderr(&o).contains("gate G-S1"), "{}", stderr(&o));
     let r = json(&all);
     assert_eq!(
@@ -436,6 +445,27 @@ fn bench_over_http_measures_any_openai_compatible_server() {
     // The device suites measure a device, not a server.
     assert_eq!(code(&bench_url(&open.url, "kernels", &[])), 2);
     assert_eq!(code(&bench_url(&open.url, "residency", &[])), 2);
+}
+
+/// Against the real `serve`, whose `/metrics` the stub only imitates: the report says what ran.
+#[test]
+fn bench_over_http_records_the_k_a_sparkplug_server_drafted_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let measure = |serve: &[&str]| {
+        let report = dir.path().join("real.json");
+        let srv = Server::start(serve);
+        let o = bench_url(&srv.addr, "decode", &["--max-tokens", "8", "--passes", "1", "--report", s(&report), "--gate"]);
+        assert_eq!(code(&o), 4, "the reference backend is measured and not judged: {}\n{}", stdout(&o), stderr(&o));
+        json(&report)
+    };
+    let two = measure(&[]);
+    assert_eq!((two["k"].as_u64(), two["mode"].as_str(), two["artifact"]["arch"].as_str()), (Some(2), Some("speculative"), Some("tiny_fixture")));
+    assert!(two["mtp"]["steps"].as_u64().unwrap() > 0 && two["mtp"]["drafted"][1].as_u64().unwrap() > 0, "{}", two["mtp"]);
+    let zero = measure(&["--mtp-k", "0"]);
+    assert_eq!((zero["k"].as_u64(), zero["mode"].as_str(), zero["mtp"]["drafted"].to_string()), (Some(0), Some("lossless_k0"), "[0,0]".into()));
+    // Without telemetry its counters stand still: that is not K = 0, and the K it names is all there is.
+    let silent = measure(&["--no-telemetry"]);
+    assert_eq!((silent["k"].as_u64(), silent.get("mtp").is_none()), (Some(2), true), "{}", silent["mtp"]);
 }
 
 #[test]

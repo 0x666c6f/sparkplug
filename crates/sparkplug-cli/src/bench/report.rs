@@ -11,6 +11,10 @@ use serde_json::{json, Map, Value};
 
 pub const SCHEMA: &str = "sparkplug.bench/1";
 
+/// What the gates of SPEC.md §10 are measured on: every number is this artifact's.
+const GATE_ARCH: &str = "nemochonk_nano";
+const GATE_RECIPE: &str = "w25-int4-mxfp8";
+
 /// Why a criterion was not judged.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Why {
@@ -157,13 +161,19 @@ impl Gate {
         }
     }
 
-    /// Why it was not judged; the backend before any protocol reason.
+    /// Why it was not judged: the backend before any other reason, else every reason once.
     pub fn why(&self) -> Option<Why> {
-        let whys = || self.criteria.iter().filter_map(|c| if let Held::NotJudged(w) = &c.held { Some(w) } else { None });
-        if whys().any(|w| *w == Why::Backend) {
+        let mut whys: Vec<&Why> = vec![];
+        for c in &self.criteria {
+            match &c.held {
+                Held::NotJudged(w) if !whys.contains(&w) => whys.push(w),
+                _ => {}
+            }
+        }
+        if whys.contains(&&Why::Backend) {
             return Some(Why::Backend);
         }
-        whys().next().cloned()
+        (!whys.is_empty()).then(|| Why::Protocol(whys.iter().map(|w| w.text()).collect::<Vec<_>>().join("; ")))
     }
 
     pub fn line(&self) -> String {
@@ -173,10 +183,11 @@ impl Gate {
             Verdict::Fail => format!("FAIL ({})", texts(&|c| c.held == Held::No)),
             Verdict::NotJudged => {
                 let why = self.why().map(|w| w.text()).unwrap_or_else(|| "nothing was measured".into());
-                if self.criteria.is_empty() {
+                let measured = texts(&|c| c.value.is_finite());
+                if measured.is_empty() {
                     format!("not judged ({why})")
                 } else {
-                    format!("not judged ({why}) · measured: {}", texts(&|_| true))
+                    format!("not judged ({why}) · measured: {measured}")
                 }
             }
         };
@@ -312,9 +323,26 @@ pub struct TargetInfo {
 }
 
 impl TargetInfo {
-    /// `Some(Why::Backend)` on a target whose speed is not judged.
+    /// Why nothing measured on this target is judged: `Some(Why::Backend)` where a speed is not a
+    /// sparkplug number, a protocol reason for another model than the gates', or for one that does
+    /// not say what it is.
     pub fn unjudged(&self) -> Option<Why> {
-        (!self.judged).then_some(Why::Backend)
+        if !self.judged {
+            return Some(Why::Backend);
+        }
+        match (self.arch.as_deref(), self.recipe.as_deref()) {
+            (Some(GATE_ARCH), Some(GATE_RECIPE)) => None,
+            (Some(arch), Some(recipe)) => {
+                Some(Why::Protocol(format!("the gates are measured on {GATE_ARCH} in recipe {GATE_RECIPE}, this is {arch} in {recipe}")))
+            }
+            _ => Some(Why::Protocol("the server does not say which model and recipe it runs".into())),
+        }
+    }
+
+    /// The target every gate is measured on.
+    #[cfg(test)]
+    pub fn of_the_gates() -> TargetInfo {
+        TargetInfo { judged: true, arch: Some(GATE_ARCH.into()), recipe: Some(GATE_RECIPE.into()), ..TargetInfo::default() }
     }
 
     pub fn describe(&self) -> String {

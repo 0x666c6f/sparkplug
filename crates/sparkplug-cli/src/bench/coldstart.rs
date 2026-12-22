@@ -6,7 +6,7 @@
 //!
 //! The child is this binary, with the engine flags of this command and `serve`'s defaults for
 //! everything else; `--serve-arg` passes one more argument through.
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use clap::ValueEnum;
 use serde_json::{json, Value};
-use sparkplug_core::ids::ArchId;
+use sparkplug_core::ids::RecipeId;
 
 use super::http::Endpoint;
 use super::report::{Cmp, Criterion, Gate, Section, Table, TargetInfo, Why};
@@ -280,12 +280,19 @@ impl Start {
     }
 }
 
+/// The recipe the artifact's header declares, as [`crate::model::peek_arch`] reads its architecture.
+fn peek_recipe(path: &Path) -> Result<RecipeId> {
+    let mut b = [0u8; 256];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut b)).map_err(|e| Fail::new(IO, format!("{}: {e}", path.display())))?;
+    Ok(RecipeId(sparkplug_format::header::FileHeader::decode(&b)?.recipe_id))
+}
+
 pub fn run(a: &BenchArgs) -> Result<Section> {
     if a.url.is_some() {
         return Err(Fail::new(USAGE, "bench --suite cold-start is local only: it starts the server itself"));
     }
     let artifact = a.artifact.as_deref().ok_or_else(|| Fail::new(USAGE, "bench --suite cold-start needs an artifact"))?;
-    let arch = crate::model::peek_arch(artifact)?;
+    let (arch, recipe) = (crate::model::peek_arch(artifact)?, peek_recipe(artifact)?);
     let exe = std::env::current_exe().map_err(|e| Fail::new(IO, format!("cannot find this binary: {e}")))?;
     let argv = serve_argv(a, artifact);
     let runs = a.warm_passes.max(1) as usize;
@@ -312,7 +319,7 @@ pub fn run(a: &BenchArgs) -> Result<Section> {
         artifact_path: Some(artifact.display().to_string()),
         artifact_uuid: None,
         arch: Some(arch.name().to_string()),
-        recipe: None,
+        recipe: Some(recipe.name().to_string()),
         url: None,
         model: None,
         judged: !reference,
@@ -382,13 +389,7 @@ pub fn run(a: &BenchArgs) -> Result<Section> {
     if !unclean.is_empty() {
         s.notes.push(format!("SIGTERM did not end every start with exit 0: {}", unclean.join(", ")));
     }
-    let protocol = if arch != ArchId::NEMOCHONK_NANO {
-        Some(Why::Protocol(format!("G-C3 is the cold start of NemoChonk-Nano, not of {}", arch.name())))
-    } else if runs < GATE_RUNS {
-        Some(Why::Protocol(format!("the gate is the median of {GATE_RUNS} starts; this run made {runs}")))
-    } else {
-        None
-    };
+    let protocol = (runs < GATE_RUNS).then(|| Why::Protocol(format!("the gate is the median of {GATE_RUNS} starts; this run made {runs}")));
     let c = Criterion::new(format!("exec → first 200 from /healthz, median of {runs}"), median, Cmp::Below, TOTAL_BUDGET_S, "s");
     s.gates.push(Gate::new("G-C3", "cold start < 3 s with the artifact in the page cache", vec![c.withheld(info.unjudged().or(protocol))]));
     s.metric("total_median_s", median);

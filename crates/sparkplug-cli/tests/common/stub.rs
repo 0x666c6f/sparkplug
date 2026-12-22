@@ -286,7 +286,7 @@ fn handle(o: &Options, c: &Counters, mut s: TcpStream) {
         ("GET", "/v1/models") => {
             let mut entry = json!({"id": "stub-model", "object": "model", "created": 0, "owned_by": "tests", "max_model_len": o.max_model_len});
             if let Some(residency) = o.residency {
-                entry["x_sparkplug"] = json!({"arch": "nemochonk-nano", "recipe": "w25-int4-mxfp8", "artifact_uuid": "00112233445566778899aabbccddeeff",
+                entry["x_sparkplug"] = json!({"arch": "nemochonk_nano", "recipe": "w25-int4-mxfp8", "artifact_uuid": "00112233445566778899aabbccddeeff",
                                                "mtp_k": o.mtp_k, "residency": residency, "max_concurrency": o.max_active});
             }
             respond(&mut s, 200, "application/json", &json!({"object": "list", "data": [entry, {"id": "other-model", "object": "model"}]}).to_string())
