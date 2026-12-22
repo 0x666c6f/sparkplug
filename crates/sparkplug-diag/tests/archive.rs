@@ -273,6 +273,19 @@ fn a_hostile_file_is_refused_within_the_limits() {
 }
 
 #[test]
+fn a_name_that_is_there_twice_is_refused() {
+    let tar = unpacked(&packed(&[part("snapshot.json", "{}"), part("host/pressure", "some\n")]));
+    for name in ["snapshot.json", "manifest.json"] {
+        let mut changed = tar.clone();
+        let at = changed.windows(name.len()).position(|w| w == b"host/pressure").unwrap();
+        changed[at..at + name.len()].copy_from_slice(name.as_bytes());
+        // The manifest and the first file take 1,024 bytes each.
+        with_field(&mut changed, 2048, 0, name.as_bytes());
+        assert_eq!(read(&repacked(&changed)[..]).unwrap_err().to_string(), format!("damaged: {name} is in it twice"));
+    }
+}
+
+#[test]
 fn what_is_too_long_is_not_made_into_values() {
     // These would take sixteen times the memory of the text.
     let numbers = |n: usize| format!("{{\"type\":\"span\",\"a\":[{}0]}}\n", "0,".repeat(n));

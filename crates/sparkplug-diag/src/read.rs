@@ -1,5 +1,6 @@
 //! Opens a bundle again. It may come from anybody, so every length is checked before there is memory for it,
 //! and a file that is not exactly what [`crate::write`] makes is refused with a word on why.
+use std::collections::HashSet;
 use std::io::{self, Read};
 
 use serde_json::Value;
@@ -132,11 +133,17 @@ fn parse(text: &[u8]) -> Result<Manifest, ReadError> {
         let crc32 = u32::from_str_radix(f["crc32"].as_str()?, 16).ok()?;
         Some(FileEntry { path, bytes: f["bytes"].as_u64()?, crc32 })
     };
+    let files: Vec<FileEntry> = list.iter().map(entry).collect::<Option<_>>().ok_or_else(|| wrong("list of files"))?;
+    // Of two files with one name `tar` leaves the last, and this would show the first.
+    let mut names = HashSet::from([MANIFEST]);
+    if let Some(f) = files.iter().find(|f| !names.insert(&f.path)) {
+        return Err(ReadError::Damaged(format!("{} is in it twice", f.path)));
+    }
     Ok(Manifest {
         reason,
         version: string(&v["version"]).ok_or_else(|| wrong("version"))?,
         git_sha: string(&v["git_sha"]).ok_or_else(|| wrong("commit"))?,
         created_unix_ms: v["created_unix_ms"].as_u64().ok_or_else(|| wrong("time"))?,
-        files: list.iter().map(entry).collect::<Option<_>>().ok_or_else(|| wrong("list of files"))?,
+        files,
     })
 }
