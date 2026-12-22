@@ -923,10 +923,11 @@ How checkpoints are produced:
 
 On `acquire(prompt)`:
 
-1. For each slot, `H` = length of the common prefix of `prompt` and the slot's token history
-   (`memcmp`-speed over `u32`; 524,288 tokens are 2.1 MB).
-2. Choose the slot with the largest `H`. If `H < 64`, or no checkpoint lies at or below `H`, take a free
-   or least-recently-used slot and start cold (`restore point = 0`).
+1. For each slot, `H` = length of the common prefix of `prompt` and the slot's token history. One
+   walk through the prefix tree finds it for all of them: a node is a KV strip of 64 tokens, shared by
+   every slot whose history begins with the same tokens (§8.5).
+2. Choose the slot with the largest restore point (step 3). If there is none, take a free or
+   least-recently-used slot and start cold (`restore point = 0`).
 3. **Restore point** `R` = the largest checkpoint position `≤ min(H, prompt.len − 1)`. At least one
    prompt token is always recomputed, because the last prompt token's logits are needed.
 4. **In place or fork.** If the best slot is leased by another active request, its prefix is always
@@ -958,6 +959,27 @@ unleased slot, forks from a leased one, and otherwise takes the least-recently-u
 all slots leased, admission waits — the FIFO is the back-pressure. Step graphs are captured per batch
 size; the batch view, not the graph, names the slots
 ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised).
+
+### 8.5 Beyond the slots: the RAM tier and the SSD
+
+A slot holds one conversation. What it loses when another takes it, or when an edit rewinds it, can go
+on to two further places. Both are off by default, and neither is known to a step or a prefill pass.
+
+- **The RAM tier** (`--ram-tier`, [ADR-006](ADRs/ADR-006-64-token-hybrid-kv-gdp-prefix-cache.md)) hangs
+  what the slots lose into the prefix tree of §8.3: a KV strip once, however many conversations share it,
+  and the GDP checkpoints that end them. Everything lives in frames of one strip, taken at start-up; a GDP
+  checkpoint takes 75 of them. When there is no room, the restore point goes that saves the fewest tokens for
+  its bytes, and a newcomer that is itself the cheapest is not taken in. `acquire` resumes from the tier
+  where it reaches deeper than every slot. All copying takes place in `acquire`.
+- **The SSD prefix cache** (`--ssd-cache`, [ADR-008](ADRs/ADR-008-ssd-prefix-cache.md)) survives the process.
+  `acquire` reads from it what neither slots nor RAM tier have. It is written in `StatePool::maintain`, a
+  bounded unit of work at a time, which the engine calls while no request is active and the queue is
+  empty, and at a shutdown until all is saved or the deadline has come.
+
+**Only whole states are copied out of a slot**: KV rows of committed positions, and a GDP state that is
+stored in full. That is the ring entry of a grid position, and the one with which a prefill or a restore
+ends. After a draft row, a kernel may leave only the factors of its update in the ring
+(`SPK_GDP_FACTOR_COMMIT`).
 
 ---
 

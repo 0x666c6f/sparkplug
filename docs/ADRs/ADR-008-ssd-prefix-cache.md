@@ -219,7 +219,7 @@ prefills. The same path catches bit rot, a misdirected or lost write, and a file
 ### Opening
 
 **Opening does not wait for the drive in sequence.** An index of 64 GiB of KV strips opens in 0.15 s
-([Measured](#measured-by-the-bench)). About half of that is replaying the manifest; the rest is writing the
+([Measured](#measured-on-spark-a)). About half of that is replaying the manifest; the rest is writing the
 new generation (below) and its one flush, and that took 0.005 s on a quiet drive, 0.29 s on a busy one, and
 2.2 s once. The generation cannot be put off, because nothing may be reclaimed or appended before it is durable.
 But nothing needs the store before the first request. So a command opens it on a thread of its own as soon
@@ -317,7 +317,7 @@ has no active request and an empty queue.
   nor spills; `UseOnly` restores but does not spill.
 - **Memory.** Everything is allocated when the store opens: three 32 MiB chunks, one 32 MiB read buffer,
   8 MiB of copy staging, and the index: 365 B per KV strip, 65 MB for 64 GiB of them
-  ([Measured](#measured-by-the-bench)).
+  ([Measured](#measured-on-spark-a)).
 - **Not built for.** An architecture with no recurrent state (`recurrent_bytes = 0`): the decorator
   passes through until an adapter needs it.
 - **The very end of the prompt is worth a restore however little it gains.** A prefill pass costs the same
@@ -359,14 +359,10 @@ each as `sparkplug_ssd_prefix_cache_…`:
 | `writes_disabled` | gauge | 1 once a write or a flush has failed; an alert belongs here |
 | `budget_bytes`, `live_bytes`, `live_strips`, `live_checkpoints`, `dead_bytes`, `foreign_bytes`, `segments`, `manifest_bytes`, `manifest_generation` | gauge | what is on the drive |
 
-The existing `restore` span and `restore_us` include the SSD restore; `cached_tokens` is `R_ssd`. The
-store counts lookups by result, restored tokens and bytes, spilled bytes and records, transactions
-committed and aborted, evictions by kind, bytes in use against the budget, corrupt entries, write errors
-and whether writes are disabled; names for `/metrics` are `sparkplug_ssd_prefix_cache_*`.
-`SsdStatePool::monitor` gives a handle that reads these, and the pool's own counts (restores, failed
-restores, slots not saved yet, aborted spills), from outside the engine. Owed: the `/metrics` wiring in
-`sparkplug-server`, which has to refresh them at every scrape, and a cache outcome that tells an SSD
-restore from a prefix hit in RAM (today it is recorded as `continuation` or `repeat`, with a restore time
+The existing `restore` span and `restore_us` include the SSD restore; `cached_tokens` is `R_ssd`.
+`SsdStatePool::monitor` gives a handle that reads these counts from any thread while the engine has the
+pool, and every scrape of `/metrics` asks it (`Telemetry::add_source`). Owed: a cache outcome that tells an
+SSD restore from a prefix hit in RAM (today it is recorded as `continuation` or `repeat`, with a restore time
 one to two orders above a RAM hit's).
 
 ### Gates
@@ -607,14 +603,34 @@ is written. Nothing in the SSD prefix cache can panic the engine thread or retur
   hole punching.
 - Under load without a pause of `idle_delay` nothing is spilled, and a conversation evicted from RAM
   meanwhile never is. That is Q4's answer taken to its end; the gauge of unsaved slots shows it.
-- Owed, in order: G-K5 and G-K6 on the GPU (this track was built on the CPU only); `/metrics` series; an
+- Owed, in order: G-K5 and G-K6 on the GPU (this track was built on the CPU only); an
   SSD cache outcome in telemetry; a device-side staging copy so that a GDP checkpoint leaves the slot at
   GPU bandwidth instead of through a host read.
 
-## Measured by the bench
+## Measured on Spark A
 
-What the last line of the next section leaves open, on the same machine, with a load average of about 9 and
-the GPU busy at times `[MEASURED: cargo run --release -p sparkplug-ssd-cache --example ssd_bench, 2026-12-22]`:
+By the tests of G-K4 in a release build `[MEASURED: lookup_and_spill, Spark A, 2026-12-22]`:
+
+| | Fast cores (3.9 GHz) | Slow cores (2.8 GHz) | Gate |
+|---|---:|---:|---:|
+| Lookup, miss, p99 | 0.43 µs | 0.53 µs | 10 µs |
+| Lookup, full walk of 131,072 tokens, cold caches, p99 | 0.52 ms | 0.63 ms | 1 ms |
+| of which hashing, median | 0.40 ms | 0.43 ms | |
+| The same walk while the GPU runs another process's inference | 0.94–0.98 ms | 0.86–0.91 ms | 1 ms |
+
+- **The GPU slows the walk**, because the two share the memory. The last row is the best of up to ten
+  rounds of 200 walks, which is what the test accepts; the margin is thin there, on the fast cores above
+  all.
+- **Spill** of the bench conversation (92 KV strips, 2 GDP checkpoints, 91,873,280 B): one write per
+  chunk, two flushes per restore point, and 15 to 20 ms for everything but the drive's own time, where
+  the gate leaves 32.5 ms. On a drive that writes 3.2 GB/s that is about 2.0 GB/s.
+- **The drive has changed.** The `dd` that gave 3.2 GB/s on 2026-12-21 (`O_DIRECT`, 16 MiB blocks,
+  `fdatasync`) gives 0.58 to 0.73 GB/s for 256 MiB on 2026-12-22, at 89 % full and nearly idle, and
+  anything from 0.02 to 5.6 GB/s at other moments. At that rate no store reaches 1.5 GB/s, which is why
+  the gate is now on the store's share.
+
+By the bench of this track, on the same machine, with a load average of about 9 and the GPU busy at times
+`[MEASURED: cargo run --release -p sparkplug-ssd-cache --example ssd_bench, 2026-12-22]`:
 
 | | Median | At most |
 |---|---:|---:|
@@ -638,26 +654,3 @@ the GPU busy at times `[MEASURED: cargo run --release -p sparkplug-ssd-cache --e
   "Reading". The copy into device memory is not measured yet (G-K6).
 - **G-K4's walk is not far from its limit when the machine is busy.** At a load average of 13 its p99 was 1.02
   and 1.14 ms in two runs; it has held in every run since.
-
-## Measured on Spark A
-
-By the tests of G-K4 in a release build `[MEASURED: lookup_and_spill, Spark A, 2026-12-22]`:
-
-| | Fast cores (3.9 GHz) | Slow cores (2.8 GHz) | Gate |
-|---|---:|---:|---:|
-| Lookup, miss, p99 | 0.43 µs | 0.53 µs | 10 µs |
-| Lookup, full walk of 131,072 tokens, cold caches, p99 | 0.52 ms | 0.63 ms | 1 ms |
-| of which hashing, median | 0.40 ms | 0.43 ms | |
-| The same walk while the GPU runs another process's inference | 0.94–0.98 ms | 0.86–0.91 ms | 1 ms |
-
-- **The GPU slows the walk**, because the two share the memory. The last row is the best of up to ten
-  rounds of 200 walks, which is what the test accepts; the margin is thin there, on the fast cores above
-  all.
-- **Spill** of the bench conversation (92 KV strips, 2 GDP checkpoints, 91,873,280 B): one write per
-  chunk, two flushes per restore point, and 15 to 20 ms for everything but the drive's own time, where
-  the gate leaves 32.5 ms. On a drive that writes 3.2 GB/s that is about 2.0 GB/s.
-- **The drive has changed.** The `dd` that gave 3.2 GB/s on 2026-12-21 (`O_DIRECT`, 16 MiB blocks,
-  `fdatasync`) gives 0.58 to 0.73 GB/s for 256 MiB on 2026-12-22, at 89 % full and nearly idle, and
-  anything from 0.02 to 5.6 GB/s at other moments. At that rate no store reaches 1.5 GB/s, which is why
-  the gate is now on the store's share.
-- Not measured yet: restore throughput, and the time to open a large manifest.

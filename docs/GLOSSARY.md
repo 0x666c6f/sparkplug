@@ -410,37 +410,41 @@ A saved copy of every GDP mixer's GDP state at one position.
 _Avoid_: snapshot, mamba checkpoint, state block
 
 **Checkpoint grid**:
-The positions at which a GDP checkpoint may exist: multiples of 64 tokens.
+The multiples of 64 tokens. A GDP checkpoint lies on it, or directly before the last token of a prompt.
 
 **Anchor**:
 A GDP checkpoint kept at a coarse fixed interval so that deep rewinds stay cheap.
 
 **Turn checkpoint**:
-The GDP checkpoint at the last grid position at or before the end of a prompt or of a response.
+The GDP checkpoint at the last grid position at or before the end of a prompt or of a response, before the last token of a prompt, or where a prompt leaves the closest cached history.
 
 **Prefix cache**:
-The set of slots kept after their requests finish so that a later request sharing a token prefix can resume instead of recompute.
+What is kept of finished requests so that a later request sharing a token prefix can resume instead of recompute: their slots, and where they are on, the RAM tier and the SSD prefix cache.
 _Avoid_: KV cache, session cache, context cache
 
 **Prefix hit**:
 A request whose prompt shares a non-empty token prefix with a slot.
 
 **Restore point**:
-The grid position a prefix hit resumes from: the latest GDP checkpoint not beyond the shared prefix.
+A position a prefix can be resumed from, because a GDP checkpoint of it is kept. A prefix hit resumes from the latest one not beyond the shared prefix.
 
 **Tail recompute**:
 The tokens between the restore point and the end of the prompt, which must be prefilled again.
+
+**RAM tier**:
+The part of the prefix cache in RAM that keeps what slots lose when they are reused or rewound: KV strips, each once for all the conversations that share it, and GDP checkpoints, within a byte budget.
+_Avoid_: host tier, L2 cache, swap space, KV offload
 
 **SSD prefix cache**:
 The persistent part of the prefix cache: prefix nodes kept on SSD so that a token prefix can be resumed after the process restarts.
 _Avoid_: disk cache, SSD cache, L2 cache, persistent KV cache
 
 **Prefix node**:
-The saved state of one checkpoint-grid position of one token prefix: its KV strip and, where the position is a restore point, its GDP checkpoint.
+The saved state of one position of one token prefix, on the checkpoint grid or directly before the last token of a prompt: its KV strip and, where the position is a restore point, its GDP checkpoint.
 _Avoid_: cache entry, page, tree node
 
 **KV strip**:
-The KV rows and indexer keys of the 64 positions between two consecutive checkpoint-grid positions, for every DSA mixer and the MTP drafter.
+The KV rows and indexer keys of the 64 positions between two consecutive checkpoint-grid positions, for every DSA mixer and the MTP drafter; fewer than 64 where a prompt ends between the two.
 _Avoid_: KV block (a block is a model block), KV page, chunk
 
 **Prefix key**:

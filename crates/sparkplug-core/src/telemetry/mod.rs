@@ -357,6 +357,19 @@ pub struct Telemetry {
     pub trace_export: TraceExport,
     /// Gauges the embedding binary sets at start-up (cold-start stages, weight bytes by tier).
     startup: Mutex<Vec<StartupGauge>>,
+    sources: Sources,
+}
+
+/// Writes series of its own to a page of `/metrics`, whole ones with their `sparkplug_` names.
+pub type MetricsSource = Box<dyn Fn(&mut String) + Send + Sync>;
+
+#[derive(Default)]
+struct Sources(Mutex<Vec<MetricsSource>>);
+
+impl std::fmt::Debug for Sources {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} sources", self.0.lock().unwrap_or_else(|e| e.into_inner()).len())
+    }
 }
 
 /// One gauge sample set by [`Telemetry::set_gauge`].
@@ -418,7 +431,15 @@ impl Telemetry {
             records_dropped: AtomicU64::new(0),
             trace_export: TraceExport::default(),
             startup: Mutex::new(Vec::new()),
+            sources: Sources::default(),
         }
+    }
+
+    /// Adds what a part of the engine counts for itself (the RAM tier, the SSD prefix cache) to every
+    /// page from here on, after the engine's own series. Like [`Telemetry::set_gauge`], whether or
+    /// not telemetry is enabled.
+    pub fn add_source(&self, source: MetricsSource) {
+        self.sources.0.lock().unwrap_or_else(|e| e.into_inner()).push(source);
     }
 
     /// Sets a gauge that is rendered with the engine's series: what start-up measured once and
@@ -855,6 +876,9 @@ impl Telemetry {
             let help = startup.iter().find(|g| g.name == name).map_or("", |g| g.help);
             gauge(out, name, help, &lines);
         }
+        for source in self.sources.0.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            source(out);
+        }
     }
 }
 
@@ -1106,5 +1130,24 @@ mod tests {
         for line in s.lines().filter(|l| !l.starts_with('#')) {
             assert!(line.starts_with("sparkplug_") && line.split(' ').count() == 2, "{line}");
         }
+    }
+
+    #[test]
+    fn a_source_writes_to_every_page_from_then_on() {
+        let t = Telemetry::default();
+        let page = || {
+            let mut s = String::new();
+            t.render_prometheus(&mut s);
+            s
+        };
+        let before = page();
+        let asked = std::sync::Arc::new(AtomicU64::new(0));
+        let count = asked.clone();
+        t.add_source(Box::new(move |out| {
+            let _ = writeln!(out, "sparkplug_asked {}", count.fetch_add(1, Relaxed) + 1);
+        }));
+        assert!(!before.contains("sparkplug_asked"));
+        assert!(page().ends_with("\nsparkplug_asked 1\n") && page().ends_with("\nsparkplug_asked 2\n"));
+        assert!(format!("{t:?}").contains("1 sources"));
     }
 }

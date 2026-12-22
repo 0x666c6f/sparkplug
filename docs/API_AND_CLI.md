@@ -97,7 +97,8 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--host-drafts N` | `7` with a host drafter | the most drafts of a window that the host writes, 1 ≤ N ≤ 7: the host drafter's, and the text a response format leaves no choice about. Beyond 2, every slot keeps a state ring of N + 2 entries of 28.4 MB instead of 4. Also on `run` and `bench` |
 | `--slots N` | `--max-concurrency` | slots in the prefix cache, including the ones active requests hold; active requests ≤ min(max-concurrency, slots) |
 | `--checkpoint-budget SIZE` | `4GiB` | bytes for GDP checkpoints |
-| `--ssd-cache DIR` | none | continue the prefix cache on an SSD, in `DIR` ([ADR-008](ADRs/ADR-008-ssd-prefix-cache.md)): a conversation resumes after a restart. A directory that cannot be used exits 6. Also `SPARKPLUG_SSD_CACHE`, and on `run` and `bench` |
+| `--ram-tier SIZE` | `0` (off) | RAM, taken at start-up, for what the slots lose ([ADR-006](ADRs/ADR-006-64-token-hybrid-kv-gdp-prefix-cache.md)): a conversation pushed out of its slot goes on where it was. What conversations share is kept once. `1GiB` holds 180,608 tokens of KV rows, or fewer and GDP checkpoints; a size too small for one restore point exits 2. Also `SPARKPLUG_RAM_TIER`, and on `run` and `bench` |
+| `--ssd-cache DIR` | none | continue the prefix cache on an SSD, in `DIR` ([ADR-008](ADRs/ADR-008-ssd-prefix-cache.md)): a conversation resumes after a restart. A directory that cannot be used exits 6. A dense model has no GDP state and does not use it, with a warning. Also `SPARKPLUG_SSD_CACHE`, and on `run` and `bench` |
 | `--ssd-cache-budget SIZE` | `64GiB` | bytes the SSD prefix cache may occupy in `DIR` |
 | `--anchor-interval N` | `4096` | tokens between anchors; multiple of 64; 0 disables anchors |
 | `--turn-keep N` | `8` | turn checkpoints kept per slot |
@@ -699,6 +700,10 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `prefix_cache_hit_ratio`, `prefix_cache_token_hit_ratio` | gauge | | lookups that restored ÷ lookups; cached ÷ prompt tokens |
 | `prefix_cache_restored_tokens_total` | counter | | |
 | `prefix_cache_recomputed_tokens_total` | counter | | tail recompute |
+| `ram_tier_budget_bytes`, `ram_tier_used_bytes`, `ram_tier_strips`, `ram_tier_restore_points` | gauge | | with `--ram-tier`: its budget, and what it holds |
+| `ram_tier_restores_total`, `ram_tier_restored_tokens_total` | counter | | requests that resumed from the RAM tier; the tokens it saved them beyond what a slot would have |
+| `ram_tier_saved_total`, `ram_tier_evicted_total`, `ram_tier_refused_total` | counter | | restore points it took over from slots, gave up, and did not take over |
+| `ssd_prefix_cache_*` | both | | with `--ssd-cache`: what is on the drive, what was read and written, and what went wrong; every series is in [ADR-008](ADRs/ADR-008-ssd-prefix-cache.md), "Telemetry" |
 | `tool_call_invalid_json_total` | counter | | |
 | `device_errors_total` | counter | | |
 

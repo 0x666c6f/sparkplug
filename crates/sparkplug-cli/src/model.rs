@@ -10,17 +10,14 @@ use sparkplug_core::backend::{Backend, DeviceCaps};
 use sparkplug_core::engine::{resolve_runtime_profile, Engine, EngineConfig, EngineParts, HeadConfig, RouterConfig};
 use sparkplug_core::ids::ArchId;
 use sparkplug_core::reference::ReferenceBackend;
-use sparkplug_core::state::StatePool;
 use sparkplug_core::{HostStatePool, ModelArch, PoolConfig, RuntimeProfile, WeightStore};
 use sparkplug_format::reader::{LoadReport, MlockPolicy, MmapStore, OpenOptions, ResidencyPolicy};
 use sparkplug_format::{Artifact, Tekken};
-use sparkplug_ssd_cache::pool::{namespace, this_build};
-use sparkplug_ssd_cache::SsdStatePool;
 
 use crate::cli::{BackendChoice, EngineArgs, Mlock, Residency};
 use crate::fail::{Fail, Result, DEVICE_UNSUPPORTED, UNCLASSIFIED};
 use crate::startup::{self, Startup};
-use crate::wire::drafter::KPolicyArg;
+use crate::wire::{self, drafter::KPolicyArg};
 
 /// The parity report of `--backend shadow` (CUDA builds).
 #[cfg(feature = "cuda")]
@@ -96,7 +93,7 @@ pub struct Loaded {
     pub memory_plan: String,
     /// `(architecture, recipe)` names of the artifact.
     pub artifact_kind: (&'static str, String),
-    /// State bytes the plan reserves: the KV arena, the rings and the checkpoint budget.
+    /// State bytes the plan reserves: the KV arena, the rings, the checkpoint budget and the RAM tier.
     pub state_plan_bytes: u64,
     /// Where this load's timeline starts ([`startup::origin`]).
     origin: Instant,
@@ -207,12 +204,16 @@ pub fn no_kernels_for(choice: BackendChoice, arch_id: ArchId) -> Option<String> 
         .then(|| format!("{} needs the dense GQA kernels (K15, K16), which have no CUDA build yet: use --backend reference (or auto)", arch_id.name()))
 }
 
+/// The router as the flags set it.
+fn router_config(e: &EngineArgs) -> RouterConfig {
+    RouterConfig { min_k: e.router_min_k, cum_mass: e.router_cum_mass, unpruned_blocks: e.router_unpruned_blocks.clone(), pruning: !e.no_router_pruning }
+}
+
 /// The architecture of an artifact with the router as the flags set it, the runtime profile it runs
 /// under, and the tokens a slot holds: what the flag asks for, as far as the architecture goes, on
 /// the 64-token grid.
 pub fn architecture(store: &MmapStore, e: &EngineArgs) -> Result<(Arc<dyn ModelArch>, RouterConfig, RuntimeProfile, u32)> {
-    let router =
-        RouterConfig { min_k: e.router_min_k, cum_mass: e.router_cum_mass, unpruned_blocks: e.router_unpruned_blocks.clone(), pruning: !e.no_router_pruning };
+    let router = router_config(e);
     // The runtime profile (ADR-011) is settled here, from the tensor table alone: a profile this
     // artifact cannot run under is a usage error before the architecture is bound and before the
     // state pool or the engine exist. `Engine::open` resolves it again from the same inputs and
@@ -232,7 +233,10 @@ pub fn architecture(store: &MmapStore, e: &EngineArgs) -> Result<(Arc<dyn ModelA
     Ok((arch, router, runtime_profile, max_context - max_context % 64))
 }
 
-fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, p: &PoolArgs) -> Result<Opened> {
+/// Makes the backend and places the weights on it. `checked` runs between the two, when the artifact
+/// is known to be good and its bytes are not on the device yet: what it starts on another thread has
+/// as long as the weights take.
+fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, p: &PoolArgs, checked: &mut dyn FnMut(&MmapStore, &DeviceCaps) -> Result<()>) -> Result<Opened> {
     let policy = residency_policy(e);
     let mlock = match e.mlock {
         Mlock::Auto => MlockPolicy::Auto,
@@ -261,6 +265,7 @@ fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, p: &PoolArgs) -> Re
                 return Err(policy.needs_device().into());
             }
             let (mut backend, prep, context_s) = beside(path, &opts, e.serial_start, || Ok(ReferenceBackend::new()))?;
+            checked(&prep.store, backend.caps())?;
             let (store, load) = prep.store.place_on(opts, &mut backend, prep.load)?;
             Ok(Opened {
                 backend: Box::new(backend),
@@ -282,6 +287,7 @@ fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, p: &PoolArgs) -> Re
         #[cfg(feature = "cuda")]
         BackendChoice::Cuda => {
             let (mut backend, prep, context_s) = beside(path, &opts, e.serial_start, || sparkplug_cuda::CudaBackend::new().map_err(no_device))?;
+            checked(&prep.store, backend.caps())?;
             let (store, load) = prep.store.place_on(opts, &mut backend, prep.load)?;
             let handle = p.profile.then(|| backend.profile());
             let tier_reason = if policy == ResidencyPolicy::Auto { "auto: device memory streams fastest on this device" } else { "requested" };
@@ -307,6 +313,7 @@ fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, p: &PoolArgs) -> Re
             let opts = OpenOptions { residency: ResidencyPolicy::Registered, mlock: if mlock == MlockPolicy::On { mlock } else { MlockPolicy::Off }, ..opts };
             let (made, prep, context_s) = beside(path, &opts, e.serial_start, || sparkplug_cuda::shadow::ShadowBackend::new().map_err(no_device))?;
             let (mut backend, handle) = made;
+            checked(&prep.store, backend.caps())?;
             let (store, load) = prep.store.place_on(opts, &mut backend, prep.load)?;
             Ok(Opened {
                 backend: Box::new(backend),
@@ -327,25 +334,6 @@ fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, p: &PoolArgs) -> Re
 
 fn gib(bytes: u64) -> f64 {
     bytes as f64 / (1u64 << 30) as f64
-}
-
-/// The pool of the engine: `pool`, continued on the SSD if `--ssd-cache` says so (ADR-008).
-fn with_ssd_cache(pool: HostStatePool, e: &EngineArgs, art: &Artifact, caps: &DeviceCaps, router: &RouterConfig) -> Result<Box<dyn StatePool>> {
-    let Some((dir, cfg)) = e.ssd_cache.config() else { return Ok(Box::new(pool)) };
-    let ns = namespace(art.header.uuid, art.arch(), art.recipe(), pool.geometry(), caps, &this_build()?, router)?;
-    let budget = cfg.budget_bytes;
-    let (pool, report) = SsdStatePool::open(pool, dir, &ns, cfg)?;
-    if let Some(r) = report {
-        let (used, opened_s) = (r.live_bytes + r.foreign_bytes, r.open_micros as f64 / 1e6);
-        tracing::info!(
-            "SSD prefix cache {}: restore points {}, {:.3} of {:.3} GiB, opened in {opened_s:.3} s",
-            dir.display(),
-            r.checkpoints,
-            gib(used),
-            gib(budget)
-        );
-    }
-    Ok(Box::new(pool))
 }
 
 /// `mtp.eagle3.fc_3tap` and `mtp.eagle3.taps` (ADR-013 §2.4), by number: `TensorRole` names them
@@ -375,7 +363,10 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
     let origin = startup::origin();
     let args_s = origin.elapsed().as_secs_f64();
     let arch_id = declared_arch(path)?;
-    let Opened { mut backend, store, load, tokenizer, tokenizer_s, context_s, tier_reason, parity, profile } = backend_for(path, arch_id, e, p)?;
+    let router = router_config(e);
+    let mut ssd = None;
+    let mut checked = |store: &MmapStore, caps: &DeviceCaps| wire::cache::open_ssd(e, store, caps, &router).map(|opening| ssd = opening);
+    let Opened { mut backend, store, load, tokenizer, tokenizer_s, context_s, tier_reason, parity, profile } = backend_for(path, arch_id, e, p, &mut checked)?;
     let mut st = Startup::default();
     // §7.5 budgets process start and argument parsing with the header, footer and index checks.
     st.add("verify", args_s + load.verify_s);
@@ -402,16 +393,16 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
     let bind_s = t.elapsed().as_secs_f64();
     let pool_cfg = PoolConfig { slots: p.slots, capacity_tokens: max_context as u64, checkpoint_budget: p.checkpoint_budget, turn_keep: p.turn_keep };
     let t = Instant::now();
-    let pool = HostStatePool::new(arch.state_geometry(), pool_cfg, backend.as_mut())?.with_policy(p.anchor_interval, p.fork_threshold);
-    let art = store.artifact();
-    let pool = with_ssd_cache(pool, e, art, backend.caps(), &router)?;
+    let slots = HostStatePool::new(arch.state_geometry(), pool_cfg, backend.as_mut())?.with_policy(p.anchor_interval, p.fork_threshold);
+    let (pool, caches) = wire::cache::pool(slots, e, ssd, backend.as_mut())?;
     st.add("state", t.elapsed().as_secs_f64());
     let ps = pool.stats();
     tracing::info!(stage = "state", elapsed_s = startup::since_process_start(), "state pool allocated");
+    let art = store.artifact();
     let payload = art.payload_span();
     let from_page_cache = if load.device_bytes + load.pinned_bytes == 0 { payload } else { load.zero_copy_bytes };
     let memory_plan = format!(
-        "weights {:.3} GiB ({:.3} device, {:.3} pinned, {:.3} read from the page cache{}) · state {} slots × {} tokens: {:.3} GiB of KV reserved, {:.3} GiB of rings · checkpoints up to {:.3} GiB",
+        "weights {:.3} GiB ({:.3} device, {:.3} pinned, {:.3} read from the page cache{}) · state {} slots × {} tokens: {:.3} GiB of KV reserved, {:.3} GiB of rings · checkpoints up to {:.3} GiB{}",
         gib(payload),
         gib(load.device_bytes),
         gib(load.pinned_bytes),
@@ -422,9 +413,10 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
         gib(ps.kv_bytes_reserved),
         gib(ps.ring_bytes),
         gib(p.checkpoint_budget),
+        if e.ram_tier > 0 { format!(" · RAM tier {:.3} GiB", gib(e.ram_tier)) } else { String::new() },
     );
     let artifact_kind = (art.arch().name(), art.recipe().name().to_string());
-    let state_plan_bytes = ps.kv_bytes_reserved + ps.ring_bytes + p.checkpoint_budget;
+    let state_plan_bytes = ps.kv_bytes_reserved + ps.ring_bytes + p.checkpoint_budget + e.ram_tier;
     let mut cfg = EngineConfig {
         max_context,
         queue_capacity: p.queue_capacity,
@@ -450,6 +442,7 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
     let uuid_hex = sparkplug_format::checksum::hex(&art.header.uuid);
     let t = Instant::now();
     let engine = Engine::open_with_drafter(cfg, EngineParts { arch, weights: store.clone(), backend, pool }, e.drafts.factory()?)?;
+    caches.publish(engine.telemetry());
     let k = engine.info().effective_k(e.mtp_k);
     if k != e.mtp_k {
         tracing::info!("--mtp-k {}: this artifact and backend run K = {k}", e.mtp_k);

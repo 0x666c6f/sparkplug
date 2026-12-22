@@ -260,6 +260,10 @@ pub struct EngineArgs {
     /// JSONL flight recorder: one JSON object per span and per request (ADR-007).
     #[arg(long, env = "SPARKPLUG_TRACE_OUT", value_name = "FILE.jsonl")]
     pub trace_out: Option<PathBuf>,
+    /// Keep what the slots lose in this much RAM, taken at start-up; 0 is off. 1GiB holds 180,000
+    /// tokens of KV rows.
+    #[arg(long, env = "SPARKPLUG_RAM_TIER", value_name = "SIZE", default_value = "0", value_parser = parse_size)]
+    pub ram_tier: u64,
     #[command(flatten)]
     pub ssd_cache: sparkplug_ssd_cache::flags::SsdCacheFlags,
 }

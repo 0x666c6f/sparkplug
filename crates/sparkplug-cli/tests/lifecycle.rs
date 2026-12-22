@@ -1,7 +1,7 @@
 //! `sparkplug serve` as a process at `--max-concurrency 8` (ROADMAP M3 items 8 and 9): the
 //! start-up timeline it logs and exports, the drain on the first signal, the exit on the second,
-//! clients that go away or never finish what they began, and what `--ssd-cache` brings over a
-//! restart.
+//! clients that go away or never finish what they began, and what the prefix cache keeps beyond the
+//! slots: `--ram-tier` when a slot is reused, `--ssd-cache` over a restart.
 mod common;
 
 use std::io::{Read, Write};
@@ -9,7 +9,7 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use common::{code, exchange, faulty_artifact, fixture, http_post, long_answer, metric, request, run, s, says_close, status, stderr, Server};
+use common::{code, dense_fixture, exchange, faulty_artifact, fixture, http_post, long_answer, metric, request, run, s, says_close, status, stderr, Server};
 use serde_json::{json, Value};
 
 const SIGINT: i32 = 2;
@@ -362,12 +362,13 @@ fn verify_payload_catches_a_damaged_payload_that_a_normal_start_does_not_read() 
     assert!(ok.log.iter().any(|l| l.contains("startup verify-payload") && l.contains("outside the budget")), "{}", ok.log.join("\n"));
 }
 
-/// The answer to one chat request, and how many tokens of its prompt came from the prefix cache.
-fn chat(srv: &Server, text: &str) -> (Value, u64) {
+/// The answer to one chat request, how many tokens its prompt has, and how many of them came from the
+/// prefix cache.
+fn chat(srv: &Server, text: &str) -> (Value, u64, u64) {
     chat_with(srv, json!({"max_tokens": 24, "messages": [{"role": "user", "content": text}]}))
 }
 
-fn chat_with(srv: &Server, mut request: Value) -> (Value, u64) {
+fn chat_with(srv: &Server, mut request: Value) -> (Value, u64, u64) {
     (request["model"], request["temperature"]) = (json!("nemochonk-nano"), json!(0));
     let body = request.to_string();
     let mut c = TcpStream::connect(&srv.addr).unwrap();
@@ -377,8 +378,55 @@ fn chat_with(srv: &Server, mut request: Value) -> (Value, u64) {
     let mut answer = String::new();
     c.read_to_string(&mut answer).unwrap();
     let answer: Value = serde_json::from_str(answer.split_once("\r\n\r\n").unwrap().1).unwrap_or_else(|e| panic!("{e}: {answer}"));
-    let cached = answer["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or_else(|| panic!("{answer}"));
-    (answer["choices"][0]["message"].clone(), cached)
+    let tokens = |v: &Value| v.as_u64().unwrap_or_else(|| panic!("{answer}"));
+    let usage = &answer["usage"];
+    (answer["choices"][0]["message"].clone(), tokens(&usage["prompt_tokens"]), tokens(&usage["prompt_tokens_details"]["cached_tokens"]))
+}
+
+/// `--ram-tier` (ADR-006): there is one slot, another conversation takes it, and the first goes on
+/// where it was.
+#[test]
+fn a_conversation_that_lost_its_slot_resumes_from_the_ram_tier() {
+    let srv = Server::start(&["--max-concurrency", "1", "--ram-tier", "64MiB"]);
+    assert!(srv.log.iter().any(|l| l.contains("memory plan: ") && l.contains(" · RAM tier 0.062 GiB")), "{}", srv.log.join("\n"));
+    let (one, other) = ("A tiny model reads the text and writes it back. ".repeat(8), "Something else altogether, and as long. ".repeat(10));
+    let (first, prompt, cached) = chat(&srv, &one);
+    assert!(prompt > 128 && cached == 0, "{cached} of {prompt} tokens");
+    let (_, _, shared) = chat(&srv, &other);
+    // All but the last token, which is always computed.
+    assert_eq!(chat(&srv, &one), (first, prompt, prompt - 1));
+    let page = srv.get("/metrics").1;
+    let tier = |name: &str| metric(&page, &format!("sparkplug_ram_tier_{name}")).unwrap_or_else(|| panic!("no {name} in\n{page}"));
+    assert_eq!((tier("budget_bytes"), tier("restores_total")), ((64 << 20) as f64, 1.0));
+    assert_eq!(tier("restored_tokens_total"), (prompt - 1 - shared) as f64, "beyond what the slot shared with the other one");
+    assert!(tier("saved_total") >= 2.0 && tier("used_bytes") > 0.0 && tier("used_bytes") <= tier("budget_bytes"));
+    assert!(!page.contains("ssd_prefix_cache"), "there is none");
+}
+
+/// A dense model has no GDP state. A prefix of it resumes at any position, also from the RAM tier; the
+/// SSD prefix cache does not know how, says so, and stays out of it.
+#[test]
+fn a_dense_model_resumes_from_the_ram_tier_and_leaves_the_ssd_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = ["--max-concurrency", "1", "--ram-tier", "64MiB", "--ssd-cache", s(dir.path())];
+    let srv = Server::try_start_on(&dense_fixture().artifact, &args).unwrap_or_else(|(c, l)| panic!("exit {c:?}:\n{l}"));
+    assert!(srv.log.iter().any(|l| l.contains("--ssd-cache: not used")), "{}", srv.log.join("\n"));
+    let (one, other) = ("A tiny model reads the text and writes it back. ".repeat(8), "Something else altogether, and as long. ".repeat(10));
+    let (first, prompt, cached) = chat(&srv, &one);
+    assert_eq!(cached, 0);
+    chat(&srv, &other);
+    assert_eq!(chat(&srv, &one), (first, prompt, prompt - 1));
+    let page = srv.get("/metrics").1;
+    assert_eq!(metric(&page, "sparkplug_ram_tier_restores_total"), Some(1.0), "{page}");
+    assert!(!page.contains("ssd_prefix_cache"));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "nothing is written");
+}
+
+#[test]
+fn a_ram_tier_too_small_for_one_restore_point_is_a_usage_error() {
+    let (code, log) = Server::try_start_on(&fixture().artifact, &["--ram-tier", "1KiB"]).err().expect("it started");
+    assert_eq!(code, Some(2), "{log}");
+    assert!(log.contains("--ram-tier: ") && log.contains("cannot hold one restore point"), "{log}");
 }
 
 /// `--k-policy`, `--step-costs`, `--host-drafter` and `--host-drafts` (ADR-003): who drafts, and how much,
@@ -425,9 +473,14 @@ fn a_conversation_resumes_after_a_restart() {
         let mut srv = Server::start(&["--ssd-cache", s(&cache)]);
         let opened = srv.log.iter().find(|l| l.contains("SSD prefix cache ")).unwrap_or_else(|| panic!("{}", srv.log.join("\n")));
         assert_eq!(opened.contains("restore points 0,"), start == 0, "{opened}");
-        let (answer, cached) = chat(&srv, &text);
-        assert_eq!(cached >= 128, start > 0, "start {start}: {cached} tokens cached");
+        let (answer, prompt, cached) = chat(&srv, &text);
+        // The whole prompt but its last token, which is always computed: there is nothing to prefill.
+        assert_eq!(cached, if start == 0 { 0 } else { prompt - 1 }, "start {start}: of {prompt} tokens");
         answers.push(answer);
+        let page = srv.get("/metrics").1;
+        let ssd = |name: &str| metric(&page, &format!("sparkplug_ssd_prefix_cache_{name}")).unwrap_or_else(|| panic!("no {name} in\n{page}"));
+        assert_eq!((ssd("restores_total"), ssd("restored_tokens_total")), ((start > 0) as u8 as f64, cached as f64));
+        assert_eq!((ssd("budget_bytes"), ssd("live_checkpoints") > 0.0, ssd("writes_disabled")), ((64u64 << 30) as f64, start > 0, 0.0));
         // At once: the drain writes what is not on the drive yet.
         srv.signal(SIGTERM);
         assert_eq!(srv.wait(Duration::from_secs(60)), Some(0), "{}", srv.log.join("\n"));

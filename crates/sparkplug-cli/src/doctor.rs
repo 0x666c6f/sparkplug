@@ -408,6 +408,8 @@ struct Plan {
     /// KV rows, indexer keys and recurrent rings of the slots.
     slots: u64,
     checkpoints: u64,
+    /// The budget of `--ram-tier`. It is taken whole at start-up, less what makes no whole frame.
+    ram_tier: u64,
     scratch: u64,
 }
 
@@ -430,12 +432,13 @@ impl Plan {
             weights: m.store.artifact().payload_span(),
             slots: slots as u64 * (kv + geometry.ring_entries.max(1) as u64 * record),
             checkpoints: if geometry.recurrent_bytes > 0 { records * record } else { 0 },
+            ram_tier: a.engine.ram_tier,
             scratch: m.arch.scratch_plan(&limits).total() + control,
         }
     }
 
     fn total(&self) -> u64 {
-        self.weights + self.slots + self.checkpoints + self.scratch
+        self.weights + self.slots + self.checkpoints + self.ram_tier + self.scratch
     }
 }
 
@@ -454,8 +457,9 @@ fn memory(machine: &Machine, a: &ServeArgs, m: Option<&Model>) -> Check {
     let slots = a.slots.unwrap_or(a.max_concurrency).max(1);
     let plan = Plan::new(m, a, slots, m.max_context);
     let needed = plan.total();
+    let ram_tier = if plan.ram_tier > 0 { format!(", RAM tier {}", size(plan.ram_tier)) } else { String::new() };
     let detail = format!(
-        "{} needed (weights {}, {slots} slots of {} tokens {}, checkpoints {}, scratch {}), {} available",
+        "{} needed (weights {}, {slots} slots of {} tokens {}, checkpoints {}{ram_tier}, scratch {}), {} available",
         size(needed),
         size(plan.weights),
         m.max_context,
@@ -466,7 +470,8 @@ fn memory(machine: &Machine, a: &ServeArgs, m: Option<&Model>) -> Check {
     );
     let data = json!({
         "needed_bytes": needed, "available_bytes": available, "total_bytes": info.total, "slots": slots, "max_context": m.max_context,
-        "weights_bytes": plan.weights, "slots_bytes": plan.slots, "checkpoints_bytes": plan.checkpoints, "scratch_bytes": plan.scratch,
+        "weights_bytes": plan.weights, "slots_bytes": plan.slots, "checkpoints_bytes": plan.checkpoints,
+        "ram_tier_bytes": plan.ram_tier, "scratch_bytes": plan.scratch,
     });
     // A rule of thumb: CUDA, the server and everything else on the machine live on what is left.
     let spare = info.total / 20;
@@ -656,6 +661,7 @@ mod tests {
             &["--max-context", "1000", "--slots", "3", "--step-batch", "2", "--max-prefill-rows", "100", "--checkpoint-budget", "1MiB"],
             &["--max-concurrency", "16", "--checkpoint-budget", "64MiB"],
             &["--mtp-k", "7", "--max-context", "1024"],
+            &["--ram-tier", "8MiB", "--max-context", "1024"],
             &["--host-drafter", "hybrid", "--host-drafts", "4", "--max-context", "1024"],
             &["--mtp-k", "7", "--max-context", "1024", "--max-concurrency", "16", "--step-batch", "16", "--max-prefill-rows", "64"],
         ] {
@@ -669,6 +675,10 @@ mod tests {
             let pool = HostStatePool::new(arch.state_geometry(), pool, backend.as_mut()).unwrap();
             let allocated = || shared.0.lock().unwrap().mem().allocated_bytes();
             assert_eq!(allocated(), plan.slots + plan.checkpoints, "the pool, {flags:?}");
+            let pool = pool.with_ram_tier(a.engine.ram_tier, backend.as_mut()).unwrap();
+            // The budget also counts the token ids of its frames, and a part of a frame is none.
+            let tier = allocated() - (plan.slots + plan.checkpoints);
+            assert!((plan.ram_tier / 10 * 9..=plan.ram_tier).contains(&tier), "the RAM tier, {tier} bytes, {flags:?}");
             let mut cfg = EngineConfig {
                 max_context,
                 max_prefill_rows: a.max_prefill_rows,
@@ -680,7 +690,7 @@ mod tests {
             };
             a.engine.drafts.configure(&mut cfg, KPolicyArg::Auto);
             let engine = Engine::open(cfg, EngineParts { arch, weights: Arc::new(m.store), backend, pool: Box::new(pool) }).unwrap();
-            assert_eq!(allocated(), plan.total() - plan.weights, "the pool and the engine, {flags:?}");
+            assert_eq!(allocated() - tier, plan.total() - plan.weights - plan.ram_tier, "the pool and the engine, {flags:?}");
             drop(engine);
         }
     }
