@@ -352,8 +352,8 @@ impl Sampler {
     /// Hands the last second to the rules.
     fn judge(&mut self, running: usize) {
         let runs = matches!(self.state, EngineState::Ready | EngineState::Busy | EngineState::Draining);
-        let waits = self.table.rows() == 0 || self.table.waits_for_the_engine(HELD_FOR_A_CLIENT);
-        let silent = self.work_since.filter(|_| self.records && runs && waits && running > 0).map(|since| self.now.saturating_sub(since.max(self.heard)));
+        let silent = self.work_since.filter(|_| self.records && runs && running > 0).map(|since| self.now.saturating_sub(since.max(self.heard)));
+        let unread = self.table.rows() > 0 && !self.table.waits_for_the_engine(HELD_FOR_A_CLIENT);
         // A graph that was captured in the same second explains a long step, and is counted once the step is on record.
         let captured = self.sensed.graphs > self.graphs[1];
         self.graphs = [self.sensed.graphs, self.graphs[0]];
@@ -371,6 +371,7 @@ impl Sampler {
         let signs = Signs {
             state: Some(self.state),
             silent,
+            unread,
             paces: self.steps.paces(),
             stall,
             drafts: self.minute.acceptance.zip(self.pays_above()).map(|(right, pays)| (drafted, right, pays)),

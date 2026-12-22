@@ -248,6 +248,22 @@ fn an_idle_engine_is_not_stuck_and_neither_is_one_that_has_just_got_work() {
     assert_eq!(b.opened, ["engine_stuck"]);
 }
 
+/// The engine holds 4,096 events for a client that does not read, and then waits for it. After a minute it is not that.
+#[test]
+fn with_nothing_but_very_long_answers_a_stuck_engine_is_seen_after_a_minute() {
+    let mut b = Bench::new();
+    b.run(100, SECOND, &mut |f| {
+        if f.streams() == 0 {
+            f.begin(100, 100_000);
+        }
+        f.round(2, took);
+    });
+    b.run(58, SECOND, &mut |f| f.rest(SECOND));
+    assert_eq!(b.opened, Vec::<String>::new());
+    b.run(4, SECOND, &mut |f| f.rest(SECOND));
+    assert_eq!(b.opened, ["engine_stuck"]);
+}
+
 /// The scan of the index keys makes the steps of a long context slower, and that is no fault.
 #[test]
 fn long_contexts_are_not_slow_steps() {

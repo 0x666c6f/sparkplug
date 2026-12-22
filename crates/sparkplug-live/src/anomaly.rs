@@ -40,7 +40,7 @@ macro_rules! kinds {
 const COUNT: usize = 17;
 kinds! {
     EngineFailed "engine_failed" "" "The engine has failed.",
-    EngineStuck "engine_stuck" "seconds" "A request waits for the engine, which has recorded nothing for 10 s.",
+    EngineStuck "engine_stuck" "seconds" "A request waits for the engine, which has recorded nothing for 10 s; for 60 s where every answer has 4,096 steps behind it, because then the engine may wait for clients that do not read.",
     StepSlow "step_slow" "times the best" "The median step of 10 s, less the time that grows with the context, takes 1.15 times the best median of its shape; 1.30 times with several streams.",
     StepStall "step_stall" "times the median" "One step takes more than 3 times the median of its shape, and no graph was captured.",
     DraftsWasted "drafts_wasted" "ratio" "At least 500 drafts in 60 s, and 3 points fewer are right than would pay for their rows.",
@@ -91,8 +91,10 @@ pub(crate) struct Totals {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Signs<'a> {
     pub state: Option<EngineState>,
-    /// Microseconds that the engine has recorded nothing while a request waits for it.
+    /// Microseconds that the engine has recorded nothing while there was a request.
     pub silent: Option<u64>,
+    /// Every answer is so long that the engine may be waiting for its client. Behind the server that does not last a minute.
+    pub unread: bool,
     pub paces: &'a [Pace],
     pub stall: Option<Stall>,
     /// Drafts of the last minute that could be wrong, how many of them were right, and how many have to be.
@@ -199,7 +201,8 @@ impl Rules {
             }),
             Kind::EngineStuck => {
                 let silent = s.silent.map(|us| us as f64 / SECOND as f64);
-                Reading::new(silent, 10.0).when(silent.is_some_and(|s| s >= 10.0), Critical, 0, || {
+                let limit = if s.unread { 60.0 } else { 10.0 };
+                Reading::new(silent, limit).when(silent.is_some_and(|s| s >= limit), Critical, 0, || {
                     format!("A request waits for the engine, which has given no sign of life for {:.0} s.", silent.unwrap_or(0.0))
                 })
             }
@@ -469,6 +472,8 @@ mod tests {
 
         let silent = |seconds: u64| Signs { silent: Some(seconds * SECOND), ..s.clone() };
         assert_eq!((opens(Kind::EngineStuck, &silent(10)), opens(Kind::EngineStuck, &silent(9))), (Some(1), None));
+        let unread = |seconds: u64| Signs { unread: true, ..silent(seconds) };
+        assert_eq!((opens(Kind::EngineStuck, &unread(60)), opens(Kind::EngineStuck, &unread(59))), (Some(1), None));
 
         for (streams, limit) in [(1, 11_500), (8, 13_000)] {
             let (slow, fine) = ([pace(streams, limit + 1)], [pace(streams, limit)]);
