@@ -60,11 +60,11 @@ warmup = true
 | 2 | usage error (bad flag, bad value, missing file argument) |
 | 3 | invalid artifact (magic, version, checksum, truncated, wrong architecture or recipe, a tensor missing or not the one its parameters call for) |
 | 4 | device unsupported or CUDA initialisation failed |
-| 5 | insufficient memory for the requested configuration |
+| 5 | insufficient memory for the requested configuration, `--memory-reserve` included |
 | 6 | I/O error |
 | 7 | conversion source mismatch (shape, dtype, count or magic differs from what the architecture declares, a weight is NaN or infinite, or a quantisation scale does not fit its weights) |
 | 8 | verification failed (`convert --verify`), or a gate failed or was not established (`bench --gate`) |
-| 9 | device fault during serving: a device error, a non-finite logit or a crash of the engine, while answering requests, while draining, or in the `--warmup` step |
+| 9 | device fault during serving: a device error, a non-finite logit or a crash of the engine, while answering requests, while draining, or in the `--warmup` step; an engine that hangs (`--stall-timeout`); a wrong answer in a self-check (`--self-check`) |
 | 130 / 143 | terminated by SIGINT / SIGTERM after a second signal |
 
 The first SIGINT or SIGTERM starts a graceful drain; the second exits immediately. While `serve` drains,
@@ -72,6 +72,13 @@ the active requests have `--shutdown-grace` seconds to finish and are then cance
 cancelled at once, and whoever comes is answered: 503 `shutting_down` to a chat request, 503 `draining`
 from `/healthz`, and `Connection: close` with every response. When the drain is over the socket closes, and
 the connections that are still open get 2 s to take what is left for them.
+
+With `--ssd-cache`, what is in the slots is saved after the last request, for 20 s after the grace at most, also the
+conversations whose answers were cut off. Then the self-check looks at the engine once more, if anything was saved that
+none has vouched for, and what a wrong engine has saved is deleted. An engine that has not ended its requests some 10 s
+after the grace hangs, and so does one that has not stopped soon after the save and the check: the exit code is 9. After
+a fault the process ends within 10 s, whatever state the device is in. All in all a drain takes the grace and 20 s at
+most, or 40 s with `--ssd-cache`.
 
 ### 1.4 Specified, not built
 
@@ -114,12 +121,15 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--slots N` | `--max-concurrency` | slots in the prefix cache, including the ones active requests hold; active requests ≤ min(max-concurrency, slots) |
 | `--checkpoint-budget SIZE` | `4GiB` | bytes for GDP checkpoints |
 | `--ram-tier SIZE` | `0` (off) | RAM, taken at start-up, for what the slots lose ([ADR-006](ADRs/ADR-006-64-token-hybrid-kv-gdp-prefix-cache.md)): a conversation pushed out of its slot goes on where it was. What conversations share is kept once. `1GiB` holds 180,608 tokens of KV rows, or fewer and GDP checkpoints; a size too small for one restore point exits 2. Also `SPARKPLUG_RAM_TIER`, and on `run` and `bench` |
-| `--ssd-cache DIR` | none | continue the prefix cache on an SSD, in `DIR` ([ADR-008](ADRs/ADR-008-ssd-prefix-cache.md)): a conversation resumes after a restart. A directory that cannot be used exits 6. A dense model has no GDP state and does not use it, with a warning. Also `SPARKPLUG_SSD_CACHE`, and on `run` and `bench` |
+| `--ssd-cache DIR` | none | continue the prefix cache on an SSD, in `DIR` ([ADR-008](ADRs/ADR-008-ssd-prefix-cache.md)): a conversation resumes after a restart. A directory that cannot be used exits 6. A drive without room does not: `serve` tries again every 30 s to save what found none. A dense model has no GDP state and does not use it, with a warning. Also `SPARKPLUG_SSD_CACHE`, and on `run` and `bench` |
 | `--ssd-cache-budget SIZE` | `64GiB` | bytes the SSD prefix cache may occupy in `DIR` |
+| `--ssd-cache-write-rate SIZE` | `256MiB` | the most a running server saves there in a second, so that others can use the drive as well; 0 is no limit. A server that shuts down saves as fast as it can |
+| `--memory-reserve SIZE` | `2GiB`, or 1/32 of the machine's memory if that is less | memory that stays free. A start that would not leave it exits 5. On the reference backend, whose slots take their memory when they are used, a request that would not leave it gets 429 `memory_full` instead |
 | `--anchor-interval N` | `4096` | tokens between anchors; multiple of 64; 0 disables anchors |
 | `--turn-keep N` | `8` | turn checkpoints kept per slot |
 | `--fork-threshold F` | `0.5` | reuse a slot in place if the shared prefix is at least this fraction of it |
 | `--queue-capacity N` | `8` | requests that may wait beside the active ones, N ≥ 1. A request gets 429 only when there is one for every slot and N more wait ([ARCHITECTURE.md](ARCHITECTURE.md) §7.3) |
+| `--queue-timeout SECS` | `0` | how long a request may wait there before it gets 503 `queue_timeout`; 0 is as long as its client waits |
 | `--max-prefill-rows N` | `8192` | rows per prefill pass, 1 ≤ N ≤ 8,192 (Spark A Track 2: +4.25 % at 8K prefill against 4,096) |
 | `--interleaved-prefill-rows N` | `1024` | rows of prompt read between two tokens of a stream, 1 ≤ N ≤ 8,192, `--max-prefill-rows` at most: one pass of N rows, about 0.4 s at 1,024 against 2.3 s at 8,192 `[ESTIMATE]`, or a few short prompts that take no longer together ([ARCHITECTURE.md](ARCHITECTURE.md) §7.3). Fewer rows keep the streams smoother, more read the prompts that arrive under load sooner. A request that has the engine to itself is read in full passes either way |
 | `--residency auto\|hybrid\|registered\|pageable\|pinned\|device` | `auto` | residency tier ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §7.3, §7.6); `auto` is `device` on CUDA; on the reference backend any tier but `auto` exits 4 |
@@ -128,6 +138,10 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--mlock auto\|on\|off` | `auto` | lock artifact pages |
 | `--verify-payload` | off | verify every payload checksum at start (slow; breaks the cold-start gate by design) |
 | `--warmup` | off | run one decode step before reporting ready, so that the first request does not pay for what the device loads lazily; the systemd unit sets it |
+| `--self-check auto\|off\|FILE` | `auto` | prompts with known answers. The engine is asked for them before the server is ready, at every `POST /selfcheck` (§6.13) and at intervals; a wrong answer is logged with the name of its prompt and ends the server with exit code 9. `auto` takes the file beside the artifact that has its name and ends in `.selfcheck.json`, if there is one for this artifact and these router flags. A `FILE` that is not for them exits 2 |
+| `--self-check-interval SECS` | `3600` | seconds between two self-checks of a running server; 0 leaves the ones at the start and on request |
+| `--self-check-record` | off | do not serve: verify the checksums of all weights, ask the engine for the answers, write them to the file of `--self-check` and exit. For a machine whose answers are known to be right. A file that is there keeps its prompts and gets new answers |
+| `--stall-timeout SECS` | `120`; `0` on the reference backend | an engine that has work and gets nowhere for this long hangs: the open requests get 500 `device_fault`, and the exit code is 9; 0 waits for ever |
 | `--precapture default\|all\|none` | `default` | which step graphs to capture at start. As built (M2): `default` and `all` capture the program of a step shape as a CUDA graph the first time the shape runs and replay it afterwards; `none` launches every step kernel by kernel ([ARCHITECTURE.md](ARCHITECTURE.md) §9.3). Also `SPARKPLUG_PRECAPTURE`, and on `run` and `bench` |
 | `--router-min-k N` | `6` | adaptive pruning: routes always kept |
 | `--router-cum-mass F` | `0.90` | adaptive pruning: mass threshold |
@@ -188,10 +202,11 @@ loads no weights and needs no GPU.
 | `page_cache` | how much of the weights is cached, and in 2 MiB folios. Only the owner of the file and root can see it |
 | `huge_pages` | the transparent huge page mode |
 | `memlock` | `RLIMIT_MEMLOCK` against what `--mlock` has to lock |
-| `memory` | the available memory against weights, slots, checkpoints and scratch |
-| `ssd_cache` | with `--ssd-cache` only: whether that directory can be used. It does not see that another server has the cache open |
+| `memory` | the available memory against weights, slots, checkpoints and scratch, and what has to stay free |
+| `ssd_cache` | with `--ssd-cache` only: whether that directory can be used, and whether 16 GiB are free on its drive, below which nothing is saved. It does not see that another server has the cache open |
 | `trace_out` | with `--trace-out` only: whether that file can be written |
 | `port` | `--host` and `--port` |
+| `self_check` | whether there are known answers, and whether they are those of this artifact and these router flags |
 
 A check is `ok`, `warn`, `fail` or `skipped`; what cannot be known without the artifact is skipped when none
 is named. A finding comes with one line of advice. The exit code is that of the first check that fails, which
@@ -777,7 +792,7 @@ profile the engine runs, `runtime_profile_requested` what `--profile` asked for
 | `Starting` | 503 | `{"status":"starting","stage":"register"}` |
 | `Ready`, `Busy` | 200 | `{"status":"ready","state":"Ready","queue_depth":0,"active":0,"max_concurrency":8,"uptime_s":12.3}` |
 | `Draining` | 503 | `{"status":"draining"}` |
-| `Failed` | 503 | `{"status":"failed","error":"…"}`, for the moment until the server exits with code 9 |
+| `Failed` | 503 | `{"status":"failed","error":"…"}`, for the moment until the server exits with code 9. An engine that hangs or gives wrong answers counts as one that has failed |
 
 `active` and `queue_depth` are read at one moment: together they are at most min(`--max-concurrency`,
 `--slots`) + `--queue-capacity`. The first 200 defines the end of a **cold start**.
@@ -794,7 +809,15 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `weights_bytes` | gauge | `residency` | |
 | `state_bytes` | gauge | `kind` (`kv_used`, `kv_reserved`, `gdp_ring`, `checkpoints`) | |
 | `slots_leased` | gauge | | slots held by active requests |
-| `unified_memory_bytes` | gauge | `kind` (`total`, `available`, `page_cache`, `dirty`) | from `/proc/meminfo` |
+| `unified_memory_bytes` | gauge | `kind` (`total`, `available`, `page_cache`, `dirty`, `anonymous`, `committed`, `swap_used`) | of the machine, from `/proc/meminfo` |
+| `process_memory_bytes` | gauge | `kind` (`committed`, `anonymous`, `file`, `swap`) | of the server without the device's memory, from `/proc/self/status`: what it has allocated, and which pages it holds |
+| `memory_plan_bytes` | gauge | `part` (`weights`, `slots`, `checkpoints`, `ram_tier`, `scratch`) | what the start takes for all requests to come. Gate G-S1 holds the growth of the others against it |
+| `memory_reserve_bytes`, `memory_promised_bytes` | gauge | | `--memory-reserve`, where requests are held to it, and 0 elsewhere; what the running requests may still take |
+| `memory_refused_total` | counter | | requests that got 429 `memory_full` |
+| `self_checks_total` | counter | `result` (`passed`, `wrong`) | self-checks that came to a result; a wrong one ends the server |
+| `self_check_prompts` | gauge | | prompts with known answers; 0 if the server has none |
+| `self_check_last_pass_timestamp_seconds` | gauge | | when one last passed, in seconds since 1970; 0 if none has |
+| `self_check_seconds` | gauge | | what the last one that passed took |
 | `checkpoints` | gauge | `kind` (`tail`, `turn`, `anchor`) | |
 | `requests_total` | counter | `outcome` (`stop`, `length`, `tool_calls`, `cancelled`, `rejected`, `failed`; M0 reports `completed` for stop + length) | |
 | `streams_stalled_total` | counter | | streams broken off because the client did not read them (§6.3) |
@@ -878,14 +901,17 @@ for these series are in [deploy/observability](../deploy/observability/README.md
 | 401 | `authentication_error` | `invalid_api_key` | missing or wrong bearer token |
 | 404 | `invalid_request_error` | `model_not_found` | `model` is not a served name |
 | 404 | `invalid_request_error` | `not_found` | unknown path |
+| 404 | `invalid_request_error` | `no_self_check` | `POST /selfcheck` of a server without known answers |
 | 405 | `invalid_request_error` | `method_not_supported` | the path is known, the method is not one it has; `Allow` names those |
 | 408 | `invalid_request_error` | `request_timeout` | the client stopped in the middle of its request for `--client-timeout` seconds; the connection is closed |
 | 413 | `invalid_request_error` | `request_too_large` | body exceeds `--max-body-bytes`; it is not read, and the connection is closed |
 | 429 | `rate_limit_error` | `queue_full` | FIFO queue full; `Retry-After: 1` |
+| 429 | `rate_limit_error` | `memory_full` | the machine has no memory for the request's KV rows, state ring and checkpoints (`--memory-reserve`, reference backend only); `Retry-After: 5` |
 | 500 | `server_error` | `internal_error` | bug |
-| 500 | `server_error` | `device_fault` | CUDA or numeric fault; the server then exits with code 9 |
+| 500 | `server_error` | `device_fault` | CUDA or numeric fault, or an engine that hangs; the server then exits with code 9 |
+| 500 | `server_error` | `self_check_failed` | `POST /selfcheck` found a wrong answer; the server then exits with code 9 |
 | 503 | `server_error` | `not_ready` / `shutting_down` | engine `Starting` / `Draining` |
-| 503 | `server_error` | `queue_timeout` | the request waited longer for a slot than it may. Not from `sparkplug serve`, which sets no such limit |
+| 503 | `server_error` | `queue_timeout` | the request waited longer for a slot than `--queue-timeout` allows |
 
 ### 6.10 `POST /v1/completions`
 
@@ -971,6 +997,20 @@ chat endpoint, and what that refuses in it is refused here. A prompt may be long
 waits for the engine.
 
 ---
+
+### 6.13 `POST /selfcheck`
+
+Asks the engine for the known answers of `--self-check`, one after the other and beside the other requests, and
+waits for them. The body is ignored. The API key is needed as for `/v1/*`.
+
+```json
+{"status": "passed", "prompts": 6, "tokens": 288, "seconds": 5.1}
+```
+
+404 `no_self_check`: the server has no known answers. 500 `self_check_failed`: an answer is wrong; the message names
+the prompt and the first token that differs, the open requests get 500 `device_fault`, and the server exits with
+code 9. 503 `shutting_down`: a server that drains checks itself once more before it ends, when it has saved the
+conversations. One check runs at a time: whoever asks while one runs waits for a turn.
 
 ## 7. Compatibility with the baseline deployment
 
