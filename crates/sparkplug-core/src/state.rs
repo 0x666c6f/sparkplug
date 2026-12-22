@@ -102,9 +102,9 @@ pub struct SlotLease {
     pub ring_base: u32,
     prompt_len: Position,
     policy: CachePolicy,
-    /// The grid position where the prompt leaves the closest cached history, when no checkpoint
-    /// exists there yet: prefill keeps one, so the next request that shares the prefix resumes
-    /// from it. 0 when there is none.
+    /// The grid position where the prompt leaves the closest cached history. Its checkpoint is a turn
+    /// checkpoint, whether prefill makes it or the prompt resumes from it, so the next request that
+    /// shares the prefix finds one. 0 when there is none.
     branch: Position,
 }
 
@@ -817,9 +817,9 @@ impl StatePool for HostStatePool {
             s.turn += 1;
         }
         self.stats.restored_tokens += restored_to;
-        // Where the prompt leaves the closest cached history: worth a checkpoint when none is there.
-        let fork_point = floor64(longest.min(l.saturating_sub(1)));
-        let branch = if stores && self.grid() && fork_point > restored_to { fork_point } else { 0 };
+        // Where the prompt leaves the closest cached history. If it resumes from there, that checkpoint
+        // may be a mere tail, and gone two grid positions later.
+        let branch = if stores && self.grid() { floor64(longest.min(l.saturating_sub(1))) } else { 0 };
         let lease = SlotLease { slot, restored_to, shared_prefix, ring_base: 0, prompt_len: l, policy, branch };
         if stores && restored_to > 0 {
             // The restore point may be this request's own prompt-end turn checkpoint.
@@ -1611,6 +1611,23 @@ mod tests {
         let ran = s.turn(&cat(&[&sys, &seq(6, 500)]), &seq(7, 10));
         assert_eq!((ran.slot, ran.restored, ran.shared, ran.passes), (0, 960, 1000, vec![(960, 540)]));
         assert_eq!((s.p.stats().forks, s.p.history(1).len()), (1, 1509));
+    }
+
+    /// The same where there is one already, a tail of a short conversation: the prompt that resumes from
+    /// it keeps its own when the tails have moved on, for the next prompt that begins alike.
+    #[test]
+    fn a_branch_point_is_kept_where_a_prompt_resumes_from_it() {
+        let mut s = Sim::new(2, 64, 8);
+        let sys = seq(1, 200);
+        let first = cat(&[&sys, &seq(2, 70)]);
+        s.turn(&first, &seq(3, 5));
+        assert_eq!(s.kinds(0), vec![(192, Tail), (256, Tail)]);
+        let ran = s.turn(&cat(&[&sys, &seq(4, 70)]), &seq(5, 300));
+        assert_eq!((ran.slot, ran.restored), (1, 192));
+        assert_eq!(s.kinds(1), vec![(192, Turn), (256, Turn), (448, Tail), (512, Tail)]);
+        s.turn(&cat(&[&first, &seq(3, 5), &seq(6, 300)]), &seq(7, 5));
+        assert!(!s.at(0).contains(&192), "{:?}", s.at(0));
+        assert_eq!(s.turn(&cat(&[&sys, &seq(8, 70)]), &seq(9, 5)).restored, 192);
     }
 
     #[test]
