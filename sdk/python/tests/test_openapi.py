@@ -339,6 +339,7 @@ LONG = {"temperature": 0, "logit_bias": {"113": 100}}
 UNSEEN = {
     '= "internal_error"$': "a bug of the server",
     '= "not_ready"$|NotReady/oneOf/0/properties/status = "starting"$': "`sparkplug serve` listens once the model is loaded: until then there is no connection",
+    '= "queue_timeout"$': "no flag of `serve` sets a limit for the wait",
     "NotReady/oneOf/1": "the process ends with the answers to the requests that failed",
 }
 
@@ -371,7 +372,7 @@ class Replies(unittest.TestCase):
 
     def test_replies(self):
         self.met: Set[str] = set()
-        scenarios = [self.answers, self.echoes, self.the_examples_of_the_file, self.tokens_and_models, self.refusals, self.the_key, self.a_full_queue_and_the_end, self.a_fault]
+        scenarios = [self.answers, self.echoes, self.the_examples_of_the_file, self.tokens_and_models, self.refusals, self.the_key, self.half_a_request, self.a_full_queue_and_the_end, self.a_fault]
         for scenario in scenarios:
             with self.subTest(scenario.__name__):
                 scenario()
@@ -447,7 +448,7 @@ class Replies(unittest.TestCase):
 
     def refusals(self) -> None:
         tiny = self.serve(tiny_fixture(), "--max-body-bytes", "20000", "--strict-requests")
-        for path, code in [("/", "not_found"), ("/v1/nothing", "not_found"), ("/v1/models/", "not_found"), ("/v1/models/nothing", "model_not_found")]:
+        for path, code in [("/", "not_found"), ("/v1/nothing", "not_found"), ("/v1/models/", "not_found"), ("/v1/models/%FF", "not_found"), ("/v1/models/nothing", "model_not_found")]:
             self.assertEqual(tiny.send("GET", path).json["error"]["code"], code, path)
         for status, request in [(400, b"hello\r\n\r\n"), (431, b"GET / HTTP/1.1\r\n" + b"X: x\r\n" * 101 + b"\r\n")]:
             with socket.create_connection(urlsplit(tiny.server.url).netloc.split(":"), 10) as connection:
@@ -488,6 +489,16 @@ class Replies(unittest.TestCase):
                 self.assertEqual(guarded.send(verb.upper(), path, body).status, 200 if public else 401, path)
                 self.assertEqual(guarded.send(verb.upper(), path, body, key="wrong").status, 200 if public else 401, path)
                 self.assertEqual(guarded.send(verb.upper(), path, body, key="secret").status, 200, path)
+
+    def half_a_request(self) -> None:
+        server = self.serve(tiny_fixture(), "--client-timeout", "1")
+        for path in REQUESTS:
+            with socket.create_connection(urlsplit(server.server.url).netloc.split(":"), 10) as connection:
+                connection.sendall(f"POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\n{{".encode())
+                response = http.client.HTTPResponse(connection, method="POST")
+                response.begin()
+                reply = Reply(response.status, {name.lower(): value for name, value in response.getheaders()}, response.read())
+            self.assertEqual((reply.status, server._check("POST", path, reply)), (408, []))
 
     def a_full_queue_and_the_end(self) -> None:
         one = self.serve(tiny_fixture(), "--max-concurrency", "1", "--slots", "1", "--queue-capacity", "1", "--shutdown-grace", "2")

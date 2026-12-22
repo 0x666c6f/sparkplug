@@ -109,6 +109,9 @@
           "405": {
             "$ref": "#/components/responses/MethodNotAllowed"
           },
+          "408": {
+            "$ref": "#/components/responses/RequestTimeout"
+          },
           "413": {
             "$ref": "#/components/responses/TooLarge"
           },
@@ -192,6 +195,9 @@
           },
           "405": {
             "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "408": {
+            "$ref": "#/components/responses/RequestTimeout"
           },
           "413": {
             "$ref": "#/components/responses/TooLarge"
@@ -277,6 +283,9 @@
           "405": {
             "$ref": "#/components/responses/MethodNotAllowed"
           },
+          "408": {
+            "$ref": "#/components/responses/RequestTimeout"
+          },
           "413": {
             "$ref": "#/components/responses/TooLarge"
           },
@@ -337,6 +346,9 @@
           "405": {
             "$ref": "#/components/responses/MethodNotAllowed"
           },
+          "408": {
+            "$ref": "#/components/responses/RequestTimeout"
+          },
           "413": {
             "$ref": "#/components/responses/TooLarge"
           }
@@ -391,6 +403,9 @@
           },
           "405": {
             "$ref": "#/components/responses/MethodNotAllowed"
+          },
+          "408": {
+            "$ref": "#/components/responses/RequestTimeout"
           },
           "413": {
             "$ref": "#/components/responses/TooLarge"
@@ -459,7 +474,35 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
-            "$ref": "#/components/responses/ModelNotFound"
+            "description": "No model has this name (`model_not_found`), or it is no text (`not_found`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "properties": {
+                        "error": {
+                          "properties": {
+                            "type": {
+                              "const": "invalid_request_error"
+                            },
+                            "code": {
+                              "enum": [
+                                "model_not_found",
+                                "not_found"
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
           },
           "405": {
             "$ref": "#/components/responses/MethodNotAllowed"
@@ -740,6 +783,36 @@
           }
         }
       },
+      "RequestTimeout": {
+        "description": "The client stopped in the middle of its request, for as long as `--client-timeout`. The server closes the connection.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/Error"
+                },
+                {
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "type": {
+                          "const": "invalid_request_error"
+                        },
+                        "code": {
+                          "enum": [
+                            "request_timeout"
+                          ]
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
       "TooLarge": {
         "description": "The body is larger than `--max-body-bytes`.",
         "content": {
@@ -841,7 +914,7 @@
         }
       },
       "Unavailable": {
-        "description": "The server is starting (`not_ready`) or on its way out (`shutting_down`).",
+        "description": "The server is starting (`not_ready`) or on its way out (`shutting_down`), or the request has waited for its turn for as long as it may (`queue_timeout`).",
         "content": {
           "application/json": {
             "schema": {
@@ -859,6 +932,7 @@
                         "code": {
                           "enum": [
                             "not_ready",
+                            "queue_timeout",
                             "shutting_down"
                           ]
                         }
@@ -919,11 +993,13 @@
                   "model_not_found",
                   "not_found",
                   "method_not_supported",
+                  "request_timeout",
                   "request_too_large",
                   "queue_full",
                   "internal_error",
                   "device_fault",
                   "not_ready",
+                  "queue_timeout",
                   "shutting_down"
                 ]
               }
@@ -948,6 +1024,7 @@
                     "enum": [
                       "internal_error",
                       "device_fault",
+                      "queue_timeout",
                       "shutting_down"
                     ]
                   }
@@ -2193,7 +2270,7 @@
                   "boolean",
                   "null"
                 ],
-                "description": "Whether the answer begins with the prompt. Not together with `logprobs`."
+                "description": "Whether the answer begins with the prompt. Not together with `logprobs`. All answers together repeat at most `--max-body-bytes` of their prompts."
               },
               "suffix": {
                 "type": [
