@@ -513,7 +513,7 @@ of one kind of text. A drafter starts over with every request, as the pool gives
 | In the tables | Who picks the windows |
 |---|---|
 | MTP, K = 2 and K = 1 | Every stream verifies the MTP drafts at hand, two or one, and as many are made for the next step. Main's loop makes two for up to three streams and one for more (`4546809`). |
-| Uncoordinated | Every stream's hybrid drafter fills its window as it does when it is alone, up to 7 drafts. A program pads its windows to the deepest. |
+| Uncoordinated | Every stream's hybrid drafter fills its window as it does when it is alone, up to 7 drafts. A program pads its windows to the deepest, and makes two MTP drafts for each of its streams. |
 | Uniform | The coordinator, with programs whose windows are all as deep, as main builds them. |
 | Ragged | The coordinator, with programs that hold the rows their windows ask for and no padding. No kernel does this today. |
 
