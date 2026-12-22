@@ -1,10 +1,9 @@
 //! `--ssd-cache` and `--ssd-cache-budget` (ADR-008, "Configuration"), as a group of arguments for a
-//! command that opens an engine.
+//! command that opens an engine: `serve`, `run` and `bench` of the CLI.
 //!
 //! With the feature `flags` of this crate, a command takes both flags by one field,
 //! `#[command(flatten)] pub ssd_cache: SsdCacheFlags`, and gives what [`SsdCacheFlags::config`]
-//! returns to [`crate::SsdPrefixCache::open`], on a thread of its own while the weights load, or to
-//! [`crate::SsdStatePool::open`] for the pool at once.
+//! returns to [`crate::SsdStatePool::open`].
 use std::path::{Path, PathBuf};
 
 use crate::SsdCacheConfig;
@@ -22,7 +21,8 @@ pub struct SsdCacheFlags {
 
 impl SsdCacheFlags {
     /// The directory and the configuration to open it with; `None` if no SSD prefix cache was asked
-    /// for.
+    /// for. [`crate::SsdPrefixCache::open`] takes them as well, on a thread of its own while the
+    /// weights load.
     pub fn config(&self) -> Option<(&Path, SsdCacheConfig)> {
         let dir = self.dir.as_deref()?;
         Some((dir, SsdCacheConfig { budget_bytes: self.budget, ..Default::default() }))

@@ -218,13 +218,12 @@ impl<P: StatePool> StatePool for SsdStatePool<P> {
         self.inner.release(lease, outcome)
     }
 
-    /// One batch of KV strips or one GDP checkpoint on its way to the SSD. `None`: what can be on the
+    /// One unit of a spill. `None` when nothing is left until the next request: what can be on the
     /// drive is durable.
-    fn maintain(&mut self, sink: &mut dyn Backend) -> Option<Duration> {
-        match &mut self.ssd {
-            Some(ssd) => ssd.maintain(&self.inner, sink),
-            None => self.inner.maintain(sink),
-        }
+    fn maintain(&mut self, backend: &mut dyn Backend) -> Option<Duration> {
+        let inner = self.inner.maintain(backend);
+        let spill = self.ssd.as_mut().and_then(|ssd| ssd.maintain(&self.inner, backend));
+        [inner, spill].into_iter().flatten().min()
     }
 
     fn slot_view(&self, lease: &SlotLease) -> SpkSlotView {

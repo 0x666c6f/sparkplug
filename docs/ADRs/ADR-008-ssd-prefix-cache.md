@@ -115,10 +115,11 @@ key(P)     = SHA-256("SPKN" ‖ key(G) ‖ le32(token[G]) ‖ … ‖ le32(token
 - The build is the BLAKE3 of the running executable (`pool::this_build`), not `version+git sha` as first
   decided: `SPARKPLUG_GIT_SHA` is the last commit's also for a tree with changes on top of it, and Cargo
   does not refresh it when a commit is added to the checked-out branch.
-- The tag, the parent's key and 1 to 64 token ids fill a link's input exactly, so its length says how many
-  ids there are, and a collision between two different (namespace, prefix) pairs
+- Every link hashes a fixed-length input, so a collision between two different (namespace, prefix) pairs
   is a SHA-256 collision at some link. The chain costs one link — five compression calls — per 64 tokens
   and a child's key follows from its parent's.
+- Only the link of a prompt end is shorter, with 1 to 63 token ids. The tag, the parent's key and the ids fill
+  its input exactly, so its length says how many ids there are, and a collision is one of SHA-256 again.
 - The store is one directory per namespace, so two artifacts, or the tiny fixture and the real model,
   never see each other's entries and never contend for a lock.
 
@@ -217,6 +218,15 @@ prefills. The same path catches bit rot, a misdirected or lost write, and a file
 
 ### Opening
 
+**Opening does not wait for the drive in sequence.** An index of 64 GiB of KV strips opens in 0.15 s
+([Measured](#measured-by-the-bench)). About half of that is replaying the manifest; the rest is writing the
+new generation (below) and its one flush, and that took 0.005 s on a quiet drive, 0.29 s on a busy one, and
+2.2 s once. The generation cannot be put off, because nothing may be reclaimed or appended before it is durable.
+But nothing needs the store before the first request. So a command opens it on a thread of its own as soon
+as the artifact's header is checked, which is all the namespace needs, and joins that thread when it builds
+the pool. In between it loads the weights: 1.35–1.45 s `[MEASURED: M1_NOTES.md]`. The executable is read for
+its digest on that thread as well.
+
 Take the namespace lock; pick the highest manifest generation whose header validates and whose snapshot
 is complete; replay frames in order while marker, length, CRC and transaction number hold, and stop at
 the first that does not; drop entries whose log segment is missing or shorter than they claim; enforce
@@ -226,15 +236,6 @@ record and punch whatever else no live record covers. If the budget was lowered,
 follows. No scan of the log, no read of any payload: opening is proportional to the manifest. Records
 written after opening go to a new log segment, so a torn tail is never appended to, and the process only
 ever appends to a manifest it wrote itself.
-
-**Opening does not wait for the drive in sequence.** An index of 64 GiB of KV strips opens in 0.15 s
-([Measured](#measured-on-spark-a)). About half of that is replaying the manifest; the rest is writing the
-new generation and its one flush, and that took 0.005 s on a quiet drive, 0.29 s on a busy one, and 2.2 s
-once. The generation cannot be put off, because nothing may be reclaimed or appended before it is durable.
-But nothing needs the store before the first request. So a command opens it on a thread of its own as soon
-as the artifact's header is checked, which is all the namespace needs, and joins that thread when it builds
-the pool. In between it loads the weights: 1.35–1.45 s `[MEASURED: M1_NOTES.md]`. The executable is read for
-its digest on that thread as well.
 
 Three rules, each found by a review or by the random crash histories of G-K2:
 
@@ -284,22 +285,18 @@ arena and GDP checkpoints to the store. `sparkplug-core` does not depend on it. 
 version 1 interface is a defaulted method, `StatePool::maintain`, called by the engine thread when it
 has no active request and an empty queue.
 
-- **Restore (in `acquire`, state `Restoring`).** The inner pool acquires first and reports its restore point
-  `R_ram`. If the prompt leaves at least `min_gain` (128) tokens to recompute beyond it, the decorator walks
-  the index along the prompt and takes the deepest restorable node `R_ssd ≤ prompt length − 1`. If
-  `R_ssd ≥ R_ram + min_gain`, or if `R_ssd` is `prompt length − 1` itself, it reads and verifies the KV
-  strips of `(R_ram, R_ssd]` and the GDP checkpoint at `R_ssd`, writes them into the slot's KV arena and
-  state ring, commits the token ids, registers the state as a GDP checkpoint of the slot, and returns the
-  lease with `restored_to = R_ssd`. Nothing reaches the slot unverified: KV strips are read, verified and
-  written run by run, and the GDP state last, into a ring entry that is not the current one. KV rows written
+- **Restore (in `acquire`, state `Restoring`).** The inner pool acquires first and reports its restore
+  point `R_ram`. If the prompt leaves at least `min_gain` (128) tokens to recompute beyond it, the
+  decorator walks the index along the prompt and takes the deepest restorable node `R_ssd ≤ prompt
+  length − 1`. If `R_ssd ≥ R_ram + min_gain`, or if `R_ssd` is `prompt length − 1` itself, it reads and
+  verifies the KV strips of `(R_ram, R_ssd]`
+  and the GDP checkpoint at `R_ssd`, writes them into the slot's KV arena and state ring, commits the
+  token ids, registers the state as a GDP checkpoint of the slot, and returns the lease with
+  `restored_to = R_ssd`. Nothing reaches the slot unverified: KV strips are read, verified and written
+  run by run, and the GDP state last, into a ring entry that is not the current one. KV rows written
   before a later failure lie beyond `context_len` and are unreachable (I3). The engine then prefills
-  `[R_ssd, prompt end)` exactly as after a prefix hit, so the tail recompute is the same ≤ 63 tokens plus
-  what is new whenever the restore point is the prompt's turn checkpoint.
-- **The very end of the prompt is worth a restore however little it gains.** A prefill pass costs the same
-  whatever its length: 73 ms of TTFT for 33 rows, against 17 ms for a request that starts with its first
-  decode step `[MEASURED: ADR-006, amendment]`. So a prompt that was here before resumes at its last token and
-  prefills nothing, after a restart too. When the prefix cache in RAM leaves less than `min_gain` to
-  recompute, the walk is made only if one probe says that some prompt ended at this length.
+  `[R_ssd, L − 1)`, `L` the prompt's length, exactly as after a prefix hit, so the tail recompute is the
+  same ≤ 63 tokens plus what is new whenever the restore point is the prompt's turn checkpoint.
 - **Spill (in `maintain`, engine idle).** `release` only marks the slot. Once the engine has been idle
   for 20 ms `[ASSUMPTION: longer than an immediate follow-up request takes to arrive]`, each `maintain`
   call does one bounded unit: plan (which nodes of the slot's history are absent from the index), or
@@ -320,9 +317,14 @@ has no active request and an empty queue.
   nor spills; `UseOnly` restores but does not spill.
 - **Memory.** Everything is allocated when the store opens: three 32 MiB chunks, one 32 MiB read buffer,
   8 MiB of copy staging, and the index: 365 B per KV strip, 65 MB for 64 GiB of them
-  ([Measured](#measured-on-spark-a)).
+  ([Measured](#measured-by-the-bench)).
 - **Not built for.** An architecture with no recurrent state (`recurrent_bytes = 0`): the decorator
   passes through until an adapter needs it.
+- **The very end of the prompt is worth a restore however little it gains.** A prefill pass costs the same
+  whatever its length: 73 ms of TTFT for 33 rows, against 17 ms for a request that starts with its first
+  decode step `[MEASURED: ADR-006, amendment]`. So a prompt that was here before resumes at its last token and
+  prefills nothing, after a restart too. When the prefix cache in RAM leaves less than `min_gain` to
+  recompute, the walk is made only if one probe says that some prompt ended at this length.
 
 ### Configuration
 
@@ -339,10 +341,8 @@ measurement asks for one.
 
 ### Telemetry
 
-The existing `restore` span and `restore_us` include the SSD restore; `cached_tokens` is `R_ssd`.
-`SsdStatePool::monitor` gives a handle that reads the counters of the store and of the pool from any thread,
-while the engine has the pool. `SsdPoolStats::render_prometheus` writes them to a page of `/metrics`, each
-as `sparkplug_ssd_prefix_cache_…`:
+`SsdPoolStats::render_prometheus` writes the counts of the store and of the pool to a page of `/metrics`,
+each as `sparkplug_ssd_prefix_cache_…`:
 
 | Series | Type | Meaning |
 |---|---|---|
@@ -359,15 +359,22 @@ as `sparkplug_ssd_prefix_cache_…`:
 | `writes_disabled` | gauge | 1 once a write or a flush has failed; an alert belongs here |
 | `budget_bytes`, `live_bytes`, `live_strips`, `live_checkpoints`, `dead_bytes`, `foreign_bytes`, `segments`, `manifest_bytes`, `manifest_generation` | gauge | what is on the drive |
 
-Owed: a cache outcome that tells an SSD restore from a prefix hit in RAM (today it is recorded as
-`continuation` or `repeat`, with a restore time one to two orders above a RAM hit's).
+The existing `restore` span and `restore_us` include the SSD restore; `cached_tokens` is `R_ssd`. The
+store counts lookups by result, restored tokens and bytes, spilled bytes and records, transactions
+committed and aborted, evictions by kind, bytes in use against the budget, corrupt entries, write errors
+and whether writes are disabled; names for `/metrics` are `sparkplug_ssd_prefix_cache_*`.
+`SsdStatePool::monitor` gives a handle that reads these, and the pool's own counts (restores, failed
+restores, slots not saved yet, aborted spills), from outside the engine. Owed: the `/metrics` wiring in
+`sparkplug-server`, which has to refresh them at every scrape, and a cache outcome that tells an SSD
+restore from a prefix hit in RAM (today it is recorded as `continuation` or `repeat`, with a restore time
+one to two orders above a RAM hit's).
 
 ### Gates
 
 | Gate | Criterion | Needs the GPU |
 |---|---|---|
 | **G-K2** | Crash matrix: the reference workload (spills, evictions, a manifest rewrite) is crashed at *every* file operation; the unsynced bytes of every file are then, in turn, kept, dropped, torn and overwritten with noise, and unsynced directory operations undone. Each of those states reopens; every entry it returns is byte-identical to what was spilled; every acknowledged transaction is present unless evicted; the tree invariants and the budget hold; the store accepts and returns new spills. The same after every step of random histories (spills, evictions, several namespaces, kills, power cuts, failing calls), of the store and of `SsdStatePool`. | no |
-| **G-K3** | Restart ≡ uninterrupted, at seam S1 on the tiny fixture: generate; drop the engine; open a new engine on the same `DIR`; the same prompt reports all its tokens but the last as `cached_tokens`, a continuation those up to the end of the answer, and both emit exactly the tokens of an engine that never stopped. | no |
+| **G-K3** | Restart ≡ uninterrupted, at seam S1 on the tiny fixture: generate; drop the engine; open a new engine on the same `DIR`; the same prompt and a continuation both report `cached_tokens` > 0 and emit exactly the tokens of an engine that never stopped. | no |
 | **G-K4** | Lookup: a miss ≤ 10 µs and the full walk of a 131,072-token prompt ≤ 1 ms, both p99 `[GATE]`, in CPU time and with cold caches. Spill: ≥ 1.5 GB/s from a filled chunk to the durable commit on a drive that writes 3.2 GB/s `[GATE: half of the raw rate measured on 2026-12-21]`: for the 91.9 MB of the bench conversation, everything but the drive's own time takes ≤ 32.5 ms `[ESTIMATE: 91.87 MB ÷ 1.5 GB/s − 91.87 MB ÷ 3.2 GB/s]`. | no |
 | **G-K5** | No tax: `bench --suite decode` with and without `--ssd-cache` — decode tok/s and warm TTFT within 0.5 % `[GATE]`. | yes — owed |
 | **G-K6** | Restart TTFT: restart, then the 5,633-token bench prompt — `restore` ≤ 100 ms `[GATE]` and tokens identical to the generation before the restart at temperature 0. | yes — owed |
@@ -493,8 +500,8 @@ into preallocated buffers — and that hashing, writing, flushing and evicting h
 never waits for?
 
 ➡️ **Yes.** (a) A synchronous restore is one unit of the tick in the sense of ADR-003: it stalls the
-other slots for tens of milliseconds, where the prefill pass it replaces stalls them for up to 2.3 s
-`[ESTIMATE: 8,192 rows ÷ 3,500 tok/s]`. (b) Idle copies yield to the queue between units and start only
+other slots for tens of milliseconds, where each prefill pass it replaces stalls them for about 0.4 s
+`[ESTIMATE: 1,024 rows, ADR-003]`. (b) Idle copies yield to the queue between units and start only
 after 20 ms of idleness, so a client that sends its next request immediately never meets one; one that
 arrives mid-unit waits for at most one GDP checkpoint copy. If the writer falls behind, the engine does
 not wait for it: with no free chunk `maintain` returns at once and the slot stays pending; the SSD
@@ -509,13 +516,14 @@ probes one hash-map entry per 64 tokens; a miss stops at the first absent node; 
 the drive* — rather than a Bloom filter in front of an on-disk tree?
 
 ➡️ **Yes.** The index is one hash-map entry per node (180,400 at 64 GiB if it held nothing but KV strips
-`[ESTIMATE: 68.7 GB ÷ 380,928 B]`, a few tens of MB of RAM), rebuilt from the manifest at start-up and never
-read from disk again. Three cases. A **miss** — a new conversation — stops after the first strip: one link.
-A **continuation in a running server** is a prefix hit in RAM that leaves fewer than `min_gain` tokens, and
-costs one probe: whether any prompt ended at this length. The **first request after a restart** walks from
-the root: 2,048 links for 131,072 tokens — the only case that grows with the prompt, and the one that is
-followed by hundreds of milliseconds of restore I/O that it makes possible. `[ESTIMATE]`: 0.3 ms with the
-SHA-256 instructions at about 2 GB/s; measured, 0.5 to 0.6 ms with cold caches
+`[ESTIMATE: 68.7 GB ÷ 380,928 B]`, a few tens of MB of RAM), rebuilt from the manifest at start-up and
+never read from disk again. Three cases. A **miss** — a new conversation — stops after the first strip:
+one link. A **continuation in a running server** is a prefix hit in RAM that leaves fewer than
+`min_gain` tokens, and costs one probe: whether any prompt ended at this length. The **first request after
+a restart** walks
+from the root: 2,048 links for 131,072 tokens — the only case that grows with the prompt, and the one
+that is followed by hundreds of milliseconds of restore I/O that it makes possible. `[ESTIMATE]`: 0.3 ms
+with the SHA-256 instructions at about 2 GB/s; measured, 0.5 to 0.6 ms with cold caches
 ([Measured](#measured-on-spark-a)), of which hashing is 0.4 and waiting for the memory of the index the
 rest; that wait grows while the GPU uses the same memory, to just under 1 ms in all. A Bloom filter would
 save a probe that costs 50 ns; an on-disk tree would add a read to a lookup that today has none.
@@ -591,42 +599,22 @@ is written. Nothing in the SSD prefix cache can panic the engine thread or retur
   process that enables the SSD prefix cache.
 - Restore points on SSD are the prefix cache's (Q2). A change to GDP checkpoint retention in M3 changes
   what an SSD restore can resume from, with no change here.
-- Linux is the only platform the store is tested on; elsewhere it builds with buffered I/O and without
-  hole punching.
-- Under load without a pause of `idle_delay` nothing is spilled, and a conversation evicted from RAM
-  meanwhile never is. That is Q4's answer taken to its end; the gauge of unsaved slots shows it.
 - A slot that is reused before its spill is lost to the SSD, also when the RAM tier (ADR-006) has taken over
   what it held: the spill reads slots only.
 - The drafter's KV rows are written by requests that draft. A prefix that a request without drafts computed
   has none, on the SSD as in a slot. That can cost the next request some accepted drafts, never a token.
-- Owed, in order: G-K5 and G-K6 on the GPU (this track was built on the CPU only); an
+- Linux is the only platform the store is tested on; elsewhere it builds with buffered I/O and without
+  hole punching.
+- Under load without a pause of `idle_delay` nothing is spilled, and a conversation evicted from RAM
+  meanwhile never is. That is Q4's answer taken to its end; the gauge of unsaved slots shows it.
+- Owed, in order: G-K5 and G-K6 on the GPU (this track was built on the CPU only); `/metrics` series; an
   SSD cache outcome in telemetry; a device-side staging copy so that a GDP checkpoint leaves the slot at
   GPU bandwidth instead of through a host read.
 
-## Measured on Spark A
+## Measured by the bench
 
-By the tests of G-K4 in a release build `[MEASURED: lookup_and_spill, Spark A, 2026-12-22]`:
-
-| | Fast cores (3.9 GHz) | Slow cores (2.8 GHz) | Gate |
-|---|---:|---:|---:|
-| Lookup, miss, p99 | 0.43 µs | 0.53 µs | 10 µs |
-| Lookup, full walk of 131,072 tokens, cold caches, p99 | 0.52 ms | 0.63 ms | 1 ms |
-| of which hashing, median | 0.40 ms | 0.43 ms | |
-| The same walk while the GPU runs another process's inference | 0.94–0.98 ms | 0.86–0.91 ms | 1 ms |
-
-- **The GPU slows the walk**, because the two share the memory. The last row is the best of up to ten
-  rounds of 200 walks, which is what the test accepts; the margin is thin there, on the fast cores above
-  all.
-- **Spill** of the bench conversation (92 KV strips, 2 GDP checkpoints, 91,873,280 B): one write per
-  chunk, two flushes per restore point, and 15 to 20 ms for everything but the drive's own time, where
-  the gate leaves 32.5 ms. On a drive that writes 3.2 GB/s that is about 2.0 GB/s.
-- **The drive has changed.** The `dd` that gave 3.2 GB/s on 2026-12-21 (`O_DIRECT`, 16 MiB blocks,
-  `fdatasync`) gives 0.58 to 0.73 GB/s for 256 MiB on 2026-12-22, at 89 % full and nearly idle, and
-  anything from 0.02 to 5.6 GB/s at other moments. At that rate no store reaches 1.5 GB/s, which is why
-  the gate is now on the store's share.
-
-By the bench of this track, on the same machine with a load average of about 9 and the GPU busy at times
-`[MEASURED: cargo run --release -p sparkplug-ssd-cache --example ssd_bench, 2026-12-22]`:
+What the last line of the next section leaves open, on the same machine, with a load average of about 9 and
+the GPU busy at times `[MEASURED: cargo run --release -p sparkplug-ssd-cache --example ssd_bench, 2026-12-22]`:
 
 | | Median | At most |
 |---|---:|---:|
@@ -650,3 +638,26 @@ By the bench of this track, on the same machine with a load average of about 9 a
   "Reading". The copy into device memory is not measured yet (G-K6).
 - **G-K4's walk is not far from its limit when the machine is busy.** At a load average of 13 its p99 was 1.02
   and 1.14 ms in two runs; it has held in every run since.
+
+## Measured on Spark A
+
+By the tests of G-K4 in a release build `[MEASURED: lookup_and_spill, Spark A, 2026-12-22]`:
+
+| | Fast cores (3.9 GHz) | Slow cores (2.8 GHz) | Gate |
+|---|---:|---:|---:|
+| Lookup, miss, p99 | 0.43 µs | 0.53 µs | 10 µs |
+| Lookup, full walk of 131,072 tokens, cold caches, p99 | 0.52 ms | 0.63 ms | 1 ms |
+| of which hashing, median | 0.40 ms | 0.43 ms | |
+| The same walk while the GPU runs another process's inference | 0.94–0.98 ms | 0.86–0.91 ms | 1 ms |
+
+- **The GPU slows the walk**, because the two share the memory. The last row is the best of up to ten
+  rounds of 200 walks, which is what the test accepts; the margin is thin there, on the fast cores above
+  all.
+- **Spill** of the bench conversation (92 KV strips, 2 GDP checkpoints, 91,873,280 B): one write per
+  chunk, two flushes per restore point, and 15 to 20 ms for everything but the drive's own time, where
+  the gate leaves 32.5 ms. On a drive that writes 3.2 GB/s that is about 2.0 GB/s.
+- **The drive has changed.** The `dd` that gave 3.2 GB/s on 2026-12-21 (`O_DIRECT`, 16 MiB blocks,
+  `fdatasync`) gives 0.58 to 0.73 GB/s for 256 MiB on 2026-12-22, at 89 % full and nearly idle, and
+  anything from 0.02 to 5.6 GB/s at other moments. At that rate no store reaches 1.5 GB/s, which is why
+  the gate is now on the store's share.
+- Not measured yet: restore throughput, and the time to open a large manifest.

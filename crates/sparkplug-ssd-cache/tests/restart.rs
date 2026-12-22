@@ -6,8 +6,8 @@
 //! compared by the tokens they emit and by the bits of their log-probabilities: one wrong bit in a
 //! KV row rarely changes a token of this model, but it does change those.
 //!
-//! The engine does not call [`StatePool::maintain`] yet. Until it does, the tests call it in its
-//! place, while it is idle.
+//! The engine does not call [`SsdStatePool::maintain`] yet: the `StatePool` trait has no such call.
+//! Until it does, the tests call it in the engine's place, while the engine is idle.
 #![cfg(unix)]
 
 use std::io::{BufRead, BufReader};
