@@ -56,7 +56,7 @@ sparkplug/
 ├── LICENSE                          # Apache-2.0
 ├── README.md
 ├── docs/
-├── tools/                           # ckpt_inventory.py, byte_budget.py (CPU-only, stdlib-only)
+├── tools/                           # ckpt_inventory.py, byte_budget.py, kernel_lab/ (CPU-only, stdlib-only)
 └── crates/
     ├── sparkplug-core/
     │   └── src/

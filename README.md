@@ -208,6 +208,10 @@ python3 -I tools/byte_budget.py <checkpoint-dir> --w25 <moe_wht64_ldlq_225.bin>
 <venv>/bin/python -B tools/cv4_baseline_quant.py …   # torch, numpy, safetensors and a baseline source tree; usage in its header
 ```
 
+The [Kernel Lab](docs/KERNEL_LAB.md) (`tools/kernel_lab`) looks at the CUDA kernels without a GPU: registers and
+spills against a budget, shared memory by rows, the launches and bytes of a step, and where a traced step's
+time went.
+
 [prod-bench](tools/prod_bench/README.md) measures any OpenAI-compatible server, `sparkplug serve` or the
 vLLM baseline, with the W25 v3 protocol (decode at c1/c4/c8, GSM8K-300, Needle 32K) and reports the gates
 of SPEC §10. It is a standalone Rust binary, and its tests run CPU-only against a mock server:
