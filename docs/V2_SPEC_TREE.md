@@ -50,6 +50,7 @@ Tags as in [SPEC.md](SPEC.md), plus `[PUBLISHED: source]` as in [V2_IDEAS.md](V2
 | **MTP drafts on demand** | Drafts the MTP drafter makes behind a step of lookup drafts, in a program of their own, because that step made none. |
 | **Mark** | What the longest match had said of a token before the token came: nothing, that token, or another one (§3.3). |
 | **Broken copy** | A copy of at least four tokens that the text has left. The rest of it is offered as drafts again (§3.3). |
+| **Prediction** | The text a request sends along because it expects its answer to be that, or nearly (§3.6). |
 | **Draft** (widened) | A token proposed for a future position by any drafter, not only the MTP drafter. |
 | **Draft tree** | The drafts of one window when they are not a single chain: every draft follows row 0 or another draft. |
 | **Parent row** | The row whose token a draft follows. Row 0 has none. |
@@ -363,6 +364,8 @@ forget its oldest tokens and finds no more (§3.5). Here:
   token (`len`) by the last one. The hybrid drafter rates the first draft of a chain by it (§3.3).
 - `other_match(not)` is the longest earlier occurrence that went on with none of the tokens `not`: the next
   guess where those are wrong (§4.5).
+- `match_within(sources)` is the longest one that goes on inside a stretch of the text: where the sequence is in its
+  prediction (§3.6).
 - `truncate(len)` takes back the most recent pushes (an answer asked for again, an edited turn);
   `clear()` starts a new request and keeps the calibration.
 
@@ -437,6 +440,65 @@ and over the replay corpus. No drafter uses it.
 
 Both copy from the most recent of equally long matches: the first of them gives 0.9 % fewer tokens per step
 ([V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md) §5.1).
+
+### 3.6 Predictions
+
+A client that asks for an edit, or asks again, often has most of the answer already and can send it along: OpenAI's
+Predicted Outputs. To the lookup drafter it is one more text to copy from, with one difference: it is known where to start.
+`predict(prediction)`, right behind `begin(prompt)`, puts it into the index so that the very first draft is its first token.
+
+**What the index holds** is a sequence that never was, for the sake of one match:
+
+```text
+the prompt ………………… w x y z | the prediction ……………………………………………… | w x y z | what is emitted from here on
+                      ▲      └ its first token is the first draft   ▲
+                      └───── these are the same, so they match ─────┘
+```
+
+- **The last tokens of the prompt, 16 at most, stand behind the prediction once more.** The sequence ends as it did before.
+  The match is set to its end in front of the prediction, whatever else would match (`a_prediction_is_what_comes_next`).
+- **From there on it is a text like any other.** While the answer goes as predicted, the match runs on without a search.
+  Where it leaves the prediction, copies that broke, the marks and the rates of §3.3 do what they always do, and a match of
+  the prompt that is longer wins. The index is the one that these tokens give, in this order
+  (`behind_a_prediction_the_index_is_one_of_these_tokens`).
+- **Any time between two steps will do.** A model that thinks first is told the prediction once its thinking has ended.
+  Another prediction takes the place of the last one.
+
+**Bounds:**
+
+| | Bound |
+|---|---|
+| Length | The ring takes as many tokens of it as half its capacity, 32,768 by default; a longer one is cut there. So the end of the prompt keeps its place in the other half. And a copy in step with the prediction, half a ring and 16 tokens behind at most, finds it in the ring however long it runs. |
+| Memory | None beyond the index and the marks. Nothing is allocated (`tests/no_alloc.rs`). |
+| Time | One push for every token, 7 ns `[MEASURED]` (§9). |
+| Without a prompt | There is nothing to match before the first token of a sequence, so a prediction is left out there. An empty one changes nothing. |
+
+**No token depends on it.** A prediction makes drafts, and verification emits the K = 0 sequence whatever was drafted
+(§5.1). `whatever_is_predicted_the_k0_sequence_is_emitted` runs the answer itself, a disturbed one, random tokens and none
+through windows of every shape, with the MTP drafter and without, greedy and sampled. With the answer itself 300 tokens
+take 38 windows: every one but the last emits 8. With one that is mostly right they take less than three quarters of the
+windows they take without, and with a random one at most 5 % more. In `tests/batch.rs` streams with and without
+predictions share their programs, lose their drafters and get them back, and every stream emits its K = 0 sequence.
+
+**What came of it.** `CopyTrace::predicted` counts the tokens of the prediction that the answer said and those it did not:
+what `accepted_prediction_tokens` and `rejected_prediction_tokens` in OpenAI's usage ask for.
+
+- A token is accepted while the answer follows the prediction from its first token on, and again behind two tokens in a row
+  that stand in it. So one changed token costs 3 of them: itself, and the two it takes to find the place again. Tokens put
+  in cost 2, however many they are, and ten left out cost 12.
+- Each token counts once, however often the answer says it. The two counts add up to the length of what was sent, with the
+  part that the ring did not take among the rejected.
+- It depends on the two texts alone, not on the windows they were emitted in, nor on where a draft was copied from
+  (`what_came_of_a_prediction_is_what_was_said_of_it`).
+
+**What it is worth** `[ESTIMATE]` ([V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md) §7.6): nothing where the prompt has
+the text, since lookup finds it there. Where only the client has it, as with a file, a task or a question that is answered
+again, 56 % to 145 % more tokens per second at one stream, 33 % to 62 % at four and 17 % to 33 % at eight. One that is
+wrong costs up to 2 %.
+
+**What calls it.** Nothing yet. `LookupDrafter`, `HybridDrafter` and the drafters of the pool (§7.6) have `predict`; the
+engine's `HostDrafter` does not, and no request of the server brings a prediction as far as the engine. What is missing is a
+call with a default that does nothing, `fn predict(&mut self, prediction: &[TokenId]) {}`, and the place to make it (§7.4).
 
 ## 4. The draft tree
 
@@ -1090,6 +1152,7 @@ What the host's turn needs there, read from the source and not built:
 | K in a batch | `host_k_for_batch` of this branch reads `SPK_MTP_MAX_BATCH`, which is gone since 4546809. With the coordinator nothing needs that function; for one slot it returns the K it is given. |
 | The window | The drafts go into the entry's control block before `place`, which has to write the blocks even where rows and K are those of the step before. |
 | `mtp_drafts` | Bounds what the entry adds to `usable` in `BatchPlan::of`, not its `k`, which also bounds what it verifies. The program drafts as deep as the entry that asks for most. |
+| A prediction (§3.6) | Right behind `begin`, where a request is admitted. For one that thinks first, in `commit_step`, behind the token that ends the thinking. |
 | `observe`, `observe_mtp`, `extend` | In `commit_step`, with the entry's own K, and before it returns behind the first token. |
 | Drafts on demand | Behind the last commit of the program, and before another program overwrites its readouts. The `DraftOnly` half runs over all entries of the program, from the control blocks they started it with. An entry that did not ask gets drafts too, which changes no token. |
 | The first token | `first_token`, `emit_first` and `FirstToken` are gone, and with them the call of `mtp_drafts` in the first token's own program. The host could be asked for that step as well; here it is not, and HD-3, HD-11 and the replay count on that. `Seam::start` in `tests/tree_window.rs` starts its slots with `emit_first`. |
