@@ -4,38 +4,46 @@
 a value that conforms to a schema. It serves OpenAI's `response_format` (`json_object`, `json_schema`)
 and the arguments of tool calls. It compiles a Draft 7 schema into an automaton over bytes, turns the
 state of the automaton into a mask over the vocabulary, and does that for every row of a window of
-drafts.
+drafts. It also follows whole answers, with their reasoning and their calls, and finds the tokens that a
+sampler has to look at under a mask.
 
-**State.** Built in Wave 5 on branch `feat/w5-grammar-constrained`, on the CPU only. The crate has no
-dependencies, and nothing uses it yet: the server still refuses `response_format`, and tool arguments are
-as the model writes them. Section 7 says where Wave 6 puts it in. Outside the crate and this file, the
-branch adds one line to the root `Cargo.toml` and one entry to `Cargo.lock`.
+**State.** Built on the CPU only: the automaton and its masks in Wave 5, the rest in Wave 6 on
+`feat/w6-constrained-decoding`.
 
-**Tags.** `[MEASURED-CPU]` was measured with this branch on Spark A, on one Cortex-X925 core, with other
-work on the machine; the load is given with the tables. `[ESTIMATE]` is a projection.
+- The crate is done for the chat format of Mistral. It has no dependencies.
+- The engine has a hook for it, on `feat/w6-engine-scheduler`.
+- `response_format` and `strict` tools in the server are a patch, handed over with this branch, because the
+  server belongs to another lane. It was tested with that engine on the reference backend, with random
+  weights. §7 says how the parts fit together and what is open.
+- **No real model has written under a grammar yet, and nothing here was measured on the GPU.**
+
+Outside the crate and the documents, the two branches add a line to the root `Cargo.toml` and an entry to
+`Cargo.lock`.
+
+**Tags.** `[MEASURED-CPU]` was measured on Spark A, on one Cortex-X925 core, with other work on the
+machine; the load is given with the tables. `[ESTIMATE]` is a projection.
 
 ## 1. In short
 
 | | |
 |---|---|
-| Correct | 21.6 million random texts got the verdict of an independent validator, 8.4 million of them "conforms" (§6) |
+| Correct | 30 million random texts got the verdict of an independent validator, 12 million of them "conforms" (§6) |
 | One mask, NemoChonk-Nano's 262,144 tokens | p50 1.8 µs, p99 29 µs, no allocation `[MEASURED-CPU]` |
 | One mask, a synthetic BPE vocabulary of 131,072 tokens | p50 1.4 µs, p99 18 µs, no allocation `[MEASURED-CPU]` |
-| The masks of a whole window, 8 rows | p50 17 µs, p99 164 µs; with cold caches and a busy memory p50 0.1 ms, p99 0.5 ms (§5) `[MEASURED-CPU]`. That worst case is 0.6 % and 2.5 % of a K = 2 step `[ESTIMATE: against 19.52 ms, M2_NOTES §9]` |
+| The masks of a whole window, 8 rows | p50 17 µs, p99 164 µs; with cold caches and a busy memory p50 0.1 ms, p99 0.5 ms (§5.1) `[MEASURED-CPU]` |
+| The masks of a whole step, 16 streams with 3 rows each | 0.25 ms with cold caches. Made while the device computes, they make the step no longer (§5.3) `[MEASURED-CPU]` |
+| A token from a row in which 250,000 tokens are allowed | at temperature 0.7 in 0.04 instead of 2.07 ms, greedy in 0.02 instead of 0.30 ms, bit for bit the same draw (§5.2) `[MEASURED-CPU]` |
 | Speculation | changes no token, for chains and for trees (§3.4) |
 | Text that is certain | 44–63 % of the bytes of the sample tool calls and report; it can be drafted without a model (§3.5) |
 | Set-up | the vocabulary once per model: 96 ms and 27 MB; a grammar per request: 2 µs to 0.8 ms `[MEASURED-CPU]` |
-
-The mask is not what a constrained step will wait for. That is the host sampler, which at temperature 0.7
-needs about 2 ms for a row inside a string; §7.3 has a way to make it five times faster.
 
 ## 2. The interface
 
 ```
 schema text ──► Grammar ─────────┐
-                                 ├──► SpecGrammarSession ──► a mask per row ──► sampler
-token bytes ──► VocabMaskIndex ──┘            ▲                                    │
-                                              └──────── commit(emitted tokens) ◄───┘
+                                 ├──► SpecGrammarSession ──► a mask per row ──► Candidates ──► sampler
+token bytes ──► VocabMaskIndex ──┘            ▲                                                   │
+                                              └────────────── commit(emitted tokens) ◄────────────┘
 ```
 
 | Type | What it is | One per |
@@ -44,7 +52,11 @@ token bytes ──► VocabMaskIndex ──┘            ▲                   
 | `GrammarOptions` | Which texts of a value are let through (§4.4). `canonical()` is meant for the server | |
 | `VocabMaskIndex` | The vocabulary, prepared: `new(&[Vec<u8>])`, `mask(state, mask)`, `fast_forward(state, drafts)` | model; shared |
 | `GrammarState` | How far a text has come, in bytes: `advance`, `can_end`, `end`, `forced`, `checkpoint`, `rollback`, `commit`, `fork` | text |
-| `SpecGrammarSession` | The same in tokens, with the vocabulary and the terminators: `mask_chain`, `mask_tree`, `check_chain`, `check_tree`, `commit`, `fast_forward`, `fork` | sequence |
+| `SpecGrammarSession` | The same in tokens, with the vocabulary and the terminators: `mask_chain`, `mask_tree`, `mask_after`, `check_chain`, `check_tree`, `commit`, `fast_forward`, `resume`, `fork` | sequence |
+| `AnswerRules` | What the answers to a request may say (§3.8): a grammar for the text, the tools with or without one for their arguments, how many calls. `Marks` are the control tokens between the parts | request; shared |
+| `AnswerSession` | The way of one answer through its parts. The methods of a `SpecGrammarSession`, but for trees | answer |
+| `Candidates` | The tokens of a row that a sampler has to look at under a mask (§3.6): `find(logits, mask, temperature, min_p)` | sampler |
+| `StepMasks` | The masks of up to 16 streams for one step, made ahead (§3.7): `prepare(windows, budget)`, `row(stream, session, drafts)` | engine |
 
 - A mask is a `&mut [u64]` of `index.words()` words. Bit `t % 64` of word `t / 64` is token `t`. `mask`
   also returns how many tokens may follow and whether the text may end.
@@ -53,7 +65,7 @@ token bytes ──► VocabMaskIndex ──┘            ▲                   
 - `Grammar` and `VocabMaskIndex` never change once made, and are shared between threads by `Arc`.
 
 The front page of the crate (`src/lib.rs`) has an example of the whole way, from a schema to the end of a
-text. It runs with the tests.
+text, and `AnswerRules` has one with reasoning and a tool. Both run with the tests.
 
 ## 3. How it works
 
@@ -147,6 +159,69 @@ As the only drafter, with the text cut by NemoChonk-Nano's own tokenizer
 Nearly every draft that failed was the last one of its run: after a forced `"` the model writes `",` in
 one token. A drafter that pays for its rows may leave that last draft out.
 
+### 3.6 The token of a row
+
+Inside a string nearly the whole vocabulary is allowed, and a sampler that goes through it token by token
+takes 2 ms per row. But it draws only from tokens near the best one, and these are few. `Candidates` finds
+them in two passes over the row, 64 logits at a time beside a word of the mask (`src/candidates.rs`):
+
+1. the best allowed token;
+2. every allowed token above a **floor**: `best/T + ln(min_p)`, less a margin, times `T`.
+
+**The draw is the same, bit for bit.** What lies below the floor weighs less than `min_p`, so the sampler
+would drop it; what lies above it and is still too light, the sampler drops itself. The margin has to grow
+with `best/T`: the sampler divides in single precision, and a fixed margin loses tokens at small
+temperatures. With `min_p` 0 nothing may be dropped, and only those tokens are left out that change no sum
+in double precision. At temperature 0 the first of the best tokens is the only candidate.
+
+`top_k` and `top_p` act on what `min_p` leaves, so they give the same tokens too. A penalty or a bias has to
+be in the logits before. The pairs go to `sample_candidates` of `sparkplug-core`, or `logits()` to any
+sampler that takes a whole row.
+
+### 3.7 The masks of a step
+
+A mask depends on the drafts before its row and not on the logits, and the drafts are known when the step
+is launched. So the masks of a step can be made while the device computes it (`src/step.rs`):
+
+```
+device            |--------------- the step ---------------|
+host       launch | masks |            waits               | logits, a token per row, commit
+```
+
+`StepMasks::prepare` takes a window per stream, for up to 16 streams, and a time budget. It makes the first
+row of every stream, then the second of each, because a row counts only if all drafts before it are kept.
+`row` then gives the mask of a row. If that one was not made in time, or was made for another place in the
+text, it is made on the spot, so what a row gets never depends on what was prepared. `late()` counts these.
+
+One thread is enough. Helper threads were built, measured and taken out again: with four of them the masks
+of 16 streams under the hardest schemas took 6.8 instead of 13.6 ms, and the step, at 102 ms, took no
+less time `[MEASURED-CPU]`.
+
+**The engine does not need this today.** It keeps the sampled token if it is allowed, and asks for masks
+only after a refusal (§7.2). `StepMasks` is for a step that needs the mask of every row: one that masks
+first, or a sampler on the device that takes masks (§7.5).
+
+### 3.8 Whole answers
+
+JSON is only a part of what a model says. `AnswerRules` say which parts are held to a grammar, and an
+`AnswerSession` follows one answer through them, token by token (`src/answer.rs`):
+
+| Part | If it is free | Under a grammar |
+|---|---|---|
+| The text of the answer | every token | JSON, and an end where it is complete. In place of its first token also reasoning, once, or a call |
+| Reasoning | every token | every token, but no end: the JSON is still to come |
+| The name of a tool | – | the name of one of the tools, then `[ARGS]` |
+| Arguments | every token | JSON, and where it is complete an end or another call |
+
+- So an answer with a format is either one JSON text or calls. Beyond `calls(n)` no other call can begin.
+- Where the answer begins is where the prompt has left off: `AnswerStart` is a text, reasoning, a name, or the
+  arguments of a tool. `resume` takes what a prompt has of the text already.
+- Tools with a grammar and tools without one can stand side by side. A name that several tools begin with is
+  followed as far as they agree.
+- What is certain goes across the parts: after `[TOOL_CALLS]` the name of the only tool, `[ARGS]` and the
+  first key can all be drafts of one window.
+- Speculation changes no token here either, by the argument of §3.4.
+
 ## 4. What a schema may say
 
 ### 4.1 Supported
@@ -195,7 +270,7 @@ lists them with their places, so that the server can log them.
 
 `GrammarOptions::complete()` lets through every JSON text of every conforming value, up to the nesting
 limit. That is more freedom than a model can use, and it includes endless whitespace. `canonical()`
-leaves one way to write what the schema decides, and **this is what the server should use**:
+leaves one way to write what the schema decides, and **this is what the server uses**:
 
 | | `complete()` | `canonical()` | Why |
 |---|---|---|---|
@@ -236,9 +311,13 @@ types (1.8 MB) within 45 ms.
 
 ## 5. Latency
 
-`cargo run --release --offline -p sparkplug-grammar --example mask_latency [tokens | tekken.json]`
+Three benchmarks, each with a made-up vocabulary or with that of a `tekken.json`:
 
-The benchmark writes documents token by token under seven grammars, cut as a tokenizer would and also at
+`cargo run --release --offline -p sparkplug-grammar --example <name> [tokens | tekken.json]`
+
+### 5.1 Masks
+
+`mask_latency` writes documents token by token under seven grammars, cut as a tokenizer would and also at
 random. It times the mask at every token: the median of 7 batches of 8 calls. "Cold" is a single call
 after 64 MB of other data went through the caches, as after a step of the model. The synthetic vocabulary
 is made from a fixed seed by the splitting rules of BPE tokenizers, and has more tokens with quotes than
@@ -273,8 +352,9 @@ it met. Ten more runs had numbers like the busy ones: 20 to 43 µs at p50 for on
 at p99, and 0.39 ms at most. The longest window of all took 0.72 ms. Warm caches hide all this: there p50
 stays between 1.4 and 1.5 µs.
 
-**Wave 6 should reckon with the busy rows,** because the engine's own work on the GPU uses the same
-memory. But no step has to wait for its masks: they can be made while the GPU works on it (§7.2, item 3).
+**Reckon with the busy rows,** because the engine's own work on the GPU uses the same memory. Even they may
+be kind: writing 64 MB does not empty every cache of this chip, and data used over and over stayed in one of
+them (§5.2). But a step need not wait for its masks (§3.7).
 
 **By place, synthetic 131,072 tokens, p50 (p99) in µs:**
 
@@ -313,204 +393,247 @@ last member, so all 150 stay alive until then.
 **With thousands of types** a mask takes longer: at most 0.95 ms for a union of 150 types with members of
 their own, and 4.2 ms for one of 4,000 (32,000 tokens).
 
+### 5.2 The token of a row
+
+`sampler_latency` writes three documents under their grammars, and at every token draws from a made-up row of
+logits: from all tokens of the mask, one by one, and from the `Candidates`. The two draws have to agree in
+the token and in every bit of its probability. A model that is "sure" has one favourite, one that is "unsure"
+many tokens near the best. 262,144 made-up tokens, in µs, at a load of 23 `[MEASURED-CPU]`. At a load of 4
+the medians were the same within a few percent.
+
+| Where the text is | Allowed | T, `min_p` | The model is | One by one, p50 | Candidates, p50 / p99 | Tokens left |
+|---|---:|---|---|---:|---:|---:|
+| between strings, in a name | 2 | 0 | sure | 2.7 | 0.8 / 8.0 | 1 |
+| | | 0.7, 0.01 | sure | 10.2 | 1.5 / 18 | 1 |
+| in a number | 1,110 | 0 | sure | 4.0 | 0.8 / 0.9 | 1 |
+| | | 0.7, 0.01 | sure | 19.0 | 1.6 / 1.6 | 1 |
+| | | 1, 0.005 | unsure | 22.0 | 6.0 / 13 | 206 |
+| **in a string** | 250,129 | 0 | sure | 303 | **17** / 21 | 1 |
+| | | 0.7, 0.01 | sure | 2,068 | **37** / 38 | 2 |
+| | | 0.7, 0.01 | unsure | 2,067 | **47** / 104 | 341 |
+| | | 1, 0.005 | sure | 2,066 | **37** / 39 | 5 |
+| | | 1, 0.005 | unsure | 2,468 | **373** / 1,074 | 6,204 |
+
+So a draw inside a string is 18 times as fast when greedy, and 45 to 55 times at temperature 0.7. The last
+row is the worst case: thousands of tokens weigh enough, and most of the time goes into sorting them.
+
+- **At `min_p` 0** nothing may be left out. Sorting what is left takes 16 to 17 ms both ways, and finding it
+  0.5 ms. The engine's sampler, which selects instead of sorting, needs 1 ms.
+- **A row that no cache has** makes it 40 instead of 17 µs, and 75 instead of 37. To see that it took 64
+  different rows, one after the other: a row that was used before came back quickly even after 64 MB of other
+  data had been written.
+- **Before it is sampled, a row has to be read.** What the engine does for that, a copy of its megabyte and a
+  check that all are numbers, takes 60 to 90 µs per row from the host's memory. How long it takes from the
+  device's was not measured.
+
+**The engine has a fast sampler of its own** (`RowSampler`, on `feat/w6-engine-scheduler`). Under a mask it
+first copies the allowed logits together, and inside a string these are a quarter of a million. The optional
+patch of §7.4 lets it look only at the tokens near the best, which is the idea of §3.6 in that sampler. Inside
+a string, model sure / unsure, p50 in µs, at a load of 9, and of 25 for the row with the patch
+`[MEASURED-CPU]`:
+
+| | T 0 | T 0.7, `min_p` 0.01 | T 1, `min_p` 0.005 | T 1, `min_p` 0 |
+|---|---:|---:|---:|---:|
+| `RowSampler` under a mask | 144 / 146 | 152 / 169 | 154 / 955 | 983 / 987 |
+| the same with the patch | 19 / 20 | 42 / 51 | 42 / 132 | 976 / 1,013 |
+| `Candidates`, then `RowSampler` | 18 / 17 | 40 / 44 | 40 / 121 | 1,364 / 1,356 |
+| `Candidates`, then `sample_candidates` | 19 / 18 | 40 / 49 | 41 / 355 | 17,420 / 16,612 |
+
+### 5.3 The masks of a step
+
+`step_latency` lets a thread stand in for the device. It is busy for as long as a step takes there
+`[MEASURED: M2_NOTES.md at 419038a]`, and writes to memory all the while, so the host works with cold caches.
+The host makes the masks for three rows per stream, after the step or during it. Then it copies the rows of
+logits it samples from, a megabyte each, and draws the tokens. The hard schema is a union of 4,000 types.
+Medians in ms, at a load of 32 to 74 `[MEASURED-CPU]`:
+
+| Streams | Schemas | Step | Masks made in | Longer without a grammar | Longer with masks after the step | Longer with masks during the step | Rows copied in | Tokens drawn in |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | usual | 18.8 | 0.04 | 0.01 | 0.07 | **0.01** | 0.14 | 0.10 |
+| 4 | usual | 33 | 0.11 | 0.01 | 0.12 | **0.01** | 0.49 | 0.25 |
+| 8 | usual | 51 | 0.16 | 0.01 | 0.21 | **0.01** | 0.92 | 0.40 |
+| 16 | usual | 102 | 0.25 | 0.01 | 0.26 | **0.02** | 1.75 | 0.68 |
+| 1 | hard | 18.8 | 0.67 | | 0.69 | **0.02** | 0.12 | 0.01 |
+| 4 | hard | 33 | 4.0 | | 4.3 | **0.02** | 0.42 | 0.02 |
+| 8 | hard | 51 | 6.9 | | 6.9 | **0.02** | 0.81 | 0.04 |
+| 16 | hard | 102 | 14.6 | | 14.6 | **0.02** | 1.67 | 0.11 |
+
+- **With the masks made during the step** it is as long as without a grammar. In none of these steps did a row
+  have to wait for its mask (`late` is 0).
+- **Copying and drawing come after the step** in any case, since they need its logits.
+- **On so busy a machine single steps** were up to 39 ms late, those without a grammar up to 14 ms. Three more
+  runs agree on the medians, except where one of them met a load of 92 during the hard schema. Differences of
+  0.1 or 0.2 ms are noise: steps without a grammar had such too, and once 0.65 ms.
+
 ## 6. How it was tested
 
-94 tests run in about 7 seconds. The judge in the random tests is a JSON reader and a validator in
-`tests/common` that share no code with the crate. The schemas are random too: nested, recursive, with
-every assertion of §4.1. Texts are written with random whitespace, escapes, number forms and member
-orders, and cut into tokens at random places. `GRAMMAR_FUZZ=n` runs n times as many, and `GRAMMAR_SEED`
-picks others.
+159 tests run in about 5 seconds, and in 6 without optimization. The judge in the random tests is a JSON
+reader and a validator in `tests/common` that share no code with the crate. The schemas are random too:
+nested, recursive, with every assertion of §4.1. Texts are written with random whitespace, escapes, number
+forms and member orders, and cut into tokens at random places. `GRAMMAR_FUZZ=n` runs n times as many, and
+`GRAMMAR_SEED` picks others.
 
-The last long run was on the final code, with seeds 71 to 73. Everything passed:
+The last long run was on the final code, with seeds 81 to 83 and 40 times as many cases. Everything passed:
 
 | Property | Checked |
 |---|---:|
-| A text is accepted if and only if its value conforms | 8,389,351 texts accepted, 13,210,108 refused |
-| Whatever the grammar allows ends in a conforming value | 538,734 texts written by the grammar; 1,110 more got stuck, all where `is_free_of_dead_ends()` had said that it may happen |
-| A mask has exactly the tokens that the automaton takes | 2,209,897 states |
-| The mask of a row is that of a decoder that went there | 897,819 rows of random trees |
-| Speculation changes no token | 451,495 steps with chains and trees; 731,629 drafts kept, 415,103 against the grammar |
-| A state is what its text makes it, whatever happened before | 103,304 rollbacks, 215,962 commits, 199,729 forks |
-| Forced text is the only text there is | 1,414,973 bytes |
+| A text is accepted if and only if its value conforms | 3,352,798 texts accepted, 5,286,977 refused. In Wave 5 it was 8,389,351 and 13,210,108 with other seeds |
+| Whatever the grammar allows ends in a conforming value | 1,077,460 texts written by the grammar; 2,216 more got stuck, all where `is_free_of_dead_ends()` had said that it may happen |
+| A mask has exactly the tokens that the automaton takes | 6,651,183 states |
+| The mask of a row is that of a decoder that went there | 1,078,494 rows of random trees |
+| Speculation changes no token | 543,071 steps with chains and trees; 877,749 drafts kept, 501,997 against the grammar |
+| A state is what its text makes it, whatever happened before | 124,967 rollbacks, 258,753 commits, 240,081 forks |
+| Forced text is the only text there is | 1,711,028 bytes |
+| The candidates give the token and the probability that all allowed tokens give, bit for bit | 720,000 rows, many with logits right at the floor |
+| A row of a step gets its mask whatever was prepared, in time or not | 2,451,276 rows; 67,069 steps prepared in full, 28,931 in part |
+| An engine writes the same texts at every window, batch and budget | 63,629 texts; 624,362 drafts kept in 144,564 steps |
+| An answer is right if and only if every part of it is | 661,558 answers right, 1,018,442 wrong |
+| The mask of an answer has the tokens that can come and no other | 885,735 places |
+| The rows of a window across the parts of an answer | 2,323,013 rows |
+| What is certain in an answer is all that can come | 1,270,833 tokens of text, 170,343 control tokens; 1,079,360 places with a choice |
+| An engine writes the same answers with drafts and without | 18,000 answers; 203,397 tokens in 98,162 steps |
+
+How often each token comes is tested by itself: 60,000 draws in each of ten cases against the probabilities
+worked out by hand, for the draw under a mask and for the rule of ADR-015.
 
 The other tests are written by hand: every keyword with good and bad values, all texts of a few JSON
 tokens, every byte and every pair of bytes in a string, every Unicode character, all escapes, the exact
 ends of number ranges, refusals with their messages, hostile schemas on a stack of 1 MB, threads, and
-payloads as OpenAI's guide, Pydantic and Zod write them.
+payloads as OpenAI's guide, Pydantic and Zod write them. Wave 6 added the edges of what clients send:
+objects and arrays in each other, `enum` values that begin alike or look like patterns, cut characters,
+members in every order, empty and null values, tools whose names begin alike, and every refused keyword in
+13 places. `full_vocabulary` checks masks and times with 262,144 tokens, with cold caches too.
 
-To see whether the tests notice mistakes, 39 were put into the code on purpose, one at a time. The tests
-catch all of them, one only since a test was added for it.
+To see whether the tests notice mistakes, faults were put into the code on purpose, one at a time: 39 in
+Wave 5 and 76 in Wave 6 (11 in the sampler's shortcut, 12 in the masks of a step, 15 for the edges, 38 in
+whole answers). The tests notice all but one, which turned out to change nothing, and some only since a test
+was added.
 
-## 7. Wave 6: where it goes in
-
-Line numbers are those of this branch (`b809f2a` for the files of the engine and the server).
+## 7. How it is connected
 
 ### 7.1 Who knows what
 
-A request switches between reasoning, content and tool arguments, and only some of these are JSON. The
-engine should not learn that. **Recommendation:** `sparkplug-core` gets a small trait, and the server
-implements it for its chat format, with a `SpecGrammarSession` for the parts that are JSON.
-
-```rust
-/// What a request may say next. (sparkplug-core)
-pub trait Constraint: Send + std::fmt::Debug {
-    /// A mask per row of a window: row 0 for the token after the last one emitted, row r + 1 for
-    /// the token after `drafts[..=r]`.
-    fn masks(&mut self, drafts: &[TokenId], masks: &mut [u64]);
-    /// Cuts `drafts[..len]` where they break the rules, writes drafts for what is certain after
-    /// them, and returns how many there are then.
-    fn draft(&mut self, drafts: &mut [TokenId], len: usize) -> usize;
-    /// Takes the tokens that a step emitted.
-    fn commit(&mut self, emitted: &[TokenId]);
-}
-```
-
-The modes, in the terms of [API_AND_CLI.md](API_AND_CLI.md) §6.5:
-
-| Mode | Mask | Ends with |
+| | Knows | Where |
 |---|---|---|
-| `Reasoning`, and `Content` without `response_format` | every token | the control tokens of §6.5, as today |
-| `Content` with `response_format` | the session. Before its first token, `[THINK]` may come too if the request reasons and has not yet, and `[TOOL_CALLS]` if it has tools | `</s>` |
-| `ToolName` | every token | `[ARGS]`: from there on the grammar of the tool with that name |
-| `ToolArgs` | the session of that tool | `</s>`, and `[TOOL_CALLS]` unless `parallel_tool_calls` is false |
+| The crate | JSON, schemas, the parts of an answer, the vocabulary | `crates/sparkplug-grammar` |
+| The engine | that a request may bring a `Constraint`, which says what may come. Nothing of JSON | `sparkplug-core`, `engine/constraint.rs`, on `feat/w6-engine-scheduler` |
+| The server | the chat format, the fields of a request, and what to answer if a schema cannot be kept | `sparkplug-server`, `response_format.rs`: patch 1 of §7.4 |
 
-Where a request starts is known already: `Start` (`prompt.rs` l.68), with which the output parser begins.
-It is `ToolArgs` if `tool_choice` names a function. If the prompt ends in the middle of an answer (a
-prefix message), the session first takes the tokens of that text with `commit`. If it refuses them, the
-request is a 400.
+**Which token comes** is settled in [ADR-015](ADRs/ADR-015-sampling-under-a-grammar.md): the one sampled as
+without a grammar, if it is allowed, and else a second draw among the allowed ones.
 
-`mask_chain` serves a window within one mode. If a draft switches the mode, go through the window row by
-row on a clone of the mode, with `commit` and `mask`. Both are exact, by the argument of §3.4.
-
-The core then needs one function of the crate, `mask_tokens`. As the crate has no dependencies of its
-own, depending on it costs nothing.
-
-### 7.2 `sparkplug-core`: the engine
-
-1. **`engine/request.rs` l.16.** `GenerateRequest` gets `constraint: Option<Box<dyn Constraint>>`. It
-   derives `Clone`, so the trait also needs a way to clone the box.
-2. **`engine/step.rs` l.527, `admit`.** `in_graph` also asks for `constraint.is_none()`. A constrained
-   request then takes the host sampler and the full head. The Q2 screen cannot serve it: its candidates
-   are the tokens near the best one, and the best allowed one may not be among them.
-3. **`engine/step.rs` l.863, `host_sampled`.** For each entry `b`, `masks` is asked with its drafts,
-   `pre[b].window_ids[1..=pre[b].k_drafts]`. Rows after those are padding. **The place is between
-   `run_step` and `sync()`** (l.866 and 867): masks depend on the drafts and not on the logits, so they
-   can be made while the GPU works on the step, and then they cost no time. They are applied after
-   `read_logits`, which refuses logits that are not finite.
-4. **`engine/step.rs` l.791, `commit_step`.** `constraint.commit(&ids)`, where `ids` joins `a.emitted`.
-   The terminators of the session are the stop tokens that the engine has, so the end of the turn must be
-   one of them: `ignore_eos` and a constraint exclude each other.
-5. **Row 0 without any token** is a dead end (§3.1). The request must end with an error, not with `stop`.
-
-### 7.3 `sparkplug-core`: `sampler.rs`
-
-`Sampler::sample` (l.136) gets the masks as one more argument. In `HostSampler::sample` (l.383) the mask
-acts after logit bias and penalties, in place of the call of `sample_logits`:
+### 7.2 The engine
 
 ```rust
-/// `sample_logits` over the tokens of a mask; `None` if there are none.
-pub fn sample_masked(logits: &[f32], mask: &[u64], temperature: f32, top_k: u32, top_p: f32, min_p: f32, seed: u64, position: Position) -> Option<Sampled> {
-    let cands = mask_tokens(mask).map(|t| (t, logits[t as usize]));
-    let best = best_of(cands.clone())?;
-    if temperature == 0.0 {
-        return Some(Sampled { token: best.0, logprob: 0.0 });
-    }
-    Some(draw(&kept_candidates(cands, temperature, min_p), top_k, top_p, seed, position))
+/// Follows the text of one request and says what may come next. (sparkplug-core)
+pub trait Constraint: Send + Sync + std::fmt::Debug {
+    fn masks(&mut self, drafts: &[TokenId], masks: &mut [u64]);
+    fn draft(&mut self, drafts: &mut [TokenId], len: usize) -> usize;
+    fn commit(&mut self, emitted: &[TokenId]);
+    fn boxed(&self) -> Box<dyn Constraint>;
 }
 ```
 
-- `min_p`, `top_k` and `top_p` then apply to what the grammar allows, and the draw stays a function of
-  the seed and the position. This code was run against `sample_candidates`: the same tokens.
-- **Choose from the mask; do not write −∞ into the logits.** Between strings the sampler then reads a few
-  logits instead of all, and an empty mask cannot turn into a token.
-- `None` in a later row belongs to a draft that breaks the grammar. Verification stops before it, so any
-  token may stand there.
-- Log-probabilities stay those of the model, as now.
+A request has it in `GenerateRequest::constraint`. An `AnswerSession` does what it asks for, in a line each:
 
-Time of one row, on made-up logits for 262,144 tokens `[MEASURED-CPU]`:
+| `Constraint` | Asked for | `AnswerSession` |
+|---|---|---|
+| `draft` | cut the drafts where they break the rules, go on with what is certain, and say how many there are | `fast_forward(drafts, check_chain(&drafts[..len]))` |
+| `masks` | a mask per row of the window | `mask_chain(drafts, masks)` |
+| `commit` | take the tokens of a step | `commit(emitted)` |
+| `boxed` | another one at the same place | `clone()` |
 
-| Row | Tokens allowed | Greedy | Temperature 0.7, `min_p` 0.01 |
-|---|---:|---:|---:|
-| no constraint, as now | 262,144 | 755 µs | 2,036 µs |
-| before a value | 76 | 1.2 µs | 14 µs |
-| inside a string | 257,317 | 309 µs | 2,411 µs |
+What a step does with it:
 
-A K = 2 window inside a string would spend about 7 ms here, more than a third of a step
-`[ESTIMATE: three rows]`. Most of it is one exponential per token. A comparison first avoids it: with
-`floor = best + t × (ln(min_p) − 0.01)`, only logits of at least `floor` go to `kept_candidates`, which
-decides as before. In a random test that kept the same 8.8 million candidates, and it took 412 instead of
-2,142 µs `[MEASURED-CPU]`. It helps every host-sampled request, with or without a grammar.
+1. **Before the step,** `draft` cuts the drafts at hand and adds certain text. The engine runs as many of them
+   as pay for their rows, by how often such drafts were right.
+2. **The step runs as for any request,** with the Q2 screen and K14, or the host's sampler if the request
+   needs that.
+3. **After it,** the host asks whether the tokens are allowed, with `draft` again. That takes 0.2 µs, and
+   nearly always it is all there is to do.
+4. **If one is refused,** the step goes on from its head: the full logits over the readout that the trunk
+   left, `masks` for the window, and the second draw. Then the window is verified again.
+5. **`commit`** takes what the step emitted.
 
-### 7.4 Drafts
+- **A refused token costs a seventh of a step** at c1 `[ESTIMATE: the full head 2.19 ms, M2_NOTES.md §8 at
+  f24d4d4; three rows to read, 0.08 ms each; masks and draw 0.2 ms; of a step of 18.3 ms, ADR-003 at
+  1f13177]`. In a batch the other requests of the program wait for it too. If a model is refused once in
+  twenty steps, that is 0.7 %.
+- **Where nothing may follow,** the request ends with an error of its own and the engine goes on. The server
+  refuses schemas that have such places (§3.1).
+- **`ignore_eos` and a constraint** exclude each other, since a constrained text ends with a stop token.
+- **`EngineStats`** counts the tokens drawn again (`redrawn`) and the drafts of certain text by themselves
+  (`forced_drafted`, `forced_accepted`): they are kept far more often than others and would hide what the
+  drafters achieve. `/metrics` does not show these counts yet.
 
-- **The drafts at hand**, from the MTP drafter or from a host drafter: `check_chain` says how many follow
-  the grammar. A step should not run the others, since each row costs its experts.
-- **After them**, `fast_forward(drafts, len)` adds what is certain. On `feat/w5-spec-adaptive-batched`
-  the place is `decode_step`, between `propose_beside` and the copy of the proposal into `window_ids`.
-- **Trees:** `mask_tree(tokens, shape.parents(), masks)` takes a `WindowShape` of that branch as it is.
-- **Count acceptance separately** for constrained requests. Drafts of certain text are kept far more
-  often than others and would hide what the drafters themselves achieve.
+The engine lane tests its hook with constraints made for the tests (C-1 to C-7). Six more tests were written
+here before that hook was seen, for a trait of the same shape, and pass on it: what a request says does not
+depend on K, on the head, on who samples or on its neighbours, and a dead end fails one request alone.
 
-### 7.5 `sparkplug-server`: `schema.rs` and around it
+### 7.3 The server
 
-1. **At start**, next to the tokenizer: `VocabMaskIndex::new` over `tokenizer.token_bytes(t)` for every
-   `t` below `vocab_size()`. The masks must have a bit for every logit. Here both are 262,144; otherwise
-   pad with empty tokens.
-2. **`schema.rs` l.172–185** refuses `json_object` and `json_schema`. Instead, `conversation()` (l.419)
-   reads the field as it reads `tools`:
-   `read(vec![no_messages(), ("response_format".to_owned(), format)]).map_err(|e| template_error("response_format", e))?.response_format`.
-   The template then also writes the schema into the prompt. NemoChonk-Nano has a setting for it,
-   `json_schema`.
-3. **Compile** in `chat.rs` `start()` (l.516), before the request is submitted:
+What patch 1 does, for models with Mistral's format:
 
-   ```rust
-   let grammar = match &format {
-       ResponseFormat::Text => None,
-       ResponseFormat::JsonObject => Some(Grammar::json_object(&GrammarOptions::canonical())),
-       ResponseFormat::JsonSchema(schema) => Some(Grammar::json_schema(&pyjson::dumps(schema), &GrammarOptions::canonical())
-           .map_err(|e| ApiError::invalid_value("response_format", e.to_string()))?),
-   };
-   ```
+1. **At start** the index of the vocabulary is made on a thread of its own, so no request waits for it.
+   Control tokens, tokens that end an answer and numbers without a token have no bytes in it.
+2. **`response_format`**, `text.format` and `strict` are read. A format is held or refused, whatever
+   `json_schema.strict` says: it is never dropped silently. Tools are held only if they say `strict: true`,
+   because clients send schemas today that nobody has checked.
+3. **The schemas are compiled** before the engine gets the request, with `canonical()` and the members in the
+   client's order. What cannot be kept is a 400 with the keyword and its place:
+   `` the schema of `response_format` cannot be enforced: `pattern` is not supported in a constrained output
+   (at #/properties/zip) ``. So is a schema with dead ends (§3.1), with the advice to use `anyOf` or a
+   constant per branch.
+4. **Where the answer begins** is known from the prompt. A `prefix` message may have been begun by somebody
+   else and in another way. If it is no beginning of a canonical text, the rules are made again for any way
+   to write JSON, with at most 64 characters of whitespace in a row. If it is none of that either, the request
+   is a 400.
+5. **`/tokenize`** refuses what a chat is refused for.
 
-   A message then reads: `` `minimum` must be a number (at #/properties/age)``. Compiling takes
-   microseconds, but a schema of megabytes takes 0.1 s, which does not belong on a thread that serves
-   other connections.
-4. **Tools** go through `Grammar::tool_arguments(&pyjson::dumps(&tool.parameters), …)`. Today any schema
-   is accepted there, so a refusal must not become an error for clients that work now. With
-   `strict: true` it is a 400. Otherwise the tool stays unconstrained, and the log says why.
-   `template/request.rs` l.87 drops `strict` today and has to keep it.
-5. **An undecided `oneOf`** (`!grammar.is_free_of_dead_ends()`) in `response_format` is best refused,
-   with the advice to use `anyOf` or a member with a constant per branch.
-6. **`json_object`** means an object here, as OpenAI has it. The template tells the model "object or
-   array" (`ResponseFormat::settings_schema`). One of the two should change.
+A request without a format and without strict tools gets no rules, and nothing changes for it.
 
-A constrained answer can still be cut: by `max_tokens` (`finish_reason: "length"`), by a `stop` string of
-the client, or by a cancellation. Only a text that ended by itself is certain to be complete.
+Ten tests run the server with the real engine and a model of random weights, which would never write JSON by
+itself: every finished answer conforms, in a stream and without, at every K, with tools and without, for
+several choices and for a crowd of clients, through chat completions and `/v1/responses`.
 
-### 7.6 Order of work
+### 7.4 The patches
 
-| # | Where | What | Done when |
-|---:|---|---|---|
-| 1 | core | the trait, `sample_masked`, the host path | on the reference backend, K = 2 equals K = 0 under a grammar, as X-15 shows it without one; every finished answer conforms at temperature 0, 0.7 and 2 |
-| 2 | server | the index, `response_format` | `json_object` and `json_schema` answer 200 in the contract tests; every refusal names its place |
-| 3 | server | the arguments of tools | `sparkplug_tool_call_invalid_json_total` counts only answers cut by a limit |
-| 4 | core | drafts from the grammar | more tokens per step on tool calls, measured on the device |
-| 5 | cuda | masks in K14 | a constrained step no longer needs the host sampler |
+They are handed over with this branch, because their files belong to other lanes. In this order, once
+`feat/w6-engine-scheduler`, `feat/w6-openai-parity` and this branch are merged:
 
-These change with it: `tests/chat.rs` l.237 and the unit test in `schema.rs` l.583, which expect the
-refusal; [API_AND_CLI.md](API_AND_CLI.md) §6.1 (the row of `response_format`), §6.5 ("Forcing is by
-prompt prefix, not by grammar") and §6.9; [SPEC.md](SPEC.md) item 31 and §11.
+| Patch | What it does | Without it |
+|---|---|---|
+| `1-response-format` | §7.3 | formats are refused, and `strict` has no effect |
+| `2-docs` | API_AND_CLI, SPEC, M3_SERVER_NOTES and the README say so | |
+| `optional-a-masks-behind-the-head` | after a refusal the masks are made while the device computes the full head | the step waits for them: 17 µs, or up to 0.5 ms with cold caches |
+| `optional-b-masked-draw` | the engine's sampler looks only at the tokens near the best (§5.2) | a second draw inside a string takes 0.15 to 1 ms. With it, it is 0.02 to 0.13 ms, but at `min_p` 0 still 1 ms |
 
-For item 5, a mask is 32 KB per row. Greedy decoding may even keep the Q2 screen: if an allowed token is
-among the candidates and lies above the screen's bound, the best allowed token is among them too.
+### 7.5 What is open
+
+- **A real model.** How often is it refused, how much of the certain text does it cut as we do, what does a
+  constrained answer cost, and how good is it? `redrawn` and `forced_accepted` answer the first two.
+- **Models with a chat format of their own.** Qwen4 and Muse-Glimmer write calls in tags, with bare values,
+  and that needs rules of its own. A `response_format` alone would need nothing new here, since the control
+  tokens around their reasoning can be `Marks`. But their renderers have no place that shows the model the
+  schema, so the server refuses it.
+- **Masks on the device.** K13's screen and K14 could take a mask, 32 KB per row, and then nothing would have
+  to be done again after a refusal. Whether that pays depends on how often there is one. `StepMasks` has the
+  masks ready in time (§3.7). Greedy decoding may keep the screen even so: if an allowed token is among the
+  candidates and lies above the screen's bound, the best allowed token is among them too. ADR-015 would have
+  to be looked at again.
+- **`/metrics`** should show `redrawn` and the forced drafts. A model that keeps writing what the grammar
+  refuses is slow, and this is where one would see it.
+
+A constrained answer can still be cut: by `max_tokens` (`finish_reason: "length"`), by a `stop` string of the
+client, or by a cancellation. Only a text that ended by itself is certain to be complete.
 
 ## 8. What it does not do
 
-- **`pattern`, `format` and `multipleOf`** are the keywords that clients will miss first. `pattern` needs
-  a regular expression automaton next to the string automaton, and the masks inside such a string would
-  no longer be ready in advance.
-- **The name of a tool** between `[TOOL_CALLS]` and `[ARGS]` is not JSON and is not constrained.
-- **The model does not know the grammar.** It is only kept from leaving it. If the prompt does not show
-  the schema as well, the JSON is valid and its content may be poor.
-- **Quality was not measured.** Nothing here ran a model. How constrained answers compare with free ones
-  is a question for the gates, after step 2 of §7.6.
+- **`pattern`, `format` and `multipleOf`** are the keywords that clients will miss first. `pattern` and
+  `multipleOf` are refused, `format` has no effect. `pattern` needs a regular expression automaton next to
+  the string automaton, and the masks inside such a string would no longer be ready in advance.
+- **The model does not know the grammar.** It is only kept from leaving it. Mistral's template shows it the
+  schema, if the tokenizer has a setting for that, as NemoChonk-Nano's has. If the prompt does not show it,
+  the JSON is valid and its content may be poor.
+- **Quality was not measured.** How constrained answers compare with free ones is a question for the gates.
+- **`json_object`** is an object here, as OpenAI has it. Mistral's template tells the model "object or array".

@@ -26,9 +26,9 @@ it.
   one: the best *allowed* token may not be among them. A sampler that applies the mask first therefore
   needs the logits of the full head on the host in every step of a constrained request.
 - **That costs every step.** The full head takes 2.19 ms for three rows and the screen 1.25 ms
-  `[MEASURED: M2_NOTES.md §8 at f24d4d4]`. On top come a megabyte per row to read, 0.2 to 0.3 ms if no
-  cache has it, and the draw, 0.04 ms inside a string
-  `[MEASURED-CPU: V2_GRAMMAR_CONSTRAINED.md §5, made-up logits]`.
+  `[MEASURED: M2_NOTES.md §8 at f24d4d4]`. On top come, for every row, a megabyte to read, 0.06 to
+  0.09 ms, and the draw, 0.04 ms inside a string
+  `[MEASURED-CPU: V2_GRAMMAR_CONSTRAINED.md §5.2, made-up logits in the host's memory]`.
 - **Speculation must change no token** ([ADR-005](ADR-005-two-milestone-m1-m2-mtp-cuda-graph.md)). A
   draft is kept if it is the token the row gets, so the token of a row has to be a function of the row,
   its mask, the seed and the position, and of nothing else.
@@ -42,7 +42,7 @@ and `top_p`. `q` is the same over the allowed tokens only. `p(A)` is how much of
 |---|---|---|
 | **Keep the first draw if it is allowed, else draw from the allowed tokens with a second variate** | `p(t) + (1 − p(A)) · q(t)` | **chosen** |
 | Mask first, then sample | `q(t)` | every step needs the full head and the host's sampler, for the sake of the few whose token is refused. K14 and the screen could take masks (32 KB per row), but that is work on two kernels, and nobody has measured whether it pays |
-| Second draw with the first variate | not `q` for the second draw | the first variate is known to point at a refused token, so the second draw would depend on where that one was. The test of the crate sees it: chi² is more than ten times what it may be |
+| Second draw with the first variate | not `q` for the second draw | the first variate is known to point at a refused token, so the second draw would depend on where that one was. The test of the crate sees it: chi² is 8 to 260 times what it may be (ten cases, eight seeds each) |
 | Draw from `p` until a token is allowed | `p(t)` over `p(A)` | there may be no end: `min_p` and `top_p` can leave no allowed token at all |
 | Take the best allowed token instead | — | it is another distribution: at temperature 1 the text would be greedy wherever the model strays |
 
@@ -57,9 +57,9 @@ distance (total variation) between the allowed part of `p` and `q`. They are **t
   1, `min_p` 0.005.
 
 Else they differ in the tail alone: which unlikely tokens stay depends on what the best one is. On made-up
-rows of 300 tokens, a third of them allowed, the distance is 0.01 to 0.03 at temperature 0.7 and `min_p`
-0.01 with the best token refused, at most 0.01 at `top_p` 0.9, and 0.10 to 0.16 at `top_k` 12
-`[MEASURED-CPU: tests/candidates.rs]`.
+rows of 300 tokens, a quarter of them allowed, the distance is 0.01 to 0.03 at temperature 0.7 and `min_p`
+0.01 with the best token refused, at most 0.01 at `top_p` 0.9, 0.10 to 0.16 at `top_k` 12, and 0.04 to 0.11
+at `top_k` 20, `top_p` 0.8 and `min_p` 0.02 together `[MEASURED-CPU: tests/candidates.rs]`.
 
 **Rules for whoever implements it:**
 
@@ -80,10 +80,15 @@ rows of 300 tokens, a third of them allowed, the distance is 0.01 to 0.03 at tem
   counter and needs no other code. Another independent variate would serve as well, but it must be the
   same on the host, in the reference backend and in a kernel.
 
+**Where it is.** The engine does this on `feat/w6-engine-scheduler` (`engine/constraint.rs` and
+`engine/host.rs` in `sparkplug-core`), with this second variate. V2_GRAMMAR_CONSTRAINED.md §7.2 follows a step
+through it.
+
 **Tests.** `tests/candidates.rs` in `sparkplug-grammar` draws 60,000 tokens for each of ten cases and
 compares how often each came with `p(t) + (1 − p(A)) · q(t)`, and checks the distance to `q` against the
-formula above. It does the same with the first variate used twice, which must fail. On the engine, the
-isolation tests decide: K = 2 has to equal K = 0 under a grammar, as it does without one.
+formula above. It does the same with the first variate used twice, which must fail. On the engine, test C-1
+works out every token of an answer again from the logits of its row, and others show that an answer under a
+constraint is the same at every K and beside any neighbour.
 
 ## Consequences
 
@@ -94,8 +99,8 @@ isolation tests decide: K = 2 has to equal K = 0 under a grammar, as it does wit
 - The price is a distribution that is not quite `q` at `top_k`, at `top_p`, or where the best token is
   refused. What it keeps instead is what the model would have said.
 - A model that keeps writing what the grammar refuses, say line breaks where the grammar wants a space,
-  makes every such step expensive. The count of refused tokens belongs into the metrics, because it shows
-  this.
+  makes every such step expensive. The count of refused tokens (`EngineStats::redrawn`) belongs into
+  `/metrics`, because it shows this.
 - **To be looked at again** when K13 and K14 take masks. Masking first would then cost nothing, and a
   change would give constrained requests other tokens for the same seed, except in the three cases above.
 

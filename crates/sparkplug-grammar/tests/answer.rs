@@ -407,8 +407,8 @@ fn a_mask_has_the_tokens_that_can_come_and_no_other() {
         }
         seen += 1;
     });
-    println!("{seen} places, {ended} of 400 answers came to an end");
-    assert!(seen > 5000 && ended > 300, "{seen} places, {ended} of 400 answers came to an end");
+    println!("{seen} places, {ended} answers came to an end");
+    assert!(seen > 5000 && ended > 300, "{seen} places, {ended} answers came to an end");
 }
 
 #[test]
@@ -916,6 +916,6 @@ fn an_engine_writes_the_same_answer_with_and_without_drafts() {
         assert_eq!(text, truth, "for {request:?}");
         written += text.len();
     }
-    println!("{ended} of 150 answers ended, {written} tokens in {steps} steps");
-    assert!(ended > 100 && written > steps * 3 / 2, "{ended} of 150 answers ended, {written} tokens in {steps} steps");
+    println!("{ended} answers ended, {written} tokens in {steps} steps");
+    assert!(ended > 100 && written > steps * 3 / 2, "{ended} answers ended, {written} tokens in {steps} steps");
 }
