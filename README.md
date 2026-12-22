@@ -14,9 +14,9 @@ front.
 > with other work (they share the memory with the GPU). Measured with the stock model
 > ([docs/M2_NOTES.md](docs/M2_NOTES.md)):
 >
-> - one stream, temperature 0: **112.8 tok/s** including TTFT (gate 110, baseline 92.94);
-> - cold prefill of 5,960 tokens: TTFT 1.644 s (gate 1.703 s, baseline 1.811 s);
-> - through the server: 224 to 256 tok/s in all for 4 streams, and 291 to 329 tok/s for 8;
+> - one stream, temperature 0: **118.2 tok/s** including TTFT (gate 110, baseline 92.94);
+> - cold prefill of 5,960 tokens: TTFT 1.624 s (gate 1.703 s, baseline 1.811 s);
+> - through the server, on different prompts: 250 tok/s in all for 4 streams, 346 for 8 and 365 for 16;
 > - GSM8K-300: 290 correct against the baseline's 289 (on an earlier commit, 4c5d14a).
 >
 > Still owed are the two comparisons that need new runs of the baseline (model parity, `spark-real-bench`),
