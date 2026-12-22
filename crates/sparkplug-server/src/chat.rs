@@ -21,7 +21,7 @@ use crate::json::Json;
 use crate::metrics::{Outcome, Rates};
 use crate::outbox::{outbox, Gone, Outbox};
 use crate::parser::{push_piece, random_alphanumeric, Flow, Parser, Piece, State as ParserState};
-use crate::prompt::{control_token_name, Prompt, Specials, Start};
+use crate::prompt::{control_token_name, Prompt, Start};
 use crate::schema::{ChatRequest, Limits};
 use crate::stop::StopMatcher;
 use crate::template::ToolChoice;
@@ -100,7 +100,6 @@ fn max_tool_calls(req: &ChatRequest) -> usize {
 pub(crate) struct Turn {
     parser: Parser,
     stop: StopMatcher,
-    sp: Specials,
     tok: Arc<dyn Tokenizer>,
     want_logprobs: bool,
     per_token: bool,
@@ -118,11 +117,10 @@ impl Turn {
     /// The turn and the pieces known before the first token (a tool call forced by name).
     pub(crate) fn new(s: &AppState, req: &ChatRequest, start: &Start, seed: u64) -> (Turn, Vec<Piece>) {
         let tok = s.tokenizer().clone();
-        let (parser, first) = Parser::new(*s.specials(), tok.decode_stream(), start, max_tool_calls(req), seed);
+        let (parser, first) = Parser::new(s.specials().clone(), tok.decode_stream(), start, max_tool_calls(req), seed);
         let mut turn = Turn {
             parser,
             stop: StopMatcher::new(&req.stop),
-            sp: *s.specials(),
             tok,
             want_logprobs: req.logprobs.is_some(),
             per_token: s.config().stream_granularity == StreamGranularity::Token,
@@ -202,7 +200,7 @@ impl Turn {
             let flow = self.parser.push(id, &mut parsed);
             let mut pieces = vec![];
             self.route(&mut parsed, &mut pieces);
-            if flow == Flow::Done && id != self.sp.eos && self.cut.is_none() {
+            if flow == Flow::Enough && self.cut.is_none() {
                 self.cut = Some(Cut::ToolCall);
             }
             if self.per_token {
@@ -214,7 +212,7 @@ impl Turn {
         out.append(&mut step);
     }
 
-    /// The engine finished. `complete`: by itself (EOS), not because a budget ran out.
+    /// The engine finished. `complete`: by itself (an end token), not because a budget ran out.
     pub(crate) fn finish(&mut self, complete: bool, out: &mut Vec<Piece>) {
         let mut parsed = vec![];
         self.parser.finish(complete, &mut parsed);
@@ -610,6 +608,7 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked, ApiError> {
         repetition_penalty: req.repetition_penalty,
         logit_bias: req.logit_bias.clone(),
     };
+    generate.stop_token_ids = s.specials().ends.iter().copied().collect();
     (generate.k, generate.logprobs, generate.cache) = (req.mtp_k, req.logprobs, req.cache);
     Ok(Asked { req, start, generate })
 }
@@ -632,7 +631,7 @@ fn start(s: &AppState, Asked { req, start, generate }: Asked) -> Result<(Run, Ve
             // It failed after the look above, or a drain began.
             Rejected::NotAccepting if e.health() == Health::Failed => ApiError::engine_failed(),
             Rejected::NotAccepting => ApiError::shutting_down(),
-            Rejected::TooLong { prompt, max_context } => return ApiError::context_length_exceeded(prompt, max_context),
+            Rejected::TooLong { prompt, max_context } => return ApiError::context_length_exceeded("messages", prompt, max_context),
             Rejected::Invalid(m) => return ApiError { param: None, ..ApiError::invalid_value("", m) },
         };
         s.metrics().count(Outcome::Rejected);

@@ -51,16 +51,17 @@ impl ApiError {
         ApiError::bad_request("n_not_supported", Some("n"), "only n = 1 is supported")
     }
 
-    /// 400: the rendered prompt does not leave room for one generated token.
-    pub fn context_length_exceeded(prompt_tokens: usize, max_context: u32) -> ApiError {
-        ApiError::bad_request("context_length_exceeded", Some("messages"), format!("prompt is {prompt_tokens} tokens; the context limit is {max_context}"))
+    /// 400: the rendered prompt does not leave room for one generated token. `param` is the field it
+    /// comes from: `messages`, `prompt` or `input`.
+    pub fn context_length_exceeded(param: &str, prompt_tokens: usize, max_context: u32) -> ApiError {
+        ApiError::bad_request("context_length_exceeded", Some(param), format!("prompt is {prompt_tokens} tokens; the context limit is {max_context}"))
     }
 
     /// [`ApiError::context_length_exceeded`] for a prompt so long that nobody counted its tokens.
-    pub fn context_length_exceeded_by_far(at_least: usize, max_context: u32) -> ApiError {
+    pub fn context_length_exceeded_by_far(param: &str, at_least: usize, max_context: u32) -> ApiError {
         ApiError {
             message: format!("prompt is at least {at_least} tokens; the context limit is {max_context}"),
-            ..ApiError::context_length_exceeded(at_least, max_context)
+            ..ApiError::context_length_exceeded(param, at_least, max_context)
         }
     }
 
@@ -150,7 +151,7 @@ mod tests {
             (ApiError::unsupported_parameter("response_format", "x"), 400, "invalid_request_error", "unsupported_parameter"),
             (ApiError::unsupported_content("messages[0].content[1]", "x"), 400, "invalid_request_error", "unsupported_content"),
             (ApiError::n_not_supported(), 400, "invalid_request_error", "n_not_supported"),
-            (ApiError::context_length_exceeded(140_213, 131_072), 400, "invalid_request_error", "context_length_exceeded"),
+            (ApiError::context_length_exceeded("messages", 140_213, 131_072), 400, "invalid_request_error", "context_length_exceeded"),
             (ApiError::invalid_api_key(), 401, "authentication_error", "invalid_api_key"),
             (ApiError::model_not_found("gpt", &["a".into()]), 404, "invalid_request_error", "model_not_found"),
             (ApiError::not_found(), 404, "invalid_request_error", "not_found"),
@@ -165,9 +166,12 @@ mod tests {
             assert_eq!(e.body()["error"]["code"], code);
         }
         assert_eq!(ApiError::shutting_down().status.as_u16(), 503);
-        let e = ApiError::context_length_exceeded(140_213, 131_072);
-        assert_eq!(e.body()["error"]["message"], "prompt is 140213 tokens; the context limit is 131072");
-        assert_eq!(e.body()["error"]["param"], "messages");
+        for param in ["messages", "prompt", "input"] {
+            let e = ApiError::context_length_exceeded(param, 140_213, 131_072);
+            assert_eq!(e.body()["error"]["message"], "prompt is 140213 tokens; the context limit is 131072");
+            assert_eq!(e.body()["error"]["param"], param);
+            assert_eq!(ApiError::context_length_exceeded_by_far(param, 200_000, 131_072).body()["error"]["param"], param);
+        }
         assert!(ApiError::queue_full().into_response().headers().get(header::RETRY_AFTER).is_some_and(|v| v == "1"));
         assert!(ApiError::not_ready().into_response().headers().get(header::RETRY_AFTER).is_none());
     }

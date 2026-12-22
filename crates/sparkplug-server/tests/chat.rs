@@ -66,7 +66,8 @@ async fn a01_a_minimal_request_reaches_the_engine_with_the_documented_defaults()
     let s = &req.sampling;
     assert_eq!((s.temperature, s.top_p, s.top_k, s.min_p), (1.0, 1.0, 0, 0.005), "the model card's defaults");
     assert_eq!((s.presence_penalty, s.frequency_penalty, s.repetition_penalty), (0.0, 0.0, 1.0));
-    assert!(s.logit_bias.is_empty() && req.stop_token_ids.is_empty() && !req.ignore_eos);
+    assert!(s.logit_bias.is_empty() && !req.ignore_eos);
+    assert_eq!(req.stop_token_ids.to_vec(), [rig.tok_id("</s>")]);
     assert_eq!((req.k, req.logprobs, req.cache), (None, None, CachePolicy::UseAndStore));
     // Without `seed`, every request samples with a fresh one.
     rig.complete(&body("")).await;
@@ -414,6 +415,54 @@ async fn a20_a_plain_answer_has_the_documented_shape_and_usage() {
     let v = rig.complete(&body("").replace("\"spark\"", "\"nemochonk-nano\"")).await;
     assert_eq!(v["model"], "nemochonk-nano");
     assert_ne!(v["id"].as_str().unwrap(), id);
+}
+
+/// A model can have several end tokens, and the engine by itself stops at the first only.
+#[tokio::test]
+async fn a29_every_end_token_of_the_model_ends_the_answer() {
+    let rig = scripted(server_config());
+    // The fixture has no second end token: two of its specials stand in.
+    let (eos, turn, text) = (rig.tok_id("</s>"), rig.tok_id("<pad>"), rig.tok_id("<unk>"));
+    let rig = scripted(ServerConfig { end_tokens: vec![eos, turn, text], ..server_config() });
+    let (hi, bye) = (rig.tok_text("Hi"), rig.tok_text("Bye"));
+    for (end, stream) in [(turn, false), (text, false), (eos, false), (turn, true), (text, true)] {
+        rig.source.script(vec![[&hi[..], &[end]].concat(), bye.clone()]);
+        let extra = if stream { r#""stream": true, "stream_options": {"include_usage": true}"# } else { r#""stream": false"# };
+        let (content, finish_reason, usage) = if stream {
+            let a = assemble(&chunks_of(&rig.stream(&body(extra)).await));
+            (a.content, a.finish_reason.unwrap(), a.usage.unwrap())
+        } else {
+            let v = rig.complete(&body(extra)).await;
+            (message(&v)["content"].as_str().unwrap().to_owned(), finish(&v).to_owned(), v["usage"].clone())
+        };
+        assert_eq!((content.as_str(), finish_reason.as_str()), ("Hi", "stop"), "token {end}, stream: {stream}");
+        assert_eq!(usage["completion_tokens"].as_u64(), Some(hi.len() as u64 + 1), "the end token counts, what follows does not exist");
+        assert_eq!(rig.source.last().stop_token_ids.to_vec(), [eos, turn, text], "the engine is told every one of them, once");
+    }
+}
+
+/// [`a29_every_end_token_of_the_model_ends_the_answer`], by the engine: the answer ends at a token the
+/// model says it ends at, and the slot is free again at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a29_the_engine_stops_at_every_end_token() {
+    let greedy = body(r#""temperature": 0, "max_tokens": 40, "logit_bias": {"2": -100}, "logprobs": true"#);
+    let whole = real(server_config(), EngineOptions::default()).complete(&greedy).await;
+    let said = |v: &Value| v["choices"][0]["logprobs"]["content"].as_array().unwrap().len();
+    assert_eq!((finish(&whole), said(&whole)), ("length", 40));
+    // What the model says without a second end token, asked of the engine itself.
+    let rig = real(server_config(), EngineOptions::default());
+    let prompt = rig.prompt(&["<s>", "[INST]", "hi", "[/INST]"]);
+    let mut own = sparkplug_core::GenerateRequest::greedy(prompt, 40);
+    own.sampling.logit_bias = vec![(2, -100.0)];
+    let events = rig.engine.submit(own).unwrap();
+    let events = tokio::task::spawn_blocking(move || events.collect_blocking()).await.unwrap();
+    let tokens: Vec<u32> = events.iter().flat_map(|e| if let Event::Tokens { ids, .. } = e { ids.to_vec() } else { vec![] }).collect();
+    assert_eq!(tokens.len(), 40);
+    // The first token from the tenth on that did not come before is made an end token.
+    let at = (10..40).find(|&i| !tokens[..i].contains(&tokens[i])).expect("the model says something new");
+    let rig = real(ServerConfig { end_tokens: vec![tokens[at]], ..server_config() }, EngineOptions::default());
+    let v = rig.complete(&greedy).await;
+    assert_eq!((finish(&v), said(&v), v["usage"]["completion_tokens"].as_u64()), ("stop", at + 1, Some(at as u64 + 1)), "{v}");
 }
 
 #[tokio::test]

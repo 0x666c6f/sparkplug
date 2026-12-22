@@ -12,11 +12,18 @@ use crate::errors::ApiError;
 use crate::schema::{template_error, ReasoningEffort};
 use crate::template::{self, Chunk, Content, ErrorKind, Message, MistralV15, Rendered, Segment, SettingsBuilder, TemplateError, ToolChoice};
 
+/// The tokens a response ends with, by the names they have in the tokenizers of the served
+/// architectures. A model can have several: a chat with Muse-Glimmer ends at `<|eot|>`, a text at
+/// `<|end_of_text|>`.
+pub const END_TOKENS: [&str; 5] = ["</s>", "<|eot|>", "<|end_of_text|>", "<|im_end|>", "<|endoftext|>"];
+
 /// The control tokens the output parser reacts to (§6.5), by id. A tokenizer may lack some of
 /// them: the tiny fixture has no `[CALL_ID]`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Specials {
-    pub eos: TokenId,
+    /// Every token a response ends with. The engine is given all of them: by itself it stops only
+    /// at the architecture's EOS.
+    pub ends: Vec<TokenId>,
     /// `[THINK]` and `[/THINK]`.
     pub think: Option<(TokenId, TokenId)>,
     pub tool_calls: Option<TokenId>,
@@ -25,10 +32,17 @@ pub struct Specials {
 }
 
 impl Specials {
-    /// Looks the markers up in `t`; `eos` is the architecture's when the tokenizer does not name it.
-    pub fn of(t: &dyn Tokenizer, eos: TokenId) -> Specials {
+    /// Looks the markers up in `t`. A response ends at the tokens of `ends`, which the model says of
+    /// itself, and at those of [`END_TOKENS`] the tokenizer has.
+    pub fn of(t: &dyn Tokenizer, ends: &[TokenId]) -> Specials {
+        let mut all: Vec<TokenId> = vec![];
+        for id in ends.iter().copied().chain(END_TOKENS.iter().filter_map(|name| t.special(name))) {
+            if !all.contains(&id) {
+                all.push(id);
+            }
+        }
         Specials {
-            eos: t.special("</s>").unwrap_or(eos),
+            ends: all,
             think: t.special("[THINK]").zip(t.special("[/THINK]")),
             tool_calls: t.special("[TOOL_CALLS]"),
             args: t.special("[ARGS]"),
@@ -62,7 +76,7 @@ pub const CONTROL_TOKENS: [&str; 19] = [
 
 /// The name of a control token, for log-probability entries (a special token has no bytes).
 pub fn control_token_name(t: &dyn Tokenizer, id: TokenId) -> Option<&'static str> {
-    CONTROL_TOKENS.into_iter().find(|name| t.special(name) == Some(id))
+    CONTROL_TOKENS.into_iter().chain(END_TOKENS).find(|name| t.special(name) == Some(id))
 }
 
 /// Where the model's output begins: the state the output parser starts in (§6.5).
@@ -146,7 +160,7 @@ impl Renderer {
             self.conversation(tokenizer, request, effort, max_context)?
         };
         if prompt.tokens.len() >= max_context as usize {
-            return Err(ApiError::context_length_exceeded(prompt.tokens.len(), max_context));
+            return Err(ApiError::context_length_exceeded("messages", prompt.tokens.len(), max_context));
         }
         Ok(prompt)
     }
@@ -178,7 +192,7 @@ impl Renderer {
         }
         let longest = *self.longest_token.get_or_init(|| (0..tokenizer.vocab_size()).map(|id| tokenizer.token_bytes(id).len()).max().unwrap_or(0).max(1));
         match at_least(longest) {
-            n if n >= max_context as usize => Err(ApiError::context_length_exceeded_by_far(n, max_context)),
+            n if n >= max_context as usize => Err(ApiError::context_length_exceeded_by_far("messages", n, max_context)),
             _ => Ok(()),
         }
     }
@@ -318,13 +332,13 @@ pub(crate) mod tests {
 
     #[test]
     fn the_parser_markers_are_looked_up_by_name() {
-        let sp = Specials::of(&tekken_like(), 2);
-        assert_eq!((sp.eos, sp.think, sp.tool_calls, sp.args, sp.call_id), (2, Some((34, 35)), Some(9), Some(32), Some(33)));
-        let sp = Specials::of(&fixture_like(), 2);
-        assert_eq!((sp.eos, sp.think, sp.tool_calls, sp.args, sp.call_id), (2, Some((13, 14)), Some(9), Some(15), None));
+        let sp = Specials::of(&tekken_like(), &[2]);
+        assert_eq!((sp.ends, sp.think, sp.tool_calls, sp.args, sp.call_id), (vec![2], Some((34, 35)), Some(9), Some(32), Some(33)));
+        let sp = Specials::of(&fixture_like(), &[2]);
+        assert_eq!((sp.ends, sp.think, sp.tool_calls, sp.args, sp.call_id), (vec![2], Some((13, 14)), Some(9), Some(15), None));
         // A tokenizer without names: the architecture's EOS, and nothing to parse.
-        let sp = Specials::of(&ByteTokenizer { n_special: 3, specials: vec![] }, 2);
-        assert_eq!(sp, Specials { eos: 2, think: None, tool_calls: None, args: None, call_id: None });
+        let sp = Specials::of(&ByteTokenizer { n_special: 3, specials: vec![] }, &[2]);
+        assert_eq!(sp, Specials { ends: vec![2], think: None, tool_calls: None, args: None, call_id: None });
 
         let t = tekken_like();
         assert_eq!(control_token_name(&t, 9), Some("[TOOL_CALLS]"));
@@ -337,6 +351,23 @@ pub(crate) mod tests {
                 assert_eq!(control_token_name(&t, id), Some(name));
             }
         }
+    }
+
+    #[test]
+    fn a_response_ends_at_every_end_token_of_the_model() {
+        let with = |names: &[&str]| ByteTokenizer { n_special: names.len() as u32, specials: names.iter().map(|s| s.to_string()).collect() };
+        // As in Muse-Glimmer's and Qwen4's tokenizers: what ends a text and what ends a turn. `<|eom|>`
+        // ends a message, after which the turn goes on.
+        let muse = with(&["<|begin_of_text|>", "<|end_of_text|>", "<|start|>", "<|message|>", "<|eom|>", "<|eot|>"]);
+        assert_eq!(Specials::of(&muse, &[1]).ends, [1, 5], "the EOS, and the one it does not name");
+        assert_eq!(Specials::of(&muse, &[1, 5]).ends, [1, 5], "each once");
+        let qwen4 = with(&["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>"]);
+        assert_eq!(Specials::of(&qwen4, &[2, 0]).ends, [2, 0], "in the model's order");
+        assert_eq!(Specials::of(&qwen4, &[2]).ends, [2, 0]);
+        // What the model says counts, whatever its tokenizer calls it.
+        assert_eq!(Specials::of(&tekken_like(), &[2, 11, 12]).ends, [2, 11, 12]);
+        assert_eq!(control_token_name(&muse, 5), Some("<|eot|>"));
+        assert_eq!((control_token_name(&qwen4, 2), control_token_name(&qwen4, 3)), (Some("<|im_end|>"), None));
     }
 
     #[test]
