@@ -5,7 +5,7 @@ tools/ci/ci.sh                    # every stage; exit status 1 if one failed
 tools/ci/ci.sh fmt clippy         # some of them
 ```
 
-No stage uses the GPU or needs the CUDA toolkit.
+No stage uses the GPU. `kernels` uses the CUDA toolkit where there is one; no other stage needs it.
 
 | Stage | What has to pass |
 |---|---|
@@ -13,6 +13,7 @@ No stage uses the GPU or needs the CUDA toolkit.
 | `clippy` | clippy over the workspace and its tests, with warnings as errors |
 | `cuda` | the same clippy with every feature on: the FFI layer and the device tests type-check, and so does the code behind `rdma` and other opt-in features. `SPARKPLUG_CUDA_CHECK_ONLY=1` keeps `build.rs` from calling nvcc, so the kernels are not compiled |
 | `test` | the CPU suite, run by [cpu_suite.py](cpu_suite.py), where a skipped test is a failure |
+| `kernels` | the tests of the [Kernel Lab](../../docs/KERNEL_LAB.md), and the registers and spills of the CUDA kernels against its budget. This one compiles the kernels with nvcc; without nvcc it says what it leaves out |
 
 ## Skipping is a failure
 
@@ -52,6 +53,6 @@ They came with the EAGLE-3 and dual-stream crates; a tree without those has none
 - On a Spark, where the model's files are, run it without that option. While somebody measures on the same
   machine, keep it small: `CARGO_BUILD_JOBS=2 nice tools/ci/ci.sh`.
 
-What CI does not cover: the kernels (`cargo build --release -p sparkplug-cli --features cuda` compiles
-them with nvcc) and the device tests (`cargo test --release -p sparkplug-cuda --features cuda`, on a free
-GPU).
+What CI does not cover: the kernels as they are linked into the program (`cargo build --release -p
+sparkplug-cli --features cuda` does that) and the device tests (`cargo test --release -p sparkplug-cuda
+--features cuda`, on a free GPU).

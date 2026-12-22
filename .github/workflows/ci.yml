@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        stage: [fmt, clippy, cuda, test]
+        stage: [fmt, clippy, cuda, test, kernels]
     env:
       RUST: 1.100.1
       CARGO_INCREMENTAL: 0

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # What has to pass on a machine without a GPU. Every stage runs, also after one has failed.
 #
-#   tools/ci/ci.sh [--no-model-files] [fmt] [clippy] [cuda] [test]      (no stage named: all four)
+#   tools/ci/ci.sh [--no-model-files] [fmt] [clippy] [cuda] [test] [kernels]      (no stage named: all five)
 #
 # See tools/ci/README.md.
 set -uo pipefail
@@ -13,15 +13,15 @@ stages=()
 suite_args=()
 for arg in "$@"; do
   case $arg in
-    fmt | clippy | cuda | test) stages+=("$arg") ;;
+    fmt | clippy | cuda | test | kernels) stages+=("$arg") ;;
     --no-model-files) suite_args+=("$arg") ;;
     *)
-      echo "usage: tools/ci/ci.sh [--no-model-files] [fmt] [clippy] [cuda] [test]" >&2
+      echo "usage: tools/ci/ci.sh [--no-model-files] [fmt] [clippy] [cuda] [test] [kernels]" >&2
       exit 2
       ;;
   esac
 done
-((${#stages[@]})) || stages=(fmt clippy cuda test)
+((${#stages[@]})) || stages=(fmt clippy cuda test kernels)
 
 stage() {
   case $1 in
@@ -31,6 +31,16 @@ stage() {
     # does not call nvcc: no toolkit is needed.
     cuda) SPARKPLUG_CUDA_CHECK_ONLY=1 cargo clippy --workspace --all-features --all-targets --locked -- -D warnings ;;
     test) python3 -IB tools/ci/test_cpu_suite.py && python3 -IB tools/ci/cpu_suite.py "${suite_args[@]}" ;;
+    # Launch plans, and the registers and spills of the CUDA kernels against their budget (docs/KERNEL_LAB.md).
+    # Without nvcc the tests skip what needs it, and there is nothing to hold against the budget.
+    kernels)
+      for t in tools/kernel_lab/test_*.py; do python3 -IB "$t" || return 1; done
+      if command -v "${NVCC:-/usr/local/cuda/bin/nvcc}" >/dev/null; then
+        python3 -IB tools/kernel_lab/report.py --check
+      else
+        echo "no nvcc: the kernel budget was not checked"
+      fi
+      ;;
   esac
 }
 
