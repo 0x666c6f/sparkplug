@@ -1,0 +1,709 @@
+//! The automaton: one byte at a time, all alternatives of the schema at once.
+//!
+//! The structure of JSON does not depend on the schema, so the alternatives share one stack of
+//! open containers. What differs is kept per *thread*: at each level, the leaves that the open
+//! container may still be, each with its member names left to use and the node that the value now
+//! being written must conform to. Scalars need no threads: a string or a number has one state,
+//! and what each leaf thinks of it follows from that.
+//!
+//! The levels live in a heap that is only appended to. A level that changes is written anew, so a
+//! cursor and the length of the heap are the whole state: copying the cursor saves it, and
+//! truncating the heap brings it back.
+use crate::grammar::{has, part, Array, Grammar, Leaf, Object, MAX_LEVEL};
+use crate::number::Num;
+use crate::options::Whitespace;
+use crate::schema::{FALSE, NULL, TRUE};
+use crate::text::{Chars, Strings, Turn, ROOT as TRIE_ROOT};
+use crate::NONE;
+
+/// Words of a level before its threads: the level around it, what it is, how many threads it has,
+/// and for an array the index of the item, for an object the last of its undeclared names.
+const HEADER: usize = 4;
+const ROOT: u32 = 0;
+const ARRAY: u32 = 1;
+const OBJECT: u32 = 2;
+/// Words of an undeclared name: the one before it, its hash and its length.
+const NAME: usize = 4;
+
+const WORDS: [(&[u8], u8); 3] = [(b"null", NULL), (b"false", FALSE), (b"true", TRUE)];
+
+/// Where in the text a state is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum At {
+    /// Before the value.
+    Start,
+    /// After `[`: an item or `]`.
+    FirstItem,
+    /// After a comma in an array.
+    Item,
+    /// After `{`: a name or `}`.
+    FirstName,
+    /// After a comma in an object.
+    Name,
+    /// After a name.
+    Colon,
+    /// After a colon.
+    Member,
+    /// After a value in a container.
+    After,
+    /// After the value.
+    Done,
+    /// After the end: nothing follows.
+    Ended,
+    InName(Text),
+    InString(Text),
+    InNumber(Num),
+    InWord {
+        word: u8,
+        read: u8,
+    },
+}
+
+/// A place inside a string or a name.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Text {
+    pub chars: Chars,
+    /// Some character was written with an escape it does not need.
+    pub odd: bool,
+    /// The node of the trie of declared strings, or [`NONE`].
+    pub node: u32,
+    /// How many characters may follow if this is not a declared string, plus one; 0 if it must be
+    /// a declared one, [`NONE`] if there is no limit.
+    pub room: u32,
+    /// Characters so far.
+    pub count: u32,
+    pub hash: u64,
+}
+
+impl Text {
+    fn new(node: u32, room: u32) -> Text {
+        Text { chars: Chars::default(), odd: false, node, room, count: 0, hash: 0 }
+    }
+
+    /// Takes one byte, and may then have to be a declared string.
+    #[inline]
+    pub fn step(&mut self, b: u8, strings: &Strings) -> Turn {
+        let turn = self.chars.step(b);
+        if let Turn::Char { char, short } = turn {
+            self.node = strings.child(self.node, char);
+            self.count = self.count.saturating_add(1);
+            self.odd |= !short;
+            self.hash = mix(self.hash, char);
+            if self.room != NONE {
+                self.room = self.room.saturating_sub(1);
+            }
+        }
+        turn
+    }
+
+    /// Whether the text may go on as something else than a declared string.
+    pub fn is_free(&self) -> bool {
+        self.room > !self.chars.at_boundary() as u32
+    }
+}
+
+/// A state, together with the heap.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Cursor {
+    pub at: At,
+    pub level: u32,
+    /// Open containers.
+    pub depth: u16,
+    /// Whitespace since the last other byte.
+    pub space: u8,
+}
+
+#[derive(Clone, Copy)]
+struct Level {
+    at: usize,
+    around: u32,
+    kind: u32,
+    threads: usize,
+    last: u32,
+    stride: usize,
+}
+
+impl Level {
+    fn thread(&self, i: usize) -> usize {
+        self.at + HEADER + i * self.stride
+    }
+
+    fn threads(self) -> impl Iterator<Item = usize> {
+        (0..self.threads).map(move |i| self.thread(i))
+    }
+
+    /// The thread of a leaf of the container. The threads are in the order of their leaves.
+    fn thread_of(&self, heap: &[u32], leaf: u32) -> Option<usize> {
+        let (mut from, mut to) = (0, self.threads);
+        while from < to {
+            let middle = (from + to) / 2;
+            if heap[self.thread(middle)] < leaf {
+                from = middle + 1;
+            } else {
+                to = middle;
+            }
+        }
+        (from < self.threads).then(|| self.thread(from)).filter(|t| heap[*t] == leaf)
+    }
+}
+
+fn mix(hash: u64, char: u32) -> u64 {
+    let h = (hash ^ (char as u64 + 1)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    h ^ h >> 29
+}
+
+impl Grammar {
+    /// The state before the first byte. The heap must be empty.
+    pub(crate) fn start(&self, heap: &mut Vec<u32>) -> Cursor {
+        heap.extend([NONE, ROOT, 1, 0, NONE, self.root]);
+        Cursor { at: At::Start, level: 0, depth: 0, space: 0 }
+    }
+
+    /// Takes one byte. If it returns false, the byte cannot follow, the cursor is spoiled and the
+    /// heap may have grown.
+    pub(crate) fn step(&self, heap: &mut Vec<u32>, c: &mut Cursor, b: u8) -> bool {
+        match &mut c.at {
+            At::InString(text) | At::InName(text) => match text.step(b, &self.strings) {
+                Turn::Broken => false,
+                Turn::Closed => {
+                    let text = *text;
+                    self.close_text(heap, c, &text)
+                }
+                _ => text.is_free() || self.leads_to_declared(heap, c),
+            },
+            At::InNumber(n) => {
+                if n.step(b, &self.digits) {
+                    return n.is_free() || self.expected(heap, c.level).any(|leaf| !leaf.hopeless && self.number_reachable(leaf, n));
+                }
+                // The byte is not of the number, so the number has ended.
+                self.end_number(heap, c) && self.structure(heap, c, b)
+            }
+            At::InWord { word, read } => {
+                let (text, literal) = WORDS[*word as usize];
+                if text[*read as usize] != b {
+                    return false;
+                }
+                *read += 1;
+                (*read as usize) < text.len() || self.finish(heap, c, |_, leaf| self.leaves[leaf as usize].literals & literal != 0)
+            }
+            _ => self.structure(heap, c, b),
+        }
+    }
+
+    /// Whether the text may end here.
+    pub(crate) fn can_end(&self, heap: &mut Vec<u32>, c: &Cursor) -> bool {
+        match c.at {
+            At::Done => true,
+            At::InNumber(_) if c.depth == 0 => {
+                let len = heap.len();
+                let ended = self.end_number(heap, &mut c.clone());
+                heap.truncate(len);
+                ended
+            }
+            _ => false,
+        }
+    }
+
+    /// The whitespace that may stand here, least and most.
+    fn space(&self, at: &At) -> (u8, u8) {
+        match self.options.whitespace {
+            Whitespace::Any => (0, u8::MAX),
+            Whitespace::AtMost(n) => (0, n),
+            Whitespace::Spaced if matches!(at, At::Item | At::Name | At::Member) => (1, 1),
+            Whitespace::Spaced | Whitespace::Compact => (0, 0),
+        }
+    }
+
+    /// A byte between the tokens of JSON, or the first of one.
+    fn structure(&self, heap: &mut Vec<u32>, c: &mut Cursor, b: u8) -> bool {
+        let (least, most) = self.space(&c.at);
+        if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+            let any = self.options.whitespace == Whitespace::Any;
+            let allowed = c.at != At::Ended && (any || c.space < most && (b == b' ' || self.options.whitespace != Whitespace::Spaced));
+            c.space = c.space.saturating_add(1);
+            return allowed;
+        }
+        if c.space < least {
+            return false;
+        }
+        c.space = 0;
+        match (c.at, b) {
+            (At::FirstItem, b']') => self.close_container(heap, c),
+            (At::Start | At::FirstItem | At::Item | At::Member, _) => self.begin_value(heap, c, b),
+            (At::FirstName, b'}') => self.close_container(heap, c),
+            (At::FirstName | At::Name, b'"') => {
+                let level = self.level(heap, c.level);
+                let left = self.left(c);
+                let free = level.threads().any(|t| self.may_add(heap, t, left));
+                c.at = At::InName(Text::new(TRIE_ROOT, if free { NONE } else { 0 }));
+                free || self.leads_to_declared(heap, c)
+            }
+            (At::Colon, b':') => {
+                c.at = At::Member;
+                true
+            }
+            (At::After, b',') => self.comma(heap, c),
+            (At::After, b']' | b'}') => {
+                let closes = if b == b']' { ARRAY } else { OBJECT };
+                self.level(heap, c.level).kind == closes && self.close_container(heap, c)
+            }
+            _ => false,
+        }
+    }
+
+    fn level(&self, heap: &[u32], at: u32) -> Level {
+        let words = &heap[at as usize..at as usize + HEADER];
+        let stride = if words[1] == OBJECT { 2 + self.name_words } else { 2 };
+        Level { at: at as usize, around: words[0], kind: words[1], threads: words[2] as usize, last: words[3], stride }
+    }
+
+    /// Levels of containers that a value written now may add.
+    fn left(&self, c: &Cursor) -> u32 {
+        (self.options.max_depth - c.depth) as u32
+    }
+
+    fn height(&self, node: u32) -> u32 {
+        if node == NONE {
+            NONE
+        } else {
+            self.nodes[node as usize].height
+        }
+    }
+
+    fn array_of(&self, leaf: u32) -> &Array {
+        &self.arrays[self.leaves[leaf as usize].array as usize]
+    }
+
+    fn object_of(&self, leaf: u32) -> &Object {
+        &self.objects[self.leaves[leaf as usize].object as usize]
+    }
+
+    /// The names that the thread at `t` may still use.
+    fn open<'h>(&self, heap: &'h [u32], t: usize) -> &'h [u32] {
+        &heap[t + 2..t + 2 + self.name_words]
+    }
+
+    /// The leaves that the value now being written may be. Threads that expect the same often
+    /// follow each other, and then its leaves come once.
+    fn expected<'h>(&'h self, heap: &'h [u32], level: u32) -> impl Iterator<Item = &'h Leaf> {
+        let mut last = NONE;
+        let nodes = self.level(heap, level).threads().map(|t| heap[t + 1]);
+        let nodes = nodes.filter(move |node| *node != NONE && std::mem::replace(&mut last, *node) != *node);
+        nodes.flat_map(|node| part(&self.leaves, self.nodes[node as usize].leaves))
+    }
+
+    fn begin_value(&self, heap: &mut Vec<u32>, c: &mut Cursor, b: u8) -> bool {
+        match b {
+            b'"' => {
+                let (mut room, mut constants, mut hopeful) = (0, false, false);
+                self.expected(heap, c.level).for_each(|leaf| {
+                    let has_constants = leaf.constants.0 < leaf.constants.1;
+                    constants |= has_constants;
+                    if !leaf.hopeless {
+                        // The last range of lengths reaches the farthest.
+                        room = room.max(part(&self.lengths, leaf.lengths).last().map_or(0, |(_, most)| most.saturating_add(1)));
+                        hopeful |= has_constants;
+                    }
+                });
+                c.at = At::InString(Text::new(if constants { TRIE_ROOT } else { NONE }, room));
+                room > 0 || hopeful
+            }
+            b'{' => self.open_container(heap, c, OBJECT),
+            b'[' => self.open_container(heap, c, ARRAY),
+            b'-' | b'0'..=b'9' => {
+                let Some(mut n) = Num::first(b, &self.digits) else { return false };
+                n.set_free(|negative| {
+                    let mut free = 0;
+                    self.expected(heap, c.level).for_each(|leaf| {
+                        if !leaf.hopeless {
+                            free |= part(&self.intervals, leaf.intervals).iter().fold(0, |free, i| free | i.free(negative, leaf.plain));
+                        }
+                    });
+                    free
+                });
+                c.at = At::InNumber(n);
+                self.expected(heap, c.level).any(|leaf| !leaf.hopeless && self.number_reachable(leaf, &n))
+            }
+            _ => {
+                let Some(word) = WORDS.iter().position(|(text, _)| text[0] == b) else { return false };
+                c.at = At::InWord { word: word as u8, read: 1 };
+                self.expected(heap, c.level).any(|leaf| leaf.literals & WORDS[word].1 != 0)
+            }
+        }
+    }
+
+    /// Whether some string or name that a leaf or a thread declares begins with the text so far.
+    fn leads_to_declared(&self, heap: &[u32], c: &Cursor) -> bool {
+        let (At::InString(text) | At::InName(text)) = &c.at else { return false };
+        if text.node == NONE {
+            return false;
+        }
+        if let At::InName(_) = c.at {
+            return self.level(heap, c.level).threads().any(|t| {
+                let object = self.object_of(heap[t]);
+                let open = |lo, hi| object.open_within(self.open(heap, t), lo, hi);
+                !(object.needed && text.odd) && self.strings.reachable(text.node, &text.chars, object.needed, open)
+            });
+        }
+        self.expected(heap, c.level).any(|leaf| {
+            let constant = |lo, hi| self.constant_within(leaf, lo, hi);
+            !leaf.hopeless && !(leaf.needed && text.odd) && self.strings.reachable(text.node, &text.chars, leaf.needed, constant)
+        })
+    }
+
+    /// The quote after a string or a name.
+    pub(crate) fn close_text(&self, heap: &mut Vec<u32>, c: &mut Cursor, text: &Text) -> bool {
+        if let At::InName(_) = c.at {
+            return self.close_name(heap, c, text);
+        }
+        let rank = self.strings.rank(text.node);
+        self.finish(heap, c, |_, leaf| self.string_accepted(&self.leaves[leaf as usize], rank, text.count, text.odd))
+    }
+
+    fn end_number(&self, heap: &mut Vec<u32>, c: &mut Cursor) -> bool {
+        let At::InNumber(n) = c.at else { return false };
+        n.may_end() && self.finish(heap, c, |_, leaf| self.number_accepted(&self.leaves[leaf as usize], &n))
+    }
+
+    /// The value ends: keeps the threads for which it conforms.
+    fn finish(&self, heap: &mut Vec<u32>, c: &mut Cursor, leaf_passes: impl Fn(&[u32], u32) -> bool) -> bool {
+        let level = self.level(heap, c.level);
+        let at = heap.len();
+        let mut kept = 0;
+        if level.threads == 1 {
+            kept = self.passes(heap[level.thread(0) + 1], |leaf| leaf_passes(heap, leaf)) as usize;
+        } else {
+            heap.extend_from_within(level.at..level.at + HEADER);
+            let mut last = (NONE, false);
+            for t in level.threads() {
+                let node = heap[t + 1];
+                if node != last.0 {
+                    last = (node, self.passes(node, |leaf| leaf_passes(heap, leaf)));
+                }
+                if last.1 {
+                    heap.extend_from_within(t..t + level.stride);
+                    kept += 1;
+                }
+            }
+            if kept == level.threads {
+                heap.truncate(at);
+            } else {
+                heap[at + 2] = kept as u32;
+                c.level = at as u32;
+            }
+        }
+        c.at = if level.kind == ROOT { At::Done } else { At::After };
+        kept > 0
+    }
+
+    fn open_container(&self, heap: &mut Vec<u32>, c: &mut Cursor, kind: u32) -> bool {
+        let level = self.level(heap, c.level);
+        let left = self.left(c);
+        // What the threads expect, in order and each once: two that expect the same share what
+        // becomes of it. The leaves of nodes in order are in order.
+        let nodes = heap.len();
+        for t in level.threads() {
+            heap.push(heap[t + 1]);
+        }
+        heap[nodes..].sort_unstable();
+        let at = heap.len();
+        heap.extend([c.level, kind, 0, if kind == OBJECT { NONE } else { 0 }]);
+        let mut threads = 0;
+        for i in nodes..at {
+            let node = heap[i];
+            if node == NONE || i > nodes && heap[i - 1] == node {
+                continue;
+            }
+            let (from, to) = self.nodes[node as usize].leaves;
+            for id in from..to {
+                let leaf = &self.leaves[id as usize];
+                if kind == ARRAY && leaf.array != NONE {
+                    let array = &self.arrays[leaf.array as usize];
+                    if array.height <= left {
+                        heap.extend([id, self.item(array, 0, left - 1)]);
+                        threads += 1;
+                    }
+                } else if kind == OBJECT && leaf.object != NONE {
+                    let object = &self.objects[leaf.object as usize];
+                    if object.height <= left {
+                        heap.extend([id, NONE]);
+                        self.push_open(heap, object, None, left - 1);
+                        threads += 1;
+                    }
+                }
+            }
+            if heap.len() - at > MAX_LEVEL + HEADER {
+                return false;
+            }
+        }
+        heap[at + 2] = threads;
+        c.at = if kind == OBJECT { At::FirstName } else { At::FirstItem };
+        c.level = at as u32;
+        c.depth += 1;
+        threads > 0
+    }
+
+    /// Appends the names that an object may begin with, or that may come after the one at a place
+    /// in the order of the schema.
+    fn push_open(&self, heap: &mut Vec<u32>, object: &Object, after: Option<usize>, left: u32) {
+        if after.is_none() && object.tallest <= left {
+            heap.extend_from_slice(&object.open);
+            return;
+        }
+        let at = heap.len();
+        heap.resize(at + self.name_words, 0);
+        object.open_from(after.map_or(0, |place| place + 1), left, &|node| self.height(node), &mut heap[at..]);
+    }
+
+    /// The node of the item at `index`, or [`NONE`] if there can be none.
+    fn item(&self, array: &Array, index: u32, left: u32) -> u32 {
+        if index >= array.most {
+            return NONE;
+        }
+        let node = array.prefix.get(index as usize).copied().unwrap_or(array.rest);
+        if self.height(node) <= left {
+            node
+        } else {
+            NONE
+        }
+    }
+
+    /// Whether the thread at `t` may use a name it does not declare.
+    fn may_add(&self, heap: &[u32], t: usize, left: u32) -> bool {
+        let object = self.object_of(heap[t]);
+        object.extra != NONE && self.height(object.extra) <= left && !(object.ordered && object.incomplete(self.open(heap, t)))
+    }
+
+    fn comma(&self, heap: &mut Vec<u32>, c: &mut Cursor) -> bool {
+        let level = self.level(heap, c.level);
+        let left = self.left(c);
+        if level.kind == OBJECT {
+            c.at = At::Name;
+            return level.threads().any(|t| self.open(heap, t).iter().any(|w| *w != 0) || self.may_add(heap, t, left));
+        }
+        c.at = At::Item;
+        let at = heap.len();
+        let index = level.last + 1;
+        heap.extend([level.around, ARRAY, 0, index]);
+        let mut threads = 0;
+        for t in level.threads() {
+            let leaf = heap[t];
+            let node = self.item(self.array_of(leaf), index, left);
+            if node != NONE {
+                heap.extend([leaf, node]);
+                threads += 1;
+            }
+        }
+        heap[at + 2] = threads;
+        c.level = at as u32;
+        threads > 0
+    }
+
+    /// The bracket or brace after a container: its value conforms to the leaves of the threads
+    /// that lack nothing.
+    fn close_container(&self, heap: &mut Vec<u32>, c: &mut Cursor) -> bool {
+        let inner = self.level(heap, c.level);
+        let items = if c.at == At::After { inner.last.wrapping_add(1) } else { 0 };
+        let complete = |heap: &[u32], t: usize| {
+            if inner.kind == ARRAY {
+                self.array_of(heap[t]).least <= items
+            } else {
+                !self.object_of(heap[t]).incomplete(self.open(heap, t))
+            }
+        };
+        c.level = inner.around;
+        c.depth -= 1;
+        self.finish(heap, c, |heap, leaf| inner.thread_of(heap, leaf).is_some_and(|t| complete(heap, t)))
+    }
+
+    /// The quote after a name. Every thread takes it as the name it declares or as one it does not,
+    /// and names are unique: a declared one is no longer open, the others are remembered.
+    fn close_name(&self, heap: &mut Vec<u32>, c: &mut Cursor, text: &Text) -> bool {
+        let level = self.level(heap, c.level);
+        let left = self.left(c);
+        let rank = self.strings.rank(text.node);
+        let adds = |heap: &[u32], t: usize| self.object_of(heap[t]).find(rank).is_none() && self.may_add(heap, t, left);
+        let mut names = level.last;
+        let new = level.threads().any(|t| adds(heap, t)) && !self.seen(heap, names, text);
+        if new {
+            names = heap.len() as u32;
+            heap.extend([level.last, text.hash as u32, (text.hash >> 32) as u32, text.count]);
+        }
+        let at = heap.len();
+        heap.extend([level.around, OBJECT, 0, names]);
+        let mut threads = 0;
+        for t in level.threads() {
+            let leaf = heap[t];
+            let object = self.object_of(leaf);
+            let open = t + 2..t + 2 + self.name_words;
+            if let Some(i) = object.find(rank) {
+                if !has(&heap[open.clone()], i) || object.needed && text.odd {
+                    continue;
+                }
+                heap.extend([leaf, object.nodes[i]]);
+                if object.ordered {
+                    self.push_open(heap, object, Some(object.place[i] as usize), left);
+                } else {
+                    let copy = heap.len();
+                    heap.extend_from_within(open);
+                    heap[copy + i / 32] &= !(1 << (i % 32));
+                }
+            } else if new && self.may_add(heap, t, left) {
+                heap.extend([leaf, object.extra]);
+                if object.ordered {
+                    // Undeclared names are the last.
+                    heap.resize(heap.len() + self.name_words, 0);
+                } else {
+                    heap.extend_from_within(open);
+                }
+            } else {
+                continue;
+            }
+            threads += 1;
+        }
+        heap[at + 2] = threads;
+        c.level = at as u32;
+        c.at = At::Colon;
+        threads > 0
+    }
+
+    /// The number of characters after which the text, if it ends there, may be one that the state
+    /// tells from others: a declared string, or a name the object already has. Bit n is for n more
+    /// characters, and bit 63 also for more than that.
+    pub(crate) fn known_ahead(&self, heap: &[u32], c: &Cursor, text: &Text) -> u64 {
+        let mut ahead = self.strings.ahead(text.node);
+        if let At::InName(_) = c.at {
+            let names = undeclared(heap, self.level(heap, c.level).last);
+            ahead |= names.filter_map(|name| name[3].checked_sub(text.count)).fold(0, |bits, n| bits | 1 << n.min(63));
+        }
+        ahead
+    }
+
+    /// Whether the text, if it ends here, is one that the state tells from others.
+    pub(crate) fn is_known(&self, heap: &[u32], c: &Cursor, text: &Text) -> bool {
+        self.strings.rank(text.node) != NONE || matches!(c.at, At::InName(_)) && self.seen(heap, self.level(heap, c.level).last, text)
+    }
+
+    /// The text of `c`, a string or a name, when it has ended after `more` characters as one that
+    /// the state does not tell from others.
+    pub(crate) fn unknown(&self, c: &Cursor, text: &Text, more: u32) -> Text {
+        // No name has so many characters, so this one is not one of those before it.
+        let count = if let At::InName(_) = c.at { u32::MAX } else { text.count.saturating_add(more) };
+        Text { chars: Chars::default(), node: NONE, count, hash: 0, ..*text }
+    }
+
+    /// Splits sets of numbers of characters, given as bits, until a string that is not a declared
+    /// one ends in the same state after any number of a set.
+    pub(crate) fn split_by_length(&self, heap: &[u32], c: &Cursor, text: &Text, sets: &mut [u64; 64], len: &mut usize) {
+        if let At::InName(_) = c.at {
+            return;
+        }
+        self.expected(heap, c.level).for_each(|leaf| {
+            let mut passing = 0u64;
+            for (least, most) in part(&self.lengths, leaf.lengths) {
+                let (from, to) = (least.saturating_sub(text.count), most.checked_sub(text.count).map(|n| n.min(63)));
+                if let Some(to) = to.filter(|to| from <= *to) {
+                    passing |= u64::MAX << from & u64::MAX >> (63 - to);
+                }
+            }
+            for i in 0..*len {
+                let (inside, outside) = (sets[i] & passing, sets[i] & !passing);
+                if inside != 0 && outside != 0 {
+                    (sets[i], sets[*len]) = (inside, outside);
+                    *len += 1;
+                }
+            }
+        });
+    }
+
+    /// Visits every byte that may follow, each once, and perhaps some that may not, as long as
+    /// `visit` returns true. Of text that need not be declared this is every byte.
+    pub(crate) fn candidates(&self, at: &At, mut visit: impl FnMut(u8) -> bool) -> bool {
+        match at {
+            At::InString(text) | At::InName(text) if text.chars.at_boundary() && !text.is_free() => {
+                let mut last = b'"';
+                visit(b'"')
+                    && visit(b'\\')
+                    && self.strings.first_bytes(text.node).all(|b| {
+                        // The others are only written with an escape.
+                        let new = b != last && b >= b' ' && b != b'"' && b != b'\\';
+                        last = b;
+                        !new || visit(b)
+                    })
+            }
+            At::InString(_) | At::InName(_) => (0..=255).all(visit),
+            _ => b" \t\n\r\"{}[],:-+.0123456789nulfasetrE".iter().all(|b| visit(*b)),
+        }
+    }
+
+    /// The only byte that may follow, if there is no other and the text cannot end here.
+    pub(crate) fn only_byte(&self, heap: &mut Vec<u32>, c: &Cursor) -> Option<u8> {
+        if matches!(&c.at, At::InString(text) | At::InName(text) if text.chars.at_boundary() && text.room > 1) {
+            // Any letter may follow.
+            return None;
+        }
+        let mut only = None;
+        let single = self.candidates(&c.at, |b| {
+            let len = heap.len();
+            let follows = self.step(heap, &mut c.clone(), b);
+            heap.truncate(len);
+            let second = follows && only.is_some();
+            only = if follows { Some(b) } else { only };
+            !second
+        });
+        only.filter(|_| single && !self.can_end(heap, c))
+    }
+
+    /// Drops from the heap everything that is not part of the state.
+    ///
+    /// A level is always written after the level around it and after its own names, so the live
+    /// parts, taken from the outermost level inwards, only ever move down.
+    pub(crate) fn compact(&self, heap: &mut Vec<u32>, c: &mut Cursor) {
+        // Turns the links around: each level now names the one inside it.
+        let (mut inside, mut at) = (NONE, c.level);
+        while at != NONE {
+            let around = std::mem::replace(&mut heap[at as usize], inside);
+            (inside, at) = (at, around);
+        }
+        let (mut at, mut around, mut end) = (inside, NONE, 0);
+        while at != NONE {
+            let level = self.level(heap, at);
+            let next = level.around;
+            let mut names = level.last;
+            if level.kind == OBJECT {
+                // The same for the names of the level, of which the first comes first.
+                let (mut later, mut name) = (NONE, level.last);
+                while name != NONE {
+                    let earlier = std::mem::replace(&mut heap[name as usize], later);
+                    (later, name) = (name, earlier);
+                }
+                (name, names) = (later, NONE);
+                while name != NONE {
+                    let later = std::mem::replace(&mut heap[name as usize], names);
+                    heap.copy_within(name as usize..name as usize + NAME, end);
+                    (names, name) = (end as u32, later);
+                    end += NAME;
+                }
+            }
+            let len = HEADER + level.threads * level.stride;
+            heap.copy_within(at as usize..at as usize + len, end);
+            heap[end] = around;
+            heap[end + 3] = names;
+            (around, at) = (end as u32, next);
+            end += len;
+        }
+        heap.truncate(end);
+        c.level = around;
+    }
+
+    /// Whether the object already has this undeclared name.
+    fn seen(&self, heap: &[u32], names: u32, text: &Text) -> bool {
+        undeclared(heap, names).any(|name| name[1] == text.hash as u32 && name[2] == (text.hash >> 32) as u32 && name[3] == text.count)
+    }
+}
+
+/// The undeclared names of an object, the last first.
+fn undeclared(heap: &[u32], last: u32) -> impl Iterator<Item = &[u32]> {
+    let name = move |at: u32| (at != NONE).then(|| &heap[at as usize..at as usize + NAME]);
+    std::iter::successors(name(last), move |n| name(n[0]))
+}

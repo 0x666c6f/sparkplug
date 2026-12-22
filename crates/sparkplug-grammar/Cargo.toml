@@ -1,0 +1,15 @@
+[package]
+name = "sparkplug-grammar"
+description = "Constrained decoding for structured output: JSON and JSON Schema (Draft 7) as a byte-level pushdown automaton, token masks over a vocabulary, and checkpoints for speculation (docs/V2_GRAMMAR_CONSTRAINED.md)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# The library has no dependency: the server and the engine can both take it without taking each
+# other, and its reader of schemas keeps what serde_json drops (member order, the digits of numbers).
+[dependencies]
+
+[dev-dependencies]
+# A JSON reader that is not this crate's: what the soundness tests ask whether an output is JSON.
+serde_json = { workspace = true }

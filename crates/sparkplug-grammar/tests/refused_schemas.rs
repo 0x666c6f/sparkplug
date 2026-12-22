@@ -1,0 +1,220 @@
+//! Schemas that have no grammar, and what is said about them; and schemas that were made to take
+//! all the time or memory there is.
+mod common;
+
+use common::*;
+use sparkplug_grammar::*;
+use std::sync::Arc;
+
+fn compile(schema: &str) -> Result<Grammar, SchemaError> {
+    Grammar::json_schema(schema, &GrammarOptions::complete())
+}
+
+fn refusal(schema: &str) -> String {
+    match compile(schema) {
+        Ok(_) => panic!("compiled: {schema}"),
+        Err(e) => e.to_string(),
+    }
+}
+
+#[test]
+fn a_refusal_says_what_and_where() {
+    for (schema, message) in [
+        ("", "the schema is not JSON: no value at byte 0"),
+        (r#"{"type": "string""#, "the schema is not JSON: no comma or brace after a member at byte 17"),
+        (r#"{"type": "string"} x"#, "the schema is not JSON: text after the value at byte 19"),
+        ("3", "`schema` must be an object or a boolean (at #)"),
+        (r#"{"items": {"properties": {"a/b~": 3}}}"#, "`schema` must be an object or a boolean (at #/items/properties/a~1b~0)"),
+        (r#"{"type": "text"}"#, "`type` must be a type of JSON Schema (at #)"),
+        (r#"{"properties": {"a": {"minLength": -1}}}"#, "`minLength` must be a non-negative integer (at #/properties/a)"),
+        (r#"{"anyOf": [{}, {"maxItems": 0.5}]}"#, "`maxItems` must be a non-negative integer (at #/anyOf/1)"),
+        (r#"{"items": [{}, {"minimum": "1"}]}"#, "`minimum` must be a number (at #/items/1)"),
+        (r#"{"additionalProperties": {"required": [1]}}"#, "`required` must be an array of names (at #/additionalProperties)"),
+        (r#"{"additionalProperties": {"oneOf": []}}"#, "`oneOf` must be a non-empty array of schemas (at #/additionalProperties)"),
+        (r#"{"type": "string", "pattern": "^a"}"#, "`pattern` is not supported in a constrained output (at #)"),
+        (r#"{"properties": {"n": {"multipleOf": 5}}}"#, "`multipleOf` is not supported in a constrained output (at #/properties/n)"),
+        (r##"{"$ref": "#/$defs/a", "$defs": {"a": {"items": {"not": {}}}}}"##, "`not` is not supported in a constrained output (at #/$defs/a/items)"),
+        (r#"{"uniqueItems": true}"#, "`uniqueItems` is not supported in a constrained output (at #)"),
+        (r##"{"items": {"$ref": "#/$defs/b"}, "$defs": {"a": 1}}"##, r##"`$ref` to "#/$defs/b" is not a place in this schema (at #/items)"##),
+        (r#"{"$ref": "https://example.com/x.json"}"#, r#"`$ref` to "https://example.com/x.json" is not a place in this schema (at #)"#),
+        (r##"{"properties": {"a": {"$ref": "#/properties/a"}}}"##, "the schema refers to itself for the same value (at #/properties/a)"),
+        (r##"{"anyOf": [{"type": "null"}, {"$ref": "#"}]}"##, "the schema refers to itself for the same value (at #)"),
+        ("false", "no JSON value conforms to the schema (at #)"),
+    ] {
+        assert_eq!(refusal(schema), message, "{schema}");
+    }
+}
+
+#[test]
+fn a_schema_that_no_value_conforms_to_is_refused() {
+    for schema in [
+        r#"{"enum": []}"#,
+        r#"{"type": "string", "const": 1}"#,
+        r#"{"type": "number", "minimum": 2, "maximum": 1}"#,
+        r#"{"type": "number", "minimum": 1, "exclusiveMaximum": 1}"#,
+        r#"{"type": "integer", "minimum": 1.1, "maximum": 1.9}"#,
+        r#"{"type": "string", "minLength": 3, "maxLength": 2}"#,
+        r#"{"type": "array", "minItems": 3, "maxItems": 2}"#,
+        r#"{"type": "array", "items": false, "minItems": 1}"#,
+        r#"{"type": "array", "items": [{}], "additionalItems": false, "minItems": 2}"#,
+        r#"{"type": "object", "properties": {"a": false}, "required": ["a"]}"#,
+        r#"{"type": "object", "additionalProperties": false, "required": ["a"]}"#,
+        r#"{"allOf": [{"type": "string"}, {"type": "null"}]}"#,
+        r#"{"anyOf": [false, {"enum": []}]}"#,
+        r#"{"oneOf": [true, true]}"#,
+        r#"{"oneOf": [{"type": "null"}, {"const": null}]}"#,
+        // It would have to go on for ever.
+        r##"{"type": "object", "properties": {"next": {"$ref": "#"}}, "required": ["next"]}"##,
+        r##"{"type": "array", "items": {"$ref": "#"}, "minItems": 1}"##,
+    ] {
+        assert_eq!(compile(schema).map_err(|e| e.reason).err(), Some(Reason::Unsatisfiable), "{schema}");
+    }
+    // Nor one that would only fit with more nesting than the options allow.
+    let deep = r#"{"type": "array", "minItems": 1, "items": {"type": "array"}}"#;
+    let with = |max_depth| Grammar::json_schema(deep, &GrammarOptions { max_depth, ..GrammarOptions::complete() });
+    assert!(with(2).is_ok() && with(1).is_err_and(|e| e.reason == Reason::Unsatisfiable));
+}
+
+#[test]
+fn arguments_are_an_object_whatever_the_schema_says() {
+    let arguments = |schema: &str| Grammar::tool_arguments(schema, &GrammarOptions::complete());
+    // A tool without parameters.
+    let grammar = Arc::new(arguments("{}").unwrap());
+    assert!(takes(&grammar, b"{}") && takes(&grammar, br#"{"a": [1]}"#) && !takes(&grammar, b"[]") && !takes(&grammar, b"null"));
+    let grammar = Arc::new(arguments(r#"{"type": ["object", "null"], "properties": {}, "additionalProperties": false}"#).unwrap());
+    assert!(takes(&grammar, b"{}") && !takes(&grammar, br#"{"a": 1}"#) && !takes(&grammar, b"null"));
+    assert_eq!(arguments(r#"{"type": "array"}"#).map_err(|e| e.reason).err(), Some(Reason::Unsatisfiable));
+    let any = Arc::new(Grammar::json_object(&GrammarOptions::complete()));
+    assert!(takes(&any, br#" {"a": {"b": [null, -1.5e3, "x"]}} "#) && !takes(&any, b"[]") && !takes(&any, b"\"{}\""));
+}
+
+#[test]
+fn what_cannot_matter_is_not_looked_at() {
+    // A definition nothing refers to, and the members of what is no object.
+    for schema in [r#"{"type": "null", "$defs": {"a": {"pattern": "x"}, "b": 3}}"#, r#"{"type": "null", "properties": {"a": {"pattern": "x"}}}"#] {
+        assert!(takes(&Arc::new(compile(schema).unwrap()), b"null"));
+    }
+}
+
+/// Compiles in a thread with less stack than those of a server have, and hands on what `f` makes
+/// of it.
+fn with_little_stack<T: Send + 'static>(schema: String, f: impl FnOnce(Result<Grammar, SchemaError>) -> T + Send + 'static) -> T {
+    let thread = std::thread::Builder::new().stack_size(1 << 20);
+    thread.spawn(move || f(compile(&schema))).unwrap().join().unwrap()
+}
+
+fn list(n: usize, item: impl Fn(usize) -> String) -> String {
+    (0..n).map(item).collect::<Vec<_>>().join(", ")
+}
+
+/// Definitions `d0` to `dn`, each made of the one before it, and a reference to the last.
+fn chain(n: usize, first: &str, next: impl Fn(&str) -> String) -> String {
+    let next = |i: usize| format!(r#""d{}": {}"#, i + 1, next(&format!(r##"{{"$ref": "#/definitions/d{i}"}}"##)));
+    format!(r##"{{"$ref": "#/definitions/d{n}", "definitions": {{"d0": {first}, {}}}}}"##, list(n, next))
+}
+
+#[test]
+fn alternatives_do_not_multiply_without_end() {
+    let too_complex = |schema: String| {
+        let reason = with_little_stack(schema.clone(), |r| r.map(|_| ()).map_err(|e| e.reason));
+        assert_eq!(reason, Err(Reason::TooComplex), "{}", &schema[..schema.len().min(300)]);
+    };
+    let one_of_ten =
+        |i: usize| format!(r#"{{"anyOf": [{}]}}"#, list(10, |j| format!(r#"{{"properties": {{"p{i}": {{"const": {j}}}}}, "required": ["p{i}"]}}"#)));
+    too_complex(format!(r#"{{"type": "object", "allOf": [{}]}}"#, list(20, one_of_ten)));
+    for keyword in ["anyOf", "oneOf"] {
+        too_complex(chain(60, r#"{"type": "object"}"#, |d| format!(r#"{{"{keyword}": [{d}, {d}]}}"#)));
+        too_complex(format!(r#"{{"{keyword}": [{}]}}"#, list(20_000, |i| format!(r#"{{"type": "array", "minItems": {i}}}"#))));
+    }
+    for keyword in ["anyOf", "oneOf", "allOf"] {
+        // Deeper than any that is meant to be read, and than the stack.
+        too_complex(chain(20_000, r#"{"type": "object"}"#, |d| format!(r#"{{"{keyword}": [{d}]}}"#)));
+    }
+    // Thousands of alternatives for objects of thousands of names.
+    let names = |prefix: &str| list(5000, |i| format!(r#""{prefix}{i}": {{}}"#));
+    too_complex(format!(r#"{{"anyOf": [{{"properties": {{{}}}}}, {}]}}"#, names("n"), list(2000, |i| format!(r#"{{"required": ["r{i}"]}}"#))));
+    // A long name is part of all the pointers below it.
+    too_complex(format!(r#"{{"properties": {{"{}": {{"properties": {{{}}}}}}}}}"#, "x".repeat(20_000), names("n")));
+}
+
+#[test]
+fn what_is_only_large_is_compiled() {
+    let compiles = |schema: String, good: String, bad: String| {
+        let shown = schema[..schema.len().min(300)].to_string();
+        with_little_stack(schema, move |grammar| {
+            let start = GrammarState::new(&Arc::new(grammar.unwrap_or_else(|e| panic!("{e}: {shown}"))));
+            assert!(accepts(&start, good.as_bytes()) && !accepts(&start, bad.as_bytes()), "{shown}");
+            assert!(start.grammar().is_free_of_dead_ends(), "{shown}");
+        })
+    };
+    let few = |s: &str| s.to_string();
+    compiles(format!(r#"{{"enum": [{}]}}"#, list(50_000, |i| format!("\"value-{i}\""))), few("\"value-49999\""), few("\"value-50000\""));
+    compiles(format!(r#"{{"enum": [{}]}}"#, list(50_000, |i| format!("{}", i * 7919))), few("395942081"), few("395942082"));
+    let strings = list(20_000, |i| format!("\"v{i}\""));
+    let others = list(20_000, |i| format!("\"v{}\"", i + 19_999));
+    compiles(format!(r#"{{"allOf": [{{"enum": [{strings}]}}, {{"enum": [{others}]}}]}}"#), few("\"v19999\""), few("\"v19998\""));
+    // References to references, and more of them than a stack holds.
+    compiles(chain(50_000, r#"{"type": "null"}"#, |d| d.to_string()), few("null"), few("1"));
+    compiles(chain(150, r#"{"type": "null"}"#, |d| format!(r#"{{"anyOf": [{d}, {{"type": "integer"}}]}}"#)), few("null"), few("1.5"));
+    compiles(chain(150, r#"{"minimum": 1}"#, |d| format!(r#"{{"allOf": [{d}]}}"#)), few("1"), few("0"));
+    compiles(chain(40, r#"{"minimum": 1}"#, |d| format!(r#"{{"allOf": [{d}, {d}]}}"#)), few("1"), few("0"));
+    compiles(
+        format!(r#"{}{{"type": "null"}}{}"#, r#"{"items": "#.repeat(120), "}".repeat(120)),
+        format!("{}null{}", "[".repeat(120), "]".repeat(120)),
+        "[".repeat(121),
+    );
+    // Many members, all of them needed.
+    let members = |last: usize| format!("{{{}}}", list(last, |i| format!("\"n{i}\":{i}")));
+    let properties = list(5000, |i| format!(r#""n{i}": {{"minimum": {i}}}"#));
+    let schema = format!(r#"{{"type": "object", "properties": {{{properties}}}, "required": [{}]}}"#, list(5000, |i| format!("\"n{i}\"")));
+    compiles(schema, members(5000), members(4999));
+    // Many types told apart by one member. Comparing each with each would take too long.
+    let tagged = |i: usize| format!(r#"{{"type": "object", "properties": {{"kind": {{"const": "k{i}"}}, "v": {{"const": {i}}}}}, "required": ["kind", "v"]}}"#);
+    compiles(format!(r#"{{"oneOf": [{}]}}"#, list(3000, tagged)), few(r#"{"v":2999,"kind":"k2999"}"#), few(r#"{"v":2999,"kind":"k2998"}"#));
+}
+
+#[test]
+fn a_level_without_room_for_all_alternatives_is_not_begun() {
+    // Thirty objects that may each contain one of thirty others, and an object of so many names
+    // that every alternative takes much room. Each union has room by itself, all of the inner
+    // ones together have not.
+    let inner = |i: usize| list(30, |j| format!(r#"{{"type": "object", "properties": {{"p{i}": {{"const": {j}}}}}}}"#));
+    let outer = list(30, |i| format!(r#"{{"type": "object", "properties": {{"t": {{"const": {i}}}, "v": {{"anyOf": [{}]}}}}, "required": ["t"]}}"#, inner(i)));
+    let large = list(3200, |i| format!(r#""n{i}": {{}}"#));
+    let schema = format!(r#"{{"anyOf": [{outer}, {{"type": "array", "items": {{"properties": {{{large}}}}}}}]}}"#);
+    let grammar = Arc::new(compile(&schema).unwrap());
+    // It is known before that this may happen.
+    assert!(!grammar.is_free_of_dead_ends());
+    assert!(!takes(&grammar, br#"{"v":{"p7":3},"t":7}"#));
+    // Nothing else is lost, and nothing wrong is let in.
+    assert!(takes(&grammar, br#"{"t":7,"v":{"p7":3}}"#) && !takes(&grammar, br#"{"t":7,"v":{"p7":30}}"#) && takes(&grammar, br#"[{"n1":{"n2":[]}}]"#));
+}
+
+#[test]
+fn a_one_of_that_stays_undecided_is_still_exact() {
+    // Nested so that every value conforms or not by counting, level after level.
+    let nested = |n: usize| format!(r#"{}{{"type": "string"}}{}"#, r#"{"oneOf": [{"minLength": 2}, {"maxItems": 3}, "#.repeat(n), "]}".repeat(n));
+    for n in [1, 2, 5, 60] {
+        let schema: serde_json::Value = serde_json::from_str(&nested(n)).unwrap();
+        for text in ["\"\"", "\"ab\"", "1", "[]", "[1,2,3,4]"] {
+            let want = should_accept(&schema, text.as_bytes()).unwrap();
+            let taken = with_little_stack(nested(n), move |grammar| accepts(&GrammarState::new(&Arc::new(grammar.unwrap())), text.as_bytes()));
+            assert_eq!(taken, want, "{text}, {n} deep");
+        }
+    }
+    // Nearly as deep as it may be. A string of two characters passes the first branch of every
+    // level, so it conforms if their number is odd, and an array does by the second.
+    for (n, want) in [(110, [true, false, false, false]), (111, [true, true, true, false])] {
+        let deep =
+            chain(n, r#"{"type": "null"}"#, |d| format!(r#"{{"oneOf": [{{"type": "string", "minLength": 2}}, {{"type": "array", "maxItems": 3}}, {d}]}}"#));
+        let answers = with_little_stack(deep, |grammar| {
+            let start = GrammarState::new(&Arc::new(grammar.unwrap()));
+            ["null", "\"ab\"", "[]", "1"].map(|text| accepts(&start, text.as_bytes()))
+        });
+        assert_eq!(answers, want, "{n} deep");
+    }
+    // One required name each, and more of them than are multiplied out.
+    let schema = format!(r#"{{"type": "object", "oneOf": [{}]}}"#, list(200, |i| format!(r#"{{"required": ["a{i}"]}}"#)));
+    let grammar = Arc::new(compile(&schema).unwrap());
+    assert!(takes(&grammar, br#"{"a7":1,"b":2}"#) && !takes(&grammar, br#"{"a7":1,"a8":2}"#) && !takes(&grammar, b"{}"));
+}

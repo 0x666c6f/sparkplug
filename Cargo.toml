@@ -9,6 +9,7 @@ members = [
     "crates/sparkplug-server",
     "crates/sparkplug-cli",
     "crates/sparkplug-exl3",
+    "crates/sparkplug-grammar",
     "crates/sparkplug-tp",
     "tools/prod_bench",
 ]
