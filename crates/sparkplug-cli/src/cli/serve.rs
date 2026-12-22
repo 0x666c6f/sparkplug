@@ -5,6 +5,8 @@ use clap::{Args, ValueEnum};
 
 use super::{boolean, parse_size, EngineArgs};
 
+pub mod guard;
+
 /// `--default-reasoning-effort`.
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 pub enum ReasoningEffortArg {
@@ -111,6 +113,8 @@ pub struct ServeArgs {
     /// (OTLP over HTTP with JSON, port 4318). A collector that is slow or gone does not slow serving.
     #[arg(long, env = "SPARKPLUG_OTLP_ENDPOINT", value_name = "ADDR", conflicts_with = "no_telemetry")]
     pub otlp_endpoint: Option<sparkplug_otlp::Endpoint>,
+    #[command(flatten)]
+    pub guard: guard::GuardArgs,
     #[command(flatten)]
     pub engine: EngineArgs,
 }

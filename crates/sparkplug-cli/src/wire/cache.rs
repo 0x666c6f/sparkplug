@@ -5,6 +5,7 @@
 //! [`pool`], which needs the result, comes after the weights: they take longer still.
 use std::path::PathBuf;
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use sparkplug_core::backend::{Backend, DeviceCaps};
 use sparkplug_core::engine::RouterConfig;
@@ -60,14 +61,16 @@ pub fn pool(slots: HostStatePool, e: &EngineArgs, ssd: Option<Opening>, backend:
     })?;
     let mut monitors = Monitors { ram: ram.ram_tier_monitor(), ssd: None };
     let Some(Opening { dir, cfg, thread }) = ssd else { return Ok((Box::new(ram), monitors)) };
+    let asked = Instant::now();
     let (cache, r) = thread.join().map_err(|_| Fail::new(UNCLASSIFIED, "--ssd-cache: opening it panicked"))??;
     tracing::info!(
-        "SSD prefix cache {}: restore points {}, {:.3} of {:.3} GiB, opened in {:.3} s",
+        "SSD prefix cache {}: restore points {}, {:.3} of {:.3} GiB, opened in {:.3} s beside the weights, which held up the start for {:.3} s",
         dir.display(),
         r.checkpoints,
         gib(r.live_bytes + r.foreign_bytes),
         gib(cfg.budget_bytes),
-        r.open_micros as f64 / 1e6
+        r.open_micros as f64 / 1e6,
+        asked.elapsed().as_secs_f64()
     );
     let pool = SsdStatePool::new(ram, cache, &cfg)?;
     monitors.ssd = pool.monitor();
@@ -85,6 +88,11 @@ pub struct Monitors {
 }
 
 impl Monitors {
+    /// The SSD prefix cache, if there is one.
+    pub fn ssd(&self) -> Option<SsdMonitor> {
+        self.ssd.clone()
+    }
+
     /// Puts them on every page of `/metrics`: `ram_tier_*` and `ssd_prefix_cache_*`.
     pub fn publish(self, telemetry: &Telemetry) {
         if let Some(ram) = self.ram {

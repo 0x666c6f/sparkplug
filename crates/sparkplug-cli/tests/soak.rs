@@ -1,0 +1,70 @@
+//! `deploy/soak/soak.py` against the real binary, on the reference backend and the tiny model: the clients, the
+//! accidents and the restarts of the 30-minute soak in half a minute, so that a flag, a series or an exit code that
+//! changes fails here and not at the end of a night. CI gives it five minutes: `SPARKPLUG_SOAK_MINUTES=5`.
+mod common;
+
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use common::{fixture, s, stderr, stdout, turn};
+use serde_json::Value;
+
+const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../deploy/soak/soak.py");
+
+/// The soak of `artifact` with `minutes` of steady load; its files go to `out`.
+fn soak(artifact: &Path, out: &Path, minutes: &str) -> Command {
+    let mut c = Command::new("python3");
+    c.args(["-IB", SCRIPT, s(artifact), "--sparkplug", env!("CARGO_BIN_EXE_sparkplug"), "--minutes", minutes, "--out", s(out)]);
+    c.args(["--", "--max-context", "4096", "--checkpoint-budget", "64MiB", "--ram-tier", "64MiB"]);
+    c
+}
+
+/// What was looked at, and what came of it: `ok`, `note` or `FAIL`.
+fn verdicts(out: &Path) -> Vec<(String, String)> {
+    let result = std::fs::read_to_string(out.join("soak.json")).unwrap();
+    let result: Value = serde_json::from_str(&result).unwrap();
+    let text = |v: &Value| v.as_str().unwrap().to_owned();
+    result["checks"].as_array().unwrap().iter().map(|c| (text(&c["check"]), text(&c["verdict"]))).collect()
+}
+
+#[test]
+fn a_server_lives_through_everything_at_once() {
+    let minutes = std::env::var("SPARKPLUG_SOAK_MINUTES").unwrap_or("0.4".into());
+    let dir = tempfile::tempdir().unwrap();
+    let o = soak(&fixture().artifact, dir.path(), &minutes).output().unwrap();
+    print!("{}", stdout(&o));
+    assert_eq!(o.status.code(), Some(0), "{}\n{}", stdout(&o), stderr(&o));
+    let verdicts = verdicts(dir.path());
+    assert!(verdicts.iter().all(|(_, v)| v != "FAIL"), "{verdicts:?}");
+    let found = |what: &str, held: bool| verdicts.iter().any(|(name, v)| name == what && (v == "ok" || !held));
+    for looked_at in ["errors", "invariants", "committed memory", "self-checks", "trace collector", "drain", "streams in a drain"] {
+        assert!(found(looked_at, true), "{looked_at}: {verdicts:?}");
+    }
+    for looked_at in ["answers after a restart", "answers after a kill"] {
+        assert!(found(looked_at, true), "{looked_at}: {verdicts:?}");
+    }
+    // No more than notes where the disk has less room than the SSD prefix cache leaves free.
+    for looked_at in ["full disk", "prefix cache after a restart", "prefix cache after a kill"] {
+        assert!(found(looked_at, false), "{looked_at}: {verdicts:?}");
+    }
+}
+
+/// A soak that cannot fail says nothing. In the middle of this one the server begins to give other answers.
+#[test]
+fn a_soak_of_a_server_that_goes_wrong_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let (artifact, out) = (dir.path().join("tiny.splug"), dir.path().join("out"));
+    std::fs::copy(&fixture().artifact, &artifact).unwrap();
+    let mut running = soak(&artifact, &out, "0.2").stdout(Stdio::piped()).spawn().unwrap();
+    let mut said = String::new();
+    for line in BufReader::new(running.stdout.take().unwrap()).lines().map_while(Result::ok) {
+        said.extend([line.as_str(), "\n"]);
+        if line.contains("server 1 is ready") {
+            turn(&artifact);
+        }
+    }
+    assert_eq!(running.wait().unwrap().code(), Some(1), "{said}");
+    assert!(verdicts(&out).contains(&("the server lives".into(), "FAIL".into())), "{said}");
+    assert!(said.contains("exit code 9: sparkplug: the self-check failed: the answer to the prompt"), "{said}");
+}

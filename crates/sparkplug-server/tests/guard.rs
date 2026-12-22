@@ -1,0 +1,344 @@
+//! What the server does when it may not go on, and when the machine is short of memory, against a real engine
+//! on the tiny fixture whose device fails, or hangs, where the test says.
+mod common;
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::http::StatusCode;
+use common::*;
+use serde_json::{json, Value};
+use sparkplug_core::arch::StateGeometry;
+use sparkplug_core::backend::KernelCall;
+use sparkplug_core::testing::CallFilter;
+use sparkplug_core::Health;
+use sparkplug_server::guard::Room;
+use sparkplug_server::{Memory, Outcome};
+use tokio::task::JoinHandle;
+
+/// Every way to ask for an answer: the endpoint, and whether it streams.
+const WAYS: [(&str, bool); 6] =
+    [(CHAT, false), (CHAT, true), ("/v1/completions", false), ("/v1/completions", true), ("/v1/responses", false), ("/v1/responses", true)];
+
+/// The body of a request for `tokens` tokens after `text`.
+fn ask((path, stream): (&str, bool), text: &str, tokens: u32) -> String {
+    body(match path {
+        CHAT => json!({"messages": [{"role": "user", "content": text}], "max_tokens": tokens, "temperature": 0, "stream": stream}),
+        "/v1/completions" => json!({"prompt": text, "max_tokens": tokens, "temperature": 0, "stream": stream}),
+        _ => json!({"input": text, "max_output_tokens": tokens, "temperature": 0, "stream": stream}),
+    })
+}
+
+/// An answer on its way, whose end has to come.
+fn post(rig: &Rig, way: (&'static str, bool), text: &str, tokens: u32) -> JoinHandle<(StatusCode, String)> {
+    let (app, request) = (rig.app.clone(), to(way.0, &ask(way, text, tokens)));
+    tokio::spawn(async move {
+        let (status, _, body) = tokio::time::timeout(STUCK, call(&app, request)).await.expect("a request hangs");
+        (status, body)
+    })
+}
+
+/// Checks that an answer ended with `error.code` in the format of its endpoint, and with nothing after it.
+fn ended_with(code: &str, (path, stream): (&str, bool), status: StatusCode, body: &str) {
+    if !stream {
+        let v: Value = serde_json::from_str(body).unwrap();
+        let expected = if code == "shutting_down" { StatusCode::SERVICE_UNAVAILABLE } else { StatusCode::INTERNAL_SERVER_ERROR };
+        assert_eq!((status, error_code(&v).as_str()), (expected, code), "{path}: {body}");
+        return;
+    }
+    assert!(status == StatusCode::OK && !body.contains("[DONE]"), "{path}: {status} {body}");
+    if path == "/v1/responses" {
+        let events = response_events(body);
+        let last = events.last().unwrap();
+        // This endpoint has a list of codes of its own.
+        assert_eq!((&last["type"], &last["response"]["error"]["code"]), (&json!("response.failed"), &json!("server_error")), "{body}");
+    } else {
+        let events = sse_events(body);
+        let Some(SseEvent::Data(last)) = events.last() else { panic!("{path}: {body}") };
+        assert_eq!(error_code(last), code, "{path}: {body}");
+    }
+}
+
+async fn health(rig: &Rig) -> (StatusCode, String) {
+    let (status, _, body) = call(&rig.app, get("/healthz")).await;
+    (status, serde_json::from_str::<Value>(&body).unwrap()["status"].as_str().unwrap().to_owned())
+}
+
+/// Counts launches once `armed`, and is true for number `at`.
+fn launch(armed: &Arc<AtomicBool>, count: &Arc<AtomicU64>, at: u64) -> CallFilter {
+    let (armed, count) = (armed.clone(), count.clone());
+    Box::new(move |_: &KernelCall<'_>| armed.load(SeqCst) && count.fetch_add(1, SeqCst) == at)
+}
+
+/// The device can fail at every launch of a request: in its prefill, in the middle of a step, at the last one.
+/// Wherever it does, the client is told, the server says that it has failed, and it takes no other request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fault_at_any_launch_reaches_the_client() {
+    let run = |at: u64, way: (&'static str, bool)| async move {
+        let (armed, count) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
+        let rig = real(server_config(), EngineOptions { fail_on: Some(launch(&armed, &count, at)), ..Default::default() });
+        armed.store(true, SeqCst);
+        let (status, body) = post(&rig, way, "hi", 3).await.unwrap();
+        (rig, status, body, count.load(SeqCst))
+    };
+    let (_, status, body, launches) = run(u64::MAX, WAYS[2]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    println!("{launches} launches");
+    assert!(launches > 30, "a prefill and two steps");
+    for at in 0..launches {
+        let way = WAYS[at as usize % WAYS.len()];
+        let (rig, status, body, count) = run(at, way).await;
+        assert!(count > at, "launch {at} of {launches} never came: {body}");
+        ended_with("device_fault", way, status, &body);
+        assert_eq!(health(&rig).await, (StatusCode::SERVICE_UNAVAILABLE, "failed".into()), "launch {at}");
+        let (status, body) = post(&rig, WAYS[0], "hi", 3).await.unwrap();
+        ended_with("device_fault", WAYS[0], status, &body);
+        // Not the watchdog's nor anybody's verdict: the engine has said so itself.
+        assert!(rig.state.guard().verdict().is_none() && rig.engine.health() == Health::Failed);
+    }
+}
+
+/// Six streams and answers in one step program, and two more in the queue: the fault of that step is all of
+/// theirs, in the format of their endpoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fault_in_a_shared_step_reaches_every_client() {
+    let (armed, count) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
+    let o = EngineOptions { slots: 6, max_concurrency: 6, fail_on: Some(launch(&armed, &count, 100)), ..Default::default() };
+    let rig = real(server_config(), o);
+    let answers: Vec<_> = WAYS.iter().chain(&WAYS[..2]).map(|&way| (way, post(&rig, way, "hi", 900))).collect();
+    until("all have a place, and the first six are at work", || {
+        let st = rig.engine.stats();
+        st.admitted >= 6 && st.steps > 8 && st.queued == 2
+    })
+    .await;
+    armed.store(true, SeqCst);
+    for (way, answer) in answers {
+        let (status, body) = answer.await.unwrap();
+        ended_with("device_fault", way, status, &body);
+    }
+    assert_eq!(rig.state.metrics().outcome(Outcome::Failed), 8);
+}
+
+/// A step that never comes back: the engine says nothing any more, and does not know that it hangs.
+/// Whoever looks at it from outside sees that, and with the verdict everybody gets an answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_engine_that_hangs_in_a_step_is_noticed_and_nobody_waits_for_it() {
+    let (armed, count) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
+    let o = EngineOptions { slots: 6, max_concurrency: 6, pause_on: Some(launch(&armed, &count, 7)), ..Default::default() };
+    let rig = real(server_config(), o);
+    let guard = rig.state.guard().clone();
+    let answers: Vec<_> = WAYS.iter().chain(&WAYS[..2]).map(|&way| (way, post(&rig, way, "hi", 900))).collect();
+    until("all have a place, and the first six are at work", || {
+        let st = rig.engine.stats();
+        st.admitted >= 6 && st.steps > 8 && st.queued == 2
+    })
+    .await;
+    armed.store(true, SeqCst);
+    let limit = Duration::from_millis(400);
+    let since = Instant::now();
+    let stalled = tokio::time::timeout(STUCK, guard.stalled(limit)).await.expect("nobody notices");
+    assert!(since.elapsed() >= limit, "{:?}", since.elapsed());
+    assert!(stalled.contains("6 active and 2 waiting requests"), "{stalled}");
+    assert_eq!(health(&rig).await, (StatusCode::OK, "ready".into()), "the engine itself has not noticed");
+    assert!(answers.iter().all(|(_, answer)| !answer.is_finished()));
+
+    let waiting = tokio::spawn({
+        let guard = guard.clone();
+        async move { guard.condemned().await }
+    });
+    guard.condemn(stalled.clone());
+    guard.condemn("a second reason");
+    assert_eq!(waiting.await.unwrap(), stalled, "the first reason stands");
+    assert_eq!(guard.condemned().await, stalled);
+    for (way, answer) in answers {
+        let (status, body) = answer.await.unwrap();
+        ended_with("device_fault", way, status, &body);
+        assert!(!body.contains("stands still"), "why is for the log: {body}");
+    }
+    assert_eq!(health(&rig).await, (StatusCode::SERVICE_UNAVAILABLE, "failed".into()));
+    for way in WAYS {
+        let (app, request) = (rig.app.clone(), to(way.0, &ask(way, "hi", 3)));
+        let (status, headers, body) = call(&app, request).await;
+        ended_with("device_fault", (way.0, false), status, &body);
+        assert!(headers.iter().any(|(k, v)| k == "connection" && v == "close"), "{headers:?}");
+    }
+    let m = rig.metrics().await;
+    for line in [
+        "sparkplug_engine_state{state=\"failed\"} 1\n",
+        "sparkplug_engine_state{state=\"busy\"} 0\n",
+        "sparkplug_requests_total{outcome=\"failed\"} 8\n",
+        "sparkplug_requests_total{outcome=\"rejected\"} 6\n",
+    ] {
+        assert!(m.contains(line), "missing {line:?} in\n{m}");
+    }
+    // What needs no engine is still there.
+    assert_eq!(call(&rig.app, get("/v1/models")).await.0, StatusCode::OK);
+}
+
+/// A server that shuts down tells those who wait at once, lets the others finish, and ends them when it has waited
+/// long enough. The engine is not stopped with them: it still has something to save, and an answer to give.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_ends_the_requests_and_not_the_engine() {
+    let (armed, count) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
+    let o = EngineOptions { slots: 6, max_concurrency: 6, pause_on: Some(launch(&armed, &count, 7)), ..Default::default() };
+    let rig = real(server_config(), o);
+    let guard = rig.state.guard().clone();
+    let ask_all = || WAYS.map(|way| (way, post(&rig, way, "hi", 900)));
+    let working = ask_all();
+    until("the first six are at work", || rig.engine.stats().admitted == 6 && rig.engine.stats().steps > 8).await;
+    let waiting = ask_all();
+    until("the others wait", || rig.engine.stats().queued == 6).await;
+    // In the middle of a step, for as long as the test looks: none of what follows is the engine's doing.
+    armed.store(true, SeqCst);
+    let gate = rig.gate.clone();
+    tokio::task::spawn_blocking(move || gate.wait_paused()).await.unwrap();
+
+    guard.close();
+    for (way, answer) in waiting {
+        let (status, body) = answer.await.unwrap();
+        ended_with("shutting_down", way, status, &body);
+    }
+    assert_eq!(health(&rig).await, (StatusCode::SERVICE_UNAVAILABLE, "draining".into()));
+    for way in WAYS {
+        let (status, body) = post(&rig, way, "hi", 3).await.unwrap();
+        ended_with("shutting_down", (way.0, false), status, &body);
+    }
+    assert!(working.iter().all(|(_, answer)| !answer.is_finished()), "they have their slots, and time");
+    assert_eq!(rig.engine.stats().active, 6);
+
+    guard.cut_off();
+    for (way, answer) in working {
+        let (status, body) = answer.await.unwrap();
+        ended_with("shutting_down", way, status, &body);
+    }
+    rig.gate.open();
+    until("the engine is idle", || rig.engine.stats().active == 0 && rig.engine.health() == Health::Ready).await;
+    assert_eq!(rig.engine.stats().failed, 0);
+    assert_eq!((rig.state.metrics().outcome(Outcome::Cancelled), rig.state.metrics().outcome(Outcome::Failed)), (12, 0));
+}
+
+/// An engine that is slow does not hang, and one that has nothing to do does not either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_engine_that_is_slow_or_idle_does_not_hang() {
+    let limit = Duration::from_millis(400);
+    let rig = real(server_config(), EngineOptions { pause_on: Some(decode_start()), ..Default::default() });
+    let guard = rig.state.guard().clone();
+    let noticed = tokio::spawn(async move { guard.stalled(limit).await });
+    tokio::time::sleep(2 * limit).await;
+    assert!(!noticed.is_finished(), "it is idle");
+    let answer = post(&rig, WAYS[0], "hi", 16);
+    // A step takes a tenth of the limit; all of them take longer than it.
+    let since = Instant::now();
+    while !answer.is_finished() {
+        tokio::time::sleep(limit / 10).await;
+        rig.gate.release();
+    }
+    let (status, body) = answer.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    println!("{:?} for an answer, with a limit of {limit:?}", since.elapsed());
+    assert!(!noticed.is_finished(), "it is slow");
+    // The next step does not come.
+    let answer = post(&rig, WAYS[0], "hi", 16);
+    let what = tokio::time::timeout(STUCK, noticed).await.expect("nobody notices").unwrap();
+    assert!(what.contains("1 active and 0 waiting requests"), "{what}");
+    rig.gate.open();
+    assert_eq!(answer.await.unwrap().0, StatusCode::OK, "nobody was condemned for it");
+}
+
+/// Positions of a mebibyte each: a request takes about as many as it has tokens.
+fn large_rows() -> StateGeometry {
+    StateGeometry { kv_layers: 1, kv_row_bytes: 1 << 20, index_key_bytes: 0, recurrent_bytes: 0, checkpoint_grid: 64, ring_entries: 1 }
+}
+
+const MIB: u64 = 1 << 20;
+
+/// About 600 tokens.
+fn long_text() -> String {
+    "The quick brown fox jumps over the lazy dog. ".repeat(60)
+}
+
+/// A server that has to leave a gibibyte, on a machine whose memory the test sets.
+fn short_of_memory(o: EngineOptions, available: u64) -> (Rig, Arc<Mutex<Room>>) {
+    let room = Arc::new(Mutex::new(Room { available, untouched: 1 << 40 }));
+    let shown = room.clone();
+    let memory = Memory::new(&large_rows(), 4_096, 0, 1024 * MIB).with_room(move || Some(*shown.lock().unwrap()));
+    (guarded(server_config(), o, |guard| guard.with_memory(memory)), room)
+}
+
+/// A prompt whose state the machine has no room for is refused before it starts, on every endpoint, with a
+/// time to come back; a short one is answered. When the room is there again, so is the long one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prompt_there_is_no_memory_for_is_told_to_come_back() {
+    let long = long_text();
+    let (rig, room) = short_of_memory(EngineOptions::default(), 1200 * MIB);
+    for way in WAYS {
+        let (status, headers, body) = call(&rig.app, to(way.0, &ask(way, &long, 3))).await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!((status, error_code(&v).as_str()), (StatusCode::TOO_MANY_REQUESTS, "memory_full"), "{body}");
+        assert_eq!(v["error"]["type"], "rate_limit_error");
+        assert!(headers.iter().any(|(k, v)| k == "retry-after" && v == "5"), "{headers:?}");
+        let (status, body) = post(&rig, way, "hi", 3).await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let st = rig.engine.stats();
+    assert_eq!((st.submitted, st.rejected_queue_full), (6, 0), "the engine has not heard of the others");
+    let m = rig.metrics().await;
+    for line in [
+        "sparkplug_memory_refused_total 6\n",
+        "sparkplug_requests_total{outcome=\"rejected\"} 6\n",
+        "sparkplug_memory_reserve_bytes 1073741824\n",
+        "sparkplug_memory_promised_bytes 0\n",
+    ] {
+        assert!(m.contains(line), "missing {line:?} in\n{m}");
+    }
+    room.lock().unwrap().available = 4096 * MIB;
+    for way in WAYS {
+        let (status, body) = post(&rig, way, &long, 3).await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+}
+
+/// Two long prompts and room for one: the second waits for its client to come back, and is taken when the
+/// first is done. That its queue is full, a server says as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn room_that_one_request_was_given_is_not_given_to_the_next() {
+    let long = long_text();
+    let o = EngineOptions { slots: 1, max_concurrency: 1, queue_capacity: 1, pause_on: Some(prefill_start()), ..Default::default() };
+    let (rig, _) = short_of_memory(o, 2000 * MIB);
+    let first = post(&rig, WAYS[1], &long, 3);
+    let gate = rig.gate.clone();
+    tokio::task::spawn_blocking(move || gate.wait_paused()).await.unwrap();
+    let promised = rig.state.guard().memory().unwrap().promised();
+    assert!(promised > 500 * MIB, "{promised}");
+    let refusal = |ask: String| {
+        let app = rig.app.clone();
+        async move {
+            let (status, _, body) = call(&app, to(CHAT, &ask)).await;
+            (status.as_u16(), error_code(&serde_json::from_str(&body).unwrap()))
+        }
+    };
+    assert_eq!(refusal(ask(WAYS[0], &long, 3)).await, (429, "memory_full".into()));
+    let second = post(&rig, WAYS[0], "hi", 3);
+    until("the queue is full", || rig.engine.stats().queued == 1).await;
+    assert_eq!(refusal(ask(WAYS[0], "hi", 3)).await, (429, "queue_full".into()));
+    rig.gate.open();
+    assert_eq!((first.await.unwrap().0, second.await.unwrap().0), (StatusCode::OK, StatusCode::OK));
+    assert_eq!(rig.state.guard().memory().unwrap().promised(), 0, "with the last event, the room is there again");
+    assert_eq!(post(&rig, WAYS[0], &long, 3).await.unwrap().0, StatusCode::OK);
+}
+
+/// The room of a request whose client leaves comes back as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_leaves_takes_no_room_with_it() {
+    let long = long_text();
+    let (rig, _) = short_of_memory(EngineOptions { pause_on: Some(prefill_start()), ..Default::default() }, 2000 * MIB);
+    let leaves = post(&rig, WAYS[0], &long, 3);
+    let gate = rig.gate.clone();
+    tokio::task::spawn_blocking(move || gate.wait_paused()).await.unwrap();
+    leaves.abort();
+    assert!(leaves.await.unwrap_err().is_cancelled());
+    rig.gate.open();
+    until("its room is there again", || rig.state.guard().memory().unwrap().promised() == 0).await;
+    assert_eq!(post(&rig, WAYS[0], &long, 3).await.unwrap().0, StatusCode::OK);
+}

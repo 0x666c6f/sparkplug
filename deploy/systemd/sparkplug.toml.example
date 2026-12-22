@@ -25,6 +25,10 @@ max_concurrency = 8         # requests decoded at once, 1 to 16
 mtp_k = 2                   # drafted tokens per step, 0 to 2; 0 is exact decode
 max_context = 131072        # tokens per slot, a multiple of 64
 checkpoint_budget = "4GiB"  # memory for the prefix cache
+# With these two it is on the SSD as well, and conversations go on after a restart. The unit creates
+# /var/cache/sparkplug.
+#ssd_cache = "/var/cache/sparkplug/prefix"
+#ssd_cache_budget = "64GiB"
 
 residency = "auto"          # where the weights live
 mlock = "auto"              # whether their pages are locked

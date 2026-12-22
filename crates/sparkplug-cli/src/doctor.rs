@@ -13,29 +13,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
-use sparkplug_core::backend::{Backend, SpkSlotView, SpkStepCtl, SPK_MAX_ENTRIES, SPK_STEP_ROWS};
-use sparkplug_core::engine::{resolve_runtime_profile, EngineConfig};
+use sparkplug_core::backend::{Backend, SPK_MAX_ENTRIES, SPK_STEP_ROWS};
+use sparkplug_core::engine::resolve_runtime_profile;
 use sparkplug_core::ids::ArchId;
 use sparkplug_core::reference::ReferenceBackend;
-use sparkplug_core::speculation::{program_rows, Operands};
-use sparkplug_core::state::MAX_PASS_CHECKPOINTS;
 use sparkplug_core::telemetry::MemInfo;
-use sparkplug_core::{Limits, ModelArch, WeightStore};
+use sparkplug_core::{ModelArch, WeightStore};
 use sparkplug_format::reader::{MmapStore, OpenOptions, ResidencyPolicy};
 use sparkplug_format::tables::SECTION_HOT;
 
+use crate::cli::serve::guard::SelfCheckArg;
 use crate::cli::{BackendChoice, DoctorArgs, EngineArgs, Mlock, ServeArgs};
-use crate::fail::{Fail, Result, DEVICE_UNSUPPORTED, INVALID_ARTIFACT, IO, OK, OUT_OF_MEMORY, USAGE};
-use crate::model;
-use crate::wire::drafter::KPolicyArg;
-
-/// `29.61 GiB`, `3.2 MiB`.
-fn size(bytes: u64) -> String {
-    match bytes as f64 / (1u64 << 20) as f64 {
-        mib if mib >= 1024.0 => format!("{:.2} GiB", mib / 1024.0),
-        mib => format!("{mib:.1} MiB"),
-    }
-}
+use crate::fail::{Fail, Result, DEVICE_UNSUPPORTED, INVALID_ARTIFACT, IO, OK, USAGE};
+use crate::memory::{self, size, step_size, Plan};
+use crate::model::{self, PoolArgs};
+use crate::selfcheck::{self, KnownAnswers};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Status {
@@ -142,7 +134,8 @@ impl Model {
         let opts = OpenOptions { verify_payload: a.verify_payload, ..OpenOptions::default() };
         let (store, _) = MmapStore::prepare(path, &opts)?;
         let (arch, router, profile, max_context) = model::architecture(&store, &a.engine)?;
-        let profile = resolve_runtime_profile(profile, &router, store.tensors()).map_err(|e| Fail::usage(e.to_string()))?.resolved;
+        let profile = resolve_runtime_profile(profile, &router, store.tensors()).map_err(|e| Fail::usage(e.to_string()))?;
+        model::warn_of_forced(&profile);
         let (entries, rows) = match model::choose_backend(&a.engine, id) {
             BackendChoice::Reference => {
                 let backend = ReferenceBackend::new();
@@ -150,8 +143,7 @@ impl Model {
             }
             _ => (SPK_MAX_ENTRIES, SPK_STEP_ROWS),
         };
-        let rows = program_rows(profile, rows, Operands::One);
-        let step = (entries.min(arch.max_step_entries()).min(rows), rows);
+        let step = step_size(arch.as_ref(), profile.resolved, entries, rows);
         Ok(Model { path: path.into(), store, id, arch, max_context, step })
     }
 
@@ -402,51 +394,16 @@ fn memlock(machine: &Machine, policy: Mlock, on_device: bool, wanted: Option<u64
     .data(data)
 }
 
-/// The memory `serve` takes before its first request, by the formulas of `HostStatePool::new` and of
-/// the engine's start. Left out: the draft head's screen (some 40 MiB) and what CUDA keeps for itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Plan {
-    /// A copy in device memory, or the pages of the file.
-    weights: u64,
-    /// KV rows, indexer keys and recurrent rings of the slots.
-    slots: u64,
-    checkpoints: u64,
-    /// The budget of `--ram-tier`. It is taken whole at start-up, less what makes no whole frame.
-    ram_tier: u64,
-    scratch: u64,
+/// The memory that `serve` takes with these flags, but for the slots and what each of them holds.
+fn plan(m: &Model, a: &ServeArgs, slots: u32, max_context: u32) -> Plan {
+    let pool = PoolArgs { slots, ..crate::serve::pool_args(a) };
+    let comes_with_use = model::choose_backend(&a.engine, m.id) == BackendChoice::Reference;
+    Plan { comes_with_use, ..Plan::new(&m.store, m.arch.as_ref(), m.step, &a.engine, &pool, max_context) }
 }
 
-impl Plan {
-    fn new(m: &Model, a: &ServeArgs, slots: u32, max_context: u32) -> Plan {
-        let (geometry, spec) = (m.arch.state_geometry(), m.arch.spec());
-        let (slots, record) = (slots.max(1), geometry.recurrent_bytes.max(1));
-        let kv = geometry.kv_layers as u64 * max_context as u64 * (geometry.kv_row_bytes + geometry.index_key_bytes) as u64;
-        // The records of the budget, those a prefill pass writes, and the empty one.
-        let records = (a.checkpoint_budget / record).max(4) + MAX_PASS_CHECKPOINTS as u64 + 1;
-        let (entries, max_program_rows) = m.step;
-        let entries = a.engine.step_batch.min(entries).clamp(1, a.max_concurrency.min(slots).max(1));
-        // The largest window: the MTP drafter's or the host's.
-        let mut cfg = EngineConfig::default();
-        a.engine.drafts.configure(&mut cfg, KPolicyArg::Auto);
-        let k = spec.max_k.max(cfg.host_drafts.max_k.min(spec.max_window_k));
-        let limits = Limits { max_prefill_rows: a.max_prefill_rows, max_step_rows: 1 + k as u32, max_step_entries: entries, max_program_rows, max_context };
-        let control = entries as u64 * (SpkStepCtl::BYTES + SpkSlotView::BYTES) as u64 + (a.max_prefill_rows as u64 + 1) * 4 + 16;
-        Plan {
-            weights: m.store.artifact().payload_span(),
-            slots: slots as u64 * (kv + geometry.ring_entries.max(1) as u64 * record),
-            checkpoints: if geometry.recurrent_bytes > 0 { records * record } else { 0 },
-            ram_tier: a.engine.ram_tier,
-            scratch: m.arch.scratch_plan(&limits).total() + control,
-        }
-    }
-
-    fn total(&self) -> u64 {
-        self.weights + self.slots + self.checkpoints + self.ram_tier + self.scratch
-    }
-}
-
-/// `serve`'s memory against what the machine has available. The page cache counts as available, the
-/// file's own pages with it: what a start copies or maps is counted once, in the plan.
+/// `serve`'s memory against what the machine has available, of which `--memory-reserve` stays free. The page
+/// cache counts as available, the file's own pages with it: what a start copies or maps is counted once, in
+/// the plan.
 fn memory(machine: &Machine, a: &ServeArgs, m: Option<&Model>) -> Check {
     const NAME: &str = "memory";
     let Some(info) = machine.read("proc/meminfo").map(|text| MemInfo::parse(&text)) else {
@@ -458,27 +415,29 @@ fn memory(machine: &Machine, a: &ServeArgs, m: Option<&Model>) -> Check {
         return Check::new(NAME, Status::Skipped, detail).data(json!({"available_bytes": available, "total_bytes": info.total}));
     };
     let slots = a.slots.unwrap_or(a.max_concurrency).max(1);
-    let plan = Plan::new(m, a, slots, m.max_context);
+    let plan = plan(m, a, slots, m.max_context);
     let needed = plan.total();
+    let reserve = memory::reserve(a.guard.memory_reserve, info.total);
     let ram_tier = if plan.ram_tier > 0 { format!(", RAM tier {}", size(plan.ram_tier)) } else { String::new() };
     let detail = format!(
-        "{} needed (weights {}, {slots} slots of {} tokens {}, checkpoints {}{ram_tier}, scratch {}), {} available",
+        "{} needed (weights {}, {slots} slots of {} tokens {}, checkpoints {}{ram_tier}, scratch {}) and {} to stay free, {} available",
         size(needed),
         size(plan.weights),
         m.max_context,
         size(plan.slots),
         size(plan.checkpoints),
         size(plan.scratch),
+        size(reserve),
         size(available)
     );
     let data = json!({
         "needed_bytes": needed, "available_bytes": available, "total_bytes": info.total, "slots": slots, "max_context": m.max_context,
         "weights_bytes": plan.weights, "slots_bytes": plan.slots, "checkpoints_bytes": plan.checkpoints,
-        "ram_tier_bytes": plan.ram_tier, "scratch_bytes": plan.scratch,
+        "ram_tier_bytes": plan.ram_tier, "scratch_bytes": plan.scratch, "reserve_bytes": reserve,
     });
     // A rule of thumb: CUDA, the server and everything else on the machine live on what is left.
-    let spare = info.total / 20;
-    let fits = |slots: u32, context: u32| Plan::new(m, a, slots, context).total() + spare <= available;
+    let spare = reserve.max(info.total / 20);
+    let fits = |slots: u32, context: u32| self::plan(m, a, slots, context).total().saturating_add(spare) <= available;
     if fits(slots, m.max_context) {
         return Check::new(NAME, Status::Ok, detail).data(data);
     }
@@ -491,9 +450,45 @@ fn memory(machine: &Machine, a: &ServeArgs, m: Option<&Model>) -> Check {
         "" => "stop what else uses the memory: another model server, for one (nvidia-smi lists it)".to_string(),
         flags => format!("{flags} would fit; or stop what else uses the memory (nvidia-smi lists other model servers)"),
     };
-    let (status, detail) =
-        if needed > available { (Status::Fail(OUT_OF_MEMORY), detail) } else { (Status::Warn, format!("{detail}: hardly anything is left")) };
+    let (status, detail) = match plan.fits(info.total, available, reserve) {
+        Err(f) => (Status::Fail(f.code), detail),
+        Ok(()) if needed.saturating_add(reserve) > available => (Status::Warn, format!("{detail}: requests that find no memory for their state get 429")),
+        Ok(()) => (Status::Warn, format!("{detail}: hardly anything is left")),
+    };
     Check::new(NAME, status, detail).advise(advice).data(data)
+}
+
+/// Whether there are known answers for `--self-check`, and whether they are this artifact's.
+fn self_check(a: &ServeArgs, m: Option<&Model>) -> Check {
+    const NAME: &str = "self_check";
+    let Some(m) = m else {
+        return Check::new(NAME, Status::Skipped, "there is no artifact to have known answers for");
+    };
+    if a.guard.self_check == SelfCheckArg::Off {
+        return Check::new(NAME, Status::Skipped, "--self-check off: nobody would notice an engine that computes the wrong tokens");
+    }
+    let known = selfcheck::find(&a.guard.self_check, &m.path).and_then(|found| {
+        let Some((path, known)) = found else { return Ok(None) };
+        let uuid = sparkplug_format::checksum::hex(&m.store.artifact().header.uuid);
+        Ok(Some((known.meant_for(&uuid, &a.engine), path, known)))
+    });
+    let data = |path: &Path, known: &KnownAnswers| json!({"path": path, "prompts": known.prompts()});
+    match known {
+        Ok(None) => Check::new(NAME, Status::Skipped, "there are no known answers: nobody would notice an engine that computes the wrong tokens")
+            .advise("on a machine whose answers are right: sparkplug serve ARTIFACT.splug --self-check-record"),
+        Ok(Some((Ok(()), path, known))) => {
+            Check::new(NAME, Status::Ok, format!("{} prompts with known answers in {}", known.prompts(), path.display())).data(data(&path, &known))
+        }
+        Ok(Some((Err(why), path, known))) => {
+            let status = if a.guard.self_check == SelfCheckArg::Auto { Status::Warn } else { Status::Fail(USAGE) };
+            Check::new(NAME, status, format!("{}: {why}", path.display()))
+                .advise("record them again with the flags of `serve` and --self-check-record")
+                .data(data(&path, &known))
+        }
+        Err(f) => {
+            Check::new(NAME, Status::Fail(f.code), f.message).advise("record them again with --self-check-record, or leave them out with --self-check off")
+        }
+    }
 }
 
 /// Whether the flight recorder could have its file: `serve` creates it, or empties the one that is there.
@@ -578,6 +573,7 @@ fn examine(machine: &Machine, a: &ServeArgs) -> Vec<Check> {
     checks.push(memlock(machine, a.engine.mlock, on_device, m.map(|m| m.read_in_place(&a.engine))));
     checks.push(memory(machine, a, m));
     checks.extend(a.engine.ssd_cache.dir.as_deref().map(ssd_cache));
+    checks.push(self_check(a, m));
     checks
 }
 
@@ -625,10 +621,13 @@ pub fn run(a: DoctorArgs) -> Result<u8> {
 mod tests {
     use super::*;
     use clap::Parser;
-    use sparkplug_core::engine::{Engine, EngineParts, HeadConfig};
+    use sparkplug_core::engine::{Engine, EngineConfig, EngineParts, HeadConfig};
     use sparkplug_core::testing::SharedBackend;
     use sparkplug_core::{HostStatePool, PoolConfig};
     use sparkplug_format::fixture;
+
+    use crate::fail::OUT_OF_MEMORY;
+    use crate::wire::drafter::KPolicyArg;
 
     fn serve(flags: &[&str]) -> ServeArgs {
         match crate::cli::Cli::try_parse_from([&["sparkplug", "serve"], flags].concat()).unwrap().command {
@@ -698,7 +697,7 @@ mod tests {
         ] {
             let (a, m) = tiny(dir.path(), flags);
             let slots = a.slots.unwrap_or(a.max_concurrency);
-            let plan = Plan::new(&m, &a, slots, m.max_context);
+            let plan = plan(&m, &a, slots, m.max_context);
             let (arch, router, _, max_context) = model::architecture(&m.store, &a.engine).unwrap();
             let shared = SharedBackend::new();
             let mut backend: Box<dyn sparkplug_core::Backend> = Box::new(shared.clone());
@@ -736,17 +735,24 @@ mod tests {
             std::fs::write(dir.path().join("proc/meminfo"), text).unwrap();
         };
         // Few prefill rows and few checkpoints, so that the slots are what the tiny model needs memory for.
-        let check = |concurrency: u32, context: u32| {
+        let on = |backend: &str, concurrency: u32, context: u32| {
             let (concurrency, context) = (concurrency.to_string(), context.to_string());
             let sizes = ["--max-concurrency", &concurrency, "--max-context", &context, "--max-prefill-rows", "64", "--checkpoint-budget", "1MiB"];
-            let (a, m) = tiny(dir.path(), &sizes);
+            let (a, m) = tiny(dir.path(), &[&sizes[..], &["--backend", backend, "--memory-reserve", "64KiB"]].concat());
             memory(&machine, &a, Some(&m))
         };
+        let check = |concurrency, context| on("cuda", concurrency, context);
         let needed = check(16, 4096).data["needed_bytes"].as_u64().unwrap();
         with(2 * needed);
         assert_eq!((check(16, 4096).status, advised(&check(16, 4096))), (Status::Ok, ""));
-        with(needed + 1024);
-        assert_eq!(check(16, 4096).status, Status::Warn, "it fits, and leaves nothing to anyone else");
+        with(needed + (65 << 10));
+        assert_eq!(check(16, 4096).status, Status::Warn, "it fits, and leaves next to nothing to anyone else");
+        with(needed + (63 << 10));
+        assert_eq!(check(16, 4096).status, Status::Fail(OUT_OF_MEMORY), "it would take of what has to stay free");
+        let c = on("reference", 16, 4096);
+        assert!(c.status == Status::Warn && c.detail.contains("429"), "there the start takes nothing: {c:?}");
+        with(63 << 10);
+        assert_eq!(on("reference", 16, 4096).status, Status::Fail(OUT_OF_MEMORY), "but the machine has less than is to stay free");
         let mut named = (0, 0);
         for twentieths in 1..20 {
             with(needed * twentieths / 20);

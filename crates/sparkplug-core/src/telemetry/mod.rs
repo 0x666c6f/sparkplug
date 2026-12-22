@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 pub use gaps::GapTracker;
 pub use hist::{us_to_secs, HistSnapshot, Histogram, Quantiles, BATCH_BUCKETS, LATENCY_BUCKETS_US, STEP_BUCKETS_US};
 pub use jsonl::FlightRecorder;
-pub use meminfo::MemInfo;
+pub use meminfo::{MemInfo, ProcessMemory};
 pub use ring::{Span, SpanKind, SpanRing, StepShapeWord};
 use shape::ShapeTable;
 pub use shape::{DraftSource, ShapeSteps};
@@ -846,6 +846,22 @@ impl Telemetry {
                     ("{kind=\"available\"}".into(), m.available.to_string()),
                     ("{kind=\"page_cache\"}".into(), m.page_cache.to_string()),
                     ("{kind=\"dirty\"}".into(), m.dirty.to_string()),
+                    ("{kind=\"anonymous\"}".into(), m.anonymous.to_string()),
+                    ("{kind=\"committed\"}".into(), m.committed.to_string()),
+                    ("{kind=\"swap_used\"}".into(), m.swap_used.to_string()),
+                ],
+            );
+        }
+        if let Some(m) = ProcessMemory::read() {
+            gauge(
+                out,
+                "process_memory_bytes",
+                "Memory of this process without the device's (/proc/self/status): what it has allocated, and which pages it holds.",
+                &[
+                    ("{kind=\"committed\"}".into(), m.committed.to_string()),
+                    ("{kind=\"anonymous\"}".into(), m.anonymous.to_string()),
+                    ("{kind=\"file\"}".into(), m.file.to_string()),
+                    ("{kind=\"swap\"}".into(), m.swap.to_string()),
                 ],
             );
         }

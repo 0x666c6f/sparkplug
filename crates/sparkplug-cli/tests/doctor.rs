@@ -26,7 +26,7 @@ fn check<'a>(v: &'a Value, name: &str) -> &'a Value {
     v["checks"].as_array().unwrap().iter().find(|c| c["check"] == name).unwrap_or_else(|| panic!("no check {name}: {v}"))
 }
 
-const CHECKS: [&str; 7] = ["port", "driver", "artifact", "page_cache", "huge_pages", "memlock", "memory"];
+const CHECKS: [&str; 8] = ["port", "driver", "artifact", "page_cache", "huge_pages", "memlock", "memory", "self_check"];
 
 #[test]
 fn a_setup_that_works_passes_every_check() {
@@ -54,7 +54,7 @@ fn a_setup_that_works_passes_every_check() {
 fn doctor_runs_without_an_artifact() {
     let (_, v) = doctor(&["--port", "0"]);
     assert_eq!(v["checks"].as_array().unwrap().len(), CHECKS.len());
-    for name in ["artifact", "page_cache", "memory"] {
+    for name in ["artifact", "page_cache", "memory", "self_check"] {
         assert_eq!(check(&v, name)["status"], "skipped", "{v}");
     }
     let (exit, v) = doctor(&["--backend", "reference", "--port", "0"]);
@@ -88,6 +88,9 @@ fn doctor_ends_with_the_exit_code_of_serve() {
     let (missing, junk) = (dir.path().join("missing.splug"), write("junk.splug", &|b| b.fill(0x42)));
     let (cut, index) = (write("cut.splug", &|b| b.truncate(b.len() / 2)), write("index.splug", &|b| b[5000] ^= 1));
     let (weights, unknown) = (write("weights.splug", &|b| b[payload + 100] ^= 1), write("unknown.splug", &arch(0x7777)));
+    let not_ours = dir.path().join("answers.json");
+    let answers = r#"{"sparkplug_self_check": 1, "artifact_uuid": "00", "prompts": [{"name": "a", "text": "a", "prompt": [1], "tokens": [2]}]}"#;
+    std::fs::write(&not_ours, answers).unwrap();
     let good = &f.artifact;
     let mut cases = vec![
         (vec![s(&missing)], 6, "artifact"),
@@ -109,6 +112,10 @@ fn doctor_ends_with_the_exit_code_of_serve() {
         (vec![s(good), "--ssd-cache", s(&junk)], 6, "ssd_cache"),
         (vec![s(good), "--port", &port], 6, "port"),
         (vec![s(good), "--host", "203.0.113.7"], 6, "port"),
+        (vec![s(good), "--memory-reserve", "1000000GiB"], 5, "memory"),
+        (vec![s(good), "--self-check", s(&missing)], 6, "self_check"),
+        (vec![s(good), "--self-check", s(&junk)], 2, "self_check"),
+        (vec![s(good), "--self-check", s(&not_ours)], 2, "self_check"),
     ];
     // Two faults in one: the footer no longer matches the header, and there is no GPU for it.
     let nano = write("nano.splug", &arch(ArchId::NEMOCHONK_NANO.0));

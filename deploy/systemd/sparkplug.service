@@ -43,21 +43,24 @@ ExecStartPre=-+/usr/bin/nvidia-modprobe -u -c=0
 # $SPARKPLUG_EXTRA_ARGS is split on white space; empty, it adds nothing.
 ExecStart=/opt/sparkplug/bin/sparkplug serve $SPARKPLUG_EXTRA_ARGS
 # The unit turns active only once /healthz answers 200 (serve has no sd_notify), so units ordered after
-# this one start against a ready server.
+# this one start against a ready server: one whose self-check has passed, if it has known answers.
 ExecStartPost=/opt/sparkplug/bin/sparkplug-wait-ready 290
 TimeoutStartSec=300
 
-# The first SIGTERM drains: nothing new is admitted, the active requests get SPARKPLUG_SHUTDOWN_GRACE
-# seconds and are then cancelled, connections get 2 s to close, and serve exits 0. Keep TimeoutStopSec
-# above the grace + 2 s, or systemd's SIGKILL cuts the drain short.
+# The first SIGTERM drains: nothing new is admitted, and the active requests get SPARKPLUG_SHUTDOWN_GRACE
+# seconds before they are cancelled. Then the SSD prefix cache, if there is one, saves what is in the slots (10 s
+# at most) and a last self-check looks at the engine (5 s), and serve exits 0. An engine that hangs is given up
+# some 10 s after the grace, and then the process has 10 s to end with 9. Keep TimeoutStopSec at the grace + 30 s
+# or more, or systemd's SIGKILL cuts that short.
 KillSignal=SIGTERM
-TimeoutStopSec=45
+TimeoutStopSec=75
 
 Restart=on-failure
 RestartSec=5
 # Exits that a restart cannot fix (API_AND_CLI.md §1.3): usage 2, invalid artifact 3, device
 # unsupported 4, insufficient memory 5, I/O 6 (the port is taken, the artifact unreadable), source
-# mismatch 7. 1 (unclassified), 9 (device fault while serving) and deaths by signal are restarted.
+# mismatch 7. Restarted are 9 (the device failed or hangs, or a self-check found a wrong answer),
+# 1 (unclassified) and deaths by signal.
 RestartPreventExitStatus=2 3 4 5 6 7
 
 # --mlock auto locks the pages the device reads from the page cache only if RLIMIT_MEMLOCK allows it.

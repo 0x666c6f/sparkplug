@@ -1,0 +1,217 @@
+//! The self-check against a real engine on the tiny fixture, whose device computes something else from the
+//! moment on that the test says.
+mod common;
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use axum::http::StatusCode;
+use common::*;
+use serde_json::{json, Value};
+use sparkplug_core::backend::{Backend, KernelCall};
+use sparkplug_core::engine::request::emitted_tokens;
+use sparkplug_core::engine::GenerateRequest;
+use sparkplug_core::ids::TokenId;
+use sparkplug_core::testing::AfterLaunch;
+use sparkplug_core::Tokenizer;
+use sparkplug_server::{Checked, Guard, KnownAnswer, ServerConfig};
+
+const PATH: &str = "/selfcheck";
+
+/// Three prompts, and what the fixture's engine says to them.
+fn known() -> Vec<KnownAnswer> {
+    static KNOWN: OnceLock<Vec<KnownAnswer>> = OnceLock::new();
+    // A thread of its own: a test's runtime does not let its threads wait for an engine.
+    let ask = || {
+        let (engine, tokenizer, _) = engine(EngineOptions::default());
+        let ask = |name: &str, text: &str| {
+            let mut prompt: Vec<TokenId> = vec![engine.info().bos];
+            tokenizer.encode(text, &mut prompt);
+            let answer = engine.submit(GenerateRequest { ignore_eos: true, ..GenerateRequest::greedy(prompt.clone(), 24) }).unwrap();
+            KnownAnswer { name: name.into(), prompt, tokens: emitted_tokens(&answer.collect_blocking()) }
+        };
+        vec![ask("counting", "one two three"), ask("fox", "The quick brown fox jumps over"), ask("long", &"a line of text, and another. ".repeat(9))]
+    };
+    KNOWN.get_or_init(|| std::thread::spawn(ask).join().unwrap()).clone()
+}
+
+/// Once `armed`, the device embeds every token with the wrong sign. Nothing fails; only the answers are wrong.
+fn wrong_once(armed: &Arc<AtomicBool>) -> AfterLaunch {
+    let armed = armed.clone();
+    Box::new(move |call: &KernelCall<'_>, backend: &mut dyn Backend| {
+        let KernelCall::EmbedGather(a) = call else { return };
+        if !armed.load(SeqCst) {
+            return;
+        }
+        for (at, vectors) in [(a.streams, 3), (a.plain, 1)] {
+            if at != 0 {
+                let mut values = vec![0; (a.rows * vectors * a.d_model * 2) as usize];
+                backend.read(at, &mut values).unwrap();
+                // BF16, little-endian: the sign is the top bit of the second byte.
+                values.iter_mut().skip(1).step_by(2).for_each(|b| *b ^= 0x80);
+                backend.write(at, &values).unwrap();
+            }
+        }
+    })
+}
+
+/// A cache that has saved ten more records every time somebody looks.
+fn ten_more() -> impl Fn() -> Option<u64> + Send + Sync + 'static {
+    let saved = AtomicU64::new(0);
+    move || Some(saved.fetch_add(10, SeqCst))
+}
+
+fn checking(guard: Guard) -> Guard {
+    guard.with_known_answers(known(), ten_more())
+}
+
+async fn ask_for_a_check(rig: &Rig) -> (StatusCode, Value) {
+    let (status, _, body) = tokio::time::timeout(STUCK, call(&rig.app, to(PATH, ""))).await.expect("the self-check hangs");
+    (status, serde_json::from_str(&body).unwrap())
+}
+
+fn chat_for(text: &str, tokens: u32, stream: bool) -> String {
+    body(json!({"messages": [{"role": "user", "content": text}], "max_tokens": tokens, "temperature": 0, "stream": stream}))
+}
+
+/// The answers are the same whoever else asks for something, and however many are asked for at a time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_healthy_engine_passes_alone_and_among_other_requests() {
+    let rig = guarded(server_config(), EngineOptions { slots: 4, max_concurrency: 4, ..Default::default() }, checking);
+    let guard = rig.state.guard();
+    assert_eq!((guard.known_answers(), guard.trusted()), (3, Some(0)), "what was there before is right");
+    let (status, v) = ask_for_a_check(&rig).await;
+    assert_eq!((status, &v["status"], &v["prompts"], &v["tokens"]), (StatusCode::OK, &json!("passed"), &json!(3), &json!(72)), "{v}");
+    assert!(v["seconds"].as_f64().unwrap() > 0.0, "{v}");
+    assert_eq!(guard.trusted(), Some(10));
+
+    let others: Vec<_> = (0..3).map(|i| (rig.app.clone(), chat(&chat_for(&format!("hello {i}"), 400, true)))).collect();
+    let others: Vec<_> = others.into_iter().map(|(app, request)| tokio::spawn(async move { call(&app, request).await })).collect();
+    until("the others are at work", || rig.engine.stats().active == 3).await;
+    assert!(matches!(guard.self_check(1).await, Checked::Passed { prompts: 3, tokens: 72, .. }));
+    assert!(matches!(guard.self_check(4).await, Checked::Passed { .. }), "all at once");
+    assert_eq!(guard.trusted(), Some(30));
+    others.iter().for_each(|o| o.abort());
+
+    let m = rig.metrics().await;
+    for line in ["sparkplug_self_checks_total{result=\"passed\"} 3\n", "sparkplug_self_checks_total{result=\"wrong\"} 0\n", "sparkplug_self_check_prompts 3\n"]
+    {
+        assert!(m.contains(line), "missing {line:?} in\n{m}");
+    }
+    let value = |name: &str| m.lines().find_map(|l| l.strip_prefix(name)).unwrap().trim().parse::<f64>().unwrap();
+    assert!(value("sparkplug_self_check_last_pass_timestamp_seconds") > 1.7e9);
+    assert!(value("sparkplug_self_check_seconds") > 0.0);
+}
+
+/// A device that begins to compute something else reports nothing. The next check finds out: it names the prompt,
+/// nobody gets another token, and what was saved since the last good check is known.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_that_computes_something_else_is_found_out() {
+    let armed = Arc::new(AtomicBool::new(false));
+    let rig = guarded(server_config(), EngineOptions { after: Some(wrong_once(&armed)), ..Default::default() }, checking);
+    let guard = rig.state.guard().clone();
+    assert!(matches!(guard.self_check(1).await, Checked::Passed { .. }));
+    let trusted = guard.trusted();
+
+    armed.store(true, SeqCst);
+    let (app, request) = (rig.app.clone(), chat(&chat_for("hello", 900, true)));
+    let open = tokio::spawn(async move { call(&app, request).await });
+    until("a stream is open", || rig.engine.stats().steps > 0).await;
+    let (status, v) = ask_for_a_check(&rig).await;
+    assert_eq!((status, error_code(&v).as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "self_check_failed"), "{v}");
+    let how = v["error"]["message"].as_str().unwrap();
+    assert!(how.starts_with("the answer to the prompt \"counting\" is wrong: token ") && how.contains(" of 24 is "), "{how}");
+
+    assert_eq!(guard.condemned().await, format!("the self-check failed: {how}"));
+    let (_, _, streamed) = tokio::time::timeout(STUCK, open).await.expect("the stream hangs").unwrap();
+    let events = sse_events(&streamed);
+    let Some(SseEvent::Data(last)) = events.last() else { panic!("{streamed}") };
+    assert_eq!(error_code(last), "device_fault", "{streamed}");
+    let (status, _, health) = call(&rig.app, get("/healthz")).await;
+    assert!(status == StatusCode::SERVICE_UNAVAILABLE && health.contains("failed"), "{health}");
+    assert_eq!(guard.trusted(), trusted, "what came after the last good check is not vouched for");
+    assert!(rig.metrics().await.contains("sparkplug_self_checks_total{result=\"wrong\"} 1\n"));
+    // It takes no further one: the engine is not asked again.
+    let (status, v) = ask_for_a_check(&rig).await;
+    assert_eq!((status, error_code(&v).as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "device_fault"), "{v}");
+}
+
+/// Nobody has to ask: the server checks itself time and again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_checks_itself_at_intervals() {
+    let armed = Arc::new(AtomicBool::new(false));
+    let rig = guarded(server_config(), EngineOptions { after: Some(wrong_once(&armed)), ..Default::default() }, checking);
+    let guard = rig.state.guard().clone();
+    let checks = tokio::spawn({
+        let guard = guard.clone();
+        async move { guard.check_every(Duration::from_millis(20)).await }
+    });
+    until("it has passed twice", || guard.trusted() >= Some(20)).await;
+    assert_eq!(guard.verdict(), None);
+    armed.store(true, SeqCst);
+    let why = tokio::time::timeout(STUCK, guard.condemned()).await.expect("nobody notices");
+    assert!(why.starts_with("the self-check failed: the answer to the prompt "), "{why}");
+    checks.abort();
+}
+
+/// A check waits for a place like every client, and one check waits for the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_check_waits_for_its_turn() {
+    let o = EngineOptions { slots: 1, max_concurrency: 1, queue_capacity: 1, pause_on: Some(prefill_start()), ..Default::default() };
+    let rig = guarded(server_config(), o, checking);
+    let post = |request| {
+        let app = rig.app.clone();
+        tokio::spawn(async move { call(&app, request).await })
+    };
+    let first = post(chat(&chat_for("hello", 3, false)));
+    let gate = rig.gate.clone();
+    tokio::task::spawn_blocking(move || gate.wait_paused()).await.unwrap();
+    let second = post(chat(&chat_for("hello", 3, false)));
+    until("the queue is full", || rig.engine.stats().queued == 1).await;
+    let checks = [post(to(PATH, "")), post(to(PATH, ""))];
+    until("a check is refused", || rig.engine.stats().rejected_queue_full >= 1).await;
+    assert!(checks.iter().all(|c| !c.is_finished()));
+    rig.gate.open();
+    assert_eq!((first.await.unwrap().0, second.await.unwrap().0), (StatusCode::OK, StatusCode::OK));
+    for check in checks {
+        let (status, _, body) = tokio::time::timeout(STUCK, check).await.expect("the self-check hangs").unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    assert!(rig.metrics().await.contains("sparkplug_self_checks_total{result=\"passed\"} 2\n"));
+}
+
+/// The last check comes when nobody else is served any more, and has to be heard.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_that_has_ended_every_request_still_checks_itself() {
+    let armed = Arc::new(AtomicBool::new(false));
+    let rig = guarded(server_config(), EngineOptions { after: Some(wrong_once(&armed)), ..Default::default() }, checking);
+    let guard = rig.state.guard().clone();
+    guard.close();
+    guard.cut_off();
+    assert_eq!(call(&rig.app, chat(&chat_for("hello", 3, false))).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(matches!(guard.self_check(2).await, Checked::Passed { .. }));
+    armed.store(true, SeqCst);
+    assert!(matches!(guard.self_check(2).await, Checked::Wrong(_)));
+    assert!(guard.is_wrong() && guard.verdict().is_some());
+}
+
+/// Who may ask for a check, and what a server says that cannot do one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn who_gets_no_check_is_told_why() {
+    let refusal = |(status, v): (StatusCode, Value)| (status.as_u16(), error_code(&v));
+    let rig = real(server_config(), EngineOptions::default());
+    assert_eq!(refusal(ask_for_a_check(&rig).await), (404, "no_self_check".into()));
+    assert!(rig.metrics().await.contains("sparkplug_self_check_prompts 0\n"));
+
+    let rig = guarded(ServerConfig { api_key: Some("s3cret".into()), ..server_config() }, EngineOptions::default(), checking);
+    assert_eq!(refusal(ask_for_a_check(&rig).await), (401, "invalid_api_key".into()));
+
+    let rig = guarded(server_config(), EngineOptions::default(), checking);
+    let (status, _, _) = call(&rig.app, get(PATH)).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    let engine = rig.engine.clone();
+    tokio::task::spawn_blocking(move || engine.drain(Duration::ZERO)).await.unwrap().unwrap();
+    assert_eq!(refusal(ask_for_a_check(&rig).await), (503, "shutting_down".into()));
+    assert_eq!(rig.state.guard().verdict(), None, "that says nothing about the engine");
+}

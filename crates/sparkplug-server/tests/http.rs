@@ -680,6 +680,14 @@ async fn metrics_expose_the_series_of_the_contract() {
         ("state_bytes", "gauge"),
         ("slots_leased", "gauge"),
         ("unified_memory_bytes", "gauge"),
+        ("process_memory_bytes", "gauge"),
+        ("memory_refused_total", "counter"),
+        ("memory_promised_bytes", "gauge"),
+        ("memory_reserve_bytes", "gauge"),
+        ("self_checks_total", "counter"),
+        ("self_check_prompts", "gauge"),
+        ("self_check_last_pass_timestamp_seconds", "gauge"),
+        ("self_check_seconds", "gauge"),
         ("checkpoints", "gauge"),
         ("requests_total", "counter"),
         ("streams_stalled_total", "counter"),
@@ -732,9 +740,9 @@ async fn metrics_expose_the_series_of_the_contract() {
         assert!(body.contains(&format!("# HELP sparkplug_{name} ")), "{name} has no HELP");
     }
     // Owed by other work (the router counters of the CUDA path), or set by the binary that
-    // embeds the server (the cold-start timeline and the weight bytes of `sparkplug serve`): not
-    // faked here.
-    for name in ["cold_start_seconds", "weights_bytes", "router_routes_total", "router_rows_total"] {
+    // embeds the server (the cold-start timeline, the weight bytes and the memory plan of
+    // `sparkplug serve`): not faked here.
+    for name in ["cold_start_seconds", "weights_bytes", "memory_plan_bytes", "router_routes_total", "router_rows_total"] {
         assert!(!body.contains(&format!("sparkplug_{name}")), "{name} appeared: move it to the list above");
     }
     // Labels of the contract.
@@ -752,6 +760,14 @@ async fn metrics_expose_the_series_of_the_contract() {
         "sparkplug_checkpoints{kind=\"anchor\"} ",
         "sparkplug_state_bytes{kind=\"kv_used\"} ",
         "sparkplug_state_bytes{kind=\"checkpoints\"} ",
+        // Gate G-S1: the growth of committed memory, of the machine and of the process.
+        "sparkplug_unified_memory_bytes{kind=\"anonymous\"} ",
+        "sparkplug_unified_memory_bytes{kind=\"committed\"} ",
+        "sparkplug_process_memory_bytes{kind=\"committed\"} ",
+        "sparkplug_process_memory_bytes{kind=\"anonymous\"} ",
+        "sparkplug_self_checks_total{result=\"passed\"} 0\n",
+        "sparkplug_self_checks_total{result=\"wrong\"} 0\n",
+        "sparkplug_self_check_prompts 0\n",
         "sparkplug_sampler_steps_total{site=\"graph\"} ",
         "sparkplug_sampler_steps_total{site=\"host\"} ",
         "sparkplug_prefix_cache_lookups_total{result=\"miss\"} 1\n",

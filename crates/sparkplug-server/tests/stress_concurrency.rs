@@ -1641,7 +1641,10 @@ async fn a_place_on_its_way_back_is_free_for_one_request() {
     // The first client leaves. The engine is in the middle of a step, and does not know.
     first.abort();
     assert!(first.await.unwrap_err().is_cancelled());
+    let before = rig.engine.stats().rejected_queue_full;
     let leaves = ask();
+    // The engine has no place for it, so it takes the one on its way back. Whoever asks before that would get it.
+    until("it waits for the place", || rig.engine.stats().rejected_queue_full > before).await;
     tokio::time::sleep(50 * MS).await;
     assert!(!leaves.is_finished(), "refused, for a place that is as good as free");
     assert_eq!(ask().await.unwrap(), StatusCode::TOO_MANY_REQUESTS, "there is no second one");

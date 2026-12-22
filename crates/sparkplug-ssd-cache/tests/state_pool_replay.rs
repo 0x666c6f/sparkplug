@@ -5,7 +5,8 @@
 //! cache policy, cancelled half-way or not, with idle work in between, with a RAM tier behind the
 //! slots or without, under budgets for GDP checkpoints, for the tier and for the drive that are often
 //! too small. The engine stops cleanly, is killed or loses its power, in the middle of a commit too;
-//! records rot; the drive fails a call, or the device does.
+//! records rot; the drive fails a call, or the device does, or a check finds that the device computes
+//! wrong things.
 //!
 //! The driver (`common`) checks every byte of every lease, slot and record. On top of that:
 //!
@@ -14,14 +15,16 @@
 //!   drive;
 //! - when the idle work is done, every restore point worth keeping is on the drive, so that an
 //!   engine that starts now resumes each conversation where this one would;
-//! - the idle work ends, whatever failed.
+//! - the idle work ends, whatever failed;
+//! - once a check has failed, no later engine finds a record written since the last one that passed,
+//!   and every other record is still there.
 //!
 //! A history is a function of its seed, except that the writer thread runs freely in some of them.
 //! A failure prints the seed and what was done; `SPARKPLUG_SSD_SEED=n` runs that history alone,
 //! `SPARKPLUG_SSD_HISTORIES=n` runs more of them.
 mod common;
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::io::ErrorKind;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -35,7 +38,7 @@ use sparkplug_core::ids::{Position, TokenId};
 use sparkplug_core::state::{CachePolicy, CheckpointKind, Outcome, PoolConfig, StatePool};
 
 use sparkplug_ssd_cache::key::key_of;
-use sparkplug_ssd_cache::sim::{DirOps, Fault, OpKind, SimFs, Unsynced};
+use sparkplug_ssd_cache::sim::{CrashImage, DirOps, Fault, OpKind, SimFs, Unsynced};
 use sparkplug_ssd_cache::testing::{replay_histories, Rng};
 use sparkplug_ssd_cache::{Entry, Key, Kind, SsdCacheConfig};
 
@@ -71,6 +74,9 @@ struct Tally {
     crashes: AtomicU64,
     device_failures: AtomicU64,
     drive_failures: AtomicU64,
+    failed_checks: AtomicU64,
+    /// Records that a failed check has put in doubt.
+    in_doubt: AtomicU64,
 }
 
 fn count(c: &AtomicU64, n: u64) {
@@ -103,6 +109,8 @@ struct World<'a> {
     sound: bool,
     /// Per slot: its last request was one whose state is kept.
     keeps: Vec<bool>,
+    /// The mark of the last check of the device that passed.
+    mark: u64,
 }
 
 fn geometry(rng: &mut Rng) -> StateGeometry {
@@ -183,6 +191,8 @@ impl World<'_> {
             188..=190 if self.lockstep => self.crash(),
             191..=193 => self.fault(),
             194..=196 => self.rot(),
+            197 => self.mark = self.e().cache().mark(),
+            198 => self.failed_check(),
             _ if self.open.len() < slots => self.arrive(),
             _ => self.advance(),
         }
@@ -392,6 +402,7 @@ impl World<'_> {
         self.keeps = vec![false; setup.pool.slots as usize];
         let e = old.restart_on(fs, setup);
         e.audit();
+        self.mark = e.cache().mark();
         self.engine = Some(e);
         self.sound = true;
     }
@@ -441,19 +452,53 @@ impl World<'_> {
         let e = self.e();
         e.fs.cancel_crash();
         let image = e.fs.crash_image().unwrap_or_else(|| e.fs.image());
-        let seed = self.rng.next_u64();
-        let fs = match self.rng.below(5) {
-            0 => SimFs::resume(&image),
-            1 => image.materialize(Unsynced::Kept, DirOps::Undone),
-            2 => image.materialize(Unsynced::Dropped, DirOps::Kept),
-            3 => image.materialize(Unsynced::Torn(seed), DirOps::Prefix(seed)),
-            _ => image.materialize(Unsynced::Noise(seed), DirOps::Prefix(seed)),
-        };
+        let fs = self.after_a_crash(&image);
         self.note(format_args!("crash at file operation {at} from here"));
         count(&self.tally.crashes, 1);
         let setup = self.next_setup();
         let old = self.bury();
         self.start(old, fs, setup);
+    }
+
+    /// The process goes, or the power, and with it some of what was not flushed.
+    fn after_a_crash(&mut self, image: &CrashImage) -> SimFs {
+        let seed = self.rng.next_u64();
+        match self.rng.below(5) {
+            0 => SimFs::resume(image),
+            1 => image.materialize(Unsynced::Kept, DirOps::Undone),
+            2 => image.materialize(Unsynced::Dropped, DirOps::Kept),
+            3 => image.materialize(Unsynced::Torn(seed), DirOps::Prefix(seed)),
+            _ => image.materialize(Unsynced::Noise(seed), DirOps::Prefix(seed)),
+        }
+    }
+
+    /// The device turns out to compute wrong things, nobody knows since when: the last check that passed
+    /// says since when at the earliest. The process ends as soon as the drive has taken it.
+    fn failed_check(&mut self) {
+        if self.lockstep {
+            self.settle_writer();
+        }
+        let (mark, sound) = (self.mark, self.sound && self.lockstep);
+        let records = |e: &Engine| e.cache().entries().into_iter().map(|r| (r.seq, r.kind.name(), r.key)).collect::<BTreeSet<_>>();
+        let before = records(self.e());
+        let told = self.e().pool.monitor().unwrap().distrust(mark, WAIT);
+        self.note(format_args!("a check failed: {told:?} records since {mark}"));
+        assert!(told.is_ok() || !self.sound, "{told:?}");
+        assert_eq!(self.e().unit(), None, "something is still written");
+        count(&self.tally.failed_checks, 1);
+        count(&self.tally.in_doubt, *told.as_ref().unwrap_or(&0));
+        let image = self.e().fs.image();
+        // If the drive has not taken it, somebody deletes the directory.
+        let fs = if told.is_ok() { self.after_a_crash(&image) } else { SimFs::new() };
+        let setup = self.e().setup.clone();
+        let old = self.bury();
+        self.start(old, fs, setup);
+        let after = records(self.e());
+        assert!(after.iter().all(|r| r.0 < mark), "a record in doubt is back");
+        if sound {
+            let kept: BTreeSet<_> = before.into_iter().filter(|r| r.0 < mark).collect();
+            assert!(after == kept, "{} of {} records beyond doubt are there", after.len(), kept.len());
+        }
     }
 
     fn fault(&mut self) {
@@ -511,8 +556,8 @@ fn replay(seed: u64, tally: &Tally) -> Result<(), String> {
         writeln!(log.lock().unwrap(), "  {geometry:?}\n  {:?}, anchors every {}, {:?}, lockstep: {lockstep}", setup.pool, setup.anchor_interval, setup.ssd)
             .unwrap();
         let engine = Some(Engine::with(setup));
-        let mut w =
-            World { rng, tally, log: &log, engine, open: vec![], talks: vec![], focus: 0, next_stream: 0, lockstep, sound: true, keeps: vec![false; slots] };
+        let keeps = vec![false; slots];
+        let mut w = World { rng, tally, log: &log, engine, open: vec![], talks: vec![], focus: 0, next_stream: 0, lockstep, sound: true, keeps, mark: 1 };
         for _ in 0..STEPS {
             w.step();
         }
@@ -534,7 +579,7 @@ fn random_traffic_resumes_where_it_should_and_never_sees_a_wrong_byte() {
     eprintln!(
         "{histories} histories, {} steps, {} requests: {} resumed from RAM and {} from the drive; the RAM tier had {} of them, {} went from the drive on top of a \
          prefix in RAM, {} to the end of the very prompt and {} to that of another; {} failed restores, {} aborted spills, {} runs that evicted; {} restore \
-         points checked after idle work; {} clean restarts, {} crashes, {} device and {} drive failures",
+         points checked after idle work; {} clean restarts, {} crashes, {} device and {} drive failures; {} failed checks put {} records in doubt",
         n(&t.steps),
         n(&t.requests),
         n(&t.from_ram),
@@ -550,7 +595,9 @@ fn random_traffic_resumes_where_it_should_and_never_sees_a_wrong_byte() {
         n(&t.clean_restarts),
         n(&t.crashes),
         n(&t.device_failures),
-        n(&t.drive_failures)
+        n(&t.drive_failures),
+        n(&t.failed_checks),
+        n(&t.in_doubt)
     );
     if histories >= HISTORIES {
         for (what, c, least) in [
@@ -569,6 +616,8 @@ fn random_traffic_resumes_where_it_should_and_never_sees_a_wrong_byte() {
             ("crashes", &t.crashes, histories / 2),
             ("device failures", &t.device_failures, histories / 10),
             ("drive failures", &t.drive_failures, histories / 4),
+            ("failed checks", &t.failed_checks, histories / 4),
+            ("records in doubt", &t.in_doubt, histories / 2),
         ] {
             assert!(n(c) >= least, "only {} {what} in {histories} histories", n(c));
         }

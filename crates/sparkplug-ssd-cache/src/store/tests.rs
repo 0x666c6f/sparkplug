@@ -945,6 +945,251 @@ fn a_failed_flush_is_never_retried() {
     }
 }
 
+/// Three prompts. The first two are in the store when `mark` is taken; since then the first has gone on,
+/// the second has got another restore point on a strip from before, and the third is new.
+struct Doubt {
+    prompts: [Vec<u32>; 3],
+    mark: u64,
+}
+
+impl Doubt {
+    /// Records since the mark: four strips and a checkpoint, one checkpoint, and five strips and two.
+    const RECORDS: u64 = 5 + 1 + 7;
+
+    fn in_a(cache: &SsdPrefixCache) -> Doubt {
+        let prompts = [path(1, 8), path(2, 4), path(3, 4)];
+        spill(cache, &prompts[0], &[32]);
+        spill(cache, &prompts[1], &[16, 32]);
+        let mark = cache.mark();
+        spill(cache, &prompts[0], &[64]);
+        spill(cache, &prompts[1], &[24]);
+        spill(cache, &prompts[2], &[32, 34]);
+        Doubt { prompts, mark }
+    }
+
+    fn restored(&self, cache: &SsdPrefixCache) -> [Option<u64>; 3] {
+        [0, 1, 2].map(|i| restored(cache, &self.prompts[i]))
+    }
+
+    /// What is there is what was there at the mark.
+    fn is_gone(&self, cache: &SsdPrefixCache) {
+        assert_eq!(self.restored(cache), [Some(32), Some(32), None]);
+        assert_eq!(cache.entries().iter().map(|e| (e.kind, e.position)).filter(|e| *e == (Kind::Checkpoint, 24)).count(), 0);
+        assert_eq!(audit(cache).unwrap(), 5 + 6);
+    }
+}
+
+#[test]
+fn what_was_written_since_a_mark_goes_for_good_and_nothing_follows_it() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(1 << 20));
+    let doubt = Doubt::in_a(&cache);
+    assert_eq!(doubt.restored(&cache), [Some(64), Some(32), Some(34)]);
+    assert_eq!(cache.distrust(doubt.mark, WAIT), Ok(Doubt::RECORDS));
+    doubt.is_gone(&cache);
+    let s = cache.stats();
+    assert!(s.writes_disabled && !cache.writes_enabled());
+    assert_eq!((s.write_errors, s.evicted_strips, s.corrupt_records), (0, 0, 0), "nothing is wrong with the drive or the records");
+    assert_eq!(rig.log_bytes(), s.live_bytes, "their bytes are free again");
+    assert_eq!(spill(&cache, &path(4, 4), &[32]), 0);
+    assert_eq!(cache.distrust(doubt.mark, WAIT), Ok(0), "twice is no harm");
+    drop(cache);
+    let (cache, report) = rig.open(cfg(1 << 20));
+    assert_eq!((report.strips, report.checkpoints, report.dropped_records), (8, 3, 0));
+    doubt.is_gone(&cache);
+    // The next process writes again, and a mark of its own is past all that was there before it.
+    let mark = cache.mark();
+    assert_eq!(spill(&cache, &doubt.prompts[2], &[32]), 1);
+    assert_eq!(cache.distrust(mark, WAIT), Ok(5));
+    doubt.is_gone(&cache);
+}
+
+#[test]
+fn a_transaction_that_was_under_way_does_not_commit_after_a_distrust() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(1 << 20));
+    let tokens = path(1, 4);
+    let mark = cache.mark();
+    let begin = || {
+        let mut txn = cache.begin(cache.root()).unwrap();
+        let mut chunk = cache.chunk().unwrap();
+        for r in raw_path(&cache, &tokens, 4, true) {
+            fill_node(&cache.layout(), r.kind, &r.key, &r.tokens, chunk.push(r.kind, r.key, r.parent, r.position).unwrap());
+        }
+        txn.submit(chunk);
+        txn
+    };
+    let open = begin();
+    assert_eq!(cache.distrust(mark, WAIT), Ok(0));
+    let receipt = open.commit().unwrap();
+    assert!(cache.flush(WAIT));
+    assert_eq!(receipt.committed(), Some(false));
+    assert!(cache.begin(cache.root()).is_none());
+    assert!(cache.entries().is_empty());
+    assert_eq!(rig.log_bytes(), 0);
+    drop(cache);
+    assert_eq!(rig.open(cfg(1 << 20)).1.strips, 0);
+}
+
+/// The drive takes no write any more, or has refused one before. What is on it cannot be told apart then,
+/// but it can still be forgotten.
+#[test]
+fn a_drive_that_takes_no_deletion_loses_the_whole_namespace() {
+    let manifest = |kind| Fault { kind, path_contains: "MANIFEST".into(), nth: 0, error: std::io::ErrorKind::StorageFull };
+    for kind in [OpKind::Write, OpKind::Sync] {
+        let rig = Rig::new();
+        let (cache, _) = rig.open(cfg(1 << 20));
+        let doubt = Doubt::in_a(&cache);
+        rig.sim.inject(manifest(kind));
+        assert_eq!(cache.distrust(doubt.mark, WAIT), Ok(Doubt::RECORDS), "{kind:?}");
+        assert_eq!(doubt.restored(&cache), [Some(32), Some(32), None], "what is beyond doubt still serves this process");
+        drop(cache);
+        let (cache, report) = rig.open(cfg(1 << 20));
+        assert_eq!((report.replayed_generation, report.strips), (None, 0), "{kind:?}");
+        assert_eq!(rig.log_bytes(), 0);
+        assert_eq!(spill(&cache, &doubt.prompts[0], &[32]), 1);
+    }
+
+    // The frame of the last transaction may be on the drive or not.
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(1 << 20));
+    let mark = cache.mark();
+    rig.sim.inject(manifest(OpKind::Sync));
+    spill(&cache, &path(1, 4), &[32]);
+    assert!(cache.entries().is_empty());
+    assert_eq!(cache.distrust(mark, WAIT), Ok(0));
+    drop(cache);
+    assert_eq!(rig.open(cfg(1 << 20)).1.strips, 0);
+
+    // An error before the mark puts nothing in doubt.
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(1 << 20));
+    spill(&cache, &path(1, 4), &[32]);
+    rig.sim.inject(manifest(OpKind::Write));
+    spill(&cache, &path(2, 4), &[32]);
+    assert!(!cache.writes_enabled());
+    assert_eq!(cache.distrust(cache.mark(), WAIT), Ok(0));
+    drop(cache);
+    assert_eq!(restored(&rig.open(cfg(1 << 20)).0, &path(1, 4)), Some(32));
+
+    // Not even that works: whoever asked has to know, and which directory it is.
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(1 << 20));
+    let doubt = Doubt::in_a(&cache);
+    rig.sim.inject(manifest(OpKind::Write));
+    rig.sim.inject(manifest(OpKind::Remove));
+    let error = cache.distrust(doubt.mark, WAIT).unwrap_err().to_string();
+    assert!(error.contains(&rig.dir().display().to_string()), "{error}");
+}
+
+/// Holds the writer up, right after it has committed something, for as long as it is closed.
+#[derive(Default)]
+struct Door {
+    state: Mutex<DoorState>,
+    changed: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct DoorState {
+    closed: bool,
+    writer_is_there: bool,
+}
+
+impl Door {
+    /// Changes the state, or looks at it until `done`.
+    fn until(&self, mut done: impl FnMut(&mut DoorState) -> bool) {
+        let (_state, late) = self.changed.wait_timeout_while(self.state.lock().unwrap(), WAIT, |s| !done(s)).unwrap();
+        assert!(!late.timed_out(), "nobody comes to the door");
+        self.changed.notify_all();
+    }
+
+    fn close(&self, closed: bool) {
+        self.until(|s| {
+            s.closed = closed;
+            true
+        });
+    }
+}
+
+impl Observer for Door {
+    fn committed(&self, _: &[(Kind, Key)]) {
+        self.until(|s| {
+            s.writer_is_there = true;
+            true
+        });
+        self.until(|s| !s.closed);
+    }
+}
+
+#[test]
+fn a_distrust_does_not_wait_forever_for_a_drive_that_hangs() {
+    let rig = Rig::new();
+    let door = Arc::new(Door::default());
+    let (cache, _) = rig.open(SsdCacheConfig { observer: Some(door.clone()), ..cfg(1 << 20) });
+    let mark = cache.mark();
+    door.close(true);
+    let mut txn = cache.begin(cache.root()).unwrap();
+    let mut chunk = cache.chunk().unwrap();
+    for r in raw_path(&cache, &path(1, 4), 4, true) {
+        fill_node(&cache.layout(), r.kind, &r.key, &r.tokens, chunk.push(r.kind, r.key, r.parent, r.position).unwrap());
+    }
+    txn.submit(chunk);
+    txn.commit().unwrap();
+    // Before that, the distrust could still stop the transaction, and the writer would never get to the door.
+    door.until(|s| s.writer_is_there);
+    // First the writer does not answer, and then its queue is full.
+    for _ in 0..40 {
+        let error = cache.distrust(mark, Duration::from_millis(2)).unwrap_err().to_string();
+        assert!(error.contains("in time") && error.contains(&rig.dir().display().to_string()), "{error}");
+    }
+    door.close(false);
+    assert_eq!(cache.distrust(mark, WAIT), Ok(0), "the ones before it have done it");
+    assert!(cache.entries().is_empty());
+}
+
+/// Once the answer is there, no power cut brings a record back that is in doubt. Before that one may be
+/// back, whole. What is beyond doubt is there either way.
+#[test]
+fn no_crash_brings_back_what_is_in_doubt() {
+    // With a drive that takes the deletions, and with one that does not.
+    for full in [false, true] {
+        let run = |crash_at: Option<u64>| {
+            let rig = Rig::new();
+            let (cache, _) = rig.open(cfg(1 << 20));
+            let doubt = Doubt::in_a(&cache);
+            if full {
+                rig.sim.inject(Fault { kind: OpKind::Write, path_contains: "MANIFEST".into(), nth: 0, error: std::io::ErrorKind::StorageFull });
+            }
+            let before = rig.sim.ops();
+            if let Some(op) = crash_at {
+                rig.sim.crash_at(op);
+            }
+            let told = cache.distrust(doubt.mark, WAIT).is_ok();
+            let ops = rig.sim.ops() - before;
+            let image = rig.sim.crash_image().unwrap_or_else(|| rig.sim.image());
+            (rig, doubt, told, ops, image)
+        };
+        let (_, _, told, ops, _) = run(None);
+        assert!(told && ops >= 2, "{ops} operations");
+        for crash_at in (0..ops).map(Some).chain([None]) {
+            let (rig, doubt, told, _, image) = run(crash_at);
+            assert!(told || crash_at.is_some());
+            for (bytes, dirs) in image.variants(8) {
+                let context = format!("full: {full}, crash at {crash_at:?}, {bytes:?}, {dirs:?}");
+                let after = Rig { sim: image.materialize(bytes, dirs), root: rig.root.clone(), ns: rig.ns.clone() };
+                let (cache, _) = after.open(cfg(1 << 20));
+                audit(&cache).unwrap_or_else(|e| panic!("{context}: {e}"));
+                match doubt.restored(&cache) {
+                    [Some(32), Some(32), None] => {}
+                    [None, None, None] if full => {}
+                    [Some(64), Some(32), Some(34)] if !told => {}
+                    other => panic!("{context}: {other:?}, told: {told}"),
+                }
+            }
+        }
+    }
+}
+
 /// The last run wrote a deletion to the manifest and its flush failed: the next open reads it from
 /// the page cache, but a power cut would take it back. The open must not reclaim a byte on its word
 /// alone, or a cut in the middle of it leaves a manifest that names records of zeros.

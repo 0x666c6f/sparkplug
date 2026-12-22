@@ -62,6 +62,8 @@ pub struct Startup {
     seconds: [f64; STAGES.len()],
     /// `serve --verify-payload`: outside the budget by design.
     pub verify_payload_s: f64,
+    /// `serve --self-check`: outside the budget as well.
+    pub self_check_s: f64,
     /// Wall time from the timeline's [`origin`] (process start, for the first load) to ready.
     pub total_s: f64,
 }
@@ -93,8 +95,10 @@ impl Startup {
             };
             out.push(format!("startup {:<14} {spent:>7.3} s of {budget:.2} s{}{detail}", stages.join("+"), if spent > budget { "  OVER" } else { "" }));
         }
-        if self.verify_payload_s > 0.0 {
-            out.push(format!("startup {:<14} {:>7.3} s (--verify-payload; outside the budget)", "verify-payload", self.verify_payload_s));
+        for (name, seconds) in [("verify-payload", self.verify_payload_s), ("self-check", self.self_check_s)] {
+            if seconds > 0.0 {
+                out.push(format!("startup {name:<14} {seconds:>7.3} s (--{name}; outside the budget)"));
+            }
         }
         out
     }
@@ -108,7 +112,7 @@ impl Startup {
             .collect();
         json!({
             "total_s": self.total_s, "total_budget_s": TOTAL_BUDGET_S, "within_total": self.total_s <= TOTAL_BUDGET_S,
-            "stage_sum_s": self.seconds.iter().sum::<f64>(), "verify_payload_s": self.verify_payload_s,
+            "stage_sum_s": self.seconds.iter().sum::<f64>(), "verify_payload_s": self.verify_payload_s, "self_check_s": self.self_check_s,
             "stages": stages, "budget": budget,
         })
     }
@@ -192,5 +196,8 @@ mod tests {
         assert_eq!(j["stages"]["register"], 1.3);
         s.verify_payload_s = 2.5;
         assert!(s.lines().last().unwrap().contains("verify-payload"));
+        s.self_check_s = 1.5;
+        assert_eq!(s.lines().last().unwrap(), "startup self-check       1.500 s (--self-check; outside the budget)");
+        assert_eq!(s.lines().len(), BUDGET.len() + 2);
     }
 }

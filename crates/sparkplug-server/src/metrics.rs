@@ -8,7 +8,7 @@ use std::time::Duration;
 use sparkplug_core::telemetry::{us_to_secs, HistSnapshot, Histogram, LATENCY_BUCKETS_US};
 use sparkplug_core::Health;
 
-use crate::AppState;
+use crate::{guard, AppState};
 
 /// How a chat request ended, as the client saw it (`requests_total{outcome}`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,7 +20,7 @@ pub enum Outcome {
     ToolCalls,
     /// The client went away, or the server cancelled the request while shutting down.
     Cancelled,
-    /// Refused before admission: the queue was full, or the engine was not accepting.
+    /// Refused before admission: the queue was full, the machine's memory was, or the engine was not accepting.
     Rejected,
     /// The engine failed after admission.
     Failed,
@@ -185,7 +185,7 @@ pub(crate) fn render(s: &AppState) -> String {
             "1".into(),
         )],
     );
-    let h = e.health();
+    let h = s.guard().health();
     let states = [
         ("starting", Health::Starting),
         ("ready", Health::Ready),
@@ -220,6 +220,17 @@ pub(crate) fn render(s: &AppState) -> String {
     p.gauge("prefill_tokens_per_second", "Prefill rate of the last finished request.", m.prefill_tokens_per_second());
     p.counter("tool_call_invalid_json_total", "Tool calls returned with arguments that are not valid JSON.", m.tool_call_invalid_json());
     p.counter("device_errors_total", "Requests ended by a device or numeric fault.", st.failed);
+    let memory = |of: fn(&guard::Memory) -> u64| s.guard().memory().map_or(0, of);
+    p.counter("memory_refused_total", "Requests refused because the machine had no memory for their state.", memory(guard::Memory::refused));
+    p.gauge("memory_promised_bytes", "What the running requests may still take of the machine's memory.", memory(guard::Memory::promised));
+    p.gauge("memory_reserve_bytes", "What a request has to leave of the machine's memory; 0 where none asks for any.", memory(guard::Memory::reserve));
+    let checks = s.guard().check().tally();
+    let results = [("passed", checks.passed), ("wrong", checks.wrong)];
+    let results = results.map(|(name, n)| (format!("{{result=\"{name}\"}}"), n.to_string()));
+    p.series("self_checks_total", "counter", "Self-checks that came to a result; a wrong one ends the server.", &results);
+    p.gauge("self_check_prompts", "Prompts with known answers that a self-check asks; 0 if the server has none.", checks.prompts);
+    p.gauge("self_check_last_pass_timestamp_seconds", "When a self-check last passed, in seconds since 1970; 0 if none has.", checks.last_pass);
+    p.gauge("self_check_seconds", "What the last self-check that passed took.", checks.took.as_secs_f64());
     let c = s.connections();
     p.counter("http_connections_total", "Accepted sockets.", c.accepted.load(Relaxed));
     p.counter("http_connections_nodelay_total", "Accepted sockets with TCP_NODELAY.", c.nodelay.load(Relaxed));

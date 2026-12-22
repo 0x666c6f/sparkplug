@@ -61,7 +61,7 @@
       "id": 2,
       "type": "stat",
       "title": "State",
-      "description": "The engine's own state. A failed engine keeps the process up and answers every request with 503.",
+      "description": "The engine's own state. A failed one answers every request with 503 until its process has ended, within 10 seconds.",
       "gridPos": {"h": 4, "w": 3, "x": 0, "y": 1},
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "fieldConfig": {
@@ -1675,6 +1675,222 @@
           "datasource": {"type": "prometheus", "uid": "${datasource}"},
           "expr": "60 * rate(sparkplug_trace_export_failures_total{instance=\"$instance\"}[$__rate_interval])",
           "legendFormat": "failed attempts"
+        }
+      ]
+    },
+    {"id": 40, "type": "row", "title": "Over weeks", "collapsed": false, "gridPos": {"h": 1, "w": 24, "x": 0, "y": 77}, "panels": []},
+    {
+      "id": 41,
+      "type": "timeseries",
+      "title": "Memory of the process",
+      "description": "What the server has allocated and which pages it holds, from /proc/self/status, against what its start planned to take. On a GPU most of the plan is the device's memory and not in the other lines. After the first minutes all of them should be flat.",
+      "gridPos": {"h": 8, "w": 6, "x": 0, "y": 78},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "committed"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "anonymous"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "swap"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#dc3c3d"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "planned"},
+            "properties": [
+              {"id": "color", "value": {"mode": "fixed", "fixedColor": "#8e8e8e"}},
+              {"id": "custom.lineStyle", "value": {"fill": "dash", "dash": [6, 4]}},
+              {"id": "custom.fillOpacity", "value": 0}
+            ]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sparkplug_process_memory_bytes{instance=\"$instance\",kind=~\"committed|anonymous|swap\"}",
+          "legendFormat": "{{kind}}"
+        },
+        {
+          "refId": "B",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sum(sparkplug_memory_plan_bytes{instance=\"$instance\"})",
+          "legendFormat": "planned"
+        }
+      ]
+    },
+    {
+      "id": 42,
+      "type": "timeseries",
+      "title": "Time since the last self-check that passed",
+      "description": "The server asks its engine for known answers at the start and every --self-check-interval. A wrong one ends it with exit code 9. Nothing to see: it has no known answers.",
+      "gridPos": {"h": 8, "w": 6, "x": 6, "y": 78},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "time() - (sparkplug_self_check_last_pass_timestamp_seconds{instance=\"$instance\"} > 0)",
+          "legendFormat": "since the last pass"
+        }
+      ]
+    },
+    {
+      "id": 43,
+      "type": "timeseries",
+      "title": "SSD prefix cache, bytes per second",
+      "description": "Conversations saved to --ssd-cache while the engine is idle, no faster than --ssd-cache-write-rate, and read back into a slot.",
+      "gridPos": {"h": 8, "w": 6, "x": 12, "y": 78},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "Bps",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "saved"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "restored"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "rate(sparkplug_ssd_prefix_cache_spilled_bytes_total{instance=\"$instance\"}[$__rate_interval])",
+          "legendFormat": "saved"
+        },
+        {
+          "refId": "B",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "rate(sparkplug_ssd_prefix_cache_restored_bytes_total{instance=\"$instance\"}[$__rate_interval])",
+          "legendFormat": "restored"
+        }
+      ]
+    },
+    {
+      "id": 44,
+      "type": "timeseries",
+      "title": "SSD prefix cache, what is not saved",
+      "description": "Slots whose conversations a crash would lose now, saves refused for want of room in the budget or on the disk, and whether a failed write has ended saving until the next start.",
+      "gridPos": {"h": 8, "w": 6, "x": 18, "y": 78},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "unsaved slots"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#338ced"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "refused per minute"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#e76624"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "saving is off"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#dc3c3d"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sparkplug_ssd_prefix_cache_unsaved_slots{instance=\"$instance\"}",
+          "legendFormat": "unsaved slots"
+        },
+        {
+          "refId": "B",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "60 * rate(sparkplug_ssd_prefix_cache_txns_refused_total{instance=\"$instance\"}[$__rate_interval])",
+          "legendFormat": "refused per minute"
+        },
+        {
+          "refId": "C",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "sparkplug_ssd_prefix_cache_writes_disabled{instance=\"$instance\"}",
+          "legendFormat": "saving is off"
         }
       ]
     }
