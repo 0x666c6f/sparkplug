@@ -301,6 +301,8 @@ sparkplug bench nemochonk-nano.splug --suite all --gate --report-md bench-report
 
 Available `--suite` values: `decode`, `prefill`, `cold-start`, `kernels`, `parity`, `residency`, `soak`, `exactness`, `all`.
 
+Measured numbers, each with its commit and the load of the machine: [docs/PERF_LEDGER.md](docs/PERF_LEDGER.md). What can be checked of the CUDA kernels without a GPU: [docs/KERNEL_LAB.md](docs/KERNEL_LAB.md).
+
 ---
 
 ## Limitations & Scope

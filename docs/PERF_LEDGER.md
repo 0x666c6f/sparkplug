@@ -1,0 +1,233 @@
+# Performance ledger
+
+What sparkplug measured, one row a measurement, each with the commit that ran and how busy the machine was. All of it
+is from Spark A (DGX Spark, GB10, 20 CPU cores, CUDA 13.0) with the stock `nemochonk-nano.splug`.
+
+## Adding a row
+
+Right after a run, from the report it wrote:
+
+```sh
+prod-bench decode --url http://127.0.0.1:8011 --out run.json    # or: sparkplug bench … --report run.json
+python3 -IB tools/prod_bench/ledger.py show run.json            # prints the rows and writes nothing
+python3 -IB tools/prod_bench/ledger.py add run.json             # writes them below the last row
+python3 -IB tools/prod_bench/ledger.py check                    # holds every row to the rules; CI runs it
+```
+
+The script refuses a report that names no commit of this repository or not the machine's load, and one whose server
+ran on another machine. `--note` adds what the report does not know, such as a flag of its server.
+
+**Measure a committed tree.** A build with changes that are not committed carries the commit before them, and no
+report shows it.
+
+## Reading it
+
+- **Load** is how many threads wanted a CPU, averaged over a minute. `4.1 → 5.9` is before and after a run,
+  `1.6–2.8` the lowest and the highest over several.
+- **A busy host makes every number worse**, because the CPU and the GPU share one memory. On G-D1's protocol the same
+  kernels made 117.1 tok/s at a load of 2 to 3 (419038a), 112.8 at 4 to 6 (617613d) and 105.6 at 20 to 22 (314c9ad).
+- **So compare two rows only if their runs took turns** ("in turn with"), or if method, prompts and load are alike.
+- **A rate needs its prompt.** The baseline's c1 prompt keeps 2.12 tokens a step at K = 2, `bench`'s own about 1.75.
+  Streams that share a prompt share their experts, and are faster than streams that do not.
+- **Several runs** stand as their median, with the lowest and the highest in parentheses.
+- **`serve`** is the GPU lane's own client against `sparkplug serve`; the other methods name the tool.
+- **Gates** (G-D1 and so on) are defined in [SPEC.md](SPEC.md) §10.
+
+**Where the rows come from.** A row the script wrote names its report. The first ones, up to 83323cb, were entered from
+[M2_NOTES.md](M2_NOTES.md) and from the raw logs of the runs, which are not part of this repository: `MEASURED.md` and
+the `.txt`, `.s` and `.md` files that the rows name. Some of their builds were made shortly before the commit they stand
+for; the logs count them as that commit. M2_NOTES.md keeps only the newest gates: what a row of an older commit cites from
+its §1, §9 and §10 is in `git show 2ec826e:docs/M2_NOTES.md`.
+
+**Commits with an earlier name.** The first rows name their commits as the other documents do. In this repository's
+history the same trees have the names on the right, and `ledger.py check` looks those up:
+
+| Earlier | Here |
+|---|---|
+| b3b8fd6 | fd7a8e6 |
+| aa39acc | 7c733eb |
+| 7a06dff | c356b6a |
+| a011a9b | a9e0161 |
+| 534ef7c | 69bf749 |
+| dc1e75a | 82a0f2d |
+| de9ca23 | 529059e |
+| b809f2a | ff56c27 |
+| 3abf9e1 | 7173df0 |
+| a738908 | 46cd838 |
+| b6f4d18 | 488b107 |
+| 110b3c2 | fe10d72 |
+| 617613d | 909f39d |
+| 314c9ad | dc96906 |
+| 419038a | 0778276 |
+| f24d4d4 | f6a2603 |
+| 5368f1c | ae9bbc8 |
+| 571e5f4 | 7ee4988 |
+| 6d795e7 | 81d81de |
+| 40d532e | 53d975b |
+| 9237063 | bb331f8 |
+| 4b12075 | ef9dc0c |
+| 83323cb | 2ec826e |
+
+## Left out
+
+- **Measured without a load:** GSM8K-300 and the Needle at 32K (M2_NOTES §10), the gains of L1, the load hints, K05 and
+  K08 and of the commits dc1e75a to b809f2a one by one (§9), how c4 and c8 grew (§10), the profile of a c8 step on
+  110b3c2 (42.5 ms, §10), and nsys steps with and without the batch kernel for experts (MEASURED.md, R4).
+- **Trials that were never committed,** such as favouring one lane of a fork (§9), 32 parts a row in K12, and the index
+  scan of 83323cb alone, which was timed on top of those (MEASURED.md, R8).
+
+## Measurements
+
+| Date | Commit | Load | Method | Numbers | Source |
+|---|---|---|---|---|---|
+| 2026-12-21 | b3b8fd6 | 1.5–1.8 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 2, --no-dual-stream, 5 runs in turn with the next row | 97.26 tok/s incl. TTFT (96.96–97.44), 99.65 decode, ITL p50 21.68 ms, TTFT 73.4 ms, 2.16 tokens a step | MEASURED.md, dual stream |
+| 2026-12-21 | b3b8fd6 | 1.5–1.8 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 2, 5 runs in turn with the row above | 104.58 tok/s incl. TTFT (104.32–104.90), 107.43 decode, ITL p50 20.11 ms, TTFT 74.2 ms, 2.16 tokens a step | MEASURED.md, dual stream |
+| 2026-12-21 | b3b8fd6 | 1.3–4.75 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 2, 4 runs, four builds in turn (b3b8fd6, aa39acc, 7a06dff, a011a9b) | 104.06 tok/s incl. TTFT (103.08–104.50), ITL p50 20.22 ms, 2.16 tokens a step | M2_NOTES.md §9 |
+| 2026-12-21 | aa39acc | 1.3–4.75 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 2, 4 runs, four builds in turn (b3b8fd6, aa39acc, 7a06dff, a011a9b) | 106.34 tok/s incl. TTFT (106.02–106.70), ITL p50 19.74 ms, 2.16 tokens a step | M2_NOTES.md §9 |
+| 2026-12-21 | 7a06dff | 1.3–4.75 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 2, 4 runs, four builds in turn (b3b8fd6, aa39acc, 7a06dff, a011a9b) | 106.64 tok/s incl. TTFT (106.46–106.84), ITL p50 19.67 ms, 2.16 tokens a step | M2_NOTES.md §9 |
+| 2026-12-21 | a011a9b | 1.3–4.75 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 2, 4 runs, four builds in turn (b3b8fd6, aa39acc, 7a06dff, a011a9b) | 107.27 tok/s incl. TTFT (106.54–107.92), ITL p50 19.57 ms, 2.16 tokens a step | M2_NOTES.md §9 |
+| 2026-12-21 | a011a9b | 6.8 → 2.5 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 2, 5 warm passes | 107.5 tok/s incl. TTFT (107.3–107.7), 110.5 decode, ITL p50 19.49–19.54 ms, TTFT 73.8 ms, 2.16 tokens a step, G-D1 fail | MEASURED.md, final gates |
+| 2026-12-21 | a011a9b | 6.8 → 2.5 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0.6, K = 2, 5 warm passes | 100.8 tok/s incl. TTFT (92.4–109.3), 103.4 decode, TTFT 74.3 ms, 1.85–2.22 tokens a step, G-D2 pass | MEASURED.md, final gates |
+| 2026-12-21 | a011a9b | 6.8 → 2.5 | bench exactness, K = 2, T = 0, LM head in full, draft head screened, 256 tokens a prompt | 32 of 32 prompts identical to K = 0, 8,192 tokens, 1.959 tokens a step, G-X1 pass | MEASURED.md, final gates |
+| 2026-12-21 | a011a9b | 4.3–6.8 | bench prefill, median of 4 | 5,960 tokens in 1.678 s, 8,139 tokens in 2.343 s, G-P1 pass, G-P2 fail | MEASURED.md, final gates |
+| 2026-12-21 | a011a9b | 6.8 → 2.5 | bench decode, `bench`'s own prompt, 256 tokens, T = 0, K = 0, 5 warm passes | 69.0 tok/s incl. TTFT, 70.0 decode, TTFT 68.5 ms, G-D0 pass on tok/s | MEASURED.md, final gates |
+| 2026-12-21 | a011a9b | 6.8 → 2.5 | bench kernels, `bench`'s own prompt, T = 0, K = 0, a sync after every launch | K03 187.2 GB/s, K06 161.7 GB/s, K13 209.4 GB/s, 17.50 ms a token | MEASURED.md, final gates |
+| 2026-12-21 | a011a9b | 6.8 → 2.5 | bench kernels, the baseline's c1 prompt, T = 0, K = 2, a sync after every launch | K03 177.8 GB/s, K06 178.1 GB/s, K08 188.0 GB/s, K13 187.1 GB/s, 11.05 ms a token, 23.88 ms a step | MEASURED.md, final gates |
+| 2026-12-21 | b3b8fd6 | 1.2–1.5 | bench prefill, 3 runs in turn with a011a9b | 5,960 tokens in 1.642 s (1.629–1.648), 8,139 tokens in 2.266 s (2.252–2.279) | MEASURED.md, final gates |
+| 2026-12-21 | a011a9b | 1.2–1.5 | bench prefill, 3 runs in turn with b3b8fd6 | 5,960 tokens in 1.646 s (1.640–1.653), 8,139 tokens in 2.275 s (2.261–2.284) | MEASURED.md, final gates |
+| 2026-12-21 | a011a9b | 2.4 → 1.1 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 2, 5 warm passes | 108.1 tok/s incl. TTFT (108.0–108.1), 111.1 decode, ITL p50 19.39–19.44 ms, TTFT 73.6 ms, 2.16 tokens a step, G-D1 fail | MEASURED.md, gates on the a011a9b build |
+| 2026-12-21 | a011a9b | 2.4 → 1.1 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0.6, K = 2, 5 warm passes | 101.8 tok/s incl. TTFT (93.1–110.3), 104.4 decode, TTFT 73.4 ms, 1.85–2.22 tokens a step, G-D2 pass | MEASURED.md, gates on the a011a9b build |
+| 2026-12-21 | a011a9b | 2.4 → 1.1 | bench exactness, K = 2, T = 0, LM head in full, draft head screened, 256 tokens a prompt | 32 of 32 prompts identical to K = 0, 8,192 tokens, 1.959 tokens a step, G-X1 pass | MEASURED.md, gates on the a011a9b build |
+| 2026-12-21 | a011a9b | 2.4 → 1.1 | bench prefill, median of 4 | 5,960 tokens in 1.648 s (1.646–1.650), 8,139 tokens in 2.276 s (2.274–2.279), G-P1 pass, G-P2 pass | MEASURED.md, gates on the a011a9b build |
+| 2026-12-21 | a011a9b | 2.4 → 1.1 | bench decode, `bench`'s own prompt, 256 tokens, T = 0, K = 0, 5 warm passes | 69.0 tok/s incl. TTFT, 70.0 decode, TTFT 68.5 ms, G-D0 pass on tok/s | MEASURED.md, gates on the a011a9b build |
+| 2026-12-21 | a011a9b | 2.4 → 1.1 | bench kernels, `bench`'s own prompt, T = 0, K = 0, a sync after every launch | K03 187.3 GB/s, K06 161.8 GB/s, K13 208.7 GB/s, 17.51 ms a token | M2_NOTES.md §9 |
+| 2026-12-21 | a011a9b | 2.4 → 1.1 | bench kernels, the baseline's c1 prompt, T = 0, K = 2, a sync after every launch | K03 177.9 GB/s, K06 178.0 GB/s, K08 188.2 GB/s, K13 187.9 GB/s, 11.05 ms a token, 23.88 ms a step | M2_NOTES.md §9 |
+| 2026-12-21 | a011a9b | 1–2 | prod-bench decode, prod-bench's bench prompt, 256 tokens, T = 0, K = 2 at c1 and 0 at c4 and c8, 5 warm passes | c1: 103.99 tok/s incl. TTFT, 105.32 decode, ITL p50 19.52 ms, TTFT p50 40.1 ms; c4: 67.31 tok/s incl. TTFT, 67.31 decode, ITL p50 59.40 ms, TTFT p50 116.2 ms; c8: 67.24 tok/s incl. TTFT, 67.18 decode, ITL p50 118.88 ms, TTFT p50 218.9 ms | M2_NOTES.md §10 |
+| 2026-12-21 | 534ef7c | 1.6–2.0 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 2, in turn with de9ca23 | 107.93 tok/s incl. TTFT, ITL p50 19.42 and 19.43 ms | M2_NOTES.md §9 |
+| 2026-12-21 | de9ca23 | 1.6–2.0 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 2, in turn with 534ef7c | 112.13 and 112.23 tok/s incl. TTFT, ITL p50 18.72 and 18.73 ms | M2_NOTES.md §9 |
+| 2026-12-22 | 3abf9e1 | 6.5 → 7.8 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 2, 5 warm passes | 110.6 tok/s incl. TTFT, G-D1 pass | M2_NOTES.md §1 |
+| 2026-12-22 | 3abf9e1 | 4.9 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0.6, K = 2, 5 warm passes | 109.3 tok/s incl. TTFT, G-D2 pass | M2_NOTES.md §1 |
+| 2026-12-22 | 3abf9e1 | 4.2 | bench decode, `bench`'s own prompt, 256 tokens, T = 0, K = 0, 5 warm passes | 70.9 tok/s decode, G-D0 pass on tok/s | M2_NOTES.md §1 |
+| 2026-12-22 | 3abf9e1 | 3.6 → 6.2 | bench prefill, median of 4 | 5,960 tokens in 1.714 s, 8,139 tokens in 2.445 s, G-P1 fail, G-P2 fail | M2_NOTES.md §1 |
+| 2026-12-22 | a738908 | 12–16 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 2, in turn with the build before it | 114.40 tok/s incl. TTFT, ITL p50 18.50 ms (before it 112.00 tok/s, 18.85 ms) | M2_NOTES.md §9 |
+| 2026-12-22 | b6f4d18 | 12–16 | nsys of a c1 step, K = 2, in turn with the build before it | the drafter's eagle 53 µs (before it 102) | M2_NOTES.md §9 |
+| 2026-12-22 | 110b3c2 | 11–16 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 2, in turn with the build before it | 114.00 tok/s incl. TTFT, ITL p50 18.56 ms (before it 112.70 tok/s, 18.80 ms) | M2_NOTES.md §9 |
+| 2026-12-22 | 110b3c2 | 11–16 | nsys of the baseline's c1 prompt, T = 0, K = 2, the last 121 steps | 18.72 ms a step, 569 kernels, 0.05 ms idle | M2_NOTES.md §9 |
+| 2026-12-22 | 617613d | 14.8 → 23.3 | bench exactness, K = 2, T = 0, LM head in full, draft head screened, 256 tokens a prompt | 32 of 32 prompts identical to K = 0, 8,192 tokens, 1.927 tokens a step, G-X1 pass | M2_NOTES.md §1 |
+| 2026-12-22 | 617613d | 4.1 → 5.9 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 2, 5 warm passes | 112.8 tok/s incl. TTFT (112.4–113.5), 113.2 decode, TTFT 17.0 ms, 2.12 tokens a step, G-D1 pass | M2_NOTES.md §1 |
+| 2026-12-22 | 617613d | 8.6 → 8.6 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0.6, K = 2, 5 warm passes | 107.9 tok/s incl. TTFT (104.9–114.3), 108.3 decode, TTFT 17.2 ms, 1.96–2.14 tokens a step, G-D2 pass | M2_NOTES.md §1 |
+| 2026-12-22 | 617613d | 8.2 → 10.7 | bench decode, `bench`'s own prompt, 256 tokens, T = 0, K = 0, 5 warm passes | 68.0 tok/s incl. TTFT, 68.0 decode, G-D0 pass on tok/s | M2_NOTES.md §1 |
+| 2026-12-22 | 617613d | 10.7 → 11.0 | bench kernels, `bench`'s own prompt, T = 0, K = 0, a sync after every launch | K03 179.1 GB/s, K06 159.2 GB/s, K13 196.1 GB/s | M2_NOTES.md §1 |
+| 2026-12-22 | 617613d | 11–12 | bench kernels, the baseline's c1 prompt, T = 0, K = 2, a sync after every launch | K03 168.8 GB/s, K06 177.6 GB/s, K08 176.7 GB/s, K13 172.7 GB/s, 24.07 ms a step | M2_NOTES.md §9 |
+| 2026-12-22 | 617613d | 4.8 → 4.4 | bench prefill, median of 4 | 5,960 tokens in 1.644 s (1.642–1.662), 8,139 tokens in 2.270 s (2.263–2.324), G-P1 pass, G-P2 pass | M2_NOTES.md §1 |
+| 2026-12-22 | 617613d | 12.7 → 20.6 | prod-bench decode, prod-bench's bench prompt, 256 tokens, T = 0, K = 2 at c1 and 1 at c4 and c8, 5 warm passes | c1: 105.30 tok/s incl. TTFT, 106.55 decode, ITL p50 19.26 ms, TTFT p50 37.6 ms; c4: 256.43 tok/s incl. TTFT, 259.00 decode, ITL p50 25.48 ms, TTFT p50 57.5 ms; c8: 329.33 tok/s incl. TTFT, 332.11 decode, ITL p50 40.02 ms, TTFT p50 114.5 ms | M2_NOTES.md §10 |
+| 2026-12-22 | 617613d | 12.7 → 20.6 | prod-bench decode, prod-bench's bench prompt, 256 tokens, T = 0.6, K = 2 at c1 and 1 at c4 and c8, 5 warm passes | c1: 100.41 tok/s incl. TTFT, 101.59 decode, ITL p50 19.39 ms, TTFT p50 39.2 ms; c4: 253.67 tok/s incl. TTFT, 256.02 decode, ITL p50 25.72 ms, TTFT p50 56.8 ms; c8: 325.26 tok/s incl. TTFT, 327.89 decode, ITL p50 40.32 ms, TTFT p50 75.6 ms | M2_NOTES.md §10 |
+| 2026-12-22 | 617613d | 23.2 → 14.8 | prod-bench decode, suite prompts, 256 tokens, T = 0, K = 2 at c1 and 1 at c4 and c8, 5 warm passes | c1: 110.23 tok/s incl. TTFT, 111.60 decode, ITL p50 19.18 ms, TTFT p50 37.5 ms; c4: 224.06 tok/s incl. TTFT, 225.78 decode, ITL p50 29.25 ms, TTFT p50 65.6 ms; c8: 290.51 tok/s incl. TTFT, 292.64 decode, ITL p50 45.55 ms, TTFT p50 116.5 ms | M2_NOTES.md §10 |
+| 2026-12-22 | 314c9ad | 20–22 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 2, 5 warm passes | 105.6 tok/s incl. TTFT, G-D1 fail | M2_NOTES.md §1 |
+| 2026-12-22 | 314c9ad | 20–22 | bench decode, `bench`'s own prompt, 256 tokens, T = 0, K = 0, 5 warm passes | 64.8 tok/s decode, G-D0 pass on tok/s | M2_NOTES.md §1 |
+| 2026-12-22 | 314c9ad | 20–22 | bench prefill, median of 4 | 5,960 tokens in 1.792 s, 8,139 tokens in 2.440 s, G-P1 fail, G-P2 fail | M2_NOTES.md §1 |
+| 2026-12-22 | 534ef7c | 17–24 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 2, median of 9 warm passes in turn with 314c9ad | 102.1 tok/s incl. TTFT | M2_NOTES.md §1 |
+| 2026-12-22 | 534ef7c | 17–24 | bench prefill, 2 runs in turn with 314c9ad | 5,960 tokens in 1.908 and 1.923 s, 8,139 tokens in 2.553 and 2.624 s | M2_NOTES.md §1 |
+| 2026-12-22 | 314c9ad | 17–24 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 2, median of 9 warm passes in turn with 534ef7c | 111.9 tok/s incl. TTFT | M2_NOTES.md §1 |
+| 2026-12-22 | 314c9ad | 17–24 | bench prefill, 2 runs in turn with 534ef7c | 5,960 tokens in 1.841 and 1.875 s, 8,139 tokens in 2.524 and 2.649 s | M2_NOTES.md §1 |
+| 2026-12-22 | f24d4d4 | 11 | bench exactness, K = 2, T = 0, LM head in full, draft head screened, 256 tokens a prompt | 32 of 32 prompts identical to K = 0, 8,192 tokens, 1.927 tokens a step, G-X1 pass | MEASURED.md, R2 |
+| 2026-12-22 | f24d4d4 | 7 | bench exactness, K = 7, T = 0, LM head in full, draft head screened, 256 tokens a prompt | 32 of 32 prompts identical to K = 0, 8,192 tokens, 2.196 tokens a step | MEASURED.md, R2 |
+| 2026-12-22 | f24d4d4 | 3.3–4.0 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 2, 3 warm passes | 116.63 tok/s incl. TTFT, ITL p50 18.15 ms, 2.12 tokens a step | MEASURED.md, R2 |
+| 2026-12-22 | f24d4d4 | 3.3–4.0 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 3, 3 warm passes | 114.77 tok/s incl. TTFT, ITL p50 20.89 ms, 2.41 tokens a step | MEASURED.md, R2 |
+| 2026-12-22 | f24d4d4 | 3.3–4.0 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 4, 3 warm passes | 111.83 tok/s incl. TTFT, ITL p50 23.21 ms, 2.60 tokens a step | MEASURED.md, R2 |
+| 2026-12-22 | f24d4d4 | 3.3–4.0 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 5, 3 warm passes | 98.73 tok/s incl. TTFT, ITL p50 26.66 ms, 2.63 tokens a step | MEASURED.md, R2 |
+| 2026-12-22 | f24d4d4 | 3.3–4.0 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 7, 3 warm passes | 89.47 tok/s incl. TTFT, ITL p50 29.87 ms, 2.66 tokens a step | MEASURED.md, R2 |
+| 2026-12-22 | 419038a | 19.4–25.3 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 2, 3 runs of 3 warm passes in turn with f24d4d4 | 109.67 tok/s incl. TTFT (106.47–110.00), 110.07 decode, ITL p50 19.36 ms (19.22–19.91), TTFT 17.2 ms, 2.12 tokens a step | `r2c1.txt` |
+| 2026-12-22 | f24d4d4 | 20.8–27.1 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 2, 3 runs of 3 warm passes in turn with 419038a | 110.50 tok/s incl. TTFT (109.43–112.23), 110.90 decode, ITL p50 19.14 ms (18.87–19.38), TTFT 17.2 ms, 2.12 tokens a step | `r2c1.txt` |
+| 2026-12-22 | 419038a | 2.4–4.4 | serve, c4, suite prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with f24d4d4 | 244.99 tok/s decode (243.72–245.62), 241.02 incl. TTFT, ITL p50 27.33 ms (27.16–27.41) | `r2srv.s` |
+| 2026-12-22 | f24d4d4 | 2.1–3.8 | serve, c4, suite prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with 419038a | 241.43 tok/s decode (233.33–245.92), 237.50 incl. TTFT, ITL p50 27.36 ms (27.18–28.60) | `r2srv.s` |
+| 2026-12-22 | 419038a | 2.2–4.5 | serve, c8, suite prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with f24d4d4 | 325.10 tok/s decode (324.92–326.25), 320.17 incl. TTFT, ITL p50 41.37 ms (41.31–41.40) | `r2srv.s` |
+| 2026-12-22 | f24d4d4 | 2.0–3.8 | serve, c8, suite prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with 419038a | 327.15 tok/s decode (321.95–327.61), 321.14 incl. TTFT, ITL p50 41.27 ms (41.05–41.75) | `r2srv.s` |
+| 2026-12-22 | 419038a | 1.6–2.8 | serve, c4, suite prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with f24d4d4 | 245.53 tok/s decode (244.25–245.58), 241.18 incl. TTFT, ITL p50 27.21 ms (27.16–27.36) | `r2srv2.s` |
+| 2026-12-22 | f24d4d4 | 2.5–3.9 | serve, c4, suite prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with 419038a | 244.80 tok/s decode (242.41–245.16), 240.39 incl. TTFT, ITL p50 27.31 ms (27.22–27.50) | `r2srv2.s` |
+| 2026-12-22 | 419038a | 1.7–3.0 | serve, c16, eight suite prompts sent twice, 128 tokens, T = 0, K = 1, 3 runs in turn with f24d4d4 | 338.02 tok/s decode (333.62–345.54), 336.63 incl. TTFT, ITL p50 80.05 ms (78.03–80.53) | `r2srv2.s` |
+| 2026-12-22 | f24d4d4 | 2.2–4.0 | serve, c16, eight suite prompts sent twice, 128 tokens, T = 0, K = 1, 3 runs in turn with 419038a | 338.34 tok/s decode (333.01–338.97), 336.84 incl. TTFT, ITL p50 79.77 ms (79.54–81.12) | `r2srv2.s` |
+| 2026-12-22 | 419038a | 4.0–9.9 | serve, c4, suite prompts, 128 tokens, T = 0, K = 1, 4 runs in turn with f24d4d4 | 240.63 tok/s decode (237.01–244.13), 236.63 incl. TTFT, ITL p50 27.74 ms (27.44–28.28) | `r2c4.s` |
+| 2026-12-22 | f24d4d4 | 4.1–6.7 | serve, c4, suite prompts, 128 tokens, T = 0, K = 1, 4 runs in turn with 419038a | 239.87 tok/s decode (227.21–241.72), 235.68 incl. TTFT, ITL p50 27.89 ms (27.70–29.54) | `r2c4.s` |
+| 2026-12-22 | f24d4d4 | 3.9–31.1 | serve, c8, suite prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with 5368f1c, 571e5f4 and 6d795e7 | 318.34 tok/s decode (304.66–322.83), 313.08 incl. TTFT, ITL p50 42.23 ms (41.50–44.20) | `fin8.s` |
+| 2026-12-22 | 5368f1c | 5.5–22.0 | serve, c8, suite prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with f24d4d4, 571e5f4 and 6d795e7 | 337.46 tok/s decode (332.01–343.50), 332.66 incl. TTFT, ITL p50 39.88 ms (39.27–40.56) | `fin8.s` |
+| 2026-12-22 | 571e5f4 | 5.3–15.8 | serve, c8, suite prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with f24d4d4, 5368f1c and 6d795e7 | 347.09 tok/s decode (336.15–348.53), 342.27 incl. TTFT, ITL p50 38.75 ms (38.75–39.88) | `fin8.s` |
+| 2026-12-22 | 6d795e7 | 4.9–11.2 | serve, c8, suite prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with f24d4d4, 5368f1c and 571e5f4 | 348.56 tok/s decode (333.24–349.20), 343.48 incl. TTFT, ITL p50 38.68 ms (38.50–40.53) | `fin8.s` |
+| 2026-12-22 | f24d4d4 | 9.7–10.6 | serve, c4, suite prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with 5368f1c | 239.30 tok/s decode (237.53–244.51), 235.02 incl. TTFT, ITL p50 27.95 ms (27.30–28.16) | `fin4.s` |
+| 2026-12-22 | 5368f1c | 8.7–10.9 | serve, c4, suite prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with f24d4d4 | 247.11 tok/s decode (244.79–248.71), 243.05 incl. TTFT, ITL p50 27.07 ms (26.86–27.26) | `fin4.s` |
+| 2026-12-22 | f24d4d4 | 9.0–18.9 | serve, c8, suite prompts, 128 tokens, --mtp-full-batch 8 (24 rows), T = 0, K = 2, 3 runs in turn with 5368f1c and 6d795e7 | 288.38 tok/s decode (273.83–290.48), 284.27 incl. TTFT, ITL p50 57.34 ms (56.79–60.88) | `fin24.s` |
+| 2026-12-22 | 5368f1c | 14.8–25.3 | serve, c8, suite prompts, 128 tokens, --mtp-full-batch 8 (24 rows), T = 0, K = 2, 3 runs in turn with f24d4d4 and 6d795e7 | 326.47 tok/s decode (315.49–336.20), 321.97 incl. TTFT, ITL p50 50.92 ms (49.22–52.80) | `fin24.s` |
+| 2026-12-22 | 6d795e7 | 18.3–28.3 | serve, c8, suite prompts, 128 tokens, --mtp-full-batch 8 (24 rows), T = 0, K = 2, 3 runs in turn with f24d4d4 and 5368f1c | 318.42 tok/s decode (311.11–331.53), 314.32 incl. TTFT, ITL p50 50.13 ms (49.57–52.15) | `fin24.s` |
+| 2026-12-22 | f24d4d4 | 7.3–26.0 | serve, c16, 16 distinct prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with 5368f1c and 6d795e7 | 306.13 tok/s decode (300.31–315.67), 304.88 incl. TTFT, ITL p50 87.87 ms (85.35–89.65) | `dis16.s` |
+| 2026-12-22 | 5368f1c | 5.3–18.9 | serve, c16, 16 distinct prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with f24d4d4 and 6d795e7 | 345.66 tok/s decode (330.44–347.82), 344.60 incl. TTFT, ITL p50 78.47 ms (78.18–82.86) | `dis16.s` |
+| 2026-12-22 | 6d795e7 | 4.5–26.9 | serve, c16, 16 distinct prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with f24d4d4 and 5368f1c | 348.39 tok/s decode (339.62–350.65), 347.34 incl. TTFT, ITL p50 77.64 ms (77.60–79.53) | `dis16.s` |
+| 2026-12-22 | 5368f1c | 21.8–46.5 | serve, c4, suite prompts, 128 tokens, T = 0, K = 1, 4 runs in turn with 6d795e7 | 243.45 tok/s decode (236.00–247.27), 239.38 incl. TTFT, ITL p50 27.37 ms (27.06–28.27) | `c4r7.s` |
+| 2026-12-22 | 6d795e7 | 19.6–42.0 | serve, c4, suite prompts, 128 tokens, T = 0, K = 1, 4 runs in turn with 5368f1c | 243.53 tok/s decode (236.40–245.70), 239.12 incl. TTFT, ITL p50 27.50 ms (27.19–28.28) | `c4r7.s` |
+| 2026-12-22 | f24d4d4 | 3.1–3.6 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 2, 4 runs of 4 warm passes in turn with 6d795e7 | 115.63 tok/s incl. TTFT (115.47–115.72), 116.07 decode, ITL p50 18.30 ms (18.28–18.33), TTFT 16.7 ms, 2.12 tokens a step | `c1fin.txt` |
+| 2026-12-22 | 6d795e7 | 3.1–3.6 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 2, 4 runs of 4 warm passes in turn with f24d4d4 | 115.69 tok/s incl. TTFT (115.40–116.02), 116.12 decode, ITL p50 18.30 ms (18.23–18.35), TTFT 16.6 ms, 2.12 tokens a step | `c1fin.txt` |
+| 2026-12-22 | f24d4d4 | 3.6–3.8 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 4, 2 runs of 4 warm passes in turn with 6d795e7 | 112.10 tok/s incl. TTFT (111.80–112.40), 112.55 decode, ITL p50 23.18 ms (23.10–23.25), TTFT 18.5 ms, 2.60 tokens a step | `k4fin.txt` |
+| 2026-12-22 | 6d795e7 | 3.5–3.7 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 4, 2 runs of 4 warm passes in turn with f24d4d4 | 113.05 tok/s incl. TTFT (112.30–113.80), 113.55 decode, ITL p50 22.95 ms (22.81–23.09), TTFT 18.5 ms, 2.60 tokens a step | `k4fin.txt` |
+| 2026-12-22 | f24d4d4 | 3.3–3.8 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 7, 3 runs of 4 warm passes in turn with 6d795e7 | 90.00 tok/s incl. TTFT (89.80–90.20), 90.30 decode, ITL p50 29.68 ms (29.61–29.82), TTFT 20.8 ms, 2.66 tokens a step | `k7fin.txt` |
+| 2026-12-22 | 6d795e7 | 3.3–3.8 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 7, 3 runs of 4 warm passes in turn with f24d4d4 | 93.65 tok/s incl. TTFT (93.55–93.90), 94.00 decode, ITL p50 28.45 ms (28.42–28.55), TTFT 20.4 ms, 2.66 tokens a step | `k7fin.txt` |
+| 2026-12-22 | 5368f1c | 3.3 | `time_the_rows_of_a_step` in cuda/tests/experts.rs, a K06 call alone, medians of two rounds | 3 rows 197.9 and 197.3 µs, 5 rows 299.1 and 293.7 µs, 6 rows 336.2 and 332.6 µs, 8 rows 403.1 and 402.2 µs, 12 rows 499.8 and 501.9 µs, 16 rows 572.3 and 573.2 µs, 24 rows 648.2 and 650.9 µs | MEASURED.md, R4 |
+| 2026-12-22 | 5368f1c | 21.8 | nsys of c8, suite prompts, K = 1, median step | 40.85 ms | MEASURED.md, R6 |
+| 2026-12-22 | 571e5f4 | 19.3 | nsys of c8, suite prompts, K = 1, median step | 37.73 ms | MEASURED.md, R6 |
+| 2026-12-22 | 6d795e7 | 6–7 | a K13 call alone, median of three, in turn with 40d532e | 1 row 1,127 µs, 3 rows 1,194 µs, the screen of 8 rows 1,408 µs | M2_NOTES.md §14 |
+| 2026-12-22 | 40d532e | 6–7 | a K13 call alone, median of three, in turn with 6d795e7 | 1 row 1,064 µs, 3 rows 1,098 µs, the screen of 8 rows 1,281 µs | M2_NOTES.md §14 |
+| 2026-12-22 | 6d795e7 | 3–8 | nsys, from the end of the norm to the end of the in-projection of a GDP block, 2 runs in turn with 9237063 | c8 169–171 µs without experts and 173–174 with them, c4 158–160 µs | M2_NOTES.md §14 |
+| 2026-12-22 | 9237063 | 3–8 | nsys, from the end of the norm to the end of the in-projection of a GDP block, 2 runs in turn with 6d795e7 | c8 156–157 µs without experts and 166 with them, c4 148–150 µs | M2_NOTES.md §14 |
+| 2026-12-22 | 6d795e7 | 2.8–6.0 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 2, 4 runs of 4 warm passes in turn with 9237063 | 117.38 tok/s incl. TTFT (117.30–117.65), 117.83 decode, ITL p50 18.02 ms (18.01–18.04), TTFT 16.5 ms, 2.12 tokens a step | `c1-z2.txt` |
+| 2026-12-22 | 9237063 | 2.4–5.0 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 2, 4 runs of 4 warm passes in turn with 6d795e7 | 118.05 tok/s incl. TTFT (117.90–118.20), 118.50 decode, ITL p50 17.94 ms (17.91–17.96), TTFT 16.3 ms, 2.12 tokens a step | `c1-z2.txt` |
+| 2026-12-22 | 6d795e7 | 1.7–2.8 | serve, c4, suite prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with 9237063 | 252.96 tok/s decode (252.04–253.28), 248.54 incl. TTFT, ITL p50 26.46 ms (26.45–26.52) | `lead.s` |
+| 2026-12-22 | 9237063 | 1.6–2.1 | serve, c4, suite prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with 6d795e7 | 256.24 tok/s decode (253.68–256.57), 252.06 incl. TTFT, ITL p50 26.13 ms (26.09–26.30) | `lead.s` |
+| 2026-12-22 | 6d795e7 | 1.6–2.6 | serve, c8, suite prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with 9237063 | 350.84 tok/s decode (350.73–351.21), 345.78 incl. TTFT, ITL p50 38.49 ms (38.34–38.49) | `lead.s` |
+| 2026-12-22 | 9237063 | 1.6–2.0 | serve, c8, suite prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with 6d795e7 | 353.48 tok/s decode (353.02–353.89), 348.30 incl. TTFT, ITL p50 38.08 ms (38.05–38.09) | `lead.s` |
+| 2026-12-22 | 9237063 | 1.2–7.7 | nsys of c8, suite prompts, K = 1, median step, 3 runs in turn with 4b12075 | 36.62 ms (36.58–37.16) | MEASURED.md, R8 |
+| 2026-12-22 | 4b12075 | 1.2–7.7 | nsys of c8, suite prompts, K = 1, median step, 3 runs in turn with 9237063 | 35.85 ms (35.79–36.24) | MEASURED.md, R8 |
+| 2026-12-22 | 9237063 | 1.2–7.7 | nsys of c4, suite prompts, K = 1, median step, 3 runs in turn with 4b12075 | 25.78 ms (25.77–25.80) | MEASURED.md, R8 |
+| 2026-12-22 | 4b12075 | 1.2–7.7 | nsys of c4, suite prompts, K = 1, median step, 3 runs in turn with 9237063 | 25.28 ms (25.11–25.68) | MEASURED.md, R8 |
+| 2026-12-22 | 9237063 | 2.0–4.8 | serve, c4, suite prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with 4b12075 and 83323cb | 255.85 tok/s decode (255.10–256.51), 251.76 incl. TTFT, ITL p50 26.18 ms (26.11–26.22) | `fin48.s` |
+| 2026-12-22 | 4b12075 | 1.8–3.9 | serve, c4, suite prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with 9237063 and 83323cb | 257.85 tok/s decode (257.71–258.02), 253.40 incl. TTFT, ITL p50 26.03 ms (26.00–26.06) | `fin48.s` |
+| 2026-12-22 | 83323cb | 1.6–3.4 | serve, c4, suite prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with 9237063 and 4b12075 | 258.56 tok/s decode (256.86–258.63), 254.32 incl. TTFT, ITL p50 25.97 ms (25.94–26.03) | `fin48.s` |
+| 2026-12-22 | 9237063 | 1.9–4.2 | serve, c8, suite prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with 4b12075 and 83323cb | 355.04 tok/s decode (353.98–355.91), 350.11 incl. TTFT, ITL p50 37.86 ms (37.81–38.13) | `fin48.s` |
+| 2026-12-22 | 4b12075 | 1.7–3.7 | serve, c8, suite prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with 9237063 and 83323cb | 361.02 tok/s decode (359.49–362.25), 355.83 incl. TTFT, ITL p50 37.24 ms (37.22–37.47) | `fin48.s` |
+| 2026-12-22 | 83323cb | 1.5–3.2 | serve, c8, suite prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with 9237063 and 4b12075 | 362.51 tok/s decode (362.00–362.52), 357.16 incl. TTFT, ITL p50 37.18 ms (37.06–37.22) | `fin48.s` |
+| 2026-12-22 | 9237063 | 1.2–1.5 | serve, c8, suite prompts, 128 tokens, --mtp-full-batch 8 (24 rows), T = 0, K = 2, 3 runs in turn with 83323cb | 341.40 tok/s decode (341.39–342.05), 337.02 incl. TTFT, ITL p50 48.62 ms (48.43–48.65) | `fin24.s` |
+| 2026-12-22 | 83323cb | 1.4–1.5 | serve, c8, suite prompts, 128 tokens, --mtp-full-batch 8 (24 rows), T = 0, K = 2, 3 runs in turn with 9237063 | 347.77 tok/s decode (347.45–348.12), 342.64 incl. TTFT, ITL p50 47.69 ms (47.68–47.71) | `fin24.s` |
+| 2026-12-22 | 9237063 | 1.3–1.4 | serve, c16, 16 distinct prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with 83323cb | 358.49 tok/s decode (357.94–360.88), 357.24 incl. TTFT, ITL p50 75.85 ms (75.66–76.07) | `fin16.s` |
+| 2026-12-22 | 83323cb | 1.2–1.4 | serve, c16, 16 distinct prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with 9237063 | 366.14 tok/s decode (362.12–366.77), 364.89 incl. TTFT, ITL p50 74.37 ms (74.34–74.78) | `fin16.s` |
+| 2026-12-22 | 9237063 | 1.3–1.5 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 2, 4 runs of 2 warm passes in turn with 4b12075 and 83323cb | 117.80 tok/s incl. TTFT (117.40–118.00), 118.20 decode, ITL p50 17.99 ms (17.96–18.00), TTFT 16.2 ms, 2.12 tokens a step | `fin-k2.txt` |
+| 2026-12-22 | 4b12075 | 1.4–1.6 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 2, 4 runs of 2 warm passes in turn with 9237063 and 83323cb | 117.75 tok/s incl. TTFT (117.65–118.10), 118.22 decode, ITL p50 17.95 ms (17.92–18.00), TTFT 16.6 ms, 2.12 tokens a step | `fin-k2.txt` |
+| 2026-12-22 | 83323cb | 1.5–1.7 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 2, 4 runs of 2 warm passes in turn with 9237063 and 4b12075 | 117.72 tok/s incl. TTFT (117.70–118.10), 118.15 decode, ITL p50 17.96 ms (17.93–17.99), TTFT 16.5 ms, 2.12 tokens a step | `fin-k2.txt` |
+| 2026-12-22 | 9237063 | 1.4–1.6 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 4, 3 runs of 2 warm passes in turn with 83323cb | 116.50 tok/s incl. TTFT (116.10–116.60), 116.95 decode, ITL p50 22.32 ms (22.28–22.34), TTFT 17.8 ms, 2.60 tokens a step | `fin-k4.txt` |
+| 2026-12-22 | 83323cb | 1.5–1.6 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 4, 3 runs of 2 warm passes in turn with 9237063 | 118.45 tok/s incl. TTFT (118.30–118.80), 118.95 decode, ITL p50 21.91 ms (21.84–21.91), TTFT 17.9 ms, 2.60 tokens a step | `fin-k4.txt` |
+| 2026-12-22 | 9237063 | 1.3–1.4 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 7, 3 runs of 2 warm passes in turn with 83323cb | 96.45 tok/s incl. TTFT (96.05–96.45), 96.80 decode, ITL p50 27.65 ms (27.64–27.66), TTFT 20.1 ms, 2.66 tokens a step | `fin-k7.txt` |
+| 2026-12-22 | 83323cb | 1.2–1.4 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 7, 3 runs of 2 warm passes in turn with 9237063 | 98.10 tok/s incl. TTFT (97.95–98.20), 98.45 decode, ITL p50 27.11 ms (27.10–27.18), TTFT 19.9 ms, 2.66 tokens a step | `fin-k7.txt` |
+| 2026-12-22 | 83323cb | 2.2 → 1.4 | bench exactness, K = 2, T = 0, LM head in full, draft head screened, 256 tokens a prompt | 32 of 32 prompts identical to K = 0, 8,192 tokens, 1.927 tokens a step, G-X1 pass | M2_NOTES.md §1 |
+| 2026-12-22 | 83323cb | 2.9 → 2.9 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 2, 5 warm passes | 118.2 tok/s incl. TTFT (118.0–118.3), 118.6 decode, TTFT 16.6 ms, 2.12 tokens a step, G-D1 pass | M2_NOTES.md §1 |
+| 2026-12-22 | 83323cb | 2.9 → 2.7 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0.6, K = 2, 5 warm passes | 112.9 tok/s incl. TTFT (109.5–119.5), 113.3 decode, TTFT 16.5 ms, 1.96–2.14 tokens a step, G-D2 pass | M2_NOTES.md §1 |
+| 2026-12-22 | 83323cb | 2.7 → 2.6 | bench decode, `bench`'s own prompt, 256 tokens, T = 0, K = 0, 5 warm passes | 72.4 tok/s incl. TTFT, 72.4 decode, G-D0 pass on tok/s | M2_NOTES.md §1 |
+| 2026-12-22 | 83323cb | 1.7 → 1.6 | bench kernels, `bench`'s own prompt, T = 0, K = 0, a sync after every launch | K03 187.7 GB/s, K06 165.8 GB/s, K13 221.6 GB/s, 17.12 ms a step | M2_NOTES.md §1, §9 |
+| 2026-12-22 | 83323cb | 1.6 | bench kernels, the baseline's c1 prompt, T = 0, K = 2, a sync after every launch | K03 182.1 GB/s, K06 191.7 GB/s, K08 191.6 GB/s, K13 201.5 GB/s, 22.27 ms a step | M2_NOTES.md §9 |
+| 2026-12-22 | 83323cb | 2.4 → 2.2 | bench prefill, median of 4 | 5,960 tokens in 1.624 s (1.618–1.630), 8,139 tokens in 2.235 s (2.226–2.240), G-P1 pass, G-P2 pass | M2_NOTES.md §1 |
+| 2026-12-22 | 83323cb | 2.0 → 2.0 | prod-bench decode, prod-bench's bench prompt, 256 tokens, T = 0, K = 2 at c1 and 1 at c4 and c8, 5 warm passes | c1: 113.06 tok/s incl. TTFT, 114.46 decode, ITL p50 17.99 ms, TTFT p50 36.4 ms; c4: 318.71 tok/s incl. TTFT, 321.93 decode, ITL p50 20.64 ms, TTFT p50 54.8 ms; c8: 505.06 tok/s incl. TTFT, 509.69 decode, ITL p50 25.98 ms, TTFT p50 55.4 ms | M2_NOTES.md §10 |
+| 2026-12-22 | 83323cb | 2.0 → 1.7 | prod-bench decode, prod-bench's bench prompt, 256 tokens, T = 0, K = 1, --max-concurrency 16, 5 warm passes | c16: 523.50 tok/s incl. TTFT, 525.58 decode, ITL p50 50.23 ms, TTFT p50 126.6 ms | M2_NOTES.md §10 |
+| 2026-12-22 | 83323cb | 1.6 → 1.7 | prod-bench decode, prod-bench's bench prompt, 256 tokens, T = 0.6, K = 2 at c1 and 1 at c4 and c8, 5 warm passes | c1: 107.90 tok/s incl. TTFT, 109.14 decode, ITL p50 18.06 ms, TTFT p50 36.1 ms; c4: 314.05 tok/s incl. TTFT, 317.26 decode, ITL p50 20.75 ms, TTFT p50 65.4 ms; c8: 499.66 tok/s incl. TTFT, 504.48 decode, ITL p50 26.04 ms, TTFT p50 80.0 ms | M2_NOTES.md §10 |
+| 2026-12-22 | 83323cb | 1.7 → 1.7 | prod-bench decode, suite prompts, 256 tokens, T = 0, K = 2 at c1 and 1 at c4 and c8, 5 warm passes | c1: 117.54 tok/s incl. TTFT, 119.02 decode, ITL p50 17.99 ms, TTFT p50 35.3 ms; c4: 250.07 tok/s incl. TTFT, 252.03 decode, ITL p50 26.30 ms, TTFT p50 59.6 ms; c8: 345.65 tok/s incl. TTFT, 347.92 decode, ITL p50 38.29 ms, TTFT p50 88.7 ms | M2_NOTES.md §10 |
+| 2026-12-22 | 83323cb | 1.9 → 1.5 | prod-bench decode, suite prompts, each twice, 256 tokens, T = 0, K = 1, --max-concurrency 16, 5 warm passes | c16: 380.36 tok/s incl. TTFT, 381.09 decode, ITL p50 70.31 ms, TTFT p50 127.6 ms | M2_NOTES.md §10 |
+| 2026-12-22 | 83323cb | 1.7 → 1.7 | prod-bench decode, suite prompts, 256 tokens, T = 0.6, K = 2 at c1 and 1 at c4 and c8, 5 warm passes | c1: 108.40 tok/s incl. TTFT, 109.66 decode, ITL p50 17.98 ms, TTFT p50 36.0 ms; c4: 248.02 tok/s incl. TTFT, 249.81 decode, ITL p50 26.26 ms, TTFT p50 57.6 ms; c8: 341.76 tok/s incl. TTFT, 343.92 decode, ITL p50 38.24 ms, TTFT p50 87.3 ms | M2_NOTES.md §10 |
+| 2026-12-22 | 419038a | 2.0 → 1.9 | prod-bench decode, prod-bench's bench prompt, 256 tokens, T = 0, K = 2 at c1 and 1 at c4 and c8, 5 warm passes, in turn with 83323cb | c1: 112.11 tok/s incl. TTFT, 113.48 decode, ITL p50 18.15 ms, TTFT p50 36.4 ms; c4: 283.05 tok/s incl. TTFT, 285.80 decode, ITL p50 23.17 ms, TTFT p50 71.8 ms; c8: 376.49 tok/s incl. TTFT, 379.61 decode, ITL p50 34.96 ms, TTFT p50 95.0 ms | M2_NOTES.md §10, `end-base-bench.md` |
+| 2026-12-22 | 419038a | 2.0 → 1.8 | prod-bench decode, suite prompts, 256 tokens, T = 0, K = 2 at c1 and 1 at c4 and c8, 5 warm passes, in turn with 83323cb | c1: 116.63 tok/s incl. TTFT, 118.13 decode, ITL p50 18.12 ms, TTFT p50 36.4 ms; c4: 240.99 tok/s incl. TTFT, 242.90 decode, ITL p50 27.18 ms, TTFT p50 73.2 ms; c8: 315.85 tok/s incl. TTFT, 318.14 decode, ITL p50 41.77 ms, TTFT p50 105.3 ms | M2_NOTES.md §10, `end-base-suite.md` |
+| 2026-12-22 | 419038a | 1.9–2.9 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 2, 4 runs of 3 warm passes in turn with 83323cb | 117.06 tok/s incl. TTFT (116.57–117.50), 117.50 decode, ITL p50 18.09 ms (18.04–18.17), TTFT 16.2 ms, 2.12 tokens a step | `endc1.txt` |
+| 2026-12-22 | 83323cb | 1.9–2.5 | bench decode, the baseline's c1 prompt, 256 tokens, T = 0, K = 2, 4 runs of 3 warm passes in turn with 419038a | 118.02 tok/s incl. TTFT (117.83–118.17), 118.41 decode, ITL p50 17.96 ms (17.90–17.98), TTFT 16.1 ms, 2.12 tokens a step | `endc1.txt` |
+| 2026-12-22 | 419038a | 2.0–2.1 | serve, c4, suite prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with 83323cb | 246.80 tok/s decode (246.49–247.26), 242.25 incl. TTFT, ITL p50 27.06 ms (26.94–27.13) | `end48.s` |
+| 2026-12-22 | 83323cb | 1.7–2.0 | serve, c4, suite prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with 419038a | 258.65 tok/s decode (257.07–258.67), 254.17 incl. TTFT, ITL p50 25.90 ms (25.87–26.05) | `end48.s` |
+| 2026-12-22 | 419038a | 1.8–2.0 | serve, c8, suite prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with 83323cb | 325.81 tok/s decode (325.41–327.76), 320.86 incl. TTFT, ITL p50 41.33 ms (41.04–41.34) | `end48.s` |
+| 2026-12-22 | 83323cb | 1.8–2.5 | serve, c8, suite prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with 419038a | 362.31 tok/s decode (361.67–363.49), 356.73 incl. TTFT, ITL p50 37.13 ms (37.05–37.30) | `end48.s` |
+| 2026-12-22 | 419038a | 2.6–3.0 | serve, c8, suite prompts, 128 tokens, --mtp-full-batch 8 (24 rows), T = 0, K = 2, 3 runs in turn with 83323cb | 305.63 tok/s decode (305.08–307.86), 301.23 incl. TTFT, ITL p50 54.33 ms (53.87–54.36) | `end24.s` |
+| 2026-12-22 | 83323cb | 2.4–2.7 | serve, c8, suite prompts, 128 tokens, --mtp-full-batch 8 (24 rows), T = 0, K = 2, 3 runs in turn with 419038a | 347.20 tok/s decode (346.85–347.42), 342.57 incl. TTFT, ITL p50 47.82 ms (47.79–47.88) | `end24.s` |
+| 2026-12-22 | 419038a | 1.7–2.0 | serve, c16, 16 distinct prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with 83323cb | 329.31 tok/s decode (318.22–330.01), 328.19 incl. TTFT, ITL p50 82.05 ms (81.85–83.01) | `end16.s` |
+| 2026-12-22 | 83323cb | 1.8–2.5 | serve, c16, 16 distinct prompts, 128 tokens, T = 0, K = 1, 3 runs in turn with 419038a | 366.04 tok/s decode (362.37–366.49), 364.75 incl. TTFT, ITL p50 74.36 ms (74.12–75.06) | `end16.s` |
+| 2026-12-22 | 83323cb | 1.4 → 2.4 | bench exactness, K = 7, T = 0, LM head in full, draft head screened, 256 tokens a prompt | 32 of 32 prompts identical to K = 0, 8,192 tokens, 2.196 tokens a step | MEASURED.md, final verification of 83323cb |
+| 2026-12-22 | 83323cb | 2.8 → 2.3 | prod-bench decode, prod-bench's bench prompt, 256 tokens, T = 0, K = 2 at c1 and 1 at c4 and c8, 5 warm passes, a second time | c1: 113.21 tok/s incl. TTFT, 114.59 decode, ITL p50 17.96 ms, TTFT p50 36.2 ms; c4: 318.31 tok/s incl. TTFT, 321.65 decode, ITL p50 20.61 ms, TTFT p50 58.1 ms; c8: 506.43 tok/s incl. TTFT, 511.41 decode, ITL p50 25.90 ms, TTFT p50 80.2 ms | MEASURED.md, final verification of 83323cb, `fin1-bench.md` |
+| 2026-12-22 | 83323cb | 2.2 → 1.8 | prod-bench decode, suite prompts, 256 tokens, T = 0, K = 2 at c1 and 1 at c4 and c8, 5 warm passes, a second time | c1: 118.00 tok/s incl. TTFT, 119.50 decode, ITL p50 17.93 ms, TTFT p50 35.7 ms; c4: 251.84 tok/s incl. TTFT, 253.73 decode, ITL p50 26.11 ms, TTFT p50 57.0 ms; c8: 347.49 tok/s incl. TTFT, 349.76 decode, ITL p50 38.06 ms, TTFT p50 88.8 ms | MEASURED.md, final verification of 83323cb, `fin1-suite.md` |

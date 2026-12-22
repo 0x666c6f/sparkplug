@@ -20,6 +20,8 @@ All notable changes to this project are documented in this file. The format is b
 - `--expert-ring` sends the experts' hidden activations of a prefill pass through a ring that fits the L2 cache: 622 MiB
   less scratch memory, and the same tokens. It is off by default until its order in memory has been reviewed, and has
   not run on a GPU yet ([docs/P4_P5_SPECS.md](docs/P4_P5_SPECS.md)).
+- [docs/PERF_LEDGER.md](docs/PERF_LEDGER.md) lists what was measured, each number with its commit and the load of the
+  machine. `tools/prod_bench/ledger.py` makes a row from a report.
 
 ### Changed
 
