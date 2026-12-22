@@ -52,7 +52,7 @@ impl Rng {
 }
 
 /// Replays the random histories `0..count` on up to four threads and panics with the first one that
-/// fails. A history is a function of its seed: `SPARKPLUG_SSD_SEED=n` replays that one alone, and
+/// fails. `SPARKPLUG_SSD_SEED=n` replays the history of that seed alone, and
 /// `SPARKPLUG_SSD_HISTORIES=n` changes how many there are. Returns how many were replayed.
 pub fn replay_histories(count: u64, replay: impl Fn(u64) -> Result<(), String> + Sync) -> u64 {
     let var = |name: &str| std::env::var(name).ok().map(|v| v.parse::<u64>().unwrap_or_else(|_| panic!("{name}={v} is not a number")));

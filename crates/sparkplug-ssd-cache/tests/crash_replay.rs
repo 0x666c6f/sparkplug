@@ -26,8 +26,12 @@
 //! "Everything" is every record that leads to a restore point. KV strips whose GDP checkpoint was
 //! dropped as corrupt lead nowhere; they stay only while a reader holds them.
 //!
-//! A history is a function of its seed. A failure prints the seed and what was done;
-//! `SPARKPLUG_SSD_SEED=n` runs that history alone, `SPARKPLUG_SSD_HISTORIES=n` runs more of them.
+//! A history is a function of its seed, but for one race: a restore that finds damage wakes the
+//! writer before it lets go of the path, so the damage is deleted in one step or in two, and what
+//! comes after may differ. On a busy machine that was one history in 20,000.
+//!
+//! A failure prints the seed and what was done; `SPARKPLUG_SSD_SEED=n` runs that history alone,
+//! `SPARKPLUG_SSD_HISTORIES=n` runs more of them.
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
