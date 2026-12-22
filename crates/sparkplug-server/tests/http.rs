@@ -12,7 +12,7 @@ use common::*;
 use serde_json::{json, Value};
 use sparkplug_core::backend::KernelCall;
 use sparkplug_core::engine::request::Usage;
-use sparkplug_core::engine::{FinishReason, Timings};
+use sparkplug_core::engine::{FinishReason, KPolicy, Timings};
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::testing::CallFilter;
 use sparkplug_core::{Engine, Event, GenerateRequest, Generation, Health, Rejected, StreamDecoder, Tokenizer};
@@ -436,6 +436,17 @@ async fn models_lists_every_served_name_for_the_same_artifact() {
         let x = &m["x_sparkplug"];
         assert_eq!((x["arch"].as_str(), x["recipe"].as_str(), x["artifact_uuid"].as_str()), (Some("tiny_fixture"), Some("w25-int4-mxfp8"), Some("3f9a1c2e")));
         assert_eq!((x["mtp_k"].as_u64(), x["residency"].as_str(), x["max_concurrency"].as_u64()), (Some(0), Some("host"), Some(2)));
+    }
+}
+
+/// The engine picks the K of every step, unless it drafts nothing or was told to keep to one.
+#[tokio::test]
+async fn models_say_who_picks_k() {
+    for (k, k_policy, said) in [(2, KPolicy::default(), json!("auto")), (2, KPolicy::Fixed, json!(2)), (0, KPolicy::default(), json!(0))] {
+        let rig = real(ServerConfig { mtp_k: k, ..server_config() }, EngineOptions { k, k_policy, ..Default::default() });
+        let (_, _, body) = call(&rig.app, get("/v1/models/spark")).await;
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["x_sparkplug"]["mtp_k"], said, "K = {k}, {k_policy:?}");
     }
 }
 

@@ -12,7 +12,7 @@ use axum::http::StatusCode;
 use common::*;
 use serde_json::{json, Value};
 use sparkplug_core::engine::request::Usage;
-use sparkplug_core::engine::{Event, FinishReason, HostDrafter, HostDrafterFactory, Timings};
+use sparkplug_core::engine::{Event, FinishReason, HostDrafter, HostDrafterFactory, Predicted, Timings};
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::{CachePolicy, EngineError, Rejected};
 use sparkplug_server::{Grammar, ReasoningField, ServerConfig, StreamGranularity};
@@ -414,7 +414,7 @@ async fn a20_a_plain_answer_has_the_documented_shape_and_usage() {
     assert_eq!(
         v["usage"],
         json!({"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion,
-               "prompt_tokens_details": {"cached_tokens": 64}, "completion_tokens_details": {"reasoning_tokens": 0}})
+               "prompt_tokens_details": {"cached_tokens": 64}, "completion_tokens_details": details(0)})
     );
     // The other served name is echoed too.
     rig.say(script);
@@ -817,7 +817,7 @@ async fn a31_include_usage_adds_one_usage_chunk_before_done() {
     assert_eq!(
         last["usage"],
         json!({"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion,
-               "prompt_tokens_details": {"cached_tokens": 128}, "completion_tokens_details": {"reasoning_tokens": rig.ids(&["Hm."]).len() as u64 + 2}})
+               "prompt_tokens_details": {"cached_tokens": 128}, "completion_tokens_details": details(rig.ids(&["Hm."]).len() + 2)})
     );
     // The chunk before it is the finish chunk.
     assert_eq!(chunks[chunks.len() - 2]["choices"][0]["finish_reason"], "stop");
@@ -1188,7 +1188,7 @@ async fn a50_n_choices_are_n_answers_to_one_prompt() {
     assert_eq!(
         v["usage"],
         json!({"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion,
-               "prompt_tokens_details": {"cached_tokens": 64}, "completion_tokens_details": {"reasoning_tokens": rig.ids(&["Hm"]).len() + 2}})
+               "prompt_tokens_details": {"cached_tokens": 64}, "completion_tokens_details": details(rig.ids(&["Hm"]).len() + 2)})
     );
     // Three requests to the engine, which differ in their seeds only: the first has the client's.
     assert_eq!(requests.len(), 3);
@@ -1527,6 +1527,31 @@ async fn a61_a_prediction_changes_no_answer() {
     }
 }
 
+/// `usage` says how much of a prediction the answer had, as the engine reports it for each choice. Of an
+/// answer the server ends itself nobody knows.
+#[tokio::test]
+async fn a63_usage_says_what_came_of_a_prediction() {
+    let rig = scripted(server_config());
+    let said = |v: &Value| {
+        let details = &v["usage"]["completion_tokens_details"];
+        (details["accepted_prediction_tokens"].as_u64(), details["rejected_prediction_tokens"].as_u64(), v["usage"]["completion_tokens"].as_u64())
+    };
+    let predicted = r#""prediction": {"type": "content", "content": "fn main() {}"}"#;
+    let steps = || rig.steps(&[&["fn", " main"], &["</s>"]]);
+    let completion = steps().iter().map(Vec::len).sum::<usize>() as u64;
+    for (accepted, rejected) in [(5, 2), (4, 0)] {
+        rig.source.script_predicted(steps(), accepted, rejected);
+    }
+    let v = rig.complete(&body(&format!(r#"{predicted}, "n": 2"#))).await;
+    assert_eq!(said(&v), (Some(9), Some(2), Some(2 * completion)), "of both choices, and none of them tokens that count twice");
+    rig.source.script_predicted(steps(), 5, 2);
+    let events = rig.stream(&body(&format!(r#"{predicted}, "stream": true, "stream_options": {{"include_usage": true}}"#))).await;
+    assert_eq!(said(chunks_of(&events).last().unwrap()), (Some(5), Some(2), Some(completion)));
+    rig.source.script_predicted(steps(), 5, 2);
+    let v = rig.complete(&body(&format!(r#"{predicted}, "stop": "main""#))).await;
+    assert_eq!((said(&v).0, said(&v).1, finish(&v)), (Some(0), Some(0), "stop"));
+}
+
 /// What the engine's drafters are told to expect.
 struct Told(Arc<Mutex<Vec<Vec<TokenId>>>>);
 
@@ -1540,9 +1565,13 @@ impl HostDrafter for Told {
         0
     }
     fn observe(&mut self, _: usize, _: usize, _: bool) {}
+    fn predicted(&self) -> Predicted {
+        Predicted { accepted: 3, rejected: 4 }
+    }
 }
 
-/// The engine itself passes it on, for each choice: from the body of a request to its drafter.
+/// The engine itself passes it on, for each choice: from the body of a request to its drafter, and what that
+/// says of it back to the client.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a62_the_engine_tells_its_drafter_what_a_request_predicts() {
     let told = Arc::new(Mutex::new(vec![]));
@@ -1551,8 +1580,9 @@ async fn a62_the_engine_tells_its_drafter_what_a_request_predicts() {
     let rig = real(server_config(), EngineOptions { host: Some(host), ..Default::default() });
     rig.complete(&body(r#""max_tokens": 2"#)).await;
     assert!(told.lock().unwrap().is_empty(), "a request that predicts nothing");
-    rig.complete(&body(r#""max_tokens": 2, "n": 2, "prediction": {"type": "content", "content": "fn main() {}"}"#)).await;
+    let v = rig.complete(&body(r#""max_tokens": 2, "n": 2, "prediction": {"type": "content", "content": "fn main() {}"}"#)).await;
     assert_eq!(*told.lock().unwrap(), vec![rig.tok_text("fn main() {}"); 2]);
+    assert_eq!(v["usage"]["completion_tokens_details"], json!({"reasoning_tokens": 0, "accepted_prediction_tokens": 6, "rejected_prediction_tokens": 8}));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1587,7 +1617,7 @@ async fn a70_a_model_is_served_in_its_own_chat_format() {
         assert_eq!(
             v["usage"],
             json!({"prompt_tokens": asked.prompt.len(), "completion_tokens": tokens, "total_tokens": asked.prompt.len() + tokens,
-                   "prompt_tokens_details": {"cached_tokens": 0}, "completion_tokens_details": {"reasoning_tokens": reasoning}}),
+                   "prompt_tokens_details": {"cached_tokens": 0}, "completion_tokens_details": details(reasoning)}),
             "{grammar:?}"
         );
         // Either end token ends the answer: what comes after it is not part of it.

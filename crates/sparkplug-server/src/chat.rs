@@ -17,7 +17,7 @@ use axum::extract::{FromRequest, Request};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use sparkplug_core::engine::request::RequestState;
-use sparkplug_core::engine::{Event, FinishReason, GenerateRequest, Generation, TokenLogprobs};
+use sparkplug_core::engine::{Event, FinishReason, GenerateRequest, Generation, Predicted, TokenLogprobs};
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::telemetry::TraceContext;
 use sparkplug_core::{CachePolicy, EngineError, Health, Rejected, Tokenizer};
@@ -467,16 +467,24 @@ pub(crate) struct UsageOut {
     pub completion: u32,
     pub cached: u32,
     pub reasoning: u32,
+    /// The tokens of the prediction that the answer has, which `completion` counts, and the others, which it
+    /// does not.
+    pub prediction: Predicted,
 }
 
 impl UsageOut {
     pub fn json(&self) -> Json {
+        let details = Json::object([
+            ("reasoning_tokens", self.reasoning.into()),
+            ("accepted_prediction_tokens", self.prediction.accepted.into()),
+            ("rejected_prediction_tokens", self.prediction.rejected.into()),
+        ]);
         Json::object([
             ("prompt_tokens", self.prompt.into()),
             ("completion_tokens", self.completion.into()),
             ("total_tokens", (self.prompt as u64 + self.completion as u64).into()),
             ("prompt_tokens_details", Json::object([("cached_tokens", self.cached.into())])),
-            ("completion_tokens_details", Json::object([("reasoning_tokens", self.reasoning.into())])),
+            ("completion_tokens_details", details),
         ])
     }
 }
@@ -556,6 +564,8 @@ pub(crate) struct Choice {
     begun: bool,
     prompt_tokens: u32,
     cached_tokens: u32,
+    /// What came of the request's prediction. The engine says so with its last event.
+    prediction: Predicted,
     /// `finish_reason`, once it is complete.
     pub finish: Option<&'static str>,
     /// Whether it ends where its budget, or the context, did.
@@ -767,8 +777,10 @@ impl Run {
                 Ok(if turn.cut.is_some() { self.end(i, None) } else { Step::Went })
             }
             Some(Event::Finished { reason: FinishReason::Cancelled, .. }) => Err(self.fail(Outcome::Cancelled, ApiError::shutting_down())),
-            Some(Event::Finished { reason, .. }) => {
-                self.choices[i].turn.finish(reason == FinishReason::Stop, out);
+            Some(Event::Finished { reason, usage, .. }) => {
+                let choice = &mut self.choices[i];
+                choice.prediction = Predicted { accepted: usage.accepted_prediction_tokens, rejected: usage.rejected_prediction_tokens };
+                choice.turn.finish(reason == FinishReason::Stop, out);
                 Ok(self.end(i, Some(reason)))
             }
             Some(Event::Failed(e)) => {
@@ -816,11 +828,13 @@ impl Run {
     pub fn usage(&self) -> UsageOut {
         let prompts = || self.choices.iter().step_by(self.n);
         let turns = || self.choices.iter().map(|c| &c.turn);
+        let predictions = || self.choices.iter().map(|c| c.prediction);
         UsageOut {
             prompt: prompts().map(|c| c.prompt_tokens).sum(),
             cached: prompts().map(|c| c.cached_tokens).sum(),
             completion: turns().map(|t| t.consumed).sum(),
             reasoning: turns().map(Turn::reasoning_tokens).sum(),
+            prediction: Predicted { accepted: predictions().map(|p| p.accepted).sum(), rejected: predictions().map(|p| p.rejected).sum() },
         }
     }
 
@@ -1039,7 +1053,19 @@ async fn start<S: Shape>(s: &AppState, caller: Option<TraceContext>, asked: Aske
     let choice = |prompt: &GenerateRequest, seed: u64| {
         let (turn, first) = Turn::new(s, &reading, prompt, seed);
         let prompt_tokens = prompt.prompt.len() as u32;
-        Choice { turn, first, stage: Stage::Waiting, begun: false, prompt_tokens, cached_tokens: 0, finish: None, cut_short: false, last_delta: None }
+        let prediction = Predicted::default();
+        Choice {
+            turn,
+            first,
+            stage: Stage::Waiting,
+            begun: false,
+            prompt_tokens,
+            cached_tokens: 0,
+            prediction,
+            finish: None,
+            cut_short: false,
+            last_delta: None,
+        }
     };
     let choices: Vec<Choice> = prompts.iter().flat_map(|p| std::iter::repeat_n(p, n)).map(|p| choice(p, next_random(&mut ids))).collect();
     let t_submit = Instant::now();
@@ -1438,10 +1464,10 @@ mod tests {
 
     #[test]
     fn usage_adds_up_and_carries_the_details() {
-        let u = UsageOut { prompt: 5_633, completion: 256, cached: 5_632, reasoning: 120 };
+        let u = UsageOut { prompt: 5_633, completion: 256, cached: 5_632, reasoning: 120, prediction: Predicted { accepted: 96, rejected: 7 } };
         assert_eq!(
             u.json().compact(),
-            r#"{"prompt_tokens":5633,"completion_tokens":256,"total_tokens":5889,"prompt_tokens_details":{"cached_tokens":5632},"completion_tokens_details":{"reasoning_tokens":120}}"#
+            r#"{"prompt_tokens":5633,"completion_tokens":256,"total_tokens":5889,"prompt_tokens_details":{"cached_tokens":5632},"completion_tokens_details":{"reasoning_tokens":120,"accepted_prediction_tokens":96,"rejected_prediction_tokens":7}}"#
         );
     }
 

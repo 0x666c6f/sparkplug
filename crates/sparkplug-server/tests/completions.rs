@@ -56,7 +56,7 @@ async fn the_answer_has_the_shape_of_the_older_endpoint() {
             "id": id, "object": "text_completion", "created": v["created"], "model": "spark", "system_fingerprint": "spk-3f9a1c2e",
             "choices": [{"index": 0, "text": " jumps over", "logprobs": null, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": prompt.len(), "completion_tokens": completion, "total_tokens": prompt.len() + completion,
-                      "prompt_tokens_details": {"cached_tokens": 2}, "completion_tokens_details": {"reasoning_tokens": 0}},
+                      "prompt_tokens_details": {"cached_tokens": 2}, "completion_tokens_details": details(0)},
         })
     );
     // The text behind the token every text begins with: no roles, no settings, no template.

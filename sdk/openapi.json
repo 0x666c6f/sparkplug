@@ -1888,6 +1888,16 @@
               "reasoning_tokens": {
                 "type": "integer",
                 "minimum": 0
+              },
+              "accepted_prediction_tokens": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Tokens of the request's `prediction` that the answer has."
+              },
+              "rejected_prediction_tokens": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "The other tokens of the `prediction`. They are not among `completion_tokens`."
               }
             }
           }

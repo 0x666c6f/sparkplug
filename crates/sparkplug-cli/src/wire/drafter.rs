@@ -131,12 +131,6 @@ impl DraftArgs {
     }
 }
 
-/// The K every step runs at, as reports and `/v1/models` state it; `None` where the engine picks it.
-/// `mtp_k` is what the engine makes of `--mtp-k`.
-pub fn stated_k(cfg: &EngineConfig, mtp_k: u8) -> Option<u8> {
-    (mtp_k == 0 || cfg.k_policy == KPolicy::Fixed).then_some(mtp_k)
-}
-
 /// The numbers of a line by their names on the command line.
 fn by_name(line: &mut CostLine) -> [(&'static str, &mut f64); 6] {
     let CostLine { pass_ms, row_ms, batch_ms, entry_ms, draft_ms, draft_entry_ms } = line;
@@ -282,11 +276,5 @@ mod tests {
             let again = given(&d.argv().iter().map(String::as_str).collect::<Vec<_>>()).unwrap();
             assert_eq!(format!("{again:?}"), format!("{d:?}"));
         }
-    }
-
-    #[test]
-    fn a_k_is_stated_where_it_is_one() {
-        let of = |rule, k| stated_k(&configured(&DraftArgs { k_policy: Some(rule), ..DraftArgs::none() }, KPolicyArg::Auto), k);
-        assert_eq!([of(KPolicyArg::Fixed, 2), of(KPolicyArg::Auto, 0), of(KPolicyArg::Auto, 2)], [Some(2), Some(0), None]);
     }
 }

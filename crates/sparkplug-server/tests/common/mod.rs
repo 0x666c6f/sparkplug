@@ -15,7 +15,8 @@ use serde_json::{json, Value};
 use sparkplug_core::backend::{Backend, KernelCall};
 use sparkplug_core::engine::request::{TokenLogprobs, Usage};
 use sparkplug_core::engine::{
-    Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, Generation, HeadConfig, HostDrafterFactory, RouterConfig, Timings,
+    Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, Generation, HeadConfig, HostDrafterFactory, KPolicy, Predicted, RouterConfig,
+    Timings,
 };
 use sparkplug_core::ids::{RecipeId, TokenId};
 use sparkplug_core::reference::ReferenceBackend;
@@ -47,11 +48,25 @@ pub struct EngineOptions {
     pub after: Option<AfterLaunch>,
     /// A host drafter (`Engine::open_with_drafter`).
     pub host: Option<HostDrafterFactory>,
+    /// The K of a request that names none, and who picks another for its steps.
+    pub k: u8,
+    pub k_policy: KPolicy,
 }
 
 impl Default for EngineOptions {
     fn default() -> Self {
-        EngineOptions { slots: 2, max_context: 1024, max_concurrency: 2, queue_capacity: 8, pause_on: None, fail_on: None, after: None, host: None }
+        EngineOptions {
+            slots: 2,
+            max_context: 1024,
+            max_concurrency: 2,
+            queue_capacity: 8,
+            pause_on: None,
+            fail_on: None,
+            after: None,
+            host: None,
+            k: 0,
+            k_policy: KPolicy::default(),
+        }
     }
 }
 
@@ -85,13 +100,14 @@ pub fn engine(o: EngineOptions) -> (Arc<Engine>, Tekken, Gate) {
     }
     let gate = backend.gate.clone();
     let backend: Box<dyn Backend> = Box::new(backend);
-    // K = 0 and the full head: these tests are about the HTTP contract of exact decode; the
-    // drafter and the screen have their own (sparkplug-models/tests).
+    // The full head, and K = 0 unless a test says otherwise: these tests are about the HTTP contract of
+    // exact decode; the drafter and the screen have their own (sparkplug-models/tests).
     let cfg = EngineConfig {
         max_context: o.max_context,
         max_concurrency: o.max_concurrency,
         queue_capacity: o.queue_capacity,
-        default_k: 0,
+        default_k: o.k,
+        k_policy: o.k_policy,
         head: HeadConfig { screen: false, ..Default::default() },
         ..Default::default()
     };
@@ -110,6 +126,8 @@ pub struct Script {
     pub steps: Vec<Vec<TokenId>>,
     /// Reported as restored from the prefix cache.
     pub cached_tokens: u32,
+    /// Reported of the request's prediction.
+    pub predicted: Predicted,
 }
 
 /// A token source that plays scripts with the engine's rules: it stops after the EOS, at
@@ -136,7 +154,7 @@ impl Scripted {
             eos,
             vocab,
             scripts: Mutex::default(),
-            usual: Mutex::new(Script { steps: vec![vec![eos]], cached_tokens: 0 }),
+            usual: Mutex::new(Script { steps: vec![vec![eos]], ..Default::default() }),
             requests: Mutex::default(),
             predictions: Mutex::default(),
             reject: Mutex::default(),
@@ -148,7 +166,7 @@ impl Scripted {
 
     /// Queues the script of the next request.
     pub fn script(&self, steps: Vec<Vec<TokenId>>) {
-        self.scripts.lock().unwrap().push_back(Script { steps, cached_tokens: 0 });
+        self.scripts.lock().unwrap().push_back(Script { steps, ..Default::default() });
     }
 
     /// The script of every request for which none is queued: without it the model says nothing.
@@ -157,7 +175,13 @@ impl Scripted {
     }
 
     pub fn script_cached(&self, steps: Vec<Vec<TokenId>>, cached_tokens: u32) {
-        self.scripts.lock().unwrap().push_back(Script { steps, cached_tokens });
+        self.scripts.lock().unwrap().push_back(Script { steps, cached_tokens, ..Default::default() });
+    }
+
+    /// [`script`](Self::script), for a request whose prediction had so many tokens of the answer, and so
+    /// many others.
+    pub fn script_predicted(&self, steps: Vec<Vec<TokenId>>, accepted: u32, rejected: u32) {
+        self.scripts.lock().unwrap().push_back(Script { steps, predicted: Predicted { accepted, rejected }, ..Default::default() });
     }
 
     /// The next submission is refused.
@@ -242,7 +266,13 @@ impl Scripted {
                 break 'steps;
             }
         }
-        let usage = Usage { prompt_tokens, completion_tokens: emitted, cached_tokens: script.cached_tokens, ..Usage::default() };
+        let usage = Usage {
+            prompt_tokens,
+            completion_tokens: emitted,
+            cached_tokens: script.cached_tokens,
+            accepted_prediction_tokens: script.predicted.accepted,
+            rejected_prediction_tokens: script.predicted.rejected,
+        };
         send(Event::Finished { reason, usage, timings: Timings::default() });
     }
 }
@@ -686,6 +716,11 @@ pub fn sse_events(body: &str) -> Vec<SseEvent> {
             }
         })
         .collect()
+}
+
+/// `completion_tokens_details` of an answer with so many tokens of reasoning, where nothing was predicted.
+pub fn details(reasoning: usize) -> Value {
+    json!({"reasoning_tokens": reasoning, "accepted_prediction_tokens": 0, "rejected_prediction_tokens": 0})
 }
 
 /// The JSON events of a stream that ended properly with `[DONE]`.

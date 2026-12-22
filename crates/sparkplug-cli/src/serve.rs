@@ -26,7 +26,7 @@ use crate::fail::{leave, say, Fail, Result, DEVICE_FAULT, IO, OK, UNCLASSIFIED, 
 use crate::memory;
 use crate::model::{self, Loaded, PoolArgs};
 use crate::selfcheck;
-use crate::wire::drafter::{stated_k, KPolicyArg};
+use crate::wire::drafter::KPolicyArg;
 use crate::wire::telemetry::{export_traces, EXPORT_GRACE};
 
 /// Connections the kernel completes before the server accepts them.
@@ -345,7 +345,7 @@ pub fn run(a: ServeArgs) -> Result<u8> {
     let cfg = ServerConfig {
         artifact_uuid: m.uuid_hex.clone(),
         residency: m.residency.into(),
-        mtp_k: stated_k(m.engine.config(), m.engine.info().effective_k(a.engine.mtp_k)),
+        mtp_k: m.engine.info().effective_k(a.engine.mtp_k),
         format: chat_format::of(m.artifact()),
         end_tokens: chat_format::end_tokens(m.artifact()),
         ..cfg
