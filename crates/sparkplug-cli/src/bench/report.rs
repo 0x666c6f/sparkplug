@@ -194,7 +194,7 @@ impl Gate {
         format!("gate {} ({}): {tail}", self.id, self.title)
     }
 
-    fn to_json(&self, suite: &str) -> Value {
+    pub fn to_json(&self, suite: &str) -> Value {
         json!({
             "id": self.id, "suite": suite, "title": self.title, "verdict": self.verdict().name(),
             "why": self.why().map(|w| w.text()),

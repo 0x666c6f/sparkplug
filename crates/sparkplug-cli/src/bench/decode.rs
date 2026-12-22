@@ -13,7 +13,7 @@
 //! K nor its model), is measured and not judged.
 //!
 //! G-D0 has two halves. This suite measures its rate and never its kernel bandwidths, so it can fail
-//! the gate and not pass it.
+//! the gate and not pass it: `bench --suite kernels --gate` runs both ([`kernels_gate`]).
 use serde_json::{json, Map, Value};
 use sparkplug_core::telemetry::Quantiles;
 use sparkplug_core::tokenizer::Tokenizer;
@@ -29,10 +29,14 @@ const G_D0_TOK_S: f64 = 60.0;
 const G_D0_GB_S: f64 = 200.0;
 const G_D1_TOK_S: f64 = 110.0;
 const G_D2_TOK_S: f64 = 79.74;
+/// The kernel families whose bandwidth G-D0 names: the linears, the routed experts, the heads.
+const G_D0_FAMILIES: [&str; 3] = ["K03", "K06", "K13"];
 /// The protocol the three share: what the suite runs unless it is told otherwise.
 const GATE_WARM_PASSES: u32 = 5;
 const GATE_MAX_TOKENS: u32 = 256;
 const GATE_SEEDS: [u64; 5] = [42, 43, 44, 45, 46];
+/// G-D0's criterion on the rate, whichever suite judges it.
+const G_D0_RATE: &str = "decode-only tok/s, warm mean";
 
 /// The prompt a gate is measured on, by its fingerprint: how many drafts a prompt gets accepted
 /// moves the rate by a quarter, so a rate on another prompt is not the gate's.
@@ -200,6 +204,31 @@ impl GatePrompt {
     }
 }
 
+/// G-D0 as `bench --suite kernels` judges it: `gb_s` is the bandwidth of each family's launches while
+/// decoding, `decode` the decode suite run for the gate's rate, if it was.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub fn kernels_gate(a: &BenchArgs, info: &TargetInfo, k: u8, prompt: &str, gb_s: &[(&str, f64)], decode: Option<&Section>) -> Gate {
+    let mut off = vec![];
+    if k != 0 || a.temperature != 0.0 {
+        off.push(format!("the gate is K = 0 at temperature 0 (--mtp-k 0), this profile K = {k} at {}", a.temperature));
+    }
+    if a.max_tokens != GATE_MAX_TOKENS {
+        off.push(format!("the gate decodes {GATE_MAX_TOKENS} tokens, this profile {}", a.max_tokens));
+    }
+    off.extend(off_g_d0(a, prompt));
+    let why = withheld(info.unjudged(), off);
+    let bandwidth = G_D0_FAMILIES.iter().map(|f| {
+        let measured = gb_s.iter().find(|(family, _)| family == f).map(|x| x.1);
+        let missing = measured.is_none().then(|| Why::Protocol(format!("no launch of {f} was profiled")));
+        Criterion::new(format!("{f} while decoding"), measured.unwrap_or(f64::NAN), Cmp::AtLeast, G_D0_GB_S, "GB/s").withheld(why.clone().or(missing))
+    });
+    let rate = decode.and_then(|s| s.gates.iter().find(|g| g.id == "G-D0")).and_then(|g| g.criteria.first()).cloned().unwrap_or_else(|| {
+        let not_run = Why::Protocol("the decode suite measures its rate, and --gate runs both".into());
+        Criterion::new(G_D0_RATE, f64::NAN, Cmp::AtLeast, G_D0_TOK_S, "").withheld(Some(why.clone().unwrap_or(not_run)))
+    });
+    g_d0(rate, bandwidth.collect())
+}
+
 /// A run as its gates see it.
 struct Ran<'a> {
     a: &'a BenchArgs,
@@ -263,9 +292,8 @@ impl Ran<'_> {
                 off.push("the gate launches every step kernel by kernel (--precapture none), and this run replayed step graphs".into());
             }
         }
-        let rate =
-            Criterion::new("decode-only tok/s, warm mean", self.decode_tok_s, Cmp::AtLeast, G_D0_TOK_S, "").withheld(withheld(self.m.info.unjudged(), off));
-        let elsewhere = Why::Protocol("its kernel bandwidths are the business of `bench --suite kernels`".into());
+        let rate = Criterion::new(G_D0_RATE, self.decode_tok_s, Cmp::AtLeast, G_D0_TOK_S, "").withheld(withheld(self.m.info.unjudged(), off));
+        let elsewhere = Why::Protocol("`bench --suite kernels --gate` measures its bandwidths and judges it whole".into());
         let bandwidth = Criterion::new("K03, K06 and K13 while decoding", f64::NAN, Cmp::AtLeast, G_D0_GB_S, "GB/s");
         g_d0(rate, vec![bandwidth.withheld(self.m.info.unjudged().filter(|w| *w == Why::Backend).or(Some(elsewhere)))])
     }
@@ -564,7 +592,7 @@ mod tests {
         assert_eq!((slow.id, slow.verdict()), ("G-D0", Verdict::Fail), "{}", slow.line());
         let fast = exact(&args(&EXACT), &measured(Some(0)), &BENCH, 70.0);
         assert_eq!((fast.verdict(), &fast.criteria[0].held), (Verdict::NotJudged, &crate::bench::report::Held::Yes));
-        assert!(fast.line().contains("not judged (its kernel bandwidths are the business of `bench --suite kernels`)"), "{}", fast.line());
+        assert!(fast.line().contains("not judged (`bench --suite kernels --gate` measures its bandwidths and judges it whole)"), "{}", fast.line());
         assert!(fast.line().ends_with("measured: decode-only tok/s, warm mean 70 ≥ 60"), "{}", fast.line());
         // Off the protocol the rate is not judged either, slow or fast.
         let mut graphs = measured(Some(0));
@@ -583,6 +611,39 @@ mod tests {
                 let g = exact(a, m, prompt, tok_s);
                 assert!(g.verdict() == Verdict::NotJudged && g.line().contains(says), "{says:?} in {}", g.line());
             }
+        }
+    }
+
+    #[test]
+    fn the_kernels_suite_judges_both_halves_of_g_d0() {
+        let info = TargetInfo::of_the_gates();
+        let section = |tok_s: f64| {
+            let (gates, _) = (judge(&args(&EXACT), &measured(Some(0)), 0.0, &BENCH, tok_s, tok_s), ());
+            Section { gates: vec![gates.0.unwrap()], ..Section::default() }
+        };
+        let judge = |extra: &[&str], k: u8, gb_s: &[(&str, f64)], rate: Option<&Section>| kernels_gate(&args(extra), &info, k, BENCH.blake3_16, gb_s, rate);
+        let good = [("K02", 3.0), ("K03", 201.0), ("K06", 200.0), ("K13", 208.7)];
+        let whole = judge(&EXACT, 0, &good, Some(&section(70.0)));
+        assert_eq!((whole.verdict(), whole.criteria.len()), (Verdict::Pass, 4), "{}", whole.line());
+        // The profile of a011a9b (M2_NOTES.md §5): the rate holds, two bandwidths do not.
+        let a011a9b = judge(&EXACT, 0, &[("K03", 187.3), ("K06", 161.8), ("K13", 208.7)], Some(&section(70.0)));
+        assert_eq!(a011a9b.verdict(), Verdict::Fail);
+        assert!(a011a9b.line().ends_with("FAIL (K03 while decoding 187.3 GB/s ≥ 200; K06 while decoding 161.8 GB/s ≥ 200)"), "{}", a011a9b.line());
+        assert_eq!(judge(&EXACT, 0, &good, Some(&section(59.5))).verdict(), Verdict::Fail);
+        // A half is not the whole.
+        let half = judge(&EXACT, 0, &good, None);
+        assert!(half.verdict() == Verdict::NotJudged && half.line().contains("the decode suite measures its rate, and --gate runs both"), "{}", half.line());
+        assert!(!half.line().contains("n/a"), "what was not measured is not listed as measured: {}", half.line());
+        let no_head = judge(&EXACT, 0, &good[..3], Some(&section(70.0)));
+        assert!(no_head.verdict() == Verdict::NotJudged && no_head.line().contains("no launch of K13 was profiled"), "{}", no_head.line());
+        // Nor is another profile: K = 2, the screened head, a shorter run.
+        for (extra, k, says) in [
+            (&["--no-head-screen"][..], 2, "the gate is K = 0 at temperature 0 (--mtp-k 0), this profile K = 2 at 0"),
+            (&["--mtp-k", "0"][..], 0, "the gate runs the full head"),
+            (&["--mtp-k", "0", "--no-head-screen", "--max-tokens", "8"][..], 0, "the gate decodes 256 tokens, this profile 8"),
+        ] {
+            let g = judge(extra, k, &good, None);
+            assert!(g.verdict() == Verdict::NotJudged && g.line().contains(says), "{says:?} in {}", g.line());
         }
     }
 }

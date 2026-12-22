@@ -181,10 +181,10 @@ fn bench_prefill_times_never_seen_prompts_of_exact_length() {
     assert!(probes[2]["skipped"].as_str().unwrap().contains("do not fit the context of 1024"));
     assert_eq!(gate(&r, "G-P1")["verdict"], "not_judged");
     assert_eq!(code(&bench(&f.artifact, "prefill", &["--prefill-tokens", "5960", "--gate"])), 4, "the reference backend is named before the skipped probe");
-    // Probes without a gate: nothing to judge, and --gate says so.
+    // Probes without a gate: nothing was judged, and --gate does not call that a pass.
     let o = bench(&f.artifact, "prefill", &["--prefill-tokens", "64", "--passes", "1", "--gate"]);
-    assert_eq!(code(&o), 0, "{}", stderr(&o));
-    assert!(stderr(&o).contains("no gate is judged on what was run"), "{}", stderr(&o));
+    assert_eq!(code(&o), 8, "{}", stderr(&o));
+    assert!(stderr(&o).contains("no gate applies to what was run, so none was judged"), "{}", stderr(&o));
 }
 
 #[test]

@@ -7,6 +7,9 @@
 //! against any OpenAI-compatible server. `cold-start` spawns `sparkplug serve`. `exactness` (G-X1)
 //! compares two runs of one in-process engine. `kernels`, `parity` and `residency` measure the
 //! device itself and exist in builds with the CUDA backend.
+//!
+//! `--gate` exits 0 only when at least one gate was judged and all of them passed. A run no gate
+//! applies to, or one that left the protocol of its gate, establishes nothing and exits 8.
 mod coldstart;
 mod decode;
 #[cfg(feature = "cuda")]
@@ -105,16 +108,39 @@ fn config(a: &BenchArgs) -> Value {
 
 #[cfg(feature = "cuda")]
 fn device_suite(a: BenchArgs) -> Result<u8> {
-    match a.suite {
-        Suite::Residency => crate::residency::run(a),
-        Suite::Parity => device::parity(a),
-        _ => device::kernels(a),
+    let gate = a.gate;
+    let judged = match a.suite {
+        // Judges G-C0 itself.
+        Suite::Residency => return crate::residency::run(a),
+        Suite::Parity => device::parity(a)?,
+        _ => device::kernels(a)?,
+    };
+    if gate {
+        gate_exit(&[Section { gates: vec![judged], ..Section::default() }])
+    } else {
+        Ok(OK)
     }
 }
 
 #[cfg(not(feature = "cuda"))]
 fn device_suite(a: BenchArgs) -> Result<u8> {
     Err(Fail::new(DEVICE_UNSUPPORTED, format!("bench --suite {} measures the CUDA backend: build with --features cuda", name_of(&a.suite))))
+}
+
+/// What `--gate` makes of a run.
+fn gate_exit(sections: &[Section]) -> Result<u8> {
+    match report::gate_outcome(sections) {
+        GateOutcome::Passed(n) => {
+            eprintln!("bench --gate: {n} gate(s) judged, all passed");
+            Ok(OK)
+        }
+        GateOutcome::NoGates => Err(Fail::new(GATE_FAILED, "bench --gate: no gate applies to what was run, so none was judged")),
+        GateOutcome::Failed(lines) => Err(Fail::new(GATE_FAILED, format!("bench --gate: {}", lines.join("\n")))),
+        GateOutcome::Backend(lines) => {
+            Err(Fail::new(DEVICE_UNSUPPORTED, format!("bench --gate: the gates of SPEC.md §10 are judged on the CUDA backend only\n{}", lines.join("\n"))))
+        }
+        GateOutcome::NotEstablished(lines) => Err(Fail::new(GATE_FAILED, format!("bench --gate: not established by this run\n{}", lines.join("\n")))),
+    }
 }
 
 pub fn run(mut a: BenchArgs) -> Result<u8> {
@@ -200,23 +226,10 @@ pub fn run(mut a: BenchArgs) -> Result<u8> {
         std::fs::write(path, report::markdown(&json, &sections, comparison.as_ref()))
             .map_err(|e| Fail::new(IO, format!("--report-md {}: {e}", path.display())))?;
     }
-    if !a.gate {
-        return Ok(OK);
-    }
-    match report::gate_outcome(&sections) {
-        GateOutcome::Passed(n) => {
-            eprintln!("bench --gate: {n} gate(s) judged, all passed");
-            Ok(OK)
-        }
-        GateOutcome::NoGates => {
-            eprintln!("bench --gate: no gate is judged on what was run");
-            Ok(OK)
-        }
-        GateOutcome::Failed(lines) => Err(Fail::new(GATE_FAILED, format!("bench --gate: {}", lines.join("\n")))),
-        GateOutcome::Backend(lines) => {
-            Err(Fail::new(DEVICE_UNSUPPORTED, format!("bench --gate: the gates of SPEC.md §10 are judged on the CUDA backend only\n{}", lines.join("\n"))))
-        }
-        GateOutcome::NotEstablished(lines) => Err(Fail::new(GATE_FAILED, format!("bench --gate: not established by this run\n{}", lines.join("\n")))),
+    if a.gate {
+        gate_exit(&sections)
+    } else {
+        Ok(OK)
     }
 }
 
