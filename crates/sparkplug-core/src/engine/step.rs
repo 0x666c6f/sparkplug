@@ -306,6 +306,9 @@ pub(super) struct Active {
     pub(super) speculates: bool,
     /// The drafts of its windows.
     pub(super) drafting: Drafting,
+    /// What its constraint allows at each row of the window that runs. Empty: nobody has asked
+    /// ([`HostHead::ask`]).
+    pub(super) masks: Vec<u64>,
     /// The number of its last program (`Runner::programs`); of the next one when its prompt was read.
     pub(super) stepped: u64,
     pub(super) usage: Usage,
@@ -850,6 +853,8 @@ impl Runner {
             changed |= (a.ctl.rows, a.ctl.k_drafts) != shape;
             (a.ctl.rows, a.ctl.k_drafts) = shape;
             changed |= a.drafting.write(&mut a.ctl.window_ids, k as usize);
+            // They were those of another window.
+            a.masks.clear();
         }
         self.place(run.iter().map(|a| &**a), changed)?;
         let pre: Ctls = run.iter().map(|a| a.ctl).collect();
@@ -1031,6 +1036,7 @@ impl Runner {
         let (n, window) = (run.len(), 1 + shape.k as usize);
         sh.stat(|s| s.host_sampler_steps += n as u64);
         self.run_step(sh, StepShape { part: StepPart::TargetOnly, ..shape })?;
+        run.iter_mut().zip(pre).for_each(|(a, pre)| self.head.ask(a, pre));
         self.backend.sync()?;
         let ctls = self.ctls_after(n)?;
         self.read_logits(0, n * window)?;
@@ -1051,6 +1057,11 @@ impl Runner {
     fn graph_sampled(&mut self, sh: &Shared, run: &mut [&mut Active], pre: &[SpkStepCtl], shape: StepShape) -> Result<Vec<Sampled>, Stop> {
         let (n, window, head) = (run.len(), 1 + shape.k as usize, shape.head);
         self.run_step(sh, shape)?;
+        // With the logits there, a token refused is drawn again at once, so what may come there is found out
+        // while the device is at it. Behind the screen it has a whole head to compute first (below).
+        if head != HeadMode::Screen {
+            run.iter_mut().zip(pre).for_each(|(a, pre)| self.head.ask(a, pre));
+        }
         self.backend.sync()?;
         let mut ctls = self.ctls_after(n)?;
         // A screen that kept more candidates than its cap in a row the step emits, a draw of K14
@@ -1087,6 +1098,9 @@ impl Runner {
             self.write_ctls(redo.iter())?;
             if head == HeadMode::Screen {
                 self.run_step(sh, StepShape { head: HeadMode::Full, part: StepPart::HeadOnly, ..shape })?;
+                for (b, _) in failed.iter().enumerate().filter(|(_, drawn)| drawn.is_some()) {
+                    self.head.ask(run[b], &pre[b]);
+                }
                 self.backend.sync()?;
                 redo = self.ctls_after(n)?;
             }

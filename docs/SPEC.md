@@ -530,7 +530,9 @@ Recorded decisions with their rejected alternatives are in the ADRs; this list s
     socket gets `TCP_NODELAY` (default on), so SSE token events are not held back by Nagle's algorithm.
 29. Prompt rendering reproduces `mistral_common` v15 exactly; a golden corpus is the arbiter.
 30. Reasoning and tool calls are parsed from token ids by a five-state machine.
-31. Forced tool choice is implemented by prompt prefix; grammar-constrained decoding is out of scope.
+31. Forced tool choice is implemented by prompt prefix. `response_format` and the arguments of strict tools are
+    held to their schema by constrained decoding, which was out of scope for version 1
+    ([V2_GRAMMAR_CONSTRAINED.md](V2_GRAMMAR_CONSTRAINED.md)).
 32. The benchmark command reproduces the baseline's protocol and can drive an external server.
 33. Licence: Apache-2.0 for the code; weights remain under their own licence; kernels derived from
     spark.cu (MIT, © 2026 André Ginja) carry its notice.
@@ -678,7 +680,7 @@ G-Q1 and G-Q2 still pass with it.
 | Architectures other than NemoChonk-Nano | the trait and a tiny second adapter exist; Qwen3-MoE and Llama are version 2 |
 | Vision and audio input | 3,339.2 MB of vision encoder are not converted `[STUDY §2.1]` |
 | `/v1/embeddings`, Anthropic `/v1/messages` | some of `validate.py`'s 13 checks target the latter. `/v1/completions`, `/v1/responses` and the tokenizer's endpoints were out of scope too, and are there since W6 |
-| Grammar-constrained decoding: `response_format` JSON modes, guaranteed-valid tool arguments | forced tool choice is by prompt prefix |
+| Grammar-constrained decoding: `response_format` JSON modes, guaranteed-valid tool arguments | there since W7 ([V2_GRAMMAR_CONSTRAINED.md](V2_GRAMMAR_CONSTRAINED.md)); keywords such as `pattern` are refused |
 | W25 calibration (Hessians, LDLQ) inside the converter | the W25 file is an input |
 | Quality-changing byte reductions (L6–L8) as defaults | available only behind the quality gates |
 | LoRA, fine-tuning, training | |

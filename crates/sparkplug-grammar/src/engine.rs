@@ -17,12 +17,15 @@ macro_rules! constraint {
                 self.fast_forward(drafts, follow)
             }
 
-            /// # Panics
-            /// If one of them cannot come here. The engine emits only what was allowed, so it has gone wrong, and
-            /// what it says from here on is not what the request was promised.
+            /// The engine emits only what was allowed. If one of them cannot come here it has gone wrong, and what
+            /// follows is not what the request was promised. Then nothing is allowed any more: the request ends
+            /// with an error, and the others go on.
             fn commit(&mut self, emitted: &[TokenId]) {
                 let taken = $session::commit(self, emitted);
-                assert!(taken, "the engine emitted {emitted:?}, which cannot come here");
+                if !taken {
+                    self.close();
+                }
+                debug_assert!(taken, "the engine emitted {emitted:?}, which cannot come here");
             }
 
             fn boxed(&self) -> Box<dyn Constraint> {

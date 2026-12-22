@@ -14,7 +14,7 @@
 - **Full-step CUDA Graphs & custom `sm_121a` kernels** — minimal host overhead in Rust (`sparkplug-core`, `sparkplug-cuda`), keeping decode bound by GB10 memory bandwidth.
 - **Exact speculative decoding** — MTP (`--mtp-k 0..=7`), adaptive `--k-policy auto`, and optional `--host-drafter hybrid` (zero-KL: identical output tokens at `T = 0`).
 - **Continuous batching & prefix cache** — up to 16 concurrent slots (`--max-concurrency`), in-memory KV checkpoints, optional RAM tier (`--ram-tier`) and SSD prefix cache (`--ssd-cache-*`).
-- **OpenAI-compatible HTTP server** — `/v1/chat/completions` (SSE streaming, reasoning, tool calls), `/v1/completions`, `/v1/responses`, `/v1/models`, `/tokenize`, `/detokenize`, `/healthz`, `/metrics` (Prometheus), and `/openapi.json`.
+- **OpenAI-compatible HTTP server** — `/v1/chat/completions` (SSE streaming, reasoning, tool calls, structured output), `/v1/completions`, `/v1/responses`, `/v1/models`, `/tokenize`, `/detokenize`, `/healthz`, `/metrics` (Prometheus), and `/openapi.json`.
 - **Built-in diagnostics & observability** — `sparkplug doctor` preflight checks, Prometheus metrics, OTLP traces (`--otlp-endpoint`), and production self-check guards (`--self-check`).
 - **Zero-dependency Python SDK** — stdlib-only `sparkplug-client` (Python ≥ 3.10) under `sdk/python`.
 
@@ -266,7 +266,7 @@ terminal     ──► sparkplug-cli       serve · run · bench · convert · d
 | `crates/sparkplug-cuda` | CUDA C++ kernels for `sm_121a`, `build.rs` nvcc + SASS lint, C FFI shim |
 | `crates/sparkplug-format` | `.splug` binary container format, converter, checksums, Tekken tokenizer |
 | `crates/sparkplug-models` | Model architectures (`NemoChonkNano`, `TinyFixture`, dense GQA, Qwen4 MoE) |
-| `crates/sparkplug-grammar` | Constrained decoding for JSON and JSON Schema (library; not offered by `serve` yet) |
+| `crates/sparkplug-grammar` | Constrained decoding for JSON and JSON Schema: `response_format` and strict tools |
 | `crates/sparkplug-spec` | Speculative decoding policies and hybrid host drafter |
 | `crates/sparkplug-ssd-cache` | Optional SSD-backed prefix cache |
 | `crates/sparkplug-dashboard` | Live telemetry web dashboard (library; not mounted by `serve` yet) |
@@ -310,7 +310,8 @@ Measured numbers, each with its commit and the load of the machine: [docs/PERF_L
 - **Hardware target:** GPU kernels are built and tuned for **NVIDIA DGX Spark (GB10, `sm_121a`)**. Other CUDA architectures are not tested.
 - **Model scope:** End-to-end GPU inference is currently verified on stock `NemoChonk-Nano-95B-A7B`. Additional architectures (dense GQA, Qwen4 MoE, Pixtral vision) are in CPU/spec stages.
 - **Concurrency:** Up to 16 concurrent requests per instance (`--max-concurrency 1..=16`).
-- **Text output only:** `sparkplug serve` refuses every `response_format` but `text`. Structured output, the dashboard, live metrics, and diagnostic bundles exist as libraries that are not wired into the server yet.
+- **Structured output:** `response_format` and tools with `strict: true` hold the answer to JSON Schema (Draft 7). A schema with a keyword that cannot be enforced, such as `pattern`, is refused with an error that names it ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.5). It has been tested on the CPU reference backend, not yet with a real model on the GPU.
+- **Libraries only:** The dashboard, live metrics, and diagnostic bundles are not wired into the server yet.
 - **Weights not included:** Model weights are not distributed with this repository.
 
 ---

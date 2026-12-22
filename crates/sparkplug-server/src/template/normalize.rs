@@ -320,8 +320,8 @@ fn structure(messages: &[Agg]) -> Result<()> {
 /// `_validate_tools`: for each tool, the schema of its parameters, then its name.
 pub(super) fn validate_tools(tools: &[Tool]) -> Result<()> {
     for tool in tools {
-        if !schema::is_draft7_schema(&tool.parameters) {
-            return fail(ErrorKind::InvalidToolSchema, "Invalid tool schema: must be a valid Draft 7 JSON Schema.");
+        if let Err(fault) = schema::check(&tool.parameters) {
+            return fail(ErrorKind::InvalidToolSchema, format!("Invalid tool schema: must be a valid Draft 7 JSON Schema. {fault}"));
         }
         if !valid_name(&tool.name) {
             return fail(ErrorKind::InvalidTool, NAME_RULE);

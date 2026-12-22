@@ -38,6 +38,7 @@ use sparkplug_core::tokenizer::Tokenizer;
 pub use calls::Signatures;
 pub(crate) use format::is_media;
 pub use format::{ChatFormat, Grammar, Request as NativeRequest};
+pub(crate) use request::response_format;
 pub use request::{ChatRequest, Chunk, Content, Message, ResponseFormat, Tool, ToolCall, ToolChoice};
 
 use normalize::Agg;
@@ -273,8 +274,8 @@ impl MistralV15 {
             }
         };
         let schema = if self.settings.json_schema { request.response_format.settings_schema() } else { None };
-        if schema.as_ref().is_some_and(|s| !schema::is_draft7_schema(s)) {
-            return fail(ErrorKind::InvalidRequest, "json_schema is not a valid JSON schema (must be Draft 7).");
+        if let Some(Err(fault)) = schema.as_ref().map(schema::check) {
+            return fail(ErrorKind::InvalidRequest, format!("json_schema is not a valid JSON schema (must be Draft 7). {fault}"));
         }
         let mut fields = Vec::new();
         if let Some(schema) = schema {

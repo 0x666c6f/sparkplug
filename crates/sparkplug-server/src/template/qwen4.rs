@@ -92,7 +92,7 @@ impl Qwen4 {
         let mut calls = Calls::new(&TAGS, signatures, most, seed);
         let mut first = vec![];
         let at = match start {
-            Start::Content => At::Content,
+            Start::Content | Start::AnyCall => At::Content,
             Start::Reasoning => At::Reasoning,
             Start::ToolName => At::Call,
             Start::ToolArgs { name } => {

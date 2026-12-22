@@ -1,9 +1,10 @@
 # ADR-015: Under a grammar, the sampled token stays if it is allowed and is drawn again if not
 
 **Status:** proposed (2026-12-22). Version 2, constrained decoding
-([V2_GRAMMAR_CONSTRAINED.md](../V2_GRAMMAR_CONSTRAINED.md)). It decides which token a request under a
-grammar emits. Requests without one are not affected, and no kernel changes. Tags as in
-[SPEC.md](../SPEC.md).
+([V2_GRAMMAR_CONSTRAINED.md](../V2_GRAMMAR_CONSTRAINED.md)). **Built on the CPU:** the engine draws like this, and
+the server uses it for `response_format` and strict tools. No real model has run under a grammar yet. It decides
+which token a request under a grammar emits. Requests without one are not affected, and no kernel changes. Tags as
+in [SPEC.md](../SPEC.md).
 
 A grammar says for every position which tokens may come: the **allowed** tokens, a **mask**. The token of
 a position is then found in two draws, of which most positions need only the first:
@@ -65,15 +66,20 @@ at `top_k` 20, `top_p` 0.8 and `min_p` 0.02 together `[MEASURED-CPU: tests/candi
 
 - **The first draw is the step's own**, screen and K14 included. Bias and penalties act on the logits
   before both draws.
-- **The mask is asked for only where a token is refused.** Whether a token is allowed is a question of
-  0.2 µs (`check_chain`).
+- **The mask is needed only where a token is refused.** Whether a token is allowed is a question of
+  0.2 µs (`check_chain`). A mask depends on the text before its row and not on the logits, so it can be made
+  while the device still computes them. When it is made changes no token.
 - **A refused token ends the use of the step's rows behind it.** The row gets its second draw from the
   full head's logits, over the readout the trunk left, as after an overflow of the screen. Then the window
   is verified again. A row further on is looked at only if verification reaches it, and then its first
   draw is examined in the same way.
-- **A stop token is a token like any other:** allowed where the text is complete, and else drawn again.
+- **A stop token is a token like any other:** allowed where the text is complete, and else drawn again. So are
+  the control tokens of a chat format, which divide an answer into reasoning, text and calls.
+- **`ignore_eos` excludes a grammar.** An answer under one is over when it is complete, and there would be nothing
+  left to allow. The engine refuses the two together, and so does the server, with 400.
 - **No allowed token** at a position that is reached ends the request with an error. It never becomes a
-  token, and never `stop`.
+  token, and never `stop`. It is the error of that request: the engine and the other requests go on. The server
+  answers 400, since it is what the request asked for that the model cannot say.
 - **Log-probabilities** stay those of the model, before the grammar, so a token the grammar insisted on
   can have a very low one.
 - **Every site computes the same function.** `position + 2^63` changes the second word of the Philox
@@ -101,8 +107,9 @@ constraint is the same at every K and beside any neighbour.
 - A model that keeps writing what the grammar refuses, say line breaks where the grammar wants a space,
   makes every such step expensive. The count of refused tokens (`EngineStats::redrawn`) belongs into
   `/metrics`, because it shows this.
-- **To be looked at again** when K13 and K14 take masks. Masking first would then cost nothing, and a
-  change would give constrained requests other tokens for the same seed, except in the three cases above.
+- **On the device it stays like this.** The specification for K13 and K14 (V2_GRAMMAR_CONSTRAINED.md §8) makes the
+  same two draws there: masking first would cost every constrained step about as much as a refusal does, and give
+  other tokens for the same seed, except in the three cases above.
 
 ## Adversarial grill-me Q&A
 
@@ -122,7 +129,8 @@ draft, so nothing they say is emitted.
 **4. Can the first draw be allowed and still be wrong for the text as a whole?** No. The grammar has no
 dead ends (`is_free_of_dead_ends`), except for an undecided `oneOf`, so whatever is allowed can be
 completed. Where that does not hold, the request can end with an error, and the server refuses such a
-schema before it starts.
+schema before it starts, with the keyword and its place. What is left are models that have no token for a text
+that conforms, such as one for a digit.
 
 **5. What if the answer runs into `max_tokens`?** Then it is cut, and `finish_reason` is `length`, as with
 OpenAI. A grammar does not make a text shorter.

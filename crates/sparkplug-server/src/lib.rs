@@ -5,7 +5,7 @@
 //!   formats of the models that do not speak it;
 //! - [`prompt`]: the server's use of it — default reasoning effort, where the answer starts;
 //! - [`parser`]: the output parser over token ids (§6.5) — reasoning, content, tool calls;
-//! - `response_format`: the format an answer is asked for in;
+//! - `response_format`: what holds an answer to a format, and the arguments of a strict tool to its parameters;
 //! - [`stop`]: stop strings; [`chat`]: the non-streaming body and the SSE stream (§6.2, §6.3);
 //! - `completions`: `/v1/completions`; `responses`: `/v1/responses`; `tokenize`: `/tokenize` and `/detokenize`;
 //! - `outbox`, `conn`: a stream's way to its client, and the client's connection — how a client
@@ -358,13 +358,14 @@ impl AppState {
         let remaining = self.0.engine.info().max_context - prompt.len() as u32;
         let mut generate = GenerateRequest::greedy(prompt, budget.map_or(remaining, |n| n.min(remaining)));
         generate.sampling = common.sampling(&self.0.cfg);
-        generate.stop_token_ids = self.0.specials.ends.iter().copied().collect();
-        (generate.k, generate.logprobs, generate.cache) = (common.mtp_k, logprobs, common.cache);
+        if !common.ignore_eos {
+            generate.stop_token_ids = self.0.specials.ends.iter().copied().collect();
+        }
+        (generate.k, generate.logprobs, generate.cache, generate.ignore_eos) = (common.mtp_k, logprobs, common.cache, common.ignore_eos);
         generate
     }
 
     /// What structured output has to know of the tokens: the bytes of each.
-    #[allow(dead_code)] // `response_format` takes no format yet that needs it
     pub(crate) fn vocabulary(&self) -> &Arc<VocabMaskIndex> {
         let inner = &self.0;
         inner.vocabulary.get_or_init(|| Arc::new(response_format::index(inner.tokenizer.as_ref(), &inner.specials, inner.engine.info().vocab_size)))

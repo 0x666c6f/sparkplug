@@ -349,7 +349,7 @@ class Requests(unittest.TestCase):
                     self.assertNotEqual(tokens(), tokens(chat_template_kwargs={name: value}), name)
                 tokens(400, chat_template_kwargs={"other": 1})
                 tokens(tools=tools[:1], tool_choice="required")
-                tokens(400 if kind == "muse" else 200, tools=tools, tool_choice="required")
+                tokens(tools=tools, tool_choice="required")
                 tokens(400, messages=[USER, begun], continue_final_message=True)
                 tokens(400, messages=[USER, {**begun, "prefix": True}])
                 # The name of a control token is that token here, and a text to NemoChonk.
@@ -383,6 +383,7 @@ UNSEEN = {
     '= "not_ready"$|NotReady/oneOf/0/properties/status = "starting"$': "`sparkplug serve` listens once the model is loaded: until then there is no connection",
     '= "queue_timeout"$': "no flag of `serve` sets a limit for the wait",
     "NotReady/oneOf/1": "the process ends with the answers to the requests that failed",
+    'StreamError/.*(= "invalid_value"|= "invalid_request_error")$': "the tokenizers of the tests have a token for every byte, so no answer comes to an end too early",
 }
 
 
@@ -466,6 +467,11 @@ class Replies(unittest.TestCase):
             *({"reasoning": {"effort": effort}} for effort in ("none", "low", "high", "max")),
             *({"reasoning": {"summary": summary}} for summary in ("auto", "concise", "detailed")),
             *({"text": {"verbosity": verbosity}} for verbosity in ("low", "medium", "high")),
+            *({"text": {"format": format}} for format in (
+                {"type": "json_object"},
+                {"type": "json_schema", "name": "x", "description": "x", "schema": GET_WEATHER["parameters"], "strict": True},
+                {"type": "json_schema", "name": "x", "description": None, "schema": {}, "strict": None},
+            )),
         ]:
             tiny.ask(RESPONSES, {"input": "x", "max_output_tokens": 1, **SHORT, **body})
         for kind, model in [("muse", "Muse-Glimmer"), ("qwen4-fp8", "Qwen4")]:

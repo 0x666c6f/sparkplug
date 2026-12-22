@@ -10,9 +10,12 @@
 //! every K, beside any neighbour, and whether the device or the host samples it. Log-probabilities stay
 //! the model's.
 //!
-//! **What it costs.** Most tokens a model says under a constraint are allowed: the engine asks for masks
-//! only when one is not. The step's own head and sampler serve the others, the Q2 screen included. A step
-//! with a token refused goes on from the full head's logits, as one does whose screen overflowed.
+//! **What it costs.** Most tokens a model says under a constraint are allowed, and the step's own head and
+//! sampler serve them, the Q2 screen included. A step with a token refused goes on from the full head's
+//! logits, as one does whose screen overflowed. What may come at the rows of a window follows from its
+//! drafts and not from its logits, so the masks are made while the device computes these logits, and the
+//! step does not wait for them: in each step that has the full head anyway, and behind the screen in those
+//! that need it after all.
 //!
 //! **Text that is certain** — the name of a key, a brace — is drafted: [`Constraint::draft`] cuts the
 //! drafts of a window where they would break the rules and goes on with what must follow. These are
@@ -29,7 +32,8 @@ pub trait Constraint: Send + Sync + std::fmt::Debug {
     /// Which tokens may come after the tokens emitted, and after each of `drafts` behind them: a mask of
     /// `vocab_size.div_ceil(64)` words for each of these `drafts.len() + 1` places, in which bit `t % 64`
     /// of word `t / 64` stands for token `t`. All bits are 0 at first, and `drafts` are what
-    /// [`draft`](Self::draft) has left in the window.
+    /// [`draft`](Self::draft) has left in the window. Asked before anybody knows which tokens come, so
+    /// often for nothing: the text stands where it stood.
     ///
     /// A token that ends the text is one of the request's stop tokens (the architecture's EOS among
     /// them), and allowed where the text is complete. A mask without a token, at a place the text comes

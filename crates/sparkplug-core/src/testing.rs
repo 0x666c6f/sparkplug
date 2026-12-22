@@ -1,7 +1,7 @@
 //! Adapters for tests at seam S1: they wrap a real adapter, delegate every call, and let a test
 //! observe it or interfere with it (pause at a call, inject a fault) without reaching inside the
 //! engine.
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -132,6 +132,7 @@ pub struct InterposedBackend<B: Backend> {
     after: Option<AfterLaunch>,
     rewrite_sample: Option<SampleRewrite>,
     lanes: Option<LaneLog>,
+    waits: Option<Arc<AtomicU64>>,
     side: bool,
     window_rows: Option<u32>,
     program_rows: Option<u32>,
@@ -148,6 +149,7 @@ impl<B: Backend> InterposedBackend<B> {
             after: None,
             rewrite_sample: None,
             lanes: None,
+            waits: None,
             side: false,
             window_rows: None,
             program_rows: None,
@@ -173,6 +175,11 @@ impl<B: Backend> InterposedBackend<B> {
     /// so a replay is not seen).
     pub fn log_lanes(mut self, log: LaneLog) -> Self {
         self.lanes = Some(log);
+        self
+    }
+    /// Counts in `waits` how often the engine waited for the device.
+    pub fn count_waits(mut self, waits: Arc<AtomicU64>) -> Self {
+        self.waits = Some(waits);
         self
     }
     pub fn rewrite_sample(mut self, f: SampleRewrite) -> Self {
@@ -347,6 +354,7 @@ impl<B: Backend> Backend for InterposedBackend<B> {
         self.inner.run_graph(g)
     }
     fn sync(&mut self) -> Result<(), BackendError> {
+        self.waits.iter().for_each(|w| _ = w.fetch_add(1, Ordering::SeqCst));
         self.inner.sync()
     }
     fn write(&mut self, dst: Dev, data: &[u8]) -> Result<(), BackendError> {

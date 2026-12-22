@@ -47,11 +47,11 @@ async fn a_request_keeps_its_prompt_on_its_way_through_the_server() {
     let golden = Json::parse(&data("chat/golden.json")).unwrap();
     let Some(Json::List(cases)) = golden.get("cases") else { panic!("no cases") };
     // What the server does not take from a client, or takes under another name. `none` is OpenAI's word for
-    // Qwen4's `off`; its other refusals are about fields that the renderer would lay out.
+    // Qwen4's `off`.
     let (unwrapped, unanswered) = ("tools without a wrapper, a schema or a description", "no generation");
-    let muse = vec![(unanswered, 400), (unwrapped, 400), ("a schema for the answer", 400), ("an answer that is any JSON", 400)];
+    let muse = vec![(unanswered, 400), (unwrapped, 400)];
     let qwen4 = vec![(unanswered, 400), ("effort unknown", 200), (unwrapped, 400)];
-    for (format, kind, prompts, refusals, otherwise) in [(ChatFormat::MuseGlimmer, "muse", 34, 6, muse), (ChatFormat::Qwen4, "qwen4", 41, 6, qwen4)] {
+    for (format, kind, prompts, refusals, otherwise) in [(ChatFormat::MuseGlimmer, "muse", 36, 6, muse), (ChatFormat::Qwen4, "qwen4", 41, 6, qwen4)] {
         let rig = scripted(server_config());
         let tokenizer = Tekken::from_toktab(tokenizer_json::read(data(&format!("tokenizer_json/{kind}_mini.json")).as_bytes()).unwrap()).unwrap();
         let cfg = ServerConfig { format: Some(for_server(format)), ..server_config() };

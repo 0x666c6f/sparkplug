@@ -622,7 +622,7 @@ async fn tokenize_errors_name_their_field() {
         ("/tokenize", r#"{"messages": []}"#.into(), 400, "invalid_value", Some("messages")),
         ("/tokenize", format!(r#"{{{messages}, "tool_choice": "required"}}"#), 400, "invalid_value", Some("tool_choice")),
         // What a chat is refused for has no prompt: a model would be told of the format in it.
-        ("/tokenize", format!(r#"{{{messages}, "response_format": {{"type": "json_object"}}}}"#), 400, "unsupported_parameter", Some("response_format")),
+        ("/tokenize", format!(r#"{{{messages}, "response_format": {{"type": "json_schema"}}}}"#), 400, "invalid_value", Some("response_format")),
         ("/tokenize", format!(r#"{{{messages}, "response_format": "text"}}"#), 400, "invalid_value", Some("response_format")),
         ("/tokenize", format!(r#"{{{messages}, "add_special_tokens": true}}"#), 400, "unsupported_parameter", Some("add_special_tokens")),
         ("/tokenize", format!(r#"{{{messages}, "add_generation_prompt": false}}"#), 400, "unsupported_parameter", Some("add_generation_prompt")),

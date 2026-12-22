@@ -5,7 +5,7 @@
 import json
 import sys
 
-from sparkplug_client import Client, UnsupportedError
+from sparkplug_client import Client
 
 PERSON = {
     "type": "object",
@@ -16,14 +16,11 @@ PERSON = {
 
 if len(sys.argv) != 2:
     sys.exit(__doc__)
-try:
-    answer = Client().chat(
-        f"Who is this about, and when were they born?\n\n{sys.argv[1]}",
-        response_format={"type": "json_schema", "json_schema": {"name": "person", "schema": PERSON, "strict": True}},
-    )
-except UnsupportedError as e:
-    if e.param != "response_format":
-        raise
-    sys.exit(f"This server has no JSON output yet: {e.message}")
+answer = Client().chat(
+    f"Who is this about, and when were they born?\n\n{sys.argv[1]}",
+    response_format={"type": "json_schema", "json_schema": {"name": "person", "schema": PERSON, "strict": True}},
+)
+if answer.finish_reason != "stop":
+    sys.exit(f"The answer is not complete ({answer.finish_reason}): {answer.text}")
 person = json.loads(answer.text)
 print(f"{person['name']}, born in {person['born']}")

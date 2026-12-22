@@ -127,6 +127,13 @@ impl SpecGrammarSession {
         true
     }
 
+    /// Lets nothing come any more, as behind the end of the text.
+    #[cfg(feature = "engine")]
+    pub(crate) fn close(&mut self) {
+        self.state.cursor.at = At::Ended;
+        self.commits += 1;
+    }
+
     /// Takes the beginning of the text, which is there already and need not be made of tokens. Returns
     /// false and takes nothing if no text begins like that.
     #[must_use]

@@ -1,4 +1,4 @@
-//! CO-1…CO-6: requests under a [`Constraint`] at seam S1, on the tiny fixture and the reference backend
+//! CO-1…CO-7: requests under a [`Constraint`] at seam S1, on the tiny fixture and the reference backend
 //! (docs/ADRs/ADR-015-sampling-under-a-grammar.md). The rules are made up from the text itself
 //! ([`Rules`]): after some texts everything may come, after others half of the tokens, a few, or one.
 //!
@@ -6,14 +6,15 @@
 //! against the definition.
 mod common;
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 
 use common::Draft::{Natural, Right, Wrong};
 use common::*;
-use sparkplug_core::engine::{emitted_tokens, finish_reason, Constraint, Event, FinishReason, GenerateRequest, HeadConfig};
+use sparkplug_core::engine::{emitted_tokens, finish_reason, Constraint, Event, FinishReason, GenerateRequest, HeadConfig, Precapture};
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::telemetry::HeadFallback;
+use sparkplug_core::testing::AfterLaunch;
 use sparkplug_core::SamplingParams;
 
 const VOCAB: usize = 512;
@@ -142,12 +143,9 @@ fn co1_a_token_that_is_allowed_stays_and_another_is_the_best_allowed() {
     let prompt = long_prompt(&r, 40);
     for (sampling, logprobs) in ways() {
         let q = plain(GenerateRequest { sampling, logprobs, ..fixed(&prompt, 60) });
-        let free = Rules::new([8, 0, 0]);
-        let asked = free.asked.clone();
-        assert_eq!(emitted_tokens(&r.run(under(free, q.clone()))), emitted_tokens(&r.run(q)));
-        assert!(asked.lock().unwrap().is_empty(), "no token was refused");
+        assert_eq!(emitted_tokens(&r.run(under(Rules::new([8, 0, 0]), q.clone()))), emitted_tokens(&r.run(q)));
     }
-    assert_eq!(r.engine.stats().redrawn, 0);
+    assert_eq!(r.engine.stats().redrawn, 0, "no token was refused");
     let rules = Rules::new(MIXED);
     let ev = r.run(under(rules.clone(), plain(GenerateRequest { logprobs: Some(20), ..fixed(&prompt, 200) })));
     assert_eq!(finish_reason(&ev), Some(FinishReason::Length));
@@ -364,5 +362,63 @@ fn co6_a_text_ends_with_a_stop_token_that_was_drafted() {
             }
             assert!(k == 0 || r.engine.stats().forced_accepted > 0);
         }
+    }
+}
+
+/// CO-7: what may come is found out while the device computes: behind a launch, and before the engine waits
+/// for it. That is in every step where the logits of the whole head come with it, whoever samples from them,
+/// and behind the screen only where a token is refused, while the whole head follows.
+#[test]
+fn co7_masks_are_made_while_the_device_computes() {
+    /// Rules that write down how often the engine has waited since it launched something.
+    #[derive(Debug, Clone)]
+    struct Timed {
+        rules: Rules,
+        waits: Arc<AtomicU64>,
+        launched: Arc<AtomicU64>,
+        since: Arc<Mutex<Vec<u64>>>,
+    }
+    impl Constraint for Timed {
+        fn masks(&mut self, drafts: &[TokenId], masks: &mut [u64]) {
+            self.since.lock().unwrap().push(self.waits.load(SeqCst) - self.launched.load(SeqCst));
+            self.rules.masks(drafts, masks);
+        }
+        fn draft(&mut self, drafts: &mut [TokenId], len: usize) -> usize {
+            self.rules.draft(drafts, len)
+        }
+        fn commit(&mut self, emitted: &[TokenId]) {
+            self.rules.commit(emitted);
+        }
+        fn boxed(&self) -> Box<dyn Constraint> {
+            Box::new(self.clone())
+        }
+    }
+    let prompts: Vec<_> = (0..4).map(|i| long_prompt(&rig(), 20 + 7 * i)).collect();
+    let greedy = SamplingParams::greedy();
+    let penalised = SamplingParams { repetition_penalty: 1.2, ..greedy.clone() };
+    for (screened, sampling) in [(true, greedy.clone()), (false, greedy), (false, penalised)] {
+        let at = format!("screen {screened}, {sampling:?}");
+        let timed = Timed { rules: Rules::new(MIXED), waits: Arc::default(), launched: Arc::default(), since: Arc::default() };
+        let (waits, launched) = (timed.waits.clone(), timed.launched.clone());
+        let after: AfterLaunch = Box::new(move |_, _| launched.store(waits.load(SeqCst), SeqCst));
+        let waits = Some(timed.waits.clone());
+        // Launch by launch: of a graph that is replayed nobody hears.
+        let (head, precapture) = (screen(screened), Precapture::None);
+        let r = rig_with(RigOptions { slots: 4, default_k: 2, head, precapture, after: Some(after), waits, ..Default::default() });
+        // Two under the rules, in programs with two that say what they like.
+        let request = |(i, prompt): (usize, &Vec<TokenId>)| {
+            let q = GenerateRequest { sampling: sampling.clone(), ..fixed(prompt, 60) };
+            let constraint = (i % 2 == 0).then(|| timed.boxed());
+            r.engine.submit(GenerateRequest { ignore_eos: constraint.is_none(), constraint, ..q }).unwrap()
+        };
+        let running: Vec<_> = prompts.iter().enumerate().map(request).collect();
+        let events: Vec<_> = running.into_iter().map(|g| g.collect_blocking()).collect();
+        assert!(events.iter().all(|ev| emitted_tokens(ev).len() == 60), "{at}");
+        let (since, s) = (timed.since.lock().unwrap(), r.engine.stats());
+        assert!(since.iter().all(|&n| n == 0), "{at}: {since:?}");
+        let steps = events.iter().step_by(2).map(|ev| token_events(ev).len() as u64).sum::<u64>();
+        // Those that did not end with the screen, or all.
+        let asked = if screened { s.host_sampler_steps } else { steps };
+        assert!(asked > 20 && since.len() as u64 == asked && asked <= steps, "{at}: asked {} times in {steps} steps, {asked} of them", since.len());
     }
 }

@@ -9,7 +9,7 @@ pub mod qwen4;
 pub mod slots;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use sparkplug_core::arch::WindowLimits;
@@ -108,6 +108,8 @@ pub struct RigOptions {
     /// `EngineConfig::dual_stream`, and where the backend logs its lanes (`log_lanes`).
     pub dual_stream: bool,
     pub lanes: Option<LaneLog>,
+    /// Where the backend counts how often the engine waits for it.
+    pub waits: Option<Arc<AtomicU64>>,
     /// What the pool does in the engine's idle time; `None` keeps the pool's own work, which is none.
     pub on_idle: Option<IdleWork<HostStatePool>>,
     /// The architecture's windows (version 1's), and the rows of one the backend says it computes
@@ -154,6 +156,7 @@ impl Default for RigOptions {
             host_drafts: HostDraftConfig::default(),
             dual_stream: EngineConfig::default().dual_stream,
             lanes: None,
+            waits: None,
             on_idle: None,
             window: WindowLimits::V1,
             window_rows: None,
@@ -217,6 +220,9 @@ pub fn rig_with(o: RigOptions) -> Rig {
     }
     if let Some(log) = o.lanes {
         ib = ib.log_lanes(log);
+    }
+    if let Some(waits) = o.waits {
+        ib = ib.count_waits(waits);
     }
     if let Some(rows) = o.window_rows {
         ib = ib.window_rows(rows);

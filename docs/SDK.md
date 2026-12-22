@@ -120,20 +120,32 @@ python3 twenty_questions.py report.txt
 
 ## JSON output
 
-The server has text output only for now, and refuses `response_format` with an error that says so:
+With `response_format` the answer is JSON that fits a schema. The server sees to that while the model writes, so there
+is nothing to check and nothing to ask again:
 
 ```python
-from sparkplug_client import UnsupportedError
+import json
 
-try:
-    client.chat("Name a river, as JSON.", response_format={"type": "json_object"})
-except UnsupportedError as e:
-    print(e.param, e.message)
+fields = {"name": {"type": "string", "maxLength": 80}, "length_km": {"type": "integer"}}
+river = {"type": "object", "properties": fields, "required": ["name", "length_km"], "additionalProperties": False}
+schema = {"name": "river", "schema": river}
+answer = client.chat("Name a river in France.", response_format={"type": "json_schema", "json_schema": schema})
+print(json.loads(answer.text)["length_km"])
 ```
 
-[`json_output.py`](../sdk/python/examples/json_output.py) is ready for the day it does not. A tool whose
-parameters are the fields that are wanted, with `tool_choice="required"`, is the way until then: the model has to call
-it, but nothing makes its arguments valid.
+- **Look at `finish_reason` first.** With `length` the answer has used up its budget and is cut, and so is its JSON.
+- **A schema is JSON Schema, draft 7.** [API_AND_CLI.md](API_AND_CLI.md) says in §6.5 which keywords there are. One that the
+  server cannot enforce is refused with an `UnsupportedError` that names it, before anything is generated.
+- `{"type": "json_object"}` asks for an object of any form. Say in the prompt what is to be in it.
+- For `respond` it is `text={"format": {"type": "json_schema", **schema}}`.
+- The model may think before it answers, and call a tool instead if it has some. To hold the arguments of a call to the
+  `parameters` of the tool, give the tool as a `dict` with `"strict": True`.
+
+[`json_output.py`](../sdk/python/examples/json_output.py) takes facts out of a text this way:
+
+```
+python3 json_output.py "Ada Lovelace was born in London in 1815."
+```
 
 ## Every endpoint
 
@@ -226,7 +238,7 @@ except TransportError as e:
 | Exception | When |
 |---|---|
 | `BadRequestError` | 400. `param` names the field |
-| `UnsupportedError` | 400: something this server does not have, such as `response_format` or an image |
+| `UnsupportedError` | 400: something this server does not have, such as an image or a keyword of a schema that it cannot enforce |
 | `ContextLengthError` | 400: the prompt leaves no room for an answer |
 | `AuthenticationError` | 401: `api_key` is not the one of `--api-key` |
 | `NotFoundError` | 404: there is no such model |
@@ -259,9 +271,9 @@ every 15 s, however long the queue or the prompt is.
 
 - **Nothing is kept.** `store` has no effect. `previous_response_id`, `conversation`, `prompt` and `background` of
   `/v1/responses` are refused: the whole conversation goes into each request.
-- **Text only.** Images, audio and files are refused, and so is `response_format` other than text.
-- **Tools are functions of yours.** There is no web search and no code interpreter. `strict` has no effect: the
-  arguments of a call may not fit the schema.
+- **Text only.** Images, audio and files are refused.
+- **Tools are functions of yours.** There is no web search and no code interpreter. The arguments of a call may not fit
+  the schema unless the tool says `strict`; `/v1/responses` does not assume it, as OpenAI does.
 - **The reasoning is there to read**, in `reasoning` of a message and as an item of a response. Send it back with the
   conversation, as `answer.message` and `response.output` do, or the cache does not find the prompt again. Which
   `reasoning_effort` there is depends on [the model](#prompts-as-the-model-reads-them). There are no summaries.

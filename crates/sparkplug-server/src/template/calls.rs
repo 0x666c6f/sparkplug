@@ -21,8 +21,14 @@
 //! These are the rules of the models' own parsers (`qwen4_detector.py` for SGLang, transformers'
 //! `response_template` with `tools=`). Where those two differ from each other, and where this module
 //! differs from both, is said in `docs/M3_SERVER_NOTES.md` §3.4.
+//!
+//! The arguments of a strict tool are held to its schema while they are written. They are read by the
+//! rule that the grammar holds them by ([`Kinds`]), which leaves nothing to guess: a text is JSON if it
+//! is, exactly as it stands, the text of a value that the parameter may have, and a string if not.
 use std::collections::HashMap;
 use std::sync::Arc;
+
+use sparkplug_grammar::Kinds;
 
 use super::pyjson::{self, Value};
 use crate::parser::{push_piece, Flow, IdSource, Piece};
@@ -128,9 +134,55 @@ fn value(text: &str, types: &[Type]) -> String {
     types.iter().find_map(|t| t.read(text)).unwrap_or_else(|| quoted(text))
 }
 
-/// The types the tools of a request declare for their parameters, by the names of both.
+/// What the tools of a request say of their parameters.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct Signatures(HashMap<String, HashMap<String, Vec<Type>>>);
+pub struct Signatures {
+    /// The types they are declared to have, by the names of tool and parameter.
+    types: HashMap<String, HashMap<String, Vec<Type>>>,
+    held: HashMap<String, Held>,
+}
+
+/// What the arguments of a strict tool are held to. None is the same as another that was made again.
+#[derive(Debug, Clone)]
+struct Held(Arc<sparkplug_grammar::Grammar>);
+
+impl PartialEq for Held {
+    fn eq(&self, other: &Held) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// What is known of a value before it is read.
+#[derive(Debug, Clone)]
+enum Known {
+    /// The types it is declared to have, in their order. None: anything.
+    Types(Vec<Type>),
+    /// The kinds it can have, in a call that is held to its schema.
+    Kinds(Kinds),
+}
+
+impl Known {
+    /// Whether it is a string, whatever its text goes on with after this beginning.
+    fn is_string(&self, beginning: &str) -> bool {
+        match self {
+            // One that may be null is a string as soon as it says something else.
+            Known::Types(types) => {
+                let may_be_null = types.contains(&Type::Null) && NULL.iter().any(|null| null.starts_with(trimmed(beginning)));
+                types.iter().find(|t| **t != Type::Null) == Some(&Type::String) && !may_be_null
+            }
+            Known::Kinds(kinds) => !kinds.may_be_json(beginning),
+        }
+    }
+
+    /// The value whose whole text this is, as JSON.
+    fn value(&self, text: &str) -> String {
+        match self {
+            Known::Types(types) => value(text, types),
+            Known::Kinds(kinds) if kinds.is_json(text) => text.to_owned(),
+            Known::Kinds(_) => quoted(text),
+        }
+    }
+}
 
 /// How far a type is looked for in a schema that refers to others.
 const DEEPEST: usize = 8;
@@ -145,11 +197,19 @@ impl Signatures {
             let properties = schema.get("properties").and_then(Value::as_object).unwrap_or_default();
             all.insert(name.to_owned(), properties.iter().map(|(key, property)| (key.clone(), schemas.types(property, DEEPEST, false))).collect());
         }
-        Signatures(all)
+        Signatures { types: all, held: HashMap::new() }
     }
 
-    fn types(&self, tool: &str, parameter: &str) -> &[Type] {
-        self.0.get(tool).and_then(|parameters| parameters.get(parameter)).map_or(&[], Vec::as_slice)
+    /// The same, with these tools held to these grammars.
+    pub(crate) fn held(&self, grammars: impl IntoIterator<Item = (String, Arc<sparkplug_grammar::Grammar>)>) -> Signatures {
+        Signatures { types: self.types.clone(), held: grammars.into_iter().map(|(name, grammar)| (name, Held(grammar))).collect() }
+    }
+
+    fn known(&self, tool: &str, parameter: &str) -> Known {
+        match self.held.get(tool) {
+            Some(Held(grammar)) => Known::Kinds(grammar.argument(parameter)),
+            None => Known::Types(self.types.get(tool).and_then(|parameters| parameters.get(parameter)).cloned().unwrap_or_default()),
+        }
     }
 }
 
@@ -271,7 +331,7 @@ enum At {
     Call,
     /// In a value.
     Value {
-        types: Vec<Type>,
+        known: Known,
         /// Nothing of it was seen yet.
         fresh: bool,
         /// What there is of it, as long as it cannot go out: it is no string, or may be none.
@@ -417,25 +477,23 @@ impl Calls {
     }
 
     fn begin_value(&mut self, key: &str, out: &mut Vec<Piece>) {
-        let types = self.signatures.types(&self.name, key).to_vec();
+        let known = self.signatures.known(&self.name, key);
         // A text that is a string whatever it says need not be waited for.
-        let is_string = types.first() == Some(&Type::String) && !types.contains(&Type::Null);
+        let is_string = known.is_string("");
         let opening = format!("{}{}: {}", if self.parameters == 0 { "{" } else { ", " }, quoted(key), if is_string { "\"" } else { "" });
         self.arguments(&opening, out);
         self.parameters += 1;
-        self.at = At::Value { types, fresh: true, kept: (!is_string).then(String::new) };
+        self.at = At::Value { known, fresh: true, kept: (!is_string).then(String::new) };
     }
 
     /// More of the value.
     fn value(&mut self, text: &str, out: &mut Vec<Piece>) {
-        let At::Value { types, kept, .. } = &mut self.at else { return };
+        let At::Value { known, kept, .. } = &mut self.at else { return };
         let goes_out = match kept {
             None => text.to_owned(),
             Some(so_far) => {
                 so_far.push_str(text);
-                // A string that may be null is one as soon as it says something else.
-                let is_string = types.iter().find(|t| **t != Type::Null) == Some(&Type::String);
-                if !is_string || NULL.iter().any(|null| null.starts_with(trimmed(so_far))) {
+                if !known.is_string(so_far) {
                     return;
                 }
                 let so_far = std::mem::take(so_far);
@@ -449,8 +507,8 @@ impl Calls {
     }
 
     fn end_value(&mut self, out: &mut Vec<Piece>) {
-        if let At::Value { types, kept, .. } = std::mem::replace(&mut self.at, At::Call) {
-            let rest = kept.map_or_else(|| "\"".to_owned(), |text| value(&text, &types));
+        if let At::Value { known, kept, .. } = std::mem::replace(&mut self.at, At::Call) {
+            let rest = kept.map_or_else(|| "\"".to_owned(), |text| known.value(&text));
             self.arguments(&rest, out);
         }
     }
@@ -682,7 +740,7 @@ mod tests {
             for name in ["p", "q"] {
                 let mut types = vec![];
                 by_the_rule(root, root.get("properties").unwrap().get(name).unwrap(), DEEPEST, &mut types);
-                assert_eq!(signatures.types("f", name), types, "`{name}` of {schema}");
+                assert_eq!(signatures.types["f"][name], types, "`{name}` of {schema}");
                 seen.insert(format!("{types:?}"));
             }
         }
@@ -721,7 +779,55 @@ mod tests {
             let took = since.elapsed();
             println!("{what}: {took:?}");
             assert!(took < std::time::Duration::from_secs(1), "{what}: {took:?}");
-            assert_eq!(signatures.types("f", "p"), want, "{what}");
+            assert_eq!(signatures.types["f"]["p"], want, "{what}");
+        }
+    }
+
+    /// Between tags `5` can be a number and a string. In a strict tool nothing is made to fit: a text is what
+    /// the grammar has held it to be.
+    #[test]
+    fn a_strict_tool_is_read_by_the_rule_that_it_is_written_by() {
+        const PARAMETERS: &str = r#"{"properties": {"s": {"type": "string"}, "n": {"type": "integer"}, "sn": {"type": ["string", "integer"]},
+            "any": {}, "sb": {"type": ["boolean", "string"]}, "list": {"type": ["array", "string", "null"]}}, "additionalProperties": true}"#;
+        let tools = format!(r#"[{{"name": "f", "parameters": {PARAMETERS}}}, {{"name": "g", "parameters": {PARAMETERS}}}]"#);
+        let loose = Signatures::of(pyjson::parse(&tools).unwrap().as_array().unwrap());
+        for (tags, of_the_grammar) in [(&qwen4::TAGS, sparkplug_grammar::Tags::Qwen4), (&muse::TAGS, sparkplug_grammar::Tags::Muse)] {
+            let grammar = sparkplug_grammar::Grammar::tagged_arguments(PARAMETERS, &sparkplug_grammar::GrammarOptions::canonical(), of_the_grammar);
+            let signatures = Arc::new(loose.held([("f".to_owned(), Arc::new(grammar.unwrap()))]));
+            let call = |tool: &str, name: &str, text: &str| match of_the_grammar {
+                sparkplug_grammar::Tags::Qwen4 => format!("\n<function={tool}>\n<parameter={name}>\n{text}\n</parameter>\n</function>\n"),
+                sparkplug_grammar::Tags::Muse => {
+                    format!("<atem:invoke name=\"{tool}\">\n<atem:parameter name=\"{name}\">{text}</atem:parameter>\n</atem:invoke>")
+                }
+            };
+            for (name, text, strict, as_declared) in [
+                ("s", "75001", r#""75001""#, r#""75001""#),
+                ("s", "null", r#""null""#, r#""null""#),
+                ("n", "12", "12", "12"),
+                ("sn", "5", "5", r#""5""#),
+                ("sn", "05", r#""05""#, r#""05""#),
+                ("sn", "5 ", r#""5 ""#, r#""5 ""#),
+                ("sn", "-", r#""-""#, r#""-""#),
+                ("sb", "true", "true", "true"),
+                ("sb", "True", r#""True""#, "true"),
+                ("sb", "1", r#""1""#, "true"),
+                ("list", "[1, \"a\"]", "[1, \"a\"]", "[1, \"a\"]"),
+                ("list", "null", "null", "null"),
+                ("list", "None", r#""None""#, "null"),
+                ("list", "nul", r#""nul""#, r#""nul""#),
+                ("any", "{\"a\": 1}", "{\"a\": 1}", "{\"a\": 1}"),
+                ("any", "a \"b\"", r#""a \"b\"""#, r#""a \"b\"""#),
+                ("any", " 7", r#"" 7""#, "7"),
+                ("any", "", r#""""#, r#""""#),
+                ("undeclared", "7", "7", "7"),
+            ] {
+                for (tool, want) in [("f", strict), ("g", as_declared)] {
+                    for n in [1, 3, 1000] {
+                        let (calls, _) = read(tags, &signatures, ANY, &call(tool, name, text), n, true);
+                        assert_eq!(calls, [(tool.to_owned(), format!("{{\"{name}\": {want}}}"))], "{of_the_grammar:?} {text:?}");
+                    }
+                }
+            }
         }
     }
 

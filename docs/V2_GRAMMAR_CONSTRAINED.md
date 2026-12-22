@@ -2,20 +2,20 @@
 
 `crates/sparkplug-grammar` says which tokens may follow, so that what a model writes is the JSON text of
 a value that conforms to a schema. It serves OpenAI's `response_format` (`json_object`, `json_schema`)
-and the arguments of tool calls. It compiles a Draft 7 schema into an automaton over bytes, turns the
-state of the automaton into a mask over the vocabulary, and does that for every row of a window of
-drafts. It also follows whole answers, with their reasoning and their calls, and finds the tokens that a
-sampler has to look at under a mask.
+and the arguments of strict tools, in the chat formats of Mistral, Qwen4 and Muse-Glimmer. It compiles a
+Draft 7 schema into an automaton over bytes, turns the state of the automaton into a mask over the
+vocabulary, and does that for every row of a window of drafts. It also follows whole answers, with their
+reasoning and their calls, and finds the tokens that a sampler has to look at under a mask.
 
-**State.** Built on the CPU only: the automaton and its masks in Wave 5, the rest in Wave 6.
+**State.** Built on the CPU only: the automaton and its masks in Wave 5, whole answers and the engine's hook
+in Wave 6, the server and the formats of Qwen4 and Muse-Glimmer in Wave 7.
 
-- The crate is done for the chat format of Mistral. It has no dependencies but `sparkplug-core`, and that
-  only with its feature `engine`.
-- The engine has a hook for it, and holds real sessions of this crate to their schemas in
-  `crates/sparkplug-models/tests/constraint_grammar.rs`.
-- **The server refuses every format but text.** `response_format` and `strict` tools are a patch that is
-  not applied yet (§7.4). It was tested with that engine on the reference backend, with random weights. §7
-  says how the parts fit together and what is open.
+- The crate follows the answers of all three chat formats. It has no dependencies but `sparkplug-core`, and
+  that only with its feature `engine`.
+- The engine holds a request to the constraint it brings. The server makes one from `response_format`, from the
+  `text.format` of `/v1/responses` and from strict tools, or refuses the request with the reason (§7.3).
+- It was tested with that engine on the reference backend, with random weights (§6). §7 says how the parts fit
+  together and what is open.
 - **No real model has written under a grammar yet, and nothing here was measured on the GPU.**
 
 **Tags.** `[MEASURED-CPU]` was measured on Spark A, on one Cortex-X925 core, with other work on the
@@ -25,7 +25,8 @@ machine; the load is given with the tables. `[ESTIMATE]` is a projection.
 
 | | |
 |---|---|
-| Correct | 30 million random texts got the verdict of an independent validator, 12 million of them "conforms" (§6) |
+| Correct | 50 million random texts and calls got the verdict of an independent validator, 20 million of them "conforms" (§6) |
+| Through the server | 10,080 requests with 12,612 random schemas, in three chat formats: all 3,553 texts and calls that ended conform, and no answer depends on its neighbours or on drafts (§6) |
 | One mask, NemoChonk-Nano's 262,144 tokens | p50 1.8 µs, p99 29 µs, no allocation `[MEASURED-CPU]` |
 | One mask, a synthetic BPE vocabulary of 131,072 tokens | p50 1.4 µs, p99 18 µs, no allocation `[MEASURED-CPU]` |
 | The masks of a whole window, 8 rows | p50 17 µs, p99 164 µs; with cold caches and a busy memory p50 0.1 ms, p99 0.5 ms (§5.1) `[MEASURED-CPU]` |
@@ -46,12 +47,12 @@ token bytes ──► VocabMaskIndex ──┘            ▲                   
 
 | Type | What it is | One per |
 |---|---|---|
-| `Grammar` | The compiled schema: `json_schema(text, options)`, `tool_arguments(parameters, options)`, `json_object(options)`. `ignored()` lists keywords that have no effect | schema; shared |
+| `Grammar` | The compiled schema: `json_schema(text, options)`, `tool_arguments(parameters, options)`, `tagged_arguments(parameters, options, tags)` (§3.9), `json_object(options)`. `ignored()` lists keywords that have no effect, and `obstacle()` says what can lead to a dead end | schema; shared |
 | `GrammarOptions` | Which texts of a value are let through (§4.4). `canonical()` is meant for the server | |
 | `VocabMaskIndex` | The vocabulary, prepared: `new(&[Vec<u8>])`, `mask(state, mask)`, `fast_forward(state, drafts)` | model; shared |
 | `GrammarState` | How far a text has come, in bytes: `advance`, `can_end`, `end`, `forced`, `checkpoint`, `rollback`, `commit`, `fork` | text |
 | `SpecGrammarSession` | The same in tokens, with the vocabulary and the terminators: `mask_chain`, `mask_tree`, `mask_after`, `check_chain`, `check_tree`, `commit`, `fast_forward`, `resume`, `fork` | sequence |
-| `AnswerRules` | What the answers to a request may say (§3.8): a grammar for the text, the tools with or without one for their arguments, how many calls. `Marks` are the control tokens between the parts | request; shared |
+| `AnswerRules` | What the answers to a request may say (§3.8): a grammar for the text, or that there is none, the tools with or without one for their arguments, how many calls. `Marks` are the control tokens: those that end an answer, and the `Layout` of its chat format | request; shared |
 | `AnswerSession` | The way of one answer through its parts. The methods of a `SpecGrammarSession`, but for trees | answer |
 | `Candidates` | The tokens of a row that a sampler has to look at under a mask (§3.6): `find(logits, mask, temperature, min_p)` | sampler |
 | `StepMasks` | The masks of up to 16 streams for one step, made ahead (§3.7): `prepare(windows, budget)`, `row(stream, session, drafts)` | engine |
@@ -83,7 +84,8 @@ their own. The compiler multiplies out (`src/compile.rs`):
 - `oneOf` asks for *exactly* one branch. Branches that exclude each other become plain alternatives: by
   the kind of value, by a required member with different constants (a tag), or by comparing them in
   pairs. A `oneOf` that cannot be decided so is counted at the end of the value. That is still correct,
-  but it is the one ordinary case in which a text can get stuck (`is_free_of_dead_ends()` is then false).
+  but it is the one ordinary case in which a text can get stuck. `obstacle()` then names the `oneOf` and its
+  place, and the server refuses the schema.
 
 ### 3.2 The automaton
 
@@ -195,30 +197,83 @@ One thread is enough. Helper threads were built, measured and taken out again: w
 of 16 streams under the hardest schemas took 6.8 instead of 13.6 ms, and the step, at 102 ms, took no
 less time `[MEASURED-CPU]`.
 
-**The engine does not need this today.** It keeps the sampled token if it is allowed, and asks for masks
-only after a refusal (§7.2). `StepMasks` is for a step that needs the mask of every row: one that masks
-first, or a sampler on the device that takes masks (§7.5).
+**The engine does not need `StepMasks` today.** It keeps the sampled token if it is allowed, and needs masks only
+after a refusal. These it makes in the same gap, beside the head that the device computes for the second draw
+(§7.2). `StepMasks` is for a step that needs the mask of every row: one that masks first, or a sampler on the
+device that takes masks (§8).
 
 ### 3.8 Whole answers
 
 JSON is only a part of what a model says. `AnswerRules` say which parts are held to a grammar, and an
-`AnswerSession` follows one answer through them, token by token (`src/answer.rs`):
+`AnswerSession` follows one answer through them, token by token (`src/answer.rs`). The `Layout` says how a
+chat format divides an answer:
+
+| | Reasoning | Text | A call | The end |
+|---|---|---|---|---|
+| Mistral | `[THINK]` … `[/THINK]` | stands as it is | `[TOOL_CALLS]` name `[ARGS]` JSON | `</s>` |
+| Qwen4 | `<think>` … `</think>` | stands as it is | `<tool_call>`, name and arguments between tags, `</tool_call>` | `<\|im_end\|>` |
+| Muse-Glimmer | a message to `self` | a message to the `user` | a message to the tool, arguments between tags | `<\|eot\|>`, or `<\|eom\|>` before another message |
+
+What may come in each part:
 
 | Part | If it is free | Under a grammar |
 |---|---|---|
 | The text of the answer | every token | JSON, and an end where it is complete. In place of its first token also reasoning, once, or a call |
 | Reasoning | every token | every token, but no end: the JSON is still to come |
-| The name of a tool | – | the name of one of the tools, then `[ARGS]` |
-| Arguments | every token | JSON, and where it is complete an end or another call |
+| Words between the parts: the name of a tool, the head of a message | – | one of those that can come, letter by letter, then the mark behind it |
+| Arguments | every token (Mistral), or tags with any names and texts between them | what the schema wants, as JSON or between tags (§3.9), and where it is complete an end or another call |
 
-- So an answer with a format is either one JSON text or calls. Beyond `calls(n)` no other call can begin.
+- So an answer with a format is either one JSON text or calls. Beyond `calls(n)` no other call can begin, and
+  with `no_text()` the answer has to be a call.
 - Where the answer begins is where the prompt has left off: `AnswerStart` is a text, reasoning, a name, or the
   arguments of a tool. `resume` takes what a prompt has of the text already.
 - Tools with a grammar and tools without one can stand side by side. A name that several tools begin with is
   followed as far as they agree.
 - What is certain goes across the parts: after `[TOOL_CALLS]` the name of the only tool, `[ARGS]` and the
-  first key can all be drafts of one window.
+  first key can all be drafts of one window. Tags are certain nearly everywhere, and so is most of the head of
+  a message.
+- A tool whose name the format would misread is refused when the rules are made: with a `>` in it for Qwen4,
+  or `user` for Muse-Glimmer.
 - Speculation changes no token here either, by the argument of §3.4.
+
+### 3.9 Arguments between tags
+
+Qwen4 and Muse-Glimmer write no JSON object for a call. Each argument stands by itself, and its value **bare**: a
+string without quotes and escapes, anything else as its JSON text (`src/tags.rs`).
+
+```
+<parameter=city>                      <atem:parameter name="city">Paris</atem:parameter>
+Paris                                 <atem:parameter name="days">3</atem:parameter>
+</parameter>                          </atem:invoke>
+<parameter=days>                      </atem:function_calls>
+3
+</parameter>
+</function>
+```
+
+So `3` may be a number or a string, and only the schema can tell. There is one rule for that, which a reader can
+follow with nothing but the name of the argument:
+
+> A text is JSON if it is, exactly as it stands, the JSON text of a value of a kind that this argument may
+> have, strings aside. Any other text is a string.
+
+- **A text passes if and only if what this rule makes of it conforms,** with two restrictions. Where an argument
+  may be an object as well as a string, no string begins with a brace, and with arrays none begins with a
+  bracket. And numbers have the form that the options say.
+- **Who reads the call goes by the same rule.** `Grammar::argument(name)` gives the kinds that an argument may
+  have, and `Kinds::is_json(text)` the verdict. The server's parser asks for it, so what a client gets is what
+  was checked, and not what a more lenient reader would make of the text (`007`, `None`).
+- **With alternatives** (`anyOf`) an argument may have the kinds that it has in any of them, since the reader does not
+  know which one the call has taken. Each alternative goes by that, also for names that it only does not forbid.
+- **The tag after a value is what ends it,** so no string can contain that tag. Until it is complete, the text
+  may just as well go on as a string (`src/automaton/bare.rs`).
+- **A name is read as the name that was checked.** Muse-Glimmer has `a&b` as `a&amp;b` in a tag. A name that the
+  schema does not declare has none of the characters that are special there, so no text of it can be read as
+  another one.
+- **What cannot be written is refused** with the place in the schema: a constant with the closing tag in it, or
+  a required member whose name breaks its own tag.
+- Order, names, lengths, bounds and everything else of §4 hold as in JSON, and so do speculation and masks. What
+  the vocabulary has of these tags is prepared once per model (`VocabMaskIndex::prepare`).
 
 ## 4. What a schema may say
 
@@ -233,7 +288,7 @@ JSON is only a part of what a model says. `AnswerRules` say which parts are held
 | `minItems`, `maxItems`, `minLength`, `maxLength` | Lengths count characters (code points), not bytes |
 | `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum` | Compared as exact decimals |
 | `anyOf`, `oneOf`, `allOf` | Inside each other, next to other keywords, and with references |
-| `$ref`, `$defs`, `definitions` | Any place in the same document: `#`, `#/$defs/a`, `#/properties/b/items`. Recursion is fine |
+| `$ref`, `$defs`, `definitions` | Any place in the same document: `#`, `#/$defs/a`, `#/properties/b/items`. Recursion is fine. What stands next to a `$ref` holds as well, as later drafts have it: Draft 7 ignores it, but nobody writes it for that |
 | `true`, `false` | As a schema, wherever one may stand |
 
 `title`, `description`, `default`, `examples`, `$schema`, `$comment` and the like are accepted and say
@@ -261,8 +316,9 @@ a string.
 
 ### 4.3 Accepted without effect
 
-`format`, keywords next to a `$ref`, and unknown keywords have no force in Draft 7. `Grammar::ignored()`
-lists them with their places, so that the server can log them.
+`format` and unknown keywords have no force in Draft 7. `Grammar::ignored()` lists them with their places. The
+server refuses them in a schema that is said to be `strict`, except those that begin with `x-`, and logs them
+in any other.
 
 ### 4.4 Which texts of a value
 
@@ -391,6 +447,16 @@ last member, so all 150 stay alive until then.
 **With thousands of types** a mask takes longer: at most 0.95 ms for a union of 150 types with members of
 their own, and 4.2 ms for one of 4,000 (32,000 tokens).
 
+**Arguments between tags** (§3.9) cost what the same arguments cost as JSON. The call of "tool: search" as each
+of the two formats writes it, at ee6f385, at a load of 33 and with a quiet memory (64 MB written in 2.4 ms)
+`[MEASURED-CPU]`:
+
+| The call in | In a tag: p50 (p99), µs | In a value: p50 (p99), µs | Compile | `advance` and `commit` | Bytes that are certain |
+|---|---:|---:|---:|---:|---:|
+| Qwen4's tags | 0.60 (1.8) | 1.42 (20.9) | 22 µs | 19 ns | 70 % |
+| Muse's tags | 0.57 (1.8) | 1.41 (20.8) | 21 µs | 18 ns | 76 % |
+| JSON, in the same run | 0.66 (1.7) in a name | 1.15 (2.0) in a string, 9.8 (21.1) in a number | 24 µs | 19 ns | 59 % |
+
 ### 5.2 The token of a row
 
 `sampler_latency` writes three documents under their grammars, and at every token draws from a made-up row of
@@ -464,31 +530,36 @@ Medians in ms, at a load of 32 to 74 `[MEASURED-CPU]`:
 
 ## 6. How it was tested
 
-159 tests run in about 5 seconds, and in 6 without optimization. The judge in the random tests is a JSON
-reader and a validator in `tests/common` that share no code with the crate. The schemas are random too:
-nested, recursive, with every assertion of §4.1. Texts are written with random whitespace, escapes, number
-forms and member orders, and cut into tokens at random places. `GRAMMAR_FUZZ=n` runs n times as many, and
-`GRAMMAR_SEED` picks others.
+181 tests run in about 20 seconds, and two more with the feature `engine`. The judge in the random tests is
+a JSON reader and a validator in `tests/common` that share no code with the crate. The schemas are random
+too: nested, recursive, with every assertion of §4.1. Texts are written with random whitespace, escapes,
+number forms and member orders, and cut into tokens at random places. `GRAMMAR_FUZZ=n` runs n times as many,
+and `GRAMMAR_SEED` picks others.
 
-The last long run was on the final code, with seeds 81 to 83 and 40 times as many cases. Everything passed:
+The last long run was on the final code (ee6f385), with seeds 91 to 93 and 40 times as many cases. Everything
+passed:
 
 | Property | Checked |
 |---|---:|
-| A text is accepted if and only if its value conforms | 3,352,798 texts accepted, 5,286,977 refused. In Wave 5 it was 8,389,351 and 13,210,108 with other seeds |
-| Whatever the grammar allows ends in a conforming value | 1,077,460 texts written by the grammar; 2,216 more got stuck, all where `is_free_of_dead_ends()` had said that it may happen |
-| A mask has exactly the tokens that the automaton takes | 6,651,183 states |
-| The mask of a row is that of a decoder that went there | 1,078,494 rows of random trees |
-| Speculation changes no token | 543,071 steps with chains and trees; 877,749 drafts kept, 501,997 against the grammar |
-| A state is what its text makes it, whatever happened before | 124,967 rollbacks, 258,753 commits, 240,081 forks |
-| Forced text is the only text there is | 1,711,028 bytes |
+| A text is accepted if and only if its value conforms | 3,339,051 texts accepted, 5,300,600 refused. With other seeds it was 3,352,798 and 5,286,977 in Wave 6, and 8,389,351 and 13,210,108 in Wave 5 |
+| Whatever the grammar allows ends in a conforming value | 1,077,550 texts written by the grammar; 2,042 more got stuck, all where `is_free_of_dead_ends()` had said that it may happen |
+| A mask has exactly the tokens that the automaton takes | 6,525,265 states |
+| The mask of a row is that of a decoder that went there | 1,092,543 rows of random trees |
+| Speculation changes no token | 624,806 steps with chains and trees; 1,037,866 drafts kept, 565,947 against the grammar |
+| A state is what its text makes it, whatever happened before | 124,730 rollbacks, 260,076 commits, 239,762 forks |
+| Forced text is the only text there is | 1,644,103 bytes |
 | The candidates give the token and the probability that all allowed tokens give, bit for bit | 720,000 rows, many with logits right at the floor |
-| A row of a step gets its mask whatever was prepared, in time or not | 2,451,276 rows; 67,069 steps prepared in full, 28,931 in part |
-| An engine writes the same texts at every window, batch and budget | 63,629 texts; 624,362 drafts kept in 144,564 steps |
-| An answer is right if and only if every part of it is | 661,558 answers right, 1,018,442 wrong |
-| The mask of an answer has the tokens that can come and no other | 885,735 places |
-| The rows of a window across the parts of an answer | 2,323,013 rows |
-| What is certain in an answer is all that can come | 1,270,833 tokens of text, 170,343 control tokens; 1,079,360 places with a choice |
-| An engine writes the same answers with drafts and without | 18,000 answers; 203,397 tokens in 98,162 steps |
+| A row of a step gets its mask whatever was prepared, in time or not | 2,466,720 rows; 67,525 steps prepared in full, 28,475 in part |
+| An engine writes the same texts at every window, batch and budget | 60,949 texts; 746,723 drafts kept in 152,671 steps |
+| **Between tags**, a call is accepted if and only if what its reader makes of it conforms | 4,994,635 calls accepted, 6,059,812 refused, in the formats of Qwen4 and Muse-Glimmer |
+| Whatever may follow there leads to a call that conforms | 1,079,243 calls written by the grammar; 757 more got stuck, all where it had been said |
+| A mask there has exactly the tokens that can follow | 6,498,520 states |
+| Forced text there is the only text there is | 16,053,135 bytes |
+| **An answer** is right if and only if every part of it is | 498,716 answers right, 1,181,284 wrong, in all three formats |
+| Its mask has the tokens that can come and no other | 1,725,394 places |
+| The rows of a window across its parts | 4,532,004 rows |
+| What is certain in it is all that can come | 5,622,426 tokens of text, 298,497 control tokens; 1,900,511 places with a choice |
+| An engine writes the same answers with drafts and without | 18,000 answers; 531,312 tokens in 224,673 steps |
 
 How often each token comes is tested by itself: 60,000 draws in each of ten cases against the probabilities
 worked out by hand, for the draw under a mask and for the rule of ADR-015.
@@ -502,9 +573,36 @@ members in every order, empty and null values, tools whose names begin alike, an
 13 places. `full_vocabulary` checks masks and times with 262,144 tokens, with cold caches too.
 
 To see whether the tests notice mistakes, faults were put into the code on purpose, one at a time: 39 in
-Wave 5 and 76 in Wave 6 (11 in the sampler's shortcut, 12 in the masks of a step, 15 for the edges, 38 in
-whole answers). The tests notice all but one, which turned out to change nothing, and some only since a test
-was added.
+Wave 5, 76 in Wave 6 (11 in the sampler's shortcut, 12 in the masks of a step, 15 for the edges, 38 in
+whole answers) and 75 in Wave 7 (arguments between tags, and answers in three formats). The tests notice all but
+two, which turned out to change nothing, and some only since a test was added.
+
+**What 40 times as many found in Wave 7.** The first long run with arguments between tags failed, with the usual
+number of cases all passing. It showed five mistakes, all in tools that few people write: a panic, two kinds of text
+that the reader took for something else, calls refused that conform, and a place without a way out. Each has a test of
+its own now. So a change to this crate is worth a long run.
+
+**Through the server.** `response_format_fuzz.rs` asks over HTTP, with the real engine and scheduler on the reference
+backend, for answers held to random schemas: as `response_format`, or as the arguments of strict tools. The samplers are
+random too, and one request in six is free. The model has random weights: more than a third of its tokens were refused and
+drawn again. Each request is sent three times: alone and without drafts, then with three and with seven others and with
+drafts, in a stream or not. Four seeds with 840 requests per chat format:
+
+| Chat format | Schemas | Requests refused with the reason | Texts that ended | Calls that ended | Answers cut by their budget | Free answers | Tokens drawn again, in all three rounds |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Mistral | 4,184 | 774 | 921 | 552 | 409 | 579 | 111,384 |
+| Qwen4 | 4,277 | 802 | 503 | 366 | 925 | 555 | 319,614 |
+| Muse-Glimmer | 4,151 | 795 | 953 | 258 | 599 | 561 | 329,589 |
+
+- **Every text and every call that ended conforms**, by the validator of `tests/common`. Every text that was cut begins like
+  one that does.
+- **Every answer was the same in all three rounds,** those of the free requests too.
+- **Of the drafts that were certain 94 % were kept.** The others stood behind a draft of the model's that was wrong.
+
+**With questions from elsewhere.** The eval harness asks 240 questions with a schema and 240 with strict tools, and has a
+validator of its own that shares no code with these tests. A server with random weights took all of them in the formats of
+Mistral and Muse-Glimmer, and half of them in Qwen4's. It refused none. Of the replies that ended, 420 were held to a
+schema and 190 had calls of strict tools, and all of them conform.
 
 ## 7. How it is connected
 
@@ -514,7 +612,7 @@ was added.
 |---|---|---|
 | The crate | JSON, schemas, the parts of an answer, the vocabulary | `crates/sparkplug-grammar` |
 | The engine | that a request may bring a `Constraint`, which says what may come. Nothing of JSON | `sparkplug-core`, `constraint.rs` |
-| The server | the chat format, the fields of a request, and what to answer if a schema cannot be kept | `sparkplug-server`, `response_format.rs`: so far it takes no format but text, the rest is patch 1 of §7.4 |
+| The server | the chat format, the fields of a request, and what to answer if a schema cannot be kept | `sparkplug-server`, `response_format.rs` |
 
 **Which token comes** is settled in [ADR-015](ADRs/ADR-015-sampling-under-a-grammar.md): the one sampled as
 without a grammar, if it is allowed, and else a second draw among the allowed ones.
@@ -550,7 +648,8 @@ What a step does with it:
 3. **After it,** the host asks whether the tokens are allowed, with `draft` again. That takes 0.2 µs, and
    nearly always it is all there is to do.
 4. **If one is refused,** the step goes on from its head: the full logits over the readout that the trunk
-   left, `masks` for the window, and the second draw. Then the window is verified again.
+   left, `masks` for the window, and the second draw. Then the window is verified again. The masks
+   are made while the device computes those logits, so nobody waits for them.
 5. **`commit`** takes what the step emitted.
 
 - **A refused token costs a seventh of a step** at c1 `[ESTIMATE: the full head 2.19 ms, M2_NOTES.md §8 at
@@ -559,65 +658,67 @@ What a step does with it:
   twenty steps, that is 0.7 %.
 - **Where nothing may follow,** the request ends with an error of its own and the engine goes on. The server
   refuses schemas that have such places (§3.1).
+- **A token that was not allowed never comes to `commit`.** Should the engine break that promise all the same, the
+  session allows nothing from there on, so that request ends with an error, and the engine and the others go on.
 - **`ignore_eos` and a constraint** exclude each other, since a constrained text ends with a stop token.
 - **`EngineStats`** counts the tokens drawn again (`redrawn`) and the drafts of certain text by themselves
   (`forced_drafted`, `forced_accepted`): they are kept far more often than others and would hide what the
   drafters achieve. `/metrics` does not show these counts yet.
 
 The engine lane tests its hook with constraints made for the tests (C-1 to C-7, and ISO-7 to ISO-10). Six more
-tests were written here before that hook was seen, for a trait of the same shape, and pass on it (the last
-patch of §7.4): what a request says does not depend on K, on the head, on who samples or on its neighbours,
-and a dead end fails one request alone.
+tests were written here before that hook was seen, for a trait of the same shape, and pass on it
+(`crates/sparkplug-models/tests/constraint.rs`): what a request says does not depend on K, on the head, on who
+samples or on its neighbours, and a dead end fails one request alone.
 
 ### 7.3 The server
 
-What patch 1 does, for models with Mistral's format:
+What `response_format.rs` does (`hold`), for each of the three chat formats:
 
 1. **At start** the index of the vocabulary is made on a thread of its own, so no request waits for it.
-   Control tokens, tokens that end an answer and numbers without a token have no bytes in it.
-2. **`response_format`**, `text.format` and `strict` are read. A format is held or refused, whatever
-   `json_schema.strict` says: it is never dropped silently. Tools are held only if they say `strict: true`,
-   because clients send schemas today that nobody has checked.
+   Control tokens, tokens that end an answer and numbers without a token have no bytes in it. Nor has a token
+   that a tokenizer writes out like any text although it is a control token, as some do with `<think>`.
+2. **`response_format` and `strict`** are read. A format is held or refused, whatever `json_schema.strict` says.
+   Tools are held only if they say `strict: true`, because clients send schemas today that nobody has checked.
 3. **The schemas are compiled** before the engine gets the request, with `canonical()` and the members in the
-   client's order. What cannot be kept is a 400 with the keyword and its place:
-   `` the schema of `response_format` cannot be enforced: `pattern` is not supported in a constrained output
-   (at #/properties/zip) ``. So is a schema with dead ends (§3.1), with the advice to use `anyOf` or a
-   constant per branch.
-4. **Where the answer begins** is known from the prompt. A `prefix` message may have been begun by somebody
-   else and in another way. If it is no beginning of a canonical text, the rules are made again for any way
-   to write JSON, with at most 64 characters of whitespace in a row. If it is none of that either, the request
-   is a 400.
-5. **`/tokenize`** refuses what a chat is refused for.
+   client's order, and those of tools for the way in which the format writes arguments. What cannot be kept is a
+   400 with the keyword and its place: `` the schema of `response_format` cannot be enforced: `pattern` is not
+   supported in a constrained output (at #/properties/zip) ``. So are
 
-A request without a format and without strict tools gets no rules, and nothing changes for it.
+   | | The error |
+   |---|---|
+   | a schema with dead ends (§3.1) | names the `oneOf` that cannot be decided and its place, with the advice to use `anyOf` or a constant per branch |
+   | under `strict`, a word that nobody is held to (§4.3) | names the word and its place |
+   | a tool whose name the chat format would misread, and two of a name if one is strict | names the tool |
+   | what would do nothing where it stands: a schema beside the type `json_object`, `strict` beside the `json_schema` or the `function`, a mistyped member | names it, and says where it goes |
+   | a JSON format in an endpoint that has another name for it, or none, such as `/v1/completions` | names both |
+   | `stop` with a JSON format, `ignore_eos` with anything held | names the field |
 
-Ten tests run the server with the real engine and a model of random weights, which would never write JSON by
-itself: every finished answer conforms, in a stream and without, at every K, with tools and without, for
-several choices and for a crowd of clients, through chat completions and `/v1/responses`.
+4. **Where the answer begins** is known from the prompt: before the text, in the middle of reasoning, or in a call
+   that `tool_choice` has begun. A `prefix` message may have been begun by somebody else and in another way. If
+   it is no beginning of a canonical text, the rules are made again for any way to write JSON, with at most 64
+   characters of whitespace in a row. If it is none of that either, the request is a 400.
+5. **The answer is read** by the parser of its format, which takes the arguments of a strict tool by the rule of
+   §3.9.
+6. **The end.** `stop` and `tool_calls` say that the JSON, or every call, is complete. `length` says that
+   `max_tokens` cut it. An answer that cannot go on, since the model has no token for what has to come, is a 400,
+   or the error event of a stream.
 
-### 7.4 The patches
+A request without a format and without strict tools gets no rules, and nothing changes for it. The one case with
+rules that nobody asked for is Muse-Glimmer with `tool_choice: "required"` and several tools: its prompt cannot
+begin a call without saying of which, so the answer is held to one.
 
-Written with the crate, for files that belonged to others. The last two are applied; the others go on in this
-order.
+The decisions that a client meets are in [M3_SERVER_NOTES.md](M3_SERVER_NOTES.md) §3.6, and the tests in §6.
 
-| Patch | What it does | Without it |
-|---|---|---|
-| `1-response-format` | §7.3 | formats are refused, and `strict` has no effect |
-| `2-docs` | API_AND_CLI, SPEC, M3_SERVER_NOTES and the README say so | |
-| `optional-a-masks-behind-the-head` | after a refusal the masks are made while the device computes the full head | the step waits for them: 17 µs, or up to 0.5 ms with cold caches |
-| `optional-b-masked-draw`, applied | the engine's sampler looks only at the tokens near the best (§5.2) | a second draw inside a string took 0.15 to 1 ms. Now it is 0.02 to 0.13 ms, but at `min_p` 0 still 1 ms |
-| `optional-c-constraint-tests`, applied | six more tests of the engine's hook (§7.2), written independently of its own | |
-
-### 7.5 What is open
+### 7.4 What is open
 
 - **A real model.** How often is it refused, how much of the certain text does it cut as sparkplug does, what does a
   constrained answer cost, and how good is it? `redrawn` and `forced_accepted` answer the first two.
-- **Models with a chat format of their own.** Qwen4 and Muse-Glimmer write calls in tags, with bare values,
-  and that needs rules of its own. A `response_format` alone would need nothing new here, since the control
-  tokens around their reasoning can be `Marks`. But their renderers have no place that shows the model the
-  schema, so the server refuses it.
+- **Qwen4 is not told of the format.** Its template has no place for a schema, and a sentence put in its place would
+  make a prompt the model has never seen. The answer conforms, but the client has to say what it wants.
 - **Masks on the device.** §8 is the specification: 32 KB per row, and nothing would have to be done again after
   a refusal. Whether that pays depends on how often there is one.
+- **An error of its own for a dead end.** The engine says it with `EngineError::Config`, which the server knows by
+  its text.
 - **`/metrics`** should show `redrawn` and the forced drafts. A model that keeps writing what the grammar
   refuses is slow, and this is where one would see it.
 

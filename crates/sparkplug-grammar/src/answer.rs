@@ -665,6 +665,12 @@ impl AnswerSession {
         taken
     }
 
+    /// Lets nothing come any more, as behind the end of the answer.
+    #[cfg(feature = "engine")]
+    pub(crate) fn close(&mut self) {
+        (self.part, self.id) = (Part::Ended, number());
+    }
+
     /// Drafts for what must follow the committed tokens and then `drafts[..len]`, written after
     /// those. Returns how many drafts there are then: `len`, if nothing is certain there or if the
     /// drafts cannot come.

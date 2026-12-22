@@ -952,7 +952,7 @@ fn bad_requests() -> Vec<Bad> {
         field(Responses, "tools", &format!("[{{\"type\": \"function\", \"name\": \"f\", \"parameters\": {schema}}}]"), 400, "invalid_value");
     }
     let long = "too long ".repeat(1_000);
-    let (picture, format) = (r#"[{"role": "user", "content": [{"type": "image_url"}]}]"#, r#"{"type": "json_schema", "json_schema": {}}"#);
+    let picture = r#"[{"role": "user", "content": [{"type": "image_url"}]}]"#;
     for on in [Chat, Completions, Responses] {
         field(on, "model", "\"gpt-4\"", 404, "model_not_found");
     }
@@ -960,7 +960,10 @@ fn bad_requests() -> Vec<Bad> {
     field(Completions, "prompt", &format!("\"{long}\""), 400, "context_length_exceeded");
     field(Responses, "input", &format!("\"{long}\""), 400, "context_length_exceeded");
     field(Chat, "messages", picture, 400, "unsupported_content");
-    field(Chat, "response_format", format, 400, "unsupported_parameter");
+    field(Chat, "response_format", r#"{"type": "json_schema", "json_schema": {}}"#, 400, "invalid_value");
+    // Of a format that is right, what no answer can be held to.
+    let pattern = r#"{"type": "json_schema", "json_schema": {"name": "code", "schema": {"type": "string", "pattern": "^[A-Z]{3}$"}}}"#;
+    field(Chat, "response_format", pattern, 400, "unsupported_parameter");
     field(Completions, "suffix", "\"end\"", 400, "unsupported_parameter");
     field(Responses, "previous_response_id", "\"resp_1\"", 400, "unsupported_parameter");
 

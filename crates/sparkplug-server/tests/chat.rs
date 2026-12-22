@@ -248,8 +248,8 @@ async fn a10_invalid_requests_are_refused_before_anything_is_submitted() {
         (body(r#""n": "2""#), StatusCode::BAD_REQUEST, "invalid_value", Some("n")),
         (body(r#""prediction": "x""#), StatusCode::BAD_REQUEST, "invalid_value", Some("prediction")),
         (body(r#""prediction": {"type": "content", "content": 1}"#), StatusCode::BAD_REQUEST, "invalid_value", Some("prediction.content")),
-        (body(r#""response_format": {"type": "json_object"}"#), StatusCode::BAD_REQUEST, "unsupported_parameter", Some("response_format")),
-        (body(r#""response_format": {"type": "json_schema", "json_schema": {}}"#), StatusCode::BAD_REQUEST, "unsupported_parameter", Some("response_format")),
+        (body(r#""response_format": "json_object""#), StatusCode::BAD_REQUEST, "invalid_value", Some("response_format")),
+        (body(r#""response_format": {"type": "json_schema", "json_schema": {}}"#), StatusCode::BAD_REQUEST, "invalid_value", Some("response_format")),
         (body(r#""temperature": 3"#), StatusCode::BAD_REQUEST, "invalid_value", Some("temperature")),
         (body(r#""top_p": 0"#), StatusCode::BAD_REQUEST, "invalid_value", Some("top_p")),
         (body(r#""top_k": -1"#), StatusCode::BAD_REQUEST, "invalid_value", Some("top_k")),
@@ -1710,16 +1710,21 @@ async fn a73_a_forced_call_is_begun_for_the_model() {
         assert_eq!(chunks[1]["choices"][0]["delta"]["tool_calls"][0]["function"], json!({"name": "edit", "arguments": ""}));
         assert_eq!(assemble(&chunks).tool_calls[0].2, r#"{"line": 3}"#);
     }
-    // Of several functions Qwen4 chooses one. Muse-Glimmer writes first whom it calls: it cannot be made to
-    // call any.
+    // Of several functions the model chooses one. Muse-Glimmer writes first whom it calls, so there is nothing to
+    // begin for it: its answer is held to a call of one of them.
     let any = body(&format!(r#"{two}, "tool_choice": "required""#));
-    let rig = native(Grammar::Qwen4, server_config());
-    rig.say(&[&[&["<function=edit>\n"][..], &line(Grammar::Qwen4)].concat()]);
-    let v = rig.complete(&any).await;
-    assert!(rig.show(&rig.source.last().prompt).ends_with("<think></think><tool_call>\n"));
-    assert_eq!(message(&v)["tool_calls"][0]["function"]["name"], "edit");
-    let (status, v) = native(Grammar::MuseGlimmer, server_config()).post(&any).await;
-    assert_eq!((status, error_code(&v).as_str(), &v["error"]["param"]), (StatusCode::BAD_REQUEST, "unsupported_parameter", &json!("tool_choice")));
+    for (grammar, end, called) in [
+        (Grammar::Qwen4, "<think></think><tool_call>\n", vec!["<function=edit>\n"]),
+        (Grammar::MuseGlimmer, "<|start|>assistant", vec![" to=edit", "<|message|>", "<atem:function_calls>\n<atem:invoke name=\"edit\">\n"]),
+    ] {
+        let rig = native(grammar, server_config());
+        rig.say(&[&[called, line(grammar)].concat()]);
+        let v = rig.complete(&any).await;
+        let request = rig.source.last();
+        assert!(rig.show(&request.prompt).ends_with(end), "{}", rig.show(&request.prompt));
+        assert_eq!(request.constraint.is_some(), grammar == Grammar::MuseGlimmer);
+        assert_eq!((finish(&v), &message(&v)["tool_calls"][0]["function"]["name"]), ("tool_calls", &json!("edit")));
+    }
 }
 
 /// What the renderer refuses is an error of the field it is about; so is what no renderer is asked.

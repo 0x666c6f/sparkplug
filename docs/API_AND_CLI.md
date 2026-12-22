@@ -445,10 +445,11 @@ Not provided in version 1: `/v1/embeddings`, Anthropic `/v1/messages` ([SPEC.md]
 | `top_k` | integer ≥ 0 | extension | 0 = off |
 | `min_p` | number [0, 1) | extension | |
 | `seed` | integer | yes | same seed, prompt and parameters ⇒ same tokens (invariant I8) |
-| `stop` | string or array of ≤ 4 strings | yes | matched on content text; the match is not returned |
+| `stop` | string or array of ≤ 4 strings | yes | matched on content text; the match is not returned. Not together with a JSON `response_format` |
+| `ignore_eos` | boolean | extension | for measurements: no token ends the answer, so it has as many tokens as its budget allows. Not together with anything the answer is held to (§6.5) |
 | `stream` | boolean | yes | |
 | `stream_options.include_usage` | boolean | yes | |
-| `tools` | array of `{"type":"function","function":{name, description, parameters}}` | yes | |
+| `tools` | array of `{"type":"function","function":{name, description, parameters, strict}}` | yes | with `strict: true` the arguments of its calls conform to `parameters` (§6.5) |
 | `tool_choice` | `"auto"` \| `"none"` \| `"required"` \| `{"type":"function","function":{"name":…}}` | yes | see §6.5 |
 | `parallel_tool_calls` | boolean | yes | default true |
 | `reasoning_effort` | `"none"` \| `"low"` \| `"high"` \| `"max"` | yes | rendered into the model settings (§6.3); a model with a chat format of its own has its own words |
@@ -459,14 +460,16 @@ Not provided in version 1: `/v1/embeddings`, Anthropic `/v1/messages` ([SPEC.md]
 | `repetition_penalty` | number | extension | host sampler |
 | `n` | integer 1–128 | yes | that many answers to one evaluation of the prompt. The first is the one `n: 1` gives; the seeds of the others follow from its seed. A request has no more answers generated at a time than `--max-concurrency` |
 | `prediction` | `{"type":"content","content":…}` | yes | a text the answer will probably repeat, such as the file it edits: a string, or an array of text parts. A hint for the host drafter, and without `--host-drafter` it has no effect; no answer changes |
-| `response_format` | object | only `{"type":"text"}` | `json_object` / `json_schema` → 400 `unsupported_parameter` |
+| `response_format` | `{"type":"text"}` \| `{"type":"json_object"}` \| `{"type":"json_schema","json_schema":{name, schema, strict}}` | yes | the content is JSON that conforms, or the request is refused (§6.5) |
 | `user`, `metadata`, `store` | | accepted, ignored | |
 | `x_mtp_k` | 0 \| 1 \| 2 | extension | per-request K; without it the server's `mtp_k` (§6.6) |
 | `x_cache` | `"use_and_store"` \| `"use_only"` \| `"bypass"` | extension | prefix-cache policy |
 
 Requests whose sampling parameters the in-graph sampler supports (temperature 0, or 0 < temperature ≤ 1
 with `min_p ≥ 0.005`; no logprobs, bias or penalties) take the fast path: Q2 screen, fused step graph.
-All others are correct but slower; the response does not say which path ran, `/metrics` does.
+All others are correct but slower; the response does not say which path ran, `/metrics` does. A
+`response_format` or a `strict` tool takes no request off the fast path: only a step in which the model
+says what is not allowed goes on from the full head.
 
 Validation happens before queueing: a prompt that renders to more than `max-context − 1` tokens is
 rejected with 400 `context_length_exceeded`; `max_tokens` is clamped to the remaining context.
@@ -503,7 +506,7 @@ rejected with 400 `context_length_exceeded`; `max_tokens` is clamped to the rema
 - `reasoning` is present only if the model produced reasoning; `tool_calls` only if it called tools;
   `content` is `null` when there are tool calls and no content.
 - `finish_reason`: `stop` (EOS or a stop string), `length` (`max_tokens` or context exhausted),
-  `tool_calls`.
+  `tool_calls` (§6.5).
 - `completion_tokens` counts every emitted token, including reasoning and special tokens.
 - `system_fingerprint` is `spk-` followed by the first 8 hex digits of the artifact UUID.
 - With `n > 1`, `choices` has an entry for each answer, by `index`. `usage` counts the prompt once and the
@@ -689,9 +692,11 @@ The parser consumes **token ids**, not text, so content that merely looks like a
   `[ARGS]` arrives; argument text follows as it is generated.
 - Tool-call ids are 9 random alphanumeric characters, the format the baseline's Mistral parser produces
   `[WT: vllm tool parser]`.
-- `finish_reason` is `tool_calls` if at least one tool call was parsed.
+- `finish_reason` is `tool_calls` if at least one tool call was parsed, also where the budget cut it. Only an
+  answer that is held to a format or to strict tools has `length` then.
 - Arguments are returned verbatim. If they are not valid JSON at the end of generation the response is
-  still returned and `sparkplug_tool_call_invalid_json_total` is incremented.
+  still returned and `sparkplug_tool_call_invalid_json_total` is incremented. For a tool that is `strict` that
+  takes a budget that ran out.
 - This mirrors the baseline's `--reasoning-parser mistral --tool-call-parser mistral --enable-auto-tool-choice`
   configuration `[STUDY, deploy-vllm-sanitized.json]`.
 
@@ -704,16 +709,39 @@ The parser consumes **token ids**, not text, so content that merely looks like a
 | `"required"` | tools rendered; `[TOOL_CALLS]` is appended to the prompt, so the output starts in `ToolName` |
 | named function | tools rendered; `[TOOL_CALLS] T(name) [ARGS]` appended, so the output starts in `ToolArgs` of that function |
 
-Forcing is by prompt prefix, not by grammar: the function name is guaranteed, the JSON validity of the
-arguments is not ([SPEC.md](SPEC.md) §11). With `parallel_tool_calls: false`, generation stops when a
+Forcing is by prompt prefix: the function name is guaranteed. The arguments conform to `parameters` if the tool
+is `strict`; else not even their JSON is certain. With `parallel_tool_calls: false`, generation stops when a
 second `[TOOL_CALLS]` is emitted.
 
 **Models with a chat format of their own.** The answers of Qwen4 and Muse-Glimmer are read by parsers of
 their own, over token ids as well, into the same reasoning, content and calls. Both write a call in tags and
 its values bare; the arguments are made a JSON object as they are generated, and the schema of the tool says
-what a value is, so `75001` is a string where one is declared. `tool_choice: "required"` with several tools is
-refused for Muse-Glimmer, which names the function before it begins the call. What was decided where the
-references differ is in [M3_SERVER_NOTES.md](M3_SERVER_NOTES.md) §3.4.
+what a value is, so `75001` is a string where one is declared. Muse-Glimmer names the function before it begins
+the call, so with `tool_choice: "required"` and several tools its answer is held to a call of one of them. What
+was decided where the references differ is in [M3_SERVER_NOTES.md](M3_SERVER_NOTES.md) §3.4.
+
+**Structured output.** With `response_format` the content of an answer is JSON: an object with `json_object`, a
+value that conforms to the schema with `json_schema`. With `strict: true` in a tool, so are the arguments of its
+calls. The model chooses the text, and whatever does not conform is never emitted
+([V2_GRAMMAR_CONSTRAINED.md](V2_GRAMMAR_CONSTRAINED.md)). It works for every model, in streams, with `n` and beside
+other requests.
+
+- **What is asked for is kept or refused.** The server knows most of JSON Schema Draft 7. A schema with anything it
+  cannot enforce (`pattern`, `multipleOf`, `not`, a `oneOf` it cannot decide, …) is a 400 that names the keyword and
+  its place, whether or not it is `strict`: ``the schema of `response_format` cannot be enforced: `pattern` is not
+  supported in a constrained output (at #/properties/zip)``. Words without force, like `format`, are refused only
+  under `strict: true`. What would do nothing where it stands is a 400 as well: a `schema` beside the type
+  `json_object`, `strict` beside the `function` of a tool, a JSON `response_format` in `/v1/completions`, or a field
+  that other servers have for it, such as vLLM's `guided_json`.
+- **Reasoning is free**, and so are the arguments of tools that are not `strict`. With `tools` beside a format the
+  model may call one in place of the JSON.
+- **An answer that ended is complete.** With `finish_reason: "length"` the budget cut it, and the JSON, or the last
+  call, is not.
+- Members come in the order of the schema. Those it does not name are left out, unless `additionalProperties`
+  asks for them.
+- **Say in a message what is wanted.** Mistral's and Muse-Glimmer's prompts show the model the schema; Qwen4's has no
+  place for it.
+- The answer to `ignore_eos`, or to `stop` with a JSON format, is 400 `invalid_value`.
 
 ### 6.6 `GET /v1/models`
 
@@ -839,8 +867,8 @@ for these series are in [deploy/observability](../deploy/observability/README.md
 | HTTP | `type` | `code` | When |
 |---:|---|---|---|
 | 400 | `invalid_request_error` | `invalid_json` | body is not JSON |
-| 400 | `invalid_request_error` | `invalid_value` | a field has the wrong type or range (`param` names it) |
-| 400 | `invalid_request_error` | `unsupported_parameter` | a field, or a value of one, that the server does not implement, such as a `response_format` other than text; unknown field with `--strict-requests` |
+| 400 | `invalid_request_error` | `invalid_value` | a field has the wrong type or range (`param` names it). Without a `param`: the model has no token for what the answer is held to, which can show in the middle of a stream |
+| 400 | `invalid_request_error` | `unsupported_parameter` | a field, or a value of one, that the server does not implement, such as a schema with a keyword it cannot enforce; unknown field with `--strict-requests` |
 | 400 | `invalid_request_error` | `unsupported_content` | image, audio or file content part |
 | 400 | `invalid_request_error` | `context_length_exceeded` | rendered prompt does not fit; one whose length alone says so is not tokenised, and the message then gives the fewest tokens it can be (`prompt is at least … tokens`) |
 | 401 | `authentication_error` | `invalid_api_key` | missing or wrong bearer token |
@@ -857,7 +885,7 @@ for these series are in [deploy/observability](../deploy/observability/README.md
 
 ### 6.10 `POST /v1/completions`
 
-A text goes on. Sampling, `stop`, `seed`, `stream`, `stream_options`, `logit_bias`, the penalties,
+A text goes on. Sampling, `stop`, `ignore_eos`, `seed`, `stream`, `stream_options`, `logit_bias`, the penalties,
 `x_mtp_k` and `x_cache` are those of §6.1; there is no reasoning and there are no tool calls, and
 control tokens are left out of the text. The rest:
 
@@ -870,6 +898,7 @@ control tokens are left out of the text. The rest:
 | `echo` | boolean | the answers begin with the prompt; not together with `logprobs` |
 | `add_special_tokens` | boolean | extension, default true: a text gets the token in front that every text of the model begins with |
 | `suffix` | string | refused unless empty |
+| `response_format` | object | refused unless `{"type":"text"}`: chats and responses can be held to a format (§6.5) |
 
 The answer is a `text_completion` with `choices[].{index, text, logprobs, finish_reason}` and `usage`; a
 stream is chunks of the same shape and ends with `data: [DONE]`.
@@ -888,11 +917,12 @@ sampling, cache and usage are those of §6.1 and §6.4.
 | `input` | required: a string, which is a user message, or an array of items |
 | `instructions` | the first system message |
 | `max_output_tokens` | the budget, reasoning included |
-| `tools`, `tool_choice` | functions, in this endpoint's flat form: `{"type":"function","name":…,"parameters":…}` |
+| `tools`, `tool_choice` | functions, in this endpoint's flat form: `{"type":"function","name":…,"parameters":…,"strict":…}`. Without `strict` a tool is not held to its parameters, unlike at OpenAI |
+| `text.format` | as `response_format` in §6.1, in this endpoint's flat form: `{"type":"json_schema","name":…,"schema":…,"strict":…}` |
 | `parallel_tool_calls` | as in §6.1 |
 | `reasoning.effort` | as `reasoning_effort` in §6.1. `reasoning.summary` is accepted; there are no summaries |
 | `include`, `top_logprobs` | log-probabilities of the tokens of the texts with `"message.output_text.logprobs"`; the other values of OpenAI's list are accepted and have no effect |
-| sampling, `stream`, `metadata`, `user`, `stop`, `seed`, `x_mtp_k`, `x_cache`, … | as in §6.1 |
+| sampling, `stream`, `metadata`, `user`, `stop`, `ignore_eos`, `seed`, `x_mtp_k`, `x_cache`, … | as in §6.1 |
 | `store`, `service_tier`, `text.verbosity`, `safety_identifier`, `prompt_cache_key`, `prompt_cache_retention`, `max_tool_calls` | accepted without effect; `store` is always `false` in the answer |
 
 **Items in**: `message` (roles `user`, `system`, `developer`, `assistant`), `reasoning`,
@@ -903,8 +933,7 @@ the order they were generated. What a client gets it can send back as it is.
 
 **Refused by name** (400 `unsupported_parameter`): `previous_response_id`, `conversation`, `prompt`,
 `background: true` and items of type `item_reference`, since the server keeps nothing between requests;
-tools other than functions, which it would have to run itself; a `text.format` other than text;
-`truncation: "auto"`.
+tools other than functions, which it would have to run itself; `truncation: "auto"`.
 
 `status` is `completed`, or `incomplete` with `incomplete_details.reason` `max_output_tokens` when the
 budget or the context ended the answer; its last item is then `incomplete` too. An unfinished text or

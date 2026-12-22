@@ -103,7 +103,7 @@ _BY_STATUS = {
     503: UnavailableError,
 }
 # An error inside a stream has no status of its own: the stream began with a 200.
-_STATUS_IN_A_STREAM = {"queue_full": 429, "queue_timeout": 503, "shutting_down": 503, "not_ready": 503}
+_STATUS_IN_A_STREAM = {"invalid_value": 400, "queue_full": 429, "queue_timeout": 503, "shutting_down": 503, "not_ready": 503}
 
 
 def error_of_reply(status: int, body: bytes, retry_after: Optional[float]) -> ApiError:

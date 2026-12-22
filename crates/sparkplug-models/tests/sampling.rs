@@ -347,8 +347,9 @@ fn c1_a_token_that_is_not_allowed_is_drawn_again_from_those_that_are() {
                 assert_eq!(token, if refused { draw(&|t| next.has(t), at | 1 << 63) } else { first }, "token {i}, {sampling:?}");
             }
             assert_eq!((text.len(), text.last(), finish_reason(&ev)), (form_len(3, 8), Some(&END), Some(FinishReason::Stop)), "{sampling:?}");
-            // It was asked for masks where a token was refused, and told of every token once.
-            assert_eq!(*asked.masks.lock().unwrap(), vec![0; redrawn as usize], "{sampling:?}");
+            // It was asked for masks once in every step, since the step makes the logits of the whole head, and
+            // told of every token once.
+            assert_eq!(*asked.masks.lock().unwrap(), vec![0; text.len()], "{sampling:?}");
             assert_eq!(*asked.commits.lock().unwrap(), text);
             assert_eq!(r.engine.stats().redrawn, redrawn);
             let host = if sampling.in_graph(logprobs) { redrawn } else { text.len() as u64 };

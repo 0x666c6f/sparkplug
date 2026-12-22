@@ -109,6 +109,14 @@ pub(crate) struct Tagged {
     pub other: u8,
 }
 
+impl Tagged {
+    /// The kinds of the argument whose name has this rank, if some object declares it.
+    pub fn declared(&self, rank: u32) -> Option<Kinds> {
+        let i = self.kinds.binary_search_by_key(&rank, |(rank, _)| *rank).ok()?;
+        Some(Kinds(self.kinds[i].1))
+    }
+}
+
 /// A JSON grammar, compiled from a schema.
 ///
 /// It is immutable and is shared by the states of all requests that use it.
@@ -202,16 +210,11 @@ impl Grammar {
     /// tags is. None if the grammar is not one of [arguments between tags](Self::tagged_arguments).
     pub fn argument(&self, name: &str) -> Kinds {
         let Some(tagged) = &self.tagged else { return Kinds::default() };
-        let spelled = tagged.tags.spelled(name).unwrap_or_default();
-        let node = spelled.chars().fold(ROOT, |node, c| self.strings.child(node, c as u32));
-        self.kinds(self.strings.rank(node))
-    }
-
-    /// The kinds of the argument whose name has this rank, if it is one of the declared ones.
-    pub(crate) fn kinds(&self, rank: u32) -> Kinds {
-        let Some(tagged) = &self.tagged else { return Kinds::default() };
-        let declared = tagged.kinds.binary_search_by_key(&rank, |(rank, _)| *rank);
-        Kinds(declared.map_or(tagged.other, |i| tagged.kinds[i].1))
+        let declared = tagged.tags.spelled(name).and_then(|name| {
+            let node = name.chars().fold(ROOT, |node, c| self.strings.child(node, c as u32));
+            tagged.declared(self.strings.rank(node))
+        });
+        declared.unwrap_or(Kinds(tagged.other))
     }
 
     /// Keywords of the schema that the grammar does not enforce because Draft 7 gives them no

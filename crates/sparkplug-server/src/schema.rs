@@ -40,6 +40,7 @@ pub(crate) const COMMON_FIELDS: &[&str] = &[
     "min_p",
     "seed",
     "stop",
+    "ignore_eos",
     "stream",
     "stream_options",
     "logit_bias",
@@ -169,14 +170,30 @@ impl Fields {
         }
     }
 
-    /// With `--strict-requests`, a field that is in none of the lists is an error.
+    /// A field that is in none of the lists is ignored, or an error with `--strict-requests`. One that asks for an
+    /// answer of a certain form is always an error: that has another name in this endpoint, or none, and nobody
+    /// would keep it.
     pub fn only(&self, limits: &Limits<'_>, known: &[&[&str]]) -> Result<(), ApiError> {
-        match self.0.iter().find(|(k, _)| !known.iter().any(|list| list.contains(&k.as_str()))) {
-            Some((unknown, _)) if limits.strict => {
+        let mut unknown = self.0.iter().filter(|(k, _)| !known.iter().any(|list| list.contains(&k.as_str())));
+        if limits.strict {
+            return unknown.next().map_or(Ok(()), |(unknown, _)| {
                 Err(ApiError::unsupported_parameter(unknown, format!("unknown field `{unknown}` (the server runs with --strict-requests)")))
-            }
-            _ => Ok(()),
+            });
         }
+        let is_json = |format: &Value| !format.is_null() && format.get("type").and_then(Value::as_str) != Some("text");
+        let form = unknown.find_map(|(name, value)| match name.as_str() {
+            "response_format" => is_json(value).then_some("response_format"),
+            "text" => value.get("format").is_some_and(is_json).then_some("text.format"),
+            // As vLLM, SGLang and llama.cpp have it.
+            "guided_json" | "guided_regex" | "guided_choice" | "guided_grammar" | "structured_outputs" | "regex" | "ebnf" | "grammar" | "json_schema" => {
+                (!value.is_null()).then_some(name.as_str())
+            }
+            _ => None,
+        });
+        form.map_or(Ok(()), |name| {
+            let message = format!("this endpoint has no `{name}`: a chat has `response_format`, and a response has `text.format`");
+            Err(ApiError::unsupported_parameter(name, message))
+        })
     }
 
     pub fn string(&self, key: &str) -> Result<Option<&str>, ApiError> {
@@ -257,6 +274,8 @@ pub struct Common {
     pub min_p: Option<f32>,
     pub seed: Option<u64>,
     pub stop: Vec<String>,
+    /// The answer has as many tokens as its budget allows, whatever the model says: for measurements.
+    pub ignore_eos: bool,
     pub stream: bool,
     pub logit_bias: Vec<(TokenId, f32)>,
     pub presence_penalty: f32,
@@ -304,6 +323,7 @@ impl Common {
             // Any integer is a seed: it is taken modulo 2^64.
             seed: body.int("seed")?.map(|s| s as u64),
             stop: stop(body.get("stop"))?,
+            ignore_eos: body.boolean("ignore_eos")?.unwrap_or(false),
             stream: body.boolean("stream")?.unwrap_or(false),
             logit_bias: logit_bias(body.get("logit_bias"), limits.vocab_size)?,
             presence_penalty: body.ranged("presence_penalty", &PENALTY)?.unwrap_or(0.0),
@@ -489,7 +509,7 @@ fn prediction(v: Option<&Value>) -> Result<String, ApiError> {
 /// The fields that decide the prompt: of a chat, and of whatever is turned into one.
 pub(crate) fn conversation(body: &mut Fields, limits: &Limits<'_>) -> Result<Conversation, ApiError> {
     // It belongs to the prompt: a model that is to answer in JSON is told so there.
-    let format = response_format::parse(body.get("response_format"), "response_format")?;
+    let format = response_format::parse(body.get("response_format"))?;
     let messages = match body.take("messages") {
         Some(Value::Array(list)) if !list.is_empty() => Value::Array(list),
         Some(Value::Array(_)) => return Err(ApiError::invalid_value("messages", "`messages` must not be empty")),
@@ -498,13 +518,17 @@ pub(crate) fn conversation(body: &mut Fields, limits: &Limits<'_>) -> Result<Con
     };
     match limits.grammar {
         None => mistral(messages, format, body),
-        Some(grammar) => native(grammar, messages, body),
+        Some(grammar) => native(grammar, messages, format, body),
     }
 }
 
 /// `tools`, if there are any to speak of.
 fn tools(body: &mut Fields) -> Result<Option<Value>, ApiError> {
     match body.take("tools") {
+        // It would do nothing there.
+        Some(Value::Array(tools)) if tools.iter().any(|tool| tool.get("strict") == Some(&Value::Bool(true))) => {
+            Err(ApiError::invalid_value("tools", "`strict` goes into the `function` of a tool"))
+        }
         Some(other) if other.as_array().is_none() => Err(ApiError::invalid_value("tools", format!("`tools` must be an array, not {}", article(&other)))),
         tools => Ok(tools),
     }
@@ -570,7 +594,7 @@ fn mistral(messages: Value, response_format: ResponseFormat, body: &mut Fields) 
 }
 
 /// A conversation for the renderer of the model's own format, which gets the fields as they are.
-fn native(grammar: Grammar, messages: Value, body: &mut Fields) -> Result<Conversation, ApiError> {
+fn native(grammar: Grammar, messages: Value, response_format: ResponseFormat, body: &mut Fields) -> Result<Conversation, ApiError> {
     if body.boolean("continue_final_message")? == Some(true) {
         let message = "the chat format of this model has no message that the model continues";
         return Err(ApiError::unsupported_parameter("continue_final_message", message));
@@ -589,7 +613,7 @@ fn native(grammar: Grammar, messages: Value, body: &mut Fields) -> Result<Conver
     }
     let mut fields = vec![("messages".to_owned(), messages)];
     fields.extend(tools(body)?.map(|list| ("tools".to_owned(), list)));
-    for name in ["reasoning_effort", "chat_template_kwargs"] {
+    for name in ["reasoning_effort", "chat_template_kwargs", "response_format"] {
         fields.extend(body.take(name).map(|value| (name.to_owned(), value)));
     }
     // The names are checked together with what is made of them, so the choice is read before them.
@@ -601,7 +625,8 @@ fn native(grammar: Grammar, messages: Value, body: &mut Fields) -> Result<Conver
         .collect();
     let tool_choice = tool_choice(body, &declared.iter().map(String::as_str).collect::<Vec<_>>());
     // A tool that is wrong is the reason why it cannot be chosen.
-    let request = NativeRequest::new(grammar, fields, tool_choice.clone().unwrap_or_default()).map_err(|(field, e)| template_error(field, e))?;
+    let request =
+        NativeRequest::new(grammar, fields, tool_choice.clone().unwrap_or_default(), response_format).map_err(|(field, e)| template_error(field, e))?;
     tool_choice.map(|_| Conversation::Native(request))
 }
 
@@ -786,10 +811,70 @@ mod tests {
         // Only the name that counts has to be in range.
         assert_eq!(with(r#""max_tokens": 0, "max_completion_tokens": 4"#).unwrap().max_tokens, Some(4));
         assert_eq!(rejected(with(r#""max_tokens": "x", "max_completion_tokens": 4"#)), invalid("max_tokens"));
-        for unsupported in ["json_object", "json_schema"] {
-            let r = with(&format!(r#""response_format": {{"type": "{unsupported}"}}"#));
-            assert_eq!(rejected(r), (400, "unsupported_parameter", Some("response_format".into())));
+    }
+
+    #[test]
+    fn a_response_format_is_a_type_and_maybe_a_schema() {
+        let format = |format: &str| with(&format!(r#""response_format": {format}"#)).map(|r| asked(&r).response_format.clone());
+        assert_eq!(format(r#"{"type": "text"}"#), Ok(ResponseFormat::Text));
+        assert_eq!(format("null"), Ok(ResponseFormat::Text));
+        assert_eq!(format(r#"{"type": "json_object"}"#), Ok(ResponseFormat::JsonObject));
+        assert_eq!(format(r#"{"type": "json_object", "json_schema": null}"#), Ok(ResponseFormat::JsonObject));
+        // In the order the client wrote it in, which is that of the answer.
+        let schema = r#"{"type": "object", "properties": {"b": {"type": "integer"}, "a": {"type": "string"}}, "required": ["b", "a"]}"#;
+        let of_schema = |rest: &str| format!(r#"{{"type": "json_schema", "json_schema": {{"name": "answer", "schema": {schema}{rest}}}}}"#);
+        for (rest, said) in
+            [("", false), (r#", "strict": true"#, true), (r#", "strict": false, "description": "d""#, false), (r#", "strict": null, "version": null"#, false)]
+        {
+            let Ok(ResponseFormat::JsonSchema { schema: read, strict }) = format(&of_schema(rest)) else { panic!("{rest}") };
+            assert_eq!((pyjson::dumps(&read).as_str(), strict), (schema, said));
         }
+        // In a format of the model's own the renderer gets it as it is, unless it is nothing to speak of.
+        let served = served();
+        let limits = Limits { served: &served, strict: true, vocab_size: 512, grammar: Some(Grammar::Qwen4) };
+        let native = |format: &str| {
+            let body = format!(r#"{{"model": "spark", "messages": [{{"role": "user", "content": "hi"}}], "response_format": {format}}}"#);
+            ChatRequest::parse(body.as_bytes(), &limits)
+        };
+        let native_request = |format: &str| match native(format).map(|r| r.prompt) {
+            Ok(Conversation::Native(request)) => request,
+            other => panic!("{format}: {other:?}"),
+        };
+        let request = native_request(&of_schema(r#", "strict": true"#));
+        let ResponseFormat::JsonSchema { strict: true, .. } = request.response_format else { panic!("{request:?}") };
+        assert_eq!(pyjson::dumps(request.field("response_format").unwrap()), of_schema(r#", "strict": true"#));
+        let request = native_request(r#"{"type": "text"}"#);
+        assert_eq!((&request.response_format, request.field("response_format")), (&ResponseFormat::Text, None));
+        for wrong in [
+            "{}",
+            r#""json_object""#,
+            r#"{"type": null}"#,
+            r#"{"type": "yaml"}"#,
+            r#"{"type": "json_schema"}"#,
+            r#"{"type": "json_schema", "json_schema": {}}"#,
+            r#"{"type": "json_schema", "json_schema": {"schema": {}}}"#,
+            r#"{"type": "json_schema", "json_schema": {"name": "answer", "schema": {"type": "strnig"}}}"#,
+            &of_schema(r#", "strict": "yes""#),
+            &of_schema(r#", "strcit": true"#),
+            // A schema that nobody would hold the answer to, and a `strict` that nobody would read.
+            r#"{"type": "json_object", "schema": {"type": "object"}}"#,
+            r#"{"type": "json_object", "value": {"type": "object"}}"#,
+            r#"{"type": "json_schema", "name": "answer", "schema": {}}"#,
+            &of_schema("").replace(r#""json_schema", "#, r#""json_object", "#),
+            &of_schema("").replace(r#""json_schema", "#, r#""text", "#),
+            &of_schema("").replace(r#""json_schema", "#, r#""json_schema", "strict": true, "#),
+        ] {
+            assert_eq!(rejected(with(&format!(r#""response_format": {wrong}"#))), invalid("response_format"), "{wrong}");
+            assert_eq!(rejected(native(wrong)), invalid("response_format"), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn the_end_of_an_answer_can_be_ignored() {
+        assert!(!with("\"seed\": 1").unwrap().common.ignore_eos);
+        assert!(!with("\"ignore_eos\": null").unwrap().common.ignore_eos);
+        assert!(with("\"ignore_eos\": true").unwrap().common.ignore_eos);
+        assert_eq!(rejected(with("\"ignore_eos\": 1")), invalid("ignore_eos"));
     }
 
     #[test]
@@ -836,6 +921,13 @@ mod tests {
         let body = r#"{"model": "spark", "messages": [{"role": "user", "content": "hi"}], "service_tier": "auto", "user": "u"}"#;
         assert!(parse_with(body, false).is_ok());
         assert_eq!(rejected(parse_with(body, true)), (400, "unsupported_parameter", Some("service_tier".into())));
+        // Whoever has the format of a response in a chat does not get it. That is no field to ignore.
+        let response = |format: &str| body.replace(r#""service_tier": "auto""#, &format!(r#""text": {{"verbosity": "low", "format": {format}}}"#));
+        assert_eq!(rejected(parse_with(&response(r#"{"type": "json_object"}"#), false)), (400, "unsupported_parameter", Some("text.format".into())));
+        assert!(parse_with(&response(r#"{"type": "text"}"#), false).is_ok() && parse_with(&response("null"), false).is_ok());
+        let guided = |schema: &str| body.replace(r#""service_tier": "auto""#, &format!(r#""guided_json": {schema}"#));
+        assert_eq!(rejected(parse_with(&guided(r#"{"type": "object"}"#), false)), (400, "unsupported_parameter", Some("guided_json".into())));
+        assert!(parse_with(&guided("null"), false).is_ok());
         // Every documented field passes strict mode.
         let all = [COMMON_FIELDS, CHAT_FIELDS]
             .concat()
@@ -924,7 +1016,7 @@ mod tests {
         let declared = asked(&r).tools.as_deref().unwrap();
         assert_eq!((declared[0].name.as_str(), declared[0].description.as_str()), ("get_weather", "Weather"));
         assert_eq!(pyjson::dumps(&declared[0].parameters), r#"{"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}"#);
-        assert_eq!(declared[1], Tool { name: "now".into(), description: String::new(), parameters: Value::Object(vec![]) });
+        assert_eq!(declared[1], Tool { name: "now".into(), description: String::new(), parameters: Value::Object(vec![]), strict: false });
         for (choice, want) in [
             (r#""auto""#, ToolChoice::Auto),
             (r#""none""#, ToolChoice::None),
@@ -945,6 +1037,7 @@ mod tests {
             (r#""tools": [{"type": "function", "function": {"description": "x"}}]"#, "tools"),
             (r#""tools": [{"type": "function", "function": {"name": "f", "description": 1}}]"#, "tools"),
             (r#""tools": [{"type": "function", "function": {"name": "f", "parameters": "x"}}]"#, "tools"),
+            (r#""tools": [{"type": "function", "strict": true, "function": {"name": "f"}}]"#, "tools"),
             (r#""tool_choice": "required""#, "tool_choice"),
             (r#""tools": [], "tool_choice": "required""#, "tool_choice"),
             (r#""tool_choice": "sometimes""#, "tool_choice"),

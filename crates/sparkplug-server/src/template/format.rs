@@ -10,10 +10,12 @@ use std::sync::Arc;
 
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::Tokenizer;
+use sparkplug_grammar::Layout;
 
 use super::calls::Signatures;
 use super::pyjson::{self, Value};
-use super::{fail, muse, qwen4, ErrorKind, Rendered, Result, TemplateError, ToolChoice};
+use super::request::strict;
+use super::{fail, muse, qwen4, ErrorKind, Rendered, ResponseFormat, Result, TemplateError, ToolChoice};
 use crate::parser::{Piece, Reader};
 use crate::prompt::Start;
 
@@ -43,6 +45,27 @@ impl Grammar {
             (Grammar::Qwen4, "none") => "off".into(),
             _ => effort,
         }
+    }
+
+    /// The token that ends a turn. A model can have others besides.
+    pub(crate) fn end_of_turn(self) -> &'static str {
+        match self {
+            Grammar::MuseGlimmer => "<|eot|>",
+            Grammar::Qwen4 => "<|im_end|>",
+        }
+    }
+
+    /// How an answer that starts at `start` is divided, for whoever says what may stand in it. `token` looks
+    /// a mark up; `None`: the format cannot do without one that is not there.
+    pub(crate) fn layout(self, token: impl Fn(&str) -> Option<TokenId>, start: &Start) -> Option<Layout> {
+        let pair = |open: &str, close: &str| token(open).zip(token(close));
+        Some(match self {
+            Grammar::MuseGlimmer => Layout::Muse { start: token("<|start|>")?, message: token("<|message|>")?, end: token("<|eom|>")? },
+            // It is the prompt that opens the reasoning, or says that there is none.
+            Grammar::Qwen4 => {
+                Layout::Qwen4 { think: pair("<think>", "</think>").filter(|_| *start == Start::Reasoning), call: pair("<tool_call>", "</tool_call>") }
+            }
+        })
     }
 
     /// The reader of an answer that starts at `start`, and what is known of it before its first token.
@@ -80,8 +103,10 @@ pub struct ChatFormat {
 
 impl ChatFormat {
     /// `render` is given the text of a JSON object with the fields of a chat request that decide its
-    /// prompt: `messages`, `tools`, `reasoning_effort` and `chat_template_kwargs`, as the client sent them. It
-    /// lays the prompt out up to where the model's answer begins, or says why it cannot.
+    /// prompt: `messages`, `tools`, `reasoning_effort`, `chat_template_kwargs` and `response_format`, as the
+    /// client sent them. Two things are for the server alone: a `response_format` that asks for a text, and
+    /// whether a tool is `strict`. It lays the prompt out up to where the model's answer begins, or says why
+    /// it cannot.
     pub fn new(grammar: Grammar, render: impl Fn(&str) -> std::result::Result<Rendered, String> + Send + Sync + 'static) -> ChatFormat {
         ChatFormat { grammar, render: Arc::new(render) }
     }
@@ -106,16 +131,13 @@ impl ChatFormat {
             }
             ToolChoice::Named(name) => Some(name.as_str()),
             // Whoever has to choose of one has no choice.
-            ToolChoice::Required => <&[String; 1]>::try_from(&request.tools[..]).ok().map(|[only]| only.as_str()),
+            ToolChoice::Required => <&[Callable; 1]>::try_from(&request.tools[..]).ok().map(|[only]| only.name.as_str()),
         };
         let start = match (self.grammar, named) {
             (Grammar::Qwen4, name) => qwen4::force(&mut prompt, name),
             (Grammar::MuseGlimmer, Some(name)) => muse::force(&mut prompt, name),
             // A message says first whom it is to: there is no beginning of a call to no tool in particular.
-            (Grammar::MuseGlimmer, None) => {
-                let message = "this model can be made to call a function that is named, or the only one there is, but not any of several";
-                return Err(("tool_choice", TemplateError { kind: ErrorKind::Unserved, message: message.into() }));
-            }
+            (Grammar::MuseGlimmer, None) => Start::AnyCall,
         };
         Ok((prompt, start))
     }
@@ -128,7 +150,15 @@ impl fmt::Debug for ChatFormat {
 }
 
 /// The fields a prompt can do without.
-const OPTIONAL: [&str; 3] = ["tools", "reasoning_effort", "chat_template_kwargs"];
+const OPTIONAL: [&str; 4] = ["tools", "reasoning_effort", "chat_template_kwargs", "response_format"];
+
+/// A tool the model is shown.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Callable {
+    pub name: String,
+    /// The schema that its arguments always conform to, if it is strict.
+    pub strict: Option<Value>,
+}
 
 /// A chat request for a model with a format of its own. What is in the messages is the renderer's to
 /// judge. The server reads what it answers for itself: the tools, whose names a call can be forced by and
@@ -138,9 +168,10 @@ pub struct Request {
     /// What the renderer gets.
     fields: Vec<(String, Value)>,
     pub tool_choice: ToolChoice,
-    /// The names of the tools the model is shown.
-    pub tools: Vec<String>,
+    /// The tools the model is shown.
+    pub tools: Vec<Callable>,
     pub signatures: Arc<Signatures>,
+    pub response_format: ResponseFormat,
 }
 
 impl Request {
@@ -149,34 +180,63 @@ impl Request {
         grammar: Grammar,
         mut fields: Vec<(String, Value)>,
         tool_choice: ToolChoice,
+        response_format: ResponseFormat,
     ) -> std::result::Result<Request, (&'static str, TemplateError)> {
         let get = |name: &str| fields.iter().find(|(n, _)| n == name).and_then(|(_, value)| value.as_array()).unwrap_or_default();
         served(get("messages")).map_err(|e| ("messages", e))?;
-        let names = get("tools").iter().map(tool_name).collect::<Result<Vec<String>>>().map_err(|e| ("tools", e))?;
-        let hidden = tool_choice == ToolChoice::None;
-        let signatures = Arc::new(if hidden { Signatures::default() } else { Signatures::of(get("tools")) });
-        if hidden || names.is_empty() {
-            fields.retain(|(name, _)| name != "tools");
+        let mut tools = get("tools").iter().map(callable).collect::<Result<Vec<Callable>>>().map_err(|e| ("tools", e))?;
+        if tool_choice == ToolChoice::None {
+            tools.clear();
         }
-        for (_, value) in fields.iter_mut().filter(|(name, _)| name == "reasoning_effort") {
-            if let Value::Str(effort) = value {
-                *effort = grammar.effort(std::mem::take(effort));
+        let signatures = Arc::new(if tools.is_empty() { Signatures::default() } else { Signatures::of(get("tools")) });
+        // What the model is not to call it is not shown, and a text is what it writes anyway.
+        let is_said = |name: &str| (name != "tools" || !tools.is_empty()) && (name != "response_format" || response_format != ResponseFormat::Text);
+        fields.retain(|(name, _)| is_said(name));
+        for (name, value) in &mut fields {
+            match (name.as_str(), value) {
+                ("reasoning_effort", Value::Str(effort)) => *effort = grammar.effort(std::mem::take(effort)),
+                ("tools", Value::Array(list)) => list.iter_mut().for_each(leave_strict_out),
+                _ => {}
             }
         }
-        Ok(Request { fields, tool_choice, tools: if hidden { vec![] } else { names }, signatures })
+        Ok(Request { fields, tool_choice, tools, signatures, response_format })
+    }
+
+    /// What the renderer gets of this field.
+    #[cfg(test)]
+    pub(crate) fn field(&self, name: &str) -> Option<&Value> {
+        self.fields.iter().find(|(n, _)| n == name).map(|(_, value)| value)
     }
 }
 
-/// The name of a function tool.
-fn tool_name(tool: &Value) -> Result<String> {
+/// Reads a function tool.
+fn callable(tool: &Value) -> Result<Callable> {
     match tool.get("type") {
         None => {}
         Some(Value::Str(kind)) if kind == "function" => {}
         Some(_) => return fail(ErrorKind::Malformed, "tools.type must be \"function\""),
     }
-    match tool.get("function").and_then(|f| f.get("name")).and_then(Value::as_str) {
-        Some(name) if !name.trim().is_empty() => Ok(name.to_owned()),
-        _ => fail(ErrorKind::Malformed, "every tool must have a function.name"),
+    let function = tool.get("function").unwrap_or(&Value::Null);
+    let name = match function.get("name").and_then(Value::as_str) {
+        Some(name) if !name.trim().is_empty() => name.to_owned(),
+        _ => return fail(ErrorKind::Malformed, "every tool must have a function.name"),
+    };
+    let strict = match (strict(function)?, function.get("parameters")) {
+        (false, _) => None,
+        (true, None | Some(Value::Null)) => Some(Value::Object(vec![])),
+        (true, Some(parameters @ Value::Object(_))) => Some(parameters.clone()),
+        (true, Some(other)) => return fail(ErrorKind::Malformed, format!("the parameters of a tool must be an object, got {}", other.type_name())),
+    };
+    Ok(Callable { name, strict })
+}
+
+/// Whether a tool is strict is between the client and the server, and no part of the prompt.
+fn leave_strict_out(tool: &mut Value) {
+    let Value::Object(members) = tool else { return };
+    for (_, function) in members.iter_mut().filter(|(name, _)| name == "function") {
+        if let Value::Object(members) = function {
+            members.retain(|(name, _)| name != "strict");
+        }
     }
 }
 
@@ -394,7 +454,7 @@ pub(super) mod tests {
     fn echo(grammar: Grammar) -> ChatFormat {
         ChatFormat::new(grammar, move |text| {
             let mut prompt = Rendered { segments: vec![] };
-            match ["bad tool", "bad effort", "bad switch", "bad message"].iter().find(|bad| text.contains(*bad)) {
+            match ["bad tool", "bad effort", "bad switch", "bad message", "bad format"].iter().find(|bad| text.contains(*bad)) {
                 Some(bad) => Err(format!("there is a {bad}")),
                 None => {
                     prompt.text(text.to_owned());
@@ -415,7 +475,13 @@ pub(super) mod tests {
     const TOOLS: &str = r#"[{"type": "function", "function": {"name": "f"}}, {"type": "function", "function": {"name": "g"}}]"#;
 
     fn request(grammar: Grammar, fields: &[(&str, &str)], choice: ToolChoice) -> std::result::Result<Request, (&'static str, TemplateError)> {
-        Request::new(grammar, fields.iter().map(|(name, value)| (name.to_string(), pyjson::parse(value).unwrap())).collect(), choice)
+        let fields: Vec<(String, Value)> = fields.iter().map(|(name, value)| (name.to_string(), pyjson::parse(value).unwrap())).collect();
+        let format = fields.iter().find(|(name, _)| name == "response_format").map(|(_, format)| super::super::response_format(format).unwrap());
+        Request::new(grammar, fields, choice, format.unwrap_or_default())
+    }
+
+    fn names(request: &Request) -> Vec<&str> {
+        request.tools.iter().map(|tool| tool.name.as_str()).collect()
     }
 
     #[test]
@@ -436,7 +502,34 @@ pub(super) mod tests {
         assert_eq!(laid_out(Grammar::Qwen4, &[all[0], ("tools", "[]")], ToolChoice::Auto).0, bare);
         let hidden = request(Grammar::Qwen4, &all[..2], ToolChoice::None).unwrap();
         assert!(hidden.tools.is_empty() && *hidden.signatures == Signatures::default());
-        assert_eq!(request(Grammar::Qwen4, &all[..2], ToolChoice::Auto).unwrap().tools, ["f", "g"]);
+        assert_eq!(names(&request(Grammar::Qwen4, &all[..2], ToolChoice::Auto).unwrap()), ["f", "g"]);
+        // Of a format only what is more than a text.
+        for (format, is_said) in [(r#"{"type": "text"}"#, false), (r#"{"type": "json_object"}"#, true)] {
+            let want = if is_said { format!(r#"{{"messages": {MESSAGES}, "response_format": {format}}}"#) } else { bare.clone() };
+            assert_eq!(laid_out(Grammar::MuseGlimmer, &[all[0], ("response_format", format)], ToolChoice::Auto).0, want);
+        }
+    }
+
+    #[test]
+    fn whether_a_tool_is_strict_is_for_the_server_alone() {
+        let tool = |rest: &str| format!(r#"[{{"type": "function", "function": {{"name": "f"{rest}}}}}]"#);
+        let read = |tools: &str| request(Grammar::MuseGlimmer, &[("messages", MESSAGES), ("tools", tools)], ToolChoice::Auto);
+        for (said, shown, held) in [
+            ("", "", None),
+            (r#", "strict": false"#, "", None),
+            (r#", "strict": null, "parameters": {"a": 1}"#, r#", "parameters": {"a": 1}"#, None),
+            (r#", "parameters": {"a": 1}, "strict": true, "description": "d""#, r#", "parameters": {"a": 1}, "description": "d""#, Some(r#"{"a": 1}"#)),
+            (r#", "strict": true"#, "", Some("{}")),
+            (r#", "strict": true, "parameters": null"#, r#", "parameters": null"#, Some("{}")),
+        ] {
+            let request = read(&tool(said)).unwrap();
+            assert_eq!(pyjson::dumps(request.field("tools").unwrap()), tool(shown), "{said}");
+            assert_eq!(request.tools[0].strict.as_ref().map(pyjson::dumps).as_deref(), held, "{said}");
+        }
+        for wrong in [r#", "strict": "true""#, r#", "strict": 1"#, r#", "strict": true, "parameters": []"#] {
+            let (field, e) = read(&tool(wrong)).unwrap_err();
+            assert_eq!((field, e.kind), ("tools", ErrorKind::Malformed), "{wrong}");
+        }
     }
 
     #[test]
@@ -446,6 +539,7 @@ pub(super) mod tests {
         let effort = ("reasoning_effort", r#""bad effort""#);
         let switches = ("chat_template_kwargs", r#"{"x": "bad switch"}"#);
         let wrong = ("messages", r#"[{"role": "user", "content": "bad message"}]"#);
+        let format = ("response_format", r#"{"type": "json_schema", "json_schema": {"name": "bad format", "schema": {}}}"#);
         for (fields, param, why) in [
             (vec![messages, tools], "tools", "there is a bad tool"),
             (vec![messages, effort], "reasoning_effort", "there is a bad effort"),
@@ -453,6 +547,7 @@ pub(super) mod tests {
             (vec![wrong, ("tools", TOOLS)], "messages", "there is a bad message"),
             // Of two, the first refusal; that none of them is enough to remove leaves the messages.
             (vec![messages, tools, effort], "messages", "there is a bad tool"),
+            (vec![messages, format], "response_format", "there is a bad format"),
         ] {
             let (field, e) = echo(Grammar::Qwen4).render(&request(Grammar::Qwen4, &fields, ToolChoice::Auto).unwrap()).unwrap_err();
             assert_eq!((field, e.message.as_str(), e.kind), (param, why, ErrorKind::InvalidRequest), "{fields:?}");
@@ -474,10 +569,8 @@ pub(super) mod tests {
         ] {
             assert_eq!(messages(fine), Ok(()), "{fine}");
         }
-        let tools = |list: &str| {
-            request(Grammar::Qwen4, &[("messages", MESSAGES), ("tools", list)], ToolChoice::Auto).map(|r| r.tools).map_err(|(field, e)| (field, e.kind))
-        };
-        assert_eq!(tools(r#"[{"function": {"name": "f"}}]"#).unwrap(), ["f"]);
+        let tools = |list: &str| request(Grammar::Qwen4, &[("messages", MESSAGES), ("tools", list)], ToolChoice::Auto).map_err(|(field, e)| (field, e.kind));
+        assert_eq!(names(&tools(r#"[{"function": {"name": "f"}}]"#).unwrap()), ["f"]);
         for bad in [
             r#"["f"]"#,
             r#"[{"type": "retrieval", "function": {"name": "f"}}]"#,
@@ -514,7 +607,8 @@ pub(super) mod tests {
         };
         assert_eq!(forced(Grammar::MuseGlimmer, TOOLS, named("g")), Ok((call("g"), Start::ToolArgs { name: "g".into() })));
         assert_eq!(forced(Grammar::MuseGlimmer, one, ToolChoice::Required), Ok((call("f"), Start::ToolArgs { name: "f".into() })));
-        let (field, e) = forced(Grammar::MuseGlimmer, TOOLS, ToolChoice::Required).unwrap_err();
-        assert_eq!((field, e.kind), ("tool_choice", ErrorKind::Unserved));
+        // Of several there is none to begin with: that the answer is a call is for its rules to see to.
+        let open = vec![special("<|start|>"), text("assistant")];
+        assert_eq!(forced(Grammar::MuseGlimmer, TOOLS, ToolChoice::Required), Ok((open, Start::AnyCall)));
     }
 }

@@ -31,6 +31,7 @@ use crate::panics::{bug, caught};
 use crate::parser::{next_random, push_piece, random_alphanumeric, Flow, Markup, Piece, Reader};
 use crate::places::Further;
 use crate::prompt::{token_text, Conversation, Prompt, Start};
+use crate::response_format::{dead_end, hold, is_dead_end};
 use crate::schema::{ChatRequest, Common};
 use crate::stop::StopMatcher;
 use crate::{AppState, ReasoningField, StreamGranularity, CALLER};
@@ -148,6 +149,10 @@ pub(crate) struct Turn {
     /// Tokens read from the engine: `completion_tokens`.
     pub consumed: u32,
     pub cut: Option<Cut>,
+    /// Every token of the budget comes and counts, though the answer be over (`ignore_eos`).
+    to_the_end: bool,
+    /// The answer is held to a format, or to the parameters of its tools.
+    held: bool,
     /// The answer so far, in the order it was generated.
     pub items: Vec<Item>,
     listing: Option<Listing>,
@@ -165,9 +170,14 @@ pub(crate) struct Turn {
 
 impl Turn {
     /// The turn and the pieces known before the first token (a tool call forced by name).
-    fn new(s: &AppState, reading: &Reading, seed: u64) -> (Turn, Vec<Piece>) {
+    fn new(s: &AppState, reading: &Reading, prompt: &GenerateRequest, seed: u64) -> (Turn, Vec<Piece>) {
         let tok = s.tokenizer().clone();
-        let (parser, first) = reading.markup.reader(tok.as_ref(), s.specials(), &reading.start, reading.max_calls, seed);
+        let to_the_end = prompt.ignore_eos;
+        let mut specials = s.specials().clone();
+        if to_the_end {
+            specials.ends.clear();
+        }
+        let (parser, first) = reading.markup.reader(tok.as_ref(), &specials, &reading.start, reading.max_calls, seed);
         let mut turn = Turn {
             parser,
             stop: StopMatcher::new(reading.stop.clone()),
@@ -175,6 +185,8 @@ impl Turn {
             per_token: s.config().stream_granularity == StreamGranularity::Token,
             consumed: 0,
             cut: None,
+            to_the_end,
+            held: prompt.constraint.is_some(),
             items: vec![],
             listing: reading.logprobs,
             logprobs: Default::default(),
@@ -253,7 +265,7 @@ impl Turn {
     fn feed(&mut self, ids: &[TokenId], logprobs: Option<&[TokenLogprobs]>, out: &mut Vec<Piece>) {
         let (mut parsed, mut step) = (vec![], vec![]);
         for (i, &id) in ids.iter().enumerate() {
-            if self.cut.is_some() || self.parser.over() {
+            if self.cut.is_some() || self.parser.over() && !self.to_the_end {
                 break;
             }
             self.consumed += 1;
@@ -267,7 +279,7 @@ impl Turn {
             }
             let mut pieces = vec![];
             self.route(&mut parsed, &mut pieces);
-            if flow == Flow::Enough && self.cut.is_none() {
+            if flow == Flow::Enough && self.cut.is_none() && !self.to_the_end {
                 self.cut = Some(Cut::ToolCall);
             }
             if self.per_token {
@@ -286,11 +298,13 @@ impl Turn {
         self.route(&mut parsed, out);
     }
 
-    /// `tool_calls` if a call was parsed, else what ended the generation.
+    /// `tool_calls` if a call was parsed, else what ended the generation. Of an answer that is held to
+    /// something `tool_calls` says that every call is complete, so there a budget that ran out goes first.
     fn finish_reason(&self, engine: Option<FinishReason>) -> &'static str {
-        if self.tool_calls().next().is_some() {
+        let ran_out = engine == Some(FinishReason::Length);
+        if self.tool_calls().next().is_some() && !(self.held && ran_out) {
             "tool_calls"
-        } else if engine == Some(FinishReason::Length) {
+        } else if ran_out {
             "length"
         } else {
             "stop"
@@ -762,6 +776,8 @@ impl Run {
                     EngineError::Device(m) => (Outcome::Failed, ApiError::device_fault(m)),
                     // No fault: it drains, and does not take a further choice.
                     EngineError::Stopped => (Outcome::Cancelled, ApiError::shutting_down()),
+                    // Nor is this, or the request's own: it is refused, though it has begun.
+                    EngineError::Config(why) if is_dead_end(&why) => (Outcome::Rejected, dead_end()),
                     other => (Outcome::Failed, ApiError::internal(other.to_string())),
                 };
                 Err(self.fail(outcome, error))
@@ -1021,7 +1037,7 @@ async fn start<S: Shape>(s: &AppState, caller: Option<TraceContext>, asked: Aske
         trace_id: caller.map(|c| format!("{:032x}", c.trace_id)),
     };
     let choice = |prompt: &GenerateRequest, seed: u64| {
-        let (turn, first) = Turn::new(s, &reading, seed);
+        let (turn, first) = Turn::new(s, &reading, prompt, seed);
         let prompt_tokens = prompt.prompt.len() as u32;
         Choice { turn, first, stage: Stage::Waiting, begun: false, prompt_tokens, cached_tokens: 0, finish: None, cut_short: false, last_delta: None }
     };
@@ -1386,12 +1402,14 @@ impl Shape for Chat {
 fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Chat>, ApiError> {
     let (cfg, info) = (s.config(), s.engine().info());
     let mut req = ChatRequest::parse(body, &s.limits())?;
-    let Prompt { tokens, start, markup } = s.renderer().render(s.tokenizer().as_ref(), &mut req.prompt, info.max_context)?;
+    let mut prompt = s.renderer().render(s.tokenizer().as_ref(), &mut req.prompt, info.max_context)?;
+    let max_calls = max_tool_calls(&req.prompt, req.parallel_tool_calls);
+    let constraint = hold(s, &req.common, &req.prompt, &mut prompt, max_calls)?;
+    let Prompt { tokens, start, markup } = prompt;
     let shape = Chat { field: cfg.reasoning_field, include_usage: req.include_usage };
-    let prompts = vec![s.generate(tokens, req.max_tokens, req.logprobs, &req.common)];
+    let prompts = vec![GenerateRequest { constraint, ..s.generate(tokens, req.max_tokens, req.logprobs, &req.common) }];
     // More than an answer can have is nothing to hold in memory.
     let prediction = s.renderer().hint(s.tokenizer().as_ref(), &req.prediction, info.max_context as usize);
-    let max_calls = max_tool_calls(&req.prompt, req.parallel_tool_calls);
     let Common { model, stream, stop, logit_bias, .. } = req.common;
     let reading = Reading { markup, start, max_calls, stop: stop.into(), logprobs: req.logprobs.map(|_| Listing::Tokens) };
     Ok(Asked { shape, model, stream, prompts, logit_bias, n: req.n, prediction, reading })

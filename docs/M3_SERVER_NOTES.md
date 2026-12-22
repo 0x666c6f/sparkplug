@@ -237,6 +237,8 @@ what the references read in them, in `tests/common/answers`.
     arguments (the baseline's parser reports it so). The cut arguments are returned and counted by
     `tool_call_invalid_json_total`. A call closed without `[ARGS]` gets arguments `{}`; a blank name is
     no call; a name still being read when the output is cut is dropped, not announced half-read.
+    Since W7 one answer is an exception: of one that is held to a format or to strict tools, `tool_calls` says
+    that every call is complete, so there a budget that ran out gives `length`, as at OpenAI.
 11. **The server, not the engine, ends a generation at a stop string or at a second `[TOOL_CALLS]`**
     (`parallel_tool_calls: false`): it answers at once and drops the generation, which cancels it.
     `completion_tokens` counts the tokens read up to and including the one that matched.
@@ -306,8 +308,8 @@ test fails if one more appears or one disappears. Behind them are these decision
     refuse the answer. Where the model itself ends its calls and only the closing tags are missing, the
     arguments are completed, unless it stopped in the middle of a value.
 29. **A forced call is begun in the prompt**, as with Mistral's format. Muse-Glimmer says the function's name
-    before anything else, so it can be made to call one that is named, or the only one there is; `required`
-    with several functions is refused as `unsupported_parameter`.
+    before anything else, so a prompt can begin a call of one that is named, or of the only one there is. For
+    `required` with several functions the answer is held to a call of one of them instead (§3.6, item 49).
 30. **The model's own default effort counts.** `--default-reasoning-effort` is not applied to these models:
     the flag always has a value, so the server cannot tell the operator's wish from the default.
 31. **`prefix: true` and `continue_final_message` are refused**: the formats have no open messages.
@@ -351,6 +353,49 @@ test fails if one more appears or one disappears. Behind them are these decision
 44. **405.** A known path with a method it does not have answers `method_not_supported` with `Allow`, behind
     the API key like everything else.
 
+### 3.6 Structured output (W7)
+
+How an answer is held to a format is in [V2_GRAMMAR_CONSTRAINED.md](V2_GRAMMAR_CONSTRAINED.md) §7.3. These are
+the decisions a client meets:
+
+45. **A `response_format` is kept or refused**, whatever its `strict` says: a schema that cannot be enforced, or
+    is none, is a 400 with the keyword and its place. OpenAI takes `strict: false` for a wish that may be
+    missed. Here it decides one thing only: words that hold nobody to anything in Draft 7
+    (`format`, and those it does not know) are refused under `strict: true`, and logged otherwise. Words that
+    begin with `x-` always pass.
+46. **A tool is held to its parameters if it says `strict: true`,** and only then: clients send schemas today
+    that nobody has ever checked. What cannot be enforced is a 400 there as well. That goes for
+    `/v1/responses` too, where OpenAI's default is `true`; the response repeats what was sent.
+    What would do nothing where it stands is a 400 too (`invalid_value`): every member of a format that means
+    nothing here, such as a schema beside the type `json_object`, a `strict` beside the `json_schema` or one that
+    is mistyped in it, and a `strict` beside the `function` of a tool. Fields that an endpoint does not know are
+    ignored without `--strict-requests`, but not a format: a JSON `response_format` in `/v1/completions` or
+    `/v1/responses`, a `text.format` in a chat, and the fields that vLLM, SGLang and llama.cpp have for it
+    (`guided_json`, `structured_outputs`, `regex`, `grammar`, …) are a 400 (`unsupported_parameter`).
+47. **Between tags the arguments of a strict tool are read by the rule they are written by.** A text is JSON if
+    it is, exactly as it stands, the JSON text of a value of a kind that the argument may have, strings aside.
+    Any other text is a string. The lenient readings of items 26 and 27 (`None`, `007`, whitespace around a
+    number) are for tools that are not strict: the text of a strict one is never doubtful.
+48. **`max_tokens` can still cut an answer.** Then `finish_reason` is `length`, and the JSON, or the last call,
+    is not complete.
+49. **`required` with several functions** needs nothing held where the prompt can begin a call without saying of
+    which (Mistral, Qwen4). Muse-Glimmer's cannot, so the answer is held to a call of one of them, after
+    reasoning if the model likes. The arguments of functions that are not strict stay free.
+50. **`stop` does not go with a JSON format**: it would cut the JSON where the text stands in it. It does go
+    with strict tools, since a stop string is looked for in the content alone (400 `invalid_value`).
+51. **`ignore_eos`** is for measurements: the answer has as many tokens as its budget allows, whatever the
+    model says, and only a stop string ends it before. It excludes everything an answer can be held to, which
+    is over when it is complete (400 `invalid_value`).
+52. **An answer that cannot go on** is a 400, or the error event of a stream that has begun. Schemas that lead
+    there are refused before, so this is for want of a token: the model has none for a text that conforms. The
+    engine goes on, and the request counts as `rejected`, though it was admitted.
+53. **What the model is told.** Mistral's template shows it the schema, if the tokenizer has a setting for that;
+    Muse-Glimmer's shows a `json_schema`. Qwen4's has no place for either: the answer conforms, but the prompt
+    has to say what is wanted. `/tokenize` gives this prompt, and does not look whether the schema can be
+    enforced.
+54. **A message that is continued** (`prefix`, `continue_final_message`) may have been begun in another way than
+    the model's: any JSON text goes on, and one that is no beginning of what the format asks for is refused.
+
 ## 4. What is owed
 
 - **E-10 on the GPU** (SPEC: "no (and yes, repeated on GPU)", gate G-K1). The pool is the same code on
@@ -371,7 +416,6 @@ Since W6:
   need numbers from the engine. Its `Usage` has the fields, but it does not count yet and leaves them at 0.
 - **`echo` with `logprobs`**, which evaluation harnesses use to score a text, needs the log-probabilities of
   the prompt's tokens from the engine.
-- **JSON output** (`response_format`, `text.format`) and `strict` tools need constrained decoding.
 - **A drain while choices of a request still wait in the server** fails that request with `shutting_down`:
   the engine takes no more.
 - **`n > 1` with `x_cache: "use_only"` or `"bypass"`** reads the prompt once per choice, since nothing of it
@@ -379,6 +423,7 @@ Since W6:
 
 Done since, and once on this list:
 
+- **JSON output and `strict` tools** (W7): §3.6.
 - **Warm TTFT on the device** (ROADMAP item 4 quotes Spark A Track 1: repeat TTFT 369 → 234 ms): 40.1 ms p50
   at c1 through HTTP, on a011a9b ([M2_NOTES.md](M2_NOTES.md) §10).
 - **`--shutdown-grace`** is applied (0ea8a8d). After the first signal the active requests get that long to

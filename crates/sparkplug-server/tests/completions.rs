@@ -73,11 +73,12 @@ async fn the_shared_fields_reach_the_engine() {
     let rig = scripted(server_config());
     let fields = json!({"prompt": "a", "max_tokens": 7, "temperature": 0.5, "top_p": 0.9, "top_k": 40, "min_p": 0.1, "seed": 42,
         "presence_penalty": 0.5, "frequency_penalty": -0.5, "repetition_penalty": 1.1, "logit_bias": {"17": -100}, "x_mtp_k": 1, "x_cache": "use_only",
-        "user": "u", "suffix": "", "best_of": 1, "echo": false});
+        "user": "u", "suffix": "", "best_of": 1, "echo": false, "ignore_eos": true});
     rig.answer(PATH, &body(fields)).await;
     let r = rig.source.last();
     let p = &r.sampling;
     assert_eq!((r.max_new_tokens, r.k, r.cache), (7, Some(1), CachePolicy::UseOnly));
+    assert!(r.ignore_eos && r.stop_token_ids.is_empty(), "no token ends the answer");
     assert_eq!((p.temperature, p.top_p, p.top_k, p.min_p, p.seed), (0.5, 0.9, 40, 0.1, 42));
     assert_eq!((p.presence_penalty, p.frequency_penalty, p.repetition_penalty, p.logit_bias.clone()), (0.5, -0.5, 1.1, vec![(17, -100.0)]));
     // A budget beyond the context is cut to what is left of it.
@@ -411,7 +412,7 @@ async fn a_request_that_is_wrong_says_what_is() {
     assert_eq!(texts(&v).len(), 2_048);
     // Without --strict-requests, what the endpoint does not know is nothing to it.
     let rig = scripted(server_config());
-    rig.answer(PATH, &body(json!({"prompt": "a", "messages": [], "ignore_eos": true}))).await;
+    rig.answer(PATH, &body(json!({"prompt": "a", "messages": [], "best_effort": true}))).await;
 }
 
 /// What the engine says about a request is told as everywhere.
@@ -507,4 +508,15 @@ async fn the_engine_goes_on_with_the_text() {
     // From nothing but the beginning.
     let v = rig.answer(PATH, &body(json!({"prompt": "", "max_tokens": 3}))).await;
     assert_eq!(v["usage"]["prompt_tokens"], 1);
+}
+
+/// For measurements a text goes on past every end.
+#[tokio::test]
+async fn a_text_goes_on_past_its_end_if_that_is_to_be_ignored() {
+    let rig = real(server_config(), EngineOptions::default());
+    let end = rig.tok_id("</s>").to_string();
+    for (ignore, reason) in [(true, "length"), (false, "stop")] {
+        let v = rig.answer(PATH, &body(json!({"prompt": "a", "max_tokens": 40, "seed": 1, "logit_bias": {(end.clone()): 12}, "ignore_eos": ignore}))).await;
+        assert_eq!((v["choices"][0]["finish_reason"].as_str(), v["usage"]["completion_tokens"] == 40), (Some(reason), ignore), "{v}");
+    }
 }

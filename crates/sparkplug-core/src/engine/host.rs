@@ -18,8 +18,6 @@ pub(super) struct HostHead {
     vocab: usize,
     /// Samples the rows of requests whose sampler is K14.
     rows: RowSampler,
-    /// What a constraint allows at each row of a window.
-    masks: Vec<u64>,
 }
 
 /// The tokens the host found for a window: one for each row that its step emits a token of.
@@ -82,6 +80,19 @@ impl HostHead {
         a.sampler.token_among(logits, mask, at, History { prompt: &a.q.req.prompt, emitted: &a.emitted })
     }
 
+    /// Asks the request's constraint, if it has one, what may come at each row of the window that `ctl` was the
+    /// control block of: of the whole window at once, since a row is reached only along its drafts.
+    /// [`path`](Self::path) needs to know where a token is refused, and asks by itself if nobody has. Who has
+    /// launched what makes the logits asks here, while the device is at it.
+    pub fn ask(&self, a: &mut Active, ctl: &SpkStepCtl) {
+        if let Some(c) = a.drafting.constraint.as_mut() {
+            let rows = 1 + ctl.k_drafts as usize;
+            a.masks.clear();
+            a.masks.resize(rows * self.vocab.div_ceil(64), 0);
+            c.masks(&ctl.window_ids[1..rows], &mut a.masks);
+        }
+    }
+
     /// The tokens of a window, whose rows are the ones from row `first` on and whose control block was
     /// `ctl` when its program began. Row by row, each token as if those before it had been emitted, and no
     /// further than the step emits any: what a row behind a wrong draft or a stop token holds is nobody's.
@@ -91,8 +102,7 @@ impl HostHead {
     /// (`constraint`).
     pub fn path(&mut self, first: usize, known: &[TokenId], a: &mut Active, ctl: &SpkStepCtl) -> Path {
         let (drafts, stops) = (&ctl.window_ids[1..=ctl.k_drafts as usize], &ctl.stop_ids[..ctl.n_stop_ids as usize]);
-        let (words, mut masks) = (self.vocab.div_ceil(64), std::mem::take(&mut self.masks));
-        masks.clear();
+        let words = self.vocab.div_ceil(64);
         let (before, mut again, mut dead_end) = (a.emitted.len(), 0, false);
         for r in 0..=drafts.len() {
             let at = ctl.position + 1 + r as Position;
@@ -100,13 +110,14 @@ impl HostHead {
             a.emitted.push(token);
             if let Some(c) = a.drafting.constraint.as_mut() {
                 if allowed(c.as_mut(), &a.emitted[before..]) <= r {
-                    if masks.is_empty() {
-                        // Of the whole window at once: a row is reached only along its drafts.
-                        masks.resize((1 + drafts.len()) * words, 0);
-                        c.masks(drafts, &mut masks);
+                    if a.masks.is_empty() {
+                        self.ask(a, ctl);
                     }
                     a.emitted.pop();
-                    let Some(other) = self.token_among(first + r, &masks[r * words..][..words], a, redrawn(at)) else {
+                    let masks = std::mem::take(&mut a.masks);
+                    let other = self.token_among(first + r, &masks[r * words..][..words], a, redrawn(at));
+                    a.masks = masks;
+                    let Some(other) = other else {
                         dead_end = true;
                         break;
                     };
@@ -118,7 +129,6 @@ impl HostHead {
                 break;
             }
         }
-        self.masks = masks;
         Path { tokens: a.emitted.drain(before..).collect(), dead_end, redrawn: again }
     }
 

@@ -10,36 +10,73 @@
 //! checks them with Python's `re` module and with optional URI packages, so a schema whose only
 //! fault is a pattern that Python's regex compiler refuses passes here.
 use super::pyjson::Value;
+use std::fmt;
 
-/// `Draft7Validator.check_schema(value)` succeeds (formats aside).
-pub fn is_draft7_schema(value: &Value) -> bool {
-    match value {
-        Value::Bool(_) => true,
-        Value::Object(members) => members.iter().all(|(keyword, v)| keyword_ok(keyword, v)),
-        _ => false,
+/// The first thing in a value that keeps it from being a schema, and the schema that has it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Fault {
+    what: String,
+    /// The JSON pointer of the schema, without the `#`.
+    at: String,
+}
+
+impl Fault {
+    fn within(self, part: &str) -> Fault {
+        Fault { at: format!("/{}{}", part.replace('~', "~0").replace('/', "~1"), self.at), ..self }
     }
 }
 
-fn keyword_ok(keyword: &str, v: &Value) -> bool {
-    match keyword {
-        "$id" | "$schema" | "$ref" | "$comment" | "title" | "description" | "pattern" | "format" | "contentMediaType" | "contentEncoding" => {
-            matches!(v, Value::Str(_))
-        }
-        "readOnly" | "uniqueItems" => matches!(v, Value::Bool(_)),
-        "examples" | "enum" => matches!(v, Value::Array(_)),
-        "multipleOf" => number(v).is_some_and(|n| n > 0.0),
-        "maximum" | "exclusiveMaximum" | "minimum" | "exclusiveMinimum" => number(v).is_some(),
-        "maxLength" | "minLength" | "maxItems" | "minItems" | "maxProperties" | "minProperties" => non_negative_integer(v),
-        "additionalItems" | "contains" | "additionalProperties" | "propertyNames" | "if" | "then" | "else" | "not" => is_draft7_schema(v),
-        "items" => is_draft7_schema(v) || schema_array(v),
-        "allOf" | "anyOf" | "oneOf" => schema_array(v),
-        "required" => string_array(v),
-        "definitions" | "properties" | "patternProperties" => matches!(v, Value::Object(m) if m.iter().all(|(_, s)| is_draft7_schema(s))),
-        "dependencies" => matches!(v, Value::Object(m) if m.iter().all(|(_, d)| is_draft7_schema(d) || string_array(d))),
-        "type" => simple_type(v) || matches!(v, Value::Array(names) if !names.is_empty() && names.iter().all(simple_type) && unique(names)),
-        // `default` and `const` take any value; unknown keywords are allowed.
-        _ => true,
+impl fmt::Display for Fault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} (at #{})", self.what, self.at)
     }
+}
+
+/// `Draft7Validator.check_schema(value)` (formats aside).
+pub fn check(value: &Value) -> Result<(), Fault> {
+    match value {
+        Value::Bool(_) => Ok(()),
+        Value::Object(members) => members.iter().try_for_each(|(keyword, v)| check_keyword(keyword, v)),
+        _ => Err(Fault { what: "a schema must be an object, true or false".into(), at: String::new() }),
+    }
+}
+
+fn check_keyword(keyword: &str, v: &Value) -> Result<(), Fault> {
+    let below = |name: &str, schema: &Value| check(schema).map_err(|fault| fault.within(name).within(keyword));
+    let (fits, wanted) = match (keyword, v) {
+        ("additionalItems" | "contains" | "additionalProperties" | "propertyNames" | "if" | "then" | "else" | "not", _) => {
+            return check(v).map_err(|fault| fault.within(keyword))
+        }
+        ("items" | "allOf" | "anyOf" | "oneOf", Value::Array(schemas)) if !schemas.is_empty() => {
+            return schemas.iter().enumerate().try_for_each(|(i, schema)| below(&i.to_string(), schema))
+        }
+        ("items", Value::Bool(_) | Value::Object(_)) => return check(v).map_err(|fault| fault.within(keyword)),
+        ("items", _) => (false, "a schema or a non-empty array of schemas"),
+        ("allOf" | "anyOf" | "oneOf", _) => (false, "a non-empty array of schemas"),
+        ("definitions" | "properties" | "patternProperties", Value::Object(schemas)) => {
+            return schemas.iter().try_for_each(|(name, schema)| below(name, schema))
+        }
+        ("dependencies", Value::Object(all)) => return all.iter().filter(|(_, d)| !string_array(d)).try_for_each(|(name, schema)| below(name, schema)),
+        ("definitions" | "properties" | "patternProperties" | "dependencies", _) => (false, "an object of schemas"),
+        ("$id" | "$schema" | "$ref" | "$comment" | "title" | "description", _) => (matches!(v, Value::Str(_)), "a string"),
+        ("pattern" | "format" | "contentMediaType" | "contentEncoding", _) => (matches!(v, Value::Str(_)), "a string"),
+        ("readOnly" | "uniqueItems", _) => (matches!(v, Value::Bool(_)), "true or false"),
+        ("examples" | "enum", _) => (matches!(v, Value::Array(_)), "an array"),
+        ("multipleOf", _) => (number(v).is_some_and(|n| n > 0.0), "a number greater than 0"),
+        ("maximum" | "exclusiveMaximum" | "minimum" | "exclusiveMinimum", _) => (number(v).is_some(), "a number"),
+        ("maxLength" | "minLength" | "maxItems" | "minItems" | "maxProperties" | "minProperties", _) => {
+            (non_negative_integer(v), "an integer that is not negative")
+        }
+        ("required", _) => (string_array(v), "an array of names, each once"),
+        ("type", Value::Array(names)) => (!names.is_empty() && names.iter().all(simple_type) && unique(names), "types, each once"),
+        ("type", _) => (simple_type(v), "a type of JSON"),
+        // `default` and `const` take any value; unknown keywords are allowed.
+        _ => (true, ""),
+    };
+    if fits {
+        return Ok(());
+    }
+    Err(Fault { what: format!("`{keyword}` must be {wanted}"), at: String::new() })
 }
 
 /// JSON Schema's `number`: an integer or a float, never a boolean. NaN compares false with everything.
@@ -58,11 +95,6 @@ fn non_negative_integer(v: &Value) -> bool {
         Value::Float(f) => f.is_finite() && f.fract() == 0.0 && *f >= 0.0,
         _ => false,
     }
-}
-
-/// `{"type": "array", "minItems": 1, "items": {"$ref": "#"}}`.
-fn schema_array(v: &Value) -> bool {
-    matches!(v, Value::Array(items) if !items.is_empty() && items.iter().all(is_draft7_schema))
 }
 
 /// `{"type": "array", "items": {"type": "string"}, "uniqueItems": true}`.
@@ -86,7 +118,7 @@ mod tests {
     use super::*;
 
     fn ok(text: &str) -> bool {
-        is_draft7_schema(&parse(text).unwrap())
+        check(&parse(text).unwrap()).is_ok()
     }
 
     #[test]
@@ -130,6 +162,21 @@ mod tests {
         ] {
             assert!(!ok(bad), "{bad} must fail");
         }
-        assert!(!is_draft7_schema(&parse("[]").unwrap()));
+        assert!(!ok("[]"));
+    }
+
+    #[test]
+    fn a_fault_says_what_is_wrong_and_where() {
+        for (schema, says) in [
+            ("[]", "a schema must be an object, true or false (at #)"),
+            (r#"{"required": ["a", "a"]}"#, "`required` must be an array of names, each once (at #)"),
+            (r#"{"properties": {"a/b": {"minLength": "5"}}}"#, "`minLength` must be an integer that is not negative (at #/properties/a~1b)"),
+            (r#"{"type": "object", "anyOf": [{}, {"items": {"type": "text"}}]}"#, "`type` must be a type of JSON (at #/anyOf/1/items)"),
+            (r#"{"additionalProperties": {"properties": {"a": 1}}}"#, "a schema must be an object, true or false (at #/additionalProperties/properties/a)"),
+            (r#"{"dependencies": {"a": ["b", 1]}}"#, "a schema must be an object, true or false (at #/dependencies/a)"),
+            (r#"{"items": []}"#, "`items` must be a schema or a non-empty array of schemas (at #)"),
+        ] {
+            assert_eq!(check(&parse(schema).unwrap()).map_err(|fault| fault.to_string()), Err(says.to_owned()), "{schema}");
+        }
     }
 }

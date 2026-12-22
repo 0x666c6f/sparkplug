@@ -113,9 +113,7 @@ are read, and these are "not judged", with the reason:
 | `constraint` | the server refuses `response_format`, or takes it and does not hold the reply to it. Two requests find that out first: "Say hello" with a schema that wants a number, and a call for blue where only red and green are allowed |
 | any | too few questions, or fewer right answers to begin with than the loss that would show |
 
-With `--gate` one of these gives exit code 4. **The constraint is one of them today:** `sparkplug serve` refuses
-every `response_format` but text. Until it takes the others, a run that has to exit with 0 needs
-`--compare k,streams,cache`.
+With `--gate` one of these gives exit code 4.
 
 A loss is a loss, even on an axis where the arms were not clean. It is reported as one.
 
@@ -348,8 +346,6 @@ not (invariant I8). On any other server these are notes.
 53 checks pass, and 54 on a server with an API key. In Muse's format 49 pass and four are not judged, because that model
 never says a word. Beyond that:
 
-- **JSON output** (`json_object`, `json_schema`) is refused by the server so far. Until that changes, a full run
-  is "not judged" at best, and exits 4 with `--gate`. `--wire-only` leaves those checks out.
 - **Two differences from OpenAI are reported as notes.** A tool call cut off by `max_tokens` ends with `tool_calls`, not
   `length`, which is on purpose ([M3_SERVER_NOTES.md](M3_SERVER_NOTES.md), item 10). And `usage` does not say how much
   of a prediction was accepted (`accepted_prediction_tokens`).

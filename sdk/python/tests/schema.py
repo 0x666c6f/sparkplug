@@ -145,6 +145,9 @@ class Schemas:
                     result.met.add(f"{pointer}/properties/{name}")
                 elif schema.get("additionalProperties") is True:
                     result.described.update(members(member, at))
+                elif schema.get("additionalProperties") is False:
+                    expect(False, f"has no `{name}` by its schema")
+                    continue
                 elif "additionalProperties" in schema:
                     result.add(inner(member, "additionalProperties", at))
                 else:

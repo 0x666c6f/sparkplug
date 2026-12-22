@@ -106,6 +106,46 @@ impl Value {
     }
 }
 
+/// Whether the text is that of one JSON value. Its numbers may be of any size and its containers nested to any
+/// depth: only those of a schema may not.
+pub(crate) fn is_json(text: &str) -> bool {
+    let mut r = Reader { text, at: 0 };
+    // What closes the containers that are open.
+    let mut open = vec![];
+    loop {
+        r.space();
+        let close = match r.peek() {
+            Some(b'{') => b'}',
+            Some(b'[') => b']',
+            _ if r.scalar().is_err() => return false,
+            _ => 0,
+        };
+        if close > 0 {
+            r.at += 1;
+            r.space();
+            if !r.take(close) {
+                open.push(close);
+                if close == b'}' && r.name().is_err() {
+                    return false;
+                }
+                continue;
+            }
+        }
+        // After a value.
+        loop {
+            r.space();
+            let Some(close) = open.last().copied() else { return r.at == text.len() };
+            if r.take(close) {
+                open.pop();
+            } else if !r.take(b',') || close == b'}' && r.name().is_err() {
+                return false;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
 struct Reader<'a> {
     text: &'a str,
     at: usize,
@@ -138,17 +178,25 @@ impl Reader<'_> {
             return Err(self.error("nested too deeply"));
         }
         self.space();
+        let start = self.at;
         match self.peek() {
             Some(b'{') => self.object(depth),
             Some(b'[') => self.array(depth),
-            Some(b'"') => Ok(Value::String(self.string()?)),
-            Some(b'-' | b'0'..=b'9') => self.number(),
+            _ => self.scalar()?.ok_or(JsonError { offset: start, what: "a number out of range" }),
+        }
+    }
+
+    /// `None` for a number that is too large or too small for a schema.
+    fn scalar(&mut self) -> Result<Option<Value>, JsonError> {
+        match self.peek() {
+            Some(b'"') => Ok(Some(Value::String(self.string()?))),
+            Some(b'-' | b'0'..=b'9') => Ok(self.number()?.map(Value::Number)),
             _ => {
                 let words = [("null", Value::Null), ("true", Value::Bool(true)), ("false", Value::Bool(false))];
                 let found = words.into_iter().find(|(w, _)| self.text.as_bytes()[self.at..].starts_with(w.as_bytes()));
                 let (word, value) = found.ok_or_else(|| self.error("no value"))?;
                 self.at += word.len();
-                Ok(value)
+                Ok(Some(value))
             }
         }
     }
@@ -180,15 +228,7 @@ impl Reader<'_> {
             return Ok(Value::Object(members));
         }
         loop {
-            self.space();
-            if self.peek() != Some(b'"') {
-                return Err(self.error("no name"));
-            }
-            let name = self.string()?;
-            self.space();
-            if !self.take(b':') {
-                return Err(self.error("no colon after a name"));
-            }
+            let name = self.name()?;
             let value = self.value(depth + 1)?;
             members.insert(name, value);
             self.space();
@@ -199,6 +239,20 @@ impl Reader<'_> {
                 return Err(self.error("no comma or brace after a member"));
             }
         }
+    }
+
+    /// The name of a member, and the colon.
+    fn name(&mut self) -> Result<String, JsonError> {
+        self.space();
+        if self.peek() != Some(b'"') {
+            return Err(self.error("no name"));
+        }
+        let name = self.string()?;
+        self.space();
+        if !self.take(b':') {
+            return Err(self.error("no colon after a name"));
+        }
+        Ok(name)
     }
 
     fn digits(&mut self) -> Result<&str, JsonError> {
@@ -212,7 +266,7 @@ impl Reader<'_> {
         Ok(&self.text[start..self.at])
     }
 
-    fn number(&mut self) -> Result<Value, JsonError> {
+    fn number(&mut self) -> Result<Option<Decimal>, JsonError> {
         let start = self.at;
         let negative = self.take(b'-');
         let int = self.digits()?.to_string();
@@ -230,8 +284,7 @@ impl Reader<'_> {
             let e = self.digits()?.bytes().fold(0i64, |e, d| e.saturating_mul(10).saturating_add((d - b'0') as i64));
             exp = if down { -e } else { e };
         }
-        let value = Decimal::from_parts(negative, int.as_bytes(), frac.as_bytes(), exp);
-        value.map(Value::Number).ok_or(JsonError { offset: start, what: "a number out of range" })
+        Ok(Decimal::from_parts(negative, int.as_bytes(), frac.as_bytes(), exp))
     }
 
     fn string(&mut self) -> Result<String, JsonError> {
@@ -345,12 +398,27 @@ mod tests {
             (r#""\ud800\u0041""#, 13),
             (r#""\u12g4""#, 5),
             ("1 2", 2),
-            ("1e999999999999999999999", 0),
+            ("[1]]", 3),
+            ("[1}", 2),
+            ("{\"a\"}", 4),
+            ("{\"a\":1,\"b\"}", 10),
+            ("{\"a\":[1,{\"b\":2]}", 14),
         ] {
             assert_eq!(Value::parse(text).map_err(|e| e.offset), Err(offset), "{text}");
+            assert!(!is_json(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_schema_has_limits_that_json_does_not_have() {
+        for text in ["1", " \"a\" ", "[]", "{}", " [ 1 , { } , [ ] , null ] ", r#"{"a" : [{"b": -1.5e3}, "\u00e9"], "a": {"": true}}"#] {
+            assert!(Value::parse(text).is_ok() && is_json(text), "{text}");
         }
         let deep = |n: usize| "[".repeat(n) + &"]".repeat(n);
-        assert!(Value::parse(&deep(256)).is_ok() && Value::parse(&deep(300)).is_err());
+        assert!(Value::parse(&deep(256)).is_ok());
+        for text in ["1e999999999999999999999", "[1, -0.532E-83860]", &deep(300), &deep(100_000)] {
+            assert!(Value::parse(text).is_err() && is_json(text));
+        }
     }
 
     #[test]

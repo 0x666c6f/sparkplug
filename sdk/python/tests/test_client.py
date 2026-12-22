@@ -154,7 +154,7 @@ class Answers(unittest.TestCase):
         flat = {"type": "function", "name": "flat", "parameters": {"type": "object", "properties": {}}}
         nested = {"type": "function", "function": {"name": "nested"}}
         tools = {"tools": [get_weather, other, flat, nested], "tool_choice": other}
-        everything = {"temperature": 0, "top_p": 1, "top_k": 1, "min_p": 0, "seed": 1, "stop": ["x"], "logit_bias": {2: 1}, "presence_penalty": 0,
+        everything = {"temperature": 0, "top_p": 1, "top_k": 1, "min_p": 0, "seed": 1, "stop": ["x"], "ignore_eos": True, "logit_bias": {2: 1}, "presence_penalty": 0,
                       "frequency_penalty": 0, "repetition_penalty": 1, "user": "x", "metadata": {}, "store": False, "x_mtp_k": 0, "x_cache": "bypass"}
         with Stub(forward(self.tiny)) as stub:
             for kind in CLIENTS:

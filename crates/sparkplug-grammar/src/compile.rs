@@ -853,7 +853,11 @@ impl<'a> Compiler<'a> {
         };
         let unwritable = |text: &str| SchemaError { pointer: "#".into(), reason: Reason::Unwritable(text.into()) };
         let mut draft = drafts[root as usize].clone();
-        draft.leaves.retain_mut(|leaf| leaf.object.as_ref().is_some_and(|o| o.height(height) != NONE));
+        // What is no object is not written between tags. Its leaf keeps the place that the formula has for it,
+        // and lets nothing pass.
+        for leaf in draft.leaves.iter_mut().filter(|leaf| leaf.object.as_ref().is_none_or(|o| o.height(height) == NONE)) {
+            *leaf = LeafDraft::default();
+        }
 
         let mut tagged = TaggedDraft { tags, kinds: HashMap::new(), other: 0 };
         for object in draft.leaves.iter().filter_map(|leaf| leaf.object.as_ref()) {
@@ -887,14 +891,26 @@ impl<'a> Compiler<'a> {
                 }
                 let all = drafts.get(*node as usize).and_then(|draft| draft.leaves.iter().find_map(|leaf| leaf.constants.first().copied()));
                 let possible = height(*node) != NONE;
-                *node = self.bare(drafts, *node, Kinds(tagged.kinds[name]), tags, &mut copies);
+                *node = self.bare(drafts, *node, Kinds(tagged.kinds[name]), tags, &mut copies)?;
                 let is_empty = drafts[*node as usize].leaves.iter().all(|leaf| leaf.kinds(height) == 0);
                 if let Some(constant) = all.filter(|_| possible && is_empty && *required) {
                     return Err(unwritable(constant));
                 }
             }
-            if object.extra != NONE {
-                object.extra = self.bare(drafts, object.extra, Kinds(tagged.other), tags, &mut copies);
+            if height(object.extra) != NONE {
+                let extra = object.extra;
+                object.extra = self.bare(drafts, extra, Kinds(tagged.other), tags, &mut copies)?;
+                // What only others declare is of other kinds than what nobody does. If that makes a difference to
+                // the constants, this object has the name as well.
+                let declared: HashSet<&str> = object.names.iter().map(|(name, _, _)| *name).collect();
+                let mut names: Vec<_> = tagged.kinds.iter().filter(|(name, _)| !declared.contains(**name)).collect();
+                names.sort_unstable();
+                for (name, kinds) in names {
+                    let node = self.bare(drafts, extra, Kinds(*kinds), tags, &mut copies)?;
+                    if node != object.extra {
+                        object.names.push((name, node, false));
+                    }
+                }
             }
         }
         drafts.push(draft);
@@ -903,18 +919,23 @@ impl<'a> Compiler<'a> {
     }
 
     /// The node of a value as it stands bare: `node` without the constants that cannot.
-    fn bare(&mut self, drafts: &mut Vec<Draft<'a>>, node: u32, kinds: Kinds, tags: Tags, copies: &mut HashMap<(u32, u8), u32>) -> u32 {
-        let holds = |constant: &&'a str| tags.can_hold(constant, kinds);
-        if drafts[node as usize].leaves.iter().all(|leaf| leaf.constants.iter().all(holds)) {
-            return node;
+    fn bare(&mut self, drafts: &mut Vec<Draft<'a>>, node: u32, kinds: Kinds, tags: Tags, copies: &mut HashMap<(u32, u8), u32>) -> Result<u32, SchemaError> {
+        if let Some(copy) = copies.get(&(node, kinds.0)) {
+            return Ok(*copy);
         }
-        *copies.entry((node, kinds.0)).or_insert_with(|| {
+        let holds = |constant: &&'a str| tags.can_hold(constant, kinds);
+        let leaves = &drafts[node as usize].leaves;
+        self.spend(leaves.iter().map(|leaf| leaf.constants.len()).sum(), &[])?;
+        let mut copy = node;
+        if !leaves.iter().all(|leaf| leaf.constants.iter().all(holds)) {
             let mut draft = drafts[node as usize].clone();
             draft.leaves.iter_mut().for_each(|leaf| leaf.constants.retain(holds));
             drafts.push(draft);
             self.sets.push(self.sets[node as usize].clone());
-            drafts.len() as u32 - 1
-        })
+            copy = drafts.len() as u32 - 1;
+        }
+        copies.insert((node, kinds.0), copy);
+        Ok(copy)
     }
 }
 

@@ -26,7 +26,7 @@ class TheGuide(unittest.TestCase):
             ("with client.chat_stream", r"I need the weather\.Usage\("),
             ("def get_weather", r"It is 18 °C and clear in Paris\.\n"),
             ("document =", r"\d\d? of 1\d{3} tokens were in the cache\n1\d{3} of 1\d{3} tokens were in the cache\n"),
-            ("from sparkplug_client import UnsupportedError", r"(response_format .*\n)?"),
+            ("import json", r"-?\d+\n"),
             ("from sparkplug_client import MISTRAL", r"<s>\[AVAILABLE_TOOLS\].*\[INST\]How is the weather in Paris\?\[/INST\]\nI need the weather\. \[ToolCall\("),
             ("from sparkplug_client import ApiError", "400 invalid_value temperature .*\n"),
         ]:

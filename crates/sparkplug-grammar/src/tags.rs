@@ -21,7 +21,7 @@
 //! through a text if and only if what this rule makes of it conforms, with two restrictions: where an
 //! argument may be an object (an array) as well as a string, no string begins with a brace (a bracket);
 //! and numbers have the form that the options say.
-use crate::json::Value;
+use crate::json::is_json;
 use crate::number::{Digits, Num};
 use crate::schema::{ARRAY, FALSE, NULL, NUMBER, OBJECT, STRING, TRUE};
 use std::borrow::Cow;
@@ -137,8 +137,8 @@ impl Kinds {
     /// itself.
     pub fn is_json(self, text: &str) -> bool {
         match text.as_bytes() {
-            [b'{', .., b'}'] => self.0 & OBJECT != 0 && Value::parse(text).is_ok(),
-            [b'[', .., b']'] => self.0 & ARRAY != 0 && Value::parse(text).is_ok(),
+            [b'{', .., b'}'] => self.0 & OBJECT != 0 && is_json(text),
+            [b'[', .., b']'] => self.0 & ARRAY != 0 && is_json(text),
             [b'-' | b'0'..=b'9', ..] => self.0 & NUMBER != 0 && number(text).is_some_and(|n| n.may_end()),
             _ => WORDS.iter().any(|(word, kind)| text == *word && self.0 & kind != 0),
         }
@@ -199,6 +199,10 @@ mod tests {
             assert!(!Kinds(127).may_be_json(text), "{text}");
         }
         assert!(!Kinds(STRING).may_be_json("") && !Kinds(0).may_be_json(""));
+        // Not only what a schema could have in it.
+        for text in ["1e99999", "[35e-719481]", "{\"a\": -1E+99999}", &("[".repeat(300) + &"]".repeat(300))] {
+            assert!(Kinds(127).is_json(text), "{text}");
+        }
     }
 
     #[test]

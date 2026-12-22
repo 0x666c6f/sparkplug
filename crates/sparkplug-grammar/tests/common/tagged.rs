@@ -2,7 +2,7 @@
 //! rules of the formats, and with the crate's word for one thing only, which kinds an argument may have.
 #![allow(dead_code)]
 
-use crate::common::*;
+use super::common::*;
 use serde_json::{json, Map, Value as Schema};
 use sparkplug_grammar::*;
 
@@ -319,7 +319,7 @@ pub fn parameters(rng: &mut Rng) -> Schema {
     spice(rng, &mut root);
     if rng.one_in(4) {
         // Characters that are special in a tag.
-        let odd = root.to_string().replace("\"names\"", rng.pick(&["\"n&a<m>e's\"", "\"&amp;\"", "\"n m\"", "\"</parameter\"", "\"\\n\""]));
+        let odd = root.to_string().replace("\"names\"", rng.pick(&["\"n&a<m>e's\"", "\"&amp;\"", "\"n m\"", "\"</parameter\"", "\"n\\nm\""]));
         root = serde_json::from_str(&odd).expect("only names are others");
     }
     root

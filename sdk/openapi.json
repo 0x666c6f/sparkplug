@@ -647,7 +647,7 @@
     },
     "responses": {
       "BadRequest": {
-        "description": "The request is not valid.\n\n- `invalid_json`: the body is not a JSON object.\n- `invalid_value`: a field has the wrong type or range; `param` names it.\n- `unsupported_parameter`: a field, or a value of it, that this server does not have. With `--strict-requests` also a field it does not know.\n- `unsupported_content`: an image, audio or file; the model is served for text only.\n- `context_length_exceeded`: the prompt leaves no room for an answer.",
+        "description": "The request is not valid.\n\n- `invalid_json`: the body is not a JSON object.\n- `invalid_value`: a field has the wrong type or range; `param` names it.\n- `unsupported_parameter`: a field, or a value of it, that this server does not have, such as a keyword of a schema that it cannot enforce. With `--strict-requests` also a field it does not know.\n- `unsupported_content`: an image, audio or file; the model is served for text only.\n- `context_length_exceeded`: the prompt leaves no room for an answer.",
         "content": {
           "application/json": {
             "schema": {
@@ -1044,14 +1044,18 @@
               "error": {
                 "properties": {
                   "type": {
-                    "const": "server_error"
+                    "enum": [
+                      "server_error",
+                      "invalid_request_error"
+                    ]
                   },
                   "code": {
                     "enum": [
                       "internal_error",
                       "device_fault",
                       "queue_timeout",
-                      "shutting_down"
+                      "shutting_down",
+                      "invalid_value"
                     ]
                   }
                 }
@@ -1059,7 +1063,7 @@
             }
           }
         ],
-        "description": "An error after a stream has begun. It is the last thing in the stream; no `[DONE]` follows."
+        "description": "An error after a stream has begun. It is the last thing in the stream; no `[DONE]` follows. `invalid_value`: the answer is held to JSON (`response_format`, a tool that is `strict`) that the model has no token for."
       },
       "GenerationOptions": {
         "type": "object",
@@ -1134,6 +1138,14 @@
               }
             ],
             "description": "The answer ends where one of these texts would begin."
+          },
+          "ignore_eos": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "For benchmarks: the answer has exactly as many tokens as the budget or the context allows, whatever the model says. Only a text of `stop` still ends it. Not together with JSON output, a tool that is `strict` or a call that is required.",
+            "x-sparkplug-extension": true
           },
           "stream": {
             "type": [
@@ -1549,7 +1561,7 @@
                   "boolean",
                   "null"
                 ],
-                "description": "Accepted, without effect."
+                "description": "`true`: the arguments of a call conform to `parameters`. If those cannot be enforced, the request is refused, and the error names the keyword. Default: `false`."
               }
             }
           }
@@ -1621,7 +1633,7 @@
                 "type": "null"
               }
             ],
-            "description": "`auto`: the model decides (the default). `none`: it does not see the tools. `required` (or `any`): it has to call one; Muse-Glimmer can only be told so if there is one tool. An object: it has to call this one."
+            "description": "`auto`: the model decides (the default). `none`: it does not see the tools. `required` (or `any`): it has to call one. An object: it has to call this one."
           },
           "reasoning_effort": {
             "type": [
@@ -1652,13 +1664,74 @@
                     "type": "string",
                     "const": "text"
                   }
-                }
+                },
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "json_object"
+                  }
+                },
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type",
+                  "json_schema"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "json_schema"
+                  },
+                  "json_schema": {
+                    "type": "object",
+                    "required": [
+                      "name",
+                      "schema"
+                    ],
+                    "properties": {
+                      "name": {
+                        "type": "string",
+                        "description": "Accepted, without effect."
+                      },
+                      "description": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "description": "Accepted, without effect."
+                      },
+                      "schema": {
+                        "type": "object",
+                        "additionalProperties": true,
+                        "description": "A JSON Schema of draft 7. `docs/API_AND_CLI.md` says in §6.5 which keywords are enforced; any other that could change what conforms is refused."
+                      },
+                      "strict": {
+                        "type": [
+                          "boolean",
+                          "null"
+                        ],
+                        "description": "The answer conforms to the schema with or without it. `true` also refuses the words that no answer is held to, such as `format`. Default: `false`."
+                      }
+                    },
+                    "additionalProperties": false
+                  }
+                },
+                "additionalProperties": false
               },
               {
                 "type": "null"
               }
             ],
-            "description": "Only text. `json_object` and `json_schema` are refused with `unsupported_parameter`."
+            "description": "What the answer is: a text; with `json_object` a JSON object; with `json_schema` JSON that conforms to a schema. It holds for the answer alone: the model may think before it, and may call a tool instead. A schema that cannot be enforced is refused, and the error names the keyword; so is one beside another type than `json_schema`. JSON is not to be had together with `stop` or `ignore_eos`. An answer with `finish_reason` `length` is cut, and so is its JSON."
           },
           "continue_final_message": {
             "type": [
@@ -2798,10 +2871,78 @@
               "boolean",
               "null"
             ],
-            "description": "Accepted, without effect."
+            "description": "`true`: the arguments of a call conform to `parameters`. If those cannot be enforced, the request is refused, and the error names the keyword. Default: `false`."
           }
         },
         "description": "A function the model may call. Tools that the server would have to run are refused."
+      },
+      "ResponseTextFormat": {
+        "anyOf": [
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "text"
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "json_object"
+              }
+            },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": [
+              "type",
+              "name",
+              "schema"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "json_schema"
+              },
+              "name": {
+                "type": "string",
+                "description": "Accepted, without effect."
+              },
+              "description": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Accepted, without effect."
+              },
+              "schema": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "A JSON Schema of draft 7. `docs/API_AND_CLI.md` says in §6.5 which keywords are enforced; any other that could change what conforms is refused."
+              },
+              "strict": {
+                "type": [
+                  "boolean",
+                  "null"
+                ],
+                "description": "The answer conforms to the schema with or without it. `true` also refuses the words that no answer is held to, such as `format`. Default: `false`."
+              }
+            },
+            "additionalProperties": false
+          }
+        ]
       },
       "ResponseRequest": {
         "description": "It also takes `seed`, `stop`, `logit_bias`, `presence_penalty` and `frequency_penalty`, which OpenAI has only in its other two requests.",
@@ -2966,22 +3107,13 @@
                   "format": {
                     "anyOf": [
                       {
-                        "type": "object",
-                        "required": [
-                          "type"
-                        ],
-                        "properties": {
-                          "type": {
-                            "type": "string",
-                            "const": "text"
-                          }
-                        }
+                        "$ref": "#/components/schemas/ResponseTextFormat"
                       },
                       {
                         "type": "null"
                       }
                     ],
-                    "description": "Only text. `json_object` and `json_schema` are refused with `unsupported_parameter`."
+                    "description": "What the answer is: a text; with `json_object` a JSON object; with `json_schema` JSON that conforms to a schema. It holds for the answer alone: the model may think before it, and may call a tool instead. A schema that cannot be enforced is refused, and the error names the keyword; so is one beside another type than `json_schema`. JSON is not to be had together with `stop` or `ignore_eos`. The JSON of a response that is `incomplete` is cut."
                   },
                   "verbosity": {
                     "type": [
@@ -3592,16 +3724,7 @@
             ],
             "properties": {
               "format": {
-                "type": "object",
-                "required": [
-                  "type"
-                ],
-                "properties": {
-                  "type": {
-                    "type": "string",
-                    "const": "text"
-                  }
-                }
+                "$ref": "#/components/schemas/ResponseTextFormat"
               },
               "verbosity": {
                 "type": "string",

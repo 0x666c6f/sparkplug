@@ -93,6 +93,7 @@ impl Runner {
             screened: in_graph && self.screen,
             speculates: mtp_k > 0,
             drafting: Drafting::new(mtp_k, host_k, q.req.constraint.take()),
+            masks: vec![],
             stepped: 0,
             lease: None,
             slot: 0,

@@ -27,6 +27,7 @@ FITS = [
     ({"required": ["a"]}, [{"a": None}, "x"], [{}, {"b": 1}]),
     ({"properties": {"a": {"type": "integer"}}}, [{}, {"a": 1}, {"b": "x"}, "x"], [{"a": "x"}]),
     ({"properties": {"a": {}}, "additionalProperties": {"type": "integer"}}, [{"a": "x", "b": 1}], [{"b": "x"}]),
+    ({"properties": {"a": {}}, "additionalProperties": False}, [{}, {"a": 1}], [{"b": 1}, {"a": 1, "b": None}]),
     ({"propertyNames": {"pattern": "^[0-9]+$"}, "additionalProperties": True}, [{}, {"12": 1}], [{"a": 1}]),
     ({"allOf": [{"minimum": 1}, {"maximum": 2}]}, [1, 2], [0, 3]),
     ({"anyOf": [{"type": "string"}, {"minimum": 5}]}, ["x", 5, None], [4]),

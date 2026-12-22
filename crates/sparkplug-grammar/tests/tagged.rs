@@ -640,10 +640,26 @@ fn names_stand_in_a_tag_as_the_format_spells_them() {
         assert!(takes(&grammar, form, &[("a&b", "1"), ("\"c\"", "2"), ("ü d", "3")]), "{:?}", form.tags);
         assert!(!takes(&grammar, form, &[("a&b", "2")]) && !takes(&grammar, form, &[("a", "1")]));
         assert!(grammar.argument("a&b").is_json("1") && !grammar.argument("a").is_json("1"));
+        // Not even one that the format cannot spell is taken for another.
+        let open = tagged(
+            r#"{"type": "object", "properties": {"": {"type": "string"}}, "additionalProperties": {"type": "integer"}}"#,
+            &GrammarOptions::canonical(),
+            form,
+        );
+        assert!(!open.argument("").is_json("1") && open.argument("a>b").is_json("1") && open.argument("a").is_json("1"));
     }
-    let as_it_is = [MUSE.open, "a&b", MUSE.opened, "1", MUSE.closes[0], "\n", MUSE.end].concat();
-    let mut state = GrammarState::new(&tagged(schema, &GrammarOptions::canonical(), &MUSE));
-    assert!(!state.advance(as_it_is.as_bytes()), "it is &amp; there");
+    let takes_as_it_is = |schema: &str, name: &str| {
+        let mut state = GrammarState::new(&tagged(schema, &GrammarOptions::canonical(), &MUSE));
+        state.advance([MUSE.open, name, MUSE.opened, "1", MUSE.closes[0], "\n", MUSE.end].concat().as_bytes()) && state.end()
+    };
+    assert!(takes_as_it_is(schema, "a&amp;b") && !takes_as_it_is(schema, "a&b"));
+    // The way to one name leads past texts that are read as others, and those may be declared as well.
+    let open = r#"{"type": "object", "properties": {"a&b": {"const": 1}, "a&": {"const": 2}}, "additionalProperties": true}"#;
+    for name in ["a&", "a&am", "a&amp"] {
+        assert!(!takes_as_it_is(open, name), "{name}");
+    }
+    assert!(takes_as_it_is(open, "a") && takes_as_it_is(open, "a&amp;b") && !takes_as_it_is(open, "a&amp;"));
+    assert!(takes(&tagged(open, &GrammarOptions::canonical(), &MUSE), &MUSE, &[("a&b", "1"), ("a&", "2"), ("a", "x")]));
 }
 
 #[test]
@@ -665,11 +681,46 @@ fn what_cannot_stand_between_tags_is_refused_by_name() {
             assert!(!takes(&tagged(&may_be(value).to_string(), &GrammarOptions::canonical(), form), form, &[("a", value)]));
         }
     }
+    // What a schema spells out has one form inside of JSON too, and there is no other way to say it there.
+    let tag = "</atem:parameter>";
+    for a in [json!({"type": "array", "items": {"const": tag}}), json!({"type": "object", "properties": {tag: {"type": "null"}}})] {
+        let nested = json!({"type": "object", "properties": {"a": a}});
+        assert_eq!(refusal(nested.clone(), &MUSE), format!("{tag:?} cannot be written in a call of this model (at #)"));
+        assert_eq!(refusal(nested, &QWEN4), "", "the tag there begins with a line end, which JSON has as an escape");
+    }
     // It is a number to whoever reads it, so the string of that name cannot be said.
     let both = r#"{"type": "object", "properties": {"a": {"enum": ["1", 1, "one"]}}, "required": ["a"]}"#;
     for form in FORMS {
         let grammar = tagged(both, &GrammarOptions::canonical(), form);
         assert!(takes(&grammar, form, &[("a", "1")]) && takes(&grammar, form, &[("a", "one")]) && grammar.argument("a").is_json("1"));
+    }
+}
+
+/// The name of an argument tells how its text is read, and that goes for every alternative: also for those which
+/// do not declare the name and only do not forbid it.
+#[test]
+fn a_name_that_one_alternative_declares_is_read_alike_in_all() {
+    // `n` may be a number, so `1` is one there. Under any other name it is the string that the first asks for.
+    let schema = r#"{"anyOf": [
+        {"type": "object", "properties": {"a": {"type": "boolean"}}, "required": ["a"], "additionalProperties": {"enum": ["1", "null", "x"]}},
+        {"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"], "additionalProperties": false}]}"#;
+    // And the other way round: anything goes under other names, so `null` is no string there, but it is for `n`.
+    let open = schema.replace("\"additionalProperties\": false", "\"additionalProperties\": true");
+    for (form, options) in FORMS.into_iter().flat_map(|form| [(form, GrammarOptions::canonical()), (form, GrammarOptions::complete())]) {
+        let grammar = tagged(schema, &options, form);
+        assert!(grammar.is_free_of_dead_ends() && grammar.argument("n").is_json("1") && !grammar.argument("m").is_json("1"));
+        let takes_too = |arguments: &[(&str, &str)]| takes(&grammar, form, arguments);
+        assert!(takes_too(&[("n", "1")]) && takes_too(&[("a", "true"), ("m", "1")]) && takes_too(&[("a", "true"), ("n", "null")]));
+        assert!(takes_too(&[("a", "true"), ("n", "x"), ("m", "null")]) && !takes_too(&[("a", "true"), ("n", "1")]));
+        // Not even its beginning: nothing could follow it.
+        let mut state = GrammarState::new(&grammar);
+        let begun = form.call(&[("a", "true"), ("n", "1")]);
+        assert!(!state.advance(&begun.as_bytes()[..begun.rfind('1').unwrap() + 1]), "{begun}");
+
+        let grammar = tagged(&open, &options, form);
+        assert!(!grammar.argument("n").is_json("null") && grammar.argument("m").is_json("null"));
+        assert!(takes(&grammar, form, &[("a", "true"), ("n", "null")]) && !takes(&grammar, form, &[("a", "true"), ("m", "null")]));
+        assert!(takes(&grammar, form, &[("n", "7"), ("m", "null")]));
     }
 }
 
@@ -682,7 +733,33 @@ fn a_schema_with_a_choice_that_shows_too_late_says_where() {
         let obstacle = grammar.obstacle().expect("a text of three characters can only be refused at its end").to_string();
         assert!(obstacle.contains("`oneOf`") && obstacle.ends_with("(at #/properties/id)"), "{obstacle}");
         assert!(takes(&grammar, form, &[("id", "ab")]) && !takes(&grammar, form, &[("id", "abcd")]) && takes(&grammar, form, &[("id", "abcdef")]));
+        // Beside a choice that no call can make.
+        let ids = |rest: &str| format!(r#"{{"properties": {{"id": {{"type": "string", {rest}}}}}}}"#);
+        let never = r#"{"properties": {"x": false}, "required": ["x"]}"#;
+        let at_the_top = format!(r#"{{"type": "object", "oneOf": [{never}, {}, {}]}}"#, ids(r#""maxLength": 5"#), ids(r#""minLength": 3"#));
+        let grammar = tagged(&at_the_top, &GrammarOptions::canonical(), form);
+        assert!(grammar.obstacle().is_some_and(|e| e.to_string().contains("`oneOf`")));
+        assert!(takes(&grammar, form, &[("id", "ab")]) && !takes(&grammar, form, &[("id", "abcd")]) && takes(&grammar, form, &[("id", "abcdef")]));
         assert_eq!(tagged(told_apart, &GrammarOptions::canonical(), form).obstacle(), None);
+    }
+}
+
+#[test]
+fn what_is_only_large_is_compiled() {
+    let list = |n: usize, item: fn(usize) -> String| (0..n).map(item).collect::<Vec<_>>().join(", ");
+    let (names, values) = (list(4000, |i| format!("\"n{i}\"")), list(4000, |i| format!(r#""n{i}": {{"enum": [{i}, "{i}", "v{i}"]}}"#)));
+    let many = format!(r#"{{"type": "object", "properties": {{{values}}}, "required": [{names}]}}"#);
+    // Each has a name that the others do not declare, and what they let stand under it differs from one to the next.
+    let alternative =
+        |i: usize| format!(r#"{{"properties": {{"n{i}": {{"const": {i}}}}}, "required": ["n{i}"], "additionalProperties": {{"enum": ["{i}", "v{i}"]}}}}"#);
+    let choice = format!(r#"{{"type": "object", "anyOf": [{}]}}"#, list(400, alternative));
+    let arguments: Vec<(String, String)> = (0..4000).map(|i| (format!("n{i}"), if i % 2 == 0 { format!("{i}") } else { format!("v{i}") })).collect();
+    let arguments: Vec<(&str, &str)> = arguments.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
+    for form in FORMS {
+        let grammar = tagged(&many, &GrammarOptions::canonical(), form);
+        assert!(takes(&grammar, form, &arguments) && !takes(&grammar, form, &arguments[1..]));
+        let grammar = tagged(&choice, &GrammarOptions::canonical(), form);
+        assert!(takes(&grammar, form, &[("n7", "7"), ("n8", "v7"), ("m", "7")]) && !takes(&grammar, form, &[("n7", "7"), ("n8", "7")]));
     }
 }
 

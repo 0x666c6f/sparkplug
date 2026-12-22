@@ -170,7 +170,7 @@ impl Parser {
         let mut p = Parser { sp, decoder, state: State::Content, max_calls, name: String::new(), calls: 0, reasoning_tokens: 0, ids: IdSource::new(seed) };
         let mut first = vec![];
         match start {
-            Start::Content => {}
+            Start::Content | Start::AnyCall => {}
             Start::Reasoning => p.state = State::Reasoning,
             Start::ToolName => p.state = State::ToolName,
             Start::ToolArgs { name } => {

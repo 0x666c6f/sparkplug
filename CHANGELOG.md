@@ -8,6 +8,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- Structured output: `response_format` (`text.format` of `/v1/responses`) with `json_object` and `json_schema`, and tools
+  with `strict: true`, for the chat formats of Mistral, Qwen4 and Muse-Glimmer. The answer conforms to the schema, or the
+  request is refused with the keyword that cannot be enforced.
+- `ignore_eos` for measurements, on the three endpoints that generate.
 - `sparkplug doctor --bundle FILE.tar.gz [--json]` reads a diagnostic bundle on any machine: the state of the server that
   it is from, what was wrong with it, and how long its last steps took.
 - Muse-Glimmer-1.5-30B from Meta's INT4 release with every number unchanged, as the recipe `packed-int4`. With

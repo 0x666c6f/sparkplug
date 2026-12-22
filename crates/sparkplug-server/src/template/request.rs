@@ -84,13 +84,15 @@ impl Message {
     }
 }
 
-/// A function tool. `strict` is accepted and dropped: it is not part of the prompt.
+/// A function tool.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tool {
     pub name: String,
     pub description: String,
     /// Always an object; rendered with the key order of the request.
     pub parameters: Value,
+    /// The arguments of a call always conform to `parameters`. Not part of the prompt.
+    pub strict: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -112,8 +114,8 @@ pub enum ResponseFormat {
     Text,
     /// Any JSON object or array.
     JsonObject,
-    /// The schema of a `json_schema` response format.
-    JsonSchema(Value),
+    /// The schema of a `json_schema` response format, and whether it is said to be `strict`.
+    JsonSchema { schema: Value, strict: bool },
 }
 
 impl ResponseFormat {
@@ -122,7 +124,7 @@ impl ResponseFormat {
         match self {
             ResponseFormat::Text => None,
             ResponseFormat::JsonObject => Some(pyjson::parse(r#"{"anyOf": [{"type": "object"}, {"type": "array"}]}"#).expect("constant")),
-            ResponseFormat::JsonSchema(schema) => Some(schema.clone()),
+            ResponseFormat::JsonSchema { schema, .. } => Some(schema.clone()),
         }
     }
 }
@@ -400,15 +402,22 @@ fn tool(t: &Value) -> Result<Tool> {
         Some(object @ Value::Object(_)) => object.clone(),
         Some(other) => return fail(ErrorKind::Malformed, format!("the parameters of a tool must be an object, got {}", other.type_name())),
     };
-    match function.get("strict") {
-        None | Some(Value::Null | Value::Bool(_)) => {}
-        Some(other) => return fail(ErrorKind::Malformed, format!("strict must be a boolean, got {}", other.type_name())),
-    }
+    let strict = strict(function)?;
     function_type(t, "tool")?;
-    Ok(Tool { name: name.clone(), description, parameters })
+    Ok(Tool { name: name.clone(), description, parameters, strict })
 }
 
-fn response_format(format: &Value) -> Result<ResponseFormat> {
+/// Whether the function of a tool is `strict`.
+pub(super) fn strict(function: &Value) -> Result<bool> {
+    match function.get("strict") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(strict)) => Ok(*strict),
+        Some(other) => fail(ErrorKind::Malformed, format!("strict must be a boolean, got {}", other.type_name())),
+    }
+}
+
+/// Reads a `response_format`. Without a type it is a text.
+pub(crate) fn response_format(format: &Value) -> Result<ResponseFormat> {
     let kind = match format.get("type") {
         None => "text",
         Some(Value::Str(s)) if matches!(s.as_str(), "text" | "json_object" | "json_schema") => s.as_str(),
@@ -430,15 +439,15 @@ fn response_format(format: &Value) -> Result<ResponseFormat> {
             let Some(custom @ Value::Object(_)) = js.get("schema").or_else(|| js.get("custom_schema")) else {
                 return fail(ErrorKind::Malformed, "response_format.json_schema.schema must be an object");
             };
-            if !schema::is_draft7_schema(custom) {
-                return fail(ErrorKind::Malformed, "response_format.json_schema.schema is not a valid Draft 7 JSON Schema");
+            if let Err(fault) = schema::check(custom) {
+                return fail(ErrorKind::Malformed, format!("response_format.json_schema.schema is not a valid Draft 7 JSON Schema: {fault}"));
             }
-            Some(custom.clone())
+            Some(ResponseFormat::JsonSchema { schema: custom.clone(), strict: js.get("strict") == Some(&Value::Bool(true)) })
         }
         Some(other) => return fail(ErrorKind::Malformed, format!("response_format.json_schema must be an object, got {}", other.type_name())),
     };
     match (kind, schema) {
-        ("json_schema", Some(schema)) => Ok(ResponseFormat::JsonSchema(schema)),
+        ("json_schema", Some(schema)) => Ok(schema),
         ("json_schema", None) => fail(ErrorKind::Malformed, "Response format `json_schema` must define the schema"),
         ("json_object", _) => Ok(ResponseFormat::JsonObject),
         _ => Ok(ResponseFormat::Text),
@@ -512,7 +521,7 @@ mod tests {
         assert_eq!(calls[1], ToolCall { id: "c2".into(), name: "g".into(), arguments: "{\"k\": 1.0}".into() });
         assert!(!prefix);
         assert_eq!(r.messages[3], Message::Tool { content: Content::Text("r".into()), tool_call_id: Some("c2".into()), name: Some("g".into()) });
-        assert_eq!(r.tools, Some(vec![Tool { name: "f".into(), description: String::new(), parameters: Value::Object(Vec::new()) }]));
+        assert_eq!(r.tools, Some(vec![Tool { name: "f".into(), description: String::new(), parameters: Value::Object(Vec::new()), strict: false }]));
         assert_eq!((r.reasoning_effort.as_deref(), &r.tool_choice, &r.response_format), (Some("low"), &ToolChoice::Required, &ResponseFormat::JsonObject));
     }
 

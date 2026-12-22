@@ -143,6 +143,9 @@ pub enum Start {
     ToolArgs {
         name: String,
     },
+    /// `tool_choice: "required"` with several tools, in a format whose prompt cannot begin a call without
+    /// saying of which. So the answer has to be held to it ([`crate::response_format`]).
+    AnyCall,
 }
 
 impl Start {

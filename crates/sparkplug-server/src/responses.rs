@@ -8,13 +8,14 @@
 //! of it, and what would need an earlier response is refused, as are tools that the server would have to run.
 use axum::body::Bytes;
 use axum::response::Response;
+use sparkplug_core::engine::GenerateRequest;
 
 use crate::chat::{answer, fresh_seed, max_tool_calls, unix_now, Asked, Choice, Item, Listing, Reading, Received, Run, Shape, Turn, UsageOut};
 use crate::errors::ApiError;
 use crate::json::Json;
 use crate::parser::{random_alphanumeric, Piece};
 use crate::prompt::Prompt;
-use crate::response_format;
+use crate::response_format::hold;
 use crate::schema::{article, conversation, Common, Fields, NATIVE_FIELDS};
 use crate::template::is_media;
 use crate::template::pyjson::Value;
@@ -520,11 +521,11 @@ fn tool(i: usize, tool: &Value) -> Result<(Value, Json), ApiError> {
     if member("strict").is_some_and(|strict| !matches!(strict, Value::Bool(_))) {
         return invalid(format!("`tools[{i}].strict` must be a boolean"));
     }
-    // `strict` is no part of the prompt.
-    let function = ["name", "description", "parameters"].into_iter().filter_map(|name| Some((name.to_owned(), member(name)?.clone())));
+    let members = ["name", "description", "parameters", "strict"];
+    let function = members.into_iter().filter_map(|name| Some((name.to_owned(), member(name)?.clone())));
     let of_a_chat = object([("type", string("function")), ("function", Value::Object(function.collect()))]);
     let mut echo = Json::object([("type", "function".into())]);
-    ["name", "description", "parameters", "strict"].into_iter().for_each(|name| echo.insert(name, member(name).into()));
+    members.into_iter().for_each(|name| echo.insert(name, member(name).into()));
     Ok((of_a_chat, echo))
 }
 
@@ -574,7 +575,19 @@ fn word<'a>(body: &'a Fields, field: &str, name: &str, words: &[&str]) -> Result
     }
 }
 
-/// Refuses what would need a server that remembers earlier responses, or that shapes texts.
+/// `text.format` as a chat has it: what belongs to a schema stands in an object of its own there.
+fn format(body: &Fields) -> Result<Option<Value>, ApiError> {
+    let Some(format) = member(body, "text", "format")? else { return Ok(None) };
+    match format.as_object() {
+        Some(members) if format.get("type").and_then(Value::as_str) == Some("json_schema") => {
+            let schema = members.iter().filter(|(name, _)| name != "type").cloned().collect();
+            Ok(Some(object([("type", string("json_schema")), ("json_schema", Value::Object(schema))])))
+        }
+        _ => Ok(Some(format.clone())),
+    }
+}
+
+/// Refuses what would need a server that remembers earlier responses.
 fn served(body: &Fields) -> Result<(), ApiError> {
     for (field, instead) in [
         ("previous_response_id", "responses are not kept; send the whole conversation as `input`"),
@@ -595,7 +608,6 @@ fn served(body: &Fields) -> Result<(), ApiError> {
         }
         Some(_) => return Err(ApiError::invalid_value("truncation", "`truncation` must be \"disabled\"")),
     }
-    response_format::parse(member(body, "text", "format")?, "text.format")?;
     Ok(())
 }
 
@@ -622,7 +634,15 @@ fn echo(body: &Fields) -> Result<Vec<(&'static str, Json)>, ApiError> {
     word(body, "reasoning", "generate_summary", &summaries)?;
     let reasoning =
         Json::object([("effort", member(body, "reasoning", "effort")?.into()), ("summary", word(body, "reasoning", "summary", &summaries)?.into())]);
-    let mut text = Json::object([("format", Json::object([("type", "text".into())]))]);
+    let sent = member(body, "text", "format")?;
+    let kind = sent.and_then(|format| format.get("type")?.as_str()).unwrap_or("text");
+    let mut format = Json::object([("type", kind.into())]);
+    for name in ["name", "description", "schema", "strict"] {
+        if let Some(value) = sent.filter(|_| kind == "json_schema").and_then(|format| format.get(name)) {
+            format.insert(name, value.into());
+        }
+    }
+    let mut text = Json::object([("format", format)]);
     if let Some(verbosity) = word(body, "text", "verbosity", &["low", "medium", "high"])? {
         text.insert("verbosity", verbosity.into());
     }
@@ -652,12 +672,14 @@ fn echo(body: &Fields) -> Result<Vec<(&'static str, Json)>, ApiError> {
 
 /// An error about the chat a request was turned into, in the words of the request.
 fn renamed(mut e: ApiError) -> ApiError {
-    for (of_the_chat, own) in [("messages", "input"), ("reasoning_effort", "reasoning.effort")] {
+    for (of_the_chat, own) in [("messages", "input"), ("reasoning_effort", "reasoning.effort"), ("response_format", "text.format")] {
         if e.param.as_deref() == Some(of_the_chat) {
             e.param = Some(own.to_owned());
         }
         e.message = e.message.replace(&format!("`{of_the_chat}`"), &format!("`{own}`"));
     }
+    // The members of a format, which have no object of their own here.
+    e.message = e.message.replace("response_format.json_schema", "text.format").replace("response_format.", "text.format.");
     e
 }
 
@@ -691,15 +713,17 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Responses>, ApiError> {
         fields.push((name, of_a_chat));
         echo.push((name, repeated));
     }
+    fields.extend(format(&body)?.map(|format| ("response_format", format)));
     fields.extend(member(&body, "reasoning", "effort")?.map(|effort| ("reasoning_effort", effort.clone())));
     fields.extend(body.take("chat_template_kwargs").map(|kwargs| ("chat_template_kwargs", kwargs)));
     let mut chat = Fields::of(fields.into_iter().map(|(name, value)| (name.to_owned(), value)).collect());
     let mut prompt = conversation(&mut chat, &limits).map_err(renamed)?;
     let max_calls = max_tool_calls(&prompt, parallel);
-    let rendered = s.renderer().render(s.tokenizer().as_ref(), &mut prompt, s.engine().info().max_context);
-    let Prompt { tokens, start, markup } = rendered.map_err(renamed)?;
+    let mut rendered = s.renderer().render(s.tokenizer().as_ref(), &mut prompt, s.engine().info().max_context).map_err(renamed)?;
+    let constraint = hold(s, &common, &prompt, &mut rendered, max_calls).map_err(renamed)?;
+    let Prompt { tokens, start, markup } = rendered;
 
-    let generate = s.generate(tokens, budget, logprobs, &common);
+    let generate = GenerateRequest { constraint, ..s.generate(tokens, budget, logprobs, &common) };
     let p = &generate.sampling;
     for (name, value) in
         [("temperature", p.temperature), ("top_p", p.top_p), ("presence_penalty", p.presence_penalty), ("frequency_penalty", p.frequency_penalty)]

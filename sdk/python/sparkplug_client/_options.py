@@ -26,6 +26,7 @@ class SamplingOptions(TypedDict, total=False):
     min_p: float
     seed: int
     stop: Union[str, Sequence[str]]
+    ignore_eos: bool
     logit_bias: Mapping[int, float]
     presence_penalty: float
     frequency_penalty: float

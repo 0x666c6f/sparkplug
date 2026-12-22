@@ -176,18 +176,18 @@ impl Grammar {
 
     /// A byte of a name in a tag.
     pub(super) fn step_tag_name(&self, heap: &mut Vec<u32>, c: &mut Cursor, b: u8) -> bool {
-        let At::InTagName(text) = &mut c.at else { return false };
-        let tags = self.between();
-        if text.chars.at_boundary() && b == tags.texts()[OPENED][0] {
+        let (At::InTagName(text), Some(tagged)) = (&mut c.at, &self.tagged) else { return false };
+        if text.chars.at_boundary() && b == tagged.tags.texts()[OPENED][0] {
             let text = *text;
-            let kinds = self.kinds(self.strings.rank(text.node));
-            let is_name = self.close_name(heap, c, &text);
-            c.at = At::Tag { could: 1 << OPENED, read: 1, kinds };
+            let declared = tagged.declared(self.strings.rank(text.node));
+            // On the way to a declared name there may be a text that is read as yet another name.
+            let is_name = (text.is_free() || declared.is_some()) && self.close_name(heap, c, &text);
+            c.at = At::Tag { could: 1 << OPENED, read: 1, kinds: declared.unwrap_or(Kinds(tagged.other)) };
             return is_name;
         }
         match text.step_bare(b, &self.strings) {
             Turn::Broken | Turn::Closed => return false,
-            Turn::Char { char, .. } if !tags.is_plain_in_name(char) => text.room = 0,
+            Turn::Char { char, .. } if !tagged.tags.is_plain_in_name(char) => text.room = 0,
             _ => {}
         }
         text.is_free() || self.leads_to_declared(heap, c)
