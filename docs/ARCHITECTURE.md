@@ -428,8 +428,11 @@ request the tick is the **B = 1 fast path**: nothing is re-planned, the control 
 rewritten only when the resident request changes. Telemetry is recorded by the engine thread into
 lock-free atomics and a seqlock span ring (< 0.5 % overhead, [ADR-007](ADRs/ADR-007-telemetry.md)). All CUDA calls come from one thread, so no CUDA object is ever shared. The baseline pins
 its server to cores 5–9 and 15–19 (`taskset -c 5-9,15-19` `[STUDY, deploy-vllm-sanitized.json]`), the ten
-cores that report CPU part `0xd85` `[MEASURED: /proc/cpuinfo]`. sparkplug does not pin: `--engine-cpu N`,
-for the engine thread, is not built ([API_AND_CLI.md](API_AND_CLI.md) §1.4).
+cores that report CPU part `0xd85` `[MEASURED: /proc/cpuinfo]`. sparkplug pins only where it is asked to
+(`--cpu-affinity`, [OPS_DEPLOY.md](OPS_DEPLOY.md) §4). With `auto`, the engine thread has the fast cores of one
+L3 cluster, 15–19 on a GB10, and the rest of the process those of the other, 5–9. A thread begins with the cores
+of the one that makes it: so the thread that opens the engine takes those of the rest before it makes any
+other, and the engine thread takes its own before anything else. What that is worth has not been timed on the GPU.
 
 ---
 

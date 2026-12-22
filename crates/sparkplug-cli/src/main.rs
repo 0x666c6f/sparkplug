@@ -5,6 +5,7 @@ mod chat_format;
 mod cli;
 mod config;
 mod convert;
+mod cpu_affinity;
 mod doctor;
 mod fail;
 mod interactive;

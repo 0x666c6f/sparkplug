@@ -194,6 +194,29 @@ mod tests {
     }
 
     #[test]
+    fn cpu_affinity_is_off_unless_somebody_asks_for_it() {
+        use clap::Parser;
+        use sparkplug_core::cpu_affinity::CpuAffinity;
+        let commands: [&[&str]; 3] =
+            [&["sparkplug", "serve", "m.splug"], &["sparkplug", "bench", "m.splug", "--suite", "decode"], &["sparkplug", "run", "m.splug", "-p", "x"]];
+        for base in commands {
+            let with = |value| base.iter().copied().chain(["--cpu-affinity", value]).collect::<Vec<&str>>();
+            assert_eq!(engine_args(base).cpu_affinity, CpuAffinity::Off, "{base:?}");
+            for (value, want) in [("off", CpuAffinity::Off), ("auto", CpuAffinity::Auto), ("5-9,15-19", CpuAffinity::List("5-9,15-19".parse().unwrap()))] {
+                assert_eq!(engine_args(&with(value)).cpu_affinity, want, "{base:?}");
+            }
+            for (value, why) in
+                [("", "the list is empty"), ("9-5", "the range `9-5` runs backwards"), ("5,,6", "nothing"), ("fast", "`fast` is neither a CPU nor")]
+            {
+                let refused = Cli::try_parse_from(with(value)).unwrap_err();
+                let said = refused.to_string();
+                assert_eq!(refused.exit_code(), 2, "{said}");
+                assert!(said.contains("--cpu-affinity <off|auto|LIST>") && said.contains(why) && said.contains("such as 5-9,15-19"), "{said}");
+            }
+        }
+    }
+
+    #[test]
     fn profile_values_are_closed_and_the_flag_is_not_a_prefix_match() {
         use clap::Parser;
         let bad = Cli::try_parse_from(["sparkplug", "run", "m.splug", "-p", "x", "--profile", "sparse"]).unwrap_err();
