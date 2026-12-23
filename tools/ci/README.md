@@ -13,11 +13,42 @@ No stage uses the GPU. `kernels` uses the CUDA toolkit where there is one; no ot
 | `clippy` | clippy over the workspace and its tests, with warnings as errors |
 | `cuda` | the same clippy with every feature on: the FFI layer and the device tests type-check, and so does the code behind `rdma` and other opt-in features. `SPARKPLUG_CUDA_CHECK_ONLY=1` keeps `build.rs` from calling nvcc, so the kernels are not compiled |
 | `test` | the CPU suite, run by [cpu_suite.py](cpu_suite.py), where a skipped test is a failure |
-| `kernels` | the tests of the [Kernel Lab](../../docs/KERNEL_LAB.md), and the registers and spills of the CUDA kernels against its budget. This one compiles the kernels with nvcc; without nvcc it says what it leaves out |
+| `kernels` | the tests of the [Kernel Lab](../../docs/KERNEL_LAB.md), and the registers and spills of the CUDA kernels against its budget. This one compiles the kernels with nvcc, which it looks for where `build.rs` does: `NVCC`, then `CUDA_HOME` or `CUDA_PATH`, then `/usr/local/cuda`. Without nvcc it says what it leaves out |
 | `soak` | [deploy/soak/soak.py](../../deploy/soak/soak.py) for five minutes on the reference backend and a tiny model: gate G-S1 but for its last clause, the speed, which means something on a device only. `test` has the same for half a minute |
 | `sdk` | the Python client and `sdk/openapi.json` against the real `sparkplug serve`, on tiny models |
-| `tools` | the tests of [ci.sh](test_ci.py), of the [scripts in `tools/`](test_analysis.py), of [step_sim](../step_sim) and of the [ledger](../prod_bench/ledger.py), whose rows are checked too. All of it is Python alone: the scripts get toy checkpoints and a toy compiler |
-| `hygiene` | [hygiene.py](hygiene.py) over every tracked file, after [its tests](test_hygiene.py): the documents of an open-source project are there, the files derived from spark.cu carry its MIT notice and are listed in [NOTICE](../../NOTICE), and no file names somebody's home directory or an address in a Tailscale network. It takes a second and needs neither Rust nor the toolkit |
+| `tools` | [what Python alone can test in seconds](#the-tools-stage): the files in `deploy/` and the fixtures of the tokenizer, the Kernel Lab, the prototypes of P4 and P5, `step_sim`, the eval harness, the drafter trainer's suites without NumPy or PyTorch, the scripts in `tools/`, `ci.sh` itself; and every row of the [ledger](../prod_bench/ledger.py) |
+| `hygiene` | [hygiene.py](hygiene.py) over every tracked file, after [its tests](test_hygiene.py): the documents of an open-source project are there, the files derived from spark.cu carry its MIT notice and are listed in [NOTICE](../../NOTICE), and no file names somebody's home directory, or a machine in a Tailscale network by its address or name. It takes a second and needs neither Rust nor the toolkit |
+
+A stage goes on after a failure, so that one run shows all there is to mend: every file of Python tests runs, then what
+follows them. Only where the tests are those of the judge, in `test` and `hygiene`, there is no verdict without them.
+
+## The `tools` stage
+
+It needs Python, git and `patch`, no Rust, no model and no network but the loopback, and takes about a minute: the longest suite, `test_paired.py` of the eval harness, takes most of it.
+
+| Suites | Of |
+|---|---|
+| [`tests/test_*.py`](../../tests) | [deploy/observability](../../deploy/observability), [deploy/soak](../../deploy/soak) and [deploy/systemd](../../deploy/systemd) against the Rust source, and the [golden files of the tokenizer](../../tests/golden/ttok) |
+| [`tools/kernel_lab/test_*.py`](../kernel_lab) | the [Kernel Lab](../../docs/KERNEL_LAB.md), here without nvcc and without recordings, on every machine alike. `test_k06_order.py`, which takes half a minute, and `test_l2_hints.py`, which needs a compiler for each of its tests, are in `kernels` only; that stage has them all |
+| [`tools/p4_p5_proto/test_*.py`](../p4_p5_proto) | the [prototypes](../../docs/P4_P5_SPECS.md) of P4 and P5: what runs them, the translation of their kernels for the CPU, the tables of what they save |
+| [`tools/sparkplug-eval/tests/test_*.py`](../sparkplug-eval) | the eval harness: its suites, model settings, harness and paired runs |
+| [`tools/eagle3_hass_train/`](../eagle3_hass_train) `test_taps_input.py`, `test_build_prompts.py`, `test_files.py`, `test_generate_onpolicy.py` | the parts of the drafter trainer that need the standard library only: the tap inputs, prompts, files and on-policy generation |
+| [`tools/step_sim/test_*.py`](../step_sim), [`tools/prod_bench/test_*.py`](../prod_bench) | the simulator of a step, and the ledger |
+| [`test_ci.py`](test_ci.py), [`test_analysis.py`](test_analysis.py) | `ci.sh` on toy trees, and the scripts in `tools/` on toy checkpoints and a toy compiler |
+| [`tools/test_*.py`](..) | those scripts too. There may be no suite directly under `tools/`; one that is added there runs without a change to `ci.sh` |
+
+Some tests need more: `g++`, `rustc`, `curl`, `systemd-analyze` or `promtool`. Where it is missing they skip, and the log
+lists them. `CARGO_BUILD_JOBS` files run at a time, four if it is not a positive number.
+
+**A new `test_*.py` under `tests/` or `tools/` goes into a stage**, or with its reason into `NOT_IN_TOOLS` of `test_ci.py`:
+those tests fail until it does. There now are the nine suites of [eagle3_hass_train](../eagle3_hass_train) that import
+NumPy (`test_taps.py`, `test_convert_taps.py`, `test_dataset.py`, `test_trunk.py`) or PyTorch (`test_pipeline.py`,
+`test_model.py`, `test_rollout.py`, `test_train.py`, `test_eagle3_hass.py`): CI installs neither. Run them where both are
+installed with `python3 -m unittest discover -s tools/eagle3_hass_train`.
+
+`tools/p4_p5_proto/proto.py test` is in no stage either: it transpiles the kernels, compiles and links several builds of them
+with g++, and runs them in the emulator, each process allowed up to 10 minutes of CPU. `test_proto.py`, in `tools`, tests the script itself. Run it by hand after a change to a
+kernel that the prototypes translate ([P4_P5_SPECS.md](../../docs/P4_P5_SPECS.md)).
 
 ## Skipping is a failure
 
@@ -31,7 +62,8 @@ for the `cuda` feature are exempt from the third rule: they need the device.
 - **No test ends the process.** `std::process::exit(0)` takes the rest of the binary's tests with it, and cargo is
   content. clap's `parse_from` does that on `--help` and `--version`; `try_parse_from` returns.
 - **A Python test file has a test in it and ends in `unittest.main()`.** Without that call Python defines the tests,
-  runs none and exits with 0, so `ci.sh` fails a file that does not print `Ran N tests`.
+  runs none and exits with 0, so `ci.sh` fails a file that does not print `Ran N tests` and `OK`. That goes for the files
+  of the `sdk` stage too.
 - **A crate with opt-in features is tested twice**: with the workspace, then by itself with all its features
   but `cuda`. A file or a test that needs one of them may be left out of the first run, and is judged in the
   second. `rdma` of `sparkplug-tp` needs a C compiler and the header `<infiniband/verbs.h>`
@@ -44,7 +76,7 @@ for the `cuda` feature are exempt from the third rule: they need the device.
   run by hand ([below](#waived-tests)).
 - No other test may skip. A test that is waived or needs a file is named, never a whole file or crate.
 - The judge has its own tests, [test_cpu_suite.py](test_cpu_suite.py). The `test` stage runs them first.
-- The `kernels` stage passes where its tests skip: some need nvcc, and some a recording of a step
+- The Python tests may skip, and `ci.sh` lists what they do. In `kernels` some need nvcc, and some a recording of a step
   ([KERNEL_LAB.md](../../docs/KERNEL_LAB.md)).
 
 ### Waived tests
@@ -68,7 +100,7 @@ those has none of them.
 ## Where it runs
 
 - `.github/workflows/ci.yml` runs each stage as a job on a hosted aarch64 runner, with `--no-model-files`: for
-  every pull request, and for every push to `main`.
+  every pull request, where a new push ends the run of the one before, and for every push to `main`.
 - On a Spark, where the model's files are, set the three variables above and run it without that option.
   While somebody measures on the same machine, keep it small: `CARGO_BUILD_JOBS=2 nice tools/ci/ci.sh`.
 
