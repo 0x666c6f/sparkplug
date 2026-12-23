@@ -186,7 +186,10 @@ def blocks_per_sm(registers, threads, shared):
 # ---- K01, K02 -------------------------------------------------------------------------------------
 
 
-def k01(g, rows):
+def k01(g, rows, window=0):
+    """`window`: a step's rows per entry, whose ids are in its control block; 0 where they come in a buffer."""
+    if window > MAX_WINDOW:
+        raise DoesNotFit(f"K01: {window} rows per entry; a window has at most {MAX_WINDOW}")
     return [launch("k_embed_gather", (ceil_div(g.d_model, 2048), rows), 256)]
 
 
@@ -810,9 +813,9 @@ def l2(g, rows):
     return [launch("k_w2_sparse", (rows * g.top_k, ceil_div(g.expert_latent, W2_TILE)), 512, smem), launch("k_expert_reduce", rows, 256, 4 * (g.expert_latent + 8))]
 
 
-def glue(entries):
-    if entries > MAX_ENTRIES:
-        raise DoesNotFit(f"sg_begin: {entries} entries; at most {MAX_ENTRIES} (SPK_SG_MAX_ENTRIES)")
+def glue(entries, drafts=0):
+    if entries > MAX_ENTRIES or drafts >= MAX_WINDOW:
+        raise DoesNotFit(f"sg_begin: {entries} entries, {drafts} drafts; at most {MAX_ENTRIES} (SPK_SG_MAX_ENTRIES) and {MAX_WINDOW - 1}")
     return [launch("k_sg_begin", 1, 32 * entries), launch("k_sg_end", 1, 32 * entries)]
 
 
@@ -830,7 +833,7 @@ LINEARS = "wqkv_gate", "gdp_o_proj", "mlp_w1", "mlp_w2", "shared_w1", "shared_w2
 # entry by entry (device.rs); the plan is one entry's. The engine uses neither L2 nor the glue.
 STEP = (
     {
-        "k01 embed": ("step", lambda g, n, w: k01(g, n * w)),
+        "k01 embed": ("step", lambda g, n, w: k01(g, n * w, w)),
         "k02 resid_norm": ("step", lambda g, n, w: k02(g, n * w)),
     }
     | {f"k03 {name}": ("step", lambda g, n, w, name=name: linear(matrices(g)[name], n * w)) for name in LINEARS}
@@ -850,7 +853,7 @@ STEP = (
         "k14 from logits": ("window", lambda g, n, w: k14(g, w, logits=True)),
         "l1 draft screen": ("entries", lambda g, n, w: l1(g, n, _each(n, 1))),
         "l2 sparse W2": ("entries", lambda g, n, w: l2(g, n)),
-        "step graph glue": ("entries", lambda g, n, w: glue(n)),
+        "step graph glue": ("entries", lambda g, n, w: glue(n, w - 1)),
     }
 )
 

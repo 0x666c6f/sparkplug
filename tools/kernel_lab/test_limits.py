@@ -127,7 +127,11 @@ static SpkStatus call(SpkRt* rt, const char* op) {
   if (!std::strcmp(op, "embed")) {
     SpkEmbedGatherArgs a = {};
     a.rows = u(), a.d_model = u();
-    a.table = weight(SPK_FMT_RAW_BF16, 1024, a.d_model), a.ids = (const uint32_t*)mem(), a.streams = mem();
+    const uint32_t steps = u();
+    a.entry_rows = u();
+    a.table = weight(SPK_FMT_RAW_BF16, 1024, a.d_model), a.streams = mem();
+    if (steps) a.ctl = (const SpkStepCtl*)mem(); /* a window's ids are in its entry's control block */
+    else a.ids = (const uint32_t*)mem();
     return spk_k_embed_gather(rt, &a);
   }
   if (!std::strcmp(op, "norm")) {
@@ -238,7 +242,7 @@ static SpkStatus call(SpkRt* rt, const char* op) {
   }
   if (!std::strcmp(op, "glue")) {
     SpkSgArgs a = {};
-    a.entries = u(), a.k = 2, a.ctls = (decltype(a.ctls))mem(), a.batch = (decltype(a.batch))mem(), a.entry_slots = (decltype(a.entry_slots))mem();
+    a.entries = u(), a.k = u(), a.ctls = (decltype(a.ctls))mem(), a.batch = (decltype(a.batch))mem(), a.entry_slots = (decltype(a.entry_slots))mem();
     SPK_TRY(spk_sg_begin(rt, &a));
     return spk_sg_end(rt, &a);
   }
@@ -356,7 +360,6 @@ def step_calls(g):
     parts = limits.STEP_ROWS * limits.smqa_row_floats(g.attn_heads, g.head_dim, limits.ceil_div(g.idx_topk, 32))
     named = limits.matrices(g)
     for rows in range(1, MOST_ROWS + 1):
-        yield f"embed {rows} {g.d_model}", lambda r=rows: limits.k01(g, r)
         yield f"norm {rows} {g.d_model}", lambda r=rows: limits.k02(g, r)
         for m in named.values():
             if m.name not in ("head", "draft_head"):
@@ -369,6 +372,7 @@ def step_calls(g):
         for window in (0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16):
             if window and (rows % window or rows // window > MOST_STREAMS):
                 continue
+            yield f"embed {rows} {g.d_model} 1 {window}", lambda r=rows, w=window: limits.k01(g, r, w or r)
             yield f"router {g.experts} {g.d_model} {g.top_k} {rows} {window}", lambda r=rows, w=window: limits.k05(g, r, w)
             yield f"head {g.vocab} {g.d_model} {rows} {window} 512 0", lambda r=rows, w=window: limits.k13_screen(g, r, w)
             yield f"draft {g.shortlist} {g.d_model} {rows} {window} 256 0", lambda r=rows, w=window: limits.l1(g, r, w, cap=256)
@@ -389,7 +393,8 @@ def step_calls(g):
         yield f"sample {rows} {g.vocab} 1", lambda r=rows: limits.k14(g, r, logits=True)
         yield f"head {g.vocab} {g.d_model} {rows} 0 512 1", lambda r=rows: limits.k13_full(g, r)
         yield f"draft {g.shortlist} {g.d_model} {rows} 0 512 1", lambda r=rows: limits.l1_full(g, r)
-        yield f"glue {rows}", lambda r=rows: limits.glue(r)
+        for drafts in (0, 7, 8):
+            yield f"glue {rows} {drafts}", lambda r=rows, k=drafts: limits.glue(r, k)
         yield f"sparse {moe} {rows} {g.top_k}", lambda r=rows: limits.l2(g, r)
 
 
@@ -400,6 +405,7 @@ def prefill_calls(g, passes=(1, 3, 4, 8, 9, 15, 16, 97, 255, 256, 2047, 2049, 49
     for rows in passes:
         for m in limits.matrices(g).values():
             yield linear_call(m, rows, steps=False)
+        yield f"embed {rows} {g.d_model} 0 0", lambda r=rows: limits.k01(g, r)
         yield f"router {g.experts} {g.d_model} {g.top_k} {rows} 0", lambda r=rows: limits.k05(g, r)
         yield f"experts 7 {g.expert_hidden} {g.expert_latent} {g.experts} {rows} {g.top_k}", lambda r=rows: limits.k07(g, r)
         yield f"ring {limits.ring_rows(g)} 7 {g.expert_hidden} {g.expert_latent} {g.experts} {rows} {g.top_k}", lambda r=rows: limits.expert_ring(g, r)
@@ -441,6 +447,33 @@ def random_geometry(rng):
     )
 
 
+# Sizes up to what some launcher takes, one step beyond that, and some that its kernel cannot divide.
+ANY_SIZE = dict(
+    d_model=(2, 64, 100, 1024, 2048, 3064, 3068, 3104, 4096, 4160, 8192, 31072),
+    vocab=(1000, 4096, 65536, 262145, 524640, 524800),
+    shortlist=(100, 49152, 49168, 65536, 65552),
+    hidden=(32, 100, 12300),
+    attn_heads=(1, 16, 17),
+    head_dim=(4, 30, 32, 128, 256, 260),
+    idx_heads=(1, 8, 9),
+    idx_dim=(4, 126, 156, 160, 248, 252, 256),
+    idx_topk=(1, 32, 33, 4096),
+    gdp_heads=(1, 8, 32),
+    key_dim=(4, 8, 24, 64, 256, 512),
+    value_dim=(1, 2, 63, 64, 66, 128, 256, 258, 300),
+    householder=(1, 2, 4, 5),
+    experts=(1, 9, 1024, 1025, 2686, 2687, 4096),
+    top_k=(1, 9, 32, 33, 64, 65),
+    expert_hidden=(32, 64, 100, 512, 2080, 4096, 4128, 16384),
+    expert_latent=(32, 64, 100, 768, 1024, 8192, 8224, 8256),
+    sm_count=(1, 20),
+)
+
+
+def any_geometry(rng):
+    return replace(NANO, **{name: rng.choice(ANY_SIZE[name]) for name in rng.sample(list(ANY_SIZE), rng.randint(1, 4))})
+
+
 @contextlib.contextmanager
 def quietly():
     out = io.StringIO()
@@ -453,10 +486,10 @@ class AgainstTheLaunchers(unittest.TestCase):
         if recorder is None:
             self.skipTest(unavailable)
 
-    def compare(self, calls):
+    def compare(self, calls, sm_count=NANO.sm_count):
         calls = list(calls)
         refused = 0
-        for (line, plan), (launches, status, message) in zip(calls, recorder.run([line for line, _ in calls]), strict=True):
+        for (line, plan), (launches, status, message) in zip(calls, recorder.run([line for line, _ in calls], sm_count), strict=True):
             try:
                 want, need = plan(), None
             except DoesNotFit as e:
@@ -557,6 +590,16 @@ class AgainstTheLaunchers(unittest.TestCase):
         self.assertGreater(made, 5000)
         self.assertGreater(refused, 100)
 
+    def test_geometries_of_any_size(self):
+        """`random_geometry` avoids what a launcher refuses for its sizes, and so hid that limits.py did not refuse it."""
+        rng = random.Random(228)
+        self.assertEqual(set(ANY_SIZE), set(vars(NANO)))
+        for _ in range(60):
+            g = any_geometry(rng)
+            with self.subTest({name: v for name, v in vars(g).items() if v != getattr(NANO, name)}):
+                calls = [c for c in (*step_calls(g), *prefill_calls(g)) if rng.random() < 0.2]
+                self.compare(calls, g.sm_count)
+
     def test_random_matrices(self):
         rng = random.Random(60)
         calls = []
@@ -576,6 +619,7 @@ class Constants(unittest.TestCase):
         (limits.STEP_ROWS, "sparkplug-cuda/include/sparkplug_cuda.h", r"SPK_STEP_ROWS = (\d+)"),
         (limits.MAX_WINDOW, "sparkplug-core/src/arch.rs", r"pub const MAX_ROWS: u32 = (\d+)"),
         (limits.MAX_ENTRIES, "sparkplug-cuda/include/sparkplug_m2.h", r"SPK_SG_MAX_ENTRIES = (\d+)"),
+        (limits.MAX_WINDOW - 1, "sparkplug-cuda/kernels/step_graph_ffi.cu", r" kMaxDrafts = (\d+)"),
         (limits.MAX_ENTRIES, "sparkplug-cuda/include/sparkplug_cuda.h", r"SPK_MAX_ENTRIES = (\d+)"),
         (plan.FULL_K_STREAMS, "sparkplug-cuda/include/sparkplug_cuda.h", r"SPK_FULL_K_ENTRIES = (\d+)"),
         (limits.LINEAR_SMEM, "sparkplug-cuda/kernels/k03_linear.cuh", r" kSmemLimit = (\d+)"),
@@ -790,6 +834,7 @@ class Model(unittest.TestCase):
                         for x in plan(NANO, n, window):
                             self.check_resources(x)
         self.assertIn("k11 top-k", self.refused(17, 1))
+        self.assertLessEqual({"k01 embed", "k09 gdp", "k13 screen", "k14 sample", "step graph glue"}, self.refused(1, 9))
         self.assertIn("k12 attention", self.refused(16, 3))
 
     def test_wide_programs_keep_the_batch_kernels(self):
