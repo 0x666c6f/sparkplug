@@ -223,8 +223,8 @@ fn driver(machine: &Machine, e: &EngineArgs, declared: Option<&Result<ArchId>>) 
     if let Some(why) = id.and_then(|id| model::no_kernels_for(choice, id)) {
         return fail(why).advise("leave --backend out: `auto` runs this model on the reference backend");
     }
+    let policy = model::residency_policy(e);
     if choice == BackendChoice::Reference {
-        let policy = model::residency_policy(e);
         if !policy.is_host() {
             return fail(Fail::from(policy.needs_device()).message).advise("leave --residency out: the reference backend has one tier, the mapped file");
         }
@@ -249,6 +249,11 @@ fn driver(machine: &Machine, e: &EngineArgs, declared: Option<&Result<ArchId>>) 
     if !machine.cuda {
         return fail(format!("this build of sparkplug has no CUDA backend ({found})"))
             .advise("build it on the machine that has the GPU: cargo build --release -p sparkplug-cli --features cuda")
+            .data(data);
+    }
+    if choice == BackendChoice::Shadow && !matches!(policy, ResidencyPolicy::Auto | ResidencyPolicy::Registered) {
+        return Check::new("driver", Status::Fail(USAGE), "--backend shadow needs --residency registered (both backends read the same memory)")
+            .advise("leave --residency out: with --backend shadow it is `registered`")
             .data(data);
     }
     if loaded.is_none() {
@@ -865,6 +870,12 @@ mod tests {
         }
         let c = check(&machine, &["--residency", "registered"], tiny);
         assert!(c.status == Status::Fail(4) && c.detail.contains("Registered") && advised(&c).contains("--residency"), "{c:?}");
+        let shadow = |tier: &str| check(&machine, &["--backend", "shadow", "--residency", tier], tiny);
+        for tier in ["device", "pinned", "hybrid", "pageable"] {
+            let c = shadow(tier);
+            assert!(c.status == Status::Fail(USAGE) && c.detail.contains("shadow needs") && advised(&c).contains("--residency"), "{tier}: {c:?}");
+        }
+        assert!(["registered", "auto"].iter().all(|tier| !shadow(tier).detail.contains("shadow needs")));
         // The files are all there. What CUDA says of them is another matter: this test has none.
         let c = check(&machine, &[], nano);
         assert!(c.detail.starts_with("NVIDIA driver 580.95.05"), "{c:?}");

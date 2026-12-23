@@ -266,6 +266,8 @@ All notable changes to this project are documented in this file. The format is b
   that fits.
 - `bench --suite decode` reports `mean_active_k`, the routes that a row takes in an expert layer: from the engine's
   counters, or between two readings of a server's `/metrics`. It had always been `null`.
+- `sparkplug doctor --backend shadow` fails with a `--residency` that `serve` refuses for it (`device`, `pinned`,
+  `hybrid`, `pageable`). It had said nothing of it, and a `serve` with the CUDA backend then ended with exit code 2.
 
 ## [0.1.0] - 2026-12-22
 
