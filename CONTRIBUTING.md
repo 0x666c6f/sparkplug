@@ -75,7 +75,8 @@ I maintain sparkplug by myself and review on a best-effort basis, so an answer c
 ## Engine policy: stock models, zero KL
 
 - **Stock models.** sparkplug runs released checkpoints. Weights are not fine-tuned, merged or edited to improve a
-  benchmark. Quantization happens only in `sparkplug convert`, under a named `--recipe`.
+  benchmark. Quantization happens only in `sparkplug convert`, under a named `--recipe`. "Stock" is said of the
+  checkpoint, never of quantized weights: name those by their recipe, such as `w25-int4-mxfp8`.
 - **Zero KL.** With the same artifact and the same settings, an optimization must leave the model's output
   distribution as it was: the KL divergence between the two is zero. Batching, caching and speculation change the
   speed, never the text at temperature 0.
@@ -102,7 +103,7 @@ A `[MEASURED]` figure comes with:
 For example:
 
 > Decode at c1, K = 2: 118.02 tok/s, ITL p50 17.96 ms `[MEASURED: DGX Spark (GB10, sm_121a), commit 6562d82, CUDA
-> 13.0.88, stock NemoChonk-Nano-95B-A7B, single stream]`
+> 13.0.88, NemoChonk-Nano-95B-A7B in recipe w25-int4-mxfp8, single stream]`
 
 Compare two builds with the same protocol, on the same machine, in turn. Check that they wrote the same texts before
 you compare their times. Streams that share one prompt choose the same experts and run faster than streams with
