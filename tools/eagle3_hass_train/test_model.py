@@ -319,11 +319,32 @@ class TestDrafter(_InTempDir):
             for bf16 in (False, True):
                 seen: List[int] = []
                 table = mock.MagicMock(wraps=hooks.expert_w1)
-                table.__getitem__.side_effect = lambda ids: (seen.extend(ids.tolist()), hooks.expert_w1[ids])[1]
+                table.__getitem__.side_effect = lambda e: (seen.append(e), hooks.expert_w1[e])[1]
                 watched = mock.Mock(router_bias=hooks.router_bias, expert_w1=table, expert_w2=hooks.expert_w2)
                 with self.subTest(low=low, autocast=bf16), torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16, enabled=bf16):
                     layer._routed_moe(x, watched)
                     self.assertEqual(set(seen), picked)
+
+    def test_the_backward_pass_keeps_no_copy_of_an_expert(self) -> None:
+        """One is 12.6 MB at full size, where a pass over 4 x 1,024 tokens has some 40,000 routes."""
+        a = Eagle3Arch.tiny()
+        layer = Eagle3ThreeTapDrafter(a).mtp_layers[0]
+        hooks = FrozenTrunkHooks.random_synthetic(a, torch.device("cpu"))  # in BF16, as a trunk has them
+        own = {t.untyped_storage().data_ptr() for t in (hooks.expert_w1, hooks.expert_w2)}
+        experts, copies = 0, []
+
+        def keep(t: "torch.Tensor") -> "torch.Tensor":
+            nonlocal experts
+            if set(t.shape[-2:]) == {a.n_mid, a.k_lat}:
+                experts += 1
+                if t.untyped_storage().data_ptr() not in own:
+                    copies.append(tuple(t.shape))
+            return t
+
+        with torch.autograd.graph.saved_tensors_hooks(keep, lambda t: t):
+            layer._routed_moe(torch.randn(3, 5, a.d_model), hooks)  # 30 routes, so that no table of rows is as large as a matrix
+        self.assertGreater(experts, 0)
+        self.assertEqual(copies, [])
 
     def test_a_drafter_that_is_not_finite_is_not_exported(self) -> None:
         path = self.dir / "drafter.safetensors"

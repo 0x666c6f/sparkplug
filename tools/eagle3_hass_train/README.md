@@ -69,7 +69,9 @@ train(
 )
 ```
 
-Without `hooks`, and so from the command line, `--arch nemochonk` refuses shards: a random trunk would teach the drafter nothing. The routed experts stand in the way of a full-size run too: `_routed_moe` copies two matrices for each token and route, 51 GB for `w1` alone at 4 x 1,024 tokens.
+Without `hooks`, and so from the command line, `--arch nemochonk` refuses shards: a random trunk would teach the drafter nothing.
+
+The hooks hold the routed experts in FP32, 12.9 GB for `expert_w1` and `expert_w2` together. In a pass each expert runs once, over all rows that go to it, and the backward pass keeps no copy of its matrices. No step of full size has run yet, so what one needs in memory is not known.
 
 `init_checkpoint` is a SafeTensors file with the whole MTP block, 17 BF16 tensors, or a drafter's, whose fusion is then kept. One that lacks a tensor is refused.
 
