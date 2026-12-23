@@ -526,7 +526,7 @@
       "id": 14,
       "type": "timeseries",
       "title": "Requests per minute, by how they ended",
-      "description": "Rejected: the queue was full, the machine had no memory for another one, or the server was stopping or had failed. Cancelled: the client left, the server stopped first, or no slot was free within --queue-timeout. Failed: an error of the server after admission.",
+      "description": "Rejected: the queue was full, the request waited longer for a slot than --queue-timeout allows, the machine had no memory for another one, or the server was stopping or had failed. Cancelled: the client left, or the server stopped first. Failed: an error of the server after admission.",
       "gridPos": {"h": 8, "w": 8, "x": 0, "y": 14},
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "fieldConfig": {
