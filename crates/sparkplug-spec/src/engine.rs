@@ -122,9 +122,10 @@ pub fn step_costs(file: &str) -> Result<StepCosts, String> {
         let count = |name| count(m, name, "measured", at);
         Ok(TimedStep { slots: count("streams")?, window: count("window")?, drafts: count("drafts")?, ms: ms(m, "ms", "measured", at)? })
     };
-    let steps = file.get("steps").and_then(Json::array).ok_or("it has no \"steps\"")?;
+    let list = |name: &str| file.get(name).map(|l| l.array().ok_or_else(|| format!("{name:?} is not a list"))).transpose();
+    let steps = list("steps")?.ok_or("it has no \"steps\"")?;
     let shapes = steps.iter().enumerate().map(shape).collect::<Result<Vec<_>, String>>()?;
-    let measured = file.get("measured").and_then(Json::array).unwrap_or_default();
+    let measured = list("measured")?.unwrap_or_default();
     let measured = measured.iter().enumerate().map(timed).collect::<Result<Vec<_>, String>>()?;
     StepCosts::of(&shapes, &measured)
 }
@@ -199,6 +200,12 @@ mod tests {
         assert!(refused(r#""draft": ["#, r#""draft": [null, "#).contains("\"draft\" is not a list of ms"));
         assert!(refused(r#""measured": []"#, r#""measured": [{"streams": 1, "window": 1.5, "ms": 17}]"#).contains("\"window\" is not a count in entry 0"));
         assert!(refused(r#""steps""#, r#""stops""#).contains("it has no \"steps\""));
+        // A list that is none is not one that is missing: only the steps that were timed can be.
+        assert_eq!(refused(r#""steps": ["#, r#""steps": {}, "stops": ["#), "\"steps\" is not a list");
+        for none in ["3", "null", r#"{"streams": 1, "window": 3, "drafts": 2, "ms": 17.94}"#] {
+            assert_eq!(refused(r#""measured": []"#, &format!(r#""measured": {none}"#)), "\"measured\" is not a list", "{none}");
+        }
+        assert!(step_costs(&file(|l| l.replacen(r#""measured""#, r#""timed""#, 1))) == step_costs(&file(|l| l)));
         assert!(step_costs("{").unwrap_err().starts_with("byte 1: expected"));
     }
 }

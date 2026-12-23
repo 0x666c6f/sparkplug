@@ -111,3 +111,11 @@ impl fmt::Display for SpecError {
     }
 }
 impl std::error::Error for SpecError {}
+
+/// What `run` returns. For a test of what could go on for ever: it has to fail, not to hang.
+#[cfg(test)]
+fn within_a_minute<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static) -> T {
+    let (done, came) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(run()));
+    came.recv_timeout(std::time::Duration::from_secs(60)).expect("it panicked, or it goes on")
+}

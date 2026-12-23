@@ -145,8 +145,9 @@ impl TargetRows for SparseRows<'_> {
         self.counts.len()
     }
     fn row(&self, row: usize) -> Row<'_> {
-        let (at, n) = (row * self.stride, self.counts[row] as usize);
-        match (self.ids.get(at..at + n), self.logits.get(at..at + n)) {
+        let (at, n) = (row.saturating_mul(self.stride), self.counts[row] as usize);
+        let list = at..at.saturating_add(n);
+        match (self.ids.get(list.clone()), self.logits.get(list)) {
             (Some(ids), Some(logits)) if n <= self.stride => Row::Sparse { ids, logits },
             _ => Row::Sparse { ids: &[], logits: &[] },
         }
@@ -407,9 +408,13 @@ impl Verifier {
         out: &mut [TokenId],
     ) -> Result<(), SpecError> {
         params.validate()?;
-        if rows.rows() < tree.rows() || out.len() < tree.rows() {
+        if rows.rows() < tree.rows() {
             return Err(SpecError::Rows("fewer rows than the draft tree has"));
         }
+        if out.len() < tree.rows() {
+            return Err(SpecError::Capacity("no room for a token of every row"));
+        }
+        room_behind(position, 0)?;
         let live = tree.close_live(live | 1);
         for (r, y) in out.iter_mut().enumerate().take(tree.rows()) {
             if live >> r & 1 == 1 {
@@ -774,7 +779,15 @@ fn check(tree: &DraftTree, input: &VerifyInput<'_>) -> Result<(), SpecError> {
     if s.ring_base >= s.ring_entries {
         return Err(SpecError::Ring("the ring base is outside the ring"));
     }
-    Ok(())
+    room_behind(s.position, s.checkpoint_grid)
+}
+
+/// Every token of the largest window has a position behind that of row 0, and so has the checkpoint after them.
+fn room_behind(position: Position, checkpoint_grid: u32) -> Result<(), SpecError> {
+    match position.checked_add(MAX_ROWS as u64 + u64::from(checkpoint_grid)) {
+        Some(_) => Ok(()),
+        None => Err(SpecError::Capacity("no positions are left for the tokens of a window")),
+    }
 }
 
 /// The entry of a state ring of `entries` that row `row` of a step writes when `base` holds the state
@@ -1229,7 +1242,8 @@ mod tests {
             let tree = DraftTree::from_parents(9, drafts, &[0, 0][..drafts.len()]).unwrap();
             let data = [logits; 3].concat();
             let params = SamplingParams { top_k, ..SamplingParams::sampled(1.0, 1) };
-            let input = VerifyInput { rule: Rule::Residual(&Declared(weights)), ..input(params) };
+            let declared = Declared(weights);
+            let input = VerifyInput { rule: Rule::Residual(&declared), ..input(params) };
             let out = v.verify(&tree, &DenseRows { data: &data, vocab: 3 }, &input).unwrap();
             assert_eq!((out.emitted(), out.accepted()), (&[1][..], 0), "{logits:?}, top_k {top_k}");
         }
@@ -1281,7 +1295,8 @@ mod tests {
         let masked = f32::NEG_INFINITY;
         let mut v = Verifier::new(6);
         // At temperature 1 `e^-800` is 0 in double precision, too.
-        let row = Row::Dense(&[masked, 2.0, masked, 1.0, -800.0, masked]);
+        let logits = [masked, 2.0, masked, 1.0, -800.0, masked];
+        let row = Row::Dense(&logits);
         for (top_k, top_p, min_p) in [(0, 1.0f32, 0.0f32), (5, 1.0, 0.0), (0, 1.0 - f32::EPSILON, 0.0), (0, 1.0, 1e-30)] {
             for draw in [Draw::InverseCdf, Draw::GumbelMax] {
                 let params = SamplingParams { temperature: 1.0, top_k, top_p, min_p, seed: 5, draw };
@@ -1362,6 +1377,9 @@ mod tests {
             assert_eq!([0, 1].map(|r| short.row(r).len()), [if ids.min(logits) < 3 { 0 } else { 3 }, 0], "{ids} ids, {logits} logits");
             assert_eq!(gumbel_top_k(short.row(1), 1.0, 0, 0, &mut [(0, 0.0); 3]), 0);
         }
+        // Nor is there a row so far away that no index gets there.
+        let far = SparseRows { counts: &[1; 3], stride: usize::MAX, ..rows };
+        assert_eq!([0, 1, 2].map(|r| far.row(r).len()), [1, 0, 0]);
     }
 
     /// The entries of a ring as long as its index goes are still counted right.
@@ -1376,5 +1394,33 @@ mod tests {
             assert_eq!((out.path(), out.rollback.ring_base), (&[0, 1, 2, 3][..], 3), "row r writes entry r of {ring_entries}");
             assert_eq!(out.checkpoints().map(|c| (c.position, c.ring_entry)).collect::<Vec<_>>(), [(8, 1), (10, 3)]);
         }
+    }
+
+    /// The position of a step is a number that a device writes. One so large that the tokens behind it have none is
+    /// refused, whatever the step would have accepted.
+    #[test]
+    fn a_window_is_verified_as_long_as_there_are_positions() {
+        let tree = DraftTree::chain(9, &[3, 4]).unwrap();
+        let data = rows_with_argmax(&[3, 4, 1], 10);
+        let (rows, greedy) = (DenseRows { data: &data, vocab: 10 }, SamplingParams::greedy());
+        let none = SpecError::Capacity("no positions are left for the tokens of a window");
+        let mut v = Verifier::new(10);
+        let mut sampled = [0; 3];
+        for checkpoint_grid in [0, 1, 64, u32::MAX] {
+            let last = u64::MAX - MAX_ROWS as u64 - u64::from(checkpoint_grid);
+            let at = |position| VerifyInput { state: StepState { position, checkpoint_grid, ..STATE }, ..input(greedy) };
+            let out = v.verify(&tree, &rows, &at(last)).unwrap();
+            assert_eq!((out.emitted(), out.rollback.position), (&[3, 4, 1][..], last + 3));
+            assert!(out.checkpoints().all(|c| c.position > last && c.position <= last + 3 && c.position % u64::from(checkpoint_grid) == 0));
+            for position in [last + 1, u64::MAX] {
+                assert_eq!(v.verify(&tree, &rows, &at(position)), Err(none), "at {position}, every {checkpoint_grid}");
+                assert_eq!(Verifier::commit(&tree, &[3, 4, 1], &at(position)), Err(none), "at {position}, every {checkpoint_grid}");
+            }
+        }
+        let last = u64::MAX - MAX_ROWS as u64;
+        assert_eq!((v.sample_rows(&tree, &rows, &greedy, last, u64::MAX, &mut sampled), sampled), (Ok(()), [3, 4, 1]));
+        assert_eq!(v.sample_rows(&tree, &rows, &greedy, last + 1, u64::MAX, &mut sampled), Err(none));
+        // It is the room for the tokens that is short here, and not the rows of the trunk.
+        assert_eq!(v.sample_rows(&tree, &rows, &greedy, 100, u64::MAX, &mut sampled[..2]), Err(SpecError::Capacity("no room for a token of every row")));
     }
 }

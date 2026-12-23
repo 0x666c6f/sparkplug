@@ -4,7 +4,7 @@
 use crate::hybrid::{StepCosts, MAX_WINDOW_DRAFTS};
 use crate::projection::{Drafter, Head, StepModel, Window};
 
-/// Entries a program can have: what the reference backend runs. The device's kernels take 8.
+/// Entries a program can have, on the device and in the reference backend (`SPK_MAX_ENTRIES`).
 const MAX_ENTRIES: usize = 16;
 const MAX_PROGRAM_ROWS: usize = MAX_ENTRIES * (MAX_WINDOW_DRAFTS + 1);
 
@@ -30,9 +30,14 @@ pub struct BatchCosts {
 }
 
 impl BatchCosts {
-    /// Rows that one launch of the device's batch kernels serves (`k03_batch.cu`): more take another
-    /// pass over the weights.
-    pub const ROWS_PER_LAUNCH: f64 = 24.0;
+    /// Rows that one launch of the device's batch kernels serves (`SPK_STEP_ROWS`, `k03_batch.cu`): more
+    /// take another pass over the weights.
+    pub const ROWS_PER_LAUNCH: f64 = 32.0;
+
+    /// How many of `streams` streams share a program, which has an entry for each: 1 to 16.
+    pub(super) fn sharing(streams: usize) -> usize {
+        streams.clamp(1, MAX_ENTRIES)
+    }
 
     /// The times of `model` `[ESTIMATE]`: its step, with rows of other streams for the rows of one.
     /// They share the trunk's weights, and routed experts as far as the occupancy model has them meet.
@@ -107,8 +112,8 @@ impl BatchCosts {
         StepCosts { window_ms, draft_ms, track_ms: draft_ms, behind_ms: draft_ms, ..StepCosts::of(&StepModel::REFERENCE, Head::Screen) }
     }
 
-    /// A program of `rows` rows over `entries` streams. `mtp`: the drafts the MTP drafter makes behind
-    /// it for each of them, `None` where it does not run.
+    /// A program of `rows` rows, up to 128, over `entries` streams, up to 16. `mtp`: the drafts the MTP drafter
+    /// makes behind it for each of them, `None` where it does not run.
     pub fn program_ms(&self, rows: usize, entries: usize, mtp: Option<usize>) -> f64 {
         let shared = if entries > 1 { self.batch_ms } else { 0.0 };
         self.rows_ms[rows] + shared + entries as f64 * self.entry_ms + mtp.map_or(0.0, |drafts| drafts.max(1) as f64 * self.draft_ms[entries])

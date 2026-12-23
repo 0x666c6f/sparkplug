@@ -9,19 +9,22 @@
 //!   committed as `verify_commit_tree` commits it;
 //! - routes are selected as K05 selects them and grouped into the same `Groups` bytes, by the
 //!   reference backend itself;
-//! - the census reads the draft counters that the engine's telemetry writes.
+//! - the census reads the draft counters that the engine's telemetry writes, and prices programs as
+//!   large as the device's.
 use std::time::{Duration, Instant};
 
-use sparkplug_core::backend::{Backend, KernelCall, SpkRouterArgs, SpkStepCtl, SpkWeight, CTL_STOP_HIT, SPK_ROWS_ALL, SPK_TREE_ROOT};
+use sparkplug_core::backend::{
+    Backend, KernelCall, SpkRouterArgs, SpkStepCtl, SpkWeight, CTL_STOP_HIT, SPK_MAX_ENTRIES, SPK_ROWS_ALL, SPK_STEP_ROWS, SPK_TREE_ROOT,
+};
 use sparkplug_core::geometry::{index_key_bytes, kv_row_bytes, GdpGeom, GroupsLayout};
 use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::sampler::{sample_candidates, sample_logits, verify_commit};
 use sparkplug_core::speculation::WindowShape;
 use sparkplug_core::telemetry::{Mode, StepShapeWord, Telemetry};
 use sparkplug_core::tree::{verify_commit_tree, SpkTreeWindow, TREE_NO_ROW};
-use sparkplug_spec::census::{Census, Mean};
+use sparkplug_spec::census::{BatchCosts, Census, Mean};
 use sparkplug_spec::coroute::{CoRoutePolicy, CoRouter, ExpertFormat, RouterConfig};
-use sparkplug_spec::projection::NEMOCHONK;
+use sparkplug_spec::projection::{Head, StepModel, NEMOCHONK};
 use sparkplug_spec::rng::{exp64, uniform_at, weight, SplitMix64};
 use sparkplug_spec::tree::{self, DraftTree, SPK_TREE_WINDOW_BYTES};
 use sparkplug_spec::verify::{DenseRows, Row, Rule, SamplingParams, StepState, Verifier, VerifyInput};
@@ -49,6 +52,17 @@ fn the_census_reads_the_counters_the_engine_writes() {
     c.counted(&before, &read());
     let right = |sum, of| Mean { sum, of };
     assert_eq!(c.right[..3], [right(70.0, 100.0), right(40.0, 70.0), Mean::default()]);
+}
+
+#[test]
+fn the_census_prices_another_launch_where_the_devices_programs_end() {
+    let (rows, entries) = (SPK_STEP_ROWS as usize, SPK_MAX_ENTRIES as usize);
+    let line = BatchCosts::line(10.0, 1.0);
+    assert_eq!([rows - 1, rows, rows + 1].map(|rows| line.rows_ms[rows] - rows as f64), [10.0, 10.0, 20.0]);
+    // By the step model it is the dense trunk once more.
+    let model = BatchCosts::of(&StepModel::REFERENCE, Head::Screen).rows_ms;
+    assert!(model[rows] - model[rows - 1] < 1.0 && model[rows + 1] - model[rows] > 9.0, "{:?}", &model[rows - 1..=rows + 1]);
+    assert_eq!((line.draft_ms.len(), line.rows_ms.len()), (entries + 1, 8 * entries + 1), "from none to all of them, with windows of 8 rows");
 }
 
 #[test]
