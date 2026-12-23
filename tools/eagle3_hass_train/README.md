@@ -47,7 +47,7 @@ Each input line accepts `{"id": "...", "messages": [...]}` or `{"id": "...", "pr
 | `teacher_topk_ids` | `int32` | `[total_tokens, 64]` | Top-64 target logit token IDs of row `i`, which are for token `i + 1`, best first |
 | `teacher_topk_logits` | `float16` | `[total_tokens, 64]` | Top-64 target logit values. `-inf` stands for a token that the trunk cannot say |
 
-The writer refuses what the format would change without a word (a negative or fractional id, a logit beyond FP16) and values that are not finite, apart from that `-inf`. The reader refuses a file whose size or offsets are not what its header says. `train()` also checks the tap layers, that all ids are in the vocabulary, and that each row has its best token first.
+The writer refuses what the format would change without a word (a negative or fractional id, a logit beyond FP16) and values that are not finite, apart from that `-inf`. The reader refuses a file whose size or offsets are not what its header says. `train()` also checks the tap layers, that all ids are in the vocabulary, that each row has its best token first, and that this is a guess at the next token and not at the row's own or the one after the next.
 
 ## 3. Train
 
@@ -69,11 +69,17 @@ train(
 )
 ```
 
-Without `hooks`, and so from the command line, `--arch nemochonk` refuses shards: a random trunk would teach the drafter nothing. The routed experts stand in the way of a full-size run too: `_routed_moe` copies two matrices for each token and route, 51 GB for `w1` alone at 4 x 1,024 tokens.
+Without `hooks`, and so from the command line, `--arch nemochonk` refuses shards: a random trunk would teach the drafter nothing. Hooks without the experts are refused for the same reason, and so are tables of bit patterns or codes instead of values. The head has to make the teacher's logits of the readouts in the shards: one of another trunk, or with its rows in another order than `head_ids`, is refused. Nothing checks the values of the embedding, the router biases and the experts.
+
+The hooks hold the routed experts in FP32, 12.9 GB for `expert_w1` and `expert_w2` together. In a pass each expert runs once, over all rows that go to it, and the backward pass keeps no copy of its matrices. No step of full size has run yet, so what one needs in memory is not known.
 
 `init_checkpoint` is a SafeTensors file with the whole MTP block, 17 BF16 tensors, or a drafter's, whose fusion is then kept. One that lacks a tensor is refused.
 
+A step has `grad_accum` batches of `batch_size` sequences. Its loss is a mean over the rows of all of them, so a row counts the same in a batch of short sequences and in one of long ones.
+
 Every `save_every` steps the run writes a drafter, `eagle3_hass_step*.safetensors`, and its state, `eagle3_hass_state.pt`. After a crash `train(..., resume=True)`, or `--resume`, goes on from there with the same settings and shards, to the same file as without the crash. Until then the directory takes no other run. The state is deleted when the run is complete.
+
+A state that was damaged on the disk is refused. Its run cannot go on, but the last `eagle3_hass_step*.safetensors` can be the `init_checkpoint` of a new one.
 
 A batch whose loss is not finite is left out, and so is a step whose gradient is not. Ten such steps in a row end the run. A drafter with a value that is not finite is never written, since sparkplug refuses it.
 

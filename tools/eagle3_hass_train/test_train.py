@@ -10,11 +10,12 @@ import dataclasses
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 from unittest import mock
 
 import numpy as np
@@ -93,13 +94,13 @@ class _WithShards(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.out = self.root / "out"
-        self.stderr = ""
+        self.stdout = self.stderr = ""
 
-    def shard(self, seqs: int, folder: str = "train", length: int = 10, seed: int = 0, **others: Any) -> Path:
+    def shard(self, seqs: int, folder: str = "train", length: Union[int, Sequence[int]] = 10, seed: int = 0, **others: Any) -> Path:
         """Sequence i begins with token i."""
         rng, top_k = np.random.default_rng(seed), 4
         writer = ShardWriter(**{"d_model": TINY.d_model, "top_k": top_k, "taps": TINY.taps, **others})
-        for i in range(seqs):
+        for i, length in enumerate([length] * seqs if isinstance(length, int) else length):
             writer.add_sequence(
                 np.concatenate([[i], rng.integers(0, TINY.vocab, length - 1)]),
                 rng.standard_normal((length, 3, writer.d_model)).astype(np.float32),
@@ -111,11 +112,11 @@ class _WithShards(unittest.TestCase):
     def train(self, val: bool = False, out: Optional[Path] = None, call: Dict[str, Any] = {}, **settings: Any) -> Path:
         cfg = HassConfig(**{**self.SETTINGS, **settings})
         call = {"train_dir": self.root / "train", "val_dir": self.root / "val" if val else None, "output_dir": out or self.out, **call}
-        with contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO()):
+        with contextlib.redirect_stderr(io.StringIO()) as stderr, contextlib.redirect_stdout(io.StringIO()) as stdout:
             try:
                 return train(cfg, **call)
             finally:
-                self.stderr = err.getvalue()
+                self.stdout, self.stderr = stdout.getvalue(), stderr.getvalue()
 
     def files(self) -> Dict[str, bytes]:
         return {p.name: p.read_bytes() for p in self.out.iterdir()}
@@ -186,6 +187,18 @@ class TestRefusals(_WithShards):
             self.train(val=True, k_steps=8, step_weights=(1.0,) * 8)
         step.assert_not_called()
 
+    @unittest.skipIf(os.geteuid() == 0, "root can write everywhere")
+    def test_a_directory_that_takes_no_files_is_found_out_before_hours_of_training(self) -> None:
+        """As one that a container made, as root, for the run before."""
+        self.shard(4)
+        self.out.mkdir()
+        self.out.chmod(0o555)
+        for save_every in (1, 0):
+            with self.subTest(save_every=save_every), mock.patch.object(train_hass, "hass_unroll_step", side_effect=hass_unroll_step) as step:
+                with self.assertRaisesRegex(PermissionError, str(self.out)):
+                    self.train(save_every=save_every)
+                step.assert_not_called()
+
     def test_calls_that_make_no_sense(self) -> None:
         self.shard(4)
         trunk = FrozenTrunkHooks(embed=torch.zeros(96, 32), lm_head=torch.zeros(96, 32), router_bias=torch.zeros(8))
@@ -232,6 +245,29 @@ class TestSchedule(_WithShards):
         self.assertEqual(epochs[:2], epochs[2:4])
         self.assertEqual(len({tuple(e) for e in epochs}), 4)
 
+    def test_a_step_is_the_same_however_it_is_cut_into_batches(self) -> None:
+        """Each row counts as much as any other of its step, in a short batch as in a long one.
+
+        The head has a row for a third of the tokens, so that the rows with a part in KL and in CE are others again. All
+        four terms weigh the same here, and the shortest sequences have no row for the last pass.
+        """
+        self.shard(8, length=[17, 8, 8, 12, 9, 16, 8, 10])
+        settings = dict(kl_weight=1.0, ce_weight=1.0, cos_weight=1.0, l1_weight=1.0, k_steps=8, step_weights=(1.0,) * 8, grad_clip=np.inf, log_every=1)
+        grads, losses = [], []
+
+        def step(optimizer: Any) -> None:
+            grads.append(torch.cat([weight.grad.flatten() for weight in optimizer.param_groups[0]["params"]]))
+
+        with mock.patch.object(torch.optim.AdamW, "step", autospec=True, side_effect=step):
+            for batch_size, accum in ((8, 1), (4, 2), (2, 4), (1, 8)):
+                # Without scheduled sampling, whose draws depend on the shape of a batch.
+                self.train(batch_size=batch_size, grad_accum=accum, ss_end=0.0, **settings)
+                losses.append(float(re.search(r"loss=(\S+)", self.stdout).group(1)))
+        self.assertEqual(len(grads), len(losses))
+        for grad, loss in zip(grads, losses):
+            self.assertLess(float((grad - grads[0]).norm() / grads[0].norm()), 0.01)  # what BF16 makes of the gradient
+            self.assertAlmostEqual(loss, losses[0], delta=2e-3)
+
     def test_the_same_seed_gives_the_same_file(self) -> None:
         self.shard(6)
         files = [self.train(seed=seed, ss_start=0.5, ss_end=0.5).read_bytes() for seed in (3, 3, 4)]
@@ -253,6 +289,21 @@ class TestMetadata(_WithShards):
         for name in steps:
             # The last validation was of another drafter, which had fewer steps.
             self.assertEqual([k for k in self.metadata(self.out / name) if k.startswith("val_")], [])
+
+
+class TestLog(_WithShards):
+    def test_what_a_run_says_is_in_its_log_at_once(self) -> None:
+        """Python keeps what goes to a file until it is some kilobytes, and those are gone with a process that is killed."""
+        self.shard(4)
+        self.shard(3, folder="val")
+        log, seen = self.root / "log", []
+
+        def save(*_: Any) -> None:
+            seen.append((log.read_text().count("loss="), log.read_text().count("[val ep")))
+
+        with open(log, "w") as f, contextlib.redirect_stdout(f), mock.patch.object(train_hass, "_save_state", save):
+            train(HassConfig(**{**self.SETTINGS, "epochs": 2, "log_every": 1, "save_every": 1}), self.root / "train", self.root / "val", self.out)
+        self.assertEqual(seen, [(1, 0), (2, 0), (3, 1), (4, 1)])
 
 
 class TestNumbersThatAreNone(_WithShards):
@@ -387,6 +438,19 @@ class TestResume(_WithShards):
         torch.save([1, 2], path)
         with self.assertRaisesRegex(ValueError, "not the state of a run"):
             self.train(**self.RUN, call={"resume": True})
+
+    def test_a_state_with_a_damaged_weight_is_refused(self) -> None:
+        """The bytes of a bad disk are numbers like all others, and a run would go on from them."""
+        self.interrupted(5, True)
+        path = self.out / STATE_FILE
+        whole = path.read_bytes()
+        weight = torch.load(path, weights_only=True)["model"]["mtp_linear.weight"].numpy().tobytes()
+        at = whole.index(weight) + len(weight) // 2
+        path.write_bytes(whole[:at] + bytes(4) + whole[at + 4 :])
+        with self.assertRaisesRegex(ValueError, "not the state of a run: .* is damaged"):
+            self.train(**self.RUN, call={"resume": True})
+        path.write_bytes(whole)
+        self.train(**self.RUN, call={"resume": True})
 
 
 @unittest.skipUnless(safetensors, "safetensors is not installed in this environment")

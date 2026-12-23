@@ -20,10 +20,13 @@ Key features:
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import math
 import sys
+import tempfile
 import time
+import zipfile
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
@@ -227,14 +230,32 @@ if HAS_TORCH:
         ce = -(student_topk_logp[:, 0] * top1).sum() / top1.sum().clamp_min(1)
         return kl, ce
 
+    def shares_of_step(hooks: FrozenTrunkHooks, batches: Sequence[Dict[str, torch.Tensor]], k_steps: int) -> List[List[List[float]]]:
+        """What part of a step's rows each of its batches has: [batch][pass][KL, CE, readout].
+
+        The loss of a batch is a mean over its own rows, of which some have no part in KL or CE. With these shares for
+        weights the losses of the batches add up to the loss of one batch with all of their sequences. The mean of them
+        does not: there a row counts more, the shorter its batch is.
+        """
+        counts = []
+        for batch in batches:
+            held = hooks.rows_of(batch["teacher_topk_ids"])[1] & (batch["teacher_topk_logits"] > float("-inf"))
+            rows = torch.stack([held.any(dim=-1), held[..., 0], torch.ones_like(batch["mask"])], dim=-1) & batch["mask"].unsqueeze(-1)
+            counts.append(torch.stack([rows[:, 1 + j :].sum(dim=(0, 1)) for j in range(k_steps)]))
+        n = torch.stack(counts).double()  # [batches, passes, terms]
+        return (n / n.sum(dim=0).clamp_min(1.0)).tolist()
+
     def hass_unroll_step(
         model: Eagle3ThreeTapDrafter,
         hooks: FrozenTrunkHooks,
         batch: Dict[str, torch.Tensor],
         cfg: HassConfig,
         ss_prob: float,
+        shares: Optional[Sequence[Sequence[float]]] = None,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         """The HASS loss of a batch of on-policy trajectories, K steps of BPTT through draft_rollout.
+
+        With the `shares` that shares_of_step has for the batch, it is what the batch adds to the loss of its step.
 
         Pass j of the chain from row t is held against row t+1+j of the trunk. Acceptance is counted over the chains
         that have such a row for every pass: alpha_k{j+1} is how many of them agree with it at pass j, whatever came
@@ -256,7 +277,7 @@ if HAS_TORCH:
         step_weights = cfg.step_weights[:k_steps]
         if len(step_weights) < k_steps:
             raise ValueError(f"{len(step_weights)} step_weights for {k_steps} passes")
-        weight_sum = sum(step_weights)
+        weight_sum = sum(cfg.step_weights[: cfg.k_steps])  # of a batch too short for all passes, too: a pass weighs the same
 
         counted = mask[:, cfg.k_steps :]  # the chain from row t counts if row t + K is there
         chains = int(counted.sum())
@@ -286,11 +307,12 @@ if HAS_TORCH:
                 cos_loss = total_loss * 0.0
                 l1_loss = total_loss * 0.0
 
+            by_kl, by_ce, by_readout = (1.0, 1.0, 1.0) if shares is None else shares[j]
             step_loss = (
-                cfg.kl_weight * kl
-                + cfg.ce_weight * ce
-                + cfg.cos_weight * cos_loss
-                + cfg.l1_weight * l1_loss
+                cfg.kl_weight * by_kl * kl
+                + cfg.ce_weight * by_ce * ce
+                + cfg.cos_weight * by_readout * cos_loss
+                + cfg.l1_weight * by_readout * l1_loss
             )
             w = float(step_weights[j]) / max(1e-8, float(weight_sum))
             total_loss = total_loss + w * step_loss
@@ -366,8 +388,26 @@ if HAS_TORCH:
             "mask": mask.to(device),
         }
 
-    def _open_shards(shard_dir: Path, cfg: HassConfig, arch: Eagle3Arch) -> MmapShardDataset:
-        """The shards of a directory, once they are known to come from a trunk of this architecture."""
+    def _check_head(ds: MmapShardDataset, hooks: FrozenTrunkHooks, shard_dir: Path) -> None:
+        """Raises a ValueError where the head of the hooks does not make the teacher's logits of the readouts.
+
+        The trunk's head does. A run with another one looks good, but its drafter is for a trunk that does not exist.
+        """
+        rows = off = 0
+        for i in range(0, len(ds), max(1, len(ds) // 32)):  # A mistake of whoever made the shards or the hooks is in all rows
+            item = {name: value.to(hooks.lm_head.device) for name, value in ds[i].items()}
+            row, held = hooks.rows_of(item["teacher_topk_ids"][:, 0])
+            made, best = (hooks.lm_head[row] * item["taps"][:, 2]).sum(dim=-1), item["teacher_topk_logits"][:, 0]
+            rows += int(held.sum())
+            off += int((held & ((made - best).abs() > 0.1 * best.abs())).sum())
+        if off > rows // 2:
+            raise ValueError(
+                f"{shard_dir}: in {off} of {rows} rows, the head of the hooks makes another logit of the readout than the teacher's best. "
+                "It is another trunk's, its rows are not those of head_ids, or the readouts are normed or those of other rows"
+            )
+
+    def _open_shards(shard_dir: Path, cfg: HassConfig, arch: Eagle3Arch, trunk: Optional[FrozenTrunkHooks]) -> MmapShardDataset:
+        """The shards of a directory, once they are known to come from a trunk of this architecture, and from the given one."""
         ds = MmapShardDataset.from_dir(shard_dir, max_seq_len=cfg.max_seq_len, return_torch=True)
         if (ds.d_model, ds.n_taps, ds.taps) != (arch.d_model, len(arch.taps), arch.taps):
             raise ValueError(
@@ -377,6 +417,8 @@ if HAS_TORCH:
         ds.check_teacher(arch.vocab)
         if ds.longest - 1 > arch.idx_topk:
             raise ValueError(f"{shard_dir}: sequences of {ds.longest} tokens. max_seq_len can be {arch.idx_topk + 1} at most")
+        if trunk is not None:
+            _check_head(ds, trunk, shard_dir)
         return ds
 
     def _batches(ds: MmapShardDataset, order: Sequence[int], cfg: HassConfig, which: Iterable[int]) -> Iterator[Dict[str, torch.Tensor]]:
@@ -399,7 +441,7 @@ if HAS_TORCH:
         loaded, missing = model.load_base_mtp_weights(tensors, with_fusion="mtp_fc_3tap.weight" in tensors)
         if missing:
             raise ValueError(f"{path} lacks {len(missing)} of the drafter's {len(loaded) + len(missing)} tensors: {', '.join(missing)}")
-        print(f"[init] loaded {len(loaded)} MTP tensors from {path}")
+        print(f"[init] loaded {len(loaded)} MTP tensors from {path}", flush=True)
 
     def _save_state(path: Path, run: Dict[str, object], opt_step: int, model: Eagle3ThreeTapDrafter, optimizer: torch.optim.Optimizer, device: torch.device) -> None:
         state = {
@@ -418,6 +460,10 @@ if HAS_TORCH:
         if not path.exists():
             raise ValueError(f"nothing to resume: there is no {path}")
         try:
+            with zipfile.ZipFile(path) as archive:
+                damaged = archive.testzip()  # torch.load does not compare the checksums that torch.save writes
+            if damaged is not None:
+                raise ValueError(f"{damaged} in it is damaged")
             state = torch.load(path, map_location="cpu", weights_only=True)
             before = dict(state["run"])
         except Exception as exc:  # torch has no one error for a file that it cannot read
@@ -451,10 +497,10 @@ if HAS_TORCH:
         cfg = replace(cfg, **{name: value.item() for name, value in vars(cfg).items() if isinstance(value, np.generic)})
         if synthetic_steps < 0:
             raise ValueError(f"synthetic_steps must be 0 or more, not {synthetic_steps}")
-        if hooks is None and synthetic_steps == 0 and cfg.arch != "tiny":
+        if synthetic_steps == 0 and cfg.arch != "tiny" and (hooks is None or hooks.expert_w1 is None):
             raise ValueError(
                 "training on shards needs hooks: the embedding, head, router biases and experts of the trunk that made "
-                "them. Random ones would train a drafter for a trunk that does not exist"
+                "them. Random ones, or none, would train a drafter for a trunk that does not exist"
             )
         if synthetic_steps == 0 and train_dir is None:
             raise ValueError("train_dir is required unless synthetic_steps > 0")
@@ -471,6 +517,7 @@ if HAS_TORCH:
             print("[warn] CUDA is not available: this runs on the CPU", file=sys.stderr)
             device = torch.device("cpu")
         torch.manual_seed(cfg.seed)
+        trunk = hooks  # None if it is a random one, which no shards are from
         if hooks is None:
             hooks = FrozenTrunkHooks.random_synthetic(arch, device=device, seed=cfg.seed)
         hooks.check(arch)
@@ -478,10 +525,10 @@ if HAS_TORCH:
         train_ds = val_ds = None
         per_epoch, epochs, accum = synthetic_steps, 1, 1
         if synthetic_steps == 0:
-            train_ds = _open_shards(train_dir, cfg, arch)
+            train_ds = _open_shards(train_dir, cfg, arch, trunk)
             per_epoch, epochs, accum = len(train_ds) // cfg.batch_size, cfg.epochs, cfg.grad_accum
             if val_dir is not None:
-                val_ds = _open_shards(val_dir, cfg, arch)
+                val_ds = _open_shards(val_dir, cfg, arch, trunk)
                 if val_ds.longest <= cfg.k_steps:
                     raise ValueError(f"{val_dir}: no sequence is longer than k_steps={cfg.k_steps}, so none judges a chain")
             run = {k: v for k, v in asdict(cfg).items() if k not in ("device", "log_every", "save_every", "extra_args")}
@@ -506,8 +553,9 @@ if HAS_TORCH:
         )
         opt_step = _load_state(state_path, run, model, optimizer, device) if resume else 0
         if resume:
-            print(f"[resume] {opt_step} of {total_opt_steps} steps are done")
+            print(f"[resume] {opt_step} of {total_opt_steps} steps are done", flush=True)
         output_dir.mkdir(parents=True, exist_ok=True)
+        tempfile.TemporaryFile(dir=output_dir).close()  # An error now, and not at the first save, which loses all steps before it
 
         def ss_prob(step: int) -> float:
             return scheduled_sampling_prob(step, total_opt_steps, cfg.ss_start, cfg.ss_end)
@@ -540,25 +588,35 @@ if HAS_TORCH:
                     arch, batch_size=cfg.batch_size, seq_len=min(cfg.max_seq_len, 16), top_k=min(16, arch.shortlist), device=device, seed=cfg.seed + n + 1
                 )
 
+        def batches_with_shares(done: int) -> Iterator[Tuple[Dict[str, torch.Tensor], List[List[float]]]]:
+            """What is left of the run after `done` batches. Those of a step are read together, to know their shares."""
+            epoch = done // per_epoch + 1
+            rest = itertools.chain.from_iterable(
+                batches(e, range(done % per_epoch if e == epoch else 0, per_epoch)) for e in range(epoch, epochs + 1)
+            )
+            for _ in range(done // accum, total_opt_steps):  # The batches after that do not fill a step.
+                step = [{k: v.to(device) for k, v in batch.items()} for batch in itertools.islice(rest, accum)]
+                yield from zip(step, shares_of_step(hooks, step, cfg.k_steps))
+
         done = opt_step * accum  # batches
         good = bad_steps = 0
+        step_loss = 0.0
         val_alpha: Optional[List[float]] = None
         val_e_l: Optional[Dict[int, float]] = None
         t0 = time.monotonic()
         optimizer.zero_grad(set_to_none=True)
+        left = batches_with_shares(done)
         # A run that resumes after the last batch of an epoch goes back to it, for the validation that is still to come.
         for epoch in range(max(done - 1, 0) // per_epoch + 1, epochs + 1):
             model.train()
-            for batch in batches(epoch, range(done - (epoch - 1) * per_epoch, per_epoch)):
-                if opt_step == total_opt_steps:
-                    break  # What is left does not fill a step.
-                batch = {k: v.to(device) for k, v in batch.items()}
+            for batch, shares in itertools.islice(left, epoch * per_epoch - done):
                 ss = ss_prob(opt_step)
                 with bf16_autocast(cfg, device):
-                    loss, m = hass_unroll_step(model, hooks, batch, cfg, ss_prob=ss)
+                    loss, m = hass_unroll_step(model, hooks, batch, cfg, ss_prob=ss, shares=shares)
                 done += 1
                 if math.isfinite(m["loss"]):
-                    (loss / float(accum)).backward()
+                    loss.backward()
+                    step_loss += m["loss"]
                     good += 1
                 else:
                     print(f"[warn] epoch {epoch}: the loss of a batch is {m['loss']}. It is left out", file=sys.stderr)
@@ -584,8 +642,10 @@ if HAS_TORCH:
                     e_l = " ".join(f"E[L@K{k}]={m.get(f'E_L_K{k}', 0.0):.3f}" for k in sorted({min(3, cfg.k_steps), cfg.k_steps}))
                     print(
                         f"[ep {epoch}/{epochs} step {opt_step}/{total_opt_steps}] ss={ss:.3f} lr={lr:.2e} "
-                        f"loss={m['loss']:.4f} {e_l} ({time.monotonic() - t0:.1f}s)"
+                        f"loss={step_loss:.4f} {e_l} ({time.monotonic() - t0:.1f}s)",
+                        flush=True,  # A log file would have it after some hundred lines, and not at all if the run is killed.
                     )
+                step_loss = 0.0
                 if train_ds is not None and cfg.save_every > 0 and opt_step % cfg.save_every == 0:
                     export(f"eagle3_hass_step{opt_step:06d}.safetensors", epoch)
                     _save_state(state_path, run, opt_step, model, optimizer, device)
@@ -595,7 +655,8 @@ if HAS_TORCH:
                 val_alpha, val_e_l = evaluate_hass(model, hooks, in_order, cfg, device)
                 print(
                     f"[val ep {epoch}] alpha={[round(a, 4) for a in val_alpha]} "
-                    f"E[L]={json.dumps({f'K{k}': round(v, 4) for k, v in val_e_l.items()})}"
+                    f"E[L]={json.dumps({f'K{k}': round(v, 4) for k, v in val_e_l.items()})}",
+                    flush=True,
                 )
 
         final_path = export("eagle3_hass_final.safetensors", epochs, val_alpha, val_e_l)

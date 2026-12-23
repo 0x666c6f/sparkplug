@@ -261,13 +261,25 @@ class MmapShard:
         return self.header.num_seqs
 
     def check_teacher(self, vocab: int) -> None:
-        """Raises a ValueError for a token outside the vocabulary, or a row that does not have its best token first."""
+        """Raises a ValueError for a token outside the vocabulary, a row that does not have its best token first, or a
+        teacher that is a row early or late.
+
+        A run would not show the last one. It would look good: a teacher that is late is for the token that the drafter reads.
+        """
         for name in ("tokens", "teacher_topk_ids"):
             ids = getattr(self, name)
             if ids.min() < 0 or ids.max() >= vocab:
                 raise ValueError(f"{self.path}: {name} go from {ids.min()} to {ids.max()}, and there are {vocab} tokens")
         if not (self.teacher_topk_logits[:, :1] >= self.teacher_topk_logits).all():
             raise ValueError(f"{self.path}: rows of teacher_topk_logits do not have their best token first")
+        # The trunk wrote much of the text, so its best token is often the next one. Chance puts no other a fifth ahead of that.
+        best = np.array(self.teacher_topk_ids[:-2, 0])
+        own, following, after = (int(np.count_nonzero(self.tokens[i : i + len(best)] == best)) for i in range(3))
+        if max(own, after) > following + len(best) // 5:
+            raise ValueError(
+                f"{self.path}: of {len(best)} rows, the teacher's best token is the row's own in {own}, the next one in {following} "
+                f"and the one after that in {after}. Tokens and teacher are a row apart: the teacher of row i is for token i + 1"
+            )
 
     def get_sequence(self, idx: int, max_len: Optional[int] = None) -> Dict[str, np.ndarray]:
         if self._map is None:
