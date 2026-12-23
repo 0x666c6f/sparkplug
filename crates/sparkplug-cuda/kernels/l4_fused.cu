@@ -46,6 +46,7 @@ extern "C" SpkStatus spk_m2_experts_latent_up(SpkRt* rt, const SpkExpertArgs* e,
   SPK_REQUIRE(rt, (e->flags & 1u) == 0u && e->out != nullptr, "experts_latent_up: the experts must reduce into out");
   SPK_REQUIRE(rt, e->experts.format != SPK_M2_FMT_MXFP4_W2T, "experts_latent_up: the sparse-W2 copy has its own entry point");
   SPK_REQUIRE(rt, l->x == e->out, "experts_latent_up: latent_up must read the reduced experts");
-  SPK_TRY(e->experts.format == SPK_FMT_MXFP4 ? spk_k_mxfp4_moe(rt, e) : spk_k_w25_decode(rt, e));
+  const bool mxfp4 = e->experts.format == SPK_FMT_MXFP4 || e->experts.format == SPK_FMT_MXFP4_S2;
+  SPK_TRY(mxfp4 ? spk_k_mxfp4_moe(rt, e) : spk_k_w25_decode(rt, e));
   return spk_k_linear_decode(rt, l);
 }

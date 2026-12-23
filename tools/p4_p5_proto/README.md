@@ -8,7 +8,7 @@ g++ 13, nvcc 13.0 for `compile`, rustc for one comparison.
 ./proto.py test                  # every CPU test, in full
 ./proto.py test --quick          # the same tests, smaller
 ./proto.py test p4_ring s2_exhaustive   # some of them
-./proto.py mutants               # 24 kernels with a bug put in, one at a time: a test must fail for each
+./proto.py mutants               # 30 kernels with a bug put in, one at a time: a test must fail for each
 ./proto.py compile --log FILE    # nvcc -c for sm_121a: registers, stack, spills, and build.rs's lint of the SASS
 ./savings.py                     # the byte tables of the document
 ./savings.py --check ../../docs/P4_P5_SPECS.md
@@ -22,7 +22,7 @@ once need two such folders.
 |---|---|
 | `kernels/k07_ring.cu` | P4: W1 and W2 of a prefill pass in one grid, the hidden activations in a ring that fits L2 |
 | `kernels/k08_s2.cu`, `k08_s2.cuh`, `sparkplug_s2.h` | P5: K08 for packed scales, packing them on the device, the layout, the C interface |
-| `patches/p4-ring-hook.patch`, `patches/p5-hook.patch` | how `k06_experts.cu` calls them, and where the runtime keeps the ring's state. The crate has both; `proto.py` takes them out of its copy to have the kernels without them, `main` in the tests |
+| `patches/p4-ring-hook.patch`, `patches/p5-hook.patch` | how `k06_experts.cu` calls them, what it knows of format 22, and where the runtime keeps the ring's state. The crate has both; `proto.py` takes them out of its copy to have the kernels without them, `main` in the tests |
 | `patches/p4-compact.patch` | P4 by entry, behind `SPK_K06_COMPACT`: tested, not recommended |
 | `patches/s2-prefill-grid.patch` | for use with `crates/sparkplug-cuda/prototypes/patches/k08-prefill-grid.patch`: the same grid with packed scales |
 | `emu/` | runs the kernels on the CPU: `transpile.py` makes C++ of a `.cu`, `cuda_emu.h` and `emu.cpp` run its threads as fibers |
@@ -35,7 +35,7 @@ The kernels are the same files as in `crates/sparkplug-cuda`, where `--expert-ri
 | Test | Compares | Proves |
 |---|---|---|
 | `s2_exhaustive` | the packing with its definition: all 32,896 pairs of a least and a greatest exponent, every delta of every group at every base; and byte for byte with the Rust code of ADR-013 | every exponent reads back, or its row is marked as far |
-| `s2_kernels` | K08 with packed scales with `main`'s K08, 1 to 24 rows and prefill, with the bytes of packed rows overwritten | `h`, `y` and `out` have the same bits; KL exactly 0. A call whose `h` has too little room is refused |
+| `s2_kernels` | K08 with packed scales, made at load or stored in the artifact (format 22), with `main`'s K08, 1 to 24 rows and prefill, with the bytes of packed rows overwritten | `h`, `y` and `out` have the same bits; KL exactly 0. A call whose `h` has too little room is refused, and so are records that are not of format 22 but say so |
 | `p4_layouts` | four layouts of `y` over 240 random routings (no kernels) | one sum for all layouts; another for another order of adding |
 | `p4_compact` | `main`'s step kernels with those of `p4-compact.patch` | the same `out`, and each entry's `h` and `y` |
 | `p4_ring`, `p4_ring3`, `p4_ring1` | `k_expert_ring` with 24, 3 and 1 places with `main`'s `k_expert_gemm` | the same `y` and `out`, whatever order the blocks come in. K06, K07 and K08 refuse a call whose `h` has too little room |

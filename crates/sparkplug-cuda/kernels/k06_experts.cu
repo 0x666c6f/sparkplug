@@ -994,14 +994,17 @@ static bool lines_fit(const ExpP& w1, const ExpP& w2) {
   return g1 >= 8u && (16u * g1) % per_line == 0 && 16u * g1 <= kScaleLines * per_line && g2 >= 8u && (4u * g2) % per_line == 0 && 4u * g2 <= kScaleLines * per_line;
 }
 
-template <int FMT>
+/* `FMT` is what the kernels read, `REC` what the records are. The two differ for records of format 22 that k08_s2.cu
+ * has no kernel for (another geometry, or off a line boundary): each begins with a whole MXFP4 record, which is read
+ * like any other. */
+template <int FMT, int REC = FMT>
 SpkStatus launch_experts(SpkRt* rt, const SpkExpertArgs* a, const char* what, uint32_t line_rows) {
   if (a->chunk_rows != 0 && a->chunk_rows < a->rows) { /* h has no slot for every route: a pass for k07_ring.cu, or an error */
     SPK_REQUIRE(rt, FMT == X_W25, "%s: h has room for %u of %u rows", what, a->chunk_rows, a->rows);
     return spk_expert_ring(rt, a, (char*)rt->expert_next + 4u * SPK_EXPERT_NEXT_BYTES);
   }
   ExpP p1, p2;
-  SPK_TRY(expert_stages<FMT>(rt, a, what, p1, p2));
+  SPK_TRY(expert_stages<REC>(rt, a, what, p1, p2));
   if (a->rows <= line_rows && lines_fit<FMT>(p1, p2)) {
     /* A call of kLineRows is a prefill's (K07), which has kernels of its own for more rows. */
     const bool batch = line_rows > kLineRows && spk_expert_batch_takes(a);
@@ -1052,6 +1055,7 @@ extern "C" SpkStatus spk_k_w25_prefill(SpkRt* rt, const SpkExpertArgs* a) {
 
 extern "C" SpkStatus spk_k_mxfp4_moe(SpkRt* rt, const SpkExpertArgs* a) {
   SPK_ARGS(rt, a, "K08");
-  if (a->experts.aux != 0) return spk_s2_experts(rt, a, kDraftRows); /* packed scales: k08_s2.cu */
+  if (spk_s2_takes(a)) return spk_s2_experts(rt, a, kDraftRows); /* packed scales: k08_s2.cu */
+  if (a->experts.format == SPK_FMT_MXFP4_S2) return launch_experts<X_MXFP4, X_MXFP4_S2>(rt, a, "K08 mxfp4_moe", kDraftRows);
   return launch_experts<X_MXFP4>(rt, a, "K08 mxfp4_moe", kDraftRows);
 }

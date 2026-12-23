@@ -34,6 +34,10 @@ All notable changes to this project are documented in this file. The format is b
 - `--packed-scales` packs the scales of MXFP4 experts in device memory at start-up, so that a step reads 4% fewer bytes
   of them. The tokens are the same either way. It is off by default and has not run on a GPU yet
   ([docs/P4_P5_SPECS.md](docs/P4_P5_SPECS.md)).
+- MXFP4 experts whose scales are packed in the artifact itself (weight format 22, `MXFP4_S2`) have CUDA kernels, and the
+  reference backend reads them too: 4% fewer bytes an expert, and the same results bit for bit. The kernels have not run
+  on a GPU yet. No command makes such an artifact so far, and the engine does not open one
+  ([ADR-013](docs/ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §8.5).
 - `--expert-ring` sends the experts' hidden activations of a prefill pass through a ring that fits the L2 cache: 622 MiB
   less scratch memory, and the same tokens. It is off by default until its order in memory has been reviewed, and has
   not run on a GPU yet ([docs/P4_P5_SPECS.md](docs/P4_P5_SPECS.md)).

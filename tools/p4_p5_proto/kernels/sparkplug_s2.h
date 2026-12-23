@@ -1,6 +1,7 @@
 /* sparkplug_s2.h — MXFP4-S2 in the C interface: packing the scales of MXFP4 experts when a model is loaded
- * (kernels/k08_s2.cu; ADR-013 §4). Additive, like sparkplug_m2.h: no struct or function of
- * sparkplug_cuda.h changes, and the ABI version stays 1. */
+ * (kernels/k08_s2.cu; ADR-013 §4). Experts of SPK_FMT_MXFP4_S2 were packed when their artifact was written, and
+ * need nothing from here. Additive, like sparkplug_m2.h: no struct or function of sparkplug_cuda.h changes, and
+ * the ABI version stays 1. */
 #ifndef SPARKPLUG_S2_H
 #define SPARKPLUG_S2_H
 
@@ -29,8 +30,11 @@ SpkStatus spk_rt_s2_pack(SpkRt*, const SpkWeight* experts, void* image, uint32_t
 
 #ifdef __cplusplus
 }
-/* K08 for experts with S2 planes (SpkWeight.aux != 0), called by spk_k_mxfp4_moe; `line_rows`: the most rows
- * the line kernels take. */
+/* K08 on packed scales, called by spk_k_mxfp4_moe; `line_rows`: the most rows the line kernels take.
+ * spk_s2_takes: whether a call is one for it. A call is if its experts have planes made at load (SPK_FMT_MXFP4,
+ * aux != 0), or are line-aligned SPK_FMT_MXFP4_S2 records of [4096, 768]; other SPK_FMT_MXFP4_S2 records are read
+ * by the original scales they still have. */
+bool spk_s2_takes(const SpkExpertArgs* a);
 SpkStatus spk_s2_experts(SpkRt* rt, const SpkExpertArgs* a, uint32_t line_rows);
 #endif
 #endif /* SPARKPLUG_S2_H */
