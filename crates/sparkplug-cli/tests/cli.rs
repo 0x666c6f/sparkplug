@@ -424,6 +424,9 @@ fn run_refuses_what_could_not_work_before_it_reads_the_artifact() {
         (&["--temperature", "-1"], 2, "'--temperature <TEMPERATURE>': the temperature is a finite number, 0 or more"),
         (&["--top-p", "0"], 2, "'--top-p <TOP_P>': it is a share, above 0 and up to 1"),
         (&["-i", "--min-p", "nan"], 2, "'--min-p <MIN_P>': it is a share, from 0 to 1"),
+        // What the template has a place for is not in a prompt without one.
+        (&["--raw", "--system", "Be brief."], 2, "the argument '--raw' cannot be used with '--system <SYSTEM>'"),
+        (&["--raw", "--reasoning-effort", "none"], 2, "the argument '--raw' cannot be used with '--reasoning-effort <REASONING_EFFORT>'"),
     ] {
         let o = run(&[&["run", "/nonexistent.splug", "-p", "x"], flags].concat());
         assert!(code(&o) == exit && stderr(&o).contains(says), "{flags:?}, exit {}: {}", code(&o), stderr(&o));
