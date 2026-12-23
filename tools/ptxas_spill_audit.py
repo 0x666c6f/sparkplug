@@ -212,6 +212,13 @@ def loops(code):
     return out
 
 
+def written(op, dest):
+    """`sass_written_registers` of build.rs: `.64` and `.WIDE` write a pair of registers, `.128` writes four."""
+    width = 4 if ".128" in op else 2 if ".64" in op or ".WIDE" in op else 1
+    m = re.fullmatch(r"(U?R)(\d+)", dest)
+    return [f"{m[1]}{int(m[2]) + i}" for i in range(width)] if m else [dest]
+
+
 def uniform_lea(found, narrow, op, args):
     """`sass_uniform_lea_hazards` of build.rs: a 32-bit ULEA whose result is read as a 64-bit address."""
     ops = [o.strip() for o in args.split(",")]
@@ -220,7 +227,7 @@ def uniform_lea(found, narrow, op, args):
     for reg in narrow:
         if f"{reg}.64" in args or (wide and any(re.split(r"[.+-]", o.strip("[]"))[0] == reg for o in ops[1:])):
             found.append(f"{op} {args}")
-    narrow = [r for r in narrow if r != dest]
+    narrow = [r for r in narrow if r not in written(op, dest)]
     if op == "ULEA" and dest.startswith("UR"):
         narrow.append(dest)
     if op.startswith("ULEA.HI") and re.fullmatch(r"UR\d+", dest):
@@ -249,6 +256,14 @@ def blocks_per_sm(threads, regs):
     return min(per_core * SUBCORES // warps, slots), slots
 
 
+def left_out(bounds, used, usage, sass):
+    """The kernels that one of the four reports leaves out. A report whose format is not understood has to end the
+    audit: it reads as no kernel, or as no local access."""
+    entries = [k for k, u in used.items() if u["entry"]]
+    reports = {"the PTX": bounds, "ptxas -v": entries, "cuobjdump -res-usage": usage, "cuobjdump -sass": [k for k, s in sass.items() if s["instr"]]}
+    return [f"{report} has nothing on {k}" for report, names in reports.items() for k in dict.fromkeys([*bounds, *entries]) if k not in names]
+
+
 def audit_file(src, cuda, compare, work, flags, use_quiet):
     """The rows of one file, the compiler's remarks, and the PTX version and target."""
     src = src.resolve()
@@ -268,6 +283,8 @@ def audit_file(src, cuda, compare, work, flags, use_quiet):
     usage = parse_usage(run([cuda / "bin/cuobjdump", "-res-usage", d / f"{src.stem}.compute_121a.sm_121a.cubin"]))
     bounds, ver, tgt = parse_ptx(ptx.read_text())
     sass = parse_sass(run([cuda / "bin/cuobjdump", "-sass", obj]))
+    if gaps := left_out(bounds, used, usage, sass):
+        sys.exit(f"{src.name}: {'; '.join(gaps[:4])} - has the format changed?")
     other = {}
     if compare and used:
         olog = run([compare, "-arch=sm_121a", "-m64", "-O3", "-v", ptx, "-o", d / "compare.cubin"])
@@ -366,7 +383,7 @@ def main():
     ap.add_argument("--md", type=Path)
     ap.add_argument("--jobs", type=int, default=1, help="files compiled at a time")
     ap.add_argument("--no-quiet", action="store_true", help="do not wait for /tmp/sparkplug-quiet")
-    ap.add_argument("--fail-on-spill", action="store_true", help="exit 1 on any spill, stack frame or local access")
+    ap.add_argument("--fail-on-spill", action="store_true", help="exit 1 on any spill, stack frame or local access, and where there is no kernel to check")
     a = ap.parse_args()
     if a.saved:
         saved = json.loads(a.saved.read_text())
@@ -387,8 +404,13 @@ def main():
     lea = [f"{r['file']}: {r['kernel']}: {x}" for r in rows for x in r.get("ulea", [])]
     for x in lea:
         print("32-bit uniform LEA used as an address (build.rs refuses it):", x, file=sys.stderr)
-    if a.fail_on_spill and (bad or lea):
-        sys.exit(1)
+    if a.fail_on_spill:
+        checked = {r["file"] for r in rows if r["entry"]}
+        empty = [f.name for f in a.files if f.name not in checked]
+        if empty or not checked:
+            sys.exit(f"no kernel to check in {', '.join(empty) or 'any file'}")
+        if bad or lea:
+            sys.exit(1)
 
 
 if __name__ == "__main__":

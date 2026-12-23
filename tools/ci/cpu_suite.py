@@ -9,6 +9,8 @@ passed. This runs the tests of the workspace with the output of the passing ones
   * cargo fails;
   * a test printed that it was `skipped`, or that it had "nothing to check";
   * a test is ignored;
+  * a test binary ends without the result of its tests. `std::process::exit(0)` does that, and so does clap's
+    `parse_from` on `--help`: cargo counts the binary as passed, whatever its other tests would have said;
   * a file under `tests/` runs no test at all. Files for the `cuda` feature are exempt: they need the
     device, and the `cuda` stage of ci.sh type-checks them.
 
@@ -74,7 +76,8 @@ WAIVED = {
     "l2hint::tests::ptxas_accepts_every_generated_form",
 }
 
-BINARY = re.compile(r"^ +(?:Running .*\((.+)\)|Doc-tests .*)$")
+BINARY = re.compile(r"^ +(?:Running (.*\((.+)\))|(Doc-tests .*))$")
+BEGINS = re.compile(r"^running (\d+) tests?$")
 VERDICT = re.compile(r"^test (.+?) \.\.\. ((ok|FAILED|ignored)\b.*)$")
 OUTPUT_OF = re.compile(r"^---- (.+) stdout ----$")
 LIST = re.compile(r"^(?:successes|failures):$")
@@ -94,16 +97,18 @@ def judge(log, test_files, may_skip=frozenset(), again={}):
     problems, excused = [], []
     counted = dict.fromkeys(test_files, 0)
     passed, ran, ignored = 0, False, []
-    binary = test = None
+    unfinished = {}  # what cargo calls a binary: the number of tests it began and has given no result of
+    name, binary, test = "a test binary", None, None
     for line in log:
         line = line.rstrip("\n")
         if m := BINARY.match(line):
-            binary, test, ignored = m[1] and os.path.join(ROOT, m[1]), None, []
+            name, binary, test, ignored = m[1] or m[3], m[2] and os.path.join(ROOT, m[2]), None, []
         elif m := TOTALS.match(line):
             ran, test = True, None
             passed += int(m[1])
-            if binary in counted:
-                counted[binary] += sum(map(int, m.groups()))
+            # Another number is the result of a child: a test that runs its own binary again.
+            if sum(map(int, m.groups())) == unfinished.get(name):
+                del unfinished[name]
             excused += [f"{t}: {why}" for t, why in ignored if t in may_skip]
             if len(ignored) != int(m[3]):
                 problems.append(f"ignored: {m[3]} tests")
@@ -112,6 +117,10 @@ def judge(log, test_files, may_skip=frozenset(), again={}):
         elif m := VERDICT.match(line):
             if m[3] == "ignored":
                 ignored.append((m[1], m[2]))
+        elif not test and name not in unfinished and (m := BEGINS.match(line)):
+            unfinished[name] = int(m[1])
+            if binary in counted:
+                counted[binary] += int(m[1])
         elif m := OUTPUT_OF.match(line):
             test = m[1]
         elif LIST.match(line):
@@ -123,6 +132,7 @@ def judge(log, test_files, may_skip=frozenset(), again={}):
                 excused.append(f"{test}: {line.strip()}")
             else:
                 problems.append(f"{test or 'a test whose output is not captured'} did not run: {line.strip()}")
+    problems += [f"{name} ended without the result of its {n} tests" for name, n in unfinished.items()]
     if not ran:
         problems.append("no test ran")
     problems += [f"{test_files[exe]} runs no test" for exe, n in counted.items() if n == 0 and exe not in again]

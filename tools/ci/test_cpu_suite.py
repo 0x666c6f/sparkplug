@@ -105,6 +105,27 @@ class Judge(unittest.TestCase):
         self.assertEqual(self.problems(log, {exe("a"): "tests/a.rs", exe("gated"): "tests/gated.rs"}), ["tests/gated.rs runs no test"])
         self.assertEqual(self.problems(log, {exe("a"): "tests/a.rs"}), [])
 
+    def test_a_binary_that_ends_without_the_result_of_its_tests_fails(self):
+        # One of them called `std::process::exit(0)`: cargo is content, and goes on to the next binary.
+        tests, ended = {"one": "ok", "two": "ok", "three": "ok"}, "tests/cut.rs (target/debug/deps/cut-0123456789abcdef) ended without the result of its 3 tests"
+        begun, whole = binary("cut", tests)[:3], binary("whole", {"four": "ok"})
+        for log in (begun + whole, whole + begun, whole + begun + ["test one ... ok\n"]):
+            self.assertEqual(self.problems(log), [ended])
+            # It is not a file without tests, and more features do not excuse it.
+            self.assertEqual(self.problems(log, {exe("cut"): "tests/cut.rs"}), [ended])
+            self.assertEqual(judge(log, {}, WAIVED, {exe("cut"): ["rdma"]})[0], [ended])
+        doc = ["   Doc-tests sparkplug_core\n", "\n", "running 2 tests\n"]
+        self.assertEqual(self.problems(whole + doc), ["Doc-tests sparkplug_core ended without the result of its 2 tests"])
+
+    def test_a_child_that_runs_tests_is_not_the_binary(self):
+        # A test that starts its own binary again; one child ends well, one is killed.
+        child, result = "running 1 test", "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s"
+        log = binary("a", {"one": "ok", "two": "ok", "three": "ok"}, stray=[child, "test one ... ok", "", result, child])
+        self.assertEqual(self.problems(log + binary("b", {"four": "ok"}), {exe("a"): "tests/a.rs"}), [])
+        self.assertEqual(len(self.problems(log[:8] + binary("b", {"four": "ok"}))), 1, "the child's result is not the binary's")
+        # What a passing test printed is not a run either.
+        self.assertEqual(self.problems(binary("a", {"one": "ok"}, [("one", "running 5 tests")])), [])
+
     def test_a_log_without_results_fails(self):
         self.assertEqual(self.problems(["error: could not compile `sparkplug-core`\n"]), ["no test ran"])
 
