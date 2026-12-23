@@ -346,6 +346,23 @@ class TestDrafter(_InTempDir):
         self.assertGreater(experts, 0)
         self.assertEqual(copies, [])
 
+    def test_a_small_gradient_is_as_exact_as_a_large_one(self) -> None:
+        """A step's loss is a mean over thousands of rows. FP16 would leave the gradient of one a digit or two, or none."""
+        model, hooks, tokens, taps = golden_case()
+        for bf16 in (False, True):
+            grads = []
+            for scale in (1.0, 2.0**-20):
+                model.zero_grad()
+                with torch.autocast("cpu", dtype=torch.bfloat16, enabled=bf16):
+                    normed, _ = model.forward_block(tokens, model.fuse_taps(*taps.unbind(dim=2)), hooks)
+                    loss = model.project_logits(normed, hooks).logsumexp(dim=-1).sum()
+                (loss * scale).backward()
+                grads.append({name: weight.grad / scale for name, weight in model.named_parameters()})
+            differ = [name for name, grad in grads[0].items() if not torch.equal(grad, grads[1][name])]
+            with self.subTest(autocast=bf16):
+                self.assertGreater(min(float(grad.abs().max()) for grad in grads[0].values()), 0.0)
+                self.assertEqual(differ, [])
+
     def test_a_drafter_that_is_not_finite_is_not_exported(self) -> None:
         path = self.dir / "drafter.safetensors"
         for name in ("mtp_norm", "mtp_fc_3tap.weight", "mtp_layers.0.gate.weight"):

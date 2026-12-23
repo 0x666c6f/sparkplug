@@ -447,6 +447,14 @@ if HAS_TORCH:
             stored = torch.cat(parts, dim=-1).to(x.dtype)
         return stored + (x - x.detach())
 
+    def fp16_torch(x: torch.Tensor) -> torch.Tensor:
+        """An FP32 tensor with the values that it has in FP16, as the engine stores what goes into an expert's matrices.
+
+        The gradient passes through as if nothing had been rounded. A cast would round that to FP16 too, in steps of
+        6e-8 at the least, and in a mean over the rows of a step the gradient of one row is not much more.
+        """
+        return x.detach().to(torch.float16).float() + (x - x.detach())
+
     class _Linear(nn.Linear):
         """FP32 master weights over BF16 rows. Autocast, where it is on, gives the result in BF16.
 
@@ -630,12 +638,12 @@ if HAS_TORCH:
             topk_w = torch.gather(sig, dim=-1, index=topk_idx)
             topk_w = topk_w / topk_w.sum(dim=-1, keepdim=True).clamp_min(1e-12) * self.arch.routed_scale
 
-            lat_a = self.routed_expert_down_proj(routed_x).to(torch.float16)  # [B, T, k_lat]
+            lat_a = fp16_torch(self.routed_expert_down_proj(routed_x))  # [B, T, k_lat]
 
             if hooks.expert_w1 is None or hooks.expert_w2 is None:
                 # Lightweight training mode when routed expert tables are omitted: the latent goes through the norm and
                 # up_proj as it is.
-                return lat_a.float()
+                return lat_a
 
             bsz, seqlen, k_lat = lat_a.shape
             n_tok, slots = bsz * seqlen, self.arch.top_k
@@ -652,9 +660,9 @@ if HAS_TORCH:
 
             # A copy of the latent for each route, and not one row read by several: a GPU adds up the gradients of those in
             # an order of chance, and then a resumed run may end in another file.
-            by_expert = lat_a.view(n_tok, k_lat).float().expand(slots, -1, -1).reshape(-1, k_lat)[order]
+            by_expert = lat_a.view(n_tok, k_lat).expand(slots, -1, -1).reshape(-1, k_lat)[order]
             h_pre = run(hooks.expert_w1, by_expert)  # [slots * N, n_mid]
-            h = (clamped_relu2_torch(h_pre, self.arch.clamp, bf16_intermediate=False) * 0.25).to(torch.float16).float()
+            h = fp16_torch(clamped_relu2_torch(h_pre, self.arch.clamp, bf16_intermediate=False) * 0.25)
             outs = run(hooks.expert_w2, h)[order.argsort()].view(slots, n_tok, k_lat)
 
             lat_sum = torch.zeros(n_tok, k_lat, device=routed_x.device, dtype=torch.float32)
