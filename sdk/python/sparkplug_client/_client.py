@@ -1,8 +1,10 @@
 """`Client` and `AsyncClient`: one method per thing the server does."""
 from __future__ import annotations
 
+import asyncio
 import os
 import ssl
+import threading
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, Generic, List, Optional, Sequence, TypeVar, Union
 
@@ -61,12 +63,15 @@ class Stream(Generic[Piece, Answer]):
 
     Closing it cancels the request, and its place on the server is free for the next one. A `with`
     statement closes it, and so does the end of the last reference to it, as when a loop is left.
+    Any thread can close it at any moment, but only one at a time can read it.
     """
 
     def __init__(self, reply: Reply, reader: Any) -> None:
         self._reply = reply
         self._reader = reader
         self._closed = False
+        # The thread that waits for the next piece has it.
+        self._waiting = threading.Lock()
 
     @property
     def answer(self) -> Answer:
@@ -88,6 +93,14 @@ class Stream(Generic[Piece, Answer]):
         return self
 
     def __next__(self) -> Piece:
+        if not self._waiting.acquire(blocking=False):
+            raise RuntimeError("another thread waits for the next piece of this stream")
+        try:
+            return self._next()
+        finally:
+            self._waiting.release()
+
+    def _next(self) -> Piece:
         if not self._closed:
             try:
                 piece = run(next_item(self._reply, self._reader))
@@ -114,10 +127,13 @@ class Stream(Generic[Piece, Answer]):
 
 
 class AsyncStream(Generic[Piece, Answer]):
-    """`Stream` under asyncio, for `async for` and `async with`. The request is sent when either begins."""
+    """`Stream` under asyncio, for `async for` and `async with`. The request is sent when either begins, and
+    a task that begins the other meanwhile waits for the same reply."""
 
     def __init__(self, ask: Callable[[], Awaitable[Reply]], reader: Any) -> None:
         self._ask = ask
+        # The task that asks, for as long as there is no reply.
+        self._asking: Optional[asyncio.Task[Optional[Exception]]] = None
         self._reply: Optional[Reply] = None
         self._reader = reader
         self._closed = False
@@ -136,8 +152,11 @@ class AsyncStream(Generic[Piece, Answer]):
         return self.answer
 
     def close(self) -> None:
-        """Not a coroutine: there is nothing to wait for."""
+        """Not a coroutine: there is nothing to wait for. Before there is a reply it gives up the request, also
+        one that waits to be sent again."""
         self._closed = True
+        if self._asking and not self._asking.get_loop().is_closed():
+            self._asking.cancel()
         if self._reply:
             self._reply.close()
 
@@ -172,10 +191,29 @@ class AsyncStream(Generic[Piece, Answer]):
 
     async def __aenter__(self) -> AsyncStream[Piece, Answer]:
         if self._reply is None and not self._closed:
-            self._reply = await self._ask()
-            if self._closed:
-                self._reply.close()  # Another task has closed the stream meanwhile.
+            # A task of its own is what `close` can cancel, whatever that waits for. If it is this one that is
+            # cancelled, `wait` says so, and the two are not mistaken for each other.
+            asking = self._asking = self._asking or asyncio.create_task(self._begin())
+            try:
+                await asyncio.wait([asking])
+            except asyncio.CancelledError:
+                self.close()
+                await asyncio.wait([asking])  # It closes what it has begun.
+                raise
+            # If another task has closed the stream meanwhile, this is the end and not an error.
+            if not self._closed and (error := asking.result()):
+                raise error
         return self
+
+    async def _begin(self) -> Optional[Exception]:
+        """Sends the request. An error is returned, as there may be nobody left to raise it to."""
+        try:
+            self._reply = await self._ask()
+        except Exception as e:
+            return e
+        finally:
+            self._asking = None
+        return None
 
     async def __aexit__(self, *_: Any) -> None:
         self.close()

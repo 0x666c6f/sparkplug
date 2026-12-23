@@ -4,7 +4,8 @@ The stock fixture answers with noise, which is enough to check the shape of ever
 an agent. This module writes a checkpoint that ``sparkplug convert`` turns into an artifact like any
 other, and that the real server then serves like any other: a dense model of one block whose attention
 and MLP add nothing, so that the last token alone decides which one comes next. The answer to a user,
-the answer to the results of tools and the rest of any other text are therefore fixed texts.
+the answer to the results of tools and the rest of any other text are therefore fixed texts. Where a
+schema refuses a piece of one, it goes on with the piece after that.
 
 Its weights are set by hand, not trained. It is a stand-in for tests and says nothing about any model.
 """
@@ -82,12 +83,12 @@ def write_checkpoint(directory: Path, user: Sequence[str], tool: Sequence[str] =
         return slots[id]
 
     for start, script in [("[/INST]", user), ("[/TOOL_RESULTS]", tool), (None, otherwise)]:
-        at = 0 if start is None else slot(token(start))
-        for piece in script:
-            id = token(piece)
-            follows.append((at, id))
-            at = slot(id)
-        follows.append((at, SPECIALS.index("</s>")))
+        said = [token(piece) for piece in script]
+        after = [0 if start is None else slot(token(start)), *map(slot, said)]
+        said.append(SPECIALS.index("</s>"))
+        follows += [(at, id, 4.0) for at, id in zip(after, said)]
+        # The second choice, for where the first is refused. Without one all other tokens would be as likely.
+        follows += [(at, id, 2.0) for at, id in zip(after, said[1:])]
     if len(slots) >= WIDTH:
         raise ValueError(f"the scripts have {len(slots)} tokens, more than the {WIDTH - 1} there is room for")
 
@@ -96,8 +97,8 @@ def write_checkpoint(directory: Path, user: Sequence[str], tool: Sequence[str] =
     embeddings, head = Matrix(vocab, WIDTH), Matrix(vocab, WIDTH)
     for id in range(vocab):
         embeddings[id, slots.get(id, 0)] = 1.0
-    for at, id in follows:
-        head[id, at] = 4.0  # A logit of 4·√WIDTH ≈ 45, against 0 for every other token.
+    for at, id, weight in follows:
+        head[id, at] = weight  # A logit of 4·√WIDTH ≈ 45 or half of that, against 0 for every other token.
 
     tensors = {"tok_embeddings.weight": embeddings, "output.weight": head, "norm.weight": Matrix(WIDTH, fill=1.0)}
     for name, shape in {
