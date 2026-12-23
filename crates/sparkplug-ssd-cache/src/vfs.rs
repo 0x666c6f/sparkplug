@@ -75,10 +75,11 @@ pub trait Vfs: Send + Sync + 'static {
     /// a caller takes what is not listed for deleted.
     fn list(&self, dir: &Path) -> io::Result<Vec<DirEntry>>;
     fn open(&self, path: &Path, opts: OpenOpts) -> io::Result<Arc<dyn VFile>>;
-    /// Whether the drive is known to have `bytes` at `offset` of a file, and not the page cache alone: after a flush
-    /// that failed, a reader sees them all the same. The drive may still have them in a cache of its own. `false`
-    /// also where nobody can tell, because there is no direct I/O or because the read fails.
-    fn on_drive(&self, path: &Path, offset: u64, bytes: &[u8]) -> bool;
+    /// Whether the drive has `bytes` at `offset` of a file, and not the page cache alone: after a flush that failed, a
+    /// reader sees them all the same. The drive may still have them in a cache of its own. `None` where nobody can
+    /// tell, because there is no direct I/O. An error is no answer. It can be that of an earlier write, and then the
+    /// next look gets one.
+    fn on_drive(&self, path: &Path, offset: u64, bytes: &[u8]) -> io::Result<Option<bool>>;
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
     fn remove_file(&self, path: &Path) -> io::Result<()>;
     /// Removes an empty directory.
