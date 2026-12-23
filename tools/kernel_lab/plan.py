@@ -686,6 +686,15 @@ class Reading:
         }
 
 
+@functools.lru_cache(maxsize=None)
+def prefill_plans(rows, build):
+    """The launches of each pass there may be over so many rows, [(with the drafter's rows, launches)]. Where a pass starts
+    only shows in how many of its first groups of rows need no scan, as they see no more positions than the indexer picks."""
+    groups = min(ceil_div(rows, limits.SCORE_ROWS), NANO.idx_topk // limits.SCORE_ROWS)
+    starts = [NANO.idx_topk - n * limits.SCORE_ROWS for n in range(groups + 1)]
+    return [(mtp, Prefill(rows, mtp, start, build=build).launches) for mtp, start in itertools.product((True, False), starts)]
+
+
 def prefill_passes(eager, fit=EXACT, build=Build()):
     """The prefill passes among the kernels launched one by one, [(rows, with the drafter's rows, kernels)],
     and a count of the kernels that are in none."""
@@ -693,10 +702,8 @@ def prefill_passes(eager, fit=EXACT, build=Build()):
     while at < len(eager):
         k = eager[at]
         found = 0
-        if k.name == "k_embed_gather" and k.grid[1] > STEP_ROWS:
-            # Where the pass starts only shows in whether its first rows have too few positions to need a scan.
-            for mtp, start in itertools.product((True, False), (0, NANO.idx_topk)):
-                planned = Prefill(k.grid[1], mtp, start, build=build).launches
+        if k.name == "k_embed_gather":
+            for mtp, planned in prefill_plans(k.grid[1], build):
                 if first_difference(eager[at : at + len(planned)], planned, fit) is None:
                     found = len(planned)
                     passes.append((k.grid[1], mtp, found))

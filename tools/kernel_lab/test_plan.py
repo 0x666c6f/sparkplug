@@ -428,6 +428,17 @@ class AgainstAnExport(unittest.TestCase):
             self.assertIn(says or "others, not compared", out)
             self.assertEqual("prefill as planned" in out, says is not None)
 
+    def test_prefill_of_any_length_from_any_position(self):
+        """A pass of no more rows than a step has was among `others, not compared`, and so was one that starts so far below
+        the indexer's 2,048 positions that only its first groups of rows do without a scan."""
+        for start in 0, 1, 1536, 1750, 1792, 2047, 2048, 5000:
+            for rows in 1, 5, 20, 32, 33, 256, 300, 1024, 2100:
+                with self.subTest(start=start, rows=rows):
+                    kernels = fake_export.eager(Prefill(rows, rows % 2 == 0, start))
+                    self.assertEqual(plan.prefill_passes(kernels), ([(rows, rows % 2 == 0, len(kernels))], Counter()))
+        two = fake_export.eager(Prefill(1024)) + fake_export.eager(Prefill(1024, start=1536), at=10**5, correlation=10**4)
+        self.assertEqual(plan.prefill_passes(two[:641] + two[642:])[0], [(1024, True, 641)])  # the second lacks a kernel
+
     def test_refuses_an_export_without_the_boundary(self):
         kernels = [k for k in self.steps((1, 2, 2)) if k.name != "k_head_order"]
         status, out = self.check(kernels)
