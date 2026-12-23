@@ -75,6 +75,8 @@ The hooks hold the routed experts in FP32, 12.9 GB for `expert_w1` and `expert_w
 
 `init_checkpoint` is a SafeTensors file with the whole MTP block, 17 BF16 tensors, or a drafter's, whose fusion is then kept. One that lacks a tensor is refused.
 
+A step has `grad_accum` batches of `batch_size` sequences. Its loss is a mean over the rows of all of them, so a row counts the same in a batch of short sequences and in one of long ones.
+
 Every `save_every` steps the run writes a drafter, `eagle3_hass_step*.safetensors`, and its state, `eagle3_hass_state.pt`. After a crash `train(..., resume=True)`, or `--resume`, goes on from there with the same settings and shards, to the same file as without the crash. Until then the directory takes no other run. The state is deleted when the run is complete.
 
 A batch whose loss is not finite is left out, and so is a step whose gradient is not. Ten such steps in a row end the run. A drafter with a value that is not finite is never written, since sparkplug refuses it.

@@ -20,6 +20,7 @@ Key features:
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import math
 import sys
@@ -227,14 +228,32 @@ if HAS_TORCH:
         ce = -(student_topk_logp[:, 0] * top1).sum() / top1.sum().clamp_min(1)
         return kl, ce
 
+    def shares_of_step(hooks: FrozenTrunkHooks, batches: Sequence[Dict[str, torch.Tensor]], k_steps: int) -> List[List[List[float]]]:
+        """What part of a step's rows each of its batches has: [batch][pass][KL, CE, readout].
+
+        The loss of a batch is a mean over its own rows, of which some have no part in KL or CE. With these shares for
+        weights the losses of the batches add up to the loss of one batch with all of their sequences. The mean of them
+        does not: there a row counts more, the shorter its batch is.
+        """
+        counts = []
+        for batch in batches:
+            held = hooks.rows_of(batch["teacher_topk_ids"])[1] & (batch["teacher_topk_logits"] > float("-inf"))
+            rows = torch.stack([held.any(dim=-1), held[..., 0], torch.ones_like(batch["mask"])], dim=-1) & batch["mask"].unsqueeze(-1)
+            counts.append(torch.stack([rows[:, 1 + j :].sum(dim=(0, 1)) for j in range(k_steps)]))
+        n = torch.stack(counts).double()  # [batches, passes, terms]
+        return (n / n.sum(dim=0).clamp_min(1.0)).tolist()
+
     def hass_unroll_step(
         model: Eagle3ThreeTapDrafter,
         hooks: FrozenTrunkHooks,
         batch: Dict[str, torch.Tensor],
         cfg: HassConfig,
         ss_prob: float,
+        shares: Optional[Sequence[Sequence[float]]] = None,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         """The HASS loss of a batch of on-policy trajectories, K steps of BPTT through draft_rollout.
+
+        With the `shares` that shares_of_step has for the batch, it is what the batch adds to the loss of its step.
 
         Pass j of the chain from row t is held against row t+1+j of the trunk. Acceptance is counted over the chains
         that have such a row for every pass: alpha_k{j+1} is how many of them agree with it at pass j, whatever came
@@ -256,7 +275,7 @@ if HAS_TORCH:
         step_weights = cfg.step_weights[:k_steps]
         if len(step_weights) < k_steps:
             raise ValueError(f"{len(step_weights)} step_weights for {k_steps} passes")
-        weight_sum = sum(step_weights)
+        weight_sum = sum(cfg.step_weights[: cfg.k_steps])  # of a batch too short for all passes, too: a pass weighs the same
 
         counted = mask[:, cfg.k_steps :]  # the chain from row t counts if row t + K is there
         chains = int(counted.sum())
@@ -286,11 +305,12 @@ if HAS_TORCH:
                 cos_loss = total_loss * 0.0
                 l1_loss = total_loss * 0.0
 
+            by_kl, by_ce, by_readout = (1.0, 1.0, 1.0) if shares is None else shares[j]
             step_loss = (
-                cfg.kl_weight * kl
-                + cfg.ce_weight * ce
-                + cfg.cos_weight * cos_loss
-                + cfg.l1_weight * l1_loss
+                cfg.kl_weight * by_kl * kl
+                + cfg.ce_weight * by_ce * ce
+                + cfg.cos_weight * by_readout * cos_loss
+                + cfg.l1_weight * by_readout * l1_loss
             )
             w = float(step_weights[j]) / max(1e-8, float(weight_sum))
             total_loss = total_loss + w * step_loss
@@ -540,25 +560,35 @@ if HAS_TORCH:
                     arch, batch_size=cfg.batch_size, seq_len=min(cfg.max_seq_len, 16), top_k=min(16, arch.shortlist), device=device, seed=cfg.seed + n + 1
                 )
 
+        def batches_with_shares(done: int) -> Iterator[Tuple[Dict[str, torch.Tensor], List[List[float]]]]:
+            """What is left of the run after `done` batches. Those of a step are read together, to know their shares."""
+            epoch = done // per_epoch + 1
+            rest = itertools.chain.from_iterable(
+                batches(e, range(done % per_epoch if e == epoch else 0, per_epoch)) for e in range(epoch, epochs + 1)
+            )
+            for _ in range(done // accum, total_opt_steps):  # The batches after that do not fill a step.
+                step = [{k: v.to(device) for k, v in batch.items()} for batch in itertools.islice(rest, accum)]
+                yield from zip(step, shares_of_step(hooks, step, cfg.k_steps))
+
         done = opt_step * accum  # batches
         good = bad_steps = 0
+        step_loss = 0.0
         val_alpha: Optional[List[float]] = None
         val_e_l: Optional[Dict[int, float]] = None
         t0 = time.monotonic()
         optimizer.zero_grad(set_to_none=True)
+        left = batches_with_shares(done)
         # A run that resumes after the last batch of an epoch goes back to it, for the validation that is still to come.
         for epoch in range(max(done - 1, 0) // per_epoch + 1, epochs + 1):
             model.train()
-            for batch in batches(epoch, range(done - (epoch - 1) * per_epoch, per_epoch)):
-                if opt_step == total_opt_steps:
-                    break  # What is left does not fill a step.
-                batch = {k: v.to(device) for k, v in batch.items()}
+            for batch, shares in itertools.islice(left, epoch * per_epoch - done):
                 ss = ss_prob(opt_step)
                 with bf16_autocast(cfg, device):
-                    loss, m = hass_unroll_step(model, hooks, batch, cfg, ss_prob=ss)
+                    loss, m = hass_unroll_step(model, hooks, batch, cfg, ss_prob=ss, shares=shares)
                 done += 1
                 if math.isfinite(m["loss"]):
-                    (loss / float(accum)).backward()
+                    loss.backward()
+                    step_loss += m["loss"]
                     good += 1
                 else:
                     print(f"[warn] epoch {epoch}: the loss of a batch is {m['loss']}. It is left out", file=sys.stderr)
@@ -584,8 +614,9 @@ if HAS_TORCH:
                     e_l = " ".join(f"E[L@K{k}]={m.get(f'E_L_K{k}', 0.0):.3f}" for k in sorted({min(3, cfg.k_steps), cfg.k_steps}))
                     print(
                         f"[ep {epoch}/{epochs} step {opt_step}/{total_opt_steps}] ss={ss:.3f} lr={lr:.2e} "
-                        f"loss={m['loss']:.4f} {e_l} ({time.monotonic() - t0:.1f}s)"
+                        f"loss={step_loss:.4f} {e_l} ({time.monotonic() - t0:.1f}s)"
                     )
+                step_loss = 0.0
                 if train_ds is not None and cfg.save_every > 0 and opt_step % cfg.save_every == 0:
                     export(f"eagle3_hass_step{opt_step:06d}.safetensors", epoch)
                     _save_state(state_path, run, opt_step, model, optimizer, device)
