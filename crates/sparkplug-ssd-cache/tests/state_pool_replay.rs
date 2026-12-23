@@ -39,7 +39,7 @@ use sparkplug_core::state::{CachePolicy, CheckpointKind, Outcome, PoolConfig, St
 
 use sparkplug_ssd_cache::key::key_of;
 use sparkplug_ssd_cache::sim::{CrashImage, DirOps, Fault, OpKind, SimFs, Unsynced};
-use sparkplug_ssd_cache::testing::{replay_histories, Rng};
+use sparkplug_ssd_cache::testing::{expected as restores_to, replay_histories, Rng};
 use sparkplug_ssd_cache::{Entry, Key, Kind, SsdCacheConfig};
 
 use common::*;
@@ -67,6 +67,8 @@ struct Tally {
     /// Restores from the drive on top of a prefix in RAM.
     extended: AtomicU64,
     failed_restores: AtomicU64,
+    /// Restores that ended at an earlier restore point than the index promised, because a record was damaged.
+    shortened: AtomicU64,
     aborted_spills: AtomicU64,
     complete: AtomicU64,
     evictions: AtomicU64,
@@ -281,26 +283,15 @@ impl World<'_> {
                 ram = ram.max(at);
             }
         }
-        // Every record on the drive that is of a prefix of the prompt, under the name that leads further.
-        let under = |name: Vec<TokenId>| {
-            let starts_it = |r: &Entry| {
-                let (tokens, at) = &e.paths[&r.key];
-                *at <= limit && name[..*at as usize] == tokens[..*at as usize]
-            };
-            let records: Vec<Entry> = e.cache().entries().into_iter().filter(starts_it).collect();
-            (records.iter().filter(|r| r.kind == Kind::Checkpoint).map(|r| r.position).max().unwrap_or(0), records)
-        };
+        // Then the drive, under the name that leads further by the index. A record that cannot be read sends the
+        // restore back to an earlier restore point under the same name.
+        let entries = e.cache().entries();
+        let gain = (ram, limit, e.setup.ssd.min_gain);
         let names = [bare(prompt), prompt.to_vec()].into_iter().skip(e.drafts as usize);
-        let (drive, records) = names.map(under).max_by_key(|found| found.0).unwrap();
-        let worth_it = drive >= ram + e.setup.ssd.min_gain.max(1) || drive == limit && drive > ram;
-        // Of the KV strips, only those beyond the prefix in RAM are read, and of those that end off
-        // the grid, only the one that ends there.
-        let read = |r: &&Entry| match r.kind {
-            Kind::Checkpoint => r.position == drive,
-            Kind::Kv => r.position == drive || r.position % GRID == 0 && r.position > ram && r.position < drive,
-        };
-        let readable = || records.iter().filter(read).all(|r| e.cache().read(r.kind, &r.key).is_ok());
-        (ram, if worth_it && readable() { drive } else { ram })
+        let name = names.max_by_key(|name| restores_to(e.cache(), &entries, name, gain, |_| false).position).unwrap();
+        let found = restores_to(e.cache(), &entries, &name, gain, |r| e.cache().read(r.kind, &r.key).is_err());
+        count(&self.tally.shortened, (found.position.is_some() && !found.lost.is_empty()) as u64);
+        (ram, found.position.unwrap_or(ram))
     }
 
     /// One pass or a few decode steps of one request; it ends when it has said everything, or when
@@ -555,8 +546,9 @@ impl World<'_> {
             return;
         }
         let record = &entries[self.rng.below(entries.len() as u64) as usize];
-        self.note(format_args!("the {} at {} goes bad", record.kind.name(), record.position));
-        self.e().damage(record);
+        let (what, harm) = if self.rng.one_in(3) { ("sector", Engine::spoil as fn(&mut Engine, &Entry)) } else { ("byte", Engine::damage as _) };
+        self.note(format_args!("a {what} of the {} at {} goes bad", record.kind.name(), record.position));
+        harm(self.e(), record);
     }
 }
 
@@ -593,7 +585,7 @@ fn random_traffic_resumes_where_it_should_and_never_sees_a_wrong_byte() {
     let t = &tally;
     eprintln!(
         "{histories} histories, {} steps, {} requests: {} resumed from RAM and {} from the drive; the RAM tier had {} of them, {} went from the drive on top of a \
-         prefix in RAM, {} to the end of the very prompt and {} to that of another; {} failed restores, {} aborted spills, {} runs that evicted; {} restore \
+         prefix in RAM, {} to the end of the very prompt and {} to that of another; {} restores that damage shortened and {} that failed, {} aborted spills, {} runs that evicted; {} restore \
          points checked after idle work; {} clean restarts, {} crashes, {} device and {} drive failures; {} failed checks put {} records in doubt",
         n(&t.steps),
         n(&t.requests),
@@ -603,6 +595,7 @@ fn random_traffic_resumes_where_it_should_and_never_sees_a_wrong_byte() {
         n(&t.extended),
         n(&t.whole),
         n(&t.ends),
+        n(&t.shortened),
         n(&t.failed_restores),
         n(&t.aborted_spills),
         n(&t.evictions),
@@ -623,6 +616,7 @@ fn random_traffic_resumes_where_it_should_and_never_sees_a_wrong_byte() {
             ("restores on top of a prefix in RAM", &t.extended, histories / 10),
             ("restores to the end of the very prompt", &t.whole, histories / 15),
             ("restores to the end of another prompt", &t.ends, histories / 10),
+            ("restores that damage shortened", &t.shortened, histories / 20),
             ("failed restores", &t.failed_restores, histories / 10),
             ("aborted spills", &t.aborted_spills, histories / 4),
             ("runs that evicted", &t.evictions, histories / 4),

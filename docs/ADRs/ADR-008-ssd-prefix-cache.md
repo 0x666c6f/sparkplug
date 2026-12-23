@@ -1,10 +1,11 @@
 # ADR-008: A crash-safe persistent SSD prefix cache — hash-chained prefix nodes in an append-only log behind an fsync'd manifest
 
 **Status:** accepted (2026-12-21), decided on the maintainer's behalf in a non-interactive session; amended
-(2026-12-22: the end of a prompt is stored too, format version 2; the store opens beside the weights). The ten
-answers of [Adversarial Grill-Me Q&A](#adversarial-grill-me-qa) are the decisions; overturning one means
-changing its answer and the consequences listed under it. Roadmap: [ROADMAP.md](../ROADMAP.md) §11,
-Version 2 Track 2 (`--ssd-cache DIR`).
+(2026-12-22: the end of a prompt is stored too, format version 2; the store opens beside the weights;
+2026-12-23: a damaged record costs what hangs from it, not the whole restore). The ten answers of
+[Adversarial Grill-Me Q&A](#adversarial-grill-me-qa) are the decisions; overturning one means changing its
+answer and the consequences listed under it. Roadmap: [ROADMAP.md](../ROADMAP.md) §11, Version 2 Track 2
+(`--ssd-cache DIR`).
 
 With `--ssd-cache DIR`, the 64-token prefix grid of finished requests is **spilled** to SSD as **prefix
 nodes**: one **KV strip** (the KV rows and indexer keys of 64 consecutive positions) per grid position, plus
@@ -192,8 +193,9 @@ restore point's GDP checkpoint. On the writer thread, for one transaction:
    `O_DIRECT` `pwrite`. A new log segment is created, `fsync`ed and its directory `fsync`ed before any
    record in it can be committed.
 3. **Make the data durable.** `fdatasync` every log segment the transaction wrote to.
-4. **Commit.** Check that the transaction's parent node still exists; append one frame of `Put`s to the
-   manifest; `fdatasync` it. This is the commit point.
+4. **Commit.** Check that the transaction's parent node still exists, and that no record on its path was found
+   damaged and is about to go; append one frame of `Put`s to the manifest; `fdatasync` it. This is the commit
+   point.
 5. **Publish.** Insert the entries into the RAM index. Only now can a lookup return them: *indexed
    implies durable*.
 
@@ -214,12 +216,15 @@ What a crash leaves, by where it lands:
 | in an open that goes on with the old generation | that generation, with or without the `Del`s of what was lost | the open starts over |
 
 The writer answers each transaction with a **receipt**: durable and in the index, or not there and not
-going to be. A transaction fails without a crash too: refused for want of room, left without its parent
-by an eviction, stopped by a write error. The spill hears of it and is planned once more.
+going to be. Before it says yes it looks at the path once more, because a flush can take a while, and a reader
+may have come to a damaged record above it meanwhile. A transaction fails without a crash too: refused for want
+of room, left without its parent by an eviction or a damaged record, stopped by a write error. The spill hears of
+it and is planned once more.
 
 Not relying on the device: if a drive acknowledged a flush it did not perform, a committed `Put` could
-name bytes that never arrived. The read path (below) rejects them; the entry is dropped and the request
-prefills. The same path catches bit rot, a misdirected or lost write, and a file edited by hand.
+name bytes that never arrived. The read path (below) rejects them; the entry is dropped, and the request
+resumes before it or prefills. The same path catches bit rot, a misdirected or lost write, and a file edited by
+hand.
 
 ### Opening
 
@@ -260,9 +265,26 @@ per run (the KV strips a transaction wrote are adjacent). Each record must pass,
 CRC32C; magic, version, kind; namespace; key, parent, position, `seq`, segment id and offset equal to the
 index's; lengths equal to the namespace's geometry; BLAKE3 of the payload (large payloads hashed in
 parallel on a small dedicated pool); and, for a KV strip, the stored token ids equal to the prompt's.
-Any failure quarantines the entry (no later lookup returns it), is counted and logged, and abandons the
-restore as a whole; the writer thread then deletes the entry and everything below it. A restore in
-progress pins its node; a pinned node is never evicted, and with it none of its ancestors.
+A restore in progress pins its node; a pinned node is never evicted, and with it none of its ancestors.
+Only damage takes one.
+
+A record that fails is quarantined: no later lookup returns it. It is counted and logged, and the writer thread
+deletes it. With a KV strip goes everything below it, because nothing else leads there. A GDP checkpoint goes
+alone. Then go the KV strips that lead to no GDP checkpoint any more.
+
+What the damage left is used (amendment of 2026-12-23, Q13):
+
+- **The restore goes back; it does not start over.** It goes on from the deepest restore point before the lost
+  record, if that one still saves `min_gain` tokens. The KV strips up to there are verified and delivered, whichever
+  restore point they were read for. What is left to read is one more GDP checkpoint, about 11 ms `[ESTIMATE:
+  28.4 MB ÷ 2.5 GB/s, the rate of the restores under Measured]`, and at a prompt end its short strip.
+- **It tries at most four restore points** `[ASSUMPTION: a turn leaves up to three of them next to each other on
+  the drive, and the fourth is another turn's]`. If they are all lost, or none is left that saves enough, the request
+  prefills.
+- **A read that fails is tried once more, one record at a time.** The drive does not say which record of a run it
+  could not return, and the first may be the KV strip that every conversation begins with. A record that cannot be
+  read on its own either is quarantined. Only `ENOMEM` quarantines nothing: the kernel had no memory for the read and
+  did not ask the drive.
 
 ### Bounded size
 
@@ -331,9 +353,10 @@ has no active request and an empty queue.
   and the GDP checkpoint at `R_ssd`, writes them into the slot's KV arena and state ring, commits the
   token ids, registers the state as a GDP checkpoint of the slot, and returns the lease with
   `restored_to = R_ssd`. Nothing reaches the slot unverified: KV strips are read, verified and written
-  run by run, and the GDP state last, into a ring entry that is not the current one. KV rows written
-  before a later failure lie beyond `context_len` and are unreachable (I3). The engine then prefills
-  `[R_ssd, L − 1)`, `L` the prompt's length, exactly as after a prefix hit, so the tail recompute is the
+  run by run, and the GDP state last, into a ring entry that is not the current one. If a record is lost
+  on the way, `R_ssd` is the restore point where the store ended up ([Reading](#reading)). KV rows written
+  beyond it, or before a failure that leaves none, lie beyond `context_len` and are unreachable (I3). The engine
+  then prefills `[R_ssd, L − 1)`, `L` the prompt's length, exactly as after a prefix hit, so the tail recompute is the
   same ≤ 63 tokens plus what is new whenever the restore point is the prompt's turn checkpoint.
 - **Spill (in `maintain`, engine idle).** `release` only marks the slot. Once the engine has been idle
   for 20 ms `[ASSUMPTION: longer than an immediate follow-up request takes to arrive]`, each `maintain`
@@ -407,14 +430,17 @@ each as `sparkplug_ssd_prefix_cache_…`:
 | Series | Type | Meaning |
 |---|---|---|
 | `restores_total`, `restored_tokens_total` | counter | requests that resumed from the SSD; the tokens it saved them beyond what the prefix cache in RAM would have |
-| `failed_restores_total` | counter | restore points that were found and could not be used: the prefix was computed |
+| `failed_restores_total` | counter | restore points that were found where neither they nor an earlier one could be used: the prefix was computed |
 | `lookups_total`, `lookup_hits_total` | counter | walks through the index; those that found something worth reading |
-| `reads_total`, `failed_reads_total`, `restored_strips_total`, `restored_bytes_total` | counter | what came off the drive |
+| `reads_total`, `shortened_reads_total`, `failed_reads_total` | counter | restores that ended at a restore point; those of them that lost a record and ended at an earlier one than the lookup had found; those that ended at none |
+| `restored_strips_total`, `restored_bytes_total` | counter | what came off the drive |
 | `spilled_strips_total`, `spilled_checkpoints_total`, `spilled_bytes_total` | counter | what was saved |
 | `aborted_spills_total` | counter | saves given up because a request took or evicted the slot |
 | `txns_committed_total`, `txns_aborted_total`, `txns_refused_total`, `duplicate_records_total` | counter | transactions, and records the SSD had already |
 | `evicted_checkpoints_total`, `evicted_strips_total`, `evicted_bytes_total`, `stale_namespaces_removed_total` | counter | what went to make room |
-| `corrupt_records_total`, `write_errors_total`, `manifest_rewrites_total` | counter | |
+| `corrupt_records_total` | counter | records dropped as damaged: they failed a check, or the drive did not return them |
+| `read_errors_total` | counter | reads that failed; each is tried once more. If this grows and `corrupt_records_total` does not, the second try worked, or there was no memory |
+| `write_errors_total`, `manifest_rewrites_total` | counter | |
 | `unsaved_slots` | gauge | slots with restore points that are not on the SSD, once their request has ended: what a crash would lose now, besides the running requests (`sparkplug_active_requests`) |
 | `write_rate_limit_bytes` | gauge | bytes a second that saving may write now; 0 for no limit, as during a shutdown |
 | `writes_disabled` | gauge | 1 once a write or a flush has failed, or if an open found no room at all: nothing is saved until a restart. The alert `SparkplugSsdCacheNotSaving` watches this and `txns_refused_total` |
@@ -435,11 +461,14 @@ one to two orders above a RAM hit's).
 | **G-K4** | Lookup: a miss ≤ 10 µs and the full walk of a 131,072-token prompt ≤ 1 ms, both p99 `[GATE]`, in CPU time and with cold caches. Spill: ≥ 1.5 GB/s from a filled chunk to the durable commit on a drive that writes 3.2 GB/s `[GATE: half of the raw rate measured on 2026-12-21]`: for the 91.9 MB of the bench conversation, everything but the drive's own time takes ≤ 32.5 ms `[ESTIMATE: 91.87 MB ÷ 1.5 GB/s − 91.87 MB ÷ 3.2 GB/s]`. | no |
 | **G-K5** | No tax: `bench --suite decode` with and without `--ssd-cache` — decode tok/s and warm TTFT within 0.5 % `[GATE]`. | yes — owed |
 | **G-K6** | Restart TTFT: restart, then the 5,633-token bench prompt — `restore` ≤ 100 ms `[GATE]` and tokens identical to the generation before the restart at temperature 0. | yes — owed |
+| **G-K7** | Damage: conversations that branch off each other, with restore points anywhere, of which records go bad at random: a bit flips, the drive does not return a sector, there is no memory for the read; or a read fails that works the next time. Several requests at once, while the writer deletes and saves: each resumes from exact bytes at the deepest restore point that is intact, unless four damaged records or more are in its way, and every record that is intact and hangs from intact ones only is still there. One request at a time: each comes to exactly what the rule under [Reading](#reading) says, which the test has a second time and without a walk, and exactly what it lost goes. A restart and a power cut find what is left. | no |
 
-G-K2, G-K3 and G-K4 are tests of `crates/sparkplug-ssd-cache`: `crash_matrix`, `crash_replay` and
-`state_pool_replay`; `restart`; `lookup_and_spill`. All pass (2026-12-22). `cargo test` runs them; G-K4
+G-K2, G-K3, G-K4 and G-K7 are tests of `crates/sparkplug-ssd-cache`: `crash_matrix`, `crash_replay` and
+`state_pool_replay`; `restart`; `lookup_and_spill`; `damage`. All pass (2026-12-23). `cargo test` runs them; G-K4
 counts with `--release` only, a debug build has four times the time. `SPARKPLUG_SSD_HISTORIES` runs more
-random histories, `SPARKPLUG_SSD_SEED` repeats a failing one.
+random histories, `SPARKPLUG_SSD_SEED` repeats a failing one. The amendment of 2026-12-23 was run with 30,000 cases
+of `damage`, in which 33,035 records were lost, 8,000 histories of `crash_replay` and 6,000 of `state_pool_replay`
+`[MEASURED-CPU: release build, Spark A, 2026-12-23]`.
 
 ## Adversarial Grill-Me Q&A
 
@@ -630,8 +659,9 @@ reserve?
 
 ➡️ **Yes.** At start-up the operator asked for it and gets it or an exit code (user stories 4 and 5:
 degraded is never silent). At run time it is an optimisation and must not be able to hurt: a read that
-fails any check becomes a prefill; `ENOSPC`, `EIO` or a failed `fdatasync` abandons the transaction and
-stops all writing, with one error-level log line and a gauge — restores keep working. A failed flush is
+fails any check becomes a prefill (since Q13: from the restore point before it on); `ENOSPC`, `EIO` or a
+failed `fdatasync` abandons the transaction and stops all writing, with one error-level log line and a gauge
+— restores keep working. A failed flush is
 never retried: the kernel may have dropped the dirty pages and cleared the error, so a second `fsync`
 can succeed over lost data; the transaction is simply not committed. A drive that lies about flushes is
 caught on read, by identity and BLAKE3. The reserve (16 GiB) and the budget are checked before a chunk
@@ -666,6 +696,21 @@ holds: a line at level ERROR, a metric, an alert that watches it. But most of th
 all, and so the store learned to work on a full drive instead of only surviving it. Nothing was given up for that:
 every acknowledged transaction is there after a crash, on a full drive too, and G-K2 has both.
 
+❓ **Q13 — One bad sector.** Q10 made a prefill of a read that fails any check, and meant the whole restore. One flipped
+bit in the last GDP checkpoint of a full context cost 37.4 s `[ESTIMATE: 131,072 ÷ 3,500 tok/s]`, although every KV strip
+had just been verified and the restore point of the turn before was intact. And when a read of several records failed,
+the store dropped the first of them with all that hangs from it, because it could not tell which one was bad. At the
+start of a path, that is every conversation with the same system prompt. Should damage cost what it hit, and no more?
+
+➡️ **Yes.** The KV strips that lead to a restore point are the same whichever restore point they were read for, so going
+back costs one GDP checkpoint, not the path again. A second read, one record at a time, tells which record is bad, or
+that none is. What is dropped is the very record that was read, not its node: a lost GDP checkpoint hides nothing below
+it, and a good copy written later is taken neither for the bad one nor for a duplicate of it. What speaks against going
+back is time, because the engine thread waits for every read, and a drive may be slowest where it fails. Therefore a
+restore gives up at the fourth record that it loses. Each can cost two reads that fail, one of its run and one of its
+own; how long this drive takes over such a read is `[UNVERIFIED]`. Q3 is untouched: no byte reaches a slot unverified.
+So is the format on the drive.
+
 ## Consequences
 
 - A restart costs a conversation one SSD restore instead of one cold prefill: for the bench prompt, 88 KV
@@ -690,11 +735,17 @@ every acknowledged transaction is there after a crash, on a full drive too, and 
   what it held: the spill reads slots only.
 - The drafter's KV rows are written by requests that draft. What a slot has without them is filed under a
   second name, its first token with the top bit flipped: a request that drafts does not find it, and one at K = 0
-  looks under both names and counts as two lookups. The format on the drive is the same. If a slot has the rows of
+  looks under both names and counts as two lookups. It reads under the name that leads further, and if it loses a
+  record there it goes back under that name. The format on the drive is the same. If a slot has the rows of
   a part only, all of it goes under the second name, and a request that drafts computes that part again after a
   restart. An entry that an earlier build made could lack the rows without a mark; no build reads another's.
 - After a self-check that failed, the records since the last one that passed are gone, and with them the
   conversations of up to one interval; what is older is there for the next server.
+- A damaged record costs the request that finds it the tokens since the restore point before it, once: when its slot is
+  saved, what was lost is written again. For others it depends on the record. With a GDP checkpoint they lose one
+  restore point, with a KV strip every restore point below it. A slot that was saved and still holds one of those is
+  saved again after its next request, not before, as after an eviction. Damage is found by whoever reads it; nothing
+  looks for it.
 - Linux is the only platform the store is tested on; elsewhere it builds with buffered I/O and without
   hole punching.
 - Under load without a pause of `idle_delay` nothing is spilled, and a conversation evicted from RAM

@@ -6,8 +6,9 @@
 //! - **Restore**, inside `acquire`. The inner pool goes first. If the SSD prefix cache holds a
 //!   restore point at least `min_gain` tokens deeper, or the very end of the prompt, its KV strips and
 //!   its GDP checkpoint are verified, copied into the slot and entered in the inner pool's books as
-//!   if a prefill pass had computed them. The engine then prefills what is left, as after any prefix
-//!   hit: nothing at all if this prompt was here before.
+//!   if a prefill pass had computed them. If one of them is damaged, the deepest restore point before
+//!   it that is still worth it takes its place. The engine then prefills what is left, as after any
+//!   prefix hit: nothing at all if this prompt was here before.
 //! - **Spill**, in [`StatePool::maintain`], which the engine calls while it has nothing else to do.
 //!   `release` only marks the slot. Once the engine has been idle for `idle_delay`, each call
 //!   does one bounded unit of work — plan a slot, copy one batch of KV strips, or copy one GDP
@@ -314,7 +315,8 @@ pub struct SsdPoolStats {
     pub restores: u64,
     /// Tokens these did not compute again, beyond what the prefix cache in RAM saved them.
     pub restored_tokens: u64,
-    /// Restore points that were found and could not be used: the request computed its prefix.
+    /// Restore points that were found, and neither they nor an earlier one could be used: the request
+    /// computed its prefix.
     pub failed_restores: u64,
     /// Slots with restore points that are not on the SSD, once their request has ended: what a crash would
     /// lose now, besides the running requests.
@@ -336,6 +338,7 @@ impl SsdPoolStats {
             lookups,
             lookup_hits,
             restores: reads,
+            shortened_restores,
             restore_failures,
             restored_strips,
             restored_bytes,
@@ -350,6 +353,7 @@ impl SsdPoolStats {
             evicted_strips,
             evicted_bytes,
             corrupt_records,
+            read_errors,
             write_errors,
             manifest_rewrites,
             stale_namespaces_removed,
@@ -385,12 +389,17 @@ impl SsdPoolStats {
         let counters = [
             ("restores_total", "Requests that resumed from the SSD.", restores),
             ("restored_tokens_total", "Prompt tokens the SSD saved, beyond what the prefix cache in RAM would have.", restored_tokens),
-            ("failed_restores_total", "Restore points found on the SSD that could not be used: the prefix was computed.", failed_restores),
+            (
+                "failed_restores_total",
+                "Restore points found on the SSD where neither they nor an earlier one could be used: the prefix was computed.",
+                failed_restores,
+            ),
             ("aborted_spills_total", "Saves given up because a request took or evicted the slot before its last byte was copied.", aborted_spills),
             ("lookups_total", "Prompts looked up in the index: those the SSD could gain something for.", lookups),
             ("lookup_hits_total", "Lookups that found a restore point worth reading.", lookup_hits),
-            ("reads_total", "Prefixes read from the SSD whole, every record verified.", reads),
-            ("failed_reads_total", "Reads given up: a record could not be read, failed its check or could not be copied.", restore_failures),
+            ("reads_total", "Prefixes read from the SSD up to a restore point, every record verified.", reads),
+            ("shortened_reads_total", "Those of them that lost a record on the way and ended at an earlier restore point.", shortened_restores),
+            ("failed_reads_total", "Reads given up: a record was lost and no earlier restore point was of use, or the copy failed.", restore_failures),
             ("restored_strips_total", "KV strips read from the SSD.", restored_strips),
             ("restored_bytes_total", "Bytes read from the SSD into slots.", restored_bytes),
             ("spilled_strips_total", "KV strips saved on the SSD.", spilled_strips),
@@ -403,7 +412,8 @@ impl SsdPoolStats {
             ("evicted_checkpoints_total", "GDP checkpoints evicted from the SSD.", evicted_checkpoints),
             ("evicted_strips_total", "KV strips evicted from the SSD.", evicted_strips),
             ("evicted_bytes_total", "Bytes evicted from the SSD.", evicted_bytes),
-            ("corrupt_records_total", "Records that failed their check when read, and were dropped.", corrupt_records),
+            ("corrupt_records_total", "Records dropped because they failed their check when read, or the drive did not return them.", corrupt_records),
+            ("read_errors_total", "Reads that failed; each is tried once more, a record at a time.", read_errors),
             ("write_errors_total", "Writes and flushes that failed.", write_errors),
             ("manifest_rewrites_total", "Times the manifest was rewritten to drop what it no longer needs.", manifest_rewrites),
             ("stale_namespaces_removed_total", "Namespaces of another model, build or configuration emptied to make room.", stale_namespaces_removed),
@@ -649,16 +659,22 @@ impl Ssd {
     fn restore<P: StatePool>(&mut self, inner: &mut P, prompt: &[TokenId], drafts: bool, lease: &mut SlotLease, backend: &mut dyn Backend) {
         let ram = lease.restored_to;
         let Some((found, name)) = self.find(prompt, drafts, ram) else { return };
-        let at = found.position();
+        let deepest = found.position();
         let view = inner.slot_view(lease);
         let entry = (lease.ring_base + 1) % self.geometry.ring_entries as u32;
         let state = view.ring + entry as u64 * self.geometry.recurrent_bytes;
         let mut slot = SlotSink { backend: &mut *backend, staging: &mut self.staging, view, from: ram, state, start: 0, end: 0 };
-        if let Err(error) = found.run(&name, &mut slot) {
-            self.device_failed |= matches!(error, RestoreError::Sink(_));
-            add(&self.counters.failed_restores, 1);
-            tracing::warn!(position = at, %error, "SSD prefix cache: restore failed; the prompt is computed instead");
-            return;
+        let at = match found.run(&name, &mut slot) {
+            Ok(at) => at,
+            Err(error) => {
+                self.device_failed |= matches!(error, RestoreError::Sink(_));
+                add(&self.counters.failed_restores, 1);
+                tracing::warn!(position = deepest, %error, "SSD prefix cache: restore failed; the prompt is computed instead");
+                return;
+            }
+        };
+        if at < deepest {
+            tracing::warn!(position = at, found = deepest, "SSD prefix cache: restored from an earlier restore point; what comes after it is computed");
         }
         // The slot has it all. The inner pool learns of it as it does of a prefill that ended here.
         inner.commit(lease, &prompt[ram as usize..at as usize], at);

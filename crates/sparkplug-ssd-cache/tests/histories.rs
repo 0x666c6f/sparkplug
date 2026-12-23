@@ -22,7 +22,7 @@ use std::time::Duration;
 use sparkplug_ssd_cache::format::{segment_file_name, RECORD_HEADER_BYTES};
 use sparkplug_ssd_cache::key::chain;
 use sparkplug_ssd_cache::sim::{DirOps, SimFs, Unsynced};
-use sparkplug_ssd_cache::testing::{audit, exact, fill_payload, prompt, restore, spill, Collected};
+use sparkplug_ssd_cache::testing::{audit, exact, exact_up_to, fill_payload, prompt, restore, spill, Collected};
 use sparkplug_ssd_cache::{Entry, Key, Kind, Namespace, NamespaceBuilder, Observer, Restore, SsdCacheConfig, SsdPrefixCache};
 
 const STRIDE: u64 = 8;
@@ -219,7 +219,10 @@ impl History<'_> {
     fn hold(&mut self) -> Result<(), String> {
         if let Some((held, tokens)) = self.held.take() {
             let (position, mut sink) = (held.position(), Collected::default());
-            held.run(&tokens, &mut sink).map_err(|e| format!("a held restore failed: {e}"))?;
+            let reached = held.run(&tokens, &mut sink).map_err(|e| format!("a held restore failed: {e}"))?;
+            if reached != position {
+                return Err(format!("a held restore ended at {reached}, before {position}"));
+            }
             return exact(self.cache(), &tokens, 0, position, &sink);
         }
         let p = self.any_prompt();
@@ -244,14 +247,14 @@ impl History<'_> {
     }
 
     /// Flips a bit of a stored KV strip, then restores every prompt: one of them reads it, and the
-    /// store drops it with everything below.
-    fn damage(&mut self) {
+    /// store drops it with everything below. The restore goes on from before it if it can.
+    fn damage(&mut self) -> Result<(), String> {
         self.held = None;
         let cache = self.cache().clone();
         cache.flush(WAIT);
         let strips: Vec<Entry> = records(&cache).into_iter().filter(|e| e.kind == Kind::Kv).collect();
         if strips.is_empty() {
-            return;
+            return Ok(());
         }
         let loc = strips[self.rng.below(strips.len() as u64) as usize].loc;
         let path = root().join(ns().dir_name()).join(segment_file_name(loc.segment));
@@ -259,9 +262,12 @@ impl History<'_> {
         bytes[loc.offset as usize + RECORD_HEADER_BYTES + self.rng.below(200) as usize] ^= 1 << self.rng.below(8);
         self.sim.overwrite(&path, bytes);
         for p in &self.prompts {
-            let _ = restore(&cache, p, 0, p.len() as u64 - 1, STRIDE);
+            if let Some(Ok((position, got))) = restore(&cache, p, 0, p.len() as u64 - 1, STRIDE) {
+                exact_up_to(&cache, p, 0, position, &got).map_err(|e| format!("after damage: {e}"))?;
+            }
             cache.flush(WAIT);
         }
+        audit(&cache).map(drop).map_err(|e| format!("damage that was read is still there: {e}"))
     }
 
     fn restart(&mut self) -> Result<(), String> {
@@ -313,7 +319,7 @@ impl History<'_> {
                 10..=11 => self.restore()?,
                 12..=13 => self.hold()?,
                 14 => self.abandon(),
-                15 => self.damage(),
+                15 => self.damage()?,
                 16..=17 => self.restart()?,
                 _ => self.power_cut()?,
             }
