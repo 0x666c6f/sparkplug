@@ -27,7 +27,7 @@ use sparkplug_format::fixture::parts::Parts;
 use sparkplug_format::fixture::{params_json, wide};
 use sparkplug_format::tables::SectionKind;
 use sparkplug_format::{verify, FormatError, MemStore, MmapStore, ResidencyPolicy};
-use sparkplug_models::{arch_with_window, model_from_store, DenseDims};
+use sparkplug_models::{arch_with_window, model_from_store, DenseDims, HybridArch, Routing};
 use tempfile::TempDir;
 
 const HYBRID: RecipeId = RecipeId::W25_INT4_MXFP8;
@@ -305,6 +305,47 @@ fn sizes_that_leave_32_bits_are_refused() {
     let long = with(&with(&dense(), "/n_layers", &json!(65_535)), "/head_dim", &json!(16_384));
     let said = DenseDims::from_params(long.to_string().as_bytes());
     assert!(matches!(&said, Err(ArchError::BadShape(m)) if m.contains("n_layers, n_kv_heads and head_dim")), "{said:?}");
+}
+
+/// A part that a model does not have may be of no size, and then no product showed how large its other sizes are. The
+/// bytes of a KV row, of an indexer key and of a mixer's state are counted all the same.
+#[test]
+fn a_part_the_hybrid_does_not_have_is_of_no_size_that_leaves_32_bits() {
+    let mut params = hybrid();
+    params["mtp"]["n_layers"] = json!(0);
+    for (pattern, none, large, says) in [
+        ("M-", "/n_heads", "/head_dim", "n_heads and head_dim"),
+        ("M-", "/dsa/n_heads", "/dsa/head_dim", "dsa.n_heads and dsa.head_dim"),
+        ("*-", "/gdp/num_householder", "/gdp/qk_head_dim", "gdp.n_qk_heads"),
+    ] {
+        (params["hybrid_layer_pattern"], params["n_layers"]) = (json!(pattern), json!(pattern.len()));
+        let sized = |size: u32| made_of(&with(&with(&params, none, &json!(0)), large, &json!(size)), HYBRID, &RouterConfig::default());
+        let said = sized(u32::MAX).map(|arch| arch.state_geometry());
+        assert!(matches!(&said, Err(e) if e.contains(says)), "{large}: {said:?}");
+        assert!(sized(64).is_ok(), "{large}");
+    }
+}
+
+/// The groups of a pass have 32 places for each expert and one for each route of its 8,192 rows.
+#[test]
+fn more_experts_or_routes_than_a_pass_can_count_are_refused() {
+    let limits = Limits { max_prefill_rows: 8192, max_step_rows: 3, max_step_entries: 1, max_program_rows: 3, max_context: 256 };
+    let said = |experts: u32, top_k: u32| {
+        let store = reparametrised(Parts::of(common::artifact(HYBRID)).unwrap(), |p| {
+            (p["moe"]["num_experts"], p["moe"]["num_experts_per_tok"]) = (json!(experts), json!(top_k));
+        });
+        model_from_store(&store, &RouterConfig::default()).map(|a| a.spec().clone()).unwrap_err().to_string()
+    };
+    for (experts, top_k) in [(1 << 27, 8), (u32::MAX, 8), (1 << 19, 1 << 19)] {
+        let e = said(experts, top_k);
+        assert!(e.contains("params.json: moe.num_experts"), "{experts} experts, {top_k} for a token: {e}");
+    }
+    // The most that is let through: the artifact lacks such tensors, and the plan can be counted.
+    let (experts, top_k) = ((1 << 26) - 1, (1 << 18) - 1);
+    assert!(said(experts, top_k).contains("MoeGate"), "{}", said(experts, top_k));
+    let mut arch = HybridArch::from_store(&MemStore::from_bytes(common::artifact(HYBRID)).unwrap(), Routing::unpruned()).unwrap();
+    (arch.dims.experts, arch.dims.top_k) = (experts, top_k);
+    assert!(arch.scratch_plan(&limits).total() > 0);
 }
 
 /// A tensor names its layer in 16 bits. A model of 65,539 layers used to run as the three that its artifact has,

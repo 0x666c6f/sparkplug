@@ -376,6 +376,12 @@ impl HybridArch {
         if moe && d.top_k > d.experts {
             return Err(ArchError::BadShape(format!("params.json: a token goes to {} of {} experts", d.top_k, d.experts)));
         }
+        if moe {
+            // The groups of a pass have 32 places for each expert and one for each route of at most 8,192 rows
+            // (`GroupsLayout`). Each of the two is less than half of what 32 bits count.
+            fits("moe.num_experts", &[d.experts, 16])?;
+            fits("moe.num_experts_per_tok", &[d.top_k, 4096])?;
+        }
         fits("dim", &[d.d_model])?;
         fits("n_heads and head_dim", &[d.attn_heads, d.head_dim])?;
         fits("dsa.n_heads and dsa.head_dim", &[d.idx_heads, d.idx_dim])?;

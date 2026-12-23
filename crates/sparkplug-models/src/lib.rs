@@ -126,9 +126,10 @@ pub(crate) fn context(params: &Value, cap: u32) -> Result<u32, ArchError> {
 }
 
 /// Four times the product of `sizes` (`what`) is a number of 32 bits. The rows of a projection, the widths of the
-/// scratch and the bytes of a KV row are at most that, and are counted in `u32`.
+/// scratch and the bytes of a KV row are at most that, and are counted in `u32`. A part that the model does not have may
+/// be of size 0. Its other sizes are multiplied all the same, so a 0 hides none of them here.
 pub(crate) fn fits(what: &str, sizes: &[u32]) -> Result<(), ArchError> {
-    match sizes.iter().try_fold(4u32, |n, s| n.checked_mul(*s)) {
+    match sizes.iter().try_fold(4u32, |n, s| n.checked_mul((*s).max(1))) {
         Some(_) => Ok(()),
         None => Err(ArchError::BadShape(format!("params.json: {what} {sizes:?} is more than this runtime counts"))),
     }
