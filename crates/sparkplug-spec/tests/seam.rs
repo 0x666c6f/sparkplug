@@ -156,6 +156,27 @@ fn a_row_is_sampled_as_k14_samples_it() {
     assert!(stochastic > 10_000);
 }
 
+/// Where the best logit over the temperature overflows, the engine's sampler takes the best token. The
+/// temperatures here are on both sides of that.
+#[test]
+fn a_row_at_a_vanishing_temperature_is_sampled_as_the_engine_samples_it() {
+    let mut rng = SplitMix64(8);
+    let mut v = Verifier::new(48);
+    let mut overflows = 0;
+    for trial in 0..20_000u64 {
+        let p = SamplingParams { temperature: f32::from_bits(1 + rng.below(1e-37f32.to_bits() as u64) as u32), ..params(&mut rng) };
+        let mut logits: Vec<f32> = (0..1 + rng.below(48)).map(|_| ((rng.normal() * 16.0).round() / 4.0) as f32).collect();
+        if logits.len() > 2 && trial % 7 == 0 {
+            logits[1] = f32::NEG_INFINITY;
+        }
+        let position = rng.next_u64() >> 20;
+        let want = sample_logits(&logits, p.temperature, p.top_k, p.top_p, p.min_p, p.seed, position).token;
+        assert_eq!(v.sample_row(Row::Dense(&logits), &p, position).unwrap(), want, "trial {trial}: {p:?}, {logits:?}");
+        overflows += (logits.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b)) / p.temperature).is_infinite() as u32;
+    }
+    assert!((5_000..15_000).contains(&overflows), "{overflows} rows overflow");
+}
+
 #[test]
 fn a_chain_is_committed_as_verify_commit_commits_it() {
     const VOCAB: usize = 16;
