@@ -324,6 +324,7 @@ terminal     ──► sparkplug-cli       serve · run · bench · convert · e
 | `sdk/python` | Zero-dependency Python client (`sparkplug-client`) |
 | `tools/prod_bench` | `prod-bench` HTTP load, decode, prefill, and Needle-in-a-Haystack benchmark tool |
 | `tools/agent_replay.py` | Replays recorded coding-agent sessions against two servers by turns and compares what the prefix cache kept |
+| `tools/speed_bench` | Runner for NVIDIA's SPEED-Bench: draft acceptance and decode rate for each task category |
 | `deploy/` | Systemd / observability configs (Grafana dashboard & alerts in `deploy/observability/`) |
 
 Architecture details and ADRs: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/SPEC.md](docs/SPEC.md) · [docs/ROADMAP.md](docs/ROADMAP.md).
