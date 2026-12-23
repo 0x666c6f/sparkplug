@@ -918,6 +918,21 @@ impl TcpTransport {
         (inbox.ended.load(SeqCst) && !goodbye()).then(|| inbox.error(dst))
     }
 
+    /// Why `dst` receives nothing any more, as [`TcpTransport::gone`] has it, and also after a goodbye
+    /// once `dst` has let go of the connection: a rank that closes in order holds it until this one has
+    /// said goodbye too, and one that was dropped does not. The receive thread ends with the goodbye,
+    /// so the look at the socket is taken here, and only then.
+    #[cfg(feature = "rdma")]
+    pub(crate) fn left(&self, dst: usize) -> Option<TpError> {
+        let inbox = self.shared.inboxes.get(dst)?.as_ref()?;
+        if !inbox.ended.load(SeqCst) {
+            return None;
+        }
+        let goodbye = matches!(*lock(&inbox.end), Some(End::Bye));
+        let holds_on = || self.connections.get(dst).and_then(Option::as_ref).is_some_and(|connection| is_open(&connection.stream));
+        (!goodbye || !holds_on()).then(|| inbox.error(dst))
+    }
+
     fn no_mailbox(&self, src: usize, dst: usize, channel: usize) -> TpError {
         TpError::Protocol(format!("no mailbox for rank {src} to rank {dst}, channel {channel}"))
     }
