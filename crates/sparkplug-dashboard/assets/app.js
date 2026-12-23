@@ -46,9 +46,14 @@ export class EventReader {
   }
 }
 
-/** How long to wait before the next try: 1, 2, 4, 8 and from then on 15 s. */
+/** The longest pause that the page makes of its own accord. A stream that has lasted as long as that was a good one. */
+const LONGEST = 15_000;
+
+/** How long to wait before the next try: 1, 2, 4, 8 and from then on 15 s, or as long as the server asks for if that is
+ *  longer. And up to a quarter more, so that the pages that lost a server together do not come back together. */
 export class Backoff {
-  constructor() {
+  constructor(chance = Math.random) {
+    this.chance = chance;
     this.reset();
   }
 
@@ -56,10 +61,27 @@ export class Backoff {
     this.tries = 0;
   }
 
-  next() {
-    return Math.min(15_000, 1_000 * 2 ** this.tries++);
+  next(asked = 0) {
+    return this.about(Math.max(asked, Math.min(LONGEST, 1_000 * 2 ** this.tries++)));
+  }
+
+  /** That time, and up to a quarter more. */
+  about(time) {
+    return time * (1 + this.chance() / 4);
   }
 }
+
+/** How long an answer asks to be left alone: `Retry-After`, in seconds as this server has it. Nobody who looks at the page
+ *  is kept waiting for more than a minute. */
+const retryAfter = answer => Math.min(MINUTE, 1_000 * answer.headers.get('retry-after') || 0);
+
+/** Sends requests to the server, with the key if there is one. The addresses are relative, so a proxy may put the page
+ *  anywhere. A request without a signal of its own ends after `patience`, also if only a part of the answer has come: one
+ *  that hangs would be the last of its kind, and holds one of the few connections that a browser opens to a server. */
+export const asker = (key, patience = MINUTE) => (path, signal = AbortSignal.timeout(patience)) => {
+  const secret = key();
+  return fetch(path, { signal, cache: 'no-store', headers: secret ? { Authorization: `Bearer ${secret}` } : {} });
+};
 
 /** Waits, but not for a signal that has been aborted. */
 const pause = (time, signal) => new Promise(done => {
@@ -87,13 +109,15 @@ const OVER = ['draining', 'stopped', 'failed'];
 
 /** The connection to the server: one stream, opened again whenever it breaks.
  *
- *  It hands on each event, and says how it stands: `connecting`, `live`, `lost` {wait, why}, `gone` {reason} after
- *  the server said goodbye, `full` if as many watch as may, `key` if the server wants one, `closed`. */
+ *  It hands on each event, and says how it stands: `connecting`, `live`, `lost` {wait, why, garbled} with a reason in the
+ *  words of the server or because what came cannot be read, `gone` {reason} after the server said goodbye, `full` if as
+ *  many watch as may, `key` if the server wants one, `closed`. */
 export class Link {
-  /** get(path, signal) sends a request, with the key if there is one. silence: after so long without a byte the
-   *  connection counts as broken; frames come at least once a second. */
-  constructor({ get, event, state, wait = pause, silence = 15_000 }) {
-    Object.assign(this, { get, event, tell: state, wait, silence, state: 'closed', control: null });
+  /** get(path, signal) sends a request, with the key if there is one. check(name, what) says whether the page can work
+   *  with an event. silence: after so long without a byte the connection counts as broken; frames come at least once a
+   *  second. */
+  constructor({ get, event, state, check = legible, wait = pause, silence = 15_000, chance = Math.random, clock = () => performance.now() }) {
+    Object.assign(this, { get, event, tell: state, check, wait, silence, chance, clock, state: 'closed', control: null });
   }
 
   open() {
@@ -114,7 +138,7 @@ export class Link {
   }
 
   async run(signal) {
-    const backoff = new Backoff();
+    const backoff = new Backoff(this.chance);
     while (!signal.aborted) {
       if (this.state !== 'full') this.is('connecting');
       const end = await this.follow(signal, backoff);
@@ -127,15 +151,16 @@ export class Link {
       if (end.how === 'full') {
         this.is('full');
         await this.look(signal);
-        await this.wait(5_000, signal);
+        await this.wait(backoff.about(Math.max(5_000, end.asked)), signal);
       } else if (end.how === 'bye') {
         this.is('gone', { reason: end.reason });
-        // Until a server answers whose engine is not over. If that one wants a key, `follow` will find out.
-        do await this.wait(2_000, signal);
+        // Until a server answers whose engine is not over. If that one wants a key or cannot be read, `follow` will find out.
+        do await this.wait(backoff.about(2_000), signal);
         while (!signal.aborted && !(await this.look(signal)));
       } else {
-        const wait = backoff.next();
-        this.is('lost', { wait, why: end.why });
+        const { why, garbled } = end;
+        const wait = backoff.next(end.asked);
+        this.is('lost', { wait, why, garbled });
         await this.wait(wait, signal);
       }
     }
@@ -154,26 +179,32 @@ export class Link {
       const answer = await within(this.silence, this.get('v1/telemetry/stream', own.signal));
       if (answer.status === 401) return { how: 'key' };
       if (!answer.ok) {
-        const error = (await answer.json().catch(() => null))?.error;
-        return error?.code === 'too_many_viewers' ? { how: 'full' } : { how: 'lost', why: error?.message };
+        const error = (await within(this.silence, answer.json()).catch(() => null))?.error;
+        return { how: error?.code === 'too_many_viewers' ? 'full' : 'lost', why: error?.message, asked: retryAfter(answer) };
       }
       reader = answer.body.getReader();
       const events = new EventReader();
+      let since = Infinity;
       for (;;) {
         const { done, value } = await within(this.silence, reader.read());
-        if (done || signal.aborted) return { how: 'lost' };
+        // The server begins with a hello. Whoever ends without one is somebody else, such as a proxy that asks for a password.
+        if (done || signal.aborted) return { how: 'lost', garbled: since === Infinity };
         for (const { name, data } of events.push(value)) {
           const what = JSON.parse(data);
+          if (!this.check(name, what)) return { how: 'lost', garbled: true };
           if (name === 'bye') return { how: 'bye', reason: what.reason };
           if (name === 'hello') {
-            backoff.reset();
+            since = Math.min(since, this.clock());
             this.is('live');
           }
           this.hand(name, what);
         }
+        // Not with the hello: a stream that breaks right after it is no better than none, and costs the server far more.
+        if (this.clock() - since >= LONGEST) backoff.reset();
       }
-    } catch {
-      return { how: 'lost' };
+    } catch (e) {
+      // This is how JSON fails, and no connection does.
+      return { how: 'lost', garbled: e instanceof SyntaxError };
     } finally {
       // Also ends a request that has been given up.
       stop();
@@ -184,11 +215,14 @@ export class Link {
   /** Asks for the snapshot once and hands it on. Says whether it is worth trying the stream again. */
   async look(signal) {
     try {
-      const answer = await within(this.silence, this.get('v1/telemetry/snapshot', signal));
+      // It has to begin sooner than that, but the rest may take its time on a slow line. Then the request ends.
+      const late = AbortSignal.timeout(4 * this.silence);
+      const answer = await within(this.silence, this.get('v1/telemetry/snapshot', AbortSignal.any([signal, late])));
       if (answer.status === 401) return true;
       if (!answer.ok) return false;
       const snapshot = await answer.json();
       if (signal.aborted) return false;
+      if (!this.check('hello', snapshot)) return true;
       this.hand('hello', snapshot);
       return !OVER.includes(snapshot.frame.state);
     } catch {
@@ -249,6 +283,20 @@ const COLUMNS = {
 /** One row of the history out of a frame. */
 export const sample = (frame, before) => Object.fromEntries(Object.entries(COLUMNS).map(([name, read]) => [name, read(frame, before) ?? null]));
 
+/** Whether the page can work with an event. All it shows hangs on the last frame: with something else in its place it would
+ *  draw nothing any more, and not even say that the connection is lost. */
+export function legible(name, what) {
+  if (name !== 'hello' && name !== 'frame') return true;
+  try {
+    if (name === 'hello' && !(what.build && what.engine && what.series && Array.isArray(what.recent) && Array.isArray(what.anomalies))) return false;
+    const f = name === 'hello' ? what.frame : what;
+    sample(f);
+    return known(f.unix_ms) && typeof f.state === 'string';
+  } catch {
+    return false;
+  }
+}
+
 /** Past values: a row every `every` ms, the last `size` of them. */
 export class Past {
   constructor(every, size, names = Object.keys(COLUMNS)) {
@@ -259,10 +307,17 @@ export class Past {
   clear() {
     this.t = [];
     this.columns = Object.fromEntries(this.names.map(name => [name, []]));
+    this.answered = -Infinity;
+  }
+
+  /** Whether the server has a row by the time `t` that its last answer did not have. */
+  lags(t) {
+    return t - this.answered >= this.every;
   }
 
   /** An answer of /v1/telemetry/history. It takes the place of all that is not newer. */
   fill({ res_s, end_unix_ms, columns }) {
+    this.answered = end_unix_ms;
     const newer = this.t.filter(t => t > end_unix_ms + this.every / 2).length;
     const kept = list => (newer ? list.slice(-newer) : []);
     const n = Math.max(0, ...this.names.map(name => columns[name]?.length ?? 0));
@@ -713,13 +768,16 @@ function banner() {
   const left = Math.max(0, Math.ceil((more.wait - (t - at)) / 1_000));
   const old = age ? ` What you see is ${age} old.` : '';
   const failed = state === 'gone' && now.frame?.state === 'failed';
+  const lost = more.garbled
+    ? 'What the server sends is nothing that this page can read. Reload the page if that goes on.'
+    : `No connection to the server.${more.why ? ` It says: ${more.why}` : ''}`;
   const [name, level, text] = {
     connecting: ['wait', '', `Connecting to the server …${old}`],
-    lost: ['warning', 'warning', `No connection to the server.${more.why ? ` It says: ${more.why}` : ''}${old} Next try in ${left} s.`],
+    lost: ['warning', 'warning', `${lost}${old} Next try in ${left} s.`],
     gone: failed
       ? ['critical', 'critical', 'The engine has failed and answers no request until the server is started again. This page comes back with it.']
       : ['stop', 'serious', `The server ${now.frame?.state === 'draining' ? 'is stopping' : 'has stopped'}. This page comes back with it.${old}`],
-    full: ['info', '', 'As many pages are watching as this server allows. This one gets new values every 5 s.'],
+    full: ['info', '', 'As many pages are watching as this server allows. This one gets new values about every 5 s.'],
   }[state] ?? [];
   // A first connection that is there at once needs no word.
   const hide = !text || (state === 'connecting' && t - at < 500);
@@ -1194,11 +1252,7 @@ const KEY = 'sparkplug-key';
 /** The key of the server: kept until the tab is closed. */
 let secret = null;
 
-/** Asks the server; the key goes with it if there is one. The address is relative, so a proxy may put the page anywhere. */
-function get(path, signal) {
-  const key = secret;
-  return fetch(path, { signal, cache: 'no-store', headers: key ? { Authorization: `Bearer ${key}` } : {} });
-}
+const get = asker(() => secret);
 
 function heard(name, what) {
   stood.heard = performance.now();
@@ -1262,6 +1316,8 @@ function series(changed) {
 
 async function history() {
   for (const [res, all] of [['1s', now.seconds], ['1m', now.minutes]]) {
+    // A page that begins again soon has the minutes of the day already, and they are the longest answer that there is.
+    if (!all.lags(now.frame.unix_ms)) continue;
     const past = await get(`v1/telemetry/history?res=${res}`).then(answer => (answer.ok ? answer.json() : null)).catch(() => null);
     if (!past) continue;
     all.fill(past);
@@ -1347,8 +1403,8 @@ async function busy(button, work) {
   button.disabled = false;
 }
 
-async function wellAnswered(path) {
-  const answer = await get(path).catch(() => {
+async function wellAnswered(path, signal) {
+  const answer = await get(path, signal).catch(() => {
     throw new Error('The server does not answer.');
   });
   if (answer.ok) return answer;
@@ -1358,7 +1414,8 @@ async function wellAnswered(path) {
 
 async function download() {
   $('r-action').textContent = 'The server puts the bundle together …';
-  const answer = await wellAnswered('debug/bundle');
+  // However long that takes.
+  const answer = await wellAnswered('debug/bundle', null);
   const name = /filename="([^"]+)"/.exec(answer.headers.get('content-disposition') ?? '')?.[1] ?? 'sparkplug-bundle.tar.gz';
   const address = URL.createObjectURL(await answer.blob());
   const a = document.createElement('a');

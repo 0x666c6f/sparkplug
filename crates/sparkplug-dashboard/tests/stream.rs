@@ -127,6 +127,43 @@ async fn over_a_real_connection_too() {
     assert!(seen.len() < 36, "a backlog: {seen:?}");
 }
 
+/// Two minutes with four frames and one event a second, for a viewer that takes one of them every `ms`.
+#[tokio::test(start_paused = true)]
+async fn on_a_slow_line_frames_are_left_out_and_events_are_not_held_up() {
+    for ms in [300, 400, 700] {
+        let script = Script::new();
+        let server = InMemory::serve(&script, access(8), ROOM);
+        let mut v = server.view(URI).await;
+        v.expect("hello", Some(0)).await;
+        let source = script.clone();
+        tokio::spawn(async move {
+            for second in 1..=120 {
+                for _ in 0..4 {
+                    tokio::time::sleep(250 * MS).await;
+                    source.publish();
+                }
+                source.say("done", &second.to_string());
+            }
+        });
+        let since = tokio::time::Instant::now();
+        let (mut frames, mut events) = (vec![], 0);
+        while since.elapsed() < Duration::from_secs(110) {
+            tokio::time::sleep(ms * MS).await;
+            let got = v.next().await.unwrap();
+            let Some(seq) = got.id else {
+                events += 1;
+                assert_eq!(got.data, events.to_string(), "in order, and none is left out");
+                // The frame before the event has the number 4 * events: a newer one has not been let past.
+                assert!(frames.last() <= Some(&(4 * events)), "one every {ms} ms: event {events} came after frame {:?}", frames.last());
+                continue;
+            };
+            frames.push(seq);
+        }
+        assert!(events > 80 && frames.len() > 40, "one every {ms} ms: {events} events and {} frames", frames.len());
+        assert!(frames.windows(2).all(|w| w[0] < w[1]), "{frames:?}");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn whoever_has_missed_events_begins_again() {
     let script = Script::new();
@@ -268,14 +305,25 @@ async fn an_engine_that_is_over_ends_the_stream_however_it_becomes_known() {
         assert_eq!(v.expect("bye", None).await.data, bye);
         v.closed().await;
     }
-    // And if there is nobody left to say it.
-    let script = Script::new();
-    let server = InMemory::serve(&script, access(8), ROOM);
-    let mut v = server.view(URI).await;
-    v.expect("hello", Some(0)).await;
-    script.vanish();
-    assert_eq!(v.expect("bye", None).await.data, r#"{"reason":"stopped"}"#);
-    v.closed().await;
+    // And if there is nobody left to say it: then the last frame may.
+    for (last, bye) in [(None, r#"{"reason":"stopped"}"#), (Some("failed"), r#"{"reason":"failed"}"#)] {
+        let script = Script::new();
+        let server = InMemory::serve(&script, access(8), ROOM);
+        let mut v = server.view(URI).await;
+        v.expect("hello", Some(0)).await;
+        // By then a frame may come at once.
+        tokio::time::sleep(300 * MS).await;
+        if let Some(state) = last {
+            script.becomes(state);
+            script.publish();
+        }
+        script.vanish();
+        if last.is_some() {
+            v.expect("frame", Some(1)).await;
+        }
+        assert_eq!(v.expect("bye", None).await.data, bye);
+        v.closed().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
