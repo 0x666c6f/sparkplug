@@ -1,9 +1,12 @@
 //! The index over the vocabulary against the automaton, which is asked about every token.
 mod common;
+#[path = "common/wide.rs"]
+mod wide;
 
 use common::*;
 use serde_json::{json, Value as Schema};
 use sparkplug_grammar::*;
+use wide::wide;
 
 /// `GRAMMAR_FUZZ=n` tries n times as many schemas, and `GRAMMAR_SEED` others.
 fn setting(name: &str, default: usize) -> usize {
@@ -128,7 +131,7 @@ fn a_mask_has_exactly_the_tokens_that_can_follow() {
     let mut rng = Rng(7 + 1000 * setting("GRAMMAR_SEED", 0) as u64);
     let (mut states, mut free, mut limited) = (0, 0, 0);
     for round in 0..3000 * setting("GRAMMAR_FUZZ", 1) {
-        let schema = document(&mut rng);
+        let schema = if rng.one_in(12) { wide(&mut rng) } else { document(&mut rng) };
         let options = match round % 3 {
             0 => GrammarOptions::complete(),
             1 => GrammarOptions { max_depth: 3 + rng.below(3) as u16, ..GrammarOptions::canonical() },

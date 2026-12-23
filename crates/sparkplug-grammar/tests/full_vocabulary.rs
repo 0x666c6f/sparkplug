@@ -219,6 +219,40 @@ fn a_row_is_sampled_in_less_time_from_its_candidates() {
     assert!(from_them.0 < 2 * MILLISECOND && faster * from_them.0 < from_all.0, "{from_them:?}, and from all {from_all:?}");
 }
 
+/// Types with a member that is one of two large unions. A mask looks at each of the unions once, also where
+/// types with the one and with the other take turns.
+#[test]
+fn types_that_take_turns_cost_no_more_than_those_that_stand_together() {
+    const TYPES: usize = 400;
+    let (model, _alone) = alone();
+    let list = |item: &dyn Fn(usize) -> String| (0..TYPES).map(item).collect::<Vec<_>>().join(", ");
+    let grammar = |union_of: &dyn Fn(usize) -> usize| {
+        let types = list(&|i| {
+            let member = format!(r##"{{"$ref": "#/definitions/u{}"}}"##, union_of(i));
+            format!(r#"{{"type": "object", "properties": {{"v": {member}, "t{i}": {{}}}}, "required": ["v"]}}"#)
+        });
+        let union = |first: usize| list(&|i| format!(r#"{{"type": "array", "minItems": {}}}"#, 2 * i + first));
+        let schema = format!(r#"{{"anyOf": [{types}], "definitions": {{"u0": {{"anyOf": [{}]}}, "u1": {{"anyOf": [{}]}}}}}}"#, union(1), union(2));
+        Arc::new(Grammar::json_schema(&schema, &GrammarOptions::complete()).unwrap())
+    };
+    let grammars = [grammar(&|i| i % 2), grammar(&|i| 2 * i / TYPES)];
+    let mut mask = vec![0; model.index.words()];
+    // Before the member, and where an array that is too short for all of them could end.
+    for text in [r#"{"v": "#, r#"{"v": ["#] {
+        let mut times = [vec![], vec![]];
+        for _ in 0..9 {
+            for (grammar, times) in grammars.iter().zip(&mut times) {
+                let mut state = GrammarState::new(grammar);
+                assert!(state.advance(text.as_bytes()));
+                times.push(timed(|| model.index.mask(&mut state, &mut mask)).0);
+            }
+        }
+        let [by_turns, together] = times.map(|times| typical(times).0);
+        println!("after {text}: {by_turns:?} by turns, {together:?} together");
+        assert!(by_turns < 5 * together, "after {text}: {by_turns:?} by turns, {together:?} together");
+    }
+}
+
 #[test]
 fn setting_up_takes_no_time_that_a_request_would_notice() {
     let (model, _alone) = alone();

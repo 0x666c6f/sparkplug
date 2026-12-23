@@ -23,10 +23,15 @@ use crate::NONE;
 pub(crate) use bare::Bare;
 
 /// Words of a level before its threads: the level around it, what it is, how many threads it has, for an
-/// array the index of the item and for an object the last of its undeclared names, and the words of a thread:
-/// its leaf, the node of the value now being written and, for an object, the names left to use. These are as
-/// many words as the largest object of the level needs, so that all of its threads take the same.
-const HEADER: usize = 5;
+/// array the index of the item and for an object the last of its undeclared names, the words of a thread, and
+/// how many nodes are [listed](Grammar::list_nodes) behind the threads. A thread is its leaf, the node of the
+/// value now being written and, for an object, the names left to use. These are as many words as the largest
+/// object of the level needs, so that all of its threads take the same.
+const HEADER: usize = 6;
+/// The word of a level that counts the nodes behind its threads.
+const LISTED: usize = 5;
+/// Changes from one node to another, among the threads of a level, that are not worth a list.
+const FEW: usize = 8;
 const ROOT: u32 = 0;
 const ARRAY: u32 = 1;
 const OBJECT: u32 = 2;
@@ -155,6 +160,7 @@ struct Level {
     threads: usize,
     last: u32,
     stride: usize,
+    listed: usize,
 }
 
 impl Level {
@@ -164,6 +170,18 @@ impl Level {
 
     fn threads(self) -> impl Iterator<Item = usize> {
         (0..self.threads).map(move |i| self.thread(i))
+    }
+
+    /// The place of the nodes that are listed behind the threads.
+    fn list(&self) -> std::ops::Range<usize> {
+        let from = self.thread(self.threads);
+        from..from + self.listed
+    }
+
+    /// The places of the nodes that the threads expect: those that are listed, or one per thread.
+    fn nodes(self) -> impl Iterator<Item = usize> {
+        let (first, step, n) = if self.listed > 0 { (self.list().start, 1, self.listed) } else { (self.thread(0) + 1, self.stride, self.threads) };
+        (0..n).map(move |i| first + i * step)
     }
 
     /// The thread of a leaf of the container. The threads are in the order of their leaves.
@@ -181,6 +199,20 @@ impl Level {
     }
 }
 
+/// Puts the end of the heap in order, each of its words once.
+fn each_once(heap: &mut Vec<u32>, from: usize) {
+    heap[from..].sort_unstable();
+    let mut end = from;
+    for i in from..heap.len() {
+        let word = heap[i];
+        if end == from || heap[end - 1] != word {
+            heap[end] = word;
+            end += 1;
+        }
+    }
+    heap.truncate(end);
+}
+
 fn mix(hash: u64, char: u32) -> u64 {
     let h = (hash ^ (char as u64 + 1)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     h ^ h >> 29
@@ -189,7 +221,7 @@ fn mix(hash: u64, char: u32) -> u64 {
 impl Grammar {
     /// The state before the first byte. The heap must be empty.
     pub(crate) fn start(&self, heap: &mut Vec<u32>) -> Cursor {
-        heap.extend([NONE, ROOT, 1, 0, 2, NONE, self.root]);
+        heap.extend([NONE, ROOT, 1, 0, 2, 0, NONE, self.root]);
         let mut c = Cursor { at: At::Start, level: 0, depth: 0, space: 0 };
         if self.tagged.is_some() {
             let begins = self.open_container(heap, &mut c, TAGGED) && self.next_tag(heap, &mut c);
@@ -298,7 +330,8 @@ impl Grammar {
 
     fn level(&self, heap: &[u32], at: u32) -> Level {
         let words = &heap[at as usize..at as usize + HEADER];
-        Level { at: at as usize, around: words[0], kind: words[1], threads: words[2] as usize, last: words[3], stride: words[4] as usize }
+        let (threads, stride, listed) = (words[2] as usize, words[4] as usize, words[LISTED] as usize);
+        Level { at: at as usize, around: words[0], kind: words[1], threads, last: words[3], stride, listed }
     }
 
     /// Levels of containers that a value written now may add.
@@ -327,13 +360,44 @@ impl Grammar {
         &heap[t + 2..t + 2 + self.object_of(heap[t]).open.len()]
     }
 
-    /// The leaves that the value now being written may be. Threads that expect the same often
-    /// follow each other, and then its leaves come once.
-    fn expected<'h>(&'h self, heap: &'h [u32], level: u32) -> impl Iterator<Item = &'h Leaf> {
+    /// The nodes that the value now being written may conform to. Threads that expect the same often
+    /// follow each other, and then it comes once; where they do not, the nodes are [listed](Self::list_nodes).
+    fn nodes_expected<'h>(&'h self, heap: &'h [u32], level: u32) -> impl Iterator<Item = u32> + 'h {
         let mut last = NONE;
-        let nodes = self.level(heap, level).threads().map(|t| heap[t + 1]);
-        let nodes = nodes.filter(move |node| *node != NONE && std::mem::replace(&mut last, *node) != *node);
-        nodes.flat_map(|node| part(&self.leaves, self.nodes[node as usize].leaves))
+        let nodes = self.level(heap, level).nodes().map(|at| heap[at]);
+        nodes.filter(move |node| *node != NONE && std::mem::replace(&mut last, *node) != *node)
+    }
+
+    /// The leaves that the value now being written may be.
+    fn expected<'h>(&'h self, heap: &'h [u32], level: u32) -> impl Iterator<Item = &'h Leaf> {
+        self.nodes_expected(heap, level).flat_map(|node| part(&self.leaves, self.nodes[node as usize].leaves))
+    }
+
+    /// Ends a new level with the nodes that its threads expect, in order and each once, if some come again
+    /// and again among many threads. Every byte of the value asks what all of them allow, and a node can have as
+    /// many leaves as there are threads: asked once per thread they would take the time of both multiplied.
+    fn list_nodes(&self, heap: &mut Vec<u32>, at: usize) {
+        let level = self.level(heap, at as u32);
+        if level.threads <= FEW {
+            return;
+        }
+        let from = heap.len();
+        let mut last = NONE;
+        for t in level.threads() {
+            let node = heap[t + 1];
+            if node != NONE && std::mem::replace(&mut last, node) != node {
+                heap.push(node);
+            }
+        }
+        let changes = heap.len() - from;
+        if changes > FEW {
+            each_once(heap, from);
+        }
+        if heap.len() - from < changes {
+            heap[at + LISTED] = (heap.len() - from) as u32;
+        } else {
+            heap.truncate(from);
+        }
     }
 
     fn begin_value(&self, heap: &mut Vec<u32>, c: &mut Cursor, b: u8) -> bool {
@@ -419,17 +483,27 @@ impl Grammar {
     /// The value ends: keeps the threads for which it conforms.
     fn finish(&self, heap: &mut Vec<u32>, c: &mut Cursor, leaf_passes: impl Fn(&[u32], u32) -> bool) -> bool {
         let level = self.level(heap, c.level);
-        let at = heap.len();
+        let before = heap.len();
         let mut kept = 0;
         if level.threads == 1 {
             kept = self.passes(heap[level.thread(0) + 1], |leaf| leaf_passes(heap, leaf)) as usize;
         } else {
+            // What becomes of the nodes that are listed, in their order.
+            for i in level.list() {
+                let passes = self.passes(heap[i], |leaf| leaf_passes(heap, leaf));
+                heap.push(passes as u32);
+            }
+            let at = heap.len();
             heap.extend_from_within(level.at..level.at + HEADER);
             let mut last = (NONE, false);
             for t in level.threads() {
                 let node = heap[t + 1];
                 if node != last.0 {
-                    last = (node, self.passes(node, |leaf| leaf_passes(heap, leaf)));
+                    let passes = match heap[level.list()].binary_search(&node) {
+                        Ok(i) => heap[before + i] != 0,
+                        Err(_) => self.passes(node, |leaf| leaf_passes(heap, leaf)),
+                    };
+                    last = (node, passes);
                 }
                 if last.1 {
                     heap.extend_from_within(t..t + level.stride);
@@ -437,9 +511,10 @@ impl Grammar {
                 }
             }
             if kept == level.threads {
-                heap.truncate(at);
+                heap.truncate(before);
             } else {
-                heap[at + 2] = kept as u32;
+                // No value is being written now, so no node needs to be listed.
+                (heap[at + 2], heap[at + LISTED]) = (kept as u32, 0);
                 c.level = at as u32;
             }
         }
@@ -457,21 +532,15 @@ impl Grammar {
         // What the threads expect, in order and each once: two that expect the same share what
         // becomes of it. The leaves of nodes in order are in order.
         let nodes = heap.len();
-        for t in level.threads() {
-            heap.push(heap[t + 1]);
-        }
-        heap[nodes..].sort_unstable();
-        let mut at = nodes;
-        for i in nodes..heap.len() {
-            let node = heap[i];
-            if node != NONE && (at == nodes || heap[at - 1] != node) {
-                heap[at] = node;
-                at += 1;
+        for i in level.nodes() {
+            if heap[i] != NONE {
+                heap.push(heap[i]);
             }
         }
-        heap.truncate(at);
+        each_once(heap, nodes);
+        let at = heap.len();
         let name_words = if kind == ARRAY { 0 } else { heap[nodes..].iter().map(|node| self.nodes[*node as usize].name_words).max().unwrap_or(0) };
-        heap.extend([c.level, kind, 0, if kind == ARRAY { 0 } else { NONE }, 2 + name_words]);
+        heap.extend([c.level, kind, 0, if kind == ARRAY { 0 } else { NONE }, 2 + name_words, 0]);
         let mut threads = 0;
         for i in nodes..at {
             let (from, to) = self.nodes[heap[i] as usize].leaves;
@@ -497,6 +566,9 @@ impl Grammar {
             }
         }
         heap[at + 2] = threads;
+        if kind == ARRAY {
+            self.list_nodes(heap, at);
+        }
         c.at = if kind == ARRAY { At::FirstItem } else { At::FirstName };
         c.level = at as u32;
         c.depth += 1;
@@ -545,7 +617,7 @@ impl Grammar {
         c.at = At::Item;
         let at = heap.len();
         let index = level.last + 1;
-        heap.extend([level.around, ARRAY, 0, index, level.stride as u32]);
+        heap.extend([level.around, ARRAY, 0, index, level.stride as u32, 0]);
         let mut threads = 0;
         for t in level.threads() {
             let leaf = heap[t];
@@ -556,6 +628,7 @@ impl Grammar {
             }
         }
         heap[at + 2] = threads;
+        self.list_nodes(heap, at);
         c.level = at as u32;
         threads > 0
     }
@@ -591,7 +664,7 @@ impl Grammar {
             heap.extend([level.last, text.hash as u32, (text.hash >> 32) as u32, text.count]);
         }
         let at = heap.len();
-        heap.extend([level.around, level.kind, 0, names, level.stride as u32]);
+        heap.extend([level.around, level.kind, 0, names, level.stride as u32, 0]);
         let mut threads = 0;
         for t in level.threads() {
             let leaf = heap[t];
@@ -623,6 +696,7 @@ impl Grammar {
             threads += 1;
         }
         heap[at + 2] = threads;
+        self.list_nodes(heap, at);
         c.level = at as u32;
         c.at = At::Colon;
         threads > 0
@@ -752,7 +826,7 @@ impl Grammar {
                     end += NAME;
                 }
             }
-            let len = HEADER + level.threads * level.stride;
+            let len = level.list().end - level.at;
             heap.copy_within(at as usize..at as usize + len, end);
             heap[end] = around;
             heap[end + 3] = names;

@@ -6,6 +6,8 @@ mod common;
 mod finisher;
 #[path = "common/later.rs"]
 mod later;
+#[path = "common/wide.rs"]
+mod wide;
 
 use common::*;
 use finisher::*;
@@ -13,6 +15,17 @@ use later::later;
 use serde_json::Value as Schema;
 use sparkplug_grammar::*;
 use std::sync::Arc;
+use wide::wide;
+
+/// What the schemas are made of.
+#[derive(Clone, Copy, PartialEq)]
+enum Words {
+    Draft7,
+    /// [`later`] ones as well.
+    Later,
+    /// Unions of [many types](wide).
+    Wide,
+}
 
 struct Case {
     schema: Schema,
@@ -22,22 +35,21 @@ struct Case {
     rng: Rng,
 }
 
-/// Random schemas that have a grammar, in the words of Draft 7 or in [`later`] ones as well. Some have
-/// none: no value conforms, or a reference goes in circles. `GRAMMAR_FUZZ=n` tries n times as many, and
-/// `GRAMMAR_SEED` others.
-fn schemas(seed: u64, count: usize, is_later: bool) -> impl Iterator<Item = Case> {
+/// Random schemas that have a grammar. Some have none: no value conforms, or a reference goes in circles.
+/// `GRAMMAR_FUZZ=n` tries n times as many, and `GRAMMAR_SEED` others.
+fn schemas(seed: u64, count: usize, words: Words) -> impl Iterator<Item = Case> {
     let number = |name: &str| std::env::var(name).ok().map(|v| v.parse::<u64>().expect("a number"));
     let count = count * number("GRAMMAR_FUZZ").unwrap_or(1) as usize;
     let mut rng = Rng(seed + 1000 * number("GRAMMAR_SEED").unwrap_or(0));
     let mut refused = 0;
     std::iter::from_fn(move || loop {
-        let like = document(&mut rng);
-        let schema = if is_later { later(&mut rng, &like) } else { like.clone() };
+        let like = if words == Words::Wide { wide(&mut rng) } else { document(&mut rng) };
+        let schema = if words == Words::Later { later(&mut rng, &like) } else { like.clone() };
         match Grammar::json_schema(&schema.to_string(), &GrammarOptions::complete()) {
             Ok(grammar) => return Some(Case { schema, like, grammar: Arc::new(grammar), rng: Rng(rng.next()) }),
             Err(SchemaError { reason: Reason::Unsatisfiable | Reason::Circular | Reason::TooComplex, .. }) => refused += 1,
             // Names may have to conform to the root, which can be a text of some length.
-            Err(SchemaError { reason: Reason::Unsupported(word), .. }) if is_later && word == "propertyNames" => refused += 1,
+            Err(SchemaError { reason: Reason::Unsupported(word), .. }) if words == Words::Later && word == "propertyNames" => refused += 1,
             Err(e) => panic!("{e}: {schema}"),
         }
         assert!(refused < 20 * count + 1000);
@@ -45,7 +57,8 @@ fn schemas(seed: u64, count: usize, is_later: bool) -> impl Iterator<Item = Case
     .take(count)
 }
 
-fn are_accepted_if_and_only_if_their_values_conform(cases: impl Iterator<Item = Case>) {
+/// Some of the texts are accepted and some are not, at least so many of each.
+fn are_accepted_if_and_only_if_their_values_conform(cases: impl Iterator<Item = Case>, least: usize) {
     let (mut accepted, mut refused) = (0, 0);
     for Case { schema, like, grammar, mut rng } in cases {
         let start = GrammarState::new(&grammar);
@@ -78,17 +91,22 @@ fn are_accepted_if_and_only_if_their_values_conform(cases: impl Iterator<Item = 
         }
     }
     println!("{accepted} texts accepted, {refused} refused");
-    assert!(accepted > 20_000 && refused > 20_000, "accepted {accepted}, refused {refused}");
+    assert!(accepted > least && refused > least, "accepted {accepted}, refused {refused}");
 }
 
 #[test]
 fn a_text_is_accepted_if_and_only_if_its_value_conforms() {
-    are_accepted_if_and_only_if_their_values_conform(schemas(1, 3000, false));
+    are_accepted_if_and_only_if_their_values_conform(schemas(1, 3000, Words::Draft7), 20_000);
 }
 
 #[test]
 fn a_text_is_accepted_if_and_only_if_its_value_conforms_to_later_words() {
-    are_accepted_if_and_only_if_their_values_conform(schemas(3, 3000, true));
+    are_accepted_if_and_only_if_their_values_conform(schemas(3, 3000, Words::Later), 20_000);
+}
+
+#[test]
+fn a_text_is_accepted_if_and_only_if_its_value_conforms_to_one_of_many_types() {
+    are_accepted_if_and_only_if_their_values_conform(schemas(5, 800, Words::Wide), 4000);
 }
 
 /// Writes at random what the grammar allows, and then what ends the text. The error is a text
@@ -114,7 +132,8 @@ fn walk(schema: &Schema, state: &mut GrammarState, rng: &mut Rng, freely: usize)
     Finisher::new(schema, state, text, b"").finish()
 }
 
-fn end_in_conforming_values(cases: impl Iterator<Item = Case>) {
+/// At least so many texts are written, and of so many at most one cannot be ended.
+fn end_in_conforming_values(cases: impl Iterator<Item = Case>, least: usize, stuck_one_in: usize) {
     let (mut walks, mut stuck) = (0, 0);
     for (i, Case { schema, mut rng, .. }) in cases.enumerate() {
         let max_depth = 3 + rng.below(3) as u16;
@@ -144,15 +163,21 @@ fn end_in_conforming_values(cases: impl Iterator<Item = Case>) {
         }
     }
     println!("{walks} texts written by the grammar, {stuck} that could not be ended");
-    assert!(walks > 8000 && stuck < walks / 50, "{walks} walks, {stuck} stuck");
+    assert!(walks > least && stuck < walks / stuck_one_in, "{walks} walks, {stuck} stuck");
 }
 
 #[test]
 fn whatever_the_grammar_allows_ends_in_a_conforming_value() {
-    end_in_conforming_values(schemas(2, 1500, false));
+    end_in_conforming_values(schemas(2, 1500, Words::Draft7), 8000, 50);
 }
 
 #[test]
 fn whatever_the_grammar_allows_ends_in_a_value_that_conforms_to_later_words() {
-    end_in_conforming_values(schemas(4, 1500, true));
+    end_in_conforming_values(schemas(4, 1500, Words::Later), 8000, 50);
+}
+
+#[test]
+fn whatever_the_grammar_allows_ends_in_a_value_that_conforms_to_one_of_many_types() {
+    // Of a `oneOf` with so many branches it is often not known which one it is.
+    end_in_conforming_values(schemas(6, 300, Words::Wide), 1000, 10);
 }
