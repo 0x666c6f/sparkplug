@@ -16,6 +16,10 @@ pub const ALIGN_TILE: u64 = 128;
 pub const ALIGN_TENSOR: u64 = 4096;
 pub const ALIGN_SECTION: u64 = 2 * 1024 * 1024;
 
+/// The longest index region that a reader takes and a converter writes. It is read, and hashed, before anything
+/// in it can be trusted. The reference artifact's has 37 MB, nearly all of them the tokenizer.
+pub const MAX_INDEX_BYTES: u64 = 1 << 30;
+
 pub const FLAG_HAS_MTP: u64 = 1;
 pub const FLAG_HAS_Q2_SCREEN: u64 = 2;
 pub const FLAG_HAS_TOKTAB: u64 = 4;
@@ -183,6 +187,10 @@ impl FileFooter {
         if crc32c(&b[..20]) != u32_at(b, 20) {
             return Err(FormatError::Checksum("footer_crc32c".into()));
         }
+        // The CRC does not cover them, and no padding begins before the record ends.
+        if b[56..FOOTER_BYTES].iter().any(|&x| x != 0) {
+            return Err(FormatError::Invalid("non-zero reserved footer bytes".into()));
+        }
         Ok(FileFooter { file_bytes: u64_at(b, 8), header_crc32c: u32_at(b, 16), payload_blake3: b[24..56].try_into().unwrap() })
     }
 }
@@ -223,6 +231,10 @@ mod tests {
         let b = f.encode();
         assert_eq!(&b[0..8], b"SPLUGEND");
         assert_eq!(FileFooter::decode(&b).unwrap(), f);
-        assert!(b[56..].iter().all(|&x| x == 0));
+        for at in 56..FOOTER_BYTES {
+            let mut b = b;
+            b[at] = 1;
+            assert_eq!(FileFooter::decode(&b), Err(FormatError::Invalid("non-zero reserved footer bytes".into())), "byte {at}");
+        }
     }
 }

@@ -87,6 +87,9 @@ impl ImageBuilder {
     pub fn build(&self) -> Result<Vec<u8>, FormatError> {
         let page = ALIGN_TENSOR;
         let n_sections = self.meta.len() + self.sections.len();
+        if n_sections > usize::from(u16::MAX) + 1 {
+            return Err(FormatError::Invalid(format!("{n_sections} sections, and a tensor names one of 65,536")));
+        }
         let n_tensors: usize = self.sections.iter().map(|s| s.tensors.len()).sum();
         let section_table_offset = page;
         let tensor_table_offset = section_table_offset + 64 * n_sections as u64;
@@ -102,10 +105,12 @@ impl ImageBuilder {
         if strings.is_empty() {
             strings.push(0);
         }
-        let mut at = up(string_table_offset + strings.len() as u64, page);
+        let mut index_used_bytes = string_table_offset + strings.len() as u64;
+        let mut at = up(index_used_bytes, page);
         let mut meta_at = Vec::new();
         for (_, blob) in &self.meta {
             meta_at.push(at);
+            index_used_bytes = at + blob.len() as u64;
             at = up(at + blob.len().max(1) as u64, page);
         }
         let payload_offset = up(at, ALIGN_SECTION);
@@ -195,7 +200,7 @@ impl ImageBuilder {
             string_table_offset,
             string_table_bytes: strings.len() as u64,
             payload_offset,
-            index_used_bytes: at - page,
+            index_used_bytes,
             align_tile: ALIGN_TILE as u32,
             align_tensor: ALIGN_TENSOR as u32,
             align_section: ALIGN_SECTION as u32,
@@ -272,6 +277,8 @@ mod tests {
         assert_eq!(t.desc.crc32c, crc32c(t.host));
         let a = s.artifact();
         assert_eq!(a.header.payload_offset % ALIGN_SECTION, 0);
+        let params = a.meta_section(MetaKind::Params).unwrap();
+        assert_eq!(a.header.index_used_bytes, params.offset + params.bytes, "the end of the last metadata blob (§3.1)");
         assert!(a.sections.iter().filter(|x| !x.kind().unwrap().is_meta()).all(|x| x.offset % ALIGN_SECTION == 0));
         assert!(s.tensors().iter().all(|t| t.offset % ALIGN_TENSOR == 0));
     }
@@ -289,5 +296,16 @@ mod tests {
         b.tensor(ex, e, vec![0; 8192]).unwrap();
         assert!(matches!(MemStore::from_bytes(&b.build().unwrap()), Err(FormatError::Invalid(_))));
         assert!(b.tensor(ex, desc("x", 1, 0, 1, &[2], 4), vec![0; 3]).is_err());
+    }
+
+    /// The tensors of the last one named the first: a descriptor has 16 bits for its section.
+    #[test]
+    fn more_sections_than_a_descriptor_can_name_are_refused() {
+        let mut b = ImageBuilder::new(ArchId::NEMOCHONK_NANO, RecipeId::MXFP4);
+        b.meta(SectionKind::MetaParams, b"{}".to_vec()).unwrap();
+        for i in 0..1 << 16 {
+            b.section(SectionKind::Experts, i, 0).unwrap();
+        }
+        assert!(matches!(b.build(), Err(FormatError::Invalid(m)) if m.starts_with("65537 sections")));
     }
 }
