@@ -196,6 +196,94 @@ fn a_page_gets_the_series_from_here_once() {
     assert!(once.starts_with("sparkplug_active_requests 1\n# HELP ") && once.ends_with("\nsparkplug_memory_pressure_ratio 0\n"), "{once}");
 }
 
+/// A model whose weights nobody has listed has no series for them, and the others are still there once. And whatever the page ends with,
+/// its last sample stays what it was.
+#[test]
+fn a_page_gets_them_once_without_weights_and_after_an_unfinished_line() {
+    let ours = "# TYPE sparkplug_memory_pressure_ratio gauge\nsparkplug_memory_pressure_ratio 0\n";
+    let series = Series { weights: String::new(), text: Mutex::new(ours.into()) };
+    let mut page = "sparkplug_active_requests 1".to_string();
+    series.complete(&mut page);
+    series.complete(&mut page);
+    assert_eq!(page, format!("sparkplug_active_requests 1\n{ours}"));
+    // Nothing else is on it.
+    let mut page = String::new();
+    series.complete(&mut page);
+    series.complete(&mut page);
+    assert_eq!(page, ours);
+}
+
+/// Some source of `/metrics` panics whenever it is asked. Whoever watches sees the engine all the same.
+#[test]
+fn a_page_that_panics_does_not_end_the_live_numbers() {
+    let engine = Arc::new(engine());
+    let mut src = sources(&engine);
+    let (tell, asked) = channel();
+    src.exposition = Box::new(move |out| {
+        out.push_str("sparkplug_half_a_page 1\n");
+        let _ = tell.send(());
+        std::panic::resume_unwind(Box::new("a source of the page")); // as a panic does, without its message
+    });
+    let live = Live::with(quick(), src, None, None).unwrap();
+    asked.recv_timeout(Duration::from_secs(20)).unwrap();
+    let mut viewer = live.subscribe();
+    let first = next_frame(&mut viewer).seq;
+    engine.submit(request(1, 40, 8)).unwrap().collect_blocking();
+    let frame = until("the request in a frame", || Some(next_frame(&mut viewer)).filter(|f| f.decode.tokens_total == 8));
+    assert!(frame.seq > first);
+    let mut page = String::new();
+    live.metrics(&mut page);
+    assert!(page.contains("# TYPE sparkplug_anomaly_active ") && serde_json::from_str::<Snapshot>(&live.snapshot()).unwrap().series.is_empty());
+}
+
+/// Viewers that come and go, streams that are watched, and every page, from several threads at once while requests run.
+#[test]
+fn whoever_asks_disturbs_nobody_else() {
+    let engine = Arc::new(engine());
+    let (live, served) = wired(&engine, quick());
+    std::thread::scope(|threads| {
+        for t in 0..4 {
+            let (live, served, engine) = (&live, &served, &engine);
+            threads.spawn(move || {
+                for i in 0..12 {
+                    let viewer = live.subscribe();
+                    let mut watch = live.token_watch(t);
+                    watch.tokens(&[i; 200]);
+                    engine.submit(request(100 * t as u32 + i, 30, 4)).unwrap().collect_blocking();
+                    let s: Snapshot = serde_json::from_str(&live.snapshot()).unwrap();
+                    assert!(s.recent.len() <= 48 && live.shared.viewers.load(SeqCst) >= 1);
+                    for page in [live.requests(), live.ledger(), live.rules(), live.history(Resolution::Second).to_string()] {
+                        serde_json::from_str::<Value>(&page).unwrap();
+                    }
+                    assert!(read(served).contains("# TYPE sparkplug_weights_component_bytes "));
+                    drop(viewer);
+                }
+            });
+        }
+    });
+    until("all of them in the table", || (live.shared.sampler().requests().1.len() == 48).then_some(()));
+    let mut watched = vec![(0, 0)];
+    live.shared.verdicts.of_now(&mut watched);
+    assert_eq!((live.shared.viewers.load(SeqCst), watched), (0, vec![]));
+    drop(live);
+    assert_eq!(Arc::strong_count(&engine), 1);
+}
+
+/// A viewer that reads nothing holds up neither the thread nor the others. It hears that it has missed something, and then the last 256.
+#[test]
+fn a_viewer_that_does_not_read_holds_up_nobody() {
+    let engine = Arc::new(engine());
+    let live = Live::with(quick(), sources(&engine), None, None).unwrap();
+    let (mut slow, mut quick) = (live.subscribe(), live.subscribe());
+    let first = next_frame(&mut quick).seq;
+    (0..300).for_each(|i| live.shared.tell("test", &i));
+    until("ten more frames", || (next_frame(&mut quick).seq >= first + 10).then_some(()));
+    assert!(matches!(slow.events.try_recv(), Err(broadcast::error::TryRecvError::Lagged(n)) if n >= 44));
+    let heard: Vec<Event> = std::iter::from_fn(|| slow.events.try_recv().ok()).collect();
+    assert_eq!(heard.iter().rfind(|e| e.name == "test").map(|e| &*e.data), Some("299"));
+    assert!(heard.len() <= 256 && next_frame(&mut slow).seq >= first + 10, "of the frames it gets the newest");
+}
+
 /// Whoever reads `/metrics` may hold a [`Live`] for that time. If it is the last one, the thread drops it, and must not wait for itself.
 #[test]
 fn the_thread_ends_when_it_holds_the_last_live_itself() {

@@ -5,6 +5,7 @@ use sparkplug_core::engine::{EngineConfig, ModelInfo};
 use sparkplug_core::weights::TensorDesc;
 use sparkplug_core::StateGeometry;
 
+use crate::rates::SECOND;
 use crate::schema::{EngineFacts, Integrity, MoeFacts, WeightPart, Weights};
 
 /// Memory bandwidth of a GB10: of the data sheet, and the most that a program has read on one.
@@ -192,7 +193,7 @@ impl StepModel {
         let moe = facts.moe.as_ref();
         let drafter_scans = (drafter > 0 && geometry.kv_layers > 1) as u64;
         StepModel {
-            dense: weights.bytes - special.iter().sum::<u64>() + if screen > 0 { screen } else { head },
+            dense: weights.bytes.saturating_sub(special.iter().sum()) + if screen > 0 { screen } else { head },
             blocks: moe.map_or(0, |m| m.blocks.len() as u64),
             expert: moe.map_or(0, |m| m.expert_bytes),
             routing: Routing::of(&facts.arch),
@@ -209,6 +210,18 @@ impl StepModel {
     /// Bytes that a program reads of all positions: they grow with the context.
     pub fn keys(&self, p: &Program) -> u64 {
         (self.scans + p.drafts as u64 * self.drafter_scans) * self.key * p.positions
+    }
+
+    /// The part of a program's `took` microseconds that the length of its contexts explains, where the memory gives `per_s` bytes a
+    /// second. Where nobody knows that, every byte that the program reads counts as read at the same speed.
+    pub fn context_us(&self, p: &Program, took: u64, per_s: Option<f64>) -> u32 {
+        let keys = self.keys(p);
+        let us = match per_s {
+            Some(per_s) => keys as f64 / per_s * SECOND as f64,
+            // Without the experts if they are unknown: that is rather too much for the context than a warning about nothing.
+            None => took as f64 * keys as f64 / self.bytes(p).unwrap_or(self.dense + keys).max(1) as f64,
+        };
+        us as u32
     }
 
     /// `None` for a model with experts whose routers nobody has watched.

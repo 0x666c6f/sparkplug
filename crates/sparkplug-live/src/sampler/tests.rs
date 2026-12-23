@@ -1,9 +1,11 @@
 //! The sampler on an engine that is made up, second by second, and on the reference backend.
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sparkplug_core::engine::{Engine, Generation};
+use sparkplug_core::telemetry::{Span, SpanKind, StepShapeWord};
 
 use super::*;
 use crate::host::Host;
@@ -347,6 +349,72 @@ fn without_an_index_long_contexts_are_not_slow_steps_either() {
     assert_eq!(b.opened, Vec::<String>::new());
 }
 
+/// How fast a context is read is an estimate, and for most machines nobody has made one. Contexts that are read more slowly than that,
+/// or faster, are no fault, and leave no wrong measure behind for short ones.
+#[test]
+fn a_context_may_be_read_slower_or_faster_than_expected() {
+    const ROW: u32 = 204_800;
+    for (expected, real) in [(Some(233), 140), (Some(233), 203), (Some(233), 268), (None, 150), (None, 233), (None, 3_000)] {
+        let mut b = Bench::new();
+        let geometry =
+            sparkplug_core::StateGeometry { kv_layers: 1, kv_row_bytes: ROW, index_key_bytes: 0, recurrent_bytes: 0, checkpoint_grid: 64, ring_entries: 0 };
+        b.s.model = StepModel::new(&EngineFacts { moe: None, ..facts() }, &weights(), &geometry);
+        b.s.facts.sustained_bytes_per_s = expected.map(|gb: u32| gb as f64 * 1e9);
+        let answers = |b: &mut Bench, seconds: u64, prompt: u32, times: u64| {
+            while b.fake.streams() > 0 {
+                b.fake.end(0, "stop");
+            }
+            let mut position = prompt as u64;
+            b.run(seconds, SECOND, &mut |f| {
+                while f.streams() < 8 {
+                    f.begin(prompt, 100_000);
+                }
+                f.round(1, |_, _| times * (20_000 + ROW as u64 * 8 * position / (real * 1_000)));
+                position += 1;
+            });
+            assert!(!b.s.steps.paces().is_empty(), "they run often enough to be judged");
+            b.opened.clone()
+        };
+        for (seconds, prompt) in [(20, 100), (90, 10_000), (30, 100)] {
+            assert_eq!(answers(&mut b, seconds, prompt, 1), Vec::<String>::new(), "expected {expected:?}, real {real}, {prompt} tokens");
+        }
+        assert_eq!(answers(&mut b, 20, 100, 2), ["step_slow"], "expected {expected:?}, real {real}: twice as long is a fault");
+    }
+}
+
+/// The time that a step took is measured against many others, and not against the one before it.
+#[test]
+fn a_shape_that_has_hardly_run_has_no_usual_time() {
+    let mut b = Bench::new();
+    (0..8).for_each(|_| _ = b.fake.begin(100, 100_000));
+    let steps = |b: &mut Bench, n: usize, us: u64| {
+        (0..n).for_each(|_| b.fake.round(2, |_, _| us));
+        b.run(3, SECOND, &mut |f| f.rest(SECOND));
+        b.opened.clone()
+    };
+    steps(&mut b, 4, 10_000);
+    assert_eq!(steps(&mut b, 1, 50_000), Vec::<String>::new(), "three programs of eight streams are no measure");
+    steps(&mut b, 16, 10_000);
+    assert_eq!(steps(&mut b, 1, 50_000), ["step_stall"]);
+}
+
+/// The whole process may stand still, in a container that is paused or under a debugger. Nobody was there to see the engine do nothing.
+#[test]
+fn an_engine_is_not_stuck_because_the_whole_process_stood_still() {
+    let mut b = Bench::new();
+    let pause = |b: &mut Bench| b.tick(b.now + 60 * SECOND, &mut |f| f.rest(SECOND));
+    b.run(20, 250_000, &mut busy(2));
+    pause(&mut b);
+    b.run(5, 250_000, &mut busy(2));
+    assert_eq!(b.opened, Vec::<String>::new());
+    // This time it does not go on afterwards.
+    pause(&mut b);
+    b.run(6, SECOND, &mut |f| f.rest(SECOND));
+    assert_eq!(b.opened, Vec::<String>::new());
+    b.run(3, SECOND, &mut |f| f.rest(SECOND));
+    assert_eq!(b.opened, ["engine_stuck"]);
+}
+
 /// Whoever asks for one request gets the row that the frame has.
 #[test]
 fn the_page_of_a_request_and_the_table_say_the_same() {
@@ -409,6 +477,43 @@ fn a_series_that_is_missing_for_once_raises_no_alarm() {
     b.input.page = Some(of(8, 2));
     b.run(2, SECOND, &mut |f| f.rest(SECOND));
     assert_eq!(b.opened, ["head_screen_wrong"]);
+}
+
+/// The first pages may be empty, or have no series but our own. What the totals are then found to be has not just happened.
+#[test]
+fn totals_that_nobody_knew_before_have_not_risen() {
+    let mut b = Bench::new();
+    let mut read = |page: &str| {
+        b.input.page = Some(page.into());
+        b.run(2, SECOND, &mut |f| f.rest(SECOND));
+        (b.opened.clone(), b.s.is_open(Kind::HeadScreenWrong))
+    };
+    let old = "sparkplug_head_audit_disagreements_total 7\nsparkplug_panics_total{where=\"http\"} 2\nsparkplug_telemetry_records_dropped_total 9\n";
+    for page in ["", "sparkplug_memory_pressure_ratio 0\n", old] {
+        assert_eq!(read(page), (vec![], false), "{page}");
+    }
+    // One that is missing beside the others has counted nothing yet.
+    assert_eq!(read(&format!("{old}sparkplug_streams_stalled_total 1\n")).0, ["stream_stalled"]);
+    assert_eq!(read(&old.replace("total 7", "total 8")), (vec!["stream_stalled".into(), "head_screen_wrong".into()], true));
+}
+
+/// Whoever lists the weights, the files and the machine may be wrong. That gives odd figures, and no server that does not start.
+#[test]
+fn facts_that_contradict_each_other_break_nothing() {
+    let mut b = Bench::new();
+    let mut plan = stock_plan(Fake::SLOTS);
+    plan.files.push(crate::FileRow { id: "artifact_cache".into(), path: "/nowhere".into(), range: std::ops::Range { start: 9, end: 3 } });
+    let facts = EngineFacts { peak_bytes_per_s: Some(0.0), sustained_bytes_per_s: Some(f64::NAN), ..b.s.facts.clone() };
+    let table = WeightPart { component: "ngram_table".into(), block: None, format: "INT8".into(), tensors: 1, bytes: 1 << 40 };
+    let weights = Weights { bytes: 1, parts: weights().parts.into_iter().chain([table]).collect(), ..weights() };
+    b.s = Sampler::new(Fixed { facts, weights, plan, records: true, epoch_unix_us: EPOCH });
+    b.run(30, SECOND, &mut busy(4));
+    let f = b.s.frame();
+    let row = |id: &str| f.memory.rows.iter().find(|r| r.id == id).map(|r| (r.reserved_bytes, r.used_bytes));
+    assert_eq!((row("artifact_cache"), row("weights").unwrap().1), (Some((0, None)), Some(0)));
+    let w = f.bandwidth.unwrap();
+    assert!(w.of_peak.is_none() && w.bytes_per_s.is_finite() && w.step_bytes > 0, "{w:?}");
+    assert_eq!(b.opened, Vec::<String>::new());
 }
 
 /// The column goes on where the frames' own figure does: tokens per second, however long the sampler was away.
@@ -625,6 +730,134 @@ fn live_tokens_are_those_of_the_records_and_no_row_stays_open() {
     }
 }
 
+/// The engine's log may end a request before its last spans are read, and steps may be lost at any time. Every token counts once all the
+/// same, and every row ends with as many as its request had.
+#[test]
+fn every_token_counts_once_whatever_is_lost_and_whoever_ends_a_request() {
+    let mut early = 0;
+    for seed in 1..=10u64 {
+        let (mut b, mut dice) = (Bench::new(), Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+        b.fake.dice = Dice(seed);
+        let (mut tokens, mut came, mut ended) = (BTreeMap::new(), 0, false);
+        while b.now < 45 * SECOND {
+            // The engine is always ahead of its reader. After 40 seconds nobody asks for anything more, and the reader catches up.
+            let (before, now) = (b.now, b.now + 1 + dice.roll(600_000));
+            while b.fake.now < now + SECOND {
+                if b.now < 40 * SECOND {
+                    while b.fake.streams() < 4 {
+                        let (prompt, answer) = (100 + b.fake.dice.roll(300) as u32, 1 + b.fake.dice.roll(60) as u32);
+                        b.fake.begin(prompt, answer);
+                    }
+                    b.fake.round(2, took);
+                } else {
+                    while b.fake.streams() > 0 {
+                        b.fake.end(0, "cancelled");
+                    }
+                    (ended, _) = (true, b.fake.rest(SECOND));
+                }
+            }
+            b.fake.until(now, &mut b.input.events);
+            for e in &b.input.events {
+                match e.what {
+                    What::Submitted { .. } => came += 1,
+                    What::Finished { tokens: n, .. } => _ = tokens.insert(e.request, n),
+                    _ => {}
+                }
+            }
+            let all = b.input.events.len();
+            if dice.roll(2) == 0 {
+                b.input.events.retain(|e| !matches!(e.what, What::Step(_)) || dice.roll(3) > 0);
+            }
+            b.input.lost = (all - b.input.events.len()) as u64;
+            // The engine is asked for its requests a moment after its spans were read, and some have come and gone since.
+            let asked = now + dice.roll(300_000);
+            let since = || b.fake.events.iter().take_while(|e| e.end <= asked);
+            let over: Vec<u64> = since().filter(|e| matches!(e.what, What::Finished { .. })).map(|e| e.request).collect();
+            let new = since().filter(|e| matches!(e.what, What::Submitted { .. })).count();
+            b.input.sensed.active = (came + new - tokens.len() - over.len()) as u32;
+            b.input.second = now / SECOND != before / SECOND;
+            (b.now, b.input.unix_ms) = (now, (EPOCH + now) / 1000);
+            let ending = |id: u64| (over.contains(&id) || tokens.contains_key(&id)).then_some(Some("length"));
+            b.s.tick(now, &mut b.input, &ending);
+            early += b.s.table.recent().filter(|r| over.contains(&r.id)).count();
+        }
+        assert!(ended && tokens.len() > 100, "{} requests", tokens.len());
+        assert_eq!((b.s.table.rows(), b.s.frame().decode.tokens_total), (0, b.fake.written), "seed {seed}");
+        for r in b.s.table.recent() {
+            assert_eq!(r.output_tokens, tokens[&r.id], "request {} of seed {seed}", r.id);
+        }
+    }
+    assert!(early > 10, "the log was ahead of the spans {early} times");
+}
+
+/// Spans with any arguments in any order, losses, a log that says anything, and pages that are cut anywhere: the numbers may be odd then,
+/// but they are numbers, and whoever reads a page can read it.
+#[test]
+fn whatever_is_recorded_every_page_can_be_read() {
+    const KINDS: [SpanKind; 9] = {
+        use SpanKind::*;
+        [QueueWait, Restore, PrefillChunk, FirstToken, DecodeStep, BatchStep, TraceParent, Submitted, Finished]
+    };
+    const ODD: [u64; 10] = [0, 1, 2, 5, 64, 4_096, 131_072, u32::MAX as u64, u64::MAX - 1, u64::MAX];
+    const LINES: [&str; 12] = [
+        "sparkplug_build_info{version=\"é\\\"\\n\",git_sha=\"\"} 1",
+        "sparkplug_decode_tokens_total 1e300",
+        "sparkplug_prefill_rows_total -5",
+        "sparkplug_prompt_tokens_cached_total NaN",
+        "sparkplug_ram_tier_budget_bytes 1e300",
+        "sparkplug_ram_tier_used_bytes -1e300",
+        "sparkplug_ssd_prefix_cache_budget_bytes 9e18",
+        "sparkplug_weight_scrub_mismatches_total 1e12",
+        "sparkplug_weight_scrub_last_pass_timestamp_seconds 1e300",
+        "sparkplug_head_audit_disagreements_total 1e300",
+        "sparkplug_panics_total{where=\"é\"} +Inf",
+        "# TYPE é \u{fffd}",
+    ];
+    for seed in 1..=12u64 {
+        let (mut b, mut dice) = (Bench::new(), Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+        let mut now = 0;
+        for _ in 0..150 {
+            now += [1, 5_000, 250_000, SECOND, 3 * SECOND, 90 * SECOND][dice.roll(6) as usize];
+            b.input.events.clear();
+            for _ in 0..dice.roll(60) {
+                let mut args = [0; 4].map(|_: u64| ODD[dice.roll(10) as usize]);
+                if dice.roll(2) == 0 {
+                    args[1] = StepShapeWord { batch: dice.roll(18) as u8, graph_batch: 1, k: 1, rows: 2, n_emit: dice.roll(3) as u8, n_acc: 1 }.pack();
+                }
+                let (start_us, dur_us) = (now - dice.roll(now.min(2 * SECOND) + 1), [0, 1, 18_000, 3 * SECOND][dice.roll(4) as usize]);
+                let (kind, mode, slot) = (KINDS[dice.roll(9) as usize], dice.roll(5) as u8, [0, 1, 15, 16, u32::MAX][dice.roll(5) as usize]);
+                b.input.events.extend(crate::events::event(&Span { kind, mode, slot, request: dice.roll(40), start_us, dur_us, args }));
+            }
+            b.input.lost = if dice.roll(5) == 0 { dice.roll(1_000) } else { 0 };
+            b.input.page = (dice.roll(3) == 0).then(|| {
+                let mut page: String = (0..dice.roll(9)).map(|_| LINES[dice.roll(12) as usize].to_string() + "\n").collect();
+                let cut = dice.roll(page.len() as u64 + 1) as usize;
+                page.truncate((0..=cut).rev().find(|i| page.is_char_boundary(*i)).unwrap_or(0));
+                page
+            });
+            b.input.second = dice.roll(3) > 0;
+            (b.input.sensed.active, b.input.sensed.queued, b.input.sensed.leased) = (dice.roll(9) as u32, dice.roll(9) as u32, dice.roll(99) as u32);
+            b.input.sensed.verdicts = (0..dice.roll(3)).map(|_| (dice.roll(40), dice.roll(8) as u8)).collect();
+            b.input.unix_ms = [EPOCH / 1000 + now / 1000, dice.roll(EPOCH)][(dice.roll(20) == 0) as usize];
+            b.s.tick(now, &mut b.input, &|id| [None, Some(None), Some(Some("stop"))][(id % 3) as usize]);
+
+            let (snapshot, mut text) = (b.s.snapshot(), String::new());
+            let json = serde_json::to_string(&snapshot).unwrap();
+            let read: Snapshot = serde_json::from_str(&json).unwrap_or_else(|e| panic!("{e}, seed {seed}: {json}"));
+            assert_eq!((read.recent.len(), read.series.len()), (snapshot.recent.len(), snapshot.series.len()));
+            for page in [b.s.ledger(), b.s.rules(), b.s.past(Resolution::Second).json(), serde_json::to_string(&b.s.changed()).unwrap()] {
+                serde_json::from_str::<serde_json::Value>(&page).unwrap_or_else(|e| panic!("{e}, seed {seed}: {page}"));
+            }
+            b.s.export(&mut text);
+            for line in text.lines().filter(|l| !l.starts_with('#')) {
+                assert!(crate::prom::sample(line).is_some_and(|(_, v)| v.is_finite()), "{line}");
+            }
+            let (_, done) = b.s.news();
+            assert!(done.iter().all(|r| b.s.request(r.id).is_some_and(|now| now.id == r.id)) && done.len() <= 256);
+        }
+    }
+}
+
 /// The engine reads the ends of several prompts in one pass, and writes a span for each of them.
 #[test]
 fn passes_count_as_the_engine_counts_them_however_many_prompts_they_read() {
@@ -634,7 +867,7 @@ fn passes_count_as_the_engine_counts_them_however_many_prompts_they_read() {
     let chunks = || {
         let (telemetry, mut spans) = (engine.telemetry(), vec![]);
         telemetry.ring.read_from(&mut 0, &mut spans);
-        spans.iter().filter(|s| s.kind == sparkplug_core::telemetry::SpanKind::PrefillChunk).count() as u64
+        spans.iter().filter(|s| s.kind == SpanKind::PrefillChunk).count() as u64
     };
     // Once more if every prompt had passes of its own.
     let packed = (0..20).any(|round| {
@@ -677,6 +910,55 @@ fn a_program_that_is_read_late_counts_its_time_once() {
         (f.decode.tokens_total, f.decode.busy_ratio, f.decode.tokens_per_s.now, f.decode.pays_above)
     };
     assert_eq!(run(true), run(false));
+}
+
+/// A name that changes in the engine must not go unnoticed here.
+#[test]
+fn the_engines_page_has_the_series_that_are_read_here() {
+    let engine = engine();
+    engine.submit(request(1, 40, 8)).unwrap().collect_blocking();
+    let mut text = String::new();
+    engine.telemetry().render_prometheus(&mut text);
+    let mut page = Page::default();
+    page.read(&text);
+    // Those that stall the server counts.
+    for name in WATCHED.into_iter().filter(|name| !name.contains("stalled")).chain(["sparkplug_decode_tokens_total", "sparkplug_prefill_rows_total"]) {
+        assert!(page.sum(name).is_some(), "{name}");
+    }
+}
+
+/// Some source of `/metrics` panics. The spans are read all the same, the series are those of the page before, and the warning about a
+/// panic does not need the page to say so.
+#[test]
+fn a_page_that_cannot_be_read_takes_nothing_with_it() {
+    let engine = Arc::new(engine());
+    let mut w = Watching::new(&engine);
+    let (telemetry, breaks) = (engine.telemetry().clone(), Arc::new(AtomicBool::new(false)));
+    let broken = breaks.clone();
+    w.probe.exposition = Box::new(move |out| {
+        out.push_str("sparkplug_half_a_page 1\n");
+        if broken.load(SeqCst) {
+            std::panic::resume_unwind(Box::new("a source of the page")); // as a panic does, without its message
+        }
+        telemetry.render_prometheus(out);
+    });
+    w.tick();
+    let series = w.s.snapshot().series;
+    assert!(series.len() > 100 && !w.s.is_open(Kind::Panic));
+
+    breaks.store(true, SeqCst);
+    engine.telemetry().panicked(sparkplug_core::telemetry::PanicSite::Http);
+    engine.submit(request(1, 40, 8)).unwrap().collect_blocking();
+    w.settle();
+    let s = w.s.snapshot();
+    assert_eq!((s.series, s.frame.decode.tokens_total, s.recent.len()), (series, 8, 1));
+    assert!(w.s.is_open(Kind::Panic));
+
+    breaks.store(false, SeqCst);
+    w.tick();
+    let s = w.s.snapshot();
+    assert_eq!(s.series["sparkplug_panics_total{where=\"http\"}"], 1.0);
+    assert_eq!(s.anomalies.iter().filter(|a| a.kind == "panic").count(), 1, "the page has no news of it");
 }
 
 /// The text of `/metrics` is 100 kB and more, and it is read every other second.

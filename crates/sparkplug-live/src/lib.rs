@@ -29,6 +29,7 @@ mod tests;
 mod watch;
 
 use std::io;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -38,7 +39,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use sparkplug_core::engine::{DoneReason, Engine, Health, RequestState};
 use sparkplug_core::ids::RequestId;
-use sparkplug_core::telemetry::Span;
+use sparkplug_core::telemetry::{PanicSite, Span};
 use tokio::sync::{broadcast, watch as latest};
 
 use anomaly::Kind;
@@ -147,11 +148,17 @@ impl Series {
         out.push_str(&lock(&self.text));
     }
 
-    /// Appends them to a page that does not have them.
+    /// Appends them to a page that does not have them. Whoever has the first of them has them all.
     fn complete(&self, page: &mut String) {
-        if page.rfind(export::OURS).is_none() {
-            self.append(page);
+        let first = |ours: &str| ours.lines().find(|line| line.starts_with("# TYPE ")).map(String::from);
+        let Some(first) = first(&self.weights).or_else(|| first(&lock(&self.text))) else { return };
+        if page.lines().rev().any(|line| line == first) {
+            return;
         }
+        if !page.is_empty() && !page.ends_with('\n') {
+            page.push('\n');
+        }
+        self.append(page);
     }
 }
 
@@ -478,6 +485,12 @@ impl Probe {
                 // One that records nothing does not publish this either. Each request that runs holds one slot.
                 leased: if recorded { state.slots_leased as u32 } else { stats.active },
                 totals: if recorded { [0; 3] } else { [stats.generated_tokens, computed, stats.cached_tokens] },
+                watched: [
+                    Some(telemetry.head_audits().1),
+                    Some(PanicSite::ALL.iter().map(|site| telemetry.panics(*site)).sum()),
+                    None, // the server counts these
+                    Some(telemetry.records_dropped()),
+                ],
                 machine: self.host.machine().unwrap_or_default(),
                 process: self.host.process().unwrap_or_default(),
                 sensors: self.sensor.as_mut().map(Sensor::read),
@@ -485,9 +498,12 @@ impl Probe {
             };
         }
         let mut text = input.page.take().unwrap_or_else(|| std::mem::take(&mut input.room));
-        if every(if watched { 2 } else { 5 }) {
+        // Whatever else is on the page may panic. That is no reason for all the live numbers to end: this time there is no page.
+        let read = every(if watched { 2 } else { 5 }) && {
             text.clear();
-            (self.exposition)(&mut text);
+            catch_unwind(AssertUnwindSafe(|| (self.exposition)(&mut text))).is_ok()
+        };
+        if read {
             self.series.complete(&mut text);
             input.page = Some(text);
         } else {

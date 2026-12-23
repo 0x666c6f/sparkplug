@@ -139,7 +139,7 @@ impl Ledger {
         if plan.on_device {
             plan.payload_span = plan.payload_span.saturating_sub(weights.in_file());
         }
-        let (parts, tensors) = (plan.parts(plan.slots, plan.limits.max_context), weights.bytes - weights.in_file());
+        let (parts, tensors) = (plan.parts(plan.slots, plan.limits.max_context), weights.bytes.saturating_sub(weights.in_file()));
         Ledger { plan, parts, tensors, ring_per_slot: facts.ring_bytes_per_slot, trend: Trend::default(), next_minute: 0, worked: false }
     }
 
@@ -173,11 +173,11 @@ impl Ledger {
         out.push(row("host_anon", Place::Host, 0, (r.process != Process::default()).then_some(r.process.anonymous)));
         for (id, place, [budget, used]) in [("prefix_ram", place, RAM_TIER), ("prefix_ssd", Place::Ssd, SSD_TIER)] {
             if let Some(budget) = r.page.get(budget).filter(|b| *b > 0.0) {
-                out.push(row(id, place, budget as u64, r.page.get(used).map(|v| v as u64)));
+                out.push(row(id, place, bytes(budget), r.page.get(used).map(bytes)));
             }
         }
         for (i, f) in self.plan.files.iter().enumerate() {
-            out.push(row(&f.id, Place::PageCache, f.range.end - f.range.start, r.cached.get(i).copied().flatten()));
+            out.push(row(&f.id, Place::PageCache, f.range.end.saturating_sub(f.range.start), r.cached.get(i).copied().flatten()));
         }
         out
     }
@@ -282,7 +282,12 @@ const SSD_TIER: [&str; 2] = ["sparkplug_ssd_prefix_cache_budget_bytes", "sparkpl
 /// The budget of the RAM tier. The pool takes all of it at the start, where it has its slots: on a device it is in no figure of the
 /// process, and what the tier holds of it does not count as growth.
 fn ram_tier(page: &Page) -> u64 {
-    page.get(RAM_TIER[0]).unwrap_or(0.0) as u64
+    page.get(RAM_TIER[0]).map_or(0, bytes)
+}
+
+/// Bytes as `/metrics` has them: at most as many as its numbers count one by one, so that a sum with them does not wrap.
+fn bytes(v: f64) -> u64 {
+    v.min((1u64 << 53) as f64) as u64
 }
 
 /// The memory of the process, as the leak rule sees it.

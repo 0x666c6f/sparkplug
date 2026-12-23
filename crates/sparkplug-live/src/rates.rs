@@ -392,6 +392,55 @@ mod tests {
         near(d.read(9 * SECOND, true).rate.mean60, 30.0 / 8.0);
     }
 
+    /// Every window against its definition, however runs, their late parts and the looks at them follow each other.
+    #[test]
+    fn a_window_has_of_every_run_the_share_that_lies_within_it() {
+        let mut dice = crate::testing::Dice(0x2545_F491_4F6C_DD1D);
+        for _ in 0..12 {
+            let (mut t, mut runs, mut until) = (Track::default(), Vec::<Run>::new(), 0);
+            for _ in 0..600 {
+                let (amount, bytes) = (dice.roll(50), dice.roll(1_000));
+                let r = match runs.last_mut() {
+                    Some(last) if dice.roll(6) == 0 => {
+                        let part = Run { start: last.start, end: last.start + dice.roll(400_000), amount, bytes };
+                        *last = Run { start: last.start, end: last.end.max(part.end), amount: last.amount + amount, bytes: last.bytes + bytes };
+                        part
+                    }
+                    last => {
+                        let pause = [0, 60, 20_000, 2 * SECOND, 11 * SECOND, 70 * SECOND][[0, 1, 1, 1, 1, 1, 2, 2, 3, 4, 5][dice.roll(11) as usize]];
+                        let start = last.map_or(0, |last| last.end) + pause;
+                        runs.push(Run { start, end: start + 1 + dice.roll(400_000), amount, bytes });
+                        *runs.last().unwrap()
+                    }
+                };
+                t.push(r);
+                if dice.roll(3) > 0 {
+                    continue;
+                }
+                until = (runs.last().unwrap().end + [0, 1_000, 500_000, 3 * SECOND][dice.roll(4) as usize]).max(until);
+                for (i, length) in SPANS.into_iter().enumerate() {
+                    let from = until.saturating_sub(length);
+                    let began = (0..runs.len()).rev().find(|&j| j == 0 || runs[j].start >= runs[j - 1].end + length).map_or(0, |j| runs[j].start);
+                    let mut want = Within { span: (until - from.max(began)).max(1) as f64, ..Default::default() };
+                    for r in &runs {
+                        let inside = r.end.saturating_sub(r.start.max(from)) as f64;
+                        let share = inside / (r.end - r.start) as f64;
+                        want.time += inside;
+                        want.amount += share * r.amount as f64;
+                        want.bytes += share * r.bytes as f64;
+                    }
+                    let got = t.within(i, until);
+                    let near = |a: f64, b: f64| (a - b).abs() < 1e-3;
+                    assert!(
+                        near(got.time, want.time) && near(got.amount, want.amount) && near(got.bytes, want.bytes) && got.span == want.span,
+                        "{got:?} is not {want:?}: window {i} until {until}"
+                    );
+                }
+            }
+            assert_eq!((t.runs(), t.total()), (runs.len() as u64, runs.iter().map(|r| r.amount).sum()));
+        }
+    }
+
     /// More programs than the track holds: the window is what is left, and the rate is still right.
     #[test]
     fn a_full_track_shortens_the_window() {
