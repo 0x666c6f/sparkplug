@@ -367,6 +367,26 @@ async fn a_body_that_is_too_large_is_refused_by_its_length() {
     server.await.unwrap().unwrap();
 }
 
+/// A body that is cut short is not taken for a whole one, though what is there of it reads like one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn half_a_body_is_no_request() {
+    let rig = scripted(server_config());
+    let (addr, stop, server) = serve_rig(&rig).await;
+    // As small as most are, and one that hyper hands over in many pieces.
+    for asks in [body(false), body(false) + &" ".repeat(100 << 10)] {
+        for sent in [format!("Content-Length: {}\r\n\r\n{asks}", asks.len() + 1), format!("Transfer-Encoding: chunked\r\n\r\n{:x}\r\n{asks}\r\n", asks.len())] {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all((head(CHAT) + &sent).as_bytes()).await.unwrap();
+            s.shutdown().await.unwrap();
+            let answer = rest(&mut s).await;
+            assert!(answer.starts_with("HTTP/1.1 400 ") && answer.contains("invalid_json") && answer.contains("the body cannot be read: "), "{answer}");
+        }
+    }
+    assert!(rig.source.requests.lock().unwrap().is_empty());
+    let _ = stop.send(());
+    server.await.unwrap().unwrap();
+}
+
 /// A client that says nothing for `client_timeout` in the middle of a request has given it up. If the
 /// server knows by then what it is asked, it answers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1,9 +1,10 @@
-//! What a request keeps while it runs (P2-4), and the most it takes: the bytes allocated and not freed,
-//! by the whole process, so the tests of this file take turns.
+//! What a request keeps while it runs (P2-4), and the most it takes, on its way in (`src/inbox.rs`) and
+//! after that: the bytes allocated and not freed, by the whole process, so the tests of this file take turns.
 mod common;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::*;
@@ -12,6 +13,9 @@ use serde_json::json;
 use sparkplug_core::engine::request::{TokenLogprobs, Usage};
 use sparkplug_core::engine::{Event, FinishReason, Timings};
 use sparkplug_core::ids::TokenId;
+use sparkplug_server::ServerConfig;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc::Sender;
 use tower::ServiceExt;
 
@@ -204,4 +208,87 @@ async fn the_lists_of_tokenize_take_little_more_than_their_text() {
         }
         assert!(took < most * LEN, "strings: {strings}: {} times the text", took / LEN);
     }
+}
+
+/// Asks `/tokenize` with a body in packets of `piece` bytes, as chunks or with its length. Returns the answer.
+async fn send_in_pieces(addr: std::net::SocketAddr, body: Arc<String>, piece: usize, chunked: bool, pause: Duration) -> String {
+    let length = if chunked { "Transfer-Encoding: chunked".to_owned() } else { format!("Content-Length: {}", body.len()) };
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.set_nodelay(true).unwrap();
+    let head = format!("POST /tokenize HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Type: application/json\r\n{length}\r\n\r\n");
+    s.write_all(head.as_bytes()).await.unwrap();
+    for piece in body.as_bytes().chunks(piece) {
+        if chunked {
+            s.write_all(&[format!("{:x}\r\n", piece.len()).as_bytes(), piece, b"\r\n"].concat()).await.unwrap();
+        } else {
+            s.write_all(piece).await.unwrap();
+        }
+        tokio::time::sleep(pause).await;
+    }
+    if chunked {
+        s.write_all(b"0\r\n\r\n").await.unwrap();
+    }
+    let mut answer = String::new();
+    tokio::time::timeout(STUCK, s.read_to_string(&mut answer)).await.expect("no answer").unwrap();
+    answer
+}
+
+/// A request for the tokens of a short text, in so many bytes.
+fn padded(len: usize) -> Arc<String> {
+    let ask = r#"{"prompt": "hi"}"#;
+    Arc::new(ask.to_owned() + &" ".repeat(len - ask.len()))
+}
+
+/// The network cuts a body into packets, and hyper reads each into a buffer of its own. While those were kept
+/// until the last one was there, a body in packets of 64 bytes took ninety times its size, and one in packets
+/// of the size that most networks have, seven times.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_takes_no_more_for_arriving_in_pieces() {
+    let _turn = TURN.lock().await;
+    let rig = scripted(server_config());
+    let (addr, stop, server) = serve_rig(&rig).await;
+    // What only the first request takes is not the body's.
+    send_in_pieces(addr, padded(32 << 10), 32 << 10, false, MS).await;
+    for (len, piece) in [(25 << 10, 64), (400 << 10, 1_400)] {
+        for chunked in [false, true] {
+            let body = padded(len);
+            let before = live();
+            PEAK.store(before, Ordering::Relaxed);
+            let answer = send_in_pieces(addr, body, piece, chunked, MS).await;
+            let took = (PEAK.load(Ordering::Relaxed) - before) as usize;
+            assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
+            println!("{len} bytes in packets of {piece}, chunked: {chunked}: {:.1} times that", took as f64 / len as f64);
+            // Itself, as much again while it grows, and what a connection and a small request take.
+            assert!(took < 2 * len + (100 << 10), "{len} bytes in packets of {piece}, chunked: {chunked}: took {took}");
+        }
+    }
+    let _ = stop.send(());
+    server.await.unwrap().unwrap();
+}
+
+/// A limit on the size of a body is none on what all of them take together: these took a hundred megabytes.
+/// Now there is room for four of the largest, and for the one whose turn it is. The rest of what they take is
+/// what hyper has read ahead for each connection. And still every one of them is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bodies_on_their_way_in_take_no_more_together_than_there_is_room_for() {
+    let _turn = TURN.lock().await;
+    const MOST: usize = 1 << 20;
+    const CLIENTS: usize = 48;
+    let rig = scripted(ServerConfig { max_body_bytes: MOST, ..server_config() });
+    let (addr, stop, server) = serve_rig(&rig).await;
+    for chunked in [false, true] {
+        let body = padded(MOST);
+        let before = live();
+        PEAK.store(before, Ordering::Relaxed);
+        let clients: Vec<_> = (0..CLIENTS).map(|_| tokio::spawn(send_in_pieces(addr, body.clone(), 32 << 10, chunked, 10 * MS))).collect();
+        for client in clients {
+            let answer = client.await.unwrap();
+            assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
+        }
+        let took = (PEAK.load(Ordering::Relaxed) - before) as usize;
+        println!("{CLIENTS} bodies of a megabyte, chunked: {chunked}: {:.1} MiB", took as f64 / MOST as f64);
+        assert!(took < 30 * MOST, "chunked: {chunked}: {took} bytes for {CLIENTS} bodies of {MOST}");
+    }
+    let _ = stop.send(());
+    server.await.unwrap().unwrap();
 }
