@@ -9,7 +9,8 @@ Every `crates/sparkplug-cuda/kernels/*.cu` goes through nvcc with the flags of t
 to device code only (`-cubin`), and ptxas reports on each kernel. The objects go to a temporary
 directory. The compiler knows only the shared memory a kernel declares (static); what its launcher adds
 (dynamic) is the most limits.py finds at this model's shapes, and `.` marks a kernel they never launch.
-Exit status: 0 good, 1 over budget, 2 could not measure (no nvcc, or a source that does not compile).
+Exit status: 0 good, 1 over budget, 2 could not measure: no nvcc, a source that does not compile, a number that
+ptxas did not give, no kernel at all, or a budget file that is not one.
 
 `NVCC`, `CUDA_HOME` / `CUDA_PATH`, `SPARKPLUG_CUDA_ARCH` and `SPARKPLUG_NVCC_FLAGS` mean what they mean to
 build.rs.
@@ -21,6 +22,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -51,13 +53,14 @@ class Toolchain:
         self.env = {**env, "CUDA_VISIBLE_DEVICES": ""}
 
     def run(self, argv, **kw):
-        return subprocess.run([str(a) for a in argv], capture_output=True, text=True, env=self.env, **kw)
+        try:
+            # errors: a compiler quotes the source, which may hold any bytes.
+            return subprocess.run([str(a) for a in argv], capture_output=True, text=True, errors="replace", env=self.env, **kw)
+        except OSError as e:
+            raise CannotMeasure(f"cannot run {argv[0]}: {e.strerror}") from None
 
     def version(self):
-        try:
-            out = self.run([self.nvcc, "--version"])
-        except OSError as e:
-            raise CannotMeasure(f"cannot run {self.nvcc}: {e.strerror}") from None
+        out = self.run([self.nvcc, "--version"])
         m = re.search(r"\bV(\d+\.\d+\.\d+)", out.stdout)
         if out.returncode or not m:
             raise CannotMeasure(f"{self.nvcc} --version gave no version")
@@ -84,7 +87,7 @@ class Toolchain:
 
 ENTRY = re.compile(r"Compiling entry function '([^']+)'")
 PROPERTIES = re.compile(r"Function properties for (\S+)")
-FRAME = re.compile(r"(\d+) bytes stack frame, (\d+) bytes spill stores, (\d+) bytes spill loads")
+FRAME = re.compile(r"(\d+) bytes stack (?:frame|size), (\d+) bytes spill stores, (\d+) bytes spill loads")  # "size": before ptxas 13
 USED = re.compile(r"Used (\d+) registers")
 SMEM = re.compile(r"(\d+) bytes smem")
 CUMULATIVE = re.compile(r"(\d+) bytes cumulative stack size")
@@ -95,17 +98,23 @@ def parse_ptxas(log):
 
     A kernel is what follows "Compiling entry function". Functions it calls are listed after it, with
     a frame line of their own: their spills count for the kernel, and its stack is the cumulative one.
+    A number that was not found must not pass for zero. Only shared memory may be missing: ptxas names it if there is any.
     """
     kernels, current = {}, None
+    functions, frames = Counter(), Counter()  # by kernel: itself and those it calls, and how many had a frame line
     for line in log.splitlines():
         if m := ENTRY.search(line):
-            if m.group(1) in kernels:
-                raise CannotMeasure(f"ptxas lists {m.group(1)} twice")
-            current = kernels[m.group(1)] = dict.fromkeys(FROM_PTXAS, 0)
+            name = m.group(1)
+            if name in kernels:
+                raise CannotMeasure(f"ptxas lists {name} twice")
+            current = kernels[name] = dict.fromkeys(FROM_PTXAS, 0)
             current["registers"] = None
         elif current is None:
             continue
+        elif PROPERTIES.search(line):
+            functions[name] += 1
         elif m := FRAME.search(line):
+            frames[name] += 1
             stack, stores, loads = map(int, m.groups())
             current["stack"] += stack
             current["spill_stores"] += stores
@@ -119,6 +128,8 @@ def parse_ptxas(log):
     for name, k in kernels.items():
         if k["registers"] is None:
             raise CannotMeasure(f"ptxas gave no register count for {name}")
+        if frames[name] < max(functions[name], 1):
+            raise CannotMeasure(f"ptxas gave no stack frame and spills for {name} or a function it calls: has its report changed?")
     return kernels
 
 
@@ -126,11 +137,9 @@ def sources(crate=CUDA_CRATE, prefixes=()):
     found = sorted((Path(crate) / "kernels").glob("*.cu"))
     if not found:
         raise CannotMeasure(f"no kernel sources in {crate}/kernels")
-    if prefixes:
-        found = [s for s in found if s.name.startswith(tuple(prefixes))]
-        if not found:
-            raise CannotMeasure(f"no kernel source starts with {', '.join(prefixes)}")
-    return found
+    if unknown := [p for p in prefixes if not any(s.name.startswith(p) for s in found)]:
+        raise CannotMeasure(f"no kernel source starts with {', '.join(unknown)}")
+    return [s for s in found if s.name.startswith(tuple(prefixes))] if prefixes else found
 
 
 def measure(tools, srcs, jobs=MAX_JOBS):
@@ -150,7 +159,10 @@ def measure(tools, srcs, jobs=MAX_JOBS):
 def add_dynamic(measured):
     """Adds `dynamic_smem` to every kernel; None if no launcher of limits.py uses it."""
     limits.load(measured)
-    most = limits.most_dynamic()
+    try:
+        most = limits.most_dynamic()
+    except LookupError as e:  # a launcher's kernel that is neither measured here nor in budget.json
+        raise CannotMeasure(e.args[0]) from None
     for kernels in measured.values():
         for name, k in kernels.items():
             k["dynamic_smem"] = most.get(name)
@@ -165,20 +177,44 @@ def write_budget(path, version, arch, flags, measured):
         lines += [r + "," for r in rows[:-1]] + rows[-1:]
         lines.append("    }" + ("," if i + 1 < len(measured) else ""))
     lines += ["  }", "}"]
-    Path(path).write_text("\n".join(lines) + "\n")
+    try:
+        Path(path).write_text("\n".join(lines) + "\n")
+    except OSError as e:
+        raise CannotMeasure(f"cannot write {path}: {e.strerror}") from None
+
+
+def _once(pairs):
+    """A JSON object that names nothing twice; json.loads would keep the last."""
+    if twice := [key for key, n in Counter(key for key, _ in pairs).items() if n > 1]:
+        raise ValueError(f"{', '.join(twice)} is there twice")
+    return dict(pairs)
+
+
+def _check_budget(budget):
+    """Raises ValueError unless this is what `write_budget` writes. What is not a limit must not pass for one: nothing is
+    over NaN or infinity."""
+    for key, kind in (("nvcc", str), ("arch", str), ("flags", list), ("kernels", dict)):
+        if not isinstance(budget, dict) or not isinstance(budget.get(key), kind):
+            raise ValueError(f"it does not say {key}")
+    for src, kernels in budget["kernels"].items():
+        if not isinstance(kernels, dict):
+            raise ValueError(f"{src} has {kernels} for its kernels")
+        for name, k in kernels.items():
+            if not isinstance(k, dict) or set(k) != set(BUDGETED):
+                raise ValueError(f"{src} {name} has {', '.join(k) if isinstance(k, dict) else k}; expected {', '.join(BUDGETED)}")
+            for key, v in k.items():
+                if not (type(v) is int and v >= 0 or v is None and key == "dynamic_smem"):  # None: no launcher uses it
+                    raise ValueError(f"{src} {name}: {key} {v!r} is not a limit")
 
 
 def read_budget(path):
     try:
-        budget = json.loads(Path(path).read_text())
+        budget = json.loads(Path(path).read_text(), object_pairs_hook=_once)
+        _check_budget(budget)
     except OSError as e:
         raise CannotMeasure(f"no budget file {path}: {e.strerror} (--write makes one)") from None
     except ValueError as e:
-        raise CannotMeasure(f"{path} is not a budget file: {e}") from None
-    for src, kernels in budget["kernels"].items():
-        for name, k in kernels.items():
-            if set(k) != set(BUDGETED):
-                raise CannotMeasure(f"{path}: {src} {name} has {', '.join(k)}; expected {', '.join(BUDGETED)} (--write records it again)")
+        raise CannotMeasure(f"{path} is not a budget file: {e} (--write records it again)") from None
     return budget
 
 
@@ -234,13 +270,16 @@ def main(argv=None):
         if not a.no_wait:
             wait_until_quiet_flag_clears()
         measured = measure(tools, srcs, a.jobs)
+        count = sum(map(len, measured.values()))
+        if not count and (a.check or a.write):
+            raise CannotMeasure(f"ptxas names no kernel in {', '.join(measured)}, so there is nothing to {'check' if a.check else 'record'}")
         add_dynamic(measured)
+        if a.write:
+            write_budget(a.budget, version, tools.arch, tools.flags, measured)
     except CannotMeasure as e:
         print(f"report: {e}", file=sys.stderr)
         return 2
-    count = sum(map(len, measured.values()))
     if a.write:
-        write_budget(a.budget, version, tools.arch, tools.flags, measured)
         print(f"{a.budget}: {count} kernels of {len(measured)} sources, nvcc {version}, {tools.arch}")
         return 0
     if not a.check:

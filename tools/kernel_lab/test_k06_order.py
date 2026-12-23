@@ -101,6 +101,11 @@ class Launches(unittest.TestCase):
         self.assertTrue(good)
         self.assertEqual(text.count("  yes"), 32 + 16)
 
+    def test_nothing_compared_is_not_good(self):
+        for counts in ([], [order.STEP_ROWS + 1]):
+            text, good = order.rows_table(self.orders, counts, random.Random(3))
+            self.assertEqual((good, len(text.splitlines())), (False, 2))
+
     def test_a_route_out_of_step_is_seen(self):
         """One route of a full batch with a sum of its own: rows that share it lose their bits, others do not."""
         s = STAGES[1]

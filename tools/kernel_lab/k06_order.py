@@ -293,7 +293,8 @@ class Orders:
 
 
 def rows_table(orders, counts, rng):
-    """(text, whether every sum is the line kernel's). The rows of the trunk (K06), and of the drafter (K08)."""
+    """(text, whether every sum is the line kernel's: not if there was none to compare). The rows of the trunk (K06),
+    and of the drafter (K08)."""
     out, good = [], True
     for fmt, trunk, most in (("W25", True, STEP_ROWS), ("MXFP4", False, MAX_ENTRIES)):
         for rows in counts:
@@ -307,7 +308,7 @@ def rows_table(orders, counts, rng):
             reads = [len(items(groups, s.share(rows))) / len(groups) for s in stages]
             kernel = "K06" if trunk else "K08"
             out.append([kernel, rows, sum(map(len, groups)), len(groups), *(f"{r:.2f}" for r in reads), max(map(len, groups)), "yes" if equal else "NO"])
-    return table(["", "rows", "routes", "experts", "W1 reads", "W2 reads", "most routes", "R4 has the same bits"], out), good
+    return table(["", "rows", "routes", "experts", "W1 reads", "W2 reads", "most routes", "R4 has the same bits"], out), good and bool(out)
 
 
 # ---- numbers -------------------------------------------------------------------------------------------------

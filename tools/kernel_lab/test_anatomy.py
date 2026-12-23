@@ -11,8 +11,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import anatomy  # noqa: E402
 import fake_export  # noqa: E402
+import limits  # noqa: E402
 from anatomy import Kind, Played, joins, lane_by_name, parts, span, sweep  # noqa: E402
-from exports import Export  # noqa: E402
+from exports import BadExport, Export  # noqa: E402
 from lab import export  # noqa: E402
 from plan import Build, Shape, Step  # noqa: E402
 
@@ -129,6 +130,30 @@ class Time(unittest.TestCase):
             self.assertEqual(sum(r[0] for r in rows), 569)
             self.assertAlmostEqual(sum(r[3] for r in rows) + k.lanes["idle"], k.mean)
 
+    def test_steady_steps_are_near_one_that_ran(self):
+        """Halfway between two short steps and two long ones lies none. All four used to count as steady then, with a mean
+        that no step came near."""
+        for took, steady, mean in (([10, 10, 100, 100], 2, 10), ([100, 10], 1, 10), ([10, 11], 2, 10.5), ([100, 10, 100], 2, 100), ([10], 1, 10)):
+            steps = [played(at=i * 100_000, us=lambda c, x, us=us: us, gap=0) for i, us in enumerate(took)]
+            k = Kind(steps)
+            self.assertEqual((k.steps, len(k.steady)), (len(took), steady), took)
+            self.assertAlmostEqual(k.mean, mean / 10 * span(played(gap=0).kernels) / 1e6)
+            self.assertTrue(all(abs(span(s.kernels) - k.median) <= anatomy.STEADY * k.median for s in k.steady), took)
+
+    def test_steps_of_a_kind_launch_the_same_kernels(self):
+        """By name, 16 streams that make a draft and four of four rows that make two are both `16 rows, 815 kernels`.
+        Their times were added up by place, whatever ran there."""
+        steps = [fake_export.play(Step(Shape(*shape)), at=1) for shape in ((16, 0, 1), (4, 3, 2), (16, 0, 1))]
+        found = anatomy.kinds([Played(f"{ks[0].grid[1]} rows, {len(ks)} kernels", ks, [lane_by_name(k) for k in ks], None, None) for ks in steps])
+        self.assertEqual({k.name for k in found}, {"16 rows, 815 kernels"})
+        self.assertEqual(sorted(k.steps for k in found), [1, 2])
+        for k in found:
+            ran = steps[0] if k.steps == 2 else steps[1]
+            launched = {}
+            for x in ran:
+                launched[x.name, lane_by_name(x)] = launched.get((x.name, lane_by_name(x)), 0) + 1
+            self.assertEqual({key: t[0] for key, t in k.by("kernel").items()}, launched)
+
     def test_one_lane(self):
         s = played(build=Build(dual=False))
         time, own, alone = sweep(s.kernels, s.lanes)
@@ -203,6 +228,34 @@ class CommandLine(unittest.TestCase):
     def test_refuses_a_file_that_is_not_there(self):
         self.assertEqual(run(self.path)[:2], (2, ""))
 
+    def test_a_call_that_never_had_its_lane(self):
+        """An older kernel may run on until it is over, or it took no time at all: bytes, but no time to divide them by."""
+        for us in 0, 2:
+            self.kernels = fake_export.play(Step(Shape(1, 2, 2)), at=1, us=lambda c, x: us if c.what == "eagle" else 10, gap=-3 if us else 1)
+            for by in "call", "block":
+                status, out, err = self.anatomy("--by", by)
+                self.assertEqual((status, err), (0, ""))
+            self.assertRegex(self.anatomy("--by", "call")[1], r"(?m)^eagle +main +3 +0\.000 +0\.0 .* [\d,.]+ +-$")
+
+    def test_a_step_that_took_no_time(self):
+        """There are no shares of it."""
+        self.kernels = [k._replace(end=k.start) for k in fake_export.play(Step(Shape(1, 2, 2)), at=1)]
+        for lanes in "plan", "name":
+            status, out, err = self.anatomy("--lanes", lanes)
+            self.assertEqual((status, out), (2, ""))
+            self.assertIn("a step whose 569 kernels all took no time", err)
+        with self.assertRaises(BadExport):
+            anatomy.play(Export(self.path))
+
+    def test_a_step_without_the_boundary_is_there_to_be_seen(self):
+        """The second of four. It counted as cut off by the end of the trace."""
+        self.kernels = [k for k in self.kernels if not (k.name == "k_head_order" and k.correlation in (3, 4))]
+        status, out, _ = self.anatomy()
+        self.assertEqual(status, 0)
+        self.assertIn("4 steps; lanes from plan.py", out)
+        self.assertRegex(out, r"NOT AS PLANNED: kernel \d+ of 826 is k_rescore")
+        self.assertRegex(out, r"(?m)^\d  24 rows, 826 kernels +1 ")
+
 
 class Names(unittest.TestCase):
     def test_lane_by_name(self):
@@ -213,6 +266,15 @@ class Names(unittest.TestCase):
                 self.assertEqual(lane_by_name(k), "main")
             else:
                 self.assertEqual(lane_by_name(k), c.lane, (k.name, c.what))
+
+    def test_every_kernel_of_the_experts(self):
+        """The plan has none with packed scales (--packed-scales), so a step with these gets its lanes by name."""
+        one = fake_export.play(step := Step(Shape(1, 0, -1)))[0]
+        packed = limits.k08(limits.NANO, 1, packed=True), limits.k08(limits.NANO, 16, fmt=limits.MXFP4_S2), limits.k08(limits.NANO, 17, packed=True)
+        launches = [x for c in step.calls if c.what in ("experts", "router") for x in c.launches] + [x for call in packed for x in call]
+        self.assertTrue({"k_s2_line<1,1,3>", "k_s2_wide<1,1>", "k_expert_reduce"} & {x.kernel for x in launches})
+        for x in launches:
+            self.assertEqual(lane_by_name(one._replace(name=x.kernel)), "side", x.kernel)
 
 
 class Recorded(unittest.TestCase):

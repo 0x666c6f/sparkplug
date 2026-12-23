@@ -48,6 +48,7 @@ def write(path, kernels, graph_nodes=True):
     """The columns of an export that exports.py reads."""
     names = {name: i for i, name in enumerate(sorted({k.name for k in kernels}), 1)}
     db = sqlite3.connect(path)
+    db.execute("pragma synchronous = off")  # a test's file need not survive a power cut, and a sync takes seconds on a busy disk
     db.execute("create table StringIds (id integer primary key, value text)")
     db.executemany("insert into StringIds values (?, ?)", [(i, demangled(name)) for name, i in names.items()])
     columns = "start, end, streamId, correlationId, demangledName, gridX, gridY, gridZ, blockX, blockY, blockZ, staticSharedMemory, dynamicSharedMemory, registersPerThread"

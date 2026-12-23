@@ -639,10 +639,60 @@ class Model(unittest.TestCase):
         self.assertRegex(self.printed("k13", "--rows", "17"), r"(?m)^17 +refused ")  # seventeen cannot form equal windows
         self.assertNotRegex(self.printed("k13 screen"), r"(?m)^17 ")
         self.assertRegex(self.printed(), r"(?m)^k09 gdp +window .* 96,880\?? ")
-        for bad in (["k99"], ["--set", "no_such=1"], ["--rows", "0"], ["--steps", "16"], ["--steps", "0x3"], ["k09", "--steps", "8x3"]):
-            with quietly(), self.assertRaises(SystemExit) as e:
+        for bad in (
+            *(["k99"], ["k09", "k99"], ["--set", "no_such=1"], ["--set", "d_model"], ["--set", "d_model=0"], ["--set", "sm_count=-1"]),
+            *(["--rows", rows] for rows in ("0", "", "5-", "-5", "1,8-6", "0-3", "1,,2", "x")),
+            *(["--steps", "16"], ["--steps", "0x3"], ["k09", "--steps", "8x3"]),
+        ):
+            with self.subTest(bad), quietly(), self.assertRaises(SystemExit) as e:
                 limits.main(bad)
             self.assertEqual(e.exception.code, 2, bad)
+
+    def test_rows(self):
+        self.assertEqual([limits.parse_rows(text) for text in ("3", "1-4", "8,1-2,8", "5-5")], [[3], [1, 2, 3, 4], [8, 1, 2, 8], [5]])
+
+    def test_rows_that_no_call_has(self):
+        """They are refused in the table too. A line that is not there says nothing, and no window at all was a traceback."""
+        for name, most in (("k09", 8), ("k13 full", 8), ("k14 sample", 8), ("k03 eagle", 32), ("k08 MXFP4 experts", 16), ("k07 W25", 8192)):
+            with self.subTest(name):
+                out = self.printed(name, "--rows", f"{most},{most + 8}")
+                self.assertRegex(out, rf"(?m)^{most} +k_")
+                self.assertRegex(out, rf"(?m)^{most + 8} +refused +NO$")
+                self.assertEqual(len(self.printed(name, "--rows", str(most + 8)).splitlines()), 4)  # no table of K09's parts
+
+    def test_what_a_refused_call_was_allowed(self):
+        """K03 has another limit than K09: a call that needed less than was allowed, as it seemed, did not fit."""
+        self.assertRegex(self.printed("k03 mlp_w1", "--rows", "1", "--set", "d_model=31072"), r"(?m)^1 +refused +98,336 +98,304 +NO$")
+        self.assertRegex(self.printed("k09", "--rows", "8", "--set", "d_model=4096"), r"(?m)^8 +refused +\d{3},\d{3} +101,376 +NO$")
+        for name, (_, plan) in limits.launchers().items():
+            for d_model in 4096, 31072:
+                try:
+                    plan(replace(NANO, d_model=d_model), 8)
+                except DoesNotFit as e:  # with both numbers or none, and never with room to spare
+                    self.assertEqual(e.need is None, e.allowed is None, name)
+                    self.assertGreater(e.need or 1, e.allowed or 0, name)
+
+    def test_any_geometry(self):
+        """The command line takes any numbers from 1 on: it shows a table or says why not."""
+        rng = random.Random(8)
+        names, launchers = list(vars(NANO)), [name.partition(" ")[0] for name in limits.launchers()] + [None]
+        for _ in range(400):
+            args = [x for name in rng.sample(names, 2) for x in ("--set", f"{name}={rng.choice((1, 3, 8, 32, 100, getattr(NANO, name) * 4, rng.randint(1, 5000)))}")]
+            only = rng.choice(launchers)
+            with self.subTest(only=only, args=args):
+                self.assertTrue(self.printed(*[only] * bool(only), *args, "--rows", str(rng.choice((1, 3, 8, 9, 33)))))
+        for name in names:
+            with self.subTest(name), self.assertRaisesRegex(ValueError, f"{name} 0: below 1"):
+                replace(NANO, **{name: 0})
+
+    def test_the_most_a_kernel_gets(self):
+        """`most_dynamic` tries a few numbers of rows for a pass. No other gives a kernel's blocks more."""
+        most = limits.most_dynamic()
+        for name, (kind, plan) in limits.launchers().items():
+            for rows in range(1, limits.MOST_ROWS[kind] + 1, 1 if kind != "pass" else 101):
+                with contextlib.suppress(DoesNotFit):
+                    for x in plan(NANO, rows):
+                        self.assertLessEqual(x.dynamic, most[x.kernel], (name, rows))
 
     def printed(self, *args):
         with quietly() as out:

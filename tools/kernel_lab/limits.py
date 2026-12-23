@@ -43,11 +43,12 @@ def up(x, a):
 
 
 class DoesNotFit(Exception):
-    """The launcher returns SPK_E_UNSUPPORTED or SPK_E_INVALID. `need`: the bytes it would take, if that is why."""
+    """The launcher returns SPK_E_UNSUPPORTED or SPK_E_INVALID. `need`: the bytes it would take, if that is why, and
+    `allowed` those that it has."""
 
-    def __init__(self, what, need=None):
+    def __init__(self, what, need=None, allowed=None):
         super().__init__(what)
-        self.need = need
+        self.need, self.allowed = need, allowed
 
 
 @dataclass(frozen=True)
@@ -72,6 +73,10 @@ class Geometry:
     expert_hidden: int = 4096
     expert_latent: int = 768
     sm_count: int = 48
+
+    def __post_init__(self):
+        if low := [f"{f.name} {v}" for f in fields(self) if (v := getattr(self, f.name)) < 1]:
+            raise ValueError(f"{', '.join(low)}: below 1")
 
     @property
     def conv_channels(self):
@@ -272,7 +277,7 @@ def launch_tiles(m, rows, commit, steps, hint=1):
         while per > 1 and decode_smem(m.fmt, ks, per, m.k) > LINEAR_SMEM:
             per -= 1
         if (need := decode_smem(m.fmt, ks, per, m.k)) > LINEAR_SMEM:
-            raise DoesNotFit(f"K03: K = {m.k} does not fit the activation staging", need)
+            raise DoesNotFit(f"K03: K = {m.k} does not fit the activation staging", need, LINEAR_SMEM)
         kernel = f"k_linear_decode<{FMT[m.fmt]}>"
         return [launch(kernel, ceil_div(tiles, 4), 128 * ks, decode_smem(m.fmt, ks, r, m.k), LINEAR_SMEM) for r in split_rows(1 if commit else rows, per)]
     blocks = ceil_div(rows, GEMM_ROWS)
@@ -564,7 +569,7 @@ def k09(g, rows, entries=1, factor=True):
         raise DoesNotFit("K09: a factor record does not fit a head's state")
     need = k09_layout(g, rows, factor)[1]
     if g.value_dim > PREP_WARPS * 32 or need > GDP_SMEM:
-        raise DoesNotFit(f"K09: {rows} rows need {need:,} B of shared memory; a block has {GDP_SMEM:,}", need)
+        raise DoesNotFit(f"K09: {rows} rows need {need:,} B of shared memory; a block has {GDP_SMEM:,}", need, GDP_SMEM)
     special = per_row == 16 and rows <= 3
     return [launch(f"k_gdp_step<{16 if special else 0},{rows if special else 0}>", (g.gdp_heads, entries), threads, need, GDP_SMEM)]
 
@@ -894,10 +899,11 @@ def most_dynamic(g=NANO):
 def parse_rows(text):
     rows = []
     for part in text.split(","):
-        lo, _, hi = part.partition("-")
-        rows += range(int(lo), int(hi or lo) + 1)
-    if not rows or min(rows) < 1:
-        raise ValueError(text)
+        lo, to, hi = part.partition("-")
+        first, last = int(lo), int(hi if to else lo)
+        if not 1 <= first <= last:
+            raise ValueError(text)
+        rows += range(first, last + 1)
     return rows
 
 
@@ -931,22 +937,28 @@ def overview(g, rows, plans):
 def detail(g, rows, name, kind, plan):
     lines = []
     for r in rows or (PASS_ROWS if kind == "pass" else filter(lambda r: step_of(kind, r), range(1, MOST_ROWS[kind] + 1))):
-        if r > MOST_ROWS[kind]:
-            continue
         try:
+            if r > MOST_ROWS[kind]:
+                raise DoesNotFit(f"{r} {ROWS_ARE[kind]}; at most {MOST_ROWS[kind]}")
             for x, n in Counter(plan(g, r)).items():
                 grid = "x".join(str(n) for n in x.grid[: 3 if x.grid[2] > 1 else 2 if x.grid[1] > 1 else 1])
                 shared = shared_of(x)
                 static, total, allowed, fits = ("?", "?", "?", "?") if shared is None else (f"{x.static:,}", f"{shared:,}", f"{x.allowed:,}", "yes" if shared <= x.allowed else "NO")
                 lines.append([r, x.kernel, n, grid, x.threads, static, f"{x.dynamic:,}", total, allowed, fits])
         except DoesNotFit as e:
-            lines.append([r, "refused", "", "", "", "", "", f"{e.need:,}" if e.need else "", f"{GDP_SMEM:,}" if e.need else "", "NO"])
+            lines.append([r, "refused", "", "", "", "", "", *(f"{b:,}" if b else "" for b in (e.need, e.allowed)), "NO"])
     return f"{name}: {ROWS_ARE[kind]}\n" + table(["rows", "kernel", "launches", "grid", "threads", "static B", "dynamic B", "total B", "allowed B", "fits"], lines, left=2)
 
 
 def k09_table(g, rows):
-    """What fills a k_gdp_step block, by the rows of a window."""
+    """What fills a k_gdp_step block, by the rows of a window. None if K09 has no block for any of them."""
     rows = [r for r in rows if r <= GDP_MAX_ROWS]
+    try:
+        gdp_threads(g)
+    except DoesNotFit:  # a geometry it does not take, whatever the rows
+        rows = []
+    if not rows:
+        return None
     parts, layouts = [k09_parts(g, r) for r in rows], [k09_layout(g, r) for r in rows]
     lines = [[what, *(f"{p[what]:,}" for p in parts)] for what in parts[0]]
     lines.append(["all of them", *(f"{sum(p.values()):,}" for p in parts)])
@@ -995,15 +1007,20 @@ def main(argv=None):
             ap.error("--steps shows every launcher of a step, and takes no --rows")
         print("\n\n".join(step_table(g, *step) for step in a.steps))
         return 0
-    chosen = {n: p for n, p in plans.items() if n.startswith(tuple(a.only))} if a.only else plans
-    if not chosen:
-        ap.error(f"no launcher starts with {' or '.join(a.only)}; there are: {', '.join(plans)}")
+    if unknown := [start for start in a.only if not any(name.startswith(start) for name in plans)]:
+        ap.error(f"no launcher starts with {' or '.join(unknown)}; there are: {', '.join(plans)}")
     if not a.only:
         print("Shared memory of the block that takes most in a call, static and dynamic, bytes. `no`: the launcher refuses the rows.\n")
         out = overview(g, a.rows or DECODE_ROWS, {n: p for n, p in plans.items() if p[0] != "pass"})
         out += "\n\n" + overview(g, a.rows or PASS_ROWS, {n: p for n, p in plans.items() if p[0] == "pass"})
     else:
-        out = "\n\n".join(detail(g, a.rows, name, kind, plan) + (f"\n\n{k09_table(g, a.rows or range(1, GDP_MAX_ROWS + 1))}" if name == "k09 gdp" else "") for name, (kind, plan) in chosen.items())
+        tables = []
+        for name, (kind, plan) in plans.items():
+            if name.startswith(tuple(a.only)):
+                tables.append(detail(g, a.rows, name, kind, plan))
+                if name == "k09 gdp":
+                    tables.append(k09_table(g, a.rows or range(1, GDP_MAX_ROWS + 1)))
+        out = "\n\n".join(filter(None, tables))
     print(out)
     if "?" in out:
         print("\n?: a kernel that is newer than budget.json, so its static shared memory is not known. `report.py --write` renews the file.")

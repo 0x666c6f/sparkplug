@@ -40,9 +40,10 @@ def kernel_name(demangled):
 
 
 def table(header, rows, left=1):
-    """Text columns: the first `left` flush left, the others flush right."""
+    """Text columns: the first `left` flush left, the others flush right. A row with more or fewer cells than the header
+    is a ValueError: the last ones would be missing without a word."""
     cells = [[str(c) for c in row] for row in [header, *rows]]
-    widths = [max(len(row[i]) for row in cells) for i in range(len(header))]
+    widths = [max(map(len, column)) for column in zip(*cells, strict=True)]
     lines = []
     for row in cells:
         lines.append("  ".join(c.ljust(w) if i < left else c.rjust(w) for i, (c, w) in enumerate(zip(row, widths))).rstrip())
