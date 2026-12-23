@@ -508,6 +508,7 @@ sequence has at most `--max-context` − 1 tokens: the engine keeps room for one
 | `--raw-taps` | off | leave out the normalisation of the hidden states to unit RMS |
 | `--shard-tokens N` | `262144` | begin another shard after so many tokens; a sequence is not split |
 | `--max-sequences N` | none | stop after N sequences |
+| `--streams-after L[,L…]` with `--streams-out DIR` | none | also write the wide residual behind these layers, rising and up to the last, for a drafter that reads other taps than the three of a shard (DFlash-2 reads five readouts, [V2_MTP_DRAFTER.md](V2_MTP_DRAFTER.md) §9.3). `streams_after_LL.bf16` has the three streams of every token, 3 · `d_model` BF16 values, in the order of the input; `streams.json` has the three gains that the final readout reads them with. A directory that holds such an export is refused. The files are whole only if the export ends with 0: of a sequence that fails they keep the rows that were read |
 | `--backend`, `--max-context`, `--residency`, `--mlock`, `--cpu-affinity`, `--packed-scales`, `--expert-ring`, router flags and the other engine flags | as `run` | the engine that reads the sequences. The router flags decide which experts a row takes, and so its taps: they have to be those of the server that the drafter is for. `--mtp-k` and the drafter flags change nothing in a shard |
 
 It prints a line for each shard and one with the totals. A shard gets its name when it is full, so an export that

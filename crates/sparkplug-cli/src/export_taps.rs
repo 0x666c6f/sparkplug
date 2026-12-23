@@ -19,6 +19,7 @@ use crate::files;
 use crate::memory;
 use crate::model::{self, Loaded, ParityHandle, PoolArgs};
 
+mod streams;
 mod trunk;
 
 use trunk::Trunk;
@@ -41,7 +42,15 @@ fn export_with(args: &ExportTapsArgs, pool: &PoolArgs) -> Result<Vec<TapShardHea
     let (config, eps, sequences) = checked(args)?;
     model::check_trace(&args.engine, [("--model", Some(args.model.as_path())), ("--input", Some(args.input.as_path()))])?;
     let made = place_for_shards(&args.output)?;
-    let written = open(args, pool).and_then(|(mut loaded, mut trunk)| {
+    let unmade = |f| {
+        if made {
+            let _ = std::fs::remove_dir(&args.output);
+        }
+        f
+    };
+    // `checked` has seen that the third tap is the last layer.
+    let streams = streams::place(args, args.taps[2]).map_err(unmade)?;
+    let written = open(args, pool, streams).and_then(|(mut loaded, mut trunk)| {
         let shards = export(args, sequences, config, eps, &mut trunk, &mut || compared(&loaded.parity));
         // The engine goes before its record is closed.
         drop(trunk);
@@ -246,11 +255,11 @@ fn place_for_shards(dir: &Path) -> Result<bool> {
 }
 
 /// The engine that the flags ask for, on a backend that captures the taps of `args`.
-fn open(args: &ExportTapsArgs, pool: &PoolArgs) -> Result<(Loaded, Trunk)> {
+fn open(args: &ExportTapsArgs, pool: &PoolArgs, mut streams: Option<streams::Files>) -> Result<(Loaded, Trunk)> {
     let reserve = memory::reserve(None, MemInfo::read().map_or(0, |machine| machine.total));
     let mut taps = None;
     let mut loaded = model::open_with(&args.model, &args.engine, pool, &mut |plan| memory::check(plan, reserve), &mut |backend, store| {
-        let (backend, handle) = trunk::tap(backend, store, args.taps)?;
+        let (backend, handle) = trunk::tap(backend, store, args.taps, streams.take())?;
         taps = Some(handle);
         Ok(Box::new(backend))
     })?;

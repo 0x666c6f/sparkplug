@@ -139,6 +139,8 @@ All notable changes to this project are documented in this file. The format is b
   the prefix cache (`cache_read_input_tokens`, `cache_creation_input_tokens`). `cache_control` is checked and changes what
   the usage says, not yet what is kept. Images, documents and Anthropic's own tools are refused by their type
   ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.14).
+- `sparkplug export-taps --streams-after L[,L…] --streams-out DIR` also writes the wide residual behind those layers, for
+  measuring a drafter that reads other taps than a shard has ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §5.1).
 
 ### Changed
 
