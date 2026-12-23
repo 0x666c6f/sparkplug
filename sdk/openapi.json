@@ -610,7 +610,7 @@
           "Server"
         ],
         "summary": "Whether the server still computes the right tokens",
-        "description": "Asks the model for the answers that are known (`--self-check`), one after the other and beside the other requests, and waits for them. The body is ignored. A wrong answer ends the server: the open requests get `device_fault`, and it exits. One check runs at a time: whoever asks while one runs waits for a turn.",
+        "description": "Asks the model for the answers that are known (`--self-check`), one after the other and beside the other requests, and waits for them. The body is ignored. A wrong answer ends the server: the open requests get `device_fault`, and it exits. A server that knows answers also asks for them by itself, among other times whenever a request has ended with `numeric_fault`. One check runs at a time: whoever asks while one runs waits for a turn.",
         "responses": {
           "200": {
             "description": "Every answer was the known one.",
@@ -659,7 +659,7 @@
             "$ref": "#/components/responses/MethodNotAllowed"
           },
           "500": {
-            "description": "`self_check_failed`: an answer is wrong, and the message says which. `device_fault`: the device or the arithmetic failed before that was known. The server exits.",
+            "description": "`self_check_failed`: an answer is wrong, and the message says which. `device_fault`: the device failed before that was known, or the server ends for another reason of this kind. The server exits.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1036,7 +1036,7 @@
         }
       },
       "Failed": {
-        "description": "`device_fault`: the device or the arithmetic failed, and the server exits. `internal_error`: a bug.",
+        "description": "`numeric_fault`: the logits of this request were not numbers; the server goes on. `device_fault`: the device failed, or gives wrong answers, and the server exits. `internal_error`: a bug.",
         "content": {
           "application/json": {
             "schema": {
@@ -1054,6 +1054,7 @@
                         "code": {
                           "enum": [
                             "internal_error",
+                            "numeric_fault",
                             "device_fault"
                           ]
                         }
@@ -1152,6 +1153,7 @@
                   "queue_full",
                   "memory_full",
                   "internal_error",
+                  "numeric_fault",
                   "device_fault",
                   "self_check_failed",
                   "not_ready",
@@ -1182,6 +1184,7 @@
                   "code": {
                     "enum": [
                       "internal_error",
+                      "numeric_fault",
                       "device_fault",
                       "queue_timeout",
                       "shutting_down",

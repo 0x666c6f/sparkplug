@@ -202,24 +202,27 @@ fn ask(words: usize) -> String {
     format!("{{\"model\":\"nemochonk-nano\",\"max_tokens\":4,\"messages\":[{{\"role\":\"user\",\"content\":\"{}\"}}]}}", "hello ".repeat(words))
 }
 
-/// API_AND_CLI.md §1.3, exit code 9: the request the fault happened in is answered, and then the
-/// process ends — by itself, where it used to answer 500 until somebody restarted it.
+/// API_AND_CLI.md §1.3, exit code 9: a request whose logits are not numbers ends alone, but not one after the other. With
+/// the fourth it is the engine's fault: the request is answered, and then the process ends — by itself, where it would
+/// answer 500 until somebody restarted it.
 #[test]
-fn a_device_fault_ends_the_server_with_exit_code_9() {
+fn numeric_faults_that_keep_coming_end_the_server_with_exit_code_9() {
     let dir = tempfile::tempdir().unwrap();
     let (bad, trace) = (faulty_artifact(dir.path()), dir.path().join("trace.jsonl"));
     let mut srv = Server::try_start_on(&bad, &["--trace-out", s(&trace)]).unwrap_or_else(|e| panic!("{e:?}"));
-    assert_eq!(srv.get("/healthz").0, 200, "nothing has run yet");
     // A connection in the middle of a request does not keep a failed server alive.
     let _held = half_sent_request(&srv.addr);
     let t = Instant::now();
-    let (status, body) = http_post(&srv.addr, "/v1/chat/completions", &ask(1));
-    assert_eq!(status, 500, "{body}");
-    assert!(body.contains("\"device_fault\"") && body.contains("non-finite logits"), "{body}");
+    for _ in 0..4 {
+        assert_eq!(srv.get("/healthz").0, 200);
+        let (status, body) = http_post(&srv.addr, "/v1/chat/completions", &ask(1));
+        assert_eq!(status, 500, "{body}");
+        assert!(body.contains("\"numeric_fault\"") && body.contains("non-finite logits"), "{body}");
+    }
     assert_eq!(srv.wait(Duration::from_secs(20)), Some(9), "{}", srv.log.join("\n"));
     assert!(t.elapsed() < Duration::from_secs(8), "{:?}", t.elapsed());
     let log = srv.log.join("\n");
-    assert!(log.contains("sparkplug: the engine failed: ") && log.contains("non-finite logits"), "{log}");
+    assert!(log.contains("sparkplug: the engine failed: non-finite logits, again and again"), "{log}");
     assert!(!log.contains("\nstopped"), "it did not stop, it failed: {log}");
     assert!(TcpStream::connect(&srv.addr).is_err(), "the socket is closed");
     // The flight recorder is flushed on this way out too: it is what one looks at next.
@@ -227,31 +230,38 @@ fn a_device_fault_ends_the_server_with_exit_code_9() {
     assert!(trace.lines().any(|l| l.contains("\"failed\"")), "{trace}");
 }
 
-/// A drain that ends in a fault did not end well: exit 9, not 0. The request runs while the signal
-/// arrives, so the fault comes before it, during the drain, or as it begins.
+/// A drain in which the engine fails did not end well: exit 9, not 0. The request runs while the signal
+/// arrives, so the fault comes before it, during the drain, or as it begins. If it is the first one, it is the request's,
+/// and the server stops as it was told to.
 #[test]
 fn a_fault_while_draining_is_exit_code_9_too() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut srv = Server::try_start_on(&faulty_artifact(dir.path()), &[]).unwrap_or_else(|e| panic!("{e:?}"));
-    let addr = srv.addr.clone();
-    let request = std::thread::spawn(move || http_post(&addr, "/v1/chat/completions", &ask(150)));
-    // Stopped as soon as the request is in the engine, it has the signal pending when it goes on.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        let (status, health) = srv.get("/healthz");
-        if status != 200 || health.contains("\"active\":1") {
-            break;
+    for (before, exit) in [(3, 9), (0, 0)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut srv = Server::try_start_on(&faulty_artifact(dir.path()), &[]).unwrap_or_else(|e| panic!("{e:?}"));
+        for _ in 0..before {
+            assert_eq!(http_post(&srv.addr, "/v1/chat/completions", &ask(1)).0, 500);
         }
-        assert!(Instant::now() < deadline, "the request never ran: {health}");
+        let addr = srv.addr.clone();
+        let request = std::thread::spawn(move || http_post(&addr, "/v1/chat/completions", &ask(150)));
+        // Stopped as soon as the request is in the engine, it has the signal pending when it goes on.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let (status, health) = srv.get("/healthz");
+            let page = srv.get("/metrics").1;
+            if status != 200 || health.contains("\"active\":1") || metric(&page, "sparkplug_numeric_faults_total") > Some(f64::from(before)) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the request never ran: {health}");
+        }
+        for signal in [SIGSTOP, SIGTERM, SIGCONT] {
+            srv.signal(signal);
+        }
+        assert_eq!(srv.wait(Duration::from_secs(20)), Some(exit), "{}", srv.log.join("\n"));
+        let log = srv.log.join("\n");
+        assert_eq!((log.contains("sparkplug: the engine failed"), log.contains("\nstopped")), (exit == 9, exit == 0), "{log}");
+        let (status, body) = request.join().unwrap();
+        assert!(status == 500 && body.contains("\"numeric_fault\""), "{status}: {body}");
     }
-    for signal in [SIGSTOP, SIGTERM, SIGCONT] {
-        srv.signal(signal);
-    }
-    assert_eq!(srv.wait(Duration::from_secs(20)), Some(9), "{}", srv.log.join("\n"));
-    let log = srv.log.join("\n");
-    assert!(log.contains("sparkplug: the engine failed"), "{log}");
-    let (status, body) = request.join().unwrap();
-    assert_eq!(status, 500, "{body}");
 }
 
 /// The warm-up step is the first forward pass of a server started with `--warmup`: if the device
@@ -262,6 +272,15 @@ fn a_fault_in_the_warm_up_step_is_exit_code_9_before_the_socket_opens() {
     let (exit, log) = Server::try_start_on(&faulty_artifact(dir.path()), &["--warmup"]).err().expect("a server that cannot run a step");
     assert_eq!(exit, Some(9), "{log}");
     assert!(log.contains("sparkplug: warm-up step: ") && log.contains("non-finite logits"), "{log}");
+}
+
+/// Of `run` nobody but the one request wants anything: its fault is the end of the process, whosever it is.
+#[test]
+fn a_fault_under_run_is_exit_code_9() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = run(&["run", s(&faulty_artifact(dir.path())), "-p", "hello"]);
+    assert_eq!(code(&out), 9, "{}", stderr(&out));
+    assert!(stderr(&out).contains("non-finite logits"), "{}", stderr(&out));
 }
 
 /// Holds a thread where it is, as a driver that does not answer holds whoever has called it. Only the thread

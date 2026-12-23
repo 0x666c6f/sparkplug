@@ -39,7 +39,8 @@ fn serves_entries(call: &KernelCall<'_>) -> bool {
         KernelCall::GdpDecode(_) => true,
         KernelCall::DsaIndex(a) => a.row_sel == SPK_ROWS_ALL,
         KernelCall::SmqaAttend(a) => a.row_sel == SPK_ROWS_ALL,
-        // The Q2 screens of the main head and of the draft head; the full head runs per entry.
+        // The Q2 screens of the main head and of the draft head. The full head runs per entry: it raises NUMERIC_FAULT
+        // in one control block, and that has to be the block of the entry whose logits are not numbers.
         KernelCall::HeadScreen(a) => a.ops & SPK_HEAD_FULL == 0,
         _ => false,
     }

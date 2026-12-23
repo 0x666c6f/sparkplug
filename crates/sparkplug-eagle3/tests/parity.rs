@@ -5,11 +5,11 @@ use std::collections::HashMap;
 
 use sparkplug_core::layouts::{int4_decode, mxfp4_expert_decode, mxfp8_decode, ExpertGeom};
 use sparkplug_core::numerics::{f32_to_bf16_bytes, round_bf16};
-use sparkplug_core::weights::{TensorFormat, TensorRole, LAYER_GLOBAL};
+use sparkplug_core::weights::{TensorDesc, TensorFormat, TensorRole, TensorView, WeightStore, LAYER_GLOBAL};
 use sparkplug_core::{ArchId, RecipeId};
 use sparkplug_eagle3::forward::{block, trunk_hidden, unit_rms_bf16, BlockWeights, Expert, Mat};
 use sparkplug_eagle3::inventory::{file_layout, hf_tensors, Dtype};
-use sparkplug_eagle3::splug::{convert, load, Converted, DrafterError};
+use sparkplug_eagle3::splug::{convert, experts, load, Converted, DrafterError};
 use sparkplug_eagle3::*;
 use sparkplug_format::fixture::Rng;
 use sparkplug_format::formats::int4;
@@ -300,6 +300,48 @@ fn mxfp4_s2_drafter_experts_change_nothing() {
     assert_eq!(w4, ws2, "the decoded experts are bit-identical");
     let rows = trunk(12, 3);
     assert_eq!(bits(&run(&w4, &rows, 3)), bits(&run(&ws2, &rows, 3)));
+}
+
+/// The experts of format 22 are read through their packed scales, so a record in which those are not what its
+/// exponents pack to, or a descriptor that has them somewhere else, is no drafter.
+#[test]
+fn a_drafter_whose_packed_scales_are_damaged_is_refused() {
+    let (m, f) = (hf(18, false), frozen(19));
+    let conv = convert(&a(), Precision::Production, &m).unwrap();
+    let store = MemStore::from_bytes(&artifact(&conv, &f, true)).unwrap();
+    let v = store.tensor(TensorRole::MoeExperts, Some(a().mtp_layer())).unwrap();
+    let lay = sparkplug_mxfp4s2::validate_desc(v.desc).unwrap();
+    assert_eq!(v.desc.format(), Some(TensorFormat::Mxfp4S2));
+    assert_eq!(experts(&v, &a()).unwrap().len(), a().experts);
+    let refused = |v: &TensorView, what: &str| {
+        let Err(DrafterError::Format(why)) = experts(v, &a()) else { panic!("{what}: not refused") };
+        assert!(why.contains("S2"), "{what}: {why}");
+    };
+    // One bit of the last record: in each part of the region, in the zeros behind it, and in either plane of
+    // exponents that the region repeats.
+    let last = v.host.len() - lay.record_bytes as usize;
+    for at in [lay.s1_words, lay.s1_words + 7, lay.s2_bases, lay.s2_deltas, lay.s2_end - 1, lay.s2_end, lay.sub_offsets[1], lay.sub_offsets[3]] {
+        let mut host = v.host.to_vec();
+        host[last + at as usize] ^= 1;
+        // W2's rows are far ones here (no 128 blocks), which have nothing to say of their exponents.
+        if at == lay.sub_offsets[3] {
+            assert!(experts(&TensorView { host: &host, ..v }, &a()).is_ok());
+        } else {
+            refused(&TensorView { host: &host, ..v }, &format!("byte {at}"));
+        }
+    }
+    type Change = fn(&mut TensorDesc);
+    let changes: [(&str, Change); 4] = [
+        ("no S2 region", |d| d.aux = 0),
+        ("the region a line further on", |d| d.aux += 128),
+        ("the records of MXFP4", |d| d.stride_bytes = d.aux),
+        ("other planes", |d| d.sub_offsets[1] += 128),
+    ];
+    for (what, change) in changes {
+        let mut desc = v.desc.clone();
+        change(&mut desc);
+        refused(&TensorView { desc: &desc, ..v }, what);
+    }
 }
 
 #[test]

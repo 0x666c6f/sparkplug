@@ -9,6 +9,8 @@ use crate::error::BackendError;
 use crate::geometry::GdpGeom;
 use crate::weights::HostRegion;
 
+pub mod lanes;
+
 /// A device address (`void*` in the C header). 0 is NULL.
 pub type Dev = u64;
 
@@ -160,7 +162,8 @@ pub struct SpkWeight {
     pub stride_bytes: u64,
     pub sub_offsets: [u64; 4],
     /// The WHT64 sign mask of W25 experts. For MXFP4 experts 0, or the device address of their S2
-    /// planes ([`Backend::s2_pack`]): K08 then reads the scales from those.
+    /// planes ([`Backend::s2_pack`]): K08 then reads the scales from those. For MXFP4_S2 experts, whose
+    /// records have the packed scales in them, the offset of those in a record.
     pub aux: u64,
 }
 
@@ -1555,6 +1558,12 @@ pub trait Backend: Send {
     /// Ends a fork: the origin waits for the side's launches, and launches return to it.
     fn join(&mut self) -> Result<(), BackendError> {
         Ok(())
+    }
+    /// Whether the lanes of a fork can run at the same time here, so that a program must know that
+    /// they touch disjoint memory before it forks ([`lanes::Fork::check`]). Where launches run in
+    /// issue order, as on the reference, the lanes compute the same whatever they touch.
+    fn lanes_overlap(&self) -> bool {
+        !self.caps().is_reference
     }
 
     /// Device attributes (`spk_rt_probe`); `None` on a backend that is not a CUDA device.

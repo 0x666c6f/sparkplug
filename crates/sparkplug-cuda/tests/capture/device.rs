@@ -1,6 +1,8 @@
 //! Exercise the real Device and rt.cpp with host stubs in place of CUDA.
 use super::*;
 
+mod lanes;
+
 #[cfg(capture_stub_failed)]
 compile_error!("CPU capture tests require the host C++17 shim. See the build script warning.");
 

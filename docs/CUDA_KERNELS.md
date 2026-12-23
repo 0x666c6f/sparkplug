@@ -593,7 +593,7 @@ copy is lever L2 in [SPEC.md](SPEC.md) §4.
 - One token, ten routes: 185.6 µs (180.1 GB/s) against 306.5 µs (109.0 GB/s) on `k_expert`
   ([M2_NOTES.md](M2_NOTES.md) §9).
 
-**Packed scales (MXFP4-S2, `--packed-scales`, off; not measured on the device yet).** Where the exponents
+**Packed scales (MXFP4-S2, `--packed-scales`, off; not run on the device yet).** Where the exponents
 of a row lie within 3 of the least one, a base and two bits a group say the same: 58,112 B of scales an
 expert instead of 196,608 B, 4.14% less of its 3,342,336 B (`kernels/k08_s2.cuh`; ADR-013 §4).
 
@@ -604,10 +604,27 @@ expert instead of 196,608 B, 4.14% less of its 3,342,336 B (`kernels/k08_s2.cuh`
   W1's in the rest of the plane, which has room for 1,674 rows an expert. An expert with more of them
   leaves its whole tensor as it was.
 - `SpkWeight.aux` of an MXFP4 tensor is the address of its planes, or 0. With planes, K08 runs `k_s2_line`
-  (up to eight rows) and `k_s2_wide` instead of `k_expert_line` and `k_expert`: the same MMAs and the
-  same sums in the same order, so `h`, `y` and `out` have the same bits.
+  (a step's rows, up to 16) and `k_s2_wide` instead of `k_expert_line` and `k_expert`: the same MMAs and
+  the same sums in the same order, so `h`, `y` and `out` have the same bits.
 - The copies in device memory no longer have the CRC32C of the artifact's sections. Only residency
   `device` is packed; a mapped artifact never is.
+
+**Records of format 22 (`MXFP4_S2`; not run on the device yet).** The artifact has the same planes, behind the
+MXFP4 record that each of its records of 3,403,776 B begins with (ADR-013 §4.2). K08 reads them with the same
+kernels, `k_s2_line<FMT, STAGE, EP>` and `k_s2_wide<FMT, STAGE>`: `FMT` is 1 for planes made at start-up and 2 for
+format 22.
+
+- `SpkWeight.aux` is the byte of a record at which its planes begin, 3,342,336 for experts of [4096, 768]. A
+  call with another offset, stride or size is refused.
+- The record has kept W1's scale plane, and a far row of W1 is read from there: that is all `FMT` changes. W2's
+  kernels are the same ones for both, with `FMT` 1.
+- Without far rows an expert is read with 4.14% fewer bytes, as above. A far row of W1 costs more here, a line
+  of 128 B for its 24 B: with 15% of the rows far the saving is 1.88%, and 3.24% with planes made at start-up
+  `[MEASURED-CPU: the lines the kernels read, tools/p4_p5_proto]`.
+- For records of another geometry, or off a line boundary, there are no S2 kernels. K08 reads them by the
+  scales of the MXFP4 record.
+- The engine cannot open such an artifact yet: the inventory of `sparkplug-models` asks for experts in `W25Q2`
+  or `MXFP4`.
 
 ### K09 `gdp_decode`
 

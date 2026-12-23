@@ -138,6 +138,23 @@ pub fn turn(artifact: &Path) {
     file.write_all_at(&values, norm.offset).unwrap();
 }
 
+/// The token that a byte is by itself.
+pub fn byte_token(b: u8) -> u64 {
+    (fixture::N_SPECIAL + usize::from(b)) as u64
+}
+
+/// Writes not-a-number over the embedding of `b` in `artifact`: from its next step on, a server that has the file mapped
+/// has no numbers for a text with that byte in it. Any other text it reads as before.
+pub fn spoil(artifact: &Path, b: u8) {
+    use std::os::unix::fs::FileExt;
+    let (index, _) = sparkplug_format::Artifact::open(artifact).unwrap();
+    let table = index.tensors.iter().find(|t| t.role() == Some(TensorRole::EmbedTok)).expect("embeddings");
+    let row = table.bytes / u64::from(table.shape[0]);
+    let file = std::fs::OpenOptions::new().write(true).open(artifact).unwrap();
+    // All ones is not a number in every float format.
+    file.write_all_at(&vec![0xff; row as usize], table.offset + byte_token(b) * row).unwrap();
+}
+
 /// A tiny checkpoint and the artifact the CLI converted from it with the default recipe.
 pub struct Converted {
     pub dir: tempfile::TempDir,
@@ -236,7 +253,7 @@ pub fn says_close(raw: &str) -> bool {
 /// A chat request with an answer of `tokens` tokens: the tiny model, which says whatever comes to its
 /// mind, is left one letter to say, so nothing ends the answer before.
 pub fn long_answer(tokens: u32, stream: bool) -> String {
-    let letter = fixture::N_SPECIAL + b'a' as usize;
+    let letter = byte_token(b'a');
     format!(
         "{{\"model\":\"nemochonk-nano\",\"stream\":{stream},\"max_tokens\":{tokens},\"temperature\":0,\"logit_bias\":{{\"{letter}\":100}},\
          \"messages\":[{{\"role\":\"user\",\"content\":\"hello\"}}]}}"

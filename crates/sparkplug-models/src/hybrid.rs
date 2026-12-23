@@ -10,10 +10,13 @@
 //! the LM head, and step programs over several decoding slots: the windows of all entries go
 //! through the weights together, and the kernels that touch a slot's state find it by entry
 //! (`SPK_MAX_ENTRIES`).
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::Value;
 use sparkplug_core::arch::*;
+use sparkplug_core::backend::lanes::{self, Fork};
 use sparkplug_core::backend::*;
 use sparkplug_core::engine::RouterConfig;
 use sparkplug_core::error::ArchError;
@@ -770,6 +773,7 @@ impl ModelArch for HybridArch {
             screen: None,
             draft_screen: None,
             dual: false,
+            passed: RefCell::default(),
             bufs,
             control: scratch.control,
         }))
@@ -1000,8 +1004,11 @@ struct BoundHybrid {
     screen: Option<Screen>,
     /// The draft head's screen (lever L1) as the engine enabled it.
     draft_screen: Option<Screen>,
-    /// Dual stream (ADR-013 §3): a step's MoE blocks run their routed experts on the side lane.
+    /// Dual stream (ADR-013 §3): a step's MoE blocks run their routed experts on the side lane, each
+    /// if its lanes pass the gate ([`Self::two_lanes`]).
     dual: bool,
+    /// Whether they passed: by the entries and rows of the pass, and the fork's place in the step.
+    passed: RefCell<BTreeMap<(u32, u32, usize), bool>>,
     bufs: Bufs,
     control: ControlAddrs,
 }
@@ -1129,6 +1136,39 @@ const fn bf16_rows(rows: u32, width: u32) -> u64 {
 }
 
 impl BoundHybrid {
+    /// Runs what `side` launches beside what `origin` launches, as the two lanes of a fork (ADR-013 §3), and
+    /// joins them. Where lanes can run at the same time, these first have to pass the gate ([`Fork::check`]).
+    /// `false`, and nothing launched, if they do not: the caller then runs its one-stream order.
+    ///
+    /// `fork` is the fork's place in the step. In every pass of as many entries and rows its lanes launch the
+    /// same, so the gate is asked once: it allocates, and a warm step may not (docs/V2_SPEC_TREE.md, H-14).
+    fn two_lanes(
+        &self,
+        pass: Pass,
+        fork: usize,
+        sink: &mut dyn Backend,
+        side: impl Fn(&mut dyn Backend) -> Result<(), ArchError>,
+        origin: impl Fn(&mut dyn Backend) -> Result<(), ArchError>,
+    ) -> Result<bool, ArchError> {
+        if sink.lanes_overlap() {
+            let at = (pass.entries(), pass.rows(), fork);
+            let known = self.passed.borrow().get(&at).copied();
+            let passes = match known {
+                Some(passes) => passes,
+                None => {
+                    let passes = Fork::record(sink.caps(), &side, &origin)?.check().is_ok();
+                    self.passed.borrow_mut().insert(at, passes);
+                    passes
+                }
+            };
+            if !passes {
+                return Ok(false);
+            }
+        }
+        lanes::launch(sink, side, origin)?;
+        Ok(true)
+    }
+
     fn linear(&self, sink: &mut dyn Backend, pass: Pass, w: SpkWeight, x: Dev, y: Dev, epi: Epi) -> Result<(), ArchError> {
         let (epilogue, add, mask) = match epi {
             Epi::None => (SPK_EPI_NONE, 0, 0),
@@ -1290,17 +1330,22 @@ impl BoundHybrid {
                 // they run on the side lane beside the mixer, the FFN read and the whole shared
                 // expert, and touch none of their buffers (`moe_routed`). Neither lane waits for
                 // the other's output: the next K02 adds the two (`Update::Split`), after the join.
-                sink.fork()?;
-                sink.lane(true)?;
-                self.moe_routed(m, pass, MoeIo { routed_x: b.xb, shared_x: b.xa, resid: None, out: b.upd, ctl: pass.ctl(c) }, sink)?;
-                sink.lane(false)?;
-                self.mixer(blk, pass, sink)?;
-                self.resid(sink, rows, Some(Update::Whole(blk.mixer_gains)), (g.read, norm, b.xa), None)?;
-                self.linear(sink, pass, m.shared_w1, b.xa, b.shared_h, Epi::ClampedRelu2)?;
-                self.linear(sink, pass, m.shared_w2, b.shared_h, b.shared_y, Epi::F32)?;
-                sink.join()?;
-                pending = Some(Update::Split(g));
-                continue;
+                let forked = self.two_lanes(
+                    pass,
+                    index,
+                    sink,
+                    |side| self.moe_routed(m, pass, MoeIo { routed_x: b.xb, shared_x: b.xa, resid: None, out: b.upd, ctl: pass.ctl(c) }, side),
+                    |origin| {
+                        self.mixer(blk, pass, origin)?;
+                        self.resid(origin, rows, Some(Update::Whole(blk.mixer_gains)), (g.read, norm, b.xa), None)?;
+                        self.linear(origin, pass, m.shared_w1, b.xa, b.shared_h, Epi::ClampedRelu2)?;
+                        self.linear(origin, pass, m.shared_w2, b.shared_h, b.shared_y, Epi::F32)
+                    },
+                )?;
+                if forked {
+                    pending = Some(Update::Split(g));
+                    continue;
+                }
             }
             self.mixer(blk, pass, sink)?;
             pending = Some(Update::Whole(blk.mixer_gains));
@@ -1697,8 +1742,8 @@ impl BoundHybrid {
 
     /// The drafter's latent MoE for one row per entry, from the residual after attention `r1` and
     /// the block's input `h`, into the block's output: the shared expert on the normed residual,
-    /// the routed experts on the normed input, `r1` added. `beside` is what computes `r1` (the
-    /// attention of a pass j ≥ 1; nothing at j = 0), launched first.
+    /// the routed experts on the normed input, `r1` added. `beside` is what computes `r1` for draft
+    /// `j` (the attention of a pass j ≥ 1; nothing at j = 0), launched first.
     ///
     /// With dual stream (ADR-013 §3) the routed experts need only `h`: they run on the side lane
     /// from their input norm to the experts' output, beside `beside`, the FFN read and the shared
@@ -1708,15 +1753,30 @@ impl BoundHybrid {
         &self,
         m: &MtpW,
         one: Pass,
-        r1: Dev,
-        h: Dev,
+        j: u8,
+        (r1, h): (Dev, Dev),
         beside: &dyn Fn(&mut dyn Backend) -> Result<(), ArchError>,
         sink: &mut dyn Backend,
     ) -> Result<(), ArchError> {
         let (b, rows) = (&self.bufs, one.rows());
         let (out, shared_x, routed_x) = (self.mtp_rows(one, 2), self.mtp_rows(one, 3), self.mtp_rows(one, 4));
         let io = MoeIo { routed_x, shared_x, resid: Some(r1), out, ctl: 0 };
-        if !self.dual {
+        let forked = self.dual
+            && self.two_lanes(
+                one,
+                self.blocks.len() + j as usize,
+                sink,
+                |side| {
+                    self.norm(side, rows, h, m.moe.shortcut_norm, routed_x)?;
+                    self.moe_experts(&m.moe, one, io, side)
+                },
+                |origin| {
+                    beside(origin)?;
+                    self.norm(origin, rows, r1, m.ffn_norm, shared_x)?;
+                    self.linear(origin, one, m.moe.shared_w1, shared_x, b.shared_h, Epi::ClampedRelu2)
+                },
+            )?;
+        if !forked {
             beside(sink)?;
             if rows == 1 {
                 // One launch for both reads of the FFN: the normed residual (the shared expert's
@@ -1729,15 +1789,6 @@ impl BoundHybrid {
             }
             return self.moe(&m.moe, one, io, sink);
         }
-        sink.fork()?;
-        sink.lane(true)?;
-        self.norm(sink, rows, h, m.moe.shortcut_norm, routed_x)?;
-        self.moe_experts(&m.moe, one, io, sink)?;
-        sink.lane(false)?;
-        beside(sink)?;
-        self.norm(sink, rows, r1, m.ffn_norm, shared_x)?;
-        self.linear(sink, one, m.moe.shared_w1, shared_x, b.shared_h, Epi::ClampedRelu2)?;
-        sink.join()?;
         self.linear(sink, one, m.moe.latent_up, b.lat_out, b.lat_up, Epi::Add(r1))?;
         self.linear(sink, one, m.moe.shared_w2, b.shared_h, out, Epi::Add(b.lat_up))
     }
@@ -1786,7 +1837,7 @@ impl BoundHybrid {
                 self.mtp_kv(m, one, at, sink)?;
                 self.mtp_attend(m, one, at, sink)
             };
-            self.mtp_ffn(m, one, b.xb, b.upd, &attention, sink)?;
+            self.mtp_ffn(m, one, j, (b.xb, b.upd), &attention, sink)?;
             self.mtp_head(m, one, j, sink)?;
         }
         Ok(())
@@ -1826,7 +1877,7 @@ impl BoundHybrid {
             self.commit_rows(sink, b.xb, pass, r1)?;
             self.commit_rows(sink, b.upd, pass, h)?;
             // Draft 0 of each entry, from its commit row.
-            self.mtp_ffn(m, one, r1, h, &|_| Ok(()), sink)?;
+            self.mtp_ffn(m, one, 0, (r1, h), &|_| Ok(()), sink)?;
             self.mtp_head(m, one, 0, sink)?;
             self.mtp_more_drafts(m, one, drafts, sink)?;
         }
@@ -1909,6 +1960,8 @@ impl BoundArch for BoundHybrid {
     /// The trunk's experts, if the recipe has them in MXFP4, and the drafter's, one tensor after the
     /// other through one image. A tensor the backend does not find usable stays as it is.
     fn pack_scales(&mut self, backend: &mut dyn Backend) -> Result<PackedScales, ArchError> {
+        // Packed scales lie elsewhere: the gate has to see the experts again.
+        self.passed.get_mut().clear();
         let trunk = self.blocks.iter_mut().filter_map(|b| if let FfnW::Moe(m) = &mut b.ffn { Some(&mut m.experts) } else { None });
         let all = trunk.chain(self.mtp.iter_mut().map(|m| &mut m.moe.experts));
         let experts: Vec<&mut SpkWeight> = all.filter(|w| w.format == TensorFormat::Mxfp4 as u32).collect();
@@ -1992,3 +2045,565 @@ fn routing_of(store: &dyn WeightStore, router: &RouterConfig) -> Result<Routing,
 /// The ids of the special tokens every hybrid model shares.
 pub const BOS: TokenId = 1;
 pub const EOS: TokenId = 2;
+
+#[cfg(test)]
+mod tests {
+    //! The forks of a step (ADR-013 §3) on a device that runs their lanes in any order, and the gate in
+    //! front of them.
+    use std::cell::Cell;
+    use std::collections::{BTreeSet, VecDeque};
+    use std::sync::OnceLock;
+
+    use sparkplug_core::backend::lanes::{ir, touches, MEMORY, STATE};
+    use sparkplug_core::error::{BackendError, WeightError};
+    use sparkplug_core::reference::ReferenceBackend;
+    use sparkplug_core::weights::{HostRegion, Residency, TensorDesc};
+    use sparkplug_format::convert::inventory::{self, Dims};
+    use sparkplug_format::image::desc;
+    use sparkplug_format::MemStore;
+
+    use super::*;
+
+    const RECIPES: [RecipeId; 2] = [RecipeId::W25_INT4_MXFP8, RecipeId::MXFP4];
+
+    /// All memory, allocation by allocation.
+    type Image = Vec<Vec<u8>>;
+
+    /// Bytes that are the same in every run. No number made of them is zero, large, or a mapped address.
+    fn noise(seed: u64, bytes: u64) -> Vec<u8> {
+        let mut x = 0x9E37_79B9_7F4A_7C15 ^ seed;
+        let next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            0x10 | (x as u8 & 0x2F)
+        };
+        std::iter::repeat_with(next).take(bytes as usize).collect()
+    }
+
+    /// The reference kernels behind two streams. What the lanes of a fork launch waits for the join, and runs
+    /// there in the order `turns` says: bit i is whether the side lane has turn i.
+    struct TwoStreams {
+        inner: ReferenceBackend,
+        turns: u64,
+        /// Whether they overlap, for all the program knows.
+        overlap: bool,
+        /// How often the gate was asked: nothing else in a step looks at the capabilities.
+        asked: Cell<usize>,
+        /// Hold what runs to [`touches`]; the families held so far.
+        hold: Option<BTreeSet<&'static str>>,
+        memory: Vec<Buf>,
+        /// Where a launch may reach: the allocations and the weights.
+        places: Vec<HostRegion>,
+        lanes: Option<[VecDeque<OwnedCall>; 2]>,
+        side: bool,
+        /// Launches, forks and joins, as they were issued.
+        log: Vec<String>,
+    }
+
+    impl TwoStreams {
+        fn new() -> TwoStreams {
+            let inner = ReferenceBackend::new();
+            let asked = Cell::new(0);
+            TwoStreams { inner, turns: 0, overlap: true, asked, hold: None, memory: vec![], places: vec![], lanes: None, side: false, log: vec![] }
+        }
+
+        /// One that records what it is given and runs nothing.
+        fn on_paper(places: &[HostRegion]) -> TwoStreams {
+            let mut device = TwoStreams { places: places.to_vec(), ..TwoStreams::new() };
+            device.inner.begin_graph().unwrap();
+            device
+        }
+
+        fn image(&self) -> Image {
+            self.memory.iter().map(|b| self.inner.mem().read(b.dev, b.bytes as usize).unwrap()).collect()
+        }
+
+        fn put(&mut self, image: &Image) {
+            for (b, bytes) in self.memory.iter().zip(image) {
+                self.inner.mem_mut().write(b.dev, bytes).unwrap();
+            }
+        }
+
+        /// The parts of the allocations that `ranges` cover. The state is one range, wherever it lies.
+        fn covered(&self, ranges: &[ir::Range]) -> Vec<(usize, std::ops::Range<usize>)> {
+            let of = |r: &ir::Range| {
+                let r = *r;
+                self.memory.iter().enumerate().filter_map(move |(i, b)| {
+                    let (start, end) = match r.res {
+                        STATE if b.class == MemClass::State => (0, b.bytes),
+                        STATE => return None,
+                        _ => (r.start.max(b.dev) - b.dev, r.end.clamp(b.dev, b.dev + b.bytes) - b.dev),
+                    };
+                    (start < end).then_some((i, start as usize..end as usize))
+                })
+            };
+            ranges.iter().flat_map(of).collect()
+        }
+
+        /// Runs `call`, then once more with noise in all that `n` does not say it reads. It has to write the
+        /// same bytes, where `n` says and nowhere else.
+        fn run_held(&mut self, call: &KernelCall<'_>, n: &ir::Node) -> Result<(), BackendError> {
+            let before = self.image();
+            self.inner.launch(call)?;
+            let after = self.image();
+            let mut noisy: Image = self.memory.iter().zip(0..).map(|(b, i)| noise(!i, b.bytes)).collect();
+            for (b, bytes) in self.memory.iter().zip(&mut noisy).filter(|(b, _)| b.class == MemClass::Control) {
+                // The reference K05 writes a control block back whole, with zeros for its padding.
+                let blocks = bytes.chunks_exact_mut(SpkStepCtl::BYTES).take(b.bytes as usize / SpkStepCtl::BYTES);
+                blocks.for_each(|c| c.copy_from_slice(&SpkStepCtl::from_bytes(c).to_bytes()));
+            }
+            for (i, r) in self.covered(&n.reads) {
+                noisy[i][r.clone()].copy_from_slice(&before[i][r]);
+            }
+            self.put(&noisy);
+            self.inner.launch(call)?;
+            let again = self.image();
+            self.put(&after);
+            let (mut before, mut noisy) = (before, noisy);
+            for (i, p) in self.covered(&n.writes).into_iter().flat_map(|(i, r)| r.map(move |p| (i, p))) {
+                let untouched = after[i][p] == before[i][p] && again[i][p] == noisy[i][p];
+                assert!(untouched || after[i][p] == again[i][p], "{} reads more than the table says", call.family());
+                (before[i][p], noisy[i][p]) = (after[i][p], again[i][p]);
+            }
+            assert!(before == after && noisy == again, "{} writes more than the table says", call.family());
+            Ok(())
+        }
+
+        fn run(&mut self, call: &KernelCall<'_>) -> Result<(), BackendError> {
+            match (&mut self.hold, touches(call)) {
+                (Some(held), Some(n)) => {
+                    held.insert(call.family());
+                    self.run_held(call, &n)
+                }
+                _ => self.inner.launch(call),
+            }
+        }
+    }
+
+    impl Backend for TwoStreams {
+        fn caps(&self) -> &DeviceCaps {
+            self.asked.set(self.asked.get() + 1);
+            self.inner.caps()
+        }
+        fn lanes_overlap(&self) -> bool {
+            self.overlap
+        }
+        fn launch(&mut self, call: &KernelCall<'_>) -> Result<(), BackendError> {
+            self.log.push(format!("{call:?}"));
+            // The table names nothing beyond a buffer: for what lies there the gate would refuse a fork.
+            let named = touches(call).into_iter().flat_map(|n| n.reads.into_iter().chain(n.writes)).filter(|r| r.res == MEMORY);
+            for r in named {
+                let within = self.places.iter().any(|p| p.addr <= r.start && r.end <= p.addr + p.bytes);
+                assert!(within, "{}: [{:#x}, {:#x}) is in no buffer", call.family(), r.start, r.end);
+            }
+            let Some(lanes) = &mut self.lanes else { return self.run(call) };
+            lanes[self.side as usize].push_back(OwnedCall::of(call));
+            Ok(())
+        }
+        fn fork(&mut self) -> Result<(), BackendError> {
+            self.log.push("fork".into());
+            self.lanes = Some(Default::default());
+            Ok(())
+        }
+        fn lane(&mut self, side: bool) -> Result<(), BackendError> {
+            self.side = side;
+            Ok(())
+        }
+        fn join(&mut self) -> Result<(), BackendError> {
+            self.log.push("join".into());
+            let ([mut origin, mut side], mut turns) = (self.lanes.take().unwrap(), self.turns);
+            let fork = Fork { side: side.iter().copied().collect(), origin: origin.iter().copied().collect() };
+            assert!(!self.overlap || fork.check().is_ok(), "launched, and refused by the gate: {:?}", fork.check());
+            loop {
+                let (first, then) = if turns & 1 != 0 { (&mut side, &mut origin) } else { (&mut origin, &mut side) };
+                let Some(c) = first.pop_front().or_else(|| then.pop_front()) else { return Ok(()) };
+                self.run(&c.as_call())?;
+                turns = turns.rotate_right(1);
+            }
+        }
+        fn alloc(&mut self, bytes: u64, class: MemClass) -> Result<Buf, BackendError> {
+            let buf = self.inner.alloc(bytes, class)?;
+            self.memory.push(buf);
+            self.places.push(HostRegion { addr: buf.dev, bytes });
+            Ok(buf)
+        }
+        fn free(&mut self, buf: Buf) {
+            self.memory.retain(|b| *b != buf);
+            self.inner.free(buf);
+        }
+        fn adopt(&mut self, region: HostRegion, read_only: bool) -> Result<Dev, BackendError> {
+            self.places.push(region);
+            self.inner.adopt(region, read_only)
+        }
+        fn copy(&mut self, dst: BufSlice, src: BufSlice) -> Result<(), BackendError> {
+            self.inner.copy(dst, src)
+        }
+        fn begin_graph(&mut self) -> Result<(), BackendError> {
+            self.inner.begin_graph()
+        }
+        fn end_graph(&mut self) -> Result<GraphId, BackendError> {
+            self.inner.end_graph()
+        }
+        fn run_graph(&mut self, g: GraphId) -> Result<(), BackendError> {
+            self.inner.run_graph(g)
+        }
+        fn sync(&mut self) -> Result<(), BackendError> {
+            self.inner.sync()
+        }
+        fn write(&mut self, dst: Dev, data: &[u8]) -> Result<(), BackendError> {
+            self.inner.write(dst, data)
+        }
+        fn read(&mut self, src: Dev, out: &mut [u8]) -> Result<(), BackendError> {
+            self.inner.read(src, out)
+        }
+    }
+
+    /// The side lane first, the origin first, then orders in which they take turns.
+    fn orders() -> impl Iterator<Item = u64> {
+        [!0, 0].into_iter().chain((1..100).map(|i: u64| i.wrapping_mul(0x9E37_79B9_7F4A_7C15)))
+    }
+
+    fn forks(log: &[String]) -> usize {
+        log.iter().filter(|e| *e == "fork").count()
+    }
+
+    /// The tiny fixture with experts behind both of its mixers: the tensors that its first block, a GDP mixer
+    /// with a dense FFN, lacks for them are its second one's. In the reference model 20 of the 28 blocks with
+    /// experts have a GDP mixer.
+    struct Fixture {
+        made: MemStore,
+        params: Vec<u8>,
+    }
+
+    impl Fixture {
+        fn of(recipe: RecipeId) -> &'static Fixture {
+            static MADE: [OnceLock<Fixture>; 2] = [const { OnceLock::new() }; 2];
+            MADE[(recipe == RecipeId::MXFP4) as usize].get_or_init(|| {
+                let dir = tempfile::tempdir().unwrap();
+                let (_, report) = sparkplug_format::fixture::build_artifact(dir.path(), 7, recipe).unwrap();
+                let made = MemStore::from_bytes(&std::fs::read(&report.output).unwrap()).unwrap();
+                let mut params: Value = serde_json::from_slice(made.metadata(MetaKind::Params).unwrap()).unwrap();
+                assert_eq!(params["hybrid_layer_pattern"], "M-*E");
+                params["hybrid_layer_pattern"] = "ME*E".into();
+                Fixture { made, params: params.to_string().into_bytes() }
+            })
+        }
+    }
+
+    impl WeightStore for Fixture {
+        fn arch_id(&self) -> ArchId {
+            self.made.arch_id()
+        }
+        fn recipe(&self) -> RecipeId {
+            self.made.recipe()
+        }
+        fn tensor(&self, role: TensorRole, layer: Option<u16>) -> Result<TensorView<'_>, WeightError> {
+            self.made.tensor(role, layer).or_else(|e| if layer == Some(0) { self.made.tensor(role, Some(1)) } else { Err(e) })
+        }
+        fn tensors(&self) -> &[TensorDesc] {
+            self.made.tensors()
+        }
+        fn metadata(&self, kind: MetaKind) -> Option<&[u8]> {
+            if kind == MetaKind::Params {
+                Some(&self.params)
+            } else {
+                self.made.metadata(kind)
+            }
+        }
+        fn residency(&self) -> Residency {
+            self.made.residency()
+        }
+        fn total_bytes(&self) -> u64 {
+            self.made.total_bytes()
+        }
+        fn payload_region(&self) -> HostRegion {
+            self.made.payload_region()
+        }
+    }
+
+    /// Steps of the fixture's program, over slots whose state is made up.
+    struct Rig {
+        store: &'static Fixture,
+        arch: Arc<HybridArch>,
+        scratch: ScratchMap,
+        shape: StepShape,
+        device: TwoStreams,
+        /// The memory every run starts with.
+        start: Image,
+    }
+
+    impl Rig {
+        fn new(recipe: RecipeId, entries: u8, k: u8) -> Rig {
+            let (store, mut device) = (Fixture::of(recipe), TwoStreams::new());
+            device.adopt(store.payload_region(), true).unwrap();
+            let arch = arch_from_store(store, &RouterConfig::default()).unwrap();
+            let limits = Limits { max_prefill_rows: 1, max_step_rows: 3, max_step_entries: 3, max_program_rows: 9, max_context: 64 };
+            let mut scratch = ScratchMap::default();
+            for (name, bytes) in arch.scratch_plan(&limits).buffers {
+                scratch.buffers.insert(name, device.alloc(bytes, MemClass::Scratch).unwrap());
+            }
+            let (mut blocks, mut records) = (vec![], vec![]);
+            let (g, capacity) = (arch.state_geometry(), limits.max_context as u64);
+            for e in 0..entries as u32 {
+                let window_ids = std::array::from_fn(|i| 20 + 7 * e + i as u32);
+                let block = SpkStepCtl { slot_id: e, position: 24 + e as u64, rows: 1 + k as u32, k_drafts: k as u32, window_ids, ..Default::default() };
+                blocks.extend(block.to_bytes());
+                let mut state = |bytes: u64| device.alloc(bytes, MemClass::State).unwrap().dev;
+                let ring = state(g.ring_entries as u64 * g.recurrent_bytes);
+                let mut v = SpkSlotView { ring, capacity_tokens: capacity, recurrent_bytes: g.recurrent_bytes, ..Default::default() };
+                (v.kv_layers, v.ring_entries) = (g.kv_layers as u32, g.ring_entries as u32);
+                for l in 0..g.kv_layers as usize {
+                    (v.kv_rows[l], v.index_keys[l]) = (state(capacity * g.kv_row_bytes as u64), state(capacity * g.index_key_bytes as u64));
+                }
+                records.extend(v.to_bytes());
+            }
+            let [ctl, slot] = [&blocks, &records].map(|b| device.alloc(b.len() as u64, MemClass::Control).unwrap().dev);
+            scratch.control = ControlAddrs { ctl, slot, ..Default::default() };
+            let start = device.memory.iter().zip(0..).map(|(b, i)| noise(i, b.bytes)).collect();
+            device.put(&start);
+            device.write(ctl, &blocks).unwrap();
+            device.write(slot, &records).unwrap();
+            let start = device.image();
+            let drafter = if k > 0 { Drafter::Draft(k) } else { Drafter::Off };
+            let shape = StepShape { entries, k, head: HeadMode::Full, part: StepPart::Whole, drafter };
+            Rig { store, arch, scratch, shape, device, start }
+        }
+
+        /// Puts two buffers in one place.
+        fn share(&mut self, a: &str, b: &str) {
+            let larger = [a, b].map(|n| self.scratch.buffers[n]).into_iter().max_by_key(|b| b.bytes).unwrap();
+            for name in [a, b] {
+                self.scratch.buffers.get_mut(name).unwrap().dev = larger.dev;
+            }
+        }
+
+        fn bind(&self, dual: bool) -> Box<dyn BoundArch> {
+            let mut bound = self.arch.bind(self.store, &self.scratch, self.store.recipe()).unwrap();
+            assert!(!dual || bound.enable_dual_stream());
+            bound
+        }
+
+        /// What two steps launch, and all memory after them.
+        fn run(&mut self, dual: bool) -> (Vec<String>, Image) {
+            let bound = self.bind(dual);
+            self.device.put(&self.start);
+            for _ in 0..2 {
+                bound.emit_step(self.shape, &mut self.device).unwrap();
+            }
+            (std::mem::take(&mut self.device.log), self.device.image())
+        }
+
+        /// The buffers in which two images differ; "" is the state or a control block.
+        fn differ(&self, a: &Image, b: &Image) -> BTreeSet<&str> {
+            let name = |i: usize| self.scratch.buffers.iter().find(|(_, b)| b.dev == self.device.memory[i].dev).map_or("", |(n, _)| n);
+            (0..a.len()).filter(|&i| a[i] != b[i]).map(name).collect()
+        }
+    }
+
+    /// Whatever order the lanes run in, a step leaves the bytes that one stream leaves: the state, the control
+    /// blocks, the logits, the drafts and the scratch. Only the two buffers in which an update waits for K02 may
+    /// differ: one stream has no use for `shared_y`, and leaves the last update in `upd`.
+    #[test]
+    fn a_step_with_forks_leaves_the_bytes_of_one_stream() {
+        for (recipe, (entries, k)) in RECIPES.into_iter().flat_map(|r| [(1, 0), (1, 2), (2, 1), (3, 2)].map(|s| (r, s))) {
+            let mut rig = Rig::new(recipe, entries, k);
+            let (launches, one) = rig.run(false);
+            assert_eq!(forks(&launches), 0);
+            for turns in orders().take(8) {
+                let at = format!("{}, {entries} entries, K = {k}, turns {turns:#x}", recipe.name());
+                rig.device.turns = turns;
+                let (launches, two) = rig.run(true);
+                assert_eq!(forks(&launches), 2 * (2 + k as usize), "{at}: a fork for each block with experts and each draft of two steps");
+                let other = rig.differ(&one, &two);
+                assert!(other.is_subset(&["shared_y", "upd"].into()), "{at}: {other:?}");
+            }
+        }
+    }
+
+    /// Two buffers that one stream never has in use at the same time may be one. The lanes of a fork may
+    /// not: the gate refuses each fork that uses both, and what is launched instead is what one stream
+    /// launches. Without the gate, the logits depend on the order the lanes run in.
+    #[test]
+    fn a_fork_whose_lanes_share_a_buffer_runs_in_one_stream() {
+        for recipe in RECIPES {
+            // Every fork uses `shared_h`; `shared_y` only those of the trunk, not those of the two drafts.
+            for (origins, left) in [("shared_h", 0), ("shared_y", 2 * 2)] {
+                let at = format!("{}: `{origins}` of the origin and `moe_y` of the side lane", recipe.name());
+                let mut rig = Rig::new(recipe, 1, 2);
+                rig.share(origins, "moe_y");
+                let (launches, one) = rig.run(false);
+                for turns in orders().take(4) {
+                    rig.device.turns = turns;
+                    let (instead, two) = rig.run(true);
+                    assert_eq!(forks(&instead), left, "{at}");
+                    assert!(left > 0 || instead == launches, "{at}");
+                    assert_eq!(rig.differ(&one, &two), BTreeSet::new(), "{at}");
+                }
+                rig.device.overlap = false;
+                let mut depends = |turns| {
+                    rig.device.turns = turns;
+                    let two = rig.run(true).1;
+                    rig.differ(&one, &two).contains("logits")
+                };
+                assert!(orders().any(&mut depends) && !orders().all(depends), "{at}");
+            }
+        }
+    }
+
+    /// Nor may a launch run beside another if the gate does not know what it touches, as of K06 and K08
+    /// with fewer slots in `h` than routes.
+    #[test]
+    fn a_fork_with_a_launch_the_gate_does_not_know_runs_in_one_stream() {
+        for recipe in RECIPES {
+            let mut rig = Rig::new(recipe, 2, 1);
+            // Room for one row. The reference has no such kernel either, so this is on paper.
+            rig.scratch.buffers.get_mut("moe_h").unwrap().bytes /= 9;
+            rig.device.inner.begin_graph().unwrap();
+            let (launches, _) = rig.run(false);
+            assert!(rig.run(true).0 == launches && forks(&launches) == 0, "{}", recipe.name());
+        }
+    }
+
+    /// The gate is asked about a fork once for each shape of a pass, so a step like one before it costs the host
+    /// nothing. What it says goes for that shape alone: here `shared_y` begins two rows into `lat_up`, and the
+    /// trunk forks in passes of one row and of two, but not of three.
+    #[test]
+    fn the_gate_is_asked_once_for_each_shape_of_a_pass() {
+        for recipe in RECIPES {
+            let mut rig = Rig::new(recipe, 3, 2);
+            let two_rows = bf16_rows(2, rig.arch.dims.d_model);
+            rig.scratch.buffers.get_mut("shared_y").unwrap().dev = rig.scratch.buffers["lat_up"].dev + two_rows;
+            let mut bound = rig.bind(true);
+            // On paper: the control blocks are those of a step of three entries.
+            rig.device.inner.begin_graph().unwrap();
+            // How often the gate is asked in a step, and the forks there are.
+            let mut step = |bound: &dyn BoundArch, entries: u8, k: u8| {
+                let drafter = if k > 0 { Drafter::Draft(k) } else { Drafter::Off };
+                bound.emit_step(StepShape { entries, k, drafter, ..rig.shape }, &mut rig.device).unwrap();
+                (rig.device.asked.take(), forks(&std::mem::take(&mut rig.device.log)))
+            };
+            // Two blocks have experts. The first draft is the same after every pass of as many entries.
+            let shapes = [((1, 0), 2, 2), ((1, 1), 2 + 1, 2 + 1), ((1, 2), 2 + 1, 2), ((3, 0), 2, 0), ((2, 0), 2, 2), ((2, 1), 2 + 1, 1)];
+            for ((entries, k), asked, forks) in shapes {
+                assert_eq!(step(bound.as_ref(), entries, k), (asked, forks), "{}, {entries} entries, K = {k}", recipe.name());
+            }
+            for ((entries, k), _, forks) in shapes {
+                assert_eq!(step(bound.as_ref(), entries, k), (0, forks), "{}, {entries} entries, K = {k}, again", recipe.name());
+            }
+            // Where the scales of the experts lie may be another place now.
+            bound.pack_scales(&mut ReferenceBackend::new()).unwrap();
+            assert_eq!(step(bound.as_ref(), 1, 0), (2, 2), "{}", recipe.name());
+        }
+    }
+
+    /// What the gate goes by ([`touches`]) is what the reference kernels do.
+    #[test]
+    fn no_launch_reads_or_writes_more_than_the_gate_knows() {
+        for (recipe, experts) in RECIPES.into_iter().zip(["K06", "K08"]) {
+            for (entries, k) in [(1, 2), (2, 1)] {
+                let mut rig = Rig::new(recipe, entries, k);
+                rig.device.hold = Some(BTreeSet::new());
+                rig.run(true);
+                rig.run(false);
+                let held = rig.device.hold.unwrap();
+                assert!(held.is_superset(&["K02", "K03", "K05", experts, "K09", "K11", "K12"].into()), "{held:?}");
+            }
+        }
+    }
+
+    /// `params.json` of the reference checkpoint, reduced to what the converter and the program read.
+    const REFERENCE_MODEL: &str = r#"{"dim":3072,"n_layers":72,"head_dim":256,"hidden_dim":12288,"n_heads":16,"n_kv_heads":1,"vocab_size":262144,
+        "hybrid_layer_pattern":"M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
+        "dsa":{"n_heads":4,"head_dim":128,"topk":2048},
+        "moe":{"num_experts":512,"num_experts_per_tok":10,"expert_hidden_dim":4096,"expert_latent_dim":768,"routed_scale":3.16},
+        "gdp":{"n_qk_heads":24,"n_v_heads":24,"qk_head_dim":128,"v_head_dim":64,"num_householder":3},"mtp":{"n_layers":1}}"#;
+
+    /// What a conversion of it writes, without the bytes: each tensor has addresses of its own.
+    struct Planned {
+        recipe: RecipeId,
+        tensors: Vec<TensorDesc>,
+        /// What the host reads of the small ones.
+        zeros: Vec<u8>,
+    }
+
+    impl Planned {
+        fn new(recipe: RecipeId) -> Planned {
+            let mut end = 0;
+            let place = |p: inventory::Planned| {
+                end += p.bytes;
+                let (offset, stride_bytes) = (end - p.bytes, p.stride);
+                let d = desc(&p.name, p.role as u16, p.layer, p.format as u16, &p.shape, p.bytes);
+                TensorDesc { offset, group: p.group, tile_rows: p.tile_rows, stride_bytes, sub_offsets: p.sub_offsets, aux: p.aux, ..d }
+            };
+            let dims = Dims::from_params(REFERENCE_MODEL.as_bytes()).unwrap();
+            let tensors = inventory::tensors(&dims, recipe, Some(44_800), None).unwrap().into_iter().map(place).collect();
+            Planned { recipe, tensors, zeros: vec![0; 8192] }
+        }
+    }
+
+    impl WeightStore for Planned {
+        fn arch_id(&self) -> ArchId {
+            ArchId::NEMOCHONK_NANO
+        }
+        fn recipe(&self) -> RecipeId {
+            self.recipe
+        }
+        fn tensor(&self, role: TensorRole, layer: Option<u16>) -> Result<TensorView<'_>, WeightError> {
+            let role = role as u16;
+            let desc = self.tensors.iter().find(|t| (t.role, t.layer) == (role, layer.unwrap_or(LAYER_GLOBAL))).ok_or(WeightError::Missing { role, layer })?;
+            let host = self.zeros.get(..desc.bytes as usize).unwrap_or(&[]);
+            Ok(TensorView { desc, host, device_addr: self.payload_region().addr + desc.offset })
+        }
+        fn tensors(&self) -> &[TensorDesc] {
+            &self.tensors
+        }
+        fn metadata(&self, kind: MetaKind) -> Option<&[u8]> {
+            (kind == MetaKind::Params).then_some(REFERENCE_MODEL.as_bytes())
+        }
+        fn residency(&self) -> Residency {
+            Residency::Device
+        }
+        fn total_bytes(&self) -> u64 {
+            self.tensors.iter().map(|t| t.bytes).sum()
+        }
+        fn payload_region(&self) -> HostRegion {
+            HostRegion { addr: 1 << 60, bytes: self.total_bytes() }
+        }
+    }
+
+    /// The gate lets every fork of the reference model run: 28 blocks with experts, and one for each draft. Its
+    /// buffers lie side by side here, without a byte between them. A prefill pass has no fork.
+    #[test]
+    fn the_gate_refuses_no_fork_of_the_reference_model() {
+        for recipe in RECIPES {
+            let store = Planned::new(recipe);
+            let arch = arch_from_store(&store, &RouterConfig::default()).unwrap();
+            // As the server runs it.
+            let limits =
+                Limits { max_prefill_rows: 8192, max_step_rows: 3, max_step_entries: SPK_MAX_ENTRIES, max_program_rows: SPK_STEP_ROWS, max_context: 131_072 };
+            let (mut end, mut places) = (1 << 61, vec![store.payload_region()]);
+            let mut place = |bytes: u64| {
+                places.push(HostRegion { addr: end, bytes });
+                end += bytes;
+                end - bytes
+            };
+            let [ctl, slot] = [SpkStepCtl::BYTES, SpkSlotView::BYTES].map(|b| place(SPK_MAX_ENTRIES as u64 * b as u64));
+            let plan = arch.scratch_plan(&limits).buffers.into_iter();
+            let buffers = plan.map(|(name, bytes)| (name, Buf { dev: place(bytes), bytes, class: MemClass::Scratch })).collect();
+            let scratch = ScratchMap { buffers, control: ControlAddrs { ctl, slot, ..Default::default() } };
+            let mut bound = arch.bind(&store, &scratch, recipe).unwrap();
+            assert!(bound.enable_dual_stream());
+            for (entries, k) in (1..=SPK_MAX_ENTRIES).flat_map(|e| (0..=2).map(move |k| (e, k))).filter(|(e, k)| e * (1 + k) <= SPK_STEP_ROWS) {
+                let drafter = if k > 0 { Drafter::Draft(k as u8) } else { Drafter::Off };
+                let mut device = TwoStreams::on_paper(&places);
+                let shape = StepShape { entries: entries as u8, k: k as u8, head: HeadMode::Full, part: StepPart::Whole, drafter };
+                bound.emit_step(shape, &mut device).unwrap();
+                assert_eq!(forks(&device.log), 28 + k as usize, "{}, {entries} entries, K = {k}", recipe.name());
+            }
+            let mut device = TwoStreams::on_paper(&places);
+            bound.emit_prefill(PrefillRows { start: 0, len: 64, checkpoints: GridBitmap::default(), ring_in: 0, ring_out: 1, mtp: true }, &mut device).unwrap();
+            assert_eq!(forks(&device.log), 0);
+        }
+    }
+}

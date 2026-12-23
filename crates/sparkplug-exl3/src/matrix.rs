@@ -150,21 +150,35 @@ impl TrellisMatrix {
         out.resize(start + (streams + subs + rows) as usize, 0);
     }
 
+    /// Reads what [`Self::write`] wrote and nothing else. Every bit stream is a valid one, so all that can be
+    /// wrong is a scale that is negative or not finite, or padding that is not zero.
     fn read(bytes: &[u8], rows: usize, cols: usize, spec: TrellisSpec) -> Result<Self, Exl3Error> {
         Self::check(rows, cols, &spec)?;
         let [streams, subs, row_plane] = Self::plane_bytes(rows, cols, &spec).map(|v| v as usize);
         if bytes.len() != streams + subs + row_plane {
             return Err(Exl3Error::Record(format!("{} bytes for a matrix of {}", bytes.len(), streams + subs + row_plane)));
         }
+        let used = |what: &str, plane: &[u8], n: usize| -> Result<Vec<u8>, Exl3Error> {
+            if plane[n..].iter().any(|&b| b != 0) {
+                return Err(Exl3Error::Record(format!("the padding after the {what}s is not zero")));
+            }
+            Ok(plane[..n].to_vec())
+        };
+        let scales = |what: &str, plane: &[u8], n: usize| -> Result<Vec<u16>, Exl3Error> {
+            let scales: Vec<u16> = used(what, plane, 2 * n)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            match scales.iter().position(|&s| s >= 0x7C00) {
+                Some(i) => Err(Exl3Error::Record(format!("{what} {i} is {}", f16_to_f32(scales[i])))),
+                None => Ok(scales),
+            }
+        };
         let n_sub = rows / SUB * (cols / SUB);
-        let fp16 = |plane: &[u8], n: usize| -> Vec<u16> { plane[..2 * n].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect() };
         Ok(TrellisMatrix {
             rows,
             cols,
             spec,
-            streams: bytes[..n_sub * spec.stream_bytes()].to_vec(),
-            sub_scales: fp16(&bytes[streams..], n_sub),
-            row_scales: fp16(&bytes[streams + subs..], rows),
+            streams: used("bit stream", &bytes[..streams], n_sub * spec.stream_bytes())?,
+            sub_scales: scales("sub-tile scale", &bytes[streams..streams + subs], n_sub)?,
+            row_scales: scales("row scale", &bytes[streams + subs..], rows)?,
         })
     }
 }
