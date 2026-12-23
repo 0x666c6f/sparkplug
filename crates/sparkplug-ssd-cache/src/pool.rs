@@ -42,7 +42,7 @@ use sparkplug_core::backend::{Backend, Dev, DeviceCaps, SpkSlotView};
 use sparkplug_core::engine::RouterConfig;
 use sparkplug_core::error::{BackendError, StateError};
 use sparkplug_core::ids::{ArchId, Position, RecipeId, SlotId, TokenId};
-use sparkplug_core::state::{CachePolicy, CheckpointKind, Outcome, PoolStats, SlotLease, StatePool};
+use sparkplug_core::state::{CachePolicy, CacheRetention, CheckpointKind, Outcome, PoolStats, SlotLease, StatePool};
 
 use crate::format::strip_start;
 use crate::key::{chain, child_key};
@@ -261,6 +261,12 @@ impl<P: StatePool> StatePool for SsdStatePool<P> {
             ssd.released(lease.slot, view, outcome);
         }
         self.inner.release(lease, outcome)
+    }
+
+    fn retain(&mut self, lease: &SlotLease, hint: &CacheRetention) {
+        // The order in which the slots give way is the inner pool's. What is on the drive is kept by the drive's
+        // own order, the least recently used first.
+        self.inner.retain(lease, hint)
     }
 
     fn ensure_kv(&mut self, lease: &SlotLease, upto: Position, backend: &mut dyn Backend) -> Result<(), StateError> {

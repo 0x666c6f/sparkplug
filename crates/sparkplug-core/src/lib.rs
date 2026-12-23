@@ -32,6 +32,6 @@ pub use error::*;
 pub use ids::*;
 pub use profile::{ProfileError, ProfileEvidence, ProfileResolution, ResolvedProfile, RuntimeProfile};
 pub use sampler::{Sampler, SamplingParams};
-pub use state::{CachePolicy, HostStatePool, PoolConfig, StatePool};
+pub use state::{CacheKey, CachePolicy, CachePriority, CacheRetention, HostStatePool, PoolConfig, RetentionLimits, StatePool};
 pub use tokenizer::{ByteTokenizer, StreamDecoder, Tokenizer};
 pub use weights::*;

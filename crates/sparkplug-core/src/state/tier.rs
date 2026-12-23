@@ -28,6 +28,13 @@
 //!
 //! A newcomer is held to the same measure: while there is no room, the cheapest goes, and that may be
 //! the newcomer. It is then refused, and nothing is given up for it. That ages what is there, too.
+//!
+//! **Hints** ([`super::retain`]). A restore point has the hint of the request whose slot it came from, and
+//! while that lives its standing comes before its worth: what stands lower is given up first, and among
+//! what stands alike the order is the one above. Without hints everything stands alike, and once a hint has
+//! run out its restore point is worth what GreedyDual-Size says and nothing more. One group of requests
+//! holds no more than half of the tier's frames by its hints: when it brings more, those of its restore points
+//! lose theirs that have the lowest priority, and of one priority those used longest ago.
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
@@ -38,6 +45,7 @@ use crate::error::{BackendError, StateError};
 use crate::ids::{Position, TokenId};
 
 use super::arena::{Arena, Frames};
+use super::retain::{standing, Kept, Standing, PLAIN};
 use super::tree::{common, NodeId, Point, Tree, ROOT, STRIP};
 
 const GRID: Position = STRIP as Position;
@@ -294,7 +302,7 @@ impl Tier {
             // Without GDP states any strip can be resumed at. From here on, what comes after it is
             // older than it.
             empty => {
-                *empty = Some(Point { state: vec![], base, used });
+                *empty = Some(Point { state: vec![], base, used, kept: None });
                 self.counts.points.fetch_add(1, Relaxed);
             }
         }
@@ -364,7 +372,8 @@ impl Tier {
         pin: Option<NodeId>,
         sink: &mut dyn Backend,
     ) -> Result<(), BackendError> {
-        let mut plan = Plan { ends: lost.iter().filter_map(|l| slot.path[..l.0 as usize / STRIP].last().copied()).collect(), pin, view: None };
+        let ends = lost.iter().filter_map(|l| slot.path[..l.0 as usize / STRIP].last().copied()).collect();
+        let mut plan = Plan { ends, pin, view: None, now: slot.now };
         for &(at, state) in lost {
             // Without GDP states, any part of a conversation that starts at its first token is worth
             // having, so one longer than the whole tier is cut.
@@ -391,6 +400,15 @@ impl Tier {
         self.complete(tree, slot, at, sink)?;
         if let Some(n) = self.has(tree, last, tail) {
             self.touch(tree, n);
+            // Of two requests that left it, the one whose hint stands higher has its way.
+            let had = tree[n].point.as_ref().and_then(|p| p.kept);
+            if standing(slot.kept.as_ref(), plan.now) > standing(had.as_ref(), plan.now) {
+                let frames = self.own_frames(tree, n);
+                let kept = self.within_share(tree, slot.kept, frames, plan);
+                if let (Some(p), Some(_)) = (&mut tree[n].point, kept) {
+                    p.kept = kept;
+                }
+            }
             plan.used(tree, n);
             return Ok(());
         }
@@ -401,14 +419,15 @@ impl Tier {
         let node = *way.last().expect("a restore point is not the empty prefix");
         let held = way.partition_point(|&n| tree[n].frame.is_some());
         let new = (way.len() - held) as u32;
-        if new as u64 + self.state_frames as u64 > self.frames.total() as u64 || !self.make_room(tree, &way, held, plan) {
+        let kept = self.within_share(tree, slot.kept, new as u64 + self.state_frames as u64, plan);
+        if new as u64 + self.state_frames as u64 > self.frames.total() as u64 || !self.make_room(tree, &way, held, kept, plan) {
             self.counts.refused.fetch_add(1, Relaxed);
             tree.prune(node);
             return Ok(());
         }
 
         // The state first: what an evicted one left fits it exactly, and strips would break that up.
-        let point = Point { state: self.frames.take(self.state_frames), base: 0.0, used: 0 };
+        let point = Point { state: self.frames.take(self.state_frames), base: 0.0, used: 0, kept };
         let kv = self.frames.take(new);
         let copied = self.fill(held, at, &kv, &point, slot.arena, state, sink);
         if copied.is_err() {
@@ -428,6 +447,50 @@ impl Tier {
         self.touch(tree, node);
         plan.used(tree, node);
         Ok(())
+    }
+
+    /// The frames a restore point has to itself: its GDP state, and the strips back to the restore point
+    /// before it.
+    fn own_frames(&self, tree: &Tree, node: NodeId) -> u64 {
+        let (mut strips, mut at) = (1, tree[node].parent);
+        while at != ROOT && tree[at].point.is_none() {
+            (strips, at) = (strips + 1, tree[at].parent);
+        }
+        self.state_frames as u64 + strips
+    }
+
+    /// The hint a restore point of `frames` frames comes in with: its slot's, while that lives. Its group holds
+    /// no more than half of the tier by its hints: if these frames are more than its share has left, others of its
+    /// restore points lose their hints, the lowest priority first and then the one used longest ago. One that is
+    /// too large for the share by itself comes in without, and so does one that only higher ones could make room for.
+    fn within_share(&self, tree: &mut Tree, kept: Option<Kept>, frames: u64, plan: &mut Plan) -> Option<Kept> {
+        let kept = kept.filter(|kept| kept.lives(plan.now))?;
+        if !kept.holds(plan.now) {
+            return Some(kept);
+        }
+        let share = self.frames.total() as u64 / 2;
+        if frames > share {
+            return None;
+        }
+        let lives = |n: &NodeId| tree[*n].point.as_ref().is_some_and(|p| p.kept.is_some_and(|k| k.key == kept.key && k.holds(plan.now)));
+        let place = |n: NodeId| tree[n].point.as_ref().map(|p| (p.kept.map(|k| k.priority), p.used));
+        let mut held: Vec<_> = tree.restore_points().filter(lives).map(|n| (place(n), n, self.own_frames(tree, n))).collect();
+        held.sort_unstable();
+        let mut sum: u64 = held.iter().map(|h| h.2).sum();
+        for (place, n, own) in held {
+            if sum + frames <= share {
+                break;
+            }
+            if place.is_some_and(|(priority, _)| priority > Some(kept.priority)) {
+                return None;
+            }
+            if let Some(p) = &mut tree[n].point {
+                p.kept = None;
+            }
+            plan.used(tree, n);
+            sum -= own;
+        }
+        Some(kept)
     }
 
     /// The tier may have strips of the slot's first `at` tokens from requests that did not draft. Those the
@@ -477,7 +540,7 @@ impl Tier {
     /// Makes room for a newcomer, the restore point at the end of `way`, of which the tier holds the
     /// first `held` strips, by giving up what is worth least. If that comes to be the newcomer, the
     /// answer is no, and nothing is given up.
-    fn make_room(&mut self, tree: &mut Tree, way: &[NodeId], held: usize, plan: &mut Plan) -> bool {
+    fn make_room(&mut self, tree: &mut Tree, way: &[NodeId], held: usize, kept: Option<Kept>, plan: &mut Plan) -> bool {
         let mut missing = ((way.len() - held) as u32 + self.state_frames).saturating_sub(self.frames.left());
         if missing == 0 && plan.view.is_none() {
             return true;
@@ -488,17 +551,17 @@ impl Tier {
             #[cfg(test)]
             (self.views += 1);
             // A joint is a strip of the slot, so most strips are not looked up.
-            View::of(tree, plan.pin, |n| tree[n].slots > 0 && (n == grows || plan.ends.contains(&n)))
+            View::of(tree, plan.pin, plan.now, |n| tree[n].slots > 0 && (n == grows || plan.ends.contains(&n)))
         });
         // What would be left is tried out first.
         let mut trial = view.clone();
-        let newcomer = trial.add(tree, &way[held..], grows, &plan.ends, (self.inflation, self.tick + 1));
+        let newcomer = trial.add(tree, &way[held..], grows, &plan.ends, (self.inflation, self.tick + 1), standing(kept.as_ref(), plan.now));
         let mut inflation = self.inflation;
         let mut victims = vec![];
         while missing > 0 {
             let cheapest = trial.cheapest(self);
             let Some(v) = cheapest.as_ref().filter(|v| v.i != newcomer) else {
-                self.inflation = cheapest.map_or(self.inflation, |v| self.inflation.max(v.worth));
+                self.inflation = cheapest.filter(|v| v.rank >= PLAIN).map_or(self.inflation, |v| self.inflation.max(v.worth));
                 plan.view = Some(view);
                 return false;
             };
@@ -506,7 +569,10 @@ impl Tier {
             let strips = if self.grid() { v.strips } else { v.strips.min(missing) };
             victims.push((trial.strips[v.i].node, strips, strips < v.strips));
             trial.give_up(tree, v, strips);
-            inflation = inflation.max(v.worth);
+            // What a hint sent out ahead of its worth says nothing about what the others are worth.
+            if v.rank >= PLAIN {
+                inflation = inflation.max(v.worth);
+            }
             missing = missing.saturating_sub(self.state_frames + strips);
         }
         plan.view = Some(trial);
@@ -637,6 +703,9 @@ pub(super) struct Losing<'a> {
     /// How much of the history has the drafter's KV rows.
     pub drafted: Position,
     pub arena: &'a Arena,
+    /// The hint of the request that last used it, and the time by the pool's clock.
+    pub kept: Option<Kept>,
+    pub now: std::time::Duration,
 }
 
 /// A restore point of the tier, with its bytes as kernels would find them in a slot: per layer the KV
@@ -660,6 +729,8 @@ struct Plan {
     ends: Vec<NodeId>,
     pin: Option<NodeId>,
     view: Option<View>,
+    /// The time by the pool's clock: hints live or have run out as of now.
+    now: std::time::Duration,
 }
 
 impl Plan {
@@ -667,7 +738,7 @@ impl Plan {
     fn used(&mut self, tree: &Tree, node: NodeId) {
         let Some(view) = &mut self.view else { return };
         match (view.entry(node), &tree[node].point) {
-            (Some(i), Some(p)) => view.strips[i].point = Some((p.base, p.used)),
+            (Some(i), Some(p)) => (view.strips[i].point, view.strips[i].rank) = (Some((p.base, p.used)), standing(p.kept.as_ref(), self.now)),
             // Without GDP states, that may be any strip of a chain.
             _ => self.view = None,
         }
@@ -679,12 +750,12 @@ impl Plan {
         let Some(view) = &self.view else { return };
         let joints: Vec<NodeId> = view.strips.iter().filter(|s| !s.gone).map(|s| s.node).collect();
         let list = |v: &View| {
-            let of = |s: &Strip| (s.node, s.first, v.strips[s.up].node, s.end, s.strips, s.whole, s.ways, s.on, s.point, s.stays);
+            let of = |s: &Strip| (s.node, s.first, v.strips[s.up].node, s.end, s.strips, s.whole, s.ways, s.on, s.point, s.rank, s.stays);
             let mut l: Vec<_> = v.strips.iter().filter(|s| !s.gone).map(of).collect();
             l.sort_by_key(|s| s.0);
             l
         };
-        assert_eq!(list(view), list(&View::of(tree, self.pin, |n| joints.contains(&n))));
+        assert_eq!(list(view), list(&View::of(tree, self.pin, self.now, |n| joints.contains(&n))));
     }
 }
 
@@ -713,6 +784,8 @@ struct Strip {
     /// from.
     on: u32,
     point: Option<(f64, u64)>,
+    /// Where its restore point stands by its hint, if it has one that lives ([`super::retain`]).
+    rank: Standing,
     stays: bool,
     gone: bool,
 }
@@ -720,6 +793,7 @@ struct Strip {
 /// What an eviction gives up: a restore point, and as many strips as only it needs.
 struct Victim {
     i: usize,
+    rank: Standing,
     worth: f64,
     used: u64,
     strips: u32,
@@ -728,9 +802,10 @@ struct Victim {
 impl View {
     /// A `joint` is a strip at which a chain ends whatever comes after it, so that a newcomer can hang
     /// from it. So is `pin`: without GDP states it may be any strip.
-    fn of(tree: &Tree, pin: Option<NodeId>, joint: impl Fn(NodeId) -> bool) -> View {
+    fn of(tree: &Tree, pin: Option<NodeId>, now: std::time::Duration, joint: impl Fn(NodeId) -> bool) -> View {
         let held = |n: NodeId| tree[n].children.iter().copied().filter(|&c| tree[c].frame.is_some());
-        let root = Strip { first: ROOT, node: ROOT, up: 0, end: 0, strips: 0, whole: true, ways: [0; 2], on: 0, point: None, stays: false, gone: false };
+        let root =
+            Strip { first: ROOT, node: ROOT, up: 0, end: 0, strips: 0, whole: true, ways: [0; 2], on: 0, point: None, rank: PLAIN, stays: false, gone: false };
         let mut view = View { strips: vec![root] };
         let mut i = 0;
         while i < view.strips.len() {
@@ -743,7 +818,8 @@ impl View {
                     (node, strips) = (only, strips + 1);
                 }
                 let point = tree[node].point.as_ref().map(|p| (p.base, p.used));
-                view.push(tree, kids, Strip { first, node, up: i, strips, point, stays: pin == Some(node), ..root });
+                let rank = standing(tree[node].point.as_ref().and_then(|p| p.kept.as_ref()), now);
+                view.push(tree, kids, Strip { first, node, up: i, strips, point, rank, stays: pin == Some(node), ..root });
             }
             i += 1;
         }
@@ -789,7 +865,7 @@ impl View {
 
     /// Adds a newcomer: the strips `new` after `grows`, or none, and the restore point it ends with.
     /// Returns its entry.
-    fn add(&mut self, tree: &Tree, new: &[NodeId], grows: NodeId, ends: &[NodeId], now: (f64, u64)) -> usize {
+    fn add(&mut self, tree: &Tree, new: &[NodeId], grows: NodeId, ends: &[NodeId], now: (f64, u64), rank: Standing) -> usize {
         let mut up = self.entry(grows).expect("a joint of the view");
         let mut first = 0;
         for (i, node) in new.iter().enumerate() {
@@ -801,6 +877,7 @@ impl View {
                     strips: (i + 1 - first) as u32,
                     on: 0,
                     point: None,
+                    rank: PLAIN,
                     stays: false,
                     ways: [0; 2],
                     ..self.strips[0]
@@ -809,11 +886,12 @@ impl View {
                 (up, first) = (self.strips.len() - 1, i + 1);
             }
         }
-        self.strips[up].point = Some(now);
+        (self.strips[up].point, self.strips[up].rank) = (Some(now), rank);
         up
     }
 
-    /// The restore point worth least; of two worth the same, the one used longer ago.
+    /// The restore point that stands lowest by its hint, and of those the one worth least; of two worth the
+    /// same, the one used longer ago.
     fn cheapest(&self, tier: &Tier) -> Option<Victim> {
         // Whether the only way on from a strip leads to another restore point.
         let mut leads_on = vec![false; self.strips.len()];
@@ -852,8 +930,8 @@ impl View {
             }
             let back = leads_on[i] || s.on > 0;
             let worth = base + (s.end - before) as f64 * if back { GOING_BACK } else { 1.0 } / frames as f64;
-            if best.as_ref().is_none_or(|b| (worth, used) < (b.worth, b.used)) {
-                best = Some(Victim { i, worth, used, strips });
+            if best.as_ref().is_none_or(|b| (s.rank, worth, used) < (b.rank, b.worth, b.used)) {
+                best = Some(Victim { i, rank: s.rank, worth, used, strips });
             }
         }
         best
@@ -862,6 +940,7 @@ impl View {
     /// Gives up a victim, and of the strips only it needs the last `strips`.
     fn give_up(&mut self, tree: &Tree, v: &Victim, mut strips: u32) {
         let point = self.strips[v.i].point.take();
+        let rank = std::mem::replace(&mut self.strips[v.i].rank, PLAIN);
         let shortened = strips < v.strips;
         let mut at = v.i;
         while strips > 0 {
@@ -881,7 +960,7 @@ impl View {
             at = up;
         }
         if shortened {
-            self.strips[at].point = point;
+            (self.strips[at].point, self.strips[at].rank) = (point, rank);
         }
     }
 }
@@ -913,6 +992,9 @@ mod tests {
         tier: Tier,
         slot: Arena,
         state: Option<Buf>,
+        /// The hint of the slot that loses, and the time: none and zero unless a test sets them.
+        kept: Option<Kept>,
+        now: std::time::Duration,
     }
 
     fn seq(id: u32, n: usize) -> Vec<TokenId> {
@@ -932,7 +1014,7 @@ mod tests {
             let (mut b, g) = (ReferenceBackend::new(), geom(state_frames));
             let tier = Tier::new(&g, frames * (512 + TOKEN_BYTES), &mut b).unwrap().unwrap();
             let state = (state_frames > 0).then(|| b.alloc(g.recurrent_bytes, MemClass::State).unwrap());
-            Rig { tier, tree: Tree::new(2), slot: Arena::new(&g, 8192, &mut b).unwrap(), state, b }
+            Rig { tier, tree: Tree::new(2), slot: Arena::new(&g, 8192, &mut b).unwrap(), state, b, kept: None, now: std::time::Duration::ZERO }
         }
 
         /// A slot loses a conversation and these restore points of it, in this order.
@@ -945,7 +1027,7 @@ mod tests {
             self.tree.sync(0, tokens);
             let path = self.tree.path(0).to_vec();
             let lost: Vec<_> = points.iter().map(|&at| (at, self.state.map(|s| s.all()))).collect();
-            let slot = Losing { path: &path, history: tokens, drafted: tokens.len() as Position, arena: &self.slot };
+            let slot = Losing { path: &path, history: tokens, drafted: tokens.len() as Position, arena: &self.slot, kept: self.kept, now: self.now };
             self.tier.save(&mut self.tree, &slot, &lost, pin, &mut self.b).unwrap();
             self.tree.cut(0, 0);
             self.tier.check(&self.tree);

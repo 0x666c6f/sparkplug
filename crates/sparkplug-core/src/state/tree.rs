@@ -49,6 +49,8 @@ pub(super) struct Point {
     /// ([`super::tier`], "Eviction").
     pub base: f64,
     pub used: u64,
+    /// The hint of the request whose slot it came from, if that had one ([`super::retain`]).
+    pub kept: Option<super::retain::Kept>,
 }
 
 pub(super) struct Tree {

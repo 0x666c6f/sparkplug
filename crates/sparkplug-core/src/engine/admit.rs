@@ -232,6 +232,9 @@ impl Runner {
             self.pool.acquire_for(prompt, a.q.req.cache, a.speculates, self.backend.as_mut())
         };
         let lease = lease.map_err(starved)?;
+        if a.q.req.retention.asks() {
+            self.pool.retain(&lease, &a.q.req.retention);
+        }
         a.slot = lease.slot;
         a.view = self.pool.slot_view(&lease);
         a.ctl.slot_id = lease.slot;

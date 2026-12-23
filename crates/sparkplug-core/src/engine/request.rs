@@ -9,7 +9,7 @@ use crate::constraint::Constraint;
 use crate::error::EngineError;
 use crate::ids::{RequestId, TokenId};
 use crate::sampler::SamplingParams;
-use crate::state::CachePolicy;
+use crate::state::{CachePolicy, CacheRetention};
 use crate::telemetry::{CacheOutcome, Mode, Quantiles, TraceContext};
 
 /// A fully rendered token prompt and how to continue it.
@@ -37,6 +37,11 @@ pub struct GenerateRequest {
     /// Top-N logprobs per emitted token; forces the host sampler.
     pub logprobs: Option<u8>,
     pub cache: CachePolicy,
+    /// What the request says about keeping its state in the prefix cache once it has ended: how much it
+    /// matters beside that of others, for how long, and which requests belong together. A preference, which
+    /// changes the order in which idle state is given up and never which tokens anybody gets; the default asks
+    /// for nothing.
+    pub retention: CacheRetention,
     /// Do not stop at the architecture's EOS (fixed-budget benchmarks; `stop_token_ids` still apply).
     pub ignore_eos: bool,
     /// What the text may be, for structured output. It ends with a stop token, where the constraint
@@ -63,6 +68,7 @@ impl GenerateRequest {
             k: None,
             logprobs: None,
             cache: CachePolicy::UseAndStore,
+            retention: CacheRetention::default(),
             ignore_eos: false,
             constraint: None,
             dictated: 0,
