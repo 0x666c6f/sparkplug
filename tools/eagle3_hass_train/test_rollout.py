@@ -349,8 +349,16 @@ class TestTrainEndToEnd(unittest.TestCase):
         self.assertGreater(float(meta["val_E_L_K3"]), 3.7)
 
     def test_shards_of_a_real_trunk_need_its_frozen_tensors(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(ValueError, "needs hooks"):
-            train(HassConfig(arch="nemochonk", device="cpu"), Path(tmp), None, Path(tmp) / "out")
+        a = Eagle3Arch.nemochonk_nano()
+        table = torch.zeros(1).expand  # of any size, in the memory of one value
+        without_experts = FrozenTrunkHooks(
+            embed=table(a.vocab, a.d_model), lm_head=table(a.shortlist, a.d_model), router_bias=table(a.experts), head_ids=torch.arange(a.shortlist)
+        )
+        without_experts.check(a)
+        for hooks in (None, without_experts):
+            with self.subTest(hooks=hooks is not None), tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaisesRegex(ValueError, "needs hooks.* and experts"):
+                    train(HassConfig(arch="nemochonk", device="cpu"), Path(tmp), None, Path(tmp) / "out", hooks=hooks)
 
 
 if __name__ == "__main__":

@@ -476,10 +476,10 @@ if HAS_TORCH:
         cfg = replace(cfg, **{name: value.item() for name, value in vars(cfg).items() if isinstance(value, np.generic)})
         if synthetic_steps < 0:
             raise ValueError(f"synthetic_steps must be 0 or more, not {synthetic_steps}")
-        if hooks is None and synthetic_steps == 0 and cfg.arch != "tiny":
+        if synthetic_steps == 0 and cfg.arch != "tiny" and (hooks is None or hooks.expert_w1 is None):
             raise ValueError(
                 "training on shards needs hooks: the embedding, head, router biases and experts of the trunk that made "
-                "them. Random ones would train a drafter for a trunk that does not exist"
+                "them. Random ones, or none, would train a drafter for a trunk that does not exist"
             )
         if synthetic_steps == 0 and train_dir is None:
             raise ValueError("train_dir is required unless synthetic_steps > 0")
