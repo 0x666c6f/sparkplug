@@ -608,6 +608,14 @@ impl Builder<'_> {
         let g = dims.expert_geom();
         let (so, stride, group, aux) = match format {
             TensorFormat::W25Q2 => {
+                // A scale covers 64 columns of a row, and a record has room for whole groups alone: the columns
+                // after the last one would have no scale, and a kernel would read them with another row's.
+                if dims.expert_hidden % 64 != 0 || dims.expert_latent % 64 != 0 {
+                    return Err(FormatError::Inventory(format!(
+                        "{name}: W25 experts of {} × {}, and a scale covers 64 columns",
+                        dims.expert_hidden, dims.expert_latent
+                    )));
+                }
                 let (so, s) = g.w25_sub_offsets();
                 (so, s, 64, W25_SIGN_MASK)
             }
@@ -812,6 +820,24 @@ pub fn left_out(dd: &DenseDims, planned: &[Planned], ckpt: &Checkpoint) -> Resul
     let muse = matches!(dd.layout, SourceLayout::MuseGlimmer | SourceLayout::MusePacked);
     let vision: &[&'static str] = if muse { &muse::VISION } else { &[] };
     account(ckpt, &read, "the vision encoder and its projection, left out", vision)
+}
+
+/// Name prefixes of a hybrid checkpoint's vision encoder, the norm and the patch merger after it, and its adapter
+/// into the text model.
+pub const HYBRID_VISION: [&str; 4] = ["vision_encoder.", "pre_mm_projector_norm.", "patch_merger.", "vision_language_adapter."];
+
+/// The vision encoder of a hybrid checkpoint, which no recipe converts: the artifact is a text model. Unlike
+/// [`account`] it refuses nothing: which of the other tensors are read depends on the recipe (the routed experts
+/// of a W25 file stand in for the checkpoint's own).
+pub fn hybrid_left_out(ckpt: &Checkpoint) -> Option<LeftOut> {
+    let mut out = LeftOut { what: "the vision encoder and its adapter, left out", prefixes: HYBRID_VISION.to_vec(), tensors: 0, bytes: 0 };
+    for (name, e) in &ckpt.tensors {
+        if HYBRID_VISION.iter().any(|p| name.starts_with(p)) {
+            out.tensors += 1;
+            out.bytes += e.len;
+        }
+    }
+    Some(out).filter(|o| o.tensors > 0)
 }
 
 /// Accounts for every tensor of a checkpoint: read, or of a part that is left out (`what`, the

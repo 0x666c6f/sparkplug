@@ -162,6 +162,69 @@ fn dry_run_predicts_the_written_file() {
     assert!(!dir.path().join("unused.splug").exists());
 }
 
+/// The hybrid's checkpoint has a vision encoder that no recipe converts. The plan and the record of the conversion
+/// say so, as those of the other families do; they said nothing. Its weights are no part of the payload.
+#[test]
+fn the_vision_encoder_of_a_hybrid_checkpoint_is_left_out_by_name() {
+    use sparkplug_format::convert::inventory::HYBRID_VISION;
+    use sparkplug_format::convert::safetensors::encode;
+    let dir = tempfile::tempdir().unwrap();
+    let paths = fixture::write_checkpoint(dir.path(), 7).unwrap();
+    let options = |recipe: RecipeId, name: &str| {
+        let mut o = ConvertOptions::new(&paths.checkpoint, dir.path().join(name));
+        o.w25 = (recipe == RecipeId::W25_INT4_MXFP8).then(|| paths.w25.clone());
+        o.shortlist = Some(paths.shortlist.clone());
+        (o.recipe, o.reproducible) = (recipe, true);
+        o
+    };
+    let notes = |artifact: &Path| -> Vec<String> {
+        let store = MemStore::open(artifact).unwrap();
+        let record: serde_json::Value = serde_json::from_slice(store.metadata(MetaKind::Provenance).unwrap()).unwrap();
+        record["notes"].as_array().unwrap().iter().map(|n| n.as_str().unwrap().to_string()).collect()
+    };
+    let recipes = [RecipeId::W25_INT4_MXFP8, RecipeId::MXFP4];
+    // The text model alone: nothing is left out, and nothing says so.
+    let text = recipes.map(|recipe| {
+        assert_eq!(dry_run(&options(recipe, "unused.splug")).unwrap().left_out, None);
+        let r = convert(&options(recipe, &format!("text-{}.splug", recipe.name()))).unwrap();
+        assert!(notes(&r.output).iter().all(|n| !n.contains("left out")));
+        r
+    });
+
+    // A second shard with a tensor of every part of the encoder, named as the released checkpoint names them.
+    let vision: Vec<(String, &str, Vec<u64>, Vec<u8>)> = [
+        ("vision_encoder.patch_conv.weight", vec![8, 3, 2, 2]),
+        ("vision_encoder.ln_pre.weight", vec![8]),
+        ("vision_encoder.transformer.layers.0.attention.wq.weight", vec![8, 8]),
+        ("vision_encoder.transformer.layers.0.feed_forward.w1.weight", vec![24, 8]),
+        ("pre_mm_projector_norm.weight", vec![8]),
+        ("patch_merger.merging_layer.weight", vec![8, 32]),
+        ("vision_language_adapter.w_in.weight", vec![fixture::D as u64, 8]),
+        ("vision_language_adapter.w_out.weight", vec![fixture::D as u64, fixture::D as u64]),
+    ]
+    .into_iter()
+    .map(|(name, shape)| (name.to_string(), "BF16", shape.clone(), vec![0x3C; 2 * shape.iter().product::<u64>() as usize]))
+    .collect();
+    let (tensors, bytes) = (vision.len() as u64, vision.iter().map(|t| t.3.len() as u64).sum::<u64>());
+    std::fs::write(paths.checkpoint.join("consolidated-00002-of-00002.safetensors"), encode(&vision)).unwrap();
+
+    for (recipe, text) in recipes.into_iter().zip(&text) {
+        let plan = dry_run(&options(recipe, "unused.splug")).unwrap();
+        let left = plan.left_out.clone().expect("the plan says what it leaves out");
+        assert_eq!((left.tensors, left.bytes, left.prefixes.as_slice()), (tensors, bytes, &HYBRID_VISION[..]));
+        assert!(plan.render().contains(&format!("the vision encoder and its adapter, left out: {tensors} tensors, ")), "{}", plan.render());
+        assert_eq!((&plan.to_json()["left_out"]["tensors"], &plan.to_json()["left_out"]["bytes"]), (&serde_json::json!(tensors), &serde_json::json!(bytes)));
+
+        let whole = convert(&options(recipe, &format!("whole-{}.splug", recipe.name()))).unwrap();
+        assert!(whole.verify.is_some(), "verified against its sources");
+        assert_eq!(notes(&whole.output).iter().filter(|n| **n == left.to_string()).count(), 1, "{:?}", notes(&whole.output));
+        // The same text model: no tensor more, and not a byte of the payload is another.
+        assert_eq!((whole.tensors, whole.file_bytes, whole.payload_blake3), (text.tensors, text.file_bytes, text.payload_blake3), "{}", recipe.name());
+        let (a, b) = (Artifact::open(&text.output).unwrap().0, Artifact::open(&whole.output).unwrap().0);
+        assert_eq!(a.tensors, b.tensors);
+    }
+}
+
 /// CV-6: byte-identical output for identical inputs with `--reproducible`; a crash before the seal
 /// leaves no file with a valid header.
 #[test]

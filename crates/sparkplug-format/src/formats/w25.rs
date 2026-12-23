@@ -144,11 +144,21 @@ impl W25File {
     pub fn open(path: &Path) -> Result<W25File, FormatError> {
         let file = File::open(path).map_err(|e| FormatError::io(path.display(), e))?;
         let file_bytes = file.metadata().map_err(|e| FormatError::io(path.display(), e))?.len();
+        // A file that ends before its header or its directory does is no W25 file. Read all the same, its end
+        // would come back as a failure to read it.
+        let short = |what: &str, takes: u64| FormatError::Inventory(format!("W25 file {}: {file_bytes} bytes, and {what} takes {takes}", path.display()));
+        if file_bytes < HEADER_BYTES {
+            return Err(short("its header", HEADER_BYTES));
+        }
         let mut hb = [0u8; 64];
         file.read_exact_at(&mut hb, 0).map_err(|e| FormatError::io(path.display(), e))?;
         let header = W25Header::decode(&hb)?;
         if header.num_layers > 4096 {
             return Err(FormatError::Inventory(format!("W25 file: implausible layer count {}", header.num_layers)));
+        }
+        let directory_end = HEADER_BYTES + header.num_layers as u64 * ENTRY_BYTES;
+        if file_bytes < directory_end {
+            return Err(short(&format!("the directory of its {} layers", header.num_layers), directory_end));
         }
         let mut dir = vec![0u8; (header.num_layers as u64 * ENTRY_BYTES) as usize];
         file.read_exact_at(&mut dir, HEADER_BYTES).map_err(|e| FormatError::io(path.display(), e))?;

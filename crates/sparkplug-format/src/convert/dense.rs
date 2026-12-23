@@ -451,6 +451,11 @@ pub fn parse(v: &Value) -> Result<(ArchId, u64, u64, u64, DenseDims), FormatErro
     if let Some(l) = k.str("rope_layout")?.filter(|l| *l != "rotate_half") {
         return k.refuse(format!("rope_layout {l:?} (the rows of an artifact are \"rotate_half\")"));
     }
+    // The parameters of an artifact are read here too, and no converter has looked at those: a context of no token
+    // is no model's, and neither is a norm that divides by the root of nothing.
+    if k.int("max_position_embeddings")? == Some(0) {
+        return k.shape_error("a context of 0 tokens");
+    }
     let head_dim = k.int("head_dim")?.unwrap_or(dim / n_heads.max(1));
     let drafter = k.object("drafter")?.map(|r| Drafter::from_canonical(&r, Model { d: dim, vocab, layers, head_dim })).transpose()?;
     let dd = DenseDims {
@@ -458,7 +463,7 @@ pub fn parse(v: &Value) -> Result<(ArchId, u64, u64, u64, DenseDims), FormatErro
         q_heads: n_heads,
         kv_heads: k.int("n_kv_heads")?.unwrap_or(n_heads),
         head_dim,
-        norm_eps: k.num("norm_eps")?.unwrap_or(1e-5),
+        norm_eps: k.factor("norm_eps")?.unwrap_or(1e-5),
         rope: Rope::from_canonical(v)?,
         tied: k.flag("tied_embeddings")?.unwrap_or(false),
         layout: if block.is_some() { SourceLayout::MuseGlimmer } else { SourceLayout::Consolidated },

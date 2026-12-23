@@ -117,8 +117,10 @@ impl MuseBlock {
             ("the output multiplier", self.logit_multiplier),
             ("the logit softcap", self.logit_softcap),
         ];
-        match positive.iter().find(|(_, x)| *x <= 0.0) {
-            Some((what, x)) => k.refuse(format!("{what} is {x} (a positive number)")),
+        // In the FP32 a kernel computes with: what is 0 or infinite there is as little a number to add, to divide
+        // by or to multiply by.
+        match positive.iter().find(|(_, x)| !((*x as f32) > 0.0 && (*x as f32).is_finite())) {
+            Some((what, x)) => k.refuse(format!("{what} is {x} (a positive number in FP32)")),
             None => Ok(self),
         }
     }

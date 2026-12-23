@@ -219,7 +219,8 @@ impl Drafter {
                 self.selector_rank == 0 || self.selector_top_k == 0 || self.selector_top_k > model.vocab,
                 format!("a selector of rank {} over {} candidates", self.selector_rank, self.selector_top_k),
             ),
-            (self.norm_eps <= 0.0, format!("a norm epsilon of {}", self.norm_eps)),
+            // In the FP32 a kernel adds it in: a runtime refuses what is 0 or infinite there.
+            (!((self.norm_eps as f32) > 0.0 && (self.norm_eps as f32).is_finite()), format!("a norm epsilon of {}", self.norm_eps)),
         ];
         if let Some((_, what)) = wrong.into_iter().find(|(wrong, _)| *wrong) {
             return k.shape_error(what);

@@ -233,3 +233,22 @@ fn verify_checks_the_end_of_a_section_and_the_shortlist() {
     ids[last..].copy_from_slice(&512u32.to_le_bytes());
     assert_eq!(check(dir.path(), u), Err(FormatError::Invalid("shortlist id 512 ≥ vocab 512".into())));
 }
+
+/// The tokenizer file of an artifact is the artifact's own, as its parameters are: one that is no tokenizer file is
+/// an invalid artifact, and no source that does not fit the checkpoint.
+#[test]
+fn a_tokenizer_file_that_is_none_is_an_invalid_artifact() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = Unsealed::read(&build(dir.path(), RecipeId::MXFP4)).unwrap();
+    check(dir.path(), good.clone()).unwrap();
+    let i = good.sections.iter().position(|s| s.kind() == Some(SectionKind::MetaTokenizerJson)).unwrap();
+    let (at, len) = (good.sections[i].offset as usize, good.sections[i].bytes as usize);
+    for (blob, says) in [(&b"{}"[..], "neither a tekken.json nor a tokenizer.json"), (b"[", "the tokenizer file: ")] {
+        let mut u = good.clone();
+        u.bytes[at..at + len].fill(0);
+        u.bytes[at..at + blob.len()].copy_from_slice(blob);
+        u.sections[i].bytes = blob.len() as u64;
+        let r = check(dir.path(), u);
+        assert!(matches!(&r, Err(FormatError::Invalid(m)) if m.contains(says)), "{r:?}");
+    }
+}

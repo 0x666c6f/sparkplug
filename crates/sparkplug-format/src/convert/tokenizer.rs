@@ -4,6 +4,7 @@ use serde_json::Value;
 
 use super::inventory::Dims;
 use super::safetensors::Checkpoint;
+use crate::tekken::Tekken;
 use crate::toktab::{IdLayout, TokTab};
 use crate::FormatError;
 
@@ -24,10 +25,19 @@ pub fn read(ckpt: &Checkpoint, dims: &Dims, params: &[u8]) -> Result<(Vec<u8>, T
     };
     let json = ckpt.file(file).map_err(|e| if whose.is_empty() { e } else { FormatError::Inventory(format!("{whose}: {e}")) })?;
     let tab = TokTab::from_json(&json)?;
-    match misfit(&tab, dims, params) {
-        Some(why) => Err(FormatError::Inventory(format!("{file} is not this model's tokenizer: {why}"))),
-        None => Ok((json, tab)),
+    if let Some(why) = misfit(&tab, dims, params) {
+        return Err(FormatError::Inventory(format!("{file} is not this model's tokenizer: {why}")));
     }
+    // What a runtime makes of the table when it loads the artifact. A pattern that does not compile and a byte that
+    // is no token were found there alone, in an artifact that had verified.
+    if let Err(e) = Tekken::from_toktab(tab.clone()) {
+        let why = match e {
+            FormatError::Invalid(why) => why,
+            other => other.to_string(),
+        };
+        return Err(FormatError::Inventory(format!("{file}: {why}")));
+    }
+    Ok((json, tab))
 }
 
 /// Why `tab` cannot be the tokenizer of the model with these parameters.

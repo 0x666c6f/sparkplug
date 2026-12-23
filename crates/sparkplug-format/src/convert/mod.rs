@@ -226,6 +226,11 @@ pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), Forma
         let why = if dims.qwen4.is_some() { "a Qwen4 MoE artifact has the checkpoint's own" } else { "a dense checkpoint has none" };
         return Err(FormatError::Inventory(format!("--w25 holds routed experts; {why}")));
     }
+    // The other families refuse it where they list their tensors. The hybrid's list has a shortlist in a dry run
+    // without one, for the reference model, so that it cannot tell one that was asked for.
+    if dims.is_hybrid() && !dims.has_mtp && (opts.shortlist.is_some() || opts.shortlist_rows.is_some()) {
+        return Err(FormatError::Inventory("a shortlist is the draft head's, and this checkpoint has no draft layer (`mtp.n_layers`)".into()));
+    }
     let (tokenizer_json, toktab) = tokenizer::read(&ckpt, &dims, &params)?;
     let shortlist = match &opts.shortlist {
         Some(p) => {
@@ -269,7 +274,7 @@ pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), Forma
     let left_out = match (&dims.dense, &dims.qwen4) {
         (Some(dd), _) => inventory::left_out(dd, &tensors, &ckpt)?,
         (_, Some(c)) => qwen4::left_out(c, qwen4::Form::of(&ckpt), &ckpt)?,
-        _ => None,
+        _ => inventory::hybrid_left_out(&ckpt),
     };
     let meta = [params.len() as u64, tokenizer_json.len() as u64, toktab.encoded_len() as u64];
     let plan = Plan { left_out, ..Plan::layout(dims.clone(), opts.recipe, tensors, meta) };

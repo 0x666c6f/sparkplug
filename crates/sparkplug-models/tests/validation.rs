@@ -253,21 +253,17 @@ fn a_number_the_dense_model_cannot_run_with_is_refused_by_its_name() {
     for key in ["eos_token_ids", "bos_token_id"] {
         params[key] = Value::Null;
     }
-    refused_by_name(
-        &params,
-        RecipeId::INT4,
-        &[
-            ("/norm_eps", json!(0.0), "norm_eps is 0.0"),
-            ("/norm_eps", json!(-1.0), "norm_eps is -1.0"),
-            ("/norm_eps", json!(1e300), "norm_eps is 1e+300"),
-            ("/norm_eps", json!(1e-60), "norm_eps is "),
-            ("/max_position_embeddings", json!(0), "max_position_embeddings is 0"),
-        ],
-    );
+    // The format refuses these itself now, before an artifact of them is made; the model still refuses them, by name.
+    let fp32 = "`norm_eps` is ";
     refused_past_the_format(
         &params,
         RecipeId::INT4,
         &[
+            ("/norm_eps", json!(0.0), "norm_eps is 0.0", fp32),
+            ("/norm_eps", json!(-1.0), "norm_eps is -1.0", fp32),
+            ("/norm_eps", json!(1e300), "norm_eps is 1e+300", fp32),
+            ("/norm_eps", json!(1e-60), "norm_eps is ", fp32),
+            ("/max_position_embeddings", json!(0), "max_position_embeddings is 0", "a context of 0 tokens"),
             ("/eos_token_ids", json!(7), "eos_token_ids is 7", "params.json: `eos_token_ids` is 7, expected a list"),
             ("/eos_token_ids", json!("2"), "eos_token_ids is ", "params.json: `eos_token_ids` is \"2\", expected a list"),
             ("/rope_layout", json!(["interleaved"]), "rope_layout [", "params.json: `rope_layout` is [\"interleaved\"], expected a string"),

@@ -329,7 +329,8 @@ fn check_file(path: &Path, sources: Option<&VerifySources>, drafter: Option<&Pat
 
     // META_TOKTAB against META_TOKENIZER_JSON, and the tokenizer against the model.
     let (json, stored) = (meta(&mut r, SectionKind::MetaTokenizerJson)?, meta(&mut r, SectionKind::MetaTokTab)?);
-    let tab = TokTab::from_json(&json)?;
+    // The file is the artifact's own here, not a source: what does not parse is an invalid artifact.
+    let tab = TokTab::from_json(&json).map_err(contents::own)?;
     if tab.encode() != stored {
         return Err(FormatError::Invalid("META_TOKTAB does not match META_TOKENIZER_JSON".into()));
     }
