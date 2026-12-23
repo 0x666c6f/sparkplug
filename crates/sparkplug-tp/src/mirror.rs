@@ -22,8 +22,12 @@
 //!   that the leader began with the mirror before in hand.
 //! - **After a fault** the leader looks for the last one too ([`Mirror::newest`]): it may have arrived
 //!   without having been collected, and the memory is the leader's own.
+//! - **Each has a seal** ([`crate::seal`]), with the witness of the grid point. One that was damaged, or
+//!   that a follower sent which had gone another way, is as good as none: a fault when it is due, and
+//!   after a fault the one before it counts.
 use crate::fixture::size::*;
 use crate::rankops::half;
+use crate::seal::{self, Witness};
 use crate::step::GdpState;
 use crate::transport::Transport;
 use crate::TpError;
@@ -34,9 +38,11 @@ use std::time::Duration;
 pub const GRID: usize = 64;
 /// Mailboxes of the mirror, from the follower to the leader.
 pub const REGIONS: usize = 2;
-/// The size of one message in 32-bit words: a rank's half of the state in FP32, and of the
+/// What the follower mirrors, in 32-bit words: a rank's half of the state in FP32, and of the
 /// convolution inputs in BF16.
 pub const WORDS: usize = STATE / 2 + INPUTS / 4;
+/// The size of one message: that and its seal.
+pub const MESSAGE: usize = WORDS + seal::WORDS;
 
 const STATE: usize = GDP_HEADS * DV * DK;
 const INPUTS: usize = CHANNELS * (CONV - 1);
@@ -66,12 +72,13 @@ pub struct Mirror<'t> {
     request: u64,
     /// The newest state of which the leader has both halves.
     whole: Checkpoint,
-    /// The leader's own half at the grid point after that, until the follower's has come.
-    pending: Option<Checkpoint>,
+    /// The leader's own half at the grid point after that, and its witness there, until the
+    /// follower's has come.
+    pending: Option<(Checkpoint, Witness)>,
 }
 
 impl<'t> Mirror<'t> {
-    /// `transport` has the mailboxes `first..first + `[`REGIONS`], of [`WORDS`] values each.
+    /// `transport` has the mailboxes `first..first + `[`REGIONS`], of [`MESSAGE`] values each.
     pub fn new(transport: &'t dyn Transport, first: usize) -> Mirror<'t> {
         Mirror { transport, first, request: 0, whole: Checkpoint { tokens: 0, gdp: GdpState::new(&(0..GDP_HEADS)) }, pending: None }
     }
@@ -87,28 +94,30 @@ impl<'t> Mirror<'t> {
         (self.first + point % REGIONS, self.request << 32 | point as u64)
     }
 
-    /// Takes this rank's state at a grid point, the last one that a pass has reached. The follower sends
-    /// its half, the leader keeps its own.
-    pub fn record(&mut self, tokens: usize, gdp: &GdpState) -> Result<(), TpError> {
+    /// Takes this rank's state at a grid point, the last one that a pass has reached, and its witness.
+    /// The follower sends its half, the leader keeps its own.
+    pub fn record(&mut self, tokens: usize, gdp: &GdpState, witness: Witness) -> Result<(), TpError> {
         assert!(tokens > 0 && tokens % GRID == 0, "{tokens} tokens are no grid point");
         if self.transport.rank() == 0 {
-            let before = self.pending.replace(Checkpoint { tokens, gdp: gdp.clone() });
+            let before = self.pending.replace((Checkpoint { tokens, gdp: gdp.clone() }, witness));
             assert!(before.is_none(), "a grid point is passed without the mirror of the one before");
             return Ok(());
         }
         let (channel, seq) = self.address(tokens);
-        self.transport.put(0, channel, seq, &pack(gdp, 1))
+        let mut message = pack(gdp, 1);
+        seal::close(&mut message, seq, witness);
+        self.transport.put(0, channel, seq, &message)
     }
 
     /// In front of a pass that takes the request to `reach` tokens at most. If that may be the next grid
     /// point, the leader needs the mirror of the last one now: it waits for it up to `timeout`, and goes
     /// no further without it. The follower has nothing to do here.
     pub fn collect(&mut self, reach: usize, timeout: Duration) -> Result<(), TpError> {
-        let Some(own) = self.pending.as_ref().filter(|own| reach >= own.tokens + GRID) else { return Ok(()) };
+        let Some((own, witness)) = self.pending.as_ref().filter(|(own, _)| reach >= own.tokens + GRID) else { return Ok(()) };
         let (channel, seq) = self.address(own.tokens);
-        let mut words = [0.0; WORDS];
-        self.transport.get(1, channel, seq, &mut words, timeout)?;
-        self.whole = own.joined(&words);
+        let mut message = [0.0; MESSAGE];
+        self.transport.get(1, channel, seq, &mut message, timeout)?;
+        self.whole = own.joined(seal::open(&message, 1, channel, seq, *witness)?);
         self.pending = None;
         Ok(())
     }
@@ -117,11 +126,13 @@ impl<'t> Mirror<'t> {
     /// tokens. Works after an abort. A pass that failed may have crossed a grid point past `at`;
     /// that state belongs to tokens that nobody was given.
     pub fn newest(&self, at: usize) -> Checkpoint {
-        if let Some(own) = self.pending.as_ref().filter(|own| own.tokens <= at) {
+        if let Some((own, witness)) = self.pending.as_ref().filter(|(own, _)| own.tokens <= at) {
             let (channel, seq) = self.address(own.tokens);
-            let mut words = Vec::new();
-            if self.transport.peek(1, channel, &mut words) == Some(seq) && words.len() == WORDS {
-                return own.joined(&words);
+            let mut message = Vec::new();
+            if self.transport.peek(1, channel, &mut message) == Some(seq) && message.len() == MESSAGE {
+                if let Ok(words) = seal::open(&message, 1, channel, seq, *witness) {
+                    return own.joined(words);
+                }
             }
         }
         self.whole.clone()
@@ -172,7 +183,7 @@ mod tests {
     const FIRST: usize = 1;
 
     fn fabric() -> (Arc<Fabric>, [MockEndpoint; 2]) {
-        let fabric = Fabric::new(2, FIRST + REGIONS, WORDS, Link { latency: Duration::ZERO });
+        let fabric = Fabric::new(2, FIRST + REGIONS, MESSAGE, Link { latency: Duration::ZERO });
         let ends = [0, 1].map(|rank| fabric.endpoint(rank));
         (fabric, ends)
     }
@@ -184,6 +195,13 @@ mod tests {
         }
         let mut rng = Rng::new(request << 32 | tokens as u64);
         GdpState { s: rng.vector(STATE, 1.0), conv: rng.vector(INPUTS, 1.0).into_iter().map(to_bf16).collect() }
+    }
+
+    /// The witness of two ranks that are in step in request `request` behind `tokens` tokens.
+    fn witness(request: u64, tokens: usize) -> Witness {
+        let mut witness = Witness::default();
+        witness.fold([request as u32, tokens as u32]);
+        witness
     }
 
     /// What rank `rank` has of it.
@@ -231,7 +249,7 @@ mod tests {
                 for request in 1..=3 {
                     leader.begin();
                     follower.begin();
-                    let mut send = |tokens: usize| follower.record(tokens, &view(&state(request, tokens), 1)).unwrap();
+                    let mut send = |tokens: usize| follower.record(tokens, &view(&state(request, tokens), 1), witness(request, tokens)).unwrap();
                     // The tokens given, the grid points mirrored, and the pass in front of which the
                     // last mirror arrives.
                     let (mut at, mut points, mut arrives) = (0, vec![0], None);
@@ -255,7 +273,7 @@ mod tests {
                         let kept = 1 + rng.below(rows as u64) as usize;
                         let point = (at + kept) / GRID * GRID;
                         if point > at {
-                            leader.record(point, &view(&state(request, point), 0)).unwrap();
+                            leader.record(point, &view(&state(request, point), 0), witness(request, point)).unwrap();
                             points.push(point);
                             arrives = Some(pass + 1 + rng.below(70) as usize);
                         }
@@ -278,7 +296,7 @@ mod tests {
         let (fabric, [a, _]) = fabric();
         let mut leader = Mirror::new(&a, FIRST);
         leader.begin();
-        leader.record(64, &view(&state(1, 64), 0)).unwrap();
+        leader.record(64, &view(&state(1, 64), 0), witness(1, 64)).unwrap();
         leader.collect(127, WAIT).unwrap();
         let late = leader.collect(128, Duration::from_millis(5));
         assert!(matches!(late, Err(TpError::Timeout { src: 1, channel, seq, .. }) if (channel, seq) == (FIRST + 1, 1 << 32 | 1)), "{late:?}");
@@ -296,15 +314,40 @@ mod tests {
         follower.begin();
         for tokens in [64, 128] {
             leader.collect(tokens, WAIT).unwrap();
-            leader.record(tokens, &view(&state(1, tokens), 0)).unwrap();
-            follower.record(tokens, &view(&state(1, tokens), 1)).unwrap();
+            leader.record(tokens, &view(&state(1, tokens), 0), witness(1, tokens)).unwrap();
+            follower.record(tokens, &view(&state(1, tokens), 1), witness(1, tokens)).unwrap();
         }
         a.abort();
         assert_eq!(leader.collect(192, WAIT), Err(TpError::Aborted));
-        assert_eq!(follower.record(192, &view(&state(1, 192), 1)), Err(TpError::Aborted));
+        assert_eq!(follower.record(192, &view(&state(1, 192), 1), witness(1, 192)), Err(TpError::Aborted));
         // The pass that failed had crossed the grid point; the request had not.
         assert_eq!(leader.newest(127), Checkpoint { tokens: 64, gdp: state(1, 64) });
         assert_eq!(leader.newest(128), Checkpoint { tokens: 128, gdp: state(1, 128) });
+    }
+
+    /// The second mirror was damaged on its way, or its sender has gone another way.
+    #[test]
+    fn a_mirror_behind_a_wrong_seal_is_as_good_as_none() {
+        let (channel, seq) = (FIRST, 1 << 32 | 2);
+        let faults = [(1, witness(1, 128), TpError::Damaged { src: 1, channel, seq }), (0, witness(1, 127), TpError::Diverged { src: 1, channel, seq })];
+        for (flip, theirs, fault) in faults {
+            let (_fabric, [a, b]) = fabric();
+            let (mut leader, mut follower) = (Mirror::new(&a, FIRST), Mirror::new(&b, FIRST));
+            leader.begin();
+            follower.begin();
+            leader.record(64, &view(&state(1, 64), 0), witness(1, 64)).unwrap();
+            follower.record(64, &view(&state(1, 64), 1), witness(1, 64)).unwrap();
+            leader.collect(128, WAIT).unwrap();
+            leader.record(128, &view(&state(1, 128), 0), witness(1, 128)).unwrap();
+            let mut message = pack(&state(1, 128), 1);
+            seal::close(&mut message, seq, theirs);
+            message[7] = f32::from_bits(message[7].to_bits() ^ flip);
+            b.put(0, channel, seq, &message).unwrap();
+            // Nobody has looked at it before it is due.
+            leader.collect(191, WAIT).unwrap();
+            assert_eq!(leader.collect(192, WAIT), Err(fault));
+            assert_eq!(leader.newest(191), Checkpoint { tokens: 64, gdp: state(1, 64) });
+        }
     }
 
     /// A request ends with a mirror that the leader never took. The next one reaches the same grid
@@ -315,14 +358,14 @@ mod tests {
         let (mut leader, mut follower) = (Mirror::new(&a, FIRST), Mirror::new(&b, FIRST));
         leader.begin();
         follower.begin();
-        leader.record(64, &view(&state(1, 64), 0)).unwrap();
-        follower.record(64, &view(&state(1, 64), 1)).unwrap();
+        leader.record(64, &view(&state(1, 64), 0), witness(1, 64)).unwrap();
+        follower.record(64, &view(&state(1, 64), 1), witness(1, 64)).unwrap();
         leader.begin();
         follower.begin();
-        leader.record(64, &view(&state(2, 64), 0)).unwrap();
+        leader.record(64, &view(&state(2, 64), 0), witness(2, 64)).unwrap();
         assert!(matches!(leader.collect(128, Duration::ZERO), Err(TpError::Timeout { .. })));
         assert_eq!(leader.newest(127), Checkpoint { tokens: 0, gdp: state(2, 0) });
-        follower.record(64, &view(&state(2, 64), 1)).unwrap();
+        follower.record(64, &view(&state(2, 64), 1), witness(2, 64)).unwrap();
         assert_eq!(leader.newest(127), Checkpoint { tokens: 64, gdp: state(2, 64) });
         leader.collect(128, WAIT).unwrap();
         assert_eq!(leader.newest(128), Checkpoint { tokens: 64, gdp: state(2, 64) });
