@@ -51,7 +51,7 @@ pub struct ConvertArgs {
     /// Replace the output if it exists, once the new artifact has verified.
     #[arg(long)]
     pub force: bool,
-    /// Verify an existing artifact; exit 0 or 8.
+    /// Verify an existing artifact; exit 0 or 8, or 6 if a file cannot be read.
     #[arg(long, value_name = "FILE.splug", conflicts_with_all = MAKE, conflicts_with_all = GRAFT, conflicts_with_all = ["inspect", "json"])]
     pub verify: Option<PathBuf>,
     /// Print header, sections, tensors and provenance.

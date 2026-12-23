@@ -266,6 +266,9 @@ fn verify_passes_and_a_flipped_payload_byte_exits_8() {
     std::fs::write(&bad, &bytes).unwrap();
     assert_eq!(code(&run(&["convert", "--verify", s(&bad)])), 8);
     assert_eq!(code(&run(&["convert", "--verify", s(&dir.path().join("missing.splug"))])), 6);
+    // The help of the flag named two of the three: "exit 0 or 8".
+    let help = stdout(&run(&["convert", "--help"])).split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(help.contains("Verify an existing artifact; exit 0 or 8, or 6 if a file cannot be read"), "{help}");
 }
 
 #[test]
