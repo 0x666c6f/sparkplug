@@ -317,7 +317,7 @@ extern "C" SpkStatus spk_rt_alloc(SpkRt* rt, uint64_t bytes, uint32_t mem_class,
   }
   if (mem_class != SPK_MEM_STATE) {
     /* Scratch and control blocks are small and reused; a defined initial value keeps every run
-     * reproducible. State is large and written before it is read (STATE_AND_MEMORY.md §4). */
+     * reproducible. State is large and written before it is read (ARCHITECTURE.md §5.2: STATE does not start zeroed). */
     e = cudaMemsetAsync(d, 0, bytes, rt->stream);
     if (e != cudaSuccess) {
       cudaGetLastError();

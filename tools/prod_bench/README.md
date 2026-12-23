@@ -604,8 +604,8 @@ is refused, and then nothing is written, if
   nobody wrote down;
 - its server is not sparkplug, or it is a comparison or a diff.
 
-`check` looks every commit up. In a shallow clone, as in CI, it cannot, and only wants each row to name
-one.
+`check` looks every commit up. In a shallow clone it cannot, and only wants each row to name one. CI's job
+`tools`, which runs `check`, fetches the whole history.
 `test_ledger.py` tests the script and holds the ledger to its own rules.
 
 ## Limits

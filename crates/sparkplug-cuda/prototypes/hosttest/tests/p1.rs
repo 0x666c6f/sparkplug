@@ -1,5 +1,5 @@
 //! The native MXFP4 prefill prototype (../../p1_mxf4) on the CPU: what the tensor core is handed is the
-//! stock record bit for bit, activations are digits exact to the grid mxf4.cuh states, the padded groups
+//! checkpoint's record bit for bit, activations are digits exact to the grid mxf4.cuh states, the padded groups
 //! are K05's routes, and the kernels give the reference's experts.
 use sparkplug_core::geometry::GroupsLayout;
 use sparkplug_core::layouts::{mxfp4_matrix_decode, ExpertGeom};
@@ -15,7 +15,7 @@ fn same(a: f32, b: f32) -> bool {
     a.to_bits() == b.to_bits() || (a == 0.0 && b == 0.0) || (a.is_nan() && b.is_nan())
 }
 
-/// Every element of W1 and W2 of a stock record at NemoChonk-Nano's geometry, read by the instruction
+/// Every element of W1 and W2 of an MXFP4 record at NemoChonk-Nano's geometry, read by the instruction
 /// from the fragments and scale words the kernel hands it, is the reference decode's (e2m1 · 2^(e − 127)).
 /// The scales run over all 256 codes, subnormal results, overflow and NaN included.
 #[test]
