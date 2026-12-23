@@ -17,7 +17,9 @@
 //!
 //! Any other pattern goes to the regex engine as before.
 use std::cmp::Reverse;
+use std::collections::hash_map::RandomState;
 use std::collections::{BinaryHeap, HashMap};
+use std::hash::BuildHasher;
 use std::sync::Arc;
 
 use sparkplug_core::tokenizer::{StreamDecoder, Tokenizer, Utf8Accumulator};
@@ -49,20 +51,34 @@ struct Known {
     /// last line end.
     plain: &'static str,
     numerals: Numerals,
+    ascii: Ascii,
+}
+
+/// Where the patterns differ in what they do with ASCII ([`Split::ascii_piece`]).
+#[derive(Debug, Clone, Copy)]
+struct Ascii {
+    /// A word is upper-case letters, then lower-case ones: `helloWorld` is two.
+    cased: bool,
+    /// `'s` and its like belong to the word before them, or are a piece of their own.
+    contractions: bool,
+    /// A slash goes with the line ends after punctuation.
+    slashes: bool,
 }
 
 macro_rules! known {
-    ($numerals:expr, $first:literal, $second:literal, $number:literal, $punctuation:literal, $line_end:literal) => {
+    ($numerals:expr, $ascii:expr, $first:literal, $second:literal, $number:literal, $punctuation:literal, $line_end:literal) => {
         Known {
             pattern: concat!($first, "|", $second, "|", $number, "|", $punctuation, "|", $line_end, r"|\s+(?!\S)|\s+"),
             plain: concat!(r"\A(?:", $first, "|", $second, "|", $punctuation, "|", $line_end, ")"),
             numerals: $numerals,
+            ascii: $ascii,
         }
     };
 }
 
 const TEKKEN: Known = known!(
     Numerals::ThreesFromTheEnd,
+    Ascii { cased: true, contractions: false, slashes: true },
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+",
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*",
     r"\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}",
@@ -72,6 +88,7 @@ const TEKKEN: Known = known!(
 
 const MUSE_GLIMMER: Known = known!(
     Numerals::FromTheStart(3),
+    Ascii { cased: true, contractions: true, slashes: true },
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
     r"\p{N}{1,3}",
@@ -81,6 +98,7 @@ const MUSE_GLIMMER: Known = known!(
 
 const QWEN4: Known = known!(
     Numerals::FromTheStart(1),
+    Ascii { cased: false, contractions: true, slashes: false },
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)",
     r"[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+",
     r"\p{N}",
@@ -100,7 +118,36 @@ pub const QWEN4_PATTERN: &str = QWEN4.pattern;
 /// From this many bytes on, a piece is merged with a heap rather than by scanning.
 pub const LARGE_PIECE: usize = 256;
 
+/// What a byte is to the patterns: a bit for each kind.
+const KINDS: [u8; 256] = {
+    let mut kinds = [OTHER; 256];
+    let mut b = 0;
+    while b < 256 {
+        kinds[b] = match b as u8 {
+            b'a'..=b'z' => LOWER,
+            b'A'..=b'Z' => UPPER,
+            b'0'..=b'9' => DIGIT,
+            b'\r' | b'\n' => LINE_END,
+            b' ' | b'\t' | 0x0B | 0x0C => BLANK,
+            0x80.. => BEYOND,
+            _ => OTHER,
+        };
+        b += 1;
+    }
+    kinds
+};
+const LOWER: u8 = 1;
+const UPPER: u8 = 2;
+const DIGIT: u8 = 4;
+const LINE_END: u8 = 8;
+const BLANK: u8 = 16;
+/// Punctuation, symbols and control characters.
+const OTHER: u8 = 32;
+/// A byte of a character that is not ASCII.
+const BEYOND: u8 = 64;
+
 /// The piece at the start of a text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Piece {
     /// This many bytes, merged as one piece.
     Text(usize),
@@ -128,6 +175,7 @@ struct Split {
     /// `\A\s+`
     spaces: fancy_regex::Regex,
     numerals: Numerals,
+    ascii: Ascii,
 }
 
 impl Split {
@@ -135,11 +183,68 @@ impl Split {
     fn of(pattern: &str) -> Option<Split> {
         let known = KNOWN.into_iter().find(|k| k.pattern == pattern)?;
         let automaton = |p: &str| fancy_regex::Regex::new(p).expect("a constant pattern");
-        Some(Split { plain: automaton(known.plain), run: automaton(r"\A\p{N}+"), spaces: automaton(r"\A\s+"), numerals: known.numerals })
+        let (plain, run, spaces) = (automaton(known.plain), automaton(r"\A\p{N}+"), automaton(r"\A\s+"));
+        Some(Split { plain, run, spaces, numerals: known.numerals, ascii: known.ascii })
     }
 
     /// The piece that `rest`, which is not empty, starts with.
     fn piece(&self, rest: &str) -> Piece {
+        self.ascii_piece(rest.as_bytes()).unwrap_or_else(|| self.automatic_piece(rest))
+    }
+
+    /// The piece at the start of a text, if ASCII decides it. `None` where another character follows that may belong to
+    /// the piece, and at an apostrophe if the pattern knows contractions: those are left to the automata.
+    ///
+    /// The alternatives in their order. Of ASCII, only letters and numerals are in `\p{L}`, `\p{M}` and `\p{N}`.
+    fn ascii_piece(&self, rest: &[u8]) -> Option<Piece> {
+        let kind = |i: usize| rest.get(i).map_or(0, |b| KINDS[*b as usize]);
+        // Where the bytes of these kinds end that begin at `i`.
+        let run = |mut i: usize, kinds: u8| {
+            while kind(i) & kinds != 0 {
+                i += 1;
+            }
+            i
+        };
+        let contraction = |i: usize| self.ascii.contractions && rest.get(i) == Some(&b'\'');
+        if contraction(0) {
+            return None;
+        }
+        // A word, with any character in front of it that is no letter, no numeral and no line end.
+        let from = usize::from(kind(0) & (BLANK | OTHER) != 0);
+        let end = if self.ascii.cased { run(run(from, UPPER), LOWER) } else { run(from, UPPER | LOWER) };
+        if kind(end) == BEYOND {
+            return None;
+        }
+        if end > from {
+            return if contraction(end) { None } else { Some(Piece::Text(end)) };
+        }
+        if kind(0) == DIGIT {
+            let end = run(0, DIGIT);
+            return if kind(end) == BEYOND { None } else { Some(Piece::Numerals(end)) };
+        }
+        // Punctuation, with a space in front of it and the line ends behind it.
+        let from = usize::from(rest.first() == Some(&b' '));
+        let end = run(from, OTHER);
+        if end > from {
+            let behind = |b: &u8| matches!(b, b'\r' | b'\n') || (*b == b'/' && self.ascii.slashes);
+            let tail = rest[end..].iter().take_while(|b| behind(b)).count();
+            return if kind(end) == BEYOND { None } else { Some(Piece::Text(end + tail)) };
+        }
+        // Whitespace up to its last line end. Without one: all but the last character, which leads what follows.
+        let end = run(0, BLANK | LINE_END);
+        if end == 0 || kind(end) == BEYOND {
+            return None;
+        }
+        let last_line_end = rest[..end].iter().rposition(|b| matches!(b, b'\r' | b'\n'));
+        Some(Piece::Text(match last_line_end {
+            Some(at) => at + 1,
+            None if end == rest.len() => end,
+            None => (end - 1).max(1),
+        }))
+    }
+
+    /// [`Split::piece`] of any text.
+    fn automatic_piece(&self, rest: &str) -> Piece {
         let at_start = |re: &fancy_regex::Regex| re.find(rest).ok().flatten().map(|m| m.end()).filter(|end| *end > 0);
         if let Some(end) = at_start(&self.plain) {
             return Piece::Text(end);
@@ -160,14 +265,24 @@ impl Split {
     }
 }
 
+/// The parts of a piece while it is merged. The memory is kept from one piece to the next.
+#[derive(Default)]
+pub(crate) struct Parts {
+    bounds: Vec<usize>,
+    ranks: Vec<u32>,
+}
+
 /// Merges the bytes of `piece`: always the pair of neighbours that joins to the token of the lowest
 /// rank, the leftmost of equals (tiktoken's `_byte_pair_merge`), until no pair joins or only `parts`
 /// parts are left. Returns the parts' boundaries, 0 and the piece's length among them.
-pub(crate) fn merge(piece: &[u8], rank: impl Fn(&[u8]) -> Option<u32>, parts: usize) -> Vec<usize> {
-    let mut bounds: Vec<usize> = (0..=piece.len()).collect();
+pub(crate) fn merge<'a>(piece: &[u8], rank: impl Fn(&[u8]) -> Option<u32>, parts: usize, memory: &'a mut Parts) -> &'a [usize] {
+    let Parts { bounds, ranks } = memory;
+    bounds.clear();
+    bounds.extend(0..=piece.len());
     // The rank of the pair of parts that starts at boundary `i`.
     let pair = |b: &[usize], i: usize| if i + 2 < b.len() { rank(&piece[b[i]..b[i + 2]]).unwrap_or(u32::MAX) } else { u32::MAX };
-    let mut ranks: Vec<u32> = (0..bounds.len()).map(|i| pair(&bounds, i)).collect();
+    ranks.clear();
+    ranks.extend((0..bounds.len()).map(|i| pair(bounds, i)));
     while bounds.len() > parts + 1 {
         let (mut best, mut at) = (u32::MAX, usize::MAX);
         for (i, &r) in ranks.iter().enumerate().take(bounds.len().saturating_sub(2)) {
@@ -180,28 +295,120 @@ pub(crate) fn merge(piece: &[u8], rank: impl Fn(&[u8]) -> Option<u32>, parts: us
         }
         bounds.remove(at + 1);
         ranks.remove(at + 1);
-        ranks[at] = pair(&bounds, at);
+        ranks[at] = pair(bounds, at);
         if at > 0 {
-            ranks[at - 1] = pair(&bounds, at - 1);
+            ranks[at - 1] = pair(bounds, at - 1);
         }
     }
     bounds
+}
+
+/// The ranks of a table's tokens by their bytes, which stay where they are, in the table.
+struct Ranks {
+    /// By a byte, and by two bytes: [`Ranks::NONE`] where they are no token. Most questions are about two bytes.
+    bytes: Vec<u32>,
+    pairs: Vec<u32>,
+    /// The rest, by hash: the upper half of the hash and the rank. An empty slot, where a search ends, has no rank.
+    /// At least half of them are empty.
+    slots: Vec<(u32, u32)>,
+    /// What the hashes of this table begin with. No file can be made so that its tokens meet in one place.
+    seed: u64,
+}
+
+impl Ranks {
+    const NONE: u32 = u32::MAX;
+
+    /// Of tokens that are the same, the first counts.
+    fn of(tab: &TokTab) -> Ranks {
+        let slots = (2 * tab.n_regular() as usize + 1).next_power_of_two();
+        let seed = RandomState::new().hash_one(slots);
+        let mut r = Ranks { bytes: vec![Ranks::NONE; 1 << 8], pairs: vec![Ranks::NONE; 1 << 16], slots: vec![(0, Ranks::NONE); slots], seed };
+        for rank in 0..tab.n_regular() {
+            let token = tab.token(rank);
+            let at = match *token {
+                [a] => &mut r.bytes[a as usize],
+                [a, b] => &mut r.pairs[usize::from(a) << 8 | usize::from(b)],
+                _ => {
+                    let (hash, slot) = r.search(tab, token);
+                    r.slots[slot].0 = hash;
+                    &mut r.slots[slot].1
+                }
+            };
+            if *at == Ranks::NONE {
+                *at = rank;
+            }
+        }
+        r
+    }
+
+    /// The hash of a token as its slot has it, and that slot, or the empty one that says there is none.
+    fn search(&self, tab: &TokTab, token: &[u8]) -> (u32, usize) {
+        let h = hash(self.seed, token);
+        let (tag, last) = ((h >> 32) as u32, self.slots.len() - 1);
+        let mut at = h as usize & last;
+        loop {
+            let (t, rank) = self.slots[at];
+            if rank == Ranks::NONE || (t == tag && tab.token(rank) == token) {
+                return (tag, at);
+            }
+            at = (at + 1) & last;
+        }
+    }
+
+    fn get(&self, tab: &TokTab, token: &[u8]) -> Option<u32> {
+        let rank = match *token {
+            [a] => self.bytes[a as usize],
+            [a, b] => self.pairs[usize::from(a) << 8 | usize::from(b)],
+            _ => self.slots[self.search(tab, token).1].1,
+        };
+        (rank != Ranks::NONE).then_some(rank)
+    }
+}
+
+fn fold(h: u64, word: u64) -> u64 {
+    let p = u128::from(h ^ word) * 0x9E37_79B9_7F4A_7C15;
+    p as u64 ^ (p >> 64) as u64
+}
+
+/// A hash of the length and of all bytes.
+fn hash(seed: u64, b: &[u8]) -> u64 {
+    let word = |b: &[u8], at: usize| u64::from(u32::from_le_bytes(b[at..at + 4].try_into().unwrap()));
+    let (mut h, mut rest) = (seed ^ b.len() as u64, b);
+    while let Some((eight, more)) = rest.split_first_chunk::<8>() {
+        (h, rest) = (fold(h, u64::from_le_bytes(*eight)), more);
+    }
+    let last = match rest.len() {
+        0 => 0,
+        n @ 1..=3 => u64::from(rest[0]) | u64::from(rest[n / 2]) << 8 | u64::from(rest[n - 1]) << 16,
+        n => word(rest, 0) | word(rest, n - 4) << 32,
+    };
+    fold(h, last)
+}
+
+/// What cuts a text into pieces.
+enum Splitter {
+    /// For the [`KNOWN`] patterns.
+    Automata(Box<Split>),
+    /// For any other.
+    Engine(fancy_regex::Regex),
 }
 
 struct Inner {
     tab: TokTab,
     /// The id of rank 0.
     first: u32,
-    ranks: HashMap<Vec<u8>, u32>,
-    regex: fancy_regex::Regex,
-    /// Only for a [`KNOWN`] pattern: any other is left to the regex engine.
-    split: Option<Split>,
+    ranks: Ranks,
+    split: Splitter,
     specials: HashMap<String, u32>,
     /// By id, the special tokens that decode to their text.
     texts: HashMap<u32, String>,
 }
 
 impl Inner {
+    fn rank(&self, token: &[u8]) -> Option<u32> {
+        self.ranks.get(&self.tab, token)
+    }
+
     /// The bytes a token stands for; `None` for a control token and for an id without a token.
     fn bytes(&self, id: TokenId) -> Option<&[u8]> {
         match id.checked_sub(self.first) {
@@ -209,6 +416,10 @@ impl Inner {
             _ => self.texts.get(&id).map(|t| t.as_bytes()),
         }
     }
+}
+
+fn engine(pattern: &str) -> Result<fancy_regex::Regex, FormatError> {
+    fancy_regex::Regex::new(pattern).map_err(|e| FormatError::Invalid(format!("tokenizer pattern: {e}")))
 }
 
 /// The tokenizer of an artifact. (Named after the first it ran.)
@@ -225,26 +436,24 @@ impl std::fmt::Debug for Tekken {
 
 impl Tekken {
     pub fn from_toktab(tab: TokTab) -> Result<Tekken, FormatError> {
-        let regex = fancy_regex::Regex::new(&tab.pattern).map_err(|e| FormatError::Invalid(format!("tokenizer pattern: {e}")))?;
-        let mut ranks = HashMap::with_capacity(tab.n_regular() as usize);
-        for r in 0..tab.n_regular() {
-            ranks.entry(tab.token(r).to_vec()).or_insert(r);
-        }
-        for b in 0..=255u8 {
-            if !ranks.contains_key(&[b][..]) {
-                return Err(FormatError::Invalid(format!("tokenizer has no token for byte {b:#04x}")));
-            }
+        let split = match Split::of(&tab.pattern) {
+            Some(split) => Splitter::Automata(Box::new(split)),
+            None => Splitter::Engine(engine(&tab.pattern)?),
+        };
+        let ranks = Ranks::of(&tab);
+        if let Some(b) = ranks.bytes.iter().position(|r| *r == Ranks::NONE) {
+            return Err(FormatError::Invalid(format!("tokenizer has no token for byte {b:#04x}")));
         }
         let specials = tab.specials.iter().map(|s| (s.text.clone(), s.id)).collect();
         let texts = tab.specials.iter().filter(|s| s.is_text).map(|s| (s.id, s.text.clone())).collect();
-        Ok(Tekken { inner: Arc::new(Inner { first: tab.first_regular(), split: Split::of(&tab.pattern), tab, ranks, regex, specials, texts }) })
+        Ok(Tekken { inner: Arc::new(Inner { first: tab.first_regular(), tab, ranks, split, specials, texts }) })
     }
 
     /// The same tokenizer with the pattern given to the regex engine, as tiktoken does.
     #[cfg(test)]
     fn through_the_regex_engine(&self) -> Tekken {
         let mut t = Tekken::from_toktab(self.inner.tab.clone()).unwrap();
-        Arc::get_mut(&mut t.inner).unwrap().split = None;
+        Arc::get_mut(&mut t.inner).unwrap().split = Splitter::Engine(engine(&t.toktab().pattern.clone()).unwrap());
         t
     }
 
@@ -258,22 +467,26 @@ impl Tekken {
         &self.inner.tab
     }
 
-    fn bpe(&self, piece: &[u8], out: &mut Vec<TokenId>) {
+    fn bpe(&self, piece: &[u8], memory: &mut Parts, out: &mut Vec<TokenId>) {
         if piece.len() >= LARGE_PIECE {
             self.bpe_large(piece, out)
         } else {
-            self.bpe_small(piece, out)
+            self.bpe_small(piece, memory, out)
         }
     }
 
-    fn bpe_small(&self, piece: &[u8], out: &mut Vec<TokenId>) {
-        let Inner { ranks, first, .. } = &*self.inner;
-        if let Some(&r) = ranks.get(piece) {
-            out.push(first + r);
+    /// The id of a part that merging has made, or of a byte: each is a token.
+    fn id(&self, part: &[u8]) -> TokenId {
+        self.inner.first + self.inner.rank(part).expect("a part is a token")
+    }
+
+    fn bpe_small(&self, piece: &[u8], memory: &mut Parts, out: &mut Vec<TokenId>) {
+        if let Some(r) = self.inner.rank(piece) {
+            out.push(self.inner.first + r);
             return;
         }
-        let bounds = merge(piece, |b| ranks.get(b).copied(), 1);
-        out.extend(bounds.windows(2).map(|w| first + ranks[&piece[w[0]..w[1]]]));
+        let bounds = merge(piece, |b| self.inner.rank(b), 1, memory);
+        out.extend(bounds.windows(2).map(|w| self.id(&piece[w[0]..w[1]])));
     }
 
     /// The merges of [`Tekken::bpe_small`] in the same order, for a long piece: the lowest-ranked pair
@@ -281,8 +494,8 @@ impl Tekken {
     /// candidate pairs sit in a heap ordered by (rank, position); a heap entry is stale once the
     /// pair at its position has another rank.
     fn bpe_large(&self, piece: &[u8], out: &mut Vec<TokenId>) {
-        const NONE: u32 = u32::MAX;
-        let (ranks, n) = (&self.inner.ranks, piece.len());
+        const NONE: u32 = Ranks::NONE;
+        let n = piece.len();
         assert!(n < NONE as usize, "a piece of {n} bytes");
         // The part that starts at `s` ends where the next one starts, at `next[s]`; the last ends at `n`.
         let mut next: Vec<u32> = (1..=n as u32).collect();
@@ -293,7 +506,7 @@ impl Tekken {
             if mid >= n {
                 return NONE;
             }
-            ranks.get(&piece[s..next[mid] as usize]).copied().unwrap_or(NONE)
+            self.inner.rank(&piece[s..next[mid] as usize]).unwrap_or(NONE)
         };
         let mut rank: Vec<u32> = (0..n).map(|s| pair(&next, s)).collect();
         let mut heap: BinaryHeap<Reverse<(u32, u32)>> = rank.iter().enumerate().filter(|(_, r)| **r != NONE).map(|(s, r)| Reverse((*r, s as u32))).collect();
@@ -322,13 +535,13 @@ impl Tekken {
         let mut s = 0;
         while s < n {
             let end = next[s] as usize;
-            out.push(self.inner.first + ranks[&piece[s..end]]);
+            out.push(self.id(&piece[s..end]));
             s = end;
         }
     }
 
     /// A run of numerals, cut in groups by the pattern's rule and merged group by group.
-    fn numerals(&self, run: &str, rule: Numerals, out: &mut Vec<TokenId>) {
+    fn numerals(&self, run: &str, rule: Numerals, memory: &mut Parts, out: &mut Vec<TokenId>) {
         let mut left = run.chars().count();
         let mut rest = run;
         while left > 0 {
@@ -337,7 +550,7 @@ impl Tekken {
                 Numerals::FromTheStart(n) => n.min(left),
             };
             let cut = rest.char_indices().nth(take).map_or(rest.len(), |(at, _)| at);
-            self.bpe(&rest.as_bytes()[..cut], out);
+            self.bpe(&rest.as_bytes()[..cut], memory, out);
             rest = &rest[cut..];
             left -= take;
         }
@@ -361,29 +574,33 @@ impl StreamDecoder for TekkenDecoder {
 impl Tokenizer for Tekken {
     fn encode(&self, text: &str, out: &mut Vec<TokenId>) {
         let mut pos = 0;
-        if let Some(split) = &self.inner.split {
-            while pos < text.len() {
-                let rest = &text[pos..];
-                match split.piece(rest) {
-                    Piece::Text(end) => {
-                        self.bpe(&rest.as_bytes()[..end], out);
-                        pos += end;
-                    }
-                    Piece::Numerals(end) => {
-                        self.numerals(&rest[..end], split.numerals, out);
-                        pos += end;
+        let memory = &mut Parts::default();
+        let regex = match &self.inner.split {
+            Splitter::Engine(regex) => regex,
+            Splitter::Automata(split) => {
+                while pos < text.len() {
+                    let rest = &text[pos..];
+                    match split.piece(rest) {
+                        Piece::Text(end) => {
+                            self.bpe(&rest.as_bytes()[..end], memory, out);
+                            pos += end;
+                        }
+                        Piece::Numerals(end) => {
+                            self.numerals(&rest[..end], split.numerals, memory, out);
+                            pos += end;
+                        }
                     }
                 }
+                return;
             }
-            return;
-        }
-        for m in self.inner.regex.find_iter(text) {
+        };
+        for m in regex.find_iter(text) {
             match m {
                 Ok(m) => {
                     if m.start() > pos {
-                        self.bpe(&text.as_bytes()[pos..m.start()], out);
+                        self.bpe(&text.as_bytes()[pos..m.start()], memory, out);
                     }
-                    self.bpe(m.as_str().as_bytes(), out);
+                    self.bpe(m.as_str().as_bytes(), memory, out);
                     pos = m.end();
                 }
                 // Backtracking limit: encode the rest as one piece rather than lose text.
@@ -391,7 +608,7 @@ impl Tokenizer for Tekken {
             }
         }
         if pos < text.len() {
-            self.bpe(&text.as_bytes()[pos..], out);
+            self.bpe(&text.as_bytes()[pos..], memory, out);
         }
     }
 
@@ -490,12 +707,61 @@ mod tests {
                 for len in [1, 2, 3, 5, 17, 64, 255, 256, 257, 700, 1500] {
                     let piece = rng.text(alphabet, len);
                     let (mut scan, mut heap) = (Vec::new(), Vec::new());
-                    t.bpe_small(piece.as_bytes(), &mut scan);
+                    t.bpe_small(piece.as_bytes(), &mut Parts::default(), &mut scan);
                     t.bpe_large(piece.as_bytes(), &mut heap);
                     assert_eq!(heap, scan, "{piece:?}");
                 }
             }
         }
+    }
+
+    /// Against a map of the standard library: every token, every part of one, and texts that are none. Of tokens that
+    /// are there twice the first counts, and an empty one is found too.
+    #[test]
+    fn ranks_are_found_by_bytes() {
+        let mini = mini().toktab().clone();
+        // Lengths up to three words of the hash, and equals of each kind.
+        let mut tokens: Vec<Vec<u8>> = (0..mini.n_regular()).map(|r| mini.token(r).to_vec()).collect();
+        let mut rng = Lcg(5);
+        for len in 0..26 {
+            tokens.extend((0..60).map(|_| (0..len).map(|_| b"abcz\0\xff"[rng.below(6)]).collect()));
+        }
+        let mut tab = TokTab { offsets: vec![0], bytes: vec![], ..mini };
+        let mut map = std::collections::HashMap::new();
+        for (t, rank) in tokens.iter().zip(0u32..) {
+            tab.bytes.extend_from_slice(t);
+            tab.offsets.push(tab.bytes.len() as u32);
+            map.entry(t.clone()).or_insert(rank);
+        }
+        assert!(tokens.len() - map.len() > 100, "{} tokens are there twice", tokens.len() - map.len());
+        let ranks = Ranks::of(&tab);
+        assert!(ranks.slots.iter().filter(|s| s.1 != Ranks::NONE).count() * 2 <= ranks.slots.len());
+        let check = |t: &[u8]| assert_eq!(ranks.get(&tab, t), map.get(t).copied(), "{t:?}");
+        for t in &tokens {
+            (0..=t.len()).for_each(|n| [&t[..n], &t[n..]].into_iter().for_each(check));
+            check(&[t, &b"a"[..]].concat());
+        }
+        for a in 0..=255u8 {
+            check(&[a]);
+            (0..=255u8).for_each(|b| check(&[a, b]));
+        }
+    }
+
+    /// Whoever knows what the hashes begin with can make any number of tokens that have the same one.
+    #[test]
+    fn tokens_made_to_meet_in_the_table_do_not() {
+        let mut tab = mini().toktab().clone();
+        for i in 0..20_000u64 {
+            // The second word takes back what the first one made of the hash.
+            let token = [i.to_le_bytes(), fold(16, i).to_le_bytes()].concat();
+            assert_eq!(hash(0, &token), 0);
+            tab.bytes.extend(token);
+            tab.offsets.push(tab.bytes.len() as u32);
+        }
+        let ranks = Ranks::of(&tab);
+        let longest = ranks.slots.split(|s| s.1 == Ranks::NONE).map(<[_]>::len).max().unwrap();
+        assert!(longest < 500, "{longest} tokens in a row");
+        assert!((0..tab.n_regular()).all(|r| ranks.get(&tab, tab.token(r)) == Some(r)));
     }
 
     #[test]
@@ -518,13 +784,22 @@ mod tests {
         [TEKKEN_PATTERN, MUSE_GLIMMER_PATTERN, QWEN4_PATTERN].map(|p| Tekken::from_toktab(TokTab { pattern: p.into(), ..tab.clone() }).unwrap())
     }
 
+    fn split(t: &Tekken) -> Option<&Split> {
+        match &t.inner.split {
+            Splitter::Automata(split) => Some(split),
+            Splitter::Engine(_) => None,
+        }
+    }
+
     #[test]
     fn a_known_pattern_is_recognised() {
-        assert!(mini().inner.split.is_some(), "tekken_mini.json carries the model's pattern");
-        assert!(tiny().inner.split.is_none(), "another pattern goes to the regex engine");
-        assert!(mini().through_the_regex_engine().inner.split.is_none());
-        let rules = known().map(|t| t.inner.split.as_ref().map(|s| s.numerals));
+        assert!(split(&mini()).is_some(), "tekken_mini.json carries the model's pattern");
+        assert!(split(&tiny()).is_none(), "another pattern goes to the regex engine");
+        assert!(split(&mini().through_the_regex_engine()).is_none());
+        let rules = known().map(|t| split(&t).map(|s| s.numerals));
         assert_eq!(rules, [Some(Numerals::ThreesFromTheEnd), Some(Numerals::FromTheStart(3)), Some(Numerals::FromTheStart(1))]);
+        let bad = TokTab { pattern: "(".into(), ..tiny().toktab().clone() };
+        assert!(matches!(Tekken::from_toktab(bad), Err(FormatError::Invalid(m)) if m.starts_with("tokenizer pattern: ")));
     }
 
     /// Characters of every kind the patterns tell apart, several of each, and the letters of the
@@ -534,6 +809,37 @@ mod tests {
         "Ⅷ", "５", "𝟙", "½", " ", " ", " ", "\t", "\n", "\r", "\u{a0}", "\u{2028}", "\u{3000}", "\u{b}", ".", ",", "!", "-", "/", "'", "\"", "(", "_", "€",
         "😀", "\u{200d}", "\u{0}", "\u{7f}", "\u{feff}", "\u{ad}", "'s", "'S", "'ſ", "'t", "'RE", "'v", "'ll", "l", "e", "d", "'m",
     ];
+
+    /// What ASCII decides by itself is what the automata find, at every position of a text, and it decides most of them.
+    #[test]
+    fn ascii_pieces_are_those_of_the_automata() {
+        const MORE: [&str; 9] = ["/", "//", "\r\n", "\u{c}", "\u{1c}", "\u{1f}", "\u{85}", "Aa", "aB"];
+        let kinds: Vec<&str> = KINDS.into_iter().chain(MORE).collect();
+        let ascii: Vec<&str> = kinds.iter().copied().filter(|k| k.is_ascii()).collect();
+        for t in known() {
+            let split = split(&t).unwrap();
+            let mut rng = Lcg(9);
+            let (mut decided, mut left) = ([0u32; 2], [0u32; 2]);
+            for round in 0..20_000 {
+                let plain = round % 2 == 0;
+                let len = 1 + rng.below(12);
+                let text = rng.text(if plain { &ascii } else { &kinds }, len);
+                for (at, _) in text.char_indices() {
+                    match split.ascii_piece(&text.as_bytes()[at..]) {
+                        Some(piece) => {
+                            assert_eq!(piece, split.automatic_piece(&text[at..]), "{:?} by {:?}", &text[at..], split.ascii);
+                            decided[usize::from(plain)] += 1;
+                        }
+                        None => {
+                            assert!(!plain || split.ascii.contractions && text[at..].contains('\''), "{:?} is left to the automata", &text[at..]);
+                            left[usize::from(plain)] += 1;
+                        }
+                    }
+                }
+            }
+            assert!(decided[1] > 3 * left[1] && decided[0] > 10_000 && left[0] > 10_000, "{decided:?} {left:?}");
+        }
+    }
 
     fn split_is_the_regex_engines(t: &Tekken) {
         let engine = t.through_the_regex_engine();
@@ -607,7 +913,7 @@ mod tests {
         let engine = t.through_the_regex_engine();
         let piece = |s: &str| {
             let mut ids = Vec::new();
-            t.bpe(s.as_bytes(), &mut ids);
+            t.bpe(s.as_bytes(), &mut Parts::default(), &mut ids);
             ids
         };
         const BEYOND: usize = 1_000_100;
@@ -619,7 +925,8 @@ mod tests {
         assert!(enc(&engine, &within) == expected(900_000) && enc(t, &within) == expected(900_000));
         // ...and beyond it, where the engine gives up (tiktoken: "Regex error while tokenizing"), the same holds.
         let beyond = spaces_then_word(BEYOND);
-        assert!(engine.inner.regex.find_from_pos(&beyond, 1).is_err(), "the engine gives up on this run");
+        let Splitter::Engine(regex) = &engine.inner.split else { panic!("the engine was asked for") };
+        assert!(regex.find_from_pos(&beyond, 1).is_err(), "the engine gives up on this run");
         assert!(enc(t, &beyond) == expected(BEYOND));
         // At the end of the text the whole run is one piece.
         assert!(enc(t, &format!("x{}", "\t".repeat(BEYOND))) == [enc(t, "x"), piece(&"\t".repeat(BEYOND))].concat());

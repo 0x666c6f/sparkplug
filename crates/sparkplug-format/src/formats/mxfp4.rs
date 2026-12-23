@@ -15,8 +15,10 @@ pub fn assemble(g: ExpertGeom, w1: &[u8], s1: &[u8], w2: &[u8], s2: &[u8], out: 
         if part.len() as u64 != w {
             return Err(FormatError::Inventory(format!("{}: {} bytes, expected {w}", PARTS[i], part.len())));
         }
-        if let Some(at) = part.iter().position(|&s| s == 0xFF).filter(|_| i % 2 == 1) {
-            return Err(FormatError::Inventory(super::not_finite(PARTS[i], &[w], at, f32::NAN)));
+        if i % 2 == 1 {
+            if let Some(at) = part.iter().position(|&s| s == 0xFF) {
+                return Err(FormatError::Inventory(super::not_finite(PARTS[i], &[w], at, f32::NAN)));
+            }
         }
         out.extend_from_slice(part);
     }

@@ -17,7 +17,7 @@ use sparkplug_core::weights::{TensorDesc, TensorFormat, TensorRole};
 use super::inventory::{tensors, Dims, Planned, SecKey, Src};
 use super::safetensors::Checkpoint;
 use super::{dflash, muse, muse_packed, qwen4, tokenizer};
-use crate::checksum::crc32c_append;
+use crate::checksum::{blake3_update, both, crc32c_append};
 use crate::finite::Scan;
 use crate::formats::int4;
 use crate::formats::packed_int4::{rms_factor, unpack_row, unpack_tile};
@@ -25,6 +25,7 @@ use crate::formats::raw::{self, check_shortlist};
 use crate::formats::w25::W25File;
 use crate::formats::{mxfp4, mxfp8, q2};
 use crate::header::FOOTER_BYTES;
+use crate::pagecache::{self, CHUNK};
 use crate::reader::Artifact;
 use crate::tables::SectionKind;
 use crate::toktab::TokTab;
@@ -53,6 +54,8 @@ struct Reader<'a> {
     f: &'a File,
     path: &'a Path,
     read: u64,
+    /// What a part is streamed through.
+    buffers: [Vec<u8>; 2],
 }
 
 impl Reader<'_> {
@@ -63,27 +66,25 @@ impl Reader<'_> {
         Ok(b)
     }
 
-    /// Streams `[off, off + len)` through `f` in 8 MiB chunks.
-    fn stream(&mut self, off: u64, len: u64, f: &mut dyn FnMut(&[u8])) -> Result<(), FormatError> {
-        let mut pos = 0;
-        while pos < len {
-            let n = (len - pos).min(8 << 20);
-            let b = self.at(off + pos, n)?;
-            f(&b);
-            crate::pagecache::drop_range(self.f, off + pos, n);
-            pos += n;
-        }
+    /// Streams `[off, off + len)` through `f` ([`pagecache::stream`]).
+    fn stream(&mut self, off: u64, len: u64, f: &mut (dyn FnMut(&[u8]) + Send)) -> Result<(), FormatError> {
+        pagecache::stream(self.f, (off, len), CHUNK, &mut self.buffers, f).map_err(|e| FormatError::io(self.path.display(), e))?;
+        self.read += len;
         Ok(())
     }
 
     fn zeros(&mut self, off: u64, len: u64, what: &str) -> Result<(), FormatError> {
         let mut ok = true;
-        self.stream(off, len, &mut |b| ok &= b.iter().all(|&x| x == 0))?;
+        self.stream(off, len, &mut |b| ok &= zero(b))?;
         if !ok {
             return Err(FormatError::Invalid(format!("non-zero padding in {what} at [{off}, {})", off + len)));
         }
         Ok(())
     }
+}
+
+fn zero(b: &[u8]) -> bool {
+    b.iter().all(|&x| x == 0)
 }
 
 fn bad(m: String) -> FormatError {
@@ -218,9 +219,14 @@ pub fn verify(path: &Path, sources: Option<&VerifySources>) -> Result<VerifyRepo
 /// [`verify`], with the checkpoint of the drafter that the artifact has as well. Without it, the
 /// drafter's tensors are checked as far as an artifact can be by itself.
 pub fn verify_with_drafter(path: &Path, sources: Option<&VerifySources>, drafter: Option<&Path>) -> Result<VerifyReport, FormatError> {
+    // On a thread of the pool: from there, giving a part of the work to another thread costs next to nothing.
+    rayon::scope(|_| check_file(path, sources, drafter))
+}
+
+fn check_file(path: &Path, sources: Option<&VerifySources>, drafter: Option<&Path>) -> Result<VerifyReport, FormatError> {
     let (art, file) = Artifact::open(path)?;
     let h = art.header.clone();
-    let mut r = Reader { f: &file, path, read: 0 };
+    let mut r = Reader { f: &file, path, read: 0, buffers: Default::default() };
     let meta = |r: &mut Reader, k: SectionKind| -> Result<Vec<u8>, FormatError> {
         let s = art.sections.iter().find(|s| s.kind() == Some(k)).ok_or_else(|| FormatError::Invalid(format!("{} is missing", k.name())))?;
         r.at(s.offset, s.bytes)
@@ -278,9 +284,8 @@ pub fn verify_with_drafter(path: &Path, sources: Option<&VerifySources>, drafter
             let mut crc = 0u32;
             let mut scan = Scan::new(t.format(), t.bytes, t.stride_bytes, &t.sub_offsets);
             r.stream(t.offset, t.bytes, &mut |b| {
-                crc = crc32c_append(crc, b);
-                hasher.update(b);
-                scan.feed(b);
+                let sums = || both(b.len(), || crc = crc32c_append(crc, b), || scan.feed(b));
+                both(b.len(), || blake3_update(&mut hasher, b), sums);
             })?;
             if crc != t.crc32c {
                 return Err(bad(format!("tensor {} CRC32C", t.name)));
@@ -292,12 +297,12 @@ pub fn verify_with_drafter(path: &Path, sources: Option<&VerifySources>, drafter
         }
         // A section without tensors (`fixture::inflate`) is content, not padding.
         let (tail, padding) = (s.offset + s.bytes - cur, cur > s.offset);
-        let mut zero = true;
+        let mut zeros = true;
         r.stream(cur, tail, &mut |b| {
-            hasher.update(b);
-            zero &= b.iter().all(|&x| x == 0);
+            blake3_update(&mut hasher, b);
+            zeros &= zero(b);
         })?;
-        if padding && !zero {
+        if padding && !zeros {
             return Err(FormatError::Invalid(format!("non-zero padding after the last tensor of section {i}")));
         }
         if *hasher.finalize().as_bytes() != s.blake3 {

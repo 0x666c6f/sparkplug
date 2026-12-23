@@ -1,8 +1,9 @@
 //! `MXFP8_T16` (§6.4): E4M3 codes with one E8M0 exponent per (row, 32 columns), 16-row tiles.
+use rayon::prelude::*;
 use sparkplug_core::layouts::mxfp8_stride;
-use sparkplug_core::numerics::{e4m3_to_f32, f32_to_e4m3};
 
-use super::{first_non_finite, frag, not_finite};
+use super::round::{e4m3_to_f32, f32_to_e4m3};
+use super::{first_non_finite, not_finite, to_words};
 use crate::FormatError;
 
 /// A quantized matrix before packing.
@@ -59,25 +60,36 @@ fn check_finite(w: &[f32], n: usize, k: usize) -> Result<(), FormatError> {
     }
 }
 
-fn finish(w: &[f32], n: usize, k: usize, scales: &[f32], e8m0: Vec<u8>) -> Mxfp8Matrix {
-    let g = k / 32;
-    let mut codes = vec![0u8; n * k];
-    let mut lossless = true;
-    let mut max_abs_err = 0f32;
-    for r in 0..n {
-        for c in 0..k {
-            let s = scales[r * g + c / 32];
-            let x = w[r * k + c];
-            let q = f32_to_e4m3((x / s).clamp(-448.0, 448.0));
-            codes[r * k + c] = q;
-            let back = e4m3_to_f32(q) * s;
-            if back != x {
-                lossless = false;
-            }
-            max_abs_err = max_abs_err.max((back - x).abs());
+/// The largest of 32 absolute values.
+fn largest(of: &[f32; 32]) -> f32 {
+    let mut lanes = [0f32; 8];
+    for eight in of.chunks_exact(8) {
+        for (l, x) in lanes.iter_mut().zip(eight) {
+            *l = l.max(x.abs());
         }
     }
-    Mxfp8Matrix { n, k, codes, e8m0, lossless, max_abs_err }
+    lanes.into_iter().fold(0.0, f32::max)
+}
+
+/// The codes of a group of 32 finite weights with the scale `s`, and how far the worst of them is from its weight.
+fn quantize_group(w: &[f32; 32], s: f32, codes: &mut [u8; 32]) -> f32 {
+    let mut off = [0f32; 32];
+    for ((c, off), &x) in codes.iter_mut().zip(&mut off).zip(w) {
+        *c = f32_to_e4m3(x / s);
+        *off = e4m3_to_f32(*c) * s - x;
+    }
+    largest(&off)
+}
+
+/// The matrix of the finite weights `w` with these scales (rows in parallel), and the error of each group.
+fn finish(w: &[f32], n: usize, k: usize, scales: &[f32], e8m0: Vec<u8>) -> (Mxfp8Matrix, Vec<f32>) {
+    let mut codes = vec![0u8; n * k];
+    let mut errors = vec![0f32; n * (k / 32)];
+    let groups = (codes.par_chunks_exact_mut(32), &mut errors, w.par_chunks_exact(32), scales).into_par_iter();
+    groups.with_min_len(64).for_each(|(codes, err, w, &s)| *err = quantize_group(w.try_into().unwrap(), s, codes.try_into().unwrap()));
+    let max_abs_err = errors.iter().copied().fold(0f32, f32::max);
+    // Two different numbers have a difference, however small they are.
+    (Mxfp8Matrix { n, k, codes, e8m0, lossless: max_abs_err == 0.0, max_abs_err }, errors)
 }
 
 /// How far a stored weight may lie from its source, as a part of the largest weight of its group. With
@@ -99,10 +111,9 @@ pub fn from_checkpoint(w: &[f32], qscale: &[f32], n: usize, k: usize) -> Result<
     for (i, &s) in qscale.iter().enumerate() {
         e8m0.push(pow2_e8m0(s).ok_or_else(|| FormatError::Inventory(format!("qscale[{i}] = {s} is not a power of two")))?);
     }
-    let m = finish(w, n, k, qscale, e8m0);
-    for (i, (&s, (x, q))) in qscale.iter().zip(w.chunks(32).zip(m.codes.chunks(32))).enumerate() {
-        let amax = x.iter().fold(0f32, |a, x| a.max(x.abs()));
-        let err = x.iter().zip(q).fold(0f32, |a, (x, &q)| a.max((e4m3_to_f32(q) * s - x).abs()));
+    let (m, errors) = finish(w, n, k, qscale, e8m0);
+    for (i, ((&s, x), err)) in qscale.iter().zip(w.chunks_exact(32)).zip(errors).enumerate() {
+        let amax = largest(x.try_into().unwrap());
         if err > amax * MAX_GROUP_ERROR {
             return Err(FormatError::Inventory(format!("qscale[{i}] = {s} does not fit its weights: the largest is {amax}, and one is off by {err}")));
         }
@@ -141,42 +152,28 @@ pub fn online(w: &[f32], n: usize, k: usize) -> Mxfp8Matrix {
 /// refused.
 pub fn try_online(w: &[f32], n: usize, k: usize) -> Result<Mxfp8Matrix, FormatError> {
     assert_eq!(w.len(), n * k);
+    assert!(k % 32 == 0, "MXFP8 needs K % 32 == 0, got {k}");
     check_finite(w, n, k)?;
-    let g = k / 32;
-    let mut scales = vec![0f32; n * g];
-    let mut e8m0 = vec![0u8; n * g];
-    for r in 0..n {
-        for gi in 0..g {
-            let amax = w[r * k + gi * 32..r * k + gi * 32 + 32].iter().fold(0f32, |a, x| a.max(x.abs()));
-            let e = online_exponent(amax);
-            scales[r * g + gi] = pow2(e);
-            e8m0[r * g + gi] = (e + 127) as u8;
-        }
-    }
-    Ok(finish(w, n, k, &scales, e8m0))
+    let exponents = w.chunks_exact(32).map(|x| online_exponent(largest(x.try_into().unwrap())));
+    let (scales, e8m0): (Vec<f32>, Vec<u8>) = exponents.map(|e| (pow2(e), (e + 127) as u8)).unzip();
+    Ok(finish(w, n, k, &scales, e8m0).0)
 }
 
-/// Packs into `N/16` tiles of `mxfp8_stride(K)` bytes.
+/// Packs into `N/16` tiles of `mxfp8_stride(K)` bytes (tiles in parallel).
 pub fn pack(m: &Mxfp8Matrix) -> Vec<u8> {
     assert!(m.n % 16 == 0, "MXFP8_T16 needs N % 16 == 0, got {}", m.n);
     let (k, g) = (m.k, m.k / 32);
     let stride = mxfp8_stride(k as u64) as usize;
     let mut out = vec![0u8; (m.n / 16) * stride];
-    for (t, tile) in out.chunks_mut(stride).enumerate() {
+    out.par_chunks_mut(stride).enumerate().for_each(|(t, tile)| {
+        let (codes, e8m0) = (&m.codes[16 * t * k..][..16 * k], &m.e8m0[16 * t * g..][..16 * g]);
+        to_words::<2>(codes, &mut tile[..g * 512]);
         for gi in 0..g {
-            for s in 0..2 {
-                for l in 0..32 {
-                    for e in 0..8 {
-                        let (r, c) = frag(l, e);
-                        tile[((2 * gi + s) * 32 + l) * 8 + e] = m.codes[(16 * t + r) * k + 32 * gi + 16 * s + c];
-                    }
-                }
-            }
             for r in 0..16 {
-                tile[g * 512 + gi * 16 + r] = m.e8m0[(16 * t + r) * g + gi];
+                tile[g * 512 + gi * 16 + r] = e8m0[r * g + gi];
             }
         }
-    }
+    });
     out
 }
 
@@ -188,7 +185,7 @@ pub fn sub_offsets(k: u64) -> [u64; 4] {
 mod tests {
     use super::*;
     use sparkplug_core::layouts::mxfp8_decode;
-    use sparkplug_core::numerics::on_e4m3_grid;
+    use sparkplug_core::numerics::{self, on_e4m3_grid};
 
     #[test]
     fn power_of_two_scales() {
@@ -254,6 +251,63 @@ mod tests {
         w[32] = 272.0;
         let m = from_checkpoint(&w, &[4.0, 1.0], 2, 32).unwrap();
         assert_eq!(m.max_abs_err / 272.0, 1.0 / 17.0);
+    }
+
+    /// One weight after the other (§6.4), with these scales.
+    fn by_definition(w: &[f32], scales: &[f32]) -> (Vec<u8>, bool, f32) {
+        let (mut codes, mut lossless, mut max_abs_err) = (vec![], true, 0f32);
+        for (i, &x) in w.iter().enumerate() {
+            let s = scales[i / 32];
+            codes.push(numerics::f32_to_e4m3((x / s).clamp(-448.0, 448.0)));
+            let back = numerics::e4m3_to_f32(codes[i]) * s;
+            lossless &= back == x;
+            max_abs_err = max_abs_err.max((back - x).abs());
+        }
+        (codes, lossless, max_abs_err)
+    }
+
+    #[test]
+    fn a_matrix_is_what_the_definition_says() {
+        let (n, k) = (11 * 16, 128);
+        let w = super::super::weights_of_every_kind(2, n * k / 64);
+        let same = |m: Mxfp8Matrix, w: &[f32], scales: &[f32]| {
+            assert!(m.e8m0.iter().zip(scales).all(|(&e, &s)| pow2_e8m0(s) == Some(e)));
+            assert_eq!((m.codes, m.lossless, m.max_abs_err), by_definition(w, scales));
+            m.lossless
+        };
+        let scale = |w: &[f32]| pow2(online_exponent(w.iter().fold(0f32, |a, x| a.max(x.abs()))));
+        let scales: Vec<f32> = w.chunks(32).map(scale).collect();
+        assert!(!same(online(&w, n, k), &w, &scales));
+        // Group by group, with its own scale and with others: which are refused, and what is said of them.
+        let mut seen = [0; 3];
+        for (w, &fit) in w.chunks(32).zip(&scales) {
+            for f in [1.0, 0.5, 2.0, 1.0 / 64.0, 1024.0] {
+                let s = fit * f;
+                if pow2_e8m0(s).is_none() {
+                    continue;
+                }
+                let (amax, (_, _, err)) = (w.iter().fold(0f32, |a, x| a.max(x.abs())), by_definition(w, &[s]));
+                match from_checkpoint(w, &[s], 1, 32) {
+                    Ok(m) => {
+                        assert!(err <= amax / 16.0, "{s}: {w:?}");
+                        seen[same(m, w, &[s]) as usize] += 1;
+                    }
+                    Err(e) => {
+                        assert!(err > amax / 16.0, "{s}: {w:?}");
+                        let want = format!("qscale[0] = {s} does not fit its weights: the largest is {amax}, and one is off by {err}");
+                        assert_eq!(e, FormatError::Inventory(want));
+                        seen[2] += 1;
+                    }
+                }
+            }
+        }
+        assert!(seen.iter().all(|&n| n > 200), "rounded, exact and refused: {seen:?}");
+    }
+
+    #[test]
+    #[should_panic = "MXFP8 needs K % 32 == 0, got 40"]
+    fn a_row_ends_with_a_group() {
+        let _ = try_online(&[0.0; 80], 2, 40);
     }
 
     #[test]
