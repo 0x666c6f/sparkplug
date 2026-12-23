@@ -420,7 +420,7 @@ if HAS_TORCH:
         loaded, missing = model.load_base_mtp_weights(tensors, with_fusion="mtp_fc_3tap.weight" in tensors)
         if missing:
             raise ValueError(f"{path} lacks {len(missing)} of the drafter's {len(loaded) + len(missing)} tensors: {', '.join(missing)}")
-        print(f"[init] loaded {len(loaded)} MTP tensors from {path}")
+        print(f"[init] loaded {len(loaded)} MTP tensors from {path}", flush=True)
 
     def _save_state(path: Path, run: Dict[str, object], opt_step: int, model: Eagle3ThreeTapDrafter, optimizer: torch.optim.Optimizer, device: torch.device) -> None:
         state = {
@@ -531,7 +531,7 @@ if HAS_TORCH:
         )
         opt_step = _load_state(state_path, run, model, optimizer, device) if resume else 0
         if resume:
-            print(f"[resume] {opt_step} of {total_opt_steps} steps are done")
+            print(f"[resume] {opt_step} of {total_opt_steps} steps are done", flush=True)
         output_dir.mkdir(parents=True, exist_ok=True)
 
         def ss_prob(step: int) -> float:
@@ -619,7 +619,8 @@ if HAS_TORCH:
                     e_l = " ".join(f"E[L@K{k}]={m.get(f'E_L_K{k}', 0.0):.3f}" for k in sorted({min(3, cfg.k_steps), cfg.k_steps}))
                     print(
                         f"[ep {epoch}/{epochs} step {opt_step}/{total_opt_steps}] ss={ss:.3f} lr={lr:.2e} "
-                        f"loss={step_loss:.4f} {e_l} ({time.monotonic() - t0:.1f}s)"
+                        f"loss={step_loss:.4f} {e_l} ({time.monotonic() - t0:.1f}s)",
+                        flush=True,  # A log file would have it after some hundred lines, and not at all if the run is killed.
                     )
                 step_loss = 0.0
                 if train_ds is not None and cfg.save_every > 0 and opt_step % cfg.save_every == 0:
@@ -631,7 +632,8 @@ if HAS_TORCH:
                 val_alpha, val_e_l = evaluate_hass(model, hooks, in_order, cfg, device)
                 print(
                     f"[val ep {epoch}] alpha={[round(a, 4) for a in val_alpha]} "
-                    f"E[L]={json.dumps({f'K{k}': round(v, 4) for k, v in val_e_l.items()})}"
+                    f"E[L]={json.dumps({f'K{k}': round(v, 4) for k, v in val_e_l.items()})}",
+                    flush=True,
                 )
 
         final_path = export("eagle3_hass_final.safetensors", epochs, val_alpha, val_e_l)

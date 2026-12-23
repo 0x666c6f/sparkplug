@@ -279,6 +279,21 @@ class TestMetadata(_WithShards):
             self.assertEqual([k for k in self.metadata(self.out / name) if k.startswith("val_")], [])
 
 
+class TestLog(_WithShards):
+    def test_what_a_run_says_is_in_its_log_at_once(self) -> None:
+        """Python keeps what goes to a file until it is some kilobytes, and those are gone with a process that is killed."""
+        self.shard(4)
+        self.shard(3, folder="val")
+        log, seen = self.root / "log", []
+
+        def save(*_: Any) -> None:
+            seen.append((log.read_text().count("loss="), log.read_text().count("[val ep")))
+
+        with open(log, "w") as f, contextlib.redirect_stdout(f), mock.patch.object(train_hass, "_save_state", save):
+            train(HassConfig(**{**self.SETTINGS, "epochs": 2, "log_every": 1, "save_every": 1}), self.root / "train", self.root / "val", self.out)
+        self.assertEqual(seen, [(1, 0), (2, 0), (3, 1), (4, 1)])
+
+
 class TestNumbersThatAreNone(_WithShards):
     def test_a_batch_without_a_finite_loss_is_left_out(self) -> None:
         self.poison(self.shard(6), [3])
