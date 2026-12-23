@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import socket
 import ssl
+import threading
 import time
 from typing import Any, Coroutine, NamedTuple, Optional, TypeVar
 
@@ -50,6 +51,10 @@ class BlockingConnection:
     def __init__(self, address: Address, sock: socket.socket) -> None:
         self._address = address
         self._socket = sock
+        # For the two below and for closing the socket. A signal handler can take it while its own thread has it.
+        self._lock = threading.RLock()
+        self._reading = False
+        self._closed = False
 
     @classmethod
     async def open(cls, address: Address) -> "BlockingConnection":
@@ -79,17 +84,35 @@ class BlockingConnection:
     async def receive(self) -> bytes:
         """The next bytes, as they come; none when the server has closed the connection."""
         try:
+            with self._lock:
+                self._reading = True
             return self._socket.recv(AT_ONCE)
         except OSError as e:
             raise self._address.failed("read from", e) from e
+        finally:
+            with self._lock:
+                self._reading = False
+                if self._closed:  # During the call, which has left the rest to this thread.
+                    self.close()
+                    if self._address.tls:
+                        # OpenSSL could not tell the server any more that this is the end. Python leaves that error behind in the
+                        # thread, and the next TLS connection that waits there fails with it (bpo-37710). A new object clears it.
+                        self._address.tls.wrap_bio(ssl.MemoryBIO(), ssl.MemoryBIO(), server_hostname=self._address.host)
 
     def close(self) -> None:
-        """Closes the connection at once, also under a thread that waits for it."""
-        try:
-            self._socket.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass  # It is closed already, or the server was faster.
-        self._socket.close()
+        """Closes the connection at once, also under a thread that waits for it: that one wakes up, and closes the socket itself.
+
+        OpenSSL knows a socket by the number of its descriptor alone. Were that free while the thread is still in there, it
+        would go on with whatever the program opens next: it would read from it, and write to it."""
+        with self._lock:
+            self._closed = True
+            try:
+                # Not `SSLSocket.shutdown`: that takes away what the thread is reading with.
+                socket.socket.shutdown(self._socket, socket.SHUT_RDWR)
+            except OSError:
+                pass  # It is closed already, or the server was faster.
+            if not self._reading:
+                self._socket.close()
 
 
 class AsyncConnection(asyncio.Protocol):

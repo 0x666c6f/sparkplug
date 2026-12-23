@@ -15,6 +15,9 @@ that also goes for a stream that has no answer yet, because the client is connec
 the pause before it asks a full one again. Nothing more is sent then. A task that is cancelled while it waits for a
 stream closes it.
 
+With `Client`, `close()` does not wait for a thread that is reading. That one wakes up, and closes the socket itself on
+its way out.
+
 A stream is one request, however many tasks begin it, and it has one reader at a time. A second thread or task that asks
 for the next piece meanwhile gets a `RuntimeError`.
 
