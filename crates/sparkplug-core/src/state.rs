@@ -30,6 +30,12 @@
 //! it whatever a fork, the RAM tier or the SSD prefix cache copies, is a state some request can
 //! resume from.
 //!
+//! **Faults.** What a request computed that ends [`Outcome::Faulted`] may be wrong from any row on, and
+//! others may have copied from its slot while it ran. So each holder of state, a slot or the RAM tier,
+//! knows whose rows were copied into it, straight from their slot or by way of another holder, for as
+//! long as those requests run. A fault then takes the copies with it. A slot that another request holds
+//! by then stays that one's, but nobody else resumes from it, and it is empty afterwards.
+//!
 //! **The drafter's KV rows** are written by requests that draft, and by no others. How far they go is
 //! kept with every prefix, in a slot ([`StatePool::drafted`]) and in the RAM tier: a request that drafts
 //! resumes within them and computes the rest again; one that does not resumes anywhere.
@@ -95,7 +101,7 @@ pub enum CheckpointKind {
 pub enum Outcome {
     Ok,
     Cancelled,
-    /// Evicts the slot.
+    /// Evicts the slot, and whatever was copied out of it while the lease ran.
     Faulted,
 }
 
@@ -272,6 +278,12 @@ struct Slot {
     drafted: Position,
     last_used: u64,
     leased: bool,
+    /// Which lease it is, or was last.
+    lease: u64,
+    /// The leases that still ran when something they may have computed was copied into this slot.
+    copied: Vec<u64>,
+    /// One of those has faulted since, while a request holds this slot: nobody else resumes from it.
+    doubtful: bool,
     /// Storing requests this slot's conversation has served: the clock of turn retention.
     turn: u64,
     /// Length of the prompt that started this slot's conversation. A prompt that does not contain
@@ -322,6 +334,8 @@ pub struct HostStatePool {
     /// Finds every cached prefix, in the slots and in the RAM tier.
     tree: Tree,
     tier: Option<Tier>,
+    /// The leases that still ran when something they may have computed was copied into the RAM tier.
+    in_tier: Vec<u64>,
     records: Vec<Record>,
     staging: Option<Buf>,
     /// One recurrent state of zeros a cold acquire copies from, device to device: scratch-class
@@ -352,6 +366,9 @@ impl HostStatePool {
                 drafted: 0,
                 last_used: 0,
                 leased: false,
+                lease: 0,
+                copied: vec![],
+                doubtful: false,
                 turn: 0,
                 first_prompt: 0,
                 last_prompt: 0,
@@ -376,6 +393,7 @@ impl HostStatePool {
             fork_threshold: DEFAULT_FORK_THRESHOLD,
             tree: Tree::new(slots.len()),
             tier: None,
+            in_tier: vec![],
             slots,
             records,
             staging,
@@ -467,9 +485,42 @@ impl HostStatePool {
         self.truncate(slot, 0);
         let s = &mut self.slots[slot as usize];
         s.last_used = 0;
+        s.copied.clear();
+        s.doubtful = false;
         s.turn = 0;
         s.first_prompt = 0;
         s.last_prompt = 0;
+    }
+
+    /// Those of `leases` that still run, each once. Of the others nobody will learn any more that they faulted.
+    fn running(&self, leases: impl Iterator<Item = u64>) -> Vec<u64> {
+        let mut run: Vec<u64> = leases.filter(|&l| self.slots.iter().any(|s| s.leased && s.lease == l)).collect();
+        run.sort_unstable();
+        run.dedup();
+        run
+    }
+
+    /// Whose rows a copy out of `slot` may have.
+    fn computed_by(&self, slot: SlotId) -> Vec<u64> {
+        let s = &self.slots[slot as usize];
+        self.running(s.copied.iter().copied().chain([s.lease]))
+    }
+
+    /// Nobody resumes from what was copied out of the slot of `lease` any more: its request has faulted.
+    fn drop_copies(&mut self, lease: u64) {
+        for slot in 0..self.slots.len() {
+            let s = &mut self.slots[slot];
+            if s.copied.contains(&lease) {
+                s.doubtful = s.leased;
+                if !s.leased {
+                    self.clear_slot(slot as SlotId);
+                }
+            }
+        }
+        if let Some(tier) = self.tier.as_mut().filter(|_| self.in_tier.contains(&lease)) {
+            tier.clear(&mut self.tree);
+            self.in_tier.clear();
+        }
     }
 
     /// Prepares an idle slot for a new conversation.
@@ -662,6 +713,7 @@ impl HostStatePool {
         self.slots[dst as usize].arena.copy(0, &self.slots[src as usize].arena, 0, upto, sink)?;
         self.recycle(dst);
         self.refill(dst, &prefix);
+        self.slots[dst as usize].copied = self.computed_by(src);
         self.slots[dst as usize].stored = self.slots[src as usize].stored.min(upto);
         self.slots[dst as usize].drafted = self.slots[src as usize].drafted.min(upto);
         if self.grid() {
@@ -719,7 +771,7 @@ impl HostStatePool {
             // At least one prompt token is always recomputed: the last one's logits are needed.
             let limit = shared.min(limit).min(if drafts { s.drafted } else { shared });
             let restore = if self.grid() { self.owned(i as SlotId).map(|(_, o)| o.at).filter(|&p| p <= limit).max() } else { Some(limit).filter(|&r| r > 0) };
-            if let Some(restore) = restore {
+            if let Some(restore) = restore.filter(|_| !s.doubtful) {
                 let m = Match { slot: i as SlotId, shared, restore, leased: s.leased, last_used: s.last_used };
                 if found.slot.is_none_or(|b| m.rank() > b.rank()) {
                     found.slot = Some(m);
@@ -776,6 +828,7 @@ impl HostStatePool {
             tier.resumed(hit.at - found.slot.map_or(0, |m| m.restore));
         }
         self.refill(slot, &prompt[from as usize..hit.at as usize]);
+        self.slots[slot as usize].copied = self.running(self.slots[slot as usize].copied.iter().chain(&self.in_tier).copied());
         if let Some(state) = ring {
             // The slot's own checkpoint where it resumes (I4), as after a fork.
             self.put(slot, hit.at, TAIL | self.anchor_role(hit.at), state, sink)?;
@@ -809,6 +862,8 @@ impl HostStatePool {
         self.tree.sync(slot, &s.history);
         let path = self.tree.path(slot).to_vec();
         tier.save(&mut self.tree, &Losing { path: &path, history: &s.history, drafted: s.drafted, arena: &s.arena }, &lost, pin, sink)?;
+        // Also if the tier had all of these: for the drafter's rows it may have copied its strips of them once more.
+        self.in_tier = self.running(self.in_tier.iter().copied().chain(self.computed_by(slot)));
         Ok(())
     }
 
@@ -909,7 +964,8 @@ impl StatePool for HostStatePool {
         };
         let s = &mut self.slots[slot as usize];
         s.last_used = self.clock;
-        s.leased = true;
+        // The clock moves with every lease.
+        (s.leased, s.lease) = (true, self.clock);
         if stores {
             s.turn += 1;
             s.last_prompt = l;
@@ -1033,6 +1089,9 @@ impl StatePool for HostStatePool {
         let slot = lease.slot;
         self.slots[slot as usize].leased = false;
         if outcome == Outcome::Faulted {
+            self.drop_copies(self.slots[slot as usize].lease);
+        }
+        if outcome == Outcome::Faulted || self.slots[slot as usize].doubtful {
             self.clear_slot(slot);
             return;
         }
@@ -2245,5 +2304,164 @@ mod tests {
         assert_eq!(at(&p), vec![192, 256]);
         p.release(lease, Outcome::Cancelled);
         assert_eq!((p.history(slot).len(), at(&p)), (150, vec![]));
+    }
+
+    /// Others copied from its slot while it ran, and what it had computed by then may be wrong too.
+    #[test]
+    fn what_was_copied_from_a_faulted_request_goes_with_it() {
+        let mut s = Sim::new(6, 64, 8);
+        let doc = seq(1, 300);
+        let with = |id: u32| cat(&[&doc, &seq(id, 50)]);
+        let (other, answer) = (seq(8, 300), seq(9, 5));
+        s.turn(&other, &answer);
+        let (bad, of_bad) = s.open(&with(2), CachePolicy::UseAndStore);
+        // One that began with a copy and has ended, one that still runs, and one that copied from that one.
+        let (done, of_done) = s.open(&with(3), CachePolicy::UseAndStore);
+        let (runs, of_runs) = s.open(&with(4), CachePolicy::UseAndStore);
+        let longer = cat(&[&with(4), &seq(5, 100)]);
+        let (second, of_second) = s.open(&longer, CachePolicy::UseAndStore);
+        assert_eq!([&of_bad, &of_done, &of_runs, &of_second].map(|r| r.restored), [0, 256, 256, 320]);
+        s.close(done, &with(3), &seq(10, 5), Outcome::Ok);
+        assert_eq!(s.p.history(of_done.slot).len(), 354);
+
+        s.close(bad, &with(2), &seq(11, 40), Outcome::Faulted);
+        for slot in [of_bad.slot, of_done.slot] {
+            assert!(s.p.history(slot).is_empty() && s.p.checkpoints(slot).is_empty(), "slot {slot}");
+        }
+        // Who runs keeps its slot. Its own logits will tell what its rows are worth.
+        assert_eq!((s.p.history(of_runs.slot), s.p.history(of_second.slot)), (with(4), longer.clone()));
+        // But nobody resumes from there, however much of a prompt they have.
+        let (fresh, ran) = s.open(&cat(&[&longer, &seq(6, 10)]), CachePolicy::UseAndStore);
+        assert_eq!((ran.restored, ran.shared), (0, 0));
+        // From the one that has read it all again they do.
+        assert_eq!(s.turn(&cat(&[&longer, &seq(7, 10)]), &seq(12, 5)).restored, 448);
+        s.close(runs, &with(4), &seq(13, 5), Outcome::Ok);
+        s.close(second, &longer, &seq(14, 5), Outcome::Cancelled);
+        for slot in [of_runs.slot, of_second.slot] {
+            assert!(s.p.history(slot).is_empty() && s.p.checkpoints(slot).is_empty(), "slot {slot}");
+        }
+        s.close(fresh, &cat(&[&longer, &seq(6, 10)]), &seq(15, 5), Outcome::Ok);
+        assert_eq!(s.turn(&longer, &seq(16, 5)).restored, 448);
+        assert_eq!(s.turn(&cat(&[&other, &answer, &seq(17, 20)]), &seq(18, 5)).restored, 256, "it had no part in this one");
+    }
+
+    /// It is the request that nobody trusts any more: not its slot, and nobody it copied from.
+    #[test]
+    fn a_fault_takes_nothing_that_its_request_had_no_part_in() {
+        let mut s = Sim::new(4, 64, 8).ram_tier(1 << 20);
+        let doc = seq(1, 300);
+        let with = |id: u32| cat(&[&doc, &seq(id, 50)]);
+        let (first, of_first) = s.open(&with(2), CachePolicy::UseAndStore);
+        let (copy, of_copy) = s.open(&with(3), CachePolicy::UseAndStore);
+        s.close(first, &with(2), &seq(4, 5), Outcome::Ok);
+        s.close(copy, &with(3), &seq(5, 5), Outcome::Ok);
+        // The next turn in the slot that was copied from. The copy is of what the turn before had computed.
+        let next = cat(&[&with(2), &seq(4, 5), &seq(6, 20)]);
+        let (bad, ran) = s.open(&next, CachePolicy::UseAndStore);
+        assert_eq!((ran.slot, ran.restored), (of_first.slot, 320));
+        s.close(bad, &next, &seq(7, 5), Outcome::Faulted);
+        assert!(s.p.history(of_first.slot).is_empty());
+        assert_eq!(s.p.history(of_copy.slot).len(), 354);
+        // One that began with a copy of that copy.
+        let (bad, ran) = s.open(&with(8), CachePolicy::UseAndStore);
+        assert_eq!((ran.restored, s.p.stats().forks), (256, 2));
+        s.close(bad, &with(8), &seq(9, 5), Outcome::Faulted);
+        assert!(s.p.history(ran.slot).is_empty());
+        assert_eq!(s.p.history(of_copy.slot).len(), 354, "its source had this before");
+        // And one that pushed a conversation out into the RAM tier.
+        for id in 10..14 {
+            s.turn(&seq(id, 300), &seq(20 + id, 5));
+        }
+        let before = s.p.ram_tier_prefixes(false);
+        let (bad, _) = s.open(&seq(14, 300), CachePolicy::UseAndStore);
+        let held = s.p.ram_tier_prefixes(false);
+        assert!(!before.is_empty() && held.len() > before.len());
+        s.close(bad, &seq(14, 300), &seq(15, 5), Outcome::Faulted);
+        assert_eq!((s.p.ram_tier_prefixes(false), s.p.stats().tier.evicted), (held, 0));
+    }
+
+    /// The RAM tier does not know which of its strips are whose, so it gives up all of them.
+    #[test]
+    fn a_fault_reaches_through_the_ram_tier() {
+        let mut s = Sim::new(3, 64, 8).ram_tier(1 << 20);
+        let doc = seq(1, 300);
+        let with = |id: u32| cat(&[&doc, &seq(id, 50)]);
+        let (bad, _) = s.open(&with(2), CachePolicy::UseAndStore);
+        // A copy ends and is pushed out of its slot, goes on out of the RAM tier, and still runs at the fault.
+        assert_eq!(s.turn(&with(3), &seq(4, 5)).restored, 256);
+        s.turn(&seq(5, 300), &seq(6, 5));
+        s.turn(&seq(7, 300), &seq(8, 5));
+        let next = cat(&[&with(3), &seq(4, 5), &seq(9, 20)]);
+        let (back, ran) = s.open(&next, CachePolicy::UseAndStore);
+        assert_eq!((ran.restored, s.p.stats().tier.restores), (320, 1));
+        assert!(s.p.stats().tier.points > 0);
+        s.close(bad, &with(2), &seq(10, 5), Outcome::Faulted);
+        let tier = s.p.stats().tier;
+        assert_eq!((tier.points, tier.strips, tier.used_bytes, tier.evicted), (0, 0, 0, tier.saved), "{tier:?}");
+        let (fresh, ran) = s.open(&next, CachePolicy::UseAndStore);
+        assert_eq!((ran.restored, ran.shared), (0, 0));
+        s.close(back, &next, &seq(11, 5), Outcome::Ok);
+        s.close(fresh, &next, &seq(11, 5), Outcome::Ok);
+        // It goes on as it began: three conversations later this one comes back from there.
+        for id in 12..15 {
+            s.turn(&seq(id, 300), &seq(20 + id, 5));
+        }
+        let ran = s.turn(&cat(&[&next, &seq(11, 5), &seq(16, 20)]), &seq(17, 5));
+        assert_eq!((ran.restored, s.p.stats().tier.restores), (320, 2));
+    }
+
+    /// Strips from a request that made none of the drafter's rows are copied once more from a slot that has them. No
+    /// restore point is new then, and yet the RAM tier holds what the slot's request had copied.
+    #[test]
+    fn a_fault_reaches_strips_that_only_lacked_the_drafters_rows() {
+        let mut s = Sim::new(2, 64, 8).ram_tier(1 << 20);
+        let (doc, other) = (seq(1, 300), seq(2, 100));
+        // Where a request resumes from the tier, without drafts and with them, and the restore points that ever came.
+        let tier = |s: &Sim| ([false, true].map(|drafts| s.p.beyond_slots(&doc, 0, drafts)), s.p.stats().tier.saved);
+        s.drafts = false;
+        s.turn(&doc, &seq(3, 5));
+        s.drafts = true;
+        // This one reads it all again. Another one copies from it, in the slot of the first.
+        let (bad, of_bad) = s.open(&doc, CachePolicy::UseAndStore);
+        let of_copy = s.turn(&doc, &seq(4, 5));
+        assert_eq!([(of_bad.slot, of_bad.restored), (of_copy.slot, of_copy.restored)], [(1, 0), (0, 256)]);
+        assert_eq!(tier(&s), ([Some(256), None], 1));
+        s.turn(&other, &seq(5, 5));
+        assert_eq!(tier(&s), ([Some(256), Some(256)], 1));
+        s.close(bad, &doc, &seq(6, 5), Outcome::Faulted);
+        assert_eq!((tier(&s), s.p.stats().tier.strips), (([None, None], 1), 0));
+        assert_eq!((s.p.history(0).len(), s.p.history(1).len()), (104, 0), "the other one had no part in it");
+        assert_eq!(s.turn(&doc, &seq(7, 5)).restored, 0);
+    }
+
+    /// Who still runs at a fault keeps its text in the prefix tree. Of the strips there the RAM tier has none any more,
+    /// nor the drafter's rows in them, and so no request is sent to it.
+    #[test]
+    fn after_a_fault_no_strip_is_said_to_have_the_drafters_rows() {
+        let mut b = ReferenceBackend::new();
+        // Without GDP states whatever strip has them is a place to resume from.
+        let g = StateGeometry { recurrent_bytes: 0, ..geom() };
+        let cfg = PoolConfig { slots: 3, capacity_tokens: 1024, checkpoint_budget: 0, turn_keep: 8 };
+        let mut p = HostStatePool::new(g, cfg, &mut b).unwrap().with_ram_tier(1 << 20, &mut b).unwrap();
+        let with = |id: u32| cat(&[&seq(1, 300), &seq(id, 50)]);
+        let mut open = |p: &mut HostStatePool, prompt: &[u32]| {
+            let mut lease = p.acquire(prompt, CachePolicy::UseAndStore, &mut b).unwrap();
+            let from = lease.restored_to as usize;
+            p.commit(&mut lease, &prompt[from..], prompt.len() as Position);
+            lease
+        };
+        let bad = open(&mut p, &with(2));
+        let runs = open(&mut p, &with(3));
+        // A copy that goes the way of the RAM tier.
+        let copy = open(&mut p, &with(4));
+        assert_eq!([&bad, &runs, &copy].map(|l| l.restored_to), [0, 300, 300]);
+        p.release(copy, Outcome::Ok);
+        let other = open(&mut p, &seq(5, 100));
+        p.release(other, Outcome::Ok);
+        let tier = |p: &HostStatePool| [false, true].map(|drafts| p.beyond_slots(&with(6), 0, drafts));
+        assert_eq!(tier(&p), [Some(300); 2]);
+        p.release(bad, Outcome::Faulted);
+        assert_eq!((p.history(runs.slot), tier(&p)), (with(3), [None; 2]));
+        assert_eq!(open(&mut p, &with(6)).restored_to, 0);
     }
 }

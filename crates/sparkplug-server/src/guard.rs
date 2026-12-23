@@ -2,7 +2,8 @@
 //!
 //! An engine that fails says so: whoever waits for it gets [`Event::Failed`], and its health is `Failed`. Two
 //! faults it cannot report. One that hangs in a call of the driver says nothing any more, and one that computes
-//! the wrong tokens believes itself healthy. Somebody else notices ([`Guard::stalled`], [`Guard::self_check`]) and
+//! the wrong tokens believes itself healthy. At most it notices that the logits of one request are not numbers, ends
+//! that one, and goes on. Somebody else finds out ([`Guard::stalled`], [`Guard::self_check`]) and
 //! condemns the server ([`Guard::condemn`]). From then on it takes no request, and those it has end with an error
 //! in the format of their endpoint, without a word from the engine: so a generation's events go through the guard,
 //! which can end it by itself.
