@@ -167,9 +167,10 @@ class WaitReady(unittest.TestCase):
 
     def test_it_is_ready_as_the_server_says_it(self):
         # However the words are set: the server writes them without a blank, and this test's with one.
+        path, _ = self.patient_curl()
         for said in ('{"status":"ready"}', '{"active": 0, "status" :\n"ready"}', b'HTTP/1.0 200 OK\r\n\r\n{"status":"ready"}'):
             with Mock(in_turn(said if isinstance(said, bytes) else (200, said))) as server:
-                code, text = self.probe(LONG, port=server.port)
+                code, text = self.probe(LONG, port=server.port, PATH=path)
             self.assertEqual(code, 0, text)
             self.assertEqual(len(server.seen), 1, said)
         # What the script looks for is what the source has, with the status that goes with each.
@@ -178,8 +179,9 @@ class WaitReady(unittest.TestCase):
         self.assertRegex(source, r'StatusCode::SERVICE_UNAVAILABLE, json!\(\{"status": "failed"')
 
     def test_a_200_that_never_says_ready_is_named_when_the_time_is_up(self):
+        path, _ = self.patient_curl()
         with Mock(in_turn((200, "OK"))) as server:
-            code, said = self.probe("0", port=server.port)
+            code, said = self.probe("0", port=server.port, PATH=path)
         self.assertEqual(code, 1)
         self.assertRegex(said, r"^not ready after 0 s \(last status: 200 without the word of a server that is ready, http://")
 
