@@ -191,7 +191,9 @@ impl Ledger {
         let reserved = self.reserved(ram_tier(r.page));
         // A GPU with memory of its own holds the engine's rows there.
         let device = if r.vram.is_some() { SPK_STAGING_BYTES.min(reserved) } else { reserved };
-        Some(self.plan.available_before? as i64 - r.machine.available as i64 - device as i64 - r.process.anonymous as i64)
+        let signed = |bytes: u64| i64::try_from(bytes).unwrap_or(i64::MAX);
+        let explained = [r.machine.available, device, r.process.anonymous].into_iter().map(signed).fold(0, i64::saturating_add);
+        Some(signed(self.plan.available_before?).saturating_sub(explained))
     }
 
     pub fn memory(&self, r: Readings) -> Memory {
@@ -256,8 +258,8 @@ impl Ledger {
         // is all but the pinned buffer.
         let held = self.reserved(tier);
         let (total, free) = match memory.vram {
-            Some(card) => (card.total_bytes, card.free_bytes + held.saturating_sub(SPK_STAGING_BYTES)),
-            None => (memory.total_bytes, memory.available_bytes + held),
+            Some(card) => (card.total_bytes, card.free_bytes.saturating_add(held.saturating_sub(SPK_STAGING_BYTES))),
+            None => (memory.total_bytes, memory.available_bytes.saturating_add(held)),
         };
         let fits = |slots, context| self.plan.parts(slots, context).total() + tier + total / 20 <= free;
         let longest = self.plan.arch.spec().max_context / 1024;
@@ -585,6 +587,22 @@ pub(crate) mod tests {
         assert!(fits(slots, 8_192) && !fits(slots + 1, 8_192) && (3..64).contains(&slots), "{slots}");
         let context = v["fits"]["max_context"].as_u64().unwrap() as u32;
         assert!(fits(2, context) && (context == 131_072 || !fits(2, context + 1024)), "{context}");
+    }
+
+    /// `/proc` and the driver may say anything: no sum with their figures wraps.
+    #[test]
+    fn a_memory_beyond_all_measure_has_room_for_everything() {
+        let (page, l) = (with_ram_tier(0), ledger(stock_plan(8)));
+        for bytes in [u64::MAX, 1 << 63] {
+            let machine = Machine { total: bytes, available: bytes, ..Default::default() };
+            let process = Process { anonymous: bytes, ..Default::default() };
+            for vram in [None, Some(Vram { total_bytes: bytes, used_bytes: 0, free_bytes: bytes })] {
+                let m = l.memory(Readings { machine, process, vram, ..readings(&page) });
+                assert!(m.unexplained_bytes.is_some_and(|b| b < -(1 << 62)), "{:?}", m.unexplained_bytes);
+                let v: Value = serde_json::from_str(&l.json(&m, &[])).unwrap();
+                assert_eq!((v["fits"]["slots"].as_u64(), v["fits"]["max_context"].as_u64()), (Some(64), Some(131_072)));
+            }
+        }
     }
 
     /// With all file descriptors in use nothing of `/proc` can be read. That is no memory of zero bytes.
