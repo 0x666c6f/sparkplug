@@ -194,6 +194,12 @@ fn damage_and_misuse_exit_non_zero() {
     fails(&["verify", s(&pack), "--source", s(&ckpt), "--inputs", "0"], "proves nothing");
     fails(&["prove", s(&ckpt), "--inputs", "0"], "proves nothing");
     fails(&["analyze", s(&ckpt), "--per-layer", "0"], "at least one expert");
+    // An epsilon without an end is not below zero, and is not told that it is.
+    for command in [&["analyze", s(&ckpt)][..], &["repack", s(&ckpt), "-o", s(&dir.path().join("inf.spprmask")), "--allow-lossy"]] {
+        fails(&[command, &["--epsilon", "inf"]].concat(), "epsilon inf is not a finite non-negative number");
+        fails(&[command, &["--epsilon", "NaN"]].concat(), "epsilon NaN is not a finite non-negative number");
+    }
+    assert!(!dir.path().join("inf.spprmask").exists());
     let new = dir.path().join("new.spprmask");
     fails(&["repack", s(&ckpt), "-o", s(&new), "--layers", "0,99"], "no layer 99");
     fails(&["prove", s(&ckpt), "--layers", "0,99"], "no layer 99");

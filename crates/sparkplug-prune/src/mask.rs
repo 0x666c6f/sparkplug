@@ -337,7 +337,10 @@ fn check_align_record(a: u32) -> Result<()> {
 }
 
 fn check_epsilon(criterion: Criterion, epsilon: f32) -> Result<()> {
-    if !epsilon.is_finite() || epsilon < 0.0 || (criterion == Criterion::ExactZero && epsilon != 0.0) {
+    if !epsilon.is_finite() || epsilon < 0.0 {
+        return Err(PruneError::invalid(format!("epsilon {epsilon} is not a finite non-negative number")));
+    }
+    if criterion == Criterion::ExactZero && epsilon != 0.0 {
         return Err(PruneError::invalid(format!("epsilon {epsilon} with the {} criterion", criterion.name())));
     }
     Ok(())
@@ -1660,6 +1663,14 @@ mod tests {
         assert!(new(PackOptions { align_record: 100, ..PackOptions::default() }).is_err());
         assert!(new(PackOptions { epsilon: 0.1, ..PackOptions::default() }).is_err(), "exact-zero has no epsilon");
         assert!(new(PackOptions { criterion: Criterion::Epsilon, epsilon: f32::NAN, ..PackOptions::default() }).is_err());
+        // What is wrong with an epsilon is said: "epsilon inf with the epsilon criterion" named the two and no reason.
+        let said = |criterion, epsilon| match new(PackOptions { criterion, epsilon, ..PackOptions::default() }) {
+            Err(PruneError::Invalid(why)) => why,
+            _ => String::new(),
+        };
+        assert_eq!(said(Criterion::Epsilon, f32::INFINITY), "epsilon inf is not a finite non-negative number");
+        assert_eq!(said(Criterion::Epsilon, -1.0), "epsilon -1 is not a finite non-negative number");
+        assert_eq!(said(Criterion::ExactZero, 0.1), "epsilon 0.1 with the exact-zero criterion");
         assert!(PackWriter::new(Cursor::new(Vec::new()), &[], PackOptions::default()).is_err());
         assert!(PackWriter::new(Cursor::new(Vec::new()), &[spec(0, MX, 128, 0)], PackOptions::default()).is_err());
         assert!(PackWriter::new(Cursor::new(Vec::new()), &[spec(0, W25, 100, 1)], PackOptions::default()).is_err());
