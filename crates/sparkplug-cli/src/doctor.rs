@@ -6,7 +6,6 @@
 //! of the first one that fails: the code `serve` would end with (API_AND_CLI.md §1.3).
 //!
 //! With `--bundle` it looks at a file that a server has written, on whatever machine that was.
-use std::io::Write;
 use std::net::TcpListener;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -28,8 +27,8 @@ use sparkplug_ssd_cache::SsdCacheConfig;
 
 use crate::cli::serve::guard::SelfCheckArg;
 use crate::cli::{BackendChoice, DoctorArgs, EngineArgs, Mlock, ServeArgs};
-use crate::fail::{Fail, Result, DEVICE_UNSUPPORTED, INVALID_ARTIFACT, IO, OK, USAGE};
-use crate::files::{access, writable};
+use crate::fail::{print, Fail, Result, DEVICE_UNSUPPORTED, INVALID_ARTIFACT, IO, OK, USAGE};
+use crate::files::access;
 use crate::memory::{self, size, step_size, Plan};
 use crate::model::{self, PoolArgs};
 use crate::selfcheck::{self, KnownAnswers};
@@ -449,49 +448,49 @@ fn memory(machine: &Machine, a: &ServeArgs, m: Option<&Model>) -> Check {
     Check::new(NAME, status, detail).advise(advice).data(data)
 }
 
-/// Whether there are known answers for `--self-check`, and whether they are this artifact's.
-fn self_check(a: &ServeArgs, m: Option<&Model>) -> Check {
+/// Whether there are known answers for `--self-check`, what `serve` `found` of them, and whether they are this artifact's.
+fn self_check(a: &ServeArgs, m: Option<&Model>, found: Result<Option<(PathBuf, KnownAnswers)>>) -> Check {
     const NAME: &str = "self_check";
+    let found = match found {
+        Ok(found) => found,
+        Err(f) => {
+            return Check::new(NAME, Status::Fail(f.code), f.message)
+                .advise("record them again with --self-check-record, or leave them out with --self-check off")
+        }
+    };
     let Some(m) = m else {
         return Check::new(NAME, Status::Skipped, "there is no artifact to have known answers for");
     };
     if a.guard.self_check == SelfCheckArg::Off {
         return Check::new(NAME, Status::Skipped, "--self-check off: nobody would notice an engine that computes the wrong tokens");
     }
-    let known = selfcheck::find(&a.guard.self_check, &m.path).map(|found| {
-        let (path, known) = found?;
-        let uuid = sparkplug_format::checksum::hex(&m.store.artifact().header.uuid);
-        Some((known.meant_for(&uuid, &a.engine), path, known))
-    });
-    let data = |path: &Path, known: &KnownAnswers| json!({"path": path, "prompts": known.prompts()});
-    match known {
-        Ok(None) => Check::new(NAME, Status::Skipped, "there are no known answers: nobody would notice an engine that computes the wrong tokens")
-            .advise("on a machine whose answers are right: sparkplug serve ARTIFACT.splug --self-check-record"),
-        Ok(Some((Ok(()), path, known))) => {
-            Check::new(NAME, Status::Ok, format!("{} prompts with known answers in {}", known.prompts(), path.display())).data(data(&path, &known))
-        }
-        Ok(Some((Err(why), path, known))) => {
+    let Some((path, known)) = found else {
+        return Check::new(NAME, Status::Skipped, "there are no known answers: nobody would notice an engine that computes the wrong tokens")
+            .advise("on a machine whose answers are right: sparkplug serve ARTIFACT.splug --self-check-record");
+    };
+    let uuid = sparkplug_format::checksum::hex(&m.store.artifact().header.uuid);
+    let check = match known.meant_for(&uuid, &a.engine) {
+        Ok(()) => Check::new(NAME, Status::Ok, format!("{} prompts with known answers in {}", known.prompts(), path.display())),
+        Err(why) => {
             let status = if a.guard.self_check == SelfCheckArg::Auto { Status::Warn } else { Status::Fail(USAGE) };
-            Check::new(NAME, status, format!("{}: {why}", path.display()))
-                .advise("record them again with the flags of `serve` and --self-check-record")
-                .data(data(&path, &known))
+            Check::new(NAME, status, format!("{}: {why}", path.display())).advise("record them again with the flags of `serve` and --self-check-record")
         }
-        Err(f) => {
-            Check::new(NAME, Status::Fail(f.code), f.message).advise("record them again with --self-check-record, or leave them out with --self-check off")
-        }
-    }
+    };
+    check.data(json!({"path": path, "prompts": known.prompts()}))
 }
 
 /// Whether the flight recorder could have its file: `serve` creates it, or empties the one that is there.
 /// Doctor does neither.
-fn trace_out(path: &Path) -> Check {
-    let shown = path.display();
-    match writable(path) {
-        Ok(()) => Check::new("trace_out", Status::Ok, format!("{shown} can be written")),
-        Err(e) => Check::new("trace_out", Status::Fail(IO), format!("{shown}: {e}"))
-            .advise("--trace-out must name a file that the user `serve` runs as can create or write"),
-    }
-    .data(json!({"path": path}))
+fn trace_out(a: &ServeArgs) -> Option<Check> {
+    let path = a.engine.trace_out.as_deref()?;
+    let check = match crate::serve::check_trace(a) {
+        Ok(()) => Check::new("trace_out", Status::Ok, format!("{} can be written", path.display())),
+        Err(f) => Check::new("trace_out", Status::Fail(f.code), f.message).advise(match f.code {
+            IO => "--trace-out must name a file that the user `serve` runs as can create or write",
+            _ => "--trace-out must name a file of its own: `serve` empties it at every start",
+        }),
+    };
+    Some(check.data(json!({"path": path})))
 }
 
 /// Whether `--ssd-cache` could use its directory: one with its marker, an empty one, or one that it can
@@ -550,8 +549,17 @@ fn examine(machine: &Machine, a: &ServeArgs) -> Vec<Check> {
     let declared = a.artifact.as_deref().map(model::declared_arch);
     let (artifact, model) = artifact(a);
     let m = model.as_ref();
-    let mut checks = Vec::from_iter(a.engine.trace_out.as_deref().map(trace_out));
-    checks.extend([port(&a.host, a.port), driver(machine, &a.engine, declared.as_ref()), artifact]);
+    // `serve` reads the known answers before the artifact, and finds out whose they are when it has that.
+    let found = a.artifact.as_deref().map_or(Ok(None), |artifact| selfcheck::find(&a.guard.self_check, artifact));
+    let unread = found.is_err();
+    let (first, last) = match self_check(a, m, found) {
+        check if unread => (Some(check), None),
+        check => (None, Some(check)),
+    };
+    let mut checks = Vec::from_iter(trace_out(a));
+    checks.push(port(&a.host, a.port));
+    checks.extend(first);
+    checks.extend([driver(machine, &a.engine, declared.as_ref()), artifact]);
     let seen = m.filter(|m| cache_is_visible(&m.path));
     if let Some(m) = m {
         checks.push(page_cache(seen.and_then(|m| cached(m.payload()).ok()), m.payload().len() as u64));
@@ -564,7 +572,7 @@ fn examine(machine: &Machine, a: &ServeArgs) -> Vec<Check> {
     checks.push(memlock(machine, a.engine.mlock, on_device, m.map(|m| m.read_in_place(&a.engine))));
     checks.push(memory(machine, a, m));
     checks.extend(a.engine.ssd_cache.dir.as_deref().map(ssd_cache));
-    checks.push(self_check(a, m));
+    checks.extend(last);
     checks
 }
 
@@ -609,7 +617,7 @@ pub fn bundle(path: &Path, as_json: bool) -> Result<u8> {
     })?;
     let report = sparkplug_diag::Report::of(&bundle);
     let out = if as_json { format!("{}\n", report.to_json()) } else { report.to_string() };
-    let _ = std::io::stdout().write_all(out.as_bytes());
+    print(out)?;
     Ok(OK)
 }
 
@@ -618,8 +626,15 @@ pub fn run(a: DoctorArgs) -> Result<u8> {
     crate::serve::server_config(&a.serve).validate().map_err(Fail::usage)?;
     let checks = examine(&Machine::this(), &a.serve);
     let out = if a.json { format!("{}\n", to_json(&checks)) } else { text(&checks) };
-    let _ = std::io::stdout().write_all(out.as_bytes());
-    Ok(verdict(&checks).map_or(OK, |(_, code)| code))
+    match (print(out), verdict(&checks)) {
+        (Ok(()), verdict) => Ok(verdict.map_or(OK, |(_, code)| code)),
+        // What `serve` would end with is still worth its exit code.
+        (Err(unsaid), Some((_, code))) => {
+            unsaid.say();
+            Ok(code)
+        }
+        (Err(unsaid), None) => Err(unsaid),
+    }
 }
 
 #[cfg(test)]

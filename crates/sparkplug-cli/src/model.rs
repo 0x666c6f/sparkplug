@@ -2,23 +2,25 @@
 //! `bench` (WEIGHT_FORMAT.md §7.4, §7.5). The artifact is prepared — checked, mapped, its
 //! tokenizer table built — on a helper thread while this thread creates the backend, and every
 //! stage is timed into a [`Startup`] timeline.
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
 use sparkplug_core::arch::StateGeometry;
 use sparkplug_core::backend::Backend;
-use sparkplug_core::engine::{resolve_runtime_profile, Engine, EngineConfig, EngineParts, HeadConfig, RouterConfig};
+use sparkplug_core::engine::{resolve_runtime_profile, Engine, EngineConfig, EngineParts, Event, HeadConfig, RouterConfig};
 use sparkplug_core::ids::ArchId;
 use sparkplug_core::reference::ReferenceBackend;
-use sparkplug_core::{HostStatePool, ModelArch, PoolConfig, ProfileResolution, RuntimeProfile, WeightStore};
+use sparkplug_core::{EngineError, HostStatePool, ModelArch, PoolConfig, ProfileResolution, RuntimeProfile, WeightStore};
 use sparkplug_format::reader::{LoadReport, MlockPolicy, MmapStore, OpenOptions, ResidencyPolicy};
 use sparkplug_format::Tekken;
 use sparkplug_ssd_cache::SsdMonitor;
 
 use crate::cli::{BackendChoice, EngineArgs, Mlock, Residency};
 use crate::cpu_affinity;
-use crate::fail::{Fail, Result, DEVICE_UNSUPPORTED, UNCLASSIFIED};
+use crate::fail::{Fail, Result, DEVICE_UNSUPPORTED, INVALID_ARTIFACT, IO, UNCLASSIFIED};
+use crate::files;
 use crate::memory::{self, Plan};
 use crate::startup::{self, Startup};
 use crate::wire::{self, drafter::KPolicyArg};
@@ -116,12 +118,30 @@ pub struct Loaded {
     pub profile: Option<ProfileHandle>,
 }
 
+/// What the engine says next of a request that has not ended. An engine that is gone says nothing and closes the
+/// channel: that is a failure of its own, and never the end of an answer.
+pub fn next_event(said: Option<Event>) -> Event {
+    said.unwrap_or(Event::Failed(EngineError::Stopped))
+}
+
+/// Refuses the file of `--trace-out` before the model is opened: the recorder empties whatever is there. `read` are the
+/// files that the command reads, each with what to call it; `None` is one that nobody named.
+pub fn check_trace<'a>(e: &'a EngineArgs, read: impl IntoIterator<Item = (&'a str, Option<&'a Path>)>) -> Result<()> {
+    let Some(trace) = &e.trace_out else { return Ok(()) };
+    let read = read.into_iter().chain([("--step-costs", e.drafts.step_costs_file())]);
+    files::output(trace, read.filter_map(|(name, path)| Some((name, path?))))
+}
+
 /// Reads only the 256-byte header: which architecture and recipe the file declares.
 pub(crate) fn peek_arch(path: &Path) -> Result<ArchId> {
-    use std::io::Read;
-    let mut f = std::fs::File::open(path).map_err(|e| Fail::new(crate::fail::IO, format!("{}: {e}", path.display())))?;
+    let unread = |e: std::io::Error| match e.kind() {
+        ErrorKind::UnexpectedEof => Fail::new(INVALID_ARTIFACT, format!("{}: shorter than a .splug header", path.display())),
+        // It opens like a file, and only reading it fails.
+        ErrorKind::IsADirectory => Fail::new(INVALID_ARTIFACT, format!("{}: a folder, and not an artifact", path.display())),
+        _ => Fail::new(IO, format!("{}: {e}", path.display())),
+    };
     let mut b = [0u8; 256];
-    f.read_exact(&mut b).map_err(|_| Fail::new(crate::fail::INVALID_ARTIFACT, format!("{}: shorter than a .splug header", path.display())))?;
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut b)).map_err(unread)?;
     let h = sparkplug_format::header::FileHeader::decode(&b)?;
     Ok(ArchId(h.arch_id))
 }
@@ -130,7 +150,7 @@ pub(crate) fn peek_arch(path: &Path) -> Result<ArchId> {
 pub fn declared_arch(path: &Path) -> Result<ArchId> {
     let arch_id = peek_arch(path)?;
     if !(arch_id == ArchId::NEMOCHONK_NANO || arch_id.is_dense() || arch_id.is_qwen4() || arch_id.is_test_fixture()) {
-        return Err(Fail::new(crate::fail::INVALID_ARTIFACT, format!("{}: unknown architecture id {:#x}", path.display(), arch_id.0)));
+        return Err(Fail::new(INVALID_ARTIFACT, format!("{}: unknown architecture id {:#x}", path.display(), arch_id.0)));
     }
     Ok(arch_id)
 }
@@ -509,7 +529,7 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs, reserve: Option<u64>) -> 
     let recorder = match &e.trace_out {
         Some(path) => Some(
             sparkplug_core::telemetry::FlightRecorder::start(engine.telemetry().clone(), path)
-                .map_err(|err| Fail::new(crate::fail::IO, format!("--trace-out {}: {err}", path.display())))?,
+                .map_err(|err| Fail::new(IO, format!("--trace-out {}: {err}", path.display())))?,
         ),
         None => None,
     };
@@ -618,7 +638,7 @@ impl Loaded {
     /// Drains and closes the flight recorder, if one was requested.
     pub fn finish_trace(&mut self) -> Result<()> {
         if let Some(r) = self.recorder.take() {
-            r.finish().map_err(|e| Fail::new(crate::fail::IO, format!("--trace-out: {e}")))?;
+            r.finish().map_err(|e| Fail::new(IO, format!("--trace-out: {e}")))?;
         }
         Ok(())
     }
@@ -628,6 +648,7 @@ impl Loaded {
 mod tests {
     use super::*;
     use crate::cli::{Cli, Command};
+    use crate::fail::USAGE;
     use clap::Parser;
 
     fn engine_args(flags: &[&str]) -> EngineArgs {
@@ -636,6 +657,36 @@ mod tests {
             Command::Run(a) => a.engine,
             other => panic!("{other:?}"),
         }
+    }
+
+    /// Only what the file holds makes it an invalid artifact. One that cannot be read is said to be that.
+    #[test]
+    fn an_artifact_that_cannot_be_read_is_not_called_damaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let short = dir.path().join("short.splug");
+        std::fs::write(&short, "splug").unwrap();
+        let refused = |path: &Path| peek_arch(path).map(|_| ()).map_err(|f| (f.code, f.message.replace(&path.display().to_string(), "X"))).unwrap_err();
+        assert_eq!(refused(&short), (INVALID_ARTIFACT, "X: shorter than a .splug header".into()));
+        assert_eq!(refused(dir.path()), (INVALID_ARTIFACT, "X: a folder, and not an artifact".into()));
+        assert_eq!(refused(&dir.path().join("missing")), (IO, "X: No such file or directory (os error 2)".into()));
+        // Nothing is mapped at address 0, and reading there fails as a bad drive does.
+        assert_eq!(refused(Path::new("/proc/self/mem")), (IO, "X: Input/output error (os error 5)".into()));
+    }
+
+    #[test]
+    fn a_trace_goes_over_no_file_that_the_command_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let (model, prompt, costs, trace) = (at("m.splug"), at("p.txt"), at("costs.json"), at("t.jsonl"));
+        std::fs::write(&model, "weights").unwrap();
+        std::fs::write(&costs, wire::drafter::tests::step_sim().to_string()).unwrap();
+        let checked = |to: &Path| {
+            let e = engine_args(&["--trace-out", to.to_str().unwrap(), "--step-costs", costs.to_str().unwrap()]);
+            check_trace(&e, [("the artifact", Some(model.as_path())), ("--prompt-file", Some(prompt.as_path())), ("--self-check", None)]).map_err(|f| f.code)
+        };
+        assert_eq!([&model, &prompt, &costs].map(|read| checked(read)), [Err(USAGE); 3]);
+        assert_eq!((checked(&at("no/t.jsonl")), checked(&trace), trace.exists()), (Err(IO), Ok(()), false), "it is not made yet");
+        assert!(check_trace(&engine_args(&[]), [("the artifact", Some(model.as_path()))]).is_ok(), "nothing is written");
     }
 
     /// An A/B against the screens needs a side that has none: `--no-head-screen` leaves no screen on,

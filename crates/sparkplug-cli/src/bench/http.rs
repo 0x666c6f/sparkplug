@@ -101,6 +101,9 @@ impl<R: BufRead> Read for Body<R> {
                 }
                 let want = buf.len().min(self.left.min(usize::MAX as u64) as usize);
                 let n = self.r.read(&mut buf[..want])?;
+                if n == 0 && want > 0 {
+                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("the body ended {} bytes before its Content-Length", self.left)));
+                }
                 self.left -= n as u64;
                 Ok(n)
             }
@@ -510,6 +513,20 @@ mod tests {
         });
         let r = Endpoint::parse(&url, None).unwrap().post("/v1/chat/completions", "{\"a\":1}", T).unwrap();
         assert_eq!(r.text(), "you sent {\"a\":1} as application/json");
+    }
+
+    /// What there is of an answer whose server died in the middle of it is not the answer.
+    #[test]
+    fn a_body_that_ends_before_its_length_is_an_error() {
+        let url = serve(|req, mut s| {
+            let whole = sized(if req.line.contains("/busy") { 429 } else { 200 }, "text/plain", "sparkplug_x 12345");
+            s.write_all(&whole.as_bytes()[..whole.len() - 3]).unwrap();
+        });
+        let ep = Endpoint::parse(&url, None).unwrap();
+        assert_eq!(ep.get("/metrics", T), Err(HttpError::Io("the body ended 3 bytes before its Content-Length".into())));
+        // Of one that says what went wrong, a part is better than nothing.
+        let e = ep.post_sse("/busy", "{}", T, &mut |_, _| true).unwrap_err();
+        assert_eq!(e, HttpError::Status { status: 429, body: "sparkplug_x 12".into() });
     }
 
     #[test]

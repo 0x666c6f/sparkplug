@@ -11,8 +11,8 @@ use super::k::K;
 use super::report::{Cmp, Criterion, Gate, Section, Started, Why};
 use super::{decode, target};
 use crate::cli::BenchArgs;
-use crate::fail::{Fail, Result, DEVICE_FAULT, DEVICE_UNSUPPORTED, IO, USAGE};
-use crate::model::{self, PoolArgs};
+use crate::fail::{message_of, print, Fail, Result, DEVICE_FAULT, DEVICE_UNSUPPORTED, IO, USAGE};
+use crate::model::{self, next_event, PoolArgs};
 
 /// `bench --suite parity`: a short generation on the shadow backend (greedy, or sampled by K14
 /// at `--temperature`). Every launch runs on
@@ -33,13 +33,14 @@ pub fn parity(mut a: BenchArgs) -> Result<Gate> {
     let t0 = Instant::now();
     let sampling = target::sampling(a.temperature, a.seeds.first().copied().unwrap_or(42));
     let req = GenerateRequest { ignore_eos: true, sampling, ..GenerateRequest::greedy(prompt.clone(), a.max_tokens) };
-    let mut g = m.engine.submit(req).map_err(|e| Fail::new(USAGE, e.to_string()))?;
+    let mut g = m.engine.submit(req)?;
     let mut tokens = vec![];
-    while let Some(ev) = g.next_blocking() {
-        match ev {
+    loop {
+        match next_event(g.next_blocking()) {
+            Event::Started { .. } => {}
             Event::Tokens { ids, .. } => tokens.extend(ids.iter().copied()),
-            Event::Failed(e) => return Err(Fail::new(DEVICE_FAULT, format!("parity run: {e}"))),
-            _ => {}
+            Event::Finished { .. } => break,
+            Event::Failed(e) => return Err(Fail::new(DEVICE_FAULT, format!("parity run: {}", message_of(&e)))),
         }
     }
     let rep = handle.snapshot();
@@ -107,7 +108,7 @@ pub fn kernels(mut a: BenchArgs) -> Result<Gate> {
         let s = decode::run(&a, None, a.temperature, "decode");
         a.engine.trace_out = trace;
         let s = s?;
-        println!("{}", Section { gates: vec![], ..s.clone() }.text());
+        print(format_args!("{}\n", Section { gates: vec![], ..s.clone() }.text()))?;
         Some(s)
     } else {
         None
@@ -135,10 +136,11 @@ pub fn kernels(mut a: BenchArgs) -> Result<Gate> {
         profile.reset();
         let sampling = target::sampling(a.temperature, a.seeds.first().copied().unwrap_or(42));
         let req = GenerateRequest { ignore_eos: true, sampling, ..GenerateRequest::greedy(prompt.clone(), a.max_tokens) };
-        let mut g = m.engine.submit(req).map_err(|e| Fail::new(USAGE, e.to_string()))?;
+        let mut g = m.engine.submit(req)?;
         let (mut prefill, mut n, mut events, t0, mut first) = (None, 0u64, 0u64, Instant::now(), None);
-        while let Some(ev) = g.next_blocking() {
-            match ev {
+        loop {
+            match next_event(g.next_blocking()) {
+                Event::Started { .. } => {}
                 Event::Tokens { ids, .. } => {
                     if prefill.is_none() {
                         prefill = Some(profile.snapshot());
@@ -148,8 +150,8 @@ pub fn kernels(mut a: BenchArgs) -> Result<Gate> {
                     n += ids.len() as u64;
                     events += 1;
                 }
-                Event::Failed(e) => return Err(Fail::new(DEVICE_FAULT, format!("kernels pass {pass}: {e}"))),
-                _ => {}
+                Event::Finished { .. } => break,
+                Event::Failed(e) => return Err(Fail::new(DEVICE_FAULT, format!("kernels pass {pass}: {}", message_of(&e)))),
             }
         }
         if pass == 0 {

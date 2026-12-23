@@ -102,7 +102,7 @@ fn config(a: &BenchArgs, axis: &[K]) -> Value {
         (None, Some(f)) => format!("file:{}", f.display()),
         (None, None) => "builtin".into(),
     };
-    json!({
+    let mut config = json!({
         "suite": name_of(&a.suite), "url": a.url, "model": a.model, "gate": a.gate, "prompt": prompt,
         "max_tokens": a.max_tokens, "warm_passes": a.warm_passes, "seeds": a.seeds, "temperature": a.temperature,
         "prefill_tokens": a.prefill_tokens, "duration_s": a.duration, "max_concurrency": a.max_concurrency,
@@ -117,7 +117,13 @@ fn config(a: &BenchArgs, axis: &[K]) -> Value {
             "head_audit": e.head_audit, "no_telemetry": e.no_telemetry, "precapture": name_of(&e.precapture),
             "packed_scales": e.packed_scales, "cpu_affinity": e.cpu_affinity.to_string(),
         },
-    })
+    });
+    // Null where they are off, as in a report from before they were named. (One more key is too many for `json!`.)
+    let dir = &e.ssd_cache.dir;
+    config["engine"]["ram_tier"] = json!((e.ram_tier > 0).then_some(e.ram_tier));
+    config["engine"]["ssd_cache"] = json!(dir);
+    config["engine"]["ssd_cache_budget"] = json!(dir.as_ref().map(|_| e.ssd_cache.budget));
+    config
 }
 
 /// `--checkpoint-budget` and `--max-concurrency` as `serve` and `bench` default them.
@@ -148,6 +154,8 @@ fn off_default(e: &EngineArgs, own: &[&str], more: &[(&'static str, bool)]) -> O
         ("--expert-ring", e.expert_ring),
         ("--no-telemetry", e.no_telemetry),
         ("--cpu-affinity", e.cpu_affinity != CpuAffinity::Off),
+        ("--ram-tier", e.ram_tier > 0),
+        ("--ssd-cache", e.ssd_cache.dir.is_some()),
     ];
     let drafts = e.drafts.changed();
     let changed: Vec<&str> = engine.iter().chain(&drafts).chain(more).filter(|(flag, changed)| *changed && !own.contains(flag)).map(|x| x.0).collect();
@@ -399,6 +407,8 @@ mod tests {
             &["--expert-ring"],
             &["--no-telemetry"],
             &["--cpu-affinity", "auto"],
+            &["--ram-tier", "1GiB"],
+            &["--ssd-cache", "/a/cache"],
         ] {
             assert_eq!(off(flag, &[]), Some(format!("the gate is measured at the default configuration, and this run changed {}", flag[0])));
             assert_eq!(off(flag, &[flag[0]]), None, "the gate's own setting");
@@ -439,6 +449,11 @@ mod tests {
         assert_eq!((c["suite"].as_str(), c["seeds"].to_string(), c["prefill_tokens"].to_string()), (Some("cold-start"), "[1,2]".into(), "[64]".into()));
         assert_eq!((c["engine"]["mlock"].as_str(), c["engine"]["backend"].as_str(), c["prompt"].as_str()), (Some("off"), Some("auto"), Some("builtin")));
         assert_eq!(c["engine"]["cpu_affinity"], "off");
+        assert!(["ram_tier", "ssd_cache", "ssd_cache_budget"].iter().all(|key| c["engine"][key].is_null()), "{c}");
+        let tiers = ["--ram-tier", "1MiB", "--ssd-cache", "/a/cache", "--ssd-cache-budget", "2MiB"];
+        let crate::cli::Command::Bench(a) = crate::cli::Cli::parse_from(argv.iter().chain(&tiers)).command else { unreachable!() };
+        let e = &config(&a, &[])["engine"];
+        assert_eq!((&e["ram_tier"], &e["ssd_cache"], &e["ssd_cache_budget"]), (&json!(1 << 20), &json!("/a/cache"), &json!(2 << 20)));
         assert!(!c.to_string().contains("sekrit"));
     }
 

@@ -2,6 +2,8 @@
 //! (ADR-003), and who drafts: the model's MTP drafter alone, or beside it one on the host that copies on
 //! where a text repeats itself (docs/V2_SPEC_TREE.md §7.4). None of it changes a token, only how many tokens
 //! a step commits.
+use std::path::Path;
+
 use clap::{Args, ValueEnum};
 use sparkplug_core::arch::WindowLimits;
 use sparkplug_core::engine::{CostLine, EngineConfig, HostDraftConfig, HostDrafterFactory, KPolicy, StepCosts};
@@ -38,7 +40,7 @@ pub struct StepCostsArg {
 
 impl StepCostsArg {
     fn parse(given: &str) -> std::result::Result<StepCostsArg, String> {
-        let costs = if given.contains('=') { line_of(given)?.costs()? } else { table_of(given)? };
+        let costs = if is_line(given) { line_of(given)?.costs()? } else { table_of(given)? };
         Ok(StepCostsArg { given: given.into(), costs })
     }
 }
@@ -97,6 +99,11 @@ impl DraftArgs {
         }
     }
 
+    /// The file of `--step-costs`, unless that gives a line.
+    pub fn step_costs_file(&self) -> Option<&Path> {
+        self.step_costs.as_ref().map(|c| c.given.as_str()).filter(|given| !is_line(given)).map(Path::new)
+    }
+
     fn costs(&self) -> StepCosts {
         self.step_costs.as_ref().map(|c| c.costs).unwrap_or_default()
     }
@@ -137,6 +144,11 @@ fn by_name(line: &mut CostLine) -> [(&'static str, &mut f64); 6] {
     [("pass", pass_ms), ("row", row_ms), ("batch", batch_ms), ("entry", entry_ms), ("draft", draft_ms), ("draft-entry", draft_entry_ms)]
 }
 
+/// Whether `--step-costs` was given a line, and not a file.
+fn is_line(given: &str) -> bool {
+    given.contains('=')
+}
+
 fn line_of(s: &str) -> std::result::Result<CostLine, String> {
     let mut line = CostLine::default();
     for part in s.split(',') {
@@ -157,7 +169,7 @@ fn table_of(path: &str) -> std::result::Result<StepCosts, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use clap::Parser;
     use serde_json::{json, Value};
@@ -231,7 +243,7 @@ mod tests {
     }
 
     /// A file as `tools/step_sim --json` writes it, of steps that take what the line has for them.
-    fn step_sim() -> Value {
+    pub(crate) fn step_sim() -> Value {
         let line = CostLine::default();
         let ms = |slots, window, drafter| line.program_ms(slots, window, drafter);
         let steps = (1..=16).flat_map(|slots| (1..=8.min(32 / slots)).map(move |window| (slots, window))).map(|(slots, window)| {
@@ -250,6 +262,8 @@ mod tests {
             given(&["--step-costs", path.to_str().unwrap()]).map(|d| d.costs())
         };
         let (table, line) = (of(&step_sim()).unwrap(), CostLine::default());
+        assert_eq!(given(&["--step-costs", path.to_str().unwrap()]).unwrap().step_costs_file(), Some(path.as_path()));
+        assert_eq!(given(&["--step-costs", "row=1.6"]).unwrap().step_costs_file(), None, "no file is named");
         for (slots, window, drafter) in
             [(1, 8, Drafter::Track), (1, 3, Drafter::Draft(2)), (8, 2, Drafter::Draft(1)), (16, 2, Drafter::Draft(1)), (3, 8, Drafter::Off)]
         {

@@ -142,22 +142,45 @@ fn what_is_recorded_is_checked_before_the_server_listens() {
     assert_eq!(page(&off, "sparkplug_self_check_prompts"), 0.0);
 }
 
-/// Somebody else's prompts, in a file of any name: recording again answers them anew.
+/// Somebody else's prompts, in a file of any name, or behind a link: recording again answers them anew.
 #[test]
 fn a_file_with_prompts_of_its_own_is_recorded_again() {
     let t = recorded();
-    let mine = t.dir.path().join("mine.json");
+    let (mine, target) = (t.dir.path().join("mine.json"), t.dir.path().join("target.json"));
     let mut file = read(&t.answers);
     let mut own = file["prompts"][0].clone();
     (own["name"], own["text"], own["tokens"]) = (json!("own"), json!("my own words"), json!([3]));
     file["prompts"] = json!([own]);
-    std::fs::write(&mine, file.to_string()).unwrap();
+    std::fs::write(&target, file.to_string()).unwrap();
+    std::os::unix::fs::symlink(&target, &mine).unwrap();
     let (exit, log) = try_serve(&t, &["--self-check", s(&mine)]).err().expect("the answer in the file is wrong");
     assert_eq!(exit, Some(9), "{log}");
     let o = run(&["serve", s(&t.artifact), "--max-context", "4096", "--checkpoint-budget", "64MiB", "--self-check", s(&mine), "--self-check-record"]);
     assert_eq!((code(&o), stdout(&o)), (0, format!("{}: 1 prompts, 48 tokens\n", s(&mine))), "{}", stderr(&o));
     assert_eq!((&read(&mine)["prompts"][0]["name"], &read(&mine)["prompts"][0]["text"]), (&json!("own"), &json!("my own words")));
+    assert!(mine.is_symlink() && read(&target) == read(&mine), "the link stays, and leads to the new answers");
     assert_eq!(page(&serve(&t, &["--self-check", s(&mine)]), "sparkplug_self_check_prompts"), 1.0);
+}
+
+/// All checksums of the artifact and all answers come before the file. That there is no place for it is said before them:
+/// here there is no artifact, which is what would be said next.
+#[test]
+fn answers_that_could_not_be_written_are_not_asked_for() {
+    let t = unrecorded();
+    let record = |artifact: &str, file: &Path| {
+        let o = run(&["serve", artifact, "--self-check", s(file), "--self-check-record"]);
+        (code(&o), stderr(&o))
+    };
+    let nowhere = t.dir.path().join("missing/answers.json");
+    let says = format!("sparkplug: --self-check-record {}: No such file or directory (os error 2)\n", s(&nowhere));
+    assert_eq!(record("/nonexistent.splug", &nowhere), (6, says));
+    let (exit, said) = record("/nonexistent.splug", &t.answers);
+    assert!(exit == 6 && said.contains("sparkplug: /nonexistent.splug: "), "exit {exit}: {said}");
+    let says = format!("sparkplug: --self-check-record {0}: this is also the artifact, and would overwrite it\n", s(&t.artifact));
+    assert_eq!(record(s(&t.artifact), &t.artifact), (2, says));
+    assert!(std::fs::read(&t.artifact).unwrap() == std::fs::read(&fixture().artifact).unwrap(), "the artifact was changed");
+    let names: Vec<_> = std::fs::read_dir(t.dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(names, ["tiny.splug"], "nothing is left behind");
 }
 
 /// The first line of defence is the checksum, and this is the second: the server never listens.

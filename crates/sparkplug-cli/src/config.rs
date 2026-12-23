@@ -102,10 +102,25 @@ fn resolve(mut argv: Vec<OsString>) -> std::result::Result<Parsed, Stop> {
             file = Some(applied);
         }
     }
-    let mut command = root;
+    let mut command = root.mut_subcommands(|c| c.mut_args(|flag| if turned_off(&flag) { flag.env(None::<&str>) } else { flag }));
     let matches = command.try_get_matches_from_mut(argv)?;
     let cli = Cli::from_arg_matches(&matches).map_err(|e| e.format(&mut command))?;
     Ok(Parsed { cli, file })
+}
+
+/// Whether the variable of a boolean flag says that it is off, as `SPARKPLUG_NO_TELEMETRY=0` does. For clap that variable
+/// gives the flag, and what the flag excludes is refused. But nobody has asked for anything: the variable is there to be
+/// stronger than the file, and that is all it does.
+fn turned_off(flag: &Arg) -> bool {
+    if !matches!(flag.get_action(), ArgAction::SetTrue) {
+        return false;
+    }
+    let Some(value) = flag.get_env().and_then(std::env::var_os) else { return false };
+    let mut given = OsString::from("--v=");
+    given.push(value);
+    let probe = Arg::new("v").long("v").value_parser(flag.get_value_parser().clone());
+    // A value that is neither on nor off stays, and clap says so.
+    Command::new("probe").no_binary_name(true).arg(probe).try_get_matches_from([given]).is_ok_and(|m| m.get_one("v") == Some(&false))
 }
 
 /// The table a command reads. `doctor` judges what `serve` would run with, so it reads that.
@@ -251,7 +266,7 @@ fn select(root: &Command, table: &str, given: &ArgMatches, settings: &[Setting])
     let typed = |a: &Arg| given.value_source(a.get_id().as_str()) == Some(ValueSource::CommandLine);
     let variable = |a: &Arg| a.get_env().filter(|name| std::env::var_os(name).is_some()).map(|name| name.to_string_lossy().into_owned());
     let command = root.find_subcommand(table).expect("a command has its own name");
-    let explicit: Vec<&Arg> = command.get_arguments().filter(|a| typed(a) || variable(a).is_some()).collect();
+    let explicit: Vec<&Arg> = command.get_arguments().filter(|a| typed(a) || (variable(a).is_some() && !turned_off(a))).collect();
     let (mut flags, mut applied) = (vec![], Applied { table: table.into(), ..Default::default() });
     let here = |s: &Setting| s.table.as_deref() == Some(table);
     for s in settings.iter().filter(|s| here(s) || s.table.is_none()) {

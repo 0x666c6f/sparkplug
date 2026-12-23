@@ -52,6 +52,8 @@ DEFAULTS = {
     "expert_ring": False,
     "no_telemetry": False,
     "cpu_affinity": "off",
+    "ram_tier": None,  # a report writes null when the tier is off, else its bytes
+    "ssd_cache": None,  # null, else the directory
 }
 
 

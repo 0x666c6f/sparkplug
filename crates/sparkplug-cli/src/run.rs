@@ -1,28 +1,32 @@
 //! `sparkplug run` (API_AND_CLI.md §3): one-shot generation through the engine, and what the chat of
 //! `run -i` shares with it.
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::time::{Duration, Instant};
 
-use serde_json::json;
+use serde_json::{json, Value};
 use sparkplug_core::engine::{Event, FinishReason, GenerateRequest, Timings, Usage};
-use sparkplug_core::tokenizer::Tokenizer;
-use sparkplug_core::SamplingParams;
+use sparkplug_core::ids::TokenId;
+use sparkplug_core::tokenizer::{StreamDecoder, Tokenizer};
+use sparkplug_core::{EngineError, SamplingParams};
 
 use crate::cli::{ReasoningEffort, RunArgs};
-use crate::fail::{Fail, Result, DEVICE_FAULT, IO, OK, USAGE};
-use crate::model::{self, Loaded, PoolArgs};
+use crate::fail::{message_of, print, say, Fail, Result, DEVICE_FAULT, IO, OK};
+use crate::model::{self, next_event, Loaded, PoolArgs};
 
 /// `--ssd-cache`: how long the end of a run may take to save its prefix.
 const SAVE_GRACE: Duration = Duration::from_secs(30);
 
-/// The end of a run and of a chat: with `--ssd-cache`, the next one resumes from what this one leaves
-/// on the drive.
-pub fn save_prefix(m: &Loaded, a: &RunArgs) -> Result<()> {
-    if a.engine.ssd_cache.dir.is_some() {
-        m.engine.drain(SAVE_GRACE).map_err(|e| Fail::new(DEVICE_FAULT, format!("--ssd-cache: {e}")))?;
-    }
-    Ok(())
+/// The end of a run and of a chat, whatever `came` of it: the flight record gets its last lines and, with
+/// `--ssd-cache`, the next one resumes from what this one leaves on the drive. Of two failures the first one counts.
+pub fn end(mut m: Loaded, a: &RunArgs, came: Result<()>) -> Result<u8> {
+    let traced = m.finish_trace();
+    came?;
+    let saved = match a.engine.ssd_cache.dir {
+        Some(_) => m.engine.drain(SAVE_GRACE).map_err(|e| Fail::new(DEVICE_FAULT, format!("--ssd-cache: {}", message_of(&e)))),
+        None => Ok(()),
+    };
+    traced.and(saved).map(|()| OK)
 }
 
 /// `--reasoning-effort` as the template takes it: `none` leaves the settings block out.
@@ -81,8 +85,91 @@ impl fmt::Display for Stats<'_> {
     }
 }
 
+/// What a generation that the engine has given up ends a command with.
+pub fn failed(e: &EngineError) -> Fail {
+    Fail::new(DEVICE_FAULT, format!("generation failed: {}", message_of(e)))
+}
+
+/// An answer that has come to its end.
+#[derive(Debug)]
+struct Answer {
+    text: String,
+    ids: Vec<TokenId>,
+    reason: FinishReason,
+    usage: Usage,
+    timings: Timings,
+    /// From the submission to the first token, if there was one, and to the end.
+    ttft: Option<Duration>,
+    elapsed: Duration,
+}
+
+impl Answer {
+    /// Follows an answer to its end: `next` is what the engine says next of it, and `show` gets the text as it comes.
+    /// Nobody reads on where that cannot be shown.
+    fn follow(
+        submitted: Instant,
+        mut next: impl FnMut() -> Option<Event>,
+        mut decoder: Box<dyn StreamDecoder>,
+        mut show: impl FnMut(&str) -> Result<()>,
+    ) -> Result<Answer> {
+        let (mut text, mut ids, mut ttft) = (String::new(), vec![], None);
+        let mut put = |more: String| {
+            text += &more;
+            show(&more)
+        };
+        let (reason, usage, timings) = loop {
+            match next_event(next()) {
+                Event::Started { .. } => {}
+                Event::Tokens { ids: new, .. } => {
+                    ttft.get_or_insert_with(|| submitted.elapsed());
+                    for id in new {
+                        ids.push(id);
+                        put(decoder.push(id))?;
+                    }
+                }
+                Event::Finished { reason, usage, timings } => break (reason, usage, timings),
+                Event::Failed(e) => return Err(failed(&e)),
+            }
+        };
+        put(decoder.finish())?;
+        Ok(Answer { text, ids, reason, usage, timings, ttft, elapsed: submitted.elapsed() })
+    }
+
+    /// The object of `--json`.
+    fn to_json(&self, profile: &str) -> Value {
+        let (u, tm) = (&self.usage, &self.timings);
+        json!({
+            "text": self.text, "reasoning": null, "tool_calls": [], "token_ids": self.ids, "finish_reason": name(self.reason),
+            "usage": {"prompt_tokens": u.prompt_tokens, "completion_tokens": u.completion_tokens, "cached_tokens": u.cached_tokens},
+            "timings": {"ttft_s": self.ttft.map(|d| d.as_secs_f64()), "total_s": self.elapsed.as_secs_f64(), "mode": tm.mode.name(), "mean_a": tm.mean_a,
+                        "runtime_profile": profile, "cache": tm.cache.name(),
+                        "itl_us": {"p50": tm.itl.p50, "p95": tm.itl.p95, "p99": tm.itl.p99, "max": tm.itl.max}},
+        })
+    }
+}
+
+/// Has the model answer `text`, and prints the answer: as it comes, or with `--json` when it is whole.
+fn answer(m: &Loaded, a: &RunArgs, text: &str) -> Result<()> {
+    let t: &dyn Tokenizer = &m.tokenizer;
+    let prompt = if a.raw { crate::chat::raw(t, text) } else { crate::chat::render(t, a.system.as_deref(), text, effort(a)) };
+    let req = GenerateRequest { sampling: sampling(a, 0), ..GenerateRequest::greedy(prompt, a.max_tokens.unwrap_or(512)) };
+    let submitted = Instant::now();
+    let mut g = m.engine.submit(req)?;
+    let answer = Answer::follow(submitted, || g.next_blocking(), t.decode_stream(), |text| if a.json { Ok(()) } else { print(text) })?;
+    let profile = m.engine.info().runtime_profile.resolved.name();
+    print(if a.json { format!("{}\n", answer.to_json(profile)) } else { "\n".into() })?;
+    if a.stats {
+        let Answer { reason, usage, timings, ttft, elapsed, .. } = &answer;
+        say(Stats { profile, reason: *reason, usage: *usage, timings, ttft: *ttft, elapsed: *elapsed });
+    }
+    Ok(())
+}
+
 /// `colour`: what `--color` comes to on stderr.
 pub fn run(a: RunArgs, colour: bool) -> Result<u8> {
+    // What can be known to be wrong is said now, and not when the model has been read.
+    model::check_trace(&a.engine, [("the artifact", Some(a.artifact.as_path())), ("--prompt-file", a.prompt_file.as_deref())])
+        .map_err(|f| f.of("--trace-out"))?;
     let given = match (&a.prompt, &a.prompt_file) {
         (Some(p), _) => Some(p.clone()),
         (None, Some(f)) => Some(std::fs::read_to_string(f).map_err(|e| Fail::new(IO, format!("{}: {e}", f.display())))?),
@@ -99,62 +186,62 @@ pub fn run(a: RunArgs, colour: bool) -> Result<u8> {
             s
         }
     };
-    let mut m = model::open_ready(&a.artifact, &a.engine, &PoolArgs::single())?;
-    let t: &dyn Tokenizer = &m.tokenizer;
-    let prompt = if a.raw { crate::chat::raw(t, &text) } else { crate::chat::render(t, a.system.as_deref(), &text, effort(&a)) };
-    let req = GenerateRequest { sampling: sampling(&a, 0), ..GenerateRequest::greedy(prompt, a.max_tokens.unwrap_or(512)) };
-    let t0 = Instant::now();
-    let mut g = m.engine.submit(req).map_err(|e| Fail::new(USAGE, e.to_string()))?;
-    let mut dec = t.decode_stream();
-    let (mut ids, mut text_out, mut ttft, mut finish, mut usage, mut timings) = (vec![], String::new(), None, None, None, None);
-    let mut stdout = std::io::stdout().lock();
-    while let Some(ev) = g.next_blocking() {
-        match ev {
-            Event::Started { .. } => {}
-            Event::Tokens { ids: new, .. } => {
-                ttft.get_or_insert_with(|| t0.elapsed());
-                for id in new {
-                    ids.push(id);
-                    let s = dec.push(id);
-                    if !a.json {
-                        let _ = stdout.write_all(s.as_bytes());
-                        let _ = stdout.flush();
-                    }
-                    text_out.push_str(&s);
-                }
-            }
-            Event::Finished { reason, usage: u, timings: t } => {
-                finish = Some(reason);
-                usage = Some(u);
-                timings = Some(t);
-            }
-            Event::Failed(e) => return Err(Fail::new(DEVICE_FAULT, format!("generation failed: {e}"))),
-        }
+    let m = model::open_ready(&a.artifact, &a.engine, &PoolArgs::single())?;
+    let answered = answer(&m, &a, &text);
+    end(m, &a, answered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sparkplug_core::tokenizer::ByteTokenizer;
+
+    fn tokens(text: &str) -> Event {
+        let mut ids = vec![];
+        ByteTokenizer::default().encode(text, &mut ids);
+        Event::Tokens { ids: ids.into(), logprobs: None }
     }
-    let tail = dec.finish();
-    text_out.push_str(&tail);
-    let elapsed = t0.elapsed();
-    let reason = finish.unwrap_or(FinishReason::Cancelled);
-    let u = usage.unwrap_or_default();
-    let tm = timings.unwrap_or_default();
-    let profile = m.engine.info().runtime_profile.resolved.name();
-    drop(g);
-    m.finish_trace()?;
-    if a.json {
-        let v = json!({
-            "text": text_out, "reasoning": null, "tool_calls": [], "token_ids": ids, "finish_reason": name(reason),
-            "usage": {"prompt_tokens": u.prompt_tokens, "completion_tokens": u.completion_tokens, "cached_tokens": u.cached_tokens},
-            "timings": {"ttft_s": ttft.map(|d| d.as_secs_f64()), "total_s": elapsed.as_secs_f64(), "mode": tm.mode.name(), "mean_a": tm.mean_a,
-                        "runtime_profile": profile, "cache": tm.cache.name(),
-                        "itl_us": {"p50": tm.itl.p50, "p95": tm.itl.p95, "p99": tm.itl.p99, "max": tm.itl.max}},
-        });
-        let _ = writeln!(stdout, "{v}");
-    } else {
-        let _ = writeln!(stdout, "{tail}");
+
+    /// What comes of an answer that the engine says `events` of before it closes the channel, and what was shown of it.
+    fn follow(events: Vec<Event>) -> (Result<Answer>, String) {
+        let (mut events, mut shown) = (events.into_iter(), String::new());
+        let show = |text: &str| {
+            shown += text;
+            Ok(())
+        };
+        let answer = Answer::follow(Instant::now(), || events.next(), ByteTokenizer::default().decode_stream(), show);
+        (answer, shown)
     }
-    if a.stats {
-        eprintln!("{}", Stats { profile, reason, usage: u, timings: &tm, ttft, elapsed });
+
+    #[test]
+    fn an_answer_ends_where_the_engine_says_so_and_nowhere_else() {
+        let started = || Event::Started { prompt_tokens: 3, cached_tokens: 0, queue_wait: Duration::ZERO };
+        let finished = Event::Finished { reason: FinishReason::Length, usage: Usage::default(), timings: Timings::default() };
+        // The last character is cut in the middle: what there is of it comes at the end.
+        let mut cut = vec![];
+        ByteTokenizer::default().encode("é", &mut cut);
+        let half = Event::Tokens { ids: cut[..1].to_vec().into(), logprobs: None };
+        let (answer, shown) = follow(vec![started(), tokens("hi"), half, finished]);
+        let answer = answer.unwrap();
+        assert_eq!((answer.text.as_str(), shown.as_str(), answer.ids.len(), answer.reason), ("hi\u{fffd}", "hi\u{fffd}", 3, FinishReason::Length));
+
+        // The engine is gone. It used to count as an answer, with exit code 0.
+        let (answer, shown) = follow(vec![started(), tokens("hi")]);
+        let f = answer.unwrap_err();
+        assert_eq!((f.code, f.message.as_str(), shown.as_str()), (DEVICE_FAULT, "generation failed: the engine has stopped", "hi"));
+        let (answer, _) = follow(vec![started(), Event::Failed(EngineError::Numeric("non-finite logits".into())), tokens("hi")]);
+        assert_eq!(answer.unwrap_err().message, "generation failed: non-finite logits");
     }
-    save_prefix(&m, &a)?;
-    Ok(OK)
+
+    #[test]
+    fn an_answer_that_cannot_be_shown_is_not_followed_to_its_end() {
+        let mut asked = 0;
+        let endless = || {
+            asked += 1;
+            Some(tokens("on and on"))
+        };
+        let gone = |_: &str| Err(Fail::new(IO, "stdout: Broken pipe (os error 32)"));
+        let f = Answer::follow(Instant::now(), endless, ByteTokenizer::default().decode_stream(), gone).unwrap_err();
+        assert_eq!((f.code, asked), (IO, 1));
+    }
 }

@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use clap::{Args, ValueEnum};
 
-use super::{parse_size, EngineArgs};
+use super::{parse_size, parse_temperature, EngineArgs};
 
 #[derive(Debug, Args)]
 pub struct BenchArgs {
@@ -79,15 +79,6 @@ pub struct BenchArgs {
     pub serve_args: Vec<String>,
     #[command(flatten)]
     pub engine: EngineArgs,
-}
-
-/// `--temperature`. JSON has no NaN and no infinity: a server would be sent `null`, and sample at a temperature of its own.
-fn parse_temperature(s: &str) -> Result<f32, String> {
-    let t: f32 = s.parse().map_err(|e| format!("{e}"))?;
-    if !t.is_finite() || t < 0.0 {
-        return Err("the temperature is a finite number, 0 or more".into());
-    }
-    Ok(t)
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]

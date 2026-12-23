@@ -119,20 +119,62 @@ fn what_the_shipped_example_leaves_out_works_as_well() {
     assert!(server.log.iter().any(|l| l.contains("SSD prefix cache")), "{:?}", server.log);
 }
 
+/// `SPARKPLUG_NO_TELEMETRY=0` overrides the file, and that is all: it is no `--no-telemetry`, which excludes a collector.
+#[test]
+fn a_variable_that_is_off_excludes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let doctor = |variables: &[(&str, &str)], settings: &str, flags: &[&str]| {
+        let file = write(dir.path(), &format!("[serve]\nport = 0\n{settings}\n"));
+        let o = bin()
+            .env("SPARKPLUG_LOG_LEVEL", "info")
+            .envs(variables.iter().copied())
+            .args(["doctor", s(&fixture().artifact), "--config", s(&file)])
+            .args(flags)
+            .output()
+            .unwrap();
+        (code(&o), stderr(&o))
+    };
+    let (off, on) = (("SPARKPLUG_NO_TELEMETRY", "0"), ("SPARKPLUG_NO_TELEMETRY", "1"));
+    let (address, collector) = ("collector:4318", "otlp_endpoint = \"collector:4318\"");
+    for (variables, settings, flags, says) in [
+        (&[off][..], "", &["--otlp-endpoint", address][..], "[serve] sets port\n"),
+        (&[off, ("SPARKPLUG_OTLP_ENDPOINT", address)], "", &[], "[serve] sets port\n"),
+        (&[off], collector, &[], "[serve] sets port, otlp_endpoint\n"),
+        (&[off], "no_telemetry = true", &["--otlp-endpoint", address], "[serve] sets port\n"),
+        (&[off], "no_telemetry = true", &[], "[serve] sets port; the environment overrides no_telemetry (SPARKPLUG_NO_TELEMETRY)\n"),
+        // The one that is on is stronger than the collector of the file, as the flag is.
+        (&[on], collector, &[], "[serve] sets port\n"),
+    ] {
+        let (exit, said) = doctor(variables, settings, flags);
+        assert!(exit == 0 && said.contains(says), "{variables:?} {settings:?} {flags:?}, exit {exit}: {said}");
+    }
+    let (exit, said) = doctor(&[on], "", &["--otlp-endpoint", address]);
+    assert!(exit == 2 && said.contains("cannot be used with"), "exit {exit}: {said}");
+    let (exit, said) = doctor(&[("SPARKPLUG_NO_TELEMETRY", "maybe")], "", &[]);
+    assert!(exit == 2 && said.contains("invalid value 'maybe' for '--no-telemetry'"), "exit {exit}: {said}");
+}
+
 /// The report of `bench --suite cold-start` lists the flags its servers ran with. They get no others:
-/// `[serve]` of the file is not read behind its back.
+/// `[serve]` of the file is not read behind its back, and neither are the variables of the shell.
 #[test]
 fn the_servers_of_bench_run_with_the_flags_its_report_lists() {
     let dir = tempfile::tempdir().unwrap();
-    let (report, trace) = (dir.path().join("report.json"), dir.path().join("trace.jsonl"));
+    let (report, trace, artifact) = (dir.path().join("report.json"), dir.path().join("trace.jsonl"), dir.path().join("own.splug"));
+    std::fs::copy(&fixture().artifact, &artifact).unwrap();
     let bench = "[bench]\nsuite = \"cold-start\"\nwarm_passes = 1\nno_cold_disk = true\nmax_context = 1024\n";
     let file = write(dir.path(), &format!("{bench}\n[serve]\ntrace_out = {trace:?}\n"));
-    let o = bin().env("SPARKPLUG_CONFIG", &file).args(["bench", s(&fixture().artifact), "--report", s(&report)]).output().unwrap();
+    let o = bin()
+        .env("SPARKPLUG_CONFIG", &file)
+        .envs([("SPARKPLUG_TRACE_OUT", s(&trace)), ("SPARKPLUG_WARMUP", "1"), ("SPARKPLUG_SELF_CHECK_RECORD", "1")])
+        .args(["bench", s(&artifact), "--report", s(&report)])
+        .output()
+        .unwrap();
     assert_eq!(code(&o), 0, "{}\n{}", stdout(&o), stderr(&o));
     let r: Value = serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
     let argv: Vec<&str> = r["serve_argv"].as_array().unwrap().iter().map(|x| x.as_str().unwrap()).collect();
     assert!(argv.windows(2).any(|w| w == ["--max-context", "1024"]) && !argv.contains(&"--trace-out"), "{argv:?}");
     assert!(!trace.exists(), "a server of the bench wrote the trace of [serve]");
+    assert!(!dir.path().join("own.selfcheck.json").exists(), "a server of the bench recorded known answers");
 }
 
 #[test]

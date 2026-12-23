@@ -20,9 +20,9 @@ use tokio::signal::unix::{signal, Signal, SignalKind};
 use tokio::sync::mpsc;
 
 use crate::cli::RunArgs;
-use crate::fail::{Fail, Result, DEVICE_FAULT, IO, OK, UNCLASSIFIED, USAGE};
-use crate::model::{self, Loaded, PoolArgs};
-use crate::run::{effort, sampling, save_prefix, Stats};
+use crate::fail::{print, say, Fail, Result, IO, UNCLASSIFIED, USAGE};
+use crate::model::{self, next_event, Loaded, PoolArgs};
+use crate::run::{effort, end, failed, sampling, Stats};
 
 const HELP: &str = "\
 /reset         a new conversation
@@ -114,8 +114,8 @@ impl CtrlC {
 
 /// Standard input, and the person at it if there is one.
 struct Input {
-    /// Every line and when it was read, by a thread: Ctrl-C can then be waited for beside it.
-    incoming: mpsc::Receiver<(Instant, String)>,
+    /// Every line and when it was read, by a thread: Ctrl-C can then be waited for beside it. An error is the last.
+    incoming: mpsc::Receiver<(Instant, std::io::Result<String>)>,
     lines: Lines,
     ctrl_c: CtrlC,
 }
@@ -124,9 +124,10 @@ impl Input {
     fn open() -> Result<Input> {
         let (tx, incoming) = mpsc::channel(1);
         std::thread::spawn(move || {
-            for line in std::io::stdin().lock().split(b'\n').map_while(|line| line.ok()) {
-                let text = String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(&line)).into_owned();
-                if tx.blocking_send((Instant::now(), text)).is_err() {
+            for line in std::io::stdin().lock().split(b'\n') {
+                let line = line.map(|line| String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(&line)).into_owned());
+                let last = line.is_err();
+                if tx.blocking_send((Instant::now(), line)).is_err() || last {
                     break;
                 }
             }
@@ -140,55 +141,56 @@ impl Input {
         self.ctrl_c.signal.is_some()
     }
 
-    /// The next line that was not typed ahead of the last Ctrl-C.
-    async fn line(incoming: &mut mpsc::Receiver<(Instant, String)>, last: Option<Instant>) -> Option<String> {
+    /// The next line that was not typed ahead of the last Ctrl-C; `None` is the end of the input.
+    async fn line(incoming: &mut mpsc::Receiver<(Instant, std::io::Result<String>)>, last: Option<Instant>) -> Result<Option<String>> {
         loop {
             match incoming.recv().await {
-                Some((at, _)) if last.is_some_and(|last| at < last) => {}
-                line => return line.map(|(_, text)| text),
+                Some((at, Ok(_))) if last.is_some_and(|last| at < last) => {}
+                Some((_, line)) => return line.map(Some).map_err(|e| Fail::new(IO, format!("stdin: {e}"))),
+                None => return Ok(None),
             }
         }
     }
 
     /// What is said next.
-    async fn next(&mut self) -> Said {
+    async fn next(&mut self) -> Result<Said> {
         let mut leaving = false;
         loop {
             if self.person() {
-                eprint!("{}", if self.lines.block.is_some() { "... " } else { "> " });
+                aside(if self.lines.block.is_some() { "... " } else { "> " });
             }
             let last = self.ctrl_c.last;
             let line = tokio::select! {
-                line = Input::line(&mut self.incoming, last) => line,
+                line = Input::line(&mut self.incoming, last) => line?,
                 () = self.ctrl_c.pressed() => {
-                    eprintln!();
+                    aside("\n");
                     if leaving {
-                        return Said::Exit;
+                        return Ok(Said::Exit);
                     }
                     leaving = true;
                     self.lines = Lines::default();
-                    eprintln!("Ctrl-C again leaves, as Ctrl-D and /exit do");
+                    say("Ctrl-C again leaves, as Ctrl-D and /exit do");
                     continue;
                 }
             };
             leaving = false;
             let said = match line {
                 Some(text) if self.person() && text.len() >= TERMINAL_LINE => {
-                    eprintln!(
+                    say(format_args!(
                         "not sent: a terminal cuts a line after {TERMINAL_LINE} bytes. Break it up between two \"\"\", or begin the chat with --prompt-file"
-                    );
+                    ));
                     Said::Nothing
                 }
                 Some(text) => self.lines.push(&text),
                 None => {
                     if self.person() {
-                        eprintln!();
+                        aside("\n");
                     }
                     self.lines.finish()
                 }
             };
             if said != Said::Nothing {
-                return said;
+                return Ok(said);
             }
         }
     }
@@ -280,27 +282,24 @@ impl Screen {
 fn write(texts: Vec<(To, String)>) -> Result<()> {
     for (to, text) in texts {
         match to {
-            To::Answer => {
-                let mut out = std::io::stdout().lock();
-                out.write_all(text.as_bytes()).and_then(|()| out.flush()).map_err(|e| Fail::new(IO, format!("stdout: {e}")))?;
-            }
-            To::Aside => {
-                let _ = std::io::stderr().write_all(text.as_bytes());
-            }
+            To::Answer => print(text)?,
+            To::Aside => aside(&text),
         }
     }
     Ok(())
 }
 
+/// Text on stderr that ends no line. As with [`say`], it is lost if it cannot be written.
+fn aside(text: &str) {
+    let _ = std::io::stderr().write_all(text.as_bytes());
+}
+
 /// The chat. `first` is the message of `--prompt` or `--prompt-file`, `colour` what `--color` comes to.
 pub fn run(a: &RunArgs, first: Option<String>, colour: bool) -> Result<u8> {
-    let mut m = model::open_ready(&a.artifact, &a.engine, &PoolArgs::single())?;
+    let m = model::open_ready(&a.artifact, &a.engine, &PoolArgs::single())?;
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| Fail::new(UNCLASSIFIED, format!("tokio runtime: {e}")))?;
     let ended = rt.block_on(chat(&m, a, first, colour));
-    m.finish_trace()?;
-    ended?;
-    save_prefix(&m, a)?;
-    Ok(OK)
+    end(m, a, ended)
 }
 
 async fn chat(m: &Loaded, a: &RunArgs, first: Option<String>, colour: bool) -> Result<()> {
@@ -311,22 +310,22 @@ async fn chat(m: &Loaded, a: &RunArgs, first: Option<String>, colour: bool) -> R
     let mut first = first.filter(|text| !text.trim().is_empty());
     let mut answers = 0;
     if input.person() {
-        eprintln!("{}, {} tokens of context. /help lists the commands", m.artifact_kind.0, info.max_context);
+        say(format_args!("{}, {} tokens of context. /help lists the commands", m.artifact_kind.0, info.max_context));
         if let Some(text) = &first {
-            eprintln!("> {text}");
+            say(format_args!("> {text}"));
         }
     }
     loop {
         let said = match first.take() {
             Some(text) => Said::Message(text),
-            None => input.next().await,
+            None => input.next().await?,
         };
         match said {
             Said::Nothing => {}
-            Said::Help => eprintln!("{HELP}"),
+            Said::Help => say(HELP),
             Said::Reset => {
                 talk.ids.clear();
-                eprintln!("(a new conversation)");
+                say("(a new conversation)");
             }
             Said::Exit => return Ok(()),
             Said::Message(text) => {
@@ -336,11 +335,11 @@ async fn chat(m: &Loaded, a: &RunArgs, first: Option<String>, colour: bool) -> R
                     Answer::Given => answers += 1,
                     Answer::None => {
                         talk.ids.truncate(before);
-                        eprintln!("(stopped before the first word: the message is not in the conversation)");
+                        say("(stopped before the first word: the message is not in the conversation)");
                     }
                     Answer::NoRoom(why) if input.person() => {
                         talk.ids.truncate(before);
-                        eprintln!("not sent: {why}. A shorter message may fit; /reset begins a new conversation");
+                        say(format_args!("not sent: {why}. A shorter message may fit; /reset begins a new conversation"));
                     }
                     Answer::NoRoom(why) => return Err(Fail::new(USAGE, why)),
                 }
@@ -371,15 +370,15 @@ async fn answer(m: &Loaded, a: &RunArgs, talk: &mut Conversation<'_>, nth: u64, 
         Err(Rejected::TooLong { prompt, max_context }) => {
             return Ok(Answer::NoRoom(format!("the conversation would be {prompt} tokens long, and the context holds {max_context}")))
         }
-        Err(e) => return Err(Fail::new(USAGE, e.to_string())),
+        Err(e) => return Err(e.into()),
     };
     let (mut parser, mut pieces) = Parser::new(talk.sp.clone(), talk.t.decode_stream(), &Start::Content, usize::MAX, 0);
     let (mut ids, mut ttft) = (vec![], None);
     let (reason, usage, timings) = loop {
         tokio::select! {
-            event = g.events.recv() => match event {
-                Some(Event::Started { .. }) => {}
-                Some(Event::Tokens { ids: new, .. }) => {
+            event = g.events.recv() => match next_event(event) {
+                Event::Started { .. } => {}
+                Event::Tokens { ids: new, .. } => {
                     ttft.get_or_insert_with(|| t0.elapsed());
                     for id in new {
                         ids.push(id);
@@ -387,9 +386,8 @@ async fn answer(m: &Loaded, a: &RunArgs, talk: &mut Conversation<'_>, nth: u64, 
                     }
                     write(screen.lay_out(&mut pieces))?;
                 }
-                Some(Event::Finished { reason, usage, timings }) => break (reason, usage, timings),
-                Some(Event::Failed(e)) => return Err(Fail::new(DEVICE_FAULT, format!("generation failed: {e}"))),
-                None => return Err(Fail::new(UNCLASSIFIED, "the engine stopped")),
+                Event::Finished { reason, usage, timings } => break (reason, usage, timings),
+                Event::Failed(e) => return Err(failed(&e)),
             },
             () = input.ctrl_c.pressed() => g.cancel(),
         }
@@ -400,11 +398,11 @@ async fn answer(m: &Loaded, a: &RunArgs, talk: &mut Conversation<'_>, nth: u64, 
     write(screen.lay_out(&mut pieces))?;
     write(screen.end())?;
     if reason == FinishReason::Length {
-        eprintln!("(cut after {} tokens: {})", ids.len(), if max_tokens < room { "--max-tokens" } else { "the context is full" });
+        say(format_args!("(cut after {} tokens: {})", ids.len(), if max_tokens < room { "--max-tokens" } else { "the context is full" }));
     }
     if a.stats {
         let profile = m.engine.info().runtime_profile.resolved.name();
-        eprintln!("{}", Stats { profile, reason, usage, timings: &timings, ttft, elapsed });
+        say(Stats { profile, reason, usage, timings: &timings, ttft, elapsed });
     }
     if ids.is_empty() {
         return Ok(Answer::None);
@@ -449,14 +447,19 @@ mod tests {
         let (tx, mut incoming) = mpsc::channel(4);
         let ahead = Instant::now();
         let ctrl_c = ahead + std::time::Duration::from_millis(1);
+        let next = |incoming: &mut mpsc::Receiver<_>, last| rt.block_on(Input::line(incoming, last)).map_err(|f| (f.code, f.message));
         for (at, line) in [(ahead, "one"), (ahead, "two"), (ctrl_c, "three")] {
-            tx.try_send((at, line.to_owned())).unwrap();
+            tx.try_send((at, Ok(line.to_owned()))).unwrap();
         }
-        assert_eq!(rt.block_on(Input::line(&mut incoming, Some(ctrl_c))).as_deref(), Some("three"));
-        tx.try_send((ahead, "four".into())).unwrap();
-        assert_eq!(rt.block_on(Input::line(&mut incoming, None)).as_deref(), Some("four"), "there was no Ctrl-C");
+        assert_eq!(next(&mut incoming, Some(ctrl_c)), Ok(Some("three".into())));
+        tx.try_send((ahead, Ok("four".into()))).unwrap();
+        assert_eq!(next(&mut incoming, None), Ok(Some("four".into())), "there was no Ctrl-C");
+        // An input that breaks is no end of it, and a Ctrl-C does not make it one.
+        tx.try_send((ahead, Ok("five".into()))).unwrap();
+        tx.try_send((ahead, Err(std::io::Error::from_raw_os_error(libc::EIO)))).unwrap();
+        assert_eq!(next(&mut incoming, Some(ctrl_c)), Err((IO, "stdin: Input/output error (os error 5)".into())));
         drop(tx);
-        assert_eq!(rt.block_on(Input::line(&mut incoming, None)), None, "the end of the input");
+        assert_eq!(next(&mut incoming, None), Ok(None), "the end of the input");
     }
 
     /// A conversation grows into the prompt `mistral_common` makes of the whole of it, id for id: the

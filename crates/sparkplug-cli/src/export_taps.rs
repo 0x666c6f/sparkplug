@@ -10,13 +10,13 @@ use sparkplug_format::reader::{MmapStore, OpenOptions};
 use sparkplug_format::Tekken;
 
 use crate::cli::ExportTapsArgs;
-use crate::fail::{Fail, Result, DEVICE_FAULT, DEVICE_UNSUPPORTED, INVALID_ARTIFACT, IO, OK};
+use crate::fail::{print, Fail, Result, DEVICE_FAULT, DEVICE_UNSUPPORTED, INVALID_ARTIFACT, IO, OK};
 
 pub fn run(args: ExportTapsArgs) -> Result<u8> {
     // Attach the GPU provider here when the trunk exposes its prefill captures.
     let shards = run_with_provider(&args, None)?;
     for (i, header) in shards.iter().enumerate() {
-        println!("shard_{i:06}.spk3taps  {} sequences  {} tokens", header.num_sequences, header.total_tokens);
+        print(format_args!("shard_{i:06}.spk3taps  {} sequences  {} tokens\n", header.num_sequences, header.total_tokens))?;
     }
     Ok(OK)
 }

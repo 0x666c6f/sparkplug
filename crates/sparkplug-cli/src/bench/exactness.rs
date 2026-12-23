@@ -28,8 +28,9 @@ use super::off_default;
 use super::report::{Cmp, Criterion, Gate, Section, Table, Why};
 use super::target;
 use crate::cli::{BenchArgs, EngineArgs};
-use crate::fail::{Fail, Result, DEVICE_FAULT, IO, USAGE};
-use crate::model::{self, Loaded, PoolArgs};
+use crate::fail::{Fail, Result, IO, USAGE};
+use crate::model::{self, next_event, Loaded, PoolArgs};
+use crate::run::failed;
 
 /// The protocol of G-X1.
 const GATE_PROMPTS: usize = 32;
@@ -127,16 +128,16 @@ struct Run {
 fn generate(m: &Loaded, prompt: &[TokenId], max_tokens: u32, k: K) -> Result<Run> {
     let req = GenerateRequest { k: k.field(), cache: CachePolicy::Bypass, ignore_eos: true, ..GenerateRequest::greedy(prompt.to_vec(), max_tokens) };
     let t0 = Instant::now();
-    let mut g = m.engine.submit(req).map_err(|e| Fail::new(USAGE, e.to_string()))?;
-    let (mut ids, mut mean_a) = (vec![], 0.0);
-    while let Some(ev) = g.next_blocking() {
-        match ev {
+    let mut g = m.engine.submit(req)?;
+    let mut ids = vec![];
+    let mean_a = loop {
+        match next_event(g.next_blocking()) {
             Event::Tokens { ids: new, .. } => ids.extend(new.iter().copied()),
-            Event::Finished { timings, .. } => mean_a = timings.mean_a,
-            Event::Failed(e) => return Err(Fail::new(DEVICE_FAULT, e.to_string())),
-            _ => {}
+            Event::Finished { timings, .. } => break timings.mean_a,
+            Event::Failed(e) => return Err(failed(&e)),
+            Event::Started { .. } => {}
         }
-    }
+    };
     let tok_s = ids.len() as f64 / t0.elapsed().as_secs_f64().max(1e-9);
     Ok(Run { ids, tok_s, mean_a })
 }

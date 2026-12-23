@@ -5,7 +5,7 @@
 //! suite ([`check`]), and what goes wrong later costs the run its exit code and not its numbers ([`Results`]).
 use std::fs::File;
 use std::io::{BufReader, Error, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::Value;
 
@@ -13,7 +13,7 @@ use super::name_of;
 use super::report::{self, Run, Section};
 use crate::cli::{BenchArgs, Suite};
 use crate::fail::{Fail, Result, IO};
-use crate::files::{same_file, writable};
+use crate::files::{same_file, spares, writable};
 
 /// Refuses a command whose files cannot all be used, before anything is measured and with every one of them left
 /// as it is. Returns the report of `--compare`: this run's may replace it.
@@ -24,15 +24,18 @@ pub fn check(a: &BenchArgs) -> Result<Option<Value>> {
     }
     // Only an engine in this process writes a trace. Without one, SPARKPLUG_TRACE_OUT may still be set for a server.
     let traced = a.url.is_none() && !matches!(a.suite, Suite::ColdStart | Suite::Residency);
-    let trace = a.engine.trace_out.as_ref().filter(|_| traced);
-    let read = given([("the artifact", a.artifact.as_ref()), ("--prompt-file", a.prompt_file.as_ref()), ("--compare", a.compare.as_ref())]);
-    let written = given([("--trace-out", trace), ("--report", a.report.as_ref()), ("--report-md", a.report_md.as_ref())]);
+    let trace = a.engine.trace_out.as_deref().filter(|_| traced);
+    let read = given([
+        ("the artifact", a.artifact.as_deref()),
+        ("--prompt-file", a.prompt_file.as_deref()),
+        ("--step-costs", a.engine.drafts.step_costs_file()),
+        ("--compare", a.compare.as_deref()),
+    ]);
+    let written = given([("--trace-out", trace), ("--report", a.report.as_deref()), ("--report-md", a.report_md.as_deref())]);
     for (i, &(flag, path)) in written.iter().enumerate() {
         // A saved report has been read by the time this run's replaces it.
-        let mut others = read.iter().chain(&written[..i]).filter(|(other, _)| (*other, flag) != ("--compare", "--report"));
-        if let Some((other, _)) = others.find(|(_, file)| same_file(file, path)) {
-            return Err(Fail::usage(format!("{flag} {}: this is also {other}, and would overwrite it", path.display())));
-        }
+        let others = read.iter().chain(&written[..i]).filter(|(other, _)| (*other, flag) != ("--compare", "--report"));
+        spares(path, others.copied()).map_err(|f| f.of(flag))?;
     }
     let saved = a.compare.as_deref().map(saved_report).transpose()?;
     for (flag, path) in written {
@@ -42,8 +45,8 @@ pub fn check(a: &BenchArgs) -> Result<Option<Value>> {
 }
 
 /// Those of these files that the command names.
-fn given<'a>(files: [(&'static str, Option<&'a PathBuf>); 3]) -> Vec<(&'static str, &'a Path)> {
-    files.into_iter().filter_map(|(flag, path)| Some((flag, path?.as_path()))).collect()
+fn given<'a, const N: usize>(files: [(&'static str, Option<&'a Path>); N]) -> Vec<(&'static str, &'a Path)> {
+    files.into_iter().filter_map(|(flag, path)| Some((flag, path?))).collect()
 }
 
 /// The report of `--compare`. Every one names its suite, back to those of M1 that name no schema.
@@ -131,6 +134,7 @@ mod tests {
     use crate::bench::report::Started;
     use crate::cli::{Cli, Command};
     use crate::fail::USAGE;
+    use crate::wire::drafter::tests::step_sim;
     use clap::Parser;
     use serde_json::json;
 
@@ -161,6 +165,7 @@ mod tests {
     #[test]
     fn a_file_that_cannot_be_used_is_refused_and_none_is_touched() {
         let dir = folder();
+        std::fs::write(dir.path().join("costs.json"), step_sim().to_string()).unwrap();
         let refused = |flags: &[&str]| checked(dir.path(), "decode", flags).unwrap_err();
         assert_eq!(refused(&["--report", "@no/r.json"]), (IO, "--report @no/r.json: No such file or directory (os error 2)".into()));
         assert_eq!(refused(&["--report-md", "@m.splug/r.md"]), (IO, "--report-md @m.splug/r.md: Not a directory (os error 20)".into()));
@@ -172,6 +177,7 @@ mod tests {
         assert_eq!(refused(&["--report", "@m.splug"]), over("--report", "@m.splug", "the artifact"));
         assert_eq!(refused(&["--trace-out", "@m.splug"]), over("--trace-out", "@m.splug", "the artifact"));
         assert_eq!(refused(&["--prompt-file", "@p.txt", "--report-md", "@p.txt"]), over("--report-md", "@p.txt", "--prompt-file"));
+        assert_eq!(refused(&["--step-costs", "@costs.json", "--report", "@costs.json"]), over("--report", "@costs.json", "--step-costs"));
         assert_eq!(refused(&["--compare", "@saved.json", "--report-md", "@saved.json"]), over("--report-md", "@saved.json", "--compare"));
         // All that could be used are as they were, and the new ones are not there.
         let all = ["--compare", "@saved.json", "--report", "@saved.json", "--report-md", "@new.md", "--trace-out", "@new.jsonl"];
@@ -179,7 +185,7 @@ mod tests {
         assert_eq!(checked(dir.path(), "decode", &["--report", "/dev/null", "--report-md", "/dev/null"]), Ok(None), "nothing is kept there");
         let mut names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         names.sort();
-        assert_eq!(names, ["junk.json", "m.splug", "p.txt", "saved.json"]);
+        assert_eq!(names, ["costs.json", "junk.json", "m.splug", "p.txt", "saved.json"]);
         assert_eq!(std::fs::read_to_string(dir.path().join("m.splug")).unwrap(), "weights");
     }
 

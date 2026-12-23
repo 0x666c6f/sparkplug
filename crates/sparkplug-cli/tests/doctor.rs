@@ -5,7 +5,7 @@ mod common;
 use std::net::TcpListener;
 use std::path::PathBuf;
 
-use common::{bin, code, dense_fixture, fixture, qwen4_fixture, run, s, stderr, stdout, three_tap_artifact};
+use common::{bin, code, dense_fixture, fixture, full_disk, qwen4_fixture, run, s, stderr, stdout, three_tap_artifact};
 use serde_json::Value;
 use sparkplug_core::ids::ArchId;
 use sparkplug_core::telemetry::Telemetry;
@@ -93,7 +93,7 @@ fn doctor_ends_with_the_exit_code_of_serve() {
     let (missing, junk) = (dir.path().join("missing.splug"), write("junk.splug", &|b| b.fill(0x42)));
     let (cut, index) = (write("cut.splug", &|b| b.truncate(b.len() / 2)), write("index.splug", &|b| b[5000] ^= 1));
     let (weights, unknown) = (write("weights.splug", &|b| b[payload + 100] ^= 1), write("unknown.splug", &arch(0x7777)));
-    let not_ours = dir.path().join("answers.json");
+    let (not_ours, own) = (dir.path().join("answers.json"), write("own.splug", &|_| {}));
     let answers = r#"{"sparkplug_self_check": 1, "artifact_uuid": "00", "prompts": [{"name": "a", "text": "a", "prompt": [1], "tokens": [2]}]}"#;
     std::fs::write(&not_ours, answers).unwrap();
     let good = &f.artifact;
@@ -113,6 +113,8 @@ fn doctor_ends_with_the_exit_code_of_serve() {
         (vec![s(&junk), "--port", &port], 6, "port"),
         (vec![s(good), "--trace-out", "/no/such/folder/trace.jsonl"], 6, "trace_out"),
         (vec![s(good), "--trace-out", s(dir.path())], 6, "trace_out"),
+        (vec![s(&own), "--trace-out", s(&own)], 2, "trace_out"),
+        (vec![s(good), "--self-check", s(&not_ours), "--trace-out", s(&not_ours)], 2, "trace_out"),
         (vec![s(good), "--ssd-cache", s(dir.path())], 6, "ssd_cache"),
         (vec![s(good), "--ssd-cache", s(&junk)], 6, "ssd_cache"),
         (vec![s(good), "--port", &port], 6, "port"),
@@ -121,6 +123,9 @@ fn doctor_ends_with_the_exit_code_of_serve() {
         (vec![s(good), "--self-check", s(&missing)], 6, "self_check"),
         (vec![s(good), "--self-check", s(&junk)], 2, "self_check"),
         (vec![s(good), "--self-check", s(&not_ours)], 2, "self_check"),
+        // `serve` reads the known answers first.
+        (vec![s(&junk), "--self-check", s(&missing)], 6, "self_check"),
+        (vec![s(&junk), "--self-check", s(&junk)], 2, "self_check"),
     ];
     // Two faults in one: the footer no longer matches the header, and there is no GPU for it.
     let nano = write("nano.splug", &arch(ArchId::NEMOCHONK_NANO.0));
@@ -134,6 +139,8 @@ fn doctor_ends_with_the_exit_code_of_serve() {
         let first = v["checks"].as_array().unwrap().iter().find(|c| c["status"] == "fail").unwrap();
         assert_eq!(first["check"], failing, "{args:?}: {v}");
     }
+    assert!(std::fs::read(&own).unwrap() == std::fs::read(good).unwrap(), "the trace went over the artifact");
+    assert_eq!(std::fs::read_to_string(&not_ours).unwrap(), answers);
     let ranges = [
         ["--max-concurrency", "17"],
         ["--max-context", "10"],
@@ -187,6 +194,14 @@ fn the_cache_directory_is_left_alone() {
 fn memory_that_is_not_there_fails_with_5() {
     let (exit, v) = doctor(&[s(&fixture().artifact), "--port", "0", "--checkpoint-budget", "1048576GiB"]);
     assert_eq!((exit, check(&v, "memory")["status"].as_str()), (5, Some("fail")), "{v}");
+}
+
+/// Nobody sees what it has found. Its exit code says it still.
+#[test]
+fn a_finding_that_cannot_be_printed_keeps_its_exit_code() {
+    let o = bin().args(["doctor", s(&fixture().artifact), "--port", "0", "--checkpoint-budget", "1048576GiB"]).stdout(full_disk()).output().unwrap();
+    let says = "sparkplug: stdout: No space left on device (os error 28)\n";
+    assert!(code(&o) == 5 && stderr(&o).ends_with(says), "exit {}: {}", code(&o), stderr(&o));
 }
 
 #[test]

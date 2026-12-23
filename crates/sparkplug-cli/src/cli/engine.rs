@@ -6,7 +6,7 @@ use sparkplug_core::backend::SPK_FULL_K_ENTRIES;
 use sparkplug_core::cpu_affinity::CpuAffinity;
 use sparkplug_core::engine::{DEFAULT_STEP_BATCH, MAX_STEP_BATCH};
 
-use super::{boolean, parse_size};
+use super::{boolean, parse_share, parse_size};
 
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 pub enum Residency {
@@ -126,9 +126,11 @@ pub struct EngineArgs {
     /// the log says what came of it. The tokens are the same either way.
     #[arg(long, env = "SPARKPLUG_CPU_AFFINITY", default_value = "off", value_name = "off|auto|LIST")]
     pub cpu_affinity: CpuAffinity,
-    #[arg(long, env = "SPARKPLUG_ROUTER_MIN_K", default_value_t = 6)]
+    /// The routes that a row keeps at least, whatever they weigh.
+    #[arg(long, env = "SPARKPLUG_ROUTER_MIN_K", default_value_t = 6, value_parser = clap::value_parser!(u32).range(1..))]
     pub router_min_k: u32,
-    #[arg(long, env = "SPARKPLUG_ROUTER_CUM_MASS", default_value_t = 0.90)]
+    /// A row keeps its heaviest routes until they hold this share of its weight; 1 keeps all.
+    #[arg(long, env = "SPARKPLUG_ROUTER_CUM_MASS", default_value_t = 0.90, value_parser = parse_share)]
     pub router_cum_mass: f32,
     #[arg(long, env = "SPARKPLUG_ROUTER_UNPRUNED_BLOCKS", value_delimiter = ',', default_value = "27")]
     pub router_unpruned_blocks: Vec<u16>,

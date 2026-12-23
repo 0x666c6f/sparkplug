@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 pub mod stub;
 
+use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -55,6 +56,11 @@ pub fn stderr(o: &Output) -> String {
 
 pub fn s(p: &Path) -> &str {
     p.to_str().unwrap()
+}
+
+/// A disk without room: nothing can be written there.
+pub fn full_disk() -> File {
+    File::options().write(true).open("/dev/full").unwrap()
 }
 
 /// The commit that `--version` names.
