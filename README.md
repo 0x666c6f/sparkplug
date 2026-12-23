@@ -27,9 +27,9 @@ All figures below are `[MEASURED]` on a single calm **NVIDIA DGX Spark (GB10, `s
 | Workload | Configuration | Result | Latency / Notes |
 |---|---|---:|---|
 | **Decode `c1`** (G-D1) | `K = 2`, single stream | **118.02 tok/s** | ITL p50 **17.96 ms** (`K = 4`: **118.45 tok/s**; `K = 7`: **98.10 tok/s**) |
-| **Decode `c4`** | 4 concurrent streams, `K = 1`, `T = 0` | **258.7 tok/s** | Aggregate; ITL p50 **25.97 ms** |
+| **Decode `c4`** | 4 concurrent streams, `K = 1`, `T = 0` | **258.6 tok/s** | Aggregate; ITL p50 **25.97 ms** |
 | **Decode `c8`** | 8 concurrent streams, `K = 1`, `T = 0` | **362.5 tok/s** | Aggregate; ITL p50 **37.18 ms** (24-row `--mtp-full-batch 8`: **347.8 tok/s**) |
-| **Decode `c16`** | 16 distinct prompts, `K = 1`, `T = 0` | **366.5 tok/s** | Aggregate; ITL p50 **74.37 ms** |
+| **Decode `c16`** | 16 distinct prompts, `K = 1`, `T = 0` | **366.1 tok/s** | Aggregate; ITL p50 **74.37 ms** |
 | **`prod-bench` `c8`** | Shared prompt across 8 streams | **505 tok/s** | Aggregate decode throughput |
 | **Cold prefill** | G-P1 / G-P2 (#121) | **4,426 / 4,423 tok/s** | 5,960 tokens in **1.35 s**, 8,139 in **1.84 s**; gate ≥ 3,500 tok/s |
 
@@ -252,9 +252,7 @@ Full CLI and HTTP contract: [docs/API_AND_CLI.md](docs/API_AND_CLI.md) · Python
 sparkplug export-taps --model nemochonk-nano.splug --input sequences.jsonl --output taps/
 ```
 
-An EAGLE-3 drafter learns from what the model computes in a prefill. For each line of `--input`, an object with `token_ids`, `tokens`, `prompt` or `text`, this command is there to write the hidden vectors behind three trunk layers (`--taps`, default `2,20,39`) and the `--top-k` best logits of every token to numbered shards in `--output` ([ADR-013](docs/ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §2).
-
-**It writes no shards yet.** The hook that captures those vectors on the GPU is not connected, so the command checks the artifact and the whole input, says so, and ends with exit code 4.
+An EAGLE-3 drafter learns from what the model computes in a prefill. For each line of `--input`, an object with exactly one of `token_ids`, `tokens`, `prompt` or `text`, the engine reads the sequence and the command writes the hidden states after three trunk layers (`--taps`, default `2,20,39`) and the `--top-k` best predictions of every token (default 64) to SPK3TAPS shards in `--output` (`shard_000000.spk3taps` and so on), which `sparkplug_eagle3::TapShardReader` reads ([ADR-013](docs/ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §2.1). It runs on the reference backend and on the GPU with the same engine flags as `run`; an `--output` that already holds a shard is refused. Flags and exit codes: [docs/API_AND_CLI.md](docs/API_AND_CLI.md) §5.1.
 
 ### HTTP Endpoints
 
@@ -293,7 +291,7 @@ terminal     ──► sparkplug-cli       serve · run · bench · convert · e
 | `crates/sparkplug-core` | Inference engine, continuous batching, prefix cache, telemetry, CPU reference backend |
 | `crates/sparkplug-cuda` | CUDA C++ kernels for `sm_121a`, `build.rs` nvcc + SASS lint, C FFI shim |
 | `crates/sparkplug-format` | `.splug` binary container format, converter, checksums, Tekken tokenizer |
-| `crates/sparkplug-models` | Model architectures (`NemoChonkNano`, `TinyFixture`, dense GQA, Qwen4 MoE) |
+| `crates/sparkplug-models` | Model programs: `HybridArch` (NemoChonk-Nano and the tiny fixture), `DenseArch` (dense GQA, Muse-Glimmer's text model), `Qwen4Arch` (Qwen4 MoE) |
 | `crates/sparkplug-grammar` | Constrained decoding for JSON and JSON Schema: `response_format` and strict tools |
 | `crates/sparkplug-spec` | Speculative decoding policies and hybrid host drafter |
 | `crates/sparkplug-ssd-cache` | Optional SSD-backed prefix cache |
