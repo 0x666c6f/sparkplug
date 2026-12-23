@@ -211,8 +211,16 @@ class _Settings:
                      there for yet (503). It waits as long as the server asks for, and longer each time.
                      Nothing else is sent again, and nothing at all of which a part has arrived
     ssl_context      for https with certificates of your own
+    keep_alive       how many connections are kept open for the next requests; 0, the default, keeps none: every
+                     request then has a connection of its own. A request that finds a kept one closed by the
+                     server goes over a new one; one that generates is never sent a second time once the
+                     server may have it
+    deadline         seconds that a whole request may take: connecting, every time it is sent again and the
+                     waiting in between, and reading the answer, of a stream up to its last piece. Then it ends
+                     with a `DeadlineExceeded`. None, the default, sets no limit
 
-    A client holds no connection and nothing to close. Threads and tasks can share one.
+    Without `keep_alive` a client holds no connection and nothing to close. With it, `close` closes those it keeps,
+    and so does a `with` statement. Threads and tasks can share one.
     """
 
     _connection: Any
@@ -227,10 +235,17 @@ class _Settings:
         connect_timeout: Optional[float] = 10.0,
         retries: int = 5,
         ssl_context: Optional[ssl.SSLContext] = None,
+        keep_alive: int = 0,
+        deadline: Optional[float] = None,
     ) -> None:
         base_url = base_url or os.environ.get("SPARKPLUG_BASE_URL") or "http://127.0.0.1:8000"
         api_key = api_key or os.environ.get("SPARKPLUG_API_KEY") or None
-        self._core = Core(self._connection, base_url, api_key, model, timeout, connect_timeout, retries, ssl_context)
+        self._core = Core(self._connection, base_url, api_key, model, timeout, connect_timeout, retries, ssl_context, keep_alive, deadline)
+
+    def close(self) -> None:
+        """Closes the connections that are kept, and keeps none from now on: what is asked afterwards is answered over
+        a connection of its own. A stream that is still read keeps its connection until it ends or is closed."""
+        self._core.close()
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}({self._core.base_url!r})"
@@ -239,6 +254,12 @@ class _Settings:
 class Client(_Settings):
     __doc__ = f"A sparkplug server, for programs without asyncio. {_Settings.__doc__}"
     _connection = BlockingConnection
+
+    def __enter__(self) -> Client:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
 
     def chat(self, messages: Messages, **options: Unpack[ChatOptions]) -> ChatAnswer:
         """Answers a conversation: a list of messages, or a string that is all the user says.
@@ -305,6 +326,12 @@ class AsyncClient(_Settings):
     The methods are those of `Client`. The ones that stream return at once and need no `await`:
     `async for chunk in client.chat_stream(...)`. {_Settings.__doc__}"""
     _connection = AsyncConnection
+
+    async def __aenter__(self) -> AsyncClient:
+        return self
+
+    async def __aexit__(self, *_: Any) -> None:
+        self.close()
 
     async def chat(self, messages: Messages, **options: Unpack[ChatOptions]) -> ChatAnswer:
         return await self._core.generate(CHAT, ChatAnswer.of, chat_body(messages, options))
