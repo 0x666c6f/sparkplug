@@ -24,6 +24,7 @@ import itertools
 import json
 import math
 import sys
+import tempfile
 import time
 import zipfile
 from dataclasses import asdict, dataclass, field, replace
@@ -533,6 +534,7 @@ if HAS_TORCH:
         if resume:
             print(f"[resume] {opt_step} of {total_opt_steps} steps are done", flush=True)
         output_dir.mkdir(parents=True, exist_ok=True)
+        tempfile.TemporaryFile(dir=output_dir).close()  # An error now, and not at the first save, which loses all steps before it
 
         def ss_prob(step: int) -> float:
             return scheduled_sampling_prob(step, total_opt_steps, cfg.ss_start, cfg.ss_end)

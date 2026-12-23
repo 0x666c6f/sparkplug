@@ -187,6 +187,18 @@ class TestRefusals(_WithShards):
             self.train(val=True, k_steps=8, step_weights=(1.0,) * 8)
         step.assert_not_called()
 
+    @unittest.skipIf(os.geteuid() == 0, "root can write everywhere")
+    def test_a_directory_that_takes_no_files_is_found_out_before_hours_of_training(self) -> None:
+        """As one that a container made, as root, for the run before."""
+        self.shard(4)
+        self.out.mkdir()
+        self.out.chmod(0o555)
+        for save_every in (1, 0):
+            with self.subTest(save_every=save_every), mock.patch.object(train_hass, "hass_unroll_step", side_effect=hass_unroll_step) as step:
+                with self.assertRaisesRegex(PermissionError, str(self.out)):
+                    self.train(save_every=save_every)
+                step.assert_not_called()
+
     def test_calls_that_make_no_sense(self) -> None:
         self.shard(4)
         trunk = FrozenTrunkHooks(embed=torch.zeros(96, 32), lm_head=torch.zeros(96, 32), router_bias=torch.zeros(8))
