@@ -28,6 +28,7 @@ pub mod recipe;
 pub mod synth;
 pub mod tensor;
 pub mod trellis;
+mod viterbi;
 
 pub use codebook::Codebook;
 pub use matrix::{TrellisExpert, TrellisMatrix};
@@ -44,7 +45,7 @@ pub enum Exl3Error {
     Spec(String),
     /// A tensor shape the sub-tile layout cannot hold.
     Shape(String),
-    /// A weight is NaN or infinite.
+    /// A weight is NaN or infinite, or so large that its squared error is not finite in FP32.
     NonFinite,
     /// Bytes no writer of this crate makes: a record, a directory or the descriptor of a tensor.
     Record(String),
@@ -57,7 +58,7 @@ impl Exl3Error {
     pub(crate) fn within(self, what: &str) -> Self {
         let message = match self {
             Exl3Error::Spec(m) | Exl3Error::Shape(m) | Exl3Error::Record(m) | Exl3Error::Budget(m) => m,
-            Exl3Error::NonFinite => "a weight is NaN or infinite".into(),
+            Exl3Error::NonFinite => "a weight or its squared error is not finite".into(),
         };
         Exl3Error::Record(format!("{what}: {message}"))
     }

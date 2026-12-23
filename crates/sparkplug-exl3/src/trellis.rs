@@ -7,8 +7,9 @@
 //! by `advance(i)` bits: the state loses its low `advance(i)` bits and gains as many new high
 //! bits, so every state has `2^advance(i)` predecessors that are contiguous in state order and
 //! are shared by the `2^advance(i)` states with the same low part. The encoder takes one minimum
-//! per low part, which makes a Viterbi step cost `2^L` operations at every rate.
+//! per low part, which makes a Viterbi step cost `2^L` operations at every rate (`viterbi.rs`).
 use crate::codebook::Codebook;
+use crate::viterbi::Viterbi;
 use crate::Exl3Error;
 
 /// Parameters of one trellis code.
@@ -116,14 +117,9 @@ pub enum TailBiting {
 pub struct Encoder {
     spec: TrellisSpec,
     tail: TailBiting,
-    /// Unit-rms code values, `table[state] = raw[state] / rms`.
-    table: Vec<f32>,
     rms: f32,
-    cost: Vec<f32>,
-    next: Vec<f32>,
-    best: Vec<f32>,
-    back: Vec<u8>,
-    back_stride: usize,
+    /// The search over the unit-rms code values, `raw[state] / rms`.
+    viterbi: Viterbi,
     path: Vec<u32>,
     keep: Vec<u32>,
     rotated: Vec<f32>,
@@ -132,18 +128,11 @@ pub struct Encoder {
 impl Encoder {
     pub fn new(spec: TrellisSpec, tail: TailBiting) -> Self {
         let code = spec.codebook.table(spec.l_bits);
-        let states = 1usize << spec.l_bits;
-        let back_stride = 1usize << (spec.l_bits - spec.half_bits / 2);
         Encoder {
             spec,
             tail,
-            table: code.raw.iter().map(|&v| v / code.rms).collect(),
             rms: code.rms,
-            cost: vec![0.0; states],
-            next: vec![0.0; states],
-            best: vec![0.0; back_stride],
-            back: vec![0; (spec.seq_len - 1) * back_stride],
-            back_stride,
+            viterbi: Viterbi::new(spec, code.raw.iter().map(|&v| v / code.rms).collect()),
             path: vec![0; spec.seq_len],
             keep: Vec::new(),
             rotated: Vec::with_capacity(spec.seq_len),
@@ -159,17 +148,20 @@ impl Encoder {
         self.rms
     }
 
-    /// The states of the last encoded sequence.
+    /// The states of the last encoded sequence. They mean nothing after a refused one.
     pub fn path(&self) -> &[u32] {
         &self.path
     }
 
     /// The unit-rms values the last encoded sequence decodes to.
     pub fn values(&self) -> impl Iterator<Item = f32> + '_ {
-        self.path.iter().map(|&s| self.table[s as usize])
+        self.path.iter().map(|&s| self.viterbi.code()[s as usize])
     }
 
     /// Encodes `x` (in units of the unit-rms code) into `stream` and returns the squared error.
+    ///
+    /// Refuses weights that are not finite, and weights so large that the squared error of the sequence is not finite in
+    /// FP32 (one of 1.9e19 units is enough): no path is better than another then. The stream stays as it was.
     pub fn encode(&mut self, x: &[f32], stream: &mut [u8]) -> Result<f64, Exl3Error> {
         let spec = self.spec;
         if x.len() != spec.seq_len || stream.len() != spec.stream_bytes() {
@@ -179,103 +171,50 @@ impl Encoder {
             return Err(Exl3Error::NonFinite);
         }
         let shared_bits = spec.l_bits - spec.advance(spec.seq_len - 1);
-        let dist = match self.tail {
+        let found = match self.tail {
             TailBiting::TwoPass => {
                 let half = spec.seq_len / 2;
-                let mut rotated = std::mem::take(&mut self.rotated);
-                rotated.clear();
-                rotated.extend_from_slice(&x[half..]);
-                rotated.extend_from_slice(&x[..half]);
-                self.viterbi(&rotated, None);
-                self.rotated = rotated;
+                self.rotated.clear();
+                self.rotated.extend_from_slice(&x[half..]);
+                self.rotated.extend_from_slice(&x[..half]);
                 // Position `half` of the rotated sequence is weight 0: its low bits are the bits
                 // the last window shares with the first.
+                self.viterbi.search(&self.rotated, None, half, &mut self.path);
                 let shared = self.path[half] & ((1u32 << shared_bits) - 1);
-                self.viterbi(x, Some(shared))
+                self.viterbi.search(x, Some(shared), 0, &mut self.path).is_finite()
             }
             TailBiting::Exhaustive => {
                 let mut best = f64::INFINITY;
                 for shared in 0..1u32 << shared_bits {
-                    let d = self.viterbi(x, Some(shared));
-                    if d < best {
-                        best = d;
+                    let cost = self.viterbi.search(x, Some(shared), 0, &mut self.path);
+                    let error = self.squared_error(x);
+                    if cost.is_finite() && error < best {
+                        best = error;
                         self.keep.clear();
                         self.keep.extend_from_slice(&self.path);
                     }
                 }
-                self.path.copy_from_slice(&self.keep);
-                best
+                if best.is_finite() {
+                    self.path.copy_from_slice(&self.keep);
+                }
+                best.is_finite()
             }
         };
+        if !found {
+            return Err(Exl3Error::NonFinite);
+        }
         stream.fill(0);
         for (i, &s) in self.path.iter().enumerate() {
             let a = spec.advance(i);
             put_bits(stream, spec.offset(i), a, s & ((1u32 << a) - 1));
         }
         debug_assert!(self.path.iter().enumerate().all(|(i, &s)| window(stream, spec.offset(i), spec.l_bits) == s));
-        Ok(dist)
+        Ok(self.squared_error(x))
     }
 
-    /// One Viterbi pass. `shared = None` leaves both ends open; `Some(o)` forces the low bits of
-    /// the first state and the high bits of the last state to `o`, which closes the stream.
-    /// Ties go to the lowest state, so the result does not depend on the platform.
-    fn viterbi(&mut self, x: &[f32], shared: Option<u32>) -> f64 {
-        let spec = self.spec;
-        let l = spec.l_bits;
-        let t = spec.seq_len;
-        let a_last = spec.advance(t - 1);
-        let shared_mask = (1u32 << (l - a_last)) - 1;
-        let x0 = x[0];
-        for (s, (c, &v)) in self.cost.iter_mut().zip(self.table.iter()).enumerate() {
-            let d = v - x0;
-            *c = match shared {
-                Some(o) if (s as u32 & shared_mask) != o => f32::INFINITY,
-                _ => d * d,
-            };
-        }
-        for (i, &xi) in x.iter().enumerate().skip(1) {
-            let a = spec.advance(i - 1);
-            let groups = 1usize << (l - a);
-            let row = &mut self.back[(i - 1) * self.back_stride..(i - 1) * self.back_stride + groups];
-            for ((b, p), chunk) in self.best[..groups].iter_mut().zip(row.iter_mut()).zip(self.cost.chunks_exact(1 << a)) {
-                let (mut m, mut arg) = (chunk[0], 0u8);
-                for (c, &v) in chunk.iter().enumerate().skip(1) {
-                    if v < m {
-                        m = v;
-                        arg = c as u8;
-                    }
-                }
-                *b = m;
-                *p = arg;
-            }
-            for (out, tab) in self.next.chunks_exact_mut(groups).zip(self.table.chunks_exact(groups)) {
-                for ((o, &b), &v) in out.iter_mut().zip(self.best[..groups].iter()).zip(tab.iter()) {
-                    let d = v - xi;
-                    *o = b + d * d;
-                }
-            }
-            std::mem::swap(&mut self.cost, &mut self.next);
-        }
-        let (mut end, mut m) = (0usize, f32::INFINITY);
-        for (s, &c) in self.cost.iter().enumerate() {
-            let allowed = match shared {
-                Some(o) => (s as u32 >> a_last) == o,
-                None => true,
-            };
-            if allowed && c < m {
-                m = c;
-                end = s;
-            }
-        }
-        self.path[t - 1] = end as u32;
-        let mut s = end;
-        for i in (0..t - 1).rev() {
-            let a = spec.advance(i);
-            let low = s & ((1usize << (l - a)) - 1);
-            s = (low << a) | self.back[i * self.back_stride + low] as usize;
-            self.path[i] = s as u32;
-        }
-        self.path.iter().zip(x.iter()).map(|(&s, &xi)| (self.table[s as usize] as f64 - xi as f64).powi(2)).sum()
+    /// The squared error of the values of the path, in FP64.
+    fn squared_error(&self, x: &[f32]) -> f64 {
+        self.values().zip(x).map(|(v, &xi)| (v as f64 - xi as f64).powi(2)).sum()
     }
 }
 
@@ -473,5 +412,39 @@ mod tests {
         let mut x = gaussian(3, 16);
         x[5] = f32::NAN;
         assert_eq!(enc.encode(&x, &mut [0u8; 4]), Err(Exl3Error::NonFinite));
+    }
+
+    /// The square of such a weight overflows FP32. All paths cost the same then, infinitely much, and the encoder used to
+    /// return one that does not close into a bit stream.
+    #[test]
+    fn a_weight_too_large_to_be_squared_is_refused() {
+        for tail in [TailBiting::TwoPass, TailBiting::Exhaustive] {
+            for h in [4, 5] {
+                let s = spec(6, h, 32);
+                let mut enc = Encoder::new(s, tail);
+                let fine = gaussian(8, 32);
+                let mut want = vec![0u8; s.stream_bytes()];
+                enc.encode(&fine, &mut want).unwrap();
+                for at in [0, 3, 16, 31] {
+                    for large in [2e19, -1e25, f32::MAX] {
+                        let mut x = fine.clone();
+                        x[at] = large;
+                        let mut stream = vec![0xA5u8; s.stream_bytes()];
+                        assert_eq!(enc.encode(&x, &mut stream), Err(Exl3Error::NonFinite), "{tail:?}, h {h}: weight {at} is {large:e}");
+                        assert!(stream.iter().all(|&b| b == 0xA5), "a refused sequence leaves the stream alone");
+                    }
+                    // Large, but not too large: the bit stream is that of the path.
+                    let mut x = fine.clone();
+                    x[at] = 1e19;
+                    let mut stream = vec![0u8; s.stream_bytes()];
+                    enc.encode(&x, &mut stream).unwrap();
+                    assert_eq!(decode_states(&s, &stream), enc.path());
+                }
+                // Nothing of it stays behind in the buffers.
+                let mut stream = vec![0u8; s.stream_bytes()];
+                enc.encode(&fine, &mut stream).unwrap();
+                assert_eq!(stream, want);
+            }
+        }
     }
 }
