@@ -186,6 +186,22 @@ class TestDamagedShard(_InTempDir):
             with self.subTest(what), MmapShard(path) as shard, self.assertRaisesRegex(ValueError, message):
                 shard.check_teacher(50)
 
+    def test_a_teacher_a_row_early_or_late_is_refused(self) -> None:
+        """The metrics of such a run are fine, and its drafter is worth nothing: a late teacher is for the token that it reads."""
+        rng, seq = np.random.default_rng(0), sequence(60)
+        text, own_words = rng.integers(0, 50, 63), rng.random(60) < 0.5  # the other half is the user's, or was drawn
+        seq["tokens"] = text[:60]
+        for row, message in ((1, None), (0, "the row's own in 31,"), (2, "the one after that in 30")):
+            seq["teacher_topk_ids"][:, 0] = np.where(own_words, text[row : row + 60], rng.integers(0, 50, 60))
+            writer = ShardWriter(d_model=D, top_k=TOP_K)
+            writer.add_sequence(**seq)
+            with self.subTest(row=row), MmapShard(writer.write(self.dir / "a.e3hs")) as shard:
+                if message is None:
+                    shard.check_teacher(50)
+                    continue
+                with self.assertRaisesRegex(ValueError, message):
+                    shard.check_teacher(50)
+
 
 class TestReader(_InTempDir):
     def test_only_a_sequence_of_the_shard_is_read(self) -> None:

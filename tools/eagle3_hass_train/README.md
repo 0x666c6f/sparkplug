@@ -47,7 +47,7 @@ Each input line accepts `{"id": "...", "messages": [...]}` or `{"id": "...", "pr
 | `teacher_topk_ids` | `int32` | `[total_tokens, 64]` | Top-64 target logit token IDs of row `i`, which are for token `i + 1`, best first |
 | `teacher_topk_logits` | `float16` | `[total_tokens, 64]` | Top-64 target logit values. `-inf` stands for a token that the trunk cannot say |
 
-The writer refuses what the format would change without a word (a negative or fractional id, a logit beyond FP16) and values that are not finite, apart from that `-inf`. The reader refuses a file whose size or offsets are not what its header says. `train()` also checks the tap layers, that all ids are in the vocabulary, and that each row has its best token first.
+The writer refuses what the format would change without a word (a negative or fractional id, a logit beyond FP16) and values that are not finite, apart from that `-inf`. The reader refuses a file whose size or offsets are not what its header says. `train()` also checks the tap layers, that all ids are in the vocabulary, that each row has its best token first, and that this is a guess at the next token and not at the row's own or the one after the next.
 
 ## 3. Train
 
