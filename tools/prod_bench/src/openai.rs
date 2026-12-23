@@ -161,7 +161,8 @@ impl Target {
         Value::Object(b)
     }
 
-    /// One non-streaming chat completion; any status but 200 is an error carrying the body.
+    /// One non-streaming chat completion; any status but 200 is an error carrying the body. So is a 200 that is not an answer
+    /// ([`failure`], or no message in it): an `Ok` without text is one that the model left empty.
     pub fn chat(&self, body: &Value) -> Result<ChatReply, String> {
         let t0 = Instant::now();
         let r = self.ep.post_json("/v1/chat/completions", &body.to_string(), self.timeout).map_err(|e| e.to_string())?;
@@ -170,11 +171,14 @@ impl Target {
             return Err(HttpError::Status { status: r.status, body: r.text() }.to_string());
         }
         let v: Value = serde_json::from_slice(&r.body).map_err(|e| format!("the answer is not JSON: {e}"))?;
-        if let Some(e) = v.get("error") {
-            return Err(format!("the answer carries an error: {e}"));
+        if let Some(why) = failure(&v) {
+            return Err(why);
         }
         let choice = &v["choices"][0];
         let msg = &choice["message"];
+        if !msg.is_object() {
+            return Err(format!("the answer has no message: {}", v.to_string().chars().take(160).collect::<String>()));
+        }
         let text = |k: &str| msg[k].as_str().unwrap_or_default().to_string();
         let reasoning = Some(text("reasoning_content")).filter(|s| !s.is_empty()).unwrap_or_else(|| text("reasoning"));
         let u = &v["usage"];
@@ -188,6 +192,23 @@ impl Target {
             latency_s,
         })
     }
+}
+
+/// What is wrong with an answer, or with one event of a stream, that came with HTTP 200: it carries an error, or the server
+/// gave the request up. The status can't tell. That of a stream is sent before its first token, and vLLM ends the requests
+/// it still has when it shuts down as it ends any other: 200, the text so far, `finish_reason` `abort`.
+pub fn failure(answer: &Value) -> Option<String> {
+    if let Some(e) = answer.get("error").filter(|e| !e.is_null()) {
+        return Some(format!("the answer carries an error: {e}"));
+    }
+    let reason = answer["choices"][0]["finish_reason"].as_str().filter(|r| gave_up(r))?;
+    Some(format!("the server gave the request up (finish_reason `{reason}`)"))
+}
+
+/// Whether a `finish_reason` is the server's doing, and not that of the model or of its budget: `abort`, as vLLM and SGLang
+/// say it, or `error`, as the engine of vLLM and the study's harness do.
+pub fn gave_up(finish_reason: &str) -> bool {
+    matches!(finish_reason, "abort" | "error")
 }
 
 /// The samples of one metric family: `(labels, value)` for every line `name{labels} value` or
@@ -319,7 +340,10 @@ pub fn delta_text(delta: &Value) -> (&str, &str) {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
+    use crate::http::testing::{serve, sized};
 
     const VLLM: &str = "# HELP vllm:spec_decode_num_accepted_tokens_total Number of accepted tokens.\n\
         # TYPE vllm:spec_decode_num_accepted_tokens_total counter\n\
@@ -405,6 +429,34 @@ mod tests {
         for (field, _) in PROTOCOL_FIELDS {
             let e = check_extra_body(&Map::from_iter([(field.to_string(), json!(1))])).unwrap_err();
             assert!(e.starts_with(&format!("`{field}` is part of the protocol")), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_status_of_200_does_not_make_an_answer() {
+        // The server sends back what it was sent, so a test asks with the answer it wants.
+        let url = serve(|req, mut s| s.write_all(sized(200, "application/json", &req.body).as_bytes()).unwrap());
+        let ep = Endpoint::parse(&url, None).unwrap();
+        let t = Target { ep, model: "m".into(), kind: ServerKind::Vllm, entry: Value::Null, timeout: Duration::from_secs(5) };
+        let ended = |reason: Value| t.chat(&json!({"error": null, "choices": [{"message": {"content": "#### 4"}, "finish_reason": reason}]}));
+        for reason in [json!("stop"), json!("length"), json!("tool_calls"), json!("content_filter"), Value::Null] {
+            let reply = ended(reason.clone()).unwrap();
+            assert_eq!((reply.content.as_str(), reply.finish_reason.as_deref()), ("#### 4", reason.as_str()));
+        }
+        for reason in ["abort", "error"] {
+            assert_eq!(ended(json!(reason)), Err(format!("the server gave the request up (finish_reason `{reason}`)")), "whatever its text says");
+        }
+        // The model may have nothing to say. The server may not.
+        let empty = t.chat(&json!({"choices": [{"message": {"content": null}, "finish_reason": "stop"}]})).unwrap();
+        assert_eq!((empty.content.as_str(), empty.finish_reason.as_deref()), ("", Some("stop")));
+        for (none, why) in [
+            (json!({"error": {"code": 500}, "choices": []}), r#"the answer carries an error: {"code":500}"#),
+            (json!({"choices": []}), r#"the answer has no message: {"choices":[]}"#),
+            (json!({"choices": [{"finish_reason": "stop"}]}), "the answer has no message: "),
+            (json!({"detail": "x".repeat(500)}), "the answer has no message: "),
+        ] {
+            let e = t.chat(&none).unwrap_err();
+            assert!(e.starts_with(why) && e.len() < 200, "{e}");
         }
     }
 

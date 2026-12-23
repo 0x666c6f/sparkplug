@@ -863,12 +863,17 @@ fn run(cli: Cli) -> Result<u8> {
             if let Some(max) = t.entry["max_model_len"].as_u64().filter(|max| *max < cfg.longest()) {
                 return Err(usage(format!("the longest request has {} tokens with its answer, and the server takes {max}", cfg.longest())));
             }
+            // Asked first: a server that dies under the load can't say afterwards what it was.
+            let target = t.describe();
             let run = Run::start();
-            let results = load::run(&t, &cfg, &mut log).map_err(failure)?;
-            let e = run.envelope("load", &label(&a.target, &t), t.describe(), cfg.json(), results);
-            let none = cfg.limits.is_some() && load::highest(&e).is_none();
+            let results = load::run(&t, &cfg, &mut log).map_err(|e| failure(format!("load: {e}")))?;
+            let e = run.envelope("load", &label(&a.target, &t), target, cfg.json(), results);
+            let (none, cut_short) = (cfg.limits.is_some() && load::highest(&e).is_none(), load::cut_short(&e));
             emit(&[e], &Outputs { out: a.out, out_md: a.out_md, gate: false })?;
-            Ok(if none { GATE_FAILED } else { 0 })
+            match cut_short {
+                Some(why) => Err(failure(format!("load: {why}"))),
+                None => Ok(if none { GATE_FAILED } else { 0 }),
+            }
         }
         Command::RealBench(a) => {
             let cfg = RealBenchConfig { harness: a.harness, python: a.python, max_tokens: a.max_tokens, extra_body: extra_body(&a.target)? };

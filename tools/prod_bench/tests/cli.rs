@@ -59,6 +59,11 @@ fn values(v: &Value) -> Vec<f64> {
     v.as_array().expect("an array").iter().map(|x| x.as_f64().expect("a number")).collect()
 }
 
+/// How many a list holds.
+fn list(v: &Value) -> usize {
+    v.as_array().expect("an array").len()
+}
+
 /// `question`/`gold` rows whose question ends with the number the mock answers: correct where
 /// `right[i]`, otherwise the gold is one more than the answer.
 fn dataset(dir: &Path, right: &[bool]) -> std::path::PathBuf {
@@ -697,6 +702,62 @@ fn g_q1_is_judged_on_300_items() {
 }
 
 #[test]
+fn a_request_the_server_gives_up_is_not_a_wrong_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    // The baseline's server gives twelve requests up, with HTTP 200, and is right on the 288 others.
+    let vllm = MockServer::start(MockConfig { flavor: Flavor::Vllm, gives_up: 0..12, ..quick() }, 0).unwrap();
+    let (base, rows, out) = (dir.path().join("vllm.json"), dir.path().join("vllm.jsonl"), dir.path().join("ours.json"));
+    let all = dataset(dir.path(), &[true; 300]);
+    let o = run(&["gsm8k", "--url", &vllm.url(), "--dataset", path(&all), "--gsm8k-concurrency", "1", "--out", path(&base), "--out-jsonl", path(&rows)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(stderr(&o).contains("idx 0 failed: the server gave the request up (finish_reason `abort`)"), "{}", stderr(&o));
+    let e = read_json(&base);
+    let s = &e["results"]["summary"];
+    assert_eq!((&s["n"], &s["correct"], &s["errors"]), (&json!(300), &json!(288), &json!(12)), "{s}");
+
+    // The candidate is wrong on twelve that the baseline had right. Taken for wrong answers of the baseline, the requests it
+    // gave up are twelve gains that hide the loss: p = 1, and G-Q1 passes.
+    let right: Vec<bool> = (0..300).map(|i| !(100..112).contains(&i)).collect();
+    let answers = std::fs::read_to_string(&all).unwrap();
+    let asked: Vec<String> = answers.lines().zip(&right).map(|(l, ok)| if *ok { l.into() } else { l.replace("The count is ", "The count is 9") }).collect();
+    let worse = dir.path().join("worse.jsonl");
+    std::fs::write(&worse, asked.join("\n")).unwrap();
+    let ours = MockServer::start(quick(), 0).unwrap();
+    // The same rows as the harness of the study would have them: it took what the server sent for an answer.
+    let text = std::fs::read_to_string(&rows).unwrap();
+    let own = dir.path().join("gsm.jsonl");
+    let as_taken = |l: &str| {
+        let mut r: Value = serde_json::from_str(l).unwrap();
+        if r["error"].is_string() {
+            r["finish_reason"] = json!("abort");
+            r.as_object_mut().unwrap().remove("error");
+        }
+        r.to_string()
+    };
+    std::fs::write(&own, text.lines().map(as_taken).collect::<Vec<_>>().join("\n")).unwrap();
+    for baseline in [&base, &own] {
+        let gsm = ["gsm8k", "--url", &ours.url(), "--dataset", path(&worse), "--gsm8k-baseline", path(baseline), "--out", path(&out), "--gate"];
+        let o = run(&gsm);
+        assert_eq!(code(&o), 4, "{}", stderr(&o));
+        assert!(stderr(&o).contains("12 baseline request(s) failed"), "{}", stderr(&o));
+        let e = read_json(&out);
+        let p = &e["results"]["paired"];
+        assert_eq!((&p["items"], list(&p["lost"]), list(&p["gained"]), list(&p["control_failed"])), (&json!(288), 12, 0, 12), "{p}");
+        assert!(p["exact_two_sided_p"].as_f64().unwrap() < 0.001, "{p}");
+    }
+
+    // On the candidate's side it is an answer that did not come: the gate fails, and says why.
+    let ours = MockServer::start(MockConfig { gives_up: 299..300, ..quick() }, 0).unwrap();
+    let o = run(&["gsm8k", "--url", &ours.url(), "--dataset", path(&all), "--gsm8k-concurrency", "1", "--gate"]);
+    assert!(code(&o) == 8 && stderr(&o).contains("1 request(s) failed"), "{}", stderr(&o));
+    let ours = MockServer::start(MockConfig { gives_up: 1..2, ..quick() }, 0).unwrap();
+    let o = run(&["needle", "--url", &ours.url(), "--out", path(&out), "--gate"]);
+    assert!(code(&o) == 8 && stderr(&o).contains("G-A2 fail: 2 / 3") && stderr(&o).contains("(1 request(s) failed)"), "{}", stderr(&o));
+    let e = read_json(&out);
+    assert_eq!(e["results"]["cases"][1]["error"], "the server gave the request up (finish_reason `abort`)");
+}
+
+#[test]
 fn needle_passes_on_the_bare_identifier_only() {
     let m = MockServer::start(quick(), 0).unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -828,6 +889,67 @@ fn a_refused_request_is_counted_and_breaks_the_limits() {
     let closed = MockServer::start(MockConfig { api_key: Some("k".into()), ..quick() }, 0).unwrap();
     let o = run(&["load", "--url", &closed.url(), "--requests", "4", "--edge-requests", "0", "--rate", "100"]);
     assert!(code(&o) == 1 && stderr(&o).contains("401"), "{}", stderr(&o));
+}
+
+#[test]
+fn a_stream_the_server_gives_up_is_a_failed_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("load.json");
+    // Every stream but the first four ends after half its tokens, with `[DONE]` and in good time.
+    let m = MockServer::start(MockConfig { flavor: Flavor::Vllm, gives_up: 4..24, ..quick() }, 0).unwrap();
+    let limits = ["--limit-ttft-ms", "60000", "--limit-itl-ms", "60000", "--limit-at", "50"];
+    let (c, e, o) = load(&m, &out, &[&["--rate", "100", "--requests", "20", "--edge-requests", "2", "--no-search"], &limits[..]].concat());
+    let r = &e["results"]["rates"][0];
+    assert_eq!((&r["sent"], &r["failed"], &r["refused"]), (&json!(24), &json!(20), &json!(0)), "{}", stderr(&o));
+    assert_eq!((c, &r["broken"], &e["results"]["highest"]["kept"]), (8, &json!(["20 failed"]), &Value::Null), "{}", stderr(&o));
+    assert!(stdout(&o).contains("- At 100 a request failed: the server gave the request up (finish_reason `abort`)"), "{}", stdout(&o));
+    for q in r["requests"].as_array().unwrap() {
+        let gone = q["finish_reason"] == "abort";
+        assert!(gone == q["error"].is_string() && gone == q["ttft_ms"].is_null(), "an answer in good time that is none has no time: {q}");
+    }
+
+    // A decode pass with such a stream in it measured nothing.
+    let m = MockServer::start(MockConfig { gives_up: 3..4, ..quick() }, 0).unwrap();
+    let o = run(&["decode", "--url", &m.url(), "--concurrency", "2", "--warm-passes", "2", "--seeds", "42,43", "--max-tokens", "16"]);
+    assert_eq!(code(&o), 1, "{}", stderr(&o));
+    assert!(stderr(&o).contains("failed: the server gave the request up (finish_reason `abort`)"), "{}", stderr(&o));
+}
+
+#[test]
+fn a_server_that_dies_under_load_leaves_what_was_measured_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let (out, md) = (dir.path().join("load.json"), dir.path().join("load.md"));
+    let load = |dies_at: u64, more: &[&str]| {
+        let m = MockServer::start(MockConfig { dies_at: Some(dies_at), ..quick() }, 0).unwrap();
+        let _ = std::fs::remove_file(&out);
+        load(&m, &out, &[&["--requests", "20", "--edge-requests", "0", "--out-md", path(&md)], more].concat())
+    };
+    // It answers the forty requests of two rates and five of the third. The fourth finds nobody.
+    let (c, e, o) = load(45, &["--rate", "100,200,300,400,500"]);
+    assert_eq!(c, 1, "{}", stderr(&o));
+    let why = "at 400 a second every request failed: ";
+    assert!(stderr(&o).contains(&format!("error: load: {why}")), "{}", stderr(&o));
+    let rates = e["results"]["rates"].as_array().expect("a result, though the run failed");
+    let seen: Vec<_> = rates.iter().map(|r| (r["rate"].as_f64().unwrap(), r["failed"].as_u64().unwrap())).collect();
+    assert_eq!(seen, [(100.0, 0), (200.0, 0), (300.0, 15)]);
+    let cut = &e["results"]["cut_short"];
+    assert!(cut["rate"] == 400.0 && cut["error"].is_string(), "{cut}");
+    assert_eq!(e["target"]["build_info"]["git_sha"], "mock", "what it was is asked while it lives");
+    let text = std::fs::read_to_string(&md).unwrap();
+    assert!(text.contains("| 300 | ") && text.contains(&format!("**The run was cut short**: {why}")), "{text}");
+    assert_eq!(stdout(&run(&["report", path(&out)])).trim(), text.trim());
+
+    // A search has its answer so far. That no rate kept the limits is not for a run to say that did not get to the end.
+    let limits = ["--limit-ttft-ms", "60000", "--limit-itl-ms", "60000"];
+    let (c, e, o) = load(45, &[&["--rate", "100"], &limits[..]].concat());
+    assert_eq!((c, &e["results"]["highest"]), (1, &json!({"kept": 200.0, "broken": 400.0})), "{}", stderr(&o));
+    assert!(e["results"]["cut_short"]["rate"].as_f64().is_some_and(|r| r > 200.0 && r < 400.0), "between the two: {}", e["results"]["cut_short"]);
+    let (c, e, o) = load(5, &[&["--rate", "100"], &limits[..]].concat());
+    assert_eq!((c, &e["results"]["highest"]), (1, &json!({"kept": null, "broken": 100.0})), "{}", stderr(&o));
+
+    // With nothing measured there is no result.
+    let (c, e, o) = load(0, &["--rate", "100,200"]);
+    assert!(c == 1 && e.is_null() && stderr(&o).contains("at 100 a second every request failed: "), "{}", stderr(&o));
 }
 
 #[test]

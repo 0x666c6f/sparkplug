@@ -17,11 +17,15 @@
 //! It answers every request at once, unless it is given slots: then so many run and the others wait in
 //! the order they came, and with a limit on that queue the next is refused with HTTP 429, as sparkplug does.
 //!
+//! It can fail the way servers do: give requests up in the middle of their answers ([`MockConfig::gives_up`]), or be gone
+//! from one request on ([`MockConfig::dies_at`]).
+//!
 //! The mock says it runs the model `mock`, on which no gate is judged ([`crate::report`]): a dry
 //! run passes nothing. The tests give it the real model's name.
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -82,6 +86,12 @@ pub struct MockConfig {
     pub mixes_streams: bool,
     /// Resumes requests with drafts from what requests at K = 0 have computed.
     pub resumes_undrafted: bool,
+    /// The requests it gives up, by the order they came in, from 0: HTTP 200, half an answer and `finish_reason` `abort`,
+    /// which is what vLLM makes of those it still has when it shuts down.
+    pub gives_up: Range<u64>,
+    /// The request, counted likewise, at which it dies: that one and all after it find their connections closed without a
+    /// word, whatever they ask for. What it has begun it finishes.
+    pub dies_at: Option<u64>,
 }
 
 impl Default for MockConfig {
@@ -109,6 +119,8 @@ impl Default for MockConfig {
             chatty_needle: false,
             mixes_streams: false,
             resumes_undrafted: false,
+            gives_up: 0..0,
+            dies_at: None,
         }
     }
 }
@@ -283,6 +295,9 @@ fn error(s: &mut TcpStream, status: u16, message: &str) -> io::Result<()> {
 
 fn handle(cfg: &MockConfig, st: &State, mut s: TcpStream) -> io::Result<()> {
     let Some(req) = read_request(&s)? else { return Ok(()) };
+    if cfg.dies_at.is_some_and(|n| st.requests.load(Ordering::SeqCst) > n) {
+        return Ok(());
+    }
     let path = req.path.split('?').next().unwrap_or_default().to_string();
     let open = matches!(path.as_str(), "/healthz" | "/health" | "/metrics");
     if let Some(key) = cfg.api_key.as_deref().filter(|_| !open) {
@@ -312,14 +327,21 @@ fn handle(cfg: &MockConfig, st: &State, mut s: TcpStream) -> io::Result<()> {
                 st.refused.fetch_add(1, Ordering::SeqCst);
                 return error(&mut s, 429, "the request queue is full; retry shortly");
             }
-            st.requests.fetch_add(1, Ordering::SeqCst);
+            let number = st.requests.fetch_add(1, Ordering::SeqCst);
             // Counted at admission, so that a scrape right after a stream's [DONE] sees it.
             let mode = if cfg.lossy { 2 } else { usize::from(k != K::Fixed(0)) };
             st.modes[mode].fetch_add(1, Ordering::SeqCst);
             st.bodies.lock().unwrap_or_else(|e| e.into_inner()).push(body.clone());
             let now = st.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             st.max_in_flight.fetch_max(now, Ordering::SeqCst);
-            let r = if body["stream"] == true { stream(cfg, st, &mut s, &body, k) } else { complete(cfg, st, &mut s, &body, k) };
+            let gives_up = cfg.gives_up.contains(&number);
+            let r = if cfg.dies_at.is_some_and(|n| number >= n) {
+                Ok(())
+            } else if body["stream"] == true {
+                stream(cfg, st, &mut s, &body, k, gives_up)
+            } else {
+                complete(cfg, st, &mut s, &body, k, gives_up)
+            };
             st.in_flight.fetch_sub(1, Ordering::SeqCst);
             st.leave();
             r
@@ -402,7 +424,7 @@ fn sse(s: &mut TcpStream, event: &Value) -> io::Result<()> {
     s.flush()
 }
 
-fn stream(cfg: &MockConfig, st: &State, s: &mut TcpStream, body: &Value, k: K) -> io::Result<()> {
+fn stream(cfg: &MockConfig, st: &State, s: &mut TcpStream, body: &Value, k: K, gives_up: bool) -> io::Result<()> {
     let max = body["max_tokens"].as_u64().or_else(|| body["max_completion_tokens"].as_u64()).unwrap_or(16);
     let prompt = prompt_text(body);
     // The tokens of an answer, if the prompt asks for one: a word each, the reasoning's first.
@@ -413,7 +435,7 @@ fn stream(cfg: &MockConfig, st: &State, s: &mut TcpStream, body: &Value, k: K) -
         None if body["ignore_eos"] == true && cfg.honor_ignore_eos => max,
         None => max.min(cfg.natural_tokens),
     };
-    let finish = if n == max { "length" } else { "stop" };
+    let (n, finish) = if gives_up { (n / 2, "abort") } else { (n, if n == max { "length" } else { "stop" }) };
     let reasoning_field = match cfg.flavor {
         Flavor::Sparkplug => "reasoning",
         Flavor::Vllm => "reasoning_content",
@@ -494,10 +516,13 @@ fn last_integer(text: &str) -> Option<&str> {
     Some(&text[start..end])
 }
 
-fn complete(cfg: &MockConfig, st: &State, s: &mut TcpStream, body: &Value, k: K) -> io::Result<()> {
+fn complete(cfg: &MockConfig, st: &State, s: &mut TcpStream, body: &Value, k: K, gives_up: bool) -> io::Result<()> {
     let prompt = prompt_text(body);
     let max = body["max_tokens"].as_u64().unwrap_or(16);
-    let (reasoning, content) = answer(cfg, &prompt).unwrap_or_else(|| (String::new(), "A mock reply.".into()));
+    let (reasoning, mut content) = answer(cfg, &prompt).unwrap_or_else(|| (String::new(), "A mock reply.".into()));
+    if gives_up {
+        content = content.chars().take(content.chars().count() / 2).collect();
+    }
     let completion = (reasoning.split_whitespace().count() + content.split_whitespace().count()) as u64;
     let mut message = json!({"role": "assistant", "content": content});
     let field = match cfg.flavor {
@@ -505,9 +530,15 @@ fn complete(cfg: &MockConfig, st: &State, s: &mut TcpStream, body: &Value, k: K)
         Flavor::Vllm => "reasoning_content",
     };
     message[field] = json!(reasoning);
+    let finish = if gives_up {
+        "abort"
+    } else if completion >= max {
+        "length"
+    } else {
+        "stop"
+    };
     let v = json!({
-        "id": "mock", "object": "chat.completion", "model": cfg.model,
-        "choices": [{"index": 0, "message": message, "finish_reason": if completion >= max { "length" } else { "stop" }}],
+        "id": "mock", "object": "chat.completion", "model": cfg.model, "choices": [{"index": 0, "message": message, "finish_reason": finish}],
         "usage": usage(cfg, st, body, k, completion.min(max)),
     });
     respond(s, 200, "application/json", &v.to_string())
