@@ -299,6 +299,19 @@ fn a_rank_that_gives_up_ends_the_wait_of_the_other() {
     }
 }
 
+/// The rank that this command starts could not start, and rank 0 waited a minute for it to dial, whatever the timeout.
+#[test]
+fn a_rank_that_ends_before_it_dials_is_not_waited_for() {
+    let start = Instant::now();
+    // No machine has a CPU 1023 for the main thread of rank 1.
+    let out = run(&["--transport", "tcp", "--json", "--sizes", "4", "--iters", "20", "--peer-pin", "1023", "--timeout-ms", "2000"]);
+    let (why, took) = (text(&out.stderr), start.elapsed());
+    assert_eq!(out.status.code(), Some(1), "{why}");
+    assert!(why.contains("to CPU 1023") && why.contains("rank 1 ended with exit status: 1 before it dialed rank 0"), "{why}");
+    assert!(took < Duration::from_secs(20), "rank 0 waited {took:?} for a rank that had ended");
+    assert!(out.stdout.is_empty(), "a row of a case that failed");
+}
+
 /// Added up around the end of a `usize` they were no iterations at all: no row, and exit code 0.
 #[test]
 fn a_run_of_more_iterations_than_can_be_counted_fails() {

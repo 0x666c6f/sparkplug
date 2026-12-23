@@ -34,6 +34,7 @@ mod linux {
     use sparkplug_tp::verbs;
     use sparkplug_tp::{Histogram, TpError};
     use std::net::{SocketAddr, TcpListener};
+    use std::os::fd::AsRawFd;
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
@@ -502,17 +503,20 @@ asked for. --peer-pin and --peer-rail are for the rank that this command starts.
         if args.proxy {
             options.posting = verbs::Posting::Proxy { cpu: proxy_cpu };
         }
-        verbs::RdmaOptions { connect_timeout: Duration::from_secs(60), send_timeout: args.timeout, digest: case_digest(index, case), ..options }
+        verbs::RdmaOptions { connect_timeout: CONNECT_TIMEOUT, send_timeout: args.timeout, digest: case_digest(index, case), ..options }
     }
 
-    /// Meets the other rank for one case.
-    fn connect(args: &Args, adapter: Option<&Adapter>, index: usize, case: &Case, end: End<'_>) -> Result<Rank, TpError> {
+    /// How long a rank waits for the other to meet it for a case.
+    const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+
+    /// Meets the other rank for one case, and waits for it no longer than `patience`.
+    fn connect(args: &Args, adapter: Option<&Adapter>, index: usize, case: &Case, end: End<'_>, patience: Duration) -> Result<Rank, TpError> {
         match adapter {
             None => {
                 let options = TcpOptions {
                     recv: args.recv,
                     spin: args.spin,
-                    connect_timeout: Duration::from_secs(60),
+                    connect_timeout: patience,
                     send_timeout: args.timeout,
                     digest: case_digest(index, case),
                     recv_cpu: args.pin[1],
@@ -525,7 +529,7 @@ asked for. --peer-pin and --peer-rail are for the rank that this command starts.
             }
             #[cfg(feature = "rdma")]
             Some(Adapter { verbs, rail }) => {
-                let options = rdma_options(args, rail, index, case, args.pin[1]);
+                let options = verbs::RdmaOptions { connect_timeout: patience, ..rdma_options(args, rail, index, case, args.pin[1]) };
                 Ok(Rank::Rdma(match end {
                     End::Leader(listener) => verbs::RdmaTransport::leader(verbs, listener, &options)?,
                     End::Follower(addr) => verbs::RdmaTransport::follower(verbs, addr, &options)?,
@@ -545,10 +549,14 @@ asked for. --peer-pin and --peer-rail are for the rank that this command starts.
 
     /// Every case on its own connection: sequence numbers start at 1 and the hello's digest
     /// holds the case, so two ranks with different plans stop at the first case they disagree on.
-    fn run_rank(args: &Args, adapter: Option<&Adapter>, end: End<'_>) -> Result<(), String> {
+    /// `gone` is asked before the ranks meet for a case: what became of the other rank, when it is
+    /// known that it will not come. This rank then says what its own side of the meeting lacks, if
+    /// anything, and does not wait.
+    fn run_rank(args: &Args, adapter: Option<&Adapter>, end: End<'_>, gone: &mut dyn FnMut() -> Option<String>) -> Result<(), String> {
         pin_main(args)?;
         for (index, case) in cases(args).iter().enumerate() {
-            let rank = connect(args, adapter, index, case, end).map_err(|e| format!("case {index} ({}): {e}", case.describe()))?;
+            let (patience, fate) = gone().map_or((CONNECT_TIMEOUT, String::new()), |fate| (Duration::ZERO, format!("; {fate}")));
+            let rank = connect(args, adapter, index, case, end, patience).map_err(|e| format!("case {index} ({}): {e}{fate}", case.describe()))?;
             let number = rank.transport().rank();
             let samples = bench::run(rank.transport(), case, args.timeout).map_err(|e| format!("case {index} ({}), rank {number}: {e}", case.describe()))?;
             rank.close(args.timeout).map_err(|e| format!("closing case {index}: {e}"))?;
@@ -557,6 +565,25 @@ asked for. --peer-pin and --peer-rail are for the rank that this command starts.
             }
         }
         Ok(())
+    }
+
+    /// Waits until a rank has dialed `listener` or `child`, the rank that was to dial, has ended: then
+    /// what became of it. The handshake would wait its whole minute for a rank that failed before it
+    /// dialed.
+    fn gone_before_it_dialed(listener: &TcpListener, child: &mut Child) -> Option<String> {
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        let mut waiting = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        loop {
+            // SAFETY: one `pollfd` that lives through the call.
+            let ready = unsafe { libc::poll(&mut waiting, 1, 10) };
+            // What is wrong with the listener or takes too long, the handshake says better.
+            if ready != 0 || Instant::now() >= deadline {
+                return None;
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                return Some(format!("rank 1 ended with {status} before it dialed rank 0"));
+            }
+        }
     }
 
     fn finish(mut child: Child, timeout: Duration) -> Result<(), String> {
@@ -580,7 +607,7 @@ asked for. --peer-pin and --peer-rail are for the rank that this command starts.
         let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("binding 127.0.0.1: {e}"))?;
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
         let exe = std::env::current_exe().map_err(|e| format!("finding this program: {e}"))?;
-        let child = Command::new(exe)
+        let mut child = Command::new(exe)
             .args(["--connect".to_string(), addr.to_string(), "--quiet".to_string()])
             .args(forwarded(args))
             .stdin(Stdio::null())
@@ -589,7 +616,8 @@ asked for. --peer-pin and --peer-rail are for the rank that this command starts.
             .spawn()
             .map_err(|e| format!("starting rank 1: {e}"))?;
         print_preamble(args, &format!("{} between two processes over {addr}{}; rank 1 is process {}", args.network.name(), rail_text(adapter), child.id()));
-        match run_rank(args, adapter, End::Leader(&listener)) {
+        let ours = run_rank(args, adapter, End::Leader(&listener), &mut || gone_before_it_dialed(&listener, &mut child));
+        match ours {
             Ok(()) => finish(child, args.timeout + Duration::from_secs(10)),
             Err(e) => {
                 let _ = finish(child, Duration::from_secs(5));
@@ -735,13 +763,13 @@ asked for. --peer-pin and --peer-rail are for the rank that this command starts.
                     // The first line on stderr, so that a script can start rank 1 against it.
                     eprintln!("listening on {bound}");
                     print_preamble(&args, &format!("{network}, rank 0 listening on {bound}{}", rail_text(adapter)));
-                    run_rank(&args, adapter, End::Leader(&listener))
+                    run_rank(&args, adapter, End::Leader(&listener), &mut || None)
                 })
             }
             (Network::Tcp | Network::Rdma, Role::Connect(addr)) => {
                 let rail = rail_text(adapter);
                 print_preamble(&args, &format!("{network}, rank 1 dialing {addr}{rail} (rows: this rank's samples; pingpong has none here)"));
-                run_rank(&args, adapter, End::Follower(addr))
+                run_rank(&args, adapter, End::Follower(addr), &mut || None)
             }
         };
         match result {
