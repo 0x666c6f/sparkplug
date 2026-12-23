@@ -4,8 +4,8 @@ The stock fixture answers with noise, which is enough to check the shape of ever
 an agent. This module writes a checkpoint that ``sparkplug convert`` turns into an artifact like any
 other, and that the real server then serves like any other: a dense model of one block whose attention
 and MLP add nothing, so that the last token alone decides which one comes next. The answer to a user,
-the answer to the results of tools and the rest of any other text are therefore fixed texts. They are so
-too where the server does not let the model say a piece, as with a schema: it goes on with the next one.
+the answer to the results of tools and the rest of any other text are therefore fixed texts. Where a
+schema refuses a piece of one, it goes on with the piece after that.
 
 Its weights are set by hand, not trained. It is a stand-in for tests and says nothing about any model.
 """
@@ -70,9 +70,8 @@ def write_checkpoint(directory: Path, user: Sequence[str], tool: Sequence[str] =
     A piece that the server does not let through is left out, and the answer goes on with the next one. Two
     such pieces in a row are too many: then all tokens are alike to the model, and it says noise of any length."""
     pieces = [b"%c" % b for b in range(256)]  # Every tokenizer has a token per byte.
-    # The slots of the embedding: 0 for the tokens that are in no script. Behind each, what the model wants
-    # to say next, and what if it may not.
-    slots, follows, instead = {}, [], []
+    # The slots of the embedding: 0 for the tokens that are in no script.
+    slots, follows = {}, []
 
     def token(piece: str) -> int:
         if piece in SPECIALS:
@@ -87,12 +86,12 @@ def write_checkpoint(directory: Path, user: Sequence[str], tool: Sequence[str] =
         return slots[id]
 
     for start, script in [("[/INST]", user), ("[/TOOL_RESULTS]", tool), (None, otherwise)]:
-        at = [0 if start is None else slot(token(start))]
-        ids = [token(piece) for piece in script]
-        at += map(slot, ids)
-        ids.append(SPECIALS.index("</s>"))
-        follows += zip(at, ids)
-        instead += zip(at, ids[1:])
+        said = [token(piece) for piece in script]
+        after = [0 if start is None else slot(token(start)), *map(slot, said)]
+        said.append(SPECIALS.index("</s>"))
+        follows += [(at, id, 4.0) for at, id in zip(after, said)]
+        # The second choice, for where the first is refused. Without one all other tokens would be as likely.
+        follows += [(at, id, 2.0) for at, id in zip(after, said[1:])]
     if len(slots) >= WIDTH:
         raise ValueError(f"the scripts have {len(slots)} tokens, more than the {WIDTH - 1} there is room for")
 
@@ -101,10 +100,8 @@ def write_checkpoint(directory: Path, user: Sequence[str], tool: Sequence[str] =
     embeddings, head = Matrix(vocab, WIDTH), Matrix(vocab, WIDTH)
     for id in range(vocab):
         embeddings[id, slots.get(id, 0)] = 1.0
-    # Logits of 4·√WIDTH ≈ 45 and half of that, against 0 for every other token: chances of e⁻²³ and less.
-    for wishes, weight in [(instead, 2.0), (follows, 4.0)]:
-        for at, id in wishes:
-            head[id, at] = weight
+    for at, id, weight in follows:
+        head[id, at] = weight  # A logit of 4·√WIDTH ≈ 45 or half of that, against 0 for every other token.
 
     tensors = {"tok_embeddings.weight": embeddings, "output.weight": head, "norm.weight": Matrix(WIDTH, fill=1.0)}
     for name, shape in {

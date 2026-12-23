@@ -415,16 +415,17 @@ impl Shared {
             std::mem::swap(text, &mut *lock(&self.series.text));
         }
         let (anomalies, done) = sampler.news();
-        if !watched {
-            return;
-        }
-        let frame = sampler.frame();
-        if input.page.is_some() {
+        let frame = watched.then(|| sampler.frame());
+        if watched && input.page.is_some() {
             self.tell("series", &sampler.changed());
         }
         drop(sampler);
-        anomalies.iter().for_each(|a| self.tell("anomaly", a));
-        done.iter().for_each(|r| self.tell("done", r));
+        // Whoever has come since this tick began may have a snapshot without them.
+        if watched || self.viewers.load(SeqCst) > 0 {
+            anomalies.iter().for_each(|a| self.tell("anomaly", a));
+            done.iter().for_each(|r| self.tell("done", r));
+        }
+        let Some(frame) = frame else { return };
         let ends = matches!(frame.state, EngineState::Draining | EngineState::Stopped | EngineState::Failed);
         self.frames.send_replace(json(&frame).into());
         // Again and again, for those who come to look only then.
@@ -483,12 +484,14 @@ impl Probe {
                 verdicts: of_streams,
             };
         }
-        let mut text = input.page.take().unwrap_or_default();
+        let mut text = input.page.take().unwrap_or_else(|| std::mem::take(&mut input.room));
         if every(if watched { 2 } else { 5 }) {
             text.clear();
             (self.exposition)(&mut text);
             self.series.complete(&mut text);
             input.page = Some(text);
+        } else {
+            input.room = text;
         }
         if self.profile_mem && every(60) {
             let files = self.files.iter().map(|f| host::cached_bytes(&f.path, f.range.clone())).collect();

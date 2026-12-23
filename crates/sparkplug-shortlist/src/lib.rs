@@ -7,12 +7,13 @@
 //!
 //! 1. **Screen** ([`screen`]): a cheap score for every row, with a radius the exact logit is
 //!    proven to lie within. Quantized codes, a low-rank split, exact rows for a hot tier, tiers by
-//!    token frequency, the trellis code of ADR-010 ([`trellis`]).
+//!    token frequency, the trellis code of ADR-010 ([`trellis`]). On request also a joint radius,
+//!    which bounds the errors of all rows together ([`spectral`]).
 //! 2. **Rescore and certificate** ([`verify`]): the `M` rows with the highest upper bounds are the
 //!    candidates, `M` from a ladder of 256, 1,024 and 4,096. Their logits are computed exactly.
 //!    If the best of them is above every upper bound left out, the argmax is proven; with a
-//!    bound of the normalizer, so is the token a sampler draws. Otherwise the next rung, and
-//!    after the last one the exact pass over the whole vocabulary.
+//!    bound of the normalizer ([`tail`]), so is the token a sampler draws. Otherwise the next
+//!    rung, and after the last one the exact pass over the whole vocabulary.
 //!
 //! Every path returns the token of `sparkplug_core::sampler` on the exact logits; the certificate
 //! only decides how many bytes that takes. [`synth`] makes heavy-tailed contexts to measure it on,
@@ -28,8 +29,10 @@ pub mod estimator;
 pub mod fp;
 pub mod head;
 pub mod screen;
+pub mod spectral;
 pub mod stats;
 pub mod synth;
+pub mod tail;
 pub mod trellis;
 pub mod verify;
 

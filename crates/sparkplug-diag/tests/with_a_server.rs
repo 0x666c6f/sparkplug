@@ -1,6 +1,6 @@
 //! A whole server with a very small model, over HTTP. Its own `/metrics` and its trace are enough to name an engine
 //! that hangs and one that has failed. `examine` finds the series and the kinds of spans by their names, and this
-//! notices when one of them is called something else.
+//! notices when one of them is called something else, or when the two say different things of the same steps.
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use sparkplug_core::backend::KernelCall;
 use sparkplug_core::engine::{Engine, EngineConfig, EngineParts, HeadConfig, RouterConfig};
 use sparkplug_core::reference::ReferenceBackend;
+use sparkplug_core::telemetry::DraftSource;
 use sparkplug_core::testing::{Gate, InterposedBackend};
 use sparkplug_core::{Health, HostStatePool, ModelArch, PoolConfig, RecipeId};
 use sparkplug_diag::{part, read, trace, write, Meta, Part, Reason, Redactor, Report};
@@ -19,12 +20,12 @@ use sparkplug_format::{MemStore, Tekken};
 use sparkplug_server::{AppState, ServerConfig};
 
 const WORDS: &str = "what somebody asked";
+const SHORT: &str = r#""max_tokens": 6"#;
 /// What a caller sends that has a trace of its own. A server may note it before the engine has the request.
 const CALLER: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
 /// Nothing here takes so long, unless it hangs where it should not.
 const LONG: Duration = Duration::from_secs(60);
 
-/// It works on one request at a time.
 struct Server {
     engine: Arc<Engine>,
     addr: SocketAddr,
@@ -37,14 +38,15 @@ struct Server {
     _runtime: tokio::runtime::Runtime,
 }
 
-fn server() -> Server {
+/// It works on so many requests at a time.
+fn server(slots: u32) -> Server {
     let dir = tempfile::tempdir().unwrap();
     let (_, artifact) = sparkplug_format::fixture::build_artifact(dir.path(), 7, RecipeId::W25_INT4_MXFP8).unwrap();
     let weights = Arc::new(MemStore::from_bytes(&std::fs::read(artifact.output).unwrap()).unwrap());
     let tokenizer = Arc::new(Tekken::from_store(weights.as_ref()).unwrap());
     let arch = sparkplug_models::arch_from_store(weights.as_ref(), &RouterConfig::default()).unwrap();
     let mut reference = ReferenceBackend::new();
-    let pool = PoolConfig { slots: 1, capacity_tokens: 1024, checkpoint_budget: 8 << 20, turn_keep: 4 };
+    let pool = PoolConfig { slots, capacity_tokens: 1024, checkpoint_budget: 8 << 20, turn_keep: 4 };
     let pool = HostStatePool::new(arch.state_geometry(), pool, &mut reference).unwrap();
 
     let (hold, fail) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
@@ -56,7 +58,7 @@ fn server() -> Server {
         .fail_on(Box::new(move |call| begins(call) && fails.load(SeqCst)));
     let gate = backend.gate.clone();
     let head = HeadConfig { screen: false, ..Default::default() };
-    let cfg = EngineConfig { max_context: 1024, max_concurrency: 1, queue_capacity: 8, default_k: 0, head, ..Default::default() };
+    let cfg = EngineConfig { max_context: 1024, max_concurrency: slots, queue_capacity: 8, default_k: 0, head, ..Default::default() };
     let engine = Arc::new(Engine::open(cfg, EngineParts { arch, weights, backend: Box::new(backend), pool: Box::new(pool) }).unwrap());
 
     let state = AppState::new(engine.clone(), tokenizer, ServerConfig::default());
@@ -89,10 +91,22 @@ fn http(addr: SocketAddr, what: &str, body: &str) -> String {
 
 impl Server {
     /// Each time something else: of a prompt that comes again nothing is left to compute.
-    fn ask(&self) -> JoinHandle<String> {
+    fn ask_for(&self, options: &str) -> JoinHandle<String> {
         let (addr, n) = (self.addr, self.asked.fetch_add(1, SeqCst));
-        let body = format!(r#"{{"model": "nemochonk-nano", "messages": [{{"role": "user", "content": "{n} {WORDS}"}}], "max_tokens": 6, "temperature": 0}}"#);
+        let body = format!(r#"{{"model": "nemochonk-nano", "messages": [{{"role": "user", "content": "{n} {WORDS}"}}], "temperature": 0, {options}}}"#);
         spawn(move || http(addr, "POST /v1/chat/completions", &body))
+    }
+
+    /// Two requests: the first one is held at its prompt until the gate opens, and the second one waits behind it.
+    fn ask_for_both(&self, first: &str, second: &str) -> [JoinHandle<String>; 2] {
+        self.hold.store(true, SeqCst);
+        let first = self.ask_for(first);
+        let gate = self.gate.clone();
+        let held = spawn(move || gate.wait_paused());
+        until("it is held", || held.is_finished());
+        let second = self.ask_for(second);
+        until("one waits", || self.engine.stats().queued == 1);
+        [first, second]
     }
 
     /// What a bundle says that is made in so many seconds.
@@ -120,6 +134,11 @@ fn wrong(report: &Report) -> Vec<&str> {
     report.findings.iter().map(|f| f.kind.as_str()).filter(|k| !matches!(*k, "step_slow" | "step_stall" | "trace_gap")).collect()
 }
 
+fn ok(answer: JoinHandle<String>) {
+    let answer = answer.join().unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+}
+
 fn until(what: &str, done: impl Fn() -> bool) {
     let begin = Instant::now();
     while !done() {
@@ -130,12 +149,8 @@ fn until(what: &str, done: impl Fn() -> bool) {
 
 #[test]
 fn a_server_that_hangs_and_one_that_has_failed() {
-    let s = server();
-    let ok = |answer: JoinHandle<String>| {
-        let answer = answer.join().unwrap();
-        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
-    };
-    ok(s.ask());
+    let s = server(1);
+    ok(s.ask_for(SHORT));
     until("it has nothing to do", || s.engine.health() == Health::Ready);
     // `examine` has to know of every kind whether the engine itself writes it: only that says that it is alive.
     let text = String::from_utf8(trace(s.engine.telemetry(), &[]).bytes).unwrap();
@@ -151,13 +166,7 @@ fn a_server_that_hangs_and_one_that_has_failed() {
     }
 
     // It hangs in one request, and another one waits.
-    s.hold.store(true, SeqCst);
-    let first = s.ask();
-    let gate = s.gate.clone();
-    let held = spawn(move || gate.wait_paused());
-    until("it is held", || held.is_finished());
-    let second = s.ask();
-    until("one waits", || s.engine.stats().queued == 1);
+    let both = s.ask_for_both(SHORT, SHORT);
     assert_eq!(wrong(&s.report(0, Reason::Asked)), [""; 0]);
     let report = s.report(34, Reason::Asked);
     assert_eq!(wrong(&report), ["engine_stuck"]);
@@ -165,13 +174,33 @@ fn a_server_that_hangs_and_one_that_has_failed() {
     let text = &report.findings[0].text;
     assert!(text.starts_with("no sign of the engine for 3") && text.ends_with(" s, and a request is active"), "{text}");
     s.gate.release();
-    ok(first);
-    ok(second);
+    both.into_iter().for_each(ok);
 
     s.fail.store(true, SeqCst);
-    let answer = s.ask().join().unwrap();
+    let answer = s.ask_for(SHORT).join().unwrap();
     assert!(answer.starts_with("HTTP/1.1 500 "), "{answer}");
     let report = s.report(0, Reason::Fault { message: "the device does not answer".into() });
     assert_eq!(wrong(&report), ["engine_failed", "request_failed"]);
     assert_eq!(report.state.as_deref(), Some("failed"));
+}
+
+/// Two clients ask for drafts, one for two and the other for one. They take their steps in one program, and its
+/// windows have rows for two.
+#[test]
+fn a_report_has_the_shapes_of_the_metrics() {
+    let s = server(2);
+    let drafts = |k: u8| format!(r#""max_tokens": 24, "ignore_eos": true, "x_mtp_k": {k}"#);
+    let both = s.ask_for_both(&drafts(2), &drafts(1));
+    s.gate.release();
+    both.into_iter().for_each(ok);
+    let by_shape = s.engine.telemetry().steps_by_shape();
+    let together = by_shape.iter().find(|b| (b.streams, b.k, b.source) == (2, 2, DraftSource::Mtp)).unwrap_or_else(|| panic!("{by_shape:?}"));
+    assert!(together.drafted[0] > together.drafted[1] && together.drafted[1] > 0, "two drafts for the one and one for the other: {together:?}");
+
+    let page = http(s.addr, "GET /metrics", "");
+    let labels = |l| Some(str::strip_prefix(l, "sparkplug_decode_step_by_shape_seconds_count{")?.split_once('}')?.0.to_string());
+    let of_the_metrics: BTreeSet<String> = page.lines().filter_map(labels).collect();
+    let steps = s.report(0, Reason::Asked).steps;
+    let of_the_report: BTreeSet<String> = steps.iter().map(|r| format!("streams=\"{}\",k=\"{}\",source=\"{}\"", r.streams, r.k, r.source)).collect();
+    assert_eq!(of_the_report, of_the_metrics);
 }

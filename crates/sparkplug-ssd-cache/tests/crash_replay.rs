@@ -14,6 +14,8 @@
 //!
 //! - the index holds exactly what was acknowledged and not deleted since;
 //! - a lookup finds exactly what those entries imply, and a restore delivers the exact bytes;
+//! - a restore that comes to a damaged record ends at the restore point before it, and what goes for it is
+//!   that record, what hangs from it, and nothing else. A read that fails once costs nothing;
 //! - every allocated byte of the log is accounted for, within the budget, and what was evicted was
 //!   used less recently than everything that stayed;
 //! - a power cut *now* that loses every unsynced byte and directory operation reopens to the same
@@ -30,7 +32,7 @@
 //!
 //! A history is a function of its seed, but for one race: a restore that finds damage wakes the
 //! writer before it lets go of the path, so the damage is deleted in one step or in two, and what
-//! comes after may differ. On a busy machine that was one history in 20,000.
+//! comes after may differ. On a busy machine that was one history in 400.
 //!
 //! A failure prints the seed and what was done; `SPARKPLUG_SSD_SEED=n` runs that history alone,
 //! `SPARKPLUG_SSD_HISTORIES=n` runs more of them.
@@ -42,10 +44,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use sparkplug_ssd_cache::format::{segment_file_name, RECORD_HEADER_BYTES};
-use sparkplug_ssd_cache::key::{chain, child_key, key_of};
+use sparkplug_ssd_cache::key::{chain, key_of};
 use sparkplug_ssd_cache::sim::{CrashImage, DirOps, Fault, OpKind, SimFs, Unsynced};
-use sparkplug_ssd_cache::testing::{audit_except, exact, fill_payload, prompt, replay_histories, restore, spill, Collected, Rng};
-use sparkplug_ssd_cache::vfs::Vfs;
+use sparkplug_ssd_cache::testing::{
+    audit_except, exact, exact_up_to, expected, fill_payload, prompt, replay_histories, restore, spill, without, Collected, Outcome, Rng,
+};
+use sparkplug_ssd_cache::vfs::{OpenOpts, VFile, Vfs};
 use sparkplug_ssd_cache::{
     Entry, IoMode, Key, Kind, Namespace, NamespaceBuilder, Observer, OpenReport, Restore, RestoreError, SsdCacheConfig, SsdCacheError, SsdPrefixCache,
 };
@@ -157,8 +161,11 @@ struct Tally {
     /// Those to where a prompt ended, off the grid.
     restored_ends: AtomicU64,
     held_restores: AtomicU64,
+    /// Restores that lost a record and went on from an earlier restore point, and those that had none left.
+    shortened_restores: AtomicU64,
     damaged_restores: AtomicU64,
-    unreadable_restores: AtomicU64,
+    /// Restores of which a read failed, once.
+    retried_restores: AtomicU64,
     other_builds: AtomicU64,
     failed_opens: AtomicU64,
     write_failures: AtomicU64,
@@ -180,8 +187,9 @@ struct Held {
     restore: Restore,
     tokens: Vec<u32>,
     path: Vec<Key>,
-    /// Another restore could not read a part of the path, and the store dropped it.
-    dropped: bool,
+    /// The records it is going to read, and the files they are in. What is deleted meanwhile can be read as long as
+    /// nobody punches it, also in a file that was unlinked.
+    records: Vec<(Entry, Arc<dyn VFile>)>,
 }
 
 struct History<'a> {
@@ -199,8 +207,14 @@ struct History<'a> {
     /// The parent of every node any conversation of this history has.
     parents: HashMap<Key, Key>,
     held: Vec<Held>,
-    /// Records the test flipped a bit of. A later record of the same node is intact again.
-    damaged: Records,
+    /// Records the test flipped a bit of, or a sector of which has gone bad, by number: a later record of
+    /// the same node is intact again.
+    damaged: HashSet<u64>,
+    /// Those of them with the bad sector.
+    unreadable: HashSet<u64>,
+    /// Damaged records that a restore has come to since the last open. They are entries until their deletion
+    /// is recorded, and no lookup finds them.
+    found: Vec<Entry>,
     /// A transaction was abandoned without a word: its bytes are neither live nor dead.
     orphan_txn: bool,
     /// Somebody else has taken all the room there was.
@@ -210,14 +224,17 @@ struct History<'a> {
     /// The filesystem was full at the last open. The manifest may hold no storage then, and as long as there is
     /// none a deletion waits.
     opened_full: bool,
-    /// A restore since then found a record that it could not read or that was damaged.
-    found_bad: bool,
     /// Something else than that may have stopped the writing since the last open, or this store cannot hold
     /// storage for its manifest.
     may_stop: bool,
     next_seed: u64,
     log: String,
     tally: &'a Tally,
+}
+
+/// The log segment a record is in.
+fn segment_path(e: &Entry) -> PathBuf {
+    root().join(ns("live").dir_name()).join(segment_file_name(e.loc.segment))
 }
 
 /// The entries of the store as records.
@@ -242,16 +259,9 @@ fn path_to(root: Key, tokens: &[u32]) -> Vec<Key> {
     path
 }
 
-/// What a lookup has to find, from the entries alone: every position is tried, from the limit down.
-fn deepest(cache: &SsdPrefixCache, tokens: &[u32], floor: u64, limit: u64, min_gain: u64) -> Option<u64> {
-    let have = records(&cache.entries());
-    let grid: Vec<Key> = chain(cache.root(), tokens, STRIDE as usize).collect();
-    let whole = grid.iter().take_while(|k| have.contains(&(Kind::Kv, **k))).count();
-    (floor + 1..=limit).rev().filter(|&p| p >= floor + min_gain || p == limit).find(|&p| {
-        let above = (p - 1) as usize / STRIDE as usize;
-        let key = || child_key(&if above == 0 { cache.root() } else { grid[above - 1] }, &tokens[above * STRIDE as usize..p as usize]);
-        above <= whole && [Kind::Kv, Kind::Checkpoint].map(|kind| have.contains(&(kind, key()))) == [true, true]
-    })
+/// Whether a record is of the path of `tokens`, or of a prompt that ended on the way.
+fn is_of(root: Key, e: &Entry, tokens: &[u32]) -> bool {
+    tokens.get(..e.position as usize).is_some_and(|start| key_of(root, start, STRIDE as usize) == e.key)
 }
 
 impl<'a> History<'a> {
@@ -274,12 +284,13 @@ impl<'a> History<'a> {
             prompts: vec![],
             parents: HashMap::new(),
             held: vec![],
-            damaged: Records::new(),
+            damaged: HashSet::new(),
+            unreadable: HashSet::new(),
+            found: vec![],
             orphan_txn: false,
             full: false,
             resumed: false,
             opened_full: false,
-            found_bad: false,
             may_stop: false,
             next_seed: seed.wrapping_mul(1000) + 100,
             log: String::new(),
@@ -412,7 +423,7 @@ impl<'a> History<'a> {
     }
 
     fn audit(&self, cache: &SsdPrefixCache) -> Checked {
-        audit_except(cache, |e| self.damaged.contains(&(e.kind, e.key))).map(drop)
+        audit_except(cache, |e| self.damaged.contains(&e.seq)).map(drop)
     }
 
     /// A process of another build runs on the same directory and leaves a conversation behind.
@@ -443,7 +454,7 @@ impl<'a> History<'a> {
             56..=66 => self.hold(),
             67..=77 => self.let_go()?,
             78..=81 => self.abandon(),
-            82..=85 => self.damage(),
+            82..=85 => self.damage(None),
             86..=88 => self.break_the_drive(),
             89..=93 => self.restart()?,
             _ => {
@@ -557,53 +568,85 @@ impl<'a> History<'a> {
 
     fn look_up(&mut self) -> Checked {
         let Some(tokens) = self.some_prompt() else { return Ok(()) };
+        if self.rng.one_in(6) {
+            self.damage(Some(&tokens));
+        }
         let limit = tokens.len() as u64 - 1;
         let floor = if self.rng.one_in(3) { self.rng.below(limit + 1) } else { 0 };
         let min_gain = *self.rng.pick(&[1, STRIDE, 2 * STRIDE]);
         let cache = self.cache();
-        let want = deepest(&cache, &tokens, floor, limit, min_gain);
-        note!(self, "a prompt of {} tokens with {floor} in RAM: {want:?} on the SSD", tokens.len());
-        // Whether a record the restore reads is one the test damaged.
-        let mut bad = records(&cache.entries());
-        bad.retain(|r| self.damaged.contains(r) && cache.read(r.0, &r.1).is_err());
-        let reads_damage = want.is_some_and(|want| {
-            let path = path_to(cache.root(), &tokens[..want as usize]);
-            bad.contains(&(Kind::Checkpoint, path[path.len() - 1])) || path[(floor / STRIDE) as usize..].iter().any(|k| bad.contains(&(Kind::Kv, *k)))
-        });
-        let unreadable = self.rng.one_in(10);
-        if unreadable {
+        let before = without(cache.root(), &cache.entries(), &self.found);
+        let want = expected(&cache, &before, &tokens, (floor, limit, min_gain), |e| self.damaged.contains(&e.seq));
+        note!(self, "a prompt of {} tokens with {floor} in RAM: {:?} on the SSD, after {} damaged records", tokens.len(), want.position, want.lost.len());
+        // An error that passes costs nothing. (Next to a bad sector it may hit a neighbour that failed with it: a
+        // record that fails twice in a row is given up.)
+        let flaky = self.rng.one_in(10) && !before.iter().any(|e| self.unreadable.contains(&e.seq) && is_of(cache.root(), e, &tokens));
+        if flaky {
             let nth = self.rng.below(3);
             self.sim.inject(Fault { kind: OpKind::Read, path_contains: "seg-".into(), nth, error: std::io::ErrorKind::Other });
         }
-        // A bad record is an entry until its deletion is recorded, and no lookup finds it.
-        let hidden = self.opened_full && self.found_bad;
         let got = restore(&cache, &tokens, floor, limit, min_gain);
-        let unreadable = unreadable && !self.sim.forget_faults(OpKind::Read);
-        self.found_bad |= matches!(got, Some(Err(_)));
+        if flaky && !self.sim.forget_faults(OpKind::Read) {
+            note!(self, "a read of it failed, once");
+            count(&self.tally.retried_restores);
+        }
         match got {
-            None => ensure!(want.is_none() || hidden, "a lookup missed the restore point at {want:?}"),
-            Some(Ok(_)) if unreadable => return Err("a restore did not notice that a read failed".into()),
-            Some(Err(RestoreError::Io(_))) if unreadable => {
-                note!(self, "a read of it fails");
-                count(&self.tally.unreadable_restores);
-                let path: HashSet<Key> = path_to(cache.root(), &tokens[..want.unwrap_or(0) as usize]).into_iter().collect();
-                for held in &mut self.held {
-                    held.dropped |= held.path.iter().any(|k| path.contains(k));
+            None => ensure!(want.position.is_none() && want.lost.is_empty(), "a lookup missed the restore point at {:?}", want.position),
+            Some(got) => {
+                if let Ok((position, _)) = &got {
+                    count(&self.tally.restores);
+                    self.tally.restored_ends.fetch_add((position % STRIDE != 0) as u64, Ordering::Relaxed);
+                }
+                self.came_to(&want, &tokens, floor, got)?;
+            }
+        }
+        let lost = want.lost;
+        self.it_goes_and_nothing_else(before, lost)
+    }
+
+    /// Whether a restore came to what it had to come to.
+    fn came_to(&self, want: &Outcome, tokens: &[u32], floor: u64, got: Result<(u64, Collected), RestoreError>) -> Checked {
+        let cache = self.cache();
+        // The writer deletes what a restore finds damaged while that goes on, and this run may end there: every
+        // read after that fails. What was delivered is right all the same.
+        let ended = self.sim.has_crashed() && !want.lost.is_empty();
+        match got {
+            Ok((position, got)) => {
+                ensure!(ended || want.position == Some(position), "a restore to {position}, expected {:?}", want.position);
+                if want.lost.is_empty() {
+                    exact(&cache, tokens, floor, position, &got)?;
+                } else {
+                    exact_up_to(&cache, tokens, floor, position, &got)?;
+                    count(&self.tally.shortened_restores);
                 }
             }
-            Some(Ok((position, got))) => {
-                ensure!(want == Some(position) || (hidden && Some(position) < want), "a restore to {position}, expected {want:?}");
-                ensure!(!reads_damage || hidden, "a restore to {position} read a damaged record and did not notice");
-                exact(&cache, &tokens, floor, position, &got)?;
-                count(&self.tally.restores);
-                self.tally.restored_ends.fetch_add((position % STRIDE != 0) as u64, Ordering::Relaxed);
-            }
-            Some(Err(e)) => {
-                ensure!(reads_damage || hidden, "a restore over intact records failed: {e}");
-                ensure!(matches!(e, RestoreError::Corrupt { .. }), "damage was reported as {e}");
+            Err(e) => {
+                ensure!(ended || want.position.is_none(), "a restore failed that had {:?} left: {e}", want.position);
+                let first = want.lost.first().ok_or_else(|| format!("a restore over intact records failed: {e}"))?;
+                let place = format!("{} at position {}: ", first.kind.name(), first.position);
+                ensure!(!matches!(e, RestoreError::Sink(_)) && e.to_string().contains(&place), "the first record lost was the {place}{e}");
                 count(&self.tally.damaged_restores);
             }
         }
+        Ok(())
+    }
+
+    /// The records `lost` were found to be damaged. They go, with what hangs from them, and of what was there
+    /// `before` nothing else.
+    fn it_goes_and_nothing_else(&mut self, before: Vec<Entry>, lost: Vec<Entry>) -> Checked {
+        let cache = self.cache();
+        ensure!(cache.flush(WAIT), "the writer does not answer");
+        if self.sim.has_crashed() {
+            return Ok(());
+        }
+        let entries = cache.entries();
+        let there: HashSet<u64> = entries.iter().map(|e| e.seq).collect();
+        let gone: Vec<Entry> = without(cache.root(), &before, &lost).into_iter().filter(|e| !there.contains(&e.seq)).collect();
+        ensure!(gone.is_empty(), "with {} damaged records went {} that had nothing to do with them: {gone:?}", lost.len(), gone.len());
+        self.found.extend(lost);
+        // Where a deletion cannot be recorded for want of room, it waits.
+        ensure!(self.opened_full || self.found.iter().all(|e| !there.contains(&e.seq)), "a damaged record is still there");
+        self.found.retain(|e| there.contains(&e.seq));
         Ok(())
     }
 
@@ -616,7 +659,11 @@ impl<'a> History<'a> {
         if let Some(restore) = cache.find(&tokens, 0, tokens.len() as u64 - 1, 1) {
             note!(self, "holding the restore point at {}", restore.position());
             let path = path_to(cache.root(), &tokens[..restore.position() as usize]);
-            self.held.push(Held { restore, tokens, path, dropped: false });
+            let mut records = cache.entries();
+            records.retain(|e| if e.kind == Kind::Kv { path.contains(&e.key) } else { path.last() == Some(&e.key) });
+            let file = |e: &Entry| self.sim.open(&segment_path(e), OpenOpts::READ).expect("a live record's log segment exists");
+            let records = records.into_iter().map(|e| (e.clone(), file(&e))).collect();
+            self.held.push(Held { restore, tokens, path, records });
         }
     }
 
@@ -626,26 +673,30 @@ impl<'a> History<'a> {
             return Ok(());
         }
         let i = self.rng.below(self.held.len() as u64) as usize;
-        let Held { restore, tokens, path, dropped } = self.held.swap_remove(i);
+        let Held { restore, tokens, records, .. } = self.held.swap_remove(i);
         let position = restore.position();
         if self.rng.one_in(3) {
             note!(self, "giving up the restore point at {position}");
             return Ok(());
         }
         note!(self, "reading the held restore point at {position}");
+        let cache = self.cache();
+        let before = without(cache.root(), &cache.entries(), &self.found);
+        // It sets out for what it found then. Meanwhile a record of that may have been damaged, or another restore came
+        // to a damaged one, and the writer deleted what hung from it and what led to nothing else.
+        let known: Vec<Entry> = before.iter().chain(records.iter().map(|(e, _)| e)).cloned().collect();
+        let punched = |e: &Entry| {
+            let mut magic = [0; 8];
+            records.iter().any(|(r, file)| r.seq == e.seq && (file.read_at(e.loc.offset, &mut magic).is_err() || magic == [0; 8]))
+        };
+        let want = expected(&cache, &known, &tokens, (0, position, 1), |e| self.damaged.contains(&e.seq) || punched(e));
         let mut sink = Collected::default();
-        match restore.run(&tokens, &mut sink) {
-            Ok(()) => {
-                exact(&self.cache(), &tokens, 0, position, &sink)?;
-                count(&self.tally.held_restores);
-            }
-            Err(e) => {
-                self.found_bad = true;
-                let damaged = path.iter().any(|k| self.damaged.contains(&(Kind::Kv, *k)) || self.damaged.contains(&(Kind::Checkpoint, *k)));
-                ensure!(damaged || dropped, "a held restore point went away: {e}");
-            }
-        }
-        Ok(())
+        let got = restore.run(&tokens, &mut sink).map(|at| (at, sink));
+        count(&self.tally.held_restores);
+        self.came_to(&want, &tokens, 0, got)?;
+        let there: HashSet<u64> = before.iter().map(|e| e.seq).collect();
+        let lost = want.lost.into_iter().filter(|e| there.contains(&e.seq)).collect();
+        self.it_goes_and_nothing_else(before, lost)
     }
 
     /// A transaction whose owner aborts it half-way, or vanishes.
@@ -663,26 +714,35 @@ impl<'a> History<'a> {
         }
     }
 
-    /// One bit of one record rots.
-    fn damage(&mut self) {
+    /// One bit of one record rots, or the drive cannot read one of its sectors any more: of any record, or of
+    /// one that belongs to `prompt`.
+    fn damage(&mut self, prompt: Option<&[u32]>) {
         let cache = self.cache();
         let entries = cache.entries();
+        let of_prompt = |e: &Entry| prompt.is_none_or(|tokens| is_of(cache.root(), e, tokens));
         // One flip per record: a second one of the same bit would heal it. And not in the order of
         // a hash map: a history is a function of its seed.
-        let mut entries: Vec<&Entry> = entries.iter().filter(|e| !self.damaged.contains(&(e.kind, e.key))).collect();
+        let mut entries: Vec<&Entry> = entries.iter().filter(|e| !self.damaged.contains(&e.seq) && of_prompt(e)).collect();
         entries.sort_by_key(|e| (e.key, e.kind));
         if entries.is_empty() {
             return;
         }
         let e = *self.rng.pick(&entries);
-        let covered = RECORD_HEADER_BYTES as u64 + cache.layout().payload_bytes(e.kind);
-        let at = e.loc.offset + self.rng.below(covered);
-        let path = root().join(ns("live").dir_name()).join(segment_file_name(e.loc.segment));
-        let mut bytes = self.sim.read_file(&path).expect("a live record's log segment exists");
-        bytes[at as usize] ^= 1 << self.rng.below(8);
-        self.sim.overwrite(&path, bytes);
-        note!(self, "a bit of the {} at {} rots", e.kind.name(), e.position);
-        self.damaged.insert((e.kind, e.key));
+        let path = segment_path(e);
+        if self.rng.one_in(3) {
+            let at = e.loc.offset + self.rng.below(e.loc.stored_bytes);
+            self.sim.spoil(&path, at..at + 1, std::io::ErrorKind::Other);
+            note!(self, "a sector of the {} at {} goes bad", e.kind.name(), e.position);
+            self.unreadable.insert(e.seq);
+        } else {
+            let covered = RECORD_HEADER_BYTES as u64 + cache.layout().payload_bytes(e.kind);
+            let at = e.loc.offset + self.rng.below(covered);
+            let mut bytes = self.sim.read_file(&path).expect("a live record's log segment exists");
+            bytes[at as usize] ^= 1 << self.rng.below(8);
+            self.sim.overwrite(&path, bytes);
+            note!(self, "a bit of the {} at {} rots", e.kind.name(), e.position);
+        }
+        self.damaged.insert(e.seq);
     }
 
     /// Somebody else takes all the room there is, or gives it back.
@@ -819,7 +879,8 @@ impl<'a> History<'a> {
                     if self.full && self.resumed {
                         count(&self.tally.opened_when_full);
                     }
-                    (self.opened_full, self.found_bad) = (self.full, false);
+                    self.opened_full = self.full;
+                    self.found.clear();
                     self.may_stop = fired || !self.punch || self.cfg.manifest_slack_bytes < ROOM;
                     return Ok((cache, report, clean));
                 }
@@ -845,7 +906,13 @@ impl<'a> History<'a> {
         self.is_there(&cache, &self.acks, "after opening")?;
         // More than was acknowledged may be there: a commit the crash hid from its author, or a
         // deletion that never became durable.
-        *self.acks.0.lock().unwrap() = records(&cache.entries());
+        let entries = cache.entries();
+        *self.acks.0.lock().unwrap() = records(&entries);
+        // New records get the numbers from this one on, also those the last run had given: an empty store starts
+        // from one again.
+        let next = cache.mark();
+        self.damaged.retain(|&seq| seq < next);
+        self.unreadable.retain(|&seq| seq < next);
         self.cache = Some(cache);
         Ok(())
     }
@@ -983,7 +1050,8 @@ fn random_histories_lose_nothing_that_was_acknowledged() {
     let t = &tally;
     eprintln!(
         "{histories} histories, {} steps: {} restarts, {} crashes and {} while opening ({} of them kills), {} openings swept, {} opens failed by a read, \
-         {} spills that evicted, {} restores ({} of them to where a prompt ended) and {} held ones, {} restores refused over damage and {} over a failed read, \
+         {} spills that evicted, {} restores ({} of them to where a prompt ended) and {} held ones, {} restores that damage shortened and {} that it left \
+         nothing for, {} with a read that failed once, \
          {} runs of another build in between, {} runs that ended with writing stopped, {} times a full filesystem, on which {} restore points were saved, \
          {} openings went on with the old manifest and {} found no room",
         n(&t.steps),
@@ -997,8 +1065,9 @@ fn random_histories_lose_nothing_that_was_acknowledged() {
         n(&t.restores),
         n(&t.restored_ends),
         n(&t.held_restores),
+        n(&t.shortened_restores),
         n(&t.damaged_restores),
-        n(&t.unreadable_restores),
+        n(&t.retried_restores),
         n(&t.other_builds),
         n(&t.write_failures),
         n(&t.fillings),
@@ -1018,8 +1087,9 @@ fn random_histories_lose_nothing_that_was_acknowledged() {
             ("restores", &t.restores, histories),
             ("restores to where a prompt ended", &t.restored_ends, histories / 4),
             ("held restores", &t.held_restores, histories / 4),
-            ("restores refused over damage", &t.damaged_restores, histories / 20),
-            ("restores refused over a failed read", &t.unreadable_restores, histories / 20),
+            ("restores that damage shortened", &t.shortened_restores, histories / 20),
+            ("restores that damage left nothing for", &t.damaged_restores, histories / 20),
+            ("restores with a read that failed once", &t.retried_restores, histories / 20),
             ("runs of another build", &t.other_builds, histories / 4),
             ("runs that ended with writing stopped", &t.write_failures, histories / 10),
             ("times a full filesystem", &t.fillings, histories / 4),

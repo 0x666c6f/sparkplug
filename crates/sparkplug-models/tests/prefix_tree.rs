@@ -263,6 +263,9 @@ fn a_conversation_the_tier_has_does_not_wait_for_another_prompt_to_be_read() {
 
 /// Two requests arrive together and begin alike. One that drafts does not wait until another at K = 0 has read that:
 /// the drafter's rows would not be there. The other way round one waits, and starts behind it.
+///
+/// Both arrive while the engine reads a third prompt. If neither waits, one more pass reads the two of them whole. If
+/// one waits, a pass reads what they share, and the next one the rest of both.
 #[test]
 fn a_request_that_drafts_does_not_wait_for_one_at_k_0() {
     // Behind the pass of the third prompt: one over both, or one to where they part and one over the rest of both.

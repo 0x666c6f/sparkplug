@@ -65,7 +65,7 @@ All notable changes to this project are documented in this file. The format is b
 
 - When its memory is full, the prefix cache keeps longest what the next request with the same beginning resumes from: the
   points where requests have parted from a cached conversation go after its regular checkpoints, and the deepest
-  checkpoint before the end of a conversation goes last.
+  checkpoint before the end of its last prompt goes last.
 - `--host-drafter off|hybrid` is now `--drafter mtp|hybrid`. The old flag still works. The variable is now
   `SPARKPLUG_DRAFTER`, and the key in a configuration file `drafter`.
 - `--k-policy auto` plans the steps of all requests together: which of them share a step, and how many drafts it checks.
@@ -119,6 +119,13 @@ All notable changes to this project are documented in this file. The format is b
   the kernel alone.
 - The files derived from spark.cu carry its copyright and licence at their head, and NOTICE lists them. It also names the
   projects whose prompts, tokens, numbers and file formats sparkplug reproduces.
+- `AsyncStream.close()` of the Python client gives up a request that has no answer yet: while it connects, while it waits
+  for the server, and in the pause before it asks a full one again. It had no effect before the answer began. The client
+  went on asking, and whoever read the stream waited for that and could get an error for a stream that was closed.
+- An `AsyncStream` of the Python client that two tasks begin at the same time is one request. It was sent twice, and the
+  server wrote an answer that nobody read.
+- A second thread that reads a `Stream` of the Python client at the same time gets a `RuntimeError`, as a second task
+  does. The two had got parts of each other's pieces.
 
 ## [0.1.0] - 2026-12-22
 

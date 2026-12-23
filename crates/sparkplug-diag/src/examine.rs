@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::Value;
+use sparkplug_core::telemetry::DraftSource;
 
 use crate::{part, Bundle, Reason};
 
@@ -404,10 +405,12 @@ impl<'b> Case<'b> {
     }
 }
 
-/// Steps that can be compared with each other.
+/// Steps that can be compared with each other. `/metrics` and the live page tell them apart in the same way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Shape {
     pub streams: u32,
+    /// The drafts that the windows of the program have rows for: the time goes by them. A stream may have fewer of its
+    /// own, or none, and takes as long.
     pub k: u32,
     /// Where the drafts come from: `none`, `mtp`, `lookup`, `prediction` or `forced`.
     pub source: &'static str,
@@ -423,7 +426,7 @@ impl std::fmt::Display for Shape {
     }
 }
 
-/// One step of the engine, for all streams that were in it.
+/// One step of the engine, for all streams that were in it with drafts from the same source.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Step {
     start: u64,
@@ -599,44 +602,43 @@ impl Trace {
         // The first step of a graph builds it.
         let mut graphs = HashSet::new();
         let first: HashSet<u64> = self.steps.iter().filter(|s| graphs.insert(s.graph)).map(|s| s.start).collect();
-        let (mut n, mut worst) = (0, None);
+        // A program whose streams have drafts from several sources is a step of each of these shapes.
+        let (mut stalled, mut worst) = (HashSet::new(), None);
         for (shape, steps) in self.by_shape().into_iter().filter(|(_, steps)| steps.len() >= FEW) {
             let usual = quantile(steps.iter().map(|s| s.us), 0.5);
             for s in steps.iter().filter(|s| s.us > usual.saturating_mul(3) && !first.contains(&s.start)) {
-                n += 1;
+                stalled.insert(s.start);
                 if worst.is_none_or(|(_, longest, _)| s.us > longest) {
                     worst = Some((shape, s.us, usual));
                 }
             }
         }
-        worst.map(|(shape, longest, usual)| (n, shape, longest, usual))
+        worst.map(|(shape, longest, usual)| (stalled.len() as u64, shape, longest, usual))
     }
 }
 
 /// The span of one stream in a step.
 fn step(v: &Value, start: u64, us: u64) -> Step {
     let field = |name: &str| v[name].as_u64().unwrap_or(0).min(u16::MAX.into()) as u32;
-    let (k, rows, accepted) = (field("k"), field("rows"), field("n_acc"));
+    // `k` counts the drafts of this stream, and the window may have rows for more of them.
+    let (k, rows) = (field("k"), field("rows"));
+    let window = rows.saturating_sub(1);
     // An older trace does not name the source. Without a drafter, further rows are drafts of the host.
-    let source = match v["source"].as_str() {
-        Some("mtp") => "mtp",
-        Some("forced") => "forced",
-        Some("lookup") => "lookup",
-        Some("prediction") => "prediction",
-        Some("none") => "none",
-        _ if k > 0 => "mtp",
-        _ if rows > 1 => "lookup",
-        _ => "none",
+    let (source, drafted) = match DraftSource::ALL.map(DraftSource::name).into_iter().find(|name| v["source"] == *name) {
+        Some(name) => (name, k),
+        None if k > 0 => ("mtp", k),
+        None if window > 0 => ("lookup", window),
+        None => ("none", 0),
     };
     Step {
         start,
         us,
-        shape: Shape { streams: field("batch"), k, source },
+        shape: Shape { streams: field("batch"), k: window, source },
         graph: (field("graph_batch"), rows),
         seen: 1,
         tokens: field("n_emit").max(1),
-        drafted: if k > 0 { k } else { rows.saturating_sub(1) },
-        accepted,
+        drafted,
+        accepted: field("n_acc").min(drafted),
     }
 }
 

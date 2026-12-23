@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -200,9 +200,12 @@ counters! {
     lookups,
     /// Walks that found a restore point worth restoring from.
     lookup_hits,
-    /// Restores that delivered every record.
+    /// Restores that delivered a restore point, every record of it verified.
     restores,
-    /// Restores abandoned because a record failed a check or a read failed.
+    /// Those of them that lost a record on the way and delivered an earlier restore point than the
+    /// lookup had found.
+    shortened_restores,
+    /// Restores that delivered none.
     restore_failures,
     restored_strips,
     restored_bytes,
@@ -212,7 +215,7 @@ counters! {
     spilled_bytes,
     txns_committed,
     /// Transactions that did not commit: aborted by the caller, refused for want of room, left
-    /// without a parent by an eviction, malformed, or stopped by a write error.
+    /// without a parent by an eviction or a damaged record, malformed, or stopped by a write error.
     txns_aborted,
     /// Transactions refused because no room could be made for them within the budget and above
     /// the free-space reserve.
@@ -222,8 +225,11 @@ counters! {
     evicted_checkpoints,
     evicted_strips,
     evicted_bytes,
-    /// Records that failed verification on read and were dropped.
+    /// Records dropped because they failed verification on read, or because the drive did not return
+    /// them.
     corrupt_records,
+    /// Reads that failed. What a second one returned was used.
+    read_errors,
     write_errors,
     manifest_rewrites,
     stale_namespaces_removed,
@@ -277,7 +283,7 @@ const MAX_TOUCHED: usize = 4096;
 impl State {
     /// Whether a lookup gets to the node `key`: nothing between the root and it waits to be deleted.
     fn reachable(&self, key: &Key) -> bool {
-        // A quarantined node is in `drops` until it is deleted, and there is hardly ever one.
+        // A quarantined record is in `drops` until it is deleted, and there is hardly ever one.
         if self.drops.is_empty() {
             return self.index.get(key).is_some();
         }
@@ -289,11 +295,25 @@ impl State {
         true
     }
 
+    /// Whether a lookup finds the restore point `key`.
+    fn restorable(&self, key: &Key) -> bool {
+        self.index.get(key).is_some_and(|n| n.restore_point().is_some()) && self.reachable(key)
+    }
+
     fn touch(&mut self, key: &Key) {
         let tick = self.index.next_tick();
         if self.index.touch(key, tick) && self.touched.len() < MAX_TOUCHED {
             self.touched.push(*key);
         }
+    }
+
+    /// Pins the restore point `key`, which counts as used now.
+    fn hold(&mut self, key: &Key) -> bool {
+        let held = self.index.pin(key);
+        if held {
+            self.touch(key);
+        }
+        held
     }
 }
 
@@ -339,7 +359,7 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    pub fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+    pub fn lock(&self) -> MutexGuard<'_, State> {
         // A panic while the index was locked cannot leave it half-updated in a way a reader would
         // trust: every byte is verified on the way out. Carry on with the state as it is.
         self.state.lock().unwrap_or_else(|e| e.into_inner())
@@ -354,6 +374,91 @@ impl Shared {
         } else {
             *blake3::hash(payload).as_bytes()
         }
+    }
+
+    /// Walks the index along `tokens` to the deepest restore point from `enough` up to `limit`. Returns
+    /// its records: the KV strips that reach above `floor`, in ascending order, and its GDP checkpoint.
+    fn walk(&self, st: &State, tokens: &[u32], floor: u64, limit: u64, enough: u64) -> Option<Vec<Planned>> {
+        let stride = self.layout.stride as u64;
+        let mut key = self.ns.key();
+        let mut position = 0u64;
+        // The records above the floor, down to where the prompt leaves the index. `best` is the
+        // deepest restore point so far: how many of them lead to it, and its GDP checkpoint.
+        let mut plan: Vec<Planned> = vec![];
+        let mut best: Option<(usize, Planned)> = None;
+        let record = |kind, key: Key, node: &Node, rec: Rec| {
+            let file = st.segments.get(&rec.loc.segment)?.file.clone();
+            Some(Planned { kind, key, parent: node.parent, position: node.position, rec, file })
+        };
+        // The nodes on the way with ends below them, and how many of the records lead to each.
+        let mut forks: Vec<(&Node, Key, usize)> = st.index.get(&key).filter(|root| !root.ends.is_empty()).map(|root| (root, key, 0)).into_iter().collect();
+        // The keys are made a few links ahead of the probes. In a large index every probe waits for
+        // memory, and probes that do not depend on each other wait at the same time. The first
+        // batch is one link: that is all a miss costs.
+        const BATCH: usize = 16;
+        let mut keys = [key; BATCH];
+        let mut ahead = 1;
+        let mut strips = tokens[..limit as usize].chunks_exact(stride as usize);
+        'walk: loop {
+            let mut n = 0;
+            for (k, strip) in keys[..ahead].iter_mut().zip(strips.by_ref()) {
+                key = child_key(&key, strip);
+                *k = key;
+                n += 1;
+            }
+            if n == 0 {
+                break;
+            }
+            // At first only where the nodes are: the shorter the loop, the more of its probes are
+            // under way at once. It counts when the GPU keeps the memory busy.
+            let mut nodes = [None; BATCH];
+            for (node, k) in nodes.iter_mut().zip(&keys[..n]) {
+                *node = st.index.usable(k);
+            }
+            for (k, node) in keys[..n].iter().zip(nodes) {
+                position += stride;
+                let Some(node) = node.filter(|n| n.position == position) else { break 'walk };
+                if position > floor {
+                    let Some(strip) = node.kv.and_then(|rec| record(Kind::Kv, *k, node, rec)) else { break 'walk };
+                    plan.push(strip);
+                }
+                if position >= enough {
+                    if let Some(checkpoint) = node.restore_point().and_then(|rec| record(Kind::Checkpoint, *k, node, rec)) {
+                        best = Some((plan.len(), checkpoint));
+                    }
+                }
+                if !node.ends.is_empty() {
+                    forks.push((node, *k, plan.len()));
+                }
+            }
+            ahead = (2 * ahead).min(BATCH);
+        }
+        // Then the ends, where an earlier prompt ended and this one may go on. Only one that lies
+        // deeper is of interest, and the first that fits is the deepest: from the last node upwards,
+        // and below each node from the longest strip to the shortest.
+        let on_grid = best.as_ref().map_or(0, |(_, checkpoint)| checkpoint.position);
+        'ends: for &(node, above, strips) in forks.iter().rev().take_while(|(node, ..)| node.position >= on_grid) {
+            let mut made = (0, above);
+            for &(at, end) in node.ends.iter().skip_while(|(at, _)| *at > limit).take_while(|(at, _)| *at >= enough) {
+                if made.0 != at {
+                    made = (at, child_key(&above, &tokens[node.position as usize..at as usize]));
+                }
+                let Some(leaf) = Some(end).filter(|end| *end == made.1).and_then(|end| st.index.usable(&end)) else { continue };
+                let (Some(kv), Some(ckpt)) = (leaf.kv, leaf.restore_point()) else { continue };
+                if let (Some(strip), Some(checkpoint)) = (record(Kind::Kv, end, leaf, kv), record(Kind::Checkpoint, end, leaf, ckpt)) {
+                    plan.truncate(strips);
+                    if at > floor {
+                        plan.push(strip);
+                    }
+                    best = Some((plan.len(), checkpoint));
+                    break 'ends;
+                }
+            }
+        }
+        let (strips, checkpoint) = best?;
+        plan.truncate(strips);
+        plan.push(checkpoint);
+        Some(plan)
     }
 }
 
@@ -439,15 +544,12 @@ pub struct Entry {
     pub tick: u64,
 }
 
-/// Why a restore was abandoned. The engine's answer to each is the same: prefill instead.
+/// Why a restore delivered no restore point. The engine's answer to each is the same: prefill instead.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RestoreError {
     /// A record failed a check; it has been quarantined and will be deleted.
-    Corrupt {
-        kind: Kind,
-        position: u64,
-        error: RecordError,
-    },
+    Corrupt { kind: Kind, position: u64, error: RecordError },
+    /// The drive did not return a record.
     Io(String),
     /// The sink refused the bytes (a backend error: not the store's to judge).
     Sink(String),
@@ -464,15 +566,21 @@ impl std::fmt::Display for RestoreError {
 }
 
 /// Where restored bytes go. KV strips arrive in ascending order; the GDP checkpoint arrives last,
-/// only after every record of the restore has been verified.
+/// only after every record that leads to it has been verified.
 pub trait RestoreSink {
     /// The state bytes of the KV strip that ends at `position`. It starts at the grid position before
     /// that ([`Layout::strip_start`]); if it is shorter than a stride, it is the last one, and `state`
     /// is padded to the size of a whole strip.
     fn strip(&mut self, position: u64, state: &[u8]) -> Result<(), String>;
-    /// The GDP state after exactly the tokens before `position`.
+    /// The GDP state after exactly the tokens before `position`. The strips may reach further: a restore
+    /// that lost a record ends at an earlier restore point than it set out for.
     fn checkpoint(&mut self, position: u64, state: &[u8]) -> Result<(), String>;
 }
+
+/// How many restore points one restore tries. A turn leaves up to three of them, next to each other on
+/// the drive, and the fourth is another turn's. Each that is lost can cost two reads that fail, and a drive
+/// may take seconds over one of those.
+const TRIES: usize = 4;
 
 #[derive(Clone)]
 struct Planned {
@@ -484,19 +592,29 @@ struct Planned {
     file: Arc<dyn VFile>,
 }
 
+/// A record that a restore came to and cannot use.
+struct Lost {
+    position: u64,
+    error: RestoreError,
+}
+
 /// A restore point found by [`SsdPrefixCache::find`], pinned until this is dropped.
 pub struct Restore {
     sh: Arc<Shared>,
     tx: SyncSender<Msg>,
-    position: u64,
+    /// An earlier restore point is worth going back to from this position on.
+    enough: u64,
+    /// The caller has the KV rows before this position: the floor of the lookup, and then what was
+    /// delivered.
+    have: u64,
     /// KV strips in ascending order, then the GDP checkpoint.
     plan: Vec<Planned>,
 }
 
 impl Restore {
-    /// The position the restore resumes at.
+    /// The position the restore resumes at, unless it loses a record on the way.
     pub fn position(&self) -> u64 {
-        self.position
+        self.plan.last().map_or(0, |checkpoint| checkpoint.position)
     }
 
     /// Stored bytes the restore will read.
@@ -505,32 +623,53 @@ impl Restore {
     }
 
     /// Reads, verifies and delivers the KV strips that reach above the floor of the lookup, and then
-    /// the GDP checkpoint at `position`. `tokens` is the prompt the restore point was found for.
-    pub fn run(self, tokens: &[u32], sink: &mut dyn RestoreSink) -> Result<(), RestoreError> {
-        let r = self.run_inner(tokens, sink);
+    /// the GDP checkpoint. `tokens` is the prompt the restore point was found for. Returns the position to
+    /// resume at.
+    ///
+    /// That is [`Restore::position`], or less if a record on the way is damaged or the drive does not
+    /// return it. Such a record is dropped with everything that hangs from it, and the restore goes on from
+    /// the deepest restore point before it that is worth it: all it takes is another GDP checkpoint.
+    pub fn run(mut self, tokens: &[u32], sink: &mut dyn RestoreSink) -> Result<u64, RestoreError> {
+        let found = self.position();
+        let reached = self.run_inner(tokens, sink);
         let c = &self.sh.counters;
-        match &r {
-            Ok(()) => {
+        match &reached {
+            Ok(at) => {
                 add(&c.restores, 1);
-                add(&c.restored_strips, self.plan.len() as u64 - 1);
-                add(&c.restored_bytes, self.bytes());
+                add(&c.shortened_restores, (*at < found) as u64);
             }
             Err(_) => add(&c.restore_failures, 1),
         }
-        r
+        reached
     }
 
-    fn run_inner(&self, tokens: &[u32], sink: &mut dyn RestoreSink) -> Result<(), RestoreError> {
-        let sh = &self.sh;
+    fn run_inner(&mut self, tokens: &[u32], sink: &mut dyn RestoreSink) -> Result<u64, RestoreError> {
+        let mut first = None;
+        let mut tried = 0;
+        while let Some(lost) = self.deliver(tokens, sink)? {
+            let first = first.get_or_insert(lost.error);
+            tried += 1;
+            if tried == TRIES || !self.fall_back(tokens, lost.position) {
+                return Err(first.clone());
+            }
+        }
+        Ok(self.position())
+    }
+
+    /// Reads, verifies and delivers the plan in order, up to the first record that cannot be used.
+    fn deliver(&mut self, tokens: &[u32], sink: &mut dyn RestoreSink) -> Result<Option<Lost>, RestoreError> {
+        let sh = self.sh.clone();
         let token_bytes = sh.layout.token_bytes() as usize;
         let mut buf = sh.read_buf.lock().unwrap_or_else(|e| e.into_inner());
         let mut i = 0;
+        // The records before this one are read one at a time.
+        let mut singly = 0;
         while i < self.plan.len() {
             // A run: neighbours in one log segment, as much as the read buffer holds.
             let first = &self.plan[i];
             let mut run = first.rec.loc.stored_bytes as usize;
             let mut j = i + 1;
-            while j < self.plan.len() {
+            while i >= singly && j < self.plan.len() {
                 let (prev, next) = (&self.plan[j - 1].rec.loc, &self.plan[j].rec.loc);
                 if next.segment != prev.segment || next.offset != prev.end() || run + next.stored_bytes as usize > buf.len() {
                     break;
@@ -538,11 +677,23 @@ impl Restore {
                 run += next.stored_bytes as usize;
                 j += 1;
             }
-            if let Err(e) = first.file.read_at(first.rec.loc.offset, &mut buf[..run]) {
-                // Which record the drive could not return is unknown; the first one's node is an
-                // ancestor of every later one, so dropping it drops them all.
-                self.quarantine(first);
-                return Err(RestoreError::Io(e.to_string()));
+            if let Err(error) = first.file.read_at(first.rec.loc.offset, &mut buf[..run]) {
+                add(&sh.counters.read_errors, 1);
+                if i >= singly {
+                    // Which of the records the drive could not return it does not say, and the first of
+                    // them may be one that every conversation begins with. Nor is it known to fail again.
+                    tracing::warn!(position = first.position, records = j - i, %error, "SSD prefix cache: a read failed; trying again, one record at a time");
+                    singly = j;
+                    continue;
+                }
+                // Without memory the kernel did not ask the drive, which says nothing about the record.
+                let dropped = error.kind() != std::io::ErrorKind::OutOfMemory;
+                if dropped {
+                    self.quarantine(first);
+                }
+                tracing::warn!(kind = first.kind.name(), position = first.position, key = %first.key.short(), %error, dropped, "SSD prefix cache: record could not be read");
+                let error = RestoreError::Io(format!("{} at position {}: {error}", first.kind.name(), first.position));
+                return Ok(Some(Lost { position: first.position, error }));
             }
             if !first.file.is_direct() {
                 first.file.drop_cache(first.rec.loc.offset, run as u64);
@@ -553,53 +704,76 @@ impl Restore {
                 let at = (p.rec.loc.offset - base) as usize;
                 let bytes = &data[at..at + p.rec.loc.stored_bytes as usize];
                 let strip = (p.kind == Kind::Kv).then(|| &tokens[sh.layout.strip_start(p.position) as usize..p.position as usize]);
-                verify(sh, p, bytes, strip)
+                verify(&sh, p, bytes, strip)
             };
             let records = &self.plan[i..j];
             let verdicts: Vec<Result<(), RecordError>> =
                 if records.len() > 1 { sh.hash_pool.install(|| records.par_iter().map(check).collect()) } else { vec![sh.hash_pool.install(|| check(first))] };
-            for (p, v) in records.iter().zip(verdicts) {
-                if let Err(error) = v {
+            for (p, verdict) in records.iter().zip(verdicts) {
+                if let Err(error) = verdict {
                     self.quarantine(p);
                     tracing::warn!(kind = p.kind.name(), position = p.position, key = %p.key.short(), %error, "SSD prefix cache: record failed verification, dropped");
-                    return Err(RestoreError::Corrupt { kind: p.kind, position: p.position, error });
+                    return Ok(Some(Lost { position: p.position, error: RestoreError::Corrupt { kind: p.kind, position: p.position, error } }));
                 }
-            }
-            for p in records {
                 let at = (p.rec.loc.offset - base) as usize + RECORD_HEADER_BYTES;
                 let payload = &data[at..at + sh.layout.payload_bytes(p.kind) as usize];
                 match p.kind {
-                    Kind::Kv => sink.strip(p.position, &payload[token_bytes..]),
-                    Kind::Checkpoint => sink.checkpoint(p.position, payload),
+                    Kind::Kv => {
+                        sink.strip(p.position, &payload[token_bytes..]).map_err(RestoreError::Sink)?;
+                        self.have = p.position;
+                        add(&sh.counters.restored_strips, 1);
+                    }
+                    Kind::Checkpoint => sink.checkpoint(p.position, payload).map_err(RestoreError::Sink)?,
                 }
-                .map_err(RestoreError::Sink)?;
+                add(&sh.counters.restored_bytes, p.rec.loc.stored_bytes);
             }
             i = j;
         }
-        Ok(())
+        Ok(None)
     }
 
+    /// Plans to go on from the deepest restore point before the record at `lost`, if one is worth it. What
+    /// was delivered is not read again: the strips before `lost` are there, whichever restore point they
+    /// were read for.
+    fn fall_back(&mut self, tokens: &[u32], lost: u64) -> bool {
+        let sh = self.sh.clone();
+        let mut st = sh.lock();
+        let Some(plan) = sh.walk(&st, tokens, self.have, lost - 1, self.enough) else { return false };
+        if !plan.last().is_some_and(|checkpoint| st.hold(&checkpoint.key)) {
+            return false;
+        }
+        let before = std::mem::replace(&mut self.plan, plan);
+        self.let_go(st, &before);
+        true
+    }
+
+    /// Hides a record that cannot be used from every lookup and leaves it to the writer to delete.
     fn quarantine(&self, p: &Planned) {
-        add(&self.sh.counters.corrupt_records, 1);
         let mut st = self.sh.lock();
-        st.index.quarantine(&p.key);
-        st.drops.push((p.kind, p.key));
-        drop(st);
-        let _ = self.tx.try_send(Msg::Wake);
+        if st.index.quarantine(p.kind, &p.key, &p.rec) {
+            st.drops.push((p.kind, p.key));
+            drop(st);
+            add(&self.sh.counters.corrupt_records, 1);
+            let _ = self.tx.try_send(Msg::Wake);
+        }
+    }
+
+    /// Unpins the restore point of `plan`.
+    fn let_go(&self, mut st: MutexGuard<'_, State>, plan: &[Planned]) {
+        let Some(checkpoint) = plan.last() else { return };
+        // It may have been dropped as corrupt while this held the node: readers do not change the tree,
+        // so the node is handed to the writer.
+        if st.index.unpin(&checkpoint.key) {
+            st.prune.push(checkpoint.key);
+            drop(st);
+            let _ = self.tx.try_send(Msg::Wake);
+        }
     }
 }
 
 impl Drop for Restore {
     fn drop(&mut self) {
-        let Some(last) = self.plan.last() else { return };
-        let mut st = self.sh.lock();
-        // Its GDP checkpoint may have been dropped as corrupt while this held the node: readers do
-        // not change the tree, so the node is handed to the writer.
-        if st.index.unpin(&last.key) {
-            st.prune.push(last.key);
-            drop(st);
-            let _ = self.tx.try_send(Msg::Wake);
-        }
+        self.let_go(self.sh.lock(), &self.plan);
     }
 }
 
@@ -724,7 +898,7 @@ pub struct Receipt(Arc<OnceLock<bool>>);
 impl Receipt {
     /// `None` while the writer is not done with it. `Some(true)` once everything the transaction
     /// carried is durable and in the index. `Some(false)` if it is not and will not be: there was no
-    /// room for it, the node it was to hang from has gone, or writing has stopped.
+    /// room for it, the node it was to hang from has gone or goes next, or writing has stopped.
     pub fn committed(&self) -> Option<bool> {
         self.0.get().copied()
     }
@@ -873,10 +1047,8 @@ impl SsdPrefixCache {
     /// either if neither is possible.
     pub fn find(&self, tokens: &[u32], floor: u64, limit: u64, min_gain: u64) -> Option<Restore> {
         let sh = self.sh();
-        let stride = sh.layout.stride as u64;
         let limit = limit.min(tokens.len() as u64);
         let enough = floor.saturating_add(min_gain.max(1));
-        let worth_it = |p: u64| p >= enough || (p == limit && p > floor);
         let mut st = sh.lock();
         // Most turns of a conversation the caller has in RAM end here: they gain too little, unless
         // it is this very prompt again.
@@ -884,90 +1056,14 @@ impl SsdPrefixCache {
             return None;
         }
         add(&sh.counters.lookups, 1);
-        let mut key = sh.ns.key();
-        let mut position = 0u64;
-        // The records above the floor, down to where the prompt leaves the index. `best` is the
-        // deepest restore point so far: how many of them lead to it, and its GDP checkpoint.
-        let mut plan: Vec<Planned> = vec![];
-        let mut best: Option<(usize, Planned)> = None;
-        let record = |kind, key: Key, node: &Node, rec: Rec| {
-            let file = st.segments.get(&rec.loc.segment)?.file.clone();
-            Some(Planned { kind, key, parent: node.parent, position: node.position, rec, file })
-        };
-        // The nodes on the way with ends below them, and how many of the records lead to each.
-        let mut forks: Vec<(&Node, Key, usize)> = st.index.get(&key).filter(|root| !root.ends.is_empty()).map(|root| (root, key, 0)).into_iter().collect();
-        // The keys are made a few links ahead of the probes. In a large index every probe waits for
-        // memory, and probes that do not depend on each other wait at the same time. The first
-        // batch is one link: that is all a miss costs.
-        const BATCH: usize = 16;
-        let mut keys = [key; BATCH];
-        let mut ahead = 1;
-        let mut strips = tokens[..limit as usize].chunks_exact(stride as usize);
-        'walk: loop {
-            let mut n = 0;
-            for (k, strip) in keys[..ahead].iter_mut().zip(strips.by_ref()) {
-                key = child_key(&key, strip);
-                *k = key;
-                n += 1;
-            }
-            if n == 0 {
-                break;
-            }
-            // At first only where the nodes are: the shorter the loop, the more of its probes are
-            // under way at once. It counts when the GPU keeps the memory busy.
-            let mut nodes = [None; BATCH];
-            for (node, k) in nodes.iter_mut().zip(&keys[..n]) {
-                *node = st.index.usable(k);
-            }
-            for (k, node) in keys[..n].iter().zip(nodes) {
-                position += stride;
-                let Some(node) = node.filter(|n| n.position == position) else { break 'walk };
-                if position > floor {
-                    let Some(strip) = node.kv.and_then(|rec| record(Kind::Kv, *k, node, rec)) else { break 'walk };
-                    plan.push(strip);
-                }
-                if worth_it(position) {
-                    if let Some(checkpoint) = node.ckpt.and_then(|c| record(Kind::Checkpoint, *k, node, c.rec)) {
-                        best = Some((plan.len(), checkpoint));
-                    }
-                }
-                if !node.ends.is_empty() {
-                    forks.push((node, *k, plan.len()));
-                }
-            }
-            ahead = (2 * ahead).min(BATCH);
-        }
-        // Then the ends, where an earlier prompt ended and this one may go on. Only one that lies
-        // deeper is of interest, and the first that fits is the deepest: from the last node upwards,
-        // and below each node from the longest strip to the shortest.
-        let on_grid = best.as_ref().map_or(0, |(_, checkpoint)| checkpoint.position);
-        'ends: for &(node, above, strips) in forks.iter().rev().take_while(|(node, ..)| node.position >= on_grid) {
-            let mut made = (0, above);
-            for &(at, end) in node.ends.iter().skip_while(|(at, _)| *at > limit).take_while(|(at, _)| worth_it(*at)) {
-                if made.0 != at {
-                    made = (at, child_key(&above, &tokens[node.position as usize..at as usize]));
-                }
-                let Some(leaf) = Some(end).filter(|end| *end == made.1).and_then(|end| st.index.usable(&end)) else { continue };
-                let (Some(kv), Some(ckpt)) = (leaf.kv, leaf.ckpt) else { continue };
-                if let (Some(strip), Some(checkpoint)) = (record(Kind::Kv, end, leaf, kv), record(Kind::Checkpoint, end, leaf, ckpt.rec)) {
-                    plan.truncate(strips);
-                    plan.push(strip);
-                    best = Some((plan.len(), checkpoint));
-                    break 'ends;
-                }
-            }
-        }
-        let (strips, checkpoint) = best?;
-        let (position, key) = (checkpoint.position, checkpoint.key);
-        plan.truncate(strips);
-        plan.push(checkpoint);
-        if !st.index.pin(&key) {
+        // The limit itself is worth it, however little that gains.
+        let plan = sh.walk(&st, tokens, floor, limit, enough.min(limit))?;
+        if !st.hold(&plan.last()?.key) {
             return None;
         }
-        st.touch(&key);
         drop(st);
         add(&sh.counters.lookup_hits, 1);
-        Some(Restore { sh: sh.clone(), tx: self.inner.tx.clone(), position, plan })
+        Some(Restore { sh: sh.clone(), tx: self.inner.tx.clone(), enough, have: floor, plan })
     }
 
     /// How many of `keys` — `key(stride)`, `key(2·stride)`, … of one path — are nodes, counted
@@ -981,7 +1077,7 @@ impl SsdPrefixCache {
     /// now.
     pub fn has_checkpoint(&self, key: &Key) -> bool {
         let mut st = self.sh().lock();
-        let has = st.index.get(key).is_some_and(|n| n.ckpt.is_some()) && st.reachable(key);
+        let has = st.restorable(key);
         if has {
             st.touch(key);
         }

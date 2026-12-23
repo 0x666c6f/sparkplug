@@ -476,6 +476,19 @@ export function headFigures(n) {
   };
 }
 
+/** The parts of a finding as those of a bar. `whole` is the time that they share, in ms. */
+export const partsOf = (finding, whole) => finding.parts.map(({ id, share }) => {
+  const [name, color] = LIMITS[id] ?? [id, 'c-grey'];
+  return { name, color, value: share, text: ms(share * whole) };
+});
+
+/** Whose wait for the first token the server speaks of. */
+export function whose({ requests, waiting, refused }) {
+  const all = requests ? `Over ${many(requests, 'request')} in the last 5 min${waiting ? `, ${fixed(waiting)} of them still in the queue` : ''}.` : '';
+  const more = refused ? `${requests ? `${fixed(refused)} more` : many(refused, 'request')} ${refused === 1 ? 'was' : 'were'} refused.` : '';
+  return [all, more].filter(Boolean).join(' ');
+}
+
 /** How many of the first, second, … drafts were right: [{source, position, drafted, share}]. */
 export function draftsByPosition(series) {
   const all = new Map();
@@ -505,6 +518,12 @@ const STATES = {
 };
 const LEVELS = { critical: 'Critical', serious: 'Serious', warning: 'Warning', info: 'Note' };
 const PHASES = [['queue', 'Waiting', 'c-grey'], ['restore', 'Restoring', 'c-aqua'], ['read', 'Reading', 'c-orange'], ['decode', 'Writing', 'c-blue']];
+/** What can hold the server back: the parts of its findings (src/bottlenecks.rs). What a request does has its colour above. */
+const LIMITS = {
+  idle: ['No request', 'c-free'], host: ['Between programs', 'c-grey'], prompts: ['Reading prompts', 'c-orange'],
+  memory: ['Steps, reading memory', 'c-blue'], compute: ['Steps, computing', 'c-p50'], steps: ['Steps', 'c-blue'],
+  queue: ['In the queue', 'c-grey'], restore: ['Restoring', 'c-aqua'], prompt: ['Reading the prompt', 'c-orange'], others: ['First step, turns of others', 'c-violet'],
+};
 const WORK = { queued: 'waiting', restoring: 'restoring', prefilling: 'reading', decoding: 'writing', finalizing: 'finishing', done: 'done' };
 const ENDED = { stop: 'answered', tool_calls: 'answered', length: 'length limit', cancelled: 'cancelled', rejected: 'refused', failed: 'failed' };
 const CACHE = { miss: 'a new prompt', repeat: 'a prompt seen before', continuation: 'the next turn of a conversation' };
@@ -577,6 +596,7 @@ let drawn = '';
 let queued = false;
 let stood = { state: 'closed', more: {}, at: 0, heard: 0 };
 let experts = { off: false, data: null };
+let findings = { off: false, data: null };
 let detail = { id: null, data: null, missing: null };
 
 /** A chart of the page, made when it is shown for the first time. */
@@ -735,6 +755,7 @@ function overview(d, fresh) {
     tile('Streams', [fixed(load.active), `of ${load.max_concurrency}`], load.queued ? `${fixed(load.queued)} waiting` : 'nobody waits'),
     tile('Free memory', bytesParts(m.available_bytes), `of ${whole(m.total_bytes)}`, { level: low }));
   attention(d);
+  limits(d);
   streams(d);
   if (!fresh) return;
   for (const [id, name, color] of [['o-decode', 'decode_tokens_per_s', 'c-blue'], ['o-prefill', 'prefill_tokens_per_s', 'c-orange']]) {
@@ -760,6 +781,27 @@ function attention(d) {
   put('o-attention', lines.length ? ['ul', { class: 'attention' }, ...lines] : ['p', { class: 'well' }, icon('good', 'good'), absent(d, 'Nothing is wrong.', 'Nothing is wrong, as far as this server can tell.')],
   ...(over.length ? [['h4', null, 'Over by now'], ['ul', { class: 'past' }, ...over.map(a => ['li', { key: `${a.kind} ${a.since_unix_ms} ${a.request}` },
     ['span', null, when(a.since_unix_ms, at, false)], ['span', null, a.text]])]] : []));
+}
+
+/** What holds the server back, as it has worked it out itself. */
+function limits(d) {
+  const { off, data } = findings;
+  $('o-limits').hidden = off;
+  if (off) return;
+  if (!data || !records(d)) {
+    put('o-throughput', nothing(absent(d, 'Asking the server …')));
+    return put('o-first');
+  }
+  const finding = (id, title, f, whole, note) => {
+    const parts = partsOf(f, whole);
+    put(id, ['h4', null, title], f.limit === null ? nothing(f.text) : ['p', null, f.text],
+      ...(parts.length ? [segments(parts, $(id).clientWidth),
+        ['ul', { class: 'legend' }, ...parts.map(p => ['li', { key: p.name }, ['i', { class: `key ${p.color}` }], `${p.name} `, ['b', null, percent(p.value)]])]] : []),
+      f.advice && ['p', null, f.advice], note && ['p', { class: 'note' }, note]);
+  };
+  const { throughput, first_token: first } = data;
+  finding('o-throughput', 'The time of the engine', throughput, throughput.window_s * 1_000);
+  finding('o-first', 'The wait for the first token', first, first.mean_ms, whose(first));
 }
 
 /** One row for each slot, the bars side by side in time, and then who waits. */
@@ -1181,6 +1223,7 @@ function hello(snap) {
   if (!same) {
     for (const all of [now.seconds, now.minutes, now.slowest, counters, endings]) all.clear();
     experts = { off: false, data: null };
+    findings = { off: false, data: null };
     now.finished = [];
     now.sampled = null;
     paused = null;
@@ -1193,6 +1236,7 @@ function hello(snap) {
   turn++;
   // After a goodbye the past does not change any more.
   if (link.state !== 'gone') history();
+  askFindings();
   askExperts();
   askRequest();
   banner();
@@ -1229,6 +1273,25 @@ async function history() {
 /** Whether somebody looks at the page, and the server lets them. */
 const watched = () => !['closed', 'key'].includes(link.state);
 
+/** Asks what holds the server back, while somebody looks at it. A page that is paused keeps the answer it has, if that is
+ *  as old as the rest of it. */
+async function askFindings() {
+  const kept = paused && findings.data?.unix_ms > paused.frame.unix_ms - 5_000;
+  if (place.view !== 'overview' || !['live', 'full', 'gone'].includes(link.state) || !now.snap || !records(now) || findings.asking || findings.off || kept) return;
+  findings.asking = true;
+  try {
+    const answer = await get('v1/telemetry/bottlenecks');
+    // The server cannot read its own numbers. It says so in its log each time, so once is enough.
+    if (answer.status === 500) findings = { off: true, data: null };
+    else if (answer.ok) findings = { off: false, data: await answer.json() };
+    soon();
+  } catch {
+    // The connection says what is wrong with it.
+  } finally {
+    findings.asking = false;
+  }
+}
+
 /** Asks how often each expert was used, while somebody looks at it: again and again if the counts can change, and once if
  *  the page is paused or the engine is over. */
 async function askExperts() {
@@ -1245,7 +1308,7 @@ async function askExperts() {
     }
     soon();
   } catch {
-    // The connection says what is wrong with it.
+    // As above.
   } finally {
     experts.asking = false;
   }
@@ -1347,6 +1410,7 @@ function go() {
   }
   if (moved || place.request !== null) scrollTo(0, 0);
   hideTip();
+  askFindings();
   askExperts();
   askRequest();
   soon();
@@ -1406,8 +1470,9 @@ function start() {
   addEventListener('hashchange', go);
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => charts['w-experts-card']?.draw());
   document.addEventListener('visibilitychange', () => (document.hidden ? link.close() : link.open()));
-  for (const id of ['o-tiles', 'o-streams', 'm-where', 'm-cache', 'r-now', 'r-finished', 'r-one-facts']) tipsFor($(id));
+  for (const id of ['o-tiles', 'o-throughput', 'o-first', 'o-streams', 'm-where', 'm-cache', 'r-now', 'r-finished', 'r-one-facts']) tipsFor($(id));
   setInterval(banner, 1_000);
+  setInterval(askFindings, 2_000);
   setInterval(askExperts, 2_000);
   setInterval(askRequest, 2_000);
   go();

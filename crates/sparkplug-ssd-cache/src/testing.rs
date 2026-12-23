@@ -4,6 +4,7 @@
 //! Because the bytes of a record follow from its key alone, a test can tell whether anything the
 //! store returns — after any crash, in any order — is exactly right, without remembering what it
 //! wrote.
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -252,39 +253,113 @@ impl RestoreSink for Collected {
 }
 
 /// Looks up `tokens` and runs the restore. `None` is a miss; `Some(Ok((position, delivered)))` a
-/// restore to `position`.
+/// restore that got to `position`.
 pub fn restore(cache: &SsdPrefixCache, tokens: &[u32], floor: u64, limit: u64, min_gain: u64) -> Option<Result<(u64, Collected), RestoreError>> {
     let found = cache.find(tokens, floor, limit, min_gain)?;
-    let position = found.position();
     let mut sink = Collected::default();
-    Some(found.run(tokens, &mut sink).map(|()| (position, sink)))
+    Some(found.run(tokens, &mut sink).map(|position| (position, sink)))
 }
 
 /// Whether `got` is exactly the state of `tokens` from `floor` up to `position`: every KV strip that
 /// reaches above `floor` once, ascending, the last of them up to `position`, then the GDP checkpoint
 /// there, all byte for byte.
 pub fn exact(cache: &SsdPrefixCache, tokens: &[u32], floor: u64, position: u64, got: &Collected) -> Result<(), String> {
-    let layout = cache.layout();
-    let stride = layout.stride as u64;
-    let key = |p: u64| key_of(cache.root(), &tokens[..p as usize], stride as usize);
-    if got.strip_after_checkpoint {
-        return Err("a KV strip was delivered after the GDP checkpoint".into());
-    }
+    let stride = cache.layout().stride as u64;
     let want: Vec<u64> = (floor / stride + 1..=position.div_ceil(stride)).map(|i| (i * stride).min(position)).collect();
     let have: Vec<u64> = got.strips.iter().map(|(p, _)| *p).collect();
     if want != have {
         return Err(format!("KV strips delivered at {have:?}, expected {want:?}"));
     }
+    exact_up_to(cache, tokens, floor, position, got)
+}
+
+/// As [`exact`], for a restore that lost a record on the way: the strips it had delivered by then may
+/// reach further than `position`.
+pub fn exact_up_to(cache: &SsdPrefixCache, tokens: &[u32], floor: u64, position: u64, got: &Collected) -> Result<(), String> {
+    let layout = cache.layout();
+    let key = |p: u64| key_of(cache.root(), &tokens[..p as usize], layout.stride as usize);
+    if got.strip_after_checkpoint {
+        return Err("a KV strip was delivered after the GDP checkpoint".into());
+    }
+    let mut reached = layout.strip_start(floor + 1);
     for (p, bytes) in &got.strips {
+        if layout.strip_start(*p) != reached {
+            return Err(format!("the KV strip at {p} was delivered when the slot had those up to {reached}"));
+        }
         if *bytes != strip_state(&layout, &key(*p)) {
             return Err(format!("the KV strip at {p} is not the one that was spilled"));
         }
+        reached = *p;
+    }
+    if reached.max(floor) < position {
+        return Err(format!("the KV strips end at {reached}, before {position}"));
     }
     match &got.checkpoint {
         Some((p, bytes)) if *p == position && *bytes == checkpoint_state(&layout, &key(position)) => Ok(()),
         Some((p, _)) => Err(format!("the GDP checkpoint delivered for {p} is not the one spilled at {position}")),
         None => Err("no GDP checkpoint was delivered".into()),
     }
+}
+
+/// What a restore comes to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Outcome {
+    /// Where it ends; `None` if it delivers no restore point.
+    pub position: Option<u64>,
+    /// The records it needed and could not use, in the order it came to them.
+    pub lost: Vec<Entry>,
+}
+
+/// What a restore of `tokens` has to come to if the records that `bad` tells of cannot be used: the rule of
+/// ADR-008 ("Reading") written down a second time, from what `entries` an index holds and without a walk.
+pub fn expected(cache: &SsdPrefixCache, entries: &[Entry], tokens: &[u32], (floor, limit, min_gain): (u64, u64, u64), bad: impl Fn(&Entry) -> bool) -> Outcome {
+    let stride = cache.layout().stride as u64;
+    // The records of this prompt, by position.
+    let of_prompt = |kind: Kind| -> BTreeMap<u64, &Entry> {
+        let prefix = |e: &&Entry| e.kind == kind && e.position <= limit && e.key == key_of(cache.root(), &tokens[..e.position as usize], stride as usize);
+        entries.iter().filter(prefix).map(|e| (e.position, e)).collect()
+    };
+    let (strips, checkpoints) = (of_prompt(Kind::Kv), of_prompt(Kind::Checkpoint));
+    let (mut have, mut before) = (floor, limit + 1);
+    let mut lost: Vec<Entry> = vec![];
+    // Four restore points are tried.
+    while lost.len() < 4 {
+        // Only the lookup itself may be after the very end of the prompt.
+        let worth_it = |p: u64| p > floor && (p >= floor + min_gain || (p == limit && lost.is_empty()));
+        let Some((&position, checkpoint)) = checkpoints.range(..before).rev().find(|(p, _)| worth_it(**p)) else { break };
+        let from = have;
+        let leads_there = |s: &&&Entry| s.position > from && (s.position == position || (s.position < position && s.position % stride == 0));
+        let mut stopped = None;
+        for record in strips.values().filter(leads_there).chain([checkpoint]) {
+            if bad(record) {
+                stopped = Some((*record).clone());
+                break;
+            }
+            if record.kind == Kind::Kv {
+                have = record.position;
+            }
+        }
+        let Some(record) = stopped else { return Outcome { position: Some(position), lost } };
+        before = record.position;
+        lost.push(record);
+    }
+    Outcome { position: None, lost }
+}
+
+/// What `entries` are left without the records `lost`: with a KV strip goes what hangs from it, and then
+/// every strip that leads to no restore point.
+pub fn without(root: Key, entries: &[Entry], lost: &[Entry]) -> Vec<Entry> {
+    let left = |e: &&Entry| lost.iter().all(|l| l.seq != e.seq);
+    let strips: HashMap<Key, &Entry> = entries.iter().filter(|e| e.kind == Kind::Kv).filter(left).map(|e| (e.key, e)).collect();
+    let mut stay = HashSet::new();
+    for end in entries.iter().filter(|e| e.kind == Kind::Checkpoint).filter(left) {
+        let path: Vec<&Entry> = std::iter::successors(strips.get(&end.key), |strip| strips.get(&strip.parent)).copied().collect();
+        if path.last().is_some_and(|first| first.parent == root) {
+            stay.insert(end.seq);
+            stay.extend(path.iter().map(|strip| strip.seq));
+        }
+    }
+    entries.iter().filter(|e| stay.contains(&e.seq)).cloned().collect()
 }
 
 /// Checks every record the index holds: it must read back verified and be exactly the bytes its

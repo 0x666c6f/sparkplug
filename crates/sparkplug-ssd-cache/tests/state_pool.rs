@@ -14,9 +14,10 @@ use sparkplug_core::error::StateError;
 use sparkplug_core::ids::{ArchId, Position, RecipeId, SlotId, TokenId};
 use sparkplug_core::state::{CachePolicy, CheckpointKind, HostStatePool, Outcome, PoolStats, SlotLease, StatePool};
 
+use sparkplug_ssd_cache::key::key_of;
 use sparkplug_ssd_cache::pool::{namespace, this_build};
 use sparkplug_ssd_cache::sim::{Fault, OpKind, SimFs};
-use sparkplug_ssd_cache::{Key, Kind, Observer, SsdCacheError, SsdMonitor, SsdPoolStats, SsdPrefixCache, SsdStatePool, Stats};
+use sparkplug_ssd_cache::{Entry, Key, Kind, Observer, SsdCacheConfig, SsdCacheError, SsdMonitor, SsdPoolStats, SsdPrefixCache, SsdStatePool, Stats};
 
 use common::*;
 use CachePolicy::{Bypass, UseAndStore, UseOnly};
@@ -185,11 +186,21 @@ fn a_short_strip_holds_no_row_of_what_came_after_the_prompt() {
     e.idle();
 }
 
+/// The prompt has two restore points on the drive: at 960, and at 999, off the grid. What a damaged record
+/// costs is what hangs from it.
 #[test]
-fn a_damaged_record_costs_the_restore_and_nothing_else() {
-    for (kind, position) in [(Kind::Kv, 64), (Kind::Kv, 512), (Kind::Kv, 960), (Kind::Kv, 999), (Kind::Checkpoint, 999)] {
-        // From nothing, and on top of a prefix in RAM.
-        for in_ram in [0, 129] {
+fn a_damaged_record_costs_what_hangs_from_it_and_nothing_else() {
+    let cases = [
+        (Kind::Kv, 64, None),
+        (Kind::Kv, 512, None),
+        (Kind::Kv, 960, None),
+        (Kind::Checkpoint, 960, Some(999)),
+        (Kind::Kv, 999, Some(960)),
+        (Kind::Checkpoint, 999, Some(960)),
+    ];
+    for (kind, position, left) in cases {
+        // From nothing, and on top of a prefix in RAM. Bytes that are wrong, and bytes that do not come.
+        for (in_ram, harm) in [(0, Engine::damage as fn(&mut Engine, &Entry)), (129, Engine::damage), (0, Engine::spoil), (129, Engine::spoil)] {
             let mut e = Engine::new();
             let prompt = stream(1, 1_000);
             e.request(&prompt, &[]);
@@ -199,19 +210,59 @@ fn a_damaged_record_costs_the_restore_and_nothing_else() {
                 e.request(&prompt[..in_ram as usize + 1], &[]);
             }
             let record = e.cache().entries().into_iter().find(|r| (r.kind, r.position) == (kind, position)).unwrap();
-            e.damage(&record);
-            let from_ram = in_ram - in_ram % GRID;
-            let read = position > from_ram;
-            assert_eq!(e.request(&prompt, &stream(2, 3)), if read { in_ram } else { 999 }, "{kind:?} at {position}, {in_ram} in RAM");
-            assert_eq!((e.ssd().failed_restores, e.ssd().restores), if read { (1, 0) } else { (0, 1) });
-            if !read {
+            harm(&mut e, &record);
+            let case = format!("{kind:?} at {position}, {in_ram} in RAM");
+            // The strips of what RAM has are not read.
+            let left = if position <= in_ram - in_ram % GRID { Some(999) } else { left };
+            assert_eq!(e.request(&prompt, &stream(2, 3)), left.unwrap_or(in_ram), "{case}");
+            let s = e.ssd();
+            assert_eq!((s.failed_restores, s.restores), if left.is_none() { (1, 0) } else { (0, 1) }, "{case}");
+            assert_eq!(s.store.shortened_restores, (left == Some(960)) as u64, "{case}");
+            assert_eq!(s.restored_tokens, left.map_or(0, |at| at - in_ram), "{case}");
+            if left == Some(999) {
                 continue;
             }
             // What was lost is written again, and the next engine has it.
             e.idle();
             let mut e = e.restart();
-            assert_eq!(e.request(&prompt, &[]), 999);
+            assert_eq!(e.request(&prompt, &[]), 999, "{case}");
         }
+    }
+}
+
+/// A conversation of four turns whose restore points go bad one after the other, from the last to the first.
+/// The strips that lead to a bad one are in the slot when it is found, past the end of what the lease holds
+/// then. The request goes on from there and computes over them.
+#[test]
+fn a_conversation_resumes_from_the_last_turn_that_is_whole() {
+    // Strips get into the slot one at a time or several, and with the drafter's rows or without.
+    for (staging, drafts) in [(0, true), (64 << 10, true), (0, false)] {
+        let mut e = Engine::with(Setup { ssd: SsdCacheConfig { staging_bytes: staging, ..Setup::default().ssd }, ..Setup::default() });
+        e.drafts = drafts;
+        let mut talk = vec![];
+        for turn in 0..4 {
+            talk.extend(stream(10 + turn, 200));
+            e.request(&talk, &stream(20 + turn, 50));
+            talk.extend(stream(20 + turn, 50));
+            e.idle();
+        }
+        let next = cat(&[&talk, &stream(30, 100)]);
+        // On the grid before the end of each prompt, that end itself, and the end of the answer if it got further.
+        let mut whole = e.restore_points();
+        assert_eq!(whole, [192, 199, 448, 449, 640, 699, 704, 896, 949, 960]);
+        while let Some(at) = whole.pop() {
+            e = e.restart();
+            e.drafts = drafts;
+            assert_eq!(e.request(&next, &stream(31, 80)), at, "{whole:?} are left");
+            // The GDP checkpoint it started from is the next to go, before anything this request computed is saved.
+            let name = if drafts { next[..at as usize].to_vec() } else { bare(&next[..at as usize]) };
+            let key = key_of(e.cache().root(), &name, GRID as usize);
+            let record = e.cache().entries().into_iter().find(|r| (r.kind, r.key) == (Kind::Checkpoint, key)).unwrap();
+            e.damage(&record);
+        }
+        e = e.restart();
+        e.drafts = drafts;
+        assert_eq!((e.request(&next, &[]), e.ssd().failed_restores), (0, 1));
     }
 }
 
@@ -684,7 +735,7 @@ fn a_damaged_prompt_end_is_passed_over_before_it_is_deleted() {
     hand_over(&mut e, &barrier);
     let end = e.cache().entries().into_iter().find(|r| (r.kind, r.position) == (Kind::Kv, 999)).unwrap();
     e.damage(&end);
-    assert_eq!((e.request(&prompt, &[]), e.ssd().failed_restores), (0, 1));
+    assert_eq!((e.request(&prompt, &[]), e.ssd().failed_restores), (960, 0));
     assert_eq!(e.cache().find(&prompt, 0, 999, 1).map(|found| found.position()), Some(960));
     assert!(e.restore_points().contains(&999), "the writer has not come to it");
     barrier.open();
@@ -1094,6 +1145,7 @@ fn every_counter_has_its_series() {
         lookups: 15,
         lookup_hits: 16,
         restores: 17,
+        shortened_restores: 36,
         restore_failures: 18,
         restored_strips: 19,
         restored_bytes: 20,
@@ -1108,6 +1160,7 @@ fn every_counter_has_its_series() {
         evicted_strips: 29,
         evicted_bytes: 30,
         corrupt_records: 31,
+        read_errors: 37,
         write_errors: 32,
         manifest_rewrites: 33,
         stale_namespaces_removed: 34,
@@ -1137,6 +1190,7 @@ fn every_counter_has_its_series() {
         "lookups_total 15",
         "lookup_hits_total 16",
         "reads_total 17",
+        "shortened_reads_total 36",
         "failed_reads_total 18",
         "restored_strips_total 19",
         "restored_bytes_total 20",
@@ -1151,6 +1205,7 @@ fn every_counter_has_its_series() {
         "evicted_strips_total 29",
         "evicted_bytes_total 30",
         "corrupt_records_total 31",
+        "read_errors_total 37",
         "write_errors_total 32",
         "manifest_rewrites_total 33",
         "stale_namespaces_removed_total 34",

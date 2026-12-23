@@ -579,6 +579,7 @@ fn the_other_entry_points_allocate_nothing() {
         let y = verifier.sample_row(row, &params, 3).unwrap();
         assert!(kept_ids[..kept].contains(&y) && (kept_probs[..kept].iter().sum::<f64>() - 1.0).abs() < 1e-9);
         assert_eq!(verifier.sample_row(row, &SamplingParams::greedy(), 3).unwrap(), kept_ids[0]);
+        assert_eq!(verifier.sample_row(row, &SamplingParams { temperature: 1e-39, ..params }, 3).unwrap(), kept_ids[0]);
         assert!(matches!(verifier.sample_row(Row::Dense(&[]), &params, 3), Err(SpecError::Rows(_))));
         // The coupled drafter under the same truncation: given that row, its first draft is the sample.
         let coupled = SamplingParams { draw: Draw::GumbelMax, ..params };

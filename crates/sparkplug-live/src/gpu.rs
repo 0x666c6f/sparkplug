@@ -138,11 +138,14 @@ impl Sensor {
         let reasons = ask(&mut f.reasons, |f, out| unsafe { f(d, out) });
         let vram = ask(&mut f.memory, |f, out: &mut MemoryInfo| unsafe { f(d, out) });
         let others = self.others();
-        self.highest_clock = self.highest_clock.max(clock.unwrap_or(0));
+        let works = utilization.unwrap_or(0.0) >= WORKING;
+        if works {
+            self.highest_clock = self.highest_clock.max(clock.unwrap_or(0));
+        }
         let throttle = match (reasons, clock) {
             (Some(bits), _) => Some(REASONS.iter().filter(|(bit, _)| bits & bit != 0).map(|(_, name)| name.to_string()).collect()),
             (None, Some(clock)) if self.f.reasons.is_none() => {
-                let low = utilization.unwrap_or(0.0) >= WORKING && (clock as f64) < LOW_CLOCK * self.highest_clock as f64;
+                let low = works && (clock as f64) < LOW_CLOCK * self.highest_clock as f64;
                 Some(if low { vec!["low_clock".to_string()] } else { vec![] })
             }
             _ => None,
@@ -461,6 +464,22 @@ pub(crate) mod tests {
         assert_eq!(at(1930, 96), [""; 0], "above 80 % of 2,400 MHz");
         assert_eq!(at(1910, 96), ["low_clock"]);
         assert_eq!(at(400, 0), [""; 0], "it idles");
+    }
+
+    /// A cold GPU with little to do may run faster than one that works can for long.
+    #[test]
+    fn the_clock_of_a_gpu_that_idles_is_no_measure() {
+        let f = gb10();
+        let mut s = sensor(&f);
+        let mut at = |clock, busy| {
+            f.clock.set(SUCCESS, clock);
+            f.busy.set(SUCCESS, busy);
+            s.read().gpu.throttle.unwrap()
+        };
+        assert_eq!(at(3_000, 10), [""; 0]);
+        assert_eq!(at(2_300, 96), [""; 0], "the best clock it has had at work");
+        assert_eq!(at(2_400, 96), [""; 0]);
+        assert_eq!(at(1_900, 96), ["low_clock"]);
     }
 
     #[test]

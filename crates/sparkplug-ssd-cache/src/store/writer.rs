@@ -346,23 +346,28 @@ impl Writer {
 
         // What of it is new, and whether the tree stays prefix-closed and checkpoint-terminated
         // with it. Nothing but this thread changes the tree, so what holds here holds at publish.
+        // A record on its path that a reader has just found bad is about to go, and what hangs from
+        // it too: then the transaction is refused, and its author plans another.
         let layout = self.sh.layout;
         let mut st = self.sh.lock();
         let mut fresh: KeyMap<u64> = KeyMap::default();
         let mut with_ckpt: HashSet<Key> = HashSet::new();
         let mut keep = vec![false; t.puts.len()];
-        let mut valid = st.index.usable(&t.parent).is_some();
+        let mut valid = st.reachable(&t.parent);
         for (i, p) in t.puts.iter().enumerate() {
             let existing = st.index.get(&p.key);
             match p.kind {
-                Kind::Kv if existing.is_some() || fresh.contains_key(&p.key) => {}
+                // What is there already is not kept twice.
+                Kind::Kv if existing.is_some() => valid &= st.index.usable(&p.key).is_some(),
+                Kind::Kv if fresh.contains_key(&p.key) => {}
                 Kind::Kv => {
                     let above = st.index.get(&p.parent).map(|n| n.position).or_else(|| fresh.get(&p.parent).copied());
                     valid &= p.position > 0 && above == Some(layout.strip_start(p.position));
                     fresh.insert(p.key, p.position);
                     keep[i] = true;
                 }
-                Kind::Checkpoint if existing.is_some_and(|n| n.ckpt.is_some()) || with_ckpt.contains(&p.key) => {}
+                Kind::Checkpoint if existing.is_some_and(|n| n.ckpt.is_some()) => valid &= existing.is_some_and(|n| n.restore_point().is_some()),
+                Kind::Checkpoint if with_ckpt.contains(&p.key) => {}
                 Kind::Checkpoint => {
                     let at = existing.map(|n| n.position).or_else(|| fresh.get(&p.key).copied());
                     valid &= at == Some(p.position) && p.key != st.index.root();
@@ -457,7 +462,15 @@ impl Writer {
         if let Some(o) = &self.sh.observer {
             o.committed(&named);
         }
-        t.promise.keep();
+        // The frame can take a while to reach the drive. If a reader has found the path bad meanwhile, all this
+        // goes next, and the author must not count on it.
+        let restorable = {
+            let st = self.sh.lock();
+            t.puts.iter().filter(|p| p.kind == Kind::Checkpoint).all(|p| st.restorable(&p.key))
+        };
+        if restorable {
+            t.promise.keep();
+        }
         self.punch_all(&duplicates);
         self.delete(orphaned, false);
     }
@@ -759,7 +772,6 @@ impl Writer {
                     }
                     Kind::Checkpoint => {
                         st.index.remove_ckpt(&key, &mut removed);
-                        st.index.release_quarantine(&key);
                     }
                 }
             }

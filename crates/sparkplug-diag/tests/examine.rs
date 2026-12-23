@@ -1,10 +1,12 @@
 //! What is wrong is named, and nothing else is.
 mod common;
 
+use std::time::{Duration, Instant};
+
 use common::{meta, Random};
 use serde_json::{json, Value};
-use sparkplug_core::telemetry::{DraftSource, Span, SpanKind, StepShapeWord, Telemetry};
-use sparkplug_diag::{examine, fault, part, read, trace, write, Bundle, Finding, Meta, Part, Reason, Redactor, Report, Severity};
+use sparkplug_core::telemetry::{DraftSource, Mode, Span, SpanKind, StepShapeWord, Telemetry};
+use sparkplug_diag::{examine, fault, part, read, trace, write, Bundle, Finding, Meta, Part, Reason, Redactor, Report, Severity, StepRow};
 
 const MS: u64 = 1000;
 const SECOND: u64 = 1_000_000;
@@ -81,6 +83,19 @@ impl Server {
             }
             self.now_us += us(i) + 40;
         }
+    }
+
+    /// One program for several streams: how many drafts each has of its own, and from whom. The windows have rows for
+    /// the most of them. Of a stream's drafts the first is right, and no other.
+    fn program(&mut self, own: &[(u8, DraftSource)], dur_us: u64) {
+        let (streams, most) = (own.len() as u8, own.iter().map(|o| o.0).max().unwrap());
+        for (slot, &(k, source)) in own.iter().enumerate() {
+            let n_acc = k.min(1);
+            let shape = StepShapeWord { batch: streams, graph_batch: streams, k, rows: 1 + most, n_emit: 1 + n_acc, n_acc }.pack();
+            let (request, slot, start_us) = (812 + slot as u64, slot as u32, self.now_us);
+            self.tel.ring.push(&Span { kind: SpanKind::DecodeStep, mode: 1, slot, request, start_us, dur_us, args: [500, shape, 900, source as u64] });
+        }
+        self.now_us += dur_us + 40;
     }
 
     fn set(&mut self, path: &str, value: Value) {
@@ -299,6 +314,78 @@ fn a_step_goes_by_who_drafted_for_it() {
     }
 }
 
+/// A stream may have fewer drafts than the windows of its program have rows for, or none. Its step takes as long as
+/// those of the others.
+#[test]
+fn a_step_goes_by_the_windows_of_its_program() {
+    let of_four = |s: &Server| {
+        let steps = Report::of(&s.bundle()).steps.into_iter().filter(|r| r.streams == 4);
+        steps.map(|r| (r.k, r.source, r.steps, r.tokens_per_step, r.acceptance)).collect::<Vec<_>>()
+    };
+    let mut s = healthy();
+    (0..100).for_each(|_| s.program(&[(0, DraftSource::None), (1, DraftSource::Mtp), (2, DraftSource::Mtp), (1, DraftSource::Lookup)], 31_000));
+    // Whoever has no drafts has none that were wrong.
+    assert_eq!(of_four(&s), [(2, "lookup", 100, 2.0, Some(1.0)), (2, "mtp", 100, 2.0, Some(2.0 / 3.0)), (2, "none", 100, 1.0, None)]);
+
+    // An older trace does not say from whom they are. Without a drafter there are as many of the host as there are rows for.
+    s = healthy();
+    for (k, rows, n_acc) in [(1, 3, 1), (0, 5, 3), (0, 1, 0)] {
+        let line = json!({"type": "span", "kind": "decode_step", "t_us": s.now_us, "dur_us": 31_000, "request": 812, "slot": 0,
+                          "batch": 4, "graph_batch": 4, "k": k, "rows": rows, "n_emit": 1 + n_acc, "n_acc": n_acc});
+        s.more += &format!("{line}\n");
+        s.now_us += 31_040;
+    }
+    assert_eq!(of_four(&s), [(0, "none", 1, 1.0, None), (2, "mtp", 1, 2.0, Some(1.0)), (4, "lookup", 1, 4.0, Some(0.75))]);
+}
+
+/// `/metrics` counts the steps since the start of a server, and a bundle has the last ones. Whoever compares them finds
+/// the same shapes in both.
+#[test]
+fn a_report_tells_steps_apart_as_the_metrics_do() {
+    let (tel, begin, mut random) = (Telemetry::default(), Instant::now(), Random(5));
+    for i in 0..2000 {
+        let own: Vec<(u8, DraftSource)> = (0..1 + random.below(8))
+            .map(|_| match random.below(DraftSource::ALL.len()) {
+                0 => (0, DraftSource::None),
+                n => (1 + random.below(7) as u8, DraftSource::ALL[n]),
+            })
+            .collect();
+        let (streams, rows) = (own.len() as u8, 1 + own.iter().map(|o| o.0).max().unwrap());
+        let (start, took) = (begin + i * Duration::from_millis(40), Duration::from_millis(30));
+        for (slot, &(k, source)) in own.iter().enumerate() {
+            // A token may also match in a row that the stream had no draft for. That counts for nobody.
+            let n_acc = random.below(rows as usize) as u8;
+            let shape = StepShapeWord { batch: streams, graph_batch: streams, k, rows, n_emit: 1 + n_acc, n_acc };
+            tel.step_from(source, Mode::Speculative, slot as u64, slot as u32, start, took, 500, shape, 0);
+        }
+    }
+    let mut rows = Report::of(&read(&common::packed(&[trace(&tel, &[])])[..]).unwrap()).steps;
+    for s in tel.steps_by_shape() {
+        let same = |r: &StepRow| (r.streams as usize, r.k as usize, r.source) == (s.streams, s.k, s.source.name());
+        let row = rows.remove(rows.iter().position(same).unwrap_or_else(|| panic!("the report has no {s:?}")));
+        let [drafted, accepted] = [s.drafted, s.accepted].map(|by_position| by_position.iter().sum::<u64>() as f64);
+        assert_eq!(row.acceptance, (drafted > 0.0).then(|| accepted / drafted), "{row:?}");
+    }
+    assert_eq!(rows, [], "the metrics have none of these");
+}
+
+/// By the table that the engine plans with, four streams take 22 ms for a step without drafts, and 33 ms for one with
+/// rows for two.
+#[test]
+fn a_stream_is_not_slow_because_others_have_drafts() {
+    let mut s = healthy();
+    let mut own = [(0, DraftSource::None); 4];
+    (0..600).for_each(|_| s.program(&own, 22_000));
+    own[3] = (2, DraftSource::Mtp);
+    (0..600).for_each(|_| s.program(&own, 33_000));
+    assert_eq!(s.findings(), []);
+    // Now all four are.
+    (0..600).for_each(|_| s.program(&own, 50_000));
+    let text = s.finding("step_slow", Severity::Warning).text;
+    assert!(text.starts_with("steps with 4 streams, K = 2 were slow for "), "{text}");
+    assert!(text.ends_with(": a median of 50.0 ms, against 33.0 ms at their best"), "{text}");
+}
+
 #[test]
 fn a_step_that_stalled() {
     let mut s = healthy();
@@ -311,6 +398,15 @@ fn a_step_that_stalled() {
     assert_eq!(
         s.finding("step_stall", Severity::Info).text,
         "2 steps took more than three times as long as usual: the longest 71.0 ms with 1 stream, K = 2, where 18.4 ms is usual"
+    );
+    // However many kinds of drafts were in it, it is one step.
+    s = healthy();
+    let own = [(0, DraftSource::None), (1, DraftSource::Mtp), (2, DraftSource::Lookup)];
+    (0..100).for_each(|_| s.program(&own, 28_000));
+    s.program(&own, 95_000);
+    assert_eq!(
+        s.finding("step_stall", Severity::Info).text,
+        "1 step took more than three times as long as usual: 95.0 ms with 3 streams, K = 2 and drafts by lookup, where 28.0 ms is usual"
     );
     // The first step of a graph builds it.
     s = healthy();

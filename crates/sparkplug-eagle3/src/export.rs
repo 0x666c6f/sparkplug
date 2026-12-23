@@ -147,7 +147,7 @@ pub struct TapSequence {
 }
 
 impl TapSequence {
-    fn validate(&self, c: TapConfig) -> io::Result<u32> {
+    pub(crate) fn validate(&self, c: TapConfig) -> io::Result<u32> {
         let len = u32::try_from(self.token_ids.len()).map_err(|_| invalid("sequence too long"))?;
         let n = u64::from(len);
         if len == 0

@@ -43,7 +43,8 @@ pub enum Draw {
 /// The sampling parameters K14 implements in graph (penalties and logit bias stay on the host).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SamplingParams {
-    /// 0 is greedy: the largest logit, ties to the lower token id.
+    /// 0 is greedy: the largest logit, ties to the lower token id. So is one so small that the
+    /// largest logit over it overflows.
     pub temperature: f32,
     /// 0 is off.
     pub top_k: u32,
@@ -175,7 +176,8 @@ pub enum Rule<'a> {
     /// Accept the child that carries the token sampled from the trunk. Exact for any tree.
     Equality,
     /// Rejection sampling against the declared draft distributions. Exact when the children obey
-    /// the contract of [`DraftDists`]; at temperature 0 it is the equality rule.
+    /// the contract of [`DraftDists`]; at temperature 0 it is the equality rule. Whatever is
+    /// declared, it emits no token the trunk rules out: masked, or dropped by a truncation.
     Residual(&'a dyn DraftDists),
 }
 
@@ -547,17 +549,23 @@ impl Verifier {
     /// candidates whose [`weight`] is at least `min_p` (the best one's is 1), which are sorted by
     /// decreasing logit (ties to the lower id) with their weights in `p`; then `top_k` keeps the
     /// first k, and `top_p` the shortest prefix whose share of the weight still kept reaches
-    /// `top_p`. Returns how many candidates are kept and their total weight.
+    /// `top_p`. Where the best logit over the temperature overflows there are no weights, and the best
+    /// candidate is all that is kept, as `RowSampler` there has it. Returns how many candidates are
+    /// kept and their total weight.
     fn distribution(&mut self, params: &SamplingParams) -> (usize, f64) {
         let t = params.temperature;
         let best = self.best();
         let m = best.1 / t;
+        if !m.is_finite() {
+            self.c.clear();
+            self.c.push(best);
+            self.p.clear();
+            self.p.push(1.0);
+            return (1, 1.0);
+        }
         if params.min_p > 0.0 {
             let min_p = params.min_p as f64;
             self.c.retain(|&(_, l)| weight(l, t, m) >= min_p);
-            if self.c.is_empty() {
-                self.c.push(best);
-            }
         }
         // A total order, so the kept list is the same whatever order the candidates came in.
         self.c.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal).then(a.0.cmp(&b.0)));
@@ -686,8 +694,9 @@ impl Verifier {
                 total += v;
             }
             if total <= 0.0 {
-                // Only rounding leads here: a rejection means the target had mass elsewhere.
-                return Ok((token, Some(child)));
+                // Only rounding leads here: a rejection means the target had mass elsewhere. The child is
+                // emitted after all, or the best candidate where the target has nothing for the child.
+                return Ok(if target > 0.0 { (token, Some(child)) } else { (self.c[0].0, None) });
             }
             for v in &mut self.r {
                 *v /= total;
@@ -803,7 +812,8 @@ fn walk(
 /// (the Gumbel-top-k trick). `position` is the position of the drafted token. With the same seed
 /// and [`Draw::GumbelMax`] the verifier perturbs the trunk's logits with the same noise, so where
 /// the drafter's distribution equals the trunk's the first candidate is the trunk's sample.
-/// Temperature 0: the largest logits, with their probabilities at temperature 1.
+/// Temperature 0, or one so small that logits overflow: the largest logits, with their probabilities
+/// at temperature 1.
 ///
 /// The whole row is ranked. A sampler with `min_p`, `top_k` or `top_p` draws among the candidates
 /// it keeps, and a draft outside them is never accepted: [`Verifier::coupled_drafts`] ranks only
@@ -813,21 +823,22 @@ pub fn gumbel_top_k(row: Row<'_>, temperature: f32, seed: u64, position: Positio
     if n == 0 {
         return 0;
     }
-    let scale = if temperature > 0.0 { temperature } else { 1.0 };
     let at = |i: usize| match row {
         Row::Dense(l) => (i as TokenId, l[i]),
         Row::Sparse { ids, logits } => (ids[i], logits[i]),
     };
+    let top = (0..row.len()).fold(f32::NEG_INFINITY, |top, i| top.max(at(i).1));
+    // A temperature so small that logits overflow leaves the sampler nothing but the best one, as 0 does.
+    let temperature = if (top / temperature).is_finite() { temperature } else { 0.0 };
+    let scale = if temperature > 0.0 { temperature } else { 1.0 };
     let mut keys = [f64::NEG_INFINITY; MAX_ROWS];
     let mut picks: [(TokenId, f32); MAX_ROWS] = [(0, 0.0); MAX_ROWS];
     let mut held = 0usize;
-    let mut top = f32::NEG_INFINITY;
     for i in 0..row.len() {
         let (id, logit) = at(i);
         if logit.is_nan() {
             continue;
         }
-        top = top.max(logit);
         let key = if temperature > 0.0 { (logit / scale) as f64 + gumbel(seed, position, id) } else { logit as f64 };
         // Insertion into the best `n` so far; ties keep the lower token id first.
         let mut j = held;
@@ -1126,6 +1137,61 @@ mod tests {
         assert_eq!(top.map(|c| c.0), [1, 2, 3]);
         assert_eq!(v.coupled_drafts(Row::Dense(&[1.0, 2.0]), &plain, 0, &mut []).unwrap(), 0);
         assert!(v.coupled_drafts(Row::Dense(&[]), &plain, 0, &mut top).is_err());
+    }
+
+    /// Over such a temperature the logits are infinite and their weights not numbers, and a draw by those
+    /// ends at the least likely token. The engine's sampler takes the best one.
+    #[test]
+    fn at_a_vanishing_temperature_the_best_token_is_left() {
+        let masked = f32::NEG_INFINITY;
+        let mut v = Verifier::new(4);
+        for (logits, best) in [([-3.0f32, 9.0, 40.0, 7.0], 2), ([-3.0, -9.0, masked, -7.0], 0), ([1.0, 5.0, 5.0, masked], 1)] {
+            let row = Row::Dense(&logits);
+            for temperature in [1e-39f32, 1e-45] {
+                for (top_k, top_p, min_p) in [(0, 1.0f32, 0.0f32), (3, 1.0, 0.0), (0, 0.9, 0.0), (0, 1.0, 0.05)] {
+                    for draw in [Draw::InverseCdf, Draw::GumbelMax] {
+                        let params = SamplingParams { temperature, top_k, top_p, min_p, seed: 5, draw };
+                        assert_eq!(v.sample_row(row, &params, 6).unwrap(), best, "{logits:?}, {params:?}");
+                        let (mut ids, mut probs, mut drafts) = ([9; 4], [9.0; 4], [(9, 9.0); 4]);
+                        assert_eq!(v.kept_distribution(row, &params, &mut ids, &mut probs).unwrap(), 1);
+                        assert_eq!(v.coupled_drafts(row, &params, 6, &mut drafts).unwrap(), 1);
+                        assert_eq!((ids[0], probs[0], drafts[0]), (best, 1.0, (best, 1.0)));
+                    }
+                }
+                // A drafter that ranks its whole row has the best token first, too: it ranks as at temperature 0.
+                let (mut cold, mut greedy) = ([(9, 9.0); 4], [(9, 9.0); 4]);
+                assert_eq!((gumbel_top_k(row, temperature, 5, 6, &mut cold), gumbel_top_k(row, 0.0, 5, 6, &mut greedy)), (4, 4));
+                assert_eq!((cold, cold[0].0), (greedy, best));
+            }
+        }
+    }
+
+    /// The drafter gives the trunk's token all its weight but for a rounding error, and drafts another one:
+    /// rejecting that takes all the target had. The draft is still not to be emitted.
+    #[test]
+    fn a_draft_the_target_has_nothing_for_is_not_emitted_when_the_residual_vanishes() {
+        struct Declared([f32; 3]);
+        impl DraftDists for Declared {
+            fn dist(&self, _: usize) -> Option<(&[TokenId], &[f32])> {
+                Some((&[0, 1, 2], &self.0))
+            }
+        }
+        let masked = f32::NEG_INFINITY;
+        let mut v = Verifier::new(3);
+        for (logits, top_k, weights, drafts) in [
+            ([masked, 5.0, masked], 0, [0.0, 1.0, 1e-20], &[2][..]),
+            // Dropped by a truncation.
+            ([4.0, 5.0, 4.0], 1, [0.0, 1.0, 1e-20], &[2]),
+            // The first draft, rejected, took the little the target had for the second.
+            ([-90.0, 5.0, -90.0], 0, [1.0, 1e-18, 1e-36], &[0, 2]),
+        ] {
+            let tree = DraftTree::from_parents(9, drafts, &[0, 0][..drafts.len()]).unwrap();
+            let data = [logits; 3].concat();
+            let params = SamplingParams { top_k, ..SamplingParams::sampled(1.0, 1) };
+            let input = VerifyInput { rule: Rule::Residual(&Declared(weights)), ..input(params) };
+            let out = v.verify(&tree, &DenseRows { data: &data, vocab: 3 }, &input).unwrap();
+            assert_eq!((out.emitted(), out.accepted()), (&[1][..], 0), "{logits:?}, top_k {top_k}");
+        }
     }
 
     #[test]

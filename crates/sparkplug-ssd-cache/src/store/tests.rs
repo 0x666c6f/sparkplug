@@ -9,7 +9,7 @@ use super::*;
 use crate::format::{manifest_file_name, segment_file_name, MARKER_FILE, TMP_SUFFIX};
 use crate::key::{chain, key_of};
 use crate::sim::{CrashImage, DirOps, Fault, OpKind, SimFs, Unsynced};
-use crate::testing::{audit, exact, fill_node, prompt, restore, spill, Collected};
+use crate::testing::{audit, exact, exact_up_to, fill_node, prompt, restore, spill, Collected};
 use crate::vfs::{OpenOpts, Vfs};
 use crate::NamespaceBuilder;
 
@@ -82,6 +82,12 @@ impl Rig {
         edit(&mut bytes[loc.offset as usize..loc.end() as usize]);
         self.sim.overwrite(&path, bytes);
     }
+
+    /// A sector of the record goes bad: the drive does not return it any more.
+    fn spoil(&self, loc: &Loc) {
+        let at = loc.end() - 1;
+        self.sim.spoil(&self.segment_path(loc), at..at + 1, std::io::ErrorKind::Other);
+    }
 }
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -113,9 +119,9 @@ struct Raw {
     tokens: Vec<u32>,
 }
 
-/// Sends one transaction made of exactly `records`, bypassing the driver's planning. Returns
-/// whether it is durable.
-fn raw_txn(cache: &SsdPrefixCache, parent: Key, records: &[Raw]) -> bool {
+/// Hands over one transaction made of exactly `records`, bypassing the driver's planning, and does not
+/// commit it yet.
+fn raw_open(cache: &SsdPrefixCache, parent: Key, records: &[Raw]) -> SpillTxn {
     let mut txn = cache.begin(parent).unwrap();
     let mut chunk = cache.chunk().unwrap();
     for r in records {
@@ -123,7 +129,12 @@ fn raw_txn(cache: &SsdPrefixCache, parent: Key, records: &[Raw]) -> bool {
         fill_node(&cache.layout(), r.kind, &r.key, &r.tokens, payload);
     }
     txn.submit(chunk);
-    let receipt = txn.commit().unwrap();
+    txn
+}
+
+/// Commits such a transaction. Returns whether it is durable.
+fn raw_txn(cache: &SsdPrefixCache, parent: Key, records: &[Raw]) -> bool {
+    let receipt = raw_open(cache, parent, records).commit().unwrap();
     assert!(cache.flush(WAIT));
     receipt.committed().expect("the writer is done with it")
 }
@@ -409,6 +420,88 @@ fn a_transaction_that_would_break_the_tree_is_discarded_whole() {
     assert_eq!(restored(&cache, &tokens), Some(32));
 }
 
+/// A reader finds a record bad, and before the writer has deleted it comes a transaction that brings the same
+/// record again. Taken for a duplicate, the good copy would go the way of the bad one, and its author would
+/// have been told that it is safe.
+#[test]
+fn a_good_copy_is_not_taken_for_the_duplicate_of_a_bad_record() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(1 << 20));
+    let tokens = path(1, 4);
+    spill(&cache, &tokens, &[16, 32]);
+    for (kind, position) in [(Kind::Checkpoint, 32), (Kind::Kv, 24)] {
+        let bad = entry(&cache, kind, position);
+        assert!(cache.sh().lock().index.quarantine(kind, &bad.key, &Rec { loc: bad.loc, seq: bad.seq }));
+        assert!(!raw_txn(&cache, cache.root(), &raw_path(&cache, &tokens, 4, true)), "{kind:?} at {position}");
+        // Now the writer hears of it, and the same transaction again is a different matter.
+        cache.sh().lock().drops.push((kind, bad.key));
+        assert!(raw_txn(&cache, cache.root(), &raw_path(&cache, &tokens, 4, true)), "{kind:?} at {position}");
+        assert!(entry(&cache, kind, position).seq > bad.seq);
+        assert_eq!(restored(&cache, &tokens), Some(32));
+    }
+    let s = cache.stats();
+    assert_eq!((s.txns_aborted, s.live_strips, s.live_checkpoints), (2, 4, 2));
+    assert_eq!(rig.log_bytes(), 4 * STRIP + 2 * CKPT);
+}
+
+/// The record a reader finds bad lies far above the node that a transaction hangs from. That node is as good as
+/// ever, and goes all the same: what commits below it would be gone in the next moment, and its author would have
+/// been told that it is safe.
+#[test]
+fn nothing_commits_below_a_record_that_is_about_to_go() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(1 << 20));
+    let tokens = path(1, 6);
+    spill(&cache, &tokens, &[16, 32]);
+    let mut above = raw_path(&cache, &tokens, 6, true);
+    let below = above.split_off(4);
+    let txn = raw_open(&cache, above[3].key, &below);
+    assert!(cache.flush(WAIT), "all of it is written");
+    let bad = entry(&cache, Kind::Kv, 8);
+    {
+        let mut st = cache.sh().lock();
+        assert!(st.index.quarantine(Kind::Kv, &bad.key, &Rec { loc: bad.loc, seq: bad.seq }));
+        st.drops.push((Kind::Kv, bad.key));
+    }
+    let receipt = txn.commit().unwrap();
+    assert!(cache.flush(WAIT));
+    assert_eq!(receipt.committed(), Some(false));
+    let s = cache.stats();
+    assert_eq!((s.txns_committed, s.txns_aborted, s.live_bytes, rig.log_bytes()), (2, 1, 0, 0), "everything hung from the first strip");
+    // Its author plans again, and brings the whole path.
+    assert_eq!(spill(&cache, &tokens, &[16, 32, 48]), 3);
+    assert_eq!(restored(&cache, &tokens), Some(48));
+}
+
+/// The reader may also be too late for that check: the frame is on the drive, which can take a while, and its
+/// author waits for the answer.
+#[test]
+fn a_receipt_is_no_promise_for_what_was_found_bad_during_the_commit() {
+    let rig = Rig::new();
+    let door = Arc::new(Door::default());
+    let (cache, _) = rig.open(SsdCacheConfig { observer: Some(door.clone()), ..cfg(1 << 20) });
+    let tokens = path(1, 6);
+    spill(&cache, &tokens, &[16, 32]);
+    let mut above = raw_path(&cache, &tokens, 6, true);
+    let below = above.split_off(4);
+    door.until(|s| {
+        *s = DoorState { closed: true, writer_is_there: false };
+        true
+    });
+    let receipt = raw_open(&cache, above[3].key, &below).commit().unwrap();
+    door.until(|s| s.writer_is_there);
+    rig.spoil(&entry(&cache, Kind::Kv, 8).loc);
+    assert!(restore(&cache, &tokens, 0, 50, STRIDE).unwrap().is_err(), "nothing leads around the first strip");
+    assert_eq!(receipt.committed(), None);
+    door.close(false);
+    assert!(cache.flush(WAIT));
+    assert_eq!(receipt.committed(), Some(false));
+    let s = cache.stats();
+    assert_eq!((s.txns_committed, s.txns_aborted, s.live_bytes, rig.log_bytes()), (3, 0, 0, 0));
+    assert_eq!(spill(&cache, &tokens, &[16, 32, 48]), 3);
+    assert_eq!(restored(&cache, &tokens), Some(48));
+}
+
 #[test]
 fn a_receipt_says_what_became_of_a_transaction() {
     let rig = Rig::new();
@@ -628,7 +721,7 @@ fn the_free_space_reserve_comes_before_the_budget() {
 }
 
 #[test]
-fn a_damaged_kv_strip_is_a_miss_and_takes_what_hangs_below_it() {
+fn a_damaged_kv_strip_takes_what_hangs_below_it_and_the_restore_goes_back_before_it() {
     let rig = Rig::new();
     let (cache, _) = rig.open(cfg(1 << 20));
     let tokens = path(1, 6);
@@ -637,16 +730,20 @@ fn a_damaged_kv_strip_is_a_miss_and_takes_what_hangs_below_it() {
     rig.damage(&entry(&cache, Kind::Kv, 40).loc, |rec| rec[RECORD_HEADER_BYTES + 100] ^= 0x10);
     let end = entry(&cache, Kind::Checkpoint, 48).key;
     assert!(cache.has_checkpoint(&end));
-    let err = restore(&cache, &tokens, 0, 50, STRIDE).unwrap().unwrap_err();
-    assert_eq!(err, RestoreError::Corrupt { kind: Kind::Kv, position: 40, error: RecordError::Payload });
+    let (position, got) = restore(&cache, &tokens, 0, 50, STRIDE).unwrap().unwrap();
+    assert_eq!((position, got.strips.iter().map(|s| s.0).collect::<Vec<_>>()), (24, vec![8, 16, 24, 32]), "the fourth came with the first three");
+    exact_up_to(&cache, &tokens, 0, 24, &got).unwrap();
     assert!(!cache.has_checkpoint(&end), "whether or not the writer got to it");
     assert!(cache.flush(WAIT));
     let s = cache.stats();
-    assert_eq!((s.corrupt_records, s.restore_failures, s.restores), (1, 1, 0));
+    assert_eq!((s.corrupt_records, s.read_errors), (1, 0));
+    assert_eq!((s.lookups, s.lookup_hits, s.restores, s.shortened_restores, s.restore_failures), (1, 1, 1, 1, 0));
+    assert_eq!((s.restored_strips, s.restored_bytes), (4, 4 * STRIP + CKPT));
     // Strips 40 and 48 and the GDP checkpoint at 48 are gone, and with them strip 32, which led nowhere else.
     assert_eq!((s.live_strips, s.live_checkpoints), (3, 1));
     assert_eq!(rig.log_bytes(), 3 * STRIP + CKPT);
     assert_eq!(restored(&cache, &tokens), Some(24));
+    assert_eq!(cache.stats().shortened_restores, 1, "the lookup knows by now");
     // The next spill of the same path puts it back.
     assert_eq!(spill(&cache, &tokens, &[48]), 1);
     assert_eq!(restored(&cache, &tokens), Some(48));
@@ -741,6 +838,314 @@ fn a_read_error_is_a_miss_and_the_path_is_dropped() {
     assert_eq!((report.strips, report.checkpoints, report.dropped_records), (0, 0, 7));
     assert!(cache.entries().is_empty());
     assert_eq!(rig.log_bytes(), 0);
+}
+
+/// Many conversations begin alike and share their first strips. One read brings those and the first strips of
+/// one conversation's own: when it fails for a sector of the latter, the others lose nothing.
+#[test]
+fn a_bad_sector_in_one_conversation_costs_the_others_nothing() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(1 << 20));
+    let stem = path(1, 2)[..2 * STRIDE as usize].to_vec();
+    let conversations: Vec<Vec<u32>> = (2..5).map(|seed| [&stem[..], &path(seed, 6)].concat()).collect();
+    for c in &conversations {
+        spill(&cache, c, &[4 * STRIDE, 8 * STRIDE]);
+    }
+    let there = |cache: &SsdPrefixCache| conversations.iter().map(|c| restored(cache, c)).collect::<Vec<_>>();
+    assert_eq!(there(&cache), [Some(64); 3]);
+    let own = key_of(cache.root(), &conversations[0][..3 * STRIDE as usize], STRIDE as usize);
+    let bad = cache.entries().into_iter().find(|e| e.key == own).unwrap();
+    rig.spoil(&bad.loc);
+    let err = restore(&cache, &conversations[0], 0, 66, STRIDE).unwrap().unwrap_err();
+    assert_eq!(err, RestoreError::Io("KV strip at position 24: a bad sector".into()), "it says which record it was");
+    assert!(cache.flush(WAIT));
+    assert_eq!(there(&cache), [None, Some(64), Some(64)]);
+    let s = cache.stats();
+    assert_eq!((s.read_errors, s.corrupt_records, s.live_checkpoints), (2, 1, 4));
+}
+
+/// The three reads of this restore: three strips, three more behind the first GDP checkpoint, and the second one.
+const READS: u64 = 3;
+
+fn six_strips() -> (Rig, SsdPrefixCache, Vec<u32>) {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(1 << 20));
+    let tokens = path(1, 6);
+    assert_eq!(spill(&cache, &tokens, &[24, 48]), 2);
+    (rig, cache, tokens)
+}
+
+fn fail_a_read(rig: &Rig, nth: u64, error: std::io::ErrorKind) {
+    rig.sim.inject(Fault { kind: OpKind::Read, path_contains: "seg-".into(), nth, error });
+}
+
+#[test]
+fn a_read_that_fails_once_costs_nothing() {
+    let (rig, cache, tokens) = six_strips();
+    for nth in 0..READS {
+        fail_a_read(&rig, nth, std::io::ErrorKind::Other);
+        assert_eq!(restored(&cache, &tokens), Some(48), "read {nth}");
+        assert_eq!(rig.sim.pending_faults(), 0, "read {nth}");
+    }
+    fail_a_read(&rig, READS, std::io::ErrorKind::Other);
+    assert_eq!((restored(&cache, &tokens), rig.sim.clear_faults()), (Some(48), 1), "there is no other read");
+    let s = cache.stats();
+    assert_eq!((s.read_errors, s.corrupt_records, s.shortened_restores, s.restore_failures), (READS, 0, 0, 0));
+    assert_eq!(audit(&cache).unwrap(), 8);
+}
+
+/// A record that fails twice in a row is given up. Without memory the kernel has not asked the drive, though, and
+/// that says nothing about the record: the next request may have it.
+#[test]
+fn what_the_kernel_had_no_memory_for_stays() {
+    use std::io::ErrorKind::{Other, OutOfMemory, TimedOut};
+    for (error, stays) in [(OutOfMemory, true), (TimedOut, false), (Other, false)] {
+        for (nth, before) in [(0, None), (1, Some(24)), (2, Some(24))] {
+            let (rig, cache, tokens) = six_strips();
+            let case = format!("read {nth} fails with {error:?}");
+            fail_a_read(&rig, nth, error);
+            fail_a_read(&rig, 0, error);
+            match restore(&cache, &tokens, 0, 50, STRIDE).unwrap() {
+                Ok((position, got)) => {
+                    assert_eq!(Some(position), before, "{case}");
+                    exact_up_to(&cache, &tokens, 0, position, &got).unwrap();
+                }
+                Err(e) => assert!(before.is_none() && matches!(e, RestoreError::Io(_)), "{case}: {e}"),
+            }
+            assert!(cache.flush(WAIT));
+            let s = cache.stats();
+            assert_eq!((s.read_errors, s.corrupt_records), (2, !stays as u64), "{case}");
+            assert_eq!(restored(&cache, &tokens), if stays { Some(48) } else { before }, "{case}");
+        }
+    }
+}
+
+/// Before a lost record there may be the end of an earlier prompt, off the grid. That takes its short strip as
+/// well, unless a whole one was delivered that covers it.
+#[test]
+fn a_restore_goes_back_to_where_an_earlier_prompt_ended() {
+    let cases: [(u64, Kind, u64, &[u64], u64); 6] = [
+        (0, Kind::Kv, 24, &[8, 16, 21], 21),
+        (0, Kind::Kv, 32, &[8, 16, 24, 29], 29),
+        (0, Kind::Checkpoint, 40, &[8, 16, 24, 32, 40], 29),
+        // On top of a prefix in RAM that ends within a strip.
+        (18, Kind::Kv, 24, &[21], 21),
+        (26, Kind::Kv, 32, &[29], 29),
+        (26, Kind::Checkpoint, 40, &[32, 40], 29),
+    ];
+    for (floor, kind, lost, strips, end) in cases {
+        let rig = Rig::new();
+        let (cache, _) = rig.open(cfg(1 << 20));
+        let tokens = path(1, 6);
+        spill(&cache, &tokens, &[16, 21, 29, 40]);
+        rig.spoil(&entry(&cache, kind, lost).loc);
+        let case = format!("{} at {lost} lost, {floor} in RAM", kind.name());
+        let (position, got) = restore(&cache, &tokens, floor, 50, 1).unwrap().unwrap();
+        assert_eq!((position, got.strips.iter().map(|s| s.0).collect::<Vec<_>>()), (end, strips.to_vec()), "{case}");
+        exact_up_to(&cache, &tokens, floor, end, &got).unwrap();
+        // The next one goes there at once.
+        assert!(cache.flush(WAIT));
+        let (position, got) = restore(&cache, &tokens, floor, 50, 1).unwrap().unwrap();
+        assert_eq!((position, cache.stats().shortened_restores), (end, 1), "{case}");
+        exact(&cache, &tokens, floor, end, &got).unwrap();
+    }
+}
+
+/// The caller can compute a short way faster than the drive brings it, and that is no different after a loss.
+#[test]
+fn a_restore_goes_back_only_as_far_as_it_is_worth_it() {
+    let cases = [(0, 24, true), (0, 25, false), (8, 16, true), (9, 16, false), (23, 1, true), (24, 1, false), (30, 8, false)];
+    // The end of the very prompt is worth it whatever it gains: that is where this one sets out for.
+    for (limit, cases) in [(50, &cases[..]), (48, &[(0, 24, true), (0, 100, false), (40, 100, false)])] {
+        for &(floor, min_gain, goes_back) in cases {
+            let (rig, cache, tokens) = six_strips();
+            rig.spoil(&entry(&cache, Kind::Checkpoint, 48).loc);
+            let got = restore(&cache, &tokens, floor, limit, min_gain).unwrap();
+            let case = format!("{floor} in RAM, limit {limit}, gain {min_gain}: {got:?}");
+            assert_eq!(got.ok().map(|(position, _)| position), goes_back.then_some(24), "{case}");
+            assert_eq!(cache.stats().restore_failures, !goes_back as u64, "{case}");
+        }
+    }
+}
+
+/// Every restore point that is lost can cost two reads that the drive takes long to fail.
+#[test]
+fn a_restore_gives_up_after_the_fourth_restore_point() {
+    for bad in [3, 4, 5] {
+        let rig = Rig::new();
+        let (cache, _) = rig.open(cfg(1 << 20));
+        let tokens = path(1, 6);
+        spill(&cache, &tokens, &[8, 16, 24, 32, 40, 48]);
+        for i in 0..bad {
+            rig.spoil(&entry(&cache, Kind::Checkpoint, 48 - i * STRIDE).loc);
+        }
+        let got = restore(&cache, &tokens, 0, 50, STRIDE).unwrap();
+        assert!(cache.flush(WAIT));
+        let s = cache.stats();
+        if bad == 3 {
+            assert_eq!((got.unwrap().0, s.read_errors, s.corrupt_records), (24, 6, 3));
+        } else {
+            // It is about the first one that was lost, the one the request was to resume at.
+            assert_eq!(got.unwrap_err(), RestoreError::Io("GDP checkpoint at position 48: a bad sector".into()));
+            assert_eq!((s.read_errors, s.corrupt_records), (8, 4), "whatever lies before it");
+            assert_eq!(restore(&cache, &tokens, 0, 50, STRIDE).unwrap().unwrap().0, if bad == 4 { 16 } else { 8 });
+        }
+    }
+}
+
+/// Looks at how often the nodes of the restore points at 24 and 48 are pinned when the GDP checkpoint arrives,
+/// and takes it or not.
+struct Watch<'a> {
+    cache: &'a SsdPrefixCache,
+    nodes: [Key; 2],
+    pins: Option<(u64, [u32; 2])>,
+    refuse: Option<(Kind, u64)>,
+}
+
+impl Watch<'_> {
+    fn pins(&self) -> [u32; 2] {
+        let st = self.cache.sh().lock();
+        self.nodes.map(|key| st.index.get(&key).map_or(0, |n| n.pins))
+    }
+
+    fn take(&self, kind: Kind, position: u64) -> Result<(), String> {
+        if self.refuse == Some((kind, position)) {
+            return Err("the device is gone".into());
+        }
+        Ok(())
+    }
+}
+
+impl RestoreSink for Watch<'_> {
+    fn strip(&mut self, position: u64, _: &[u8]) -> Result<(), String> {
+        self.take(Kind::Kv, position)
+    }
+
+    fn checkpoint(&mut self, position: u64, _: &[u8]) -> Result<(), String> {
+        self.pins = Some((position, self.pins()));
+        self.take(Kind::Checkpoint, position)
+    }
+}
+
+#[test]
+fn a_restore_that_goes_back_holds_the_new_restore_point_and_lets_go_of_the_old_one() {
+    let (rig, cache, tokens) = six_strips();
+    let nodes = [24, 48].map(|at| entry(&cache, Kind::Checkpoint, at).key);
+    let mut watch = Watch { cache: &cache, nodes, pins: None, refuse: None };
+    let found = cache.find(&tokens, 0, 50, STRIDE).unwrap();
+    assert_eq!((found.position(), watch.pins()), (48, [0, 1]));
+    rig.spoil(&entry(&cache, Kind::Checkpoint, 48).loc);
+    assert_eq!(found.run(&tokens, &mut watch), Ok(24));
+    assert_eq!((watch.pins, watch.pins()), (Some((24, [1, 0])), [0, 0]));
+    // It counts as used now, and the strips that led to the old one go once nobody holds them.
+    assert!(cache.flush(WAIT));
+    assert_eq!((cache.stats().live_strips, cache.stats().live_checkpoints), (3, 1));
+    assert_eq!(rig.log_bytes(), 3 * STRIP + CKPT);
+}
+
+/// What the device refuses is no fault of the record. It ends the restore, also one that has gone back before.
+#[test]
+fn an_error_of_the_sink_ends_the_restore_and_drops_nothing() {
+    for (refuse, damaged) in [((Kind::Kv, 16), 0), ((Kind::Checkpoint, 48), 0), ((Kind::Checkpoint, 24), 1)] {
+        let (rig, cache, tokens) = six_strips();
+        if damaged > 0 {
+            rig.spoil(&entry(&cache, Kind::Kv, 40).loc);
+        }
+        let nodes = [24, 48].map(|at| entry(&cache, Kind::Checkpoint, at).key);
+        let mut watch = Watch { cache: &cache, nodes, pins: None, refuse: Some(refuse) };
+        let error = cache.find(&tokens, 0, 50, STRIDE).unwrap().run(&tokens, &mut watch).unwrap_err();
+        assert_eq!(error, RestoreError::Sink("the device is gone".into()), "{refuse:?}");
+        assert!(cache.flush(WAIT));
+        let s = cache.stats();
+        assert_eq!((s.restores, s.shortened_restores, s.restore_failures, s.corrupt_records), (0, 0, 1, damaged), "{refuse:?}");
+        assert_eq!((watch.pins(), restored(&cache, &tokens)), ([0, 0], Some(if damaged > 0 { 24 } else { 48 })), "{refuse:?}");
+    }
+}
+
+/// A restore was found, and before it runs another one comes to a damaged record of the same path. The path is
+/// deleted and written again. The late one finds the old records gone, or damaged where the drive cannot punch
+/// holes, and leaves the new ones alone.
+#[test]
+fn a_late_restore_does_not_drop_what_came_in_place_of_a_damaged_record() {
+    for punch in [true, false] {
+        let rig = Rig::new();
+        rig.sim.set_punch_supported(punch);
+        let (cache, _) = rig.open(cfg(1 << 20));
+        let tokens = path(1, 6);
+        spill(&cache, &tokens, &[16, 48]);
+        let late = cache.find(&tokens, 0, 50, STRIDE).unwrap();
+        rig.damage(&entry(&cache, Kind::Kv, 40).loc, |rec| rec[300] ^= 1);
+        assert_eq!(restore(&cache, &tokens, 0, 50, STRIDE).unwrap().unwrap().0, 16);
+        assert!(cache.flush(WAIT));
+        assert_eq!((cache.stats().live_strips, spill(&cache, &tokens, &[48])), (2, 1));
+
+        let mut sink = Collected::default();
+        assert_eq!(late.run(&tokens, &mut sink), Ok(16), "punched: {punch}");
+        exact_up_to(&cache, &tokens, 0, 16, &sink).unwrap();
+        assert!(cache.flush(WAIT));
+        let s = cache.stats();
+        assert_eq!((s.corrupt_records, s.shortened_restores, s.live_strips, s.live_checkpoints), (1, 2, 6, 2), "punched: {punch}");
+        assert_eq!((restored(&cache, &tokens), audit(&cache)), (Some(48), Ok(8)), "punched: {punch}");
+    }
+}
+
+/// The writer may be busy for a while, or have no room to record a deletion. Until it gets to a bad GDP
+/// checkpoint, lookups pass it by and find what lies deeper.
+#[test]
+fn a_bad_gdp_checkpoint_does_not_hide_what_lies_below_it() {
+    let rig = Rig::new();
+    let door = Arc::new(Door::default());
+    let (cache, _) = rig.open(SsdCacheConfig { observer: Some(door.clone()), ..cfg(1 << 20) });
+    let tokens = path(1, 6);
+    spill(&cache, &tokens, &[24, 48]);
+    let bad = entry(&cache, Kind::Checkpoint, 24);
+    // The writer stands at the door with another conversation.
+    door.close(true);
+    door.until(|s| {
+        s.writer_is_there = false;
+        true
+    });
+    let (mut txn, mut chunk) = (cache.begin(cache.root()).unwrap(), cache.chunk().unwrap());
+    for r in raw_path(&cache, &path(2, 1), 1, true) {
+        fill_node(&cache.layout(), r.kind, &r.key, &r.tokens, chunk.push(r.kind, r.key, r.parent, r.position).unwrap());
+    }
+    txn.submit(chunk);
+    txn.commit().unwrap();
+    door.until(|s| s.writer_is_there);
+
+    rig.damage(&bad.loc, |rec| rec[300] ^= 1);
+    // Two that were on their way there find the same.
+    for found in [(); 2].map(|()| cache.find(&tokens, 0, 30, STRIDE).unwrap()) {
+        let error = found.run(&tokens, &mut Collected::default()).unwrap_err();
+        assert!(matches!(error, RestoreError::Corrupt { kind: Kind::Checkpoint, position: 24, .. }), "{error}");
+    }
+    assert_eq!(cache.stats().corrupt_records, 1, "one record");
+    assert!(cache.find(&tokens, 0, 30, STRIDE).is_none() && !cache.has_checkpoint(&bad.key));
+    assert_eq!(restored(&cache, &tokens), Some(48));
+    assert!(cache.entries().iter().any(|e| e.seq == bad.seq), "nobody has deleted it yet");
+
+    door.close(false);
+    assert!(cache.flush(WAIT));
+    assert!(!cache.entries().iter().any(|e| e.seq == bad.seq));
+    assert_eq!((restored(&cache, &tokens), audit(&cache)), (Some(48), Ok(9)));
+}
+
+/// A drive that is gone for a while takes no deletion either. What a restore gives up then is gone for this
+/// process, and the next one finds all of it.
+#[test]
+fn a_drive_that_neither_reads_nor_writes_loses_nothing() {
+    let (rig, cache, tokens) = six_strips();
+    fail_a_read(&rig, 0, std::io::ErrorKind::Other);
+    fail_a_read(&rig, 0, std::io::ErrorKind::Other);
+    rig.sim.inject(Fault { kind: OpKind::Write, path_contains: "MANIFEST".into(), nth: 0, error: std::io::ErrorKind::Other });
+    let error = restore(&cache, &tokens, 0, 50, STRIDE).unwrap().unwrap_err();
+    assert_eq!(error, RestoreError::Io("KV strip at position 8: injected fault".into()));
+    assert!(cache.flush(WAIT));
+    assert_eq!((rig.sim.pending_faults(), cache.writes_enabled(), cache.entries().len()), (0, false, 0));
+    drop(cache);
+    let (cache, report) = rig.open(cfg(1 << 20));
+    assert_eq!((report.strips, report.checkpoints, report.dropped_records), (6, 2, 0));
+    assert_eq!((restored(&cache, &tokens), audit(&cache)), (Some(48), Ok(8)));
 }
 
 /// A manifest that is there but cannot be read just now names entries all the same: opening without

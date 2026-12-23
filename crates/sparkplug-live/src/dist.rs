@@ -64,8 +64,8 @@ pub(crate) struct Sample {
     /// Since the end of the stream's step before.
     pub gap: u32,
     pub took: u32,
-    /// The part of it that the index of long contexts explains.
-    pub keys: u16,
+    /// The part of it that long contexts explain. Without an index that can be most of it.
+    pub keys: u32,
     pub streams: u8,
     /// Rows of the window.
     pub rows: u8,
@@ -247,7 +247,7 @@ impl Steps {
     /// Compares every shape's median of the last ten seconds with the best one so far.
     fn pace(&mut self, scratch: &mut Vec<u32>, now: u64, shapes: &mut [ShapeDist]) {
         let first = self.after(now.saturating_sub(BEST_S * SECOND), self.tail);
-        self.by_shape(scratch, first, |s| s.took.saturating_sub(s.keys as u32));
+        self.by_shape(scratch, first, |s| s.took.saturating_sub(s.keys));
         for shape in shapes {
             let source = DraftSource::ALL.iter().position(|s| s.name() == shape.source).unwrap_or(0);
             let i = ((shape.streams as usize - 1) * WINDOWS + shape.k as usize) * SOURCES + source;
@@ -360,7 +360,7 @@ mod tests {
     #[test]
     fn the_best_median_of_a_shape_is_kept_without_the_time_for_the_index() {
         let mut s = Steps::default();
-        let run = |s: &mut Steps, from: u64, seconds: u64, took: u32, keys: u16| {
+        let run = |s: &mut Steps, from: u64, seconds: u64, took: u32, keys: u32| {
             for i in 0..seconds * 50 {
                 s.push(Sample { keys, ..sample(from * SECOND + (i + 1) * 20_000, took, 1, DraftSource::Mtp) });
             }

@@ -25,19 +25,22 @@ pub struct Report {
     pub steps: Vec<StepRow>,
 }
 
-/// The steps of one shape.
+/// The steps of one shape, as `/metrics` tells shapes apart.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StepRow {
     pub streams: u32,
+    /// The drafts that the windows had rows for. A stream may have had fewer of its own.
     pub k: u32,
     /// Where the drafts come from: `none`, `mtp`, `lookup`, `prediction` or `forced`.
     pub source: &'static str,
+    /// One whose streams had drafts from several sources is in the row of each.
     pub steps: u64,
     pub p50_us: u64,
     pub p95_us: u64,
     pub max_us: u64,
     /// For each stream.
     pub tokens_per_step: f64,
+    /// The share of the streams' own drafts that was right. `None` if they had none.
     pub acceptance: Option<f64>,
 }
 
