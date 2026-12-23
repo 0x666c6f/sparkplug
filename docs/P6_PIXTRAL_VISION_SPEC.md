@@ -30,16 +30,21 @@ Embedding injection: the LLM's token embedding lookup is replaced, at `[IMG]` po
 
 **Gating question first:** the checkpoint Sparkplug serves today (NemoChonk / Mistral family, Tekken tokenizer `[REPO]`) — does it ship a `vision_encoder` block and `[IMG]` ids in `tekken.json`? `[UNKNOWN]`. If not, P6 needs a different *stock* checkpoint (Pixtral-12B or Mistral Small 3.x), already on disk — this lane does not download.
 
+**2026-12-23:** the served checkpoint has the ids and vision weights. `[IMG]` is 10, `[IMG_BREAK]` 12 and `[IMG_END]`
+13 in its `tekken.json`: `check_real` in `tests/golden/ttok/generate.py` compares that file's special tokens with a list
+of them `[REPO]`. The checkpoint's vision encoder takes 3,339.2 MB in the baseline `[STUDY §2.1]` and is not converted
+([SPEC.md](SPEC.md) §11). How that encoder is built is not known here ([V2_IDEAS.md](V2_IDEAS.md) §5.4).
+
 ## 2. Integration seams `[REPO]`
 
 | Seam | Where | Today | P6 change |
 |---|---|---|---|
 | Artifact flag | `crates/sparkplug-format/src/header.rs:23` `FLAG_HAS_VISION = 16` | defined, unused anywhere else | set by converter when vision tensors present; loader branches on it |
-| Converter | `crates/sparkplug-format/src/convert/safetensors.rs` | text tensors | map `vision_encoder.*`, `vision_language_adapter.*` (+ `patch_merger.*`) as a separate tensor group, stock dtype (BF16), no re-quant |
-| Tokenizer | `crates/sparkplug-format/src/tekken.rs` (`Tekken`), `toktab.rs` | text special tokens | expose ids of `[IMG]`, `[IMG_BREAK]`, `[IMG_END]`; error if absent |
+| Converter | `crates/sparkplug-format/src/convert/inventory.rs:834` (`tensors`) | text tensors; a `vision_encoder` in a dense `params.json` is refused (`dense.rs:288`) | map `vision_encoder.*`, `vision_language_adapter.*` (+ `patch_merger.*`) as a separate tensor group, stock dtype (BF16), no re-quant |
+| Tokenizer | `crates/sparkplug-format/src/tekken.rs` (`Tekken`), `toktab.rs` | `special(name)` gives the id of any special token | ask it for `[IMG]`, `[IMG_BREAK]`, `[IMG_END]`; error if absent |
 | Request parsing | `crates/sparkplug-server/src/template/request.rs:315` — `image_url`/`image` → `ErrorKind::Unsupported` "text only" | rejected | add `Chunk::Image { … }` to `Content::Chunks` (enum `Content`, l.40; `Message` l.69), only when model has vision; otherwise keep today's 400 |
 | Schema / tests | `crates/sparkplug-server/src/schema.rs:1000`, `crates/sparkplug-server/tests/chat.rs:266` | assert 400 `unsupported_content` | keep these tests for text-only models; add mirrored vision-model tests |
-| Chat rendering | `crates/sparkplug-core/src/chat.rs:44` `ChatMessage { content: String }`; `ChatDialect::MistralV15.render` | string content | needs a segmented content (text / image placeholder) — new type, `ChatMessage` text path untouched |
+| Chat rendering | `crates/sparkplug-server/src/template/mod.rs:291` `MistralV15::render` → `Rendered { segments: Vec<Segment> }` | control tokens and text (`Segment`, l.100) | needs a segment for an image (placeholder) — text path untouched |
 | Engine request | `crates/sparkplug-core/src/engine/request.rs:17` `GenerateRequest { prompt: Vec<TokenId>, … }` | tokens only | add `images: Vec<ImageEmbedSlot>` (default empty) = (token offset, n_tokens, encoded tensor handle) |
 | Reference math | `crates/sparkplug-core/src/reference/` (`common.rs` `Matrix::load`) | CPU text reference | new `reference/vision.rs`: patch-embed conv, RMSNorm, RoPE-2D, attention, SiLU-FFN, adapter |
 | New crate | `crates/sparkplug-vision` (suggested in backlog) | absent | image decode + preprocess + CPU ViT ref; no CUDA dependency |
@@ -85,10 +90,10 @@ Parity gates for merge: (1)–(7) green on CPU; existing text gates unchanged (p
 
 ## 6. Open risks / unknowns
 
-- `[UNKNOWN]` Does the served checkpoint carry vision weights and `[IMG*]` tokens? Decides whether P6 is possible without a new stock model.
+- `[UNKNOWN]` Does the served checkpoint carry vision weights and `[IMG*]` tokens? Decides whether P6 is possible without a new stock model. (2026-12-23: it does, §1.)
 - `[UNKNOWN]` Exact params.json values (patch 14 vs 16, merge, theta, max size, image_token_id) — every number in §1 is `[REPORTED]` until read from the real file.
 - `[UNKNOWN]` mistral_common resize kernel details (bicubic variant, antialias, alpha handling) → pixel-level parity risk.
-- Memory: encoder ~0.4 B params BF16 ≈ 0.8 GB `[ESTIMATE]` extra resident; acceptable on 128 GB but must not shrink KV pool on Spark B without a decision.
+- Memory: encoder ~0.4 B params BF16 ≈ 0.8 GB `[ESTIMATE]` extra resident (2026-12-23: Pixtral's; the served checkpoint's takes 3,339.2 MB in the baseline, §1); acceptable on 128 GB but must not shrink KV pool on Spark B without a decision.
 - Image decoding dependency (`image` crate) adds attack surface: fuzz the decoder, cap sizes.
-- Chat template: exact placement of image tokens vs text in MistralV15/V13 rendering must match mistral_common golden (extend `tests/tok_golden.rs` corpus).
-- Scheduling: a 4096-token image prefill inside a c16 batch can spike ITL for other streams → needs chunked prefill policy.
+- Chat template: exact placement of image tokens vs text in MistralV15/V13 rendering must match mistral_common golden (extend the corpus `tests/golden/ttok/` of `crates/sparkplug-server/tests/ttok.rs`).
+- Scheduling: a 4096-token image prefill inside a c16 batch can spike ITL for other streams → needs chunked prefill policy. (2026-12-23: the engine has one: by default at most 1,024 rows of prompt between two tokens of a stream, `--interleaved-prefill-rows`. It does not cover the encoder's own run.)

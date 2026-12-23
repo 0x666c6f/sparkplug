@@ -193,7 +193,8 @@ down projection with a residual epilogue. Then the final norm, the INT4 head wit
   own path decoded sequentially, before and after the commit.
 - **Conversion.** `sparkplug convert` takes a consolidated (Mistral) or a Hugging Face (Llama, Mistral)
   checkpoint; both give the same payload, byte for byte. `--recipe auto`, the default, chooses `int4`
-  for a checkpoint without routed experts ([WEIGHT_FORMAT.md](../WEIGHT_FORMAT.md) §4.4).
+  for a checkpoint without routed experts ([WEIGHT_FORMAT.md](../WEIGHT_FORMAT.md) §4.4), and since 3003815
+  `packed-int4` for Muse-Glimmer's INT4 release, whose codes it keeps (§4.5).
 - **Correctness reference.** The `tiny_dense` fixture's weights convert exactly, and a textbook f64
   forward pass over the *source* checkpoint, in the source's own RoPE convention, is the oracle. The
   engine's logprobs stay within 0.0169, 0.0166 and 0.0222 of it, as a fraction of the standard deviation
@@ -253,7 +254,8 @@ windows (`sparkplug-models/tests/dense.rs`); `convert`, `run --profile dense|aut
   second architecture and it took it without a change to the resolution, the flag or the label.
 - An explicit `moe` on a dense artifact is a supported control arm: it measures what the router and
   gather seams cost when they have nothing to do.
-- Added surface, all additive: one flag and one environment variable on three subcommands, one field
+- Added surface, all additive: one flag and one environment variable on three subcommands (2026-12-23: and
+  on `doctor`, which takes the flags of `serve`), one field
   each in `EngineConfig`, `ModelInfo` and `RequestRecord`, one error type that converts to
   `EngineError::Config`, JSON keys, one metric. A client that ignores unknown keys sees no difference;
   Rust code that builds those structs without `..Default::default()` names one more field.

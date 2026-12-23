@@ -39,7 +39,7 @@ model. No speed below was measured on a GPU. Tags as in [SPEC.md](../SPEC.md), p
 | Repository | `Qwen/Qwen4-35B-A3B` | `Qwen/Qwen4-35B-A3B-FP8` | `nvidia/Qwen4-35B-A3B-NVFP4` |
 | Tensors of the text model | 1,133 | 64,028 | 123,934 |
 | … in bytes | 112,753,381,400 | 59,263,422,490 | 45,968,052,252 |
-| Experts of the 40 blocks | BF16, a tensor for all 256 of a block | FP8 E4M3, an FP32 scale per 128 × 128 | FP4 E2M1, an E4M3 scale per 16 columns, an FP32 scale per matrix |
+| Experts of the 40 blocks | BF16, two tensors for all 256 of a block | FP8 E4M3, an FP32 scale per 128 × 128 | FP4 E2M1, an E4M3 scale per 16 columns, an FP32 scale per matrix |
 | Experts of the draft layer | BF16 | FP8 | **BF16** |
 | N-gram table, 20,480,458,752 values | BF16 | FP8 E4M3, one scale | FP8 E4M3, one scale |
 | Everything else | BF16 | BF16 | BF16 |
@@ -212,7 +212,7 @@ has more to do for a byte than `MXFP4`: a scale is no power of two, and an MMA t
 | **Both quantized releases, each in its own codes** | **chosen** |
 | FP8 alone | what ADR-014 had. 13.3 GB more memory, a slower step, and a row more costs 1,007 MB instead of 566 |
 | NVFP4 alone | nothing to compare with: transformers reads the FP8 release, and not this one |
-| NVFP4 converted to `MXFP4`, which K06 has a kernel for | another model: a scale of four significant bits over 16 columns does not fit a power of two over 32 |
+| NVFP4 converted to `MXFP4`, which K08 reads | another model: a scale of four significant bits over 16 columns does not fit a power of two over 32 |
 | … or decoded to FP8 or BF16 | the values fit, and the bytes, which are the point, are lost |
 | NVFP4 made of the draft layer's experts as well | a quantization nobody released, to save 36 MB a draft |
 | W4A4, as the release declares it | §4: no byte saved, precision lost |
