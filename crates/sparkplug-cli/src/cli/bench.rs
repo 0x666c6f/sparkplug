@@ -52,7 +52,8 @@ pub struct BenchArgs {
     #[arg(long, default_value_t = 0.0, value_parser = parse_temperature, allow_negative_numbers = true)]
     pub temperature: f32,
     /// Runs the decode suite once for each K of the list: 0, 1, 2, or auto for the engine's choice
-    /// (default: once, at --mtp-k or at the server's own).
+    /// (default: once, at --mtp-k or at the server's own). In process each K has an engine of its own. The run
+    /// ends before one that the machine has no memory left for, and keeps what it has measured.
     #[arg(long, value_delimiter = ',', env = "SPARKPLUG_BENCH_K", value_name = "LIST")]
     pub k: Vec<crate::bench::k::K>,
     /// Cold prefill probe lengths, in tokens.

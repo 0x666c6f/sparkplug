@@ -14,11 +14,12 @@ use sparkplug_core::ids::TokenId;
 use sparkplug_core::tokenizer::Tokenizer;
 
 use super::report::{Cmp, Criterion, Gate, Section, Table, TargetInfo, Why};
+use super::room::Room;
 use super::target::{self, Pass, Remote};
 use super::{min_median_max, off_default, Rng, WORDS};
 use crate::cli::BenchArgs;
 use crate::fail::{Fail, Result, UNCLASSIFIED, USAGE};
-use crate::model::{self, PoolArgs};
+use crate::model::PoolArgs;
 
 /// `(probe tokens, gate, TTFT bound in seconds)` — SPEC.md §10.
 const GATES: [(u32, &str, f64); 2] = [(5960, "G-P1", 1.703), (8139, "G-P2", 2.325)];
@@ -62,9 +63,9 @@ struct Probe {
     skipped: Option<String>,
 }
 
-fn local(a: &BenchArgs, rng: &mut Rng) -> Result<(TargetInfo, Vec<Probe>, Option<Fail>)> {
+fn local(a: &BenchArgs, rng: &mut Rng, room: &mut Room) -> Result<(TargetInfo, Vec<Probe>, Option<Fail>)> {
     let artifact = a.artifact.as_deref().ok_or_else(|| Fail::new(USAGE, "bench needs an artifact or --url"))?;
-    let mut m = model::open_ready(artifact, &a.engine, &PoolArgs::single())?;
+    let mut m = room.open(artifact, &a.engine, &PoolArgs::single())?;
     let max_context = m.engine.info().max_context as u64;
     let mut probes = vec![];
     for &tokens in &a.prefill_tokens {
@@ -154,14 +155,14 @@ fn off_protocol(a: &BenchArgs, p: &Probe, warm_cache: usize, mode: &str) -> Vec<
     off
 }
 
-pub fn run(a: &BenchArgs) -> Result<Section> {
+pub fn run(a: &BenchArgs, room: &mut Room) -> Result<Section> {
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64) ^ ((std::process::id() as u64) << 32);
     let mut rng = Rng::new(nonce);
     let mut lost = None;
     let (info, probes, mode) = if a.url.is_some() {
         remote(a, &mut rng)?
     } else {
-        let (info, probes, trace) = local(a, &mut rng)?;
+        let (info, probes, trace) = local(a, &mut rng, room)?;
         lost = trace;
         let modes: Vec<&String> = probes.iter().flat_map(|p| p.runs.iter().filter_map(|r| r.mode.as_ref())).collect();
         let mode = match modes.first() {

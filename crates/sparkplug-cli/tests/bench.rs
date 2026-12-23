@@ -691,6 +691,25 @@ fn bench_keeps_what_was_measured_before_a_suite_failed() {
     assert_eq!((again, r["incomplete"]["exit_code"].as_i64(), suites(&r)), (exit, Some(exit), vec!["decode-k0".to_string()]), "{err}");
 }
 
+/// What an engine takes is held against the machine before any of it is taken, in every suite that opens one here.
+#[test]
+fn bench_opens_no_engine_that_the_machine_has_no_memory_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("r.json");
+    let (artifact, beyond) = (&fixture().artifact, ["--ram-tier", "1000000GiB", "--report", s(&report)]);
+    let refused = |o: std::process::Output, at: &str| {
+        let says = format!("\nsparkplug: {at}not enough memory for an engine: 1000000.");
+        assert!(code(&o) == 5 && format!("\n{}", stderr(&o)).contains(&says), "exit {}: {}", code(&o), stderr(&o));
+        assert!(stderr(&o).contains("ram tier 1000000.00 GiB") && stderr(&o).contains(" GiB; this machine is too small for it, "), "{}", stderr(&o));
+        assert!(stdout(&o).is_empty() && !report.exists(), "{}", stdout(&o));
+    };
+    for suite in ["decode", "prefill", "exactness", "soak"] {
+        refused(bench(artifact, suite, &beyond), "");
+    }
+    refused(bench(artifact, "all", &beyond), "decode: ");
+    refused(bench(artifact, "decode", &[&beyond[..], &["--k", "0,1"]].concat()), "K = 0: ");
+}
+
 /// A full disk shows when something is written to it. It costs the run its exit code, and of the rest nothing.
 #[test]
 fn bench_loses_no_more_than_what_there_was_no_room_for() {

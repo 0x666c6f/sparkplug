@@ -34,11 +34,12 @@ use sparkplug_core::tokenizer::Tokenizer;
 use super::http::{HttpError, SseEnd};
 use super::k::{self, K};
 use super::report::{Cmp, Criterion, Gate, Held, Section, Table, TargetInfo, Why};
+use super::room::Room;
 use super::target::{self, Remote};
 use super::{off_default, Rng, DEFAULT_CHECKPOINT_BUDGET, DEFAULT_CONCURRENCY, WORDS};
 use crate::cli::BenchArgs;
 use crate::fail::{Fail, Result, USAGE};
-use crate::model::{self, PoolArgs};
+use crate::model::PoolArgs;
 use crate::wire::drafter::KPolicyArg;
 
 /// G-S1 is a soak of this length at the default configuration.
@@ -790,7 +791,7 @@ fn drive(
     samples.into_inner().unwrap()
 }
 
-fn local(a: &BenchArgs, ledger: &Ledger, duration: Duration) -> Result<Measured> {
+fn local(a: &BenchArgs, ledger: &Ledger, duration: Duration, room: &mut Room) -> Result<Measured> {
     let artifact = a.artifact.as_deref().ok_or_else(|| Fail::new(USAGE, "bench needs an artifact or --url"))?;
     let mc = a.max_concurrency;
     let pool = PoolArgs {
@@ -807,7 +808,7 @@ fn local(a: &BenchArgs, ledger: &Ledger, duration: Duration) -> Result<Measured>
         profile: false,
         verify_payload: false,
     };
-    let mut m = model::open_ready(artifact, &a.engine, &pool)?;
+    let mut m = room.open(artifact, &a.engine, &pool)?;
     let info = target::local_info(&m, artifact);
     let t: &dyn Tokenizer = &m.tokenizer;
     let max_context = m.engine.info().max_context as usize;
@@ -1346,10 +1347,10 @@ fn off_protocol(a: &BenchArgs, k: Option<K>) -> Vec<String> {
     off
 }
 
-pub fn run(a: &BenchArgs) -> Result<Section> {
+pub fn run(a: &BenchArgs, room: &mut Room) -> Result<Section> {
     let duration = Duration::from_secs(a.duration);
     let ledger = Ledger::new();
-    let m = if a.url.is_some() { remote(a, &ledger, duration)? } else { local(a, &ledger, duration)? };
+    let m = if a.url.is_some() { remote(a, &ledger, duration)? } else { local(a, &ledger, duration, room)? };
     let elapsed_s = ledger.now();
     let checks = ledger.checks.load(Ordering::Relaxed);
     let inner = ledger.inner.into_inner().unwrap();
