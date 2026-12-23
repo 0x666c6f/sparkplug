@@ -88,6 +88,8 @@ fn a_finished_request_becomes_one_trace() {
     let t = Arc::new(Telemetry::default());
     let mut cfg = quick(&c.address);
     cfg.resource.push(("host.name".into(), "a \"quoted\\\" name\n".into()));
+    // A name counts once, with what it was given last, and an empty one is none.
+    cfg.resource.extend([("service.name".into(), "mine".into()), (String::new(), "nameless".into())]);
     let x = Exporter::start(t.clone(), cfg).unwrap();
     serve(&t, 7, 5, None);
     x.finish(GRACE);
@@ -99,7 +101,8 @@ fn a_finished_request_becomes_one_trace() {
     let body: serde_json::Value = serde_json::from_str(&post.body).unwrap();
     let resource = body["resourceSpans"][0]["resource"]["attributes"].as_array().unwrap();
     let value = |k: &str| resource.iter().find(|a| a["key"] == k).unwrap()["value"]["stringValue"].as_str().unwrap();
-    assert_eq!((value("service.name"), value("host.name")), ("sparkplug", "a \"quoted\\\" name\n"));
+    assert_eq!((value("service.name"), value("host.name")), ("mine", "a \"quoted\\\" name\n"));
+    assert_eq!(resource.len(), 4, "{resource:?}");
     let id = value("service.instance.id");
     assert!(id.len() == 36 && &id[14..15] == "4" && "89ab".contains(&id[19..20]), "a random UUID: {id}");
 
@@ -125,6 +128,23 @@ fn a_finished_request_becomes_one_trace() {
     let took = |i: usize| ns(i, "endTimeUnixNano") - ns(i, "startTimeUnixNano");
     assert_eq!((took(0) / 1_000_000, took(6) / 1_000_000, took(7) / 1_000_000), (135, 60, 10));
     assert_eq!(counts(&t), (spans_of(5), 0, 0, 0));
+}
+
+/// The head of a request to the letter: what the protocol needs, and what this collector asks for.
+#[test]
+fn a_request_has_the_fields_it_needs_and_those_it_is_given() {
+    let c = Collector::start(|_| ok());
+    let t = Arc::new(Telemetry::default());
+    let headers = "authorization=Bearer%20a%2Cb, x-scope-orgid=tenant".parse().unwrap();
+    let x = Exporter::start(t.clone(), ExporterConfig { headers, ..quick(&format!("http://{}/otel/", c.address)) }).unwrap();
+    serve(&t, 1, 1, None);
+    x.finish(GRACE);
+    let (version, posts) = (env!("CARGO_PKG_VERSION"), c.posts());
+    let own =
+        format!("Host: {}\r\nUser-Agent: sparkplug-otlp/{version}\r\nContent-Type: application/json\r\nContent-Length: {}", c.address, posts[0].body.len());
+    let given = "authorization: Bearer a,b\r\nx-scope-orgid: tenant";
+    assert_eq!(posts[0].head, format!("POST /otel/v1/traces HTTP/1.1\r\n{own}\r\nConnection: close\r\n{given}\r\n\r\n"));
+    assert_eq!((posts.len(), counts(&t)), (1, (spans_of(1), 0, 0, 0)));
 }
 
 #[test]
@@ -258,7 +278,8 @@ fn without_a_collector_the_oldest_traces_are_dropped() {
     let t0 = Instant::now();
     x.finish(GRACE);
     assert!(t0.elapsed() < Duration::from_secs(5), "a refused connection is not waited for: {:?}", t0.elapsed());
-    assert_eq!(counts(&t).2, 40 * spans_of(10), "every span is accounted for");
+    let (accepted, rejected, dropped, _) = counts(&t);
+    assert_eq!((accepted, rejected, dropped), (0, 0, 40 * spans_of(10)), "every span is accounted for");
 }
 
 #[test]
@@ -300,7 +321,35 @@ fn finishing_sends_what_is_left() {
     x.finish(GRACE);
     assert_eq!(counts(&t), (30 * spans_of(128), 0, 0, 0));
     assert_eq!(c.spans().iter().filter(|s| s["name"] == "generate").count(), 30);
-    assert!(c.posts().iter().all(|p| p.body.len() < 2 << 20), "{:?}", c.posts().iter().map(|p| p.body.len()).collect::<Vec<_>>());
+    let sizes: Vec<usize> = c.posts().iter().map(|p| p.body.len()).collect();
+    assert!(sizes.len() > 1 && sizes.iter().all(|&n| n <= 1 << 20), "what a proxy takes by default: {sizes:?}");
+}
+
+/// A trace that is longer than a request is meant to be goes alone, and whole.
+#[test]
+fn a_trace_longer_than_a_request_has_one_to_itself() {
+    let c = Collector::start(|_| ok());
+    let t = Arc::new(Telemetry::default());
+    let x = Exporter::start(t.clone(), ExporterConfig { interval: Duration::from_secs(3_600), max_steps: usize::MAX, ..quick(&c.address) }).unwrap();
+    for (request, steps) in [(1, 5), (2, 4_000), (3, 5)] {
+        serve(&t, request, steps, None);
+    }
+    x.finish(GRACE);
+    assert_eq!(c.posts().iter().map(|p| p.body.len() > 1 << 20).collect::<Vec<_>>(), [false, true, false]);
+    let sent = 2 * spans_of(5) + spans_of(4_000);
+    assert_eq!((c.spans().len() as u64, counts(&t)), (sent, (sent, 0, 0, 0)));
+}
+
+/// "For ever" is a time like any other.
+#[test]
+fn no_duration_is_too_long() {
+    let c = Collector::start(|_| ok());
+    let t = Arc::new(Telemetry::default());
+    let long = Duration::MAX;
+    let x = Exporter::start(t.clone(), ExporterConfig { interval: long, timeout: long, give_up: long, ..quick(&c.address) }).unwrap();
+    serve(&t, 1, 1, None);
+    x.finish(long);
+    assert_eq!(counts(&t), (spans_of(1), 0, 0, 0));
 }
 
 #[test]
@@ -312,4 +361,236 @@ fn an_exporter_needs_telemetry_and_an_engine_of_its_own() {
     drop(x);
     let off = Arc::new(Telemetry::new(sparkplug_core::telemetry::TelemetryConfig { enabled: false, ..Default::default() }));
     assert!(Exporter::start(off, quick(&nobody())).err().unwrap().to_string().contains("off"));
+}
+
+/// Every span this exporter was given, whatever became of it.
+fn dealt_with(t: &Telemetry) -> u64 {
+    let (accepted, rejected, dropped, _) = counts(t);
+    accepted + rejected + dropped
+}
+
+/// "Come back in 0 seconds" is taken at its word but for a moment: a megabyte again and again, as fast
+/// as it goes, would cost the machine that serves.
+#[test]
+fn a_collector_that_says_at_once_is_not_asked_without_a_pause() {
+    let c = Collector::start(|_| answer("503 Service Unavailable", "Retry-After: 0\r\n", ""));
+    let t = Arc::new(Telemetry::default());
+    let t0 = Instant::now();
+    let x = Exporter::start(t.clone(), quick(&c.address)).unwrap();
+    serve(&t, 1, 3, None);
+    wait_for("the first attempts", || counts(&t).3 >= 3);
+    std::thread::sleep(Duration::from_millis(400));
+    let (attempts, took) = (counts(&t).3, t0.elapsed());
+    assert!(attempts as u128 <= 1 + took.as_millis() / 100, "{attempts} attempts in {took:?}");
+    drop(x);
+}
+
+/// In an outage longer than `give_up` the traces that are given up make way for the next ones, which wait
+/// as they would have.
+#[test]
+fn the_wait_after_a_failure_is_the_collectors_and_not_the_batchs() {
+    let c = Collector::start(|_| Do::Close);
+    let t = Arc::new(Telemetry::default());
+    let t0 = Instant::now();
+    let x = Exporter::start(t.clone(), ExporterConfig { give_up: Duration::from_millis(50), ..quick(&c.address) }).unwrap();
+    for request in 0..20 {
+        serve(&t, request, 3, None);
+        std::thread::sleep(Duration::from_millis(60)); // a batch each
+    }
+    let (attempts, took) = (counts(&t).3, t0.elapsed());
+    assert!(attempts as u128 <= 1 + took.as_millis() / 500, "the shortest wait is half a second: {attempts} attempts in {took:?}");
+    x.finish(GRACE);
+    assert_eq!((counts(&t).2, dealt_with(&t)), (20 * spans_of(3), 20 * spans_of(3)));
+}
+
+/// A collector that answers "not now" to the last traces gets the moment it asks for, if the grace has
+/// it.
+#[test]
+fn stopping_waits_for_a_collector_that_asks_for_a_moment() {
+    let later = |seconds: u32| answer("503 Service Unavailable", &format!("Retry-After: {seconds}\r\n"), "");
+    let c = Collector::start(move |n| if n < 2 { later(0) } else { ok() });
+    let t = Arc::new(Telemetry::default());
+    let x = Exporter::start(t.clone(), ExporterConfig { interval: Duration::from_secs(3_600), ..quick(&c.address) }).unwrap();
+    serve(&t, 1, 3, None);
+    x.finish(GRACE);
+    assert_eq!(counts(&t), (spans_of(3), 0, 0, 2));
+
+    // One that asks for more than there is does not hold up the end.
+    let c = Collector::start(move |_| later(3_600));
+    let t = Arc::new(Telemetry::default());
+    let x = Exporter::start(t.clone(), ExporterConfig { interval: Duration::from_secs(3_600), ..quick(&c.address) }).unwrap();
+    (0..3).for_each(|request| serve(&t, request, 3, None));
+    let t0 = Instant::now();
+    x.finish(GRACE);
+    assert!(t0.elapsed() < GRACE / 2, "{:?}", t0.elapsed());
+    assert_eq!(counts(&t), (0, 0, 3 * spans_of(3), 1));
+}
+
+/// Neither a collector that hangs nor an exporter that is dropped leaves a thread behind, or spans that
+/// nobody has counted.
+#[test]
+fn an_attempt_ends_when_the_exporter_does() {
+    for (what, grace) in [(Do::Hang, Some(500)), (Do::Ignore, Some(500)), (Do::Hang, None)] {
+        let w = what.clone();
+        let c = Collector::start(move |_| w.clone());
+        let t = Arc::new(Telemetry::default());
+        let x = Exporter::start(t.clone(), ExporterConfig { timeout: Duration::from_secs(60), ..quick(&c.address) }).unwrap();
+        serve(&t, 1, 3, None);
+        wait_for("the request to hang", || c.hanging() == 1);
+        serve(&t, 2, 3, None);
+        match grace {
+            Some(ms) => x.finish(Duration::from_millis(ms)),
+            None => drop(x),
+        }
+        // Both threads hold the telemetry until they end.
+        wait_for("the exporter's threads to end", || Arc::strong_count(&t) == 1);
+        assert_eq!((counts(&t).2, dealt_with(&t)), (2 * spans_of(3), 2 * spans_of(3)), "{what:?}, {grace:?}");
+    }
+}
+
+/// One number that JSON or OTLP has no room for would cost every trace in the request.
+#[test]
+fn no_number_breaks_the_payload() {
+    let c = Collector::start(|_| ok());
+    let t = Arc::new(Telemetry::default());
+    let x = Exporter::start(t.clone(), quick(&c.address)).unwrap();
+    for (request, mean_a) in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300, 5e-324, -0.0].into_iter().enumerate() {
+        let request = request as u64;
+        t.span(SpanKind::QueueWait, Mode::LosslessK0, request, 0, Instant::now(), Duration::ZERO, [u64::MAX, 0, 0, 0]);
+        t.finish_request(RequestRecord { request, mean_a, ttft_us: u64::MAX, finish: "stop", ..Default::default() });
+    }
+    x.finish(GRACE);
+    let s = c.spans();
+    let roots: Vec<_> = s.iter().filter(|s| s["name"] == "generate").collect();
+    let means: Vec<_> = roots.iter().map(|s| attr(s, "mean_a")).collect();
+    assert_eq!(means[..3], ["NaN", "Infinity", "-Infinity"], "as ProtoJSON writes them");
+    assert_eq!((means[3].as_f64(), means[4].as_f64(), means[5].as_f64()), (Some(1e300), Some(5e-324), Some(0.0)));
+    assert!(roots.iter().all(|s| attr(s, "ttft_us") == i64::MAX), "an integer of OTLP has a sign");
+}
+
+/// An id of zeros is no id: a span that has one is thrown away by whoever receives it.
+#[test]
+fn a_caller_without_a_valid_id_is_none() {
+    let c = Collector::start(|_| ok());
+    let t = Arc::new(Telemetry::default());
+    let x = Exporter::start(t.clone(), quick(&c.address)).unwrap();
+    serve(&t, 1, 1, Some(TraceContext { trace_id: 0, ..CALLER }));
+    serve(&t, 2, 1, Some(TraceContext { span_id: 0, ..CALLER }));
+    x.finish(GRACE);
+    let s = c.spans();
+    assert_eq!(s.iter().filter(|s| s["name"] == "generate" && s["parentSpanId"].is_null()).count(), 2, "{s:?}");
+    assert_eq!(counts(&t), (2 * spans_of(1), 0, 0, 0));
+}
+
+/// The engine drops the record of a request when 1,024 are unread. Its spans are not kept for ever, and
+/// count as lost. A long answer that is still running is none of those, however old it is.
+#[test]
+fn spans_without_a_record_are_counted_as_lost() {
+    let c = Collector::start(|_| ok());
+    let t = Arc::new(Telemetry::default());
+    let x = Exporter::start(t.clone(), quick(&c.address)).unwrap();
+    let span = |kind, request, args| t.span(kind, Mode::LosslessK0, request, 0, Instant::now(), Duration::ZERO, args);
+    t.trace_parent(0, CALLER);
+    span(SpanKind::QueueWait, 0, [3, 0, 0, 0]);
+    for request in 1..=300 {
+        if request <= 10 {
+            t.trace_parent(request, TraceContext { sampled: false, ..CALLER }); // nobody wanted these
+        }
+        span(SpanKind::QueueWait, request, [3, 0, 0, 0]);
+        span(SpanKind::Finished, request, [Ending::Cancelled as u64, 0, 0, 0]);
+    }
+    // 256 may be open: the 45 oldest that have ended go, each with a span and the one around it.
+    wait_for("the spans to be counted", || dealt_with(&t) >= 35 * 2);
+    span(SpanKind::FirstToken, 0, [2, 0, 0, 0]);
+    t.finish_request(RequestRecord { request: 0, finish: "stop", ..Default::default() });
+    x.finish(GRACE);
+    assert_eq!(counts(&t), (3, 0, 35 * 2, 0));
+    let s = c.spans();
+    assert_eq!(s.iter().map(|s| s["name"].as_str().unwrap()).collect::<Vec<_>>(), ["generate", "queue_wait", "first_token"]);
+    assert_eq!(s[0]["traceId"], "4bf92f3577b34da6a3ce929d0e0e4736", "it is still the caller's");
+}
+
+/// More requests may end between two looks at the ring than run at any one time, above all when the
+/// exporter's thread had to wait for a processor. Their records are there, so none of them is lost.
+#[test]
+fn a_burst_of_requests_loses_none() {
+    let c = Collector::start(|_| ok());
+    let t = Arc::new(Telemetry::default());
+    let x = Exporter::start(t.clone(), quick(&c.address)).unwrap();
+    for request in 0..1_000 {
+        t.span(SpanKind::QueueWait, Mode::LosslessK0, request, 0, Instant::now(), Duration::ZERO, [3, 0, 0, 0]);
+        t.finish_request(RequestRecord { request, finish: "cancelled", ..Default::default() });
+    }
+    x.finish(GRACE);
+    assert_eq!(counts(&t), (1_000 * 2, 0, 0, 0));
+    assert_eq!(c.spans().len(), 1_000 * 2);
+}
+
+/// Requests that end on many threads at once: every span arrives once, in the trace of its request.
+#[test]
+fn requests_from_many_threads_keep_their_spans_apart() {
+    let c = Collector::start(|_| ok());
+    let t = Arc::new(Telemetry::default());
+    let x = Exporter::start(t.clone(), quick(&c.address)).unwrap();
+    std::thread::scope(|s| {
+        for thread in 0..8 {
+            let t = &t;
+            s.spawn(move || (0..20).for_each(|i| serve(t, 100 * thread + i, (i % 5) as u32 * 4, None)));
+        }
+    });
+    x.finish(GRACE);
+    let s = c.spans();
+    let mut traces: std::collections::HashMap<&str, Vec<&serde_json::Value>> = Default::default();
+    for span in &s {
+        traces.entry(span["traceId"].as_str().unwrap()).or_default().push(span);
+    }
+    assert_eq!(traces.len(), 160);
+    for spans in traces.values() {
+        let root = spans.iter().find(|s| s["name"] == "generate").unwrap();
+        let steps = attr(root, "request").as_u64().unwrap() % 100 % 5 * 4;
+        // Without a step there is no `decode` either.
+        assert_eq!(spans.len() as u64, if steps == 0 { spans_of(0) - 1 } else { spans_of(steps) });
+    }
+    assert_eq!(counts(&t), (s.len() as u64, 0, 0, 0));
+}
+
+/// Whatever a collector does, each span ends up in one of the three counters, and the counters say what
+/// it did.
+#[test]
+fn every_span_is_accounted_for_whatever_the_collector_does() {
+    // By attempt: what the collector does, and whether the specification says to try the same request again.
+    let react = |n: usize| match n {
+        1 => (answer("503 Service Unavailable", "Retry-After: 0\r\n", "busy"), true),
+        3 => (answer("400 Bad Request", "", "{}"), false),
+        4 => (Do::Drip("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n".into()), false),
+        5 => (answer("200 OK", "", "{\"partialSuccess\":{\"rejectedSpans\":\"2\",\"errorMessage\":\"too old\"}}"), false),
+        6 => (Do::Answer("SSH-2.0-OpenSSH_9.6\r\n\r\n".into()), true),
+        8 => (Do::Drip("HTTP/1.1 429 X\r\nRetry-After: 0\r\nContent-Length: 5\r\n\r\nslow!".into()), true),
+        10 => (Do::Early("HTTP/1.1 413 X\r\nContent-Length: 0\r\n\r\n".into()), false),
+        _ => (ok(), false),
+    };
+    let c = Collector::start(move |n| react(n).0);
+    let t = Arc::new(Telemetry::default());
+    let x = Exporter::start(t.clone(), quick(&c.address)).unwrap();
+    let (mut attempt, mut want) = (0, (0, 0, 0, 0));
+    for request in 0..12 {
+        let steps = request % 4 + 1;
+        serve(&t, request, steps as u32, None);
+        while react(attempt).1 {
+            (attempt, want.3) = (attempt + 1, want.3 + 1);
+        }
+        let refused = match attempt {
+            3 | 10 => spans_of(steps),
+            5 => 2,
+            _ => 0,
+        };
+        attempt += 1;
+        (want.0, want.1) = (want.0 + spans_of(steps) - refused, want.1 + refused);
+        // Dealt with before the next one, so that each request is a batch.
+        wait_for("the request to be dealt with", || dealt_with(&t) == want.0 + want.1);
+        assert_eq!(counts(&t), want, "request {request}");
+    }
+    assert!(attempt > 10 && want.3 == 3, "it did all of it: {attempt} attempts, {want:?}");
+    x.finish(GRACE);
+    assert_eq!(counts(&t), want);
 }

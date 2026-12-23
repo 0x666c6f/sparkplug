@@ -6,7 +6,11 @@
 //! the span ring and one record per finished request, from two threads of its own. One builds
 //! the traces, the other talks to the collector. Between them waits a queue of bounded size, which
 //! drops the oldest traces when a collector is slow, dead or missing. What is lost is counted
-//! (`sparkplug_trace_export_spans_total{result="dropped"}`).
+//! (`sparkplug_trace_export_spans_total{result="dropped"}`): every span that goes into the queue is
+//! accepted, rejected or dropped in the end.
+//!
+//! **Nor does it cost the collector its rest.** After a failure the exporter waits, whichever traces
+//! are next: for as long as the collector says, or about 1 s and twice as long each time, up to 30 s.
 //!
 //! ```no_run
 //! # use std::{sync::Arc, time::Duration};
@@ -21,12 +25,13 @@
 //! # }
 //! ```
 mod endpoint;
+mod headers;
 mod http;
 mod trace;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
@@ -34,6 +39,7 @@ use std::time::{Duration, Instant};
 use sparkplug_core::telemetry::{Telemetry, TraceExport};
 
 pub use endpoint::Endpoint;
+pub use headers::Headers;
 use http::Answer;
 use trace::{json_string, Ids, Traces};
 
@@ -41,17 +47,26 @@ use trace::{json_string, Ids, Traces};
 const POLL: Duration = Duration::from_millis(50);
 /// Finished requests the engine may be ahead of the exporter.
 const MAX_UNREAD: usize = 1_024;
-/// Traces go out in requests of about this size.
+/// The most in one request, unless a single trace is longer: what a proxy in front of the collector
+/// takes by default.
 const BATCH_BYTES: usize = 1 << 20;
 /// Waits between two attempts, from the first failure on.
 const DELAY: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(30));
+/// The shortest and the longest wait a collector gets that names one itself. At "0 seconds" the same
+/// megabyte would go out thousands of times a second.
+const ASKED: (Duration, Duration) = (Duration::from_millis(100), Duration::from_secs(300));
+/// What stands behind the spans of a request.
+const TAIL: &str = "]}]}]}";
 
 /// What to export, and how long to try.
 #[derive(Debug, Clone)]
 pub struct ExporterConfig {
     pub endpoint: Endpoint,
+    /// Header fields for every request, such as the key or the tenant that the collector asks for.
+    /// They go out in plain text, like everything else.
+    pub headers: Headers,
     /// The resource of every span: `service.name` (`sparkplug`), `service.version` and a random
-    /// `service.instance.id`. More may be added, a name replaced.
+    /// `service.instance.id`. More may be added, a name replaced: the last of a name counts.
     pub resource: Vec<(String, String)>,
     /// How long finished traces wait to be sent together.
     pub interval: Duration,
@@ -59,7 +74,7 @@ pub struct ExporterConfig {
     pub timeout: Duration,
     /// How long the same traces are tried before they are given up.
     pub give_up: Duration,
-    /// Bytes of traces that may wait for the collector; the oldest go first.
+    /// Bytes of traces that may wait for the collector; the oldest go first. One request always may.
     pub queue_bytes: usize,
     /// The decode steps of a request that become spans: its slowest. The flight record
     /// (`--trace-out`) has them all.
@@ -75,6 +90,7 @@ impl ExporterConfig {
         let resource = [("service.name", "sparkplug"), ("service.version", env!("CARGO_PKG_VERSION")), ("service.instance.id", &instance)];
         ExporterConfig {
             endpoint,
+            headers: Headers::default(),
             resource: resource.map(|(k, v)| (k.to_string(), v.to_string())).into(),
             interval: Duration::from_secs(1),
             timeout: Duration::from_secs(10),
@@ -90,6 +106,8 @@ impl ExporterConfig {
 pub struct Exporter {
     stop: Arc<OnceLock<Instant>>,
     collector: Thread,
+    queue: Arc<Queue>,
+    cfg: Arc<ExporterConfig>,
     /// Ends when the sender thread does.
     done: Receiver<()>,
 }
@@ -102,7 +120,8 @@ impl Exporter {
         }
         let records = tel.attach_exporter(MAX_UNREAD).ok_or_else(|| io::Error::other("this engine has a trace exporter already"))?;
         let traces = Traces::new(tel.clone(), records, cfg.max_steps);
-        let queue = Arc::new(Queue { waiting: Mutex::default(), changed: Condvar::new(), capacity: cfg.queue_bytes });
+        let queue = Arc::new(Queue::new(cfg.queue_bytes));
+        let filler = Filler { queue: queue.clone(), grace: cfg.timeout };
         let stop = Arc::new(OnceLock::new());
         let (alive, done) = mpsc::channel::<()>();
         let cfg = Arc::new(cfg);
@@ -111,20 +130,29 @@ impl Exporter {
             send_all(&q, &c, &t.trace_export);
             drop(alive);
         })?;
-        let s = stop.clone();
-        let collector = thread::Builder::new().name("otlp-collect".into()).spawn(move || collect_all(traces, &queue, &cfg, &tel.trace_export, &s))?;
-        Ok(Exporter { stop, collector: collector.thread().clone(), done })
+        let (c, s) = (cfg.clone(), stop.clone());
+        let collector = thread::Builder::new().name("otlp-collect".into()).spawn(move || collect_all(traces, &filler, &c, &tel.trace_export, &s))?;
+        Ok(Exporter { stop, collector: collector.thread().clone(), queue, cfg, done })
     }
 
     /// Sends the traces that are left and stops. Returns after `grace` at the latest, whatever the
-    /// collector does; one that does not answer is not waited for a second time.
+    /// collector does. One that asks for a moment gets it, if the grace has it; one that does not
+    /// answer is not waited for a second time. The log says how many spans were not delivered.
     pub fn finish(self, grace: Duration) {
-        self.halt(grace);
-        let _ = self.done.recv_timeout(grace);
+        // The last attempt ends a little earlier, so that its spans have been counted on return.
+        self.halt(grace - (grace / 10).min(Duration::from_millis(100)));
+        if self.done.recv_timeout(grace) == Err(RecvTimeoutError::Timeout) {
+            // Nothing breaks off the lookup of a name, nor a connection that is being set up. When they
+            // end the process may be gone, and the sender with it.
+            let spans = self.queue.left();
+            if spans > 0 {
+                Log::new(&self.cfg.endpoint).lost(spans, "it was not reached in time");
+            }
+        }
     }
 
     fn halt(&self, grace: Duration) {
-        let _ = self.stop.set(Instant::now() + grace);
+        let _ = self.stop.set(from_now(grace));
         self.collector.unpark();
     }
 }
@@ -133,6 +161,12 @@ impl Drop for Exporter {
     fn drop(&mut self) {
         self.halt(Duration::ZERO);
     }
+}
+
+/// `after` from now. What the clock has no number for is a year away, which is as good as never.
+pub(crate) fn from_now(after: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(after).unwrap_or(now + Duration::from_secs(365 * 86_400))
 }
 
 /// Finished traces in one request to the collector.
@@ -153,11 +187,19 @@ struct Queue {
 struct Waiting {
     batches: VecDeque<Batch>,
     bytes: usize,
-    /// Nothing more will come, and nothing may be sent after this time.
-    closed: Option<Instant>,
+    /// Spans of the batch that the sender is busy with.
+    in_hand: u64,
+    /// The exporter stops, and nothing may be sent after this time.
+    until: Option<Instant>,
+    /// Nothing more will come.
+    complete: bool,
 }
 
 impl Queue {
+    fn new(capacity: usize) -> Queue {
+        Queue { waiting: Mutex::default(), changed: Condvar::new(), capacity }
+    }
+
     fn lock(&self) -> MutexGuard<'_, Waiting> {
         self.waiting.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -177,129 +219,356 @@ impl Queue {
         dropped
     }
 
-    fn close(&self, until: Instant) {
-        self.lock().closed = Some(until);
+    /// Nothing may be sent after `until`. The first call counts.
+    fn stop(&self, until: Instant) {
+        self.lock().until.get_or_insert(until);
         self.changed.notify_all();
     }
 
-    /// The oldest batch, once there is one; `None` when the queue is closed and empty.
+    fn until(&self) -> Option<Instant> {
+        self.lock().until
+    }
+
+    /// Nothing more will come.
+    fn close(&self) {
+        self.lock().complete = true;
+        self.changed.notify_all();
+    }
+
+    /// The oldest batch, once there is one; `None` when there is none and will not be. Whoever asks has
+    /// dealt with the one before.
     fn pop(&self) -> Option<Batch> {
         let mut w = self.lock();
+        w.in_hand = 0;
         loop {
             if let Some(b) = w.batches.pop_front() {
                 w.bytes -= b.body.len();
+                w.in_hand = b.spans;
                 return Some(b);
             }
-            if w.closed.is_some() {
+            if w.complete {
                 return None;
             }
             w = self.changed.wait(w).unwrap_or_else(|e| e.into_inner());
         }
     }
 
-    fn closed(&self) -> Option<Instant> {
-        self.lock().closed
+    /// Takes out all that is left, and what is still to come; returns its spans.
+    fn drain(&self) -> u64 {
+        std::iter::from_fn(|| self.pop()).map(|b| b.spans).sum()
     }
 
-    /// Waits for `delay`, or until the queue is closed.
-    fn pause(&self, delay: Duration) {
+    /// The spans that have not been dealt with.
+    fn left(&self) -> u64 {
         let w = self.lock();
-        let _ = self.changed.wait_timeout_while(w, delay, |w| w.closed.is_none());
+        w.in_hand + w.batches.iter().map(|b| b.spans).sum::<u64>()
+    }
+
+    /// Lets `wait` pass before the next attempt. If the exporter is stopped meanwhile, that attempt is
+    /// the last chance, and it comes at once. If it was stopped before, the wait has to fit into the
+    /// time that is left. `false` when nothing may be sent any more.
+    fn pause(&self, wait: Duration) -> bool {
+        let w = self.lock();
+        let Some(until) = w.until else {
+            let (w, _) = self.changed.wait_timeout_while(w, wait, |w| w.until.is_none()).unwrap_or_else(|e| e.into_inner());
+            return w.until.is_none_or(|until| until > Instant::now());
+        };
+        drop(w);
+        let fits = until.saturating_duration_since(Instant::now()) > wait;
+        if fits {
+            thread::sleep(wait);
+        }
+        fits
     }
 }
 
-fn collect_all(mut traces: Traces, queue: &Queue, cfg: &ExporterConfig, count: &TraceExport, stop: &OnceLock<Instant>) {
-    let resource: Vec<String> =
-        cfg.resource.iter().map(|(k, v)| format!("{{\"key\":{},\"value\":{{\"stringValue\":{}}}}}", json_string(k), json_string(v))).collect();
-    let head = format!(
+/// The queue in the hands of the thread that fills it. When that thread is gone, however it ended, and
+/// also if it never came to be, nothing more will come. If nobody had stopped it, the sender has this
+/// long for the rest.
+struct Filler {
+    queue: Arc<Queue>,
+    grace: Duration,
+}
+
+impl Drop for Filler {
+    fn drop(&mut self) {
+        self.queue.stop(from_now(self.grace));
+        self.queue.close();
+    }
+}
+
+/// What stands before the spans of every request: the resource, in which a name occurs once.
+fn head(resource: &[(String, String)]) -> String {
+    let counts = |(i, (name, _)): &(usize, &(String, String))| !name.is_empty() && resource[i + 1..].iter().all(|(later, _)| later != name);
+    let attribute = |(_, (k, v)): (usize, &(String, String))| format!("{{\"key\":{},\"value\":{{\"stringValue\":{}}}}}", json_string(k), json_string(v));
+    let attributes: Vec<String> = resource.iter().enumerate().filter(counts).map(attribute).collect();
+    format!(
         "{{\"resourceSpans\":[{{\"resource\":{{\"attributes\":[{}]}},\"scopeSpans\":[{{\"scope\":{{\"name\":\"sparkplug-otlp\",\"version\":\"{}\"}},\"spans\":[",
-        resource.join(","),
+        attributes.join(","),
         env!("CARGO_PKG_VERSION")
-    );
+    )
+}
+
+fn collect_all(mut traces: Traces, filler: &Filler, cfg: &ExporterConfig, count: &TraceExport, stop: &OnceLock<Instant>) {
+    let head = head(&cfg.resource);
     let (mut spans, mut n, mut since) = (String::new(), 0, Instant::now());
-    let send = |spans: &mut String, n: &mut u64| {
-        let body = format!("{head}{spans}]}}]}}]}}");
-        spans.clear();
-        count.drop_spans(queue.push(Batch { body, spans: std::mem::take(n), made: Instant::now() }));
+    let send = |spans: &str, n: u64| {
+        let body = format!("{head}{spans}{TAIL}");
+        count.drop_spans(filler.queue.push(Batch { body, spans: n, made: Instant::now() }));
     };
     loop {
         // Read first: what finished before `finish` was called is then collected below.
         let stop = stop.get();
+        if let Some(until) = stop {
+            // The sender hears of it before it gets the last traces: it is to know them for that.
+            filler.queue.stop(*until);
+        }
         if spans.is_empty() {
             since = Instant::now();
         }
         traces.read();
-        while let Some(k) = traces.next(stop.is_some(), &mut spans) {
-            n += k;
-            if spans.len() >= BATCH_BYTES {
-                send(&mut spans, &mut n);
+        loop {
+            let before = spans.len();
+            let Some(k) = traces.next(stop.is_some(), &mut spans) else { break };
+            // The trace that makes the request too long begins the next one, without its comma.
+            if before > 0 && spans.len() > before && head.len() + spans.len() + TAIL.len() > BATCH_BYTES {
+                send(&spans[..before], std::mem::take(&mut n));
+                spans.drain(..=before);
             }
+            n += k;
         }
         if !spans.is_empty() && (stop.is_some() || since.elapsed() >= cfg.interval) {
-            send(&mut spans, &mut n);
+            send(&spans, std::mem::take(&mut n));
+            spans.clear();
         }
-        if let Some(until) = stop {
-            return queue.close(*until);
+        if stop.is_some() {
+            return;
         }
         thread::park_timeout(POLL);
     }
 }
 
+/// What there is to say of a collector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum State {
+    /// It does not answer, or only says to come back.
+    Away,
+    /// It refuses the traces with this status.
+    Refuses(u16),
+    /// It takes only a part of them.
+    TakesPart,
+    /// It takes them all, but not without a word.
+    Warns,
+}
+
+/// A state that comes and goes is not logged more often than this.
+const AGAIN: Duration = Duration::from_secs(600);
+
+/// What the log says of the collector: a state when it begins, and not with every batch.
+struct Log<'a> {
+    to: &'a Endpoint,
+    /// The state it is in, if the log says so.
+    state: Option<State>,
+    /// When each state was logged last.
+    last: BTreeMap<State, Instant>,
+}
+
+impl Log<'_> {
+    fn new(to: &Endpoint) -> Log<'_> {
+        Log { to, state: None, last: BTreeMap::new() }
+    }
+
+    /// The collector is in `state`. Returns whether that is to be logged.
+    fn enter(&mut self, state: State, now: Instant) -> bool {
+        if self.state == Some(state) || self.last.get(&state).is_some_and(|last| now.duration_since(*last) < AGAIN) {
+            return false;
+        }
+        self.state = Some(state);
+        self.last.insert(state, now);
+        true
+    }
+
+    fn away(&mut self, why: &str) {
+        if self.enter(State::Away, Instant::now()) {
+            tracing::warn!(target: "sparkplug::otlp", collector = %self.to, reason = %why, "no traces delivered; trying again, the oldest are dropped when too many wait");
+        }
+    }
+
+    fn refuses(&mut self, status: u16, why: &str) {
+        if self.enter(State::Refuses(status), Instant::now()) {
+            tracing::warn!(target: "sparkplug::otlp", collector = %self.to, answer = %why, "the trace collector refuses the traces");
+        }
+    }
+
+    fn takes(&mut self, rejected: u64, note: Option<&str>) {
+        if self.state == Some(State::Away) {
+            self.state = None;
+            tracing::info!(target: "sparkplug::otlp", collector = %self.to, "the trace collector answers again");
+        }
+        let Some(note) = note else {
+            self.state = None;
+            return;
+        };
+        if rejected > 0 {
+            if self.enter(State::TakesPart, Instant::now()) {
+                tracing::warn!(target: "sparkplug::otlp", collector = %self.to, rejected, answer = %note, "the trace collector took only a part");
+            }
+        } else if self.enter(State::Warns, Instant::now()) {
+            tracing::warn!(target: "sparkplug::otlp", collector = %self.to, answer = %note, "the trace collector took the traces, with a warning");
+        }
+    }
+
+    /// The last line there is. By now nobody reads the counters any more.
+    fn lost(&self, spans: u64, why: &str) {
+        tracing::warn!(target: "sparkplug::otlp", collector = %self.to, reason = %why, spans, "the last traces were not delivered");
+    }
+}
+
+/// Delivers the batches, the oldest first, until there are no more, or the time for them is over.
 fn send_all(queue: &Queue, cfg: &ExporterConfig, count: &TraceExport) {
-    let to = &cfg.endpoint;
+    let mut log = Log::new(&cfg.endpoint);
     let mut ids = Ids::default();
-    let mut delay = DELAY.0;
-    // What was logged last, so that a state is logged when it begins and not with every batch.
-    let (mut unreachable, mut refusal) = (false, String::new());
+    // Before the next attempt, whichever batch it is for, and what that would be after one more failure.
+    let (mut wait, mut delay) = (Duration::ZERO, DELAY.0);
     while let Some(b) = queue.pop() {
+        let mut why = String::from("the exporter was stopped");
         loop {
-            let limit = queue.closed().map_or(cfg.timeout, |until| until.saturating_duration_since(Instant::now()).min(cfg.timeout));
-            match http::post(to, &b.body, limit) {
-                Answer::Taken { rejected, note } => {
-                    let rejected = rejected.min(b.spans);
-                    count.accept(b.spans - rejected);
-                    count.reject(rejected);
-                    if rejected > 0 && refusal != note {
-                        tracing::warn!(target: "sparkplug::otlp", collector = %to, rejected, answer = %note, "the trace collector took only a part");
-                        refusal = note;
-                    }
-                    if std::mem::take(&mut unreachable) {
-                        tracing::info!(target: "sparkplug::otlp", collector = %to, "the trace collector answers again");
-                    }
-                    delay = DELAY.0;
-                    break;
-                }
-                Answer::Refused { why } => {
-                    count.reject(b.spans);
-                    if refusal != why {
-                        tracing::warn!(target: "sparkplug::otlp", collector = %to, answer = %why, "the trace collector refuses the traces");
-                        refusal = why;
-                    }
-                    delay = DELAY.0;
-                    break;
-                }
-                Answer::Later { why, after } => {
-                    count.fail();
-                    if !std::mem::replace(&mut unreachable, true) {
-                        tracing::warn!(target: "sparkplug::otlp", collector = %to, reason = %why, "no traces delivered; trying again, the oldest are dropped when too many wait");
-                    }
-                    if queue.closed().is_some() || b.made.elapsed() >= cfg.give_up {
-                        count.drop_spans(b.spans);
+            let mut go_on = queue.pause(std::mem::take(&mut wait));
+            let mut asked = None;
+            if go_on {
+                match http::post(&cfg.endpoint, &cfg.headers, &b.body, cfg.timeout, &|| queue.until()) {
+                    Answer::Taken { rejected, note } => {
+                        let rejected = rejected.min(b.spans);
+                        count.accept(b.spans - rejected);
+                        count.reject(rejected);
+                        log.takes(rejected, note.as_deref());
+                        delay = DELAY.0;
                         break;
                     }
-                    // Between half and one and a half times the delay, so that many senders do not
-                    // come back together.
-                    let jitter = 0.5 + ids.next() as f64 / u64::MAX as f64;
-                    queue.pause(after.unwrap_or(delay.mul_f64(jitter)).min(cfg.give_up));
-                    delay = (delay * 2).min(DELAY.1);
+                    Answer::Refused { status, why } => {
+                        count.reject(b.spans);
+                        log.refuses(status, &why);
+                        delay = DELAY.0;
+                        break;
+                    }
+                    Answer::Later { why: said, after } => (why, asked) = (said, after),
+                    // On the way out nobody waits a second time for a collector that does not answer:
+                    // the rest would only fail the same way.
+                    Answer::Away { why: said } => (why, go_on) = (said, queue.until().is_none()),
                 }
+                count.fail();
             }
-        }
-        if unreachable && queue.closed().is_some() {
-            // Stopping, and the collector is away: the rest would only fail the same way.
-            while let Some(b) = queue.pop() {
+            if !go_on {
+                let lost = b.spans + queue.drain();
+                count.drop_spans(lost);
+                return log.lost(lost, &why);
+            }
+            log.away(&why);
+            // Between half and one and a half times the delay, so that many senders do not
+            // come back together.
+            let jitter = 0.5 + ids.next() as f64 / u64::MAX as f64;
+            wait = asked.map_or(delay.mul_f64(jitter), |asked| asked.clamp(ASKED.0, ASKED.1));
+            delay = (delay * 2).min(DELAY.1);
+            if b.made.elapsed() >= cfg.give_up {
                 count.drop_spans(b.spans);
+                break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn batch(spans: u64, bytes: usize) -> Batch {
+        Batch { body: "x".repeat(bytes), spans, made: Instant::now() }
+    }
+
+    #[test]
+    fn a_full_queue_drops_its_oldest() {
+        let q = Queue::new(100);
+        let bytes = || q.lock().bytes;
+        assert_eq!([(1, 40), (2, 40), (4, 40), (8, 90)].map(|(spans, bytes)| q.push(batch(spans, bytes))), [0, 0, 1, 6]);
+        assert_eq!((q.push(batch(16, 1_000)), q.push(batch(32, 10))), (8, 16), "one that is too long has the queue to itself");
+        assert_eq!((bytes(), q.pop().unwrap().spans, bytes()), (10, 32, 0));
+    }
+
+    #[test]
+    fn what_is_left_is_what_waits_and_what_the_sender_has() {
+        let q = Queue::new(100);
+        assert_eq!((q.left(), [1, 2, 4].map(|spans| q.push(batch(spans, 10)))), (0, [0; 3]));
+        assert_eq!((q.left(), q.pop().unwrap().spans, q.left()), (7, 1, 7), "it has not dealt with it yet");
+        assert_eq!((q.pop().unwrap().spans, q.left()), (2, 6), "but it has when it asks for the next");
+        q.close();
+        assert_eq!((q.drain(), q.left()), (4, 0));
+    }
+
+    /// The sender may give up before the last traces are there. They are lost as well, and counted.
+    #[test]
+    fn draining_a_queue_waits_for_the_last_traces() {
+        let q = Queue::new(100);
+        q.push(batch(1, 10));
+        q.stop(Instant::now());
+        thread::scope(|s| {
+            s.spawn(|| {
+                thread::sleep(Duration::from_millis(50));
+                q.push(batch(2, 10));
+                q.close();
+            });
+            assert_eq!(q.drain(), 3);
+        });
+        assert_eq!(q.lock().bytes, 0);
+    }
+
+    #[test]
+    fn a_pause_ends_with_the_exporter_or_has_to_fit_into_what_is_left() {
+        let (ms, minute) = (Duration::from_millis, Duration::from_secs(60));
+        let q = Queue::new(100);
+        let t = Instant::now();
+        assert!(q.pause(ms(20)) && t.elapsed() >= ms(20), "nothing happens meanwhile");
+        thread::scope(|s| {
+            s.spawn(|| {
+                thread::sleep(ms(20));
+                q.stop(from_now(minute));
+            });
+            assert!(q.pause(minute), "stopped meanwhile: now or never");
+        });
+        q.stop(Instant::now());
+        assert!(q.pause(ms(20)) && !q.pause(2 * minute), "the first end that was set counts");
+        assert!(t.elapsed() < minute, "{:?}", t.elapsed());
+
+        let q = Queue::new(100);
+        q.stop(Instant::now());
+        assert!(!q.pause(Duration::ZERO), "over");
+    }
+
+    /// Without this the sender, and whoever waits for it, would wait for a thread that is gone.
+    #[test]
+    fn a_queue_is_closed_when_the_thread_that_fills_it_breaks_down() {
+        let queue = Arc::new(Queue::new(100));
+        let filler = Filler { queue: queue.clone(), grace: Duration::from_secs(60) };
+        let broken = thread::spawn(move || {
+            filler.queue.push(batch(1, 1));
+            panic!("on purpose");
+        });
+        assert!(broken.join().is_err());
+        assert!(queue.pop().is_some() && queue.pause(Duration::ZERO), "what it left behind may still be sent");
+        assert!(queue.pop().is_none());
+    }
+
+    #[test]
+    fn a_state_is_logged_once_and_again_after_a_while() {
+        let (to, t) = ("collector".parse().unwrap(), Instant::now());
+        let mut log = Log::new(&to);
+        let mut enter = |state, seconds| log.enter(state, t + Duration::from_secs(seconds));
+        assert!(enter(State::Away, 0) && !enter(State::Away, 1) && !enter(State::Away, 100_000), "once, however long it lasts");
+        assert!(enter(State::Refuses(401), 100_001) && enter(State::Refuses(403), 100_002), "each status is one of its own");
+        assert!(!enter(State::Refuses(401), 100_600) && enter(State::Refuses(401), 100_601), "the two take turns");
+    }
+
+    #[test]
+    fn no_time_is_too_long() {
+        assert!(from_now(Duration::MAX) > Instant::now() + Duration::from_secs(86_400));
     }
 }

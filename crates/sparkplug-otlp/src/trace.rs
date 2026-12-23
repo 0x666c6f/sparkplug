@@ -13,7 +13,7 @@
 //!
 //! Attributes have the names of the flight record (`--trace-out`), behind `sparkplug.`.
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::mpsc::Receiver;
@@ -24,7 +24,7 @@ use sparkplug_core::telemetry::{Field, RequestRecord, Span, SpanKind, Telemetry,
 
 /// Contexts kept for requests that have not started. One cancelled in the queue never does.
 const MAX_CALLERS: usize = 4_096;
-/// Requests kept without their record. The engine runs 16 at once; more have lost theirs.
+/// Requests kept whose record is not there. The engine runs 16 at once; more have lost theirs.
 const MAX_OPEN: usize = 256;
 
 // `SpanKind` and `Status.StatusCode` of the OTLP protocol.
@@ -89,6 +89,9 @@ impl Traces {
         while let Ok(r) = self.records.try_recv() {
             self.finished.push_back((self.tel.ring.written(), r));
         }
+        // Between the two, because any number of requests may have ended since the last call: what is
+        // open and has no record by now will not get one, unless it is still running.
+        self.forget_lost();
         let mut read = std::mem::take(&mut self.read);
         let lost = self.tel.ring.read_from(&mut self.cursor, &mut read);
         self.tel.trace_export.drop_spans(lost);
@@ -108,9 +111,34 @@ impl Traces {
         Some(self.write(&r, out))
     }
 
+    /// Gives up requests without a record, down to as many as may be open. The oldest that have ended go
+    /// first, because the oldest of all may be a long answer that is still running.
+    fn forget_lost(&mut self) {
+        let mut excess = self.open.len().saturating_sub(MAX_OPEN + self.finished.len());
+        if excess == 0 {
+            return;
+        }
+        let with_record: BTreeSet<u64> = self.finished.iter().map(|(_, r)| r.request).collect();
+        let (max_steps, mut lost) = (self.max_steps, 0);
+        for running_too in [false, true] {
+            self.open.retain(|id, open| {
+                let goes = excess > 0 && (running_too || open.end.is_some()) && !with_record.contains(id);
+                if goes {
+                    excess -= 1;
+                    lost += open.spans(max_steps);
+                }
+                !goes
+            });
+        }
+        self.tel.trace_export.drop_spans(lost);
+    }
+
     fn take(&mut self, s: Span) {
         if let Some(caller) = s.trace_context() {
-            self.callers.insert(s.request, caller);
+            // An id of zeros is none, and whoever receives a span with one throws it away.
+            if caller.trace_id != 0 && caller.span_id != 0 {
+                self.callers.insert(s.request, caller);
+            }
             if self.callers.len() > MAX_CALLERS {
                 self.callers.pop_first();
             }
@@ -121,7 +149,7 @@ impl Traces {
             SpanKind::BatchStep | SpanKind::Submitted => return,
             SpanKind::Finished => {
                 match self.open.get_mut(&s.request) {
-                    Some(open) => open.end = Some(s.start_us + s.dur_us),
+                    Some(open) => open.end = Some(end(&s)),
                     // It never ran: it has no record, and so no trace.
                     None => _ = self.callers.remove(&s.request),
                 }
@@ -134,9 +162,6 @@ impl Traces {
         if open.caller.is_none_or(|c| c.sampled) {
             open.take(s, self.max_steps);
         }
-        if self.open.len() > MAX_OPEN {
-            self.open.pop_first();
-        }
     }
 
     /// Writes the trace of a finished request; returns its number of spans.
@@ -147,7 +172,7 @@ impl Traces {
         }
         open.keep_slowest(self.max_steps);
         open.steps.sort_unstable_by_key(|s| s.start_us);
-        let times = || open.phases.iter().map(|s| (s.start_us, s.start_us + s.dur_us)).chain(open.decode).chain(open.end.map(|end| (end, end)));
+        let times = || open.phases.iter().map(|s| (s.start_us, end(s))).chain(open.decode).chain(open.end.map(|end| (end, end)));
         let (Some(start), Some(end)) = (times().map(|t| t.0).min(), times().map(|t| t.1).max()) else { return 0 };
         // The telemetry's clock is monotonic. Its distance to the wall clock is taken now, not when
         // the engine started: the wall clock may have been set since, as after a boot without network.
@@ -216,10 +241,10 @@ impl Open {
             self.phases.push(s);
             return;
         }
-        let end = s.start_us + s.dur_us;
+        let end = end(&s);
         self.decode = Some(self.decode.map_or((s.start_us, end), |(a, b)| (a.min(s.start_us), b.max(end))));
         self.steps.push(s);
-        if self.steps.len() >= 2 * max_steps.max(32) {
+        if self.steps.len() >= max_steps.max(32).saturating_mul(2) {
             self.keep_slowest(max_steps);
         }
     }
@@ -230,6 +255,22 @@ impl Open {
             self.steps.truncate(n);
         }
     }
+
+    /// The spans its trace would have: `generate`, `decode` and what is in them. None if the caller
+    /// does not sample.
+    fn spans(&self, max_steps: usize) -> u64 {
+        let within = self.phases.len() + self.steps.len().min(max_steps) + self.decode.iter().len();
+        if within == 0 {
+            0
+        } else {
+            1 + within as u64
+        }
+    }
+}
+
+/// The end of a span on the telemetry's clock.
+fn end(s: &Span) -> u64 {
+    s.start_us.saturating_add(s.dur_us)
 }
 
 /// Random ids, none of them 0: the operating system seeds the hash keys of a process.
@@ -288,12 +329,13 @@ impl Writer<'_> {
         if !o.is_empty() {
             o.push(',');
         }
-        // Ids are hex, 64-bit integers decimal strings and enums numbers in OTLP's JSON.
+        // Ids are hex, 64-bit integers decimal strings and enums numbers in OTLP's JSON. A value it has no
+        // room for would have the collector refuse every trace in the request.
         let _ = write!(o, "{{\"traceId\":\"{:032x}\",\"spanId\":\"{id:016x}\"", self.trace_id);
         if let Some(parent) = h.parent {
             let _ = write!(o, ",\"parentSpanId\":\"{parent:016x}\"");
         }
-        let ns = |us: u64| (self.epoch_us + us) as u128 * 1_000;
+        let ns = |us: u64| self.epoch_us.saturating_add(us).saturating_mul(1_000);
         let _ = write!(
             o,
             ",\"flags\":{},\"name\":\"{}\",\"kind\":{},\"startTimeUnixNano\":\"{}\",\"endTimeUnixNano\":\"{}\",\"attributes\":[",
@@ -306,8 +348,10 @@ impl Writer<'_> {
         for (i, (name, v)) in attributes.into_iter().enumerate() {
             let _ = write!(o, "{}{{\"key\":\"sparkplug.{name}\",\"value\":{{", if i > 0 { "," } else { "" });
             let _ = match v {
-                Value::Int(n) => write!(o, "\"intValue\":\"{n}\""),
-                Value::Double(x) => write!(o, "\"doubleValue\":{x}"),
+                Value::Int(n) => write!(o, "\"intValue\":\"{}\"", n.min(i64::MAX as u64)),
+                Value::Double(x) if x.is_finite() => write!(o, "\"doubleValue\":{x}"),
+                Value::Double(x) if x.is_nan() => write!(o, "\"doubleValue\":\"NaN\""),
+                Value::Double(x) => write!(o, "\"doubleValue\":\"{}Infinity\"", if x < 0.0 { "-" } else { "" }),
                 Value::Str(s) => write!(o, "\"stringValue\":{}", json_string(s)),
                 Value::Ints(ns) => {
                     let values: Vec<String> = ns.iter().map(|n| format!("{{\"intValue\":\"{n}\"}}")).collect();
@@ -326,14 +370,8 @@ impl Writer<'_> {
 
     /// A span of the ring.
     fn child(&mut self, parent: u64, s: &Span) {
-        let head = Head {
-            parent: Some(parent),
-            flags: SAMPLED | HAS_IS_REMOTE,
-            name: s.kind.name(),
-            kind: INTERNAL,
-            time: (s.start_us, s.start_us + s.dur_us),
-            failed: false,
-        };
+        let head =
+            Head { parent: Some(parent), flags: SAMPLED | HAS_IS_REMOTE, name: s.kind.name(), kind: INTERNAL, time: (s.start_us, end(s)), failed: false };
         let value = |f| match f {
             Field::Int(n) => Value::Int(n),
             Field::Name(n) => Value::Str(n),
@@ -357,4 +395,48 @@ pub(crate) fn json_string(s: &str) -> String {
     }
     o.push('"');
     o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sparkplug_core::telemetry::Mode;
+    use std::time::{Duration, Instant};
+
+    /// The engine goes on while the ring is read, so the last span of a request may be seen one call before
+    /// its record. Of 8,000 requests that end at once 1,024 records arrive: those are written, as many as may
+    /// be open stay, and the others are lost.
+    #[test]
+    fn a_record_that_comes_after_the_spans_is_not_taken_for_lost() {
+        let tel = Arc::new(Telemetry::default());
+        let mut traces = Traces::new(tel.clone(), tel.attach_exporter(1_024).unwrap(), 128);
+        for request in 0..8_000 {
+            for kind in [SpanKind::QueueWait, SpanKind::Finished] {
+                tel.span(kind, Mode::LosslessK0, request, 0, Instant::now(), Duration::ZERO, [0; 4]);
+            }
+        }
+        traces.read();
+        let mut out = String::new();
+        assert_eq!(traces.next(false, &mut out), None);
+        (0..8_000).for_each(|request| tel.finish_request(RequestRecord { request, ..Default::default() }));
+        traces.read();
+        let written: u64 = std::iter::from_fn(|| traces.next(false, &mut out)).sum();
+        assert_eq!((written, traces.open.len(), tel.trace_export.dropped()), (2 * 1_024, MAX_OPEN, 2 * (8_000 - 1_024 - MAX_OPEN as u64)));
+        assert!(traces.open.keys().all(|id| *id >= 8_000 - MAX_OPEN as u64), "the newest are kept");
+    }
+
+    #[test]
+    fn a_json_string_is_read_as_it_was() {
+        let control: String = (0..0x20u8).chain([0x7f]).map(char::from).collect();
+        for s in ["", "plain", "a \"quoted\\\" name", &control, "é ü 漢字 🚀 \u{85} \u{2028} \u{feff} \u{ffff}", "\\u0041", "</script>"] {
+            assert_eq!(serde_json::from_str::<String>(&json_string(s)).unwrap(), s, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn ids_are_neither_zero_nor_twice_the_same() {
+        let (mut a, mut b) = (Ids::default(), Ids::default());
+        let ids: std::collections::HashSet<u64> = (0..1_000).flat_map(|_| [a.next(), b.next()]).collect();
+        assert!(ids.len() == 2_000 && !ids.contains(&0));
+    }
 }
