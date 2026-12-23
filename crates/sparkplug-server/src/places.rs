@@ -61,9 +61,15 @@ impl Places {
         generation.cancel();
         let mut given_up = self.given_up.lock().unwrap();
         given_up.push_back(generation);
+        self.forget(&mut given_up);
+    }
+
+    /// Forgets the generations that the engine is done with, and whether any is left.
+    fn forget(&self, given_up: &mut VecDeque<Generation>) -> bool {
         let before = given_up.len();
         given_up.retain_mut(|generation| !is_back(generation));
         self.returned.fetch_add((before - given_up.len()) as u64, SeqCst);
+        !given_up.is_empty()
     }
 
     /// Calls `submit` until it does not say that the queue is full, or there is no place to wait for.
@@ -94,7 +100,9 @@ impl Places {
     pub fn none_left(&self, full: impl Fn() -> bool) -> bool {
         loop {
             let returned = self.returned.load(SeqCst);
-            if !full() || !self.given_up.lock().unwrap().is_empty() {
+            // One that is back is in what the engine says of itself, and is not one to wait for: until the next
+            // was given up it would let in a request that the engine refuses.
+            if !full() || self.forget(&mut self.given_up.lock().unwrap()) {
                 return false;
             }
             // Otherwise one may have come back between the two looks.
@@ -238,6 +246,24 @@ mod tests {
         // With nothing on its way back, no is no.
         assert!(matches!(places.admit(|| Err(Rejected::QueueFull)).await, Err(Rejected::QueueFull)));
         assert!(matches!(places.admit(|| Err(Rejected::NotAccepting)).await, Err(Rejected::NotAccepting)));
+    }
+
+    /// A place that is back is none to wait for, whoever looks first: a full engine has it already, and
+    /// says no to a request that is let in for it.
+    #[tokio::test]
+    async fn a_place_that_is_back_is_not_one_on_its_way_back() {
+        let places = Places::default();
+        let (generation, feed) = scripted_generation(1, 4);
+        places.give_up(generation);
+        assert!(!places.none_left(|| true), "the engine may still be at it");
+        feed.events.try_send(last()).unwrap();
+        assert!(places.none_left(|| true), "the engine has said that it is done with it");
+        assert!(places.claim().is_none() && places.returned.load(SeqCst) == 1, "and it is counted as one that came back");
+        // The same for one of which the engine will say nothing more.
+        let (generation, feed) = scripted_generation(2, 4);
+        places.give_up(generation);
+        drop(feed);
+        assert!(places.none_left(|| true) && !places.none_left(|| false));
     }
 
     #[test]
