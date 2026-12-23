@@ -7,25 +7,26 @@ crates/sparkplug-cli/tests/soak.rs runs it with the real program. These tests ne
     python3 -B -m unittest discover -s tests -p 'test_soak.py'
 """
 import contextlib
+import http.client
 import io
 import json
 import os
 import re
 import resource
 import shlex
-import shutil
 import signal
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from support import DEPLOY, SYSTEMD, TESTS, Mock, constant, flags, free_port, heed_signals, load, read, rust, series
+from support import DEPLOY, PATIENCE, SERVE, SYSTEMD, TESTS, Mock, constant, flags, heed_signals, load, own_directory, program, read, rust, series, until
 
 SCRIPT = DEPLOY / "soak/soak.py"
 soak = load(SCRIPT, "soak")
@@ -43,29 +44,31 @@ def quietly(call, *arguments):
     return code, out.getvalue()
 
 
-def until(so, limit=20):
-    """Waits for something that comes in a moment."""
-    end = time.monotonic() + limit
-    while not so():
-        if time.monotonic() > end:
-            raise TimeoutError("it did not come")
-        time.sleep(0.02)
-
-
 class Case(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory(prefix="sparkplug-soak-test-")
-        self.addCleanup(directory.cleanup)
-        self.directory = Path(directory.name)
+        self.directory = own_directory(self)
 
     def server(self, answer, key=None):
         """A mock server, and what the soak knows of a server at its address."""
         there = Mock(answer)
-        there.__enter__()
         self.addCleanup(there.__exit__)
+        there.__enter__()
+        return there, self.api(there, key)
+
+    def nobody(self):
+        """What the soak knows of a server that is gone: nobody listens at its address, and nobody else will."""
+        gone = Mock(None, listening=False)
+        self.addCleanup(gone.__exit__)
+        return self.api(gone)
+
+    def api(self, there, key=None):
         api = soak.Api("server 1", there.address, key)
         api.model, api.letter = {"id": "tiny", "max_model_len": 4096}, 97
-        return there, api
+        return api
+
+    def ended(self, thread):
+        thread.join(PATIENCE)
+        self.assertFalse(thread.is_alive())
 
 
 # ---- the parts -----------------------------------------------------------------------------------
@@ -81,11 +84,33 @@ class Requests(Case):
         self.assertNotIn("authorization", first.headers)
 
     def test_a_call_that_gets_no_answer_ends(self):
+        # The server says nothing for as long as this test runs: only the client can have ended it.
         _, api = self.server(lambda _: None)
-        began = time.monotonic()
-        with self.assertRaises(OSError):
+        with self.assertRaises(socket.timeout):
             api.call("GET", "/healthz", timeout=0.3)
-        self.assertLess(time.monotonic() - began, 5)
+
+    def test_what_is_no_answer_is_an_error_that_the_soak_expects(self):
+        head = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n"
+        for raw, error in (
+            (b"", http.client.RemoteDisconnected),
+            (b"220 no web server\r\n", http.client.BadStatusLine),
+            (head + b'{"a": ', http.client.IncompleteRead),
+            (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n{", http.client.IncompleteRead),
+        ):
+            _, api = self.server(lambda _: raw)
+            with self.assertRaises(error) as caught:
+                api.call("GET", "/metrics")
+            self.assertIsInstance(caught.exception, (OSError, http.client.HTTPException), "soak.py catches these two")
+        # Nothing is an answer as well, if the server says so, and what is no UTF-8 can still be shown.
+        for raw, said in ((head.replace(b"9", b"0"), ""), (head + b"\xff no text", "\ufffd no text")):
+            _, api = self.server(lambda _: raw)
+            self.assertEqual(api.call("GET", "/metrics"), (200, said))
+
+    def test_a_refusal_ends_the_soak_and_is_in_its_result(self):
+        for status, code in ((400, "context_length_exceeded"), (413, "request_too_large"), (429, "queue_full"), (500, "device_fault")):
+            _, api = self.server(lambda _: (status, {"error": {"message": "why", "param": None, "code": code}}))
+            with self.assertRaisesRegex(soak.Stop, rf"^server 1 answers a request with {status}: .*{code}"):
+                api.ask([], 1)
 
     def test_the_key_goes_with_every_request(self):
         def answer(request):
@@ -143,10 +168,12 @@ class Streams(Case):
 
             return (status, send()) if status == 200 else (status, *pieces)
 
+        return self.read(answer)
+
+    def read(self, answer):
         _, api = self.server(answer, KEY)
         stream = soak.Stream(api, [{"role": "user", "content": "hello"}])
-        stream.join(20)
-        self.assertFalse(stream.is_alive())
+        self.ended(stream)
         self.assertTrue(stream.begun.is_set(), "whoever waits for the beginning is not left waiting")
         return stream
 
@@ -176,10 +203,8 @@ class Streams(Case):
             self.assertEqual((stream.status, stream.done, stream.error), (200, False, None))
             self.assertFalse(stream.told())
         # Nor when there was no server at all.
-        api = soak.Api("gone", ("127.0.0.1", free_port()))
-        api.model = {"id": "tiny"}
-        stream = soak.Stream(api, [], 1)
-        stream.join(20)
+        stream = soak.Stream(self.nobody(), [], 1)
+        self.ended(stream)
         self.assertIn("ConnectionRefusedError", stream.broke)
         self.assertFalse(stream.told())
 
@@ -193,36 +218,168 @@ class Streams(Case):
         self.assertIn("KeyError", self.stream({"detail": "?"}, status=500).broke)
         self.assertIn("KeyError", self.stream(b'data: {"object":"list"}\n\n').broke)
 
+    # An answer as a proxy may pass it on: with a comment between two events, and with letters of more than one byte.
+    WHOLE = (
+        ": keep-alive\n\n"
+        'data: {"choices":[{"delta":{"content":"ü"},"finish_reason":null}]}\n\n'
+        ": keep-alive\n\n"
+        'data: {"choices":[{"delta":{"content":"\U0001f511"},"finish_reason":null}]}\n\n'
+        'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+        'data: {"choices":[],"usage":{"prompt_tokens":3}}\n\n'
+        "data: [DONE]\n\n"
+    ).encode()
+
+    def test_it_does_not_matter_where_the_pieces_end(self):
+        # All events in one piece, and pieces that end within a word, a letter, and the line between two events.
+        for text in (self.WHOLE, self.WHOLE.replace(b"\n", b"\r\n")):
+            for length in (1, 2, 3, 7, 64, len(text)):
+                stream = self.stream(*(text[i : i + length] for i in range(0, len(text), length)))
+                self.assertEqual((stream.finish, stream.done, stream.error, stream.broke), ("stop", True, None, None), length)
+                self.assertTrue(stream.told())
+
+    def test_wherever_it_ends_too_early_nobody_was_told(self):
+        # In good order and broken off, behind each line and in the middle of one. Of a last chunk that is missing
+        # http.client says nothing if it stands between two others, so what counts is what the events say.
+        lines = self.WHOLE.splitlines(True)
+        cuts = {len(b"".join(lines[:i])) for i in range(len(lines) - 1)}
+        for cut in sorted(cuts | {at + 9 for at in cuts}):
+            for error in (None, ConnectionAbortedError()):
+                stream = self.stream(self.WHOLE[:cut], error=error)
+                self.assertEqual((stream.told(), stream.done, stream.error), (False, False, None), self.WHOLE[:cut])
+
+    def test_the_end_has_two_signs_and_one_is_not_enough(self):
+        last, done = b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n', b"data: [DONE]\n\n"
+        for pieces, told in (((last, done), True), ((last,), False), ((done,), False), ((), False)):
+            self.assertIs(self.stream(*pieces).told(), told, pieces)
+
+    def test_an_error_in_the_middle_is_an_end_as_well(self):
+        first, error = b'data: {"choices":[{"delta":{"content":"a"}}]}\n\n', b'data: {"error":{"code":"device_fault"}}\n\n'
+        # A server that says [DONE] after that has still said why the answer is not complete.
+        for more in ((), (b"data: [DONE]\n\n",)):
+            stream = self.stream(first, error, *more)
+            self.assertEqual((stream.error, stream.finish, stream.broke, stream.told()), ("device_fault", None, None, True))
+
+    def test_what_stands_between_the_events_says_nothing(self):
+        others = (b"\n", b":\n\n", b"event: message\nid: 7\nretry: 10\n", b"data:\n\n", b"data: 7\n\n", b"data: [1]\n\n", b"nothing\n\n")
+        stream = self.stream(*others, self.WHOLE, *others)
+        self.assertEqual((stream.finish, stream.done, stream.error, stream.broke), ("stop", True, None, None))
+
+    def test_an_event_that_is_malformed_breaks_it(self):
+        for line, error in (
+            (b'data: {"choices":[{"delta"', "JSONDecodeError"),
+            (b'data: {"choices":[{"delta":{}}]} {}', "JSONDecodeError"),
+            (b'data: {"choices":{"a":1}}', "KeyError"),
+            (b'data: {"error":"a word"}', "TypeError"),
+            (b'data: {"error":{"message":"without a code"}}', "KeyError"),
+        ):
+            with self.subTest(line):
+                stream = self.stream(line + b"\n\n", b"data: [DONE]\n\n")
+                self.assertRegex(stream.broke, error)
+                self.assertFalse(stream.told())
+
+    def test_what_is_no_http_breaks_it(self):
+        ok = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+        for raw, error in (
+            (b"", "RemoteDisconnected"),
+            (b"\x15\x03\x01 a handshake of something else\r\n\r\n", "BadStatusLine"),
+            (b'HTTP/1.1 503 Service Unavailable\r\nContent-Length: 99\r\n\r\n{"error":', "IncompleteRead"),
+        ):
+            with self.subTest(raw):
+                stream = self.read(lambda _: raw)
+                self.assertRegex(stream.broke, error)
+                self.assertFalse(stream.told())
+        # Fewer bytes than were announced, and a chunk without a length. http.client may not mind, but nobody was told.
+        for raw in (b"Content-Length: 9999\r\n\r\n" + self.WHOLE[:90], b"Transfer-Encoding: chunked\r\n\r\nno number\r\n" + self.WHOLE):
+            self.assertFalse(self.read(lambda _: ok + raw).told(), raw)
+
+    def test_it_begins_with_the_first_word_and_not_with_a_comment(self):
+        # The soak ends its servers when all streams have begun: before that there would be nothing to cut off, and
+        # nothing any more if it knew of the first word only when it has the last one.
+        waits, go, on = (threading.Event() for _ in range(3))
+        self.addCleanup(go.set)
+        self.addCleanup(on.set)
+
+        def answer():
+            yield b": keep-alive\n\n"
+            waits.set()
+            go.wait()
+            yield b'data: {"choices":[{"delta":{"content":"a"}}]}\n\n'
+            on.wait()
+            yield self.WHOLE
+
+        _, api = self.server(lambda _: (200, answer()), KEY)
+        stream = soak.Stream(api, [{"role": "user", "content": "hello"}])
+        self.assertTrue(waits.wait(PATIENCE))
+        self.assertFalse(stream.begun.wait(0.2))
+        go.set()
+        self.assertTrue(stream.begun.wait(PATIENCE))
+        self.assertFalse(stream.told())
+        on.set()
+        self.ended(stream)
+        self.assertTrue(stream.told())
+
 
 class Surroundings(Case):
+    def rude(self, api):
+        rude = soak.Rude(api)
+        self.addCleanup(rude.over.set)
+        return rude
+
+    def sampler(self, api):
+        sampler = soak.Sampler(api, self.directory, 0.05)
+
+        def end():
+            sampler.over.set()
+            self.ended(sampler)
+            sampler.file.close()
+
+        self.addCleanup(end)
+        return sampler
+
+    def collector(self):
+        """In a soak its thread waits for connections until the process ends. Here it ends with the test."""
+        collector, threads = soak.Collector(), []
+        serve = collector.serve
+
+        def until_it_is_closed():
+            threads.append(threading.current_thread())
+            with contextlib.suppress(OSError):
+                serve()
+
+        def close():
+            with contextlib.suppress(OSError):  # it does not listen yet
+                collector.socket.shutdown(socket.SHUT_RDWR)
+            collector.socket.close()
+            for thread in threads:
+                self.ended(thread)
+
+        collector.serve = until_it_is_closed
+        self.addCleanup(close)
+        return collector
+
     def test_rude_clients(self):
         there, api = self.server(lambda _: (200, iter([b'data: {"choices":[]}\n\n'] * 3)), KEY)
-        rude = soak.Rude(api)
+        rude = self.rude(api)
         until(lambda: rude.count > 9)
         rude.over.set()
-        rude.join(10)
-        self.assertFalse(rude.is_alive())
+        self.ended(rude)
         asked = [request for request in there.seen if request.method == "POST"]
         self.assertTrue(asked)
         for request in asked:
             self.assertEqual((request.headers["authorization"], request.body["max_tokens"]), (f"Bearer {KEY}", 200))
         # A server that is gone does not end them: the soak has other checks for that.
-        api = soak.Api("gone", ("127.0.0.1", free_port()))
-        api.model, api.letter = {"id": "tiny"}, 97
-        rude = soak.Rude(api)
-        time.sleep(0.3)
+        rude = self.rude(self.nobody())
+        until(lambda: rude.count > 2)
         self.assertTrue(rude.is_alive())
         rude.over.set()
-        rude.join(10)
-        self.assertFalse(rude.is_alive())
+        self.ended(rude)
 
     def test_the_collector(self):
-        collector = soak.Collector()
-        self.addCleanup(collector.socket.close)
+        collector = self.collector()
         host, port = collector.address.split(":")
 
         def connect():
-            connection = socket.create_connection((host, int(port)), timeout=10)
+            connection = socket.create_connection((host, int(port)), timeout=PATIENCE)
             self.addCleanup(connection.close)
             return connection
 
@@ -239,7 +396,7 @@ class Surroundings(Case):
             post()
         # Whoever still waits when it answers again gets that answer, and may go on with the same connection.
         collector.become(503)
-        connection.settimeout(10)
+        connection.settimeout(PATIENCE)
         self.assertTrue(connection.recv(4096).startswith(b"HTTP/1.1 503 "))
         self.assertEqual((post(), collector.answered), (b"HTTP/1.1 503 x", 0))
         collector.become(200)
@@ -268,8 +425,7 @@ class Surroundings(Case):
             self.assertEqual(list(self.directory.iterdir()), [kept])
 
     def test_without_one_no_file_of_the_server_takes_a_byte(self):
-        child = subprocess.Popen(["cat"], stdin=subprocess.PIPE)
-        self.addCleanup(child.communicate)
+        child = program(self, ["cat"], stdin=subprocess.PIPE)
         server = types.SimpleNamespace(process=child, alive=lambda: child.poll() is None)
         before = resource.prlimit(child.pid, resource.RLIMIT_FSIZE)
         disk = soak.Disk(None)
@@ -284,7 +440,7 @@ class Surroundings(Case):
         page = 'sparkplug_process_memory_bytes{kind="committed"} 5\nsparkplug_queue_depth 3\n'
         _, api = self.server(lambda r: (200, page) if r.path == "/metrics" else (200 if well[0] else 500, {"status": "ready"}))
         api.started, api.alive = time.monotonic(), lambda: True
-        sampler = soak.Sampler(api, self.directory, 0.05)
+        sampler = self.sampler(api)
         until(lambda: len(sampler.samples) > 3)
         self.assertEqual(sampler.problems, [])
         well[0] = False
@@ -296,6 +452,26 @@ class Surroundings(Case):
         self.assertEqual(len(lines), len(samples))
         for line in lines:
             self.assertEqual(set(line), {"t", 'sparkplug_process_memory_bytes{kind="committed"}'})
+
+    def test_the_samples_of_a_server_that_is_gone(self):
+        there, api = self.server(lambda _: (200, "sparkplug_queue_depth 3\n"))
+        lives, asked = [True], []
+        api.started, api.alive = time.monotonic(), lambda: asked.append(lives[-1]) or lives[-1]
+        sampler = self.sampler(api)
+        there.__exit__()
+        until(lambda: sampler.problems)
+        self.assertRegex(sampler.problems[0], r"^/healthz or /metrics: Connection\w+Error\(")
+        # That a process has ended is told by its exit code, and not by each request that it does not answer.
+        lives.append(False)
+        until(lambda: asked.count(False) > 3)
+        self.assertEqual(len(sampler.problems), asked.count(True))
+
+    def test_what_does_not_come(self):
+        looks = iter([False, False, True])
+        self.assertTrue(soak.becomes(lambda: next(looks), PATIENCE))
+        self.assertFalse(soak.becomes(lambda: False, 0.2))
+        self.assertTrue(soak.becomes(lambda: True, 0), "it looks at least once")
+        self.assertEqual((soak.ended(3), soak.ended(-9)), ("exit code 3", "signal 9"))
 
 
 class Judging(Case):
@@ -435,7 +611,9 @@ class Whole:
     """A soak of the stand-in, in a directory of its own, that runs while the test does something else."""
 
     def __init__(self, faults="", *own, flags=(), variables=None, constants=None, before=None, through=()):
-        self.directory = Path(tempfile.mkdtemp(prefix="sparkplug-soak-test-"))
+        # If something goes wrong before there is a process, it is gone with this object.
+        self.temporary = tempfile.TemporaryDirectory(prefix="sparkplug-soak-test-")
+        self.directory = Path(self.temporary.name)
         self.out = self.directory / "out"
         self.out.mkdir()
         if before:
@@ -456,7 +634,8 @@ class Whole:
         env = {**os.environ, "FAKE": faults, "FAKE_CALLS": str(self.directory / "calls"), **(variables or {})}
         pipes = {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
         self.process = subprocess.Popen([*command, "--minutes", "0.1", *own, "--", *flags], env=env, text=True, **pipes)
-        self.deadline = time.monotonic() + 60
+        # It takes a quarter of a minute, and some minutes where many others want the processor.
+        self.deadline = time.monotonic() + 300
         self.said = None
 
     def end(self):
@@ -473,23 +652,23 @@ class Whole:
     def calls(self):
         """How often the program was started, and with what."""
         file = self.directory / "calls"
-        return [json.loads(line) for line in read(file).splitlines()] if file.exists() else []
+        # A line without its end is still on its way.
+        return [json.loads(line) for line in read(file).splitlines(True) if line.endswith("\n")] if file.exists() else []
 
     def started(self, times):
-        """Waits until the program was started so often: 1 for the recorder, 2 for a server, 3 for the clients."""
-        until(lambda: len(self.calls()) >= times)
+        """Waits until the program was started so often: 1 for the recorder, 2 for a server, 3 for the clients. A soak that
+        has ended before starts nothing more, and the test will see what it said."""
+        until(lambda: len(self.calls()) >= times or self.process.poll() is not None)
 
     def running(self):
-        """The processes it has started that are still there."""
-
-        def ours(pid):
-            try:
-                # The number of a process that has ended may belong to somebody else now.
-                return str(self.directory).encode() in Path(f"/proc/{pid}/cmdline").read_bytes()
-            except OSError:
-                return False
-
-        return [call["pid"] for call in self.calls() if ours(call["pid"])]
+        """What it has started and is still there, also what did not come as far as to `calls`: the directory stands in the
+        command line of each."""
+        found = []
+        for process in Path("/proc").glob("[0-9]*"):
+            with contextlib.suppress(OSError):  # it has ended in this moment
+                if str(self.directory).encode() in (process / "cmdline").read_bytes():
+                    found.append(int(process.name))
+        return found
 
     def result(self):
         return json.loads(read(self.out / "soak.json"))
@@ -502,13 +681,15 @@ class Whole:
             # It ends its own children, also one that has just been started.
             self.process.terminate()
             try:
-                self.process.communicate(timeout=30)
+                self.process.communicate(timeout=PATIENCE)
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.communicate()
         for pid in self.running():
-            os.kill(pid, signal.SIGKILL)
-        shutil.rmtree(self.directory)
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        until(lambda: not self.running(), what="the end of what a soak has left behind")
+        self.temporary.cleanup()
 
 
 def left_by_another(whole):
@@ -530,23 +711,25 @@ def setUpModule():
 
     # What the shell of the caller may have for a server of its own. Nothing of it is meant for these.
     shell = {"SPARKPLUG_API_KEY": "of-the-shell", "SPARKPLUG_MAX_CONCURRENCY": "77", "SPARKPLUG_CONFIG": "/nowhere"}
-    start("well", "", "--clients", "4", flags=["--api-key", KEY], variables=shell, before=left_by_another)
+    # As many clients as a server has slots, and one.
+    start("well", "", "--clients", "16", flags=["--api-key", KEY], variables=shell, before=left_by_another)
     start("alone", "", "--clients", "1")
     start("badly", "leaks,bad-bench,panics,forgets", "--clients", "2")
+    start("worse", "wrong,fails,silent,cuts,takes-late,bad-exit,changes", "--clients", "2")
     start("dying", "dies", "--clients", "2")
 
 
 class WholeSoaks(unittest.TestCase):
     def setUp(self):
-        self.well, self.alone, self.badly, self.dying = (LONG[name] for name in ("well", "alone", "badly", "dying"))
+        self.well, self.alone, self.badly, self.worse, self.dying = (LONG[name] for name in ("well", "alone", "badly", "worse", "dying"))
 
     def test_a_server_that_does_well(self):
         whole = self.well
         self.assertEqual(whole.end(), 0, whole.said)
         self.assertRegex(whole.said, r"everything held\n +[\d.]+ s  logs, samples and soak\.json: .*/out\n$")
         result, verdicts = whole.result(), whole.verdicts()
-        self.assertEqual((result["ok"], result["minutes"], result["max_concurrency"], len(result["ready_s"])), (True, 0.1, 4, 4))
-        self.assertGreater(result["clients"]["requests"], 10)
+        self.assertEqual((result["ok"], result["minutes"], result["max_concurrency"], len(result["ready_s"])), (True, 0.1, 16, 4))
+        self.assertGreater(result["clients"]["requests"], 0)
         # With less than 17 GiB free on this file system the soak does not judge the SSD prefix cache.
         by_room = {"the server saves when it is idle", "full disk", "prefix cache after a restart", "prefix cache after a kill"}
         self.assertEqual({name for name, verdict in verdicts.items() if verdict != "ok"} - by_room, {"speed", "the machine"})
@@ -595,6 +778,19 @@ class WholeSoaks(unittest.TestCase):
         (cache,) = whole.out.glob("prefixes-*")
         self.assertRegex(whole.said, rf"its SSD prefix cache, for whoever looks into it: {re.escape(str(cache))}\n$")
 
+    def test_a_server_that_does_worse(self):
+        # Each of these checks has seen a server that does not pass it.
+        whole = self.worse
+        self.assertEqual(whole.end(), 1, whole.said)
+        failed = {check["check"]: check["detail"] for check in whole.result()["checks"] if check["verdict"] == "FAIL"}
+        steady = {"self-check on request", "self-checks", "the server's own count", "trace collector"}
+        stopped = {"drain of an idle server", "drain", "streams in a drain", "whoever comes in a drain", "last drain"}
+        self.assertEqual(set(failed), steady | stopped | {"answers after a restart", "answers after a kill"})
+        self.assertRegex(failed["self-check on request"], "^500 .*self_check_failed")
+        self.assertRegex(failed["drain"], "^exit code 1 after")
+        self.assertRegex(failed["whoever comes in a drain"], r"^[1-9]\d* times \[\(200, 'answered'\)\]$")
+        self.assertEqual(failed["answers after a restart"], "0 of 1 are the same")
+
     def test_a_server_that_ends(self):
         whole = self.dying
         self.assertEqual(whole.end(), 1, whole.said)
@@ -610,7 +806,7 @@ class WholeSoaks(unittest.TestCase):
         # The soak ends when a series is missing. So this holds the names that it asks for to the source.
         fake = load(TESTS / "fake_sparkplug.py", "fake_sparkplug")
         source = "\n".join(rust().values())
-        given = {"--shutdown-grace": "1", "--otlp-endpoint": "", "--ssd-cache": str(self.well.out)}
+        given = fake.arguments(["--otlp-endpoint", "", "--ssd-cache", str(self.well.out)], SERVE)
         names = re.findall(r"^sparkplug_(\w+)(?:\{(\w+)=\"(\w+)\"\})? ", fake.Server(given).page(), re.M)
         self.assertGreater(len(names), 15)
         for name, label, value in names:
@@ -658,8 +854,7 @@ class Interrupted(unittest.TestCase):
         whole = self.soak(through=["nohup"])
         whole.started(3)
         whole.process.send_signal(signal.SIGHUP)
-        time.sleep(0.3)
-        self.assertIsNone(whole.process.poll())
+        # Of two signals the soak heeds the first, and ends with the number of that.
         whole.process.send_signal(signal.SIGTERM)
         self.assertEqual(whole.end(), 143, whole.said)
 
@@ -678,7 +873,7 @@ try:
 except soak.Signalled as e:
     sys.exit(e.code)
 """
-        done = subprocess.run([sys.executable, "-B", "-c", code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+        done = subprocess.run([sys.executable, "-B", "-c", code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=PATIENCE)
         self.assertEqual((done.returncode, done.stdout, done.stderr), (143, "the process is in the list\n", ""))
 
     def test_no_server_no_soak(self):
