@@ -106,7 +106,7 @@ pub struct ByteReport {
 
 impl ByteReport {
     /// Milliseconds the expert records of the plan take to stream at `bandwidth_gb_s`: 225 is the
-    /// practical bandwidth of the GB10 (SPEC.md §2).
+    /// practical bandwidth of the GB10 (SPEC.md §3.1).
     pub fn stream_ms(&self, bandwidth_gb_s: f64) -> f64 {
         self.expert_bytes as f64 / (bandwidth_gb_s * 1e6)
     }

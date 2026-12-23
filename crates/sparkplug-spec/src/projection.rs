@@ -12,7 +12,7 @@ use crate::tree::{DraftTree, TreeBuilder};
 
 /// Cost of one kernel launch inside the step graph, in ms (SPEC.md §4.1).
 pub const LAUNCH_MS: f64 = 0.0025;
-/// The practical bandwidth the design is sized for, GB/s (SPEC.md §2).
+/// The practical bandwidth the design is sized for, GB/s (SPEC.md §3.1).
 pub const PRACTICAL_GB_S: f64 = 225.0;
 /// The peak bandwidth of the memory system, GB/s; never observed on the device.
 pub const PEAK_GB_S: f64 = 273.0;

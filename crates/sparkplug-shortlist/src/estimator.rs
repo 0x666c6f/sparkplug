@@ -16,7 +16,7 @@ pub struct Geometry {
     pub dim: u64,
 }
 
-/// NemoChonk-Nano: 262,144 vocabulary rows of 3,072 (SPEC.md §2).
+/// NemoChonk-Nano: 262,144 vocabulary rows of 3,072 (SPEC.md §3.2).
 pub const NEMOCHONK: Geometry = Geometry { vocab: 262_144, dim: 3_072 };
 /// Half of it: the 131,072 rows the task statement of this work names.
 pub const HALF_VOCAB: Geometry = Geometry { vocab: 131_072, dim: 3_072 };
