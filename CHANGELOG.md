@@ -211,6 +211,10 @@ All notable changes to this project are documented in this file. The format is b
 - `run --backend shadow` exits 9 when a comparison is out of tolerance or the device did not run a kernel. It prints
   its answer first and puts the table and the verdict on stderr. It exited 0 before.
 - `doctor --json`: the artifact check no longer has `unfused_drafter`, which was false for every artifact.
+- A restore from the SSD prefix cache reads the next run of records while it checks the hashes of the current one. On the
+  GB10 the median restore of 8,096 tokens went from 37.6 to 29.0 ms and that of 32,130 tokens from 98.2 to 78.3 ms, over
+  7 pairs `[MEASURED]`. The store holds a second read buffer of 32 MiB
+  ([ADR-008](docs/ADRs/ADR-008-ssd-prefix-cache.md)).
 
 ### Fixed
 
