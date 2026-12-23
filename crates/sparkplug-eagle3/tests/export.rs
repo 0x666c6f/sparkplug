@@ -3,6 +3,7 @@ use std::{fs, io};
 
 use sparkplug_core::numerics::{f32_to_bf16, f32_to_f16};
 use sparkplug_eagle3::export::*;
+use sparkplug_format::fixture::Rng;
 
 fn config() -> TapConfig {
     TapConfig { layers: [2, 20, 39], hidden_size: 2, top_k: 2, vocab_size: 8, unit_rms: true, logit_dtype: LogitDtype::Bf16 }
@@ -193,6 +194,56 @@ fn top_k_clamps_and_orders_infinities_nan_and_signed_zero() {
     }
 }
 
+/// The best K, as they come out when the whole vocabulary is sorted.
+fn sorted(logits: &[f32], k: usize, dtype: LogitDtype) -> (Vec<u32>, Vec<u16>) {
+    let score = |id: u32| Some(logits[id as usize]).filter(|v| !v.is_nan()).unwrap_or(f32::NEG_INFINITY);
+    let mut ids: Vec<u32> = (0..logits.len() as u32).collect();
+    ids.sort_by(|&a, &b| score(b).partial_cmp(&score(a)).unwrap().then(a.cmp(&b)));
+    ids.truncate(k);
+    let encode = if dtype == LogitDtype::Bf16 { f32_to_bf16 } else { f32_to_f16 };
+    let bits = ids.iter().map(|&id| encode(score(id))).collect();
+    (ids, bits)
+}
+
+/// Most logits are never looked at twice, and which ones depends on their order.
+#[test]
+fn the_best_of_a_vocabulary_are_those_of_a_full_sort_in_whatever_order_they_come() {
+    type Logit = fn(&mut Rng, usize, usize) -> f32;
+    let inf = f32::INFINITY;
+    let kinds: [(&str, Logit); 9] = [
+        ("any", |rng, _, _| rng.normal()),
+        ("ever better", |_, i, _| i as f32),
+        ("ever worse", |_, i, _| -(i as f32)),
+        ("one of five", |rng, _, _| (rng.next_u64() % 5) as f32),
+        ("zeros of either sign", |rng, _, _| if rng.next_u64() % 2 == 0 { 0.0 } else { -0.0 }),
+        ("next to all masked", |rng, _, _| if rng.next_u64() % 500 == 0 { rng.normal() } else { f32::NEG_INFINITY }),
+        ("a NaN in three", |rng, _, _| if rng.next_u64() % 3 == 0 { f32::NAN } else { rng.normal() }),
+        ("no number", |_, _, _| f32::NAN),
+        ("the best one last", |_, i, n| if i + 1 == n { 1.0 } else { 0.0 }),
+    ];
+    let mut rng = Rng::new(1);
+    let mut check = |n: usize, ks: &[usize]| {
+        for (what, logit) in kinds {
+            let mut logits: Vec<f32> = (0..n).map(|i| logit(&mut rng, i, n)).collect();
+            for odd in [false, true] {
+                if odd && n > 3 {
+                    // Two infinities, on either side of what was the best so far.
+                    (logits[n / 2], logits[n - 2]) = (inf, -inf);
+                }
+                for &k in ks {
+                    for dtype in [LogitDtype::Bf16, LogitDtype::F16] {
+                        assert!(extract_top_k_logits(&logits, k, dtype) == sorted(&logits, k, dtype), "the best {k} of {n}, {what}, {dtype:?}");
+                    }
+                }
+            }
+        }
+    };
+    for n in [1, 63, 64, 65, 1000, 1023, 1024, 1025, 3000] {
+        check(n, &[0, 1, 2, 64, 255, 256, 257, 700, n - 1, n, n + 1, usize::MAX]);
+    }
+    check(40_000, &[1, 64, 300]);
+}
+
 /// The text's rows, each with a bit pattern of its own for a value of some tap.
 struct Rows(Vec<[u16; 6]>);
 
@@ -243,6 +294,93 @@ fn taps_that_are_no_numbers_are_refused_wherever_they_come_up() {
     writer.write_sequence(&seq).unwrap();
     writer.finish().unwrap();
     assert_eq!(TapShardReader::open(&path).unwrap().read_sequence().unwrap(), Some(seq));
+}
+
+/// The arrays are looked at and converted in blocks. Whoever reads a shard knows nothing of those.
+#[test]
+fn a_shard_is_the_documented_bytes_and_its_faults_have_a_place_however_long_the_text_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.spk3taps");
+    let c = TapConfig { hidden_size: 5, top_k: 3, vocab_size: 1 << 20, unit_rms: false, ..config() };
+    let mut rng = Rng::new(2);
+    let mut some = |n: usize| -> Vec<u32> { (0..n).map(|_| rng.next_u64() as u32 % c.vocab_size).collect() };
+    let texts: Vec<TapSequence> = [1, 136, 137, 682, 683, 2047, 2048, 2049, 4096]
+        .map(|n| TapSequence {
+            token_ids: some(n),
+            // Any but the infinities and the NaNs, whose exponent is all ones.
+            taps: some(15 * n).iter().map(|&v| v as u16 & !0x0080).collect(),
+            top_k_ids: some(3 * n),
+            top_k_logits: some(3 * n).iter().map(|&v| v as u16 & !0x0080).collect(),
+        })
+        .into();
+    let mut writer = TapShardWriter::create(&path, c).unwrap();
+    texts.iter().for_each(|text| writer.write_sequence(text).unwrap());
+    writer.finish().unwrap();
+    let mut bytes = vec![];
+    for text in &texts {
+        bytes.extend((text.token_ids.len() as u32).to_le_bytes());
+        bytes.extend(text.token_ids.iter().flat_map(|v| v.to_le_bytes()));
+        bytes.extend(text.taps.iter().flat_map(|v| v.to_le_bytes()));
+        bytes.extend(text.top_k_ids.iter().flat_map(|v| v.to_le_bytes()));
+        bytes.extend(text.top_k_logits.iter().flat_map(|v| v.to_le_bytes()));
+    }
+    assert!(fs::read(&path).unwrap()[48..] == bytes);
+    let mut reader = TapShardReader::open(&path).unwrap();
+    texts.iter().for_each(|text| assert!(reader.read_sequence().unwrap().as_ref() == Some(text), "{} tokens", text.token_ids.len()));
+    assert_eq!(reader.read_sequence().unwrap(), None);
+
+    // Of two that are no numbers it is the first.
+    let mut text = texts.into_iter().last().unwrap();
+    let mut writer = TapShardWriter::create(dir.path().join("other.spk3taps"), c).unwrap();
+    for at in [0, 14, 2047, 2048, 2049, 4095, 4096, 50_000, 61_438] {
+        let taps = text.taps.clone();
+        (text.taps[at], text.taps[61_439]) = (0xff80, 0x7fc0);
+        let why = writer.write_sequence(&text).unwrap_err().to_string();
+        let place = format!("row {}: the tap of layer {} holds -inf,", at / 15, c.layers[at % 15 / 5]);
+        assert!(why.starts_with(&place), "value {at}: {why}, and not {place}");
+        text.taps = taps;
+    }
+    writer.write_sequence(&text).unwrap();
+}
+
+/// A masked token has no score, and that is a number all the same. A NaN is one that got damaged: an export has none.
+#[test]
+fn a_teacher_logit_that_is_nan_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.spk3taps");
+    // What is a NaN to one of the formats may be a number to the other.
+    let (bf16, f16) = ([0x7f81, 0x7fc0, 0xffc0, 0xffff], [0x7c01, 0x7e00, 0xfe00, 0xffff]);
+    let infinities = |inf: u16| [inf, inf | 0x8000, inf - 1, 0x8000];
+    for (logit_dtype, nans, numbers) in [(LogitDtype::Bf16, bf16, infinities(0x7f80)), (LogitDtype::F16, f16, infinities(0x7c00))] {
+        let c = TapConfig { logit_dtype, ..config() };
+        for (bits, fine) in nans.map(|b| (b, false)).into_iter().chain(numbers.map(|b| (b, true))) {
+            let mut writer = TapShardWriter::create(&path, c).unwrap();
+            let mut seq = sequence(3);
+            writer.write_sequence(&seq).unwrap();
+            // The second logit of the last row.
+            seq.top_k_logits[5] = bits;
+            let written = writer.write_sequence(&seq);
+            assert_eq!(writer.finish().unwrap().num_sequences, if fine { 2 } else { 1 });
+            // The last two bytes of the first text are the same one.
+            let mut shard = fs::read(&path).unwrap();
+            let end = 48 + (shard.len() - 48) / if fine { 2 } else { 1 };
+            shard[end - 2..end].copy_from_slice(&bits.to_le_bytes());
+            fs::write(&path, shard).unwrap();
+            let read = TapShardReader::open(&path).unwrap().read_sequence();
+            if fine {
+                assert!(written.is_ok() && read.unwrap() == Some(seq), "{bits:#x} in {logit_dtype:?}");
+            } else {
+                for e in [written.unwrap_err(), read.unwrap_err()] {
+                    assert_eq!(
+                        (e.kind(), e.to_string().as_str()),
+                        (io::ErrorKind::InvalidData, "row 2: a teacher logit is NaN"),
+                        "{bits:#x} in {logit_dtype:?}"
+                    );
+                }
+            }
+            fs::remove_file(&path).unwrap();
+        }
+    }
 }
 
 #[test]
