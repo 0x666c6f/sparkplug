@@ -3,7 +3,7 @@
 //! `cargo run --release -p sparkplug-eagle3 --example golden_rollout`.
 
 use sparkplug_core::numerics::round_bf16;
-use sparkplug_eagle3::forward::{draft, BlockWeights, DraftKv, DrafterWeights, Expert, Mat, Taps, TrunkRow};
+use sparkplug_eagle3::forward::{draft, BlockWeights, DraftKv, DrafterWeights, Expert, Indexer, Mat, Taps, TrunkRow};
 use sparkplug_eagle3::Eagle3Arch;
 
 const SEED: u64 = 268;
@@ -58,6 +58,15 @@ fn main() {
     let taps = r.next(ROWS * 3 * d, 0.0, 1.75);
     let tokens = r.next(ROWS, 0.5, 0.5).into_iter().map(|u| (u * (a.vocab - 1) as f32) as u32).collect::<Vec<_>>();
 
+    // The trainer has no indexer. It needs none as long as no row has more context than the indexer selects.
+    assert!(ROWS <= a.idx_topk);
+    let indexer = Indexer {
+        wq: Mat::zeros(a.idx_heads * a.idx_dim, d),
+        wk_wp: vec![0.0; (a.idx_dim + a.idx_heads) * d],
+        q_norm: [vec![0.0; d], vec![0.0; d]],
+        k_norm: [vec![0.0; a.idx_dim], vec![0.0; a.idx_dim]],
+    };
+
     let weights = DrafterWeights {
         fc_3tap: Some(Mat::dense(d, 3 * d, fc_3tap)),
         block: BlockWeights {
@@ -69,6 +78,7 @@ fn main() {
             out_norm,
             eagle: Mat::dense(d, 2 * d, eagle),
             qkv: Mat::dense(q + 2 * hd, d, qkv),
+            indexer,
             o_proj: Mat::dense(d, q, o_proj),
             gate: Mat::dense(a.experts, d, gate),
             router_bias,

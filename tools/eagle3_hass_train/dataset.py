@@ -24,11 +24,17 @@ Shard layout (.e3hs, little-endian):
                          taps[:, 1] = unit_rms_bf16(xa_21)  (layer 20 output)
                          taps[:, 2] = fin                   (layer 39 readout, verbatim)
     teacher_topk_ids   : int32  [total_tokens, top_k]
+                         best first: the trainer takes [:, 0] for the token that the trunk would say
     teacher_topk_logits: float16[total_tokens, top_k]
+                         -inf stands for a token that the trunk cannot say, as in the SPK3TAPS files
+
+A reader takes a shard for corrupt whose size is not what the header says, or whose offsets do not cut the tokens into
+sequences of one token or more.
 """
 
 from __future__ import annotations
 
+import operator
 import struct
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,6 +42,7 @@ from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
+from files import atomic_write
 from model import bf16_u16_to_f32, f32_to_bf16_u16
 
 try:
@@ -62,6 +69,21 @@ class ShardHeader:
     total_tokens: int
     taps: Tuple[int, int, int] = (2, 20, 39)
 
+    @property
+    def file_bytes(self) -> int:
+        per_token = 4 + 2 * self.n_taps * self.d_model + 6 * self.top_k
+        return HEADER_STRUCT.size + 8 * (self.num_seqs + 1) + self.total_tokens * per_token
+
+
+def _token_ids(name: str, ids: np.ndarray, shape: Tuple[int, ...]) -> np.ndarray:
+    """A copy as int32, once no value would change on the way."""
+    ids = np.asarray(ids)
+    if ids.shape != shape:
+        raise ValueError(f"{name} shape {ids.shape} != {shape}")
+    if ids.dtype.kind not in "iu" or ids.min() < 0 or ids.max() > np.iinfo(np.int32).max:
+        raise ValueError(f"{name} must be token ids: integers from 0 to 2**31 - 1")
+    return np.array(ids, dtype=np.int32)
+
 
 class ShardWriter:
     """Buffers on-policy sequences and writes one contiguous .e3hs mmap shard."""
@@ -77,6 +99,8 @@ class ShardWriter:
         self.top_k = int(top_k)
         self.n_taps = int(n_taps)
         self.taps = tuple(int(t) for t in taps)
+        if min(self.d_model, self.top_k, self.n_taps) < 1 or len(self.taps) != 3 or min(self.taps) < 0:
+            raise ValueError(f"no shard has d_model={d_model}, top_k={top_k}, n_taps={n_taps}, taps={taps}")
         self._tokens: List[np.ndarray] = []
         self._taps_u16: List[np.ndarray] = []
         self._topk_ids: List[np.ndarray] = []
@@ -90,29 +114,32 @@ class ShardWriter:
         teacher_topk_ids: np.ndarray,
         teacher_topk_logits: np.ndarray,
     ) -> None:
-        """Append one trajectory of length L.
+        """Append one trajectory of length L. The writer keeps copies, so that the caller can fill its arrays again.
 
-        taps may be uint16 (raw BF16 bit patterns) or float32 (rounded to BF16).
+        taps may be uint16 (raw BF16 bit patterns) or floating point (rounded to BF16).
         """
-        tok = np.ascontiguousarray(tokens, dtype=np.int32)
-        if tok.ndim != 1 or tok.shape[0] == 0:
-            raise ValueError(f"tokens must be 1D non-empty, got {tok.shape}")
-        length = tok.shape[0]
+        length = np.shape(tokens)[0] if np.ndim(tokens) == 1 else 0
+        if length == 0:
+            raise ValueError(f"tokens must be 1D non-empty, got {np.shape(tokens)}")
+        tok = _token_ids("tokens", tokens, (length,))
+        ids = _token_ids("teacher_topk_ids", teacher_topk_ids, (length, self.top_k))
 
-        if taps.dtype == np.uint16:
-            taps_u16 = np.ascontiguousarray(taps, dtype=np.uint16)
-        else:
-            taps_u16 = f32_to_bf16_u16(np.asarray(taps, dtype=np.float32))
-        if taps_u16.shape != (length, self.n_taps, self.d_model):
-            raise ValueError(f"taps shape {taps_u16.shape} != {(length, self.n_taps, self.d_model)}")
+        taps = np.asarray(taps)
+        if taps.shape != (length, self.n_taps, self.d_model):
+            raise ValueError(f"taps shape {taps.shape} != {(length, self.n_taps, self.d_model)}")
+        if taps.dtype != np.uint16 and taps.dtype.kind != "f":
+            raise ValueError(f"taps must be uint16 bit patterns or floating point, not {taps.dtype}")
+        taps_u16 = np.array(taps) if taps.dtype == np.uint16 else f32_to_bf16_u16(taps)
+        if ((taps_u16 & 0x7F80) == 0x7F80).any():
+            raise ValueError("taps that are not finite in BF16")
 
-        ids = np.ascontiguousarray(teacher_topk_ids, dtype=np.int32)
-        if ids.shape != (length, self.top_k):
-            raise ValueError(f"teacher_topk_ids shape {ids.shape} != {(length, self.top_k)}")
-
-        logits = np.ascontiguousarray(teacher_topk_logits, dtype=np.float16)
+        logits = np.asarray(teacher_topk_logits)
         if logits.shape != (length, self.top_k):
             raise ValueError(f"teacher_topk_logits shape {logits.shape} != {(length, self.top_k)}")
+        with np.errstate(over="ignore"):
+            logits = np.array(logits, dtype=np.float16)
+        if not (logits < np.inf).all():
+            raise ValueError("teacher_topk_logits that are not numbers, or beyond float16")
 
         self._tokens.append(tok)
         self._taps_u16.append(taps_u16)
@@ -127,7 +154,6 @@ class ShardWriter:
             raise ValueError("Cannot write an empty shard")
 
         out = Path(path)
-        out.parent.mkdir(parents=True, exist_ok=True)
         hdr = HEADER_STRUCT.pack(
             SHARD_MAGIC,
             SHARD_VERSION,
@@ -141,24 +167,22 @@ class ShardWriter:
             self.taps[2],
             b"\x00" * 16,
         )
-        offsets = np.asarray(self._offsets, dtype="<i8")
-        tokens = np.concatenate(self._tokens, axis=0).astype("<i4", copy=False)
-        taps_u16 = np.concatenate(self._taps_u16, axis=0).astype("<u2", copy=False)
-        topk_ids = np.concatenate(self._topk_ids, axis=0).astype("<i4", copy=False)
-        topk_logits = np.concatenate(self._topk_logits, axis=0).astype("<f2", copy=False)
-
-        with out.open("wb") as f:
+        with atomic_write(out) as f:
             f.write(hdr)
-            f.write(offsets.tobytes())
-            f.write(tokens.tobytes())
-            f.write(taps_u16.tobytes())
-            f.write(topk_ids.tobytes())
-            f.write(topk_logits.tobytes())
+            f.write(np.asarray(self._offsets, dtype="<i8"))
+            for dtype, parts in (
+                ("<i4", self._tokens),
+                ("<u2", self._taps_u16),
+                ("<i4", self._topk_ids),
+                ("<f2", self._topk_logits),
+            ):
+                for part in parts:
+                    f.write(np.ascontiguousarray(part, dtype=dtype))
         return out
 
 
 class MmapShard:
-    """Read-only memory-mapped view over a single .e3hs shard."""
+    """Read-only memory-mapped view over a single .e3hs shard. One map, and so one open file, serves all its arrays."""
 
     def __init__(self, path: Union[str, Path]) -> None:
         self.path = Path(path)
@@ -177,7 +201,7 @@ class MmapShard:
             t0,
             t1,
             t2,
-            _,
+            reserved,
         ) = HEADER_STRUCT.unpack(raw_hdr)
         if magic != SHARD_MAGIC:
             raise ValueError(f"Invalid shard magic {magic!r} in {self.path}")
@@ -193,27 +217,66 @@ class MmapShard:
             taps=(t0, t1, t2),
         )
 
-        off = HEADER_STRUCT.size
-        self.seq_offsets = np.memmap(self.path, dtype="<i8", mode="r", offset=off, shape=(num_seqs + 1,))
-        off += (num_seqs + 1) * 8
-        self.tokens = np.memmap(self.path, dtype="<i4", mode="r", offset=off, shape=(total_tokens,))
-        off += total_tokens * 4
-        self.taps_u16 = np.memmap(
-            self.path, dtype="<u2", mode="r", offset=off, shape=(total_tokens, n_taps, d_model)
-        )
-        off += total_tokens * n_taps * d_model * 2
-        self.teacher_topk_ids = np.memmap(
-            self.path, dtype="<i4", mode="r", offset=off, shape=(total_tokens, top_k)
-        )
-        off += total_tokens * top_k * 4
-        self.teacher_topk_logits = np.memmap(
-            self.path, dtype="<f2", mode="r", offset=off, shape=(total_tokens, top_k)
-        )
+        if reserved.strip(b"\x00") or min(d_model, top_k, n_taps, num_seqs) < 1 or total_tokens < num_seqs:
+            raise ValueError(f"Corrupt shard header in {self.path}: {self.header}")
+        size = self.path.stat().st_size
+        if size != self.header.file_bytes:
+            raise ValueError(f"Truncated or corrupt shard {self.path}: {size} bytes, not {self.header.file_bytes}")
+
+        self._map: Optional[np.memmap] = np.memmap(self.path, dtype=np.uint8, mode="r")
+        self._at = HEADER_STRUCT.size
+        # In memory, since every sequence is found through them
+        self.seq_offsets = np.array(self._array("<i8", (num_seqs + 1,)))
+        self.tokens = self._array("<i4", (total_tokens,))
+        self.taps_u16 = self._array("<u2", (total_tokens, n_taps, d_model))
+        self.teacher_topk_ids = self._array("<i4", (total_tokens, top_k))
+        self.teacher_topk_logits = self._array("<f2", (total_tokens, top_k))
+
+        starts, ends = self.seq_offsets[:-1], self.seq_offsets[1:]
+        if starts[0] != 0 or ends[-1] != total_tokens or not (starts < ends).all():
+            self.close()
+            raise ValueError(f"Corrupt sequence offsets in {self.path}")
+
+    def _array(self, dtype: str, shape: Tuple[int, ...]) -> np.ndarray:
+        """The next array of the file."""
+        assert self._map is not None
+        start, self._at = self._at, self._at + int(np.dtype(dtype).itemsize) * int(np.prod(shape, dtype=object))
+        return self._map[start : self._at].view(dtype).reshape(shape)
+
+    def close(self) -> None:
+        """Lets go of the file. Sequences that were read before are copies, and stay."""
+        self._map = self.tokens = self.taps_u16 = self.teacher_topk_ids = self.teacher_topk_logits = None
+
+    def __enter__(self) -> "MmapShard":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def __reduce__(self) -> Tuple[object, ...]:
+        """A worker process opens the file itself. A map would be sent to it byte by byte."""
+        return MmapShard, (self.path,)
 
     def __len__(self) -> int:
         return self.header.num_seqs
 
+    def check_teacher(self, vocab: int) -> None:
+        """Raises a ValueError for a token outside the vocabulary, or a row that does not have its best token first."""
+        for name in ("tokens", "teacher_topk_ids"):
+            ids = getattr(self, name)
+            if ids.min() < 0 or ids.max() >= vocab:
+                raise ValueError(f"{self.path}: {name} go from {ids.min()} to {ids.max()}, and there are {vocab} tokens")
+        if not (self.teacher_topk_logits[:, :1] >= self.teacher_topk_logits).all():
+            raise ValueError(f"{self.path}: rows of teacher_topk_logits do not have their best token first")
+
     def get_sequence(self, idx: int, max_len: Optional[int] = None) -> Dict[str, np.ndarray]:
+        if self._map is None:
+            raise ValueError(f"{self.path} is closed")
+        idx = operator.index(idx)
+        if not 0 <= idx < len(self):
+            raise IndexError(f"sequence {idx} of {len(self)} in {self.path}")
+        if max_len is not None and max_len < 1:
+            raise ValueError(f"max_len must be at least 1, not {max_len}")
         start = int(self.seq_offsets[idx])
         end = int(self.seq_offsets[idx + 1])
         if max_len is not None and (end - start) > max_len:
@@ -236,24 +299,31 @@ class MmapShardDataset:
         min_seq_len: int = 8,
         return_torch: bool = False,
     ) -> None:
+        if max_seq_len < 1:
+            raise ValueError(f"max_seq_len must be at least 1, not {max_seq_len}")
         self.shards: List[MmapShard] = [MmapShard(p) for p in shard_paths]
         if not self.shards:
             raise ValueError("No shard files provided")
-        self.d_model = self.shards[0].header.d_model
-        self.top_k = self.shards[0].header.top_k
-        self.n_taps = self.shards[0].header.n_taps
+        first = self.shards[0].header
+        self.d_model = first.d_model
+        self.top_k = first.top_k
+        self.n_taps = first.n_taps
+        self.taps = first.taps
         self.max_seq_len = int(max_seq_len)
         self.min_seq_len = int(min_seq_len)
         self.return_torch = bool(return_torch)
 
         self._index: List[Tuple[int, int]] = []
+        self.longest = 0  # tokens of the longest sequence, as it is read
         for s_idx, shard in enumerate(self.shards):
-            if shard.header.d_model != self.d_model or shard.header.top_k != self.top_k:
-                raise ValueError(f"Shard header mismatch in {shard.path}")
-            for seq_i in range(len(shard)):
-                seq_len = int(shard.seq_offsets[seq_i + 1] - shard.seq_offsets[seq_i])
-                if seq_len >= self.min_seq_len:
-                    self._index.append((s_idx, seq_i))
+            h = shard.header
+            if (h.d_model, h.top_k, h.n_taps, h.taps) != (self.d_model, self.top_k, self.n_taps, self.taps):
+                raise ValueError(f"Shard header mismatch in {shard.path}: {h}, and the first shard has {first}")
+            lengths = np.diff(shard.seq_offsets)
+            long_enough = np.flatnonzero(lengths >= self.min_seq_len)
+            self._index += [(s_idx, seq_i) for seq_i in long_enough.tolist()]
+            if len(long_enough):
+                self.longest = max(self.longest, min(int(lengths.max()), self.max_seq_len))
 
     @classmethod
     def from_dir(
@@ -263,7 +333,24 @@ class MmapShardDataset:
         **kwargs: object,
     ) -> "MmapShardDataset":
         paths = sorted(Path(shard_dir).glob(pattern))
+        if not paths:
+            raise ValueError(f"No shard files provided: there is no {pattern} in {shard_dir}")
         return cls(paths, **kwargs)  # type: ignore[arg-type]
+
+    def check_teacher(self, vocab: int) -> None:
+        """MmapShard.check_teacher for every shard. It reads all of the ids and logits, and none of the taps."""
+        for shard in self.shards:
+            shard.check_teacher(vocab)
+
+    def close(self) -> None:
+        for shard in self.shards:
+            shard.close()
+
+    def __enter__(self) -> "MmapShardDataset":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
 
     def __len__(self) -> int:
         return len(self._index)

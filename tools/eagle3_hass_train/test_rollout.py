@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import io
 import math
+import os
 import sys
 import tempfile
 import unittest
@@ -25,6 +26,7 @@ import numpy as np
 TOOL_DIR = Path(__file__).resolve().parent
 if str(TOOL_DIR) not in sys.path:
     sys.path.insert(0, str(TOOL_DIR))
+os.environ.setdefault("OMP_NUM_THREADS", "1")  # Before torch loads: for such small models more threads only cost time.
 
 from dataset import ShardWriter  # noqa: E402
 from model import HAS_TORCH, Eagle3Arch, read_safetensors_header, round_bf16_np  # noqa: E402
@@ -43,33 +45,18 @@ if HAS_TORCH:
     )
 
 K = 5
-_threads = 0
 
-
-def setUpModule() -> None:
-    """These models are so small that a second thread only gets in the way."""
-    global _threads
-    if HAS_TORCH:
-        _threads = torch.get_num_threads()
-        torch.set_num_threads(1)
-
-
-def tearDownModule() -> None:
-    if HAS_TORCH:
-        torch.set_num_threads(_threads)
-
-
-# What golden_rollout.rs prints with the crate at 3a552ba: the drafts of forward.rs::draft on golden_case(). Line t is
+# What golden_rollout.rs prints with the crate at b2eba66bc: the drafts of forward.rs::draft on golden_case(). Line t is
 # the chain that starts at row t of the trunk, each draft with its logit. In each of the 35 passes the best logit is at
-# least 0.07 above the second, so that no rounding changes a draft.
+# least 0.03 above the second.
 GOLDEN = (
-    ((43, 2.7519), (79, 1.5989), (16, 2.2244), (79, 2.1151), (61, 1.4690)),
-    ((70, 1.9906), (31, 1.4782), (19, 1.9767), (76, 1.9219), (67, 1.9157)),
-    ((94, 1.4828), (58, 1.5158), (16, 2.6352), (43, 1.5950), (55, 2.3271)),
-    ((61, 2.0381), (67, 1.4780), (58, 1.9186), (1, 2.7037), (61, 1.8245)),
-    ((1, 1.5600), (31, 2.6492), (58, 1.8508), (37, 1.5825), (1, 1.4586)),
-    ((7, 1.7319), (67, 1.0851), (22, 1.9021), (37, 2.1823), (52, 2.1587)),
-    ((58, 2.8230), (52, 2.4582), (46, 2.4422), (70, 1.5201), (67, 1.6919)),
+    ((43, 2.7513), (79, 1.5934), (16, 2.2703), (79, 2.1195), (61, 1.4419)),
+    ((70, 2.0216), (31, 1.4398), (19, 1.9884), (76, 1.9272), (67, 1.9350)),
+    ((94, 1.4589), (58, 1.4909), (16, 2.6952), (43, 1.6257), (55, 2.3270)),
+    ((61, 2.0286), (67, 1.4916), (58, 1.9407), (1, 2.7074), (61, 1.8321)),
+    ((1, 1.5857), (31, 2.6561), (58, 1.8549), (37, 1.5915), (1, 1.4771)),
+    ((7, 1.7457), (67, 1.0773), (22, 1.8839), (37, 2.1507), (52, 2.1751)),
+    ((58, 2.8553), (52, 2.4706), (46, 2.4042), (70, 1.5661), (67, 1.7225)),
 )
 
 
@@ -152,9 +139,10 @@ class TestRolloutIsTheEnginesDraftChain(unittest.TestCase):
                     passes = list(draft_rollout(model, hooks, tokens, taps, K, ss_prob=1.0))
                 got = [[int(p.drafts[0, t]) for p in passes] for t in range(len(GOLDEN))]
                 self.assertEqual(got, [[token for token, _ in chain] for chain in GOLDEN])
-                # The order of a sum moves a BF16 value by a unit in the last place now and then, and no more.
+                # An FP32 sum added up in another order gives another BF16 value once in many thousand times. Apart from
+                # that these are the engine's logits. One step rounded elsewhere, or not at all, is off by 0.02 and more.
                 logits = [[float(p.logits[0, t].max()) for p in passes] for t in range(len(GOLDEN))]
-                np.testing.assert_allclose(logits, [[logit for _, logit in chain] for chain in GOLDEN], rtol=0, atol=0.05)
+                np.testing.assert_allclose(logits, [[logit for _, logit in chain] for chain in GOLDEN], rtol=0, atol=0.005)
                 self.assertEqual({p.logits.dtype for p in passes}, {torch.float32})  # as the engine's are
 
     def test_a_chain_uses_only_what_the_engine_has_when_it_drafts(self) -> None:

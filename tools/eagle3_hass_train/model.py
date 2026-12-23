@@ -5,8 +5,10 @@ Matches crates/sparkplug-eagle3/src/{arch,inventory,forward}.rs:
   - Tap layers {2, 20, 39}: t0 = u(xa_3), t1 = u(xa_21), t2 = fin (verbatim);
     h_cat = [t0 || t1 || u(t2)] in BF16;
     h_fused = bf16(bf16(mtp_fc_3tap @ h_cat) + fin) with zero-init residual.
-  - MTP block (mtp_layers.0): DSA MQA attention + K05 sigmoid-bias top-k MoE
-    routing + latent down/norm/up + shared expert (clamped ReLU^2, clamp=16.0).
+  - MTP block (mtp_layers.0): DSA MQA attention over K and V in FP8 (K11) +
+    K05 sigmoid-bias top-k MoE routing + latent down/norm/up + shared expert
+    (clamped ReLU^2, clamp=16.0). The DSA indexer is not modelled: it leaves
+    nothing out of a context of up to idx_topk rows, and longer ones are refused.
   - Frozen trunk hooks: embed, lm_head (full or shortlist), router_bias, and
     routed experts W1/W2 are never updated and never exported in the overlay.
 """
@@ -14,13 +16,14 @@ Matches crates/sparkplug-eagle3/src/{arch,inventory,forward}.rs:
 from __future__ import annotations
 
 import json
-import math
 import struct
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
+
+from files import atomic_write
 
 try:
     import torch
@@ -38,6 +41,8 @@ except ImportError:  # pragma: no cover - exercised when torch is absent
 BLOCK_PREFIX = "mtp_layers.0."
 FC_3TAP_NAME = "mtp_fc_3tap.weight"
 QSCALE_GROUP_SIZE = 32
+KV_GROUP_SIZE = 128  # values of a row's K or V that share a scale in K11
+SAFETENSORS_ITEMSIZE = {"F32": 4, "BF16": 2}
 
 
 @dataclass(frozen=True)
@@ -61,6 +66,7 @@ class Eagle3Arch:
     shared_hidden: int = 4096
     clamp: float = 16.0
     shortlist: int = 44_800
+    idx_topk: int = 2048
 
     @property
     def dsa_q(self) -> int:
@@ -91,6 +97,7 @@ class Eagle3Arch:
             shared_hidden=128,
             clamp=16.0,
             shortlist=32,
+            idx_topk=16,
         )
 
 
@@ -228,8 +235,10 @@ def compute_mxfp8_qscale_f32(weight_f32: np.ndarray, group_size: int = QSCALE_GR
     Rounds weight to BF16 first (matching the stored BF16 tensor on disk).
     """
     w = round_bf16_np(weight_f32)
-    if w.ndim != 2 or (w.shape[1] % group_size) != 0:
+    if group_size < 1 or w.ndim != 2 or (w.shape[1] % group_size) != 0:
         raise ValueError(f"Expected 2D weight with columns % {group_size} == 0, got {w.shape}")
+    if not np.isfinite(w).all():
+        raise ValueError("a weight that is not finite in BF16 has no scale")
     rows, cols = w.shape
     grouped = np.abs(w.reshape(rows, cols // group_size, group_size))
     amax = grouped.max(axis=-1)
@@ -276,48 +285,73 @@ def write_safetensors_raw(
 ) -> Path:
     """Write a SafeTensors file with F32 tensors first, then BF16, each in name order.
 
-    tensors maps name -> (dtype_str, shape, raw_little_endian_bytes).
+    tensors maps name -> (dtype_str, shape, raw_little_endian_bytes). The file is the one that the `safetensors`
+    serializer writes, and takes the place of an older one only when it is complete.
     """
-    itemsize = {"F32": 4, "BF16": 2}
-    ordered = sorted(tensors.items(), key=lambda kv: (-itemsize[kv[1][0]], kv[0]))
+    for name, (dtype, _, _) in tensors.items():
+        if dtype not in SAFETENSORS_ITEMSIZE or name == "__metadata__":
+            raise ValueError(f"{name}: {dtype} is not a tensor of a drafter ({' or '.join(SAFETENSORS_ITEMSIZE)})")
+    ordered = sorted(tensors.items(), key=lambda kv: (-SAFETENSORS_ITEMSIZE[kv[1][0]], kv[0]))
 
     header: Dict[str, object] = {}
     if metadata:
         header["__metadata__"] = {str(k): str(v) for k, v in sorted(metadata.items())}
 
     offset = 0
-    payload_chunks: List[bytes] = []
     for name, (dtype, shape, raw) in ordered:
-        expected_bytes = itemsize[dtype]
+        expected_bytes = SAFETENSORS_ITEMSIZE[dtype]
         for dim in shape:
-            expected_bytes *= dim
+            expected_bytes *= int(dim)
         if len(raw) != expected_bytes:
             raise ValueError(f"{name}: expected {expected_bytes} bytes for {dtype}{shape}, got {len(raw)}")
         end = offset + len(raw)
         header[name] = {
             "dtype": dtype,
-            "shape": list(shape),
+            "shape": [int(dim) for dim in shape],
             "data_offsets": [offset, end],
         }
-        payload_chunks.append(raw)
         offset = end
 
-    header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    # UTF-8 as it is, not as escapes: a string that has none (a lone surrogate) fails here and not in the reader.
+    header_bytes = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    header_bytes += b" " * (-len(header_bytes) % 8)  # so that the payload is aligned
     out_path = Path(path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("wb") as f:
+    with atomic_write(out_path) as f:
         f.write(struct.pack("<Q", len(header_bytes)))
         f.write(header_bytes)
-        for chunk in payload_chunks:
-            f.write(chunk)
+        for _, (_, _, raw) in ordered:
+            f.write(raw)
     return out_path
 
 
 def read_safetensors_header(path: Path | str) -> Tuple[Dict[str, object], int]:
-    """Read the JSON header and byte offset of the payload from a SafeTensors file."""
+    """Read the JSON header and byte offset of the payload from a SafeTensors file.
+
+    A ValueError says what is wrong with a file that is cut off, or whose header does not describe its payload.
+    """
     with Path(path).open("rb") as f:
-        (header_len,) = struct.unpack("<Q", f.read(8))
-        header = json.loads(f.read(header_len).decode("utf-8"))
+        size = f.seek(0, 2)
+        f.seek(0)
+        header_len = struct.unpack("<Q", f.read(8))[0] if size >= 8 else 0
+        if not 2 <= header_len <= size - 8:
+            raise ValueError(f"{path}: {size} bytes with a header of {header_len} are not a SafeTensors file")
+        raw = f.read(header_len)
+    try:
+        header = json.loads(raw.decode("utf-8"))
+        ranges = sorted((*entry["data_offsets"], name) for name, entry in header.items() if name != "__metadata__")
+        end = 0
+        for start, stop, name in ranges:
+            entry = header[name]
+            want = SAFETENSORS_ITEMSIZE.get(entry["dtype"])
+            for dim in entry["shape"]:
+                want = want and want * dim
+            if start != end or stop < start or want not in (None, stop - start):
+                raise ValueError(f"{name}: bytes {start} to {stop} for {entry['dtype']} {entry['shape']}, after {end}")
+            end = stop
+    except (AttributeError, KeyError, RecursionError, TypeError, ValueError) as exc:
+        raise ValueError(f"{path}: malformed SafeTensors header: {exc}") from exc
+    if 8 + header_len + end != size:
+        raise ValueError(f"{path}: {size} bytes, and its header describes {8 + header_len + end}")
     return header, 8 + header_len
 
 
@@ -333,8 +367,9 @@ def build_default_metadata(
     val_alpha: Optional[Sequence[float]] = None,
     val_e_l: Optional[Mapping[int, float]] = None,
     use_3tap: bool = True,
+    l1_weight: float = 0.0,
 ) -> Dict[str, str]:
-    """Build __metadata__ strings matching fixture::V7_STOCK_METADATA."""
+    """Build __metadata__ strings matching fixture::V7_STOCK_METADATA, and l1_weight where that loss has a part."""
     meta: Dict[str, str] = {
         "base_model": base_model,
         "ce_weight": f"{ce_weight:.4g}",
@@ -345,12 +380,14 @@ def build_default_metadata(
         "n_taps": "3" if use_3tap else "1",
         "opt_step": str(int(opt_step)),
         "ss_prob": f"{ss_prob:.4g}",
-        "step_weights": json.dumps([round(float(w), 4) for w in step_weights]),
+        "step_weights": json.dumps([round(float(w), 4) for w in step_weights], allow_nan=False),
         "use_3tap": "True" if use_3tap else "False",
         "version": "v7",
     }
+    if l1_weight:
+        meta["l1_weight"] = f"{l1_weight:.4g}"
     if val_alpha is not None:
-        meta["val_alpha"] = json.dumps([round(float(a), 4) for a in val_alpha])
+        meta["val_alpha"] = json.dumps([round(float(a), 4) for a in val_alpha], allow_nan=False)
     if val_e_l is not None:
         for k, v in sorted(val_e_l.items()):
             meta[f"val_E_L_K{int(k)}"] = f"{float(v):.4f}"
@@ -372,12 +409,16 @@ def _require_torch() -> None:
 
 if HAS_TORCH:
 
+    def as_exported(weight: torch.Tensor) -> torch.Tensor:
+        """An FP32 master weight with the values that it has in the file, which are BF16."""
+        return weight.to(torch.bfloat16).float()
+
     def rms_norm_torch(x: torch.Tensor, weight: Optional[torch.Tensor], eps: float) -> torch.Tensor:
         xf = x.float()
         ms = xf.pow(2).mean(dim=-1, keepdim=True)
         y = xf * torch.rsqrt(ms + eps)
         if weight is not None:
-            y = y * weight.float()
+            y = y * as_exported(weight)
         return y.to(torch.bfloat16)
 
     def clamped_relu2_torch(x: torch.Tensor, clamp: float, bf16_intermediate: bool = True) -> torch.Tensor:
@@ -388,11 +429,40 @@ if HAS_TORCH:
         sq = r * r
         return sq.to(torch.bfloat16) if bf16_intermediate else sq
 
+    def kv_fp8_torch(x: torch.Tensor) -> torch.Tensor:
+        """A row's K or V as K11 stores it (forward.rs::fp8): E4M3 with a power-of-two scale for every 128 values.
+
+        The gradient passes through as if nothing had been rounded.
+        """
+        with torch.no_grad():
+            parts = []
+            for part in x.float().split(KV_GROUP_SIZE, dim=-1):
+                amax = part.abs().amax(dim=-1, keepdim=True)
+                scale = (((amax / 448.0).view(torch.int32) + 0x7FFFFF) & 0x7F800000).view(torch.float32)
+                scale = torch.where((scale > 0.0) & torch.isfinite(scale), scale, 1.0)
+                y = part / scale  # at most 448, the largest E4M3 value
+                power = (y.view(torch.int32) & 0x7F800000).view(torch.float32)  # the largest one that y contains
+                step = power.clamp_min(2.0**-6) / 8.0
+                parts.append(torch.round(y / step) * step * scale)  # half to even
+            stored = torch.cat(parts, dim=-1).to(x.dtype)
+        return stored + (x - x.detach())
+
     class _Linear(nn.Linear):
-        """FP32 master weights over BF16 rows. Autocast, where it is on, rounds both to BF16."""
+        """FP32 master weights over BF16 rows. Autocast, where it is on, gives the result in BF16.
+
+        That is where the engine rounds, too, except for the results that it adds to a residual in FP32: `wide` ones stay
+        FP32 under autocast.
+        """
+
+        def __init__(self, n_in: int, n_out: int, wide: bool = False) -> None:
+            super().__init__(n_in, n_out, bias=False)
+            self.wide = wide
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
-            return F.linear(x.to(self.weight.dtype), self.weight)
+            if not self.wide:
+                return F.linear(x.float(), as_exported(self.weight))
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                return F.linear(x.float(), as_exported(self.weight))
 
     @dataclass
     class FrozenTrunkHooks:
@@ -406,13 +476,39 @@ if HAS_TORCH:
         head_ids: Optional[torch.Tensor] = None  # [shortlist] int64: the token of each row of a shortlist head
 
         def __post_init__(self) -> None:
+            # Parameters of a loaded model would collect a gradient that nothing uses or clears.
+            for name in ("embed", "lm_head", "router_bias", "expert_w1", "expert_w2", "head_ids"):
+                value = getattr(self, name)
+                setattr(self, name, None if value is None else value.detach())
             self.lm_head = self.lm_head.float()
-            rows, ids = self.lm_head.shape[0], self.head_ids
+            vocab, rows, ids = self.embed.shape[0], self.lm_head.shape[0], self.head_ids
+            if rows == 0:
+                raise ValueError("lm_head has no rows")
             if ids is None:
-                if rows != self.embed.shape[0]:
-                    raise ValueError(f"lm_head has {rows} rows for {self.embed.shape[0]} tokens: head_ids has to name them")
-            elif ids.shape != (rows,) or not bool((ids[1:] > ids[:-1]).all()):
-                raise ValueError(f"head_ids must be {rows} strictly increasing token ids, one for each row of lm_head")
+                if rows != vocab:
+                    raise ValueError(f"lm_head has {rows} rows for {vocab} tokens: head_ids has to name them")
+            else:
+                if ids.shape != (rows,) or ids.is_floating_point() or not bool((ids[1:] > ids[:-1]).all()):
+                    raise ValueError(f"head_ids must be {rows} strictly increasing token ids, one for each row of lm_head")
+                if not 0 <= int(ids[0]) <= int(ids[-1]) < vocab:
+                    raise ValueError(f"head_ids go from {int(ids[0])} to {int(ids[-1])}, and there are {vocab} tokens")
+                self.head_ids = ids.long()
+            if (self.expert_w1 is None) != (self.expert_w2 is None):
+                raise ValueError("expert_w1 and expert_w2 belong together: with one of them, no expert would run")
+
+        def check(self, arch: Eagle3Arch) -> None:
+            """Raises a ValueError where these are not the tensors of a trunk of this architecture."""
+            want = {
+                "embed": (arch.vocab, arch.d_model),
+                "lm_head": (self.lm_head.shape[0], arch.d_model),
+                "router_bias": (arch.experts,),
+                "expert_w1": (arch.experts, arch.n_mid, arch.k_lat),
+                "expert_w2": (arch.experts, arch.k_lat, arch.n_mid),
+            }
+            for name, shape in want.items():
+                tensor = getattr(self, name)
+                if tensor is not None and tuple(tensor.shape) != shape:
+                    raise ValueError(f"{name} of the trunk is {tuple(tensor.shape)}, and the architecture has {shape}")
 
         def token_of(self, rows: torch.Tensor) -> torch.Tensor:
             """The token ids that rows of the head stand for."""
@@ -446,10 +542,10 @@ if HAS_TORCH:
             d = arch.d_model
             self.heads = arch.heads
             self.head_dim = arch.head_dim
-            self.wq = _Linear(d, arch.dsa_q, bias=False)
-            self.wk = _Linear(d, arch.head_dim, bias=False)
-            self.wv = _Linear(d, arch.head_dim, bias=False)
-            self.wo = _Linear(arch.dsa_q, d, bias=False)
+            self.wq = _Linear(d, arch.dsa_q)
+            self.wk = _Linear(d, arch.head_dim)
+            self.wv = _Linear(d, arch.head_dim)
+            self.wo = _Linear(arch.dsa_q, d, wide=True)
 
         def forward(
             self,
@@ -461,8 +557,8 @@ if HAS_TORCH:
             # xa: [B, T, d]; attn_mask: bool [T, rows of the cache + T], in place of the causal one
             bsz, seqlen, _ = xa.shape
             q = self.wq(xa).to(torch.bfloat16).view(bsz, seqlen, self.heads, self.head_dim).transpose(1, 2)
-            k = self.wk(xa).to(torch.bfloat16).view(bsz, seqlen, 1, self.head_dim).transpose(1, 2)
-            v = self.wv(xa).to(torch.bfloat16).view(bsz, seqlen, 1, self.head_dim).transpose(1, 2)
+            k = kv_fp8_torch(self.wk(xa).to(torch.bfloat16)).view(bsz, seqlen, 1, self.head_dim).transpose(1, 2)
+            v = kv_fp8_torch(self.wv(xa).to(torch.bfloat16)).view(bsz, seqlen, 1, self.head_dim).transpose(1, 2)
 
             if kv_cache is not None:
                 k = torch.cat([kv_cache[0], k], dim=2)
@@ -473,19 +569,12 @@ if HAS_TORCH:
             k_exp = k.expand(-1, self.heads, -1, -1)
             v_exp = v.expand(-1, self.heads, -1, -1)
 
-            # Causal mask when seqlen > 1 and no pre-filled cache offset mismatch
-            if attn_mask is not None:
-                att = F.scaled_dot_product_attention(q, k_exp, v_exp, attn_mask=attn_mask)
-            elif seqlen > 1 and is_causal and kv_cache is None:
-                att = F.scaled_dot_product_attention(q, k_exp, v_exp, is_causal=True)
-            elif seqlen > 1 and is_causal and kv_cache is not None:
-                total_k = k.shape[2]
-                q_pos = torch.arange(total_k - seqlen, total_k, device=xa.device).unsqueeze(1)
-                k_pos = torch.arange(total_k, device=xa.device).unsqueeze(0)
-                mask = k_pos <= q_pos
-                att = F.scaled_dot_product_attention(q, k_exp, v_exp, attn_mask=mask)
-            else:
-                att = F.scaled_dot_product_attention(q, k_exp, v_exp, is_causal=False)
+            if attn_mask is None and seqlen > 1 and is_causal:
+                q_pos = torch.arange(k.shape[2] - seqlen, k.shape[2], device=xa.device).unsqueeze(1)
+                attn_mask = torch.arange(k.shape[2], device=xa.device) <= q_pos
+            # The engine's scores and their softmax are FP32. From BF16 tensors both would come out in BF16.
+            with torch.autocast(device_type=xa.device.type, enabled=False):
+                att = F.scaled_dot_product_attention(q.float(), k_exp.float(), v_exp.float(), attn_mask=attn_mask)
 
             att = att.transpose(1, 2).contiguous().view(bsz, seqlen, self.heads * self.head_dim).to(torch.bfloat16)
             return self.wo(att), new_kv
@@ -494,8 +583,8 @@ if HAS_TORCH:
         def __init__(self, arch: Eagle3Arch) -> None:
             super().__init__()
             self.clamp = arch.clamp
-            self.w1 = _Linear(arch.d_model, arch.shared_hidden, bias=False)
-            self.w2 = _Linear(arch.shared_hidden, arch.d_model, bias=False)
+            self.w1 = _Linear(arch.d_model, arch.shared_hidden)
+            self.w2 = _Linear(arch.shared_hidden, arch.d_model, wide=True)
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             h = clamped_relu2_torch(self.w1(x).to(torch.bfloat16), self.clamp, bf16_intermediate=True)
@@ -510,10 +599,10 @@ if HAS_TORCH:
             self.attention = _MtpAttention(arch)
             self.ffn_norm = nn.Parameter(torch.ones(d))
             self.shortcut_moe_pre_norm = nn.Parameter(torch.ones(d))
-            self.gate = _Linear(d, arch.experts, bias=False)
-            self.routed_expert_down_proj = _Linear(d, arch.k_lat, bias=False)
+            self.gate = _Linear(d, arch.experts, wide=True)
+            self.routed_expert_down_proj = _Linear(d, arch.k_lat, wide=True)
             self.routed_expert_norm = nn.Parameter(torch.ones(arch.k_lat))
-            self.routed_expert_up_proj = _Linear(arch.k_lat, d, bias=False)
+            self.routed_expert_up_proj = _Linear(arch.k_lat, d, wide=True)
             self.shared_experts = _SharedExperts(arch)
 
         def _routed_moe(
@@ -521,42 +610,48 @@ if HAS_TORCH:
             routed_x: torch.Tensor,
             hooks: FrozenTrunkHooks,
         ) -> torch.Tensor:
-            # K05 routing: sigmoid(logits) + router_bias picks top-k; sigmoid(logits) weighs.
-            logits = self.gate(routed_x).float()  # [B, T, E]
+            # The engine routes by FP32 logits and runs its experts in FP32. Autocast would round both to BF16, and
+            # then some rows go to other experts than the engine's.
+            with torch.autocast(device_type=routed_x.device.type, enabled=False):
+                lat_sum = self._experts(routed_x.float(), hooks)
+            lat_out = rms_norm_torch(lat_sum, self.routed_expert_norm, self.arch.eps)
+            return self.routed_expert_up_proj(lat_out)
+
+        def _experts(self, routed_x: torch.Tensor, hooks: FrozenTrunkHooks) -> torch.Tensor:
+            """The weighted sum of what the experts of each row make of its latent. Runs without autocast."""
+            # K05 routing: sigmoid(logits) + router_bias picks top-k, the lower expert of two alike; sigmoid(logits) weighs.
+            logits = self.gate(routed_x)  # [B, T, E]
             sig = torch.sigmoid(logits)
             keys = sig + hooks.router_bias.float().view(1, 1, -1)
-            _, topk_idx = torch.topk(keys, k=self.arch.top_k, dim=-1)  # [B, T, K]
+            topk_idx = keys.sort(dim=-1, descending=True, stable=True).indices[..., : self.arch.top_k]  # [B, T, K]
             topk_w = torch.gather(sig, dim=-1, index=topk_idx)
             topk_w = topk_w / topk_w.sum(dim=-1, keepdim=True).clamp_min(1e-12) * self.arch.routed_scale
 
             lat_a = self.routed_expert_down_proj(routed_x).to(torch.float16)  # [B, T, k_lat]
 
             if hooks.expert_w1 is None or hooks.expert_w2 is None:
-                # Lightweight training mode when routed expert tables are omitted:
-                # pass latent through norm + up_proj with gate-weighted residual scale.
-                lat_sum = lat_a.float()
-            else:
-                bsz, seqlen, k_lat = lat_a.shape
-                n_tok = bsz * seqlen
-                flat_a = lat_a.view(n_tok, k_lat).float()
-                flat_idx = topk_idx.view(n_tok, self.arch.top_k)
-                flat_w = topk_w.view(n_tok, self.arch.top_k)
-                lat_sum = torch.zeros(n_tok, k_lat, device=routed_x.device, dtype=torch.float32)
+                # Lightweight training mode when routed expert tables are omitted: the latent goes through the norm and
+                # up_proj as it is.
+                return lat_a.float()
 
-                # Gather active experts per slot; clean & exact for both tiny CPU and GPU training
-                for slot in range(self.arch.top_k):
-                    e_ids = flat_idx[:, slot]  # [N]
-                    rw = flat_w[:, slot].unsqueeze(-1)  # [N, 1]
-                    w1_s = hooks.expert_w1[e_ids].float()  # [N, n_mid, k_lat]
-                    w2_s = hooks.expert_w2[e_ids].float()  # [N, k_lat, n_mid]
-                    h_pre = torch.bmm(w1_s, flat_a.unsqueeze(-1)).squeeze(-1)  # [N, n_mid]
-                    h = (clamped_relu2_torch(h_pre, self.arch.clamp, bf16_intermediate=False) * 0.25).to(torch.float16).float()
-                    out_s = torch.bmm(w2_s, h.unsqueeze(-1)).squeeze(-1)  # [N, k_lat]
-                    lat_sum = lat_sum + out_s * (rw * 4.0)
-                lat_sum = lat_sum.view(bsz, seqlen, k_lat)
+            bsz, seqlen, k_lat = lat_a.shape
+            n_tok = bsz * seqlen
+            flat_a = lat_a.view(n_tok, k_lat).float()
+            flat_idx = topk_idx.reshape(n_tok, self.arch.top_k)
+            flat_w = topk_w.reshape(n_tok, self.arch.top_k)
+            lat_sum = torch.zeros(n_tok, k_lat, device=routed_x.device, dtype=torch.float32)
 
-            lat_out = rms_norm_torch(lat_sum, self.routed_expert_norm, self.arch.eps)
-            return self.routed_expert_up_proj(lat_out)
+            # Gather active experts per slot; clean & exact for both tiny CPU and GPU training
+            for slot in range(self.arch.top_k):
+                e_ids = flat_idx[:, slot]  # [N]
+                rw = flat_w[:, slot].unsqueeze(-1)  # [N, 1]
+                w1_s = hooks.expert_w1[e_ids].float()  # [N, n_mid, k_lat]
+                w2_s = hooks.expert_w2[e_ids].float()  # [N, k_lat, n_mid]
+                h_pre = torch.bmm(w1_s, flat_a.unsqueeze(-1)).squeeze(-1)  # [N, n_mid]
+                h = (clamped_relu2_torch(h_pre, self.arch.clamp, bf16_intermediate=False) * 0.25).to(torch.float16).float()
+                out_s = torch.bmm(w2_s, h.unsqueeze(-1)).squeeze(-1)  # [N, k_lat]
+                lat_sum = lat_sum + out_s * (rw * 4.0)
+            return lat_sum.view(bsz, seqlen, k_lat)
 
         def forward(
             self,
@@ -587,13 +682,13 @@ if HAS_TORCH:
             self.use_3tap = use_3tap
             d = arch.d_model
 
-            self.mtp_fc_3tap: Optional[nn.Linear] = _Linear(3 * d, d, bias=False) if use_3tap else None
+            self.mtp_fc_3tap: Optional[nn.Linear] = _Linear(3 * d, d) if use_3tap else None
             if self.mtp_fc_3tap is not None:
                 nn.init.zeros_(self.mtp_fc_3tap.weight)
 
             self.mtp_norm_e = nn.Parameter(torch.ones(d))
             self.mtp_norm_h = nn.Parameter(torch.ones(d))
-            self.mtp_linear = _Linear(2 * d, d, bias=False)
+            self.mtp_linear = _Linear(2 * d, d)
             self.mtp_layers = nn.ModuleList([_MtpLayer(arch)])
             self.mtp_norm = nn.Parameter(torch.ones(d))
 
@@ -675,7 +770,9 @@ if HAS_TORCH:
                 for name, param in bf16_params.items():
                     arr_f32 = param.detach().cpu().float().numpy()
                     u16 = f32_to_bf16_u16(arr_f32)
-                    out[name] = ("BF16", tuple(u16.shape), u16.tobytes())
+                    if not np.isfinite(bf16_u16_to_f32(u16)).all():
+                        raise ValueError(f"{name} has values that are not finite in BF16: sparkplug refuses such a drafter")
+                    out[name] = ("BF16", tuple(u16.shape), u16.astype("<u2").tobytes())
 
                 for w_name, q_name in qscale_targets:
                     arr_f32 = bf16_params[w_name].detach().cpu().float().numpy()
@@ -699,21 +796,37 @@ if HAS_TORCH:
             meta = dict(metadata) if metadata is not None else build_default_metadata(use_3tap=self.use_3tap)
             return write_safetensors_raw(path, raw, metadata=meta)
 
-        def load_base_mtp_weights(self, state_dict: Mapping[str, torch.Tensor]) -> Tuple[List[str], List[str]]:
-            """Initialize the 17 BF16 MTP weights from a base checkpoint (keeping mtp_fc_3tap zero)."""
-            own = self.state_dict()
+        def load_base_mtp_weights(
+            self, state_dict: Mapping[str, torch.Tensor], with_fusion: bool = False
+        ) -> Tuple[List[str], List[str]]:
+            """Initialize the 17 BF16 MTP weights from a base checkpoint (keeping mtp_fc_3tap zero).
+
+            The norms are found under their names in a checkpoint ("mtp_norm.weight") and in a state_dict ("mtp_norm").
+            `with_fusion` takes mtp_fc_3tap too, from the file of a drafter. A tensor that does not fit is a ValueError,
+            and then none is loaded.
+            """
             loaded: List[str] = []
             missing: List[str] = []
+            values: Dict[str, torch.Tensor] = {}
+            own = self.state_dict()
+            for key, target in own.items():
+                if key == FC_3TAP_NAME and not with_fusion:
+                    continue
+                value = state_dict.get(key, state_dict.get(f"{key}.weight"))
+                if value is None:
+                    missing.append(key)
+                    continue
+                if value.shape != target.shape or not value.is_floating_point():
+                    raise ValueError(f"{key}: {value.dtype} {tuple(value.shape)}, and the drafter has {tuple(target.shape)}")
+                if not bool(torch.isfinite(value).all()):
+                    raise ValueError(f"{key} has values that are not finite")
+                values[key] = value
+                loaded.append(key)
             with torch.no_grad():
-                for key, target in own.items():
-                    if key == FC_3TAP_NAME:
-                        target.zero_()
-                        continue
-                    if key in state_dict:
-                        target.copy_(state_dict[key].to(device=target.device, dtype=target.dtype))
-                        loaded.append(key)
-                    else:
-                        missing.append(key)
+                for key, value in values.items():
+                    own[key].copy_(value)
+                if self.mtp_fc_3tap is not None and FC_3TAP_NAME not in values:
+                    self.mtp_fc_3tap.weight.zero_()
             return loaded, missing
 
 else:

@@ -14,7 +14,8 @@ Prompt sources:
 
 Features: deterministic --seed, exact --count, SHA-256 deduplication on
 normalized text, --min-chars / --max-chars filtering, target category mix,
-and an optional stratified train/val split.
+and an optional stratified train/val split. A file is written whole or not at
+all, and lines of an --input that are no JSON object are counted and left out.
 """
 
 from __future__ import annotations
@@ -28,6 +29,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+
+from files import atomic_write, read_jsonl
 
 CATEGORIES: Tuple[str, ...] = ("code", "math", "json", "chat")
 DEFAULT_MIX: Dict[str, float] = {"code": 0.30, "math": 0.25, "json": 0.20, "chat": 0.25}
@@ -45,6 +48,11 @@ HF_SOURCES: List[Tuple[str, str, str, str, Tuple[str, ...]]] = [
     ("chat", "OpenAssistant/oasst2", "default", "train", ("text",)),
 ]
 HF_ROWS_URL = "https://datasets-server.huggingface.co/rows"
+NOT_A_USER = ("assistant", "system", "gpt", "tool")  # a row of one message has its role beside the text
+
+
+def _warn(message: str) -> None:
+    print(f"warn: {message}", file=sys.stderr)
 
 
 def normalize(text: str) -> str:
@@ -64,7 +72,14 @@ def parse_mix(spec: Optional[str]) -> Dict[str, float]:
         key = key.strip()
         if key not in CATEGORIES:
             raise ValueError(f"unknown category {key!r}; expected one of {CATEGORIES}")
-        mix[key] = float(val)
+        if key in mix:
+            raise ValueError(f"category {key!r} is in the mix twice")
+        try:
+            mix[key] = float(val)
+        except ValueError:
+            mix[key] = float("nan")
+        if not 0 <= mix[key] < 1e9:
+            raise ValueError(f"the weight of {key!r} must be a number from 0 to 1e9, not {val!r}")
     total = sum(mix.values())
     if total <= 0:
         raise ValueError("mix weights must sum to > 0")
@@ -145,20 +160,22 @@ _GOALS = ["preparing a technical interview", "migrating a monolith to services",
 
 
 def builtin_prompts(per_category: int, seed: int) -> Dict[str, List[str]]:
-    """Deterministic, network-free prompts; at least per_category unique each."""
+    """Deterministic, network-free prompts; per_category unique each, or all that the templates give."""
     rng = random.Random(seed)
     out: Dict[str, List[str]] = {c: [] for c in CATEGORIES}
 
     def fill(cat: str, gen) -> None:
         seen = set()
-        tries = 0
-        while len(out[cat]) < per_category and tries < per_category * 50:
+        tries = repeats = 0
+        while len(out[cat]) < per_category and tries < per_category * 50 and repeats < 10_000:
             tries += 1
+            repeats += 1
             p = gen()
             h = prompt_hash(p)
             if h not in seen:
                 seen.add(h)
                 out[cat].append(p)
+                repeats = 0
 
     def code() -> str:
         if rng.random() < 0.25:
@@ -193,7 +210,10 @@ def builtin_prompts(per_category: int, seed: int) -> Dict[str, List[str]]:
 
 # ---------------------------------------------------------------- sources ---
 
-def extract_text(row: Dict[str, Any], fields: Sequence[str]) -> Optional[str]:
+def extract_text(row: Any, fields: Sequence[str]) -> Optional[str]:
+    """What the user says in a row, or None if nothing in it is known to be that."""
+    if not isinstance(row, dict) or row.get("role") in NOT_A_USER:
+        return None
     for f in fields:
         v = row.get(f)
         if isinstance(v, str) and v.strip():
@@ -217,15 +237,21 @@ def extract_text(row: Dict[str, Any], fields: Sequence[str]) -> Optional[str]:
 
 def iter_local(path: Path) -> Iterator[Dict[str, Any]]:
     if path.suffix == ".parquet":
-        import pyarrow.parquet as pq  # optional dependency
+        try:
+            import pyarrow.parquet as pq  # optional dependency
+        except ImportError as exc:
+            raise RuntimeError(f"{path}: a Parquet file needs pyarrow") from exc
         for batch in pq.ParquetFile(str(path)).iter_batches():
             yield from batch.to_pylist()
         return
-    with path.open("r", encoding="utf-8") as f:
-        for raw in f:
-            raw = raw.strip()
-            if raw:
-                yield json.loads(raw)
+    malformed: List[int] = []
+    for number, row in read_jsonl(path):
+        if isinstance(row, dict):
+            yield row
+        else:
+            malformed.append(number)
+    if malformed:
+        _warn(f"{path}: left out {len(malformed)} lines that are no JSON object, the first of them line {malformed[0]}")
 
 
 def fetch_hf_rows(dataset: str, config: str, split: str, offset: int, length: int,
@@ -243,27 +269,23 @@ def hf_candidates(category: str, need: int, rng: random.Random) -> Iterator[Tupl
     per_src = max(100, need * 3 // max(1, len(sources)))
     for _, ds, cfg, split, fields in sources:
         got = 0
-        offset = rng.randint(0, 2000) * 100
-        while got < per_src:
-            try:
-                rows = fetch_hf_rows(ds, cfg, split, offset, 100)
-            except Exception as exc:  # network/API errors: skip source, keep going
-                print(f"warn: {ds}@{offset}: {exc}", file=sys.stderr)
-                if offset:
-                    offset = 0
-                    continue
-                break
-            if not rows:
-                if offset:
-                    offset = 0
-                    continue
-                break
-            for row in rows:
-                t = extract_text(row, fields)
-                if t:
-                    got += 1
-                    yield t, ds
-            offset += 100
+        start = rng.randint(0, 2000) * 100
+        # From a random row to the end of the set, and then from its beginning up to there: no row comes twice.
+        for offset, stop in ((start, None), (0, start)):
+            while got < per_src and (stop is None or offset < stop):
+                try:
+                    rows = fetch_hf_rows(ds, cfg, split, offset, 100)
+                except Exception as exc:  # network/API errors: skip source, keep going
+                    _warn(f"{ds}@{offset}: {exc}")
+                    break
+                texts = [t for t in (extract_text(row, fields) for row in rows) if t]
+                got += len(texts)
+                yield from ((t, ds) for t in texts)
+                if rows and not got:
+                    _warn(f"{ds}@{offset}: no text in {len(rows)} rows")
+                if not rows or not got:
+                    break
+                offset += 100
 
 
 # ---------------------------------------------------------------- builder ---
@@ -286,7 +308,10 @@ def select(candidates: Dict[str, List[Tuple[str, str]]], q: Dict[str, int], seed
             text = text.strip()
             if not (min_chars <= len(text) <= max_chars):
                 continue
-            h = prompt_hash(text)
+            try:
+                h = prompt_hash(text)
+            except UnicodeEncodeError:  # half a surrogate pair: no file or request takes it
+                continue
             if h in seen:
                 continue
             seen.add(h)
@@ -322,11 +347,10 @@ def split_stratified(records: List[Dict[str, Any]], val_frac: float, seed: int
 
 
 def write_jsonl(path: Path, records: Iterable[Dict[str, Any]]) -> int:
-    path.parent.mkdir(parents=True, exist_ok=True)
     n = 0
-    with path.open("w", encoding="utf-8") as f:
+    with atomic_write(path) as f:
         for r in records:
-            f.write(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n")
+            f.write(json.dumps(r, ensure_ascii=False, sort_keys=True).encode("utf-8", "backslashreplace") + b"\n")
             n += 1
     return n
 
@@ -343,11 +367,17 @@ def build(args: argparse.Namespace) -> Dict[str, Any]:
         forced, sep, p = spec.partition("=")
         path = Path(p if sep and forced in CATEGORIES else spec)
         cat_forced = forced if sep and forced in CATEGORIES else None
+        rows = useless = 0
         for row in iter_local(path):
             cat = cat_forced or row.get("category")
             text = extract_text(row, ())
+            rows += 1
             if cat in CATEGORIES and text:
                 candidates[cat].append((text, path.name))
+            else:
+                useless += 1
+        if useless:
+            _warn(f"{path}: left out {useless} of {rows} rows, without a user's text or a category (CATEGORY=PATH gives one)")
     if args.hf:
         rng = random.Random(args.seed)
         for cat in CATEGORIES:
@@ -383,11 +413,23 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         ap.error("choose at least one source: --builtin-smoke, --input or --hf")
     if args.count <= 0 or not (0 <= args.val_frac < 1):
         ap.error("--count must be > 0 and 0 <= --val-frac < 1")
+    if args.min_chars > args.max_chars:
+        ap.error(f"--min-chars {args.min_chars} is above --max-chars {args.max_chars}")
+    try:
+        parse_mix(args.mix)
+    except ValueError as exc:
+        ap.error(f"--mix: {exc}")
     return args
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    print(json.dumps(build(parse_args(argv)), indent=2))
+    args = parse_args(argv)
+    try:
+        stats = build(args)
+    except (OSError, RuntimeError, ValueError) as exc:  # pyarrow's are ValueErrors
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(stats, indent=2))
     return 0
 
 
