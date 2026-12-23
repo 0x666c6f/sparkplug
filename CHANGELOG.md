@@ -258,6 +258,10 @@ All notable changes to this project are documented in this file. The format is b
   do not fit 64 bits had wrapped.
 - `sparkplug-tp`: timeouts without end no longer panic, a wait for a message that nobody can send is refused, and a machine
   that was started again may connect again.
+- `sparkplug-tp-bench` refuses an option that its run would not use, with exit code 2 and the name of the option: its
+  rows had been those of another run than the one asked for. The line of the pins names each rank that the run knows,
+  under its own number. A rank that gives up, or that ends before it has dialed, no longer keeps the other one waiting
+  ([docs/V2_RDMA_TRANSPORT.md](docs/V2_RDMA_TRANSPORT.md) §4.2).
 - The alert `SparkplugStreamsStall` fires with Prometheus 3 too, and `SparkplugBacklog` no longer within a minute of a
   start. `sparkplug-wait-ready` asks this machine, whatever proxy is set. The soak ends its servers when it is stopped.
 - In `prod-bench`, a request that the server gave up, or whose answer breaks off, has failed. It had counted as an answer,
