@@ -5,17 +5,23 @@
 //! could not be judged (and none failed). `diff --gate`: 8 when something got worse, 4 when nothing
 //! did but not everything could be compared. `matrix` says the same of its reference, without a flag:
 //! it is what the command is for. So does `load` of its limits: 8 when no rate it tried keeps them.
-use std::io::Write;
+//!
+//! A run is hours of a server's time, so what it measured outlives what goes wrong with it: a file that
+//! could not be written makes the exit code 1, and the other files, the report on stdout and the gates
+//! are there all the same.
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use clap::builder::RangedU64ValueParser;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{json, Map, Value};
 
 use prod_bench::decode::{self, DecodeConfig, ExpectTokens, PromptSet, Sweep};
 use prod_bench::diff::{self, Diff};
 use prod_bench::gsm8k::{self, GsmConfig};
+use prod_bench::http::Endpoint;
 use prod_bench::k::K;
 use prod_bench::load::{self, Limits, LoadConfig, Mix};
 use prod_bench::long::{self, LongConfig};
@@ -31,6 +37,11 @@ const FAILURE: u8 = 1;
 const USAGE: u8 = 2;
 const NOT_JUDGED: u8 = 4;
 const GATE_FAILED: u8 = 8;
+
+/// A count of which there has to be one: none of it would measure nothing, or wait for ever.
+fn at_least_1<T: TryFrom<u64>>() -> RangedU64ValueParser<T> {
+    RangedU64ValueParser::new().range(1..)
+}
 
 #[derive(Parser)]
 #[command(
@@ -92,7 +103,7 @@ struct TargetArgs {
     #[arg(long)]
     label: Option<String>,
     /// Seconds a request may stay silent before it fails.
-    #[arg(long, default_value_t = 900, value_name = "SECS")]
+    #[arg(long, default_value_t = 900, value_name = "SECS", value_parser = at_least_1::<u64>())]
     request_timeout: u64,
     /// A JSON object added to every request body, e.g. '{"top_p":1.0,"min_p":0.005}'. It cannot name a field the
     /// protocol sets, and the gates are not judged with fields that change what they measure.
@@ -208,12 +219,12 @@ struct MatrixArgs {
 #[derive(Args, Clone)]
 struct GsmOpts {
     /// Concurrent requests (G-Q1 is judged at 1, G-Q1@c8 at 8; the baseline's run used 16).
-    #[arg(long, default_value_t = 1)]
+    #[arg(long, default_value_t = 1, value_parser = at_least_1::<usize>())]
     gsm8k_concurrency: usize,
     /// Items: the first N rows of the dataset (a dataset with fewer rows is refused).
-    #[arg(long, default_value_t = 300)]
+    #[arg(long, default_value_t = 300, value_parser = at_least_1::<usize>())]
     gsm8k_limit: usize,
-    #[arg(long, default_value_t = 1024)]
+    #[arg(long, default_value_t = 1024, value_parser = at_least_1::<u64>())]
     gsm8k_max_tokens: u64,
     /// Per-item rows to pair with: the baseline's gsm.jsonl, or a prod-bench GSM8K result.
     #[arg(long, value_name = "FILE")]
@@ -240,7 +251,7 @@ struct Gsm8kArgs {
 struct NeedleArgs {
     #[command(flatten)]
     target: TargetArgs,
-    #[arg(long, default_value_t = 256)]
+    #[arg(long, default_value_t = 256, value_parser = at_least_1::<u64>())]
     max_tokens: u64,
     #[command(flatten)]
     outputs: Outputs,
@@ -335,9 +346,9 @@ struct RealBenchArgs {
     #[arg(long, default_value = "python3", value_name = "BIN")]
     python: PathBuf,
     /// Runs, one after the other: the baseline needs 3, a candidate 1.
-    #[arg(long, default_value_t = 1)]
+    #[arg(long, default_value_t = 1, value_parser = at_least_1::<usize>())]
     runs: usize,
-    #[arg(long, default_value_t = real_bench::GATE_MAX_TOKENS)]
+    #[arg(long, default_value_t = real_bench::GATE_MAX_TOKENS, value_parser = at_least_1::<u64>())]
     max_tokens: u64,
     /// The baseline's three runs (files or directories): prod-bench results, or the harness's own run files.
     #[arg(long, num_args = 1.., value_name = "PATH")]
@@ -394,7 +405,7 @@ struct ReportArgs {
 
 #[derive(Args)]
 struct CompareArgs {
-    /// The control's results (files or directories), e.g. the vLLM W25 v3 baseline.
+    /// The control's results (files or directories), e.g. a vLLM baseline.
     #[arg(long, num_args = 1.., required = true, value_name = "PATH")]
     baseline: Vec<PathBuf>,
     /// The candidate's results (files or directories), e.g. sparkplug serve.
@@ -458,7 +469,7 @@ struct MockArgs {
     #[arg(long, default_value = "mock-model")]
     model: String,
     /// Requests it runs at once; the others wait. By default all run.
-    #[arg(long, value_name = "N")]
+    #[arg(long, value_name = "N", value_parser = at_least_1::<usize>())]
     slots: Option<usize>,
     /// Requests that may wait for a slot, beyond which it answers 429. By default any number.
     #[arg(long, requires = "slots", value_name = "N")]
@@ -466,7 +477,7 @@ struct MockArgs {
     #[arg(long, default_value_t = 5)]
     first_token_ms: u64,
     /// Prompt tokens it reads a second, on top of --first-token-ms. By default a prompt costs no time.
-    #[arg(long, value_name = "N")]
+    #[arg(long, value_name = "N", value_parser = at_least_1::<u64>())]
     prefill_tok_s: Option<u64>,
     #[arg(long, default_value_t = 2)]
     chunk_ms: u64,
@@ -503,8 +514,28 @@ fn failure(m: impl Into<String>) -> Fail {
     Fail(FAILURE, m.into())
 }
 
+/// A line of progress. That nobody reads it any more is no reason to end a run.
 fn log(line: String) {
-    eprintln!("prod-bench: {line}");
+    let _ = writeln!(std::io::stderr(), "prod-bench: {line}");
+}
+
+/// Prints a result. A reader that has seen enough of it (`| head`) is no failure; a full disk behind `>` is.
+fn print(text: &str) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(e) if e.kind() != ErrorKind::BrokenPipe => Err(failure(format!("stdout: {e}"))),
+        _ => Ok(()),
+    }
+}
+
+/// The failures among things that were all tried, as one.
+fn all_tried(tried: Vec<Result<()>>) -> Result<()> {
+    let failed: Vec<String> = tried.into_iter().filter_map(|r| r.err()).map(|Fail(_, why)| why).collect();
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failure(failed.join("; ")))
+    }
 }
 
 fn extra_body(a: &TargetArgs) -> Result<Map<String, Value>> {
@@ -519,6 +550,8 @@ fn extra_body(a: &TargetArgs) -> Result<Map<String, Value>> {
 }
 
 fn connect(a: &TargetArgs) -> Result<Target> {
+    // What is wrong with the URL or the key no server can mend: that is the command's fault.
+    Endpoint::parse(&a.url, a.api_key.clone()).map_err(usage)?;
     let t = Target::connect(&a.url, a.api_key.clone(), a.model.as_deref(), Duration::from_secs(a.request_timeout)).map_err(failure)?;
     log(format!("target {} · model {} · server {}{}", t.ep.url(), t.model, t.kind.name(), t.mtp_k().map(|k| format!(" (mtp_k {k})")).unwrap_or_default()));
     Ok(t)
@@ -528,10 +561,36 @@ fn label(a: &TargetArgs, t: &Target) -> String {
     a.label.clone().unwrap_or_else(|| format!("{}-{}", t.kind.name(), t.model))
 }
 
-fn write_file(path: &Path, text: &str) -> Result<()> {
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir).map_err(|e| failure(format!("{}: {e}", dir.display())))?;
+/// The directory of a file that is to be written.
+fn make_parent(path: &Path) -> Result<()> {
+    match path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        Some(dir) => std::fs::create_dir_all(dir).map_err(|e| failure(format!("{}: {e}", dir.display()))),
+        None => Ok(()),
     }
+}
+
+/// Whether the results of a run will have a place, asked before its first request: afterwards the answer would cost the run.
+fn make_room(files: &[Option<&Path>]) -> Result<()> {
+    for path in files.iter().copied().flatten() {
+        make_parent(path)?;
+        let mut open = std::fs::OpenOptions::new();
+        let tried = if path.is_dir() || path.is_file() {
+            // What is there has to take what is written to it, and keeps what it holds until then.
+            open.append(true).open(path).map(drop)
+        } else if path.symlink_metadata().is_err() {
+            // Where nothing is, a file has to be possible. It is gone again at once: an empty one is no result.
+            open.write(true).create_new(true).open(path).and_then(|_| std::fs::remove_file(path))
+        } else {
+            // A pipe or a device is not opened to see whether it can be.
+            Ok(())
+        };
+        tried.map_err(|e| failure(format!("{}: {e}", path.display())))?;
+    }
+    Ok(())
+}
+
+fn write_file(path: &Path, text: &str) -> Result<()> {
+    make_parent(path)?;
     std::fs::write(path, text).map_err(|e| failure(format!("{}: {e}", path.display())))
 }
 
@@ -539,17 +598,25 @@ fn write_json(path: &Path, v: &Value) -> Result<()> {
     write_file(path, &(serde_json::to_string_pretty(v).unwrap_or_default() + "\n"))
 }
 
-/// Writes what `--out` and `--out-md` ask for and prints the Markdown.
-fn emit(results: &[Value], out: &Outputs) -> Result<u8> {
+impl Outputs {
+    fn make_room(&self) -> Result<()> {
+        make_room(&[self.out.as_deref(), self.out_md.as_deref()])
+    }
+}
+
+/// Writes what `--out` and `--out-md` ask for, prints the Markdown and judges the gates. All of it is tried, whatever fails
+/// of it, or has failed before (`tried`).
+fn emit(results: &[Value], out: &Outputs, mut tried: Vec<Result<()>>) -> Result<u8> {
     let md = report::markdown(results);
     if let (Some(path), [one]) = (&out.out, results) {
-        write_json(path, one)?;
+        tried.push(write_json(path, one));
     }
     if let Some(path) = &out.out_md {
-        write_file(path, &md)?;
+        tried.push(write_file(path, &md));
     }
-    println!("{md}");
-    Ok(gate_code(&report::all_gates(results), out.gate))
+    tried.push(print(&format!("{md}\n")));
+    let code = gate_code(&report::all_gates(results), out.gate);
+    all_tried(tried).map(|()| code)
 }
 
 /// Logs every gate and returns the exit code of `--gate` over them.
@@ -578,15 +645,22 @@ fn batches() -> Vec<usize> {
     report::G_B.map(|(_, c, _)| c).to_vec()
 }
 
+/// Refuses a list with a value in it twice: two settings of one name, of which a gate and a diff see the first.
+fn distinct<T: PartialEq>(flag: &str, what: &str, values: &[T]) -> Result<()> {
+    if values.iter().enumerate().any(|(i, v)| values[..i].contains(v)) {
+        return Err(usage(format!("{flag}: each {what} once")));
+    }
+    Ok(())
+}
+
 /// The passes of `prompts` at temperature 0; `concurrency` is the command's default.
 fn pass_config(o: &PassOpts, prompts: PromptSet, concurrency: Vec<usize>, extra: Map<String, Value>) -> Result<DecodeConfig> {
     let concurrency = o.concurrency.clone().unwrap_or(concurrency);
     if concurrency.is_empty() || concurrency.contains(&0) {
         return Err(usage("--concurrency: one or more concurrencies of at least 1"));
     }
-    if o.k.iter().enumerate().any(|(i, k)| o.k[..i].contains(k)) {
-        return Err(usage("--k: each K once"));
-    }
+    distinct("--concurrency", "concurrency", &concurrency)?;
+    distinct("--k", "K", &o.k)?;
     if o.seeds.is_empty() || o.warm_passes == 0 {
         return Err(usage("decode needs at least one warm pass and one seed"));
     }
@@ -624,6 +698,7 @@ fn decode_config(o: &DecodeOpts, extra: Map<String, Value>) -> Result<DecodeConf
     if o.temperatures.is_empty() || o.temperatures.iter().any(|t| !t.is_finite() || *t < 0.0) {
         return Err(usage("--temperatures: one or more temperatures of at least 0"));
     }
+    distinct("--temperatures", "temperature", &o.temperatures)?;
     let prompt_text = match &o.prompt_file {
         Some(f) => Some((std::fs::read_to_string(f).map_err(|e| usage(format!("--prompt-file {}: {e}", f.display())))?, format!("file:{}", f.display()))),
         None => None,
@@ -636,7 +711,9 @@ fn decode_config(o: &DecodeOpts, extra: Map<String, Value>) -> Result<DecodeConf
         Some(n) => ExpectTokens::Exactly(n),
         None => ExpectTokens::Protocol,
     };
-    Ok(DecodeConfig { temperatures: o.temperatures.clone(), prompt_text, expect_tokens, ..passes })
+    // A zero added makes 0 of −0, which would be a setting of another name.
+    let temperatures = o.temperatures.iter().map(|t| t + 0.0).collect();
+    Ok(DecodeConfig { temperatures, prompt_text, expect_tokens, ..passes })
 }
 
 /// Whether the server takes the K of a sweep, asked before the first request.
@@ -686,36 +763,40 @@ fn run_matrix(a: MatrixArgs) -> Result<u8> {
     if !whole {
         matrix::narrow(&mut reference, &cfg);
     }
+    make_room(&[a.out.as_deref(), a.out_md.as_deref(), a.write_reference.as_deref()])?;
 
     let name = label(&a.target, &t);
     let (e, d) = matrix::run(&t, &cfg, &reference, &sweep_envelope(&t, &name, &cfg), &mut log).map_err(failure)?;
     let md = matrix::markdown(&reference, &e, &d);
+    let mut tried = vec![];
     if let Some(p) = &a.out {
-        write_json(p, &e)?;
+        tried.push(write_json(p, &e));
     }
     if let Some(p) = &a.out_md {
-        write_file(p, &md)?;
+        tried.push(write_file(p, &md));
     }
-    println!("{md}");
-    let code = diff_code(&d);
+    tried.push(print(&format!("{md}\n")));
+    let mut code = diff_code(&d);
     if let Some(p) = &a.write_reference {
-        return match matrix::reference_of(&e) {
+        code = match matrix::reference_of(&e) {
             Ok(r) => {
-                write_file(p, &matrix::text(&r))?;
-                log(format!("{} is the reference of later runs now", p.display()));
-                Ok(0)
+                let written = write_file(p, &matrix::text(&r));
+                if written.is_ok() {
+                    log(format!("{} is the reference of later runs now", p.display()));
+                }
+                tried.push(written);
+                0
             }
             Err(why) => {
                 log(format!("{} not written, this run is no reference: {why}", p.display()));
-                Ok(NOT_JUDGED)
+                NOT_JUDGED
             }
         };
-    }
-    if !d.after_only.is_empty() {
+    } else if !d.after_only.is_empty() {
         log(format!("no reference for {}: record one with --write-reference", matrix::without_reference(&d).join(", ")));
-        return Ok(code.max(NOT_JUDGED));
+        code = code.max(NOT_JUDGED);
     }
-    Ok(code)
+    all_tried(tried).map(|()| code)
 }
 
 fn run_needle(t: &Target, label: &str, cfg: &NeedleConfig) -> Value {
@@ -766,14 +847,13 @@ fn plan_gsm8k(dataset: &Path, o: &GsmOpts) -> Result<GsmPlan> {
     Ok(GsmPlan { dataset: dataset.to_path_buf(), dataset_blake3_16, items, baseline, opts: o.clone() })
 }
 
-fn run_gsm8k(t: &Target, label: &str, plan: &GsmPlan, extra: Map<String, Value>, out_jsonl: Option<&Path>) -> Result<Value> {
+/// The result of a GSM8K run, and whether all of its rows are in `out_jsonl`.
+fn run_gsm8k(t: &Target, label: &str, plan: &GsmPlan, extra: Map<String, Value>, out_jsonl: Option<&Path>) -> Result<(Value, Result<()>)> {
     let (items, o) = (&plan.items, &plan.opts);
     let cfg = GsmConfig { concurrency: o.gsm8k_concurrency.max(1), max_tokens: o.gsm8k_max_tokens, extra_body: extra };
     let mut file = match out_jsonl {
         Some(p) => {
-            if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
-                std::fs::create_dir_all(dir).map_err(|e| failure(format!("{}: {e}", dir.display())))?;
-            }
+            make_parent(p)?;
             Some(std::fs::File::create(p).map_err(|e| failure(format!("{}: {e}", p.display())))?)
         }
         None => None,
@@ -781,7 +861,8 @@ fn run_gsm8k(t: &Target, label: &str, plan: &GsmPlan, extra: Map<String, Value>,
     let started = Run::start();
     log(format!("gsm8k: {} items, concurrency {}, max_tokens {}", items.len(), cfg.concurrency, cfg.max_tokens));
     let mut logger = log;
-    let (rows, wall_s) = gsm8k::run(t, items, &cfg, file.as_mut().map(|f| f as &mut (dyn Write + Send)), &mut logger);
+    let (rows, wall_s, written) = gsm8k::run(t, items, &cfg, file.as_mut().map(|f| f as &mut (dyn Write + Send)), &mut logger);
+    let written = written.map_err(|e| failure(format!("{}: {e}", out_jsonl.unwrap_or(Path::new("the rows")).display())));
     let mut run = json!({"results": {"summary": gsm8k::summary(&rows, Some(wall_s)), "rows": gsm8k::compact(&rows)}});
     if let Some(control) = &plan.baseline {
         // Checked before the run, so this does not fail; if it did, the rows are still worth keeping.
@@ -794,7 +875,7 @@ fn run_gsm8k(t: &Target, label: &str, plan: &GsmPlan, extra: Map<String, Value>,
         "concurrency": cfg.concurrency, "max_tokens": cfg.max_tokens, "temperature": 0.0, "instruction": gsm8k::INSTRUCTION,
         "baseline": o.gsm8k_baseline.as_ref().map(|p| p.display().to_string()), "extra_body": cfg.extra_body,
     });
-    Ok(started.envelope("gsm8k", label, t.describe(), config, run["results"].take()))
+    Ok((started.envelope("gsm8k", label, t.describe(), config, run["results"].take()), written))
 }
 
 fn run(cli: Cli) -> Result<u8> {
@@ -803,22 +884,25 @@ fn run(cli: Cli) -> Result<u8> {
             let cfg = decode_config(&a.opts, extra_body(&a.target)?)?;
             let t = connect(&a.target)?;
             check_k(&t, &cfg)?;
+            a.outputs.make_room()?;
             let e = run_decode(&t, &label(&a.target, &t), &cfg)?;
-            emit(&[e], &a.outputs)
+            emit(&[e], &a.outputs, vec![])
         }
         Command::Matrix(a) => run_matrix(a),
         Command::Gsm8k(a) => {
             let extra = extra_body(&a.target)?;
             let plan = plan_gsm8k(&a.dataset, &a.opts)?;
             let t = connect(&a.target)?;
-            let e = run_gsm8k(&t, &label(&a.target, &t), &plan, extra, a.out_jsonl.as_deref())?;
-            emit(&[e], &a.outputs)
+            a.outputs.make_room()?;
+            let (e, written) = run_gsm8k(&t, &label(&a.target, &t), &plan, extra, a.out_jsonl.as_deref())?;
+            emit(&[e], &a.outputs, vec![written])
         }
         Command::Needle(a) => {
             let cfg = NeedleConfig { max_tokens: a.max_tokens, extra_body: extra_body(&a.target)?, ..NeedleConfig::protocol() };
             let t = connect(&a.target)?;
+            a.outputs.make_room()?;
             let e = run_needle(&t, &label(&a.target, &t), &cfg);
-            emit(&[e], &a.outputs)
+            emit(&[e], &a.outputs, vec![])
         }
         Command::Long(a) => {
             let windows = prompts::LONG.map(|l| l.window);
@@ -836,10 +920,11 @@ fn run(cli: Cli) -> Result<u8> {
             if let Some(max) = t.entry["max_model_len"].as_u64().filter(|max| *max < long.window) {
                 return Err(usage(format!("--context {}: the server takes {max} tokens (sparkplug serve --max-context {})", long.window, long.window)));
             }
+            a.outputs.make_room()?;
             let run = Run::start();
             let results = long::run(&t, &cfg, &mut log);
             let e = run.envelope("long", &label(&a.target, &t), t.describe(), cfg.json(), results);
-            emit(&[e], &a.outputs)
+            emit(&[e], &a.outputs, vec![])
         }
         Command::Load(a) => {
             let cfg = LoadConfig {
@@ -863,13 +948,15 @@ fn run(cli: Cli) -> Result<u8> {
             if let Some(max) = t.entry["max_model_len"].as_u64().filter(|max| *max < cfg.longest()) {
                 return Err(usage(format!("the longest request has {} tokens with its answer, and the server takes {max}", cfg.longest())));
             }
+            let outputs = Outputs { out: a.out, out_md: a.out_md, gate: false };
+            outputs.make_room()?;
             // Asked first: a server that dies under the load can't say afterwards what it was.
             let target = t.describe();
             let run = Run::start();
             let results = load::run(&t, &cfg, &mut log).map_err(|e| failure(format!("load: {e}")))?;
             let e = run.envelope("load", &label(&a.target, &t), target, cfg.json(), results);
             let (none, cut_short) = (cfg.limits.is_some() && load::highest(&e).is_none(), load::cut_short(&e));
-            emit(&[e], &Outputs { out: a.out, out_md: a.out_md, gate: false })?;
+            emit(&[e], &outputs, vec![])?;
             match cut_short {
                 Some(why) => Err(failure(format!("load: {why}"))),
                 None => Ok(if none { GATE_FAILED } else { 0 }),
@@ -887,12 +974,13 @@ fn run(cli: Cli) -> Result<u8> {
             }
             let t = connect(&a.target)?;
             let name = label(&a.target, &t);
-            std::fs::create_dir_all(&a.out_dir).map_err(|e| failure(format!("{}: {e}", a.out_dir.display())))?;
-            let mut results = vec![];
+            // Half an hour of GPU time is never overwritten.
+            let files = |n: usize| [format!("real-bench-{n}.json"), format!("real-bench-{n}.run.json")].map(|f| a.out_dir.join(f));
+            let free = || (1..).find(|n| files(*n).iter().all(|f| !f.exists())).unwrap_or(1);
+            make_room(&files(free()).each_ref().map(|f| Some(f.as_path())))?;
+            let (mut results, mut tried) = (vec![], vec![]);
             for _ in 0..a.runs {
-                // Half an hour of GPU time is never overwritten.
-                let files = |n: usize| [format!("real-bench-{n}.json"), format!("real-bench-{n}.run.json")].map(|f| a.out_dir.join(f));
-                let n = (1..).find(|n| files(*n).iter().all(|f| !f.exists())).unwrap_or(1);
+                let n = free();
                 let [file, run_file] = files(n);
                 log(format!("spark-real-bench: run {n} of {name}, max_tokens {}", cfg.max_tokens));
                 let started = Run::start();
@@ -902,12 +990,13 @@ fn run(cli: Cli) -> Result<u8> {
                 if !baseline.is_empty() {
                     real_bench::attach_baseline(&mut e, &baseline);
                 }
-                write_json(&file, &e)?;
+                tried.push(write_json(&file, &e));
                 results.push(e);
             }
-            println!("{}", report::markdown(&results));
+            tried.push(print(&format!("{}\n", report::markdown(&results))));
             log(format!("results in {}", a.out_dir.display()));
-            Ok(gate_code(&report::all_gates(&results), a.gate))
+            let code = gate_code(&report::all_gates(&results), a.gate);
+            all_tried(tried).map(|()| code)
         }
         Command::Suite(a) => {
             let extra = extra_body(&a.target)?;
@@ -925,8 +1014,12 @@ fn run(cli: Cli) -> Result<u8> {
             if batch.concurrency.is_empty() || batch.concurrency.contains(&0) {
                 return Err(usage("--batch-concurrency: one or more concurrencies of at least 1"));
             }
+            distinct("--batch-concurrency", "concurrency", &batch.concurrency)?;
             if a.gate && a.gsm8k_dataset.is_none() && !a.skip_gsm8k {
                 return Err(usage("--gate judges G-Q1 too: give --gsm8k-dataset, or leave it out with --skip-gsm8k"));
+            }
+            if a.skip_decode && skip_batch && a.skip_needle && a.gsm8k_dataset.is_none() {
+                return Err(usage("the suite has nothing left to run: what is not skipped is GSM8K, and that needs --gsm8k-dataset"));
             }
             // Every input is checked before the first request, not after the decode sweep.
             let plan = a.gsm8k_dataset.as_deref().map(|ds| plan_gsm8k(ds, &a.gsm)).transpose()?;
@@ -934,36 +1027,44 @@ fn run(cli: Cli) -> Result<u8> {
             check_k(&t, &cfg)?;
             let name = label(&a.target, &t);
             let dir = &a.out_dir;
-            let mut results = vec![];
-            if !a.skip_decode {
-                let e = run_decode(&t, &name, &cfg)?;
-                write_json(&dir.join("decode.json"), &e)?;
+            let files = [
+                (!a.skip_decode, "decode.json"),
+                (!skip_batch, "batch.json"),
+                (!a.skip_needle, "needle.json"),
+                (plan.is_some(), "gsm8k.jsonl"),
+                (plan.is_some(), "gsm8k.json"),
+                (true, "report.md"),
+            ];
+            make_room(&files.map(|(written, file)| written.then(|| dir.join(file))).each_ref().map(Option::as_deref))?;
+            let (mut results, mut tried) = (vec![], vec![]);
+            let mut keep = |file: &str, e: Value| {
+                tried.push(write_json(&dir.join(file), &e));
                 results.push(e);
+            };
+            if !a.skip_decode {
+                keep("decode.json", run_decode(&t, &name, &cfg)?);
             }
             if !skip_batch {
-                let e = run_decode(&t, &name, &batch)?;
-                write_json(&dir.join("batch.json"), &e)?;
-                results.push(e);
+                keep("batch.json", run_decode(&t, &name, &batch)?);
             }
             if !a.skip_needle {
-                let e = run_needle(&t, &name, &NeedleConfig { extra_body: extra.clone(), ..NeedleConfig::protocol() });
-                write_json(&dir.join("needle.json"), &e)?;
-                results.push(e);
+                keep("needle.json", run_needle(&t, &name, &NeedleConfig { extra_body: extra.clone(), ..NeedleConfig::protocol() }));
             }
             match &plan {
                 Some(plan) => {
-                    let e = run_gsm8k(&t, &name, plan, extra, Some(&dir.join("gsm8k.jsonl")))?;
-                    write_json(&dir.join("gsm8k.json"), &e)?;
-                    results.push(e);
+                    let (e, written) = run_gsm8k(&t, &name, plan, extra, Some(&dir.join("gsm8k.jsonl")))?;
+                    keep("gsm8k.json", e);
+                    tried.push(written);
                 }
                 None if a.skip_gsm8k => {}
                 None => log("gsm8k skipped: no --gsm8k-dataset".into()),
             }
             let md = report::markdown(&results);
-            write_file(&dir.join("report.md"), &md)?;
-            println!("{md}");
+            tried.push(write_file(&dir.join("report.md"), &md));
+            tried.push(print(&format!("{md}\n")));
             log(format!("results in {}", dir.display()));
-            Ok(gate_code(&report::all_gates(&results), a.gate))
+            let code = gate_code(&report::all_gates(&results), a.gate);
+            all_tried(tried).map(|()| code)
         }
         Command::Report(a) => {
             let results = report::load(&a.paths).map_err(usage)?;
@@ -971,7 +1072,7 @@ fn run(cli: Cli) -> Result<u8> {
             if let Some(p) = &a.out_md {
                 write_file(p, &md)?;
             }
-            println!("{md}");
+            print(&format!("{md}\n"))?;
             Ok(gate_code(&report::all_gates(&results), a.gate))
         }
         Command::Compare(a) => {
@@ -983,7 +1084,7 @@ fn run(cli: Cli) -> Result<u8> {
             if let Some(p) = &a.out_json {
                 write_json(p, &c.json)?;
             }
-            println!("{}", c.markdown);
+            print(&format!("{}\n", c.markdown))?;
             Ok(gate_code(&c.gates, a.gate))
         }
         Command::Diff(a) => {
@@ -995,7 +1096,7 @@ fn run(cli: Cli) -> Result<u8> {
             if let Some(p) = &a.out_json {
                 write_json(p, &d.json)?;
             }
-            println!("{}", d.markdown);
+            print(&format!("{}\n", d.markdown))?;
             let code = diff_code(&d);
             Ok(if a.gate { code } else { 0 })
         }
@@ -1013,9 +1114,10 @@ fn run(cli: Cli) -> Result<u8> {
                     Some(k) => (k.blake3_16.to_string(), format!(" · with the answer begun: {:?}", k.start)),
                     None => (prompts::fingerprint(&text), String::new()),
                 };
-                println!("bytes {} · chars {} · lines {} · blake3-16 {pin}{start}", text.len(), text.chars().count(), text.lines().count());
+                let (bytes, chars, lines) = (text.len(), text.chars().count(), text.lines().count());
+                print(&format!("bytes {bytes} · chars {chars} · lines {lines} · blake3-16 {pin}{start}\n"))?;
             } else {
-                print!("{text}");
+                print(&text)?;
             }
             Ok(0)
         }
@@ -1041,8 +1143,7 @@ fn run(cli: Cli) -> Result<u8> {
                 ..MockConfig::default()
             };
             let m = MockServer::start(cfg, a.port).map_err(|e| failure(format!("mock-serve: {e}")))?;
-            println!("{}", m.url());
-            let _ = std::io::stdout().flush();
+            print(&format!("{}\n", m.url()))?;
             log(format!("mock server on {} (CPU only, no model); stop it with Ctrl-C", m.url()));
             loop {
                 std::thread::park();
@@ -1055,7 +1156,7 @@ fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(code) => ExitCode::from(code),
         Err(Fail(code, message)) => {
-            eprintln!("prod-bench: error: {message}");
+            log(format!("error: {message}"));
             ExitCode::from(code)
         }
     }

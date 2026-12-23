@@ -18,10 +18,10 @@ pub fn sample_sd(xs: &[f64]) -> Option<f64> {
 
 /// The `p`-th percentile (0 ≤ p ≤ 100) with linear interpolation between the closest ranks:
 /// rank `p/100 · (n − 1)` of the sorted values, numpy's default (`method="linear"`), which is what
-/// vLLM's serving benchmark reports.
+/// vLLM's serving benchmark reports. Values that are not finite are left out.
 pub fn percentile(xs: &[f64], p: f64) -> Option<f64> {
     let mut s: Vec<f64> = xs.iter().copied().filter(|x| x.is_finite()).collect();
-    if s.is_empty() {
+    if s.is_empty() || p.is_nan() {
         return None;
     }
     s.sort_by(f64::total_cmp);
@@ -175,6 +175,8 @@ mod tests {
         assert_eq!(percentile(&[7.0], 99.0), Some(7.0));
         assert_eq!(percentile(&[], 50.0), None);
         assert_eq!(percentile(&[3.0, f64::NAN, 1.0], 50.0), Some(2.0), "non-finite values are left out");
+        assert_eq!((percentile(&[f64::NAN, f64::INFINITY], 50.0), Dist::of(&[f64::NAN])), (None, None), "and nothing is left then");
+        assert_eq!((percentile(&v, -5.0), percentile(&v, 200.0), percentile(&v, f64::NAN)), (Some(1.0), Some(10.0), None));
         let d = Dist::of(&[4.0, 1.0, 3.0, 2.0]).unwrap();
         assert_eq!((d.n, d.mean, d.min, d.max, d.p50), (4, 2.5, 1.0, 4.0, 2.5));
         assert_eq!(Dist::from_json(&d.json()), Some(d));

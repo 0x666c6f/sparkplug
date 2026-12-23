@@ -23,6 +23,8 @@
 //! has its chunks counted instead, and the pass says so. Every pass checks the protocol: each
 //! stream emitted exactly `max_tokens` tokens and finished on `length`, the prompt has the
 //! expected token count, and the prompt was served from the prefix cache when the server says.
+//! A pass with a stream that brought its tokens in one piece has no decode tok/s: nothing says when
+//! they were made.
 //!
 //! **Batches.** Streams that share the bench prompt share its tokens, so they say little about a
 //! server with c users. With [`PromptSet::Suite`] stream i sends suite prompt i, as the study's own
@@ -51,6 +53,7 @@ use crate::http::{Connection, HttpError, SseEnd};
 use crate::k::K;
 use crate::openai::{self, ServerKind, SpecCounters, Target};
 use crate::prompts::{self, KINDS};
+use crate::report;
 use crate::stats::{self, Dist};
 
 /// Which prompt each stream of a pass sends.
@@ -275,6 +278,12 @@ impl Stream {
         (self.tokens() > 1 && last > first).then(|| (last - first) * 1e3 / (self.tokens() - 1) as f64)
     }
 
+    /// Whether its tokens came all at once, as through a proxy that holds an answer back until it is whole: they have an end
+    /// then, and no rate.
+    fn in_one_piece(&self) -> bool {
+        self.tokens() > 1 && self.chunks.len() < 2
+    }
+
     /// Writes the request on an open connection and reads every event of the answer.
     pub(crate) fn ask(&mut self, conn: Result<Connection, HttpError>, body: &str, epoch: Instant) {
         let since = |at: Instant| at.saturating_duration_since(epoch).as_secs_f64();
@@ -391,10 +400,12 @@ pub fn pass_stats(streams: &[Stream]) -> PassStats {
     let t_sent = streams.iter().map(|s| s.sent).fold(f64::INFINITY, f64::min);
     let t_end = streams.iter().map(|s| s.end).fold(f64::NEG_INFINITY, f64::max);
     let wall_s = if t_end > t_sent { t_end - t_sent } else { 0.0 };
+    // Between streams of one piece each lies only how far apart they were answered: a window without the decode in it.
+    let timed = decode_window_s > 0.0 && !streams.iter().any(Stream::in_one_piece);
     PassStats {
         decode_tokens,
         decode_window_s,
-        decode_tok_s: (decode_window_s > 0.0 && decode_tokens > 0).then(|| decode_tokens as f64 / decode_window_s),
+        decode_tok_s: (timed && decode_tokens > 0).then(|| decode_tokens as f64 / decode_window_s),
         completion_tokens,
         wall_s,
         tok_s_incl_ttft: (wall_s > 0.0 && completion_tokens > 0).then(|| completion_tokens as f64 / wall_s),
@@ -456,6 +467,10 @@ impl Conformance {
                 "prompt tokens {prompt_tokens:?}, expected {:?}: not the protocol's prompt as this server tokenizes it",
                 expected.unwrap_or_default()
             ));
+        }
+        let whole = streams.iter().filter(|s| s.in_one_piece()).count();
+        if whole > 0 {
+            notes.push(format!("{whole} of {} streams brought their tokens in one piece: a pass with one of them has no decode tok/s", streams.len()));
         }
         Conformance { exact_tokens, usage_reported, finish_length, prompt_tokens, prompt_tokens_ok, min_cached_ratio, notes }
     }
@@ -756,12 +771,12 @@ fn logged_pass(
 ) -> Result<(), String> {
     let st = s.run_pass(t, cfg, seed, number, warmup)?;
     log(format!(
-        "{} pass {number}/{last} ({}) seed {seed}: decode {:.2} tok/s · incl. TTFT {:.2} tok/s · TTFT p50 {:.1} ms · {} tokens",
+        "{} pass {number}/{last} ({}) seed {seed}: decode {} tok/s · incl. TTFT {} tok/s · TTFT p50 {} ms · {} tokens",
         s.key,
         if warmup { "warm-up" } else { "warm" },
-        st.decode_tok_s.unwrap_or(0.0),
-        st.tok_s_incl_ttft.unwrap_or(0.0),
-        stats::percentile(&st.ttft_ms, 50.0).unwrap_or(0.0),
+        report::num(st.decode_tok_s, 2),
+        report::num(st.tok_s_incl_ttft, 2),
+        report::num(stats::percentile(&st.ttft_ms, 50.0), 1),
         st.completion_tokens
     ));
     Ok(())
@@ -851,6 +866,9 @@ mod tests {
         let error = json!({"error": {"code": "device_fault"}});
         assert_eq!(ask(&[&text, &error], "").error.as_deref(), Some(r#"the answer carries an error: {"code":"device_fault"}"#));
         assert_eq!(ask(&[&text, &ended], "").error.as_deref(), Some("the stream ended without [DONE]"));
+        // An error that ends like an answer: what came before it is not all there was to be.
+        let bare = json!({"object": "error", "message": "out of memory", "code": 500});
+        assert!(ask(&[&text, &bare], DONE).error.is_some_and(|why| why.contains("out of memory")));
     }
 
     #[test]
@@ -1009,5 +1027,27 @@ mod tests {
         assert_eq!((&streams[1]["leaves_solo_at"], &streams[1]["text"]), (&json!(1), &json!("ozero")), "the evidence stays in the result");
         assert_eq!((&streams[0]["leaves_solo_at"], &streams[0]["text"]), (&Value::Null, &Value::Null));
         assert_eq!(j["prompts_blake3_16"], json!([prompts::fingerprint("p0"), prompts::fingerprint("p1")]));
+    }
+
+    #[test]
+    fn tokens_that_came_in_one_piece_have_no_decode_rate() {
+        // Something between the two holds each answer back until it is whole. All that lies between the first and the last token
+        // is then how far apart the four answers came.
+        let piece = |at: f64| stream(0.0, vec![at], 256, at + 0.001);
+        let held = [piece(2.0), piece(2.0001), piece(2.0003), piece(2.0005)];
+        let s = pass_stats(&held);
+        assert_eq!((s.decode_tok_s, s.decode_tokens), (None, 1020), "not 1020 tokens in half a millisecond");
+        assert!((s.tok_s_incl_ttft.unwrap() - 1024.0 / 2.0015).abs() < 1e-6, "from the first request to the last answer it is a rate like any other");
+        let steady = |tokens: u64| stream(0.0, (0..86).map(|i| 0.2 + 0.03 * f64::from(i)).collect(), tokens, 2.8);
+        assert_eq!(pass_stats(&[steady(256), piece(2.0)]).decode_tok_s, None, "one such stream is enough: its tokens are in the sum");
+        // A stream of one token, or of none, puts nothing in it.
+        for few in [stream(0.0, vec![0.3], 1, 0.4), stream(0.0, vec![], 0, 0.4)] {
+            assert!((pass_stats(&[steady(256), few]).decode_tok_s.unwrap() - 255.0 / 2.55).abs() < 1e-6);
+        }
+        let refs: Vec<&Stream> = held.iter().collect();
+        let c = Conformance::of(&refs, 256);
+        assert!(c.ok() && c.notes.len() == 1 && c.notes[0].contains("no decode tok/s"), "{:?}", c.notes);
+        let short = Conformance::of(&refs[..1], 300);
+        assert!(short.notes[0].contains("not every stream emitted 300 tokens") && short.notes.len() == 2, "{:?}", short.notes);
     }
 }

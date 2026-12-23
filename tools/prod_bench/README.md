@@ -1,7 +1,7 @@
 # prod-bench
 
 An apples-to-apples benchmark and quality-gate harness for any OpenAI-compatible HTTP server:
-`sparkplug serve`, the vLLM W25 v3 baseline, or anything else that speaks `/v1/chat/completions`.
+`sparkplug serve`, vLLM, or anything else that speaks `/v1/chat/completions`.
 Every server is measured with the same requests, the same prompts and the same arithmetic, and the
 results carry the gates of [SPEC §10](../../docs/SPEC.md) and [those it doesn't have yet](#gates).
 
@@ -101,14 +101,17 @@ prod-bench diff --before results/sparkplug-old --after results/sparkplug --gate
 
 Options shared by every runner:
 
-- `--url`: the base URL, plain HTTP; a trailing `/v1` is dropped. Env: `PROD_BENCH_URL`.
+- `--url`: the base URL, plain HTTP; a trailing `/v1` is dropped. An IPv6 address goes in brackets. Reports
+  show the URL, so one with a password in it is refused, and so is one with a query. Env: `PROD_BENCH_URL`.
 - `--model`: by default the first entry of `/v1/models`.
 - `--api-key`: a bearer token. Env: `PROD_BENCH_API_KEY`. It's never written to a result or a log.
 - `--label`: this side's name in reports. Default: `<server>-<model>`.
 - `--request-timeout`: seconds a request may stay silent. Default: 900.
 - `--extra-body JSON`: fields merged into every request body, e.g. `'{"min_p":0.005}'`.
 
-Progress goes to stderr and the Markdown to stdout.
+Progress goes to stderr and the Markdown to stdout. Where a result file cannot go is said before the first
+request. If one cannot be written after the run, say because the disk is full, the exit code is 1, and the
+other files, the report on stdout and the verdicts are there all the same.
 
 Exit codes:
 
@@ -116,7 +119,7 @@ Exit codes:
 |---|---|
 | 0 | success |
 | 1 | a run failed: server unreachable, a request failed, an output file could not be written |
-| 2 | usage: bad flags, unreadable inputs, a baseline from a different test set, or a K or a concurrency the server doesn't run |
+| 2 | usage: bad flags, a URL or a key no request can go out with, unreadable inputs, a baseline from a different test set, or a K or a concurrency the server doesn't run |
 | 4 | with `--gate`: a gate could not be judged and none failed, or no gate applies. `diff`: nothing got worse, but not everything could be compared |
 | 8 | with `--gate`: a judged gate failed. `diff`: something got worse. `load`, without a flag: no rate it tried keeps the limits |
 
@@ -151,7 +154,7 @@ counted chunks when the server reports no usage (a lower bound).
 
 | metric | definition |
 |---|---|
-| decode tok/s | Σ(nᵢ − 1) ÷ (t_last − t_first). t_first is the earliest first text chunk of any stream, t_last the latest last one. At nᵢ = 256 this is 255 · c ÷ (t_last − t_first). Prefill and TTFT are excluded. |
+| decode tok/s | Σ(nᵢ − 1) ÷ (t_last − t_first). t_first is the earliest first text chunk of any stream, t_last the latest last one. At nᵢ = 256 this is 255 · c ÷ (t_last − t_first). Prefill and TTFT are excluded. A pass has none if the tokens of a stream came in one piece, as through a proxy that holds an answer back until it is whole: nothing says then when they were made. |
 | tok/s incl. TTFT | Σnᵢ ÷ (last stream end − first request sent). This is the metric of SPEC G-D1 and of the study. |
 | TTFT | Request written → first chunk carrying text: content, reasoning or a tool call. The role-only chunk doesn't count. |
 | ITL | Gap between consecutive text chunks. With MTP one chunk can carry several tokens (see *tokens/chunk*), so ITL is per chunk. |
@@ -278,11 +281,11 @@ prod-bench matrix --url http://127.0.0.1:8000 --label "<machine, driver>" \
 ```
 
 It is written only if every setting followed the protocol and every stream kept to the text of its
-prompt. What rules a run out beforehand, such as another model or fewer passes, ends the command
-before the first request (exit code 2). The file has one line for each setting, and it doesn't say
-at which URL it was measured. It holds for one machine. On another, record a reference there and
-name it with `--reference`. The report says how old it is: a machine drifts by more than 1 % over
-days, so after a surprise measure the old revision again next to the new one.
+prompt. What rules a run out beforehand ends the command before the first request (exit code 2): another
+model, fewer passes, or more streams than the 16 that have a prompt each. The file has one line for each
+setting, and it doesn't say at which URL it was measured. It holds for one machine. On another, record a
+reference there and name it with `--reference`. The report says how old it is: a machine drifts by more
+than 1 % over days, so after a surprise measure the old revision again next to the new one.
 
 ### How the historical numbers differ
 
@@ -303,11 +306,11 @@ baseline*), and use the historical table only as context.
 
 ### Server notes
 
-- **sparkplug serve** has no `ignore_eos` in its request schema
-  (`crates/sparkplug-server/src/schema.rs`). It ignores the field, or rejects it with HTTP 400
-  under `--strict-requests`; pass `--no-ignore-eos` there. A stream that meets EOS before 256
-  tokens is flagged and its setting is reported as not comparable, so the harness never silently
-  averages short streams.
+- **sparkplug serve** honours `ignore_eos` (`crates/sparkplug-server/src/schema.rs`), except when
+  combined with a grammar constraint (`response_format`, a strict tool or a required tool call),
+  where it rejects the combination with HTTP 400. Pass `--no-ignore-eos` for any server that
+  rejects unknown fields; a stream that meets EOS before 256 tokens is flagged and its setting is
+  reported as not comparable, so the harness never silently averages short streams.
 - **vLLM** honours `ignore_eos`. It streams reasoning as `reasoning_content` or `reasoning`, and
   both count as text. When it shuts down or is paused, it ends the requests it still has like any other: HTTP 200,
   the text so far, `[DONE]`. Only the `finish_reason` tells: `abort`. The server gave the request up, so every
@@ -379,14 +382,16 @@ gives no verdict: a rate is measured once, so nothing says how much of a differe
   Temperature 0, `max_tokens 1024`, no seed, non-streaming. The first `--gsm8k-limit` (300) items
   in file order. A dataset with fewer rows is refused rather than run short.
 - **Dataset.** JSONL with `question` plus either `gold` or the upstream `answer` (the number after
-  its last `####`). `idx` defaults to the row's position.
+  its last `####`). `idx` defaults to the row's position. An `idx` that stands for two rows, or is no whole
+  number, is refused: by it an item is paired.
 - **Extraction.** From the content only, not the reasoning. The patterns are `#### N`, then
   `\boxed{N}`, then the last number in the text. The last match of the first pattern that matches
   wins, normalized the way Python's `Decimal(…).normalize()` prints it. One divergence: digits are
   ASCII `[0-9]`, while Python's `\d` also matches other Unicode digits.
 - **Rows.** Written as they finish, in the harness's schema and key order: `idx`, `gold`, `pred`,
   `correct`, `method`, `finish_reason`, `truncated`, `prompt_tokens`, `completion_tokens`,
-  `latency_s`, `content`, `reasoning_len`, plus `error` on a failed request.
+  `latency_s`, `content`, `reasoning_len`, plus `error` on a failed request. After a row that could not be
+  written none is, and the exit code is 1: a file with a gap would pass for a whole one.
 - **Pairing.** By `idx` against a baseline's per-item rows: the harness's own `gsm.jsonl`, or a
   prod-bench result. Gold must agree on every shared item. A baseline from another test set is
   refused before the first request. The exact two-sided McNemar test over the b and c discordant
@@ -596,6 +601,8 @@ is refused, and then nothing is written, if
   nobody wrote down;
 - its server is not sparkplug, or it is a comparison or a diff.
 
+`check` looks every commit up. In a shallow clone, as in CI, it cannot, and only wants each row to name
+one.
 `test_ledger.py` tests the script and holds the ledger to its own rules.
 
 ## Limits

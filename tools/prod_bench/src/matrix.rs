@@ -73,6 +73,7 @@ pub fn check(t: &Target, cfg: &DecodeConfig, reference: &Value) -> Result<(), St
 pub fn check_kept(t: &Target, cfg: &DecodeConfig) -> Result<(), String> {
     let e = json!({"target": t.describe(), "config": cfg.json()});
     let mut why = report::off_plan(&e, &e["config"]["warm_passes"], 0.0);
+    why.extend(report::off_suite(cfg.concurrency.iter().copied().max().unwrap_or(0)));
     if !cfg.scrape_metrics {
         why.push("with --no-metrics nothing says in which mode the server decoded".into());
     }
@@ -369,6 +370,7 @@ mod tests {
             (&t, sweep(&[1], &[]), "1 warm-up and 2 warm passes, max_tokens 12"),
             (&t, DecodeConfig { seeds: vec![1, 2, 3, 4, 5], ..gate() }, "seeds [1,2,3,4,5], not [42,43,44,45,46]"),
             (&t, DecodeConfig { scrape_metrics: false, ..gate() }, "--no-metrics"),
+            (&t, DecodeConfig { concurrency: vec![4, 32], ..gate() }, "32 streams on 16 suite prompts"),
             (&target(&mock), gate(), "the server runs mock / mock, the gate is defined on"),
         ] {
             assert!(check_kept(t, &cfg).unwrap_err().contains(why), "{why}: {:?}", check_kept(t, &cfg));
@@ -436,5 +438,12 @@ mod tests {
         let chosen = [cell(4, K::Fixed(2), 1.04), cell(8, K::Fixed(2), 1.01), cell(1, K::Auto, 1.98), cell(8, K::Auto, 0.99)];
         let want = "Drafts a step the engine made at K = 2: 1.04 at c4, 1.01 at c8.\nDrafts a step the engine made at K = auto: 1.98 at c1, 0.99 at c8.\n";
         assert_eq!(drafts(&e(&[&as_asked[..], &chosen].concat())), want);
+    }
+
+    #[test]
+    fn more_streams_than_there_are_prompts_are_measured_but_are_no_reference() {
+        let mut e = measure(&sweep(&[1], &[K::Fixed(2)]), MockConfig::default());
+        e["results"]["settings"][0]["concurrency"] = json!(32);
+        assert!(reference_of(&e).is_err_and(|why| why.contains("32 streams on 16 suite prompts")), "{:?}", reference_of(&e));
     }
 }

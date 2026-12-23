@@ -95,6 +95,9 @@ impl Target {
             None => data.first().ok_or_else(|| format!("{}/v1/models lists no model", ep.url()))?,
         }
         .clone();
+        let Some(model) = entry["id"].as_str().filter(|id| !id.is_empty()).map(str::to_string) else {
+            return Err(format!("{}/v1/models lists a model without an id: {entry}", ep.url()));
+        };
         let kind = if entry["x_sparkplug"].is_object() {
             ServerKind::Sparkplug
         } else if entry["owned_by"] == "vllm" {
@@ -102,7 +105,6 @@ impl Target {
         } else {
             ServerKind::Other(entry["owned_by"].as_str().unwrap_or_default().to_string())
         };
-        let model = entry["id"].as_str().unwrap_or_default().to_string();
         Ok(Target { ep, model, kind, entry, timeout })
     }
 
@@ -197,8 +199,11 @@ impl Target {
 /// What is wrong with an answer, or with one event of a stream, that came with HTTP 200: it carries an error, or the server
 /// gave the request up. The status can't tell. That of a stream is sent before its first token, and vLLM ends the requests
 /// it still has when it shuts down as it ends any other: 200, the text so far, `finish_reason` `abort`.
+///
+/// An error is a field of that name, or the whole answer is one: `{"object": "error", "message": …}`.
 pub fn failure(answer: &Value) -> Option<String> {
-    if let Some(e) = answer.get("error").filter(|e| !e.is_null()) {
+    let whole = || Some(answer).filter(|a| a["object"] == "error");
+    if let Some(e) = answer.get("error").filter(|e| !e.is_null()).or_else(whole) {
         return Some(format!("the answer carries an error: {e}"));
     }
     let reason = answer["choices"][0]["finish_reason"].as_str().filter(|r| gave_up(r))?;
@@ -259,11 +264,25 @@ pub fn sum_samples(text: &str, name: &str) -> Option<f64> {
     found.then_some(total)
 }
 
-/// The value of one label in a `{k="v",…}` label set.
-pub fn label<'a>(labels: &'a str, key: &str) -> Option<&'a str> {
-    let at = labels.find(&format!("{key}=\""))?;
-    let v = &labels[at + key.len() + 2..];
-    v.find('"').map(|end| &v[..end])
+/// The value of one label in a `{k="v",…}` label set, without the escapes of the format (`\\`, `\"` and `\n`).
+pub fn label(labels: &str, key: &str) -> Option<String> {
+    let mut rest = labels;
+    loop {
+        let (name, quoted) = rest.split_once('"')?;
+        let name = name.trim().trim_start_matches(',').trim_start().strip_suffix('=')?.trim_end();
+        let (mut value, mut chars) = (String::new(), quoted.char_indices());
+        let end = loop {
+            match chars.next()? {
+                (end, '"') => break end,
+                (_, '\\') => value.push(chars.next().map(|(_, c)| if c == 'n' { '\n' } else { c })?),
+                (_, c) => value.push(c),
+            }
+        };
+        if name == key {
+            return Some(value);
+        }
+        rest = &quoted[end + 1..];
+    }
 }
 
 /// Draft tokens over a span of a server's life: since it started, or between two scrapes.
@@ -311,7 +330,7 @@ pub fn spec_counters(text: &str) -> Option<SpecCounters> {
 
 /// sparkplug's finished requests by mode tag (`lossless_k0`, `speculative`, `lossy`).
 pub fn mode_counts(text: &str) -> BTreeMap<String, f64> {
-    samples(text, "sparkplug_requests_by_mode_total").filter_map(|(labels, v)| Some((label(labels, "mode")?.to_string(), v))).collect()
+    samples(text, "sparkplug_requests_by_mode_total").filter_map(|(labels, v)| Some((label(labels, "mode")?, v))).collect()
 }
 
 /// The modes whose counters grew between two scrapes.
@@ -322,7 +341,7 @@ pub fn modes_between(before: &BTreeMap<String, f64>, after: &BTreeMap<String, f6
 /// The labels of `sparkplug_build_info` (version, git sha, artifact), when the server has them.
 pub fn build_info(text: &str) -> BTreeMap<String, String> {
     let Some((labels, _)) = samples(text, "sparkplug_build_info").next() else { return BTreeMap::new() };
-    ["version", "git_sha", "arch", "recipe", "artifact_uuid"].iter().filter_map(|k| Some((k.to_string(), label(labels, k)?.to_string()))).collect()
+    ["version", "git_sha", "arch", "recipe", "artifact_uuid"].iter().filter_map(|k| Some((k.to_string(), label(labels, k)?))).collect()
 }
 
 /// Whether a streamed delta carries generated text: content, reasoning or a tool call. The role
@@ -395,7 +414,7 @@ mod tests {
         let b = build_info(SPARKPLUG);
         assert_eq!((b["git_sha"].as_str(), b["recipe"].as_str()), ("31ab06254fc4", "w25-int4-mxfp8"));
         assert!(build_info(VLLM).is_empty());
-        assert_eq!(label("a=\"1\",mode=\"lossy\"", "mode"), Some("lossy"));
+        assert_eq!(label("a=\"1\",mode=\"lossy\"", "mode").as_deref(), Some("lossy"));
         assert_eq!(label("a=\"1\"", "mode"), None);
     }
 
@@ -471,5 +490,36 @@ mod tests {
         assert_eq!(delta_text(&json!({"reasoning": "abc", "reasoning_content": "abc"})), ("abc", ""), "a server that sends both is read once");
         assert_eq!(delta_text(&json!({"reasoning": "ab", "content": "é!"})), ("ab", "é!"));
         assert_eq!(delta_text(&json!({"role": "assistant"})), ("", ""));
+    }
+
+    #[test]
+    fn a_label_is_found_by_its_whole_name_and_read_without_its_escapes() {
+        let labels = r#"submode="x",mode="y", path = "C:\\dir \"q\",mode=\"z\"",empty="",last="a\nb","#;
+        let read = |key: &str| label(labels, key);
+        assert_eq!(read("mode"), Some("y".into()), "`submode` only ends like it");
+        assert_eq!(read("path"), Some("C:\\dir \"q\",mode=\"z\"".into()));
+        assert_eq!((read("empty"), read("last"), read("mod"), read("z")), (Some(String::new()), Some("a\nb".into()), None, None));
+        assert_eq!(mode_counts("sparkplug_requests_by_mode_total{submode=\"lossy\",mode=\"speculative\"} 3\n"), BTreeMap::from([("speculative".into(), 3.0)]));
+        assert_eq!(build_info("sparkplug_build_info{version=\"1\",recipe=\"a \\\"b\\\" c\"} 1\n")["recipe"], "a \"b\" c");
+    }
+
+    #[test]
+    fn an_error_need_not_be_a_field_of_that_name() {
+        let bare = json!({"object": "error", "message": "boom", "type": "InternalServerError", "code": 500});
+        assert!(failure(&bare).is_some_and(|why| why.starts_with("the answer carries an error: {") && why.contains("boom")), "{:?}", failure(&bare));
+        assert_eq!(failure(&json!({"object": "chat.completion.chunk", "error": null, "choices": []})), None);
+    }
+
+    #[test]
+    fn a_model_without_a_name_cannot_be_asked_for() {
+        let listed = |data: &'static str| {
+            let url = serve(move |_, mut s| s.write_all(sized(200, "application/json", data).as_bytes()).unwrap());
+            Target::connect(&url, None, None, Duration::from_secs(5)).map(|t| t.model)
+        };
+        assert_eq!(listed(r#"{"data": [{"id": "m"}]}"#), Ok("m".into()));
+        for data in [r#"{"data": [{"object": "model"}]}"#, r#"{"data": [{"id": 7}]}"#, r#"{"data": [{"id": ""}]}"#] {
+            assert!(listed(data).is_err_and(|why| why.contains("without an id")), "{data}: {:?}", listed(data));
+        }
+        assert!(listed(r#"{"data": []}"#).is_err_and(|why| why.contains("lists no model")));
     }
 }
