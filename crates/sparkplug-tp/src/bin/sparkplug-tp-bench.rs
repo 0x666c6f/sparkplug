@@ -557,10 +557,15 @@ graph has 222 in all).";
     fn run_both(args: &Args, case: &Case, zero: &(dyn Transport + Sync), one: &(dyn Transport + Sync)) -> Result<Histogram, String> {
         std::thread::scope(|scope| {
             let peer = scope.spawn(|| {
-                if let Some(cpu) = args.peer_pin[0] {
-                    pin_current_thread(cpu).map_err(|e| format!("pinning rank 1 to CPU {cpu}: {e}"))?;
+                let theirs = match args.peer_pin[0].map(pin_current_thread) {
+                    Some(Err(e)) => Err(format!("pinning rank 1 to CPU {}: {e}", args.peer_pin[0].unwrap_or_default())),
+                    _ => bench::run(one, case, args.timeout).map_err(|e| format!("rank 1: {e}")),
+                };
+                if theirs.is_err() {
+                    // Rank 0 waits for a message of this rank, for as long as the timeout allows.
+                    one.abort();
                 }
-                bench::run(one, case, args.timeout).map_err(|e| format!("rank 1: {e}"))
+                theirs
             });
             let ours = bench::run(zero, case, args.timeout).map_err(|e| format!("rank 0: {e}"));
             if ours.is_err() {

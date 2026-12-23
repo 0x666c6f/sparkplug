@@ -249,6 +249,25 @@ fn the_rdma_data_plane_runs_on_mock_adapters() {
     }
 }
 
+/// Rank 1 could not start, and rank 0 waited for its first message until the timeout: an hour, if that was asked for.
+#[test]
+fn a_rank_that_gives_up_ends_the_wait_of_the_other() {
+    let networks: &[&str] = if cfg!(feature = "rdma") { &["mock", "rdma-mock"] } else { &["mock"] };
+    for network in networks {
+        for pattern in ["pingpong", "allreduce"] {
+            let start = Instant::now();
+            // No machine has a CPU 1023 for the thread of rank 1.
+            let out =
+                run(&["--transport", network, "--json", "--pattern", pattern, "--sizes", "4", "--iters", "20", "--peer-pin", "1023", "--timeout-ms", "40000"]);
+            let (why, took) = (text(&out.stderr), start.elapsed());
+            assert_eq!(out.status.code(), Some(1), "{network}, {pattern}: {why}");
+            assert!(why.contains("pinning rank 1 to CPU 1023"), "{network}, {pattern}: {why}");
+            assert!(took < Duration::from_secs(20), "{network}, {pattern}: rank 0 waited {took:?} for a rank that had given up");
+            assert!(out.stdout.is_empty(), "{network}, {pattern}: a row of a case that failed");
+        }
+    }
+}
+
 /// Added up around the end of a `usize` they were no iterations at all: no row, and exit code 0.
 #[test]
 fn a_run_of_more_iterations_than_can_be_counted_fails() {
