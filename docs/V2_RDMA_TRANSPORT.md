@@ -520,6 +520,20 @@ rdma:    --rail DEVICE[:PORT[:GID_INDEX]]  --peer-rail ...  --posting direct|pro
 
 - The two `rdma` transports need a build with `--features rdma`.
 - The second CPU of a pin is the receive thread's (TCP) or the proxy's (`--posting proxy`).
+- **An option that the run would not use is refused**, as a usage error that names the option and what it is for:
+  the rows would be those of another run than the one asked for.
+  - `--recv` and `--spin-us` with any transport but `tcp`;
+  - `--posting` and `--idle` with `tcp` or `mock`;
+  - `--rail` and `--peer-rail` with any transport but `rdma`, `rdma-mock` included;
+  - `--peer-pin` and `--peer-rail` with `--listen` or `--connect`: they are for the rank that this command starts;
+  - a second CPU in `--pin` or `--peer-pin` where a rank has no second thread: `mock`, and the two `rdma` transports
+    without `--posting proxy`;
+  - `--listen` together with `--connect`.
+- **The line of the pins.** Unless `--json` or `--quiet` is given, the lines before the table have one of the form
+  `pins: rank 0 unpinned, rank 1 main 18, receive 19; timeout 10000 ms`. A command that starts rank 1 names both
+  ranks. One that listens or dials knows its own pin only, gives it under its own number and leaves the other to
+  the other's output: `rank 1 main 3, receive -, rank 0 as its own run says`. A second thread is named only where a
+  rank has one, as `receive` or `proxy`; `-` is a thread that is not pinned.
 - `--rail` defaults to the first ConnectX-7 port that is up. `--idle N` adds mailboxes that carry nothing but
   that a proxy has to watch: a step graph has 222 in all.
 - `--json` prints one object per case with these fields: `transport`, `pattern`, `bytes`, `warmup`,
@@ -532,7 +546,7 @@ rdma:    --rail DEVICE[:PORT[:GID_INDEX]]  --peer-rail ...  --posting direct|pro
   names and that is not there fails the first case.
 - **Two Sparks.** Run `--listen` on Spark A and `--connect` on Spark B with the address of the ConnectX-7's
   network interface. `--transport tcp`, the default, measures TCP over the cable, not RDMA. Pin with `--pin` on
-  each side; `--peer-pin` applies only to the rank that one command starts.
+  each side; `--peer-pin` applies only to the rank that one command starts, and is refused here.
 
 ### 4.3 Results on Spark A, loopback
 
