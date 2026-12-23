@@ -32,6 +32,12 @@ pub struct ExportTapsArgs {
     /// Preserve raw BF16 captures without unit-RMS normalization.
     #[arg(long)]
     pub raw_taps: bool,
+    /// Also write the wide residual behind these trunk layers, for a drafter that reads other taps (with --streams-out).
+    #[arg(long, value_name = "L[,L...]", value_delimiter = ',', requires = "streams_out")]
+    pub streams_after: Vec<u16>,
+    /// Directory for `streams_after_LL.bf16`, 3·d BF16 values a token in the order of the input, and `streams.json`.
+    #[arg(long, value_name = "DIR", requires = "streams_after")]
+    pub streams_out: Option<PathBuf>,
     /// Stop after this many nonblank records.
     #[arg(long)]
     pub max_sequences: Option<NonZeroUsize>,

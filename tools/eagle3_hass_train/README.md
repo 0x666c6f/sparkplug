@@ -56,7 +56,7 @@ python3 tools/eagle3_hass_train/taps_input.py \
 - **Cutting**: `--max-tokens N` cuts longer sequences to their first N tokens and says how many tokens that takes. Without it no sequence is cut.
 - A record with `token_ids` and `prompt_tokens` of its own is taken at its word, and such a file needs no `--server`.
 
-No real server was asked while this was written: the tests run against a stand-in with the layout rules of `crates/sparkplug-server`.
+The tests run against a stand-in with the layout rules of `crates/sparkplug-server`. Against `sparkplug serve` with the real model, all of 48 trajectories had the lengths that the server had counted, with 2.25-bit and with 4-bit experts (`docs/V2_MTP_DRAFTER.md` §3.1).
 
 ### 2.2 `sparkplug export-taps`
 
@@ -148,7 +148,7 @@ What it does not check: the BLAKE3 digests of the index and of the payload, whic
 
 The engine multiplies an `INT4G32_T16` or `MXFP8_T16` head group by group, the scale after the sum of 32 products, and the trainer multiplies the dense FP32 matrix. The values of the matrix are the same and the logits differ in their last bits.
 
-`test_trunk.py` builds an artifact byte by byte from `docs/WEIGHT_FORMAT.md` and holds the loader to the values that its codes and scales stand for, bit for bit. `golden_trunk.rs` holds it against the engine: it writes the artifact of the crate's own fixture and prints digests of what `sparkplug_eagle3::load` reads of it, which the test has. `E3_GOLDEN_SPLUG=FILE.splug` names that artifact to the test, which is skipped without it since the file is 21 MB. No artifact of a real model has been read by this loader.
+`test_trunk.py` builds an artifact byte by byte from `docs/WEIGHT_FORMAT.md` and holds the loader to the values that its codes and scales stand for, bit for bit. `golden_trunk.rs` holds it against the engine: it writes the artifact of the crate's own fixture and prints digests of what `sparkplug_eagle3::load` reads of it, which the test has. `E3_GOLDEN_SPLUG=FILE.splug` names that artifact to the test, which is skipped without it since the file is 21 MB. The loader has read the artifact of NemoChonk-Nano, with every checksum, in 43 s on a CPU.
 
 Without hooks `--arch nemochonk` refuses shards: a random trunk would teach the drafter nothing. Hooks without the experts are refused for the same reason, and so are tables of bit patterns or codes instead of values. The head has to make the teacher's logits of the readouts in the shards: one of another trunk, or with its rows in another order than `head_ids`, is refused. Nothing checks the values of the embedding, the router biases and the experts against the shards.
 

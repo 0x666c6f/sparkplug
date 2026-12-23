@@ -424,10 +424,16 @@ them changes a version 1 interface. All five have one, and each track says what 
    Of phase 0 the replay is done ([V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md)), and the census for 64 of the
    512 experts of each layer ([V2_DEAD_NEURON_PRUNING.md](V2_DEAD_NEURON_PRUNING.md)). Windows of up to eight rows and
    the routed experts on a second stream are in the step and timed on the device ([M2_NOTES.md](M2_NOTES.md) §9, §12).
-   Three things are in the engine and have not run on a GPU: lookup drafts beside those of the MTP block
-   (`--drafter hybrid`), and from [ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) a drafter with three taps
-   and packed scales for the MXFP4 experts (`--packed-scales`). `tools/eagle3_hass_train` trains such a drafter, and
+   Two things are in the engine and have not run on a GPU: lookup drafts beside those of the MTP block
+   (`--drafter hybrid`), and from [ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) packed scales for the MXFP4
+   experts (`--packed-scales`). That ADR's drafter with three taps has run there since 2026-12-23
+   ([V2_MTP_DRAFTER.md](V2_MTP_DRAFTER.md) §9.2). `tools/eagle3_hass_train` trains such a drafter, and
    `sparkplug export-taps` records the trunk for it. Since #119 the trainer's tools write trajectories as the input of
    `export-taps`, turn its shards into the trainer's own files, and load the trunk from a `.splug` artifact. All of
-   that has been tested on tiny synthetic models only: no artifact of a real model has been read by the loader, and no
-   step of full size has run.
+   that has been tested on tiny synthetic models. On the real one the trajectories, the capture and the loader have run,
+   and no training step of full size has.
+   **Decision of 2026-12-23** ([ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §12): the drafter of this
+   track is the MTP block that ships in the checkpoint, realigned to the trunk that is served, and I train no
+   3-tap EAGLE-3 drafter of my own. The trainer and the capture stay, as the tools of such a realignment; a published
+   3-tap file can still be grafted. [V2_MTP_DRAFTER.md](V2_MTP_DRAFTER.md) has the study of the realignment, which
+   recommends none for the present checkpoint, a small first trial with its gates, and three drafters measured on the same model.

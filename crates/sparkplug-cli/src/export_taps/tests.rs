@@ -9,9 +9,9 @@ use sparkplug_core::backend::{Backend, KernelCall, SpkStepCtl, SPK_DSA_APPEND, S
 use sparkplug_core::engine::{emitted_tokens, Engine, EngineConfig, EngineParts, GenerateRequest, HeadConfig, KPolicy, RouterConfig};
 use sparkplug_core::numerics::{bf16_to_f32, f32_slice, f32_to_bf16, f32_to_f16};
 use sparkplug_core::testing::{AfterLaunch, CallFilter, InterposedBackend, SharedBackend};
-use sparkplug_core::weights::TensorFormat;
+use sparkplug_core::weights::{TensorFormat, TensorRole};
 use sparkplug_core::{ByteTokenizer, HostStatePool, PoolConfig, RecipeId};
-use sparkplug_eagle3::forward::unit_rms_bf16;
+use sparkplug_eagle3::forward::{rms_norm, unit_rms_bf16};
 use sparkplug_eagle3::{extract_top_k_logits, LogitDtype, TapRowSink, TapSequence, TapShardReader};
 use sparkplug_format::fixture::parts::Parts;
 use sparkplug_format::fixture::{self, D, VOCAB};
@@ -20,7 +20,7 @@ use sparkplug_models::model_with_window;
 
 use super::*;
 use crate::cli::{BackendChoice, Cli, Command};
-use crate::fail::{DEVICE_UNSUPPORTED, USAGE};
+use crate::fail::{DEVICE_UNSUPPORTED, IO, USAGE};
 
 fn parse(extra: &[&str]) -> std::result::Result<ExportTapsArgs, clap::Error> {
     let base = ["sparkplug", "export-taps", "--model", "model.splug", "--input", "input.jsonl", "--output", "out"];
@@ -65,6 +65,8 @@ fn invalid_options_fail_during_parsing() {
         ["--taps", "1,2,65536"],
         ["--backend", "gpu"],
         ["--max-context", "0"],
+        ["--streams-after", "0,2"],
+        ["--streams-out", "streams"],
     ] {
         assert!(parse(&flags).is_err(), "{flags:?}");
     }
@@ -208,7 +210,7 @@ fn trunk_by_hand(artifact: &[u8], probed: &[u8], fail_on: Option<CallFilter>) ->
     if let Some(fail_on) = fail_on {
         inner = inner.fail_on(fail_on);
     }
-    let (backend, taps) = trunk::tap(Box::new(inner), probed.as_ref(), LAYERS).unwrap();
+    let (backend, taps) = trunk::tap(Box::new(inner), probed.as_ref(), LAYERS, None).unwrap();
     Trunk::new(Arc::new(engine_on(store, &mut shared, Box::new(backend), 2, 8192)), taps)
 }
 
@@ -325,6 +327,64 @@ fn the_taps_of_a_row_are_three_layers_in_their_order() {
     let ids = &capped[0].1[0].top_k_ids[..VOCAB];
     assert_eq!(ids.iter().collect::<std::collections::BTreeSet<_>>().len(), VOCAB, "every token once");
     assert_eq!(ids[..4], all[0].1[0].top_k_ids[..4]);
+}
+
+/// `--streams-after`: the three streams behind a layer, a row for each token in the order of the input, whatever the
+/// passes of the prefill. Those behind the last layer, read with the gains of `streams.json` and normed, are the third
+/// tap of the shard to the bit.
+#[test]
+fn the_streams_behind_the_last_layer_read_and_normed_are_the_third_tap() {
+    let plain = trunk();
+    let (text, _) = watched(&plain, &[1], 24, 0, 8192);
+    let prefix = &text[..9];
+    let rows = text.len() + prefix.len();
+    let store = MemStore::from_bytes(&plain).unwrap();
+    let bf16s = |bytes: &[u8]| bytes.chunks_exact(2).map(|b| bf16_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect::<Vec<f32>>();
+    let weight = bf16s(&store.tensor(TensorRole::FinalNorm, None).unwrap().host[..2 * D]);
+    let eps = sparkplug_models::arch_from_store(&store, &Default::default()).unwrap().dims.eps;
+    let mut first_run = None;
+    for pool in [PoolArgs::single(), passes_of(7)] {
+        let place = tempfile::tempdir().unwrap();
+        let out = place.path().join("streams");
+        let bench = Bench::new(&plain, &["--raw-taps", "--streams-after", "0,2", "--streams-out", out.to_str().unwrap()]);
+        let exported = bench.export(&[&text, prefix], &pool);
+        let described: serde_json::Value = serde_json::from_slice(&fs::read(out.join("streams.json")).unwrap()).unwrap();
+        assert_eq!(
+            (&described["d_model"], &described["layers"], &described["dtype"]),
+            (&serde_json::json!(D), &serde_json::json!([0, 2]), &serde_json::json!("bf16"))
+        );
+        let gains: Vec<f32> = serde_json::from_value(described["readout_gains"].clone()).unwrap();
+        let read = |layer: u16| bf16s(&fs::read(out.join(format!("streams_after_{layer:02}.bf16"))).unwrap());
+        let (first, last) = (read(0), read(2));
+        assert_eq!((first.len(), last.len()), (rows * 3 * D, rows * 3 * D), "three streams for every token of both sequences");
+        assert!(first != last, "two layers, two files");
+        let taps: Vec<u16> = exported[0].1.iter().flat_map(|s| s.taps.iter().copied()).collect();
+        for p in 0..rows {
+            let streams = &last[p * 3 * D..(p + 1) * 3 * D];
+            let x: Vec<f32> = (0..D).map(|i| gains[0] * streams[i] + gains[1] * streams[D + i] + gains[2] * streams[2 * D + i]).collect();
+            let fin: Vec<u16> = rms_norm(&x, &weight, eps).into_iter().map(f32_to_bf16).collect();
+            assert!(fin[..] == taps[(p * 3 + 2) * D..(p * 3 + 3) * D], "row {p}");
+        }
+        // One pass or many: the same rows.
+        assert_eq!(*first_run.get_or_insert((first.clone(), last.clone())), (first, last));
+        // A second export does not write into the first.
+        let (code, why) = bench.refused();
+        assert!(code == IO && why.contains("already exists"), "{code}: {why}");
+    }
+}
+
+/// What `--streams-after` cannot mean is said before any weights are read, and leaves no directory for shards behind.
+#[test]
+fn streams_of_layers_that_are_not_there_or_out_of_order_are_refused() {
+    let plain = trunk();
+    for layers in ["0,3", "2,0", "1,1"] {
+        let place = tempfile::tempdir().unwrap();
+        let bench = Bench::new(&plain, &["--streams-after", layers, "--streams-out", place.path().join("streams").to_str().unwrap()]);
+        bench.input(&[&[1, 2, 3]]);
+        let (code, why) = bench.refused();
+        assert!(code == USAGE && why.contains("--streams-after takes strictly increasing trunk layers up to the final one (2)"), "{layers}: {code}: {why}");
+        assert!(!bench.args.output.exists() && !place.path().join("streams").exists(), "{layers}");
+    }
 }
 
 /// `--raw-taps` leaves out one thing, the norm, and `--logit-dtype` changes one, the rounding.

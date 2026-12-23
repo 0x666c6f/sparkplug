@@ -25,6 +25,7 @@ use sparkplug_core::weights::{HostRegion, TensorRole, WeightStore};
 use sparkplug_eagle3::{TapPrefillProvider, TapRowSink};
 use sparkplug_models::hybrid::spk_weight;
 
+use super::streams;
 use crate::fail::{message_of, Fail, Result, INVALID_ARTIFACT};
 
 /// Rows that are captured and not written yet. A row has the logits of a whole vocabulary, half a megabyte of them
@@ -88,6 +89,8 @@ pub struct TapBackend {
     mixer: [Vec<u8>; 2],
     /// Room for the logits of [`EXACT_WINDOW_ROWS`] rows, made with the first of them.
     logits: Option<Buf>,
+    /// `--streams-after`: the wide residual behind some layers, beside the shards.
+    streams: Option<streams::Dump>,
 }
 
 impl TapBackend {
@@ -95,6 +98,21 @@ impl TapBackend {
         let mut bytes = vec![0; rows * self.probe.d_model * 2];
         self.inner.read(at, &mut bytes)?;
         Ok(bytes)
+    }
+
+    /// After a K02 launch that has run: writes the streams it left, if they are asked for and a sequence is exported.
+    fn streamed(&mut self, a: &SpkResidNormArgs) -> std::result::Result<(), BackendError> {
+        let Some(dump) = self.streams.as_mut() else { return Ok(()) };
+        if self.slot.lock().unwrap().is_none() {
+            return Ok(());
+        }
+        if let Err(why) = dump.after(a, self.inner.as_mut())? {
+            // As with a readout that fails: the writer hears why, and the engine goes on.
+            if let Some(job) = self.slot.lock().unwrap().take() {
+                let _ = job.rows.send(Err(why));
+            }
+        }
+        Ok(())
     }
 
     /// After a K02 launch that has run: takes what it read, if that is a tap of the sequence that is exported.
@@ -199,7 +217,11 @@ impl Backend for TapBackend {
     fn launch(&mut self, call: &KernelCall<'_>) -> std::result::Result<(), BackendError> {
         self.inner.launch(call)?;
         match call {
-            KernelCall::ResidNorm(a) => self.tapped(a),
+            KernelCall::ResidNorm(a) => {
+                // Before the readout, which lets go of a sequence with its last row.
+                self.streamed(a)?;
+                self.tapped(a)
+            }
             _ => Ok(()),
         }
     }
@@ -300,11 +322,13 @@ pub struct Taps {
     layers: [u16; 3],
 }
 
-/// `backend` with the capture of `layers` around it. The weights of `store` are where the backend reads them.
-pub fn tap(backend: Box<dyn Backend>, store: &dyn WeightStore, layers: [u16; 3]) -> Result<(TapBackend, Taps)> {
+/// `backend` with the capture of `layers` around it, and that of `streams` if there are files for it. The weights of
+/// `store` are where the backend reads them.
+pub fn tap(backend: Box<dyn Backend>, store: &dyn WeightStore, layers: [u16; 3], streams: Option<streams::Files>) -> Result<(TapBackend, Taps)> {
     let slot = Slot::default();
     let probe = Probe::of(store, layers)?;
-    Ok((TapBackend { inner: backend, probe, slot: slot.clone(), mixer: Default::default(), logits: None }, Taps { slot, layers }))
+    let streams = streams.map(|files| streams::Dump::of(files, store, layers[2], probe.d_model)).transpose()?;
+    Ok((TapBackend { inner: backend, probe, slot: slot.clone(), mixer: Default::default(), logits: None, streams }, Taps { slot, layers }))
 }
 
 /// An engine on a [`TapBackend`]: it reads a sequence as a request without a past, and the backend hands its rows out.

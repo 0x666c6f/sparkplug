@@ -549,7 +549,9 @@ with the shipped drafter on lossless levers `[ROOFLINE]`.
   acceptance curve, and that curve decides between one Spark and two before any kernel is written.
   (There is one of each by now, for a chained three-tap drafter: `sparkplug export-taps`,
   `tools/eagle3_hass_train`, and the replay of
-  [ADR-013](ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §2.7.)
+  [ADR-013](ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §2.7. Since 2026-12-23 the drafter that this track
+  would train is the shipped MTP block, realigned to the served trunk, and no three-tap drafter of my own:
+  ADR-013 §12 and [V2_MTP_DRAFTER.md](../V2_MTP_DRAFTER.md).)
 - Byte levers are re-ranked by what they are worth. L2 cache persistence and dead-unit removal are
   +0.5% each: a day's experiment and a rider on a re-encode, not projects. Union-aware routing has the
   largest bound and the least evidence, so its first step is a census.
