@@ -281,6 +281,35 @@ test('the time that a mask took is not nothing where it is not known', async () 
   assert.match(await said({}), /^Time for a token–/);
 });
 
+test('the tokens that were drawn again are shown as soon as the server counts them', async () => {
+  const speed = async series => await open({ snapshot: snapshot({ series: { sparkplug_telemetry_enabled: 1, ...series } }) }, { hash: '#speed' });
+  const card = page => (page.document.getElementById('s-masks-card').hidden ? null : page.text('#s-masks'));
+  // A server that counts them and has not drawn one again yet: nothing else is known of its fixed forms.
+  assert.equal(card(await speed({ sparkplug_constraint_redrawn_total: 0 })), 'Drawn again0since the start');
+  assert.equal(card(await speed({ sparkplug_constraint_redrawn_total: 1_234 })), 'Drawn again1,234since the start');
+  // With the masks, and without the time that they took.
+  assert.equal(card(await speed({ sparkplug_constraint_redrawn_total: 7, sparkplug_constraint_masks_total: 40 })),
+    'Time for a token–Tokens with a fixed form40since the startDrawn again7since the start');
+  assert.equal(card(await speed({ sparkplug_constraint_redrawn_total: 7, sparkplug_constraint_masks_total: 0, sparkplug_constraint_mask_seconds_total: 0 })),
+    'Time for a token–Tokens with a fixed form0since the startDrawn again7since the start');
+  // A server from before the count says what it said then.
+  assert.equal(card(await speed({ sparkplug_constraint_masks_total: 40, sparkplug_constraint_mask_seconds_total: 0.002 })), 'Time for a token0.050 msTokens with a fixed form40since the start');
+  // One that says nothing of fixed forms, or nothing that is a number, has no card.
+  for (const series of [{}, { sparkplug_constraint_masks_total: 0 }, { sparkplug_constraint_redrawn_total: null }, { sparkplug_constraint_masks_total: null }]) {
+    assert.equal(card(await speed(series)), null, JSON.stringify(series));
+  }
+  // Without telemetry nobody counts, and that 0 is not a count of anything.
+  assert.equal(card(await speed({ sparkplug_telemetry_enabled: 0, sparkplug_constraint_redrawn_total: 0 })), null);
+  // The card comes when the count does, and what comes later is on it.
+  const page = await speed({});
+  assert.equal(card(page), null);
+  await page.say('series', { sparkplug_constraint_redrawn_total: 3 });
+  assert.equal(card(page), 'Drawn again3since the start');
+  await page.say('series', { sparkplug_constraint_redrawn_total: 5 });
+  assert.equal(card(page), 'Drawn again5since the start');
+  assert.deepEqual(page.errors, []);
+});
+
 test('another program has another page', async () => {
   for (const [before, after, reloads] of [
     // It was started again, and is the same.
