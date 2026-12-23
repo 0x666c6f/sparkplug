@@ -16,6 +16,8 @@
 //!
 //! G-D0 has two halves. This suite measures its rate and never its kernel bandwidths, so it can fail
 //! the gate and not pass it: `bench --suite kernels --gate` runs both ([`kernels_gate`]).
+use std::sync::atomic::Ordering::Relaxed;
+
 use serde_json::{json, Map, Value};
 use sparkplug_core::telemetry::Quantiles;
 use sparkplug_core::tokenizer::Tokenizer;
@@ -112,8 +114,9 @@ fn local(a: &BenchArgs, asked: Option<K>, text: &str, temperature: f32, room: &m
                "alloc_s": l.alloc_s, "copy_s": l.copy_s, "check_s": l.check_s, "weights_s": l.total_s, "pmd_mapped_bytes": pmd, "payload_bytes": payload,
                "timeline": m.startup.to_json()}),
     );
-    // The router's route and row counters are not exported by this build.
-    extra.insert("mean_active_k".into(), Value::Null);
+    // The trunk's routers add up in every decode step of the passes; `null` where they counted nothing.
+    let live = &m.engine.telemetry().live;
+    extra.insert("mean_active_k".into(), json!(target::mean_active_k(live.routes.load(Relaxed), live.routed_rows.load(Relaxed))));
     let mut notes = vec![format!(
         "cold start: ready in {:.3} s · residency {} · map {:.3} s · populate {:.3} s · register {:.3} s · alloc {:.3} s · copy {:.3} s · check {:.3} s · weights {:.3} s · {:.3} of {:.3} GiB in 2 MiB pages",
         m.ready_s,
@@ -169,6 +172,10 @@ fn remote(a: &BenchArgs, asked: Option<K>, text: &str, temperature: f32) -> Resu
     let mut extra = Map::new();
     if let Some(m) = after.as_deref().and_then(|t| target::metric(t, "sparkplug_mean_accepted_tokens")) {
         extra.insert("mean_accepted_tokens".into(), json!(m));
+    }
+    // Of the steps of these passes, on a server that nobody else asks meanwhile.
+    if let Some(k) = target::mean_active_k_between(before.as_deref(), after.as_deref()) {
+        extra.insert("mean_active_k".into(), json!(k));
     }
     // The K the server drafted at while the passes ran, where it counts its steps, else the K it says it runs.
     let drafts = target::drafts_between(before.as_deref(), after.as_deref());

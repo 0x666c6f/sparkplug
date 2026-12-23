@@ -264,6 +264,8 @@ All notable changes to this project are documented in this file. The format is b
 - The memory plan of `serve`, `run`, `bench` and `doctor` has the scratch memory of `--expert-ring` as the engine
   allocates it. It had planned 622 MiB more for the real model, the scratch without the ring, and could refuse a start
   that fits.
+- `bench --suite decode` reports `mean_active_k`, the routes that a row takes in an expert layer: from the engine's
+  counters, or between two readings of a server's `/metrics`. It had always been `null`.
 
 ## [0.1.0] - 2026-12-22
 

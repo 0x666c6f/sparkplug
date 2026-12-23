@@ -675,7 +675,7 @@ promise a rate, or the tokens of K = 0, and not a K.
 | Gate | Criterion |
 |---|---|
 | **G-X1** | At temperature 0 with the full head, K = 2 and K = 0 emit identical tokens on 32 prompts × 256 tokens. |
-| **G-D1** | **Decode at c1 ≥ 110 tok/s**: `bench --suite decode`, the baseline's bench prompt, temperature 0, K = 2, 256 tokens, seeds 42–46, mean of 5 warm passes, tokens ÷ wall time including TTFT. Baseline 92.94. Acceptance rate, mean active k and cached tokens are reported with it. (Mean active k is only in `/metrics` so far, as `router_routes_total` ÷ `router_rows_total`.) |
+| **G-D1** | **Decode at c1 ≥ 110 tok/s**: `bench --suite decode`, the baseline's bench prompt, temperature 0, K = 2, 256 tokens, seeds 42–46, mean of 5 warm passes, tokens ÷ wall time including TTFT. Baseline 92.94. Acceptance rate, mean active k and cached tokens are reported with it. (Mean active k is `router_routes_total` ÷ `router_rows_total`, of the engine or of the server's `/metrics`.) |
 | **G-D2** | Same at temperature 0.6: **≥ 79.74 tok/s** (no regression against the baseline); the value is reported. |
 | **G-Q1** | **GSM8K-300 quality parity**: paired against the baseline's per-item results, exact two-sided McNemar **p ≥ 0.05**, and **≥ 285 correct** `[GATE: the baseline's 289 minus 4; 285–287 is the range the study calls a visible trend, STUDY §2.5]`. Tokens generated are reported next to accuracy. The harness is run with `--concurrency 1`; the baseline's run used 16 `[MEASURED: <baseline-run>/SUMMARY.md:18]`. |
 | **G-Q2** | **`spark-real-bench` quality parity**: the baseline is first measured three times with the same harness (no result exists today); sparkplug's pass count is **≥ the baseline's median − 2** `[GATE]` and paired McNemar **p ≥ 0.05**. |
