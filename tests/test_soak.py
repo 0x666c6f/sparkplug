@@ -271,10 +271,22 @@ class Streams(Case):
             (b'data: {"choices":{"a":1}}', "KeyError"),
             (b'data: {"error":"a word"}', "TypeError"),
             (b'data: {"error":{"message":"without a code"}}', "KeyError"),
+            # A choice that is no object, and brackets that go deeper than Python follows them.
+            (b'data: {"choices":[7]}', "AttributeError"),
+            (b'data: {"choices":[null]}', "AttributeError"),
+            (b'data: {"choices":"ab"}', "AttributeError"),
+            (b'data: {"choices":' + b"[" * 100_000, "RecursionError"),
         ):
-            with self.subTest(line):
+            with self.subTest(line[:40]):
                 stream = self.stream(line + b"\n\n", b"data: [DONE]\n\n")
-                self.assertRegex(stream.broke, error)
+                self.assertRegex(str(stream.broke), error)
+                self.assertFalse(stream.told())
+
+    def test_a_refusal_that_is_malformed_breaks_it(self):
+        for said, error in (([7], "TypeError"), ({"error": [7]}, "TypeError"), ({"error": None}, "TypeError"), (7, "TypeError")):
+            with self.subTest(said):
+                stream = self.stream(said, status=503)
+                self.assertRegex(str(stream.broke), error)
                 self.assertFalse(stream.told())
 
     def test_what_is_no_http_breaks_it(self):

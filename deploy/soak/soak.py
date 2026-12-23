@@ -327,7 +327,9 @@ class Stream(threading.Thread):
                     elif event["choices"]:
                         self.finish = event["choices"][0].get("finish_reason") or self.finish
                         self.begun.set()
-        except (OSError, http.client.HTTPException, ValueError, LookupError, TypeError) as e:
+        # Whatever an event is made of: `{"choices":[7]}` has no finish_reason to ask for, and brackets a hundred thousand
+        # deep are more than the parser follows. One that is not caught here would end the thread without a word.
+        except (OSError, http.client.HTTPException, ValueError, LookupError, TypeError, AttributeError, RecursionError) as e:
             self.broke = repr(e)
         finally:
             connection.close()
