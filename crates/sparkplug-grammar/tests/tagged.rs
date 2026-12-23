@@ -5,6 +5,8 @@ mod common;
 mod finisher;
 #[path = "common/tagged.rs"]
 mod tagged;
+#[path = "common/unions.rs"]
+mod unions;
 
 use common::*;
 use finisher::*;
@@ -12,14 +14,18 @@ use serde_json::{json, Value as Schema};
 use sparkplug_grammar::*;
 use std::sync::Arc;
 use tagged::*;
+use unions::union;
 
 /// `GRAMMAR_FUZZ=n` tries n times as many schemas, and `GRAMMAR_SEED` others.
 fn setting(name: &str, default: usize) -> usize {
     std::env::var(name).map_or(default, |v| v.parse().expect("a number"))
 }
 
-/// Random parameters of tools for each of the forms, with their grammars.
-fn tools(seed: u64, count: usize, options: impl Fn(&mut Rng) -> GrammarOptions) -> impl Iterator<Item = (&'static Form, Schema, Arc<Grammar>, Rng)> {
+/// The parameters of a tool for one of the forms, with their grammar.
+type Tool = (&'static Form, Schema, Arc<Grammar>, Rng);
+
+/// Random parameters of tools for each of the forms.
+fn tools(seed: u64, count: usize, parameters: impl Fn(&mut Rng) -> Schema, options: impl Fn(&mut Rng) -> GrammarOptions) -> impl Iterator<Item = Tool> {
     let count = count * setting("GRAMMAR_FUZZ", 1);
     let mut rng = Rng(seed + 1000 * setting("GRAMMAR_SEED", 0) as u64);
     let (mut refused, mut unwritable, mut n) = (0, 0, 0);
@@ -49,7 +55,7 @@ fn takes_cut(rng: &mut Rng, start: &GrammarState, text: &[u8]) -> bool {
 #[test]
 fn a_call_is_accepted_if_and_only_if_what_is_read_conforms() {
     let (mut accepted, mut refused, mut unsure) = ([0, 0], [0, 0], 0);
-    for (form, schema, grammar, mut rng) in tools(1, 6000, |_| GrammarOptions::complete()) {
+    for (form, schema, grammar, mut rng) in tools(1, 6000, parameters, |_| GrammarOptions::complete()) {
         let start = GrammarState::new(&grammar);
         for round in 0..24 {
             let mut arguments = value(&mut rng, &schema, &schema, 6);
@@ -349,10 +355,11 @@ fn some_options(rng: &mut Rng) -> GrammarOptions {
     }
 }
 
-#[test]
-fn whatever_may_follow_leads_to_a_call_that_conforms() {
+/// Walks through calls of the tools. Returns how many were written in each form, and how many could not be
+/// ended.
+fn walks(tools: impl Iterator<Item = Tool>) -> ([usize; 2], usize) {
     let (mut walks, mut stuck) = ([0, 0], 0);
-    for (form, schema, grammar, mut rng) in tools(2, 3000, some_options) {
+    for (form, schema, grammar, mut rng) in tools {
         for _ in 0..3 {
             let mut state = GrammarState::new(&grammar);
             let freely = rng.below(60);
@@ -370,7 +377,24 @@ fn whatever_may_follow_leads_to_a_call_that_conforms() {
         }
     }
     println!("{walks:?} calls written by the grammar, {stuck} that could not be ended");
+    (walks, stuck)
+}
+
+#[test]
+fn whatever_may_follow_leads_to_a_call_that_conforms() {
+    let (walks, stuck) = walks(tools(2, 3000, parameters, some_options));
     assert!(walks.iter().all(|n| *n > 3500) && stuck < walks[0] / 25, "{walks:?} walks, {stuck} stuck");
+}
+
+/// Tools with several sets of arguments that Draft 7 leaves open, and the form of the call does not.
+#[test]
+fn whatever_may_follow_leads_to_one_of_several_sets_of_arguments() {
+    let by_form = |(form, schema, grammar, _): &Tool| {
+        let open = Grammar::tagged_arguments(&schema.to_string(), &GrammarOptions::complete(), form.tags);
+        grammar.is_free_of_dead_ends() && open.is_ok_and(|open| !open.is_free_of_dead_ends())
+    };
+    let (walks, stuck) = walks(tools(5, 8000, |rng| union(rng, 1), some_options).filter(by_form));
+    assert!(walks.iter().all(|n| *n > 300) && stuck == 0, "{walks:?} walks, {stuck} stuck");
 }
 
 /// A vocabulary that is hard on the tags: pieces of calls, parts of tags with something before and after
@@ -437,7 +461,7 @@ fn vocabulary(rng: &mut Rng, form: &Form, schema: &Schema) -> Vec<Vec<u8>> {
 #[test]
 fn a_mask_has_exactly_the_tokens_that_can_follow() {
     let (mut states, mut in_values, mut limited) = (0, 0, 0);
-    for (form, schema, grammar, mut rng) in tools(3, 1600, some_options) {
+    for (form, schema, grammar, mut rng) in tools(3, 1600, parameters, some_options) {
         let vocab = vocabulary(&mut rng, form, &schema);
         let index = VocabMaskIndex::new(&vocab);
         let mut mask = vec![0; index.words()];
@@ -483,7 +507,7 @@ fn a_mask_has_exactly_the_tokens_that_can_follow() {
 #[test]
 fn certain_text_is_the_only_text_there_is() {
     let mut certain = [0, 0];
-    for (form, schema, grammar, mut rng) in tools(4, 3000, some_options) {
+    for (form, schema, grammar, mut rng) in tools(4, 3000, parameters, some_options) {
         let mut state = GrammarState::new(&grammar);
         let mut whole = vec![];
         for _ in 0..20 {
@@ -688,6 +712,22 @@ fn what_cannot_stand_between_tags_is_refused_by_name() {
         assert_eq!(refusal(nested.clone(), &MUSE), format!("{tag:?} cannot be written in a call of this model (at #)"));
         assert_eq!(refusal(nested, &QWEN4), "", "the tag there begins with a line end, which JSON has as an escape");
     }
+    // The member that says which set of arguments this is has to be there, so it has to be one that can be written.
+    let set = |kind: Schema| json!({"properties": {"kind": {"const": kind}, "a": {"type": "integer"}}});
+    let sets = |one: &str, other: Schema| json!({"type": "object", "oneOf": [set(json!(one)), set(other)]});
+    for form in FORMS {
+        for (one, other) in [("1", json!(1)), ("null", json!(null)), ("[]", json!([]))] {
+            assert_eq!(refusal(sets(one, other.clone()), form), format!("{one:?} cannot be written in a call of this model (at #)"));
+            // JSON has a way to say either.
+            let nested = json!({"type": "object", "properties": {"x": sets(one, other)}}).to_string();
+            let grammar = tagged(&nested, &GrammarOptions::canonical(), form);
+            assert!(grammar.is_free_of_dead_ends() && !takes(&grammar, form, &[("x", "{}")]));
+            for kind in [format!("{one:?}"), one.to_owned()] {
+                assert!(takes(&grammar, form, &[("x", &format!(r#"{{"a": 1, "kind": {kind}}}"#))]), "{kind} for {nested}");
+            }
+        }
+        assert_eq!(refusal(sets("one", json!(1)), form), "");
+    }
     // It is a number to whoever reads it, so the string of that name cannot be said.
     let both = r#"{"type": "object", "properties": {"a": {"enum": ["1", 1, "one"]}}, "required": ["a"]}"#;
     for form in FORMS {
@@ -741,6 +781,49 @@ fn a_schema_with_a_choice_that_shows_too_late_says_where() {
         assert!(grammar.obstacle().is_some_and(|e| e.to_string().contains("`oneOf`")));
         assert!(takes(&grammar, form, &[("id", "ab")]) && !takes(&grammar, form, &[("id", "abcd")]) && takes(&grammar, form, &[("id", "abcdef")]));
         assert_eq!(tagged(told_apart, &GrammarOptions::canonical(), form).obstacle(), None);
+    }
+}
+
+#[test]
+fn a_tool_may_take_one_of_several_sets_of_arguments() {
+    let edit = r#"{"type": "object", "properties": {"file": {"type": "string"}}, "required": ["file"], "oneOf": [
+        {"properties": {"action": {"const": "insert", "default": "insert"}, "line": {"type": "integer"}, "text": {"type": "string"}}, "required": ["line"]},
+        {"properties": {"action": {"const": "delete", "default": "delete"}, "line": {"type": "integer"}}, "required": ["line"]}]}"#;
+    let open = r#"{"type": "object", "properties": {"mode": {"enum": ["r", "w"]}}, "oneOf": [
+        {"properties": {"url": {"type": "string"}}, "required": ["url"]},
+        {"properties": {"path": {"type": "string"}, "create": {"type": "boolean"}}, "required": ["path"]}]}"#;
+    let within = format!(r#"{{"type": "object", "properties": {{"edit": {edit}}}, "required": ["edit"]}}"#);
+    for form in FORMS {
+        let grammar = |schema: &str, place: &str| {
+            let obstacle = tagged(schema, &GrammarOptions::complete(), form).obstacle().map(|e| e.pointer.clone());
+            assert_eq!(obstacle.as_deref(), Some(place), "{schema}");
+            let grammar = tagged(schema, &GrammarOptions::canonical(), form);
+            assert_eq!(grammar.obstacle(), None, "{schema}");
+            grammar
+        };
+        // The tag comes without being required. A text is an insertion, and without a tag this is both.
+        let grammar_of_edits = grammar(edit, "#");
+        let edits = |arguments: &[(&str, &str)]| takes(&grammar_of_edits, form, &[&[("file", "a.rs")], arguments].concat());
+        assert!(edits(&[("action", "insert"), ("line", "3"), ("text", "4")]) && edits(&[("action", "delete"), ("line", "3")]));
+        assert!(!edits(&[("line", "3")]) && !edits(&[("line", "3"), ("text", "4")]) && !edits(&[("action", "delete"), ("line", "3"), ("text", "4")]));
+        // As soon as nothing else can come, all of it is certain.
+        let mut state = GrammarState::new(&grammar_of_edits);
+        let begun = form.argument("file", "a.rs");
+        assert!(state.advance(begun.as_bytes()));
+        let mut forced = [0; 80];
+        let n = state.forced(&mut forced);
+        assert_eq!(std::str::from_utf8(&forced[..n]), Ok(form.argument("action", "\0").split('\0').next().unwrap()));
+
+        // By the names of the arguments.
+        let grammar_of_files = grammar(open, "#");
+        let opens = |arguments: &[(&str, &str)]| takes(&grammar_of_files, form, arguments);
+        assert!(opens(&[("url", "x")]) && opens(&[("mode", "w"), ("path", "1"), ("create", "true")]));
+        assert!(!opens(&[("url", "x"), ("path", "y")]) && !opens(&[("url", "x"), ("create", "true")]) && !opens(&[("mode", "r")]));
+
+        // And in the JSON of one argument.
+        let nested = grammar(&within, "#/properties/edit");
+        let edits = |json: &str| takes(&nested, form, &[("edit", json)]);
+        assert!(edits(r#"{"file": "a.rs", "action": "delete", "line": 3}"#) && !edits(r#"{"file": "a.rs", "line": 3}"#));
     }
 }
 

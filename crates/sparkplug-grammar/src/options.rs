@@ -53,7 +53,10 @@ pub enum Escapes {
 pub enum Undeclared {
     /// Any name with any value, as Draft 7 has it.
     Allowed,
-    /// None, as if `additionalProperties` were false.
+    /// None, as if `additionalProperties` were false. An object then also shows which branch of a
+    /// `oneOf` it conforms to, where Draft 7 leaves that open: by the names it has, or by a member that
+    /// can only be one constant, and another one in each branch. Such a member is always there, whether
+    /// it is required or not.
     Forbidden,
 }
 

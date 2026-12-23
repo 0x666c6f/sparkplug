@@ -170,9 +170,13 @@ struct Merged<'a> {
 }
 
 impl<'a> Merged<'a> {
+    fn member(&self, name: &str) -> Option<&Member<'a>> {
+        self.index.get(name).map(|i| &self.members[*i])
+    }
+
     /// The member of this name if it is required.
     fn required(&self, name: &str) -> Option<&Member<'a>> {
-        self.index.get(name).map(|i| &self.members[*i]).filter(|m| m.required)
+        self.member(name).filter(|m| m.required)
     }
 
     /// Whether every value of one `kind` that these assertions allow is known to follow `rule`.
@@ -563,7 +567,7 @@ impl<'a> Compiler<'a> {
                             let mut passing = branches.into_iter().filter(Tree::passes_everywhere);
                             passing.next().filter(|_| passing.next().is_none()).unwrap_or(Tree::never())
                         }
-                        Tree::One(place, branches) => self.without_hopeless(place, branches)?,
+                        Tree::One(place, branches) => self.without_hopeless(place, kind, branches)?,
                         decided => decided,
                     });
                 }
@@ -572,8 +576,57 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    /// Marks the branches whose values all conform to another branch.
-    fn without_hopeless(&mut self, place: Place, branches: Vec<Tree>) -> Result<Tree, SchemaError> {
+    /// The tree with those `oneOf`s decided as well whose branches are told apart by the form that the
+    /// options give to objects. An object has no name that its branch does not declare, and another
+    /// branch may require one. And it has every member that can only be one constant, and another one in
+    /// each branch, whether that is required or not: all that it says is which branch this is.
+    ///
+    /// What is written for one branch must not conform to another as the schema has it, which may be more
+    /// than is written for that one.
+    fn settle_by_form(&mut self, tree: &Tree) -> Result<Tree, SchemaError> {
+        let trees = match tree {
+            Tree::Cell(_) => return Ok(tree.clone()),
+            Tree::Any(trees) => return Ok(Tree::any(trees.iter().map(|t| self.settle_by_form(t)).collect::<Result<Vec<_>, _>>()?)),
+            Tree::One(_, trees) => trees,
+        };
+        let cells: Vec<Vec<&Cell>> = trees.iter().map(Tree::all_cells).collect();
+        if cells.iter().flatten().any(|c| c.kinds != OBJECT) {
+            return Ok(tree.clone());
+        }
+        let written = trees.iter().map(|t| self.settle_by_form(t)).collect::<Result<Vec<_>, _>>()?;
+        if written.iter().any(|t| t.undecided().is_some()) {
+            return Ok(tree.clone());
+        }
+        let tags: Vec<Place> = self.tags(&cells)?.into_iter().map(|name| self.schemas.with(name)).collect();
+        if tags.is_empty() {
+            for (i, x) in written.iter().enumerate().flat_map(|(i, t)| t.all_cells().into_iter().map(move |c| (i, c))) {
+                for y in cells.iter().enumerate().filter(|(j, _)| *j != i).flat_map(|(_, cells)| cells) {
+                    if !self.apart(x, y)? {
+                        return Ok(tree.clone());
+                    }
+                }
+            }
+        }
+        Tree::any(written).map(&mut |c| Ok(Tree::Cell(Cell { parts: union(&c.parts, &tags), ..c.clone() })))
+    }
+
+    /// Whether it is certain that no object which is written for `x` conforms to `y`.
+    fn apart(&mut self, x: &Cell, y: &Cell) -> Result<bool, SchemaError> {
+        let (m, other) = (self.merge(&x.parts)?, self.merge(&y.parts)?);
+        // An object that is a constant has all its names, whatever the options say.
+        let names = if m.values.is_none() && self.closes(&m) { &other.members[..] } else { &[] };
+        let missing = names.iter().position(|member| member.required && m.member(member.name).is_none());
+        self.comparing += x.parts.len() + y.parts.len() + missing.unwrap_or(names.len());
+        Ok(self.comparing <= MAX_COMPARING && (missing.is_some() || !self.possible(&union(&x.parts, &y.parts), OBJECT, 0)?))
+    }
+
+    /// Whether the options keep an object to the names that the schema has for it.
+    fn closes(&self, m: &Merged<'a>) -> bool {
+        self.options.undeclared == Undeclared::Forbidden && m.declares && !m.says
+    }
+
+    /// Marks the branches whose values all conform to another branch. All values are of one `kind`.
+    fn without_hopeless(&mut self, place: Place, kind: u8, branches: Vec<Tree>) -> Result<Tree, SchemaError> {
         let mut hopeless = vec![false; branches.len()];
         for (i, a) in branches.iter().enumerate() {
             for (_, b) in branches.iter().enumerate().filter(|(j, _)| *j != i) {
@@ -582,6 +635,11 @@ impl<'a> Compiler<'a> {
                     break;
                 }
                 hopeless[i] = b.undecided().is_none() && self.within(a, b)?;
+            }
+            // The marks are for strings and numbers. Of containers it is enough to know that there is a branch
+            // without one, so a thousand of them need not all be compared.
+            if !hopeless[i] && kind & (ARRAY | OBJECT) != 0 {
+                return Ok(Tree::One(place, branches));
             }
         }
         if !hopeless.contains(&false) {
@@ -650,22 +708,42 @@ impl<'a> Compiler<'a> {
         let Some(first) = branches.iter().flatten().next() else { return Ok(true) };
         let first = self.merge(&first.parts)?;
         for member in first.members.iter().filter(|m| m.required) {
-            if self.tells_apart(member.name, branches)? {
+            if self.tells_apart(member.name, branches, true)? {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    fn tells_apart(&mut self, name: &str, branches: &[Vec<&Cell>]) -> Result<bool, SchemaError> {
+    /// All members that tell those objects of the branches apart which have them. A branch that does not
+    /// require such a member allows just one constant for it, and leaves it to the object to have it.
+    fn tags(&mut self, branches: &[Vec<&Cell>]) -> Result<Vec<&'a str>, SchemaError> {
+        let first = self.merge(&branches[0][0].parts)?;
+        let mut tags = vec![];
+        for member in &first.members {
+            let before = self.work;
+            if self.comparing <= MAX_COMPARING && self.tells_apart(member.name, branches, false)? {
+                tags.push(member.name);
+            } else {
+                // Most members are looked at in vain, and there may be a thousand of them in each `oneOf`.
+                self.comparing += self.work - before + 1;
+            }
+        }
+        Ok(tags)
+    }
+
+    fn tells_apart(&mut self, name: &str, branches: &[Vec<&Cell>], required: bool) -> Result<bool, SchemaError> {
         let mut taken: HashMap<&'a Value, usize> = HashMap::new();
         for (i, cell) in branches.iter().enumerate().flat_map(|(i, cells)| cells.iter().map(move |c| (i, *c))) {
             let before = self.work;
             let m = self.merge(&cell.parts)?;
-            let Some(member) = m.required(name).filter(|_| cell.kinds == OBJECT) else { return Ok(false) };
+            // An object that is a constant has it or not: nothing can be left to it, and nobody asks what it might be.
+            let fits = |member: &&Member| cell.kinds == OBJECT && (member.required || !required && m.values.is_none());
+            let Some(member) = m.member(name).filter(fits) else { return Ok(false) };
             let Some(constants) = self.constants(&member.places)? else { return Ok(false) };
             self.comparing += self.work - before + constants.len() + 1;
-            if self.comparing > MAX_COMPARING || constants.into_iter().any(|c| *taken.entry(c).or_insert(i) != i) {
+            let is_known = member.required || constants.len() == 1;
+            if !is_known || self.comparing > MAX_COMPARING || constants.into_iter().any(|c| *taken.entry(c).or_insert(i) != i) {
                 return Ok(false);
             }
         }
@@ -722,7 +800,10 @@ impl<'a> Compiler<'a> {
 
     fn draft(&mut self, set: &[Place], exact: bool) -> Result<Draft<'a>, SchemaError> {
         let tree = self.tree(set)?;
-        let tree = self.settle(&tree)?;
+        let mut tree = self.settle(&tree)?;
+        if !exact && self.options.undeclared == Undeclared::Forbidden {
+            tree = self.settle_by_form(&tree)?;
+        }
         self.undecided = self.undecided.or(tree.undecided());
         let (mut decided, mut undecided) = (vec![], vec![]);
         for tree in if let Tree::Any(trees) = tree { trees } else { vec![tree] } {
@@ -835,8 +916,8 @@ impl<'a> Compiler<'a> {
     fn object(&mut self, m: &Merged<'a>, exact: bool) -> Result<ObjectDraft<'a>, SchemaError> {
         let names = m.members.iter().map(|member| Ok((member.name, self.node(member.places.clone(), exact)?, member.required)));
         let names = names.collect::<Result<_, SchemaError>>()?;
-        let forbidden = self.options.undeclared == Undeclared::Forbidden && !exact && m.declares && !m.says;
-        Ok(ObjectDraft { names, extra: if forbidden { NONE } else { self.node(m.extra.clone(), exact)? } })
+        let closed = !exact && self.closes(m);
+        Ok(ObjectDraft { names, extra: if closed { NONE } else { self.node(m.extra.clone(), exact)? } })
     }
 
     /// Adds the node of the objects of `root` as they are written between tags, where the values of the
