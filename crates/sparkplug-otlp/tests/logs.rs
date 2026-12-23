@@ -108,6 +108,23 @@ fn what_is_lost_at_the_end_is_logged() {
     assert!(lines[0].contains("WARN") && lines[0].contains("not delivered") && lines[0].contains("spans=6") && lines[0].contains("refused"), "{lines:#?}");
 }
 
+/// Traces that cannot be built are not delivered either.
+#[test]
+fn what_the_engine_left_unfinished_is_logged() {
+    let c = Collector::start(|_| ok());
+    let t = Arc::new(Telemetry::default());
+    let x = Exporter::start(t.clone(), config(&c.address)).unwrap();
+    serve(&t, 0);
+    for request in 1..=3 {
+        t.span(SpanKind::QueueWait, Mode::LosslessK0, request, 0, Instant::now(), Duration::from_millis(1), [3, 0, 0, 0]);
+    }
+    x.finish(Duration::from_secs(5));
+    assert_eq!((t.trace_export.accepted(), t.trace_export.dropped()), (2, 6));
+    let lines = lines_about(&c.address);
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    assert!(lines[0].contains("WARN") && lines[0].contains("not delivered") && lines[0].contains("spans=6") && lines[0].contains("no record"), "{lines:#?}");
+}
+
 /// Nothing breaks off a connection that is being set up, so the exporter may have to end without its sender.
 /// What that one still had is not lost in silence.
 #[test]
@@ -163,4 +180,21 @@ fn a_key_that_the_collector_repeats_is_not_logged() {
     assert_eq!(lines.len(), 5, "{lines:#?}");
     assert!(lines.iter().all(|l| !l.contains("opens")), "{lines:#?}");
     assert!(lines[1].contains("invalid key: ") && lines[2].contains("points to https://collector/v1/traces?key="), "the rest is there: {lines:#?}");
+}
+
+/// It may also repeat the key with some characters escaped, as JSON, HTML or a URL has them.
+#[test]
+fn a_key_that_the_collector_escapes_is_not_logged_either() {
+    let c = Collector::start(|n| match n {
+        0 => answer("401 Unauthorized", "", r#"{"message":"invalid key: open\u002Bup\/sesame\u003d"}"#),
+        1 => answer("307 Temporary Redirect", "Location: https://collector/v1/traces?key=open%2Bup%2Fsesame%3D\r\n", ""),
+        2 => answer("403 Forbidden", "", "<p>invalid key: open&#43;up&#x2F;sesame&#61;</p>"),
+        _ => ok(),
+    });
+    let mut cfg = config(&c.address);
+    cfg.headers.insert("x-api-key", "open+up/sesame=").unwrap();
+    export(cfg, 4);
+    let lines = lines_about(&c.address);
+    assert_eq!(lines.len(), 3, "{lines:#?}");
+    assert!(lines.iter().all(|l| l.contains("***") && !l.contains("open") && !l.contains("sesame")), "{lines:#?}");
 }

@@ -60,8 +60,8 @@ struct Open {
     steps: Vec<Span>,
     /// Start of the first step and end of the last.
     decode: Option<(u64, u64)>,
-    /// End of the request.
-    end: Option<u64>,
+    /// From submit to end, once the request is over.
+    whole: Option<(u64, u64)>,
 }
 
 impl Traces {
@@ -111,6 +111,12 @@ impl Traces {
         Some(self.write(&r, out))
     }
 
+    /// The spans of the requests that have no record. When nobody reads on they are lost: their requests still
+    /// run, or the engine broke down, or it had no room for the record.
+    pub(crate) fn unfinished(&self) -> u64 {
+        self.open.values().map(|open| open.spans(self.max_steps)).sum()
+    }
+
     /// Gives up requests without a record, down to as many as may be open. The oldest that have ended go
     /// first, because the oldest of all may be a long answer that is still running.
     fn forget_lost(&mut self) {
@@ -122,7 +128,7 @@ impl Traces {
         let (max_steps, mut lost) = (self.max_steps, 0);
         for running_too in [false, true] {
             self.open.retain(|id, open| {
-                let goes = excess > 0 && (running_too || open.end.is_some()) && !with_record.contains(id);
+                let goes = excess > 0 && (running_too || open.whole.is_some()) && !with_record.contains(id);
                 if goes {
                     excess -= 1;
                     lost += open.spans(max_steps);
@@ -149,7 +155,7 @@ impl Traces {
             SpanKind::BatchStep | SpanKind::Submitted => return,
             SpanKind::Finished => {
                 match self.open.get_mut(&s.request) {
-                    Some(open) => open.end = Some(end(&s)),
+                    Some(open) => open.whole = Some((s.start_us, end(&s))),
                     // It never ran: it has no record, and so no trace.
                     None => _ = self.callers.remove(&s.request),
                 }
@@ -172,7 +178,8 @@ impl Traces {
         }
         open.keep_slowest(self.max_steps);
         open.steps.sort_unstable_by_key(|s| s.start_us);
-        let times = || open.phases.iter().map(|s| (s.start_us, end(s))).chain(open.decode).chain(open.end.map(|end| (end, end)));
+        // The whole of it as well: if the ring ran over, the spans it began with are gone.
+        let times = || open.phases.iter().map(|s| (s.start_us, end(s))).chain(open.decode).chain(open.whole);
         let (Some(start), Some(end)) = (times().map(|t| t.0).min(), times().map(|t| t.1).max()) else { return 0 };
         // The telemetry's clock is monotonic. Its distance to the wall clock is taken now, not when
         // the engine started: the wall clock may have been set since, as after a boot without network.
@@ -400,7 +407,7 @@ pub(crate) fn json_string(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sparkplug_core::telemetry::Mode;
+    use sparkplug_core::telemetry::{Mode, StepShapeWord, TelemetryConfig};
     use std::time::{Duration, Instant};
 
     /// The engine goes on while the ring is read, so the last span of a request may be seen one call before
@@ -423,6 +430,85 @@ mod tests {
         let written: u64 = std::iter::from_fn(|| traces.next(false, &mut out)).sum();
         assert_eq!((written, traces.open.len(), tel.trace_export.dropped()), (2 * 1_024, MAX_OPEN, 2 * (8_000 - 1_024 - MAX_OPEN as u64)));
         assert!(traces.open.keys().all(|id| *id >= 8_000 - MAX_OPEN as u64), "the newest are kept");
+    }
+
+    /// The ring keeps the newest spans. When the first ones of a request are gone, its trace still begins
+    /// when it was submitted.
+    #[test]
+    fn a_trace_begins_with_its_request_whatever_the_ring_has_lost() {
+        let tel = Arc::new(Telemetry::new(TelemetryConfig { ring_capacity: 4, ..Default::default() }));
+        let mut traces = Traces::new(tel.clone(), tel.attach_exporter(4).unwrap(), 128);
+        let (t0, ms) = (Instant::now(), Duration::from_millis);
+        tel.span(SpanKind::QueueWait, Mode::LosslessK0, 1, 0, t0, ms(10), [3, 0, 0, 0]);
+        (1..=5).for_each(|i| tel.step(Mode::LosslessK0, 1, 0, t0 + ms(10) * i, ms(10), 0, StepShapeWord::default(), 0));
+        tel.span(SpanKind::Finished, Mode::LosslessK0, 1, 0, t0, ms(70), [0; 4]);
+        tel.finish_request(RequestRecord { request: 1, ..Default::default() });
+        traces.read();
+        let mut out = String::new();
+        assert_eq!((traces.next(false, &mut out), tel.trace_export.dropped()), (Some(5), 3), "generate, decode and the last three steps");
+        let spans: serde_json::Value = serde_json::from_str(&format!("[{out}]")).unwrap();
+        let ns = |i: usize, k: &str| spans[i][k].as_str().unwrap().parse::<u64>().unwrap();
+        let took = |i| (ns(i, "endTimeUnixNano") - ns(i, "startTimeUnixNano")) / 1_000_000;
+        assert_eq!((&spans[0]["name"], took(0), &spans[1]["name"], took(1)), (&"generate".into(), 70, &"decode".into(), 30));
+        assert_eq!(traces.unfinished(), 0);
+    }
+
+    /// The encoding to the letter: names in camel case, ids in hex with all their zeros, integers of 64
+    /// bits as text, enums and integers of 32 bits as numbers.
+    #[test]
+    fn a_span_is_written_as_the_protocol_has_it() {
+        let (mut out, mut ids) = (String::new(), Ids::default());
+        let mut w = Writer { out: &mut out, trace_id: 0xab, epoch_us: 1_700_000_000_000_000, ids: &mut ids, spans: 0 };
+        let head = |parent, failed| Head { parent, flags: SAMPLED | HAS_IS_REMOTE | IS_REMOTE, name: "generate", kind: SERVER, time: (5, 12), failed };
+        let attributes = [
+            ("int", Value::Int(7)),
+            ("most", Value::Int(u64::MAX)),
+            ("double", Value::Double(0.5)),
+            ("minus", Value::Double(-0.0)),
+            ("none", Value::Double(f64::NAN)),
+            ("text", Value::Str("a \"b\"\n")),
+            ("list", Value::Ints(&[1, u32::MAX])),
+            ("empty", Value::Ints(&[])),
+        ];
+        let first = w.span(head(Some(0xcd), true), attributes);
+        let second = w.span(head(None, false), std::iter::empty());
+        assert_eq!(w.spans, 2);
+        let common = r#""flags":769,"name":"generate","kind":2,"startTimeUnixNano":"1700000000000005000","endTimeUnixNano":"1700000000000012000""#;
+        let attributes = [
+            r#"{"key":"sparkplug.int","value":{"intValue":"7"}}"#,
+            r#"{"key":"sparkplug.most","value":{"intValue":"9223372036854775807"}}"#,
+            r#"{"key":"sparkplug.double","value":{"doubleValue":0.5}}"#,
+            r#"{"key":"sparkplug.minus","value":{"doubleValue":-0}}"#,
+            r#"{"key":"sparkplug.none","value":{"doubleValue":"NaN"}}"#,
+            r#"{"key":"sparkplug.text","value":{"stringValue":"a \"b\"\u000a"}}"#,
+            r#"{"key":"sparkplug.list","value":{"arrayValue":{"values":[{"intValue":"1"},{"intValue":"4294967295"}]}}}"#,
+            r#"{"key":"sparkplug.empty","value":{"arrayValue":{"values":[]}}}"#,
+        ]
+        .join(",");
+        let trace = r#""traceId":"000000000000000000000000000000ab""#;
+        let one =
+            format!(r#"{{{trace},"spanId":"{first:016x}","parentSpanId":"00000000000000cd",{common},"attributes":[{attributes}],"status":{{"code":2}}}}"#);
+        assert_eq!(out, format!(r#"{one},{{{trace},"spanId":"{second:016x}",{common},"attributes":[]}}"#));
+    }
+
+    /// Neither the end of time nor a clock from before 1970 makes a number that does not fit, or an end
+    /// before its start.
+    #[test]
+    fn no_time_is_out_of_range() {
+        for (epoch_us, time, want) in [
+            (0, (0, 0), ("0", "0")),
+            (0, (3, 4), ("3000", "4000")),
+            (u64::MAX / 1_000, (0, 1), ("18446744073709551000", "18446744073709551615")),
+            (u64::MAX, (u64::MAX - 1, u64::MAX), ("18446744073709551615", "18446744073709551615")),
+        ] {
+            let (mut out, mut ids) = (String::new(), Ids::default());
+            let mut w = Writer { out: &mut out, trace_id: 1, epoch_us, ids: &mut ids, spans: 0 };
+            w.span(Head { parent: None, flags: 0, name: "decode", kind: INTERNAL, time, failed: false }, std::iter::empty());
+            let span: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!((span["startTimeUnixNano"].as_str().unwrap(), span["endTimeUnixNano"].as_str().unwrap()), want);
+        }
+        let last = Span { kind: SpanKind::Restore, mode: 0, slot: 0, request: 1, start_us: u64::MAX - 1, dur_us: u64::MAX, args: [0; 4] };
+        assert_eq!(end(&last), u64::MAX);
     }
 
     #[test]

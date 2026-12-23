@@ -133,6 +133,10 @@ mod tests {
             ("http://gateway:8080/otel/", "http://gateway:8080/otel/v1/traces"),
             ("http://gateway/otel/v1/traces", "http://gateway:4318/otel/v1/traces"),
             ("http://gateway/otel/v1/traces/", "http://gateway:4318/otel/v1/traces"),
+            ("http://gateway/otel//", "http://gateway:4318/otel/v1/traces"),
+            ("http://gateway//", "http://gateway:4318/v1/traces"),
+            ("http://gateway/xv1/traces", "http://gateway:4318/xv1/traces/v1/traces"),
+            ("gateway:4318/a%20b", "http://gateway:4318/a%20b/v1/traces"),
             ("http://gateway/v1/traces/otel", "http://gateway:4318/v1/traces/otel/v1/traces"),
             ("[::1]", "http://[::1]:4318/v1/traces"),
             ("http://[fe80::1]:4319", "http://[fe80::1]:4319/v1/traces"),
@@ -189,9 +193,66 @@ mod tests {
             ("collector?x=1", "cannot be part"),
             ("collector/otel#here", "cannot be part"),
             ("collectör", "cannot be part"),
+            (" collector", "cannot be part"),
+            ("http://collector:4318\n", "cannot be part"),
+            ("http://http://collector", "not a port"),
+            ("collector:4318:4318", "brackets"),
+            ("[::1]:", "not a port"),
+            ("[::1]:-1", "not a port"),
+            ("[::1/64]", "closing bracket"),
         ] {
             let e = given.parse::<Endpoint>().unwrap_err();
             assert!(e.contains(why), "{given:?}: {e}");
         }
+    }
+
+    /// Whatever is given is refused, or stays within its line of the request, and can be given again as it
+    /// is shown.
+    #[test]
+    fn no_address_breaks_the_head_of_a_request() {
+        let pieces = [
+            "http://",
+            "HTTP://",
+            "://",
+            "collector",
+            "127.0.0.1",
+            "[::1]",
+            "[fe80::1%25eth0]",
+            "[",
+            "]",
+            "%",
+            ":",
+            ":80",
+            ":4318",
+            "/",
+            "//",
+            "/v1/traces",
+            "/otel",
+            "é",
+            " ",
+            "\r\n",
+            "@",
+            "?",
+            "_-.",
+        ];
+        let (mut x, mut good) = (0x9e37_79b9_7f4a_7c15u64, 0);
+        for _ in 0..40_000 {
+            let mut s = String::new();
+            for _ in 0..1 + x % 5 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                s.push_str(pieces[(x >> 32) as usize % pieces.len()]);
+            }
+            x = x.wrapping_mul(0x2545_f491_4f6c_dd1d) | 1;
+            let Ok(e) = s.parse::<Endpoint>() else { continue };
+            good += 1;
+            let harmless = |part: &str| !part.is_empty() && part.chars().all(|c| c.is_ascii_graphic());
+            assert!(harmless(&e.path) && harmless(&e.host_field()) && !e.host_field().contains('%'), "{s:?}: {e:?}");
+            assert!(e.path.starts_with('/') && e.path.ends_with("/v1/traces"), "{s:?}: {e:?}");
+            assert!(!e.path.ends_with("//v1/traces") || s.contains("//v1/traces"), "only as it was given: {s:?}: {e:?}");
+            assert_eq!(e.to_string().parse(), Ok(e), "{s:?}");
+        }
+        assert!(good > 1_000, "{good} of them were addresses");
     }
 }
