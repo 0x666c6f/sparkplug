@@ -172,7 +172,7 @@ fn decode_follows_the_protocol_at_c1_and_c4() {
     assert_eq!(seeds, [vec![42; 10], vec![43; 5]].concat(), "the warm-up and warm pass 1 send seed 42, warm pass 2 seed 43");
     assert_eq!(m.max_in_flight(), 4, "the c4 passes ran 4 streams at once");
     let text = std::fs::read_to_string(&md).unwrap();
-    assert!(text.contains("## Decode — W25 v3 protocol") && text.contains("c4_t0"), "{text}");
+    assert!(text.contains("## Decode — protocol of the baseline study (vLLM fork at commit f3884eb)") && text.contains("c4_t0"), "{text}");
     assert!(stdout(&o).contains("c1_t0"));
 }
 
@@ -1534,4 +1534,6 @@ fn a_batch_larger_than_the_prompts_is_measured_and_never_kept() {
     assert!(code(&o) == 2 && stderr(&o).contains("17 streams on 16 suite prompts") && m.requests() == 0, "{} {}", code(&o), stderr(&o));
     let o = run(&[&args[..], &["--warm-passes", "1"]].concat());
     assert!(code(&o) == 4 && stdout(&o).contains("c17_t0_suite_k2"), "{} {}", code(&o), stderr(&o));
+    // Whoever watches the run is told as well: the setting's name still says "suite".
+    assert!(stderr(&o).contains("c17_t0_suite_k2: 17 streams on 16 suite prompts: some of them share one"), "{}", stderr(&o));
 }

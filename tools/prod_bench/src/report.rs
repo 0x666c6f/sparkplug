@@ -359,6 +359,21 @@ pub(crate) fn off_suite(c: usize) -> Option<String> {
     (c > prompts::SUITE_PROMPTS).then(|| format!("{c} streams on {} suite prompts: some of them share one", prompts::SUITE_PROMPTS))
 }
 
+/// What a setting named for a prompt of its own for each stream sent instead, by the fingerprints in its result: `None` where
+/// no two streams sent the same. Streams that share a prompt share its tokens and the experts these route to, which is less work.
+pub(crate) fn shared_prompts(setting: &Value) -> Option<String> {
+    let sent: Vec<&str> = setting["prompts_blake3_16"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let own: std::collections::BTreeSet<&str> = sent.iter().copied().collect();
+    (own.len() < sent.len()).then(|| {
+        format!(
+            "{} streams sent {} different prompts: those that share one share its tokens, and this is not the rate of {} texts",
+            sent.len(),
+            own.len(),
+            sent.len()
+        )
+    })
+}
+
 /// What keeps a setting from being the batch its gate is defined on, at whichever K it ran.
 pub(crate) fn off_batch_protocol(e: &Value, setting: &Value, c: usize) -> Vec<String> {
     let mut why = vec![];
@@ -719,7 +734,7 @@ pub fn decode_markdown(e: &Value) -> String {
     let (title, of) = match cfg["prompts"].as_str() {
         Some("suite") => ("a prompt of its own for each stream", " (stream 0)"),
         Some("kinds") => ("five kinds of text, one stream", " (the first)"),
-        _ => ("W25 v3 protocol", ""),
+        _ => ("protocol of the baseline study (vLLM fork at commit f3884eb)", ""),
     };
     let ks: Vec<String> = cfg["k"].as_array().into_iter().flatten().filter_map(K::from_json).map(|k| k.to_string()).collect();
     let _ = writeln!(md, "## Decode — {title}\n");
@@ -752,6 +767,9 @@ pub fn decode_markdown(e: &Value) -> String {
         for n in conf["notes"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             notes.push(format!("{key}: {n}"));
         }
+        // Only where the name says otherwise: on the bench prompt every stream sends the same on purpose.
+        let shared = shared_prompts(s).filter(|_| cfg["prompts"] == "suite");
+        notes.extend(shared.iter().map(|n| format!("{key}: {n}")));
         let _ = writeln!(
             md,
             "| {key} | {} | {} | {} | {} / {} | {} / {} / {} | {} | {} | {} | {} | {} | {} | {} |",
@@ -771,7 +789,11 @@ pub fn decode_markdown(e: &Value) -> String {
                 .filter(|m| !m.is_empty())
                 .unwrap_or("—".into()),
             pct(conf["min_cached_ratio"].as_f64()),
-            if conf["ok"] == true { "ok" } else { "**not comparable**" },
+            match (conf["ok"] == true, &shared) {
+                (false, _) => "**not comparable**",
+                (true, Some(_)) => "**shared prompts**",
+                (true, None) => "ok",
+            },
         );
     }
     let _ = writeln!(
@@ -1271,6 +1293,24 @@ pub fn attach_pairing(e: &mut Value, control: &Control) -> Result<Paired, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_batch_whose_streams_share_a_prompt_says_so() {
+        let setting = |key: &str, sent: &[&str]| json!({"key": key, "concurrency": sent.len(), "prompts_blake3_16": sent, "summary": {"warm_passes": 1, "conformance": {"ok": true, "notes": []}}});
+        let md = |prompts: &str, s: Value| decode_markdown(&json!({"config": {"prompts": prompts}, "results": {"settings": [s]}}));
+        let own = md("suite", setting("c2_t0_suite", &["a", "b"]));
+        assert!(own.contains("| ok |") && !own.contains("share"), "{own}");
+        let shared = md("suite", setting("c3_t0_suite", &["a", "b", "a"]));
+        assert!(shared.contains("| **shared prompts** |") && !shared.contains("| ok |"), "{shared}");
+        assert!(shared.contains("c3_t0_suite: 3 streams sent 2 different prompts: those that share one share its tokens"), "{shared}");
+        // On the bench prompt every stream sends the same, and the setting's name says so.
+        let same = md("same", setting("c2_t0", &["a", "a"]));
+        assert!(same.contains("| ok |") && !same.contains("share"), "{same}");
+        // A result that broke the protocol is that first.
+        let mut broken = setting("c3_t0_suite", &["a", "b", "a"]);
+        broken["summary"]["conformance"]["ok"] = json!(false);
+        assert!(md("suite", broken).contains("| **not comparable** |"));
+    }
 
     /// A c1 result at temperature 0 that follows the protocol of G-D1 in everything.
     fn decode_env(mean_incl: f64) -> Value {

@@ -1,4 +1,4 @@
-//! The decode benchmark, W25 v3 protocol: for each concurrency c (1, 4, 8) and temperature, one
+//! The decode benchmark, by the protocol of the baseline study (vLLM fork at commit f3884eb): for each concurrency c (1, 4, 8) and temperature, one
 //! discarded warm-up pass, then N warm passes (5, seeds 42–46). A pass sends c streaming chat
 //! completions at once — connected first, released together by a barrier — each asking for
 //! `max_tokens` 256 with `ignore_eos`, on the 5,633-token bench prompt that the warm-up pass has
@@ -126,7 +126,7 @@ pub struct DecodeConfig {
 }
 
 impl DecodeConfig {
-    /// The W25 v3 protocol: c1/c4/c8, temperature 0, 1 + 5 passes, seeds 42–46, 256 tokens, `ignore_eos`.
+    /// The protocol of the baseline study (vLLM fork at commit f3884eb): c1/c4/c8, temperature 0, 1 + 5 passes, seeds 42–46, 256 tokens, `ignore_eos`.
     pub fn protocol() -> DecodeConfig {
         DecodeConfig {
             concurrency: vec![1, 4, 8],
@@ -212,8 +212,10 @@ impl DecodeConfig {
     pub fn prompt_source(&self) -> String {
         match (&self.prompts, &self.prompt_text) {
             (PromptSet::Same, Some((_, source))) => source.clone(),
-            (PromptSet::Same, None) => format!("builtin: W25 v3 bench prompt (suite prompt {})", prompts::BENCH_PROMPT_INDEX),
-            (PromptSet::Suite, _) => "builtin: W25 v3 suite prompts, stream i sends prompt i".into(),
+            (PromptSet::Same, None) => {
+                format!("builtin: bench prompt of the baseline study, vLLM fork at commit f3884eb (suite prompt {})", prompts::BENCH_PROMPT_INDEX)
+            }
+            (PromptSet::Suite, _) => "builtin: suite prompts of the baseline study, vLLM fork at commit f3884eb; stream i sends prompt i".into(),
             (PromptSet::Kinds, _) => "builtin: five kinds of text, one setting for each".into(),
         }
     }
@@ -282,6 +284,13 @@ impl Stream {
     /// then, and no rate.
     fn in_one_piece(&self) -> bool {
         self.tokens() > 1 && self.chunks.len() < 2
+    }
+
+    /// What is wrong with an answer whose `usage` counts tokens of which no text came: nothing says that they were made, or
+    /// when. Taken as it is, its tokens are in a pass's tok/s incl. TTFT, and the stream is missing from the TTFT of the pass,
+    /// having none.
+    fn counted_without_text(&self) -> Option<String> {
+        (self.chunks.is_empty() && self.tokens() > 0).then(|| format!("the server counted {} tokens and sent no text", self.tokens()))
     }
 
     /// Writes the request on an open connection and reads every event of the answer.
@@ -550,6 +559,7 @@ fn run_stream(t: &Target, index: usize, prompt: &Prompt, body: &str, epoch: Inst
     // Every stream reaches the barrier, connected or not, so that none waits forever.
     barrier.wait();
     s.ask(conn, body, epoch);
+    s.error = s.error.take().or_else(|| s.counted_without_text());
     s
 }
 
@@ -816,6 +826,16 @@ pub fn run(t: &Target, cfg: &DecodeConfig, log: &mut dyn FnMut(String)) -> Resul
         logged_pass(t, &alone, s, cfg.seeds[0], (1, 1), false, log)?;
     }
     let mut settings = cfg.settings();
+    // `_suite` names a prompt of its own for each stream. Beyond the last suite prompt the first ones are sent again.
+    for s in settings.iter().filter(|s| cfg.prompts == PromptSet::Suite && s.prompts.len() > prompts::SUITE_PROMPTS) {
+        log(format!(
+            "{}: {} streams on {} suite prompts: some of them share one, and with it its tokens. This is not the rate of {} texts",
+            s.key,
+            s.prompts.len(),
+            prompts::SUITE_PROMPTS,
+            s.prompts.len()
+        ));
+    }
     interleaved(t, cfg, &mut settings, log)?;
     Ok(Sweep { solo, settings, again: vec![] })
 }
@@ -869,6 +889,40 @@ mod tests {
         // An error that ends like an answer: what came before it is not all there was to be.
         let bare = json!({"object": "error", "message": "out of memory", "code": 500});
         assert!(ask(&[&text, &bare], DONE).error.is_some_and(|why| why.contains("out of memory")));
+    }
+
+    #[test]
+    fn tokens_that_are_counted_and_never_sent_fail_the_stream() {
+        let ask = |events: Vec<Value>| {
+            let wire: String = events.iter().map(|e| format!("data: {e}\n\n")).chain(["data: [DONE]\n\n".to_string()]).collect();
+            let url = serve(move |_, mut s| {
+                let _ = s.write_all(chunked("text/event-stream", &[&wire]).as_bytes());
+            });
+            let t = Target {
+                ep: Endpoint::parse(&url, None).unwrap(),
+                model: "m".into(),
+                kind: ServerKind::Vllm,
+                entry: Value::Null,
+                timeout: Duration::from_secs(5),
+            };
+            run_stream(&t, 0, &DecodeConfig::protocol().prompt(0), "{}", Instant::now(), &Barrier::new(1))
+        };
+        let event = |delta: Value, reason: Value| json!({"choices": [{"index": 0, "delta": delta, "finish_reason": reason}]});
+        let usage = |n: u64| json!({"choices": [], "usage": {"completion_tokens": n}});
+        let empty = ask(vec![event(json!({"role": "assistant"}), Value::Null), event(json!({}), json!("length")), usage(256)]);
+        assert_eq!(empty.error.as_deref(), Some("the server counted 256 tokens and sent no text"));
+        let told = ask(vec![event(json!({"content": "four"}), Value::Null), event(json!({}), json!("length")), usage(256)]);
+        assert_eq!((told.error, told.chunks.len()), (None, 1));
+        // An answer of no tokens claims nothing: it is a stream that stopped early, which the protocol check names.
+        assert_eq!(ask(vec![event(json!({}), json!("stop")), usage(0)]).error, None);
+
+        // What such a stream did to a pass when it was taken as an answer: one stream decodes 256 tokens in 2.8 s, the
+        // other is answered after 10 ms with a count and no text.
+        let steady = stream(0.0, (0..256).map(|i| 0.25 + 0.01 * f64::from(i)).collect(), 256, 2.81);
+        let s = pass_stats(&[steady.clone(), stream(0.0, vec![], 256, 0.01)]);
+        let alone = pass_stats(&[steady]);
+        assert!((s.tok_s_incl_ttft.unwrap() - 512.0 / 2.81).abs() < 1e-9 && (alone.tok_s_incl_ttft.unwrap() - 256.0 / 2.81).abs() < 1e-9);
+        assert_eq!((s.ttft_ms.len(), s.decode_tok_s), (1, None), "one TTFT for two streams");
     }
 
     #[test]
