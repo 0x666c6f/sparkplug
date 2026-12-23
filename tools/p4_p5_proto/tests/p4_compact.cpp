@@ -11,6 +11,30 @@ static size_t high_water(const Memory& m) {
   return n;
 }
 
+/* Records that K05 does not write: main leaves out a route of a row, a slot or an expert there is not, and so must the
+ * scratch by entry. It has no place for more routes than there are slots: those past them are lost, and nothing is
+ * written past h and y (their guards see it). */
+static void strays(Format f, uint32_t rows) {
+  Runtime rt;
+  Rng rng(81 + f + rows);
+  const Experts x(f, 8, rng);
+  const Launcher before = f == W25 ? main_k_w25_decode : main_k_mxfp4_moe, after = f == W25 ? compact_k_w25_decode : compact_k_mxfp4_moe;
+  const uint32_t top_k = 4;
+  for (const bool full : {false, true}) {
+    std::vector<Route> r = random_routes(rng, rows, top_k, x.n - 3, full ? top_k : 0, full ? top_k : 2, true);
+    add_strays(r, rows, top_k, x.n);
+    CHECK(full == (r.size() > rows * top_k), "%zu routes and %u slots", r.size(), rows * top_k);
+    const Groups g(std::move(r), x.n, rows, top_k);
+    g.too_many();
+    Call a(x, g, rng, true);
+    Call b(a);
+    run(rt, before, a, "main");
+    run(rt, after, b, "compact");
+    CHECK(full || same(a.out, b.out, a.out.bytes(), "out"), "%s, %u rows with strays", f == W25 ? "W25" : "MXFP4", rows);
+  }
+  ok("%s, %u rows with routes of rows, slots and experts there are not: out has main's bits, and with more routes than slots h and y end where they should", f == W25 ? "W25" : "MXFP4", rows);
+}
+
 int main(int argc, char** argv) {
   const bool quick = options(argc, argv, {"--quick"})[0];
   Runtime rt;
@@ -60,5 +84,6 @@ int main(int argc, char** argv) {
   run(rt, compact_k_w25_prefill, b, "compact");
   CHECK(same(a.y, b.y, a.y.bytes(), "y") && same(a.out, b.out, a.out.bytes(), "out"), "prefill");
   ok("a prefill call is as before");
+  parallel({[] { strays(W25, 3); }, [] { strays(W25, 8); }, [] { strays(MXFP4, 3); }});
   return 0;
 }

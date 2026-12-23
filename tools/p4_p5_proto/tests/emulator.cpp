@@ -16,6 +16,20 @@ static void stops(int status, const char* what, const char* why, const std::func
   CHECK(WIFEXITED(end.status) && WEXITSTATUS(end.status) == status && end.said.find(why) != end.said.npos, "%s: status %#x and not %d with \"%s\", %s", what, end.status, status, why, end.said.c_str());
 }
 
+/* Every thread of a grid runs once and knows which one it is. A block has one dimension, a grid up to three. */
+static void who_is_who() {
+  const uint32_t blocks = 3 * 4 * 2, threads = 64;
+  std::vector<uint32_t> ran(blocks * threads);
+  uint32_t strange = 0;
+  emu::launch(dim3(3, 4, 2), dim3(threads), 4, [&] {
+    ran[((blockIdx.z * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x) * blockDim.x + threadIdx.x]++;
+    strange += threadIdx.y != 0 || threadIdx.z != 0 || blockDim.y != 1 || blockDim.z != 1;
+  });
+  CHECK(std::count(ran.begin(), ran.end(), 1u) == blocks * threads, "not every thread ran once");
+  CHECK(strange == 0, "%u of %u threads have a y or a z other than 0, or a block that has more than one", strange, blocks * threads);
+  ok("the %u threads of a grid of 3 × 4 × 2 blocks run once each, as threads of blocks of one dimension", blocks * threads);
+}
+
 /* A block of 256 threads that reads what its neighbours wrote. */
 static uint32_t neighbours(uint32_t seed, bool with_barrier) {
   emu::cfg.seed = seed;
@@ -130,6 +144,7 @@ static void broken_accesses() {
   });
   stops(1, "a byte past a buffer", "something wrote byte 100 of a buffer of 100", [] { Memory(100).as()[100] = 0; });
   stops(1, "a byte before it", "something wrote byte -1 of a buffer of 100", [] { Memory(100).as()[-1] = 0; });
+  stops(1, "a byte a row of h past it", "something wrote byte 8292 of a buffer of 100", [] { Memory(100).as()[100 + kMid * 2] = 0; });
   ok("a write past shared memory or a buffer, a load off its boundary, and a cp.async that is misplaced, forgotten or used before it is there are seen");
 }
 
@@ -192,6 +207,11 @@ static void parts_that_fail() {
   passes("parts that pass", with(nothing));
   stops(1, "a part that fails", "FAILED", with([] { CHECK(false, "as it should"); }));
   stops(1, "a part that is killed", "a part ended with signal 9", with([] { raise(SIGKILL); }));
+  const std::string said = end_of([] {
+                             setenv("P4P5_JOBS", "1", 1); /* the others begin after it has ended */
+                             parallel({[] { raise(SIGKILL); }, nothing, nothing});
+                           }).said;
+  CHECK(said.find("FAILED") != said.npos && said.find("FAILED") == said.rfind("FAILED"), "a part that is killed is not said once: %s", said.c_str());
   ok("a part that fails or is killed fails its test");
 }
 
@@ -271,6 +291,7 @@ static void alone_and_in_a_batch(uint32_t rows, int rounding) {
 
 int main(int argc, char** argv) {
   options(argc, argv, {"--quick"}); /* it is quick as it is */
+  who_is_who();
   broken_kernels();
   broken_accesses();
   broken_launches();

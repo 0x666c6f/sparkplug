@@ -11,12 +11,13 @@
 #include <ucontext.h>
 #endif
 
-dim3 threadIdx, blockIdx, gridDim, blockDim;
+dim3 threadIdx(0, 0, 0), blockIdx(0, 0, 0), gridDim, blockDim; /* a block has one dimension: threadIdx.y and .z stay 0 */
 
 namespace emu {
 
 Config cfg;
 std::vector<Launch> launches;
+std::function<void()> before_launch;
 std::vector<Watch> watches;
 
 /* The block and the thread that run, or are looked at; none between launches. */
@@ -363,6 +364,7 @@ void launch(dim3 grid, dim3 blk, size_t smem_bytes, const std::function<void()>&
     fail("a launch of %u × %u × %u blocks of %u × %u × %u threads", grid.x, grid.y, grid.z, blk.x, blk.y, blk.z);
   if (smem_bytes > kMaxSmem) fail("a launch with %zu bytes of shared memory a block: the device has %zu", smem_bytes, kMaxSmem);
   const uint32_t n = (uint32_t)blocks, n_threads = blk.x;
+  if (before_launch) before_launch();
   launches.push_back({n, n_threads, smem_bytes});
   gridDim = grid;
   blockDim = blk;

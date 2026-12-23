@@ -15,12 +15,13 @@ sys.path.insert(0, str(HERE / "emu"))
 import transpile  # noqa: E402
 
 CRATE = HERE.parents[1] / "crates/sparkplug-cuda/kernels"
-KERNELS = ["common.cuh", "k06_experts.cuh", "k06_experts.cu", "k06_batch.cu", "k07_ring.cu", "k08_s2.cuh", "k08_s2.cu"]
+KERNELS = ["common.cuh", "spk_l2hint.cuh", "k06_experts.cuh", "k06_experts.cu", "k06_batch.cu", "k07_ring.cu", "k08_s2.cuh", "k08_s2.cu"]
 WAIT = 'asm volatile("cp.async.wait_group %0;" : : "n"(N));'
 
 # Every rule once, in a kernel that counts what does not come out as it should.
 EVERY_RULE = r"""
 #include <cuda_runtime.h>
+#include <stdlib.h>
 
 static void expect(uint32_t* bad, bool good) { atomicAdd(bad, good ? 0u : 1u); }
 
@@ -116,13 +117,30 @@ __global__ void __launch_bounds__(32, 1) k_every_rule(const uint32_t* words, uin
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
 }
 
-int main(int argc, char**) {
-  alignas(16) static uint32_t words[128];
+/* A load of so many bytes, from half as many past a boundary. */
+__global__ void k_off_its_boundary(const uint32_t* words, uint32_t bytes, uint32_t* got) {
+  const char* const at = (const char*)words + bytes / 2u;
+  unsigned long long two = 0;
+  if (bytes == 4u) asm volatile("ld.global.nc.L1::no_allocate.L2::256B.b32 %0, [%1];" : "=r"(got[0]) : "l"(at));
+  if (bytes == 8u) asm volatile("ld.global.nc.L1::no_allocate.L2::256B.b64 %0, [%1];" : "=l"(two) : "l"(at));
+  if (bytes == 16u)
+    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(got[0]), "=r"(got[1]), "=r"(got[2]), "=r"(got[3]) : "l"(at));
+  if (bytes == 32u)
+    asm volatile("ld.global.nc.L1::no_allocate.L2::evict_first.L2::256B.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+                 : "=r"(got[0]), "=r"(got[1]), "=r"(got[2]), "=r"(got[3]), "=r"(got[4]), "=r"(got[5]), "=r"(got[6]), "=r"(got[7])
+                 : "l"(at));
+  got[0] += (uint32_t)two;
+}
+
+/* rules [threads | BYTES]: every rule in blocks of 32 threads; in blocks of 64; a load off its boundary. */
+int main(int argc, char** argv) {
+  alignas(32) static uint32_t words[128];
   for (uint32_t i = 0; i < 128; i++) words[i] = 0x01010101u * (i + 1u);
-  uint32_t bad = 0;
+  uint32_t bad = 0, got[8];
+  const uint32_t bytes = argc > 1 ? (uint32_t)strtoul(argv[1], nullptr, 10) : 0u;
   cudaLaunchConfig_t c = {};
   c.gridDim = dim3(3), c.blockDim = dim3(argc > 1 ? 64 : 32), c.dynamicSmemBytes = 32 * 16 * 4;
-  const cudaError_t e = cudaLaunchKernelEx(&c, k_every_rule, (const uint32_t*)words, &bad);
+  const cudaError_t e = bytes ? cudaLaunchKernelEx(&c, k_off_its_boundary, (const uint32_t*)words, bytes, (uint32_t*)got) : cudaLaunchKernelEx(&c, k_every_rule, (const uint32_t*)words, &bad);
   return e != cudaSuccess || bad != 0;
 }
 """
@@ -295,9 +313,11 @@ class Emulated(unittest.TestCase):
             subprocess.run(["g++", at / "rules.o", at / "emu.o", "-o", at / "rules"], check=True)
             r = subprocess.run([at / "rules"], capture_output=True, text=True)
             self.assertEqual((r.returncode, r.stderr), (0, ""))
-            r = subprocess.run([at / "rules", "64 threads"], capture_output=True, text=True)
-            self.assertEqual(r.returncode, 70)
-            self.assertRegex(r.stderr, r"^emulator: block \d: thread \d+: 64 threads a block, and __launch_bounds__\(32\)\n$")
+            for what, says in [("threads", r"64 threads a block, and __launch_bounds__\(32\)"), *((str(n), rf"a load of {n} bytes at 0x[0-9a-f]+") for n in (4, 8, 16, 32))]:
+                with self.subTest(what):
+                    r = subprocess.run([at / "rules", what], capture_output=True, text=True)
+                    self.assertEqual(r.returncode, 70)
+                    self.assertRegex(r.stderr, rf"^emulator: block \d: thread \d+: {says}\n$")
 
 
 if __name__ == "__main__":

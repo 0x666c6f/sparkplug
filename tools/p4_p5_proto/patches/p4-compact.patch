@@ -1,8 +1,8 @@
 diff --git a/crates/sparkplug-cuda/kernels/k06_batch.cu b/crates/sparkplug-cuda/kernels/k06_batch.cu
-index 492e821..b073849 100644
+index 8355409..562844d 100644
 --- a/crates/sparkplug-cuda/kernels/k06_batch.cu
 +++ b/crates/sparkplug-cuda/kernels/k06_batch.cu
-@@ -124,11 +124,15 @@ __device__ __forceinline__ Item item_of(const ExpP& p, const uint32_t* pre, uint
+@@ -129,11 +129,15 @@ __device__ __forceinline__ Item item_of(const ExpP& p, const uint32_t* pre, uint
    return it;
  }
  
@@ -19,7 +19,7 @@ index 492e821..b073849 100644
  }
  
  /* W1: an item is a 64-row block, 16 rows a warp. A row is one and a half code lines, twelve scales.
-@@ -155,10 +159,9 @@ __global__ void __launch_bounds__(128) k_expert_batch_w1(ExpP p) {
+@@ -161,10 +165,9 @@ __global__ void __launch_bounds__(128) k_expert_batch_w1(ExpP p) {
      if (blockIdx.x == 0u) *p.other = 0u;
      take[0] = atomicAdd(p.next, 1u);
    }
@@ -28,15 +28,15 @@ index 492e821..b073849 100644
 -  }
 +  if (blockIdx.x == 0) mark_absent(p, tid);
    __syncthreads();
-+  if (blockIdx.x == 0) map_entries(p, tid, pre[2u * size + 1u]);
++  if (blockIdx.x == 0) map_entries(p, tid, pre, size);
    const uint32_t total = pre[2u * size];
    const uint32_t* const xl = xs + route_at(q, kW1Pairs) + kWordPairs * tq;
    /* The lane's two output rows of a tile, and their scales. */
 diff --git a/crates/sparkplug-cuda/kernels/k06_experts.cu b/crates/sparkplug-cuda/kernels/k06_experts.cu
-index 045f6fb..cbacbfc 100644
+index 16df11d..0795441 100644
 --- a/crates/sparkplug-cuda/kernels/k06_experts.cu
 +++ b/crates/sparkplug-cuda/kernels/k06_experts.cu
-@@ -634,10 +634,9 @@ __global__ void __launch_bounds__(128) k_expert_line(ExpP p) {
+@@ -641,10 +641,9 @@ __global__ void __launch_bounds__(128) k_expert_line(ExpP p) {
      if (blockIdx.x == 0u) *p.other = 0u;
      take[0] = blockIdx.x < active ? atomicAdd(p.next, 1u) : 0xFFFFFFFFu;
    }
@@ -45,11 +45,11 @@ index 045f6fb..cbacbfc 100644
 -  }
 +  if (STAGE == 1 && blockIdx.x == 0) mark_absent(p, tid);
    __syncthreads();
-+  if (STAGE == 1 && blockIdx.x == 0) map_entries(p, tid, pre[2u * size + 1u]);
++  if (STAGE == 1 && blockIdx.x == 0) map_entries(p, tid, pre, size);
    const uint32_t total = pre[2u * size];
    const uint32_t q = lane >> 2, tq = lane & 3u;
    const bool diag = tq == (q >> 1);
-@@ -707,7 +706,11 @@ __global__ void __launch_bounds__(128) k_expert_line(ExpP p) {
+@@ -714,7 +713,11 @@ __global__ void __launch_bounds__(128) k_expert_line(ExpP p) {
  #pragma unroll
      for (uint32_t j = 0; j < EP; j++) {
        if ((live >> j) & 1u) {
@@ -61,7 +61,7 @@ index 045f6fb..cbacbfc 100644
          const uint32_t* x32 = (const uint32_t*)(p.x + (STAGE == 1 ? (uint64_t)p.g_token[ent0 + j] : slot) * p.k);
          uint32_t* xj = xs + j * PW * kw;
          for (uint32_t i = tid; i < p.k / 2u; i += 128u) xj[(i % PW) * kw + i / PW] = x32[i];
-@@ -889,6 +892,51 @@ __global__ void __launch_bounds__(256) k_expert_reduce(RedP p) {
+@@ -896,6 +899,51 @@ __global__ void __launch_bounds__(256) k_expert_reduce(RedP p) {
    }
  }
  
@@ -113,7 +113,7 @@ index 045f6fb..cbacbfc 100644
  template <int FMT, int STAGE, int NB>
  SpkStatus launch_stage(SpkRt* rt, const ExpP& p, const char* what) {
    constexpr uint32_t TILES = STAGE == 1 ? 4u : 1u, CAP = 8u * NB;
-@@ -1001,6 +1049,10 @@ SpkStatus launch_experts(SpkRt* rt, const SpkExpertArgs* a, const char* what, ui
+@@ -1015,6 +1063,10 @@ SpkStatus launch_experts(SpkRt* rt, const SpkExpertArgs* a, const char* what, ui
        if (!rt->capturing) (void)cudaMemsetAsync(p1.next, 0, 2u * SPK_EXPERT_NEXT_BYTES, spk_stream(rt));
        return s;
      }
@@ -124,7 +124,7 @@ index 045f6fb..cbacbfc 100644
    } else if (a->rows <= 8u) {
      SPK_TRY((launch_stage<FMT, 1, 1>(rt, p1, what)));
      SPK_TRY((launch_stage<FMT, 2, 1>(rt, p2, what)));
-@@ -1018,15 +1070,7 @@ SpkStatus launch_experts(SpkRt* rt, const SpkExpertArgs* a, const char* what, ui
+@@ -1032,15 +1084,7 @@ SpkStatus launch_experts(SpkRt* rt, const SpkExpertArgs* a, const char* what, ui
  
  /* Also the last stage of L2 (l2_sparse_w2.cu), which therefore reduces exactly as K08 does. */
  SpkStatus spk_expert_reduce_launch(SpkRt* rt, const SpkExpertArgs* a, uint32_t k_lat) {
@@ -142,11 +142,10 @@ index 045f6fb..cbacbfc 100644
  }
  
 diff --git a/crates/sparkplug-cuda/kernels/k06_experts.cuh b/crates/sparkplug-cuda/kernels/k06_experts.cuh
-index 279ccc3..8f6ddb6 100644
+index e7a7ffc..c432756 100644
 --- a/crates/sparkplug-cuda/kernels/k06_experts.cuh
 +++ b/crates/sparkplug-cuda/kernels/k06_experts.cuh
-@@ -10,6 +10,15 @@
- #endif
+@@ -16,4 +16,13 @@
  #define K06_LDW(ptr) spk_ld_weight<SPK_L2HINT_K06>(ptr, l2_policy)
  
 +/* 1: a step keeps h and y by the entries of its Groups record, one after another, and not by (row, slot):
@@ -160,8 +159,7 @@ index 279ccc3..8f6ddb6 100644
 +
  namespace {
  
- enum { X_W25 = 0, X_MXFP4 = 1 };
-@@ -39,8 +48,29 @@ struct ExpP {
+@@ -45,8 +54,33 @@ struct ExpP {
    uint32_t n_experts, maxg;
    uint32_t* next;          /* the line and batch kernels: the stage's queue (its next item), 0 when the grid starts … */
    uint32_t* other;         /* … and the other stage's, which the grid sets back to 0 */
@@ -178,12 +176,16 @@ index 279ccc3..8f6ddb6 100644
 +  for (uint32_t i = tid; i < p.rows * p.top_k; i += 128u) ((uint32_t*)p.y)[(uint64_t)i * p.k_lat] = kAbsent;
 +#endif
 +}
-+/* … and, past a barrier, leaves the others' entries. */
-+__device__ __forceinline__ void map_entries(const ExpP& p, uint32_t tid, uint32_t entries) {
++/* … and, past a barrier, leaves the others' entries, a thread those of a group: `pre` has its first entry and the next
++ * group's. The routes of an expert there is not have none, for no kernel writes their y. */
++__device__ __forceinline__ void map_entries(const ExpP& p, uint32_t tid, const uint32_t* pre, uint32_t size) {
 +#if SPK_K06_COMPACT
-+  for (uint32_t i = tid; i < entries; i += 128u) {
-+    const uint32_t t = (uint32_t)p.g_token[i], s = (uint32_t)p.g_slot[i];
-+    if (t < p.rows && s < p.top_k) p.entry_of[t * p.top_k + s] = (int32_t)i;
++  for (uint32_t g = tid; g < size; g += 128u) {
++    if ((uint32_t)p.g_expert[g] >= p.n_experts) continue;
++    for (uint32_t i = pre[2u * g + 1u]; i < pre[2u * g + 3u]; i++) {
++      const uint32_t t = (uint32_t)p.g_token[i], s = (uint32_t)p.g_slot[i];
++      if (t < p.rows && s < p.top_k) p.entry_of[t * p.top_k + s] = (int32_t)i;
++    }
 +  }
 +#endif
 +}
@@ -191,12 +193,13 @@ index 279ccc3..8f6ddb6 100644
  __device__ __forceinline__ uint32_t w25_pair(uint32_t two_codes) { return __byte_perm(0xB73FBE0Bu, 0x3E0B373Fu, two_codes * 0x22u + 0x1010u); }
  
  /* The A fragment of one MMA from W25 code words of two output rows (w0: the lane's row in the upper
-@@ -97,6 +127,9 @@ SpkStatus expert_stages(SpkRt* rt, const SpkExpertArgs* a, const char* what, Exp
+@@ -108,6 +142,10 @@ SpkStatus expert_stages(SpkRt* rt, const SpkExpertArgs* a, const char* what, Exp
    p.top_k = a->top_k;
    p.n_experts = (uint32_t)(w.bytes / record);
    p.maxg = p.n_experts < a->rows * a->top_k ? p.n_experts : a->rows * a->top_k;
 +#if SPK_K06_COMPACT
 +  p.entry_of = (int32_t*)gv.tail;
++  p.slots = a->rows * a->top_k; /* the entries that h and y have room for, and whose weights lie before the map */
 +#endif
  
    uint32_t* queue = (uint32_t*)((char*)rt->expert_next + (rt->lane ? 2u * SPK_EXPERT_NEXT_BYTES : 0u));

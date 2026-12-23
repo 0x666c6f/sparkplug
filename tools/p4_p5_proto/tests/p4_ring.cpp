@@ -25,7 +25,7 @@ static std::vector<Route> routes_of(Rng& rng, const std::vector<uint32_t>& sizes
   return r;
 }
 
-static void compare(uint32_t seed, int rounding, int sms, int resident, const std::vector<uint32_t>& sizes, uint32_t rows, uint32_t top_k, const char* what) {
+static void compare(uint32_t seed, int rounding, int sms, int resident, const std::vector<uint32_t>& sizes, uint32_t rows, uint32_t top_k, const char* what, bool strays = false) {
   Runtime rt;
   rt.rt.sm_count = sms;
   emu::cfg.rounding = rounding;
@@ -34,7 +34,10 @@ static void compare(uint32_t seed, int rounding, int sms, int resident, const st
   emu::cfg.pauses = 50;
   Rng rng(seed);
   const Experts x(W25, (uint32_t)sizes.size(), rng);
-  const Groups g(routes_of(rng, sizes, rows, top_k), x.n, rows, top_k);
+  std::vector<Route> routes = routes_of(rng, sizes, rows, top_k);
+  if (strays) add_strays(routes, rows, top_k, x.n);
+  const Groups g(std::move(routes), x.n, rows, top_k);
+  if (strays) g.too_many();
   Call a(x, g, rng, true);
   Call b(a);
   /* A ring takes its slots of h; the test's rows are fewer than a real pass has, so its room is given by hand. */
@@ -54,8 +57,8 @@ static void compare(uint32_t seed, int rounding, int sms, int resident, const st
      resident, rounding);
 }
 
-/* A call with fewer slots in h than it has routes is the ring's, and where they are too few for a ring or the
- * experts are not W25, an error. */
+/* A call with fewer slots in h than it has routes is the ring's, and where they are too few for a ring, the experts
+ * are not W25 or their records are off the 16 bytes that a load of the ring's brings, an error. */
 static void too_little_room() {
   Runtime rt;
   Rng rng(91);
@@ -70,7 +73,12 @@ static void too_little_room() {
     a.args.chunk_rows = min(c.rows - 1, (ring_expert_ring_slots() - 1) / 10);
     refused(rt, c.launch, a, c.what);
   }
-  ok("K06, K07 and K08 refuse a call whose h has too little room, before they write");
+  const Groups g(random_routes(rng, 240, 10, 2, 1, 2, false), 2, 240, 10);
+  Call a(w25, g, rng, false);
+  a.args.chunk_rows = 239; /* enough for a ring */
+  a.args.experts.dev = w25.mem.as() + 8, a.args.experts.bytes = 2 * kRecord[W25];
+  refused(rt, ring_k_w25_prefill, a, "K07, records off 16 bytes");
+  ok("K06, K07 and K08 refuse a call whose h has too little room, and the ring records off 16 bytes, before they write");
 }
 
 int main(int argc, char** argv) {
@@ -85,6 +93,7 @@ int main(int argc, char** argv) {
     parts.push_back([=] { compare(2, 1, 7, 7, edges, 256, 10, "more blocks"); });
     parts.push_back([=] { compare(3, 2, 6, 2, edges, 256, 10, "blocks that are not resident at once"); });
     parts.push_back([=] { compare(4, 0, 1, 1, {5, 100, 20}, 240, 10, "one block"); });
+    parts.push_back([=] { compare(11, 1, 3, 5, {5, 95, 3, 17, 0, 0, 0}, 240, 10, "with routes of rows, slots and experts there are not", true); });
     /* Many small chunks: laps of the ring. */
     for (uint32_t seed = 5; seed < 11; seed++)
       parts.push_back([=] {
