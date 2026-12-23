@@ -12,9 +12,10 @@
 //! - Temperature above 0: the sampler's decisions depend on the rows left out only through the
 //!   weight `top_p` is measured against, the weight `min_p` and `top_k` keep (K14 as main has it
 //!   since 5b86c77). Where neither cuts it is the normalizer `z`, the sum of the weights of the
-//!   vocabulary, and the intervals bound it; where their cut lies among the safe candidates the
-//!   rows left out do not enter at all. The kept count and the drawn index are monotone in that
-//!   weight, so evaluating both ends of its bound brackets them.
+//!   vocabulary, and the intervals bound it, together with the joint radius of the screen if it has
+//!   one ([`crate::tail`]); where their cut lies among the safe candidates the rows left out do not
+//!   enter at all. The kept count and the drawn index are monotone in that weight, so evaluating
+//!   both ends of its bound brackets them.
 //!   If the kept count is one number and lies in the safe prefix, the nucleus itself is proven
 //!   ([`Proof::Set`]); if only the drawn token is the same at both ends, that token is proven for
 //!   this seed and position ([`Proof::Draw`]).
@@ -29,6 +30,7 @@ use sparkplug_core::sampler::{self, sample_candidates, sample_logits};
 use crate::fp::{widen, SLACK};
 use crate::head::{ExactHead, TILE_ROWS};
 use crate::screen::Screen;
+use crate::tail::joint_weight;
 use crate::ShortlistError;
 
 /// What a step asks of the head: the arguments of the reference sampler.
@@ -117,8 +119,11 @@ impl Decision {
 pub struct Screened {
     h: Vec<f64>,
     score: Vec<f64>,
+    radius: Vec<f64>,
     upper: Vec<f64>,
     lower: Vec<f64>,
+    /// Bound of the Euclidean norm of `S − score` over all rows; infinite when there is none.
+    joint: f64,
     /// Every row: the first `ranked` by decreasing upper bound, ties to the lower id; the others are below them.
     order: Vec<u32>,
     ranked: usize,
@@ -155,6 +160,22 @@ impl Screened {
     pub fn ranked(&self) -> &[u32] {
         &self.order[..self.ranked]
     }
+
+    /// The joint radius of the step: the exact logits of all rows, before the cast to `f32`, are no
+    /// further from their scores than this in the Euclidean norm. Infinite when the screen has none.
+    pub fn joint_radius(&self) -> f64 {
+        self.joint
+    }
+
+    /// Bounds of what `rows` weigh together beside a best logit of `best`: every one of them within
+    /// its interval, and all of them within the joint radius.
+    fn weight_of(&self, rows: &[u32], best: f32, temperature: f32) -> (f64, f64) {
+        let weight = |logit: f64| sampler::weight(logit as f32, temperature, best / temperature);
+        let (low, high) =
+            rows.iter().map(|&row| row as usize).fold((0.0, 0.0), |(low, high), row| (low + weight(self.lower[row]), high + weight(self.upper[row])));
+        let errors = rows.iter().map(|&row| (self.score[row as usize], self.radius[row as usize]));
+        joint_weight(errors, self.joint, best, temperature).map_or((low, high), |joint| (low.max(joint.0), high.min(joint.1)))
+    }
 }
 
 /// A screen, the exact head behind it, and the candidate counts to try.
@@ -177,35 +198,33 @@ struct Certified {
 }
 
 /// The certificate. `sorted` holds the rescored candidates in reference order, the first `safe` of
-/// them above `theta`; `left_out` yields the `f32` interval of every row that was not rescored;
-/// every exact logit outside the safe prefix is at most `theta`.
-fn certify(
-    sorted: &[(TokenId, f32)],
-    safe: usize,
-    theta: f32,
-    left_out: impl Iterator<Item = (f32, f32)>,
-    vocab: usize,
-    request: &Request,
-) -> Option<Certified> {
+/// them above `theta`; `left_out` are the rows of `screened` that were not rescored; every exact
+/// logit outside the safe prefix is at most `theta`.
+fn certify(sorted: &[(TokenId, f32)], safe: usize, theta: f32, screened: &Screened, left_out: &[u32], request: &Request) -> Option<Certified> {
     if safe == 0 {
         return None;
     }
     if request.temperature == 0.0 {
         return Some(Certified { index: 0, proof: Proof::Top1, kept: (1, 1), logprob: (0.0, 0.0) });
     }
+    let vocab = sorted.len() + left_out.len();
     // The sampler's weights, computed as it computes them (`sampler::weight`, the bits K14 has).
     let top = sorted[0].1 / request.temperature;
     let weight = |logit: f32| sampler::weight(logit, request.temperature, top);
     let weights: Vec<f64> = sorted.iter().map(|c| weight(c.1)).collect();
-    // prefix[n]: weight of the first n entries of the sampler's order.
-    let mut prefix = Vec::with_capacity(safe + 1);
+    // The best logit weighs 1, unless its quotient by the temperature overflows: then no weight is a number.
+    if weights[0] != 1.0 {
+        return None;
+    }
+    // prefix[n]: weight of the best n candidates. In the safe prefix they are the first n entries of
+    // the sampler's order; beyond it the first n entries weigh as much or more, for no n rows weigh
+    // more than the n best of the vocabulary.
+    let mut prefix = Vec::with_capacity(weights.len() + 1);
     prefix.push(0.0);
-    for &w in &weights[..safe] {
+    for &w in &weights {
         prefix.push(prefix[prefix.len() - 1] + w);
     }
-    let rescored: f64 = prefix[safe] + weights[safe..].iter().sum::<f64>();
-    let (tail_lo, tail_hi) = left_out.fold((0.0, 0.0), |acc, (lo, hi)| (acc.0 + weight(lo), acc.1 + weight(hi)));
-    let (z_lo, z_hi) = ((rescored + tail_lo) * (1.0 - SLACK), (rescored + tail_hi) * (1.0 + SLACK));
+    let best_of = |n: usize| prefix[n.min(sorted.len())];
     // No entry outside the safe prefix weighs more than this.
     let beyond = weight(theta) * (1.0 + SLACK);
 
@@ -213,7 +232,8 @@ fn certify(
     let (mut keep_lo, mut keep_hi) = (vocab, vocab);
     if request.min_p > 0.0 {
         let floor = request.min_p as f64;
-        let surely = weights[..safe].iter().take_while(|&&w| w >= floor * (1.0 + SLACK)).count();
+        // What reaches the floor is kept, wherever it stands in the order.
+        let surely = weights.iter().take_while(|&&w| w >= floor * (1.0 + SLACK)).count();
         let maybe = weights[..safe].iter().take_while(|&&w| w >= floor * (1.0 - SLACK)).count();
         keep_lo = keep_lo.min(surely.max(1));
         // The cut is in the safe prefix, or right behind it when nothing beyond reaches the floor.
@@ -225,33 +245,36 @@ fn certify(
         keep_lo = keep_lo.min(request.top_k as usize);
         keep_hi = keep_hi.min(request.top_k as usize);
     }
-    // The weight `min_p` and `top_k` keep, which `top_p` is measured against (`sampler::draw`):
-    // the normalizer z when neither cuts; the safe prefix up to the cut when the cut lies in it, so
-    // that the rows left out do not enter; bounded by the entries beyond it otherwise.
-    let w1_lo = if keep_lo >= vocab { z_lo } else { prefix[keep_lo.min(safe)] * (1.0 - SLACK) };
-    let w1_hi = if keep_hi >= vocab {
-        z_hi
-    } else if keep_hi <= safe {
-        prefix[keep_hi] * (1.0 + SLACK)
+    // The weight `min_p` and `top_k` keep, which `top_p` is measured against (`sampler::draw`): the
+    // safe prefix up to the cut when the cut lies in it, so that the rows left out do not enter. When
+    // it lies beyond, no more than the best candidates up to it and everything left out, nor than the
+    // entries beyond the prefix can weigh one by one; when neither cuts, the normalizer z.
+    let (w1_lo, w1_hi) = if keep_hi <= safe {
+        (prefix[keep_lo], prefix[keep_hi])
     } else {
-        z_hi.min((prefix[safe] + (keep_hi - safe) as f64 * beyond) * (1.0 + SLACK))
+        let (tail_lo, tail_hi) = screened.weight_of(left_out, sorted[0].1, request.temperature);
+        let least = best_of(keep_lo) + if keep_lo >= vocab { tail_lo } else { 0.0 };
+        (least, (best_of(keep_hi) + tail_hi).min(prefix[safe] + (keep_hi - safe) as f64 * beyond))
     };
+    let (w1_lo, w1_hi) = (w1_lo * (1.0 - SLACK), w1_hi * (1.0 + SLACK));
+    let top_p = request.top_p as f64;
     if request.top_p < 1.0 {
-        // The first count whose cumulative weight reaches the mass; not within the safe prefix: `None`.
-        let reached = |mass: f64, guard: f64| (1..=safe).find(|&n| prefix[n] * guard >= mass);
-        // With the smallest kept weight the cut comes earliest, and beyond the safe prefix it takes one entry more at least.
-        keep_lo = keep_lo.min(reached(request.top_p as f64 * w1_lo, 1.0 + SLACK).unwrap_or(safe + 1));
-        // With the largest it comes latest, and beyond the safe prefix nothing is known of it.
-        keep_hi = keep_hi.min(reached(request.top_p as f64 * w1_hi, 1.0 - SLACK).unwrap_or(vocab));
+        // The first count of at most `most` whose cumulative weight reaches the mass.
+        let reached = |mass: f64, guard: f64, most: usize| (1..=most).find(|&n| prefix[n] * guard >= mass);
+        // With the smallest weight the cut comes earliest, and beyond the safe prefix it takes one entry more at least.
+        keep_lo = keep_lo.min(reached(top_p * w1_lo, 1.0 + SLACK, safe).unwrap_or(safe + 1));
+        // With the largest it comes latest: no later than where the candidates alone reach it.
+        keep_hi = keep_hi.min(reached(top_p * w1_hi, 1.0 - SLACK, sorted.len()).unwrap_or(vocab));
     }
 
-    // The draw: the first entry whose cumulative weight exceeds u times the kept weight.
+    // The draw: the first entry whose cumulative weight exceeds u times the kept weight, which is
+    // at least the share of the weight above that `top_p` asks for, all of it when it is 1.
     let u = uniform_at(request.seed, request.position) as f64;
-    let kept_lo = prefix[keep_lo.min(safe)] * (1.0 - SLACK);
+    let kept_lo = best_of(keep_lo).max(top_p * w1_lo) * (1.0 - SLACK);
     let mut kept_hi = if keep_hi <= safe { prefix[keep_hi] } else { w1_hi.min(prefix[safe] + (keep_hi - safe) as f64 * beyond) };
     if keep_hi > safe && request.top_p < 1.0 {
         // A nucleus that ends beyond the safe prefix stops at the first entry that reaches top_p.
-        kept_hi = kept_hi.min(prefix[safe].max(request.top_p as f64 * w1_hi + beyond));
+        kept_hi = kept_hi.min(prefix[safe].max(top_p * w1_hi + beyond));
     }
     kept_hi *= 1.0 + SLACK;
     let drawn = |kept: f64, guard: f64| (0..safe).find(|&i| u * kept < prefix[i + 1] * guard);
@@ -315,6 +338,8 @@ impl<'a> TwoStageHead<'a> {
         // A bound that is not a number bounds nothing: such a row is a candidate before any other.
         let interval = |s: f64, r: f64| if s.is_finite() && r.is_finite() && r >= 0.0 { (s - r, s + r) } else { (f64::NEG_INFINITY, f64::INFINITY) };
         let (lower, upper): (Vec<f64>, Vec<f64>) = score.iter().zip(&radius).map(|(&s, &r)| interval(s, r)).unzip();
+        // Nor does a joint radius that is not a number, or negative: the step goes without one.
+        let joint = Some(self.screen.joint_radius(&h)).filter(|&j| j >= 0.0).unwrap_or(f64::INFINITY);
         let by_upper = |a: &u32, b: &u32| upper[*b as usize].total_cmp(&upper[*a as usize]).then(a.cmp(b));
         let mut order: Vec<u32> = (0..vocab as u32).collect();
         // One row more than the last rung: its upper bound is that rung's θ.
@@ -325,7 +350,7 @@ impl<'a> TwoStageHead<'a> {
         order[..ranked].sort_unstable_by(by_upper);
         let floor = lower.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let needed = upper.iter().filter(|&&u| u >= floor).count();
-        Ok(Screened { h, score, upper, lower, order, ranked, needed })
+        Ok(Screened { h, score, radius, upper, lower, joint, order, ranked, needed })
     }
 
     /// Stage 2 for one request. The full-vocabulary pass, if it has to run, is computed here.
@@ -360,8 +385,7 @@ impl<'a> TwoStageHead<'a> {
             theta = if m < vocab { screened.upper[screened.order[m] as usize] as f32 } else { f32::NEG_INFINITY };
             best = candidates[0].1;
             let safe = candidates.iter().take_while(|c| c.1 > theta).count();
-            let left_out = screened.order[m..].iter().map(|&row| (screened.lower[row as usize] as f32, screened.upper[row as usize] as f32));
-            if let Some(found) = certify(&candidates, safe, theta, left_out, vocab, request) {
+            if let Some(found) = certify(&candidates, safe, theta, screened, &screened.order[m..], request) {
                 return Ok(Decision {
                     token: candidates[found.index].0,
                     logprob: found.logprob,
@@ -448,6 +472,7 @@ fn tiles(rows: &[u32]) -> usize {
 mod tests {
     use super::*;
     use crate::screen::{ExactRows, QuantizedScreen};
+    use crate::synth::{ContextSpec, HeadSpec, SynthHead};
     use sparkplug_exl3::synth::{gaussian, uniform_at as draw};
 
     /// The kept count of the reference sampler: `sparkplug_core::sampler::kept_candidates`, then
@@ -510,13 +535,11 @@ mod tests {
         all
     }
 
-    /// Checks one decision against the full head and returns it.
-    fn check(two: &TwoStageHead<'_>, head: &ExactHead, h: &[f32], request: &Request) -> Decision {
-        let full = head.logits(h);
-        let decision = two.step(h, request).unwrap();
-        let reference = sample_logits(&full, request.temperature, request.top_k, request.top_p, request.min_p, request.seed, request.position);
+    /// Checks what a decision says against the reference sampler on the full logits.
+    fn agrees(decision: &Decision, full: &[f32], request: &Request) {
+        let reference = sample_logits(full, request.temperature, request.top_k, request.top_p, request.min_p, request.seed, request.position);
         assert_eq!(decision.token, reference.token, "{request:?}: {decision:?}");
-        assert_eq!(decision.token, request.reference(&full));
+        assert_eq!(decision.token, request.reference(full));
         assert!(
             decision.logprob.0 <= reference.logprob + 1e-5 && reference.logprob <= decision.logprob.1 + 1e-5,
             "{request:?}: log-probability {} outside {:?}",
@@ -524,7 +547,7 @@ mod tests {
             decision.logprob
         );
         if request.temperature > 0.0 {
-            let kept = reference_kept(&full, request);
+            let kept = reference_kept(full, request);
             assert!(decision.kept.0 <= kept && kept <= decision.kept.1, "{request:?}: the sampler keeps {kept}, the decision says {:?}", decision.kept);
             if decision.proof == Some(Proof::Set) {
                 assert_eq!(decision.kept, (kept, kept));
@@ -533,6 +556,13 @@ mod tests {
             assert_eq!((decision.proof, decision.kept), (Some(Proof::Top1), (1, 1)));
             assert!(decision.margin() > 0.0);
         }
+    }
+
+    /// Checks one decision against the full head and returns it.
+    fn check(two: &TwoStageHead<'_>, head: &ExactHead, h: &[f32], request: &Request) -> Decision {
+        let full = head.logits(h);
+        let decision = two.step(h, request).unwrap();
+        agrees(&decision, &full, request);
         // With the full logits handed in, the same decision.
         assert_eq!(two.decide_with(&two.screen(h).unwrap(), request, Some(&full)).unwrap(), decision);
         decision
@@ -585,6 +615,10 @@ mod tests {
             // Radius 0: the normalizer is known, so some rung certifies.
             let decision = check(&two, &head, &h, &request);
             assert!(!decision.fallback(), "{request:?} fell back on exact intervals");
+            if request.top_k == 0 && request.min_p == 0.0 && request.top_p == 1.0 {
+                // Nothing is cut: the draw is from the normalizer, with the rows left out, not from the safe prefix alone.
+                assert!(decision.logprob.1 - decision.logprob.0 < 1e-5, "{request:?}: {:?}", decision.logprob);
+            }
             // With every row rescored the kept set is proven too.
             let decision = check(&whole, &head, &h, &request);
             let want = if request.temperature == 0.0 { Proof::Top1 } else { Proof::Set };
@@ -760,6 +794,141 @@ mod tests {
             let decision = check(&two, &head, &h, &request);
             assert!(decision.fallback() && decision.theta == f32::INFINITY, "{request:?}: {decision:?}");
         }
+    }
+
+    #[test]
+    fn a_joint_radius_proves_more_and_never_less() {
+        // The rows left out have to weigh something, or there is nothing to bound: these are the regimes of
+        // the benchmark, their peak lowered by ln 64 because 2,048 rows weigh 64 times less than its 131,072.
+        let vocab = 2_048;
+        let synth = SynthHead::generate(HeadSpec::new(vocab, 512)).unwrap();
+        let head = &synth.head;
+        let fewer = (131_072.0 / vocab as f32).ln();
+        let regimes = [ContextSpec::peaked(), ContextSpec::typical(), ContextSpec::flat()].map(|spec| ContextSpec { peak: spec.peak - fewer, ..spec });
+        let ladder = [16, 64, 256];
+        let rung = |d: &Decision| if d.fallback() { ladder.len() } else { ladder.iter().position(|&m| m == d.rescored).unwrap() };
+        let (mut alone_fell_back, mut together_fell_back, mut earlier, mut sets) = (0, 0, 0, [0, 0]);
+        for bits in [5, 6, 8] {
+            let rows_alone = QuantizedScreen::uniform(head, bits).unwrap();
+            let with_joint = rows_alone.clone().with_joint_radius(head).unwrap();
+            let heads = [&rows_alone, &with_joint].map(|screen| TwoStageHead::new(head, screen).unwrap().with_ladder(&ladder).unwrap());
+            for seed in 0..18u64 {
+                let regime = seed as usize % 3;
+                let h = synth.context(&regimes[regime], seed).unwrap().h;
+                let full = head.logits(&h);
+                let steps = [0, 1].map(|i| heads[i].screen(&h).unwrap());
+                assert!(steps[0].joint_radius() == f64::INFINITY && steps[1].joint_radius().is_finite());
+                for request in (0..4).flat_map(|k| requests(50 * seed + k)) {
+                    let [alone, together] = [0, 1].map(|i| heads[i].decide_with(&steps[i], &request, Some(&full)).unwrap());
+                    agrees(&alone, &full, &request);
+                    agrees(&together, &full, &request);
+                    assert!(rung(&together) <= rung(&alone), "{request:?}: {together:?} with the joint radius, {alone:?} without");
+                    if rung(&together) == rung(&alone) {
+                        // The same candidates: every bound is at least as tight.
+                        assert!(together.kept.0 >= alone.kept.0 && together.kept.1 <= alone.kept.1, "{together:?} {alone:?}");
+                        assert!(together.logprob.0 >= alone.logprob.0 && together.logprob.1 <= alone.logprob.1);
+                        assert!(alone.proof != Some(Proof::Set) || together.proof == alone.proof);
+                    }
+                    if request.temperature == 0.0 {
+                        assert_eq!(together, alone, "the argmax does not depend on it");
+                    }
+                    // What a flat context lacks is the order of its candidates, where one wrong row is enough:
+                    // no joint radius helps with that. The other two lack the normalizer.
+                    if regime == 2 {
+                        continue;
+                    }
+                    alone_fell_back += alone.fallback() as u32;
+                    together_fell_back += together.fallback() as u32;
+                    earlier += (rung(&together) < rung(&alone)) as u32;
+                    sets[0] += (alone.proof == Some(Proof::Set)) as u32;
+                    sets[1] += (together.proof == Some(Proof::Set)) as u32;
+                }
+            }
+        }
+        // And it does: fewer steps for the full head, others at an earlier rung, more sets proven.
+        assert!(together_fell_back * 3 < alone_fell_back * 2, "{together_fell_back} full passes with the joint radius, {alone_fell_back} without");
+        assert!(earlier > 100 && sets[1] > sets[0], "{earlier} steps certified earlier, sets {sets:?}");
+    }
+
+    /// A screen that says something else about its joint radius than it knows.
+    struct Claims<'s>(&'s QuantizedScreen, fn(f64) -> f64);
+
+    impl Screen for Claims<'_> {
+        fn vocab(&self) -> usize {
+            self.0.vocab()
+        }
+        fn dim(&self) -> usize {
+            self.0.dim()
+        }
+        fn name(&self) -> String {
+            format!("{} with another joint radius", self.0.name())
+        }
+        fn bytes_per_step(&self) -> u64 {
+            self.0.bytes_per_step()
+        }
+        fn bounds(&self, h: &[f64], score: &mut [f64], radius: &mut [f64]) {
+            self.0.bounds(h, score, radius)
+        }
+        fn joint_radius(&self, h: &[f64]) -> f64 {
+            self.1(self.0.joint_radius(h))
+        }
+    }
+
+    #[test]
+    fn a_false_joint_radius_proves_false_draws() {
+        // A screen that is off by the same 1.5 logits on every row: a vocabulary of errors that no
+        // rescored candidate tells anything about, and the worst there is for the normalizer.
+        let (vocab, dim) = (800, 64);
+        let (head, h) = context(91, vocab, dim, 2, 9.0);
+        let energy: f32 = h.iter().map(|v| v * v).sum();
+        let decoded: Vec<f32> = head.values().chunks_exact(dim).flat_map(|row| row.iter().zip(&h).map(|(w, x)| w - 1.5 * x / energy)).collect();
+        let screen = QuantizedScreen::from_decoded(&head, 0..vocab, decoded, 0, "off by 1.5").unwrap().with_joint_radius(&head).unwrap();
+        let run = |claim: fn(f64) -> f64| {
+            let screen = Claims(&screen, claim);
+            let two = TwoStageHead::new(&head, &screen).unwrap().with_ladder(&[32]).unwrap();
+            let screened = two.screen(&h).unwrap();
+            let full = head.logits(&h);
+            let (mut proven, mut wrong) = (0, 0);
+            for position in 0..400 {
+                let request = Request::nucleus(1.0, 1.0, 5, position);
+                let decision = two.decide_with(&screened, &request, Some(&full)).unwrap();
+                proven += !decision.fallback() as u32;
+                wrong += (decision.token != request.reference(&full)) as u32;
+            }
+            (proven, wrong)
+        };
+        // All errors point the same way: the true joint radius is reached, and allows what the radii allow.
+        let (honest, alone) = (run(|joint| joint), run(|_| f64::INFINITY));
+        assert!(honest.1 == 0 && alone.1 == 0 && honest.0 >= alone.0 && honest.0 > 20, "{honest:?} proven and wrong, {alone:?} without");
+        // A hundredth of it proves nearly every draw, and not all of them are right.
+        let false_one = run(|joint| joint / 100.0);
+        assert!(false_one.0 > honest.0 && false_one.1 > 10, "{false_one:?} proven and wrong");
+        // What is no bound is not used as one.
+        for claim in [|_| f64::NAN, |_| -1.0, |_| f64::NEG_INFINITY] {
+            assert_eq!(run(claim), alone);
+        }
+    }
+
+    #[test]
+    fn temperatures_at_the_ends_of_their_range_and_a_hidden_vector_of_zeros() {
+        let (head, h) = context(95, 700, 32, 3, 40.0);
+        let screen = QuantizedScreen::uniform(&head, 8).unwrap().with_joint_radius(&head).unwrap();
+        let two = TwoStageHead::new(&head, &screen).unwrap().with_ladder(&[8, 64]).unwrap();
+        let zeros = vec![0.0; 32];
+        for temperature in [f32::from_bits(1), 1e-38, 1e-30, 1e-6, 0.01, 100.0, 1e30, f32::MAX] {
+            for (k, &(top_p, top_k, min_p)) in [(1.0, 0, 0.0), (0.9, 0, 0.0), (1.0, 3, 0.0), (1.0, 0, 0.5)].iter().enumerate() {
+                let request = Request { temperature, top_k, top_p, min_p, seed: 3, position: k as u64 };
+                check(&two, &head, &h, &request);
+                // Every logit is 0 and every radius too: no row is above the ones left out.
+                assert!(check(&two, &head, &zeros, &request).fallback(), "{request:?}");
+            }
+        }
+        // A temperature so low that the quotients overflow leaves no weight that is a number, and no proof.
+        let request = Request::nucleus(f32::from_bits(1), 1.0, 3, 0);
+        assert!(two.step(&h, &request).unwrap().fallback());
+        // Just above that range sampling is the argmax, and is proven.
+        let cold = two.step(&h, &Request::nucleus(1e-6, 1.0, 3, 0)).unwrap();
+        assert_eq!((cold.token, cold.fallback()), (two.step(&h, &Request::greedy()).unwrap().token, false));
     }
 
     #[test]

@@ -34,7 +34,7 @@ Three notes on names, because the task statement behind this work and the reposi
 
 | Built | Where | Checked by |
 |---|---|---|
-| A two-stage LM head with a certificate: screens with proven radii, exact rescore, proof of the argmax and of the sampled token, full-vocabulary fallback | `crates/sparkplug-shortlist` (new) | 33 unit tests, 3 integration tests, `benches/shortlist.rs` |
+| A two-stage LM head with a certificate: screens with proven radii, exact rescore, proof of the argmax and of the sampled token, full-vocabulary fallback | `crates/sparkplug-shortlist` (new) | 48 unit tests, 3 integration tests, `benches/shortlist.rs` |
 | A GB10 estimator for an LM head: FP16, INT8, INT4-g32, today's K13, two-stage | `sparkplug_shortlist::estimator` | tests against [SPEC.md](SPEC.md) §4.2 and §4.3 |
 | Hybrid recipes: a quarter-bit ladder from 1.5 bits up, a knapsack allocator with a bound, a step simulation for one and two Sparks | `sparkplug_exl3::recipe`, split records in `matrix.rs`, TP = 2 in `budget.rs` | 45 tests, `benches/recipes.rs` |
 
@@ -46,7 +46,7 @@ Three notes on names, because the task statement behind this work and the reposi
    [262,144, 3,072], 9,691 of them certified, **0 different from the reference sampler**
    `[MEASURED: synthetic]`. That run predates the integration with main, whose 5b86c77 changed what
    `top_p` is measured against (§2.5); it was not repeated. The certificate follows the new rule, and its
-   33 unit and 3 integration tests pass against today's sampler.
+   48 unit and 3 integration tests pass against today's sampler.
 2. **One number decides whether a screen certifies**: its relative row error `‖w − q‖ / ‖w‖` against the
    *tolerated error* of the step, `(top logit − best logit left out) / (‖w‖ · gauge)`. For rows of one
    norm that is a difference of two cosines. The rule predicts every cell of the hit-rate table (§2.8).
@@ -139,6 +139,19 @@ The bound is loose by design. The error a quantized row really makes on a hidden
 aligned with it is about `‖w − q‖ · ‖h‖ / √dim`: the radius is `√3072 ≈ 55` times larger. That factor is
 the price of a proof, and it is why a certified screen needs more bits than a tuned one.
 
+**The joint radius.** The radii bound the rows one by one: any row may be off by its whole radius. All rows
+at once cannot be, for `‖(W − Q) h‖₂ ≤ σ(W − Q) · ‖h‖`, with the largest singular value in place of the norm
+of a row. That is one more number per screen, made from the head by `with_joint_radius` at the price of
+`V · dim² / 2` multiply-adds, once, and it adds no byte to a step. The low-rank screen has one per term, with
+the gauges above, and tiers add theirs in squares. For random errors it is a budget that pays the whole
+radius of about `(1 + √(V / dim))² ≈ 57` of 131,072 rows `[ESTIMATE]`. It does nothing for the argmax, where
+one wrong row is enough. It is for sums over the rows left out (§2.5).
+
+The number has to be proven like any other. Power iteration approaches `σ` from below, so it proves nothing.
+[`spectral.rs`](../crates/sparkplug-shortlist/src/spectral.rs) tests bounds instead: if `μ·I − EᵀE` has a
+Cholesky factorization, no singular value of `E` is above `√μ`, but for a rounding error with a bound of its
+own.
+
 ### 2.3 The arithmetic
 
 [`fp.rs`](../crates/sparkplug-shortlist/src/fp.rs). A logit is `(S as f32)`, where `S` is a dot product in
@@ -214,6 +227,14 @@ left out bound it: `Z ∈ [rescored + Σ exp(lower), rescored + Σ exp(upper)]`.
 the safe candidates, `W₁` is the weight of the safe candidates up to it, and the rows left out do not
 enter at all.
 
+A screen with a joint radius `J` (§2.2) gives a second bound of what the rows left out weigh, and the
+certificate takes the tighter one at either end
+([`tail.rs`](../crates/sparkplug-shortlist/src/tail.rs)). The errors `x_i` of their scores satisfy
+`Σ x_i² ≤ J²` besides `|x_i| ≤ radius_i`. From above, `eᵗ ≤ 1 + t + φ·t²` for every error `t = x_i / T` within
+its radius, and a price for the budget `J²` splits the sum into its rows; every price gives a bound, and a
+bisection finds a good one. From below, with the weights `ω` at the scores and their sum `A`, the rows weigh
+at least `A · exp(−(J / T) · ‖ω‖ / A)`, by Jensen's inequality and Cauchy–Schwarz.
+
 - `min_p` does not involve `Z`: a row is kept when its weight is at least `min_p`. The cut is proven when
   it falls inside the safe candidates, or when `θ` itself is below the floor. That asks for the argmax
   condition with the gap shortened by `T · ln(1 / min_p)`: 3.9 logits at `min_p` 0.02, 5.3 at the 0.005 of
@@ -237,15 +258,18 @@ others. The certificate only decides how many bytes a step costs.
 
 What checks it:
 
-- **Unit tests** (33): the dot product and the rounding directions; every screen's bound on every row,
-  including a basis that is not orthonormal; the Q2 code against the figures of its format; the
+- **Unit tests** (48): the dot product and the rounding directions; every screen's bound on every row,
+  including a basis that is not orthonormal; the joint radius against the hidden vector that is worst for
+  all rows together, and the bound it gives of the rows left out against errors chosen to move their weight
+  as far as both radii allow; the Q2 code against the figures of its format; the
   certificate against the reference sampler on small heads, with ties, a vocabulary smaller than a rung,
   rows whose bound is not a number (candidates before any other) and a step screened for a shorter
   ladder (refused).
 - **A negative control** among them: a hidden vector built along the quantization error of one row, so
   that the row with the highest logit has one of the lowest scores. The certified head returns it. The
   margin rule on the same scores returns another token, and so does a certificate fed radii fifty times
-  too small: the proof is exactly as good as the radii.
+  too small: the proof is exactly as good as the radii. A joint radius a hundred times too small proves
+  draws that are not the sampler's.
 - **`tests/lossless.rs`** (3): 14 screens × 6 regimes × 5 contexts × 8 requests on a head of [2,048, 512]:
   every interval holds its logit, `enough ≤ needed`, the token and the bounds of log-probability and kept
   count agree with the sampler (`sample_logits`, and `kept_candidates` with its cuts), an exact screen
@@ -459,7 +483,8 @@ and with `top_p` alone or nothing cut the weight it is measured against is still
   1.5 % of the top token together (131,072 logits of σ 2, 18 below the top), but their bound is that
   weight times `exp(±radius)`: a factor of 36 either way at 6 bits. The drawn token is still proven on
   most peaked steps, because most draws land on tokens the uncertainty does not reach; the nucleus itself
-  is proven almost never, even at 8 bits.
+  is proven almost never, even at 8 bits. These are the rates of the radii alone: the benchmark builds its
+  screens without the joint radius, which is for this case (§2.5).
 - At 262,144 rows the pattern is the same and the rates are lower: 6 bits prove the draw of `top_p` 0.9
   on 59 % and 38 % of the peaked and typical steps instead of 83 % and 58 %.
 
@@ -574,12 +599,12 @@ How to read it:
   small against the radii above, but it has to be derived for the kernel as written.
 - **Frequency tiers need frequency order.** `TieredScreen` takes ranges of rows. A real vocabulary is not
   sorted by frequency, so tiers mean a row permutation in the artifact or a tier per tile.
+- **Built, and not in the tables above**: the joint radius (§2.2, §2.5), which came after the measurements.
+  A unit test holds it to its purpose on a head of [2,048, 512]: in peaked and typical contexts with the
+  tail of 131,072 rows, fewer than two thirds as many steps need the full pass, and none needs it that did
+  not before.
 - **Not built, in the order they look worth building**: the threshold variant of §2.4; a trellis rest
-  beside a basis (4.3 bpw where the 5-bit rest needs 5.2 `[ESTIMATE]`); a joint bound for the normalizer.
-  The per-row radii let every row be wrong by a full radius at once. `‖(W − Q) h‖₂ ≤ σ_max(W − Q) · ‖h‖`
-  does not: for a random error matrix at most about `(1 + √(V / dim))² ≈ 57` of 131,072 rows can be
-  `[ESTIMATE]`. That is what the `top_p` certificate lacks. It does nothing for the argmax, where one
-  wrong row is enough.
+  beside a basis (4.3 bpw where the 5-bit rest needs 5.2 `[ESTIMATE]`).
 
 ## 3. Hybrid recipes at 1.75 to 2.0 bits
 
@@ -793,6 +818,7 @@ it would need:
 |---|---|
 | **Radius** | A bound of `\|exact logit − screen score\|` for one vocabulary row and one final hidden vector: stored norms of what the screen leaves out of the row, times gauges. |
 | **Gauge** | A norm of the final hidden vector a radius is multiplied by, computed once per step: `‖h‖`, or the norm of `h` outside a basis. |
+| **Joint radius** | A bound of the Euclidean norm of `exact logit − screen score` over all vocabulary rows together: the largest singular value of what the screen leaves out of the head, times a gauge. |
 | **Certificate** | The proof that a step's token is the token of the full head: at temperature 0 a rescored candidate above every upper bound left out; when sampling, the same with a bound of the weight `top_p` is measured against (the normalizer when neither `min_p` nor `top_k` cuts). |
 | **Certified step** | A step whose certificate held. Its opposite is a step decided by the full pass. |
 | **Hit rate** | The share of steps that are certified. |
