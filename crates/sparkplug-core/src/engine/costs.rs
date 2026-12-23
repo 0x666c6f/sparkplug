@@ -241,7 +241,7 @@ pub struct CostLine {
 }
 
 impl Default for CostLine {
-    /// A line through steps of 1 to 8 slots at K = 0 to 7, timed on a GB10 with the stock artifact and the
+    /// A line through steps of 1 to 8 slots at K = 0 to 7, timed on a GB10 with the default recipe's artifact and the
     /// kernels of 7a314ff (ADR-003 has the table). It misses none of them by more than 3 % `[ESTIMATE]`.
     fn default() -> Self {
         CostLine { pass_ms: 12.7, row_ms: 1.3, batch_ms: 2.7, entry_ms: 0.09, draft_ms: 0.85, draft_entry_ms: 0.11 }
@@ -325,7 +325,7 @@ const SHAPES: [Shape; 44] = [
     (8, 3, 43.16, 43.38, &[45.35, 47.14]),
 ];
 
-/// `(slots, K, ms)`: steps timed on a GB10 with the stock artifact and the MTP drafter. One slot at K = 2, 3,
+/// `(slots, K, ms)`: steps timed on a GB10 with the default recipe's artifact and the MTP drafter. One slot at K = 2, 3,
 /// 4, 5 and 7: `[MEASURED: M2_NOTES §12, 2026-12-22]`, kernels of 3a718e6; at K = 0: `[MEASURED: G-D0]`. Four and
 /// eight slots: `[MEASURED: ADR-003]`, kernels of 7a314ff.
 const TIMED: [(usize, usize, f64); 9] =

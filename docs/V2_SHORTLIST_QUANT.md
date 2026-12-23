@@ -849,7 +849,7 @@ heads the property test of §2.6 draws, 2,000 by default.
 | Decisions that differ from the reference sampler, 131,072 rows, 64 contexts per regime | 0 of 34,560 |
 | The same at 262,144 rows, 32 contexts per regime | 0 of 17,280 |
 
-**2026-12-23:** the first command now has 136 tests: 65 unit and 4 integration tests in `sparkplug-exl3`, 63 and
+**2026-12-23:** the first command now has 201 tests: 114 unit and 13 integration tests in `sparkplug-exl3`, 70 and
 4 in `sparkplug-shortlist`.
 
 ## 5. Proposed glossary entries

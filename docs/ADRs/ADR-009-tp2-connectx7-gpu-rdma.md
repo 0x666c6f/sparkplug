@@ -31,7 +31,7 @@ printed by examples/tp2_report.rs]`:
 - **For eight streams** the engine of e9a437f would gain about 6% over two independent engines, not the 15% that
   gate G-T4 asks for.
 
-`crates/sparkplug-tp` (CPU only; 214 tests, 256 with its feature `rdma`; 2026-12-23: 257 and 308) has the rank views, the exchange
+`crates/sparkplug-tp` (CPU only; 214 tests, 256 with its feature `rdma`; 2026-12-23: 266 and 321) has the rank views, the exchange
 protocol, an RDMA data plane, the fallback logic, and the whole decode step of the engine's tiny fixture on
 two ranks, which emits the engine's tokens, also if the link is cut in the middle of a generation. **No network
 adapter, no GPU kernel and no second Spark has taken part in any of it**, and nothing in the engine depends on
@@ -199,7 +199,9 @@ GPU. Here the writer of a received flag is a network adapter; grill question 3 i
   adapters only]`.
 - `plan(ranks, probe)` gives `Tp2 { devices, data_plane }` or `Tp1(reason)`: `Requested`,
   `VerbsMissing`, `VerbsIncomplete`, `NoRdmaDevice`, `NoConnectX7` (only other adapters, or Soft-RoCE),
-  `UnsupportedWorld`.
+  `UnsupportedWorld`. (2026-12-23: the `data_plane` of `plan` is the host proxy, whatever NCCL the probe found.
+  `plan_measured` takes a measurement of both data planes and gives the doorbell to the device only if NCCL offers
+  it and it measured faster. No such measurement exists.)
 - Proposed flags: `--tp 2 --tp-peer ADDR`; `--tp-strict` turns every fallback at start into an error.
 
 **Fallback to TP = 1.**

@@ -81,7 +81,8 @@ unit Gaussian, sequences of 256, tail-biting, 196,608 weights]`:
   first, **wrapping at the end**: the bit stream is tail-biting, so no bits are spent on a start state.
 - Its value is `3INST(state)`: `x = state · 89226354 + 64248484` (mod 2³²), `y = (x & 0x8FFF8FFF) xor
   0x3B603B60`, value = `FP16(low half of y) + FP16(high half of y)`. No table. The four golden values
-  of the test `the_codes_are_pinned` define it.
+  of the test `the_codes_are_pinned` define it. (2026-12-23: `tests/reference_bit_streams.rs` holds every state of
+  both codes as well, `the_codes_are_pinned_state_by_state`.)
 - Decoded weight = `3INST(state) · sub_scale · row_scale`, the two scales FP16, in that order, in FP32.
 - `L` and the code are fields of a record's directory entry (below), so an artifact encoded at `L` = 14 is
   valid.
@@ -219,7 +220,9 @@ Nothing else in this family is built without one of those two reasons.
   20.4.
 - `crates/sparkplug-exl3` is the reference: a device encoder is correct when it reproduces its bit streams
   (`tests/reference_bit_streams.rs` pins eight and a record), a device kernel when it reproduces its decoded
-  values, rounded to FP16 where the tensor cores take them.
+  values, rounded to FP16 where the tensor cores take them. (2026-12-23: the file also pins both codes state by
+  state, every rate from 1.0 to 8.0 bits with both codes, both ways to close a trellis, and a whole tensor with
+  its directory and its decoded weights.)
 - Unverified: everything about real experts (their statistics after rotation, the effect of dropping the
   per-64 scales, output error without LDLQ) and the decode rate of the hash on a GB10.
 

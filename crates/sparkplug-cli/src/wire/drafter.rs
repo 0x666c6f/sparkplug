@@ -56,7 +56,7 @@ pub struct DraftArgs {
     /// What the steps take on this machine, for `--k-policy auto`: a JSON file of them, as `tools/step_sim
     /// --json` writes it, or a line through them in ms, any of `pass`, `row`, `batch`, `entry`, `draft` and
     /// `draft-entry` (ADR-003), as `row=1.6,pass=10.9`, where the others are a GB10's. Default: the steps of a
-    /// GB10 with the stock artifact.
+    /// GB10 with the default recipe's artifact.
     #[arg(long, env = "SPARKPLUG_STEP_COSTS", value_name = "FILE|NAME=MS,…", value_parser = StepCostsArg::parse)]
     pub step_costs: Option<StepCostsArg>,
     /// Who drafts: `mtp`, the model's own drafter, or `hybrid`, beside it the text a request has seen so far:

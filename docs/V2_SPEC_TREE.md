@@ -205,9 +205,11 @@ where even a chain accepted whole falls short.
 - **The ninth row opens a second pass** of the kernels as designed: 8,353.1 MB, 964 launches, 39.53 ms. No
   acceptance pays for that. K = 7 is the ceiling until a kernel set takes 16 rows of a window per launch and
   the control block names as many (§2.3).
-- TP = 2 as [ADR-009](ADRs/ADR-009-tp2-connectx7-gpu-rdma.md) counts it (`StepModel::tp2_step_ms`): a
+- TP = 2 as [ADR-009](ADRs/ADR-009-tp2-connectx7-gpu-rdma.md) first counted it (`StepModel::tp2_step_ms`): a
   rank streams half of what is split and all of what is duplicated, and every row adds 971,264 B to the
-  exchanges of a step.
+  exchanges of a step. Every TP = 2 figure of this document is counted that way. ADR-009 as revised counts a
+  rank's bytes in whole 128-byte lines and its waits on one time axis: with the launch order of TP = 1 it has
+  12.31 ms for the step of three rows that has 12.18 ms here `[ESTIMATE]`.
 
 ### 2.2 What a row costs
 
@@ -1618,10 +1620,10 @@ drafter of version 1 on the tokens no lookup draft covered.
 
 **Synthetic sequences** (`replay::synth`), K at most 7. "Fixed" drafts 7 tokens whenever the suffix has
 a match; "Economic" cuts the chain where the calibrated confidences stop paying for rows. "With MTP"
-runs steps of the MTP drafter (2.054 tokens in 19.31 ms, or 12.18 ms at TP = 2) on the tokens no
-lookup draft covered, assuming it does as well there as on average. It is a range: the lower figure
-charges every step with lookup drafts one draft step (0.85 ms, or 0.53 ms at TP = 2) for the KV rows
-of the MTP block, the bound of §7.1; the upper figure charges nothing.
+runs steps of the MTP drafter (2.054 tokens in 19.31 ms, or 12.18 ms at TP = 2 as ADR-009 first counted
+it, §2.1) on the tokens no lookup draft covered, assuming it does as well there as on average. It is a
+range: the lower figure charges every step with lookup drafts one draft step (0.85 ms, or 0.53 ms at
+TP = 2) for the KV rows of the MTP block, the bound of §7.1; the upper figure charges nothing.
 
 | Sequence | Policy | Steps | mean_a | Acceptance rate | Steps with a lookup draft | Rows per step | tok/s, lookup alone | tok/s, with MTP |
 |---|---|---:|---:|---:|---:|---:|---:|---:|

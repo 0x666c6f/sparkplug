@@ -44,6 +44,10 @@ a previous one.
 
 - **Arenas, not pages.** Position `p` of KV layer `l` lives at a fixed offset; rollback and truncation
   are a length. A 131,072-token slot is 778,567,680 B; a 524,288-token slot 3,114,270,720 B `[TOOL]`.
+  (2026-12-23: [ADR-017](ADR-017-shared-paged-kv-pool.md) proposes one pool of pages that all slots share and would
+  supersede this sentence. It is proposed, and nothing of it runs in the engine: #122 brought its allocator and
+  K11 and K12 for the CPU that read through a page table, beside today's path. This sentence stands until the
+  gates of that ADR are met.)
 - **Retention.** Tail: 2 per slot, never evicted while the slot lives. Turn: last 8 turns per slot.
   Anchor: every 4,096 tokens. One budget (default 4 GiB, 151 checkpoints `[ESTIMATE: 2³² ÷ 28,409,856]`);
   eviction begins with the least recently used slot, and there with turn checkpoints, then anchors, the finest
