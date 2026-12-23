@@ -356,7 +356,11 @@ impl Config {
             arch,
             vocab: positive(&p, "vocab_size")?,
             dim: positive(&p, "dim")?,
-            norm_eps: p.need_num("norm_eps")?,
+            // What a norm adds under its root: one that is not above 0 is no model's, whoever wrote the file.
+            norm_eps: match p.factor("norm_eps")? {
+                Some(eps) => eps,
+                None => p.need_num("norm_eps")?,
+            },
             max_position: positive(&p, "max_position_embeddings")?,
             bos: p.int("bos_token_id")?,
             eos: ints(&p, "eos_token_ids")?,

@@ -1065,3 +1065,47 @@ fn an_artifact_whose_parameters_overflow_is_refused_on_open() {
         assert_eq!(verify(&p, None).map(|_| ()), Err(e));
     }
 }
+
+/// A norm that adds nothing under its root, and a context of no token: no converter writes such parameters, and in
+/// an artifact nobody looked at them before a runtime did, so that `verify` and the serving path called a file
+/// whole that no program serves. The parameters of a dense and of a Qwen4 MoE model are the canonical ones.
+#[test]
+fn an_artifact_whose_parameters_describe_no_model_is_refused_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let dense = fixture::dense::build_artifact(dir.path(), 7, fixture::dense::Variant::NATIVE).unwrap().1.output;
+    let qwen4 = fixture::qwen4::build_artifact(dir.path(), 7, RecipeId::FP8).unwrap().1.output;
+    // What FP32 takes for 0 or for infinite is as little a number to add or to divide by.
+    let no_factor = [json!(0), json!(0.0), json!(-1e-6), json!(1e-60), json!(1e300)];
+    let mut cases: Vec<(&Path, &str, Value, &str)> = vec![(&dense, "/max_position_embeddings", json!(0), "a context of 0 tokens")];
+    for artifact in [&dense, &qwen4] {
+        cases.extend(no_factor.iter().map(|x| (artifact.as_path(), "/norm_eps", x.clone(), "`norm_eps` is ")));
+    }
+    for (artifact, at, value, says) in cases {
+        let good = Unsealed::read(artifact).unwrap();
+        let i = good.sections.iter().position(|s| s.kind() == Some(SectionKind::MetaParams)).unwrap();
+        let old = &good.sections[i];
+        let mut params: Value = serde_json::from_slice(&good.bytes[old.offset as usize..end(old) as usize]).unwrap();
+        *params.pointer_mut(at).unwrap_or_else(|| panic!("no {at}")) = value.clone();
+        let blob = serde_json::to_vec_pretty(&params).unwrap();
+        let mut u = good.clone();
+        assert!(old.offset + blob.len() as u64 <= good.sections[i + 1].offset, "there is room on its last page");
+        u.bytes[old.offset as usize..][..blob.len()].copy_from_slice(&blob);
+        u.sections[i].bytes = blob.len() as u64;
+        let p = write(dir.path(), &u.seal());
+        let what = format!("{}, {at} {value}", artifact.display());
+        let e = MmapStore::open(&p, ResidencyPolicy::Auto).map(|_| ()).expect_err(&what);
+        assert!(matches!(&e, FormatError::Invalid(m) if m.contains("params.json: ") && m.contains(says)), "{what}: {e}");
+        assert_eq!(verify(&p, None).map(|_| ()), Err(e), "{what}");
+    }
+    // The files as they were converted, and a dense one that leaves both numbers to their defaults.
+    for artifact in [&dense, &qwen4] {
+        MmapStore::open(artifact, ResidencyPolicy::Auto).unwrap();
+        verify(artifact, None).unwrap();
+    }
+    let mut params = serde_json::from_str::<Value>(&fixture::dense::params_json(fixture::dense::Variant::NATIVE)).unwrap();
+    let Some(file) = params.as_object_mut() else { unreachable!() };
+    file.remove("norm_eps");
+    file.remove("max_position_embeddings");
+    let dims = Dims::from_params(params.to_string().as_bytes()).unwrap();
+    assert_eq!(dims.dense.unwrap().norm_eps, 1e-5);
+}
