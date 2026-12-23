@@ -656,6 +656,45 @@ fn conversations(n: usize, tokens: u32) -> Vec<GenerateRequest> {
     (0..n).map(|i| fixed(&r.prompt(&format!("{i}: conversation number {i}")), tokens)).collect()
 }
 
+/// The first drafts have identical acceptance history. Only automatic K prices their scores.
+#[test]
+fn confidence_changes_auto_depth_but_never_fixed_windows_or_tokens() {
+    use sparkplug_core::backend::{SpkStepCtl, SPK_M2_HEAD_DRAFT};
+    use sparkplug_core::testing::AfterLaunch;
+
+    let request = conversations(1, 18).pop().unwrap();
+    let want = emitted_tokens(&k0().run(request.clone()));
+    let run = |k_policy, k: Option<u8>, score: f32| {
+        let auto = k_policy != KPolicy::Fixed && k.is_none();
+        let after: AfterLaunch = Box::new(move |call, backend| {
+            let KernelCall::HeadScreen(a) = call else { return };
+            if a.reserved != SPK_M2_HEAD_DRAFT {
+                return;
+            }
+            let (addr, j) = a.draft_control().unwrap().unwrap();
+            let mut bytes = [0; SpkStepCtl::BYTES];
+            backend.read(addr, &mut bytes).unwrap();
+            let mut ctl = SpkStepCtl::from_bytes(&bytes);
+            assert_eq!(ctl.draft_confidence[j] > 0.0, auto);
+            // Even a backend that writes scores unconditionally cannot change a fixed plan.
+            ctl.draft_confidence[j] = score;
+            backend.write(addr, &ctl.to_bytes()).unwrap();
+        });
+        let r = rig_with(RigOptions { default_k: 2, k_policy, after: Some(after), ..Default::default() });
+        let events = r.run(GenerateRequest { k, ..request.clone() });
+        assert_eq!(emitted_tokens(&events), want);
+        verified(&r).into_values().next().unwrap()
+    };
+    let traces = |policy, k| [0.0, 0.01, 0.99].map(|p| run(policy, k, p));
+    let [_, low, high] = traces(KPolicy::default(), None);
+    assert_eq!((low[0], high[0]), (0, 2));
+    for (policy, k) in [(KPolicy::Fixed, None), (KPolicy::default(), Some(2))] {
+        let [baseline, low, high] = traces(policy, k);
+        assert_eq!(baseline, low);
+        assert_eq!(baseline, high);
+    }
+}
+
 /// X-19 (ADR-003): a request that names no K has as many drafts as pay, up to `default_k`. Eight slots
 /// start with one; where the drafter turns out to be always right they get two, and where it is
 /// always wrong none, but for a probe's, of which it is not known yet that they never pay. The tokens are those of

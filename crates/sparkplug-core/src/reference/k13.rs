@@ -200,6 +200,7 @@ pub fn draft_screen(m: &mut Mem, a: &SpkHeadArgs) -> Result<(), BackendError> {
     if a.x == 0 || a.approx == 0 || a.cand_ids == 0 || a.cand_logits == 0 || a.argmax_out == 0 {
         return invalid("draft head screen: needs x, the approx scratch, the candidate buffers and an output");
     }
+    let output = a.draft_control()?;
     let w = int4_decode(&m.read(a.head.dev, head_bytes as usize)?, v, d);
     // The Q2 copy is a table of the program: decoded once while it is read-only, as the LM head's.
     let (codes, params) = (a.q2_codes, a.q2_params);
@@ -218,13 +219,21 @@ pub fn draft_screen(m: &mut Mem, a: &SpkHeadArgs) -> Result<(), BackendError> {
         let (_, mut ids) = select(&approx, a.margin, cap);
         let exact: Vec<f32> = ids.iter().map(|&i| exact_logit(&w, i as usize, &x)).collect();
         fault |= ids.is_empty() || exact.iter().any(|l| !l.is_finite());
-        let token = match ids.is_empty() {
-            true => SPK_NO_DRAFT,
-            false => {
-                let id = ids[pick(&exact)];
-                shortlist.as_ref().map_or(id, |s| s[id as usize])
+        let best = (!ids.is_empty()).then(|| pick(&exact));
+        let token = best.map_or(SPK_NO_DRAFT, |i| {
+            let id = ids[i];
+            shortlist.as_ref().map_or(id, |s| s[id as usize])
+        });
+        if let Some((addr, j)) = output {
+            let mut ctl = read_ctl(m, addr)?;
+            if ctl.flags_in & CTL_IN_DRAFT_CONFIDENCE != 0 {
+                ctl.draft_confidence[j] = best.filter(|_| !fault).map_or(0.0, |i| {
+                    let sum: f32 = exact.iter().map(|x| (x - exact[i]).exp()).sum();
+                    sum.recip()
+                });
+                write_ctl(m, addr, &ctl)?;
             }
-        };
+        }
         m.put_f32(a.cand_logits + (r * cap * 4) as u64, &exact)?;
         if ids.len() < cap {
             ids.push(SPK_NO_DRAFT);

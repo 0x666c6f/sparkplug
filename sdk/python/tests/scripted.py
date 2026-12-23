@@ -65,7 +65,10 @@ def safetensors(tensors: "dict[str, Matrix]") -> bytes:
 def write_checkpoint(directory: Path, user: Sequence[str], tool: Sequence[str] = (), otherwise: Sequence[str] = (" and", " so on.")) -> None:
     """Writes a checkpoint whose answer to a user is `user`, to the results of tools `tool`, and which
     ends any other text with `otherwise`. Each is a list of pieces that become one token each; a piece
-    with the name of a control token is that token."""
+    with the name of a control token is that token.
+
+    A piece that the server does not let through is left out, and the answer goes on with the next one. Two
+    such pieces in a row are too many: then all tokens are alike to the model, and it says noise of any length."""
     pieces = [b"%c" % b for b in range(256)]  # Every tokenizer has a token per byte.
     # The slots of the embedding: 0 for the tokens that are in no script.
     slots, follows = {}, []

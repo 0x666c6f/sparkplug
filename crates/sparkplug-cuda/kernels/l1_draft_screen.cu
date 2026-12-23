@@ -26,6 +26,7 @@
  *                   arithmetic of the device full head (below).
  *   k_pick          <<<rows, 128>>>   argmax of the n exact logits (argmax.cuh: largest, ties to
  *                   the lower id, a NaN in first place stays), through the shortlist;
+ *                   optional top probability over the exact candidates for each MTP draft;
  *                   NUMERIC_FAULT on a non-finite exact logit or n = 0 (pick SPK_NO_DRAFT).
  *
  * Numerics.
@@ -310,11 +311,20 @@ struct PickP {
   const uint32_t* shortlist;
   SpkStepCtl* ctl;                 /* or NULL: entry m / entry_rows gets NUMERIC_FAULT */
   uint64_t count_stride, cand_stride, out_stride, ctl_stride;
-  uint32_t entry_rows;
+  uint32_t entry_rows, draft_index;
 };
 
+/* Where the top probability of the draft at `out` goes, or NULL. Only the MTP caller supplies a window
+ * index: `out` is that entry of window_ids then, and the fault reporting pointer stays null. To be called
+ * where the value is written: held through the pick, the pointer would cost two registers. */
+__device__ __forceinline__ float* confidence_of(uint32_t* out, uint32_t draft_index) {
+  if (!draft_index) return nullptr;
+  SpkStepCtl* window = (SpkStepCtl*)((uintptr_t)out - offsetof(SpkStepCtl, window_ids) - sizeof(uint32_t) * draft_index);
+  return window->flags_in & SPK_CTL_IN_DRAFT_CONFIDENCE ? &window->draft_confidence[draft_index - 1u] : nullptr;
+}
+
 __global__ void __launch_bounds__(kPickThreads) k_pick(PickP p) {
-  __shared__ Pick red[32];
+  __shared__ Pick red[kPickThreads / 32];
   const uint32_t m = blockIdx.x, tid = threadIdx.x;
   const uint32_t n = *row_at(p.count, p.count_stride, m);
   uint32_t* out = row_at(p.out, p.out_stride, m);
@@ -322,6 +332,7 @@ __global__ void __launch_bounds__(kPickThreads) k_pick(PickP p) {
   if (n == 0u) {
     if (tid == 0) {
       *out = SPK_NO_DRAFT;
+      if (float* confidence = confidence_of(out, p.draft_index)) *confidence = 0.0f;
       if (ctl) atomicOr(&ctl->flags_out, (uint32_t)SPK_CTL_NUMERIC_FAULT);
     }
     return;
@@ -329,9 +340,25 @@ __global__ void __launch_bounds__(kPickThreads) k_pick(PickP p) {
   const float* l = row_at(p.logits, p.cand_stride, m);
   uint32_t bad = 0;
   for (uint32_t i = tid; i < n; i += blockDim.x) bad |= (uint32_t)!isfinite(l[i]);
-  const uint32_t id = block_argmax(l, row_at(p.ids, p.cand_stride, m), n, red);
-  if (tid == 0) *out = p.shortlist ? p.shortlist[id] : id;
   if (bad && ctl) atomicOr(&ctl->flags_out, (uint32_t)SPK_CTL_NUMERIC_FAULT);
+  const Pick best = block_pick(l, row_at(p.ids, p.cand_stride, m), n, red);
+  if (tid == 0) *out = p.shortlist ? p.shortlist[best.id] : best.id;
+  float* confidence = confidence_of(out, p.draft_index);
+  if (!confidence) return;
+
+  // Max-shifted softmax. The winner contributes exactly one, even for extreme logits.
+  // An invalid candidate makes the whole estimate unavailable without changing the pick.
+  __shared__ float sums[kPickThreads / 32];
+  float sum = 0.0f;
+  for (uint32_t i = tid; i < n; i += blockDim.x) sum += expf(l[i] - best.v);
+  for (int o = 16; o > 0; o >>= 1) sum += __shfl_down_sync(0xFFFFFFFFu, sum, o);
+  if ((tid & 31u) == 0) sums[tid >> 5] = sum;
+  const int invalid = __syncthreads_or(bad);
+  if (tid == 0) {
+    float total = 0.0f;
+    for (float partial : sums) total += partial;
+    *confidence = invalid ? 0.0f : 1.0f / total;
+  }
 }
 
 /* ---- launch plans ------------------------------------------------------------------------------ */
@@ -374,6 +401,8 @@ extern "C" SpkStatus spk_m2_draft_head_screen(SpkRt* rt, const SpkHeadArgs* a) {
   const uint32_t entry_rows = a->entry_rows ? a->entry_rows : rows;
   SPK_REQUIRE(rt, rows >= 1 && rows <= (a->entry_rows ? SPK_MAX_ENTRIES : kRows) && rows % entry_rows == 0 && cap >= 1 && cap <= SPK_M2_SCREEN_CAP && a->row_sel == SPK_ROWS_ALL,
               "L1: %u rows (%u per entry), cap %u (1..=%u rows of one entry, cap 1..=%u, all rows)", rows, a->entry_rows, cap, kRows, (uint32_t)SPK_M2_SCREEN_CAP);
+  SPK_REQUIRE(rt, !a->draft_index || (a->draft_index <= 7 && entry_rows == 1 && a->argmax_stride == sizeof(SpkStepCtl)),
+              "L1: draft index requires one window_ids[1..7] output per control block");
   SPK_REQUIRE(rt, a->margin >= 0.0f && isfinite(a->margin), "L1: margin %g", (double)a->margin);
   SPK_REQUIRE(rt, a->x && a->approx && a->cand_ids && a->cand_logits && a->argmax_out, "L1: needs x, the approx scratch, the candidate buffers and an output");
   if (!aligned(a->head.dev, 16) || !aligned(a->q2_codes.dev, 16) || !aligned(a->q2_params.dev, 4) || !aligned(a->x, 4) || !aligned(a->approx, 4) ||
@@ -450,6 +479,7 @@ extern "C" SpkStatus spk_m2_draft_head_screen(SpkRt* rt, const SpkHeadArgs* a) {
   pp.out_stride = a->argmax_stride ? a->argmax_stride : 4u;
   pp.ctl_stride = sizeof(SpkStepCtl);
   pp.entry_rows = entry_rows;
+  pp.draft_index = a->draft_index;
   k_pick<<<rows, kPickThreads, 0, spk_stream(rt)>>>(pp);
   return spk_launched(rt, "L1 pick");
 }

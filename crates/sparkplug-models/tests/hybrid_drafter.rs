@@ -575,7 +575,7 @@ mod shipped {
                 let at = SpkStepCtl::from_bytes(&b).position as usize + 1 + j - start;
                 let good = at >= 350 || (j == 0 && at % 3 == 0);
                 let Some(&t) = truth.get(at) else { return };
-                backend.write(a.argmax_out, &(if good { t } else { (t + 1) % 512 }).to_le_bytes()).unwrap();
+                replace_draft(backend, ctl_at, j, if good { t } else { (t + 1) % 512 });
                 c.lock().unwrap().push((at, j));
             }
             _ => {}
@@ -609,7 +609,7 @@ mod shipped {
                 if let Some(t) = truth.get(from as usize + j) {
                     // One that is wrong is not what `document` has there.
                     let draft = if mtp.right(from, 2) > j { *t } else { (t + 100) % 512 };
-                    backend.write(a.argmax_out, &draft.to_le_bytes()).unwrap();
+                    replace_draft(backend, ctl_at, j, draft);
                 }
             }
             _ => {}

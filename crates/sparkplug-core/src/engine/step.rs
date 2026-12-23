@@ -911,7 +911,8 @@ impl Runner {
         let host = a.sampler.site() == SamplerSite::Host;
         let room = self.room_to_speculate(a.ctl.position);
         let first = a.emitted.is_empty() && a.q.req.prediction.is_empty();
-        let (windows, next) = a.drafting.look(Self::tokens_left(a), room, first);
+        let confidence = (!a.fixed_k).then_some(&a.ctl.draft_confidence);
+        let (windows, next) = a.drafting.look_with_confidence(Self::tokens_left(a), room, first, confidence);
         let class = StepClass { host, screened: a.screened, speculates: a.speculates, room };
         StepEntry { id: a.q.id, class, windows, next, fixed: a.fixed_k, stepped: a.stepped }
     }
