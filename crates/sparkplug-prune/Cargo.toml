@@ -12,7 +12,7 @@ name = "sparkplug-prune"
 path = "src/main.rs"
 
 [dependencies]
-blake3 = { workspace = true }
+blake3 = { workspace = true, features = ["rayon"] }
 clap = { workspace = true }
 crc32c = { workspace = true }
 libc = { workspace = true }

@@ -1,6 +1,9 @@
 //! Where dense expert records come from: a SafeTensors checkpoint, the expert tensors of a
 //! `.splug` artifact, or synthetic fixtures. Every source hands out records in the dense layout
 //! of [`RecordLayout::dense`], so the analyzer and the repacker never see a container format.
+use std::fs::File;
+use std::io::ErrorKind;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use crate::error::{PruneError, Result};
@@ -105,6 +108,16 @@ pub(crate) fn left_out(skipped: &[(String, String)]) -> String {
     }
 }
 
+/// The first bytes of a file. One that ends before them is truncated; any other failure is the disk's.
+pub(crate) fn head_of<const N: usize>(file: &File, path: &Path, what: &str) -> Result<[u8; N]> {
+    let mut head = [0u8; N];
+    match file.read_exact_at(&mut head, 0) {
+        Ok(()) => Ok(head),
+        Err(e) if e.kind() == ErrorKind::UnexpectedEof => Err(PruneError::Truncated(format!("{} is shorter than {what}", path.display()))),
+        Err(e) => Err(PruneError::io(path.display(), e)),
+    }
+}
+
 /// Opens a path as whatever it is: a directory of SafeTensors shards, one shard, or a `.splug`
 /// artifact.
 pub fn open(path: &Path) -> Result<Box<dyn ExpertSource>> {
@@ -112,14 +125,7 @@ pub fn open(path: &Path) -> Result<Box<dyn ExpertSource>> {
     if meta.is_dir() {
         return Ok(Box::new(SafetensorsSource::open(path)?));
     }
-    let mut magic = [0u8; 8];
-    {
-        use std::os::unix::fs::FileExt;
-        let f = std::fs::File::open(path).map_err(|e| PruneError::io(path.display(), e))?;
-        if f.read_exact_at(&mut magic, 0).is_err() {
-            return Err(PruneError::Truncated(format!("{} is shorter than a header", path.display())));
-        }
-    }
+    let magic: [u8; 8] = head_of(&File::open(path).map_err(|e| PruneError::io(path.display(), e))?, path, "a header")?;
     if magic == crate::splug::MAGIC {
         Ok(Box::new(SplugSource::open(path)?))
     } else if magic == crate::mask::MAGIC {
@@ -209,6 +215,19 @@ mod tests {
         assert_eq!(sample_ids(6, None), vec![0, 1, 2, 3, 4, 5]);
         assert_eq!(sample_ids(6, Some(6)), sample_ids(6, Some(99)));
         assert_eq!(sample_ids(6, Some(0)), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_called_short() {
+        // The first page of a process is mapped nowhere, and its file says EIO there, as a bad disk does.
+        let (bad, empty) = (Path::new("/proc/self/mem"), Path::new("/dev/null"));
+        for e in [open(bad).err().unwrap(), SplugSource::open(bad).err().unwrap()] {
+            assert!(matches!(&e, PruneError::Io(m) if m.starts_with("/proc/self/mem: ")), "{e}");
+        }
+        // One that ends is short.
+        for e in [open(empty).err().unwrap(), SplugSource::open(empty).err().unwrap()] {
+            assert!(matches!(&e, PruneError::Truncated(m) if m.contains("/dev/null is shorter than")), "{e}");
+        }
     }
 
     #[test]

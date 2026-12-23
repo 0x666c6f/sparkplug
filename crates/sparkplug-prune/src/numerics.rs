@@ -7,20 +7,13 @@
 /// IEEE binary16 bit pattern → f32 (exact; a NaN keeps its payload).
 #[inline]
 pub fn f16_to_f32(h: u16) -> f32 {
-    let sign = ((h as u32) & 0x8000) << 16;
-    let exp = ((h >> 10) & 0x1F) as u32;
-    let man = (h & 0x3FF) as u32;
-    let bits = match exp {
-        0 if man == 0 => sign,
-        0 => {
-            // Subnormal: man × 2^-24. Its highest set bit p gives 2^(p-24) × 1.xxx.
-            let lz = man.leading_zeros();
-            sign | ((134 - lz) << 23) | ((man << (lz - 8)) & 0x007F_FFFF)
-        }
-        31 => sign | 0x7F80_0000 | (man << 13),
-        _ => sign | ((exp + 112) << 23) | (man << 13),
-    };
-    f32::from_bits(bits)
+    const TWO_POW_112: f32 = f32::from_bits((127 + 112) << 23);
+    let (sign, magnitude) = (((h as u32) & 0x8000) << 16, ((h as u32) & 0x7FFF) << 13);
+    // Exponent and mantissa are where an f32 has them, but its exponents begin 112 lower. The product with
+    // 2^112 is exact, and it makes normal numbers of the subnormal ones. No branch: a loop over a matrix
+    // then converts several at a time.
+    let finite = (f32::from_bits(magnitude) * TWO_POW_112).to_bits();
+    f32::from_bits(sign | if magnitude < 0x1F << 23 { finite } else { magnitude | 0x7F80_0000 })
 }
 
 /// f32 → IEEE binary16 bit pattern, round to nearest even, overflow to infinity.
@@ -84,7 +77,7 @@ pub fn f32_to_bf16(x: f32) -> u16 {
 
 /// E2M1 (FP4) code → value. Codes 0–7: 0, 0.5, 1, 1.5, 2, 3, 4, 6; 8–15 their negatives.
 #[inline]
-pub fn e2m1_to_f32(c: u8) -> f32 {
+pub const fn e2m1_to_f32(c: u8) -> f32 {
     const T: [f32; 16] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0];
     T[(c & 0xF) as usize]
 }
@@ -226,6 +219,7 @@ mod tests {
         for h in 0..=u16::MAX {
             let x = f16_to_f32(h);
             if x.is_nan() {
+                assert_eq!(x.to_bits(), ((h as u32 & 0x8000) << 16) | 0x7F80_0000 | ((h as u32 & 0x3FF) << 13), "{h:#06x} keeps its payload");
                 assert!(f16_to_f32(f32_to_f16(x)).is_nan());
             } else {
                 assert_eq!(f32_to_f16(x), h, "{h:#06x}");

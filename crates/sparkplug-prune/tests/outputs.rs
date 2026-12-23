@@ -162,6 +162,11 @@ fn a_fixture_takes_the_place_of_no_checkpoint() {
     ok(&args);
     refused(dir.path(), &args, "is there already");
     refused(dir.path(), &[&args[..], &["--seed", "2", "--routes", s(&dir.path().join("routes.jsonl"))]].concat(), "is there already");
+    // Nor does its own trace take the place of the shard.
+    let shard = dir.path().join("own").join(SHARD);
+    let out = run(&["fixture", s(shard.parent().unwrap()), "--layers", "1", "--experts", "4", "--routes", s(&shard)]);
+    assert!(out.code == 1 && out.stderr.contains("give the trace another name"), "{} {}", out.code, out.stderr);
+    ok(&["prove", s(&shard)]);
     // Next to what else is in a directory there is room for one.
     std::fs::create_dir(dir.path().join("notes")).unwrap();
     std::fs::write(dir.path().join("notes/todo.txt"), "sleep\n").unwrap();

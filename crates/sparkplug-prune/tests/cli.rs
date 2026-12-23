@@ -1,8 +1,11 @@
 //! The `sparkplug-prune` binary, end to end: every subcommand on synthetic checkpoints, what it
 //! prints, and what it exits with (0 success, 1 an error, 2 a parity check that does not hold, a
 //! calibration target out of reach or a usage error).
+use std::fs::OpenOptions;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use sparkplug_core::engine::RouterConfig;
 use sparkplug_prune::fixture::LayerFixture;
@@ -200,6 +203,71 @@ fn damage_and_misuse_exit_non_zero() {
     let out = ok(&["repack", s(&ckpt), "-o", s(&new), "--min-gain", &usize::MAX.to_string()]);
     assert!(out.stdout.contains("0 of 512 hidden units pruned"), "{}", out.stdout);
     assert!(std::fs::read(&pack).unwrap() == good, "a failed repack leaves the existing pack alone");
+}
+
+/// Standard output that fails is an error, and not a panic that takes the work of an hour with it. A
+/// reader that has left is no error, and neither is a standard error that nobody takes.
+#[test]
+fn what_was_found_out_is_not_lost_with_the_standard_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let (ckpt, trace, pack, census, l6) = (at("ckpt"), at("routes.jsonl"), at("p.spprmask"), at("census.json"), at("l6.json"));
+    let full = || Stdio::from(OpenOptions::new().write(true).open("/dev/full").unwrap());
+    let left = || Stdio::from(OwnedFd::from(UnixStream::pair().unwrap().0));
+    let run_into = |args: &[&str], stdout: Stdio, stderr: Stdio| {
+        let out = Command::new(env!("CARGO_BIN_EXE_sparkplug-prune")).args(args).stdout(stdout).stderr(stderr).output().expect("the binary runs");
+        (out.status.code(), String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+    };
+    ok(&["fixture", s(&ckpt), "--layers", "2", "--experts", "11", "--hidden", "128", "--routes", s(&trace)]);
+    let analyze = ["analyze", s(&ckpt), "--json", s(&census)];
+    let calibrate = ["calibrate", s(&trace), "--json", s(&l6)];
+    let repack = ["repack", s(&ckpt), "-o", s(&pack)];
+    let texts = [ok(&analyze).stdout, ok(&calibrate).stdout];
+    ok(&repack);
+
+    // Each command with the file it is to leave behind, whatever becomes of its two outputs.
+    let commands: [(&[&str], Option<&Path>); 8] = [
+        (&analyze, Some(&census)),
+        (&calibrate, Some(&l6)),
+        (&repack, Some(&pack)),
+        (&["verify", s(&pack), "--source", s(&ckpt)], None),
+        (&["prove", s(&ckpt)], None),
+        (&["inspect", s(&pack), "--expert", "1:1"], None),
+        (&["project", "--mean-active", "7"], None),
+        (&["selftest"], None),
+    ];
+    for (args, file) in commands {
+        let expected = file.map(|path| std::fs::read(path).unwrap());
+        let into = |stdout: Stdio, stderr: Stdio| {
+            file.iter().for_each(|path| std::fs::remove_file(path).unwrap());
+            let (code, stdout, stderr) = run_into(args, stdout, stderr);
+            assert!(file.map(|path| std::fs::read(path).unwrap_or_default()) == expected, "{args:?}: {code:?}, and its file is not there: {stderr}");
+            (code, stdout, stderr)
+        };
+        let (code, _, stderr) = into(left(), Stdio::piped());
+        assert!(code == Some(0) && !stderr.contains("error"), "{args:?}, a reader that has left: {code:?} {stderr}");
+        let (code, _, stderr) = into(full(), Stdio::piped());
+        let last = stderr.lines().last().unwrap_or_default();
+        assert!(code == Some(1) && last.starts_with("error: I/O error: stdout: "), "{args:?}, a full disk: {code:?} {stderr}");
+        let (code, stdout, _) = into(Stdio::piped(), full());
+        assert!(code == Some(0) && !stdout.is_empty(), "{args:?}, a full disk under standard error: {code:?} {stdout}");
+    }
+    // A fixture wants a directory of its own each time.
+    for (name, stdout, code) in [("a", left(), 0), ("b", full(), 1)] {
+        assert_eq!(run_into(&["fixture", s(&at(name))], stdout, full()).0, Some(code), "{name}");
+    }
+    // The error itself may be what cannot be told.
+    assert_eq!(run_into(&["prove", s(&at("missing"))], Stdio::piped(), full()).0, Some(1));
+
+    // The other way round, too: the tables are there although the JSON is not, and both are named if both are lost.
+    let nowhere = at("no/such/file.json");
+    for (args, text) in [&analyze, &calibrate].into_iter().zip(&texts) {
+        let args = [args[0], args[1], args[2], s(&nowhere)];
+        let out = run(&args);
+        assert!(out.code == 1 && out.stdout == *text && out.stderr.contains("file.json: No such file"), "{args:?}: {} {}", out.code, out.stderr);
+        let (code, _, stderr) = run_into(&args, full(), Stdio::piped());
+        assert!(code == Some(1) && stderr.contains("stdout: ") && stderr.contains("file.json: No such file"), "{args:?}: {code:?} {stderr}");
+    }
 }
 
 #[test]

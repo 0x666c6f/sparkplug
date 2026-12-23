@@ -79,10 +79,10 @@ impl FfnSpec {
 
     /// Hidden activations of the stored rows, before rotation and rounding.
     fn activations(&self, m: &DecodedExpert, x: &[f32]) -> Vec<f32> {
-        let rows = m.up.rows();
+        let up = m.up.dot_rows(x).into_iter();
         match (self.activation, &m.gate) {
-            (Activation::ClampedRelu2 { clamp, pre_scale, .. }, _) => (0..rows).map(|i| clamped_relu2(m.up.dot_row(i, x), clamp) * pre_scale).collect(),
-            (Activation::SwiGlu, Some(gate)) => (0..rows).map(|i| silu(gate.dot_row(i, x)) * m.up.dot_row(i, x)).collect(),
+            (Activation::ClampedRelu2 { clamp, pre_scale, .. }, _) => up.map(|u| clamped_relu2(u, clamp) * pre_scale).collect(),
+            (Activation::SwiGlu, Some(gate)) => gate.dot_rows(x).into_iter().zip(up).map(|(g, u)| silu(g) * u).collect(),
             (Activation::SwiGlu, None) => unreachable!("validate() refuses an ungated SwiGLU expert"),
         }
     }
@@ -99,7 +99,7 @@ impl FfnSpec {
 
     fn output(&self, down: &Mat, h: &[f32], route_weight: f32) -> Vec<f32> {
         let post = self.activation.post_scale();
-        (0..down.rows()).map(|n| down.dot_row(n, h) * route_weight * post).collect()
+        down.dot_rows(h).into_iter().map(|y| y * route_weight * post).collect()
     }
 
     fn check_input(&self, x: &[f32]) -> Result<()> {
@@ -129,26 +129,35 @@ impl DenseExpert {
 
     /// The reference output: every hidden unit computed.
     pub fn forward(&self, x: &[f32], route_weight: f32) -> Result<Vec<f32>> {
-        self.spec.check_input(x)?;
-        let mut h = self.spec.activations(&self.m, x);
-        self.spec.finish_hidden(&mut h);
-        Ok(self.spec.output(&self.m.down, &h, route_weight))
+        Ok(self.finish(self.hidden(x)?, route_weight))
     }
 
     /// The masked output: as [`forward`](Self::forward), with the activation of every dead unit
     /// replaced by `+0` before the hidden transform.
     pub fn forward_masked(&self, mask: &LiveMask, x: &[f32], route_weight: f32) -> Result<Vec<f32>> {
-        self.spec.check_input(x)?;
+        self.finish_masked(mask, self.hidden(x)?, route_weight)
+    }
+
+    /// The reference output and the masked one. The hidden activations are the same for both.
+    pub fn forward_both(&self, mask: &LiveMask, x: &[f32], route_weight: f32) -> Result<(Vec<f32>, Vec<f32>)> {
+        let h = self.hidden(x)?;
+        Ok((self.finish(h.clone(), route_weight), self.finish_masked(mask, h, route_weight)?))
+    }
+
+    fn finish(&self, mut h: Vec<f32>, route_weight: f32) -> Vec<f32> {
+        self.spec.finish_hidden(&mut h);
+        self.spec.output(&self.m.down, &h, route_weight)
+    }
+
+    fn finish_masked(&self, mask: &LiveMask, mut h: Vec<f32>, route_weight: f32) -> Result<Vec<f32>> {
         if mask.hidden() != self.spec.geom.hidden {
             return Err(PruneError::invalid("mask and expert disagree on the hidden size"));
         }
-        let mut h = self.spec.activations(&self.m, x);
         mask.iter_dead().for_each(|j| h[j] = 0.0);
-        self.spec.finish_hidden(&mut h);
-        Ok(self.spec.output(&self.m.down, &h, route_weight))
+        Ok(self.finish(h, route_weight))
     }
 
-    /// The raw hidden activations, for diagnostics.
+    /// The raw hidden activations, before the hidden transform.
     pub fn hidden(&self, x: &[f32]) -> Result<Vec<f32>> {
         self.spec.check_input(x)?;
         Ok(self.spec.activations(&self.m, x))
@@ -244,10 +253,10 @@ impl PrunedExpert {
 
 /// Sums the slot outputs of one token in slot order, from `+0.0` (the slot reduction of K06,
 /// before the latent norm).
-pub fn sum_slots(d_out: usize, slots: impl IntoIterator<Item = Vec<f32>>) -> Vec<f32> {
+pub fn sum_slots(d_out: usize, slots: impl IntoIterator<Item = impl AsRef<[f32]>>) -> Vec<f32> {
     let mut y = vec![0.0f32; d_out];
     for slot in slots {
-        for (acc, v) in y.iter_mut().zip(&slot) {
+        for (acc, v) in y.iter_mut().zip(slot.as_ref()) {
             *acc += v;
         }
     }
@@ -414,6 +423,8 @@ mod tests {
             assert!(Parity::compare(&masked, &small).is_bit_exact(), "{kind}: the repacker is exact for any mask");
             let p = Parity::compare(&reference, &masked);
             assert!(!p.is_bit_exact() && p.max_abs_diff > 0.0, "{kind}: dropping live units must show: {p}");
+            let (first, second) = dense.forward_both(plan.mask(), &x, 1.0).unwrap();
+            assert!(Parity::compare(&reference, &first).is_bit_exact() && Parity::compare(&masked, &second).is_bit_exact(), "{kind}: the same two in one go");
         }
     }
 

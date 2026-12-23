@@ -7,12 +7,10 @@
 use std::path::Path;
 use std::time::Instant;
 
-use rayon::prelude::*;
-
-use crate::analyze::pool;
+use crate::analyze::{in_order, pool};
 use crate::bits::LiveMask;
 use crate::error::{PruneError, Result};
-use crate::eval::{DenseExpert, DenseLayer, FfnSpec, Parity, PrunedExpert, PrunedLayer};
+use crate::eval::{sum_slots, DenseExpert, FfnSpec, Parity, PrunedExpert};
 use crate::fixture::{input, Rng};
 use crate::mask::{Criterion, LayerSpec, LayerView, PackFile, PackHeader, PackOptions, PackView, PackWriter, Sink};
 use crate::payload::{FfnGeom, PayloadKind, ALIGN_TILE};
@@ -195,7 +193,7 @@ fn criterion_of(masks: &MaskSource) -> (Criterion, f32) {
 }
 
 /// Repacks the experts of `source` into a prune pack written to `out`.
-pub fn repack_to<W: Sink>(source: &dyn ExpertSource, masks: MaskSource, out: W, opts: &RepackOptions) -> Result<(W, RepackReport)> {
+pub fn repack_to<W: Sink + Send>(source: &dyn ExpertSource, masks: MaskSource, out: W, opts: &RepackOptions) -> Result<(W, RepackReport)> {
     let started = Instant::now();
     let selected = select("the source", source.layers().iter().enumerate(), |(_, l)| l.layer_id, opts.layers.as_deref())?;
     if let MaskSource::Pack(view) = &masks {
@@ -227,10 +225,10 @@ pub fn repack_to<W: Sink>(source: &dyn ExpertSource, masks: MaskSource, out: W, 
         };
         let ids: Vec<u32> = (0..layer.n_experts).collect();
         for part in ids.chunks(chunk) {
-            let done = workers
-                .install(|| part.par_iter().map_init(Vec::new, |buf, &e| process(source, li, layer, e, &masks, opts, buf)).collect::<Result<Vec<Done>>>())?;
+            let done = in_order(&workers, part, |&e, buf| process(source, li, layer, e, &masks, opts, buf))?;
+            // The writer hashes the records, for which it takes the same threads.
+            workers.install(|| done.iter().try_for_each(|d| writer.push(&d.plan, d.record.as_deref(), d.source_crc32c)))?;
             for d in done {
-                writer.push(&d.plan, d.record.as_deref(), d.source_crc32c)?;
                 all_lossless &= d.lossless;
                 sum.pruned += !d.plan.is_dense() as u32;
                 sum.pruned_units += d.plan.n_dead() as u64;
@@ -371,7 +369,8 @@ fn load_pair(source: &dyn ExpertSource, li: usize, layer: &SourceLayer, view: &L
     let ctx = |e: PruneError| e.within(format!("{} expert {expert}", layer.name));
     source.read(li, expert, Parts::All, buf).map_err(ctx)?;
     let x = view.expert(expert)?;
-    if x.entry.source_crc32c != crc32c::crc32c(buf) {
+    // 0 is a checksum that is not known.
+    if x.entry.source_crc32c != 0 && x.entry.source_crc32c != crc32c::crc32c(buf) {
         return Err(PruneError::Checksum(format!("{} expert {expert}: the pack was not made from this record", layer.name)));
     }
     let plan = x.plan()?;
@@ -400,6 +399,32 @@ fn make_pair(source: &dyn ExpertSource, li: usize, layer: &SourceLayer, policy: 
     pair_of(layer, buf, &plan, &small, plan.mask().words(), &plan.ait()).map_err(ctx)
 }
 
+/// A token of the routed check: an input, and the weight of every expert that it is routed to.
+type Token = (Vec<f32>, Vec<f32>);
+
+/// What an expert gives to a token: the output of its dense record and that of its compact one.
+type Slot = (Vec<f32>, Vec<f32>);
+
+/// Tokens of the routed check whose slots are in memory at a time.
+const TOKENS_AT_ONCE: usize = 64;
+
+impl Pair {
+    /// Its slots of `tokens`, which have its weight at `place`.
+    fn slots(&self, place: usize, tokens: &[Token]) -> Result<Vec<Slot>> {
+        tokens.iter().map(|(x, weights)| Ok((self.dense.forward(x, weights[place])?, self.pruned.forward(x, weights[place])?))).collect()
+    }
+}
+
+/// What the check of one expert found.
+struct Checked {
+    vs_reference: Parity,
+    vs_masked: Parity,
+    pruned: bool,
+    dense_bytes: usize,
+    compact_bytes: usize,
+    slots: Vec<Slot>,
+}
+
 /// Evaluates the experts `ids` of one layer, each on its own and the first `opts.routes` of them
 /// routed together, and adds what it finds to `report`.
 fn check_layer(
@@ -411,46 +436,60 @@ fn check_layer(
     opts: &ParityOptions,
     load: &(dyn Fn(u32, &mut Vec<u8>) -> Result<Pair> + Sync),
 ) -> Result<()> {
-    let per_expert = workers.install(|| {
-        ids.par_iter()
-            .map_init(Vec::new, |buf, &e| -> Result<(Parity, Parity, bool, usize, usize)> {
-                let pair = load(e, buf)?;
-                let mut rng = Rng::new(opts.seed ^ ((layer_id as u64) << 32) ^ e as u64);
-                let (mut vs_reference, mut vs_masked) = (Parity::default(), Parity::default());
-                for _ in 0..opts.inputs {
-                    let x = input(&mut rng, geom.d_in);
-                    let w = 0.05 + 0.4 * rng.uniform();
-                    let small = pair.pruned.forward(&x, w)?;
-                    vs_reference.merge(&Parity::compare(&pair.dense.forward(&x, w)?, &small));
-                    vs_masked.merge(&Parity::compare(&pair.dense.forward_masked(&pair.mask, &x, w)?, &small));
-                }
-                Ok((vs_reference, vs_masked, pair.mask.n_dead() > 0, pair.dense_bytes, pair.compact_bytes))
-            })
-            .collect::<Result<Vec<_>>>()
-    })?;
-    for (vs_reference, vs_masked, pruned, dense_bytes, compact_bytes) in per_expert {
-        report.experts += 1;
-        report.pruned_experts += pruned as u64;
-        report.reference_vs_pruned.merge(&vs_reference);
-        report.masked_vs_pruned.merge(&vs_masked);
-        report.dense_bytes += dense_bytes as u64;
-        report.compact_bytes += compact_bytes as u64;
-    }
-    // Several experts routed together, summed in slot order: the MoE reduction of one token.
-    let together: Vec<u32> = ids.iter().copied().take(opts.routes).collect();
-    if together.len() > 1 {
-        let mut buf = Vec::new();
-        let pairs = together.iter().map(|&e| load(e, &mut buf)).collect::<Result<Vec<Pair>>>()?;
-        let (dense, pruned): (Vec<DenseExpert>, Vec<PrunedExpert>) = pairs.into_iter().map(|p| (p.dense, p.pruned)).unzip();
-        let (dense, pruned) = (DenseLayer { experts: dense }, PrunedLayer { experts: pruned });
-        let mut rng = Rng::new(opts.seed ^ 0xA11 ^ ((layer_id as u64) << 32));
+    let together = match ids.len().min(opts.routes) {
+        1 => 0,
+        n => n,
+    };
+    let mut rng = Rng::new(opts.seed ^ 0xA11 ^ ((layer_id as u64) << 32));
+    let mut token = || (input(&mut rng, geom.d_in), (0..together).map(|_| 0.05 + 0.4 * rng.uniform()).collect());
+    let mut left = if together > 0 { opts.inputs } else { 0 };
+    let mut next_tokens = || -> Vec<Token> {
+        let n = left.min(TOKENS_AT_ONCE);
+        left -= n;
+        (0..n).map(|_| token()).collect()
+    };
+    // The experts give their slots to the first tokens when they are there anyway. They are read and
+    // decoded again only if there are more tokens than that.
+    let mut tokens = next_tokens();
+    let places: Vec<(usize, u32)> = ids.iter().copied().enumerate().collect();
+    let checked = in_order(workers, &places, |&(place, e), buf| {
+        let pair = load(e, buf)?;
+        let mut rng = Rng::new(opts.seed ^ ((layer_id as u64) << 32) ^ e as u64);
+        let (mut vs_reference, mut vs_masked) = (Parity::default(), Parity::default());
         for _ in 0..opts.inputs {
             let x = input(&mut rng, geom.d_in);
-            let routes: Vec<(usize, f32)> = (0..together.len()).map(|i| (i, 0.05 + 0.4 * rng.uniform())).collect();
-            report.layer_reference_vs_pruned.merge(&Parity::compare(&dense.forward(&x, &routes)?, &pruned.forward(&x, &routes)?));
+            let w = 0.05 + 0.4 * rng.uniform();
+            let small = pair.pruned.forward(&x, w)?;
+            let (reference, masked) = pair.dense.forward_both(&pair.mask, &x, w)?;
+            vs_reference.merge(&Parity::compare(&reference, &small));
+            vs_masked.merge(&Parity::compare(&masked, &small));
         }
+        let slots = if place < together { pair.slots(place, &tokens)? } else { Vec::new() };
+        Ok(Checked { vs_reference, vs_masked, pruned: pair.mask.n_dead() > 0, dense_bytes: pair.dense_bytes, compact_bytes: pair.compact_bytes, slots })
+    })?;
+    let mut slots = Vec::with_capacity(checked.len());
+    for c in checked {
+        report.experts += 1;
+        report.pruned_experts += c.pruned as u64;
+        report.reference_vs_pruned.merge(&c.vs_reference);
+        report.masked_vs_pruned.merge(&c.vs_masked);
+        report.dense_bytes += c.dense_bytes as u64;
+        report.compact_bytes += c.compact_bytes as u64;
+        slots.push(c.slots);
     }
-    Ok(())
+    // Several experts routed together, summed in slot order: the MoE reduction of one token.
+    loop {
+        for t in 0..tokens.len() {
+            let of_token = || slots[..together].iter().map(|expert| &expert[t]);
+            let (dense, pruned) = (sum_slots(geom.d_out, of_token().map(|slot| &slot.0)), sum_slots(geom.d_out, of_token().map(|slot| &slot.1)));
+            report.layer_reference_vs_pruned.merge(&Parity::compare(&dense, &pruned));
+        }
+        tokens = next_tokens();
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        slots = in_order(workers, &places[..together], |&(place, e), buf| load(e, buf)?.slots(place, &tokens))?;
+    }
 }
 
 /// Evaluates dense records of `source` against the experts of `pack` on random inputs.
@@ -558,11 +597,13 @@ pub fn describe_pack(view: &PackView) -> Result<String> {
 mod tests {
     use super::*;
     use crate::analyze::{analyze, AnalyzeOptions};
+    use crate::eval::{DenseLayer, PrunedLayer, Route};
     use crate::fixture::{ExpertFixture, LayerFixture, Planted};
     use crate::policy::Granularity;
     use crate::source::{small_geom, FixtureSource};
     use std::io::Cursor;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     fn source(kinds: &[PayloadKind], gated: bool) -> FixtureSource {
         FixtureSource::new(
@@ -700,6 +741,51 @@ mod tests {
     }
 
     #[test]
+    fn the_routed_check_sums_what_the_layers_sum() {
+        // The pack drops units with weights so small that they change only some of the sums, by a rounding.
+        // How many it changes depends on the tokens, their weights, the experts and the order of these.
+        let small = [PayloadKind::RawBf16, PayloadKind::RawF32].map(|kind| {
+            let mut fx = LayerFixture::generate(kind as u32, kind, small_geom(kind, false), 5, 41, 0.3);
+            fx.experts.iter_mut().for_each(|e| (100..140).for_each(|u| e.shrink_down(u, 1e-9).unwrap()));
+            (format!("layers.{kind}"), fx)
+        });
+        let src = FixtureSource::new(small.into());
+        let lossy = RepackOptions { allow_lossy: true, ..RepackOptions::default() };
+        let (blob, _) = pack(&src, MaskSource::Scan { epsilon: Some(1e-6) }, &lossy).unwrap();
+        let view = PackView::parse(&blob).unwrap();
+        // More than are in memory at a time, and at the end a few that do not fill it.
+        let tokens = 2 * TOKENS_AT_ONCE + 5;
+        let mut expected = Parity::default();
+        for (li, layer) in src.layers().iter().enumerate() {
+            let spec = spec_for(layer.kind, layer.geom).unwrap();
+            let stored = masks_of(&view, layer).unwrap();
+            let (mut dense, mut pruned) = (DenseLayer { experts: Vec::new() }, PrunedLayer { experts: Vec::new() });
+            for e in 0..5 {
+                let (mut record, x) = (Vec::new(), stored.expert(e).unwrap());
+                src.read(li, e, Parts::All, &mut record).unwrap();
+                dense.experts.push(DenseExpert::new(spec, &record).unwrap());
+                pruned.experts.push(PrunedExpert::new(spec, x.record().unwrap(), &x.mask_words(), &x.ait()).unwrap());
+            }
+            let mut rng = Rng::new(9 ^ 0xA11 ^ ((layer.layer_id as u64) << 32));
+            for _ in 0..tokens {
+                let x = input(&mut rng, layer.geom.d_in);
+                let routes: Vec<Route> = (0..5).map(|e| (e, 0.05 + 0.4 * rng.uniform())).collect();
+                expected.merge(&Parity::compare(&dense.forward(&x, &routes).unwrap(), &pruned.forward(&x, &routes).unwrap()));
+            }
+        }
+        assert!(expected.outputs == 2 * tokens * 32 && (expected.outputs / 10..expected.outputs / 2).contains(&expected.mismatched), "{expected}");
+        for threads in [1, 4] {
+            let opts = ParityOptions { per_layer: None, inputs: tokens, routes: 5, seed: 9, threads, ..ParityOptions::default() };
+            assert_eq!(verify_parity(&src, &view, &opts).unwrap().layer_reference_vs_pruned, expected, "{threads} threads");
+        }
+        // One expert alone, or none, is not a sum of several.
+        for routes in [0, 1] {
+            let alone = verify_parity(&src, &view, &ParityOptions { routes, ..ParityOptions::default() }).unwrap();
+            assert_eq!(alone.layer_reference_vs_pruned.outputs, 0);
+        }
+    }
+
+    #[test]
     fn a_pack_is_tied_to_its_source_and_to_the_selection() {
         let src = source(&[PayloadKind::Mxfp4, PayloadKind::RawF16], false);
         let (blob, rep) = pack(&src, EXACT, &RepackOptions { layers: Some(vec![1]), ..RepackOptions::default() }).unwrap();
@@ -788,17 +874,29 @@ mod tests {
         }
     }
 
-    /// A source that answers for one expert of every layer with an error, and counts what it is asked for.
+    /// A source that answers for some experts of every layer with an error, and counts what it is asked for.
+    /// The first of these experts is the last to fail.
     struct Faulty {
         source: FixtureSource,
-        expert: u32,
+        experts: Vec<u32>,
         error: PruneError,
         reads: AtomicUsize,
+        failed: AtomicUsize,
     }
 
     impl Faulty {
-        fn new(source: FixtureSource, expert: u32, error: PruneError) -> Faulty {
-            Faulty { source, expert, error, reads: AtomicUsize::new(0) }
+        fn new(source: FixtureSource, experts: &[u32], error: PruneError) -> Faulty {
+            Faulty { source, experts: experts.to_vec(), error, reads: AtomicUsize::new(0), failed: AtomicUsize::new(0) }
+        }
+
+        /// Waits until the others have failed, and a little longer, so that their failure is known by then.
+        fn wait_for_the_others(&self) {
+            let others = self.experts.len() - 1;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while self.failed.load(Ordering::Relaxed) < others && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(50 * others as u64));
         }
     }
 
@@ -813,7 +911,11 @@ mod tests {
 
         fn read(&self, layer: usize, expert: u32, parts: Parts, record: &mut Vec<u8>) -> Result<()> {
             self.reads.fetch_add(1, Ordering::Relaxed);
-            if expert == self.expert {
+            if self.experts.contains(&expert) {
+                if expert == self.experts[0] {
+                    self.wait_for_the_others();
+                }
+                self.failed.fetch_add(1, Ordering::Relaxed);
                 return Err(self.error.clone());
             }
             self.source.read(layer, expert, parts, record)
@@ -831,7 +933,7 @@ mod tests {
         let view = PackView::parse(&blob).unwrap();
         let classes: [fn(String) -> PruneError; 3] = [PruneError::Io, PruneError::Truncated, PruneError::Unsupported];
         for class in classes {
-            let src = Faulty::new(source(&[PayloadKind::Mxfp4], false), 2, class("as it was".into()));
+            let src = Faulty::new(source(&[PayloadKind::Mxfp4], false), &[2], class("as it was".into()));
             let all = ParityOptions { per_layer: None, ..ParityOptions::default() };
             let said = class("layers.0 expert 2: as it was".into());
             assert_eq!(repack_to(&src, EXACT, Cursor::new(Vec::new()), &RepackOptions::default()).unwrap_err(), said);
@@ -839,6 +941,45 @@ mod tests {
             assert_eq!(prove_parity(&src, &Policy::default(), &all).unwrap_err(), said);
             assert_eq!(analyze(&src, &AnalyzeOptions::default()).unwrap_err(), said);
         }
+    }
+
+    #[test]
+    fn of_several_failures_the_first_expert_is_named_whichever_failed_first() {
+        // The same damaged file gives the same message on every run and with any number of threads.
+        let layers = || source(&[PayloadKind::Mxfp4], false);
+        let (blob, _) = pack(&layers(), EXACT, &RepackOptions::default()).unwrap();
+        let view = PackView::parse(&blob).unwrap();
+        let said = PruneError::Io("layers.0 expert 1: as it was".into());
+        for threads in [2, 4] {
+            let src = || Faulty::new(layers(), &[1, 5], PruneError::Io("as it was".into()));
+            let opts = RepackOptions { threads, ..RepackOptions::default() };
+            let all = ParityOptions { per_layer: None, threads, ..ParityOptions::default() };
+            assert_eq!(repack_to(&src(), EXACT, Cursor::new(Vec::new()), &opts).unwrap_err(), said, "repack, {threads} threads");
+            assert_eq!(verify_parity(&src(), &view, &all).unwrap_err(), said, "verify, {threads} threads");
+            assert_eq!(prove_parity(&src(), &Policy::default(), &all).unwrap_err(), said, "prove, {threads} threads");
+            assert_eq!(analyze(&src(), &AnalyzeOptions { threads, ..AnalyzeOptions::default() }).unwrap_err(), said, "analyze, {threads} threads");
+        }
+    }
+
+    #[test]
+    fn a_pack_that_does_not_know_the_checksum_of_its_source_is_still_proved() {
+        // §5.4 of the design: `source_crc32c` is 0 if it is not known.
+        let src = source(&[PayloadKind::Mxfp4], false);
+        let fx = &src.fixtures()[0];
+        let layer = LayerSpec { layer_id: 0, kind: fx.kind, geom: fx.geom, n_experts: 6, aux: 0 };
+        let all = ParityOptions { per_layer: None, ..ParityOptions::default() };
+        let packed = |crc: u32| {
+            let mut writer = PackWriter::new(Cursor::new(Vec::new()), &[layer], PackOptions::default()).unwrap();
+            for e in &fx.experts {
+                writer.push(&PrunePlan::dense(fx.kind, fx.geom).unwrap(), Some(&e.record), crc).unwrap();
+            }
+            writer.finish().unwrap().0.into_inner()
+        };
+        let report = verify_parity(&src, &PackView::parse(&packed(0)).unwrap(), &all).unwrap();
+        assert!(report.experts == 6 && report.holds() && report.reference_vs_pruned.is_bit_exact(), "{}", report.to_markdown());
+        // One that is known has to agree.
+        let e = verify_parity(&src, &PackView::parse(&packed(1)).unwrap(), &all).unwrap_err();
+        assert!(matches!(&e, PruneError::Checksum(m) if m.contains("layers.0 expert 0")), "{e}");
     }
 
     #[test]
@@ -871,7 +1012,7 @@ mod tests {
         let both = [PayloadKind::Mxfp4, PayloadKind::RawF16];
         let (first, _) = pack(&source(&both, false), EXACT, &RepackOptions { layers: Some(vec![0]), masks_only: true, ..RepackOptions::default() }).unwrap();
         let masks = PackView::parse(&first).unwrap();
-        let src = Faulty::new(source(&both, false), u32::MAX, PruneError::invalid("unused"));
+        let src = Faulty::new(source(&both, false), &[], PruneError::invalid("unused"));
         let e = repack_to(&src, MaskSource::Pack(&masks), Cursor::new(Vec::new()), &RepackOptions::default()).unwrap_err();
         assert!(e.to_string().contains("the mask pack has no layer 1"), "{e}");
         assert_eq!(src.reads.load(Ordering::Relaxed), 0);
