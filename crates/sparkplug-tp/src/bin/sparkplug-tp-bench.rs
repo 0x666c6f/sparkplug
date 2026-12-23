@@ -328,9 +328,21 @@ asked for. --peer-pin and --peer-rail are for the rank that this command starts.
 
     fn pin_text(args: &Args, pin: [Option<usize>; 2]) -> String {
         let second = if args.network.is_rdma() { "proxy" } else { "receive" };
+        let cpu = |cpu: Option<usize>| cpu.map_or("-".into(), |c| c.to_string());
         match pin {
             [None, None] => "unpinned".into(),
-            [main, other] => format!("main {}, {second} {}", main.map_or("-".into(), |c| c.to_string()), other.map_or("-".into(), |c| c.to_string())),
+            [main, other] if has_second_thread(args) => format!("main {}, {second} {}", cpu(main), cpu(other)),
+            [main, _] => format!("main {}", cpu(main)),
+        }
+    }
+
+    /// The pins of the ranks that this run knows of. One that listens or dials is one rank, and `--pin` is its own.
+    fn pins_text(args: &Args) -> String {
+        let (own, elsewhere) = (pin_text(args, args.pin), "as its own run says");
+        match args.role {
+            Role::Spawn => format!("rank 0 {own}, rank 1 {}", pin_text(args, args.peer_pin)),
+            Role::Listen(_) => format!("rank 0 {own}, rank 1 {elsewhere}"),
+            Role::Connect(_) => format!("rank 1 {own}, rank 0 {elsewhere}"),
         }
     }
 
@@ -353,7 +365,7 @@ asked for. --peer-pin and --peer-rail are for the rank that this command starts.
             let who = if args.proxy { "a proxy thread posts (a core per rank)" } else { "the thread that puts also posts" };
             println!("{who}; {} idle mailboxes", args.idle);
         }
-        println!("pins: rank 0 {}, rank 1 {}; timeout {} ms", pin_text(args, args.pin), pin_text(args, args.peer_pin), args.timeout.as_millis());
+        println!("pins: {}; timeout {} ms", pins_text(args), args.timeout.as_millis());
         println!("load average at start: {} ({cpus} CPUs)", load.split_whitespace().take(3).collect::<Vec<_>>().join(" "));
         println!("every exchange is checked bit for bit; µs per exchange (pingpong: half the round trip); Gb/s: payload of one direction at p50\n");
         println!(

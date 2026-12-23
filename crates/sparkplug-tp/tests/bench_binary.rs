@@ -164,6 +164,37 @@ fn a_listening_rank_and_a_dialing_rank_measure_together() {
     assert_eq!(patterns(&theirs), ["\"allreduce\" 4", "\"allreduce\" 9216"]);
 }
 
+/// A CPU that this process may run on, so that a rank can be pinned to it.
+fn a_cpu() -> String {
+    let status = std::fs::read_to_string("/proc/self/status").expect("/proc/self/status");
+    let allowed = status.lines().find_map(|line| line.strip_prefix("Cpus_allowed_list:")).expect("the CPUs of this process");
+    allowed.trim().split([',', '-']).next().expect("a CPU").to_owned()
+}
+
+/// The line of the pins had rank 0 for whoever printed it. A rank 1 that dialed, pinned to CPU 3, said
+/// "rank 0 main 3, receive -, rank 1 unpinned": of itself that it was not pinned, and its own pin of the other.
+#[test]
+fn a_rank_says_whose_pins_it_knows() {
+    let cpu = a_cpu();
+    let pins = |out: &Output| text(&out.stdout).lines().find(|line| line.starts_with("pins: ")).map(str::to_owned).unwrap_or_default();
+    let plan = ["--sizes", "4", "--iters", "20", "--pattern", "allreduce", "--recv", "block", "--timeout-ms", "30000"];
+    let (leader, addr, leader_stderr) = listen(&plan);
+    let follower = run(&[&["--connect", addr.as_str(), "--pin", cpu.as_str()], &plan[..]].concat());
+    let leader = wait(leader, "the leader");
+    let leader_stderr = leader_stderr.join().expect("the stderr reader");
+    assert!(leader.status.success(), "the leader failed with {}:\n{leader_stderr}", leader.status);
+    assert_success(&follower, "the follower");
+    assert_eq!(pins(&follower), format!("pins: rank 1 main {cpu}, receive -, rank 0 as its own run says; timeout 30000 ms"));
+    assert_eq!(pins(&leader), "pins: rank 0 unpinned, rank 1 as its own run says; timeout 30000 ms");
+    // One command knows both, and names no thread that a rank does not have.
+    let both = run(&["--transport", "mock", "--sizes", "4", "--iters", "20", "--pin", &cpu, "--peer-pin", &cpu]);
+    assert_success(&both, "mock");
+    assert_eq!(pins(&both), format!("pins: rank 0 main {cpu}, rank 1 main {cpu}; timeout 10000 ms"));
+    let both = run(&["--sizes", "4", "--iters", "20", "--peer-pin", &format!("{cpu},{cpu}")]);
+    assert_success(&both, "tcp");
+    assert_eq!(pins(&both), format!("pins: rank 0 unpinned, rank 1 main {cpu}, receive {cpu}; timeout 10000 ms"));
+}
+
 #[test]
 fn ranks_with_different_plans_refuse_each_other() {
     let (leader, addr, leader_stderr) = listen(&["--sizes", "4", "--iters", "50", "--json"]);
