@@ -75,7 +75,8 @@ fn finding(kind: &str, severity: Severity, text: String) -> Option<Finding> {
 
 /// Text from a file that somebody sent, fit for a terminal.
 pub(crate) fn plain(text: &str) -> String {
-    let odd = |c: char| c.is_control() || matches!(c, '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    // What turns the direction of the text, and what begins a new line.
+    let odd = |c: char| c.is_control() || matches!(c, '\u{61c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
     text.chars().take(600).map(|c| if odd(c) { ' ' } else { c }).collect()
 }
 
@@ -89,6 +90,10 @@ pub(crate) fn time(us: u64) -> String {
         TWO_MINUTES..TWO_HOURS => format!("{} min", us / (60 * SECOND)),
         _ => format!("{} h {} min", us / (3600 * SECOND), us / (60 * SECOND) % 60),
     }
+}
+
+fn gib(bytes: f64) -> f64 {
+    bytes / (1u64 << 30) as f64
 }
 
 /// `1 request`, `3 requests`.
@@ -124,7 +129,10 @@ impl<'b> Case<'b> {
         if trace.damaged {
             unreadable.push(part::TRACE);
         }
-        let metrics = bundle.part(part::METRICS).and_then(|b| std::str::from_utf8(b).ok()).unwrap_or_default();
+        let metrics = bundle.part(part::METRICS).map_or(Ok(""), std::str::from_utf8).unwrap_or_else(|_| {
+            unreadable.push(part::METRICS);
+            ""
+        });
         Case { bundle, snapshot, doctor, fault, metrics, trace, unreadable }
     }
 
@@ -152,9 +160,10 @@ impl<'b> Case<'b> {
             self.spans_lost(),
         ];
         for f in rules.into_iter().flatten() {
-            // The server has said it already, and it knew more.
-            if !all.iter().any(|a| a.kind == f.kind) {
-                all.push(f);
+            match all.iter_mut().find(|a| a.kind == f.kind) {
+                // The server has said it already, and it knew more, but not what to do about it.
+                Some(said) => said.advice = said.advice.take().or(f.advice),
+                None => all.push(f),
             }
         }
         all.extend(self.by_the_doctor());
@@ -175,13 +184,18 @@ impl<'b> Case<'b> {
     /// A sample of `/metrics` by its name and labels. This text was made for the bundle. The snapshot is from up to
     /// some seconds before, and older if what makes it hangs as well.
     fn metric(&self, key: &str) -> Option<f64> {
-        let line = |l: &str| l.strip_prefix(key)?.strip_prefix(' ')?.trim().parse().ok();
+        let line = |l: &str| l.strip_prefix(key)?.strip_prefix(' ')?.trim().parse().ok().filter(|n: &f64| n.is_finite());
         self.metrics.lines().find_map(line)
     }
 
     /// The same, or else what the snapshot has of it.
     fn sample(&self, key: &str) -> Option<f64> {
         self.metric(key).or_else(|| self.snapshot.get("series")?.get(key)?.as_f64())
+    }
+
+    /// The same of what is counted: 0 if nobody says it.
+    fn counted(&self, key: &str) -> u64 {
+        self.sample(key).unwrap_or(0.0) as u64
     }
 
     /// `ready`, `busy`, `failed` and so on, if the bundle says it.
@@ -212,11 +226,14 @@ impl<'b> Case<'b> {
             Reason::Fault { message } => Some(message.as_str()),
             Reason::Asked => self.fault["error"].as_str(),
         };
-        if message.is_none() && self.state() != Some("failed") {
+        // It ends the server, whose error then says which prompt that was.
+        let wrong = self.counted("sparkplug_self_checks_total{result=\"wrong\"}") > 0;
+        if message.is_none() && self.state() != Some("failed") && !wrong {
             return None;
         }
         let text = match message.filter(|m| !m.is_empty()) {
             Some(m) => format!("the engine failed: {}", plain(m)),
+            None if wrong => "the engine has failed: it gave a wrong answer to a self-check".into(),
             None => "the engine has failed and answers no request any more".into(),
         };
         let mut f = finding("engine_failed", Severity::Critical, text)?;
@@ -228,9 +245,16 @@ impl<'b> Case<'b> {
         self.list("/anomalies").iter().filter(|a| a["ended_unix_ms"].is_null()).filter_map(|a| {
             let since = self.bundle.manifest.created_unix_ms.saturating_sub(a["since_unix_ms"].as_u64()?);
             let request = a["request"].as_u64().map(|id| format!(", request {id}")).unwrap_or_default();
+            let kind = plain(a["kind"].as_str()?);
             let text = plain(a["text"].as_str().unwrap_or("the server gave no text"));
-            let text = format!("{} (open for {}{request})", text.trim_end_matches('.'), time(since.saturating_mul(1000)));
-            finding(&plain(a["kind"].as_str()?), Severity::of(a["severity"].as_str().unwrap_or_default()), text)
+            let mut text = format!("{} (open for {}{request})", text.trim_end_matches('.'), time(since.saturating_mul(1000)));
+            // What the server does not know, or only its log.
+            match kind.as_str() {
+                "panic" => text += &self.last_panic(),
+                "memory_low" => text.extend(self.memory_before().into_iter().map(|(_, what)| format!("; {what}"))),
+                _ => {}
+            }
+            finding(&kind, Severity::of(a["severity"].as_str().unwrap_or_default()), text)
         })
     }
 
@@ -250,18 +274,23 @@ impl<'b> Case<'b> {
     /// Whether the engine still gives no sign when the bundle is made, and somebody waits for it.
     fn silent_at_the_end(&self) -> Option<String> {
         let t = &self.trace;
+        let (active, queued) = (self.active().unwrap_or(0), self.queued().unwrap_or(0));
         // The engine leaves a span when it takes a request. Of one that it has not taken, the trace says when it came.
-        let (n, are, since) = match (self.active().unwrap_or(0), t.waiting) {
-            (0, (0, _)) => return None,
-            (0, (n, came)) => (n, "waiting", t.last.max(came)),
-            (n, _) => (n, "active", Some(t.last).filter(|l| *l > 0)?),
+        let (n, are, since) = match t.waiting {
+            _ if active > 0 => (active, "active", t.last),
+            (n, came) if n > 0 => (n, "waiting", t.last.max(came)),
+            _ if queued > 0 && t.last == 0 => (queued, "waiting", 0),
+            _ => return None,
         };
+        // While an engine hangs its server refuses requests, and what is written of these takes the place of all that was
+        // before it. Then the engine has given no sign since the first span that is left.
+        let (since, at_least) = if since > 0 { (since, "") } else { (t.from?, "at least ") };
         // A trace that has lost its first line does not say when it was.
         let epoch = Some(t.epoch_unix_us).filter(|e| *e > 0)?;
         let now = self.bundle.manifest.created_unix_ms.saturating_mul(1000).saturating_sub(epoch);
         let silent = Some(now.saturating_sub(since)).filter(|s| *s >= STUCK && !matches!(self.state(), Some("failed" | "stopped")))?;
         let requests = if n == 1 { "a request is".into() } else { format!("{n} requests are") };
-        Some(format!("no sign of the engine for {}, and {requests} {are}", time(silent)))
+        Some(format!("no sign of the engine for {at_least}{}, and {requests} {are}", time(silent)))
     }
 
     fn trace_gap(&self) -> Option<Finding> {
@@ -279,12 +308,15 @@ impl<'b> Case<'b> {
         if n == 0 {
             return None;
         }
-        let mut text = format!("{}: {engine} in the engine, {http} in handlers, {background} in the background", count(n, "panic"));
-        if let Some(last) = self.fault["panics"]["last"].as_array().and_then(|l| l.last()) {
-            let field = |name: &str| plain(last[name].as_str().unwrap_or("?"));
-            text += &format!("; the last one at {} in {}: {}", field("at"), field("thread"), field("message"));
-        }
-        finding("panic", Severity::Serious, text)
+        let text = format!("{}: {engine} in the engine, {http} in handlers, {background} in the background", count(n, "panic"));
+        finding("panic", Severity::Serious, text + &self.last_panic())
+    }
+
+    /// Where it was, for the end of a sentence. Only the file of a fault has that.
+    fn last_panic(&self) -> String {
+        let Some(last) = self.fault["panics"]["last"].as_array().and_then(|l| l.last()) else { return String::new() };
+        let field = |name: &str| plain(last[name].as_str().unwrap_or("?"));
+        format!("; the last one at {} in {}: {}", field("at"), field("thread"), field("message"))
     }
 
     fn weights_damaged(&self) -> Option<Finding> {
@@ -295,22 +327,49 @@ impl<'b> Case<'b> {
     }
 
     fn memory_low(&self) -> Option<Finding> {
-        let host = |path: &str| self.bundle.part(path).and_then(|b| std::str::from_utf8(b).ok()).unwrap_or_default();
-        let kib = |name: &str| host(part::MEMINFO).lines().find_map(|l| l.strip_prefix(name)?.trim().strip_suffix(" kB")?.parse::<f64>().ok());
-        let total = self.number("/frame/memory/total_bytes").or_else(|| Some(kib("MemTotal:")? * 1024.0)).filter(|t| *t > 0.0)?;
-        let available = self.number("/frame/memory/available_bytes").or_else(|| Some(kib("MemAvailable:")? * 1024.0))?;
-        let waits = |l: &str| l.strip_prefix("memory some avg10=")?.split(' ').next()?.parse().ok();
-        let pressure = self.number("/frame/memory/pressure_avg10").or_else(|| host("host/pressure").lines().find_map(waits)).unwrap_or(0.0);
+        let found: Vec<(Severity, String)> = self.memory_now().into_iter().chain(self.memory_before()).collect();
+        let severity = found.iter().map(|f| f.0).max()?;
+        let text: Vec<String> = found.into_iter().map(|f| f.1).collect();
+        finding("memory_low", severity, text.join("; "))
+    }
+
+    /// The number behind `name` in a file of the kernel, such as `memory some avg10=`.
+    fn of_the_host(&self, path: &str, name: &str) -> Option<f64> {
+        let text = self.bundle.part(path).and_then(|b| std::str::from_utf8(b).ok())?;
+        let number = |l: &str| l.strip_prefix(name)?.split_whitespace().next()?.parse().ok().filter(|n: &f64| n.is_finite());
+        text.lines().find_map(number)
+    }
+
+    fn memory_now(&self) -> Option<(Severity, String)> {
+        let kib = |name: &str| Some(self.of_the_host(part::MEMINFO, name)? * 1024.0);
+        let total = self.number("/frame/memory/total_bytes").or_else(|| kib("MemTotal:")).filter(|t| *t > 0.0)?;
+        let available = self.number("/frame/memory/available_bytes").or_else(|| kib("MemAvailable:"))?;
+        let waits = || self.of_the_host("host/pressure", "memory some avg10=");
+        let pressure = self.number("/frame/memory/pressure_avg10").or_else(waits).unwrap_or(0.0);
         let share = available / total;
         if share >= 0.05 && pressure <= 10.0 {
             return None;
         }
-        let gib = |bytes: f64| bytes / (1u64 << 30) as f64;
         let mut text = format!("{:.1} of {:.1} GiB of memory are available", gib(available), gib(total));
         if pressure > 10.0 {
             text += &format!(", and something waited for memory {pressure:.0} % of the time");
         }
-        finding("memory_low", if share < 0.02 { Severity::Critical } else { Severity::Warning }, text)
+        Some((if share < 0.02 { Severity::Critical } else { Severity::Warning }, text))
+    }
+
+    /// What came of it since the start, also if there is enough now. A unit or a container may allow less than the machine
+    /// has. How much of that is in use says nothing: the pages of the weights are in it, and can go at any time.
+    fn memory_before(&self) -> Vec<(Severity, String)> {
+        let of = |name: &str| self.of_the_host("host/cgroup", name);
+        let [out, killed] = ["memory.events oom ", "memory.events oom_kill "].map(|name| of(name).unwrap_or(0.0) as u64);
+        let refused = self.counted("sparkplug_memory_refused_total");
+        let limit = of("memory.max ").map(|most| format!(" (its limit is {:.1} GiB)", gib(most))).unwrap_or_default();
+        let found = [
+            (out, Severity::Warning, format!("the control group of the server ran out of memory {}{limit}", count(out, "time"))),
+            (killed, Severity::Warning, format!("{} in the control group of the server killed for want of memory", count(killed, "program"))),
+            (refused, Severity::Info, format!("{} refused for want of memory", count(refused, "request"))),
+        ];
+        found.into_iter().filter(|(n, ..)| *n > 0).map(|(_, severity, text)| (severity, text)).collect()
     }
 
     /// A bundle shows one moment, and a clock may be low while it rises. After some seconds the server says it itself. Its software
@@ -324,14 +383,24 @@ impl<'b> Case<'b> {
     fn request_failed(&self) -> Option<Finding> {
         let failed = self.list("/recent").iter().chain(self.list("/frame/requests")).filter(|r| r["finish"] == "failed");
         let ids: BTreeSet<u64> = failed.filter_map(|r| r["id"].as_u64()).chain(self.trace.failed.iter().copied()).collect();
-        let counted = self.sample("sparkplug_requests_total{outcome=\"failed\"}").unwrap_or(0.0) as u64;
-        let n = counted.max(ids.len() as u64);
+        // The engine counts them when it gives them up, and a handler when it hears of it.
+        let counted = self.counted("sparkplug_requests_total{outcome=\"failed\"}").max(self.counted("sparkplug_device_errors_total"));
+        let without_numbers = self.counted("sparkplug_numeric_faults_total");
+        let n = counted.max(without_numbers).max(ids.len() as u64);
         let mut text = format!("{} failed", count(n, "request"));
+        if without_numbers > 0 {
+            let some = if without_numbers < n { format!(" {without_numbers} of them") } else { String::new() };
+            text += &format!(",{some} because {} logits were not numbers", if without_numbers == 1 { "its" } else { "their" });
+        }
         let last: Vec<String> = ids.iter().rev().take(5).map(|id| format!("request {id}")).collect();
         if !last.is_empty() {
             text += &format!("; the last: {}", last.join(", "));
         }
-        (n > 0).then(|| finding("request_failed", Severity::Serious, text))?
+        let mut f = (n > 0).then(|| finding("request_failed", Severity::Serious, text))??;
+        // Only known answers tell whether the engine is to blame or the request.
+        f.advice =
+            (without_numbers > 0).then(|| "if a self-check passes (`POST /selfcheck`), look for what the requests without numbers have in common".into());
+        Some(f)
     }
 
     fn step_slow(&self) -> Option<Finding> {
@@ -375,11 +444,17 @@ impl<'b> Case<'b> {
 
     /// That the ring of a bundle does not go back to the start is no loss. This is about what a reader missed.
     fn spans_lost(&self) -> Option<Finding> {
-        let some = |n: Option<f64>, what: &str, missed: &str| n.filter(|n| *n >= 1.0).map(|n| format!("{} {missed}", count(n as u64, what)));
-        let of_the_page = some(self.number("/frame/spans_lost"), "span", "came too fast for the live page: its figures leave them out");
-        let dropped = self.sample("sparkplug_telemetry_records_dropped_total");
-        let of_the_file = some(dropped, "finished request", "did not get into the trace file, or to a collector");
-        let text: Vec<String> = [of_the_page, of_the_file].into_iter().flatten().collect();
+        let some = |n: u64, what: &str, missed: &str| (n > 0).then(|| format!("{} {missed}", count(n, what)));
+        let of_the_page = self.number("/frame/spans_lost").unwrap_or(0.0) as u64;
+        let of_the_file = self.counted("sparkplug_telemetry_records_dropped_total");
+        let exported = |result: &str| self.counted(&format!("sparkplug_trace_export_spans_total{{result=\"{result}\"}}"));
+        let text = [
+            some(of_the_page, "span", "came too fast for the live page: its figures leave them out"),
+            some(of_the_file, "finished request", "did not get into the trace file, or to a collector"),
+            some(exported("dropped"), "span", "never reached the collector"),
+            some(exported("rejected"), "span", "refused by the collector"),
+        ];
+        let text: Vec<String> = text.into_iter().flatten().collect();
         (!text.is_empty()).then(|| finding("spans_lost", Severity::Info, text.join("; ")))?
     }
 
@@ -445,6 +520,8 @@ pub(crate) struct Step {
 #[derive(Debug, Default)]
 pub(crate) struct Trace {
     epoch_unix_us: u64,
+    /// When the first span ended that is there, whoever has written it.
+    from: Option<u64>,
     first: u64,
     last: u64,
     /// In the order of time.
@@ -491,6 +568,7 @@ impl Trace {
                 continue;
             };
             let end = start.saturating_add(us);
+            t.from = Some(t.from.map_or(end, |from| from.min(end)));
             let kind = v["kind"].as_str().unwrap_or_default();
             // Whose trace a request belongs to is noted before the queue has taken it, or has not.
             if let Some(id) = v["request"].as_u64().filter(|_| !matches!(kind, "batch_step" | "trace_parent")) {

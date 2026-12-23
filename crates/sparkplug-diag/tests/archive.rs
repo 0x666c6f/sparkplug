@@ -7,7 +7,7 @@ use std::io::ErrorKind;
 use std::process::Command;
 
 use common::{meta, packed, part, Random};
-use sparkplug_diag::{examine, read, write, Part, ReadError, Reason, Redactor};
+use sparkplug_diag::{examine, read, write, Meta, Part, ReadError, Reason, Redactor};
 
 /// Counts what the thread of a test has allocated: now, and at most.
 struct Counting;
@@ -350,6 +350,29 @@ fn an_error_of_the_disk_is_none_of_the_file() {
     assert!(matches!(read(Broken), Err(ReadError::Io(e)) if e.to_string() == "the disk is gone"));
 }
 
+/// A signal may come at any read, also at the one that finds the end of the file.
+#[test]
+fn a_signal_is_no_error() {
+    struct Signals<'a> {
+        file: &'a [u8],
+        now: bool,
+    }
+    impl std::io::Read for Signals<'_> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            self.now = !self.now;
+            if self.now {
+                return Err(ErrorKind::Interrupted.into());
+            }
+            self.file.read(out)
+        }
+    }
+    let file = packed(&parts());
+    for now in [false, true] {
+        assert_eq!(read(Signals { file: &file, now }).unwrap().parts().count(), parts().len());
+        assert!(matches!(read(Signals { file: &[&file[..], b"x"].concat(), now }), Err(ReadError::Damaged(m)) if m.contains("after its end")));
+    }
+}
+
 #[test]
 fn parts_that_no_reader_would_take_are_not_written() {
     let refused = |parts: &[Part]| {
@@ -366,4 +389,18 @@ fn parts_that_no_reader_would_take_are_not_written() {
     let many: Vec<Part> = (0..65).map(|i| part(Box::leak(format!("f{i}").into_boxed_str()), "")).collect();
     refused(&many);
     assert_eq!(read(&packed(&many[..64])[..]).unwrap().parts().count(), 64);
+
+    // Nor a manifest. What an error of the engine and 64 files take at most is far from its limit.
+    let write = |version: String, message: String| {
+        let (meta, mut out) = (Meta { version, ..meta(Reason::Fault { message }) }, vec![]);
+        write(&[part("a", "b")], &meta, &Redactor::new(), &mut out).map(|()| out)
+    };
+    let bundle = read(&write("0.1.0".into(), "\u{1}".repeat(100_000)).unwrap()[..]).unwrap();
+    assert_eq!(bundle.manifest.reason, Reason::Fault { message: "\u{1}".repeat(4096) });
+    for (n, fits) in [(60_000, true), (70_000, false)] {
+        match write("9".repeat(n), String::new()) {
+            Ok(out) => assert!(fits && read(&out[..]).unwrap().manifest.version.len() == n),
+            Err(e) => assert!(!fits && e.kind() == ErrorKind::InvalidInput && e.to_string().starts_with("a bundle cannot hold \"manifest.json\" of 70"), "{e}"),
+        }
+    }
 }

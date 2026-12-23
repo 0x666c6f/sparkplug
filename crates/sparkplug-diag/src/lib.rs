@@ -25,7 +25,7 @@ mod spans;
 mod tar;
 
 use std::io::{self, Write};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use examine::{examine, Finding, Severity};
 pub use host::host_parts;
@@ -99,8 +99,7 @@ pub struct Meta {
 impl Meta {
     /// For a bundle that is made now.
     pub fn now(reason: Reason, version: impl Into<String>, git_sha: impl Into<String>) -> Meta {
-        let created = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-        Meta { reason, version: version.into(), git_sha: git_sha.into(), created_unix_ms: created.as_millis() as u64 }
+        Meta { reason, version: version.into(), git_sha: git_sha.into(), created_unix_ms: unix_time().as_millis() as u64 }
     }
 
     /// `sparkplug-bundle-20261222T084500.123Z-6d795e7.tar.gz`. In the order of their names, files are in the
@@ -130,6 +129,11 @@ impl Meta {
             files.join(",")
         )
     }
+}
+
+/// What the clock of the machine says.
+fn unix_time() -> Duration {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
 }
 
 /// `20261222T084500.123Z`, or with `-` as `dash` and `:` between the hours `2026-12-22T08:45:00.123Z`.
@@ -180,10 +184,15 @@ pub fn write(parts: &[Part], meta: &Meta, redactor: &Redactor, out: &mut impl Wr
     let files: Vec<(&str, &[u8])> = parts.iter().zip(&clean).map(|(p, bytes)| (p.path, &**bytes)).collect();
     // What stands in place of a value may be longer than the value was.
     check(&files)?;
+    let manifest = meta.manifest(&String::from_utf8_lossy(&message), &files);
+    if manifest.len() as u64 > MAX_MANIFEST_BYTES {
+        let why = format!("a bundle cannot hold {MANIFEST:?} of {} bytes", manifest.len());
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+    }
 
     let unix_s = meta.created_unix_ms / 1000;
     let mut gz = gzip::Writer::new(out)?;
-    tar::put(&mut gz, MANIFEST, meta.manifest(&String::from_utf8_lossy(&message), &files).as_bytes(), unix_s)?;
+    tar::put(&mut gz, MANIFEST, manifest.as_bytes(), unix_s)?;
     for (path, bytes) in files {
         tar::put(&mut gz, path, bytes, unix_s)?;
     }

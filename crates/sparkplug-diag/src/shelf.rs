@@ -15,7 +15,7 @@ pub(crate) const SUFFIX: &str = ".tar.gz";
 const UNFINISHED: &str = ".sparkplug-bundle-";
 /// After this time nobody writes to an unfinished file any more: its server was killed.
 const FORGOTTEN: Duration = Duration::from_secs(60);
-/// How long the end of it may take when the deadline has come: a rename, or taking an unfinished file away.
+/// How long the end of it may take when the deadline has come: a new name, or taking an unfinished file away.
 const GRACE: Duration = Duration::from_millis(100);
 
 /// Keeps the newest bundles in a directory. A bundle is there as a whole or not at all, and a disk that does
@@ -174,10 +174,11 @@ impl Job {
             let _ = fs::remove_file(&self.unfinished);
             return;
         }
-        let path = self.free_name(meta);
-        match written.and_then(|()| fs::rename(&self.unfinished, &path)) {
-            Ok(()) => {
+        match written.and_then(|()| self.give_name(meta, |from, to| fs::hard_link(from, to))) {
+            Ok(path) => {
                 let _ = tx.send(Ok(path.clone()));
+                // Its first name, unless that has become the other.
+                let _ = fs::remove_file(&self.unfinished);
                 // The name as well has to outlive a loss of power.
                 let _ = File::open(&self.shelf.dir).and_then(|d| d.sync_all());
                 self.shelf.clear(&path);
@@ -202,12 +203,21 @@ impl Job {
         file.sync_all()
     }
 
-    /// Two in the same millisecond, and the second one gets a number.
-    fn free_name(&self, meta: &Meta) -> PathBuf {
+    /// Two in the same millisecond, and the second one gets a number. A `link` fails where there is a file already, and a rename
+    /// would replace it: another thread or another server may be about to take the same name.
+    fn give_name(&self, meta: &Meta, link: impl Fn(&Path, &Path) -> io::Result<()>) -> io::Result<PathBuf> {
         let name = meta.file_name();
         let stem = name.trim_end_matches(SUFFIX);
         let names = std::iter::once(name.clone()).chain((2..100).map(|n| format!("{stem}-{n}{SUFFIX}")));
-        names.map(|n| self.shelf.dir.join(n)).find(|p| fs::symlink_metadata(p).is_err()).unwrap_or_else(|| self.shelf.dir.join(&name))
+        for path in names.map(|n| self.shelf.dir.join(n)) {
+            match link(&self.unfinished, &path) {
+                Ok(()) => return Ok(path),
+                Err(_) if fs::symlink_metadata(&path).is_ok() => {}
+                // Not every file system has links.
+                Err(_) => return fs::rename(&self.unfinished, &path).map(|()| path),
+            }
+        }
+        Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("there are 99 of the name {name}")))
     }
 }
 
@@ -248,6 +258,30 @@ mod tests {
             done.load(SeqCst) == 1
         };
         assert!((0..100).any(in_time));
+    }
+
+    /// Where there are links, and where a file can only be moved.
+    #[test]
+    fn a_bundle_never_takes_the_name_of_another() {
+        let none = |_: &Path, _: &Path| Err(io::ErrorKind::Unsupported.into());
+        for links in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let meta = Meta { reason: crate::Reason::Asked, version: "0.1.0".into(), git_sha: "6d795e7".into(), created_unix_ms: 5 };
+            let names: Vec<io::Result<String>> = (0..100)
+                .map(|i| {
+                    let unfinished = dir.path().join(format!("{UNFINISHED}{i}"));
+                    fs::write(&unfinished, i.to_string()).unwrap();
+                    let job = Job { shelf: Shelf::new(dir.path()), unfinished, state: Arc::default() };
+                    let path = if links { job.give_name(&meta, |a, b| fs::hard_link(a, b)) } else { job.give_name(&meta, none) }?;
+                    assert_eq!(fs::read_to_string(&path).unwrap(), i.to_string());
+                    Ok(path.file_name().unwrap().to_str().unwrap().to_string())
+                })
+                .collect();
+            let name = |more: &str| format!("sparkplug-bundle-19700101T000000.005Z-6d795e7{more}.tar.gz");
+            assert_eq!([0, 1, 98].map(|i| names[i].as_ref().unwrap().clone()), [name(""), name("-2"), name("-99")]);
+            assert_eq!(names[99].as_ref().unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read_to_string(dir.path().join(name(""))).unwrap(), "0", "the first one is still there");
+        }
     }
 
     #[test]

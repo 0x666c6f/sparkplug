@@ -90,6 +90,29 @@ fn the_newest_five_stay() {
     assert_eq!(names(&shelf.dir), [name(2000)]);
 }
 
+/// A fault and a person who asks, or two servers with one directory, in the same millisecond.
+#[test]
+fn those_that_come_at_once_are_all_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let shelf = Shelf { dir: dir.path().into(), keep: 100 };
+    for round in 0..12 {
+        let together = std::sync::Barrier::new(6);
+        let put = |i: usize| {
+            together.wait();
+            shelf.put(vec![part("a", format!("{round} {i}"))], &at(round), &Redactor::new(), soon()).unwrap()
+        };
+        std::thread::scope(|s| {
+            let threads: Vec<_> = (0..6).map(|i| s.spawn(move || (i, put(i)))).collect();
+            for (i, path) in threads.into_iter().map(|t| t.join().unwrap()) {
+                let bundle = read(File::open(&path).unwrap()).unwrap();
+                assert_eq!(bundle.part("a"), Some(format!("{round} {i}").as_bytes()), "{path:?}");
+            }
+        });
+    }
+    let names = names(dir.path());
+    assert_eq!((names.len(), names.iter().all(|n| n.starts_with("sparkplug-bundle-"))), (72, true), "{names:?}");
+}
+
 #[test]
 fn files_of_others_stay_and_what_was_cut_off_goes() {
     let dir = tempfile::tempdir().unwrap();

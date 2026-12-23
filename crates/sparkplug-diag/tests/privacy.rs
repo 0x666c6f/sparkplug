@@ -1,9 +1,12 @@
 //! Nothing private is in a bundle, and everything else is there as it was.
 mod common;
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use common::{meta, part, Random};
+use common::{computed_ms, meta, part, Random};
+use serde_json::{json, Value};
+use sparkplug_core::engine::GenerateRequest;
 use sparkplug_core::telemetry::{Span, SpanKind, Telemetry};
 use sparkplug_diag::{host_parts, read, write, Part, Reason, Redactor};
 
@@ -62,6 +65,7 @@ fn the_value_beside_the_name_of_a_secret_goes() {
         ("got {\\\"api_key\\\":\\\"let me in\\\",\\\"port\\\":1}", "got {\\\"api_key\\\":\\\"set\\\",\\\"port\\\":1}"),
         // In a URL.
         ("GET /v1/models?api_key=abc&limit=5 HTTP/1.1", "GET /v1/models?api_key=set&limit=5 HTTP/1.1"),
+        ("GET /v1/models?authorization=Bearer abc&limit=5 HTTP/1.1", "GET /v1/models?authorization=set&limit=5 HTTP/1.1"),
         ("proxy http://ada:letmein@proxy:3128/ in use", "proxy http://set@proxy:3128/ in use"),
         // By their shape alone.
         ("the key sk-proj-0123456789abcdefABCDEF was refused", "the key set was refused"),
@@ -111,6 +115,196 @@ fn json_is_read_as_json() {
     assert_eq!(clean(&deep("{\"password\":\"abc\"}")), deep("{\"password\":\"set\"}"));
 }
 
+/// The members of an object have no order, and not everybody writes them small.
+#[test]
+fn a_member_that_names_the_value_may_stand_anywhere() {
+    check(&[
+        (r#"{"value": "a b", "name": "MY_KEY"}"#, r#"{"value": "set", "name": "MY_KEY"}"#),
+        (r#"{"Name": "MY_KEY", "Value": "a b"}"#, r#"{"Name": "MY_KEY", "Value": "set"}"#),
+        (r#"{"value": "a b", "of": {"x": [1, "}"]}, "header": "authorization"}"#, r#"{"value": "set", "of": {"x": [1, "}"]}, "header": "authorization"}"#),
+        // Where there are two of them, one is enough.
+        (r#"{"key": "MY_KEY", "name": "a", "value": "b c"}"#, r#"{"key": "MY_KEY", "name": "a", "value": "set"}"#),
+        (r#"{"value": "b c", "name": "a", "key": "MY_KEY"}"#, r#"{"value": "set", "name": "a", "key": "MY_KEY"}"#),
+        // An attribute of OTLP has its value one level further in.
+        (r#"{"key": "MY_TOKEN", "value": {"stringValue": "a b"}}"#, r#"{"key": "MY_TOKEN", "value": {"stringValue": "set"}}"#),
+        (r#"{"token": {"value": "a b", "expires": 5}, "user": {"id": "a b"}}"#, r#"{"token": {"value": "set", "expires": 5}, "user": {"id": "set"}}"#),
+        // Eight digits count nothing.
+        (r#"{"token": 59405940, "n": 59405940, "m": 5940}"#, r#"{"token": "set", "n": "set", "m": 5940}"#),
+    ]);
+    unchanged(&[
+        r#"{"value": {"name": "MY_KEY"}, "name": "PORT"}"#,
+        r#"{"value": "a b", "of": {"name": "MY_KEY"}}"#,
+        r#"[{"value": "a b"}, {"name": "MY_KEY"}]"#,
+        r#"{"value": 5, "name": "MY_TOKEN"}"#,
+    ]);
+}
+
+/// What somebody wrote may hold any of the signs that end a value, and stand in a string that is in a string itself: an
+/// answer of the server in a line of the log, and that in a document.
+#[test]
+fn a_value_ends_where_it_ends() {
+    let signs = ["\"", "'", "`", "\\", "\\\"", "[", "]", "{", "}", ",", ":", " ", "\n", "\",\"n\":", "\"}]", "zebra"];
+    let json = |t: &str| Value::from(t).to_string();
+    let mut random = Random(45);
+    for i in 0..6000 {
+        let mut words = || (0..1 + random.below(6)).map(|_| signs[random.below(signs.len())]).collect::<String>();
+        let (a, b) = (format!("{}zebra{}", words(), words()), format!("{}zebra{}", words(), words()));
+        // As JSON and as Rust have it.
+        let (mut text, mut expected) = match i % 4 {
+            0 => (format!("got {{\"prompt\":{},\"n\":5}} at 6", json(&a)), r#"got {"prompt":"removed","n":5} at 6"#.to_string()),
+            1 => {
+                let messages = json!([{"role": "user", "content": a}, {"content": [{"text": b}]}]);
+                (format!("got {{\"messages\":{messages},\"n\":5}} at 6"), r#"got {"messages":removed,"n":5} at 6"#.to_string())
+            }
+            2 => (format!("got Login {{ password: Some({a:?}), n: 5 }} at 6"), r#"got Login { password: Some("set"), n: 5 } at 6"#.to_string()),
+            _ => (format!("got Chat {{ input: Parts([Text({a:?}), Text({b:?})]), n: 5 }} at 6"), "got Chat { input: removed, n: 5 } at 6".to_string()),
+        };
+        for deep in 0..4 {
+            assert_eq!(clean(&text), expected, "{deep} strings deep, from {text}");
+            assert_eq!(clean(&format!("{{\"said\": {}}}", json(&text))), format!("{{\"said\": {}}}", json(&expected)), "from {text}");
+            (text, expected) = (format!("said {} at 7", json(&text)), format!("said {} at 7", json(&expected)));
+        }
+    }
+    // Without an end it is the rest, and never a part of it.
+    check(&[(r#"got {"messages":[{"content":"a ] b } c"#, r#"got {"messages":removed"#), (r#"got {"prompt":"a \" b"#, r#"got {"prompt":"removed"#)]);
+}
+
+/// How a program writes down what it has in memory, how a log has its fields, and what a command and a URL say.
+#[test]
+fn the_words_of_a_request_go_however_they_are_printed() {
+    let mut request = GenerateRequest::greedy(vec![97_071, 18_793], 512);
+    request.prediction = vec![40_961];
+    let one_line = format!("refused {request:?}");
+    assert_eq!(clean(&one_line), one_line.replace("[97071, 18793]", "removed").replace("[40961]", "removed"));
+    let lines = clean(&format!("refused {request:#?}"));
+    assert!(lines.contains("prompt: removed,\n    prediction: removed,\n    max_new_tokens: 512,"), "{lines}");
+
+    let body = json!({"model": "m", "messages": [{"content": [{"text": "my zebra"}]}], "authorization": "Bearer zebra", "input": "zebra", "n": 5});
+    assert_eq!(
+        clean(&format!("refused {body:?}")),
+        r#"refused Object {"authorization": set, "input": removed, "messages": removed, "model": String("m"), "n": Number(5)}"#
+    );
+    assert!(!clean(&format!("refused {body:#?}")).contains("zebra"));
+
+    check(&[
+        ("Message { role: User, content: Some(Text(\"a ) b\")) }", "Message { role: User, content: Some(removed) }"),
+        ("Chat { input: Words { of: [\"a } b\"] }, n: 5 }", "Chat { input: removed, n: 5 }"),
+        (
+            "Login { user: Some(\"eve\"), email: \"eve@example.org\", token: Secret(\"a b\"), n: 5 }",
+            "Login { user: Some(\"set\"), email: \"set\", token: set, n: 5 }",
+        ),
+        ("{'prompt': 'it\\'s', 'n': 5}", "{'prompt': 'removed', 'n': 5}"),
+        ("WARN refused prompt=\"my words\" n=5", "WARN refused prompt=\"removed\" n=5"),
+        ("sparkplug run --prompt='my words' --k 2", "sparkplug run --prompt='removed' --k 2"),
+        ("sparkplug run --prompt=my password: a b --k 2", "sparkplug run --prompt=removed --k 2"),
+        ("GET /x?prompt=my+words&user=eve%40example.org&n=5 HTTP/1.1", "GET /x?prompt=removed&user=set&n=5 HTTP/1.1"),
+        // Other names for the same.
+        (
+            r#"{"prompt_ids": [1, 2], "generated_ids": [3], "output_text": "a b", "instructions": "a b", "refusal": "a b", "tool_calls": [{"id": "a"}]}"#,
+            r#"{"prompt_ids": "removed", "generated_ids": "removed", "output_text": "removed", "instructions": "removed", "refusal": "removed", "tool_calls": "removed"}"#,
+        ),
+        (r#"{"prediction": {"content": [{"text": "a b"}], "accepted": 5}}"#, r#"{"prediction": {"content": "removed", "accepted": 5}}"#),
+        ("token_ids: [1, 2], reasoning_text: \"a b\"", "token_ids: removed, reasoning_text: \"removed\""),
+    ]);
+    // How many there are, and that there are none.
+    unchanged(&[
+        "energy_per_token=0.123456789 bytes_per_token: 123456789, tokens: 5, input=4, tool_calls: 3",
+        r#"{"energy_per_token": 0.123456789, "bytes_per_token": 123456789, "prompt": [], "messages": [], "input": {}, "tool_calls": 3}"#,
+        r#"{"tokens": {"prompt": 5, "completion": 7}, "prediction": {"accepted": 5, "rejected": 7, "of": null}}"#,
+        "prompt: [], prediction: [], content: None, the prompt: a text, the user: a person, and an input (see [1])",
+        "it ends with a stop token: `ignore_eos` does not go with it, invalid token: expected a string",
+        "use --prompt: what to say, and fn chat(&content: &str, &user: Name)",
+    ]);
+}
+
+/// What a program prints of its settings, in a line or in many, on its own or in a string, and cut off anywhere.
+#[test]
+fn printed_settings_do_not_tell_a_secret() {
+    #[derive(Debug)]
+    #[allow(dead_code)]
+    struct Secret(&'static str);
+    #[derive(Debug)]
+    #[allow(dead_code)]
+    struct Settings {
+        port: u16,
+        api_key: Option<&'static str>,
+        hf_token: Secret,
+        password: Option<Secret>,
+        auth: Option<BTreeMap<&'static str, Secret>>,
+        extra: BTreeMap<&'static str, &'static str>,
+        user: Option<&'static str>,
+        slots: usize,
+    }
+    let secret = r#"a zebra, "b" (zebra) {it's} [c zebra"#;
+    let settings = Settings {
+        port: 8080,
+        api_key: Some(secret),
+        hf_token: Secret(secret),
+        password: Some(Secret(secret)),
+        auth: Some([("basic", Secret(secret))].into()),
+        extra: [("x-api-key", secret)].into(),
+        user: Some(secret),
+        slots: 4,
+    };
+    let expected = r#"Settings { port: 8080, api_key: Some("set"), hf_token: set, password: Some(set), auth: Some(set), extra: {"x-api-key": "set"}, user: Some("set"), slots: 4 }"#;
+    let (line, lines) = (format!("{settings:?}"), format!("{settings:#?}"));
+    assert_eq!(clean(&line), expected);
+    // In lines it says the same.
+    let joined = clean(&lines).split_whitespace().collect::<String>().replace(",)", ")").replace(",}", "}");
+    assert_eq!(joined, expected.replace(' ', ""));
+    for text in [line, lines] {
+        let in_a_string = Value::from(text.as_str()).to_string();
+        for text in [&text, &in_a_string, &format!("got {in_a_string}")] {
+            for end in 0..=text.len() {
+                let cleaned = clean(&text[..end]);
+                assert!(!cleaned.contains("ze") && !cleaned.contains("bra"), "{cleaned}\n  from {}", &text[..end]);
+            }
+        }
+    }
+
+    // A password may look like that as well.
+    check(&[
+        ("password: abc(\"def", "password: set"),
+        ("password: abc {horse battery} staple", "password: set"),
+        ("password: Some(Abc(\"def", "password: Some(set"),
+        ("found MY_TOKEN = Abc(\"def, and", "found MY_TOKEN = set"),
+        // The end of the string around it, or a value that has been cut off: only what follows can tell.
+        ("log \"MY_TOKEN=abc(\" end\nmore", "log \"MY_TOKEN=set\" end\nmore"),
+        ("log \"MY_TOKEN=abc(\" end", "log \"MY_TOKEN=set"),
+        ("log \"MY_TOKEN=abc(\" OTHER_TOKEN=\"def\"", "log \"MY_TOKEN=set\" OTHER_TOKEN=\"set\""),
+        ("MY_KEY=abc {} def\nPORT=1", "MY_KEY=set\nPORT=1"),
+    ]);
+    // The line may end before the value begins.
+    unchanged(&["log \"MY_KEY=Some(\n5"]);
+}
+
+#[test]
+fn the_login_in_a_url_goes_whatever_the_password_is() {
+    let long = format!("git clone https://oauth2:{}@example.org/x", "aZ09".repeat(1000));
+    check(&[
+        ("postgres://eve:a,b@db:5432/x", "postgres://set@db:5432/x"),
+        ("postgres://eve:a#b@db/x, postgres://eve:a/b?c@db/x", "postgres://set@db/x, postgres://set@db/x"),
+        // A port has one to five digits.
+        ("postgres://eve:/ab@db/x, postgres://eve:123456/7@db/x", "postgres://set@db/x, postgres://set@db/x"),
+        ("redis://:letmein@db:1 and http://eve@db", "redis://set@db:1 and http://set@db"),
+        (&long, "git clone https://set@example.org/x"),
+        ("http://a:80,http://b:81/x,http://eve:letmein@c:82,http://d", "http://a:80,http://b:81/x,http://set@c:82,http://d"),
+        // Found here, it goes from other places too.
+        ("amqp://eve:Zq81,vXw0@db\nopened /run/Zq81,vXw0", "amqp://set@db\nopened /run/set"),
+    ]);
+    unchanged(&["http://localhost:8080/x@v1, https://example.org/@scope/pkg?at=a@b, http://[::1]:80/a@b, http://a:80,http://b:81"]);
+}
+
+/// Their beginnings are put together with the rest here, so that nobody takes this file for a leak.
+#[test]
+fn the_keys_of_other_services_are_known_by_their_shape() {
+    for begins in ["gsk_", "xai-", "pplx-", "r8_", "dckr_pat_", "xapp-", "ASIA", "AKIA", "ghp_", "nvapi-"] {
+        let key = format!("{begins}{}", "0A1B2C3D4E5F6G7H8J9K");
+        check(&[(&format!("the key {key} was refused"), "the key set was refused"), (&format!("[\"{key}\"]"), "[\"set\"]")]);
+        unchanged(&[&format!("the key {begins}... was refused, x{key}")]);
+    }
+}
+
 #[test]
 fn directories_and_names_of_people_and_machines_go() {
     check(&[
@@ -132,6 +326,8 @@ fn directories_and_names_of_people_and_machines_go() {
         known(r#"{"by_key": {"hunter2": 5, "a": "log_hunter2.txt"}, "b": "xhunter21"}"#),
         r#"{"by_key": {"set": 5, "a": "log_set.txt"}, "b": "xhunter21"}"#
     );
+    // As a URL has it, in either way to write it.
+    check(&[("A_KEY=one Two/3\nGET /x?q=one%20Two%2F3&r=one%20Two%2f3", "A_KEY=set\nGET /x?q=set&r=set")]);
     // A secret with a space in it, once found, goes as a whole from where only its first word is seen.
     check(&[("A_KEY=one Two3\nand then A_KEY=one Two3, or --a-key one Two3", "A_KEY=set\nand then A_KEY=set, or --a-key set")]);
     // Names that are words as well.
@@ -422,6 +618,12 @@ fn a_text_of_any_kind_is_taken() {
         "-----END ",
         "eyJhbGciOiJI",
         "Some(",
+        "Some(\n",
+        "\"API_KEY=",
+        "Array [",
+        "Text(",
+        "messages",
+        "\"name\"",
         "b\"",
         "null",
         "1e5",
@@ -465,6 +667,19 @@ fn a_text_of_any_kind_is_taken() {
         assert!(!document(&text) || document(&clean), "{:?}\n{:?}", String::from_utf8_lossy(&text), String::from_utf8_lossy(&clean));
     }
     assert!(documents >= 5000, "{documents}");
+}
+
+/// Nothing makes the redactor look at all the rest of a text again and again.
+#[test]
+fn a_long_text_is_cleaned_in_a_moment() {
+    let lists = ["\"key\":[", "\"host\":{", "key: Foo {", "password: Foo([\n", "messages:[\""];
+    for of in lists.into_iter().chain(["://", "://a:b", "\"prompt\":\"", "{\"value\":", "x --prompt= ", "token: Some(\"\n"]) {
+        let text = of.repeat(400_000 / of.len()) + &"]\n".repeat(50_000);
+        let begin = computed_ms();
+        redactor().clean(&[text.as_bytes(), format!("[{}1]", format!("{{\"value\":1,\"n\":\"{of:?}\"}},").repeat(2000)).as_bytes()]);
+        let took = computed_ms() - begin;
+        assert!(took < 1500, "{of}: {took} ms");
+    }
 }
 
 #[test]

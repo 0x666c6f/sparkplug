@@ -113,9 +113,13 @@ impl Server {
     fn report(&self, seconds: u64, reason: Reason) -> Report {
         let page = http(self.addr, "GET /metrics", "");
         // These count from zero, and `examine` says something from one on. The others show below what they are called.
-        for name in ["head_audit_disagreements", "telemetry_records_dropped"] {
-            assert!(page.contains(&format!("\nsparkplug_{name}_total 0\n")), "{name}: {page}");
+        let exported = ["rejected", "dropped"].map(|result| format!("trace_export_spans_total{{result=\"{result}\"}}"));
+        let names = ["head_audit_disagreements_total", "telemetry_records_dropped_total", "memory_refused_total", "numeric_faults_total"];
+        for name in names.into_iter().chain(["self_checks_total{result=\"wrong\"}"]).chain(exported.iter().map(String::as_str)) {
+            assert!(page.contains(&format!("\nsparkplug_{name} 0\n")), "{name}: {page}");
         }
+        let failed = self.fail.load(SeqCst) as u8;
+        assert!(page.contains(&format!("\nsparkplug_device_errors_total {failed}\n")), "{page}");
         let metrics = Part { path: part::METRICS, bytes: page.split_once("\r\n\r\n").unwrap().1.into() };
         let parts = [metrics, trace(self.engine.telemetry(), &[])];
         let now = Meta::now(reason, "0.1.0", "6d795e7");
