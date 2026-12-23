@@ -2,9 +2,9 @@
 
 **High-throughput, low-latency LLM inference engine for the NVIDIA DGX Spark (GB10, `sm_121a`) — Rust host, minimal CUDA, single binary, single-file `.splug` weights.**
 
-`sparkplug` runs stock open-weight models with zero-KL engine-side optimizations: a memory-mapped `.splug` weight layout ordered for kernel streaming, full-step CUDA Graphs, Multi-Token Prediction (MTP) speculative decoding, prefix caching, and an OpenAI-compatible HTTP server with a zero-dependency Python client.
+`sparkplug` runs released open-weight checkpoints with zero-KL engine-side optimizations: a memory-mapped `.splug` weight layout ordered for kernel streaming, full-step CUDA Graphs, Multi-Token Prediction (MTP) speculative decoding, prefix caching, and an OpenAI-compatible HTTP server with a zero-dependency Python client.
 
-> **Status:** Active development (`v0.1.0`). Verified end-to-end on a single **NVIDIA DGX Spark (GB10, `sm_121a`, 128 GB LPDDR5X unified memory)** running stock `NemoChonk-Nano-95B-A7B`. CPU-only builds and the scalar reference backend run on any Linux host without a GPU.
+> **Status:** Active development (`v0.1.0`). Verified end-to-end on a single **NVIDIA DGX Spark (GB10, `sm_121a`, 128 GB LPDDR5X unified memory)** running `NemoChonk-Nano-95B-A7B` with its routed experts quantized to 2.25 bits per weight (W25). CPU-only builds and the scalar reference backend run on any Linux host without a GPU.
 
 ---
 
@@ -22,7 +22,7 @@
 
 ## Verified Benchmarks
 
-All figures below are `[MEASURED]` on a single calm **NVIDIA DGX Spark (GB10, `sm_121a`)** running stock `NemoChonk-Nano-95B-A7B` (CUDA 13.0.88, commit `6562d82`, except cold prefill measured on `e9a437f`):
+All figures below are `[MEASURED]` on a single calm **NVIDIA DGX Spark (GB10, `sm_121a`)** running `NemoChonk-Nano-95B-A7B` with its routed experts quantized to 2.25 bits per weight (recipe `w25-int4-mxfp8`; CUDA 13.0.88, commit `6562d82`, except cold prefill measured on `e9a437f`):
 
 | Workload | Configuration | Result | Latency / Notes |
 |---|---|---:|---|
@@ -30,8 +30,10 @@ All figures below are `[MEASURED]` on a single calm **NVIDIA DGX Spark (GB10, `s
 | **Decode `c4`** | 4 concurrent streams, `K = 1`, `T = 0` | **258.7 tok/s** | Aggregate; ITL p50 **25.97 ms** |
 | **Decode `c8`** | 8 concurrent streams, `K = 1`, `T = 0` | **362.5 tok/s** | Aggregate; ITL p50 **37.18 ms** (24-row `--mtp-full-batch 8`: **347.8 tok/s**) |
 | **Decode `c16`** | 16 distinct prompts, `K = 1`, `T = 0` | **366.5 tok/s** | Aggregate; ITL p50 **74.37 ms** |
-| **`prod-bench` `c8`** | Shared prompt across 8 streams | **505 tok/s** | Aggregate decode throughput |
+| **`prod-bench` `c8`** | Shared prompt across 8 streams | **505 tok/s** | Aggregate |
 | **Cold prefill** | G-P1 / G-P2 (`e9a437f`) | **3,625 / 3,585 tok/s** | Meets ≥ 3,500 tok/s gate |
+
+The rates of `c1` and `prod-bench` include the time to the first token; those of `c4`, `c8` and `c16` are of the decode alone.
 
 **Verification gates on `6562d82` `[MEASURED]`:**
 - Numerical parity: **5,542 / 5,542** comparisons passed (0 failures).
@@ -210,7 +212,7 @@ print("\n", stream.answer.usage)
 
 ## Configuration & Common Flags
 
-Every flag can also stand in a TOML file (`--config FILE` / `SPARKPLUG_CONFIG`). The global flags and all flags of `serve` have an environment variable as well, which `run`, `bench` and `doctor` read for the flags they share with `serve`. The flags of `convert` have none. Precedence: **CLI flag > environment variable > config file**.
+Every flag can also stand in a TOML file (`--config FILE` / `SPARKPLUG_CONFIG`). The global flags and all flags of `serve` have an environment variable as well, which `run`, `bench` and `doctor` read for the flags they share with `serve`. The flags of `convert` and `export-taps` have none. Precedence: **CLI flag > environment variable > config file**.
 
 ### Global Flags
 
@@ -229,8 +231,8 @@ Every flag can also stand in a TOML file (`--config FILE` / `SPARKPLUG_CONFIG`).
 | `--host` / `--port` | `SPARKPLUG_HOST` / `SPARKPLUG_PORT` | `127.0.0.1` / `8000` | HTTP bind address and port |
 | `--served-model-name` | `SPARKPLUG_SERVED_MODEL_NAME` | `nemochonk-nano` | Model ID(s) advertised on `/v1/models` |
 | `--api-key` | `SPARKPLUG_API_KEY` | — | Require Bearer authentication |
-| `--backend` | `SPARKPLUG_BACKEND` | `auto` | Execution backend (`auto`, `cuda`, `reference`) |
-| `--max-context` | `SPARKPLUG_MAX_CONTEXT` | `131072` | Maximum context window in tokens (≥ 64) |
+| `--backend` | `SPARKPLUG_BACKEND` | `auto` | Execution backend: `auto`, `cuda`, `reference`, or `shadow`, which runs both and compares them |
+| `--max-context` | `SPARKPLUG_MAX_CONTEXT` | `131072` | Context window of each slot in tokens (64 to 524,288, a multiple of 64) |
 | `--max-concurrency` | `SPARKPLUG_MAX_CONCURRENCY` | `8` | Concurrent active requests (`1..=16`) |
 | `--mtp-k` | `SPARKPLUG_MTP_K` | `2` | MTP draft depth (`0..=7`; `0` disables speculative decoding) |
 | `--k-policy` | `SPARKPLUG_K_POLICY` | `auto` (`serve`) / `fixed` (`run`, `bench`) | Adaptive (`auto`) or fixed draft count per step |
@@ -244,6 +246,16 @@ Every flag can also stand in a TOML file (`--config FILE` / `SPARKPLUG_CONFIG`).
 
 Full CLI and HTTP contract: [docs/API_AND_CLI.md](docs/API_AND_CLI.md) · Python client guide: [docs/SDK.md](docs/SDK.md).
 
+### Exporting Training Data for a Drafter (`export-taps`)
+
+```bash
+sparkplug export-taps --model nemochonk-nano.splug --input sequences.jsonl --output taps/
+```
+
+An EAGLE-3 drafter learns from what the model computes in a prefill. For each line of `--input`, an object with `token_ids`, `tokens`, `prompt` or `text`, this command is there to write the hidden vectors behind three trunk layers (`--taps`, default `2,20,39`) and the `--top-k` best logits of every token to numbered shards in `--output` ([ADR-013](docs/ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §2).
+
+**It writes no shards yet.** The hook that captures those vectors on the GPU is not connected, so the command checks the artifact and the whole input, says so, and ends with exit code 4.
+
 ### HTTP Endpoints
 
 | Method & Path | Purpose |
@@ -253,7 +265,7 @@ Full CLI and HTTP contract: [docs/API_AND_CLI.md](docs/API_AND_CLI.md) · Python
 | `POST /v1/responses` | OpenAI Responses API |
 | `GET /v1/models`, `GET /v1/models/{id}` | List or inspect served models |
 | `POST /tokenize`, `POST /detokenize` | Tokenizer utilities |
-| `POST /selfcheck` | Trigger an on-demand self-check |
+| `POST /selfcheck` | Run the self-check now (`404` where the server has no known answers) |
 | `GET /health`, `GET /healthz` | Liveness and readiness probe |
 | `GET /metrics` | Prometheus metrics scrape endpoint |
 | `GET /openapi.json` | OpenAPI schema |
@@ -264,7 +276,7 @@ Full CLI and HTTP contract: [docs/API_AND_CLI.md](docs/API_AND_CLI.md) · Python
 
 ```
 HTTP clients ──► sparkplug-server    OpenAI API · chat templates · SSE · tool calls
-terminal     ──► sparkplug-cli       serve · run · bench · convert · doctor
+terminal     ──► sparkplug-cli       serve · run · bench · convert · export-taps · doctor
                        │
                  sparkplug-core      engine · scheduler · prefix cache · reference backend
           ┌────────────┼────────────────────┐
@@ -276,7 +288,7 @@ terminal     ──► sparkplug-cli       serve · run · bench · convert · d
 
 | Crate / Directory | Role |
 |---|---|
-| `crates/sparkplug-cli` | Main `sparkplug` binary (`serve`, `run`, `bench`, `convert`, `doctor`) |
+| `crates/sparkplug-cli` | Main `sparkplug` binary (`serve`, `run`, `bench`, `convert`, `export-taps`, `doctor`) |
 | `crates/sparkplug-server` | Axum HTTP server, OpenAI-compatible routes, SSE, parsers |
 | `crates/sparkplug-core` | Inference engine, continuous batching, prefix cache, telemetry, CPU reference backend |
 | `crates/sparkplug-cuda` | CUDA C++ kernels for `sm_121a`, `build.rs` nvcc + SASS lint, C FFI shim |
@@ -287,8 +299,9 @@ terminal     ──► sparkplug-cli       serve · run · bench · convert · d
 | `crates/sparkplug-ssd-cache` | Optional SSD-backed prefix cache |
 | `crates/sparkplug-dashboard` | Live telemetry web dashboard (library; not mounted by `serve` yet) |
 | `crates/sparkplug-otlp` | OTLP trace export |
-| `crates/sparkplug-diag`, `sparkplug-live` | Diagnostic bundles and live metrics (libraries; not used by `serve` yet) |
-| `crates/sparkplug-tp`, `sparkplug-exl3`, `sparkplug-mxfp4s2`, `sparkplug-eagle3`, `sparkplug-prune`, `sparkplug-shortlist`, `sparkplug-dualstream` | Version-2 / experimental tracks (TP2 RDMA, quantization, drafters, pruning) |
+| `crates/sparkplug-diag`, `sparkplug-live` | Diagnostic bundles, which `doctor --bundle FILE.tar.gz` reads, and live metrics (libraries; not used by `serve` yet) |
+| `crates/sparkplug-eagle3` | EAGLE-3 drafter: grafting one onto an artifact (`convert --eagle3`), training shards (`export-taps`) |
+| `crates/sparkplug-tp`, `sparkplug-exl3`, `sparkplug-mxfp4s2`, `sparkplug-prune`, `sparkplug-shortlist`, `sparkplug-dualstream` | Version-2 / experimental tracks (TP2 RDMA, quantization, pruning, a two-stage LM head, dual-stream steps) |
 | `sdk/python` | Zero-dependency Python client (`sparkplug-client`) |
 | `tools/prod_bench` | `prod-bench` HTTP load, decode, prefill, and Needle-in-a-Haystack benchmark tool |
 | `deploy/` | Systemd / observability configs (Grafana dashboard & alerts in `deploy/observability/`) |
@@ -324,21 +337,22 @@ Measured numbers, each with its commit and the load of the machine: [docs/PERF_L
 ## Limitations & Scope
 
 - **Hardware target:** GPU kernels are built and tuned for **NVIDIA DGX Spark (GB10, `sm_121a`)**. Other CUDA architectures are not tested.
-- **Model scope:** End-to-end GPU inference is currently verified on stock `NemoChonk-Nano-95B-A7B`. Additional architectures (dense GQA, Qwen4 MoE, Pixtral vision) are in CPU/spec stages.
+- **Model scope:** End-to-end GPU inference is currently verified on `NemoChonk-Nano-95B-A7B` only. Additional architectures (dense GQA for Muse-Glimmer, Qwen4 MoE, Pixtral vision) are in CPU/spec stages.
 - **Concurrency:** Up to 16 concurrent requests per instance (`--max-concurrency 1..=16`).
 - **Structured output:** `response_format` and tools with `strict: true` hold the answer to JSON Schema (Draft 7). A schema with a keyword that cannot be enforced, such as `pattern`, is refused with an error that names it ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.5). It has been tested on the CPU reference backend, not yet with a real model on the GPU.
-- **Libraries only:** The dashboard, live metrics, and diagnostic bundles are not wired into the server yet.
+- **Libraries only:** The dashboard, live metrics, and diagnostic bundles are not wired into the server yet. `sparkplug doctor --bundle` reads a bundle; nothing in the program writes one.
 - **Weights not included:** Model weights are not distributed with this repository.
 
 ---
 
 ## Contributing
 
-Bug reports, benchmarks on DGX Spark hardware, and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) covers the workflow, the stock-model and zero-KL policy, and how to report benchmarks. Before opening a PR:
+Bug reports, benchmarks on DGX Spark hardware, and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) covers the workflow, the engine policy (released checkpoints, zero KL), and how to report benchmarks. Before opening a PR:
 
 1. Run `cargo test --workspace` (CPU tests pass without a GPU).
 2. Run `cargo clippy --workspace --all-targets` and `cargo fmt --check`.
-3. Keep engine optimizations **zero-KL** (verified against the scalar reference / `K = 0` exactness gate) and include hardware/commit details for any benchmark claims.
+3. Run `tools/ci/ci.sh --no-model-files` for all that CI checks, or name some of its stages, such as `tools hygiene`, which take seconds and need no Rust ([tools/ci/README.md](tools/ci/README.md)).
+4. Keep engine optimizations **zero-KL** (verified against the scalar reference / `K = 0` exactness gate) and include hardware/commit details for any benchmark claims.
 
 Participation is covered by the [Code of Conduct](CODE_OF_CONDUCT.md). Please report vulnerabilities privately, as described in [SECURITY.md](SECURITY.md). Release notes are in [CHANGELOG.md](CHANGELOG.md).
 
