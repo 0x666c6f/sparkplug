@@ -1,12 +1,17 @@
 //! `sparkplug-prune`: analyse, repack and verify dead hidden units of MoE experts, and calibrate how
 //! many of them a router reads. CPU only; the sources are opened read-only.
+
+// `println!` and `eprintln!` panic if they cannot write, and with them goes the work: `print` and `log`.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
+use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 
-use sparkplug_prune::analyze::{analyze, AnalyzeOptions};
+use sparkplug_prune::analyze::{analyze, pool, AnalyzeOptions};
 use sparkplug_prune::fixture::{route_trace, write_checkpoint, LayerFixture};
 use sparkplug_prune::mask::PackView;
 use sparkplug_prune::mmap::MappedPack;
@@ -280,13 +285,46 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
     std::fs::write(path, bytes).map_err(|e| PruneError::io(path.display(), e))
 }
 
-/// Refuses an output that is one of the files this command reads. They are compared as files, not as
-/// names: a detour, a symlink and a hard link lead to the same one. To be called before the work, at
-/// the end of which that file would be gone.
-fn keep_inputs(output: &Path, inputs: &[PathBuf]) -> Result<()> {
+/// Writes to standard output what a command has to say. One that takes no more, such as a file on a full
+/// disk, is an error like any other. A reader that has seen enough (`| head`) is none: the command goes
+/// on, and ends with the status of what it found.
+fn print(text: &str) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(PruneError::io("stdout", e)),
+        _ => Ok(()),
+    }
+}
+
+/// Writes one line to standard error. If nobody takes it, there is nobody to tell.
+fn log(line: impl std::fmt::Display) {
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+/// The end of a command that has a report for people and, if a file is named for it, one for programs.
+/// Both are tried: that one of them cannot be written does not cost the other, which took as long.
+fn write_reports(text: &str, json: Option<&Path>, doc: impl FnOnce() -> serde_json::Value) -> Result<()> {
+    let written = json.map_or(Ok(()), |path| -> Result<()> {
+        write_file(path, serde_json::to_string_pretty(&doc()).expect("JSON values serialise").as_bytes())?;
+        log(format_args!("wrote {}", path.display()));
+        Ok(())
+    });
+    match (written, print(text)) {
+        (Err(json), Err(stdout)) => Err(json.within(stdout)),
+        (written, printed) => written.and(printed),
+    }
+}
+
+/// Whether two names lead to one file. A detour, a symlink and a hard link do.
+fn same_file(a: &Path, b: &Path) -> bool {
     let file = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
-    let Some(there) = file(output) else { return Ok(()) };
-    match inputs.iter().find(|p| file(p) == Some(there)) {
+    file(a).is_some_and(|there| file(b) == Some(there))
+}
+
+/// Refuses an output that is one of the files this command reads. To be called before the work, at the end
+/// of which that file would be gone.
+fn keep_inputs(output: &Path, inputs: &[PathBuf]) -> Result<()> {
+    match inputs.iter().find(|p| same_file(output, p)) {
         Some(input) => {
             Err(PruneError::invalid(format!("{} is an input of this command ({}): give the output another name", output.display(), input.display())))
         }
@@ -296,7 +334,7 @@ fn keep_inputs(output: &Path, inputs: &[PathBuf]) -> Result<()> {
 
 fn cmd_analyze(a: AnalyzeArgs) -> Result<ExitCode> {
     let src = source::open(&a.source)?;
-    eprintln!("{}", src.describe());
+    log(src.describe());
     if let Some(json) = &a.json {
         keep_inputs(json, &src.files())?;
     }
@@ -310,7 +348,7 @@ fn cmd_analyze(a: AnalyzeArgs) -> Result<ExitCode> {
         keep_masks: false,
     };
     let report = analyze(src.as_ref(), &opts)?;
-    print!("{}", report.to_markdown());
+    let mut text = report.to_markdown();
     let model = StepModel::C1_K2;
     let mut projections = Vec::new();
     // Routed experts in their own kind first (what a scan of these bytes proves), then in every
@@ -321,22 +359,18 @@ fn cmd_analyze(a: AnalyzeArgs) -> Result<ExitCode> {
     for target in routed {
         for granularity in Granularity::ALL {
             let p = project(&report, target, granularity, &model);
-            println!("\n{}", p.to_markdown(&model));
+            text += &format!("\n{}\n", p.to_markdown(&model));
             projections.push(p.to_json());
         }
     }
-    println!("Every projection assumes the experts of a layer are visited uniformly; a route census (ADR-012 E-M3) would replace that assumption.");
-    if let Some(path) = a.json {
-        let doc = serde_json::json!({"analysis": report.to_json(), "projections": projections});
-        write_file(&path, serde_json::to_string_pretty(&doc).expect("JSON values serialise").as_bytes())?;
-        eprintln!("wrote {}", path.display());
-    }
+    text += "Every projection assumes the experts of a layer are visited uniformly; a route census (ADR-012 E-M3) would replace that assumption.\n";
+    write_reports(&text, a.json.as_deref(), || serde_json::json!({"analysis": report.to_json(), "projections": projections}))?;
     Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_repack(a: RepackArgs) -> Result<ExitCode> {
     let src = source::open(&a.source)?;
-    eprintln!("{}", src.describe());
+    log(src.describe());
     let inputs: Vec<PathBuf> = src.files().into_iter().chain(a.masks_from.clone()).collect();
     keep_inputs(&a.output, &inputs)?;
     let opts = RepackOptions {
@@ -357,17 +391,16 @@ fn cmd_repack(a: RepackArgs) -> Result<ExitCode> {
         None => MaskSource::Scan { epsilon: a.epsilon },
     };
     let report = repack(src.as_ref(), masks, &a.output, &opts)?;
-    print!("{}", report.to_markdown());
-    println!("wrote {}", a.output.display());
+    print(&format!("{}wrote {}\n", report.to_markdown(), a.output.display()))?;
     if a.verify == 0 {
         return Ok(ExitCode::SUCCESS);
     }
     let mapped = MappedPack::open(&a.output)?;
     let view = mapped.view()?;
-    view.verify()?;
+    pool(a.threads)?.install(|| view.verify())?;
     let parity =
         verify_parity(src.as_ref(), &view, &ParityOptions { per_layer: Some(a.verify), threads: a.threads, layers: a.layers, ..ParityOptions::default() })?;
-    print!("\n{}", parity.to_markdown());
+    print(&format!("\n{}", parity.to_markdown()))?;
     Ok(if parity.holds() { ExitCode::SUCCESS } else { ExitCode::from(2) })
 }
 
@@ -375,16 +408,16 @@ fn cmd_verify(a: VerifyArgs) -> Result<ExitCode> {
     let mapped = MappedPack::open(&a.pack)?;
     let view = mapped.view()?;
     view.verify_index()?;
-    println!("index: header, footer, tables, masks and index tables are consistent");
+    print("index: header, footer, tables, masks and index tables are consistent\n")?;
     if a.index_only {
-        println!("records: not hashed (--index-only)");
+        print("records: not hashed (--index-only)\n")?;
     } else {
-        view.verify_records()?;
-        println!("records: BLAKE3, every record CRC32C and the zero padding hold");
+        pool(a.threads)?.install(|| view.verify_records())?;
+        print("records: BLAKE3, every record CRC32C and the zero padding hold\n")?;
     }
     let Some(path) = a.source else { return Ok(ExitCode::SUCCESS) };
     let src = source::open(&path)?;
-    eprintln!("{}", src.describe());
+    log(src.describe());
     let opts = ParityOptions {
         per_layer: (a.per_layer > 0).then_some(a.per_layer),
         inputs: a.inputs,
@@ -394,13 +427,13 @@ fn cmd_verify(a: VerifyArgs) -> Result<ExitCode> {
         layers: None,
     };
     let parity = verify_parity(src.as_ref(), &view, &opts)?;
-    print!("{}", parity.to_markdown());
+    print(&parity.to_markdown())?;
     Ok(if parity.holds() { ExitCode::SUCCESS } else { ExitCode::from(2) })
 }
 
 fn cmd_prove(a: ProveArgs) -> Result<ExitCode> {
     let src = source::open(&a.source)?;
-    eprintln!("{}", src.describe());
+    log(src.describe());
     let policy = Policy { granularity: a.granularity, min_gain_bytes: a.min_gain, census: false };
     let opts = ParityOptions {
         per_layer: (a.per_layer > 0).then_some(a.per_layer),
@@ -411,23 +444,23 @@ fn cmd_prove(a: ProveArgs) -> Result<ExitCode> {
         layers: a.layers,
     };
     let parity = prove_parity(src.as_ref(), &policy, &opts)?;
-    println!("exactly-zero down_proj columns, {} granularity, every plan checked lossless against its record", a.granularity.name());
-    print!("{}", parity.to_markdown());
+    let granularity = a.granularity.name();
+    print(&format!("exactly-zero down_proj columns, {granularity} granularity, every plan checked lossless against its record\n{}", parity.to_markdown()))?;
     Ok(if parity.holds() { ExitCode::SUCCESS } else { ExitCode::from(2) })
 }
 
 fn cmd_inspect(a: InspectArgs) -> Result<ExitCode> {
     let mapped = MappedPack::open(&a.pack)?;
     let view = mapped.view()?;
-    print!("{}", describe_pack(&view)?);
+    print(&describe_pack(&view)?)?;
     if let Some(spec) = a.expert {
         let parsed = spec.split_once(':').and_then(|(l, e)| Some((l.parse::<u32>().ok()?, e.parse::<u32>().ok()?)));
         let (layer_id, expert) = parsed.ok_or_else(|| PruneError::invalid(format!("`{spec}` is not LAYER_ID:EXPERT")))?;
         let layer = view.find_layer(layer_id).ok_or_else(|| PruneError::invalid(format!("the pack has no layer {layer_id}")))?;
         let x = layer.expert(expert)?;
         let e = x.entry;
-        println!(
-            "\nlayer {layer_id} expert {expert}: {} live rows, {} stored columns in {} scale groups, flags {:#x}{}{}{}, record {} bytes at +{} (CRC32C {:08x}), source record CRC32C {:08x}",
+        let mut text = format!(
+            "\nlayer {layer_id} expert {expert}: {} live rows, {} stored columns in {} scale groups, flags {:#x}{}{}{}, record {} bytes at +{} (CRC32C {:08x}), source record CRC32C {:08x}\n",
             e.n_live,
             x.plan()?.n_cols(),
             e.n_groups,
@@ -440,13 +473,14 @@ fn cmd_inspect(a: InspectArgs) -> Result<ExitCode> {
             e.record_crc32c,
             e.source_crc32c
         );
-        println!("| block | units | mask word (bit i = unit 64·block + i is live) | row_base | group_base |\n|---:|---|---|---:|---:|");
+        text += "| block | units | mask word (bit i = unit 64·block + i is live) | row_base | group_base |\n|---:|---|---|---:|---:|\n";
         let ait = x.ait();
         for (b, w) in x.mask_words().iter().enumerate() {
-            println!("| {b} | {}..{} | {w:#018x} | {} | {} |", b * 64, b * 64 + 64, ait[b].row_base, ait[b].group_base);
+            text += &format!("| {b} | {}..{} | {w:#018x} | {} | {} |\n", b * 64, b * 64 + 64, ait[b].row_base, ait[b].group_base);
         }
         let last = ait.last().expect("an index table has a totals entry");
-        println!("| total | | | {} | {} |", last.row_base, last.group_base);
+        text += &format!("| total | | | {} | {} |\n", last.row_base, last.group_base);
+        print(&text)?;
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -459,6 +493,7 @@ fn cmd_project(a: ProjectArgs) -> Result<ExitCode> {
             return Err(PruneError::invalid(format!("a step streams {mb} MB: that is no step to project")));
         }
     }
+    let mut text = String::new();
     let saved = match (a.saved_mb, a.routed_share, a.mean_active) {
         (Some(mb), ..) => mb * 1e6,
         (_, Some(percent), _) if !(0.0..=100.0).contains(&percent) => {
@@ -471,8 +506,8 @@ fn cmd_project(a: ProjectArgs) -> Result<ExitCode> {
                 return Err(PruneError::invalid(format!("a mean active k of {k}: it is {now} today, and a row keeps at least 1 route")));
             }
             let fewer = model.with_mean_active(k);
-            println!(
-                "mean active k {now} → {k}: {:.1} → {:.1} routed-expert records a step by the occupancy model\n",
+            text = format!(
+                "mean active k {now} → {k}: {:.1} → {:.1} routed-expert records a step by the occupancy model\n\n",
                 model.routed_records(),
                 fewer.routed_records()
             );
@@ -483,8 +518,8 @@ fn cmd_project(a: ProjectArgs) -> Result<ExitCode> {
     if !(0.0..=model.step_bytes).contains(&saved) {
         return Err(PruneError::invalid(format!("{:.1} MB saved of a step of {:.1} MB", saved / 1e6, model.step_bytes / 1e6)));
     }
-    println!(
-        "GB10 projection, c1, K = {:.0}: a step of {:.1} MB that stops streaming {:.2} MB ({:.3}% of the step, {:.3}% of the {:.1} MB of routed experts)\n",
+    text += &format!(
+        "GB10 projection, c1, K = {:.0}: a step of {:.1} MB that stops streaming {:.2} MB ({:.3}% of the step, {:.3}% of the {:.1} MB of routed experts)\n\n",
         model.draft_tokens,
         model.step_bytes / 1e6,
         saved / 1e6,
@@ -492,7 +527,8 @@ fn cmd_project(a: ProjectArgs) -> Result<ExitCode> {
         100.0 * saved / model.routed_bytes,
         model.routed_bytes / 1e6
     );
-    print!("{}", rows_markdown(&model, &bandwidth_rows(&model, model.step_bytes, model.step_bytes - saved)));
+    text += &rows_markdown(&model, &bandwidth_rows(&model, model.step_bytes, model.step_bytes - saved));
+    print(&text)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -502,7 +538,7 @@ fn cmd_calibrate(a: CalibrateArgs) -> Result<ExitCode> {
         keep_inputs(json, &inputs)?;
     }
     let trace = RouteTrace::open(&a.trace)?;
-    eprintln!("{}", trace.describe());
+    log(trace.describe());
     let replay = Replay::new(&trace, &a.unpruned_blocks)?;
     let visits = match &a.pack {
         Some(path) => {
@@ -522,16 +558,11 @@ fn cmd_calibrate(a: CalibrateArgs) -> Result<ExitCode> {
     };
     let setting = a.setting.or(calibration.as_ref().map(|c| c.best.thresholds)).expect("a setting is given or looked for");
     let comparison = replay.compare(setting, visits.as_ref())?;
-    if let Some(c) = &calibration {
-        println!("{}", c.to_markdown());
-    }
     let model = StepModel::C1_K2;
-    print!("{}", comparison.to_markdown(&model));
-    if let Some(path) = a.json {
-        let doc = serde_json::json!({"calibration": calibration.as_ref().map(|c| c.to_json()), "comparison": comparison.to_json(&model)});
-        write_file(&path, serde_json::to_string_pretty(&doc).expect("JSON values serialise").as_bytes())?;
-        eprintln!("wrote {}", path.display());
-    }
+    let mut text = calibration.as_ref().map_or_else(String::new, |c| c.to_markdown() + "\n");
+    text += &comparison.to_markdown(&model);
+    let doc = || serde_json::json!({"calibration": calibration.as_ref().map(|c| c.to_json()), "comparison": comparison.to_json(&model)});
+    write_reports(&text, a.json.as_deref(), doc)?;
     Ok(if calibration.is_some_and(|c| c.misses_target()) { ExitCode::from(2) } else { ExitCode::SUCCESS })
 }
 
@@ -551,8 +582,11 @@ fn cmd_fixture(a: FixtureArgs) -> Result<ExitCode> {
     }
     let shard = write_checkpoint(&a.dir, &layers)?;
     let dead: usize = layers.iter().map(|(_, l)| l.dead_units()).sum();
-    println!("wrote {}: {} layers × {} experts of {} {geom:?}, {dead} dead units planted", shard.display(), layers.len(), a.experts, a.kind);
+    print(&format!("wrote {}: {} layers × {} experts of {} {geom:?}, {dead} dead units planted\n", shard.display(), layers.len(), a.experts, a.kind))?;
     if let Some(path) = a.routes {
+        if same_file(&path, &shard) {
+            return Err(PruneError::invalid(format!("{} is the checkpoint that was just written: give the trace another name", path.display())));
+        }
         // Three rows are a step with two drafts, and ten routes what the reference model has. The
         // drafter's layer is left out: its routes are never pruned.
         let blocks: Vec<u32> = (0..a.layers).collect();
@@ -560,7 +594,7 @@ fn cmd_fixture(a: FixtureArgs) -> Result<ExitCode> {
         let mut text = Vec::new();
         trace.write(&mut text).map_err(|e| PruneError::io(path.display(), e))?;
         write_file(&path, &text)?;
-        println!("wrote {}: {}", path.display(), trace.describe());
+        print(&format!("wrote {}: {}\n", path.display(), trace.describe()))?;
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -577,8 +611,8 @@ fn selftest_case(name: &str, src: &FixtureSource, opts: &RepackOptions, parity: 
     let p = verify_parity(src, &view, parity)?;
     let ok =
         counted == planted && view.header().is_lossless() && p.holds() && p.reference_vs_pruned.is_bit_exact() && p.layer_reference_vs_pruned.is_bit_exact();
-    println!(
-        "| {name} | {counted} of {planted} | {} → {} | {} | {} | {} |",
+    print(&format!(
+        "| {name} | {counted} of {planted} | {} → {} | {} | {} | {} |\n",
         report.dense_bytes(),
         report.compact_bytes(),
         if p.reference_vs_pruned.is_bit_exact() { format!("0 ULP over {}", p.reference_vs_pruned.outputs) } else { p.reference_vs_pruned.to_string() },
@@ -588,12 +622,12 @@ fn selftest_case(name: &str, src: &FixtureSource, opts: &RepackOptions, parity: 
             p.layer_reference_vs_pruned.to_string()
         },
         if ok { "PASS" } else { "FAIL" }
-    );
+    ))?;
     Ok(ok)
 }
 
 fn cmd_selftest(a: SelftestArgs) -> Result<ExitCode> {
-    println!("| case | dead units found of planted | record bytes | pruned vs unpruned reference | routed slot sums | result |\n|---|---:|---:|---|---|---|");
+    print("| case | dead units found of planted | record bytes | pruned vs unpruned reference | routed slot sums | result |\n|---|---:|---:|---|---|---|\n")?;
     let mut ok = true;
     let parity = ParityOptions { per_layer: None, inputs: 4, routes: 6, threads: a.threads, ..ParityOptions::default() };
     for kind in PayloadKind::ALL {
@@ -622,7 +656,7 @@ fn cmd_selftest(a: SelftestArgs) -> Result<ExitCode> {
             ok &= selftest_case(&format!("{kind}, 4096 × 768 → 768"), &src, &opts, &parity)?;
         }
     }
-    println!("\n{}", if ok { "selftest: PASS" } else { "selftest: FAIL" });
+    print(if ok { "\nselftest: PASS\n" } else { "\nselftest: FAIL\n" })?;
     Ok(if ok { ExitCode::SUCCESS } else { ExitCode::from(2) })
 }
 
@@ -641,7 +675,7 @@ fn main() -> ExitCode {
     match result {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("error: {e}");
+            log(format_args!("error: {e}"));
             ExitCode::FAILURE
         }
     }

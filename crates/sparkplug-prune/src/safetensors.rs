@@ -19,10 +19,10 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{PruneError, Result};
 use crate::payload::{FfnGeom, PayloadKind, Plane, RecordLayout};
-use crate::source::{left_out, ExpertSource, Parts, SourceLayer};
+use crate::source::{head_of, left_out, ExpertSource, Parts, SourceLayer};
 
-/// A header larger than this is not a SafeTensors header.
-const MAX_HEADER_BYTES: u64 = 1 << 30;
+/// A header larger than this is not a SafeTensors header. The converter has the same limit.
+const MAX_HEADER_BYTES: u64 = 256 << 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TensorInfo {
@@ -45,11 +45,37 @@ fn dtype_bytes(dtype: &str) -> Option<u64> {
     })
 }
 
+/// The names in a JSON text, by the colons outside of its strings: each name has one.
+fn names_in(text: &[u8]) -> usize {
+    let (mut names, mut quoted, mut escaped) = (0, false, false);
+    for &b in text {
+        match b {
+            _ if escaped => escaped = false,
+            b'\\' => escaped = true,
+            b'"' => quoted = !quoted,
+            b':' if !quoted => names += 1,
+            _ => {}
+        }
+    }
+    names
+}
+
+/// The names in what was parsed of it. Of a name that an object has twice, `serde_json` keeps the last.
+fn names_kept(json: &serde_json::Value) -> usize {
+    match json {
+        serde_json::Value::Object(members) => members.values().map(|v| 1 + names_kept(v)).sum(),
+        serde_json::Value::Array(items) => items.iter().map(names_kept).sum(),
+        _ => 0,
+    }
+}
+
 /// The headers of a checkpoint: every tensor of every shard, by name.
 #[derive(Debug)]
 pub struct Checkpoint {
     root: PathBuf,
     shards: Vec<(PathBuf, File)>,
+    /// Shards that hold the same weights in another layout, and are not read.
+    aside: Vec<PathBuf>,
     tensors: BTreeMap<String, TensorInfo>,
     id: [u8; 16],
     /// `params.json`, when the checkpoint is a directory that has one.
@@ -78,18 +104,20 @@ impl Checkpoint {
         if files.is_empty() {
             return Err(PruneError::invalid(format!("no .safetensors file in {}", path.display())));
         }
+        // A release may hold its weights twice, in Mistral's layout and in Hugging Face's. The consolidated
+        // shards are read then, as the converter does.
+        let is = |p: &Path, layout: &str| p.file_name().is_some_and(|n| n.as_encoded_bytes().starts_with(layout.as_bytes()));
+        let consolidated = files.iter().any(|p| is(p, "consolidated"));
+        let (aside, files): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(|p| consolidated && is(p, "model"));
         let mut hasher = blake3::Hasher::new();
         let mut tensors = BTreeMap::new();
         let mut shards = Vec::with_capacity(files.len());
         for (shard, p) in files.into_iter().enumerate() {
             let f = File::open(&p).map_err(|e| io(&p, e))?;
             let len = f.metadata().map_err(|e| io(&p, e))?.len();
-            let mut n8 = [0u8; 8];
-            if len < 8 || f.read_exact_at(&mut n8, 0).is_err() {
-                return Err(PruneError::Truncated(format!("{} is shorter than a SafeTensors header", p.display())));
-            }
+            let n8: [u8; 8] = head_of(&f, &p, "a SafeTensors header")?;
             let n = u64::from_le_bytes(n8);
-            if n < 2 || n > len - 8 || n > MAX_HEADER_BYTES {
+            if n < 2 || n > len.saturating_sub(8) || n > MAX_HEADER_BYTES {
                 return Err(PruneError::BadMagic(format!("{} is not a SafeTensors file (header length {n})", p.display())));
             }
             let mut header = vec![0u8; n as usize];
@@ -99,7 +127,11 @@ impl Checkpoint {
             let json: serde_json::Value =
                 serde_json::from_slice(&header).map_err(|e| PruneError::BadMagic(format!("{}: the header is not JSON: {e}", p.display())))?;
             let object = json.as_object().ok_or_else(|| PruneError::BadMagic(format!("{}: the header is not a JSON object", p.display())))?;
+            if names_in(&header) != names_kept(&json) {
+                return Err(PruneError::invalid(format!("{}: a name is in the header twice, and only one of the two would be read", p.display())));
+            }
             let data_len = len - 8 - n;
+            let mut spans = Vec::with_capacity(object.len());
             for (name, t) in object {
                 if name == "__metadata__" {
                     continue;
@@ -129,6 +161,13 @@ impl Checkpoint {
                 if tensors.insert(name.clone(), info).is_some() {
                     return Err(PruneError::invalid(format!("tensor {name} appears in two shards")));
                 }
+                if begin < end {
+                    spans.push((begin, end, name));
+                }
+            }
+            spans.sort_unstable();
+            if let Some(w) = spans.windows(2).find(|w| w[1].0 < w[0].1) {
+                return Err(PruneError::invalid(format!("{}: the tensors {} and {} overlap", p.display(), w[0].2, w[1].2)));
             }
             shards.push((p, f));
         }
@@ -136,7 +175,7 @@ impl Checkpoint {
         let pattern = params.as_deref().map(pattern_of).transpose()?.flatten();
         let mut id = [0u8; 16];
         id.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
-        Ok(Checkpoint { root: path.to_path_buf(), shards, tensors, id, params, pattern })
+        Ok(Checkpoint { root: path.to_path_buf(), shards, aside, tensors, id, params, pattern })
     }
 
     pub fn root(&self) -> &Path {
@@ -147,9 +186,10 @@ impl Checkpoint {
         self.shards.len()
     }
 
-    /// The files it was opened from: the shards, and `params.json` of a directory that has one.
+    /// The files it was opened from: the shards, those of another layout that were left aside, and
+    /// `params.json` of a directory that has one.
     pub fn files(&self) -> Vec<PathBuf> {
-        self.shards.iter().map(|(path, _)| path.clone()).chain(self.params.clone()).collect()
+        self.shards.iter().map(|(path, _)| path).chain(&self.aside).chain(&self.params).cloned().collect()
     }
 
     pub fn tensors(&self) -> &BTreeMap<String, TensorInfo> {
@@ -208,6 +248,19 @@ pub fn block_of_sublayer(pattern: &str, sublayer: usize) -> Option<u32> {
 
 pub fn block_count(pattern: &str) -> u32 {
     pattern.bytes().filter(|c| matches!(c, b'M' | b'*')).count() as u32
+}
+
+/// The stack of blocks that a prefix belongs to, and its number there: `model.layers.10.mlp` is block 10
+/// of `model.layers.`. A prefix without a number is a stack of its own.
+fn stack_and_number(prefix: &str) -> (&str, u32) {
+    let mut at = 0;
+    for part in prefix.split('.') {
+        if let Ok(number) = part.parse() {
+            return (&prefix[..at], number);
+        }
+        at += part.len() + 1;
+    }
+    (prefix, 0)
 }
 
 /// `<prefix>.experts.<e>.<tail>` → `(prefix, e, tail)`.
@@ -351,28 +404,30 @@ impl SafetensorsSource {
                 return Err(PruneError::invalid(format!("{prefix}: expert {e} has {tail} twice, under two spellings of its number")));
             }
         }
-        // `layers.<s>` are numbered by sublayer; with a pattern they map to blocks, and anything
-        // else (the MTP drafter's `mtp_layers.<i>`) follows the last block.
-        let pattern = ckpt.pattern().map(str::to_string);
-        // Names are input like any other: a sublayer number is a `u32` or the prefix is not a
-        // numbered layer, and ids are added with a check.
-        let sublayer_of = |prefix: &str| prefix.strip_prefix("layers.").and_then(|s| s.parse::<u32>().ok());
-        let main_blocks = match &pattern {
-            Some(p) => block_count(p),
-            None => by_prefix.keys().filter_map(|p| sublayer_of(p)).max().map_or(0, |m| m.saturating_add(1)),
-        };
-        let mut order: Vec<(u32, String)> = Vec::new();
-        let mut extra = 0u32;
+        // `layers.<s>` are numbered by sublayer; with a pattern they map to blocks. Every other stack
+        // follows the last block of the one before it, the drafter's (`mtp_layers.<i>`) at the end.
+        let mut stacks: BTreeMap<(bool, &str), Vec<(u32, &String)>> = BTreeMap::new();
         for prefix in by_prefix.keys() {
-            let id = match (sublayer_of(prefix), &pattern) {
-                (Some(s), Some(p)) => block_of_sublayer(p, s as usize).unwrap_or(s),
-                (Some(s), None) => s,
-                (None, _) => {
-                    extra += 1;
-                    main_blocks.checked_add(extra - 1).ok_or_else(|| PruneError::invalid(format!("{prefix}: no layer id left below 2^32")))?
-                }
-            };
-            order.push((id, prefix.clone()));
+            let (stack, number) = stack_and_number(prefix);
+            stacks.entry((stack.starts_with("mtp"), stack)).or_default().push((number, prefix));
+        }
+        // Names are input like any other: a number is a `u32` or the prefix has none, and ids are
+        // added with a check.
+        let last = |blocks: &[(u32, &String)]| blocks.iter().map(|b| b.0).max().unwrap_or(0);
+        let main = stacks.remove(&(false, "layers.")).unwrap_or_default();
+        let mut next = Some(match ckpt.pattern() {
+            Some(p) => block_count(p),
+            None if main.is_empty() => 0,
+            None => last(&main).saturating_add(1),
+        });
+        let block = |s: u32| ckpt.pattern().and_then(|p| block_of_sublayer(p, s as usize)).unwrap_or(s);
+        let mut order: Vec<(u32, String)> = main.iter().map(|&(s, prefix)| (block(s), prefix.clone())).collect();
+        for blocks in stacks.values() {
+            for &(number, prefix) in blocks {
+                let id = next.and_then(|n| n.checked_add(number));
+                order.push((id.ok_or_else(|| PruneError::invalid(format!("{prefix}: no layer id left below 2^32")))?, prefix.clone()));
+            }
+            next = next.and_then(|n| n.checked_add(last(blocks))?.checked_add(1));
         }
         order.sort();
         if let Some(w) = order.windows(2).find(|w| w[0].0 == w[1].0) {
@@ -412,11 +467,15 @@ impl ExpertSource for SafetensorsSource {
     fn describe(&self) -> String {
         let experts: u64 = self.layers.iter().map(|l| l.n_experts as u64).sum();
         format!(
-            "SafeTensors checkpoint {} ({} shards, {} tensors, {} expert layers, {experts} experts){}",
+            "SafeTensors checkpoint {} ({} shards, {} tensors, {} expert layers, {experts} experts){}{}",
             self.ckpt.root().display(),
             self.ckpt.shard_count(),
             self.ckpt.tensors().len(),
             self.layers.len(),
+            match self.ckpt.aside.len() {
+                0 => String::new(),
+                n => format!("; {n} model*.safetensors left aside: the consolidated shards are read"),
+            },
             left_out(&self.skipped)
         )
     }
@@ -548,6 +607,33 @@ mod tests {
     }
 
     #[test]
+    fn a_release_in_two_layouts_is_read_in_one() {
+        // Both hold the same experts under other names. Read together, each would be there twice, and the
+        // drafter would be the block after the copies.
+        let dir = tmp("layouts");
+        let fx = |seed: u64| LayerFixture::generate(0, PayloadKind::Mxfp4, FfnGeom::new(64, 32, 32), 2, seed, 0.2);
+        let consolidated = write_checkpoint(&dir, &[("layers.0".to_string(), fx(1)), ("mtp_layers.0".to_string(), fx(2))]).unwrap();
+        let alone = SafetensorsSource::open(&dir).unwrap();
+        let hf = write_checkpoint(&tmp("layouts-hf"), &[("model.layers.0.moe".to_string(), fx(1)), ("mtp.layers.0.moe".to_string(), fx(2))]).unwrap();
+        let model = [1, 2].map(|i| dir.join(format!("model-0000{i}-of-00002.safetensors")));
+        std::fs::rename(&hf, &model[0]).unwrap();
+        std::fs::write(&model[1], encode_safetensors(&[("norm.weight".to_string(), "F32", vec![4], vec![0u8; 16])])).unwrap();
+
+        let names = |src: &SafetensorsSource| src.layers().iter().map(|l| (l.layer_id, l.name.clone())).collect::<Vec<_>>();
+        let both = SafetensorsSource::open(&dir).unwrap();
+        assert_eq!(names(&both), [(0, "layers.0".to_string()), (1, "mtp_layers.0".to_string())]);
+        assert_eq!((names(&both), both.source_id(), both.checkpoint().shard_count()), (names(&alone), alone.source_id(), 1));
+        assert!(both.describe().contains("2 model*.safetensors left aside") && !alone.describe().contains("left aside"), "{}", both.describe());
+        // They are files of the checkpoint all the same, and nothing is to be written over them.
+        assert_eq!(both.files(), [consolidated.clone(), model[0].clone(), model[1].clone()]);
+        // On their own they are the checkpoint.
+        std::fs::remove_file(&consolidated).unwrap();
+        assert_eq!(names(&SafetensorsSource::open(&dir).unwrap()), [(0, "model.layers.0.moe".to_string()), (1, "mtp.layers.0.moe".to_string())]);
+        std::fs::remove_dir_all(hf.parent().unwrap()).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn raw_float_checkpoints_are_discovered_in_three_namings() {
         for (kind, gated) in [(PayloadKind::RawF16, true), (PayloadKind::RawBf16, false), (PayloadKind::RawF32, true)] {
             let dir = tmp(kind.name());
@@ -622,6 +708,57 @@ mod tests {
         ];
         write("a.safetensors", &encode_safetensors(&t));
         assert!(SafetensorsSource::open(&dir).unwrap_err().to_string().contains("not 0..2"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_header_that_says_two_things_is_refused() {
+        // Of a name that is there twice a JSON map keeps the last, and does not tell.
+        let dir = tmp("header");
+        let path = dir.join("model.safetensors");
+        let open = |header: &str, data: usize| {
+            std::fs::write(&path, [&(header.len() as u64).to_le_bytes()[..], header.as_bytes(), &vec![0u8; data]].concat()).unwrap();
+            Checkpoint::open(&dir).map(|c| c.tensors().len())
+        };
+        let t = |name: &str, begin: u64, end: u64| format!(r#""{name}":{{"dtype":"U8","shape":[{}],"data_offsets":[{begin},{end}]}}"#, end - begin);
+        for (header, data) in [
+            (format!("{{{},{}}}", t("a", 0, 8), t("a", 8, 16)), 16),
+            (format!("{{{},{},{}}}", t("b", 0, 4), t("a", 4, 8), t("\\u0062", 8, 16)), 16),
+            (r#"{"a":{"dtype":"U8","shape":[8],"dtype":"I8","data_offsets":[0,8]}}"#.to_string(), 8),
+            (r#"{"a":{"dtype":"U8","shape":[8],"data_offsets":[8,16],"data_offsets":[0,8]}}"#.to_string(), 16),
+        ] {
+            let e = open(&header, data).unwrap_err();
+            assert!(matches!(&e, PruneError::Invalid(m) if m.contains("model.safetensors: a name is in the header twice")), "{header}: {e}");
+        }
+        // Bytes that two tensors claim belong to one of them, and the header does not say to which.
+        for (header, data) in [
+            (format!("{{{},{}}}", t("a", 0, 16), t("b", 8, 24)), 24),
+            (format!("{{{},{}}}", t("a", 8, 16), t("b", 0, 24)), 24),
+            (format!("{{{},{}}}", t("a", 0, 16), t("b", 0, 16)), 16),
+        ] {
+            let e = open(&header, data).unwrap_err();
+            assert!(matches!(&e, PruneError::Invalid(m) if m.contains("tensors a and b overlap") || m.contains("tensors b and a overlap")), "{header}: {e}");
+        }
+        // What only looks like it: a name with the marks of JSON in it, texts beside the tensors, a tensor
+        // without bytes in the middle of another, and bytes of nobody.
+        let odd = format!(r#"{{"__metadata__":{{"a":"{{\"a\":1,\"a\":2}}\\","b":":"}},{},{}}}"#, t(r#"a\":\\"#, 0, 8), t("a", 8, 16));
+        assert_eq!(open(&odd, 16), Ok(2), "{odd}");
+        assert_eq!(open(&format!("{{{},{},{}}}", t("a", 0, 8), t("none", 4, 4), t("b", 12, 16)), 16), Ok(3));
+        // A header of which nothing but its length can be read is not read: this file has a gigabyte, and no bytes on the disk.
+        let sparse = File::create(&path).unwrap();
+        sparse.write_all_at(&(MAX_HEADER_BYTES + 1).to_le_bytes(), 0).unwrap();
+        sparse.set_len(1 << 30).unwrap();
+        assert!(matches!(Checkpoint::open(&dir), Err(PruneError::BadMagic(m)) if m.contains("header length 268435457")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_shard_that_cannot_be_read_is_not_called_short() {
+        // A directory of that name opens like a file, and the first read fails.
+        let dir = tmp("eisdir");
+        std::fs::create_dir(dir.join("model.safetensors")).unwrap();
+        let e = Checkpoint::open(&dir).unwrap_err();
+        assert!(matches!(&e, PruneError::Io(m) if m.contains("model.safetensors: ")), "{e}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -763,5 +900,21 @@ mod tests {
         // A sublayer the pattern does not reach keeps its number, which may be a block's.
         assert_eq!(open("id-past", &["layers.6", "layers.30"], Some(p)), named(&[(3, "layers.6"), (30, "layers.30")]));
         assert!(open("id-clash", &["layers.6", "layers.20", "x"], Some(p)).is_ok_and(|ids| ids.len() == 3));
+        // The number of a block is the one in its name wherever that stands: the two layouts of Mixtral, and a
+        // model whose first blocks have no experts. In the order of the texts, block 10 came before block 2.
+        for (first, last) in [("layers.", ".feed_forward"), ("model.layers.", ".block_sparse_moe"), ("transformer.h.", "")] {
+            let names = [2, 3, 10, 11].map(|i| (i, format!("{first}{i}{last}")));
+            let names = names.each_ref().map(|(i, n)| (*i, n.as_str()));
+            assert_eq!(open("id-named", &names.map(|(_, n)| n), None), named(&names), "{first}");
+            // The drafter follows, and it has blocks of its own.
+            let drafter = [(12, "mtp_layers.0"), (14, "mtp_layers.2"), (22, "mtp_layers.10")];
+            let all: Vec<_> = names.into_iter().chain(drafter).collect();
+            assert_eq!(open("id-drafter", &all.iter().map(|&(_, n)| n).collect::<Vec<_>>(), None), named(&all), "{first}");
+        }
+        let two = [(1, "talker.layers.1.moe"), (2, "thinker.layers.0.moe"), (12, "thinker.layers.10.moe")];
+        assert_eq!(open("id-stacks", &two.map(|(_, n)| n), None), named(&two), "one stack of blocks after the other");
+        assert_eq!(open("id-sublayer", &["layers.6.moe", "layers.8.moe"], Some(p)), named(&[(3, "layers.6.moe"), (4, "layers.8.moe")]));
+        let e = open("id-pair", &["model.layers.3.moe_a", "model.layers.3.moe_b"], None).unwrap_err();
+        assert!(e.contains("model.layers.3.moe_a and model.layers.3.moe_b both map to layer id 3"), "{e}");
     }
 }

@@ -306,4 +306,30 @@ mod tests {
             assert!(err.to_string().contains("non-finite"), "{kind}: {err}");
         }
     }
+
+    #[test]
+    fn a_weight_beyond_fp32_blocks_dropping_its_column_too() {
+        // An MXFP4 scale of 2^127 is a number, and four times that is not one of FP32. The dense record of a
+        // masked unit then computes `0 · Inf`: every output is NaN, and none of a pruned expert would be.
+        let kind = PayloadKind::Mxfp4;
+        let geom = geom_for(kind, false);
+        let mut fx = ExpertFixture::generate(kind, geom, 21, &Planted::none());
+        let down = fx.layout().down;
+        let (unit, row) = (70, 3);
+        fx.record[down.scales.unwrap().offset + row * down.groups + unit / 32] = 0xFE;
+        let codes = down.codes.offset + row * (down.cols / 2);
+        // Codes 1 to 3 of the other columns of the group stay below 2^128, code 6 of this one does not.
+        fx.record[codes + 32..codes + 48].fill(0x13);
+        let plan = |dead: std::ops::Range<usize>| PrunePlan::new(kind, geom, LiveMask::from_dead_indices(256, dead)).unwrap();
+        let group = plan(64..96);
+        assert!(compact(&fx.record, &group).is_ok(), "weights near the end of FP32 can go like any others");
+        fx.record[codes + unit / 2] = 0x16;
+        let dense = DenseExpert::new(FfnSpec::routed_expert(kind, geom).unwrap(), &fx.record).unwrap();
+        let masked = dense.forward_masked(group.mask(), &input(&mut Rng::new(22), geom.d_in), 0.5).unwrap();
+        assert!(masked[row].is_nan() && masked[row + 1].is_finite(), "what the dense record computes: {masked:?}");
+        let err = check_droppable(&fx.record, &group).unwrap_err();
+        assert!(err.to_string().contains("column 70 holds non-finite weights") && compact(&fx.record, &group).is_err(), "{err}");
+        // Without that unit the others of its group can go.
+        assert!(compact(&fx.record, &plan(64..70)).is_ok() && compact(&fx.record, &plan(71..96)).is_ok());
+    }
 }

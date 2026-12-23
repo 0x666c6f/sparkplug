@@ -9,6 +9,7 @@
 //! All-zero `up_proj` / `gate_proj` rows are counted too, as a statistic only: a zero row makes
 //! the activation zero for the clamped-ReLU² experts, but that is a property of an activation
 //! function, not of the stored bytes, and this crate does not prune on it.
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -287,6 +288,24 @@ pub fn pool(threads: usize) -> Result<rayon::ThreadPool> {
     rayon::ThreadPoolBuilder::new().num_threads(threads.max(1)).build().map_err(|e| PruneError::Io(format!("thread pool: {e}")))
 }
 
+/// What `work` makes of every item, in the order of the items, on the threads of `workers` with a buffer
+/// for each. If it fails for several, the first of them is reported, whichever failed first: the same
+/// damaged file gets the same message on every run. What comes behind a failure is not begun.
+pub(crate) fn in_order<T: Sync, R: Send>(workers: &rayon::ThreadPool, items: &[T], work: impl Fn(&T, &mut Vec<u8>) -> Result<R> + Sync) -> Result<Vec<R>> {
+    let failed = AtomicUsize::new(usize::MAX);
+    let done: Vec<Option<Result<R>>> = workers.install(|| {
+        let each = |buf: &mut Vec<u8>, (i, item): (usize, &T)| {
+            let result = (i < failed.load(Ordering::Relaxed)).then(|| work(item, buf));
+            if matches!(result, Some(Err(_))) {
+                failed.fetch_min(i, Ordering::Relaxed);
+            }
+            result
+        };
+        items.par_iter().enumerate().map_init(Vec::new, each).collect()
+    });
+    done.into_iter().flatten().collect()
+}
+
 /// Analyses the experts of a source.
 pub fn analyze(source: &dyn ExpertSource, opts: &AnalyzeOptions) -> Result<ModelReport> {
     if let Some(eps) = opts.epsilon {
@@ -312,7 +331,7 @@ pub fn analyze(source: &dyn ExpertSource, opts: &AnalyzeOptions) -> Result<Model
         }
         let ids = sample_ids(layer.n_experts, opts.per_layer);
         let job = LayerJob { source, index: li, layer, layout: layer.layout()?, opts, targets };
-        let experts = workers.install(|| ids.par_iter().map_init(Vec::new, |buf, &e| analyze_expert(&job, e, buf)).collect::<Result<Vec<ExpertReport>>>())?;
+        let experts = in_order(&workers, &ids, |&e, buf| analyze_expert(&job, e, buf))?;
         bytes_read += ids.len() as u64 * layer.read_bytes(if opts.companions { Parts::All } else { Parts::Down })?;
         layers.push(LayerReport {
             name: layer.name.clone(),
