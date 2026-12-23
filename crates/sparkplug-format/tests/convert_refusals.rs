@@ -4,8 +4,9 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use sparkplug_core::RecipeId;
+use sparkplug_format::convert::qwen4::Form;
 use sparkplug_format::convert::safetensors::{encode, Checkpoint};
-use sparkplug_format::fixture::{self, TinyPaths};
+use sparkplug_format::fixture::{self, muse, qwen4, TinyPaths};
 use sparkplug_format::{convert, dry_run, verify, ConvertOptions, ConvertReport, FormatError, VerifySources};
 
 /// A tiny checkpoint a test may damage, and where its artifact goes.
@@ -152,4 +153,50 @@ fn a_tensor_with_the_bytes_of_another_is_refused() {
     assert_eq!(t.artifacts(), Vec::<String>::new());
     std::fs::write(&shard, whole).unwrap();
     t.convert().expect("the header was put back");
+}
+
+/// Where a model stops is in `generation_config.json`, and a checkpoint without one is converted by what its
+/// `config.json` says. A file that is there and cannot be read was taken for one that is not.
+#[test]
+fn a_generation_config_that_cannot_be_read_is_not_an_absent_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let make = |name: &str, write: &dyn Fn(&Path) -> Result<PathBuf, FormatError>| {
+        let d = dir.path().join(name);
+        std::fs::create_dir(&d).unwrap();
+        write(&d).unwrap()
+    };
+    let muse = make("muse", &|d| muse::write_checkpoint(d, 7, muse::Variant::default()));
+    let qwen4 = make("qwen4", &|d| qwen4::write_checkpoint(d, 7, Form::Fp8));
+    for (family, ck, recipe) in [("muse", muse, RecipeId::INT4), ("qwen4", qwen4, RecipeId::FP8)] {
+        let o = ConvertOptions { recipe, ..ConvertOptions::new(&ck, dir.path().join("a.splug")) };
+        let file = ck.join("generation_config.json");
+        let _ = std::fs::remove_file(&file);
+        dry_run(&o).unwrap_or_else(|e| panic!("{family} without the file: {e}"));
+        let refused = |what: &str| match dry_run(&o) {
+            Err(FormatError::Io(m)) => assert!(m.contains("generation_config.json"), "{family}, {what}: {m}"),
+            other => panic!("{family}, {what}: {:?}", other.map(|p| p.tensors.len())),
+        };
+        // What a download that was cut short leaves: a link into a store that does not have the file.
+        std::os::unix::fs::symlink(ck.join("blobs/0123"), &file).unwrap();
+        refused("a link to a file that is gone");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        refused("a directory");
+        std::fs::remove_dir(&file).unwrap();
+    }
+}
+
+/// A tokenizer without a single token, for a model without a vocabulary to say so.
+#[test]
+fn a_tokenizer_without_tokens_is_refused_by_name() {
+    let t = Tiny::new();
+    let file = t.paths.checkpoint.join("tekken.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    v["vocab"] = serde_json::json!([]);
+    v["special_tokens"] = serde_json::json!([]);
+    v["config"]["default_vocab_size"] = 0.into();
+    v["config"]["default_num_special_tokens"] = 0.into();
+    std::fs::write(&file, v.to_string()).unwrap();
+    let r = dry_run(&t.options()).map(|p| p.tensors.len());
+    assert!(matches!(&r, Err(FormatError::Inventory(m)) if m.contains("tekken.json") && m.contains("no tokens")), "{r:?}");
 }

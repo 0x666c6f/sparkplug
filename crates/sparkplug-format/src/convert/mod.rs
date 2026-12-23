@@ -84,6 +84,33 @@ impl ConvertOptions {
     }
 }
 
+/// What the engine takes from a hybrid's `params.json` besides the sides of its tensors. The artifact has the file
+/// as it is, so that a number that is missing or is a text came up when the engine started, and one that has a
+/// default did not come up at all.
+fn check_hybrid(v: &serde_json::Value) -> Result<(), FormatError> {
+    let k = keys::Keys::of(v, "params.json")?;
+    let part = |key: &str| k.object(key)?.ok_or_else(|| FormatError::Inventory(format!("params.json: no `{key}`")));
+    let (dsa, moe, gdp) = (part("dsa")?, part("moe")?, part("gdp")?);
+    k.factor("norm_eps")?;
+    k.factor("squared_relu_tanh_clamp_scale")?;
+    moe.factor("routed_scale")?;
+    if k.int("max_position_embeddings")? == Some(0) {
+        return k.shape_error("a context of 0 tokens");
+    }
+    let (selected, taken, experts) = (dsa.need_int("topk")?, moe.need_int("num_experts_per_tok")?, moe.need_int("num_experts")?);
+    if selected == 0 || (experts > 0 && !(1..=experts).contains(&taken)) {
+        return k.shape_error(format!("{selected} positions of the index, and {taken} of {experts} experts for a token"));
+    }
+    let (qk, values, kv) = (gdp.need_int("n_qk_heads")?, gdp.need_int("n_v_heads")?, k.need_int("n_kv_heads")?);
+    if qk != values || kv != 1 {
+        return k.refuse(format!("{qk} q and k heads with {values} v heads in a GDP mixer, {kv} KV heads in an attention (as many, and one)"));
+    }
+    match k.object("mtp")?.map(|m| m.int("n_layers")).transpose()?.flatten() {
+        Some(n) if n > 1 => k.refuse(format!("{n} draft layers (one is converted)")),
+        _ => Ok(()),
+    }
+}
+
 /// Everything the inventory read: checkpoint headers, metadata, W25 directory, shortlist.
 pub struct Inputs {
     pub ckpt: Checkpoint,
@@ -102,6 +129,18 @@ impl Inputs {
     fn source_of(&self, t: &Planned) -> &Checkpoint {
         self.drafter.as_ref().filter(|_| t.section == SecKey::Mtp).unwrap_or(&self.ckpt)
     }
+}
+
+/// Opens the W25 file with the routed experts of a hybrid model of these dimensions.
+fn open_w25(path: &Path, dims: &Dims) -> Result<W25File, FormatError> {
+    let f = W25File::open(path)?;
+    f.validate(&W25Expect {
+        num_experts: dims.experts as u32,
+        n_mid: dims.expert_hidden as u32,
+        k_lat: dims.expert_latent as u32,
+        layers: dims.moe_sublayers(),
+    })?;
+    Ok(f)
 }
 
 pub fn read_shortlist(path: &Path) -> Result<Vec<u32>, FormatError> {
@@ -125,7 +164,7 @@ fn read_params(ckpt: &Checkpoint) -> Result<(Vec<u8>, Dims), FormatError> {
                 return Ok((params, dims));
             }
             if muse::is_muse(&v) {
-                let generation = ckpt.file("generation_config.json").ok();
+                let generation = ckpt.file_if_any("generation_config.json")?;
                 let packed = muse_packed::declared(&keys::Keys::of(&v, "config.json")?)?;
                 let layout = if packed { dense::SourceLayout::MusePacked } else { dense::SourceLayout::MuseGlimmer };
                 (muse::canonical_from_config(&config, generation.as_deref())?, layout)
@@ -138,6 +177,7 @@ fn read_params(ckpt: &Checkpoint) -> Result<(Vec<u8>, Dims), FormatError> {
             let v: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| FormatError::Inventory(format!("params.json: {e}")))?;
             if !dense::is_dense(&v) {
                 let dims = Dims::from_params(&raw)?;
+                check_hybrid(&v)?;
                 return Ok((raw, dims));
             }
             (dense::canonical_from_consolidated(&v)?, dense::SourceLayout::Consolidated)
@@ -203,16 +243,7 @@ pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), Forma
         (None, None) => None,
     };
     let w25 = match (&opts.w25, opts.recipe) {
-        (Some(p), RecipeId::W25_INT4_MXFP8) if dims.is_hybrid() => {
-            let f = W25File::open(p)?;
-            f.validate(&W25Expect {
-                num_experts: dims.experts as u32,
-                n_mid: dims.expert_hidden as u32,
-                k_lat: dims.expert_latent as u32,
-                layers: dims.moe_sublayers(),
-            })?;
-            Some(f)
-        }
+        (Some(p), RecipeId::W25_INT4_MXFP8) if dims.is_hybrid() => Some(p),
         (None, RecipeId::W25_INT4_MXFP8) if !dry && dims.is_hybrid() => {
             return Err(FormatError::Inventory("recipe w25-int4-mxfp8 needs --w25 FILE".into()));
         }
@@ -225,6 +256,8 @@ pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), Forma
         _ => None,
     };
     let mut tensors = inventory::tensors(&dims, opts.recipe, rows, Some(&ckpt))?;
+    // After the list, which refuses sizes that no file has: the W25 file is held to the same sizes, multiplied.
+    let w25 = w25.map(|p| open_w25(p, &dims)).transpose()?;
     if !opts.q2_screen {
         tensors.retain(|t| !matches!(t.src, Src::Q2Codes | Src::Q2Params));
     }

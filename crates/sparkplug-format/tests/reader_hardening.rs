@@ -846,8 +846,7 @@ fn a_token_table_with_offsets_that_overflow_is_refused() {
 
 // ---------------------------------------------------------------- dimensions
 
-/// The parameters of each family with a list here, small enough to plan a thousand times: name, recipe, rows
-/// of the draft head. Qwen4 MoE's has its own arithmetic (`convert/qwen4`).
+/// The parameters of each family, small enough to plan a thousand times: name, recipe, rows of the draft head.
 fn families() -> Vec<(&'static str, Value, RecipeId, Option<u64>)> {
     let tiny: Value = serde_json::from_str(&fixture::params_json()).unwrap();
     let dense = json!({
@@ -860,6 +859,8 @@ fn families() -> Vec<(&'static str, Value, RecipeId, Option<u64>)> {
         ("dense", dense, RecipeId::INT4, None),
         ("muse", wide::muse(), RecipeId::INT4, None),
         ("muse with a drafter", wide::muse_with_drafter(), RecipeId::PACKED_INT4, None),
+        ("qwen4", wide::qwen4(), RecipeId::FP8, Some(256)),
+        ("qwen4 in INT4", wide::qwen4(), RecipeId::INT4_FP8, Some(256)),
     ]
 }
 
@@ -914,6 +915,9 @@ fn a_dimension_that_the_tensor_table_cannot_hold_is_an_error() {
         let sides: &[&str] = match which {
             "dense" | "muse" => &["/dim", "/hidden_dim", "/vocab_size"],
             "muse with a drafter" => &["/hidden_dim", "/vocab_size", "/drafter/hidden_dim", "/drafter/selector/rank"],
+            "qwen4" | "qwen4 in INT4" => {
+                &["/dim", "/vocab_size", "/residual/rank", "/delta_net/conv", "/ngram/embed_dim", "/ngram/table_rows", "/moe/experts", "/moe/hidden"]
+            }
             _ => &["/dim", "/hidden_dim", "/vocab_size", "/dsa/head_dim", "/moe/num_experts", "/moe/expert_hidden_dim", "/moe/expert_latent_dim"],
         };
         for at in sides {
@@ -947,12 +951,9 @@ fn a_list_of_another_module_is_refused_when_a_tensor_of_it_overflows() {
     for recipe in [RecipeId::FP8, RecipeId::NVFP4, RecipeId::INT4_FP8] {
         plan(&params, recipe, Some(256)).unwrap();
         // A side that loses its upper half, and sizes that 64 bits do not hold.
-        let large = [(1 << 32) + 256, 1 << 50, 1 << 62];
-        let any = ["/vocab_size", "/residual/rank", "/delta_net/conv", "/ngram/conv", "/moe/shared_hidden", "/moe/experts"];
-        // The other module adds nothing to these.
-        let alone = ["/vocab_size", "/delta_net/conv", "/ngram/conv"];
-        let cases = any.iter().flat_map(|at| large.map(|value| (at, value))).chain(alone.iter().flat_map(|at| [1 << 63, u64::MAX].map(|value| (at, value))));
-        for (at, value) in cases {
+        let large = [(1 << 32) + 256, 1 << 50, 1 << 62, 1 << 63, u64::MAX];
+        let sides = ["/vocab_size", "/residual/rank", "/delta_net/conv", "/ngram/conv", "/moe/shared_hidden", "/moe/experts"];
+        for (at, value) in sides.iter().flat_map(|at| large.map(|value| (at, value))) {
             match plan(&with(&params, &[(at, value)]), recipe, Some(256)) {
                 Err(FormatError::Inventory(_)) => {}
                 other => panic!("{}, {at} = {value}: {:?}", recipe.name(), other.map(|p| p.len())),
@@ -970,8 +971,8 @@ fn numbers(v: &Value, at: &str, out: &mut Vec<String>) {
     }
 }
 
-/// Any two numbers of the parameters, as large as they get or 0: there is an error, or a list whose sizes
-/// are those of its shapes and fit into a file. These tests run with overflow checks, so that a product that
+/// Any two numbers of the parameters, as large as they get or 0: there is an error, or a list without an empty
+/// tensor whose sizes are those of its shapes and fit into a file. These tests run with overflow checks, so that a product that
 /// nobody looks at panics here.
 #[test]
 fn no_dimensions_make_a_plan_that_overflows() {
@@ -996,7 +997,7 @@ fn no_dimensions_make_a_plan_that_overflows() {
                             // No format has less than a quarter of a byte for an element, nor more than eight.
                             let elements: u128 = t.shape.iter().map(|&n| n as u128).product();
                             assert!(
-                                (elements / 4..=8 * elements + 65536 * t.shape[0] as u128).contains(&(t.bytes as u128)),
+                                elements > 0 && (elements / 4..=8 * elements + 65536 * t.shape[0] as u128).contains(&(t.bytes as u128)),
                                 "{which}, {a} = {x}, {b} = {y}: {t:?}"
                             );
                         }

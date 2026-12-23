@@ -8,9 +8,10 @@ use sparkplug_core::weights::{TensorFormat, TensorRole, LAYER_GLOBAL};
 use sparkplug_core::{ArchId, RecipeId};
 
 use super::dense::{self, DenseDims, RopeRows, SourceLayout};
+use super::rope::check_head;
 use super::safetensors::Checkpoint;
 use super::{dflash, muse, muse_packed, qwen4};
-use crate::formats::{fp8, nvfp4};
+use crate::formats::{first_non_finite, fp8, nvfp4};
 use crate::tables::SectionKind;
 use crate::FormatError;
 
@@ -67,6 +68,10 @@ pub struct Dims {
     pub qwen4: Option<qwen4::Config>,
 }
 
+/// The most blocks of a model. The tensor table has 16 bits for the number of a block; the highest one means none
+/// ([`LAYER_GLOBAL`]), and the one after the last block is the draft layer's.
+pub(super) const MOST_BLOCKS: usize = LAYER_GLOBAL as usize - 1;
+
 /// Parses the hybrid layer pattern: `M` GDP mixer, `*` DSA mixer, `-` dense MLP, `E` latent MoE.
 pub fn parse_pattern(p: &str) -> Result<Vec<Block>, FormatError> {
     let mut blocks: Vec<Block> = Vec::new();
@@ -74,6 +79,9 @@ pub fn parse_pattern(p: &str) -> Result<Vec<Block>, FormatError> {
     let mut open = false;
     for (i, c) in p.chars().enumerate() {
         match c {
+            'M' | '*' if blocks.len() == MOST_BLOCKS => {
+                return Err(FormatError::Inventory(format!("a layer pattern of more than {MOST_BLOCKS} blocks: the tensor table numbers no more")));
+            }
             'M' | '*' => {
                 blocks.push(Block { index: blocks.len() as u16, sub: i as u32, mixer: if c == 'M' { Mixer::Gdp } else { Mixer::Dsa }, ffn: Ffn::None });
                 open = true;
@@ -95,7 +103,7 @@ pub fn parse_pattern(p: &str) -> Result<Vec<Block>, FormatError> {
 }
 
 /// The product of `sizes`. They come from a file, so that they may be any numbers; `what` says which they are.
-fn product(what: &str, sizes: &[u64]) -> Result<u64, FormatError> {
+pub(super) fn product(what: &str, sizes: &[u64]) -> Result<u64, FormatError> {
     sizes.iter().try_fold(1u64, |n, &size| n.checked_mul(size)).ok_or_else(|| overflow(what, sizes, " × "))
 }
 
@@ -119,7 +127,7 @@ fn fits(shape: &[u64]) -> bool {
     shape.iter().all(|&n| n <= u32::MAX as u64)
 }
 
-fn check_shape(name: &str, shape: &[u64]) -> Result<(), FormatError> {
+pub(super) fn check_shape(name: &str, shape: &[u64]) -> Result<(), FormatError> {
     if !fits(shape) {
         return Err(FormatError::Inventory(format!("{name}: a side of {shape:?} is more than the tensor table holds")));
     }
@@ -132,6 +140,7 @@ impl Dims {
         if dense::is_dense(&v) {
             let (arch, d, vocab, hidden, dd) = dense::parse(&v)?;
             let (dsa_q, dsa_kv) = (head_rows("n_heads", dd.q_heads, dd.head_dim)?, head_rows("n_kv_heads", dd.kv_heads, dd.head_dim)?);
+            check_head("params.json", dd.head_dim)?;
             let has_mtp = dd.drafter.is_some();
             return Ok(Dims { hidden, dsa_q, dsa_kv, has_mtp, dense: Some(dd), ..Dims::without_blocks(arch, d, vocab) });
         }
@@ -178,7 +187,8 @@ impl Dims {
             experts: get("moe.num_experts")?,
             expert_hidden: get("moe.expert_hidden_dim")?,
             expert_latent: get("moe.expert_latent_dim")?,
-            has_mtp: v["mtp"]["n_layers"].as_u64().unwrap_or(0) > 0,
+            // A number that is left out means that there is none. Any other value is no number of layers.
+            has_mtp: !v["mtp"]["n_layers"].is_null() && get("mtp.n_layers")? > 0,
             dense: None,
             qwen4: None,
         };
@@ -397,14 +407,19 @@ impl Builder<'_> {
         }
     }
 
-    /// Checks that `parts` (each `[n_i, ...]` or 1-D) of `dtype` concatenate to `elems` elements.
-    fn check_concat(&self, parts: &[String], dtype: &str, elems: u64, what: &str) -> Result<(), FormatError> {
+    /// Checks that `parts` of `dtype` are what a tensor of `shape` is when they are put one behind the other: vectors, or
+    /// rows as long as its own. A matrix that lies on its side has as many elements, and is another one.
+    fn check_concat(&self, parts: &[String], dtype: &str, shape: &[u64], what: &str) -> Result<(), FormatError> {
+        let elems = product(what, shape)?;
         let Some(c) = self.ckpt else { return Ok(()) };
         let mut total = 0u64;
         for p in parts {
             let e = c.entry(p)?;
-            if e.dtype != dtype {
-                return Err(FormatError::Inventory(format!("{p}: expected {dtype}, checkpoint has {}", e.dtype)));
+            // A side of 1 changes nothing about the order: a kernel is [n, 1, 4] here and [n, 4] there.
+            let sides: Vec<u64> = e.shape.iter().copied().filter(|n| *n != 1).collect();
+            if e.dtype != dtype || (sides.len() > 1 && sides.last() != shape.last()) {
+                let row = shape.last().unwrap_or(&1);
+                return Err(FormatError::Inventory(format!("{p}: expected {dtype}, a vector or rows of {row}, checkpoint has {} {:?}", e.dtype, e.shape)));
             }
             total = total.saturating_add(e.elems());
         }
@@ -438,7 +453,7 @@ impl Builder<'_> {
     /// BF16 values from BF16 sources that hold as many elements: theirs, or computed from them.
     fn derived(&mut self, name: String, role: TensorRole, layer: u16, sec: SecKey, shape: &[u64], src: Src) -> Result<(), FormatError> {
         check_shape(&name, shape)?;
-        self.check_concat(&src.dense_sources(), "BF16", product(&name, shape)?, &name)?;
+        self.check_concat(&src.dense_sources(), "BF16", shape, &name)?;
         self.bf16(name, role, layer, sec, shape, src);
         Ok(())
     }
@@ -459,17 +474,25 @@ impl Builder<'_> {
     }
 
     /// The frequencies of the model's rotation ([`Dims::rope_table`]).
-    pub fn rope_table(&mut self, (shape, table): (Vec<u64>, Vec<f32>)) {
+    /// The frequencies of a rotation. Its numbers may be ones for which the formula gives infinities, or no numbers.
+    pub fn rope_table(&mut self, (shape, table): (Vec<u64>, Vec<f32>)) -> Result<(), FormatError> {
+        if let Some(i) = first_non_finite(&table) {
+            return Err(FormatError::Inventory(format!(
+                "rope.inv_freq: frequency {i} would be {}: the rotation has numbers that its formula is not for",
+                table[i]
+            )));
+        }
         let bytes = table.len() as u64 * 4;
         let (role, sec) = (TensorRole::RopeInvFreq, SecKey::Trunk);
         let mut f = Self::base("rope.inv_freq".into(), role, LAYER_GLOBAL, TensorFormat::RawF32, &shape, sec, bytes, Src::RopeInvFreq);
         f.stride = shape[shape.len() - 1] * 4;
         self.push(f);
+        Ok(())
     }
 
     fn raw_f32(&mut self, name: String, role: TensorRole, layer: u16, sec: SecKey, n: u64, part: String) -> Result<(), FormatError> {
         check_shape(&name, &[n])?;
-        self.check_concat(std::slice::from_ref(&part), "F32", n, &name)?;
+        self.check_concat(std::slice::from_ref(&part), "F32", &[n], &name)?;
         let mut p = Self::base(name, role, layer, TensorFormat::RawF32, &[n], sec, n * 4, Src::Raw(vec![part]));
         p.stride = n * 4;
         self.push(p);
@@ -543,7 +566,7 @@ impl Builder<'_> {
     /// BF16 values from as many of the source's, in FP32.
     pub fn widened(&mut self, name: String, role: TensorRole, layer: u16, sec: SecKey, shape: &[u64], src: Src) -> Result<(), FormatError> {
         check_shape(&name, shape)?;
-        self.check_concat(&src.dense_sources(), "BF16", product(&name, shape)?, &name)?;
+        self.check_concat(&src.dense_sources(), "BF16", shape, &name)?;
         self.floats(name, role, layer, sec, TensorFormat::RawF32, shape, src);
         Ok(())
     }
@@ -717,16 +740,12 @@ fn dense_tensors(dims: &Dims, dd: &DenseDims, recipe: RecipeId, shortlist_rows: 
     }
     let names = dd.layout.globals();
     b.raw("final.norm".into(), R::FinalNorm, LAYER_GLOBAL, t, &[d], vec![names.norm.into()])?;
-    b.rope_table(dd.rope_table());
+    b.rope_table(dd.rope_table())?;
 
     if packed {
         b.packed("head.lm".into(), R::HeadInt4, LAYER_GLOBAL, SecKey::Head, d, vec![(module(names.head), v)])?;
         b.packed_rows("embed.tok".into(), R::EmbedTok, SecKey::Embed, [v, d], module(names.embed), dd.norm_eps)?;
         if let Some(drafter) = &dd.drafter {
-            // The products of its own numbers that are taken for its list.
-            head_rows("drafter.n_heads", drafter.q_heads, drafter.head_dim)?;
-            head_rows("drafter.n_kv_heads", drafter.kv_heads, drafter.head_dim)?;
-            product("params.json: the drafter's kernels, 4 × conv_taps × conv_groups", &[4, drafter.conv_taps, drafter.conv_groups])?;
             // Its sources are in a checkpoint of its own: `dflash::read` has looked at them.
             b.out.extend(dflash::tensors(dims, drafter, None)?);
         }
@@ -843,6 +862,10 @@ pub fn tensors(dims: &Dims, recipe: RecipeId, shortlist_rows: Option<u64>, ckpt:
         total = total.saturating_add(t.bytes);
         if total > i64::MAX as u64 {
             return Err(FormatError::Inventory(format!("{}: the tensors up to this one are larger than any file", t.name)));
+        }
+        // Nothing of a model is empty: rows or columns that are none are a number that its parameters have wrong.
+        if t.shape.contains(&0) {
+            return Err(FormatError::Inventory(format!("{}: a side of {:?} is 0", t.name, t.shape)));
         }
     }
     Ok(list)
