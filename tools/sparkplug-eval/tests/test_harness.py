@@ -1341,6 +1341,7 @@ CAUGHT = {
     "response_event_name": "responses.stream",
     "response_done_marker": "responses.stream",
     "response_text_differs": "responses.stream",
+    "response_pieces_differ": "responses.stream",
     "response_says_completed": "responses.incomplete",
     "response_no_text": "responses.sync",
     "silent": "chat.stream responses.sync",
