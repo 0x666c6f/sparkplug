@@ -3,9 +3,10 @@
 use smallvec::SmallVec;
 
 use super::constraint::{allowed, redrawn};
+use super::fault::faulted;
 use super::step::Active;
 use super::*;
-use crate::backend::{Backend, Dev, SpkStepCtl};
+use crate::backend::{Backend, Dev, SpkStepCtl, CTL_NUMERIC_FAULT};
 use crate::ids::{Position, TokenId};
 use crate::sampler::{model_logprobs, History, LogitRows, RowSampler, SamplerSite};
 
@@ -15,12 +16,15 @@ use crate::sampler::{model_logprobs, History, LogitRows, RowSampler, SamplerSite
 pub(super) struct HostHead {
     bytes: Vec<u8>,
     logits: Vec<f32>,
+    /// Which of the rows read last are all numbers.
+    finite: Vec<bool>,
     vocab: usize,
     /// Samples the rows of requests whose sampler is K14.
     rows: RowSampler,
 }
 
-/// The tokens the host found for a window: one for each row that its step emits a token of.
+/// The tokens the host found for a window: one for each row that its step emits a token of. None: nobody drew any.
+#[derive(Default)]
 pub(super) struct Path {
     pub tokens: SmallVec<[TokenId; 8]>,
     /// The request's constraint allows none behind them.
@@ -34,7 +38,8 @@ impl HostHead {
         HostHead { vocab, ..Default::default() }
     }
 
-    /// Reads `rows` rows of the full head's logits from `src` on. They have to be numbers.
+    /// Reads `rows` rows of the full head's logits from `src` on. Before anybody samples from them, they have to be
+    /// numbers ([`sound`](Self::sound)).
     pub fn read(&mut self, backend: &mut dyn Backend, src: Dev, rows: usize) -> Result<(), EngineError> {
         let n = rows * self.vocab;
         // Never smaller again: what a shorter read leaves behind its end is not looked at.
@@ -43,16 +48,25 @@ impl HostHead {
             self.logits.resize(n, 0.0);
         }
         backend.read(src, &mut self.bytes[..n * 4])?;
-        let mut finite = true;
-        for (l, b) in self.logits[..n].iter_mut().zip(self.bytes[..n * 4].chunks_exact(4)) {
-            *l = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-            finite &= l.is_finite();
+        self.finite.clear();
+        for (row, bytes) in self.logits[..n].chunks_exact_mut(self.vocab).zip(self.bytes[..n * 4].chunks_exact(self.vocab * 4)) {
+            let mut finite = true;
+            for (l, b) in row.iter_mut().zip(bytes.chunks_exact(4)) {
+                *l = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                finite &= l.is_finite();
+            }
+            self.finite.push(finite);
         }
-        if finite {
-            Ok(())
-        } else {
-            Err(numeric_fault())
+        Ok(())
+    }
+
+    /// Whether the entry of `ctl` can be sampled: its logits are numbers. The head has looked at them on the device; the
+    /// host looks at `n` of the rows it read last, from row `first` on, and raises the same flag.
+    pub fn sound(&self, first: usize, n: usize, ctl: &mut SpkStepCtl) -> bool {
+        if self.finite[first..first + n].contains(&false) {
+            ctl.flags_out |= CTL_NUMERIC_FAULT;
         }
+        !faulted(ctl)
     }
 
     /// `n` of the rows read last, from row `first` on.
@@ -137,9 +151,4 @@ impl HostHead {
         let (logprob, top) = model_logprobs(self.rows(row, 1).data, token, top as usize);
         TokenLogprobs { token, logprob, top }
     }
-}
-
-/// A head that gave something else than numbers.
-pub(super) fn numeric_fault() -> EngineError {
-    EngineError::Device("non-finite logits".into())
 }

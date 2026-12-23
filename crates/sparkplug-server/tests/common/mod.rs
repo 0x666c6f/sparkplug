@@ -12,7 +12,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
-use sparkplug_core::backend::{Backend, KernelCall};
+use sparkplug_core::backend::{Backend, KernelCall, SpkStepCtl, CTL_NUMERIC_FAULT};
 use sparkplug_core::engine::request::{TokenLogprobs, Usage};
 use sparkplug_core::engine::{
     Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, Generation, HeadConfig, HostDrafterFactory, KPolicy, Predicted, RouterConfig,
@@ -78,6 +78,24 @@ pub fn decode_start() -> CallFilter {
 /// A filter matching the first launch of each prefill pass.
 pub fn prefill_start() -> CallFilter {
     Box::new(|c: &KernelCall<'_>| matches!(c, KernelCall::EmbedGather(a) if a.ids != 0))
+}
+
+/// A head that finds no numbers among the logits of an entry if `whose` says so of its control block: it raises
+/// NUMERIC_FAULT there.
+pub fn no_numbers(mut whose: impl FnMut(&SpkStepCtl) -> bool + Send + 'static) -> AfterLaunch {
+    Box::new(move |call: &KernelCall<'_>, backend: &mut dyn Backend| {
+        let KernelCall::HeadScreen(a) = call else { return };
+        let entries = if a.ctl == 0 { 0 } else { a.rows.checked_div(a.entry_rows).unwrap_or(1) as u64 };
+        for at in (0..entries).map(|e| a.ctl + e * SpkStepCtl::BYTES as u64) {
+            let mut bytes = [0; SpkStepCtl::BYTES];
+            backend.read(at, &mut bytes).unwrap();
+            let mut ctl = SpkStepCtl::from_bytes(&bytes);
+            if whose(&ctl) {
+                ctl.flags_out |= CTL_NUMERIC_FAULT;
+                backend.write(at, &ctl.to_bytes()).unwrap();
+            }
+        }
+    })
 }
 
 /// A tiny-fixture engine on the reference backend, its tokenizer, and the gate of `pause_on`.

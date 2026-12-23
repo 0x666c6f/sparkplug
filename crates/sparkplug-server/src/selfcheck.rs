@@ -5,9 +5,13 @@
 //! weeks. The tokens do. So the engine is asked, among the requests of everybody else, for answers that a healthy
 //! one has given before, and a single wrong token condemns the server ([`Guard::condemn`]).
 //!
+//! It is asked now and then, and at once when a request has ended in a numeric fault ([`Guard::check_after_faults`]):
+//! the engine knows whose logits were not numbers, but not whether that was the prompt or the device.
+//!
 //! What was computed since the last check that passed is in doubt from then on. A cache that outlives the process
 //! has to give it up, or the next server continues from it: `mark` of [`Guard::with_known_answers`] says how far
 //! that cache is, and [`Guard::trusted`] how far it had come when the engine was last known to be right.
+use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -15,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sparkplug_core::engine::{Event, FinishReason, GenerateRequest, Generation};
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::state::CachePolicy;
-use sparkplug_core::Rejected;
+use sparkplug_core::{EngineError, Rejected};
 
 use crate::guard::Whose;
 use crate::Guard;
@@ -52,6 +56,8 @@ pub(crate) struct SelfCheck {
     turn: tokio::sync::Mutex<()>,
     passed: AtomicU64,
     wrong: AtomicU64,
+    /// How many of the engine's numeric faults have been looked into ([`Guard::check_after_faults`]).
+    faults: AtomicU64,
     /// When one last passed, in seconds since 1970, and the microseconds it took.
     last_pass: AtomicU64,
     took: AtomicU64,
@@ -156,6 +162,8 @@ async fn compare(known: &KnownAnswer, mut answer: Generation) -> Result<(), Opti
                     }
                 }
             }
+            // A healthy engine had numbers for all of it.
+            Event::Failed(EngineError::Numeric(why)) => return Err(Some(format!("it ends after {read} of {all} tokens: {why}"))),
             Event::Finished { reason: FinishReason::Cancelled, .. } | Event::Failed(_) => return Err(None),
             Event::Finished { .. } if read < all => return Err(Some(format!("it ends after {read} of {all} tokens"))),
             Event::Finished { .. } => return Ok(()),
@@ -181,13 +189,45 @@ impl Guard {
     }
 
     /// A self-check every `interval`, one prompt after the other, for as long as somebody waits for this.
-    pub async fn check_every(&self, interval: Duration) -> std::convert::Infallible {
+    pub async fn check_every(&self, interval: Duration) -> Infallible {
         loop {
             tokio::time::sleep(interval).await;
             if self.self_check(1).await == Checked::NotRun {
                 tracing::warn!("self-check: not run, the engine did not get to the end of the answers");
             }
         }
+    }
+
+    /// A self-check as soon as a request has ended in a numeric fault ([`Engine::numeric_faults`]), for as long as
+    /// somebody waits for this. The engine goes on with the others, whose answers may be wrong too: so all the prompts
+    /// at once. Without known answers nobody can tell, and the fault is only written down.
+    ///
+    /// Whoever waits for this again begins with the faults that no check has got to the end of.
+    ///
+    /// [`Engine::numeric_faults`]: sparkplug_core::Engine::numeric_faults
+    pub async fn check_after_faults(&self) -> Infallible {
+        let looked_into = &self.check().faults;
+        loop {
+            let faults = self.engine().numeric_faults(looked_into.load(Relaxed)).await;
+            let what = "the logits of a request were not numbers; it was ended, and the others go on";
+            if self.known_answers() == 0 {
+                tracing::error!(numeric_faults = faults, "{what}. Without known answers (--self-check) nobody can tell whether theirs are right");
+            } else {
+                tracing::error!(numeric_faults = faults, "{what}. Now a self-check");
+                match self.self_check(usize::MAX).await {
+                    Checked::Passed { .. } => {}
+                    // The server is condemned: there is nothing more to find out.
+                    Checked::Wrong(_) => std::future::pending().await,
+                    Checked::NotRun => tracing::warn!("self-check: not run, the engine did not get to the end of the answers"),
+                }
+            }
+            looked_into.store(faults, Relaxed);
+        }
+    }
+
+    /// Whether a request has ended in a numeric fault, and the self-check that is due since then is not over.
+    pub fn owes_a_check(&self) -> bool {
+        self.known_answers() > 0 && self.engine().stats().numeric_faults > self.check().faults.load(Relaxed)
     }
 
     /// Whether a self-check has found a wrong answer. What the engine has computed since [`Guard::trusted`] is
@@ -208,7 +248,6 @@ mod tests {
     use sparkplug_core::engine::request::Usage;
     use sparkplug_core::engine::Timings;
     use sparkplug_core::testing::scripted_generation;
-    use sparkplug_core::EngineError;
 
     use super::*;
 
@@ -243,6 +282,15 @@ mod tests {
         assert_eq!(says(&[5], vec![tokens(&[5, 6]), length()]).await, wrong("it goes on after its 1 tokens"));
         // The first wrong token is enough, whatever becomes of the rest.
         assert_eq!(says(&[5, 6], vec![tokens(&[4])]).await, wrong("token 1 of 2 is 4 instead of 5"));
+    }
+
+    /// Its prompt had numbers when the answer was written down.
+    #[tokio::test]
+    async fn an_answer_that_ends_in_a_numeric_fault_is_wrong() {
+        let not_numbers = || Event::Failed(EngineError::Numeric("non-finite logits".into()));
+        let wrong = |after: usize| Err(Some(format!("it ends after {after} of 3 tokens: non-finite logits")));
+        assert_eq!(says(&[5, 6, 7], vec![not_numbers()]).await, wrong(0));
+        assert_eq!(says(&[5, 6, 7], vec![tokens(&[5, 6]), not_numbers()]).await, wrong(2));
     }
 
     #[tokio::test]
