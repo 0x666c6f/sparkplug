@@ -2,7 +2,7 @@
 //!
 //! A server that starts on a machine whose memory something else has filled may come up and answer nonsense
 //! (docs/M2_NOTES.md §11, item 5). So `serve` holds its plan against what is available before it takes any of
-//! it, and `doctor` says the same without starting.
+//! it, and `doctor` says the same without starting. `bench` looks before each of its engines (`bench::room`).
 use sparkplug_core::engine::{control_bytes, EngineConfig};
 use sparkplug_core::profile::ResolvedProfile;
 use sparkplug_core::speculation::{program_rows, Operands};
@@ -38,6 +38,15 @@ pub struct Plan {
     /// The machine gives the memory when it is written to, and not at the start: so it is on the reference
     /// backend, whose weights are pages of the file besides.
     pub comes_with_use: bool,
+}
+
+/// Why a start does not fit into the memory of a machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shortage {
+    /// `41.00 GiB are needed (weights 30.00 GiB, …) and 2.00 GiB have to stay free`.
+    pub wanted: String,
+    /// `40.00 GiB are available`, or `the machine has 13.00 GiB` if waiting would not help.
+    pub room: String,
 }
 
 /// The entries and the rows of a step program at most, on a backend that takes `entries` and `rows`.
@@ -91,28 +100,30 @@ impl Plan {
         }
     }
 
-    /// Whether the server may start on a machine with `total` bytes of memory, of which `available` are free: `reserve`
+    /// What a machine with `total` bytes of memory, of which `available` are free, lacks for this start: `reserve`
     /// bytes have to be left when it has taken what it needs. What comes with use only has to fit into the machine; who
-    /// has the rest of it now may be gone when it is wanted, and until then requests are refused.
-    pub fn fits(&self, total: u64, available: u64, reserve: u64) -> Result<()> {
+    /// has the rest of it now may be gone when it is wanted.
+    pub fn shortage(&self, total: u64, available: u64, reserve: u64) -> Option<Shortage> {
         let late = Plan { weights: 0, ..*self };
         let (needed, room) = match self.comes_with_use {
             true if late.total().saturating_add(reserve) > total => (Some(late), format!("the machine has {}", size(total))),
             true if reserve > available => (None, format!("{} are available", size(available))),
             false if self.total().saturating_add(reserve) > available => (Some(*self), format!("{} are available", size(available))),
-            _ => return Ok(()),
+            _ => return None,
         };
         let needed = needed.map_or(String::new(), |plan| {
             let parts: Vec<String> = plan.parts().iter().filter(|(_, bytes)| *bytes > 0).map(|(part, bytes)| format!("{part} {}", size(*bytes))).collect();
             format!("{} are needed ({}) and ", size(plan.total()), parts.join(", ").replace('_', " "))
         });
+        Some(Shortage { wanted: format!("{needed}{} have to stay free", size(reserve)), room })
+    }
+
+    /// Whether the server may start there. Until what comes with use can be had, requests are refused.
+    pub fn fits(&self, total: u64, available: u64, reserve: u64) -> Result<()> {
+        let Some(Shortage { wanted, room }) = self.shortage(total, available, reserve) else { return Ok(()) };
         Err(Fail::new(
             OUT_OF_MEMORY,
-            format!(
-                "not enough memory: {needed}{} have to stay free (--memory-reserve), and {room}; `sparkplug doctor` with the same flags names \
-                 values that fit",
-                size(reserve)
-            ),
+            format!("not enough memory: {wanted} (--memory-reserve), and {room}; `sparkplug doctor` with the same flags names values that fit"),
         ))
     }
 }
@@ -126,6 +137,12 @@ const RESERVE_SHARE: u64 = 32;
 /// The bytes that have to stay free on a machine with `total` bytes of memory.
 pub fn reserve(asked: Option<u64>, total: u64) -> u64 {
     asked.unwrap_or(RESERVE.min(total / RESERVE_SHARE))
+}
+
+/// What a machine with `total` bytes of memory should have left beside a [`Plan`], by a rule of thumb: CUDA, the program
+/// itself and everything else on the machine live on it.
+pub fn spare(total: u64) -> u64 {
+    total / 20
 }
 
 /// [`Plan::fits`] on this machine, now. Where the kernel does not say what is available, it does.
@@ -177,6 +194,26 @@ mod tests {
         assert_eq!(reserve(None, 16 * GIB), GIB / 2);
         assert_eq!(reserve(Some(7), 121 * GIB), 7);
         assert_eq!(reserve(Some(0), 121 * GIB), 0);
+        // The rule of thumb asks for more than that on any machine.
+        for total in [0, 1, 512 << 20, 16 * GIB, 64 * GIB, 121 * GIB, 1024 * GIB] {
+            assert!(spare(total) >= reserve(None, total), "{total}");
+        }
+        assert_eq!(spare(120 * GIB), 6 * GIB);
+    }
+
+    /// The words of a shortage are for whoever asks: only `serve` has a flag for what stays free.
+    #[test]
+    fn a_shortage_names_no_flag() {
+        let plan = Plan { weights: 30 * GIB, slots: 6 * GIB, checkpoints: 0, ram_tier: GIB, scratch: GIB, comes_with_use: false };
+        assert_eq!(plan.shortage(121 * GIB, 40 * GIB, 2 * GIB), None);
+        let wanted = "38.00 GiB are needed (weights 30.00 GiB, slots 6.00 GiB, ram tier 1.00 GiB, scratch 1.00 GiB) and 2.00 GiB have to stay free";
+        let room = "39.00 GiB are available";
+        assert_eq!(plan.shortage(121 * GIB, 39 * GIB, 2 * GIB), Some(Shortage { wanted: wanted.into(), room: room.into() }));
+        let late = Plan { comes_with_use: true, ..plan };
+        assert_eq!(
+            late.shortage(121 * GIB, GIB, 2 * GIB),
+            Some(Shortage { wanted: "2.00 GiB have to stay free".into(), room: "1.00 GiB are available".into() })
+        );
     }
 
     #[test]

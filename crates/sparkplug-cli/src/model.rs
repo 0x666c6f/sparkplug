@@ -399,11 +399,10 @@ fn head_config(e: &EngineArgs) -> HeadConfig {
     }
 }
 
-/// Opens the artifact into a ready engine, unless that leaves less than `reserve` bytes of the machine's
-/// memory available: then it fails before the weights are placed (`None`: nobody asks). The timeline stays
-/// open: the caller closes it with [`Loaded::ready`] once whatever it does before serving (a warm-up, the
-/// HTTP bind) is done.
-pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs, reserve: Option<u64>) -> Result<Loaded> {
+/// Opens the artifact into a ready engine. `fits` is asked before any of what that takes of the machine's memory is
+/// taken, and ends it if the machine does not have it. The timeline stays open: the caller closes it with
+/// [`Loaded::ready`] once whatever it does before serving (a warm-up, the HTTP bind) is done.
+pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut(&Plan) -> Result<()>) -> Result<Loaded> {
     let origin = startup::origin();
     // First of all: every thread made from here on begins with the CPUs of this one.
     let engine_cpus = cpu_affinity::apply(&e.cpu_affinity);
@@ -413,7 +412,7 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs, reserve: Option<u64>) -> 
     let (mut plan, mut ssd) = (None, None);
     let mut checked = |store: &MmapStore, backend: &dyn Backend| {
         let needed = plan_for(store, backend, e, p)?;
-        reserve.map_or(Ok(()), |reserve| memory::check(&needed, reserve))?;
+        fits(&needed)?;
         plan = Some(needed);
         ssd = wire::cache::open_ssd(e, store, backend.caps(), &router)?;
         Ok(())
@@ -556,10 +555,10 @@ pub fn open(path: &Path, e: &EngineArgs, p: &PoolArgs, reserve: Option<u64>) -> 
     })
 }
 
-/// [`open`], ready at once: `run` and the in-process bench suites do nothing between the engine
-/// and their first request.
+/// [`open`], ready at once: `run` does nothing between the engine and its first request, and does not ask
+/// whether the machine has the memory.
 pub fn open_ready(path: &Path, e: &EngineArgs, p: &PoolArgs) -> Result<Loaded> {
-    let mut m = open(path, e, p, None)?;
+    let mut m = open(path, e, p, &mut |_| Ok(()))?;
     m.ready(0.0);
     Ok(m)
 }
