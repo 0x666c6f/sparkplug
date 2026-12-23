@@ -16,13 +16,14 @@ use crate::errors::ApiError;
 use crate::json::Json;
 use crate::parser::{Markup, Piece};
 use crate::prompt::{check_length, text_and_begins, Start};
-use crate::schema::{article, choices, token_ids, Common, Fields, MOST_CHOICES};
+use crate::schema::{article, choices, is_json, no_such_form, token_ids, Common, Fields, MOST_CHOICES};
 use crate::template::pyjson::Value;
 use crate::AppState;
 
 /// What the endpoint has besides the fields of all of them. `add_special_tokens` is vLLM's: whether a
-/// text is put behind the token that every text of the model begins with.
-const COMPLETION_FIELDS: &[&str] = &["prompt", "max_tokens", "n", "best_of", "logprobs", "echo", "suffix", "add_special_tokens"];
+/// text is put behind the token that every text of the model begins with. A `response_format` can say that
+/// the answer is a text, which it is.
+const COMPLETION_FIELDS: &[&str] = &["prompt", "max_tokens", "n", "best_of", "logprobs", "echo", "suffix", "add_special_tokens", "response_format"];
 
 /// `max_tokens` of a request that names none: OpenAI's.
 const DEFAULT_MAX_TOKENS: u32 = 16;
@@ -192,6 +193,9 @@ fn best_of(body: &Fields, n: usize, stream: bool) -> Result<usize, ApiError> {
 fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Completions>, ApiError> {
     let body = Fields::read(body)?;
     let common = Common::read(&body, &s.limits(), &[COMPLETION_FIELDS])?;
+    if body.get("response_format").is_some_and(is_json) {
+        return Err(no_such_form("response_format"));
+    }
     let n = choices(&body)?;
     let candidates = best_of(&body, n, common.stream)?;
     let logprobs = body.alternatives("logprobs")?;

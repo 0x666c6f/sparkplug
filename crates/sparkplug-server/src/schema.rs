@@ -193,7 +193,6 @@ impl Fields {
                 Err(ApiError::unsupported_parameter(unknown, format!("unknown field `{unknown}` (the server runs with --strict-requests)")))
             });
         }
-        let is_json = |format: &Value| !format.is_null() && format.get("type").and_then(Value::as_str) != Some("text");
         let form = unknown.find_map(|(name, value)| match name.as_str() {
             "response_format" => is_json(value).then_some("response_format"),
             "text" => value.get("format").is_some_and(is_json).then_some("text.format"),
@@ -203,10 +202,7 @@ impl Fields {
             }
             _ => None,
         });
-        form.map_or(Ok(()), |name| {
-            let message = format!("this endpoint has no `{name}`: a chat has `response_format`, and a response has `text.format`");
-            Err(ApiError::unsupported_parameter(name, message))
-        })
+        form.map_or(Ok(()), |name| Err(no_such_form(name)))
     }
 
     pub fn string(&self, key: &str) -> Result<Option<&str>, ApiError> {
@@ -275,6 +271,17 @@ impl Fields {
             Some(other) => Err(ApiError::invalid_value("stream_options", format!("`stream_options` must be an object, not {}", article(other)))),
         }
     }
+}
+
+/// Whether a format asks for more than a text.
+pub(crate) fn is_json(format: &Value) -> bool {
+    !format.is_null() && format.get("type").and_then(Value::as_str) != Some("text")
+}
+
+/// The refusal of a field that asks for an answer of a certain form, in an endpoint that holds none to one.
+pub(crate) fn no_such_form(name: &str) -> ApiError {
+    let message = format!("this endpoint has no `{name}`: a chat has `response_format`, and a response has `text.format`");
+    ApiError::unsupported_parameter(name, message)
 }
 
 /// What every generating endpoint asks for, whatever its prompt and its answer look like.

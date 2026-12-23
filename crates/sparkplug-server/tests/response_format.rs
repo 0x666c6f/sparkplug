@@ -620,6 +620,22 @@ async fn a_format_is_refused_where_nobody_would_keep_it() {
             rig.answer(path, &with(text)).await;
         }
     }
+    // §6.10 has `response_format` as a field of a completion, which a text is the one value of. So it is no
+    // unknown field to a server that refuses those, and what it refuses of it, it refuses as every server does.
+    let strict = scripted(ServerConfig { strict_requests: true, ..server_config() });
+    let with = |format: &str| format!(r#"{{"model": "spark", "prompt": "hi", "response_format": {format}}}"#);
+    for text in ["null", r#"{"type": "text"}"#] {
+        strict.answer("/v1/completions", &with(text)).await;
+    }
+    for format in [r#"{"type": "json_object"}"#, &format_of(r#"{"type": "object"}"#), r#""json_object""#] {
+        let (said, says) = (rig.post_to("/v1/completions", &with(format)).await, strict.post_to("/v1/completions", &with(format)).await);
+        assert_eq!(said, says, "{format}");
+        assert_eq!((says.0.as_u16(), &says.1["error"]["code"], &says.1["error"]["param"]), (400, &json!("unsupported_parameter"), &json!("response_format")));
+        assert!(says.1["error"]["message"].as_str().unwrap().contains("a chat has `response_format`"), "{}", says.1);
+    }
+    // The other endpoints have it under another name, or hold answers to it.
+    let (status, v) = strict.post_to("/v1/responses", r#"{"model": "spark", "input": "hi", "response_format": {"type": "text"}}"#).await;
+    assert_eq!((status.as_u16(), &v["error"]["code"], &v["error"]["param"]), (400, &json!("unsupported_parameter"), &json!("response_format")), "{v}");
     // As vLLM, SGLang and llama.cpp have it.
     for (name, value) in [
         ("guided_json", r#"{"type": "object"}"#),
