@@ -15,7 +15,8 @@ file records no timing from that run.
 Three `m2_l1` tests failed on the device at first. L1's rescore of one row (§3) copied K03's integer path as
 it was before the M1 performance pass, which put candidate logits 1–2 ulp off the full head's. The merge
 brought the rescore up to date with `k_linear_u4` and added two cases. Later, 408e7b2 put K03's decode
-windows of 2 … 4 rows on the integer path too (`k_linear_u4_rows`), and the rescore followed. The header of
+windows of 2 … 4 rows on the integer path too (`k_linear_u4_rows`), and the rescore followed. Since 0c38706 its
+kernels are in `kernels/head_rescore.cuh`, for K13's screen of the LM head as well. The header of
 `kernels/l1_draft_screen.cu` describes the rescore as it is now; §3 describes it as the branch built it.
 
 **What became of it (2026-12-22, [M2_NOTES.md](M2_NOTES.md)).** The step on the device uses two of the
@@ -25,7 +26,8 @@ levers:
 - **L3**, which moved into K09 itself. The entry points and the ring bookkeeping of §5 are gone; what is
   left of them is the flag `SPK_GDP_FACTOR_COMMIT` (411c82a).
 
-L2 is not in the step because the artifact carries no sparse copy. L4 is not in it because a replayed
+L2 is not in the step because nothing makes its sparse copy: the artifact carries none, and the engine does not
+build one when it loads the drafter (§4). L4 is not in it because a replayed
 graph gains nothing from the fused entry points (§6). The engine captures its step graphs itself
 (`Runner::run_step`, since 9f6d1cd), one a step shape, with one entry a decoding slot and no padding entries
 ([CUDA_KERNELS.md](CUDA_KERNELS.md) §1.4). It does not drive the control memory, graph keys and graph table
@@ -49,7 +51,8 @@ reached the device by another path (see the note above).
 ## 1. The interface
 
 Everything is additive. `include/sparkplug_cuda.h` is unchanged, its 30 functions keep their meaning and
-`SPK_ABI_VERSION` stays 1. `include/sparkplug_m2.h` declares seven new functions for this (it was nine
+`SPK_ABI_VERSION` stays 1. (2026-12-23: that header has 36 functions by now, and the version is still 1.)
+`include/sparkplug_m2.h` declares seven new functions for this (it was nine
 before L3 moved into K09) and two new structs:
 
 | Function | Arguments | Section |
@@ -136,7 +139,8 @@ slots on the B = 8 graph.
   L = 1, 0 (item 3a: a short draft does not pay for unused verify rows; the record's `next_rows` says
   which the next step needs);
 * with `--max-concurrency > 1`, B = 2 with K = 2, B = 4 with K = 2 (three slots and a padding entry) and
-  with K = 1 (four slots), and B = 8 and 16 with K = 1 (item 3b; the engine's rule, `drafts_for_batch`, ADR-003);
+  with K = 1 (four slots), and B = 8 and 16 with K = 1 (item 3b; `drafts_for_batch`, ADR-003, the engine's rule
+  where it does not pick K itself);
 * with `Precapture::All`, every smaller K of the fast path and every shorter L of B = 2.
 
 A batch runs the smallest captured size that holds it, padding up to that size (`plan`). A batch verifies the longest of its drafts, the shorter ones padded by `spk_sg_begin`.
@@ -209,6 +213,12 @@ every draft. It does not use this scaffold's `StepGraphs`: it uses the engine's 
 
   The copy streams at about 205 GB/s. A grid of 48 blocks measured the same as 64.
 - **Tokens.** G-X1 passes: 32 of 32 prompts identical, 1.959 tokens a step.
+- **Batches** (234f9ff, c533a09). A call takes the rows of up to 16 entries of a step program, one each, and a
+  launch of `k_q2_screen` streams the copy once for up to eight of them. With more than four rows its grid has 48
+  blocks.
+- **How sure the drafter is** (ba361fc). `k_pick` also stores the probability of the draft it picks, over the exact
+  logits of the candidates, in `draft_confidence` of the entry's control block. The engine asks for it where it picks
+  K itself ([CUDA_KERNELS.md](CUDA_KERNELS.md) K13). As of a88a2a9 (2026-12-23) no GPU has run this part.
 
 ## 4. L2: sparse-W2 copy of the drafter's experts (item 8)
 

@@ -1,6 +1,6 @@
 # sparkplug — CLI and HTTP contract
 
-Status: as built on `main` at `02575bf`; what is specified and not built is in §1.4. Date: 2026-12-23.
+Status: as built on `main` at `359a852`; what is specified and not built is in §1.4. Date: 2026-12-23.
 Vocabulary: [GLOSSARY.md](GLOSSARY.md). Engine behaviour behind these surfaces:
 [ARCHITECTURE.md](ARCHITECTURE.md). Source tags: [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §0.
 
@@ -20,11 +20,13 @@ Every long flag `--some-flag` has the TOML key `some_flag` (under a table named 
 `bench --api-key`. Of the others only `bench --k` has one (`SPARKPLUG_BENCH_K`): the flags of `convert` and
 `export-taps` have none, nor have `bench --max-concurrency` and `bench --checkpoint-budget`, which are about
 what `bench` starts. `SPARKPLUG_MODEL` is the artifact of `serve`, `run` and `doctor`; `bench` wants it typed.
-`--help` shows the variable of every flag that has one.
+`--help` shows the variable of every flag that has one. One flag of `serve`, `run` and `bench` it leaves out:
+`--serial-start` prepares the artifact after the device context and not beside it, to compare start-up times.
 
 Boolean variables accept `1/0`, `true/false`, `yes/no` and `on/off`; anything else, an empty value included,
-is a usage error. On the command line a boolean flag takes no value. Sizes accept a plain byte count or the
-suffixes `KiB`, `MiB`, `GiB`.
+is a usage error. One that is off, such as `SPARKPLUG_NO_TELEMETRY=0`, overrides the key of the file and does
+nothing else: it excludes no other flag. On the command line a boolean flag takes no value. Sizes accept a plain
+byte count or the suffixes `KiB`, `MiB`, `GiB`.
 
 A key of the file is a flag that nobody has to type, and takes the values that the flag takes:
 
@@ -44,7 +46,8 @@ warmup = true
   is a usage error that names the line (exit 2). A file that cannot be read is exit 6.
 - A key is ignored when its flag, or one that excludes it, is typed or set by a variable. The first line of
   the log names the keys that count and those that a variable overrides.
-- The servers that `bench` starts do not read the file: the report lists all the flags they ran with.
+- The servers that `bench` starts read neither the file nor the variables of `serve`: the report lists all the
+  flags they ran with.
 
 ### 1.2 Global flags
 
@@ -63,14 +66,14 @@ warmup = true
 |---:|---|
 | 0 | success |
 | 1 | unclassified failure |
-| 2 | usage error (bad flag, bad value, missing file argument) |
-| 3 | invalid artifact (magic, version, checksum, truncated, wrong architecture or recipe, a tensor missing or not the one its parameters call for) |
-| 4 | device unsupported or CUDA initialisation failed |
+| 2 | usage error (bad flag, bad value, missing file argument, a result that would overwrite a file the command reads) |
+| 3 | invalid artifact (magic, version, checksum, truncated, an architecture or recipe id that does not exist, a header that names another architecture than the parameters, a tensor missing or not the one its parameters call for) |
+| 4 | device unsupported or CUDA initialisation failed. Also a model that the backend has no kernels for, a parameter, a recipe or a router setting that this version has no program for, and in `convert` a recipe that is not the checkpoint's and an architecture, a key or a tensor that it does not know ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §8.2) |
 | 5 | insufficient memory for the requested configuration, `--memory-reserve` included |
-| 6 | I/O error |
+| 6 | I/O error: a file that cannot be read or written, a port that cannot be bound, a stdout that takes nothing |
 | 7 | conversion source mismatch (shape, dtype, count or magic differs from what the architecture declares, a weight is NaN or infinite, or a quantisation scale does not fit its weights) |
 | 8 | verification failed (`convert --verify`), or a gate failed or was not established (`bench --gate`) |
-| 9 | device fault during serving: a device error, a crash of the engine or non-finite logits that keep coming (the fourth request within 5 minutes, [ARCHITECTURE.md](ARCHITECTURE.md) §9.4), while answering requests or while draining; any fault in the `--warmup` step; an engine that hangs (`--stall-timeout`); a wrong answer in a self-check (`--self-check`). Also `run` and `bench` whose request had non-finite logits |
+| 9 | device fault during serving: a device error, a crash of the engine or non-finite logits that keep coming (the fourth request within 5 minutes, [ARCHITECTURE.md](ARCHITECTURE.md) §9.4), while answering requests or while draining; any fault in the `--warmup` step; an engine that hangs (`--stall-timeout`); a wrong answer in a self-check (`--self-check`). Also a request of `run` or `bench` that the engine gave up, as for non-finite logits, and a kernel that `bench --suite parity` finds wrong |
 | 130 / 143 | terminated by SIGINT / SIGTERM after a second signal |
 
 The first SIGINT or SIGTERM starts a graceful drain; the second exits immediately. While `serve` drains,
@@ -106,7 +109,8 @@ The binary answers each of these flags with a usage error, exit code 2.
 sparkplug serve <ARTIFACT.splug> [flags]
 ```
 
-Loads the artifact, captures the default **step graph**, and serves the HTTP contract of §6.
+Loads the artifact and serves the HTTP contract of §6. A **step graph** is captured when its shape first runs
+(`--precapture`).
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -115,7 +119,7 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--port N` | `8000` | bind port (the baseline deployment uses 18001 `[STUDY]`) |
 | `--served-model-name NAME…` | `nemochonk-nano` | names accepted in the `model` field and listed by `/v1/models`, one word each; repeatable (the baseline serves `spark` and `nemochonk-nano`) |
 | `--api-key KEY` | none | if set, requests need `Authorization: Bearer KEY`; visible ASCII, not empty |
-| `--max-context N` | `131072` | tokens per slot; 64 ≤ N ≤ 524,288, multiple of 64 |
+| `--max-context N` | `131072` | tokens per slot, N ≥ 64; taken down to what the model has, 524,288 at most, and to a multiple of 64 |
 | `--mtp-k N` | `2` | default K, 0 ≤ N ≤ 7, and the most drafts of a step where `--k-policy` is `auto`; 0 is exact decode without the drafter. The tokens are the same at every K. Above 2 every slot keeps a state ring of N + 2 entries of 28.4 MB instead of 4, and a program of B slots makes at most 32 ÷ B − 1 drafts for each. The MTP drafter is fastest at 2 ([M2_NOTES.md](M2_NOTES.md) §12) |
 | `--max-concurrency N` | `8` | requests decoded at once, 1 ≤ N ≤ 16 ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised); 1 = the B = 1 fast path only |
 | `--step-batch N` | `16` | the most decoding slots one step program advances together, 1 ≤ N ≤ 16; 1 = a program per slot, one after the other. The tokens are the same either way. Also on `run` and `bench` |
@@ -140,7 +144,7 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--interleaved-prefill-rows N` | `1024` | rows of prompt read between two tokens of a stream, 1 ≤ N ≤ 8,192, `--max-prefill-rows` at most: one pass of N rows, about 0.4 s at 1,024 against 2.3 s at 8,192 `[ESTIMATE]`, or a few short prompts that take no longer together ([ARCHITECTURE.md](ARCHITECTURE.md) §7.3). Fewer rows keep the streams smoother, more read the prompts that arrive under load sooner. A request that has the engine to itself is read in full passes either way |
 | `--residency auto\|hybrid\|registered\|pageable\|pinned\|device` | `auto` | residency tier ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §7.3, §7.6); `auto` is `device` on CUDA; on the reference backend any tier but `auto` exits 4 |
 | `--profile auto\|moe\|dense` | `auto` | **runtime profile** ([ADR-011](ADRs/ADR-011-dual-runtime-profiles-moe-dense.md)): the execution path over the weights. `auto` follows the artifact's tensor table — `moe` if any block holds a router or routed experts, `dense` otherwise. `dense` on an artifact with routed experts exits 2; so does a changed router flag where the resolved profile is `dense`; `moe` on an artifact without routed experts runs with a warning (a control arm). Fixed for the life of the engine; not the kernel profiler (`--profile-kernels`) |
-| `--backend auto\|reference\|cuda\|shadow` | `auto` | `auto`: CUDA for NemoChonk-Nano, the reference backend for the tiny fixtures, for a dense GQA artifact and for a Qwen4 MoE one (their kernels, K15 and K16, K17 and K18, have no CUDA build: `cuda` and `shadow` exit 4 on one). `shadow` runs every launch on CUDA and on the reference backend over the same memory and holds each output to its tolerance ([CUDA_KERNELS.md](CUDA_KERNELS.md) §6.1); slow, needs `--residency registered`. Also on `run` and `bench` |
+| `--backend auto\|reference\|cuda\|shadow` | `auto` | `auto`: CUDA for NemoChonk-Nano, the reference backend for the tiny fixtures, for a dense GQA artifact and for a Qwen4 MoE one (their kernels, K15 and K16, K17 and K18, have no CUDA build: `cuda` and `shadow` exit 4 on one). `shadow` runs every launch on CUDA and on the reference backend over the same memory and holds each output to its tolerance ([CUDA_KERNELS.md](CUDA_KERNELS.md) §6.1); slow, and with it `--residency` can only be `registered`, which `auto` is there. Also on `run` and `bench` |
 | `--mlock auto\|on\|off` | `auto` | lock artifact pages |
 | `--cpu-affinity off\|auto\|LIST` | `off` | which CPUs the threads run on ([OPS_DEPLOY.md](OPS_DEPLOY.md) §4). `off` leaves that to the system. `auto` takes the fast ones of a machine that has slower ones too, the best cluster of them for the engine thread and the others for all other threads: 15–19 and 5–9 on a GB10. A list such as `5-9,15-19` is for all threads alike; one that is none exits 2. What cannot be had is no error: the log says what came of it. Linux only. The tokens are the same either way. Also `SPARKPLUG_CPU_AFFINITY`, and on `run` and `bench` |
 | `--verify-payload` | off | verify every payload checksum at start (slow; breaks the cold-start gate by design) |
@@ -150,8 +154,8 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--self-check-record` | off | do not serve: verify the checksums of all weights, ask the engine for the answers, write them to the file of `--self-check` and exit. For a machine whose answers are known to be right. A file that is there keeps its prompts and gets new answers |
 | `--stall-timeout SECS` | `120`; `0` on the reference backend | an engine that has work and gets nowhere for this long hangs: the open requests get 500 `device_fault`, and the exit code is 9; 0 waits for ever |
 | `--precapture default\|all\|none` | `default` | which step graphs to capture at start. As built (M2): `default` and `all` capture the program of a step shape as a CUDA graph the first time the shape runs and replay it afterwards; `none` launches every step kernel by kernel ([ARCHITECTURE.md](ARCHITECTURE.md) §9.3). Also `SPARKPLUG_PRECAPTURE`, and on `run` and `bench` |
-| `--router-min-k N` | `6` | adaptive pruning: routes always kept |
-| `--router-cum-mass F` | `0.90` | adaptive pruning: mass threshold |
+| `--router-min-k N` | `6` | adaptive pruning: routes always kept, N ≥ 1 |
+| `--router-cum-mass F` | `0.90` | adaptive pruning: mass threshold, 0 < F ≤ 1; 1 keeps all routes |
 | `--router-unpruned-blocks LIST` | `27` | blocks exempt from pruning (the baseline's effective setting `[STUDY §3.6]`) |
 | `--no-router-pruning` | off | keep all 10 routes everywhere |
 | `--head-audit N` | `128` | Set `0` to disable or `1` to audit every screened step. `SPARKPLUG_HEAD_AUDIT` sets the same interval. Re-score every N-th screened step with the full head and record disagreements; as built, a disagreeing step is also finished from the full head ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §2.4) |
@@ -166,7 +170,7 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 | `--default-reasoning-effort none\|low\|high\|max` | `high` | the tokenizer's `model_settings_builder` default `[CKPT: tekken.json]` |
 | `--reasoning-field reasoning\|reasoning_content\|both` | `reasoning` | response field name for reasoning text |
 | `--stream-granularity step\|token` | `step` | one SSE chunk per step, or one per token |
-| `--max-body-bytes SIZE` | `32MiB` | request body limit, 1 KiB at least |
+| `--max-body-bytes SIZE` | `32MiB` | request body limit, 1 KiB at least. The bodies on their way in share room for four of this size, beside the first 16 KiB of each: one that finds none waits unread until others have been read |
 | `--client-timeout SECS` | `30` | a client that takes nothing of what is there for it for this long, stops in the middle of its request for this long, or is out of reach for this long, has given up its request (§6.3); 0 waits for ever |
 | `--shutdown-grace SECS` | `30` | drain deadline, also for what `--ssd-cache` has not written yet |
 | `--no-telemetry` | off | stop recording telemetry (on by default, [ADR-007](ADRs/ADR-007-telemetry.md)); `/metrics` then reports `sparkplug_telemetry_enabled 0` |
@@ -177,9 +181,9 @@ Loads the artifact, captures the default **step graph**, and serves the HTTP con
 
 The configuration is checked before the artifact is read. One that would come up and then answer every
 request with an error (an empty API key, a default no request could ask for, a body limit no request fits)
-is a usage error, exit code 2. A port or an address that cannot be bound and a trace file that cannot be
-written are I/O errors, exit code 6. The port is taken at that point, but connections are refused until the
-server is ready.
+is a usage error, exit code 2, and so is a trace file that is the artifact or another file `serve` reads. A port
+or an address that cannot be bound and a trace file that cannot be written are I/O errors, exit code 6. The port
+is taken at that point, but connections are refused until the server is ready.
 
 Start-up prints one line per cold-start stage with its duration, the residency tier chosen and why, the
 runtime profile (what it resolved to, what was requested, and the routed and dense-MLP block counts it
@@ -206,17 +210,18 @@ loads no weights and needs no GPU.
 |---|---|
 | `driver` | the NVIDIA driver, its device nodes, and that CUDA starts |
 | `artifact` | the header and the tables; the payload with `--verify-payload` |
-| `page_cache` | how much of the weights is cached, and in 2 MiB folios. Only the owner of the file and root can see it |
-| `huge_pages` | the transparent huge page mode |
+| `page_cache` | how much of the weights is cached. Only the owner of the file, whoever may write it, and root can see it |
+| `huge_pages` | the transparent huge page mode, and how much of the cached weights sits in 2 MiB folios |
 | `memlock` | `RLIMIT_MEMLOCK` against what `--mlock` has to lock |
-| `memory` | the available memory against weights, slots, checkpoints and scratch, and what has to stay free |
+| `memory` | the available memory against weights, slots, checkpoints, RAM tier and scratch, and what has to stay free |
 | `ssd_cache` | with `--ssd-cache` only: whether that directory can be used, and whether 16 GiB are free on its drive, below which nothing is saved. It does not see that another server has the cache open |
-| `trace_out` | with `--trace-out` only: whether that file can be written |
+| `trace_out` | with `--trace-out` only: whether that file can be written, and is none that `serve` reads |
 | `port` | `--host` and `--port` |
 | `self_check` | whether there are known answers, and whether they are those of this artifact and these router flags |
 
 A check is `ok`, `warn`, `fail` or `skipped`; what cannot be known without the artifact is skipped when none
-is named. A finding comes with one line of advice. The exit code is that of the first check that fails, which
+is named. A finding comes with one line of advice. The checks run in the order in which `serve` meets what they
+look at, `trace_out` and `port` first. The exit code is that of the first one that fails, which
 is the one `serve` would end with, and 0 when none does. `--json` prints one object: `ok`, `exit_code`,
 `version`, `git_sha`, and `checks`, each with `check`, `status`, `detail`, `advice` and `data`.
 
@@ -253,8 +258,8 @@ as the server. `--show-reasoning` is not built (§1.4).
 | `--system TEXT` | none | system prompt |
 | `--raw` | off | no chat template: the token a text starts with (`<s>`; `<\|begin_of_text\|>` for Muse-Glimmer, `<\|endoftext\|>` for Qwen4), then the tokenised text |
 | `-i`, `--interactive` | off | multi-turn chat; each turn reuses the slot through the prefix cache (below). Not with `--raw` or `--json` |
-| `--max-tokens N` | `512`; with `-i` what the context leaves | the most tokens of an answer |
-| `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--seed` | server defaults; seed random | sampling |
+| `--max-tokens N` | `512`; with `-i` what the context leaves | the most tokens of an answer, N ≥ 1 |
+| `--temperature`, `--top-p`, `--top-k`, `--min-p`, `--seed` | server defaults; seed random | sampling: a finite temperature, 0 or more, 0 < top-p ≤ 1, 0 ≤ min-p ≤ 1 |
 | `--mtp-k N` | `2` | as on `serve`, 0 ≤ N ≤ 7 |
 | `--reasoning-effort none\|low\|high\|max` | `high` | |
 | `--json` | off | print one JSON object: `text`, `token_ids`, `finish_reason`, `usage`, `timings` (`ttft_s`, `total_s`, `mode`, `mean_a`, `runtime_profile`, `cache`, `itl_us`), and `reasoning` and `tool_calls`, which are always `null` and empty: `text` has all that was generated |
@@ -262,7 +267,7 @@ as the server. `--show-reasoning` is not built (§1.4).
 | `--trace-out FILE.jsonl` | none | JSONL flight recorder, as `serve` |
 | `--backend`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--drafter`, `--host-drafts`, `--head-audit`, `--no-draft-screen`, `--no-dual-stream`, `--packed-scales`, `--expert-ring` | as `serve` | |
 | `--no-telemetry` | off | as `serve` |
-| `--max-context`, `--residency`, `--mlock`, `--cpu-affinity`, `--no-head-screen`, `--profile`, router flags | as `serve` | |
+| `--max-context`, `--residency`, `--mlock`, `--cpu-affinity`, `--ram-tier`, `--ssd-cache`, `--ssd-cache-budget`, `--no-head-screen`, `--profile`, router flags | as `serve` | |
 
 Output text goes to stdout as it is generated, reasoning included. Exit code 0 on a normal stop or length stop.
 
@@ -285,7 +290,7 @@ sparkplug run nemochonk-nano.splug -p "Explain the bandwidth roofline in two sen
 
 ```
 sparkplug bench <ARTIFACT.splug> --suite NAME [flags]
-sparkplug bench --url http://HOST:PORT --model NAME --suite NAME [flags]
+sparkplug bench --url http://HOST:PORT [--model NAME] --suite NAME [flags]
 ```
 
 Measures the gates of [SPEC.md](SPEC.md) §10. With `--url` it drives any OpenAI-compatible server through
@@ -294,11 +299,11 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 | Flag | Default | Meaning |
 |---|---|---|
 | `--suite decode\|prefill\|cold-start\|kernels\|parity\|residency\|soak\|exactness\|all` | required | |
-| `--url URL`, `--model NAME`, `--api-key KEY` | | measure an external server (suites `decode`, `prefill`, `soak`) |
+| `--url URL`, `--model NAME`, `--api-key KEY` | | measure an external server (suites `decode`, `prefill`, `soak`); without `--model` the first model it lists |
 | `--prompt-file FILE` | a fixed text of 38 tokens | the benchmark prompt (the study's prompt is 5,633 tokens `[STUDY §4.3]`) |
-| `--warm-passes N` (alias `--passes`) | `5` | warm passes after the cold one |
+| `--warm-passes N` (alias `--passes`) | `5` | warm passes after the cold one; also the timed starts of `cold-start` and the runs of each `prefill` probe, one at least |
 | `--prompt TEXT` | | inline benchmark prompt instead of `--prompt-file` |
-| `--seeds LIST` | `42,43,44,45,46` | one seed per pass |
+| `--seeds LIST` | `42,43,44,45,46` | one seed per warm pass, in turn; the cold pass has the first |
 | `--max-tokens N` | `256` | N ≥ 1 |
 | `--temperature F` | `0` | a finite number, 0 or more; also run with `0.6` when `--suite all` |
 | `--mtp-k N` | `2` | as on `serve`, 0 ≤ N ≤ 7 |
@@ -310,19 +315,19 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 | `--checkpoint-budget SIZE` | `4GiB` | checkpoint budget of the soak's engine and of the servers `cold-start` spawns |
 | `--no-cold-disk` | off | `cold-start`: leave out the start after `posix_fadvise(DONTNEED)`, which evicts the artifact for everyone |
 | `--serve-arg ARG` | none | `cold-start`: one more argument for the spawned `serve`; repeatable (`--serve-arg=--warmup`) |
-| `--ref-dir DIR` | | reference logits for `parity` |
+| `--ref-dir DIR` | | reference logits for `parity`: owed (below), and exit 1 with it |
 | `--report FILE.json` | none | machine-readable results |
 | `--report-md FILE.md` | none | the same results as Markdown |
-| `--trace-out FILE.jsonl` | none | JSONL flight record of the run, as `serve` |
+| `--trace-out FILE.jsonl` | none | JSONL flight record, as `serve`, of one engine of this process: with `--k` or `all` the first one. None with `--url`, `cold-start` and `residency` |
 | `--compare FILE.json` | none | print deltas against a saved report |
 | `--gate` | off | exit 0 when at least one gate was judged and all of them passed; 8 when one failed or was not established (the run left the gate's protocol, or no gate applies to it); 4 when the backend cannot be judged (the reference backend) |
-| `--backend`, `--max-context`, `--residency`, `--mlock`, `--cpu-affinity`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--drafter`, `--host-drafts`, `--head-audit`, `--no-head-screen`, `--no-draft-screen`, `--no-dual-stream`, `--packed-scales`, `--expert-ring`, `--no-telemetry`, router flags | as `serve` | |
+| `--backend`, `--max-context`, `--residency`, `--mlock`, `--cpu-affinity`, `--ram-tier`, `--ssd-cache`, `--ssd-cache-budget`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--drafter`, `--host-drafts`, `--head-audit`, `--no-head-screen`, `--no-draft-screen`, `--no-dual-stream`, `--packed-scales`, `--expert-ring`, `--no-telemetry`, router flags | as `serve` | |
 
 | Suite | Protocol | Reports |
 |---|---|---|
-| `decode` | one cold pass, then N warm passes of the prompt at c1, `max_tokens` 256, seeds as given — the study's protocol `[STUDY §5, common protocol]` | per pass and warm mean: tok/s **including TTFT** (tokens ÷ wall time, as the baseline's harness computes it `[STUDY §1.7]`), decode-only tok/s, TTFT, engine ITL p50/p95/p99, client-side event gap p50/p95/p99/max, `mean_a`, acceptance by position, mean active k, cached tokens, and the **mode tag** |
+| `decode` | one cold pass, then N warm passes of the prompt at c1, `max_tokens` 256, seeds as given — the study's protocol `[STUDY §5, common protocol]` | per pass and warm mean: tok/s **including TTFT** (tokens ÷ wall time, as the baseline's harness computes it `[STUDY §1.7]`), decode-only tok/s, TTFT, engine ITL p50/p95/p99, client-side event gap p50/p95/p99/max, `mean_a`, acceptance by position, mean active k (always `null` so far; a server counts what it follows from, §6.8), cached tokens, and the **mode tag** |
 | `prefill` | for each probe length: a never-seen prompt of exactly that many tokens, `max_tokens` 1 | TTFT, tok/s = prompt tokens ÷ TTFT |
-| `cold-start` | (local only) spawns `sparkplug serve` 5 times with the artifact in the page cache, measures `exec` → first 200 from `/healthz`; then once after `posix_fadvise(DONTNEED)` on the artifact for the cold-disk figure | per-stage timings, min/median/max |
+| `cold-start` | (local only) spawns `sparkplug serve` once to fill the page cache, then `--warm-passes` times (5) with the artifact in it, measures `exec` → first 200 from `/healthz`; then once after `posix_fadvise(DONTNEED)` on the artifact for the cold-disk figure | per-stage timings, min/median/max |
 | `kernels` | (local only) each kernel family in isolation on real tensors | bytes, wall time, effective bandwidth per family and per tensor |
 | `parity` | (local only) kernel parity against the reference backend; model parity against `--ref-dir` | the metrics and verdicts of [CUDA_KERNELS.md](CUDA_KERNELS.md) §6 |
 | `residency` | (local only) loads the artifact in every residency tier and streams the whole payload once per pass | per tier: map, populate, register, allocate and copy times, 2 MiB-mapped bytes, first-pass and best bandwidth, checksum; gate G-C0 |
@@ -334,15 +339,19 @@ and exit 4 without it. `all` runs `decode` (at `--temperature`, then at 0.6), `p
 and `exactness` (neither with `--url`) and `soak`; the other suites are run on their own. `kernels` profiles a real
 generation with one sync per launch rather than each family in isolation: time, launches and weight
 bytes per family for prefill and decode, and per weight matrix for decode. `parity` is the kernel half
-only (the shadow backend on a short greedy generation); `--ref-dir` model parity is owed. `decode` judges
-G-D0 (K = 0, temperature 0) or, at K = 2 or the K the engine chooses, G-D1 (temperature 0) or G-D2
-(temperature 0.6). Setting `SPARKPLUG_KERNEL_TRACE=1` on any command makes the CUDA shim sync after every
-kernel launch and print time per kernel at exit (a debugging aid; it slows the run).
+only (the shadow backend on a short greedy generation); `--ref-dir` model parity is owed. `decode` judges, at
+K = 2 or the K the engine chooses, G-D1 (temperature 0) or G-D2 (temperature 0.6), on the baseline's prompt
+(`--prompt-file crates/sparkplug-cli/src/bench/baseline_c1.txt`). Of G-D0 (K = 0, temperature 0, the built-in
+prompt) it measures the rate alone, and can fail that gate but not pass it: `kernels --gate` measures the
+bandwidths too and judges it whole. Setting `SPARKPLUG_KERNEL_TRACE=1` on any command makes the CUDA shim sync
+after every kernel launch and print time per kernel at exit (a debugging aid; it slows the run).
 
-Every `bench` header and report carries the **mode tag** — `lossless_k0` (K = 0, exact head, default
-router), `speculative` (MTP K > 0, distribution-preserving) or `lossy` (a router or head setting more
-aggressive than the defaults) — so a number measured under a lossy setting is never compared with a
-lossless one by accident ([ADR-007](ADRs/ADR-007-telemetry.md)). They carry the **runtime profile** beside
+The headers of `decode`, `prefill` and `soak`, and every report but those of `kernels`, `parity` and
+`residency`, carry the **mode tag** — `lossless_k0` (K = 0, exact head, default router), `speculative` (MTP
+K > 0, distribution-preserving) or `lossy` (a router or head setting more aggressive than the defaults) — so a
+number measured under a lossy setting is never compared with a lossless one by accident
+([ADR-007](ADRs/ADR-007-telemetry.md)). Several modes in one report are `mixed`, a server that names none is
+`external`, and `cold-start`, which generates nothing, is `none`. They carry the **runtime profile** beside
 it — in the header, in the report (`runtime_profile` and `runtime_profile_requested`, also under
 `target`; what the command asked for under `config.engine.profile`), in every decode pass, and as a
 difference in `--compare` when two reports disagree — so a `moe` number is never read as a `dense` one
@@ -352,14 +361,16 @@ because the CPU oracle's speed is not a sparkplug number.
 
 ```
 sparkplug bench · suite decode · backend reference (CPU FP32) · profile moe · mode lossless_k0 · k 0 · concurrency 1 · …
-pass  kind  cache   ttft_ms  tok/s  itl_p50/p95/p99_ms  gap_p50/p95/p99/max_ms  mean_a  cached  tokens
+pass  kind  mode  seed  ttft_ms  tok_s  decode_tok_s  itl_p50/p95/p99_ms  gap_p50/p95/p99/max_ms  mean_a  host_steps  cached  tokens
 ```
 
 Everything `bench` prints is also in the JSON report, with the artifact UUID, the git sha, the residency
 tier and the full configuration, so that two reports are comparable or visibly not. It also has the load
 averages of this machine before and after the run (`host_load`), and with `--url` the commit that the server
 names (`target.git_sha`). `tools/prod_bench/ledger.py` turns a report into a row of
-[PERF_LEDGER.md](PERF_LEDGER.md), and needs both.
+[PERF_LEDGER.md](PERF_LEDGER.md), and needs both. `kernels`, `parity` and `residency` write smaller reports of
+their own, without the UUID and the configuration; of these only that of `kernels` has the git sha and
+`host_load`. That of `cold-start` has no UUID.
 
 **Files and failures.** What is wrong with a file of the command is said before the first suite: a report of
 `--compare` that cannot be read (exit 6) or is none (2), a `--report`, `--report-md` or `--trace-out` that cannot
@@ -399,7 +410,7 @@ name beside `OUT.splug` and renamed once it has verified: a conversion that fail
 | `--no-verify` | off | skip the verification pass; refused together with `--force` when the output exists |
 | `--no-q2-screen` | off | omit the Q2 screen (the engine then always uses the full head) |
 | `--force` | off | replace an existing output, once the new artifact has verified under a temporary name: on any failure the old one stays ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §8.2) |
-| `--verify FILE.splug` | | verify an existing artifact (every tensor its parameters call for, all checksums, padding, finite values, the tokenizer and its table, sampled dequantisation where sources are given); exit 0 or 8 |
+| `--verify FILE.splug` | | verify an existing artifact (every tensor its parameters call for, all checksums, padding, finite values, the tokenizer and its table, sampled dequantisation where sources are given); exit 0 or 8, or 6 if a file cannot be read |
 | `--inspect FILE.splug` | | print header, sections, tensors, provenance |
 | `--json` | off | JSON output for `--inspect`, `--dry-run` and `--eagle3` |
 
@@ -678,21 +689,22 @@ tool        := [TOOL_RESULTS] T(content) [/TOOL_RESULTS]
 **Arbiter.** The rules above are a transcription; the binding definition is a golden corpus of
 (request → token ids) pairs produced offline with `mistral_common` 2.0.0rc1 on the CPU, covering every
 role, tools, tool results, reasoning, settings present and absent, prefix messages and Unicode edge
-cases. `ChatDialect::render` must reproduce every pair exactly (test T-TOK, [SPEC.md](SPEC.md) §9). Two
-points are decided by that corpus rather than by this text: the exact key order and defaulting of the
-serialised tool list, and whether `[MODEL_SETTINGS]` is emitted when the request does not set
-`reasoning_effort` (the tokenizer's `model_settings_builder` declares a default of `"high"`; this
-document assumes the default is applied, and `--default-reasoning-effort` exists so that the server can
-match whichever behaviour the corpus shows for the baseline).
+cases: `tests/golden/ttok`, 485 chat requests, of which 85 are refused. `MistralV15` of
+`sparkplug_server::template`, which lays out the prompts of `serve`, `run` and `bench`, must reproduce every
+pair exactly (test T-TOK, [SPEC.md](SPEC.md) §9). Where the server does otherwise on purpose is in
+[M3_SERVER_NOTES.md](M3_SERVER_NOTES.md) §3.3. Two points are decided by that corpus rather than by this text: the
+exact key order and defaulting of the serialised tool list, and whether `[MODEL_SETTINGS]` is emitted when the
+request does not set `reasoning_effort`. It is, with the default `"high"` that the tokenizer's
+`model_settings_builder` declares; `--default-reasoning-effort` sets another one for the server.
 
-**As built (M2, without tools).** `ChatDialect::render` (`sparkplug_core::chat`) reproduces the 47
-cases of the first part of the corpus (`crates/sparkplug-format/tests/data/tok_golden_v15.json`, generated by
-`tools/tok_golden.py`). The two open points above are settled for requests without tools: the default
-`"high"` is applied, so `[MODEL_SETTINGS]` is always emitted when the conversation has a user message;
-and the tokenizer accepts `low`, `high` and `max` only, so it refuses `"none"`. The corpus also fixes
-what this text leaves out. Consecutive user messages, and consecutive assistant messages, are merged
-with `"\n\n"`. A system message right after an assistant message is refused. A prefix that carries
-reasoning keeps its trailing spaces ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §7).
+**What the corpus also shows.** `[MODEL_SETTINGS]` is always emitted when the conversation has a user message.
+The tokenizer accepts `low`, `high` and `max` only, so it refuses `"none"`; the server takes it, and leaves the
+block out. The corpus also fixes what the rules above leave out. Consecutive user messages, and consecutive
+assistant messages, are merged with `"\n\n"`. A system message right after an assistant message is refused. A
+prefix that carries reasoning keeps its trailing spaces ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §7). The renderer of
+M2, `ChatDialect::render` (`sparkplug_core::chat`), knows no tools. It is held to the 47 cases of the first part of
+the corpus (`crates/sparkplug-format/tests/data/tok_golden_v15.json`, generated by `tools/tok_golden.py`), and no
+command calls it.
 
 #### Muse-Glimmer and Qwen4
 
@@ -792,18 +804,20 @@ calls. The model chooses the text, and whatever does not conform is never emitte
 ([V2_GRAMMAR_CONSTRAINED.md](V2_GRAMMAR_CONSTRAINED.md)). It works for every model, in streams, with `n` and beside
 other requests.
 
-- **What is asked for is kept or refused.** The server knows most of JSON Schema Draft 7. A schema with anything it
-  cannot enforce (`pattern`, `multipleOf`, `not`, a `oneOf` it cannot decide, …) is a 400 that names the keyword and
-  its place, whether or not it is `strict`: ``the schema of `response_format` cannot be enforced: `pattern` is not
-  supported in a constrained output (at #/properties/zip)``. Words without force, like `format`, are refused only
-  under `strict: true`. What would do nothing where it stands is a 400 as well: a `schema` beside the type
-  `json_object`, `strict` beside the `function` of a tool, a JSON `response_format` in `/v1/completions`, or a field
-  that other servers have for it, such as vLLM's `guided_json`.
+- **What is asked for is kept or refused.** The server knows most of JSON Schema Draft 7, and `prefixItems`. A schema
+  with anything it cannot enforce (`pattern`, `multipleOf`, a `not` that is not empty, `propertyNames` that are no
+  list of names, a `oneOf` it cannot decide, …) is a 400 that names the keyword and its place, whether or not it is
+  `strict`: ``the schema of `response_format` cannot be enforced: `pattern` is not supported in a constrained
+  output (at #/properties/zip)``. Words without force, like `format`, are refused only under `strict: true`. What
+  would do nothing where it stands is a 400 as well: a `schema` beside the type `json_object`, `strict` beside the
+  `function` of a tool, a JSON `response_format` in `/v1/completions`, or a field that other servers have for it,
+  such as vLLM's `guided_json`.
 - **Reasoning is free**, and so are the arguments of tools that are not `strict`. With `tools` beside a format the
   model may call one in place of the JSON.
 - **An answer that ended is complete.** With `finish_reason: "length"` the budget cut it, and the JSON, or the last
   call, is not.
-- Members come in the order of the schema. Those it does not name are left out, unless `additionalProperties`
+- Members come in the order of `properties`. An object without them that has a list of names in `propertyNames`
+  takes its members in any order. Those that the schema does not name are left out, unless `additionalProperties`
   asks for them.
 - **Say in a message what is wanted.** Mistral's and Muse-Glimmer's prompts show the model the schema; Qwen4's has no
   place for it.
@@ -816,7 +830,7 @@ other requests.
   "id": "nemochonk-nano", "object": "model", "created": 1797724800, "owned_by": "sparkplug",
   "max_model_len": 131072,
   "x_sparkplug": {"arch": "nemochonk_nano", "recipe": "w25-int4-mxfp8",
-                  "artifact_uuid": "3f9a1c2e-…", "mtp_k": "auto", "residency": "registered",
+                  "artifact_uuid": "3f9a1c2e-…", "mtp_k": "auto", "residency": "device",
                   "max_concurrency": 8,
                   "runtime_profile": "moe", "runtime_profile_requested": "auto"}
 }]}
@@ -887,7 +901,7 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `prompt_tokens_total` | counter | | |
 | `prompt_tokens_cached_total` | counter | | |
 | `generation_tokens_total` | counter | | emitted tokens of finished requests |
-| `decode_tokens_total`, `prefill_rows_total` | counter | | emitted tokens and rows of the prefill passes, counted step by step: they move while a request runs, the counters above when it ends |
+| `decode_tokens_total`, `prefill_rows_total` | counter | | emitted tokens and rows of the prefill passes, counted step by step: they move while a request runs. `generation_tokens_total` moves when it ends, the two of the prompt when it gets its slot |
 | `ttft_seconds` | histogram | `cache` (`miss`, `repeat`, `continuation`) | repeat vs continuation TTFT |
 | `itl_seconds` | histogram | | engine-side ITL |
 | `tpot_seconds` | histogram | | per-request mean time per output token after the first |
@@ -944,7 +958,7 @@ for these series are in [deploy/observability](../deploy/observability/README.md
 
 | HTTP | `type` | `code` | When |
 |---:|---|---|---|
-| 400 | `invalid_request_error` | `invalid_json` | body is not JSON |
+| 400 | `invalid_request_error` | `invalid_json` | body is not JSON, or breaks off before its end |
 | 400 | `invalid_request_error` | `invalid_value` | a field has the wrong type or range (`param` names it). Without a `param`: the model has no token for what the answer is held to, which can show in the middle of a stream |
 | 400 | `invalid_request_error` | `unsupported_parameter` | a field, or a value of one, that the server does not implement, such as a schema with a keyword it cannot enforce; unknown field with `--strict-requests` |
 | 400 | `invalid_request_error` | `unsupported_content` | image, audio or file content part |
@@ -954,7 +968,7 @@ for these series are in [deploy/observability](../deploy/observability/README.md
 | 404 | `invalid_request_error` | `not_found` | unknown path |
 | 404 | `invalid_request_error` | `no_self_check` | `POST /selfcheck` of a server without known answers |
 | 405 | `invalid_request_error` | `method_not_supported` | the path is known, the method is not one it has; `Allow` names those |
-| 408 | `invalid_request_error` | `request_timeout` | the client stopped in the middle of its request for `--client-timeout` seconds; the connection is closed |
+| 408 | `invalid_request_error` | `request_timeout` | the client stopped in the middle of its request for `--client-timeout` seconds; the connection is closed. Also a body that goes on although there is no room for more of it (`--max-body-bytes`), and needs longer than that for its rest, or than 30 s where `--client-timeout` is 0 |
 | 413 | `invalid_request_error` | `request_too_large` | body exceeds `--max-body-bytes`; it is not read, and the connection is closed |
 | 429 | `rate_limit_error` | `queue_full` | FIFO queue full; `Retry-After: 1` |
 | 429 | `rate_limit_error` | `memory_full` | the machine has no memory for the request's KV rows, state ring and checkpoints (`--memory-reserve`, reference backend only); `Retry-After: 5` |
@@ -1061,8 +1075,8 @@ waits for them. The body is ignored. The API key is needed as for `/v1/*`.
 
 404 `no_self_check`: the server has no known answers. 500 `self_check_failed`: an answer is wrong; the message names
 the prompt and the first token that differs, the open requests get 500 `device_fault`, and the server exits with
-code 9. 503 `shutting_down`: a server that drains checks itself once more before it ends, when it has saved the
-conversations. One check runs at a time: whoever asks while one runs waits for a turn.
+code 9. 503 `shutting_down`: the server drains. With `--ssd-cache` it checks itself once more before it ends, when it
+has saved the conversations (§1.3). One check runs at a time: whoever asks while one runs waits for a turn.
 
 ## 7. Compatibility with the baseline deployment
 

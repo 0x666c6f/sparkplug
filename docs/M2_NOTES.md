@@ -43,8 +43,9 @@ passes find 4,960 of those tokens in the prefix cache (4,928 before c4dafdd, §9
 baseline's 92.94 tok/s `[STUDY §1.7]`, and it is the prompt G-D1 names ("the baseline's bench prompt", [SPEC.md](SPEC.md) §10).
 Pass it with `bench --prompt-file`. The two prompts accept drafts at very different rates: about 1.75
 tokens per step for the bench prompt against 2.12 for the c1 prompt (2.16 before the first token was a
-step of its own, §9). A tok/s figure therefore means nothing without its prompt. prod-bench (§10) sends a third: *its* bench prompt, suite prompt 2 of the W25
-v3 generator, 5,633 prompt tokens, which commits 2.05 tokens a chunk at c1.
+step of its own, §9). A tok/s figure therefore means nothing without its prompt. prod-bench (§10) sends a third: *its*
+bench prompt, suite prompt 2 of the baseline study's generator, 5,633 prompt tokens, which commits 2.05 tokens a chunk
+at c1.
 
 ## 1. Gates
 
@@ -113,7 +114,7 @@ engine's step.
 | 5 | Host sampler | Host ([M2_CPU_NOTES.md](M2_CPU_NOTES.md)). K14 draws on the device at 0 < T ≤ 1 with `min_p ≥ 0.005` (5b86c77, §4). Logprobs, logit bias, penalties and T > 1 stay on the host |
 | 6 | Step trace | `bench --suite kernels` (time and GB/s per family and per weight matrix, `--prompt-file`) and nsys over graph replay (§9). The binary does not report a per-launch cost inside a graph |
 | 7 | L1, draft-head screen | Device (02f3a8b, §9): the draft head reads through the LM head's Q2 copy gathered at its rows; `--no-draft-screen` turns it off |
-| 8 | L2, sparse-W2 drafter experts | Kernel and `tests/m2_l2.rs` pass, but the step does not use them: the artifact carries no sparse copy |
+| 8 | L2, sparse-W2 drafter experts | Kernel and `tests/m2_l2.rs` pass, but the step does not use them: the artifact carries no sparse copy, and the engine makes none at load |
 | 9 | L3, factor commit | Device (411c82a, §9): a flag of K09 that every step program sets. The lever's own entry points are gone |
 | 10 | L4, launch fusion | Not in the step. The fused entry points ([M2_STEPGRAPH_NOTES.md](M2_STEPGRAPH_NOTES.md) §6) save launcher calls, which a replayed graph does not make; merged kernels were not built (§9, "What is left") |
 | 11 | Golden corpus and prompt renderer | Built (9d58300) |
@@ -305,8 +306,9 @@ and max 186 per step. None of the 255 steps went over 512.
 
 **The audit.** `--head-audit N` (`SPARKPLUG_HEAD_AUDIT`) runs the full head next to the screen every N
 steps and compares the tokens. Run at every step on the c1 prompt and on the bench prompt, it found no
-disagreement. `bench --suite parity` compares K13's `approx`, `cand_ids`, `cand_logits` and `ctl`
-against the reference backend, and passes (0 failed).
+disagreement. (Since 487c11b every 128th screened step is audited by default; before, none was.)
+`bench --suite parity` compares K13's `approx`, `cand_ids`, `cand_logits` and `ctl` against the reference backend, and
+passes (0 failed).
 
 **The reference's Q2 decode** (4fcd7b0). Parity runs the reference K13, which decodes the Q2 table at
 every launch: 3.2 GB of f32 is more than `Mem::memo` keeps. The decode evaluated
@@ -625,14 +627,15 @@ host took more than that (§1).
 - **The dense blocks' second matrix**, `[3072 × 12288]`, runs on FP16 arithmetic, because it has too many
   columns for the integer path: about 12 µs in each of four blocks `[ESTIMATE]`.
 - **The number of drafts.** K follows the size of the batch, not a stream's acceptance (ADR-003). Since 5d4feb6 that
-  is `--k-policy fixed`; `auto`, the default of `serve`, weighs the acceptance too.
+  is `--k-policy fixed`; `auto`, the default of `serve`, weighs the acceptance too, and since ba361fc how sure the
+  drafter is of each draft.
 
 ## 10. Quality, and decode through the server
 
 These runs went through `sparkplug serve` with its defaults: `--max-concurrency 8`, `--mtp-k 2`, dual
-stream, one SSE chunk a step. They were measured by `prod-bench` (`tools/prod_bench`, 0c41466), the W25 v3
-harness rebuilt against any OpenAI-compatible server. G-Q1 is from 0c41466 and the decode runs are from 6562d82. The
-Needle ran on both, and on e9a437f.
+stream, one SSE chunk a step. They were measured by `prod-bench` (`tools/prod_bench`, 0c41466): the harness with which
+the baseline (vLLM at commit `f3884eb` with W25 routed experts) was studied, rebuilt against any OpenAI-compatible
+server. G-Q1 is from 0c41466 and the decode runs are from 6562d82. The Needle ran on both, and on e9a437f.
 
 **G-Q1, GSM8K-300** (server on 0c41466, the code of cdc87c3: before L1, the hints and dual stream).
 Temperature 0, `max_tokens` 1,024, concurrency 1, the baseline harness's instruction and extraction.
@@ -670,13 +673,14 @@ first task list of this work called it G-Q2. It passed 3 of 3:
 runs) has not been run. The baseline has never been measured with that harness (ROADMAP.md §8), so the
 gate cannot be judged yet.
 
-**Decode, c1 to c16** (server: the release build of 6562d82). prod-bench's W25 v3 protocol:
+**Decode, c1 to c16** (server: the release build of 6562d82). prod-bench's decode protocol, which is the study's:
 
 - 256 tokens with `ignore_eos`;
 - one warm-up pass and 5 warm passes, seeds 42–46, settings interleaved;
 - the bench prompt (suite prompt 2, 5,633 prompt tokens, 99.98% cached in the warm passes) in every
   stream. With `--prompts suite`, stream i sends suite prompt i mod 8, so up to eight streams differ;
-- c16 with `--max-concurrency 16`: two step programs of eight streams, in turn.
+- c16 with `--max-concurrency 16`: two step programs of eight streams, in turn. That was the most a program took
+  then; since c533a09 sixteen streams share one, which has not been timed.
 
 Every setting was conformant. The load is the host's one-minute average before and after the run:
 
@@ -743,9 +747,10 @@ session.
 - **Prefill beside decode.** A tick runs one prefill pass, for the prompt that has had the fewest, so a
   running stream waits for one pass at most.
 - **Since then** a program takes up to sixteen slots and 32 rows, and `--step-batch` is 16 by default (c533a09). Slots
-  that K14 samples and slots that the host samples can share one (37f8d42). `serve` picks K by what a draft costs and
-  how often it was right (`--k-policy auto`, 5d4feb6); the rule above is `--k-policy fixed`. A prefill pass can hold
-  rows of several prompts (3959f9b). [ARCHITECTURE.md](ARCHITECTURE.md) §7.3 describes the tick as it is now.
+  that K14 samples and slots that the host samples can share one (37f8d42). `serve` picks K by what a draft costs,
+  how often it was right (`--k-policy auto`, 5d4feb6) and how sure the drafter is of it (ba361fc); the rule above is
+  `--k-policy fixed`. A prefill pass can hold rows of several prompts (3959f9b).
+  [ARCHITECTURE.md](ARCHITECTURE.md) §7.3 describes the tick as it is now.
 
 The aggregate rate with distinct prompts grew in this order (`sparkplug serve`, T = 0, 128 tokens a stream,
 decode tok/s, runs at different host loads):
@@ -789,7 +794,7 @@ together for 23.6 ms of the step, the mixer's alone for 10.0 and the experts' al
 2. **G-Q1 again.** It passed on 0c41466, and G-X1 holds K = 2 to K = 0 on the code as it is. One commit since
    then changes how a request starts (c4dafdd): the prompt's last token goes through the decode kernels. The
    Needle has passed with it, but GSM8K-300 has not been run since. With batched steps it can run eight
-   questions at a time.
+   questions at a time (sixteen since c533a09).
 3. **G-D0's bandwidth clause** (§1). It is measured with a sync after every launch, so it charges each
    launch's fixed cost. Meeting the clause, or deciding to measure it differently, needs a decision
    recorded as an ADR.
@@ -871,10 +876,10 @@ A call of 16 rows alone went from 609–635 to 572–573 µs, one of 24 rows fro
 of up to four rows keeps the line kernel, whose machine code did not change, and so does the drafter
 (MXFP4).
 
-**Every row has the bits it has alone**, at every number of rows from 1 to 24 (`tests/experts.rs`: `h`, `y` and the
-output, with activations of like size and of sizes from 2^-14 to 2^3). Three kernels made wrong on purpose fail
-that test at five rows: the closing sums in another order, the scale fused into the sum, the rotation's
-additions in another order.
+**Every row has the bits it has alone**, at every number of rows from 1 to 24, and since c533a09 the test goes to
+32 (`tests/experts.rs`: `h`, `y` and the output, with activations of like size and of sizes from 2^-14 to 2^3).
+Three kernels made wrong on purpose fail that test at five rows: the closing sums in another order, the scale fused
+into the sum, the rotation's additions in another order.
 
 **In the server and at c1**, 3a718e6 against this change, runs in turn, medians. The rows with streams are
 decode tok/s with distinct prompts, 128 tokens a stream, at temperature 0. Up to eight of them are the
@@ -912,7 +917,8 @@ gained nothing (243.1 against 247.1), so up to eight rows it stays at 24.
 **The head screen has fewer warps a block** (`k_head_screen_rows`, K13). The shapes for up to 8, 12 and 24 rows
 spilled registers. Blocks of 12 warps, 8 at 24 rows, do not. A call alone went from 1,514 to 1,462 µs at 8
 rows, from 1,815 to 1,721 at 12 and from 3,615 to 3,264 at 24. The shape for 16 rows, that of c8, was
-already the best of those tried. In the server 0.05 to 0.35 ms of a step is within the noise.
+already the best of those tried. In the server 0.05 to 0.35 ms of a step is within the noise. (Since c533a09 there is
+one for 25 to 32 rows as well, of 8 warps. It has not been timed.)
 
 **Where a c8 step goes now** (nsys, the build of this section, 30 steps of eight slots at K = 1, host load 19). The
 step takes 37.7 ms, 41.4 before this section. Each kernel is given the time for which it holds its lane, so
@@ -956,10 +962,10 @@ rescore, alone, in turn with 7a314ff, medians of three (load 6–7):
 At c1 (the G-D1 protocol, four runs each in turn, load 2–6) the median went from 117.4 to 118.1 tok/s including
 TTFT, and ITL p50 from 18.02 to 17.94 ms.
 
-**K03 asks for its weights later, but starts asking earlier** (`k_linear_u4_batch`, the INT4 layers of 5 to 24
-rows). A warp stays four groups ahead of its loads instead of 16 to 23. Alone, that takes 9% off an in-projection
-of 16 rows (174.5 → 158.6 µs, launches on twelve copies of the matrix in turn). In the step it first gained
-nothing. The old kernel asked for 16 groups before it waited for the norm, and the new one only for the first
+**K03 asks for its weights later, but starts asking earlier** (`k_linear_u4_batch`, the INT4 layers of 5 to 24 rows,
+since c533a09 to 32). A warp stays four groups ahead of its loads instead of 16 to 23. Alone, that takes 9% off an
+in-projection of 16 rows (174.5 → 158.6 µs, launches on twelve copies of the matrix in turn). In the step it first
+gained nothing. The old kernel asked for 16 groups before it waited for the norm, and the new one only for the first
 four or eight, so what it won at the end it lost at the start. With 16 groups before the wait and four after it,
 the time from the end of the norm to the end of the in-projection became (nsys, medians over a step's blocks, two
 runs each in turn, load 3–8):
@@ -1004,7 +1010,7 @@ Through the server, in turn with 816f28d (three runs each, medians, decode tok/s
 | c4 | 255.9 | 257.9 | 258.6 |
 | c8 | 355.0 | 361.0 | 362.5 |
 | c8 with 24 rows (`--mtp-full-batch 8`) | 341.4 | — | 347.8 |
-| c16, 16 distinct prompts | 358.5 | — | 366.1 |
+| c16, two programs of eight, 16 distinct prompts | 358.5 | — | 366.1 |
 
 No bit changes with either: the 456 texts of the c4 and c8 runs above, of three builds and at 8, 16 and 24 rows a
 step, are one text per prompt. At c1 a window of three rows (K = 2) takes other kernels and stays where it was:
@@ -1034,7 +1040,7 @@ calm host (load 1.7–3.0). The first five rows are medians, those of prod-bench
 | c4, distinct prompts, decode tok/s, three runs each | 246.8 | 258.6 | +4.8% |
 | c8, the same | 325.8 | 362.3 | +11.2% |
 | c8 with 24 rows (`--mtp-full-batch 8`), the same | 305.6 | 347.2 | +13.6% |
-| c16, sixteen distinct prompts, the same | 329.3 | 366.0 | +11.2% |
+| c16, two programs of eight, sixteen distinct prompts, the same | 329.3 | 366.0 | +11.2% |
 | prod-bench, distinct prompts, tok/s incl. TTFT: c1 | 116.6 | 117.5 | +0.8% |
 | prod-bench, distinct prompts, tok/s incl. TTFT: c4 | 241.0 | 250.1 | +3.8% |
 | prod-bench, distinct prompts, tok/s incl. TTFT: c8 | 315.8 | 345.7 | +9.4% |

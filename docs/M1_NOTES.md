@@ -400,7 +400,8 @@ ncu cannot read the counters here (`ERR_NVGPUCTRPERM`), so what follows is from 
 
 1. **File and kernel counts.** CUDA_KERNELS.md plans 14 `.cu` files and 30 `__global__` kernels; there
    are 10 files (K03/K04, K06–K08, K09/K10 and K11/K12 share one each, plus `stream.cu`) and 30
-   kernels, several of them templates. The launcher count is 14 as specified.
+   kernels, several of them templates. The launcher count is 14 as specified. (2026-12-23: 21 files, 61
+   kernels and 16 launchers, listed in [CUDA_KERNELS.md](CUDA_KERNELS.md) §2.)
 2. **ABI** (version still 1; every size, offset and constant asserted at build time and compared at run
    time): a 16th runtime function, `spk_rt_stream_read`; `SpkGdpDecodeArgs.records` (f32 scratch,
    67,968 B per row at model geometry), `SpkDsaIndexArgs.{scores, scores_stride, scores_rows}` and
