@@ -13,7 +13,7 @@ use axum::body::{to_bytes, Body, Bytes};
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::serve::Listener;
 use axum::Router;
-use sparkplug_dashboard::{router, Access, DebugPage, Event, ExpertQuery, Readiness, Resolution, Source, Subscription};
+use sparkplug_dashboard::{router, router_counted, Access, Counters, DebugPage, Event, ExpertQuery, Readiness, Resolution, Source, Subscription};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::{broadcast, mpsc, watch, Notify};
@@ -90,6 +90,11 @@ impl Script {
     /// The state in every frame and snapshot from now on.
     pub fn becomes(&self, state: &'static str) {
         self.state.lock().unwrap().1 = state;
+    }
+
+    /// The number of the last frame, as if there had been so many.
+    pub fn counts_from(&self, seq: u64) {
+        self.state.lock().unwrap().0 = seq;
     }
 
     /// As a sampler whose thread is gone.
@@ -208,14 +213,16 @@ impl Listener for Wire {
 pub struct InMemory {
     connect: mpsc::UnboundedSender<DuplexStream>,
     room: usize,
+    pub counters: Arc<Counters>,
 }
 
 impl InMemory {
     pub fn serve(script: &Arc<Script>, access: Access, room: usize) -> InMemory {
         let (connect, wire) = mpsc::unbounded_channel();
-        let app: Router = router(script.clone(), access);
+        let counters = Arc::<Counters>::default();
+        let app: Router = router_counted(script.clone(), access, counters.clone());
         tokio::spawn(async move { axum::serve(Wire(wire), app).await });
-        InMemory { connect, room }
+        InMemory { connect, room, counters }
     }
 
     pub async fn view(&self, uri: &str) -> Viewer<DuplexStream> {

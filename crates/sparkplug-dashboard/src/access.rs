@@ -24,6 +24,9 @@ pub(crate) async fn confine(mut answer: Response) -> Response {
     headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(POLICY));
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    // A browser says where a request comes from only to a server that it trusts, at `localhost` or over TLS. Elsewhere this
+    // makes it hang up on what another website has asked for.
+    headers.insert(header_name("cross-origin-resource-policy"), HeaderValue::from_static("same-origin"));
     answer
 }
 
@@ -48,10 +51,10 @@ pub(crate) async fn authenticate(State(App(d)): State<App>, req: Request, next: 
 }
 
 /// The token of `Authorization: Bearer TOKEN`. The name of the scheme may be written in any case
-/// (RFC 9110 §11.1); the token is taken as it stands.
+/// (RFC 9110 §11.1); the token is taken as it stands. An empty one is none: it would fit an empty key.
 fn bearer(headers: &HeaderMap) -> Option<&str> {
     let (scheme, token) = headers.get(header::AUTHORIZATION)?.to_str().ok()?.split_once(' ')?;
-    scheme.eq_ignore_ascii_case("Bearer").then_some(token)
+    (scheme.eq_ignore_ascii_case("Bearer") && !token.is_empty()).then_some(token)
 }
 
 /// Takes the same time wherever the two differ.

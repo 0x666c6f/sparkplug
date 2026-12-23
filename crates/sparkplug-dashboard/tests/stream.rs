@@ -85,6 +85,7 @@ async fn a_viewer_that_reads_nothing_holds_up_nobody_and_then_gets_the_newest_fr
     }
     assert!(seen.len() <= 24, "a backlog: {seen:?}");
     assert!(seen.windows(2).all(|w| w[0] < w[1]), "{seen:?}");
+    assert_eq!((server.counters.viewers(), server.counters.frames_skipped()), (2, 40 - seen.len() as u64), "{seen:?}");
     // From here on it is as good as the other.
     tokio::time::sleep(250 * MS).await;
     script.publish();
@@ -235,9 +236,11 @@ async fn the_ninth_viewer_is_told_to_come_back() {
     assert_eq!(ninth.status(), 503);
     assert!(ninth.head.contains("retry-after: 5"), "{}", ninth.head);
     assert_eq!(script.viewers(), 8, "it was not even subscribed");
+    assert_eq!(server.counters.viewers(), 8);
     // One leaves, and there is room again.
     viewers.pop();
     until("the place is free", || script.viewers() == 7).await;
+    assert_eq!((server.counters.viewers(), server.counters.frames_skipped()), (7, 0));
     assert_eq!(server.view(URI).await.status(), 200);
 }
 
@@ -323,6 +326,50 @@ async fn an_engine_that_is_over_ends_the_stream_however_it_becomes_known() {
         }
         assert_eq!(v.expect("bye", None).await.data, bye);
         v.closed().await;
+    }
+}
+
+/// The source goes away before the viewer may have the last frame.
+#[tokio::test(start_paused = true)]
+async fn why_it_is_over_is_told_also_to_a_viewer_who_has_not_had_the_last_frame() {
+    for (state, reason) in [("busy", "stopped"), ("draining", "draining"), ("stopped", "stopped"), ("failed", "failed")] {
+        for hz in [1, 4] {
+            let script = Script::new();
+            let server = InMemory::serve(&script, access(8), ROOM);
+            let mut v = server.view(&format!("{URI}?hz={hz}")).await;
+            v.expect("hello", Some(0)).await;
+            script.say("done", r#"{"id":812}"#);
+            script.becomes(state);
+            script.publish();
+            script.vanish();
+            v.expect("done", None).await;
+            assert_eq!(v.expect("bye", None).await.data, format!(r#"{{"reason":"{reason}"}}"#), "{state} at {hz} Hz");
+            v.closed().await;
+        }
+    }
+    // Or the last frame was there a moment before the snapshot had it, and the viewer waits for one that is newer.
+    let script = Script::new();
+    script.becomes("failed");
+    script.publish();
+    script.becomes("busy");
+    let server = InMemory::serve(&script, access(8), ROOM);
+    let mut v = server.view(URI).await;
+    v.expect("hello", Some(1)).await;
+    tokio::time::sleep(300 * MS).await;
+    script.vanish();
+    assert_eq!(v.expect("bye", None).await.data, r#"{"reason":"failed"}"#);
+    v.closed().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_frame_may_have_the_last_number_that_there_is() {
+    let script = Script::new();
+    script.counts_from(u64::MAX);
+    let server = InMemory::serve(&script, access(8), ROOM);
+    let mut v = server.view(URI).await;
+    for _ in 0..2 {
+        v.expect("hello", Some(u64::MAX)).await;
+        script.say("hello", "");
     }
 }
 

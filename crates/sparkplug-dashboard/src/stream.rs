@@ -133,7 +133,7 @@ impl Viewer {
                             }
                             return Some((event("frame", frame.seq, &json), self));
                         }
-                        None => self.turn = Turn::Bye("stopped"),
+                        None => self.turn = self.over(),
                     },
                     news = self.sub.events.recv() => match news {
                         Ok(e) if e.name == "hello" => self.turn = Turn::Hello { again: true },
@@ -144,7 +144,7 @@ impl Viewer {
                             return Some((event(e.name, None, &e.data), self));
                         }
                         Err(RecvError::Lagged(_)) => self.turn = Turn::Hello { again: true },
-                        Err(RecvError::Closed) => self.turn = Turn::Bye("stopped"),
+                        Err(RecvError::Closed) => self.turn = self.over(),
                     },
                 },
                 Turn::Bye(why) => {
@@ -156,10 +156,15 @@ impl Viewer {
         }
     }
 
+    /// The source has gone, and nobody has said why. Its last frame may, also one that the viewer was not to have yet.
+    fn over(&self) -> Turn {
+        Turn::Bye(read::<Frame>(&self.sub.frames.borrow()).end().unwrap_or("stopped"))
+    }
+
     fn has_had(&mut self, frame: &Frame) {
         self.pace.gone(Instant::now());
         if let (true, Some(last), Some(seq)) = (self.wants_all, self.had, frame.seq) {
-            self.place.counters.frames_skipped.fetch_add(seq.saturating_sub(last + 1), Relaxed);
+            self.place.counters.frames_skipped.fetch_add(seq.saturating_sub(last.saturating_add(1)), Relaxed);
         }
         self.had = frame.seq;
     }

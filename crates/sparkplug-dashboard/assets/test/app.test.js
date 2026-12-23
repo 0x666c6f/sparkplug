@@ -341,6 +341,20 @@ test('a request that gets no answer, or half of one, is given up', STUCK, async 
   assert.deepEqual(await (await get(at('/key'))).json(), ['Bearer s3cret']);
 });
 
+test('a key that no request can carry is not sent, and is not the right one', async t => {
+  const sent = [];
+  t.mock.method(globalThis, 'fetch', async (_, { headers }) => {
+    sent.push(new Headers(headers).get('authorization'));
+    return new Response('{}');
+  });
+  const status = async key => (await app.asker(() => key)('v1/telemetry/snapshot')).status;
+  for (const key of ['s3crét', 's3cret–', '🔑', 's3\u0000cret', 's3\ncret', '\u007f']) assert.equal(await status(key), 401, JSON.stringify(key));
+  assert.deepEqual(sent, []);
+  // All that a server takes for a key.
+  for (const key of ['s3cret', '!"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~', 'two words', null, '']) assert.equal(await status(key), 200);
+  assert.deepEqual(sent, ['Bearer s3cret', 'Bearer !"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~', 'Bearer two words', null, null]);
+});
+
 test('a page that is closed says and asks nothing more', async () => {
   const log = [];
   let ended = null;
@@ -391,6 +405,13 @@ test('a frame has all 24 columns of the history', () => {
     itl_p99_us: 28_300, available_bytes: 65_699_999_744, kv_used_bytes: 71_280_000, host_anon_bytes: 412_000_256, page_cache_bytes: 36_099_999_744,
     bandwidth_bytes_per_s: 195e9, temperature_c: 61, power_w: 58.5, sm_clock_mhz: 2_400, utilization: 0.96,
   });
+  // Without time between them there is no rate, whatever was counted.
+  for (const ms of [0, 5_000]) {
+    for (const restored of [0, 6_080]) {
+      const later = { ...before, unix_ms: frame.unix_ms + ms, prefill: { ...frame.prefill, restored_total: frame.prefill.restored_total - restored } };
+      assert.equal(app.sample(frame, later).restored_tokens_per_s, null, `${restored} tokens in ${-ms} ms`);
+    }
+  }
   // A server without sensors that has done nothing yet.
   const bare = app.sample({ ...frame, gpu: null, bandwidth: null, latency: { itl_us: null, ttft_us: {}, steps: [] }, memory: { ...frame.memory, rows: [] } }, null);
   for (const name of ['temperature_c', 'bandwidth_bytes_per_s', 'itl_p99_us', 'ttft_p50_us', 'kv_used_bytes', 'restored_tokens_per_s']) assert.equal(bare[name], null, name);
@@ -457,6 +478,19 @@ test('the server is asked for a past only once it has more of it', () => {
   assert.ok(!past.lags(185_000));
   past.add(180_000 - 3_600_000, { a: 9 });
   assert.ok(past.lags(180_000 - 3_600_000), 'nor is an answer worth anything after the clock was set back');
+});
+
+test('a copy of the past stays as it is', () => {
+  const past = new app.Past(1_000, 3, ['a']);
+  assert.deepEqual(past.copy(), past);
+  past.fill(history(3_000, [1, 2, 3]));
+  const copy = past.copy();
+  assert.deepEqual(copy, past);
+  past.add(4_000, { a: 4 });
+  assert.deepEqual([copy.t, copy.columns.a], [[1_000, 2_000, 3_000], [1, 2, 3]]);
+  assert.deepEqual([past.t, past.columns.a], [[2_000, 3_000, 4_000], [2, 3, 4]]);
+  past.clear();
+  assert.deepEqual(copy.columns.a, [1, 2, 3]);
 });
 
 test('a part of the past, and all of it in one row', () => {
@@ -543,6 +577,44 @@ test('requests are counted by the minute they ended in', () => {
   }
   for (let i = 0; i < 3_000; i++) e.add(ended(i, (200 + i) * m));
   assert.ok(e.minutes.size <= 1_441, `${e.minutes.size} minutes`);
+});
+
+test('what a page knows of the requests goes on where it left off', () => {
+  const m = 60_000;
+  /** The newest first, ten a second. */
+  const list = (from, n, at, finish) => Array.from({ length: n }, (_, i) => ended(from + n - 1 - i, at - 100 * i, finish));
+  const had = list(1, 10, 4 * m);
+  const page = () => {
+    const e = new app.Endings();
+    e.begin(had, 0);
+    return e;
+  };
+  const answered = e => e.columns(19.9 * m, 5, 4).columns.answered;
+  // A few more, and those that it had. They count once.
+  const few = page();
+  few.begin([...list(11, 5, 19 * m), ...had], 0, had);
+  assert.deepEqual([few.since, answered(few)], [0, [10, 0, 0, 5]]);
+  // The last one that it had is the oldest one of a full list: none is missing.
+  const all = page();
+  all.begin([...list(11, 255, 19 * m), had[0]], 0, had);
+  assert.deepEqual([all.since, answered(all)], [0, [10, 0, 0, 255]]);
+  // One more, and nobody knows how many there were. Nor does anybody after the next look.
+  const many = page();
+  many.begin(list(11, 256, 19 * m), 0, had);
+  for (let looks = 0; looks < 2; looks++) {
+    assert.deepEqual([many.since, answered(many)], [19 * m - 25_500, [null, null, null, 256]]);
+    many.begin(list(11, 256, 19 * m), 0, list(11, 256, 19 * m));
+  }
+  // The same for refused ones, of which the server has fewer.
+  const refused = page();
+  refused.begin([...list(11, 64, 19 * m, 'rejected'), ...had], 0, had);
+  assert.equal(refused.since, 19 * m - 6_300);
+  // A copy stays as it is.
+  const copy = few.copy();
+  assert.deepEqual(copy, few);
+  few.add(ended(98, 12 * m));
+  few.add(ended(99, 19 * m));
+  assert.deepEqual([answered(copy), answered(few)], [[10, 0, 0, 5], [10, 0, 1, 6]]);
 });
 
 test('a finished request is there once, and the list has an end', () => {
