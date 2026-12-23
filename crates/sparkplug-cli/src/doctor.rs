@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 use sparkplug_core::backend::{Backend, SPK_MAX_ENTRIES, SPK_STEP_ROWS};
-use sparkplug_core::engine::resolve_runtime_profile;
+use sparkplug_core::engine::{resolve_runtime_profile, RouterConfig};
 use sparkplug_core::ids::ArchId;
 use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::telemetry::MemInfo;
@@ -166,6 +166,12 @@ fn verifies(a: &ServeArgs) -> bool {
     a.verify_payload || a.guard.self_check_record
 }
 
+/// Whether nothing is wrong with an artifact but the flags it was opened with.
+fn opens_by_default(path: &Path) -> bool {
+    let prepared = MmapStore::prepare(path, &OpenOptions::default());
+    prepared.is_ok_and(|(store, _)| sparkplug_models::model_from_store(&store, &RouterConfig::default()).is_ok())
+}
+
 fn artifact(a: &ServeArgs) -> (Check, Option<Model>) {
     let Some(path) = &a.artifact else {
         let none = Check::new("artifact", Status::Skipped, "none was named, so neither it nor the memory it needs is checked");
@@ -178,8 +184,8 @@ fn artifact(a: &ServeArgs) -> (Check, Option<Model>) {
             let detail = if f.message.contains(&*path.to_string_lossy()) { f.message } else { format!("{shown}: {}", f.message) };
             let advice = match f.code {
                 IO => "check the path, and that the user `serve` runs as may read the file",
-                USAGE => "leave --profile out: `auto` takes the one that the artifact was made for",
-                INVALID_ARTIFACT => "the file is damaged or not an artifact: write it again with `sparkplug convert … --verify`",
+                INVALID_ARTIFACT => "the file is damaged, no artifact, or of another version: copy it again, or write it again with `sparkplug convert`",
+                _ if opens_by_default(path) => "leave --profile and the --router flags out: `serve` takes this artifact with their defaults",
                 _ => "this build cannot run this artifact: build sparkplug from the sources that converted it, or convert it again",
             };
             return (Check::new("artifact", Status::Fail(f.code), detail).advise(advice).data(json!({"path": path})), None);

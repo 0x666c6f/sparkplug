@@ -179,6 +179,28 @@ fn doctor_ends_with_the_exit_code_of_serve() {
     }
 }
 
+/// Who follows the advice gets on: it speaks of the flags that were given, and of a command that there is.
+#[test]
+fn the_advice_is_about_what_was_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let cut = dir.path().join("cut.splug");
+    let whole = std::fs::read(&fixture().artifact).unwrap();
+    std::fs::write(&cut, &whole[..whole.len() / 2]).unwrap();
+    let router = "leave --profile and the --router flags out: `serve` takes this artifact with their defaults";
+    let damaged = "the file is damaged, no artifact, or of another version: copy it again, or write it again with `sparkplug convert`";
+    let cases = [
+        (vec![s(&dense_fixture().artifact), "--router-min-k", "4"], 2, router),
+        (vec![s(&dense_fixture().artifact), "--no-router-pruning"], 2, router),
+        (vec![s(&qwen4_fixture().artifact), "--router-min-k", "4"], 4, router),
+        (vec![s(&cut)], 3, damaged),
+        (vec![s(&fixture().artifact), "--profile", "dense"], 2, router),
+    ];
+    for (args, want, advice) in cases {
+        let (exit, v) = doctor(&[&args[..], &["--port", "0"]].concat());
+        assert_eq!((exit, check(&v, "artifact")["advice"].as_str()), (want, Some(advice)), "{args:?}: {v}");
+    }
+}
+
 /// `serve` makes the file of --trace-out, or empties it. Doctor only looks.
 #[test]
 fn the_trace_file_is_left_alone() {
