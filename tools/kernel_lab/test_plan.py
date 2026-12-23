@@ -452,6 +452,19 @@ class AgainstAnExport(unittest.TestCase):
         self.assertEqual(status, 2)
         self.assertIn("--cuda-graph-trace=node", out)
 
+    def test_an_export_that_cannot_be_read_keeps_no_other_back(self):
+        """It ended the run. The ones after it were not compared, and nothing said so."""
+        steps = self.steps((1, 2, 2))
+        good, odd, cut, none = (self.path.with_name(f"{name}.sqlite") for name in ("good", "odd", "cut", "none"))
+        fake_export.write(good, steps)
+        fake_export.write(odd, [k for k in steps if k.name != "k_expert_reduce"])
+        cut.write_bytes(good.read_bytes()[:5000])
+        status, out = run("--check", cut, odd, none, good)
+        self.assertEqual(status, 2, out)
+        for says in f"plan: {cut}: ", f"{odd}: 1 steps, 0 as planned", f"plan: {none}: no such file", f"{good}: 1 steps, 1 as planned":
+            self.assertIn(says, out)
+        self.assertEqual([run("--check", *paths)[0] for paths in ((odd, good), (good, odd), (good, good), (good, cut))], [1, 1, 0, 2])
+
     def test_refuses_what_is_no_export(self):
         self.assertEqual(run("--check", self.path)[0], 2)
         self.path.write_text("not a database, but long enough to look like something\n" * 40)

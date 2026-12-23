@@ -11,7 +11,7 @@
 crates/sparkplug-cuda/src/device.rs does with it; limits.py gives the launches of each call. --check holds
 the plan against runs: every kernel of every step, in program order, with its grid, threads and shared
 memory; for a build whose kernels had other blocks, the kernels and their order alone, and it says so.
-Exit status: 0 if all steps are as planned, 1 if not, 2 if there was nothing to compare or plan.
+Exit status: 0 if all steps are as planned, 1 if not, 2 if an export could not be read or there was nothing to plan.
 
 Launches are what the source does. Bytes follow from the tensors' sizes, except the experts': how many
 different ones the rows pick is an [ESTIMATE], `routes_of_an_expert`.
@@ -750,6 +750,19 @@ def check(path):
     return good == len(reading.steps)
 
 
+def check_all(paths):
+    """The exit status of --check. An export that cannot be read keeps no other back."""
+    status = 0
+    for path in paths:
+        try:
+            status = max(status, 0 if check(path) else 1)
+            print()
+        except BadExport as e:
+            print(f"plan: {e}", file=sys.stderr)
+            status = 2
+    return status
+
+
 # ---- tables ----------------------------------------------------------------------------------------------------
 
 FAMILY = {
@@ -835,11 +848,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     try:
         if a.check:
-            good = []
-            for path in a.check:
-                good.append(check(path))
-                print()
-            return 0 if all(good) else 1
+            return check_all(a.check)
         one = len(a.streams) == len(a.k) == 1
         if a.list or a.drafts is not None or one:
             if not one:
@@ -853,7 +862,7 @@ def main(argv=None):
         else:
             print(grid_table(a.streams, a.k, a.context) + "\n" + NOTES)
         return 0
-    except (BadExport, DoesNotFit, ValueError) as e:
+    except (DoesNotFit, ValueError) as e:
         print(f"plan: {e}", file=sys.stderr)
         return 2
 
