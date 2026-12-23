@@ -29,12 +29,12 @@ pub fn ln_gamma(x: f64) -> f64 {
     0.5 * std::f64::consts::TAU.ln() + (x + 0.5) * t.ln() - t + a.ln()
 }
 
-/// The regularized upper incomplete gamma function `Q(a, x) = Γ(a, x) ÷ Γ(a)`.
+/// The regularized upper incomplete gamma function `Q(a, x) = Γ(a, x) ÷ Γ(a)`, and at `a = 0` its limit.
 pub fn gamma_q(a: f64, x: f64) -> f64 {
-    if x <= 0.0 || a <= 0.0 {
+    if x <= 0.0 {
         return 1.0;
     }
-    if x.is_infinite() {
+    if a <= 0.0 || x.is_infinite() {
         return 0.0;
     }
     let front = (-x + a * x.ln() - ln_gamma(a)).exp();
@@ -81,14 +81,15 @@ pub fn gamma_q(a: f64, x: f64) -> f64 {
 }
 
 /// Pearson's statistic `Σ (observed − expected)² ÷ expected`. A cell that cannot occur
-/// (`expected = 0`) and did makes it infinite.
+/// (`expected = 0`) and did makes it infinite, and so does an expectation below 0 or that is no number,
+/// observed or not: nothing fits it.
 pub fn chi_square(observed: &[u64], expected: &[f64]) -> f64 {
     assert_eq!(observed.len(), expected.len());
     let mut stat = 0.0;
     for (&o, &e) in observed.iter().zip(expected) {
         if e > 0.0 {
             stat += (o as f64 - e).powi(2) / e;
-        } else if o > 0 {
+        } else if o > 0 || e != 0.0 {
             return f64::INFINITY;
         }
     }
@@ -127,7 +128,8 @@ pub struct Fit {
 
 /// Tests `observed` against `probs`. Cells whose expected count is under `min_expected` are pooled
 /// into one, because Pearson's statistic is χ² only where expected counts are not small. A cell that
-/// cannot occur is in no pool: if it did, the statistic is infinite, as in [`chi_square`].
+/// cannot occur is in no pool: if it did, the statistic is infinite, as in [`chi_square`], and so it is of a
+/// probability that is none.
 pub fn fit(observed: &[u64], probs: &[f64], min_expected: f64) -> Fit {
     assert_eq!(observed.len(), probs.len());
     let n: u64 = observed.iter().sum();
@@ -135,16 +137,14 @@ pub fn fit(observed: &[u64], probs: &[f64], min_expected: f64) -> Fit {
     let (mut pooled_o, mut pooled_e) = (0u64, 0.0f64);
     for (&o, &p) in observed.iter().zip(probs) {
         let e = n as f64 * p;
-        if e <= 0.0 {
-            if o > 0 {
-                stat = f64::INFINITY;
-            }
-        } else if e >= min_expected {
+        if e > 0.0 && e >= min_expected {
             stat += (o as f64 - e).powi(2) / e;
             cells += 1;
-        } else {
+        } else if e > 0.0 {
             pooled_o += o;
             pooled_e += e;
+        } else if o > 0 || e != 0.0 {
+            stat = f64::INFINITY;
         }
     }
     if pooled_e > 0.0 {
@@ -218,5 +218,22 @@ mod tests {
         assert!(impossible.stat.is_infinite() && impossible.p == 0.0, "{impossible:?}");
         // Where no cell is pooled, one that cannot occur and did not adds nothing.
         assert_eq!(fit(&[7, 0], &[1.0, 0.0], 0.0).stat, 0.0);
+    }
+
+    /// Residuals that were normalized wrong are NaN or less than nothing. Counts do not follow such a model, and a
+    /// test must not find that they do because nobody drew the token.
+    #[test]
+    fn nothing_fits_a_probability_that_is_none() {
+        for broken in [f64::NAN, -0.1] {
+            for drawn in [0, 1] {
+                assert_eq!(chi_square(&[10, drawn], &[10.0, broken]), f64::INFINITY, "{broken}, drawn {drawn} times");
+                for min_expected in [0.0, 5.0] {
+                    let f = fit(&[100, drawn], &[1.0, broken], min_expected);
+                    assert_eq!((f.stat, f.p), (f64::INFINITY, 0.0), "{broken}, drawn {drawn} times");
+                }
+            }
+        }
+        // Of one cell there is no degree of freedom. What could not be is as unlikely then, and what had to be as sure.
+        assert_eq!([0.0, 1.0].map(|dof| [f64::INFINITY, 0.0].map(|stat| chi_square_p(stat, dof))), [[0.0, 1.0]; 2]);
     }
 }

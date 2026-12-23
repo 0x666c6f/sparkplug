@@ -8,10 +8,11 @@ use sparkplug_core::engine::{Engine, Generation};
 use sparkplug_core::telemetry::{Span, SpanKind, StepShapeWord};
 
 use super::*;
+use crate::events::Step;
 use crate::host::Host;
 use crate::ledger::tests::stock_plan;
 use crate::model::tests::{facts, weights};
-use crate::testing::{engine, engine_with, heap, request, sources, Dice, Fake};
+use crate::testing::{engine, engine_with, heap, holding, request, sources, Dice, Fake};
 use crate::watch::{Verdicts, COLLAPSED};
 use crate::{Probe, Sources};
 
@@ -23,8 +24,9 @@ struct Bench {
     fake: Fake,
     input: Input,
     now: u64,
-    /// Requests that have come and are not over.
+    /// Requests that run, and requests that wait.
     active: u32,
+    queued: u32,
     /// The kinds of all warnings that have opened.
     opened: Vec<String>,
 }
@@ -37,7 +39,7 @@ impl Bench {
         input.state = EngineState::Busy;
         input.sensed.machine = Machine { total: 128 << 30, available: 60 << 30, page_cache: 32 << 30, dirty: 0, swap_free: 0, pressure: Some(0.0) };
         input.sensed.process = Process { resident: 1 << 30, anonymous: 400 << 20, ..Default::default() };
-        Bench { s, fake: Fake::new(), input, now: 0, active: 0, opened: vec![] }
+        Bench { s, fake: Fake::new(), input, now: 0, active: 0, queued: 0, opened: vec![] }
     }
 
     /// One tick at `now`, for which the engine has worked by `work` until then.
@@ -48,12 +50,14 @@ impl Bench {
         self.fake.until(now, &mut self.input.events);
         for e in &self.input.events {
             match e.what {
-                What::Submitted { .. } => self.active += 1,
+                What::Submitted { .. } => self.queued += 1,
+                What::Admitted { .. } => (self.active, self.queued) = (self.active + 1, self.queued - 1),
                 What::Finished { .. } => self.active -= 1,
                 _ => {}
             }
         }
-        (self.input.sensed.active, self.input.sensed.leased) = (self.active, self.active);
+        let sensed = &mut self.input.sensed;
+        (sensed.active, sensed.queued, sensed.leased) = (self.active, self.queued, self.active);
         self.input.second = now / SECOND != self.now / SECOND;
         self.input.unix_ms = (EPOCH + now) / 1000;
         self.now = now;
@@ -235,6 +239,28 @@ fn slow_steps_a_stall_and_an_engine_that_is_stuck_are_seen() {
     assert!(f.decode.tokens_per_s.now == Some(0.0) && f.anomalies_open >= 1, "{f:?}");
 }
 
+/// One record that ends beyond all measure. The speed goes on as without it, and an engine that does nothing any more is still seen.
+#[test]
+fn no_record_stops_the_clock_of_the_others() {
+    let run = |odd: bool| {
+        let (mut b, mut work) = (Bench::new(), busy(2));
+        b.run(20, 250_000, &mut work);
+        if odd {
+            let what = What::Step(Step { position: 50, streams: 2, rows: 1, emitted: 1, ..Default::default() });
+            b.input.events = vec![Event { request: 9_999, slot: 9, mode: Default::default(), start: b.now, end: u64::MAX, what }];
+            b.input.second = false;
+            b.s.tick(b.now, &mut b.input, &|_| None);
+        }
+        b.run(30, 250_000, &mut work);
+        let speed = b.s.frame().decode.tokens_per_s;
+        b.run(12, 250_000, &mut |f| f.rest(SECOND));
+        ([speed.now, speed.ewma10], b.opened)
+    };
+    let ((speed, opened), (usual, _)) = (run(true), run(false));
+    let same = speed.iter().zip(&usual).all(|(odd, usual)| (odd.unwrap() / usual.unwrap() - 1.0).abs() < 0.02);
+    assert!(same && opened == ["engine_stuck"], "{speed:?} instead of {usual:?}, and {opened:?}");
+}
+
 #[test]
 fn an_idle_engine_is_not_stuck_and_neither_is_one_that_has_just_got_work() {
     let mut b = Bench::new();
@@ -267,10 +293,10 @@ fn with_nothing_but_very_long_answers_a_stuck_engine_is_seen_after_a_minute() {
 }
 
 /// Every place is taken by an answer whose client does not read, and one more request waits for a place. The engine may do nothing
-/// but wait for those clients, as long as no place is free.
+/// but wait for those clients, as long as no place is free. It is the same if nobody saw that request come.
 #[test]
 fn a_request_behind_clients_that_do_not_read_does_not_wait_for_the_engine() {
-    let queued = |places: u32| {
+    let queued = |places: u32, seen: bool| {
         let mut b = Bench::new();
         b.s.facts.max_concurrency = places;
         b.run(100, SECOND, &mut |f| {
@@ -280,7 +306,11 @@ fn a_request_behind_clients_that_do_not_read_does_not_wait_for_the_engine() {
             f.round(2, took);
         });
         let (at, what) = (b.fake.now, What::Submitted { prompt: 50, max_new: 10, k: 1, flags: 0 });
-        b.fake.events.push(Event { request: 77, slot: 0, mode: Default::default(), start: at, end: at, what });
+        if seen {
+            b.fake.events.push(Event { request: 77, slot: 0, mode: Default::default(), start: at, end: at, what });
+        } else {
+            b.queued = 1;
+        }
         b.run(9, SECOND, &mut |f| f.rest(SECOND));
         assert_eq!((b.s.frame().load.active, b.s.frame().load.queued, b.opened.len()), (1, 1, 0));
         b.run(20, SECOND, &mut |f| f.rest(SECOND));
@@ -288,10 +318,12 @@ fn a_request_behind_clients_that_do_not_read_does_not_wait_for_the_engine() {
         b.run(35, SECOND, &mut |f| f.rest(SECOND));
         (early, b.opened)
     };
-    // A minute of that is too long all the same: the server gives up on such a client before.
-    assert_eq!(queued(1), (vec![], vec!["engine_stuck".to_string()]));
     let stuck = vec!["engine_stuck".to_string()];
-    assert_eq!(queued(2), (stuck.clone(), stuck), "it has a place for it, and does not take it");
+    for seen in [true, false] {
+        // A minute of that is too long all the same: the server gives up on such a client before.
+        assert_eq!(queued(1, seen), (vec![], stuck.clone()));
+        assert_eq!(queued(2, seen), (stuck.clone(), stuck.clone()), "it has a place for it, and does not take it");
+    }
 }
 
 /// The scan of the index keys makes the steps of a long context slower, and that is no fault.
@@ -432,6 +464,30 @@ fn the_page_of_a_request_and_the_table_say_the_same() {
     b.run(1, SECOND, &mut |f| f.round(2, took));
     assert_eq!(b.s.request(a), b.s.requests().1.pop());
     assert_eq!(b.s.request(99), None);
+}
+
+/// Ten requests come while nobody reads, and wait. The engine counts them, and so does the frame, until each has a row.
+#[test]
+fn requests_that_nobody_saw_come_are_counted() {
+    let mut b = Bench::new();
+    b.fake.begin(100, 100_000);
+    b.run(2, SECOND, &mut |f| f.round(2, took));
+    let load = |b: &Bench| (b.s.frame().load.active, b.s.frame().load.queued, b.s.frame().requests.len());
+    assert_eq!(load(&b), (1, 0, 1));
+    (b.input.lost, b.queued) = (10, 10);
+    b.run(1, SECOND, &mut |f| f.round(2, took));
+    b.input.lost = 0;
+    b.run(3, SECOND, &mut |f| f.round(2, took));
+    assert_eq!(load(&b), (1, 10, 1));
+    // They run, and the table has them all.
+    b.queued = 0;
+    (0..10).for_each(|_| _ = b.fake.begin(100, 100_000));
+    b.run(2, SECOND, &mut |f| f.round(2, took));
+    assert_eq!(load(&b), (11, 0, 11));
+    // Now it is the table that is asked: it knows who comes before the engine is asked again.
+    b.fake.begin(100, 100_000);
+    b.tick(b.now + 250_000, &mut |f| f.round(2, took));
+    assert_eq!((load(&b), b.s.sensed.active), ((12, 0, 12), 11));
 }
 
 #[test]
@@ -1029,6 +1085,36 @@ fn requests_that_wait_are_counted_and_where_the_engine_tells_of_them_shown() {
     assert_eq!((ended(waited), ended(left)), (Some("length"), tells.then_some("cancelled")));
     let refused: Vec<_> = w.s.table.recent().filter(|r| r.finish.as_deref() == Some("rejected")).map(|r| (r.prompt_tokens, r.output_tokens, r.slot)).collect();
     assert_eq!(refused.last().copied(), tells.then_some((50, 0, None)), "{refused:?}");
+}
+
+/// The engine's log keeps its last 4,096 entries. What it has forgotten goes on all the same, whether it runs or waits, and though one
+/// of those that have left the queue is still on its way out.
+#[test]
+fn requests_that_the_log_has_forgotten_go_on() {
+    let engine = Arc::new(engine_with(|c| (c.max_concurrency, c.queue_capacity) = (1, 2)));
+    let mut w = Watching::new(&engine);
+    let (first, hold) = holding();
+    let runs = engine.submit(first).unwrap();
+    let t = Instant::now();
+    while engine.stats().active == 0 {
+        assert!(t.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let waits = engine.submit(request(1, 20, 4)).unwrap();
+    // Each of them comes and leaves at once, which is two entries.
+    let last = (0..2_100).fold(waits.id, |_, i| engine.submit(request(2 + i, 10, 1)).unwrap().id);
+    assert_eq!([runs.id, waits.id].map(|id| engine.request_log(id).len()), [0, 0]);
+    assert_eq!(([waits.id, last].map(|id| engine.is_queued(id)), engine.stats().queued), ([true; 2], 1));
+
+    assert_eq!([waits.id, last].map(|id| w.probe.ending(id.0)), [None; 2]);
+    w.s.unsure = true; // so that nobody has to have been quiet for a second
+    w.tick();
+    let rows: Vec<u64> = w.s.frame().requests.iter().map(|r| r.id).collect();
+    assert_eq!(rows, [runs.id, waits.id, last].map(|id| id.0));
+    drop(hold);
+    drop(runs.collect_blocking());
+    waits.collect_blocking();
+    w.settle();
 }
 
 /// `--no-telemetry`: the engine still counts its requests and their tokens, and each request that runs holds one slot.

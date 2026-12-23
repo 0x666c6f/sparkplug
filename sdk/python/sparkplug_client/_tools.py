@@ -94,7 +94,10 @@ class ToolCall:
 
     def kwargs(self) -> Dict[str, Any]:
         """The arguments, parsed. A `ValueError` says what is wrong with them."""
-        arguments = json.loads(self.arguments)
+        try:
+            arguments = json.loads(self.arguments)
+        except RecursionError:
+            raise ValueError("the arguments are nested too deeply") from None
         if not isinstance(arguments, dict):
             raise ValueError(f"the arguments are not a JSON object: {self.arguments[:200]}")
         return arguments
@@ -123,13 +126,19 @@ class WithTools:
         by_name = _by_name(functions)
         for name, function in by_name.items():
             if inspect.iscoroutinefunction(function):
-                raise TypeError(f"{name} is a coroutine function: run it with `await answer.arun_tools(...)`")
+                raise _for_asyncio(name)
         results = []
         for call in self.tool_calls:
+            value = None
             try:
-                result = call.result(by_name[call.name](**call.kwargs()))
+                value = by_name[call.name](**call.kwargs())
+                result = call.result(value)
             except Exception as e:
                 result = call.result(_failure(call, e, by_name))
+            if inspect.isawaitable(value):  # So it is one after all, with a decorator around it that hides that.
+                if inspect.iscoroutine(value):
+                    value.close()
+                raise _for_asyncio(call.name)
             results.append(result)
         return results
 
@@ -145,6 +154,10 @@ class WithTools:
                 return call.result(_failure(call, e, by_name))
 
         return list(await asyncio.gather(*map(run, self.tool_calls)))
+
+
+def _for_asyncio(name: str) -> TypeError:
+    return TypeError(f"{name} is a coroutine function: run it with `await answer.arun_tools(...)`")
 
 
 def _by_name(functions: Iterable[Tool]) -> Dict[str, Callable[..., Any]]:

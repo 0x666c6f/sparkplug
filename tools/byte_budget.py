@@ -16,7 +16,7 @@ It is the reference implementation of the layout planner in docs/WEIGHT_FORMAT.m
   * MXFP4     : 3,342,336 B per expert                       -> 4.25 bpw
 """
 import argparse
-import json
+import base64
 import math
 import os
 import struct
@@ -25,7 +25,7 @@ from collections import OrderedDict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ckpt_inventory import read_headers  # noqa: E402
+from ckpt_inventory import read_headers, read_json  # noqa: E402
 
 TILE, PAGE, SECTION = 128, 4096, 2 * 1024 * 1024
 N_META_SECTIONS = 4  # META_PARAMS, META_TOKENIZER_JSON, META_TOKTAB, META_PROVENANCE
@@ -37,20 +37,25 @@ def up(x, a):
     return (x + a - 1) // a * a
 
 
+def tiles(n, k, group_bytes):
+    if n % 16 or k % 32:  # `//` would leave the rest out of the budget
+        raise ValueError(f"[{n}, {k}] does not fill tiles of 16 rows and groups of 32 columns")
+    return (n // 16) * up((k // 32) * group_bytes, TILE)
+
+
 def int4(n, k):
-    assert n % 16 == 0 and k % 32 == 0, (n, k)
-    return (n // 16) * up((k // 32) * 296, TILE)
+    return tiles(n, k, 296)
 
 
 def mxfp8(n, k):
-    assert n % 16 == 0 and k % 32 == 0, (n, k)
-    return (n // 16) * up((k // 32) * 528, TILE)
+    return tiles(n, k, 528)
 
 
 def raw(n, k, itemsize):
     return n * k * itemsize
 
 
+EXPERT = 4096, 768  # hidden and latent units: the geometry that the three constants below are the bytes of
 W25_MATRIX = 4096 * 768 * 2 // 8 + 4096 * 768 // 64 * 2  # codes + FP16 scales
 W25_EXPERT = 2 * W25_MATRIX
 MXFP4_EXPERT = 2 * (4096 * 768 // 2 + 4096 * 768 // 32)
@@ -73,8 +78,9 @@ def parse_pattern(pattern):
     for i, c in enumerate(pattern):
         if c in "M*":
             blocks.append(dict(block=len(blocks), sub=i, mixer=c, ffn=None, ffn_sub=None))
+        elif c not in "-E" or not blocks or blocks[-1]["ffn"] is not None:
+            raise ValueError(f"layer pattern {pattern}: {c!r} at sublayer {i} is neither a mixer nor the FFN of the one before it")
         else:
-            assert blocks and blocks[-1]["ffn"] is None, (i, c)
             blocks[-1]["ffn"] = c
             blocks[-1]["ffn_sub"] = i
     return blocks
@@ -89,10 +95,11 @@ class Budget:
         return tuple(self.t[name]["shape"])
 
     def expect(self, name, shape, dtype=None):
-        got = self.shape(name)
-        assert got == tuple(shape), f"{name}: expected {shape}, header has {got}"
-        if dtype:
-            assert self.t[name]["dtype"] == dtype, (name, self.t[name]["dtype"])
+        if name not in self.t:
+            sys.exit(f"checkpoint has no tensor {name}")
+        found = self.t[name]["dtype"]
+        if self.shape(name) != tuple(shape) or found != (dtype or found):
+            sys.exit(f"{name}: expected {dtype or found} {list(shape)}, checkpoint has {found} {list(self.shape(name))}")
 
     def add(self, section, role, fmt, shape, nbytes, read):
         self.rows.append([section, role, fmt, 1, tuple(shape), nbytes, read])
@@ -105,30 +112,92 @@ class Budget:
         return out
 
 
+def token_table(path):
+    """The figures of `tekken.json`, with the size of its pre-parsed table (docs/WEIGHT_FORMAT.md §5.3). Exits
+    where the converter refuses the file (crates/sparkplug-format/src/toktab.rs): the table would be of another size."""
+    tk = read_json(path)
+    try:
+        config = tk["config"]
+        size, n_special = config["default_vocab_size"], config["default_num_special_tokens"]
+        n_regular = size - n_special
+        if len(tk["special_tokens"]) != n_special:
+            raise ValueError(f"{len(tk['special_tokens'])} special tokens, its config says {n_special}")
+        if not 0 <= n_regular <= len(tk["vocab"]):
+            raise ValueError(f"a vocabulary of {len(tk['vocab'])} for the {n_regular} regular tokens of its config")
+        tok_bytes = [len(base64.b64decode(v["token_bytes"], validate=True)) for v in tk["vocab"][:n_regular]]
+        pattern_bytes = len(config["pattern"].encode())
+        return dict(version=config["version"], vocab_entries_in_file=len(tk["vocab"]), n_regular=n_regular,
+                    n_special=n_special, token_bytes_total=sum(tok_bytes), token_bytes_max=max(tok_bytes, default=0),
+                    pattern_bytes=pattern_bytes, toktab_bytes=64 + 4 * (n_regular + 1) + sum(tok_bytes) + 64 * n_special + pattern_bytes,
+                    default_vocab_size=size)
+    except KeyError as e:
+        sys.exit(f"{path}: no {e}")
+    except (AttributeError, TypeError, ValueError) as e:
+        sys.exit(f"{path}: {e}")
+
+
+def read_w25(path, experts, sublayers):
+    """Header and directory of a CHW25V01 file. Exits unless it is the one of this checkpoint, whole, by the rules of
+    the converter (crates/sparkplug-format/src/formats/w25.rs): the figures of any other would pass for its figures."""
+    blob = 2 * experts + experts * W25_EXPERT  # of a layer: the table of bit widths, then the experts
+    offset = 64 + 64 * len(sublayers)
+    want = dict(version=1, num_layers=len(sublayers), num_experts=experts, n_mid=EXPERT[0], k_lat=EXPERT[1], group_size=64,
+                sign_mask=0x8777788878887888, file_bytes=offset + blob * len(sublayers))
+    try:
+        with open(path, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            head = f.read(64)
+            if head[:8] != b"CHW25V01" or len(head) < 64:
+                sys.exit(f"{path}: not a CHW25V01 file")
+            hdr = struct.unpack("<8s6IQf5I", head)
+            info = dict(magic=hdr[0], version=hdr[1], num_layers=hdr[2], num_experts=hdr[3], n_mid=hdr[4], k_lat=hdr[5],
+                        group_size=hdr[6], sign_mask=hdr[7], avg_bpw=hdr[8], file_bytes=size)
+            for name, value in want.items():
+                if info[name] != value:
+                    sys.exit(f"{path}: {name} is {info[name]}, for this checkpoint it has to be {value}")
+            info["entries"] = [struct.unpack("<iIQQIIff6I", f.read(64)) for _ in sublayers]
+    except OSError as e:
+        sys.exit(f"{path}: {e.strerror}")
+    for i, (entry, sub) in enumerate(zip(info["entries"], sublayers)):
+        # ckpt_layer_idx, num_experts, data_offset, data_bytes, and the 3-bit rows of W1 and W2: there are none
+        if entry[:6] != (sub, experts, offset + i * blob, blob, 0, 0):
+            sys.exit(f"{path}: entry {i} of its directory is {entry[:6]}, for this checkpoint it has to be {(sub, experts, offset + i * blob, blob, 0, 0)}")
+    return info
+
+
 def build(ckpt, recipe, shortlist_rows, w25_path):
     tensors, shards = read_headers(ckpt)
-    params = json.loads((ckpt / "params.json").read_text())
-    pattern = params["hybrid_layer_pattern"]
-    assert len(pattern) == params["n_layers"] == 72
-    blocks = parse_pattern(pattern)
-    D = params["dim"]
-    V = params["vocab_size"]
-    moe = params["moe"]
-    E, HID, LAT = moe["num_experts"], moe["expert_hidden_dim"], moe["expert_latent_dim"]
-    gdp = params["gdp"]
-    HQ, DK, DV, NH = gdp["n_qk_heads"], gdp["qk_head_dim"], gdp["v_head_dim"], gdp["num_householder"]
-    q_dim, k_dim, v_dim, o_dim = HQ * DK, HQ * NH * DK, HQ * NH * DV, HQ * DV
-    assert (q_dim, k_dim, v_dim, o_dim) == (3072, 9216, 4608, 1536)
+    params = read_json(ckpt / "params.json")
+    try:
+        pattern, D, V, MLP = (params[k] for k in ("hybrid_layer_pattern", "dim", "vocab_size", "hidden_dim"))
+        E, HID, LAT = (params["moe"][k] for k in ("num_experts", "expert_hidden_dim", "expert_latent_dim"))
+        HQ, DK, DV, NH = (params["gdp"][k] for k in ("n_qk_heads", "qk_head_dim", "v_head_dim", "num_householder"))
+        q_dim, k_dim, v_dim, o_dim = HQ * DK, HQ * NH * DK, HQ * NH * DV, HQ * DV
+        blocks = parse_pattern(pattern)
+        # What this file has as constants, or divides by, has to be so in the checkpoint.
+        for what, got, want in (
+            ("n_layers and the length of hybrid_layer_pattern", (params["n_layers"], len(pattern)), (72, 72)),
+            ("the numbers of GDP mixers, DSA mixers, MoEs and dense MLPs", tuple(map(pattern.count, "M*E-")), (32, 8, 28, 4)),
+            ("the experts of a MoE, their hidden and their latent units", (E, HID, LAT), (512, *EXPERT)),
+            ("the rows of the GDP projections", (q_dim, k_dim, v_dim, o_dim), (3072, 9216, 4608, 1536)),
+            ("dim % 64 and vocab_size % 16", (D % 64, V % 16), (0, 0)),
+        ):
+            if got != want:
+                raise ValueError(f"{what} are {got}, this budget is of a model with {want}")
+    except KeyError as e:
+        sys.exit(f"{ckpt / 'params.json'}: no {e}")
+    except (AttributeError, TypeError, ValueError) as e:
+        sys.exit(f"{ckpt / 'params.json'}: {e}")
+    if not 0 < shortlist_rows <= V:
+        sys.exit(f"a shortlist of {shortlist_rows} rows: the vocabulary has {V}")
     b = Budget(tensors)
 
-    n_gdp = n_dsa = n_moe = n_dense = 0
     for blk in blocks:
         p = f"layers.{blk['sub']}"
         b.expect(f"{p}.attention_norm.weight", (D,), "BF16")
         b.add("TRUNK", "norm.weight (mixer)", "BF16", (D,), D * 2, "small")
         b.add("TRUNK", "wide-residual logits (mixer: read/write/retention)", "BF16", (3, 3), 18, "small")
         if blk["mixer"] == "M":
-            n_gdp += 1
             b.expect(f"{p}.attention.wq.weight", (q_dim, D), "BF16")
             b.expect(f"{p}.attention.wk.weight", (k_dim, D), "BF16")
             b.expect(f"{p}.attention.wv.weight", (v_dim, D), "BF16")
@@ -148,7 +217,6 @@ def build(ckpt, recipe, shortlist_rows, w25_path):
             b.add("TRUNK", "gdp.o_norm.weight", "BF16", (o_dim,), o_dim * 2, "small")
             b.add("TRUNK", "gdp.o_proj", "INT4G32_T16", (D, o_dim), int4(D, o_dim), "dense")
         else:
-            n_dsa += 1
             b.expect(f"{p}.attention.wq.weight", (4096, D), "BF16")
             b.expect(f"{p}.attention.wk.weight", (256, D), "BF16")
             b.expect(f"{p}.attention.wv.weight", (256, D), "BF16")
@@ -164,16 +232,14 @@ def build(ckpt, recipe, shortlist_rows, w25_path):
             b.add("TRUNK", "dsa.indexer.q_input_norm (weight,bias)", "BF16", (2, D), 2 * D * 2, "small")
             b.add("TRUNK", "dsa.indexer.k_norm (weight,bias)", "BF16", (2, 128), 2 * 128 * 2, "small")
         if blk["ffn"] == "-":
-            n_dense += 1
             f = f"layers.{blk['ffn_sub']}"
-            b.expect(f"{f}.ffn.ffn.w1.weight", (params["hidden_dim"], D), "BF16")
-            b.expect(f"{f}.ffn.ffn.w2.weight", (D, params["hidden_dim"]), "BF16")
+            b.expect(f"{f}.ffn.ffn.w1.weight", (MLP, D), "BF16")
+            b.expect(f"{f}.ffn.ffn.w2.weight", (D, MLP), "BF16")
             b.add("TRUNK", "norm.weight (ffn)", "BF16", (D,), D * 2, "small")
             b.add("TRUNK", "wide-residual logits (ffn: read/write/retention)", "BF16", (3, 3), 18, "small")
-            b.add("TRUNK", "mlp.w1", "INT4G32_T16", (12288, D), int4(12288, D), "dense")
-            b.add("TRUNK", "mlp.w2", "INT4G32_T16", (D, 12288), int4(D, 12288), "dense")
+            b.add("TRUNK", "mlp.w1", "INT4G32_T16", (MLP, D), int4(MLP, D), "dense")
+            b.add("TRUNK", "mlp.w2", "INT4G32_T16", (D, MLP), int4(D, MLP), "dense")
         elif blk["ffn"] == "E":
-            n_moe += 1
             b.expect(f"{p}.gate.weight", (E, D), "BF16")
             b.expect(f"{p}.router_biases", (E,), "F32")
             b.expect(f"{p}.routed_expert_down_proj.weight", (LAT, D), "BF16")
@@ -198,7 +264,6 @@ def build(ckpt, recipe, shortlist_rows, w25_path):
                 b.add(f"EXPERTS", "moe.experts (512 x [W1 codes|S1|W2 codes|S2])", "W25Q2", (E, 2, W25_MATRIX), E * W25_EXPERT, "moe")
             else:
                 b.add(f"EXPERTS", "moe.experts (512 x [W1|S1|W2|S2])", "MXFP4", (E, MXFP4_EXPERT), E * MXFP4_EXPERT, "moe")
-    assert (n_gdp, n_dsa, n_moe, n_dense) == (32, 8, 28, 4), (n_gdp, n_dsa, n_moe, n_dense)
     b.expect("norm.weight", (D,), "BF16")
     b.add("TRUNK", "final norm.weight + readout logits", "BF16", (D + 3,), D * 2 + 6, "small")
 
@@ -235,30 +300,12 @@ def build(ckpt, recipe, shortlist_rows, w25_path):
     b.add("MTP", "mtp.draft_head.shortlist_ids", "U32", (shortlist_rows,), shortlist_rows * 4, "small")
     b.add("MTP", "mtp.moe.experts (512 x [W1|S1|W2|S2])", "MXFP4", (E, MXFP4_EXPERT), E * MXFP4_EXPERT, "draft_moe")
 
+    build.tekken_stats = token_table(ckpt / "tekken.json")
     meta = OrderedDict()
     meta["params.json (raw)"] = (ckpt / "params.json").stat().st_size
     meta["tekken.json (raw)"] = (ckpt / "tekken.json").stat().st_size
-    # TOKTAB: pre-parsed tokenizer table (docs/WEIGHT_FORMAT.md §5.3). Sizes come from tekken.json itself.
-    import base64
-    tk = json.loads((ckpt / "tekken.json").read_text())
-    vocab = tk["vocab"][: tk["config"]["default_vocab_size"] - tk["config"]["default_num_special_tokens"]]
-    tok_bytes = [len(base64.b64decode(v["token_bytes"])) for v in vocab]
-    n_special = len(tk["special_tokens"])
-    pattern_bytes = len(tk["config"]["pattern"].encode())
-    toktab = 64 + 4 * (len(vocab) + 1) + sum(tok_bytes) + 64 * n_special + pattern_bytes
-    meta["TOKTAB (binary tokenizer table)"] = toktab
-    build.tekken_stats = dict(version=tk["config"]["version"], vocab_entries_in_file=len(tk["vocab"]), n_regular=len(vocab),
-                              n_special=n_special, token_bytes_total=sum(tok_bytes), token_bytes_max=max(tok_bytes),
-                              pattern_bytes=pattern_bytes, toktab_bytes=toktab,
-                              default_vocab_size=tk["config"]["default_vocab_size"])
-    w25_info = None
-    if w25_path:
-        with open(w25_path, "rb") as f:
-            hdr = struct.unpack("<8s6IQf5I", f.read(64))
-            entries = [struct.unpack("<iIQQIIff6I", f.read(64)) for _ in range(hdr[2])]
-        w25_info = dict(magic=hdr[0], version=hdr[1], num_layers=hdr[2], num_experts=hdr[3], n_mid=hdr[4], k_lat=hdr[5],
-                        group_size=hdr[6], sign_mask=hdr[7], avg_bpw=hdr[8], file_bytes=os.path.getsize(w25_path),
-                        entries=entries)
+    meta["TOKTAB (binary tokenizer table)"] = build.tekken_stats["toktab_bytes"]
+    w25_info = None if w25_path is None else read_w25(w25_path, E, [x["sub"] for x in blocks if x["ffn"] == "E"])
     return b, params, blocks, shards, tensors, meta, w25_info
 
 
@@ -304,6 +351,8 @@ def main():
     ap.add_argument("--recipe", default="w25-int4-mxfp8", choices=["w25-int4-mxfp8", "mxfp4"])
     ap.add_argument("--shortlist-rows", type=int, default=44800)
     args = ap.parse_args()
+    if args.shortlist_rows < 1 or args.shortlist_rows % 256:  # as the converter: crates/sparkplug-format/src/formats/raw.rs
+        ap.error("--shortlist-rows has to be a positive multiple of 256")
     ckpt = Path(args.ckpt_dir)
     b, params, blocks, shards, tensors, meta, w25 = build(ckpt, args.recipe, args.shortlist_rows, args.w25)
 

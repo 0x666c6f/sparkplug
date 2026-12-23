@@ -24,3 +24,7 @@ harness = false
 [[bench]]
 name = "recipes"
 harness = false
+
+[[bench]]
+name = "hot_loops"
+harness = false

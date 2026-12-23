@@ -100,17 +100,24 @@ impl StepControl {
     /// records (0: no staging; the host then reads control blocks with [`Self::read_fast`] and
     /// [`Self::read_batch_ctl`]).
     pub fn new(backend: &mut dyn Backend, slots: u32, ring_records: u32) -> Result<StepControl, BackendError> {
+        let mut made = vec![];
+        Self::allocate(backend, slots, ring_records, &mut made).inspect_err(|_| made.into_iter().for_each(|buf| backend.free(buf)))
+    }
+
+    /// [`Self::new`], which frees what is in `made` if this fails.
+    fn allocate(backend: &mut dyn Backend, slots: u32, ring_records: u32, made: &mut Vec<Buf>) -> Result<StepControl, BackendError> {
         if slots == 0 {
             return invalid("step control: no slots");
         }
-        let work_ctls = backend.alloc(SPK_SG_MAX_ENTRIES as u64 * CTL, MemClass::Control)?;
-        let entry_slots = backend.alloc(SPK_SG_MAX_ENTRIES as u64 * SLOT, MemClass::Control)?;
-        let batch_ctls = backend.alloc(SPK_MAX_BATCH as u64 * CTL, MemClass::Control)?;
-        let slot_table = backend.alloc(slots as u64 * SLOT, MemClass::Control)?;
-        let batch_view = backend.alloc(SpkBatchView::BYTES as u64, MemClass::Control)?;
+        let mut alloc = |bytes, class| backend.alloc(bytes, class).inspect(|buf| made.push(*buf));
+        let work_ctls = alloc(SPK_SG_MAX_ENTRIES as u64 * CTL, MemClass::Control)?;
+        let entry_slots = alloc(SPK_SG_MAX_ENTRIES as u64 * SLOT, MemClass::Control)?;
+        let batch_ctls = alloc(SPK_MAX_BATCH as u64 * CTL, MemClass::Control)?;
+        let slot_table = alloc(slots as u64 * SLOT, MemClass::Control)?;
+        let batch_view = alloc(SpkBatchView::BYTES as u64, MemClass::Control)?;
         let staging = if ring_records > 0 {
             let ring_bytes = ring_records as u64 * SpkSgRecord::BYTES as u64;
-            let buf = backend.alloc(SPK_SG_RING_OFFSET + ring_bytes, MemClass::Staging)?;
+            let buf = alloc(SPK_SG_RING_OFFSET + ring_bytes, MemClass::Staging)?;
             let ring = buf.dev + SPK_SG_RING_OFFSET;
             let host = backend.host_ptr(ring, ring_bytes).map_or(ring, |p| p as u64);
             let view = SpkStagingView {
@@ -298,6 +305,7 @@ fn read_ctl(backend: &mut dyn Backend, at: Dev) -> Result<SpkStepCtl, BackendErr
 mod tests {
     use sparkplug_core::arch::{HeadMode, StepPart};
     use sparkplug_core::reference::ReferenceBackend;
+    use sparkplug_core::weights::HostRegion;
 
     use super::*;
     use crate::step_graph::key::GraphKey;
@@ -321,6 +329,73 @@ mod tests {
         assert_eq!(target.flags, 0);
         c.free(&mut be);
         assert_eq!(be.mem().allocated_bytes(), 0);
+    }
+
+    /// The reference backend for as many more allocations and host writes as `left` says; it refuses the next.
+    struct Refusing {
+        inner: ReferenceBackend,
+        left: u32,
+    }
+
+    impl Refusing {
+        fn one(&mut self) -> Result<(), BackendError> {
+            self.left = self.left.checked_sub(1).ok_or(BackendError::OutOfMemory(0))?;
+            Ok(())
+        }
+    }
+
+    impl Backend for Refusing {
+        fn caps(&self) -> &DeviceCaps {
+            self.inner.caps()
+        }
+        fn alloc(&mut self, bytes: u64, class: MemClass) -> Result<Buf, BackendError> {
+            self.one()?;
+            self.inner.alloc(bytes, class)
+        }
+        fn free(&mut self, buf: Buf) {
+            self.inner.free(buf)
+        }
+        fn write(&mut self, dst: Dev, data: &[u8]) -> Result<(), BackendError> {
+            self.one()?;
+            self.inner.write(dst, data)
+        }
+        fn read(&mut self, src: Dev, out: &mut [u8]) -> Result<(), BackendError> {
+            self.inner.read(src, out)
+        }
+        fn adopt(&mut self, _: HostRegion, _: bool) -> Result<Dev, BackendError> {
+            unreachable!()
+        }
+        fn copy(&mut self, _: BufSlice, _: BufSlice) -> Result<(), BackendError> {
+            unreachable!()
+        }
+        fn launch(&mut self, _: &KernelCall<'_>) -> Result<(), BackendError> {
+            unreachable!()
+        }
+        fn begin_graph(&mut self) -> Result<(), BackendError> {
+            unreachable!()
+        }
+        fn end_graph(&mut self) -> Result<GraphId, BackendError> {
+            unreachable!()
+        }
+        fn run_graph(&mut self, _: GraphId) -> Result<(), BackendError> {
+            unreachable!()
+        }
+        fn sync(&mut self) -> Result<(), BackendError> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn control_memory_that_cannot_be_made_is_given_back() {
+        // Six allocations, and the staging view and the batch view written into two of them.
+        for left in 0..8 {
+            let mut be = Refusing { inner: ReferenceBackend::new(), left };
+            assert!(StepControl::new(&mut be, 4, 16).is_err(), "all of it was made with {left}");
+            assert_eq!(be.inner.mem().allocated_bytes(), 0, "after {left}");
+        }
+        let mut be = Refusing { inner: ReferenceBackend::new(), left: 8 };
+        StepControl::new(&mut be, 4, 16).unwrap().free(&mut be);
+        assert_eq!(be.inner.mem().allocated_bytes(), 0);
     }
 
     #[test]

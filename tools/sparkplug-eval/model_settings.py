@@ -7,7 +7,7 @@ name missing, or one too many, is refused, so that a typing error cannot pass fo
 
 from __future__ import annotations
 
-import json
+import math
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -101,12 +101,21 @@ def problems(found) -> list[str]:
         out.append("a comparison that does not apply needs its reason, not false")
     if both := found["recipes"]["stock"].keys() & found["recipes"]["reference_only"].keys():
         out.append(f"{', '.join(sorted(both))} cannot be stock and for reference only")
+    # An empty marker is in every answer, and an empty name is how every model's begins.
+    reasons = [why for why in found["comparisons"].values() if isinstance(why, str)]
+    texts = {"title": [found["title"]], "served_as": found["served_as"], "markers": found["markers"]}
+    out += [f"`{name}` has an empty text" for name, given in {**texts, "comparisons": reasons}.items()
+            if not all(text.strip() for text in given)]
+    tokens = {"context": found["context"], **{f"suites.{name}": most for name, most in found["suites"].items()}}
+    out += [f"`{name}` is {count}, and no number of tokens" for name, count in tokens.items() if count < 1]
+    out += [f"`sampling.{name}` is not a finite number" for name, value in found["sampling"].items()
+            if not abs(value) < math.inf]
     return out
 
 
 def load(path: Path) -> Settings:
     try:
-        found = json.loads(path.read_text(encoding="utf-8"))
+        found = kit.read_json(path.read_text(encoding="utf-8"), object_pairs_hook=kit.unique)
     except OSError as e:
         raise kit.UsageError(f"{path}: {e.strerror}") from e
     except ValueError as e:

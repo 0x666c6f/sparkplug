@@ -23,10 +23,11 @@ use sparkplug_core::tokenizer::Tokenizer;
 use super::k::{self, K};
 use super::off_default;
 use super::report::{Cmp, Criterion, Gate, Section, Table, TargetInfo, Why};
+use super::room::Room;
 use super::target::{self, Drafts, Pass, Remote};
 use crate::cli::BenchArgs;
 use crate::fail::{Fail, Result, USAGE};
-use crate::model::{self, PoolArgs};
+use crate::model::PoolArgs;
 
 /// G-D0, G-D1, G-D2 (SPEC.md §10).
 const G_D0_TOK_S: f64 = 60.0;
@@ -91,9 +92,9 @@ struct Measured {
     lost: Option<Fail>,
 }
 
-fn local(a: &BenchArgs, asked: Option<K>, text: &str, temperature: f32) -> Result<Measured> {
+fn local(a: &BenchArgs, asked: Option<K>, text: &str, temperature: f32, room: &mut Room) -> Result<Measured> {
     let artifact = a.artifact.as_deref().ok_or_else(|| Fail::new(USAGE, "bench needs an artifact or --url"))?;
-    let mut m = model::open_ready(artifact, &a.engine, &PoolArgs::single())?;
+    let mut m = room.open(artifact, &a.engine, &PoolArgs::single())?;
     let prompt = crate::chat::render(&m.tokenizer, None, text, None);
     let mut passes = vec![];
     for i in 0..=a.warm_passes {
@@ -327,9 +328,9 @@ impl Ran<'_> {
 /// Runs the suite at one temperature; `name` is the section's (`decode`, or `decode-t0.6` as the
 /// second run of `--suite all`). `asked` is a K of the axis, which a request to a server names; the
 /// engine in process was given it by `a`.
-pub fn run(a: &BenchArgs, asked: Option<K>, temperature: f32, name: &str) -> Result<Section> {
+pub fn run(a: &BenchArgs, asked: Option<K>, temperature: f32, name: &str, room: &mut Room) -> Result<Section> {
     let (text, source) = target::bench_prompt(a)?;
-    let m = if a.url.is_some() { remote(a, asked, &text, temperature)? } else { local(a, asked, &text, temperature)? };
+    let m = if a.url.is_some() { remote(a, asked, &text, temperature)? } else { local(a, asked, &text, temperature, room)? };
     let mode = target::mode_of(&m.modes);
     let k = k::show(m.k);
     let warm = || m.passes.iter().skip(1);

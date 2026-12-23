@@ -27,7 +27,7 @@ use sparkplug_core::numerics::{bf16_slice_to_f32, sigmoid};
 use sparkplug_core::reference::k13::{DRAFT_SCREEN_BLOCKS, DRAFT_SCREEN_CAP, DRAFT_SCREEN_MAX_D, DRAFT_SCREEN_MAX_VOCAB};
 use sparkplug_core::weights::{MetaKind, TensorFormat, TensorRole, TensorView, WeightStore, LAYER_GLOBAL};
 
-use crate::check_tensors;
+use crate::{check_layouts, check_tensors, context, fits, scale};
 
 /// The largest context any hybrid model is served at in M0.
 pub const MAX_CONTEXT_CAP: u32 = 524_288;
@@ -175,35 +175,36 @@ impl HybridDims {
         let int = |path: &str| -> Result<u32, ArchError> {
             at(path).as_u64().and_then(|x| u32::try_from(x).ok()).ok_or_else(|| ArchError::BadShape(format!("params.json: missing integer {path}")))
         };
-        let float = |path: &str, default: f64| -> f32 { at(path).as_f64().unwrap_or(default) as f32 };
         if int("n_kv_heads")? != 1 {
             return Err(ArchError::Unsupported("DSA with more than one KV head".into()));
         }
         if int("gdp.n_qk_heads")? != int("gdp.n_v_heads")? {
             return Err(ArchError::Unsupported("GDP with different q/k and v head counts".into()));
         }
-        let max_pos = at("max_position_embeddings").as_u64().unwrap_or(MAX_CONTEXT_CAP as u64);
+        let (experts, max_context) = (int("moe.num_experts")?, context(&v, MAX_CONTEXT_CAP)?);
         Ok(HybridDims {
             d_model: int("dim")?,
             vocab: int("vocab_size")?,
-            eps: float("norm_eps", 1e-5),
-            clamp: float("squared_relu_tanh_clamp_scale", 16.0),
-            max_context: max_pos.min(MAX_CONTEXT_CAP as u64) as u32,
+            eps: scale(at("norm_eps"), "norm_eps", 1e-5)?,
+            clamp: scale(at("squared_relu_tanh_clamp_scale"), "squared_relu_tanh_clamp_scale", 16.0)?,
+            max_context,
             hidden: int("hidden_dim")?,
             attn_heads: int("n_heads")?,
             head_dim: int("head_dim")?,
             idx_heads: int("dsa.n_heads")?,
             idx_dim: int("dsa.head_dim")?,
-            idx_topk: int("dsa.topk")?,
+            // There are no more positions to select.
+            idx_topk: int("dsa.topk")?.min(max_context),
             gdp: GdpGeom {
                 heads: int("gdp.n_qk_heads")?,
                 key_dim: int("gdp.qk_head_dim")?,
                 value_dim: int("gdp.v_head_dim")?,
                 householder: int("gdp.num_householder")?,
             },
-            experts: int("moe.num_experts")?,
+            experts,
             top_k: int("moe.num_experts_per_tok")?,
-            routed_scale: float("moe.routed_scale", 1.0),
+            // Without experts there is nothing to scale.
+            routed_scale: if experts == 0 { 1.0 } else { scale(at("moe.routed_scale"), "moe.routed_scale", 1.0)? },
             expert_hidden: int("moe.expert_hidden_dim")?,
             expert_latent: int("moe.expert_latent_dim")?,
         })
@@ -263,6 +264,15 @@ impl Routing {
     fn prunes(&self, block: u16) -> bool {
         self.pruning && !self.unpruned_blocks.contains(&block)
     }
+    /// K05 keeps a route that is one of the first `min_k`, or has less than `cum_mass` before it. So `cum_mass` has
+    /// to be a number, and the two have to leave a token one route at least.
+    fn check(&self) -> Result<(), ArchError> {
+        if self.pruning && (self.cum_mass.is_nan() || (self.min_k == 0 && self.cum_mass <= 0.0)) {
+            let why = format!("router pruning with min_k {} and cum_mass {}: no rule, or one that leaves a token no expert", self.min_k, self.cum_mass);
+            return Err(ArchError::Unsupported(why));
+        }
+        Ok(())
+    }
 }
 
 /// The hybrid architecture.
@@ -290,6 +300,7 @@ impl HybridArch {
     /// inventory: the Q2 screen, and the draft head with its shortlist (`convert --shortlist`),
     /// without which the model runs at K = 0. Half of either is an error.
     pub fn from_store(store: &dyn WeightStore, routing: Routing) -> Result<HybridArch, ArchError> {
+        routing.check()?;
         let params = store.metadata(MetaKind::Params).ok_or_else(|| ArchError::MissingTensor("params.json metadata".into()))?;
         let dims = HybridDims::from_params(params)?;
         let blocks = blocks_from_params(params)?;
@@ -322,8 +333,53 @@ impl HybridArch {
         let moe = blocks.iter().find(|b| b.ffn == FfnKind::Moe).and_then(|b| store.tensor(TensorRole::MoeExperts, Some(b.index)).ok());
         let w25 = moe.is_some_and(|t| t.desc.format() == Some(TensorFormat::W25Q2));
         let arch = HybridArch { id, spec, dims, blocks, routing, mtp, taps, screen, w25, window };
+        arch.check_sizes()?;
         check_tensors(&arch, store)?;
+        if let Some(m) = arch.mtp {
+            // The next window begins with what the draft head picks. (With device residency the host has no list.)
+            let ids = store.tensor(TensorRole::MtpShortlistIds, Some(m.layer))?.host.chunks_exact(4);
+            let vocab = arch.dims.vocab;
+            if let Some(id) = ids.map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).find(|id| *id >= vocab) {
+                return Err(ArchError::BadShape(format!("the shortlist names token {id} of a vocabulary of {vocab}")));
+            }
+        }
         Ok(arch)
+    }
+
+    /// No size of a part that the model has is 0, and what they multiply to can be counted. The format says nothing
+    /// about a size that is in no shape, and a tensor of no rows is as good to it as another.
+    fn check_sizes(&self) -> Result<(), ArchError> {
+        let (d, g) = (&self.dims, self.dims.gdp);
+        let (gdp, mlp, dsa) = (self.n_gdp() > 0, self.has_ffn(FfnKind::Dense), self.kv_layers() > 0);
+        let moe = self.has_ffn(FfnKind::Moe) || self.mtp.is_some();
+        let sizes = [
+            (true, "dim", d.d_model),
+            (true, "vocab_size", d.vocab),
+            (mlp, "hidden_dim", d.hidden),
+            (dsa, "n_heads", d.attn_heads),
+            (dsa, "head_dim", d.head_dim),
+            (dsa, "dsa.n_heads", d.idx_heads),
+            (dsa, "dsa.head_dim", d.idx_dim),
+            (dsa, "dsa.topk", d.idx_topk),
+            (gdp, "gdp.n_qk_heads", g.heads),
+            (gdp, "gdp.qk_head_dim", g.key_dim),
+            (gdp, "gdp.v_head_dim", g.value_dim),
+            (gdp, "gdp.num_householder", g.householder),
+            (moe, "moe.num_experts", d.experts),
+            (moe, "moe.num_experts_per_tok", d.top_k),
+            (moe, "moe.expert_hidden_dim", d.expert_hidden),
+            (moe, "moe.expert_latent_dim", d.expert_latent),
+        ];
+        if let Some((_, name, _)) = sizes.into_iter().find(|(has, _, size)| *has && *size == 0) {
+            return Err(ArchError::BadShape(format!("params.json: {name} is 0")));
+        }
+        if moe && d.top_k > d.experts {
+            return Err(ArchError::BadShape(format!("params.json: a token goes to {} of {} experts", d.top_k, d.experts)));
+        }
+        fits("dim", &[d.d_model])?;
+        fits("n_heads and head_dim", &[d.attn_heads, d.head_dim])?;
+        fits("dsa.n_heads and dsa.head_dim", &[d.idx_heads, d.idx_dim])?;
+        fits("gdp.n_qk_heads, gdp.num_householder and the larger head", &[g.heads, g.householder, g.key_dim.max(g.value_dim)])
     }
 
     /// The architecture with windows of up to `w.max_k` drafts over a state ring of
@@ -593,6 +649,7 @@ impl ModelArch for HybridArch {
             return Err(ArchError::Unsupported(format!("binding recipe {} to an artifact of recipe {}", recipe.name(), weights.recipe().name())));
         }
         check_tensors(self, weights)?;
+        check_layouts(self, weights)?;
         if TapPlan::load(weights, self.spec.n_blocks, self.dims.d_model)? != self.taps {
             return Err(ArchError::BadShape("MtpTaps changed between opening and binding".into()));
         }
@@ -751,6 +808,7 @@ impl ModelArch for HybridArch {
             cand_ids: opt("cand_ids"),
             cand_logits: opt("cand_logits"),
             approx: opt("approx"),
+            pass_rows: scratch.buffers.get("xa").map_or(0, |b| (b.bytes / bf16_rows(1, self.dims.d_model)) as u32),
             step_rows: scratch.buffers.get("logits").map(|b| (b.bytes / (self.dims.vocab as u64 * F32)) as u32).unwrap_or(1),
             mtp_entries: scratch.buffers.get("mtp_row").map_or(SPK_MAX_BATCH, |b| (b.bytes / (MTP_ROWS as u64 * self.dims.d_model as u64 * BF16)) as u32),
             mtp_row: opt("mtp_row"),
@@ -968,6 +1026,8 @@ struct Bufs {
     cand_logits: Dev,
     /// The screen's approximate logits, `[step_rows, vocab]` f32.
     approx: Dev,
+    /// Rows of the largest pass: those `xa` holds.
+    pass_rows: u32,
     /// Rows `logits` and the candidate buffers hold: those of the largest step program.
     step_rows: u32,
     /// Entry capacity is independent of row capacity when windows have several rows.
@@ -1299,6 +1359,9 @@ impl BoundHybrid {
     fn trunk(&self, pass: Pass, track_mtp: bool, sink: &mut dyn Backend) -> Result<(), ArchError> {
         let (b, c, dm) = (&self.bufs, &self.control, &self.dims);
         let rows = pass.rows();
+        if rows > b.pass_rows {
+            return Err(ArchError::Unsupported(format!("a pass of {rows} rows (scratch holds {})", b.pass_rows)));
+        }
         let embed = SpkEmbedGatherArgs {
             ctl: c.ctl,
             ids: if matches!(pass, Pass::Prefill(_)) { c.ids } else { 0 },
@@ -1663,12 +1726,18 @@ impl BoundHybrid {
         Ok(())
     }
 
+    /// The rows of a window at most: the state ring has an entry for each beside the one before them, and the
+    /// control block a place for the token of each.
+    fn window_rows(&self) -> u32 {
+        self.ring_entries.saturating_sub(1).min(WindowLimits::MAX_ROWS)
+    }
+
     fn drafter(&self, d: Drafter) -> Result<Option<(&MtpW, u8)>, ArchError> {
         match (d, &self.mtp) {
             (Drafter::Off, _) => Ok(None),
             (_, None) => Err(ArchError::Unsupported("the artifact has no MTP drafter".into())),
-            (Drafter::Draft(n), Some(_)) if n as u32 + 2 > self.ring_entries => {
-                Err(ArchError::Unsupported(format!("{n} drafts (at most {})", self.ring_entries - 2)))
+            (Drafter::Draft(n), Some(_)) if 1 + n as u32 > self.window_rows() => {
+                Err(ArchError::Unsupported(format!("{n} drafts (at most {})", self.window_rows().saturating_sub(1))))
             }
             (d, Some(m)) => Ok(Some((m, d.drafts()))),
         }
@@ -1911,8 +1980,8 @@ impl BoundArch for BoundHybrid {
 
     fn emit_step(&self, shape: StepShape, sink: &mut dyn Backend) -> Result<(), ArchError> {
         let (entries, window) = (shape.entries as u32, 1 + shape.k as u32);
-        if window + 1 > self.ring_entries {
-            return Err(ArchError::Unsupported(format!("K = {} (at most {})", shape.k, self.ring_entries - 2)));
+        if window > self.window_rows() {
+            return Err(ArchError::Unsupported(format!("K = {} (at most {})", shape.k, self.window_rows().saturating_sub(1))));
         }
         if entries == 0 || entries > SPK_MAX_BATCH.min(self.bufs.mtp_entries) {
             return Err(ArchError::Unsupported(format!("{entries} entries exceed the step capacity")));

@@ -21,6 +21,8 @@ mod prefill;
 mod prefix;
 pub mod request;
 mod step;
+#[cfg(test)]
+mod toy;
 pub mod window;
 mod workers;
 
@@ -77,7 +79,7 @@ impl RouterConfig {
     /// Prunes more routes than the recipe's reference router (min_k 6, cum_mass 0.90).
     pub fn is_lossy(&self) -> bool {
         let r = RouterConfig::default();
-        self.pruning && (self.min_k < r.min_k || self.cum_mass < r.cum_mass)
+        self.pruning && (self.min_k < r.min_k || self.cum_mass < r.cum_mass || self.cum_mass.is_nan())
     }
 }
 
@@ -404,6 +406,9 @@ impl Shared {
 /// until its client has read on; the others go on.
 const EVENTS: usize = 4_096;
 
+/// For a deadline further away than the clock goes, `Duration::MAX` say: thirty years.
+const NO_HURRY: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
+
 pub struct Engine {
     shared: Arc<Shared>,
     info: ModelInfo,
@@ -630,7 +635,8 @@ impl Engine {
 
     fn stop(&self, deadline: Duration) -> Result<(), EngineError> {
         self.shared.set_health(Health::Draining);
-        *locked(&self.shared.deadline) = Some(Instant::now() + deadline);
+        let now = Instant::now();
+        *locked(&self.shared.deadline) = Some(now.checked_add(deadline).unwrap_or(now + NO_HURRY));
         self.shared.stopping.store(true, Ordering::SeqCst);
         for q in self.shared.fifo.close() {
             step::finish_unrun(&self.shared, q, FinishReason::Cancelled);
@@ -689,6 +695,9 @@ mod tests {
         c.router.min_k = 8;
         c.router.cum_mass = 0.95;
         assert!(!c.is_lossy(), "keeping more routes than the recipe is not lossy");
+        // No mass is less than it is, so the router keeps `min_k` routes (K05).
+        c.router.cum_mass = f32::NAN;
+        assert!(c.is_lossy(), "not a number");
     }
 
     fn shared() -> Arc<Shared> {

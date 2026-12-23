@@ -75,9 +75,20 @@ fn finding(kind: &str, severity: Severity, text: String) -> Option<Finding> {
 
 /// Text from a file that somebody sent, fit for a terminal.
 pub(crate) fn plain(text: &str) -> String {
+    harmless(text, 600)
+}
+
+/// The same with another limit, in characters.
+pub(crate) fn harmless(text: &str, most: usize) -> String {
     // What turns the direction of the text, and what begins a new line.
     let odd = |c: char| c.is_control() || matches!(c, '\u{61c}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-    text.chars().take(600).map(|c| if odd(c) { ' ' } else { c }).collect()
+    text.chars().take(most).map(|c| if odd(c) { ' ' } else { c }).collect()
+}
+
+/// A number that these files can have. What they count and measure is not less than nothing, and a counter has 64 bits: anything
+/// else is nonsense, and would be in a sentence as `-0`, `NaN` or 300 digits.
+fn sane(n: f64) -> Option<f64> {
+    (0.0..=u64::MAX as f64).contains(&n).then_some(n + 0.0)
 }
 
 /// `18.3 ms`, `2.4 s`, `3 h 12 min`.
@@ -139,7 +150,7 @@ impl<'b> Case<'b> {
     pub fn findings(&self) -> Vec<Finding> {
         let mut all: Vec<Finding> = self.engine_failed().into_iter().collect();
         let known: HashSet<String> = all.iter().map(|f| f.kind.clone()).collect();
-        all.extend(self.anomalies().filter(|a| !known.contains(&a.kind)));
+        all.extend(self.anomalies().into_iter().filter(|a| !known.contains(&a.kind)));
         let rules = [
             self.engine_stuck(),
             self.trace_gap(),
@@ -172,8 +183,9 @@ impl<'b> Case<'b> {
         all
     }
 
-    fn number(&self, path: &str) -> Option<f64> {
-        self.snapshot.pointer(path)?.as_f64()
+    /// A number in the snapshot.
+    pub fn number(&self, path: &str) -> Option<f64> {
+        sane(self.snapshot.pointer(path)?.as_f64()?)
     }
 
     /// A list in the snapshot, empty without one.
@@ -184,13 +196,14 @@ impl<'b> Case<'b> {
     /// A sample of `/metrics` by its name and labels. This text was made for the bundle. The snapshot is from up to
     /// some seconds before, and older if what makes it hangs as well.
     fn metric(&self, key: &str) -> Option<f64> {
-        let line = |l: &str| l.strip_prefix(key)?.strip_prefix(' ')?.trim().parse().ok().filter(|n: &f64| n.is_finite());
+        // The time of the sample may stand behind it.
+        let line = |l: &str| sane(l.strip_prefix(key)?.strip_prefix([' ', '\t'])?.split_whitespace().next()?.parse().ok()?);
         self.metrics.lines().find_map(line)
     }
 
     /// The same, or else what the snapshot has of it.
     fn sample(&self, key: &str) -> Option<f64> {
-        self.metric(key).or_else(|| self.snapshot.get("series")?.get(key)?.as_f64())
+        self.metric(key).or_else(|| sane(self.snapshot.get("series")?.get(key)?.as_f64()?))
     }
 
     /// The same of what is counted: 0 if nobody says it.
@@ -217,8 +230,21 @@ impl<'b> Case<'b> {
 
     /// A label of `sparkplug_build_info`, such as `arch`.
     pub fn build(&self, label: &str) -> Option<&str> {
-        let labels = self.metrics.lines().find_map(|l| l.strip_prefix("sparkplug_build_info{"))?;
-        labels.split_once(&format!("{label}=\""))?.1.split('"').next()
+        let mut labels = self.metrics.lines().find_map(|l| l.strip_prefix("sparkplug_build_info{"))?;
+        loop {
+            let (name, rest) = labels.split_once("=\"")?;
+            // A quote that is part of the value has a backslash before it.
+            let mut escaped = false;
+            let end = rest.find(|c| {
+                let ends = c == '"' && !escaped;
+                escaped = c == '\\' && !escaped;
+                ends
+            })?;
+            if name.trim_start_matches([',', ' ']) == label {
+                return Some(&rest[..end]);
+            }
+            labels = &rest[end + 1..];
+        }
     }
 
     fn engine_failed(&self) -> Option<Finding> {
@@ -241,21 +267,29 @@ impl<'b> Case<'b> {
         Some(f)
     }
 
-    fn anomalies(&self) -> impl Iterator<Item = Finding> + '_ {
-        self.list("/anomalies").iter().filter(|a| a["ended_unix_ms"].is_null()).filter_map(|a| {
-            let since = self.bundle.manifest.created_unix_ms.saturating_sub(a["since_unix_ms"].as_u64()?);
-            let request = a["request"].as_u64().map(|id| format!(", request {id}")).unwrap_or_default();
+    fn anomalies(&self) -> Vec<Finding> {
+        let open: Vec<&Value> = self.list("/anomalies").iter().filter(|a| a["ended_unix_ms"].is_null()).collect();
+        if open.is_empty() {
+            return vec![];
+        }
+        // What the server does not know, or only its log. It is looked for once: there may be many of a kind.
+        let panic = self.last_panic();
+        let memory: String = self.memory_before().into_iter().map(|(_, what)| format!("; {what}")).collect();
+        let now = self.bundle.manifest.created_unix_ms;
+        let found = open.into_iter().filter_map(|a| {
             let kind = plain(a["kind"].as_str()?);
             let text = plain(a["text"].as_str().unwrap_or("the server gave no text"));
-            let mut text = format!("{} (open for {}{request})", text.trim_end_matches('.'), time(since.saturating_mul(1000)));
-            // What the server does not know, or only its log.
-            match kind.as_str() {
-                "panic" => text += &self.last_panic(),
-                "memory_low" => text.extend(self.memory_before().into_iter().map(|(_, what)| format!("; {what}"))),
-                _ => {}
-            }
-            finding(&kind, Severity::of(a["severity"].as_str().unwrap_or_default()), text)
-        })
+            let since = a["since_unix_ms"].as_u64().map(|since| format!("open for {}", time(now.saturating_sub(since).saturating_mul(1000))));
+            let more: Vec<String> = since.into_iter().chain(a["request"].as_u64().map(|id| format!("request {id}"))).collect();
+            let more = if more.is_empty() { String::new() } else { format!(" ({})", more.join(", ")) };
+            let known = match kind.as_str() {
+                "panic" => &panic,
+                "memory_low" => &memory,
+                _ => "",
+            };
+            finding(&kind, Severity::of(a["severity"].as_str().unwrap_or_default()), format!("{}{more}{known}", text.trim_end_matches('.')))
+        });
+        found.collect()
     }
 
     fn at_least_one(&self, kind: &str, severity: Severity, sample: &str, text: impl Fn(u64) -> String) -> Option<Finding> {
@@ -336,25 +370,28 @@ impl<'b> Case<'b> {
     /// The number behind `name` in a file of the kernel, such as `memory some avg10=`.
     fn of_the_host(&self, path: &str, name: &str) -> Option<f64> {
         let text = self.bundle.part(path).and_then(|b| std::str::from_utf8(b).ok())?;
-        let number = |l: &str| l.strip_prefix(name)?.split_whitespace().next()?.parse().ok().filter(|n: &f64| n.is_finite());
-        text.lines().find_map(number)
+        let number = |l: &str| sane(l.strip_prefix(name)?.split_whitespace().next()?.parse().ok()?);
+        // A last line without its end is cut off, and so may its number be.
+        text.split_inclusive('\n').filter(|l| l.ends_with('\n')).find_map(number)
     }
 
     fn memory_now(&self) -> Option<(Severity, String)> {
-        let kib = |name: &str| Some(self.of_the_host(part::MEMINFO, name)? * 1024.0);
-        let total = self.number("/frame/memory/total_bytes").or_else(|| kib("MemTotal:")).filter(|t| *t > 0.0)?;
-        let available = self.number("/frame/memory/available_bytes").or_else(|| kib("MemAvailable:"))?;
+        let kib = |name: &str| sane(self.of_the_host(part::MEMINFO, name)? * 1024.0);
+        // Total and available are from the same file, as each is of another moment. A server that knows neither writes zeros.
+        let of_the_server = self.number("/frame/memory/total_bytes").zip(self.number("/frame/memory/available_bytes"));
+        let of_the_machine = || kib("MemTotal:").zip(kib("MemAvailable:"));
+        let known = |(total, _): &(f64, f64)| *total > 0.0;
+        let memory = of_the_server.filter(known).or_else(|| of_the_machine().filter(known));
+        let share = memory.map_or(1.0, |(total, available)| available / total);
         let waits = || self.of_the_host("host/pressure", "memory some avg10=");
-        let pressure = self.number("/frame/memory/pressure_avg10").or_else(waits).unwrap_or(0.0);
-        let share = available / total;
+        let pressure = self.number("/frame/memory/pressure_avg10").or_else(waits).unwrap_or(0.0).min(100.0);
         if share >= 0.05 && pressure <= 10.0 {
             return None;
         }
-        let mut text = format!("{:.1} of {:.1} GiB of memory are available", gib(available), gib(total));
-        if pressure > 10.0 {
-            text += &format!(", and something waited for memory {pressure:.0} % of the time");
-        }
-        Some((if share < 0.02 { Severity::Critical } else { Severity::Warning }, text))
+        let left = memory.map(|(total, available)| format!("{:.1} of {:.1} GiB of memory are available", gib(available), gib(total)));
+        let waited = (pressure > 10.0).then(|| format!("something waited for memory {pressure:.0} % of the time"));
+        let text: Vec<String> = left.into_iter().chain(waited).collect();
+        Some((if share < 0.02 { Severity::Critical } else { Severity::Warning }, text.join(", and ")))
     }
 
     /// What came of it since the start, also if there is enough now. A unit or a container may allow less than the machine
@@ -376,8 +413,8 @@ impl<'b> Case<'b> {
     /// power limit is no finding: many GPUs reach it under full load.
     fn gpu_throttled(&self) -> Option<Finding> {
         let why = self.snapshot.pointer("/frame/gpu/throttle")?.as_array()?;
-        let why: Vec<String> = why.iter().filter_map(Value::as_str).filter(|w| *w != "sw_power_cap").map(plain).collect();
-        (!why.is_empty()).then(|| finding("gpu_throttled", Severity::Info, format!("the GPU was slowed down at that moment: {}", why.join(", "))))?
+        let why: Vec<&str> = why.iter().filter_map(Value::as_str).filter(|w| *w != "sw_power_cap").collect();
+        (!why.is_empty()).then(|| finding("gpu_throttled", Severity::Info, format!("the GPU was slowed down at that moment: {}", plain(&why.join(", ")))))?
     }
 
     fn request_failed(&self) -> Option<Finding> {
@@ -404,12 +441,14 @@ impl<'b> Case<'b> {
     }
 
     fn step_slow(&self) -> Option<Finding> {
-        let steps = self.list("/frame/latency/steps");
-        let best = |shape: &Shape| {
-            let same = |s: &&Value| s["streams"] == shape.streams && s["k"] == shape.k && s["source"] == shape.source;
-            steps.iter().find(same)?["best_p50_us"].as_u64()
-        };
-        let slow = self.trace.slow(best)?;
+        // Both files may have thousands of shapes. Of two with the same one the first counts.
+        let mut best: HashMap<(u64, u64, &str), Option<u64>> = HashMap::new();
+        for s in self.list("/frame/latency/steps") {
+            if let (Some(streams), Some(k), Some(source)) = (s["streams"].as_u64(), s["k"].as_u64(), s["source"].as_str()) {
+                best.entry((streams, k, source)).or_insert(s["best_p50_us"].as_u64());
+            }
+        }
+        let slow = self.trace.slow(|shape| *best.get(&(shape.streams.into(), shape.k.into(), shape.source))?)?;
         let text = format!(
             "steps with {} were slow for {} of the last {}: a median of {}, against {} at their best",
             slow.shape,
@@ -432,9 +471,9 @@ impl<'b> Case<'b> {
         let sources = self.snapshot.pointer("/frame/decode/by_source")?.as_object()?;
         // What a grammar was certain of is right every time, and says nothing about those who guess.
         let guessed = || sources.iter().filter(|(from, _)| *from != "forced").map(|(_, s)| s);
-        let sum = |what: &str| guessed().filter_map(|s| s[what].as_f64()).sum::<f64>();
-        let (drafted, pays) = (sum("drafted"), self.number("/frame/decode/pays_above")?);
-        let acceptance = sum("accepted") / drafted;
+        let sum = |what: &str| sane(guessed().filter_map(|s| sane(s[what].as_f64()?)).sum());
+        let (drafted, pays) = (sum("drafted")?, self.number("/frame/decode/pays_above")?);
+        let acceptance = sum("accepted")? / drafted;
         if drafted < 500.0 || acceptance > pays - 0.03 {
             return None;
         }
@@ -472,7 +511,8 @@ impl<'b> Case<'b> {
             if started && matches!(name, "memory" | "port") {
                 return None;
             }
-            let mut f = finding(&format!("doctor_{}", plain(name)), severity, plain(c["detail"].as_str().unwrap_or_default()))?;
+            let detail = c["detail"].as_str().filter(|d| !d.is_empty()).unwrap_or("the doctor gave no detail");
+            let mut f = finding(&format!("doctor_{}", plain(name)), severity, plain(detail))?;
             f.advice = c["advice"].as_str().map(plain);
             Some(f)
         });

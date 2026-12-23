@@ -30,6 +30,13 @@ impl TrellisSpec {
     /// and half a sequence is an even number of weights, so rotating by it keeps the shift pattern.
     pub fn new(l_bits: u32, half_bits: u32, seq_len: usize, codebook: Codebook) -> Result<Self, Exl3Error> {
         let spec = TrellisSpec { l_bits, half_bits, seq_len, codebook };
+        spec.check()?;
+        Ok(spec)
+    }
+
+    /// The checks of [`Self::new`]. The fields are public: whoever gets a spec from elsewhere asks again.
+    pub fn check(&self) -> Result<(), Exl3Error> {
+        let TrellisSpec { l_bits, half_bits, seq_len, .. } = *self;
         if !(2..=16).contains(&l_bits) {
             return Err(Exl3Error::Spec(format!("state width {l_bits} is outside 2..=16")));
         }
@@ -42,10 +49,14 @@ impl TrellisSpec {
         if seq_len < 4 || seq_len % 4 != 0 {
             return Err(Exl3Error::Spec(format!("sequence length {seq_len} is not a positive multiple of 4")));
         }
-        if spec.stream_bits() % 8 != 0 || spec.stream_bits() < l_bits as usize {
-            return Err(Exl3Error::Spec(format!("a stream of {} bits is not whole bytes of at least {l_bits} bits", spec.stream_bits())));
+        // The offsets of the weights are computed from this product.
+        if seq_len.checked_mul(half_bits as usize).is_none() {
+            return Err(Exl3Error::Spec(format!("a sequence of {seq_len} weights has more bits than can be counted")));
         }
-        Ok(spec)
+        if self.stream_bits() % 8 != 0 || self.stream_bits() < l_bits as usize {
+            return Err(Exl3Error::Spec(format!("a stream of {} bits is not whole bytes of at least {l_bits} bits", self.stream_bits())));
+        }
+        Ok(())
     }
 
     /// The code of an ADR-010 recipe at `half_bits`: 16 state bits, 256 weights, 3INST.
@@ -83,21 +94,26 @@ impl TrellisSpec {
     }
 }
 
-/// The `l`-bit window of a circular stream that starts at bit `bit_off`.
+/// The `l`-bit window of a circular stream that starts at bit `bit_off`. Panics if the stream is empty or `l` exceeds 32.
 #[inline]
 pub fn window(stream: &[u8], bit_off: usize, l: u32) -> u32 {
-    let n = stream.len();
-    let (byte, shift) = (bit_off >> 3, bit_off & 7);
-    let acc = stream[byte % n] as u32 | (stream[(byte + 1) % n] as u32) << 8 | (stream[(byte + 2) % n] as u32) << 16;
-    (acc >> shift) & ((1u32 << l) - 1)
+    assert!(!stream.is_empty() && l <= 32, "a window of {l} bits of a stream of {} bytes", stream.len());
+    // With the up to 7 bits before it, a window lies in five bytes.
+    let bytes = (0..5).fold(0u64, |bytes, k| bytes | (stream[((bit_off >> 3) + k) % stream.len()] as u64) << (8 * k));
+    ((bytes >> (bit_off & 7)) & ((1u64 << l) - 1)) as u32
 }
 
-/// Writes the low `nbits` of `value` at bit `bit_off` of a zeroed stream.
-#[inline]
-fn put_bits(stream: &mut [u8], bit_off: usize, nbits: u32, value: u32) {
-    for b in 0..nbits as usize {
-        if (value >> b) & 1 == 1 {
-            stream[(bit_off + b) >> 3] |= 1 << ((bit_off + b) & 7);
+/// Writes the bit stream of a path. A weight adds the bits that leave the window after it, the low ones of its state.
+fn write_stream(spec: &TrellisSpec, path: &[u32], stream: &mut [u8]) {
+    let (mut bits, mut held, mut bytes) = (0u32, 0, stream.iter_mut());
+    for (i, state) in path.iter().enumerate() {
+        let added = spec.advance(i);
+        bits |= (state & ((1 << added) - 1)) << held;
+        held += added;
+        while held >= 8 {
+            *bytes.next().expect("a stream holds the shifts of its sequence") = bits as u8;
+            bits >>= 8;
+            held -= 8;
         }
     }
 }
@@ -126,13 +142,15 @@ pub struct Encoder {
 }
 
 impl Encoder {
+    /// Panics if `spec` is not a code that [`TrellisSpec::new`] accepts.
     pub fn new(spec: TrellisSpec, tail: TailBiting) -> Self {
+        spec.check().expect("an encoder needs a valid code");
         let code = spec.codebook.table(spec.l_bits);
         Encoder {
             spec,
             tail,
             rms: code.rms,
-            viterbi: Viterbi::new(spec, code.raw.iter().map(|&v| v / code.rms).collect()),
+            viterbi: Viterbi::new(spec, code.raw.into_iter().map(|v| v / code.rms).collect()),
             path: vec![0; spec.seq_len],
             keep: Vec::new(),
             rotated: Vec::with_capacity(spec.seq_len),
@@ -203,11 +221,7 @@ impl Encoder {
         if !found {
             return Err(Exl3Error::NonFinite);
         }
-        stream.fill(0);
-        for (i, &s) in self.path.iter().enumerate() {
-            let a = spec.advance(i);
-            put_bits(stream, spec.offset(i), a, s & ((1u32 << a) - 1));
-        }
+        write_stream(&spec, &self.path, stream);
         debug_assert!(self.path.iter().enumerate().all(|(i, &s)| window(stream, spec.offset(i), spec.l_bits) == s));
         Ok(self.squared_error(x))
     }
@@ -218,50 +232,72 @@ impl Encoder {
     }
 }
 
-/// Window decoder of one code. Each weight is one read and one table entry; a device kernel
-/// computes the entry with [`Codebook::raw`] instead.
+/// Window decoder of one code: one read for four weights and one hash ([`Codebook::raw`]) for each. A table of the values
+/// would be slower: a vector unit computes four hashes at a time, and 65,536 values do not fit into the first cache.
 #[derive(Debug, Clone)]
 pub struct Decoder {
     spec: TrellisSpec,
-    raw: Vec<f32>,
     wrapped: Vec<u8>,
 }
 
 impl Decoder {
+    /// Panics if `spec` is not a code that [`TrellisSpec::new`] accepts.
     pub fn new(spec: TrellisSpec) -> Self {
-        Decoder { spec, raw: spec.codebook.table(spec.l_bits).raw, wrapped: Vec::with_capacity(spec.stream_bytes() + 4) }
+        spec.check().expect("a decoder needs a valid code");
+        Decoder { spec, wrapped: Vec::new() }
     }
 
-    /// Decodes one stream into raw code values.
+    /// Decodes one stream into raw code values. Panics if one of the two is not as long as a sequence.
     pub fn decode(&mut self, stream: &[u8], out: &mut [f32]) {
-        assert_eq!(stream.len(), self.spec.stream_bytes());
-        assert_eq!(out.len(), self.spec.seq_len);
+        let spec = self.spec;
+        assert_eq!(stream.len(), spec.stream_bytes());
+        assert_eq!(out.len(), spec.seq_len);
         // The stream followed by its own start: every window is then a plain unaligned read.
         self.wrapped.clear();
-        self.wrapped.extend_from_slice(stream);
-        self.wrapped.extend(stream.iter().cycle().take(4));
-        let mask = (1u32 << self.spec.l_bits) - 1;
-        for (i, o) in out.iter_mut().enumerate() {
-            let off = self.spec.offset(i);
-            let b = off >> 3;
-            let word = u32::from_le_bytes([self.wrapped[b], self.wrapped[b + 1], self.wrapped[b + 2], self.wrapped[b + 3]]);
-            *o = self.raw[((word >> (off & 7)) & mask) as usize];
+        while self.wrapped.len() < stream.len() + 8 {
+            self.wrapped.extend_from_slice(stream);
+        }
+        let mask = (1u64 << spec.l_bits) - 1;
+        // Four weights move the window by 2·h bits, at an odd rate too: the same four shifts cut every four windows out of
+        // one read. At 16 half-bits the last one ends at bit 7 + 24 + 16 of the 64.
+        for (four, out) in out.chunks_exact_mut(4).enumerate() {
+            let at = spec.offset(4 * four);
+            let bytes: [u8; 8] = self.wrapped[at / 8..][..8].try_into().expect("eight bytes");
+            let bits = u64::from_le_bytes(bytes) >> (at % 8);
+            for (e, value) in out.iter_mut().enumerate() {
+                *value = spec.codebook.raw(((bits >> spec.offset(e)) & mask) as u32);
+            }
         }
     }
 }
 
-/// The states of a stream, read window by window.
+/// The states of a stream, read window by window. Panics if the stream is not one of `spec`.
 pub fn decode_states(spec: &TrellisSpec, stream: &[u8]) -> Vec<u32> {
+    assert_eq!(stream.len(), spec.stream_bytes());
     (0..spec.seq_len).map(|i| window(stream, spec.offset(i), spec.l_bits)).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::synth::gaussian;
+    use crate::synth::{gaussian, random_bytes};
+    use rayon::prelude::*;
 
     fn spec(l: u32, h: u32, t: usize) -> TrellisSpec {
         TrellisSpec::new(l, h, t, Codebook::Inst3).unwrap()
+    }
+
+    /// Every code of these state widths, at every rate, at a few lengths and with both codebooks.
+    fn codes(l_bits: std::ops::RangeInclusive<u32>) -> Vec<TrellisSpec> {
+        let mut codes = Vec::new();
+        for l in l_bits {
+            for h in 2..=16 {
+                for t in [4, 8, 12, 16, 100, 256] {
+                    codes.extend([Codebook::Inst3, Codebook::Mad1].iter().filter_map(|&code| TrellisSpec::new(l, h, t, code).ok()));
+                }
+            }
+        }
+        codes
     }
 
     #[test]
@@ -290,16 +326,144 @@ mod tests {
         assert!(TrellisSpec::recipe(5).is_ok());
     }
 
+    /// Their bits overflowed a `usize`: a panic in a debug build, a short stream in any other.
+    #[test]
+    fn sequences_whose_bits_cannot_be_counted_are_rejected() {
+        for t in [usize::MAX & !3, (usize::MAX / 2) & !3, usize::MAX / 16 + 1] {
+            assert!(matches!(TrellisSpec::new(16, 16, t, Codebook::Inst3), Err(Exl3Error::Spec(_))), "{t} weights");
+        }
+        let longest = TrellisSpec::new(16, 16, (usize::MAX / 16) & !3, Codebook::Inst3).unwrap();
+        assert_eq!(longest.stream_bits(), longest.seq_len * 8);
+    }
+
+    #[test]
+    fn a_spec_is_checked_again_after_its_fields_changed() {
+        let good = spec(16, 4, 256);
+        assert_eq!(good.check(), Ok(()));
+        let bad = [
+            TrellisSpec { l_bits: 0, ..good },
+            TrellisSpec { l_bits: 20, ..good },
+            TrellisSpec { half_bits: 0, ..good },
+            TrellisSpec { half_bits: u32::MAX, ..good },
+            TrellisSpec { seq_len: 0, ..good },
+            TrellisSpec { seq_len: 255, ..good },
+            TrellisSpec { seq_len: usize::MAX & !3, ..good },
+        ];
+        for s in bad {
+            assert_eq!(s.check(), TrellisSpec::new(s.l_bits, s.half_bits, s.seq_len, s.codebook).map(|_| ()));
+            assert!(matches!(s.check(), Err(Exl3Error::Spec(_))), "{s:?}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "state width 20 is outside 2..=16")]
+    fn an_encoder_says_what_is_wrong_with_its_code() {
+        Encoder::new(TrellisSpec { l_bits: 20, ..spec(16, 4, 256) }, TailBiting::TwoPass);
+    }
+
+    #[test]
+    #[should_panic(expected = "rate of 40 half-bits is outside 2..=16")]
+    fn a_decoder_says_what_is_wrong_with_its_code() {
+        Decoder::new(TrellisSpec { half_bits: 40, ..spec(16, 4, 256) });
+    }
+
     #[test]
     fn windows_wrap_around_the_stream() {
         let stream = [0b1010_0101u8, 0xF0, 0x3C];
         assert_eq!(window(&stream, 0, 8), 0xA5);
         assert_eq!(window(&stream, 4, 8), 0x0A);
         assert_eq!(window(&stream, 20, 8), 0x53, "bits 20..24 then bits 0..4");
-        let mut out = [0u8; 3];
-        put_bits(&mut out, 6, 5, 0b10111);
-        assert_eq!(window(&out, 6, 5), 0b10111);
-        assert_eq!(out, [0b1100_0000, 0b0000_0101, 0]);
+        // Two bits of each state after another, and the third one is the first of the next.
+        let mut out = [0xFFu8; 1];
+        write_stream(&spec(3, 4, 4), &[0b110, 0b101, 0b011, 0b100], &mut out);
+        assert_eq!(out, [0b0011_0110]);
+    }
+
+    /// Bit by bit, at every width up to 32 and from every bit of short and long streams, some turns on too. Windows of
+    /// more than 17 bits used to lose their high bits.
+    #[test]
+    fn a_window_is_its_bits_one_by_one() {
+        for n in 1..=9 {
+            let stream = random_bytes(n as u64, 6, n);
+            let bit = |i: usize| (stream[i / 8 % n] >> (i % 8)) as u64 & 1;
+            for l in 0..=32u32 {
+                for from in (0..8 * n + 9).chain([8 * n * 1_000 + 3]) {
+                    let want = (0..l as usize).fold(0u64, |bits, k| bits | bit(from + k) << k);
+                    assert_eq!(window(&stream, from, l) as u64, want, "{l} bits from bit {from} of {n} bytes");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "a window of 8 bits of a stream of 0 bytes")]
+    fn an_empty_stream_has_no_windows() {
+        window(&[], 0, 8);
+    }
+
+    #[test]
+    #[should_panic(expected = "left == right")]
+    fn the_states_of_a_stream_of_another_length_are_refused() {
+        decode_states(&spec(16, 4, 256), &[0; 80]);
+    }
+
+    /// Random bits are a valid bit stream, and the decoder is the definition: a window and the hash of it.
+    #[test]
+    fn the_decoder_is_the_window_and_the_hash_at_every_code() {
+        let codes = codes(2..=16);
+        // In 236 lengths and rates a stream is shorter than the eight bytes of a read: it repeats itself in one.
+        assert_eq!((codes.len(), codes.iter().filter(|s| s.stream_bytes() < 8).count()), (2 * 593, 2 * 236));
+        for (i, s) in codes.iter().enumerate() {
+            let mut decoder = Decoder::new(*s);
+            for turn in 0..3 {
+                let stream = random_bytes(i as u64, turn, s.stream_bytes());
+                let mut raw = vec![f32::NAN; s.seq_len];
+                decoder.decode(&stream, &mut raw);
+                let want: Vec<f32> = decode_states(s, &stream).into_iter().map(|state| s.codebook.raw(state)).collect();
+                assert_eq!(raw, want, "{s:?}");
+            }
+        }
+    }
+
+    /// What the encoder says about a sequence is what a decoder finds in its stream, for sequences of all kinds.
+    #[test]
+    fn a_stream_holds_the_path_and_the_error_its_encoder_reports() {
+        codes(2..=7).into_par_iter().filter(|s| s.seq_len <= 100).for_each(|s| {
+            let t = s.seq_len;
+            let noise = gaussian(s.half_bits as u64, t);
+            let spike = |i: usize| if i == t / 3 { 1e6 } else { 0.0 };
+            let sequences: [Vec<f32>; 6] = [
+                noise.clone(),
+                vec![0.0; t],
+                vec![-2.5; t],
+                (0..t).map(|i| if i % 2 == 0 { 3.0 } else { -3.0 }).collect(),
+                (0..t).map(|i| noise[i] + spike(i)).collect(),
+                noise.iter().map(|v| v * f32::MIN_POSITIVE / 64.0).collect(),
+            ];
+            let mut encoders = [TailBiting::TwoPass, TailBiting::Exhaustive].map(|tail| Encoder::new(s, tail));
+            for x in &sequences {
+                let errors = encoders.each_mut().map(|encoder| {
+                    // Whatever the buffer held is gone.
+                    let mut stream = vec![0xFF; s.stream_bytes()];
+                    let error = encoder.encode(x, &mut stream).unwrap();
+                    assert_eq!(decode_states(&s, &stream), encoder.path(), "{s:?}");
+                    let again: f64 = encoder.values().zip(x).map(|(v, &x)| (v as f64 - x as f64).powi(2)).sum();
+                    assert_eq!(error, again, "{s:?}");
+                    error
+                });
+                // The search minimizes a sum in FP32: beside a spike of 10⁶ the other weights are lost in rounding.
+                assert!(errors[0] >= errors[1] * (1.0 - 1e-5), "{s:?}: two passes {} beat the optimum {}", errors[0], errors[1]);
+            }
+        });
+    }
+
+    #[test]
+    fn a_sequence_or_a_stream_of_another_length_is_refused() {
+        let s = spec(8, 4, 64);
+        let mut encoder = Encoder::new(s, TailBiting::TwoPass);
+        for (weights, bytes) in [(63, 16), (65, 16), (0, 16), (64, 15), (64, 17), (64, 0)] {
+            assert!(matches!(encoder.encode(&vec![0.5; weights], &mut vec![0; bytes]), Err(Exl3Error::Shape(_))), "{weights} weights, {bytes} bytes");
+        }
     }
 
     /// The least squared error over every circular stream, by enumeration. The windows are read

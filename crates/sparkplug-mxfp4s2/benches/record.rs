@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use sparkplug_core::layouts::{mxfp4_expert_decode, ExpertGeom};
 use sparkplug_core::weights::{TensorDesc, TensorFormat, TensorRole};
+use sparkplug_format::checksum::crc32c;
 use sparkplug_format::fixture::Rng;
 use sparkplug_format::image::desc;
 use sparkplug_mxfp4s2::record::{decode_exponents, encode_record, s2_region};
@@ -87,6 +88,9 @@ fn main() {
     line("expert_decode", 1, || expert_decode(&lay, rec));
     line("transcode", EXPERTS, || transcode(&from, &plain).unwrap());
     line("to_mxfp4", EXPERTS, || to_mxfp4(&to, &packed).unwrap());
+    let (sealed, sealed_s2) = (TensorDesc { crc32c: crc32c(&plain), ..from.clone() }, TensorDesc { crc32c: crc32c(&packed), ..to.clone() });
+    line("transcode, of a tensor with a checksum", EXPERTS, || transcode(&sealed, &plain).unwrap());
+    line("to_mxfp4, of a tensor with a checksum", EXPERTS, || to_mxfp4(&sealed_s2, &packed).unwrap());
     line("S2Tensor::verify", EXPERTS, || S2Tensor::open(&to, &packed).unwrap().verify().unwrap());
     line("S2Tensor::expert", 1, || S2Tensor::open(&to, &packed).unwrap().expert(1).unwrap());
     // What the numbers above are to be held against.

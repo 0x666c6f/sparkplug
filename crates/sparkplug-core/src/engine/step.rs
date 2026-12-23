@@ -320,6 +320,8 @@ pub(super) struct Active {
     pub(super) view: SpkSlotView,
     /// This request's step control block (authoritative while another request is resident).
     pub(super) ctl: SpkStepCtl,
+    /// Its stop tokens that the block has no room for, in order. With any, it runs without drafts.
+    pub(super) more_stops: Vec<TokenId>,
     pub(super) phase: Phase,
     /// While it waits: for whom.
     pub(super) wait: Wait,
@@ -464,6 +466,15 @@ impl Runner {
         if pool.geometry() != &geom {
             return Err(EngineError::Config("state pool geometry differs from the architecture's".into()));
         }
+        let capacity = cfg.max_context.min(arch.spec().max_context) as Position;
+        let kv_per_pos = geom.kv_layers as u64 * (geom.kv_row_bytes + geom.index_key_bytes) as u64;
+        // A kernel on a device cannot refuse a row behind the end of a slot, only leave it out (K11): a text that got
+        // there would go on without it, and nobody would know. (A pool that names no bytes says nothing about it.)
+        let held = pool.stats();
+        let room = held.kv_bytes_reserved.checked_div(held.slots as u64 * kv_per_pos);
+        if let Some(room) = room.filter(|room| (1..capacity).contains(room)) {
+            return Err(EngineError::Config(format!("state pool slots of {room} tokens for a context of {capacity}")));
+        }
         if arch.needs_dense_kernels() && !backend.has_dense_kernels() {
             return Err(EngineError::Config(format!(
                 "{} needs the dense GQA kernels (K15, K16), which {} does not have: run it on the reference backend",
@@ -541,12 +552,12 @@ impl Runner {
             bound.enable_dual_stream();
         }
         Ok(Runner {
-            capacity: cfg.max_context.min(spec.max_context) as Position,
+            capacity,
             turns: Turns::default(),
-            next_token: vec![None; pool.stats().slots as usize],
+            next_token: vec![None; held.slots as usize],
             lossy: cfg.is_lossy(),
             runtime_profile,
-            kv_per_pos: geom.kv_layers as u64 * (geom.kv_row_bytes + geom.index_key_bytes) as u64,
+            kv_per_pos,
             moe_blocks,
             step_batch: entries as usize,
             step_rows: step_rows as usize,
@@ -1050,7 +1061,8 @@ impl Runner {
         mut shape: StepShapeWord,
         (t, dur): (Instant, Duration),
     ) -> Result<Option<FinishReason>, Stop> {
-        let (k, kept, stopped) = (shape.k, step.kept(shape.k), step.stopped());
+        let (k, kept) = (shape.k, step.kept(shape.k));
+        let stopped = step.stopped() || step.emitted().iter().any(|t| a.more_stops.binary_search(t).is_ok());
         let Sampled { ctl, host, screened, logprobs, .. } = step;
         let n_emit = ctl.n_emit as usize;
         // Commit: the tokens fed to the kept rows — the input and the accepted drafts before the
@@ -1316,7 +1328,7 @@ impl Runner {
         (a.usage.accepted_prediction_tokens, a.usage.rejected_prediction_tokens) = (came.accepted, came.rejected);
         self.vacate(sh, &mut a, if cancelled { Outcome::Cancelled } else { Outcome::Ok });
         a.usage.completion_tokens = a.emitted.len() as u32;
-        a.timings.decode = a.t_admit.elapsed().saturating_sub(a.timings.ttft);
+        a.timings.decode = a.tr.first_emit.map_or(Duration::ZERO, |first| first.elapsed());
         let (ending, done) = match reason {
             FinishReason::Stop => (Ending::Stop, DoneReason::Stop),
             FinishReason::Length => (Ending::Length, DoneReason::Length),

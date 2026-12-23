@@ -36,7 +36,7 @@ import tempfile
 import threading
 import time
 import traceback
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 MIB = 1 << 20
@@ -48,6 +48,7 @@ READY = 300  # until a server listens, as TimeoutStartSec of the unit
 SAVED = 180  # until an idle server has saved what is in its slots, at the rate it keeps to
 STUCK = 120  # until a request counts as lost
 GONE = 15  # a server that ends itself takes 12 s at most, and the first request may fail at the beginning of that
+KILLED = 60  # a process that was killed is gone long before that, unless a driver holds it
 
 # What a process may take that the plan does not name: stacks and heaps of its threads, buffers of connections.
 COMMITTED_SLACK = 256 * MIB
@@ -127,10 +128,12 @@ def spawn(command, env=None, **more):
 
 
 def end_children():
-    for child in CHILDREN:
-        if child.poll() is None:
-            child.kill()
-            child.wait()
+    """Kills what is left of them, and returns the process ids of those that are there all the same."""
+    left = [child for child in CHILDREN if child.poll() is None]
+    for child in left:
+        child.kill()
+    becomes(lambda: all(child.poll() is not None for child in left), KILLED)
+    return [child.pid for child in left if child.poll() is None]
 
 
 class Api:
@@ -203,20 +206,23 @@ class Server(Api):
         self.lines = []
         self.listening = threading.Event()
         self.started = time.monotonic()
+        log = open(out / f"server-{Server.count}.log", "w", encoding="utf-8")
         # Python ignores SIGXFSZ, and with restore_signals off so does the server: `Disk` needs that.
         self.process = spawn(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, encoding="utf-8", errors="replace", restore_signals=False)
-        self.reader = threading.Thread(target=self.read, args=(out / f"server-{Server.count}.log",), daemon=True)
+        self.reader = threading.Thread(target=self.read, args=(log,), daemon=True)
         self.reader.start()
 
-    def read(self, file):
-        with open(file, "w", encoding="utf-8") as log:
+    def read(self, log):
+        with suppress(OSError), log:
             for line in self.process.stderr:
                 self.lines.append(line.rstrip("\n"))
-                log.write(line)
-                log.flush()
                 if found := re.match(r"listening on (.+):(\d+)$", line):
                     self.address = (found[1], int(found[2]))
                     self.listening.set()
+                # Also without room for the log: a server that nobody reads any more stops at one of its next lines.
+                with suppress(OSError):
+                    log.write(line)
+                    log.flush()
         self.listening.set()
 
     def wait_ready(self):
@@ -252,7 +258,7 @@ class Server(Api):
         code = self.gone(limit)
         if code is None:
             self.process.kill()
-            self.process.wait()
+            self.gone(KILLED)
         took = time.monotonic() - began
         self.reader.join(10)
         return code, took
@@ -392,8 +398,12 @@ class Collector:
             threading.Thread(target=self.serve, daemon=True).start()
 
     def serve(self):
-        while True:
-            connection, _ = self.socket.accept()
+        while self.socket.fileno() >= 0:
+            try:
+                connection, _ = self.socket.accept()
+            except OSError:  # whoever called has left again, or there are too many open files
+                time.sleep(0.1)
+                continue
             threading.Thread(target=self.answer, args=(connection,), daemon=True).start()
 
     def answer(self, connection):
@@ -568,9 +578,9 @@ def steady(o, result, server, collector):
                 break
             result.say(what)
             act()
-        code = clients.wait(began + seconds + 180 - time.monotonic())
-    except subprocess.TimeoutExpired:
-        code = "none: it did not end"
+        # Not only for the clients: they go on to the end of their time when the server is gone.
+        until(began + seconds + 180)
+        code = "none: it did not end" if clients.poll() is None else clients.returncode
     finally:
         clients.kill()
         clients.wait()
@@ -757,6 +767,12 @@ def flag(flags, name):
     return None
 
 
+def on_one_disk(a, b):
+    """Whether they are on the same file system. What is not there yet will be on that of the directory above it."""
+    there = lambda path: next(p for p in (path, *path.parents) if p.exists())  # noqa: E731
+    return there(Path(a).resolve()).stat().st_dev == there(Path(b).resolve()).stat().st_dev
+
+
 def options():
     own, flags = sys.argv[1:], []
     if "--" in own:
@@ -781,9 +797,11 @@ def options():
     o.sparkplug = shutil.which(o.sparkplug or (built if built.exists() else "sparkplug"))
     if not o.sparkplug or not o.artifact.is_file():
         p.error("there is no such artifact" if o.sparkplug else "there is no sparkplug binary: name it with --sparkplug")
-    if o.disk and not os.path.ismount(o.disk):
+    if o.disk and (not os.path.ismount(o.disk) or on_one_disk(o.disk, "/")):
         p.error(f"--disk {o.disk}: not a file system of its own. The soak would fill the disk for everybody")
     try:
+        if o.disk and on_one_disk(o.disk, o.out or tempfile.gettempdir()):
+            p.error("--out: not on the file system of --disk. The soak fills it, and its logs would find no room")
         o.out = o.out or Path(tempfile.mkdtemp(prefix="sparkplug-soak-"))
         o.out.mkdir(parents=True, exist_ok=True)
     except OSError as e:
@@ -812,7 +830,10 @@ def run(o, result, collector, disk, servers):
         shutil.copy(beside, answers)
     else:
         recorder = spawn([*command, "--self-check-record"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
-        said = recorder.communicate()[1]
+        try:
+            said = recorder.communicate(timeout=READY)[1]
+        except subprocess.TimeoutExpired:
+            raise Stop(f"the answers for the self-check are not recorded after {READY} s") from None
         if recorder.returncode != 0:
             raise Stop(f"the answers for the self-check could not be recorded (exit code {recorder.returncode}):\n{said[-2000:]}")
     command += ["--host", "127.0.0.1", "--port", "0", "--log-level", "info", "--max-concurrency", str(o.clients)]
@@ -866,7 +887,8 @@ def main():
         code = e.code
         result.check("the soak came to its end", False, f"{e} came first")
     finally:
-        end_children()
+        for pid in end_children():
+            result.say(f"process {pid} was killed and is still there: a driver holds it")
         disk.relieved()
         for s in servers:
             s.reader.join(10)

@@ -140,7 +140,7 @@ pub struct GraphPolicy {
     /// `--max-concurrency`.
     pub max_concurrency: u32,
     pub precapture: Precapture,
-    /// `--allow-eager`: a default graph that cannot be captured runs eagerly instead of failing.
+    /// When set, a default graph that cannot be captured runs eagerly instead of failing.
     pub allow_eager: bool,
     /// The levers applied to every launch list.
     pub levers: Levers,

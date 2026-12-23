@@ -146,9 +146,9 @@ impl Eagle3Arch {
     }
 
     /// Checks that a drafter can have these dimensions: none is zero or more than a tensor's shape holds, the
-    /// weights they make fit in memory as FP32, so that no size or offset computed from them overflows, and
-    /// what the norms and the clamp divide by is a positive number. The taps are left to
-    /// [`Self::check_taps`]: a plain drafter has none.
+    /// weights they make fit in memory as FP32, so that no size or offset computed from them overflows, the
+    /// draft head has a token for every row, and what the norms and the clamp divide by is a positive number.
+    /// The taps are left to [`Self::check_taps`]: a plain drafter has none.
     pub fn check(&self) -> Result<(), String> {
         let ExpertGeom { n_mid, k_lat } = self.expert;
         let dims = [
@@ -173,6 +173,9 @@ impl Eagle3Arch {
         }
         if self.top_k > self.experts {
             return Err(format!("top_k is {} of {} experts", self.top_k, self.experts));
+        }
+        if self.shortlist > self.vocab {
+            return Err(format!("the draft head has {} rows for a vocabulary of {}", self.shortlist, self.vocab));
         }
         for (name, x) in [("eps", self.eps), ("routed_scale", self.routed_scale), ("clamp", self.clamp)] {
             if !(x.is_finite() && x > 0.0) {
@@ -263,6 +266,10 @@ mod tests {
             assert_eq!(why(&|a| a.n_layers = n), format!("n_layers is {n}"));
         }
         assert_eq!(why(&|a| a.top_k = a.experts + 1), "top_k is 9 of 8 experts");
+        for shortlist in [97, usize::MAX] {
+            assert_eq!(why(&|a| a.shortlist = shortlist), format!("the draft head has {shortlist} rows for a vocabulary of 96"));
+        }
+        assert_eq!(Eagle3Arch { shortlist: 96, ..Eagle3Arch::tiny() }.check(), Ok(()), "one that has them all");
         for x in [0.0, -1.0, f32::NAN, f32::INFINITY] {
             assert_eq!(why(&|a| a.eps = x), format!("eps is {x}"));
             assert_eq!(why(&|a| a.routed_scale = x), format!("routed_scale is {x}"));

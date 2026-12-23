@@ -861,7 +861,8 @@ impl TreeBuilder {
     /// Proposes the drafts of a block drafter: `levels[d]` are the candidates for the token `d + 1`
     /// positions after `parent`, each with its probability, most probable first and independent of
     /// which candidate came before. The `max_nodes` most probable combinations are added (best
-    /// first over the product, one child and one sibling per node taken); returns how many.
+    /// first over the product, one child and one sibling per node taken); returns how many. A token
+    /// that a level lists twice is one candidate, as likely as the first of the two.
     pub fn add_lattice(&mut self, parent: NodeId, levels: &[&[(TokenId, f32)]], max_nodes: usize, sources: Sources) -> usize {
         if levels.is_empty() || levels[0].is_empty() || parent.0 as usize >= self.nodes.len() {
             return 0;
@@ -881,6 +882,10 @@ impl TreeBuilder {
             if let Some(&(_, next)) = levels[level].get(alt + 1) {
                 tie += 1;
                 self.frontier.push(Entry { key: e.aux * unit(next), tie, a: e.a, b: e.b + 1, aux: e.aux });
+            }
+            // Proposed already, and by this level: what is behind it has been offered, too.
+            if self.children(node).any(|c| self.token(c) == token) && levels[level][..alt].iter().any(|before| before.0 == token) {
+                continue;
             }
             let Some(node) = self.add_child(node, token, conf, sources) else { continue };
             added += 1;
@@ -1545,6 +1550,29 @@ mod tests {
         assert_eq!((t.tokens(), t.parents()), (&[0, 0, 1, 1, 1, 69_000][..], &[NO_ROW, 0, 1, 0, 3, 0][..]));
         assert_eq!((t.conf(1), t.conf(2), t.conf(3), t.conf(4), t.conf(5)), (0.5, 1.0, 1.0 / 3.0, 1.0, 1.0 / 69_002.0));
         assert_eq!((b.token(far), t.sources(5)), (69_000, Sources::LOOKUP | Sources::DFLASH));
+    }
+
+    /// Gone through again, a token that a level lists twice would take the room of the drafts that are missing then.
+    #[test]
+    fn a_token_that_a_level_lists_twice_is_one_candidate() {
+        let twice: [&[(TokenId, f32)]; 2] = [&[(10, 0.5), (10, 0.4), (11, 0.1)], &[(20, 0.6), (21, 0.3), (20, 0.1)]];
+        let once: [&[(TokenId, f32)]; 2] = [&[(10, 0.5), (11, 0.1)], &[(20, 0.6), (21, 0.3)]];
+        for merge in [Merge::Max, Merge::NoisyOr] {
+            for most in 1..=8 {
+                // Another drafter's draft of the same token is another word for it, and still merged with it.
+                for other in [&[][..], &[(11, 0.2)], &[(10, 0.3), (20, 0.5)]] {
+                    let grown = |levels: &[&[(TokenId, f32)]]| {
+                        let (mut b, mut t) = (TreeBuilder::new(8).with_merge(merge), DraftTree::new(0));
+                        b.add_chain(b.root(), other, Sources::LOOKUP);
+                        let added = b.add_lattice(b.root(), levels, most, Sources::DFLASH);
+                        b.build_dynamic(63, 0.0, &mut t);
+                        (added, t)
+                    };
+                    let (added, tree) = grown(&twice);
+                    assert_eq!((added, &tree), (most.min(6), &grown(&once).1), "{merge:?}, {most} at most beside {other:?}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -106,7 +106,7 @@ impl fmt::Display for GraphError {
         match self {
             GraphError::Key(m) => write!(f, "no such step graph: {m}"),
             GraphError::DefaultCapture { key, reason } => {
-                write!(f, "the default step graph ({key}) could not be captured: {reason}; pass --allow-eager to run it launch by launch")
+                write!(f, "the default step graph ({key}) could not be captured: {reason}; set GraphPolicy::allow_eager to run it launch by launch")
             }
             GraphError::Unavailable { key, reason } => write!(f, "no program for step graph {key}: {reason}"),
             GraphError::Arch(e) => write!(f, "{e}"),

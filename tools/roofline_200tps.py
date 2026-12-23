@@ -32,6 +32,17 @@ M1_HEAD_S = 2.078e-3  # K13 in the kernel profile
 M1_K04_MAC_RATE = 3.5e13  # K04 over a prefill pass: "35 T MAC/s of the 61 the tensor core gives"
 
 
+def same(got, want):
+    """What the tool checks, it checks however it is run: `python3 -O` leaves every `assert` out, and --check would pass."""
+    if got != want:
+        raise AssertionError(f"{got}, the documents have {want}")
+
+
+def near(got, want, tol):
+    if not abs(got - want) <= tol:
+        raise AssertionError(f"{got}, the documents have {want}")
+
+
 def up(x, a):
     return (x + a - 1) // a * a
 
@@ -75,9 +86,9 @@ HYBRID_175 = (TRELLIS[3] + TRELLIS[4]) // 2  # half the routed-expert traffic at
 MAC_ROW = 4_875_221_729  # multiply-accumulates per row, CUDA_KERNELS.md §5 [TOOL]
 MAC_RATE = 1.60e13  # the baseline's average over a prefill pass, CUDA_KERNELS.md §5 [ESTIMATE]
 
-assert (DENSE_TRUNK, Q2, HEAD_FULL) == (2_204_368_896, 251_658_240, 465_567_744)
-assert (W25_EXPERT, MXFP4_EXPERT, DRAFT_FIXED, GDP_STATE) == (1_769_472, 3_342_336, 143_044_608, L2_BYTES)
-assert TRELLIS[4] == 1_631_744
+same((DENSE_TRUNK, Q2, HEAD_FULL), (2_204_368_896, 251_658_240, 465_567_744))
+same((W25_EXPERT, MXFP4_EXPERT, DRAFT_FIXED, GDP_STATE), (1_769_472, 3_342_336, 143_044_608, L2_BYTES))
+same(TRELLIS[4], 1_631_744)
 
 # Tokens per step of the baseline at K = 2 (SPEC.md §3.3): 57.14% acceptance in the step model, 52.71% live.
 A2, A2_LIVE = 2.143, 2.054
@@ -240,16 +251,12 @@ EVERY_LEVER = replace(V2_STACK, expert=HYBRID_175, dead=DEAD_UNITS, pinned=int(0
 STACKS = [("as specified", AS_SPECIFIED), ("L1–L4", LOSSLESS), ("+ L6, exl3-2.0, L8 at 3.5 bits", V2_STACK), ("+ hybrid 1.75 bits, dead units, L2 cache pin", EVERY_LEVER)]
 
 
-def near(got, want, tol):
-    assert abs(got - want) <= tol, (got, want)
-
-
 def check():
     """The figures SPEC.md §4, CUDA_KERNELS.md §4, ADR-009, ADR-010 and V2_IDEAS.md §3.6 and §5.3 publish."""
     a2, a2_live = A2, A2_LIVE
     k2, k0 = Cfg(), Cfg(k=0, full_head=True)
     near(streamed(k2) / MB, 4049.7, 0.05)
-    assert (launches(k2), launches(k0), launches(LOSSLESS)) == (526, 481, 450)
+    same((launches(k2), launches(k0), launches(LOSSLESS)), (526, 481, 450))
     for bw, ms, tps in ((PRACTICAL, 19.31, 111.0), (PEAK, 16.15, 132.7), (CONSERVATIVE, 21.56, 99.4)):
         near(step_s(k2, bw) * 1e3, ms, 0.006)
         near(a2 / step_s(k2, bw), tps, 0.06)
@@ -303,6 +310,10 @@ def f2(x):
     return f"{x:,.2f}"
 
 
+def p3(p):
+    return "—" if p is None else f"{p:.3f}"
+
+
 def best_chain(base, first, later, tp, drafter="chain", kmax=15, roofline=False):
     """The k that maximises tok/s for an acceptance model, with the tok/s and the mean_a it gives.
     kmax = 15 is a window of 16 rows: two 8-row activation operands (CUDA_KERNELS.md §2).
@@ -325,6 +336,7 @@ def main():
     ap.add_argument("--check", action="store_true", help="run the self-checks and print nothing else")
     args = ap.parse_args()
     check()
+    SECTION[0] = 0
     if args.check:
         print("roofline_200tps: self-checks passed")
         return
@@ -568,8 +580,10 @@ def main():
     )
 
     def constant_p(tau, k):
-        """The constant per-position acceptance of a chain of k drafts whose mean_a is tau."""
+        """The constant per-position acceptance of a chain of k drafts whose mean_a is tau, None if no chain of k has it."""
         lo, hi = 0.0, 1.0
+        if tau > 1 + k:
+            return None
         for _ in range(60):
             mid = (lo + hi) / 2
             lo, hi = (mid, hi) if mean_a(k, mid, mid) < tau else (lo, mid)
@@ -583,7 +597,7 @@ def main():
         ("DFlash, Qwen3-8B, MT-Bench (same table)", 4.24, "one-pass", 15),
         ("DFlash, Qwen3-Coder-30B-A3B, LiveCodeBench (same paper, Table 3)", 6.42, "one-pass", 15),
     ):
-        cells = [name, f2(tau), drafter, k, f"{constant_p(tau, k):.3f}"]
+        cells = [name, f2(tau), drafter, k, p3(constant_p(tau, k))]
         for ctx in (CTX, 32768):
             cells.append(f1(tau / LLAMA_8B.step_s(ctx, drafter, k)))
         cells.append(f1(tau / LLAMA_8B.step_s(CTX, drafter, k, tp=2)))
@@ -613,7 +627,8 @@ def main():
             rank_trunk = (trunk(c) - both) / 2 + both
             stream_us, fixed_us = rank_trunk / bw / 40 * 1e6, (n * LAUNCH_S + 100 * 9.7e-6 + (72 * c.m * 12288 + 28 * c.m * 3072) / (98e9 / 8)) / 40 * 1e6
         per_rank = trunk(c) / 40 if tp == 1 else rank_trunk / 40
-        rows.append((name, f"{bw / 1e9:.0f}", f1(trunk(c) / 40 / MB), f1(stream_us), f1(fixed_us), f1(stream_us + fixed_us), f1((300 - fixed_us) * 1e-6 * bw / MB * (1 if tp == 1 else 2)), f1(per_rank / 300e-6 / 1e9)))
+        fit = (300 - fixed_us) * 1e-6 * bw  # what a rank streams in the time that is left; a block has what both read only once
+        rows.append((name, f"{bw / 1e9:.0f}", f1(trunk(c) / 40 / MB), f1(stream_us), f1(fixed_us), f1(stream_us + fixed_us), f1((fit if tp == 1 else 2 * fit - both / 40) / MB), f1(per_rank / 300e-6 / 1e9)))
     table(
         "The trunk per block (mean over 40 blocks) against 300 µs",
         ["Configuration", "GB/s", "MB per block", "Streaming µs", "Launches and exchanges µs", "µs per block", "MB per block that fit in 300 µs", "GB/s a rank needs for 300 µs with no residual at all"],
@@ -651,12 +666,9 @@ def main():
     tp_k2, tp_k3 = tp2_step_s(low), tp2_step_s(replace(low, k=3))
     tp_stream = tp2_rank_bytes(replace(low, k=3)) / PRACTICAL
 
-    def needed(base, tp, drafter, scale):
-        lo, hi = 0.0, 0.999
-        for _ in range(40):
-            mid = (lo + hi) / 2
-            lo, hi = (lo, mid) if best_chain(replace(base, draft_scale=scale), mid, mid, tp, drafter)[1] >= TARGET else (mid, hi)
-        return hi
+    def needed(scale):
+        got = acceptance_needed(replace(low, draft_scale=scale), 1, "one-pass")
+        return p3(got and got[0])
 
     screen6 = replace(low, k=6)
     lines = [
@@ -668,7 +680,7 @@ def main():
         f"mean_a of an endless chain of the shipped drafter: {1 + LIVE[0] / (1 - LIVE[1]):.2f} live, {1 + BENCH[0] / (1 - BENCH[1]):.2f} bench",
         f"path probability of the shipped drafter's drafts, live: {LIVE[0]:.2f} and {LIVE[0] * LIVE[1]:.2f}",
         f"one MTP pass: {parts(replace(k2, k=1))['drafter'] / MB:.1f} MB as specified, {parts(replace(low, k=1))['drafter'] / MB:.1f} MB with levers L1 and L2",
-        f"per-position acceptance a one-pass drafter needs on one Spark with L1–L4 at 1, 2 and 3 times its bytes: {needed(low, 1, 'one-pass', 1):.3f}, {needed(low, 1, 'one-pass', 2):.3f}, {needed(low, 1, 'one-pass', 3):.3f}",
+        f"per-position acceptance a one-pass drafter needs on one Spark with L1–L4 at 1, 2 and 3 times its bytes: {needed(1)}, {needed(2)}, {needed(3)}",
         f"the screen of the LM head at half its bytes: −{Q2 / 2 / MB:.1f} MB, {t_low / (t_low - Q2 / 2 / PRACTICAL) - 1:+.1%} at K = 2, {step_s(screen6) / (step_s(screen6) - Q2 / 2 / PRACTICAL) - 1:+.1%} at K = 6; with no screen at all {t_low / (t_low - Q2 / PRACTICAL) - 1:+.1%}",
         f"a draft shortlist of 16,384 rows instead of 44,800, screened: −{(DRAFT_HEAD - L1_PASS) * (1 - 16384 / 44800) / MB:.1f} MB per pass",
         f"step residual against bytes ÷ 233 GB/s: {(step_s(k2) - streamed(k2) / DRAM) / step_s(k2):.1%} of the K = 2 step as specified, {(t_low - streamed(low) / DRAM) / t_low:.1%} with L1–L4 ({(t_low - streamed(low) / DRAM) * 1e3:.2f} ms); effective bandwidth {streamed(k2) / step_s(k2) / 1e9:.1f} and {streamed(low) / t_low / 1e9:.1f} GB/s; at a bandwidth of 200 GB/s {streamed(low) / step_s(low, CONSERVATIVE) / 1e9:.1f}",
@@ -681,7 +693,7 @@ def main():
         f"routed experts a three-row window reads: {28 * distinct(3):.0f}; a block at trellis 1.5 instead of 2.0 bits saves {(TRELLIS[4] - TRELLIS[3]) * distinct(3) / MB:.2f} MB per step; hybrid against exl3-2.0: −{(TRELLIS[4] - HYBRID_175) * 28 * distinct(3) / MB:.1f} MB",
         f"the L2 cache: {streamed(low) / L2_BYTES:.0f} of them in a K = 2 step; it holds {L2_BYTES / W25_EXPERT:.1f} routed experts or {L2_BYTES / GATE:.0f} router gates; six gates are {6 * GATE / MB:.1f} MB, {6 * GATE / PRACTICAL * 1e3:.2f} ms",
         f"every routed expert of every latent MoE, read densely: {28 * EXPERTS * W25_EXPERT / 1e9:.1f} GB per step, {28 * EXPERTS * W25_EXPERT / PRACTICAL * 1e3:.0f} ms at 225 GB/s [ROOFLINE]",
-        f"a dense model of Llama-3.1-8B's size, one-pass drafter, K = 12: mean_a {TARGET * LLAMA_8B.step_s(CTX, 'one-pass', 12):.2f}, a constant p of {constant_p(TARGET * LLAMA_8B.step_s(CTX, 'one-pass', 12), 12):.3f}",
+        f"a dense model of Llama-3.1-8B's size, one-pass drafter, K = 12: mean_a {TARGET * LLAMA_8B.step_s(CTX, 'one-pass', 12):.2f}, a constant p of {p3(constant_p(TARGET * LLAMA_8B.step_s(CTX, 'one-pass', 12), 12))}",
     ]
     for line in lines:
         print(f"- {line}")

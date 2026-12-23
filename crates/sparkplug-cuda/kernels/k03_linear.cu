@@ -862,7 +862,7 @@ __global__ void __launch_bounds__(kGemmW * 32, 1) k_linear_gemm(LinP p) {
       uint32_t* dst = xs + ((r >> 3) * kGemmSteps * 32u + (lane >> 3) * 32u + (r & 7u) * 4u + (lane & 3u)) * 2u + ((lane >> 2) & 1u);
       uint32_t v[kGemmKW / 64u];
 #pragma unroll
-      for (int c = 0; c < (int)(kGemmKW / 64u); c++) v[c] = (in && c * 64u + 2u * lane < kw) ? __ldg(xr + c * 32) : 0u;
+      for (int c = 0; c < (int)(kGemmKW / 64u); c++) v[c] = (in && c * 64u + 2u * lane < kw) ? xr[c * 32] : 0u;
 #pragma unroll
       for (int c = 0; c < (int)(kGemmKW / 64u); c++) dst[c * 256] = v[c];
     }
@@ -1050,6 +1050,13 @@ SpkStatus launch_bf16(SpkRt* rt, LinP p, bool commit) {
   return SPK_OK;
 }
 
+/* The kernels that walk tiles read codes by 8 bytes, and activations, addends and outputs by pairs. */
+SpkStatus tiles_aligned(SpkRt* rt, const LinP& p, const char* what) {
+  SPK_REQUIRE(rt, (((uintptr_t)p.w | p.stride) & 7u) == 0 && (((uintptr_t)p.x | (uintptr_t)p.add) & 3u) == 0 &&
+              ((uintptr_t)p.y & (p.epilogue == SPK_EPI_F32 ? 7u : 3u)) == 0, "%s: a tile must be 8-byte aligned, every other buffer to a pair of its elements", what);
+  return SPK_OK;
+}
+
 }  // namespace
 
 SpkStatus spk_linear_launch(SpkRt* rt, const SpkLinearArgs* a, const char* what, bool steps) {
@@ -1067,16 +1074,19 @@ SpkStatus spk_linear_launch(SpkRt* rt, const SpkLinearArgs* a, const char* what,
   switch (w.format) {
     case SPK_FMT_INT4G32_T16:
       SPK_REQUIRE(rt, w.n % 16u == 0 && w.k % 32u == 0 && w.stride_bytes >= (uint64_t)(w.k / 32u) * 296u, "%s: malformed INT4G32_T16 [%u, %u]", what, w.n, w.k);
+      SPK_TRY(tiles_aligned(rt, p, what));
       if (steps && !commit && spk_linear_batch_takes(a)) return spk_linear_batch(rt, a, first);
       return launch_tiles<W_INT4>(rt, p, a->ksplit, commit, steps);
     case SPK_FMT_MXFP8_T16:
       SPK_REQUIRE(rt, w.n % 16u == 0 && w.k % 32u == 0 && w.stride_bytes >= (uint64_t)(w.k / 32u) * 528u, "%s: malformed MXFP8_T16 [%u, %u]", what, w.n, w.k);
+      SPK_TRY(tiles_aligned(rt, p, what));
       if (steps && !commit && spk_linear_batch_takes(a)) return spk_linear_batch(rt, a, first);
       return launch_tiles<W_MXFP8>(rt, p, a->ksplit, commit, steps);
     case SPK_FMT_RAW_BF16:
       /* More than 8 rows: the tensor-core GEMM over 16-row "tiles" (the router gate in prefill). */
       if (!commit && !steps && a->rows > 8u && w.n % 16u == 0 && w.k % 32u == 0) {
         p.stride = 32ull * w.k;
+        SPK_TRY(tiles_aligned(rt, p, what));
         return launch_tiles<W_BF16>(rt, p, a->ksplit, commit, steps);
       }
       return launch_bf16(rt, p, commit);

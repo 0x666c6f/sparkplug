@@ -151,8 +151,7 @@ def _describe(out: Pieces, tools: Sequence[Mapping[str, Any]]) -> None:
         "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
     )
     for tool in tools:
-        whole = tool.get("type") == "function" and "function" in tool
-        out.text(dumps(tool if whole else {"type": "function", "function": tool.get("function", tool)}))
+        out.text(dumps(tool if "type" in tool else {"type": "function", "function": tool["function"]}))
         out.text("\n")
     out.text("</tools>\n\nIf you choose to call a function, use exactly this format:\n")
     out.control("<tool_call>")

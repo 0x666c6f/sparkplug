@@ -1,8 +1,10 @@
 //! The directory with the last bundles.
 mod common;
 
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
@@ -90,6 +92,17 @@ fn the_newest_five_stay() {
     assert_eq!(names(&shelf.dir), [name(2000)]);
 }
 
+/// By its name the second one comes before the first: `-` is less than `.`.
+#[test]
+fn of_two_in_one_millisecond_the_first_goes_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let shelf = Shelf { dir: dir.path().into(), keep: 2 };
+    let put = |ms: u64| shelf.put(vec![part("a", "b")], &at(ms), &Redactor::new(), soon()).unwrap();
+    let [first, second, next] = [1006, 1006, 1007].map(put);
+    assert_eq!(names(dir.path()).into_iter().map(|n| dir.path().join(n)).collect::<Vec<_>>(), [second, next]);
+    assert!(!first.exists());
+}
+
 /// A fault and a person who asks, or two servers with one directory, in the same millisecond.
 #[test]
 fn those_that_come_at_once_are_all_kept() {
@@ -126,4 +139,62 @@ fn files_of_others_stay_and_what_was_cut_off_goes() {
     Shelf::new(dir.path()).put(vec![part("a", "b")], &at(9), &Redactor::new(), soon()).unwrap();
     // The second one may still be written by another server.
     assert_eq!(names(dir.path()), [".sparkplug-bundle-2-0", "notes.txt", &at(9).file_name(), "sparkplug-bundle-mine.zip"]);
+}
+
+/// Somebody may keep a bundle for longer under a name of their own, open one in an editor, or fetch one from another machine.
+#[test]
+fn what_only_looks_like_a_bundle_neither_goes_nor_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mine = [
+        ".sparkplug-bundle-19700101T000000.001Z-6d795e7.tar.gz.swp",
+        ".sparkplug-bundle-notes",
+        "sparkplug-bundle-19700101T000000.001Z-6d795e7-before.tar.gz",
+        "sparkplug-bundle-before-the-update.tar.gz",
+    ];
+    for name in mine {
+        File::create(dir.path().join(name)).unwrap().set_modified(SystemTime::UNIX_EPOCH).unwrap();
+    }
+    std::fs::create_dir(dir.path().join("sparkplug-bundle-unpacked.tar.gz")).unwrap();
+    // One whose name is no text.
+    let odd = dir.path().join(OsStr::from_bytes(b"sparkplug-bundle-19700101T000000.001Z-\xff.tar.gz"));
+    File::create(&odd).unwrap();
+    let shelf = Shelf { dir: dir.path().into(), keep: 2 };
+    let put = |ms: u64| shelf.put(vec![part("a", "b")], &at(ms), &Redactor::new(), soon()).unwrap();
+    for ms in 1000..1004 {
+        put(ms);
+    }
+    let mut expected: Vec<String> =
+        mine.iter().map(|n| n.to_string()).chain(["sparkplug-bundle-unpacked.tar.gz".into()]).chain([1002, 1003].map(|ms| at(ms).file_name())).collect();
+    expected.sort();
+    std::fs::remove_file(odd).expect("it is still there");
+    assert_eq!(names(dir.path()), expected);
+}
+
+/// A machine that had the wrong time while its server was killed.
+#[test]
+fn a_file_from_the_future_is_forgotten_as_well() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = SystemTime::now();
+    for (name, ahead) in [(".sparkplug-bundle-3-1-0", 86_400), (".sparkplug-bundle-4-1-0", 20)] {
+        File::create(dir.path().join(name)).unwrap().set_modified(now + Duration::from_secs(ahead)).unwrap();
+    }
+    Shelf::new(dir.path()).put(vec![part("a", "b")], &at(9), &Redactor::new(), soon()).unwrap();
+    // The other may have been written a moment ago, when the clock was a little ahead.
+    assert_eq!(names(dir.path()), [".sparkplug-bundle-4-1-0", &at(9).file_name()]);
+}
+
+/// A directory in which files can be made and not listed, and one that cannot be made at all. Root may do both.
+#[test]
+fn a_directory_with_few_rights_does_no_harm() {
+    let dir = tempfile::tempdir().unwrap();
+    let rights = |path: &Path, mode: u32| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    let put = |dir: &Path| Shelf::new(dir).put(vec![part("a", "b")], &at(9), &Redactor::new(), soon());
+    rights(dir.path(), 0o300);
+    let path = put(dir.path());
+    rights(dir.path(), 0o500);
+    let below = put(&dir.path().join("bundles"));
+    let root = File::create(dir.path().join("x")).is_ok();
+    rights(dir.path(), 0o700);
+    assert_eq!(path.map(|p| read(File::open(p).unwrap()).unwrap().parts().count()), Some(1));
+    assert_eq!(below.is_some(), root);
 }

@@ -7,11 +7,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axum::routing::get;
 use common::*;
 use sparkplug_core::engine::request::{TokenLogprobs, Usage};
 use sparkplug_core::engine::{Event, FinishReason, Timings};
 use sparkplug_core::ids::TokenId;
-use sparkplug_server::{Outcome, ServerConfig};
+use sparkplug_server::{serve_with, Outcome, ServerConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::Sender;
@@ -485,11 +486,156 @@ async fn answered_with_half_a_request(stream: bool, at_once: bool) {
     assert!(talk(&rig, feed, 3, Arc::default()).await, "{what}");
     let (mut answer, since) = (vec![], Instant::now());
     read_until(&mut s, &mut answer, if stream { "[DONE]" } else { "000002 " }).await;
-    if stream && !at_once {
+    if !at_once {
         rest(&mut s).await;
         assert!(since.elapsed() >= PATIENCE, "{what}: {:?}", since.elapsed());
     }
     let _ = stop.send(());
     tokio::time::timeout(Duration::from_secs(10), server).await.expect(&what).unwrap().unwrap();
     rest(&mut s).await;
+}
+
+const KEY: &str = "Authorization: Bearer s3cret\r\n";
+
+/// Requests that are answered whatever is in their bodies, which nobody reads: the path, the key, the status.
+const UNREAD: [(&str, &str, u16); 4] = [(CHAT, "", 401), ("/v1/embeddings", "", 404), ("/v1/models", KEY, 405), ("/selfcheck", KEY, 404)];
+
+/// Most clients send all of a request before they look for an answer. If nobody wants the body they still find out
+/// why, and not only that the connection was broken under them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_reaches_a_client_that_is_still_sending() {
+    let rig = scripted(ServerConfig { api_key: Some("s3cret".into()), max_body_bytes: 64 << 10, ..server_config() });
+    let (addr, stop, server) = serve_rig(&rig).await;
+    // More than the kernel takes on both sides together.
+    let long = vec![b'x'; 16 << 20];
+    for (path, key, status) in UNREAD.into_iter().chain([(CHAT, KEY, 413)]) {
+        for size in [format!("Content-Length: {}\r\n\r\n", long.len()), format!("Transfer-Encoding: chunked\r\n\r\n{:x}\r\n", long.len())] {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all((head(path) + key + &size).as_bytes()).await.unwrap();
+            let sent = tokio::time::timeout(STUCK, s.write_all(&long)).await.expect("nobody takes it");
+            sent.unwrap_or_else(|e| panic!("{path} {status}, {size:?}: {e}"));
+            let answer = rest(&mut s).await;
+            let (head, body) = answer.split_once("\r\n\r\n").unwrap_or_else(|| panic!("{path} {status}, {size:?}: {answer:?}"));
+            assert!(head.starts_with(&format!("HTTP/1.1 {status} ")) && head.contains("\r\nconnection: close"), "{path}, {size:?}: {head}");
+            assert!(serde_json::from_str::<serde_json::Value>(body).unwrap()["error"]["code"].is_string(), "{body}");
+        }
+    }
+    // Nor does anybody read on behind a head that is none, or that has too many lines.
+    let lines: String = (0..101).map(|i| format!("x-{i}: 1\r\n")).collect();
+    for (wrong, status) in [("Content-Length: x\r\n".to_owned(), 400), (lines, 431)] {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all((head(CHAT) + &wrong + "\r\n").as_bytes()).await.unwrap();
+        let sent = tokio::time::timeout(STUCK, s.write_all(&long)).await.expect("nobody takes it");
+        sent.unwrap_or_else(|e| panic!("{status}: {e}"));
+        let answer = rest(&mut s).await;
+        assert!(answer.starts_with(&format!("HTTP/1.1 {status} ")) && answer.contains("\r\nconnection: close"), "{answer}");
+    }
+    let _ = stop.send(());
+    server.await.unwrap().unwrap();
+}
+
+/// Another request can follow one whose body nobody has read, if all of that is there. If not, the connection ends
+/// with the answer, and the answer says so: a client that keeps it for its next request would lose that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_says_when_no_other_can_follow() {
+    let rig = scripted(ServerConfig { api_key: Some("s3cret".into()), ..server_config() });
+    let (addr, stop, server) = serve_rig(&rig).await;
+    let ask = |sent: String| async move {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(sent.as_bytes()).await.unwrap();
+        rest(&mut s).await
+    };
+    for (path, key, status) in UNREAD {
+        let status = format!("HTTP/1.1 {status} ");
+        let answers = ask(head(path) + key + "Content-Length: 2\r\n\r\n{}GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await;
+        let first = answers.split("\r\n\r\n").next().unwrap();
+        assert!(first.starts_with(&status) && !first.contains("connection:") && answers.contains("HTTP/1.1 200 "), "{path}: {answers}");
+        // One that asks whether it may send its body is not told to.
+        for sent in [
+            "Content-Length: 2\r\n\r\n",
+            "Content-Length: 2\r\n\r\n{",
+            "Content-Length: 2\r\nExpect: 100-continue\r\n\r\n",
+            "Transfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n",
+        ] {
+            let answer = ask(head(path) + key + sent).await;
+            assert!(answer.starts_with(&status) && answer.contains("\r\nconnection: close\r\n"), "{path}, {sent:?}: {answer}");
+            assert_eq!(answer.matches("HTTP/1.1 ").count(), 1, "{path}, {sent:?}: {answer}");
+        }
+    }
+    // What is no body is read as far as it goes. Nobody knows where the next request would begin.
+    for broken in ["x\r\n", "2\r\n{}{}\r\n", "fffffffffffffffff\r\n{}"] {
+        let answer = ask(head("/tokenize") + KEY + "Transfer-Encoding: chunked\r\n\r\n" + broken).await;
+        assert!(answer.starts_with("HTTP/1.1 400 ") && answer.contains("\r\nconnection: close\r\n"), "{broken:?}: {answer}");
+        assert!(answer.contains("the body cannot be read: "), "{broken:?}: {answer}");
+    }
+    let _ = stop.send(());
+    server.await.unwrap().unwrap();
+}
+
+/// Of a message that says in two ways how long it is, or in one that not everybody understands, a proxy may believe
+/// something else than the server. Then what the server finds behind it can be a part of it that was made to look like
+/// a request, and is not answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_follows_a_body_of_doubtful_length_is_no_request() {
+    let rig = scripted(server_config());
+    let (addr, stop, server) = serve_rig(&rig).await;
+    let (whole, chunks) = (r#"{"prompt": "a"}"#, "f\r\n{\"prompt\": \"a\"}\r\n0\r\n\r\n");
+    let cases = [
+        ("Content-Length: 25\r\nTransfer-Encoding: chunked", chunks),
+        ("Transfer-Encoding: chunked\r\nContent-Length: 25", chunks),
+        ("Content-Length: 5\r\nTransfer-Encoding: chunked", "0\r\n\r\n"),
+        ("Content-Length: 15\r\nContent-Length: 1", whole),
+        ("Content-Length: 15, 1", whole),
+        ("Content-Length: +15", whole),
+        ("Transfer-Encoding: chunked, identity", chunks),
+        ("Transfer-Encoding: xchunked", chunks),
+        ("Transfer-Encoding : chunked", chunks),
+        ("Transfer-Encoding:\r\n chunked", chunks),
+    ];
+    for (length, body) in cases {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let sent = format!("{}{length}\r\n\r\n{body}GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n", head("/tokenize"));
+        s.write_all(sent.as_bytes()).await.unwrap();
+        // It comes to an end by itself.
+        let answer = rest(&mut s).await;
+        assert!(answer.matches("HTTP/1.1 ").count() == 1 && answer.contains("\r\nconnection: close\r\n"), "{length:?}: {answer}");
+        assert!(["HTTP/1.1 200 ", "HTTP/1.1 400 "].iter().any(|status| answer.starts_with(status)), "{length:?}: {answer}");
+    }
+    let _ = stop.send(());
+    server.await.unwrap().unwrap();
+}
+
+/// Whoever has sent all of its request has nothing more to say, however long the answer takes: also that of a route
+/// which the program around the server has added, and also while the server stops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn whoever_waits_for_an_answer_is_not_given_up() {
+    const PATIENCE: Duration = Duration::from_millis(300);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    // Longer than a server that stops waits for the rest of a request, too.
+    let slow = get(move || async move {
+        count.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(5 * PATIENCE).await;
+        "at last"
+    });
+    let rig = scripted(ServerConfig { client_timeout: Some(PATIENCE), ..server_config() });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(serve_with(listener, rig.state.clone(), axum::Router::new().route("/slow", slow), async move {
+        let _ = stopped.await;
+    }));
+    let ask = || async move {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"GET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").await.unwrap();
+        rest(&mut s).await
+    };
+    let answer = ask().await;
+    assert!(answer.starts_with("HTTP/1.1 200 ") && answer.ends_with("at last"), "{answer:?}");
+    let last = tokio::spawn(ask());
+    until("it is asked again", || asked.load(Ordering::SeqCst) == 2).await;
+    let _ = stop.send(());
+    let answer = last.await.unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200 ") && answer.ends_with("at last"), "while the server stops: {answer:?}");
+    server.await.unwrap().unwrap();
 }

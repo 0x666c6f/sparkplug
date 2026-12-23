@@ -22,6 +22,7 @@
 use sparkplug_core::layouts::ExpertGeom;
 use sparkplug_core::numerics::{e2m1_to_f32, e8m0_to_f32};
 use sparkplug_core::weights::{TensorDesc, TensorFormat};
+use sparkplug_format::checksum::crc32c;
 use sparkplug_format::FormatError;
 
 use crate::error::{RecordFault, S2Error};
@@ -221,10 +222,12 @@ pub(crate) fn check_record(lay: &Layout, rec: &[u8]) -> Result<PackStats, Record
         }
         st.w2_fallback += (want == W2_FALLBACK) as u64;
     }
-    match rec[end..].iter().position(|&b| b != 0) {
-        Some(i) => Err(RecordFault::Padding { at: end + i, got: rec[end + i] }),
-        None => Ok(st),
+    // All of it at once, which the compiler vectorizes. The search for the first byte that is not zero it does not.
+    if rec[end..].iter().fold(0, |any, &b| any | b) != 0 {
+        let at = (end..rec.len()).find(|&at| rec[at] != 0).expect("a byte is not zero");
+        return Err(RecordFault::Padding { at, got: rec[at] });
     }
+    Ok(st)
 }
 
 /// The exponent planes `(S1, S2)` as a kernel decoding through the S2 region sees them: from the
@@ -329,20 +332,35 @@ pub fn validate_desc(d: &TensorDesc) -> Result<Layout, FormatError> {
     check_desc(d, TensorFormat::Mxfp4S2).map_err(|e| e.in_tensor(&d.name))
 }
 
+/// Holds `bytes` to the checksum that `d` has for them. Nothing can once there is a tensor of the other format, which has
+/// one of its own: an `MXFP4` record shows no damage by itself, and one of `MXFP4_S2` only that to its exponents, which it
+/// has twice. 0 is no checksum: a descriptor has it until its tensor is in a file.
+fn check_crc(d: &TensorDesc, bytes: &[u8]) -> Result<(), FormatError> {
+    if d.crc32c == 0 {
+        return Ok(());
+    }
+    match crc32c(bytes) {
+        got if got == d.crc32c => Ok(()),
+        got => Err(FormatError::Checksum(format!("{}: the CRC32C of its bytes is {got:#010x}, its descriptor has {:#010x}", d.name, d.crc32c))),
+    }
+}
+
 /// An `MXFP4` expert tensor (descriptor and bytes) as `MXFP4_S2`: same name, role, layer, shape,
 /// flags; new format, stride, size and `aux`. Requantizes nothing.
 ///
 /// Who places the tensor in a file fills in the rest, as `ImageBuilder` does: `crc32c` is 0, and `offset` and
 /// `section_index` still say where the old one was.
 ///
-/// Refuses a descriptor that is not the one `MXFP4` has for its shape. The new one describes the planes where `MXFP4`
-/// has them, so what was wrong about the old one could not be seen any more.
+/// Refuses a descriptor that is not the one `MXFP4` has for its shape, and bytes that do not have its checksum. The new one
+/// describes the planes where `MXFP4` has them and gets a checksum of its own, so what was wrong about the old one could
+/// not be seen any more.
 pub fn transcode(d: &TensorDesc, bytes: &[u8]) -> Result<(TensorDesc, Vec<u8>, PackStats), FormatError> {
     let lay = check_desc(d, TensorFormat::Mxfp4).map_err(|e| e.in_tensor(&d.name))?;
     let experts = d.shape[0] as u64;
     if bytes.len() as u64 != d.bytes {
         return Err(FormatError::Invalid(format!("{}: MXFP4 tensor of {} bytes for {experts} records", d.name, bytes.len())));
     }
+    check_crc(d, bytes)?;
     let mut out = Vec::with_capacity((experts * lay.record_bytes) as usize);
     let mut st = PackStats::default();
     for rec in bytes.chunks(lay.mxfp4_bytes as usize) {
@@ -358,7 +376,7 @@ pub fn transcode(d: &TensorDesc, bytes: &[u8]) -> Result<(TensorDesc, Vec<u8>, P
 }
 
 /// The inverse of [`transcode`]: the `MXFP4` tensor inside an `MXFP4_S2` one, after checking every
-/// record's S2 region. The descriptor lacks what that of [`transcode`] lacks.
+/// record's S2 region, and then the checksum. The descriptor lacks what that of [`transcode`] lacks.
 pub fn to_mxfp4(d: &TensorDesc, bytes: &[u8]) -> Result<(TensorDesc, Vec<u8>, PackStats), FormatError> {
     let tensor = S2Tensor::open(d, bytes).map_err(|err| err.in_tensor(&d.name))?;
     let size = tensor.layout().mxfp4_bytes as usize;
@@ -369,6 +387,8 @@ pub fn to_mxfp4(d: &TensorDesc, bytes: &[u8]) -> Result<(TensorDesc, Vec<u8>, Pa
         st.add(found);
         out.extend_from_slice(&rec[..size]);
     }
+    // Last, because a damaged record can say which row it is.
+    check_crc(d, bytes)?;
     let mut nd = d.clone();
     nd.format = TensorFormat::Mxfp4 as u16;
     nd.stride_bytes = size as u64;

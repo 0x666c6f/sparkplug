@@ -42,19 +42,20 @@ impl Counts {
         }
     }
 
-    fn total(&self) -> u64 {
-        self.routes.iter().sum()
+    /// Not in whole numbers: of those 64 bits may be too few for the sum.
+    fn total(&self) -> f64 {
+        self.routes.iter().map(|&n| n as f64).sum()
     }
 
     /// Routes of each expert against the mean of the block. Ten and more: overloaded.
     pub fn load(&self) -> Vec<f64> {
-        let mean = self.total() as f64 / self.routes.len().max(1) as f64;
+        let mean = self.total() / self.routes.len().max(1) as f64;
         self.routes.iter().map(|&n| if mean > 0.0 { n as f64 / mean } else { 0.0 }).collect()
     }
 
     /// As many equally likely experts would be as hard to guess: e^H of their shares. 0 without routes.
     pub fn effective(&self) -> f64 {
-        let total = self.total() as f64;
+        let total = self.total();
         if total == 0.0 {
             return 0.0;
         }
@@ -71,7 +72,7 @@ impl Counts {
     pub fn coverage(&self, share: f64) -> usize {
         let mut sorted = self.routes.clone();
         sorted.sort_unstable_by(|a, b| b.cmp(a));
-        let (want, mut sum) = (share * self.total() as f64, 0.0);
+        let (want, mut sum) = (share * self.total(), 0.0);
         let mut enough = 0;
         while sum < want && enough < sorted.len() {
             sum += sorted[enough] as f64;
@@ -89,7 +90,7 @@ impl Counts {
 /// The line about experts in a frame; `None` before anything was counted.
 pub fn line(blocks: &[Counts]) -> Option<ExpertLine> {
     let distinct: Vec<f64> = blocks.iter().filter_map(Counts::distinct_per_launch).collect();
-    let mut effective: Vec<f64> = blocks.iter().filter(|b| b.total() > 0).map(Counts::effective).collect();
+    let mut effective: Vec<f64> = blocks.iter().filter(|b| b.total() > 0.0).map(Counts::effective).collect();
     effective.sort_by(f64::total_cmp);
     let n = effective.len();
     Some(ExpertLine {
@@ -183,6 +184,13 @@ mod tests {
         assert_eq!(c.load()[..3], [4.0, 1.0, 0.0]);
         assert_eq!([0.0, 0.4, 0.5, 0.7, 0.9, 1.0].map(|s| c.coverage(s)), [0, 1, 2, 2, 3, 4]);
         assert_eq!((counts(&[0; 4], 0).coverage(0.9), counts(&[0; 4], 0).load()), (0, vec![0.0; 4]));
+    }
+
+    #[test]
+    fn counts_of_any_size_have_their_share() {
+        let c = counts(&[u64::MAX, 0, u64::MAX, 0], 0);
+        assert_eq!((c.load(), [0.5, 1.0].map(|s| c.coverage(s))), (vec![2.0, 0.0, 2.0, 0.0], [1, 2]));
+        assert!((c.effective() - 2.0).abs() < 1e-9 && line(&[c]).is_some());
     }
 
     #[test]

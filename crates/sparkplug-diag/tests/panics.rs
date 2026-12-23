@@ -66,16 +66,17 @@ fn a_panic_is_counted_and_noted_without_the_words_of_a_request() {
     let expected = [
         "called `Result::unwrap()`",
         "index out of bounds: the len is 3 but the index is 7",
-        // The message has the whole text in it, and its beginning differs from version to version.
-        "",
-        "",
+        // These have the whole text in them, or a part of it. Later versions also say which end it was.
+        "byte index 27 is not a char boundary (…)",
+        "byte index 900 is out of bounds",
         "assertion `left == right` failed (…)",
         "range end index 9 out of range for slice of length 3",
         "a value that is no text",
         "internal error: entered unreachable code (…)",
     ];
     for (message, start) in last.iter().zip(expected) {
-        assert!(message.starts_with(start) && !message.contains("words of a request,") && !message.contains("naïve"), "{message}");
+        assert!(message.strip_prefix("end ").unwrap_or(message).starts_with(start), "{message}");
+        assert!(!message.contains("words of a request,") && !message.contains("naïve"), "{message}");
     }
     assert_eq!((p.engine, p.http, p.background), (1, 1, 8));
     assert_eq!(told.each_ref().map(|n| n.load(SeqCst)), [1, 1, 8]);

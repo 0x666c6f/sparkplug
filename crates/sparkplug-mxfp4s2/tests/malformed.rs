@@ -6,6 +6,7 @@ use std::panic::catch_unwind;
 
 use sparkplug_core::layouts::{mxfp4_expert_decode, ExpertGeom};
 use sparkplug_core::weights::{TensorDesc, TensorFormat, TensorRole};
+use sparkplug_format::checksum::crc32c;
 use sparkplug_format::fixture::Rng;
 use sparkplug_format::image::desc;
 use sparkplug_format::FormatError;
@@ -290,6 +291,46 @@ fn bytes_of_another_size_are_refused_and_so_is_a_layout_of_none() {
             assert!(why.starts_with("invalid artifact: ") && why.contains("MXFP4"), "{lay:?}: {why}");
         }
     }
+}
+
+/// A record of format 22 has its exponents twice and its codes once, one of `MXFP4` has both once: only the checksum of the
+/// tensor shows damage to those. A tensor of the other format gets a new one. Neither function looked at the old one, so
+/// what came out of a damaged tensor had a checksum that was right, and nothing could show the damage any more.
+#[test]
+fn a_tensor_whose_bytes_do_not_have_its_checksum_is_not_made_into_one_with_a_new_one() {
+    let mut rng = Rng::new(12);
+    let mut mxfp4_bytes = [mxfp4(&mut rng, SLIM), mxfp4(&mut rng, SLIM)].concat();
+    let from = TensorDesc { crc32c: crc32c(&mxfp4_bytes), ..mxfp4_desc(SLIM, 2) };
+    let (to, mut bytes, stats) = transcode(&from, &mxfp4_bytes).unwrap();
+    let to = TensorDesc { crc32c: crc32c(&bytes), ..to };
+    assert!(to_mxfp4(&to, &bytes).unwrap() == (TensorDesc { crc32c: 0, ..from.clone() }, mxfp4_bytes.clone(), stats));
+
+    let lay = Layout::new(SLIM);
+    let [_, s1, w2, s2] = lay.sub_offsets.map(|v| v as usize);
+    let refused =
+        |bytes: &[u8], d: &TensorDesc| format!("blk.3.moe.experts: the CRC32C of its bytes is {:#010x}, its descriptor has {:#010x}", crc32c(bytes), d.crc32c);
+    // The first and the last byte of both planes of codes, in both experts.
+    for expert in 0..2 {
+        for at in [0, s1 - 1, w2, s2 - 1] {
+            let (old, new) = (expert * lay.mxfp4_bytes as usize + at, expert * lay.record_bytes as usize + at);
+            mxfp4_bytes[old] ^= 0x40;
+            bytes[new] ^= 0x40;
+            assert_eq!(transcode(&from, &mxfp4_bytes).map(|_| ()), Err(FormatError::Checksum(refused(&mxfp4_bytes, &from))), "expert {expert}, byte {at}");
+            assert_eq!(to_mxfp4(&to, &bytes).map(|_| ()), Err(FormatError::Checksum(refused(&bytes, &to))), "expert {expert}, byte {at}");
+            // No record is wrong by itself, and a descriptor that is not from a file has no checksum.
+            assert_eq!(S2Tensor::open(&to, &bytes).unwrap().verify(), Ok(stats));
+            assert!(transcode(&TensorDesc { crc32c: 0, ..from.clone() }, &mxfp4_bytes).unwrap().1 == bytes);
+            assert!(to_mxfp4(&TensorDesc { crc32c: 0, ..to.clone() }, &bytes).unwrap().1 == mxfp4_bytes);
+            mxfp4_bytes[old] ^= 0x40;
+            bytes[new] ^= 0x40;
+        }
+    }
+    mxfp4_bytes[s1] ^= 1;
+    assert_eq!(transcode(&from, &mxfp4_bytes).map(|_| ()), Err(FormatError::Checksum(refused(&mxfp4_bytes, &from))), "an exponent");
+    // Where a record shows the damage as well, its place is the better answer.
+    bytes[lay.record_bytes as usize + lay.s2_end as usize] = 7;
+    let why = format!("blk.3.moe.experts: expert 1: byte {} of the MXFP4_S2 record is padding and 0x07, not 0", lay.s2_end);
+    assert_eq!(to_mxfp4(&to, &bytes).map(|_| ()), Err(FormatError::Invalid(why)));
 }
 
 /// In the order of the check: W1 by its rows, then W2 by its rows, of each the base and then the deltas, then the zeros.

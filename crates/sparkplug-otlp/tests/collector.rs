@@ -2,6 +2,7 @@
 //! The requests are recorded by hand, as the engine records its own.
 mod common;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -502,7 +503,8 @@ fn a_caller_without_a_valid_id_is_none() {
 }
 
 /// The engine drops the record of a request when 1,024 are unread. Its spans are not kept for ever, and
-/// count as lost. A long answer that is still running is none of those, however old it is.
+/// count as lost, at the end if not before. A long answer that is still running is none of those, however
+/// old it is.
 #[test]
 fn spans_without_a_record_are_counted_as_lost() {
     let c = Collector::start(|_| ok());
@@ -523,7 +525,7 @@ fn spans_without_a_record_are_counted_as_lost() {
     span(SpanKind::FirstToken, 0, [2, 0, 0, 0]);
     t.finish_request(RequestRecord { request: 0, finish: "stop", ..Default::default() });
     x.finish(GRACE);
-    assert_eq!(counts(&t), (3, 0, 35 * 2, 0));
+    assert_eq!(counts(&t), (3, 0, 290 * 2, 0), "at the end all of them");
     let s = c.spans();
     assert_eq!(s.iter().map(|s| s["name"].as_str().unwrap()).collect::<Vec<_>>(), ["generate", "queue_wait", "first_token"]);
     assert_eq!(s[0]["traceId"], "4bf92f3577b34da6a3ce929d0e0e4736", "it is still the caller's");
@@ -571,6 +573,99 @@ fn requests_from_many_threads_keep_their_spans_apart() {
         assert_eq!(spans.len() as u64, if steps == 0 { spans_of(0) - 1 } else { spans_of(steps) });
     }
     assert_eq!(counts(&t), (s.len() as u64, 0, 0, 0));
+}
+
+/// Without a trace there is nothing to say: neither from an exporter that had none, nor from one whose
+/// callers did not want theirs.
+#[test]
+fn nothing_is_sent_without_a_trace() {
+    let connections = Arc::new(AtomicUsize::new(0));
+    let n = connections.clone();
+    let c = Collector::start(move |_| {
+        n.fetch_add(1, Ordering::SeqCst);
+        ok()
+    });
+    for requests in [0, 3] {
+        let t = Arc::new(Telemetry::default());
+        let x = Exporter::start(t.clone(), quick(&c.address)).unwrap();
+        (0..requests).for_each(|request| serve(&t, request, 3, Some(TraceContext { sampled: false, ..CALLER })));
+        x.finish(GRACE);
+        assert_eq!((connections.load(Ordering::SeqCst), counts(&t)), (0, (0, 0, 0, 0)));
+    }
+}
+
+/// One exporter with settings, requests, a collector and an end that `seed` chooses.
+fn anything(seed: u64) {
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut any = move |n: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 32) as usize % n
+    };
+    let ms = Duration::from_millis;
+    let moods: Vec<usize> = (0..50).map(|_| any(12)).collect();
+    let c = Collector::start(move |n| match moods[n % moods.len()] {
+        0 => answer("503 Service Unavailable", "Retry-After: 0\r\n", ""),
+        1 => answer("400 Bad Request", "", ""),
+        2 => answer("200 OK", "", "{\"partialSuccess\":{\"rejectedSpans\":\"1\"}}"),
+        3 => Do::Early("HTTP/1.1 413 X\r\nContent-Length: 0\r\n\r\n".into()),
+        4 => Do::Answer("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{".into()),
+        5 => Do::Close,
+        6 => Do::Hang,
+        _ => ok(),
+    });
+    let max_steps = [0, 3, 128][any(3)];
+    let cfg = ExporterConfig {
+        interval: ms([1, 20, 100_000][any(3)]),
+        timeout: ms([60, 5_000][any(2)]),
+        give_up: ms([0, 200, 300_000][any(3)]),
+        queue_bytes: [0, 20_000, 16 << 20][any(3)],
+        max_steps,
+        ..ExporterConfig::new(c.address.parse().unwrap())
+    };
+    let t = Arc::new(Telemetry::default());
+    let x = Exporter::start(t.clone(), cfg).unwrap();
+    let mut spans = 0;
+    for request in 0..any(40) {
+        let (sampled, steps, id, now) = (any(8) > 0, any(6), request as u64, Instant::now());
+        if !sampled || any(3) == 0 {
+            t.trace_parent(id, TraceContext { trace_id: 1 + request as u128, sampled, ..CALLER });
+        }
+        t.span(SpanKind::QueueWait, Mode::LosslessK0, id, 0, now, ms(1), [1, 0, 0, 0]);
+        (1..=steps as u32).for_each(|i| t.step(Mode::LosslessK0, id, 0, now + ms(1) * i, ms(1), 0, StepShapeWord::default(), 0));
+        t.span(SpanKind::Finished, Mode::LosslessK0, id, 0, now, ms(9), [Ending::Stop as u64, 0, 0, 0]);
+        // One in five without a record, as when the engine had no room for it.
+        if any(5) > 0 {
+            t.finish_request(RequestRecord { request: id, finish: "stop", ..Default::default() });
+        }
+        if sampled {
+            spans += 2 + if steps > 0 { 1 + steps.min(max_steps) } else { 0 };
+        }
+        if any(4) == 0 {
+            std::thread::sleep(ms(any(20) as u64));
+        }
+    }
+    match any(4) {
+        0 => drop(x),
+        n => x.finish(ms([0, 50, 500][n - 1])),
+    }
+    wait_for("the exporter's threads to end", || Arc::strong_count(&t) == 1);
+    assert_eq!(dealt_with(&t), spans as u64, "seed {seed}: {:?}", counts(&t));
+    let got = c.spans();
+    let got: std::collections::HashSet<_> = got.iter().map(|s| (s["traceId"].as_str(), s["spanId"].as_str())).collect();
+    assert!(counts(&t).0 <= got.len() as u64, "seed {seed}: {:?}, and {} arrived", counts(&t), got.len());
+}
+
+/// Whichever way settings, collectors, lost records and ends come together: once the exporter is gone each
+/// span is in one of the three counters.
+#[test]
+fn every_span_is_accounted_for_however_it_ends() {
+    std::thread::scope(|s| {
+        for thread in 0..8 {
+            s.spawn(move || (0..6).for_each(|i| anything(8 * i + thread)));
+        }
+    });
 }
 
 /// Whatever a collector does, each span ends up in one of the three counters, and the counters say what

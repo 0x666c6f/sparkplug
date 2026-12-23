@@ -90,11 +90,25 @@ class BrokenFilesTest(HarnessTest):
             (changed("comparisons.k"), "`comparisons` has to name k, streams, cache, constraint"),
             (changed("comparisons.k", False), "a comparison that does not apply needs its reason, not false"),
             (changed("recipes.reference_only.fp8", "x"), "fp8 cannot be stock and for reference only"),
+            (changed("title", ""), "`title` has an empty text"),
+            (changed("served_as", ["qwen4", ""]), "`served_as` has an empty text"),
+            (changed("markers", [*self.good["markers"], ""]), "`markers` has an empty text"),
+            (changed("comparisons.k", " "), "`comparisons` has an empty text"),
+            (changed("context", 0), "`context` is 0, and no number of tokens"),
+            (changed("suites.json", -1), "`suites.json` is -1, and no number of tokens"),
+            (changed("sampling.temperature", float("inf")), "`sampling.temperature` is not a finite number"),
+            (changed("sampling.temperature", float("nan")), "`sampling.temperature` is not a finite number"),
         ):
             self.assertEqual(model_settings.problems(found), [said])
 
     def test_a_file_that_cannot_be_used_is_named(self):
-        for content, said in (("{", r"bad\.json: Expecting"), ("{}", r"bad\.json: `title` is missing; ")):
+        good = json.dumps(self.good)
+        for content, said in (
+            ("{", r"bad\.json: Expecting"), ("{}", r"bad\.json: `title` is missing; "),
+            (good[:-1] + ', "context": 9}', r"bad\.json: a name occurs twice in an object"),
+            (good[:-1] + ', "context": NaN}', r"bad\.json: NaN is not JSON"),
+            ("[" * 100_000, r"bad\.json: it has more than 256 levels"),
+        ):
             path = self.scratch / "bad.json"
             path.write_text(content, encoding="utf-8")
             with self.assertRaisesRegex(kit.UsageError, said):

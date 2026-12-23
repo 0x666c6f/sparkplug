@@ -26,10 +26,11 @@ use sparkplug_format::reader::Artifact;
 use super::k::{self, K};
 use super::off_default;
 use super::report::{Cmp, Criterion, Gate, Section, Table, Why};
+use super::room::Room;
 use super::target;
 use crate::cli::{BenchArgs, EngineArgs};
 use crate::fail::{Fail, Result, IO, USAGE};
-use crate::model::{self, next_event, Loaded, PoolArgs};
+use crate::model::{next_event, Loaded, PoolArgs};
 use crate::run::failed;
 
 /// The protocol of G-X1.
@@ -198,10 +199,10 @@ fn gate(c: Compared, unjudged: Option<Why>) -> Gate {
     Gate::new("G-X1", title, vec![c])
 }
 
-pub fn run(a: &BenchArgs) -> Result<Section> {
+pub fn run(a: &BenchArgs, room: &mut Room) -> Result<Section> {
     let artifact = a.artifact.as_deref().ok_or_else(|| Fail::new(USAGE, "bench --suite exactness needs an artifact: it compares two runs of one engine"))?;
     let (texts, source) = prompts(a)?;
-    let mut m = model::open_ready(artifact, &with_the_gates_heads(&a.engine), &PoolArgs::single())?;
+    let mut m = room.open(artifact, &with_the_gates_heads(&a.engine), &PoolArgs::single())?;
     let info = target::local_info(&m, artifact);
     // `--mtp-k 0` names what every K is held against, so the gate's is held against it.
     let k = Some(K::of(&a.engine)).filter(|k| *k != K::Fixed(0)).unwrap_or(k::GATE_K).on(m.engine.info().max_k);

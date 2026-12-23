@@ -19,7 +19,7 @@
 use rayon::prelude::*;
 use sparkplug_exl3::synth::{normal_at, uniform_at};
 
-use crate::fp::dot;
+use crate::fp::{dot, MAX_LEN};
 use crate::head::ExactHead;
 use crate::screen::Basis;
 use crate::ShortlistError;
@@ -108,7 +108,12 @@ pub struct SynthHead {
     blind: Basis,
 }
 
-/// Solves `G x = b` for a symmetric positive definite `G` (`n × n`, row-major) by Cholesky.
+/// What a row has to keep of its square norm, as a share, once the rows before it are taken out of it. Measured on
+/// synthetic heads: independent rows keep 2 · 10⁻⁷ and more, dependent ones up to 4 · 10⁻¹⁰ of rounding.
+const INDEPENDENT: f64 = 1e-8;
+
+/// Solves `G x = b` for a symmetric positive definite `G` (`n × n`, row-major) by Cholesky. `None` for one that is
+/// singular but for rounding: its solution would be nothing else.
 fn solve_spd(mut g: Vec<f64>, n: usize, b: &[f64]) -> Option<Vec<f64>> {
     for j in 0..n {
         for i in j..n {
@@ -117,7 +122,8 @@ fn solve_spd(mut g: Vec<f64>, n: usize, b: &[f64]) -> Option<Vec<f64>> {
                 v -= g[i * n + k] * g[j * n + k];
             }
             if i == j {
-                if v <= 0.0 || !v.is_finite() {
+                // Also false for a pivot that is not a number.
+                if !(v > INDEPENDENT * g[j * n + j] && v.is_finite()) {
                     return None;
                 }
                 g[j * n + j] = v.sqrt();
@@ -144,9 +150,15 @@ fn solve_spd(mut g: Vec<f64>, n: usize, b: &[f64]) -> Option<Vec<f64>> {
 
 impl SynthHead {
     pub fn generate(spec: HeadSpec) -> Result<Self, ShortlistError> {
-        let HeadSpec { vocab, dim, blind_rank, .. } = spec;
-        if vocab == 0 || dim == 0 || blind_rank == 0 || blind_rank >= dim || spec.mean_coordinate.is_nan() || spec.mean_coordinate <= 0.0 {
-            return Err(ShortlistError::Shape(format!("{spec:?}: the blind subspace must be smaller than the hidden space, the mean coordinate positive")));
+        let HeadSpec { vocab, dim, blind_rank, mean_coordinate, .. } = spec;
+        // Before any value is drawn for a head that would be refused.
+        if [vocab, dim].iter().any(|side| !(1..=MAX_LEN).contains(side)) {
+            return Err(ShortlistError::Shape(format!("{spec:?}: both sides of a head must be in 1..={MAX_LEN}")));
+        }
+        if blind_rank == 0 || blind_rank >= dim || !(mean_coordinate > 0.0 && mean_coordinate.is_finite()) {
+            return Err(ShortlistError::Shape(format!(
+                "{spec:?}: the blind subspace must be smaller than the hidden space, the mean coordinate positive and finite"
+            )));
         }
         let blind = Basis::orthonormal((0..(blind_rank * dim) as u64).map(|i| normal_at(spec.seed, 0, i) as f64).collect(), dim)?;
         let scale = 1.0 / (dim as f64).sqrt();
@@ -273,6 +285,39 @@ mod tests {
     }
 
     #[test]
+    fn a_head_that_cannot_be_is_refused_before_it_is_drawn() {
+        // The first of these have more values than there are addresses, the last two one row or column too many.
+        for (vocab, dim) in [(usize::MAX, 2), (2, usize::MAX), (1 << 40, 1 << 40), (0, 8), (8, 0), (MAX_LEN + 1, 8), (8, MAX_LEN + 1)] {
+            let spec = HeadSpec { blind_rank: 1, ..HeadSpec::new(vocab, dim) };
+            assert!(matches!(SynthHead::generate(spec), Err(ShortlistError::Shape(_))), "[{vocab}, {dim}]");
+        }
+        for mean_coordinate in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert!(matches!(SynthHead::generate(HeadSpec { mean_coordinate, ..HeadSpec::new(8, 8) }), Err(ShortlistError::Shape(_))), "{mean_coordinate}");
+        }
+    }
+
+    #[test]
+    fn more_targets_than_the_rows_span_are_refused_and_not_given_other_logits() {
+        // The rows leave out the blind subspace, but for its first direction where there is a prior.
+        for (prior_slope, span) in [(1.0, 25), (0.0, 24)] {
+            let synth = SynthHead::generate(HeadSpec { prior_slope, ..HeadSpec::new(512, 32) }).unwrap();
+            for (targets, index) in (1..=32).flat_map(|n| (0..12).map(move |index| (n, index))) {
+                let spec = ContextSpec { targets, ..ContextSpec::typical() };
+                match synth.context(&spec, index) {
+                    Ok(context) => {
+                        let logits = synth.head.logits(&context.h);
+                        let off = |k: usize| (logits[context.targets[k] as usize] - (spec.peak - spec.exponent * ((k + 1) as f32).ln())).abs();
+                        assert!(targets <= span && (0..targets).all(|k| off(k) < 0.01), "slope {prior_slope}, {targets} targets, context {index}");
+                    }
+                    Err(error) => {
+                        assert!(targets > span && error == ShortlistError::Shape("the target rows are not independent".into()), "{targets}: {error}")
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_context_gives_its_targets_the_logits_of_a_zipfian_distribution() {
         let synth = small();
         // At 256 dimensions four targets leave room for the noise; 64 and 128 need a longer vector than the bulk sigma allows.
@@ -342,5 +387,15 @@ mod tests {
             assert!((back - [1.0, -2.0, 0.5][i]).abs() < 1e-12);
         }
         assert!(solve_spd(vec![1.0, 2.0, 2.0, 1.0], 2, &[1.0, 1.0]).is_none(), "not positive definite");
+        // The products of (0.1, 0.2, 0.3), a multiple of it and any vector: singular, but for rounding. Whatever the scale.
+        for scale in [1e-100, 1.0, 1e100] {
+            let rows = [[0.1, 0.2, 0.3], [0.7, 1.4, 2.1], [0.3, -0.1, 0.9]].map(|row: [f64; 3]| row.map(|v| v * scale));
+            let gram = |of: &[usize]| of.iter().flat_map(|&i| of.iter().map(move |&k| dot(&rows[i], &rows[k]))).collect::<Vec<f64>>();
+            assert!(solve_spd(gram(&[0, 1]), 2, &[1.0, 1.0]).is_none() && solve_spd(gram(&[2, 0, 1]), 3, &[1.0; 3]).is_none(), "{scale:e}");
+            assert!(solve_spd(gram(&[0, 2]), 2, &[1.0, 1.0]).is_some(), "{scale:e}");
+        }
+        assert!(
+            solve_spd(vec![f64::NAN], 1, &[1.0]).is_none() && solve_spd(vec![f64::INFINITY], 1, &[1.0]).is_none() && solve_spd(vec![0.0], 1, &[1.0]).is_none()
+        );
     }
 }

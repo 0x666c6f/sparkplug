@@ -13,16 +13,25 @@ string or a list of `{"type": "text"}` parts; an assistant's `reasoning`; `prefi
 (merges consecutive messages of one role), validates and tokenizes. The output records the ids, or the
 exception a rejected request raises. `ChatDialect::render` must reproduce every case
 (crates/sparkplug-format/tests/tok_golden.rs).
+
+A case is rejected exactly if its name ends in `_refused`. Where that is not so, or anything but a rejection
+goes wrong, nothing is written: the corpus would hold a defect of this script against `ChatDialect`.
 """
+import argparse
 import json
 import sys
+from pathlib import Path
 
 import mistral_common
 from mistral_common.protocol.instruct.messages import AssistantMessage, SystemMessage, UserMessage
 from mistral_common.protocol.instruct.request import ChatCompletionRequest
 from mistral_common.tokens.tokenizers.mistral import MistralTokenizer
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ckpt_inventory import write_whole  # noqa: E402
+
 VERSION = "2.0.0rc1"
+TOKENIZER = "v15"  # which tests/tok_golden.rs asks of the corpus
 
 
 def s(text):
@@ -116,10 +125,20 @@ def message(m):
 
 
 def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("tekken", help="the tekken.json of the model")
+    ap.add_argument("out", help="the corpus to write")
+    args = ap.parse_args()
     if mistral_common.__version__ != VERSION:
         sys.exit(f"mistral_common {mistral_common.__version__}, expected {VERSION}")
-    tekken, out = sys.argv[1], sys.argv[2]
-    tok = MistralTokenizer.from_file(tekken)
+    from mistral_common.exceptions import MistralCommonException  # the base of what the library raises on purpose
+    try:
+        tok = MistralTokenizer.from_file(args.tekken)
+    except (OSError, ValueError, MistralCommonException) as e:
+        sys.exit(f"{args.tekken}: {type(e).__name__}: {e}")
+    tokenizer = tok.instruct_tokenizer.tokenizer.version.value
+    if tokenizer != TOKENIZER:
+        sys.exit(f"{args.tekken}: a tokenizer of {tokenizer}, the corpus is of {TOKENIZER}")
     cases = []
     for name, messages, effort in CASES:
         request = {"messages": messages}
@@ -129,19 +148,23 @@ def main():
         try:
             r = ChatCompletionRequest(messages=[message(m) for m in messages], reasoning_effort=effort)
             case["tokens"] = tok.encode_chat_completion(r).tokens
-        except Exception as e:  # noqa: BLE001 — a rejection is a result
+        except MistralCommonException as e:  # a rejection is a result; an AttributeError is not
             case["error"] = f"{type(e).__name__}: {e}"
         cases.append(case)
+    wrong = [f"{c['name']}: {c.get('error', 'accepted')}" for c in cases if ("error" in c) != c["name"].endswith("_refused")]
+    if wrong:
+        sys.exit("\n".join([f"{len(wrong)} of {len(cases)} cases went against their name, nothing was written:", *wrong]))
     doc = {
         "generator": f"tools/tok_golden.py, mistral_common {VERSION}, MistralTokenizer.encode_chat_completion",
-        "tokenizer": tok.instruct_tokenizer.tokenizer.version.value,
+        "tokenizer": tokenizer,
         "cases": cases,
     }
-    with open(out, "w", encoding="utf-8") as f:
-        json.dump(doc, f, ensure_ascii=False, indent=1)
-        f.write("\n")
+    try:
+        write_whole(args.out, json.dumps(doc, ensure_ascii=False, allow_nan=False, indent=1) + "\n")
+    except OSError as e:
+        sys.exit(f"{args.out}: {e.strerror}")
     rejected = sum("error" in c for c in cases)
-    print(f"{len(cases)} cases, {rejected} rejected -> {out}")
+    print(f"{len(cases)} cases, {rejected} rejected -> {args.out}")
 
 
 if __name__ == "__main__":

@@ -44,7 +44,8 @@ FINAL_NORM = "0x0002"
 
 
 def run(*command, **more):
-    """A command that asks nothing, and what it says."""
+    """A command that asks nothing, and what it says. Nothing that systemd does with the unit takes as long as the limit."""
+    more.setdefault("timeout", 2 * (seconds("TimeoutStartSec") + seconds("TimeoutStopSec")))
     return subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace", **more)
 
 
@@ -85,11 +86,11 @@ class Unit:
         example = (HERE / "sparkplug.env.example").read_text(encoding="utf-8").splitlines()
         env = [line for line in example if line and not line.startswith("#")]
         own = {"SPARKPLUG_MODEL": self.artifact, "SPARKPLUG_PORT": self.port, "CUDA_VISIBLE_DEVICES": "", **variables}
-        (self.dir / "sparkplug.env").write_text("".join(f"{line}\n" for line in [*env, *(f"{k}={v}" for k, v in own.items())]))
+        (self.dir / "sparkplug.env").write_text("".join(f"{line}\n" for line in [*env, *(f"{k}={v}" for k, v in own.items())]), encoding="utf-8")
         # systemd runs it whenever the server has ended, and tells it how.
         self.record = self.dir / "ends"
         ended = self.dir / "ended"
-        ended.write_text(f'#!/bin/sh\necho "$EXIT_CODE $EXIT_STATUS" >> "{self.record}"\n')
+        ended.write_text(f'#!/bin/sh\necho "$EXIT_CODE $EXIT_STATUS" >> "{self.record}"\n', encoding="utf-8")
         ended.chmod(0o755)
         _, *arguments = says("ExecStart")[0].split()
         _, *limit = says("ExecStartPost")[0].split()
@@ -113,14 +114,17 @@ class Unit:
         return dict(line.split("=", 1) for line in self.systemctl("show", "-p", names).stdout.splitlines())
 
     def state(self):
-        return self.show()["ActiveState"]
+        return self.show().get("ActiveState", "")
 
     def ends(self):
         """How each of its servers ended so far, `exited 9` for one."""
-        return self.record.read_text().splitlines() if self.record.exists() else []
+        return self.record.read_text(encoding="utf-8").splitlines() if self.record.exists() else []
 
     def journal(self):
-        return run("journalctl", "--user", "--no-pager", "-o", "cat", "-u", self.name).stdout
+        try:
+            return run("journalctl", "--user", "--no-pager", "-o", "cat", "-u", self.name).stdout
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return f"no journal: {e}"
 
     def remove(self):
         self.systemctl("kill", "--signal=SIGKILL")
@@ -207,6 +211,8 @@ def starts(o, unit):
     states, over = set(), threading.Event()
 
     def watch():
+        # Only the main thread takes signals: one that this thread took would not end the wait for systemd-run.
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
         while not over.wait(0.02):
             states.add(unit.state())
 
@@ -285,7 +291,9 @@ def killed(o, unit):
     # In this order: a slot waits to be saved once its request has ended, which can be after the answer.
     waiting = ("sparkplug_active_requests", "sparkplug_ssd_prefix_cache_unsaved_slots")
     wait("the conversation is on the SSD", 30, lambda: all(unit.metric(series) == 0 for series in waiting))
-    os.kill(int(unit.show()["MainPID"]), signal.SIGKILL)
+    server = int(unit.show()["MainPID"])
+    assert server > 0, "there is no server to kill"  # and 0 would be this script and all that it has started
+    os.kill(server, signal.SIGKILL)
     wait("it is back", 60, lambda: unit.ends() and unit.state() == "active" and unit.ready())
     assert unit.ends() == ["killed KILL"], unit.ends()
     after = unit.chat(text, 16)
@@ -383,9 +391,16 @@ def stopped(signum, _):
     sys.exit(128 + signum)
 
 
+def have_manager():
+    try:
+        return shutil.which("systemd-run") and run("systemctl", "--user", "show-environment", timeout=30).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def main():
     o = options()
-    if not shutil.which("systemd-run") or run("systemctl", "--user", "show-environment").returncode != 0:
+    if not have_manager():
         print("no systemd user manager answers (systemctl --user): log in with a session of your own, or loginctl enable-linger", file=sys.stderr)
         return 2
     for each in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):

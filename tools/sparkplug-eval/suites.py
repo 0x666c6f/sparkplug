@@ -180,16 +180,7 @@ def show(value) -> str:
 
 def read_json(text: str):
     """Reads JSON as strictly as the standard has it: no NaN, and no name twice in one object."""
-
-    def unique(pairs: list) -> dict:
-        if len({name for name, _ in pairs}) < len(pairs):
-            raise ValueError("a name occurs twice in an object")
-        return dict(pairs)
-
-    def refuse(name: str):
-        raise ValueError(f"{name} is not JSON")
-
-    return json.loads(text, object_pairs_hook=unique, parse_constant=refuse)
+    return kit.read_json(text, object_pairs_hook=kit.unique)
 
 
 # --- Schemas ------------------------------------------------------------------------------------
@@ -1018,7 +1009,9 @@ def json_item(seed: int, index: int, turn: int) -> Item:
     return Item(f"json-{index:03}", "json", kind, [{"role": "user", "content": prompt}], expected, schema=schema)
 
 
-FENCE = re.compile(r"```(?:json)?\s*\n(.*)\n\s*```", re.DOTALL)
+FENCE = re.compile(r"```(?:json)?[^\S\n]*\n(.*)\n[^\S\n]*```", re.DOTALL)
+"""Each fence is one line. With ``\\s*``, which runs on over line feeds, a reply with thousands of those took minutes to
+refuse."""
 
 
 def check_json(item: Item, message: dict) -> Verdict:
@@ -1055,6 +1048,8 @@ DEFECTS = ("a cracked gauge glass", "a loose handrail", "rust on the intake grid
 TOKENS_PER_STATION = 168
 """How long a station's section is by ``about_tokens``."""
 QUESTIONS_PER_DOCUMENT = 12
+SHORTEST_DOCUMENT = QUESTIONS_PER_DOCUMENT * TOKENS_PER_STATION
+"""Each question has a station of its own."""
 DOCUMENTS_AT_ONCE = 4
 """The questions go round so many documents. A cache then finds a document again while it still has it."""
 
@@ -1272,7 +1267,7 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     for item in build(args.suite, args.seed, args.items, args.document_tokens):
         shown = {"id": item.id, "kind": item.kind, **item.fields(), "expected": item.expected}
-        print(json.dumps(shown, ensure_ascii=False))
+        kit.say(json.dumps(shown, ensure_ascii=False))
     return kit.OK
 
 

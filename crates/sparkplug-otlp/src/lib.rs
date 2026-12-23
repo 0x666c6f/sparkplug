@@ -6,11 +6,12 @@
 //! the span ring and one record per finished request, from two threads of its own. One builds
 //! the traces, the other talks to the collector. Between them waits a queue of bounded size, which
 //! drops the oldest traces when a collector is slow, dead or missing. What is lost is counted
-//! (`sparkplug_trace_export_spans_total{result="dropped"}`): every span that goes into the queue is
-//! accepted, rejected or dropped in the end.
+//! (`sparkplug_trace_export_spans_total{result="dropped"}`): every span of a trace is accepted, rejected
+//! or dropped in the end.
 //!
 //! **Nor does it cost the collector its rest.** After a failure the exporter waits, whichever traces
 //! are next: for as long as the collector says, or about 1 s and twice as long each time, up to 30 s.
+//! That time begins with the failure, so traces that come when it is over go out at once.
 //! What has piled up goes out in few requests, which begin small and grow as long as they are taken.
 //! So a collector that is slow to answer does not fall behind, and one that is back is not overrun.
 //!
@@ -31,6 +32,7 @@ mod headers;
 mod http;
 mod trace;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -362,6 +364,11 @@ fn collect_all(mut traces: Traces, filler: &Filler, cfg: &ExporterConfig, count:
             spans.clear();
         }
         if stop.is_some() {
+            let spans = traces.unfinished();
+            if spans > 0 {
+                count.drop_spans(spans);
+                Log::new(&cfg.endpoint).lost(spans, "the engine left no record of their requests");
+            }
             return;
         }
         thread::park_timeout(POLL);
@@ -452,8 +459,13 @@ fn send_all(queue: &Queue, cfg: &ExporterConfig, count: &TraceExport) {
     let head = head(&cfg.resource);
     let mut log = Log::new(&cfg.endpoint);
     let mut ids = Ids::default();
-    // Before the next attempt, whichever batch it is for, and what that would be after one more failure.
-    let (mut wait, mut delay) = (Duration::ZERO, DELAY.0);
+    // Until when the collector is left alone, whichever batch is next and however late that comes; and for how
+    // long after one more failure.
+    let (mut rest, mut delay) = (None, DELAY.0);
+    // Why what is left would be lost if this were the end: as the last attempt failed, unless the collector has
+    // answered since.
+    const STOPPED: &str = "the exporter was stopped";
+    let mut why = Cow::Borrowed(STOPPED);
     // The room for several batches in the next request: none, except after a success. Then it is for twice
     // as much, since all that waits at once may be more than gets through in one attempt.
     let mut room = 0;
@@ -461,9 +473,9 @@ fn send_all(queue: &Queue, cfg: &ExporterConfig, count: &TraceExport) {
         let json: Vec<&str> = batches.iter().map(|b| b.json.as_str()).collect();
         let body = [head.as_str(), &json.join(","), TAIL].concat();
         let spans = spans(&batches);
-        let mut why = String::from("the exporter was stopped");
         loop {
-            let mut go_on = queue.pause(std::mem::take(&mut wait));
+            let wait = rest.take().map_or(Duration::ZERO, |rest: Instant| rest.saturating_duration_since(Instant::now()));
+            let mut go_on = queue.pause(wait);
             let mut asked = None;
             if go_on {
                 match http::post(&cfg.endpoint, &cfg.headers, &body, cfg.timeout, &|| queue.until()) {
@@ -472,24 +484,24 @@ fn send_all(queue: &Queue, cfg: &ExporterConfig, count: &TraceExport) {
                         count.accept(spans - rejected);
                         count.reject(rejected);
                         log.takes(rejected, note.as_deref());
-                        delay = DELAY.0;
+                        (why, delay) = (STOPPED.into(), DELAY.0);
                         room = (2 * body.len()).min(BATCH_BYTES).saturating_sub(head.len() + TAIL.len());
                         break;
                     }
-                    Answer::Refused { status, why } => {
-                        delay = DELAY.0;
+                    Answer::Refused { status, why: said } => {
+                        (why, delay) = (STOPPED.into(), DELAY.0);
                         if batches.len() > 1 {
                             queue.put_back(batches); // it may be their size, or one of them
                             break;
                         }
                         count.reject(spans);
-                        log.refuses(status, &why);
+                        log.refuses(status, &said);
                         break;
                     }
-                    Answer::Later { why: said, after } => (why, asked) = (said, after),
+                    Answer::Later { why: said, after } => (why, asked) = (said.into(), after),
                     // On the way out nobody waits a second time for a collector that does not answer:
                     // the rest would only fail the same way.
-                    Answer::Away { why: said } => (why, go_on) = (said, queue.until().is_none()),
+                    Answer::Away { why: said } => (why, go_on) = (said.into(), queue.until().is_none()),
                 }
                 count.fail();
             }
@@ -502,7 +514,7 @@ fn send_all(queue: &Queue, cfg: &ExporterConfig, count: &TraceExport) {
             // Between half and one and a half times the delay, so that many senders do not
             // come back together.
             let jitter = 0.5 + ids.next() as f64 / u64::MAX as f64;
-            wait = asked.map_or(delay.mul_f64(jitter), |asked| asked.clamp(ASKED.0, ASKED.1));
+            rest = Some(Instant::now() + asked.map_or(delay.mul_f64(jitter), |asked| asked.clamp(ASKED.0, ASKED.1)));
             delay = (delay * 2).min(DELAY.1);
             if batches.len() > 1 {
                 queue.put_back(batches);
@@ -523,7 +535,7 @@ mod common;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use common::{answer, ok, Collector, Do};
+    use common::{answer, ok, wait_for, Collector, Do};
 
     fn batch(spans: u64, bytes: usize) -> Batch {
         Batch { json: "x".repeat(bytes), spans, made: Instant::now() }
@@ -604,6 +616,32 @@ mod tests {
         assert!(!q.pause(Duration::ZERO), "over");
     }
 
+    /// Batches that come from several threads while others are taken out, put back and dropped: each is
+    /// dealt with once, and the queue knows what it holds.
+    #[test]
+    fn a_queue_loses_nothing_between_threads() {
+        let q = Queue::new(2_000);
+        let (dropped, taken) = thread::scope(|s| {
+            let pushing: Vec<_> = (0..4).map(|_| s.spawn(|| (0..5_000).map(|i| q.push(batch(1, i % 90))).sum::<u64>())).collect();
+            let taking = s.spawn(|| {
+                let (mut taken, mut n) = (0, 0);
+                while let Some(batches) = q.pop(n % 7 * 50) {
+                    n += 1;
+                    if n % 3 == 0 {
+                        q.put_back(batches);
+                    } else {
+                        taken += spans(&batches);
+                    }
+                }
+                taken
+            });
+            let dropped: u64 = pushing.into_iter().map(|p| p.join().unwrap()).sum();
+            q.close();
+            (dropped, taking.join().unwrap())
+        });
+        assert_eq!((dropped + taken, q.left(), q.lock().bytes), (20_000, 0, 0));
+    }
+
     /// Without this the sender, and whoever waits for it, would wait for a thread that is gone.
     #[test]
     fn a_queue_is_closed_when_the_thread_that_fills_it_breaks_down() {
@@ -668,6 +706,60 @@ mod tests {
         });
         assert_eq!(requests, [vec![0], vec![1, 2], vec![3, 4, 5, 6], vec![3], vec![4], vec![5], vec![6, 7], vec![8, 9]]);
         assert_eq!(counts, [8, 0, 2]);
+    }
+
+    /// The rest that a failure gives the collector begins with the failure. Traces that come when it is
+    /// over go out at once: at the end of the exporter there may be no time for another rest, and they
+    /// would be lost.
+    #[test]
+    fn a_rest_that_is_over_is_not_given_again() {
+        let c = Collector::start(|n| if n == 0 { answer("503 Service Unavailable", "Retry-After: 2\r\n", "") } else { ok() });
+        let cfg = ExporterConfig { give_up: Duration::ZERO, ..ExporterConfig::new(c.address.parse().unwrap()) };
+        let (queue, count) = (Queue::new(1 << 20), TraceExport::default());
+        thread::scope(|s| {
+            s.spawn(|| send_all(&queue, &cfg, &count));
+            queue.push(batch(1, 1));
+            wait_for("the first batch to be given up", || count.dropped() == 1);
+            thread::sleep(Duration::from_secs(2));
+            queue.stop(from_now(Duration::from_millis(1_900)));
+            queue.push(batch(2, 1));
+            queue.close();
+        });
+        assert_eq!((count.accepted(), count.rejected(), count.dropped(), count.failures()), (2, 0, 1, 1));
+    }
+
+    /// The last line of the log says what was wrong with the collector, also when the last batches waited
+    /// together and have not been tried one by one.
+    #[test]
+    fn the_last_line_says_what_was_wrong() {
+        let c = Collector::start(|n| if n == 0 { ok() } else { answer("503 Service Unavailable", "Retry-After: 3600\r\n", "disk full") });
+        let cfg = ExporterConfig::new(c.address.parse().unwrap());
+        let (queue, count) = (Queue::new(1 << 20), TraceExport::default());
+        for spans in [1, 2, 4] {
+            queue.push(batch(spans, 1));
+        }
+        queue.stop(from_now(MINUTE));
+        queue.close();
+        let log = Arc::new(Mutex::new(vec![]));
+        let to = log.clone();
+        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || Shared(to.clone())).finish();
+        tracing::subscriber::with_default(subscriber, || send_all(&queue, &cfg, &count));
+        assert_eq!((c.posts().len(), count.accepted(), count.dropped()), (2, 1, 6));
+        let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        let last = log.lines().last().unwrap();
+        assert!(last.contains("not delivered") && last.contains("HTTP 503: disk full") && last.contains("spans=6"), "{log}");
+    }
+
+    /// A log in memory.
+    struct Shared(Arc<Mutex<Vec<u8>>>);
+    impl io::Write for Shared {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
     }
 
     #[test]

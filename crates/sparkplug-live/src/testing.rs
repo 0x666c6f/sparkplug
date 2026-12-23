@@ -2,9 +2,10 @@
 //! thread allocates.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::{Arc, OnceLock};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use sparkplug_core::engine::{Engine, EngineConfig, EngineParts, GenerateRequest, HeadConfig, RouterConfig};
+use sparkplug_core::engine::{Constraint, Engine, EngineConfig, EngineParts, GenerateRequest, HeadConfig, RouterConfig};
 use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::telemetry::{CacheOutcome, DraftSource, Mode};
 use sparkplug_core::weights::WeightStore;
@@ -109,6 +110,30 @@ pub(crate) fn engine_with(change: impl FnOnce(&mut EngineConfig)) -> Engine {
 pub(crate) fn request(i: u32, prompt: u32, tokens: u32) -> GenerateRequest {
     let prompt: Vec<TokenId> = std::iter::once(1).chain((1..prompt).map(|t| 3 + (t * 7 + i * 13) % 500)).collect();
     GenerateRequest { ignore_eos: true, ..GenerateRequest::greedy(prompt, tokens) }
+}
+
+/// Lets everything pass, but only once the other end of the channel is gone.
+#[derive(Debug, Clone)]
+struct Brake(Arc<Mutex<Receiver<()>>>);
+
+impl Constraint for Brake {
+    fn masks(&mut self, _: &[TokenId], masks: &mut [u64]) {
+        let _ = crate::lock(&self.0).recv();
+        masks.fill(u64::MAX);
+    }
+    fn draft(&mut self, _: &mut [TokenId], len: usize) -> usize {
+        len
+    }
+    fn commit(&mut self, _: &[TokenId]) {}
+    fn boxed(&self) -> Box<dyn Constraint> {
+        Box::new(self.clone())
+    }
+}
+
+/// A request that holds the engine's thread at its first token, until what comes with it is dropped.
+pub(crate) fn holding() -> (GenerateRequest, Sender<()>) {
+    let (hold, held) = channel();
+    (GenerateRequest { constraint: Some(Box::new(Brake(Arc::new(Mutex::new(held))))), ignore_eos: false, ..request(0, 20, 4) }, hold)
 }
 
 /// xorshift: the same numbers every time.

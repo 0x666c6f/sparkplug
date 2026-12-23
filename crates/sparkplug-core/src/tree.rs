@@ -74,10 +74,13 @@ impl SpkTreeWindow {
         if tokens.len() != n {
             return Err(WindowError::Shape(format!("{} tokens for a window of {n} rows", tokens.len())));
         }
+        if n > Self::MAX_ROWS {
+            return Err(WindowError::Shape(format!("a window record has at most {} rows, not {n}", Self::MAX_ROWS)));
+        }
         let mut t = SpkTreeWindow {
             rows: n as u32,
             max_depth: shape.longest_path(),
-            live: (1 << n) - 1,
+            live: u64::MAX >> (Self::MAX_ROWS - n),
             window_ids: [0; 64],
             parent: [0; 64],
             depth: [0; 64],
@@ -546,6 +549,20 @@ mod tests {
         assert_eq!(t.moves(2).count(), 0, "the first child at every row is already in line");
         assert!(SpkTreeWindow::new(&shape, &[10, 11, 12, 12, 14, 15]).is_err(), "two children of row 1 carry token 12");
         assert!(SpkTreeWindow::new(&shape, &[10, 11, 12]).is_err(), "one token per row");
+    }
+
+    #[test]
+    fn a_record_is_full_at_64_rows_and_a_longer_window_is_refused() {
+        let tokens: Vec<TokenId> = (0..256).collect();
+        let chain = |k: u8| SpkTreeWindow::new(&WindowShape::chain(k), &tokens[..=k as usize]);
+        for k in [0, 1, 62, 63] {
+            let t = chain(k).unwrap();
+            let all = (1u128 << (k + 1)) - 1;
+            assert_eq!((t.rows, t.max_depth, t.live as u128, t.attend[k as usize] as u128), (k as u32 + 1, k as u32, all, all));
+        }
+        for k in [64, 65, 255] {
+            assert!(matches!(chain(k), Err(WindowError::Shape(_))), "{k} drafts");
+        }
     }
 
     #[test]

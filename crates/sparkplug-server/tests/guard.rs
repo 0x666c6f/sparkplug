@@ -2,19 +2,23 @@
 //! on the tiny fixture whose device fails, or hangs, where the test says.
 mod common;
 
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use axum::http::StatusCode;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
 use common::*;
 use serde_json::{json, Value};
 use sparkplug_core::arch::StateGeometry;
 use sparkplug_core::backend::{KernelCall, SpkStepCtl};
-use sparkplug_core::testing::CallFilter;
-use sparkplug_core::Health;
+use sparkplug_core::engine::{Event, GenerateRequest, Generation};
+use sparkplug_core::testing::{scripted_generation, CallFilter, ScriptedGeneration};
+use sparkplug_core::{Health, Rejected};
 use sparkplug_server::guard::Room;
-use sparkplug_server::{Memory, Outcome};
+use sparkplug_server::{router, AppState, Guard, Memory, Outcome, TokenSource};
 use tokio::task::JoinHandle;
 
 /// Every way to ask for an answer: the endpoint, and whether it streams.
@@ -232,6 +236,98 @@ async fn an_engine_that_hangs_in_a_step_is_noticed_and_nobody_waits_for_it() {
     }
     // What needs no engine is still there.
     assert_eq!(call(&rig.app, get("/v1/models")).await.0, StatusCode::OK);
+}
+
+/// What a server can come to while a request is on its way.
+type End = fn(&Guard);
+
+/// What the request is told then.
+const ENDS: [(&str, End); 2] = [("device_fault", |guard| guard.condemn("it hangs")), ("shutting_down", |guard| guard.close())];
+
+/// The parts of a body, as somebody sends them.
+struct Parts(tokio::sync::mpsc::Receiver<String>);
+
+impl futures_core::Stream for Parts {
+    type Item = Result<String, std::convert::Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx).map(|part| part.map(Ok))
+    }
+}
+
+/// The body of a request can come long after its head, and the verdict in between. Its client is told what one is told
+/// who asks after that, though the engine, which hangs, knows nothing of it. It is the same with a shutdown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_whose_body_comes_after_the_verdict_hears_of_it() {
+    // One body is read where it arrives, the other waits until somebody has time for it.
+    for text in ["hi".to_owned(), long_text().repeat(8)] {
+        for way in WAYS {
+            for (code, end) in ENDS {
+                let rig = real(server_config(), EngineOptions { max_context: 8_192, ..Default::default() });
+                let body = ask(way, &text, 3);
+                let (first, rest) = body.split_at(body.len() / 2);
+                let (send, parts) = tokio::sync::mpsc::channel(1);
+                let request = Request::post(way.0).header("content-type", "application/json").body(Body::from_stream(Parts(parts))).unwrap();
+                let app = rig.app.clone();
+                let answer = tokio::spawn(async move { call(&app, request).await });
+                send.send(first.to_owned()).await.unwrap();
+                // There is room for this one when the first part has been taken: the request is on its way.
+                send.send(String::new()).await.unwrap();
+                end(rig.state.guard());
+                send.send(rest.to_owned()).await.unwrap();
+                drop(send);
+                let (status, _, body) = tokio::time::timeout(STUCK, answer).await.expect("a request hangs").unwrap();
+                ended_with(code, (way.0, false), status, &body);
+                let m = rig.state.metrics();
+                assert_eq!((m.outcome(Outcome::Rejected), rig.engine.stats().submitted), (1, 0), "{way:?}: {code}");
+            }
+        }
+    }
+}
+
+/// Takes so many requests, and begins to answer them. The server comes to its `end` while the next one is on its way.
+struct Overtaken {
+    takes: usize,
+    taken: Mutex<Vec<ScriptedGeneration>>,
+    end: End,
+    guard: OnceLock<Arc<Guard>>,
+}
+
+impl TokenSource for Overtaken {
+    fn submit(&self, _: GenerateRequest) -> Result<Generation, Rejected> {
+        let mut taken = self.taken.lock().unwrap();
+        if taken.len() == self.takes {
+            (self.end)(self.guard.get().unwrap());
+            return Err(Rejected::NotAccepting);
+        }
+        let (generation, engine) = scripted_generation(taken.len() as u64, 1);
+        engine.events.try_send(Event::Started { prompt_tokens: 3, cached_tokens: 0, queue_wait: Duration::ZERO }).unwrap();
+        taken.push(engine);
+        Ok(generation)
+    }
+}
+
+/// The verdict can also come when a request has been read, or when it has one of its choices and asks for the other.
+#[tokio::test]
+async fn a_request_that_the_verdict_overtakes_hears_of_it() {
+    for (takes, n) in [(0, 1), (1, 2)] {
+        // `/v1/responses` has no choices.
+        for way in WAYS.into_iter().filter(|way| n == 1 || way.0 != "/v1/responses") {
+            for (code, end) in ENDS {
+                let rig = scripted(server_config());
+                let source = Arc::new(Overtaken { takes, taken: Mutex::default(), end, guard: OnceLock::new() });
+                let state = AppState::with_source(rig.engine.clone(), source.clone(), Arc::new(rig.tok.clone()), server_config());
+                assert!(source.guard.set(state.guard().clone()).is_ok());
+                let mut request: Value = serde_json::from_str(&ask(way, "hi", 3)).unwrap();
+                if n > 1 {
+                    request["n"] = json!(n);
+                }
+                let answer = call(&router(state), to(way.0, &request.to_string())).await;
+                // A stream begins when the engine has taken the first choice.
+                ended_with(code, (way.0, way.1 && takes > 0), answer.0, &answer.2);
+            }
+        }
+    }
 }
 
 /// A server that shuts down tells those who wait at once, lets the others finish, and ends them when it has waited

@@ -195,6 +195,21 @@ fn state(h: Health) -> EngineState {
 }
 
 impl Shared {
+    fn new(engine: Arc<Engine>, facts: EngineFacts, weights: Weights, plan: MemoryPlan) -> Shared {
+        let (records, epoch_unix_us) = (engine.telemetry().enabled(), engine.telemetry().epoch_unix_us());
+        Shared {
+            series: Arc::new(Series { weights: export::weights(&weights), ..Default::default() }),
+            sampler: Mutex::new(Sampler::new(Fixed { facts, weights, plan, records, epoch_unix_us })),
+            verdicts: watch::Verdicts::default(),
+            frames: latest::Sender::new("".into()),
+            events: broadcast::Sender::new(256),
+            viewers: Arc::default(),
+            alarm: Mutex::default(),
+            woken: Condvar::new(),
+            engine,
+        }
+    }
+
     fn sampler(&self) -> MutexGuard<'_, Sampler> {
         lock(&self.sampler)
     }
@@ -220,26 +235,15 @@ impl Live {
 
     fn with(cfg: LiveConfig, src: Sources, sensor: Option<Sensor>, turns: Option<u64>) -> io::Result<Live> {
         let Sources { engine, exposition, facts, weights, plan } = src;
-        let telemetry = engine.telemetry();
-        let (files, records, epoch_unix_us) = (plan.files.clone(), telemetry.enabled(), telemetry.epoch_unix_us());
-        let series = Arc::new(Series { weights: export::weights(&weights), ..Default::default() });
-        let shared = Arc::new(Shared {
-            series: series.clone(),
-            sampler: Mutex::new(Sampler::new(Fixed { facts, weights, plan, records, epoch_unix_us })),
-            verdicts: watch::Verdicts::default(),
-            frames: latest::Sender::new("".into()),
-            events: broadcast::Sender::new(256),
-            viewers: Arc::default(),
-            alarm: Mutex::default(),
-            woken: Condvar::new(),
-            engine: engine.clone(),
-        });
+        let (ring, files) = (&engine.telemetry().ring, plan.files.clone());
+        // What was recorded before has its place in the numbers as far as the ring goes back.
+        let cursor = ring.written().saturating_sub(ring.capacity() as u64);
+        let shared = Arc::new(Shared::new(engine.clone(), facts, weights, plan));
         let probe = Probe {
-            // What was recorded before has its place in the numbers as far as the ring goes back.
-            cursor: telemetry.ring.written().saturating_sub(telemetry.ring.capacity() as u64),
+            cursor,
             engine,
             exposition,
-            series,
+            series: shared.series.clone(),
             sensor,
             host: Host::new(cfg.root.clone()),
             files,
@@ -375,8 +379,22 @@ enum Pace {
     Watched,
 }
 
+/// Until the clock has gone on to the next multiple of `every`, so that every second has a tick of its own.
+fn until_next(every: Duration, unix_ms: u64) -> Duration {
+    let every = u64::try_from(every.as_millis()).unwrap_or(u64::MAX).max(1);
+    Duration::from_millis(every - unix_ms % every)
+}
+
 impl Shared {
     fn run(&self, cfg: &LiveConfig, mut probe: Probe, turns: Option<u64>) {
+        // SAFETY: a call without pointers. On Linux it is this thread alone that becomes nicer.
+        unsafe { libc::nice(10) };
+        let (mut input, mut text) = (Input::new(), String::new());
+        self.ticks(cfg, turns, |watched| self.tick(&mut probe, &mut input, &mut text, watched));
+    }
+
+    /// Calls `tick` when it is time, and tells it whether somebody looks, until the [`Live`] is dropped.
+    fn ticks(&self, cfg: &LiveConfig, turns: Option<u64>, mut tick: impl FnMut(bool)) {
         /// However the thread ends, a panic included.
         struct Ends<'a>(&'a Series);
         impl Drop for Ends<'_> {
@@ -385,9 +403,6 @@ impl Shared {
             }
         }
         let _ends = Ends(&self.series);
-        // SAFETY: a call without pointers. On Linux it is this thread alone that becomes nicer.
-        unsafe { libc::nice(10) };
-        let (mut input, mut text) = (Input::new(), String::new());
         loop {
             let watched = self.viewers.load(SeqCst) > 0;
             let pace = match turns {
@@ -395,13 +410,16 @@ impl Shared {
                 None => Pace::Idle,
                 Some(seconds) => [Pace::Asleep, Pace::Idle, Pace::Watched][(unix_ms() / 1000 / seconds % 3) as usize],
             };
-            if pace != Pace::Asleep {
-                self.tick(&mut probe, &mut input, &mut text, pace == Pace::Watched);
+            let watched = pace == Pace::Watched;
+            // One that panics is no reason for the next ones not to come: whoever watches would wait for ever, and a server that stops
+            // would wait for them. Until one has gone well there are no series, as if the thread had ended.
+            if pace != Pace::Asleep && catch_unwind(AssertUnwindSafe(|| tick(watched))).is_err() {
+                lock(&self.series.text).clear();
+                if watched {
+                    self.goodbye(state(self.engine.health()));
+                }
             }
-            // By the clock, so that every second has a tick of its own.
-            let every = if pace == Pace::Watched { cfg.frame_every } else { cfg.idle_every };
-            let every = every.as_millis().max(1) as u64;
-            let sleep = Duration::from_millis(every - unix_ms() % every);
+            let sleep = until_next(if watched { cfg.frame_every } else { cfg.idle_every }, unix_ms());
             let alarm = lock(&self.alarm);
             let (mut alarm, _) = self.woken.wait_timeout_while(alarm, sleep, |a| !a.stop && !a.look).unwrap_or_else(PoisonError::into_inner);
             if alarm.stop {
@@ -433,11 +451,14 @@ impl Shared {
             done.iter().for_each(|r| self.tell("done", r));
         }
         let Some(frame) = frame else { return };
-        let ends = matches!(frame.state, EngineState::Draining | EngineState::Stopped | EngineState::Failed);
         self.frames.send_replace(json(&frame).into());
-        // Again and again, for those who come to look only then.
-        if ends {
-            self.tell("bye", &serde_json::json!({"reason": leaving(frame.state)}));
+        self.goodbye(frame.state);
+    }
+
+    /// Says to the viewers that it is over, if it is: again and again, for those who come to look only then.
+    fn goodbye(&self, s: EngineState) {
+        if matches!(s, EngineState::Draining | EngineState::Stopped | EngineState::Failed) {
+            self.tell("bye", &serde_json::json!({"reason": leaving(s)}));
         }
     }
 }
@@ -517,10 +538,12 @@ impl Probe {
         now
     }
 
-    /// How a request ended: `None` while it runs, `Some(None)` if the engine's log does not go back that far.
+    /// How a request ended: `None` while it waits or runs, `Some(None)` if it does not wait and the engine's log does not go back that
+    /// far.
     fn ending(&self, id: u64) -> Option<Option<&'static str>> {
-        match self.engine.request_log(RequestId(id)).last() {
-            None => Some(None),
+        let id = RequestId(id);
+        match self.engine.request_log(id).last() {
+            None => (!self.engine.is_queued(id)).then_some(None),
             Some(RequestState::Done(why)) => Some(Some(match why {
                 DoneReason::Stop => "stop",
                 DoneReason::Length => "length",

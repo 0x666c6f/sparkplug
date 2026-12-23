@@ -37,10 +37,18 @@ HTTP with JSON). A request that carries a `traceparent` header joins its caller'
 - **Compare steps of one shape.** A step's time depends on the slots that decode together (`streams`), the drafts
   in the window (`k`) and little else. More load moves every unlabelled step metric without anything being slower.
   The table "Steps by shape" and `sparkplug_decode_step_by_shape_seconds` keep the shapes apart.
-- **When a draft pays.** On the GB10 a step takes about 12.75 ms + 1.913 ms per row, with `streams × (1 + K)` rows
-  (fit to K = 2 runs of 1, 4 and 8 streams, December 2026). One more draft per slot adds `streams` rows, so it pays
-  once it is accepted more often than `tokens per step × streams × 1.913 ms ÷ step time`. At 2.1 tokens per step
-  that is 0.22 with 1 stream, 0.45 with 4 and 0.55 with 8.
+- **When a draft pays.** One more draft per slot makes the step longer, so it has to be right often enough. On the GB10
+  the first one pays from this acceptance on, and a second one if it is right as often as the first
+  ([ADR-003](../../docs/ADRs/ADR-003-strict-c1-v1-fifo.md#what-a-row-is-worth), December 2026):
+
+  | Streams | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|
+  | First draft | 0.10 | 0.28 | 0.29 | 0.30 | 0.37 | 0.38 | 0.40 | 0.39 |
+  | Second draft | 0.45 | 0.46 | 0.60 | 0.62 | 0.62 | 0.71 | 0.70 | 0.71 |
+
+  The panel "MTP drafts accepted, by position" counts a second draft only if the first was right too: where 0.71 of the
+  first ones are right and 0.56 of the second ones behind them, it shows 0.71 and 0.40. The engine works this out for
+  each step and makes as many drafts as pay, up to `--mtp-k`, so `k` moves with the text and the load.
 - **Live and final counts.** `sparkplug_generation_tokens_total` takes a request's tokens when it ends. The panel
   "Tokens per second" reads `sparkplug_decode_tokens_total` instead, which moves with every step.
 - **Quantiles are estimates** from buckets. Between 5 and 150 ms no step bucket is wider than a tenth of its lower
@@ -64,7 +72,7 @@ Critical: nobody is served. Warning: clients notice. Info: worth a look.
 | `SparkplugDraftsRejected` | warning | Try the same prompts with `x_mtp_k` 0 and 2. If the text is not to blame, the drafter is broken. |
 | `SparkplugLowMemory` | warning | Find what else uses the unified memory; `--max-context` and `--max-concurrency` set the KV space. |
 | `SparkplugMemoryGrows` | warning | Restart it before the machine runs out, and keep the metrics: a server on a GPU takes all its memory at the start. |
-| `SparkplugSelfCheckOverdue` | warning | `curl -X POST` its `/selfcheck`. If the answer comes, the server was busy; if it does not, the engine hangs. |
+| `SparkplugSelfCheckOverdue` | warning | `curl -X POST` its `/selfcheck`, with `-H "Authorization: Bearer KEY"` if it has an API key. If the answer comes, the server was busy; if it does not, the engine hangs. |
 | `SparkplugNoKnownAnswers` | info | Record them once ([OPS_DEPLOY.md](../../docs/OPS_DEPLOY.md) §6). Without them a server that computes nonsense goes on. |
 | `SparkplugSsdCacheNotSaving` | info | Make room on the drive (16 GiB have to stay free) or raise `--ssd-cache-budget`: saving goes on by itself within 30 s. If `writes_disabled` is 1, a write failed or the start found no room at all, and it takes a restart. |
 | `SparkplugHeadScreenWrong` | warning | Serve with `--no-head-screen` and keep the prompt. The audit looks at every 128th screened step; `--head-audit N` changes that, and 0 turns it off, this alert with it. |
@@ -86,5 +94,9 @@ sparkplug-cli --test deploy` looks for the same names on the page of `sparkplug 
 layout of the dashboard, the flags that the texts name. With `promtool` on the path it plays the alerts through as well.
 It refuses a query that picks a bucket by its bound, such as `le="1"`: Prometheus 3 stores that one as `le="1.0"`, and
 Prometheus 2 as it stands.
+
+`python3 -B deploy/validate.py` takes a second and looks at all of `deploy/`: whether the program that a file is for can
+read it, and whether the source has the flags, variables, series, labels and endpoints that it names. It ends with
+`nothing is wrong`, or says what is and where.
 
 Edit the dashboard in Grafana, export it with "Export for sharing externally" off, and replace the file.

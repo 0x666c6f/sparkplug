@@ -31,10 +31,11 @@ use sparkplug_core::backend::*;
 use sparkplug_core::backend_v3::*;
 use sparkplug_core::error::ArchError;
 use sparkplug_core::ids::TokenId;
-use sparkplug_core::weights::{TensorFormat, TensorRole as R, TensorView, WeightStore};
+use sparkplug_core::weights::{TensorFormat, TensorRole as R, TensorView, WeightStore, LAYER_GLOBAL};
 
 use crate::dense::{bf16_rows, tile_rows};
 use crate::hybrid::spk_weight;
+use crate::{fits, positive};
 
 const ELEM: u32 = Elem::Bf16 as u32;
 
@@ -121,7 +122,7 @@ impl DflashDims {
             kv_heads: size(p, "n_kv_heads")?,
             head_dim: size(p, "head_dim")?,
             hidden: size(p, "hidden_dim")?,
-            eps: p["norm_eps"].as_f64().filter(|e| *e > 0.0).ok_or_else(|| bad(format!("norm_eps is {}", p["norm_eps"])))? as f32,
+            eps: positive(&p["norm_eps"]).ok_or_else(|| bad(format!("norm_eps is {}", p["norm_eps"])))?,
             windows: list("layer_windows")?.iter().map(window).collect::<Result<_, _>>()?,
             taps: list("target_layers")?.iter().map(|v| number(v).ok_or_else(|| bad(format!("target_layers holds {v}")))).collect::<Result<_, _>>()?,
             mask: number(&p["mask_token_id"]).filter(|t| *t < model.vocab).ok_or_else(|| bad(format!("mask_token_id is {}", p["mask_token_id"])))?,
@@ -139,7 +140,7 @@ impl DflashDims {
             (d.head_dim != model.head_dim, format!("heads of {}, the model's are of {}", d.head_dim, model.head_dim)),
             // What transformers gives for the last layer is not its output, but that after the final norm.
             (
-                d.taps.is_empty() || d.taps.windows(2).any(|w| w[0] >= w[1]) || d.taps.iter().any(|t| t + 1 >= model.layers),
+                d.taps.is_empty() || d.taps.windows(2).any(|w| w[0] >= w[1]) || d.taps.iter().any(|t| *t >= model.layers - 1),
                 format!("target layers {:?} of a model of {}", d.taps, model.layers),
             ),
             (d.block < 2, format!("a block of {} rows", d.block)),
@@ -147,10 +148,15 @@ impl DflashDims {
             (d.windows.iter().flatten().any(|w| *w < d.block), format!("windows {:?} over blocks of {} rows", d.windows, d.block)),
             (model.d_model % d.conv_groups != 0, format!("{} columns in {} groups", model.d_model, d.conv_groups)),
             (d.top_k > model.vocab, format!("{} candidates of {} tokens", d.top_k, model.vocab)),
+            // Its tensors count their layers on from the model's, in 16 bits.
+            (d.layers > LAYER_GLOBAL as u32 - model.layers, format!("{} layers after the model's {}", d.layers, model.layers)),
         ];
         if let Some((_, what)) = wrong.into_iter().find(|(wrong, _)| *wrong) {
             return Err(bad(what));
         }
+        fits("drafter: n_heads and head_dim", &[d.q_heads, d.head_dim])?;
+        fits("drafter: conv_taps and conv_groups", &[d.conv_taps, d.conv_groups])?;
+        fits("drafter: target_layers and dim", &[d.taps.len() as u32, model.d_model])?;
         d.kv = KvSpan::of(&d, model)?;
         Ok(d)
     }
@@ -245,9 +251,10 @@ impl KvSpan {
         if unit % model_layer.min(layer) != 0 {
             return Err(ArchError::Unsupported(format!("a drafter with {layer} bytes of K and V a layer behind a model with {model_layer}")));
         }
-        let first = (model.layers * model_layer).next_multiple_of(layer);
-        let row_bytes = (first + d.layers * layer).next_multiple_of(unit);
-        Ok(KvSpan { row_bytes, model_layers: row_bytes / model_layer, layers: row_bytes / layer, first: first / layer })
+        let first = (model.layers as u64 * model_layer as u64).next_multiple_of(layer as u64);
+        let row = (first + d.layers as u64 * layer as u64).next_multiple_of(unit as u64);
+        let row_bytes = u32::try_from(row).map_err(|_| ArchError::BadShape(format!("params.json: drafter: a KV row of {row} bytes")))?;
+        Ok(KvSpan { row_bytes, model_layers: row_bytes / model_layer, layers: row_bytes / layer, first: first as u32 / layer })
     }
 }
 
@@ -630,16 +637,43 @@ pub(crate) mod tests {
             ("layer_windows", json!([0, 1, 1, 1, 1]), "layer_windows holds 0"),
             ("target_layers", json!([1, 13, 51]), "target layers [1, 13, 51] of a model of 52"),
             ("target_layers", json!([]), "target layers []"),
+            ("target_layers", json!([1, 13, u32::MAX]), "target layers [1, 13, 4294967295] of a model of 52"),
             ("mask_token_id", json!(202048), "mask_token_id is 202048"),
             ("block_size", json!(1), "a block of 1 rows"),
             ("block_size", json!(4096), "over blocks of 4096 rows"),
             ("conv_groups", json!(100), "6656 columns in 100 groups"),
             ("norm_eps", json!(0.0), "norm_eps is 0.0"),
+            // In FP32 they are infinite and zero.
+            ("norm_eps", json!(1e300), "norm_eps is 1e+300"),
+            ("norm_eps", json!(1e-60), "norm_eps is 1e-60"),
         ] {
             let mut v = released();
             v[key] = value;
             let m = DflashDims::from_params(&v, MODEL).unwrap_err().to_string();
             assert!(m.contains(says), "{says}: {m}");
+        }
+    }
+
+    /// Rows, widths and the bytes of a KV row are counted in 32 bits, and layers in 16.
+    #[test]
+    fn sizes_that_cannot_be_counted_are_refused() {
+        let read = |model: Model, edits: &[(&str, Value)]| {
+            let mut v = released();
+            edits.iter().for_each(|(key, value)| v[*key] = value.clone());
+            DflashDims::from_params(&v, model).map_err(|e| e.to_string())
+        };
+        let layers = |n: usize| [("n_layers", json!(n)), ("layer_windows", json!(vec![2048; n]))];
+        let [n, windows] = layers(65_483);
+        assert_eq!(read(MODEL, &[n.clone(), windows.clone()]).unwrap().layers, 65_483);
+        for (model, edits, says) in [
+            (MODEL, layers(65_484).to_vec(), "65484 layers after the model's 52"),
+            (MODEL, vec![("n_heads", json!(1 << 30))], "n_heads and head_dim [1073741824, 128]"),
+            (MODEL, vec![("conv_taps", json!(1 << 25))], "conv_taps and conv_groups [33554432, 416]"),
+            (Model { d_model: 1 << 29, ..MODEL }, vec![("conv_groups", json!(256))], "target_layers and dim [5, 536870912]"),
+            (MODEL, vec![n, windows, ("n_heads", json!(256)), ("n_kv_heads", json!(256))], "a KV row of 8583118848 bytes"),
+        ] {
+            let said = read(model, &edits);
+            assert!(matches!(&said, Err(e) if e.contains(says)), "{says}: {said:?}");
         }
     }
 }

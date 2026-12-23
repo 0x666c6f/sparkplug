@@ -71,12 +71,25 @@ impl Headers {
         })
     }
 
-    /// `text` without the words of the values, for the log: a collector that refuses a key may repeat it.
+    /// `text` without the words of the values, for the log: a collector that refuses a key may repeat it,
+    /// as it is or escaped, as JSON, HTML or a URL has it. In the latter case all of the text is shown
+    /// without its escapes.
     /// Words of up to three characters stay. They are no secret, and the text would be full of holes.
     pub(crate) fn hide(&self, text: &str) -> String {
         let mut words: Vec<&str> = self.0.iter().flat_map(|(_, value)| value.split_whitespace()).filter(|w| w.len() > 3).collect();
         words.sort_by_key(|w| Reverse(w.len())); // one may be a part of another
-        words.iter().fold(text.into(), |text: String, word| text.replace(word, "***"))
+        let without = |text: &str| words.iter().fold(text.to_string(), |text, word| text.replace(word, "***"));
+        let mut hidden = without(text);
+        let mut plain = hidden.clone();
+        // Twice: an answer may quote another one, whose escapes are escaped then.
+        for _ in 0..2 {
+            plain = unescaped(&plain);
+            if words.iter().any(|word| plain.contains(word)) {
+                plain = without(&plain);
+                hidden.clone_from(&plain);
+            }
+        }
+        hidden
     }
 }
 
@@ -114,6 +127,55 @@ fn decoded(s: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// `text` with the characters themselves where JSON (`\u003d`, `\/`), HTML (`&#61;`, `&amp;`) or a URL
+/// (`%3D`) has written something else for them, as far as the value of a header can hold them.
+fn unescaped(text: &str) -> String {
+    let (mut plain, mut rest) = (String::with_capacity(text.len()), text);
+    while let Some(at) = rest.find(['\\', '&', '%']) {
+        plain.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let length = match escape(rest) {
+            Some((c, length)) => {
+                plain.push(c);
+                length
+            }
+            None => {
+                plain.push_str(&rest[..1]);
+                1
+            }
+        };
+        rest = &rest[length..];
+    }
+    plain + rest
+}
+
+/// The character that `s` begins with an escape for, and the length of that.
+fn escape(s: &str) -> Option<(char, usize)> {
+    let hex = |digits: &str| u8::from_str_radix(digits, 16).ok();
+    let (code, length) = match s.as_bytes() {
+        [b'%', ..] => (hex(s.get(1..3)?)?, 3),
+        [b'\\', b'u', ..] => (hex(s.get(2..6)?)?, 6),
+        [b'\\', c @ (b'"' | b'\\' | b'/'), ..] => (*c, 2),
+        [b'&', ..] => {
+            let end = s.bytes().take(10).position(|b| b == b';')?;
+            let code = match s.get(1..end)? {
+                "amp" => b'&',
+                "lt" => b'<',
+                "gt" => b'>',
+                "quot" => b'"',
+                "apos" => b'\'',
+                number => {
+                    let number = number.strip_prefix('#')?;
+                    number.strip_prefix(['x', 'X']).map_or_else(|| number.parse().ok(), hex)?
+                }
+            };
+            (code, end + 1)
+        }
+        _ => return None,
+    };
+    matches!(code, b' '..=b'~').then_some((code.into(), length))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,6 +191,8 @@ mod tests {
             ("authorization=Bearer abc==,x=y", "authorization: Bearer abc==\r\nx: y\r\n"),
             ("a=1%2C2%25%3d", "a: 1,2%=\r\n"),
             ("a=1+1", "a: 1+1\r\n"),
+            ("a=1;b=2", "a: 1;b=2\r\n"),
+            ("a=%20padded%20", "a:  padded \r\n"),
             ("empty=", "empty: \r\n"),
             ("Key=1,other=2,key=3", "other: 2\r\nkey: 3\r\n"),
         ] {
@@ -188,6 +252,63 @@ mod tests {
         ] {
             assert_eq!(h.hide(said), want);
             assert_eq!(Headers::default().hide(said), said);
+        }
+    }
+
+    /// A key in base64 has characters that some writers of JSON or HTML escape, each of them others, and
+    /// that a URL cannot have as they are.
+    #[test]
+    fn a_value_is_hidden_however_it_is_escaped() {
+        let h: Headers = "authorization=Basic dXNlcjpw+/YXNz==,x-key=<it's>&\"me\"".parse().unwrap();
+        for said in [
+            r"dXNlcjpw+/YXNz==",
+            r"dXNlcjpw+\/YXNz==",
+            r"dXNlcjpw+/YXNz\u003d\u003d",
+            r"dXNlcjpw\u002B/YXNz==",
+            r"\u0064XNlcjpw+/YXNz\u003D=",
+            "dXNlcjpw%2B%2FYXNz%3D%3D",
+            "dXNlcjpw%2b/YXNz=%3d",
+            "dXNlcjpw+&#47;YXNz&#61;&#061;",
+            "dXNlcjpw&#x2B;/YXNz&#X3d;=",
+            "&lt;it&apos;s&gt;&amp;&quot;me&quot;",
+            "&lt;it&#39;s&gt;&amp;&#34;me&#34;",
+            // An answer that quotes another one.
+            r"dXNlcjpw+\\/YXNz\\u003d\\u003d",
+            r"dXNlcjpw+\\\/YXNz==",
+            "dXNlcjpw%252B%252FYXNz%253D%253D",
+        ] {
+            assert_eq!(h.hide(&format!("{{\"message\":\"no such key: {said}, 100% sure\"}}")), "{\"message\":\"no such key: ***, 100% sure\"}", "{said}");
+            assert_eq!(h.hide(&format!("{said} and dXNlcjpw+/YXNz== and {said}")), "*** and *** and ***", "{said}");
+        }
+        // What has no key in it is shown as it came, and what is no escape is none.
+        for said in [r#"{"a":"a \"quoted\" \u003cword\u003e\n"}"#, "<p>a &lt; b &amp;&#38; c</p>", "http://c/a%20b?c=%3D&d=%25"] {
+            assert_eq!(h.hide(said), said);
+        }
+        for said in [
+            "%",
+            "%2",
+            "%zz",
+            "%é",
+            "%0a",
+            r"\",
+            r"\u",
+            r"\u00",
+            r"\u00é",
+            r"\é",
+            r"\n",
+            "&",
+            "&;",
+            "&amp",
+            "&nbsp;",
+            "&#;",
+            "&#x;",
+            "&#300;",
+            "&#10;",
+            "&é;",
+            "&#x0000000000003d;",
+        ] {
+            assert_eq!((h.hide(said), h.hide(&format!("{said} Basic %3D{said}"))), (said.into(), format!("{said} *** %3D{said}")), "nothing else is touched");
+            assert_eq!(h.hide(&format!("{said} Basi%63 {said}")), format!("{said} *** {said}"));
         }
     }
 }

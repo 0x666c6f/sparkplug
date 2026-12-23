@@ -574,6 +574,104 @@ fn what_is_no_number_is_no_finding() {
     assert_eq!(s.finding("memory_low", Severity::Warning).text, text);
 }
 
+/// Zeros, negative numbers and more than a counter holds stand where nobody has measured, or somebody has written them there.
+#[test]
+fn a_number_that_cannot_be_is_as_good_as_none() {
+    // Of memory that the server knows nothing of, the machine does. Never the total of one and what is left of the other.
+    let mut s = healthy();
+    s.meminfo = s.meminfo.replace("64160156", "4160156");
+    let text = "4.0 of 121.6 GiB of memory are available";
+    for (total, available) in
+        [(json!(0), json!(0)), (json!(null), json!(5)), (json!(127_533_224_u64), json!(null)), (json!(-1), json!(-1.5)), (json!(1e300), json!(0))]
+    {
+        s.set("/frame/memory/total_bytes", total.clone());
+        s.set("/frame/memory/available_bytes", available.clone());
+        assert_eq!(s.finding("memory_low", Severity::Warning).text, text, "{total} {available}");
+    }
+    // Neither does. That something waited for it is still worth a word.
+    s.meminfo = "MemFree:         9000000 kB\n".into();
+    assert_eq!(s.findings(), []);
+    s.set("/frame/memory/pressure_avg10", json!(23.4));
+    assert_eq!(s.finding("memory_low", Severity::Warning).text, "something waited for memory 23 % of the time");
+    s.set("/frame/memory/pressure_avg10", json!(1e18));
+    assert_eq!(s.finding("memory_low", Severity::Warning).text, "something waited for memory 100 % of the time");
+    // Nothing is left, and that is not less than nothing.
+    s = healthy();
+    s.set("/frame/memory/available_bytes", json!(-0.0));
+    assert_eq!(s.finding("memory_low", Severity::Critical).text, "0.0 of 121.6 GiB of memory are available");
+
+    s = healthy();
+    for by_source in
+        [json!({"mtp": {"drafted": 1e308, "accepted": 1}, "lookup": {"drafted": 1e308, "accepted": 1}}), json!({"mtp": {"drafted": 8720, "accepted": -9e9}})]
+    {
+        s.set("/frame/decode/by_source", by_source);
+        assert!(s.findings().iter().all(|f| f.text == "0 % of 8720 drafts were accepted, and they pay above 22 %"), "{:?}", s.findings());
+    }
+    s = healthy();
+    s.set("/frame/uptime_s", json!(-5));
+    assert_eq!(Report::of(&s.bundle()).uptime_s, None);
+}
+
+/// Files of the kernel end with a line, and one that does not was cut off: 64 kB may have been 64 GB.
+#[test]
+fn half_a_number_is_none() {
+    let mut s = healthy();
+    s.snapshot = None;
+    s.meminfo = "MemTotal:       127533224 kB\nMemAvailable:   64".into();
+    assert_eq!(s.findings(), []);
+    s.meminfo += " kB\n";
+    assert_eq!(s.finding("memory_low", Severity::Critical).text, "0.0 of 121.6 GiB of memory are available");
+}
+
+/// A machine without one that NVML knows, or without any, has `null` there.
+#[test]
+fn a_server_without_a_gpu_is_well() {
+    let mut s = healthy();
+    for gpu in [json!(null), json!({}), json!({"throttle": null}), json!({"throttle": []}), json!({"throttle": [null, 5]})] {
+        s.set("/frame/gpu", gpu);
+        assert_eq!(s.findings(), []);
+    }
+    // The figures of the frame have gone as well, or all that the page knows.
+    let whole = Report::of(&healthy().bundle());
+    for (path, state) in [("/frame", "busy"), ("/weights", "busy"), ("/anomalies", "busy")] {
+        s = healthy();
+        s.set(path, json!(null));
+        let report = Report::of(&s.bundle());
+        assert_eq!((report.findings, report.state.as_deref(), report.steps.len()), (vec![], Some(state), whole.steps.len()), "{path}");
+    }
+}
+
+#[test]
+fn a_sample_may_have_its_time_behind_it_and_a_label_any_text() {
+    let mut s = healthy();
+    s.snapshot = None;
+    let mut of = |metrics: &str| {
+        s.metrics = metrics.into();
+        let report = Report::of(&s.bundle());
+        (report.active, report.queued, report.serves)
+    };
+    assert_eq!(of("sparkplug_active_requests 3 1797926400123\nsparkplug_queue_depth\t 4\n"), (Some(3), Some(4), None));
+    assert_eq!(of("sparkplug_active_requests\nsparkplug_active_requests_x 3\nsparkplug_queue_depth{} 4\nsparkplug_queue_depth -4\n"), (None, None, None));
+    // One name is the end of another, and a value has a quote, a comma or the name of a label in it.
+    let serves = |labels: &str| {
+        let mut s = healthy();
+        s.snapshot = None;
+        s.metrics = format!("sparkplug_build_info{{{labels}}} 1\n");
+        Report::of(&s.bundle()).serves
+    };
+    let expected = Some("tiny by the recipe w4".to_string());
+    for labels in [
+        r#"arch="tiny",recipe="w4""#,
+        r#"search="big",arch="tiny",of_recipe="w8",recipe="w4""#,
+        r#"version="1\",arch=\"big",git_sha="\\",arch="tiny", recipe="w4",arch="big""#,
+    ] {
+        assert_eq!(serves(labels), expected, "{labels}");
+    }
+    for labels in ["", "arch", "arch=", r#"arch=""#, r#"arch="tiny"#, r#"arch="tiny","#, r#"arch="tiny",recipe="w4\""#] {
+        assert_eq!(serves(labels), None, "{labels}");
+    }
+}
+
 #[test]
 fn requests_whose_logits_were_no_numbers() {
     let failed = |failed: u64, by_the_engine: u64, without_numbers: u64| {
@@ -645,6 +743,35 @@ fn requests_that_failed_and_open_anomalies() {
     assert_eq!(s.finding("step_slow", Severity::Warning).text, "Steps take 21 ms (open for 90.0 s, request 812)");
 }
 
+/// It is open, whether or not it says since when.
+#[test]
+fn an_open_anomaly_is_told_with_what_it_has() {
+    let mut s = healthy();
+    let now = s.meta().created_unix_ms;
+    for (more, expected) in [
+        (json!({}), "It is hot"),
+        (json!({"request": 7}), "It is hot (request 7)"),
+        (json!({"since_unix_ms": -5, "request": "7"}), "It is hot"),
+        // The clock was set back since.
+        (json!({"since_unix_ms": now + 60_000}), "It is hot (open for 0.0 ms)"),
+        (
+            json!({"since_unix_ms": 0, "request": u64::MAX}),
+            &format!("It is hot (open for {} h {} min, request 18446744073709551615)", now / 3_600_000, now / 60_000 % 60),
+        ),
+    ] {
+        let mut anomaly = json!({"kind": "gpu_throttled", "severity": "serious", "text": "It is hot."});
+        anomaly.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        s.set("/anomalies/0", anomaly);
+        assert_eq!(s.finding("gpu_throttled", Severity::Serious).text, expected);
+    }
+    for none in [json!(null), json!([]), json!("hot"), json!({"severity": "serious", "text": "It is hot."}), json!({"kind": 5})] {
+        s.set("/anomalies/0", none);
+        assert_eq!(s.findings(), []);
+    }
+    s.set("/anomalies/0", json!({"kind": "of_later", "severity": "awful"}));
+    assert_eq!(s.finding("of_later", Severity::Warning).text, "the server gave no text");
+}
+
 #[test]
 fn what_the_doctor_found() {
     let mut s = healthy();
@@ -658,6 +785,9 @@ fn what_the_doctor_found() {
     s.state("starting");
     let other = |name: &str| (name.to_string(), Severity::Serious, "mend it".to_string());
     assert_eq!(of(&s), [driver, other("doctor_memory"), other("doctor_port"), memlock]);
+    // A check that says nothing more is still one that failed.
+    s.doctor["checks"] = json!([{"check": "driver", "status": "fail"}, {"check": "x", "status": "of later"}, {"status": "fail"}, null]);
+    assert_eq!(s.finding("doctor_driver", Severity::Serious).text, "the doctor gave no detail");
 }
 
 #[test]
@@ -674,6 +804,29 @@ fn the_worst_comes_first_and_files_that_cannot_be_read_last() {
     parts.iter_mut().find(|p| p.path == part::METRICS).unwrap().bytes.push(0xff);
     let found = examine(&read(&common::packed(&parts)[..]).unwrap());
     assert_eq!(found.iter().map(|f| f.text.as_str()).collect::<Vec<_>>(), ["metrics.prom is not what this sparkplug can read"]);
+}
+
+/// Of a file that is empty, cut off, too deep or too long, the report says that. The others are looked at all the same.
+#[test]
+fn a_file_that_cannot_be_read_hides_no_other() {
+    let deep = "[".repeat(100_000);
+    let long = format!("{{\"x\": \"{}\"}}", "x".repeat(4 << 20));
+    let texts = ["", "null", "5", "[{}]", "{\"checks\": [", "{\"error\": 1e999}", "\u{feff}{}", &deep, &long];
+    for path in [part::SNAPSHOT, part::DOCTOR, part::FAULT] {
+        for text in texts {
+            let mut s = healthy();
+            s.metrics += "sparkplug_device_errors_total 1\n";
+            let mut parts = s.parts();
+            parts.retain(|p| p.path != path);
+            parts.push(Part { path, bytes: text.into() });
+            let found = examine(&read(&common::packed(&parts)[..]).unwrap());
+            let texts: Vec<&str> = found.iter().map(|f| f.text.as_str()).collect();
+            assert_eq!(texts, ["1 request failed", &format!("{path} is not what this sparkplug can read")], "{path} {:.40}", text);
+        }
+    }
+    // Nothing in them is nothing wrong.
+    let empty = [part::METRICS, part::MEMINFO, part::TRACE, "host/pressure", "host/cgroup"].map(|path| Part { path, bytes: vec![] });
+    assert_eq!(examine(&read(&common::packed(&empty)[..]).unwrap()), []);
 }
 
 #[test]
@@ -726,6 +879,61 @@ fn a_report_is_for_a_person_and_for_a_program() {
     assert_eq!((empty.state, empty.steps.len(), empty.findings.len()), (None, 0, 0));
 }
 
+/// A bundle may come from anybody. What turns the text around or colours it is gone from both forms, and sums do not overflow.
+#[test]
+fn a_report_of_a_strange_bundle_can_be_printed() {
+    let odd = "a\u{9b}31mb\u{202e}c\u{85}d\u{2028}e\u{7f}f\u{1b}]0;g\u{7}";
+    let long = "words ".repeat(300);
+    let mut s = healthy();
+    s.set("/engine/arch", json!(odd));
+    s.set("/engine/backend", json!(odd));
+    s.set("/frame/gpu/throttle", Value::from(vec![odd; 5000]));
+    let meta = Meta { reason: Reason::Fault { message: format!("{odd}{long}") }, version: odd.into(), git_sha: odd.into(), ..s.meta() };
+    let mut out = vec![];
+    write(&s.parts(), &meta, &Redactor::new(), &mut out).unwrap();
+    let mut report = Report::of(&read(&out[..]).unwrap());
+    let (text, json) = (report.to_string(), report.to_json());
+    for text in [&text, &json.to_string()] {
+        assert!(!text.chars().any(|c| c.is_control() && c != '\n' || matches!(c, '\u{2028}' | '\u{202e}')), "{text:?}");
+        assert!(text.contains("a 31mb c d e f ]0;g"), "{text}");
+    }
+    // A program gets all of the message, and a person as much as is good to read.
+    assert!(json["bundle"]["reason"]["fault"]["message"].as_str().unwrap().ends_with(&long));
+    assert!(text.lines().all(|l| l.chars().count() < 700), "{text}");
+
+    let file = sparkplug_diag::FileEntry { path: "a".into(), bytes: u64::MAX, crc32: 0 };
+    report.manifest.files = vec![file.clone(), file];
+    report.uptime_s = Some(f64::INFINITY);
+    let text = report.to_string();
+    assert!(text.contains("\nfiles    2 files with 18446744073709551615 bytes, as the manifest says\n"), "{text}");
+}
+
+/// Every shape of a trace is looked for in the snapshot, and what is known of a kind of anomaly belongs to each of that kind.
+#[test]
+fn many_shapes_and_anomalies_are_looked_at_in_a_moment() {
+    let mut s = healthy();
+    for i in 0..40_000u64 {
+        let line = format!(
+            "{{\"type\":\"span\",\"kind\":\"decode_step\",\"t_us\":{},\"dur_us\":9,\"batch\":{},\"rows\":{}}}\n",
+            s.now_us + i,
+            1 + i % 200,
+            1 + i / 200
+        );
+        s.more += &line;
+    }
+    s.set("/frame/latency/steps", (0..40_000).map(|k| json!({"streams": 300, "k": k, "source": "mtp"})).collect());
+    s.set("/anomalies", (0..20_000).map(|i| json!({"kind": if i % 2 == 0 { "memory_low" } else { "panic" }, "text": "It is so."})).collect());
+    s.metrics += &"sparkplug_none_of_these{of=\"it\"} 5\n".repeat(100_000);
+    s.metrics += "sparkplug_memory_refused_total 2\n";
+    let bundle = s.bundle();
+    let begin = computed_ms();
+    let found = examine(&bundle);
+    let took = computed_ms() - begin;
+    let of = |text: &str| found.iter().filter(|f| f.text == text).count();
+    assert_eq!((of("It is so"), of("It is so; 2 requests refused for want of memory"), found.len()), (10_000, 10_000, 20_000));
+    assert!(took < 10_000, "{took} ms");
+}
+
 /// As many requests and silences as a file may have, made to keep the reader busy.
 #[test]
 fn a_long_trace_is_read_in_a_moment() {
@@ -752,7 +960,7 @@ fn nonsense_in_a_bundle_does_no_harm() {
     (0..9).for_each(|i| s.came(900 + i, s.now_us + i * SECOND));
     (0..5).for_each(|i| s.went(900 + i, s.now_us + i * SECOND, s.now_us + i * 2 * SECOND, "failed"));
     let parts = s.parts();
-    let odd: [&[u8]; 10] = [b"18446744073709551615", b"-1", b"1e308", b"null", b"\"\\u0000\"", b"[]", b"{}", b"0", b"", b"\xff"];
+    let odd: [&[u8]; 11] = [b"18446744073709551615", b"-1", b"-0.0", b"1e308", b"null", b"\"\\u0000\"", b"[]", b"{}", b"0", b"", b"\xff"];
     let mut random = Random(3);
     for _ in 0..1500 {
         let mut parts = parts.clone();
@@ -776,6 +984,7 @@ fn nonsense_in_a_bundle_does_no_harm() {
         let report = Report::of(&read(&out[..]).unwrap());
         let text = report.to_string() + &report.to_json().to_string();
         assert!(!text.chars().any(|c| c.is_control() && c != '\n'), "{text:?}");
+        assert!(!["NaN", "inf ", "-0", "00000000000000000000000000"].iter().any(|odd| report.findings.iter().any(|f| f.text.contains(odd))), "{text}");
     }
     // Many steps, each as long as a number can say.
     s = healthy();

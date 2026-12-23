@@ -1,9 +1,15 @@
 //! Procedural codebooks: the value of a trellis state is computed from the state, so the decoder
 //! streams no table (QTIP §3.2, arXiv 2406.11235v4).
-use sparkplug_core::numerics::f16_to_f32;
 
 /// FP16 bit pattern of 0.922, the `m` constant of the 3INST code.
 const INST3_M: u32 = 0x3B60;
+
+/// The FP16 number `half` as FP32, for the halves of 3INST alone. The mask and `m` leave them an exponent of 12 to 15:
+/// none is zero, subnormal or infinite, so their bits only move into place and the bias of the exponent from 15 to 127.
+#[inline]
+fn widen(half: u32) -> f32 {
+    f32::from_bits((half & 0x8000) << 16 | (((half & 0x7FFF) << 13) + ((127 - 15) << 23)))
+}
 
 /// A code that maps an `L`-bit trellis state to one weight value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -35,7 +41,7 @@ impl Codebook {
             Codebook::Inst3 => {
                 let x = state.wrapping_mul(89_226_354).wrapping_add(64_248_484);
                 let y = (x & 0x8FFF_8FFF) ^ ((INST3_M << 16) | INST3_M);
-                f16_to_f32(y as u16) + f16_to_f32((y >> 16) as u16)
+                widen(y & 0xFFFF) + widen(y >> 16)
             }
             Codebook::Mad1 => {
                 let x = state.wrapping_mul(34_038_481).wrapping_add(76_625_530);
@@ -45,13 +51,14 @@ impl Codebook {
         }
     }
 
-    /// The raw values of all `2^l_bits` states and their root mean square.
+    /// The raw values of all `2^l_bits` states and their root mean square. A state is a `u32`: 31 bits at most.
     pub fn table(self, l_bits: u32) -> CodeTable {
+        assert!(l_bits < 32, "a table of 2^{l_bits} states");
         let raw: Vec<f32> = (0..1u32 << l_bits).map(|s| self.raw(s)).collect();
-        let energy: f64 = raw.iter().map(|&v| v as f64 * v as f64).sum();
-        let mean: f64 = raw.iter().map(|&v| v as f64).sum::<f64>() / raw.len() as f64;
-        let rms = (energy / raw.len() as f64).sqrt();
-        CodeTable { raw, rms: rms as f32, mean: mean as f32 }
+        // Both sums in the order of the states: the rms is a part of every stored scale.
+        let (energy, sum) = raw.iter().fold((0f64, 0f64), |(energy, sum), &v| (energy + v as f64 * v as f64, sum + v as f64));
+        let n = raw.len() as f64;
+        CodeTable { raw, rms: (energy / n).sqrt() as f32, mean: (sum / n) as f32 }
     }
 }
 
@@ -69,7 +76,7 @@ pub struct CodeTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sparkplug_core::numerics::round_f16;
+    use sparkplug_core::numerics::{f16_to_f32, round_f16};
 
     #[test]
     fn ids_name_one_code_each() {
@@ -87,6 +94,38 @@ mod tests {
         assert!((inexact - 0.423).abs() < 5e-4, "{inexact} of the values are not FP16 numbers");
         let noise = crate::metrics::sqnr_db(&raw, &rounded);
         assert!((noise - 72.8).abs() < 0.05, "rounding them is noise at {noise} dB; the code itself has 23.3 dB at 4.0 bits");
+    }
+
+    /// The three instructions as QTIP states them, with the FP16 conversion of the converter.
+    #[test]
+    fn inst3_is_the_sum_of_two_fp16_numbers() {
+        let halves = |s: u32| (s.wrapping_mul(89_226_354).wrapping_add(64_248_484) & 0x8FFF_8FFF) ^ 0x3B60_3B60;
+        // Every state of a trellis, then states no trellis has: the hash is defined for them too.
+        for s in (0..1 << 16).chain((1 << 16..u32::MAX).step_by(65_521)) {
+            let y = halves(s);
+            let want = f16_to_f32(y as u16) + f16_to_f32((y >> 16) as u16);
+            assert_eq!(Codebook::Inst3.raw(s).to_bits(), want.to_bits(), "state {s}");
+        }
+    }
+
+    #[test]
+    fn a_table_is_the_code_and_its_moments() {
+        for code in [Codebook::Inst3, Codebook::Mad1] {
+            for l in [0, 1, 2, 7, 12, 16] {
+                let t = code.table(l);
+                assert!(t.raw.len() == 1 << l && t.raw.iter().zip(0..).all(|(&v, s)| v == code.raw(s)), "{code:?}, L {l}");
+                let n = t.raw.len() as f64;
+                let rms = (t.raw.iter().map(|&v| v as f64 * v as f64).sum::<f64>() / n).sqrt() as f32;
+                let mean = (t.raw.iter().map(|&v| v as f64).sum::<f64>() / n) as f32;
+                assert_eq!((t.rms.to_bits(), t.mean.to_bits()), (rms.to_bits(), mean.to_bits()), "{code:?}, L {l}");
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "a table of 2^32 states")]
+    fn a_table_of_more_states_than_a_u32_counts_is_refused() {
+        Codebook::Inst3.table(32);
     }
 
     #[test]

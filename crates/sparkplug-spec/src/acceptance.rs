@@ -38,7 +38,7 @@ impl Agreement {
         match all {
             0 | 1 => Agreement::Sole,
             _ if same == all => Agreement::Unanimous,
-            _ if 2 * same >= all => Agreement::Majority,
+            _ if same >= all.div_ceil(2) => Agreement::Majority,
             _ => Agreement::Minority,
         }
     }
@@ -204,6 +204,9 @@ mod tests {
         let of = |same, all| Agreement::of((same, all));
         assert_eq!([of(0, 0), of(1, 1), of(0, 1)], [Agreement::Sole; 3]);
         assert_eq!([of(3, 3), of(2, 4), of(1, 4)], [Agreement::Unanimous, Agreement::Majority, Agreement::Minority]);
+        assert_eq!([of(3, 5), of(2, 5)], [Agreement::Majority, Agreement::Minority]);
+        // Of as many as there can be.
+        assert_eq!([u32::MAX, 1 << 31, (1 << 31) - 1].map(|same| of(same, u32::MAX)), [Agreement::Unanimous, Agreement::Majority, Agreement::Minority]);
     }
 
     #[test]

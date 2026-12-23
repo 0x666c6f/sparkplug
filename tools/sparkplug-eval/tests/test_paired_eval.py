@@ -300,14 +300,45 @@ class ReplyTest(unittest.TestCase):
             row, message = self.ask(json.dumps(right(item)).encode(), arm, item)
         self.assertEqual((row["right"], message), (False, {}))
         self.assertEqual(row["error"], "nothing could be made of the reply: ZeroDivisionError: division by zero")
-        # A client that waits as long as this server says never comes back.
-        row, _ = self.ask(b"", arm, item, 429, **{"retry-after": "nan"})
-        self.assertIn("nothing could be made of the reply: ValueError", row["error"])
-        for raw, said in ((b"[" * 200_000, f"HTTP 500: {paired.TOO_DEEP}"), (b'{"error": "\\ud800"}', "HTTP 500 "),
+        # A client that waits as long as this server says never comes back. It waits for a second each time.
+        with mock.patch.object(kit.time, "sleep") as slept:
+            row, _ = self.ask(b"", arm, item, 429, **{"retry-after": "nan"})
+        self.assertEqual((row["error"], row["refusals"]), ("HTTP 429", kit.MAX_REFUSALS))
+        self.assertEqual(slept.call_args_list, [mock.call(1.0)] * kit.MAX_REFUSALS)
+        for raw, said in ((b"[" * 200_000, "HTTP 500 [[[["), (b'{"error": "\\ud800"}', "HTTP 500 "),
                           (b'{"error": {"code": 5, "message": "\\ud800"}}', "HTTP 500 5: \\ud800"), (b"", "HTTP 500")):
             row, _ = self.ask(raw, arm, item, 500)
             self.assertIn(said, row["error"])
             self.assertNotIn("malformed", row, "that is for replies with HTTP 200")
+            read(paired.Journal.line(arm, row, {}))
+
+    def test_what_was_read_can_be_written_down_and_read_again_however_deep_it_is(self):
+        arm, item = self.ways[0]
+        seen = []
+        for levels in range(paired.DEEPEST - 10, paired.DEEPEST + 3):
+            body = right(item)
+            body["choices"][0]["message"]["extra"] = nested(levels)
+            row, message = self.ask(json.dumps(body).encode(), arm, item)
+            line = read(paired.Journal.line(arm, row, message))
+            self.assertEqual(paired.reread(self.questions, arm, item, line), (row, message))
+            seen.append("malformed" in row)
+        self.assertEqual((seen, {*seen}), (sorted(seen), {False, True}), "from some depth on it is no reply")
+
+    def test_a_reply_that_the_server_gave_up_is_no_answer_and_not_malformed(self):
+        for arm, item in self.ways:
+            for change, said in (
+                ({"finish_reason": "abort"}, "the server gave the request up (finish_reason `abort`)"),
+                ({"finish_reason": "error"}, "the server gave the request up (finish_reason `error`)"),
+            ):
+                body = right(item)
+                body["choices"][0].update(change)
+                with self.subTest(change, item=item.id):
+                    row, message = self.ask(json.dumps(body).encode(), arm, item)
+                    self.assertEqual((row, message), ({**paired.blank(item), "refusals": 0, "error": said}, {}))
+            body = {**right(item), "error": {"message": "half a pair: \ud800"}}
+            row, _ = self.ask(json.dumps(body).encode(), arm, item)
+            self.assertEqual(row["error"], 'the reply carried an error: {"message": "half a pair: \\ud800"}')
+            self.assertNotIn("malformed", row)
             read(paired.Journal.line(arm, row, {}))
 
     def test_no_reply_gets_past_this_whatever_it_has_where(self):
@@ -510,6 +541,12 @@ class Boasting(mock_openai.Handler):
         self.send_body(200, raw, "application/json")
 
 
+def boasting(boast, **more) -> MockServer:
+    server = nemo(step_s=0, **more)
+    server.RequestHandlerClass, server.boast = Boasting, boast
+    return server
+
+
 class StrangeServerTest(ShortRunTest):
     """What a server says of itself, on ``/v1/models`` and ``/metrics``."""
 
@@ -528,12 +565,93 @@ class StrangeServerTest(ShortRunTest):
                 })
                 self.assertNotIn("nan", self.out.lower())
 
-    def test_nonsense_about_the_model(self):
-        def boasting(boast, **more) -> MockServer:
-            server = nemo(step_s=0, **more)
-            server.RequestHandlerClass, server.boast = Boasting, boast
+    def test_a_server_that_was_started_anew_in_the_middle_of_an_arm(self):
+        """It may be another one by then, and its counters say nothing about what the one before did."""
+
+        def anew(arm: str, after: int) -> MockServer:
+            answered = itertools.count(1)
+
+            def twist(body, whole):
+                if arm_of(body) == arm and next(answered) == after:
+                    with server.lock:
+                        server.counters.clear()
+                return whole
+
+            server = twisted(twist)
             return server
 
+        never = "the server did not say afterwards how many tokens it had drafted: was it started anew?"
+        for arm, every, said in (
+            ("k0", 5.0, never), ("k0", 0.0, never),
+            # A server that had counted nothing before the arm: only a look in between tells.
+            ("served", 0.0, "the server does not say how many tokens it drafts"),
+        ):
+            often = mock.patch.object(paired, "COUNT_EVERY", every)
+            with self.subTest(arm, every=every), anew(arm, 8) as server, often:
+                code = self.go(server, "--compare", "k", "--streams", 1, "--overwrite", "--gate")
+                self.assertEqual((code, self.gates["answers@k"]["reason"]), (kit.NOT_JUDGED, said), self.err)
+                self.assertEqual(self.verdicts["requests"], kit.PASS)
+                facts = self.results["arms"][arm]["facts"]
+                self.assertTrue(facts["uncounted"] and not facts.keys() & {"drafted", "steps", "mean_batch"}, facts)
+        # A later session has a server that counts, and knows no more about the first part of the arm.
+        with anew("k0", 3) as server, cut_off("k0", 6):
+            self.assertEqual(self.go(server, "--compare", "k", "--streams", 1, "--overwrite"), 130, self.err)
+        with nemo(step_s=0) as server:
+            code = self.go(server, "--compare", "k", "--streams", 1, "--resume", "--gate")
+        self.assertEqual((code, self.gates["answers@k"]["reason"]), (kit.NOT_JUDGED, never), self.err)
+        self.assertEqual(self.results["resumed"]["kept"], 12 + 6)
+
+    def test_a_server_that_stops_counting(self):
+        def silent(after: int) -> MockServer:
+            """Its ``/metrics`` is gone once it has answered so many requests without drafts."""
+            server, answered = twisted(lambda _, whole: whole), itertools.count(1)
+            page = server.metrics
+
+            def twist(body, whole):
+                if arm_of(body) == "k0" and next(answered) == after:
+                    server.metrics = gone
+                return whole
+
+            def gone() -> str:
+                raise ApiError(503, "gone", "the counters are gone")
+
+            server.metrics, server.twist = page, twist
+            return server
+
+        with mock.patch.object(paired, "COUNT_EVERY", 0.0):
+            with silent(6) as server:
+                code = self.go(server, "--compare", "k", "--streams", 1, "--gate")
+            self.assertEqual(code, kit.NOT_JUDGED, "what it said halfway is not what it did")
+            self.assertIn("the server did not say afterwards", self.gates["answers@k"]["reason"])
+            # A server that is gone when the run is cut off is what --resume is for.
+            with silent(6) as server, cut_off("k0", 7):
+                self.assertEqual(self.go(server, "--compare", "k", "--streams", 1, "--overwrite"), 130, self.err)
+            counts = read((self.scratch / "out" / "paired.run.json").read_bytes())["counted"]["k0"]
+            self.assertEqual((counts["drafted"], counts["steps"] > 0), (0, True), "what it said last holds")
+            with nemo(step_s=0) as server:
+                code = self.go(server, "--compare", "k", "--streams", 1, "--resume", "--gate")
+            self.assertEqual((code, self.verdicts["answers@k"]), (kit.OK, kit.PASS), self.err)
+
+    def test_what_is_as_deep_as_it_may_be_goes_from_report_to_report(self):
+        most = paired.DEEPEST - paired.DOWN
+
+        def boast(usual: dict, levels: int = most - 2) -> dict:
+            return {**usual, "x_sparkplug": {**usual["x_sparkplug"], "deep": nested(levels)}}
+
+        args = ("--compare", "none", "--extra-body", json.dumps({"x_deep": nested(most - 1)}))
+        with boasting(boast) as server:
+            self.assertEqual(self.go(server, *args, folder="0"), kit.OK, self.err)
+            for turn in range(1, 4):
+                before = self.scratch / f"{turn - 1}"
+                self.assertEqual(self.go(server, *args, "--before", before, folder=f"{turn}"), kit.OK, self.err)
+            self.assertEqual(self.go(server, *args, "--before", before, "--resume", folder="3"), kit.OK, self.err)
+            args = ("--compare", "none", "--extra-body", json.dumps({"x_deep": nested(most)}))
+            self.assertEqual(self.go(server, *args, folder="4"), kit.USAGE)
+        with boasting(lambda usual: boast(usual, most - 1)) as server:
+            self.assertEqual(self.go(server, "--compare", "none", folder="4"), kit.RUN_FAILED)
+            self.assertIn("/v1/models: the reply is no list of models", self.err)
+
+    def test_nonsense_about_the_model(self):
         for strange in ({"max_model_len": "131072"}, {"max_model_len": NAN}, {"max_model_len": [1]},
                         {"own": {"max_concurrency": "8"}}, {"own": {"max_concurrency": NAN}},
                         {"own": {"note": "\ud800", "deep": nested(20)}}, {"owned_by": 5}):
@@ -550,9 +668,11 @@ class StrangeServerTest(ShortRunTest):
             self.assertEqual((self.whole["target"]["server"], self.whole["label"]), ("5", "5-nemochonk"))
         for told, code, said in (
             ({"arch": "nemochonk_nano", "recipe": ["w25"]}, kit.USAGE, "`['w25']` is not a stock recipe"),
-            (b'{"data": 5}', kit.RUN_FAILED, "/v1/models: the reply is no list of models"),
-            (b"[" * 200_000, kit.RUN_FAILED, "/v1/models: the reply is no list of models"),
+            (json.dumps({"data": [{"id": "m", "deep": nested(150)}]}).encode(), kit.RUN_FAILED,
+             "/v1/models: the reply is no list of models"),
+            (b'{"data": 5}', kit.RUN_FAILED, "/v1/models lists no model"),
             (b"5", kit.RUN_FAILED, "/v1/models lists no model"), (b"Bad Gateway", kit.RUN_FAILED, "is not JSON"),
+            (b"[" * 200_000, kit.RUN_FAILED, "is not JSON: [[[["),
         ):
             with self.subTest(said), boasting(
                 lambda usual, told=told: told if isinstance(told, bytes) else {**usual, "x_sparkplug": told}
@@ -784,6 +904,35 @@ class ResumeTest(ShortRunTest):
         self.assertIn("16 requests that had failed in an earlier one were sent again", self.out, "it is not kept quiet")
         self.assertEqual((len(self.lines()), any("error" in line for line in self.lines())), (72, False))
 
+    def test_what_the_server_gave_up_is_sent_again(self):
+        """A server that shuts down ends what it has like anything else: HTTP 200, the text so far, and ``abort``."""
+        answered = itertools.count()
+
+        def leaving(_, whole):
+            if next(answered) >= 20:
+                whole["choices"][0]["finish_reason"] = "abort"
+            return whole
+
+        args = ("--compare", "k", "--items", 12, "--streams", 1)
+        with twisted(leaving) as server:
+            self.assertEqual((self.go(server, *args), self.out), (kit.RUN_FAILED, ""), self.err)
+        self.assertIn("16 requests failed in a row, the last with the server gave the request up", self.err)
+        self.assertEqual(["error" in line for line in self.lines()], [False] * 20 + [True] * 16)
+        self.assertFalse(any("malformed" in line for line in self.lines()), "it may be answered the next time")
+
+        def taken_for_answers(lines: list[bytes]) -> list[bytes]:
+            """Two of them as they were written down once: with a verdict, and without an error."""
+            given_up = [json.dumps({**read(line), "finish_reason": "abort"}).encode() for line in lines[:2]]
+            return [*given_up, *lines[2:]]
+
+        self.edit(taken_for_answers)
+        with nemo(step_s=0) as server:
+            self.assertEqual(self.go(server, *args, "--resume"), kit.OK, self.err)
+            self.assertEqual(len(self.sent(server)), 18 + 36)
+        self.assertIn("18 answers are there; 18 requests that failed are sent again", self.err)
+        self.assertEqual((self.verdicts["requests"], self.results["resumed"]["sent_again"]), (kit.PASS, 18))
+        self.assertEqual({line["finish_reason"] for line in self.lines()}, {"stop", "tool_calls"})
+
     def test_a_malformed_reply_stays_what_it_was(self):
         with twisted(lambda body, whole: calling(None) if name_of(body) == "json-001" else whole) as server:
             with cut_off("k0", 1):
@@ -965,6 +1114,20 @@ class ResumeTest(ShortRunTest):
             with mock.patch.object(paired.fcntl, "flock", side_effect=OSError(95, "Operation not supported")):
                 self.assertEqual(self.go(server, "--compare", "k", "--resume"), kit.OK, "not every file system has any")
 
+    @unittest.skipIf(not hasattr(os, "geteuid") or os.geteuid() == 0, "nothing is closed to an administrator")
+    def test_a_folder_that_lets_nobody_in(self):
+        self.cut("k0", 3)
+        folder, files = self.scratch / "out", self.files()
+        self.addCleanup(folder.chmod, 0o700)
+        for mode, how in ((0o000, ()), (0o000, ("--resume",)), (0o000, ("--overwrite",)), (0o500, ("--resume",)),
+                          (0o500, ("--overwrite",))):
+            folder.chmod(mode)
+            with self.subTest(oct(mode), how=how), nemo(step_s=0) as server:
+                self.assertEqual(self.run_tool(paired, "--url", server.url, "--out-dir", folder, *how), kit.USAGE)
+                self.assertEqual((self.err, server.seen), (f"error: --out-dir {folder}: Permission denied\n", []))
+            folder.chmod(0o700)
+            self.assertEqual(self.files(), files)
+
     def test_starting_over_forgets_what_was_there(self):
         self.cut("k0", 3)
         with nemo(step_s=0) as server:
@@ -1138,7 +1301,7 @@ class JournalTest(HarnessTest):
 
 NOTHING = {
     "streams": 8, "requests": 0, "failed": 0, "malformed": 0, "prompt_tokens": 0, "cached_tokens": 0,
-    "completion_tokens": 0, "refusals": 0, "wall_s": 0.0,
+    "completion_tokens": 0, "refusals": 0, "wall_s": 0.0, "drafted": 0,
 }
 """The facts of an arm that was asked nothing."""
 
@@ -1257,6 +1420,14 @@ class NumbersTest(unittest.TestCase):
         self.assertEqual(counted({}, {steps: 10}), {}, "a count without its sum")
         restarted = counted({**sound, steps: 500, lanes: 900, drafted: 700}, sound)
         self.assertEqual(restarted, {}, "less than before: the server was started again in between")
+        # It counts all from zero then, also what has more than before by now.
+        slow, fast = (f'sparkplug_requests_by_mode_total{{mode="{mode}"}}' for mode in ("lossless_k0", "speculative"))
+        self.assertEqual(counted({**sound, slow: 5, fast: 5}, {**later, slow: 5, fast: 9})["modes"], ["speculative"])
+        for before, after in (
+            (sound, {**later, accepted: 14}), (sound, {name: later[name] for name in (steps, lanes, drafted)}),
+            ({**sound, slow: 5, fast: 5}, {**later, slow: 4, fast: 9}), ({**sound, slow: 5}, {**later, fast: 9}),
+        ):
+            self.assertEqual(counted(before, after), {}, (before, after))
 
     def test_the_counters_of_several_sessions(self):
         one = {"wall_s": 1.0, "steps": 10.0, "drafted": 30, "mean_batch": 2.0, "acceptance": 0.5,
@@ -1274,6 +1445,9 @@ class NumbersTest(unittest.TestCase):
         nothing = {"wall_s": 1.0, "drafted": 0}
         self.assertEqual(paired.together([nothing, nothing]), {"wall_s": 2.0, "drafted": 0})
         self.assertEqual(paired.together([{"new": 1}, {"new": 2}, nothing]), {**nothing, "new": 2}, "not known here")
+        lost = {"wall_s": 1.0, "uncounted": True}
+        for parts in ([one, lost], [lost, one], [lost, {"wall_s": 1.0, "drafted": 0}]):
+            self.assertEqual(paired.together(parts), {"wall_s": 2.0, "uncounted": True})
 
     def test_the_share_of_nothing(self):
         self.assertEqual(paired.cached_share(NOTHING), 0.0)
@@ -1351,19 +1525,24 @@ class EndTest(ShortRunTest):
             (("--must-see", "inf"), "'inf' is not a number of points"),
             (("--must-see", "-1"), "'-1' is not a number of points"),
             (("--must-see", "x"), "'x' is not a number of points"),
+            (("--must-see", "0"), "'0' is not a number of points above 0"),
+            (("--must-see", "101"), "'101' is not a number of points above 0 and up to 100"),
             (("--request-timeout", "nan"), "--request-timeout: nan is not between 0 and 1,000,000 seconds"),
             (("--request-timeout", "0"), "--request-timeout: 0 is not between"),
             (("--request-timeout", "-5"), "--request-timeout: -5 is not between"),
             (("--request-timeout", "inf"), "--request-timeout: inf is not between"),
+            (("--request-timeout", "4294967.35"), "--request-timeout: 4.29497e+06 is not between"),
+            (("--plan", "--extra-body", '{"x": NaN}'), "argument --extra-body: not JSON: NaN is not JSON"),
+            (("--plan", "--extra-body", '{"x": [Infinity]}'), "argument --extra-body: not JSON: Infinity is not JSON"),
+            (("--plan", "--extra-body", '{"x": "\\ud800"}'), "argument --extra-body: not JSON: "),
+            (("--plan", "--extra-body", json.dumps({"x": nested(200)})),
+             "--extra-body or the sampling has a value that no request can carry"),
         ):
             with self.subTest(args):
                 self.assertEqual(self.run_tool(paired, *args), kit.USAGE)
                 self.assertIn(said, self.err)
-        self.assertEqual(paired.arguments(["--must-see", "0"]).must_see, 0)
-        for value in ('{"x": NaN}', '{"x": [Infinity]}', '{"x": "\\ud800"}', json.dumps({"x": nested(200)})):
-            with self.subTest(value[:20]):
-                self.assertEqual(self.run_tool(paired, "--plan", "--extra-body", value), kit.USAGE)
-                self.assertIn("--extra-body or the sampling has a value that no request can carry", self.err)
+        for value in (0.001, 100):
+            self.assertEqual(paired.arguments(["--must-see", f"{value}"]).must_see, value)
 
     def test_a_label_that_is_no_text(self):
         with nemo(step_s=0) as server:

@@ -5,6 +5,7 @@ pub(crate) use sparkplug_core::telemetry::{
     SUBMITTED_CONSTRAINED as CONSTRAINED, SUBMITTED_IGNORE_EOS as IGNORE_EOS, SUBMITTED_LOGPROBS as LOGPROBS, SUBMITTED_STREAM as STREAM,
 };
 
+use crate::rates::SECOND;
 use crate::schema::SpanRow;
 
 /// One thing the engine recorded. Times are microseconds since the epoch of its telemetry.
@@ -95,7 +96,7 @@ pub(crate) fn rows(spans: &[Span], request: u64, epoch_unix_us: u64, submitted_u
             Some(What::Finished { tokens, .. }) => (0, tokens, 0),
             _ => (0, 0, 0),
         };
-        let at_ms = (epoch_unix_us + s.start_us) as f64 / 1000.0 - submitted_unix_ms as f64;
+        let at_ms = epoch_unix_us.saturating_add(s.start_us) as f64 / 1000.0 - submitted_unix_ms as f64;
         SpanRow { kind: s.kind.name().into(), at_ms: at_ms.max(0.0), ms: s.dur_us as f64 / 1000.0, rows, tokens, streams }
     };
     let mut out: Vec<SpanRow> = spans.iter().rev().filter(|s| s.request == request && s.kind != SpanKind::BatchStep).take(512).map(row).collect();
@@ -103,7 +104,19 @@ pub(crate) fn rows(spans: &[Span], request: u64, epoch_unix_us: u64, submitted_u
     out
 }
 
+/// Spans may lie ahead of the clock, but not by more than the longest time that a rate is taken over.
+const AHEAD: u64 = 60 * SECOND;
+
 impl Event {
+    /// The same as it was read at `now`. One that ends too far ahead has no true end and is taken to end now: otherwise all that goes
+    /// by the end of the last one would stand still for good.
+    pub fn read_at(self, now: u64) -> Event {
+        if self.end <= now.saturating_add(AHEAD) {
+            return self;
+        }
+        Event { start: self.start.min(now), end: now, ..self }
+    }
+
     /// Whether the engine's own thread wrote it. The first span of a request comes from the thread that submits it, and so may the
     /// last one of a request that never ran.
     pub fn of_the_engine(&self) -> bool {
@@ -160,5 +173,19 @@ mod tests {
         let word = StepShapeWord { n_acc: 9, ..StepShapeWord::unpack(u64::MAX) }.pack();
         let step = Step { position: u32::MAX, streams: 255, rows: 255, drafted: 255, accepted: 9, emitted: 255, source: DraftSource::None };
         assert_eq!(of(SpanKind::DecodeStep, [u64::MAX, word, 0, u64::MAX]), What::Step(step));
+    }
+
+    /// A span may lie ahead, but not in another century.
+    #[test]
+    fn times_beyond_their_range_do_not_wrap_and_none_is_far_ahead() {
+        let first = span(SpanKind::FirstToken, [8, 0, 0, 0]);
+        let (late, long) = (Span { start_us: u64::MAX - 5, ..first }, Span { dur_us: u64::MAX, ..first });
+        let times = |s: &Span, now| event(s).map(|e| e.read_at(now)).map(|e| (e.start, e.end)).unwrap();
+        assert_eq!([&first, &late, &long].map(|s| times(s, 700)), [(100, 125), (700, 700), (100, 700)]);
+        assert_eq!([&late, &long].map(|s| times(s, u64::MAX)), [(u64::MAX - 5, u64::MAX), (100, u64::MAX)]);
+        let ahead = |by: u64| Span { start_us: 700 + by - 25, ..first };
+        assert_eq!([25, AHEAD, AHEAD + 1].map(|by| times(&ahead(by), 700)), [(700, 725), (675 + AHEAD, 700 + AHEAD), (700, 700)]);
+        let at = rows(&[first, late, long], 9, 7_900, 7).iter().map(|r| r.at_ms).collect::<Vec<_>>();
+        assert_eq!(at, [1.0, u64::MAX as f64 / 1000.0 - 7.0, 1.0]);
     }
 }

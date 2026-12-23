@@ -87,10 +87,11 @@ __device__ __forceinline__ float sum_squares(const float m[2 * W], uint32_t hw) 
   return s;
 }
 
-/* W: words per thread, at least d / 2 / blockDim.x. */
+/* W: words per thread, at least d / 2 / blockDim.x. `update` and `plain_in` are what the kernels before
+ * this one wrote, so they are not `__restrict__`: nvcc would load them with `.nc` (common.cuh). */
 template <int W>
-__global__ void __launch_bounds__(1024) k_resid_norm(uint32_t* __restrict__ streams, const uint32_t* __restrict__ update, uint32_t* __restrict__ out_a,
-                                                     uint32_t* __restrict__ out_b, const uint32_t* __restrict__ plain_in,
+__global__ void __launch_bounds__(1024) k_resid_norm(uint32_t* __restrict__ streams, const uint32_t* update, uint32_t* __restrict__ out_a,
+                                                     uint32_t* __restrict__ out_b, const uint32_t* plain_in,
                                                      const uint32_t* __restrict__ weight_a, const uint32_t* __restrict__ weight_b, ResidParams p) {
   __shared__ float red[2][32]; /* per warp: the sums of squares of the two mixes */
   const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5, hw = p.d / 2u, r = blockIdx.x;

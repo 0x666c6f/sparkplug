@@ -82,7 +82,7 @@ def ask(target: kit.Target, case: Case, max_tokens: int) -> dict:
         return {**result, "outcome": kit.UNJUDGED if too_long else "failed", "error": stream.error}
     answer = stream.message.get("content") or ""
     prompt_tokens, cached = stream.usage("prompt_tokens"), stream.cached_tokens
-    prefilled = None if prompt_tokens is None else prompt_tokens - (cached or 0)
+    prefilled = None if prompt_tokens is None else max(0, prompt_tokens - (cached or 0))
     ttft = stream.ttft_ms
     return {
         **result,
@@ -203,7 +203,7 @@ def percent(text: str) -> float:
         value = -1.0
     if not 0 <= value <= 100:
         raise argparse.ArgumentTypeError(f"{text!r} is not a depth between 0 and 100")
-    return value
+    return abs(value)  # -0 is 0, and has the same code.
 
 
 @kit.cli
@@ -220,12 +220,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--max-tokens", type=kit.positive, default=1024, help="per answer (default: %(default)s)")
     p.add_argument("--seed", type=int, default=SEED, help="another seed gives other codes (default: %(default)s)")
     p.add_argument(
-        "--tokens-per-row", type=float, default=55.0, metavar="N",
+        "--tokens-per-row", type=kit.above_zero, default=55.0, metavar="N",
         help="how a length becomes rows; 55 fits the stock tokenizer (default: %(default)g)",
     )
     args = p.parse_args(argv)
-    if args.tokens_per_row <= 0:
-        p.error("--tokens-per-row must be positive")
     report = kit.Report("needle", args)
     target = kit.target_of(args)
     results = []

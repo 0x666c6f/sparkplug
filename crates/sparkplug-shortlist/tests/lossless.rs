@@ -115,7 +115,8 @@ fn check(decision: &Decision, full: &[f32], request: &Request, what: &str) -> To
         assert_eq!(decision.kept, (1, full.len()));
         return reference.token;
     };
-    assert!(decision.margin() > 0.0, "{what}, {request:?}: a certificate has a safe candidate, {decision:?}");
+    // Where no row is left out there is nothing to be above, and the best logit may be −∞ like the bound.
+    assert!(decision.margin() > 0.0 || decision.rescored == full.len(), "{what}, {request:?}: a certificate has a safe candidate, {decision:?}");
     let kept = reference_kept(full, request);
     assert!(decision.kept.0 <= kept && kept <= decision.kept.1, "{what}, {request:?}: the sampler keeps {kept}, {decision:?}");
     match proof {
@@ -255,11 +256,11 @@ impl Draws {
     }
 }
 
-/// Decisions on one small head no model would have, with ten requests from the ends of their ranges:
-/// how many end in each proof and in the full pass.
-fn on_a_head_of_any_kind(case: u64) -> [u64; 4] {
+/// Decisions on one head no model would have, of `least` rows or some more, with ten requests from the ends of
+/// their ranges: how many end in each proof and in the full pass.
+fn on_a_head_of_any_kind(case: u64, least: usize) -> [u64; 4] {
     let draws = &mut Draws { seed: 0x5EED_0000 + case, drawn: 0 };
-    let (vocab, dim) = (1 + draws.below(120), draws.pick(&[1, 2, 3, 8, 9, 16, 64]));
+    let (vocab, dim) = (least + draws.below(120), draws.pick(&[1, 2, 3, 8, 9, 16, 64]));
     let scale = draws.pick(&[1.0, 1.0, 1.0, 0.1, 1e3, 1e-20, 1e15, 1e-38, 1e30]);
     let mut rows = draws.values(vocab * dim, scale);
     // Now and then a row twice, for a tie the ids have to break.
@@ -281,10 +282,10 @@ fn on_a_head_of_any_kind(case: u64) -> [u64; 4] {
 
     let mut ladder = vec![1 + draws.below(30)];
     for _ in 0..draws.below(3) {
-        ladder.push(ladder[ladder.len() - 1] + 1 + draws.below(30));
+        ladder.push(ladder[ladder.len() - 1] + 1 + draws.below(30.max(least)));
     }
-    let two = TwoStageHead::new(&head, screen.as_ref()).unwrap().with_ladder(&ladder).unwrap();
-    let probed = TwoStageHead::new(&head, screen.as_ref()).unwrap().with_ladder(&ladder).unwrap().with_probe(1 + draws.below(8));
+    let with_ladder = |ladder: &[usize]| TwoStageHead::new(&head, screen.as_ref()).unwrap().with_ladder(ladder).unwrap();
+    let (two, probed) = (with_ladder(&ladder), with_ladder(&ladder).with_probe(1 + draws.below(8)));
     let step = two.screen(&h).unwrap();
     let errors: Vec<f64> = (0..vocab)
         .map(|row| {
@@ -295,6 +296,12 @@ fn on_a_head_of_any_kind(case: u64) -> [u64; 4] {
         .collect();
     let together = errors.iter().map(|e| e * e).sum::<f64>().sqrt();
     assert!(together <= step.joint_radius() * (1.0 + 1e-12) || step.joint_radius() == f64::INFINITY, "{what}: {together:e} beyond {:e}", step.joint_radius());
+    // The two counts a screen gives: as many candidates prove the argmax, and of the smaller one not one fewer.
+    let (needed, enough) = (step.needed(), step.enough(full.iter().copied().fold(f32::NEG_INFINITY, f32::max)));
+    assert!(1 <= enough && enough <= needed && needed <= vocab, "{what}: {enough} are enough, {needed} are asked for");
+    let proven = |candidates: usize| !with_ladder(&[candidates]).step(&h, &Request::greedy()).unwrap().fallback();
+    assert!(proven(needed) && proven(enough) && (enough == 1 || !proven(enough - 1)), "{what}: {enough} are enough, {needed} are asked for");
+    let scored = (0..vocab).all(|row| step.score(row).is_finite());
 
     let mut seen = [0; 4];
     for position in 0..10 {
@@ -306,6 +313,11 @@ fn on_a_head_of_any_kind(case: u64) -> [u64; 4] {
             seed: case,
             position,
         };
+        // A margin that takes every row leaves the reference sampler all of them.
+        if scored {
+            let all = two.margin_rule(&step, f64::INFINITY, 1, vocab, &request).unwrap();
+            assert_eq!(all, Some((request.reference(&full), vocab)), "{what}, {request:?}");
+        }
         for head in [&two, &probed] {
             let decision = head.decide(&step, &request).unwrap();
             check(&decision, &full, &request, &what);
@@ -322,12 +334,15 @@ fn on_a_head_of_any_kind(case: u64) -> [u64; 4] {
 
 /// `SHORTLIST_CASES` asks for more heads than a run of the tests has time for.
 #[test]
-fn small_heads_of_any_kind_give_the_token_of_the_full_head() {
+fn heads_of_any_kind_give_the_token_of_the_full_head() {
     let cases: u64 = std::env::var("SHORTLIST_CASES").map_or(2_000, |v| v.parse().expect("a number"));
     let add = |a: [u64; 4], b: [u64; 4]| std::array::from_fn(|i| a[i] + b[i]);
-    let seen = (0..cases).into_par_iter().map(on_a_head_of_any_kind).reduce(|| [0; 4], add);
-    println!("{cases} heads: {seen:?} decisions by Top1, Set, Draw and the full head");
-    assert!(seen.iter().all(|&n| n >= cases / 4), "Top1, Set, Draw, full head: {seen:?}");
+    // One in fifty has more rows than the reference sampler sorts, 4,096: it draws from the others in other ways.
+    for (cases, least) in [(cases, 1), (cases / 50, 4_096)] {
+        let seen = (0..cases).into_par_iter().map(|case| on_a_head_of_any_kind(case, least)).reduce(|| [0; 4], add);
+        println!("{cases} heads of {least} rows and more: {seen:?} decisions by Top1, Set, Draw and the full head");
+        assert!(seen.iter().all(|&n| n >= cases / 4), "Top1, Set, Draw, full head: {seen:?}");
+    }
 }
 
 #[test]

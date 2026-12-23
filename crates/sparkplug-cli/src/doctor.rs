@@ -443,8 +443,7 @@ fn memory(machine: &Machine, a: &ServeArgs, m: Option<&Model>) -> Check {
             .advise(format!("--ram-tier must be at least {least} bytes, or 0 for none"))
             .data(data);
     }
-    // A rule of thumb: CUDA, the server and everything else on the machine live on what is left.
-    let spare = reserve.max(info.total / 20);
+    let spare = reserve.max(memory::spare(info.total));
     let fits = |slots: u32, context: u32| self::plan(m, a, slots, context).total().saturating_add(spare) <= available;
     if fits(slots, m.max_context) {
         return Check::new(NAME, Status::Ok, detail).data(data);

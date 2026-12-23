@@ -5,6 +5,7 @@ attributes are what is needed most of it.
 """
 from __future__ import annotations
 
+import operator
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional
 
@@ -12,6 +13,13 @@ from ._errors import error_of_event
 from ._tools import ToolCall, WithTools
 
 Raw = Dict[str, Any]
+
+
+def _text(value: Any) -> str:
+    """A text that need not be there."""
+    if value is not None and not isinstance(value, str):
+        raise TypeError(f"this is not a text: {value!r:.80}")
+    return value or ""
 
 
 @dataclass(frozen=True)
@@ -28,17 +36,47 @@ class Usage:
 
     @classmethod
     def of(cls, raw: Optional[Mapping[str, Any]]) -> Optional[Usage]:
-        if raw is None:
+        if not raw:
             return None
         # `/v1/responses` has names of its own.
         read, written = ("input_tokens", "output_tokens") if "input_tokens" in raw else ("prompt_tokens", "completion_tokens")
         return cls(
             prompt_tokens=raw[read],
-            cached_tokens=raw[f"{read}_details"]["cached_tokens"],
+            # A server that does not count these does not have the details.
+            cached_tokens=(raw.get(f"{read}_details") or {}).get("cached_tokens") or 0,
             completion_tokens=raw[written],
-            reasoning_tokens=raw[f"{written}_details"]["reasoning_tokens"],
+            reasoning_tokens=(raw.get(f"{written}_details") or {}).get("reasoning_tokens") or 0,
             total_tokens=raw["total_tokens"],
         )
+
+
+@dataclass(frozen=True)
+class Tokens:
+    """What a text or a conversation is to the model."""
+
+    count: int
+    tokens: List[int]
+    #: The text of each token, if `return_token_strs` asked for it.
+    token_strs: Optional[List[str]]
+    #: The most tokens a prompt and its answer can have together.
+    max_model_len: int
+
+    @classmethod
+    def of(cls, raw: Raw) -> Tokens:
+        return cls(raw["count"], list(raw["tokens"]), raw.get("token_strs"), raw["max_model_len"])
+
+
+@dataclass(frozen=True)
+class Model:
+    """A name the server knows its model by."""
+
+    id: str
+    max_model_len: int
+    raw: Raw = field(repr=False)
+
+    @classmethod
+    def of(cls, raw: Raw) -> Model:
+        return cls(raw["id"], raw["max_model_len"], raw)
 
 
 # -- Chats --------------------------------------------------------------------------------------------
@@ -61,14 +99,14 @@ class ChatChoice(WithTools):
     @staticmethod
     def _fields(raw: Raw) -> Dict[str, Any]:
         message = raw["message"]
-        calls = message.get("tool_calls", [])
+        calls = [(call["id"], call["function"]) for call in message.get("tool_calls") or []]
         return {
-            "text": message["content"] or "",
+            "text": _text(message.get("content")),
             "reasoning": _reasoning(message),
-            "tool_calls": [ToolCall(call["id"], call["function"]["name"], call["function"]["arguments"]) for call in calls],
-            "finish_reason": raw["finish_reason"],
+            "tool_calls": [ToolCall(id, function["name"], _text(function.get("arguments"))) for id, function in calls],
+            "finish_reason": raw.get("finish_reason"),
             "message": message,
-            "logprobs": raw["logprobs"],
+            "logprobs": raw.get("logprobs"),
         }
 
 
@@ -88,7 +126,7 @@ class ChatAnswer(ChatChoice):
 
 def _reasoning(message: Mapping[str, Any]) -> str:
     # Which of the two names it has is up to the server's `--reasoning-field`.
-    return message.get("reasoning") or message.get("reasoning_content") or ""
+    return _text(message.get("reasoning") or message.get("reasoning_content"))
 
 
 # -- Completions --------------------------------------------------------------------------------------
@@ -105,7 +143,7 @@ class CompletionChoice:
 
     @staticmethod
     def _fields(raw: Raw) -> Dict[str, Any]:
-        return {name: raw[name] for name in ("text", "finish_reason", "logprobs")}
+        return {"text": _text(raw["text"]), "finish_reason": raw.get("finish_reason"), "logprobs": raw.get("logprobs")}
 
 
 @dataclass(frozen=True)
@@ -144,20 +182,25 @@ class Response(WithTools):
         output = raw["output"]
 
         def texts(kind: str) -> str:
-            return "".join(part["text"] for item in output if item["type"] == kind for part in item["content"])
+            # OpenAI has parts without a text, which are refusals, and reasoning without any part.
+            return "".join(_text(part.get("text")) for item in output if item["type"] == kind for part in item.get("content") or [])
 
+        calls = [item for item in output if item["type"] == "function_call"]
         return cls(
             text=texts("message"),
             reasoning=texts("reasoning"),
-            tool_calls=[ToolCall(i["call_id"], i["name"], i["arguments"], is_item=True) for i in output if i["type"] == "function_call"],
+            tool_calls=[ToolCall(call["call_id"], call["name"], _text(call.get("arguments")), is_item=True) for call in calls],
             status=raw["status"],
-            usage=Usage.of(raw["usage"]),
+            usage=Usage.of(raw.get("usage")),
             output=output,
             raw=raw,
         )
 
 
 # -- Streams ------------------------------------------------------------------------------------------
+#
+# A reader takes the events of a stream one by one. What it cannot read is an error there and then, so that
+# `answer` always has one to give. Another thread may ask for it while the next event is being read.
 
 
 @dataclass(frozen=True)
@@ -191,7 +234,7 @@ def _settled(value: Any) -> Any:
     if isinstance(value, _Parts):
         return "".join(value)
     if isinstance(value, dict):
-        return {name: _settled(member) for name, member in value.items()}
+        return {name: _settled(member) for name, member in list(value.items())}
     if isinstance(value, list):
         return [_settled(member) for member in value]
     return value
@@ -206,32 +249,36 @@ class ChatReader:
         self._choices: Dict[int, Raw] = {}
 
     def take(self, data: Raw) -> Chunk:
-        if "error" in data:
+        if data.get("error") is not None:
             raise error_of_event(data["error"])
+        choices = data["choices"]
+        Usage.of(data.get("usage"))  # Were it another thing, there could be no answer with it.
         self._reply = {**data, "object": "chat.completion"}
-        if not data["choices"]:
+        if not choices:
             return Chunk("", "", 0, None, data)
-        choice = data["choices"][0]
-        index, delta, finish_reason = choice["index"], choice["delta"], choice["finish_reason"]
+        choice = choices[0]
+        index, delta, finish_reason = operator.index(choice["index"]), choice.get("delta") or {}, choice.get("finish_reason")
         if index not in self._choices:
             message = {"role": "assistant", "content": _Parts()}
             self._choices[index] = {"index": index, "message": message, "logprobs": None, "finish_reason": None}
         so_far = self._choices[index]
         message = so_far["message"]
         for name in ("content", "reasoning", "reasoning_content"):
-            if delta.get(name):
-                message.setdefault(name, _Parts()).append(delta[name])
-        for call in delta.get("tool_calls", []):
-            calls = message.setdefault("tool_calls", [])
+            if text := _text(delta.get(name)):
+                message.setdefault(name, _Parts()).append(text)
+        for call in delta.get("tool_calls") or []:
+            calls, function = message.get("tool_calls", []), call.get("function") or {}
             if call["index"] == len(calls):
-                function = {"name": call["function"]["name"], "arguments": _Parts()}
-                calls.append({"id": call["id"], "type": call["type"], "function": function})
-            calls[call["index"]]["function"]["arguments"].append(call["function"]["arguments"])
-        if choice.get("logprobs"):
+                begun = {"id": call["id"], "type": call.get("type") or "function", "function": {"name": function["name"], "arguments": _Parts()}}
+                message["tool_calls"] = calls = [*calls, begun]
+            elif call["index"] not in range(len(calls)):
+                raise IndexError(f"a call goes on that has not begun: {call!r:.80}")
+            calls[call["index"]]["function"]["arguments"].append(_text(function.get("arguments")))
+        if logprobs := choice.get("logprobs"):
             so_far["logprobs"] = so_far["logprobs"] or {"content": []}
-            so_far["logprobs"]["content"] += choice["logprobs"]["content"]
-        so_far["finish_reason"] = finish_reason
-        return Chunk(delta.get("content") or "", _reasoning(delta), index, finish_reason, data)
+            so_far["logprobs"]["content"] += logprobs.get("content") or []
+        so_far["finish_reason"] = finish_reason or so_far["finish_reason"]
+        return Chunk(_text(delta.get("content")), _reasoning(delta), index, finish_reason, data)
 
     @property
     def answer(self) -> Optional[ChatAnswer]:
@@ -253,20 +300,25 @@ class CompletionReader:
         self._choices: Dict[int, Raw] = {}
 
     def take(self, data: Raw) -> Chunk:
-        if "error" in data:
+        if data.get("error") is not None:
             raise error_of_event(data["error"])
+        choices = data["choices"]
+        Usage.of(data.get("usage"))  # Were it another thing, there could be no answer with it.
         self._reply = data
-        if not data["choices"]:
+        if not choices:
             return Chunk("", "", 0, None, data)
-        choice = data["choices"][0]
-        index, text, finish_reason = choice["index"], choice["text"], choice["finish_reason"]
+        choice = choices[0]
+        index, text, finish_reason = operator.index(choice["index"]), _text(choice["text"]), choice.get("finish_reason")
         so_far = self._choices.setdefault(index, {"index": index, "text": _Parts(), "logprobs": None, "finish_reason": None})
         so_far["text"].append(text)
-        if choice["logprobs"]:
-            so_far["logprobs"] = so_far["logprobs"] or {name: [] for name in choice["logprobs"]}
-            for name, column in choice["logprobs"].items():
-                so_far["logprobs"][name] += column
-        so_far["finish_reason"] = finish_reason
+        if logprobs := choice.get("logprobs"):
+            columns = so_far["logprobs"] = so_far["logprobs"] or {}
+            for name, column in logprobs.items():
+                if columns.get(name):
+                    columns[name] += column or []
+                else:  # A column may be null, and stays so until it has something.
+                    columns[name] = column and [*column]
+        so_far["finish_reason"] = finish_reason or so_far["finish_reason"]
         return Chunk(text, "", index, finish_reason, data)
 
     @property
@@ -282,33 +334,48 @@ class ResponseReader:
     def __init__(self) -> None:
         self.over = False
         self._response: Raw = {}
+        # Whether `_response` is the last one, and if it is not, what has come of its output.
+        self._complete = False
         self._output: List[Raw] = []
 
     def take(self, data: Raw) -> ResponseEvent:
+        if data.get("error") is not None or data.get("type") == "error":
+            raise error_of_event(data.get("error") or data)  # OpenAI's has its fields in the event itself.
         kind, text, reasoning = data["type"], "", ""
         if "response" in data:
-            self._response = data["response"]
+            response, complete = data["response"], kind in ("response.completed", "response.incomplete")
+            Response.of(response if complete else {**response, "output": []})
+            self._response = response
+            self._complete = self.over = complete
             if kind == "response.failed":
-                raise error_of_event(self._response["error"])
-            self.over = kind in ("response.completed", "response.incomplete")
+                raise error_of_event(response.get("error"))
         elif kind == "response.output_item.added":
-            item = dict(data["item"])
+            item = {**data["item"]}
             # What it is made of comes in pieces.
             item.update({"arguments": _Parts()} if "arguments" in item else {"content": []})
-            self._output.append(item)
+            self._output.append(_readable(item))
         elif kind == "response.output_item.done":
-            self._output[data["output_index"]] = data["item"]
+            self._output[data["output_index"]] = _readable(data["item"])
         elif kind == "response.content_part.added":
-            self._output[data["output_index"]]["content"].append({**data["part"], "text": _Parts()})
+            self._output[data["output_index"]]["content"].append({**_settled(data["part"]), "text": _Parts()})
         elif kind == "response.function_call_arguments.delta":
-            self._output[data["output_index"]]["arguments"].append(data["delta"])
+            self._output[data["output_index"]]["arguments"].append(_text(data["delta"]))
         elif kind in ("response.output_text.delta", "response.reasoning_text.delta"):
-            self._output[data["output_index"]]["content"][data["content_index"]]["text"].append(data["delta"])
-            text, reasoning = (data["delta"], "") if kind == "response.output_text.delta" else ("", data["delta"])
+            part, delta = self._output[data["output_index"]]["content"][data["content_index"]], _text(data["delta"])
+            part["text"].append(delta)
+            if data.get("logprobs"):
+                part.setdefault("logprobs", []).extend(data["logprobs"])
+            text, reasoning = (delta, "") if kind == "response.output_text.delta" else ("", delta)
         return ResponseEvent(kind, text, reasoning, data)
 
     @property
     def answer(self) -> Optional[Response]:
         if not self._response:
             return None
-        return Response.of(self._response if self.over else {**self._response, "output": _settled(self._output)})
+        return Response.of(self._response if self._complete else {**self._response, "output": _settled(self._output)})
+
+
+def _readable(item: Raw) -> Raw:
+    """An item of a response, if there is an answer that can have it."""
+    Response.of({"status": "", "output": [_settled(item)]})
+    return item

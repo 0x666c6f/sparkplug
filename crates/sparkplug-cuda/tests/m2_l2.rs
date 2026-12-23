@@ -387,9 +387,9 @@ fn twelve_rows_and_a_partial_column_tile_match_the_cpu_definition_and_the_device
 /// full and sparse routes, −0 entries, FP16 subnormals.
 #[test]
 fn the_largest_window_matches_the_cpu_definition() {
-    let (rows, top_k, n_experts) = (16, 64, 40);
+    let (rows, top_k, n_experts) = (16, 32, 40);
     let routes = scattered_routes(rows, top_k, n_experts, 7, 2);
-    check(&Case { name: "16 × 64 slots", g: ExpertGeom { n_mid: 512, k_lat: 96 }, n_experts, rows, top_k, routes, mid: Mid::Synthetic(3) });
+    check(&Case { name: "16 × 32 slots", g: ExpertGeom { n_mid: 512, k_lat: 96 }, n_experts, rows, top_k, routes, mid: Mid::Synthetic(3) });
     // Nano's width on the same kind of activations: every round full, the last one partial.
     let routes = scattered_routes(2, 8, 12, 4, 3);
     check(&Case { name: "nano, 2 rows, synthetic h", g: NANO, n_experts: 12, rows: 2, top_k: 8, routes, mid: Mid::Synthetic(4) });
@@ -453,7 +453,7 @@ fn malformed_calls_are_rejected_as_the_cpu_definition_rejects_them() {
         (|a| SpkExpertArgs { groups: 0, ..a }, "no Groups record"),
         (|a| SpkExpertArgs { rows: 0, ..a }, "no rows"),
         (|a| SpkExpertArgs { rows: 17, ..a }, "too many rows"),
-        (|a| SpkExpertArgs { top_k: 65, ..a }, "too many routes per row"),
+        (|a| SpkExpertArgs { top_k: 33, ..a }, "too many routes per row"),
         (|a| SpkExpertArgs { out: 0, ..a }, "a reduction without an output"),
         (|a| SpkExpertArgs { latent_norm_weight: 0, ..a }, "a reduction without the norm weight"),
     ];

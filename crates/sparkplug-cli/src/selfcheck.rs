@@ -20,6 +20,7 @@ use crate::cli::serve::guard::SelfCheckArg;
 use crate::cli::{EngineArgs, ServeArgs};
 use crate::fail::{message_of, print, Fail, Result, DEVICE_FAULT, IO, OK, UNCLASSIFIED};
 use crate::files;
+use crate::memory;
 use crate::model::{self, next_event, Loaded, PoolArgs};
 
 /// The version of the file's layout.
@@ -319,7 +320,7 @@ pub fn record(a: &ServeArgs, pool: &PoolArgs, reserve: u64) -> Result<u8> {
     // Every checksum of the artifact and all of the answers come before the file. Whether it can be written is known now.
     let (path, texts) = to_record(a, artifact)?;
     // The answers are worth as much as the weights that gave them.
-    let mut m = model::open(artifact, &a.engine, &PoolArgs { verify_payload: true, ..pool.clone() }, Some(reserve))?;
+    let mut m = model::open(artifact, &a.engine, &PoolArgs { verify_payload: true, ..pool.clone() }, &mut |plan| memory::check(plan, reserve))?;
     m.ready(0.0);
     // The weights of a fixture are random: nothing it says is clear, and the reference backend, which is all it
     // runs on, computes the same bits however it is asked.

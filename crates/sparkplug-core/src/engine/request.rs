@@ -23,6 +23,8 @@ pub struct GenerateRequest {
     pub prediction: Vec<TokenId>,
     pub max_new_tokens: u32,
     pub sampling: SamplingParams,
+    /// The answer ends with any of these, however many there are. A step looks for 16, the architecture's EOS among
+    /// them unless it is ignored: a request with more runs at K = 0.
     pub stop_token_ids: SmallVec<[TokenId; 4]>,
     /// The K of every step, as far as the architecture's goes and as many slots share a program
     /// (`EngineConfig::full_k_batch`). `None` leaves it to the engine (`EngineConfig::k_policy`), up to
@@ -95,7 +97,9 @@ pub struct Usage {
 pub struct Timings {
     pub queue_wait: Duration,
     pub prefill: Duration,
+    /// From the submission to the first token, the time in the queue included.
     pub ttft: Duration,
+    /// From the first token to the end; zero without one.
     pub decode: Duration,
     pub steps: u32,
     /// What these numbers were measured under (ADR-007): never mix `lossless_k0` with the others.

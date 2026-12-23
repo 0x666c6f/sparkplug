@@ -12,7 +12,7 @@ from typing import Any, Dict, Iterable, Iterator, List, NamedTuple, Optional, Se
 
 from support import REPOSITORY, Server, Stub, call, for_each_client, needs_the_new_server, reply, scripted_model, small_model, stream
 
-from sparkplug_client import MISTRAL, MUSE_GLIMMER, QWEN4, ChatChoice, ChatFormat, Client, Completion, UnsupportedError
+from sparkplug_client import MISTRAL, MUSE_GLIMMER, QWEN4, BadRequestError, ChatChoice, ChatFormat, Client, Completion, UnsupportedError
 from sparkplug_client._formats import Control
 from test_openapi import WEATHER
 
@@ -76,6 +76,13 @@ def split(pieces: Iterable[str]) -> List[str]:
 def said(answer: ChatChoice) -> Any:
     """An answer without the ids of its calls, which are new each time."""
     return answer.reasoning, answer.text, [(call.name, call.arguments) for call in answer.tool_calls], answer.finish_reason
+
+
+def calling(arguments: str) -> List[Any]:
+    """A conversation in which a function is called."""
+    call = {"id": "abcdefghi", "type": "function", "function": {"name": "f", "arguments": arguments}}
+    result = {"role": "tool", "tool_call_id": "abcdefghi", "content": "x"}
+    return [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": None, "tool_calls": [call]}, result]
 
 
 class Prompts(unittest.TestCase):
@@ -169,6 +176,34 @@ class Prompts(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "'enormous'"):
                 format.render("Hi", reasoning_effort="enormous")
 
+    def test_a_schema_is_not_left_out_without_a_word(self):
+        """The model would not be told what to write."""
+        schema = {"type": "object", "required": ["city"]}
+        for format in (MISTRAL, MUSE_GLIMMER):
+            self.assertIn(json.dumps(schema), str(format.render("Hi", response_format={"type": "json_schema", "json_schema": {"name": "x", "schema": schema}})))
+            # In `/v1/responses` it is where the first of these has it.
+            for wrong in ({"type": "json_schema", "name": "x", "schema": schema}, {"type": "json_schema", "json_schema": [schema]}):
+                with self.assertRaisesRegex(ValueError, r"^a `response_format` of the type `json_schema` has its schema in `json_schema\.schema`$"):
+                    format.render("Hi", response_format=wrong)
+            for wrong in ({"type": "jsonschema", "json_schema": {"name": "x", "schema": schema}}, "json_object"):
+                with self.assertRaisesRegex(ValueError, "^a `response_format` has the type text, json_object or json_schema, unlike "):
+                    format.render("Hi", response_format=wrong)
+
+    def test_what_only_python_reads_as_json(self):
+        """In the arguments of a call. The template of NemoChonk is in Python, and takes it. The others would never get to the model."""
+        for arguments, value, reason in [
+            ('{"a": NaN}', "NaN", "NaN is not a finite number"), ('{"a": [-Infinity]}', "-Infinity", "-Infinity is not a finite number"),
+            ('{"a": 1e999}', "Infinity", "1e999 is not a finite number"),
+            (r'{"a": "\ud83d"}', "\ud83d", ".* surrogates not allowed"), (r'{"\ude00": 1}', "\ude00", ".* surrogates not allowed"),
+        ]:
+            self.assertIn(value, str(MISTRAL.render(calling(arguments))))
+            for format in (MUSE_GLIMMER, QWEN4):
+                with self.assertRaisesRegex(ValueError, f"^the arguments of the call of f are not JSON: {reason}$"):
+                    format.render(calling(arguments))
+        for format in FORMATS:
+            for arguments, value in [('{"a": 1e300}', "1e+300"), (r'{"a": "\ud83d\ude00"}', "\U0001f600"), (r'{"a": "\\ud83d"}', r"\ud83d")]:
+                self.assertIn(value, str(format.render(calling(arguments))))
+
     def test_a_tool_is_what_chat_takes(self):
         def get_weather(city: str) -> str:
             """The weather in a city."""
@@ -177,6 +212,14 @@ class Prompts(unittest.TestCase):
             prompt = format.render("Hi", tools=[get_weather])
             self.assertIn('"name": "get_weather", "description": "The weather in a city.", "parameters": {"type": "object"', str(prompt))
             self.assertEqual(str(prompt), str(format.render("Hi", tools=prompt._tools)))
+            # The model is not told that its call will conform to the schema.
+            for tool in ({**TOOL, "function": {**TOOL["function"], "strict": True}}, {"type": "function", "strict": False, **TOOL["function"]}):
+                self.assertEqual(str(format.render("Hi", tools=[tool])), str(format.render("Hi", tools=[TOOL])))
+            for tool in ({"type": "web_search"}, {**TOOL, "type": "custom"}, {"type": "function", "function": None}, {"function": {"name": " "}}, {}):
+                with self.assertRaisesRegex(ValueError, "^a tool is a `function` with a `name`, not {"):
+                    format.render("Hi", tools=[tool])
+        with self.assertRaisesRegex(ValueError, "^tools to be looked for are not laid out here: "):
+            MUSE_GLIMMER.render("Hi", tools=[{**TOOL, "function": {**TOOL["function"], "defer_loading": True}}])
         self.assertEqual(repr(MISTRAL.render("Hi")), "<a prompt for NemoChonk: '<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTI'...>")
 
 
@@ -477,9 +520,32 @@ class AgainstTheServer(unittest.TestCase):
             same += 1
         return same
 
+    def compare_arguments(self, format: ChatFormat, client: Client) -> List[bool]:
+        """Which values in the arguments of a call the server takes. The client takes the same."""
+        taken = []
+        for value in ("NaN", "Infinity", "1e999", r'"\ud83d"', "1e300", r'"\ud83d\ude00"'):
+            messages = calling(f'{{"a": {value}}}')
+            try:
+                tokens = client.tokenize(messages).tokens
+            except BadRequestError:
+                self.assertRaises(ValueError, format.render, messages)
+                taken.append(False)
+            else:
+                self.assertEqual(client.tokenize(format.render(messages)).tokens, tokens, value)
+                taken.append(True)
+        return taken
+
+    def compare_tools(self, format: ChatFormat, client: Client) -> None:
+        messages = [{"role": "user", "content": "Hi"}]
+        for strict in (None, False, True):
+            tool = {"type": "function", "function": {"name": "f", "strict": strict, "parameters": {"type": "object", "properties": {}}}}
+            self.assertEqual(client.tokenize(format.render(messages, tools=[tool])).tokens, client.tokenize(messages, tools=[tool]).tokens, strict)
+
     def test_the_prompts_of_nemochonk(self):
         with Server(scripted_model(**WEATHER)) as server:
             self.assertGreater(self.compare_tokens(MISTRAL, server), 200)
+            self.assertEqual(self.compare_arguments(MISTRAL, Client(server.url)), [True] * 6)
+            self.compare_tools(MISTRAL, Client(server.url))
 
     @needs_the_new_server
     def test_muse_glimmer_and_qwen4(self):
@@ -489,6 +555,8 @@ class AgainstTheServer(unittest.TestCase):
             format = type(format)({token["content"]: token["id"] for token in added if token["content"] in format.control_tokens})
             with self.subTest(format), Server(small_model({"qwen4": "qwen4-fp8"}.get(kind, kind))) as server:
                 self.assertGreater(self.compare_tokens(format, server), 30)
+                self.assertEqual(self.compare_arguments(format, Client(server.url)), [False] * 4 + [True] * 2)
+                self.compare_tools(format, Client(server.url))
                 self.compare_answers(format, Client(server.url))
 
     def compare_answers(self, format: ChatFormat, client: Client) -> None:

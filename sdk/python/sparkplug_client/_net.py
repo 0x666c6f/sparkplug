@@ -7,11 +7,12 @@ loop, and `Client` and `AsyncClient` do the same things in the same order.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import socket
 import ssl
 import threading
 import time
-from typing import Any, Coroutine, NamedTuple, Optional, TypeVar
+from typing import Any, Coroutine, List, NamedTuple, Optional, TypeVar
 
 from ._errors import TimedOut, TransportError
 
@@ -65,10 +66,12 @@ class BlockingConnection:
             if address.tls:
                 sock = address.tls.wrap_socket(sock, server_hostname=address.host)
             sock.settimeout(address.timeout)
-        except OSError as e:
+        except BaseException as e:
             if sock:
                 sock.close()
-            raise address.failed("connect to", e) from e
+            if isinstance(e, OSError):
+                raise address.failed("connect to", e) from e
+            raise
         return cls(address, sock)
 
     @staticmethod
@@ -79,6 +82,8 @@ class BlockingConnection:
         try:
             self._socket.sendall(data)
         except OSError as e:
+            if isinstance(e, TimeoutError):
+                self._socket.settimeout(0)  # An answer that is there already can be read. Nobody waits for one a second time.
             raise self._address.failed("send to", e) from e
 
     async def receive(self) -> bytes:
@@ -123,6 +128,7 @@ class AsyncConnection(asyncio.Protocol):
 
     def __init__(self, address: Address) -> None:
         self._address = address
+        self._timeout = address.timeout
         self._transport: Any = None
         self._received = bytearray()
         # There is more in `_received` than has to be there: the other side is to wait.
@@ -136,19 +142,29 @@ class AsyncConnection(asyncio.Protocol):
 
     @classmethod
     async def open(cls, address: Address) -> "AsyncConnection":
-        connection, loop = cls(address), asyncio.get_running_loop()
-        opening = loop.create_task(loop.create_connection(lambda: connection, address.host, address.port, ssl=address.tls))
+        """As `socket.create_connection` does it: one address of the host after the other, and as much time for each. The
+        event loop would go on to the next one only after an error, and a host that drops what it gets does not send any."""
+        failed: Optional[OSError] = None
         try:
-            await asyncio.wait([opening], timeout=address.connect_timeout)
-            if not opening.done():
-                raise TimeoutError
-            opening.result()
-        except BaseException as e:
-            opening.cancel()
+            for host in await _in_time(_addresses_of(address), address.connect_timeout):
+                try:
+                    return await cls._open_one(address, host)
+                except ssl.SSLError:
+                    raise  # Somebody is there, and it is not whom we want.
+                except OSError as e:
+                    failed = e
+            raise failed or OSError("the host has no address")
+        except OSError as e:
+            raise address.failed("connect to", e) from e
+
+    @classmethod
+    async def _open_one(cls, address: Address, host: str) -> "AsyncConnection":
+        connection, name = cls(address), address.host if address.tls else None
+        opening = asyncio.get_running_loop().create_connection(lambda: connection, host, address.port, ssl=address.tls, server_hostname=name)
+        try:
+            await _in_time(opening, address.connect_timeout)
+        except BaseException:
             connection.close()
-            await asyncio.wait([opening])  # It closes what it has begun.
-            if isinstance(e, OSError):
-                raise address.failed("connect to", e) from e
             raise
         return connection
 
@@ -158,8 +174,12 @@ class AsyncConnection(asyncio.Protocol):
 
     async def send(self, data: bytes) -> None:
         self._transport.write(data)
-        while self._behind and not self._over:
-            await self._something("send to")
+        try:
+            while self._behind and not self._over:
+                await self._something("send to")
+        except TimedOut:
+            self._timeout = 0  # As in `BlockingConnection`.
+            raise
         if self._error:
             raise self._address.failed("send to", self._error) from self._error
 
@@ -186,7 +206,7 @@ class AsyncConnection(asyncio.Protocol):
         """Waits for something to happen."""
         loop = asyncio.get_running_loop()
         self._waiter = loop.create_future()
-        timer = None if self._address.timeout is None else loop.call_later(self._address.timeout, self._wake, TimeoutError())
+        timer = None if self._timeout is None else loop.call_later(self._timeout, self._wake, TimeoutError())
         try:
             await self._waiter
         except TimeoutError as e:
@@ -230,3 +250,28 @@ class AsyncConnection(asyncio.Protocol):
         self._over = True
         self._error = error
         self._wake()
+
+
+async def _in_time(coroutine: "Coroutine[Any, Any, T]", seconds: Optional[float]) -> T:
+    """What a coroutine returns, if that does not take longer. Nothing of it goes on afterwards."""
+    task = asyncio.create_task(coroutine)
+    try:
+        await asyncio.wait([task], timeout=seconds)
+        if not task.done():
+            raise TimeoutError
+        return task.result()
+    except BaseException:
+        task.cancel()
+        await asyncio.wait([task])  # It closes what it has begun.
+        raise
+
+
+async def _addresses_of(address: Address) -> List[str]:
+    """What the name of a host stands for."""
+    try:
+        ipaddress.ip_address(address.host)
+        return [address.host]
+    except ValueError:
+        found = await asyncio.get_running_loop().getaddrinfo(address.host, address.port, type=socket.SOCK_STREAM)
+    # An IPv6 address of the local network goes with the interface that this is at: `fe80::1` alone could be anywhere.
+    return [f"{where[0]}%{where[3]}" if where[3:] and where[3] else where[0] for *_, where in found]

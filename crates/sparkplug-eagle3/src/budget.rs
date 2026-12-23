@@ -126,12 +126,14 @@ impl Step {
     }
 }
 
-/// The step for `c` (window rows = K + 1).
+/// The step for `c` (window rows = K + 1). Of a K beyond what a `u32` counts the launches of, there are as many as it
+/// does count.
 pub fn step(a: &Eagle3Arch, c: &Config) -> Step {
-    let (k, rows) = (c.k as f64, c.k + 1);
+    let (k, rows) = (c.k as f64, c.k.saturating_add(1));
     let lever = |v: f64| if c.levers { v } else { 0.0 };
     let per_draft = draft_step_bytes(a, c.s2_drafter) - lever(L1_PER_DRAFT + L2_PER_DRAFT);
-    let launches = if c.levers { 410 + 18 * c.k } else { 482 + 22 * c.k } + if c.three_tap { c.tap_launches } else { 0 };
+    let (fixed, per_k) = if c.levers { (410, 18) } else { (482, 22) };
+    let launches = c.k.saturating_mul(per_k).saturating_add(fixed).saturating_add(if c.three_tap { c.tap_launches } else { 0 });
     Step {
         trunk: TRUNK_FIXED,
         experts: distinct_experts(rows) * MOE_LAYERS * c.trunk_record,
@@ -148,7 +150,7 @@ pub fn step(a: &Eagle3Arch, c: &Config) -> Step {
 }
 
 /// Expected tokens per step for unconditional acceptance probabilities `pi` (draft `j` accepted
-/// with all before it): `1 + Σ_{j<K} π_j`.
+/// with all before it): `1 + Σ_{j<K} π_j`. A draft that `pi` says nothing of adds nothing.
 pub fn tokens_per_step(pi: &[f64], k: u32) -> f64 {
     1.0 + pi.iter().take(k as usize).sum::<f64>()
 }
@@ -157,6 +159,9 @@ pub fn tokens_per_step(pi: &[f64], k: u32) -> f64 {
 /// and `π₅` the increments of `E[L]` from K = 3 to 5, and `π₂ + π₃ = E[L]_3 − 1 − π₁` split so that
 /// the conditional rates `π₂/π₁, π₃/π₂, π₄/π₃` rise geometrically — `[ESTIMATE]`: the file gives
 /// `E[L]` at K = 3, 4, 5 only.
+///
+/// A draft is accepted with all before it, so its probability is no higher than theirs. Of numbers that no such
+/// probabilities give, all five are NaN.
 pub fn pi_from_metadata(alpha1: f64, e_l3: f64, e_l4: f64, e_l5: f64) -> [f64; 5] {
     let (p4, p5) = (e_l4 - e_l3, e_l5 - e_l4);
     let s = e_l3 - 1.0 - alpha1;
@@ -175,7 +180,14 @@ pub fn pi_from_metadata(alpha1: f64, e_l3: f64, e_l4: f64, e_l5: f64) -> [f64; 5
         }
     }
     let p2 = 0.5 * (lo + hi);
-    [alpha1, p2, s - p2, p4, p5]
+    let pi = [alpha1, p2, s - p2, p4, p5];
+    // A file gives four decimals. What these leave out adds up to 2.5e-4 at the most between two neighbours, and by that
+    // much the second may come out higher.
+    if alpha1 <= 1.0 && p5 >= 0.0 && pi.is_sorted_by(|a, b| a + 3e-4 >= *b) {
+        pi
+    } else {
+        [f64::NAN; 5]
+    }
 }
 
 #[cfg(test)]
@@ -202,6 +214,75 @@ mod tests {
         assert_eq!(l.launches, 446);
         assert!((l.estimate_ms(PRACTICAL_GB_S) - 18.47).abs() < 0.01, "{}", l.estimate_ms(PRACTICAL_GB_S));
         assert!((2.143 / l.estimate_ms(PRACTICAL_GB_S) * 1e3 - 116.0).abs() < 0.15);
+    }
+
+    /// In a release build the window would have had no rows, and next to no launches.
+    #[test]
+    fn a_k_that_is_beyond_all_others_costs_more_than_any() {
+        for levers in [false, true] {
+            let at = |k| step(&a(), &Config { three_tap: true, levers, ..Config::design(k) });
+            let steps = [2, 7, 1 << 20, u32::MAX - 1, u32::MAX].map(at);
+            assert!(steps.windows(2).all(|s| s[0].bytes() < s[1].bytes() && s[0].launches <= s[1].launches), "{steps:?}");
+            assert_eq!(steps[4].launches, u32::MAX);
+            assert!(steps[4].estimate_ms(PRACTICAL_GB_S).is_finite());
+        }
+    }
+
+    #[test]
+    fn probabilities_are_found_again_from_the_lengths_they_give() {
+        let mut rng = sparkplug_format::fixture::Rng::new(1);
+        let mut any = || f64::from(rng.uniform());
+        for _ in 0..1_000 {
+            // Rates that rise or fall by the same factor, none of them above 1.
+            let (alpha, last, first) = (0.05 + 0.95 * any(), 0.05 + 0.95 * any(), 0.05 + 0.95 * any());
+            let rates = [first, (first * last).sqrt(), last];
+            let mut pi = [alpha; 5];
+            (0..3).for_each(|j| pi[j + 1] = pi[j] * rates[j]);
+            pi[4] = pi[3] * any();
+            let e_l = [3, 4, 5].map(|k| tokens_per_step(&pi, k));
+            let got = pi_from_metadata(alpha, e_l[0], e_l[1], e_l[2]);
+            assert!(got.iter().zip(&pi).all(|(got, want)| (got - want).abs() < 1e-9), "{got:?} of {pi:?}");
+        }
+        // As a file has them, with drafts that are all accepted about as often as the first.
+        for _ in 0..1_000 {
+            let mut pi = [0.05 + 0.95 * any(); 5];
+            (1..5).for_each(|j| pi[j] = pi[j - 1] * (1.0 - 1e-4 * any()));
+            let decimals = |x: f64| (x * 1e4).round() / 1e4;
+            let e_l = [3, 4, 5].map(|k| decimals(tokens_per_step(&pi, k)));
+            let got = pi_from_metadata(decimals(pi[0]), e_l[0], e_l[1], e_l[2]);
+            assert!(got.iter().zip(&pi).all(|(got, want)| (got - want).abs() < 5e-4), "{got:?} of {pi:?}");
+        }
+    }
+
+    /// They would go into tokens per second as they are.
+    #[test]
+    fn metadata_that_no_acceptance_gives_has_no_probabilities() {
+        let stock = [0.6439, 2.3272, 2.5140, 2.6473];
+        assert!(pi_from_metadata(stock[0], stock[1], stock[2], stock[3]).iter().all(|p| p.is_finite()));
+        let mut odd = vec![
+            ("a first draft that is accepted more than always", [1.2, 2.3272, 2.5140, 2.6473]),
+            ("or less than never", [-0.1, 2.3272, 2.5140, 2.6473]),
+            ("two drafts that add more than the first can", [0.3, 2.3272, 2.5140, 2.6473]),
+            ("two drafts that take tokens away", [0.6439, 1.5, 1.6, 1.7]),
+            ("a fourth that does", [0.6439, 2.3272, 2.2, 2.3]),
+            ("a fifth that does", [0.6439, 2.3272, 2.5140, 2.5]),
+            ("a fourth that is accepted without the third", [0.6439, 2.3272, 3.2, 3.3]),
+            ("a fifth without the fourth", [0.6439, 2.3272, 2.5140, 2.9]),
+        ];
+        for i in 0..4 {
+            for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let mut with = stock;
+                with[i] = v;
+                odd.push(("no number", with));
+            }
+        }
+        for (what, [alpha, e_l3, e_l4, e_l5]) in odd {
+            let pi = pi_from_metadata(alpha, e_l3, e_l4, e_l5);
+            assert!(pi.iter().all(|p| p.is_nan()), "{what}, {:?}: {pi:?}", [alpha, e_l3, e_l4, e_l5]);
+        }
+        // What is never accepted is no contradiction.
+        assert_eq!(pi_from_metadata(0.5, 1.5, 1.5, 1.5)[3..], [0.0; 2]);
+        assert_eq!(pi_from_metadata(1.0, 4.0, 5.0, 6.0), [1.0; 5]);
     }
 
     #[test]

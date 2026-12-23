@@ -1,6 +1,6 @@
 //! K13 `head_screen`: LM head — Q2 screen + exact rescore, or the full INT4-g32 head; draft head,
 //! in full or through its own Q2 screen ([`draft_screen`], lever L1).
-use super::common::{invalid, read_ctl, selected_rows, write_ctl, Matrix};
+use super::common::{invalid, larger_first, read_ctl, selected_rows, write_ctl, Matrix};
 use super::Mem;
 use crate::backend::*;
 use crate::error::BackendError;
@@ -58,11 +58,9 @@ pub fn head(m: &mut Mem, a: &SpkHeadArgs) -> Result<(), BackendError> {
                 m.put_f32(a.approx + (r * v * 4) as u64, &approx)?;
             }
             if a.ops & SPK_HEAD_RESCORE != 0 {
-                let mut order: Vec<usize> = (0..v).collect();
-                order.sort_by(|&p, &q| approx[q].partial_cmp(&approx[p]).unwrap_or(std::cmp::Ordering::Equal).then(p.cmp(&q)));
-                let best = approx[order[0]];
-                let mut cands: Vec<usize> =
-                    order.iter().enumerate().take_while(|(rank, &i)| *rank < a.min_rank as usize || approx[i] >= best - a.margin).map(|(_, &i)| i).collect();
+                // No exact logit shows it, since a NaN is no candidate.
+                fault |= approx.iter().any(|l| l.is_nan());
+                let mut cands = candidates(&approx, a.margin, a.min_rank as usize);
                 if cands.len() > cap {
                     ctl.flags_out |= CTL_SCREEN_OVERFLOW;
                     cands.truncate(cap);
@@ -82,6 +80,19 @@ pub fn head(m: &mut Mem, a: &SpkHeadArgs) -> Result<(), BackendError> {
         write_ctl(m, a.ctl, &ctl)?;
     }
     Ok(())
+}
+
+/// The head rows that get their exact logits: the best `min_rank` and all within `margin` of the best, in the order of
+/// their approximate logits, ties by id. A NaN is not among them and has no rank; without a number there are none
+/// (k13_screen.cu, `k_head_collect` and `k_head_order`).
+fn candidates(approx: &[f32], margin: f32, min_rank: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..approx.len()).filter(|&i| !approx[i].is_nan()).collect();
+    order.sort_by(|&p, &q| larger_first(approx[p], approx[q]).then(p.cmp(&q)));
+    let Some(&best) = order.first() else { return order };
+    let threshold = approx[best] - margin;
+    let n = order.iter().enumerate().take_while(|&(rank, &i)| rank < min_rank || approx[i] >= threshold).count();
+    order.truncate(n);
+    order
 }
 
 // ---- The draft-head screen (lever L1) -------------------------------------------------------

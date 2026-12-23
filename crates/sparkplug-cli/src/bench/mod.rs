@@ -15,6 +15,9 @@
 //!
 //! What was measured is kept whatever fails after it. Where several things did, the exit code is that of
 //! the gravest: a suite, then a gate, then a file that could not be written ([`outputs`]).
+//!
+//! Every engine that a run opens in this process is held against the memory of the machine first ([`room`]):
+//! a run that has none left for the next one ends there, with exit code 5.
 mod coldstart;
 mod decode;
 #[cfg(feature = "cuda")]
@@ -27,6 +30,7 @@ mod prefill;
 #[cfg(test)]
 mod remote_tests;
 pub mod report;
+mod room;
 mod soak;
 /// The stub server the `--url` tests run against, shared with `tests/`.
 #[cfg(test)]
@@ -34,16 +38,19 @@ mod soak;
 mod stub;
 mod target;
 
+use std::io::Write;
+
 use clap::ValueEnum;
 use serde_json::{json, Value};
 use sparkplug_core::cpu_affinity::CpuAffinity;
 
 use crate::cli::{BenchArgs, EngineArgs, PrecaptureArg, Suite};
 use crate::cpu_affinity;
-use crate::fail::{say, Fail, Result, DEVICE_UNSUPPORTED, GATE_FAILED, OK, UNCLASSIFIED, USAGE};
+use crate::fail::{say, Fail, Result, DEVICE_UNSUPPORTED, GATE_FAILED, OK, OUT_OF_MEMORY, UNCLASSIFIED, USAGE};
 use k::K;
 use outputs::Results;
 use report::{GateOutcome, Section};
+use room::Room;
 use target::Remote;
 
 /// Common words, each likely a single token to any tokenizer: the text of never-seen prompts.
@@ -163,13 +170,13 @@ fn off_default(e: &EngineArgs, own: &[&str], more: &[(&'static str, bool)]) -> O
 }
 
 #[cfg(feature = "cuda")]
-fn device_suite(a: BenchArgs) -> Result<u8> {
+fn device_suite(a: BenchArgs, room: &mut Room) -> Result<u8> {
     let gate = a.gate;
     let judged = match a.suite {
         // Judges G-C0 itself.
         Suite::Residency => return crate::residency::run(a),
-        Suite::Parity => device::parity(a)?,
-        _ => device::kernels(a)?,
+        Suite::Parity => device::parity(a, room)?,
+        _ => device::kernels(a, room)?,
     };
     if gate {
         gate_exit(&[Section { gates: vec![judged], ..Section::default() }])
@@ -179,7 +186,7 @@ fn device_suite(a: BenchArgs) -> Result<u8> {
 }
 
 #[cfg(not(feature = "cuda"))]
-fn device_suite(a: BenchArgs) -> Result<u8> {
+fn device_suite(a: BenchArgs, _: &mut Room) -> Result<u8> {
     Err(Fail::new(DEVICE_UNSUPPORTED, format!("bench --suite {} measures the CUDA backend: build with --features cuda", name_of(&a.suite))))
 }
 
@@ -217,19 +224,26 @@ fn check_axis(a: &BenchArgs, axis: &[K]) -> Result<()> {
 
 /// The decode suite once for each K of the axis, or once at the target's own K. In process each K gets
 /// an engine of its own, which makes its section what `--mtp-k` alone would give; a server is asked for
-/// it in every request.
-fn decode_over(a: &mut BenchArgs, axis: &[K], temperature: f32, name: &str, results: &mut Results) -> Result<()> {
+/// it in every request. Those before one that fails, or that there is no memory for, are in `results`.
+fn decode_over(a: &mut BenchArgs, axis: &[K], temperature: f32, name: &str, room: &mut Room, results: &mut Results) -> Result<()> {
     if axis.is_empty() {
-        results.add(decode::run(a, None, temperature, name)?)?;
+        results.add(decode::run(a, None, temperature, name, room)?)?;
     }
     let (own, gated, mut side_by_side) = (a.engine.clone(), k::gated_of(axis), vec![]);
-    for k in axis {
+    let ended = axis.iter().enumerate().try_for_each(|(i, k)| -> Result<()> {
         if a.url.is_none() {
             // The engine's choice goes up to the command's own `--mtp-k`, not to the K before it.
             a.engine.mtp_k = own.mtp_k;
             k.configure(&mut a.engine)?;
         }
-        let mut s = decode::run(a, Some(*k), temperature, &format!("{name}-k{k}")).map_err(during(&format!("K = {k}")))?;
+        let mut s = decode::run(a, Some(*k), temperature, &format!("{name}-k{k}"), room).map_err(|f| {
+            let mut f = during(&format!("K = {k}"))(f);
+            if f.code == OUT_OF_MEMORY && room.is_used() {
+                let left = axis[i..].iter().map(K::to_string).collect::<Vec<_>>().join(",");
+                f.message += &format!("; --suite decode --temperature {temperature} {} {left} measures the rest of the axis in a process of its own", k::AXIS);
+            }
+            f
+        })?;
         // One K carries the gate, the one its users get. The others are there to be held against it, and
         // would leave every `--gate` open: no run follows the protocols of K = 0 and of K = 2 at once.
         if let Some(gated) = gated.filter(|g| g != k && !s.gates.is_empty()) {
@@ -240,20 +254,21 @@ fn decode_over(a: &mut BenchArgs, axis: &[K], temperature: f32, name: &str, resu
         side_by_side.push(format!("K = {k}: {} ({} decode)", rate("warm.tok_s_incl_ttft"), rate("warm.decode_tok_s")));
         results.add(s)?;
         a.engine.trace_out = None;
-    }
-    if !side_by_side.is_empty() {
-        results.print(&format!("suite {name} over K, warm tok/s incl. TTFT: {}\n", side_by_side.join(" · ")))?;
-    }
+        Ok(())
+    });
+    // Whatever ended the axis, those that ran can be compared.
+    let printed =
+        if side_by_side.is_empty() { Ok(()) } else { results.print(&format!("suite {name} over K, warm tok/s incl. TTFT: {}\n", side_by_side.join(" · "))) };
     // One trace file holds one engine's run: the first.
     a.engine = EngineArgs { trace_out: None, ..own };
-    Ok(())
+    ended.and(printed)
 }
 
 /// The exactness suite within `--suite all`: its gate has its own prompts, whatever the other suites
 /// were given.
-fn exactness_of_all(a: &mut BenchArgs) -> Result<Section> {
+fn exactness_of_all(a: &mut BenchArgs, room: &mut Room) -> Result<Section> {
     let (prompt, file) = (a.prompt.take(), a.prompt_file.take());
-    let s = exactness::run(a);
+    let s = exactness::run(a, room);
     (a.prompt, a.prompt_file) = (prompt, file);
     s
 }
@@ -264,26 +279,26 @@ fn during(part: &str) -> impl FnOnce(Fail) -> Fail + '_ {
 }
 
 /// Runs what `--suite` asks for. When a suite fails, those before it are in `results`.
-fn suites(a: &mut BenchArgs, axis: &[K], results: &mut Results) -> Result<()> {
+fn suites(a: &mut BenchArgs, axis: &[K], room: &mut Room, results: &mut Results) -> Result<()> {
     let temperature = a.temperature;
     match a.suite {
-        Suite::Decode => decode_over(a, axis, temperature, "decode", results),
-        Suite::Prefill => results.add(prefill::run(a)?),
+        Suite::Decode => decode_over(a, axis, temperature, "decode", room, results),
+        Suite::Prefill => results.add(prefill::run(a, room)?),
         Suite::ColdStart => results.add(coldstart::run(a)?),
-        Suite::Soak => results.add(soak::run(a)?),
+        Suite::Soak => results.add(soak::run(a, room)?),
         Suite::Exactness if a.url.is_some() => Err(Fail::usage("bench --suite exactness is local only: it compares K = 0 and K = 2 on one engine")),
-        Suite::Exactness => results.add(exactness::run(a)?),
+        Suite::Exactness => results.add(exactness::run(a, room)?),
         _ => {
-            decode_over(a, axis, temperature, "decode", results).map_err(during("decode"))?;
+            decode_over(a, axis, temperature, "decode", room, results).map_err(during("decode"))?;
             if (temperature - 0.6).abs() > 1e-6 {
-                decode_over(a, axis, 0.6, "decode-t0.6", results).map_err(during("decode-t0.6"))?;
+                decode_over(a, axis, 0.6, "decode-t0.6", room, results).map_err(during("decode-t0.6"))?;
             }
-            results.add(prefill::run(a).map_err(during("prefill"))?)?;
+            results.add(prefill::run(a, room).map_err(during("prefill"))?)?;
             if a.url.is_none() {
                 results.add(coldstart::run(a).map_err(during("cold-start"))?)?;
-                results.add(exactness_of_all(a).map_err(during("exactness"))?)?;
+                results.add(exactness_of_all(a, room).map_err(during("exactness"))?)?;
             }
-            results.add(soak::run(a).map_err(during("soak"))?)?;
+            results.add(soak::run(a, room).map_err(during("soak"))?)?;
             results.print(&format!(
                 "suite all ran decode (temperature {} and 0.6), prefill, {}soak; kernels, parity and residency profile, shadow or reload the device and are run on their own{}\n",
                 a.temperature,
@@ -304,7 +319,12 @@ fn conclude(failures: impl IntoIterator<Item = Fail>) -> Result<u8> {
     }
 }
 
-pub fn run(mut a: BenchArgs) -> Result<u8> {
+pub fn run(a: BenchArgs) -> Result<u8> {
+    run_on(a, &mut Room::new(), &mut std::io::stdout())
+}
+
+/// [`run`], with this room for its engines and its text to `stdout`.
+fn run_on(mut a: BenchArgs, room: &mut Room, stdout: &mut dyn Write) -> Result<u8> {
     if a.seeds.is_empty() {
         return Err(Fail::new(USAGE, "--seeds needs at least one seed"));
     }
@@ -320,15 +340,14 @@ pub fn run(mut a: BenchArgs) -> Result<u8> {
     }
     let saved = outputs::check(&a)?;
     if of_the_device {
-        return device_suite(a);
+        return device_suite(a, room);
     }
     let axis = k::axis(&a.k)?;
     check_axis(&a, &axis)?;
     let started = report::Started::now();
     let config = config(&a, &axis);
-    let mut stdout = std::io::stdout();
-    let mut results = Results::new(&a, &mut stdout);
-    let mut ended = suites(&mut a, &axis, &mut results);
+    let mut results = Results::new(&a, stdout);
+    let mut ended = suites(&mut a, &axis, room, &mut results);
     // The report names the CPUs of the host, and not what `--cpu-affinity` left this thread of them.
     cpu_affinity::give_back();
     let run = report::Run { suite: &name_of(&a.suite), config, stamp: started.stamp(), incomplete: ended.as_ref().err() };
@@ -343,6 +362,7 @@ pub fn run(mut a: BenchArgs) -> Result<u8> {
 
 #[cfg(test)]
 mod tests {
+    use super::room::tests::{machine, GIB};
     use super::*;
 
     #[test]
@@ -365,6 +385,98 @@ mod tests {
         let e = conclude([during("soak")(Fail::new(9, "the device is gone")), late.clone()]).unwrap_err();
         assert_eq!((e.code, e.message.as_str()), (9, "soak: the device is gone\n--report r.json: No space left on device"));
         assert_eq!(conclude([late]).unwrap_err().code, 6);
+    }
+
+    /// What became of a run on a machine with this much memory available before each of its engines.
+    struct Ended {
+        run: std::result::Result<u8, (u8, String)>,
+        text: String,
+        /// `--report` and `--report-md`, if they were written.
+        report: Option<Value>,
+        markdown: Option<String>,
+        files: [String; 2],
+    }
+
+    /// Real engines of the tiny artifact on the reference backend. That one gives its memory back, so the machine only says
+    /// that it is gone.
+    fn run_of(suite: &str, available: &[u64], flags: &[&str]) -> Ended {
+        use clap::Parser;
+        let dir = tempfile::tempdir().unwrap();
+        let (_, made) = sparkplug_format::fixture::build_artifact(&dir.path().join("checkpoint"), 7, sparkplug_core::RecipeId::W25_INT4_MXFP8).unwrap();
+        let files = ["r.json", "r.md"].map(|name| dir.path().join(name).display().to_string());
+        let artifact = made.output.display().to_string();
+        let mut argv = vec!["sparkplug", "bench", &artifact, "--suite", suite, "--report", &files[0], "--report-md", &files[1]];
+        argv.extend(["--backend", "reference", "--max-context", "1024", "--max-tokens", "4", "--passes", "1", "--prompt", "One two"]);
+        let crate::cli::Command::Bench(a) = crate::cli::Cli::parse_from(argv.iter().chain(flags)).command else { unreachable!() };
+        let mut text = vec![];
+        let run = run_on(a, &mut Room::on(machine(available)), &mut text).map_err(|f| (f.code, f.message));
+        let [report, markdown] = files.each_ref().map(|path| std::fs::read_to_string(path).ok());
+        Ended { run, text: String::from_utf8(text).unwrap(), report: report.map(|r| serde_json::from_str(&r).unwrap()), markdown, files }
+    }
+
+    fn measured(e: &Ended) -> Vec<&str> {
+        e.report.as_ref().unwrap()["suites"].as_object().unwrap().keys().map(String::as_str).collect()
+    }
+
+    #[test]
+    fn a_sweep_ends_before_the_k_there_is_no_memory_for_and_keeps_the_others() {
+        let e = run_of("decode", &[50 * GIB, 30 * GIB, 4 * GIB], &["--k", "0,1,2,auto"]);
+        let why = "K = 2: not enough memory for another engine: 6.00 GiB have to stay free, and 4.00 GiB are available; it was 50.00 GiB before the first \
+                   engine of this run, and what its engines took may be held until the process ends; --suite decode --temperature 0 --k 2,auto measures the \
+                   rest of the axis in a process of its own";
+        let kept = format!("\nmeasured before that, and in {} and {}: decode-k0, decode-k1", e.files[0], e.files[1]);
+        assert_eq!(e.run, Err((OUT_OF_MEMORY, format!("{why}{kept}"))));
+        // Both reports have the two that ran, and say what ended the run.
+        let r = e.report.as_ref().unwrap();
+        assert_eq!((measured(&e), &r["incomplete"]), (vec!["decode-k0", "decode-k1"], &json!({"exit_code": 5, "why": why})));
+        assert_eq!((r["verdict"].as_str(), r["config"]["k"].to_string()), (Some("not_judged"), r#"[0,1,2,"auto"]"#.into()), "and what was asked for");
+        for k in ["k0", "k1"] {
+            assert!(r["metrics"][format!("decode-{k}.warm.tok_s_incl_ttft")].as_f64().unwrap() > 0.0, "{}", r["metrics"]);
+        }
+        let markdown = e.markdown.as_ref().unwrap();
+        assert!(markdown.contains(&format!("\n| incomplete | {why} (exit code 5) |\n")), "{markdown}");
+        assert!(markdown.contains("## Suite `decode-k1`") && !markdown.contains("## Suite `decode-k2`"), "{markdown}");
+        // So does stdout, with the two side by side.
+        let last = e.text.trim_end().lines().last().unwrap();
+        assert!(last.starts_with("suite decode over K, warm tok/s incl. TTFT: K = 0: ") && last.contains(" · K = 1: "), "{}", e.text);
+        assert!(!last.contains("K = 2"), "{last}");
+    }
+
+    #[test]
+    fn a_sweep_with_the_memory_for_every_engine_is_whole() {
+        let e = run_of("decode", &[6 * GIB; 3], &["--k", "0,1,2"]);
+        assert_eq!((&e.run, measured(&e)), (&Ok(OK), vec!["decode-k0", "decode-k1", "decode-k2"]));
+        assert!(e.report.as_ref().unwrap().get("incomplete").is_none() && e.text.contains(" · K = 2: "), "{}", e.text);
+    }
+
+    /// Nothing was measured, so nothing is written. Another process would find no more memory than this one.
+    #[test]
+    fn a_machine_that_is_full_from_the_start_gets_no_engine() {
+        for (flags, at) in [(&["--k", "0,1"][..], "K = 0: "), (&[], "")] {
+            let e = run_of("decode", &[4 * GIB], flags);
+            let why = "not enough memory for an engine: 6.00 GiB have to stay free, and 4.00 GiB are available; stop what else uses the memory \
+                       (nvidia-smi lists other model servers)";
+            assert_eq!(e.run, Err((OUT_OF_MEMORY, format!("{at}{why}"))));
+            assert!(e.text.is_empty() && e.report.is_none() && e.markdown.is_none(), "{}", e.text);
+        }
+    }
+
+    /// The engines of all suites are in one process. What an axis is told goes on where it was, at its own temperature.
+    #[test]
+    fn every_suite_looks_at_the_memory_that_those_before_it_left() {
+        let all = ["--prefill-tokens", "64", "--k", "0,1"];
+        let ended = |available: &[u64]| {
+            let e = run_of("all", available, &all);
+            let (code, says) = e.run.clone().unwrap_err();
+            assert_eq!((code, e.report.as_ref().unwrap()["incomplete"]["exit_code"].as_u64()), (OUT_OF_MEMORY, Some(5)), "{says}");
+            (says, measured(&e).join(" "))
+        };
+        let (says, kept) = ended(&[50 * GIB, 30 * GIB, 4 * GIB]);
+        assert!(says.starts_with("decode-t0.6: K = 0: not enough memory for another engine: ") && kept == "decode-k0 decode-k1", "{says}: {kept}");
+        assert!(says.contains("; --suite decode --temperature 0.6 --k 0,1 measures the rest of the axis in a process of its own\n"), "{says}");
+        let (says, kept) = ended(&[50 * GIB, 30 * GIB, 20 * GIB, 10 * GIB, 4 * GIB]);
+        assert!(says.starts_with("prefill: not enough memory for another engine: ") && !says.contains("--k "), "{says}");
+        assert_eq!(kept, "decode-k0 decode-k1 decode-t0.6-k0 decode-t0.6-k1");
     }
 
     #[test]
