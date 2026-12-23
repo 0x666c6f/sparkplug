@@ -49,11 +49,23 @@ class Export:
         try:
             if not self.path.is_file():
                 raise BadExport(f"{path}: no such file")
+            if beside := self._unfinished():
+                raise BadExport(f"{path}: {beside} beside it says that a writer has not finished; wait for nsys, or export again")
             # Read only, and without the journal files a writer would leave beside the export.
             with closing(sqlite3.connect(f"{self.path.resolve().as_uri()}?mode=ro&immutable=1", uri=True)) as db:
                 self.kernels = self._read(db)
         except (OSError, sqlite3.Error) as e:
             raise BadExport(f"{path}: {e}") from None
+
+    def _unfinished(self):
+        """The name of a file with pages that are not in the export yet, or that would be taken back; or None. SQLite
+        heeds it, but for `immutable`. The first byte of a journal that is over is 0."""
+        for kind in "-wal", "-journal":
+            beside = Path(f"{self.path.resolve()}{kind}")
+            if beside.is_file():
+                with beside.open("rb") as f:
+                    if f.read(1).strip(b"\0"):
+                        return beside.name
 
     def _read(self, db):
         columns = {row[1] for row in db.execute(f"pragma table_info({KERNELS})")}

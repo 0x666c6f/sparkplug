@@ -135,6 +135,24 @@ class Refusing(Made):
         self.path.write_bytes(b"")
         self.refused(self.path, "not an nsys export")
 
+    def test_an_export_that_is_still_written(self):
+        """SQLite keeps what is not in the file yet, or would be taken back, in another beside it. That was ignored: a run
+        whose broken step was there was as planned."""
+        more, path = f"insert into {KERNELS} select * from {KERNELS}", self.write([ONE])
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("pragma journal_mode = wal")
+            db.execute(more)
+            db.commit()
+            self.refused(path, "run.sqlite-wal")
+        self.assertEqual(len(Export(path).kernels), 2)  # the writer has closed it, so all is in the file
+        with closing(sqlite3.connect(path)) as db:
+            for change in "pragma journal_mode = persist", "pragma synchronous = off", more:
+                db.execute(change)
+            self.refused(path, "run.sqlite-journal")
+            db.commit()
+            self.assertGreater(Path(f"{path}-journal").stat().st_size, 0)  # which is over, by its first byte
+            self.assertEqual(len(Export(path).kernels), 4)
+
     @unittest.skipIf(os.geteuid() == 0, "root may read everything")
     def test_a_file_it_may_not_read(self):
         path = self.write([ONE])
