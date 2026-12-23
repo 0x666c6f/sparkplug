@@ -42,6 +42,8 @@ pub(crate) struct Node {
     pub height: u32,
     /// Empty if one leaf is enough.
     pub formula: Span,
+    /// Words of the largest set of names among its objects.
+    pub name_words: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -139,8 +141,6 @@ pub struct Grammar {
     pub(crate) objects: Vec<Object>,
     pub(crate) digits: Digits,
     pub(crate) strings: Strings,
-    /// Words of the largest set of names.
-    pub(crate) name_words: usize,
     /// Why a state may have no continuation, if that is not ruled out.
     pub(crate) obstacle: Option<SchemaError>,
     pub(crate) ignored: Vec<Ignored>,
@@ -148,6 +148,28 @@ pub struct Grammar {
 
 impl Grammar {
     /// The values that conform to a Draft 7 schema: OpenAI's `json_schema`.
+    ///
+    /// Tuples may also be written as later drafts have them, with `prefixItems` for the first items and
+    /// `items` for the others. `propertyNames` may be a list of names in any form, or something that allows
+    /// any name or any but the empty one; and `not` may be `{}`, which is a way to say that there is no value.
+    /// Anything else they can be is refused as [not supported](crate::Reason::Unsupported).
+    ///
+    /// ```
+    /// use sparkplug_grammar::*;
+    /// use std::sync::Arc;
+    ///
+    /// // As Pydantic writes `dict[Literal["kg", "lb"], tuple[float, str]]`.
+    /// let schema = r#"{"type": "object", "propertyNames": {"enum": ["kg", "lb"]}, "additionalProperties": {
+    ///     "type": "array", "prefixItems": [{"type": "number"}, {"type": "string"}], "minItems": 2, "maxItems": 2}}"#;
+    /// let grammar = Arc::new(Grammar::json_schema(schema, &GrammarOptions::canonical())?);
+    /// let ends = |text: &str| {
+    ///     let mut state = GrammarState::new(&grammar);
+    ///     state.advance(text.as_bytes()) && state.end()
+    /// };
+    /// assert!(ends(r#"{"lb": [2.2, "about"], "kg": [1, ""]}"#) && ends("{}"));
+    /// assert!(!ends(r#"{"g": [1000, ""]}"#) && !ends(r#"{"kg": [1]}"#));
+    /// # Ok::<(), sparkplug_grammar::SchemaError>(())
+    /// ```
     pub fn json_schema(schema: &str, options: &GrammarOptions) -> Result<Grammar, SchemaError> {
         crate::compile::compile(schema, options, false, None)
     }
@@ -242,10 +264,16 @@ impl Grammar {
         (leaves.iter().filter(|l| l.array != NONE).count(), leaves.iter().filter(|l| l.object != NONE).count())
     }
 
+    /// Words of the largest set of names among the objects of some leaves.
+    pub(crate) fn name_words(&self, leaves: Span) -> usize {
+        let objects = part(&self.leaves, leaves).iter().filter(|l| l.object != NONE);
+        objects.map(|l| self.objects[l.object as usize].open.len()).max().unwrap_or(0)
+    }
+
     /// The most words that the threads of a level take if they are of these leaves.
     pub(crate) fn words(&self, leaves: Span) -> usize {
         let (arrays, objects) = self.containers(leaves);
-        (arrays * 2).max(objects * (2 + self.name_words))
+        (arrays * 2).max(objects * (2 + self.name_words(leaves)))
     }
 
     pub(crate) fn number_reachable(&self, leaf: &Leaf, n: &Num) -> bool {

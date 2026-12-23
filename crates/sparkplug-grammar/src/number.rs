@@ -41,17 +41,9 @@ impl Digits {
     }
 
     fn rank(&self, digits: &[u8]) -> u32 {
-        let (mut lo, mut hi) = (0, self.len());
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            if self.get(mid) < digits {
-                lo = mid + 1
-            } else {
-                hi = mid
-            }
-        }
-        debug_assert_eq!(self.get(lo), digits);
-        lo
+        let rank = first_not(0..self.len(), |rank| self.get(rank) < digits);
+        debug_assert_eq!(self.get(rank), digits);
+        rank
     }
 
     /// The part of the slice whose digit at `depth` is `d`; where it would be, if there is none.
@@ -65,15 +57,25 @@ impl Digits {
                 0
             }
         };
-        let (mut lo, mut hi) = slice;
-        while lo < hi && digit(lo) < d {
-            lo += 1;
-        }
-        while hi > lo && digit(hi - 1) > d {
-            hi -= 1;
-        }
-        (lo, hi)
+        // The digits before this one are the same in all of the slice, so these are in order.
+        let from = first_not(slice.0..slice.1, |rank| digit(rank) < d);
+        (from, first_not(from..slice.1, |rank| digit(rank) == d))
     }
+}
+
+/// The first rank that does not pass, where those that pass come before all others.
+#[inline]
+fn first_not(ranks: std::ops::Range<u32>, passes: impl Fn(u32) -> bool) -> u32 {
+    let (mut from, mut to) = (ranks.start, ranks.end);
+    while from < to {
+        let middle = from + (to - from) / 2;
+        if passes(middle) {
+            from = middle + 1;
+        } else {
+            to = middle;
+        }
+    }
+    from
 }
 
 /// How far into the literal: which bytes may follow, and whether it may end here.

@@ -1,6 +1,7 @@
 //! Decimal numbers, exactly: the bounds and constants of a schema. They are compared with the
 //! digits of a literal and never pass through `f64`, so `0.1` is a tenth and an integer of
 //! thirty digits is itself.
+use crate::json::text_size;
 use std::cmp::Ordering;
 use std::fmt;
 
@@ -198,6 +199,11 @@ impl Range {
         Range { lo, hi }
     }
 
+    /// How much there is to look at. A number may have thousands of digits.
+    pub fn size(&self) -> usize {
+        [&self.lo, &self.hi].into_iter().flatten().map(|b| text_size(b.at.digits().len())).sum()
+    }
+
     pub fn is_empty(&self) -> bool {
         match (&self.lo, &self.hi) {
             (Some(lo), Some(hi)) => lo.at > hi.at || (lo.at == hi.at && !(lo.closed && hi.closed)),
@@ -299,5 +305,7 @@ mod tests {
         assert!(Range { lo: Some(b("1.2", true)), hi: Some(b("1.8", true)) }.to_integers().is_empty());
         let (small, large) = (Range { lo: Some(b("1", false)), hi: Some(b("2", true)) }, Range { lo: Some(b("1", true)), hi: None });
         assert!(large.contains_all(&small) && !small.contains_all(&large) && large.contains_all(&large));
+        let long = Range { lo: None, hi: Some(b(&format!("0.{}", "7".repeat(1000)), true)) };
+        assert_eq!([Range::default(), large, small, long].map(|r| r.size()), [0, 1, 2, 4]);
     }
 }

@@ -104,6 +104,33 @@ impl Value {
             _ => None,
         }
     }
+
+    /// How much there is to look at in all of it. To compare it or to hash it takes as long.
+    pub fn size(&self) -> usize {
+        let within: usize = match self {
+            Value::Array(items) => items.iter().map(Value::size).sum(),
+            Value::Object(members) => members.iter().map(|(_, value)| value.size()).sum(),
+            _ => 0,
+        };
+        self.breadth() + within
+    }
+
+    /// The same without what is within its items and members: it only counts how many there are.
+    pub fn breadth(&self) -> usize {
+        match self {
+            Value::Null | Value::Bool(_) => 1,
+            Value::Number(n) => text_size(n.digits().len()),
+            Value::String(s) => text_size(s.len()),
+            Value::Array(items) => 1 + items.len(),
+            Value::Object(members) => 1 + members.iter().map(|(name, _)| text_size(name.len())).sum::<usize>(),
+        }
+    }
+}
+
+/// How much there is to look at in so many bytes of a string, a name or a number. Nearly all are short, and
+/// count like anything else.
+pub(crate) fn text_size(bytes: usize) -> usize {
+    1 + bytes / 256
 }
 
 /// Whether the text is that of one JSON value. Its numbers may be of any size and its containers nested to any
@@ -419,6 +446,23 @@ mod tests {
         for text in ["1e999999999999999999999", "[1, -0.532E-83860]", &deep(300), &deep(100_000)] {
             assert!(Value::parse(text).is_err() && is_json(text));
         }
+    }
+
+    #[test]
+    fn a_value_counts_by_what_there_is_to_look_at() {
+        let sizes = |text: &str| {
+            let value = Value::parse(text).unwrap();
+            (value.breadth(), value.size())
+        };
+        for text in ["null", "true", "-1.5e3", "\"\"", "\"a\"", "[]", "{}"] {
+            assert_eq!(sizes(text), (1, 1), "{text}");
+        }
+        assert_eq!(sizes("[1, [2, 3], {}]"), (4, 4 + 1 + (3 + 2) + 1));
+        assert_eq!(sizes(r#"{"a": [1], "b": null}"#), (3, 3 + 2 + 1 + 1));
+        // A long text is more than one thing to look at, wherever it stands.
+        let long = "7".repeat(1000);
+        assert_eq!((sizes(&long), sizes(&format!("\"{long}\""))), ((4, 4), (4, 4)));
+        assert_eq!(sizes(&format!(r#"{{"{long}": ["{long}"]}}"#)), (1 + 4, 1 + 4 + 2 + 4));
     }
 
     #[test]

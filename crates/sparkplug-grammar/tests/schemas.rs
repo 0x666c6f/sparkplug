@@ -126,6 +126,105 @@ fn items_are_all_alike_or_the_first_ones_each_by_itself() {
 }
 
 #[test]
+fn the_first_items_have_a_later_word_as_well() {
+    let two = r#""prefixItems": [{"type": "integer"}, {"type": "string"}]"#;
+    let (some, wrong) = (["[]", "[1]", r#"[1,"a"]"#], [r#"["a"]"#, "[1,2]", r#"[null,"a"]"#]);
+    let more = [r#"[1,"a",null]"#, r#"[1,"a",null,null]"#, r#"[1,"a",{}]"#];
+    check(&format!("{{{two}}}"), &[&some[..], &more[..], &["1"]].concat(), &wrong);
+    // `items` are then the others, or `additionalItems` if nobody says `items`.
+    for none in [r#""items": false"#, r#""additionalItems": false"#, r#""additionalItems": true, "items": false"#, r#""maxItems": 2"#] {
+        check(&format!("{{{two}, {none}}}"), &some, &[&wrong[..], &more[..]].concat());
+    }
+    check(
+        &format!(r#"{{"items": {{"type": "null"}}, {two}, "additionalItems": {{}}}}"#),
+        &[&some[..], &more[..2]].concat(),
+        &[&wrong[..], &more[2..]].concat(),
+    );
+    check(r#"{"prefixItems": [{"type": "integer"}, false, true], "items": {}}"#, &["[]", "[1]"], &["[1,1]", "[1,1,1]"]);
+    check(r#"{"prefixItems": [], "items": {"type": "integer"}}"#, &["[]", "[1]", "[1,2]"], &["[null]", "[1,null]"]);
+    // A tuple is as long as its items are many.
+    check(
+        r#"{"type": "array", "prefixItems": [{"type": "integer"}, {"type": "array", "prefixItems": [{}], "minItems": 1, "maxItems": 1}], "minItems": 2, "maxItems": 2}"#,
+        &["[1,[null]]"],
+        &["[]", "[1]", "[1,[]]", "[1,[1,2]]", "[1,[1],1]", "1"],
+    );
+    // With other assertions on the same array.
+    check(
+        r#"{"prefixItems": [{"type": "integer"}], "items": false, "allOf": [{"items": {"minimum": 3}}, {"items": [{"maximum": 5}, {}]}]}"#,
+        &["[]", "[3]", "[5]"],
+        &["[2]", "[6]", "[3.5]", "[3,3]"],
+    );
+}
+
+#[test]
+fn what_is_not_anything_is_nothing() {
+    check(r#"{"anyOf": [{"not": {}}, {"type": "integer"}, {"not": true}]}"#, &["1"], &["null", "\"a\"", "{}", "[]"]);
+    check(r#"{"properties": {"a": {"not": {}}, "b": {"not": false}}}"#, &["1", "{}", r#"{"b":1}"#, r#"{"c":1}"#], &[r#"{"a":1}"#, r#"{"b":1,"a":null}"#]);
+    check(r#"{"items": {"not": {}, "type": "integer"}}"#, &["[]", "{}"], &["[1]", "[null]"]);
+    check(r#"{"additionalProperties": {"not": {}}, "properties": {"a": {}}}"#, &["{}", r#"{"a":1}"#], &[r#"{"b":1}"#]);
+    check(r#"{"oneOf": [{"not": {}}, {"type": "string", "not": false}]}"#, &["\"a\""], &["1"]);
+}
+
+#[test]
+fn the_names_of_an_object_may_be_those_of_a_list() {
+    let definitions = r#""definitions": {"Letters": {"title": "Letters", "type": "string", "enum": ["a", "bc"]}}"#;
+    for list in [
+        r#"{"enum": ["a", "bc"]}"#,
+        r#"{"type": "string", "enum": ["bc", "a", "bc"]}"#,
+        r##"{"$ref": "#/definitions/Letters"}"##,
+        r##"{"allOf": [{"type": "string"}, {"$ref": "#/definitions/Letters"}]}"##,
+        r#"{"anyOf": [{"const": "a"}, {"enum": ["bc", "a"]}, false]}"#,
+        // What is no string is no name, and what conforms to two branches to no `oneOf`.
+        r#"{"enum": ["a", 1, null, "bc", ["d"], {"d": "d"}]}"#,
+        r#"{"oneOf": [{"const": "a"}, {"enum": ["bc", "d"]}, {"const": "d"}]}"#,
+        r#"{"enum": ["a", "bc", "defg"], "maxLength": 2, "minLength": 1}"#,
+    ] {
+        check(
+            &format!(r#"{{"type": "object", "propertyNames": {list}, "additionalProperties": {{"type": "integer"}}, {definitions}}}"#),
+            &["{}", r#"{"a":1}"#, r#"{"bc":2,"a":1}"#, r#"{"\u0061":1,"b\u0063":2}"#],
+            &[r#"{"b":1}"#, r#"{"d":1}"#, r#"{"defg":1}"#, r#"{"":1}"#, r#"{"a":null}"#, r#"{"a":1,"a":2}"#, r#"{"a":1,"bcd":2}"#, "1"],
+        );
+    }
+    // Next to names that are declared, and to such as must be there.
+    check(
+        r#"{"properties": {"a": {"type": "integer"}, "z": {}}, "propertyNames": {"enum": ["a", "b", "c"]}, "required": ["b"]}"#,
+        &["1", r#"{"b":null}"#, r#"{"a":1,"b":[],"c":{}}"#],
+        &["{}", r#"{"a":1}"#, r#"{"a":null,"b":1}"#, r#"{"b":1,"z":1}"#, r#"{"b":1,"d":1}"#],
+    );
+    check(r#"{"propertyNames": {"const": "a"}, "allOf": [{"propertyNames": {"enum": ["b", "a"]}}]}"#, &["{}", r#"{"a":1}"#], &[r#"{"b":1}"#]);
+    // There may be no name at all.
+    for none in ["false", r#"{"type": "integer"}"#, r#"{"enum": []}"#, r#"{"enum": [1]}"#, r#"{"not": {}}"#, r#"{"const": "a", "maxLength": 0}"#] {
+        check(&format!(r#"{{"propertyNames": {none}}}"#), &["{}", "1", "\"a\"", "[{}]"], &[r#"{"a":1}"#, r#"{"":1}"#]);
+    }
+    // Constants have their names as well.
+    check(
+        r#"{"enum": [{"a": 1}, {"b": 1}, {"a": 1, "b": 1}, {}, "b", 7], "propertyNames": {"enum": ["a"]}}"#,
+        &[r#"{"a":1}"#, "{}", "\"b\"", "7"],
+        &[r#"{"b":1}"#, r#"{"a":1,"b":1}"#],
+    );
+}
+
+#[test]
+fn the_names_of_an_object_may_be_any() {
+    for any in [
+        "{}",
+        "true",
+        r#"{"type": "string"}"#,
+        r#"{"type": ["string", "integer"], "minLength": 0, "minimum": 3, "title": "Key"}"#,
+        r#"{"anyOf": [{"const": "a"}, {"type": "string"}]}"#,
+        r##"{"$ref": "#"}"##,
+        r##"{"allOf": [{"$ref": "#"}, {"$ref": "#/propertyNames/allOf/0"}]}"##,
+    ] {
+        let schema = format!(r#"{{"additionalProperties": {{"type": ["integer", "string"]}}, "propertyNames": {any}}}"#);
+        check(&schema, &["{}", r#"{"a":1,"":2,"😀":"x"}"#, "1", "\"a\""], &[r#"{"a":null}"#, r#"{"a":1,"a":1}"#]);
+    }
+    for but_none in [r#"{"minLength": 1}"#, r#"{"allOf": [{"type": "string"}, {"minLength": 1}]}"#, r#"{"anyOf": [{"minLength": 1}, {"minLength": 2}]}"#] {
+        let schema = format!(r#"{{"propertyNames": {but_none}, "properties": {{"a": {{"type": "integer"}}}}}}"#);
+        check(&schema, &["{}", r#"{"a":1," ":2}"#, r#"{"b":null}"#, "1"], &[r#"{"":1}"#, r#"{"a":1,"":1}"#, r#"{"a":null}"#]);
+    }
+}
+
+#[test]
 fn an_array_has_neither_too_few_nor_too_many_items() {
     check(r#"{"type": "array", "minItems": 2, "maxItems": 3}"#, &["[1,2]", "[1,2,3]"], &["[]", "[1]", "[1,2,3,4]"]);
     check(r#"{"minItems": 1}"#, &["0", "[0]", "[0,0,0,0,0]"], &["[]", "[ ]"]);

@@ -687,6 +687,24 @@ fn names_stand_in_a_tag_as_the_format_spells_them() {
 }
 
 #[test]
+fn the_names_of_arguments_may_be_those_of_a_list() {
+    let schema = |names: &str| format!(r#"{{"type": "object", "propertyNames": {names}, "additionalProperties": {{"type": "integer"}}}}"#);
+    for form in FORMS {
+        let listed = tagged(&schema(r#"{"enum": ["a", "b&c"]}"#), &GrammarOptions::canonical(), form);
+        for right in [&[][..], &[("a", "1")], &[("b&c", "1"), ("a", "2")], &[("a", "1"), ("b&c", "2")]] {
+            assert!(takes(&listed, form, right), "{right:?}");
+        }
+        for wrong in [&[("c", "1")][..], &[("", "1")], &[("ab", "1")], &[("a", "x")], &[("a", "1"), ("a", "2")]] {
+            assert!(!takes(&listed, form, wrong), "{wrong:?}");
+        }
+        assert!(listed.argument("b&c").is_json("1") && !listed.argument("c").is_json("1"));
+        let named = tagged(&schema(r#"{"minLength": 1}"#), &GrammarOptions::canonical(), form);
+        assert!(takes(&named, form, &[("x y", "1"), ("a", "2")]) && !takes(&named, form, &[("", "1")]));
+        assert!(listed.is_free_of_dead_ends() && named.is_free_of_dead_ends());
+    }
+}
+
+#[test]
 fn what_cannot_stand_between_tags_is_refused_by_name() {
     let refusal = |schema: Schema, form: &Form| match Grammar::tagged_arguments(&schema.to_string(), &GrammarOptions::canonical(), form.tags) {
         Ok(_) => String::new(),

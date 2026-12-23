@@ -1149,9 +1149,10 @@ fn nothing_is_certain_where_an_answer_cannot_go_on() {
     // An object that needs more room for its first member than there is.
     let list = |n: usize, of: &dyn Fn(usize) -> String| (0..n).map(of).collect::<Vec<_>>().join(", ");
     let inner = |i: usize| list(30, &|j| format!(r#"{{"type": "object", "properties": {{"p{i}": {{"const": {j}}}}}}}"#));
-    let outer = |i: usize| format!(r#"{{"type": "object", "properties": {{"v": {{"anyOf": [{}]}}, "t": {{"const": {i}}}}}, "required": ["t"]}}"#, inner(i));
+    let any = |i: usize| format!(r##"{{"anyOf": [{}, {{"$ref": "#/$defs/large"}}]}}"##, inner(i));
+    let outer = |i: usize| format!(r#"{{"type": "object", "properties": {{"v": {}, "t": {{"const": {i}}}}}, "required": ["t"]}}"#, any(i));
     let large = list(3200, &|i| format!(r#""n{i}": {{}}"#));
-    let schema = format!(r#"{{"anyOf": [{}, {{"type": "array", "items": {{"properties": {{{large}}}}}}}]}}"#, list(30, &outer));
+    let schema = format!(r#"{{"anyOf": [{}], "$defs": {{"large": {{"type": "object", "properties": {{{large}}}}}}}}}"#, list(30, &outer));
     let json = of(&schema).unwrap();
     assert!(!json.grammar.is_free_of_dead_ends());
     let request = Request::new(Format::Mistral, Text::Json(json), vec![], 0);

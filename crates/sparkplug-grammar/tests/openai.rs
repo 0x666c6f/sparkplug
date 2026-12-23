@@ -23,7 +23,7 @@ struct Case {
     wrong: &'static [(&'static str, &'static str)],
 }
 
-const RESPONSES: [Case; 7] = [
+const RESPONSES: [Case; 8] = [
     Case {
         name: "calendar_event",
         schema: r#"{"type": "object", "properties": {"name": {"type": "string"}, "date": {"type": "string"}, "participants": {"type": "array", "items": {"type": "string"}}},
@@ -134,6 +134,26 @@ const RESPONSES: [Case; 7] = [
             (r#"{"pet": {"kind": "dog"}, "score": 1.0"#, "1}"),
         ],
     },
+    // As Pydantic writes a tuple, and dictionaries whose keys are an enumeration or literals.
+    Case {
+        name: "pydantic_containers",
+        schema: r##"{"$defs": {"Color": {"enum": ["red", "green"], "title": "Color", "type": "string"}},
+            "properties": {
+                "size": {"maxItems": 2, "minItems": 2, "prefixItems": [{"type": "number"}, {"type": "string"}], "title": "Size", "type": "array"},
+                "stock": {"additionalProperties": {"minimum": 0, "type": "integer"}, "propertyNames": {"$ref": "#/$defs/Color"}, "title": "Stock", "type": "object"},
+                "labels": {"additionalProperties": {"type": "boolean"}, "propertyNames": {"enum": ["new", "sale"]}, "title": "Labels", "type": "object"}},
+            "required": ["size", "stock"], "title": "Product", "type": "object"}"##,
+        right: &[r#"{"size": [2.5, "m"], "stock": {"green": 3, "red": 0}, "labels": {"sale": true}}"#, r#"{"size": [1, ""], "stock": {}}"#],
+        wrong: &[
+            (r#"{"size": [2.5"#, r#"], "stock": {}}"#),
+            (r#"{"size": [2.5, "m""#, r#", 1], "stock": {}}"#),
+            (r#"{"size": ["#, r#""m", 2.5], "stock": {}}"#),
+            (r#"{"size": [2.5, "m"], "stock": {""#, r#"blue": 1}}"#),
+            (r#"{"size": [2.5, "m"], "stock": {"green": 3, ""#, r#"green": 1}}"#),
+            (r#"{"size": [2.5, "m"], "stock": {"red": "#, "-1}}"),
+            (r#"{"size": [2.5, "m"], "stock": {"red": 1, "green": 3"#, r#", "blue": 1}}"#),
+        ],
+    },
     // A list at the root, which OpenAI refuses and other clients send.
     Case {
         name: "list",
@@ -143,7 +163,7 @@ const RESPONSES: [Case; 7] = [
     },
 ];
 
-const TOOLS: [Case; 5] = [
+const TOOLS: [Case; 6] = [
     Case {
         name: "get_weather",
         schema: r#"{"type": "object", "properties": {"location": {"type": "string", "description": "City and country e.g. Bogotá, Colombia"},
@@ -193,6 +213,29 @@ const TOOLS: [Case; 5] = [
             (r#"{"items": [{"sku": "A-1", "quantity": 7}], "notes": {"gift": "yes", "gift"#, r#"": "no"}}"#),
             (r#"{"items": [{"sku": "A-1", "quantity": 7}], "at": [1"#, "]}"),
             (r#"{"items": [{"sku": "A-1", "quantity": 7}], "at": [1, 2"#, ", 3]}"),
+        ],
+    },
+    // As it writes them for a later draft: records with any keys and with some, a tuple that goes on, and what
+    // can never be there.
+    Case {
+        name: "rate_products",
+        schema: r##"{"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object", "properties": {
+                "scores": {"type": "object", "propertyNames": {"type": "string"}, "additionalProperties": {"type": "number"}},
+                "weight": {"type": "object", "propertyNames": {"type": "string", "enum": ["kg", "lb"]}, "additionalProperties": {"type": "number"}, "required": ["kg", "lb"]},
+                "at": {"type": "array", "minItems": 2, "prefixItems": [{"type": "number"}, {"type": "number"}], "items": {"type": "string"}},
+                "legacy": {"not": {}}},
+            "required": ["scores", "weight"], "additionalProperties": false}"##,
+        right: &[
+            r#"{"scores": {"A-1": 4.5, "": 2}, "weight": {"lb": 2.2, "kg": 1}, "at": [1, 2, "x", "y"]}"#,
+            r#"{"scores": {}, "weight": {"kg": 0, "lb": 0}}"#,
+        ],
+        wrong: &[
+            (r#"{"scores": {"A-1": "#, r#""good"}}"#),
+            (r#"{"scores": {}, "weight": {"kg": 1"#, "}}"),
+            (r#"{"scores": {}, "weight": {"kg": 1, "lb": 2"#, r#", "g": 1000}}"#),
+            (r#"{"scores": {}, "weight": {"kg": 1, "lb": 2}, "at": [1"#, "]}"),
+            (r#"{"scores": {}, "weight": {"kg": 1, "lb": 2}, "at": [1, 2, "#, "3]}"),
+            (r#"{"scores": {}, "weight": {"kg": 1, "lb": 2}, ""#, r#"legacy": null}"#),
         ],
     },
     // Tools without parameters: the object says so, or says nothing.
@@ -287,8 +330,9 @@ fn whatever_a_model_wants_its_output_conforms() {
             }
         }
     }
-    println!("{ended} of 600 outputs came to an end, {written} tokens");
-    assert!(ended > 300, "{ended} of 600 outputs came to an end, {written} tokens");
+    let all = 2 * 25 * (RESPONSES.len() + TOOLS.len());
+    println!("{ended} of {all} outputs came to an end, {written} tokens");
+    assert!(ended > all / 2, "{ended} of {all} outputs came to an end, {written} tokens");
 }
 
 #[test]

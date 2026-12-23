@@ -257,7 +257,7 @@ fn equal(a: &Doc, b: &Doc) -> bool {
     }
 }
 
-/// A Draft 7 validator for the keywords that the crate supports.
+/// A validator for the keywords that the crate supports: those of Draft 7, and `prefixItems`.
 pub struct Validator<'a> {
     pub root: &'a Schema,
     depth: Cell<usize>,
@@ -322,7 +322,8 @@ impl Validator<'_> {
             && list("enum").is_none_or(|values| values.iter().any(|v| equal(&Doc::from_schema(v), value)));
         let combined_ok = list("allOf").is_none_or(|all| all.iter().all(|s| self.valid(s, value)))
             && list("anyOf").is_none_or(|any| any.iter().any(|s| self.valid(s, value)))
-            && list("oneOf").is_none_or(|one| one.iter().filter(|s| self.valid(s, value)).count() == 1);
+            && list("oneOf").is_none_or(|one| one.iter().filter(|s| self.valid(s, value)).count() == 1)
+            && get("not").is_none_or(|s| !self.valid(s, value));
         let size = |keyword: &str, default: usize| get(keyword).map_or(default, |n| n.as_f64().unwrap() as usize);
         let kind_ok = match value {
             Doc::Number(n) => {
@@ -337,14 +338,13 @@ impl Validator<'_> {
             }
             Doc::String(s) => (size("minLength", 0)..=size("maxLength", usize::MAX)).contains(&s.chars().count()),
             Doc::Array(items) => {
-                let each_ok = match get("items") {
-                    Some(Schema::Array(schemas)) => items.iter().enumerate().all(|(i, item)| match schemas.get(i) {
-                        Some(schema) => self.valid(schema, item),
-                        None => get("additionalItems").is_none_or(|s| self.valid(s, item)),
-                    }),
-                    Some(schema) => items.iter().all(|item| self.valid(schema, item)),
-                    None => true,
+                let (first, others) = match (get("prefixItems"), get("items")) {
+                    (Some(first), others) => (first.as_array(), others.or(get("additionalItems"))),
+                    (None, Some(Schema::Array(first))) => (Some(first), get("additionalItems")),
+                    (None, each) => (None, each),
                 };
+                let of = |i: usize| first.and_then(|first| first.get(i)).or(others);
+                let each_ok = items.iter().enumerate().all(|(i, item)| of(i).is_none_or(|s| self.valid(s, item)));
                 each_ok && (size("minItems", 0)..=size("maxItems", usize::MAX)).contains(&items.len())
             }
             Doc::Object(own) => {
@@ -353,7 +353,9 @@ impl Validator<'_> {
                     Some(schema) => self.valid(schema, v),
                     None => get("additionalProperties").is_none_or(|s| self.valid(s, v)),
                 });
-                each_ok && list("required").is_none_or(|names| names.iter().all(|n| own.iter().any(|(name, _)| name == n.as_str().unwrap())))
+                let names_ok = get("propertyNames").is_none_or(|s| own.iter().all(|(name, _)| self.valid(s, &Doc::String(name.clone()))));
+                let has = |name: &Schema| own.iter().any(|(n, _)| n == name.as_str().unwrap());
+                each_ok && names_ok && list("required").is_none_or(|names| names.iter().all(has))
             }
             _ => true,
         };

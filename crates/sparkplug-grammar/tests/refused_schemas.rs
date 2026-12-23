@@ -33,12 +33,18 @@ fn a_refusal_says_what_and_where() {
         (r#"{"additionalProperties": {"oneOf": []}}"#, "`oneOf` must be a non-empty array of schemas (at #/additionalProperties)"),
         (r#"{"type": "string", "pattern": "^a"}"#, "`pattern` is not supported in a constrained output (at #)"),
         (r#"{"properties": {"n": {"multipleOf": 5}}}"#, "`multipleOf` is not supported in a constrained output (at #/properties/n)"),
-        (r##"{"$ref": "#/$defs/a", "$defs": {"a": {"items": {"not": {}}}}}"##, "`not` is not supported in a constrained output (at #/$defs/a/items)"),
+        (r##"{"$ref": "#/$defs/a", "$defs": {"a": {"items": {"not": {"const": 1}}}}}"##, "`not` is not supported in a constrained output (at #/$defs/a/items)"),
+        // Only a list of names can be enforced, and what allows any.
+        (r#"{"items": {"propertyNames": {"maxLength": 3}}}"#, "`propertyNames` is not supported in a constrained output (at #/items)"),
+        (r#"{"items": {"propertyNames": {"pattern": "^a"}}}"#, "`pattern` is not supported in a constrained output (at #/items/propertyNames)"),
+        (r#"{"items": {"prefixItems": {}}}"#, "`prefixItems` must be an array of schemas (at #/items)"),
+        (r#"{"items": {"items": [{}], "prefixItems": [{}]}}"#, "`items` must be a schema next to `prefixItems` (at #/items)"),
         (r#"{"uniqueItems": true}"#, "`uniqueItems` is not supported in a constrained output (at #)"),
         (r##"{"items": {"$ref": "#/$defs/b"}, "$defs": {"a": 1}}"##, r##"`$ref` to "#/$defs/b" is not a place in this schema (at #/items)"##),
         (r#"{"$ref": "https://example.com/x.json"}"#, r#"`$ref` to "https://example.com/x.json" is not a place in this schema (at #)"#),
         (r##"{"properties": {"a": {"$ref": "#/properties/a"}}}"##, "the schema refers to itself for the same value (at #/properties/a)"),
         (r##"{"anyOf": [{"type": "null"}, {"$ref": "#"}]}"##, "the schema refers to itself for the same value (at #)"),
+        (r##"{"propertyNames": {"allOf": [{"$ref": "#/propertyNames"}]}}"##, "the schema refers to itself for the same value (at #/propertyNames)"),
         ("false", "no JSON value conforms to the schema (at #)"),
     ] {
         assert_eq!(refusal(schema), message, "{schema}");
@@ -55,6 +61,8 @@ fn everywhere(within: &str) -> Vec<(String, &'static str)> {
         (r#"{"items": @}"#, "#/items"),
         (r#"{"items": [{}, @]}"#, "#/items/1"),
         (r#"{"items": [], "additionalItems": @}"#, "#/additionalItems"),
+        (r#"{"prefixItems": [{}, @], "items": false}"#, "#/prefixItems/1"),
+        (r#"{"prefixItems": [{}], "items": @}"#, "#/items"),
         (r#"{"allOf": [{}, @]}"#, "#/allOf/1"),
         (r#"{"anyOf": [{"type": "null"}, @]}"#, "#/anyOf/1"),
         (r#"{"oneOf": [@, {"type": "null"}]}"#, "#/oneOf/0"),
@@ -94,16 +102,18 @@ fn what_cannot_be_enforced_is_named_wherever_it_stands() {
         ("contains", "{}"),
         ("minContains", "1"),
         ("maxContains", "1"),
-        ("prefixItems", "[{}]"),
         ("unevaluatedItems", "false"),
         ("minProperties", "1"),
         ("maxProperties", "2"),
         ("propertyNames", r#"{"maxLength": 3}"#),
+        ("propertyNames", r#"{"anyOf": [{"const": "a"}, {"minLength": 2}]}"#),
+        ("propertyNames", r#"{"oneOf": [{"type": "string"}, {"const": "a"}]}"#),
         ("dependencies", r#"{"a": ["b"]}"#),
         ("dependentRequired", r#"{"a": ["b"]}"#),
         ("dependentSchemas", r#"{"a": {}}"#),
         ("unevaluatedProperties", "false"),
-        ("not", "{}"),
+        ("not", r#"{"type": "null"}"#),
+        ("not", r#"{"not": {}}"#),
         ("if", "{}"),
         ("$dynamicRef", r##""#a""##),
         ("$recursiveRef", r##""#""##),
@@ -152,9 +162,11 @@ fn a_keyword_has_values_of_its_own_kind_and_no_others() {
         ("minItems", count),
         ("maxItems", count),
         ("items", &[schema, &["[]", "[{}]"]].concat()),
+        ("prefixItems", &["[]", "[{}]"]),
         ("properties", &["{}", r#"{"a": {}}"#]),
         ("required", &["[]", r#"["a"]"#, r#"["string"]"#]),
         ("additionalProperties", schema),
+        ("propertyNames", schema),
         ("allOf", &["[{}]"]),
         ("anyOf", &["[{}]"]),
         ("oneOf", &["[{}]"]),
@@ -164,10 +176,13 @@ fn a_keyword_has_values_of_its_own_kind_and_no_others() {
         ("minProperties", &["0"]),
         ("patternProperties", &["{}"]),
         ("dependencies", &["{}"]),
+        // These, and those that leave nothing.
+        ("not", &["false", "true", "{}"]),
         // Never looked at.
         ("title", &values),
         ("default", &values),
         ("examples", &values),
+        ("discriminator", &values),
         ("$defs", &values),
     ] {
         for value in values {
@@ -244,6 +259,10 @@ fn a_schema_that_no_value_conforms_to_is_refused() {
         r#"{"type": "array", "items": [{}], "additionalItems": false, "minItems": 2}"#,
         r#"{"type": "object", "properties": {"a": false}, "required": ["a"]}"#,
         r#"{"type": "object", "additionalProperties": false, "required": ["a"]}"#,
+        r#"{"type": "object", "propertyNames": {"enum": ["b", "c"]}, "required": ["a"]}"#,
+        r#"{"type": "object", "propertyNames": {"minLength": 1}, "required": [""]}"#,
+        r#"{"not": {}}"#,
+        r#"{"type": "array", "prefixItems": [{}, {"not": true}], "minItems": 2}"#,
         r#"{"allOf": [{"type": "string"}, {"type": "null"}]}"#,
         r#"{"anyOf": [false, {"enum": []}]}"#,
         r#"{"oneOf": [true, true]}"#,
@@ -276,7 +295,11 @@ fn arguments_are_an_object_whatever_the_schema_says() {
 #[test]
 fn what_cannot_matter_is_not_looked_at() {
     // A definition nothing refers to, and the members of what is no object.
-    for schema in [r#"{"type": "null", "$defs": {"a": {"pattern": "x"}, "b": 3}}"#, r#"{"type": "null", "properties": {"a": {"pattern": "x"}}}"#] {
+    for schema in [
+        r#"{"type": "null", "$defs": {"a": {"pattern": "x"}, "b": 3}}"#,
+        r#"{"type": "null", "properties": {"a": {"pattern": "x"}}}"#,
+        r#"{"propertyNames": {"pattern": "x"}, "type": "null"}"#,
+    ] {
         assert!(takes(&Arc::new(compile(schema).unwrap()), b"null"));
     }
     // Members of objects that there are none of, because all of them are of two branches, and those that an object
@@ -309,10 +332,15 @@ fn list(n: usize, item: impl Fn(usize) -> String) -> String {
     (0..n).map(item).collect::<Vec<_>>().join(", ")
 }
 
-/// Definitions `d0` to `dn`, each made of the one before it, and a reference to the last.
+/// Definitions `d0` to `dn`, each made of the one before it.
+fn links(d: char, n: usize, first: &str, next: impl Fn(&str) -> String) -> String {
+    let next = |i: usize| format!(r#""{d}{}": {}"#, i + 1, next(&format!(r##"{{"$ref": "#/definitions/{d}{i}"}}"##)));
+    format!(r#""{d}0": {first}, {}"#, list(n, next))
+}
+
+/// These, and a reference to the last.
 fn chain(n: usize, first: &str, next: impl Fn(&str) -> String) -> String {
-    let next = |i: usize| format!(r#""d{}": {}"#, i + 1, next(&format!(r##"{{"$ref": "#/definitions/d{i}"}}"##)));
-    format!(r##"{{"$ref": "#/definitions/d{n}", "definitions": {{"d0": {first}, {}}}}}"##, list(n, next))
+    format!(r##"{{"$ref": "#/definitions/d{n}", "definitions": {{{}}}}}"##, links('d', n, first, next))
 }
 
 #[test]
@@ -337,6 +365,73 @@ fn alternatives_do_not_multiply_without_end() {
     too_complex(format!(r#"{{"anyOf": [{{"properties": {{{}}}}}, {}]}}"#, names("n"), list(2000, |i| format!(r#"{{"required": ["r{i}"]}}"#))));
     // A long name is part of all the pointers below it.
     too_complex(format!(r#"{{"properties": {{"{}": {{"properties": {{{}}}}}}}}}"#, "x".repeat(20_000), names("n")));
+}
+
+#[test]
+fn what_a_reference_leads_to_counts_every_time() {
+    let compiled = |schema: String| with_little_stack(schema, |r| r.map(|_| ()).map_err(|e| e.reason));
+    let places = |n: usize, long: &str| {
+        let members = list(n, |i| format!(r##""m{i}": {{"$ref": "#/definitions/long", "maxItems": {i}}}"##));
+        format!(r#"{{"type": "object", "properties": {{{members}}}, "definitions": {{"long": {long}}}}}"#)
+    };
+    let (text, numbers) = ("a".repeat(1_000_000), list(10_000, |i| i.to_string()));
+    for long in [
+        format!(r#"{{"const": "{text}"}}"#),
+        format!(r#"{{"const": [[{numbers}]]}}"#),
+        format!(r#"{{"const": {{"{text}": 1}}}}"#),
+        format!(r#"{{"enum": [{numbers}]}}"#),
+        format!(r#"{{"type": "object", "properties": {{"{text}": {{}}}}}}"#),
+        format!(r#"{{"type": "object", "required": ["{text}"]}}"#),
+        format!(r#"{{"type": "object", "propertyNames": {{"enum": ["{text}"]}}}}"#),
+    ] {
+        let shown = &long[..long.len().min(60)];
+        // A few of them are fine.
+        assert_eq!(compiled(places(10, &long)), Ok(()), "{shown}");
+        assert_eq!(compiled(places(2000, &long)), Err(Reason::TooComplex), "{shown}");
+    }
+    // Each member has another set of assertions, and all of them come down to the same thousands of constants.
+    let of = |name: &str, i: usize| format!(r##""m{i}": {{"$ref": "#/definitions/{name}"}}"##);
+    let some = |bit: usize| (0..1024).filter(|i| i >> bit & 1 != 0).map(|i| of(&format!("b{bit}"), i)).collect::<Vec<_>>().join(", ");
+    let schema = format!(
+        r#"{{"type": "object", "allOf": [{{"properties": {{{}}}}}, {}], "definitions": {{{}, "a": {{"enum": [{numbers}], "allOf": [{}]}}}}}}"#,
+        list(1024, |i| of("a", i)),
+        list(10, |bit| format!(r#"{{"properties": {{{}}}}}"#, some(bit))),
+        list(10, |bit| format!(r#""b{bit}": {{}}"#)),
+        list(10, |bit| format!(r##"{{"$ref": "#/definitions/b{bit}"}}"##)),
+    );
+    assert_eq!(compiled(schema), Err(Reason::TooComplex));
+    // A list of names is joined again for each of the unions around it.
+    let names = |n: usize| {
+        let names = format!(r#"{{"enum": [{}]}}"#, list(n, |i| i.to_string()));
+        let unions = links('n', 150, &names, |names| format!(r#"{{"anyOf": [{names}]}}"#));
+        format!(r##"{{"propertyNames": {{"$ref": "#/definitions/n150"}}, "definitions": {{{unions}}}}}"##)
+    };
+    assert_eq!([names(10_000), names(20_000)].map(compiled), [Ok(()), Err(Reason::TooComplex)]);
+    // To tell branches apart is not worth any effort. Without it a `oneOf` stays undecided, which is no error.
+    let branch = |last: char| format!(r#"{{"type": "object", "properties": {{"k": {{"const": "{}{last}"}}}}, "required": ["k"]}}"#, &text[..100_000]);
+    let union = format!(r#"{{"oneOf": [{}, {}]}}"#, branch('x'), branch('y'));
+    assert_eq!(compile(&union).unwrap().obstacle(), None);
+    let unions = format!(
+        r##"{{"properties": {{{}}}, "definitions": {{"long": {union}}}}}"##,
+        list(1000, |i| format!(r##""m{i}": {{"allOf": [{{"$ref": "#/definitions/long"}}], "maxItems": {i}}}"##))
+    );
+    let obstacle = with_little_stack(unions, |r| r.map(|g| g.obstacle().map(|e| e.reason.clone())));
+    assert_eq!(obstacle, Ok(Some(Reason::Undecided)));
+}
+
+#[test]
+fn a_constant_is_followed_no_further_than_the_stack_goes() {
+    // Through so many places to an object, and through the unions around the names of that.
+    let followed = |places: usize, unions: usize| {
+        let object = format!(r##"{{"propertyNames": {{"$ref": "#/definitions/n{unions}"}}}}"##);
+        let places_to_it = links('d', places, &object, |d| format!(r#"{{"allOf": [{d}], "minItems": 0}}"#));
+        let names = links('n', unions, r#"{"enum": ["a"]}"#, |names| format!(r#"{{"anyOf": [{names}]}}"#));
+        let items = format!(r##"{{"$ref": "#/definitions/d{places}"}}"##);
+        let schema = format!(r#"{{"const": [{{"a": 1}}], "items": {items}, "definitions": {{{places_to_it}, {names}}}}}"#);
+        with_little_stack(schema, |r| r.map(|_| ()).map_err(|e| e.reason))
+    };
+    assert_eq!(followed(990, 190), Ok(()));
+    assert_eq!([followed(1010, 1), followed(1, 210)], [Err(Reason::Circular), Err(Reason::Circular)]);
 }
 
 #[test]
@@ -377,20 +472,23 @@ fn what_is_only_large_is_compiled() {
 
 #[test]
 fn a_level_without_room_for_all_alternatives_is_not_begun() {
-    // Thirty objects that may each contain one of thirty others, and an object of so many names
-    // that every alternative takes much room. Each union has room by itself, all of the inner
+    // Thirty objects that may each contain one of thirty others, or an object of so many names that
+    // every alternative beside it takes much room. Each union has room by itself, all of the inner
     // ones together have not.
     let inner = |i: usize| list(30, |j| format!(r#"{{"type": "object", "properties": {{"p{i}": {{"const": {j}}}}}}}"#));
-    let outer = list(30, |i| format!(r#"{{"type": "object", "properties": {{"t": {{"const": {i}}}, "v": {{"anyOf": [{}]}}}}, "required": ["t"]}}"#, inner(i)));
+    let any = |i: usize| format!(r##"{{"anyOf": [{}, {{"$ref": "#/definitions/large"}}]}}"##, inner(i));
+    let outer = list(30, |i| format!(r#"{{"type": "object", "properties": {{"t": {{"const": {i}}}, "v": {}}}, "required": ["t"]}}"#, any(i)));
     let large = list(3200, |i| format!(r#""n{i}": {{}}"#));
-    let schema = format!(r#"{{"anyOf": [{outer}, {{"type": "array", "items": {{"properties": {{{large}}}}}}}]}}"#);
+    let large = format!(r#"{{"type": "object", "properties": {{{large}}}, "additionalProperties": false}}"#);
+    let schema = format!(r#"{{"anyOf": [{outer}], "definitions": {{"large": {large}}}}}"#);
     let grammar = Arc::new(compile(&schema).unwrap());
     // It is known before that this may happen, and why.
     assert!(!grammar.is_free_of_dead_ends());
     assert_eq!(grammar.obstacle().map(|e| &e.reason), Some(&Reason::TooComplex));
     assert!(!takes(&grammar, br#"{"v":{"p7":3},"t":7}"#));
     // Nothing else is lost, and nothing wrong is let in.
-    assert!(takes(&grammar, br#"{"t":7,"v":{"p7":3}}"#) && !takes(&grammar, br#"{"t":7,"v":{"p7":30}}"#) && takes(&grammar, br#"[{"n1":{"n2":[]}}]"#));
+    assert!(takes(&grammar, br#"{"t":7,"v":{"p7":3}}"#) && !takes(&grammar, br#"{"t":7,"v":{"p7":30}}"#));
+    assert!(takes(&grammar, br#"{"t":7,"v":{"n1":[{"n1":2}]}}"#));
 }
 
 #[test]

@@ -6,7 +6,7 @@
 //! is first asked for: a definition nothing refers to is never looked at.
 use crate::decimal::{Bound, Range};
 use crate::error::{Reason, SchemaError};
-use crate::json::Value;
+use crate::json::{text_size, Value};
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -45,9 +45,11 @@ pub struct Ignored {
 /// The number of a place.
 pub(crate) type Place = u32;
 
-/// The place of the schema `false`.
+/// The places of the schemas `false` and `true`.
 pub(crate) const NEVER: Place = 0;
+const ANY: Place = 1;
 static FALSE_SCHEMA: Value = Value::Bool(false);
+static TRUE_SCHEMA: Value = Value::Bool(true);
 /// Instead of the place of a schema whose reference is being followed.
 const FOLLOWING: Place = Place::MAX;
 
@@ -61,6 +63,8 @@ enum Source<'a> {
     Without(&'a str),
     /// All objects.
     Objects,
+    /// The objects whose names all conform to this place, and whatever is no object.
+    Names(Place),
 }
 
 /// The assertions of one place.
@@ -79,6 +83,8 @@ pub(crate) struct Rule<'a> {
     pub rest: Option<Place>,
     /// Has `properties`, even if they are none.
     pub declares: bool,
+    /// The names of `members` are a list of those there may be, which has no order.
+    pub lists: bool,
     pub members: Vec<(&'a str, Place)>,
     pub required: Vec<&'a str>,
     /// Members of other names; `None` if the schema does not say.
@@ -104,6 +110,7 @@ impl<'a> Rule<'a> {
             prefix: vec![],
             rest: None,
             declares: false,
+            lists: false,
             members: vec![],
             required: vec![],
             undeclared: None,
@@ -130,7 +137,9 @@ impl<'a> Rule<'a> {
 
     /// How much there is to look at.
     pub fn size(&self) -> usize {
-        1 + self.members.len() + self.required.len() + self.prefix.len() + self.values.as_ref().map_or(0, Vec::len)
+        let names = self.members.iter().map(|(name, _)| *name).chain(self.required.iter().copied());
+        let values = self.values.iter().flatten();
+        1 + self.prefix.len() + self.range.size() + names.map(|n| text_size(n.len())).sum::<usize>() + values.map(|v| v.size()).sum::<usize>()
     }
 
     pub fn item(&self, index: usize) -> Option<Place> {
@@ -161,15 +170,19 @@ pub(crate) struct Schemas<'a> {
     by_name: HashMap<(bool, &'a str), Place>,
     /// Bytes of pointers written.
     spelled: usize,
-    /// Questions asked of [`Schemas::conforms`].
+    /// What questions about values took, in [sizes](Value::size) of these.
     asked: usize,
     pub ignored: Vec<Ignored>,
 }
 
-/// The most questions about constants that a schema may take.
-const MAX_ASKED: usize = 1_000_000;
+/// The most that questions about constants may take. A short question about a long constant takes long, and a
+/// reference is enough to ask it again.
+const MAX_ASKED: usize = 2_000_000;
 /// Combinators and containers that a constant is followed through.
 const MAX_FOLLOWED: usize = 1000;
+/// Combinators around the names of an object. A constant may have been followed to get there, and what that
+/// takes of the stack is still taken.
+const MAX_AROUND_NAMES: usize = 200;
 /// The bytes of the pointers to all places. A long name is part of every pointer below it.
 const MAX_SPELLED: usize = 1 << 25;
 
@@ -178,20 +191,34 @@ fn fail<T>(pointer: &str, reason: Reason) -> Result<T, SchemaError> {
 }
 
 /// Keywords that describe and do not restrict.
-const ANNOTATIONS: [&str; 13] =
-    ["$schema", "$comment", "$defs", "definitions", "title", "description", "default", "examples", "example", "readOnly", "writeOnly", "deprecated", "$ref"];
+/// `discriminator` is OpenAPI's: it says which member tells the branches of a `oneOf` apart, and the branches
+/// say so themselves.
+const ANNOTATIONS: [&str; 14] = [
+    "$schema",
+    "$comment",
+    "$defs",
+    "definitions",
+    "title",
+    "description",
+    "default",
+    "examples",
+    "example",
+    "readOnly",
+    "writeOnly",
+    "deprecated",
+    "discriminator",
+    "$ref",
+];
 
 /// Keywords that restrict in Draft 7, or in a later draft where a schema that has them expects
 /// them to: none is enforced, so none is accepted.
-const UNSUPPORTED: [&str; 18] = [
+const UNSUPPORTED: [&str; 16] = [
     "pattern",
     "multipleOf",
     "contains",
     "maxProperties",
-    "propertyNames",
     "not",
     "if",
-    "prefixItems",
     "unevaluatedItems",
     "unevaluatedProperties",
     "dependentRequired",
@@ -209,6 +236,7 @@ impl<'a> Schemas<'a> {
         let (by_address, by_name) = (HashMap::new(), HashMap::new());
         let mut s = Schemas { root, sources: vec![], rules: vec![], by_address, by_name, spelled: 0, asked: 0, ignored: vec![] };
         s.add(Source::Schema(&FALSE_SCHEMA), String::new());
+        s.add(Source::Schema(&TRUE_SCHEMA), String::new());
         s
     }
 
@@ -349,6 +377,7 @@ impl<'a> Schemas<'a> {
             Source::With(name) => Rule { kinds: OBJECT, required: vec![name], ..Rule::free() },
             Source::Without(name) => Rule { kinds: OBJECT, members: vec![(name, NEVER)], ..Rule::free() },
             Source::Objects => Rule { kinds: OBJECT, ..Rule::free() },
+            Source::Names(of) => self.names(of, &pointer)?,
             Source::Schema(Value::Bool(any)) => Rule { kinds: if *any { EVERY } else { 0 }, ..Rule::free() },
             Source::Schema(Value::Object(members)) => self.read(members, &pointer)?,
             Source::Schema(_) => return fail(&pointer, Reason::Malformed { keyword: "schema".into(), wants: "an object or a boolean" }),
@@ -359,8 +388,8 @@ impl<'a> Schemas<'a> {
 
     fn read(&mut self, keywords: &'a [(String, Value)], pointer: &str) -> Result<Rule<'a>, SchemaError> {
         let mut rule: Rule<'a> = Rule::free();
-        let mut constant = None;
-        let (mut items, mut additional_items) = (None, None);
+        let (mut constant, mut names) = (None, None);
+        let (mut first_items, mut items, mut additional_items) = (vec![], None, None);
         for (keyword, value) in keywords {
             let malformed = |wants| SchemaError { pointer: pointer.into(), reason: Reason::Malformed { keyword: keyword.clone(), wants } };
             let below = |token: &str| format!("{pointer}/{keyword}/{}", token.replace('~', "~0").replace('/', "~1"));
@@ -420,13 +449,13 @@ impl<'a> Schemas<'a> {
                 "maxLength" => rule.length.1 = count()?,
                 "minItems" => rule.items.0 = count()?,
                 "maxItems" => rule.items.1 = count()?,
-                "items" => match value {
+                "items" | "prefixItems" => match value {
                     Value::Array(schemas) => {
                         let places = schemas.iter().enumerate().map(|(i, s)| self.schema(s, below(&i.to_string())));
-                        rule.prefix = places.collect::<Result<_, _>>()?;
-                        items = Some(None);
+                        first_items.push(places.collect::<Result<Vec<_>, _>>()?);
                     }
-                    _ => items = Some(Some(self.schema(value, itself())?)),
+                    _ if keyword == "prefixItems" => return Err(malformed("an array of schemas")),
+                    _ => items = Some(self.schema(value, itself())?),
                 },
                 "additionalItems" => additional_items = Some(self.schema(value, itself())?),
                 "properties" => {
@@ -447,6 +476,7 @@ impl<'a> Schemas<'a> {
                     }
                 }
                 "additionalProperties" => rule.undeclared = Some(self.schema(value, itself())?),
+                "propertyNames" => names = Some(self.schema(value, itself())?),
                 "allOf" | "anyOf" | "oneOf" => {
                     let schemas = match value {
                         Value::Array(schemas) if !schemas.is_empty() => schemas,
@@ -460,7 +490,10 @@ impl<'a> Schemas<'a> {
                         _ => rule.one_of = Some(places),
                     }
                 }
+                // Zod and others write `{"not": {}}` where there can be no value.
+                "not" if *value == TRUE_SCHEMA || matches!(value, Value::Object(m) if m.is_empty()) => rule.all_of.push(NEVER),
                 // These restrict nothing with the value they have.
+                "not" if *value == FALSE_SCHEMA => {}
                 "uniqueItems" if *value == Value::Bool(false) => {}
                 "patternProperties" | "dependencies" if matches!(value, Value::Object(m) if m.is_empty()) => {}
                 "minProperties" if matches!(value, Value::Number(n) if n.is_zero()) => {}
@@ -475,12 +508,17 @@ impl<'a> Schemas<'a> {
                 _ => self.ignore(pointer, keyword)?,
             }
         }
-        // `additionalItems` speaks of the items after an array of schemas, and of none without one.
-        rule.rest = match items {
-            Some(None) => additional_items,
-            Some(each) => each,
-            None => None,
-        };
+        // `prefixItems` is the later word for an array of schemas in `items`, which then speaks of the items
+        // after them. Before, that was `additionalItems`; without such an array it speaks of none.
+        if first_items.len() > 1 {
+            return fail(pointer, Reason::Malformed { keyword: "items".into(), wants: "a schema next to `prefixItems`" });
+        }
+        rule.rest = items.or(additional_items.filter(|_| !first_items.is_empty()));
+        rule.prefix = first_items.pop().unwrap_or_default();
+        if let Some(names) = names.filter(|_| rule.kinds & OBJECT != 0) {
+            self.spell(pointer)?;
+            rule.all_of.push(self.add(Source::Names(names), pointer.into()));
+        }
         if let Some(constant) = constant {
             rule.values = Some(match rule.values.take() {
                 Some(values) => values.into_iter().filter(|v| *v == constant).collect(),
@@ -490,17 +528,106 @@ impl<'a> Schemas<'a> {
         Ok(rule)
     }
 
-    /// Whether `value` conforms to a place. This decides which constants of a schema can occur; the
-    /// grammar itself never looks at whole values.
-    pub fn conforms(&mut self, place: Place, value: &Value, depth: usize) -> Result<bool, SchemaError> {
+    /// What it means for an object that its names conform to `place`. The automaton tells the names that a
+    /// schema spells out from all others, and nothing about those: so it can keep an object to a list of
+    /// names, or let it have any.
+    fn names(&mut self, place: Place, pointer: &str) -> Result<Rule<'a>, SchemaError> {
+        let depth = MAX_FOLLOWED - MAX_AROUND_NAMES;
+        if let Some(listed) = self.listed(place, depth)? {
+            let mut members = vec![];
+            let mut seen = HashSet::new();
+            for value in listed {
+                if let Value::String(name) = value {
+                    if seen.insert(name) && self.conforms(place, value, depth)? {
+                        members.push((name.as_str(), ANY));
+                    }
+                }
+            }
+            return Ok(Rule { lists: true, members, undeclared: Some(NEVER), ..Rule::free() });
+        }
+        if self.is_any_text(place, 0, depth)? {
+            return Ok(Rule::free());
+        }
+        if self.is_any_text(place, 1, depth)? {
+            return Ok(Rule { members: vec![("", NEVER)], ..Rule::free() });
+        }
+        fail(pointer, Reason::Unsupported("propertyNames".into()))
+    }
+
+    /// Constants among which are all strings that conform to a place, if it has such a list.
+    fn listed(&mut self, place: Place, depth: usize) -> Result<Option<Vec<&'a Value>>, SchemaError> {
+        if let Source::Names(_) = self.sources[place as usize].0 {
+            return Ok(None);
+        }
+        let rule = self.rule(place)?;
+        self.ask(place, 1 + rule.values.as_ref().map_or(0, Vec::len), depth)?;
+        if rule.kinds & STRING == 0 {
+            return Ok(Some(vec![]));
+        }
+        if rule.values.is_some() {
+            return Ok(rule.values.clone());
+        }
+        for place in &rule.all_of {
+            if let Some(values) = self.listed(*place, depth + 1)? {
+                return Ok(Some(values));
+            }
+        }
+        for places in [&rule.any_of, &rule.one_of].into_iter().flatten() {
+            let lists = places.iter().map(|place| self.listed(*place, depth + 1)).collect::<Result<Option<Vec<_>>, _>>()?;
+            if let Some(lists) = lists {
+                self.ask(place, lists.iter().map(Vec::len).sum(), depth)?;
+                return Ok(Some(lists.concat()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether it is certain that every string of `least` characters or more conforms to a place.
+    fn is_any_text(&mut self, place: Place, least: u32, depth: usize) -> Result<bool, SchemaError> {
+        if let Source::Names(_) = self.sources[place as usize].0 {
+            return Ok(true);
+        }
+        let rule = self.rule(place)?;
+        self.ask(place, 1, depth)?;
+        let any = rule.length.0 <= least && rule.length.1 == u32::MAX && rule.values.is_none() && rule.one_of.is_none();
+        if rule.kinds & STRING == 0 || !any {
+            return Ok(false);
+        }
+        for place in &rule.all_of {
+            if !self.is_any_text(*place, least, depth + 1)? {
+                return Ok(false);
+            }
+        }
+        let Some(places) = &rule.any_of else { return Ok(true) };
+        for place in places {
+            if self.is_any_text(*place, least, depth + 1)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Counts a question about a place, which takes so much and came up so deep within others.
+    fn ask(&mut self, place: Place, size: usize, depth: usize) -> Result<(), SchemaError> {
         if depth > MAX_FOLLOWED {
             return fail(self.pointer(place), Reason::Circular);
         }
-        self.asked += 1;
+        self.asked += size;
         if self.asked > MAX_ASKED {
             return fail(self.pointer(place), Reason::TooComplex);
         }
+        Ok(())
+    }
+
+    /// Whether `value` conforms to a place. This decides which constants of a schema can occur; the
+    /// grammar itself never looks at whole values.
+    pub fn conforms(&mut self, place: Place, value: &Value, depth: usize) -> Result<bool, SchemaError> {
+        if matches!(self.sources[place as usize].0, Source::Names(_)) && kind(value) != OBJECT {
+            return Ok(true);
+        }
         let rule = self.rule(place)?;
+        // To find it among constants takes all of it. Otherwise its parts are asked for one by one.
+        self.ask(place, if rule.values.is_some() { value.size() } else { value.breadth() }, depth)?;
         if !rule.has(value) || !self.follows(&rule, value, depth)? {
             return Ok(false);
         }
@@ -668,8 +795,30 @@ mod tests {
         }
         assert!(conforms(r#"{"uniqueItems": true}"#, "[]").is_err() && conforms(r#"{"minProperties": 1}"#, "{}").is_err());
         assert!(conforms(r#"{"allOf": [{"$id": "http://x/y.json"}]}"#, "1").is_err());
-        let void = r##"{"$id": "http://x/y.json", "uniqueItems": false, "patternProperties": {}, "dependencies": {}, "minProperties": 0, "allOf": [{"$id": "#name"}]}"##;
+        let void = r##"{"$id": "http://x/y.json", "uniqueItems": false, "patternProperties": {}, "dependencies": {}, "minProperties": 0, "not": false, "allOf": [{"$id": "#name"}]}"##;
         assert_eq!(conforms(void, "[1, 1]"), Ok(true));
+    }
+
+    #[test]
+    fn names_are_asked_for_with_the_objects_that_have_them() {
+        // What is no object has no names, and a name is no object: so the question has an end.
+        let schema = r##"{"propertyNames": {"$ref": "#"}, "enum": [{"a": 1}, {"b": 2}, "a", 3]}"##;
+        assert_eq!([r#"{"a": 1}"#, r#"{"b": 2}"#, r#""a""#, "3", "4"].map(|v| conforms(schema, v)), [true, false, true, true, false].map(Ok));
+        for (names, a, b, empty) in [
+            (r#"{"enum": ["a", 1]}"#, true, false, false),
+            (r#"{"minLength": 1}"#, true, true, false),
+            (r#"{"type": "string"}"#, true, true, true),
+            ("false", false, false, false),
+        ] {
+            let schema = format!(r#"{{"items": {{"propertyNames": {names}}}}}"#);
+            for (value, want) in [(r#"[{"a": []}]"#, a), (r#"[{"b": []}]"#, b), (r#"[{"": []}]"#, empty), ("[{}, 1]", true)] {
+                assert_eq!(conforms(&schema, value), Ok(want), "{value} for {schema}");
+            }
+        }
+        // A list that is limited in some other way is still one, but lengths alone are none.
+        assert_eq!(conforms(r#"{"propertyNames": {"allOf": [{"maxLength": 1}, {"enum": ["a", "ab"]}]}}"#, r#"{"ab": 1}"#), Ok(false));
+        let unsupported = SchemaError { pointer: "#".into(), reason: Reason::Unsupported("propertyNames".into()) };
+        assert_eq!(conforms(r#"{"propertyNames": {"maxLength": 1}}"#, "{}"), Err(unsupported));
     }
 
     #[test]
