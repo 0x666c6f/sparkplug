@@ -34,6 +34,7 @@ mod linux {
     use sparkplug_tp::verbs;
     use sparkplug_tp::{Histogram, TpError};
     use std::net::{SocketAddr, TcpListener};
+    use std::os::fd::AsRawFd;
     use std::process::{Child, Command, Stdio};
     use std::time::{Duration, Instant};
 
@@ -53,7 +54,9 @@ receive thread polls (spin) and a wait spins for as long as it lasts. Memory doe
 The second CPU of a pin is the receive thread's (tcp) or the proxy's (rdma --posting proxy).
 --rail defaults to the first ConnectX-7 port that is up. With --posting proxy a thread watches the
 doorbells and posts, as for a CUDA graph; --idle adds mailboxes that it watches for nothing (a step
-graph has 222 in all).";
+graph has 222 in all).
+An option that the run would not use is refused: the rows would be those of another run than the one
+asked for. --peer-pin and --peer-rail are for the rank that this command starts.";
 
     /// ADR-009's exchanges at c1 — a flag's worth, the head's candidates, the latent sum, a mixer or MLP
     /// update (G-T1), a draft step's exchanges together — and an update at c4, K = 2; then two sizes
@@ -150,7 +153,9 @@ graph has 222 in all).";
             Some((k, v)) if k.starts_with("--") => vec![k.to_string(), v.to_string()],
             _ => vec![w.clone()],
         });
+        let mut given: Vec<String> = Vec::new();
         while let Some(word) = words.next() {
+            given.push(word.clone());
             let mut value = |name: &str| words.next().ok_or_else(|| format!("{name} needs a value"));
             let bad = |name: &str, v: &str| format!("{name}: cannot use {v:?}");
             match word.as_str() {
@@ -225,7 +230,46 @@ graph has 222 in all).";
                 other => return Err(format!("unknown argument {other:?}")),
             }
         }
-        Ok(args)
+        unused(&args, &given).map_or(Ok(args), Err)
+    }
+
+    /// Whether a run has a second thread per rank that the second CPU of a pin is for: the receive thread
+    /// of TCP, the proxy of the RDMA data plane.
+    fn has_second_thread(args: &Args) -> bool {
+        match args.network {
+            Network::Tcp => true,
+            Network::Mock => false,
+            Network::Rdma | Network::RdmaMock => args.proxy,
+        }
+    }
+
+    /// The first of the options `given` that this run has no use for, and why. Such a run went on without the
+    /// option and gave the rows of another configuration than the one that was asked for.
+    fn unused(args: &Args, given: &[String]) -> Option<String> {
+        let has = |name: &str| given.iter().any(|g| g == name);
+        let network = args.network.name();
+        if has("--listen") && has("--connect") {
+            return Some("--listen and --connect: a run is one rank or the other".into());
+        }
+        let own_run = args.role != Role::Spawn;
+        let stray = [
+            ("--recv", args.network != Network::Tcp, "is for the receive thread of --transport tcp"),
+            ("--spin-us", args.network != Network::Tcp, "is for the waits of --transport tcp"),
+            ("--posting", !args.network.is_rdma(), "is for --transport rdma and rdma-mock"),
+            ("--idle", !args.network.is_rdma(), "is for --transport rdma and rdma-mock"),
+            ("--rail", args.network != Network::Rdma, "names the adapter of --transport rdma"),
+            ("--peer-rail", args.network != Network::Rdma, "names the adapter of the rank that --transport rdma starts"),
+            ("--peer-rail", own_run, "is for the rank that this command starts: with --listen or --connect each rank has its own --rail"),
+            ("--peer-pin", own_run, "is for the rank that this command starts: with --listen or --connect each rank has its own --pin"),
+        ];
+        if let Some((name, _, why)) = stray.into_iter().find(|&(name, stray, _)| stray && has(name)) {
+            return Some(format!("{name} {why}; this run is {network}{}", if own_run { ", one rank of two" } else { "" }));
+        }
+        let second = [("--pin", args.pin), ("--peer-pin", args.peer_pin)].into_iter().find(|(_, pin)| pin[1].is_some() && !has_second_thread(args));
+        second.map(|(name, _)| {
+            let which = if args.network.is_rdma() { " with --posting direct" } else { "" };
+            format!("{name}: the second CPU is for a receive thread (tcp) or a proxy thread (--posting proxy), and {network}{which} has neither")
+        })
     }
 
     fn cases(args: &Args) -> Vec<Case> {
@@ -248,13 +292,13 @@ graph has 222 in all).";
             args.patterns.iter().map(|p| p.name()).collect::<Vec<_>>().join(","),
             "--sizes".into(),
             args.sizes.iter().map(usize::to_string).collect::<Vec<_>>().join(","),
-            "--recv".into(),
-            if args.recv == RecvMode::Spin { "spin".into() } else { "block".into() },
-            "--spin-us".into(),
-            if args.spin == Duration::MAX { "forever".into() } else { args.spin.as_micros().to_string() },
             "--timeout-ms".into(),
             args.timeout.as_millis().to_string(),
         ];
+        if args.network == Network::Tcp {
+            out.extend(["--recv".into(), if args.recv == RecvMode::Spin { "spin".into() } else { "block".into() }]);
+            out.extend(["--spin-us".into(), if args.spin == Duration::MAX { "forever".into() } else { args.spin.as_micros().to_string() }]);
+        }
         if let Some(n) = args.iters {
             out.extend(["--iters".into(), n.to_string()]);
         }
@@ -285,9 +329,21 @@ graph has 222 in all).";
 
     fn pin_text(args: &Args, pin: [Option<usize>; 2]) -> String {
         let second = if args.network.is_rdma() { "proxy" } else { "receive" };
+        let cpu = |cpu: Option<usize>| cpu.map_or("-".into(), |c| c.to_string());
         match pin {
             [None, None] => "unpinned".into(),
-            [main, other] => format!("main {}, {second} {}", main.map_or("-".into(), |c| c.to_string()), other.map_or("-".into(), |c| c.to_string())),
+            [main, other] if has_second_thread(args) => format!("main {}, {second} {}", cpu(main), cpu(other)),
+            [main, _] => format!("main {}", cpu(main)),
+        }
+    }
+
+    /// The pins of the ranks that this run knows of. One that listens or dials is one rank, and `--pin` is its own.
+    fn pins_text(args: &Args) -> String {
+        let (own, elsewhere) = (pin_text(args, args.pin), "as its own run says");
+        match args.role {
+            Role::Spawn => format!("rank 0 {own}, rank 1 {}", pin_text(args, args.peer_pin)),
+            Role::Listen(_) => format!("rank 0 {own}, rank 1 {elsewhere}"),
+            Role::Connect(_) => format!("rank 1 {own}, rank 0 {elsewhere}"),
         }
     }
 
@@ -310,7 +366,7 @@ graph has 222 in all).";
             let who = if args.proxy { "a proxy thread posts (a core per rank)" } else { "the thread that puts also posts" };
             println!("{who}; {} idle mailboxes", args.idle);
         }
-        println!("pins: rank 0 {}, rank 1 {}; timeout {} ms", pin_text(args, args.pin), pin_text(args, args.peer_pin), args.timeout.as_millis());
+        println!("pins: {}; timeout {} ms", pins_text(args), args.timeout.as_millis());
         println!("load average at start: {} ({cpus} CPUs)", load.split_whitespace().take(3).collect::<Vec<_>>().join(" "));
         println!("every exchange is checked bit for bit; µs per exchange (pingpong: half the round trip); Gb/s: payload of one direction at p50\n");
         println!(
@@ -323,7 +379,7 @@ graph has 222 in all).";
         let (us, network) = (|ns: f64| ns / 1_000.0, args.network.name());
         if args.json {
             let recv = if args.network == Network::Tcp { format!("\"{}\"", if args.recv == RecvMode::Spin { "spin" } else { "block" }) } else { "null".into() };
-            let spin = if args.spin == Duration::MAX { "null".to_string() } else { args.spin.as_micros().to_string() };
+            let spin = if args.network != Network::Tcp || args.spin == Duration::MAX { "null".to_string() } else { args.spin.as_micros().to_string() };
             let (posting, idle) =
                 if args.network.is_rdma() { (format!("\"{}\"", posting_name(args)), args.idle.to_string()) } else { ("null".into(), "null".into()) };
             println!(
@@ -447,17 +503,20 @@ graph has 222 in all).";
         if args.proxy {
             options.posting = verbs::Posting::Proxy { cpu: proxy_cpu };
         }
-        verbs::RdmaOptions { connect_timeout: Duration::from_secs(60), send_timeout: args.timeout, digest: case_digest(index, case), ..options }
+        verbs::RdmaOptions { connect_timeout: CONNECT_TIMEOUT, send_timeout: args.timeout, digest: case_digest(index, case), ..options }
     }
 
-    /// Meets the other rank for one case.
-    fn connect(args: &Args, adapter: Option<&Adapter>, index: usize, case: &Case, end: End<'_>) -> Result<Rank, TpError> {
+    /// How long a rank waits for the other to meet it for a case.
+    const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
+
+    /// Meets the other rank for one case, and waits for it no longer than `patience`.
+    fn connect(args: &Args, adapter: Option<&Adapter>, index: usize, case: &Case, end: End<'_>, patience: Duration) -> Result<Rank, TpError> {
         match adapter {
             None => {
                 let options = TcpOptions {
                     recv: args.recv,
                     spin: args.spin,
-                    connect_timeout: Duration::from_secs(60),
+                    connect_timeout: patience,
                     send_timeout: args.timeout,
                     digest: case_digest(index, case),
                     recv_cpu: args.pin[1],
@@ -470,7 +529,7 @@ graph has 222 in all).";
             }
             #[cfg(feature = "rdma")]
             Some(Adapter { verbs, rail }) => {
-                let options = rdma_options(args, rail, index, case, args.pin[1]);
+                let options = verbs::RdmaOptions { connect_timeout: patience, ..rdma_options(args, rail, index, case, args.pin[1]) };
                 Ok(Rank::Rdma(match end {
                     End::Leader(listener) => verbs::RdmaTransport::leader(verbs, listener, &options)?,
                     End::Follower(addr) => verbs::RdmaTransport::follower(verbs, addr, &options)?,
@@ -490,10 +549,14 @@ graph has 222 in all).";
 
     /// Every case on its own connection: sequence numbers start at 1 and the hello's digest
     /// holds the case, so two ranks with different plans stop at the first case they disagree on.
-    fn run_rank(args: &Args, adapter: Option<&Adapter>, end: End<'_>) -> Result<(), String> {
+    /// `gone` is asked before the ranks meet for a case: what became of the other rank, when it is
+    /// known that it will not come. This rank then says what its own side of the meeting lacks, if
+    /// anything, and does not wait.
+    fn run_rank(args: &Args, adapter: Option<&Adapter>, end: End<'_>, gone: &mut dyn FnMut() -> Option<String>) -> Result<(), String> {
         pin_main(args)?;
         for (index, case) in cases(args).iter().enumerate() {
-            let rank = connect(args, adapter, index, case, end).map_err(|e| format!("case {index} ({}): {e}", case.describe()))?;
+            let (patience, fate) = gone().map_or((CONNECT_TIMEOUT, String::new()), |fate| (Duration::ZERO, format!("; {fate}")));
+            let rank = connect(args, adapter, index, case, end, patience).map_err(|e| format!("case {index} ({}): {e}{fate}", case.describe()))?;
             let number = rank.transport().rank();
             let samples = bench::run(rank.transport(), case, args.timeout).map_err(|e| format!("case {index} ({}), rank {number}: {e}", case.describe()))?;
             rank.close(args.timeout).map_err(|e| format!("closing case {index}: {e}"))?;
@@ -502,6 +565,25 @@ graph has 222 in all).";
             }
         }
         Ok(())
+    }
+
+    /// Waits until a rank has dialed `listener` or `child`, the rank that was to dial, has ended: then
+    /// what became of it. The handshake would wait its whole minute for a rank that failed before it
+    /// dialed.
+    fn gone_before_it_dialed(listener: &TcpListener, child: &mut Child) -> Option<String> {
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        let mut waiting = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        loop {
+            // SAFETY: one `pollfd` that lives through the call.
+            let ready = unsafe { libc::poll(&mut waiting, 1, 10) };
+            // What is wrong with the listener or takes too long, the handshake says better.
+            if ready != 0 || Instant::now() >= deadline {
+                return None;
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                return Some(format!("rank 1 ended with {status} before it dialed rank 0"));
+            }
+        }
     }
 
     fn finish(mut child: Child, timeout: Duration) -> Result<(), String> {
@@ -525,7 +607,7 @@ graph has 222 in all).";
         let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("binding 127.0.0.1: {e}"))?;
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
         let exe = std::env::current_exe().map_err(|e| format!("finding this program: {e}"))?;
-        let child = Command::new(exe)
+        let mut child = Command::new(exe)
             .args(["--connect".to_string(), addr.to_string(), "--quiet".to_string()])
             .args(forwarded(args))
             .stdin(Stdio::null())
@@ -534,7 +616,8 @@ graph has 222 in all).";
             .spawn()
             .map_err(|e| format!("starting rank 1: {e}"))?;
         print_preamble(args, &format!("{} between two processes over {addr}{}; rank 1 is process {}", args.network.name(), rail_text(adapter), child.id()));
-        match run_rank(args, adapter, End::Leader(&listener)) {
+        let ours = run_rank(args, adapter, End::Leader(&listener), &mut || gone_before_it_dialed(&listener, &mut child));
+        match ours {
             Ok(()) => finish(child, args.timeout + Duration::from_secs(10)),
             Err(e) => {
                 let _ = finish(child, Duration::from_secs(5));
@@ -557,10 +640,15 @@ graph has 222 in all).";
     fn run_both(args: &Args, case: &Case, zero: &(dyn Transport + Sync), one: &(dyn Transport + Sync)) -> Result<Histogram, String> {
         std::thread::scope(|scope| {
             let peer = scope.spawn(|| {
-                if let Some(cpu) = args.peer_pin[0] {
-                    pin_current_thread(cpu).map_err(|e| format!("pinning rank 1 to CPU {cpu}: {e}"))?;
+                let theirs = match args.peer_pin[0].map(pin_current_thread) {
+                    Some(Err(e)) => Err(format!("pinning rank 1 to CPU {}: {e}", args.peer_pin[0].unwrap_or_default())),
+                    _ => bench::run(one, case, args.timeout).map_err(|e| format!("rank 1: {e}")),
+                };
+                if theirs.is_err() {
+                    // Rank 0 waits for a message of this rank, for as long as the timeout allows.
+                    one.abort();
                 }
-                bench::run(one, case, args.timeout).map_err(|e| format!("rank 1: {e}"))
+                theirs
             });
             let ours = bench::run(zero, case, args.timeout).map_err(|e| format!("rank 0: {e}"));
             if ours.is_err() {
@@ -675,13 +763,13 @@ graph has 222 in all).";
                     // The first line on stderr, so that a script can start rank 1 against it.
                     eprintln!("listening on {bound}");
                     print_preamble(&args, &format!("{network}, rank 0 listening on {bound}{}", rail_text(adapter)));
-                    run_rank(&args, adapter, End::Leader(&listener))
+                    run_rank(&args, adapter, End::Leader(&listener), &mut || None)
                 })
             }
             (Network::Tcp | Network::Rdma, Role::Connect(addr)) => {
                 let rail = rail_text(adapter);
                 print_preamble(&args, &format!("{network}, rank 1 dialing {addr}{rail} (rows: this rank's samples; pingpong has none here)"));
-                run_rank(&args, adapter, End::Follower(addr))
+                run_rank(&args, adapter, End::Follower(addr), &mut || None)
             }
         };
         match result {

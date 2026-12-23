@@ -940,6 +940,14 @@ impl Plan {
         projection::distinct_experts(rows as f64).min(rows as f64 * g.moe_top_k as f64).min(g.moe_experts as f64)
     }
 
+    /// Distinct routed experts of one draft step over `slots` rows. Every row has its routes, the ten of
+    /// [`DRAFT_EXPERTS`] in NemoChonk-Nano, and each is taken to be another expert; no model has more of them
+    /// than experts.
+    pub fn draft_experts(&self, slots: u32) -> f64 {
+        let g = &self.geometry;
+        (DRAFT_EXPERTS.min(g.moe_top_k) as f64 * slots as f64).min(g.moe_experts as f64)
+    }
+
     /// Expert records one latent MoE makes a rank stream when the step routes to `distinct`
     /// experts: bytes both ranks use, exact and whole-line bytes per rank, and the whole-line
     /// bytes of the slower rank.
@@ -1000,11 +1008,8 @@ impl Plan {
             };
             match t.read {
                 Read::Experts | Read::DraftExperts => {
-                    let (distinct, times) = if t.read == Read::Experts {
-                        (self.distinct_experts(shape.rows()), 1.0)
-                    } else {
-                        ((DRAFT_EXPERTS as f64 * slots).min(t.rows as f64), drafts)
-                    };
+                    let (distinct, times) =
+                        if t.read == Read::Experts { (self.distinct_experts(shape.rows()), 1.0) } else { (self.draft_experts(shape.slots), drafts) };
                     if times == 0.0 {
                         continue;
                     }
@@ -1764,6 +1769,25 @@ mod tests {
         for rows in 0..=512 {
             assert_eq!(nano.distinct_experts(rows), projection::distinct_experts(rows as f64), "{rows} rows");
         }
+    }
+
+    /// A draft step of the fixture streamed all eight experts of its drafter. Its one row routes to two.
+    #[test]
+    fn a_draft_step_streams_no_more_experts_than_its_rows_route_to() {
+        let tiny = Plan::new(Geometry::TINY_FIXTURE, MoeSplit::Hidden);
+        assert_eq!([0, 1, 3, 4, 5, 1_000].map(|slots| tiny.draft_experts(slots)), [0.0, 2.0, 6.0, 8.0, 8.0, 8.0]);
+        let record = record_bytes(tiny.tensor("mtp.moe.experts").format, &tiny.geometry) as f64;
+        for (slots, drafts, records) in [(1, 1, 2.0), (1, 2, 4.0), (3, 2, 12.0), (8, 1, 8.0)] {
+            let ledger = tiny.ledger(&StepShape { name: "fixture", slots, drafts, head: Head::Full, context: 0 });
+            let streamed = ledger.entries.iter().find(|e| e.name == "mtp.moe.experts").unwrap().tp1;
+            assert_eq!(streamed, records * record, "{slots} rows, {drafts} draft steps");
+        }
+        // The model it was made for is not touched by it: ten routes a row, of 512 experts.
+        let nano = Plan::nemochonk_nano();
+        assert_eq!([1, 4, 51, 52, 1_000].map(|slots| nano.draft_experts(slots)), [10.0, 40.0, 510.0, 512.0, 512.0]);
+        let streamed = |shape: &StepShape| nano.ledger(shape).entries.iter().find(|e| e.name == "mtp.moe.experts").unwrap().tp1;
+        let record = record_bytes(nano.tensor("mtp.moe.experts").format, &nano.geometry) as f64;
+        assert_eq!(streamed(&StepShape::C1_K2), 2.0 * 10.0 * record);
     }
 
     /// Expert-parallel against tensor-parallel routed experts: the same mean bytes, another slower rank.
