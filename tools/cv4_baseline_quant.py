@@ -63,6 +63,9 @@ import numpy as np
 import torch
 from safetensors import safe_open
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ckpt_inventory import read_json, read_shard
+
 TILE = 128
 CHUNK_ROWS = 8192  # rows per quantizer call, the baseline's own chunk (`quantize_int4_to_mp_layout`)
 INT4, MXFP8 = "INT4G32_T16", "MXFP8_T16"
@@ -110,9 +113,15 @@ def cut(tree, rel, names, namespace):
     """Execs the top-level definitions `names` of the baseline file `rel` in `namespace` and
     returns them as the `ast.Module` that was compiled."""
     path = tree / rel
-    text = path.read_text()
+    try:
+        text = path.read_text(encoding="utf-8")
+        body = ast.parse(text, filename=str(path)).body
+    except OSError as e:
+        sys.exit(f"{path}: {e.strerror}")
+    except (SyntaxError, ValueError) as e:
+        sys.exit(f"{path}: {e}")
     found = {}
-    for node in ast.parse(text, filename=str(path)).body:
+    for node in body:
         if isinstance(node, ast.FunctionDef):
             key = node.name
         elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
@@ -134,15 +143,22 @@ def cut(tree, rel, names, namespace):
     return module
 
 
+def commit(tree):
+    """The commit a source tree is at. Inside the checkout of something else, git would name that one's."""
+    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")}  # a git hook's: they go before -C
+    env["GIT_OPTIONAL_LOCKS"] = "0"  # read-only: not even an index refresh
+    try:
+        out = subprocess.run(["git", "-C", str(tree), "rev-parse", "--show-prefix", "HEAD"], capture_output=True, text=True, check=True, env=env, timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        return "unknown (not a git checkout)"
+    inside, _, head = out.rstrip("\n").rpartition("\n")
+    return f"unknown (no git checkout of its own, but {inside} in another)" if inside else head
+
+
 def baseline(tree, with_sum_in_order):
     """The baseline's INT4 and MXFP8 quantizers as plain functions and, for `--sum-in-order`, the
     INT4 quantizer with its error sum taken in index order (else None)."""
-    try:
-        env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")  # read-only: not even an index refresh
-        head = subprocess.run(["git", "-C", str(tree), "rev-parse", "HEAD"], capture_output=True, text=True, check=True, env=env).stdout.strip()
-    except (OSError, subprocess.CalledProcessError):
-        head = "unknown (not a git checkout)"
-    print(f"baseline tree {tree} at commit {head}")
+    print(f"baseline tree {tree} at commit {commit(tree)}")
     int4 = {"torch": torch}
     module = cut(tree, INT4_PY, ["_UINT4_MAX", "_MSE_CLIP_SHRINKS", "quantize_int4_per_group_asym"], int4)
     mxfp8 = {"torch": torch, "current_platform": CpuPlatform()}
@@ -174,13 +190,10 @@ class Checkpoint:
         if not shards:
             sys.exit(f"{directory}: no consolidated*.safetensors shards")
         for path in shards:
-            with open(path, "rb") as f:
-                (n,) = struct.unpack("<Q", f.read(8))
-                header = json.loads(f.read(n))
-            for name, t in header.items():
-                if name != "__metadata__":
-                    begin, end = t["data_offsets"]
-                    self.where[name] = (path, t["dtype"], tuple(t["shape"]), 8 + n + begin, end - begin)
+            for name, t in read_shard(path)[2].items():
+                if name in self.where:  # which of the two the converter was meant to take, no file name says
+                    sys.exit(f"{path}: {name} is in {self.where[name][0].name} too")
+                self.where[name] = (path, t["dtype"], tuple(t["shape"]), t["offset"], t["bytes"])
 
     def tensor(self, name, dtype):
         """One tensor, owned by the caller. `dtype` is the SafeTensors name the converter expects."""
@@ -223,6 +236,8 @@ def source_map(params):
         src[prefix + "moe.shared.w1"] = ("int4", [s + "shared_experts.w1.weight"])
         src[prefix + "moe.shared.w2"] = ("int4", [s + "shared_experts.w2.weight"])
 
+    if not isinstance(params, dict) or not isinstance(params.get("hybrid_layer_pattern"), str):
+        sys.exit("params.json: no hybrid_layer_pattern")
     block, mixer = -1, None
     for sub, c in enumerate(params["hybrid_layer_pattern"]):  # M GDP mixer, * DSA mixer, - dense MLP, E latent MoE
         if c in "M*":
@@ -255,6 +270,8 @@ def assemble(kind, names, ckpt, shortlist):
         return weight, torch.cat([ckpt.tensor(b + ".qscale_weight", "F32") for b in names])
     weight = torch.cat([ckpt.tensor(n, "BF16") for n in names])
     if kind == "draft":
+        if shortlist.max(initial=0) >= weight.shape[0]:
+            sys.exit(f"mtp.shortlist_ids: {shortlist.max()} is no row of {names[0]}, which has {weight.shape[0]}")
         weight = weight[torch.from_numpy(shortlist.astype(np.int64))]
     return weight, None
 
@@ -385,7 +402,7 @@ def pread(fd, offset, nbytes):
 def scale_text(fmt, v):
     if fmt == INT4:
         return f"scale {int(v):#06x} ({(np.uint32(v) << np.uint32(16)).view(np.float32):.9g})"
-    return f"scale E8M0 {int(v)} (2^{int(v) - 127})"
+    return f"scale E8M0 {int(v)} ({f'2^{int(v) - 127}' if v != 255 else 'NaN'})"
 
 
 def int4_arrays(codes, scale, zero_point):
@@ -504,6 +521,25 @@ def spread(tensors, count):
     return [t for t in tensors if t["name"] in chosen]
 
 
+def inspection(args):
+    """What `sparkplug convert --inspect <artifact> --json` says of the artifact, from the file or from the CLI."""
+    if args.inspect_json:
+        said, source = read_json(args.inspect_json), args.inspect_json
+    else:
+        cmd = [args.sparkplug_bin, "convert", "--inspect", args.artifact, "--json"]
+        source = " ".join(cmd)
+        try:
+            p = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=600)
+            if p.returncode:
+                sys.exit(f"{source}\nexit {p.returncode}\n{p.stderr}")
+            said = json.loads(p.stdout)
+        except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+            sys.exit(f"{source}: {e}")
+    if not isinstance(said, dict) or not isinstance(said.get("tensors"), list):
+        sys.exit(f"{source}: no tensors in it: not the output of `sparkplug convert --inspect <artifact> --json`")
+    return said
+
+
 def main():
     ap = argparse.ArgumentParser(description="CV-4: artifact INT4-g32 / MXFP8 tensors against the baseline's quantizers.")
     ap.add_argument("--artifact", required=True, help="the .splug file")
@@ -524,6 +560,10 @@ def main():
     args = ap.parse_args()
     if args.sample is not None and args.sample < 1:
         ap.error("--sample has to be at least 1")
+    if args.threads < 1:
+        ap.error("--threads has to be at least 1")
+    if args.show < 0:
+        ap.error("--show has to be at least 0")
 
     started = time.time()
     torch.set_num_threads(args.threads)
@@ -532,19 +572,22 @@ def main():
     self_test()
     quantizers = baseline(Path(args.baseline_tree), args.sum_in_order)
 
-    if args.inspect_json:
-        inspect = json.loads(Path(args.inspect_json).read_text())
-    else:
-        cmd = [args.sparkplug_bin, "convert", "--inspect", args.artifact, "--json"]
-        inspect = json.loads(subprocess.run(cmd, capture_output=True, check=True).stdout)
+    inspect = inspection(args)
+    try:
+        artifact = os.open(args.artifact, os.O_RDONLY)
+    except OSError as e:
+        sys.exit(f"{args.artifact}: {e.strerror}")
+    described, size = (inspect.get("header") or {}).get("file_bytes"), os.fstat(artifact).st_size
+    if described not in (None, size):
+        sys.exit(f"{args.artifact} has {size} bytes, the inspection is that of a file of {described}")
     by_name = {t["name"]: t for t in inspect["tensors"]}
-    recipe = inspect.get("provenance", {}).get("quantization", {}).get("int4")
+    recipe = ((inspect.get("provenance") or {}).get("quantization") or {}).get("int4")  # null in an artifact without provenance
     if recipe and (recipe.get("group"), recipe.get("mse_clip")) != (32, True):
         sys.exit(f"artifact provenance: INT4 recipe {recipe} is not group 32 with the MSE clip")
 
     ckpt_dir = Path(args.checkpoint_dir)
     ckpt = Checkpoint(ckpt_dir, args.keep_page_cache)
-    sources = source_map(json.loads((ckpt_dir / "params.json").read_text()))
+    sources = source_map(read_json(ckpt_dir / "params.json"))
     candidates = [t for t in inspect["tensors"] if t["format"] in (INT4, MXFP8)]
     if not candidates:
         sys.exit(f"nothing to compare: {args.artifact} has no INT4G32_T16 or MXFP8_T16 tensor")
@@ -563,10 +606,11 @@ def main():
         chosen = spread(candidates, args.sample)
     print(f"artifact {args.artifact}: {len(candidates)} INT4G32_T16 / MXFP8_T16 tensors, comparing {len(chosen)}\n")
 
-    artifact = os.open(args.artifact, os.O_RDONLY)
     shortlist = None
     if any(sources[t["name"]][0] == "draft" for t in chosen):
-        ids = by_name["mtp.shortlist_ids"]  # the artifact's own copy of the shortlist (RAW_U32)
+        ids = by_name.get("mtp.shortlist_ids")  # the artifact's own copy of the shortlist (RAW_U32)
+        if ids is None or ids["bytes"] % 4:
+            sys.exit(f"{args.artifact}: no mtp.shortlist_ids to say which rows of the LM head mtp.draft_head has")
         shortlist = np.frombuffer(pread(artifact, ids["offset"], ids["bytes"]), "<u4")
     table, diagnostic = OrderedDict(), OrderedDict()  # class -> [tensors, tensors that differ, mismatch counts, totals]
     for t in chosen:
