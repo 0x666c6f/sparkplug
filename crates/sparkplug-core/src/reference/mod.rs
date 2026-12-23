@@ -19,6 +19,8 @@ mod k16;
 pub mod mem;
 mod tree;
 pub mod v3;
+pub mod vision;
+pub mod vision_preprocess;
 
 use std::collections::BTreeMap;
 
