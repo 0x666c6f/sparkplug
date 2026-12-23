@@ -226,7 +226,7 @@ impl Access {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rules {
     /// The most extra DRAM traffic a prefetch size may add over 32-byte sectors (a fraction). A negative number, or
-    /// none at all (NaN), allows no extra traffic.
+    /// none at all (NaN), allows no extra traffic. Less than 1e-12 of the bytes used counts as none: the ratios are that good.
     pub max_extra: f64,
     /// A read-once stream at least this large in a step is evict-first.
     pub evict_first_from: u64,
@@ -234,8 +234,9 @@ pub struct Rules {
     pub l2_bytes: u64,
     /// Let small re-read tensors be evict-last: together at most a quarter of L2 ([`plan`]). Off by default: whether a PTX
     /// evict-last line needs the persisting-L2 carve-out (`cudaLimitPersistingL2CacheSize`) to stay longer is
-    /// `[UNVERIFIED]` on GB10, and lines kept that way must later be released. Nor has `spk_l2hint.cuh` a load for it that
-    /// activations can take: `spk_ld_keep16` is [`Order::Free`].
+    /// `[UNVERIFIED]` on GB10, and lines kept that way must later be released. `spk_l2hint.cuh` has two loads for it, which no
+    /// kernel uses: `spk_ld_keep16` is [`Order::Free`], for weights alone, and what a kernel of the step wrote takes
+    /// `spk_ld_keep16_ordered`, which is [`Order::Kept`].
     pub evict_last: bool,
 }
 
@@ -518,6 +519,13 @@ mod tests {
             assert_eq!(choose(&access(528, 528), &r).prefetch, Prefetch::None);
         }
         assert_eq!(choose(&access(1, 1), &Rules { max_extra: f64::INFINITY, ..Rules::default() }).prefetch, Prefetch::B256);
+        // A stream of a petabyte from any byte brings part of a block along at either end. That is traffic, and none to speak
+        // of: a limit of nothing lets through what is less than a millionth of a millionth.
+        let none = Rules { max_extra: 0.0, ..Rules::default() };
+        for (run, prefetch) in [(1 << 50, Prefetch::B256), (1 << 47, Prefetch::B128), (1 << 45, Prefetch::B64), (1 << 44, Prefetch::None)] {
+            assert!(extra(&access(run, 1), Prefetch::B64) > 0.0);
+            assert_eq!(choose(&access(run, 1), &none).prefetch, prefetch, "{run} bytes");
+        }
     }
 
     /// A 256-bit load at a multiple of 16 faults, and one that starts in the last bytes of a tensor reads what is behind it.
@@ -591,6 +599,18 @@ mod tests {
         assert_eq!(footprint(&Access { run: 0, ..words(1 << 20) }, Prefetch::B256), 0);
         assert_eq!([Prefetch::None, Prefetch::B256].map(|p| footprint(&words(u64::MAX), p)), [u64::MAX; 2]);
         assert_eq!(footprint(&blocks(u64::MAX), Prefetch::B256), u64::MAX);
+        // All of an address space in one run from any byte, and a step that reads as much: the product is more than twice as many
+        // bits hold. One that wraps would leave a few bytes of it, which L2 would then be asked to keep.
+        let everything = Access { reread: true, ..access(u64::MAX, 1) };
+        assert_eq!(Prefetch::ALL.map(|p| footprint(&everything, p)), [u64::MAX; 4]);
+        assert_eq!(choose(&everything, &r), Hint { prefetch: Prefetch::B256, evict: normal });
+        // What is kept counts at the block size that it is fetched in. Runs of 256 bytes from any sector take 480 in blocks of
+        // 256: two tensors of 2 MiB are 4 MiB by the sector, and 7.5 MiB as they are fetched.
+        let wide = Rules { max_extra: 1.0, ..r };
+        let runs = Access { run: 256, ..words(2 << 20) };
+        assert_eq!(choose(&runs, &wide), Hint { prefetch: Prefetch::B256, evict: last });
+        assert_eq!([Prefetch::None, Prefetch::B256].map(|p| footprint(&runs, p)), [2 << 20, 15 << 18]);
+        assert_eq!(plan(&[runs; 2], &wide), [Hint { prefetch: Prefetch::B256, evict: last }, Hint { prefetch: Prefetch::B256, evict: normal }]);
     }
 
     /// ADR-013 §8's blueprint, now a header of the kernels.
@@ -613,8 +633,21 @@ mod tests {
         ("spk_ld_block8", BLOCK, Width::B64, Order::Free),
         ("spk_ld_block16", BLOCK, Width::B128, Order::Free),
         ("spk_ld_block16_early", BLOCK, Width::B128, Order::Kept),
-        ("spk_ld_keep16", Hint { prefetch: Prefetch::B256, evict: Evict::Last }, Width::B128, Order::Free),
+        ("spk_ld_keep16", KEEP, Width::B128, Order::Free),
     ];
+
+    const KEEP: Hint = Hint { prefetch: Prefetch::B256, evict: Evict::Last };
+
+    /// The helpers of the header that are another one under a name of their own: the name, the helper that it calls, and the
+    /// load that this is with the policy the name stands for.
+    const ALIASES: [(&str, &str, Hint, Width, Order); 1] = [("spk_ld_keep16_ordered", "spk_ld_stream16_early", KEEP, Width::B128, Order::Kept)];
+
+    /// The helper of the header that loads `w` with `hint` in order `o`, one with a statement of its own before another's name
+    /// for it.
+    fn helper(hint: Hint, w: Width, o: Order) -> Option<&'static str> {
+        let own = HELPERS.iter().find(|x| (x.1, x.2, x.3) == (hint, w, o)).map(|x| x.0);
+        own.or_else(|| ALIASES.iter().find(|x| (x.2, x.3, x.4) == (hint, w, o)).map(|x| x.0))
+    }
 
     #[test]
     fn the_blueprint_header_carries_the_generated_strings() {
@@ -630,6 +663,19 @@ mod tests {
         }
         let statements = h.matches("asm(\"").count() + h.matches("asm volatile(\"").count();
         assert_eq!(statements, HELPERS.len() + 2, "a load or a policy that the generator did not make");
+        // A helper without a statement hands its arguments to one that has the same load. Up to 128 bits the eviction is in the
+        // policy and not in the text, so the two may differ in it, and in nothing else.
+        for (name, calls, hint, w, o) in ALIASES {
+            let at = h.find(&format!(" {name}(")).unwrap_or_else(|| panic!("{name} missing"));
+            let body = &h[at..at + h[at..].find('\n').unwrap()];
+            assert!(body.ends_with(&format!("{{ return {calls}(ptr, policy); }}")), "{name}: {body}");
+            let (_, called, cw, co) = HELPERS.into_iter().find(|x| x.0 == calls).unwrap_or_else(|| panic!("{name} calls {calls}"));
+            assert_eq!((load_ptx(hint, w, o), w, o), (load_ptx(called, cw, co), cw, co), "{name}");
+            assert!(takes_policy(hint, w) && takes_policy(called, cw), "{name} takes a policy, and {calls} has a use for it");
+        }
+        // No other function of the header loads anything.
+        let helpers = h.matches("\n__device__ __forceinline__ ").count();
+        assert_eq!(helpers, HELPERS.len() + ALIASES.len() + 2, "a helper that this list does not have");
         // Every hint the decode step needs has a helper.
         for a in &DECODE_K2 {
             let c = choose(a, &Rules::default());
@@ -642,18 +688,19 @@ mod tests {
     #[test]
     fn every_access_has_a_helper_that_the_compiler_leaves_where_it_has_to_be() {
         let helpers = |r: &Rules| {
-            let with = |(a, h): (&Access, Hint)| HELPERS.iter().find(|x| (x.1, x.2, x.3) == (h, Width::B128, a.order())).map(|x| x.0);
+            let with = |(a, h): (&Access, Hint)| helper(h, Width::B128, a.order());
             DECODE_K2.iter().zip(plan(&DECODE_K2, r)).map(with).collect::<Vec<_>>()
         };
         let (stream, block, gather) = (Some("spk_ld_stream16"), Some("spk_ld_block16"), Some("spk_ld_gather16"));
         let (state, activations) = (Some("spk_ld_stream16_early"), Some("spk_ld_block16_early"));
         let want = [stream, stream, stream, stream, stream, block, gather, state, state, block, activations];
         assert_eq!(helpers(&Rules::default()), want);
-        // `spk_ld_keep16` has the hint that activations get if evict-last is allowed. But it is a load for weights, so there is
-        // none for them: a second one of the same address, behind the wait, is what was read in front of it.
+        // `spk_ld_keep16` has the hint that activations get if evict-last is allowed. But it is a load for weights: a second one
+        // of the same address, behind the wait, is what was read in front of it. Theirs is the one that stays there.
         let mut keep = want;
-        keep[10] = None;
+        keep[10] = Some("spk_ld_keep16_ordered");
         assert_eq!(helpers(&Rules { evict_last: true, ..Rules::default() }), keep);
+        assert_eq!(helper(KEEP, Width::B128, Order::Free), Some("spk_ld_keep16"));
         // What K09 and K11 write, and what every kernel does.
         let written: Vec<&str> = DECODE_K2.iter().filter(|a| a.written).map(|a| a.name.split(" (").next().unwrap()).collect();
         assert_eq!(written, ["DSA KV rows", "DSA index keys", "GDP recurrent state", "activations"]);
@@ -773,7 +820,9 @@ mod tests {
         let (src, cubin) = (dir.0.join("use.cu"), dir.0.join("use.cubin"));
         // Two kernels per helper: one load, and the same address in front of a wait and behind it.
         let mut cu = format!("#include \"{}\"\n", blueprint().canonicalize().unwrap().display());
-        for (name, h, w, _) in HELPERS {
+        // The other names too: each is the load that its name stands for, with the policy of that name.
+        let loads: Vec<_> = HELPERS.into_iter().chain(ALIASES.map(|(name, _, h, w, o)| (name, h, w, o))).collect();
+        for &(name, h, w, _) in &loads {
             let policy = match (takes_policy(h, w), h.evict) {
                 (false, _) => "",
                 (true, Evict::Last) => ", spk_l2_policy_evict_last()",
@@ -788,7 +837,7 @@ mod tests {
         let out = Command::new(bin.join("nvcc")).args(["-arch=sm_121a", "-cubin", "-O3", "-o"]).arg(&cubin).arg(&src).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let text = sass(&bin, &cubin);
-        for (name, h, w, o) in HELPERS {
+        for (name, h, w, o) in loads {
             let body =
                 |kernel: &str| text.split("Function : ").find(|f| f.starts_with(&format!("{kernel}_{name}\n"))).unwrap_or_else(|| panic!("{kernel}_{name}"));
             let load = format!(" {} ", ldg_name(h, w, o));
