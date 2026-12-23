@@ -277,10 +277,10 @@ class TestGolden(_WithFiles):
                 with TapShardReader(unit) as normed, TapShardReader(path) as raw:
                     self.assertTrue(normed.header.unit_rms and not raw.header.unit_rms)
                     theirs = np.concatenate([np.array(seq.taps) for seq in normed])
-                    ours = np.concatenate([np.array(seq.taps) for seq in raw])
+                    given = np.concatenate([np.array(seq.taps) for seq in raw])
                     np.testing.assert_array_equal(taps[:, :2], theirs[:, :2])  # u() of the engine, bit for bit
-                    np.testing.assert_array_equal(taps[:, 2], ours[:, 2])  # and the readout that it was given
-                    self.assertFalse((theirs[:, 2] == ours[:, 2]).all())
+                    np.testing.assert_array_equal(taps[:, 2], given[:, 2])  # and the readout that it was given
+                    self.assertFalse((theirs[:, 2] == given[:, 2]).all())
                     np.testing.assert_array_equal(ids, np.concatenate([np.array(seq.top_k_ids) for seq in raw]))
                     np.testing.assert_array_equal(logits.astype(np.float32), np.concatenate([seq.teacher_logits(0, len(seq)) for seq in normed]))
                 self.assertEqual(lengths.tolist(), list(G_LENGTHS))
