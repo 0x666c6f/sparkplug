@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 use sparkplug_core::RecipeId;
-use sparkplug_format::convert::inventory::{parse_pattern, Dims};
+use sparkplug_format::convert::inventory::{parse_pattern, tensors, Dims};
 use sparkplug_format::convert::qwen4::{Config, Form};
 use sparkplug_format::convert::{dense as dense_params, muse as muse_params};
 use sparkplug_format::fixture::{self, dense, muse, muse_packed, qwen4, wide};
@@ -302,6 +302,24 @@ fn a_w25_file_that_ends_before_its_directory_is_no_failure_to_read() {
     // A file that is not there is one that cannot be read.
     std::fs::remove_file(&paths.w25).unwrap();
     assert!(matches!(W25File::open(&paths.w25).map(|_| ()), Err(FormatError::Io(_))));
+}
+
+/// A W25 record has one scale for 64 columns of a row, and room for whole groups alone. With a side that is no
+/// multiple of 64 the last columns had no scale: the file and the parameters agreed on a record without them.
+#[test]
+fn w25_experts_with_a_side_that_is_no_multiple_of_64_are_refused() {
+    let params: Value = serde_json::from_str(&fixture::params_json()).unwrap();
+    let list = |edits: &[(&str, Value)], recipe| {
+        let dims = Dims::from_params(with(&params, edits).to_string().as_bytes()).unwrap();
+        tensors(&dims, recipe, Some(256), None).map(|t| t.len())
+    };
+    for edits in [[("/moe/expert_hidden_dim", json!(96))], [("/moe/expert_latent_dim", json!(96))], [("/moe/expert_latent_dim", json!(32))]] {
+        let r = list(&edits, RecipeId::W25_INT4_MXFP8);
+        assert!(matches!(&r, Err(FormatError::Inventory(m)) if m.contains("W25 experts of") && m.contains("a scale covers 64 columns")), "{edits:?}: {r:?}");
+    }
+    // The sides as they are, and other multiples.
+    list(&[], RecipeId::W25_INT4_MXFP8).unwrap();
+    list(&[("/moe/expert_hidden_dim", json!(192)), ("/moe/expert_latent_dim", json!(128))], RecipeId::W25_INT4_MXFP8).unwrap();
 }
 
 /// The numbers that no tensor has for a side, which only the engine reads. An artifact with one of these converted and

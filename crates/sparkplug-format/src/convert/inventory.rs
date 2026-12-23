@@ -608,6 +608,14 @@ impl Builder<'_> {
         let g = dims.expert_geom();
         let (so, stride, group, aux) = match format {
             TensorFormat::W25Q2 => {
+                // A scale covers 64 columns of a row, and a record has room for whole groups alone: the columns
+                // after the last one would have no scale, and a kernel would read them with another row's.
+                if dims.expert_hidden % 64 != 0 || dims.expert_latent % 64 != 0 {
+                    return Err(FormatError::Inventory(format!(
+                        "{name}: W25 experts of {} × {}, and a scale covers 64 columns",
+                        dims.expert_hidden, dims.expert_latent
+                    )));
+                }
                 let (so, s) = g.w25_sub_offsets();
                 (so, s, 64, W25_SIGN_MASK)
             }
