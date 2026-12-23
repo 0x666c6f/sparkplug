@@ -14,6 +14,10 @@
 //!   breaks the protocol, and the reader is told so. [`crate::collective`] cannot do it.
 //! - **A send area is free** once the adapter has completed the message in it. `put` waits for
 //!   that; in lock-step use it is long done, since the peer has answered.
+//! - **The end.** [`RdmaTransport::close`] waits for the adapter to complete what this rank has put,
+//!   says goodbye and waits for the goodbye of the peer, so that neither is cut off. A plain drop
+//!   waits for the adapter too, at most [`RdmaOptions::send_timeout`], and says goodbye without
+//!   waiting for an answer: what this rank put arrives, what the peer still sends may not.
 //! - **Faults.** A write that fails kills its queue pair. The rank then cuts the control
 //!   connection, so the peer hears of it at once and not after its own timeout; waits on both
 //!   sides end with [`TpError::Unavailable`], and what arrived stays readable. An abort goes both
@@ -78,7 +82,8 @@ pub struct RdmaOptions {
     pub persistence: Persistence,
     /// Bound of the meeting over TCP and of the greeting on the rails, each.
     pub connect_timeout: Duration,
-    /// How long a `put` waits for the adapter to finish the message before in the same mailbox.
+    /// How long a `put` waits for the adapter to finish the message before in the same mailbox, and a
+    /// drop for the adapter to finish what was put.
     pub send_timeout: Duration,
     /// Compared in the handshake: payload hash, engine version, kernel build and plan digest.
     pub digest: [u8; 32],
@@ -164,7 +169,7 @@ struct Shared {
     bytes: AtomicU64,
 }
 
-/// One rank's end of an RDMA link between two.
+/// One rank's end of an RDMA link between two. Dropped, it still sends what was put: see `drop`.
 pub struct RdmaTransport {
     // First, so that the thread is gone before what it uses.
     proxy: Option<Proxy>,
@@ -317,6 +322,13 @@ impl Shared {
         Ok(())
     }
 
+    /// Waits, at most `timeout` in all, until the adapter is done with the newest message of every
+    /// mailbox: one that was put, or one whose doorbell a kernel rang.
+    fn flush(&self, timeout: Duration) -> Result<(), TpError> {
+        let deadline = Deadline::after(timeout);
+        (0..self.outgoing.len()).try_for_each(|m| self.wait_sent(m, self.window.rung(m), deadline.left().unwrap_or_default()))
+    }
+
     fn mailbox(&self, src: usize, dst: usize, m: usize) -> Result<Mailbox, TpError> {
         let ours = (src, dst) == (self.rank, self.peer()) || (src, dst) == (self.peer(), self.rank);
         match self.options.mailboxes.get(m) {
@@ -462,15 +474,33 @@ impl RdmaTransport {
     pub fn close(self, timeout: Duration) -> Result<(), TpError> {
         let deadline = Deadline::after(timeout);
         let left = || deadline.left().unwrap_or_default();
-        let RdmaTransport { proxy, shared } = self;
-        let sent = (0..shared.outgoing.len()).try_for_each(|m| shared.wait_sent(m, shared.window.rung(m), left()));
-        drop(proxy);
+        let sent = self.shared.flush(timeout);
+        // The drop does not wait a second time for what this wait did not get.
+        self.shared.closing.store(true, Ordering::Release);
+        let shared = Arc::clone(&self.shared);
+        drop(self);
         let shared = Arc::into_inner(shared).expect("the proxy held the only other reference");
         let ended = shared.control.close(left());
         // An aborted session has nothing left to deliver.
         match sent {
             Err(e) if e != TpError::Aborted => Err(e),
             _ => ended,
+        }
+    }
+}
+
+impl Drop for RdmaTransport {
+    /// A `put` that returned `Ok` has sent its message, whatever comes after it: so the drop waits
+    /// until the adapter has completed every message of this rank, as [`RdmaTransport::close`] does.
+    /// Without the wait the proxy would be stopped before it had seen the last doorbells, and the
+    /// queue pairs destroyed under the writes that the adapter still held, while the control
+    /// connection said goodbye all the same. The wait is that of a `put` for its send area, at most
+    /// [`RdmaOptions::send_timeout`], and ends at once after an abort, a failure or the loss of the
+    /// peer. Then the fields go: the proxy, the rails, the window, and the control connection with
+    /// its goodbye.
+    fn drop(&mut self) {
+        if !self.shared.closing.load(Ordering::Acquire) {
+            let _ = self.shared.flush(self.shared.options.send_timeout);
         }
     }
 }
