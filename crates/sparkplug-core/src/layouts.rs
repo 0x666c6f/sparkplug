@@ -8,7 +8,7 @@ pub mod packed_int4;
 
 #[cfg(test)]
 pub(crate) use mxfp4_s2::mxfp4_s2_record;
-pub use mxfp4_s2::Mxfp4S2Offsets;
+pub use mxfp4_s2::{Mxfp4S2Error, Mxfp4S2Offsets};
 
 pub const ALIGN_TILE: u64 = 128;
 

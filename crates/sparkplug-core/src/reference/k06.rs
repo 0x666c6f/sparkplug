@@ -5,7 +5,7 @@ use super::k05::read_groups;
 use super::Mem;
 use crate::backend::{SpkExpertArgs, SpkWeight};
 use crate::error::BackendError;
-use crate::layouts::{mxfp4_expert_decode, w25_expert_decode, ExpertGeom};
+use crate::layouts::{mxfp4_expert_decode, w25_expert_decode, ExpertGeom, Mxfp4S2Offsets};
 use crate::numerics::{clamped_relu2_f32, round_f16, wht64_rotate};
 use crate::weights::TensorFormat;
 
@@ -15,43 +15,60 @@ pub enum Kind {
     Mxfp4,
 }
 
-/// The two matrices of a record.
-type Decode = fn(&[u8], ExpertGeom) -> (Vec<f32>, Vec<f32>);
+/// The two matrices of a record, or why its bytes are none.
+type Decode = fn(&[u8], ExpertGeom) -> Result<(Vec<f32>, Vec<f32>), BackendError>;
 
 /// The size of a record and what reads it. K08 has two formats.
 fn record_of(w: &SpkWeight, g: ExpertGeom, kind: Kind) -> Result<(u64, Decode), BackendError> {
     let format = u16::try_from(w.format).ok().and_then(TensorFormat::from_u16);
     Ok(match (kind, format) {
-        (Kind::W25, Some(TensorFormat::W25Q2)) => (g.w25_sub_offsets().1, w25_expert_decode),
+        (Kind::W25, Some(TensorFormat::W25Q2)) => (g.w25_sub_offsets().1, |record, g| Ok(w25_expert_decode(record, g))),
         (Kind::Mxfp4, Some(TensorFormat::Mxfp4)) if w.aux != 0 => return invalid("MXFP4 experts with S2 planes: a device's (`Backend::s2_pack`)"),
-        (Kind::Mxfp4, Some(TensorFormat::Mxfp4)) => (g.mxfp4_sub_offsets().1, mxfp4_expert_decode),
+        (Kind::Mxfp4, Some(TensorFormat::Mxfp4)) => {
+            mxfp4_geometry(g)?;
+            (g.mxfp4_sub_offsets().1, |record, g| Ok(mxfp4_expert_decode(record, g)))
+        }
         (Kind::Mxfp4, Some(TensorFormat::Mxfp4S2)) => {
-            let at = g.mxfp4_s2_offsets();
+            let at = mxfp4_geometry(g)?;
             if w.aux != at.words {
                 return invalid(format!("the S2 region of a record is at {}, not at {}", at.words, w.aux));
             }
-            (at.record, |record, g| g.mxfp4_s2_expert_decode(record))
+            // The records are a file's: a damaged one is an error of the call.
+            (at.record, |record, g| g.try_mxfp4_s2_expert_decode(record).map_err(|e| BackendError::Invalid(e.to_string())))
         }
         _ => return invalid(format!("expert kernel {kind:?} given format {}", w.format)),
     })
+}
+
+/// A shape from a file: an `MXFP4` matrix has a scale for every 32 columns, and nothing for what is left of a row; and
+/// the sizes of a record, of either format, are sums that 64 bits have to count.
+fn mxfp4_geometry(g: ExpertGeom) -> Result<Mxfp4S2Offsets, BackendError> {
+    if g.n_mid == 0 || g.k_lat == 0 || g.n_mid % 32 != 0 || g.k_lat % 32 != 0 {
+        return invalid(format!("MXFP4 experts of [{}, {}]: no whole blocks of 32 columns", g.n_mid, g.k_lat));
+    }
+    g.try_mxfp4_s2_offsets().map_err(|e| BackendError::Invalid(e.to_string()))
 }
 
 pub fn experts(m: &mut Mem, a: &SpkExpertArgs, kind: Kind) -> Result<(), BackendError> {
     let g = ExpertGeom { n_mid: a.experts.n as usize, k_lat: a.experts.k as usize };
     let (record, decode) = record_of(&a.experts, g, kind)?;
     let stride = a.experts.stride_bytes;
-    if stride != record || a.experts.bytes % stride != 0 {
+    if stride == 0 || stride != record || a.experts.bytes % stride != 0 {
         return invalid("expert record size does not match the geometry");
     }
     let n_experts = (a.experts.bytes / stride) as usize;
     let (rows, k) = (a.rows as usize, a.top_k as usize);
+    // The `Groups` record counts its slots in 32 bits.
+    if n_experts as u64 * 32 + a.rows as u64 * a.top_k as u64 > u32::MAX as u64 {
+        return invalid(format!("{n_experts} experts and {rows} rows of {k} routes: more slots than a Groups record has"));
+    }
     let (nm, kl) = (g.n_mid, g.k_lat);
     let clamp = if a.clamp == 0.0 { 16.0 } else { a.clamp };
     let groups = read_groups(m, a.groups, n_experts, a.rows, k)?;
     let mut y = vec![0.0f32; rows * k * kl];
     for (e, routes) in groups {
         let rec = m.read(a.experts.dev + e as u64 * stride, stride as usize)?;
-        let (w1, w2) = decode(&rec, g);
+        let (w1, w2) = decode(&rec, g)?;
         for (t, s, w) in routes {
             if t >= rows || s >= k {
                 return invalid("route outside the window");

@@ -7,7 +7,7 @@ fn for_each(text: &str, mut take: impl FnMut(&str, u64)) {
         let mut it = line.split_whitespace();
         let (Some(key), Some(v)) = (it.next(), it.next()) else { continue };
         let Ok(v) = v.parse::<u64>() else { continue };
-        take(key, if it.next() == Some("kB") { v * 1024 } else { v });
+        take(key, if it.next() == Some("kB") { v.saturating_mul(1024) } else { v });
     }
 }
 
@@ -93,6 +93,13 @@ impl ProcessMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A number of kB that is no number of bytes in 64 bits is the most that there is, and no overflow.
+    #[test]
+    fn a_value_too_large_for_bytes_saturates() {
+        let m = MemInfo::parse("MemTotal: 18446744073709551615 kB\nMemAvailable: 18014398509481984 kB\nCached: 2 kB\n");
+        assert_eq!((m.total, m.available, m.page_cache), (u64::MAX, u64::MAX, 2048));
+    }
 
     #[test]
     fn parses_the_kernel_format() {

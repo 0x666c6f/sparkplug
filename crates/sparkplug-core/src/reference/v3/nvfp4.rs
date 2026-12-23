@@ -10,6 +10,8 @@ pub type Decode = fn(ExpertGeom, &[u8]) -> (Vec<f32>, Vec<f32>);
 
 /// The size of an expert's record in a format, and what its bytes say. `None`: no expert has it.
 pub fn record(format: u32, g: ExpertGeom) -> Option<(u64, Decode)> {
+    // A shape from a file: every size below is less than 8 · n · k, which 64 bits have to count.
+    (g.n_mid as u64).checked_mul(g.k_lat as u64).filter(|&nk| nk <= u64::MAX / 8)?;
     let in_groups = [g.n_mid, g.k_lat].iter().all(|side| side % ExpertGeom::NVFP4_GROUP == 0);
     match TensorFormat::from_u16(u16::try_from(format).ok()?)? {
         TensorFormat::Fp8B128 => Some((g.fp8_sub_offsets().1, |g, b| fp8_expert_decode(b, g))),
