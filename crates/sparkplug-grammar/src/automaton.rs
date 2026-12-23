@@ -719,6 +719,23 @@ impl Grammar {
         self.strings.rank(text.node) != NONE || matches!(c.at, At::InName(_)) && self.seen(heap, self.level(heap, c.level).last, text)
     }
 
+    /// Whether it may be one, by what [`sort_names`](Self::sort_names) has made of the names of the object.
+    pub(crate) fn may_be_known(&self, text: &Text, names: &[u32]) -> bool {
+        self.strings.rank(text.node) != NONE || names.binary_search(&(text.hash as u32)).is_ok()
+    }
+
+    /// Puts half of the hash of each undeclared name that the object has at the end of the heap, in order.
+    pub(crate) fn sort_names(&self, heap: &mut Vec<u32>, c: &Cursor) {
+        if let At::InName(_) = c.at {
+            let (from, mut at) = (heap.len(), self.level(heap, c.level).last);
+            while at != NONE {
+                heap.push(heap[at as usize + 1]);
+                at = heap[at as usize];
+            }
+            heap[from..].sort_unstable();
+        }
+    }
+
     /// The text of `c`, a string or a name, when it has ended after `more` characters as one that
     /// the state does not tell from others.
     pub(crate) fn unknown(&self, c: &Cursor, text: &Text, more: u32) -> Text {

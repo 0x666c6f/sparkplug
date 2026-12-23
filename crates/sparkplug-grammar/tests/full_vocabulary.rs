@@ -253,6 +253,26 @@ fn types_that_take_turns_cost_no_more_than_those_that_stand_together() {
     }
 }
 
+/// Inside a name, a mask asks of hundreds of texts whether the object has a name like that already. It does not go
+/// through all of the names for each.
+#[test]
+fn a_mask_goes_through_the_names_of_an_object_a_few_times() {
+    let (model, _alone) = alone();
+    let mut state = GrammarState::new(&Arc::new(Grammar::json_object(&GrammarOptions::complete())));
+    let names: String = (0..4000).map(|i| format!(r#""name{i}": 0, "#)).collect();
+    assert!(state.advance(format!("{{{names}").as_bytes()));
+    let before = state.checkpoint();
+    let mut mask = vec![0; model.index.words()];
+    // The first may become one of them with any token that ends it, and the second is longer than they are.
+    let [short, long] = [r#""nam"#, r#""a longer name"#].map(|name| {
+        state.rollback(&before);
+        assert!(state.advance(name.as_bytes()));
+        typical((0..9).map(|_| timed(|| model.index.mask(&mut state, &mut mask)).0).collect()).0
+    });
+    println!("{short:?} in a name that they may have, {long:?} in one that they have not");
+    assert!(short < 25 * long, "{short:?} in a name that they may have, {long:?} in one that they have not");
+}
+
 #[test]
 fn setting_up_takes_no_time_that_a_request_would_notice() {
     let (model, _alone) = alone();
