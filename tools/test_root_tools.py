@@ -810,10 +810,18 @@ class SpillAudit(Files):
         self.refused(audit, "--from", self.root / "nowhere.json", says="nowhere.json: No such file or directory")
 
     def test_a_tool_that_fails_ends_the_audit_with_what_it_said(self):
-        for compiler, says in (({"error": "a.cu(7): error: expected a ;"}, "a.cu(7): error: expected a ;"), ({"sleeps": 15}, "timed out after 1 seconds")):
-            with self.subTest(says), mock.patch.object(audit, "TIMEOUT_S", 1 if "sleeps" in compiler else audit.TIMEOUT_S):
-                status, out, err = self.audit("--fail-on-spill", self.source("a.cu", compiler, k_a={"threads": 256}))
-                self.assertEqual((status, out, says in err), (1, "", True), err)
+        says = "a.cu(7): error: expected a ;"
+        self.refused(audit, "--no-quiet", "--fail-on-spill", "--cuda", self.cuda, "--work", self.work, self.source("a.cu", {"error": says}, k_a={"threads": 256}), says=says)
+
+        # Only the compiler that sleeps has a short limit. Under one for all tools a slow machine ends `ptxas --version` first.
+        def limited(cmd, *args, **options):
+            return run_tool(cmd, *args, **{**options, "timeout": 0.1 if f"{self.cuda}/bin/nvcc" in cmd else options["timeout"]})
+
+        run_tool, sleeps = subprocess.run, self.source("a.cu", {"sleeps": 15}, k_a={"threads": 256})
+        with mock.patch.object(audit.subprocess, "run", limited):
+            status, out, err = self.audit("--fail-on-spill", sleeps)
+        self.assertEqual((status, out), (1, ""), err)
+        self.assertRegex(err, r"^\S+/bin/nvcc .*\n.* timed out after 0\.1 seconds")
         a = self.source("a.cu", k_a={"threads": 256, "constant": ""})
         self.refused(audit, "--no-quiet", "--cuda", self.cuda, "--work", self.work, a, says="cuobjdump -res-usage printed no value for k_a: CONSTANT[0]")
         self.refused(audit, "--no-quiet", "--cuda", self.root / "nowhere", "--work", self.work, a, says="nowhere/bin/ptxas")
