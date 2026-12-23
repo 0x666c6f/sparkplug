@@ -1,6 +1,9 @@
 //! Tensors of format 22 that are not what they say they are: damaged records, descriptors that contradict their shape,
 //! sizes that wrap. Each is refused with an error that says where it is wrong. What is not refused decodes to its own
-//! exponents, and nothing here panics.
+//! exponents, and nothing that a file can say makes the crate panic.
+use std::any::Any;
+use std::panic::catch_unwind;
+
 use sparkplug_core::layouts::{mxfp4_expert_decode, ExpertGeom};
 use sparkplug_core::weights::{TensorDesc, TensorFormat, TensorRole};
 use sparkplug_format::fixture::Rng;
@@ -57,8 +60,9 @@ fn mxfp4_desc(g: ExpertGeom, experts: u32) -> TensorDesc {
     d
 }
 
+/// The bits of every weight, and the same ones for every NaN: which of them a product is, Rust leaves open.
 fn bits(w: &(Vec<f32>, Vec<f32>)) -> [Vec<u32>; 2] {
-    [&w.0, &w.1].map(|v| v.iter().map(|x| x.to_bits()).collect())
+    [&w.0, &w.1].map(|v| v.iter().map(|x| if x.is_nan() { f32::NAN.to_bits() } else { x.to_bits() }).collect())
 }
 
 #[test]
@@ -184,9 +188,10 @@ fn a_field_that_is_not_the_one_of_the_shape_is_named() {
     let from = mxfp4_desc(SLIM, 1);
     let (to, s2_bytes, _) = transcode(&from, &bytes).unwrap();
     type Change = fn(&mut TensorDesc);
-    let changes: [(&str, Change); 10] = [
+    let changes: [(&str, Change); 12] = [
         ("format", |d| d.format = TensorFormat::W25Q2 as u16),
         ("rank", |d| d.rank = 4),
+        ("shape[3]", |d| d.shape[3] = 1),
         ("stride_bytes", |d| d.stride_bytes += 4096),
         ("bytes", |d| d.bytes -= 1),
         ("sub_offsets[0]", |d| d.sub_offsets[0] = 128),
@@ -195,6 +200,7 @@ fn a_field_that_is_not_the_one_of_the_shape_is_named() {
         ("sub_offsets[3]", |d| d.sub_offsets[3] += 1 << 32),
         ("aux", |d| d.aux ^= 4096),
         ("group", |d| d.group = 64),
+        ("tile_rows", |d| d.tile_rows = 16),
     ];
     for (name, change) in changes {
         let (mut from, mut to) = (from.clone(), to.clone());
@@ -276,7 +282,70 @@ fn bytes_of_another_size_are_refused_and_so_is_a_layout_of_none() {
             let mut out = Vec::new();
             assert!(encode_record(&lay, bytes, &mut out).is_err() && out.is_empty(), "{lay:?}");
         }
+        // The decoders have no error to return. Unchecked, they give the exponents of other rows, or ask for so many bytes
+        // that the process ends, which no caller can catch.
+        let why = |e: Box<dyn Any + Send>| e.downcast::<String>().unwrap();
+        for refused in [catch_unwind(|| drop(decode_exponents(&lay, &record))), catch_unwind(|| drop(expert_decode(&lay, &record)))] {
+            let why = why(refused.expect_err("a layout of none"));
+            assert!(why.starts_with("invalid artifact: ") && why.contains("MXFP4"), "{lay:?}: {why}");
+        }
     }
+}
+
+/// In the order of the check: W1 by its rows, then W2 by its rows, of each the base and then the deltas, then the zeros.
+#[test]
+fn of_two_damaged_places_the_first_is_named() {
+    let mut rng = Rng::new(8);
+    let (lay, record) = packed(SLIM, &mxfp4(&mut rng, SLIM));
+    let [words, bases, deltas, end] = [lay.s1_words, lay.s2_bases, lay.s2_deltas, lay.s2_end].map(|v| v as usize);
+    let fault = |places: &[usize]| {
+        let mut record = record.clone();
+        places.iter().for_each(|&at| record[at] ^= 0x10);
+        let d = TensorDesc { format: FORMAT_ID, stride_bytes: lay.record_bytes, bytes: lay.record_bytes, aux: lay.s1_words, ..mxfp4_desc(SLIM, 1) };
+        S2Tensor::open(&d, &record).unwrap().verify().unwrap_err()
+    };
+    let rank = |at: usize| match at {
+        _ if at < bases => (0, (at - words) / 8, 0),
+        _ if at < deltas => (1, at - bases, 0),
+        _ if at < end => (1, (at - deltas) / 32, 1 + (at - deltas) % 32),
+        _ => (2, at, 0),
+    };
+    let place = |rng: &mut Rng| match rng.next_u64() % 4 {
+        0 => words + below(rng, bases - words),
+        1 => bases + below(rng, deltas - bases),
+        2 => deltas + below(rng, end - deltas),
+        _ => end + below(rng, record.len() - end),
+    };
+    for i in 0..600 {
+        // Anywhere, or both close together: then they are often in one row.
+        let a = place(&mut rng);
+        let b = if i % 2 == 0 { place(&mut rng) } else { (a + 1 + below(&mut rng, 40)).min(record.len() - 1) };
+        // Two bytes of one word are one fault.
+        if rank(a) != rank(b) {
+            assert_eq!(fault(&[a, b]), fault(&[if rank(a) < rank(b) { a } else { b }]), "bytes {a} and {b}");
+        }
+    }
+}
+
+/// Nothing is wrong with a tensor that has no expert.
+#[test]
+fn a_tensor_without_experts_is_an_empty_one() {
+    let from = mxfp4_desc(SLIM, 0);
+    let (to, bytes, stats) = transcode(&from, &[]).unwrap();
+    assert_eq!((to.bytes, to.stride_bytes, bytes.len(), stats), (0, Layout::new(SLIM).record_bytes, 0, PackStats::default()));
+    let t = S2Tensor::open(&to, &bytes).unwrap();
+    assert_eq!((t.experts(), t.verify()), (0, Ok(PackStats::default())));
+    assert_eq!(to_mxfp4(&to, &bytes), Ok((from, vec![], PackStats::default())));
+    assert_eq!(S2Tensor::open(&to, &[0]).map(|_| ()), Err(S2Error::Size { got: 1, want: 0 }));
+}
+
+#[test]
+#[should_panic(expected = "expert 2 of 2")]
+fn an_expert_that_the_tensor_does_not_have_is_asked_for_in_vain() {
+    let mut rng = Rng::new(9);
+    let experts = [mxfp4(&mut rng, SLIM), mxfp4(&mut rng, SLIM)].concat();
+    let (d, bytes, _) = transcode(&mxfp4_desc(SLIM, 2), &experts).unwrap();
+    let _ = S2Tensor::open(&d, &bytes).unwrap().record(2);
 }
 
 /// Nobody has to ask for a check first: bytes that were never a record still have exponents, and a debug build has the
@@ -291,10 +360,28 @@ fn bytes_that_are_no_record_decode_without_a_panic() {
     let got = decode_exponents(&lay, &record);
     assert_eq!((got.1[0], got.1[128]), (0, 1), "253 + 3 and 254 + 3");
     assert!(got == SLIM.mxfp4_s2_exponents(&record));
-    // No row of this geometry has a packed form, so no region can say anything about it.
-    let lay = Layout::new(WIDE);
-    let record = random(&mut rng, lay.record_bytes as usize);
-    assert!(decode_exponents(&lay, &record) == planes(WIDE, &record));
+    // A matrix whose rows have no packed form is read from its plane: no region can say anything about it. (The reference
+    // does not look at the number of blocks, and need not: only a damaged record says that such a row is packed.)
+    for (n_mid, k_lat) in [(64, 32), (64, 800), (4064, 768), (4096, 768), (4096, 800), (4128, 736), (WIDE.n_mid, WIDE.k_lat)] {
+        let g = ExpertGeom { n_mid, k_lat };
+        let lay = Layout::new(g);
+        let record = random(&mut rng, lay.record_bytes as usize);
+        let ((e1, e2), (s1, s2)) = (decode_exponents(&lay, &record), planes(g, &record));
+        let reference = || g.mxfp4_s2_exponents(&record);
+        assert!(e1 == if k_lat <= 768 { reference().0 } else { s1 }, "W1 of {g:?}");
+        assert!(e2 == if n_mid == 4096 { reference().1 } else { s2 }, "W2 of {g:?}");
+    }
+}
+
+/// The padding is not needed to decode a record, and the rest of it is, to the last byte.
+#[test]
+fn a_record_decodes_up_to_the_end_of_its_region_and_not_a_byte_shorter() {
+    let mut rng = Rng::new(10);
+    let (lay, record) = packed(SLIM, &mxfp4(&mut rng, SLIM));
+    let end = lay.s2_end as usize;
+    assert!(end < record.len() && decode_exponents(&lay, &record[..end]) == decode_exponents(&lay, &record));
+    let why = catch_unwind(|| decode_exponents(&lay, &record[..end - 1])).unwrap_err();
+    assert_eq!(*why.downcast::<String>().unwrap(), format!("{} bytes are no MXFP4_S2 record of [4096, 64], which has {}", end - 1, record.len()));
 }
 
 #[test]

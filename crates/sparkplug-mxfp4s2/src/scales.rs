@@ -34,11 +34,18 @@ pub const W2_LANES: usize = 32;
 /// The W2 fallback base byte.
 pub const W2_FALLBACK: u8 = 0xFF;
 
-/// `(min, max)` of a row's exponents; `None` for an empty row.
+/// `(min, max)` of a row's exponents; `None` for an empty row. One pass, over the bytes and not over references to them:
+/// that is a loop the compiler vectorizes, and it is most of what packing costs.
 pub fn min_max(s: &[u8]) -> Option<(u8, u8)> {
-    let mn = *s.iter().min()?;
-    let mx = *s.iter().max()?;
-    Some((mn, mx))
+    let first = *s.first()?;
+    Some(s.iter().fold((first, first), |(mn, mx), &e| (mn.min(e), mx.max(e))))
+}
+
+/// Eight deltas, a byte each, in two bits each: byte `i` goes to bits `2i` and `2i + 1`.
+fn squeeze(x: u64) -> u64 {
+    let x = (x | x >> 6) & 0x000F_000F_000F_000F;
+    let x = (x | x >> 12) & 0x0000_00FF_0000_00FF;
+    (x | x >> 24) & 0xFFFF
 }
 
 /// The W1 word of one row of `S1` (`k_lat / 32` exponents).
@@ -50,7 +57,13 @@ pub fn pack_w1_row(s: &[u8]) -> u64 {
     if mx - mn > MAX_SPAN {
         return W1_FALLBACK;
     }
-    s.iter().enumerate().fold(mn as u64, |w, (b, &e)| w | ((e - mn) as u64) << (8 + 2 * b))
+    // Eight blocks at a time. None is less than `mn`, so no byte of their difference borrows from the next one. A block
+    // that the row does not have gets the delta 0.
+    let mut row = [mn; W1_MAX_BLOCKS];
+    row[..s.len()].copy_from_slice(s);
+    let least = u64::from_le_bytes([mn; 8]);
+    let deltas = row.chunks_exact(8).rev().fold(0, |w, e| w << 16 | squeeze(u64::from_le_bytes(e.try_into().unwrap()) - least));
+    deltas << 8 | mn as u64
 }
 
 /// Whether a W1 word sends its row to the original exponents.
@@ -61,9 +74,13 @@ pub fn w1_is_fallback(word: u64) -> bool {
 
 /// Exponent of block `blk` of a row: from the word, or from `original_row` (the row of `S1`) when
 /// the word is a fallback — the only case that reads `original_row`.
+///
+/// # Panics
+/// If there is no such block: a word has [`W1_MAX_BLOCKS`].
 #[inline]
 pub fn w1_exponent(word: u64, original_row: &[u8], blk: usize) -> u8 {
     if !w1_is_fallback(word) {
+        assert!(blk < W1_MAX_BLOCKS, "block {blk} of a word of {W1_MAX_BLOCKS}");
         ((word & 0xFF) + ((word >> (8 + 2 * blk)) & 3)) as u8
     } else {
         original_row[blk]
@@ -88,9 +105,13 @@ pub fn pack_w2_row(s: &[u8]) -> (u8, [u8; W2_LANES]) {
 
 /// Exponent of block `blk` of a W2 row (`base`, `deltas`), or of `original_row` on fallback. No row packs to a sum above
 /// 255; in a damaged one it wraps, as in [`w1_exponent`].
+///
+/// # Panics
+/// If there is no such block: a packed row has [`W2_BLOCKS`].
 #[inline]
 pub fn w2_exponent(base: u8, deltas: &[u8], original_row: &[u8], blk: usize) -> u8 {
     if base != W2_FALLBACK {
+        assert!(blk < W2_BLOCKS, "block {blk} of a row of {W2_BLOCKS}");
         let (lane, iter) = (blk % W2_LANES, blk / W2_LANES);
         base.wrapping_add((deltas[lane] >> (2 * iter)) & 3)
     } else {
@@ -150,6 +171,14 @@ mod tests {
         let (b, d) = pack_w2_row(&top);
         assert_eq!(b, 0xFE);
         assert_eq!(w2_exponent(b, &d, &[], 5), 0xFF);
+    }
+
+    #[test]
+    fn eight_deltas_are_squeezed_into_two_bits_each_whatever_they_are() {
+        for bits in 0..1u64 << 16 {
+            let deltas: [u8; 8] = std::array::from_fn(|i| (bits >> (2 * i)) as u8 & 3);
+            assert_eq!(squeeze(u64::from_le_bytes(deltas)), bits);
+        }
     }
 
     #[test]
