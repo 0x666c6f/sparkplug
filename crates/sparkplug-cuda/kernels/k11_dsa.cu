@@ -1192,12 +1192,15 @@ __global__ void __launch_bounds__(256) k_smqa_merge(SmqaP p) {
   }
 }
 
+constexpr uint32_t kSlotLayers = sizeof(SpkSlotView::kv_rows) / sizeof(void*); /* KV layers a slot has pointers for */
+
 }  // namespace
 
 extern "C" SpkStatus spk_k_dsa_index(SpkRt* rt, const SpkDsaIndexArgs* a) {
   SPK_ARGS(rt, a, "K11");
   SPK_REQUIRE(rt, a->slot, "K11: DSA needs the active-slot record");
   SPK_REQUIRE(rt, a->rows > 0 && a->head_dim > 0 && a->idx_dim > 0 && a->idx_heads > 0, "K11: empty geometry");
+  SPK_REQUIRE(rt, a->kv_layer < kSlotLayers, "K11: KV layer %u; a slot has %u", a->kv_layer, kSlotLayers);
   const bool commit = a->row_sel == SPK_ROWS_COMMIT, batch = a->entry_rows != 0;
   SPK_REQUIRE(rt, !(commit || a->from_ctl) || a->ctl, "K11: null ctl");
   if (batch) {
@@ -1205,7 +1208,7 @@ extern "C" SpkStatus spk_k_dsa_index(SpkRt* rt, const SpkDsaIndexArgs* a) {
                 "K11: %u rows are not up to %u whole entries of %u", a->rows, (uint32_t)SPK_MAX_ENTRIES, a->entry_rows);
     SPK_REQUIRE(rt, !(a->ops & SPK_DSA_TOPK) || a->rows <= a->scores_rows, "K11: the scores scratch holds %u rows, the batch has %u", a->scores_rows, a->rows);
   }
-  if (a->head_dim > kMaxHeadDim || a->head_dim % 4u != 0 || a->idx_dim % 4u != 0 || a->idx_heads > kMaxIdxHeads || a->idx_dim + a->idx_heads > kMaxIdx)
+  if (a->head_dim > kMaxHeadDim || a->head_dim % 4u != 0 || a->idx_dim % 4u != 0 || a->idx_heads > kMaxIdxHeads || a->idx_dim > kMaxIdx - a->idx_heads)
     return spk_fail(rt, SPK_E_UNSUPPORTED, "K11: head_dim %u, idx_dim %u or idx_heads %u is outside what the kernel handles", a->head_dim, a->idx_dim, a->idx_heads);
   DsaP p = {};
   p.qkv = (const uint16_t*)a->qkv;
@@ -1251,6 +1254,7 @@ extern "C" SpkStatus spk_k_dsa_index(SpkRt* rt, const SpkDsaIndexArgs* a) {
     if (a->wk_wp.format != SPK_FMT_RAW_BF16) return spk_fail(rt, SPK_E_UNSUPPORTED, "K11: wk_wp format %u (the kernel reads RAW_BF16)", a->wk_wp.format);
     SPK_REQUIRE(rt, a->wk_wp.n == a->idx_dim + a->idx_heads && p.d > 0, "K11: wk_wp must have idx_dim + idx_heads rows");
     SPK_REQUIRE(rt, p.qkv && p.x && p.wkp && p.q_norm && p.k_norm && p.head_w && p.x_ln, "K11: append: null buffer");
+    SPK_REQUIRE(rt, (((uintptr_t)p.x | (uintptr_t)p.wkp) & 3u) == 0, "K11: x and wk_wp must be 4-byte aligned");
     if (p.d % 64u != 0) return spk_fail(rt, SPK_E_UNSUPPORTED, "K11: d_model %u is not a multiple of 64 (the indexer projection reads whole lines)", p.d);
     /* The projection's outputs pass through the scores scratch, as many rows at a time as it holds. */
     const uint32_t nout = a->idx_dim + a->idx_heads;
@@ -1297,6 +1301,7 @@ extern "C" SpkStatus spk_k_smqa_attend(SpkRt* rt, const SpkSmqaArgs* a) {
   SPK_ARGS(rt, a, "K12");
   SPK_REQUIRE(rt, a->slot, "K12: SMQA needs the active-slot record");
   SPK_REQUIRE(rt, a->rows > 0 && a->heads > 0 && a->head_dim > 0 && a->topk > 0 && a->qkv && a->sel && a->out, "K12: empty geometry or null buffer");
+  SPK_REQUIRE(rt, a->kv_layer < kSlotLayers, "K12: KV layer %u; a slot has %u", a->kv_layer, kSlotLayers);
   const bool commit = a->row_sel == SPK_ROWS_COMMIT;
   SPK_REQUIRE(rt, !commit || a->ctl, "K12: null ctl");
   SPK_REQUIRE(rt, a->entry_rows == 0 || (!commit && a->rows % a->entry_rows == 0), "K12: %u rows are not whole entries of %u", a->rows, a->entry_rows);
@@ -1339,6 +1344,8 @@ extern "C" SpkStatus spk_k_smqa_attend(SpkRt* rt, const SpkSmqaArgs* a) {
   p.nblk = nblk;
   p.cpb = cpb;
   if (a->head_dim % 32u == 0) {
+    SPK_REQUIRE(rt, (((uintptr_t)p.qkv | (uintptr_t)p.parts) & 7u) == 0 && ((uintptr_t)p.out & 3u) == 0,
+                "K12: qkv and parts must be 8-byte aligned, out 4-byte aligned");
     const size_t shared = ((size_t)kChunk * (kvb / 4u) + 2u * kSmqaHeads * kChunk + (size_t)ng * kSmqaHeads * kPaStride + kChunk + 3u * kSmqaHeads + 2u) * 4u;
     spk_launch(rt, k_smqa_tc, dim3(rows, nblk), 256, shared, p);
   } else {

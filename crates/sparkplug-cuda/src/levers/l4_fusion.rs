@@ -48,11 +48,15 @@ fn dsa_projection(a: &SpkDsaIndexArgs, l: &SpkLinearArgs) -> bool {
     a.ops == SPK_DSA_APPEND && l.x == a.x_ln && l.y == a.q_idx && l.rows == a.rows && l.row_sel == a.row_sel
 }
 
-/// The top-k of the same mixer on the same buffers as the append.
+/// The top-k of the same mixer on the same buffers as the append: equal in all but `ops`, since the
+/// fused call carries the append's arguments for both.
 fn dsa_same_mixer(a: &SpkDsaIndexArgs, b: &SpkDsaIndexArgs) -> bool {
     b.ops == SPK_DSA_TOPK
         && (a.qkv, a.x, a.q_idx, a.head_w, a.x_ln, a.sel, a.ctl, a.slot) == (b.qkv, b.x, b.q_idx, b.head_w, b.x_ln, b.sel, b.ctl, b.slot)
         && (a.rows, a.kv_layer, a.topk, a.from_ctl, a.row_sel, a.start_position) == (b.rows, b.kv_layer, b.topk, b.from_ctl, b.row_sel, b.start_position)
+        && (a.wk_wp, a.q_norm, a.k_norm, a.q_heads, a.head_dim, a.idx_heads, a.idx_dim)
+            == (b.wk_wp, b.q_norm, b.k_norm, b.q_heads, b.head_dim, b.idx_heads, b.idx_dim)
+        && (a.scores, a.scores_stride, a.scores_rows, a.entry_rows) == (b.scores, b.scores_stride, b.scores_rows, b.entry_rows)
 }
 
 /// Experts that end with their reduction and norm into `out` (not the sparse-W2 copy of L2,
@@ -192,8 +196,40 @@ mod tests {
             Fusion::Complete(M2Call::DsaSelect(args, _)) => assert_eq!(args.ops, SPK_DSA_APPEND | SPK_DSA_TOPK),
             other => panic!("{other:?}"),
         }
-        let other_mixer = SpkDsaIndexArgs { kv_layer: 4, ..b };
-        assert!(matches!(classify(&[OwnedCall::DsaIndex(a), OwnedCall::LinearDecode(wq), OwnedCall::DsaIndex(other_mixer)]), Fusion::None));
+        // The fused call has the append's arguments alone, so a top-k with any other is not part of it.
+        let others: [fn(&mut SpkDsaIndexArgs); 25] = [
+            |b| b.qkv += 1,
+            |b| b.x += 1,
+            |b| b.q_idx += 1,
+            |b| b.wk_wp.dev += 1,
+            |b| b.q_norm += 1,
+            |b| b.k_norm += 1,
+            |b| b.head_w += 1,
+            |b| b.x_ln += 1,
+            |b| b.sel += 1,
+            |b| b.ctl += 1,
+            |b| b.slot += 1,
+            |b| b.start_position += 1,
+            |b| b.rows += 1,
+            |b| b.kv_layer += 1,
+            |b| b.topk += 1,
+            |b| b.from_ctl += 1,
+            |b| b.row_sel += 1,
+            |b| b.q_heads += 1,
+            |b| b.head_dim += 1,
+            |b| b.idx_heads += 1,
+            |b| b.idx_dim += 1,
+            |b| b.scores += 1,
+            |b| b.scores_stride += 1,
+            |b| b.scores_rows += 1,
+            |b| b.entry_rows += 1,
+        ];
+        for (i, change) in others.iter().enumerate() {
+            let mut other = b;
+            change(&mut other);
+            let run = [OwnedCall::DsaIndex(a), OwnedCall::LinearDecode(wq), OwnedCall::DsaIndex(other)];
+            assert!(matches!(classify(&run), Fusion::None), "change {i}: {other:?}");
+        }
         assert!(matches!(classify(&[OwnedCall::DsaIndex(b)]), Fusion::None), "a top-k alone starts nothing");
 
         let e = SpkExpertArgs { out: 0x300, rows: 1, ..Default::default() };

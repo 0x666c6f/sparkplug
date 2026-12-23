@@ -211,6 +211,8 @@ def starts(o, unit):
     states, over = set(), threading.Event()
 
     def watch():
+        # Only the main thread takes signals: one that this thread took would not end the wait for systemd-run.
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
         while not over.wait(0.02):
             states.add(unit.state())
 

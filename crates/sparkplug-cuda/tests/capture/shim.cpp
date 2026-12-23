@@ -5,6 +5,10 @@ extern "C" void fail_next_end() { fail_end = true; }
 extern "C" void fail_next_instantiate() { fail_instantiate = true; }
 extern "C" void fail_next_record() { fail_record = true; }
 extern "C" void fail_next_wait() { fail_wait = true; }
+extern "C" void fail_next_graph() { fail_graph = true; }
+extern "C" void fail_next_sync() { fail_sync = true; }
+extern "C" void fail_malloc_in(int calls) { malloc_fails_in = calls; }
+extern "C" void trace_kernels(SpkRt* rt) { rt->tracing = 1; }
 /* The oldest of what the streams were given; false if there is none left. */
 extern "C" bool next_op(StreamOp* out) {
   if (stream_ops.empty()) return false;
@@ -14,6 +18,7 @@ extern "C" bool next_op(StreamOp* out) {
 }
 extern "C" int capture_ends() { return ends; }
 extern "C" int live_handles() { return handles; }
+extern "C" int live_objects() { return made; }
 extern "C" bool clean_runtime(const SpkRt* rt) {
   return !capturing && !bad_sync && !last_error && (!rt || (!rt->capturing && !rt->lane && !rt->forked && !rt->room));
 }
@@ -25,6 +30,7 @@ extern "C" void watch_drop(const SpkRt* rt) { dropping = rt; }
 int cudaStreamSynchronize(int s) {
   if (capturing || (dropping && !clean_runtime(dropping))) ++bad_sync;
   dropping = nullptr;
+  if (std::exchange(fail_sync, false)) return failed(cudaErrorInvalidValue);
   return give(OpSync, s);
 }
 

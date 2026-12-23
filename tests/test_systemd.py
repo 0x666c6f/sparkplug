@@ -18,6 +18,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from pathlib import Path
@@ -452,6 +453,22 @@ class Trial(TrialCase):
         ends = [line.split()[2] for line in read(calls).splitlines() if line.startswith("systemctl") and " show" not in line]
         self.assertEqual(ends, ["kill", "stop", "reset-failed"])
         self.assertEqual(list(self.directory.glob("sparkplug-unit-*")), [])
+
+    def test_only_the_main_thread_takes_signals(self):
+        # The kernel chooses which thread gets a signal, so the test above sees a wrong choice only now and then. Here the other
+        # thread says what it leaves to the main one.
+        blocked, asked = set(), threading.Event()
+
+        def state():
+            blocked.update(signal.pthread_sigmask(signal.SIG_BLOCK, ()))
+            asked.set()
+            return "activating"
+
+        # It has started once the other thread has asked for its state, and is never ready.
+        stand_in = types.SimpleNamespace(state=state, start=lambda: asked.wait(20), ready=lambda: False, said="")
+        with self.assertRaisesRegex(AssertionError, "^started: True, ready: False"):
+            load(self.SCRIPT, "try_signals").starts(None, stand_in)
+        self.assertLessEqual({signal.SIGINT, signal.SIGTERM, signal.SIGHUP}, blocked)
 
 
 class TrialServer(TrialCase):

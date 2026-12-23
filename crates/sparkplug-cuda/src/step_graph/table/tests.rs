@@ -348,7 +348,8 @@ fn the_default_graph_must_capture_unless_eager_is_allowed() {
     r.toy.host_write.set(true);
     let err = r.graphs.startup(&mut r.be, &r.toy).unwrap_err();
     assert!(matches!(&err, GraphError::DefaultCapture { key, .. } if *key == r.graphs.policy().default_key()), "{err}");
-    assert!(err.to_string().contains("--allow-eager"));
+    assert!(err.to_string().contains("GraphPolicy::allow_eager"));
+    assert!(!err.to_string().contains("--allow-eager"));
     // The failed capture left the backend usable without retaining a partial graph.
     assert!(r.be.graph(GraphId(0)).is_none());
     r.toy.host_write.set(false);

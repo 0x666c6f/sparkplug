@@ -549,7 +549,9 @@ SpkStatus launch_prefill(SpkRt* rt, GdpP p, const char* fam) {
   /* A window: blocks of dv/parts rows per head (two such blocks share an SM), and the norm as
    * its own launch. */
   const uint32_t parts = 4u; /* 2: 7.7 ms per window of 5,961 tokens, 4: 6.2, 8: 6.4 (cp.async ring) */
-  const bool aligned = p.rech % 4u == 0 && p.ch % 2u == 0 && p.width % 2u == 0 && (p.dv / parts) % 2u == 0;
+  /* cp.async copies the records by 16 bytes and the gates by 4: a buffer that is not aligned for that takes k_gdp_scan. */
+  const bool aligned = p.rech % 4u == 0 && p.ch % 2u == 0 && p.width % 2u == 0 && (p.dv / parts) % 2u == 0 &&
+                       ((uintptr_t)p.rec & 15u) == 0 && ((uintptr_t)p.u & 3u) == 0;
   const uint32_t part_threads = (uint32_t)spk_up((uint64_t)(p.dv / parts) * p.tpr, 32);
   if (aligned && p.rows >= 16u && p.dv % parts == 0 && p.dv / parts <= 64u && p.nh <= kScanMaxNh && part_threads <= kScanThreads / 2u) {
     if (p.tpr == 16u)

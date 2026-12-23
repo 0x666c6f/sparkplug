@@ -142,7 +142,10 @@ impl Device {
         };
         let (mut host, mut dev) = (std::ptr::null_mut(), std::ptr::null_mut());
         // SAFETY: valid out pointers; `rt` is live.
-        self.check(unsafe { ffi::spk_rt_alloc(self.rt, bytes, mc, &mut host, &mut dev) }, "spk_rt_alloc")?;
+        self.check(unsafe { ffi::spk_rt_alloc(self.rt, bytes, mc, &mut host, &mut dev) }, "spk_rt_alloc").map_err(|e| match e {
+            BackendError::OutOfMemory(_) => BackendError::OutOfMemory(bytes),
+            e => e,
+        })?;
         if !host.is_null() {
             self.host_of.insert(dev as u64, (host as u64, bytes.max(1)));
             if self.host_visible && matches!(class, MemClass::Scratch | MemClass::Control) {
@@ -360,7 +363,8 @@ impl Device {
     /// The host address of `[dev, dev + len)` when it lies inside one host-visible allocation.
     pub fn host_range(&self, dev: Dev, len: u64) -> Option<*mut u8> {
         let (&base, &(host, bytes)) = self.host_of.range(..=dev).next_back()?;
-        (dev + len <= base + bytes).then(|| (host + (dev - base)) as *mut u8)
+        let at = dev - base;
+        (at <= bytes && len <= bytes - at).then(|| (host + at) as *mut u8)
     }
 
     /// Host write into backend memory, ordered after enqueued work.
@@ -404,9 +408,11 @@ impl Device {
     }
 
     pub fn release(&mut self, region: HostRegion) -> Result<(), BackendError> {
-        self.adopted.retain(|a| *a != region.addr);
         // SAFETY: the region was registered by `adopt` on this runtime.
-        self.check(unsafe { ffi::spk_rt_unregister(self.rt, region.addr as *mut c_void) }, "spk_rt_unregister")
+        self.check(unsafe { ffi::spk_rt_unregister(self.rt, region.addr as *mut c_void) }, "spk_rt_unregister")?;
+        // One that is still registered stays on the list, for the drop to try again.
+        self.adopted.retain(|a| *a != region.addr);
+        Ok(())
     }
 
     pub fn advise_read_mostly(&mut self, dev: Dev, bytes: u64) -> Result<(), BackendError> {

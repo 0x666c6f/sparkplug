@@ -104,7 +104,7 @@ extern "C" SpkStatus spk_k_eagle3_fuse(SpkRt* rt, const SpkLinearArgs* a) {
     const bool int4 = w.format == SPK_FMT_INT4G32_T16;
     const uint32_t groups = w.k / 32;
     const uint64_t stride = spk_up(groups * (int4 ? 296u : 528u), 128);
-    SPK_REQUIRE(rt, (int4 || w.format == SPK_FMT_MXFP8_T16) && w.n % 16 == 0 && w.k % 32 == 0 &&
+    SPK_REQUIRE(rt, (int4 || w.format == SPK_FMT_MXFP8_T16) && w.n % 16 == 0 && w.k % 32 == 0 && ((uintptr_t)w.dev & 7u) == 0 &&
                 w.stride_bytes == stride && w.bytes == w.n / 16 * stride, "EAGLE-3 fusion: invalid tiled matrix");
     spk_launch(rt, int4 ? k_fc_group<W_INT4> : k_fc_group<W_MXFP8>, dim3(w.n / 16, a->rows), 256, groups * 16 * sizeof(float), *a);
   }
