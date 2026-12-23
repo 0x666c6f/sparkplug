@@ -144,3 +144,23 @@ fn the_value_of_a_header_is_not_logged() {
     assert_eq!(lines_about(&c.address).len(), 3, "{}", text());
     assert!(!text().contains("letmein"), "{}", text());
 }
+
+/// A collector that refuses a key may say which one it was. What it says is logged, but for the key.
+#[test]
+fn a_key_that_the_collector_repeats_is_not_logged() {
+    let c = Collector::start(|n| match n {
+        0 => answer("503 Service Unavailable", "Retry-After: 0\r\n", "Bearer opensesame has too many requests"),
+        1 => answer("401 Unauthorized", "", "{\"message\":\"invalid key: opensesame\"}"),
+        2 => answer("307 Temporary Redirect", "Location: https://collector/v1/traces?key=opensesame\r\n", ""),
+        // The log takes 300 characters of an answer, and these end in the middle of the key.
+        3 => answer("403 Forbidden", "", &format!("{}opensesame", "x".repeat(295))),
+        _ => answer("200 OK", "", "{\"partialSuccess\":{\"errorMessage\":\"opensesame expires today\"}}"),
+    });
+    let mut cfg = config(&c.address);
+    cfg.headers.insert("authorization", "Bearer opensesame").unwrap();
+    export(cfg, 4);
+    let lines = lines_about(&c.address);
+    assert_eq!(lines.len(), 5, "{lines:#?}");
+    assert!(lines.iter().all(|l| !l.contains("opens")), "{lines:#?}");
+    assert!(lines[1].contains("invalid key: ") && lines[2].contains("points to https://collector/v1/traces?key="), "the rest is there: {lines:#?}");
+}

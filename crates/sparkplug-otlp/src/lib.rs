@@ -11,6 +11,8 @@
 //!
 //! **Nor does it cost the collector its rest.** After a failure the exporter waits, whichever traces
 //! are next: for as long as the collector says, or about 1 s and twice as long each time, up to 30 s.
+//! What has piled up goes out in few requests, which begin small and grow as long as they are taken.
+//! So a collector that is slow to answer does not fall behind, and one that is back is not overrun.
 //!
 //! ```no_run
 //! # use std::{sync::Arc, time::Duration};
@@ -169,11 +171,16 @@ pub(crate) fn from_now(after: Duration) -> Instant {
     now.checked_add(after).unwrap_or(now + Duration::from_secs(365 * 86_400))
 }
 
-/// Finished traces in one request to the collector.
+/// Traces that finished within one interval.
 struct Batch {
-    body: String,
+    /// Their spans as they stand in a request, separated by commas.
+    json: String,
     spans: u64,
     made: Instant,
+}
+
+fn spans(batches: &[Batch]) -> u64 {
+    batches.iter().map(|b| b.spans).sum()
 }
 
 /// What waits for the sender.
@@ -187,7 +194,7 @@ struct Queue {
 struct Waiting {
     batches: VecDeque<Batch>,
     bytes: usize,
-    /// Spans of the batch that the sender is busy with.
+    /// Spans of the batches that the sender is busy with.
     in_hand: u64,
     /// The exporter stops, and nothing may be sent after this time.
     until: Option<Instant>,
@@ -208,12 +215,12 @@ impl Queue {
     fn push(&self, b: Batch) -> u64 {
         let mut w = self.lock();
         let mut dropped = 0;
-        while w.bytes + b.body.len() > self.capacity {
+        while w.bytes + b.json.len() > self.capacity {
             let Some(old) = w.batches.pop_front() else { break };
-            w.bytes -= old.body.len();
+            w.bytes -= old.json.len();
             dropped += old.spans;
         }
-        w.bytes += b.body.len();
+        w.bytes += b.json.len();
         w.batches.push_back(b);
         self.changed.notify_all();
         dropped
@@ -235,27 +242,43 @@ impl Queue {
         self.changed.notify_all();
     }
 
-    /// The oldest batch, once there is one; `None` when there is none and will not be. Whoever asks has
-    /// dealt with the one before.
-    fn pop(&self) -> Option<Batch> {
+    /// The oldest batch, once there is one, and the next ones as long as `room` bytes hold them all;
+    /// `None` when there is none and will not be. Whoever asks has dealt with those before.
+    fn pop(&self, room: usize) -> Option<Vec<Batch>> {
         let mut w = self.lock();
         w.in_hand = 0;
-        loop {
-            if let Some(b) = w.batches.pop_front() {
-                w.bytes -= b.body.len();
-                w.in_hand = b.spans;
-                return Some(b);
-            }
+        while w.batches.is_empty() {
             if w.complete {
                 return None;
             }
             w = self.changed.wait(w).unwrap_or_else(|e| e.into_inner());
         }
+        let mut left = room;
+        let fits = |b: &&Batch| {
+            let fits = b.json.len() <= left;
+            left = left.saturating_sub(b.json.len() + 1); // the comma behind it
+            fits
+        };
+        let n = w.batches.iter().take_while(fits).count().max(1);
+        let batches: Vec<Batch> = w.batches.drain(..n).collect();
+        w.bytes -= batches.iter().map(|b| b.json.len()).sum::<usize>();
+        w.in_hand = spans(&batches);
+        Some(batches)
+    }
+
+    /// Takes back what the last [`Queue::pop`] gave out.
+    fn put_back(&self, batches: Vec<Batch>) {
+        let mut w = self.lock();
+        w.in_hand = 0;
+        for b in batches.into_iter().rev() {
+            w.bytes += b.json.len();
+            w.batches.push_front(b);
+        }
     }
 
     /// Takes out all that is left, and what is still to come; returns its spans.
     fn drain(&self) -> u64 {
-        std::iter::from_fn(|| self.pop()).map(|b| b.spans).sum()
+        std::iter::from_fn(|| self.pop(usize::MAX)).map(|batches| spans(&batches)).sum()
     }
 
     /// The spans that have not been dealt with.
@@ -312,10 +335,7 @@ fn head(resource: &[(String, String)]) -> String {
 fn collect_all(mut traces: Traces, filler: &Filler, cfg: &ExporterConfig, count: &TraceExport, stop: &OnceLock<Instant>) {
     let head = head(&cfg.resource);
     let (mut spans, mut n, mut since) = (String::new(), 0, Instant::now());
-    let send = |spans: &str, n: u64| {
-        let body = format!("{head}{spans}{TAIL}");
-        count.drop_spans(filler.queue.push(Batch { body, spans: n, made: Instant::now() }));
-    };
+    let send = |spans: &str, n: u64| count.drop_spans(filler.queue.push(Batch { json: spans.into(), spans: n, made: Instant::now() }));
     loop {
         // Read first: what finished before `finish` was called is then collected below.
         let stop = stop.get();
@@ -425,30 +445,45 @@ impl Log<'_> {
 }
 
 /// Delivers the batches, the oldest first, until there are no more, or the time for them is over.
+///
+/// Batches that wait go out together, but none is refused or given up for the company it was in: if their
+/// request is not taken, for whatever reason, they are put back, and the oldest goes on alone.
 fn send_all(queue: &Queue, cfg: &ExporterConfig, count: &TraceExport) {
+    let head = head(&cfg.resource);
     let mut log = Log::new(&cfg.endpoint);
     let mut ids = Ids::default();
     // Before the next attempt, whichever batch it is for, and what that would be after one more failure.
     let (mut wait, mut delay) = (Duration::ZERO, DELAY.0);
-    while let Some(b) = queue.pop() {
+    // The room for several batches in the next request: none, except after a success. Then it is for twice
+    // as much, since all that waits at once may be more than gets through in one attempt.
+    let mut room = 0;
+    while let Some(batches) = queue.pop(std::mem::take(&mut room)) {
+        let json: Vec<&str> = batches.iter().map(|b| b.json.as_str()).collect();
+        let body = [head.as_str(), &json.join(","), TAIL].concat();
+        let spans = spans(&batches);
         let mut why = String::from("the exporter was stopped");
         loop {
             let mut go_on = queue.pause(std::mem::take(&mut wait));
             let mut asked = None;
             if go_on {
-                match http::post(&cfg.endpoint, &cfg.headers, &b.body, cfg.timeout, &|| queue.until()) {
+                match http::post(&cfg.endpoint, &cfg.headers, &body, cfg.timeout, &|| queue.until()) {
                     Answer::Taken { rejected, note } => {
-                        let rejected = rejected.min(b.spans);
-                        count.accept(b.spans - rejected);
+                        let rejected = rejected.min(spans);
+                        count.accept(spans - rejected);
                         count.reject(rejected);
                         log.takes(rejected, note.as_deref());
                         delay = DELAY.0;
+                        room = (2 * body.len()).min(BATCH_BYTES).saturating_sub(head.len() + TAIL.len());
                         break;
                     }
                     Answer::Refused { status, why } => {
-                        count.reject(b.spans);
-                        log.refuses(status, &why);
                         delay = DELAY.0;
+                        if batches.len() > 1 {
+                            queue.put_back(batches); // it may be their size, or one of them
+                            break;
+                        }
+                        count.reject(spans);
+                        log.refuses(status, &why);
                         break;
                     }
                     Answer::Later { why: said, after } => (why, asked) = (said, after),
@@ -459,7 +494,7 @@ fn send_all(queue: &Queue, cfg: &ExporterConfig, count: &TraceExport) {
                 count.fail();
             }
             if !go_on {
-                let lost = b.spans + queue.drain();
+                let lost = spans + queue.drain();
                 count.drop_spans(lost);
                 return log.lost(lost, &why);
             }
@@ -469,8 +504,12 @@ fn send_all(queue: &Queue, cfg: &ExporterConfig, count: &TraceExport) {
             let jitter = 0.5 + ids.next() as f64 / u64::MAX as f64;
             wait = asked.map_or(delay.mul_f64(jitter), |asked| asked.clamp(ASKED.0, ASKED.1));
             delay = (delay * 2).min(DELAY.1);
-            if b.made.elapsed() >= cfg.give_up {
-                count.drop_spans(b.spans);
+            if batches.len() > 1 {
+                queue.put_back(batches);
+                break;
+            }
+            if batches[0].made.elapsed() >= cfg.give_up {
+                count.drop_spans(spans);
                 break;
             }
         }
@@ -478,11 +517,20 @@ fn send_all(queue: &Queue, cfg: &ExporterConfig, count: &TraceExport) {
 }
 
 #[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use common::{answer, ok, Collector, Do};
 
     fn batch(spans: u64, bytes: usize) -> Batch {
-        Batch { body: "x".repeat(bytes), spans, made: Instant::now() }
+        Batch { json: "x".repeat(bytes), spans, made: Instant::now() }
+    }
+    /// The spans of each batch that goes into a request with so much room.
+    fn pop(q: &Queue, room: usize) -> Vec<u64> {
+        q.pop(room).unwrap().iter().map(|b| b.spans).collect()
     }
 
     #[test]
@@ -491,15 +539,28 @@ mod tests {
         let bytes = || q.lock().bytes;
         assert_eq!([(1, 40), (2, 40), (4, 40), (8, 90)].map(|(spans, bytes)| q.push(batch(spans, bytes))), [0, 0, 1, 6]);
         assert_eq!((q.push(batch(16, 1_000)), q.push(batch(32, 10))), (8, 16), "one that is too long has the queue to itself");
-        assert_eq!((bytes(), q.pop().unwrap().spans, bytes()), (10, 32, 0));
+        assert_eq!((bytes(), pop(&q, 0), bytes()), (10, vec![32], 0));
+    }
+
+    #[test]
+    fn batches_are_taken_together_as_far_as_there_is_room() {
+        let q = Queue::new(1_000);
+        let bytes = || q.lock().bytes;
+        assert_eq!([(1, 40), (2, 40), (4, 90), (8, 10), (16, 10)].map(|(spans, bytes)| q.push(batch(spans, bytes))), [0; 5]);
+        let both = q.pop(81).unwrap();
+        assert_eq!((spans(&both), q.left(), bytes()), (3, 31, 110), "the two, with a comma between them");
+        q.put_back(both);
+        assert_eq!((q.left(), bytes()), (31, 190), "as if they had never gone");
+        assert_eq!((pop(&q, 80), pop(&q, 0), pop(&q, 80)), (vec![1], vec![2], vec![4]), "the oldest goes, however long it is");
+        assert_eq!((pop(&q, usize::MAX), bytes()), (vec![8, 16], 0));
     }
 
     #[test]
     fn what_is_left_is_what_waits_and_what_the_sender_has() {
         let q = Queue::new(100);
         assert_eq!((q.left(), [1, 2, 4].map(|spans| q.push(batch(spans, 10)))), (0, [0; 3]));
-        assert_eq!((q.left(), q.pop().unwrap().spans, q.left()), (7, 1, 7), "it has not dealt with it yet");
-        assert_eq!((q.pop().unwrap().spans, q.left()), (2, 6), "but it has when it asks for the next");
+        assert_eq!((q.left(), pop(&q, 0), q.left()), (7, vec![1], 7), "it has not dealt with it yet");
+        assert_eq!((pop(&q, 0), q.left()), (vec![2], 6), "but it has when it asks for the next");
         q.close();
         assert_eq!((q.drain(), q.left()), (4, 0));
     }
@@ -553,8 +614,60 @@ mod tests {
             panic!("on purpose");
         });
         assert!(broken.join().is_err());
-        assert!(queue.pop().is_some() && queue.pause(Duration::ZERO), "what it left behind may still be sent");
-        assert!(queue.pop().is_none());
+        assert!(queue.pop(0).is_some() && queue.pause(Duration::ZERO), "what it left behind may still be sent");
+        assert!(queue.pop(0).is_none());
+    }
+
+    /// Has so many batches delivered that all wait from the beginning, each with a span that is its number, to a
+    /// collector that does `react`. The spans in each request, and how many were accepted, rejected and dropped.
+    fn deliver(batches: usize, give_up: Duration, react: impl FnMut(usize) -> Do + Send + 'static) -> (Vec<Vec<usize>>, [u64; 3]) {
+        let c = Collector::start(react);
+        let cfg = ExporterConfig { give_up, ..ExporterConfig::new(c.address.parse().unwrap()) };
+        let (queue, count) = (Queue::new(1 << 20), TraceExport::default());
+        for i in 0..batches {
+            queue.push(Batch { json: format!("{{\"name\":\"{i:010000}\"}}"), spans: 1, made: Instant::now() });
+        }
+        queue.close();
+        send_all(&queue, &cfg, &count);
+        let spans = |body: &str| {
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            let spans = body["resourceSpans"][0]["scopeSpans"][0]["spans"].as_array().unwrap().clone();
+            spans.iter().map(|s| s["name"].as_str().unwrap().parse().unwrap()).collect()
+        };
+        (c.posts().iter().map(|p| spans(&p.body)).collect(), [count.accepted(), count.rejected(), count.dropped()])
+    }
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn what_has_piled_up_goes_out_in_few_requests() {
+        let (requests, counts) = deliver(10, MINUTE, |_| ok());
+        assert_eq!(requests, [vec![0], vec![1, 2], vec![3, 4, 5, 6], vec![7, 8, 9]], "each at most twice as long as the one before");
+        assert_eq!(counts, [10, 0, 0]);
+    }
+
+    /// The longer a request, the sooner it is too long for a collector, and the more there is in it that may be
+    /// refused. Only what is refused by itself is lost.
+    #[test]
+    fn no_batch_is_refused_for_the_others_in_its_request() {
+        let (requests, counts) = deliver(9, MINUTE, |n| match n {
+            2 => answer("413 Content Too Large", "", ""),
+            3 => answer("400 Bad Request", "", ""),
+            _ => ok(),
+        });
+        assert_eq!(requests, [vec![0], vec![1, 2], vec![3, 4, 5, 6], vec![3], vec![4], vec![5, 6], vec![7, 8]]);
+        assert_eq!(counts, [8, 1, 0]);
+    }
+
+    /// While the collector is away the batches are given up one by one, as slowly as it is tried. The others are
+    /// there when it is back.
+    #[test]
+    fn an_outage_costs_one_batch_at_a_time() {
+        let (requests, counts) = deliver(10, Duration::ZERO, |n| match n {
+            2..=4 => answer("503 Service Unavailable", "Retry-After: 0\r\n", ""),
+            _ => ok(),
+        });
+        assert_eq!(requests, [vec![0], vec![1, 2], vec![3, 4, 5, 6], vec![3], vec![4], vec![5], vec![6, 7], vec![8, 9]]);
+        assert_eq!(counts, [8, 0, 2]);
     }
 
     #[test]

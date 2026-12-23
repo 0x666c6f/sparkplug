@@ -39,7 +39,7 @@ pub(crate) fn post(to: &Endpoint, headers: &Headers, body: &str, limit: Duration
     let mut answer = Vec::new();
     let r = exchange(to, headers, body, &Deadline { at: from_now(limit), stop }, &mut answer);
     let mut why = match (parse(&answer), r) {
-        (Some(reply), _) => return reply.meaning(),
+        (Some(reply), _) => return reply.meaning(headers),
         (None, _) if is_foreign(&answer) => "what answers there does not speak HTTP/1.1".into(),
         (None, Err(e)) if has_waited(&e) => format!("no answer within {:.1} s", begun.elapsed().min(limit).as_secs_f64()),
         (None, Err(e)) => e.to_string(),
@@ -87,6 +87,10 @@ fn exchange(to: &Endpoint, headers: &Headers, body: &str, deadline: &Deadline, a
     // A collector that refuses a request may answer before it has read all of it, and close: what
     // it said counts more than the write that failed.
     let received = receive(&mut s, deadline, answer);
+    if sent.is_err() && parse(answer).is_some_and(|r| r.is_success() && !r.complete) {
+        // It began to say yes before it had the whole request, which it never got.
+        answer.clear();
+    }
     sent.and(received)
 }
 
@@ -104,7 +108,8 @@ fn connect(addresses: &[SocketAddr], deadline: &Deadline) -> io::Result<TcpStrea
     Err(last)
 }
 
-/// Sends `bytes`, unless the collector stops reading and answers: then it does not want the rest.
+/// Sends `bytes`, unless the collector stops reading and says no: then it does not want the rest. One that
+/// says yes may still be reading.
 fn send(s: &mut TcpStream, mut bytes: &[u8], deadline: &Deadline, answer: &mut Vec<u8>) -> io::Result<()> {
     while !bytes.is_empty() {
         s.set_write_timeout(Some(deadline.left()?.min(WAIT)))?;
@@ -114,7 +119,7 @@ fn send(s: &mut TcpStream, mut bytes: &[u8], deadline: &Deadline, answer: &mut V
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) if has_waited(&e) => {
                 read(s, Duration::from_millis(1), answer)?;
-                if parse(answer).is_some() || is_enough(answer) {
+                if parse(answer).map_or(is_enough(answer), |r| !r.is_success()) {
                     return Ok(());
                 }
             }
@@ -239,16 +244,22 @@ fn find(b: &[u8], what: &[u8]) -> Option<usize> {
 }
 
 impl Reply<'_> {
-    fn meaning(self) -> Answer {
+    /// Whether it says yes. One that is too long is an error whatever its status.
+    fn is_success(&self) -> bool {
+        (200..300).contains(&self.status) && !self.too_long
+    }
+
+    /// The words in it are for the log, so the values of the `headers` that went with the request are not.
+    fn meaning(self, headers: &Headers) -> Answer {
         if self.too_long {
             // Whatever its status, the specification has this be an error that is not to be tried again.
             return Answer::Refused { status: self.status, why: format!("HTTP {}, and more of an answer than {} MiB", self.status, MAX_ANSWER >> 20) };
         }
-        let text = printable(&String::from_utf8_lossy(&self.body));
+        let text = printable(&headers.hide(&String::from_utf8_lossy(&self.body)));
         let mut why = format!("HTTP {}", self.status);
         // Traces are not sent on to where a redirect points: that is mostly the same address with TLS.
         if let Some(to) = field(&self.head, "location").filter(|_| (300..400).contains(&self.status)) {
-            why += &format!(", which points to {}", printable(to));
+            why += &format!(", which points to {}", printable(&headers.hide(to)));
         }
         if !text.is_empty() {
             why += &format!(": {text}");
@@ -337,7 +348,7 @@ mod tests {
     const LONG: Duration = Duration::from_secs(20);
 
     fn meaning(answer: &str) -> Option<Answer> {
-        parse(answer.as_bytes()).map(Reply::meaning)
+        parse(answer.as_bytes()).map(|r| r.meaning(&Headers::default()))
     }
     fn taken(rejected: u64, note: Option<&str>) -> Option<Answer> {
         Some(Answer::Taken { rejected, note: note.map(Into::into) })
@@ -423,6 +434,61 @@ mod tests {
         }
     }
 
+    /// A collector may say yes as soon as it has seen the head of a request, and read the rest of it at its
+    /// leisure. Only a no means that it does not want the rest.
+    #[test]
+    fn a_yes_before_the_end_of_a_request_does_not_cut_it_short() {
+        let body = "x".repeat(32 << 20) + "{}";
+        let head = "HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n";
+        let rest = "{\"partialSuccess\":{\"rejectedSpans\":\"5\"}}";
+        for (before, after) in [(head.into(), rest), (head.to_owned() + rest, "")] {
+            let (tell, told) = std::sync::mpsc::channel();
+            let (answer, took) = post_to(&body, LONG, &never, move |mut s| {
+                assert!(s.read(&mut [0u8; 1024]).unwrap() > 0);
+                s.write_all(before.as_bytes()).unwrap();
+                sleep(10 * WAIT);
+                let (mut got, mut buf) = (vec![], vec![0; 1 << 20]);
+                while !got.ends_with(b"x{}") {
+                    let n = s.read(&mut buf).unwrap();
+                    assert!(n > 0, "it ended after {} bytes", got.len());
+                    got.extend_from_slice(&buf[..n]);
+                }
+                s.write_all(after.as_bytes()).unwrap();
+                tell.send(()).unwrap();
+            });
+            assert!(told.recv_timeout(LONG).is_ok(), "it did not get all of it, with {after:?} to come: {answer:?} after {took:?}");
+            assert!(matches!(answer, Answer::Taken { rejected: 5, .. }), "{answer:?}");
+        }
+    }
+
+    /// A collector may close or fall silent before it has all of a request. What it has said to the end by then
+    /// counts, but a yes that it has only begun is none.
+    #[test]
+    fn a_yes_to_a_part_of_a_request_counts_only_if_it_is_whole() {
+        let closes = |_: TcpStream| sleep(3 * WAIT);
+        let stops_sending = |s: TcpStream| {
+            s.shutdown(Shutdown::Write).unwrap();
+            deaf(s);
+        };
+        let begun = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n";
+        for (said, then, want) in [
+            (begun, closes as fn(TcpStream), "Away"),
+            (begun, stops_sending, "Away"),
+            (begun, deaf, "Away"),
+            ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", closes, "Taken"),
+            // One that is going to be too long is an error whatever its status.
+            ("HTTP/1.1 200 OK\r\nContent-Length: 4194305\r\n\r\n", deaf, "Refused"),
+        ] {
+            let (answer, took) = post_to(&"x".repeat(32 << 20), Duration::from_secs(2), &never, move |mut s| {
+                let _ = s.read(&mut [0u8; 1024]);
+                s.write_all(said.as_bytes()).unwrap();
+                then(s);
+            });
+            assert!(format!("{answer:?}").starts_with(want), "not {want} after {said:?}: {answer:?}");
+            assert!(took < LONG / 4, "{took:?}");
+        }
+    }
+
     /// The specification's rule for an answer that is longer than a client takes: whatever its status, it
     /// is an error, and the request is not sent again.
     #[test]
@@ -430,7 +496,8 @@ mod tests {
         let endless = |head: &'static str, piece: Vec<u8>| {
             post_to("{}", LONG, &never, move |mut s| {
                 let _ = s.write_all(head.as_bytes());
-                while s.write_all(&piece).is_ok() {}
+                while !piece.is_empty() && s.write_all(&piece).is_ok() {}
+                sleep(LONG);
             })
         };
         let chunk = format!("4000\r\n{}\r\n", "x".repeat(0x4000)).into_bytes();
@@ -712,7 +779,7 @@ mod tests {
             x = x.wrapping_mul(0x2545_f491_4f6c_dd1d) | 1;
             let _ = meaning(&s);
             let cut = (x >> 20) as usize % (s.len() + 1);
-            let _ = parse(&s.as_bytes()[..cut]).map(Reply::meaning);
+            let _ = parse(&s.as_bytes()[..cut]).map(|r| r.meaning(&Headers::default()));
         }
     }
 }

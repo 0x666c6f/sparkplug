@@ -1,4 +1,5 @@
 //! Header fields that go with every request to the collector.
+use std::cmp::Reverse;
 use std::fmt::{self, Write as _};
 use std::str::FromStr;
 
@@ -27,7 +28,8 @@ const OWN: [&str; 14] = [
 /// name and a value do not count, and what a value cannot hold as it is, such as a comma, is
 /// percent-encoded. A name given twice has the last value.
 ///
-/// Values are secrets more often than not: `Debug` and the errors leave them out.
+/// Values are secrets more often than not: `Debug`, the errors and the log leave them out, the last also
+/// where the collector repeats them.
 ///
 /// ```
 /// let mut headers: sparkplug_otlp::Headers = "authorization=Bearer%20key,x-scope-orgid=tenant".parse()?;
@@ -67,6 +69,14 @@ impl Headers {
             let _ = write!(lines, "{name}: {value}\r\n");
             lines
         })
+    }
+
+    /// `text` without the words of the values, for the log: a collector that refuses a key may repeat it.
+    /// Words of up to three characters stay. They are no secret, and the text would be full of holes.
+    pub(crate) fn hide(&self, text: &str) -> String {
+        let mut words: Vec<&str> = self.0.iter().flat_map(|(_, value)| value.split_whitespace()).filter(|w| w.len() > 3).collect();
+        words.sort_by_key(|w| Reverse(w.len())); // one may be a part of another
+        words.iter().fold(text.into(), |text: String, word| text.replace(word, "***"))
     }
 }
 
@@ -164,5 +174,20 @@ mod tests {
     fn a_value_is_not_printed() {
         let h: Headers = "authorization=Bearer letmein,x-scope-orgid=tenant".parse().unwrap();
         assert_eq!(format!("{h:?}"), r#"{"authorization": "set", "x-scope-orgid": "set"}"#);
+    }
+
+    #[test]
+    fn a_value_is_hidden_in_what_others_say() {
+        let h: Headers = "authorization=Bearer letmein,x-key=letmein-again,x-scope-orgid=1,x-region= eu ".parse().unwrap();
+        for (said, want) in [
+            ("", ""),
+            ("no such tenant: 1 in eu", "no such tenant: 1 in eu"),
+            ("bad key 'letmein'", "bad key '***'"),
+            ("letmein,letmein-again;key=letmein", "***,***;key=***"),
+            ("not a token: Bearer letmein", "not a token: *** ***"),
+        ] {
+            assert_eq!(h.hide(said), want);
+            assert_eq!(Headers::default().hide(said), said);
+        }
     }
 }
