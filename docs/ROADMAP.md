@@ -6,19 +6,19 @@ of [SPEC.md](SPEC.md) §6.2 (S1 engine, S2 kernel call, S3 artifact, and the HTT
 Tags as in [SPEC.md](SPEC.md): `[MEASURED: src]`, `[STUDY §n]`, `[TOOL]`, `[ESTIMATE: derivation]`,
 `[ASSUMPTION]`, `[UNVERIFIED]`, `[GATE]`.
 
-**Status (2026-12-23, `main` at `02575bf`).** The plan below is unchanged; what has been built and measured against it:
+**Status (2026-12-23, `main` at `359a852`).** The plan below is unchanged; what has been built and measured against it:
 
 | Milestone | State | Gates | Notes |
 |---|---|---|---|
 | M0 | done | G-F2 pass; G-F1 pass with CV-4 read as "INT4 equal except in exact-tie cells" (accepted for now, decision of 2026-12-21); G-C0 pass by re-plan (device tier, weights load in 1.35–1.45 s) | [M0_NOTES.md](M0_NOTES.md) |
 | M1 | in progress | G-N1 pass (P-11 read at kernel level, decision of 2026-12-21); G-N2 owed (no baseline dumps); G-D0 pass on tok/s (72.4 against 60 on 6562d82 on a calm host; 68.0 on e9a437f at a host load of 8–11; 60.9 at M1), its bandwidth clause not met (K03 187.7 GB/s, K06 165.8, K13 221.6 in the profile of 6562d82 on a calm host); G-P1 pass (1.624 s against 1.703 s on 6562d82; 1.692–1.698 s at M1); G-P2 pass (2.235 s against 2.325 s on 6562d82, a 4% margin that a busy host loses: e9a437f took 2.440 s at a load of 20, and 1.792 s for G-P1; 2.314–2.319 s at M1) | [M1_NOTES.md](M1_NOTES.md), [M2_NOTES.md](M2_NOTES.md) §1 |
 | M2 | G-Q2 owed | G-X1 pass (32 of 32 prompts identical); **G-D1 pass** (118.2 tok/s incl. TTFT against 110 on the baseline's c1 prompt, decode 118.6, on a calm host; e9a437f made 112.8 at a load of 4–6 and 105.6 on a fully busy host; baseline 92.94); G-D2 pass (112.9 against 79.74) — on 6562d82; G-Q1 pass (290 of 300, exact McNemar p = 1.0 against the baseline's 289, through the server on 0c41466, not repeated since); G-Q2 not run (the baseline's three `spark-real-bench` runs do not exist, §8) | [M2_NOTES.md](M2_NOTES.md) (device), [M2_CPU_NOTES.md](M2_CPU_NOTES.md), [M2_STEPGRAPH_NOTES.md](M2_STEPGRAPH_NOTES.md); L1 (02f3a8b) and L3 (411c82a) in the step, routed experts on a second stream (dbc4368, 5150fc1, 7b47199), step programs over up to eight slots (3682102 … d97241c), sixteen since c533a09, windows of up to eight rows (3a718e6), experts read once for several slots (bbb05c4), the memory kept busier in batches (5b6fe71 … 6562d82). L2 needs a second copy of the drafter's experts in the artifact; L4 saves nothing in a replayed graph (M2_NOTES.md §9) |
-| M3 | in progress | G-A2 pass (Needle at 32K, 3 of 3, through the server on 6562d82) | the server, its OpenAI contract, the prefix cache and the remaining `bench` suites, built and tested on the reference backend ([M3_SERVER_NOTES.md](M3_SERVER_NOTES.md)). On the device through prod-bench (6562d82, calm host), incl. TTFT on distinct prompts: c1 117.54 tok/s, c4 250.07 and c8 345.65 aggregate; on its bench prompt, the same text in every stream, 113.06, 318.71 and 505.06 ([M2_NOTES.md](M2_NOTES.md) §10) |
+| M3 | in progress | G-A2 pass (Needle at 32K, 3 of 3, through the server on 6562d82). No run is recorded of G-A1's `validate.py` checks, of G-C3, of G-S1 on the device or of E-10 there (G-K1) | the server, its OpenAI contract, the prefix cache and the remaining `bench` suites, built and tested on the reference backend ([M3_SERVER_NOTES.md](M3_SERVER_NOTES.md)). On the device through prod-bench (6562d82, calm host), incl. TTFT on distinct prompts: c1 117.54 tok/s, c4 250.07 and c8 345.65 aggregate; on its bench prompt, the same text in every stream, 113.06, 318.71 and 505.06 ([M2_NOTES.md](M2_NOTES.md) §10) |
 
 M1 work items: 1–13, 15 and 17 are built and pass kernel parity on the real artifact; 14 runs on the
 device, the Q2 screen and rescore included (0c38706); 19 has `decode`, `prefill`, `exactness`,
 `kernels` and the kernel half of `parity` (plus `residency`); 20 is under way (K = 0 profile on
-4e4c3c1: K13 212.1 GB/s, K03 188.8, K06 158.7); 21 is done to the gate with 55–59 ms to spare; 16, 18
+4e4c3c1: K13 212.1 GB/s, K03 188.8, K06 158.7); 21 is done to the gate with 79 and 90 ms to spare on a calm host; 16, 18
 and 22 are not started (a per-kernel trace and profile exist in place of NVTX and `--profile-kernels`); 23
 exists as a memory class but token readback goes through `spk_rt_copy`; 24 is done: a step program advances up
 to sixteen slots, 32 rows in all and up to eight of one slot, in one pass over the weights (M2 item 3b), and
@@ -65,8 +65,8 @@ M3  full HTTP contract ─ prefix cache ─ long context ─ cold start ─ soak
 5. **Nothing that changes model outputs is on by default.** Levers L6–L8 stay behind G-Q1 and G-Q2.
 6. **Spark A is a shared machine.** Every timed run needs the GPU to itself. Parity work does not: with
    the baseline serving, `MemAvailable` is 60.05 GiB `[STUDY §4.1]` and sparkplug plans 29.611 GiB of
-   artifact `[TOOL]` plus about 13.1 GiB of state and scratch ([ARCHITECTURE.md](ARCHITECTURE.md) §6), about
-   42.7 GiB `[ESTIMATE: 29.611 + 13.1]`, so both can be resident for comparisons — never for a measurement.
+   artifact `[TOOL]` plus about 13.6 GiB of state and scratch ([ARCHITECTURE.md](ARCHITECTURE.md) §6), about
+   43.2 GiB `[ESTIMATE: 29.611 + 13.6]`, so both can be resident for comparisons — never for a measurement.
 
 ---
 
@@ -84,11 +84,11 @@ memory-mapped file from a kernel without a copy".
 | 2 | `.splug` structures, writer, reader, conformance checklist; two adapters of the weight store (memory-mapped file, in-memory image) | S3; CV-3 | M |
 | 3 | Layout planner; `convert --dry-run` reproduces `tools/byte_budget.py` | S3; CV-1 | M |
 | 4 | INT4-g32 quantizer (MSE clip) and the 16-row tile packer, transcribed from the baseline | S3; CV-4 | M |
-| 5 | MXFP8 path, including the baseline's online scale rule for latent projections (still to be transcribed, R-7) and the E4M3-grid check | S3; CV-4 | M |
+| 5 | MXFP8 path, including the baseline's online scale rule for latent projections (transcribed since, R-7) and the E4M3-grid check | S3; CV-4 | M |
 | 6 | W25 import (CHW25V01 validation and copy) and MXFP4 expert repack | S3; CV-5 | M |
 | 7 | Q2 screen builder and draft-head shortlist | S3; CV-2 | M |
 | 8 | Tokenizer table (`META_TOKTAB`), Tekken encode and decode | S3; unit tests against `tekken.json` | M |
-| 9 | Tiny fixture: generator, `TinyFixture` architecture adapter, the test vectors of [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §10 | S3, S1; CV-2 | M |
+| 9 | Tiny fixture: generator, `TinyFixture` architecture adapter (built as `HybridArch`), the test vectors of [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §10 | S3, S1; CV-2 | M |
 | 10 | Reference backend: the 14 kernel families in scalar FP32 | S2 (it is the oracle) | H |
 | 11 | Engine at K = 0 on the reference backend: FIFO queue, request state machine, slots, cancellation | S1; E-1…E-8 | H |
 | 12 | Residency spike: the runtime functions needed to probe, register, allocate and copy, plus one streaming-read kernel; every tier of [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §7.3 timed on the real artifact | G-C0 | M |
@@ -132,7 +132,7 @@ thresholds; cold prefill meets its gate.
 
 | # | Work item | Seam / tests | Class |
 |---|---|---|---|
-| 1 | Runtime shim complete (16 runtime functions), CUDA backend in eager mode, device state memory | S2 | M |
+| 1 | Runtime shim complete (16 runtime functions, 20 by now), CUDA backend in eager mode, device state memory | S2 | M |
 | 2 | K01 `embed_gather` | KP-01 | L |
 | 3 | K02 `resid_norm` | KP-02 | M |
 | 4 | K03 `linear_decode` (INT4-g32, MXFP8, BF16) — 2,086.6 MB of the 3,907.9 MB of weights per step `[TOOL]` | KP-03 | H |
@@ -148,7 +148,7 @@ thresholds; cold prefill meets its gate.
 | 14 | K13 `head_screen` (full head, Q2 screen, rescore) | KP-13 | H |
 | 15 | K14 `sample_verify` | KP-14 | M |
 | 16 | Baseline dump harness: teacher-forced logits, per-block tensors, drafter vectors; self-noise `N₀`; calibrated thresholds ([CUDA_KERNELS.md](CUDA_KERNELS.md) §6.2) | P-10 | M |
-| 17 | `NemoChonkNano` architecture adapter: prefill pass and K = 0 step as kernel calls | S1; P-10, P-11 | H |
+| 17 | `NemoChonkNano` architecture adapter (built as `HybridArch`): prefill pass and K = 0 step as kernel calls | S1; P-10, P-11 | H |
 | 18 | `spark-real-bench` measured three times on the baseline (R-6) | input to G-Q2 | L |
 | 19 | `bench` suites `kernels`, `parity`, `prefill`, `decode` (local) | bench | M |
 | 20 | Decode bandwidth tuning until K03, K06 and K13 stream at ≥ 200 GB/s | G-D0 | M |
@@ -254,7 +254,7 @@ reference backend.
 | 1 | Full request contract: every field, every error, stop strings, usage, `/v1/models`, `/healthz` | HTTP; A-tests | M |
 | 2 | Tool calling: tool rendering, tool-call parser, forced tool choice by prompt prefix; the rest of the golden corpus | T-TOK (100%); A-tests | M |
 | 3 | Reasoning parser across stream boundaries, all five states | A-tests | M |
-| 4 | Prefix cache: checkpoint retention (tail, turn, anchor), longest-common-prefix matching at 64-token sub-block granularity (Spark A Track 1: repeat TTFT 369 → 234 ms), fork or in-place, eviction under budget, shared across slots | S1; E-9, E-10 | H |
+| 4 | Prefix cache: checkpoint retention (tail, turn, branch, anchor), longest-common-prefix matching at 64-token sub-block granularity (Spark A Track 1: repeat TTFT 369 → 234 ms), fork or in-place, eviction under budget, shared across slots | S1; E-9, E-10 | H |
 | 5 | Long contexts up to 524,288 tokens: slot sizing, indexer selection at length, Needle at 32K | G-A2 | M |
 | 6 | Structured logs; `/metrics` and per-request timings exist from M0 (item 14) — M3 audits the series against the GPU build and adds the release dashboards | HTTP | L |
 | 7 | `run` (interactive) and the remaining `bench` suites (`cold-start`, `soak`, `--url`, `--gate`, reports) | bench | M |
@@ -275,7 +275,7 @@ reference backend.
 **Risks retired.** R-9 (licensing, by the NOTICE and by distributing no weights), R-12 (prompt
 rendering).
 
-**Release contents.** Source, documentation, the two tools, the tiny fixture. No model weights and no
+**Release contents.** Source, documentation, the tools, the tiny fixture. No model weights and no
 `.splug` artifact of the real model are distributed ([SPEC.md](SPEC.md) §12.1, R-9).
 
 ---
@@ -326,15 +326,16 @@ that is new, numerically delicate or open-ended tuning is H.
 
 ## 8. Baseline measurements still owed
 
-sparkplug's gates compare against the baseline, vLLM at commit `f3884eb`. These reference data do not exist yet.
+sparkplug's gates compare against the baseline, vLLM at commit `f3884eb`. Of these reference data the first row's, made
+on the CPU, and the golden corpus exist by now; the others do not.
 
 | What | Needed by | Needs the baseline on the GPU |
 |---|---|---|
-| INT4-g32 and MXFP8 tensors quantized by the baseline's own code, for a sample of layers (CV-4) | M0 | to be confirmed — the quantizers are Python functions and may run on CPU tensors `[UNVERIFIED]` |
+| INT4-g32 and MXFP8 tensors quantized by the baseline's own code, for a sample of layers (CV-4) | M0 | no: `tools/cv4_baseline_quant.py` runs its quantizers on CPU tensors. Only the order in which the GPU adds one sum is left to see ([M0_NOTES.md](M0_NOTES.md) §4.3) |
 | Teacher-forced logits and per-block tensors; drafter vectors and draft tokens (P-10, P-12) | M1, M2 | yes |
 | Self-noise `N₀`: the baseline's prefill path against its own decode path | M1 | yes |
 | `spark-real-bench`, three runs (`results/` is empty today) | M1 (for G-Q2 in M2) | yes |
-| Golden prompt-rendering corpus from `mistral_common` (T-TOK) | M2, M3 | no (CPU) |
+| Golden prompt-rendering corpus from `mistral_common` (T-TOK) | M2, M3 | no (CPU); it is in `tests/golden/ttok/` |
 | The baseline measured through `sparkplug bench --url`, same protocol, same session | M2 (G-D1 report) | yes |
 
 Already available: GSM8K-300 per-item results, c1/c4/c8 throughput, cold prefill probes, start-up time,
@@ -387,7 +388,9 @@ them changes a version 1 interface. All five have one, and each track says what 
    `lossless_k0`/`speculative` mode tags. → [ADR-009](ADRs/ADR-009-tp2-connectx7-gpu-rdma.md) (proposed);
    CPU side in `crates/sparkplug-tp`: rank views, collectives, the tiny fixture's step on two ranks and the
    step's timing in [V2_TP2_NOTES.md](V2_TP2_NOTES.md); the TCP transport, the RDMA data plane (on mock
-   adapters so far) and the link benchmark in [V2_RDMA_TRANSPORT.md](V2_RDMA_TRANSPORT.md).
+   adapters so far) and the link benchmark in [V2_RDMA_TRANSPORT.md](V2_RDMA_TRANSPORT.md). A step seals every
+   message it sends, and the leader finishes a request alone if it loses its follower. The engine does not use the
+   crate.
 2. **Crash-safe persistent SSD prefix cache** (`--ssd-cache DIR`). The 64-token prefix grid and its GDP
    checkpoints spill to a radix tree on SSD, keyed by the SHA-256 of the token prefix (and the artifact
    UUID), written append-only with checksums and an fsync'd index so a crash loses at most the last
@@ -399,8 +402,8 @@ them changes a version 1 interface. All five have one, and each track says what 
    fractional bit rates (≈ 0.5-bit steps), as an alternative recipe next to W25/INT4-g32/MXFP8. Optional,
    behind the same quality gates as L6–L8 (G-Q1, G-Q2); attention and latent projections stay at their
    protected precision ([ADR-004](ADRs/ADR-004-w25-int4-mxfp8-quantization-recipe.md), Track 3).
-   → [ADR-010](ADRs/ADR-010-exl3-trellis-quantization.md) (proposed); prototype of the quantizer:
-   `crates/sparkplug-exl3`.
+   → [ADR-010](ADRs/ADR-010-exl3-trellis-quantization.md) (proposed); prototype of the quantizer, the decoder and
+   the tensor format on the CPU, which the engine does not use: `crates/sparkplug-exl3`.
 4. **Two runtime profiles, `moe` and `dense`**
    ([ADR-011](ADRs/ADR-011-dual-runtime-profiles-moe-dense.md)). The execution path over an artifact:
    the sparse routed-expert path, where a verified row costs routed experts and must pay for itself, or
@@ -418,3 +421,10 @@ them changes a version 1 interface. All five have one, and each track says what 
    byte levers, zero-bubble execution — two classes of quality gates, and a written rule for when one
    Spark is at its limit. Phase 0 (dead-unit census, lookup-draft replay) is CPU work and needs no
    engine change; every later phase waits for a version 1 gate, M1's exit first, then G-X1 and G-D1.
+   Of phase 0 the replay is done ([V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md)), and the census for 64 of the
+   512 experts of each layer ([V2_DEAD_NEURON_PRUNING.md](V2_DEAD_NEURON_PRUNING.md)). Windows of up to eight rows and
+   the routed experts on a second stream are in the step and timed on the device ([M2_NOTES.md](M2_NOTES.md) §9, §12).
+   Three things are in the engine and have not run on a GPU: lookup drafts beside those of the MTP block
+   (`--drafter hybrid`), and from [ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) a drafter with three taps
+   and packed scales for the MXFP4 experts (`--packed-scales`). `tools/eagle3_hass_train` trains such a drafter, but
+   `sparkplug export-taps`, which is to record the trunk for it, captures nothing yet.
