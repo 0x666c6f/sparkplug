@@ -726,6 +726,41 @@ fn a_load_that_may_not_lock_its_memory_gives_back_all_it_took() {
     unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit) };
 }
 
+/// A device that has no memory left, or that fails, is not a file that cannot be read: the error has no kind for
+/// it, so that its text has to say whose failure it is. It said `I/O error: OutOfMemory(4096)`.
+#[test]
+fn a_device_that_fails_is_not_taken_for_a_file_that_cannot_be_read() {
+    use ResidencyPolicy as R;
+    let dir = tempfile::tempdir().unwrap();
+    let path = tiny(dir.path());
+    let says = |policy, call, n| {
+        let mut device = Device::new(true);
+        device.fails = Some((call, n));
+        MmapStore::open_on(&path, tier(policy), &mut device).map(|_| ()).expect_err("the device refuses").to_string()
+    };
+    for policy in [R::Device, R::Pinned, R::Hybrid] {
+        let m = says(policy, Call::Alloc, 0);
+        assert!(m.contains("the device is out of memory, the file is not at fault") && m.contains("OutOfMemory("), "{policy:?}: {m}");
+    }
+    for (policy, call) in [(R::Device, Call::StreamCopy), (R::Device, Call::Crc32c), (R::Registered, Call::Adopt), (R::Pageable, Call::StreamRead)] {
+        let m = says(policy, call, 0);
+        assert!(m.contains("the device failed, the file is not at fault") && m.contains(&format!("{call:?} was refused")), "{policy:?}: {m}");
+    }
+    // Memory that a device does not hand back: the same when the store is taken off it.
+    let mut device = Device::new(true);
+    let (mut store, _) = MmapStore::open_on(&path, tier(R::Registered), &mut device).unwrap();
+    device.keeps = true;
+    let m = store.unload(&mut device).unwrap_err().to_string();
+    assert!(m.contains("the device failed, the file is not at fault") && m.contains("cudaHostUnregister"), "{m}");
+    // What the device cannot do at all keeps its own kind, and a file that is not there its own text.
+    let mut device = Device::new(true);
+    device.fails = Some((Call::HostPtr, 0));
+    let e = MmapStore::open_on(&path, tier(R::Pinned), &mut device).map(|_| ()).unwrap_err();
+    assert!(matches!(&e, FormatError::Unsupported(m) if !m.contains("at fault")), "{e}");
+    let e = MmapStore::open_on(&dir.path().join("none.splug"), tier(R::Device), &mut Device::new(true)).map(|_| ()).unwrap_err();
+    assert!(matches!(&e, FormatError::Io(m) if !m.contains("device")), "{e}");
+}
+
 /// A device tier makes resident what a kernel reads. A section of an unknown kind is none of it.
 #[test]
 fn a_section_of_an_unknown_kind_is_not_copied_to_a_device() {
