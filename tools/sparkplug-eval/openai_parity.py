@@ -1052,7 +1052,24 @@ def replay(events: list[kit.SseEvent]) -> tuple[dict | None, list[str]]:
                 problems.append(f"the deltas of {what} read {shown(pieces.get(place, ''))}, their end {shown(whole)}")
     if [done.get(index) for index in range(len(items))] != final["output"]:
         problems.append("the items that were streamed are not the final response's output")
+    for index, item in done.items():
+        for place, text in texts_of(index, item).items():
+            if pieces.get(place, "") != text:
+                problems.append(f"the deltas of {place[2]} read {shown(pieces.get(place, ''))}, item {index} {shown(text)}")
     return final, problems
+
+
+def texts_of(index: int, item) -> dict[tuple, str]:
+    """The texts of a finished item that a stream sends in pieces, by the place its deltas name."""
+    if not isinstance(item, dict):
+        return {}
+    if item.get("type") == "function_call":
+        return {(index, None, "function_call_arguments"): item.get("arguments")}
+    parts = item.get("content") if isinstance(item.get("content"), list) else []
+    return {
+        (index, number, part.get("type")): part["text"]
+        for number, part in enumerate(parts) if isinstance(part, dict) and "text" in part
+    }
 
 
 @check("responses.items")

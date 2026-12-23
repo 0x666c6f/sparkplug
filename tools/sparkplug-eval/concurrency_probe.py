@@ -116,8 +116,9 @@ def wait_idle(target: kit.Target) -> float | None:
     started = time.perf_counter()
     while time.perf_counter() - started < DRAIN_TIMEOUT:
         health = target.health() or {}
+        took = time.perf_counter() - started  # an answer may take longer than all the time there is
         if health.get("active") == 0 and not health.get("queue_depth"):
-            return time.perf_counter() - started
+            return took if took <= DRAIN_TIMEOUT else None
         time.sleep(0.02)
     return None
 

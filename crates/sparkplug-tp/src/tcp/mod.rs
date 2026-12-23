@@ -12,7 +12,10 @@
 //!   Accepted connections introduce themselves side by side and without blocking the listener:
 //!   one that says nothing, or half a hello, is dropped after [`TcpOptions::hello_timeout`] and
 //!   costs the ranks nothing meanwhile, and one that its rank has left by the time it is read is
-//!   passed over. A rank whose connection ends before the answer dials again.
+//!   passed over. A rank whose connection ends before the answer dials again. The wait for a rank lasts
+//!   until [`TcpOptions::connect_timeout`]: a connection that ended says nothing of the rank behind it.
+//!   A caller that knows more, because it started the rank and saw it end, says so and ends the wait
+//!   ([`TcpTransport::establish_unless`]).
 //! - **put** writes one frame — a 32-byte header, then the payload — with one `sendmsg` of two
 //!   buffers: the header on the stack and the caller's values as they lie in memory. Nothing is
 //!   staged or converted on the way out.
@@ -648,6 +651,21 @@ impl TcpTransport {
     /// `rank + 1..world` on `listener`, which must be given unless this is the last rank. Waits
     /// at most [`TcpOptions::connect_timeout`] in all.
     pub fn establish(rank: usize, world: usize, listener: Option<&TcpListener>, lower: &[SocketAddr], options: &TcpOptions) -> Result<TcpTransport, TpError> {
+        Self::establish_unless(rank, world, listener, lower, options, &mut || None)
+    }
+
+    /// As [`TcpTransport::establish`], for a caller that can tell when a rank above this one will not
+    /// come. `gone` is asked while such a rank is waited for, about once a millisecond; its reason ends
+    /// the wait and is the error. The handshake cannot know it: a connection that ends before its hello
+    /// is a stray client, or a rank that dials again.
+    pub fn establish_unless(
+        rank: usize,
+        world: usize,
+        listener: Option<&TcpListener>,
+        lower: &[SocketAddr],
+        options: &TcpOptions,
+        gone: &mut dyn FnMut() -> Option<String>,
+    ) -> Result<TcpTransport, TpError> {
         if world == 0 || rank >= world || lower.len() != rank {
             return Err(TpError::Protocol(format!("rank {rank} of a world of {world} with {} lower addresses", lower.len())));
         }
@@ -675,30 +693,46 @@ impl TcpTransport {
             streams[peer] = Some((stream, addr));
         }
         if let Some(listener) = listener.filter(|_| rank + 1 < world) {
-            Self::accept_above(rank, world, listener, options, deadline, &mut streams)?;
+            Self::accept_above(rank, world, listener, options, deadline, &mut streams, gone)?;
         }
         Self::start(rank, world, options, streams)
     }
 
     /// Accepts ranks `rank + 1..world` into `streams`, and leaves the listener as it found it.
-    fn accept_above(rank: usize, world: usize, listener: &TcpListener, options: &TcpOptions, deadline: Deadline, streams: &mut Streams) -> Result<(), TpError> {
+    fn accept_above(
+        rank: usize,
+        world: usize,
+        listener: &TcpListener,
+        options: &TcpOptions,
+        deadline: Deadline,
+        streams: &mut Streams,
+        gone: &mut dyn FnMut() -> Option<String>,
+    ) -> Result<(), TpError> {
         let before = is_nonblocking(listener).map_err(unavailable)?;
         listener.set_nonblocking(true).map_err(unavailable)?;
-        let result = Self::rendezvous(rank, world, listener, options, deadline, streams);
+        let result = Self::rendezvous(rank, world, listener, options, deadline, streams, gone);
         let restored = listener.set_nonblocking(before);
         result.and(restored.map_err(unavailable))
     }
 
-    fn rendezvous(rank: usize, world: usize, listener: &TcpListener, options: &TcpOptions, deadline: Deadline, streams: &mut Streams) -> Result<(), TpError> {
+    fn rendezvous(
+        rank: usize,
+        world: usize,
+        listener: &TcpListener,
+        options: &TcpOptions,
+        deadline: Deadline,
+        streams: &mut Streams,
+        gone: &mut dyn FnMut() -> Option<String>,
+    ) -> Result<(), TpError> {
         let welcome = options.hello(rank, world, true);
         let mut greetings: Vec<Greeting> = Vec::new();
         let mut refused: Option<io::Error> = None;
         // A rank that went away while the others were waited for has to come again.
         while (rank + 1..world).any(|peer| !is_there(streams, peer)) {
+            let missing = |streams: &Streams| (rank + 1..world).filter(|&r| !is_there(streams, r)).collect::<Vec<usize>>();
             if deadline.left().is_none() {
-                let missing: Vec<usize> = (rank + 1..world).filter(|&r| !is_there(streams, r)).collect();
                 let why = refused.map_or(String::new(), |e| format!(" (last error of accept: {e})"));
-                return Err(unavailable(format!("ranks {missing:?} did not connect to rank {rank} in time{why}")));
+                return Err(unavailable(format!("ranks {:?} did not connect to rank {rank} in time{why}", missing(streams))));
             }
             let mut idle = true;
             match listener.accept() {
@@ -736,6 +770,10 @@ impl TcpTransport {
                 }
             }
             if idle {
+                // Nothing came in this round: the moment to ask whether anything can.
+                if let Some(why) = gone() {
+                    return Err(unavailable(format!("ranks {:?} did not connect to rank {rank}: {why}", missing(streams))));
+                }
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
@@ -813,6 +851,11 @@ impl TcpTransport {
     /// Rank 0 of two: accepts rank 1 on `listener`.
     pub fn leader(listener: &TcpListener, options: &TcpOptions) -> Result<TcpTransport, TpError> {
         Self::establish(0, 2, Some(listener), &[], options)
+    }
+
+    /// Rank 0 of two, as [`TcpTransport::establish_unless`] has it: `gone` ends the wait for rank 1.
+    pub fn leader_unless(listener: &TcpListener, options: &TcpOptions, gone: &mut dyn FnMut() -> Option<String>) -> Result<TcpTransport, TpError> {
+        Self::establish_unless(0, 2, Some(listener), &[], options, gone)
     }
 
     /// Rank 1 of two: dials rank 0 at `leader`.
@@ -916,6 +959,21 @@ impl TcpTransport {
         let inbox = self.shared.inboxes.get(dst)?.as_ref()?;
         let goodbye = || matches!(*lock(&inbox.end), Some(End::Bye));
         (inbox.ended.load(SeqCst) && !goodbye()).then(|| inbox.error(dst))
+    }
+
+    /// Why `dst` receives nothing any more, as [`TcpTransport::gone`] has it, and also after a goodbye
+    /// once `dst` has let go of the connection: a rank that closes in order holds it until this one has
+    /// said goodbye too, and one that was dropped does not. The receive thread ends with the goodbye,
+    /// so the look at the socket is taken here, and only then.
+    #[cfg(feature = "rdma")]
+    pub(crate) fn left(&self, dst: usize) -> Option<TpError> {
+        let inbox = self.shared.inboxes.get(dst)?.as_ref()?;
+        if !inbox.ended.load(SeqCst) {
+            return None;
+        }
+        let goodbye = matches!(*lock(&inbox.end), Some(End::Bye));
+        let holds_on = || self.connections.get(dst).and_then(Option::as_ref).is_some_and(|connection| is_open(&connection.stream));
+        (!goodbye || !holds_on()).then(|| inbox.error(dst))
     }
 
     fn no_mailbox(&self, src: usize, dst: usize, channel: usize) -> TpError {

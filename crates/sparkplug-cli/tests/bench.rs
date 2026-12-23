@@ -319,6 +319,13 @@ fn bench_decode_speculates_by_default() {
     assert_eq!((r["mode"].as_str(), r["k"].as_u64()), (Some("speculative"), Some(2)));
     assert_eq!(gate(&r, "G-D1")["verdict"], "not_judged");
     assert!(r["mtp"]["drafted"][0].as_u64().unwrap() > 0, "{}", r["mtp"]);
+    // The fixture's router has two routes a row, and the default pruning keeps six at least: both, in every step.
+    assert_eq!(r["mean_active_k"], 2.0);
+    // Without telemetry nothing is counted, and nothing is made up.
+    let silent = dir.path().join("silent.json");
+    let o = bench(&f.artifact, "decode", &["--max-tokens", "6", "--warm-passes", "1", "--no-telemetry", "--report", s(&silent)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(json(&silent)["mean_active_k"].is_null());
 }
 
 /// `--cpu-affinity` takes CPUs from the threads of the run. The report says what was asked for, and of the

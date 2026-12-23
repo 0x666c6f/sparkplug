@@ -114,6 +114,16 @@ __global__ void __launch_bounds__(32, 1) k_every_rule(const uint32_t* words, uin
                : "r"(ones), "r"(ones), "r"(ones), "r"(ones), "r"(ones), "r"(ones), "f"(0.5f));
   expect(bad, s[0] == 16.0f + (float)lane && s[1] == 17.0f && s[2] == 18.0f && s[3] == 19.0f);
   expect(bad, t[0] == 16.5f && t[1] == 16.5f && t[2] == 16.5f && t[3] == 16.5f);
+
+  float p2 = 0, inv = 0, root = 0;
+  asm volatile("ex2.approx.ftz.f32 %0, %1;" : "=f"(p2) : "f"(3.0f));
+  asm volatile("rcp.approx.ftz.f32 %0, %1;" : "=f"(inv) : "f"(p2));
+  asm volatile("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(root) : "f"(16.0f));
+  expect(bad, p2 == 8.0f && inv == 0.125f && root == 0.25f);
+  /* Pairs: the first operand is the upper half, and a tie goes to the even neighbour. */
+  asm volatile("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(a) : "f"(-2.0f), "f"(0x1.002p0f));
+  asm volatile("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(b) : "f"(0x1.03p0f), "f"(-2.0f));
+  expect(bad, a == 0xC0003C00u && b == 0x3F82C000u);
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
 }
 

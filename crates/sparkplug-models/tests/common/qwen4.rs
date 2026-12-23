@@ -24,10 +24,10 @@ pub fn artifact(recipe: RecipeId) -> Vec<u8> {
     std::fs::read(&report.output).unwrap()
 }
 
-/// The stock artifact, converted once.
-pub fn stock() -> &'static Arc<MemStore> {
-    static STOCK: OnceLock<Arc<MemStore>> = OnceLock::new();
-    STOCK.get_or_init(|| Arc::new(MemStore::from_bytes(&artifact(RecipeId::FP8)).unwrap()))
+/// The artifact of the fixture's FP8 release, converted once.
+pub fn fp8() -> &'static Arc<MemStore> {
+    static FP8: OnceLock<Arc<MemStore>> = OnceLock::new();
+    FP8.get_or_init(|| Arc::new(MemStore::from_bytes(&artifact(RecipeId::FP8)).unwrap()))
 }
 
 /// The first `n` tokens of a text, of which there is one for each `seed`. No two begin alike, and every
@@ -67,10 +67,10 @@ impl Reference {
         Reference { store, model, rows }
     }
 
-    /// The stock fixture's.
-    pub fn stock(rows: Elem) -> &'static Reference {
-        static STOCK: [OnceLock<Reference>; 2] = [OnceLock::new(), OnceLock::new()];
-        STOCK[(rows == Elem::Bf16) as usize].get_or_init(|| Reference::of(stock().clone(), rows))
+    /// That of the FP8 artifact.
+    pub fn fp8(rows: Elem) -> &'static Reference {
+        static FP8: [OnceLock<Reference>; 2] = [OnceLock::new(), OnceLock::new()];
+        FP8[(rows == Elem::Bf16) as usize].get_or_init(|| Reference::of(fp8().clone(), rows))
     }
 
     pub fn read(&self, tokens: &[TokenId]) -> Read {

@@ -57,6 +57,9 @@ fn decode_over_http_times_every_pass_and_judges_the_gate_of_what_ran() {
         assert_eq!(p["finish"], "length");
     }
     assert_eq!(s.body["mean_accepted_tokens"], 2.25);
+    // Of the steps of these six passes alone, whatever the server had counted before them: 28.5 routes in 4 rows.
+    let k = s.body["mean_active_k"].as_f64().unwrap();
+    assert!((7.0..=7.125).contains(&k) && k != 7.0, "{k}");
     // K = 2 at temperature 0, five warm passes of 256 tokens of the gate's prompt: G-D1, judged.
     assert_eq!((s.gates.len(), s.gates[0].id, s.gates[0].verdict()), (1, "G-D1", Verdict::Pass), "{}", s.gates[0].line());
     assert_eq!(gate_outcome(std::slice::from_ref(&s)), GateOutcome::Passed(1));
@@ -154,7 +157,7 @@ fn a_server_is_named_for_what_it_says_it_is() {
         assert!(s.gates[0].line().contains(says), "{says:?} in {}", s.gates[0].line());
     }
     assert!(matches!(gate_outcome(std::slice::from_ref(&s)), GateOutcome::NotEstablished(_)));
-    assert!(s.body.get("mean_accepted_tokens").is_none());
+    assert!(s.body.get("mean_accepted_tokens").is_none() && s.body.get("mean_active_k").is_none(), "what a server does not count is not made up");
     // A sparkplug server on the reference backend: measured, never judged.
     let reference = Stub::start(Options { residency: Some("host"), mtp_k: Some(0), ..Options::default() });
     let s = decode::run(&args(&reference.url, &["--suite", "decode"]), None, 0.0, "decode", &mut Room::new()).unwrap();

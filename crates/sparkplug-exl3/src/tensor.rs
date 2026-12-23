@@ -30,12 +30,12 @@
 //! There is one way to write a tensor. [`TrellisTensor::open`] accepts the descriptor and the
 //! directory [`Directory`] would have written for the same rates, and no other.
 use rayon::prelude::*;
-use sparkplug_core::layouts::{up, ExpertGeom, ALIGN_TILE, W25_SIGN_MASK};
+use sparkplug_core::layouts::{ExpertGeom, ALIGN_TILE, W25_SIGN_MASK};
 use sparkplug_core::weights::{TensorDesc, TensorRole};
 use std::ops::Range;
 
 use crate::codebook::Codebook;
-use crate::matrix::{TrellisExpert, SEQ, SUB};
+use crate::matrix::{lines, TrellisExpert, SEQ, SUB};
 use crate::trellis::TrellisSpec;
 use crate::Exl3Error;
 
@@ -47,9 +47,10 @@ pub const ENTRY_BYTES: usize = 8;
 /// Columns the input rotation of both matrices works on at a time (WHT64, WEIGHT_FORMAT.md §6.5).
 const ROTATED: usize = 64;
 
-/// Bytes of the directory of `experts` records: 4,096 for the 512 of a MoE block.
+/// Bytes of the directory of `experts` records: 4,096 for the 512 of a MoE block. Of more records than a `u64` counts
+/// the entries of, `u64::MAX`.
 pub const fn directory_bytes(experts: usize) -> u64 {
-    up((experts * ENTRY_BYTES) as u64, ALIGN_TILE)
+    lines((experts as u64).saturating_mul(ENTRY_BYTES as u64))
 }
 
 /// Where the records of a tensor are and how each is coded.
@@ -278,6 +279,7 @@ mod tests {
     use crate::budget::{artifact_bytes, EXPERT};
     use crate::recipe::{expert_mb_at, hybrid_ladder, Granularity, RateOption, Recipe, RecipeProblem, RouteModel, EXPERTS, MOE_BLOCKS};
     use crate::synth::{trellis_expert, uniform_at};
+    use sparkplug_core::layouts::up;
 
     const SMALL: ExpertGeom = ExpertGeom { n_mid: 128, k_lat: 64 };
 
@@ -502,6 +504,20 @@ mod tests {
             mutate(&mut bad[1]);
             let e = write_tensor(SMALL, &bad).unwrap_err().to_string();
             assert!(e.contains("routed expert 1"), "{what}: {e}");
+        }
+    }
+
+    /// The entries of 2^61 records have 2^64 bytes: that was a panic in a debug build and a directory of no bytes in any other.
+    #[test]
+    fn a_directory_too_large_to_count_is_not_a_small_one() {
+        assert_eq!([0, 1, 16, 17, 512].map(directory_bytes), [0, 128, 128, 256, 4096]);
+        assert_eq!([(1 << 61) - 16, (1 << 61) - 15, 1 << 61, usize::MAX].map(directory_bytes), [u64::MAX - 127, u64::MAX, u64::MAX, u64::MAX]);
+        let (_, bytes, _) = tensor();
+        for experts in [1 << 61, (1 << 61) + 3, usize::MAX] {
+            assert_eq!(
+                Directory::read(&bytes, experts, SMALL),
+                Err(Exl3Error::Record(format!("{} bytes do not hold the directory of {experts} records", bytes.len())))
+            );
         }
     }
 

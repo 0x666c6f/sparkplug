@@ -17,9 +17,9 @@ One binary, `sparkplug`, with six subcommands: `serve`, `run`, `bench`, `convert
 Every long flag `--some-flag` has the TOML key `some_flag` (under a table named after the subcommand, e.g.
 `[serve]`). The global flags and every flag of `serve` also have the environment variable
 `SPARKPLUG_SOME_FLAG`. So has a flag that another subcommand shares with `serve`, such as `run --mtp-k` or
-`bench --api-key`. Of the others only `bench --k` has one (`SPARKPLUG_BENCH_K`): the flags of `convert` and
-`export-taps` have none, nor have `bench --max-concurrency` and `bench --checkpoint-budget`, which are about
-what `bench` starts. `SPARKPLUG_MODEL` is the artifact of `serve`, `run` and `doctor`; `bench` wants it typed.
+`bench --api-key`, or the engine flags of `export-taps`. Of the others only `bench --k` has one
+(`SPARKPLUG_BENCH_K`): the flags of `convert` and those that only `export-taps` has have none, nor have
+`bench --max-concurrency` and `bench --checkpoint-budget`, which are about what `bench` starts. `SPARKPLUG_MODEL` is the artifact of `serve`, `run` and `doctor`; `bench` wants it typed.
 `--help` shows the variable of every flag that has one. One flag of `serve`, `run` and `bench` it leaves out:
 `--serial-start` prepares the artifact after the device context and not beside it, to compare start-up times.
 
@@ -325,7 +325,7 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 
 | Suite | Protocol | Reports |
 |---|---|---|
-| `decode` | one cold pass, then N warm passes of the prompt at c1, `max_tokens` 256, seeds as given — the study's protocol `[STUDY §5, common protocol]` | per pass and warm mean: tok/s **including TTFT** (tokens ÷ wall time, as the baseline's harness computes it `[STUDY §1.7]`), decode-only tok/s, TTFT, engine ITL p50/p95/p99, client-side event gap p50/p95/p99/max, `mean_a`, acceptance by position, mean active k (always `null` so far; a server counts what it follows from, §6.8), cached tokens, and the **mode tag** |
+| `decode` | one cold pass, then N warm passes of the prompt at c1, `max_tokens` 256, seeds as given — the study's protocol `[STUDY §5, common protocol]` | per pass and warm mean: tok/s **including TTFT** (tokens ÷ wall time, as the baseline's harness computes it `[STUDY §1.7]`), decode-only tok/s, TTFT, engine ITL p50/p95/p99, client-side event gap p50/p95/p99/max, `mean_a`, acceptance by position, mean active k (routes ÷ routed rows of the whole suite, the cold pass included; `null` with `--no-telemetry` and for a server whose `/metrics` lacks the two totals of §6.8), cached tokens, and the **mode tag** |
 | `prefill` | for each probe length: a never-seen prompt of exactly that many tokens, `max_tokens` 1 | TTFT, tok/s = prompt tokens ÷ TTFT |
 | `cold-start` | (local only) spawns `sparkplug serve` once to fill the page cache, then `--warm-passes` times (5) with the artifact in it, measures `exec` → first 200 from `/healthz`; then once after `posix_fadvise(DONTNEED)` on the artifact for the cold-disk figure | per-stage timings, min/median/max |
 | `kernels` | (local only) each kernel family in isolation on real tensors | bytes, wall time, effective bandwidth per family and per tensor |
@@ -472,25 +472,39 @@ sparkplug convert --base nemochonk-nano.splug \
 sparkplug export-taps --model FILE.splug --input FILE.jsonl --output DIR [flags]
 ```
 
-Meant to write what a 3-tap EAGLE-3 drafter is trained on ([ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md)
-§8.4): for every token of the input the hidden state after three layers of the trunk, and what the model predicts
-next. **As built it captures nothing:** the trunk has no hook for its prefill captures yet. The command checks the
-artifact and the whole input, writes no file, and ends with exit code 4.
+Writes what a 3-tap EAGLE-3 drafter is trained on ([ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md)
+§2.1, §8.4): for every token of the input the hidden state after three layers of the trunk, and what the model
+predicts next. The files are SPK3TAPS shards, which `sparkplug_eagle3::TapShardReader` reads.
+
+The engine itself reads the sequences, each as a request of its own that starts at its first token and takes
+nothing from the prefix cache. The taps are the three vectors that the engine's own 3-tap drafter reads: what the
+mixers of the blocks behind the first two layers read, and the final readout. The predictions are those of the full
+head on that readout. So a shard has the bits of an engine that was started with the same flags, on the reference
+backend and on a device alike, and the artifact needs no drafter. The capture has not run on a GPU yet.
+
+The model and the whole input are checked before the weights are loaded, and the input is held in memory. A
+sequence has at most `--max-context` − 1 tokens: the engine keeps room for one token of an answer.
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `--model FILE.splug` | required | the teacher, a hybrid artifact |
 | `--input FILE.jsonl` | required | one object per line with exactly one of `token_ids`, `tokens`, `prompt` or `text`; a text is tokenised as with `run --raw`. Empty lines are skipped |
-| `--output DIR` | required | directory for the shards, `shard_000000.spk3taps` and so on; a file that is there is never replaced |
+| `--output DIR` | required | directory for the shards, `shard_000000.spk3taps` and so on. It is made if it is not there. One that has a shard already is refused: no shard is replaced or added to |
 | `--taps L0,L1,LAST` | `2,20,39` | the three layers, counted from 0 and rising; the last is the last of the trunk |
-| `--top-k N` | `64` | predictions kept for each token |
+| `--top-k N` | `64` | predictions kept for each token, best first; at most as many as the vocabulary has |
 | `--logit-dtype bf16\|f16` | `bf16` | type of their logits |
 | `--raw-taps` | off | leave out the normalisation of the hidden states to unit RMS |
 | `--shard-tokens N` | `262144` | begin another shard after so many tokens; a sequence is not split |
 | `--max-sequences N` | none | stop after N sequences |
+| `--backend`, `--max-context`, `--residency`, `--mlock`, `--cpu-affinity`, `--packed-scales`, `--expert-ring`, router flags and the other engine flags | as `run` | the engine that reads the sequences. The router flags decide which experts a row takes, and so its taps: they have to be those of the server that the drafter is for. `--mtp-k` and the drafter flags change nothing in a shard |
 
-Exit codes: 2 for a line that is none of the above or does not fit the context, and for `--taps` that do not end at
-the last layer; 3 for an artifact that cannot be used; 6 for I/O; 9 for a capture that fails.
+It prints a line for each shard and one with the totals. A shard gets its name when it is full, so an export that
+fails leaves whole shards only: the sequences of the shard that was being written go with it.
+
+Exit codes: 2 for a line that is none of the above or does not fit the context, for `--taps` that do not end at
+the last layer, and for a model without taps (a dense one, Qwen4); 3 for an artifact that cannot be used; 4 for a
+backend that this build or this machine does not have; 6 for I/O, which includes an `--output` with a shard in it;
+9 for a capture that fails, with the line of its sequence.
 
 ---
 

@@ -5,17 +5,18 @@ crates/sparkplug-server/tests/metrics.rs holds the two files to a real page of /
 take the names from the Rust source. They look at the scenarios for the alerts in the same way, which only promtool can play.
 
     python3 -B -m unittest discover -s tests -p 'test_observability.py'
+
+The promtool is the one on the path, or the one that PROMTOOL names; without either the scenarios are not played.
 """
 import collections
 import functools
 import json
 import re
-import shutil
 import subprocess
 import unittest
 
 import promql
-from support import OBSERVABILITY, PATIENCE, SYSTEMD, TESTS, constant, flags, read, rust, series
+from support import OBSERVABILITY, PATIENCE, SYSTEMD, TESTS, constant, flags, promtool, read, rust, series
 
 BOARD = OBSERVABILITY / "grafana/sparkplug.json"
 RULES = OBSERVABILITY / "prometheus/sparkplug.rules.yml"
@@ -323,11 +324,14 @@ class Rules(unittest.TestCase):
                     self.assertIn("instance", kept, "the sum mixes servers")
                 self.assertEqual(text.count("{{"), text.count("}}"))
 
-    @unittest.skipUnless(shutil.which("promtool"), "no promtool")
     def test_prometheus_takes_them_and_they_fire_when_they_should(self):
-        for command in (["check", "rules", str(RULES)], ["test", "rules", str(SCENARIOS)]):
-            done = subprocess.run(["promtool", *command], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=PATIENCE)
+        tool = promtool()
+        if not tool:
+            self.skipTest("no promtool on the path, and PROMTOOL names none")
+        for command, said in ((["check", "rules", str(RULES)], f"SUCCESS: {len(rules)} rules found"), (["test", "rules", str(SCENARIOS)], "SUCCESS")):
+            done = subprocess.run([tool, *command], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=PATIENCE)
             self.assertEqual(done.returncode, 0, done.stdout)
+            self.assertIn(said, done.stdout)
 
 
 class Scenarios(Named):
@@ -354,7 +358,8 @@ class Scenarios(Named):
         self.assertEqual([given["series"] for case in cases for given in case["input_series"]], [text for text, _ in self.given])
         self.assertEqual(len({case["name"] for case in cases}), len(cases))
         for case in cases:
-            self.assertEqual(set(case), {"name", "interval", "input_series", "promql_expr_test"}, case["name"])
+            # start_timestamp: on the clock of a real Prometheus, where a gauge that is still 0 is 56 years old.
+            self.assertEqual(set(case) - {"start_timestamp"}, {"name", "interval", "input_series", "promql_expr_test"}, case["name"])
             self.assertTrue(all(set(look) == {"eval_time", "expr", "exp_samples"} for look in case["promql_expr_test"]), case["name"])
 
     def test_a_server_has_what_they_give(self):
@@ -368,6 +373,19 @@ class Scenarios(Named):
         self.assertTrue(named)
         self.assertLessEqual(named, {rule["alert"] for rule in rules})
 
+    def test_every_alert_fires_in_one_of_them(self):
+        # A rule that is only ever seen silent may be one that cannot fire, and one that is only seen firing may always fire.
+        # So each scenario looks once at a time when nothing fires, and what is expected to fire stands in exp_samples.
+        firing, fire = 'ALERTS{alertstate="firing"}', set()
+        for case in re.split(r"^  - name: ", self.text, flags=re.M)[1:]:
+            name = case.splitlines()[0]
+            looks = re.findall(r"expr: '([^\n]*)'\n +exp_samples: \[(.*)\]", case) + re.findall(r"expr: '([^\n]*)', exp_samples: \[(.*)\]", case)
+            self.assertEqual(len(looks), len(re.findall(r"\bexp_samples:", case)), f"{name}: a look that this test cannot read")
+            expected = [found for expr, found in looks if firing in expr]
+            self.assertIn("", expected, f"{name}: nothing is ever silent")
+            fire.update(alert for found in expected for alert in re.findall(r'alertname="(\w+)"', found))
+        self.assertEqual({rule["alert"] for rule in rules} - fire, set())
+
     def test_every_rule_finds_what_it_looks_at(self):
         there = [(selector.name, {label: value for label, _, value in selector.matchers}) for _, selector in self.given]
         without = set()
@@ -375,8 +393,8 @@ class Scenarios(Named):
             for selector in promql.Query(rule["expr"]).selectors:
                 if not any(name == selector.name and takes(selector, labels) for name, labels in there):
                     without.add(rule["alert"])
-        # A rule that no scenario has the series for is never tried. There is one, which compares an hour with the day before it.
-        self.assertEqual(without, {"SparkplugStepSlower"})
+        # A rule that no scenario has the series for is never tried.
+        self.assertEqual(without, set())
 
 
 class Texts(unittest.TestCase):
@@ -417,6 +435,26 @@ class Texts(unittest.TestCase):
         interval = flags()["--self-check-interval"][0]
         overdue = next(rule for rule in rules if rule["alert"] == "SparkplugSelfCheckOverdue")
         self.assertIn(f"> {2 * int(interval.default)}\n", overdue["expr"])
+
+    def test_a_server_with_known_answers_has_passed_a_check_before_anybody_can_ask_it(self):
+        # SparkplugSelfCheckOverdue takes the 0 of a server that has passed no check for one that passed in 1970, and fires
+        # five minutes later (a scenario shows it). That is no false alert as long as no server shows this 0 with known
+        # answers: it checks itself before it listens, and without known answers the rule does not look.
+        source = rust()["crates/sparkplug-cli/src/serve.rs"]
+        check, listen = (source.index(call) for call in ("check_at_start(&m, &guard, &a, stall).await?", "socket.listen(BACKLOG)"))
+        self.assertLess(check, listen)
+        self.assertIn("if guard.known_answers() == 0 {\n        return Ok(0.0);", source)
+        self.assertIn('"When a self-check last passed, in seconds since 1970; 0 if none has.", checks.last_pass', rust()["crates/sparkplug-server/src/metrics.rs"])
+        overdue = next(rule for rule in rules if rule["alert"] == "SparkplugSelfCheckOverdue")
+        self.assertIn("and sparkplug_self_check_prompts > 0", overdue["expr"])
+        self.assertIn("    start_timestamp: 17", read(SCENARIOS))
+
+    def test_one_rejection_is_forgotten_before_the_alert_fires(self):
+        # A server that turns one request away is a server under load. The alert is for one that goes on with it.
+        rejecting = next(rule for rule in rules if rule["alert"] == "SparkplugRejecting")
+        (minutes,) = re.findall(r"^increase\(sparkplug_requests_total\{outcome=\"rejected\"\}\[(\d+)m\]\) > 0$", rejecting["expr"])
+        self.assertLess(int(minutes), int(re.fullmatch(r"(\d+)m", rejecting["for"])[1]))
+        self.assertIn(f"for {rejecting['for'][:-1]} minutes and more", rejecting["annotations"]["description"])
 
     def test_the_numbers_are_those_of_the_source(self):
         named = {rule["alert"]: rule for rule in rules}

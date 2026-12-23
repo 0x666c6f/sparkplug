@@ -14,6 +14,10 @@
 //!   breaks the protocol, and the reader is told so. [`crate::collective`] cannot do it.
 //! - **A send area is free** once the adapter has completed the message in it. `put` waits for
 //!   that; in lock-step use it is long done, since the peer has answered.
+//! - **The end.** [`RdmaTransport::close`] waits for the adapter to complete what this rank has put,
+//!   says goodbye and waits for the goodbye of the peer, so that neither is cut off. A plain drop
+//!   waits for the adapter too, at most [`RdmaOptions::send_timeout`], and says goodbye without
+//!   waiting for an answer: what this rank put arrives, what the peer still sends may not.
 //! - **Faults.** A write that fails kills its queue pair. The rank then cuts the control
 //!   connection, so the peer hears of it at once and not after its own timeout; waits on both
 //!   sides end with [`TpError::Unavailable`], and what arrived stays readable. An abort goes both
@@ -57,6 +61,8 @@ pub enum Posting {
     Direct,
     /// A thread that does nothing else, pinned to `cpu` if one is given: the proxy of ADR-009. It
     /// spins and costs a core. It sees a failed write at once, and the peer hears of it at once.
+    /// It ends, and the core is free, when the session is over: after an abort, a failure, or
+    /// the loss of the peer, which is then the failure that a `put` reports.
     Proxy { cpu: Option<usize> },
 }
 
@@ -78,7 +84,8 @@ pub struct RdmaOptions {
     pub persistence: Persistence,
     /// Bound of the meeting over TCP and of the greeting on the rails, each.
     pub connect_timeout: Duration,
-    /// How long a `put` waits for the adapter to finish the message before in the same mailbox.
+    /// How long a `put` waits for the adapter to finish the message before in the same mailbox, and a
+    /// drop for the adapter to finish what was put.
     pub send_timeout: Duration,
     /// Compared in the handshake: payload hash, engine version, kernel build and plan digest.
     pub digest: [u8; 32],
@@ -164,9 +171,9 @@ struct Shared {
     bytes: AtomicU64,
 }
 
-/// One rank's end of an RDMA link between two.
+/// One rank's end of an RDMA link between two. Dropped, it still sends what was put: see `drop`.
 pub struct RdmaTransport {
-    // First, so that the thread is gone before what it uses.
+    // Taken by `drop` once the last message is out.
     proxy: Option<Proxy>,
     shared: Arc<Shared>,
 }
@@ -200,10 +207,13 @@ fn unavailable(why: impl Into<String>) -> TpError {
     TpError::Unavailable(why.into())
 }
 
+/// Turns of a spinning wait before it gives the rest of its time slice away.
+const SPINS_PER_YIELD: u32 = 256;
+
 /// One turn of a spinning wait: mostly a pause, now and then the rest of the time slice.
 fn pause(spins: &mut u32) {
     *spins = spins.wrapping_add(1);
-    if *spins % 256 == 0 {
+    if *spins % SPINS_PER_YIELD == 0 {
         std::thread::yield_now();
     } else {
         std::hint::spin_loop();
@@ -317,6 +327,13 @@ impl Shared {
         Ok(())
     }
 
+    /// Waits, at most `timeout` in all, until the adapter is done with the newest message of every
+    /// mailbox: one that was put, or one whose doorbell a kernel rang.
+    fn flush(&self, timeout: Duration) -> Result<(), TpError> {
+        let deadline = Deadline::after(timeout);
+        (0..self.outgoing.len()).try_for_each(|m| self.wait_sent(m, self.window.rung(m), deadline.left().unwrap_or_default()))
+    }
+
     fn mailbox(&self, src: usize, dst: usize, m: usize) -> Result<Mailbox, TpError> {
         let ours = (src, dst) == (self.rank, self.peer()) || (src, dst) == (self.peer(), self.rank);
         match self.options.mailboxes.get(m) {
@@ -328,7 +345,11 @@ impl Shared {
 
 /// The thread of [`Posting::Proxy`]: posts what the doorbells announce, reaps completions, and
 /// passes an abort on to the window. After an abort or a failure nothing is posted any more: it
-/// ends and gives its core back.
+/// ends and gives its core back. The loss of the peer is such a failure. No write tells of it
+/// while no doorbell rings, so the proxy looks at the control connection whenever an idle round
+/// gives its time slice away: a peer whose connection is lost, or that said goodbye and then let
+/// go of its end, has no window left to write into. One that said goodbye and waits in `close`
+/// has, and is posted to as before.
 fn run_proxy(shared: &Shared, cpu: Option<usize>) {
     if let Some(cpu) = cpu {
         // Pinning is a request: on failure the thread runs where the scheduler puts it.
@@ -348,6 +369,12 @@ fn run_proxy(shared: &Shared, cpu: Option<usize>) {
         }
         if !busy {
             pause(&mut spins);
+            if spins % SPINS_PER_YIELD == 0 {
+                if let Some(TpError::Unavailable(why) | TpError::Protocol(why)) = shared.control.left(shared.peer()) {
+                    // Ends the loop, and the puts that nobody would post.
+                    shared.fail(why);
+                }
+            }
         }
     }
 }
@@ -356,6 +383,18 @@ impl RdmaTransport {
     /// Rank 0: waits for rank 1 on `listener`.
     pub fn leader(verbs: &Verbs, listener: &TcpListener, options: &RdmaOptions) -> Result<RdmaTransport, TpError> {
         Self::establish(0, verbs, options, |control| TcpTransport::leader(listener, control))
+    }
+
+    /// Rank 0, for a caller that can tell when rank 1 will not come: `gone` ends the wait for it on
+    /// `listener`, as in [`TcpTransport::establish_unless`]. The rails of this rank are opened first
+    /// all the same, so what they lack is said before anything of rank 1.
+    pub fn leader_unless(
+        verbs: &Verbs,
+        listener: &TcpListener,
+        options: &RdmaOptions,
+        gone: &mut dyn FnMut() -> Option<String>,
+    ) -> Result<RdmaTransport, TpError> {
+        Self::establish(0, verbs, options, |control| TcpTransport::leader_unless(listener, control, gone))
     }
 
     /// Rank 1: dials rank 0's control address.
@@ -462,9 +501,11 @@ impl RdmaTransport {
     pub fn close(self, timeout: Duration) -> Result<(), TpError> {
         let deadline = Deadline::after(timeout);
         let left = || deadline.left().unwrap_or_default();
-        let RdmaTransport { proxy, shared } = self;
-        let sent = (0..shared.outgoing.len()).try_for_each(|m| shared.wait_sent(m, shared.window.rung(m), left()));
-        drop(proxy);
+        let sent = self.shared.flush(timeout);
+        // The drop does not wait a second time for what this wait did not get.
+        self.shared.closing.store(true, Ordering::Release);
+        let shared = Arc::clone(&self.shared);
+        drop(self);
         let shared = Arc::into_inner(shared).expect("the proxy held the only other reference");
         let ended = shared.control.close(left());
         // An aborted session has nothing left to deliver.
@@ -472,6 +513,24 @@ impl RdmaTransport {
             Err(e) if e != TpError::Aborted => Err(e),
             _ => ended,
         }
+    }
+}
+
+impl Drop for RdmaTransport {
+    /// A `put` that returned `Ok` has sent its message, whatever comes after it: so the drop waits
+    /// until the adapter has completed every message of this rank, as [`RdmaTransport::close`] does.
+    /// Without the wait the proxy would be stopped before it had seen the last doorbells, and the
+    /// queue pairs destroyed under the writes that the adapter still held, while the control
+    /// connection said goodbye all the same. The wait is that of a `put` for its send area, at most
+    /// [`RdmaOptions::send_timeout`], and ends at once after an abort, a failure or the loss of the
+    /// peer. Then the fields go: the proxy, the rails, the window, and the control connection with
+    /// its goodbye.
+    fn drop(&mut self) {
+        if !self.shared.closing.load(Ordering::Acquire) {
+            let _ = self.shared.flush(self.shared.options.send_timeout);
+        }
+        // Here and not with the fields, so that the thread is gone before anything that it uses.
+        drop(self.proxy.take());
     }
 }
 
@@ -682,24 +741,33 @@ mod tests {
         }
     }
 
+    /// Two ranks on a net, each with a proxy and one mailbox of one value.
+    fn proxied(net: &Net) -> (RdmaTransport, RdmaTransport) {
+        let options = ["zero", "one"].map(|label| {
+            let rail = RailSpec { gid_index: Some(mock::GID_INDEX), ..RailSpec::new(net.adapter(label)) };
+            RdmaOptions { posting: Posting::Proxy { cpu: None }, ..RdmaOptions::new(rail, &[1]) }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let verbs = mock::verbs();
+        std::thread::scope(|scope| {
+            let b = scope.spawn(|| RdmaTransport::follower(&verbs, addr, &options[1]).unwrap());
+            (RdmaTransport::leader(&verbs, &listener, &options[0]).unwrap(), b.join().unwrap())
+        })
+    }
+
+    /// Whether the proxy of a rank still has its thread, and with it its core.
+    fn running(t: &RdmaTransport) -> bool {
+        !t.proxy.as_ref().unwrap().thread.as_ref().unwrap().is_finished()
+    }
+
     /// The proxy costs a core only while there is something to post. TP = 1 gets it back after an
     /// abort or a failure, before the transport is dropped.
     #[test]
     fn the_proxy_ends_with_the_session_not_with_the_transport() {
         for ending in [RdmaTransport::abort as fn(&RdmaTransport), RdmaTransport::sever] {
             let net = Net::new(Delivery::Immediate);
-            let options = ["zero", "one"].map(|label| {
-                let rail = RailSpec { gid_index: Some(mock::GID_INDEX), ..RailSpec::new(net.adapter(label)) };
-                RdmaOptions { posting: Posting::Proxy { cpu: None }, ..RdmaOptions::new(rail, &[1]) }
-            });
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap();
-            let verbs = mock::verbs();
-            let (a, b) = std::thread::scope(|scope| {
-                let b = scope.spawn(|| RdmaTransport::follower(&verbs, addr, &options[1]).unwrap());
-                (RdmaTransport::leader(&verbs, &listener, &options[0]).unwrap(), b.join().unwrap())
-            });
-            let running = |t: &RdmaTransport| !t.proxy.as_ref().unwrap().thread.as_ref().unwrap().is_finished();
+            let (a, b) = proxied(&net);
             assert!(running(&a) && running(&b));
             ending(&a);
             let start = Instant::now();
@@ -710,5 +778,64 @@ mod tests {
             drop((a, b));
             net.check().unwrap();
         }
+    }
+
+    /// The peer is gone, by a death or by a plain drop, and this rank neither aborts nor posts: there
+    /// is nobody left to post to, so its proxy ends too, and a `put` says who is missing.
+    #[test]
+    fn the_proxy_ends_when_the_peer_is_gone() {
+        let mut spinning = Vec::new();
+        for (ending, said) in [("death", "rank 1 is gone"), ("drop", "rank 1 has closed its end")] {
+            let net = Net::new(Delivery::Immediate);
+            let (a, b) = proxied(&net);
+            let b = match ending {
+                "death" => {
+                    b.sever();
+                    Some(b)
+                }
+                _ => {
+                    drop(b);
+                    None
+                }
+            };
+            let start = Instant::now();
+            while running(&a) && start.elapsed() < Duration::from_secs(10) {
+                std::thread::yield_now();
+            }
+            let put = a.put(1, 0, 1, &[1.0]);
+            if running(&a) {
+                spinning.push(format!("{ending}: after {:?}, and a put for nobody to post gave {put:?}", start.elapsed()));
+            } else {
+                assert!(matches!(&put, Err(TpError::Unavailable(why)) if why.contains(said)), "{ending}: a message for nobody to post: {put:?}");
+            }
+            drop((a, b));
+            net.check().unwrap();
+        }
+        assert!(spinning.is_empty(), "the peer is gone, and the proxy of the rank that is left still spins: {spinning:#?}");
+    }
+
+    /// A peer that closes in order has said goodbye, and receives until this rank has said it too:
+    /// the proxy goes on, and what is put then still arrives.
+    #[test]
+    fn the_proxy_stays_for_a_peer_that_waits_in_close() {
+        let net = Net::new(Delivery::Immediate);
+        let (a, b) = proxied(&net);
+        let wait = Duration::from_secs(20);
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| b.close(wait));
+            let start = Instant::now();
+            while a.shared.control.ended(1).is_none() {
+                assert!(start.elapsed() < wait, "the goodbye of the peer did not arrive");
+                std::thread::yield_now();
+            }
+            // Many rounds of the proxy.
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(running(&a), "the peer waits for this rank, with its window");
+            a.put(1, 0, 1, &[3.0]).unwrap();
+            a.close(wait).unwrap();
+            other.join().unwrap().unwrap();
+        });
+        assert_eq!(net.traffic().writes, 6, "two writes to itself, two greetings, the message and its flag");
+        net.check().unwrap();
     }
 }

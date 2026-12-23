@@ -4,6 +4,7 @@
 
 It needs Python 3.9 and nothing else. It builds nothing, starts no server and writes nothing in here. What only another
 program can judge (bash, systemd-analyze, promtool) is skipped where that is missing, and so is TOML before Python 3.11.
+The promtool is the one on the path, or the one that PROMTOOL names.
 The exit code is 0 if nothing is wrong and 1 if something is.
 
 Without ../crates, in a copy of this directory alone, nobody can tell whether a flag, a series or an endpoint exists. The
@@ -587,9 +588,13 @@ def alert_rules(wrong):
 
 @check("promtool")
 def promtool(wrong):
-    if not shutil.which("promtool"):
-        raise Skip("there is none on the path. It knows all of PromQL; `promtool check rules` is what a server does with the rules")
-    done = subprocess.run(["promtool", "check", "rules", str(HERE / RULES)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
+    named = os.environ.get("PROMTOOL")
+    tool = shutil.which(named or "promtool")
+    if not tool:
+        if named:  # whoever names one wants it asked
+            raise ValueError(f"PROMTOOL={named} is no program")
+        raise Skip("there is none on the path, and PROMTOOL names none. It knows all of PromQL; `promtool check rules` is what a server does with the rules")
+    done = subprocess.run([tool, "check", "rules", str(HERE / RULES)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8")
     if done.returncode != 0:
         wrong(done.stdout.strip())
     return "it takes the rules"

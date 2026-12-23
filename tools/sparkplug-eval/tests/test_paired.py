@@ -316,7 +316,7 @@ class RefusedTest(PairedTest):
             ({}, ("--effort", "medium"), "--effort medium: NemoChonk-Nano knows low, high and max"),
             ({}, ("--profile", own), "the suite quote does not apply to NemoChonk-Nano"),
             ({"arch": "tiny_fixture"}, (), "no settings are known for tiny_fixture: name some with --profile"),
-            ({"recipe": "w4-custom"}, (), "`w4-custom` is not a stock recipe of NemoChonk-Nano"),
+            ({"recipe": "w4-custom"}, (), "`w4-custom` is not a judged recipe of NemoChonk-Nano"),
             ({"arch": "qwen4_moe", "recipe": "int4-fp8"}, (), "out of the stock-only scope. --reference-only runs it"),
             ({}, ("--extra-body", '{"x_mtp_k": 1}'), "x_mtp_k is set by the runs themselves"),
             ({}, ("--extra-body", '{"model": "other"}'), "model is set by the runs themselves"),
@@ -344,13 +344,13 @@ class RefusedTest(PairedTest):
             with self.assertRaisesRegex(kit.UsageError, "http:// only") if refused else contextlib.nullcontext():
                 self.assertIsNone(paired.check_server(target, args, settings))
 
-    def test_what_is_not_stock_runs_for_reference_and_is_not_judged(self):
+    def test_a_recipe_for_reference_only_runs_and_is_not_judged(self):
         with nemo(arch="qwen4_moe", recipe="int4-fp8", mtp_k=0, faults=["cache_hurts"]) as server:
             args = ("--reference-only", "--compare", "cache", "--suites", "json")
             self.assertEqual(self.run_paired(server, *args), kit.OK, self.err)
             self.assertEqual(self.run_paired(server, *args, "--gate"), kit.NOT_JUDGED)
         self.assertEqual(set(self.verdicts.values()), {kit.UNJUDGED})
-        self.assertIn("for reference only: `int4-fp8` is not a stock recipe", self.reasons["answers@cache"])
+        self.assertIn("for reference only: `int4-fp8` is not a judged recipe", self.reasons["answers@cache"])
         self.assertIn("**Answers are lost** with the prefix cache.", self.out, "it is said all the same")
 
 
@@ -701,6 +701,14 @@ class PlanTest(PairedTest):
         # Its file leaves out `k`. A constraint applies to it as to the others.
         self.assertEqual([*self.planned("--profile", "qwen4")], ["served", "held", "cold", "alone", "all"])
         self.assertEqual(self.planned("--compare", "none", "--gsm8k", "test.jsonl")["all"][0], "1,740")
+
+    def test_a_plan_for_one_stream_leaves_out_the_arm_that_a_run_skips(self):
+        """It counted `alone`, 1,440 requests of 6,000: a run with --streams 1 skips that arm, "--streams is 1"."""
+        alone = self.planned("--streams", 1)
+        self.assertEqual({arm: row[0] for arm, row in alone.items()}, {
+            "served": "1,440", "held": "960", "k0": "1,440", "cold": "720", "all": "4,560",
+        })
+        self.assertIn("alone", self.planned("--streams", 2))
 
     def test_what_a_run_is_like_unless_told_otherwise(self):
         usual = paired.arguments([])

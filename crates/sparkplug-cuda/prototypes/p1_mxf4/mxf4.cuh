@@ -1,4 +1,4 @@
-/* mxf4.cuh — operands of the block-scaled FP4 tensor core (sm_121a) from stock MXFP4 records.
+/* mxf4.cuh — operands of the block-scaled FP4 tensor core (sm_121a) from the checkpoint's MXFP4 records.
  *
  * PROTOTYPE, not part of the build: build.rs compiles kernels/*.cu only. See ../README.md.
  *
@@ -7,7 +7,7 @@
  *   D[16×8] = (A · scale_A)[16×64] · (B · scale_B)[64×8] + C
  *
  * A and B are E2M1, four bits an element, with one UE8M0 scale per 32 elements of K: the encoding of
- * the checkpoint's MXFP4 experts (WEIGHT_FORMAT.md §6.6). A stock record therefore is the A operand:
+ * the checkpoint's MXFP4 experts (WEIGHT_FORMAT.md §6.6). A record of them therefore is the A operand:
  * no code is decoded, converted or requantised. B has to be E2M1 too, and activations are FP16, so
  * an activation is split into D digits, each an E2M1 operand of its own (`Digits` below). The digits
  * accumulate into one C, which makes the product exact up to the split's grid.

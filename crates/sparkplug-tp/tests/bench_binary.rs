@@ -160,7 +160,7 @@ fn a_listening_rank_and_a_dialing_rank_measure_together() {
     let (ours, theirs) = (rows(&leader), rows(&follower));
     let patterns = |rows: &[String]| rows.iter().map(|r| format!("{} {}", field(r, "pattern"), field(r, "bytes"))).collect::<Vec<_>>();
     assert_eq!(patterns(&ours), ["\"pingpong\" 4", "\"pingpong\" 9216", "\"allreduce\" 4", "\"allreduce\" 9216"]);
-    // Rank 1 only echoes in ping-pong: it times its all-reduce calls and nothing else.
+    // Rank 1 only echoes in ping-pong. Of the all-reduce both ranks have the samples: the mean of their two calls.
     assert_eq!(patterns(&theirs), ["\"allreduce\" 4", "\"allreduce\" 9216"]);
 }
 
@@ -307,7 +307,7 @@ fn a_rank_that_ends_before_it_dials_is_not_waited_for() {
     let out = run(&["--transport", "tcp", "--json", "--sizes", "4", "--iters", "20", "--peer-pin", "1023", "--timeout-ms", "2000"]);
     let (why, took) = (text(&out.stderr), start.elapsed());
     assert_eq!(out.status.code(), Some(1), "{why}");
-    assert!(why.contains("to CPU 1023") && why.contains("rank 1 ended with exit status: 1 before it dialed rank 0"), "{why}");
+    assert!(why.contains("to CPU 1023") && why.contains("rank 1 ended with exit status: 1 before it had met rank 0"), "{why}");
     assert!(took < Duration::from_secs(20), "rank 0 waited {took:?} for a rank that had ended");
     assert!(out.stdout.is_empty(), "a row of a case that failed");
 }

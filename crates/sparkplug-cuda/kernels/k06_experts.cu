@@ -285,10 +285,11 @@ struct Xg {
   static constexpr uint32_t Ss = kXgW * TPW * 8u * Gw;                 /* words: FP16 scales of a window */
   static constexpr uint32_t Xs = Rows * KW / 2u;                       /* words: FP16 activations of a window */
   static constexpr uint32_t Buf = Cs + Ss + Xs;
-  static constexpr uint32_t Red = NBUF * Buf / Cols / 8u * 8u;         /* routes per epilogue round */
-  static constexpr uint32_t Chunks = Cols / 64u, Step = kXgW / Chunks; /* epilogue: lines of a route, routes at once */
+  static constexpr uint32_t Rs = Cols + 4u;                            /* epilogue: words of a route, */
+  static constexpr uint32_t Red = NBUF * Buf / Rs / 8u * 8u;           /* routes a round, */
+  static constexpr uint32_t Chunks = Cols / 64u;                       /* and 64-value lines of a route */
   static_assert(KW % 128u == 0 && KW <= 256u && (NBUF == 1u || NBUF == 2u), "windows of k_expert_gemm");
-  static_assert(Rows % kXgW == 0 && kXgW % Chunks == 0 && Red >= 8u, "the maps of k_expert_gemm");
+  static_assert(Rows % kXgW == 0 && Red >= 8u, "the maps of k_expert_gemm");
 };
 
 __device__ __forceinline__ void mma_f16_new(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
@@ -323,13 +324,18 @@ __device__ __forceinline__ void mma_f16_acc(float c[4], const uint32_t a[4], uin
  * A batch runs the four MMAs of a scale group chained through one temporary and scales the FP32
  * group sum into its accumulators, as the template above does.
  *
- * The epilogue reuses the staging area as red[route][output row], Red routes a round, and writes
- * whole 64-value lines: STAGE 1 through `clamped_relu2 · 0.25` and the rotation (six butterfly
- * stages across a warp, the order of numerics::wht64_rotate), STAGE 2 times the route weight.
+ * W2 reads each route's h once, from DRAM. While it computes over a window it asks for the next one
+ * in L2, the routes' lines and the lines its code rows get to; W1's activations are few and stay.
+ *
+ * The epilogue reuses the staging area as red[route][output row], Red routes a round; four spare
+ * words a route keep the four rows a warp stores at once in different banks. A warp then takes a
+ * 64-value line of four routes at a time, a lane eight neighbours of one: STAGE 1 through
+ * `clamped_relu2 · 0.25` and the rotation (numerics::wht64_rotate in its order: three butterfly
+ * stages within a lane, three between lanes), STAGE 2 times the route weight.
  *
  * Shared memory, in 4-byte words: cs[Cs] | ss[Ss] | xs[Xs] (all three then red) | pre[2·(maxg + 1)]. */
 template <int STAGE, uint32_t TPW, uint32_t KW, uint32_t NBUF>
-__global__ void __launch_bounds__(kXgW * 32, 1) k_expert_gemm(ExpP p) {
+__global__ void __launch_bounds__(kXgW * 32, 1) k_expert_gemm(ExpP p, ClampP clamp) {
   using X = Xg<TPW, KW, NBUF>;
   spk_pdl_entry();
   extern __shared__ uint32_t smem[];
@@ -358,6 +364,12 @@ __global__ void __launch_bounds__(kXgW * 32, 1) k_expert_gemm(ExpP p) {
   }
   __syncthreads();
   const uint32_t total = pre[2u * size];
+  /* The rotation's signs: of the lane's eight values, and of its own part in the stages between lanes. */
+  float sgn[8], own[3];
+#pragma unroll
+  for (int i = 0; i < 8; i++) sgn[i] = STAGE == 1 && ((p.wht_mask >> (8u * (lane & 7u) + i)) & 1ull) ? -1.0f : 1.0f;
+#pragma unroll
+  for (int i = 0; i < 3; i++) own[i] = (lane >> i) & 1u ? -1.0f : 1.0f;
 
   for (uint32_t item = blockIdx.x; item < total; item += gridDim.x) {
     uint32_t gi = 0, hi = size; /* pre[2·gi] ≤ item < pre[2·hi] */
@@ -431,6 +443,20 @@ __global__ void __launch_bounds__(kXgW * 32, 1) k_expert_gemm(ExpP p) {
       }
     };
     const uint32_t nw = (p.k + KW - 1u) / KW;
+    /* STAGE 2: the lines of window w's routes, and those of its code rows that begin with it. */
+    auto ahead = [&](uint32_t w) {
+      const uint32_t k0 = w * KW;
+#pragma unroll
+      for (int i = 0; i < (int)(X::Rows / kXgW); i++) {
+        if (on[i]) spk_prefetch_l2(xrow[i] - lane + k0 / 2u, min(KW, p.k - k0) * 2u, lane, 32u);
+      }
+      if (k0 % 512u) return;
+#pragma unroll
+      for (uint32_t j = 0; j < TPW; j++) {
+        const uint32_t tile = sub * (kXgW * TPW) + j * kXgW + warp;
+        if (tile < tiles && lane < 16u) spk_prefetch_l2(rec + p.off_codes + ((uint64_t)tile * 16u + lane) * (rw * 4u) + k0 / 4u, 128u, 0u, 1u);
+      }
+    };
     if (NBUF == 2u) {
       issue(0);
       cp_commit();
@@ -444,6 +470,7 @@ __global__ void __launch_bounds__(kXgW * 32, 1) k_expert_gemm(ExpP p) {
        * window w + 1 now takes. */
       cp_wait<0>();
       __syncthreads();
+      if (STAGE == 2 && w + 1u < nw) ahead(w + 1u);
       if (NBUF == 2u) {
         if (w + 1u < nw) issue(w + 1u);
         cp_commit();
@@ -492,27 +519,28 @@ __global__ void __launch_bounds__(kXgW * 32, 1) k_expert_gemm(ExpP p) {
     }
     if (NBUF == 2u) __syncthreads();
 
-    /* The lane holds rows r_lo, r_lo + 8 of its tiles and, per batch, routes 2tq, 2tq + 1. Warp w
-     * then writes line w % Chunks of routes w / Chunks + Step·i. */
+    /* The lane holds rows r_lo, r_lo + 8 of its tiles and, per batch, routes 2tq, 2tq + 1. Then the
+     * warps deal out the lines of four routes each: lane 8j + o has values 8o … 8o + 7 of the j-th. */
+    const uint32_t oct = lane & 7u, jr = lane >> 3;
     for (uint32_t rd = 0; rd * X::Red < nb_live * 8u; rd++) {
 #pragma unroll
       for (int j = 0; j < (int)TPW; j++) {
 #pragma unroll
         for (int b = 0; b < (int)X::NB; b++) {
           if ((uint32_t)b * 8u >= rd * X::Red && (uint32_t)b * 8u < (rd + 1u) * X::Red) {
-            float* dst = red + ((uint32_t)b * 8u - rd * X::Red + 2u * tq) * X::Cols + (j * kXgW + warp) * 16u + r_lo;
+            float* dst = red + ((uint32_t)b * 8u - rd * X::Red + 2u * tq) * X::Rs + (j * kXgW + warp) * 16u + r_lo;
             dst[0] = tot[j][b][0];
-            dst[X::Cols] = tot[j][b][1];
+            dst[X::Rs] = tot[j][b][1];
             dst[8] = tot[j][b][2];
-            dst[X::Cols + 8u] = tot[j][b][3];
+            dst[X::Rs + 8u] = tot[j][b][3];
           }
         }
       }
       __syncthreads();
-      const uint32_t ch = warp % X::Chunks;
-      const uint32_t n = sub * X::Cols + ch * 64u + 2u * lane;
-      for (uint32_t rr = warp / X::Chunks; rr < X::Red; rr += X::Step) {
-        const uint32_t m = rd * X::Red + rr;
+      const uint32_t left = min(X::Red, cnt - rd * X::Red); /* at least 1: the last batch has a route */
+      for (uint32_t i = warp; i < (left + 3u) / 4u * X::Chunks; i += kXgW) {
+        const uint32_t ch = i % X::Chunks, rr = i / X::Chunks * 4u + jr;
+        const uint32_t m = rd * X::Red + rr, n = sub * X::Cols + ch * 64u + oct * 8u;
         bool ok = m < cnt && n < p.n;
         uint32_t t = 0, sl = 0;
         if (m < cnt) {
@@ -521,23 +549,51 @@ __global__ void __launch_bounds__(kXgW * 32, 1) k_expert_gemm(ExpP p) {
           ok = ok && t < p.rows && sl < p.top_k;
         }
         const uint64_t at = ((uint64_t)t * p.top_k + sl) * p.n + n;
-        float v0 = red[rr * X::Cols + ch * 64u + 2u * lane], v1 = red[rr * X::Cols + ch * 64u + 2u * lane + 1u];
+        const float4* src = (const float4*)(red + rr * X::Rs + ch * 64u + oct * 8u);
+        const float4 lo = src[0], up = src[1];
+        float v[8] = {lo.x, lo.y, lo.z, lo.w, up.x, up.y, up.z, up.w};
         if (STAGE == 1) {
-          v0 = clamped_relu2_f32(v0, p.clamp) * 0.25f;
-          v1 = clamped_relu2_f32(v1, p.clamp) * 0.25f;
-          if ((p.wht_mask >> (2u * lane)) & 1ull) v0 = -v0;
-          if ((p.wht_mask >> (2u * lane + 1u)) & 1ull) v1 = -v1;
-          float ha = v0 + v1, hb = v0 - v1;
-          for (uint32_t st = 0; st < 5u; st++) {
-            const float pa = __shfl_xor_sync(0xFFFFFFFFu, ha, 1 << st), pb = __shfl_xor_sync(0xFFFFFFFFu, hb, 1 << st);
-            const bool upper = (lane >> st) & 1u;
-            ha = upper ? pa - ha : ha + pa;
-            hb = upper ? pb - hb : hb + pb;
+          if (clamp.s > 0.0f) {
+#pragma unroll
+            for (int q = 0; q < 8; q++) {
+              const float c = clamp_tanh(v[q], clamp);
+              v[q] = c * c * 0.25f;
+            }
+          } else { /* a clamp that is not a power of two */
+#pragma unroll
+            for (int q = 0; q < 8; q++) v[q] = clamped_relu2_f32(v[q], p.clamp) * 0.25f;
           }
-          if (ok) *(uint32_t*)(p.h + at) = (uint32_t)f32_to_f16(ha * 0.125f) | ((uint32_t)f32_to_f16(hb * 0.125f) << 16);
+          /* Factors of ±1 in a fused multiply-add: the sum or the difference, rounded once as either is. */
+#pragma unroll
+          for (int q = 0; q < 8; q += 2) {
+            const float a = v[q], b = v[q + 1] * sgn[q + 1];
+            v[q] = fmaf(a, sgn[q], b);
+            v[q + 1] = fmaf(a, sgn[q], -b);
+          }
+#pragma unroll
+          for (int st = 2; st < 8; st *= 2) {
+#pragma unroll
+            for (int q = 0; q < 8; q++) {
+              if (q & st) continue;
+              const float a = v[q], b = v[q + st];
+              v[q] = a + b;
+              v[q + st] = a - b;
+            }
+          }
+#pragma unroll
+          for (int st = 0; st < 3; st++) {
+#pragma unroll
+            for (int q = 0; q < 8; q++) v[q] = fmaf(v[q], own[st], __shfl_xor_sync(0xFFFFFFFFu, v[q], 1 << st));
+          }
+          if (ok) {
+            *(uint4*)(p.h + at) = make_uint4(pack_f16(v[0] * 0.125f, v[1] * 0.125f), pack_f16(v[2] * 0.125f, v[3] * 0.125f),
+                                             pack_f16(v[4] * 0.125f, v[5] * 0.125f), pack_f16(v[6] * 0.125f, v[7] * 0.125f));
+          }
         } else if (ok) {
           const float wgt = p.g_weight[ent0 + m];
-          *(unsigned long long*)(p.y + at) = (unsigned long long)__float_as_uint(v0 * wgt * 4.0f) | ((unsigned long long)__float_as_uint(v1 * wgt * 4.0f) << 32);
+          float4* const y = (float4*)(p.y + at);
+          y[0] = make_float4(v[0] * wgt * 4.0f, v[1] * wgt * 4.0f, v[2] * wgt * 4.0f, v[3] * wgt * 4.0f);
+          y[1] = make_float4(v[4] * wgt * 4.0f, v[5] * wgt * 4.0f, v[6] * wgt * 4.0f, v[7] * wgt * 4.0f);
         }
       }
       __syncthreads();
@@ -962,9 +1018,10 @@ struct XgPlan {
 };
 
 /* What the cp.async staging of `k_expert_gemm` relies on: 16-byte code pieces and 4-byte scale
- * pairs (both stages' K a multiple of 128), with records and their code and scale parts aligned. */
+ * pairs (both stages' K a multiple of 128), with records and their code and scale parts aligned; and
+ * its epilogue on results that move by 16 bytes. */
 bool xg_fits(const ExpP& w1, const ExpP& w2) {
-  return w1.n % 128u == 0 && w1.k % 128u == 0 && ((uintptr_t)w1.rec | w1.stride | w1.off_codes | w2.off_codes) % 16u == 0 &&
+  return w1.n % 128u == 0 && w1.k % 128u == 0 && ((uintptr_t)w1.rec | w1.stride | w1.off_codes | w2.off_codes) % 16u == 0 && ((uintptr_t)w1.h | (uintptr_t)w1.y) % 16u == 0 &&
          (w1.off_scales | w2.off_scales) % 4u == 0 && XgPlan<1>::smem(w1.maxg) <= kXgSmemLimit && XgPlan<2>::smem(w1.maxg) <= kXgSmemLimit;
 }
 
@@ -980,7 +1037,9 @@ SpkStatus launch_gemm(SpkRt* rt, const ExpP& p) {
   /* One block per SM; fewer when the window has fewer items. */
   const uint64_t worst = ((uint64_t)p.maxg + (uint64_t)p.rows * p.top_k / P::X::Rows) * ((p.n / 16u + kXgW * P::TPW - 1u) / (kXgW * P::TPW));
   const uint32_t blocks = (uint32_t)(worst < (uint64_t)rt->sm_count ? worst : (uint64_t)rt->sm_count);
-  spk_launch(rt, kernel, blocks, kXgW * 32u, P::smem(p.maxg), p);
+  ClampP clamp;
+  clamp.set(p.clamp);
+  spk_launch(rt, kernel, blocks, kXgW * 32u, P::smem(p.maxg), p, clamp);
   return spk_launched(rt, STAGE == 1 ? "expert W1 gemm" : "expert W2 gemm");
 }
 

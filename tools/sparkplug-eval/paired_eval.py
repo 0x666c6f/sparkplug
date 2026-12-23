@@ -1290,7 +1290,7 @@ def arguments(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--prod-bench", metavar="BINARY", default="prod-bench", help="(default: %(default)s)")
     p.add_argument("--gsm8k-items", type=kit.positive, default=GSM8K_ITEMS, metavar="N", help="(default: %(default)s)")
     p.add_argument("--reference-only", action="store_true",
-                   help="allow a recipe that is not stock; nothing is judged then")
+                   help="allow a recipe that the model's file does not list as judged; nothing is judged then")
     p.add_argument("--plan", action="store_true", help="say how many requests and tokens this takes, and ask nothing")
     p.add_argument("--resume", action="store_true",
                    help="go on with the run in --out-dir that was cut off, and ask only what has no answer there. A "
@@ -1352,11 +1352,11 @@ def check_server(target: kit.Target, args: argparse.Namespace, settings: model_s
         return DRY_RUN
     recipe = target.x_sparkplug.get("recipe")
     recipe = None if recipe is None else str(recipe)
-    why = settings.not_stock(recipe)
+    why = settings.not_judged(recipe)
     if why and not args.reference_only:
-        raise kit.UsageError(f"`{recipe}` is not a stock recipe of {settings.title}: {why}. --reference-only runs it "
+        raise kit.UsageError(f"`{recipe}` is not a judged recipe of {settings.title}: {why}. --reference-only runs it "
                              "all the same, and judges nothing")
-    return f"for reference only: `{recipe}` is not a stock recipe" if why else None
+    return f"for reference only: `{recipe}` is not a judged recipe" if why else None
 
 
 def choose(target: kit.Target, args: argparse.Namespace, questions: Questions) -> tuple[list[Axis], dict, dict]:
@@ -1392,7 +1392,9 @@ def main(argv: list[str] | None = None) -> int:
     args = arguments(argv)
     if args.plan:
         settings = model_settings.named("nemochonk-nano" if args.profile == "auto" else args.profile)
-        wanted = {"served", *(AXES[name].arm for name in args.compare if settings.comparisons[name] is True)}
+        # As `choose`, as far as it needs no server: one stream at a time is the arm `alone` already.
+        asked = [name for name in args.compare if not (name == "streams" and args.streams == 1)]
+        wanted = {"served", *(AXES[name].arm for name in asked if settings.comparisons[name] is True)}
         arms = [arm for name, arm in ARMS.items() if name in wanted]
         kit.say(plan(Questions(args, settings), arms, args.streams, args.gsm8k_items if args.gsm8k else 0))
         return kit.OK

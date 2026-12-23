@@ -1,7 +1,7 @@
 /* sparkplug_m2.h — the M2 additions to the C interface (ROADMAP.md §5 items 3, 3a, 3b, 7–10):
  * the step-graph glue and the entry points of levers L1–L4.
  *
- * Additive: sparkplug_cuda.h is unchanged, its 30 functions keep their meaning and the ABI version
+ * Additive: the functions of sparkplug_cuda.h, 36 today, keep their meaning and the ABI version
  * stays 1. Everything here follows CUDA_KERNELS.md §1.2 — no host synchronisation, no allocation,
  * no host branch on device data, every pointer an engine-lifetime constant — so each launcher can
  * be captured into a step graph.
@@ -38,8 +38,9 @@ enum { SPK_SG_ADVANCE = 1u,   /* move next_drafts[] into the window: the next st
 
 /* SpkBatchView.flags, bits 8..12: the first batch entry of the next launch's window. The host
  * writes 0 with the batch view; spk_sg_end moves it on by the graph's entries and back to 0 after
- * the last window, so a batch of more slots than the graph has entries (9..16 on the B = 8 graph)
- * is the same graph launched again, with nothing written in between. */
+ * the last window, so a batch of more slots than the graph has entries is the same graph launched
+ * again, with nothing written in between. No batch has more today: 9..16 slots run once, on the
+ * graph of 16 entries. */
 #define SPK_BV_FIRST_SHIFT 8
 #define SPK_BV_FIRST_MASK 0x1Fu
 

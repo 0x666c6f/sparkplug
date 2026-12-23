@@ -10,7 +10,7 @@ use sparkplug_core::telemetry::{Span, SpanKind, StepShapeWord};
 use super::*;
 use crate::events::Step;
 use crate::host::Host;
-use crate::ledger::tests::stock_plan;
+use crate::ledger::tests::nano_plan;
 use crate::model::tests::{facts, weights};
 use crate::testing::{engine, engine_with, heap, holding, request, sources, Dice, Fake};
 use crate::watch::{Verdicts, COLLAPSED};
@@ -18,7 +18,7 @@ use crate::{Probe, Sources};
 
 const EPOCH: u64 = 1_797_926_400_000_000;
 
-/// The sampler of a made-up engine that serves the stock model.
+/// The sampler of a made-up engine that serves NemoChonk-Nano.
 struct Bench {
     s: Sampler,
     fake: Fake,
@@ -34,7 +34,7 @@ struct Bench {
 impl Bench {
     fn new() -> Bench {
         let facts = EngineFacts { slots: Fake::SLOTS, max_concurrency: Fake::SLOTS, ..facts() };
-        let s = Sampler::new(Fixed { facts, weights: weights(), plan: stock_plan(Fake::SLOTS), records: true, epoch_unix_us: EPOCH });
+        let s = Sampler::new(Fixed { facts, weights: weights(), plan: nano_plan(Fake::SLOTS), records: true, epoch_unix_us: EPOCH });
         let mut input = Input::new();
         input.state = EngineState::Busy;
         input.sensed.machine = Machine { total: 128 << 30, available: 60 << 30, page_cache: 32 << 30, dirty: 0, swap_free: 0, pressure: Some(0.0) };
@@ -74,7 +74,7 @@ impl Bench {
     }
 }
 
-/// The steps of the stock model by how many streams run and how many of them a program has: 18.2 ms for one, 37.7 ms for eight.
+/// The steps of NemoChonk-Nano by how many streams run and how many of them a program has: 18.2 ms for one, 37.7 ms for eight.
 fn took(streams: usize, entries: usize) -> u64 {
     if streams == 1 {
         18_200
@@ -557,7 +557,7 @@ fn totals_that_nobody_knew_before_have_not_risen() {
 #[test]
 fn facts_that_contradict_each_other_break_nothing() {
     let mut b = Bench::new();
-    let mut plan = stock_plan(Fake::SLOTS);
+    let mut plan = nano_plan(Fake::SLOTS);
     plan.files.push(crate::FileRow { id: "artifact_cache".into(), path: "/nowhere".into(), range: std::ops::Range { start: 9, end: 3 } });
     let facts = EngineFacts { peak_bytes_per_s: Some(0.0), sustained_bytes_per_s: Some(f64::NAN), ..b.s.facts.clone() };
     let table = WeightPart { component: "ngram_table".into(), block: None, format: "INT8".into(), tensors: 1, bytes: 1 << 40 };
@@ -621,7 +621,7 @@ fn a_loss_is_no_time_between_tokens() {
 fn a_machine_with_less_memory_than_its_gpu_does_not_start_under_pressure() {
     let start = |vram| {
         let mut b = Bench::new();
-        let mut plan = stock_plan(Fake::SLOTS);
+        let mut plan = nano_plan(Fake::SLOTS);
         plan.available_before = Some(30 << 30);
         b.s.ledger = Ledger::new(plan, &b.s.facts, &b.s.weights);
         let fake = crate::gpu::tests::gb10();

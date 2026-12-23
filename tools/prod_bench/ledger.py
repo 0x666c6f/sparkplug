@@ -490,7 +490,8 @@ def main(argv=None):
     if (a.what == "check") == bool(a.reports):
         ap.error("`check` takes no report" if a.reports else f"`{a.what}` needs a report")
     if a.what == "check":
-        # A shallow clone, as in CI, has the ledger and not the commits it names. That each row names one it can see.
+        # A shallow clone has the ledger and not the commits it names. That each row names one it can see. CI's job
+        # `tools` fetches the whole history (.github/workflows/ci.yml).
         shallow = git("rev-parse", "--is-shallow-repository")
         blind = {"false": None, "true": "a shallow clone"}.get(shallow, "git does not know this repository")
         found = list(faults(read(a.ledger), known=commit_name if blind else commit_of))

@@ -488,6 +488,19 @@ class Mutants(Case):
                 if how == "caught":
                     self.assertEqual(said, next(line for line in out.splitlines() if line.startswith(("FAILED", "emulator:"))))
 
+    def test_a_test_that_somebody_stopped_saw_nothing(self):
+        """Only signal 9 was somebody's: a test that `kill`, a closed terminal or Ctrl-C ended had caught its bug."""
+        for sent in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT, signal.SIGKILL):
+            with self.subTest(sent):
+                out, code, _ = proto.execute(SH, "-c", f"echo ok; kill -{int(sent)} $$")
+                self.assertEqual((code, proto.verdict(out, code)[0]), (-sent, "NOT RUN"))
+        for crash in (signal.SIGSEGV, signal.SIGBUS, signal.SIGFPE, signal.SIGILL, signal.SIGABRT):
+            with self.subTest(crash):
+                out, code, _ = proto.execute(SH, "-c", f"echo ok; kill -{int(crash)} $$")
+                self.assertEqual((code, proto.verdict(out, code)[0]), (-crash, "caught"))
+        # The limit of execute(): blocks that wait for each other never stop, and that is the bug's doing.
+        self.assertEqual(proto.verdict("FAILED: p4_order, signal 24 (CPU time limit exceeded)\n", -signal.SIGXCPU)[0], "caught")
+
     def test_without_a_bug_the_tests_must_pass(self):
         self.patch(test=lambda names, quick: 1)
         self.assertEqual(self.main("mutants", "p4_order")[0], "a test that fails without a bug says nothing about one")

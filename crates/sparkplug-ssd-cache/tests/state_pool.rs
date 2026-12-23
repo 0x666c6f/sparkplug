@@ -979,11 +979,53 @@ fn a_store_for_slots_of_another_geometry_is_refused() {
     assert!(matches!(SsdStatePool::new(pool, cache, &setup.ssd), Err(SsdCacheError::Config(_))));
 }
 
+/// What the pool `wrap` makes of `inner` restores of `prompt`, asked twice, and whether it is the pool alone:
+/// it has no monitor and no store, and nothing to do while the engine is idle.
+fn passes_through<P: StatePool>(g: StateGeometry, wrap: impl FnOnce(HostStatePool) -> SsdStatePool<P>, device: &mut Device) -> (Vec<Position>, bool) {
+    let mut pool = wrap(HostStatePool::new(g, Setup::default().pool, device).unwrap());
+    let prompt = stream(1, 300);
+    let mut restored = vec![];
+    for _ in 0..2 {
+        let mut lease = pool.acquire(&prompt, UseAndStore, device).unwrap();
+        let at = lease.restored_to;
+        restored.push(at);
+        pool.commit(&mut lease, &prompt[at as usize..], 300);
+        pool.release(lease, Outcome::Ok);
+        assert_eq!(pool.maintain(device), None);
+    }
+    (restored, pool.monitor().is_none() && pool.cache().is_none())
+}
+
+/// A restore writes its checkpoint into the ring entry after the slot's current one. A dense model that keeps
+/// the K and V of its windowed layers in a ring has state, in a ring of one entry. Like an architecture without
+/// state it goes on without the SSD prefix cache, and is not refused the start: neither where the pool opens
+/// the directory, which it then leaves alone, nor where it is given a store that is open already.
 #[test]
-fn a_restore_needs_a_second_ring_entry() {
-    let mut setup = Setup::default();
-    setup.geometry.ring_entries = 1;
-    assert!(matches!(Engine::try_on(SimFs::new(), setup), Err(SsdCacheError::Config(_))));
+fn a_state_ring_of_one_entry_goes_on_without_the_ssd_prefix_cache() {
+    let one_entry = StateGeometry { ring_entries: 1, ..geometry() };
+    let stateless = StateGeometry { recurrent_bytes: 0, ..geometry() };
+    for g in [one_entry, stateless] {
+        let mut device = Device::new();
+        let (alone, _) =
+            passes_through(g, |inner| SsdStatePool::open(inner, Path::new("/nowhere"), &names(&geometry()), Setup::default().ssd).unwrap().0, &mut device);
+        assert_eq!(alone[0], 0, "{g:?}");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("cache");
+        let mut report = None;
+        let open = |inner| {
+            let (pool, r) = SsdStatePool::open(inner, &dir, &names(&g), Setup::default().ssd).unwrap();
+            report = Some(r.is_none());
+            pool
+        };
+        assert_eq!(passes_through(g, open, &mut device), (alone.clone(), true), "{g:?}");
+        assert!(report == Some(true) && !dir.exists(), "{g:?}");
+
+        let setup = Setup::default();
+        let (cache, _) = SsdPrefixCache::open_on(Arc::new(SimFs::new()), Path::new(DIR), &names(&g), setup.ssd.clone()).unwrap();
+        let given = |inner| SsdStatePool::new(inner, cache, &setup.ssd).unwrap();
+        assert_eq!(passes_through(g, given, &mut device), (alone, true), "{g:?}");
+    }
 }
 
 #[test]

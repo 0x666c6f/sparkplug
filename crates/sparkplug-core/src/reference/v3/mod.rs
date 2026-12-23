@@ -67,6 +67,13 @@ pub fn run(m: &mut dyn Memory, call: &V3Call<'_>) -> Result<(), BackendError> {
 pub trait Memory {
     fn load(&mut self, at: Dev, out: &mut [u8]) -> Result<(), BackendError>;
     fn store(&mut self, at: Dev, bytes: &[u8]) -> Result<(), BackendError>;
+    /// The `n` bytes at `at`. A memory that can tell whether they are there does so before it makes room
+    /// for them: `n` may be whatever a descriptor says.
+    fn fetch(&mut self, at: Dev, n: usize) -> Result<Vec<u8>, BackendError> {
+        let mut b = vec![0u8; n];
+        self.load(at, &mut b)?;
+        Ok(b)
+    }
 }
 
 impl Memory for Mem {
@@ -76,13 +83,14 @@ impl Memory for Mem {
     fn store(&mut self, at: Dev, bytes: &[u8]) -> Result<(), BackendError> {
         self.write(at, bytes)
     }
+    fn fetch(&mut self, at: Dev, n: usize) -> Result<Vec<u8>, BackendError> {
+        self.read(at, n)
+    }
 }
 
 impl dyn Memory + '_ {
     fn bytes(&mut self, at: Dev, n: usize) -> Result<Vec<u8>, BackendError> {
-        let mut b = vec![0u8; n];
-        self.load(at, &mut b)?;
-        Ok(b)
+        self.fetch(at, n)
     }
 
     fn f32s(&mut self, at: Dev, n: usize) -> Result<Vec<f32>, BackendError> {

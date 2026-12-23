@@ -246,9 +246,15 @@ def compute_mxfp8_qscale_f32(weight_f32: np.ndarray, group_size: int = QSCALE_GR
 
 
 def unit_rms_bf16_np(x: np.ndarray, eps: float = 1e-5) -> np.ndarray:
-    """u(x) = bf16(x / sqrt(mean(x^2) + eps)) matching forward.rs::unit_rms_bf16."""
+    """u(x) = bf16(x / sqrt(mean(x^2) + eps)), bit for bit forward.rs::unit_rms_bf16.
+
+    The squares are added one after the other in FP32, as the engine adds them. np.mean adds them in pairs, which gives
+    another sum in the last bit, and now and then another BF16 value.
+    """
     xf = np.asarray(x, dtype=np.float32)
-    ms = np.mean(xf * xf, axis=-1, keepdims=True)
+    if xf.shape[-1] == 0:
+        raise ValueError("a vector without values has no RMS")
+    ms = np.cumsum(xf * xf, axis=-1, dtype=np.float32)[..., -1:] / np.float32(xf.shape[-1])
     r = np.float32(1.0) / np.sqrt(ms + np.float32(eps))
     return round_bf16_np(xf * r)
 

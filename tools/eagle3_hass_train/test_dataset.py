@@ -11,7 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Dict, List
+from typing import Any, Dict, Iterator, List
 from unittest import mock
 
 import numpy as np
@@ -21,7 +21,7 @@ if str(TOOL_DIR) not in sys.path:
     sys.path.insert(0, str(TOOL_DIR))
 os.environ.setdefault("OMP_NUM_THREADS", "1")  # Before torch loads: for such small models more threads only cost time.
 
-from dataset import HAS_TORCH, HEADER_STRUCT, MmapShard, MmapShardDataset, ShardWriter, collate_trajectories_torch  # noqa: E402
+from dataset import HAS_TORCH, HEADER_STRUCT, MmapShard, MmapShardDataset, ShardWriter, collate_trajectories_torch, write_shard_in_blocks  # noqa: E402
 from model import f32_to_bf16_u16  # noqa: E402
 
 D, TOP_K = 4, 3
@@ -127,6 +127,107 @@ class TestWriter(_InTempDir):
         self.assertEqual((path.read_bytes(), list(self.dir.iterdir())), (old, [path]))
 
 
+class TestWriterInBlocks(_InTempDir):
+    """write_shard_in_blocks: the same file as ShardWriter, from rows that come a few at a time."""
+
+    def columns(self, lengths: List[int]) -> Dict[str, np.ndarray]:
+        seqs = [sequence(n, seed) for seed, n in enumerate(lengths)]
+        return {
+            "tokens": np.concatenate([s["tokens"] for s in seqs]),
+            "taps_u16": np.concatenate([f32_to_bf16_u16(s["taps"]) for s in seqs]),
+            "teacher_topk_ids": np.concatenate([s["teacher_topk_ids"] for s in seqs]),
+            "teacher_topk_logits": np.concatenate([s["teacher_topk_logits"].astype(np.float16) for s in seqs]),
+        }
+
+    @staticmethod
+    def blocks(array: np.ndarray, rows: int) -> Iterator[np.ndarray]:
+        return (array[i : i + rows] for i in range(0, len(array), rows))
+
+    def write(self, lengths: List[int], rows: int = 3, name: str = "b.e3hs", prompt_lens: Any = None, **columns: Any) -> Path:
+        cols = {**self.columns(lengths), **columns}
+        return write_shard_in_blocks(self.dir / name, D, TOP_K, (2, 20, 39), lengths, prompt_lens, *(self.blocks(c, rows) if isinstance(c, np.ndarray) else c for c in cols.values()))
+
+    def test_it_is_the_file_that_the_writer_in_memory_writes(self) -> None:
+        lengths = [5, 1, 9, 2]
+        want = self.shard(*lengths).read_bytes()
+        for rows in (1, 3, 4, 100):
+            self.assertEqual(self.write(lengths, rows).read_bytes(), want, rows)
+        # And with prompt lengths, the file of version 2
+        writer = ShardWriter(d_model=D, top_k=TOP_K)
+        for seed, (length, prompt) in enumerate(zip(lengths, (2, 1, 0, 2))):
+            writer.add_sequence(**sequence(length, seed), prompt_len=prompt)
+        want = writer.write(self.dir / "v2.e3hs").read_bytes()
+        self.assertEqual(self.write(lengths, prompt_lens=[2, 1, 0, 2]).read_bytes(), want)
+        with MmapShard(self.dir / "b.e3hs") as shard:
+            self.assertEqual((shard.header.version, shard.prompt_lens.tolist()), (2, [2, 1, 0, 2]))
+
+    def test_blocks_of_any_sizes_and_types_of_ids(self) -> None:
+        lengths = [4, 6]
+        cols = self.columns(lengths)
+        uneven = [cols["tokens"][:1].astype(np.uint32), cols["tokens"][1:1], cols["tokens"][1:8].astype(np.int64), cols["tokens"][8:].astype(np.uint8)]
+        self.assertEqual(self.write(lengths, tokens=iter(uneven)).read_bytes(), self.shard(*lengths).read_bytes())
+
+    def test_what_it_refuses_leaves_no_file(self) -> None:
+        lengths = [4, 6]
+        cols = self.columns(lengths)
+
+        def changed(name: str, at: Any, value: Any, dtype: Any = None) -> np.ndarray:
+            array = np.array(cols[name], dtype=dtype or cols[name].dtype)
+            array[at] = value
+            return array
+
+        for kw, want in (
+            ({"tokens": cols["tokens"][:-1]}, "9 rows of tokens for sequences of 10 tokens"),
+            ({"taps_u16": np.concatenate([cols["taps_u16"], cols["taps_u16"][:1]])}, "11 rows of taps for sequences of 10 tokens"),
+            ({"teacher_topk_logits": cols["teacher_topk_logits"][:4]}, "4 rows of teacher_topk_logits for sequences of 10 tokens"),
+            ({"tokens": changed("tokens", 3, -1)}, "tokens must be token ids: integers from 0 to 2**31 - 1"),
+            ({"tokens": changed("tokens", 3, 2**31, np.int64)}, "tokens must be token ids"),
+            ({"tokens": cols["tokens"].astype(np.float32)}, "tokens must be token ids"),
+            ({"teacher_topk_ids": changed("teacher_topk_ids", (9, 2), -5)}, "teacher_topk_ids must be token ids"),
+            ({"teacher_topk_ids": cols["teacher_topk_ids"][:, :2]}, "a block of teacher_topk_ids has the shape (3, 2), and a row of them (3,)"),
+            ({"taps_u16": cols["taps_u16"][:, :2]}, "a block of taps has the shape (3, 2, 4), and a row of them (3, 4)"),
+            ({"taps_u16": cols["taps_u16"].astype(np.float32)}, "taps must be BF16 bit patterns in uint16, not float32"),
+            ({"taps_u16": changed("taps_u16", (7, 1, 0), 0x7F80)}, "taps that are not finite in BF16"),
+            ({"taps_u16": changed("taps_u16", (0, 2, 3), 0xFFC0)}, "taps that are not finite in BF16"),
+            ({"teacher_topk_logits": cols["teacher_topk_logits"].astype(np.float32)}, "teacher_topk_logits must be float16, not float32"),
+            ({"teacher_topk_logits": changed("teacher_topk_logits", (2, 0), np.inf)}, "teacher_topk_logits that are not numbers, or beyond float16"),
+            ({"teacher_topk_logits": changed("teacher_topk_logits", (2, 2), np.nan)}, "teacher_topk_logits that are not numbers"),
+            ({"prompt_lens": [1]}, "prompt_lens are one for each sequence, from 0 to its length"),
+            ({"prompt_lens": [5, 0]}, "prompt_lens are one for each sequence, from 0 to its length"),
+            ({"prompt_lens": [0, -1]}, "prompt_lens are one for each sequence"),
+        ):
+            with self.subTest(want):
+                with self.assertRaisesRegex(ValueError, want.replace("(", r"\(").replace(")", r"\)").replace("*", r"\*")):
+                    self.write(lengths, **kw)
+                self.assertEqual(list(self.dir.iterdir()), [])
+        for bad_lengths in ([], [4, 0, 6], [-1, 11]):
+            with self.assertRaisesRegex(ValueError, "a shard has one sequence or more, each of one token or more"):
+                write_shard_in_blocks(self.dir / "b.e3hs", D, TOP_K, (2, 20, 39), bad_lengths, None, iter(()), iter(()), iter(()), iter(()))
+        with self.assertRaisesRegex(ValueError, "no shard has d_model=0"):
+            write_shard_in_blocks(self.dir / "b.e3hs", 0, TOP_K, (2, 20, 39), [1], None, iter(()), iter(()), iter(()), iter(()))
+        self.assertEqual(list(self.dir.iterdir()), [])
+
+    def test_minus_infinity_is_a_logit(self) -> None:
+        cols = self.columns([4])
+        logits = np.array(cols["teacher_topk_logits"])
+        logits[1, 2] = -np.inf
+        with MmapShard(self.write([4], teacher_topk_logits=logits)) as shard:
+            self.assertEqual(float(shard.teacher_topk_logits[1, 2]), -np.inf)
+
+    def test_an_error_while_the_rows_come_leaves_the_file_that_was_there(self) -> None:
+        path = self.write([4, 6])
+        before = path.read_bytes()
+
+        def broken() -> Iterator[np.ndarray]:
+            yield self.columns([4, 6])["taps_u16"][:5]
+            raise OSError("the input is gone")
+
+        with self.assertRaisesRegex(OSError, "the input is gone"):
+            self.write([4, 6], taps_u16=broken())
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual([p.name for p in self.dir.iterdir()], ["b.e3hs"])
+
+
 class TestDamagedShard(_InTempDir):
     def test_each_damage_is_a_value_error_that_names_the_file(self) -> None:
         path = self.shard(4, 6)
@@ -145,7 +246,8 @@ class TestDamagedShard(_InTempDir):
         for what, content in {
             "no header": good[:63],
             "another format": header(magic=b"E3HT"),
-            "another version": header(version=2),
+            "another version": header(version=3),
+            "the version with prompt lengths, without them": header(version=2),
             "something where nothing is": header(reserved=b"\0" * 15 + b"\1"),
             "no values": header(d_model=0),
             "no sequences": header(num_seqs=0),
@@ -203,6 +305,137 @@ class TestDamagedShard(_InTempDir):
                     shard.check_teacher(50)
 
 
+class TestPromptLengths(_InTempDir):
+    """Version 2 says how many tokens of each sequence the trunk was given. Version 1 does not, and is read as before."""
+
+    def with_prompts(self, lengths: List[int], prompts: List[int], name: str = "p.e3hs") -> Path:
+        writer = ShardWriter(d_model=D, top_k=TOP_K)
+        for seed, (length, prompt) in enumerate(zip(lengths, prompts)):
+            writer.add_sequence(**sequence(length, seed), prompt_len=prompt)
+        return writer.write(self.dir / name)
+
+    def test_a_shard_without_them_is_the_file_that_it_always_was(self) -> None:
+        """Byte for byte, from the layout in the README: a header of 64 bytes with version 1, and four arrays."""
+        seqs = [sequence(4, 0), sequence(6, 1)]
+        want = HEADER_STRUCT.pack(b"E3HS", 1, D, TOP_K, 3, 2, 10, 2, 20, 39, b"\0" * 16) + np.array([0, 4, 10], "<i8").tobytes()
+        want += b"".join(seq["tokens"].astype("<i4").tobytes() for seq in seqs)
+        want += b"".join(f32_to_bf16_u16(seq["taps"]).astype("<u2").tobytes() for seq in seqs)
+        want += b"".join(seq["teacher_topk_ids"].astype("<i4").tobytes() for seq in seqs)
+        want += b"".join(seq["teacher_topk_logits"].astype("<f2").tobytes() for seq in seqs)
+        path = self.shard(4, 6)
+        self.assertEqual(path.read_bytes(), want)
+        with MmapShard(path) as shard:
+            self.assertEqual((shard.knows_prompts, shard.header.version, shard.prompt_lens.tolist()), (False, 1, [0, 0]))
+            self.assertEqual(shard.get_sequence(1)["prompt_len"], 0)
+        with MmapShardDataset([path], min_seq_len=1) as ds:
+            self.assertFalse(ds.knows_prompts)
+            self.assertEqual([ds[i]["prompt_len"] for i in range(2)], [0, 0])
+
+    def test_a_shard_with_them_has_one_more_array_and_another_version(self) -> None:
+        plain = self.shard(4, 6, 9).read_bytes()
+        path = self.with_prompts([4, 6, 9], [2, 0, 9])
+        got = path.read_bytes()
+        self.assertEqual(got[:4] + got[8:64], plain[:4] + plain[8:64])
+        self.assertEqual((got[4:8], got[64:96], got[96:120]), (b"\2\0\0\0", plain[64:96], np.array([2, 0, 9], "<i8").tobytes()))
+        self.assertEqual(got[120:], plain[96:])
+        with MmapShard(path) as shard:
+            self.assertEqual((shard.knows_prompts, shard.header.version, shard.header.file_bytes), (True, 2, len(got)))
+            self.assertEqual(shard.prompt_lens.tolist(), [2, 0, 9])
+            for i, seq in enumerate((sequence(4, 0), sequence(6, 1), sequence(9, 2))):
+                item = shard.get_sequence(i)
+                self.assertEqual(item["prompt_len"], [2, 0, 9][i])
+                np.testing.assert_array_equal(item["tokens"], seq["tokens"])
+                np.testing.assert_array_equal(item["taps_u16"], f32_to_bf16_u16(seq["taps"]))
+                np.testing.assert_array_equal(item["teacher_topk_ids"], seq["teacher_topk_ids"])
+            shard.check_teacher(50)
+            # A sequence that is cut has no more of a prompt than it has tokens.
+            self.assertEqual([shard.get_sequence(2, max_len=n)["prompt_len"] for n in (9, 5, 1)], [9, 5, 1])
+            self.assertEqual([shard.get_sequence(0, max_len=n)["prompt_len"] for n in (4, 3, 2, 1)], [2, 2, 2, 1])
+
+    def test_every_sequence_of_a_shard_has_one_or_none_has(self) -> None:
+        for first, second in ((None, 2), (2, None)):
+            writer = ShardWriter(d_model=D, top_k=TOP_K)
+            writer.add_sequence(**sequence(5), prompt_len=first)
+            with self.subTest(first=first), self.assertRaisesRegex(ValueError, "of every sequence or of none"):
+                writer.add_sequence(**sequence(6, 1), prompt_len=second)
+            with MmapShard(writer.write(self.dir / "a.e3hs")) as shard:  # The sequence that was refused is not in it.
+                self.assertEqual((len(shard), shard.knows_prompts), (1, first is not None))
+        writer = ShardWriter(d_model=D, top_k=TOP_K)
+        for bad, message in ((-1, "prompt_len is -1"), (6, "prompt_len is 6, and the sequence has 5 tokens"), (2.0, "whole number"), ("2", "whole number")):
+            with self.subTest(bad), self.assertRaisesRegex(ValueError, message):
+                writer.add_sequence(**sequence(5), prompt_len=bad)
+        with self.assertRaisesRegex(ValueError, "empty shard"):
+            writer.write(self.dir / "none.e3hs")
+        for fine in (0, 5, np.int64(3)):
+            writer.add_sequence(**sequence(5), prompt_len=fine)
+        with MmapShard(writer.write(self.dir / "b.e3hs")) as shard:
+            self.assertEqual(shard.prompt_lens.tolist(), [0, 5, 3])
+
+    def test_a_damaged_shard_with_them_is_refused(self) -> None:
+        path = self.with_prompts([4, 6], [2, 6])
+        good = path.read_bytes()
+
+        def with_lengths(*values: int) -> bytes:
+            return good[:88] + np.array(values, "<i8").tobytes() + good[104:]
+
+        for what, content in {
+            "a byte too few": good[:-1],
+            "the eight bytes of a length too few": good[:-8],
+            "the version without them": good[:4] + b"\1\0\0\0" + good[8:],
+            "a negative length": with_lengths(-1, 6),
+            "a prompt longer than its sequence": with_lengths(5, 6),
+            "one longer than the second": with_lengths(2, 7),
+            "one beyond anything": with_lengths(1 << 62, 0),
+        }.items():
+            path.write_bytes(content)
+            with self.subTest(what), self.assertRaisesRegex(ValueError, "p.e3hs"):
+                MmapShard(path)
+        path.write_bytes(with_lengths(4, 0))
+        with MmapShard(path) as shard:
+            self.assertEqual(shard.prompt_lens.tolist(), [4, 0])
+
+    def test_a_set_is_of_shards_that_all_say_it_or_of_shards_that_do_not(self) -> None:
+        without, with_them = self.shard(9, 12), self.with_prompts([9, 10], [3, 4])
+        for paths, name in (([without, with_them], "p.e3hs"), ([with_them, without], "a.e3hs")):
+            with self.subTest(name), self.assertRaisesRegex(ValueError, f"Shard header mismatch in .*{name}"):
+                MmapShardDataset(paths)
+        with MmapShardDataset([with_them, self.with_prompts([8, 30], [8, 25], name="q.e3hs")], max_seq_len=20, long_sequences="truncate") as ds:
+            self.assertTrue(ds.knows_prompts)
+            self.assertEqual([ds[i]["prompt_len"] for i in range(4)], [3, 4, 8, 20])
+
+    def test_the_set_counts_the_chains_that_the_engine_would_draft(self) -> None:
+        lengths, prompts = [9, 12, 8, 30, 5], [3, 0, 8, 25, 1]
+        first = self.with_prompts(lengths[:3], prompts[:3])
+        second = self.with_prompts(lengths[3:], prompts[3:], name="q.e3hs")
+        for max_seq_len, policy in ((30, "error"), (20, "truncate"), (20, "skip"), (9, "truncate")):
+            with MmapShardDataset([first, second], max_seq_len=max_seq_len, long_sequences=policy) as ds:
+                read = [(min(n, max_seq_len), min(p, max_seq_len)) for n, p in zip(lengths, prompts) if n >= 8 and not (policy == "skip" and n > max_seq_len)]
+                self.assertEqual(len(ds), len(read))
+                for ahead in (1, 2, 5, 8, 40):
+                    with self.subTest(max_seq_len=max_seq_len, policy=policy, ahead=ahead):
+                        self.assertEqual(ds.chains(ahead), sum(max(n - ahead - max(p - 1, 0), 0) for n, p in read))
+                        self.assertEqual(ds.chains(ahead, from_prompts=True), sum(max(n - ahead, 0) for n, _ in read))
+        with MmapShardDataset([self.shard(9, 12, 3)]) as ds:  # Shards without the lengths: every row is one to draft from.
+            self.assertEqual([ds.chains(ahead) for ahead in (1, 5, 9, 12)], [8 + 11, 4 + 7, 3, 0])
+        with MmapShardDataset([self.shard(3)]) as ds:
+            self.assertEqual((len(ds), ds.chains(1)), (0, 0))
+
+    @unittest.skipUnless(HAS_TORCH, "PyTorch is not installed in this environment")
+    def test_a_batch_has_the_prompt_length_of_each_sequence(self) -> None:
+        import torch
+
+        with MmapShardDataset([self.with_prompts([9, 12], [3, 12])], return_torch=True) as ds:
+            self.assertEqual((ds[0]["prompt_len"].dtype, int(ds[0]["prompt_len"])), (torch.int64, 3))
+            batch = collate_trajectories_torch([ds[1], ds[0]])
+        self.assertEqual((batch["prompt_len"].dtype, batch["prompt_len"].tolist()), (torch.int64, [12, 3]))
+        with MmapShardDataset([self.shard(9, 12)], return_torch=True) as ds:
+            items = [ds[0], ds[1]]
+        self.assertEqual(collate_trajectories_torch(items)["prompt_len"].tolist(), [0, 0])
+        for item in items:
+            del item["prompt_len"]  # as whoever makes the sequences of a batch by hand
+        self.assertEqual(collate_trajectories_torch(items)["prompt_len"].tolist(), [0, 0])
+
+
 class TestReader(_InTempDir):
     def test_only_a_sequence_of_the_shard_is_read(self) -> None:
         shard = MmapShard(self.shard(4, 6))
@@ -229,7 +462,7 @@ class TestReader(_InTempDir):
         np.testing.assert_array_equal(kept["tokens"], sequence(4)["tokens"])
 
     def test_a_worker_process_gets_the_path_and_not_the_data(self) -> None:
-        with MmapShardDataset([self.shard(4000)]) as ds:
+        with MmapShardDataset([self.shard(4000)], max_seq_len=4000) as ds:
             sent = pickle.dumps(ds)
             self.assertLess(len(sent), 2000)
             np.testing.assert_array_equal(pickle.loads(sent)[0]["taps_u16"], ds[0]["taps_u16"])
@@ -249,14 +482,49 @@ class TestReader(_InTempDir):
         self.shard(3, 12, 8, name="a.e3hs")
         self.shard(30, 7, name="b.e3hs")
         for longest, max_seq_len in ((30, 1024), (20, 20), (10, 10)):
-            ds = MmapShardDataset.from_dir(self.dir, max_seq_len=max_seq_len)  # those of eight tokens or more
+            ds = MmapShardDataset.from_dir(self.dir, max_seq_len=max_seq_len, long_sequences="truncate")  # those of eight tokens or more
             lengths: List[int] = [len(ds[i]["tokens"]) for i in range(len(ds))]
             self.assertEqual((ds.longest, lengths), (longest, [min(n, max_seq_len) for n in (12, 8, 30)]))
+            self.assertEqual(ds.tokens, sum(lengths))
         self.assertEqual(MmapShardDataset.from_dir(self.dir, min_seq_len=31).longest, 0)
         with self.assertRaises(ValueError):
             MmapShardDataset.from_dir(self.dir, max_seq_len=0)
         with self.assertRaisesRegex(ValueError, "no \\*.parquet in"):
             MmapShardDataset.from_dir(self.dir, pattern="*.parquet")
+
+    def test_a_sequence_that_is_too_long_is_not_cut_without_a_word(self) -> None:
+        """It used to be: a set read the first max_seq_len tokens of each, and nothing said that there were more."""
+        self.shard(3, 12, 8, name="a.e3hs")
+        self.shard(30, 7, 21, name="b.e3hs")
+        before = len(os.listdir(OPEN_FILES)) if OPEN_FILES.is_dir() else 0
+        with self.assertRaisesRegex(ValueError, r"2 of 4 sequences are longer than max_seq_len=20, the longest of 30 tokens.*leaves out 11 tokens") as refused:
+            MmapShardDataset.from_dir(self.dir, max_seq_len=20)
+        self.assertRegex(str(refused.exception), "long_sequences='truncate'.*'skip'")
+        if OPEN_FILES.is_dir():
+            self.assertEqual(len(os.listdir(OPEN_FILES)), before)  # The set that is refused holds no shard open.
+        with self.assertRaisesRegex(ValueError, "1 of 5 sequences are longer than max_seq_len=29"):
+            MmapShardDataset.from_dir(self.dir, max_seq_len=29, min_seq_len=7)
+
+        def read(**settings: object) -> List[int]:
+            with MmapShardDataset.from_dir(self.dir, **settings) as ds:
+                lengths = [len(ds[i]["tokens"]) for i in range(len(ds))]
+                self.assertEqual((ds.tokens, ds.longest), (sum(lengths), max(lengths, default=0)))
+                return [lengths, ds.long, ds.tokens_left_out]
+
+        # A sequence of exactly max_seq_len tokens is not a long one, and one below min_seq_len is none at all.
+        self.assertEqual(read(max_seq_len=30), [[12, 8, 30, 21], 0, 0])
+        self.assertEqual(read(max_seq_len=21, long_sequences="truncate"), [[12, 8, 21, 21], 1, 9])
+        self.assertEqual(read(max_seq_len=20, long_sequences="truncate"), [[12, 8, 20, 20], 2, 11])
+        self.assertEqual(read(max_seq_len=20, long_sequences="skip"), [[12, 8], 2, 51])
+        self.assertEqual(read(max_seq_len=8, long_sequences="skip"), [[8], 3, 63])
+        self.assertEqual(read(max_seq_len=2, min_seq_len=31, long_sequences="skip"), [[], 0, 0])
+        cut = MmapShardDataset.from_dir(self.dir, max_seq_len=20, long_sequences="truncate")
+        whole = MmapShardDataset.from_dir(self.dir, max_seq_len=30)
+        for name in ("tokens", "taps_u16", "teacher_topk_ids", "teacher_topk_logits"):
+            np.testing.assert_array_equal(cut[2][name], whole[2][name][:20])  # the first tokens, with their rows
+        for policy in ("", "cut", "Truncate", None):
+            with self.subTest(policy), self.assertRaisesRegex(ValueError, "long_sequences must be one of error, truncate, skip"):
+                MmapShardDataset.from_dir(self.dir, long_sequences=policy)
 
     @unittest.skipUnless(HAS_TORCH, "PyTorch is not installed in this environment")
     def test_a_batch_is_padded_to_its_longest_sequence(self) -> None:

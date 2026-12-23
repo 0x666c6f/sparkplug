@@ -494,6 +494,26 @@ fn a_stray_client_does_not_take_the_place_of_a_rank() {
     assert_eq!(out, [3.0]);
 }
 
+/// A rank that dialed and ended before its hello leaves a connection that says nothing more. To the handshake
+/// that is a stray client, and the rank may still come: it waits on. Who started the rank and saw it end knows
+/// better, and its word ends the wait.
+#[test]
+fn the_wait_for_a_rank_ends_when_its_caller_says_that_it_will_not_come() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    drop(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+    let (start, mut asked) = (Instant::now(), 0);
+    let mut gone = || {
+        asked += 1;
+        (asked == 3).then(|| "rank 1 was seen to end".to_string())
+    };
+    let refused = TcpTransport::leader_unless(&listener, &options(1, 1), &mut gone);
+    assert!(matches!(&refused, Err(TpError::Unavailable(why)) if why == "ranks [1] did not connect to rank 0: rank 1 was seen to end"), "{refused:?}");
+    assert!(start.elapsed() < WAIT / 3, "after {:?}, of the {WAIT:?} to connect", start.elapsed());
+    assert_eq!(asked, 3, "asked until it said so, and not again");
+    // Nobody asked, nobody answers: the listener is as it was, and two ranks meet on it.
+    meet_and_exchange(&listener, &options(1, 1));
+}
+
 /// A connection to `addr` whose client has said `hello` and not yet read the answer.
 fn dial_as(addr: SocketAddr, hello: &Hello) -> TcpStream {
     let mut stream = TcpStream::connect(addr).unwrap();

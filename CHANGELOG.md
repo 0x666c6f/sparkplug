@@ -69,9 +69,10 @@ All notable changes to this project are documented in this file. The format is b
 - Artifacts with a 3-tap EAGLE-3 drafter (`sparkplug convert --eagle3`) run its fusion, in the CUDA graphs and on the
   reference backend. It used to be left out with a warning, and the drafter went on from the last layer alone. It has not
   been checked or measured on a GPU yet ([ADR-013](docs/ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §8.4).
-- `sparkplug export-taps`, for what a 3-tap EAGLE-3 drafter is trained on: the hidden states after three layers of the
-  model, and what the model predicts. It writes nothing yet. It checks the artifact and the input and ends with exit
-  code 4, because the model's program has no hook for the capture ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §5.1).
+- `sparkplug export-taps` writes what a 3-tap EAGLE-3 drafter is trained on: the hidden states after three layers of the
+  model, and what the model predicts, in SPK3TAPS shards. The engine reads the sequences, with the engine flags of
+  `run`, and the capture reads what its launches leave: the same code on the reference backend and on a device. It has
+  not run on a GPU yet ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §5.1).
 - `tools/eagle3_hass_train` makes a set of prompts, collects a running server's answers to them, and trains a 3-tap
   EAGLE-3 drafter on them, for `sparkplug convert --eagle3`. Its drafts are those of the engine, and `--resume` goes on
   with a run that broke off. It is not ready for a model of full size: nothing loads the tensors of the model for it yet.
@@ -144,6 +145,10 @@ All notable changes to this project are documented in this file. The format is b
   gathers from the KV cache, as the weight matrices, the experts and the screen of the LM head did before. Building with
   `SPARKPLUG_NVCC_FLAGS=-DSPK_L2_HINTS=0` leaves all of these hints out. What the new ones are worth has not been
   measured on a GPU yet ([ADR-013](docs/ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §8.6).
+- A prompt that is not in the prefix cache is read in about 20% less time: 5,960 tokens in 1.35 s instead of 1.68, 8,139
+  in 1.84 s instead of 2.30, on a DGX Spark. The gates on these times, 1.703 and 2.325 s, were missed when other work
+  kept the CPU busy; now a prompt takes a fifth less than they allow. The tokens and their log-probabilities are the
+  same bit for bit ([M2_NOTES](docs/M2_NOTES.md) §1).
 - A request whose logits are not numbers ends alone, with 500 `numeric_fault`, and the others go on. It used to end them
   all, and the server with them. The server asks for its known answers at once (`--self-check`), and still exits with
   code 9 if one of them is wrong, or with the fourth such request within five minutes. `/metrics` counts them in
@@ -298,6 +303,13 @@ All notable changes to this project are documented in this file. The format is b
   expert that is not there, and `k_expert_batch_w1` takes 74 registers with it, 72 without.
 - `paired_eval.py` compares Muse-Glimmer and Qwen4 under a constraint too. Their files still said that the server holds
   only NemoChonk's chat format to a schema, so the axis was skipped for them.
+- The memory plan of `serve`, `run`, `bench` and `doctor` has the scratch memory of `--expert-ring` as the engine
+  allocates it. It had planned 622 MiB more for the real model, the scratch without the ring, and could refuse a start
+  that fits.
+- `bench --suite decode` reports `mean_active_k`, the routes that a row takes in an expert layer: from the engine's
+  counters, or between two readings of a server's `/metrics`. It had always been `null`.
+- `sparkplug doctor --backend shadow` fails with a `--residency` that `serve` refuses for it (`device`, `pinned`,
+  `hybrid`, `pageable`). It had said nothing of it, and a `serve` with the CUDA backend then ended with exit code 2.
 
 ## [0.1.0] - 2026-12-22
 

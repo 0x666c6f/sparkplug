@@ -66,28 +66,42 @@ fn weight<B: Backend>(b: &mut B, fmt: Fmt, bytes: &[u8], n: usize, k: usize) -> 
 
 const SIGN_MASK: u64 = 0x9E37_79B9_7F4A_7C15;
 
-/// `[rows, n]` as stored, through K04.
-fn run<B: Backend>(b: &mut B, fmt: Fmt, bytes: &[u8], n: usize, k: usize, rows: usize, epilogue: u32) -> Vec<f32> {
+/// `[rows, n]` as stored, through K04. The first `before` bytes of the output's buffer are not its, nor the last four.
+#[allow(clippy::too_many_arguments)]
+fn stored<B: Backend>(b: &mut B, fmt: Fmt, bytes: &[u8], n: usize, k: usize, x: &[u8], epilogue: u32, clamp: f32, before: usize) -> Vec<u8> {
+    const FILL: u8 = 0xA5;
     let w = weight(b, fmt, bytes, n, k);
-    let width = if epilogue == SPK_EPI_F32 { 4 } else { 2 };
-    let x: Vec<f32> = (0..rows * k).map(|i| noise(i + 7 * n) * if i % 97 == 3 { 40.0 } else { 1.0 }).collect();
+    let rows = x.len() / (2 * k);
+    let size = rows * n * if epilogue == SPK_EPI_F32 { 4 } else { 2 };
     let add: Vec<f32> = (0..rows * n).map(|i| noise(i + 99) * 3.0).collect();
-    let y = put(b, &vec![0u8; rows * n * width], MemClass::Scratch);
+    let buffer = put(b, &vec![FILL; before + size + 4], MemClass::Scratch);
     let a = SpkLinearArgs {
         w,
-        x: put(b, &f32_to_bf16_bytes(&x), MemClass::Scratch),
-        y,
+        x: put(b, x, MemClass::Scratch),
+        y: buffer + before as u64,
         add: put(b, &f32_to_bf16_bytes(&add), MemClass::Scratch),
         wht_sign_mask: SIGN_MASK,
         epilogue,
+        clamp,
         rows: rows as u32,
         row_sel: SPK_ROWS_ALL,
         ..Default::default()
     };
     b.launch(&KernelCall::LinearPrefill(&a)).unwrap();
     b.sync().unwrap();
-    let mut out = vec![0u8; rows * n * width];
-    b.read(y, &mut out).unwrap();
+    let mut out = vec![0u8; before + size + 4];
+    b.read(buffer, &mut out).unwrap();
+    assert!(out[..before].iter().chain(&out[before + size..]).all(|v| *v == FILL), "{fmt:?} [{n}x{k}] {rows} rows: a write beside the output");
+    out[before..before + size].to_vec()
+}
+
+fn activations(n: usize, k: usize, rows: usize) -> Vec<u8> {
+    f32_to_bf16_bytes(&(0..rows * k).map(|i| noise(i + 7 * n) * if i % 97 == 3 { 40.0 } else { 1.0 }).collect::<Vec<f32>>())
+}
+
+/// `[rows, n]` through K04, as numbers.
+fn run<B: Backend>(b: &mut B, fmt: Fmt, bytes: &[u8], n: usize, k: usize, rows: usize, epilogue: u32) -> Vec<f32> {
+    let out = stored(b, fmt, bytes, n, k, &activations(n, k, rows), epilogue, 0.0, 0);
     match epilogue {
         SPK_EPI_F32 => f32_slice(&out),
         SPK_EPI_HALF | SPK_EPI_WHT64_HALF => out.chunks_exact(2).map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect(),
@@ -134,9 +148,9 @@ fn check(cuda: &mut CudaBackend, refb: &mut ReferenceBackend, fmt: Fmt, n: usize
     }
 }
 
-/// 68 tiles (two full tile groups and one of 20), 19 groups (a window of 256 columns, one of 256
+/// 68 tiles (four full tile groups and one of 4), 19 groups (a window of 256 columns, one of 256
 /// and one of 96: a 64-column chunk and a 32-column tail; scale lines of 4 groups and zero-point
-/// lines of 16 that end inside a line), 205 rows (two full row blocks and one of 13: a full batch
+/// lines of 16 that end inside a line), 205 rows (a full row block and one of 61: seven full batches
 /// and one of 5 rows).
 #[test]
 fn every_format_and_epilogue_meets_the_reference_at_the_edges_of_the_blocking() {
@@ -148,23 +162,62 @@ fn every_format_and_epilogue_meets_the_reference_at_the_edges_of_the_blocking() 
     check(&mut cuda, &mut refb, Fmt::Bf16, n, k, rows, &EPILOGUES);
 }
 
-/// Row counts around the batch and block sizes, on one tile group and on a single tile.
+/// Row counts around the sizes of a batch, of a round of the rotation's epilogue and of a block, on two
+/// tile groups and on a single tile.
 #[test]
 fn row_counts_around_a_batch_and_a_block() {
     let mut cuda = CudaBackend::new().unwrap();
     let mut refb = ReferenceBackend::new();
-    for rows in [9usize, 16, 95, 96, 97] {
-        check(&mut cuda, &mut refb, Fmt::Int4, 384, 96, rows, &EPILOGUES[..2]);
+    for rows in [9usize, 16, 71, 72, 73, 143, 144, 145] {
+        check(&mut cuda, &mut refb, Fmt::Int4, 384, 96, rows, &[EPILOGUES[0], EPILOGUES[1], EPILOGUES[5]]);
         check(&mut cuda, &mut refb, Fmt::Mxfp8, 16, 224, rows, &EPILOGUES[..2]);
     }
 }
 
-/// K = 12288 puts 480 rows in a slab: 500 rows are two slabs, the second of one short block.
+/// K = 12288 puts one row block in a slab: 500 rows are four slabs, the last of one short block. K = 3072 puts seven:
+/// 1,100 rows are two slabs, the second of one short block.
 #[test]
 fn more_than_one_slab() {
     let mut cuda = CudaBackend::new().unwrap();
     let mut refb = ReferenceBackend::new();
     check(&mut cuda, &mut refb, Fmt::Int4, 32, 12288, 500, &EPILOGUES[..1]);
+    check(&mut cuda, &mut refb, Fmt::Int4, 32, 3072, 1100, &EPILOGUES[..1]);
+}
+
+/// The warps write whole 8-byte pieces of an output that is aligned to them, and go through shared memory to one that is
+/// aligned to a pair of values only: the bits are the same, and so is the last word before and after the output.
+#[test]
+fn an_output_off_an_8_byte_boundary_has_the_same_bits() {
+    let mut cuda = CudaBackend::new().unwrap();
+    let (n, k) = (320usize, 352usize);
+    for fmt in [Fmt::Int4, Fmt::Mxfp8, Fmt::Bf16] {
+        let bytes = pack(fmt, n, k);
+        for rows in [61usize, 150] {
+            let x = activations(n, k, rows);
+            for (epilogue, name) in EPILOGUES.into_iter().filter(|e| e.0 != SPK_EPI_F32) {
+                let [straight, through] = [8, 4].map(|before| stored(&mut cuda, fmt, &bytes, n, k, &x, epilogue, 0.0, before));
+                assert!(straight == through, "{fmt:?} {rows} rows {name}: the two ways to Y differ");
+            }
+        }
+    }
+}
+
+/// The clamped ReLU² as the prefill computes it for a clamp that is a power of two (`clamp_tanh`) has the bits of the
+/// function every other kernel calls, for every finite BF16: they are the activations of 64 rows over the identity, and
+/// an output off its 8-byte boundary takes that function. A clamp of 10 takes it everywhere.
+#[test]
+fn the_activation_has_the_bits_of_the_general_function_for_every_bf16() {
+    const N: usize = 1024;
+    let mut cuda = CudaBackend::new().unwrap();
+    let identity = f32_to_bf16_bytes(&(0..N * N).map(|i| if i % (N + 1) == 0 { 1.0 } else { 0.0 }).collect::<Vec<f32>>());
+    let every: Vec<u8> = (0..=u16::MAX).flat_map(|v| if v & 0x7F80 == 0x7F80 { 0 } else { v }.to_le_bytes()).collect();
+    for clamp in [0.5f32, 1.0, 2.0, 4.0, 8.0, 10.0, 16.0, 32.0, 64.0, 128.0, 256.0] {
+        let [fast, general] = [8, 4].map(|before| stored(&mut cuda, Fmt::Bf16, &identity, N, N, &every, SPK_EPI_CLAMPED_RELU2_BF16, clamp, before));
+        let values = bf16_slice_to_f32(&general);
+        assert_eq!(values.iter().copied().fold(0.0, f32::max), clamp * clamp, "clamp {clamp}: the largest square");
+        let differ = fast.chunks_exact(2).zip(general.chunks_exact(2)).filter(|(a, b)| a != b).count();
+        assert_eq!(differ, 0, "clamp {clamp}: values whose square differs");
+    }
 }
 
 /// A model shape at full width: the dense MLP's first matrix over 100 rows.

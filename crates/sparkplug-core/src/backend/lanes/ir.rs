@@ -18,7 +18,8 @@ pub struct Resource {
     pub bytes: u64,
 }
 
-/// Bytes `[start, end)` of a resource.
+/// Bytes `[start, end)` of a resource. One that ends before it starts holds no byte, and overlaps none of the
+/// ranges that hold its start: whoever makes a range from a start and a length must not let the sum wrap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Range {
     pub res: ResId,
@@ -111,8 +112,10 @@ impl Program {
     }
 
     pub fn range(&self, r: ResId, start: u64, len: u64) -> Range {
-        assert!(start + len <= self.resources[r].bytes, "{}: [{start}, {}) outside {} bytes", self.resources[r].name, start + len, self.resources[r].bytes);
-        Range { res: r, start, end: start + len }
+        // A sum that wrapped would be a low address, inside any resource.
+        let end = start.checked_add(len).filter(|end| *end <= self.resources[r].bytes);
+        let end = end.unwrap_or_else(|| panic!("{}: [{start}, +{len}) outside {} bytes", self.resources[r].name, self.resources[r].bytes));
+        Range { res: r, start, end }
     }
 
     pub fn stream(&mut self) -> StreamId {
@@ -164,5 +167,19 @@ impl fmt::Display for Program {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// In 64 bits these four bytes end at 2, which is inside any resource.
+    #[test]
+    #[should_panic(expected = "outside 64 bytes")]
+    fn a_range_that_ends_beyond_the_last_address_is_outside_its_resource() {
+        let mut p = Program::new();
+        let x = p.resource("x", 64);
+        p.range(x, u64::MAX - 1, 4);
     }
 }

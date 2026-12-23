@@ -123,7 +123,7 @@ fn a_pass_over_several_prompts_does_not_make_reading_slower() {
     }
 }
 
-/// A stream alone on the stock model takes a step every 18.2 ms.
+/// A stream alone on NemoChonk-Nano as `w25-int4-mxfp8` takes a step every 18.2 ms.
 #[test]
 fn a_stream_of_short_steps_has_a_rate_on_every_page_that_shows_it() {
     const STEP: Duration = Duration::from_micros(18_200);

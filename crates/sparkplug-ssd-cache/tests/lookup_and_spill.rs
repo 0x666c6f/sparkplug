@@ -85,12 +85,13 @@ fn a_lookup_takes_no_time_and_no_io() {
     let before = (sim.ops(), sim.reads());
     let find = |tokens: &[u32]| cache.find(tokens, 0, LONGEST as u64, 128).map(|found| found.position());
     let (short, long) = (SLACK * Duration::from_micros(10), SLACK * Duration::from_millis(1));
-    let miss = p99(2_000, short, || {}, |i| assert_eq!(find(&unknown[i % unknown.len()]), None));
     // The request that walks this far is the first one after a restart, or after a long time: what
-    // it needs is in none of the CPU's caches. Filling them with something else takes them there.
+    // it needs is in none of the CPU's caches. Filling them with something else takes them there. The
+    // gate wants the miss with cold caches too.
     let mut other = vec![0u8; 48 << 20];
-    let flush = || other.iter_mut().step_by(64).for_each(|b| *b = b.wrapping_add(1));
-    let walk = p99(200, long, flush, |i| assert_eq!(find(&known[i % known.len()]), Some(LONGEST as u64)));
+    let mut flush = || other.iter_mut().step_by(64).for_each(|b| *b = b.wrapping_add(1));
+    let miss = p99(200, short, &mut flush, |i| assert_eq!(find(&unknown[i % unknown.len()]), None));
+    let walk = p99(200, long, &mut flush, |i| assert_eq!(find(&known[i % known.len()]), Some(LONGEST as u64)));
     assert_eq!((sim.ops(), sim.reads()), before, "a lookup did I/O");
 
     println!("G-K4: p99 of a miss {miss:?} ({short:?}), of a walk over {LONGEST} tokens {walk:?} ({long:?})");

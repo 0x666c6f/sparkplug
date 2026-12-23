@@ -1284,3 +1284,16 @@ fn impossible_arguments_are_refused() {
         "4 routes to 3 experts",
     );
 }
+
+/// A length that a descriptor gives is held to the memory before anything of that size is asked for.
+#[test]
+fn bytes_that_are_not_there_are_refused_before_there_is_room_for_them() {
+    let mut r = Rig::new(Elem::F32, 8, 8, 8);
+    let at = r.bytes(&[7; 16]);
+    let m: &mut dyn super::Memory = &mut r.b.mem;
+    assert_eq!(m.bytes(at, 16).unwrap(), [7; 16]);
+    for n in [1 << 46, usize::MAX] {
+        assert!(matches!(m.bytes(at, n), Err(BackendError::Invalid(_))), "{n} bytes");
+        assert!(matches!(m.f32s(at, n / 4), Err(BackendError::Invalid(_))), "{n} bytes of floats");
+    }
+}

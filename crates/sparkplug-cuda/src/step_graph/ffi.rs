@@ -1,8 +1,9 @@
 //! The M2 entry points of `include/sparkplug_m2.h` and `M2Backend` for the CUDA backend
 //! (feature `cuda`).
 //!
-//! Additive like the header: `crate::ffi` keeps the 30 functions of seam S2, and the eight
-//! functions here are declared next to the Rust mirrors of their argument structs.
+//! Additive like the header: `crate::ffi` keeps the functions of seam S2 (37: the 36 of
+//! `sparkplug_cuda.h` and `spk_rt_s2_pack` of `sparkplug_s2.h`), and the eight functions here
+//! are declared next to the Rust mirrors of their argument structs.
 #![allow(non_camel_case_types)]
 use sparkplug_core::backend::*;
 use sparkplug_core::error::BackendError;

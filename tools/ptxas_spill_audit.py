@@ -2,7 +2,7 @@
 """Register, shared-memory and spill audit of the CUDA kernels, from the compiler alone.
 
 Compiles each .cu file with the flags of crates/sparkplug-cuda/build.rs plus `-Xptxas -v`, and
-reads three sources per kernel:
+reads four sources per kernel:
 
   ptxas -v   registers, barriers, stack frame, spill stores and loads
   cuobjdump -res-usage

@@ -49,6 +49,7 @@ SAVED = 180  # until an idle server has saved what is in its slots, at the rate 
 STUCK = 120  # until a request counts as lost
 GONE = 15  # a server that ends itself takes 12 s at most, and the first request may fail at the beginning of that
 KILLED = 60  # a process that was killed is gone long before that, unless a driver holds it
+PIECE = 0.5  # of a long wait, see `pieces`
 
 # What a process may take that the plan does not name: stacks and heaps of its threads, buffers of connections.
 COMMITTED_SLACK = 256 * MIB
@@ -129,11 +130,54 @@ def spawn(command, env=None, **more):
 
 def end_children():
     """Kills what is left of them, and returns the process ids of those that are there all the same."""
-    left = [child for child in CHILDREN if child.poll() is None]
+    left = [child for child in CHILDREN if not over(child)]
     for child in left:
         child.kill()
-    becomes(lambda: all(child.poll() is not None for child in left), KILLED)
-    return [child.pid for child in left if child.poll() is None]
+    becomes(lambda: all(over(child) for child in left), KILLED)
+    return [child.pid for child in left if not over(child)]
+
+
+def over(child):
+    """Whether a process has ended. The signal that ends the soak raises where Python happens to be. In Popen.wait that can
+    be behind the line that takes the lock of the Popen and before the `try` that gives it back: poll() knows nothing from
+    then on, and the system is asked instead."""
+    if child.poll() is not None:
+        return True
+    try:
+        return os.waitpid(child.pid, os.WNOHANG)[0] == child.pid
+    except ChildProcessError:  # somebody else has asked for its exit code
+        return True
+
+
+class Lines:
+    """The beginning of an answer as http.client reads it, line by line, and the last line that it got."""
+
+    def __init__(self, file):
+        self.file, self.last = file, b""
+
+    def readline(self, *limit):
+        self.last = self.file.readline(*limit)
+        return self.last
+
+    def close(self):
+        self.file.close()
+
+
+class Answer(http.client.HTTPResponse):
+    """An answer whose headers end with an empty line. For http.client they end with the connection as well: a server
+    that goes down in the middle of its answer has then said 200, and nothing else."""
+
+    def begin(self):
+        whole = self.fp
+        self.fp = lines = Lines(whole)
+        try:
+            super().begin()
+        finally:
+            # Unless http.client has closed it: with a first line that is no HTTP.
+            if self.fp is lines:
+                self.fp = whole
+        if lines.last not in (b"\r\n", b"\n"):
+            raise http.client.RemoteDisconnected("the headers of the answer end with the connection")
 
 
 class Api:
@@ -146,8 +190,32 @@ class Api:
         return {"Content-Type": "application/json", **({"Authorization": f"Bearer {self.key}"} if self.key else {})}
 
     def call(self, method, path, body=None, timeout=STUCK):
-        """One request on a connection of its own: the status, and the JSON or the text that came."""
+        """One request on a connection of its own: the status, and the JSON or the text that came.
+
+        For the main thread another one asks, and it waits for that one in pieces. The signal that ends the soak is its
+        own: one that it took in the moment before it went to sleep would be heeded when the answer is there, and a server
+        may take two minutes for that."""
+        if threading.current_thread() is not threading.main_thread():
+            return self.request(method, path, body, timeout)
+        came = []
+
+        def ask():
+            try:
+                came.append((self.request(method, path, body, timeout), None))
+            except BaseException as e:  # noqa: BLE001 (whatever it is, it is raised where somebody asked)
+                came.append((None, e))
+
+        asking = threading.Thread(target=ask, daemon=True)
+        asking.start()
+        joined(asking, float("inf"))
+        answer, error = came.pop()
+        if error:
+            raise error
+        return answer
+
+    def request(self, method, path, body, timeout):
         connection = http.client.HTTPConnection(*self.address, timeout=timeout)
+        connection.response_class = Answer
         try:
             data = None if body is None else json.dumps(body)
             connection.request(method, path, data, {**self.headers(), "Connection": "close"})
@@ -227,7 +295,9 @@ class Server(Api):
 
     def wait_ready(self):
         """Seconds from its start until it listens."""
-        self.listening.wait(READY)
+        for piece in pieces(READY):
+            if self.listening.wait(piece):
+                break
         if not self.address:
             # Its log ends a moment before the process does.
             code = self.gone(GONE)
@@ -260,7 +330,7 @@ class Server(Api):
             self.process.kill()
             self.gone(KILLED)
         took = time.monotonic() - began
-        self.reader.join(10)
+        joined(self.reader, 10)
         return code, took
 
     def fate(self):
@@ -268,7 +338,7 @@ class Server(Api):
         code = None if self.told_to_end else self.gone(GONE)
         if code is None:
             return None
-        self.reader.join(10)
+        joined(self.reader, 10)
         return f"{self.name}, {ended(code)}: {(self.said('sparkplug: ') or ['no reason given'])[-1]}"
 
 
@@ -294,6 +364,29 @@ def becomes(so, limit):
             return False
         time.sleep(0.1)
     return True
+
+
+def pieces(limit):
+    """The seconds to wait at a time, until `limit` of them are over: for a wait that nothing may end for minutes. Python
+    looks for a signal between two of its steps. One that comes in the moment before it goes to sleep is taken and wakes
+    nobody, and is heeded when the piece is over, not the wait. `comes` and `joined` wait so for an event and a thread."""
+    until = time.monotonic() + limit
+    while (left := until - time.monotonic()) > 0:
+        yield min(left, PIECE)
+
+
+def comes(event, limit):
+    """Waits for an event, in pieces: whether it came within `limit` seconds."""
+    return any(event.wait(piece) for piece in pieces(limit)) or event.is_set()
+
+
+def joined(thread, limit):
+    """Waits for the end of a thread, in pieces: whether it ended within `limit` seconds."""
+    for piece in pieces(limit):
+        thread.join(piece)
+        if not thread.is_alive():
+            break
+    return not thread.is_alive()
 
 
 class Stream(threading.Thread):
@@ -327,7 +420,9 @@ class Stream(threading.Thread):
                     elif event["choices"]:
                         self.finish = event["choices"][0].get("finish_reason") or self.finish
                         self.begun.set()
-        except (OSError, http.client.HTTPException, ValueError, LookupError, TypeError) as e:
+        # Whatever an event is made of: `{"choices":[7]}` has no finish_reason to ask for, and brackets a hundred thousand
+        # deep are more than the parser follows. One that is not caught here would end the thread without a word.
+        except (OSError, http.client.HTTPException, ValueError, LookupError, TypeError, AttributeError, RecursionError) as e:
             self.broke = repr(e)
         finally:
             connection.close()
@@ -509,16 +604,19 @@ class Sampler(threading.Thread):
         while not self.over.wait(self.every):
             try:
                 status, health = self.server.call("GET", "/healthz", timeout=30)
-                if status != 200:
-                    self.problems.append(f"/healthz: {status} {health}")
+                # The status alone is not enough: whoever else has the port may have a 200 as well.
+                if status != 200 or not isinstance(health, dict) or health.get("status") != "ready":
+                    self.problems.append(f"/healthz: {status} {str(health)[:200]}")
                 self.take()
-            except (OSError, http.client.HTTPException, ValueError, Stop) as e:
+            # RecursionError: brackets that go deeper than the parser follows them. An error that is not caught here ends
+            # the thread without a word, and the soak judges the samples that it has up to there.
+            except (OSError, http.client.HTTPException, ValueError, RecursionError, Stop) as e:
                 if self.server.alive() and not self.over.is_set():
                     self.problems.append(f"/healthz or /metrics: {e!r}")
 
     def finish(self):
         self.over.set()
-        self.join(60)
+        joined(self, 60)
         self.take()
         self.file.close()
         return self.samples
@@ -585,14 +683,14 @@ def steady(o, result, server, collector):
         clients.kill()
         clients.wait()
         rude.over.set()
-        rude.join(10)
+        joined(rude, 10)
     if not server.alive():
         raise Stop("there is nothing left to look at")
     if code != 0:
         # Then most of the steps above are missing, and to wait for what they bring would be in vain.
         raise Stop(f"the clients did not come to an end (exit code {code}): see bench.log")
     if asker.ident:
-        asker.join(STUCK)
+        joined(asker, STUCK)
     result.check("self-check on request", check[0] == 200, " ".join(str(part) for part in check))
     # The exporter comes back to a collector that has failed it after a pause, which may be 24 s after five times.
     becomes(lambda: value(server.metrics(), ACCEPTED) > 0, STUCK)
@@ -702,7 +800,7 @@ def restarts(o, result, server, start):
     before = [server.ask(messages, 24)[0] for messages in talks[:half]]
     streams = [Stream(server, messages) for messages in talks[half:]]
     for s in streams:
-        s.begun.wait(STUCK)
+        comes(s.begun, STUCK)
     hello = server.chat([{"role": "user", "content": "hello"}], 1)
     ended, late = [], []
     ending = threading.Thread(target=lambda: ended.append(server.end(signal.SIGTERM, GRACE + DRAIN_MARGIN)), daemon=True)
@@ -716,10 +814,10 @@ def restarts(o, result, server, start):
         except (OSError, http.client.HTTPException):
             break  # it has closed its socket
         time.sleep(0.05)
-    ending.join()
+    joined(ending, float("inf"))
     code, took = ended[0]
     for s in streams:
-        s.join(STUCK)
+        joined(s, STUCK)
     # A drive that is too slow, or full, shows in the prefix cache of the next server. This is the reason.
     unsaved = "".join(f"; {line.split('--ssd-cache: ')[-1]}" for line in server.said("is not saved"))
     result.check("drain", code == 0, f"exit code {code} after {took:.1f} s, with {len(streams)} streams open and {GRACE} s for them{unsaved}")
@@ -736,7 +834,7 @@ def restarts(o, result, server, start):
 
     streams = [Stream(server, talk(server, 300 + i)) for i in range(o.clients)]
     for s in streams:
-        s.begun.wait(STUCK)
+        comes(s.begun, STUCK)
     server.end(signal.SIGKILL, 30)
     server = start()
     resumed(o, result, server, "after a kill", talks, before)
@@ -830,10 +928,13 @@ def run(o, result, collector, disk, servers):
         shutil.copy(beside, answers)
     else:
         recorder = spawn([*command, "--self-check-record"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
-        try:
-            said = recorder.communicate(timeout=READY)[1]
-        except subprocess.TimeoutExpired:
-            raise Stop(f"the answers for the self-check are not recorded after {READY} s") from None
+        for piece in pieces(READY):
+            # While it loads the model it may say nothing, and what it has said so far is kept from one try to the next.
+            with suppress(subprocess.TimeoutExpired):
+                said = recorder.communicate(timeout=piece)[1]
+                break
+        else:
+            raise Stop(f"the answers for the self-check are not recorded after {READY} s")
         if recorder.returncode != 0:
             raise Stop(f"the answers for the self-check could not be recorded (exit code {recorder.returncode}):\n{said[-2000:]}")
     command += ["--host", "127.0.0.1", "--port", "0", "--log-level", "info", "--max-concurrency", str(o.clients)]
@@ -891,7 +992,7 @@ def main():
             result.say(f"process {pid} was killed and is still there: a driver holds it")
         disk.relieved()
         for s in servers:
-            s.reader.join(10)
+            joined(s.reader, 10)
     failed = code != 2 and result.close()
     if failed and code is None:
         result.say(f"its SSD prefix cache, for whoever looks into it: {o.cache}")

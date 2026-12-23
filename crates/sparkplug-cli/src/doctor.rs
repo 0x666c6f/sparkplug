@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
-use sparkplug_core::backend::{Backend, SPK_MAX_ENTRIES, SPK_STEP_ROWS};
+use sparkplug_core::backend::{Backend, ExpertRing, SPK_MAX_ENTRIES, SPK_STEP_ROWS};
 use sparkplug_core::engine::{resolve_runtime_profile, RouterConfig};
 use sparkplug_core::ids::ArchId;
 use sparkplug_core::reference::ReferenceBackend;
@@ -120,6 +120,8 @@ struct Model {
     max_context: u32,
     /// The entries and the rows of a step program at most, on the backend that `serve` would take.
     step: (u32, u32),
+    /// The ring that this backend has for the experts of a prefill pass, which `--expert-ring` asks for.
+    ring: Option<ExpertRing>,
 }
 
 impl Model {
@@ -130,15 +132,15 @@ impl Model {
         let (arch, router, profile, max_context) = model::architecture(&store, &a.engine)?;
         let profile = resolve_runtime_profile(profile, &router, store.tensors()).map_err(|e| Fail::usage(e.to_string()))?;
         model::warn_of_forced(&profile);
-        let (entries, rows) = match model::choose_backend(&a.engine, id) {
+        let (entries, rows, ring) = match model::choose_backend(&a.engine, id) {
             BackendChoice::Reference => {
                 let backend = ReferenceBackend::new();
-                (backend.caps().step_entries, backend.max_program_rows())
+                (backend.caps().step_entries, backend.max_program_rows(), backend.expert_ring())
             }
-            _ => (SPK_MAX_ENTRIES, SPK_STEP_ROWS),
+            _ => (SPK_MAX_ENTRIES, SPK_STEP_ROWS, Some(sparkplug_cuda::EXPERT_RING)),
         };
         let step = step_size(arch.as_ref(), profile.resolved, entries, rows);
-        Ok(Model { path: path.into(), store, id, arch, max_context, step })
+        Ok(Model { path: path.into(), store, id, arch, max_context, step, ring })
     }
 
     /// The mapped bytes of the weights.
@@ -221,8 +223,8 @@ fn driver(machine: &Machine, e: &EngineArgs, declared: Option<&Result<ArchId>>) 
     if let Some(why) = id.and_then(|id| model::no_kernels_for(choice, id)) {
         return fail(why).advise("leave --backend out: `auto` runs this model on the reference backend");
     }
+    let policy = model::residency_policy(e);
     if choice == BackendChoice::Reference {
-        let policy = model::residency_policy(e);
         if !policy.is_host() {
             return fail(Fail::from(policy.needs_device()).message).advise("leave --residency out: the reference backend has one tier, the mapped file");
         }
@@ -247,6 +249,11 @@ fn driver(machine: &Machine, e: &EngineArgs, declared: Option<&Result<ArchId>>) 
     if !machine.cuda {
         return fail(format!("this build of sparkplug has no CUDA backend ({found})"))
             .advise("build it on the machine that has the GPU: cargo build --release -p sparkplug-cli --features cuda")
+            .data(data);
+    }
+    if choice == BackendChoice::Shadow && !matches!(policy, ResidencyPolicy::Auto | ResidencyPolicy::Registered) {
+        return Check::new("driver", Status::Fail(USAGE), "--backend shadow needs --residency registered (both backends read the same memory)")
+            .advise("leave --residency out: with --backend shadow it is `registered`")
             .data(data);
     }
     if loaded.is_none() {
@@ -399,7 +406,7 @@ fn memlock(machine: &Machine, policy: Mlock, on_device: bool, wanted: Option<u64
 fn plan(m: &Model, a: &ServeArgs, slots: u32, max_context: u32) -> Plan {
     let pool = PoolArgs { slots, ..crate::serve::pool_args(a) };
     let comes_with_use = model::choose_backend(&a.engine, m.id) == BackendChoice::Reference;
-    Plan { comes_with_use, ..Plan::new(&m.store, m.arch.as_ref(), m.step, &a.engine, &pool, max_context) }
+    Plan { comes_with_use, ..Plan::new(&m.store, m.arch.as_ref(), m.step, m.ring, &a.engine, &pool, max_context) }
 }
 
 /// `serve`'s memory against what the machine has available, of which `--memory-reserve` stays free. The page
@@ -863,6 +870,12 @@ mod tests {
         }
         let c = check(&machine, &["--residency", "registered"], tiny);
         assert!(c.status == Status::Fail(4) && c.detail.contains("Registered") && advised(&c).contains("--residency"), "{c:?}");
+        let shadow = |tier: &str| check(&machine, &["--backend", "shadow", "--residency", tier], tiny);
+        for tier in ["device", "pinned", "hybrid", "pageable"] {
+            let c = shadow(tier);
+            assert!(c.status == Status::Fail(USAGE) && c.detail.contains("shadow needs") && advised(&c).contains("--residency"), "{tier}: {c:?}");
+        }
+        assert!(["registered", "auto"].iter().all(|tier| !shadow(tier).detail.contains("shadow needs")));
         // The files are all there. What CUDA says of them is another matter: this test has none.
         let c = check(&machine, &[], nano);
         assert!(c.detail.starts_with("NVIDIA driver 580.95.05"), "{c:?}");

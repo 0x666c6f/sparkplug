@@ -50,6 +50,7 @@ pub enum Exl3Error {
     /// Bytes no writer of this crate makes: a record, a directory or the descriptor of a tensor.
     Record(String),
     /// A recipe problem no assignment can satisfy: the byte budget is below the cheapest one, or an input is not a finite positive number.
+    /// Or a recipe that is not one rate of its ladder for every routed expert.
     Budget(String),
 }
 

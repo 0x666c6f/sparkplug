@@ -434,7 +434,7 @@ class SseStream:
             if resp.status != 200 or not kind.startswith("text/event-stream"):
                 self.reply = Reply(resp.status, self.headers, resp.read(), time.perf_counter() - self.sent)
                 return
-            silent_since = time.perf_counter()
+            silent_since = self.sent  # the headers of a reply are no event
             while data := self._read(resp, silent_since):
                 at = time.perf_counter()
                 for event in self.parser.feed(data):
@@ -1000,7 +1000,7 @@ def connect(client: Client, model: str | None = None, extra: dict | None = None)
 
 # --- Prompts ------------------------------------------------------------------------------------
 
-# The delivery export of the W25 v3 study, from which its bench and Needle prompts are cut.
+# The delivery export of the study of the baseline, from which its bench and Needle prompts are cut.
 REGIONS = ("Lyon", "Paris", "Nantes", "Genève")
 STATUSES = ("timeout", "ok", "retry", "blocked", "ok")
 NOTES = ("échéance dépassée", "en cours", "à vérifier")

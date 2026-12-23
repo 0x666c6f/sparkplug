@@ -1,9 +1,10 @@
 # P4 and P5: the experts' scratch, and packed MXFP4 scales
 
-Status: built, compiled for `sm_121a` and tested on the CPU. **Nothing here has run on a GPU.** Date: 2026-12-22. Both
-leads are in the engine behind switches that are off by default, `--expert-ring` (P4) and `--packed-scales` (P5). `main`
-stands below for the engine without them, as it was at 816f28d and 6562d82. P4 and P5 are two leads of a performance
-backlog that is not in the repository. Vocabulary: [GLOSSARY.md](GLOSSARY.md). Kernels:
+Status: built, compiled for `sm_121a` and tested on the CPU; when this was written, **nothing here had run on a GPU.**
+Since then the device tests of both have passed on a GB10, and the ring has been timed in the engine, without a gain
+(§1.3). Date: 2026-12-22. Both leads are in the engine behind switches that are off by default, `--expert-ring` (P4) and
+`--packed-scales` (P5). `main` stands below for the engine without them, as it was at 816f28d and 6562d82. P4 and P5 are
+two leads of a performance backlog that is not in the repository. Vocabulary: [GLOSSARY.md](GLOSSARY.md). Kernels:
 [CUDA_KERNELS.md](CUDA_KERNELS.md).
 
 Tags: `[MEASURED-CPU]` a test of `tools/p4_p5_proto` or of the patched crates; `[MEASURED-COMPILE]` nvcc 13.0.88 and
@@ -82,6 +83,12 @@ The patch is complete and tested, behind `SPK_K06_COMPACT`: with 0 the machine c
 
 That is about as much as the expert weights such a pass reads, 25.4 GB. Today G-P1 (5,960 tokens) takes 1,624 ms and
 G-P2 (8,139 tokens) 2,235 ms `[MEASURED: M2_NOTES.md §1 at 9563432, on 6562d82]`.
+
+**On the device.** The ring has made no pass faster so far `[MEASURED: bench prefill, two runs of three passes each, in
+turn with the engine without it]`. Beside the kernels of 48252ffb38, at a load of 20 to 60, a pass took 1 to 2 % fewer SM
+cycles with it, which is less than its runs differed. Since #121 a pass takes a fifth less time without the ring:
+`k_expert_gemm` now asks for a window of `h` in L2 before it computes over it, among other things. Beside that the ring
+takes 3 to 4 % more cycles.
 
 **The ring.** One grid runs both stages. A *chunk* is up to 96 routes of one expert, and `h` has room for 24 chunks:
 24 × 96 × 8,192 = 18,874,368 B, which fits L2 (25,165,824 B). The engine allocates whole rows, 231 of them:
@@ -264,7 +271,8 @@ the far rows of W1 and W2, over all experts and in the worst one, at start-up.
 | `k_expert_batch_w1` (variant A) | 74 | 0 | 0 / 0 | `k_expert_batch_w1` | 72 | 0 | 0 / 0 |
 | `k_expert_line<1,2,1,1>` (variant A) | 42 | 0 | 0 / 0 | `k_expert_line<1,2,1,1>` | 40 | 0 | 0 / 0 |
 
-- No new kernel of a step spills. The ring does, less than the two kernels it stands for together: 768 threads a block
+- (Since #121 `k_expert_gemm` spills 72 / 40 in W1 and 52 / 36 in W2, with 40 and 24 B of stack.)
+- No new kernel of a step spills. The ring does, less than the two kernels it stands for together did: 768 threads a block
   leave a thread 80 registers. What it spills are the offsets of its routes, read back once a window of 256 columns. The
   loops around the MMAs have no spill instruction `[MEASURED-COMPILE: the SASS]`.
 - The lint of `build.rs` (a 32-bit uniform LEA used as an address) finds nothing in any object.
@@ -339,8 +347,10 @@ The kernels are `kernels/k07_ring.cu` and `kernels/k08_s2.cu` of `crates/sparkpl
   less than `rows`, they refuse such a call instead of writing behind `h`, and so does the reference backend, so that a
   CPU test would see one. The engine makes none: a step's rows always have their slots, and only recipes whose trunk is
   W25 shrink `h`. This and the start-up zeroing of §1.3 are the only changes that hold with the switches off.
-- The memory plan does not know the ring. `sparkplug doctor`, the check `serve` makes before it loads the weights and
-  `sparkplug_memory_plan_bytes` count 622 MiB more scratch than the engine then takes.
+- The memory plan knows the ring: the check `serve` makes before it loads the weights and
+  `sparkplug_memory_plan_bytes` count the scratch that the engine then takes. `sparkplug doctor` makes no device and
+  goes by `sparkplug_cuda::EXPERT_RING`, which is what the CUDA backend answers `expert_ring()` with. (Until
+  2026-12-23 the plan left the ring out and had 622 MiB too much.)
 
 **Beside the patches of [P1_P2_P3_PREP.md](P1_P2_P3_PREP.md)**, in `crates/sparkplug-cuda/prototypes/patches`. All of
 them and both leads went onto 6562d82 together, in either order, and gave one tree. It passed clippy, the type check of

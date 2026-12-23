@@ -392,16 +392,15 @@ Spills, bytes per thread, stores and loads `[MEASURED: nvcc 13.0.88]`. They say 
 
 | Kernel | Stores | Loads | Runs in |
 |---|---:|---:|---|
-| `k_expert_gemm`, W2 and W1 | 188, 76 | 172, 44 | prefill |
+| `k_expert_gemm`, W1 and W2 | 72, 52 | 40, 36 | prefill |
 | `k_expert_ring` | 112 | 80 | prefill with `--expert-ring`, which is off by default |
-| `k_linear_gemm`, the worst of three | 32 | 24 | prefill |
 | `k_router_gate_rows`, `k_router_gate<1,12>` | 12 | 16 | steps of more than 8 rows, and of 1 |
 
 K03's `k_linear_u4_batch<4,24>`, for 7 and 8 rows, spills 4 and 8 bytes. The index scan no longer spills (6562d82),
 nor does the head screen at 2 to 4 rows (0423966), and the shapes of K13 and K03 that spilled the most are gone
-(7a314ff, 5b6fe71). The head screen's few bytes were the price of 6687771, which keeps a line of parameters in
-registers and was faster all the same: three rows 1,194 → 1,098 µs. K13 uses 240 registers a thread for 17–24 rows
-and 255 for 25–32.
+(7a314ff, 5b6fe71), as are the spills of `k_linear_gemm` and most of W2's in prefill (#121). The head screen's
+few bytes were the price of 6687771, which keeps a line of parameters in registers and was faster all the same: three
+rows 1,194 → 1,098 µs. K13 uses 240 registers a thread for 17–24 rows and 255 for 25–32, K10's `k_gdp_prep_scan` 225.
 
 ### 3.7 Steps of 16 streams and of 32 rows
 

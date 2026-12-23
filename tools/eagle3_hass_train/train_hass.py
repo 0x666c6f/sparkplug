@@ -33,7 +33,7 @@ from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from dataset import MmapShardDataset, collate_trajectories_torch
+from dataset import LONG_SEQUENCES, MmapShardDataset, collate_trajectories_torch
 from files import atomic_write
 from model import (
     HAS_TORCH,
@@ -50,6 +50,8 @@ if HAS_TORCH:
 
 ARCHS = {"nemochonk": Eagle3Arch.nemochonk_nano, "tiny": Eagle3Arch.tiny}
 STATE_FILE = "eagle3_hass_state.pt"  # in the output directory, while a run is unfinished
+# What a run did before it had a setting for it. A state without the setting is from such a run.
+BEFORE_THE_SETTING = {"long_sequences": "truncate", "count_prompt_rows": True}
 MAX_BAD_STEPS = 10  # in a row, before a run gives up
 
 
@@ -77,6 +79,8 @@ class HassConfig:
     grad_accum: int = 4
     batch_size: int = 4
     max_seq_len: int = 1024
+    long_sequences: str = "error"  # of more than max_seq_len tokens: "error", "truncate" to their first ones, or "skip"
+    count_prompt_rows: bool = False  # in the loss and the metrics, also where the shards say which rows those are
     epochs: int = 3
     warmup_ratio: float = 0.05
     seed: int = 42
@@ -94,6 +98,8 @@ class HassConfig:
             (("arch",), lambda v: v in ARCHS, f"one of {', '.join(ARCHS)}"),
             (("k_steps", "batch_size", "grad_accum", "epochs"), lambda v: v >= 1, "at least 1"),
             (("max_seq_len",), lambda v: v >= 2, "at least 2"),
+            (("long_sequences",), lambda v: v in LONG_SEQUENCES, f"one of {', '.join(LONG_SEQUENCES)}"),
+            (("count_prompt_rows",), lambda v: isinstance(v, (bool, np.bool_)), "True or False"),
             (("log_every", "save_every"), lambda v: v >= 0, "0 (never) or more"),
             (("ss_start", "ss_end", "min_lr_ratio", "warmup_ratio"), lambda v: 0.0 <= v <= 1.0, "from 0 to 1"),
             (("lr",), lambda v: 0.0 < v < math.inf, "positive and finite"),
@@ -198,6 +204,20 @@ if HAS_TORCH:
             drafts = hooks.token_of(logits.detach().argmax(dim=-1))
             yield DraftPass(hidden, logits, drafts)
 
+    def judged(batch: Dict[str, torch.Tensor], ahead: int) -> torch.Tensor:
+        """[B, T - ahead] bool: whether the chain from each row is held against the row `ahead` rows behind it.
+
+        That row has to be there. And the engine has to draft from the row of the chain: it does from the last row of a
+        prompt, which pairs with the first token that the trunk wrote, and from every row after it. A chain from an
+        earlier row of the prompt reads tokens that somebody else wrote, and no engine ever asks for its drafts.
+        batch["prompt_len"] says where the prompts end. Without it, or with 0, every row is one to draft from.
+        """
+        mask = batch["mask"]
+        if "prompt_len" in batch:
+            at = torch.arange(mask.shape[1], device=mask.device)
+            mask = mask & (at - ahead >= batch["prompt_len"].unsqueeze(1) - 1)
+        return mask[:, ahead:]
+
     def topk_kl_and_ce_loss(
         pred_logits: torch.Tensor,  # [N, rows of the head]
         teacher_topk_ids: torch.Tensor,  # [N, K_top] token ids
@@ -240,8 +260,8 @@ if HAS_TORCH:
         counts = []
         for batch in batches:
             held = hooks.rows_of(batch["teacher_topk_ids"])[1] & (batch["teacher_topk_logits"] > float("-inf"))
-            rows = torch.stack([held.any(dim=-1), held[..., 0], torch.ones_like(batch["mask"])], dim=-1) & batch["mask"].unsqueeze(-1)
-            counts.append(torch.stack([rows[:, 1 + j :].sum(dim=(0, 1)) for j in range(k_steps)]))
+            rows = torch.stack([held.any(dim=-1), held[..., 0], torch.ones_like(batch["mask"])], dim=-1)
+            counts.append(torch.stack([(rows[:, 1 + j :] & judged(batch, 1 + j).unsqueeze(-1)).sum(dim=(0, 1)) for j in range(k_steps)]))
         n = torch.stack(counts).double()  # [batches, passes, terms]
         return (n / n.sum(dim=0).clamp_min(1.0)).tolist()
 
@@ -261,11 +281,13 @@ if HAS_TORCH:
         that have such a row for every pass: alpha_k{j+1} is how many of them agree with it at pass j, whatever came
         before, and accepted_k{j+1} how many agree at each pass up to j, so that E_L_K{k} is 1 + the mean number of
         drafts before the first that is refused.
+
+        Where the batch has a prompt_len, the chains that start before the last row of a prompt count neither in the
+        loss nor in the metrics (`judged`). They are still run: the rows of the prompt are context for all others.
         """
         tokens = batch["tokens"]  # [B, T]
         topk_ids = batch["teacher_topk_ids"]  # [B, T, K_top]
         topk_logits = batch["teacher_topk_logits"]  # [B, T, K_top]
-        mask = batch["mask"]  # [B, T]
         fin = batch["taps"][:, :, 2, :]  # [B, T, d]
 
         seqlen = tokens.shape[1]
@@ -279,13 +301,13 @@ if HAS_TORCH:
             raise ValueError(f"{len(step_weights)} step_weights for {k_steps} passes")
         weight_sum = sum(cfg.step_weights[: cfg.k_steps])  # of a batch too short for all passes, too: a pass weighs the same
 
-        counted = mask[:, cfg.k_steps :]  # the chain from row t counts if row t + K is there
+        counted = judged(batch, cfg.k_steps)  # the chain from row t counts if row t + K is there
         chains = int(counted.sum())
         accepted = counted
         metrics: Dict[str, float] = {"chains": chains}
 
         for j, out in enumerate(draft_rollout(model, hooks, tokens, batch["taps"], k_steps, ss_prob)):
-            valid = mask[:, 1 + j :]
+            valid = judged(batch, 1 + j)
             t_ids = topk_ids[:, 1 + j :]
             t_logits = topk_logits[:, 1 + j :]
 
@@ -328,6 +350,23 @@ if HAS_TORCH:
         for k, el in expected_accepted_length([metrics[f"accepted_k{j+1}"] for j in range(k_steps)]).items():
             metrics[f"E_L_K{k}"] = el
         return total_loss, metrics
+
+    def device_of(name: str) -> torch.device:
+        """The device of a run, or a ValueError if this machine does not have it.
+
+        A run that was asked for on a GPU does not go on on the CPU: there a step of full size takes hours, and a log
+        that says so once is read when the night is over.
+        """
+        try:
+            device = torch.device(name)
+        except (RuntimeError, TypeError) as exc:
+            raise ValueError(f"device {name!r} is none that PyTorch knows: {exc}") from exc
+        if device.type == "cuda":
+            if not torch.cuda.is_available():
+                raise ValueError(f"device {name!r} was asked for, and CUDA is not available here. --device cpu runs on the CPU")
+            if device.index is not None and device.index >= torch.cuda.device_count():
+                raise ValueError(f"device {name!r} was asked for, and this machine has {torch.cuda.device_count()} GPUs")
+        return device
 
     def bf16_autocast(cfg: HassConfig, device: torch.device) -> torch.autocast:
         return torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=cfg.use_bf16_autocast)
@@ -408,7 +447,12 @@ if HAS_TORCH:
 
     def _open_shards(shard_dir: Path, cfg: HassConfig, arch: Eagle3Arch, trunk: Optional[FrozenTrunkHooks]) -> MmapShardDataset:
         """The shards of a directory, once they are known to come from a trunk of this architecture, and from the given one."""
-        ds = MmapShardDataset.from_dir(shard_dir, max_seq_len=cfg.max_seq_len, return_torch=True)
+        try:
+            ds = MmapShardDataset.from_dir(shard_dir, max_seq_len=cfg.max_seq_len, return_torch=True, long_sequences=cfg.long_sequences)
+        except ValueError as exc:
+            if str(shard_dir) in str(exc):
+                raise
+            raise ValueError(f"{shard_dir}: {exc}") from exc
         if (ds.d_model, ds.n_taps, ds.taps) != (arch.d_model, len(arch.taps), arch.taps):
             raise ValueError(
                 f"{shard_dir}: {ds.n_taps} taps of layers {ds.taps} with {ds.d_model} values each, and a drafter of "
@@ -416,15 +460,35 @@ if HAS_TORCH:
             )
         ds.check_teacher(arch.vocab)
         if ds.longest - 1 > arch.idx_topk:
-            raise ValueError(f"{shard_dir}: sequences of {ds.longest} tokens. max_seq_len can be {arch.idx_topk + 1} at most")
+            raise ValueError(
+                f"{shard_dir}: sequences of {ds.longest} tokens. max_seq_len can be {arch.idx_topk + 1} at most, and "
+                "long_sequences says what becomes of the longer ones"
+            )
+        if ds.long:  # which long_sequences allows, or the set would not be open
+            done = "cut to their first tokens" if cfg.long_sequences == "truncate" else "left out"
+            share = ds.tokens_left_out / (ds.tokens + ds.tokens_left_out)
+            print(
+                f"[data] {shard_dir}: {ds.long} sequences of more than max_seq_len={cfg.max_seq_len} tokens are {done}. "
+                f"That takes {ds.tokens_left_out} tokens, {share:.1%} of what the set has",
+                file=sys.stderr,
+            )
         if trunk is not None:
             _check_head(ds, trunk, shard_dir)
+        if not ds.knows_prompts and not cfg.count_prompt_rows:
+            print(
+                f"[data] {shard_dir}: these shards do not say where their prompts end. The rows of the prompts count in the "
+                "loss and in the metrics like those that the trunk wrote",
+                file=sys.stderr,
+            )
         return ds
 
     def _batches(ds: MmapShardDataset, order: Sequence[int], cfg: HassConfig, which: Iterable[int]) -> Iterator[Dict[str, torch.Tensor]]:
         """The batches of the given numbers, of a data set in the given order."""
         for n in which:
-            yield collate_trajectories_torch([ds[i] for i in order[n * cfg.batch_size : (n + 1) * cfg.batch_size]])
+            batch = collate_trajectories_torch([ds[i] for i in order[n * cfg.batch_size : (n + 1) * cfg.batch_size]])
+            if cfg.count_prompt_rows:
+                del batch["prompt_len"]  # without which every row is one to draft from
+            yield batch
 
     def _load_init(model: Eagle3ThreeTapDrafter, path: Path) -> None:
         """Starts from the MTP block of a base checkpoint, or from a drafter's file with its fusion."""
@@ -465,7 +529,7 @@ if HAS_TORCH:
             if damaged is not None:
                 raise ValueError(f"{damaged} in it is damaged")
             state = torch.load(path, map_location="cpu", weights_only=True)
-            before = dict(state["run"])
+            before = {**BEFORE_THE_SETTING, **state["run"]}
         except Exception as exc:  # torch has no one error for a file that it cannot read
             raise ValueError(f"{path} is not the state of a run: {exc}") from exc
         changed = [name for name in run if before.get(name) != run[name]]
@@ -495,6 +559,7 @@ if HAS_TORCH:
         cfg.validate()
         # A sweep has NumPy's numbers for settings. In a state they would keep torch.load from reading it.
         cfg = replace(cfg, **{name: value.item() for name, value in vars(cfg).items() if isinstance(value, np.generic)})
+        device = device_of(cfg.device)
         if synthetic_steps < 0:
             raise ValueError(f"synthetic_steps must be 0 or more, not {synthetic_steps}")
         if synthetic_steps == 0 and cfg.arch != "tiny" and (hooks is None or hooks.expert_w1 is None):
@@ -512,10 +577,6 @@ if HAS_TORCH:
             raise ValueError(f"{state_path} is from an unfinished run: resume it, or delete the file to start again")
 
         arch = ARCHS[cfg.arch]()
-        device = torch.device(cfg.device)
-        if device.type == "cuda" and not torch.cuda.is_available():
-            print("[warn] CUDA is not available: this runs on the CPU", file=sys.stderr)
-            device = torch.device("cpu")
         torch.manual_seed(cfg.seed)
         trunk = hooks  # None if it is a random one, which no shards are from
         if hooks is None:
@@ -527,13 +588,24 @@ if HAS_TORCH:
         if synthetic_steps == 0:
             train_ds = _open_shards(train_dir, cfg, arch, trunk)
             per_epoch, epochs, accum = len(train_ds) // cfg.batch_size, cfg.epochs, cfg.grad_accum
+            if len(train_ds) and train_ds.chains(1, cfg.count_prompt_rows) == 0:
+                raise ValueError(
+                    f"{train_dir}: no sequence has a token behind its prompt, so there is no row to learn from. "
+                    "count_prompt_rows learns from the prompts too"
+                )
             if val_dir is not None:
                 val_ds = _open_shards(val_dir, cfg, arch, trunk)
                 if val_ds.longest <= cfg.k_steps:
                     raise ValueError(f"{val_dir}: no sequence is longer than k_steps={cfg.k_steps}, so none judges a chain")
+                if val_ds.chains(cfg.k_steps, cfg.count_prompt_rows) == 0:
+                    raise ValueError(
+                        f"{val_dir}: no sequence has k_steps={cfg.k_steps} tokens behind its prompt, so none judges a chain. "
+                        "count_prompt_rows judges the chains of the prompts too"
+                    )
             run = {k: v for k, v in asdict(cfg).items() if k not in ("device", "log_every", "save_every", "extra_args")}
             run["step_weights"] = [float(w) for w in cfg.step_weights[: cfg.k_steps]]
             run["shards"] = [[shard.path.name, shard.header.file_bytes] for shard in train_ds.shards]
+        masked = train_ds is not None and train_ds.knows_prompts and not cfg.count_prompt_rows
         total_opt_steps = per_epoch * epochs // accum
         if total_opt_steps == 0:
             raise ValueError(
@@ -575,6 +647,8 @@ if HAS_TORCH:
                 use_3tap=cfg.use_3tap,
                 l1_weight=cfg.l1_weight,
             )
+            if masked:
+                meta["prompt_rows"] = "masked"  # val_alpha and val_E_L are then of the rows that the trunk wrote
             return model.export_safetensors(output_dir / name, metadata=meta)
 
         def batches(epoch: int, which: range) -> Iterator[Dict[str, torch.Tensor]]:
@@ -691,6 +765,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--batch-size", type=int, default=4)
     ap.add_argument("--grad-accum", type=int, default=4)
     ap.add_argument("--max-seq-len", type=int, default=1024)
+    ap.add_argument(
+        "--long-sequences",
+        choices=LONG_SEQUENCES,
+        default="error",
+        help="What becomes of a sequence of more than --max-seq-len tokens: an error, its first tokens alone, or nothing",
+    )
+    ap.add_argument(
+        "--count-prompt-rows",
+        action="store_true",
+        help="Count the chains that start within a prompt in the loss and the metrics, as shards without prompt lengths make a run do",
+    )
     ap.add_argument("--epochs", type=int, default=3)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--no-bf16-autocast", action="store_true")
@@ -699,6 +784,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--resume", action="store_true", help="Go on with the unfinished run in --output-dir")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--synthetic-steps", type=int, default=0, help="Run N synthetic smoke steps instead of reading shards")
+    ap.add_argument(
+        "--trunk",
+        type=Path,
+        default=None,
+        help="The .splug artifact of the trunk that made the shards: its embedding, draft head, router biases and MTP experts are the hooks",
+    )
+    ap.add_argument("--trunk-unchecked", action="store_true", help="Do not compute the CRC32C of the tensors that --trunk reads")
     args = ap.parse_args(argv)
 
     cfg = HassConfig(
@@ -716,6 +808,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         batch_size=args.batch_size,
         grad_accum=args.grad_accum,
         max_seq_len=args.max_seq_len,
+        long_sequences=args.long_sequences,
+        count_prompt_rows=args.count_prompt_rows,
         epochs=args.epochs,
         device=args.device,
         use_bf16_autocast=not args.no_bf16_autocast,
@@ -725,12 +819,23 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     try:
         cfg.validate()
+        device_of(cfg.device)
     except ValueError as exc:
         ap.error(str(exc))
     if args.synthetic_steps < 0:
         ap.error(f"--synthetic-steps must be 0 or more, not {args.synthetic_steps}")
     if args.synthetic_steps == 0 and args.train_dir is None:
         ap.error("--train-dir is required unless --synthetic-steps > 0")
+    hooks = None
+    if args.trunk_unchecked and args.trunk is None:
+        ap.error("--trunk-unchecked says how to read --trunk, and there is none")
+    if args.trunk is not None:
+        from trunk import load_trunk_hooks  # here, so that a run without --trunk needs nothing of it
+
+        try:
+            hooks = load_trunk_hooks(args.trunk, ARCHS[cfg.arch](), device_of(cfg.device), verify=not args.trunk_unchecked, log=print)
+        except (OSError, ValueError) as exc:  # a SplugError is a ValueError
+            ap.error(f"--trunk: {exc}")
     out = train(
         cfg=cfg,
         train_dir=args.train_dir,
@@ -738,6 +843,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         output_dir=args.output_dir,
         init_checkpoint=args.init_from_checkpoint,
         synthetic_steps=args.synthetic_steps,
+        hooks=hooks,
         resume=args.resume,
     )
     print(f"Exported drafter overlay: {out}")

@@ -207,10 +207,10 @@ fn rounded(s: &Source, name: &str) -> Vec<f32> {
     }
 }
 
-/// The stock artifact is its checkpoint: every parameter comes back from where the converter put it,
+/// An `fp8` artifact is its checkpoint: every parameter comes back from where the converter put it,
 /// bit for bit, and so does every n-gram row. So the model of the artifact is transformers' as well.
 #[test]
-fn a_stock_artifact_is_the_model_of_its_checkpoint() {
+fn an_fp8_artifact_is_the_model_of_its_checkpoint() {
     let dir = tempfile::tempdir().unwrap();
     let (ck, report) = fx::build_artifact(dir.path(), SEED, RecipeId::FP8).unwrap();
     let (s, store) = (Source::open(&ck).unwrap(), MmapStore::open(&report.output, ResidencyPolicy::Auto).unwrap());
@@ -416,7 +416,8 @@ fn answer(model: &Model, st: &mut State, table: &dyn NgramTable, ids: &[u32], n:
 }
 
 /// From a chat request to a text and on to the next turn, by what the artifact holds and nothing
-/// else: a stock-shaped FP8 checkpoint with its `tokenizer.json` is converted, verified and mapped,
+/// else: an FP8 checkpoint in the shape of the release, with its `tokenizer.json`, is converted, verified and
+/// mapped,
 /// the request is rendered in the model's format with the artifact's tokenizer, the reference model
 /// answers up to its end of turn, and the tokens are text again. The next turn goes back to where the
 /// two prompts part, which a recurrent state and an index can only do from a checkpoint.
