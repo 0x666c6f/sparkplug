@@ -401,6 +401,10 @@ impl<'a> Replay<'a> {
         let rank = |c: &Candidate| if c.on_target { (0, c.score.kl, c.score.mean_active) } else { (1, c.score.mean_active, c.score.kl) };
         let best = candidates.iter().rev().min_by(|a, b| rank(a).partial_cmp(&rank(b)).unwrap_or(Ordering::Equal)).copied();
         let least = Thresholds { min_k: 1, cum_mass: f32::MIN_POSITIVE };
+        // A target that no thresholds meet is out of reach with any cap and with none. A cap would give it a setting
+        // all the same, the nearest that it allows, and the report would say that the cap is what keeps the target away.
+        let fewest = self.mean_active(Thresholds { min_k: 1, cum_mass: masses[0] });
+        let best = best.filter(|_| goal.mean_active.is_none_or(|k| fewest <= k));
         let best = best.ok_or_else(|| match goal.mean_active {
             Some(k) => PruneError::invalid(format!(
                 "no thresholds keep {k} routes a row or fewer: this trace has {:.3} with one in every row that is pruned",

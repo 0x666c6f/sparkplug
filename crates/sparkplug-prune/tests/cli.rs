@@ -388,6 +388,9 @@ fn what_cannot_be_calibrated_is_refused() {
     fails(&[s(&trace), "--pack", s(&pack)], 1, "which the pack does not have");
     fails(&[s(&trace), "--pack", s(&trace)], 1, "bad magic");
     fails(&[s(&trace), "--target-k", "0.5"], 1, "no thresholds keep 0.5 routes a row or fewer: this trace has 1.000");
+    // A cap does not make such a target one that only the cap keeps away.
+    fails(&[s(&trace), "--target-k", "0.5", "--max-kl", "100"], 1, "no thresholds keep 0.5 routes a row or fewer: this trace has 1.000");
+    fails(&[s(&trace), "--target-k", "NaN", "--max-kl", "100"], 1, "no thresholds keep NaN routes a row or fewer");
     fails(&[s(&trace), "--max-kl", "-1"], 2, "unexpected argument");
     fails(&[s(&trace), "--max-kl=-1"], 1, "0 nats or more");
     fails(&[s(&at("missing.jsonl"))], 1, "missing.jsonl");
