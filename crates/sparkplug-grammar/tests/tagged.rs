@@ -519,7 +519,7 @@ fn a_mask_has_exactly_the_tokens_that_can_follow() {
 #[test]
 fn certain_text_is_the_only_text_there_is() {
     let mut certain = [0, 0];
-    for (form, schema, grammar, mut rng) in tools(4, 3000, parameters, some_options) {
+    for (form, schema, grammar, mut rng) in tools(4, 3000, one_or_many, some_options) {
         let mut state = GrammarState::new(&grammar);
         let mut whole = vec![];
         for _ in 0..20 {

@@ -149,14 +149,15 @@ impl SpecGrammarSession {
         let len = self.state.heap.len();
         let at = drafts.iter().try_fold(self.state.cursor, |at, token| self.after(at, *token));
         let GrammarState { grammar, heap, .. } = &mut self.state;
-        let is_full = at.is_some_and(|at| {
+        // Within a text it is not complete. To find a byte that follows there may take hundreds of looks.
+        let is_full = at.filter(|at| grammar.can_end(heap, at)).is_some_and(|at| {
             let stops = |b: u8| {
                 let len = heap.len();
                 let follows = grammar.step(heap, &mut at.clone(), b);
                 heap.truncate(len);
                 !follows
             };
-            grammar.candidates(&at.at, stops) && grammar.can_end(heap, &at)
+            grammar.candidates(&at.at, stops)
         });
         self.state.heap.truncate(len);
         is_full

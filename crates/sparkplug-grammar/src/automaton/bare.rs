@@ -17,6 +17,7 @@ pub(crate) struct Bare {
     pub node: u32,
     pub room: u32,
     pub count: u32,
+    pub all: u32,
     /// What the text is besides a string. When the tag after the value has begun, what the value is if
     /// the tag goes on to its end.
     value: Scalar,
@@ -166,7 +167,7 @@ impl Grammar {
                 let (room, constants, _) = self.strings_expected(heap, c.level);
                 let tag = self.between().begun() as u8;
                 let node = if constants { TRIE_ROOT } else { NONE };
-                c.at = At::Bare(Bare { chars: Chars::default(), node, room, count: 0, value: TEXT, tag, closes: false, swallowed: false, kinds });
+                c.at = At::Bare(Bare { chars: Chars::default(), node, room, count: 0, all: NONE, value: TEXT, tag, closes: false, swallowed: false, kinds });
                 true
             }
             Some(CLOSE) => self.next_tag(heap, c),
@@ -249,21 +250,37 @@ impl Grammar {
     }
 
     /// Whether the text can still become a value that conforms, or is one that the tag may end.
-    fn bare_goes_on(&self, heap: &[u32], c: &Cursor) -> bool {
+    fn bare_goes_on(&self, heap: &mut [u32], c: &Cursor) -> bool {
         let At::Bare(bare) = &c.at else { return false };
         if bare.tag > 0 && bare.closes || bare.is_free() {
             return true;
         }
-        self.expected(heap, c.level).any(|leaf| {
-            let as_json = match &bare.value {
-                _ if bare.tag > 0 => false,
-                Scalar::String { .. } => false,
-                Scalar::Number(n) => !leaf.hopeless && self.number_reachable(leaf, n),
-                Scalar::Word { word, .. } => leaf.literals & WORDS[*word as usize].1 != 0,
-            };
+        let as_json = |leaf: &Leaf| match &bare.value {
+            _ if bare.tag > 0 => false,
+            Scalar::String { .. } => false,
+            Scalar::Number(n) => !leaf.hopeless && self.number_reachable(leaf, n),
+            Scalar::Word { word, .. } => leaf.literals & WORDS[*word as usize].1 != 0,
+        };
+        let as_string = |leaf: &Leaf| {
             let constant = |lo, hi| self.constant_within(leaf, lo, hi);
-            as_json || !leaf.hopeless && self.strings.reachable(bare.node, &bare.chars, false, constant)
-        })
+            !leaf.hopeless && self.strings.reachable(bare.node, &bare.chars, false, constant)
+        };
+        if bare.all == NONE {
+            return self.expected(heap, c.level).any(|leaf| as_json(leaf) || as_string(leaf));
+        }
+        match self.leads_to_gathered(heap, c) {
+            // No type is asked whether a text that is no JSON may be something else.
+            Some(leads) => leads || bare.tag == 0 && !matches!(bare.value, Scalar::String { .. }) && self.expected(heap, c.level).any(as_json),
+            None => {
+                let mut asked = 0;
+                let goes_on = self.expected(heap, c.level).any(|leaf| {
+                    asked += 1;
+                    as_json(leaf) || as_string(leaf)
+                });
+                have_asked(heap, bare.all, asked);
+                goes_on
+            }
+        }
     }
 
     fn bare_accepted(&self, leaf: &Leaf, value: &Scalar) -> bool {

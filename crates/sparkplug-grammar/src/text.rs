@@ -343,6 +343,17 @@ impl Strings {
         }
     }
 
+    /// The ranks of the strings that begin with the content up to `node`: the first, and the one after the last.
+    pub fn below(&self, node: u32) -> (u32, u32) {
+        self.below[node as usize]
+    }
+
+    /// How many characters may follow the content up to `node` on the way to a string.
+    pub fn branches(&self, node: u32) -> u32 {
+        let (start, end) = self.children(node);
+        (end - start) as u32
+    }
+
     /// How many characters after the content up to `node` a string ends: bit n for n, and bit 63
     /// also for more.
     #[inline]

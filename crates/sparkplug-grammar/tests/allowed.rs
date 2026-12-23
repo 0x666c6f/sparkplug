@@ -239,9 +239,12 @@ fn median(times: usize, mut f: impl FnMut()) -> Duration {
 ///
 /// | | as it was | now |
 /// |---|---|---|
-/// | may three tokens come | 9.3 ms | 26 µs |
-/// | two drafts of what is certain | 9.5 ms | 195 µs |
-/// | the three questions of a step | 28.2 ms | 247 µs |
+/// | may three tokens come | 0.48 ms | 26 µs |
+/// | two drafts of what is certain | 0.65 ms | 149 µs |
+/// | the three questions of a step | 1.61 ms | 0.2 ms |
+///
+/// As it was, they took 9.2 ms, 9.4 ms and 27.8 ms while every letter of the certain text asked each of the 4,913
+/// combinations of kinds for its names: these are put together once now, which also took a quarter off the drafts.
 ///
 /// The test compares the two ways, so neither a busy machine nor a build without optimisations decides it.
 #[test]
@@ -268,6 +271,6 @@ fn a_check_takes_no_longer_than_its_tokens() {
     println!("[MEASURED-CPU] a schema of {} bytes: may three tokens come {check:?}, as it was {check_was:?};", schema.len());
     println!("two drafts of what is certain {certain:?}, as it was {certain_was:?};");
     println!("the three questions of a step {:?}, as it was {:?}", 2 * check + certain, 2 * check_was + certain_was);
-    assert!(20 * check < check_was, "{check:?}, as it was {check_was:?}");
-    assert!(4 * certain < certain_was, "{certain:?}, as it was {certain_was:?}");
+    assert!(5 * check < check_was, "{check:?}, as it was {check_was:?}");
+    assert!(2 * certain < certain_was, "{certain:?}, as it was {certain_was:?}");
 }

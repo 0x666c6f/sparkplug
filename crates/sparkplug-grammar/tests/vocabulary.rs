@@ -256,7 +256,7 @@ fn forced_text_is_the_only_text_there_is() {
     let mut rng = Rng(11 + 1000 * setting("GRAMMAR_SEED", 0) as u64);
     let mut forced = 0;
     for round in 0..4000 * setting("GRAMMAR_FUZZ", 1) {
-        let schema = document(&mut rng);
+        let schema = if rng.one_in(12) { wide(&mut rng) } else { document(&mut rng) };
         let options = if round % 4 == 0 { GrammarOptions::complete() } else { GrammarOptions::canonical() };
         let Ok(grammar) = Grammar::json_schema(&schema.to_string(), &options) else { continue };
         let mut state = GrammarState::new(&std::sync::Arc::new(grammar));

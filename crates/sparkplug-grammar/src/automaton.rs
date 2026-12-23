@@ -13,7 +13,7 @@
 //! The arguments of a call may also stand between tags instead of in braces: see [`bare`].
 mod bare;
 
-use crate::grammar::{has, part, Array, Grammar, Leaf, Object, MAX_LEVEL};
+use crate::grammar::{any_within, has, insert, part, words_for, Array, Grammar, Leaf, Object, MAX_LEVEL};
 use crate::number::Num;
 use crate::options::Whitespace;
 use crate::schema::{FALSE, NULL, NUMBER, STRING, TRUE};
@@ -32,6 +32,15 @@ const HEADER: usize = 6;
 const LISTED: usize = 5;
 /// Changes from one node to another, among the threads of a level, that are not worth a list.
 const FEW: usize = 8;
+/// Words of [gathered](Grammar::gather) strings before the set: the rank of the first that it may have, the one
+/// after the last, how many more types may be asked before the set is filled, or [`NONE`] if it is, how many
+/// types there are, and whether their strings are counted in what may be asked.
+const GATHERED: usize = 5;
+const LEFT: usize = 2;
+const MANY: usize = 3;
+const COUNTED: usize = 4;
+/// How many strings are put into a set in the time that one type is asked for one.
+const PUT_PER_LOOK: usize = 8;
 const ROOT: u32 = 0;
 const ARRAY: u32 = 1;
 const OBJECT: u32 = 2;
@@ -101,11 +110,13 @@ pub(crate) struct Text {
     /// Characters so far.
     pub count: u32,
     pub hash: u64,
+    /// Where the declared strings that it may become are [gathered](Grammar::gather), or [`NONE`].
+    pub all: u32,
 }
 
 impl Text {
     fn new(node: u32, room: u32) -> Text {
-        Text { chars: Chars::default(), odd: false, never: 0, node, room, count: 0, hash: 0 }
+        Text { chars: Chars::default(), odd: false, never: 0, node, room, count: 0, hash: 0, all: NONE }
     }
 
     /// Takes one byte, and may then have to be a declared string.
@@ -211,6 +222,12 @@ fn each_once(heap: &mut Vec<u32>, from: usize) {
         }
     }
     heap.truncate(end);
+}
+
+/// Takes the types that have been asked one by one from those that may be before the set at `all` is filled.
+fn have_asked(heap: &mut [u32], all: u32, types: u32) {
+    let left = &mut heap[all as usize + LEFT];
+    *left = left.saturating_sub(types);
 }
 
 fn mix(hash: u64, char: u32) -> u64 {
@@ -448,30 +465,157 @@ impl Grammar {
     }
 
     /// Whether some string or name that a leaf or a thread declares begins with the text so far.
-    fn leads_to_declared(&self, heap: &[u32], c: &Cursor) -> bool {
+    fn leads_to_declared(&self, heap: &mut [u32], c: &Cursor) -> bool {
         let (At::InString(text) | At::InName(text) | At::InTagName(text)) = &c.at else { return false };
         if text.node == NONE {
             return false;
         }
-        if let At::InName(_) | At::InTagName(_) = c.at {
-            return self.level(heap, c.level).threads().any(|t| {
-                let (object, open) = (self.object_of(heap[t]), self.open(heap, t));
-                let within = |lo, hi| object.open_within(open, lo, hi);
-                !(object.needed && text.odd) && self.strings.reachable(text.node, &text.chars, object.needed, within)
-            });
+        if text.all != NONE {
+            return self.leads_to_one_of_many(heap, c, text);
         }
-        self.expected(heap, c.level).any(|leaf| {
-            let constant = |lo, hi| self.constant_within(leaf, lo, hi);
-            !leaf.hopeless && !(leaf.needed && text.odd) && self.strings.reachable(text.node, &text.chars, leaf.needed, constant)
-        })
+        if let At::InName(_) | At::InTagName(_) = c.at {
+            return self.level(heap, c.level).threads().any(|t| self.thread_leads(heap, t, text));
+        }
+        self.expected(heap, c.level).any(|leaf| self.leaf_leads(leaf, text))
+    }
+
+    /// The same where the strings are [gathered](Self::gather), or will be when the types have been asked for long enough.
+    #[inline(never)]
+    fn leads_to_one_of_many(&self, heap: &mut [u32], c: &Cursor, text: &Text) -> bool {
+        if let Some(leads) = self.leads_to_gathered(heap, c) {
+            return leads;
+        }
+        // The first that has one is enough, and often that is the first of all.
+        let mut asked = 0;
+        let leads = if let At::InName(_) | At::InTagName(_) = c.at {
+            self.level(heap, c.level).threads().any(|t| {
+                asked += 1;
+                self.thread_leads(heap, t, text)
+            })
+        } else {
+            self.expected(heap, c.level).any(|leaf| {
+                asked += 1;
+                self.leaf_leads(leaf, text)
+            })
+        };
+        have_asked(heap, text.all, asked);
+        leads
+    }
+
+    /// Whether a name that the thread at `t` may still use begins with the text.
+    #[inline]
+    fn thread_leads(&self, heap: &[u32], t: usize, text: &Text) -> bool {
+        let (object, open) = (self.object_of(heap[t]), self.open(heap, t));
+        let within = |lo, hi| object.open_within(open, lo, hi);
+        !(object.needed && text.odd) && self.strings.reachable(text.node, &text.chars, object.needed, within)
+    }
+
+    /// Whether a string constant of the leaf begins with the text.
+    #[inline]
+    fn leaf_leads(&self, leaf: &Leaf, text: &Text) -> bool {
+        let constant = |lo, hi| self.constant_within(leaf, lo, hi);
+        !leaf.hopeless && !(leaf.needed && text.odd) && self.strings.reachable(text.node, &text.chars, leaf.needed, constant)
+    }
+
+    /// The same place, for somebody who asks of thousands of texts whether some declared string begins with them.
+    /// To look through all types of a union for each of the texts would take the time of both multiplied. So the
+    /// strings that may come are put together in a set, from all leaves or threads. There is room made for it here,
+    /// at the end of the heap. It is filled when to ask the types has taken as long as that will: a type that has
+    /// such a string is often the first, and then nothing is gained by a set.
+    ///
+    /// The cursor that is returned knows the set, and so does every one that comes of it within the same text. They
+    /// are of no use once the heap is shorter than it is after this. A [few](FEW) types are asked one by one as before.
+    pub(crate) fn gather(&self, heap: &mut Vec<u32>, mut c: Cursor) -> Cursor {
+        let is_name = matches!(c.at, At::InName(_) | At::InTagName(_));
+        let (node, all) = match &mut c.at {
+            At::InString(text) | At::InName(text) | At::InTagName(text) => (text.node, &mut text.all),
+            At::Bare(bare) => (bare.node, &mut bare.all),
+            _ => return c,
+        };
+        if node == NONE || *all != NONE {
+            return c;
+        }
+        let many = if is_name { self.level(heap, c.level).threads } else { self.expected(heap, c.level).count() };
+        if many > FEW {
+            *all = heap.len() as u32;
+            let (first, end) = self.strings.below(node);
+            // To go through the types for the set takes about as long as to ask each of them once, and they may
+            // be asked once more when that is left. What their strings add is counted when it has come so far.
+            heap.extend([first, end, 2 * many as u32, many as u32, 0]);
+            heap.resize(heap.len() + 2 * words_for(end - first), 0);
+        }
+        c
+    }
+
+    /// Whether one of the strings that are [gathered](Self::gather) begins with the text so far. `None` if they are
+    /// not, or not yet: then the types are to be asked, and [how many](have_asked) of them were is to be said.
+    fn leads_to_gathered(&self, heap: &mut [u32], c: &Cursor) -> Option<bool> {
+        let (all, node, chars, odd) = match &c.at {
+            At::InString(text) | At::InName(text) | At::InTagName(text) => (text.all as usize, text.node, &text.chars, text.odd),
+            At::Bare(bare) => (bare.all as usize, bare.node, &bare.chars, false),
+            _ => return None,
+        };
+        if all == NONE as usize {
+            return None;
+        }
+        if node == NONE {
+            return Some(false);
+        }
+        if heap[all + LEFT] != NONE {
+            // What it takes at most to ask them all: in the middle of an escape, about every character that it may be.
+            let every = if chars.at_boundary() { 1 } else { self.strings.branches(node).max(1) };
+            let all_once = heap[all + MANY].saturating_mul(every);
+            if all_once > heap[all + LEFT] && heap[all + COUNTED] == 0 {
+                let declared: usize = if let At::InName(_) | At::InTagName(_) = c.at {
+                    self.level(heap, c.level).threads().map(|t| self.object_of(heap[t]).names.len()).sum()
+                } else {
+                    self.expected(heap, c.level).map(|leaf| part(&self.constants, leaf.constants).len()).sum()
+                };
+                heap[all + LEFT] = heap[all + LEFT].saturating_add((declared / PUT_PER_LOOK) as u32).min(NONE - 1);
+                heap[all + COUNTED] = 1;
+            }
+            if all_once <= heap[all + LEFT] {
+                return None;
+            }
+            self.put_together(heap, c, all);
+        }
+        let (first, end) = (heap[all], heap[all + 1]);
+        let (any, needed) = heap[all + GATHERED..][..2 * words_for(end - first)].split_at(words_for(end - first));
+        let reachable = |set: &[u32], needed| self.strings.reachable(node, chars, needed, |lo, hi| any_within(set, lo - first, hi - first));
+        Some(reachable(any, false) || !odd && reachable(needed, true))
+    }
+
+    /// Fills the set at `all` for which there is [room](Self::gather).
+    fn put_together(&self, heap: &mut [u32], c: &Cursor, all: usize) {
+        let (heap, set) = heap.split_at_mut(all);
+        let (first, end) = (set[0], set[1]);
+        set[LEFT] = NONE;
+        // Those that may be written with any escapes, and those that may have only the ones they need.
+        let (any, needed) = set[GATHERED..][..2 * words_for(end - first)].split_at_mut(words_for(end - first));
+        if let At::InName(_) | At::InTagName(_) = c.at {
+            for t in self.level(heap, c.level).threads() {
+                let (object, open) = (self.object_of(heap[t]), self.open(heap, t));
+                let set = if object.needed { &mut *needed } else { &mut *any };
+                object.within(first, end).filter(|i| has(open, *i)).for_each(|i| insert(set, (object.names[i] - first) as usize));
+            }
+            return;
+        }
+        for leaf in self.expected(heap, c.level).filter(|leaf| !leaf.hopeless) {
+            let set = if leaf.needed { &mut *needed } else { &mut *any };
+            self.constants_within(leaf, first, end).for_each(|rank| insert(set, (rank - first) as usize));
+        }
     }
 
     /// The quote after a string or a name.
     pub(crate) fn close_text(&self, heap: &mut Vec<u32>, c: &mut Cursor, text: &Text) -> bool {
+        let rank = self.strings.rank(text.node);
+        if rank == NONE && text.room == 0 {
+            // It had to be a declared one.
+            return false;
+        }
         if let At::InName(_) = c.at {
             return self.close_name(heap, c, text);
         }
-        let rank = self.strings.rank(text.node);
         self.finish(heap, c, |_, leaf| self.string_accepted(&self.leaves[leaf as usize], rank, text.count, text.odd))
     }
 
@@ -790,7 +934,10 @@ impl Grammar {
     }
 
     /// The only byte that may follow, if there is no other and the text cannot end here.
-    pub(crate) fn only_byte(&self, heap: &mut Vec<u32>, c: &Cursor) -> Option<u8> {
+    ///
+    /// Every byte that could follow is tried, and each asks all types of a union: the cursor is given what
+    /// [gathers](Self::gather) their strings, for this byte and those after it. It needs the heap as long as it is now.
+    pub(crate) fn only_byte(&self, heap: &mut Vec<u32>, c: &mut Cursor) -> Option<u8> {
         let is_open = match &c.at {
             At::InString(text) | At::InName(text) | At::InTagName(text) => text.chars.at_boundary() && text.room > 1,
             At::Bare(bare) => bare.is_open(),
@@ -800,6 +947,8 @@ impl Grammar {
             // Any letter may follow.
             return None;
         }
+        *c = self.gather(heap, *c);
+        let c = &*c;
         let mut only = None;
         let single = self.candidates(&c.at, |b| {
             let len = heap.len();
