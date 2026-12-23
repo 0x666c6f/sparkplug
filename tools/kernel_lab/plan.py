@@ -640,8 +640,29 @@ def planned_step(kernels, build, fit=EXACT):
     return None, closest
 
 
+def cut_off(kernels, build, fit=EXACT):
+    """Whether a step of `build` starts with these kernels and has more of them: the trace may have ended while it ran.
+    If a fork ran then, either lane has only its first kernels, and those of the side lane come first in the program."""
+    for shape in shapes_of(kernels):
+        for drafts in (-1, 0, most_k(shape.streams)):  # a step of fewer drafts is the start of one of more
+            if not (step := step_or_none(replace(shape, drafts=drafts), build)):
+                continue
+            planned, calls = step.launches, step.call_of_each
+            at = first_difference(kernels, planned, fit)
+            if at == len(kernels):
+                return True
+            if at is None or at == len(planned) or calls[at].lane == "main":
+                continue
+            here = [x for x, c in zip(planned[at:], calls[at:]) if c.block == calls[at].block and c.forked and c.lane == "main"]
+            rest = kernels[at:]
+            if len(rest) <= len(here) and first_difference(rest, here[: len(rest)], fit) is None:
+                return True
+    return False
+
+
 class Reading:
-    """The steps of an export beside the plan of each.
+    """The steps of an export beside the plan of each. The last one is left out if the trace ended in its drafter; if it
+    ended sooner, `Export.steps` has done so.
 
     build: the nearest to today's that plans every kind of step, but for those no build plans; None if it is
     all of them. steps: [(kernels by graph, Step or None)]. fits: how closely each step is as planned, None if it
@@ -654,9 +675,14 @@ class Reading:
             kernels = [k for nodes in step for k in nodes]
             kinds.setdefault(tuple(map(shape_of, kernels)), kernels)
         self.build, fits = self.find_build(sorted(kinds.values(), key=lambda ks: -ks[0].grid[1]))
-        plans = {kind: planned_step(ks, self.build or Build(), fits.get(id(ks), ALIKE)) for kind, ks in kinds.items()}
-        self.why = list(dict.fromkeys(differs[1] for _, differs in plans.values() if differs))
+        build = self.build or Build()
+        plans = {kind: planned_step(ks, build, fits.get(id(ks), ALIKE)) for kind, ks in kinds.items()}
         ran = [tuple(shape_of(k) for nodes in step for k in nodes) for step in graphs]
+        if not plans[ran[-1]][0] and cut_off(kinds[ran[-1]], build, max(fits.values(), default=EXACT)):
+            graphs, ran = graphs[:-1], ran[:-1]
+            if not graphs:
+                raise BadExport(f"{export.path}: the trace ended in the only step, so there is no whole decode step")
+        self.why = list(dict.fromkeys(plans[kind][1][1] for kind in dict.fromkeys(ran) if plans[kind][1]))
         self.steps = [(step, plans[kind][0]) for step, kind in zip(graphs, ran)]
         self.fits = [fits.get(id(kinds[kind])) for kind in ran]
 

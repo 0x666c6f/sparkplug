@@ -404,6 +404,49 @@ class AgainstAnExport(unittest.TestCase):
         self.assertIn("1 steps, 1 as planned", out)
         self.assertIn("40 in steps cut off by the trace", out)
 
+    def test_a_step_the_trace_cut_off_in_the_drafter(self):
+        """It has the boundary kernel, so it was one more step, and a run of good steps was not as planned."""
+        kernels = self.steps((1, 2, 2), (1, 2, 2))
+        step = Step(Shape(1, 2, 2))
+        side = [i for i, c in enumerate(step.call_of_each) if c.block == "draft 1" and c.forked and c.lane == "side"]
+        main = [i for i, c in enumerate(step.call_of_each) if c.block == "draft 1" and c.forked and c.lane == "main"]
+        self.assertEqual((side[-1] + 1, kernels[569 + 504].name), (main[0], "k_head_order"))
+        # What had ended: so many kernels, or in the last fork the first ones of either lane.
+        cuts = [range(n) for n in (505, 506, 510, side[0], side[-1], main[-1], 568)]
+        cuts += [[*range(side[n]), *main[:m]] for n, m in ((0, 1), (3, 2), (len(side) - 1, len(main)))]
+        for ran in cuts:
+            with self.subTest(len(ran)):
+                self.path.unlink(missing_ok=True)
+                status, out = self.check(kernels[:569] + [kernels[569 + i] for i in ran])
+                self.assertEqual(status, 0, out)
+                self.assertIn("1 steps, 1 as planned", out)
+                self.assertIn(f"{len(ran)} in steps cut off by the trace", out)
+                self.assertNotIn("NOT AS PLANNED", out)
+
+    def test_a_last_step_that_went_wrong_is_not_cut(self):
+        """The trace ends once: nothing runs behind what it lost."""
+        kernels = self.steps((1, 2, 2), (1, 2, 2))
+        fork = [569 + i for i, c in enumerate(Step(Shape(1, 2, 2)).call_of_each) if c.block == "draft 0" and c.forked]
+        for name, ran in {
+            "a kernel of the drafter is missing": [*range(569 + 520), *range(569 + 521, 1138)],
+            "the end of a side lane is, and the main one went on behind the fork": [i for i in range(fork[-1] + 2) if i != fork[4]],
+            "the end of the step before the last is": [*range(560), *range(569, 1138)],
+            "the end of both is": [*range(560), *range(569, 569 + 560)],
+        }.items():
+            with self.subTest(name):
+                self.path.unlink(missing_ok=True)
+                status, out = self.check([kernels[i] for i in ran])
+                self.assertEqual(status, 1, out)
+                self.assertIn("NOT AS PLANNED", out)
+        self.path.unlink()
+        other = [k._replace(name="k_new") if i == 569 + 530 else k for i, k in enumerate(kernels[: 569 + 540])]
+        self.assertEqual(self.check(other)[0], 1)
+
+    def test_no_step_but_one_the_trace_cut_off(self):
+        status, out = self.check(self.steps((1, 2, 2))[:530])
+        self.assertEqual(status, 2, out)
+        self.assertIn("no whole decode step", out)
+
     def test_a_step_that_lost_the_boundary(self):
         """It is not cut off if others follow. It was left out, and what was left was as planned."""
         kernels = self.steps((1, 2, 2), (1, 2, 2), (1, 2, 2))
