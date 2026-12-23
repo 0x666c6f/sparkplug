@@ -162,7 +162,7 @@ Every `save_every` steps the run writes a drafter, `eagle3_hass_step*.safetensor
 
 A state that was damaged on the disk is refused. Its run cannot go on, but the last `eagle3_hass_step*.safetensors` can be the `init_checkpoint` of a new one.
 
-A batch whose loss is not finite is left out, and so is a step whose gradient is not. Ten such steps in a row end the run. A drafter with a value that is not finite is never written, since sparkplug refuses it.
+A batch whose loss is not finite is left out, and so is a step whose gradient is not. Ten such steps in a row end the run. A step without a row to learn from, because every row of its batches is a row of a prompt, is skipped too: the optimizer does not step, stderr says so, and its line in the log has `loss=none`, as has that of a step without a finite gradient. A drafter with a value that is not finite is never written, since sparkplug refuses it.
 
 Settings that no run can have, such as `k_steps=6` with five `step_weights`, are refused before anything is read.
 

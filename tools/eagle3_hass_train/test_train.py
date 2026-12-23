@@ -377,6 +377,32 @@ class TestPromptRows(_WithShards):
         self.out = self.root / "counted"
         self.train(val=True, k_steps=7, step_weights=(1.0,) * 7, count_prompt_rows=True)
 
+    def test_a_step_of_nothing_but_prompt_rows_is_skipped_and_the_run_says_so(self) -> None:
+        """Its loss is 0 and so is its gradient. The optimizer would still move the weights: by their decay, and by what
+        it remembers of the steps before."""
+        self.shard(4, length=[10, 9, 12, 8], prompts=[10, 9, 5, 8])  # Only the third sequence has rows behind its prompt.
+        before: List[Dict[str, Any]] = []
+        learns: List[bool] = []
+
+        def step(model: Any, hooks: Any, batch: Dict[str, Any], *args: Any, **kwargs: Any) -> Any:
+            before.append({k: v.clone() for k, v in model.state_dict().items()})
+            learns.append(int(batch["tokens"][0, 0]) == 2)  # Sequence i begins with token i.
+            return hass_unroll_step(model, hooks, batch, *args, **kwargs)
+
+        with mock.patch.object(train_hass, "hass_unroll_step", side_effect=step):
+            path = self.train(batch_size=1, weight_decay=0.1, warmup_ratio=0.0, log_every=1)
+        self.assertEqual(sorted(learns), [False, False, False, True])
+        # What each step but the last did to the weights: the next one saw them.
+        changed = [any(not torch.equal(a[k], b[k]) for k in a) for a, b in zip(before, before[1:])]
+        self.assertEqual(changed, learns[:-1])
+        for n, learned in enumerate(learns, start=1):
+            said = f"[warn] step {n} has no row to learn from" in self.stderr
+            self.assertEqual(said, not learned, self.stderr)
+            loss = re.search(rf"step {n}/4\] .* loss=(\S+)", self.stdout).group(1)
+            self.assertEqual(loss == "none", not learned, self.stdout)
+        self.assertNotIn("has no finite gradient", self.stderr)  # Such steps are not the ones that end a run.
+        self.assertEqual(self.metadata(path)["opt_step"], "4")
+
     def test_what_a_validation_measures_is_of_the_rows_that_the_trunk_wrote(self) -> None:
         """val_alpha of a set is that of the same set without its prompt rows' chains, counted by hand."""
         self.shard(4)

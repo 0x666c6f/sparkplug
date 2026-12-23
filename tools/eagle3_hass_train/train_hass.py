@@ -674,6 +674,7 @@ if HAS_TORCH:
 
         done = opt_step * accum  # batches
         good = bad_steps = 0
+        learns = False  # whether a batch of the step has a row that counts in its loss (`judged`)
         step_loss = 0.0
         val_alpha: Optional[List[float]] = None
         val_e_l: Optional[Dict[int, float]] = None
@@ -692,6 +693,7 @@ if HAS_TORCH:
                     loss.backward()
                     step_loss += m["loss"]
                     good += 1
+                    learns = learns or bool(judged(batch, 1).any())  # A row that counts in a later pass counts in the first.
                 else:
                     print(f"[warn] epoch {epoch}: the loss of a batch is {m['loss']}. It is left out", file=sys.stderr)
                 if done % accum != 0:
@@ -701,22 +703,32 @@ if HAS_TORCH:
                 opt_step += 1
                 for pg in optimizer.param_groups:
                     pg["lr"] = lr
-                if good and math.isfinite(float(torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip))):
+                stepped = False
+                if good and not learns:
+                    # Its loss is 0 and so is its gradient, and the optimizer would still move the weights: by their
+                    # decay, and by what it remembers of the steps before.
+                    print(
+                        f"[warn] step {opt_step} has no row to learn from: every row of its batches is a row of a prompt, "
+                        "or has none behind it. It is skipped, and changes nothing",
+                        file=sys.stderr,
+                    )
+                elif good and math.isfinite(float(torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip))):
                     optimizer.step()
                     bad_steps = 0
+                    stepped = True
                 else:
                     bad_steps += 1
                     print(f"[warn] step {opt_step} has no finite gradient. It changes nothing", file=sys.stderr)
                     if bad_steps == MAX_BAD_STEPS:
                         raise RuntimeError(f"{bad_steps} steps in a row had no finite gradient")
                 optimizer.zero_grad(set_to_none=True)
-                good = 0
+                good, learns = 0, False
 
                 if cfg.log_every > 0 and (opt_step % cfg.log_every == 0 or opt_step == total_opt_steps):
                     e_l = " ".join(f"E[L@K{k}]={m.get(f'E_L_K{k}', 0.0):.3f}" for k in sorted({min(3, cfg.k_steps), cfg.k_steps}))
                     print(
                         f"[ep {epoch}/{epochs} step {opt_step}/{total_opt_steps}] ss={ss:.3f} lr={lr:.2e} "
-                        f"loss={step_loss:.4f} {e_l} ({time.monotonic() - t0:.1f}s)",
+                        f"loss={f'{step_loss:.4f}' if stepped else 'none'} {e_l} ({time.monotonic() - t0:.1f}s)",
                         flush=True,  # A log file would have it after some hundred lines, and not at all if the run is killed.
                     )
                 step_loss = 0.0
