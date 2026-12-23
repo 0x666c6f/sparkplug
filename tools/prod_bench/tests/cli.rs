@@ -362,6 +362,29 @@ fn every_setting_runs_at_each_k_asked_for() {
     assert!(code(&o) == 4 && stderr(&o).contains("the server drafted 1.00 tokens a step, not 2"), "{}", stderr(&o));
 }
 
+/// A request at K = 0 writes no KV rows of the drafter. What a sweep asks for at K = 0 before anything else leaves
+/// nothing behind, and a server that has drafts go on from such a request's prefix is not measured.
+#[test]
+fn no_draft_is_measured_on_a_prefix_that_only_k_0_has_computed() {
+    let cached = |k: &str| {
+        let m = MockServer::start(quick(), 0).unwrap();
+        let o = run(&short(&m.url(), &["--prompts", "suite", "--concurrency", "2", "--k", k]));
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        m.bodies().iter().map(|b| b["x_cache"].as_str().map(str::to_string)).collect::<Vec<_>>()
+    };
+    let bypass = |n: usize, of: usize| (0..of).map(|i| (i < n).then(|| "bypass".to_string())).collect::<Vec<_>>();
+    // Two prompts alone, twice each; then two passes at c1 and c2, at each K.
+    assert_eq!((cached("0,2"), cached("2,0"), cached("2")), (bypass(4, 16), bypass(0, 16), bypass(0, 10)));
+
+    let m = MockServer::start(MockConfig { resumes_undrafted: true, ..quick() }, 0).unwrap();
+    let o = run(&short(&m.url(), &["--k", "0,1,2"]));
+    assert!(code(&o) == 1 && stderr(&o).contains("c1_t0_k1 pass 0: 5632 of 5633 prompt tokens came from what a request at K = 0 left"), "{}", stderr(&o));
+    assert_eq!(m.requests(), 2, "it ends there");
+    // Where the drafts come first, their rows are there.
+    let m = MockServer::start(MockConfig { resumes_undrafted: true, ..quick() }, 0).unwrap();
+    assert_eq!(code(&run(&short(&m.url(), &["--k", "1,2,0"]))), 0);
+}
+
 #[test]
 fn the_engines_choice_is_measured_where_there_is_one() {
     let auto = MockServer::start(MockConfig { mtp_k: K::Auto, tokens_per_chunk: 3, ..quick() }, 0).unwrap();

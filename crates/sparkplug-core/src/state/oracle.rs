@@ -8,22 +8,29 @@
 //!
 //! The memory holds what an engine would leave in it, and more: rows and states of rejected drafts,
 //! ring entries with nothing but factors in them (`SPK_GDP_FACTOR_COMMIT`), rows of a pass nobody
-//! committed, rubbish all over a slot whose request faulted. Copied out, any of it is a wrong byte.
+//! committed, rubbish all over a slot whose request faulted. Copied out, any of it is a wrong byte. Where there
+//! are several KV layers, the last one is the drafter's, and a request that does not draft leaves rubbish in it.
 //!
 //! After every `acquire`:
 //!
 //! - the restore point is the longest prefix of the prompt that any slot or the RAM tier could resume,
-//!   found by comparing the prompt with everything they hold, token by token;
+//!   found by comparing the prompt with everything they hold, token by token — for a request that drafts,
+//!   the longest one with the drafter's rows;
 //! - every KV row, every indexer key and the GDP state the request starts from are byte for byte what
 //!   a cold run computes;
 //! - the same goes for everything else that is held: every slot's rows, every checkpoint, and every
-//!   strip and state of the RAM tier;
+//!   strip and state of the RAM tier, the drafter's rows as far as they are said to be there;
 //! - what the RAM tier holds was once lost by a slot, and as long as it never had to give anything
 //!   up, it holds everything the slots lost;
 //! - tree, frames, counters and budget are right, counted from scratch.
 //!
+//! In half of the histories some requests compute wrong values from some point on, until the engine finds
+//! out and ends them as [`Outcome::Faulted`]. Others may copy from them meanwhile. So of every wrong byte
+//! the pool holds it has to know that one of those had part in it, and after the last of them has faulted
+//! nobody resumes from a wrong byte.
+//!
 //! `SPARKPLUG_TREE_HISTORIES` sets the number of histories, `SPARKPLUG_TREE_SEED` the first one.
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use super::*;
 use crate::reference::ReferenceBackend;
@@ -58,6 +65,9 @@ pub(super) fn mix(mut h: u64) -> u64 {
     h ^ h >> 31
 }
 
+/// The tokens of a prefix, and how many of them have the drafter's rows.
+type Prefix = (Vec<TokenId>, Position);
+
 /// The model: what is left of a prefix is a hash of its tokens, spread over the bytes it takes.
 #[derive(Clone, Copy)]
 struct Model(StateGeometry);
@@ -88,6 +98,16 @@ impl Model {
         out
     }
 
+    fn is_drafters(&self, layer: usize) -> bool {
+        layer > 0 && layer + 1 == self.0.kv_layers as usize
+    }
+
+    /// The hashes of the prefixes that have their rows in a layer, if the drafter has the first `drafted`.
+    fn there<'a>(&self, prefixes: &'a [u64], drafted: Position, layer: usize) -> &'a [u64] {
+        let all = prefixes.len() - 1;
+        &prefixes[..=if self.is_drafters(layer) { all.min(drafted as usize) } else { all }]
+    }
+
     /// The GDP state after `tokens`: zeros after none.
     fn state(&self, tokens: &[TokenId]) -> Vec<u8> {
         let bytes = self.0.recurrent_bytes as usize;
@@ -106,6 +126,7 @@ struct Request {
     view: SpkSlotView,
     prompt: Vec<TokenId>,
     stores: bool,
+    drafts: bool,
     /// What is committed.
     text: Vec<TokenId>,
     /// The ring entry with the state after `text`.
@@ -113,6 +134,8 @@ struct Request {
     /// The token the next step is fed.
     next: TokenId,
     steps: u64,
+    /// What it computes is wrong from here on. It ends as [`Outcome::Faulted`], however it ends.
+    wrong: bool,
 }
 
 /// What the histories covered, so that a test that proves nothing fails.
@@ -125,10 +148,18 @@ struct Covered {
     into_own_slot: u64,
     /// From the RAM tier, off the grid.
     at_prompt_end: u64,
+    /// Requests that would have resumed further, had there been the drafter's rows.
+    held_back: u64,
     evicted: u64,
     refused: u64,
     never_full: u64,
     refused_states: u64,
+    /// Requests that resumed from wrong bytes: whoever computed them had not faulted yet.
+    resumed_wrong: u64,
+    /// Slots of running requests that nobody else resumed from any more, after another's fault.
+    doubted: u64,
+    /// Restore points of the RAM tier that went with a fault.
+    emptied: u64,
     bytes: u64,
 }
 
@@ -143,12 +174,14 @@ struct World {
     most_steps: u64,
     /// Whether draft rows leave factors in the ring.
     factors: bool,
+    /// Whether requests go wrong.
+    faulty: bool,
     running: Vec<Request>,
     /// Everything ever said: prompts are made from it.
     texts: Vec<Vec<TokenId>>,
     prompts: Vec<Vec<TokenId>>,
-    /// Every restore point a slot has lost.
-    lost: HashSet<Vec<TokenId>>,
+    /// Every restore point a slot has lost, and how much of it the RAM tier got the drafter's rows of.
+    lost: HashMap<Vec<TokenId>, Position>,
     /// Stores the pool had to refuse.
     refused_states: u64,
     covered: Covered,
@@ -159,6 +192,7 @@ struct Holds {
     history: Vec<TokenId>,
     points: Vec<(Position, u8)>,
     stored: Position,
+    drafted: Position,
 }
 
 impl World {
@@ -193,6 +227,7 @@ impl World {
         // Most of the traffic is short answers: they bring more turns, and more to evict.
         let most_steps = rng.pick(&[2, 8, 60]);
         let factors = !rng.one_in(3);
+        let faulty = rng.one_in(2);
         World {
             seed,
             rng,
@@ -202,10 +237,11 @@ impl World {
             max_rows,
             most_steps,
             factors,
+            faulty,
             running: vec![],
             texts: vec![],
             prompts: vec![],
-            lost: HashSet::new(),
+            lost: HashMap::new(),
             refused_states: 0,
             covered: Covered::default(),
         }
@@ -286,7 +322,7 @@ impl World {
         self.check_everything();
         let s = self.p.stats();
         assert_eq!(s.checkpoints_refused, self.refused_states, "the pool refuses what is no whole state, and nothing else");
-        (self.covered.evicted, self.covered.refused) = (s.tier.evicted, s.tier.refused);
+        (self.covered.evicted, self.covered.refused) = (s.tier.evicted - self.covered.emptied, s.tier.refused);
         self.covered.never_full = (s.tier.budget_bytes > 0 && s.tier.evicted + s.tier.refused == 0) as u64;
         self.covered.refused_states = s.checkpoints_refused;
     }
@@ -300,33 +336,61 @@ impl World {
 
     fn holds(&self) -> Vec<Holds> {
         let points = |i: usize| self.p.owned(i as SlotId).map(|(_, o)| (o.at, o.roles)).collect();
-        self.p.slots.iter().enumerate().map(|(i, s)| Holds { history: s.history.clone(), points: points(i), stored: s.stored }).collect()
+        let of = |(i, s): (usize, &Slot)| match s.doubtful {
+            // Another's fault is in it: nobody resumes from there.
+            true => Holds { history: vec![], points: vec![], stored: 0, drafted: 0 },
+            false => Holds { history: s.history.clone(), points: points(i), stored: s.stored, drafted: s.drafted },
+        };
+        self.p.slots.iter().enumerate().map(of).collect()
+    }
+
+    /// Whether one of `leases` is a request that computes wrong values.
+    fn one_is_wrong(&self, leases: &[u64]) -> bool {
+        self.running.iter().any(|r| r.wrong && leases.contains(&self.p.slots[r.lease.slot as usize].lease))
+    }
+
+    /// Whether the pool knows that `slot` may hold wrong bytes. Those of a request that has faulted since are nobody's
+    /// to resume from any more.
+    fn may_be_wrong(&self, slot: SlotId) -> bool {
+        self.p.slots[slot as usize].doubtful || self.one_is_wrong(&self.p.computed_by(slot))
+    }
+
+    /// What request `r` leaves where `right` belongs.
+    fn computed(&self, r: usize, mut right: Vec<u8>) -> Vec<u8> {
+        if self.running[r].wrong {
+            right.iter_mut().for_each(|b| *b = !*b);
+        }
+        right
     }
 
     /// Every restore point of the RAM tier, its bytes checked. Read off the tree, not looked up in it.
-    fn tier_holds(&mut self) -> Vec<Vec<TokenId>> {
+    fn tier_holds(&mut self) -> Vec<Prefix> {
         let Some(tier) = &self.p.tier else { return vec![] };
         let b = &self.b;
         let all = tier.contents(&self.p.tree, &|s| b.mem().read(s.dev, s.bytes as usize).unwrap());
-        for tier::Held { tokens, layers, state } in &all {
+        let may_be_wrong = self.one_is_wrong(&self.p.in_tier);
+        for tier::Held { tokens, drafted, layers, state } in &all {
             let prefixes = Model::prefixes(tokens);
             for (l, parts) in layers.iter().enumerate() {
                 for (part, bytes) in parts.iter().enumerate() {
-                    assert!(*bytes == self.model.rows(&prefixes, 0, l, part), "RAM tier: layer {l}, part {part} of {} tokens", tokens.len());
+                    let want = self.model.rows(self.model.there(&prefixes, *drafted, l), 0, l, part);
+                    let right = bytes.starts_with(&want);
+                    assert!(right || may_be_wrong, "RAM tier: layer {l}, part {part} of {} tokens", tokens.len());
                 }
             }
             if self.p.grid() {
-                assert!(*state == self.model.state(tokens), "RAM tier: the state after {} tokens", tokens.len());
+                assert!(*state == self.model.state(tokens) || may_be_wrong, "RAM tier: the state after {} tokens", tokens.len());
             }
         }
-        all.into_iter().map(|held| held.tokens).collect()
+        all.into_iter().map(|held| (held.tokens, held.drafted)).collect()
     }
 
     /// The deepest position `prompt` can resume at, from a slot and from the RAM tier: every restore
-    /// point of each, compared with the prompt token by token.
-    fn brute_force(&self, prompt: &[TokenId], slots: &[Holds], tier: &[Vec<TokenId>]) -> (Position, Position) {
-        let limit = prompt.len() - 1;
-        let fits = |tokens: &[TokenId]| -> usize {
+    /// point of each, compared with the prompt token by token. If the request `drafts`, one with the drafter's
+    /// rows.
+    fn brute_force(&self, prompt: &[TokenId], drafts: bool, slots: &[Holds], tier: &[Prefix]) -> (Position, Position) {
+        let fits = |tokens: &[TokenId], drafted: Position| -> usize {
+            let limit = (prompt.len() - 1).min(if drafts { drafted as usize } else { usize::MAX });
             if self.p.grid() {
                 return if tokens.len() <= limit && *tokens == prompt[..tokens.len()] { tokens.len() } else { 0 };
             }
@@ -335,34 +399,38 @@ impl World {
         };
         let of_slot = |s: &Holds| {
             if self.p.grid() {
-                s.points.iter().map(|&(at, _)| fits(&s.history[..at as usize])).max().unwrap_or(0)
+                s.points.iter().map(|&(at, _)| fits(&s.history[..at as usize], s.drafted)).max().unwrap_or(0)
             } else {
-                fits(&s.history)
+                fits(&s.history, s.drafted)
             }
         };
-        (slots.iter().map(of_slot).max().unwrap() as Position, tier.iter().map(|t| fits(t)).max().unwrap_or(0) as Position)
+        (slots.iter().map(of_slot).max().unwrap() as Position, tier.iter().map(|(t, drafted)| fits(t, *drafted)).max().unwrap_or(0) as Position)
     }
 
     /// Every row a slot has committed, every checkpoint, every strip of the RAM tier, every count.
-    fn check_everything(&mut self) -> Vec<Vec<TokenId>> {
+    fn check_everything(&mut self) -> Vec<Prefix> {
         for slot in 0..self.p.slots.len() {
             for (_, o) in self.p.owned(slot as SlotId) {
                 assert!(o.roles != 0 && (o.roles & BRANCH == 0 || o.roles & TURN != 0), "slot {slot}: the checkpoint at {} has the roles {}", o.at, o.roles);
             }
-            let history = self.p.slots[slot].history.clone();
+            let (history, drafted) = (self.p.slots[slot].history.clone(), self.p.slots[slot].drafted);
+            assert!(drafted as usize <= history.len());
             let prefixes = Model::prefixes(&history);
             for l in 0..self.model.0.kv_layers as usize {
                 for part in 0..2 {
                     let dev = self.p.slots[slot].arena.layers[l][part].dev;
-                    let want = self.model.rows(&prefixes, 0, l, part);
-                    assert!(self.read(dev, want.len()) == want, "slot {slot}: layer {l}, part {part} of {} tokens", history.len());
+                    let want = self.model.rows(self.model.there(&prefixes, drafted, l), 0, l, part);
+                    let right = self.read(dev, want.len()) == want;
+                    assert!(right || self.may_be_wrong(slot as SlotId), "slot {slot}: layer {l}, part {part} of {} tokens", history.len());
                 }
             }
             for (at, _, dev) in self.p.checkpoints(slot as SlotId) {
                 let want = self.model.state(&history[..at as usize]);
-                assert!(self.read(dev, want.len()) == want, "I7: slot {slot}, the checkpoint at {at} of {} tokens", history.len());
+                let right = self.read(dev, want.len()) == want;
+                assert!(right || self.may_be_wrong(slot as SlotId), "I7: slot {slot}, the checkpoint at {at} of {} tokens", history.len());
             }
         }
+        assert!(self.p.slots.iter().all(|s| s.leased || !s.doubtful), "a slot nobody may resume from, and nobody has it");
         for r in &self.running {
             assert_eq!(self.p.history(r.lease.slot), r.text, "a running request keeps its slot to itself");
         }
@@ -375,18 +443,19 @@ impl World {
         let s = self.p.stats();
         assert!(s.checkpoints <= s.checkpoint_capacity, "{s:?}");
         if self.p.grid() {
-            assert!(held.iter().all(|t| self.lost.contains(t)), "the RAM tier holds what no slot has lost");
+            assert!(held.iter().all(|(t, _)| self.lost.contains_key(t)), "the RAM tier holds what no slot has lost");
             if s.tier.evicted + s.tier.refused == 0 && self.p.tier.is_some() {
                 assert_eq!(held.len(), self.lost.len(), "the RAM tier never gave anything up, and something is missing");
+                assert!(held.iter().all(|(t, drafted)| *drafted >= self.lost[t]), "the RAM tier lacks rows of the drafter that a slot had");
             }
         } else if s.tier.evicted + s.tier.refused == 0 && self.p.tier.is_some() {
             // Of a conversation longer than the whole tier, the part at its start that fits.
             let g = &self.model.0;
             let frame = 64 * (g.kv_layers as u64 * (g.kv_row_bytes + g.index_key_bytes) as u64 + 4);
             let frames = (s.tier.budget_bytes / frame) as usize;
-            for t in &self.lost {
+            for t in self.lost.keys() {
                 let t = if t.len().div_ceil(64) > frames { &t[..64 * frames] } else { t };
-                assert!(held.iter().any(|h| h.starts_with(t)), "the RAM tier never gave anything up, and {} tokens are missing", t.len());
+                assert!(held.iter().any(|(h, _)| h.starts_with(t)), "the RAM tier never gave anything up, and {} tokens are missing", t.len());
             }
         }
         held
@@ -398,10 +467,13 @@ impl World {
             let gone: Vec<_> = before.points.iter().filter(|p| p.0 > keep).collect();
             let deepest = gone.iter().map(|p| p.0).max();
             for (at, _) in gone.iter().filter(|p| p.1 & (TURN | ANCHOR) != 0 || Some(p.0) == deepest) {
-                self.lost.insert(before.history[..*at as usize].to_vec());
+                // The tier knows of whole strips, and of the last one, whether they have the drafter's rows.
+                let drafted = if before.drafted < *at { floor64(before.drafted) } else { *at };
+                let most = self.lost.entry(before.history[..*at as usize].to_vec()).or_default();
+                *most = drafted.max(*most);
             }
         } else if before.stored > keep {
-            self.lost.insert(before.history[..before.stored as usize].to_vec());
+            self.lost.insert(before.history[..before.stored as usize].to_vec(), 0);
         }
         assert!(!self.running.iter().any(|r| r.lease.slot == slot), "slot {slot} is running");
     }
@@ -416,15 +488,19 @@ impl World {
             1 => CachePolicy::Bypass,
             _ => CachePolicy::UseAndStore,
         };
+        let drafts = !self.rng.one_in(3);
         let held = self.check_everything();
         let before = self.holds();
-        let (mut slots, mut tier) = self.brute_force(&prompt, &before, &held);
+        let (mut slots, mut tier) = self.brute_force(&prompt, drafts, &before, &held);
         if policy == CachePolicy::Bypass {
             (slots, tier) = (0, 0);
+        } else {
+            let any = self.brute_force(&prompt, false, &before, &held);
+            self.covered.held_back += (any.0.max(any.1) > slots.max(tier)) as u64;
         }
         let was = self.p.stats();
-        let lease = self.p.acquire(&prompt, policy, &mut self.b).unwrap();
-        let what = format!("seed {}: {} tokens, {policy:?}, slots offer {slots}, the RAM tier {tier}", self.seed, prompt.len());
+        let lease = self.p.acquire_for(&prompt, policy, drafts, &mut self.b).unwrap();
+        let what = format!("seed {}: {} tokens, {policy:?}, drafts: {drafts}, slots offer {slots}, the RAM tier {tier}", self.seed, prompt.len());
 
         // The longest prefix anybody has, and exactly the bytes of a cold run.
         let at = lease.restored_to;
@@ -433,15 +509,23 @@ impl World {
         assert_eq!(self.p.history(lease.slot), prompt[..at as usize], "{what}: the slot holds the restored prefix and nothing else");
         let view = self.p.slot_view(&lease);
         let prefixes = Model::prefixes(&prompt[..at as usize]);
+        let drafted = self.p.drafted(lease.slot);
+        assert!(drafted == at || !drafts && drafted < at, "{what}: the drafter's rows of {drafted} tokens");
+        let may_be_wrong = self.may_be_wrong(lease.slot);
+        let mut resumed_wrong = false;
         for l in 0..self.model.0.kv_layers as usize {
             for (part, dev) in [view.kv_rows[l], view.index_keys[l]].into_iter().enumerate() {
-                let want = self.model.rows(&prefixes, 0, l, part);
-                assert!(self.read(dev, want.len()) == want, "{what}: layer {l}, part {part}");
+                let want = self.model.rows(self.model.there(&prefixes, drafted, l), 0, l, part);
+                let right = self.read(dev, want.len()) == want;
+                assert!(right || may_be_wrong, "{what}: layer {l}, part {part}");
+                resumed_wrong |= !right;
             }
         }
         if self.p.grid() {
             let want = self.model.state(&prompt[..at as usize]);
-            assert!(self.read(self.p.ring_entry(lease.slot, lease.ring_base).dev, want.len()) == want, "{what}: the GDP state");
+            let right = self.read(self.p.ring_entry(lease.slot, lease.ring_base).dev, want.len()) == want;
+            assert!(right || may_be_wrong, "{what}: the GDP state");
+            resumed_wrong |= !right;
         }
 
         // Who it came from, and what the slot lost for it.
@@ -453,18 +537,20 @@ impl World {
         let mine = &before[lease.slot as usize];
         let own_slot = now.slots_evicted == was.slots_evicted && !mine.history.is_empty() || now.in_place > was.in_place;
         let keep = if own_slot { mine.history.iter().zip(&prompt).take_while(|(a, b)| a == b).count() as Position } else { 0 };
+        let keep = if drafts { keep.min(mine.drafted) } else { keep };
         self.note_lost(lease.slot, mine, keep.min(at));
         self.covered.requests += 1;
         self.covered.from_slots += (at > 0 && from_tier == 0) as u64;
         self.covered.from_tier += from_tier;
         self.covered.into_own_slot += (from_tier > 0 && own_slot) as u64;
         self.covered.at_prompt_end += (from_tier > 0 && at % 64 != 0) as u64;
+        self.covered.resumed_wrong += resumed_wrong as u64;
 
         let text = prompt[..at as usize].to_vec();
         let base = lease.ring_base;
         let stores = policy == CachePolicy::UseAndStore;
         self.prompts.push(prompt.clone());
-        self.running.push(Request { lease, view, prompt, stores, text, base, next: 0, steps: self.rng.below(self.most_steps) });
+        self.running.push(Request { lease, view, prompt, stores, drafts, text, base, next: 0, steps: self.rng.below(self.most_steps), wrong: false });
         self.check_everything();
         if self.rng.one_in(8) {
             self.restored_further();
@@ -476,13 +562,16 @@ impl World {
     }
 
     /// Writes the KV rows of the positions after `r.text` as if `tokens` were fed there.
-    fn write_rows(&mut self, r: usize, tokens: &[TokenId]) {
-        let r = &self.running[r];
+    fn write_rows(&mut self, i: usize, tokens: &[TokenId]) {
+        let r = &self.running[i];
         let from = r.text.len();
         let prefixes = Model::prefixes(&[&r.text[..], tokens].concat());
         for l in 0..self.model.0.kv_layers as usize {
             for (part, dev) in [r.view.kv_rows[l], r.view.index_keys[l]].into_iter().enumerate() {
-                let rows = self.model.rows(&prefixes, from, l, part);
+                let mut rows = self.computed(i, self.model.rows(&prefixes, from, l, part));
+                if self.model.is_drafters(l) && !r.drafts {
+                    rows.fill(RUBBISH);
+                }
                 self.b.write(dev + (from * (rows.len() / tokens.len())) as u64, &rows).unwrap();
             }
         }
@@ -520,6 +609,10 @@ impl World {
     fn advance(&mut self, i: usize) {
         let r = &self.running[i];
         let (len, prompt) = (r.text.len(), r.prompt.len());
+        // What others copy is a prompt, more often than an answer.
+        let wrong = self.faulty && self.rng.one_in(if len + 1 < prompt { 5 } else { 20 });
+        self.running[i].wrong |= wrong;
+        let r = &self.running[i];
         if self.rng.one_in(60) {
             let outcome = if self.rng.one_in(2) { Outcome::Cancelled } else { Outcome::Faulted };
             self.close(i, outcome);
@@ -542,11 +635,11 @@ impl World {
         self.write_rows(i, &tokens);
         let positions = self.p.wanted_checkpoints(&self.running[i].lease, start, len).positions(start);
         for (k, &at) in positions.iter().enumerate() {
-            let state = self.model.state(&self.running[i].prompt[..at as usize]);
+            let state = self.computed(i, self.model.state(&self.running[i].prompt[..at as usize]));
             self.b.write(self.p.checkpoint_staging() + (k * state.len()) as u64, &state).unwrap();
         }
         let entry = (self.running[i].base + 1) % 4;
-        let state = self.model.state(&self.running[i].prompt[..upto]);
+        let state = self.computed(i, self.model.state(&self.running[i].prompt[..upto]));
         self.write_ring(i, entry, &state);
         if self.rng.one_in(40) {
             // It ran, and nobody will know: the client is gone, before the commit or before the
@@ -588,7 +681,7 @@ impl World {
         for row in 0..window.len() {
             let after = [&self.running[i].text[..], &window[..=row]].concat();
             let whole = !self.factors || row == 0 || after.len() % 64 == 0;
-            let state = if whole { self.model.state(&after) } else { vec![FACTORS; self.model.0.recurrent_bytes as usize] };
+            let state = if whole { self.computed(i, self.model.state(&after)) } else { vec![FACTORS; self.model.0.recurrent_bytes as usize] };
             self.write_ring(i, (base + 1 + row as u32) % 4, &state);
         }
         let upto = (from + kept) as Position;
@@ -628,6 +721,8 @@ impl World {
 
     fn close(&mut self, i: usize, outcome: Outcome) {
         let r = self.running.swap_remove(i);
+        // Now at the latest the engine finds out.
+        let outcome = if r.wrong { Outcome::Faulted } else { outcome };
         let from = if outcome == Outcome::Faulted { 0 } else { r.text.len() as u64 };
         // A step that was still running when the request ended, or whatever a fault leaves.
         for l in 0..self.model.0.kv_layers as usize {
@@ -640,7 +735,15 @@ impl World {
             (0..4).for_each(|e| self.b.write(self.p.ring_entry(r.lease.slot, e).dev, &ring).unwrap());
         }
         self.texts.push(r.text);
+        let (slot, in_tier) = (r.lease.slot, self.p.stats().tier.points);
+        let doubted = |p: &HostStatePool| p.slots.iter().filter(|s| s.doubtful).count() as u64;
+        let before = doubted(&self.p);
         self.p.release(r.lease, outcome);
+        if outcome == Outcome::Faulted {
+            assert!(self.p.history(slot).is_empty() && self.p.checkpoints(slot).is_empty(), "slot {slot} still holds what a faulted request has left");
+            self.covered.doubted += doubted(&self.p).saturating_sub(before);
+            self.covered.emptied += in_tier - self.p.stats().tier.points;
+        }
         self.check_everything();
     }
 }
@@ -674,16 +777,21 @@ fn every_restore_is_the_longest_prefix_there_is_and_byte_for_byte_a_cold_run() {
         all.from_tier += c.from_tier;
         all.into_own_slot += c.into_own_slot;
         all.at_prompt_end += c.at_prompt_end;
+        all.held_back += c.held_back;
         all.evicted += c.evicted;
         all.refused += c.refused;
         all.never_full += c.never_full;
         all.refused_states += c.refused_states;
+        all.resumed_wrong += c.resumed_wrong;
+        all.doubted += c.doubted;
+        all.emptied += c.emptied;
         all.bytes += c.bytes;
     }
     println!("prefix cache oracle: {histories} histories, {all:?}");
     if histories >= 100 {
         let c = &all;
-        let every = [c.from_slots, c.from_tier, c.into_own_slot, c.at_prompt_end, c.evicted, c.refused, c.never_full, c.refused_states];
-        assert!(every.iter().all(|&n| n > 0), "some case never came up: {all:?}");
+        let every = [c.from_slots, c.from_tier, c.into_own_slot, c.at_prompt_end, c.held_back, c.evicted, c.refused, c.never_full, c.refused_states];
+        let faults = [c.resumed_wrong, c.doubted, c.emptied];
+        assert!(every.iter().chain(&faults).all(|&n| n > 0), "some case never came up: {all:?}");
     }
 }

@@ -7,7 +7,8 @@
 //! A streamed answer depends on its prompt and nothing else, as greedy decoding does. The mock has
 //! just enough of a brain for the quality runners: a GSM8K question is answered with
 //! `#### <its last integer>`, a Needle prompt with the identifier it asks for. A request that sets
-//! `ignore_eos` gets placeholder tokens whatever it asks. Its prefix cache never forgets a prompt.
+//! `ignore_eos` gets placeholder tokens whatever it asks. Its prefix cache never forgets a prompt, and has what
+//! only requests at K = 0 have computed for their like alone. A request with `"x_cache": "bypass"` has no part in it.
 //!
 //! A request runs at the K it names (`x_mtp_k`), else at the mock's own. With more than
 //! [`FULL_K_STREAMS`] streams at once each of them gets one draft at most, as sparkplug does it. A mock
@@ -79,6 +80,8 @@ pub struct MockConfig {
     pub chatty_needle: bool,
     /// The second half of a stream comes out wrong when other streams run next to it.
     pub mixes_streams: bool,
+    /// Resumes requests with drafts from what requests at K = 0 have computed.
+    pub resumes_undrafted: bool,
 }
 
 impl Default for MockConfig {
@@ -105,6 +108,7 @@ impl Default for MockConfig {
             api_key: None,
             chatty_needle: false,
             mixes_streams: false,
+            resumes_undrafted: false,
         }
     }
 }
@@ -133,7 +137,8 @@ struct State {
     steps: AtomicU64,
     drafted: [AtomicU64; 2],
     accepted: [AtomicU64; 2],
-    seen_prompts: Mutex<Vec<String>>,
+    /// The prompts in the prefix cache, and whether a request with drafts has computed each.
+    seen_prompts: Mutex<Vec<(String, bool)>>,
     bodies: Mutex<Vec<Value>>,
 }
 
@@ -163,11 +168,13 @@ impl State {
         self.moved.notify_all();
     }
 
-    /// The part of a prompt that begins like one seen before.
-    fn known(&self, prompt: &str) -> f64 {
+    /// The part of a prompt that the prefix cache has for a request.
+    fn known(&self, cfg: &MockConfig, body: &Value, k: K) -> f64 {
+        let (prompt, any) = (prompt_text(body), k == K::Fixed(0) || cfg.resumes_undrafted);
         let seen = self.seen_prompts.lock().unwrap_or_else(|e| e.into_inner());
-        let common = |s: &String| s.bytes().zip(prompt.bytes()).take_while(|(a, b)| a == b).count();
-        seen.iter().map(common).max().unwrap_or(0) as f64 / prompt.len().max(1) as f64
+        let there = seen.iter().filter(|(_, drafted)| (*drafted || any) && body["x_cache"] != "bypass");
+        let common = |(s, _): &(String, bool)| s.bytes().zip(prompt.bytes()).take_while(|(a, b)| a == b).count();
+        there.map(common).max().unwrap_or(0) as f64 / prompt.len().max(1) as f64
     }
 }
 
@@ -312,7 +319,7 @@ fn handle(cfg: &MockConfig, st: &State, mut s: TcpStream) -> io::Result<()> {
             st.bodies.lock().unwrap_or_else(|e| e.into_inner()).push(body.clone());
             let now = st.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             st.max_in_flight.fetch_max(now, Ordering::SeqCst);
-            let r = if body["stream"] == true { stream(cfg, st, &mut s, &body, k) } else { complete(cfg, st, &mut s, &body) };
+            let r = if body["stream"] == true { stream(cfg, st, &mut s, &body, k) } else { complete(cfg, st, &mut s, &body, k) };
             st.in_flight.fetch_sub(1, Ordering::SeqCst);
             st.leave();
             r
@@ -375,9 +382,12 @@ pub fn prompt_tokens(text: &str) -> u64 {
     prompts::protocol_tokens(text).unwrap_or_else(|| (text.chars().count() as f64 * 5633.0 / 13892.0).round() as u64)
 }
 
-fn usage(cfg: &MockConfig, st: &State, prompt: &str, completion: u64) -> Value {
-    let (p, known) = (prompt_tokens(prompt), st.known(prompt));
-    st.seen_prompts.lock().unwrap_or_else(|e| e.into_inner()).push(prompt.to_string());
+fn usage(cfg: &MockConfig, st: &State, body: &Value, k: K, completion: u64) -> Value {
+    let prompt = prompt_text(body);
+    let (p, known) = (prompt_tokens(&prompt), st.known(cfg, body, k));
+    if body["x_cache"] != "bypass" {
+        st.seen_prompts.lock().unwrap_or_else(|e| e.into_inner()).push((prompt, k != K::Fixed(0)));
+    }
     let details = match cfg.flavor {
         // The last token is always computed.
         Flavor::Sparkplug => json!({"cached_tokens": ((p as f64 * known) as u64).min(p.saturating_sub(1))}),
@@ -411,7 +421,7 @@ fn stream(cfg: &MockConfig, st: &State, s: &mut TcpStream, body: &Value, k: K) -
     write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")?;
     let chunk = |delta: Value, finish: Option<&str>| json!({"id": "mock", "object": "chat.completion.chunk", "model": cfg.model, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
     sse(s, &chunk(json!({"role": "assistant", "content": ""}), None))?;
-    let read = cfg.prefill_tok_s.map_or(0.0, |rate| prompt_tokens(&prompt) as f64 * (1.0 - st.known(&prompt)) / rate as f64);
+    let read = cfg.prefill_tok_s.map_or(0.0, |rate| prompt_tokens(&prompt) as f64 * (1.0 - st.known(cfg, body, k)) / rate as f64);
     std::thread::sleep(Duration::from_millis(cfg.first_token_ms) + Duration::from_secs_f64(read));
     let tag = prompts::fingerprint(&prompt)[..4].to_string();
     let mut sent = 0u64;
@@ -451,7 +461,7 @@ fn stream(cfg: &MockConfig, st: &State, s: &mut TcpStream, body: &Value, k: K) -
     }
     sse(s, &chunk(json!({}), Some(finish)))?;
     if body["stream_options"]["include_usage"] == true {
-        sse(s, &json!({"id": "mock", "object": "chat.completion.chunk", "model": cfg.model, "choices": [], "usage": usage(cfg, st, &prompt, n)}))?;
+        sse(s, &json!({"id": "mock", "object": "chat.completion.chunk", "model": cfg.model, "choices": [], "usage": usage(cfg, st, body, k, n)}))?;
     }
     let done = "data: [DONE]\n\n";
     write!(s, "{:x}\r\n{done}\r\n0\r\n\r\n", done.len())?;
@@ -484,7 +494,7 @@ fn last_integer(text: &str) -> Option<&str> {
     Some(&text[start..end])
 }
 
-fn complete(cfg: &MockConfig, st: &State, s: &mut TcpStream, body: &Value) -> io::Result<()> {
+fn complete(cfg: &MockConfig, st: &State, s: &mut TcpStream, body: &Value, k: K) -> io::Result<()> {
     let prompt = prompt_text(body);
     let max = body["max_tokens"].as_u64().unwrap_or(16);
     let (reasoning, content) = answer(cfg, &prompt).unwrap_or_else(|| (String::new(), "A mock reply.".into()));
@@ -498,7 +508,7 @@ fn complete(cfg: &MockConfig, st: &State, s: &mut TcpStream, body: &Value) -> io
     let v = json!({
         "id": "mock", "object": "chat.completion", "model": cfg.model,
         "choices": [{"index": 0, "message": message, "finish_reason": if completion >= max { "length" } else { "stop" }}],
-        "usage": usage(cfg, st, &prompt, completion.min(max)),
+        "usage": usage(cfg, st, body, k, completion.min(max)),
     });
     respond(s, 200, "application/json", &v.to_string())
 }

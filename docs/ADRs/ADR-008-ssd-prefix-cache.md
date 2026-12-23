@@ -120,6 +120,8 @@ key(P)     = SHA-256("SPKN" ‖ key(G) ‖ le32(token[G]) ‖ … ‖ le32(token
   and a child's key follows from its parent's.
 - Only the link of a prompt end is shorter, with 1 to 63 token ids. The tag, the parent's key and the ids fill
   its input exactly, so its length says how many ids there are, and a collision is one of SHA-256 again.
+- A prefix without the drafter's KV rows goes by the same tokens with the top bit of `token[0]` flipped, which
+  no vocabulary uses ([Consequences](#consequences)).
 - The store is one directory per namespace, so two artifacts, or the tiny fixture and the real model,
   never see each other's entries and never contend for a lock.
 
@@ -368,8 +370,9 @@ has no active request and an empty queue.
   saved by the deadline is lost.
 - **What never changes.** `commit`, `store_checkpoint`, `absorb_checkpoints`, `wanted_checkpoints` and
   `slot_view` pass straight through: the decode step and the prefill pass do not know the SSD prefix
-  cache exists. A slot released as `Faulted` is never spilled. `CachePolicy::Bypass` neither looks up
-  nor spills; `UseOnly` restores but does not spill.
+  cache exists. A slot released as `Faulted` is never spilled, and neither is one that began with a copy of its
+  rows (ARCHITECTURE.md §9.4). `CachePolicy::Bypass` neither looks up nor spills; `UseOnly` restores but does not
+  spill.
 - **Memory.** Everything is allocated when the store opens: three 32 MiB chunks, one 32 MiB read buffer,
   8 MiB of copy staging, and the index: 365 B per KV strip, 65 MB for 64 GiB of them
   ([Measured](#measured-on-spark-a)).
@@ -685,8 +688,11 @@ every acknowledged transaction is there after a crash, on a full drive too, and 
   what an SSD restore can resume from, with no change here.
 - A slot that is reused before its spill is lost to the SSD, also when the RAM tier (ADR-006) has taken over
   what it held: the spill reads slots only.
-- The drafter's KV rows are written by requests that draft. A prefix that a request without drafts computed
-  has none, on the SSD as in a slot. That can cost the next request some accepted drafts, never a token.
+- The drafter's KV rows are written by requests that draft. What a slot has without them is filed under a
+  second name, its first token with the top bit flipped: a request that drafts does not find it, and one at K = 0
+  looks under both names and counts as two lookups. The format on the drive is the same. If a slot has the rows of
+  a part only, all of it goes under the second name, and a request that drafts computes that part again after a
+  restart. An entry that an earlier build made could lack the rows without a mark; no build reads another's.
 - After a self-check that failed, the records since the last one that passed are gone, and with them the
   conversations of up to one interval; what is older is there for the next server.
 - Linux is the only platform the store is tested on; elsewhere it builds with buffered I/O and without

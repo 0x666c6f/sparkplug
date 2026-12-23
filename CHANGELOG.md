@@ -79,6 +79,10 @@ All notable changes to this project are documented in this file. The format is b
   the one for one question at a time.
 - A stop has 20 s to save conversations to the SSD (`--ssd-cache`), not 10 s: a drive that others keep busy needs them.
 - `sparkplug doctor` warns when so little of the drive is free that the SSD prefix cache would save nothing.
+- A request whose logits are not numbers ends alone, with 500 `numeric_fault`, and the others go on. It used to end them
+  all, and the server with them. The server asks for its known answers at once (`--self-check`), and still exits with
+  code 9 if one of them is wrong, or with the fourth such request within five minutes. `/metrics` counts them in
+  `numeric_faults_total`.
 
 ### Fixed
 
@@ -96,6 +100,13 @@ All notable changes to this project are documented in this file. The format is b
 - A stop no longer gives an engine that hangs time to save.
 - A stop lets the engine finish every request that it has taken. One that it had taken a moment before was refused with
   503 `shutting_down`, or its stream ended with that error, as if it still waited for a slot.
+- A request with drafts reuses a cached prefix only as far as it has the drafter's KV rows, and computes the rest again.
+  A request at K = 0 writes none, and nothing said so of the prefix that it left in a slot, in the RAM tier or on the
+  SSD. A request with drafts went on from there, and its drafter attended to rows that nobody had written. That can cost
+  accepted drafts, and so speed; no token was wrong.
+- `prod-bench decode --k 0,…` runs its reference at K = 0 outside the prefix cache, and ends with exit code 1 if the
+  server resumes a setting with drafts from what only K = 0 has computed. Sweeps with K = 0 first may show too few
+  accepted drafts, and too low a rate, for the other K where the server is an earlier one.
 - `Bearer` in `Authorization: Bearer KEY` may be written in any case, as RFC 9110 has it. `bearer` was refused with 401.
 - An artifact names the commit of the `sparkplug` that wrote it (`converter.git_sha` in its provenance, and
   `eagle3.grafted_by.git_sha` after a graft), which was always `unknown`. With `--reproducible`, two commits that convert

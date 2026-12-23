@@ -65,7 +65,7 @@ pub struct TierStats {
     pub restored_tokens: u64,
     /// Restore points taken over from slots.
     pub saved: u64,
-    /// Restore points given up to make room.
+    /// Restore points given up: to make room, or because something a faulted request had computed was among them.
     pub evicted: u64,
     /// Restore points not taken over: there was no room for them but at the cost of more.
     pub refused: u64,
@@ -86,7 +86,7 @@ impl TierStats {
             ("restores_total", "Requests that resumed from the RAM tier.", restores),
             ("restored_tokens_total", "Prompt tokens the RAM tier saved, beyond what a slot would have.", restored_tokens),
             ("saved_total", "Restore points the RAM tier took over from slots.", saved),
-            ("evicted_total", "Restore points the RAM tier gave up to make room.", evicted),
+            ("evicted_total", "Restore points the RAM tier gave up, to make room or after a fault.", evicted),
             ("refused_total", "Restore points not taken over: the room they need is worth more as it is used.", refused),
         ];
         for (kind, series) in [("gauge", &gauges[..]), ("counter", &counters[..])] {
@@ -233,13 +233,15 @@ impl Tier {
     // ---- lookup --------------------------------------------------------------------------------
 
     /// The deepest place at or before `limit` where `prompt` can resume, and how many tokens it
-    /// shares with what the tier holds. `path` is the prompt's walk through the tree.
-    pub fn find(&self, tree: &Tree, path: &[NodeId], prompt: &[TokenId], limit: Position) -> (Option<Hit>, Position) {
-        let held = path.partition_point(|&n| tree[n].frame.is_some());
+    /// shares with what the tier holds. `path` is the prompt's walk through the tree. For a request that
+    /// `drafts`, a strip without the drafter's rows is not there.
+    pub fn find(&self, tree: &Tree, path: &[NodeId], prompt: &[TokenId], limit: Position, drafts: bool) -> (Option<Hit>, Position) {
+        let there = |n: NodeId| if drafts { tree[n].drafted } else { tree[n].frame.is_some() };
+        let held = path.partition_point(|&n| there(n));
         let node = |strips: usize| if strips == 0 { ROOT } else { path[strips - 1] };
         // Where the prompt leaves the last strip it shares whole, it may share part of another.
         let rest = &prompt[held * STRIP..];
-        let next = tree[node(held)].children.iter().filter(|&&c| tree[c].frame.is_some()).map(|&c| (common(&tree[c].tokens, rest), c));
+        let next = tree[node(held)].children.iter().filter(|&&c| there(c)).map(|&c| (common(&tree[c].tokens, rest), c));
         let (more, partial) = next.max_by_key(|n| n.0).unwrap_or((0, ROOT));
         let shared = (held * STRIP + more) as Position;
         if !self.grid() {
@@ -253,7 +255,8 @@ impl Tier {
         // then the restore point at its own end.
         let hit = (0..=held).rev().find_map(|strips| {
             let (n, rest) = (node(strips), &prompt[strips * STRIP..]);
-            let ended = tree[n].children.iter().filter(|&&c| tree[c].tokens.len() < STRIP && tree[c].end <= limit && rest.starts_with(&tree[c].tokens));
+            let short = tree[n].children.iter().filter(|&&c| tree[c].tokens.len() < STRIP && there(c));
+            let ended = short.filter(|&&c| tree[c].end <= limit && rest.starts_with(&tree[c].tokens));
             let deepest = ended.copied().max_by_key(|&c| tree[c].end).or(Some(n).filter(|&n| tree[n].point.is_some() && tree[n].end <= limit));
             deepest.map(|node| Hit { at: tree[node].end, node })
         });
@@ -261,7 +264,7 @@ impl Tier {
     }
 
     /// Whether something the tier holds begins with the first `shared` tokens of `prompt`, as many as
-    /// [`Tier::find`] says it shares, and goes on after them.
+    /// [`Tier::find`] says it shares for a request that does not draft, and goes on after them.
     pub fn goes_on(&self, tree: &Tree, path: &[NodeId], prompt: &[TokenId], shared: Position) -> bool {
         let (strips, more) = (shared as usize / STRIP, shared as usize % STRIP);
         let node = if strips == 0 { ROOT } else { path[strips - 1] };
@@ -298,7 +301,7 @@ impl Tier {
     }
 
     /// Copies the KV rows of positions `[from, hit.at)` into a slot's arena, and the GDP state at
-    /// `hit.at` to `ring`.
+    /// `hit.at` to `ring`. Returns how far the drafter's rows are among them.
     pub fn load(
         &mut self,
         tree: &mut Tree,
@@ -307,14 +310,17 @@ impl Tier {
         slot: &Arena,
         ring: Option<BufSlice>,
         sink: &mut dyn Backend,
-    ) -> Result<(), BackendError> {
+    ) -> Result<Position, BackendError> {
         let mut strips = vec![];
-        let mut n = hit.node;
+        let (mut n, mut drafted) = (hit.node, hit.at);
         while n != ROOT && tree[n].end > from {
             let start = tree[tree[n].parent].end;
             let frame = tree[n].frame.expect("the tier holds the path to what it holds");
             let (a, b) = (start.max(from), tree[n].end.min(hit.at));
             strips.push((a, frame as Position * GRID + (a - start), b - a));
+            if !tree[n].drafted {
+                drafted = a;
+            }
             n = tree[n].parent;
         }
         for (at, there, positions) in runs(strips.into_iter().rev()) {
@@ -324,7 +330,7 @@ impl Tier {
             self.state(point, ring, |state, slice| sink.copy(slice, state))?;
         }
         self.touch(tree, hit.node);
-        Ok(())
+        Ok(drafted)
     }
 
     /// Goes through a GDP state in frames: every contiguous piece, with the part of `whole` it is.
@@ -382,6 +388,7 @@ impl Tier {
         let strips = at as usize / STRIP;
         let (path, tail) = (&slot.path[..strips], &slot.history[strips * STRIP..at as usize]);
         let last = path.last().copied().unwrap_or(ROOT);
+        self.complete(tree, slot, at, sink)?;
         if let Some(n) = self.has(tree, last, tail) {
             self.touch(tree, n);
             plan.used(tree, n);
@@ -412,6 +419,7 @@ impl Tier {
         }
         for (&n, frame) in way[held..].iter().zip(kv.into_iter().flatten()) {
             tree[n].frame = Some(frame);
+            tree[n].drafted = tree[n].end <= slot.drafted;
         }
         self.counts.strips.fetch_add(new as u64, Relaxed);
         self.counts.points.fetch_add(1, Relaxed);
@@ -419,6 +427,23 @@ impl Tier {
         tree[node].point = Some(point);
         self.touch(tree, node);
         plan.used(tree, node);
+        Ok(())
+    }
+
+    /// The tier may have strips of the slot's first `at` tokens from requests that did not draft. Those the
+    /// slot has the drafter's rows of are copied once more.
+    fn complete(&mut self, tree: &mut Tree, slot: &Losing, at: Position, sink: &mut dyn Backend) -> Result<(), BackendError> {
+        let upto = at.min(slot.drafted) as usize;
+        let (path, tail) = (&slot.path[..upto / STRIP], &slot.history[upto / STRIP * STRIP..upto]);
+        let way = path.iter().copied().chain(tree.child(path.last().copied().unwrap_or(ROOT), tail));
+        // Before a strip that has them, all have them.
+        let mut lack: Vec<NodeId> = way.rev().take_while(|&n| !tree[n].drafted).filter(|&n| tree[n].frame.is_some()).collect();
+        lack.reverse();
+        let strips = lack.iter().filter_map(|&n| Some((tree[tree[n].parent].end, tree[n].frame? as Position * GRID, tree[n].tokens.len() as u64)));
+        for (from, there, positions) in runs(strips) {
+            self.arena.copy(there, slot.arena, from, positions, sink)?;
+        }
+        lack.into_iter().for_each(|n| tree[n].drafted = true);
         Ok(())
     }
 
@@ -502,6 +527,7 @@ impl Tier {
         for _ in 0..strips {
             let up = tree[at].parent;
             let frame = tree[at].frame.take().expect("a strip of the tier");
+            tree[at].drafted = false;
             self.frames.give(frame..frame + 1);
             tree.prune(at);
             at = up;
@@ -514,6 +540,25 @@ impl Tier {
             self.counts.points.fetch_sub(1, Relaxed);
         }
         self.counts.evicted.fetch_add(1, Relaxed);
+    }
+
+    /// Gives up all there is.
+    pub fn clear(&mut self, tree: &mut Tree) {
+        let mut held: Vec<NodeId> = tree.held().collect();
+        // The deepest first: a node goes once nothing hangs below it.
+        held.sort_unstable_by_key(|&n| std::cmp::Reverse(tree[n].end));
+        for n in held {
+            if let Some(point) = tree[n].point.take() {
+                point.state.into_iter().for_each(|run| self.frames.give(run));
+                self.counts.points.fetch_sub(1, Relaxed);
+                self.counts.evicted.fetch_add(1, Relaxed);
+            }
+            let frame = tree[n].frame.take().expect("a strip of the tier");
+            tree[n].drafted = false;
+            self.frames.give(frame..frame + 1);
+            self.counts.strips.fetch_sub(1, Relaxed);
+            tree.prune(n);
+        }
     }
 
     /// Everything the tier holds, read off the tree and not looked up in it.
@@ -544,7 +589,8 @@ impl Tier {
                 };
                 self.state(point, whole, gather).unwrap();
             }
-            out.push(Held { tokens: tree.prefix(id), layers, state });
+            let drafted = path.iter().rfind(|&&n| tree[n].drafted).map_or(0, |&n| tree[n].end);
+            out.push(Held { tokens: tree.prefix(id), drafted, layers, state });
         }
         out
     }
@@ -588,6 +634,8 @@ pub(super) struct Losing<'a> {
     /// The nodes of its whole strips.
     pub path: &'a [NodeId],
     pub history: &'a [TokenId],
+    /// How much of the history has the drafter's KV rows.
+    pub drafted: Position,
     pub arena: &'a Arena,
 }
 
@@ -596,6 +644,8 @@ pub(super) struct Losing<'a> {
 #[cfg(test)]
 pub(super) struct Held {
     pub tokens: Vec<TokenId>,
+    /// How many of them have the drafter's KV rows.
+    pub drafted: Position,
     pub layers: Vec<[Vec<u8>; 2]>,
     pub state: Vec<u8>,
 }
@@ -895,7 +945,7 @@ mod tests {
             self.tree.sync(0, tokens);
             let path = self.tree.path(0).to_vec();
             let lost: Vec<_> = points.iter().map(|&at| (at, self.state.map(|s| s.all()))).collect();
-            let slot = Losing { path: &path, history: tokens, arena: &self.slot };
+            let slot = Losing { path: &path, history: tokens, drafted: tokens.len() as Position, arena: &self.slot };
             self.tier.save(&mut self.tree, &slot, &lost, pin, &mut self.b).unwrap();
             self.tree.cut(0, 0);
             self.tier.check(&self.tree);
@@ -903,12 +953,12 @@ mod tests {
 
         /// Where a prompt resumes.
         fn find(&self, prompt: &[TokenId]) -> Position {
-            self.tier.find(&self.tree, &self.tree.walk(prompt), prompt, prompt.len() as Position - 1).0.map_or(0, |h| h.at)
+            self.tier.find(&self.tree, &self.tree.walk(prompt), prompt, prompt.len() as Position - 1, true).0.map_or(0, |h| h.at)
         }
 
         /// The same, and it does.
         fn resume(&mut self, prompt: &[TokenId]) -> Position {
-            let hit = self.tier.find(&self.tree, &self.tree.walk(prompt), prompt, prompt.len() as Position - 1).0;
+            let hit = self.tier.find(&self.tree, &self.tree.walk(prompt), prompt, prompt.len() as Position - 1, true).0;
             let Some(hit) = hit else { return 0 };
             self.tier.load(&mut self.tree, hit, 0, &self.slot, self.state.map(|s| s.all()), &mut self.b).unwrap();
             hit.at
@@ -991,7 +1041,7 @@ mod tests {
         let mut r = Rig::new(64, 1);
         let shares = |r: &Rig, prompt: &[TokenId]| {
             let path = r.tree.walk(prompt);
-            let shared = r.tier.find(&r.tree, &path, prompt, prompt.len() as Position - 1).1;
+            let shared = r.tier.find(&r.tree, &path, prompt, prompt.len() as Position - 1, true).1;
             (shared, r.tier.goes_on(&r.tree, &path, prompt, shared))
         };
         let (a, more) = (seq(1, 300), seq(2, 100));
@@ -1295,6 +1345,35 @@ mod tests {
         }
         println!("RAM tier against its policy: {histories} histories, {evicted} given up, {refused} refused, {touched} resumed");
         assert!(histories < 100 || evicted > 10 * histories && refused > histories && touched > histories);
+    }
+
+    /// After a fault: every frame comes back, and the strips that a slot has too stay in the tree for that slot.
+    #[test]
+    fn a_cleared_tier_begins_again() {
+        for state_frames in [0, 3] {
+            let mut r = Rig::new(64, state_frames);
+            let sys = seq(1, 640);
+            let (a, b, c) = (cat(&[&sys, &seq(2, 100)]), cat(&[&sys, &seq(3, 200)]), seq(4, 70));
+            let fill = |r: &mut Rig| {
+                // One way with a restore point in the middle and one off the grid, one that parts from it, one apart.
+                r.lose(&a, &[704, 299, 640]);
+                r.lose(&b, &[832]);
+                r.lose(&c, &[69]);
+                (r.counts().0, r.counts().1, r.end(&a), r.end(&b), r.find(&c), r.tier.frames.left())
+            };
+            let full = fill(&mut r);
+            assert_eq!((full.2, full.3, full.4), (704, 832, 69));
+            let other = cat(&[&sys, &seq(5, 64)]);
+            r.tree.sync(1, &other);
+            r.tier.clear(&mut r.tree);
+            r.tier.check(&r.tree);
+            r.tree.check(&[vec![], other]);
+            let (strips, points, _, evicted, refused) = r.counts();
+            assert_eq!((strips, points, evicted, refused), (0, 0, full.1, 0), "{state_frames} frames a state");
+            assert_eq!((r.tier.frames.left(), r.tier.stats().used_bytes), (64, 0));
+            assert_eq!((r.end(&a), r.end(&b), r.find(&c)), (0, 0, 0));
+            assert_eq!(fill(&mut r), full);
+        }
     }
 
     /// Without GDP states any position resumes, and a conversation is given up from its end.

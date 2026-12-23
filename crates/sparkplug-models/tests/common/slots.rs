@@ -368,10 +368,10 @@ impl StatePool for Watched {
         self.pool.geometry()
     }
 
-    fn acquire(&mut self, prompt: &[TokenId], policy: CachePolicy, sink: &mut dyn Backend) -> Result<SlotLease, StateError> {
+    fn acquire_for(&mut self, prompt: &[TokenId], policy: CachePolicy, drafts: bool, sink: &mut dyn Backend) -> Result<SlotLease, StateError> {
         let number = self.book.lock().unwrap().requests.len();
         self.at(Moment::Admits(number));
-        let lease = self.pool.acquire(prompt, policy, sink)?;
+        let lease = self.pool.acquire_for(prompt, policy, drafts, sink)?;
         let seen = Seen { slot: lease.slot, restored: lease.restored_to, view: self.pool.slot_view(&lease), ..Default::default() };
         let mut book = self.book.lock().unwrap();
         book.requests.push(seen);
@@ -435,6 +435,10 @@ impl StatePool for Watched {
 
     fn history(&self, slot: SlotId) -> Vec<TokenId> {
         self.pool.history(slot)
+    }
+
+    fn drafted(&self, slot: SlotId) -> Position {
+        self.pool.drafted(slot)
     }
 
     fn checkpoints(&self, slot: SlotId) -> Vec<(Position, CheckpointKind, Dev)> {
