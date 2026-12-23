@@ -37,7 +37,9 @@ Routed experts are 25.4 GB of the 31.8 GB artifact and 1,098.9 of the 4,049.7 MB
 There is nothing between them, and nothing below W25. At its stored 2.25 bpw the W25 code structure is
 4.0 dB from the rate-distortion bound of a Gaussian source; a trellis code with 2¹⁶ states is 0.4 dB
 from it, 0.8 dB with its scales counted `[MEASURED: micro-benchmark, below]`. That gap can be spent as
-fewer bytes at the same error, or as less error at the same bytes.
+fewer bytes at the same error, or as less error at the same bytes. (Since then there is `MXFP4_S2`, format 22:
+the codes of `MXFP4` with packed scales, of which a kernel streams 4.07 bpw when no row falls back,
+[WEIGHT_FORMAT.md](../WEIGHT_FORMAT.md) §6.)
 
 **What is known about EXL3 itself.** ExLlamaV3's own documentation says a full description of the format
 is still to come and refers to its code `[UNVERIFIED: github.com/turboderp-org/exllamav3, doc/exl3.md as
@@ -187,6 +189,11 @@ at `L` = 16: 76–108 hours for one recipe, 19–27 hours at `L` = 14 `[ESTIMATE
 the measured rate]`. Decoding costs 1.24 ns per weight on one core with a table; on the device it is the
 hash.
 
+**Since 9ee1d4c (2026-12-23) the encoder is three to five times as fast and writes the same bit streams.** At 1.5
+to 4.0 bits a fast core takes 9.9 to 12.8 µs per weight at `L` = 16, where it took 38.6 to 52.0, and 2.2 to 2.7 at
+`L` = 14, where it took 9.4 to 13.1 `[MEASURED: one thread, crates/sparkplug-exl3/src/viterbi.rs]`. The table above
+and every other encoding time on this page are those of the old encoder.
+
 **Gates** `[GATE]`. A recipe of this family is released only when all four pass.
 
 | Gate | Passes when |
@@ -210,8 +217,9 @@ Nothing else in this family is built without one of those two reasons.
   step and is not needed for the first experiment.
 - The ladder gives G-Q2 a cheaper answer than MXFP4: 2.5 bits costs 4.0 tok/s against W25, MXFP4 costs
   20.4.
-- `crates/sparkplug-exl3` is the reference: a device encoder is correct when it reproduces its bit streams, a
-  device kernel when it reproduces its decoded values, rounded to FP16 where the tensor cores take them.
+- `crates/sparkplug-exl3` is the reference: a device encoder is correct when it reproduces its bit streams
+  (`tests/reference_bit_streams.rs` pins eight and a record), a device kernel when it reproduces its decoded
+  values, rounded to FP16 where the tensor cores take them.
 - Unverified: everything about real experts (their statistics after rotation, the effect of dropping the
   per-64 scales, output error without LDLQ) and the decode rate of the hash on a GB10.
 
@@ -235,7 +243,8 @@ Can a GB10 do it at all?** Unknown, and it is the first gate, G-E0, because it i
 kill the idea. A step decodes 3.9 × 10⁹ expert weights. W25 spends a shift, a mask and a four-entry
 select on each; the trellis spends a shift, a mask, a multiply-add, an and, an xor, two FP16 conversions
 and an add. At 2.0 bits the bytes per weight fall by 8% and the instructions per weight roughly triple.
-[M1_NOTES.md](../M1_NOTES.md) already finds a compute-bound part in K06. So: no trellis kernel before K06
+[M1_NOTES.md](../M1_NOTES.md) already finds a compute-bound part in K06. (On 6562d82 K06 makes 165.8 GB/s and
+still misses the gate: [M2_NOTES.md](../M2_NOTES.md) §1.) So: no trellis kernel before K06
 passes G-D0 with W25, and no quality run before the trellis kernel streams at the same 200 GB/s. If the
 hash is too slow, the table-based code is the fallback; if that is too slow, 2.0 bits is dead and the
 ladder is only a quality tool.
@@ -256,7 +265,7 @@ difference. Against mixing whole-bit codes at the same bytes it gains 0.93 dB at
 same as 1MAD (0.0683 against 0.0686 at 2 bits) and as the paper. Whether EXL3 uses it is not known here:
 its format has no published description, and the names in its files are `mcg` and `mul1`. The ADR does
 not need the answer, because it does not read EXL3 files. If a specification appears and its code is
-better, the code is a header field.
+better, the code is a field of a record's directory entry.
 
 **7. You keep W25's rotation and drop its scale per 64 weights. On what evidence?** On synthetic
 evidence only, and the two are not equally safe. The rotation is kept because K06 already rotates its
@@ -280,6 +289,6 @@ line. G-E1 compares every block against W25 on the tensors themselves and costs 
 long tasks; and the run reports emitted tokens and GSM8K at 2,048 tokens next to the gate, as the study
 did. A rate that passes G-Q1 while failing G-E1 does not ship.
 
-**10. What does this cost if it is never used?** A crate nothing depends on, a format id and this
+**10. What does this cost if it is never used?** A crate nothing in the engine depends on, a format id and this
 document. No kernel is written before G-D0 passes, no artifact before G-E0. The prototype stays useful as
 the oracle either way: its tests pin the code, the byte budget and the published figures.

@@ -48,7 +48,8 @@ backlog: spark.cu's largest step has four rows, 480 KiB against 120 KiB. `main` 
 | c8, `--mtp-full-batch 8` | 24 | 240 | 17,694,720 | 737,280 | 16,957,440 | 24 × | 623,739 | 1,966,080 |
 
 "Saved" is what `main` saves today against the reference's older layout, not a new gain. The step's scratch is shared by
-all layers and by c16's two programs, which take turns. At 24 rows `h` and `y` are 2.7 MB of a 24 MiB L2.
+all layers and by c16's two programs, which take turns. (Since c533a09 c16 is one program of up to 32 rows; the tables
+here count the two of before.) At 24 rows `h` and `y` are 2.7 MB of a 24 MiB L2.
 
 **The layout can be shared with spark.cu, its loop cannot.** spark.cu adds a row's experts in the order of the
 experts' numbers, sparkplug in the order of the slots, that is by falling router score. FP32 sums depend on the
@@ -228,7 +229,8 @@ tables of this document and checks them against it.
 - **NVFP4:** its scales are E4M3 per 16 columns, and one FP32 a matrix, which the table leaves out. A base and two
   bits cannot hold their mantissas, so S2 as it is would not be exact. An exact cousin (a base exponent, two bits of
   exponent and the three of the mantissa a group) would save the same 138,496 B, 3.91% `[ESTIMATE: arithmetic]`.
-  sparkplug has no NVFP4 reader and no such artifact; nothing was built.
+  That was not built. sparkplug had no NVFP4 reader then; since 3559d50 recipe `nvfp4` keeps the experts of Qwen4 in
+  that format ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §6.11), on the reference backend only.
 
 ### 2.5 What nobody knows yet
 

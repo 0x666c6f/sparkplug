@@ -52,7 +52,8 @@ print(story.answer.usage)
 
 Afterwards `story.answer` is what `chat` would have returned, and until then it is what has arrived. Leaving the
 `with` block closes the stream, and so does `story.close()`, from another thread too. That cancels the request: the
-server stops generating, and the place is free for the next one.
+server stops generating, and the place is free for the next one. Only one thread at a time can read a stream; a second
+one gets a `RuntimeError`.
 
 ## Tools
 
@@ -221,7 +222,8 @@ async def main():
 asyncio.run(main())
 ```
 
-A task that is cancelled while it waits for an answer cancels the request with it. Tools that are coroutine functions
+A task that is cancelled while it waits for an answer cancels the request with it. `close()` of a stream needs no
+`await`, and gives up a request that has no answer yet as well. Tools that are coroutine functions
 run side by side with `await answer.arun_tools([...])`.
 
 ## When something goes wrong
@@ -246,7 +248,7 @@ except TransportError as e:
 | `NotFoundError` | 404: there is no such model |
 | `RequestTooLargeError` | 413: the request is larger than `--max-body-bytes` |
 | `QueueFullError` | 429, after all repeats |
-| `ServerError` | 500: the device failed (the server then exits) or the server has a bug |
+| `ServerError` | 500: the model's numbers for this request were none (`numeric_fault`; the server goes on), the device failed (it then exits), or the server has a bug |
 | `UnavailableError` | 503, after all repeats: the server is shutting down |
 | `TimedOut` | nothing came for `timeout` seconds (600 unless set). It is a `TimeoutError` too |
 | `TransportError` | the server was not reached, or the connection broke |

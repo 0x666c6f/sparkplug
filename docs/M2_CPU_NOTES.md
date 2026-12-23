@@ -7,7 +7,7 @@ with its audit), 5 (host sampler) and 11 (golden corpus and prompt renderer). Wr
 [M1_NOTES.md](M1_NOTES.md): every number below was measured with the code of this branch unless it says
 otherwise, and every deviation names the code that carries it.
 
-**Merged into `main` on 2026-12-21.** Two things differ on `main` from what this file says below:
+**Merged into `main` on 2026-12-21.** Two things differed on `main` then from what this file says below:
 
 - `run` and `bench` render their prompt through `sparkplug-server::template` (`MistralV15`, held to the
   T-TOK corpus in `tests/golden/ttok/`), which `main` already had. `sparkplug_core::chat` and its 47-case
@@ -15,7 +15,7 @@ otherwise, and every deviation names the code that carries it.
   means no settings block, the bench prompts keep their lengths, and "What changes for `run` and
   `bench`" at the end of §7 does not apply.
 - The reference K13 decodes the Q2 table of a read-only artifact once (`reference::Mem::memo`), not per
-  launch (§4.11). With the screen on by default, the decode had taken a reference step of the tiny
+  launch (§4 item 11). With the screen on by default, the decode had taken a reference step of the tiny
   fixture from 0.40 ms to 2.09 ms `[MEASURED: bench --suite soak, test profile]`, which halved what the
   CLI's soak test gets through in its six seconds; it is 0.43 ms now. What K13 computes is unchanged.
 
@@ -28,13 +28,18 @@ recorded in [M2_NOTES.md](M2_NOTES.md):
 - 0c38706: K13's `SCREEN` and `RESCORE` run on the device, and the CUDA backend reports
   `head_screen: true` (M2_NOTES.md §8).
 
+The engine has moved on as well. Since c3aec67 a step program advances several slots, up to 16 today
+(c533a09), and every one of them can speculate. Since c4dafdd the first decode step samples the first token.
+Of M2's gates G-X1, G-D1, G-D2 and G-Q1 pass, and G-Q2 is owed (M2_NOTES.md §1). What follows describes the
+branch.
+
 **No GPU was used.** The GB10 was running the M1 performance benchmarks, so nothing here was executed
 on a CUDA device: every engine test runs the reference backend on the tiny fixture, and the T-TOK test
-(§7) reads the checkpoint's `tekken.json` on the CPU. **M2 is not finished and
-none of its exit gates has been run.** What exists is the logic those gates exercise, proven on the
+(§7) reads the checkpoint's `tekken.json` on the CPU. **M2 was not finished and
+none of its exit gates had been run.** What exists is the logic those gates exercise, proven on the
 reference backend, and the list of what the CUDA kernels need before a device can run it (§5).
 
-ROADMAP §8 puts all M2 work behind G-D0, which M1 has not passed ([M1_NOTES.md](M1_NOTES.md) §1). These
+ROADMAP §9 puts all M2 work behind G-D0, which M1 had not passed then ([M1_NOTES.md](M1_NOTES.md) §1). These
 items were started in parallel on the maintainer's instruction of 2026-12-21 because they need no GPU; the
 ordering rule stands for everything that does.
 
@@ -42,7 +47,7 @@ ordering rule stands for everything that does.
 
 | # | Item | State | Test of the roadmap |
 |---|---|---|---|
-| 1 | Drafter program | written from the descriptions in ARCHITECTURE §9.1, WEIGHT_FORMAT §4.1 and `[STUDY §3.1]`, on the reference backend. **Not transcribed from the baseline's source**, whose tree this work was not allowed to read (§4.3) | P-12: not run (needs baseline dumps and a GPU) |
+| 1 | Drafter program | written from the descriptions in ARCHITECTURE §9.1, WEIGHT_FORMAT §4.1 and `[STUDY §3.1]`, on the reference backend. **Not transcribed from the baseline's source**, whose tree this work was not allowed to read (§4 item 3) | P-12: not run (needs baseline dumps and a GPU) |
 | 2 | Speculation in the engine | done on the reference backend | the logic of G-X1 passes on the tiny fixture (X-15); G-X1 itself is a real-model run: not run |
 | 4 | Q2 screen in the step, with its audit | done on the reference backend | the logic of P-13 passes on the tiny fixture (Q-1…Q-7); P-13 itself: not run |
 | 5 | Host sampler | done | H-1…H-7, 16 unit tests |
@@ -90,7 +95,7 @@ mtp_draft    K02  PAIR: [ffn_norm(r1) ‖ shortcut_moe_pre_norm(h)]
 ```
 
 The latent MoE is unpruned; its experts are MXFP4 in both recipes ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md)
-§4.3). `out = (r1 + routed) + shared`.
+§4.3). `out = (r1 + routed) + shared`. In the code `mtp_draft` is `mtp_ffn` and `mtp_head` now (5150fc1).
 
 A decode step with a drafter (`BoundHybrid::emit_step`, `after_sampling`):
 
@@ -118,7 +123,8 @@ Prefill writes the drafter's rows too, for a request that speculates (`PrefillRo
 over each pass, row `r` paired with the next prompt token (the id buffer holds one id more than the
 pass has rows). The last pass waits for the first token: `BoundArch::emit_first` runs its `mtp_append`
 once that token exists, then K14's verification of the one row, `mtp_attend` and `mtp_draft` on the
-last row, and the further drafts.
+last row, and the further drafts. (`emit_first` is gone since c4dafdd: prefill ends before the prompt's last
+token, which is row 0 of the first decode step.)
 
 ### 2.3 Speculation in the engine (`sparkplug-core/src/engine/step.rs`)
 
@@ -135,10 +141,14 @@ last row, and the further drafts.
 - **Randomness** is keyed by `(seed, position)` (Philox), so the token sampled at a position does not
   depend on the window that computed it.
 - **Policy.** `drafts_for_batch` (2026-12-22; before, K = 0 above 2 slots): programs of up to 3 decoding
-  slots make K drafts for each, larger ones one ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md)). `ArchSpec.max_k` is 2 for an artifact with a drafter
+  slots make K drafts for each, larger ones one ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md)). That is the
+  rule for a fixed K; `serve` has the engine pick K for each program (`--k-policy auto`).
+  `ArchSpec.max_k` is 2 for an artifact with a drafter
   (`WindowLimits::V1`); `--mtp-k` above 2 binds the artifact with longer windows (`arch_with_window`).
-- **Where it runs.** `Runner::start` allows K > 0 and the screen only when
-  `backend.caps().is_reference`. A CUDA device runs M1's program: K = 0, full head (§5).
+- **Where it runs.** On this branch `Runner::start` allows K > 0 and the screen only when
+  `backend.caps().is_reference`, and a CUDA device runs M1's program: K = 0, full head (§5). On `main`
+  `DeviceCaps::mtp_drafter` and `DeviceCaps::head_screen` decide, and the CUDA backend has both (408e7b2,
+  0c38706).
 
 ### 2.4 The Q2 screen and its audit
 
@@ -155,7 +165,7 @@ start-up when the artifact has the screen tensors and `EngineConfig.head.screen`
 - **Audit.** With `head.audit_every = N`, every N-th screened step runs `HeadMode::Audit`: K13
   `FULL | SCREEN | RESCORE` in one launch. The host samples the full logits of the emitted rows and
   compares with what K14 emitted (`Runner::audit_disagrees`). A disagreement is counted, and the step is
-  finished from the full logits it already has (§4.7).
+  finished from the full logits it already has (§4 item 7).
 - Telemetry: `head_steps_total{mode}`, `head_rescore_candidates_total`,
   `head_screen_fallback_total{reason="overflow"|"audit"}`, `head_audits_total`,
   `head_audit_disagreements_total`.
@@ -176,8 +186,8 @@ start-up when the artifact has the screen tensors and `EngineConfig.head.screen`
   token with its top-N.
 - **Sites** (`Runner::admit`): K14 samples a request when `SamplingParams::in_graph` holds (temperature
   0, or 0 < temperature ≤ 1 with `min_p ≥ 0.005`; no logprobs, bias or penalties) and it is greedy or
-  the screen is on with a backend that draws in the graph. Everything else is the host's, from the
-  full logits, as a split step: `TargetOnly`, the host's samples written to `outputs.sampled`, then
+  the backend draws in the graph (until 5b86c77 only with the screen on). Everything else is the host's, from
+  the full logits, as a split step: `TargetOnly`, the host's samples written to `outputs.sampled`, then
   `DraftOnly`.
 
 ## 3. Tests
@@ -212,7 +222,7 @@ most tests script the drafts through a hook that rewrites what the draft head wr
 | X-10 | a request cancelled between windows leaves a slot the conversation continues from |
 | X-11 | speculation and the prefix cache compose in both directions |
 | X-12 | seeded sampling gives the same tokens at every K |
-| X-13, X-14 | two slots speculate side by side; beyond two the drafter only keeps its KV rows, and speculation resumes when the batch shrinks |
+| X-13, X-14 | two slots speculate side by side; beyond two the drafter only kept its KV rows, and speculation resumed when the batch shrank (since c3aec67 X-14 shows that every batch size speculates) |
 | X-15 | **G-X1 as written, on the tiny fixture**: temperature 0, full head, K = 2 against K = 0 on 32 prompts × 256 tokens, once with the drafter's own drafts and once with scripted drafts of every outcome. 8,192 tokens equal in each; the scripted runs commit more than 1.5 tokens per step |
 | X-16 | the launcher calls the drafter adds to a program: 21 for the first draft, 19 for each further one, 6 to keep its KV rows only, and a second K14 launch |
 
@@ -243,6 +253,7 @@ marked **decision wanted** change what a user or the CUDA work sees.
 1. **Reference backend only** (`Runner::start`, `m2`). The switch is `DeviceCaps.is_reference` because
    adding a capability to `DeviceCaps` would have meant editing `sparkplug-cuda`, which this work did
    not touch. When the kernels of §5 exist the switch becomes two capabilities (drafter, screen).
+   408e7b2 did that: `DeviceCaps::mtp_drafter` and `head_screen`.
 2. **Side effects that reach a CUDA build after a merge**, although the device still runs K = 0:
    `StateGeometry.kv_layers` is `n_dsa + 1` for an artifact with a drafter (9 at model geometry, as
    ARCHITECTURE §3.2 specifies; the KV arena grows from 5,280 to 5,940 B per token); `ArchSpec.max_k`
@@ -307,17 +318,19 @@ marked **decision wanted** change what a user or the CUDA work sees.
    would have changed. As built a disagreeing step is also finished from the full logits, so an audited
    step never emits a token the full head would not have (Q-5). The baseline, too, "falls back to the
    full head if an audit records a miss" `[STUDY §3.4]`; whether for that step or for good, the study
-   does not say. **Decision wanted**: recording only is a one-line change in `Runner::decode_step`.
+   does not say. **Decision wanted**: recording only is a one-line change in `Runner::graph_sampled`.
 8. **K14 does not draw from full logits** (CUDA_KERNELS K14). Hence the first token of a non-greedy
    request, which comes from the prefill's full head, is sampled on the host, and so is every fallback
    step. On the reference backend without the screen, a non-greedy request is now host-sampled
    throughout; before this branch the reference K14 drew from the full logits. The site moved, not the
-   function: both call `sample_candidates` with the same seed and positions.
+   function: both call `sample_candidates` with the same seed and positions. (Since 5b86c77 K14 draws from the
+   full logits too, and since c4dafdd the first token is the first decode step's.)
 9. **Penalties** `[ASSUMPTION]`: the order of §2.5, repetition penalty over prompt and emitted tokens,
    frequency and presence over emitted tokens only. Not checked against the baseline's sampler.
 10. **The audit counter is the engine's**, not a request's: `audit_every = N` audits every N-th
     screened step whatever request it belongs to (Q-6). An audit step that overflows is not counted as
-    audited; the next screened step is audited instead.
+    audited; the next screened step is audited instead. (Since c3aec67 it counts: the next audit comes N
+    screened steps later.)
 11. **A reference run screens by default.** `EngineConfig.head.screen` defaults to on, so
     `--backend reference` now uses the screen when the artifact has one. The reference K13 decodes the
     whole Q2 matrix per launch (3.2 GB of f32 at model geometry `[ESTIMATE: 262,144 × 3,072 × 4 B]`):
@@ -350,8 +363,8 @@ Read from the kernel sources of `sparkplug-cuda` as they are on this branch's ba
 | engine | `Runner::start`: replace `is_reference` by capabilities | — |
 
 Because K02 and K11 ignore the new bits instead of refusing them, the engine must not let a device
-run the drafter's program before those kernels change: that is what the switch of §4.1 guarantees
-today.
+run the drafter's program before those kernels change: that is what the switch of §4 item 1 guaranteed
+until 408e7b2 changed them.
 
 The step graph (items 3, 3a, 3b) is untouched. What it will capture is what `emit_step` emits for
 `Whole`, `TargetOnly`, `DraftOnly` and `HeadOnly`; a host-sampled step needs the host to write
@@ -359,8 +372,12 @@ The step graph (items 3, 3a, 3b) is untouched. What it will capture is what `emi
 
 ## 6. Not done
 
+On this branch. On `main` G-X1 has passed since, the CLI passes `--mtp-k` (2 by default) and `--head-audit` to
+the engine (`--head-margin` and `--head-cap` do not exist), and the server renders conversations with
+`sparkplug-server::template`. The drafter is still not confirmed against the baseline (ROADMAP §8).
+
 - P-12, P-13 and G-X1 on the real model; any CUDA kernel; any timing.
-- Confirmation of the drafter against the baseline (§4.3).
+- Confirmation of the drafter against the baseline (§4 item 3).
 - Roadmap items 3, 3a, 3b, 6–10 and 12–14.
 - The CLI still builds the engine with `default_k: 0` and sets only `head.screen`
   (`sparkplug-cli/src/model.rs`): `run` and `serve` do not speculate, and `--head-margin`, `--head-cap`
@@ -382,7 +399,8 @@ The step graph (items 3, 3a, 3b) is untouched. What it will capture is what `emi
 (roles system, user, assistant; text parts already concatenated). It ports the three stages
 `MistralTokenizer.encode_chat_completion` runs — normalisation, validation, encoding — as the module's
 header lists them; `RenderError` names each refusal. `run` and `bench` render through it
-(`sparkplug-cli/src/chat.rs`); the server does not render yet (item 12).
+(`sparkplug-cli/src/chat.rs`); the server does not render yet (item 12). On `main` all three use
+`sparkplug-server::template`.
 
 **The corpus.** `tools/tok_golden.py` renders 47 requests with `mistral_common` 2.0.0rc1 and the
 checkpoint's `tekken.json` (read only), and writes their token ids or refusals to
@@ -407,7 +425,7 @@ merged user messages with `"\n"`, and stripping a prefix that holds reasoning. T
    `--reasoning-effort` and `--default-reasoning-effort`. As built, `sparkplug run --reasoning-effort none`
    exits with a usage error (before this branch it omitted the settings block, a prompt
    `mistral_common` never produces). **Decision wanted**: drop `none` from the API and the CLI, or
-   define it as something `mistral_common` does not render.
+   define it as something `mistral_common` does not render. (On `main` it stays and means no settings block.)
 3. **Merging.** Consecutive user messages, and consecutive assistant messages, become one: texts joined
    with `"\n\n"`, empty ones skipped. Consecutive system messages stay separate blocks. An assistant's
    reasoning is `[THINK] … [/THINK]` before its text, with no separator after it.

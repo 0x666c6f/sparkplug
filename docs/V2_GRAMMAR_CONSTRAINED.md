@@ -51,9 +51,9 @@ token bytes ──► VocabMaskIndex ──┘            ▲                   
 | `GrammarOptions` | Which texts of a value are let through (§4.4). `canonical()` is meant for the server | |
 | `VocabMaskIndex` | The vocabulary, prepared: `new(&[Vec<u8>])`, `mask(state, mask)`, `fast_forward(state, drafts)` | model; shared |
 | `GrammarState` | How far a text has come, in bytes: `advance`, `can_end`, `end`, `forced`, `checkpoint`, `rollback`, `commit`, `fork` | text |
-| `SpecGrammarSession` | The same in tokens, with the vocabulary and the terminators: `mask_chain`, `mask_tree`, `mask_after`, `check_chain`, `check_tree`, `commit`, `fast_forward`, `resume`, `fork` | sequence |
+| `SpecGrammarSession` | The same in tokens, with the vocabulary and the terminators: `mask_chain`, `mask_tree`, `mask_after`, `check_chain`, `check_tree`, `commit`, `fast_forward`, `fork` | sequence |
 | `AnswerRules` | What the answers to a request may say (§3.8): a grammar for the text, or that there is none, the tools with or without one for their arguments, how many calls. `Marks` are the control tokens: those that end an answer, and the `Layout` of its chat format | request; shared |
-| `AnswerSession` | The way of one answer through its parts. The methods of a `SpecGrammarSession`, but for trees | answer |
+| `AnswerSession` | The way of one answer through its parts. The methods of a `SpecGrammarSession`, but for trees, and `resume` (§3.8) | answer |
 | `Candidates` | The tokens of a row that a sampler has to look at under a mask (§3.6): `find(logits, mask, temperature, min_p)` | sampler |
 | `StepMasks` | The masks of up to 16 streams for one step, made ahead (§3.7): `prepare(windows, budget)`, `row(stream, session, drafts)` | engine |
 
@@ -83,7 +83,10 @@ their own. The compiler multiplies out (`src/compile.rs`):
   Therefore whatever may follow leads to a complete text: there are no dead ends.
 - `oneOf` asks for *exactly* one branch. Branches that exclude each other become plain alternatives: by
   the kind of value, by a required member with different constants (a tag), or by comparing them in
-  pairs. A `oneOf` that cannot be decided so is counted at the end of the value. That is still correct,
+  pairs. Where the options close objects, as `canonical()` does (§4.4), their form decides as well: a tag of one
+  constant per branch is always written, required or not, and a name that one branch requires and another does not
+  declare tells the two apart.
+  A `oneOf` that cannot be decided so is counted at the end of the value. That is still correct,
   but it is the one ordinary case in which a text can get stuck. `obstacle()` then names the `oneOf` and its
   place, and the server refuses the schema.
 
@@ -530,13 +533,14 @@ Medians in ms, at a load of 32 to 74 `[MEASURED-CPU]`:
 
 ## 6. How it was tested
 
-181 tests run in about 20 seconds, and two more with the feature `engine`. The judge in the random tests is
+The crate has 195 tests, and six more with the feature `engine`. At adef490 there were 181 and two, and the 181 ran in
+about 20 seconds. The judge in the random tests is
 a JSON reader and a validator in `tests/common` that share no code with the crate. The schemas are random
 too: nested, recursive, with every assertion of §4.1. Texts are written with random whitespace, escapes,
 number forms and member orders, and cut into tokens at random places. `GRAMMAR_FUZZ=n` runs n times as many,
 and `GRAMMAR_SEED` picks others.
 
-The last long run was on the final code (adef490), with seeds 91 to 93 and 40 times as many cases. Everything
+The last long run was on the code of adef490, with seeds 91 to 93 and 40 times as many cases. Everything
 passed:
 
 | Property | Checked |
@@ -624,6 +628,7 @@ without a grammar, if it is allowed, and else a second draw among the allowed on
 pub trait Constraint: Send + Sync + std::fmt::Debug {
     fn masks(&mut self, drafts: &[TokenId], masks: &mut [u64]);
     fn draft(&mut self, drafts: &mut [TokenId], len: usize) -> usize;
+    fn allowed(&mut self, tokens: &[TokenId]) -> usize { … } // by default with `draft`
     fn commit(&mut self, emitted: &[TokenId]);
     fn boxed(&self) -> Box<dyn Constraint>;
 }
@@ -635,6 +640,7 @@ so is a `SpecGrammarSession`. It does what is asked for in a line each:
 | `Constraint` | Asked for | `AnswerSession` |
 |---|---|---|
 | `draft` | cut the drafts where they break the rules, go on with what is certain, and say how many there are | `fast_forward(drafts, check_chain(&drafts[..len]))` |
+| `allowed` | how many of these tokens may come, one after the other | `check_chain(tokens)` |
 | `masks` | a mask per row of the window | `mask_chain(drafts, masks)` |
 | `commit` | take the tokens of a step | `commit(emitted)` |
 | `boxed` | another one at the same place | `clone()` |
@@ -645,7 +651,7 @@ What a step does with it:
    as pay for their rows, by how often such drafts were right.
 2. **The step runs as for any request,** with the Q2 screen and K14, or the host's sampler if the request
    needs that.
-3. **After it,** the host asks whether the tokens are allowed, with `draft` again. That takes 0.2 µs, and
+3. **After it,** the host asks whether the tokens are allowed, with `allowed`. That takes 0.2 µs, and
    nearly always it is all there is to do.
 4. **If one is refused,** the step goes on from its head: the full logits over the readout that the trunk
    left, `masks` for the window, and the second draw. Then the window is verified again. The masks
@@ -663,7 +669,8 @@ What a step does with it:
 - **`ignore_eos` and a constraint** exclude each other, since a constrained text ends with a stop token.
 - **`EngineStats`** counts the tokens drawn again (`redrawn`) and the drafts of certain text by themselves
   (`forced_drafted`, `forced_accepted`): they are kept far more often than others and would hide what the
-  drafters achieve. `/metrics` does not show these counts yet.
+  drafters achieve. `/metrics` does not show `redrawn` yet. It has the drafts of a window that ends with certain text
+  under `source="forced"` (`draft_tokens_total`, `draft_tokens_accepted_total`), those before that text included.
 
 The engine lane tests its hook with constraints made for the tests (C-1 to C-7, and ISO-7 to ISO-10). Six more
 tests were written here before that hook was seen, for a trait of the same shape, and pass on it
@@ -719,7 +726,7 @@ The decisions that a client meets are in [M3_SERVER_NOTES.md](M3_SERVER_NOTES.md
   a refusal. Whether that pays depends on how often there is one.
 - **An error of its own for a dead end.** The engine says it with `EngineError::Config`, which the server knows by
   its text.
-- **`/metrics`** should show `redrawn` and the forced drafts. A model that keeps writing what the grammar
+- **`/metrics`** should show `redrawn`. A model that keeps writing what the grammar
   refuses is slow, and this is where one would see it.
 
 A constrained answer can still be cut: by `max_tokens` (`finish_reason: "length"`), by a `stop` string of the
@@ -795,7 +802,7 @@ the host draws the rest from the full head (`graph_sampled`, with `failed[b] = S
 `CTL_DEAD_END` ends this request with the error it has today, behind the tokens emitted. The other entries
 of the program go on.
 
-**The host still looks at every token** before it goes out, with `Constraint::draft` (0.2 µs). What a client
+**The host still looks at every token** before it goes out, with `Constraint::allowed` (0.2 µs). What a client
 is promised never rests on a kernel.
 
 ### 8.4 K13: a second list

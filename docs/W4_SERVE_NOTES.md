@@ -36,7 +36,7 @@ in here.
 
 They show the schedule, not the speed of the device. The opposite case is a burst of prompts that are
 cached but for a row or two: there the steps between the prompts cost more than the prompts. The device's
-costs are in [M2_NOTES.md](M2_NOTES.md) §10: 40 ms from such a prompt to its first token, 14.9 ms for a
+costs are in [M2_NOTES.md](M2_NOTES.md) §10 at `537703c`: 40 ms from such a prompt to its first token, 14.9 ms for a
 K = 0 step. With the passes and steps the engine ran on the CPU before the last first token (in the first
 column: one step, then a pass for everyone) they give:
 
@@ -52,26 +52,32 @@ The middle column is what the review proposes and `af2c76c` did. It is why short
 
 - **The CUDA build and its suite.** `crates/sparkplug-cuda` is `main`'s, byte for byte, and the gated code
   type-checks against the changed engine (`SPARKPLUG_CUDA_CHECK_ONLY=1`). Nothing was compiled by `nvcc`
-  or run.
+  or run. Device tests of a later tree with these changes have run on a GB10 since
+  ([W3_INTEGRATION_NOTES.md](W3_INTEGRATION_NOTES.md) §4).
 - **K13 at the end of a prefill** now gets the control block. By its source (`k13_head.cu`) that is one
-  more launch, the scan for logits that are not finite, and changes no logit. G-X1 would show it.
-- **A pass of 1,024 rows.** Its cost is an estimate, 0.4 s. It runs K07's dispatch for 256 to 1,535 rows,
-  the gates' prompts the one for longer passes. `serve --max-prefill-rows 1024` reads a lone prompt in
+  more launch, the scan for logits that are not finite, and changes no logit. G-X1 would show it. Since c4dafdd a
+  prefill has no head: the first token comes from a decode step.
+- **A pass of 1,024 rows.** Its cost is an estimate, 0.4 s. K07 runs the same kernel for it as for the gates'
+  prompts (`k_expert_gemm`, from 9 rows on). `serve --max-prefill-rows 1024` reads a lone prompt in
   such passes: its TTFT against the default's gives the cost of one. `--interleaved-prefill-rows` is the
   knob.
 - **Short prompts in one tick.** `prod-bench decode --concurrency 1,4,8,16`: TTFT p50 and p95 against §10
-  of the M2 notes (c4 116 and 180 ms, c8 219 and 342 ms). If ticks get too long, raise `PASS_ROWS`
-  (`engine/prefill.rs`), the 192 rows a pass counts for itself.
+  of the M2 notes at `537703c` (c4 116 and 180 ms, c8 219 and 342 ms). If ticks get too long, raise `PASS_ROWS`
+  (`engine/prefill.rs`), the 192 rows a pass counts for itself. Since 3959f9b short prompts share one pass, which
+  `--interleaved-prefill-rows` bounds, and `PASS_ROWS` only says from where on a shared prefix is worth waiting for.
 - **Several slots in the device suite.** Its tests run one request at a time; c4 and c8 have only been run
-  by prod-bench, on 2762403.
+  by prod-bench, on 2762403. The suite has more by now: `tests/batch.rs` holds the kernels to step programs of up to
+  sixteen entries, and one test of `tests/e2e.rs` runs four requests side by side.
 - **The unit under systemd**: a start, a stop, and a restart after exit code 9. (Done in W7 on the CPU, as a
   unit of a user: [OPS_DEPLOY.md](OPS_DEPLOY.md) §6.)
 
 ## 4. Open
 
 - Findings of the review that bear on the server and are not fixed here: P1-3 (from three streams on
-  nothing is batched and drafts are off, so they share the rate of one) and P2-1 to P2-8.
+  nothing is batched and drafts are off, so they share the rate of one) and P2-1 to P2-8. All are fixed since: one step
+  program takes up to sixteen streams, with as many drafts as pay ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md)),
+  P2-1 is 9ca1db7, and P2-2 to P2-8 are in [W5_SERVE_NOTES.md](W5_SERVE_NOTES.md) §1.
 - The prefix cache is searched when a request is admitted, so requests that arrive together with one long
   document read it once each, as they did before: five of them beside a stream read 1,711 rows each.
   Prompts are now read one after the other, so a search at a request's first turn would find what the one
-  before it left.
+  before it left. Since d27fdcd one of them reads the part they share, and the others wait for it.

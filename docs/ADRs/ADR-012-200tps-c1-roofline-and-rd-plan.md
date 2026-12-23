@@ -59,6 +59,11 @@ M2 exists in parts, and **no step with K > 0 and no graph replay has been timed 
 M2 on the device waits for M1's exit ([ROADMAP.md](../ROADMAP.md), status table). This ADR does not
 change that order: it says what is worth building after it.
 
+**Since then** ([M2_NOTES.md](../M2_NOTES.md) §1, §2, §12): M2 runs on the device and passes G-X1 and G-D1, with
+118.2 tok/s at K = 2 and 72.4 decode tok/s at K = 0 `[MEASURED]`. The engine replays a CUDA graph for each step
+shape, L1 and L3 are in the step and L2 and L4 are not, and `--mtp-k` goes up to 7. "Today" in this document is
+2026-12-21.
+
 **What is specified.** K = 2 with the MTP block: 4,049.7 MB, 526 launches, 19.31 ms, **111.0 tok/s** at
 225 GB/s `[ESTIMATE: SPEC.md §4.3]`; 116.0 with levers L1–L4. [ADR-009](ADR-009-tp2-connectx7-gpu-rdma.md)
 projects 175.9 for TP = 2, and [ADR-010](ADR-010-exl3-trellis-quantization.md) 113.2 for routed experts
@@ -211,7 +216,9 @@ Two qualifications that belong next to the bold figures:
   activation operand; 9 to 16 rows are two launches, and the weights would be streamed twice. Every
   K ≥ 8 above assumes a two-operand variant that streams them once `[ASSUMPTION]`. Held to K ≤ 7 the
   bold one-Spark figure is 199.5 instead of 205.5; at p = 0.90 it is 234.3 instead of 267.9
-  `[ESTIMATE: table 12]`. One operand costs 3% until a drafter passes p = 0.85.
+  `[ESTIMATE: table 12]`. One operand costs 3% until a drafter passes p = 0.85. (Built since for batches: K03
+  streams its weights once for up to 32 rows of several streams, `k03_batch.cu`. A window still has at most 8
+  rows, `WindowLimits::MAX_ROWS`.)
 
 **Published anchors**, with the constant p that reproduces each acceptance length (table 17):
 
@@ -454,9 +461,12 @@ drafts — and from K = 8 the second operand of E-S5.
 **Built since, on the reference backend only** ([V2_SPEC_TREE.md](../V2_SPEC_TREE.md)): the step of a draft
 tree, with the tests a CUDA lowering is held to (§7.5 there), and the drafter of E-S2 in the engine (§7.4).
 The tree step turned out to need less than listed above: no mask in K12, which reads only what K11 selects,
-and no scratch KV region, since the window's rows fit in the arena past the committed context. No gate has
-moved: E-S2 and E-S4 are decided on the device, and E-M2 has been replayed on this repository's text but not
-on emitted transcripts ([V2_LOOKUP_ACCEPTANCE.md](../V2_LOOKUP_ACCEPTANCE.md)).
+and no scratch KV region, since the window's rows fit in the arena past the committed context.
+
+Windows of up to 8 rows run on the device too, over a ring of K + 2 entries (3a718e6), and answered E-S1: K = 2
+stays. The verdicts so far, and the higher bars that E-S4 goes by now, are in
+[V2_LOOKUP_ACCEPTANCE.md](../V2_LOOKUP_ACCEPTANCE.md) §8. E-M2 says GO for windows of 4 rows or more, though no
+grounded transcript has been replayed yet, and E-S2 is still to be run on the device.
 
 *Bytes on the `moe` profile.*
 
@@ -480,6 +490,13 @@ DSA projections, latent projections and router gates keep their formats in every
 | **E-Z3** overlap | the shared-expert, routed-expert and router paths of a MoE block as parallel branches of the graph fill each other's ramps. Programmatic dependent launch already overlaps a kernel's start with its predecessor's end (55.3 → 58.6 tok/s at K = 0). Eager, on two and three streams, the gain was at most 6% of a block and a fork cost 5.5 µs `[MEASURED: M1_NOTES.md §3, §5.2]` | ≥ 10 µs per MoE block: 0.28 ms per step, +1.5% `[ESTIMATE]` | < 4 µs per block: a DRAM-bound sequence does not overlap |
 | **E-Z4** ≤ 300 µs per block | where the bytes allow it (§5) | **G-Z2**: mean block time ≤ 300 µs at K = 0 on one Spark — exact decode ≥ 71 tok/s `[ESTIMATE]`, 359 µs today — and at K ≤ 4 under TP = 2. For K = 2 on one Spark the gate is ≤ 390 µs, the design `[ESTIMATE]`; ≤ 375 µs, which is 10 µs of residual per block above the 364.6 µs floor `[ROOFLINE]`, is reported beside it | — |
 | **E-W** rows at the bound | weight kernels stream as fast for 8 rows as for one | **G-W8**: K03 and K06 over 8 rows at ≥ 200 GB/s, the bar G-D0 sets for one row. **G-W16**: the same over 16 rows in two operands, weights streamed once. Today one row goes through the 4-bit integer tensor core and more rows through the FP16 path, compute-bound near 190 GB/s `[MEASURED: M1_NOTES.md §5.3]`. The one-row bar is itself open: 188.9 GB/s for K03 and 149.0 for K06 in the kernel profile `[MEASURED: M1_NOTES.md §3]` | below 200 GB/s every figure of this ADR for K > 0 is recomputed at the measured rate: 13% to 15% lower at 190 GB/s `[ESTIMATE]` |
+
+**Since then, in the step on the device** ([M2_NOTES.md](../M2_NOTES.md) §2, §5, §6, §9): the engine captures
+graphs of its own and does not drive the parts named in E-Z1. L4 was left out, because the device idles for only
+0.05 ms a step in a replay `[MEASURED]`. E-Z3's overlap is in, as a second stream for the routed experts
+([ADR-013](ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §3): 97.26 → 104.58 tok/s `[MEASURED]`. A window's INT4
+matrices, except the widest, take the 8-bit tensor core and not the FP16 path of E-W: 208.3 GB/s for
+`[18432 × 3072]` at three rows `[MEASURED]`.
 
 *Dense models.*
 
@@ -525,6 +542,9 @@ with the shipped drafter on lossless levers `[ROOFLINE]`.
 - **The main one-Spark track is a drafter, not a kernel.** That is new work outside the engine: a
   feature dump, a trainer and an offline acceptance harness. Its first result is a per-position
   acceptance curve, and that curve decides between one Spark and two before any kernel is written.
+  (There is one of each by now, for a chained three-tap drafter: `sparkplug export-taps`, which still lacks its
+  capture hook, `tools/eagle3_hass_train`, and the replay of
+  [ADR-013](ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §2.7.)
 - Byte levers are re-ranked by what they are worth. L2 cache persistence and dead-unit removal are
   +0.5% each: a day's experiment and a rider on a re-encode, not projects. Union-aware routing has the
   largest bound and the least evidence, so its first step is a census.
@@ -536,7 +556,9 @@ with the shipped drafter on lossless levers `[ROOFLINE]`.
 - Unverified, and each named in an experiment: the occupancy model beyond three rows; acceptance beyond
   the second position; sibling co-routing; the cost of a node inside a graph; multi-row weight kernels
   at the bound; L2 cache persistence on the GB10; the acceptance of sparkplug's own drafter program on
-  the real model (P-12); whether any drafter reaches 0.84 on this model.
+  the real model (P-12); whether any drafter reaches 0.84 on this model. (Measured since: that program's
+  acceptance at K = 2, [M2_NOTES.md](../M2_NOTES.md) §3, its tokens per step up to K = 7, §12 there, and the
+  experts that up to 16 rows of several streams read, [KERNEL_LAB.md](../KERNEL_LAB.md) §3.4.)
 
 ## Adversarial grill-me Q&A
 

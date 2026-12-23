@@ -22,7 +22,7 @@ bandwidth clause of G-D0, which K03 and K06 do not meet in the profile.
 | G-P1 | cold prefill, 5,960 tokens: TTFT ≤ 1.703 s | 1.692–1.698 s (5,961 tokens, 4 runs, 3,520 tok/s) | **pass** |
 | G-P2 | cold prefill, 8,139 tokens: TTFT ≤ 2.325 s | 2.314–2.319 s (8,138 tokens, 4 runs, 3,515 tok/s) | **pass** |
 
-ROADMAP §8 makes the tok/s condition of G-D0 the stop sign for M2; it passes. The bandwidth clause is
+ROADMAP §9 makes the tok/s condition of G-D0 the stop sign for M2; it passes. The bandwidth clause is
 measured with a sync after every launch (§3), which charges each launch its fixed cost; whether it binds
 as written is for the M1 exit review. §7 is the ordered list of what is left.
 
@@ -52,7 +52,8 @@ Every launch goes through `spk_launch` (`kernels/common.cuh`): `cudaLaunchKernel
 stream serialization. A kernel begins with `griddepcontrol.wait` and then releases the next launch, so
 the next grid's launch and prologue overlap this one's tail; decode kernels whose weights do not depend
 on the previous launch build their tables and request their weight lines into L2 before the wait.
-`SPARKPLUG_NO_PDL=1` launches without the attribute.
+`SPARKPLUG_NO_PDL=1` launches without the attribute. Since aff17de some launches never have it, among them
+the expert stages over several rows (`spk_launch_alone`, [M2_NOTES.md](M2_NOTES.md) §7).
 
 Host side: `CudaBackend` (`src/lib.rs`, `src/device.rs`), the `shadow` parity backend (`src/shadow.rs`),
 `HybridArch` scratch planning for the device (`sparkplug-models/src/hybrid.rs`), residency tiers and the
@@ -319,7 +320,8 @@ Measured with standalone prototypes on device memory; these rules explain every 
    stream, 203 µs with the shared matrix on a second stream, 195 µs with the router on a third, and
    214 µs with the fork and join but no overlap: 5.5 µs per fork/join pair, at most 6% gained. Not
    built. The real sequence has more idle bandwidth than the prototype (§3), so the question is open
-   until CUDA graphs (M2) express the same dependency for free.
+   until CUDA graphs (M2) express the same dependency for free. (Built in M2: since dbc4368 a step's
+   routed experts run on a second stream, [M2_NOTES.md](M2_NOTES.md) §9.)
 
 ### 5.3 INT4 through the 4-bit integer tensor core
 
@@ -410,7 +412,7 @@ ncu cannot read the counters here (`ERR_NVGPUCTRPERM`), so what follows is from 
    cannot read the step control block, the slot record or bitmaps, and everything data-dependent is
    decided on the device. STAGING is pinned. `CudaBackend::new_host_visible()` maps every class to
    pinned memory for the shadow harness only.
-4. **P-11.** SPEC §8 words it as "GDP state and KV rows bit-identical between one prefill pass and
+4. **P-11.** SPEC §9 worded it as "GDP state and KV rows bit-identical between one prefill pass and
    repeated decode steps". What holds: K10 is bit-identical to repeated K09 given bit-equal inputs (its
    own kernels, with decode's operations in decode's order; `tests/gdp.rs` at 70 rows), K11 appends through one kernel in both modes, and a prefilled prefix
    continues with the same tokens as decode (`tests/e2e.rs`). What does not hold: whole-model bit
@@ -427,9 +429,12 @@ ncu cannot read the counters here (`ERR_NVGPUCTRPERM`), so what follows is from 
    M0 update); a `hybrid` tier exists. On the reference backend a device tier is refused (exit 4).
 7. **Eager only.** No CUDA graphs yet; `begin_graph`/`end_graph` work (smoke test) but the engine does
    not use them. Stochastic sampling runs on the host from the full logits (`in_graph_stochastic =
-   false`); K14 on the device is greedy and reports NUMERIC_FAULT if asked for more.
+   false`); K14 on the device is greedy and reports NUMERIC_FAULT if asked for more. M2 changed both: the
+   engine replays captured step graphs (9f6d1cd, [M2_NOTES.md](M2_NOTES.md) §5), and K14 draws on the
+   device (5b86c77, §4 there).
 8. **K13** implements the full head only; `SPK_HEAD_SCREEN` and `SPK_HEAD_RESCORE` return
-   `SPK_E_UNSUPPORTED` (M2), so `--no-head-screen` is effectively always on.
+   `SPK_E_UNSUPPORTED` (M2), so `--no-head-screen` is effectively always on. Since 0c38706 the screen
+   runs on the device ([M2_NOTES.md](M2_NOTES.md) §8).
 9. **Device-side requirements beyond the reference**: a logits buffer for the router; the `h` and `y`
    scratch for experts; `records` for K09/K10; the scores scratch for K11 (top-k and append). Limits:
    ≤ 1,024 experts and top-k ≤ 32 (K05, K06); GDP key dimension 8 times a power of two, at most 256,
@@ -443,7 +448,8 @@ ncu cannot read the counters here (`ERR_NVGPUCTRPERM`), so what follows is from 
 10. **Errors the device cannot report.** The reference rejects a route outside the window, a ring
     entry out of range, or a checkpoint without a buffer; on the device these depend on control memory
     the launcher cannot read, so the kernels skip the offending item instead. The engine never
-    produces them; the negative tests of K09 exist for the reference only.
+    produces them; the negative tests of K09 exist for the reference only. (Since 411c82a
+    `tests/gdp_factor.rs` has some for the device.)
 11. **Debugging aids.** `SPARKPLUG_KERNEL_TRACE=1` makes the shim sync after every launch and print time
     per kernel name at exit (host gaps are charged to the next kernel, so the first kernel of a request
     absorbs the load, and K01 the host's sampling of every step). `SPARKPLUG_NO_PDL=1` launches without
@@ -471,7 +477,8 @@ Estimates are from the profile of §3 and the rules of §5.2; none is a promise.
    (§5.7.3, up to the 88 ms of prep), the expert stages overlapped (§5.7.2, 418 ms against a floor of
    about 240), K04 at 35 T MAC/s of the 61 the tensor core gives.
 4. K09 negative tests on the device, NVTX ranges, device-side stochastic sampling (17 ms per step and
-   in the TTFT with `run`'s defaults, §3), the Q2 screen (M2).
+   in the TTFT with `run`'s defaults, §3), the Q2 screen (M2). All but the NVTX ranges are done since
+   (§6, items 7, 8 and 10).
 
 Done since the first version of this list: the K12 rework and the K11 scan (§5.2.5); the expert line
 kernel (§5.2.6); K02, both GDP kernels and the head's check (§5.2.7); the decode items (PDL, prefetches,

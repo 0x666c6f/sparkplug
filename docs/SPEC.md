@@ -1,6 +1,7 @@
 # sparkplug — Master specification
 
-Status: specification for implementation. Date: 2026-12-20. Licence of the project: Apache-2.0.
+Status: the specification that the project was built from, brought up to `main` at `02575bf`: what was built
+otherwise says so where it stands. Date: 2026-12-23. Licence of the project: Apache-2.0.
 Vocabulary: [GLOSSARY.md](GLOSSARY.md). Companion documents: [ARCHITECTURE.md](ARCHITECTURE.md),
 [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md), [CUDA_KERNELS.md](CUDA_KERNELS.md),
 [API_AND_CLI.md](API_AND_CLI.md), [ROADMAP.md](ROADMAP.md), [ADRs/](ADRs/).
@@ -55,8 +56,9 @@ for the GB10 and nothing else, serving one user's requests with multi-slot conti
 16 concurrent requests, default 8) behind a dedicated zero-overhead single-request fast path.
 
 - **A file that is the model.** The **artifact** (`.splug`) stores every tensor in the byte order its
-  kernel reads, aligned for the GB10, memory-mapped and handed to the GPU without a copy
-  ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md)). 31,794,925,568 bytes for the default recipe `[TOOL]`.
+  kernel reads, aligned for the GB10, memory-mapped and handed to the GPU without a copy, or copied into device
+  memory at start: that streams faster and is what `--residency auto` came to choose
+  ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §7.6). 31,794,925,568 bytes for the default recipe `[TOOL]`.
 - **A step that is one graph.** A decode **step** — trunk over the window, LM head, sampling,
   verification, drafting — is a single CUDA Graph whose only host interaction is launching it and reading
   a 512-byte control block ([ARCHITECTURE.md](ARCHITECTURE.md) §9).
@@ -65,7 +67,7 @@ for the GB10 and nothing else, serving one user's requests with multi-slot conti
 - **State shaped for a hybrid model.** Position-indexed KV arenas plus sparse GDP checkpoints on a
   64-token grid give prefix hits to within 63 tokens ([ARCHITECTURE.md](ARCHITECTURE.md) §8).
 - **The interface people already use.** An OpenAI-compatible HTTP server with streaming, reasoning and
-  tool calls, and a four-command CLI ([API_AND_CLI.md](API_AND_CLI.md)).
+  tool calls, and a CLI of six commands ([API_AND_CLI.md](API_AND_CLI.md)).
 - **Same quality by construction.** The same quantized weights as the baseline (W25 routed experts,
   INT4-g32 and MXFP8 trunk), the same router, the same drafter, exact verification — and gates that
   measure it.
@@ -85,8 +87,8 @@ Success is defined by four numbers against the baseline (§10): **decode ≥ 110
 | Memory | 128 GB LPDDR5X unified; `MemTotal` 127,533,224 kB (121.63 GiB); swap 16,777,212 kB | `[SCU:ARCHITECTURE.md:5]`; `[MEASURED: /proc/meminfo]` |
 | Bandwidth | 273 GB/s peak (254.25 GiB/s); 220–230 GB/s sustained in practice — 225 used; 200 conservative | `[SCU:ARCHITECTURE.md:44-45]` |
 | L2 cache | 24 MiB | `[SCU:ARCHITECTURE.md:5]` |
-| SMs | 48 | `[SCU:src/kernels_mxfp4.cuh:619]` (a source comment; not read from the device) |
-| Register file | 65,536 per SM | `[ASSUMPTION]` `[STUDY §1.2]` |
+| SMs | 48 | `[SCU:src/kernels_mxfp4.cuh:619]` (a source comment); read from the device since ([M0_NOTES.md](M0_NOTES.md) §4.2) |
+| Register file | 65,536 per SM | `[ASSUMPTION]` `[STUDY §1.2]`; read from the device since (same place) |
 | CPU | 20 cores; Arm part `0xd87` on CPUs 0–4 and 10–14, `0xd85` on CPUs 5–9 and 15–19 | `[MEASURED: /proc/cpuinfo]` |
 | Pages | 4 KiB base, 2,048 kB huge page size; THP mode `madvise`; `FileHugePages` 694,272 kB | `[MEASURED: /proc/meminfo, /sys/kernel/mm/transparent_hugepage/enabled]` |
 | Storage | ext4 on NVMe, 960 GB, 57% used | `[MEASURED: df -T]` |
@@ -108,7 +110,7 @@ Success is defined by four numbers against the baseline (§10): **decode ≥ 110
 
 Block-by-block layout: [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.2.
 
-### 3.3 The baseline: vLLM W25 v3, commit `f3884eb`
+### 3.3 The baseline: vLLM, commit `f3884eb`
 
 Commit `f3884ebf0fa473e05ad60f027e90107a6da54d44` of `<baseline-vllm-tree>/`; vLLM
 `0.1.dev1+g16916ca8d`; `mistral_common` 2.0.0rc1. Deployment: K = 2 MTP, 44,800-token draft shortlist, Q2
@@ -202,7 +204,8 @@ scheduler; in-graph sampling and verification; roughly 526 launches of purpose-b
 The last row matters: the gate is measured the way the baseline was, tokens ÷ wall time **including
 TTFT** `[STUDY §1.7]`. sparkplug's warm TTFT is one restore and a one-token tail recompute for the
 5,633-token bench prompt (5,633 = 88 × 64 + 1), about one step `[ESTIMATE]`; the baseline recomputes 257
-tokens `[STUDY §4.3]`.
+tokens `[STUDY §4.3]`. (G-D1 has been judged on another prompt of the baseline's suite, the one it sends at
+concurrency 1: 4,961 tokens with the template, [M2_NOTES.md](M2_NOTES.md).)
 
 **Reading.** With no lever, under the practical-bandwidth assumption and x = 0, the design lands *on* the
 gate, not above it. The levers below are therefore part of the plan, not a reserve.
@@ -281,6 +284,11 @@ by a measurement in M0 before kernel work starts.
 
 The milestones are ordered so that each of these is measured as early as it can be
 ([ROADMAP.md](ROADMAP.md)).
+
+**Measured since** ([M2_NOTES.md](M2_NOTES.md) §1, on 6562d82 and a calm host): decode at c1 118.2 tok/s with TTFT,
+with levers L1 and L3 and the routed experts on a second stream; both prefill probes pass, at 1.624 and 2.235 s;
+GSM8K-300 290 correct (on 0c41466). `spark-real-bench` has not been run, and no run of the cold-start gate is
+recorded. A busy host loses G-D1 and both prefill gates.
 
 ---
 
@@ -403,19 +411,22 @@ pool (slots). Text handling sits above the engine; CUDA sits below one small C h
 
 | Crate | One-line responsibility |
 |---|---|
-| `sparkplug-core` | domain types, the six traits, the engine, the reference backend |
+| `sparkplug-core` | domain types, the traits of the seams, the engine, the reference backend |
 | `sparkplug-format` | the `.splug` format: reader, residency tiers, converter, tokenizer table |
-| `sparkplug-cuda` | the build of the 14 `.cu` files, the FFI, the CUDA backend, device state memory |
-| `sparkplug-models` | architecture adapters: `NemoChonkNano`, `TinyFixture` |
+| `sparkplug-cuda` | the build of the `.cu` files, the FFI, the CUDA backend, device state memory |
+| `sparkplug-models` | architecture adapters: `HybridArch` (NemoChonk-Nano, the tiny fixture), `DenseArch` (dense GQA, Muse-Glimmer), `Qwen4Arch` |
 | `sparkplug-server` | OpenAI schema, chat template, reasoning and tool-call parsers, SSE, metrics |
-| `sparkplug-cli` | the `sparkplug` binary: `serve`, `run`, `bench`, `convert`, `doctor` |
+| `sparkplug-cli` | the `sparkplug` binary: `serve`, `run`, `bench`, `convert`, `doctor`, `export-taps` |
+
+These six are the design's. The crates that came with version 2's tracks and with operations are in
+[ARCHITECTURE.md](ARCHITECTURE.md) §2.
 
 ### 6.2 The three seams tests are written at
 
 | | Seam | Interface under test | Adapters |
 |---|---|---|---|
-| **S1** | the engine | submit a request, observe events | CUDA backend + `NemoChonkNano`; reference backend + `TinyFixture` |
-| **S2** | the kernel call | 14 launcher calls | CUDA backend; reference backend |
+| **S1** | the engine | submit a request, observe events | CUDA backend + NemoChonk-Nano; reference backend + the tiny fixtures |
+| **S2** | the kernel call | a launcher call for each of the 14 families, and optional ones ([ARCHITECTURE.md](ARCHITECTURE.md) §3.6) | CUDA backend; reference backend |
 | **S3** | the artifact | bytes of a `.splug` file | memory-mapped file; in-memory image |
 
 S1 is the highest seam and the default place for a test. S2 exists because numerical correctness of a
@@ -429,8 +440,9 @@ reference backend.
 
 ### 6.3 Why these modules are deep
 
-- **Engine**: five methods hide the FIFO, the request state machine, prefill planning, the step loop, MTP
-  bookkeeping, commit and rollback, checkpoint retention and prefix matching.
+- **Engine**: `open`, `submit`, `info`, `health` and `shutdown`, and a few more to look inside, hide the FIFO, the
+  request state machine, prefill planning, the step loop, MTP bookkeeping, commit and rollback, checkpoint retention
+  and prefix matching.
 - **Weight store**: "give me the tensor for this role in this block" hides every offset, alignment,
   checksum, residency tier, mapping and registration call.
 - **Backend**: "enqueue this kernel call" hides CUDA contexts, streams, graphs, registration and every
@@ -449,15 +461,17 @@ Recorded decisions with their rejected alternatives are in the ADRs; this list s
 
 1. Version 1 targets exactly one architecture (NemoChonk-Nano) on exactly one device family (GB10,
    `sm_121a`), behind an architecture trait with a second, tiny adapter so the trait is exercised from day one.
+   (Dense GQA models, Muse-Glimmer and Qwen4 MoE came later. They run on the reference backend only.)
 2. Version 1 is text-only. The vision encoder is not converted, stored or served.
 3. Multi-slot continuous batching: up to `--max-concurrency` requests (default 8, 1 … 16) are active at
    once, one slot each, admitted in arrival order from a bounded FIFO queue; one engine thread runs, per
    tick, one prefill pass, or a few short ones, and then one decode step of every decoding slot. Decode
-   runs a CUDA graph per batch size (B = 1 … 8), with K = 2 for up to three slots and K = 1 for more; a
-   single active request runs the dedicated B = 1 fast path (the full-step graph with K = 2). No
+   runs a CUDA graph per step shape (B = 1 … 16 slots, at most 32 rows). The engine picks K program by program, up
+   to `--mtp-k`, by what pays; with `--k-policy fixed`, and for a request that names it, K is 2 for up to three slots
+   and 1 for more. A single active request runs the dedicated B = 1 fast path. No
    pre-emption or priority ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised).
 4. The host is Rust; CUDA is confined to fourteen kernel families and one runtime shim behind a C
-   interface of 34 functions, and 8 more for the levers and the step-graph scaffold
+   interface of 36 functions, and 8 more for the levers and the step-graph scaffold
    ([ADR-001](ADRs/ADR-001-rust-host-cuda-ffi.md)).
 5. The engine is token-in, token-out; chat templates, parsers and stop strings live in the server crate.
 
@@ -473,15 +487,17 @@ Recorded decisions with their rejected alternatives are in the ADRs; this list s
    calibration.
 9. Dense matrices are stored in tensor-core fragment order in 16-row tiles; W25 and MXFP4 experts in
    their existing proven byte layouts.
-10. Weights are made visible to the GPU through the first workable residency tier, chosen by a start-up
-    probe, with registered zero-copy preferred.
+10. Weights are made visible to the GPU through one of the residency tiers, chosen by a start-up probe. Registered
+    zero-copy was to be preferred; device memory streams 44% faster on the GB10, so `auto` takes that
+    ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §7.6).
 11. The LM head is stored once; rescoring reads it by tile. No second copy.
 
 **Execution**
 
 12. An architecture emits kernel calls into a backend; eager execution, graph capture and the CPU
     reference all consume the same emission.
-13. Decode kernels are weight-stationary for windows of up to 8 rows.
+13. Decode kernels are weight-stationary for windows of up to 8 rows, and for a step program's rows, up to 32 from
+    up to 16 slots.
 14. Dtype placement mirrors the baseline (BF16 activations, FP32 accumulation and gates, FP16 inside the
     W25 path), including the two different clamped-ReLU² roundings.
 15. Prefill is eager, in passes of at most 8,192 rows; routed experts are processed as a single chunk per pass.
@@ -508,11 +524,12 @@ Recorded decisions with their rejected alternatives are in the ADRs; this list s
 25. A prefix hit resumes at the latest checkpoint not beyond the shared prefix; conversations that share
     only a short prefix are forked rather than overwritten.
 26. All memory is allocated at start-up; the serving path does not allocate.
-27. Every slot owns its own GDP state ring; the step control block names its slot (`slot_id`,
-    `slot_of_row[]`) and reaches the batch's `SpkBatchView` (`slot_ids[]`, `batch_size`) through
-    `ctl->batch`; no kernel or FFI entry point assumes slot 0 or B = 1. A cached prefix held by a busy
+27. Every slot owns its own GDP state ring and its own step control block. A step program is given the control
+    blocks and slot records of its entries as arrays, and a row finds its entry's by its index (`entry_rows`,
+    [CUDA_KERNELS.md](CUDA_KERNELS.md) §1.4); no kernel or FFI entry point assumes slot 0 or B = 1. A cached prefix held by a busy
     slot is forked into a free one, so all concurrent slots share one 64-token-grid prefix cache.
-27a. Per-step outputs are read back through a 16 MiB pinned host staging buffer (`SPK_MEM_STAGING`).
+27a. Per-step outputs were to be read back through a 16 MiB pinned host staging buffer (`SPK_MEM_STAGING`). As built
+    the engine copies the control blocks, and the logits where the host samples ([ARCHITECTURE.md](ARCHITECTURE.md) §5.3).
 27b. Converter and verifier streams drop their pages with `posix_fadvise(DONTNEED)`; prefill passes
     default to 8,192 rows (Spark A Track 2).
 
@@ -531,7 +548,8 @@ Recorded decisions with their rejected alternatives are in the ADRs; this list s
     later is in [API_AND_CLI.md](API_AND_CLI.md) §6. Every accepted socket gets `TCP_NODELAY` (default on), so SSE
     token events are not held back by Nagle's algorithm.
 29. Prompt rendering reproduces `mistral_common` v15 exactly; a golden corpus is the arbiter.
-30. Reasoning and tool calls are parsed from token ids by a five-state machine.
+30. Reasoning and tool calls are parsed from token ids by a small state machine
+    ([API_AND_CLI.md](API_AND_CLI.md) §6.5).
 31. Forced tool choice is implemented by prompt prefix. `response_format` and the arguments of strict tools are
     held to their schema by constrained decoding, which was out of scope for version 1
     ([V2_GRAMMAR_CONSTRAINED.md](V2_GRAMMAR_CONSTRAINED.md)).
@@ -593,14 +611,14 @@ Plan, verification seams and effort: [ROADMAP.md](ROADMAP.md).
 | CV-6 | S3 | determinism: two conversions are byte-identical; an interrupted one leaves no valid file | no |
 | T-TOK | server | golden corpus: rendered token ids equal `mistral_common`'s for every case | no |
 | E-1…E-8 | S1 | invariants I1–I8 of the request state machine, including cancellation at every state | no |
-| B-1…B-6 | S1 | multi-slot batching: interleaved requests equal isolated runs, admission bounded by slots, `max_concurrency = 1` is strict FIFO, prefix fork from a busy slot, slot id in the control block, batch size and mode recorded | no |
-| S-1…S-9 | S1 | scheduling at c4, c8 and c16: one short prefill pass at most between two tokens of a stream, or short prompts that share its time, full passes when nobody waits, turns that neither hold a short prompt up nor starve a long one, bursts and closed loops of slots + queue never refused, mixed traffic with cancellations equal to isolated runs | no |
-| T-1…T-5 | S1 | telemetry: mode / `mean_a` / ITL per request, cache outcomes split TTFT, JSONL flight record, sub-ms Prometheus buckets, off switch | no |
+| B-1…B-17 | S1 | multi-slot batching: interleaved requests equal isolated runs, admission bounded by slots, `max_concurrency = 1` is strict FIFO, prefix fork from a busy slot, slot id in the control block, batch size and mode recorded; step programs that slots share: each gets the tokens it gets alone at K = 0, 1 and 2, whichever site samples, with its own fallbacks and its own number of drafts, and when another entry is cancelled | no |
+| S-1…S-13 | S1 | scheduling at c4, c8 and c16: one short prefill pass at most between two tokens of a stream, or short prompts that share its time, full passes when nobody waits, turns that neither hold a short prompt up nor starve a long one, bursts and closed loops of slots + queue never refused, mixed traffic with cancellations equal to isolated runs, sixteen streams that step together, a document that several requests share read once, a client that stops reading holding nobody up | no |
+| T-1…T-11 | S1 | telemetry: mode / `mean_a` / ITL per request, cache outcomes split TTFT, JSONL flight record, sub-ms Prometheus buckets, off switch; steps counted by K, source of the drafts and slots in the tick; a first and a last span for every request, also for one that never ran; totals that move while requests run | no |
 | E-9 | S1 | prefix cache: restore point, tail recompute, fork vs in-place, eviction order, budget | no |
 | E-10 | S1 | resumed generation is token-identical to uninterrupted generation | no (and yes, repeated on GPU) |
 | KP-01…KP-14 | S2 | kernel parity of each family against the reference backend ([CUDA_KERNELS.md](CUDA_KERNELS.md) §6.1), on the tiny fixture and on real tensors | yes |
 | P-10 | S1 | model parity: exact-decode logits against baseline dumps, teacher-forced | yes |
-| P-11 | S2 | prefill ≡ decode: GDP state and KV rows bit-identical between one prefill pass and repeated decode steps, read at kernel level: given bit-equal inputs (decision of 2026-12-21, [M1_NOTES.md](M1_NOTES.md) §6.4) | yes |
+| P-11 | S2 | prefill ≡ decode: GDP state and KV rows bit-identical between one prefill pass and repeated decode steps, read at kernel level: given bit-equal inputs (decision of 2026-12-21, [M1_NOTES.md](M1_NOTES.md) §6, item 4) | yes |
 | P-12 | S1 | drafter parity: drafter hidden vectors and draft tokens against baseline dumps (pins the MTP norm pairing and the eagle input pairing) | yes |
 | P-13 | S1 | Q2 screen audit: emitted tokens with the screen equal those with the full head over a long run | yes |
 | A-1…A-n | HTTP | every row of the request table, every error code, SSE framing, parser state machine, stop strings, tool choice | no |
@@ -677,9 +695,9 @@ G-Q1 and G-Q2 still pass with it.
 | Out of scope for version 1 | Note |
 |---|---|
 | Pre-emption, priorities, per-tenant fairness; more than 16 concurrent requests | multi-slot continuous batching up to 16 is in scope ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised) |
-| Tensor parallelism across two GB10s, a persistent SSD prefix cache, EXL3 quantization | version 2 tracks ([ROADMAP.md](ROADMAP.md) §11) |
+| Tensor parallelism across two GB10s, a persistent SSD prefix cache, EXL3 quantization | version 2 tracks ([ROADMAP.md](ROADMAP.md) §11); the SSD prefix cache is there since, off by default (`--ssd-cache DIR`, [ADR-008](ADRs/ADR-008-ssd-prefix-cache.md)) |
 | Any device other than the GB10; multi-GPU; CPU inference as a serving path | the reference backend is a test oracle only |
-| Architectures other than NemoChonk-Nano | the trait and a tiny second adapter exist; Qwen3-MoE and Llama are version 2 |
+| Architectures other than NemoChonk-Nano | the trait and a tiny second adapter were version 1's. Dense GQA models, Muse-Glimmer and Qwen4 MoE have programs since, on the reference backend only ([ADR-011](ADRs/ADR-011-dual-runtime-profiles-moe-dense.md), [ADR-014](ADRs/ADR-014-muse-qwen4.md)) |
 | Vision and audio input | 3,339.2 MB of vision encoder are not converted `[STUDY §2.1]` |
 | `/v1/embeddings`, Anthropic `/v1/messages` | some of `validate.py`'s 13 checks target the latter. `/v1/completions`, `/v1/responses` and the tokenizer's endpoints were out of scope too, and are there since W6 |
 | Grammar-constrained decoding: `response_format` JSON modes, guaranteed-valid tool arguments | there since W7 ([V2_GRAMMAR_CONSTRAINED.md](V2_GRAMMAR_CONSTRAINED.md)); keywords such as `pattern` are refused |
@@ -715,6 +733,10 @@ G-Q1 and G-Q2 still pass with it.
 | **R-13** | Graph capture cost or limits | 526 nodes per graph; capture time is in the cold-start budget and unmeasured | only the default graph is captured at start; measured in M2 | M2 |
 | **R-14** | The baseline's acceptance figures disagree | 57.14% (step model), 55.66% (sweep), 52.71% (live) `[STUDY §1.7, §3.2]` | every throughput number is reported with its acceptance rate; §4 shows all three | M2 |
 
+What became of those that are decided: R-1, the tiers all load, and device memory was chosen because it streams
+faster ([M0_NOTES.md](M0_NOTES.md) §4.2); R-2 and R-3, the gates pass on a calm host (§4.10); R-8, the probe reads both
+numbers, and they are the assumed ones. R-6 is open: there are no three runs of the baseline.
+
 ### 12.2 Open questions for the maintainer
 
 | | Question | Default taken |
@@ -738,6 +760,11 @@ SM count (M1); whether checkpoint MXFP8 weights are on the E4M3 grid (M0, measur
 block-scaled tensor-core instructions on `sm_121a` (M1, optional); sequential GDP scan rate (M1);
 top-2,048 selection cost at 524,288 positions (M3).
 
+The answers so far: device attributes, registration, populate and register times are in
+[M0_NOTES.md](M0_NOTES.md) §4.2, those about kernels and launches in [CUDA_KERNELS.md](CUDA_KERNELS.md) §8. Whether a
+checkpoint tensor is on the E4M3 grid is recorded for each in the artifact (`LOSSLESS_FROM_SOURCE`,
+[WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §6.4).
+
 ---
 
 ## 13. Further notes
@@ -755,12 +782,13 @@ top-2,048 selection cost at 524,288 positions (M3).
   standard-library-only scripts that read SafeTensors headers, `params.json`, `tekken.json` and 1,856
   bytes of the W25 file. They are the source of every `[TOOL]` number and the reference for the
   converter's layout planner.
-- **What was not done while writing this.** No GPU command was run, no server was started or stopped, no
-  file outside the project directory was modified, nothing was pushed. Consequently every statement
-  about GB10 runtime behaviour is tagged `[UNVERIFIED]` or `[ASSUMPTION]`, and no sparkplug performance
-  number is a measurement.
+- **What was not done while writing this.** For the text as first written no GPU command was run, no server was
+  started or stopped, no file outside the project directory was modified, nothing was pushed. Consequently its
+  statements about GB10 runtime behaviour are tagged `[UNVERIFIED]` or `[ASSUMPTION]`, and its sparkplug performance
+  numbers are not measurements. What has been measured since is marked as such (§4.10).
 - **Relationship to the study.** The study optimises inside vLLM and reaches a projected 101–104 tok/s;
   this project takes the same byte accounting and removes the host around it. Where the two disagree on a
   number, the study's is the measurement and this document's is the estimate.
 - **Names.** The project is `sparkplug`; the artifact extension is `.splug`; the binary is `sparkplug`;
-  crates are prefixed `sparkplug-`; kernel families are K01–K14; metrics are prefixed `sparkplug_`.
+  crates are prefixed `sparkplug-`; kernel families are K01–K14
+  (K15–K19 came with the later architectures, on the reference backend); metrics are prefixed `sparkplug_`.

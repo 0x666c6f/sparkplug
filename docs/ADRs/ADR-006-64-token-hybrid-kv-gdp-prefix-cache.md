@@ -60,8 +60,8 @@ a previous one.
 - **Correctness rests on one invariant**: a checkpoint at `P` equals the GDP state after exactly tokens
   `[0, P)`. It holds because sparkplug's GDP prefill performs the same operations as its decode
   ([CUDA_KERNELS.md](../CUDA_KERNELS.md) K10), so a checkpoint is valid whichever path produced it.
-- **Generality.** An architecture without recurrent state reports a grid of 1 and no checkpoint bytes;
-  the same code is then plain KV-prefix reuse.
+- **Generality.** An architecture without recurrent state reports no checkpoint bytes (`recurrent_bytes` = 0)
+  and resumes at any position; the same code is then plain KV-prefix reuse.
 
 ## Consequences
 
@@ -217,8 +217,8 @@ size to begin with is then 4 GiB: it saves nine tenths of the recompute of 24 co
   does every other byte that is held. A run of the tests takes 300 histories, `SPARKPLUG_TREE_HISTORIES` as
   many as wanted.
 - **The policy** against a naive version of it that recomputes every worth from scratch, down to the last bit.
-- **Through the engine** (`models/tests/prefix_tree.rs`): what comes back from the tier is, byte for byte,
-  the state of a run that never stopped.
+- **Through the engine** (`crates/sparkplug-models/tests/prefix_tree.rs`): what comes back from the tier is, byte for
+  byte, the state of a run that never stopped.
 
 ### Consequences
 

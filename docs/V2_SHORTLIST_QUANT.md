@@ -23,7 +23,7 @@ Three notes on names, because the task statement behind this work and the reposi
 - The task names the model "Mistral-5-Nano-95B". The repository calls it **NemoChonk-Nano**
   ([GLOSSARY.md](GLOSSARY.md)); this page does too.
 - The task names a vocabulary of "~131k" tokens. The LM head of NemoChonk-Nano has **262,144 vocabulary
-  rows** of 3,072 weights ([SPEC.md](SPEC.md) §2); 131,072 is its default context limit. Head figures are
+  rows** of 3,072 weights ([SPEC.md](SPEC.md) §3.2); 131,072 is its default context limit. Head figures are
   given for both: 262,144 rows is the model, 131,072 rows is the task statement.
 - [GLOSSARY.md](GLOSSARY.md) keeps *shortlist* for the fixed token list of the draft head and *draft* for
   the MTP drafter, and has no "layer". So stage 1 is the **screen**, the rows of one step are the
@@ -36,7 +36,7 @@ Three notes on names, because the task statement behind this work and the reposi
 |---|---|---|
 | A two-stage LM head with a certificate: screens with proven radii, exact rescore, proof of the argmax and of the sampled token, full-vocabulary fallback | `crates/sparkplug-shortlist` (new) | 48 unit tests, 3 integration tests, `benches/shortlist.rs` |
 | A GB10 estimator for an LM head: FP16, INT8, INT4-g32, today's K13, two-stage | `sparkplug_shortlist::estimator` | tests against [SPEC.md](SPEC.md) §4.2 and §4.3 |
-| Hybrid recipes: a quarter-bit ladder from 1.5 bits up, a knapsack allocator with a bound, a step simulation for one and two Sparks | `sparkplug_exl3::recipe`, split records in `matrix.rs`, TP = 2 in `budget.rs` | 45 tests, `benches/recipes.rs` |
+| Hybrid recipes: a quarter-bit ladder from 1.5 bits up, a knapsack allocator with a bound, a step simulation for one and two Sparks | `sparkplug_exl3::recipe`, split records in `matrix.rs`, TP = 2 in `budget.rs` | 65 unit tests, 4 integration tests, `benches/recipes.rs` |
 
 **The two-stage head** (§2).
 
@@ -643,8 +643,10 @@ W25 artifact reproduces worse (`w2_mean_cos` 0.97841 against 0.99125, ADR-010 G-
 under the table at every rate. The recipe at the bytes of 2.0 bits is the same on the measured ladder as
 on the table (§3.4).
 
-Two things the 1.75 rung needs that ADR-010 does not have: the rate `h` = 3, which the crate measures
-(8.70 dB) but the ADR's family `h ∈ {4 … 8}` leaves out, and a record header that names two rates.
+Two things the 1.75 rung needs that ADR-010 did not have: the rate `h` = 3, which the crate measures
+(8.70 dB) but the ADR's family `h ∈ {4 … 8}` leaves out, and a record header that names two rates. The
+second is there since aff3763: the directory of the tensor `TRELLIS_T16` names the rates of `W1` and `W2`
+for every record, `h` = 3 included (ADR-010, "The tensor").
 
 ### 3.2 The allocation
 
@@ -775,9 +777,9 @@ real routes within a context are correlated and the spread is probably wider.
   per recipe, and a hybrid adds recipes to gate.
 - **Routes are assumed**: 22.18 distinct routed experts per MoE block and step from
   [SPEC.md](SPEC.md) §4.2, uniform or Zipf within a block.
-- **`h` = 3 and split records are not in ADR-010.** Both are measured by the prototype; neither has a
-  kernel, and G-E0 (decode at ≥ 200 GB/s) has to hold for a kernel that switches rate between `W1` and
-  `W2`.
+- **`h` = 3 is not in ADR-010's family**; split records are in its tensor since aff3763. Both are measured
+  by the prototype; neither has a kernel, and G-E0 (decode at ≥ 200 GB/s) has to hold for a kernel that
+  switches rate between `W1` and `W2`.
 - **Projections are bounds.** `[ROOFLINE]` figures assume the streaming bound; `[ESTIMATE]` figures add
   ADR-009's assumed exchange cost.
 

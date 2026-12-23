@@ -73,13 +73,13 @@ decided on the way in §3.4 and §3.5, what is missing at the end of §4.
   recently used *idle* slot whole. Anything else is dropped and counted (`PoolStats::checkpoints_dropped`).
 - **Prefill.** `StatePool::prefill_pass_rows` (new, with a default) lets the pool end a pass early, so
   that a pass never crosses more checkpoints it must keep than there are staging records
-  (`MAX_PASS_CHECKPOINTS` = 4). The engine plans its passes with it (`engine::prefill::passes_with`).
+  (`MAX_PASS_CHECKPOINTS` = 4). The engine plans its passes with it (`engine::prefill::pass_rows`).
   With the defaults (8,192-row passes, anchors every 4,096) no pass is ever cut.
 - **Policies.** `use_only` restores and stores nothing; `bypass` starts cold, stores nothing, and leaves
   its slot first in line for reuse.
 - **No recurrent state.** With `recurrent_bytes == 0` there is no grid: a prefix resumes at any position
-  with the same matching rules (SPEC user story 69). Only a pool-level test covers this — no architecture
-  without recurrent state exists to run at seam S1.
+  with the same matching rules (SPEC user story 69). At first only a pool-level test covered this. Since the dense
+  profile (ADR-011) `the_prefix_cache_resumes_a_dense_slot` runs it at seam S1 (`sparkplug-models/tests/dense.rs`).
 
 New knobs: `HostStatePool::with_policy(anchor_interval, fork_threshold)` (defaults 4,096 and 0.5).
 `PoolConfig` is unchanged, so no caller had to change.
@@ -89,10 +89,11 @@ New counters in `PoolStats`: `tail_checkpoints`, `turn_checkpoints`, `anchor_che
 
 **Tests.** E-9 and E-10 run the real engine on the tiny fixture and the reference backend. Every request
 of every scenario is compared, token for token, with a second rig that only ever runs cold (E-10), and
-has its prefill rows counted at the kernel seam: exactly `prompt.len − cached_tokens`. Every checkpoint
-left at the end of a scenario is compared byte for byte with the state a cold prefill of its history
-leaves (I7). The scenarios: a growing conversation (G-K1: every turn resumes at `floor64` of what the
-previous turn left), restore-point edge cases, shared system prompts over three slots with fork, in-place
+has its prefill rows counted at the kernel seam: exactly `prompt.len − 1 − cached_tokens`, since the first
+step reads the last token (c4dafdd). Every checkpoint left at the end of a scenario is compared byte for byte
+with the state a cold prefill of its history leaves (I7). The scenarios: a growing conversation (G-K1: every
+turn resumes at `floor64` of what the previous turn left, or later), restore-point edge cases, shared system
+prompts over three slots with fork, in-place
 continuation, regeneration and LRU reuse, `fork_threshold`, retention of each kind and what each kind
 restores, a long prefill with anchors every 64 tokens, eviction under a six-record budget, three
 requests running at once from one cached prefix, interruption at seven points relative to the grid
@@ -111,7 +112,7 @@ fingerprint states through the same protocol and pin the exact eviction order.
 | `stop` | stop strings on content text, holding back only what could still begin a match |
 | `chat` | `POST /v1/chat/completions`: one `Run` per request (engine events in, pieces out, accounting), the JSON body of §6.2 and the SSE stream of §6.3 built from it |
 | `errors`, `json`, `metrics` | the §6.9 table; compact JSON with the key order of §6.2–§6.3; `/metrics` (§6.8) |
-| `lib` | routing, bearer authentication (constant-time compare), `/healthz` and `/health`, `/v1/models`, `TCP_NODELAY` on every accepted socket |
+| `lib` | routing, bearer authentication (constant-time compare), `/healthz` and `/health`, `/v1/models`, `TCP_NODELAY` on every accepted socket (now in `conn`) |
 
 `AppState::new(engine, tokenizer, cfg)` takes the artifact's tokenizer (the server now renders and
 parses itself). `AppState::with_source` puts any `TokenSource` behind the same HTTP layer: the
@@ -133,9 +134,9 @@ Every chat request that reaches the engine leaves **one** event of target `spark
 (INFO), or `outcome` (`rejected`, `failed`, `cancelled`), `code` and `completion_tokens` (WARN; a client
 disconnect is INFO). A request refused by validation (400) gets its answer and no event.
 
-`/metrics` carries every series of §6.8 except the seven the CPU build has nothing to report for
+`/metrics` carried every series of §6.8 except the seven the CPU build had nothing to report for, and has those since
 (§4); `tests/http.rs` asserts each present series is declared once with HELP and TYPE, the labels of the
-contract, and that the absent ones stay absent rather than being faked. New on this branch:
+contract, and that the ones only `sparkplug serve` sets stay absent rather than being faked. New on this branch:
 `requests_total{outcome}` with the six outcomes of the contract (the HTTP layer counts them; M0's
 `completed` is gone), `checkpoints{kind}` by tail / turn / anchor, `tool_call_invalid_json_total`,
 `request_seconds`, `decode_tokens_per_second`, `prefill_tokens_per_second`, and
@@ -157,8 +158,8 @@ leave, keep-alives, the queue, metrics and the log are the same for all of them,
 
 **Several choices, one evaluation of the prompt.** The first choice of a prompt goes to the engine alone.
 When its first token is there, the state of the prompt is in its slot, and the other choices go on from a
-copy of that: each recomputes at most the 64 tokens behind the last checkpoint. The engine needs nothing
-new for this; to it, each choice is a request that finds its prompt in the cache. A request never has more
+copy of that: each recomputes at most the 64 tokens behind the last checkpoint (one, since c4dafdd). The engine
+needs nothing new for this; to it, each choice is a request that finds its prompt in the cache. A request never has more
 generations in the engine than the engine runs side by side (`--max-concurrency`). The rest wait in the
 server, so that `n: 128` cannot fill the queue for everybody else.
 
@@ -175,7 +176,7 @@ because that is part of the stream. Without a `format` everything is as before.
 **`prediction`** is checked, turned into tokens and handed to `TokenSource::submit_predicted`. The engine
 tells it to the host drafter it lends the request (`HostDrafter::predict`), if it was opened with one.
 
-Tests: `tests/{completions,responses}.rs`; A29, A50–A58, A60, A61 and A70–A75 in `tests/chat.rs`;
+Tests: `tests/{completions,responses}.rs`; A29, A50–A58, A60–A63 and A70–A75 in `tests/chat.rs`;
 `tests/http.rs` for `/v1/models/{id}`, the tokenizer's endpoints and the 405; answers of the two formats, and
 what the references read in them, in `tests/common/answers`.
 
@@ -183,12 +184,12 @@ what the references read in them, in `tests/common/answers`.
 
 ### 3.1 Prefix cache
 
-1. **The slot with the largest restore point, not the largest `H`.** ARCHITECTURE.md §8.3 step 2 chooses
-   the slot with the longest common prefix. A slot can share more and still offer less (its checkpoints
+1. **The slot with the largest restore point, not the largest `H`.** ARCHITECTURE.md §8.3 step 2 chose
+   the slot with the longest common prefix until 302828f. A slot can share more and still offer less (its checkpoints
    inside the shared part were evicted), so the pool ranks by the restore point, which is what the
    request pays for. With intact checkpoints the two rules pick the same slot. (`state::Match::rank`.)
 
-2. **In place only if the prompt contains the conversation's first prompt.** The architecture's rule is
+2. **In place only if the prompt contains the conversation's first prompt.** The architecture's rule was
    `H ≥ fork_threshold × slot.len`. Alone, it rewinds a conversation whenever a *different* conversation
    shares a system prompt longer than half of it — two short conversations behind one large system prompt
    would rewind each other on every turn, which is what SPEC user story 35 asks not to happen. Each slot
@@ -217,8 +218,10 @@ what the references read in them, in `tests/common/answers`.
 
 6. **Turn checkpoints of a prompt that ends on the grid.** A repeat of a prompt of length `L` can resume
    no higher than `L − 1`. When `L` is a multiple of 64 the pool therefore also keeps `L − 64` as a turn
-   checkpoint, and such a repeat recomputes 64 tokens. G-K1's bound (≤ 63 + tokens added) is stated for a
-   conversation that grows, where at least one token is added; it holds there.
+   checkpoint, and such a repeat recomputed 64 tokens. G-K1's bound (≤ 63 + tokens added) is stated for a
+   conversation that grows, where at least one token is added; it holds there. Since c4dafdd the state at `L − 1`
+   is kept as well, off the grid, so a repeat of any prompt recomputes its last token alone, in its first step
+   ([ADR-006](ADRs/ADR-006-64-token-hybrid-kv-gdp-prefix-cache.md)).
 
 7. **A regeneration is a turn.** `turn_keep` counts storing requests on a slot. Regenerating the last
    turn eight times expires the first turn's checkpoint.
@@ -261,7 +264,8 @@ what the references read in them, in `tests/common/answers`.
     had ruled out (`-inf`) is reported as `-9999.0`, as OpenAI does. In a stream the entries travel with
     the chunk of the step that produced them; those of tokens that produced no text (the EOS) with the
     final chunk.
-14. **Outcomes.** `rejected` counts admission refusals (queue full, not accepting) only. A request the
+14. **Outcomes.** `rejected` counts admission refusals (queue or memory full, not accepting), a client that leaves
+    while it waits for a place, and an answer that cannot go on (item 52). A request the
     engine cancels while draining answers 503 `shutting_down` and counts as `cancelled`.
     `Rejected::Invalid` from the engine maps to 400 `invalid_value` without `param`.
 15. **Context check.** A prompt fits if one generated token fits after it (`prompt + 1 ≤ max_context`),
@@ -416,9 +420,10 @@ the decisions a client meets:
   both backends, but the CUDA path was not run here: the device suite
   (`cargo test --release -p sparkplug-cuda --features cuda`, M1_NOTES.md §2) has to be re-run on this
   branch, and the E-10 scenarios repeated on the device.
-- **The `/metrics` audit against the GPU build** (item 6). The release dashboards are not written.
-- **`/healthz` while `Starting`** answers `{"status":"starting"}` without the `stage` of §6.7. No client of
-  `sparkplug serve` sees either: it binds its port once the engine is open.
+- **The `/metrics` audit against the GPU build** (item 6). A Grafana dashboard and alert rules are in
+  `deploy/observability` since 4aeb2c7.
+- **`/healthz` while `Starting`** answers `{"status":"starting"}` without a `stage`. No client of
+  `sparkplug serve` sees either: it takes its port before the model is read and listens once the engine is open.
 - **SSE gap and per-step chunks on the device** (§6.3): `sse_event_gap_seconds` is fed and tested on the
   reference backend only.
 
@@ -433,7 +438,7 @@ Done since, and once on this list:
 
 - **JSON output and `strict` tools** (W7): §3.6.
 - **Warm TTFT on the device** (ROADMAP item 4 quotes Spark A Track 1: repeat TTFT 369 → 234 ms): 40.1 ms p50
-  at c1 through HTTP, on 2762403 ([M2_NOTES.md](M2_NOTES.md) §10).
+  at c1 through HTTP, on 2762403 ([M2_NOTES.md](M2_NOTES.md) §10 at 537703c).
 - **`--shutdown-grace`** is applied (ab4ebb9). After the first signal the active requests get that long to
   finish and are then cancelled; connections still open 2 s later are dropped. A second signal exits at
   once (`sparkplug-cli/src/serve.rs`, `tests/lifecycle.rs`).

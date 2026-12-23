@@ -13,7 +13,7 @@ drafts are kept.
 Tags: `[MEASURED-CPU]` is the CPU of a GB10; `[MEASURED: file]` is a measurement of the GB10 that the file describes;
 `[ROOFLINE]` is bytes ÷ 233 GB/s with no launch term; `[ESTIMATE: how]`; `[TEST]` is asserted by a test of this repository;
 `[HF]` is read from a public file of a release. Byte counts without a tag are sums over shapes, and the tests of §7 assert the
-totals.
+totals. Paths that begin with `core/` or `models/` are in `crates/sparkplug-core` and `crates/sparkplug-models`.
 
 ## 1. The releases, and what an artifact takes from them
 
@@ -238,7 +238,7 @@ They are a function of the matrix alone, and cut as `k03_batch.cu` cuts them, in
 - **These are 1,152 to 1,536 warps, and it takes some 1,500 to 2,300 to reach 233 GB/s** (M1_NOTES §5.2). So a warp has to ask L2
   for its lines ahead, as `k_linear_u4_batch` does with 1,152.
 - **With one range there is nothing to add up.** The warp applies the epilogue itself, and the launch needs neither scratch nor
-  `k_linear_parts`. For the head it has to be so: its sums are 6.5 MB at 8 rows, and `SPK_LINEAR_PARTS_BYTES` is 3.5 MB.
+  `k_linear_parts`. For the head it has to be so: its sums are 6.5 MB at 8 rows, and `SPK_LINEAR_PARTS_BYTES` is 4.7 MB.
 
 A layer reads 249,520,128 B in six launches, and a step 312 of them and the head.
 
@@ -295,7 +295,7 @@ weights. These are their numbers and their order of operations. All sums are FP3
 Bounds: `rel ≤ 1e-5` before the store for the first three, as K02 and K16; `linear_gate` as §3.1.
 
 **`centered_norm` is K02 and one addition:** in `resid_store` of `k02_resid_norm.cu`, `__fadd_rn(1.0f, bf16_half(weight[n], i))`
-in the place of the weight. In the C ABI a bit of `ops` can ask for it: 64 is the first that is free, after `SPK_RN_SUM`. The
+in the place of the weight. In the C ABI a bit of `ops` can ask for it: 128 is the first that is free, after `SPK_RN_TAP`. The
 four norms of a layer need it: the release has their weights around zero, and its code adds the one in FP32. For K02 as it is,
 the artifact would hold `bf16(1 + w)`, which is up to 2⁻⁸ off. In the released code, run in FP32 with random weights (12 layers
 of 1,024), that alone moves the scores by 8.6 to 10.3% of their spread, a KL divergence of 0.03 to 0.04 `[MEASURED-CPU]`. The
@@ -448,8 +448,8 @@ For a prompt it is 289,669,120 multiply-adds per token, 1.2% of the model's, and
 
 - **Ask for `K` = 7,** with `--mtp-k 7 --k-policy fixed` (§9, 4). The default is 2 at most. Several streams get all 7 each: a
   fixed `K` is cut by the slots of a step program, and a dense program has one.
-- **Read `Timings.mean_a`,** the drafts kept per step, or count the tokens of each `Event::Tokens`. The acceptance by position
-  is `sparkplug_mtp_accepted_total` over `sparkplug_mtp_drafted_total` on `/metrics`.
+- **Read `Timings.mean_a`,** the drafts kept per step plus one, or count the tokens of each `Event::Tokens`. The acceptance
+  by position is `sparkplug_mtp_accepted_total` over `sparkplug_mtp_drafted_total` on `/metrics`.
 - **Three runs on the released weights,** the same prompts in each, greedy: (a) this engine at `K` = 7; (b) the released code
   (`z-lab/dflash`) with `block_size` 8; (c) the released code with 16. (a) against (b) shows whether this port drafts as well
   as the original. (b) against (c) shows what the shorter block costs, and so whether longer steps are worth building

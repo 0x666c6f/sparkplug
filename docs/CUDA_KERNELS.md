@@ -1,22 +1,26 @@
 # sparkplug — CUDA kernel inventory for `sm_121a`
 
-Status: specification, implementation-ready. Date: 2026-12-20.
+Status: as built on `main` at `02575bf`: the design, with paragraphs marked "As built" where the kernels differ
+from it. Date: 2026-12-23.
 Vocabulary: [GLOSSARY.md](GLOSSARY.md). Byte layouts: [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md). How the
 host drives these kernels: [ARCHITECTURE.md](ARCHITECTURE.md) §5–§8. Source tags (`[STUDY §n]`,
 `[WT:path]`, `[SCU:path]`, `[CKPT]`, `[TOOL]`, `[ESTIMATE]`, `[ASSUMPTION]`, `[UNVERIFIED]`) are defined
 in [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §0.
 
-**Exact count: 14 kernel families (K01–K14) = 14 `.cu` files = 14 launchers, containing 30 `__global__`
-entry points.**
+**The design: 14 kernel families (K01–K14), a `.cu` file and a launcher for each, 30 `__global__` entry points.
+As built: 21 `.cu` files, 61 `__global__` kernels and 16 launchers (`spk_k_*`), one for each family and two for
+the EAGLE-3 drafter.** The entry points in the tables of §2 and §3 are the design's; §2 also names the kernels
+that do their work.
 
-**As built (M1).** The 14 families and 14 launchers exist; they live in 10 files with 23 `__global__`
-entry points (families that share operand decode share a file and templates), plus the residency
-probe's `stream.cu`. Paragraphs marked "As built (M1)" below record where the implementation differs
-from this design and what was measured; the full account is [M1_NOTES.md](M1_NOTES.md).
+**As built (M1).** The 14 launchers were first built in 10 files with 23 `__global__` entry points (families
+that share operand decode share a file and templates), plus the residency probe's `stream.cu`. Paragraphs marked
+"As built (M1)" below record where that implementation differs from this design and what was measured; the
+full account is [M1_NOTES.md](M1_NOTES.md).
 
-**As built (M2).** Three families have grown files of their own: K03 for the rows of several slots
-(`k03_batch.cu`), K09's decode step (`k09_decode.cu`, apart from the prefill kernels in `k10_prefill.cu`)
-and K13's Q2 screen (`k13_screen.cu`). The draft head's screen is `l1_draft_screen.cu`. `stream.cu` also
+**As built (M2).** Families have grown files of their own since: K03 and K06 for the rows of several slots
+(`k03_batch.cu`, `k06_batch.cu`), K07 for its ring (`k07_ring.cu`), K08 for packed scales (`k08_s2.cu`), K09 for
+the decode step (`k09_decode.cu`, apart from the prefill kernels in `k10_prefill.cu`) and K13 for the Q2 screen
+(`k13_screen.cu`). The draft head's screen is `l1_draft_screen.cu`. `stream.cu` also
 holds the kernel that computes the CRC32C of device memory (`spk_rt_crc32c`), with which the loader checks
 its device copies of the weights against the artifact's checksums. Paragraphs marked "As built (M2 …)"
 describe the step as it runs; its measurements are in [M2_NOTES.md](M2_NOTES.md).
@@ -57,11 +61,13 @@ operands) works on `sm_121a` and is used by K03.
    of the window (at most 8) in the same pass. This is why K = 2 costs the dense trunk once, not three times,
    and why a batch of B slots costs the weights once per launch, not B times.
 8. **Slot-indexed state.** Per-row state — KV rows, indexer keys, GDP ring entries, positions — is
-   addressed through the row's slot (`slot_of_row[]`, the slot's `SpkSlotView`); weights and scratch are
-   shared by all rows. Slot ids and the batch size are *data* in the batch view, never baked into a graph.
-9. **NVTX ranges.** Every launcher opens an NVTX range named after its family and layer (`K03.L17`) when
-   compiled with NVTX (always, in release builds); with no profiler attached an NVTX call is a branch on a
-   null callback, so the cost is nil `[ASSUMPTION, to be checked by the M1 step trace]`.
+   addressed through the control block and the slot record (`SpkSlotView`) of the row's entry (§1.4); weights and
+   scratch are shared by all rows. Slot ids are *data*, never baked into a graph. The number of entries belongs to
+   the step shape, and every shape has a graph of its own.
+9. **NVTX ranges (not built).** Every launcher was to open an NVTX range named after its family and layer
+   (`K03.L17`) when compiled with NVTX (always, in release builds); with no profiler attached an NVTX call is a
+   branch on a null callback. No launcher does; `SPARKPLUG_KERNEL_TRACE=1` gives the time of every kernel by name
+   ([ARCHITECTURE.md](ARCHITECTURE.md) §10).
 4. **Dtype placement mirrors the baseline** so that parity differences come only from summation order and
    tensor-core operand conversion: residual streams and inter-kernel activations are BF16; accumulation is
    FP32; router logits, GDP gates and recurrent state, attention scores and LM-head logits are FP32
@@ -89,7 +95,9 @@ operands) works on `sm_121a` and is used by K03.
 11. **Weight loads carry an L2 hint** (`spk_ld_weight` in `common.cuh`;
     [ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §5): fetch 256-byte blocks, and evict first
     what a step reads once. A kernel makes the policy once, before the wait. ptxas may move weights that
-    are asked for before the wait behind it; `spk_ld_weight_early` stays in front.
+    are asked for before the wait behind it; `spk_ld_weight_early` stays in front. The hint is a build define for
+    each family: on (mode 2) for `SPK_L2HINT_K03`, `_K05`, `_K06`, `_K12` and `_K13`, off for `_L1`, the draft
+    head's screen. `-DSPK_L2_HINTS=0` in `SPARKPLUG_NVCC_FLAGS` turns them all off.
 
 ### 1.3 Launch cost model
 
@@ -111,9 +119,10 @@ the projections below and what M1 measures.
 
 - **Per-batch-size step graphs.** Every step shape has a graph of its own, captured the first time the
   shape runs: one for every batch size B = 1 … 16, without padding entries. An entry with fewer drafts than
-  the program's window pads its own rows. An entry makes `--mtp-k` drafts (2) in programs of up to three
-  entries and one draft in larger ones ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), with the measurements
-  behind the rule).
+  the program's window pads its own rows. The engine picks the number of drafts program by program, up to
+  `--mtp-k` (2), from what a step costs and how many drafts are kept. With `--k-policy fixed`, and for a request
+  that names its K, an entry makes K drafts in programs of up to three entries and one draft in larger ones
+  ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), with the measurements behind both rules).
 - **MTP verification graph per draft length L.** A window of `1 + L` rows is a step shape too, so short
   drafts do not pay for unused rows ([ARCHITECTURE.md](ARCHITECTURE.md) §9.3).
 - **The rows of several slots: `entry_rows`.** The kernels that touch a slot's state (K01, K05, K09,
@@ -128,9 +137,11 @@ the projections below and what M1 measures.
   - So a batch may change which block, warp, round or launch computes something, and never the order of
     a row's sums. That order is fixed by K03's column split (a function of the matrix), by K12's split of
     the selected positions (that of one entry alone) and by K02's block.
-- **Pinned staging buffer.** One 16 MiB `SPK_MEM_STAGING` buffer (`SPK_STAGING_BYTES`, `SpkStagingView`)
-  receives a per-step record from K14 (`emit_ids`, `n_emit`, `n_acc`, flags, per slot) and host-sampler
-  logits (16 rows × 262,144 × 4 B = 16 MiB); the host streams from it without a pageable copy.
+- **Pinned staging buffer (as designed).** One 16 MiB `SPK_MEM_STAGING` buffer (`SPK_STAGING_BYTES`,
+  `SpkStagingView`) receives a per-step record from K14 (`emit_ids`, `n_emit`, `n_acc`, flags, per slot) and
+  host-sampler logits (16 rows × 262,144 × 4 B = 16 MiB); the host streams from it without a pageable copy. The
+  engine as built allocates none: it reads the control blocks, and the logits where the host samples, after the
+  step ([ARCHITECTURE.md](ARCHITECTURE.md) §5.3).
 - **`--profile-kernels` (M1–M3, not built).** A diagnostic mode that brackets every launcher with CUDA
   events and reports the µs per family K01–K14 and per layer, plus the gap between launches. It replays the
   step eagerly (events inside a graph would perturb what they measure) and is therefore never the measured
@@ -160,6 +171,32 @@ the projections below and what M1 measures.
 
 Entry points: 1 + 1 + 3 + 3 + 2 + 3 + 2 + 4 + 1 + 2 + 2 + 1 + 3 + 2 = **30**.
 
+**As built**, the kernels behind each launcher, in `crates/sparkplug-cuda/kernels/`:
+
+| ID | Launcher | Files | Kernels |
+|---|---|---|---|
+| K01 | `spk_k_embed_gather` | `k01_embed.cu` | `k_embed_gather` |
+| K02 | `spk_k_resid_norm` | `k02_resid_norm.cu` | `k_resid_norm` |
+| K03 | `spk_k_linear_decode` | `k03_linear.cu`, `k03_batch.cu` | one row and windows: `k_linear_u4`, `k_linear_u4_rows`, `k_linear_decode`, `k_linear_decode_bf16`; rows of several slots: `k_linear_u4_batch`, `k_linear_fp16_batch`, `k_linear_parts` |
+| K04 | `spk_k_linear_prefill` | `k03_linear.cu` | `k_linear_gemm`; up to 8 rows K03's |
+| K05 | `spk_k_router_topk` | `k05_router.cu` | `k_router_gate`, `k_router_gate_rows`, `k_router_select`, `k_router_fill` |
+| K06 | `spk_k_w25_decode` | `k06_experts.cu`, `k06_batch.cu` | `k_expert_line`, `k_expert`, `k_expert_reduce`; from 5 rows `k_expert_batch_w1`, `k_expert_batch_w2` |
+| K07 | `spk_k_w25_prefill` | `k06_experts.cu`, `k07_ring.cu` | `k_expert_gemm`; with `--expert-ring` `k_expert_ring`; up to 8 rows `k_expert_line` or `k_expert` |
+| K08 | `spk_k_mxfp4_moe` | `k06_experts.cu`, `k08_s2.cu` | `k_expert_line` and `k_expert` compiled for MXFP4; packed scales: `k_s2_line`, `k_s2_wide` (packed by `spk_rt_s2_pack`: `k_s2_pack`, `k_s2_check`) |
+| K09 | `spk_k_gdp_decode` | `k09_decode.cu` | `k_gdp_step` |
+| K10 | `spk_k_gdp_prefill` | `k10_prefill.cu` | `k_gdp_gates`, `k_gdp_prep_rows`, `k_gdp_scan_rows`, `k_gdp_norm`; `k_gdp_prep`, `k_gdp_scan` |
+| K11 | `spk_k_dsa_index` | `k11_dsa.cu` | `k_dsa_dots`, `k_dsa_dots_rows`, `k_dsa_append`, `k_dsa_scan`, `k_dsa_select` |
+| K12 | `spk_k_smqa_attend` | `k11_dsa.cu` | `k_smqa_tc`, `k_smqa`, `k_smqa_merge` |
+| K13 | `spk_k_head_screen` | `k13_head.cu`, `k13_screen.cu`, `head_rescore.cuh` | full head: K03's and `k_head_post`; screen: `k_head_screen`, `k_head_screen_rows`, `k_head_collect`, `k_head_order`, `k_rescore_u4`, `k_rescore_mma` |
+| K13, draft head | `spk_m2_draft_head_screen` | `l1_draft_screen.cu`, `head_rescore.cuh` | `k_q2_screen`, `k_q2_select`, `k_pick`, and the rescore kernels |
+| K14 | `spk_k_sample_verify` | `k14_sample.cu` | `k_pick_parts`, `k_sample_verify`; `k_sample_weights` is there for a test |
+| EAGLE-3 | `spk_k_eagle3_tap`, `spk_k_eagle3_fuse` | `eagle3.cu` | `k_tap`; `k_fc_bf16`, `k_fc_group` ([ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §2) |
+| L2 | `spk_m2_mxfp4_w2_sparse` | `l2_sparse_w2.cu` | `k_w2_sparse`; the engine's step does not use it ([M2_STEPGRAPH_NOTES.md](M2_STEPGRAPH_NOTES.md)) |
+| Graph glue | `spk_sg_begin`, `spk_sg_end` | `step_graph_ffi.cu` | `k_sg_begin`, `k_sg_end`; nor these ([ARCHITECTURE.md](ARCHITECTURE.md) §5.3) |
+| Runtime | `spk_rt_stream_read`, `spk_rt_crc32c` | `stream.cu` | `k_stream_read`, `k_stream_crc` |
+
+The fused entry points of `l4_fused.cu` have no kernel of their own: they call launchers (§4.1).
+
 **Version 2, reference backend only** ([ADR-011](ADRs/ADR-011-dual-runtime-profiles-moe-dense.md)): the
 dense GQA architecture adds two families that are not in this count, not in `KernelCall` and not in the
 C header. They are launched through `Backend::launch_dense(&DenseCall)`, which a backend without them
@@ -172,6 +209,13 @@ answers `Unsupported`, and no `.cu` file exists for either yet:
 
 K03 gains the epilogue `SWIGLU_BF16` (6), `y = silu(other) ⊙ W·x`, on the reference backend; the CUDA
 K03 refuses it as an unknown epilogue.
+
+Two more sets of launches are on the reference backend only, in the same way:
+
+- `Backend::launch_tree(&TreeCall)`: K09, K11 and K14 over the rows of a draft tree, and the move of the accepted
+  path's KV rows ([V2_SPEC_TREE.md](V2_SPEC_TREE.md)).
+- `Backend::launch_v3(&V3Call)`: the 33 operations (`V3Op`) that Qwen4 MoE and Muse-Glimmer need, forms of K01–K03,
+  K13, K15 and K16 and the families K17–K19 ([ADR-014](ADRs/ADR-014-muse-qwen4.md) §5, [MUSE_W7.md](MUSE_W7.md)).
 
 Row counts: `M` is the number of rows in a pass. In a decode step `M = B × (1 + K)` for a batch of B
 slots: B = 1, K = 2 → 3 (the fast path); B = 2 and 3, K = 2 → 6 and 9; B = 4 … 16, K = 1 → 8 … 32. The
@@ -202,7 +246,7 @@ Times are `bytes ÷ bandwidth`, launch cost excluded, all `[ESTIMATE]`.
 the embeddings of the tokens K14 sampled (`ids` = the `sampled` buffer), of a draft (`ids` =
 `&ctl->window_ids[j]`), and as a plain row gather — `table` is a scratch buffer of M rows described as
 RAW_BF16 [M, d] and `ids` = `&ctl->commit_row`, which copies the commit row of that buffer into a one-row
-buffer ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §4.5).
+buffer ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §4, item 5).
 
 ### K02 `resid_norm`
 
@@ -245,7 +289,7 @@ second plain input, `update`, is normed with `weight_b`, and the two normed rows
 `out_a[r] = [norm_a(plain_in[r]) ‖ norm_b(update[r])]`, 2 · 3,072 values per row. It serves the drafter's
 two pairs: `[norm_e(embedding) ‖ norm_h(hidden)]`, the input of `eagle`, and
 `[ffn_norm(residual after attention) ‖ shortcut_moe_pre_norm(block input)]`, the two reads of its FFN.
-The M1 device kernel does not have it and ignores the bit ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §5).
+The M1 device kernel did not have it ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §5); the device kernel has had it since M2.
 
 **As built (M2, round trips).** A thread stages all of its words of every input at once, and reads the norm
 weights before it waits for the kernel ahead of it (no kernel writes them). Every warp then adds the warps'
@@ -257,6 +301,12 @@ row r is `BF16(plain_in[r] + update[r])`, `plain_in` an f32 row, added in FP32 a
 what K03's `ADD_BF16` epilogue stores, bit for bit, so a MoE block's two outputs can come from two lanes:
 `shared.w2` stores f32 beside the routed experts, and the next K02 adds `lat_up` after the join.
 
+**As built (EAGLE-3).** A seventh operation, `TAP` (`SPK_RN_TAP = 64`), has a launcher and a kernel of its own,
+`spk_k_eagle3_tap` and `k_tap`: `out_a[r] = plain_in[r] · 1/√(mean(plain_in[r]²) + eps)`, without a weight, at a
+pitch of three rows, so that the drafter's three taps lie side by side. `spk_k_eagle3_fuse` projects them and adds
+the final hidden state, with the epilogue `ADD_ROUNDED_BF16` (7). Both sum in the reference's order
+([ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §2).
+
 ### K03 `linear_decode`
 
 The workhorse of decode: 2,086.6 MB of the 2,204.4 MB dense trunk pass through it every step.
@@ -265,7 +315,7 @@ The workhorse of decode: 2,086.6 MB of the 2,204.4 MB dense trunk pass through i
 |---|---|
 | Inputs | `x` BF16 [M, K] (converted to FP16 operands; exact for magnitudes ≥ 2⁻¹⁴); weights `INT4G32_T16`, `MXFP8_T16` or `RAW_BF16` |
 | Outputs | `y` [M, N], dtype and post-processing chosen by `epilogue` |
-| Epilogues | `NONE` (BF16); `CLAMPED_RELU2_BF16`; `ADD_BF16` (`y += other`, used to sum shared and routed FFN outputs into one update); `WHT64_HALF` (rotate in 64-blocks and store FP16 — the latent projection feeding W25, [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §6.5); `F32` |
+| Epilogues | `NONE` (BF16); `CLAMPED_RELU2_BF16`; `ADD_BF16` (`y += other`, used to sum shared and routed FFN outputs into one update); `WHT64_HALF` (rotate in 64-blocks and store FP16 — the latent projection feeding W25, [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §6.5); `F32`; as built also `HALF` (FP16 without the rotation, for MXFP4 experts) |
 | Method | One warp owns one tile (16 output rows) for a contiguous range of groups. Per k-step: load the lane's code word (INT4: one `u32`, 8 nibbles; MXFP8: 8 bytes), convert to an FP16 A fragment in registers (INT4: `code − zp` as small integers; MXFP8: E4M3 → FP16, exact), one `mma m16n8k16` against the activation B fragment, FP32 accumulate. After each group of 32 columns: `total += scale[row, g] · group_acc` in FP32 (INT4: BF16 scale; MXFP8: `2^(e−127)`), reset `group_acc`. Weights are never staged in shared memory. Activations are staged in shared memory in windows of at most 512 columns, as `screen.cu` does. |
 | K-split | For matrices with few rows, `ksplit ∈ {1,2,4,8}` warps share one tile, each covering `K/ksplit` columns, combined by an in-block FP32 reduction, so that enough warps stream concurrently. |
 | Grid / block | `<<<tiles · ksplit / 8, 256>>>` (table below) |
@@ -357,6 +407,13 @@ and leaves the range's sums in a scratch buffer (`rt->linear_parts`). A second, 
 | Grid / block | `<<<dim3(N/64, M_block/64), 256>>>`: a block computes 64 output rows × 64 input rows; 8 warps × (16 × 8) accumulators × 4 passes |
 | Registers / shared | ≤ 64 / 64 rows × 512 columns × 2 B = 65,536 B of staged activations |
 | Roofline | Compute. Dense trunk multiply-accumulates per token: 3,384,901,632 `[TOOL]`. |
+
+**As built (M1).** `k_linear_gemm` takes passes of more than 8 rows; shorter ones run K03's kernels. A block has 24
+warps, one tile each (384 output rows), over 96 activation rows, which it stages in windows of 256 columns
+(49,152 B). It decodes the codes into BF16 operands through a table in shared memory and multiplies with
+`mma…m16n8k16…bf16.bf16.f32`, so the activations need no conversion. The grid goes through the rows in slabs whose
+activations fit 12 MiB, half of L2: the weights come from memory once a slab. The router's BF16 gate takes the same
+kernel in prefill. What was tried beside it, with the measurements, is in [M1_NOTES.md](M1_NOTES.md) §5.7.
 
 ### K05 `router_topk`
 
@@ -549,6 +606,12 @@ scale (`__hmul2`), WMMA `m16n16k16` with FP32 accumulation. Epilogues: W1 →
 | Bytes | one stream of the layer's distinct experts per chunk; with one chunk, at most 905,969,664 B per layer, 25.4 GB per pass (113 ms at 225 GB/s `[STUDY §4.4]`) |
 | Next step (P2) | replace the shared-memory decode with the register-resident pattern of K04; `[STUDY §5, Rank 2]` |
 
+**As built (M1).** The thresholds of the table are the baseline's. K07 has its own: up to 4 rows run K06's line
+kernel, up to 8 `k_expert`, and more `k_expert_gemm`, one block of 24 warps an SM with windows of 256 columns. An item
+of W1 is 24 tiles for up to 96 routes of an expert, one of W2 48 tiles for up to 48, so that a route's 8 KB of `h` is
+read once. Records of another geometry stay with `k_expert`, 32 routes at a time. The scratch is sized for a pass of
+8,192 rows, one chunk ([M1_NOTES.md](M1_NOTES.md) §5.7).
+
 **Through a ring (`k07_ring.cu`; `--expert-ring`, off).** `k_expert_gemm` keeps the hidden activations of
 every route, 8 KB each, between its two launches: 564 MB a layer for a prompt of 8,139 tokens, which go to
 memory and come back, in 640 MiB of scratch. When `h` has slots for fewer rows than the pass has
@@ -737,6 +800,15 @@ the launcher (`lay_out`) takes the first layout that fits the 101,376 B of share
 - **Scratch.** Records: 24 × (384 + 192 + 128 + 4) × 4 B = 67,968 B per token per mixer, 556.8 MB for 8,192
   tokens, reused across mixers.
 
+**As built (M1).** A window of 16 rows or more runs four launches: `k_gdp_gates` (the decays and `β_j`, 8 tokens × 8
+gate rows a block), `k_gdp_prep_rows` (the conv and the norms of `q̂` and `k̂_j`, a warp for each head, token and role),
+`k_gdp_scan_rows` (the recurrence, with a head's state rows split over four blocks) and `k_gdp_norm`. Shorter windows,
+and geometries outside these kernels, take the two kernels that K09's M1 paragraph describes, `k_gdp_prep` and
+`k_gdp_scan`. All of them share K09's arithmetic (`k09_gdp.cuh`) and its order, which is what P-11 rests on. In the
+trace of a 5,961-token pass the scans of all 32 mixers take 195 ms, prep 88, gates 28 and the norm 10
+([M1_NOTES.md](M1_NOTES.md) §3). The scan is thus slower than estimated above, 33 µs a token against 5 to 28; the
+prefill gates pass with it (§5), so the WY fallback was not built.
+
 ### K11 `dsa_index`
 
 Semantics from `[WT:…/nvidia/indexer.py, sparse_mqa.py, sparse_mqa_fp8_cache.py, fp8_scales.py]`.
@@ -776,8 +848,9 @@ added, then a pairwise reduction of the 32 values at strides 16, 8, 4, 2, 1. One
 reproduces it with one full-line load per 64 elements, which is what keeps index keys bit-exact at 41 µs
 per mixer instead of 247 µs; it needs `d_model` to be a multiple of 64. (2) Selection is an exact
 four-pass radix select over the FP32 scores kept in a scratch buffer (`SpkDsaIndexArgs.scores`), not a
-two-pass histogram; ties still go to the higher position. (3) The append is two launches (`k_dsa_dots`,
-`k_dsa_append`) and the top-k two (`k_dsa_scan`, `k_dsa_select`), per group of 64 rows in prefill, where
+two-pass histogram; ties still go to the higher position. (3) The append is two launches (`k_dsa_dots`, or
+`k_dsa_dots_rows` with four rows a block in passes of four rows or more, then `k_dsa_append`) and the top-k
+two (`k_dsa_scan`, `k_dsa_select`), per group of 64 rows in prefill, where
 the scan is skipped while no row of a group sees more than `topk` positions. (4) A scan block takes 256
 positions at a time; their key records are contiguous (33,792 B) and are copied into shared memory as
 264 whole lines before each thread scores its position from there, in the same order as before:
@@ -816,8 +889,8 @@ reference's sum.
 `start_position` is an offset added to `ctl->position`: the trunk passes 0, and the pass that makes draft
 `j ≥ 1` runs at `position + j − 1`. (2) `SPK_DSA_PACKED_NORMS = 4`, with the append: the two indexer
 norms come from the one `[2, 3200]` tensor `MTP_IDX_NORMS` (weights `q ‖ k`, then biases `q ‖ k`), so each
-bias is 3,200 values after its weight instead of directly behind it. The M1 device kernel ignores both
-([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §5).
+bias is 3,200 values after its weight instead of directly behind it. The M1 device kernel ignored both
+([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §5); the device kernel has had them since M2.
 
 Per token, per DSA mixer, the KV arena holds 528 + 132 = **660 B**; with 8 trunk DSA mixers and the MTP
 block, **5,940 B per token** (the baseline's packed row: 5,944 B per token slot `[STUDY §4.2]`).
@@ -993,14 +1066,16 @@ weight reaches `top_p`; the draw is the inverse CDF over what is left. Every qua
 depends on the kept candidates alone, so a candidate list that holds every token `min_p` keeps samples
 bit for bit what the full vocabulary samples. (2) A step with a drafter launches K14 twice, `SAMPLE`
 then `VERIFY`, with the drafter's pass over the window in between; a host-sampled step with a drafter
-launches only `VERIFY`, on the tokens the host wrote to `sampled` (without a drafter the host verifies). (3) Verification keeps `SCREEN_OVERFLOW` as well
-as `NUMERIC_FAULT` in `flags_out`. The M1 device kernel keeps only the latter
-([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §5).
+launches only `VERIFY`, on the tokens the host wrote to `sampled` (without a drafter the host verifies).
+(3) Verification keeps `SCREEN_OVERFLOW` as well as `NUMERIC_FAULT` in `flags_out`. The M1 device kernel kept only
+the latter ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §5); the device kernel has kept both since M2.
 
 **As built (M2, device).** K14 draws on the device, from the candidates and from the full logits
 (`DeviceCaps.in_graph_stochastic` is true on CUDA), so the last row of the table above shrinks to:
-logprobs, logit bias, penalties, temperature > 1 and `min_p < 0.005`. The first token is a decode step's,
-so it is K14's like any other.
+logprobs, logit bias, penalties, temperature > 1 and `min_p < 0.005`. The host sampler works on a copy of the
+logits (`HostHead::read`), not in place. The first token is a decode step's,
+so it is K14's like any other. Over full logits `k_pick_parts` makes the greedy pick on every SM; the draw, the
+verification and the commit are the one block of `k_sample_verify`.
 What makes that exact, not approximately equal to the host sampler ([M2_NOTES.md](M2_NOTES.md) §4):
 
 - *One `exp`.* The weights are `exp64(logit/T − best/T)`: the quotient and the difference in single
@@ -1120,6 +1195,9 @@ has to come from K04's register-resident dequantisation, from K10, and from the 
 scheduler; none of these is quantified by a measurement yet. The prefill gate is a **named risk**
 ([SPEC.md](SPEC.md) §12, R-3).
 
+**As built (M1).** Both probes pass: 5,961 tokens in 1.692–1.698 s (3,520 tok/s) and 8,138 in 2.314–2.319 s
+(3,515 tok/s), against 1.703 and 2.325 s. Where the time goes is in [M1_NOTES.md](M1_NOTES.md) §3.
+
 ---
 
 ## 6. Parity
@@ -1160,7 +1238,7 @@ lane order defined under K11, not in FP64.
 ### 6.2 Model parity — sparkplug exact decode against the baseline
 
 Teacher-forced: the same token sequences are fed to both engines; next-token logits are compared at every
-position. Reference logits are dumped from vLLM W25 v3 (`f3884eb`) by the parity harness
+position. Reference logits are dumped from the vLLM baseline (`f3884eb`) by the parity harness
 ([ROADMAP.md](ROADMAP.md), M1); this needs a GPU slot on Spark A and has not been done.
 
 | Metric | Provisional gate `[GATE, provisional]` |
@@ -1194,12 +1272,17 @@ are recorded in an ADR when M1 closes. Model parity is a diagnostic gate; the bi
 
 ## 8. Open kernel questions
 
+The questions as the design left them, and what has become of each.
+
 1. Register-file size and SM count are taken from comments and compiled caps, not from the device (rule 6
-   depends on them).
+   depends on them). *Answered:* read from the device, §1.1.
 2. Whether `sm_121a` offers a block-scaled FP8/FP4 tensor-core instruction worth using instead of
    FP16-operand `m16n8k16` for K03/K04. The baseline's notes record a direct `mxf4` instruction as exact on
-   this device but rejected for repacked weights; unexamined for MXFP8.
-3. Effective bandwidth of the K03 launch plan for matrices with few rows (the `ksplit` design).
-4. K10's sequential scan rate.
+   this device but rejected for repacked weights; unexamined for MXFP8. *Open:* the instructions exist and there is a
+   prototype for MXFP4; their rate on the device is not measured ([P1_P2_P3_PREP.md](P1_P2_P3_PREP.md) §2).
+3. Effective bandwidth of the K03 launch plan for matrices with few rows (the `ksplit` design). *Answered:* 85 to
+   145 GB/s for the small matrices, bounded by the fixed cost of a launch ([M1_NOTES.md](M1_NOTES.md) §3).
+4. K10's sequential scan rate. *Answered:* §3, K10.
 5. The per-launch cost inside a CUDA Graph (2.5 µs is derived from an eager micro-benchmark of the baseline).
-6. Top-2,048 selection cost at 524,288 positions.
+   *Answered:* the graph places a kernel while the one before it ends, and a c1 step idles for about 0.05 ms (§4.1).
+6. Top-2,048 selection cost at 524,288 positions. *Open.*

@@ -7,7 +7,9 @@ fourteen `.cu` files (one per kernel family) and one runtime shim, compiled by `
 `nvcc -arch=sm_121a` and reached through a single C header of 30 functions (16 runtime, 14 launchers;
 29 as first designed, the 16th runtime function is the residency probe's streaming read). As built in
 M1 the fourteen families live in ten kernel files plus `stream.cu`, families that share operand decode
-sharing a file; the confinement is what the decision is about, and it holds.
+sharing a file; the confinement is what the decision is about, and it holds. It has grown since to 21 `.cu`
+files and 36 functions (20 runtime, 16 launchers), with two small headers beside the first
+([ARCHITECTURE.md](../ARCHITECTURE.md) §5).
 The host emits kernel calls; it never contains CUDA API calls, and the `.cu` files never contain policy.
 
 ## Context

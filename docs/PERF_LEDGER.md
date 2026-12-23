@@ -1,7 +1,8 @@
 # Performance ledger
 
 What sparkplug measured, one row a measurement, each with the commit that ran and how busy the machine was. All of it
-is from Spark A (DGX Spark, GB10, 20 CPU cores, CUDA 13.0) with the stock `nemochonk-nano.splug`.
+is from Spark A (DGX Spark, GB10, 20 CPU cores, CUDA 13.0) with `nemochonk-nano.splug` in the default recipe,
+`w25-int4-mxfp8`.
 
 ## Adding a row
 

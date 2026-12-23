@@ -55,16 +55,16 @@ acceptance ([SPEC.md](../SPEC.md) §4.3); a scheduler on the c1 path would eat i
   `--max-concurrency 1` is the original strict-c1 FIFO.
 - **The round.** One engine thread runs rounds: a prefill pass, if there is a prompt to read, then one
   step of *every* decoding stream, in as many programs as that takes, or in one more where that [gets more
-  done](#what-a-row-is-worth). So 16 streams have two programs of 8 a round, now and then three, and one step
-  each, and no stream gets ahead of another. The program with the slot that has waited longest runs first.
+  done](#what-a-row-is-worth). So 16 streams that can share a program have one of 16 a round, now and then more,
+  and one step each, and no stream gets ahead of another. The program with the slot that has waited longest runs first.
   A stream whose client does not read takes no steps until it does, and holds up nobody.
 - **Prefill between the steps.** A pass has at most 8,192 rows (`--max-prefill-rows`, the Track 2 chunk)
   while nobody decodes, and 1,024 (`--interleaved-prefill-rows`) between two tokens of the streams, about 0.4 s
   `[ESTIMATE: 2.28 s for 8,139 rows, at 70 % of the rows per second]`. The passes go by turns to the
   request that came first and to the one with the fewest rows left: a short prompt behind a long one
-  waits for one pass, and the long one still gets every other. Several short prompts are read in one round
-  if they end there and take no longer than one long pass; each counts 192 rows on top of its own, which is
-  what a pass costs whatever its length `[ESTIMATE]`.
+  waits for one pass, and the long one still gets every other. What the prompt whose turn it is leaves of the
+  pass goes to the others, shortest first, so several short prompts are read in one pass. A pass costs the
+  time of 192 rows on top of its own, whatever its length `[ESTIMATE]`.
 - **What several prompts share is read once.** A request takes its slot, and the longest cached prefix with
   it, when it is admitted — unless a request ahead of it is still reading a part that both prompts begin
   with, and that part saves more than the 192 rows a pass costs. Then it waits, without a slot, until the
@@ -80,7 +80,7 @@ acceptance ([SPEC.md](../SPEC.md) §4.3); a scheduler on the c1 path would eat i
   [ADR-008](ADR-008-ssd-prefix-cache.md)), the request resumes there all the same: one row of the other
   conversation can make a draft worse, but no token wrong, and costs less than reading the rest again.
 - **The batch step.** Decoding slots can share a program if they have the same sampler site, head and
-  drafter, and room for a window: up to `--step-batch` (8, at most 16) of them. Those that K14 samples can also go
+  drafter, and room for a window: up to `--step-batch` (16) of them. Those that K14 samples can also go
   through a program of the host's, where that [gets more done](#what-a-row-is-worth). A program of B entries
   with windows of E rows runs B · E rows. The kernel families that touch only rows (K02–K04, K06–K08)
   see a longer window; the others take `entry_rows` = E: row r is row `r % E` of the window of entry
@@ -96,11 +96,11 @@ acceptance ([SPEC.md](../SPEC.md) §4.3); a scheduler on the c1 path would eat i
   constants, so changing the batch composition rewrites data, never a graph.
 - **The K of a program.** The engine picks it: as many drafts as are worth their rows to the slots of the
   program ([what a row is worth](#what-a-row-is-worth)), up to `--mtp-k` (2) of the MTP drafter's in a window and
-  up to `--host-drafts` (7) of the host's. A request that names its K has that one, or 1 in a program of more
-  than **three** entries (`SPK_FULL_K_ENTRIES`, `--mtp-full-batch`), and so has every request under
+  up to `--host-drafts` (7 with `--drafter hybrid`) of the host's. A request that names its K has that one, or 1
+  in a program of more than **three** entries (`SPK_FULL_K_ENTRIES`, `--mtp-full-batch`), and so has every request under
   `KPolicy::Fixed`: the same requests then run the same programs every time, which is what gates and
-  comparisons need. Whatever K is, a program has at most 24 rows (`SPK_STEP_ROWS`), so B entries make at most
-  24 ÷ B − 1 drafts each. K is recorded per step and per request (`k_effective_max`), and the telemetry mode tag
+  comparisons need. Whatever K is, a program has at most 32 rows (`SPK_STEP_ROWS`), so B entries make at most
+  32 ÷ B − 1 drafts each. K is recorded per step and per request (`k_effective_max`), and the telemetry mode tag
   keeps speculative and K = 0 numbers apart ([ADR-007](ADR-007-telemetry.md)).
 - **Drafts of the host.** A window can also be written by the host: by a drafter that copies from the text
   (`HostDrafter`, [V2_SPEC_TREE.md](../V2_SPEC_TREE.md) §7.4, `--drafter hybrid`), or by the constraint of a request
@@ -115,7 +115,8 @@ acceptance ([SPEC.md](../SPEC.md) §4.3); a scheduler on the c1 path would eat i
 - **The B = 1 fast path** is the M2 full-step graph with MTP K = 2 exactly as specified before this
   revision: one graph launch per step, the device advances position, window and ring base itself, and
   the host writes nothing between steps (the slot record and control block are swapped only when the
-  resident slot changes, which never happens with one active request).
+  resident slot changes, which never happens with one active request). As built, the control block is also
+  written when the host has changed it: another window, or drafts of its own.
 - **State.** Each slot owns its KV arena *and its own GDP state ring* (`ring_entries × 28,409,856 B`).
   Slots share one 64-token-grid prefix cache: a prompt whose longest cached prefix lives in a slot that
   another active request holds is **forked** into a free slot — the KV rows `[0, R)` copied and the GDP
@@ -123,19 +124,21 @@ acceptance ([SPEC.md](../SPEC.md) §4.3); a scheduler on the c1 path would eat i
   prompt or a conversation history never recompute it ([ADR-006](ADR-006-64-token-hybrid-kv-gdp-prefix-cache.md)).
 - **Readback.** Per-step outputs of every batch entry (emitted ids, `n_emit`, flags) are appended by the
   device to a **16 MiB pinned host staging buffer** (`SPK_MEM_STAGING`, `SpkStagingView`), so token
-  readback never waits on a pageable copy or a page fault (ARCHITECTURE.md §5.3).
+  readback never waits on a pageable copy or a page fault (ARCHITECTURE.md §5.3). As built, only the separate
+  step-graph design named below has such a buffer: the engine copies the control blocks of a program's entries to
+  the host after each program.
 - **Sampling parameters are per control block**, so every slot keeps its own temperature, seed and
   stop ids; I8 (tokens depend only on prompt, parameters and seed) holds per slot.
 
 Both backends implement the batched programs. On the CPU reference backend, `entry_rows` is a loop over
 the entries; it is the oracle the device kernels are held to (`crates/sparkplug-cuda/tests/batch.rs`).
-`SpkBatchView`, `ctl->batch`, padding entries and graph sizes of 1, 2, 4 and 8 belong to a separate design in
+`SpkBatchView`, `ctl->batch`, padding entries and graph sizes of 1, 2, 4, 8 and 16 belong to a separate design in
 `crates/sparkplug-cuda/src/step_graph` ([M2_STEPGRAPH_NOTES.md](../M2_STEPGRAPH_NOTES.md)), which the
 engine does not use.
 
 ## The MTP policy, measured
 
-GB10, stock artifact, `sparkplug serve` (working tree of 12cb969), c streams with distinct prompts of
+GB10, recipe `w25-int4-mxfp8`, `sparkplug serve` (working tree of 12cb969), c streams with distinct prompts of
 4,973 to 7,254 tokens, temperature 0, 256 tokens a stream. Aggregate tok/s including TTFT; step times are
 the median gap between two chunks of a stream `[MEASURED]`:
 
@@ -192,7 +195,8 @@ next.
   29.9 ms at K = 2, 3, 4, 5 and 7 `[MEASURED: M2_NOTES §12, 2026-12-22]`, kernels of 3a718e6; for four and eight slots
   the last three of the table above. The other shapes come from the model of `tools/step_sim` for the kernels of
   816f28d `[ESTIMATE]`: what lies between two steps that were timed, or beyond them, is off by as much as they
-  are, in proportion. Six numbers do as well for a machine nobody has a model of (`CostLine`, `--step-costs
+  are, in proportion. The engine's own table ends at eight slots and 24 rows; beyond that its last two values are
+  carried on in a straight line. Six numbers do as well for a machine nobody has a model of (`CostLine`, `--step-costs
   row=1.6,pass=10.9`): a pass over the weights 12.7 ms, every row 1.3 ms, 2.7 ms once if there is more than one
   entry, 0.09 ms for each entry, and 0.85 ms for each draft made for the next step, plus 0.11 ms for every further
   entry, which misses none of the steps of 7a314ff by more than 3 %. Only what the times are in proportion to each

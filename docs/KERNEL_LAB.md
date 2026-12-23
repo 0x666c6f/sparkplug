@@ -1,6 +1,7 @@
 # sparkplug — the Kernel Lab
 
-Status: as built. Date: 2026-12-22. It describes the kernels and the step of `main` at `6562d82`.
+Status: as built. Date: 2026-12-23. The kernels, their budget and the plan of a step are those of `main` at `02575bf`;
+the times were measured on earlier builds, most of them on `6562d82`, and name them.
 Vocabulary: [GLOSSARY.md](GLOSSARY.md). Kernels: [CUDA_KERNELS.md](CUDA_KERNELS.md). Dual stream, that is a
 step's main lane and side lane: [M2_NOTES.md](M2_NOTES.md) §9. Drafts per stream:
 [ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md).
@@ -139,6 +140,8 @@ for t in tools/kernel_lab/test_*.py; do python3 -IB "$t" || exit 1; done    # ab
 - `test_l2_hints.py` looks at the machine code of K03, K05, K06, K08, K12 and K13: which L2 hint each kernel's loads
   have, how many eviction policies it makes, and which loads are in front of the launch's wait. With g++ it also
   compares K12's two ways to copy KV rows.
+- `test_report.py` reads ptxas output that was kept, and holds the budget to having every source and number. With nvcc it
+  also compiles two toy kernels.
 - `test_plan.py` and `test_anatomy.py` make small exports with invented times (`fake_export.py`). They also read
   real ones, fifteen in `test_plan.py`, in the folders that `KLAB_EXPORTS` lists, separated by colons. Without it
   those tests are skipped.
@@ -349,7 +352,7 @@ Shared memory `[MEASURED: the launchers on the CPU, and the compiler]`:
 | Launch | Takes, B | May have, B |
 |---|---:|---:|
 | K09, window of 6, 8 and 3 rows | 96,880, 96,000 and 94,672 | 101,376 |
-| K13 screen, 5 to 8 and 13 to 24 rows | 98,688 to 99,072 | 101,376 |
+| K13 screen, 5 to 8 and 13 to 32 rows | 98,688 to 99,328 | 101,376 |
 | Draft head screen, 5 to 8 streams per launch | 99,328 | 101,376 |
 | K03 `mlp_w2`, 3 or 4 rows | 97,280 | 98,304, K03's own limit |
 | `k_router_gate_rows`, `k_w2_sparse` | 49,152 | 49,152 without asking for more |
@@ -359,6 +362,7 @@ Spills, bytes per thread, stores and loads `[MEASURED: nvcc 13.0.88]`. They say 
 | Kernel | Stores | Loads | Runs in |
 |---|---:|---:|---|
 | `k_expert_gemm`, W2 and W1 | 188, 76 | 172, 44 | prefill |
+| `k_expert_ring` | 112 | 80 | prefill with `--expert-ring`, which is off by default |
 | `k_linear_gemm`, the worst of three | 32 | 24 | prefill |
 | `k_router_gate_rows`, `k_router_gate<1,12>` | 12 | 16 | steps of more than 8 rows, and of 1 |
 
@@ -371,7 +375,7 @@ and 255 for 25–32.
 ### 3.7 Steps of 16 streams and of 32 rows
 
 One program takes up to 16 entries and 32 rows total. A window still has up to eight rows.
-The CPU recorder in `test_limits.py` accepts all 29 launchers for both 16 × 1 and 16 × 2.
+The CPU recorder in `test_limits.py` accepts all 30 launchers for both 16 × 1 and 16 × 2.
 The table combines the Nano launch shapes with `ptxas` output for `sm_121a` in `budget.json`.
 
 | Kernel | Shared bytes per block | Threads per block | Registers per thread |

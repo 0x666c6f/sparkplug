@@ -52,6 +52,7 @@ cold-start plan is revised in §4.2).**
 - HTTP generation (`/v1/chat/completions` answers 501 `not_implemented` after validation), SSE, the full
   Tekken v15 renderer with its golden corpus (T-TOK) and output parsing (§6.5); `bench --suite prefill`,
   `cold-start`, `soak` and `--url`; `--config` TOML files (flags and `SPARKPLUG_*` environment variables work).
+  All of this has been built since ([M3_SERVER_NOTES.md](M3_SERVER_NOTES.md) §1, [API_AND_CLI.md](API_AND_CLI.md) §1.1, §4).
 
 ## 3. Deviations and decisions
 
@@ -176,7 +177,7 @@ payload, about 100 GB/s, with the streaming kernel; a device atomic on pinned me
 **Decisions** ([ADR-002](ADRs/ADR-002-gb10-unified-memory-mmap-format.md), M0 update):
 
 1. Zero-copy tiers work on the GB10 (risk R-1 does not materialise), but host memory streams at about
-   162 GB/s against 233 GB/s for device memory. By the rule of ROADMAP §8 the weights go to the device
+   162 GB/s against 233 GB/s for device memory. By the rule of ROADMAP §9 the weights go to the device
    tier and cold start pays a copy: `--residency auto` = `device` on CUDA.
 2. No tier both loads in ≤ 1.2 s and streams at ≥ 200 GB/s, so the cold-start stage budget is
    **re-planned in writing**: weights 1.5 s (allocate 1.1 s, which is `cudaMalloc` and has no known

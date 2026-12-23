@@ -117,13 +117,14 @@ engine.
 6. **INT4 or NVFP4 for Muse on a GB10.** The release has two 4-bit forms of its own that were trained for it, INT4 in
    asymmetric groups of 256 and NVFP4. The converter keeps the codes of the INT4 and refuses to make its own from the
    BF16 release ([MUSE_W7.md](MUSE_W7.md) §1). Whether NVFP4 suits the machine better is still open (§9 there). Qwen4
-   has no such question: `fp8` is the release.
+   comes in FP8 and in NVFP4, and sparkplug takes both: [ADR-016](ADRs/ADR-016-qwen4-release.md) says which one first.
 
 ## 5. Limits
 
 - Muse has no draft layer of its own. Its makers' drafter is a model beside it ([MUSE_W7.md](MUSE_W7.md) §4). Windows
   of up to 16 rows are held to the reference at the program's own entry.
-- Qwen4's draft layer is in the artifact and in the reference model, not in the program.
+- Qwen4's draft layer is in the artifact and in the reference model. The program has it only where it is asked for
+  (`Qwen4Arch::with_drafts`), and no command asks yet.
 - On the reference backend four requests take turns, launch by launch. What batching gains on a device is not
   measured here.
 - The tests read the end of an answer with a reader of their own, which is not for a server. sparkplug's has another.
@@ -138,4 +139,4 @@ python3 -I crates/sparkplug-models/tests/data/chat/generate.py --muse DIR --qwen
 SPARKPLUG_CHATS=FILE cargo test --locked -p sparkplug-models --test muse_chat --test qwen4_chat conversations
 ```
 
-Without the released files the two tests whose names end in `_if_present` pass and say `skipped`.
+Without the released files the tests whose names end in `_if_present` pass and say `skipped`.

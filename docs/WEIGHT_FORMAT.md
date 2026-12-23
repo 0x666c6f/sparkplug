@@ -1,6 +1,7 @@
 # sparkplug — The `.splug` artifact format (version 1.0)
 
-Status: specification, implementation-ready. Date: 2026-12-20.
+Status: as built on `main` at `02575bf`. Projections made before there was a measurement keep their tags; what the
+GB10 measured since is in §7.6. Date: 2026-12-23.
 Terms in **bold** on first use are defined in [GLOSSARY.md](GLOSSARY.md). The decision to have a
 dedicated format is recorded in [ADR-002](ADRs/ADR-002-gb10-unified-memory-mmap-format.md); the
 quantization recipe in [ADR-004](ADRs/ADR-004-w25-int4-mxfp8-quantization-recipe.md).
@@ -214,8 +215,8 @@ A role says *what a tensor is for*; `ModelArch::required_tensors` ([ARCHITECTURE
 lists the (role, layer) pairs an architecture needs for a recipe. The table is NemoChonk-Nano's; the
 dense GQA architecture's roles (`MLP_W3`, `ATTN_QKV`, `ATTN_OPROJ`, `ROPE_INV_FREQ`) are in §4.4, and those
 that only Qwen4 MoE has (0x00A0–0x00AE) in §4.6, and those of Muse-Glimmer's drafter (0x00C0–0x00CD) in §4.5. Its
-last two rows, `MTP_FC_3TAP` and `MTP_TAPS`, are the EAGLE-3 drafter's (ADR-013): `sparkplug-eagle3` maps
-them, `sparkplug convert` does not write them yet.
+last two rows, `MTP_FC_3TAP` and `MTP_TAPS`, are the EAGLE-3 drafter's (ADR-013): the graft of `sparkplug-eagle3`
+writes them into a finished artifact (`graft::graft`), `sparkplug convert` does not.
 
 | Value | Role | Per | Logical shape | Checkpoint source `[CKPT]` |
 |---:|---|---|---|---|
@@ -565,8 +566,8 @@ Tensor names, in file order: per block `blk.<l>.mixer_{norm, mix_in, mix_out}`, 
 
 Sections: TRUNK, HEAD, MTP, EMBED, EXPERTS (one per block), NGRAM.
 
-**Refused:** any other recipe; a shortlist (the draft layer uses the model's own head) and `--w25`; an FP8 form with
-other blocks than 128 × 128; a set key of `config.json` that the converter does not know; n-gram hash constants, which
+**Refused:** any other recipe; `--w25`; a shortlist for a checkpoint without a draft layer, or with an id beyond the
+vocabulary; an FP8 form with other blocks than 128 × 128; a set key of `config.json` that the converter does not know; n-gram hash constants, which
 the checkpoint also stores, that are not the ones its parameters give, as every row would then belong to another
 n-gram; a tensor that the converter does not read, but for the vision tower's (`model.visual.…`), which is left out by
 name and counted.
@@ -753,7 +754,7 @@ Shard sizes are `[CKPT]`; the W25 size is `[W25BIN]`.
 | 19 | `MXFP4` | 4.25 | routed experts (recipe 2), MTP experts |
 | 20 | `Q2G64_CODES` | 2.0 | Q2 screen codes |
 | 21 | `Q2G64_PARAMS` | 0.5 | Q2 screen step and offset |
-| 22 | `MXFP4_S2` | 4.33 | routed experts: the `MXFP4` record unchanged, then its scales as a base and 2-bit deltas per row, padded to a page; a kernel streams 4.07 bpw when no row falls back ([ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §4.2; written by `sparkplug_mxfp4s2::transcode`, not by `sparkplug convert`) |
+| 22 | `MXFP4_S2` | 4.33 | routed experts: the `MXFP4` record unchanged, then its scales as a base and 2-bit deltas per row, padded to a page; a kernel streams 4.07 bpw when no row falls back ([ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §4.2; written by `sparkplug_mxfp4s2::transcode`, not by `sparkplug convert`; K08 has kernels for it, the engine does not open such an artifact yet, [CUDA_KERNELS.md](CUDA_KERNELS.md) K08) |
 | 23 | `FP8B128` | 8.01 | routed experts of Qwen4 MoE (§6.9) |
 | 24 | `PACKED_INT4G256` | 4.125 | the matrices and embeddings of Muse-Glimmer's INT4 release and of its drafter (§6.10) |
 | 25 | `NVFP4` | 4.50 | routed experts of Qwen4 MoE's recipe `nvfp4` (§6.11) |
@@ -1149,10 +1150,10 @@ cold-start win.
 4. Advise: `madvise(MADV_HUGEPAGE)` and `MADV_DONTDUMP` on the payload; `posix_fadvise(POSIX_FADV_WILLNEED)`
    on each payload section, hot sections first. Spark A shows file-backed huge pages in use
    (`FileHugePages: 694,272 kB`) and THP in `madvise` mode `[MEASURED: /proc/meminfo, /sys/kernel/mm/transparent_hugepage/enabled]`;
-   whether ext4 on this kernel (7.0.0-1027-nvidia) maps *this* file with 2 MiB entries is `[UNVERIFIED]`
-   and is reported at start-up from `/proc/self/smaps` (`FilePmdMapped`).
-5. Populate page tables: `madvise(MADV_POPULATE_READ)` per section from a small thread pool (one thread
-   per section, at most 8 at a time). Unlike `MAP_POPULATE` it reports errors and can run in parallel.
+   whether ext4 on this kernel (7.0.0-1027-nvidia) maps *this* file with 2 MiB entries was `[UNVERIFIED]` when this
+   was written (it does, §7.6) and is reported at start-up from `/proc/self/smaps` (`FilePmdMapped`).
+5. Populate page tables: `madvise(MADV_POPULATE_READ)` from at most 8 threads, which take the sections in chunks of
+   64 MiB from one queue. Unlike `MAP_POPULATE` it reports errors and can run in parallel.
 6. Register each payload section: `spk_rt_register(rt, host_ptr, bytes, SPK_REG_MAPPED | SPK_REG_READ_ONLY, &dev_ptr)`. If the
    device pointer differs from the host pointer, `TensorView::device_addr` carries the device one.
 7. Optionally `mlock2(MLOCK_ONFAULT)` the payload (`--mlock auto|on|off`; `auto` locks only when
@@ -1168,14 +1169,15 @@ pool); registered and device memory are not managed memory and the call does not
 
 The gate is **cold start < 3 s** ([SPEC.md](SPEC.md) §10, gate G-C3). The baseline takes 86.07 s from
 launch to healthy, of which 58.60 s is model loading `[MEASURED: <baseline-run>/SUMMARY.md:9,24]`.
-No stage of sparkplug's start has been measured yet; the table is a **budget allocation**, not an estimate:
+The table is a **budget allocation**, not an estimate: it was drawn up before any stage had been measured. What M0 and
+M1 measured is in §7.6, and `serve` prints each stage of a start against its line (`startup.rs`):
 
 | Stage | Budget | What bounds it |
 |---|---:|---|
 | Process start, argument parsing, header + footer + index verification | 0.10 s | 37.7 MB of BLAKE3 and table parsing |
 | CUDA context and stream creation, probe | 0.60 s | driver; unmeasured `[UNVERIFIED]` |
 | Map + populate + register 31.8 GB (tier A) | 1.20 s | 7,753,216 base pages if nothing is PMD-mapped `[ESTIMATE: payload span 31,794,921,472 − 37,748,736 = 31,757,172,736 B, ÷ 4,096]`, or 15,143 PMD entries if everything is `[ESTIMATE: same ÷ 2,097,152]` |
-| State pool allocation (default 128K context, 4 slots) | 0.20 s | zero-fill-on-demand; arenas are touched lazily |
+| State pool allocation (128K context; 4 slots when this was written, 8 by default now) | 0.20 s | zero-fill-on-demand; arenas are touched lazily |
 | Tokenizer table and hash index | 0.05 s | 261,144 inserts |
 | Step graph capture and instantiation (default graph only) | 0.60 s | unmeasured `[UNVERIFIED]`; the baseline captures 65 graphs (9 FULL + 18 PIECEWISE target graphs, the same again for the drafter's first step, 11 FULL draft-decode graphs) in 3 s `[MEASURED: STUDY §4.4]` |
 | One warm-up step, HTTP bind, ready | 0.25 s | |
@@ -1183,8 +1185,8 @@ No stage of sparkplug's start has been measured yet; the table is a **budget all
 
 Tier B's floor is a memory-to-memory copy of the payload: at least
 31.76 GB × 2 (read + write) ÷ 225 GB/s = 0.28 s `[ESTIMATE: lower bound, ignores page faults and the page-cache lookup]`.
-The populate-and-register stage is the single largest unknown of the project; the M0 spike
-([ROADMAP.md](ROADMAP.md)) measures it before any kernel is written.
+The populate-and-register stage was the single largest unknown of the project; the M0 spike
+([ROADMAP.md](ROADMAP.md)) measured it before any kernel was written.
 
 ### 7.6 Measured on the GB10 (M0 pass 3, 2026-12-21)
 
@@ -1240,7 +1242,9 @@ changes in this section:
 
 1. **Inventory.** Parse SafeTensors headers (8-byte length + JSON) of every shard; parse `params.json`;
    derive the sublayer → block map; read the W25 header and directory; load the shortlist. Fail (exit 7)
-   on any shape, dtype, count or magic that differs from what the architecture declares.
+   on any shape, dtype, count or magic that differs from what the architecture declares, and on a header that does
+   not describe its file: a name or a field that is there twice, a tensor without the bytes that its type and shape
+   ask for, bytes that belong to no tensor or to two, a tensor that two shards have.
 2. **Plan.** Compute every tensor's format, size and offset with the alignment rules of §2 and the order
    of §3. The plan is pure arithmetic on shapes. `--dry-run` prints it and stops; `tools/byte_budget.py`
    is the reference implementation and must agree with it byte for byte (converter test CV-1).
@@ -1396,7 +1400,7 @@ bytes (U8 49,627,004,928 in 59,392 tensors; BF16 13,493,602,750 in 1,328; F32 16
 **Recipe `mxfp4`**: identical except `EXPERTS` = 28 × 1,711,276,032 = 47,915,728,896 B; all tensors
 54,303,415,742 B; `file_bytes` **54,343,503,872** (54.344 GB = 50.611 GiB) `[TOOL]`.
 
-**Against the baseline.** vLLM W25 v3 reports "Model loading took 34.87 GiB" `[STUDY §2.1]`. The 5.26 GiB
+**Against the baseline.** The vLLM baseline reports "Model loading took 34.87 GiB" `[STUDY §2.1]`. The 5.26 GiB
 that the `.splug` artifact does not carry are, by the study's own attribution: the vision encoder
 (3,339.2 MB), the row-major INT4 rescore copy of the LM head (478.2 MB), the sparse-W2 copy of the MTP
 experts (855.6 MB) and 0.95 GiB the study could not attribute — together 5.30 GiB

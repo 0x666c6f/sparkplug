@@ -90,4 +90,6 @@ As the branches were on 2026-12-22:
   [OPS_DEPLOY.md](OPS_DEPLOY.md) §6.)
 - **Two servers that start at the same moment on one port** both read their model; the second fails when it
   starts to listen.
-- The other P2 findings of the review: P2-1, P2-9, P2-11 to P2-19 and P2-21.
+- The other P2 findings of the review: P2-1, P2-9, P2-11 to P2-19 and P2-21. Fixed since: P2-1 (9ca1db7), P2-11 and
+  P2-12 (6451ae0), P2-13 (d17078e, 7f3d516), P2-14 (e533bd3, f42154b), P2-15 (1314424, fc8a9fd, b609e13), P2-16
+  (171d820), P2-19 (690c7d6) and P2-21 (5dfe443).

@@ -11,7 +11,7 @@ not built:** those kernels on a device (§11). **Nothing here has run on a GPU, 
 released weights here.** Parameters, names, types and shapes come from the released files' configuration and
 headers; of their payload only Qwen4's hash constants and one scale were read. The numbers come from a tiny
 checkpoint of each architecture that transformers ran too, and from artifacts as wide as the released models with
-random weights ([WEIGHT_FORMAT.md](../WEIGHT_FORMAT.md) §10). **Muse-Glimmer's checkpoint and Qwen4's quantized ones
+random weights ([WEIGHT_FORMAT.md](../WEIGHT_FORMAT.md) §10). **Muse-Glimmer's INT4 checkpoint and Qwen4's quantized ones
 convert as released, as far as their headers and their tokenizers show** (§2.3, §4.1). Tags as in
 [SPEC.md](../SPEC.md), plus:
 
@@ -46,7 +46,7 @@ convert as released, as far as their headers and their tokenizers show** (§2.3,
 
 ## 1. Context
 
-Two released models are wanted as stock tenants. A one-line description of either is right as far as it goes,
+Two models are wanted as tenants in the form they were released in. A one-line description of either is right as far as it goes,
 and a runtime that implements only that line produces fluent nonsense. What the checkpoints have beyond it:
 
 | Model | In the usual description | Also in the checkpoint `[HF, SRC]` |
@@ -133,10 +133,11 @@ of the ring was kept.
 before anyone compares. K13 with the softcap built in (§5.1) can screen first and cap last, which saves
 up to 357 MB per step.
 
-**The stock checkpoint has all that the converter asks for.** Its tokenizer is a `tokenizer.json`, which the
+**The released checkpoint has all that the converter asks for.** Its tokenizer is a `tokenizer.json`, which the
 converter reads: 200,000 regular and 2,048 special tokens, and the ids of Hugging Face's `tokenizers` on every
 text compared `[TEST]`. The layout is planned and checked from the released headers. The weights, 59.6 GB with the
-vision tower, have not been downloaded here (G-MG2).
+vision tower, have not been downloaded here (G-MG2). The converter has since moved to the INT4 release, and refuses
+this one, which is in BF16 ([MUSE_W7.md](../MUSE_W7.md) §1).
 
 ## 3. Qwen4-35B-A3B, exactly
 
@@ -283,8 +284,8 @@ whether its drafts pay (§4.6). Without it there are neither its launches nor it
 - **It drafts from the whole head or from a list** of tokens, by their rows of the head as they are (K13
   `draft_head`). `convert --shortlist FILE` stores the ids; the rows are not stored twice. NemoChonk-Nano's list has
   44,800 ids; nobody has made one for Qwen4.
-- A request that does not speculate leaves the layer's rows unwritten. A later one that goes on from its prefix
-  drafts worse, since those rows are missing, and says the same. The hybrid program behaves alike.
+- A request that does not speculate leaves the layer's rows unwritten. A later one that drafts does not go on from
+  such a prefix, but reads that text again (`StatePool::drafted`). The hybrid program behaves alike.
 
 Rows between launches, and in a slot, are FP32 or BF16 (`Elem`). In FP32 the reference kernels add up as the
 reference model does, so the two can be compared bit by bit, and are equal. In BF16 they are what a device would
@@ -354,7 +355,7 @@ Both are the released bytes, concatenated.
 **`FP8B128`:** 2,097,152 codes of gate and up projection, 512 B of scales, 1,048,576 codes of the down projection,
 256 B of scales; 3,146,496 B, padded to a stride of 3,149,824 (769 pages). A weight is
 `e4m3(code) · scale[row / 128, column / 128]` ([WEIGHT_FORMAT.md](../WEIGHT_FORMAT.md) §6.9). A 128-byte load of one row
-has exactly one scale, so the stock order already obeys the whole-lines rule of [CUDA_KERNELS.md](../CUDA_KERNELS.md)
+has exactly one scale, so the released order already obeys the whole-lines rule of [CUDA_KERNELS.md](../CUDA_KERNELS.md)
 §1.2.
 
 **`NVFP4`:** 1,048,576 B of codes of the gate and the up projection, a row of 1,024 B holding 2,048 of them; their
@@ -433,7 +434,7 @@ The launches are the program's (§3.8): 13 per recurrent block, 16 per sparse on
 M1 measured 6–11 µs of fixed cost per launch where the model says 2.5 ([CUDA_KERNELS.md](../CUDA_KERNELS.md) §1.3),
 so these are the step model's figures, not a forecast.
 
-- **The stock forms are the slow way to run this model, and the default.** Both releases leave everything but experts
+- **The released forms are the slow way to run this model, and the default.** Both releases leave everything but experts
   and table in BF16, and that is 4.6 of the 5.6 or 5.2 GB. INT4 would halve the time of a token, at a cost to the
   model that nobody has measured (G-QW4).
 - **The index scan grows with the context**, 640 B per token of it: 671 MB per decoded token at 1,048,576.
@@ -453,7 +454,7 @@ NVIDIA left them in BF16. `[ESTIMATE: the same step model, no expert shared betw
 | … tok/s with two drafts, at an acceptance of 0.5; of 0.7 for each | 43; 54 | 51; 63 |
 | One draft from the whole head pays above | 0.37 | 0.33 |
 
-- **Drafts pay sooner in a stock form than in `int4-fp8`,** where the same draft would make a step 43% longer: the
+- **Drafts pay sooner in a released form than in `int4-fp8`,** where the same draft would make a step 43% longer: the
   step they are added to is twice as long, and what a row adds is mostly experts. If the rows of a window took the
   same experts, one draft would cost 7 to 8%; the truth lies between, and G-QW6 measures it with the acceptance.
 - **K = 1 comes first.** The second draft counts only behind an accepted first one. At an acceptance of one half it
@@ -550,7 +551,8 @@ artifact, undoes them and has the checkpoint's order back `[TEST]`.
 ### 5.4 In `sparkplug-core`
 
 - The ids of §4.3 are there, and what the bytes of the three new formats mean.
-- **`backend_v3` is the seam:** a struct of arguments for each launch, a name for each of the 21 operations (`V3Op`),
+- **`backend_v3` is the seam:** a struct of arguments for each launch, a name for each of the 33 operations (`V3Op`:
+  the 21 of this section, and 12 of [MUSE_W7.md](../MUSE_W7.md) §3, §5 and §6.3),
   and two methods of the `Backend` trait. `supports_v3(op)` is answered per operation, so a device can gain them one at
   a time, and a backend that does not answer has none. `launch_v3(call)` runs one.
 - **A program says which of them it launches** (`ModelArch::needs_v3`). `Engine::open` asks the backend for each, and
@@ -572,7 +574,7 @@ artifact, undoes them and has the checkpoint's order back `[TEST]`.
 | G-QW1 | CPU | the three released inventories, the hash constants, and transformers' logits, groups and rows on the fixture | **passed** |
 | G-QW2 | CPU | a `.splug` of the fixture, run by a program on the reference backend, gives what `models::qwen4` gives on the same weights | **passed** with the weights of either quantized release (`fp8`, `nvfp4`), bit for bit, at the released widths too, and with the draft layer's drafts (§3.7) `[TEST]` |
 | G-QW3 | GPU | each operation of §5.2 against its reference kernel, on the fixture and at the released widths | open |
-| G-QW4 | GPU | the harnesses of G-Q1 and G-Q2 ([SPEC.md](../SPEC.md) §10), `int4-fp8` paired with the stock form instead of the baseline: McNemar p ≥ 0.05 on both. The KL per token is reported with the residual mixes alone in INT4; they stay BF16 if they are what fails. It decides whether the program takes `int4-fp8`, which it refuses today | open |
+| G-QW4 | GPU | the harnesses of G-Q1 and G-Q2 ([SPEC.md](../SPEC.md) §10), `int4-fp8` paired with the released form instead of the baseline: McNemar p ≥ 0.05 on both. The KL per token is reported with the residual mixes alone in INT4; they stay BF16 if they are what fails. It decides whether the program takes `int4-fp8`, which it refuses today | open |
 | G-QW5 | CPU | 16 random rows of the mapped table, resident and cold: p99 below the time of block 0 (0.57 ms in `fp8`, 0.52 ms in `nvfp4` `[ESTIMATE: §4.5]`) | **Resident: passed**, 0.17 ms. **Cold: passed only while nobody else uses the SSD**, 0.33 ms; beside other programs' builds 9 to 256 ms (§4.5) `[MEASURED-CPU]` |
 | G-QW6 | GPU | on real prompts the drafts are accepted more often than §4.6's break-even: 0.24 in `fp8`, 0.18 in `nvfp4`. An engine at K = 1 counts it, and how many experts the rows of a window share | open: needs the kernels |
 | G-QW7 | CPU | the released quantized checkpoints convert and `--verify` holds each to its source; 59,299,816,192 B of tensors from Qwen's, 46,011,212,544 B from NVIDIA's. Between the two, §3.7's tool settles the order of NVFP4's codes | open: needs the weights. The plans are held to the released headers `[TEST]` |
@@ -585,7 +587,7 @@ artifact, undoes them and has the checkpoint's order back `[TEST]`.
    gate for Muse, the two of a mix for Qwen4.
 3. **K15, K16 and K13 for Muse, and K01, K03, K04 and K13 for the codes of its INT4 release** (GPU, G-MG3; the order is
    in [MUSE_W7.md](../MUSE_W7.md) §8), then G-MG4. Muse is a dense program that already runs, so this is
-   the shortest way to a second stock model.
+   the shortest way to a second released model.
 4. ~~Core ids, converter and program for Qwen4 (CPU, G-QW2).~~ **Done.**
 5. **Qwen4's kernels**, by the bytes a token moves through them (§11.1): K03 and K13 on BF16 matrices, with the
    epilogues of step 2, are 4,580 MB, whichever release it is; the experts 566 in `nvfp4` and 1,007 in `fp8`; DeltaNet's
@@ -667,7 +669,7 @@ at 225 GB/s: about 14% of the speed. That is the price of being careful, known i
 
 **5. Why is the slow form the default?** Because it is the model that was released: nothing in it was quantized here,
 and what runs it can be held to transformers' logits. INT4 would give 78 tokens per second instead of 37 or 39
-`[ESTIMATE: §4.6]`, and nobody knows what it costs in quality. The BF16 parts, not the experts, are what makes the stock
+`[ESTIMATE: §4.6]`, and nobody knows what it costs in quality. The BF16 parts, not the experts, are what makes the released
 forms slow: that is why NVFP4's smaller experts gain less than three tokens per second.
 
 **6. The model has a draft layer. Why does a program open without it?** Because nobody has measured how often its
@@ -813,7 +815,7 @@ With 2,304 warps a thread has 42 registers. With 64 registers there are 1,536 wa
   global memory: K05 loads it by whole lines and finds it in L1. Staged, `MIX_IN`'s would take 16 KB a row.
 - **The head is a fifth of the step.** It has no Q2 screen, because no release has one. The screen of `int4-fp8` would
   read 159 MB instead of 1,017 and leave the choice to the exact rows, about 3.8 ms a token. That would put
-  a tensor that sparkplug made into a stock artifact, and is not decided here.
+  a tensor that sparkplug made into an `fp8` or `nvfp4` artifact, and is not decided here.
 
 ### 11.5 `experts`, against `k_expert_line`
 

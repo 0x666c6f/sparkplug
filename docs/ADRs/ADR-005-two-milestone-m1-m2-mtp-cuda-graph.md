@@ -37,7 +37,7 @@ through all three at once would mean explaining a tokens-per-second number with 
   greedy and for sampled decoding, with greedy drafts.
 - **Rollback is two integers.** KV arenas are position-indexed, so rejected rows are stale data beyond
   `context_len`; GDP state for every row of the window is in a four-entry ring, so committing is choosing
-  an entry.
+  an entry. (Windows of up to K = 7 came later, over a ring of K + 2 entries: `--mtp-k`, 3a718e6.)
 - **Position-keyed randomness** makes the emitted token at a position independent of K and of the
   acceptance pattern.
 - **Exactness gate G-X1** closes M2: at temperature 0 with the full head, K = 2 and K = 0 emit identical
@@ -45,7 +45,7 @@ through all three at once would mean explaining a tokens-per-second number with 
 - **Two sampler sites.** Requests the in-graph sampler supports run as one fused graph. Requests needing
   logprobs, logit bias or penalties run as two graphs with the host sampler between them.
 - **Graph shapes.** Only the default shape (K = 2, screen, fused) is captured at start-up; others on
-  first use.
+  first use. As built, the default one is captured on first use too ([ARCHITECTURE.md](../ARCHITECTURE.md) §9.3).
 
 ## Consequences
 
@@ -53,7 +53,8 @@ through all three at once would mean explaining a tokens-per-second number with 
   checks bandwidth efficiency, not competitiveness.
 - The headline gate (110 tok/s) is decided only at the end of M2. The roofline analysis says it has a
   thin margin; levers L1–L4 are scheduled inside M2 for that reason.
-- Eager mode remains in the product as the debugging and fallback path (`--allow-eager`, buffer dumps).
+- Eager mode remains in the product as the debugging and fallback path (as built `--precapture none`, and
+  `--backend shadow`, which compares every launch with the reference; there is no `--allow-eager` and no buffer dump).
 - Kernel rules are stricter than M1 alone needs (no host-side data-dependent branching), which costs some
   convenience early and avoids a rewrite later.
 - Three things are measured for the first time in M2 and may force changes: per-launch cost inside a

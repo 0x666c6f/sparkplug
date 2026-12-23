@@ -53,7 +53,7 @@ the same tree. All three commands were run again after this file was written and
 the same name, with three exceptions. They are M0 tests in `sparkplug-server/tests/http.rs` that
 `c698217` (M3's HTTP contract) had already replaced in the base's history. The RDMA branch forked
 before that commit and never changed the server, so git kept the base's file. Every flag, environment
-variable and field in `sparkplug-cli/src/cli.rs` on the seven tips is also in HEAD's `cli.rs`.
+variable and field in `sparkplug-cli/src/cli.rs` on the seven tips is also in HEAD's `cli.rs` (now `src/cli/`).
 
 ## 2. Overlaps resolved
 
@@ -107,7 +107,7 @@ variable and field in `sparkplug-cli/src/cli.rs` on the seven tips is also in HE
   - `BatchPlan::new`, the one public signature that changed, is not called from the gated code.
   - `mtp_k_for_batch` is still exported for `step_graph/key.rs`.
 
-  A `--features cuda` build on the GB10 is still owed.
+  A `--features cuda` build on the GB10 was still owed (§4).
 - **The `rdma` feature is off.** `sparkplug-tp/tests/verbs_layout.rs` builds 0 tests.
 - **Three tests return early here and check nothing**, though cargo counts them as passed:
   - `sparkplug-dualstream`'s `ptxas_accepts_every_generated_form` and
@@ -118,7 +118,8 @@ variable and field in `sparkplug-cli/src/cli.rs` on the seven tips is also in HE
 
   The tests that look for local reference files found them and ran.
 - **ADR-013's crates are CPU halves.** The engine does not use them yet, and `sparkplug convert` does not
-  write roles 0x0075 and 0x0076 or format 22.
+  write roles 0x0075 and 0x0076 or format 22. Since then `convert --base … --eagle3 …` writes the two roles (61e0982)
+  and the engine drafts with such a drafter (6a232c7). No command writes format 22 so far.
 
 ## 4. Merge 7: `main` at `537703c`
 
@@ -139,5 +140,7 @@ lines, prod-bench and the systemd unit (already here through merge 4), and M2 me
 - **The `cuda` feature type-checks.** §3 checked it by reading; now
   `SPARKPLUG_CUDA_CHECK_ONLY=1 cargo clippy -p sparkplug-cuda -p sparkplug-cli --features
   sparkplug-cuda/cuda,sparkplug-cli/cuda --all-targets -- -D warnings` is clean on the merged tree.
-  That runs no `nvcc`, links nothing and touches no GPU: the CUDA build and its suite are still owed.
+  That runs no `nvcc`, links nothing and touches no GPU: the CUDA build and its suite were still owed.
+  Device tests of a later tree with these merges have run on a GB10. Two failed, because an error had lost its
+  reason; 4ce34a3 gives it back, and has not run on a device itself.
   `crates/sparkplug-cuda` is byte for byte `main`'s `537703c`.

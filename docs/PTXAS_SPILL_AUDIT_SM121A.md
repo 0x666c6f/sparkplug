@@ -105,7 +105,8 @@ The launch bound of 512 threads on `k_gdp_scan_rows` is what holds ptxas to 128 
 for one block an SM, and the scan (195 ms `[REPORTED]`) would take two rounds.
 
 **The one launch that asks for more than fits.** `launch_stage` in `k06_experts.cu` starts 8 blocks an SM and deals the items
-out in advance (`item += gridDim.x`). Over more than 8 rows of MXFP4 experts six blocks of W2 fit, so the other two on each SM
+out in advance (`item += gridDim.x`). Over more than 8 rows of MXFP4 experts (16 since c533a09) six blocks of W2 fit, so the
+other two on each SM
 do their whole share after those have left. `launch_line_ep` in the same file describes the effect and asks the device for the
 number. `prototypes/patches/k08-prefill-grid.patch` does the same here. It could save up to a third of W2's time if a block's
 time does not depend on its neighbours, and nothing if the SM was saturated `[ESTIMATE]`. Only the recipe `mxfp4` takes this
@@ -298,8 +299,12 @@ blocks an SM, or two for four rows:
 | `k_dsa_scan<3>` | 64 of 255, spill 8 / 8, stack 8 | 63 of 64, **no spill** |
 | `k_dsa_scan<4>` | 74 of 255 | 80 of 128 |
 
-So `main` has 110 kernels: 11 spill, and 2 more keep an array on the stack. The scans of one to three rows now belong in §3.
+So `main` had 110 kernels: 11 spill, and 2 more keep an array on the stack. The scans of one to three rows now belong in §3.
 ptxas 13.5 gives 101 of the 110 the same registers and spills, and spills more in 3.
 
-M2_NOTES.md §14 (9563432) says that an SM offers its blocks 2,048 threads. The device reports 1,536 (M0_NOTES.md §4.2), and
+Later commits added `eagle3.cu`, `k07_ring.cu` and `k08_s2.cu`, and shapes for steps of 32 rows. Today's kernels are in
+`tools/kernel_lab/budget.json`, to which `tools/kernel_lab/report.py --check` holds the build: 129 at 02575bf. 9 spill:
+`k_head_screen` no longer does, and `k_expert_ring` is new. The same 2 keep an array on the stack.
+
+M2_NOTES.md §14 (9563432) said that an SM offers its blocks 2,048 threads. The device reports 1,536 (M0_NOTES.md §4.2), and
 `fit/SM` is computed with that.

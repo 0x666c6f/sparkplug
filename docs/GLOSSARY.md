@@ -214,7 +214,7 @@ The property that the model uses no positional encoding of any kind.
 Stored bits per weight, scales and zero points included.
 
 **Recipe**:
-A named assignment of one tensor format to every weight of a model. Version 1 defines `w25-int4-mxfp8` (default) and `mxfp4`.
+A named assignment of one tensor format to every weight of a model. Version 1 defines `w25-int4-mxfp8` (default) and `mxfp4`; `int4`, `packed-int4`, `fp8`, `nvfp4` and `int4-fp8` came with later architectures.
 _Avoid_: quantization config, scheme, profile
 
 **W25**:
@@ -306,25 +306,33 @@ _Avoid_: iteration, forward, tick
 One round of the engine thread: one prefill pass for one request that still has prompt to read, or for a few that have little, then a decode step for every decoding request — together they form one batch.
 
 **Batch**:
-The decoding slots of one tick that share a step program, B of them (at most 8), run by the step graph captured for that B; K = 2 up to B = 3, K = 1 above.
+The decoding slots of one tick that share a step program, B of them (at most 16), run by the step graph captured for that B. The engine picks its K, or it is fixed: K = 2 up to B = 3, K = 1 above.
 _Avoid_: batch (for the rows of one slot's window)
 
 **B = 1 fast path**:
-A batch of one slot: the default full-step graph with K = 2, the configuration of the decode gates.
+A batch of one slot: the full-step graph for B = 1, the configuration of the decode gates.
+
+**Step program**:
+The kernel launches of one decode step over the windows of one or more slots, in one pass over the weights; its shape decides which step graph it can replay. At most 16 entries and 32 rows.
+_Avoid_: batch step, joint step
+
+**Entry** (of a step program):
+One slot's window in a step program, with its own step control block, drafts, sampling and fallbacks.
+_Avoid_: lane, sequence, batch element
 
 **Row**:
-One token position's vector travelling through a pass. A decode step has B × (1 + K) rows; `slot_of_row` names each row's slot.
+One token position's vector travelling through a pass. A decode step has B × (1 + K) rows; row `r` belongs to entry `r div entry_rows`.
 _Avoid_: batch element, sequence
 
 **Window**:
 The rows of one decode step: the last emitted token followed by the K draft tokens.
 
 **K**:
-The number of draft tokens per step (0 to 7; default 2).
+The number of draft tokens a window holds (0 to 7). `--mtp-k` (default 2) is the most that the MTP drafter makes; within it a K policy decides, or a request that names its K.
 _Avoid_: MTP depth (the checkpoint's `depth` field means something else), speculative length
 
 **Draft**:
-A token proposed by the MTP drafter for a future position.
+A token proposed for a future position by a drafter: the MTP drafter, or a host drafter that copies how a repeated text went on.
 _Avoid_: speculative token, guess
 
 **Verification**:
@@ -355,14 +363,14 @@ The small fixed-layout record in unified memory through which the host and a ste
 _Avoid_: step args, context struct
 
 **Kernel family**:
-One `.cu` translation unit and the one launcher that fronts it; the unit of the kernel inventory (K01–K14).
+The kernels that do one job of a step and the launcher that fronts them; the unit of the kernel inventory (K01–K14, and K15–K19 for later architectures, on the reference backend only).
 _Avoid_: op, primitive, kernel (alone, when the family is meant)
 
 **Entry point**:
 One `__global__` CUDA function inside a kernel family.
 
 **Launcher**:
-The one `extern "C"` function of a kernel family that enqueues its entry points on a CUDA stream.
+The `extern "C"` function of a kernel family that enqueues its entry points on a CUDA stream. The EAGLE-3 drafter has two more, which run kernels of K02 and K03.
 
 **Backend**:
 An adapter that executes launcher calls: the CUDA backend on the GPU, the reference backend on the CPU.
@@ -480,11 +488,11 @@ _Avoid_: index (the index is its in-RAM form), journal, catalog
 ## Serving
 
 **FIFO queue**:
-The ordered list of accepted requests waiting for the single active position.
+The ordered list of accepted requests waiting for a free slot.
 _Avoid_: scheduler, batcher
 
 **Active request**:
-The one request the engine is currently prefilling or decoding.
+A request the engine is currently prefilling or decoding; there are up to `--max-concurrency` at once.
 
 **Reasoning**:
 Text the model emits between `[THINK]` and `[/THINK]`, returned separately from content.
@@ -501,7 +509,7 @@ The model's tokenizer: a byte-pair encoding over 261,144 byte-string tokens plus
 ## Verification
 
 **Baseline**:
-vLLM at commit `f3884eb` serving the same model with W25 routed experts ("vLLM W25 v3"), as measured on Spark A.
+vLLM at commit `f3884eb` serving the same model with W25 routed experts, as measured on Spark A.
 _Avoid_: production, vLLM (unqualified), the old stack
 
 **Parity**:
@@ -601,4 +609,4 @@ _Avoid_: bit width, precision
 - "stream" alone means a CUDA stream in runtime text and a residual stream in model text; qualify it wherever both appear.
 - "sequence" alone is a sequence of tokens; the unit of a trellis code is a **trellis sequence**, and its bits are a **bit stream**.
 - "depth" is never used for K: `params.json` has `mtp.depth = 3` while the baseline and sparkplug run K = 2. A window that is not a chain is described by its longest path K and its node count N.
-- "profile" alone is banned: say **runtime profile** (`--profile`, the `moe` or `dense` path), **kernel profile** (`--profile-kernels`, `bench --suite kernels`: time per kernel family) or **recipe** (the formats of the weights).
+- "profile" alone is banned: say **runtime profile** (`--profile`, the `moe` or `dense` path), **kernel profile** (`bench --suite kernels`: time per kernel family; `--profile-kernels` is planned, not built) or **recipe** (the formats of the weights).

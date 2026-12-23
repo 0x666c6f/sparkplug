@@ -1,7 +1,7 @@
 # Deploying `sparkplug serve` on a DGX Spark
 
 This runbook covers running `sparkplug serve` as a systemd service on a DGX Spark (GB10), operating
-it, and benchmarking it against the vLLM W25 v3 baseline with
+it, and benchmarking it against the vLLM baseline with
 [prod-bench](../tools/prod_bench/README.md). The unit and its files are in
 [`deploy/systemd/`](../deploy/systemd/).
 
@@ -215,7 +215,8 @@ code is about the file: 0 if it can be read, whatever it says, 3 if it is damage
 cannot be opened. `tar -xzf` opens a bundle too. No key, no text of a request, no home directory, no
 name of the host and no IP address is in it. The addresses that every machine has stay, such as 127.0.0.1
 and 0.0.0.0: they say whether others can reach the server. The name of another machine may be in it, such
-as that of the collector in `--otlp-endpoint`.
+as that of the collector in `--otlp-endpoint`. No command writes a bundle yet: the crate `sparkplug-diag` has what a
+server needs for it, and `serve` does not use it.
 
 Then start the service:
 
@@ -376,7 +377,7 @@ From [API_AND_CLI.md](API_AND_CLI.md) §1.3:
 
 ## 8. One server on the GPU at a time
 
-The W25 v3 baseline's vLLM EngineCore held 49,481 MiB of GPU memory `[MEASURED: nvidia-smi in
+The baseline's vLLM EngineCore held 49,481 MiB of GPU memory `[MEASURED: nvidia-smi in
 <baseline-run>/evidence/serving.md]`. Memory aside, two servers share the GPU's bandwidth and SMs, so
 neither one's timing means anything while the other runs. The study's rule is to benchmark only on
 a fresh server, never next to live traffic `[STUDY.md §5, common protocol]`.
@@ -397,7 +398,7 @@ a fresh server, never next to live traffic `[STUDY.md §5, common protocol]`.
 
 The study sets three rules for this `[STUDY.md §5]`:
 
-- **Control.** The control is W25 v3 relaunched **in the same session** with identical flags.
+- **Control.** The control is the baseline, relaunched **in the same session** with identical flags.
 - **No historical control.** Historical numbers are not an acceptable control: the 92.94 / 180.69 /
   237.96 tok/s of the study were measured with a different protocol
   ([prod-bench README](../tools/prod_bench/README.md), *How the historical numbers differ*).
@@ -409,7 +410,7 @@ The procedure alternates one server at a time, both measured by the same prod-be
 R=results/$(date +%Y%m%d-%H%M)
 DS=/path/to/gsm8k/test.jsonl                   # rows with question and gold, as the study's harness used
 
-# 1. The control: vLLM W25 v3 with its recorded launch command, alone on the GPU.
+# 1. The control: the vLLM baseline with its recorded launch command, alone on the GPU.
 #    The study served it as `spark` on 127.0.0.1.
 systemctl stop sparkplug
 #    … start the baseline, wait for its /health …
@@ -429,7 +430,7 @@ prod-bench compare --baseline "$R/vllm" --candidate "$R/sparkplug" \
 ```
 
 **Pairing.** G-Q1 pairs against the baseline's per-item results. Pairing against the same-session
-control (as above) is the study's G3 practice. The W25 v3 reference rows (289 / 300 correct
+control (as above) is the study's G3 practice. The baseline's reference rows (289 / 300 correct
 `[MEASURED: <baseline-run>/evidence/gsm.jsonl]`) work as well: `--gsm8k-baseline <copy of gsm.jsonl>`.
 That file is not part of this repository, so archive a copy with the results.
 
@@ -442,8 +443,8 @@ Check that the two sides are comparable before reading the numbers:
    checks this and marks a setting *not comparable* otherwise. A different count means a different
    chat template or reasoning setting: sparkplug renders `reasoning_effort` `high` unless the request
    sets it.
-2. **Exact token counts.** Every stream must emit 256 tokens. `sparkplug serve` doesn't implement
-   `ignore_eos`, so a stream that meets EOS early is flagged, and that setting isn't comparable.
+2. **Exact token counts.** Every stream must emit 256 tokens. prod-bench asks for `ignore_eos`, and both servers
+   honour it. A stream that ends early all the same is flagged, and that setting isn't comparable.
 3. **Sampling.** Only T = 0.6 is affected; T = 0 is greedy. sparkplug applies `top_p 1.0` and
    `min_p 0.005` unless a request sets them; vLLM applies the model's generation config. If they
    differ, pin both sides with `--extra-body '{"top_p": 1.0, "min_p": 0.005}'`. Both servers accept

@@ -39,7 +39,8 @@ character from Synology `.spk` and SharePoint `.sppkg`.
 - Loading goes through four residency tiers selected by a probe of device attributes — registered
   zero-copy, pageable zero-copy, pinned copy, device copy. Which zero-copy tier the GB10 supports is
   `[UNVERIFIED]`; the fallback tiers are what both existing engines already do.
-- Payload checksums are verified by the converter and on demand, not on the serving path.
+- Payload checksums are verified by the converter and on demand, not on the serving path. Since M2 the loader checks
+  what it copied to device memory, tensor by tensor ([WEIGHT_FORMAT.md](../WEIGHT_FORMAT.md) §7.6).
 
 ## Consequences
 
