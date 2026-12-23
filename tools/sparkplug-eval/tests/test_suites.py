@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import unittest
 
 from support import HarnessTest  # noqa: I001 - it makes the tools importable, so it comes first
@@ -292,6 +293,26 @@ class VerdictsTest(unittest.TestCase):
             self.assertEqual(verdict.reason, reason, f"{message}: {verdict}")
             self.assertTrue(verdict.detail)
 
+    def test_a_model_that_only_writes_line_feeds_is_refused_at_once(self):
+        item = ALL["json"][0]
+        blank = "\n" * 5000
+        for content in (f"```json{blank}{{", f"```{blank}{{}}```", f"```json\n{{{blank}``"):
+            started = time.process_time()
+            self.assertEqual(suites.judge(item, saying(content)).reason, "not JSON")
+            self.assertLess(time.process_time() - started, 5)
+        right = json.dumps(item.expected)
+        for fenced in (f"```json\n{right}\n```", f"```\n\n  {right}\n\n```", f"```json  \r\n{right}\r\n  ```\n"):
+            self.assertTrue(suites.judge(item, saying(fenced)).right, fenced)
+
+    def test_a_model_that_repeats_a_bracket_has_no_answer(self):
+        for deep in ("[" * 3000 + "]" * 3000, '{"a":' * 3000 + "1" + "}" * 3000, "[" * 200_000):
+            self.assertEqual(suites.judge(ALL["json"][0], saying(deep)).reason, "not JSON")
+            self.assertIn("the content is not JSON", suites.nonconforming(ALL["json"][0], saying(deep)))
+            item = next(item for item in ALL["tools"] if item.expected)
+            called = calling((item.expected[0]["name"], deep))
+            self.assertEqual(suites.judge(item, called).reason, "arguments are not JSON")
+            self.assertIn("it has more than 256 levels", suites.nonconforming(item, called))
+
     def test_only_a_wrong_answer_can_have_been_cut_off(self):
         cut = suites.judge(ORDER, saying('{"name": "Ada", "pri'), "length")
         self.assertEqual(cut.reason, "cut off")
@@ -355,6 +376,13 @@ class ScriptTest(HarnessTest):
         self.assertEqual([one["id"] for one in shown], ["json-000", "json-001", "json-002"])
         self.assertEqual(shown[0]["expected"], suites.build("json", 5, 1)[0].expected)
         self.assertEqual(self.run_tool(suites, "essays"), kit.USAGE)
+
+    def test_the_first_ones_can_be_read_alone(self):
+        process = self.start("suites.py", "json", "--items", 240)
+        self.assertEqual(json.loads(process.stdout.readline())["id"], "json-000")
+        process.stdout.close()  # as `head -1` does
+        self.assertEqual((process.stderr.read(), process.wait(60)), ("", kit.OK))
+        process.stderr.close()
 
 
 if __name__ == "__main__":
