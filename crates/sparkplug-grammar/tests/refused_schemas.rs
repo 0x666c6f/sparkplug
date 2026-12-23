@@ -553,4 +553,12 @@ fn a_one_of_that_stays_undecided_is_still_exact() {
     let schema = format!(r#"{{"type": "object", "oneOf": [{}]}}"#, list(200, |i| format!(r#"{{"required": ["a{i}"]}}"#)));
     let grammar = Arc::new(compile(&schema).unwrap());
     assert!(takes(&grammar, br#"{"a7":1,"b":2}"#) && !takes(&grammar, br#"{"a7":1,"a8":2}"#) && !takes(&grammar, b"{}"));
+    // The same with branches that require many names each.
+    let required = |name: char, n: usize| format!(r#"{{"required": [{}]}}"#, list(n, |i| format!(r#""{name}{i}""#)));
+    let schema = format!(r#"{{"type": "object", "oneOf": [{}, {}, {}]}}"#, required('a', 1), required('b', 64), required('c', 100));
+    let grammar = Arc::new(compile(&schema).unwrap());
+    assert_eq!(grammar.obstacle().map(|e| &e.reason), Some(&Reason::Undecided));
+    let all_of_b = list(64, |i| format!(r#""b{i}":0"#));
+    let (one, two) = (format!("{{{all_of_b}}}"), format!(r#"{{"a0":0, {all_of_b}}}"#));
+    assert!(takes(&grammar, br#"{"a0":0,"b1":0,"c99":0}"#) && takes(&grammar, one.as_bytes()) && !takes(&grammar, two.as_bytes()));
 }

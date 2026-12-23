@@ -441,6 +441,9 @@ impl<'a> Compiler<'a> {
                     return Ok(None);
                 }
                 let lacking: Vec<Place> = other.required.iter().filter(|n| !has.contains(**n)).map(|n| self.schemas.without(n)).collect();
+                if alternatives.len() + ways.len() * lacking.len() > MAX_CELLS {
+                    return Ok(None);
+                }
                 ways = ways.iter().flat_map(|w| lacking.iter().map(|l| union(w, &[*l]))).collect();
                 ways.sort_unstable();
                 ways.dedup();
