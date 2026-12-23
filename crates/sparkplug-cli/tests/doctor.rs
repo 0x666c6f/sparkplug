@@ -98,6 +98,12 @@ fn doctor_ends_with_the_exit_code_of_serve() {
     let answers = r#"{"sparkplug_self_check": 1, "artifact_uuid": "00", "prompts": [{"name": "a", "text": "a", "prompt": [1], "tokens": [2]}]}"#;
     std::fs::write(&not_ours, answers).unwrap();
     let good = &f.artifact;
+    let (known, beyond) = (dir.path().join("known.json"), dir.path().join("beyond.json"));
+    let o = run(&["serve", s(good), "--checkpoint-budget", "1MiB", "--self-check-record", "--self-check", s(&known)]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let mut edited: Value = serde_json::from_slice(&std::fs::read(&known).unwrap()).unwrap();
+    edited["prompts"][0]["tokens"][0] = 1_000_000.into();
+    std::fs::write(&beyond, edited.to_string()).unwrap();
     let mut cases = vec![
         (vec![s(&missing)], 6, "artifact"),
         (vec![s(dir.path())], 3, "artifact"),
@@ -133,6 +139,14 @@ fn doctor_ends_with_the_exit_code_of_serve() {
         // `serve` reads the known answers first.
         (vec![s(&junk), "--self-check", s(&missing)], 6, "self_check"),
         (vec![s(&junk), "--self-check", s(&junk)], 2, "self_check"),
+        (vec![s(good), "--self-check", s(&known), "--max-context", "64"], 2, "self_check"),
+        (vec![s(good), "--self-check", s(&beyond)], 2, "self_check"),
+        (vec![s(good), "--self-check-record", "--self-check", "off"], 2, "self_check"),
+        (vec![s(good), "--self-check-record", "--self-check", s(&junk)], 2, "self_check"),
+        (vec![s(&own), "--self-check-record", "--self-check", s(&own)], 2, "self_check"),
+        (vec![s(&junk), "--self-check-record", "--self-check", "/no/such/folder/answers.json"], 6, "self_check"),
+        // It verifies the weights unasked: the answers are worth no more than they are.
+        (vec![s(&weights), "--self-check-record"], 3, "artifact"),
     ];
     // Two faults in one: the footer no longer matches the header, and there is no GPU for it.
     let nano = write("nano.splug", &arch(ArchId::NEMOCHONK_NANO.0));
@@ -210,6 +224,34 @@ fn a_cache_that_the_model_does_not_use_stops_nobody() {
         Server::try_start_on(dense, flags).unwrap_or_else(|(code, says)| panic!("exit {code:?}: {says}"));
     }
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "nothing was made there");
+}
+
+/// `serve --self-check-record` does not listen, and its file need not be there yet. One that is may be from other flags.
+#[test]
+fn known_answers_can_be_recorded_beside_a_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("answers.json");
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    let flags = [s(&fixture().artifact), "--port", &port, "--checkpoint-budget", "1MiB", "--self-check", s(&file), "--self-check-record"];
+    for more in [&[][..], &["--router-min-k", "2"]] {
+        let (flags, before) = ([&flags[..], more].concat(), std::fs::read(&file).ok());
+        let (exit, v) = doctor(&flags);
+        let status = |name| check(&v, name)["status"].as_str();
+        assert_eq!((exit, status("port"), status("self_check")), (0, Some("skipped"), Some("ok")), "{v}");
+        assert_eq!(std::fs::read(&file).ok(), before, "doctor only looks");
+        let o = run(&[&["serve"], &flags[..]].concat());
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+    }
+    // They need more room than a slot has: with `auto` the server starts, and does without.
+    let auto = dir.path().join("a.splug");
+    std::fs::copy(&fixture().artifact, &auto).unwrap();
+    std::fs::rename(&file, dir.path().join("a.selfcheck.json")).unwrap();
+    for (context, status, prompts) in [("4096", "ok", 6), ("256", "ok", 5), ("64", "warn", 6)] {
+        let (exit, v) = doctor(&[s(&auto), "--port", "0", "--router-min-k", "2", "--max-context", context]);
+        let c = check(&v, "self_check");
+        assert_eq!((exit, c["status"].as_str(), c["data"]["prompts"].as_u64()), (0, Some(status), Some(prompts)), "{context}: {v}");
+    }
 }
 
 /// More than any machine has: said, and not tried.

@@ -125,7 +125,7 @@ struct Model {
 impl Model {
     fn open(path: &Path, a: &ServeArgs) -> Result<Model> {
         let id = model::declared_arch(path)?;
-        let opts = OpenOptions { verify_payload: a.verify_payload, ..OpenOptions::default() };
+        let opts = OpenOptions { verify_payload: verifies(a), ..OpenOptions::default() };
         let (store, _) = MmapStore::prepare(path, &opts)?;
         let (arch, router, profile, max_context) = model::architecture(&store, &a.engine)?;
         let profile = resolve_runtime_profile(profile, &router, store.tensors()).map_err(|e| Fail::usage(e.to_string()))?;
@@ -161,6 +161,11 @@ impl Model {
     }
 }
 
+/// Whether `serve` reads every byte of the weights before it does anything with them.
+fn verifies(a: &ServeArgs) -> bool {
+    a.verify_payload || a.guard.self_check_record
+}
+
 fn artifact(a: &ServeArgs) -> (Check, Option<Model>) {
     let Some(path) = &a.artifact else {
         let none = Check::new("artifact", Status::Skipped, "none was named, so neither it nor the memory it needs is checked");
@@ -182,7 +187,7 @@ fn artifact(a: &ServeArgs) -> (Check, Option<Model>) {
     };
     let art = m.store.artifact();
     let (arch, recipe, payload) = (art.arch().name(), art.recipe().name(), art.payload_span());
-    let checked = if a.verify_payload { ", every checksum right" } else { "" };
+    let checked = if verifies(a) { ", every checksum right" } else { "" };
     let detail = format!("{shown}: {arch}, {recipe}, {} of weights{checked}", size(payload));
     let three_tap = art.tensors.iter().any(|t| t.role() == Some(sparkplug_core::weights::TensorRole::MtpTaps));
     let detail = if three_tap { format!("{detail}, 3-tap EAGLE-3 drafter") } else { detail };
@@ -476,14 +481,27 @@ fn self_check(a: &ServeArgs, m: Option<&Model>, found: Result<Option<(PathBuf, K
             .advise("on a machine whose answers are right: sparkplug serve ARTIFACT.splug --self-check-record");
     };
     let uuid = sparkplug_format::checksum::hex(&m.store.artifact().header.uuid);
-    let check = match known.meant_for(&uuid, &a.engine) {
-        Ok(()) => Check::new(NAME, Status::Ok, format!("{} prompts with known answers in {}", known.prompts(), path.display())),
-        Err(why) => {
-            let status = if a.guard.self_check == SelfCheckArg::Auto { Status::Warn } else { Status::Fail(USAGE) };
-            Check::new(NAME, status, format!("{}: {why}", path.display())).advise("record them again with the flags of `serve` and --self-check-record")
-        }
+    let not_done = |why: String| {
+        let status = if a.guard.self_check == SelfCheckArg::Auto { Status::Warn } else { Status::Fail(USAGE) };
+        Check::new(NAME, status, format!("{}: {why}", path.display()))
+    };
+    let (check, known) = match known.meant_for(&uuid, &a.engine).map(|()| known.that_fit(m.arch.spec().vocab_size, m.max_context)) {
+        Err(why) => (not_done(why).advise("record them again with the flags of `serve` and --self-check-record"), known),
+        Ok(Err(why)) => (not_done(why).advise("raise --max-context, or record answers to other prompts with --self-check-record"), known),
+        Ok(Ok(asked)) => (Check::new(NAME, Status::Ok, format!("{} prompts with known answers in {}", asked.prompts(), path.display())), asked),
     };
     check.data(json!({"path": path, "prompts": known.prompts()}))
+}
+
+/// Whether `--self-check-record` could have its file.
+fn recording(a: &ServeArgs, artifact: &Path) -> Check {
+    const NAME: &str = "self_check";
+    match selfcheck::to_record(a, artifact) {
+        Ok((path, prompts)) => Check::new(NAME, Status::Ok, format!("the answers to {} prompts can be recorded in {}", prompts.len(), path.display()))
+            .data(json!({"path": path, "prompts": prompts.len()})),
+        Err(f) => Check::new(NAME, Status::Fail(f.code), f.message)
+            .advise("--self-check must name a file of known answers, or a new one that the user `serve` runs as can make"),
+    }
 }
 
 /// Whether the flight recorder could have its file: `serve` creates it, or empties the one that is there.
@@ -570,15 +588,23 @@ fn examine(machine: &Machine, a: &ServeArgs) -> Vec<Check> {
     let declared = a.artifact.as_deref().map(model::declared_arch);
     let (artifact, model) = artifact(a);
     let m = model.as_ref();
-    // `serve` reads the known answers before the artifact, and finds out whose they are when it has that.
-    let found = a.artifact.as_deref().map_or(Ok(None), |artifact| selfcheck::find(&a.guard.self_check, artifact));
-    let unread = found.is_err();
-    let (first, last) = match self_check(a, m, found) {
-        check if unread => (Some(check), None),
-        check => (None, Some(check)),
+    // `serve` reads the known answers before the artifact, and finds out whose they are when it has that. If it is to
+    // record them, their file is all that matters, and it listens nowhere.
+    let (first, last) = match a.artifact.as_deref() {
+        Some(path) if a.guard.self_check_record => (Some(recording(a, path)), None),
+        path => {
+            let found = path.map_or(Ok(None), |path| selfcheck::find(&a.guard.self_check, path));
+            match (found.is_err(), self_check(a, m, found)) {
+                (true, check) => (Some(check), None),
+                (false, check) => (None, Some(check)),
+            }
+        }
     };
     let mut checks = Vec::from_iter(trace_out(a));
-    checks.push(port(&a.host, a.port));
+    checks.push(match a.guard.self_check_record {
+        true => Check::new("port", Status::Skipped, "not needed: --self-check-record does not serve"),
+        false => port(&a.host, a.port),
+    });
     checks.extend(first);
     checks.extend([driver(machine, &a.engine, declared.as_ref()), artifact]);
     let seen = m.filter(|m| cache_is_visible(&m.path));
