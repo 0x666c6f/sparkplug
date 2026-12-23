@@ -270,11 +270,11 @@ def split_rows(rows, per):
 
 def launch_tiles(m, rows, commit, steps, hint=1):
     tiles = m.n // 16
-    if u4_applies(m, rows, commit):
+    if (commit or steps) and u4_applies(m, rows, commit):
         return [launch_u4(m)]
-    if not commit and (steps or rows <= U4_MAX_ROWS) and u4_applies(m, 1):
+    if not commit and steps and u4_applies(m, 1):
         return [launch_u4(m) if r == 1 else launch_u4_rows(m, r) for r in split_rows(rows, u4_window_rows(m, rows))]
-    if commit or steps or rows <= 8:
+    if commit or steps:
         ks = decode_ksplit(m, hint)
         per = 1 if commit else min(rows, 8)
         while per > 1 and decode_smem(m.fmt, ks, per, m.k) > LINEAR_SMEM:
@@ -342,7 +342,7 @@ def linear(m, rows, steps=True, commit=False, hint=1, wide_window=True, warps=16
     if m.fmt != "bf16" and (m.n % 16 or m.k % 32) or m.wht64 and m.n % 64:
         raise DoesNotFit(f"K03: malformed {m.name} [{m.n}, {m.k}]")
     if m.fmt == "bf16":
-        if not commit and not steps and rows > 8 and m.n % 16 == 0 and m.k % 32 == 0:
+        if not commit and not steps and m.n % 16 == 0 and m.k % 32 == 0:
             return launch_tiles(m, rows, commit, steps, hint)
         return [launch("k_linear_decode_bf16", ceil_div(m.n, 64), 256) for _ in split_rows(1 if commit else rows, 8)]
     if steps and linear_batch_takes(m, rows, commit, hint, wide_window):
@@ -376,15 +376,15 @@ def fp8_smem(fmt):
     return tables + GEMM_WARPS * line + up(GEMM_ROWS, 16) + 2 * (GEMM_ROWS // 8 * 8 * 32 * 8)
 
 
-def linear_fp8_takes(m, rows, epilogue=EPI_NONE):
+def linear_fp8_takes(m, epilogue=EPI_NONE):
     """`spk_linear_fp8_takes` for a prefill call that asks for the path, with an output on an 8-byte boundary."""
-    return rows > 8 and m.fmt in FP8_FMT and not m.wht64 and epilogue in (EPI_NONE, EPI_RELU2, EPI_ADD) and m.n >= FP8_MIN_N and m.n % 16 == 0 and m.k > 0 and m.k % 64 == 0
+    return m.fmt in FP8_FMT and not m.wht64 and epilogue in (EPI_NONE, EPI_RELU2, EPI_ADD) and m.n >= FP8_MIN_N and m.n % 16 == 0 and m.k > 0 and m.k % 64 == 0
 
 
 def linear_fp8(g, m, rows, epilogue=EPI_NONE):
     """A prefill call that asks for the FP8 path: the activations to E4M3, a row a block at a time, and the GEMM over
     them. A call outside the path's rule is K04's."""
-    if not linear_fp8_takes(m, rows, epilogue):
+    if not linear_fp8_takes(m, epilogue):
         return linear(m, rows, steps=False)
     blocks = ceil_div(rows, GEMM_ROWS)
     slab = min(blocks, max(GEMM_SLAB_BYTES // (m.k + FP8_ROW_TAIL) // GEMM_ROWS, 1))
@@ -414,13 +414,13 @@ def router_gate(g, rows, in_flight=True):
     return launch(f"k_router_gate<{'1,12' if rows == 1 else '3,12' if rows <= 3 else '8,6'}>", ceil_div(g.experts, 4), 128)
 
 
-def k05(g, rows, entry_rows=0, gate_once=True, in_flight=True):
-    """`gate_once`: False for the builds up to 411c82a, which read the gate of a batch once per eight rows."""
+def k05(g, rows, entry_rows=0, gate_once=True, in_flight=True, steps=True):
+    """`steps`: a step's rows, not a prefill's, whose gate is K04's. `gate_once`: False for the builds up to 411c82a, which read the gate of a batch once per eight rows."""
     if g.top_k > min(g.experts, ROUTER_ROUTES) or g.experts > ROUTER_EXPERTS:
         raise DoesNotFit(f"K05: top-{g.top_k} of {g.experts} experts; at most {ROUTER_ROUTES} of {ROUTER_EXPERTS}")
     if rows > 8 and entry_rows and gate_once and g.d_model % 8 == 0 and 8 * g.d_model * 2 <= BLOCK_SHARED_DEFAULT:
         out = [launch("k_router_gate_rows", (ceil_div(g.experts, 32), ceil_div(rows, 8)), 512, 8 * g.d_model * 2)]
-    elif rows <= 8 or entry_rows:
+    elif steps:
         out = [router_gate(g, r, in_flight) for r in split_rows(rows, 8)]
     else:
         out = linear(matrices(g)["router_gate"], rows, steps=False)
@@ -434,7 +434,7 @@ def k05(g, rows, entry_rows=0, gate_once=True, in_flight=True):
 # ---- K06, K07, K08: k06_experts.cu, k06_batch.cu -----------------------------------------------------
 
 W25, MXFP4, MXFP4_S2 = 0, 1, 2  # what the kernels are called with; the last is format 22, records with packed scales
-LINE_ROWS = {"k06": 32, "k07": 4, "k08": MAX_ENTRIES}
+LINE_ROWS = {"k06": 32, "k07": 0, "k08": MAX_ENTRIES}
 BATCH_ROWS = 5  # from here on a step's W25 experts of this shape take k06_batch.cu
 BATCH_SHAPE, BATCH_ROUTES = (4096, 768), 8  # the only [n_mid, k_lat] it has; the routes of an expert that share one read
 BATCH_BLOCKS = {1: 4, 2: 1}  # blocks an SM, by stage
@@ -544,13 +544,13 @@ def experts(g, fmt, rows, line_rows, queue=True, batch=False, packed=False):
             smem = 4 * (share * (k // 2 + 2 * out_rows) + share + int(queue) + groups)
             held = g.sm_count * max(blocks_per_sm(compiled(kernel)["registers"], 128, smem), 1)
             out.append(launch(kernel, min(routes * (n // out_rows), held), 128, smem))
-    elif rows > 8 and fmt == W25 and n_mid % 128 == 0 and k_lat % 128 == 0 and 4 * (max(gemm_words(1)[0], gemm_words(2)[0]) + groups) <= LINEAR_SMEM:
+    elif (rows > 8 or not line_rows) and fmt == W25 and n_mid % 128 == 0 and k_lat % 128 == 0 and 4 * (max(gemm_words(1)[0], gemm_words(2)[0]) + groups) <= LINEAR_SMEM:
         for stage, n in ((1, n_mid), (2, k_lat)):
             words, item = gemm_words(stage)
             worst = (maxg + routes // item) * ceil_div(ceil_div(n, 16), 24 * stage)
             out.append(launch(f"k_expert_gemm<{stage},{stage},256,1>", min(worst, g.sm_count), 768, 4 * (words + groups), LINEAR_SMEM))
     else:
-        nb = 1 if rows <= 8 else 4
+        nb = 1 if rows <= 8 and line_rows else 4
         for stage, subs, tiles in ((1, ceil_div(n_mid, 64), 4), (2, k_lat // 16, 1)):
             worst = (maxg + routes // (8 * nb)) * subs
             smem = 4 * (256 + 4 * 32 * nb * 4 + 8 * nb * 16 * tiles + groups)
@@ -917,13 +917,13 @@ NOT_IN_PREFILL = ("router_gate", "wk_wp", "head", "draft_head", "mtp_latent_down
 PASS = {
     "k04 every matrix": lambda g, r: [x for m in matrices(g).values() if m.name not in NOT_IN_PREFILL for x in linear(m, r, steps=False)],
     "k04 with --prefill-fp8 all": fp8_pass,
-    "k05 router, prefill": k05,
+    "k05 router, prefill": lambda g, r: k05(g, r, steps=False),
     "k07 W25 experts, prefill": k07,
     "k07 through the ring": expert_ring,
     "k10 gdp, prefill": k10,
     "k11 append, prefill": lambda g, r: k11_append(g, r, from_ctl=False),
     "k11 top-k, prefill": lambda g, r: k11_topk(g, r, start=0),
-    "k12 attention, prefill": k12,
+    "k12 attention, prefill": lambda g, r: k12(g, r, parts_floats=0),
 }
 
 

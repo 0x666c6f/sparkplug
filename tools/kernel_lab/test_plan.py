@@ -110,9 +110,10 @@ class Launches(unittest.TestCase):
                     self.assertEqual(plan.drafts_made(fake_export.play(Step(Shape(*shape), build))), shape[2], shape)
 
     def test_recorded_prefill(self):
-        """In these passes each of the 32 mixers still had a launch for its records and one for the recurrence."""
+        """In these passes each of the 32 mixers still had a launch for its records and one for the recurrence. In that of
+        33 rows each of the 8 attentions was split over blocks, and had a launch that merged them."""
         for rows, mtp, start, launches in [(4960, True, 0, 865), (4961, False, 0, 858), (33, False, 4961, 626), (5294, True, 0, 881), (5953, True, 0, 929), (7253, True, 0, 1009)]:
-            self.assertEqual(len(Prefill(rows, mtp, start).launches) + 32, launches, rows)
+            self.assertEqual(len(Prefill(rows, mtp, start).launches) + 32 + 8 * (rows <= 48), launches, rows)
 
     def test_calls_do_not_depend_on_the_streams(self):
         """A step program is one list of calls, however many slots it serves; only their launches grow."""

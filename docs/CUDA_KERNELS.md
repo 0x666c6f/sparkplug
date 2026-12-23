@@ -139,6 +139,16 @@ the projections below and what M1 measures.
   - So a batch may change which block, warp, round or launch computes something, and never the order of
     a row's sums. That order is fixed by K03's column split (a function of the matrix), by K12's split of
     the selected positions (that of one entry alone) and by K02's block.
+- **The rows of a prefill pass.** How many rows a pass has is decided by the other prompts in it and by where a
+  prompt is cut, so no launch of a prefill may choose the order of a row's sums by its number of rows. A pass of one
+  row takes the kernels of a pass of 8,192: K04 and the router's gate `k_linear_gemm`, K07 `k_expert_gemm`, K08 the
+  kernel of its long passes (`SPK_EXPERT_PREFILL` in `SpkExpertArgs.flags`), and K12 gets no `parts`, so one block adds
+  up a row. K10 and K11 choose kernels by the rows too, but theirs give the same bits. `tests/prefill_rows.rs` compares
+  launches of 1 to 145 rows with one of 200, and a prompt cut by its neighbour with the prompt alone.
+  - What it costs: behind a cached prefix, a tail of 5 to 35 rows has its first token 0.5 to 1.6 ms later, of 50 to
+    77 ms `[MEASURED]`. From about 38 rows on, and for a cold prompt, no difference shows.
+  - This holds among prefill passes. A decode step adds in another order, so the row a step computes and the row a
+    prefill computes at the same position agree to the tolerance of §6.1, not to the bit.
 - **Pinned staging buffer (as designed).** One 16 MiB `SPK_MEM_STAGING` buffer (`SPK_STAGING_BYTES`,
   `SpkStagingView`) receives a per-step record from K14 (`emit_ids`, `n_emit`, `n_acc`, flags, per slot) and
   host-sampler logits (16 rows × 262,144 × 4 B = 16 MiB); the host streams from it without a pageable copy. The
@@ -180,10 +190,10 @@ Entry points: 1 + 1 + 3 + 3 + 2 + 3 + 2 + 4 + 1 + 2 + 2 + 1 + 3 + 2 = **30**.
 | K01 | `spk_k_embed_gather` | `k01_embed.cu` | `k_embed_gather` |
 | K02 | `spk_k_resid_norm` | `k02_resid_norm.cu` | `k_resid_norm` |
 | K03 | `spk_k_linear_decode` | `k03_linear.cu`, `k03_batch.cu` | one row and windows: `k_linear_u4`, `k_linear_u4_rows`, `k_linear_decode`, `k_linear_decode_bf16`; rows of several slots: `k_linear_u4_batch`, `k_linear_fp16_batch`, `k_linear_parts` |
-| K04 | `spk_k_linear_prefill` | `k03_linear.cu`, `k04_fp8.cu` | `k_linear_gemm`; up to 8 rows K03's; with `--prefill-fp8`, for the calls of its rule, `k_fp8_quant` and `k_fp8_gemm` |
+| K04 | `spk_k_linear_prefill` | `k03_linear.cu`, `k04_fp8.cu` | `k_linear_gemm`; with `--prefill-fp8`, for the calls of its rule, `k_fp8_quant` and `k_fp8_gemm` |
 | K05 | `spk_k_router_topk` | `k05_router.cu` | `k_router_gate`, `k_router_gate_rows`, `k_router_select`, `k_router_fill` |
 | K06 | `spk_k_w25_decode` | `k06_experts.cu`, `k06_batch.cu` | `k_expert_line`, `k_expert`, `k_expert_reduce`; from 5 rows `k_expert_batch_w1`, `k_expert_batch_w2` |
-| K07 | `spk_k_w25_prefill` | `k06_experts.cu`, `k07_ring.cu` | `k_expert_gemm`; with `--expert-ring` `k_expert_ring`; up to 8 rows `k_expert_line` or `k_expert` |
+| K07 | `spk_k_w25_prefill` | `k06_experts.cu`, `k07_ring.cu` | `k_expert_gemm`; with `--expert-ring` `k_expert_ring` |
 | K08 | `spk_k_mxfp4_moe` | `k06_experts.cu`, `k08_s2.cu` | `k_expert_line` and `k_expert` compiled for MXFP4; packed scales: `k_s2_line`, `k_s2_wide` (packed by `spk_rt_s2_pack`: `k_s2_pack`, `k_s2_check`) |
 | K09 | `spk_k_gdp_decode` | `k09_decode.cu` | `k_gdp_step` |
 | K10 | `spk_k_gdp_prefill` | `k10_prefill.cu` | `k_gdp_gates`, `k_gdp_prep_scan`, `k_gdp_norm`; other geometries `k_gdp_prep_rows` and `k_gdp_scan_rows` for the second; up to 15 rows `k_gdp_prep`, `k_gdp_scan` |
@@ -412,12 +422,13 @@ and leaves the range's sums in a scratch buffer (`rt->linear_parts`). A second, 
 | Registers / shared | ≤ 64 / 64 rows × 512 columns × 2 B = 65,536 B of staged activations |
 | Roofline | Compute. Dense trunk multiply-accumulates per token: 3,384,901,632 `[TOOL]`. |
 
-**As built (M1).** `k_linear_gemm` takes passes of more than 8 rows; shorter ones run K03's kernels. A block has 24
-warps, one tile each (384 output rows), over 96 activation rows, which it stages in windows of 256 columns
-(49,152 B). It decodes the codes into BF16 operands through a table in shared memory and multiplies with
-`mma…m16n8k16…bf16.bf16.f32`, so the activations need no conversion. The grid goes through the rows in slabs whose
-activations fit 12 MiB, half of L2: the weights come from memory once a slab. The router's BF16 gate takes the same
-kernel in prefill. What was tried beside it, with the measurements, is in [M1_NOTES.md](M1_NOTES.md) §5.7.
+**As built (M1).** `k_linear_gemm` takes every pass, whatever its rows (§1.4). A block has 24 warps, one tile
+each (384 output rows), over 96 activation rows, which it stages in windows of 256 columns (49,152 B). It
+decodes the codes into BF16 operands through a table in shared memory and multiplies with
+`mma…m16n8k16…bf16.bf16.f32`, so the activations need no conversion. The grid goes through the rows in slabs
+whose activations fit 12 MiB, half of L2: the weights come from memory once a slab. The router's BF16 gate takes
+the same kernel in prefill. What was tried beside it, with the measurements, is in [M1_NOTES.md](M1_NOTES.md)
+§5.7.
 
 **As built (M2, a block does more rows).** What bounds this kernel is not the tensor core alone but what a block does
 around its MMAs, so it now does less of that for each row:
@@ -442,7 +453,7 @@ its 72 blocks are two rounds on 48 SMs where 48 were one. The times of the three
 needs two. **It is lossy, and it is another result than K04's**, not a faster way to the same one.
 
 - *Which calls.* A call takes the path if it sets `SPK_LINEAR_FP8` in `SpkLinearArgs.reserved` and all of this holds:
-  prefill (`spk_k_linear_prefill`, all rows), more than 8 rows, format INT4G32_T16 or MXFP8_T16, N ≥ 1,024
+  prefill (`spk_k_linear_prefill`, all rows, however many), format INT4G32_T16 or MXFP8_T16, N ≥ 1,024
   (`SPK_FP8_MIN_N`) and a multiple of 16, K a multiple of 64, `y` and `add` on 8-byte boundaries, and an epilogue of
   NONE, ADD_BF16 or CLAMPED_RELU2_BF16 with a clamp that is a power of two from 0.5 to 256. Any other call is computed
   as if the bit were not there, bit for bit. K03 never reads the bit: a decode step is the step it was. The rule is one
@@ -1037,9 +1048,10 @@ per row); scores for all heads come from there (a lane holds 32 key values of on
 registers and reads `q` from a layout in which the eight slices of a warp hit eight banks); the chunk
 then joins a running softmax per head — maximum so far, Σ exp(score − maximum), and per channel
 Σ exp(score − maximum) · V, rescaled when the maximum moves. Grid `<<<dim3(M, B), 256>>>`: B = 1 when
-the rows fill the device (prefill), and the block stores the output; otherwise B is as large as
-`SpkSmqaArgs.parts` and the device's block slots allow (one block per chunk for a decode row), each
-block stores (maximum, sum, partial sums) and `k_smqa_merge` `<<<dim3(M, heads), 256>>>` combines them
+the call brings no `SpkSmqaArgs.parts` (prefill, whatever its rows: §1.4) or the rows fill the device,
+and the block stores the output; otherwise B is as large as `parts` and the device's block slots allow
+(one block per chunk for a decode row), each block stores (maximum, sum, partial sums) and `k_smqa_merge`
+`<<<dim3(M, heads), 256>>>` combines them
 in block order. The result is a function of the inputs and of B, never of timing; it differs from the
 reference by rounding only (rel ≤ 1e-4 holds as a stored-BF16 bound, §6.1). Any selection is accepted:
 negative entries and entries past the capacity count for nothing, in any order. Limits: `head_dim` ≤

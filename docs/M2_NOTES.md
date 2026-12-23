@@ -777,7 +777,9 @@ session.
 - **Since then** a program takes up to sixteen slots and 32 rows, and `--step-batch` is 16 by default (c533a09). Slots
   that K14 samples and slots that the host samples can share one (37f8d42). `serve` picks K by what a draft costs,
   how often it was right (`--k-policy auto`, 5d4feb6) and how sure the drafter is of it (ba361fc); the rule above is
-  `--k-policy fixed`. A prefill pass can hold rows of several prompts (3959f9b).
+  `--k-policy fixed`. A prefill pass can hold rows of several prompts (3959f9b). That broke the sentence above on the
+  text of a stream until the rows of a prefill stopped depending on the length of the pass: of two cold prompts
+  that left 26 rows for their last pass, one could take another text than alone ([CUDA_KERNELS.md](CUDA_KERNELS.md) §1.4).
   [ARCHITECTURE.md](ARCHITECTURE.md) §7.3 describes the tick as it is now.
 
 The aggregate rate with distinct prompts grew in this order (`sparkplug serve`, T = 0, 128 tokens a stream,

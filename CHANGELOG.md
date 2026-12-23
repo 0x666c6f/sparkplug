@@ -117,10 +117,10 @@ All notable changes to this project are documented in this file. The format is b
 - A CPU reference of NemoChonk-Nano's vision encoder and of its preprocessing, with the encoder's contract read from
   the checkpoint. The engine does not read images yet: there is no converter change, no server change and no device
   code ([docs/P6_PIXTRAL_VISION_SPEC.md](docs/P6_PIXTRAL_VISION_SPEC.md)).
-- `--prefill-fp8 CLASSES` (off by default) lets a prefill pass of more than 8 rows multiply the named classes of dense
+- `--prefill-fp8 CLASSES` (off by default) lets a prefill pass multiply the named classes of dense
   matrices on the FP8 tensor core, with the activations rounded to E4M3. **It is lossy**: a prompt's state is no longer
   the one the default path computes, the tokens may differ, and a row prefilled is not the row a decode step computes.
-  No weight is copied or requantised: INT4 tiles are the operand as stored. Decode steps, shorter passes and every
+  No weight is copied or requantised: INT4 tiles are the operand as stored. Decode steps and every
   other matrix keep their code, and with the switch off nothing changes. With `all` on the GB10 a cold prefill of
   5,960 or of 8,139 tokens is 12.9 % shorter, and the likelihood of 76,481 tokens of the evaluation harness's texts is
   the same within 0.001 nat a token; 18 of 22 greedy answers take other tokens, and the harness has not judged the
@@ -459,6 +459,11 @@ All notable changes to this project are documented in this file. The format is b
   `doctor --json`). They were in no sum.
 - A request that found no memory, or whose format allowed no further token, ends as `rejected` in the flight recorder, the
   diagnostics bundle and the traces. It was `failed`, as if the engine had a fault.
+- A prompt's text no longer depends on the prompts that are read with it, nor on how much of it is cached. A prefill
+  pass with few rows (48 or fewer for the attention, 8 or 16 for other kernels) added up a row's sums in another order
+  than a longer one. Two cold prompts that left such a pass between them, or a prompt with so few tokens behind its
+  cached prefix, could take another token at temperature 0 than the prompt alone and cold. A short tail behind a cached
+  prefix is read up to 1.6 ms slower for it.
 
 ## [0.1.0] - 2026-12-22
 

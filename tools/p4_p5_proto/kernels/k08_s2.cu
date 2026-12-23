@@ -565,7 +565,7 @@ SpkStatus launch_s2(SpkRt* rt, const SpkExpertArgs* a, uint32_t line_rows) {
   s1.plane = s2.plane = plane;
   s1.plane_stride = s2.plane_stride = FMT == X_MXFP4_S2 || plane == s1.e.rec + s1.e.off_scales ? s1.e.stride : kPlane;
   if (((uintptr_t)w.dev | (uintptr_t)plane) & 127u) return spk_fail(rt, SPK_E_UNSUPPORTED, "K08 S2: experts or S2 planes are not line-aligned");
-  if (a->rows > line_rows) {
+  if (a->rows > line_rows || (a->flags & SPK_EXPERT_PREFILL)) {
     SPK_TRY((launch_s2_wide<FMT, 1>(rt, s1)));
     return launch_s2_wide<X_MXFP4, 2>(rt, s2);
   }

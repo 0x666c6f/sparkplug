@@ -163,7 +163,7 @@ pub struct EngineConfig {
     /// L2 instead of 640 MiB that do not (`Backend::expert_ring`). The tokens are the same either way.
     pub expert_ring: bool,
     /// K04 on the FP8 tensor core for the dense matrices of these classes (`--prefill-fp8`; none). **Lossy**,
-    /// unlike every other switch here: a prefill pass of more than 8 rows rounds the activations of those
+    /// unlike every other switch here: a prefill pass rounds the activations of those
     /// matrices to E4M3, so the tokens can differ, a row prefilled is not the row decoded (I8), and the
     /// configuration carries the `lossy` tag ([`PrefillFp8`]). 25 to 101 MB of scratch for 8,192 rows.
     pub prefill_fp8: PrefillFp8,

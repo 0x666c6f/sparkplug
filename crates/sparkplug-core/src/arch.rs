@@ -336,7 +336,7 @@ impl Fp8Class {
 
 /// The classes of matrices a prefill pass computes on the FP8 tensor core (`--prefill-fp8`); none by default.
 ///
-/// **Lossy.** With a class in the set, a prefill pass of more than 8 rows rounds the activations of the class's
+/// **Lossy.** With a class in the set, a prefill pass rounds the activations of the class's
 /// matrices to E4M3, three bits of mantissa: its rows are not the rows of decode steps over the same tokens, and
 /// invariant I8 and the kernels' parity bound do not hold for those matrices (ARCHITECTURE.md §7.2,
 /// CUDA_KERNELS.md §6.1). Decode steps, and everything else of a pass, are computed as without the set.

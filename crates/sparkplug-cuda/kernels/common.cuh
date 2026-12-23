@@ -332,7 +332,8 @@ static inline void spk_launch_alone(SpkRt* rt, void (*kernel)(KArgs...), dim3 gr
   } while (0)
 
 /* The dense linear launch K03 and K04 share with the router gate of prefill and the full head of
- * K13 (k03_linear.cu). `steps`: the rows are a step program's, and each has the bits it has alone. */
+ * K13 (k03_linear.cu). `steps`: the rows are a step program's. A row has the bits it has alone either
+ * way, but not the same ones. */
 SpkStatus spk_linear_launch(SpkRt* rt, const SpkLinearArgs* a, const char* what, bool steps);
 
 /* Element m of rows `stride` bytes apart. The stride is a 64-bit kernel parameter, never a constant

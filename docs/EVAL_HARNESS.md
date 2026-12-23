@@ -67,7 +67,8 @@ the server's K, `auto` or a number.
 `--compare none`. Each other axis takes one more arm.
 
 **The text is judged too, on sparkplug.** It promises that a token depends on the prompt, the sampling and the seed
-alone, not on K, on the neighbours or on where the prompt came from ([ARCHITECTURE.md](ARCHITECTURE.md) §7.2, I8). So
+alone, not on K, on the neighbours or on where the prompt came from ([ARCHITECTURE.md](ARCHITECTURE.md) §7.2, I8, which
+names the tolerance that is left: rows that a decode step computed and a later prompt takes from the cache). So
 `same-text@…` fails on the first text that differs, long before enough answers are lost to notice. No other server
 promises that, and there it is not judged.
 

@@ -8,8 +8,9 @@
  *                  microseconds.
  *                  A step program over several slots (`entry_rows`) with more rows takes
  *                  router_gate_rows, one pass over the gate with the operations of router_gate in
- *                  its order: every row has the logits it has alone. Prefill takes the BF16 path of
- *                  K04 (tensor-core GEMM) instead.
+ *                  its order: every row has the logits it has alone. Prefill, which has no control
+ *                  block, takes the BF16 path of K04 (tensor-core GEMM) instead, for any number of
+ *                  rows: a row's logits must not depend on how many rows are read with it.
  *   router_select  one warp per row. Each lane owns the experts ≡ lane (mod 32); a pass picks the
  *                  best remaining key (ties to the lower id), so slot s is the s-th best. Pruning,
  *                  renormalisation and the kept count are warp-synchronous: lane s is route s and
@@ -516,7 +517,7 @@ extern "C" SpkStatus spk_k_router_topk(SpkRt* rt, const SpkRouterArgs* a) {
       spk_launch(rt, k_router_gate_rows, dim3((E + 2u * kGateWarps - 1u) / (2u * kGateWarps), (sel + kGateRows - 1u) / kGateRows), kGateWarps * 32u,
                  kGateRows * p.d * 2u, p);
       SPK_TRY(spk_launched(rt, "K05 router_gate_rows"));
-    } else if (sel <= 8u || a->entry_rows) {
+    } else if (a->ctl) {
       for (uint32_t r = 0; r < sel; r += 8u) {
         RouterP q = p;
         q.x = p.x + (uint64_t)r * p.d;

@@ -385,7 +385,7 @@ float clamp_of(const SpkLinearArgs* a) { return a->clamp == 0.0f ? 16.0f : a->cl
  * tests/launchers.rs holds the two rules to each other. */
 bool spk_linear_fp8_takes(const SpkLinearArgs* a) {
   const SpkWeight& w = a->w;
-  if (!(a->reserved & SPK_LINEAR_FP8) || a->row_sel != SPK_ROWS_ALL || a->rows <= 8u) return false;
+  if (!(a->reserved & SPK_LINEAR_FP8) || a->row_sel != SPK_ROWS_ALL) return false;
   if (w.format != SPK_FMT_INT4G32_T16 && w.format != SPK_FMT_MXFP8_T16) return false;
   if (w.n < SPK_FP8_MIN_N || w.n % 16u != 0 || w.k == 0 || w.k % 64u != 0) return false;
   /* Four outputs, and their addends, move as 8 bytes. */

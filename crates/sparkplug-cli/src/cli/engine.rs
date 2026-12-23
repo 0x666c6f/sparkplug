@@ -178,7 +178,7 @@ pub struct EngineArgs {
     /// either way. Without effect unless the state is in device memory.
     #[arg(long, env = "SPARKPLUG_ON_DEMAND_KV", value_parser = boolean())]
     pub on_demand_kv: bool,
-    /// LOSSY, and off unless asked for: prefill passes of more than 8 rows compute the dense matrices of
+    /// LOSSY, and off unless asked for: prefill passes compute the dense matrices of
     /// these classes on the FP8 tensor core, which rounds their activations to E4M3 (three bits of
     /// mantissa). A cold prompt is read faster; its rows are no longer those of decode steps, the
     /// tokens can differ, and the kernels' parity bound does not hold for these matrices. `all` is the
