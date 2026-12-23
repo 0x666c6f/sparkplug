@@ -118,6 +118,23 @@ __device__ __forceinline__ uint32_t clamped_relu2_pair(float lo, float hi, const
 __device__ __forceinline__ float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
 __device__ __forceinline__ float siluf(float x) { return x * sigmoidf(x); }
 
+/* 1.0f / y for |y| from 2^-60 to 2^100, sqrtf(y) for y in that range and siluf(x) for |x| < 64, without the branch to a slow
+ * path that the compiler puts into every division and square root: a loop over many values then stays one block, whose
+ * latencies overlap. A division and a square root are correctly rounded and so are these, hence the same bits (checked for every
+ * float of the ranges). Outside them a caller takes the plain functions. */
+__device__ __forceinline__ float rcp_in_range(float y) {
+  float r;
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(y));
+  return __fmaf_rn(r, __fmaf_rn(-y, r, 1.0f), r);
+}
+__device__ __forceinline__ float sqrt_in_range(float y) {
+  float r;
+  asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(y));
+  const float s = __fmul_rn(y, r);
+  return __fmaf_rn(__fmaf_rn(-s, s, y), __fmul_rn(0.5f, r), s);
+}
+__device__ __forceinline__ float silu_in_range(float x) { return x * rcp_in_range(1.0f + expf(-x)); }
+
 /* ---- tensor core --------------------------------------------------------------------------- */
 
 /* D(16×8, f32) += A(16×16, f16, row-major fragment) · B(16×8, f16, column-major fragment).

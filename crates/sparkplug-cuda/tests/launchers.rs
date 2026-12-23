@@ -400,7 +400,7 @@ fn calls() -> Vec<(&'static str, Vec<u64>, Vec<&'static str>)> {
         ("spk_m2_mxfp4_w2_sparse", words(&sparse_w2()), vec!["k_w2_sparse", "k_expert_reduce"]),
         ("spk_k_gdp_decode", words(&mixer()), vec!["k_gdp_step"]),
         ("spk_k_gdp_prefill", words(&mixer_pass(8)), vec!["k_gdp_prep", "k_gdp_scan"]),
-        ("spk_k_gdp_prefill", words(&mixer_pass(256)), vec!["k_gdp_gates", "k_gdp_prep_rows", "k_gdp_scan_rows", "k_gdp_norm"]),
+        ("spk_k_gdp_prefill", words(&mixer_pass(256)), vec!["k_gdp_gates", "k_gdp_prep_scan", "k_gdp_norm"]),
         ("spk_k_dsa_index", words(&index(SPK_DSA_APPEND)), vec!["k_dsa_dots", "k_dsa_append"]),
         ("spk_k_dsa_index", words(&index(SPK_DSA_TOPK)), vec!["k_dsa_scan", "k_dsa_select"]),
         ("spk_k_smqa_attend", words(&attend()), vec!["k_smqa_tc", "k_smqa_merge"]),
@@ -555,7 +555,16 @@ fn expert_buffers_off_a_16_byte_boundary_take_the_plain_kernel() {
     }
 }
 
-/// K10's scan over a window copies records by 16 bytes and gates by 4: other buffers take the scan that loads by words.
+/// K10's prep and scan in one kernel are for the geometry of the model: another one has its vectors in the records, between two kernels.
+#[test]
+fn a_window_of_another_geometry_goes_through_the_records() {
+    let a = mixer_pass(256);
+    for other in [SpkGdpPrefillArgs { householder: 2, ..a }, SpkGdpPrefillArgs { key_dim: 64, ..a }, SpkGdpPrefillArgs { value_dim: 48, ..a }] {
+        launches("spk_k_gdp_prefill", &other, &["k_gdp_gates", "k_gdp_prep_rows", "k_gdp_scan_rows", "k_gdp_norm"]);
+    }
+}
+
+/// K10's kernels for a window load records by 16 bytes and gates by 4: other buffers take the scan that loads by words.
 #[test]
 fn records_off_a_16_byte_boundary_take_the_plain_scan() {
     let a = mixer_pass(256);

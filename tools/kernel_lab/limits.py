@@ -527,6 +527,8 @@ def k08(g, rows, queue=True, packed=False, fmt=MXFP4):
 GDP_SMEM, GDP_MAX_ROWS = 101376, 8
 GDP_MAX_CHAIN = GDP_MAX_ROWS - 1  # factor records a state may be rebuilt from: a window's rows but the last
 STATE_PER_THREAD, SCAN_THREADS, PREP_WARPS = 8, 1024, 8
+RUN_KEY, RUN_HOUSEHOLDER, RUN_ROWS, RUN_CHUNK = 128, 3, 32, 16  # k_gdp_prep_scan: its geometry, a block's state rows, tokens of a chunk
+RUN_SMEM = 4 * 2 * RUN_CHUNK * ((RUN_HOUSEHOLDER + 1) * (RUN_KEY + RUN_ROWS) + 4)
 
 
 def gdp_threads(g):
@@ -608,17 +610,18 @@ def k10(g, rows):
     roles = g.householder + 1
     if rows < 16:
         return [launch("k_gdp_prep", (g.gdp_heads, min(rows * roles, 16384)), 256), launch("k_gdp_scan", g.gdp_heads, threads)]
-    out = [
-        launch("k_gdp_gates", (ceil_div(g.gdp_heads * roles, 8), ceil_div(rows, 8)), 256),
-        launch("k_gdp_prep_rows", ceil_div(rows * roles * g.gdp_heads, PREP_WARPS), 256),
-    ]
+    out = [launch("k_gdp_gates", (ceil_div(g.gdp_heads * roles, 8), ceil_div(rows, 8)), 256)]
     part = g.value_dim // 4
     aligned = g.record_floats % 4 == 0 and g.conv_channels % 2 == 0 and part % 2 == 0
+    norm = launch("k_gdp_norm", (g.gdp_heads, ceil_div(rows, 8)), 256)
+    if aligned and (g.key_dim, g.householder) == (RUN_KEY, RUN_HOUSEHOLDER) and g.value_dim % RUN_ROWS == 0:
+        return [*out, launch("k_gdp_prep_scan", (g.gdp_heads, g.value_dim // RUN_ROWS), 256, RUN_SMEM, RUN_SMEM), norm]
+    out.append(launch("k_gdp_prep_rows", ceil_div(rows * roles * g.gdp_heads, PREP_WARPS), 256))
     part_threads = up(part * per_row, 32)
     if aligned and g.value_dim % 4 == 0 and part <= 64 and g.householder <= 4 and part_threads <= SCAN_THREADS // 2:
         smem = 8 * (4 * up(g.record_floats, 32) + 2 * part) + 8 * part
-        out.append(launch(f"k_gdp_scan_rows<{16 if per_row == 16 else 0}>", (g.gdp_heads, 4), part_threads, smem))
-        out.append(launch("k_gdp_norm", (g.gdp_heads, ceil_div(rows, 8)), 256))
+        out.append(launch("k_gdp_scan_rows", (g.gdp_heads, 4), part_threads, smem))
+        out.append(norm)
     else:
         out.append(launch("k_gdp_scan", g.gdp_heads, threads))
     return out
