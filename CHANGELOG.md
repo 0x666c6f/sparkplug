@@ -408,7 +408,22 @@ All notable changes to this project are documented in this file. The format is b
   up to has to be in [-100, 100].
 - `/v1/completions` with `--strict-requests` takes `response_format` `{"type": "text"}` and `null` as it does without
   the option, and refuses a JSON format with the same error in both.
-- `/v1/completions`: `echo` with `logprobs` and `ignore_eos` is refused with `param: "ignore_eos"`; the error had no `param`.
+- `/v1/chat/completions` and `/v1/responses`: with `tool_choice: "required"` or a named function every call has the name of
+  a tool of the request, also if none is `strict`. `ignore_eos` with such a request is 400 `invalid_value`; only a named
+  function with `parallel_tool_calls: false` still takes it.
+- `sdk/openapi.json` describes `/v1/messages` and `/v1/messages/count_tokens`, and all that a 429 can mean.
+- `/v1/responses`: the `response.failed` of a request that found no memory has the code `memory_full`, and that of an answer
+  that cannot go on `invalid_value`. Both were `server_error`.
+- An error of an answer that has begun names the field of its endpoint: `text.format` in `/v1/responses`,
+  `output_config.format` in `/v1/messages`.
+- `/metrics`: `device_errors_total` no longer counts requests that were refused with 400 or 429 after they had begun.
+- `/metrics`: a request that got 503 `queue_timeout` is `rejected` in `requests_total`, and no longer `cancelled`.
+- `/v1/completions` takes `echo` with `logprobs` and `ignore_eos` together: the tokens of the prompt are listed, and the
+  answer behind them goes on past its end.
+- `/metrics` has `constraint_masks_total` and `constraint_mask_seconds_total`: the masks made for answers that are held to
+  something, and the time that took.
+- `--memory-reserve`: a prompt whose tokens are listed (`echo` with `logprobs`) counts in full. Of a longer one only 4,096
+  tokens were counted.
 
 ## [0.1.0] - 2026-12-22
 

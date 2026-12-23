@@ -21,7 +21,8 @@ pub enum Outcome {
     ToolCalls,
     /// The client went away, or the server cancelled the request while shutting down.
     Cancelled,
-    /// Refused before admission: the queue was full, the machine's memory was, or the engine was not accepting.
+    /// Refused: the queue was full, the wait in it too long, the machine's memory was full, or the engine was not
+    /// accepting. Also one that had begun, for which there was no memory or no token that it may go on with.
     Rejected,
     /// The engine failed after admission.
     Failed,
@@ -221,7 +222,7 @@ pub fn render(s: &AppState) -> String {
     p.gauge("decode_tokens_per_second", "Decode rate of the last finished request.", m.decode_tokens_per_second());
     p.gauge("prefill_tokens_per_second", "Prefill rate of the last finished request.", m.prefill_tokens_per_second());
     p.counter("tool_call_invalid_json_total", "Tool calls returned with arguments that are not valid JSON.", m.tool_call_invalid_json());
-    p.counter("device_errors_total", "Requests ended by a device or numeric fault.", st.failed);
+    p.counter("device_errors_total", "Requests ended by a device or numeric fault.", st.failed - st.refused);
     p.counter("numeric_faults_total", "Of these, the ones whose own logits were not numbers. The engine goes on.", st.numeric_faults);
     p.counter(
         "kv_out_of_memory_total",

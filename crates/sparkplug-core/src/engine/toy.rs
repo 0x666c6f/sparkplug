@@ -201,9 +201,9 @@ fn an_answer_ends_at_any_of_its_stop_tokens_however_many_there_are() {
     let stopped_by = |stops: &[TokenId], ignore_eos: bool| {
         let plain = GenerateRequest { stop_token_ids: stops.into(), ignore_eos, ..GenerateRequest::greedy(vec![1], 30) };
         let logprobs = GenerateRequest { logprobs: Some(1), ..plain.clone() };
-        let certain = |r: &GenerateRequest| GenerateRequest { constraint: Some(Box::new(Dictation::of(&(2..32).collect::<Vec<_>>()))), ..r.clone() };
-        let requests = if ignore_eos { vec![plain, logprobs] } else { vec![certain(&plain), certain(&logprobs), plain, logprobs] };
-        for r in requests {
+        let certain =
+            |r: &GenerateRequest| GenerateRequest { constraint: Some(Box::new(Dictation::of(&(2..32).collect::<Vec<_>>()))), dictated: 30, ..r.clone() };
+        for r in [certain(&plain), certain(&logprobs), plain, logprobs] {
             let at = format!("{} stop tokens, {r:?}", stops.len());
             let ev = e.submit(r).unwrap().collect_blocking();
             assert_eq!((emitted_tokens(&ev), finish_reason(&ev)), ((2..=9).collect(), Some(FinishReason::Stop)), "{at}");
@@ -218,6 +218,28 @@ fn an_answer_ends_at_any_of_its_stop_tokens_however_many_there_are() {
     }
     // One that is named again takes no room, nor does the EOS.
     stopped_by(&[&[20; 30][..], &[EOS; 3], &[9]].concat(), false);
+}
+
+/// An answer behind a text that is dictated is free, so no token has to end it. One that is held to anything else ends
+/// with a stop token or not at all, and a request for both is refused.
+#[test]
+fn only_behind_a_dictated_text_an_answer_goes_on_past_its_end() {
+    let e = open(config(), CONTEXT as Position).unwrap();
+    // The text runs up to the EOS, which is the first token of the answer.
+    let text: Vec<TokenId> = (V - 4..EOS).collect();
+    let n = text.len() as u32;
+    let ask = |dictated: u32| GenerateRequest {
+        constraint: Some(Box::new(Dictation::of(&text))),
+        dictated,
+        ignore_eos: true,
+        ..GenerateRequest::greedy(vec![1], n + 3)
+    };
+    let ev = e.submit(ask(n)).unwrap().collect_blocking();
+    let said = emitted_tokens(&ev);
+    assert_eq!((&said[..text.len()], said.len(), finish_reason(&ev)), (&text[..], text.len() + 3, Some(FinishReason::Length)));
+    assert!(said[text.len()..].contains(&EOS), "{said:?}");
+    let Err(Rejected::Invalid(why)) = e.submit(ask(0)) else { panic!("it was taken") };
+    assert!(why.contains("`ignore_eos`"), "{why}");
 }
 
 /// Such a request takes one row of the windows it shares with another, whose drafts go on.
@@ -374,6 +396,7 @@ fn a_prompt_that_finds_no_memory_fails_alone() {
     assert!(starved(&ev) && emitted_tokens(&ev).is_empty(), "{ev:?}");
     let (st, mem) = (e.stats(), memory.stats());
     assert_eq!((at_rest(&e), st.out_of_memory, st.numeric_faults), (Health::Ready, 1, 0));
+    assert_eq!((st.failed, st.refused), (1, 1), "no fault ended it");
     assert!(mem.commits_refused > 0 && mem.peak_committed_bytes == 2 * CHUNK, "{mem:?}");
     // The four passes that found memory are a cache like any other, and the first to give it back.
     let ev = e.submit(GenerateRequest::greedy(vec![1], 12)).unwrap().collect_blocking();

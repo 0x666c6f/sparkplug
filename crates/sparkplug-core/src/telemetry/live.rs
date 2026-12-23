@@ -21,7 +21,8 @@ pub struct LiveCounters {
     pub routed_rows: AtomicU64,
     /// Positions held by the slots of the active requests. Goes down as well.
     pub kv_positions: AtomicU64,
-    /// Masks that constraints made, and the time they took. Nobody writes these two yet.
+    /// Masks that constraints made, one for each row of a window, and the time they took. Those made side by side on
+    /// the engine's workers count one by one, so this can be more than the steps took.
     pub masks: AtomicU64,
     pub mask_ns: AtomicU64,
 }

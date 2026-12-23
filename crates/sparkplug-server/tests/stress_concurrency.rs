@@ -61,6 +61,8 @@ impl TokenSource for Dubbed {
         let whole = ends && len <= req.max_new_tokens;
         (req.max_new_tokens, req.ignore_eos) = (req.max_new_tokens.min(len), true);
         req.stop_token_ids.clear();
+        // The words are the script's: the engine has nobody to hold to a call that is required.
+        req.constraint = None;
         let own = self.engine.submit(req)?;
         let (generation, feed) = scripted_generation(own.id.0, 4096);
         let (cached, mark) = (self.cached.clone(), mark.to_owned());

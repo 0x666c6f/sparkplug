@@ -577,7 +577,7 @@ Not provided: `/v1/embeddings` ([SPEC.md](SPEC.md) §11).
 | `chat_template_kwargs` | object | extension | the switches of a chat format of the model's own (§6.4) |
 | `continue_final_message` | boolean | extension | true: the last message, which has to be the assistant's, is a prefix that the answer continues (§6.4) |
 | `logprobs`, `top_logprobs` (≤ 20) | boolean, integer | yes | host sampler, full head: slower |
-| `logit_bias` | object | yes | host sampler |
+| `logit_bias` | object | yes | keys are token ids in digits; what the keys of one token (`"5"`, `"05"`) add up to is in [-100, 100]. Host sampler |
 | `presence_penalty`, `frequency_penalty` | number | yes | host sampler |
 | `repetition_penalty` | number | extension | host sampler |
 | `n` | integer 1–128 | yes | that many answers to one evaluation of the prompt. The first is the one `n: 1` gives; the seeds of the others follow from its seed. A request has no more answers generated at a time than `--max-concurrency` |
@@ -833,19 +833,22 @@ The parser consumes **token ids**, not text, so content that merely looks like a
 |---|---|
 | `"auto"` (default with tools) | tools rendered; the model decides |
 | `"none"` (default without tools) | tools are not rendered; if the model begins a call all the same, the answer ends there: `finish_reason` `stop`, no `tool_calls` |
-| `"required"` | tools rendered; `[TOOL_CALLS]` is appended to the prompt, so the output starts in `ToolName` |
+| `"required"` | tools rendered; `[TOOL_CALLS]` is appended to the prompt, so the output starts in `ToolName`, and the name is held to those of the tools |
 | named function | tools rendered; `[TOOL_CALLS] T(name) [ARGS]` appended, so the output starts in `ToolArgs` of that function |
 
-Forcing is by prompt prefix: the function name is guaranteed. The arguments conform to `parameters` if the tool
-is `strict`; else not even their JSON is certain. With `parallel_tool_calls: false`, generation stops when a
+With `"required"` or a named function every call of the answer has the name of a tool of the request, `strict` or not:
+the model cannot write another one, in the first call or in those behind it. The arguments conform to `parameters` if the
+tool is `strict`; else not even their JSON is certain. With `"auto"` nothing is held unless a tool is `strict` or there
+is a `response_format`, and the model may make up a name. With `parallel_tool_calls: false`, generation stops when a
 second `[TOOL_CALLS]` is emitted.
 
 **Models with a chat format of their own.** The answers of Qwen4 and Muse-Glimmer are read by parsers of
 their own, over token ids as well, into the same reasoning, content and calls. Both write a call in tags and
 its values bare; the arguments are made a JSON object as they are generated, and the schema of the tool says
 what a value is, so `75001` is a string where one is declared. Muse-Glimmer names the function before it begins
-the call, so with `tool_choice: "required"` and several tools its answer is held to a call of one of them. What
-was decided where the references differ is in [M3_SERVER_NOTES.md](M3_SERVER_NOTES.md) §3.4.
+the call, so with `tool_choice: "required"` and several tools it may still think before it names one of them, and a
+budget that runs out there leaves no call. What was decided where the references differ is in
+[M3_SERVER_NOTES.md](M3_SERVER_NOTES.md) §3.4.
 
 **Structured output.** With `response_format` the content of an answer is JSON: an object with `json_object`, a
 value that conforms to the schema with `json_schema`. With `strict: true` in a tool, so are the arguments of its
@@ -870,7 +873,9 @@ other requests.
   asks for them.
 - **Say in a message what is wanted.** Mistral's and Muse-Glimmer's prompts show the model the schema; Qwen4's has no
   place for it.
-- The answer to `ignore_eos`, or to `stop` with a JSON format, is 400 `invalid_value`.
+- The answer to `ignore_eos` is 400 `invalid_value`, also for a call that is held to the names of the tools: with
+  `tool_choice: "required"`, and with a named function unless `parallel_tool_calls` is `false`. So is that to `stop` with a
+  JSON format.
 
 ### 6.6 `GET /v1/models`
 
@@ -926,13 +931,13 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `memory_plan_on_demand_bytes` | gauge | | of `memory_plan_bytes{part="slots"}`: the KV rows and indexer keys that `--on-demand-kv` reserves at the start and gives memory when requests reach them; 0 without it. The plan less this is what the start takes |
 | `kv_on_demand_reserved_bytes`, `kv_on_demand_mapped_bytes` | gauge | | with `--on-demand-kv`: the address space reserved for the KV rows and indexer keys of the slots, which costs no memory, and the device memory that is mapped behind it now, in whole chunks. Both follow the requests while they run: the second grows as they reach new positions and falls when a slot gives back what it does not keep. 0 without the flag, and where the device has no such memory |
 | `memory_reserve_bytes`, `memory_promised_bytes` | gauge | | `--memory-reserve`, where requests are held to it, and 0 elsewhere; what the running requests may still take |
-| `memory_refused_total` | counter | | requests that got 429 `memory_full` |
+| `memory_refused_total` | counter | | requests that got 429 `memory_full` for the machine's memory (`--memory-reserve`); those that the device had none for (`--on-demand-kv`) are in `kv_out_of_memory_total` |
 | `self_checks_total` | counter | `result` (`passed`, `wrong`) | self-checks that came to a result; a wrong one ends the server |
 | `self_check_prompts` | gauge | | prompts with known answers; 0 if the server has none |
 | `self_check_last_pass_timestamp_seconds` | gauge | | when one last passed, in seconds since 1970; 0 if none has |
 | `self_check_seconds` | gauge | | what the last one that passed took |
 | `checkpoints` | gauge | `kind` (`tail`, `turn`, `anchor`) | |
-| `requests_total` | counter | `outcome` (`stop`, `length`, `tool_calls`, `cancelled`, `rejected`, `failed`) | |
+| `requests_total` | counter | `outcome` (`stop`, `length`, `tool_calls`, `cancelled`, `rejected`, `failed`) | `cancelled`: the client went away, or a shutdown ended the request. `rejected`: the server refused it, before it began (`queue_full`, `queue_timeout`, `memory_full`, or it came during a shutdown) or after (no memory, or no token for what it is held to) |
 | `streams_stalled_total` | counter | | streams broken off because the client did not read them (§6.3) |
 | `queue_depth` | gauge | | requests not admitted yet, those on their way into a free slot included |
 | `active_requests` | gauge | | requests between admission and finish |
@@ -974,6 +979,7 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `head_audit_disagreements_total` | counter | | audited steps whose tokens the full head does not sample |
 | `sampler_steps_total` | counter | `site` (`graph`, `host`) | |
 | `constraint_redrawn_total` | counter | | tokens drawn again because a constraint did not allow the first one ([ADR-015](ADRs/ADR-015-sampling-under-a-grammar.md)) |
+| `constraint_masks_total`, `constraint_mask_seconds_total` | counter | | masks made for answers that are held to something, one for each row of a step's window, and the time that took, added up over the threads that did |
 | `prefix_cache_lookups_total` | counter | `result` (`miss`, `repeat`, `continuation`) | |
 | `prefix_cache_hit_ratio`, `prefix_cache_token_hit_ratio` | gauge | | lookups that restored ÷ lookups; cached ÷ prompt tokens |
 | `prefix_cache_restored_tokens_total` | counter | | |
@@ -983,9 +989,9 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `ram_tier_saved_total`, `ram_tier_evicted_total`, `ram_tier_refused_total` | counter | | restore points it took over from slots, gave up, and did not take over |
 | `ssd_prefix_cache_*` | both | | with `--ssd-cache`: what is on the drive, what was read and written, and what went wrong; every series is in [ADR-008](ADRs/ADR-008-ssd-prefix-cache.md), "Telemetry" |
 | `tool_call_invalid_json_total` | counter | | |
-| `device_errors_total` | counter | | requests ended by a device or numeric fault |
+| `device_errors_total` | counter | | requests ended by a device or numeric fault. One that is refused after it has begun, with 400 or 429, is not among them |
 | `numeric_faults_total` | counter | | of these, the ones that got 500 `numeric_fault` |
-| `kv_out_of_memory_total` | counter | | of these, the ones that got 429 `memory_full` because the device had no memory for their KV rows (`--on-demand-kv`). The engine and the other requests go on |
+| `kv_out_of_memory_total` | counter | | requests that got 429 `memory_full` because the device had no memory for their KV rows (`--on-demand-kv`). The engine and the other requests go on |
 | `panics_total` | counter | `where` (`engine`, `http`, `background`) | |
 
 Histogram buckets. **Step-class** (`itl`, `tpot`, `decode_step`, `decode_step_by_shape`, `batch_step`,
@@ -1044,7 +1050,7 @@ control tokens are left out of the text. The rest:
 | `max_tokens` | integer | default 16, as at OpenAI. 0 with `echo` and `logprobs` only: how likely the prompt is, and no answer |
 | `n`, `best_of` | integer 1–128 | `best_of` answers are generated per prompt and the `n` likeliest per token returned; not more than `n` with `stream`. A request can have 2,048 answers |
 | `logprobs` | integer 0–20 | the columns `tokens`, `token_logprobs`, `top_logprobs`, `text_offset`. The sampled token is always among the alternatives, and one that is no text by itself is `bytes:\xc3` |
-| `echo` | boolean | the answers begin with the prompt. With `logprobs` its tokens are listed as well, before those of the answer; the first one's `token_logprobs` and `top_logprobs` are `null` |
+| `echo` | boolean | the answers begin with the prompt. With `logprobs` its tokens are listed as well, before those of the answer; the first one's `token_logprobs` and `top_logprobs` are `null`. `ignore_eos` is about the answer behind it |
 | `add_special_tokens` | boolean | extension, default true: a text gets the token in front that every text of the model begins with |
 | `suffix` | string | refused unless empty |
 | `response_format` | object | refused unless `{"type":"text"}`: chats and responses can be held to a format (§6.5) |
@@ -1106,6 +1112,10 @@ response.output_item.done
 response.completed | response.incomplete | response.failed              the whole response
 ```
 
+The stream has begun with 200, so `response.error.code` of `response.failed` says what went wrong: `memory_full` (§6.9)
+if there was no memory for the request, which can be sent again after a while; `invalid_value` if the model has no token
+for what the answer is held to; `server_error` for everything else.
+
 ### 6.12 `POST /tokenize`, `POST /detokenize`
 
 In the shapes of vLLM's endpoints. `/tokenize` takes `{"prompt": "…"}` (with `add_special_tokens`,
@@ -1150,14 +1160,14 @@ headers are ignored.
 | blocks of the user | `text`; `tool_result` (`tool_use_id`, `content` as a string or `text` blocks, `is_error`), which come before the texts of their message and answer calls of the message before. An error result reaches the model as text that begins with `Error` |
 | blocks of the assistant | `text`; `tool_use` (`id`, `name`, `input` as an object); `thinking` (`thinking`; the `signature` is not checked, and an empty block is left out) |
 | `tools` | tools of the client: `name`, `input_schema`, `description`, `strict` (§6.1), with or without `"type": "custom"` |
-| `tool_choice` | `auto`, `any` (the chat's `required`, and the name is held to the tools of the request, also if none is `strict`), `tool` with a `name`, `none`; `disable_parallel_tool_use: true` is `parallel_tool_calls: false` |
+| `tool_choice` | `auto`, `any` (the chat's `required`), `tool` with a `name`, `none`; `disable_parallel_tool_use: true` is `parallel_tool_calls: false` |
 | `thinking` | an effort, since the model has no budget of tokens to think with. Absent or `disabled`: `reasoning_effort` `none`, whatever `--default-reasoning-effort` says; Muse-Glimmer always thinks, so there it is `low`. In Mistral's format `none` only leaves the effort out of the prompt: NemoChonk-Nano may think all the same, and then the answer has the `thinking` block. `adaptive`: the default. `enabled` with `budget_tokens` (≥ 1024 and below `max_tokens`): `low` below 4,096 tokens, `high` below 32,768, else `max`. `output_config.effort` decides instead where thinking is on. An effort that the model's format does not have becomes the nearest: `medium` is `low` except with Muse-Glimmer; `xhigh` is `max` in Mistral's format, `max` is `xhigh` in the other two. `display` is ignored: the thinking is always there in full |
 | `output_config.format` | `{"type": "json_schema", "schema": …}`: `response_format` of §6.1 with `strict: true` |
 | `stop_sequences` | strings, none empty, as many as wanted |
 | `temperature`, `top_p`, `top_k`, `stream` | as in §6.1, on both versions |
 | `metadata` | accepted; `user_id` must be a string |
 | `cache_control` | at the top, on a `system` block, a tool, or a block of a message: `{"type": "ephemeral"}` with a `ttl` of `"5m"` or `"1h"`; anything else is refused. See below |
-| `seed`, `min_p`, `x_cache`, `x_mtp_k`, `ignore_eos`, the penalties | Sparkplug's own, as in §6.1 |
+| `seed`, `min_p`, `x_cache`, `x_mtp_k`, `ignore_eos`, `logit_bias`, the penalties | Sparkplug's own, as in §6.1 |
 
 **Refused with 400, by type and place** (`` `messages[0].content[1]` is of type "image": … ``), never left out: `image`,
 `document`, `container_upload`, `search_result`, `redacted_thinking`, `server_tool_use`, every `…_tool_result` of a server
@@ -1188,7 +1198,10 @@ With `"stream": true` the answer is the API's named events, and no `data: [DONE]
 read (with the usage of the prompt), then per block `content_block_start`, `content_block_delta` (`thinking_delta` and a
 last `signature_delta`, `text_delta`, `input_json_delta`) and `content_block_stop`, then `message_delta` with
 `stop_reason`, `stop_sequence` and `usage.output_tokens`, then `message_stop`. While the request waits for its first
-token, `event: ping` takes the place of the comment of §6.3. An error in the middle is a last `event: error`.
+token, `event: ping` takes the place of the comment of §6.3. An error in the middle is a last
+`event: error`, at once: the block that is open gets no `content_block_stop`, and there is no `message_delta` or
+`message_stop`. Anthropic's documentation does not say whether an open block is closed first; its SDKs raise the error
+where it stands and read no further.
 
 **The cache.** The prefix cache works without `cache_control`: every request leaves its prompt in its slot (unless
 `x_cache` says otherwise) and the next one goes on from the longest prefix of which a slot has a checkpoint: the end of a

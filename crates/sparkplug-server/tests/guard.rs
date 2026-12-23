@@ -496,3 +496,33 @@ async fn a_client_that_leaves_takes_no_room_with_it() {
     until("its room is there again", || rig.state.guard().memory().unwrap().promised() == 0).await;
     assert_eq!(post(&rig, WAYS[0], &long, 3).await.unwrap().0, StatusCode::OK);
 }
+
+/// The model is made to say a prompt whose tokens are to be listed, so the engine hears of a prompt of one token and of
+/// a long answer. It leaves the checkpoints of that prompt behind all the same: where there is no room for the prompt
+/// as it is, there is none for it with its tokens listed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_listed_prompt_there_is_no_memory_for_is_told_to_come_back() {
+    // 64 rows of a mebibyte and a checkpoint of 64 MiB, over and over.
+    let geometry = StateGeometry { recurrent_bytes: 64 * MIB, ..large_rows() };
+    let room = Arc::new(Mutex::new(Room { available: 1024 * MIB + 1_250 * MIB, untouched: 1 << 40 }));
+    let shown = room.clone();
+    let memory = Memory::new(&geometry, 64, 1 << 40, 1024 * MIB).with_room(move || Some(*shown.lock().unwrap()));
+    let rig = guarded(server_config(), EngineOptions::default(), |guard| guard.with_memory(memory));
+    for stream in [false, true] {
+        for listed in [json!({}), json!({"echo": true, "logprobs": 0})] {
+            let mut fields = json!({"prompt": vec![300; 600], "max_tokens": 3, "stream": stream});
+            fields.as_object_mut().unwrap().extend(listed.as_object().unwrap().clone());
+            let ask = body(fields);
+            room.lock().unwrap().available = 1024 * MIB + 1_250 * MIB;
+            let (status, headers, text) = call(&rig.app, to("/v1/completions", &ask)).await;
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{listed}: {text}");
+            assert_eq!(error_code(&serde_json::from_str(&text).unwrap()), "memory_full");
+            assert!(headers.iter().any(|(k, v)| k == "retry-after" && v == "5"), "{headers:?}");
+            // Where there is room it is answered, and gives back what it was promised.
+            room.lock().unwrap().available = 1024 * MIB + 1_700 * MIB;
+            let (status, _, text) = call(&rig.app, to("/v1/completions", &ask)).await;
+            assert_eq!(status, StatusCode::OK, "{listed}: {text}");
+            until("its room is there again", || rig.state.guard().memory().unwrap().promised() == 0).await;
+        }
+    }
+}

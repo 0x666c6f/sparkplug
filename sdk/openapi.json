@@ -7,7 +7,7 @@
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
     },
-    "description": "The HTTP interface of `sparkplug serve`. It is that of OpenAI's API as far as it goes, with some additions. What that API does not have at all is marked with `x-sparkplug-extension: true`. What one of its requests takes only here is named in the description of that request.\n\n**Requests.** `null` is the same as leaving a field out. A whole number may be written `16.0`. A field that is not described here is ignored, or refused if the server runs with `--strict-requests`.\n\n**Replies** have the fields described here and no others. Every GET also answers HEAD. A server on its way out sends `Connection: close` with every reply.\n\n**Streams** are server-sent events. The schema given for `text/event-stream` is that of the JSON in the `data` of one event; `x-sparkplug-stream` says how the stream ends.\n\n**Errors** are all of one form, `Error`. Any other path that is not described here is answered with 404 `not_found`, and a method that its path does not have with 405 `method_not_supported`. A request that was refused has cost nothing and can be sent again after it is put right. What is not HTTP at all, or has more than 100 headers, does not get that far: the answer is 400 or 431 without a body, and the connection is closed.\n\n**Anthropic's Messages API.** `POST /v1/messages` and `POST /v1/messages/count_tokens` are not described here. They have the form of that API: its headers, its events and its own form of an error (docs/API_AND_CLI.md §6.14).\n\n**Leaving.** A client that closes the connection cancels its request, streamed or not, and the place it had is free for the next one."
+    "description": "The HTTP interface of `sparkplug serve`. It is that of OpenAI's API as far as it goes, with some additions. What that API does not have at all is marked with `x-sparkplug-extension: true`. What one of its requests takes only here is named in the description of that request.\n\n**Requests.** `null` is the same as leaving a field out. A whole number may be written `16.0`. A field that is not described here is ignored, or refused if the server runs with `--strict-requests`.\n\n**Replies** have the fields described here and no others. Every GET also answers HEAD. A server on its way out sends `Connection: close` with every reply.\n\n**Streams** are server-sent events. The schema given for `text/event-stream` is that of the JSON in the `data` of one event; `x-sparkplug-stream` says how the stream ends.\n\n**Errors** are all of one form, `Error`, but for those of Anthropic's API. Any other path that is not described here is answered with 404 `not_found`, and a method that its path does not have with 405 `method_not_supported`. A request that was refused has cost nothing and can be sent again after it is put right. What is not HTTP at all, or has more than 100 headers, does not get that far: the answer is 400 or 431 without a body, and the connection is closed.\n\n**Anthropic's Messages API** is here as well: `POST /v1/messages` and `POST /v1/messages/count_tokens`, with the headers and the events of that API and its own form of an error, `MessagesError`. What of its requests the server refuses is listed in docs/API_AND_CLI.md §6.14.\n\n**Leaving.** A client that closes the connection cancels its request, streamed or not, and the place it had is free for the next one."
   },
   "servers": [
     {
@@ -316,6 +316,192 @@
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
+          }
+        }
+      }
+    },
+    "/v1/messages": {
+      "post": {
+        "operationId": "createMessage",
+        "tags": [
+          "Text"
+        ],
+        "summary": "Answers a conversation, by Anthropic's Messages API",
+        "description": "A chat in the form of Anthropic's API, for its SDKs and for Claude Code. `min_p`, `seed`, `ignore_eos`, `logit_bias`, the penalties, `x_mtp_k` and `x_cache` are only here. Images, documents and the tools that Anthropic's servers run are refused.",
+        "security": [
+          {},
+          {
+            "x-api-key": []
+          },
+          {
+            "key": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/anthropic-version"
+          },
+          {
+            "$ref": "#/components/parameters/traceparent"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MessagesRequest"
+              },
+              "example": {
+                "model": "nemochonk-nano",
+                "max_tokens": 256,
+                "system": "Answer in one sentence.",
+                "messages": [
+                  {
+                    "role": "user",
+                    "content": "Why is the sky blue?"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The answer; with `stream: true`, as it is written.",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "`no-cache`, of a stream."
+              },
+              "X-Accel-Buffering": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "`no`, of a stream: a proxy is to pass it on as it comes."
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessagesAnswer"
+                }
+              },
+              "text/event-stream": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessagesStreamEvent"
+                },
+                "x-sparkplug-stream": {
+                  "description": "Each event has its name twice: in `event`, and in the `type` of its `data`. `ping` comes every 15 s until the first token. An error is the last event, wherever it comes: the block that is open is not closed first, and there is no `message_stop`.",
+                  "end": null
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/MessagesBadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/MessagesUnauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/MessagesNotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MessagesNotAllowed"
+          },
+          "408": {
+            "$ref": "#/components/responses/MessagesTimeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/MessagesTooLarge"
+          },
+          "429": {
+            "$ref": "#/components/responses/MessagesRateLimit"
+          },
+          "500": {
+            "$ref": "#/components/responses/MessagesFailed"
+          },
+          "529": {
+            "$ref": "#/components/responses/MessagesOverloaded"
+          }
+        }
+      }
+    },
+    "/v1/messages/count_tokens": {
+      "post": {
+        "operationId": "countMessageTokens",
+        "tags": [
+          "Tokens"
+        ],
+        "summary": "Counts the tokens of the prompt of a message",
+        "description": "The prompt is laid out and counted as `POST /v1/messages` does it, however long it is, and nothing is generated. A request for an answer can be sent as it is: what does not decide the prompt is not looked at.",
+        "security": [
+          {},
+          {
+            "x-api-key": []
+          },
+          {
+            "key": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/anthropic-version"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MessagesPrompt"
+              },
+              "example": {
+                "model": "nemochonk-nano",
+                "messages": [
+                  {
+                    "role": "user",
+                    "content": "Why is the sky blue?"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "How many there are.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MessagesCount"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/MessagesBadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/MessagesUnauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/MessagesNotFound"
+          },
+          "405": {
+            "$ref": "#/components/responses/MessagesNotAllowed"
+          },
+          "408": {
+            "$ref": "#/components/responses/MessagesTimeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/MessagesTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/MessagesFailed"
           }
         }
       }
@@ -758,6 +944,12 @@
         "type": "http",
         "scheme": "bearer",
         "description": "For a server that runs with `--api-key`."
+      },
+      "x-api-key": {
+        "type": "apiKey",
+        "in": "header",
+        "name": "x-api-key",
+        "description": "The same key as Anthropic's SDKs send it. For `/v1/messages` and `/v1/messages/count_tokens` only."
       }
     },
     "parameters": {
@@ -769,6 +961,20 @@
         },
         "example": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
         "description": "The caller's span, as W3C Trace Context writes it: what the server records of the request becomes part of that trace. One that is malformed counts as none, and so do two."
+      },
+      "anthropic-version": {
+        "name": "anthropic-version",
+        "in": "header",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "enum": [
+            "2023-06-01",
+            "2026-10-21"
+          ]
+        },
+        "example": "2023-06-01",
+        "description": "The version of the API. The server answers both in the same way."
       }
     },
     "responses": {
@@ -996,7 +1202,7 @@
         }
       },
       "QueueFull": {
-        "description": "`queue_full`: as many requests as may wait (`--queue-capacity`) are waiting. `memory_full`: the machine has no memory for the state of this request (`--memory-reserve`). Send it again after `Retry-After`.",
+        "description": "`queue_full`: as many requests as may wait (`--queue-capacity`) are waiting. `memory_full`: there is no memory for the state of this request, neither on the machine (`--memory-reserve`) nor on the device (`--on-demand-kv`). The device's can run out when the request has begun: then what it had is lost, and the others go on. Send it again after `Retry-After`.",
         "headers": {
           "Retry-After": {
             "required": true,
@@ -1098,6 +1304,249 @@
             }
           }
         }
+      },
+      "MessagesBadRequest": {
+        "description": "The request is not valid: no JSON object, no `anthropic-version` that the server knows, a field with a wrong value, a block or a tool that this server does not have, or a prompt that leaves no room for an answer.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/MessagesError"
+                },
+                {
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "type": {
+                          "const": "invalid_request_error"
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "MessagesUnauthorized": {
+        "description": "The server runs with `--api-key`, and the request does not have the key.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/MessagesError"
+                },
+                {
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "type": {
+                          "const": "authentication_error"
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "MessagesNotFound": {
+        "description": "`model` is not one of the names in `GET /v1/models`.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/MessagesError"
+                },
+                {
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "type": {
+                          "const": "not_found_error"
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "MessagesNotAllowed": {
+        "description": "The path does not have this method.",
+        "headers": {
+          "Allow": {
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The methods it has."
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/MessagesError"
+                },
+                {
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "type": {
+                          "const": "invalid_request_error"
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "MessagesTimeout": {
+        "description": "The client stopped in the middle of its request, for as long as `--client-timeout`. The server closes the connection.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/MessagesError"
+                },
+                {
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "type": {
+                          "const": "invalid_request_error"
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "MessagesTooLarge": {
+        "description": "The body is larger than `--max-body-bytes`.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/MessagesError"
+                },
+                {
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "type": {
+                          "const": "request_too_large"
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "MessagesRateLimit": {
+        "description": "As many requests as may wait are waiting, or there is no memory for the state of this one: the `queue_full` and `memory_full` of the other endpoints. Send it again after `Retry-After`.",
+        "headers": {
+          "Retry-After": {
+            "required": true,
+            "schema": {
+              "type": "integer"
+            },
+            "description": "Seconds."
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/MessagesError"
+                },
+                {
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "type": {
+                          "const": "rate_limit_error"
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "MessagesFailed": {
+        "description": "The device or the server failed: every 500 of the other endpoints.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/MessagesError"
+                },
+                {
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "type": {
+                          "const": "api_error"
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "MessagesOverloaded": {
+        "description": "The server is starting or on its way out, or the request has waited for its turn for as long as it may: every 503 of the other endpoints.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/MessagesError"
+                },
+                {
+                  "properties": {
+                    "error": {
+                      "properties": {
+                        "type": {
+                          "const": "overloaded_error"
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
       }
     },
     "schemas": {
@@ -1178,7 +1627,8 @@
                   "type": {
                     "enum": [
                       "server_error",
-                      "invalid_request_error"
+                      "invalid_request_error",
+                      "rate_limit_error"
                     ]
                   },
                   "code": {
@@ -1188,7 +1638,8 @@
                       "device_fault",
                       "queue_timeout",
                       "shutting_down",
-                      "invalid_value"
+                      "invalid_value",
+                      "memory_full"
                     ]
                   }
                 }
@@ -1196,7 +1647,7 @@
             }
           }
         ],
-        "description": "An error after a stream has begun. It is the last thing in the stream; no `[DONE]` follows. `invalid_value`: the answer is held to JSON (`response_format`, a tool that is `strict`) that the model has no token for."
+        "description": "An error after a stream has begun. It is the last thing in the stream; no `[DONE]` follows. `invalid_value`: the model has no token for what the answer is held to (`response_format`, a tool that is `strict`, the names of the tools where one has to be called). `memory_full`: the device has no memory left for the request; send it again after a while."
       },
       "GenerationOptions": {
         "type": "object",
@@ -3759,7 +4210,12 @@
                 "properties": {
                   "code": {
                     "type": "string",
-                    "const": "server_error"
+                    "enum": [
+                      "server_error",
+                      "memory_full",
+                      "invalid_value"
+                    ],
+                    "description": "`memory_full`: there was no memory for the state of this request; send it again after a while. `invalid_value`: the model has no token for what the answer is held to. `server_error`: everything else."
                   },
                   "message": {
                     "type": "string"
@@ -4578,7 +5034,7 @@
             ]
           }
         },
-        "description": "The server failed; `response.output` is what there was until then. The last event."
+        "description": "The response failed; `response.error` says of what, and `response.output` is what there was until then. The last event."
       },
       "ResponseStreamEvent": {
         "oneOf": [
@@ -5046,6 +5502,1166 @@
             }
           }
         ]
+      },
+      "MessagesError": {
+        "type": "object",
+        "required": [
+          "type",
+          "error"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "error"
+          },
+          "error": {
+            "type": "object",
+            "required": [
+              "type",
+              "message"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "invalid_request_error",
+                  "authentication_error",
+                  "not_found_error",
+                  "request_too_large",
+                  "rate_limit_error",
+                  "api_error",
+                  "overloaded_error"
+                ]
+              },
+              "message": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "description": "An error in the form of Anthropic's API: a reply, or the last event of a stream. It has no `code` and no `param`; `message` names the field."
+      },
+      "CacheControl": {
+        "type": "object",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "ephemeral"
+          },
+          "ttl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "5m",
+              "1h",
+              null
+            ]
+          }
+        },
+        "description": "The prefix cache works without it. With one anywhere in the request, `usage` reports what the prompt had beyond the cache as `cache_creation_input_tokens`; the `ttl` changes nothing."
+      },
+      "MessagesText": {
+        "type": "object",
+        "required": [
+          "type",
+          "text"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "text"
+          },
+          "text": {
+            "type": "string"
+          },
+          "cache_control": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CacheControl"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "description": "A text. One with `citations` is refused."
+      },
+      "MessagesThinking": {
+        "type": "object",
+        "required": [
+          "type",
+          "thinking"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "thinking"
+          },
+          "thinking": {
+            "type": "string"
+          },
+          "signature": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Not checked."
+          }
+        },
+        "description": "What the model thought before it answered, sent back. An empty one is left out."
+      },
+      "MessagesToolUse": {
+        "type": "object",
+        "required": [
+          "type",
+          "id",
+          "name",
+          "input"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "tool_use"
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "input": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "cache_control": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CacheControl"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "description": "A call that the model made."
+      },
+      "MessagesToolResult": {
+        "type": "object",
+        "required": [
+          "type",
+          "tool_use_id"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "tool_result"
+          },
+          "tool_use_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "The `id` of the call."
+          },
+          "content": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MessagesText"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "is_error": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "The model reads such a result with `Error` before it."
+          },
+          "cache_control": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CacheControl"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "description": "What a tool returned. The results are the first blocks of the message that follows the calls."
+      },
+      "MessagesUser": {
+        "type": "object",
+        "required": [
+          "role",
+          "content"
+        ],
+        "properties": {
+          "role": {
+            "type": "string",
+            "const": "user"
+          },
+          "content": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/MessagesText"
+                    },
+                    {
+                      "$ref": "#/components/schemas/MessagesToolResult"
+                    }
+                  ]
+                },
+                "minItems": 1
+              }
+            ]
+          }
+        }
+      },
+      "MessagesAssistant": {
+        "type": "object",
+        "required": [
+          "role",
+          "content"
+        ],
+        "properties": {
+          "role": {
+            "type": "string",
+            "const": "assistant"
+          },
+          "content": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/MessagesText"
+                    },
+                    {
+                      "$ref": "#/components/schemas/MessagesThinking"
+                    },
+                    {
+                      "$ref": "#/components/schemas/MessagesToolUse"
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        "description": "An answer of the model: the `content` of a reply is one as it is. If it is the last message, the answer goes on with it, which only NemoChonk has."
+      },
+      "MessagesSystem": {
+        "type": "object",
+        "required": [
+          "role",
+          "content"
+        ],
+        "properties": {
+          "role": {
+            "type": "string",
+            "const": "system"
+          },
+          "content": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MessagesText"
+                }
+              }
+            ]
+          }
+        },
+        "description": "An instruction in the middle of the conversation. It is not the first message: that one is `system` of the request."
+      },
+      "MessagesTool": {
+        "type": "object",
+        "required": [
+          "name",
+          "input_schema"
+        ],
+        "properties": {
+          "type": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "custom",
+              null
+            ]
+          },
+          "name": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,64}$"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "input_schema": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "The parameters as a JSON Schema (draft 7)."
+          },
+          "strict": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`true`: the `input` of a call conforms to `input_schema`. If that cannot be enforced, the request is refused, and the error names the keyword. Default: `false`."
+          },
+          "cache_control": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CacheControl"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "description": "A tool of the client. The server has none of those that Anthropic defines or runs."
+      },
+      "MessagesPrompt": {
+        "type": "object",
+        "required": [
+          "model",
+          "messages"
+        ],
+        "properties": {
+          "model": {
+            "type": "string",
+            "description": "One of the names in `GET /v1/models`."
+          },
+          "messages": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "$ref": "#/components/schemas/MessagesMessage"
+            },
+            "description": "The conversation, up to where the model is to speak."
+          },
+          "system": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MessagesText"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the conversation begins with."
+          },
+          "tools": {
+            "anyOf": [
+              {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/MessagesTool"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "tool_choice": {
+            "anyOf": [
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "auto",
+                      "any",
+                      "none"
+                    ]
+                  },
+                  "disable_parallel_tool_use": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ],
+                    "description": "`true`: the answer has one call at most."
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type",
+                  "name"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "tool"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "disable_parallel_tool_use": {
+                    "type": [
+                      "boolean",
+                      "null"
+                    ],
+                    "description": "`true`: the answer has one call at most."
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`auto`: the model decides (the default). `none`: it does not see the tools. `any`: it has to call one. `tool`: it has to call this one."
+          },
+          "thinking": {
+            "anyOf": [
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "disabled",
+                      "adaptive"
+                    ]
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type",
+                  "budget_tokens"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "enabled"
+                  },
+                  "budget_tokens": {
+                    "type": "integer",
+                    "minimum": 1024,
+                    "description": "Less than `max_tokens`. The model has efforts and no such budget: this picks one."
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whether the model thinks before it answers. Default: `disabled`."
+          },
+          "output_config": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "effort": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "enum": [
+                  "low",
+                  "medium",
+                  "high",
+                  "xhigh",
+                  "max",
+                  null
+                ],
+                "description": "How much it thinks, where it does. One that the model does not have becomes the nearest."
+              },
+              "format": {
+                "anyOf": [
+                  {
+                    "type": "object",
+                    "required": [
+                      "type",
+                      "schema"
+                    ],
+                    "properties": {
+                      "type": {
+                        "type": "string",
+                        "const": "json_schema"
+                      },
+                      "schema": {
+                        "type": "object",
+                        "additionalProperties": true
+                      }
+                    }
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The text of the answer is JSON that conforms to the schema. One that cannot be enforced is refused."
+              }
+            }
+          },
+          "cache_control": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CacheControl"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "description": "What decides the prompt."
+      },
+      "MessagesMessage": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/MessagesUser"
+          },
+          {
+            "$ref": "#/components/schemas/MessagesAssistant"
+          },
+          {
+            "$ref": "#/components/schemas/MessagesSystem"
+          }
+        ]
+      },
+      "MessagesRequest": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/MessagesPrompt"
+          },
+          {
+            "type": "object",
+            "required": [
+              "max_tokens"
+            ],
+            "properties": {
+              "max_tokens": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "The budget, thinking included."
+              },
+              "stop_sequences": {
+                "anyOf": [
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The answer ends where one of these texts would begin."
+              },
+              "temperature": {
+                "$ref": "#/components/schemas/GenerationOptions/properties/temperature"
+              },
+              "top_p": {
+                "$ref": "#/components/schemas/GenerationOptions/properties/top_p"
+              },
+              "top_k": {
+                "$ref": "#/components/schemas/GenerationOptions/properties/top_k"
+              },
+              "stream": {
+                "$ref": "#/components/schemas/GenerationOptions/properties/stream"
+              },
+              "metadata": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "properties": {
+                  "user_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "additionalProperties": true,
+                "description": "Accepted, without effect."
+              },
+              "min_p": {
+                "$ref": "#/components/schemas/GenerationOptions/properties/min_p"
+              },
+              "seed": {
+                "$ref": "#/components/schemas/GenerationOptions/properties/seed"
+              },
+              "ignore_eos": {
+                "$ref": "#/components/schemas/GenerationOptions/properties/ignore_eos"
+              },
+              "logit_bias": {
+                "$ref": "#/components/schemas/GenerationOptions/properties/logit_bias"
+              },
+              "presence_penalty": {
+                "$ref": "#/components/schemas/GenerationOptions/properties/presence_penalty"
+              },
+              "frequency_penalty": {
+                "$ref": "#/components/schemas/GenerationOptions/properties/frequency_penalty"
+              },
+              "repetition_penalty": {
+                "$ref": "#/components/schemas/GenerationOptions/properties/repetition_penalty"
+              },
+              "x_mtp_k": {
+                "$ref": "#/components/schemas/GenerationOptions/properties/x_mtp_k"
+              },
+              "x_cache": {
+                "$ref": "#/components/schemas/GenerationOptions/properties/x_cache"
+              }
+            }
+          }
+        ]
+      },
+      "MessagesUsage": {
+        "type": "object",
+        "required": [
+          "input_tokens",
+          "cache_creation_input_tokens",
+          "cache_read_input_tokens",
+          "output_tokens"
+        ],
+        "properties": {
+          "input_tokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cache_creation_input_tokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "cache_read_input_tokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "output_tokens": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "description": "The first three add up to the tokens of the prompt: what came from the prefix cache is `cache_read_input_tokens`, and the rest `cache_creation_input_tokens` if the request has a `cache_control`, else `input_tokens`."
+      },
+      "MessagesBlock": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "type",
+              "thinking",
+              "signature"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "thinking"
+              },
+              "thinking": {
+                "type": "string"
+              },
+              "signature": {
+                "type": "string",
+                "const": "sparkplug-unsigned",
+                "description": "Nothing is signed."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "type",
+              "text"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "text"
+              },
+              "text": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "type",
+              "id",
+              "name",
+              "input"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "tool_use"
+              },
+              "id": {
+                "type": "string",
+                "pattern": "^[0-9A-Za-z]{9}$"
+              },
+              "name": {
+                "type": "string"
+              },
+              "input": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "Arguments that are no JSON object are in its one member `_invalid_json`, as the model wrote them."
+              }
+            }
+          }
+        ],
+        "description": "A part of an answer. They come in the order the model wrote them."
+      },
+      "MessagesAnswer": {
+        "type": "object",
+        "required": [
+          "id",
+          "type",
+          "role",
+          "model",
+          "content",
+          "stop_reason",
+          "stop_sequence",
+          "usage"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^msg_[0-9A-Za-z]{22}$"
+          },
+          "type": {
+            "type": "string",
+            "const": "message"
+          },
+          "role": {
+            "type": "string",
+            "const": "assistant"
+          },
+          "model": {
+            "type": "string"
+          },
+          "content": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MessagesBlock"
+            }
+          },
+          "stop_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "end_turn",
+              "max_tokens",
+              "stop_sequence",
+              "tool_use",
+              null
+            ],
+            "description": "`max_tokens`: the budget or the context ended the answer, and the last call may be cut short. Null in `message_start`."
+          },
+          "stop_sequence": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The one of `stop_sequences` that ended the answer."
+          },
+          "usage": {
+            "$ref": "#/components/schemas/MessagesUsage"
+          }
+        },
+        "description": "An answer. In `message_start` it is empty."
+      },
+      "MessagesMessageStartEvent": {
+        "type": "object",
+        "required": [
+          "type",
+          "message"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "message_start"
+          },
+          "message": {
+            "$ref": "#/components/schemas/MessagesAnswer"
+          }
+        },
+        "description": "The prompt is read: `usage` has what of it came from the cache."
+      },
+      "MessagesContentBlockStartEvent": {
+        "type": "object",
+        "required": [
+          "type",
+          "index",
+          "content_block"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "content_block_start"
+          },
+          "index": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The place of the block in `content`."
+          },
+          "content_block": {
+            "oneOf": [
+              {
+                "type": "object",
+                "required": [
+                  "type",
+                  "thinking"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "thinking"
+                  },
+                  "thinking": {
+                    "type": "string",
+                    "const": ""
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type",
+                  "text"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "text"
+                  },
+                  "text": {
+                    "type": "string",
+                    "const": ""
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type",
+                  "id",
+                  "name",
+                  "input"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "tool_use"
+                  },
+                  "id": {
+                    "type": "string",
+                    "pattern": "^[0-9A-Za-z]{9}$"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "input": {
+                    "type": "object"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "description": "A block begins, and is empty."
+      },
+      "MessagesContentBlockDeltaEvent": {
+        "type": "object",
+        "required": [
+          "type",
+          "index",
+          "delta"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "content_block_delta"
+          },
+          "index": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The place of the block in `content`."
+          },
+          "delta": {
+            "oneOf": [
+              {
+                "type": "object",
+                "required": [
+                  "type",
+                  "thinking"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "thinking_delta"
+                  },
+                  "thinking": {
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type",
+                  "signature"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "signature_delta"
+                  },
+                  "signature": {
+                    "type": "string",
+                    "const": "sparkplug-unsigned",
+                    "description": "Nothing is signed."
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type",
+                  "text"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "text_delta"
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type",
+                  "partial_json"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "input_json_delta"
+                  },
+                  "partial_json": {
+                    "type": "string"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "description": "The next piece of the block. The pieces of an `input` put together are JSON, unless the model wrote something else."
+      },
+      "MessagesContentBlockStopEvent": {
+        "type": "object",
+        "required": [
+          "type",
+          "index"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "content_block_stop"
+          },
+          "index": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The place of the block in `content`."
+          }
+        },
+        "description": "The block is whole."
+      },
+      "MessagesMessageDeltaEvent": {
+        "type": "object",
+        "required": [
+          "type",
+          "delta",
+          "usage"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "message_delta"
+          },
+          "delta": {
+            "type": "object",
+            "required": [
+              "stop_reason",
+              "stop_sequence"
+            ],
+            "properties": {
+              "stop_reason": {
+                "type": "string",
+                "enum": [
+                  "end_turn",
+                  "max_tokens",
+                  "stop_sequence",
+                  "tool_use"
+                ]
+              },
+              "stop_sequence": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The one of `stop_sequences` that ended the answer."
+              }
+            }
+          },
+          "usage": {
+            "type": "object",
+            "required": [
+              "output_tokens"
+            ],
+            "properties": {
+              "output_tokens": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        },
+        "description": "How the answer ended."
+      },
+      "MessagesMessageStopEvent": {
+        "type": "object",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "message_stop"
+          }
+        },
+        "description": "The last event of a whole answer."
+      },
+      "MessagesPingEvent": {
+        "type": "object",
+        "required": [
+          "type"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "ping"
+          }
+        },
+        "description": "The request waits for its first token."
+      },
+      "MessagesStreamEvent": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/MessagesMessageStartEvent"
+          },
+          {
+            "$ref": "#/components/schemas/MessagesContentBlockStartEvent"
+          },
+          {
+            "$ref": "#/components/schemas/MessagesContentBlockDeltaEvent"
+          },
+          {
+            "$ref": "#/components/schemas/MessagesContentBlockStopEvent"
+          },
+          {
+            "$ref": "#/components/schemas/MessagesMessageDeltaEvent"
+          },
+          {
+            "$ref": "#/components/schemas/MessagesMessageStopEvent"
+          },
+          {
+            "$ref": "#/components/schemas/MessagesPingEvent"
+          },
+          {
+            "$ref": "#/components/schemas/MessagesError"
+          }
+        ],
+        "discriminator": {
+          "propertyName": "type",
+          "mapping": {
+            "message_start": "#/components/schemas/MessagesMessageStartEvent",
+            "content_block_start": "#/components/schemas/MessagesContentBlockStartEvent",
+            "content_block_delta": "#/components/schemas/MessagesContentBlockDeltaEvent",
+            "content_block_stop": "#/components/schemas/MessagesContentBlockStopEvent",
+            "message_delta": "#/components/schemas/MessagesMessageDeltaEvent",
+            "message_stop": "#/components/schemas/MessagesMessageStopEvent",
+            "ping": "#/components/schemas/MessagesPingEvent",
+            "error": "#/components/schemas/MessagesError"
+          }
+        }
+      },
+      "MessagesCount": {
+        "type": "object",
+        "required": [
+          "input_tokens"
+        ],
+        "properties": {
+          "input_tokens": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
       }
     }
   }

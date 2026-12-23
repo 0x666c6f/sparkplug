@@ -57,6 +57,14 @@ pub(super) struct Drawn {
     pub logprobs: Option<Vec<TokenLogprobs>>,
 }
 
+/// What asking a constraint for masks came to, for the live counters.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Asked {
+    /// One for each row of the window.
+    pub masks: u64,
+    pub ns: u64,
+}
+
 /// The tokens the host found for a window: one for each row that its step emits a token of. None: nobody drew any.
 #[derive(Default)]
 pub(super) struct Path {
@@ -65,6 +73,8 @@ pub(super) struct Path {
     pub dead_end: bool,
     /// How many were drawn again, among the tokens it allows.
     pub redrawn: u64,
+    /// If the constraint was asked only now ([`Drawing::ask`]).
+    pub asked: Asked,
 }
 
 impl HostHead {
@@ -110,8 +120,8 @@ impl HostHead {
 
     /// Asks the request's constraint what may come at each row of the window that `ctl` was the control block
     /// of ([`Drawing::ask`]). Who has launched what makes the logits asks here, while the device is at it.
-    pub fn ask(&self, a: &mut Active, ctl: &SpkStepCtl) {
-        a.drawing().ask(self.logits.vocab, ctl);
+    pub fn ask(&self, a: &mut Active, ctl: &SpkStepCtl) -> Asked {
+        a.drawing().ask(self.logits.vocab, ctl)
     }
 
     /// The token of row `row` for the position `at` ([`Logits::token`]).
@@ -153,13 +163,14 @@ impl Drawing<'_> {
     /// Asks the request's constraint, if it has one, what may come at each row of the window that `ctl` was the
     /// control block of: of the whole window at once, since a row is reached only along its drafts.
     /// [`Logits::path`] needs to know where a token is refused, and asks by itself if nobody has.
-    fn ask(&mut self, vocab: usize, ctl: &SpkStepCtl) {
-        if let Some(c) = self.constraint {
-            let rows = 1 + ctl.k_drafts as usize;
-            self.masks.clear();
-            self.masks.resize(rows * vocab.div_ceil(64), 0);
-            c.masks(&ctl.window_ids[1..rows], self.masks);
-        }
+    fn ask(&mut self, vocab: usize, ctl: &SpkStepCtl) -> Asked {
+        let Some(c) = self.constraint else { return Asked::default() };
+        let t = Instant::now();
+        let rows = 1 + ctl.k_drafts as usize;
+        self.masks.clear();
+        self.masks.resize(rows * vocab.div_ceil(64), 0);
+        c.masks(&ctl.window_ids[1..rows], self.masks);
+        Asked { masks: rows as u64, ns: t.elapsed().as_nanos() as u64 }
     }
 
     /// Each of the two has what the other one had.
@@ -206,7 +217,7 @@ impl Logits {
     fn path(&self, rows: &mut RowSampler, first: usize, known: &[TokenId], d: &mut Drawing<'_>, ctl: &SpkStepCtl) -> Path {
         let (drafts, stops) = (&ctl.window_ids[1..=ctl.k_drafts as usize], &ctl.stop_ids[..ctl.n_stop_ids as usize]);
         let words = self.vocab.div_ceil(64);
-        let (before, mut again, mut dead_end) = (d.emitted.len(), 0, false);
+        let (before, mut again, mut dead_end, mut asked) = (d.emitted.len(), 0, false, Asked::default());
         for r in 0..=drafts.len() {
             let at = ctl.position + 1 + r as Position;
             let mut token = known.get(r).copied().unwrap_or_else(|| self.token(rows, first + r, d, at));
@@ -214,7 +225,7 @@ impl Logits {
             if let Some(c) = d.constraint.as_mut() {
                 if allowed(c.as_mut(), &d.emitted[before..]) <= r {
                     if d.masks.is_empty() {
-                        d.ask(self.vocab, ctl);
+                        asked = d.ask(self.vocab, ctl);
                     }
                     d.emitted.pop();
                     let masks = std::mem::take(d.masks);
@@ -232,7 +243,7 @@ impl Logits {
                 break;
             }
         }
-        Path { tokens: d.emitted.drain(before..).collect(), dead_end, redrawn: again }
+        Path { tokens: d.emitted.drain(before..).collect(), dead_end, redrawn: again, asked }
     }
 
     /// What a client asked for with `logprobs` about `token`, drawn from row `row`.

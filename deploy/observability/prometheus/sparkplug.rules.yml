@@ -60,7 +60,7 @@ groups:
           severity: warning
         annotations:
           summary: "sparkplug on {{ $labels.instance }} keeps turning requests away"
-          description: "It has done so for 5 minutes and more. The queue is full or the machine has no memory for another request (429), or the server is stopping (503) or has failed (500). More slots (--max-concurrency) cost each stream speed, a longer queue (--queue-capacity) costs waiting time. sparkplug_memory_refused_total counts the ones refused for memory."
+          description: "It has done so for 5 minutes and more. The queue is full, a request waited longer for a slot than --queue-timeout allows (503), or the machine has no memory for another request (429), or the server is stopping (503) or has failed (500). More slots (--max-concurrency) cost each stream speed, a longer queue (--queue-capacity) costs waiting time. sparkplug_memory_refused_total counts the ones refused for memory."
 
       # `for` and not a range of 10 minutes: a server that has been up for less than that would raise it at once.
       - alert: SparkplugBacklog

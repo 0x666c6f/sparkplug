@@ -199,9 +199,9 @@ async fn a_request_the_device_has_no_memory_for_is_refused_on_every_endpoint() {
             let last = text.trim_end().rsplit("\n\n").next().unwrap();
             let last: Value = serde_json::from_str(last.split_once("data: ").unwrap().1).unwrap();
             if *path == POSTED[2] {
-                // `sdk/openapi.json` has one code for a response that failed, whatever it failed of.
+                // Its code is all that tells the client to come back: the status was 200.
                 let error = &last["response"]["error"];
-                assert_eq!((&last["type"], &last["response"]["status"], &error["code"]), (&json!("response.failed"), &json!("failed"), &json!("server_error")));
+                assert_eq!((&last["type"], &last["response"]["status"], &error["code"]), (&json!("response.failed"), &json!("failed"), &json!("memory_full")));
                 assert!(error["message"].as_str().unwrap().contains(why), "{last}");
             } else {
                 is_full(&last["error"]);
@@ -217,6 +217,49 @@ async fn a_request_the_device_has_no_memory_for_is_refused_on_every_endpoint() {
     feed.send(Event::Tokens { ids: rig.ids(&["Hello", "</s>"]).into_iter().collect(), logprobs: None }).await.unwrap();
     feed.send(Event::Finished { reason: FinishReason::Stop, usage: Usage::default(), timings: Timings::default() }).await.unwrap();
     assert_eq!(next.await.unwrap().0, StatusCode::OK);
+}
+
+/// An answer that cannot go on is an error of the request, which hears of its own fields and not of those of a chat:
+/// once with the status, and once at the end of a stream.
+#[tokio::test]
+async fn an_answer_that_cannot_go_on_is_told_in_the_words_of_the_endpoint() {
+    let rig = scripted(server_config());
+    rig.source.manual();
+    let chat = json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 9});
+    let asks = [
+        (POSTED[0], chat.clone(), "`response_format`"),
+        (POSTED[2], json!({"input": "hi"}), "`text.format`"),
+        ("/v1/messages", chat, "`output_config.format`"),
+    ];
+    let mut i = 0;
+    for (path, ask, own) in asks {
+        for stream in [false, true] {
+            let mut ask = ask.clone();
+            ask["stream"] = stream.into();
+            let mut request = to(path, &body(ask));
+            request.headers_mut().insert("anthropic-version", "2023-06-01".parse().unwrap());
+            let app = rig.app.clone();
+            let asked = tokio::spawn(async move { call(&app, request).await });
+            let feed = rig.source.feed(i).await;
+            i += 1;
+            feed.send(Event::Started { prompt_tokens: 5, cached_tokens: 0, queue_wait: Duration::ZERO }).await.unwrap();
+            feed.send(Event::Tokens { ids: rig.ids(&["Hello"]).into_iter().collect(), logprobs: None }).await.unwrap();
+            let why = "the request's constraint allows no token after the text so far";
+            feed.send(Event::Failed(EngineError::Config(why.into()))).await.unwrap();
+            let (status, _, text) = asked.await.unwrap();
+            assert_eq!(status.as_u16(), if stream { 200 } else { 400 }, "{path}: {text}");
+            let last = if stream { text.trim_end().rsplit_once("data: ").unwrap().1 } else { &text };
+            let last: Value = serde_json::from_str(last).unwrap();
+            let error = if last["type"] == "response.failed" { &last["response"]["error"] } else { &last["error"] };
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains("the answer cannot go on") && message.contains(own), "{path}: {message}");
+            assert!(own == "`response_format`" || !message.contains("response_format"), "{path}: {message}");
+            if path != "/v1/messages" {
+                assert_eq!(error["code"], "invalid_value", "{path}: {last}");
+            }
+        }
+    }
+    assert_eq!((rig.state.metrics().outcome(Outcome::Rejected), rig.state.metrics().outcome(Outcome::Failed)), (6, 0));
 }
 
 /// The rig's tokenizer with two bugs: it panics over a text with `BUG` in it, and over this token in an answer.
@@ -406,7 +449,9 @@ async fn a_request_waits_for_a_slot_no_longer_than_it_may() {
     assert_eq!(first.await.unwrap().0, StatusCode::OK, "it had its slot");
     assert_eq!(post(CHAT, json!({"messages": ask, "max_tokens": 2})).await.unwrap().0, StatusCode::OK);
     until("the queue is empty", || rig.engine.stats().queued == 0).await;
-    assert_eq!((rig.state.metrics().outcome(Outcome::Cancelled), rig.engine.stats().cancelled), (told, told));
+    // The server refused them: no client went away. For the engine, which was told to forget them, it is all one.
+    let ended = |o| rig.state.metrics().outcome(o);
+    assert_eq!((ended(Outcome::Rejected), ended(Outcome::Cancelled), rig.engine.stats().cancelled), (told, 0, told));
 }
 
 /// Nor does it wait longer for a place that is on its way back from the engine.
@@ -833,6 +878,8 @@ async fn metrics_expose_the_series_of_the_contract() {
         ("head_rescore_candidates_total", "counter"),
         ("sampler_steps_total", "counter"),
         ("constraint_redrawn_total", "counter"),
+        ("constraint_masks_total", "counter"),
+        ("constraint_mask_seconds_total", "counter"),
         ("head_steps_total", "counter"),
         ("head_screen_fallback_total", "counter"),
         ("head_audits_total", "counter"),

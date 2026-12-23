@@ -27,8 +27,8 @@ use crate::errors::ApiError;
 use crate::json::Json;
 use crate::panics::caught;
 use crate::parser::Piece;
-use crate::prompt::{Prompt, Start};
-use crate::response_format::{hold, hold_always};
+use crate::prompt::Prompt;
+use crate::response_format::hold;
 use crate::schema::{article, conversation, Common, Fields, Limits, COMMON_FIELDS, NATIVE_FIELDS};
 use crate::template::pyjson::{self, Value};
 use crate::template::{is_media, Grammar};
@@ -923,6 +923,10 @@ impl Shape for Messages {
     const PROMPT: &'static str = "messages";
     const KEEP_ALIVE: &'static [u8] = b"event: ping\ndata: {\"type\":\"ping\"}\n\n";
 
+    fn in_its_words(error: ApiError) -> ApiError {
+        renamed(error)
+    }
+
     fn body(&mut self, run: &mut Run) -> Json {
         self.message(run, true)
     }
@@ -990,8 +994,6 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Messages>, ApiError> {
     let mut prompt = conversation(&mut fields, &limits).map_err(renamed)?;
     let max_calls = max_tool_calls(&prompt, parallel);
     let mut rendered = s.renderer().render(s.tokenizer().as_ref(), &mut prompt, s.engine().info().max_context).map_err(renamed)?;
-    // Behind the mark that begins a call a model that would rather think first does so in the place of the name.
-    let hold = if rendered.start == Start::ToolName { hold_always } else { hold };
     let constraint = hold(s, &common, &prompt, &mut rendered, max_calls).map_err(renamed)?;
     let Prompt { tokens, start, markup } = rendered;
 
