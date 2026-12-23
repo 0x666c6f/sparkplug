@@ -4,6 +4,8 @@
 //! A unit is **dead** when its `down_proj` column is exactly zero as stored (or, with an
 //! epsilon, when no weight of the column exceeds it). Whatever `up_proj` and `gate_proj`
 //! compute for that unit is multiplied by zero, so the unit can go without changing an output.
+//! (That takes a finite activation. Only a gated expert can lack one, if a row of the unit holds Inf
+//! or NaN: the census goes by the column alone and counts such a unit, and the repacker keeps it.)
 //! All-zero `up_proj` / `gate_proj` rows are counted too, as a statistic only: a zero row makes
 //! the activation zero for the clamped-ReLU² experts, but that is a property of an activation
 //! function, not of the stored bytes, and this crate does not prune on it.
@@ -17,7 +19,7 @@ use crate::error::{PruneError, Result};
 use crate::payload::{up, FfnGeom, PayloadKind, RecordLayout};
 use crate::plan::{epsilon_mask, lossless_mask};
 use crate::policy::{Granularity, Policy};
-use crate::source::{sample_ids, ExpertSource, Parts, SourceLayer};
+use crate::source::{sample_ids, select, ExpertSource, Parts, SourceLayer};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnalyzeOptions {
@@ -182,9 +184,9 @@ impl LayerReport {
         Some(t)
     }
 
-    /// Bytes of one unpruned record of `target` with this layer's geometry.
+    /// Bytes of one unpruned record of `target` with this layer's geometry; `None` if it cannot hold it.
     pub fn dense_record_bytes(&self, target: PayloadKind) -> Option<u64> {
-        RecordLayout::dense(target, FfnGeom { gated: self.geom.gated && target.supports_gate(), ..self.geom }).ok().map(|l| l.bytes as u64)
+        RecordLayout::dense(target, self.geom).ok().map(|l| l.bytes as u64)
     }
 
     /// Mean bytes one visit of an expert of this layer stops streaming, index included: what the
@@ -233,9 +235,9 @@ struct LayerJob<'a> {
 
 fn analyze_expert(job: &LayerJob, expert: u32, buf: &mut Vec<u8>) -> Result<ExpertReport> {
     let (layer, layout, opts) = (job.layer, &job.layout, job.opts);
-    let ctx = |e: PruneError| PruneError::invalid(format!("{} expert {expert}: {e}", layer.name));
+    let ctx = |e: PruneError| e.within(format!("{} expert {expert}", layer.name));
     job.source.read(job.index, expert, if opts.companions { Parts::All } else { Parts::Down }, buf).map_err(ctx)?;
-    let scan = scan_record_columns(buf, layout, opts.epsilon.is_some()).map_err(ctx)?;
+    let scan = scan_record_columns(buf, layout, opts.epsilon.is_some_and(|eps| eps > 0.0)).map_err(ctx)?;
     let dead = match opts.epsilon {
         Some(eps) => epsilon_mask(layer.kind, &scan, eps)?,
         None => lossless_mask(layer.kind, &scan),
@@ -251,9 +253,8 @@ fn analyze_expert(job: &LayerJob, expert: u32, buf: &mut Vec<u8>) -> Result<Expe
     }
     let mut savings = Vec::with_capacity(job.targets.len());
     for &target in &job.targets {
-        let geom = FfnGeom { gated: layer.geom.gated && target.supports_gate(), ..layer.geom };
         let price = |granularity: Granularity| -> Result<Tally> {
-            let d = Policy { granularity, ..Policy::default() }.decide(target, geom, &dead)?;
+            let d = Policy { granularity, ..Policy::default() }.decide(target, layer.geom, &dead)?;
             Ok(Tally {
                 experts: 1,
                 pruned: !d.plan.is_dense() as u64,
@@ -293,19 +294,19 @@ pub fn analyze(source: &dyn ExpertSource, opts: &AnalyzeOptions) -> Result<Model
             return Err(PruneError::invalid(format!("epsilon {eps} is not a non-negative number")));
         }
     }
+    if opts.per_layer == Some(0) {
+        return Err(PruneError::invalid("a census reads at least one expert per layer; with no number given it reads them all"));
+    }
     let started = Instant::now();
+    let selected = select("the source", source.layers().iter().enumerate(), |(_, l)| l.layer_id, opts.layers.as_deref())?;
     let workers = pool(opts.threads)?;
-    let mut layers = Vec::new();
+    let mut layers = Vec::with_capacity(selected.len());
     let mut bytes_read = 0u64;
-    for (li, layer) in source.layers().iter().enumerate() {
-        if opts.layers.as_ref().is_some_and(|ids| !ids.contains(&layer.layer_id)) {
-            continue;
-        }
+    for (li, layer) in selected {
         // The layer's own kind first, then every other requested kind that can hold its shape.
         let mut targets = vec![layer.kind];
         for &t in &opts.targets {
-            let geom = FfnGeom { gated: layer.geom.gated && t.supports_gate(), ..layer.geom };
-            if !targets.contains(&t) && geom.validate(t).is_ok() {
+            if !targets.contains(&t) && layer.geom.validate(t).is_ok() {
                 targets.push(t);
             }
         }
@@ -321,9 +322,6 @@ pub fn analyze(source: &dyn ExpertSource, opts: &AnalyzeOptions) -> Result<Model
             n_experts: layer.n_experts,
             experts,
         });
-    }
-    if layers.is_empty() {
-        return Err(PruneError::invalid("no layer of the source matches the selection"));
     }
     Ok(ModelReport {
         source: source.describe(),
@@ -658,6 +656,28 @@ mod tests {
         let (saved, dense) = rep.stored_saving(Some(PayloadKind::W25Q2), Granularity::Unit, |_| true);
         assert_eq!((saved, dense), (w25.net_bytes() as f64, l.dense_record_bytes(PayloadKind::W25Q2).unwrap() as f64));
         assert_eq!(rep.stored_saving(None, Granularity::Unit, |l| l.is_drafter()), (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_gated_expert_is_priced_only_in_kinds_that_store_a_gate() {
+        // A record without the gate is not a smaller record of this expert, it is another expert's.
+        let geom = small_geom(PayloadKind::RawF16, true);
+        let src = FixtureSource::new(vec![("layers.5".into(), LayerFixture::generate(3, PayloadKind::RawF16, geom, 4, 8, 0.3))]);
+        let rep = analyze(&src, &AnalyzeOptions { targets: PayloadKind::ALL.to_vec(), ..AnalyzeOptions::default() }).unwrap();
+        let l = &rep.layers[0];
+        assert_eq!(l.targets(), [PayloadKind::RawF16, PayloadKind::RawBf16, PayloadKind::RawF32, PayloadKind::Int4G32T16]);
+        for kind in PayloadKind::ALL {
+            let dense = RecordLayout::dense(kind, geom).ok().map(|r| r.bytes as u64);
+            assert_eq!((l.dense_record_bytes(kind), l.tally(kind, Granularity::Unit).is_some()), (dense, kind.supports_gate()), "{kind}");
+        }
+        assert!(!rep.to_markdown().contains("stored as `w25`"));
+    }
+
+    #[test]
+    fn a_census_of_no_expert_is_refused() {
+        let src = FixtureSource::new(vec![("layers.5".into(), layer_of(PayloadKind::Mxfp4, &[Planted::mixed()]))]);
+        let e = analyze(&src, &AnalyzeOptions { per_layer: Some(0), ..AnalyzeOptions::default() }).unwrap_err();
+        assert!(matches!(&e, PruneError::Invalid(m) if m.contains("at least one expert")), "{e}");
     }
 
     #[test]

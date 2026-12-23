@@ -173,6 +173,8 @@ impl PrunedExpert {
         if mask_words.len() != blocks || ait.len() != blocks + 1 {
             return Err(PruneError::invalid(format!("{} mask words and {} index entries for {blocks} blocks", mask_words.len(), ait.len())));
         }
+        // Counts alone do not tell a bit beyond the last unit from one of a unit.
+        LiveMask::from_words(spec.geom.hidden, mask_words.to_vec())?;
         let (n_live, n_groups) = (ait[blocks].row_base as usize, ait[blocks].group_base as usize);
         if ait.windows(2).any(|w| w[0].row_base > w[1].row_base || w[0].group_base > w[1].group_base) {
             return Err(PruneError::invalid("the active-index table does not count upwards"));
@@ -474,6 +476,20 @@ mod tests {
         assert!(dense.forward(&[0.0; 3], 1.0).is_err() && dense.forward_masked(&LiveMask::all_live(64), &[0.0; 64], 1.0).is_err());
         assert!(FfnSpec::swiglu(PayloadKind::RawF16, FfnGeom::new(64, 8, 8)).is_err());
         assert!(FfnSpec::routed_expert(PayloadKind::RawF16, FfnGeom::gated(64, 8, 8)).is_err());
+    }
+
+    #[test]
+    fn a_mask_bit_beyond_the_last_unit_is_refused() {
+        // 100 units leave 28 bits of the second mask word unused. Unit 99 goes and bit 100 comes: every
+        // count of the index table still holds, and the row would belong to a unit that does not exist.
+        let spec = FfnSpec::routed_expert(PayloadKind::RawF16, FfnGeom::new(100, 8, 4)).unwrap();
+        let fx = ExpertFixture::generate(PayloadKind::RawF16, spec.geom, 82, &Planted { dead_units: vec![3], ..Planted::default() });
+        let plan = PrunePlan::new(PayloadKind::RawF16, spec.geom, fx.lossless_mask().unwrap()).unwrap();
+        let (small, mut words) = (compact(&fx.record, &plan).unwrap(), plan.mask().words().to_vec());
+        assert!(PrunedExpert::new(spec, &small, &words, &plan.ait()).is_ok());
+        words[1] ^= 1 << (99 - 64) | 1 << (100 - 64);
+        let e = PrunedExpert::new(spec, &small, &words, &plan.ait()).unwrap_err();
+        assert!(e.to_string().contains("beyond bit 100"), "{e}");
     }
 
     #[test]

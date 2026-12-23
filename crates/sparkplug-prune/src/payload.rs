@@ -13,6 +13,7 @@
 use std::ops::Range;
 
 use crate::error::{PruneError, Result};
+use crate::numerics::W25_SIGN_MASK;
 
 /// One warp-wide coalesced load; every plane of a compacted record starts on this boundary.
 pub const ALIGN_TILE: usize = 128;
@@ -133,6 +134,16 @@ impl PayloadKind {
     /// True if the hidden activations are rotated in blocks of 64 before `down_proj`.
     pub fn rotates_hidden(self) -> bool {
         self == PayloadKind::W25Q2
+    }
+
+    /// `aux` of a tensor or layer of this kind (WEIGHT_FORMAT.md §3.3): the WHT64 sign mask for
+    /// `W25Q2`, else 0.
+    pub fn aux(self) -> u64 {
+        if self.rotates_hidden() {
+            W25_SIGN_MASK
+        } else {
+            0
+        }
     }
 
     pub fn supports_gate(self) -> bool {

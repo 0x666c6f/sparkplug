@@ -952,12 +952,24 @@ impl PackFile {
     /// Starts a pack that [`commit`](Self::commit) will call `dst`. An earlier pack of that name, or an
     /// empty file, will make way for it. Any other file is refused here, before there is work to lose.
     pub fn begin(dst: &Path) -> Result<PackFile> {
-        let mut name = dst.file_name().ok_or_else(|| PruneError::invalid(format!("{} is not a file path", dst.display())))?.to_os_string();
+        let name = dst.file_name().ok_or_else(|| PruneError::invalid(format!("{} is not a file path", dst.display())))?;
         check_place(dst)?;
-        name.push(format!(".tmp.{}", std::process::id()));
-        let tmp = dst.with_file_name(name);
-        let file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp).map_err(|e| PruneError::io(tmp.display(), e))?;
-        Ok(PackFile { file: Some(file), tmp, dst: dst.to_path_buf() })
+        // Only a file that was not there before is this pack's to write and to remove. What has the
+        // name can be a link to anywhere, or another pack that this process writes for the same place.
+        let mut tries = 0u32;
+        loop {
+            let mut tmp = name.to_os_string();
+            tmp.push(format!(".tmp.{}", std::process::id()));
+            if tries > 0 {
+                tmp.push(format!(".{tries}"));
+            }
+            let tmp = dst.with_file_name(tmp);
+            match std::fs::File::create_new(&tmp) {
+                Ok(file) => return Ok(PackFile { file: Some(file), tmp, dst: dst.to_path_buf() }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 1000 => tries += 1,
+                Err(e) => return Err(PruneError::io(tmp.display(), e)),
+            }
+        }
     }
 
     fn file(&mut self) -> &mut std::fs::File {
@@ -1692,6 +1704,30 @@ mod tests {
             assert!(matches!(&refusal, PruneError::Invalid(m) if m.contains("is not a prune pack")), "{other:?}: {refusal}");
             assert_eq!(there(), alone(other));
         }
+    }
+
+    #[test]
+    fn a_pack_is_written_to_a_file_that_nobody_else_has() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let (dst, taken) = (at("model.sppr"), format!("model.sppr.tmp.{}", std::process::id()));
+        // The name of the temporary file can be guessed, and there is a link under it that leads elsewhere.
+        std::fs::write(at("letters"), "not a pack").unwrap();
+        std::os::unix::fs::symlink(at("letters"), at(&taken)).unwrap();
+        write_pack(&dst, &[&MAGIC[..], b" alone"].concat()).unwrap();
+        assert_eq!(std::fs::read(at("letters")).unwrap(), b"not a pack", "the link is not followed");
+        assert!(std::fs::symlink_metadata(&dst).unwrap().is_file());
+        assert_eq!(names(dir.path()), ["letters", "model.sppr", taken.as_str()], "nor taken away");
+        // Two packs of one name in one process: whoever comes last has the name, and each is whole.
+        let of = |who: &str, n: usize| [&MAGIC[..], who.repeat(n).as_bytes()].concat();
+        let (mut first, mut second) = (PackFile::begin(&dst).unwrap(), PackFile::begin(&dst).unwrap());
+        first.write_all(&of("first", 900)).unwrap();
+        second.write_all(&of("second", 3)).unwrap();
+        for (file, bytes) in [(second, of("second", 3)), (first, of("first", 900))] {
+            file.commit().unwrap();
+            assert!(std::fs::read(&dst).unwrap() == bytes, "{} bytes", bytes.len());
+        }
+        assert_eq!(names(dir.path()).len(), 3);
     }
 
     #[test]

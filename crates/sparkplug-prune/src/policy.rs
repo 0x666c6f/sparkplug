@@ -115,7 +115,9 @@ impl Policy {
         let plan = PrunePlan::new(kind, geom, mask)?;
         let record_bytes_saved = plan.record_bytes_saved()?;
         let index_bytes = hot_index_bytes(&plan);
-        if plan.is_dense() || record_bytes_saved < index_bytes + self.min_gain_bytes {
+        // The bar is whatever the caller says it is: compared with the gain, and not added to anything.
+        let gain = record_bytes_saved.checked_sub(index_bytes);
+        if plan.is_dense() || gain.is_none_or(|gain| gain < self.min_gain_bytes) {
             return Ok(Decision { plan: PrunePlan::dense(kind, geom)?, record_bytes_saved: 0, index_bytes: 0 });
         }
         Ok(Decision { plan, record_bytes_saved, index_bytes })
@@ -210,6 +212,24 @@ mod tests {
         assert_eq!(p.decide(PayloadKind::W25Q2, G, &dead([1, 2, 3, 4, 5, 6])).unwrap().net_bytes(), 6 * 192 + 128 - INDEX as i64);
         assert_eq!(hot_index_bytes(&PrunePlan::dense(PayloadKind::Mxfp4, G).unwrap()), 0);
         assert_eq!((Granularity::parse("aligned"), Granularity::parse("x")), (Some(Granularity::Aligned), None));
+    }
+
+    #[test]
+    fn a_bar_is_met_to_the_byte_and_one_out_of_reach_keeps_every_expert_dense() {
+        // Two scattered MXFP4 units gain 384 B a visit: that much meets the bar, and a byte more does not.
+        let at = |min_gain_bytes| Policy { min_gain_bytes, ..Policy::default() }.decide(PayloadKind::Mxfp4, G, &dead([10, 2000])).unwrap();
+        assert_eq!((at(384).net_bytes(), at(384).plan.n_dead(), at(385).plan.n_dead()), (384, 2, 0));
+        // At the top of the range the index does not fit on top of the bar. A sum that wraps would make
+        // the highest bar the lowest one.
+        for min_gain_bytes in [usize::MAX, usize::MAX - INDEX + 1, usize::MAX - INDEX] {
+            for granularity in Granularity::ALL {
+                for kind in PayloadKind::ALL {
+                    let p = Policy { granularity, min_gain_bytes, census: false };
+                    let d = p.decide(kind, G, &dead((0..64).chain([100, 101, 2000]))).unwrap();
+                    assert!(d.plan.is_dense() && d.net_bytes() == 0, "{kind}, {min_gain_bytes}: {} units dropped", d.plan.n_dead());
+                }
+            }
+        }
     }
 
     #[test]

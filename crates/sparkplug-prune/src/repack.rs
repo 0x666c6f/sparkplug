@@ -1,36 +1,92 @@
 //! The repacker: dense expert record → compact record and back, plus the two checks that decide
 //! what a mask is allowed to do to a payload.
-use crate::bits::Bits;
-use crate::codec::{scan_record_columns, transfer};
+use crate::bits::{Bits, LiveMask};
+use crate::codec::{scan_record_columns, scan_record_rows, transfer, ColumnScan};
 use crate::error::{PruneError, Result};
-use crate::plan::PrunePlan;
+use crate::payload::{PayloadKind, RecordLayout};
+use crate::plan::{epsilon_mask, lossless_mask, PrunePlan};
+
+/// What the weights of one dense record say about its hidden units. A repack asks three things of a
+/// record, and one pass over it answers them all: which units are dead, whether a plan is lossless,
+/// and whether it can be carried out.
+pub(crate) struct UnitScan {
+    kind: PayloadKind,
+    columns: ColumnScan,
+    /// Units of a gated expert with an Inf or NaN weight in their `up_proj` or `gate_proj` row. Nothing
+    /// clamps their activation, which is then not finite for any input: `0 · NaN` is in every output of
+    /// the dense record, and dropping such a unit takes it out. `None` for the clamped ReLU² of a
+    /// routed expert, which is finite whatever its row holds.
+    unbounded: Option<Bits>,
+}
+
+impl UnitScan {
+    /// Scans a whole record. `max_abs`: also what an epsilon above zero is compared with.
+    pub fn of(record: &[u8], layout: &RecordLayout, max_abs: bool) -> Result<UnitScan> {
+        let columns = scan_record_columns(record, layout, max_abs)?;
+        let unbounded = if layout.geom.gated { scan_record_rows(record, layout)?.into_iter().map(|rows| rows.nonfinite).reduce(|a, b| a.or(&b)) } else { None };
+        Ok(UnitScan { kind: layout.kind, columns, unbounded })
+    }
+
+    /// The mask that the record gives itself: without the units that [`lossless_mask`] calls dead, or
+    /// [`epsilon_mask`] with an epsilon. A unit whose activation is not finite is never one of them.
+    pub fn live_mask(&self, epsilon: Option<f32>) -> Result<LiveMask> {
+        let live = match epsilon {
+            Some(epsilon) => epsilon_mask(self.kind, &self.columns, epsilon)?,
+            None => lossless_mask(self.kind, &self.columns),
+        };
+        Ok(match &self.unbounded {
+            Some(units) => LiveMask::from_live(live.bits().or(units)),
+            None => live,
+        })
+    }
+
+    /// [`check_lossless`] on the record that was scanned.
+    pub fn check_lossless(&self, plan: &PrunePlan) -> Result<()> {
+        let granule = plan.kind().unit_granule();
+        for block in 0..plan.geom().hidden / granule {
+            let (start, bits) = (block * granule, plan.mask().bits());
+            if bits.all_in(start, granule) {
+                continue;
+            }
+            if granule > 1 && bits.any_in(start, granule) {
+                return Err(PruneError::NotLossless(format!(
+                    "units {start}..{} are rotated together by {}: dropping some of them changes every column of the block",
+                    start + granule,
+                    plan.kind()
+                )));
+            }
+            if let Some(unit) = (start..start + granule).find(|&u| !bits.get(u) && !self.columns.zero.get(u)) {
+                return Err(PruneError::NotLossless(format!("unit {unit} is dropped but its down_proj column is not exactly zero")));
+            }
+        }
+        match self.unbounded.as_ref().and_then(|units| plan.mask().bits().not().and(units).iter_ones().next()) {
+            Some(unit) => Err(PruneError::NotLossless(format!("unit {unit} is dropped but its activation is not finite: a row of it holds Inf or NaN"))),
+            None => Ok(()),
+        }
+    }
+
+    /// [`check_droppable`] on the record that was scanned.
+    pub fn check_droppable(&self, plan: &PrunePlan) -> Result<()> {
+        let mut dropped = Bits::ones(plan.geom().hidden);
+        for (_, unit) in plan.cols() {
+            dropped.set(unit, false);
+        }
+        match dropped.and(&self.columns.nonfinite).iter_ones().next() {
+            Some(unit) => Err(PruneError::invalid(format!("down_proj column {unit} holds non-finite weights and cannot be dropped"))),
+            None => Ok(()),
+        }
+    }
+}
 
 /// Checks that `plan` is lossless for this record: every unit it drops has an exactly-zero
-/// `down_proj` column, and for kinds that rotate the hidden activations every unit of a block is
-/// dropped together and the block's columns are all zero.
+/// `down_proj` column and, in a gated expert, no Inf or NaN in its rows; and for kinds that rotate
+/// the hidden activations every unit of a block is dropped together and the block's columns are all
+/// zero.
 ///
 /// When this holds, the pruned expert computes bit for bit what the dense record computes
 /// (docs/V2_DEAD_NEURON_PRUNING.md §4).
 pub fn check_lossless(record: &[u8], plan: &PrunePlan) -> Result<()> {
-    let scan = scan_record_columns(record, &plan.dense_layout()?, false)?;
-    let granule = plan.kind().unit_granule();
-    for block in 0..plan.geom().hidden / granule {
-        let (start, bits) = (block * granule, plan.mask().bits());
-        if bits.all_in(start, granule) {
-            continue;
-        }
-        if granule > 1 && bits.any_in(start, granule) {
-            return Err(PruneError::NotLossless(format!(
-                "units {start}..{} are rotated together by {}: dropping some of them changes every column of the block",
-                start + granule,
-                plan.kind()
-            )));
-        }
-        if let Some(unit) = (start..start + granule).find(|&u| !bits.get(u) && !scan.zero.get(u)) {
-            return Err(PruneError::NotLossless(format!("unit {unit} is dropped but its down_proj column is not exactly zero")));
-        }
-    }
-    Ok(())
+    UnitScan::of(record, &plan.dense_layout()?, false)?.check_lossless(plan)
 }
 
 /// Checks the one condition compaction itself needs, whatever the mask: a dropped `down_proj`
@@ -41,26 +97,23 @@ pub fn check_droppable(record: &[u8], plan: &PrunePlan) -> Result<()> {
     if plan.n_cols() == dense.n_cols {
         return Ok(());
     }
-    let scan = scan_record_columns(record, &dense, false)?;
-    let mut dropped = Bits::ones(plan.geom().hidden);
-    for (_, unit) in plan.cols() {
-        dropped.set(unit, false);
-    }
-    match dropped.and(&scan.nonfinite).iter_ones().next() {
-        Some(unit) => Err(PruneError::invalid(format!("down_proj column {unit} holds non-finite weights and cannot be dropped"))),
-        None => Ok(()),
-    }
+    UnitScan { kind: dense.kind, columns: scan_record_columns(record, &dense, false)?, unbounded: None }.check_droppable(plan)
 }
 
 /// Compacts a dense record: the `up_proj` (and `gate_proj`) rows of the live units in order, then
 /// the stored `down_proj` columns and scale groups in order. Codes and scales are copied, never
 /// recomputed.
 pub fn compact(record: &[u8], plan: &PrunePlan) -> Result<Vec<u8>> {
+    check_droppable(record, plan)?;
+    compact_checked(record, plan)
+}
+
+/// [`compact`] of a record that [`check_droppable`] has passed with this plan.
+pub(crate) fn compact_checked(record: &[u8], plan: &PrunePlan) -> Result<Vec<u8>> {
     let (dense, small) = (plan.dense_layout()?, plan.compact_layout()?);
     if plan.is_dense() && dense == small && record.len() >= dense.bytes {
         return Ok(record[..dense.bytes].to_vec());
     }
-    check_droppable(record, plan)?;
     transfer(record, &dense, &small, &plan.moves())
 }
 
@@ -74,10 +127,10 @@ pub fn expand(compact: &[u8], plan: &PrunePlan) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bits::LiveMask;
     use crate::codec::{decode_record, scan_record_rows};
-    use crate::fixture::{ExpertFixture, Planted};
-    use crate::payload::{FfnGeom, PayloadKind, RecordLayout};
+    use crate::eval::{DenseExpert, FfnSpec, Parity, PrunedExpert};
+    use crate::fixture::{input, ExpertFixture, Planted, Rng};
+    use crate::payload::FfnGeom;
 
     fn geom_for(kind: PayloadKind, gated: bool) -> FfnGeom {
         FfnGeom { hidden: 256, d_in: 64, d_out: 32, gated: gated && kind.supports_gate() }
@@ -183,6 +236,57 @@ mod tests {
         let plan = PrunePlan::new(PayloadKind::W25Q2, geom, mask).unwrap();
         let err = check_lossless(&fx.record, &plan).unwrap_err();
         assert!(err.to_string().contains("rotated together"), "{err}");
+    }
+
+    #[test]
+    fn a_gated_unit_is_not_dead_if_a_weight_of_its_rows_is_not_finite() {
+        // The column of the unit is exactly zero. But nothing clamps a gated activation: a NaN weight in
+        // one of the unit's rows makes it NaN for every input, and `0 · NaN` is in every output of the
+        // dense record. To drop the unit would be to change all of them.
+        for kind in PayloadKind::ALL.into_iter().filter(|k| k.supports_gate()) {
+            let geom = geom_for(kind, true);
+            let good = ExpertFixture::generate(kind, geom, 17, &Planted::mixed());
+            let plan = PrunePlan::new(kind, geom, good.lossless_mask().unwrap()).unwrap();
+            let (dead, live) = (plan.mask().iter_dead().next().unwrap(), plan.mask().iter_live().next().unwrap());
+            let x = input(&mut Rng::new(18), geom.d_in);
+            let output = |fx: &ExpertFixture| DenseExpert::new(FfnSpec::swiglu(kind, geom).unwrap(), &fx.record).unwrap().forward(&x, 0.5).unwrap();
+            assert!(output(&good).iter().all(|y| y.is_finite()), "{kind}");
+            for gate in [false, true] {
+                let mut fx = good.clone();
+                fx.poison_row(dead, gate);
+                assert!(output(&fx).iter().all(|y| y.is_nan()), "{kind}: what the dense record computes");
+                let e = check_lossless(&fx.record, &plan).unwrap_err();
+                assert!(matches!(&e, PruneError::NotLossless(m) if m.contains(&format!("unit {dead} "))), "{kind}: {e}");
+                // The record's own mask keeps that unit and drops the others.
+                let mask = fx.lossless_mask().unwrap();
+                assert!(mask.is_live(dead) && mask.n_dead() == plan.n_dead() - 1, "{kind}: {} units dead", mask.n_dead());
+                check_lossless(&fx.record, &PrunePlan::new(kind, geom, mask).unwrap()).unwrap();
+                // The same weight in the rows of a live unit is copied like any other.
+                let mut fx = good.clone();
+                fx.poison_row(live, gate);
+                assert_eq!(&fx.lossless_mask().unwrap(), plan.mask(), "{kind}");
+                check_lossless(&fx.record, &plan).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_clamped_unit_is_dead_whatever_its_row_holds() {
+        // The clamped ReLU² of a routed expert is finite for every row and every input, so a zero column is
+        // all it takes.
+        for kind in PayloadKind::ALL {
+            let geom = geom_for(kind, false);
+            let mut fx = ExpertFixture::generate(kind, geom, 19, &Planted::mixed());
+            let plan = PrunePlan::new(kind, geom, fx.lossless_mask().unwrap()).unwrap();
+            fx.poison_row(plan.mask().iter_dead().next().unwrap(), false);
+            assert_eq!(&fx.lossless_mask().unwrap(), plan.mask(), "{kind}");
+            check_lossless(&fx.record, &plan).unwrap();
+            let spec = FfnSpec::routed_expert(kind, geom).unwrap();
+            let x = input(&mut Rng::new(20), geom.d_in);
+            let dense = DenseExpert::new(spec, &fx.record).unwrap().forward(&x, 0.5).unwrap();
+            let pruned = PrunedExpert::from_plan(spec, &compact(&fx.record, &plan).unwrap(), &plan).unwrap().forward(&x, 0.5).unwrap();
+            assert!(dense.iter().all(|y| y.is_finite()) && Parity::compare(&dense, &pruned).is_bit_exact(), "{kind}");
+        }
     }
 
     #[test]

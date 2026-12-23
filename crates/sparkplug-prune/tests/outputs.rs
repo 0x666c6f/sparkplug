@@ -154,6 +154,22 @@ fn a_pack_takes_the_place_of_no_file_that_is_not_a_pack() {
 }
 
 #[test]
+fn a_fixture_takes_the_place_of_no_checkpoint() {
+    // Its shard has the name that the only shard of a real checkpoint has.
+    let dir = tempfile::tempdir().unwrap();
+    let ckpt = dir.path().join("ckpt");
+    let args = ["fixture", s(&ckpt), "--layers", "1", "--experts", "4"];
+    ok(&args);
+    refused(dir.path(), &args, "is there already");
+    refused(dir.path(), &[&args[..], &["--seed", "2", "--routes", s(&dir.path().join("routes.jsonl"))]].concat(), "is there already");
+    // Next to what else is in a directory there is room for one.
+    std::fs::create_dir(dir.path().join("notes")).unwrap();
+    std::fs::write(dir.path().join("notes/todo.txt"), "sleep\n").unwrap();
+    ok(&["fixture", s(&dir.path().join("notes")), "--layers", "1", "--experts", "4"]);
+    assert_eq!(std::fs::read(dir.path().join("notes/todo.txt")).unwrap(), b"sleep\n");
+}
+
+#[test]
 fn an_artifact_outlives_a_pack_that_is_given_its_name() {
     for recipe in [RecipeId::MXFP4, RecipeId::W25_INT4_MXFP8] {
         let dir = tempfile::tempdir().unwrap();

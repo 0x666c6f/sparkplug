@@ -116,23 +116,60 @@ fn u16_at(b: &[u8], i: usize) -> u16 {
     u16::from_le_bytes([b[2 * i], b[2 * i + 1]])
 }
 
-/// Magnitude bits and the non-finite test of one raw element.
+/// Element `i` of a raw plane.
 #[inline]
-fn raw_elem(kind: PayloadKind, b: &[u8], i: usize) -> (u32, bool, f32) {
+fn raw_elem(kind: PayloadKind, b: &[u8], i: usize) -> f32 {
     match kind {
-        PayloadKind::RawF16 => {
-            let v = u16_at(b, i);
-            ((v & 0x7FFF) as u32, v & 0x7C00 == 0x7C00, f16_to_f32(v))
-        }
-        PayloadKind::RawBf16 => {
-            let v = u16_at(b, i);
-            ((v & 0x7FFF) as u32, v & 0x7F80 == 0x7F80, bf16_to_f32(v))
-        }
-        _ => {
-            let v = u32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
-            (v & 0x7FFF_FFFF, v & 0x7F80_0000 == 0x7F80_0000, f32::from_bits(v))
-        }
+        PayloadKind::RawF16 => f16_to_f32(u16_at(b, i)),
+        PayloadKind::RawBf16 => bf16_to_f32(u16_at(b, i)),
+        _ => f32::from_le_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]),
     }
+}
+
+/// The largest element of every row, or else of every column, of a raw matrix of `cols` columns that
+/// fills `codes`, as its bits without the sign.
+///
+/// Without the sign, the bits of IEEE numbers are in the order of the magnitudes, with Inf after every
+/// number and the NaNs after Inf. The largest therefore answers all that a scan asks: whether it is
+/// zero, whether something is not finite ([`raw_infinity`]), and what the largest magnitude is.
+fn largest_bits(kind: PayloadKind, codes: &[u8], cols: usize, by_row: bool) -> Vec<u32> {
+    fn largest<const N: usize, T: Copy + Default + Ord + Into<u32>>(codes: &[u8], cols: usize, by_row: bool, bits: impl Fn([u8; N]) -> T) -> Vec<u32> {
+        let bits = |b: &[u8]| bits(b.try_into().expect("a chunk of N bytes"));
+        let rows = codes.chunks_exact((cols * N).max(1));
+        if by_row {
+            return rows.map(|row| row.chunks_exact(N).fold(T::default(), |m, b| m.max(bits(b))).into()).collect();
+        }
+        let mut most = vec![T::default(); cols];
+        for row in rows {
+            for (m, b) in most.iter_mut().zip(row.chunks_exact(N)) {
+                *m = (*m).max(bits(b));
+            }
+        }
+        most.into_iter().map(Into::into).collect()
+    }
+    match kind {
+        PayloadKind::RawF32 => largest(codes, cols, by_row, |b| u32::from_le_bytes(b) & 0x7FFF_FFFF),
+        _ => largest(codes, cols, by_row, |b| u16::from_le_bytes(b) & 0x7FFF),
+    }
+}
+
+/// The bits of `+Inf` in a raw kind.
+fn raw_infinity(kind: PayloadKind) -> u32 {
+    match kind {
+        PayloadKind::RawF16 => 0x7C00,
+        PayloadKind::RawBf16 => 0x7F80,
+        _ => 0x7F80_0000,
+    }
+}
+
+/// The scale groups of a row of `cols` columns. Columns beyond the last whole group have no scale, and
+/// a scan that passed over them would call a row zero that is not.
+fn whole_groups(kind: PayloadKind, cols: usize) -> Result<usize> {
+    let g = kind.group_granule();
+    if cols % g != 0 {
+        return Err(PruneError::invalid(format!("a scan of {kind} needs whole {g}-column groups, not {cols} columns")));
+    }
+    Ok(cols / g)
 }
 
 #[inline]
@@ -260,6 +297,7 @@ impl Int4Dense {
 /// Finds the exactly-zero and the non-finite columns of a stored `[rows, cols]` matrix, and the
 /// largest magnitude per column when `want_max_abs` is set. `rows` are the rows holding values.
 pub fn scan_columns(kind: PayloadKind, codes: &[u8], scales: Option<&[u8]>, rows: usize, cols: usize, want_max_abs: bool) -> Result<ColumnScan> {
+    let g = whole_groups(kind, cols)?;
     let mut zero = Bits::ones(cols);
     let mut nonfinite = Bits::zeros(cols);
     let mut max_abs = want_max_abs.then(|| vec![0.0f32; cols]);
@@ -273,37 +311,26 @@ pub fn scan_columns(kind: PayloadKind, codes: &[u8], scales: Option<&[u8]>, rows
     };
     match kind {
         PayloadKind::RawF16 | PayloadKind::RawBf16 | PayloadKind::RawF32 => {
-            need("raw matrix", codes.len(), rows * cols * kind.raw_elem_bytes().unwrap())?;
-            let mut mag = vec![0u32; cols];
-            for r in 0..rows {
-                for (c, m) in mag.iter_mut().enumerate() {
-                    let (bits, nf, v) = raw_elem(kind, codes, r * cols + c);
-                    *m |= bits;
-                    if nf {
-                        nonfinite.set(c, true);
-                    }
-                    bump(&mut max_abs, c, v);
-                }
-            }
-            for (c, m) in mag.iter().enumerate() {
-                zero.set(c, *m == 0);
+            let bytes = rows * cols * kind.raw_elem_bytes().unwrap();
+            need("raw matrix", codes.len(), bytes)?;
+            for (c, bits) in largest_bits(kind, &codes[..bytes], cols, false).into_iter().enumerate() {
+                zero.set(c, bits == 0);
+                nonfinite.set(c, bits >= raw_infinity(kind));
+                bump(&mut max_abs, c, raw_elem(kind, &bits.to_le_bytes(), 0));
             }
         }
         PayloadKind::Mxfp4 => {
             let scales = scales_of(kind, scales)?;
-            if cols % 32 != 0 {
-                return Err(PruneError::invalid(format!("an MXFP4 scan needs whole 32-column groups, not {cols} columns")));
-            }
             need("MXFP4 codes", codes.len(), rows * cols / 2)?;
-            need("MXFP4 scales", scales.len(), rows * (cols / 32))?;
+            need("MXFP4 scales", scales.len(), rows * g)?;
             // One OR over the rows finds every column with a non-zero magnitude.
             let mut mag = vec![0u8; cols / 2];
-            let mut nan_group = vec![false; cols / 32];
+            let mut nan_group = vec![false; g];
             for r in 0..rows {
                 for (m, b) in mag.iter_mut().zip(&codes[r * (cols / 2)..(r + 1) * (cols / 2)]) {
                     *m |= b & 0x77;
                 }
-                for (n, s) in nan_group.iter_mut().zip(&scales[r * (cols / 32)..(r + 1) * (cols / 32)]) {
+                for (n, s) in nan_group.iter_mut().zip(&scales[r * g..(r + 1) * g]) {
                     *n |= *s == 0xFF;
                 }
             }
@@ -315,7 +342,7 @@ pub fn scan_columns(kind: PayloadKind, codes: &[u8], scales: Option<&[u8]>, rows
             if max_abs.is_some() {
                 for r in 0..rows {
                     for c in 0..cols {
-                        let v = e2m1_to_f32(mxfp4_nibble(codes, cols, r, c)) * e8m0_to_f32(scales[r * (cols / 32) + c / 32]);
+                        let v = e2m1_to_f32(mxfp4_nibble(codes, cols, r, c)) * e8m0_to_f32(scales[r * g + c / 32]);
                         bump(&mut max_abs, c, v);
                     }
                 }
@@ -323,7 +350,6 @@ pub fn scan_columns(kind: PayloadKind, codes: &[u8], scales: Option<&[u8]>, rows
         }
         PayloadKind::W25Q2 => {
             let scales = scales_of(kind, scales)?;
-            let g = cols / 64;
             need("W25 codes", codes.len(), rows * g * 16)?;
             need("W25 scales", scales.len(), rows * g * 2)?;
             let mut any_nonzero = vec![false; g];
@@ -353,7 +379,6 @@ pub fn scan_columns(kind: PayloadKind, codes: &[u8], scales: Option<&[u8]>, rows
         }
         PayloadKind::Int4G32T16 => {
             let m = Int4Dense::unpack(codes, rows.div_ceil(16) * 16, cols)?;
-            let g = cols / 32;
             for r in 0..rows {
                 for c in 0..cols {
                     let s = bf16_to_f32(m.scale[r * g + c / 32]);
@@ -375,28 +400,24 @@ pub fn scan_columns(kind: PayloadKind, codes: &[u8], scales: Option<&[u8]>, rows
 
 /// Finds the exactly-zero and the non-finite rows of a stored `[rows, cols]` matrix.
 pub fn scan_rows(kind: PayloadKind, codes: &[u8], scales: Option<&[u8]>, rows: usize, cols: usize) -> Result<RowScan> {
-    let mut zero = Bits::zeros(rows);
+    let g = whole_groups(kind, cols)?;
+    let mut zero = Bits::ones(rows);
     let mut nonfinite = Bits::zeros(rows);
     match kind {
         PayloadKind::RawF16 | PayloadKind::RawBf16 | PayloadKind::RawF32 => {
-            need("raw matrix", codes.len(), rows * cols * kind.raw_elem_bytes().unwrap())?;
-            for r in 0..rows {
-                let (mut mag, mut nf) = (0u32, false);
-                for c in 0..cols {
-                    let (bits, n, _) = raw_elem(kind, codes, r * cols + c);
-                    mag |= bits;
-                    nf |= n;
-                }
-                zero.set(r, mag == 0);
-                nonfinite.set(r, nf);
+            let bytes = rows * cols * kind.raw_elem_bytes().unwrap();
+            need("raw matrix", codes.len(), bytes)?;
+            for (r, bits) in largest_bits(kind, &codes[..bytes], cols, true).into_iter().enumerate() {
+                zero.set(r, bits == 0);
+                nonfinite.set(r, bits >= raw_infinity(kind));
             }
         }
         PayloadKind::Mxfp4 => {
             let scales = scales_of(kind, scales)?;
             need("MXFP4 codes", codes.len(), rows * cols / 2)?;
-            need("MXFP4 scales", scales.len(), rows * (cols / 32))?;
+            need("MXFP4 scales", scales.len(), rows * g)?;
             for r in 0..rows {
-                let nf = scales[r * (cols / 32)..(r + 1) * (cols / 32)].contains(&0xFF);
+                let nf = scales[r * g..(r + 1) * g].contains(&0xFF);
                 let mag = codes[r * (cols / 2)..(r + 1) * (cols / 2)].iter().fold(0u8, |a, b| a | (b & 0x77));
                 zero.set(r, mag == 0 && !nf);
                 nonfinite.set(r, nf);
@@ -404,7 +425,6 @@ pub fn scan_rows(kind: PayloadKind, codes: &[u8], scales: Option<&[u8]>, rows: u
         }
         PayloadKind::W25Q2 => {
             let scales = scales_of(kind, scales)?;
-            let g = cols / 64;
             need("W25 scales", scales.len(), rows * g * 2)?;
             for r in 0..rows {
                 let (mut mag, mut nf) = (0u16, false);
@@ -419,7 +439,6 @@ pub fn scan_rows(kind: PayloadKind, codes: &[u8], scales: Option<&[u8]>, rows: u
         }
         PayloadKind::Int4G32T16 => {
             let m = Int4Dense::unpack(codes, rows.div_ceil(16) * 16, cols)?;
-            let g = cols / 32;
             for r in 0..rows {
                 let nf = (0..g).any(|gi| !bf16_to_f32(m.scale[r * g + gi]).is_finite());
                 let all_zp = (0..cols).all(|c| m.codes[r * cols + c] == m.zp[r * g + c / 32]);
@@ -461,7 +480,7 @@ pub fn decode_grouped(
     match kind {
         PayloadKind::RawF16 | PayloadKind::RawBf16 | PayloadKind::RawF32 => {
             need("raw matrix", codes.len(), rows * cols * kind.raw_elem_bytes().unwrap())?;
-            Ok(Mat::Flat { rows, cols, w: (0..rows * cols).map(|i| raw_elem(kind, codes, i).2).collect() })
+            Ok(Mat::Flat { rows, cols, w: (0..rows * cols).map(|i| raw_elem(kind, codes, i)).collect() })
         }
         PayloadKind::Mxfp4 => {
             let scales = scales_of(kind, scales)?;
@@ -557,6 +576,29 @@ fn row_strides(kind: PayloadKind, m: &MatrixPlanes) -> (usize, usize) {
     }
 }
 
+/// Neighbours that move together: `(destination, source, length)`.
+type Run = (usize, usize, usize);
+
+/// The runs of a move `[(destination, source)]`. Live units lie side by side more often than not, and
+/// every row of a matrix moves the same columns: the runs are looked for once, and not in every row.
+fn runs(pairs: &[(usize, usize)]) -> Vec<Run> {
+    let mut out: Vec<Run> = Vec::new();
+    for &(to, from) in pairs {
+        match out.last_mut() {
+            Some((d, s, n)) if (*d + *n, *s + *n) == (to, from) => *n += 1,
+            _ => out.push((to, from, 1)),
+        }
+    }
+    out
+}
+
+/// Copies runs of items of `width` bytes.
+fn copy_runs(src: &[u8], dst: &mut [u8], runs: &[Run], width: usize) {
+    for &(to, from, n) in runs {
+        dst[to * width..(to + n) * width].copy_from_slice(&src[from * width..(from + n) * width]);
+    }
+}
+
 /// Copies the rows `map = [(dst row, src row)]` of a row-indexed matrix from `src` to `dst`.
 fn move_rows(kind: PayloadKind, src: &[u8], sm: &MatrixPlanes, dst: &mut [u8], dm: &MatrixPlanes, map: &[(usize, usize)]) -> Result<()> {
     if kind == PayloadKind::Int4G32T16 {
@@ -569,44 +611,35 @@ fn move_rows(kind: PayloadKind, src: &[u8], sm: &MatrixPlanes, dst: &mut [u8], d
         return Ok(());
     }
     let (cb, sb) = row_strides(kind, sm);
-    for &(to, from) in map {
-        dst[dm.codes.offset + to * cb..dm.codes.offset + (to + 1) * cb].copy_from_slice(&src[sm.codes.offset + from * cb..sm.codes.offset + (from + 1) * cb]);
-        if let (Some(ss), Some(ds)) = (sm.scales, dm.scales) {
-            dst[ds.offset + to * sb..ds.offset + (to + 1) * sb].copy_from_slice(&src[ss.offset + from * sb..ss.offset + (from + 1) * sb]);
-        }
+    let rows = runs(map);
+    copy_runs(sm.codes.of(src), &mut dst[dm.codes.range()], &rows, cb);
+    if let (Some(ss), Some(ds)) = (sm.scales, dm.scales) {
+        copy_runs(ss.of(src), &mut dst[ds.range()], &rows, sb);
     }
     Ok(())
 }
 
-/// Copies E2M1 nibbles `[(dst column, src column)]` of one row. `dst` is zero where it has not
-/// been written. Runs of consecutive columns of equal parity move as whole bytes.
-fn move_nibbles(src: &[u8], dst: &mut [u8], cols: &[(usize, usize)]) {
-    let nibble = |b: &[u8], c: usize| if c % 2 == 0 { b[c / 2] & 0xF } else { b[c / 2] >> 4 };
-    let mut i = 0;
-    while i < cols.len() {
-        let (to, from) = cols[i];
-        let mut run = 1;
-        while i + run < cols.len() && cols[i + run] == (to + run, from + run) {
-            run += 1;
+/// Copies runs of E2M1 nibbles of one row. `dst` is zero where it has not been written.
+fn move_nibbles(src: &[u8], dst: &mut [u8], runs: &[Run]) {
+    let nibble = |c: usize| if c % 2 == 0 { src[c / 2] & 0xF } else { src[c / 2] >> 4 };
+    for &(mut to, mut from, mut n) in runs {
+        // An odd first column, whole destination bytes, an even last column.
+        if to % 2 == 1 {
+            dst[to / 2] |= nibble(from) << 4;
+            (to, from, n) = (to + 1, from + 1, n - 1);
         }
-        if to % 2 == from % 2 && run >= 4 {
-            // An odd first column, whole bytes, an even last column.
-            let head = to % 2;
-            if head == 1 {
-                dst[to / 2] |= nibble(src, from) << 4;
-            }
-            let pairs = (run - head) / 2;
-            let (d0, s0) = ((to + head) / 2, (from + head) / 2);
-            dst[d0..d0 + pairs].copy_from_slice(&src[s0..s0 + pairs]);
-            if (run - head) % 2 == 1 {
-                dst[d0 + pairs] |= nibble(src, from + run - 1);
-            }
-        } else {
-            for k in 0..run {
-                dst[(to + k) / 2] |= nibble(src, from + k) << (4 * ((to + k) % 2));
+        let (whole, low) = (&mut dst[to / 2..to / 2 + n / 2], &src[from / 2..]);
+        if from % 2 == 0 {
+            whole.copy_from_slice(&low[..n / 2]);
+        } else if n > 1 {
+            // A destination byte is the high nibble of one source byte and the low nibble of the next.
+            for (d, (a, b)) in whole.iter_mut().zip(low.iter().zip(&low[1..])) {
+                *d = (a >> 4) | (b << 4);
             }
         }
-        i += run;
+        if n % 2 == 1 {
+            dst[(to + n) / 2] |= nibble(from + n - 1);
+        }
     }
 }
 
@@ -632,29 +665,18 @@ fn move_cols(
         return Ok(());
     }
     let ((scb, ssb), (dcb, dsb)) = (row_strides(kind, sm), row_strides(kind, dm));
+    let (cols, groups) = (runs(cols), runs(groups));
     for r in 0..sm.rows {
         let src_row = &src[sm.codes.offset + r * scb..sm.codes.offset + (r + 1) * scb];
         let dst_row = &mut dst[dm.codes.offset + r * dcb..dm.codes.offset + (r + 1) * dcb];
         match kind {
-            PayloadKind::W25Q2 => {
-                for &(to, from) in groups {
-                    dst_row[to * 16..(to + 1) * 16].copy_from_slice(&src_row[from * 16..(from + 1) * 16]);
-                }
-            }
-            PayloadKind::Mxfp4 => move_nibbles(src_row, dst_row, cols),
-            k => {
-                let eb = k.raw_elem_bytes().expect("the tiled kind returned above");
-                for &(to, from) in cols {
-                    dst_row[to * eb..(to + 1) * eb].copy_from_slice(&src_row[from * eb..(from + 1) * eb]);
-                }
-            }
+            PayloadKind::W25Q2 => copy_runs(src_row, dst_row, &groups, 16),
+            PayloadKind::Mxfp4 => move_nibbles(src_row, dst_row, &cols),
+            k => copy_runs(src_row, dst_row, &cols, k.raw_elem_bytes().expect("the tiled kind returned above")),
         }
         if let (Some(ss), Some(ds)) = (sm.scales, dm.scales) {
-            let gb = if kind == PayloadKind::W25Q2 { 2 } else { 1 };
             let (so, d_o) = (ss.offset + r * ssb, ds.offset + r * dsb);
-            for &(to, from) in groups {
-                dst[d_o + to * gb..d_o + (to + 1) * gb].copy_from_slice(&src[so + from * gb..so + (from + 1) * gb]);
-            }
+            copy_runs(&src[so..so + ssb], &mut dst[d_o..d_o + dsb], &groups, if kind == PayloadKind::W25Q2 { 2 } else { 1 });
         }
     }
     Ok(())
@@ -701,6 +723,7 @@ pub fn transfer(src: &[u8], from: &RecordLayout, to: &RecordLayout, moves: &Move
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixture::Rng;
     use crate::numerics::{f32_to_bf16, f32_to_f16};
 
     fn f16_bytes(v: &[f32]) -> Vec<u8> {
@@ -754,6 +777,79 @@ mod tests {
         let s = scan_columns(PayloadKind::RawF32, &f, None, 2, 2, false).unwrap();
         assert_eq!((s.zero.iter_ones().collect::<Vec<_>>(), s.nonfinite.iter_ones().collect::<Vec<_>>()), (vec![0], vec![1]));
         assert!(matches!(scan_columns(PayloadKind::RawF32, &f[..15], None, 2, 2, false), Err(PruneError::Truncated(_))));
+    }
+
+    #[test]
+    fn raw_scans_agree_with_the_values_for_every_kind_of_number() {
+        // Random bit patterns, thinned out so that whole columns and rows of zeros occur: subnormals and
+        // NaNs of either sign among them. What the scans say is held against the decoded values.
+        let mut rng = Rng::new(0x5CA7);
+        let (mut zeros, mut poisoned) = (0, 0);
+        for kind in [PayloadKind::RawF16, PayloadKind::RawBf16, PayloadKind::RawF32] {
+            for round in 0..40 {
+                let (rows, cols) = (1 + rng.below(4), 1 + rng.below(70));
+                let width = kind.raw_elem_bytes().unwrap();
+                let sign_of_zero = [vec![0u8; width - 1], vec![0x80]].concat();
+                let codes: Vec<u8> = (0..rows * cols)
+                    .flat_map(|_| match rng.below(4) {
+                        0 if round % 2 == 0 => rng.next_u64().to_le_bytes()[..width].to_vec(),
+                        1 => sign_of_zero.clone(),
+                        _ => vec![0; width],
+                    })
+                    .collect();
+                let m = decode(kind, &codes, None, rows, cols).unwrap();
+                let scan = scan_columns(kind, &codes, None, rows, cols, true).unwrap();
+                assert_eq!(scan, ColumnScan { max_abs: scan.max_abs.clone(), ..scan_columns(kind, &codes, None, rows, cols, false).unwrap() });
+                for c in 0..cols {
+                    let column: Vec<f32> = (0..rows).map(|r| m.value(r, c)).collect();
+                    let finite = column.iter().all(|v| v.is_finite());
+                    let largest = if finite { column.iter().fold(0.0, |a: f32, v| a.max(v.abs())) } else { f32::INFINITY };
+                    assert_eq!((scan.zero.get(c), scan.nonfinite.get(c)), (column.iter().all(|v| *v == 0.0), !finite), "{kind} {column:?}");
+                    assert_eq!(scan.max_abs.as_ref().unwrap()[c].to_bits(), largest.to_bits(), "{kind} {column:?}");
+                }
+                let by_row = scan_rows(kind, &codes, None, rows, cols).unwrap();
+                for r in 0..rows {
+                    let row: Vec<f32> = (0..cols).map(|c| m.value(r, c)).collect();
+                    assert_eq!((by_row.zero.get(r), by_row.nonfinite.get(r)), (row.iter().all(|v| *v == 0.0), row.iter().any(|v| !v.is_finite())), "{kind}");
+                }
+                (zeros, poisoned) = (zeros + scan.zero.count_ones(), poisoned + scan.nonfinite.count_ones());
+            }
+        }
+        assert!(zeros > 100 && poisoned > 10, "both ways out were taken: {zeros} and {poisoned}");
+        // And the numbers at the limits, which chance does not find: the smallest, the largest, Inf and the
+        // NaN next to it.
+        for (kind, inf) in [(PayloadKind::RawF16, 0x7C00u32), (PayloadKind::RawBf16, 0x7F80), (PayloadKind::RawF32, 0x7F80_0000)] {
+            let width = kind.raw_elem_bytes().unwrap();
+            for sign in [0, 1u32 << (8 * width - 1)] {
+                for (bits, finite) in [(1, true), (inf - 1, true), (inf, false), (inf + 1, false)] {
+                    let code = &(bits | sign).to_le_bytes()[..width];
+                    let (column, row) = (scan_columns(kind, code, None, 1, 1, false).unwrap(), scan_rows(kind, code, None, 1, 1).unwrap());
+                    assert_eq!((column.zero.get(0), column.nonfinite.get(0)), (false, !finite), "{kind} {bits:#x}");
+                    assert_eq!((row.zero.get(0), row.nonfinite.get(0)), (false, !finite), "{kind} {bits:#x}");
+                }
+            }
+        }
+        // A matrix without columns or without rows has nothing to say, and is not an error.
+        assert!(scan_columns(PayloadKind::RawF16, &[], None, 3, 0, true).unwrap().zero.is_empty());
+        assert_eq!(scan_columns(PayloadKind::RawF16, &[], None, 0, 5, false).unwrap().zero.count_ones(), 5);
+        assert_eq!(scan_rows(PayloadKind::RawF32, &[], None, 3, 0).unwrap().zero.count_ones(), 3);
+    }
+
+    #[test]
+    fn a_scan_takes_whole_scale_groups_or_says_so() {
+        // The columns beyond the last whole group have no scale to be read with. Leaving them out would
+        // call a row zero that is not.
+        let (codes, scales) = (vec![0u8; 4096], vec![0u8; 4096]);
+        for (kind, cols) in
+            [(PayloadKind::W25Q2, 100), (PayloadKind::W25Q2, 32), (PayloadKind::Mxfp4, 40), (PayloadKind::Mxfp4, 7), (PayloadKind::Int4G32T16, 40)]
+        {
+            for max_abs in [false, true] {
+                let e = scan_columns(kind, &codes, Some(&scales), 1, cols, max_abs).unwrap_err();
+                assert!(matches!(&e, PruneError::Invalid(m) if m.contains(&cols.to_string())), "{kind}: {e}");
+            }
+            let e = scan_rows(kind, &codes, Some(&scales), 1, cols).unwrap_err();
+            assert!(matches!(&e, PruneError::Invalid(m) if m.contains(&cols.to_string())), "{kind}: {e}");
+        }
     }
 
     #[test]
@@ -901,7 +997,7 @@ mod tests {
         ] {
             let pairs: Vec<(usize, usize)> = keep.iter().copied().enumerate().collect();
             let mut dst = vec![0u8; keep.len().div_ceil(2)];
-            move_nibbles(&src, &mut dst, &pairs);
+            move_nibbles(&src, &mut dst, &runs(&pairs));
             for (to, &from) in keep.iter().enumerate() {
                 assert_eq!(read(&dst, to), val(from), "column {from} → {to} of {keep:?}");
             }
@@ -911,10 +1007,32 @@ mod tests {
             // And back: the dropped columns come back as zero nibbles.
             let back_pairs: Vec<(usize, usize)> = pairs.iter().map(|&(a, b)| (b, a)).collect();
             let mut back = vec![0u8; 12];
-            move_nibbles(&dst, &mut back, &back_pairs);
+            move_nibbles(&dst, &mut back, &runs(&back_pairs));
             for c in 0..24 {
                 assert_eq!(read(&back, c), if keep.contains(&c) { val(c) } else { 0 }, "column {c} of {keep:?}");
             }
+        }
+    }
+
+    #[test]
+    fn nibbles_of_any_move_land_where_they_would_one_by_one() {
+        let mut rng = Rng::new(0x41B);
+        for round in 0..4000 {
+            // Runs of 1 to 9 columns with gaps of 0 to 3 on both sides, in a source of random nibbles.
+            let (mut pairs, mut to, mut from) = (Vec::new(), rng.below(4), rng.below(4));
+            for _ in 0..rng.below(8) {
+                let n = 1 + rng.below(9);
+                pairs.extend((0..n).map(|k| (to + k, from + k)));
+                (to, from) = (to + n + rng.below(4), from + n + rng.below(4));
+            }
+            let src: Vec<u8> = (0..from.div_ceil(2)).map(|_| rng.next_u64() as u8).collect();
+            let mut dst = vec![0u8; to.div_ceil(2)];
+            move_nibbles(&src, &mut dst, &runs(&pairs));
+            let mut want = vec![0u8; dst.len()];
+            for &(d, s) in &pairs {
+                want[d / 2] |= ((src[s / 2] >> (4 * (s % 2))) & 0xF) << (4 * (d % 2));
+            }
+            assert_eq!(dst, want, "round {round}: {pairs:?}");
         }
     }
 
@@ -928,7 +1046,7 @@ mod tests {
         // Keep columns 3, 30, 31 of group 0 and 32, 40 of group 1: five columns, both groups.
         let keep = [3usize, 30, 31, 32, 40];
         let mut small = vec![0u8; 3];
-        move_nibbles(&codes, &mut small, &keep.iter().copied().enumerate().collect::<Vec<_>>());
+        move_nibbles(&codes, &mut small, &runs(&keep.iter().copied().enumerate().collect::<Vec<_>>()));
         let map = [0u32, 0, 0, 1, 1];
         let m = decode_grouped(PayloadKind::Mxfp4, &small, Some(&scales), 1, 5, 2, Some(&map)).unwrap();
         assert_eq!((0..5).map(|c| m.value(0, c)).collect::<Vec<_>>(), vec![2.0, 2.0, 2.0, 0.5, 0.5]);
