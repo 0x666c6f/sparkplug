@@ -18,6 +18,9 @@
 //!   it streams per step, and the exchange points of the step graph.
 //! - [`collective`]: all-reduce, reduce-scatter and all-gather of two ranks as one
 //!   double-buffered state machine per exchange point, over any [`Transport`].
+//! - [`seal`]: four words behind the values of a message, by which the receiver knows one that was
+//!   damaged on its way and a peer that no longer computes what it does. The decode step seals all
+//!   it sends; either fault ends in the fallback, as a lost link does.
 //! - [`simlink`]: a two-rank loopback in virtual time, for timing that must not depend on the
 //!   machine a test runs on.
 //! - [`rankops`]: the CPU reference of the operations a rank view cuts, on one rank and on two.
@@ -63,6 +66,7 @@ pub mod provider;
 pub mod rankops;
 pub mod rankview;
 pub mod scalar;
+pub mod seal;
 pub mod session;
 pub mod simlink;
 pub mod step;
@@ -84,7 +88,7 @@ pub use verbs::{RailSpec, RdmaOptions, RdmaTransport};
 use std::fmt;
 use std::time::Duration;
 
-/// Errors of a transport.
+/// Errors of a transport, and of what it carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TpError {
     /// The flag of `(src, channel)` did not reach `seq` in time.
@@ -95,6 +99,11 @@ pub enum TpError {
     Protocol(String),
     /// No provider, no device or no peer.
     Unavailable(String),
+    /// Message `seq` of `(src, channel)` is not what rank `src` sent, though its flag is right ([`seal`]).
+    Damaged { src: usize, channel: usize, seq: u64 },
+    /// Message `seq` of `(src, channel)` came as it was sent, from a rank that has computed something else
+    /// than this one where both must have the same ([`seal`]).
+    Diverged { src: usize, channel: usize, seq: u64 },
 }
 
 impl fmt::Display for TpError {

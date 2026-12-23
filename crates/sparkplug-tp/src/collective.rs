@@ -25,6 +25,10 @@
 //! Operations are split into `post`, a non-blocking `poll` and a blocking `wait`, so that a
 //! caller — a test that enumerates schedules, or the discrete-event simulator — decides what
 //! runs between the two halves of an exchange.
+//!
+//! [`Collectives::sealed`] puts a seal on every message ([`crate::seal`]) and looks at that of the
+//! peer before it uses one of its values. The exchanges are the same, and so are their sums.
+use crate::seal::{self, Witness};
 use crate::transport::Transport;
 use crate::TpError;
 use std::ops::Range;
@@ -87,7 +91,7 @@ pub enum Poll {
 pub struct Stats {
     /// Completed exchanges.
     pub rounds: u64,
-    /// FP32 values written to the peer.
+    /// FP32 values written to the peer, without the seals.
     pub values_sent: u64,
     /// The most exchange points that were posted and not yet completed at one time.
     pub max_outstanding: usize,
@@ -98,6 +102,8 @@ struct Pending {
     op: Op,
     /// Values this rank keeps in its send area for the completion.
     kept: usize,
+    /// This rank's witness when it posted. The peer posted its half behind the same work.
+    witness: Witness,
 }
 
 struct Point {
@@ -107,7 +113,9 @@ struct Point {
     pending: Option<Pending>,
     /// What this rank contributed, per bank: the send area of ADR-009's exchange window.
     send: Vec<Vec<f32>>,
-    /// The peer's values of the round in completion.
+    /// The last message with its seal, if there are seals.
+    message: Vec<f32>,
+    /// The peer's values of the round in completion, and room for a seal.
     received: Vec<f32>,
 }
 
@@ -118,6 +126,8 @@ pub struct Collectives<'t> {
     points: Vec<Point>,
     outstanding: usize,
     stats: Stats,
+    sealed: bool,
+    witness: Witness,
 }
 
 impl<'t> Collectives<'t> {
@@ -147,10 +157,29 @@ impl<'t> Collectives<'t> {
                 round: 0,
                 pending: None,
                 send: (0..banks).map(|_| Vec::with_capacity(capacity)).collect(),
-                received: vec![0.0; capacity],
+                message: Vec::new(),
+                received: vec![0.0; capacity + seal::WORDS],
             })
             .collect();
-        Ok(Collectives { transport, banks, points, outstanding: 0, stats: Stats::default() })
+        Ok(Collectives { transport, banks, points, outstanding: 0, stats: Stats::default(), sealed: false, witness: Witness::default() })
+    }
+
+    /// As [`Collectives::new`], with a seal on every message. The mailboxes of the transport need
+    /// room for [`seal::WORDS`] values more than `capacities` says.
+    pub fn sealed(transport: &'t dyn Transport, capacities: &[usize]) -> Result<Self, TpError> {
+        Ok(Collectives { sealed: true, ..Self::new(transport, capacities)? })
+    }
+
+    /// Folds `words` into this rank's witness: what it has computed for itself, its peer has to have
+    /// computed too, and the messages posted from here on rest on. Under seals each rank refuses what
+    /// the other posts behind other words.
+    pub fn agree(&mut self, words: impl IntoIterator<Item = u32>) {
+        self.witness.fold(words);
+    }
+
+    /// The witness as it is now.
+    pub fn witness(&self) -> Witness {
+        self.witness
     }
 
     pub fn rank(&self) -> usize {
@@ -187,7 +216,7 @@ impl<'t> Collectives<'t> {
     /// and writes the peer's share into the peer's bank. Never waits.
     pub fn post(&mut self, point: usize, op: Op, values: &[f32]) -> Result<(), TpError> {
         let (rank, world, banks) = (self.transport.rank(), self.transport.world(), self.banks);
-        let transport = self.transport;
+        let (transport, sealed, witness) = (self.transport, self.sealed, self.witness);
         let p = self.point(point)?;
         if p.pending.is_some() {
             return Err(TpError::Protocol(format!("exchange point {point} is posted twice: round {} is not complete", p.round - 1)));
@@ -208,11 +237,18 @@ impl<'t> Collectives<'t> {
         let bank = (p.round % banks as u64) as usize;
         let seq = sequence(p.round, point);
         if world == WORLD {
-            transport.put(1 - rank, channel(point, bank), seq, &values[sent.clone()])?;
+            let mut message = &values[sent.clone()];
+            if sealed {
+                p.message.clear();
+                p.message.extend_from_slice(message);
+                seal::close(&mut p.message, seq, witness);
+                message = &p.message;
+            }
+            transport.put(1 - rank, channel(point, bank), seq, message)?;
         }
         p.send[bank].clear();
         p.send[bank].extend_from_slice(&values[kept.clone()]);
-        p.pending = Some(Pending { op, kept: kept.len() });
+        p.pending = Some(Pending { op, kept: kept.len(), witness });
         p.round += 1;
         self.outstanding += 1;
         self.stats.max_outstanding = self.stats.max_outstanding.max(self.outstanding);
@@ -232,16 +268,17 @@ impl<'t> Collectives<'t> {
     }
 
     /// Second half: spins until the peer's values of this round are there, then fills `out`.
-    /// After a [`TpError::Timeout`] the point is still posted and may be waited for again.
+    /// After an error `out` is as it was and the point is still posted, so that after a
+    /// [`TpError::Timeout`] it may be waited for again.
     pub fn wait(&mut self, point: usize, out: &mut [f32], timeout: Duration) -> Result<(), TpError> {
         self.complete(point, out, timeout)
     }
 
     fn complete(&mut self, point: usize, out: &mut [f32], timeout: Duration) -> Result<(), TpError> {
         let (rank, world, banks) = (self.transport.rank(), self.transport.world(), self.banks);
-        let transport = self.transport;
+        let (transport, sealed) = (self.transport, self.sealed);
         let p = self.point(point)?;
-        let Some(Pending { op, kept }) = p.pending else {
+        let Some(Pending { op, kept, witness }) = p.pending else {
             return Err(TpError::Protocol(format!("exchange point {point} is completed before it is posted")));
         };
         let round = p.round - 1;
@@ -263,8 +300,10 @@ impl<'t> Collectives<'t> {
         if world == 1 {
             out.copy_from_slice(mine);
         } else {
-            transport.get(1 - rank, channel(point, bank), sequence(round, point), &mut p.received[..theirs], timeout)?;
-            let theirs = &p.received[..theirs];
+            let (mailbox, seq) = (channel(point, bank), sequence(round, point));
+            let message = &mut p.received[..if sealed { theirs + seal::WORDS } else { theirs }];
+            transport.get(1 - rank, mailbox, seq, message, timeout)?;
+            let theirs = if sealed { seal::open(message, 1 - rank, mailbox, seq, witness)? } else { message };
             let (first, second) = if rank == 0 { (&mine[..], theirs) } else { (theirs, &mine[..]) };
             match op {
                 // Rank order: p0 + p1 on both ranks.
@@ -620,6 +659,91 @@ mod tests {
         assert!(matches!(Collectives::new(&a, &[1; 129]), Err(TpError::Protocol(_))), "129 points and a stride of 128");
         let three = Fabric::new(3, channels(1), 4, NO_DELAY);
         assert!(matches!(Collectives::new(&three.endpoint(0), &[4]), Err(TpError::Unavailable(_))));
+    }
+
+    /// All points are posted before the first is completed, so the witness has moved on by then.
+    #[test]
+    fn a_seal_changes_no_value_and_adds_four_words_to_a_message() {
+        const N: usize = 40;
+        const OPS: [Op; 3] = [Op::AllReduce, Op::ReduceScatter { split: 13 }, Op::AllGather];
+        let run = |sealed: bool| {
+            let fabric = Fabric::new(2, channels(OPS.len()), N + seal::WORDS, NO_DELAY);
+            let ends = [0, 1].map(|rank| fabric.endpoint(rank));
+            let make = if sealed { Collectives::sealed } else { Collectives::new };
+            let mut ranks = ends.each_ref().map(|end| make(end, &[N; OPS.len()]).unwrap());
+            let mut outs = Vec::new();
+            for round in 0..6 {
+                let n = N - round as usize;
+                for (rank, c) in ranks.iter_mut().enumerate() {
+                    for (point, op) in OPS.into_iter().enumerate() {
+                        c.agree([round as u32, point as u32]);
+                        c.post(point, op, &partial(rank, round, n)).unwrap();
+                    }
+                }
+                for (rank, c) in ranks.iter_mut().enumerate() {
+                    for (point, gives) in [n, own_range(rank, 13, n).len(), 2 * n].into_iter().enumerate() {
+                        let mut out = vec![0f32; gives];
+                        c.wait(point, &mut out, WAIT).unwrap();
+                        outs.push(bits(&out));
+                    }
+                }
+            }
+            (outs, ranks.map(|c| c.stats()), fabric.puts(), fabric.bytes())
+        };
+        let ((plain, plain_stats, plain_puts, plain_bytes), (sealed, sealed_stats, puts, bytes)) = (run(false), run(true));
+        assert_eq!((plain, plain_stats, plain_puts), (sealed, sealed_stats, puts));
+        assert_eq!(bytes - plain_bytes, puts * 4 * seal::WORDS as u64);
+    }
+
+    /// Rank 1 is played by hand here: what it sends is damaged, or rests on other work.
+    #[test]
+    fn values_behind_a_wrong_seal_are_not_used() {
+        const N: usize = 8;
+        let behind = |words: &[u32]| {
+            let mut witness = Witness::default();
+            witness.fold(words.iter().copied());
+            witness
+        };
+        let (channel, seq) = (channel(0, 0), sequence(0, 0));
+        let (damaged, diverged) = (TpError::Damaged { src: 1, channel, seq }, TpError::Diverged { src: 1, channel, seq });
+        for (op, gives) in [(Op::AllReduce, N), (Op::ReduceScatter { split: N }, N), (Op::AllGather, 2 * N)] {
+            for (flip, words, want) in [(0, 1, Ok(())), (1, 1, Err(&damaged)), (0, 2, Err(&diverged)), (1, 2, Err(&damaged))] {
+                let fabric = Fabric::new(2, channels(1), N + seal::WORDS, NO_DELAY);
+                let (a, b) = (fabric.endpoint(0), fabric.endpoint(1));
+                let mut c = Collectives::sealed(&a, &[N]).unwrap();
+                c.agree([1]);
+                c.post(0, op, &partial(0, 0, N)).unwrap();
+                // What this rank does after the post is not what the message rests on.
+                c.agree([5]);
+                let mut message = partial(1, 0, N);
+                seal::close(&mut message, seq, behind(&[words]));
+                message[3] = f32::from_bits(message[3].to_bits() ^ flip);
+                b.put(0, channel, seq, &message).unwrap();
+                let mut out = vec![7f32; gives];
+                assert_eq!(c.wait(0, &mut out, WAIT).as_ref().copied(), want, "{op:?}");
+                assert_eq!((c.is_posted(0), out.iter().all(|&v| v == 7.0)), (want.is_err(), want.is_err()), "{op:?}: {out:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn two_ranks_that_have_parted_refuse_each_other() {
+        let fabric = Fabric::new(2, channels(2), 4 + seal::WORDS, NO_DELAY);
+        let (a, b) = (fabric.endpoint(0), fabric.endpoint(1));
+        let (mut ca, mut cb) = (Collectives::sealed(&a, &[4, 4]).unwrap(), Collectives::sealed(&b, &[4, 4]).unwrap());
+        let mut out = [0f32; 4];
+        // The same expert, then another one: the first exchange still holds.
+        for (point, experts) in [[17, 17], [3, 4]].into_iter().enumerate() {
+            for (c, expert) in [&mut ca, &mut cb].into_iter().zip(experts) {
+                c.agree([expert]);
+                c.post(point, Op::AllReduce, &[1.0; 4]).unwrap();
+            }
+        }
+        for (src, c) in [(1, &mut ca), (0, &mut cb)] {
+            assert_eq!(c.poll(0, &mut out), Ok(Poll::Ready));
+            assert_eq!(c.poll(1, &mut out), Err(TpError::Diverged { src, channel: channel(1, 0), seq: sequence(0, 1) }));
+        }
+        assert_ne!(ca.witness(), cb.witness());
     }
 
     #[test]

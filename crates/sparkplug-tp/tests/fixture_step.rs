@@ -165,10 +165,10 @@ fn check_rank(transport: &dyn Transport, plan: &Plan, schedule: Schedule, cases:
     }
 }
 
-/// Both ranks on two threads.
-fn check_two(ranks: [&dyn Transport; 2], plan: &Plan, schedule: Schedule, cases: &[Case<'_>]) {
+/// Both ranks on two threads, each with its schedule.
+fn check_two(ranks: [&dyn Transport; 2], plan: &Plan, schedules: [Schedule; 2], cases: &[Case<'_>]) {
     std::thread::scope(|scope| {
-        for transport in ranks {
+        for (transport, schedule) in ranks.into_iter().zip(schedules) {
             scope.spawn(move || check_rank(transport, plan, schedule, cases));
         }
     });
@@ -186,10 +186,12 @@ fn two_ranks_give_every_bit_of_one_rank_and_the_tokens_of_the_engine() {
             assert_eq!(case.out.tokens, truth[case.run.prompt..], "prompt {}, {} drafts: another token than as built", case.run.prompt, case.run.drafts);
             assert!(!same_math || digest(case.out.tokens.iter().copied()) == case.run.tokens);
         }
-        // The schedules take turns over the lengths. The one that hides exchanges changes no bit either.
-        let schedule = if runs[0].prompt / 23 % 2 == 0 { Schedule::Blocking } else { Schedule::Overlapped };
+        // The schedules take turns over the lengths, on each rank for itself. The one that hides exchanges
+        // changes no bit either, nor what the ranks hold against each other.
+        let turn = runs[0].prompt / 23;
+        let schedules = [turn, turn / 2].map(|turn| if turn % 2 == 0 { Schedule::Blocking } else { Schedule::Overlapped });
         let fabric = fabric(plan());
-        check_two([&fabric.endpoint(0), &fabric.endpoint(1)], plan(), schedule, &cases);
+        check_two([&fabric.endpoint(0), &fabric.endpoint(1)], plan(), schedules, &cases);
     });
 }
 
@@ -374,7 +376,7 @@ fn one_sum_for_the_update_of_a_latent_moe_changes_the_tokens() {
         kept.fetch_add((case.out.tokens == truth[runs[0].prompt..]) as usize, Ordering::Relaxed);
         if runs[0].prompt == 117 {
             let fabric = fabric(&one_sum);
-            check_two([&fabric.endpoint(0), &fabric.endpoint(1)], &one_sum, Schedule::Blocking, std::slice::from_ref(&case));
+            check_two([&fabric.endpoint(0), &fabric.endpoint(1)], &one_sum, [Schedule::Blocking; 2], std::slice::from_ref(&case));
         }
         // Teacher-forced: the most likely token at every position, all else equal.
         let said = |plan: &Plan, sums: Sums| Decoder::one(fixture(), plan, sums).replay(&truth[..truth.len() - 1], 0).unwrap();
