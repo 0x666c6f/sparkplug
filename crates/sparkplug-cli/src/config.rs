@@ -842,6 +842,11 @@ mod tests {
         // A system prompt for every chat is none for a text that is typed as it is.
         let a = run(&["m.splug", "--raw"], "[run]\nsystem = \"Be brief.\"\nreasoning_effort = \"low\"\n");
         assert_eq!((a.raw, a.system, a.reasoning_effort.name()), (true, None, "high"));
+        // Of what the file says for conversions, --verify gets the sources alone.
+        let file = "[convert]\nfrom_safetensors = \"ck\"\nw25 = \"e.bin\"\noutput = \"a.splug\"\nthreads = 4\nforce = true\n";
+        let parsed = with_file(&["sparkplug", "convert", "--verify", "b.splug"], file).unwrap_or_else(|e| panic!("{e}"));
+        let Sub::Convert(a) = parsed.cli.command else { panic!() };
+        assert_eq!((a.from_safetensors.is_some(), a.w25.is_some(), a.output, a.threads, a.force), (true, true, None, None, false));
         let e = with_file(&["sparkplug", "run", "m.splug"], "[run]\nprompt = \"a\"\n\nprompt_file = \"b\"\n").map(|_| ()).unwrap_err();
         assert_eq!(e, "FILE:4: `prompt_file` cannot be used with `prompt` (line 2)");
         // A boolean that is off excludes nothing.

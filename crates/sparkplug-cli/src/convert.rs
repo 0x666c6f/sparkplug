@@ -37,6 +37,9 @@ pub fn run(a: ConvertArgs) -> Result<u8> {
     if a.eagle3.is_some() {
         return graft(&a);
     }
+    if a.json && !a.dry_run {
+        return Err(Fail::usage("--json is for --inspect, --dry-run and --eagle3: a conversion says in words what it wrote"));
+    }
     let ckpt = a
         .from_safetensors
         .clone()

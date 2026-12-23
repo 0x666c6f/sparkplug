@@ -93,6 +93,15 @@ fn usage_errors_exit_2() {
     assert_eq!(code(&run(&["convert", "--from-safetensors", s(&f.paths.checkpoint), "-o", "out.bin"])), 2, "output must end in .splug");
     assert_eq!(code(&run(&["convert", "--from-safetensors", s(&f.paths.checkpoint), "-o", "x.splug", "--recipe", "fp64"])), 2);
 
+    // Of two things asked for at once, one was done, and exit code 0 stood for both.
+    let dir = tempfile::tempdir().unwrap();
+    let new = dir.path().join("new.splug");
+    for other in [&["--inspect", s(&f.artifact)][..], &["--verify", s(&f.artifact)], &["--base", s(&f.artifact)], &["--json"]] {
+        let o = run(&[&["convert", "--from-safetensors", s(&f.paths.checkpoint), "--w25", s(&f.paths.w25), "-o", s(&new)], other].concat());
+        assert!(code(&o) == 2 && stdout(&o).is_empty() && stderr(&o).contains(other[0]), "{other:?}, exit {}: {}", code(&o), stderr(&o));
+        assert!(!new.exists(), "{other:?}");
+    }
+
     // The serve flags of the M3 contract are checked before the artifact is opened.
     for bad in [
         &["--anchor-interval", "100"][..],
