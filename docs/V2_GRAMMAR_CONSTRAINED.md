@@ -120,6 +120,11 @@ The vocabulary is a trie, so tokens with a common beginning are walked once (`sr
   small trie, which is walked from the state after the string.
 - **Strings the grammar knows**, such as the constants of an `enum` or a name the object already has, are
   looked at one by one.
+- **With many types to choose from**, as in a large union, the strings that may still come are put together in a
+  set, once per mask. A token is looked up there and not in every type.
+- **A name in a tag** (§3.9) that the schema does not declare is like any other such name. So the tokens that end
+  one are walked once for all of them, from the state after the name. Only those that make a declared name, or one
+  that the arguments already have, are looked at by themselves.
 
 ### 3.4 Windows of drafts
 
@@ -460,9 +465,11 @@ last member, so all 150 stay alive until then.
 | `enum` of 1,000 strings | 224 µs | 24 ns | 86 % |
 | `oneOf` of 150 types | 786 µs | 408 ns | 81 % |
 
-**With thousands of types** a mask takes longer: at most 0.95 ms for a union of 150 types with members of
-their own, and 4.2 ms for one of 4,000 (32,000 tokens). Before a number that may be one of 100,000 constants it
-takes 0.27 ms, at 9d4c290 `[MEASURED-CPU]`.
+**With thousands of types** a mask takes longer: with `canonical()` at most 0.02 ms for a union of 150 types and
+0.56 ms for one of 4,000, with `complete()` 0.03 and 0.90 ms. That is the slowest place of two documents, median of 15
+masks, with 32,000 tokens and warm caches. The types contain each other or have members of their own. Before the
+strings of a union were put together (§3.3) the slowest place took 20 ms with 4,000 types `[MEASURED-CPU]`. Before a
+number that may be one of 100,000 constants a mask takes 0.27 ms, at 9d4c290 `[MEASURED-CPU]`.
 
 **Arguments between tags** (§3.9) cost what the same arguments cost as JSON. The call of "tool: search" as each
 of the two formats writes it, at adef490, at a load of 33 and with a quiet memory (64 MB written in 2.4 ms)
@@ -525,7 +532,8 @@ of 25 for the row of today's sampler `[MEASURED-CPU]`:
 `[MEASURED: M2_NOTES.md at eb5799b]`, and writes to memory all the while, so the host works with cold caches.
 Sixteen streams took two programs then, of eight entries each; since c533a09 one program takes up to sixteen.
 The host makes the masks for three rows per stream, after the step or during it. Then it copies the rows of
-logits it samples from, a megabyte each, and draws the tokens. The hard schema is a union of 4,000 types.
+logits it samples from, a megabyte each, and draws the tokens. The hard schema is a union of 4,000 types, whose
+strings were not yet put together then (§3.3).
 Medians in ms, at a load of 32 to 74 `[MEASURED-CPU]`:
 
 | Streams | Schemas | Step | Masks made in | Longer without a grammar | Longer with masks after the step | Longer with masks during the step | Rows copied in | Tokens drawn in |
@@ -548,7 +556,7 @@ Medians in ms, at a load of 32 to 74 `[MEASURED-CPU]`:
 
 ## 6. How it was tested
 
-The crate has 207 tests, and six more with the feature `engine`. At adef490 there were 181 and two, and the 181 ran in
+The crate has 219 tests, four examples in its documentation, and six more tests with the feature `engine`. At adef490 there were 181 and two, and the 181 ran in
 about 20 seconds. The judge in the random tests is
 a JSON reader and a validator in `tests/common` that share no code with the crate. The schemas are random
 too: nested, recursive, with every assertion of §4.1. Texts are written with random whitespace, escapes,

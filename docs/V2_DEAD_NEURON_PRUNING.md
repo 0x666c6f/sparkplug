@@ -913,7 +913,7 @@ A repack scans each record once. On one thread, 16 experts of the reference shap
 
 ## 9. Evidence
 
-`cargo test -p sparkplug-prune`: 143 unit tests and five integration suites, 192 tests in all.
+`cargo test -p sparkplug-prune`: 144 unit tests and five integration suites, 193 tests in all.
 
 | Suite | Tests | What it pins |
 |---|---:|---|
