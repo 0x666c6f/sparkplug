@@ -120,7 +120,7 @@ fn is_time(us: f64) -> bool {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Rejected {
     Malformed(Malformed),
-    /// What [`validate`] found, in words.
+    /// What [`validate`] found, in words: the first [`MOST`] findings, and behind them how many more there are.
     Unsafe(Vec<String>),
     /// The time model has no bandwidth, or a cost that is no time; or the times are too large to add up.
     Model(TimeModel),
@@ -146,13 +146,20 @@ impl From<Malformed> for Rejected {
 
 /// The verdict on a whole program: its form ([`well_formed`]), then [`validate`]. The report of one that passes has
 /// no violations; its warnings are the caller's to weigh.
+///
+/// Of one that fails, the first [`MOST`] findings are put into words. Every two launches of a program can race, three ways
+/// each: 3 · 4,094² findings of [`MOST`] ops on two streams, and a sentence takes more room and more time than a finding.
 pub fn check(p: &Program) -> Result<Report, Rejected> {
     well_formed(p)?;
     let r = validate(p);
     if r.ok() {
         return Ok(r);
     }
-    Err(Rejected::Unsafe(r.violations.iter().map(|v| v.explain(p)).collect()))
+    let mut found: Vec<String> = r.violations.iter().take(MOST).map(|v| v.explain(p)).collect();
+    if let Some(more @ 1..) = r.violations.len().checked_sub(MOST) {
+        found.push(format!("and {more} more"));
+    }
+    Err(Rejected::Unsafe(found))
 }
 
 /// A time model for a validated program `[ESTIMATE]`: each launch takes its `us` alone, or what its
@@ -439,6 +446,49 @@ mod tests {
         assert_eq!(try_estimate(&p, &PLAIN), Err(why.clone()));
         assert_eq!(crate::schedule(&p, &PLAIN), Err(why.clone()));
         assert_eq!(crate::sources(&p), Err(why));
+    }
+
+    /// Two lanes of launches that all update the same bytes. `check` had a sentence for each of the three ways that every two
+    /// of them race: 3,000,000 of them in 320 MB for a program of 2,004 ops, which took 474 ms and takes 58 `[MEASURED-CPU]`.
+    #[test]
+    fn a_program_that_races_everywhere_is_told_so_in_no_more_words_than_it_has_ops() {
+        let racing = |each: usize| {
+            let mut p = Program::new();
+            let x = p.resource("x", 64);
+            let side = p.stream();
+            p.edge(ORIGIN, side);
+            for i in 0..each {
+                p.launch(side, Node::new(&format!("s{i}"), "K05").updates(p.all(x)));
+                p.launch(ORIGIN, Node::new(&format!("o{i}"), "K09").updates(p.all(x)));
+            }
+            p.edge(side, ORIGIN);
+            p
+        };
+        let words = |p: &Program| match check(p) {
+            Err(Rejected::Unsafe(found)) => found,
+            other => panic!("{other:?}"),
+        };
+        // Every launch of the one lane against every launch of the other: RAW, WAR and WAW.
+        for (each, more) in [(52, None), (53, Some(3 * 53 * 53 - MOST)), (100, Some(30_000 - MOST))] {
+            let p = racing(each);
+            let (all, found) = (validate(&p).violations, words(&p));
+            assert_eq!(all.len(), 3 * each * each);
+            let spelled = all.len().min(MOST);
+            assert_eq!(found[..spelled], all[..spelled].iter().map(|v| v.explain(&p)).collect::<Vec<_>>()[..]);
+            assert_eq!(found[spelled..], more.map(|n| format!("and {n} more")).into_iter().collect::<Vec<_>>()[..], "{each} launches a lane");
+            assert_eq!(try_estimate(&p, &PLAIN), Err(Rejected::Unsafe(found.clone())));
+            assert_eq!(crate::sources(&p), Err(Rejected::Unsafe(found)));
+        }
+        assert_eq!(words(&racing(100)).last().unwrap(), "and 21808 more");
+        // As many findings as there are words for, and one more: waits for what nothing records, which come first.
+        for (waits, more) in [(MOST - 3 * 52 * 52, None), (MOST + 1 - 3 * 52 * 52, Some("and 1 more"))] {
+            let mut p = racing(52);
+            let never = p.event();
+            (0..waits).for_each(|_| p.wait(ORIGIN, never));
+            let found = words(&p);
+            assert_eq!(found[0], "stream 0 waits for event 2, which nothing has recorded");
+            assert_eq!((found.len(), found.get(MOST).map(|s| &s[..])), (MOST + more.is_some() as usize, more));
+        }
     }
 
     #[test]
