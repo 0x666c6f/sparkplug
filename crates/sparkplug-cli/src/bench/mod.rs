@@ -130,6 +130,7 @@ fn config(a: &BenchArgs, axis: &[K]) -> Value {
     config["engine"]["ram_tier"] = json!((e.ram_tier > 0).then_some(e.ram_tier));
     config["engine"]["ssd_cache"] = json!(dir);
     config["engine"]["ssd_cache_budget"] = json!(dir.as_ref().map(|_| e.ssd_cache.budget));
+    config["engine"]["on_demand_kv"] = json!(e.on_demand_kv);
     config
 }
 
@@ -159,6 +160,7 @@ fn off_default(e: &EngineArgs, own: &[&str], more: &[(&'static str, bool)]) -> O
         ("--head-audit", e.head_audit != sparkplug_core::engine::HeadConfig::default().audit_every),
         ("--precapture", e.precapture == PrecaptureArg::None),
         ("--expert-ring", e.expert_ring),
+        ("--on-demand-kv", e.on_demand_kv),
         ("--no-telemetry", e.no_telemetry),
         ("--cpu-affinity", e.cpu_affinity != CpuAffinity::Off),
         ("--ram-tier", e.ram_tier > 0),

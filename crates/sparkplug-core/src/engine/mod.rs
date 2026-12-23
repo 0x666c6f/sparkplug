@@ -14,6 +14,7 @@ mod dictation;
 mod draft;
 mod fault;
 mod fifo;
+mod grow;
 mod host;
 pub mod k;
 mod metrics;

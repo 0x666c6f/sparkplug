@@ -171,6 +171,12 @@ pub struct EngineArgs {
     /// either way.
     #[arg(long, env = "SPARKPLUG_EXPERT_RING", value_parser = boolean())]
     pub expert_ring: bool,
+    /// Give the KV rows and indexer keys of a slot their addresses at start-up and their memory when a
+    /// request reaches them, in chunks of 2 MiB, and give it back when the slot lets go of them. A start
+    /// then takes none of that memory, and a request that finds none fails alone. The tokens are the same
+    /// either way. Without effect unless the state is in device memory.
+    #[arg(long, env = "SPARKPLUG_ON_DEMAND_KV", value_parser = boolean())]
+    pub on_demand_kv: bool,
     #[command(flatten)]
     pub drafts: crate::wire::drafter::DraftArgs,
     /// Audit every N-th screened step against the full head (0: never); a step that disagrees is

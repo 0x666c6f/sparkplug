@@ -288,6 +288,21 @@ impl<B: Backend> Backend for InterposedBackend<B> {
     fn adopt(&mut self, region: HostRegion, read_only: bool) -> Result<Dev, BackendError> {
         self.inner.adopt(region, read_only)
     }
+    fn alloc_demand(&mut self, bytes: u64, class: MemClass) -> Result<Buf, BackendError> {
+        self.inner.alloc_demand(bytes, class)
+    }
+    fn commit_range(&mut self, buf: Buf, offset: u64, bytes: u64) -> Result<(), BackendError> {
+        self.inner.commit_range(buf, offset, bytes)
+    }
+    fn release_range(&mut self, buf: Buf, offset: u64, bytes: u64) -> Result<(), BackendError> {
+        self.inner.release_range(buf, offset, bytes)
+    }
+    fn zero_range(&mut self, buf: Buf, offset: u64, bytes: u64) -> Result<(), BackendError> {
+        self.inner.zero_range(buf, offset, bytes)
+    }
+    fn demand_memory_stats(&self) -> DemandMemoryStats {
+        self.inner.demand_memory_stats()
+    }
     fn max_window_rows(&self) -> u32 {
         self.window_rows.unwrap_or_else(|| self.inner.max_window_rows())
     }
@@ -418,6 +433,290 @@ impl<B: Backend> Backend for InterposedBackend<B> {
     }
 }
 
+/// What a byte of memory on demand holds while it has no memory behind it ([`DemandBackend`]).
+pub const UNCOMMITTED: u8 = 0xDB;
+
+/// Wraps a backend and gives it memory on demand (`Backend::alloc_demand`), as a device with little memory has
+/// it: chunks of `chunk` bytes, of which no more than a budget can have memory at once. The addresses are the
+/// inner backend's, so every kernel runs as it does there. What it adds is the bookkeeping, and three things a
+/// test can see: memory that comes is zeroed, memory that is not there holds [`UNCOMMITTED`] in every byte, and
+/// a wait for the device panics if anything was written there, as the write would have faulted on a device.
+pub struct DemandBackend<B: Backend> {
+    pub inner: B,
+    memory: DemandMemory,
+}
+
+/// The books of a [`DemandBackend`], for the test that has given the backend away.
+#[derive(Clone)]
+pub struct DemandMemory(Arc<Mutex<DemandBooks>>);
+
+struct DemandBooks {
+    chunk: u64,
+    budget: u64,
+    /// By address: the buffer, and which of its chunks have memory.
+    held: std::collections::BTreeMap<Dev, (Buf, Vec<bool>)>,
+    stats: DemandMemoryStats,
+    audit: bool,
+}
+
+impl DemandMemory {
+    pub fn stats(&self) -> DemandMemoryStats {
+        self.0.lock().unwrap().stats
+    }
+    /// The most bytes that can have memory at once, from now on. What has memory keeps it.
+    pub fn set_budget(&self, bytes: u64) {
+        self.0.lock().unwrap().budget = bytes;
+    }
+    /// The byte ranges of the buffer at `dev` that have memory, as offsets, neighbours joined.
+    pub fn committed(&self, dev: Dev) -> Vec<std::ops::Range<u64>> {
+        let books = self.0.lock().unwrap();
+        let Some((buf, chunks)) = books.held.get(&dev) else { return vec![] };
+        let mut runs: Vec<std::ops::Range<u64>> = vec![];
+        for (i, _) in chunks.iter().enumerate().filter(|c| *c.1) {
+            let (start, end) = (i as u64 * books.chunk, ((i as u64 + 1) * books.chunk).min(buf.bytes));
+            match runs.last_mut() {
+                Some(run) if run.end == start => run.end = end,
+                _ => runs.push(start..end),
+            }
+        }
+        runs
+    }
+    /// Every buffer on demand, in the order of their addresses.
+    pub fn buffers(&self) -> Vec<Buf> {
+        self.0.lock().unwrap().held.values().map(|h| h.0).collect()
+    }
+}
+
+impl DemandBooks {
+    /// The chunks of a buffer that `[offset, offset + bytes)` touches.
+    fn touched(&self, buf: &Buf, offset: u64, bytes: u64) -> Result<std::ops::Range<usize>, BackendError> {
+        let end = offset.checked_add(bytes).filter(|&end| end <= buf.bytes);
+        let end = end.ok_or_else(|| BackendError::Invalid(format!("{offset} + {bytes} bytes of a buffer of {}", buf.bytes)))?;
+        Ok(if bytes == 0 { 0..0 } else { (offset / self.chunk) as usize..end.div_ceil(self.chunk) as usize })
+    }
+    /// Where chunk `i` of a buffer is, and how long: the last one may be short.
+    fn place(&self, buf: &Buf, i: usize) -> (Dev, usize) {
+        let start = i as u64 * self.chunk;
+        (buf.dev + start, self.chunk.min(buf.bytes - start) as usize)
+    }
+}
+
+impl<B: Backend> DemandBackend<B> {
+    /// Over `inner`, in chunks of `chunk` bytes, of which `budget` bytes can have memory at once.
+    pub fn new(inner: B, chunk: u64, budget: u64) -> Self {
+        let stats = DemandMemoryStats { enabled: true, chunk_bytes: chunk, ..Default::default() };
+        let books = DemandBooks { chunk: chunk.max(1), budget, held: Default::default(), stats, audit: true };
+        DemandBackend { inner, memory: DemandMemory(Arc::new(Mutex::new(books))) }
+    }
+    pub fn memory(&self) -> DemandMemory {
+        self.memory.clone()
+    }
+    /// Does not look for writes into memory that is not there: for a test that makes them on purpose.
+    pub fn unaudited(self) -> Self {
+        self.memory.0.lock().unwrap().audit = false;
+        self
+    }
+    fn fill(&mut self, at: Dev, len: usize, byte: u8) -> Result<(), BackendError> {
+        self.inner.write(at, &vec![byte; len])
+    }
+    /// Panics if a byte without memory behind it no longer holds [`UNCOMMITTED`].
+    pub fn audit(&mut self) {
+        let books = self.memory.0.lock().unwrap();
+        for (buf, chunks) in books.held.values() {
+            for (i, _) in chunks.iter().enumerate().filter(|c| !*c.1) {
+                let (at, len) = books.place(buf, i);
+                let mut bytes = vec![0; len];
+                self.inner.read(at, &mut bytes).unwrap();
+                let written = bytes.iter().position(|&b| b != UNCOMMITTED);
+                assert!(
+                    written.is_none(),
+                    "a write into memory that is not committed: byte {} of the buffer at {:#x}",
+                    i * books.chunk as usize + written.unwrap(),
+                    buf.dev
+                );
+            }
+        }
+    }
+}
+
+impl<B: Backend> Backend for DemandBackend<B> {
+    fn caps(&self) -> &DeviceCaps {
+        self.inner.caps()
+    }
+    fn alloc(&mut self, bytes: u64, class: MemClass) -> Result<Buf, BackendError> {
+        self.inner.alloc(bytes, class)
+    }
+    fn alloc_demand(&mut self, bytes: u64, class: MemClass) -> Result<Buf, BackendError> {
+        let buf = self.inner.alloc(bytes, class)?;
+        self.fill(buf.dev, bytes as usize, UNCOMMITTED)?;
+        let mut books = self.memory.0.lock().unwrap();
+        let chunks = bytes.div_ceil(books.chunk) as usize;
+        books.held.insert(buf.dev, (buf, vec![false; chunks]));
+        books.stats.reserved_bytes += bytes;
+        Ok(buf)
+    }
+    fn commit_range(&mut self, buf: Buf, offset: u64, bytes: u64) -> Result<(), BackendError> {
+        let mut books = self.memory.0.lock().unwrap();
+        let Some((held, chunks)) = books.held.get(&buf.dev) else { return Ok(()) };
+        let (held, missing): (Buf, Vec<usize>) = (*held, books.touched(held, offset, bytes)?.filter(|&i| !chunks[i]).collect());
+        let wanted: u64 = missing.iter().map(|&i| books.place(&held, i).1 as u64).sum();
+        if books.stats.committed_bytes + wanted > books.budget {
+            // Nothing was taken: there is nothing to give back.
+            books.stats.commits_refused += 1;
+            return Err(BackendError::OutOfMemory(wanted));
+        }
+        let places: Vec<(Dev, usize)> = missing.iter().map(|&i| books.place(&held, i)).collect();
+        for &i in &missing {
+            books.held.get_mut(&buf.dev).unwrap().1[i] = true;
+        }
+        books.stats.committed_bytes += wanted;
+        books.stats.peak_committed_bytes = books.stats.peak_committed_bytes.max(books.stats.committed_bytes);
+        books.stats.chunks_committed += missing.len() as u64;
+        drop(books);
+        places.into_iter().try_for_each(|(at, len)| self.fill(at, len, 0))
+    }
+    fn release_range(&mut self, buf: Buf, offset: u64, bytes: u64) -> Result<(), BackendError> {
+        let mut books = self.memory.0.lock().unwrap();
+        let Some((held, chunks)) = books.held.get(&buf.dev) else { return Ok(()) };
+        let (held, end) = (*held, books.touched(held, offset, bytes).map(|_| offset + bytes)?);
+        // Whole chunks only: one that begins before the range keeps its memory, and so does one that ends
+        // behind it, unless it is the short one at the end of the buffer.
+        let inside = |i: &usize| {
+            let (start, len) = (*i as u64 * books.chunk, books.place(&held, *i).1 as u64);
+            start >= offset && start + len <= end
+        };
+        let going: Vec<usize> = (0..chunks.len()).filter(|&i| chunks[i]).filter(inside).collect();
+        let places: Vec<(Dev, usize)> = going.iter().map(|&i| books.place(&held, i)).collect();
+        for &i in &going {
+            books.held.get_mut(&buf.dev).unwrap().1[i] = false;
+        }
+        books.stats.committed_bytes -= places.iter().map(|p| p.1 as u64).sum::<u64>();
+        books.stats.chunks_released += going.len() as u64;
+        drop(books);
+        places.into_iter().try_for_each(|(at, len)| self.fill(at, len, UNCOMMITTED))
+    }
+    fn zero_range(&mut self, buf: Buf, offset: u64, bytes: u64) -> Result<(), BackendError> {
+        let books = self.memory.0.lock().unwrap();
+        let Some((held, chunks)) = books.held.get(&buf.dev) else { return Ok(()) };
+        let end = offset + bytes;
+        let mut places = vec![];
+        for i in books.touched(held, offset, bytes)?.filter(|&i| chunks[i]) {
+            let (at, len) = books.place(held, i);
+            let (from, to) = (at.max(held.dev + offset), (at + len as u64).min(held.dev + end));
+            places.push((from, (to - from) as usize));
+        }
+        drop(books);
+        places.into_iter().try_for_each(|(at, len)| self.fill(at, len, 0))
+    }
+    fn demand_memory_stats(&self) -> DemandMemoryStats {
+        self.memory.stats()
+    }
+    fn free(&mut self, buf: Buf) {
+        let mut books = self.memory.0.lock().unwrap();
+        if let Some((held, chunks)) = books.held.remove(&buf.dev) {
+            let committed: u64 = (0..chunks.len()).filter(|&i| chunks[i]).map(|i| books.place(&held, i).1 as u64).sum();
+            books.stats.committed_bytes -= committed;
+            books.stats.reserved_bytes -= held.bytes;
+        }
+        drop(books);
+        self.inner.free(buf)
+    }
+    fn adopt(&mut self, region: HostRegion, read_only: bool) -> Result<Dev, BackendError> {
+        self.inner.adopt(region, read_only)
+    }
+    fn max_window_rows(&self) -> u32 {
+        self.inner.max_window_rows()
+    }
+    fn expert_ring(&self) -> Option<ExpertRing> {
+        self.inner.expert_ring()
+    }
+    fn copy(&mut self, dst: BufSlice, src: BufSlice) -> Result<(), BackendError> {
+        self.inner.copy(dst, src)
+    }
+    fn fork(&mut self) -> Result<(), BackendError> {
+        self.inner.fork()
+    }
+    fn lane(&mut self, side: bool) -> Result<(), BackendError> {
+        self.inner.lane(side)
+    }
+    fn join(&mut self) -> Result<(), BackendError> {
+        self.inner.join()
+    }
+    fn launch(&mut self, call: &KernelCall<'_>) -> Result<(), BackendError> {
+        self.inner.launch(call)
+    }
+    fn begin_graph(&mut self) -> Result<(), BackendError> {
+        self.inner.begin_graph()
+    }
+    fn end_graph(&mut self) -> Result<GraphId, BackendError> {
+        self.inner.end_graph()
+    }
+    fn abort_graph(&mut self) {
+        self.inner.abort_graph()
+    }
+    fn run_graph(&mut self, g: GraphId) -> Result<(), BackendError> {
+        self.inner.run_graph(g)
+    }
+    fn sync(&mut self) -> Result<(), BackendError> {
+        self.inner.sync()?;
+        if self.memory.0.lock().unwrap().audit {
+            self.audit();
+        }
+        Ok(())
+    }
+    fn write(&mut self, dst: Dev, data: &[u8]) -> Result<(), BackendError> {
+        self.inner.write(dst, data)
+    }
+    fn read(&mut self, src: Dev, out: &mut [u8]) -> Result<(), BackendError> {
+        self.inner.read(src, out)
+    }
+    fn device_info(&self) -> Option<SpkDeviceInfo> {
+        self.inner.device_info()
+    }
+    fn host_ptr(&self, dev: Dev, bytes: u64) -> Option<*mut u8> {
+        self.inner.host_ptr(dev, bytes)
+    }
+    fn release(&mut self, region: HostRegion) -> Result<(), BackendError> {
+        self.inner.release(region)
+    }
+    fn advise_read_mostly(&mut self, dev: Dev, bytes: u64) -> Result<(), BackendError> {
+        self.inner.advise_read_mostly(dev, bytes)
+    }
+    fn stream_read(&mut self, dev: Dev, bytes: u64) -> Result<Option<StreamRead>, BackendError> {
+        self.inner.stream_read(dev, bytes)
+    }
+    fn stream_copy(&mut self, dst: Dev, src: Dev, bytes: u64) -> Result<Option<StreamRead>, BackendError> {
+        self.inner.stream_copy(dst, src, bytes)
+    }
+    fn crc32c(&mut self, dev: Dev, bytes: u64) -> Result<Option<u32>, BackendError> {
+        self.inner.crc32c(dev, bytes)
+    }
+    fn s2_pack(&mut self, experts: &SpkWeight, image: Dev, install: bool) -> Result<Option<SpkS2Stats>, BackendError> {
+        self.inner.s2_pack(experts, image, install)
+    }
+    fn has_dense_kernels(&self) -> bool {
+        self.inner.has_dense_kernels()
+    }
+    fn launch_dense(&mut self, call: &DenseCall<'_>) -> Result<(), BackendError> {
+        self.inner.launch_dense(call)
+    }
+    fn max_program_rows(&self) -> u32 {
+        self.inner.max_program_rows()
+    }
+    fn has_tree_kernels(&self) -> bool {
+        self.inner.has_tree_kernels()
+    }
+    fn launch_tree(&mut self, call: &TreeCall<'_>) -> Result<(), BackendError> {
+        self.inner.launch_tree(call)
+    }
+    fn supports_v3(&self, op: V3Op) -> bool {
+        self.inner.supports_v3(op)
+    }
+    fn launch_v3(&mut self, call: &V3Call<'_>) -> Result<(), BackendError> {
+        self.inner.launch_v3(call)
+    }
+}
+
 /// What [`SharedPool::on_idle`] puts in the place of [`StatePool::maintain`].
 pub type IdleWork<P> = Box<dyn FnMut(&mut P, &mut dyn Backend) -> Option<Duration> + Send>;
 
@@ -484,6 +783,12 @@ impl<P: StatePool> StatePool for SharedPool<P> {
     }
     fn release(&mut self, lease: SlotLease, outcome: Outcome) {
         self.inner.lock().unwrap().release(lease, outcome)
+    }
+    fn ensure_kv(&mut self, lease: &SlotLease, upto: Position, backend: &mut dyn Backend) -> Result<(), StateError> {
+        self.inner.lock().unwrap().ensure_kv(lease, upto, backend)
+    }
+    fn release_with_backend(&mut self, lease: SlotLease, outcome: Outcome, backend: &mut dyn Backend) {
+        self.inner.lock().unwrap().release_with_backend(lease, outcome, backend)
     }
     fn maintain(&mut self, backend: &mut dyn Backend) -> Option<Duration> {
         let mut pool = self.inner.lock().unwrap();

@@ -767,7 +767,9 @@ impl Runner {
             if let Some(next) = sh.fifo.try_pop() {
                 return next;
             }
-            let next = match self.pool.maintain(self.backend.as_mut()) {
+            let work = self.pool.maintain(self.backend.as_mut());
+            self.publish_memory(sh);
+            let next = match work {
                 Some(wait) => sh.fifo.pop_within(wait),
                 None => return sh.fifo.pop(),
             };
@@ -789,7 +791,17 @@ impl Runner {
         }
     }
 
+    /// What the backend holds on demand now, into the engine's counters: after whatever may have taken memory
+    /// or given it back. A backend that has none leaves them at 0.
+    pub(super) fn publish_memory(&self, sh: &Shared) {
+        let held = self.backend.demand_memory_stats();
+        if held.enabled {
+            sh.stat(|s| (s.kv_on_demand_reserved_bytes, s.kv_on_demand_mapped_bytes) = (held.reserved_bytes, held.committed_bytes));
+        }
+    }
+
     pub(super) fn publish_state(&self, sh: &Shared) {
+        self.publish_memory(sh);
         if !sh.tel.enabled() {
             return;
         }
@@ -842,6 +854,7 @@ impl Runner {
     /// One step for every request that decodes, in the programs that get the most done. Returns whether
     /// there was one.
     fn step_streams(&mut self, sh: &Shared, active: &mut Vec<Active>) -> Result<bool, EngineError> {
+        self.grow_slots(sh, active)?;
         let decoding: SmallVec<[StepEntry; 16]> = active.iter_mut().filter(|a| a.phase == Phase::Decode && a.heard()).map(|a| self.step_entry(a)).collect();
         if decoding.is_empty() {
             return Ok(false);
@@ -1360,7 +1373,7 @@ impl Runner {
         self.displace(a.q.id);
         self.drafters.extend(a.drafting.host.take());
         if let Some(lease) = a.lease.take() {
-            self.pool.release(lease, outcome);
+            self.pool.release_with_backend(lease, outcome, self.backend.as_mut());
         }
         self.publish_state(sh);
     }
@@ -1370,6 +1383,14 @@ impl Runner {
     fn refuse(&mut self, sh: &Shared, mut a: Active) {
         self.vacate(sh, &mut a, Outcome::Ok);
         self.fail(sh, &a, &EngineError::Config("the request's constraint allows no token after the text so far".into()));
+    }
+
+    /// Ends a request for whose state the machine has no memory left (`grow`). What it has computed is sound and
+    /// stays the pool's to keep or to give back; nobody else notices.
+    pub(super) fn starve(&mut self, sh: &Shared, mut a: Active, e: &EngineError) {
+        self.vacate(sh, &mut a, Outcome::Cancelled);
+        sh.stat(|s| s.out_of_memory += 1);
+        self.fail(sh, &a, e);
     }
 
     /// Ends a request whose logits were not numbers. That can have begun in any row it has computed, so nobody goes on

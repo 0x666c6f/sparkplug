@@ -259,6 +259,23 @@ impl<P: StatePool> StatePool for SsdStatePool<P> {
         self.inner.release(lease, outcome)
     }
 
+    fn ensure_kv(&mut self, lease: &SlotLease, upto: Position, backend: &mut dyn Backend) -> Result<(), StateError> {
+        if let Some(ssd) = &mut self.ssd {
+            // A slot that grows may take the memory of an idle one, and with it what a spill was reading.
+            ssd.epoch += 1;
+        }
+        self.inner.ensure_kv(lease, upto, backend)
+    }
+
+    fn release_with_backend(&mut self, lease: SlotLease, outcome: Outcome, backend: &mut dyn Backend) {
+        if let Some(ssd) = &mut self.ssd {
+            ssd.epoch += 1;
+            let view = self.inner.slot_view(&lease);
+            ssd.released(lease.slot, view, outcome);
+        }
+        self.inner.release_with_backend(lease, outcome, backend)
+    }
+
     /// One unit of a spill. `None` when nothing is left until the next request: what can be on the
     /// drive is durable.
     fn maintain(&mut self, backend: &mut dyn Backend) -> Option<Duration> {
@@ -677,6 +694,12 @@ impl Ssd {
         let ram = lease.restored_to;
         let Some((found, name)) = self.find(prompt, drafts, ram) else { return };
         let deepest = found.position();
+        // The rows go into the slot, which has to have memory there: a pool that gives it on demand may have
+        // none left, and then the prompt is computed as far as its request gets.
+        if let Err(error) = inner.ensure_kv(lease, deepest, backend) {
+            tracing::warn!(position = deepest, %error, "SSD prefix cache: no memory in the slot for a restore; the prompt is computed instead");
+            return;
+        }
         let view = inner.slot_view(lease);
         let entry = (lease.ring_base + 1) % self.geometry.ring_entries as u32;
         let state = view.ring + entry as u64 * self.geometry.recurrent_bytes;

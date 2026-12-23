@@ -51,6 +51,9 @@ struct SpkRt {
    * the state of K07's ring (k07_ring.cu), SPK_EXPERT_RING_BYTES, zero between launches: one for both
    * lanes, which never run two rings at once (these would share h as well). */
   void*        expert_next;
+  /* Memory on demand (vmm.h): the driver's entry points and the reserved ranges, made by the first call that
+   * asks for either. rt.cpp's alone. */
+  struct SpkVmm* vmm;
   char         err[512];
   /* SPARKPLUG_KERNEL_TRACE (rt.cpp): wall time per kernel name. */
   int          tracing, trace_n;

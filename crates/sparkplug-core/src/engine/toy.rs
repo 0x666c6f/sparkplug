@@ -9,7 +9,7 @@ use crate::backend::*;
 use crate::error::{ArchError, WeightError};
 use crate::ids::{Position, TokenId};
 use crate::state::{HostStatePool, PoolConfig};
-use crate::testing::{Gate, InterposedBackend, OpenOnDrop, SharedBackend};
+use crate::testing::{DemandBackend, DemandMemory, Gate, InterposedBackend, OpenOnDrop, SharedBackend};
 use crate::weights::{HostRegion, MetaKind, Residency, TensorFormat, TensorRole, TensorView};
 
 /// The tokens, and the elements of an activation: that of the token `t` is 1 at place `t` and 0 elsewhere.
@@ -186,7 +186,8 @@ fn the_model_counts_and_the_prompt_may_take_several_passes() {
     let prompt: Vec<TokenId> = (0..40).map(|i| 50 - i).collect();
     let ev = e.submit(GenerateRequest::greedy(prompt, 12)).unwrap().collect_blocking();
     assert_eq!((emitted_tokens(&ev), finish_reason(&ev)), ((12..24).collect(), Some(FinishReason::Length)));
-    assert_eq!(e.stats().prefill_passes, 3);
+    let st = e.stats();
+    assert_eq!((st.prefill_passes, st.kv_on_demand_reserved_bytes, st.kv_on_demand_mapped_bytes), (3, 0, 0), "slots that have their memory");
     // To the end of what it knows, which is its EOS.
     let ev = e.submit(GenerateRequest::greedy(vec![1, 50], 100)).unwrap().collect_blocking();
     assert_eq!((emitted_tokens(&ev), finish_reason(&ev)), ((51..V).collect(), Some(FinishReason::Stop)));
@@ -300,4 +301,121 @@ fn an_engine_does_not_open_over_slots_shorter_than_its_context() {
     assert_eq!([refused(CONTEXT, 256), refused(128, 128), refused(64, 256)], [None, None, None]);
     // The context of the model is shorter than the one asked for.
     assert_eq!((refused(1024, 256), refused(1024, 192).is_some()), (None, true));
+}
+
+/// The bytes of a chunk of memory on demand in the tests below: the KV rows of 32 positions. A slot is eight.
+const CHUNK: u64 = 32 * 8;
+
+/// An engine whose slots get their memory as their requests need it, of which no more than `chunks` chunks can
+/// have any at once. It stops at its gate in front of every launch of `family`.
+fn on_demand(chunks: u64, max_concurrency: u32, family: &'static str) -> (OpenOnDrop, Gate, DemandMemory, Engine) {
+    let inner = InterposedBackend::new(SharedBackend::new()).pause_on(Box::new(move |c| c.family() == family));
+    let gate = inner.gate.clone();
+    let backend = DemandBackend::new(inner, CHUNK, chunks * CHUNK);
+    let memory = backend.memory();
+    let e = open_on(EngineConfig { max_concurrency, ..config() }, CONTEXT as Position, Box::new(backend)).unwrap();
+    (OpenOnDrop(gate.clone()), gate, memory, e)
+}
+
+/// What the engine says of itself once the request that just ended has left its thread.
+fn at_rest(e: &Engine) -> Health {
+    let waited = Instant::now();
+    while e.health() == Health::Busy && waited.elapsed() < Duration::from_secs(10) {
+        std::thread::yield_now();
+    }
+    e.health()
+}
+
+/// What the engine's counters say that the backend holds on demand: reserved, and with memory.
+fn held(e: &Engine) -> (u64, u64) {
+    let st = e.stats();
+    (st.kv_on_demand_reserved_bytes, st.kv_on_demand_mapped_bytes)
+}
+
+/// Whether a request ended because its slot found no memory, and with a message that says so.
+fn starved(ev: &[Event]) -> bool {
+    matches!(ev.last(), Some(Event::Failed(EngineError::OutOfMemory(why))) if why.contains("no memory left") && why.contains("retry later"))
+}
+
+/// The slots of an engine are an address range, and a request brings the memory for what it reaches. One that
+/// asks for nothing unusual never notices, and when it has ended its slot holds what it cached and no more.
+#[test]
+fn slots_on_demand_hold_what_their_requests_reached() {
+    let (_opens, gate, memory, e) = on_demand(16, 1, "K14");
+    gate.open();
+    assert_eq!((memory.stats().reserved_bytes, memory.stats().committed_bytes), (2 * 8 * CHUNK, 0));
+    assert_eq!(held(&e), (2 * 8 * CHUNK, 0), "the counters have it before the first request");
+    let prompt: Vec<TokenId> = (0..40).map(|i| 50 - i).collect();
+    let ev = e.submit(GenerateRequest::greedy(prompt.clone(), 12)).unwrap().collect_blocking();
+    assert_eq!((emitted_tokens(&ev), finish_reason(&ev)), ((12..24).collect(), Some(FinishReason::Length)));
+    // 52 positions: two chunks. While it ran the slot had more, for there was plenty; the other slot had none.
+    let st = memory.stats();
+    assert_eq!((st.committed_bytes, st.commits_refused), (2 * CHUNK, 0));
+    assert!(st.peak_committed_bytes <= 8 * CHUNK && st.chunks_released > 0, "{st:?}");
+    assert_eq!((at_rest(&e), held(&e)), (Health::Ready, (2 * 8 * CHUNK, 2 * CHUNK)), "and what the slot gave back is gone from them");
+    // The conversation goes on in it, and another one begins beside it.
+    let longer: Vec<TokenId> = prompt.iter().copied().chain(12..40).collect();
+    let ev = e.submit(GenerateRequest::greedy(longer, 4)).unwrap().collect_blocking();
+    assert_eq!(emitted_tokens(&ev), [40, 41, 42, 43]);
+    let ev = e.submit(GenerateRequest::greedy(vec![1, 30], 3)).unwrap().collect_blocking();
+    assert_eq!(emitted_tokens(&ev), [31, 32, 33]);
+    assert_eq!((memory.stats().committed_bytes, e.stats().out_of_memory, at_rest(&e)), (4 * CHUNK, 0, Health::Ready));
+    assert_eq!(held(&e).1, 4 * CHUNK);
+}
+
+/// The machine has memory for 64 positions, and a prompt is longer. Its request hears so and ends; nothing else
+/// does, and the next request takes the memory that the failed one left in its slot.
+#[test]
+fn a_prompt_that_finds_no_memory_fails_alone() {
+    let (_opens, gate, memory, e) = on_demand(2, 1, "K14");
+    gate.open();
+    let long: Vec<TokenId> = (0..100).map(|i| 1 + i % 50).collect();
+    let ev = e.submit(GenerateRequest::greedy(long.clone(), 4)).unwrap().collect_blocking();
+    assert!(starved(&ev) && emitted_tokens(&ev).is_empty(), "{ev:?}");
+    let (st, mem) = (e.stats(), memory.stats());
+    assert_eq!((at_rest(&e), st.out_of_memory, st.numeric_faults), (Health::Ready, 1, 0));
+    assert!(mem.commits_refused > 0 && mem.peak_committed_bytes == 2 * CHUNK, "{mem:?}");
+    // The four passes that found memory are a cache like any other, and the first to give it back.
+    let ev = e.submit(GenerateRequest::greedy(vec![1], 12)).unwrap().collect_blocking();
+    assert_eq!((emitted_tokens(&ev), finish_reason(&ev)), ((2..14).collect(), Some(FinishReason::Length)));
+    assert!(memory.stats().chunks_released >= 2, "{:?}", memory.stats());
+    // It fails every time, and the engine is none the worse for it.
+    for n in 2..5 {
+        let ev = e.submit(GenerateRequest::greedy(long.clone(), 4)).unwrap().collect_blocking();
+        assert!(starved(&ev), "{ev:?}");
+        let ev = e.submit(GenerateRequest::greedy(vec![1, 20], 5)).unwrap().collect_blocking();
+        assert_eq!(emitted_tokens(&ev), [21, 22, 23, 24, 25]);
+        assert_eq!((at_rest(&e), e.stats().out_of_memory), (Health::Ready, n));
+    }
+    assert!(memory.stats().peak_committed_bytes <= 2 * CHUNK);
+}
+
+/// Two requests decode in the same programs, and one of them grows past what the machine has. It ends with
+/// what it said so far; the other says all it was asked for, in a slot whose memory nobody took, and the next
+/// request finds an engine that is ready.
+#[test]
+fn a_request_that_outgrows_the_memory_leaves_its_neighbour_alone() {
+    let (_opens, gate, memory, e) = on_demand(3, 2, "K14");
+    // The neighbour never needs more than its first chunk.
+    let neighbour = e.submit(GenerateRequest::greedy(vec![40], 14)).unwrap();
+    gate.wait_paused();
+    assert_eq!((memory.stats().committed_bytes, held(&e).1), (CHUNK, CHUNK), "the counters follow a request that runs");
+    // The other one has the two chunks that are left, and its answer would need a third.
+    let prompt: Vec<TokenId> = (0..40).map(|i| 1 + i % 5).collect();
+    let outgrows = e.submit(GenerateRequest::greedy(prompt, 50)).unwrap();
+    gate.open();
+    let (outgrows, neighbour) = (outgrows.collect_blocking(), neighbour.collect_blocking());
+    assert!(starved(&outgrows), "{outgrows:?}");
+    // It ends where the memory does, having said what it could: the client has those tokens.
+    let said = emitted_tokens(&outgrows);
+    assert!(!said.is_empty() && said.len() < 24 && said == (6..6 + said.len() as TokenId).collect::<Vec<_>>(), "{said:?}");
+    assert_eq!((emitted_tokens(&neighbour), finish_reason(&neighbour)), ((41..55).collect(), Some(FinishReason::Length)));
+    assert_eq!(timings(&neighbour).max_batch, 2, "they shared programs");
+    let (st, mem) = (e.stats(), memory.stats());
+    assert_eq!((at_rest(&e), st.out_of_memory), (Health::Ready, 1));
+    assert!(mem.commits_refused > 0 && mem.peak_committed_bytes == 3 * CHUNK && mem.committed_bytes <= 3 * CHUNK, "{mem:?}");
+    assert_eq!(held(&e).1, memory.stats().committed_bytes);
+    let ev = e.submit(GenerateRequest::greedy(vec![20], 5)).unwrap().collect_blocking();
+    assert_eq!((emitted_tokens(&ev), finish_reason(&ev)), ((21..26).collect(), Some(FinishReason::Length)));
+    assert_eq!((at_rest(&e), e.stats().out_of_memory), (Health::Ready, 1));
 }

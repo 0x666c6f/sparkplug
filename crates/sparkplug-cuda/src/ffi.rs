@@ -17,6 +17,20 @@ pub struct SpkGraph {
     _opaque: [u8; 0],
 }
 
+/// `SpkVmmInfo` of the header: whether the device gives memory on demand, and how much of what is reserved has
+/// memory now.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpkVmmInfo {
+    pub supported: u32,
+    pub slabs: u32,
+    pub chunk_bytes: u64,
+    pub reserved_bytes: u64,
+    pub committed_bytes: u64,
+}
+// The shim asserts the same of its own.
+const _: () = assert!(std::mem::size_of::<SpkVmmInfo>() == 32 && std::mem::offset_of!(SpkVmmInfo, committed_bytes) == 24);
+
 unsafe extern "C" {
     pub fn spk_rt_probe(out: *mut SpkDeviceInfo) -> SpkStatus;
     pub fn spk_rt_create(flags: u32, out: *mut *mut SpkRt) -> SpkStatus;
@@ -25,6 +39,12 @@ unsafe extern "C" {
     pub fn spk_rt_unregister(rt: *mut SpkRt, host: *mut c_void) -> SpkStatus;
     pub fn spk_rt_alloc(rt: *mut SpkRt, bytes: u64, mem_class: u32, host: *mut *mut c_void, dev: *mut *mut c_void) -> SpkStatus;
     pub fn spk_rt_free(rt: *mut SpkRt, dev: *mut c_void, mem_class: u32) -> SpkStatus;
+    pub fn spk_rt_alloc_demand(rt: *mut SpkRt, bytes: u64, mem_class: u32, dev: *mut *mut c_void, chunk_bytes: *mut u64) -> SpkStatus;
+    pub fn spk_rt_commit_range(rt: *mut SpkRt, dev: *mut c_void, offset: u64, bytes: u64) -> SpkStatus;
+    pub fn spk_rt_release_range(rt: *mut SpkRt, dev: *mut c_void, offset: u64, bytes: u64) -> SpkStatus;
+    pub fn spk_rt_zero_range(rt: *mut SpkRt, dev: *mut c_void, offset: u64, bytes: u64) -> SpkStatus;
+    pub fn spk_rt_vmm_probe(rt: *mut SpkRt, out: *mut SpkVmmInfo) -> SpkStatus;
+    pub fn spk_rt_vmm_limit(rt: *mut SpkRt, bytes: u64) -> SpkStatus;
     pub fn spk_rt_copy(rt: *mut SpkRt, dst: *mut c_void, src: *const c_void, bytes: u64) -> SpkStatus;
     pub fn spk_rt_advise(rt: *mut SpkRt, dev: *const c_void, bytes: u64, advice: u32) -> SpkStatus;
     pub fn spk_rt_graph_begin(rt: *mut SpkRt) -> SpkStatus;

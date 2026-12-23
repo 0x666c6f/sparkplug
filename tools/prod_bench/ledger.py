@@ -52,6 +52,7 @@ DEFAULTS = {
     "head_audit": 0,
     "precapture": "default",
     "expert_ring": False,
+    "on_demand_kv": False,
     "no_telemetry": False,
     "cpu_affinity": "off",
     "ram_tier": None,  # a report writes null when the tier is off, else its bytes

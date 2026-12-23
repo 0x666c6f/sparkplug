@@ -104,6 +104,12 @@ All notable changes to this project are documented in this file. The format is b
 - The Python clients take `keep_alive`, the number of connections kept for the next requests, and `deadline`, the seconds
   a whole request may take, repeats and streaming included. Both are off by default. New with them: `DeadlineExceeded`,
   `close()`, and `with` for both clients ([docs/SDK.md](docs/SDK.md)).
+- `--on-demand-kv`, off by default: on CUDA the KV rows and indexer keys of the slots get their address space at the
+  start and their device memory in chunks when requests reach them. A slot that is released gives back the chunks it does
+  not keep for the prefix cache. A request for which the device has no memory gets 429 `memory_full` and ends alone, and
+  the other streams go on. `/metrics` has what is reserved, what is mapped and the requests refused
+  (`kv_on_demand_reserved_bytes`, `kv_on_demand_mapped_bytes`, `kv_out_of_memory_total`), and
+  `memory_plan_on_demand_bytes` for the part of the plan that the start only reserves.
 
 ### Changed
 

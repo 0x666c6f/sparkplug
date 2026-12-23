@@ -9,6 +9,8 @@ extern "C" void fail_next_wait() { fail_wait = true; }
 extern "C" void fail_next_graph() { fail_graph = true; }
 extern "C" void fail_next_sync() { fail_sync = true; }
 extern "C" void fail_malloc_in(int calls) { malloc_fails_in = calls; }
+extern "C" void fail_next_memset() { fail_memset = true; }
+extern "C" int device_faults() { return std::exchange(faults, 0); }
 extern "C" void trace_kernels(SpkRt* rt) { rt->tracing = 1; }
 /* The oldest of what the streams were given; false if there is none left. */
 extern "C" bool next_op(StreamOp* out) {

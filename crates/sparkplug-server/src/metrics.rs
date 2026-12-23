@@ -223,6 +223,21 @@ pub fn render(s: &AppState) -> String {
     p.counter("tool_call_invalid_json_total", "Tool calls returned with arguments that are not valid JSON.", m.tool_call_invalid_json());
     p.counter("device_errors_total", "Requests ended by a device or numeric fault.", st.failed);
     p.counter("numeric_faults_total", "Of these, the ones whose own logits were not numbers. The engine goes on.", st.numeric_faults);
+    p.counter(
+        "kv_out_of_memory_total",
+        "Requests ended because the device had no memory for their KV rows (--on-demand-kv). The engine goes on.",
+        st.out_of_memory,
+    );
+    p.gauge(
+        "kv_on_demand_reserved_bytes",
+        "Virtual address space reserved for on-demand KV and indexer arenas (--on-demand-kv).",
+        st.kv_on_demand_reserved_bytes,
+    );
+    p.gauge(
+        "kv_on_demand_mapped_bytes",
+        "Physical device memory currently mapped for on-demand KV and indexer arenas (--on-demand-kv).",
+        st.kv_on_demand_mapped_bytes,
+    );
     let memory = |of: fn(&guard::Memory) -> u64| s.guard().memory().map_or(0, of);
     p.counter("memory_refused_total", "Requests refused because the machine had no memory for their state.", memory(guard::Memory::refused));
     p.gauge("memory_promised_bytes", "What the running requests may still take of the machine's memory.", memory(guard::Memory::promised));

@@ -85,6 +85,7 @@ fn engine_argv(e: &EngineArgs) -> Vec<String> {
     for (on, flag) in [
         (e.serial_start, "--serial-start"),
         (e.expert_ring, "--expert-ring"),
+        (e.on_demand_kv, "--on-demand-kv"),
         (e.no_router_pruning, "--no-router-pruning"),
         (e.packed_scales, "--packed-scales"),
         (e.no_head_screen, "--no-head-screen"),
@@ -506,7 +507,7 @@ mod tests {
         let given = "--backend reference --profile moe --max-context 1024 --mtp-k 3 --k-policy auto --drafter hybrid --host-drafts 5 --step-costs row=1.6 \
                      --residency pageable --mlock off --serial-start --cpu-affinity 5-9,15-19 --router-min-k 4 --router-cum-mass 0.5 \
                      --router-unpruned-blocks 1,2 --no-router-pruning --no-head-screen --no-draft-screen --packed-scales --no-dual-stream --step-batch 2 \
-                     --mtp-full-batch 3 --expert-ring --head-audit 7 --precapture none --no-telemetry --ram-tier 1MiB --ssd-cache /a/cache \
+                     --mtp-full-batch 3 --expert-ring --on-demand-kv --head-audit 7 --precapture none --no-telemetry --ram-tier 1MiB --ssd-cache /a/cache \
                      --ssd-cache-budget 2MiB";
         let given: Vec<&str> = given.split_whitespace().collect();
         let cli = Cli::command();

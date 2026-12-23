@@ -57,11 +57,21 @@
 //! is kept for: a prompt that begins like that one and ends in another way has nothing nearer to resume
 //! from. Tails go only with their slot: when nothing else is left, the tail of an active request evicts
 //! the least recently used idle slot whole.
+//!
+//! **Memory on demand.** Where the backend has it ([`Backend::alloc_demand`]), the KV rows and indexer keys
+//! of a slot are addresses without memory until a request gets there ([`StatePool::ensure_kv`]), and no more
+//! than those: rings, checkpoints and the RAM tier are taken whole, as ever. A slot always has memory for its
+//! history. When its lease ends ([`StatePool::release_with_backend`]) it keeps that, if the request stored for
+//! others, and gives back the rest; a request that stored nothing leaves only what the slot could be resumed
+//! from before it, and a fault or [`CachePolicy::Bypass`] leaves nothing. A lease begins with zeros behind
+//! what it resumes from, whoever had the slot before. If the machine has no memory for a slot to grow, idle
+//! slots give theirs, the least recently used first, and with it what they cached; if that is not enough, the
+//! request that asked hears [`BackendError::OutOfMemory`], and nobody else notices.
 use std::time::Duration;
 
 use crate::arch::{GridBitmap, StateGeometry};
 use crate::backend::{Backend, Buf, BufSlice, Dev, MemClass, SpkSlotView};
-use crate::error::StateError;
+use crate::error::{BackendError, StateError};
 use crate::ids::{floor64, Position, SlotId, TokenId};
 
 use arena::Arena;
@@ -70,6 +80,8 @@ pub use tier::{TierMonitor, TierStats};
 use tree::{common, NodeId, Tree, STRIP};
 
 mod arena;
+#[cfg(test)]
+mod demand_tests;
 #[cfg(test)]
 mod oracle;
 pub mod paged;
@@ -154,6 +166,12 @@ pub struct PoolStats {
     /// KV arena bytes holding committed positions (KV rows + indexer keys, all layers, all slots).
     pub kv_bytes_used: u64,
     pub kv_bytes_reserved: u64,
+    /// Of the reserved bytes, those that have memory now: all of them, unless the arenas are memory on demand.
+    pub kv_bytes_committed: u64,
+    /// Idle slots that gave their memory, and what they cached, for another to grow.
+    pub kv_slots_reclaimed: u64,
+    /// Times a slot found no memory to grow, when no idle slot had any left to give.
+    pub kv_growth_refused: u64,
     /// GDP state rings (one per slot).
     pub ring_bytes: u64,
     pub checkpoint_bytes: u64,
@@ -220,6 +238,18 @@ pub trait StatePool: Send {
     /// Absorb only this segment's records, starting at `record` in the shared staging buffer.
     fn absorb_checkpoints_at(&mut self, lease: &mut SlotLease, record: usize, positions: &[Position], sink: &mut dyn Backend) -> Result<(), StateError>;
     fn release(&mut self, lease: SlotLease, outcome: Outcome);
+    /// Gives positions `[0, upto)` of the leased slot their memory, before a pass or a step writes them. A pool
+    /// whose slots have all of theirs from the start has nothing to do. [`BackendError::OutOfMemory`], inside
+    /// [`StateError::Backend`], if the machine has none left, even with what idle slots could give: the slot is
+    /// as it was, and the request is its caller's to end.
+    fn ensure_kv(&mut self, _lease: &SlotLease, _upto: Position, _backend: &mut dyn Backend) -> Result<(), StateError> {
+        Ok(())
+    }
+    /// [`StatePool::release`], for a caller that has the backend at hand: memory the slot does not keep goes
+    /// back to the machine now.
+    fn release_with_backend(&mut self, lease: SlotLease, outcome: Outcome, _backend: &mut dyn Backend) {
+        self.release(lease, outcome)
+    }
     /// One bounded unit of the work the pool keeps for idle time. The engine calls it while no
     /// request is active and the queue is empty; a request that arrives meanwhile waits for one
     /// unit at most. Returns how long the engine may wait for a request before it calls again,
@@ -345,7 +375,12 @@ pub struct HostStatePool {
     zero: Option<Buf>,
     clock: u64,
     stats: PoolStats,
+    /// The device refused to take memory back when a lease ended. The next call with a backend says so.
+    memory_fault: Option<BackendError>,
 }
+
+/// Positions a slot gets memory for at a time: a step asks before it runs, and is mostly answered without a call.
+const KV_AHEAD: Position = 256;
 
 impl HostStatePool {
     /// Allocates everything up front (ARCHITECTURE.md §6 rule 1).
@@ -401,6 +436,7 @@ impl HostStatePool {
             zero,
             clock: 0,
             stats,
+            memory_fault: None,
         })
     }
 
@@ -708,11 +744,15 @@ impl HostStatePool {
     /// Copies positions `[0, upto)` of `src`'s KV arena into `dst`, its checkpoint at `upto` into
     /// `dst`'s ring entry 0 and into a checkpoint of `dst`'s own.
     fn fork(&mut self, src: SlotId, dst: SlotId, upto: Position, sink: &mut dyn Backend) -> Result<(), StateError> {
+        // Memory for the copy first, and no more: if there is none, `dst` still caches what it did.
+        self.grow(dst, upto, false, Some(src), sink)?;
         self.save(dst, 0, None, sink)?;
         // Committed positions only: the restore point lies in the history.
         let prefix = self.slots[src as usize].history[..upto as usize].to_vec();
-        self.slots[dst as usize].arena.copy(0, &self.slots[src as usize].arena, 0, upto, sink)?;
         self.recycle(dst);
+        // What the slot held is gone, and the lease begins with zeros behind what it resumes from.
+        self.slots[dst as usize].arena.release_from(upto, sink)?;
+        self.slots[dst as usize].arena.copy(0, &self.slots[src as usize].arena, 0, upto, sink)?;
         self.refill(dst, &prefix);
         self.slots[dst as usize].copied = self.computed_by(src);
         self.slots[dst as usize].stored = self.slots[src as usize].stored.min(upto);
@@ -740,6 +780,8 @@ impl HostStatePool {
             sink.copy(self.ring_entry(slot, 0), rec)?;
         }
         self.truncate(slot, upto);
+        // The lease begins with zeros behind what it resumes from: nothing of the turns that went on from here.
+        self.slots[slot as usize].arena.release_from(upto, sink)?;
         self.label(slot, upto, TAIL);
         self.stats.in_place += 1;
         Ok(())
@@ -819,6 +861,8 @@ impl HostStatePool {
             self.recycle(slot);
             self.slots[slot as usize].first_prompt = prompt.len() as Position;
         }
+        self.slots[slot as usize].arena.release_from(from, sink)?;
+        self.grow(slot, hit.at, false, None, sink)?;
         let ring = self.grid().then(|| self.ring_entry(slot, 0));
         if let Some(tier) = &mut self.tier {
             let s = &mut self.slots[slot as usize];
@@ -875,6 +919,67 @@ impl HostStatePool {
         let whole = at % 64 == 0 || at == len && (at + 1 == lease.prompt_len || at == lease.restored_to);
         at > s.committed_from && at <= len && whole
     }
+
+    // ---- memory on demand ------------------------------------------------------------------------
+
+    /// What a release could not give back, once.
+    fn memory_fault(&mut self) -> Result<(), StateError> {
+        self.memory_fault.take().map_or(Ok(()), |e| Err(e.into()))
+    }
+
+    /// Gives positions `[0, upto)` of a slot their memory, and with `ahead` some more while there is plenty.
+    /// If the machine has none, idle slots give theirs, one at a time from the least recently used: not `slot`,
+    /// nor `spare`, which is being copied from. A slot that is refused is as it was.
+    fn grow(&mut self, slot: SlotId, upto: Position, ahead: bool, spare: Option<SlotId>, sink: &mut dyn Backend) -> Result<(), StateError> {
+        let upto = upto.min(self.cfg.capacity_tokens);
+        let arena = &self.slots[slot as usize].arena;
+        if !arena.on_demand() || upto <= arena.committed() {
+            return Ok(());
+        }
+        let ahead = if ahead { (upto.div_ceil(KV_AHEAD) * KV_AHEAD).min(self.cfg.capacity_tokens) } else { upto };
+        loop {
+            let arena = &mut self.slots[slot as usize].arena;
+            let took = match arena.ensure_positions(ahead, sink) {
+                // No more than is needed, then.
+                Err(BackendError::OutOfMemory(_)) if ahead > upto => arena.ensure_positions(upto, sink),
+                took => took,
+            };
+            match took {
+                Err(BackendError::OutOfMemory(bytes)) => {
+                    if !self.reclaim(&[Some(slot), spare], sink)? {
+                        self.stats.kv_growth_refused += 1;
+                        return Err(BackendError::OutOfMemory(bytes).into());
+                    }
+                }
+                took => return Ok(took?),
+            }
+        }
+    }
+
+    /// Takes the memory of the least recently used idle slot that has any, but for `except`, and with it what
+    /// the slot cached: the RAM tier keeps its restore points, if there is one. Returns whether there was such
+    /// a slot.
+    fn reclaim(&mut self, except: &[Option<SlotId>], sink: &mut dyn Backend) -> Result<bool, StateError> {
+        let idle = |&i: &usize| !self.slots[i].leased && self.slots[i].arena.committed() > 0 && !except.contains(&Some(i as SlotId));
+        let Some(victim) = (0..self.slots.len()).filter(idle).min_by_key(|&i| self.slots[i].last_used) else { return Ok(false) };
+        self.save(victim as SlotId, 0, None, sink)?;
+        self.recycle(victim as SlotId);
+        self.slots[victim].arena.release_from(0, sink)?;
+        self.stats.kv_slots_reclaimed += 1;
+        Ok(true)
+    }
+
+    /// How much of an idle slot a later request can resume from: on the grid, up to its deepest checkpoint;
+    /// without GDP state, as far as requests that store have computed it.
+    fn resumable(&self, slot: SlotId) -> Position {
+        let s = &self.slots[slot as usize];
+        let len = s.history.len() as Position;
+        if self.grid() {
+            self.owned(slot).map(|(_, o)| o.at).filter(|&at| at <= len).max().unwrap_or(0)
+        } else {
+            s.stored.min(len)
+        }
+    }
 }
 
 /// What the prefix cache in RAM knows about a prompt.
@@ -919,6 +1024,7 @@ impl StatePool for HostStatePool {
     }
 
     fn acquire_for(&mut self, prompt: &[TokenId], policy: CachePolicy, drafts: bool, sink: &mut dyn Backend) -> Result<SlotLease, StateError> {
+        self.memory_fault()?;
         self.clock += 1;
         let l = prompt.len() as Position;
         let stores = policy == CachePolicy::UseAndStore;
@@ -941,13 +1047,24 @@ impl StatePool for HostStatePool {
                     (m.slot, m.restore, m.shared)
                 } else {
                     let dst = other.ok_or_else(|| self.exhausted())?;
-                    self.fork(m.slot, dst, m.restore, sink)?;
-                    self.slots[dst as usize].first_prompt = l;
-                    // The source was useful: it is not the next slot to evict, and it is older
-                    // than its fork.
-                    self.slots[m.slot as usize].last_used = self.clock;
-                    self.clock += 1;
-                    (dst, m.restore, m.shared)
+                    match self.fork(m.slot, dst, m.restore, sink) {
+                        // No memory for a copy, whatever the idle slots gave. The prefix is used where it
+                        // lies, then, and the conversation that went on from it ends there.
+                        Err(StateError::Backend(BackendError::OutOfMemory(_))) if !m.leased => {
+                            self.rewind(m.slot, m.restore, sink)?;
+                            self.slots[m.slot as usize].first_prompt = l;
+                            (m.slot, m.restore, m.shared)
+                        }
+                        forked => {
+                            forked?;
+                            self.slots[dst as usize].first_prompt = l;
+                            // The source was useful: it is not the next slot to evict, and it is older
+                            // than its fork.
+                            self.slots[m.slot as usize].last_used = self.clock;
+                            self.clock += 1;
+                            (dst, m.restore, m.shared)
+                        }
+                    }
                 }
             }
             (None, None) => {
@@ -955,6 +1072,7 @@ impl StatePool for HostStatePool {
                 let slot = self.idle_slot(None).ok_or_else(|| self.exhausted())?;
                 self.save(slot, 0, None, sink)?;
                 self.recycle(slot);
+                self.slots[slot as usize].arena.release_from(0, sink)?;
                 self.slots[slot as usize].first_prompt = l;
                 if let Some(zero) = self.zero {
                     sink.copy(self.ring_entry(slot, 0), zero.slice(0, self.geom.recurrent_bytes))?;
@@ -1111,6 +1229,37 @@ impl StatePool for HostStatePool {
         }
     }
 
+    fn ensure_kv(&mut self, lease: &SlotLease, upto: Position, backend: &mut dyn Backend) -> Result<(), StateError> {
+        self.memory_fault()?;
+        self.grow(lease.slot, upto, true, None, backend)
+    }
+
+    fn release_with_backend(&mut self, lease: SlotLease, outcome: Outcome, backend: &mut dyn Backend) {
+        let (slot, stores, bypass) = (lease.slot, lease.stores(), lease.policy == CachePolicy::Bypass);
+        self.release(lease, outcome);
+        if !self.slots[slot as usize].arena.on_demand() {
+            return;
+        }
+        // After a fault the slot is empty by now. A request that stored for others leaves all it committed;
+        // one that did not, what the slot could be resumed from before it came, and a cold one nothing.
+        let len = self.slots[slot as usize].history.len() as Position;
+        let keep = match (stores, bypass) {
+            (true, _) => len,
+            (false, true) => 0,
+            (false, false) => self.resumable(slot),
+        };
+        if keep < len {
+            self.truncate(slot, keep);
+        }
+        if keep == 0 {
+            // Nothing here can be resumed: the next cold start takes this slot, not one that caches.
+            self.slots[slot as usize].last_used = 0;
+        }
+        if let Err(e) = self.slots[slot as usize].arena.release_from(keep, backend) {
+            self.memory_fault.get_or_insert(e);
+        }
+    }
+
     fn slot_view(&self, lease: &SlotLease) -> SpkSlotView {
         let s = &self.slots[lease.slot as usize];
         let mut v = SpkSlotView {
@@ -1143,6 +1292,7 @@ impl StatePool for HostStatePool {
         let per_pos = self.slots.first().map_or(0, |s| s.arena.position_bytes());
         s.kv_bytes_used = self.slots.iter().map(|x| x.history.len() as u64).sum::<u64>() * per_pos;
         s.kv_bytes_reserved = self.slots.len() as u64 * self.cfg.capacity_tokens * per_pos;
+        s.kv_bytes_committed = self.slots.iter().map(|x| x.arena.committed()).sum::<u64>() * per_pos;
         s.ring_bytes = self.slots.iter().map(|x| x.ring.bytes).sum();
         s.checkpoint_bytes = s.checkpoints as u64 * self.geom.recurrent_bytes;
         s.tier = self.tier.as_ref().map(Tier::stats).unwrap_or_default();

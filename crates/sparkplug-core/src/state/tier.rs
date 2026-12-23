@@ -188,7 +188,7 @@ impl Tier {
             return Err(StateError::Exhausted(format!("a RAM tier of {budget} B cannot hold one restore point ({least} B)")));
         }
         Ok(Some(Tier {
-            arena: Arena::new(geom, frames as u64 * GRID, backend)?,
+            arena: Arena::fixed(geom, frames as u64 * GRID, backend)?,
             frames: Frames::new(frames),
             recurrent_bytes: geom.recurrent_bytes,
             state_frames,

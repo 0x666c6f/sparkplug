@@ -1,0 +1,403 @@
+//! A pool whose slots are memory on demand, over a backend that has little of it (`testing::DemandBackend`):
+//! what has memory when, what a later request can read of an earlier one, and who pays when there is none.
+use super::*;
+use crate::reference::ReferenceBackend;
+use crate::testing::{DemandBackend, DemandMemory, UNCOMMITTED};
+
+const CHUNK: u64 = 4096;
+const CAPACITY: u64 = 1024;
+const ROW: u64 = 72;
+const KEY: u64 = 20;
+const RB: u64 = 256;
+/// The chunks of a whole slot: 18 of KV rows, 5 of indexer keys.
+const SLOT: u64 = 23 * CHUNK;
+
+fn geom() -> StateGeometry {
+    StateGeometry { kv_layers: 1, kv_row_bytes: ROW as u32, index_key_bytes: KEY as u32, recurrent_bytes: RB, checkpoint_grid: 64, ring_entries: 4 }
+}
+
+struct Rig {
+    b: DemandBackend<ReferenceBackend>,
+    mem: DemandMemory,
+    p: HostStatePool,
+}
+
+/// `n` tokens of stream `id`: streams share no token.
+fn seq(id: u32, n: usize) -> Vec<u32> {
+    (0..n as u32).map(|i| id * 100_000 + i).collect()
+}
+
+impl Rig {
+    fn new(slots: u32, budget: u64) -> Rig {
+        Rig::of(geom(), slots, budget)
+    }
+
+    fn of(geom: StateGeometry, slots: u32, budget: u64) -> Rig {
+        let mut b = DemandBackend::new(ReferenceBackend::new(), CHUNK, budget);
+        let cfg = PoolConfig { slots, capacity_tokens: CAPACITY, checkpoint_budget: 16 * RB, turn_keep: 8 };
+        let p = HostStatePool::new(geom, cfg, &mut b).unwrap();
+        Rig { mem: b.memory(), b, p }
+    }
+
+    /// The KV rows and the indexer keys of a slot: where they are, and the bytes of a position.
+    fn parts(&self, slot: SlotId) -> [(Buf, u64); 2] {
+        let [rows, keys] = self.p.slots[slot as usize].arena.layers[0];
+        [(rows, ROW), (keys, KEY)]
+    }
+
+    fn read(&self, at: Dev, len: u64) -> Vec<u8> {
+        self.b.inner.mem().read(at, len as usize).unwrap()
+    }
+
+    /// Positions of a slot that have memory, by the pool's books.
+    fn committed(&self, slot: SlotId) -> Position {
+        self.p.slots[slot as usize].arena.committed()
+    }
+
+    /// What a pass or a step does: memory for positions `[from, upto)`, `mark` in every byte of them, and those
+    /// up to `commit` committed as `tokens`, with the checkpoints on the grid among them.
+    fn write(&mut self, lease: &mut SlotLease, tokens: &[u32], upto: Position, mark: u8) -> Result<(), StateError> {
+        let from = self.p.history(lease.slot).len() as Position;
+        self.p.ensure_kv(lease, upto, &mut self.b)?;
+        for (buf, w) in self.parts(lease.slot) {
+            self.b.write(buf.dev + from * w, &vec![mark; ((upto - from) * w) as usize]).unwrap();
+        }
+        let commit = (tokens.len() as Position).min(upto);
+        self.p.commit(lease, &tokens[from as usize..commit as usize], commit);
+        for at in (from / 64 + 1..=commit / 64).map(|g| g * 64) {
+            self.p.store_checkpoint(lease, at, CheckpointKind::Tail, 0, &mut self.b).unwrap();
+        }
+        self.b.audit();
+        Ok(())
+    }
+
+    /// A whole request that writes `spare` positions past its tokens, as the drafts of a window do.
+    fn turn(&mut self, tokens: &[u32], policy: CachePolicy, outcome: Outcome, spare: Position, mark: u8) -> SlotLease {
+        let mut lease = self.p.acquire(tokens, policy, &mut self.b).unwrap();
+        self.write(&mut lease, tokens, tokens.len() as Position + spare, mark).unwrap();
+        self.p.release_with_backend(lease.clone(), outcome, &mut self.b);
+        self.b.audit();
+        lease
+    }
+
+    /// Every byte of a slot from position `from` on is a zero, or has no memory: nothing an earlier request wrote.
+    fn nothing_left_from(&self, slot: SlotId, from: Position) {
+        for (buf, w) in self.parts(slot) {
+            let bytes = self.read(buf.dev + from * w, buf.bytes - from * w);
+            let stale = bytes.iter().position(|&b| b != 0 && b != UNCOMMITTED);
+            assert!(stale.is_none(), "slot {slot}: byte {:#x} at position {} of {w}-byte rows", bytes[stale.unwrap()], from + stale.unwrap() as u64 / w);
+        }
+        // And what has memory there is the zeros, by the backend's own books.
+        for (buf, w) in self.parts(slot) {
+            for run in self.mem.committed(buf.dev) {
+                let start = run.start.max(from * w);
+                if start < run.end {
+                    assert!(
+                        self.read(buf.dev + start, run.end - start).iter().all(|&b| b == 0),
+                        "slot {slot}: committed bytes {start}..{} are not zeros",
+                        run.end
+                    );
+                }
+            }
+        }
+    }
+
+    /// The first `upto` positions of a slot hold `mark`.
+    fn holds(&self, slot: SlotId, upto: Position, mark: u8) -> bool {
+        self.parts(slot).iter().all(|(buf, w)| self.read(buf.dev, upto * w).iter().all(|&b| b == mark))
+    }
+}
+
+/// Bytes that have memory when the first `positions` positions of a slot do, in whole chunks.
+fn chunks_of(positions: u64) -> u64 {
+    [ROW, KEY].iter().map(|w| (positions.min(CAPACITY) * w).div_ceil(CHUNK) * CHUNK).sum()
+}
+
+#[test]
+fn a_pool_reserves_its_slots_and_commits_none_of_them() {
+    let r = Rig::new(2, u64::MAX);
+    let (st, mem) = (r.p.stats(), r.mem.stats());
+    assert_eq!((st.kv_bytes_reserved, st.kv_bytes_committed), (2 * CAPACITY * (ROW + KEY), 0));
+    assert_eq!((mem.reserved_bytes, mem.committed_bytes, mem.chunks_committed), (2 * CAPACITY * (ROW + KEY), 0, 0));
+    assert_eq!(r.mem.buffers().len(), 4, "KV rows and indexer keys of two slots, and nothing else: rings and checkpoints are taken whole");
+    // Without such a backend everything is there from the start, and the calls do nothing.
+    let mut b = ReferenceBackend::new();
+    let mut p = HostStatePool::new(geom(), PoolConfig { slots: 2, capacity_tokens: CAPACITY, checkpoint_budget: 16 * RB, turn_keep: 8 }, &mut b).unwrap();
+    let st = p.stats();
+    assert_eq!(st.kv_bytes_committed, st.kv_bytes_reserved);
+    let lease = p.acquire(&seq(1, 10), CachePolicy::UseAndStore, &mut b).unwrap();
+    assert_eq!(p.ensure_kv(&lease, CAPACITY * 9, &mut b), Ok(()));
+    p.release_with_backend(lease, Outcome::Ok, &mut b);
+    assert_eq!(p.stats().kv_bytes_committed, st.kv_bytes_reserved);
+}
+
+#[test]
+fn memory_comes_zeroed_before_a_request_writes_there() {
+    let mut r = Rig::new(1, u64::MAX);
+    let tokens = seq(1, 300);
+    let mut lease = r.p.acquire(&tokens, CachePolicy::UseAndStore, &mut r.b).unwrap();
+    assert_eq!((r.committed(lease.slot), r.mem.stats().committed_bytes), (0, 0));
+    // Some more than was asked for, so that a step mostly asks for nothing.
+    r.p.ensure_kv(&lease, 100, &mut r.b).unwrap();
+    assert_eq!((r.committed(lease.slot), r.mem.stats().committed_bytes), (256, chunks_of(256)));
+    assert_eq!(r.p.stats().kv_bytes_committed, 256 * (ROW + KEY));
+    for (buf, w) in r.parts(lease.slot) {
+        let end = (256 * w).div_ceil(CHUNK) * CHUNK;
+        let whole = 0..end;
+        assert_eq!(r.mem.committed(buf.dev), vec![whole]);
+        assert!(r.read(buf.dev, end).iter().all(|&b| b == 0), "new memory is zeros");
+        assert!(r.read(buf.dev + end, buf.bytes - end).iter().all(|&b| b == UNCOMMITTED));
+    }
+    // What is there is not asked for again.
+    let before = r.mem.stats();
+    r.p.ensure_kv(&lease, 256, &mut r.b).unwrap();
+    assert_eq!(r.mem.stats(), before);
+    r.write(&mut lease, &tokens, 300, 0xAA).unwrap();
+    assert_eq!(r.committed(lease.slot), 512);
+    // Never past the end of the slot.
+    r.p.ensure_kv(&lease, CAPACITY * 4, &mut r.b).unwrap();
+    assert_eq!((r.committed(lease.slot), r.mem.stats().committed_bytes), (CAPACITY, SLOT));
+}
+
+/// The slot's next request resumes from a checkpoint in the middle of what the last one wrote, and finds zeros
+/// behind it: in the chunk that the checkpoint lies in as well as in every later one.
+#[test]
+fn a_request_reads_nothing_of_the_one_that_had_its_slot() {
+    let mut r = Rig::new(1, u64::MAX);
+    let first = seq(1, 300);
+    // With drafts that never counted, ten positions past its end.
+    let lease = r.turn(&first, CachePolicy::UseAndStore, Outcome::Ok, 10, 0xAA);
+    assert_eq!((r.committed(lease.slot), r.p.history(lease.slot).len()), (300, 300));
+    let next = [&first[..200], &seq(2, 150)[..]].concat();
+    let mut lease = r.p.acquire(&next, CachePolicy::UseAndStore, &mut r.b).unwrap();
+    assert_eq!((lease.restored_to, lease.shared_prefix, r.committed(lease.slot)), (192, 200, 192));
+    assert!(r.holds(lease.slot, 192, 0xAA), "what it resumes from is still there");
+    r.nothing_left_from(lease.slot, 192);
+    r.write(&mut lease, &next, 350, 0xBB).unwrap();
+    r.nothing_left_from(lease.slot, 350);
+    r.p.release_with_backend(lease, Outcome::Ok, &mut r.b);
+
+    // A request that starts cold in it finds nothing at all.
+    let cold = seq(3, 50);
+    let lease = r.p.acquire(&cold, CachePolicy::UseAndStore, &mut r.b).unwrap();
+    assert_eq!((lease.restored_to, r.committed(lease.slot), r.mem.stats().committed_bytes), (0, 0, 0));
+    r.nothing_left_from(lease.slot, 0);
+}
+
+/// A prefix copied into a slot that another conversation had: the copy is there, and nothing else.
+#[test]
+fn a_fork_reads_nothing_of_the_slot_it_lands_in() {
+    let mut r = Rig::new(2, u64::MAX);
+    let (a, c) = (seq(1, 300), seq(3, 500));
+    let other = r.turn(&c, CachePolicy::UseAndStore, Outcome::Ok, 7, 0xCC).slot;
+    let from = r.turn(&a, CachePolicy::UseAndStore, Outcome::Ok, 0, 0xAA).slot;
+    assert_ne!(from, other);
+    // Another conversation that begins like the second: that one stays, and the older one makes room.
+    let next = [&a[..200], &seq(2, 300)[..]].concat();
+    let lease = r.p.acquire(&next, CachePolicy::UseAndStore, &mut r.b).unwrap();
+    assert_eq!((lease.slot, lease.restored_to, r.p.stats().forks), (other, 192, 1));
+    assert!(r.holds(other, 192, 0xAA) && r.holds(from, 300, 0xAA));
+    r.nothing_left_from(other, 192);
+    assert!(r.committed(other) >= 192 && r.committed(from) == 300);
+}
+
+#[test]
+fn a_slot_keeps_what_others_can_resume_from_and_gives_back_the_rest() {
+    let mut r = Rig::new(2, u64::MAX);
+    let tokens = seq(1, 300);
+    // A request that stored: all it committed stays, and its drafts go.
+    let slot = r.turn(&tokens, CachePolicy::UseAndStore, Outcome::Ok, 200, 0xAA).slot;
+    assert_eq!((r.committed(slot), r.mem.stats().committed_bytes, r.p.history(slot).len()), (300, chunks_of(300), 300));
+    assert!(r.mem.stats().chunks_released > 0 && r.holds(slot, 300, 0xAA));
+    // Cancelled is the same: what it committed is sound.
+    let longer = [&tokens[..], &seq(2, 100)[..]].concat();
+    assert_eq!(r.turn(&longer, CachePolicy::UseAndStore, Outcome::Cancelled, 0, 0xAA).slot, slot);
+    assert_eq!((r.committed(slot), r.mem.stats().committed_bytes), (400, chunks_of(400)));
+
+    // One that stored nothing leaves what the slot could be resumed from before it came, and its history says so.
+    let more = [&longer[..], &seq(4, 200)[..]].concat();
+    let lease = r.turn(&more, CachePolicy::UseOnly, Outcome::Ok, 0, 0xAB);
+    assert_eq!((lease.slot, lease.restored_to), (slot, 384));
+    assert_eq!((r.committed(slot), r.p.history(slot), r.mem.stats().committed_bytes), (384, more[..384].to_vec(), chunks_of(384)));
+    assert_eq!(r.p.checkpoints(slot).last().map(|c| c.0), Some(384));
+    // And one that came cold, nothing.
+    let lease = r.turn(&seq(5, 200), CachePolicy::UseOnly, Outcome::Ok, 0, 0xAC);
+    assert_eq!((lease.restored_to, r.committed(lease.slot), r.p.history(lease.slot).len()), (0, 0, 0));
+    assert_eq!(r.mem.stats().committed_bytes, chunks_of(384));
+
+    // Bypass, and a fault, leave nothing: the memory is the machine's again. The slot that is empty is the
+    // one the next cold start takes, though the other was used before it.
+    let lease = r.turn(&seq(6, 400), CachePolicy::Bypass, Outcome::Ok, 0, 0xAD);
+    assert_ne!(lease.slot, slot);
+    assert_eq!((r.committed(lease.slot), r.p.history(lease.slot).len(), r.mem.stats().committed_bytes), (0, 0, chunks_of(384)));
+    let again = [&more[..384], &seq(7, 100)[..]].concat();
+    let lease = r.turn(&again, CachePolicy::UseAndStore, Outcome::Faulted, 0, 0xAE);
+    assert_eq!((lease.slot, lease.restored_to), (slot, 384));
+    assert_eq!((r.committed(slot), r.p.history(slot).len(), r.mem.stats().committed_bytes), (0, 0, 0));
+    assert_eq!(r.p.stats().kv_bytes_committed, 0);
+    for slot in 0..2 {
+        r.nothing_left_from(slot, 0);
+    }
+}
+
+/// Without GDP state a slot is resumed anywhere in what storing requests computed.
+#[test]
+fn without_checkpoints_a_request_that_stores_nothing_leaves_what_was_stored() {
+    let mut r = Rig::of(StateGeometry { recurrent_bytes: 0, ..geom() }, 1, u64::MAX);
+    let tokens = seq(1, 300);
+    let slot = r.turn(&tokens, CachePolicy::UseAndStore, Outcome::Ok, 0, 0xAA).slot;
+    let more = [&tokens[..250], &seq(2, 200)[..]].concat();
+    let lease = r.turn(&more, CachePolicy::UseOnly, Outcome::Ok, 5, 0xAB);
+    assert_eq!((lease.restored_to, r.committed(slot), r.p.history(slot)), (250, 250, tokens[..250].to_vec()));
+    r.nothing_left_from(slot, 250);
+}
+
+/// The memory of a slot that only caches goes to one that grows, the least recently used first, and the request
+/// that asked never knows. What nobody can give is refused to that request alone.
+#[test]
+fn idle_slots_give_their_memory_before_a_request_is_refused() {
+    // Room for two conversations of 300 tokens and a little more: less than one whole slot.
+    let mut r = Rig::new(3, 2 * chunks_of(300) + 2 * CHUNK);
+    assert!(r.mem.stats().reserved_bytes > 3 * (2 * chunks_of(300) + 2 * CHUNK), "the pool promises more than three times what there is");
+    let (old, newer) = (seq(1, 300), seq(2, 300));
+    let first = r.turn(&old, CachePolicy::UseAndStore, Outcome::Ok, 0, 0xAA).slot;
+    let second = r.turn(&newer, CachePolicy::UseAndStore, Outcome::Ok, 0, 0xBB).slot;
+    assert_eq!((r.mem.stats().committed_bytes, r.p.stats().kv_slots_reclaimed), (2 * chunks_of(300), 0));
+    let grows = seq(3, 900);
+    let mut lease = r.p.acquire(&grows, CachePolicy::UseAndStore, &mut r.b).unwrap();
+    assert_eq!(lease.slot, 2);
+    r.write(&mut lease, &grows, 400, 0xCC).unwrap();
+    // The older conversation is gone, the newer one is as it was.
+    let st = r.p.stats();
+    assert_eq!((st.kv_slots_reclaimed, st.kv_growth_refused, st.slots_evicted), (1, 0, 1));
+    assert_eq!((r.p.history(first).len(), r.committed(first), r.p.checkpoints(first).len()), (0, 0, 0));
+    assert_eq!((r.p.history(second), r.committed(second)), (newer.clone(), 300));
+    assert!(r.holds(second, 300, 0xBB));
+    // Then the newer one.
+    r.write(&mut lease, &grows, 700, 0xCC).unwrap();
+    assert_eq!((r.p.stats().kv_slots_reclaimed, r.p.history(second).len(), r.committed(second)), (2, 0, 0));
+    // Now nobody has any to give. The slot is as it was, and the request can end as it likes.
+    let held = (r.committed(lease.slot), r.mem.stats().committed_bytes, r.mem.stats().chunks_committed);
+    let refused = r.write(&mut lease, &grows, 900, 0xCC);
+    assert!(matches!(refused, Err(StateError::Backend(BackendError::OutOfMemory(_)))), "{refused:?}");
+    assert_eq!((r.committed(lease.slot), r.mem.stats().committed_bytes, r.mem.stats().chunks_committed), held, "what the refused call took went back");
+    assert_eq!((r.p.stats().kv_growth_refused, r.p.history(lease.slot).len()), (1, 700));
+    assert!(r.holds(lease.slot, 700, 0xCC));
+    r.b.audit();
+    r.p.release_with_backend(lease, Outcome::Cancelled, &mut r.b);
+    assert_eq!((r.committed(2), r.p.history(2)), (700, grows[..700].to_vec()));
+    // And what it leaves is a cache like any other: the next request that needs the room takes it.
+    let next = seq(4, 600);
+    let mut lease = r.p.acquire(&next, CachePolicy::UseAndStore, &mut r.b).unwrap();
+    assert_ne!(lease.slot, 2, "an empty slot goes before one that caches");
+    r.write(&mut lease, &next, 600, 0xDD).unwrap();
+    assert_eq!((r.p.stats().kv_slots_reclaimed, r.p.history(2).len()), (3, 0));
+}
+
+/// A slot that a request holds is never taken from, however the other one asks.
+#[test]
+fn a_request_at_work_keeps_its_memory_when_another_finds_none() {
+    let mut r = Rig::new(2, chunks_of(768) + chunks_of(256));
+    let (a, b) = (seq(1, 700), seq(2, 700));
+    let mut works = r.p.acquire(&a, CachePolicy::UseAndStore, &mut r.b).unwrap();
+    r.write(&mut works, &a, 700, 0xAA).unwrap();
+    let mut starves = r.p.acquire(&b, CachePolicy::UseAndStore, &mut r.b).unwrap();
+    r.write(&mut starves, &b, 200, 0xBB).unwrap();
+    let before = r.mem.stats().committed_bytes;
+    let refused = r.write(&mut starves, &b, 600, 0xBB);
+    assert!(matches!(refused, Err(StateError::Backend(BackendError::OutOfMemory(_)))), "{refused:?}");
+    assert_eq!((r.mem.stats().committed_bytes, r.committed(works.slot), r.p.stats().kv_slots_reclaimed), (before, 768, 0));
+    assert!(r.holds(works.slot, 700, 0xAA) && r.holds(starves.slot, 200, 0xBB));
+    // Its end gives the other what it needs.
+    r.p.release_with_backend(starves, Outcome::Faulted, &mut r.b);
+    r.p.ensure_kv(&works, 1000, &mut r.b).unwrap();
+    assert!(r.holds(works.slot, 700, 0xAA));
+    r.nothing_left_from(works.slot, 700);
+}
+
+/// The KV rows found their memory and the indexer keys did not: the rows give theirs back.
+#[test]
+fn a_slot_that_grows_in_part_is_as_it_was() {
+    let rows_of = |positions: u64| (positions * ROW).div_ceil(CHUNK) * CHUNK;
+    // For the rows of 512 positions, and not for one chunk of their keys.
+    let mut r = Rig::new(1, rows_of(512) + CHUNK - 1);
+    let tokens = seq(1, 600);
+    let lease = r.p.acquire(&tokens, CachePolicy::UseAndStore, &mut r.b).unwrap();
+    let refused = r.p.ensure_kv(&lease, 512, &mut r.b);
+    assert!(matches!(refused, Err(StateError::Backend(BackendError::OutOfMemory(_)))), "{refused:?}");
+    let mem = r.mem.stats();
+    assert_eq!((r.committed(lease.slot), mem.committed_bytes, mem.chunks_committed, mem.chunks_released), (0, 0, 9, 9));
+    assert_eq!(r.p.stats().kv_bytes_committed, 0);
+    r.nothing_left_from(lease.slot, 0);
+    // With a little more it fits, in memory that is zeros again.
+    r.mem.set_budget(chunks_of(512));
+    r.p.ensure_kv(&lease, 512, &mut r.b).unwrap();
+    assert_eq!((r.committed(lease.slot), r.mem.stats().committed_bytes), (512, chunks_of(512)));
+    r.nothing_left_from(lease.slot, 0);
+}
+
+/// A fork that finds no memory for its copy ends before the lease begins: no slot is taken, and the slot it
+/// would have copied from is whole.
+#[test]
+fn a_fork_without_memory_takes_no_slot() {
+    let mut r = Rig::new(2, chunks_of(512) + CHUNK);
+    let a = seq(1, 500);
+    let from = r.turn(&a, CachePolicy::UseAndStore, Outcome::Ok, 0, 0xAA).slot;
+    // The conversation goes on in its slot, and a second one begins like it.
+    let goes_on = [&a[..], &seq(2, 10)[..]].concat();
+    let held = r.p.acquire(&goes_on, CachePolicy::UseAndStore, &mut r.b).unwrap();
+    assert_eq!((held.slot, held.restored_to), (from, 448));
+    let branch = [&a[..450], &seq(3, 10)[..]].concat();
+    let refused = r.p.acquire(&branch, CachePolicy::UseAndStore, &mut r.b);
+    assert!(matches!(refused, Err(StateError::Backend(BackendError::OutOfMemory(_)))), "{refused:?}");
+    let st = r.p.stats();
+    assert_eq!((st.slots_leased, st.forks, st.kv_growth_refused), (1, 0, 1));
+    assert_eq!((r.p.history(from).len(), r.committed(from), r.committed(1 - from)), (448, 448, 0));
+    assert!(r.holds(from, 448, 0xAA));
+    // With memory it is a fork like any other.
+    r.mem.set_budget(u64::MAX);
+    let lease = r.p.acquire(&branch, CachePolicy::UseAndStore, &mut r.b).unwrap();
+    assert_eq!((lease.slot, lease.restored_to, r.p.stats().forks), (1 - from, 448, 1));
+    assert!(r.holds(lease.slot, 448, 0xAA));
+    r.nothing_left_from(lease.slot, 448);
+}
+
+/// A copy that finds no memory is not made. The request resumes in the slot that has the prefix, as it would
+/// if there were no other slot, and the slot it would have been copied into caches what it did.
+#[test]
+fn a_fork_without_memory_resumes_where_the_prefix_is() {
+    let mut r = Rig::new(2, chunks_of(300) + chunks_of(60));
+    let (c, a) = (seq(3, 60), seq(1, 300));
+    let other = r.turn(&c, CachePolicy::UseAndStore, Outcome::Ok, 0, 0xCC).slot;
+    let from = r.turn(&a, CachePolicy::UseAndStore, Outcome::Ok, 0, 0xAA).slot;
+    assert_eq!(r.mem.stats().committed_bytes, chunks_of(300) + chunks_of(60));
+    // Another conversation that begins like the second one: with memory, a copy into the older slot.
+    let next = [&a[..200], &seq(2, 100)[..]].concat();
+    let mut lease = r.p.acquire(&next, CachePolicy::UseAndStore, &mut r.b).unwrap();
+    let st = r.p.stats();
+    assert_eq!((lease.slot, lease.restored_to, st.forks, st.in_place, st.kv_slots_reclaimed), (from, 192, 0, 1, 0));
+    assert_eq!((r.p.history(other), r.committed(other), r.committed(from)), (c.clone(), 60, 192));
+    assert!(r.holds(other, 60, 0xCC) && r.holds(from, 192, 0xAA));
+    r.nothing_left_from(from, 192);
+    r.write(&mut lease, &next, 300, 0xBB).unwrap();
+    r.b.audit();
+}
+
+/// The RAM tier is a budget taken whole, and what comes out of it finds memory in the slot first.
+#[test]
+fn the_ram_tier_is_not_on_demand_and_fills_a_slot_that_is() {
+    let mut r = Rig::new(1, u64::MAX);
+    r.p = r.p.with_ram_tier(1 << 20, &mut r.b).unwrap();
+    assert_eq!(r.mem.buffers().len(), 2, "the tier's arena is no buffer on demand");
+    let a = seq(1, 300);
+    r.turn(&a, CachePolicy::UseAndStore, Outcome::Ok, 0, 0xAA);
+    // Another conversation takes the slot; the first goes to the tier, and comes back from it.
+    r.turn(&seq(2, 200), CachePolicy::UseAndStore, Outcome::Ok, 0, 0xBB);
+    assert_eq!(r.mem.stats().committed_bytes, chunks_of(200));
+    let again = [&a[..], &seq(3, 20)[..]].concat();
+    let lease = r.p.acquire(&again, CachePolicy::UseAndStore, &mut r.b).unwrap();
+    assert_eq!((lease.restored_to, r.p.stats().tier.restores), (256, 1));
+    assert!(r.holds(lease.slot, 256, 0xAA) && r.committed(lease.slot) >= 256);
+    r.nothing_left_from(lease.slot, 256);
+    r.b.audit();
+}

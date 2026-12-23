@@ -119,7 +119,7 @@ impl From<SsdCacheError> for Fail {
 /// What an engine says of its error, without the name of the variant that `Display` puts around it.
 pub fn message_of(e: &EngineError) -> &str {
     match e {
-        EngineError::Device(why) | EngineError::Numeric(why) | EngineError::Config(why) | EngineError::Arch(why) => why,
+        EngineError::Device(why) | EngineError::Numeric(why) | EngineError::Config(why) | EngineError::Arch(why) | EngineError::OutOfMemory(why) => why,
         EngineError::Stopped => "the engine has stopped",
     }
 }
@@ -131,6 +131,8 @@ impl From<EngineError> for Fail {
             // A numeric fault ends its request and not the engine. But whoever hears of it here has asked for nothing else.
             EngineError::Device(_) | EngineError::Numeric(_) => DEVICE_FAULT,
             EngineError::Arch(_) => INVALID_ARTIFACT,
+            // The request's alone: the engine goes on, and a shorter prompt or a later moment may find the memory.
+            EngineError::OutOfMemory(_) => OUT_OF_MEMORY,
             EngineError::Stopped => UNCLASSIFIED,
         };
         Fail::new(code, message_of(&e))
@@ -166,6 +168,7 @@ mod tests {
         assert_eq!(of(EngineError::Config("--mtp-k 9".into()).into()), (USAGE, "--mtp-k 9".into()));
         assert_eq!(of(EngineError::Numeric("non-finite logits".into()).into()), (DEVICE_FAULT, "non-finite logits".into()));
         assert_eq!(of(EngineError::Stopped.into()), (UNCLASSIFIED, "the engine has stopped".into()));
+        assert_eq!(of(EngineError::OutOfMemory("no memory for 4096 positions".into()).into()), (OUT_OF_MEMORY, "no memory for 4096 positions".into()));
 
         let too_long = Rejected::TooLong { prompt: 4096, max_context: 4096 };
         assert_eq!(of(too_long.into()), (USAGE, "the prompt is 4096 tokens long: it and an answer do not fit into a context of 4096".into()));
