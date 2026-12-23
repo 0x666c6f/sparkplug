@@ -10,10 +10,12 @@
 //! - at every temperature and whatever a drafter declares, neither rule emits a token the trunk
 //!   rules out;
 //! - the same tests reject two rules that are subtly wrong, so a pass means something.
-use sparkplug_spec::rng::{uniform53, SplitMix64, STREAM_ACCEPT};
+use sparkplug_spec::rng::{uniform53, SplitMix64, STREAM_ACCEPT, STREAM_RESIDUAL};
 use sparkplug_spec::stats::fit;
 use sparkplug_spec::tree::{DraftTree, Sources};
-use sparkplug_spec::verify::{gumbel_top_k, sample_children, DenseRows, DraftDists, Draw, Row, Rule, SamplingParams, StepState, Verifier, VerifyInput};
+use sparkplug_spec::verify::{
+    gumbel_top_k, sample_children, DenseRows, DraftDists, Draw, Row, Rule, SamplingParams, SparseRows, StepState, Verifier, VerifyInput,
+};
 use sparkplug_spec::{SpecError, TokenId, MAX_ROWS};
 
 const V: usize = 5;
@@ -484,6 +486,145 @@ fn no_rule_emits_a_token_the_trunk_rules_out() {
         }
     }
     assert!(verified[1] > 40_000 && refused > 5_000 && accepted.iter().all(|&a| a > 10_000), "{verified:?} verified, {refused} refused, {accepted:?} accepted");
+}
+
+/// The rejection rule at one row (docs/V2_SPEC_TREE.md §5.3), written out over lists: `p` is what the trunk's
+/// sampler keeps, `q` what the drafter declares, and the first `deterministic` of the `children` are no draws
+/// from it. Returns the token that is emitted and the child that was accepted for it.
+fn rejection(p: &[(TokenId, f64)], q: &[(TokenId, f32)], deterministic: usize, children: &[TokenId], seed: u64, position: u64) -> (TokenId, Option<usize>) {
+    fn scaled(w: Vec<(TokenId, f64)>) -> Vec<(TokenId, f64)> {
+        let z: f64 = w.iter().map(|x| x.1).sum();
+        w.into_iter().map(|(t, x)| (t, x / z)).collect()
+    }
+    // A token has the weight of all its entries.
+    let of = |w: &[(TokenId, f64)], token| w.iter().filter(|x| x.0 == token).map(|x| x.1).sum::<f64>();
+    let mut p = p.to_vec();
+    let mut q = scaled(q.iter().map(|&(t, w)| (t, w as f64)).collect());
+    for (rank, &x) in children.iter().enumerate() {
+        let draw = rank >= deterministic;
+        if uniform53(seed, position, STREAM_ACCEPT, rank as u32) < if draw { of(&p, x) / of(&q, x) } else { of(&p, x) } {
+            return (x, Some(rank));
+        }
+        p = scaled(p.iter().map(|&(t, w)| (t, if draw { (w - of(&q, t)).max(0.0) } else { w * f64::from(t != x) })).collect());
+        q = scaled(q.into_iter().filter(|w| w.0 != x).collect());
+    }
+    let (u, mut cum) = (uniform53(seed, position, STREAM_RESIDUAL, 0), 0.0);
+    let drawn = p.iter().find(|x| {
+        cum += x.1;
+        u < cum
+    });
+    (drawn.expect("a residual sums to 1").0, None)
+}
+
+/// The rule finds the drafter's tokens among the trunk's however the two are listed: in no order, some of
+/// them on one side alone, and one token more than once.
+#[test]
+fn the_rejection_rule_is_the_one_written_out() {
+    struct Lists<'a>(&'a [TokenId], &'a [f32], usize);
+    impl DraftDists for Lists<'_> {
+        fn dist(&self, _: usize) -> Option<(&[TokenId], &[f32])> {
+            Some((self.0, self.1))
+        }
+        fn deterministic(&self, _: usize) -> usize {
+            self.2
+        }
+    }
+    let mut rng = SplitMix64(0x0DD);
+    let mut v = Verifier::new(400);
+    let (mut accepted, mut residual, mut twice) = ([0u32; 4], 0u32, 0u32);
+    for trial in 0..8_000u64 {
+        // Tokens from a range that both lists cover in part: a few, of which a late child is often the one that
+        // is accepted, or hundreds. The row's are distinct.
+        let few = rng.below(2) == 0;
+        let range = 4 + rng.below(if few { 8 } else { 400 });
+        let mut ids: Vec<TokenId> = (0..range).filter(|_| rng.below(3) > 0).map(|t| (t * 7_919 % 100_003) as TokenId).collect();
+        (1..ids.len()).for_each(|i| ids.swap(i, rng.below(i as u64 + 1) as usize));
+        ids.truncate(400);
+        if ids.is_empty() {
+            continue;
+        }
+        let logits: Vec<f32> = ids.iter().map(|_| if rng.below(8) == 0 { f32::NEG_INFINITY } else { (rng.normal() * 2.0) as f32 }).collect();
+        if logits.iter().all(|l| l.is_infinite()) {
+            continue;
+        }
+        let q: Vec<(TokenId, f32)> = (0..1 + rng.below(300))
+            .map(|_| ((rng.below(range) * 7_919 % 100_003) as TokenId, if rng.below(10) == 0 { 0.0 } else { (rng.normal() * 1.5).exp() as f32 }))
+            .collect();
+        let (names, weights): (Vec<TokenId>, Vec<f32>) = q.iter().copied().unzip();
+        if weights.iter().all(|&w| w == 0.0) {
+            continue;
+        }
+        let params = SamplingParams {
+            temperature: 0.5 + rng.unit() as f32,
+            top_k: [0, 5, 60][rng.below(3) as usize],
+            top_p: [1.0, 0.9][rng.below(2) as usize],
+            min_p: [0.0, 0.02][rng.below(2) as usize],
+            seed: trial,
+            draw: Draw::InverseCdf,
+        };
+        let (mut kept, mut probs) = (vec![0; ids.len()], vec![0.0; ids.len()]);
+        let n = v.kept_distribution(Row::Sparse { ids: &ids, logits: &logits }, &params, &mut kept, &mut probs).unwrap();
+        // The row's best token or none, then what the drafter draws.
+        let first = &kept[..rng.below(2) as usize];
+        let mut drawn = [0; 3];
+        let m = sample_children(&names, &weights, first, trial, BASE + 1, &mut drawn);
+        let children = [first, &drawn[..m]].concat();
+        if children.is_empty() {
+            continue;
+        }
+        let mut tree = DraftTree::new(0);
+        children.iter().for_each(|&t| assert!(tree.push(0, t, 0.5, Sources::MTP).is_ok()));
+        // Whatever stands below an accepted child: only row 0 is looked at.
+        let counts = vec![ids.len() as u32; tree.rows()];
+        let rows = SparseRows { ids: &ids.repeat(tree.rows()), logits: &logits.repeat(tree.rows()), counts: &counts, stride: ids.len() };
+        let state = StepState { position: BASE, ring_base: 0, ring_entries: 9, checkpoint_grid: 64 };
+        let lists = Lists(&names, &weights, first.len());
+        let input = VerifyInput { params, rule: Rule::Residual(&lists), stop_ids: &[], max_emit: 2, live: u64::MAX, state };
+        let out = v.verify(&tree, &rows, &input).unwrap();
+        let p: Vec<(TokenId, f64)> = kept[..n].iter().copied().zip(probs[..n].iter().copied()).collect();
+        let (token, child) = rejection(&p, &q, first.len(), &children, trial, BASE + 1);
+        assert_eq!((out.emitted()[0], out.path().get(1).map(|&row| row as usize - 1)), (token, child), "trial {trial}: {children:?}, {params:?}");
+        twice += u32::from(children.iter().any(|t| names.iter().filter(|n| *n == t).count() > 1));
+        match child {
+            Some(rank) => accepted[rank] += 1,
+            None => residual += 1,
+        }
+    }
+    assert!(accepted.iter().all(|&n| n > 100) && residual > 500 && twice > 1_000, "{accepted:?} accepted, {residual} refused, {twice} listed twice");
+}
+
+/// A drafter that adds up what two sources say need not merge them. A token that is listed twice is drawn as
+/// often as both entries say, and has to be verified by both.
+#[test]
+fn a_token_declared_twice_has_the_weight_of_both_entries() {
+    struct Twice([f32; V + 2]);
+    const LISTED: [TokenId; V + 2] = [0, 1, 2, 3, 4, 3, 0];
+    impl DraftDists for Twice {
+        fn dist(&self, _: usize) -> Option<(&[TokenId], &[f32])> {
+            Some((&LISTED, &self.0))
+        }
+    }
+    let toy = Toy::new();
+    let want = kept(toy.trunk(&START), &PLAIN);
+    let q = softmax(toy.drafter(&START), 1.0);
+    // Half of the weight of tokens 0 and 3 stands in a second entry.
+    let declared = Twice([q[0] / 2.0, q[1], q[2], q[3] / 2.0, q[4], q[3] / 2.0, q[0] / 2.0]);
+    let mut v = Verifier::new(V + 2);
+    let data = toy.trunk(&START).repeat(3);
+    for children in [1, 2] {
+        let mut counts = [0u64; V];
+        for seed in 0..150_000u64 {
+            let mut drawn = [0; 2];
+            let n = sample_children(&LISTED, &declared.0, &[], seed, BASE + 1, &mut drawn[..children]);
+            let tree = DraftTree::from_parents(0, &drawn[..n], &[0, 0][..n]).unwrap();
+            let state = StepState { position: BASE, ring_base: 0, ring_entries: 9, checkpoint_grid: 64 };
+            let input =
+                VerifyInput { params: SamplingParams { seed, ..PLAIN }, rule: Rule::Residual(&declared), stop_ids: &[], max_emit: 1, live: u64::MAX, state };
+            counts[v.verify(&tree, &DenseRows { data: &data, vocab: V }, &input).unwrap().emitted()[0] as usize] += 1;
+        }
+        let f = fit(&counts, &want, 5.0);
+        assert!(f.p > 1e-4 && f.tv < 0.006, "{children} children: {f:?}");
+    }
 }
 
 #[test]

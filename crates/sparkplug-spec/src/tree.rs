@@ -61,8 +61,9 @@ fn unit(x: f32) -> f32 {
     }
 }
 
-/// The rows of one window as a tree. A plain value of fixed size: building one allocates nothing.
-#[derive(Debug, Clone, PartialEq)]
+/// The rows of one window as a tree. A plain value of fixed size: building one allocates nothing. Two
+/// are equal when their rows are, whatever windows were built in them before.
+#[derive(Debug, Clone)]
 pub struct DraftTree {
     n: u8,
     token: [TokenId; MAX_ROWS],
@@ -76,6 +77,18 @@ pub struct DraftTree {
     conf: [f32; MAX_ROWS],
     path_prob: [f32; MAX_ROWS],
     attend: [u64; MAX_ROWS],
+}
+
+impl PartialEq for DraftTree {
+    /// The rows from `n` on are what longer windows left. Of the others, the rest follows from these four.
+    fn eq(&self, other: &Self) -> bool {
+        let n = self.n as usize;
+        self.n == other.n
+            && self.token[..n] == other.token[..n]
+            && self.parent[..n] == other.parent[..n]
+            && self.sources[..n] == other.sources[..n]
+            && self.conf[..n] == other.conf[..n]
+    }
 }
 
 impl DraftTree {
@@ -535,7 +548,7 @@ impl TreeShape {
     /// `drafts` nodes, each the first child of the one before.
     pub fn chain(drafts: usize) -> Result<Self, SpecError> {
         let parents: Vec<u8> = (0..drafts.min(MAX_ROWS)).map(|i| i as u8).collect();
-        Self::from_parents(&parents, &vec![0; drafts])
+        Self::from_parents(&parents, &vec![0; parents.len()])
     }
 
     /// Node `i + 1` has parent `parents[i]`, at most `i`, and is that parent's child of rank `ranks[i]`.
@@ -583,7 +596,10 @@ impl TreeShape {
 
     /// A chain of `depth` first children; at every depth the `width − 1` next-best children as leaves.
     pub fn comb(depth: usize, width: usize) -> Result<Self, SpecError> {
-        if depth * width >= MAX_ROWS {
+        if width == 0 {
+            return Self::chain(0);
+        }
+        if depth.saturating_mul(width) >= MAX_ROWS {
             return Err(SpecError::Capacity("a shape holds at most 63 drafts"));
         }
         let (mut parents, mut ranks) = (vec![], vec![]);
@@ -709,16 +725,19 @@ pub struct TreeBuilder {
 }
 
 impl TreeBuilder {
-    /// A builder that can hold `candidates` proposed drafts per step (at most 65,000).
+    /// A builder that can hold `candidates` proposed drafts per step (at most 65,000). It holds none, and
+    /// token 0 as row 0, until the first [`TreeBuilder::begin`].
     pub fn new(candidates: usize) -> Self {
         let cap = candidates.clamp(1, 65_000) + 1;
-        TreeBuilder {
+        let mut b = TreeBuilder {
             nodes: Vec::with_capacity(cap),
             cap,
             frontier: Frontier::with_capacity(cap + MAX_ROWS),
             ranked: Vec::with_capacity(MAX_ROWS),
             merge: Merge::Max,
-        }
+        };
+        b.begin(0);
+        b
     }
 
     pub fn with_merge(mut self, merge: Merge) -> Self {
@@ -848,23 +867,26 @@ impl TreeBuilder {
             return 0;
         }
         self.frontier.clear();
+        // `a` is a level and the node that its candidates would follow, `b` the place of one of them: a level
+        // can list more than 16 bits count, and nothing is deeper than a window.
+        let below = |level: usize, node: NodeId| (level as u32) << 16 | node.0 as u32;
         let mut tie = 0u32;
-        self.frontier.push(Entry { key: unit(levels[0][0].1), tie, a: parent.0 as u32, b: 0, aux: 1.0 });
+        self.frontier.push(Entry { key: unit(levels[0][0].1), tie, a: below(0, parent), b: 0, aux: 1.0 });
         let mut added = 0;
         while added < max_nodes {
             let Some(e) = self.frontier.pop() else { break };
-            let (level, alt) = ((e.b >> 16) as usize, (e.b & 0xFFFF) as usize);
+            let (level, node, alt) = ((e.a >> 16) as usize, NodeId(e.a as u16), e.b as usize);
             let (token, conf) = levels[level][alt];
             // The sibling is offered whether or not this node fits: it hangs off the same parent.
             if let Some(&(_, next)) = levels[level].get(alt + 1) {
                 tie += 1;
                 self.frontier.push(Entry { key: e.aux * unit(next), tie, a: e.a, b: e.b + 1, aux: e.aux });
             }
-            let Some(node) = self.add_child(NodeId(e.a as u16), token, conf, sources) else { continue };
+            let Some(node) = self.add_child(node, token, conf, sources) else { continue };
             added += 1;
             if let Some(first) = levels.get(level + 1).and_then(|l| l.first()) {
                 tie += 1;
-                self.frontier.push(Entry { key: e.key * unit(first.1), tie, a: node.0 as u32, b: ((level as u32 + 1) << 16), aux: e.key });
+                self.frontier.push(Entry { key: e.key * unit(first.1), tie, a: below(level + 1, node), b: 0, aux: e.key });
             }
         }
         added
@@ -1471,5 +1493,100 @@ mod tests {
         let mut out = [b.root(); 2];
         assert_eq!(b.best_leaves(&mut out), 2);
         assert_eq!(out, [d, c], "0.45 then 0.4; the leaf at 0.05 does not make it");
+    }
+
+    /// A tree is its rows. What a longer window left behind them is no part of it.
+    #[test]
+    fn trees_are_equal_when_their_rows_are() {
+        let mut reused = DraftTree::from_parents(9, &[1, 2, 3, 4], &[0, 0, 1, 3]).unwrap();
+        reused.reset(7);
+        assert_eq!(reused, DraftTree::new(7));
+        let grow = |t: &mut DraftTree, token, conf, sources| {
+            t.push(0, 5, 0.5, Sources::MTP).unwrap();
+            t.push(1, token, conf, sources).unwrap();
+        };
+        grow(&mut reused, 6, 0.25, Sources::LOOKUP);
+        let grown = |token, conf, sources| {
+            let mut t = DraftTree::new(7);
+            grow(&mut t, token, conf, sources);
+            t
+        };
+        assert_eq!(reused, grown(6, 0.25, Sources::LOOKUP));
+        assert_eq!(reused.clone(), reused);
+        // Another token, confidence or drafter, another parent, another root and another row make another tree.
+        for other in [grown(8, 0.25, Sources::LOOKUP), grown(6, 0.5, Sources::LOOKUP), grown(6, 0.25, Sources::MTP)] {
+            assert_ne!(reused, other);
+        }
+        let mut flat = DraftTree::new(7);
+        flat.push(0, 5, 0.5, Sources::MTP).unwrap();
+        assert_ne!(reused, flat);
+        flat.push(0, 6, 0.25, Sources::LOOKUP).unwrap();
+        assert_ne!(reused, flat);
+        assert_ne!(DraftTree::new(7), DraftTree::new(8));
+    }
+
+    /// A block drafter may hand over its whole distribution: a vocabulary is more than 16 bits count.
+    #[test]
+    fn a_level_of_a_lattice_can_hold_a_vocabulary() {
+        const VOCABULARY: u32 = 70_000;
+        let first: Vec<(TokenId, f32)> = (0..VOCABULARY).map(|t| (t, 1.0 / (t + 2) as f32)).collect();
+        let mut b = TreeBuilder::new(5);
+        b.begin(0);
+        // Another drafter proposed a token far down the list. Then there is room for four more, and the rest of
+        // the list is gone through for what is there already.
+        let far = b.add_child(b.root(), 69_000, 1e-6, Sources::LOOKUP).unwrap();
+        // The second position says 1 for sure: that is no word about the first.
+        let levels: [&[(TokenId, f32)]; 2] = [&first, &[(1, 1.0)]];
+        assert_eq!(b.add_lattice(b.root(), &levels, 100, Sources::DFLASH), 5);
+        let mut t = DraftTree::new(0);
+        assert_eq!(b.build_dynamic(63, 0.0, &mut t), 5);
+        t.validate().unwrap();
+        // 0 at 1/2 and 1 behind it; 1 at 1/3 and 1 behind it; and the one that was merged.
+        assert_eq!((t.tokens(), t.parents()), (&[0, 0, 1, 1, 1, 69_000][..], &[NO_ROW, 0, 1, 0, 3, 0][..]));
+        assert_eq!((t.conf(1), t.conf(2), t.conf(3), t.conf(4), t.conf(5)), (0.5, 1.0, 1.0 / 3.0, 1.0, 1.0 / 69_002.0));
+        assert_eq!((b.token(far), t.sources(5)), (69_000, Sources::LOOKUP | Sources::DFLASH));
+    }
+
+    #[test]
+    fn a_shape_larger_than_a_window_is_refused_at_any_size() {
+        let full = Err(SpecError::Capacity("a shape holds at most 63 drafts"));
+        for n in [64, 65, 1 << 20, usize::MAX] {
+            assert_eq!(TreeShape::chain(n), full, "a chain of {n}");
+            assert_eq!((TreeShape::comb(n, 1), TreeShape::comb(1, n)), (full.clone(), full.clone()), "a comb of {n}");
+        }
+        // Whose size does not fit a machine word, and comes to 0 in one.
+        assert_eq!(TreeShape::comb(1 << (usize::BITS - 1), 2), full);
+        // Without a child at a depth there is nothing below it.
+        for empty in [TreeShape::chain(0), TreeShape::comb(0, 5), TreeShape::comb(5, 0), TreeShape::comb(usize::MAX, 0), TreeShape::full(&[0, 3])] {
+            assert_eq!(empty.unwrap().drafts(), 0);
+        }
+        assert_eq!((TreeShape::chain(63).unwrap().drafts(), TreeShape::comb(9, 7).unwrap().drafts()), (63, 63));
+    }
+
+    /// A builder that nothing was proposed to makes the window of row 0 alone, from the first moment on.
+    #[test]
+    fn a_new_builder_is_an_empty_one() {
+        let mut t = DraftTree::chain(9, &[1, 2]).unwrap();
+        type Build = fn(&mut TreeBuilder, &mut DraftTree) -> usize;
+        let builds: [Build; 3] =
+            [|b, t| b.build_dynamic(4, 0.0, t), |b, t| b.build_chain(4, t), |b, t| b.build_static(&TreeShape::chain(2).unwrap(), RankBy::Proposal, t)];
+        for build in builds {
+            let mut b = TreeBuilder::new(4);
+            assert_eq!((b.candidates(), b.ranked(), b.token(b.root()), b.depth(b.root()), b.left(b.root())), (0, 0, 0, 0, 1.0));
+            assert_eq!((build(&mut b, &mut t), t.tokens()), (0, &[0][..]));
+        }
+        let mut b = TreeBuilder::new(4);
+        assert!(b.add_child(b.root(), 5, 0.5, Sources::MTP).is_some());
+        assert_eq!((b.build_dynamic(4, 0.0, &mut t), t.tokens()), (1, &[0, 5][..]));
+    }
+
+    /// The same with one position alone: there is no second level to carry into.
+    #[test]
+    fn a_full_builder_goes_through_a_vocabulary() {
+        let level: Vec<(TokenId, f32)> = (0..70_000).map(|t| (t, 1.0 / (t + 2) as f32)).collect();
+        let mut b = TreeBuilder::new(4);
+        b.begin(0);
+        assert_eq!(b.add_lattice(b.root(), &[&level], 100, Sources::DFLASH), 4);
+        assert_eq!(b.children(b.root()).map(|c| b.token(c)).collect::<Vec<_>>(), [0, 1, 2, 3]);
     }
 }

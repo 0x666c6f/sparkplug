@@ -269,10 +269,15 @@ impl HybridDrafter {
     pub fn begin(&mut self, prompt: &[TokenId]) {
         self.copies.clear();
         self.copies.extend(prompt);
-        self.beside = None;
+        self.nothing_proposed();
         if let Some(shapes) = &mut self.shapes {
             shapes.clear();
         }
+    }
+
+    /// No window was proposed yet, and the first one may have all the room there is.
+    fn nothing_proposed(&mut self) {
+        (self.room, self.proposal, self.beside) = (self.cfg.max_drafts, Chain::NONE, None);
     }
 
     /// The answer that is expected behind the tokens it was given: what a request sent along as its
@@ -288,16 +293,19 @@ impl HybridDrafter {
     pub fn reset(&mut self) {
         self.copies.reset();
         self.mtp = Default::default();
-        self.room = self.cfg.max_drafts;
-        self.beside = None;
+        self.nothing_proposed();
         if let Some(shapes) = &mut self.shapes {
             shapes.reset();
         }
     }
 
     /// Tokens the sequence emitted, in order: the first one, then each step's. If the lookup
-    /// drafts for them are known, they are compared, whether or not the step ran them.
+    /// drafts for them are known, they are compared, whether or not the step ran them. Without a token
+    /// nothing changes.
     pub fn extend(&mut self, emitted: &[TokenId]) {
+        if emitted.is_empty() {
+            return;
+        }
         self.copies.extend(emitted);
         if let Some(shapes) = &mut self.shapes {
             shapes.learn(emitted);
@@ -319,7 +327,7 @@ impl HybridDrafter {
     /// looked up.
     pub fn propose(&mut self, mtp: Option<MtpBeside>, out: &mut [TokenId]) -> usize {
         self.room = out.len().min(self.cfg.max_drafts);
-        self.proposal = Chain::NONE;
+        (self.proposal, self.beside) = (Chain::NONE, None);
         if self.room == 0 {
             return 0;
         }
@@ -964,5 +972,71 @@ mod tests {
         let mut priors = Priors::default();
         priors.0[0] = f32::NAN;
         assert!(HybridDrafter::new(HybridConfig { priors, ..ok }).is_err());
+    }
+
+    /// Nothing emitted is nothing seen, of the lookup drafts, of the branches and of the MTP drafts in the
+    /// window.
+    #[test]
+    fn a_step_without_a_token_teaches_nothing() {
+        let lookup = LookupConfig { capacity: 1 << 12, ..Default::default() };
+        let costs = StepCosts::of(&StepModel::REFERENCE, Head::Screen);
+        let text = patchwork(5, 1_500);
+        for shape in [Shape::Chain, Shape::Joined, Shape::Tree] {
+            let [mut told, mut plain] = [(); 2].map(|()| HybridDrafter::new(HybridConfig { lookup, costs, shape, ..Default::default() }).unwrap());
+            let (mut a, mut b, mut windows) = (DraftTree::new(0), DraftTree::new(0), 0);
+            for d in [&mut told, &mut plain] {
+                d.begin(&text[..50]);
+            }
+            for at in 50..text.len() {
+                let mtp = [text[at], 41];
+                for (d, t) in [(&mut told, &mut a), (&mut plain, &mut b)] {
+                    d.propose_tree(Some(MtpDrafts { tokens: &mtp, most: 2 }), 7, t);
+                }
+                assert_eq!((a.tokens(), a.parents()), (b.tokens(), b.parents()), "{shape:?} at {at}");
+                windows += usize::from(a.drafts() > 0);
+                told.extend(&[]);
+                for d in [&mut told, &mut plain] {
+                    d.extend(&text[at..=at]);
+                }
+            }
+            assert!(windows > 200, "{shape:?}: {windows}");
+            assert_eq!((told.mtp, told.rescues()), (plain.mtp, plain.rescues()), "{shape:?}");
+            assert_eq!(told.copies().acceptance(), plain.copies().acceptance(), "{shape:?}");
+        }
+    }
+
+    /// The last window of a request has little room, and says nothing of the next one's.
+    #[test]
+    fn a_sequence_does_not_begin_where_the_last_one_ended() {
+        let doc = text(1_000, 300);
+        for forget in [|d: &mut HybridDrafter| d.begin(&text(1_000, 300)), |d: &mut HybridDrafter| d.reset()] {
+            let mut d = drafter();
+            d.begin(&doc);
+            d.extend(&doc[40..80]);
+            assert_eq!((d.propose(MTP, &mut [0; 1]), d.proposal().drafts), (1, 1));
+            forget(&mut d);
+            assert_eq!((d.proposal(), d.room), (&Chain::NONE, 7), "no window was proposed for it yet");
+            d.begin(&doc);
+            // The copy runs, and pays from two drafts on.
+            d.extend(&doc[40..80]);
+            assert_eq!(d.mtp_on_demand(2), 0);
+        }
+    }
+
+    /// The tokens tell of the drafts of the window that was proposed last, and of no other.
+    #[test]
+    fn a_window_that_was_asked_for_again_is_the_one_that_counts() {
+        let lookup = LookupConfig { capacity: 1 << 12, ..Default::default() };
+        let costs = StepCosts { window_ms: std::array::from_fn(|k| 14.2 + 0.1 * k as f64), jump_ms: 0.0, ..Default::default() };
+        let mut d = HybridDrafter::new(HybridConfig { lookup, costs, shape: Shape::Tree, ..Default::default() }).unwrap();
+        d.begin(&[7, 8, 9, 10, 11, 12, 13, 14, 15, 1, 2, 7, 8]);
+        let mut t = DraftTree::new(0);
+        assert_eq!(d.propose_tree(Some(MtpDrafts { tokens: &[30, 31], most: 2 }), 7, &mut t), 7);
+        assert!(t.child_with_token(0, 30).is_some_and(|row| t.sources(row) == Sources::MTP));
+        // The caller has no room for a tree after all: a chain of lookup drafts, or none, runs instead.
+        d.propose(MTP, &mut [0; 7]);
+        let before = d.mtp;
+        d.extend(&[30, 31, 5]);
+        assert_eq!(d.mtp, before, "it held none of the MTP drafts: `observe_mtp` tells of those");
     }
 }

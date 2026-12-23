@@ -227,11 +227,12 @@ impl SuffixAutomaton {
 
     /// The tokens that followed a match, as [`crate::LookupIndex::continuation`] gives them.
     pub fn continuation(&self, m: &LookupMatch, out: &mut [TokenId]) -> usize {
-        if m.source >= self.len as u64 || m.distance == 0 {
+        let period = m.distance.min((self.len as u64).saturating_sub(m.source));
+        if period == 0 {
             return 0;
         }
         for (k, o) in out.iter_mut().enumerate() {
-            *o = self.tokens[(m.source + k as u64 % m.distance) as usize];
+            *o = self.tokens[(m.source + k as u64 % period) as usize];
         }
         out.len()
     }
@@ -353,5 +354,21 @@ mod tests {
         // A token never seen before matches nothing.
         a.push(99).unwrap();
         assert_eq!(a.longest_match(), None);
+    }
+
+    /// A match of another sequence copies from this one's tokens or not at all.
+    #[test]
+    fn a_match_from_elsewhere_copies_nothing_that_is_not_there() {
+        let mut a = SuffixAutomaton::new(8, Occurrence::Newest).unwrap();
+        [1, 2, 3, 4, 5, 1, 2].iter().for_each(|&t| a.push(t).unwrap());
+        let m = a.longest_match().unwrap();
+        assert_eq!((m.source, m.len, m.distance), (2, 2, 5));
+        a.clear();
+        [6, 7, 8, 9].iter().for_each(|&t| a.push(t).unwrap());
+        let mut copy = [0; 7];
+        for distance in [5, 100, u64::MAX] {
+            assert_eq!((a.continuation(&LookupMatch { distance, ..m }, &mut copy), copy), (7, [8, 9, 8, 9, 8, 9, 8]));
+        }
+        assert_eq!(a.continuation(&LookupMatch { source: 4, ..m }, &mut copy), 0);
     }
 }

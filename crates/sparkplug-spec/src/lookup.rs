@@ -514,14 +514,24 @@ impl LookupIndex {
         self.current()
     }
 
+    /// The tokens a copy behind `m` repeats: its distance, or those the sequence has left when tokens were
+    /// taken back since `m` was found. 0 when `m` is of nothing that is held.
+    fn period(&self, m: &LookupMatch) -> u64 {
+        if m.source < self.floor {
+            return 0;
+        }
+        m.distance.min(self.len.saturating_sub(m.source))
+    }
+
     /// The tokens that followed a match: `out[k]` is the draft of depth `k + 1`. A copy that
     /// reaches the end of the sequence continues from its own start, with the match's period.
     pub fn continuation(&self, m: &LookupMatch, out: &mut [TokenId]) -> usize {
-        if m.source < self.floor || m.source >= self.len || m.distance == 0 {
+        let period = self.period(m);
+        if period == 0 {
             return 0;
         }
         for (k, o) in out.iter_mut().enumerate() {
-            *o = self.tok(m.source + k as u64 % m.distance);
+            *o = self.tok(m.source + k as u64 % period);
         }
         out.len()
     }
@@ -536,11 +546,12 @@ impl LookupIndex {
     /// The draft chain of `m`, the longest match since the last push, with the estimated
     /// acceptance of each draft given that the one before it was accepted ([`LookupIndex::draft`]).
     pub fn chain(&self, m: &LookupMatch, out: &mut [(TokenId, f32)]) -> usize {
-        if m.source < self.floor || m.source >= self.len || m.distance == 0 {
+        let period = self.period(m);
+        if period == 0 {
             return 0;
         }
         for (k, o) in out.iter_mut().enumerate() {
-            *o = (self.tok(m.source + k as u64 % m.distance), self.calib.rate(m.len.saturating_add(k as u32)));
+            *o = (self.tok(m.source + k as u64 % period), self.calib.rate(m.len.saturating_add(k as u32)));
         }
         out.len()
     }
@@ -1137,6 +1148,21 @@ mod tests {
             LookupConfig { max_match: 3, ..ok },
         ] {
             assert!(matches!(LookupIndex::new(bad), Err(SpecError::Config(_))), "{bad:?}");
+        }
+    }
+
+    /// A match is of the sequence it was found in. Of one that was cut since, it copies what is left.
+    #[test]
+    fn a_match_from_before_a_truncation_copies_nothing_that_was_taken_back() {
+        let mut ix = index(64, [1, 2, 4, 0]);
+        ix.extend(&[1, 2, 3, 4, 5, 1, 2]);
+        let m = ix.longest_match().unwrap();
+        assert_eq!((m.source, m.len, m.distance), (2, 2, 5));
+        let (mut copy, mut chain) = ([9; 5], [(9, 9.0); 5]);
+        for (len, want) in [(7, &[3, 4, 5, 1, 2][..]), (4, &[3, 4, 3, 4, 3]), (3, &[3; 5]), (2, &[])] {
+            ix.truncate(len).unwrap();
+            assert_eq!((ix.continuation(&m, &mut copy), ix.chain(&m, &mut chain)), (want.len(), want.len()), "{len} tokens left");
+            assert!(copy.starts_with(want) && chain.map(|c| c.0).starts_with(want), "{len} tokens left: {copy:?}");
         }
     }
 }

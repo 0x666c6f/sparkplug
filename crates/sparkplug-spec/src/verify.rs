@@ -26,8 +26,6 @@ use crate::rng::{gumbel, uniform53, uniform_at, weight, STREAM_ACCEPT, STREAM_DR
 use crate::tree::DraftTree;
 use crate::{Position, SpecError, TokenId, MAX_ROWS};
 
-const NONE: u32 = u32::MAX;
-
 /// How a token is drawn from the kept candidates of a row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Draw {
@@ -131,7 +129,9 @@ impl TargetRows for DenseRows<'_> {
     }
 }
 
-/// Candidate lists: row `r` holds `counts[r]` candidates starting at `r × stride`.
+/// Candidate lists: row `r` holds `counts[r]` candidates starting at `r × stride`, at most `stride`. One
+/// that is said to hold more, or that the lists end before, is a row without candidates, which nothing is
+/// sampled from: the rest of it would be the next row's.
 #[derive(Debug, Clone, Copy)]
 pub struct SparseRows<'a> {
     pub ids: &'a [TokenId],
@@ -146,7 +146,10 @@ impl TargetRows for SparseRows<'_> {
     }
     fn row(&self, row: usize) -> Row<'_> {
         let (at, n) = (row * self.stride, self.counts[row] as usize);
-        Row::Sparse { ids: &self.ids[at..at + n], logits: &self.logits[at..at + n] }
+        match (self.ids.get(at..at + n), self.logits.get(at..at + n)) {
+            (Some(ids), Some(logits)) if n <= self.stride => Row::Sparse { ids, logits },
+            _ => Row::Sparse { ids: &[], logits: &[] },
+        }
     }
 }
 
@@ -159,8 +162,9 @@ impl TargetRows for SparseRows<'_> {
 /// does exactly that). Whether a row gets another child may depend on the children it already has,
 /// never on the token that would be drawn: pruning sampled children by their value breaks the rule.
 pub trait DraftDists {
-    /// The distribution the sampled children of `row` were drawn from: distinct token ids and
-    /// their weights (non-negative, any scale). `None`: every child of the row is deterministic.
+    /// The distribution the sampled children of `row` were drawn from: token ids in any order and
+    /// their weights (non-negative, any scale). One that is listed more than once has the sum of its
+    /// weights, as [`sample_children`] draws it. `None`: every child of the row is deterministic.
     fn dist(&self, row: usize) -> Option<(&[TokenId], &[f32])>;
 
     /// How many of the row's first children are deterministic proposals.
@@ -343,23 +347,24 @@ impl Iterator for Checkpoints<'_> {
         let position = self.next;
         let row = o.path[(position - 1 - p) as usize];
         self.next += o.grid as u64;
-        Some(Checkpoint { position, row, ring_entry: (o.rollback.prev_ring_base + 1 + row as u32) % o.ring_entries })
+        Some(Checkpoint { position, row, ring_entry: ring_entry(o.rollback.prev_ring_base, row as usize, o.ring_entries) })
     }
 }
 
 /// The verifier and its scratch.
 #[derive(Debug, Clone)]
 pub struct Verifier {
-    /// Candidates of the row at hand. Once a distribution is asked for: the ones `min_p` keeps,
-    /// sorted by decreasing logit.
+    /// Candidates of the row at hand, without the masked ones. Once a distribution is asked for: the ones
+    /// `min_p` keeps, sorted by decreasing logit.
     c: Vec<(TokenId, f32)>,
-    /// Their weights relative to the best candidate ([`weight`]), before `top_k` and `top_p`.
+    /// Their weights relative to the best candidate ([`weight`]), before `top_k` and `top_p`. Under the
+    /// rejection rule, once those that are kept are in `r`, what the drafter declares for them.
     p: Vec<f64>,
     /// The residual over the kept candidates.
     r: Vec<f64>,
-    /// The declared draft distribution, and where each of its tokens sits among the kept candidates.
+    /// The declared draft distribution as it is listed, and the places in that list by increasing token id.
     d: Vec<f64>,
-    map: Vec<u32>,
+    by_id: Vec<u32>,
     cap: usize,
 }
 
@@ -368,7 +373,14 @@ impl Verifier {
     /// rows) and declared distributions of up to as many tokens.
     pub fn new(max_candidates: usize) -> Self {
         let n = max_candidates.max(1);
-        Verifier { c: Vec::with_capacity(n), p: Vec::with_capacity(n), r: Vec::with_capacity(n), d: Vec::with_capacity(n), map: Vec::with_capacity(n), cap: n }
+        Verifier {
+            c: Vec::with_capacity(n),
+            p: Vec::with_capacity(n),
+            r: Vec::with_capacity(n),
+            d: Vec::with_capacity(n),
+            by_id: Vec::with_capacity(n),
+            cap: n,
+        }
     }
 
     pub fn memory_bytes(&self) -> usize {
@@ -469,11 +481,14 @@ impl Verifier {
     /// the candidates `min_p`, `top_k` and `top_p` keep of the drafter's own row, each with its
     /// probability among those. Given the trunk's row, the first is the token [`Draw::GumbelMax`]
     /// samples there whatever the truncation, where `gumbel_top_k` ranks the whole row and can
-    /// propose a token the sampler does not keep. Temperature 0: the largest logits.
+    /// propose a token the sampler does not keep. Temperature 0: the largest logits, masked tokens not
+    /// among them. A row that cannot be sampled from has no drafts, and is an error as it is there.
     pub fn coupled_drafts(&mut self, row: Row<'_>, params: &SamplingParams, position: Position, out: &mut [(TokenId, f32)]) -> Result<usize, SpecError> {
         params.validate()?;
         if params.temperature == 0.0 {
-            return Ok(gumbel_top_k(row, 0.0, params.seed, position, out));
+            // The masked ones come last.
+            let n = out.len().min(self.unmasked(row)?);
+            return Ok(gumbel_top_k(row, 0.0, params.seed, position, &mut out[..n]));
         }
         self.load(row)?;
         let (keep, z2) = self.distribution(params);
@@ -501,32 +516,39 @@ impl Verifier {
 
     fn load(&mut self, row: Row<'_>) -> Result<(), SpecError> {
         self.c.clear();
+        let unmasked = self.unmasked(row)?;
+        match row {
+            Row::Dense(logits) => self.c.extend(logits.iter().enumerate().map(|(i, &l)| (i as TokenId, l))),
+            Row::Sparse { ids, logits } => self.c.extend(ids.iter().copied().zip(logits.iter().copied())),
+        }
+        if unmasked < self.c.len() {
+            self.c.retain(|c| c.1 > f32::NEG_INFINITY);
+        }
+        Ok(())
+    }
+
+    /// How many candidates of `row` are not masked. A row that cannot be sampled from is an error.
+    fn unmasked(&self, row: Row<'_>) -> Result<usize, SpecError> {
         if row.is_empty() {
             return Err(SpecError::Rows("a row without candidates"));
         }
         if row.len() > self.cap {
             return Err(SpecError::Capacity("a row has more candidates than the verifier was built for"));
         }
-        match row {
-            Row::Dense(logits) => self.c.extend(logits.iter().enumerate().map(|(i, &l)| (i as TokenId, l))),
-            Row::Sparse { ids, logits } => {
-                if ids.len() != logits.len() {
-                    return Err(SpecError::Rows("candidate ids and logits differ in number"));
-                }
-                self.c.extend(ids.iter().copied().zip(logits.iter().copied()));
-            }
+        let logits = match row {
+            Row::Dense(logits) => logits,
+            Row::Sparse { ids, logits } if ids.len() == logits.len() => logits,
+            Row::Sparse { .. } => return Err(SpecError::Rows("candidate ids and logits differ in number")),
+        };
+        // Counted to the end: a loop that can stop early looks at one logit at a time. Not a number is not less
+        // than anything.
+        if logits.iter().filter(|l| **l < f32::INFINITY).count() < logits.len() {
+            return Err(SpecError::Rows("a logit is neither finite nor −∞"));
         }
-        let mut best = f32::NEG_INFINITY;
-        for &(_, l) in &self.c {
-            if l.is_nan() || l == f32::INFINITY {
-                return Err(SpecError::Rows("a logit is neither finite nor −∞"));
-            }
-            best = best.max(l);
+        match logits.iter().filter(|l| **l > f32::NEG_INFINITY).count() {
+            0 => Err(SpecError::Rows("every candidate of a row is masked")),
+            n => Ok(n),
         }
-        if best == f32::NEG_INFINITY {
-            return Err(SpecError::Rows("every candidate of a row is masked"));
-        }
-        Ok(())
     }
 
     /// The greedy pick of the loaded candidates: the largest logit, ties to the lower id.
@@ -549,9 +571,10 @@ impl Verifier {
     /// candidates whose [`weight`] is at least `min_p` (the best one's is 1), which are sorted by
     /// decreasing logit (ties to the lower id) with their weights in `p`; then `top_k` keeps the
     /// first k, and `top_p` the shortest prefix whose share of the weight still kept reaches
-    /// `top_p`. Where the best logit over the temperature overflows there are no weights, and the best
-    /// candidate is all that is kept, as `RowSampler` there has it. Returns how many candidates are
-    /// kept and their total weight.
+    /// `top_p`. A candidate without a weight, masked or too far behind the best one, is never drawn
+    /// there and not kept here. Where the best logit over the temperature overflows there are no weights,
+    /// and the best candidate is all that is kept, as `RowSampler` there has it. Returns how many
+    /// candidates are kept and their total weight.
     fn distribution(&mut self, params: &SamplingParams) -> (usize, f64) {
         let t = params.temperature;
         let best = self.best();
@@ -571,7 +594,7 @@ impl Verifier {
         self.c.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal).then(a.0.cmp(&b.0)));
         self.p.clear();
         self.p.extend(self.c.iter().map(|&(_, l)| weight(l, t, m)));
-        let mut keep = self.p.len();
+        let mut keep = self.p.partition_point(|&w| w > 0.0);
         if params.top_k > 0 {
             keep = keep.min(params.top_k as usize);
         }
@@ -635,29 +658,33 @@ impl Verifier {
         self.r.extend(self.p[..keep].iter().map(|&v| v / z2));
         let declared = dists.dist(row);
         let deterministic = if declared.is_some() { dists.deterministic(row) } else { usize::MAX };
+        let (ids, weights) = declared.unwrap_or_default();
         self.d.clear();
-        self.map.clear();
-        if let Some((ids, weights)) = declared {
+        self.by_id.clear();
+        if declared.is_some() {
             if ids.len() != weights.len() {
                 return Err(SpecError::Draft("draft ids and weights differ in number"));
             }
             if ids.len() > self.cap {
                 return Err(SpecError::Capacity("a declared distribution has more tokens than the verifier was built for"));
             }
-            let mut total = 0.0f64;
-            for (&id, &w) in ids.iter().zip(weights) {
-                if !(w >= 0.0 && w.is_finite()) {
-                    return Err(SpecError::Draft("a draft weight is negative or not finite"));
-                }
-                total += w as f64;
-                self.d.push(w as f64);
-                self.map.push(self.c[..keep].iter().position(|c| c.0 == id).map_or(NONE, |i| i as u32));
+            if !weights.iter().all(|w| *w >= 0.0 && w.is_finite()) {
+                return Err(SpecError::Draft("a draft weight is negative or not finite"));
             }
-            if total <= 0.0 {
+            self.d.extend(weights.iter().map(|&w| w as f64));
+            let all = total(&self.d);
+            if all <= 0.0 {
                 return Err(SpecError::Draft("a declared distribution has no mass"));
             }
             for v in &mut self.d {
-                *v /= total;
+                *v /= all;
+            }
+            // Both sides can be a whole vocabulary: the kept candidates are looked up in the declared tokens,
+            // and not every one compared with every other.
+            self.by_id.extend(0..ids.len() as u32);
+            self.by_id.sort_unstable_by_key(|&j| ids[j as usize]);
+            for (q, c) in self.p.iter_mut().zip(&self.c[..keep]) {
+                *q = places(&self.by_id, ids, c.0).iter().map(|&j| self.d[j as usize]).sum();
             }
         }
         for (rank, child) in tree.children(row).enumerate() {
@@ -665,10 +692,10 @@ impl Verifier {
             let at = self.c[..keep].iter().position(|c| c.0 == token);
             let target = at.map_or(0.0, |i| self.r[i]);
             let u = uniform53(params.seed, position, STREAM_ACCEPT, rank as u32);
-            let in_draft = declared.and_then(|(ids, _)| ids.iter().position(|&t| t == token));
+            let in_draft = places(&self.by_id, ids, token);
             let sampled = rank >= deterministic;
             let accept = if sampled {
-                let q = in_draft.map_or(0.0, |j| self.d[j]);
+                let q: f64 = in_draft.iter().map(|&j| self.d[j as usize]).sum();
                 if q <= 0.0 {
                     return Err(SpecError::Draft("a sampled child has no probability under its declared distribution"));
                 }
@@ -681,35 +708,32 @@ impl Verifier {
             }
             // Rejected: what is left of the target once the proposal has had its share.
             if sampled {
-                for (j, &i) in self.map.iter().enumerate() {
-                    if i != NONE {
-                        self.r[i as usize] = (self.r[i as usize] - self.d[j]).max(0.0);
-                    }
+                for (r, &q) in self.r.iter_mut().zip(&self.p) {
+                    *r = (*r - q).max(0.0);
                 }
             } else if let Some(i) = at {
                 self.r[i] = 0.0;
             }
-            let mut total = 0.0f64;
-            for &v in &self.r {
-                total += v;
-            }
-            if total <= 0.0 {
+            let left = total(&self.r);
+            if left <= 0.0 {
                 // Only rounding leads here: a rejection means the target had mass elsewhere. The child is
                 // emitted after all, or the best candidate where the target has nothing for the child.
                 return Ok(if target > 0.0 { (token, Some(child)) } else { (self.c[0].0, None) });
             }
             for v in &mut self.r {
-                *v /= total;
+                *v /= left;
             }
             // The token leaves the draft distribution: later children are drawn without it.
-            if let Some(j) = in_draft {
-                self.d[j] = 0.0;
-                let mut left = 0.0f64;
-                for &v in &self.d {
-                    left += v;
+            if !in_draft.is_empty() {
+                for &j in in_draft {
+                    self.d[j as usize] = 0.0;
                 }
+                if let Some(i) = at {
+                    self.p[i] = 0.0;
+                }
+                let left = total(&self.d);
                 if left > 0.0 {
-                    for v in &mut self.d {
+                    for v in self.d.iter_mut().chain(&mut self.p[..keep]) {
                         *v /= left;
                     }
                 }
@@ -731,6 +755,13 @@ impl Verifier {
     }
 }
 
+/// The places of `token` in `ids`, whose places by increasing id are `by_id`: one, or none, or as many as
+/// the token is listed times.
+fn places<'a>(by_id: &'a [u32], ids: &[TokenId], token: TokenId) -> &'a [u32] {
+    let from = &by_id[by_id.partition_point(|&j| ids[j as usize] < token)..];
+    &from[..from.iter().take_while(|&&j| ids[j as usize] == token).count()]
+}
+
 fn check(tree: &DraftTree, input: &VerifyInput<'_>) -> Result<(), SpecError> {
     input.params.validate()?;
     if input.max_emit == 0 {
@@ -744,6 +775,12 @@ fn check(tree: &DraftTree, input: &VerifyInput<'_>) -> Result<(), SpecError> {
         return Err(SpecError::Ring("the ring base is outside the ring"));
     }
     Ok(())
+}
+
+/// The entry of a state ring of `entries` that row `row` of a step writes when `base` holds the state
+/// before it. In 64 bits, where the sum has room for any ring.
+fn ring_entry(base: u32, row: usize, entries: u32) -> u32 {
+    ((base as u64 + 1 + row as u64) % entries as u64) as u32
 }
 
 /// The walk every rule shares. `step(row, position)` returns the token emitted after `row` (the
@@ -794,7 +831,7 @@ fn walk(
     let rollback = Rollback {
         position: s.position + n_emit as u64,
         context_len: s.position + n_emit as u64,
-        ring_base: (s.ring_base + 1 + row as u32) % s.ring_entries,
+        ring_base: ring_entry(s.ring_base, row, s.ring_entries),
         commit_row: row as u8,
         prev_position: s.position,
         prev_ring_base: s.ring_base,
@@ -815,30 +852,37 @@ fn walk(
 /// Temperature 0, or one so small that logits overflow: the largest logits, with their probabilities
 /// at temperature 1.
 ///
-/// The whole row is ranked. A sampler with `min_p`, `top_k` or `top_p` draws among the candidates
-/// it keeps, and a draft outside them is never accepted: [`Verifier::coupled_drafts`] ranks only
-/// what the truncation keeps of the drafter's row.
+/// The whole row is ranked: masked tokens come last, with probability 0. A sampler with `min_p`,
+/// `top_k` or `top_p` draws among the candidates it keeps, and a draft outside them is never accepted:
+/// [`Verifier::coupled_drafts`] ranks only what the truncation keeps of the drafter's row, and refuses a
+/// row that is broken. Here a logit that is no number or `+∞` is left out, and a row with nothing but such
+/// and masked ones has no drafts.
 pub fn gumbel_top_k(row: Row<'_>, temperature: f32, seed: u64, position: Position, out: &mut [(TokenId, f32)]) -> usize {
-    let n = out.len().min(row.len()).min(MAX_ROWS);
-    if n == 0 {
+    match row {
+        Row::Dense(logits) => perturbed_top_k(logits.iter().enumerate().map(|(i, &l)| (i as TokenId, l)), temperature, seed, position, out),
+        Row::Sparse { ids, logits } => perturbed_top_k(ids.iter().copied().zip(logits.iter().copied()), temperature, seed, position, out),
+    }
+}
+
+/// [`gumbel_top_k`] over the candidates of a row, compiled for each kind of row: whole vocabularies are ranked.
+fn perturbed_top_k(row: impl Iterator<Item = (TokenId, f32)> + Clone, temperature: f32, seed: u64, position: Position, out: &mut [(TokenId, f32)]) -> usize {
+    let n = out.len().min(MAX_ROWS);
+    // What is no logit does not count, and not a number is not less than anything. Masked and not skipped here,
+    // because a pass without a branch is many times faster.
+    let top = row.clone().map(|c| if c.1 < f32::INFINITY { c.1 } else { f32::NEG_INFINITY }).fold(f32::NEG_INFINITY, f32::max);
+    if n == 0 || top == f32::NEG_INFINITY {
         return 0;
     }
-    let at = |i: usize| match row {
-        Row::Dense(l) => (i as TokenId, l[i]),
-        Row::Sparse { ids, logits } => (ids[i], logits[i]),
-    };
-    let top = (0..row.len()).fold(f32::NEG_INFINITY, |top, i| top.max(at(i).1));
+    let candidates = row.filter(|c| c.1 < f32::INFINITY);
+    // Over the largest number all logits are as good as the same, and a masked one is still −∞.
+    let temperature = if temperature == f32::INFINITY { f32::MAX } else { temperature };
     // A temperature so small that logits overflow leaves the sampler nothing but the best one, as 0 does.
     let temperature = if (top / temperature).is_finite() { temperature } else { 0.0 };
     let scale = if temperature > 0.0 { temperature } else { 1.0 };
     let mut keys = [f64::NEG_INFINITY; MAX_ROWS];
     let mut picks: [(TokenId, f32); MAX_ROWS] = [(0, 0.0); MAX_ROWS];
     let mut held = 0usize;
-    for i in 0..row.len() {
-        let (id, logit) = at(i);
-        if logit.is_nan() {
-            continue;
-        }
+    for (id, logit) in candidates.clone() {
         let key = if temperature > 0.0 { (logit / scale) as f64 + gumbel(seed, position, id) } else { logit as f64 };
         // Insertion into the best `n` so far; ties keep the lower token id first.
         let mut j = held;
@@ -855,11 +899,8 @@ pub fn gumbel_top_k(row: Row<'_>, temperature: f32, seed: u64, position: Positio
     }
     let m = top / scale;
     let mut z = 0.0f64;
-    for i in 0..row.len() {
-        let logit = at(i).1;
-        if !logit.is_nan() {
-            z += ((logit / scale - m) as f64).exp();
-        }
+    for (_, logit) in candidates {
+        z += ((logit / scale - m) as f64).exp();
     }
     for (o, &(id, logit)) in out.iter_mut().zip(&picks[..held]) {
         *o = (id, (((logit / scale - m) as f64).exp() / z) as f32);
@@ -1231,5 +1272,109 @@ mod tests {
         let equality = v.verify(&tree, &rows, &input(SamplingParams::greedy())).unwrap();
         assert_eq!(residual, equality);
         assert_eq!((residual.emitted(), residual.path()), (&[4, 6][..], &[0, 2][..]));
+    }
+
+    /// A grammar leaves a few tokens of a vocabulary, and a cold sampler has no weight for those far behind the
+    /// best. Neither is a candidate: the kept list has no room for them, and a draft of one is a row for nothing.
+    #[test]
+    fn a_candidate_without_a_weight_is_not_kept() {
+        let masked = f32::NEG_INFINITY;
+        let mut v = Verifier::new(6);
+        // At temperature 1 `e^-800` is 0 in double precision, too.
+        let row = Row::Dense(&[masked, 2.0, masked, 1.0, -800.0, masked]);
+        for (top_k, top_p, min_p) in [(0, 1.0f32, 0.0f32), (5, 1.0, 0.0), (0, 1.0 - f32::EPSILON, 0.0), (0, 1.0, 1e-30)] {
+            for draw in [Draw::InverseCdf, Draw::GumbelMax] {
+                let params = SamplingParams { temperature: 1.0, top_k, top_p, min_p, seed: 5, draw };
+                let (mut ids, mut probs, mut drafts) = ([9; 2], [9.0; 2], [(9, 9.0); 4]);
+                assert_eq!(v.kept_distribution(row, &params, &mut ids, &mut probs), Ok(2), "{params:?}");
+                assert_eq!(ids, [1, 3]);
+                assert!((probs[0] - 1.0 / (1.0 + (-1.0f64).exp())).abs() < 1e-12 && (probs[0] + probs[1] - 1.0).abs() < 1e-12, "{probs:?}");
+                assert_eq!(v.coupled_drafts(row, &params, 6, &mut drafts), Ok(2), "{params:?}");
+                assert!(drafts[..2].iter().all(|&(id, p)| (id == 1 || id == 3) && p > 0.0) && drafts[2] == (9, 9.0), "{drafts:?}");
+            }
+        }
+        // Nor at temperature 0, whose drafts are the largest logits.
+        let mut drafts = [(9, 9.0); 6];
+        assert_eq!(v.coupled_drafts(row, &SamplingParams::greedy(), 6, &mut drafts), Ok(3));
+        assert_eq!(drafts.map(|d| d.0), [1, 3, 4, 9, 9, 9]);
+    }
+
+    /// The verifier refuses a row with a logit that is no number or `+∞`, and one that is masked whole. A
+    /// drafter's row that is broken is refused where there is an error to return, at every temperature.
+    #[test]
+    fn a_broken_row_has_no_coupled_drafts() {
+        let mut v = Verifier::new(4);
+        for (logits, what) in [([0.0, f32::NAN, 1.0, 2.0], "NaN"), ([0.0, f32::INFINITY, 1.0, 2.0], "+∞"), ([f32::NEG_INFINITY; 4], "all masked")] {
+            for temperature in [0.0, 1e-39, 0.7] {
+                let (params, mut drafts) = (SamplingParams::sampled(temperature, 3), [(9, 9.0); 4]);
+                assert!(matches!(v.sample_row(Row::Dense(&logits), &params, 6), Err(SpecError::Rows(_))), "{what}");
+                assert!(matches!(v.coupled_drafts(Row::Dense(&logits), &params, 6, &mut drafts), Err(SpecError::Rows(_))), "{what} at {temperature}");
+            }
+        }
+    }
+
+    /// `gumbel_top_k` has no error to return: it leaves out what is no logit and says of all it proposes how
+    /// probable it is among the rest.
+    #[test]
+    fn whatever_a_row_holds_its_perturbed_candidates_have_probabilities() {
+        let masked = f32::NEG_INFINITY;
+        let of = |logits: &[f32], temperature, position| {
+            let mut out = [(9, 9.0); 5];
+            let n = gumbel_top_k(Row::Dense(logits), temperature, 3, position, &mut out);
+            out[..n].to_vec()
+        };
+        let (nan, inf) = (f32::NAN, f32::INFINITY);
+        for temperature in [0.0, 1e-39, 0.7, 1.0, f32::MAX, inf, nan, -1.0] {
+            assert_eq!(of(&[masked; 4], temperature, 6), [], "nothing is left to propose at {temperature}");
+            assert_eq!(of(&[nan, inf], temperature, 6), [], "nor of what is no logit");
+            for position in 0..50 {
+                // Broken candidates do not move the others.
+                let sound = of(&[masked, 1.0, masked, 2.0, 0.5], temperature, position);
+                assert_eq!(of(&[nan, 1.0, inf, 2.0, 0.5], temperature, position)[..], sound[..3], "at {temperature}");
+                let ids: Vec<TokenId> = sound.iter().map(|d| d.0).collect();
+                assert!(sound.len() == 5 && ids[..3].iter().all(|id| [1, 3, 4].contains(id)), "a masked token comes last at {temperature}: {sound:?}");
+                assert!(sound[..3].iter().all(|d| d.1 > 0.0) && sound[3..].iter().all(|d| d.1 == 0.0), "at {temperature}: {sound:?}");
+                assert!((sound.iter().map(|d| d.1).sum::<f32>() - 1.0).abs() < 1e-6, "at {temperature}: {sound:?}");
+            }
+        }
+        // Nor is a candidate without an id, or without a logit, one to propose.
+        for (ids, logits) in [(&[5, 6][..], &[0.0][..]), (&[5], &[0.0, 1.0])] {
+            assert_eq!(gumbel_top_k(Row::Sparse { ids, logits }, 0.7, 3, 6, &mut [(9, 9.0); 5]), 1);
+        }
+        // Over an infinite temperature all logits are the same, and every token comes first as often.
+        let mut first = [0u64; 5];
+        (0..30_000).for_each(|position| first[of(&[masked, 1.0, masked, 2.0, 0.5], inf, position)[0].0 as usize] += 1);
+        let fit = crate::stats::fit(&first, &[0.0, 1.0 / 3.0, 0.0, 1.0 / 3.0, 1.0 / 3.0], 5.0);
+        assert!(fit.p > 1e-3, "{first:?}: {fit:?}");
+    }
+
+    /// More candidates than a row has room for would be those of the next row.
+    #[test]
+    fn a_row_never_reads_the_candidates_of_the_next_one() {
+        let counts = [2u32, 4, 3];
+        let rows = SparseRows { ids: &[5, 6, 0, 7, 8, 9, 1, 2, 3], logits: &[0.0, 1.0, 0.0, 2.0, 0.0, 0.0, 9.0, 0.0, 0.0], counts: &counts, stride: 3 };
+        assert_eq!([0, 1, 2].map(|r| rows.row(r).len()), [2, 0, 3]);
+        let mut v = Verifier::new(8);
+        assert!(matches!(v.verify(&DraftTree::chain(1, &[6]).unwrap(), &rows, &input(SamplingParams::greedy())), Err(SpecError::Rows(_))));
+        // Nor does a list that ends early hold the rest of its last row, whichever of the two it is.
+        for (ids, logits) in [(4, 4), (4, 6), (6, 4), (0, 6), (6, 2)] {
+            let short = SparseRows { ids: &[5, 6, 0, 7, 8, 9][..ids], logits: &[0.0; 6][..logits], counts: &[3, 3], stride: 3 };
+            assert_eq!([0, 1].map(|r| short.row(r).len()), [if ids.min(logits) < 3 { 0 } else { 3 }, 0], "{ids} ids, {logits} logits");
+            assert_eq!(gumbel_top_k(short.row(1), 1.0, 0, 0, &mut [(0, 0.0); 3]), 0);
+        }
+    }
+
+    /// The entries of a ring as long as its index goes are still counted right.
+    #[test]
+    fn the_ring_wraps_at_any_size() {
+        let tree = DraftTree::chain(9, &[3, 4, 5]).unwrap();
+        let data = rows_with_argmax(&[3, 4, 5, 1], 10);
+        let mut v = Verifier::new(10);
+        for ring_entries in [5, 8, u32::MAX] {
+            let state = StepState { position: 6, ring_base: ring_entries - 1, ring_entries, checkpoint_grid: 2 };
+            let out = v.verify(&tree, &DenseRows { data: &data, vocab: 10 }, &VerifyInput { state, ..input(SamplingParams::greedy()) }).unwrap();
+            assert_eq!((out.path(), out.rollback.ring_base), (&[0, 1, 2, 3][..], 3), "row r writes entry r of {ring_entries}");
+            assert_eq!(out.checkpoints().map(|c| (c.position, c.ring_entry)).collect::<Vec<_>>(), [(8, 1), (10, 3)]);
+        }
     }
 }

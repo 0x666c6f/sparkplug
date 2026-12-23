@@ -69,6 +69,14 @@ impl DraftDists for Declared {
     }
 }
 
+struct Listed<'a>(&'a [TokenId], &'a [f32]);
+
+impl DraftDists for Listed<'_> {
+    fn dist(&self, _: usize) -> Option<(&[TokenId], &[f32])> {
+        Some((self.0, self.1))
+    }
+}
+
 fn fresh_index(prompt: &[TokenId]) -> LookupIndex {
     let mut ix = LookupIndex::new(LookupConfig::default()).unwrap();
     ix.extend(prompt);
@@ -339,6 +347,21 @@ fn main() {
             emitted = 0;
         }
     }
+    // The same chain under a grammar that leaves one candidate in ten.
+    let (ids, mut logits, counts) = candidate_rows(8, 512, 5);
+    logits.iter_mut().enumerate().filter(|(i, _)| i % 512 % 10 != 3).for_each(|(_, l)| *l = f32::NEG_INFINITY);
+    let rows = SparseRows { ids: &ids, logits: &logits, counts: &counts, stride: 512 };
+    let mut verifier = Verifier::new(512);
+    bench(
+        "verify: 8-row chain, 52 of 512 candidates unmasked, T = 0.8",
+        2_000,
+        || (),
+        |_, i| {
+            let params = SamplingParams { top_p: 0.95, ..SamplingParams::sampled(0.8, i) };
+            let input = VerifyInput { params, rule: Rule::Equality, stop_ids: &[2], max_emit: 8, live: u64::MAX, state };
+            black_box(verifier.verify(&chain8, &rows, &input).unwrap().n_emit());
+        },
+    );
     // The rejection rule over three children drawn from a declared distribution.
     let (ids, logits, counts) = candidate_rows(4, 40, 6);
     let rows = SparseRows { ids: &ids, logits: &logits, counts: &counts, stride: 40 };
@@ -364,6 +387,27 @@ fn main() {
             }
             let input =
                 VerifyInput { params: SamplingParams::sampled(0.8, i), rule: Rule::Residual(&declared), stop_ids: &[], max_emit: 8, live: u64::MAX, state };
+            black_box(verifier.verify(&fan, &rows, &input).unwrap().n_emit());
+        },
+    );
+    // The same where the drafter declares as many tokens as the row has candidates.
+    let (ids, logits, counts) = candidate_rows(4, 512, 6);
+    let rows = SparseRows { ids: &ids, logits: &logits, counts: &counts, stride: 512 };
+    let weights: Vec<f32> = logits[..512].iter().map(|l| (l * 0.5).exp()).collect();
+    let listed = Listed(&ids[..512], &weights);
+    let mut verifier = Verifier::new(512);
+    bench(
+        "verify: draw 3 children and reject, 512 declared",
+        2_000,
+        || (),
+        |_, i| {
+            let drawn = sample_children(listed.0, listed.1, &[], i, 5_001, &mut kids);
+            fan.reset(3);
+            for &t in &kids[..drawn] {
+                fan.push(0, t, 0.3, Sources::MTP).unwrap();
+            }
+            let input =
+                VerifyInput { params: SamplingParams::sampled(0.8, i), rule: Rule::Residual(&listed), stop_ids: &[], max_emit: 1, live: u64::MAX, state };
             black_box(verifier.verify(&fan, &rows, &input).unwrap().n_emit());
         },
     );
