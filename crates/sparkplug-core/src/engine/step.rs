@@ -1237,6 +1237,7 @@ impl Runner {
         tokens[..path.tokens.len()].copy_from_slice(&path.tokens);
         if path.redrawn > 0 {
             sh.stat(|s| s.redrawn += path.redrawn);
+            sh.tel.redrawn(path.redrawn);
         }
     }
 

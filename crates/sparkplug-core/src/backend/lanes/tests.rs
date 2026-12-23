@@ -340,3 +340,62 @@ fn lanes_overlap_on_a_device_and_not_on_the_reference() {
     caps.is_reference = false;
     assert!(Paper { caps: &caps, calls: vec![] }.lanes_overlap());
 }
+
+/// Two lanes that each write the same 128 bytes at `y` with K03.
+fn both_write(y: Dev) -> Fork {
+    let write = linear(1, (D, D), apart("xa"), y, SPK_EPI_NONE);
+    Fork { side: vec![write], origin: vec![write] }
+}
+
+/// What 64 bits make of bytes that end beyond the last address when the sum wraps, as it does in a build
+/// without overflow checks: a range that ends before it starts, and overlaps nothing, itself included.
+#[test]
+fn a_range_whose_end_wrapped_overlaps_nothing() {
+    let (at, bytes) = (Dev::MAX - 63, 128u64);
+    let wrapped = Range { res: MEMORY, start: at, end: at.wrapping_add(bytes) };
+    assert_eq!(wrapped.end, 64);
+    assert!(!wrapped.overlaps(&wrapped));
+    assert!(!wrapped.overlaps(&Range { res: MEMORY, start: at, end: Dev::MAX }));
+}
+
+/// The same write lower down is the race it is; where its end does not fit 64 bits, the call is one of
+/// which the gate knows nothing.
+#[test]
+fn lanes_that_write_the_same_bytes_beyond_the_last_address_are_refused() {
+    assert!(matches!(both_write(apart("gdp_o")).check(), Err(Refused::Unsafe(_))));
+    assert_eq!(both_write(Dev::MAX - 63).check(), Err(Refused::Unknown("K03")));
+    // A size that does not fit 64 bits: 2 · (2³² − 1)² bytes.
+    let huge = linear(u32::MAX, (u32::MAX, D), apart("xa"), apart("gdp_o"), SPK_EPI_NONE);
+    assert_eq!(Fork { side: vec![huge], origin: vec![huge] }.check(), Err(Refused::Unknown("K03")));
+    // Routes that do not fit the 32 bits a groups table is laid out in.
+    let router = SpkRouterArgs { gate: matrix(EXPERTS, D), groups: apart("groups"), rows: 1 << 16, top_k: 1 << 16, ..Default::default() };
+    let routed = OwnedCall::RouterTopk(router);
+    assert_eq!(Fork { side: vec![routed], origin: vec![routed] }.check(), Err(Refused::Unknown("K05")));
+}
+
+/// 2¹⁶ heads of 2¹⁶ are 2³³ bytes of output, not the none that their product is in 32 bits.
+#[test]
+fn a_size_beyond_32_bits_is_still_the_size_of_what_a_lane_writes() {
+    let attend = OwnedCall::SmqaAttend(SpkSmqaArgs { out: apart("gdp_o"), rows: 1, heads: 1 << 16, head_dim: 1 << 16, ..Default::default() });
+    let fork = Fork { side: vec![attend], origin: vec![attend] };
+    let (from, to) = (apart("gdp_o"), apart("gdp_o") + (1 << 33));
+    assert_eq!(
+        fork.check().unwrap_err().to_string(),
+        format!("the origin's K12 writes memory [{from:#x}, {to:#x}), which the side's K12 writes, and nothing orders the two")
+    );
+}
+
+/// A fork that races in 64 places is refused in [`SAID`] sentences and a count.
+#[test]
+fn a_fork_that_races_everywhere_is_refused_in_few_words() {
+    let write = linear(1, (D, D), apart("xa"), apart("gdp_o"), SPK_EPI_NONE);
+    for each in [1, 4, 8] {
+        let fork = Fork { side: vec![write; each], origin: vec![write; each] };
+        let Err(Refused::Unsafe(found)) = fork.check() else { panic!("{each} writes a lane") };
+        assert_eq!(validate(&fork.lower().unwrap()).found(), each * each);
+        assert_eq!(found.len(), (each * each).min(SAID + 1));
+        assert!(found[..found.len().min(SAID)].iter().all(|f| f.ends_with("nothing orders the two")), "{found:?}");
+        let last = if each == 8 { "and 48 more" } else { found[0].as_str() };
+        assert_eq!(found.last().unwrap(), last);
+    }
+}

@@ -28,55 +28,95 @@ pub const MEMORY: ResId = 0;
 /// its own, at addresses that only the device reads.
 pub const STATE: ResId = 1;
 
+/// A count of bytes, in a width that no product of a call's arguments leaves: three of 32 bits and a small
+/// factor, or two of 64.
+type Bytes = u128;
+
 /// The byte ranges of one launch.
-struct Touches(Node);
+struct Touches {
+    node: Node,
+    /// Some of its bytes would lie beyond the last address. In 64 bits their end wraps to a low address, and
+    /// a range that ends before it starts overlaps nothing, itself included.
+    beyond: bool,
+}
 
 impl Touches {
-    /// A null argument is one the launch does without.
-    fn span(at: Dev, bytes: u64) -> Option<Range> {
-        (at != 0 && bytes != 0).then(|| Range { res: MEMORY, start: at, end: at + bytes })
+    /// The `bytes` that begin `skip` bytes behind `at`. A null argument is one the launch does without.
+    fn span(&mut self, at: Dev, skip: Bytes, bytes: Bytes) -> Option<Range> {
+        if at == 0 || bytes == 0 {
+            return None;
+        }
+        let behind = |from: Dev, n: Bytes| from.checked_add(u64::try_from(n).ok()?);
+        let range = behind(at, skip).and_then(|start| Some(Range { res: MEMORY, start, end: behind(start, bytes)? }));
+        self.beyond |= range.is_none();
+        range
     }
-    fn read(&mut self, at: Dev, bytes: u64) {
-        self.0.reads.extend(Self::span(at, bytes));
+    fn read(&mut self, at: Dev, bytes: Bytes) {
+        self.read_at(at, 0, bytes);
     }
-    fn write(&mut self, at: Dev, bytes: u64) {
-        self.0.writes.extend(Self::span(at, bytes));
+    fn read_at(&mut self, at: Dev, skip: Bytes, bytes: Bytes) {
+        let range = self.span(at, skip, bytes);
+        self.node.reads.extend(range);
     }
-    fn update(&mut self, at: Dev, bytes: u64) {
-        self.read(at, bytes);
-        self.write(at, bytes);
+    fn write(&mut self, at: Dev, bytes: Bytes) {
+        let range = self.span(at, 0, bytes);
+        self.node.writes.extend(range);
     }
-    /// One field of the control block of each entry.
+    /// One field of the control block of each entry, read and written.
     fn update_field(&mut self, ctl: Dev, entries: u32, offset: usize) {
         if ctl != 0 {
-            (0..entries as u64).for_each(|b| self.update(ctl + b * SpkStepCtl::BYTES as u64 + offset as u64, 4));
+            for field in (0..entries as Bytes).map(|b| b * SpkStepCtl::BYTES as Bytes + offset as Bytes) {
+                let range = self.span(ctl, field, 4);
+                self.node.reads.extend(range);
+                self.node.writes.extend(range);
+            }
         }
     }
     /// The control block of each entry, for the kernels that may read any of it but the count of active
     /// routes: K05 may be adding to that on the other lane.
     fn read_controls(&mut self, ctl: Dev, entries: u32) {
-        let count = offset_of!(SpkStepCtl, active_routes) as u64;
+        let count = offset_of!(SpkStepCtl, active_routes) as Bytes;
         if ctl != 0 {
-            for at in (0..entries as u64).map(|b| ctl + b * SpkStepCtl::BYTES as u64) {
-                self.read(at, count);
-                self.read(at + count + 4, SpkStepCtl::BYTES as u64 - count - 4);
+            for at in (0..entries as Bytes).map(|b| b * SpkStepCtl::BYTES as Bytes) {
+                self.read_at(ctl, at, count);
+                self.read_at(ctl, at + count + 4, SpkStepCtl::BYTES as Bytes - count - 4);
             }
         }
     }
     /// The slot record of each entry, and the state behind it.
     fn state(&mut self, slot: Dev, entries: u32, writes: bool) {
-        self.read(slot, entries as u64 * SpkSlotView::BYTES as u64);
+        self.read(slot, entries as Bytes * SpkSlotView::BYTES as Bytes);
         let all = Range { res: STATE, start: 0, end: Dev::MAX };
-        self.0.reads.push(all);
+        self.node.reads.push(all);
         if writes {
-            self.0.writes.push(all);
+            self.node.writes.push(all);
         }
     }
 }
 
+/// The bytes of the groups table of `rows × top_k` routes over `experts`, if its counts fit the 32 bits that
+/// [`GroupsLayout`] has for them.
+fn groups_bytes(experts: u32, rows: u32, top_k: u32) -> Option<Bytes> {
+    experts.checked_mul(32)?.checked_add(rows.checked_mul(top_k)?)?;
+    Some(GroupsLayout::new(experts, rows, top_k).bytes() as Bytes)
+}
+
+/// `g`, if its sizes are what its dimensions come to: [`GdpGeom`] works out the widths in 32 bits and the
+/// records in 64, where a product that does not fit wraps.
+fn whole(g: GdpGeom) -> Option<GdpGeom> {
+    let [heads, key, value, householder] = [g.heads, g.key_dim, g.value_dim, g.householder].map(Bytes::from);
+    let widths = heads * key + heads * householder * (key + value) + heads * value;
+    // No fewer than the floats of a record.
+    let floats = householder + 4 + householder * (key + value) + key;
+    let fits = heads * householder <= u32::MAX as Bytes && widths <= u32::MAX as Bytes && heads.max(1) * floats * 4 <= u64::MAX as Bytes;
+    fits.then_some(g)
+}
+
 /// What a launch reads of the memory it finds, and what it writes. `None` for a call that may not run
 /// beside another: a family, or an option of one, that is not in this table, or a family whose launcher
-/// keeps scratch that both lanes would share (K13, K14).
+/// keeps scratch that both lanes would share (K13, K14), or a call whose sizes do not fit the integers they
+/// are worked out in or whose bytes would end beyond the last address: 64 bits make a small size or a low
+/// address of those, and a race found there would be missed.
 ///
 /// The arguments are taken apart without `..`: one that is added does not compile until it is named here,
 /// and if it is an address, the table has to say what the kernel does there. `crates/sparkplug-models`
@@ -85,14 +125,14 @@ impl Touches {
 pub fn touches(call: &KernelCall<'_>) -> Option<Node> {
     let every_row = |row_sel: u32| (row_sel == SPK_ROWS_ALL).then_some(());
     let entries = |rows: u32, entry_rows: u32| entry_count(rows, entry_rows).ok();
-    let mut t = Touches(Node::new(call.family(), call.family()));
+    let mut t = Touches { node: Node::new(call.family(), call.family()), beyond: false };
     match *call {
         KernelCall::ResidNorm(a) => {
             #[rustfmt::skip]
             let SpkResidNormArgs { streams, update, out_a, out_b, plain_in, weight_a, weight_b, ops, rows, d_model,
                 write_gain: _, retain: _, read_a: _, read_b: _, eps: _ } = *a;
-            let row = d_model as u64 * 2;
-            let all = rows as u64 * row;
+            let row = d_model as Bytes * 2;
+            let all = rows as Bytes * row;
             let on = |op: u32| ops & op != 0;
             if on(SPK_RN_PLAIN) {
                 if ops & !(SPK_RN_PLAIN | SPK_RN_PAIR) != 0 {
@@ -132,8 +172,8 @@ pub fn touches(call: &KernelCall<'_>) -> Option<Node> {
             let SpkLinearArgs { w, x, y, add, epilogue, rows, row_sel,
                 ctl: _, wht_sign_mask: _, clamp: _, ksplit: _, reserved: _ } = *a;
             every_row(row_sel)?;
-            let (wide, tall) = (rows as u64 * w.k as u64, rows as u64 * w.n as u64);
-            t.read(w.dev, w.bytes);
+            let (wide, tall) = (rows as Bytes * w.k as Bytes, rows as Bytes * w.n as Bytes);
+            t.read(w.dev, w.bytes as Bytes);
             t.read(x, wide * 2);
             let stored = match epilogue {
                 SPK_EPI_NONE | SPK_EPI_CLAMPED_RELU2_BF16 | SPK_EPI_WHT64_HALF | SPK_EPI_HALF => 2,
@@ -151,17 +191,17 @@ pub fn touches(call: &KernelCall<'_>) -> Option<Node> {
             let SpkRouterArgs { gate, bias, x, logits_in, logits, ids, weights, groups, ctl, top_k, rows, row_sel, entry_rows,
                 routed_scale: _, cum_mass: _, min_k: _, prune: _, group_width: _, reserved: _ } = *a;
             every_row(row_sel)?;
-            let (scores, routes) = (rows as u64 * gate.n as u64, rows as u64 * top_k as u64);
+            let (scores, routes) = (rows as Bytes * gate.n as Bytes, rows as Bytes * top_k as Bytes);
             if logits_in == 0 {
-                t.read(gate.dev, gate.bytes);
-                t.read(x, rows as u64 * gate.k as u64 * 2);
+                t.read(gate.dev, gate.bytes as Bytes);
+                t.read(x, rows as Bytes * gate.k as Bytes * 2);
             }
             t.read(logits_in, scores * 4);
-            t.read(bias, gate.n as u64 * 4);
+            t.read(bias, gate.n as Bytes * 4);
             t.write(logits, scores * 4);
             t.write(ids, routes * 4);
             t.write(weights, routes * 4);
-            t.write(groups, GroupsLayout::new(gate.n, rows, top_k).bytes());
+            t.write(groups, groups_bytes(gate.n, rows, top_k)?);
             // An atomic add.
             t.update_field(ctl, entries(rows, entry_rows)?, offset_of!(SpkStepCtl, active_routes));
         }
@@ -174,19 +214,19 @@ pub fn touches(call: &KernelCall<'_>) -> Option<Node> {
                 return None;
             }
             let count = experts.bytes.checked_div(experts.stride_bytes)?;
-            let (hidden, width, routes) = (experts.n as u64, experts.k as u64, rows as u64 * top_k as u64);
-            t.read(experts.dev, experts.bytes);
+            let (hidden, width, routes) = (experts.n as Bytes, experts.k as Bytes, rows as Bytes * top_k as Bytes);
+            t.read(experts.dev, experts.bytes as Bytes);
             if matches!(call, KernelCall::Mxfp4Moe(_)) {
                 // S2 planes in the place of the W1 scales, or beside the tensor.
-                t.read(experts.aux, count * experts.sub_offsets[2].saturating_sub(experts.sub_offsets[1]));
+                t.read(experts.aux, count as Bytes * experts.sub_offsets[2].saturating_sub(experts.sub_offsets[1]) as Bytes);
             }
-            t.read(latent, rows as u64 * width * 2);
-            t.read(groups, GroupsLayout::new(count as u32, rows, top_k).bytes());
+            t.read(latent, rows as Bytes * width * 2);
+            t.read(groups, groups_bytes(u32::try_from(count).ok()?, rows, top_k)?);
             t.write(h, routes * hidden * 2);
             t.write(y, routes * width * 4);
             if flags & 1 == 0 {
                 t.read(latent_norm_weight, width * 2);
-                t.write(out, rows as u64 * width * 2);
+                t.write(out, rows as Bytes * width * 2);
             }
         }
         KernelCall::GdpDecode(a) => {
@@ -197,16 +237,17 @@ pub fn touches(call: &KernelCall<'_>) -> Option<Node> {
             if flags & !SPK_GDP_FACTOR_COMMIT != 0 {
                 return None;
             }
-            let g = GdpGeom { heads, key_dim, value_dim, householder };
-            let (r, d, entries) = (rows as u64, d_model as u64, entries(rows, entry_rows)?);
-            t.read(u, r * (g.conv_channels() + g.o_dim()) as u64 * 2);
+            let g = whole(GdpGeom { heads, key_dim, value_dim, householder })?;
+            let (channels, o_dim) = (g.conv_channels() as Bytes, g.o_dim() as Bytes);
+            let (r, d, entries) = (rows as Bytes, d_model as Bytes, entries(rows, entry_rows)?);
+            t.read(u, r * (channels + o_dim) * 2);
             t.read(x, r * d * 2);
-            t.read(decay_beta, (heads * (1 + householder)) as u64 * d * 2);
-            t.read(conv, g.conv_channels() as u64 * 4 * 2);
-            t.read(decay_params, heads as u64 * 2 * 2);
-            t.read(o_norm_weight, g.o_dim() as u64 * 2);
-            t.write(out, r * g.o_dim() as u64 * 2);
-            t.write(records, r * g.record_bytes());
+            t.read(decay_beta, heads as Bytes * (1 + householder as Bytes) * d * 2);
+            t.read(conv, channels * 4 * 2);
+            t.read(decay_params, heads as Bytes * 2 * 2);
+            t.read(o_norm_weight, o_dim * 2);
+            t.write(out, r * o_dim * 2);
+            t.write(records, r * g.record_bytes() as Bytes);
             t.read_controls(ctl, entries);
             // An atomic or, on a fault.
             t.update_field(ctl, entries, offset_of!(SpkStepCtl, flags_out));
@@ -221,39 +262,39 @@ pub fn touches(call: &KernelCall<'_>) -> Option<Node> {
             if ops & !(SPK_DSA_APPEND | SPK_DSA_TOPK | SPK_DSA_PACKED_NORMS) != 0 {
                 return None;
             }
-            let (r, d, entries) = (rows as u64, wk_wp.k as u64, entries(rows, entry_rows)?);
+            let (r, d, entries) = (rows as Bytes, wk_wp.k as Bytes, entries(rows, entry_rows)?);
             t.read_controls(ctl, entries);
             t.state(slot, entries, ops & SPK_DSA_APPEND != 0);
             if ops & SPK_DSA_APPEND != 0 {
                 // Each norm is a weight and a bias, one after the other or packed beside the other norm's.
-                let norm = |width: u64| 2 * (width + if ops & SPK_DSA_PACKED_NORMS != 0 { d + idx_dim as u64 } else { width });
-                t.read(wk_wp.dev, wk_wp.bytes);
+                let norm = |width: Bytes| 2 * (width + if ops & SPK_DSA_PACKED_NORMS != 0 { d + idx_dim as Bytes } else { width });
+                t.read(wk_wp.dev, wk_wp.bytes as Bytes);
                 t.read(q_norm, norm(d));
-                t.read(k_norm, norm(idx_dim as u64));
-                t.read(qkv, r * ((q_heads + 2) * head_dim) as u64 * 2);
+                t.read(k_norm, norm(idx_dim as Bytes));
+                t.read(qkv, r * (q_heads as Bytes + 2) * head_dim as Bytes * 2);
                 t.read(x, r * d * 2);
-                t.write(head_w, r * idx_heads as u64 * 4);
+                t.write(head_w, r * idx_heads as Bytes * 4);
                 t.write(x_ln, r * d * 2);
             }
             if ops & SPK_DSA_TOPK != 0 {
-                t.read(q_idx, r * (idx_heads * idx_dim) as u64 * 2);
-                t.read(head_w, r * idx_heads as u64 * 4);
-                t.write(sel, r * topk as u64 * 4);
+                t.read(q_idx, r * idx_heads as Bytes * idx_dim as Bytes * 2);
+                t.read(head_w, r * idx_heads as Bytes * 4);
+                t.write(sel, r * topk as Bytes * 4);
             }
-            t.write(scores, scores_rows as u64 * scores_stride as u64 * 4);
+            t.write(scores, scores_rows as Bytes * scores_stride as Bytes * 4);
         }
         KernelCall::SmqaAttend(a) => {
             #[rustfmt::skip]
             let SpkSmqaArgs { qkv, sel, out, ctl, slot, rows, heads, head_dim, topk, row_sel, parts, parts_floats, entry_rows,
                 kv_layer: _ } = *a;
             every_row(row_sel)?;
-            let (r, entries) = (rows as u64, entries(rows, entry_rows)?);
+            let (r, entries) = (rows as Bytes, entries(rows, entry_rows)?);
             t.read_controls(ctl, entries);
             t.state(slot, entries, false);
-            t.read(qkv, r * ((heads + 2) * head_dim) as u64 * 2);
-            t.read(sel, r * topk as u64 * 4);
-            t.write(out, r * (heads * head_dim) as u64 * 2);
-            t.write(parts, parts_floats as u64 * 4);
+            t.read(qkv, r * (heads as Bytes + 2) * head_dim as Bytes * 2);
+            t.read(sel, r * topk as Bytes * 4);
+            t.write(out, r * heads as Bytes * head_dim as Bytes * 2);
+            t.write(parts, parts_floats as Bytes * 4);
         }
         KernelCall::EmbedGather(_)
         | KernelCall::LinearPrefill(_)
@@ -262,15 +303,20 @@ pub fn touches(call: &KernelCall<'_>) -> Option<Node> {
         | KernelCall::HeadScreen(_)
         | KernelCall::SampleVerify(_) => return None,
     }
-    Some(t.0)
+    (!t.beyond).then_some(t.node)
 }
+
+/// The findings that [`Fork::check`] puts into words. A fork of `n` launches a lane can have `3 · n²` of them,
+/// and one is enough to refuse it.
+pub const SAID: usize = 16;
 
 /// Why the lanes of a fork may not run at the same time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refused {
     /// [`touches`] does not know a call of this family.
     Unknown(&'static str),
-    /// What [`mod@validate`] found, in words.
+    /// What [`mod@validate`] found, in words: the first [`SAID`] findings, and behind them the count of
+    /// the others, if there are any.
     Unsafe(Vec<String>),
 }
 
@@ -327,11 +373,15 @@ impl Fork {
     /// [`Fork::lower`] gives.
     pub fn check(&self) -> Result<(), Refused> {
         let p = self.lower()?;
-        let found = validate(&p).violations;
-        if found.is_empty() {
+        let r = validate(&p);
+        if r.ok() {
             return Ok(());
         }
-        Err(Refused::Unsafe(found.iter().map(|v| v.explain(&p)).collect()))
+        let mut found: Vec<String> = r.violations.iter().take(SAID).map(|v| v.explain(&p)).collect();
+        if let Some(more @ 1..) = r.found().checked_sub(SAID) {
+            found.push(format!("and {more} more"));
+        }
+        Err(Refused::Unsafe(found))
     }
 }
 

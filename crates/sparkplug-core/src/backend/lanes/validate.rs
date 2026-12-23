@@ -75,9 +75,16 @@ pub enum Warning {
     MixedInEdges { node: NodeId },
 }
 
+/// The violations a [`Report`] keeps. A program of `n` launches can have `3 · n² / 2` hazards; the ones
+/// beyond these are counted ([`Report::more`]).
+pub const KEPT: usize = 1 << 16;
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Report {
+    /// The first [`KEPT`] that were found.
     pub violations: Vec<Violation>,
+    /// The violations found beyond those.
+    pub more: usize,
     pub warnings: Vec<Warning>,
     /// Record → wait edges between different streams.
     pub cross_edges: usize,
@@ -87,6 +94,17 @@ pub struct Report {
 impl Report {
     pub fn ok(&self) -> bool {
         self.violations.is_empty()
+    }
+    /// All the violations found, those that were not kept included.
+    pub fn found(&self) -> usize {
+        self.violations.len() + self.more
+    }
+    fn violation(&mut self, v: Violation) {
+        if self.violations.len() < KEPT {
+            self.violations.push(v);
+        } else {
+            self.more += 1;
+        }
     }
     pub fn hazards(&self) -> Vec<(HazardKind, NodeId, NodeId)> {
         self.violations
@@ -149,9 +167,9 @@ pub fn validate(p: &Program) -> Report {
                     }
                     joined[s] = joined[s] || joined[rs];
                 }
-                None => r.violations.push(Violation::WaitBeforeRecord { stream: s, event: e }),
+                None => r.violation(Violation::WaitBeforeRecord { stream: s, event: e }),
             },
-            _ if !joined[s] => r.violations.push(Violation::Uncaptured { stream: s, op: i }),
+            _ if !joined[s] => r.violation(Violation::Uncaptured { stream: s, op: i }),
             Op::Record(e) => recorded[e] = Some((s, i)),
             Op::Launch(node) => {
                 if p.nodes[node].pdl && cross_pending[s] {
@@ -171,7 +189,7 @@ pub fn validate(p: &Program) -> Report {
         for (s, last) in last_on.iter().enumerate().skip(1) {
             if let Some(l) = last {
                 if !ord.before(*l, end) {
-                    r.violations.push(Violation::Unjoined { stream: s });
+                    r.violation(Violation::Unjoined { stream: s });
                 }
             }
         }
@@ -193,7 +211,7 @@ pub fn validate(p: &Program) -> Report {
                 (HazardKind::Waw, clash(&na.writes, &nb.writes)),
             ] {
                 if let Some(at) = at {
-                    r.violations.push(Violation::Hazard { kind, first: a, second: b, at });
+                    r.violation(Violation::Hazard { kind, first: a, second: b, at });
                 }
             }
         }
@@ -249,5 +267,35 @@ mod tests {
         q.launch(s, Node::new("b", "K05").updates(q.range(c, 8, 4)));
         q.edge(s, ORIGIN);
         assert!(validate(&q).ok());
+    }
+
+    /// `each` launches on either stream of a fork, all of which update the same bytes.
+    fn racing(each: usize) -> Program {
+        let mut p = Program::new();
+        let x = p.resource("x", 64);
+        let side = p.stream();
+        p.edge(ORIGIN, side);
+        for s in [side, ORIGIN] {
+            for _ in 0..each {
+                p.launch(s, Node::new("update", "K02").updates(p.all(x)));
+            }
+        }
+        p.edge(side, ORIGIN);
+        p
+    }
+
+    #[test]
+    fn a_report_keeps_so_many_violations_and_counts_the_others() {
+        // Every pair across the streams is a hazard of each kind. As many as 30,000 are all kept.
+        for each in [1, 52, 100] {
+            let r = validate(&racing(each));
+            assert_eq!((r.violations.len(), r.more, r.found()), (3 * each * each, 0, 3 * each * each));
+        }
+        let each = 148;
+        let r = validate(&racing(each));
+        assert_eq!((r.violations.len(), r.more), (KEPT, 3 * each * each - KEPT));
+        assert_eq!(r.found(), 3 * each * each);
+        assert!(!r.ok() && r.more > 0);
+        assert_eq!(r.hazards().len(), KEPT);
     }
 }
