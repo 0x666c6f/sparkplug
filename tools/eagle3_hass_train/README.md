@@ -104,13 +104,24 @@ The writer refuses what the format would change without a word (a negative or fr
 
 ## 4. Train
 
-A run on shards needs what the drafter reads of the trunk that made them, as `FrozenTrunkHooks`: the embedding, the LM head (`head_ids` names the token of each row of a shortlist), the router biases and the routed experts. Nothing here loads these from a file yet, so such a run starts from Python:
+A run on shards needs what the drafter reads of the trunk that made them, as `FrozenTrunkHooks`: the embedding, the LM head (`head_ids` names the token of each row of a shortlist), the router biases and the routed experts. `--trunk` reads them from the `.splug` artifact that `export-taps` ran:
+
+```bash
+python3 tools/eagle3_hass_train/train_hass.py \
+  --trunk /path/to/model.splug \
+  --train-dir data/shards/train --val-dir data/shards/val \
+  --init-from-checkpoint /path/to/base_mtp_weights.safetensors \
+  --output-dir runs/eagle3_hass_v1
+```
+
+From Python the same hooks come from `trunk.load_trunk_hooks`:
 
 ```python
 from pathlib import Path
 
-from model import FrozenTrunkHooks
+from model import Eagle3Arch
 from train_hass import HassConfig, train
+from trunk import load_trunk_hooks
 
 train(
     HassConfig(),  # K = 5, scheduled sampling 0 -> 0.35, 0.65 KL + 0.35 CE + 0.05 cosine, lr 3e-4, 3 epochs
@@ -118,11 +129,28 @@ train(
     val_dir=Path("data/shards/val"),
     output_dir=Path("runs/eagle3_hass_v1"),
     init_checkpoint=Path("/path/to/base_mtp_weights.safetensors"),
-    hooks=FrozenTrunkHooks(embed=..., lm_head=..., head_ids=..., router_bias=..., expert_w1=..., expert_w2=...),
+    hooks=load_trunk_hooks("/path/to/model.splug", Eagle3Arch.nemochonk_nano(), device="cuda"),
 )
 ```
 
-Without `hooks`, and so from the command line, `--arch nemochonk` refuses shards: a random trunk would teach the drafter nothing. Hooks without the experts are refused for the same reason, and so are tables of bit patterns or codes instead of values. The head has to make the teacher's logits of the readouts in the shards: one of another trunk, or with its rows in another order than `head_ids`, is refused. Nothing checks the values of the embedding, the router biases and the experts.
+`trunk.py` reads the tensors that the engine's drafter reads (`crates/sparkplug-eagle3/src/splug.rs::load`), to the same values:
+
+| Hook | Tensor of the artifact | Value |
+| --- | --- | --- |
+| `embed` | `EMBED_TOK`, global, `RAW_BF16` | the BF16 bits as they are |
+| `lm_head`, `head_ids` | `MTP_DRAFT_HEAD` with `MTP_SHORTLIST_IDS` at the MTP layer, or else the global `HEAD_INT4`, which has no ids | `RAW_BF16` widened, `(code - zero point) * scale` for `INT4G32_T16`, `e4m3(code) * 2^(scale - 127)` for `MXFP8_T16` |
+| `router_bias` | `MOE_ROUTER_BIAS` at the MTP layer, `RAW_F32` | as it is |
+| `expert_w1`, `expert_w2` | `MOE_EXPERTS` at the MTP layer, `MXFP4` | `e2m1(code) * 2^(scale - 127)`, a record `W1 codes, S1, W2 codes, S2` per expert |
+
+The MTP layer is the number after the last block's. Before a value is used the loader checks the header and the footer with their CRC32C, the size of the file, that the tables and each tensor lie where the header says they can, the shape, format and size of each tensor against `--arch`, the CRC32C of each tensor that it reads, that a shortlist is strictly increasing tokens of the vocabulary, and that no value is a NaN or an infinity. What it finds wrong it says with the path and the name of the tensor, and the run ends before a shard is read.
+
+What it does not check: the BLAKE3 digests of the index and of the payload, which Python has no function for. `sparkplug convert --verify` checks them. The CRC32C is computed in NumPy and takes about as long as reading the tensors; `--trunk-unchecked` leaves it out for an artifact that has been verified. An `MXFP4_S2` artifact is refused: transcode from the `MXFP4` one. A checkpoint that is not a `.splug` artifact, such as the SafeTensors files of the model, is not read.
+
+The engine multiplies an `INT4G32_T16` or `MXFP8_T16` head group by group, the scale after the sum of 32 products, and the trainer multiplies the dense FP32 matrix. The values of the matrix are the same and the logits differ in their last bits.
+
+`test_trunk.py` builds an artifact byte by byte from `docs/WEIGHT_FORMAT.md` and holds the loader to the values that its codes and scales stand for, bit for bit. `golden_trunk.rs` holds it against the engine: it writes the artifact of the crate's own fixture and prints digests of what `sparkplug_eagle3::load` reads of it, which the test has. `E3_GOLDEN_SPLUG=FILE.splug` names that artifact to the test, which is skipped without it since the file is 21 MB. No artifact of a real model has been read by this loader.
+
+Without hooks `--arch nemochonk` refuses shards: a random trunk would teach the drafter nothing. Hooks without the experts are refused for the same reason, and so are tables of bit patterns or codes instead of values. The head has to make the teacher's logits of the readouts in the shards: one of another trunk, or with its rows in another order than `head_ids`, is refused. Nothing checks the values of the embedding, the router biases and the experts against the shards.
 
 The hooks hold the routed experts in FP32, 12.9 GB for `expert_w1` and `expert_w2` together. In a pass each expert runs once, over all rows that go to it, and the backward pass keeps no copy of its matrices. No step of full size has run yet, so what one needs in memory is not known.
 
@@ -190,4 +218,4 @@ pytest tools/eagle3_hass_train
 python3 -m unittest discover -s tools/eagle3_hass_train -p "test_*.py"
 ```
 
-They take under half a minute on the CPU. Without PyTorch the tests that need it are skipped, and `tools/ci/ci.sh` runs none of them. The drafts that `test_rollout.py` compares with come from `golden_rollout.rs`: run it again when `forward.rs` computes something else. The shards that `test_convert_taps.py` compares with come from `golden_taps.rs` in the same way.
+They take under half a minute on the CPU. Without PyTorch the tests that need it are skipped, and `tools/ci/ci.sh` runs none of them. The drafts that `test_rollout.py` compares with come from `golden_rollout.rs`: run it again when `forward.rs` computes something else. The shards that `test_convert_taps.py` compares with come from `golden_taps.rs` in the same way. The digests that `test_trunk.py` compares with come from `golden_trunk.rs`, and that test wants the artifact itself: see section 4.

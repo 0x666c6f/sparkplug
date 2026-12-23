@@ -784,6 +784,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--resume", action="store_true", help="Go on with the unfinished run in --output-dir")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--synthetic-steps", type=int, default=0, help="Run N synthetic smoke steps instead of reading shards")
+    ap.add_argument(
+        "--trunk",
+        type=Path,
+        default=None,
+        help="The .splug artifact of the trunk that made the shards: its embedding, draft head, router biases and MTP experts are the hooks",
+    )
+    ap.add_argument("--trunk-unchecked", action="store_true", help="Do not compute the CRC32C of the tensors that --trunk reads")
     args = ap.parse_args(argv)
 
     cfg = HassConfig(
@@ -819,6 +826,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         ap.error(f"--synthetic-steps must be 0 or more, not {args.synthetic_steps}")
     if args.synthetic_steps == 0 and args.train_dir is None:
         ap.error("--train-dir is required unless --synthetic-steps > 0")
+    hooks = None
+    if args.trunk_unchecked and args.trunk is None:
+        ap.error("--trunk-unchecked says how to read --trunk, and there is none")
+    if args.trunk is not None:
+        from trunk import load_trunk_hooks  # here, so that a run without --trunk needs nothing of it
+
+        try:
+            hooks = load_trunk_hooks(args.trunk, ARCHS[cfg.arch](), device_of(cfg.device), verify=not args.trunk_unchecked, log=print)
+        except (OSError, ValueError) as exc:  # a SplugError is a ValueError
+            ap.error(f"--trunk: {exc}")
     out = train(
         cfg=cfg,
         train_dir=args.train_dir,
@@ -826,6 +843,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         output_dir=args.output_dir,
         init_checkpoint=args.init_from_checkpoint,
         synthetic_steps=args.synthetic_steps,
+        hooks=hooks,
         resume=args.resume,
     )
     print(f"Exported drafter overlay: {out}")
