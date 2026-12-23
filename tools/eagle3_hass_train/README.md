@@ -79,6 +79,8 @@ A step has `grad_accum` batches of `batch_size` sequences. Its loss is a mean ov
 
 Every `save_every` steps the run writes a drafter, `eagle3_hass_step*.safetensors`, and its state, `eagle3_hass_state.pt`. After a crash `train(..., resume=True)`, or `--resume`, goes on from there with the same settings and shards, to the same file as without the crash. Until then the directory takes no other run. The state is deleted when the run is complete.
 
+A state that was damaged on the disk is refused. Its run cannot go on, but the last `eagle3_hass_step*.safetensors` can be the `init_checkpoint` of a new one.
+
 A batch whose loss is not finite is left out, and so is a step whose gradient is not. Ten such steps in a row end the run. A drafter with a value that is not finite is never written, since sparkplug refuses it.
 
 Settings that no run can have, such as `k_steps=6` with five `step_weights`, are refused before anything is read.

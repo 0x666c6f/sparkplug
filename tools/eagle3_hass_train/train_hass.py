@@ -25,6 +25,7 @@ import json
 import math
 import sys
 import time
+import zipfile
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
@@ -438,6 +439,10 @@ if HAS_TORCH:
         if not path.exists():
             raise ValueError(f"nothing to resume: there is no {path}")
         try:
+            with zipfile.ZipFile(path) as archive:
+                damaged = archive.testzip()  # torch.load does not compare the checksums that torch.save writes
+            if damaged is not None:
+                raise ValueError(f"{damaged} in it is damaged")
             state = torch.load(path, map_location="cpu", weights_only=True)
             before = dict(state["run"])
         except Exception as exc:  # torch has no one error for a file that it cannot read

@@ -412,6 +412,19 @@ class TestResume(_WithShards):
         with self.assertRaisesRegex(ValueError, "not the state of a run"):
             self.train(**self.RUN, call={"resume": True})
 
+    def test_a_state_with_a_damaged_weight_is_refused(self) -> None:
+        """The bytes of a bad disk are numbers like all others, and a run would go on from them."""
+        self.interrupted(5, True)
+        path = self.out / STATE_FILE
+        whole = path.read_bytes()
+        weight = torch.load(path, weights_only=True)["model"]["mtp_linear.weight"].numpy().tobytes()
+        at = whole.index(weight) + len(weight) // 2
+        path.write_bytes(whole[:at] + bytes(4) + whole[at + 4 :])
+        with self.assertRaisesRegex(ValueError, "not the state of a run: .* is damaged"):
+            self.train(**self.RUN, call={"resume": True})
+        path.write_bytes(whole)
+        self.train(**self.RUN, call={"resume": True})
+
 
 @unittest.skipUnless(safetensors, "safetensors is not installed in this environment")
 class TestInit(_WithShards):
