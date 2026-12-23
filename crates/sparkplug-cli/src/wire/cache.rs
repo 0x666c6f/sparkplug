@@ -166,7 +166,7 @@ mod tests {
             let least = least_ram_tier(&geometry);
             assert_eq!((ram(least - 1), ram(least)), (false, true), "{least} bytes for {geometry:?}");
 
-            let ns = namespace([7; 16], ArchId::TINY_FIXTURE, RecipeId::INT4, &geometry, &backend.caps(), "a build", &RouterConfig::default()).unwrap();
+            let ns = namespace([7; 16], ArchId::TINY_FIXTURE, RecipeId::INT4, &geometry, backend.caps(), "a build", &RouterConfig::default()).unwrap();
             let ssd = |budget_bytes| {
                 let opened = SsdPrefixCache::open(dir.path(), &ns, SsdCacheConfig { budget_bytes, ..Default::default() });
                 !matches!(opened, Err(SsdCacheError::Config(_)))

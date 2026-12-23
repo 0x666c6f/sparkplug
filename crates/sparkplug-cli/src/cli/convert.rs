@@ -131,7 +131,8 @@ mod tests {
                 }
             }
             let mut uses: Vec<&str> = uses.split(' ').collect();
-            (uses.sort_unstable(), taken.sort_unstable());
+            uses.sort_unstable();
+            taken.sort_unstable();
             assert_eq!(taken, uses, "{command}");
         }
         let both = "--from-safetensors ck -o b.splug --dry-run --shortlist a.json --shortlist-rows 2";
