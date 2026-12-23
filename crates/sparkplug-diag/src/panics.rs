@@ -117,9 +117,11 @@ fn note(info: &PanicHookInfo<'_>) -> PanicNote {
 }
 
 /// A message arrives with everything in its place, and nobody can tell what was put there. Those of the
-/// standard library are known: up to here their text is fixed, but for numbers.
+/// standard library are known: up to here their text is fixed, but for numbers. Its versions do not all say the same, so
+/// some are here twice: a string that was cut in the wrong place had no `start` and no `end` before its index, and all of
+/// its text behind it.
 fn without_arguments(text: &str) -> String {
-    const FIXED: [(&str, &str); 13] = [
+    const FIXED: [(&str, &str); 17] = [
         ("called `Result::unwrap()` on an `Err` value", ": "),
         ("called `Result::unwrap_err()` on an `Ok` value", ": "),
         ("assertion `left == right` failed", ""),
@@ -130,15 +132,30 @@ fn without_arguments(text: &str) -> String {
         ("not implemented", ": "),
         ("failed to spawn thread", ": "),
         ("byte index # is not a char boundary", "; "),
+        ("start byte index # is not a char boundary", "; "),
+        ("end byte index # is not a char boundary", "; "),
         ("byte index # is out of bounds", " of "),
         ("begin <= end (# <= #)", " when slicing "),
         ("slice index starts at # but ends at #", ""),
+        ("already borrowed", ": "),
+        ("already mutably borrowed", ": "),
     ];
-    const NUMBERS: [&str; 4] = [
+    const NUMBERS: [&str; 15] = [
         "index out of bounds: the len is # but the index is #",
         "range end index # out of range for slice of length #",
         "range start index # out of range for slice of length #",
         "copy_from_slice: source slice length (#) does not match destination slice length (#)",
+        "start byte index # is out of bounds for string of length #",
+        "end byte index # is out of bounds for string of length #",
+        "byte range starts at # but ends at #",
+        "insertion index (is #) should be <= len (is #)",
+        "removal index (is #) should be < len (is #)",
+        "swap_remove index (is #) should be < len (is #)",
+        "`at` split index (is #) should be <= len (is #)",
+        "RefCell already borrowed",
+        "RefCell already mutably borrowed",
+        "overflow when subtracting durations",
+        "no entry found for key",
     ];
     if let Some((_, "")) = NUMBERS.iter().find_map(|n| matches(text, n)) {
         return text.into();
@@ -191,10 +208,21 @@ mod tests {
             ("byte index 3 is not a char boundary; it is inside 'é' (bytes 2..4) of `my words`", "byte index 3 is not a char boundary (…)"),
             ("byte index 30 is out of bounds of `my words`", "byte index 30 is out of bounds (…)"),
             ("internal error: entered unreachable code: my words", "internal error: entered unreachable code (…)"),
+            // As later versions of the standard library have it.
+            ("end byte index 3 is not a char boundary; it is inside 'é' (bytes 2..4 of string)", "end byte index 3 is not a char boundary (…)"),
+            ("start byte index 3 is not a char boundary; it is inside 'é' (bytes 2..4 of string)", "start byte index 3 is not a char boundary (…)"),
+            ("end byte index 30 is out of bounds for string of length 12", "end byte index 30 is out of bounds for string of length 12"),
+            ("byte range starts at 5 but ends at 1", "byte range starts at 5 but ends at 1"),
+            ("removal index (is 9) should be < len (is 3)", "removal index (is 9) should be < len (is 3)"),
+            ("RefCell already borrowed", "RefCell already borrowed"),
+            ("already borrowed: BorrowMutError", "already borrowed (…)"),
             ("the tokenizer: my words", "(it has arguments, which may be the words of a request)"),
             // Not what the standard library says, although it begins like it.
             ("index out of bounds: the len is 3 but the index is 12, my words", "(it has arguments, which may be the words of a request)"),
             ("byte index my words", "(it has arguments, which may be the words of a request)"),
+            ("end byte index 30 is out of bounds for string of length 12, my words", "(it has arguments, which may be the words of a request)"),
+            ("RefCell already borrowed by my words", "(it has arguments, which may be the words of a request)"),
+            ("index out of bounds: the len is  but the index is 12", "(it has arguments, which may be the words of a request)"),
         ] {
             assert_eq!(without_arguments(text), kept);
         }

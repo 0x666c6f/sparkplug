@@ -5,7 +5,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering::SeqCst};
 use std::sync::{mpsc, Arc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::{write, Meta, Part, Redactor};
 
@@ -117,23 +117,35 @@ impl Shelf {
         for entry in dir.flatten() {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            if name.starts_with(PREFIX) && name.ends_with(SUFFIX) {
-                bundles.push(entry.path());
-            } else if name.starts_with(UNFINISHED) {
-                let age = entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
-                if age.is_some_and(|a| a > FORGOTTEN) {
+            if let Some((time, n)) = order(name) {
+                bundles.push((time.to_string(), n, entry.path()));
+            } else if name.strip_prefix(UNFINISHED).is_some_and(|numbers| numbers.bytes().all(|b| b.is_ascii_digit() || b == b'-')) {
+                // One from the future is as old: the clock was set back after it.
+                let age = |t: SystemTime| t.elapsed().unwrap_or_else(|ahead| ahead.duration());
+                if entry.metadata().and_then(|m| m.modified()).is_ok_and(|t| age(t) > FORGOTTEN) {
                     let _ = fs::remove_file(entry.path());
                 }
             }
         }
         // The clock may have been set back: whatever its name says, the new one stays.
-        bundles.retain(|p| p != new);
+        bundles.retain(|(.., path)| path != new);
         bundles.sort();
         let surplus = (bundles.len() + 1).saturating_sub(self.keep.max(1));
-        for old in &bundles[..surplus.min(bundles.len())] {
+        for (.., old) in &bundles[..surplus.min(bundles.len())] {
             let _ = fs::remove_file(old);
         }
     }
+}
+
+/// The time in the name of a bundle, and its number among those of the same millisecond. `None` for whatever else somebody keeps in the
+/// directory, a bundle that they have renamed too: it is not the shelf's to take away.
+fn order(name: &str) -> Option<(&str, u32)> {
+    let (time, rest) = name.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)?.split_once('-')?;
+    let (commit, n) = rest.split_once('-').map_or(Some((rest, 1)), |(commit, n)| Some((commit, n.parse().ok()?)))?;
+    // As `utc` writes it.
+    let same = |(b, form): (u8, u8)| if form == b'0' { b.is_ascii_digit() } else { b == form };
+    let is_time = time.len() == 20 && time.bytes().zip(*b"00000000T000000.000Z").all(same);
+    (is_time && !commit.is_empty() && commit.bytes().all(|b| b.is_ascii_alphanumeric())).then_some((time, n))
 }
 
 fn thread(work: impl FnOnce() + Send + 'static) -> io::Result<()> {
@@ -153,10 +165,10 @@ fn briefly(work: impl FnOnce() + Send + 'static) {
 }
 
 fn dir_of(state: Option<std::ffi::OsString>, home: Option<std::ffi::OsString>) -> Option<PathBuf> {
-    let set = |v: Option<std::ffi::OsString>| v.filter(|v| !v.is_empty());
-    // A unit may have several, with a colon between them.
-    let state = set(state).map(|v| std::env::split_paths(&v).next().unwrap_or_default().join("bundles"));
-    state.or_else(|| Some(PathBuf::from(set(home)?).join(".local/state/sparkplug/bundles"))).filter(|d| d.is_absolute())
+    // Where a server is started must not decide where its bundles are. A unit may have several, with a colon between them.
+    let state = state.and_then(|v| std::env::split_paths(&v).find(|d| d.is_absolute()));
+    let home = || home.map(PathBuf::from).filter(|d| d.is_absolute());
+    state.map(|d| d.join("bundles")).or_else(|| Some(home()?.join(".local/state/sparkplug/bundles")))
 }
 
 /// The part that may take its time.
@@ -300,5 +312,34 @@ mod tests {
         assert_eq!(dir(None, Some("/home/x")), Some("/home/x/.local/state/sparkplug/bundles".into()));
         assert_eq!(dir(Some(""), Some("/home/x")), Some("/home/x/.local/state/sparkplug/bundles".into()));
         assert_eq!((dir(None, None), dir(None, Some("")), dir(Some("relative"), None)), (None, None, None));
+        // One that depends on where the server was started is none, and the next one counts.
+        let of_the_home = dir(None, Some("/srv/x"));
+        assert_eq!((dir(Some("relative"), Some("/srv/x")), dir(Some(":"), Some("/srv/x"))), (of_the_home.clone(), of_the_home));
+        assert_eq!(dir(Some("relative:/var/lib/b"), Some("relative")), Some("/var/lib/b/bundles".into()));
+        assert_eq!(dir(None, Some("relative")), None);
+    }
+
+    #[test]
+    fn only_what_has_the_name_of_a_bundle_is_one() {
+        let of = |ms: u64, sha: &str| Meta { reason: crate::Reason::Asked, version: "0.1.0".into(), git_sha: sha.into(), created_unix_ms: ms }.file_name();
+        assert_eq!(order(&of(5, "6d795e7")), Some(("19700101T000000.005Z", 1)));
+        assert_eq!(order(&of(u64::MAX, "../")), Some(("99991231T235959.999Z", 1)));
+        assert_eq!(order("sparkplug-bundle-19700101T000000.005Z-6d795e7-99.tar.gz"), Some(("19700101T000000.005Z", 99)));
+        for name in [
+            "sparkplug-bundle-mine.tar.gz",
+            "sparkplug-bundle-.tar.gz",
+            "sparkplug-bundle-19700101T000000.005Z.tar.gz",
+            "sparkplug-bundle-19700101T000000.005Z-.tar.gz",
+            "sparkplug-bundle-19700101T000000.005Z-6d795e7-before.tar.gz",
+            "sparkplug-bundle-19700101T000000.005Z-6d795e7-2-3.tar.gz",
+            "sparkplug-bundle-19700101T000000.005Z-6d795e7 (1).tar.gz",
+            "sparkplug-bundle-19700101t000000.005Z-6d795e7.tar.gz",
+            "sparkplug-bundle-1970-01-01T00:00:00.005Z-6d795e7.tar.gz",
+            "sparkplug-bundle-19700101T000000.005Z-6d795e7.tar",
+            "sparkplug-bundle-1970010éT00000.005Z-6d795e7.tar.gz",
+            "copy of sparkplug-bundle-19700101T000000.005Z-6d795e7.tar.gz",
+        ] {
+            assert_eq!(order(name), None, "{name}");
+        }
     }
 }
