@@ -269,7 +269,7 @@ pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), Forma
     let left_out = match (&dims.dense, &dims.qwen4) {
         (Some(dd), _) => inventory::left_out(dd, &tensors, &ckpt)?,
         (_, Some(c)) => qwen4::left_out(c, qwen4::Form::of(&ckpt), &ckpt)?,
-        _ => None,
+        _ => inventory::hybrid_left_out(&ckpt),
     };
     let meta = [params.len() as u64, tokenizer_json.len() as u64, toktab.encoded_len() as u64];
     let plan = Plan { left_out, ..Plan::layout(dims.clone(), opts.recipe, tensors, meta) };
