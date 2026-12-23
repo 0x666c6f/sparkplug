@@ -39,7 +39,9 @@ The gain is that of the hybrid drafter over the MTP drafter alone, which makes 1
 |  | Geometric mean | 7 |  |  | 114.8 | 117.1 | +1.6 % | +3.7 % |
 
 **The best K** by kind of text and number of streams, and what the engine gains with the hybrid drafter, which finds the
-depth from step to step, over the MTP drafter alone at its best fixed K (§7.5) `[ESTIMATE]`:
+depth from step to step, over the MTP drafter alone at its best fixed K (§7.5) `[ESTIMATE]`. The columns for 4 and 8 streams
+are of programs with 8 streams and 24 rows at most, the device's until c533a09. It takes 16 and 32 since, and they have not
+been made again (§7.1):
 
 | Kind of text | 1 stream | 4 streams | 8 streams |
 |---|---:|---:|---:|
@@ -65,10 +67,11 @@ depth from step to step, over the MTP drafter alone at its best fixed K (§7.5) 
 - **In a batch a row has to bring in more** (§7). The engine picks the windows for all streams together. With the hybrid
   drafter that gains 8 % at four streams, 3 % at eight and 6 % at sixteen on this repository's texts, and 0.3 % to 0.6 %
   on the model's own. With a fixed K the same drafts lose up to 12 %. New text loses 0.5 % at most among its like; in mixed
-  traffic a stream of prose is up to 8 % slower for the copies beside it `[ESTIMATE]`.
+  traffic a stream of prose is up to 8 % slower for the copies beside it. All of it is of programs with 24 rows at most, as
+  they were until c533a09 `[ESTIMATE]`.
 - **A request's prediction of its answer pays where the prompt does not have the text** (§7.6): a file, a task or a
-  question that is answered again gains 58 % to 153 % at one stream and 24 % to 47 % at eight. Where the prompt has the
-  text, a prediction changes nothing `[ESTIMATE]`.
+  question that is answered again gains 58 % to 153 % at one stream and 24 % to 47 % at eight, these in programs of 24 rows
+  at most. Where the prompt has the text, a prediction changes nothing `[ESTIMATE]`.
 - **Trees against chains: NO-GO** (§6). Trees gain 0.2 % with K ≤ 3 and 0.4 % with K ≤ 7, and chains that can start with
   the MTP drafts gain as much `[ESTIMATE]`. What could change that is a count of the MTP drafter's second candidates,
   which nobody has made. §6 has the bars it would have to clear.
@@ -741,7 +744,9 @@ at the step times of newer kernels, with other draws, and beside the simple stan
 
 **A program had 8 streams and 24 rows at most** when the tables of this section were made. Since c533a09 it has 16 and 32,
 on the device and in the replays. So with four streams or more, windows can be deeper today than they are here, and 16
-streams fit into one pass over the weights. The tables have not been made again since.
+streams fit into one pass over the weights. The tables have not been made again since. The replays have no scores of the
+model's draft head either, by which the engine goes too since ba361fc where it picks K
+([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md#what-a-row-is-worth)).
 
 **The vocabulary is another one than in the sections above**: the public Tekken vocabulary of `mistral_common`
 (`tekken_240911.json`), which cuts these texts into 5 % to 16 % more tokens than the checkpoint's own. That changes little:
@@ -790,7 +795,7 @@ drafter alone `[ESTIMATE]`:
   programs as well. On this repository's texts that makes 5.3 %, 1.7 % and 3.2 % at 4, 8 and 16 streams. A stream alone has
   two drafts under either rule, and the plan is 0.2 % to 0.5 % behind there, since it gives them up now and then.
 - **From eight streams on 3 rows to a window are enough**, because a program of 24 rows has three for each of its entries.
-  Four streams use 6, and a stream alone uses all 8.
+  Four streams use 6, and a stream alone uses all 8. In a program of 32 rows eight streams have four each, and four have 8.
 - **Streams beyond a program take another one**: 16 streams need two passes over the weights here and make hardly more than
   8. Since c533a09 one is enough for them (§7.1).
 - **Draws.** Two other sets move a gain by 0.4 points or less.
@@ -846,7 +851,8 @@ d97241c ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §2.6). The code for it is gone sinc
 
 - **Windows as deep as each stream asks for**, without the padding to the deepest of the program, would add 10 % to 12 % at four
   streams and 7 % to 9 % at eight. The kernels would have to look up the entry of a row in a table.
-- **More than 24 rows** are worth nothing, since they take another pass over the weights.
+- **More than 24 rows** are worth nothing, since they take another pass over the weights. (So it was: one pass takes 32 since
+  c533a09.)
 - **16 entries** would add 8 % to 14 % at 16 streams. The device has them since c533a09, and 32 rows in one pass.
 
 ### 7.5 The best K by kind of text
@@ -905,8 +911,8 @@ What every bound makes, the best in bold `[ESTIMATE]`:
 
 - **A lone stream should go as deep as its copy.** Edits and JSON are best at 7 drafts, the most a window holds. Text that
   copies little is best at 2 to 4, and 4 % to 6 % slower at 7.
-- **For copies, four streams want 5 drafts and eight want 2**, which is what 24 rows hold for so many windows. All other text
-  is best at 1 or 2 with four streams, and at 1 with eight.
+- **For copies, four streams want 5 drafts and eight want 2**, which is what 24 rows hold for so many windows; 32 rows hold 7
+  and 3. All other text is best at 1 or 2 with four streams, and at 1 with eight.
 - **The engine needs no table like this one.** In three sets of draws it is ahead of the best fixed bound by up to 6 %
   and never more than 0.4 % behind it, because it changes the depth from step to step and knows which copies are sure.
 - **Beside the simple stand-in** the best K is the same or one more, the engine is 0.9 % behind it at worst, and the gains are
