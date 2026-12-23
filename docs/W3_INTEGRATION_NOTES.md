@@ -81,7 +81,7 @@ variable and field in `sparkplug-cli/src/cli.rs` on the seven tips is also in HE
   `host_drafts`. It builds windows through `arch_with_window` and everything else through
   `model_from_store`.
 - **Registries (merges 2, 6).** In `TensorRole`, the dense roles (0x0042, 0x0080–0x0082) and the EAGLE-3
-  roles (0x0075, 0x0076) are kept in id order, and `TensorRole::ALL` has 43 entries. Format 22,
+  roles (0x0075, 0x0076) are kept in id order, and `TensorRole::ALL` has 43 entries (2026-12-23: 72). Format 22,
   `MXFP4_S2`, is new. [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §4.1 and §6 now list the three EAGLE-3
   additions, which the branch had left out of its tables. Arch ids, recipe ids, role and format values,
   and the names K15/K16 do not collide anywhere.

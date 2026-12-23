@@ -136,8 +136,9 @@ print(json.loads(answer.text)["length_km"])
 ```
 
 - **Look at `finish_reason` first.** With `length` the answer has used up its budget and is cut, and so is its JSON.
-- **A schema is JSON Schema, draft 7.** [API_AND_CLI.md](API_AND_CLI.md) says in §6.5 which keywords there are. One that the
-  server cannot enforce is refused with an `UnsupportedError` that names it, before anything is generated.
+- **A schema is JSON Schema, draft 7.** [V2_GRAMMAR_CONSTRAINED.md](V2_GRAMMAR_CONSTRAINED.md) says in §4 which keywords
+  there are, and [API_AND_CLI.md](API_AND_CLI.md) in §6.5 what else goes with a format. A keyword that the server cannot
+  enforce is refused with an `UnsupportedError` that names it, before anything is generated.
 - `{"type": "json_object"}` asks for an object of any form. Say in the prompt what is to be in it.
 - For `respond` it is `text={"format": {"type": "json_schema", **schema}}`.
 - The model may think before it answers, and call a tool instead if it has some. To hold the arguments of a call to the
@@ -249,8 +250,8 @@ except TransportError as e:
 | `RequestTooLargeError` | 413: the request is larger than `--max-body-bytes` |
 | `QueueFullError` | 429, after all repeats |
 | `ServerError` | 500: the model's numbers for this request were none (`numeric_fault`; the server goes on), the device failed (it then exits), or the server has a bug |
-| `UnavailableError` | 503, after all repeats: the server is shutting down |
-| `TimedOut` | nothing came for `timeout` seconds (600 unless set). It is a `TimeoutError` too |
+| `UnavailableError` | 503, after all repeats: the server is shutting down, or the request waited longer for its turn than `--queue-timeout` allows |
+| `TimedOut` | nothing came for `timeout` seconds (600 unless set), or there was no connection within `connect_timeout` (10). It is a `TimeoutError` too |
 | `TransportError` | the server was not reached, or the connection broke |
 
 All of them are a `SparkplugError`, those with a status an `ApiError`. A status that is not in the table is just that,
@@ -261,8 +262,9 @@ in `answer` what had arrived until then.
 unless set). The pauses before that are 0.5 s, 1 s, 2 s and so on up to 8 s, or as long as the server asks for in
 `Retry-After` if that is longer, and up to a quarter more, so that not all clients come back at once. If it asks for
 more than a minute, the error comes at once. Nothing else is ever sent again: not after an error of another kind, not
-when the connection breaks, and not once the first token of a stream has arrived. While a server starts there is no 503
-but no connection at all: `sparkplug serve` listens when the model is loaded, and until then a request fails with
+when the connection breaks, and no stream once it has begun. It begins as soon as the server has taken the request, so
+one that waits longer than `--queue-timeout` ends with the error. While a server starts there is no 503 but no
+connection at all: `sparkplug serve` listens when the model is loaded, and until then a request fails with
 `TransportError`.
 
 **Waiting.** An answer that is no stream comes in one piece at its end, so `timeout` has to be longer than the longest
