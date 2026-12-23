@@ -445,7 +445,8 @@ impl Basis {
 
     /// The `rank` orthonormal directions that hold most of the energy of `samples`, final hidden
     /// vectors a calibration run recorded: block power iteration on their second moment, `sweeps`
-    /// rounds from a start that `seed` fixes. The bits do not depend on the number of threads.
+    /// rounds from a start that `seed` fixes. The bits do not depend on the number of threads. Fewer than `rank` where
+    /// the samples span fewer: a direction none of them has is dropped by the first round.
     pub fn calibrate(samples: &[Vec<f32>], rank: usize, sweeps: usize, seed: u64) -> Result<Self, ShortlistError> {
         let dim = samples.first().map_or(0, |s| s.len());
         if rank == 0 || dim == 0 || dim > MAX_LEN || rank > dim || samples.iter().any(|s| s.len() != dim) {
@@ -805,7 +806,11 @@ impl TieredScreen {
         if tiers.is_empty() || tiers.iter().any(|t| t.dim() != dim) {
             return Err(ShortlistError::Shape("a tiered screen needs tiers of one dimension".into()));
         }
-        let vocab = tiers.iter().map(|t| t.vocab()).sum();
+        // What a tier says of its size is any number: more rows together than a count holds are those of no head.
+        let vocab = tiers
+            .iter()
+            .try_fold(0usize, |rows, t| rows.checked_add(t.vocab()))
+            .ok_or_else(|| ShortlistError::Shape("the tiers of a tiered screen have more rows together than can be counted".into()))?;
         Ok(TieredScreen { tiers, vocab, dim })
     }
 }
@@ -853,7 +858,9 @@ impl Screen for TieredScreen {
         let mut at = first;
         self.tiers.iter().try_for_each(|tier| {
             tier.check_source(head, at)?;
-            at += tier.vocab();
+            // Behind a tier that cannot refuse its rows the next one may stand beyond any count: that is no row of the head,
+            // and a count that wrapped around would name one.
+            at = at.checked_add(tier.vocab()).ok_or_else(|| ShortlistError::Shape(format!("tiers from row {first} on reach beyond any head")))?;
             Ok(())
         })
     }
@@ -1380,6 +1387,47 @@ mod tests {
         // Radii whose squares leave the range of a double are added up all the same.
         assert!(of([3e-200, 4e-200]) >= 5e-200 && of([3e200, 4e200]) < 5.1e200);
         assert_eq!(of([0.0, 0.0]), 0.0);
+    }
+
+    /// A screen of no head: it says how large it is and bounds nothing, nor can it refuse any rows.
+    struct Claims(usize, usize);
+
+    impl Screen for Claims {
+        fn vocab(&self) -> usize {
+            self.0
+        }
+        fn dim(&self) -> usize {
+            self.1
+        }
+        fn name(&self) -> String {
+            format!("{} rows of no head", self.0)
+        }
+        fn bytes_per_step(&self) -> u64 {
+            0
+        }
+        fn bounds(&self, _h: &[f64], score: &mut [f64], radius: &mut [f64]) {
+            score.fill(0.0);
+            radius.fill(f64::INFINITY);
+        }
+    }
+
+    #[test]
+    fn tiers_beyond_any_count_of_rows_are_refused_and_never_wrap_around() {
+        let dim = 4;
+        let head = head(91, 8, dim);
+        // More rows together than a count holds.
+        let tiers: Vec<Box<dyn Screen>> = vec![Box::new(Claims(usize::MAX, dim)), Box::new(Claims(2, dim))];
+        assert!(matches!(TieredScreen::new(tiers), Err(ShortlistError::Shape(_))));
+        // Behind a tier that cannot refuse any rows stands one of rows 3..7. From a first row at the end of the count its place is
+        // beyond every head: not row 3, where a count that wrapped around would find its rows and say they are the right ones.
+        let tiers: Vec<Box<dyn Screen>> = vec![Box::new(Claims(4, dim)), Box::new(ExactRows::new(&head, 3..7, 16.0).unwrap())];
+        let tiered = TieredScreen::new(tiers).unwrap();
+        assert!(matches!(tiered.check_source(&head, usize::MAX), Err(ShortlistError::Shape(_))));
+        assert!(matches!(tiered.check_source(&head, usize::MAX - 3), Err(ShortlistError::Shape(_))));
+        assert!(matches!(tiered.check_source(&head, 0), Err(ShortlistError::Screen(_))), "rows 4..8 are not rows 3..7");
+        // One sample spans one direction, whatever rank is asked for.
+        assert_eq!(Basis::calibrate(&[gaussian(92, 24)], 3, 4, 1).unwrap().rank(), 1);
+        assert_eq!(Basis::calibrate(&[gaussian(92, 24)], 3, 0, 1).unwrap().rank(), 3, "without a sweep the start is all there is");
     }
 
     #[test]

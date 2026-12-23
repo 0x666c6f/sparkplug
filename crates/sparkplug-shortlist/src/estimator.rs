@@ -29,8 +29,9 @@ pub const LAUNCHES_TODAY: f64 = 2.0;
 pub const VECTORS_PER_STEP: f64 = 3.0;
 
 impl Geometry {
+    /// `vocab · dim`; `u64::MAX` for sides whose product is beyond a count.
     pub fn weights(&self) -> u64 {
-        self.vocab * self.dim
+        self.vocab.saturating_mul(self.dim)
     }
 }
 
@@ -260,6 +261,9 @@ mod tests {
             assert_eq!(head.worst_ms(PRACTICAL_GB_S), head.ms(PRACTICAL_GB_S));
         }
         assert_eq!(NEMOCHONK.weights(), 805_306_368);
+        // More weights than a count holds are as many as it holds, and no fewer for having wrapped around.
+        assert_eq!(Geometry { vocab: u64::MAX, dim: 2 }.weights(), u64::MAX);
+        assert_eq!(Geometry { vocab: 1 << 40, dim: 1 << 40 }.weights(), u64::MAX);
         // head_int4_full of WEIGHT_FORMAT.md: 465,567,744 bytes; a tile of 16 rows: 28,416.
         close(HeadFormat::Int4G32.mb(NEMOCHONK, 262_144.0) * 1e6, 465_567_744.0, 1e-3, "head_int4_full");
         close(HeadFormat::Int4G32.mb(NEMOCHONK, 16.0) * 1e6, 28_416.0, 1e-9, "one tile");

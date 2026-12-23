@@ -176,7 +176,8 @@ impl SynthHead {
     }
 
     fn prior_of(spec: &HeadSpec, token: usize) -> f64 {
-        spec.prior_slope as f64 * ((spec.vocab as f64 / 2.0).ln() - ((token + 1) as f64).ln())
+        // The rank as a double: the same bits for every id of a head, and a number for any other.
+        spec.prior_slope as f64 * ((spec.vocab as f64 / 2.0).ln() - (token as f64 + 1.0).ln())
     }
 
     pub fn spec(&self) -> &HeadSpec {
@@ -253,7 +254,9 @@ impl SynthHead {
         let norm = h.iter().map(|&v| v as f64 * v as f64).sum::<f64>().sqrt();
         let top_norm = rows[0].iter().map(|v| v * v).sum::<f64>().sqrt();
         let blind_share = self.blind.energy_share(&h);
-        Ok(Context { h, targets, cos_top: wanted[0] / (top_norm * norm), blind_share })
+        // A hidden vector of zeros has no direction: 0, as its share of the blind subspace is, and not 0 / 0.
+        let cos_top = if norm > 0.0 { wanted[0] / (top_norm * norm) } else { 0.0 };
+        Ok(Context { h, targets, cos_top, blind_share })
     }
 }
 
@@ -364,6 +367,23 @@ mod tests {
         assert!(a == b && a != c);
         assert!(synth.context(&ContextSpec { targets: 0, ..ContextSpec::typical() }, 0).is_err());
         assert!(synth.context(&ContextSpec { targets: 300, ..ContextSpec::typical() }, 0).is_err(), "more targets than dimensions");
+    }
+
+    #[test]
+    fn a_hidden_vector_of_zeros_has_no_direction_and_a_token_beyond_the_head_a_prior() {
+        let synth = SynthHead::generate(HeadSpec::new(64, 32)).unwrap();
+        // One target at a logit of 0 and no noise: the shortest vector that does it is zero. Its cosine with any row is
+        // 0 as its share of the blind subspace is, and not 0 / 0.
+        let nothing = ContextSpec { name: "nothing", exponent: 1.0, targets: 1, peak: 0.0, bulk_sigma: 0.0, anisotropic: false, rogue: 0.0 };
+        let context = synth.context(&nothing, 0).unwrap();
+        assert!(context.h.iter().all(|&v| v == 0.0));
+        assert_eq!((context.cos_top, context.blind_share), (0.0, 0.0));
+        // With a logit to reach, the cosine is what it was.
+        let context = synth.context(&ContextSpec { peak: 3.0, ..nothing }, 0).unwrap();
+        assert!((context.cos_top - 1.0).abs() < 1e-6, "the vector is along its only target: {}", context.cos_top);
+        // The prior falls with the id for as long as there are ids, the last one there is included.
+        assert!(synth.prior(usize::MAX) < synth.prior(usize::MAX / 2) && synth.prior(usize::MAX).is_finite());
+        assert_eq!(synth.prior(31), 0.0, "the median token of 64");
     }
 
     #[test]
