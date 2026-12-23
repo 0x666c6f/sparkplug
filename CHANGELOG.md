@@ -237,6 +237,11 @@ All notable changes to this project are documented in this file. The format is b
 - A model that fails to load gives back the device memory it had taken.
 - `sparkplug convert --eagle3` refuses a drafter with values that are not finite, or that its format has no value for. It
   had taken them, and written some as NaN. A drafter with a row of zeros is no longer refused.
+- A reader refuses an artifact whose header promises less alignment than this version's, whose index region is longer
+  than 1 GiB, whose footer has anything in its reserved bytes, or in which two tensors have one name, or names that
+  are together longer than the string table. `sparkplug convert` refuses numbers of `params.json` and `config.json` that
+  no model has, a `tekken.json` with a token in it twice, a second conversion into the same temporary file, and, where
+  it verifies, the sources of another model ([docs/WEIGHT_FORMAT.md](docs/WEIGHT_FORMAT.md) §8.2, §9).
 - `sparkplug doctor --bundle` tells steps apart by the window of their program, as `/metrics` does. It had called a step
   slow, or a stall several, only because the requests of the program had different numbers of drafts. A clock that was
   set, or a machine that slept, no longer makes up a hang or hides one.
