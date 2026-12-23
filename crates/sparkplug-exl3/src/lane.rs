@@ -44,8 +44,10 @@ impl LaneRead {
     }
 }
 
-/// The trellis states of the eight weights of lane `lane`. Panics if there is no such lane or `stream` is not that of a sub-tile.
+/// The trellis states of the eight weights of lane `lane`. Panics if there is no such lane, if `stream` is not that of a
+/// sub-tile, or if `spec` is not a code that [`TrellisSpec::new`] accepts: the fields of a spec are public.
 pub fn states(spec: &TrellisSpec, stream: &[u8], lane: usize) -> [u32; LANE_WEIGHTS] {
+    spec.check().expect("a lane decodes a valid code");
     assert_eq!((spec.seq_len, stream.len()), (SEQ, spec.stream_bytes()));
     assert!(lane < LANES, "lane {lane} of a warp of {LANES}");
     let read = LaneRead::new(spec, lane);
@@ -92,6 +94,30 @@ mod tests {
     fn a_warp_has_32_lanes() {
         let spec = TrellisSpec::recipe(4).unwrap();
         fragment(&spec, &vec![0; spec.stream_bytes()], LANES);
+    }
+
+    /// A state of 20 bits was decoded as if the format had one, and one of 32 bits was a shift too far: a panic without a
+    /// name in a debug build, and eight states of zero in any other.
+    #[test]
+    fn a_lane_says_what_is_wrong_with_its_code() {
+        let good = TrellisSpec::recipe(4).unwrap();
+        let bad = [
+            (TrellisSpec { l_bits: 20, ..good }, 64, "state width 20 is outside 2..=16"),
+            (TrellisSpec { l_bits: 32, ..good }, 64, "state width 32 is outside 2..=16"),
+            (TrellisSpec { l_bits: 0, ..good }, 64, "state width 0 is outside 2..=16"),
+            (TrellisSpec { half_bits: 0, ..good }, 0, "rate of 0 half-bits is outside 2..=16"),
+            (TrellisSpec { half_bits: 64, ..good }, 1024, "rate of 64 half-bits is outside 2..=16"),
+            (TrellisSpec { l_bits: 2, half_bits: 16, ..good }, 256, "a shift of 8 bits exceeds the 2-bit state"),
+        ];
+        for (spec, bytes, what) in bad {
+            let stream = vec![0xFF; bytes];
+            assert_eq!(stream.len(), spec.stream_bytes(), "{spec:?}: a bit stream of the length such a code would have");
+            let decoded = [std::panic::catch_unwind(|| states(&spec, &stream, 3).len()), std::panic::catch_unwind(|| fragment(&spec, &stream, 3).len())];
+            for decoded in decoded {
+                let message = decoded.expect_err("no states").downcast::<String>().expect("a message");
+                assert!(message.starts_with("a lane decodes a valid code") && message.contains(what), "{spec:?}: {message}");
+            }
+        }
     }
 
     /// The table of the module, and ADR-010 "The layout".
