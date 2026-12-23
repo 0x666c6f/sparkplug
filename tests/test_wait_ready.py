@@ -289,20 +289,21 @@ class WaitReady(unittest.TestCase):
         path, calls = self.curl('printf "%s\\n" "$@" >> "$CALLS"', "exit 3")
         trap = calls.with_name("trap")
         for text in (f"$(touch {trap})", f"`touch {trap}`", f"1; touch {trap}", f"1 & touch {trap}", f"a[$(touch {trap})]", "*", "a b", '"', "\\"):
-            for variable, url in (("SPARKPLUG_PORT", f"http://127.0.0.1:{text}/healthz"), ("SPARKPLUG_HOST", f"http://{text}:1/healthz")):
-                calls.write_text("", encoding="utf-8")
-                code, said = self.probe("0", PATH=path, **{"SPARKPLUG_PORT": 1, variable: text})
-                self.assertEqual((code, said), (1, f"not ready after 0 s (last status: none, {url})"))
-                self.assertEqual(read(calls).splitlines()[-1], url, "one word, as it stands")
-            self.assertEqual(self.probe("0", PATH=path, MAINPID=text), (1, f"the server (pid {text}) exited before it was ready"))
+            calls.write_text("", encoding="utf-8")
+            self.assertEqual(self.probe("0", PATH=path, SPARKPLUG_PORT=text), (2, f"SPARKPLUG_PORT is a port from 1 to 65535, not '{text}'"))
+            self.assertEqual(read(calls), "", "a port that is none is refused before anybody is asked")
+            url = f"http://{text}:1/healthz"
+            code, said = self.probe("0", PATH=path, SPARKPLUG_PORT=1, SPARKPLUG_HOST=text)
+            self.assertEqual((code, said), (1, f"not ready after 0 s (last status: none, {url})"))
+            self.assertEqual(read(calls).splitlines()[-1], url, "one word, as it stands")
+            self.assertEqual(self.probe("0", PATH=path, MAINPID=text), (2, f"MAINPID is the number of a process, not '{text}'"))
             self.assertEqual(self.probe(text, PATH=path)[0], 2)
         self.assertFalse(trap.exists())
 
     def test_a_port_that_is_none(self):
-        # The real curl refuses these by itself, and nobody is asked.
-        for port in ("http", "70000", "-1", "80:80", "1.5"):
-            code, said = self.probe("0", port=port)
-            self.assertEqual((code, said), (1, f"not ready after 0 s (last status: none, http://127.0.0.1:{port}/healthz)"))
+        # The script refuses these itself, before curl is asked.
+        for port in ("http", "70000", "-1", "80:80", "1.5", "0", "65536"):
+            self.assertEqual(self.probe("0", port=port), (2, f"SPARKPLUG_PORT is a port from 1 to 65535, not '{port}'"))
 
     def test_without_curl_it_says_so(self):
         with tempfile.TemporaryDirectory() as empty:
