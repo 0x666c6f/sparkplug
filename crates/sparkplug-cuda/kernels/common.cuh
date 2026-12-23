@@ -102,7 +102,11 @@ __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0
  * this one's tail and are waiting when it ends, instead of being launched after it. Nothing reads
  * a predecessor's output before the wait; a kernel that streams weights, which no kernel writes,
  * may request them first (spk_pdl_wait / spk_pdl_trigger separately). Without the launch
- * attribute both instructions are no-ops. */
+ * attribute both instructions are no-ops.
+ *
+ * Behind the wait a predecessor's output takes a plain load, never `.nc`, which the wait does not
+ * order (spk_l2hint.cuh). So no __ldg, and no `const T* __restrict__` parameter of a kernel: nvcc
+ * loads through one with `.nc` by itself. Both are for weights. */
 __device__ __forceinline__ void spk_pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
 __device__ __forceinline__ void spk_pdl_trigger() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
 __device__ __forceinline__ void spk_pdl_entry() {

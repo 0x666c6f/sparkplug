@@ -14,8 +14,13 @@ unsafe extern "C" {
     safe fn fail_next_end();
     safe fn fail_next_instantiate();
     safe fn fail_next_wait();
+    safe fn fail_next_graph();
+    safe fn fail_next_sync();
+    safe fn fail_malloc_in(calls: i32);
     safe fn capture_ends() -> i32;
     safe fn live_handles() -> i32;
+    safe fn live_objects() -> i32;
+    fn trace_kernels(rt: *mut SpkRt);
     fn clean_runtime(rt: *const SpkRt) -> bool;
     fn on_side(rt: *const SpkRt) -> bool;
     fn watch_drop(rt: *const SpkRt);
@@ -151,4 +156,128 @@ fn drop_ends_capture_before_sync_even_during_unwind() {
     // SAFETY: null asks only about thread-local stub state after destruction.
     assert!(unsafe { clean_runtime(std::ptr::null()) });
     assert_eq!(live_handles(), 0);
+}
+
+fn kernel(d: &mut Device) -> Result<(), BackendError> {
+    d.launch(&KernelCall::ResidNorm(&SpkResidNormArgs::default()))
+}
+
+/// CUDA keeps the error of a failed call until somebody asks for it, and the next to ask is the check behind the
+/// next kernel. After a graph that could not be launched that is the first kernel of the eager step in its place.
+#[test]
+fn the_error_of_a_failed_call_is_not_the_next_kernels() {
+    let mut d = Device::create().unwrap();
+    d.begin_graph().unwrap();
+    kernel(&mut d).unwrap();
+    let graph = d.end_graph().unwrap();
+    type Call = fn(&mut Device, GraphId) -> Result<(), BackendError>;
+    let calls: [(&str, Call); 4] = [
+        ("a graph", |d, g| {
+            fail_next_graph();
+            d.run_graph(g)
+        }),
+        ("a sync", |d, _| {
+            fail_next_sync();
+            d.sync()
+        }),
+        // The stub refuses both.
+        ("an unregistration", |d, _| d.release(HostRegion { addr: 0x1000, bytes: 64 })),
+        ("pinned memory", |d, _| d.alloc(64, MemClass::Staging).map(drop)),
+    ];
+    for (what, fails) in calls {
+        assert!(matches!(fails(&mut d, graph), Err(BackendError::Device(why)) if why.ends_with("injected error")), "{what}");
+        kernel(&mut d).unwrap_or_else(|e| panic!("the kernel after {what}: {e}"));
+    }
+}
+
+/// With `SPARKPLUG_KERNEL_TRACE` every launch is waited for, and a fault belongs to the kernel that was.
+#[test]
+fn a_traced_fault_has_the_name_of_its_kernel() {
+    let mut d = Device::create().unwrap();
+    // SAFETY: the device owns the live test runtime.
+    unsafe { trace_kernels(d.rt) };
+    kernel(&mut d).unwrap();
+    fail_next_sync();
+    let Err(BackendError::Device(why)) = kernel(&mut d) else { panic!("the fault was not reported") };
+    assert!(why.contains("resid_norm: injected error"), "{why}");
+    kernel(&mut d).unwrap();
+}
+
+/// The five allocations of a runtime fail one after the other: each time all that was made is given back, no error
+/// stays behind for the kernels of another runtime, and out of memory is called that.
+#[test]
+fn a_runtime_that_cannot_be_made_leaves_nothing_behind() {
+    let mut d = Device::create().unwrap();
+    let objects = live_objects();
+    for nth in 1..=5 {
+        fail_malloc_in(nth);
+        assert!(matches!(Device::create(), Err(BackendError::OutOfMemory(_))), "allocation {nth}");
+        assert_eq!(live_objects(), objects, "allocation {nth}");
+        kernel(&mut d).unwrap_or_else(|e| panic!("allocation {nth}: {e}"));
+    }
+    drop(d);
+    assert_eq!(live_objects(), 0);
+}
+
+/// To destroy a graph or a runtime returns nothing. If the wait before it fails, no kernel is blamed for that.
+#[test]
+fn the_error_of_a_destructor_is_not_the_next_kernels() {
+    let (mut d, other) = (Device::create().unwrap(), Device::create().unwrap());
+    d.begin_graph().unwrap();
+    kernel(&mut d).unwrap();
+    d.end_graph().unwrap();
+    let parts = d.graphs.pop().unwrap();
+    fail_next_sync();
+    d.destroy_parts(parts);
+    kernel(&mut d).unwrap();
+    fail_next_sync();
+    drop(other);
+    kernel(&mut d).unwrap();
+}
+
+#[test]
+fn out_of_memory_says_how_much_was_asked_for() {
+    let mut d = Device::create().unwrap();
+    fail_malloc_in(1);
+    assert_eq!(d.alloc(12_345, MemClass::Scratch).map(drop), Err(BackendError::OutOfMemory(12_345)));
+    d.alloc(64, MemClass::Scratch).map(|buf| d.free(buf)).unwrap();
+}
+
+/// `cudaFree` has to wait for the kernels, and to wait for a stream that is captured ends the capture. So neither
+/// memory nor a registration goes while one is open, as nothing is allocated then.
+#[test]
+fn nothing_is_freed_into_a_capture() {
+    let mut d = Device::create().unwrap();
+    let buf = d.alloc(64, MemClass::State).unwrap();
+    d.begin_graph().unwrap();
+    kernel(&mut d).unwrap();
+    // SAFETY: `buf` is the live runtime's.
+    assert_eq!(unsafe { ffi::spk_rt_free(d.rt, buf.dev as *mut c_void, SPK_MEM_STATE) }, SPK_E_CAPTURE);
+    assert!(matches!(d.release(HostRegion { addr: 0x1000, bytes: 64 }), Err(BackendError::Capture(_))));
+    let graph = d.end_graph().unwrap();
+    d.run_graph(graph).unwrap();
+    // SAFETY: the device owns the live test runtime.
+    assert!(unsafe { clean_runtime(d.rt) });
+    d.free(buf);
+}
+
+/// A region that CUDA would not unregister is tried again when the device goes: its owner is still to free it.
+#[test]
+fn a_region_that_stays_registered_is_not_forgotten() {
+    let mut d = Device::create().unwrap();
+    d.adopted.push(0x1000);
+    assert!(d.release(HostRegion { addr: 0x1000, bytes: 64 }).is_err());
+    assert_eq!(d.adopted, [0x1000]);
+}
+
+/// A range is the host's only if all of it lies in one allocation, also where its end is past the last address.
+#[test]
+fn a_host_range_lies_inside_its_allocation() {
+    let mut d = Device::create().unwrap();
+    d.host_of.insert(0x1000, (0x7000, 64));
+    let at = |dev, len| d.host_range(dev, len).map(|p| p as u64);
+    assert_eq!([at(0x1000, 64), at(0x1010, 48), at(0x1040, 0)], [Some(0x7000), Some(0x7010), Some(0x7040)]);
+    for (dev, len) in [(0xFFF, 1), (0x1000, 65), (0x1010, 49), (0x1041, 0), (0x1010, u64::MAX), (0x1010, u64::MAX - 0x100F), (u64::MAX, 1), (u64::MAX - 7, 8)] {
+        assert_eq!(at(dev, len), None, "{dev:#x} + {len:#x}");
+    }
 }
