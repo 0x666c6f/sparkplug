@@ -15,7 +15,7 @@ use sparkplug_core::engine::request::Usage;
 use sparkplug_core::engine::{FinishReason, KPolicy, Timings};
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::testing::CallFilter;
-use sparkplug_core::{Engine, Event, GenerateRequest, Generation, Health, Rejected, StreamDecoder, Tokenizer};
+use sparkplug_core::{Engine, EngineError, Event, GenerateRequest, Generation, Health, Rejected, StreamDecoder, Tokenizer};
 use sparkplug_format::Tekken;
 use sparkplug_server::{metrics, router, router_with, serve_with, AppState, Grammar, Outcome, ServerConfig, TokenSource};
 
@@ -156,6 +156,67 @@ async fn a_panic_on_the_engine_thread_fails_the_requests_and_the_health_check() 
     for line in ["sparkplug_engine_state{state=\"failed\"} 1\n", "sparkplug_requests_total{outcome=\"failed\"} 2\n", "sparkplug_device_errors_total 2\n"] {
         assert!(m.contains(line), "missing {line:?} in\n{m}");
     }
+}
+
+/// §6.9: a request for whose state the device has no memory (`--on-demand-kv`) is refused with 429 `memory_full`
+/// and told when to come again, whichever endpoint it came to and whether it had begun or not. A stream is
+/// open by then, and says so with its last event. Such a request counts as refused, and nobody else notices.
+#[tokio::test]
+async fn a_request_the_device_has_no_memory_for_is_refused_on_every_endpoint() {
+    let rig = scripted(server_config());
+    rig.source.manual();
+    let why = "no memory for 4096 positions";
+    let is_full = |e: &Value| {
+        assert_eq!((&e["code"], &e["type"], &e["param"]), (&json!("memory_full"), &json!("rate_limit_error"), &Value::Null), "{e}");
+        assert!(e["message"].as_str().unwrap().contains(why), "{e}");
+    };
+    let asks =
+        [(POSTED[0], json!({"messages": [{"role": "user", "content": "hi"}]})), (POSTED[1], json!({"prompt": "hi"})), (POSTED[2], json!({"input": "hi"}))];
+    let mut i = 0;
+    for (path, ask) in &asks {
+        for (stream, begun) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut ask = ask.clone();
+            ask["stream"] = stream.into();
+            let (app, request) = (rig.app.clone(), to(path, &body(ask)));
+            let asked = tokio::spawn(async move { call(&app, request).await });
+            let feed = rig.source.feed(i).await;
+            if begun {
+                feed.send(Event::Started { prompt_tokens: 5, cached_tokens: 0, queue_wait: Duration::ZERO }).await.unwrap();
+                feed.send(Event::Tokens { ids: rig.ids(&["Hello"]).into_iter().collect(), logprobs: None }).await.unwrap();
+            }
+            feed.send(Event::Failed(EngineError::OutOfMemory(why.into()))).await.unwrap();
+            let (status, headers, text) = asked.await.unwrap();
+            i += 1;
+            let retry_after = headers.iter().find(|(name, _)| name == "retry-after").map(|(_, seconds)| seconds.as_str());
+            if !stream {
+                assert_eq!((status, retry_after), (StatusCode::TOO_MANY_REQUESTS, Some("5")), "{path}, begun: {begun}: {text}");
+                is_full(&serde_json::from_str::<Value>(&text).unwrap()["error"]);
+                continue;
+            }
+            // Its status and its headers went out before the engine knew.
+            assert_eq!((status, retry_after), (StatusCode::OK, None), "{path}: {text}");
+            assert_eq!((text.contains("Hello"), text.contains("[DONE]")), (begun, false), "{path}: {text}");
+            let last = text.trim_end().rsplit("\n\n").next().unwrap();
+            let last: Value = serde_json::from_str(last.split_once("data: ").unwrap().1).unwrap();
+            if *path == POSTED[2] {
+                // `sdk/openapi.json` has one code for a response that failed, whatever it failed of.
+                let error = &last["response"]["error"];
+                assert_eq!((&last["type"], &last["response"]["status"], &error["code"]), (&json!("response.failed"), &json!("failed"), &json!("server_error")));
+                assert!(error["message"].as_str().unwrap().contains(why), "{last}");
+            } else {
+                is_full(&last["error"]);
+            }
+        }
+    }
+    let m = rig.state.metrics();
+    assert_eq!((m.outcome(Outcome::Rejected), m.outcome(Outcome::Failed), m.outcome(Outcome::Cancelled)), (12, 0, 0));
+    // The next one is answered.
+    let app = rig.app.clone();
+    let next = tokio::spawn(async move { call(&app, chat(&body(json!({"messages": [{"role": "user", "content": "hi"}]})))).await });
+    let feed = rig.source.feed(i).await;
+    feed.send(Event::Tokens { ids: rig.ids(&["Hello", "</s>"]).into_iter().collect(), logprobs: None }).await.unwrap();
+    feed.send(Event::Finished { reason: FinishReason::Stop, usage: Usage::default(), timings: Timings::default() }).await.unwrap();
+    assert_eq!(next.await.unwrap().0, StatusCode::OK);
 }
 
 /// The rig's tokenizer with two bugs: it panics over a text with `BUG` in it, and over this token in an answer.
