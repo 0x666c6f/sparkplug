@@ -76,6 +76,12 @@ WAIVED = {
     "inventory::tests::the_real_headers_match_when_given",
     "l2hint::tests::nvcc_compiles_the_blueprint_header",
     "l2hint::tests::ptxas_accepts_every_generated_form",
+    # `#[ignore]`, and built with `--features cuda` only: memory on demand on the device itself, which they need alone.
+    "a_commit_without_memory_is_refused_whole_and_the_other_ranges_live",
+    "a_graph_captured_before_the_memory_came_runs_when_it_is_there_and_when_it_is_there_again",
+    "a_range_is_reserved_without_memory_and_holds_what_is_written_once_it_has_some",
+    "memory_that_was_given_back_comes_back_zeroed_and_the_chunk_before_it_is_whole",
+    "without_the_option_state_is_allocated_whole",
 }
 
 BINARY = re.compile(r"^ +(?:Running (.*\((.+)\))|(Doc-tests .*))$")

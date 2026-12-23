@@ -64,14 +64,29 @@ inline int cudaFree(void* p) {
   free(p);
   return 0;
 }
-inline int cudaMemsetAsync(void*, int, size_t, int) { return 0; }
+/* Memory on demand (cuda.h): a write to an address that has none is what a device faults on. */
+namespace driver { inline bool writable(const void*, size_t); }
+inline thread_local int faults;
+inline thread_local bool fail_memset;
+inline int cudaMemsetAsync(void* p, int value, size_t n, int) {
+  if (std::exchange(fail_memset, false)) return failed(cudaErrorInvalidValue);
+  if (!driver::writable(p, n)) return ++faults, failed(cudaErrorInvalidValue);
+#ifndef SPK_STUB_NO_MEMSET /* tests/launchers: what a launcher is handed there is an address and no memory */
+  memset(p, value, n);
+#endif
+  return 0;
+}
 inline int cudaHostRegister(...) { return failed(cudaErrorNotSupported); }
 inline int cudaHostUnregister(...) { return failed(cudaErrorNotSupported); }
 inline int cudaHostAlloc(...) { return failed(cudaErrorNotSupported); }
 inline int cudaFreeHost(...) { return failed(cudaErrorNotSupported); }
 inline int cudaHostGetDevicePointer(...) { return failed(cudaErrorNotSupported); }
 inline int cudaMemAdvise(...) { return failed(cudaErrorNotSupported); }
-inline int cudaMemcpyAsync(void* to, const void* from, size_t n, int, int s) { memmove(to, from, n); return give(OpCopy, s); }
+inline int cudaMemcpyAsync(void* to, const void* from, size_t n, int, int s) {
+  if (!driver::writable(to, n)) return ++faults, failed(cudaErrorInvalidValue);
+  memmove(to, from, n);
+  return give(OpCopy, s);
+}
 inline const char* cudaGetErrorString(int) { return "injected error"; }
 
 inline int cudaEventRecord(int e, int s) {

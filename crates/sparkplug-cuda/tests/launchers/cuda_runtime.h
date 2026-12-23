@@ -1,6 +1,8 @@
 /* What the launchers use of CUDA, for the host compiler (tests/launchers.rs): the names of the language, and the calls
  * that launch, next to the runtime of tests/capture. A launch is written down, and no kernel runs. */
 #pragma once
+/* The buffers of a launcher are addresses here, and nothing is behind them: a memset writes nothing. */
+#define SPK_STUB_NO_MEMSET 1
 #include "../capture/cuda_runtime.h"
 
 #include <algorithm>

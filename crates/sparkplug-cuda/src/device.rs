@@ -173,6 +173,35 @@ impl Device {
         // What could not be freed stays on the list, for the drop to try again.
     }
 
+    /// Whether this device gives memory on demand and in which chunks, and what the ranges it has reserved hold.
+    /// `Err` with the reason if it does not: [`VmmOps::reserve`](crate::vmm::VmmOps::reserve) allocates then.
+    pub fn vmm_info(&mut self) -> Result<ffi::SpkVmmInfo, BackendError> {
+        let mut info = ffi::SpkVmmInfo::default();
+        // SAFETY: `rt` is live and `info` a valid out pointer.
+        self.check(unsafe { ffi::spk_rt_vmm_probe(self.rt, &mut info) }, "spk_rt_vmm_probe")?;
+        if info.supported == 0 {
+            // SAFETY: `rt` is live; the string is valid until the next call on it.
+            let why = unsafe { CStr::from_ptr(ffi::spk_rt_last_error(self.rt)) }.to_string_lossy().into_owned();
+            return Err(BackendError::Unsupported(why));
+        }
+        Ok(info)
+    }
+
+    /// No more than `bytes` bytes of memory on demand at once, in whole chunks; 0 for no limit but the machine's.
+    pub fn vmm_limit(&mut self, bytes: u64) -> Result<(), BackendError> {
+        // SAFETY: `rt` is live.
+        self.check(unsafe { ffi::spk_rt_vmm_limit(self.rt, bytes) }, "spk_rt_vmm_limit")
+    }
+
+    /// A call on a range of memory on demand. The shim says nothing of how much was missing: that is the caller's
+    /// to know.
+    fn ranged(&mut self, s: SpkStatus, what: &str, bytes: u64) -> Result<(), BackendError> {
+        self.check(s, what).map_err(|e| match e {
+            BackendError::OutOfMemory(_) => BackendError::OutOfMemory(bytes),
+            e => e,
+        })
+    }
+
     pub fn adopt(&mut self, region: HostRegion, read_only: bool) -> Result<Dev, BackendError> {
         let flags = SPK_REG_MAPPED | if read_only { SPK_REG_READ_ONLY } else { 0 };
         let mut dev = std::ptr::null_mut();
@@ -455,6 +484,56 @@ impl Device {
         // to write, and that `image` has room for their planes; the out pointer is valid.
         self.check(unsafe { ffi::spk_rt_s2_pack(self.rt, experts, image as *mut c_void, install as u32, &mut stats) }, "spk_rt_s2_pack")?;
         Ok(Some(stats))
+    }
+}
+
+/// Memory on demand as the shim gives it (`shim/vmm.h`). The ranges are on the list of what the device frees when it
+/// is dropped, like every other allocation.
+impl crate::vmm::VmmOps for Device {
+    fn reserve(&mut self, bytes: u64) -> Result<(Dev, u64), BackendError> {
+        if self.host_visible {
+            // One address on both sides is pinned memory, which is there whole.
+            let buf = self.alloc(bytes, MemClass::State)?;
+            self.zero(buf.dev, 0, bytes)?;
+            return Ok((buf.dev, 0));
+        }
+        let (mut dev, mut chunk) = (std::ptr::null_mut(), 0u64);
+        // SAFETY: valid out pointers; `rt` is live.
+        let s = unsafe { ffi::spk_rt_alloc_demand(self.rt, bytes, SPK_MEM_STATE, &mut dev, &mut chunk) };
+        self.ranged(s, "spk_rt_alloc_demand", bytes)?;
+        self.live.insert(dev as u64, SPK_MEM_STATE);
+        Ok((dev as u64, chunk))
+    }
+
+    fn commit(&mut self, base: Dev, offset: u64, bytes: u64) -> Result<(), BackendError> {
+        // SAFETY: `base` is a range of this runtime, or memory the shim has nothing to do for.
+        let s = unsafe { ffi::spk_rt_commit_range(self.rt, base as *mut c_void, offset, bytes) };
+        self.ranged(s, "spk_rt_commit_range", bytes)
+    }
+
+    fn decommit(&mut self, base: Dev, offset: u64, bytes: u64) -> Result<(), BackendError> {
+        // SAFETY: as in `commit`. The shim waits for both lanes before any memory goes.
+        let s = unsafe { ffi::spk_rt_release_range(self.rt, base as *mut c_void, offset, bytes) };
+        self.ranged(s, "spk_rt_release_range", bytes)
+    }
+
+    fn zero(&mut self, base: Dev, offset: u64, bytes: u64) -> Result<(), BackendError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if let Some(p) = self.host_range(base + offset, bytes) {
+            self.sync()?;
+            // SAFETY: `p..p + bytes` lies inside a live host-visible allocation (`host_range`).
+            unsafe { std::ptr::write_bytes(p, 0, bytes as usize) };
+            return Ok(());
+        }
+        // SAFETY: `[base + offset, base + offset + bytes)` is device memory of this runtime: the caller's contract.
+        let s = unsafe { ffi::spk_rt_zero_range(self.rt, base as *mut c_void, offset, bytes) };
+        self.ranged(s, "spk_rt_zero_range", bytes)
+    }
+
+    fn unreserve(&mut self, base: Dev) {
+        self.free(Buf { dev: base, bytes: 0, class: MemClass::State })
     }
 }
 

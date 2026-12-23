@@ -3,6 +3,7 @@
 //! A server that starts on a machine whose memory something else has filled may come up and answer nonsense
 //! (docs/M2_NOTES.md §11, item 5). So `serve` holds its plan against what is available before it takes any of
 //! it, and `doctor` says the same without starting. `bench` looks before each of its engines (`bench::room`).
+use sparkplug_core::arch::StateGeometry;
 use sparkplug_core::backend::ExpertRing;
 use sparkplug_core::engine::{control_bytes, EngineConfig};
 use sparkplug_core::profile::ResolvedProfile;
@@ -26,12 +27,18 @@ pub fn size(bytes: u64) -> String {
 
 /// The memory `serve` takes before its first request, by the formulas of `HostStatePool::new` and of
 /// the engine's start. Left out: the draft head's screen (some 40 MiB) and what CUDA keeps for itself.
+///
+/// With `--on-demand-kv` it is two figures: what the start reserves ([`Plan::total`]) and what it takes
+/// ([`Plan::committed`]). The difference has addresses and no memory until requests reach it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Plan {
     /// A copy in device memory, or the pages of the file.
     pub weights: u64,
     /// KV rows, indexer keys and recurrent rings of the slots.
     pub slots: u64,
+    /// Of `slots`: the KV rows and indexer keys that have their addresses at the start and their memory when a
+    /// request reaches them (`--on-demand-kv`). 0 where the start takes all of it.
+    pub on_demand: u64,
     pub checkpoints: u64,
     /// The budget of `--ram-tier`. It is taken whole at start-up, less what makes no whole frame.
     pub ram_tier: u64,
@@ -48,6 +55,27 @@ pub struct Shortage {
     pub wanted: String,
     /// `40.00 GiB are available`, or `the machine has 13.00 GiB` if waiting would not help.
     pub room: String,
+}
+
+/// A start that fits, and reserves more than there is: `--on-demand-kv` lets it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Overcommit {
+    /// `60.00 GiB are reserved (35.00 GiB at the start, 25.00 GiB of KV on demand)`.
+    pub reserved: String,
+    /// `40.00 GiB are available`, or `the machine has 48.00 GiB` if no wait would bring all of it.
+    pub room: String,
+    /// Reserved bytes, with what has to stay free, beyond what is available.
+    pub beyond: u64,
+}
+
+/// The chunk the device gives memory on demand in where nothing has asked it yet (`doctor`): 2 MiB.
+pub const DEMAND_CHUNK: u64 = 2 << 20;
+
+/// The bytes of `slots` slots of `max_context` tokens that come on demand in chunks of `chunk` bytes: every KV
+/// layer's rows and keys are a range of their own, and one smaller than a chunk is allocated whole.
+pub fn on_demand_bytes(geometry: &StateGeometry, slots: u32, max_context: u32, chunk: u64) -> u64 {
+    let range = |width: u32| Some(max_context as u64 * width as u64).filter(|bytes| chunk > 0 && *bytes >= chunk).unwrap_or(0);
+    slots.max(1) as u64 * geometry.kv_layers as u64 * (range(geometry.kv_row_bytes) + range(geometry.index_key_bytes))
 }
 
 /// The entries and the rows of a step program at most, on a backend that takes `entries` and `rows`.
@@ -84,6 +112,7 @@ impl Plan {
         Plan {
             weights: store.artifact().payload_span(),
             slots: slots as u64 * (kv + geometry.ring_entries.max(1) as u64 * record),
+            on_demand: 0,
             checkpoints: if geometry.recurrent_bytes > 0 { records * record } else { 0 },
             ram_tier: e.ram_tier,
             scratch: scratch.total() + control,
@@ -96,8 +125,33 @@ impl Plan {
         [("weights", self.weights), ("slots", self.slots), ("checkpoints", self.checkpoints), ("ram_tier", self.ram_tier), ("scratch", self.scratch)]
     }
 
+    /// What the start reserves: all of it has addresses, and without `--on-demand-kv` memory too.
     pub fn total(&self) -> u64 {
         self.parts().iter().fold(0, |sum, (_, bytes)| sum.saturating_add(*bytes))
+    }
+
+    /// What the start takes of the machine's memory: [`Plan::total`] less what comes on demand.
+    pub fn committed(&self) -> u64 {
+        self.total().saturating_sub(self.on_demand)
+    }
+
+    /// The plan of what the start takes: the slots without what comes on demand.
+    fn at_start(&self) -> Plan {
+        Plan { slots: self.slots.saturating_sub(self.on_demand), on_demand: 0, ..*self }
+    }
+
+    /// `weights 30.00 GiB, slots 6.00 GiB, …`: the parts that are not empty.
+    fn named(&self) -> String {
+        let parts: Vec<String> = self.parts().iter().filter(|(_, bytes)| *bytes > 0).map(|(part, bytes)| format!("{part} {}", size(*bytes))).collect();
+        parts.join(", ").replace('_', " ")
+    }
+
+    /// `41.00 GiB`, or with memory on demand `41.00 GiB reserved, 35.00 GiB at the start (6.00 GiB of KV on demand)`.
+    pub fn sizes(&self) -> String {
+        match self.on_demand {
+            0 => size(self.total()),
+            late => format!("{} reserved, {} at the start ({} of KV on demand)", size(self.total()), size(self.committed()), size(late)),
+        }
     }
 
     /// `sparkplug_memory_plan_bytes`: what the memory of a server that has run for a while is held against.
@@ -106,24 +160,45 @@ impl Plan {
         for (part, bytes) in self.parts() {
             telemetry.set_gauge("memory_plan_bytes", HELP, &format!("{{part=\"{part}\"}}"), bytes as f64);
         }
+        const LATE: &str = "Of the slots in the memory plan: KV rows and indexer keys that are reserved at the start and get their memory on demand.";
+        telemetry.set_gauge("memory_plan_on_demand_bytes", LATE, "", self.on_demand as f64);
     }
 
     /// What a machine with `total` bytes of memory, of which `available` are free, lacks for this start: `reserve`
     /// bytes have to be left when it has taken what it needs. What comes with use only has to fit into the machine; who
-    /// has the rest of it now may be gone when it is wanted.
+    /// has the rest of it now may be gone when it is wanted. What comes on demand is not asked for here: the start
+    /// takes none of it, and [`Plan::overcommit`] says how much of it there may never be.
     pub fn shortage(&self, total: u64, available: u64, reserve: u64) -> Option<Shortage> {
-        let late = Plan { weights: 0, ..*self };
+        let start = self.at_start();
+        let late = Plan { weights: 0, ..start };
         let (needed, room) = match self.comes_with_use {
             true if late.total().saturating_add(reserve) > total => (Some(late), format!("the machine has {}", size(total))),
             true if reserve > available => (None, format!("{} are available", size(available))),
-            false if self.total().saturating_add(reserve) > available => (Some(*self), format!("{} are available", size(available))),
+            false if start.total().saturating_add(reserve) > available => (Some(start), format!("{} are available", size(available))),
             _ => return None,
         };
+        let on_demand = match self.on_demand {
+            0 => String::new(),
+            bytes => format!("; {} more of KV are reserved and come on demand", size(bytes)),
+        };
         let needed = needed.map_or(String::new(), |plan| {
-            let parts: Vec<String> = plan.parts().iter().filter(|(_, bytes)| *bytes > 0).map(|(part, bytes)| format!("{part} {}", size(*bytes))).collect();
-            format!("{} are needed ({}) and ", size(plan.total()), parts.join(", ").replace('_', " "))
+            let when = if self.on_demand > 0 { " at the start" } else { "" };
+            format!("{} are needed{when} ({}{on_demand}) and ", size(plan.total()), plan.named())
         });
         Some(Shortage { wanted: format!("{needed}{} have to stay free", size(reserve)), room })
+    }
+
+    /// Whether this start reserves more than the machine can give while `reserve` bytes stay free: more than is
+    /// `available` now, or more than its `total`. Only a plan with memory on demand can, and it may start all the same;
+    /// a request that then finds no memory for its state fails alone.
+    pub fn overcommit(&self, total: u64, available: u64, reserve: u64) -> Option<Overcommit> {
+        let wanted = self.total().saturating_add(reserve);
+        if self.on_demand == 0 || wanted <= available {
+            return None;
+        }
+        let room = if wanted > total { format!("the machine has {}", size(total)) } else { format!("{} are available", size(available)) };
+        let reserved = format!("{} are reserved ({} at the start, {} of KV on demand)", size(self.total()), size(self.committed()), size(self.on_demand));
+        Some(Overcommit { reserved, room, beyond: wanted - available })
     }
 
     /// Whether the server may start there. Until what comes with use can be had, requests are refused.
@@ -153,9 +228,20 @@ pub fn spare(total: u64) -> u64 {
     total / 20
 }
 
-/// [`Plan::fits`] on this machine, now. Where the kernel does not say what is available, it does.
+/// [`Plan::fits`] on this machine, now. Where the kernel does not say what is available, it does. A start that fits
+/// and reserves more than there is says so and goes on.
 pub fn check(plan: &Plan, reserve: u64) -> Result<()> {
-    MemInfo::read().map_or(Ok(()), |info| plan.fits(info.total, info.available, reserve))
+    let Some(info) = MemInfo::read() else { return Ok(()) };
+    plan.fits(info.total, info.available, reserve)?;
+    if let Some(over) = plan.overcommit(info.total, info.available, reserve) {
+        tracing::warn!(
+            "--on-demand-kv: {}, and {}: {} of it may never be there, and a request that finds no memory for its state fails alone",
+            over.reserved,
+            over.room,
+            size(over.beyond)
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -166,7 +252,7 @@ mod tests {
 
     #[test]
     fn a_start_leaves_the_reserve() {
-        let plan = Plan { weights: 30 * GIB, slots: 6 * GIB, checkpoints: 4 * GIB, ram_tier: 0, scratch: GIB, comes_with_use: false };
+        let plan = Plan { weights: 30 * GIB, slots: 6 * GIB, checkpoints: 4 * GIB, ram_tier: 0, scratch: GIB, comes_with_use: false, on_demand: 0 };
         assert_eq!(plan.total(), 41 * GIB);
         let spark = 121 * GIB;
         assert!(plan.fits(spark, 43 * GIB, 2 * GIB).is_ok());
@@ -185,7 +271,7 @@ mod tests {
     /// try to make it.
     #[test]
     fn what_comes_with_use_has_to_fit_into_the_machine() {
-        let late = Plan { weights: 30 * GIB, slots: 6 * GIB, checkpoints: 4 * GIB, ram_tier: 0, scratch: GIB, comes_with_use: true };
+        let late = Plan { weights: 30 * GIB, slots: 6 * GIB, checkpoints: 4 * GIB, ram_tier: 0, scratch: GIB, comes_with_use: true, on_demand: 0 };
         assert!(late.fits(13 * GIB, 3 * GIB, 2 * GIB).is_ok(), "the weights are pages of the file");
         let f = late.fits(121 * GIB, GIB, 2 * GIB).unwrap_err();
         assert!(f.code == OUT_OF_MEMORY && f.message.starts_with("not enough memory: 2.00 GiB have to stay free"), "{}", f.message);
@@ -250,7 +336,7 @@ mod tests {
     /// The words of a shortage are for whoever asks: only `serve` has a flag for what stays free.
     #[test]
     fn a_shortage_names_no_flag() {
-        let plan = Plan { weights: 30 * GIB, slots: 6 * GIB, checkpoints: 0, ram_tier: GIB, scratch: GIB, comes_with_use: false };
+        let plan = Plan { weights: 30 * GIB, slots: 6 * GIB, checkpoints: 0, ram_tier: GIB, scratch: GIB, comes_with_use: false, on_demand: 0 };
         assert_eq!(plan.shortage(121 * GIB, 40 * GIB, 2 * GIB), None);
         let wanted = "38.00 GiB are needed (weights 30.00 GiB, slots 6.00 GiB, ram tier 1.00 GiB, scratch 1.00 GiB) and 2.00 GiB have to stay free";
         let room = "39.00 GiB are available";
@@ -265,11 +351,71 @@ mod tests {
     #[test]
     fn every_part_is_on_the_page() {
         let t = Telemetry::default();
-        Plan { weights: 5, slots: 4, checkpoints: 3, ram_tier: 2, scratch: 1, comes_with_use: true }.publish(&t);
+        Plan { weights: 5, slots: 4, checkpoints: 3, ram_tier: 2, scratch: 1, comes_with_use: true, on_demand: 3 }.publish(&t);
         let mut page = String::new();
         t.render_prometheus(&mut page);
         for line in ["{part=\"weights\"} 5\n", "{part=\"slots\"} 4\n", "{part=\"checkpoints\"} 3\n", "{part=\"ram_tier\"} 2\n", "{part=\"scratch\"} 1\n"] {
             assert!(page.contains(&format!("sparkplug_memory_plan_bytes{line}")), "{line} in {page}");
         }
+        // The parts are what is reserved; what of the slots waits for its memory is a figure of its own.
+        assert!(page.contains("sparkplug_memory_plan_on_demand_bytes 3\n"), "{page}");
+    }
+
+    /// 8 slots of a model whose KV is 3 GiB a slot, and 1 GiB of rings in all.
+    const ON_DEMAND: Plan =
+        Plan { weights: 30 * GIB, slots: 25 * GIB, on_demand: 24 * GIB, checkpoints: 4 * GIB, ram_tier: 0, scratch: GIB, comes_with_use: false };
+
+    #[test]
+    fn memory_on_demand_is_reserved_and_not_taken() {
+        let whole = Plan { on_demand: 0, ..ON_DEMAND };
+        assert_eq!((whole.total(), whole.committed(), whole.sizes()), (60 * GIB, 60 * GIB, "60.00 GiB".to_string()));
+        assert_eq!((ON_DEMAND.total(), ON_DEMAND.committed()), (60 * GIB, 36 * GIB));
+        assert_eq!(ON_DEMAND.sizes(), "60.00 GiB reserved, 36.00 GiB at the start (24.00 GiB of KV on demand)");
+        // The start is held to what it takes. Whole, the same plan does not get in.
+        let spark = 121 * GIB;
+        assert!(whole.fits(spark, 40 * GIB, 2 * GIB).is_err());
+        assert!(ON_DEMAND.fits(spark, 38 * GIB, 2 * GIB).is_ok());
+        let f = ON_DEMAND.fits(spark, 38 * GIB - 1, 2 * GIB).unwrap_err();
+        assert_eq!(f.code, OUT_OF_MEMORY);
+        assert_eq!(
+            f.message,
+            "not enough memory: 36.00 GiB are needed at the start (weights 30.00 GiB, slots 1.00 GiB, checkpoints 4.00 GiB, scratch 1.00 GiB; 24.00 GiB more \
+             of KV are reserved and come on demand) and 2.00 GiB have to stay free (--memory-reserve), and 38.00 GiB are available; `sparkplug doctor` with \
+             the same flags names values that fit"
+        );
+    }
+
+    #[test]
+    fn a_start_that_reserves_more_than_there_is_says_so() {
+        let spark = 121 * GIB;
+        assert_eq!(ON_DEMAND.overcommit(spark, 62 * GIB, 2 * GIB), None, "all of it could be had at once");
+        let reserved = "60.00 GiB are reserved (36.00 GiB at the start, 24.00 GiB of KV on demand)".to_string();
+        assert_eq!(
+            ON_DEMAND.overcommit(spark, 40 * GIB, 2 * GIB),
+            Some(Overcommit { reserved: reserved.clone(), room: "40.00 GiB are available".into(), beyond: 22 * GIB })
+        );
+        // No wait brings what the machine does not have.
+        assert_eq!(
+            ON_DEMAND.overcommit(48 * GIB, 40 * GIB, 2 * GIB),
+            Some(Overcommit { reserved, room: "the machine has 48.00 GiB".into(), beyond: 22 * GIB })
+        );
+        // Without memory on demand there is no such start: it is refused.
+        let whole = Plan { on_demand: 0, ..ON_DEMAND };
+        assert_eq!(whole.overcommit(spark, 40 * GIB, 2 * GIB), None);
+        assert!(whole.shortage(spark, 40 * GIB, 2 * GIB).is_some());
+    }
+
+    /// Rows and keys of a KV layer are a range each, and one under a chunk is memory from the start.
+    #[test]
+    fn only_ranges_of_a_chunk_or_more_come_on_demand() {
+        let g = StateGeometry { kv_layers: 3, kv_row_bytes: 4096, index_key_bytes: 16, recurrent_bytes: 0, checkpoint_grid: 64, ring_entries: 0 };
+        let chunk = DEMAND_CHUNK;
+        // 131,072 positions: rows of 512 MiB and keys of 2 MiB, to the byte one chunk.
+        assert_eq!(on_demand_bytes(&g, 2, 131_072, chunk), 2 * 3 * (131_072 * 4096 + 131_072 * 16));
+        // One position fewer, and the keys are allocated whole.
+        assert_eq!(on_demand_bytes(&g, 2, 131_071, chunk), 2 * 3 * (131_071 * 4096));
+        assert_eq!(on_demand_bytes(&g, 0, 131_072, chunk), on_demand_bytes(&g, 1, 131_072, chunk), "a pool has a slot");
+        assert_eq!(on_demand_bytes(&g, 2, 256, chunk), 0, "the tiny fixture: all of it is there");
+        assert_eq!(on_demand_bytes(&g, 2, 131_072, 0), 0, "a backend without chunks has no memory on demand");
     }
 }

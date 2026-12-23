@@ -280,7 +280,10 @@ fn plan_for(store: &MmapStore, backend: &dyn Backend, e: &EngineArgs, p: &PoolAr
     let (arch, router, profile, max_context) = architecture(store, e)?;
     let profile = resolve_runtime_profile(profile, &router, store.tensors()).map_err(|err| Fail::usage(err.to_string()))?.resolved;
     let step = memory::step_size(arch.as_ref(), profile, backend.caps().step_entries, backend.max_program_rows());
-    Ok(Plan { comes_with_use: backend.caps().is_reference, ..Plan::new(store, arch.as_ref(), step, backend.expert_ring(), e, p, max_context) })
+    // What the backend says, not the flag: a device without such memory allocates the state whole.
+    let demand = backend.demand_memory_stats();
+    let on_demand = if demand.enabled { memory::on_demand_bytes(&arch.state_geometry(), p.slots, max_context, demand.chunk_bytes) } else { 0 };
+    Ok(Plan { comes_with_use: backend.caps().is_reference, on_demand, ..Plan::new(store, arch.as_ref(), step, backend.expert_ring(), e, p, max_context) })
 }
 
 /// Makes the backend and places the weights on it. `checked` runs between the two, when the artifact
@@ -315,6 +318,9 @@ fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, p: &PoolArgs, check
             if !policy.is_host() {
                 return Err(policy.needs_device().into());
             }
+            if e.on_demand_kv {
+                tracing::warn!("--on-demand-kv: the reference backend has its state in host memory, whose pages come when they are written to");
+            }
             let (mut backend, prep, context_s) = beside(path, &opts, e.serial_start, || Ok(ReferenceBackend::new()))?;
             checked(&prep.store, &backend)?;
             let (store, load) = prep.store.place_on(opts, &mut backend, prep.load)?;
@@ -337,7 +343,12 @@ fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, p: &PoolArgs, check
         }),
         #[cfg(feature = "cuda")]
         BackendChoice::Cuda => {
-            let (mut backend, prep, context_s) = beside(path, &opts, e.serial_start, || sparkplug_cuda::CudaBackend::new().map_err(no_device))?;
+            let on_demand = e.on_demand_kv;
+            let (mut backend, prep, context_s) =
+                beside(path, &opts, e.serial_start, || Ok(sparkplug_cuda::CudaBackend::new().map_err(no_device)?.with_on_demand_kv(on_demand)))?;
+            if let Some(why) = backend.on_demand_kv_refused() {
+                tracing::warn!("--on-demand-kv: this device gives no memory on demand ({why}), so the state is allocated whole");
+            }
             checked(&prep.store, &backend)?;
             let (store, load) = prep.store.place_on(opts, &mut backend, prep.load)?;
             let handle = p.profile.then(|| backend.profile());
@@ -362,6 +373,9 @@ fn backend_for(path: &Path, arch_id: ArchId, e: &EngineArgs, p: &PoolArgs, check
             }
             // Parity runs keep the memory as M1 measured it: no lock unless asked for.
             let opts = OpenOptions { residency: ResidencyPolicy::Registered, mlock: if mlock == MlockPolicy::On { mlock } else { MlockPolicy::Off }, ..opts };
+            if e.on_demand_kv {
+                tracing::warn!("--on-demand-kv: the shadow's state is pinned host memory that both backends read, and that is allocated whole");
+            }
             let (made, prep, context_s) = beside(path, &opts, e.serial_start, || sparkplug_cuda::shadow::ShadowBackend::new().map_err(no_device))?;
             let (mut backend, handle) = made;
             checked(&prep.store, &backend)?;
@@ -465,7 +479,7 @@ pub fn open_with(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut
     let payload = art.payload_span();
     let from_page_cache = if load.device_bytes + load.pinned_bytes == 0 { payload } else { load.zero_copy_bytes };
     let memory_plan = format!(
-        "weights {:.3} GiB ({:.3} device, {:.3} pinned, {:.3} read from the page cache{}) · state {} slots × {} tokens: {:.3} GiB of KV reserved, {:.3} GiB of rings · checkpoints up to {:.3} GiB{}",
+        "weights {:.3} GiB ({:.3} device, {:.3} pinned, {:.3} read from the page cache{}) · state {} slots × {} tokens: {:.3} GiB of KV reserved{}, {:.3} GiB of rings · checkpoints up to {:.3} GiB{}{}",
         gib(payload),
         gib(load.device_bytes),
         gib(load.pinned_bytes),
@@ -474,9 +488,11 @@ pub fn open_with(path: &Path, e: &EngineArgs, p: &PoolArgs, fits: &mut dyn FnMut
         p.slots,
         max_context,
         gib(ps.kv_bytes_reserved),
+        if plan.on_demand > 0 { format!(" and {:.3} GiB of it committed (on demand)", gib(ps.kv_bytes_committed)) } else { String::new() },
         gib(ps.ring_bytes),
         gib(p.checkpoint_budget),
         if e.ram_tier > 0 { format!(" · RAM tier {:.3} GiB", gib(e.ram_tier)) } else { String::new() },
+        if plan.on_demand > 0 { format!(" · in all {}", plan.sizes()) } else { String::new() },
     );
     let artifact_kind = (art.arch().name(), art.recipe().name().to_string());
     let state_plan_bytes = ps.kv_bytes_reserved + ps.ring_bytes + p.checkpoint_budget + e.ram_tier;

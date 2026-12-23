@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use smallvec::SmallVec;
 
+use super::grow::starved;
 use super::prefill::{pass_rows, Reading};
 use super::prefix::{meeting_point, Offer, WORTH_WAITING};
 use super::step::{Active, Phase, Runner, Stop, Trace, ROOM};
@@ -201,6 +202,12 @@ impl Runner {
                     let a = active.remove(i);
                     self.finalize(sh, a, FinishReason::Cancelled);
                 }
+                // No memory for the prefix it would have resumed from: its own end, and nobody else's.
+                Err(Stop::Fatal(e @ EngineError::OutOfMemory(_))) => {
+                    i -= 1;
+                    let a = active.remove(i);
+                    self.starve(sh, a, &e);
+                }
                 Err(Stop::Fatal(e)) => return Err(e),
             }
         }
@@ -220,10 +227,11 @@ impl Runner {
         let lease = if shown < prompt.len() {
             let mut less = prompt.clone();
             less[shown] = TokenId::MAX;
-            self.pool.acquire_for(&less, a.q.req.cache, a.speculates, self.backend.as_mut())?
+            self.pool.acquire_for(&less, a.q.req.cache, a.speculates, self.backend.as_mut())
         } else {
-            self.pool.acquire_for(prompt, a.q.req.cache, a.speculates, self.backend.as_mut())?
+            self.pool.acquire_for(prompt, a.q.req.cache, a.speculates, self.backend.as_mut())
         };
+        let lease = lease.map_err(starved)?;
         a.slot = lease.slot;
         a.view = self.pool.slot_view(&lease);
         a.ctl.slot_id = lease.slot;
@@ -257,7 +265,7 @@ impl Runner {
 
     /// One pass per round. Every stream waits for the entire pass, so all segments
     /// share the shorter interleaved budget while anything decodes.
-    pub(super) fn read_prompts(&mut self, sh: &Shared, active: &mut [Active]) -> Result<bool, EngineError> {
+    pub(super) fn read_prompts(&mut self, sh: &Shared, active: &mut Vec<Active>) -> Result<bool, EngineError> {
         // For each request, the prompt length its rows are needed for first, and where the next one that
         // waits for it wants its passes to end. Whoever waits comes after the one it waits for, and
         // hands on what those who wait for it need.
@@ -276,6 +284,8 @@ impl Runner {
         let mut records = MAX_PASS_CHECKPOINTS;
         let mut indices = SmallVec::<[usize; 16]>::new();
         let mut prompts = SmallVec::<[PrefillRows; 16]>::new();
+        // Those whose slot has no memory for its rows, and what they hear.
+        let mut starving = SmallVec::<[(usize, EngineError); 2]>::new();
         for i in self.turns.next(reading) {
             let a = &active[i];
             let lease = a.lease.as_ref().expect("a request that reads has a slot");
@@ -286,6 +296,14 @@ impl Runner {
             // The pool sizes a segment for an empty staging buffer. Defer it if earlier
             // segments used the records it needs, without discarding any checkpoints.
             let Some(left) = records.checked_sub(checkpoints.count() as usize) else { continue };
+            match self.pool.ensure_kv(lease, start + len as Position, self.backend.as_mut()).map_err(starved) {
+                Ok(()) => {}
+                Err(e @ EngineError::OutOfMemory(_)) => {
+                    starving.push((i, e));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
             records = left;
             let ring_out = (a.base + 1) % self.ring_entries;
             prompts.push(PrefillRows { start, len, checkpoints, ring_in: a.base, ring_out, mtp: a.speculates });
@@ -295,20 +313,27 @@ impl Runner {
                 break;
             }
         }
-        if prompts.is_empty() {
-            return Ok(false);
+        self.publish_memory(sh);
+        if !prompts.is_empty() {
+            let pass = PrefillPass::new(&prompts)?;
+            self.place(indices.iter().map(|&i| &active[i]), false)?;
+            let t = Instant::now();
+            self.stage_prefill(pass, &indices, active)?;
+            self.bound.emit_prefill_pass(pass, self.backend.as_mut())?;
+            self.backend.sync()?;
+            sh.stat(|s| s.prefill_passes += 1);
+            for (&i, segment) in indices.iter().zip(pass.segments()) {
+                self.commit_segment(sh, &mut active[i], segment, stop[i], t)?;
+            }
         }
-        let pass = PrefillPass::new(&prompts)?;
-        self.place(indices.iter().map(|&i| &active[i]), false)?;
-        let t = Instant::now();
-        self.stage_prefill(pass, &indices, active)?;
-        self.bound.emit_prefill_pass(pass, self.backend.as_mut())?;
-        self.backend.sync()?;
-        sh.stat(|s| s.prefill_passes += 1);
-        for (&i, segment) in indices.iter().zip(pass.segments()) {
-            self.commit_segment(sh, &mut active[i], segment, stop[i], t)?;
+        // Last, and from the back: until here the others are found by their places.
+        let ended = !starving.is_empty();
+        starving.sort_unstable_by_key(|s| std::cmp::Reverse(s.0));
+        for (i, e) in starving {
+            let a = active.remove(i);
+            self.starve(sh, a, &e);
         }
-        Ok(true)
+        Ok(!prompts.is_empty() || ended)
     }
 
     /// Pack input rows in the same order as the slot records placed for the pass.

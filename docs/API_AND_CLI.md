@@ -164,6 +164,7 @@ Loads the artifact and serves the HTTP contract of §6. A **step graph** is capt
 | `--no-dual-stream` | off | run a step's routed experts on the mixer's stream instead of a second one ([ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §3); the tokens are the same either way |
 | `--packed-scales` | off | pack the scales of MXFP4 experts in device memory at start-up (MXFP4-S2, [ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §4): 4% fewer bytes an expert, the same tokens; without effect unless the weights are in device memory |
 | `--expert-ring` | off | a prefill pass keeps the hidden activations of a few chunks of the experts' routes at a time instead of all of them ([CUDA_KERNELS.md](CUDA_KERNELS.md) K07): 622 MiB less scratch memory, the same tokens; W25 experts on the CUDA backend |
+| `--on-demand-kv` | off | the KV rows and indexer keys of a slot get their addresses at start-up and their memory when a request reaches them, in chunks of 2 MiB (CUDA virtual memory); a slot gives back what it does not keep for the prefix cache. The start then takes none of that memory: `doctor` and the memory plan in the log name what is reserved and what is taken, and a start may reserve more than the machine has. A request that finds no memory for its state gets 429 `memory_full` and ends alone, after idle slots have given up their cached prefixes. `/metrics` has what is reserved, what has memory now and the requests that found none (`kv_on_demand_reserved_bytes`, `kv_on_demand_mapped_bytes`, `kv_out_of_memory_total`). The tokens are the same either way; without effect unless the state is in device memory, and where the device has no such memory the state is allocated whole |
 | `--default-temperature F` | `1.0` | applied when a request omits the field (model card: temperature 1.0, top_p 1.0, min_p 0.005 `[CKPT: README]`); each default is a value a request could give (§6.1) |
 | `--default-top-p F` | `1.0` | |
 | `--default-min-p F` | `0.005` | |
@@ -213,7 +214,7 @@ loads no weights and needs no GPU.
 | `page_cache` | how much of the weights is cached. Only the owner of the file, whoever may write it, and root can see it |
 | `huge_pages` | the transparent huge page mode, and how much of the cached weights sits in 2 MiB folios |
 | `memlock` | `RLIMIT_MEMLOCK` against what `--mlock` has to lock |
-| `memory` | the available memory against weights, slots, checkpoints, RAM tier and scratch, and what has to stay free |
+| `memory` | the available memory against weights, slots, checkpoints, RAM tier and scratch, and what has to stay free. With `--on-demand-kv` it names what the start reserves and what it takes (of the slots' KV: nothing), holds only the latter against the machine, and warns of a start that reserves more than there is |
 | `ssd_cache` | with `--ssd-cache` only: whether that directory can be used, and whether 16 GiB are free on its drive, below which nothing is saved. It does not see that another server has the cache open |
 | `trace_out` | with `--trace-out` only: whether that file can be written, and is none that `serve` reads |
 | `port` | `--host` and `--port` |
@@ -265,7 +266,7 @@ as the server. `--show-reasoning` is not built (§1.4).
 | `--json` | off | print one JSON object: `text`, `token_ids`, `finish_reason`, `usage`, `timings` (`ttft_s`, `total_s`, `mode`, `mean_a`, `runtime_profile`, `cache`, `itl_us`), and `reasoning` and `tool_calls`, which are always `null` and empty: `text` has all that was generated |
 | `--stats` | off | print the runtime profile, the mode tag, TTFT, decode tok/s, `mean_a`, ITL p50/p99, prompt, cached and generated tokens and the finish reason to stderr |
 | `--trace-out FILE.jsonl` | none | JSONL flight recorder, as `serve` |
-| `--backend`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--drafter`, `--host-drafts`, `--head-audit`, `--no-draft-screen`, `--no-dual-stream`, `--packed-scales`, `--expert-ring` | as `serve` | |
+| `--backend`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--drafter`, `--host-drafts`, `--head-audit`, `--no-draft-screen`, `--no-dual-stream`, `--packed-scales`, `--expert-ring`, `--on-demand-kv` | as `serve` | |
 | `--no-telemetry` | off | as `serve` |
 | `--max-context`, `--residency`, `--mlock`, `--cpu-affinity`, `--ram-tier`, `--ssd-cache`, `--ssd-cache-budget`, `--no-head-screen`, `--profile`, router flags | as `serve` | |
 
@@ -321,7 +322,7 @@ HTTP with the *same* protocol, which is how the baseline is measured for a like-
 | `--trace-out FILE.jsonl` | none | JSONL flight record, as `serve`, of one engine of this process: with `--k` or `all` the first one. None with `--url`, `cold-start` and `residency` |
 | `--compare FILE.json` | none | print deltas against a saved report |
 | `--gate` | off | exit 0 when at least one gate was judged and all of them passed; 8 when one failed or was not established (the run left the gate's protocol, or no gate applies to it); 4 when the backend cannot be judged (the reference backend) |
-| `--backend`, `--max-context`, `--residency`, `--mlock`, `--cpu-affinity`, `--ram-tier`, `--ssd-cache`, `--ssd-cache-budget`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--drafter`, `--host-drafts`, `--head-audit`, `--no-head-screen`, `--no-draft-screen`, `--no-dual-stream`, `--packed-scales`, `--expert-ring`, `--no-telemetry`, router flags | as `serve` | |
+| `--backend`, `--max-context`, `--residency`, `--mlock`, `--cpu-affinity`, `--ram-tier`, `--ssd-cache`, `--ssd-cache-budget`, `--precapture`, `--step-batch`, `--mtp-full-batch`, `--k-policy` (`fixed`), `--step-costs`, `--drafter`, `--host-drafts`, `--head-audit`, `--no-head-screen`, `--no-draft-screen`, `--no-dual-stream`, `--packed-scales`, `--expert-ring`, `--on-demand-kv`, `--no-telemetry`, router flags | as `serve` | |
 
 | Suite | Protocol | Reports |
 |---|---|---|
@@ -917,6 +918,8 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `unified_memory_bytes` | gauge | `kind` (`total`, `available`, `page_cache`, `dirty`, `anonymous`, `committed`, `swap_used`) | of the machine, from `/proc/meminfo` |
 | `process_memory_bytes` | gauge | `kind` (`committed`, `anonymous`, `file`, `swap`) | of the server without the device's memory, from `/proc/self/status`: what it has allocated, and which pages it holds |
 | `memory_plan_bytes` | gauge | `part` (`weights`, `slots`, `checkpoints`, `ram_tier`, `scratch`) | what the start takes for all requests to come. Gate G-S1 holds the growth of the others against it |
+| `memory_plan_on_demand_bytes` | gauge | | of `memory_plan_bytes{part="slots"}`: the KV rows and indexer keys that `--on-demand-kv` reserves at the start and gives memory when requests reach them; 0 without it. The plan less this is what the start takes |
+| `kv_on_demand_reserved_bytes`, `kv_on_demand_mapped_bytes` | gauge | | with `--on-demand-kv`: the address space reserved for the KV rows and indexer keys of the slots, which costs no memory, and the device memory that is mapped behind it now, in whole chunks. Both follow the requests while they run: the second grows as they reach new positions and falls when a slot gives back what it does not keep. 0 without the flag, and where the device has no such memory |
 | `memory_reserve_bytes`, `memory_promised_bytes` | gauge | | `--memory-reserve`, where requests are held to it, and 0 elsewhere; what the running requests may still take |
 | `memory_refused_total` | counter | | requests that got 429 `memory_full` |
 | `self_checks_total` | counter | `result` (`passed`, `wrong`) | self-checks that came to a result; a wrong one ends the server |
@@ -977,6 +980,7 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `tool_call_invalid_json_total` | counter | | |
 | `device_errors_total` | counter | | requests ended by a device or numeric fault |
 | `numeric_faults_total` | counter | | of these, the ones that got 500 `numeric_fault` |
+| `kv_out_of_memory_total` | counter | | of these, the ones that got 429 `memory_full` because the device had no memory for their KV rows (`--on-demand-kv`). The engine and the other requests go on |
 | `panics_total` | counter | `where` (`engine`, `http`, `background`) | |
 
 Histogram buckets. **Step-class** (`itl`, `tpot`, `decode_step`, `decode_step_by_shape`, `batch_step`,
@@ -1015,7 +1019,7 @@ for these series are in [deploy/observability](../deploy/observability/README.md
 | 408 | `invalid_request_error` | `request_timeout` | the client stopped in the middle of its request for `--client-timeout` seconds; the connection is closed. Also a body that goes on although there is no room for more of it (`--max-body-bytes`), and needs longer than that for its rest, or than 30 s where `--client-timeout` is 0 |
 | 413 | `invalid_request_error` | `request_too_large` | body exceeds `--max-body-bytes`; it is not read, and the connection is closed |
 | 429 | `rate_limit_error` | `queue_full` | FIFO queue full; `Retry-After: 1` |
-| 429 | `rate_limit_error` | `memory_full` | the machine has no memory for the request's KV rows, state ring and checkpoints (`--memory-reserve`, reference backend only); `Retry-After: 5` |
+| 429 | `rate_limit_error` | `memory_full` | the machine has no memory for the request's KV rows, state ring and checkpoints (`--memory-reserve`, reference backend only), or the device has none for its KV rows (`--on-demand-kv`; the request may have begun, and ends alone); `Retry-After: 5` |
 | 500 | `server_error` | `internal_error` | bug |
 | 500 | `server_error` | `numeric_fault` | the logits of this request were not numbers. It ends alone: the server goes on, and checks its known answers at once (`--self-check`). The fourth within 5 minutes ends the server like a `device_fault` |
 | 500 | `server_error` | `device_fault` | CUDA fault, or an engine that hangs, fails or gives wrong answers; the server then exits with code 9 |

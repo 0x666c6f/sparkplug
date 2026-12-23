@@ -10,21 +10,44 @@ use crate::ids::Position;
 /// The KV rows and indexer keys of consecutive positions, for every KV layer. A slot has one, and
 /// kernels address it by position. The RAM tier's has the same layout, so a run of positions is two
 /// copies per KV layer from one to the other, however long it is.
+///
+/// A slot's arena is memory on demand where the backend has such ([`Backend::alloc_demand`]): its addresses
+/// are there from the start, and the memory of a position comes with [`Arena::ensure_positions`], before
+/// anything writes it. Elsewhere all of it is there from the start and those calls do nothing.
 pub(super) struct Arena {
     /// Per KV layer: the KV rows, the indexer keys.
     pub layers: Vec<[Buf; 2]>,
     /// Bytes of one position in each.
     pub width: [u64; 2],
+    /// Positions it has addresses for.
+    positions: u64,
+    /// Whether its memory comes on demand.
+    demand: bool,
+    /// Positions `< committed` have memory, in every layer. Without demand, all of them.
+    committed: Position,
 }
 
 impl Arena {
+    /// The arena of a slot: on demand where the backend has that.
     pub fn new(geom: &StateGeometry, positions: u64, backend: &mut dyn Backend) -> Result<Arena, BackendError> {
+        let demand = backend.demand_memory_stats().enabled;
+        Arena::make(geom, positions, demand, backend)
+    }
+
+    /// One whose memory is all there from the start, whatever the backend has: the RAM tier's, which is a
+    /// budget taken whole.
+    pub fn fixed(geom: &StateGeometry, positions: u64, backend: &mut dyn Backend) -> Result<Arena, BackendError> {
+        Arena::make(geom, positions, false, backend)
+    }
+
+    fn make(geom: &StateGeometry, positions: u64, demand: bool, backend: &mut dyn Backend) -> Result<Arena, BackendError> {
         let width = [geom.kv_row_bytes as u64, geom.index_key_bytes as u64];
+        let mut alloc = |bytes: u64| if demand { backend.alloc_demand(bytes, MemClass::State) } else { backend.alloc(bytes, MemClass::State) };
         let mut layers = vec![];
         for _ in 0..geom.kv_layers {
-            layers.push([backend.alloc(positions * width[0], MemClass::State)?, backend.alloc(positions * width[1], MemClass::State)?]);
+            layers.push([alloc(positions * width[0])?, alloc(positions * width[1])?]);
         }
-        Ok(Arena { layers, width })
+        Ok(Arena { layers, width, positions, demand, committed: if demand { 0 } else { positions } })
     }
 
     /// Bytes of one position in all layers.
@@ -32,8 +55,64 @@ impl Arena {
         self.layers.len() as u64 * (self.width[0] + self.width[1])
     }
 
+    /// Whether its memory comes on demand.
+    pub fn on_demand(&self) -> bool {
+        self.demand
+    }
+
+    /// Positions that have memory, from the first on.
+    pub fn committed(&self) -> Position {
+        self.committed
+    }
+
+    /// Every buffer with the bytes of one position in it, those without any left out.
+    fn parts(&self) -> impl Iterator<Item = (Buf, u64)> + '_ {
+        self.layers.iter().flat_map(|layer| layer.iter().copied().zip(self.width)).filter(|part| part.1 > 0)
+    }
+
+    /// Gives positions `[0, upto)` their memory in every layer, zeroed where it is new. If the machine has none
+    /// left, what this call took goes back and the arena is as it was: [`BackendError::OutOfMemory`].
+    pub fn ensure_positions(&mut self, upto: Position, backend: &mut dyn Backend) -> Result<(), BackendError> {
+        let upto = upto.min(self.positions);
+        if !self.demand || upto <= self.committed {
+            return Ok(());
+        }
+        let had = self.committed;
+        for (done, (buf, w)) in self.parts().enumerate() {
+            let Err(e) = backend.commit_range(buf, 0, upto * w) else { continue };
+            // The buffer that failed is as it was. The ones before it give back what is past the old end;
+            // a chunk they share with it stays, and was zeroed when it came.
+            for (buf, w) in self.parts().take(done) {
+                let _ = backend.release_range(buf, had * w, (upto - had) * w);
+            }
+            return Err(e);
+        }
+        self.committed = upto;
+        Ok(())
+    }
+
+    /// Gives back the memory of the positions from `from` on, and zeroes what a chunk that has earlier ones
+    /// in it keeps of them: nothing that was written there is read again. From 0 on, all of it goes.
+    pub fn release_from(&mut self, from: Position, backend: &mut dyn Backend) -> Result<(), BackendError> {
+        if !self.demand || from >= self.committed {
+            return Ok(());
+        }
+        let held = self.committed;
+        // Whatever fails, nobody counts on these positions any more.
+        self.committed = from;
+        let mut first = Ok(());
+        for (buf, w) in self.parts() {
+            let released = backend.release_range(buf, from * w, buf.bytes - from * w);
+            // Also where that failed: what is still there is not to be read as it is.
+            let zeroed = backend.zero_range(buf, from * w, (held - from) * w);
+            first = first.and(released).and(zeroed);
+        }
+        first
+    }
+
     /// Copies `positions` positions of `src` from `from` on to the positions from `at` on.
     pub fn copy(&self, at: Position, src: &Arena, from: Position, positions: u64, sink: &mut dyn Backend) -> Result<(), BackendError> {
+        debug_assert!(positions == 0 || (at + positions <= self.committed && from + positions <= src.committed), "a copy of positions without memory");
         for (to, there) in self.layers.iter().zip(&src.layers) {
             for (part, w) in self.width.into_iter().enumerate() {
                 if w > 0 && positions > 0 {

@@ -57,6 +57,9 @@ struct SpkRt {
   /* Programmatic dependent launch (common.cuh, spk_launch); SPARKPLUG_NO_PDL=1 turns it off. */
   int          pdl;
   double       trace_last;
+  /* Memory on demand (vmm.h): the driver's entry points and the reserved ranges, made by the first call that
+   * asks for either. rt.cpp's alone. */
+  struct SpkVmm* vmm;
   struct {
     const char* name;
     unsigned long long launches;

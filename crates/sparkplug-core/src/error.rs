@@ -80,6 +80,9 @@ pub enum EngineError {
     /// A numeric fault: the logits of this request were not numbers (NUMERIC_FAULT). It ends the request and nothing
     /// else.
     Numeric(String),
+    /// The machine had no memory left for the state of this request. It ends the request and nothing else: the
+    /// engine and the other requests go on.
+    OutOfMemory(String),
     /// The configuration cannot be served.
     Config(String),
     /// Binding the architecture failed.

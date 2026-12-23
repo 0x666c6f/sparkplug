@@ -72,7 +72,7 @@ for the `cuda` feature are exempt from the third rule: they need the device.
   `SPARKPLUG_NEMOCHONK_DIR` names the checkpoint's directory, `SPARKPLUG_TEKKEN_JSON` its `tekken.json` and
   `SPARKPLUG_W25_BIN` the 2.25-bit expert file; the others look in the Hugging Face cache. A machine without them
   passes `--no-model-files`; those tests may then skip, and are listed.
-- Fourteen tests need what no CI machine is given: `WAIVED` in `cpu_suite.py`. They are listed in every run, and
+- Twenty tests need what no CI machine is given: `WAIVED` in `cpu_suite.py`. They are listed in every run, and
   run by hand ([below](#waived-tests)).
 - No other test may skip. A test that is waived or needs a file is named, never a whole file or crate.
 - The judge has its own tests, [test_cpu_suite.py](test_cpu_suite.py). The `test` stage runs them first.
@@ -81,7 +81,7 @@ for the `cuda` feature are exempt from the third rule: they need the device.
 
 ### Waived tests
 
-All but the two of `sampling.rs`, the four of Qwen4 and the one of `mxfp4_s2.rs` came with the EAGLE-3 and dual-stream crates; a tree without
+All but the two of `sampling.rs`, the four of Qwen4, the one of `mxfp4_s2.rs` and the five of `vmm_device.rs` came with the EAGLE-3 and dual-stream crates; a tree without
 those has none of them.
 
 | Tests | Need | Run by hand |
@@ -96,6 +96,7 @@ those has none of them.
 | `cpu_time_of_the_exponents_of_a_record` in `sparkplug-core/src/layouts/mxfp4_s2.rs`: a timing aid | a release build and a quiet core | `cargo test --release -p sparkplug-core --lib cpu_time_of_the_exponents -- --ignored --nocapture` |
 | `speculation_changes_no_token_…_widths`, two in `sparkplug-models/tests/qwen4_program.rs` | a release build, in which they are not ignored | `cargo test --release -p sparkplug-models --test qwen4_program widths` |
 | `ptxas_accepts_every_generated_form`, `nvcc_compiles_the_blueprint_header` | the CUDA toolkit, no device | `SPARKPLUG_CUDA_BIN=/usr/local/cuda/bin cargo test -p sparkplug-dualstream l2hint` |
+| Five in `sparkplug-cuda/tests/vmm_device.rs`: memory on demand for KV rows (`--on-demand-kv`) on the device. A range is reserved without memory and holds what is written once it has some; a CUDA graph captured before the memory came runs when it is there and when it is there again; memory that was given back comes back zeroed; a commit without memory is refused whole; without the option nothing changes | a build with `--features cuda`, and the device to itself: 60 GiB of the machine's memory available, and nobody timing on it | `cargo test --release -p sparkplug-cuda --features cuda --test vmm_device -- --ignored --test-threads=1` |
 
 ## Where it runs
 

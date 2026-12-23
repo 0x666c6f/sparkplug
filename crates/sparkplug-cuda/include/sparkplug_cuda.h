@@ -112,6 +112,42 @@ SpkStatus   spk_rt_graph_launch(SpkRt* rt, SpkGraph* g);
 void        spk_rt_graph_destroy(SpkRt* rt, SpkGraph* g);
 SpkStatus   spk_rt_sync(SpkRt* rt);
 const char* spk_rt_last_error(SpkRt* rt);
+/* Memory on demand, for state that is reserved for the longest request and used by the one that is there.
+ *
+ * spk_rt_alloc_demand reserves the device addresses of `bytes` bytes (SPK_MEM_STATE only) and no memory: the
+ * addresses keep their place until spk_rt_free, so a captured graph may point into them. Memory comes and goes in
+ * chunks of `*chunk_bytes` bytes. Where the device cannot do this, or `bytes` is less than a chunk, the memory is
+ * allocated whole and zeroed, `*chunk_bytes` is 0, and the three calls below find nothing to do in it.
+ *
+ * spk_rt_commit_range gives the chunks under [offset, offset + bytes) their memory, zeroed on the stream before
+ * anything launched afterwards. All of them or none: SPK_E_OOM leaves the range as it was, and every other one too.
+ * A range that is all there already costs one load and may be asked for at any time; one that is not is refused
+ * during a capture (SPK_E_CAPTURE) and inside a fork (SPK_E_INVALID).
+ *
+ * spk_rt_release_range waits for both lanes and takes the memory of the chunks that lie whole in the range; the
+ * chunk a range begins or ends in keeps its memory and its bytes, but for the last chunk of a range that goes to
+ * the end. spk_rt_zero_range zeroes what of a range has memory, on the stream. Neither inside a capture.
+ *
+ * spk_rt_vmm_probe says whether this device gives memory on demand, in which chunks, and how much of what is
+ * reserved has memory now.
+ *
+ * SPARKPLUG_NO_VMM=1 makes every device one that cannot: all of the above allocates. */
+typedef struct SpkVmmInfo {
+  uint32_t supported;        /* 1: spk_rt_alloc_demand reserves; 0: it allocates */
+  uint32_t slabs;            /* live reserved ranges */
+  uint64_t chunk_bytes;      /* 0 if not supported */
+  uint64_t reserved_bytes;   /* addresses of the live ranges, whole chunks */
+  uint64_t committed_bytes;  /* of them, with memory */
+} SpkVmmInfo;
+SpkStatus   spk_rt_alloc_demand(SpkRt* rt, uint64_t bytes, uint32_t mem_class, void** dev, uint64_t* chunk_bytes);
+SpkStatus   spk_rt_commit_range(SpkRt* rt, void* dev, uint64_t offset, uint64_t bytes);
+SpkStatus   spk_rt_release_range(SpkRt* rt, void* dev, uint64_t offset, uint64_t bytes);
+SpkStatus   spk_rt_zero_range(SpkRt* rt, void* dev, uint64_t offset, uint64_t bytes);
+SpkStatus   spk_rt_vmm_probe(SpkRt* rt, SpkVmmInfo* out);
+/* No more than `bytes` bytes of memory on demand at once, in whole chunks, over all ranges of the runtime; 0 for no
+ * limit but the machine's. A commit that would pass it is refused as one that finds no memory: SPK_E_OOM, and
+ * nothing changes. What has memory keeps it. */
+SpkStatus   spk_rt_vmm_limit(SpkRt* rt, uint64_t bytes);
 /* Dual stream (ADR-013 §3): fork the side stream off the stream, pick the lane launches go to
  * (0 the stream, 1 the side), join the side back (which also returns to lane 0). The side runs after
  * what was launched before the fork, and what is launched after the join runs after the side; between

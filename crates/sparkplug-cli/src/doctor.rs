@@ -402,17 +402,56 @@ fn memlock(machine: &Machine, policy: Mlock, on_device: bool, wanted: Option<u64
     .data(data)
 }
 
-/// The memory that `serve` takes with these flags, but for the slots and what each of them holds.
-fn plan(m: &Model, a: &ServeArgs, slots: u32, max_context: u32) -> Plan {
+/// The memory that `serve` takes with these flags, but for the slots and what each of them holds. With
+/// `--on-demand-kv` on a device that gives memory in chunks of `chunk` bytes, the KV of the slots is reserved and
+/// not taken: nothing here asks the device whether it has such memory, and `serve` says so at its start if it has
+/// not.
+fn plan_in(m: &Model, a: &ServeArgs, slots: u32, max_context: u32, chunk: u64) -> Plan {
     let pool = PoolArgs { slots, ..crate::serve::pool_args(a) };
-    let comes_with_use = model::choose_backend(&a.engine, m.id) == BackendChoice::Reference;
-    Plan { comes_with_use, ..Plan::new(&m.store, m.arch.as_ref(), m.step, m.ring, &a.engine, &pool, max_context) }
+    let backend = model::choose_backend(&a.engine, m.id);
+    let on_demand = match a.engine.on_demand_kv && backend == BackendChoice::Cuda {
+        true => memory::on_demand_bytes(&m.arch.state_geometry(), slots, max_context, chunk),
+        false => 0,
+    };
+    Plan {
+        comes_with_use: backend == BackendChoice::Reference,
+        on_demand,
+        ..Plan::new(&m.store, m.arch.as_ref(), m.step, m.ring, &a.engine, &pool, max_context)
+    }
+}
+
+/// What `plan` needs, in words. With memory on demand: what it takes at the start and what it reserves, and of
+/// the slots how much of each is KV that comes later.
+fn needs(plan: &Plan, slots: u32, max_context: u32, reserve: u64, available: u64) -> String {
+    let ram_tier = if plan.ram_tier > 0 { format!(", RAM tier {}", size(plan.ram_tier)) } else { String::new() };
+    let (at_start, on_demand) = match plan.on_demand {
+        0 => (String::new(), String::new()),
+        late => (
+            format!(" at the start and {} reserved", size(plan.total())),
+            format!(" reserved and {} committed: {} of KV come on demand, of which the start takes 0 B", size(plan.slots - late), size(late)),
+        ),
+    };
+    format!(
+        "{} needed{at_start} (weights {}, {slots} slots of {max_context} tokens {}{on_demand}, checkpoints {}{ram_tier}, scratch {}) and {} to stay free, {} available",
+        size(plan.committed()),
+        size(plan.weights),
+        size(plan.slots),
+        size(plan.checkpoints),
+        size(plan.scratch),
+        size(reserve),
+        size(available)
+    )
 }
 
 /// `serve`'s memory against what the machine has available, of which `--memory-reserve` stays free. The page
 /// cache counts as available, the file's own pages with it: what a start copies or maps is counted once, in
 /// the plan.
 fn memory(machine: &Machine, a: &ServeArgs, m: Option<&Model>) -> Check {
+    memory_in(machine, a, m, memory::DEMAND_CHUNK)
+}
+
+/// [`memory`] for a device that gives memory on demand in chunks of `chunk` bytes.
+fn memory_in(machine: &Machine, a: &ServeArgs, m: Option<&Model>, chunk: u64) -> Check {
     const NAME: &str = "memory";
     let Some(info) = machine.read("proc/meminfo").map(|text| MemInfo::parse(&text)) else {
         return Check::new(NAME, Status::Skipped, "/proc/meminfo cannot be read");
@@ -423,25 +462,20 @@ fn memory(machine: &Machine, a: &ServeArgs, m: Option<&Model>) -> Check {
         return Check::new(NAME, Status::Skipped, detail).data(json!({"available_bytes": available, "total_bytes": info.total}));
     };
     let slots = a.slots.unwrap_or(a.max_concurrency).max(1);
-    let plan = plan(m, a, slots, m.max_context);
-    let needed = plan.total();
+    let plan = plan_in(m, a, slots, m.max_context, chunk);
+    // What the start takes. With `--on-demand-kv` that is less than it reserves, and both are said.
+    let (needed, reserved) = (plan.committed(), plan.total());
     let reserve = memory::reserve(a.guard.memory_reserve, info.total);
-    let ram_tier = if plan.ram_tier > 0 { format!(", RAM tier {}", size(plan.ram_tier)) } else { String::new() };
-    let detail = format!(
-        "{} needed (weights {}, {slots} slots of {} tokens {}, checkpoints {}{ram_tier}, scratch {}) and {} to stay free, {} available",
-        size(needed),
-        size(plan.weights),
-        m.max_context,
-        size(plan.slots),
-        size(plan.checkpoints),
-        size(plan.scratch),
-        size(reserve),
-        size(available)
-    );
+    let detail = needs(&plan, slots, m.max_context, reserve, available);
+    // The rule of thumb of this check: with less than this left beside the plan, it has something to say.
+    let spare = reserve.max(memory::spare(info.total));
     let data = json!({
         "needed_bytes": needed, "available_bytes": available, "total_bytes": info.total, "slots": slots, "max_context": m.max_context,
         "weights_bytes": plan.weights, "slots_bytes": plan.slots, "checkpoints_bytes": plan.checkpoints,
         "ram_tier_bytes": plan.ram_tier, "scratch_bytes": plan.scratch, "reserve_bytes": reserve,
+        "reserved_bytes": reserved, "committed_bytes": needed, "on_demand_kv": plan.on_demand > 0,
+        "kv_on_demand_bytes": plan.on_demand, "kv_committed_bytes": 0,
+        "overcommit_bytes": plan.overcommit(info.total, available, spare).map_or(0, |over| over.beyond),
     });
     let fitted = plan.fits(info.total, available, reserve);
     let least = least_ram_tier(&m.arch.state_geometry());
@@ -450,8 +484,7 @@ fn memory(machine: &Machine, a: &ServeArgs, m: Option<&Model>) -> Check {
             .advise(format!("--ram-tier must be at least {least} bytes, or 0 for none"))
             .data(data);
     }
-    let spare = reserve.max(memory::spare(info.total));
-    let fits = |slots: u32, context: u32| self::plan(m, a, slots, context).total().saturating_add(spare) <= available;
+    let fits = |slots: u32, context: u32| plan_in(m, a, slots, context, chunk).total().saturating_add(spare) <= available;
     if fits(slots, m.max_context) {
         return Check::new(NAME, Status::Ok, detail).data(data);
     }
@@ -467,6 +500,11 @@ fn memory(machine: &Machine, a: &ServeArgs, m: Option<&Model>) -> Check {
     let (status, detail) = match fitted {
         Err(f) => (Status::Fail(f.code), detail),
         Ok(()) if needed.saturating_add(reserve) > available => (Status::Warn, format!("{detail}: requests that find no memory for their state get 429")),
+        // What the start takes fits with room to spare, and what it reserves does not.
+        Ok(()) if plan.on_demand > 0 && needed.saturating_add(spare) <= available => {
+            let room = plan.overcommit(info.total, available, spare).map_or(String::new(), |over| format!(" by {} ({})", size(over.beyond), over.room));
+            (Status::Warn, format!("{detail}: overcommitted{room}; a request that finds no memory for its state fails alone, and the server goes on"))
+        }
         Ok(()) => (Status::Warn, format!("{detail}: hardly anything is left")),
     };
     Check::new(NAME, status, detail).advise(advice).data(data)
@@ -776,7 +814,7 @@ mod tests {
         ] {
             let (a, m) = tiny(dir.path(), flags);
             let slots = a.slots.unwrap_or(a.max_concurrency);
-            let plan = plan(&m, &a, slots, m.max_context);
+            let plan = plan_in(&m, &a, slots, m.max_context, memory::DEMAND_CHUNK);
             let (arch, router, _, max_context) = model::architecture(&m.store, &a.engine).unwrap();
             let shared = SharedBackend::new();
             let mut backend: Box<dyn sparkplug_core::Backend> = Box::new(shared.clone());
@@ -802,6 +840,83 @@ mod tests {
             assert_eq!(allocated() - tier, plan.total() - plan.weights - plan.ram_tier, "the pool and the engine, {flags:?}");
             drop(engine);
         }
+    }
+
+    /// With `--on-demand-kv` the check names what is reserved and what the start takes, and holds the start to the
+    /// latter alone.
+    #[test]
+    fn memory_on_demand_is_named_as_reserved_and_as_taken() {
+        let whole = Plan { weights: 30 * GIB, slots: 25 * GIB, on_demand: 0, checkpoints: 4 * GIB, ram_tier: 0, scratch: GIB, comes_with_use: false };
+        assert_eq!(
+            needs(&whole, 8, 131_072, 2 * GIB, 100 * GIB),
+            "60.00 GiB needed (weights 30.00 GiB, 8 slots of 131072 tokens 25.00 GiB, checkpoints 4.00 GiB, scratch 1.00 GiB) and 2.00 GiB to stay free, \
+             100.00 GiB available"
+        );
+        assert_eq!(
+            needs(&Plan { on_demand: 24 * GIB, ..whole }, 8, 131_072, 2 * GIB, 100 * GIB),
+            "36.00 GiB needed at the start and 60.00 GiB reserved (weights 30.00 GiB, 8 slots of 131072 tokens 25.00 GiB reserved and 1.00 GiB \
+             committed: 24.00 GiB of KV come on demand, of which the start takes 0 B, checkpoints 4.00 GiB, scratch 1.00 GiB) and 2.00 GiB to stay free, \
+             100.00 GiB available"
+        );
+
+        // The tiny model, whose ranges are all under 2 MiB, on a device with chunks of 4 KiB.
+        let dir = tempfile::tempdir().unwrap();
+        let machine = spark(dir.path());
+        let with = |available: u64| {
+            let text = format!("MemTotal: 20480 kB\nMemAvailable: {} kB\n", available >> 10);
+            std::fs::write(dir.path().join("proc/meminfo"), text).unwrap();
+        };
+        let on = |flags: &[&str]| {
+            let sizes = ["--max-concurrency", "4", "--max-prefill-rows", "64", "--checkpoint-budget", "1MiB", "--memory-reserve", "64KiB"];
+            let (a, m) = tiny(dir.path(), &[&sizes[..], flags].concat());
+            (memory_in(&machine, &a, Some(&m), 4 << 10), memory(&machine, &a, Some(&m)))
+        };
+        let bytes = |c: &Check, key: &str| c.data[key].as_u64().unwrap_or_else(|| panic!("no {key} in {c:?}"));
+        with(1 << 30);
+        let (off, off_at_2_mib) = on(&["--backend", "cuda"]);
+        assert_eq!((&off.detail, &off.data), (&off_at_2_mib.detail, &off_at_2_mib.data), "without the option a chunk is nothing");
+        let reserved = bytes(&off, "needed_bytes");
+        assert_eq!((bytes(&off, "reserved_bytes"), bytes(&off, "committed_bytes"), bytes(&off, "kv_on_demand_bytes")), (reserved, reserved, 0));
+        assert_eq!((off.data["on_demand_kv"].as_bool(), bytes(&off, "overcommit_bytes"), off.status), (Some(false), 0, Status::Ok));
+        assert!(!off.detail.contains("reserved"), "{off:?}");
+
+        let (c, at_2_mib) = on(&["--backend", "cuda", "--on-demand-kv"]);
+        // A range under a chunk is allocated whole: at 2 MiB that is all of this model's, and nothing comes on demand.
+        assert_eq!(
+            (bytes(&at_2_mib, "kv_on_demand_bytes"), bytes(&at_2_mib, "committed_bytes"), at_2_mib.data["on_demand_kv"].as_bool()),
+            (0, reserved, Some(false))
+        );
+        let late = bytes(&c, "kv_on_demand_bytes");
+        assert!(late > 0 && late < bytes(&c, "slots_bytes"), "the rings are no KV: {c:?}");
+        assert_eq!((bytes(&c, "reserved_bytes"), bytes(&c, "committed_bytes"), bytes(&c, "needed_bytes")), (reserved, reserved - late, reserved - late));
+        assert_eq!(
+            (c.data["on_demand_kv"].as_bool(), bytes(&c, "kv_committed_bytes"), bytes(&c, "overcommit_bytes"), c.status),
+            (Some(true), 0, 0, Status::Ok)
+        );
+        for said in
+            [size(reserved) + " reserved", size(reserved - late) + " needed at the start", size(late) + " of KV come on demand, of which the start takes 0 B"]
+        {
+            assert!(c.detail.contains(&said), "{said}: {c:?}");
+        }
+        // The CPU oracle has no such memory, whatever the flag says.
+        let (reference, _) = on(&["--backend", "reference", "--on-demand-kv"]);
+        assert_eq!((bytes(&reference, "kv_on_demand_bytes"), reference.data["on_demand_kv"].as_bool()), (0, Some(false)));
+
+        // What the start takes fits and what it reserves does not: the same flags fail without the option.
+        let spare = memory::spare(20 << 20);
+        assert_eq!(spare, 1 << 20);
+        // The kernel counts in kB.
+        let available = (reserved - late + spare + late / 2) >> 10 << 10;
+        with(available);
+        assert_eq!(on(&["--backend", "cuda"]).0.status, Status::Fail(OUT_OF_MEMORY));
+        let (c, _) = on(&["--backend", "cuda", "--on-demand-kv"]);
+        assert_eq!(c.status, Status::Warn, "{c:?}");
+        assert!(c.detail.contains(": overcommitted by ") && c.detail.contains("fails alone"), "{c:?}");
+        assert_eq!(bytes(&c, "overcommit_bytes"), reserved + spare - available);
+        assert!(!advised(&c).is_empty());
+        // And what it takes has to be there.
+        with(reserved - late);
+        assert_eq!(on(&["--backend", "cuda", "--on-demand-kv"]).0.status, Status::Fail(OUT_OF_MEMORY));
     }
 
     /// Whatever is available: the settings doctor names fit, and nothing larger does.

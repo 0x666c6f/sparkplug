@@ -15,14 +15,23 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <new>
 
 #include "rt_internal.h"
+#include "vmm.h"
 
 struct SpkGraph {
   cudaGraph_t     graph;
   cudaGraphExec_t exec;
 };
+
+/* Memory on demand: what vmm.h needs of the device, and the ranges that are reserved, by their first address. */
+struct SpkVmm {
+  spk_vmm::Context                context;
+  std::map<void*, spk_vmm::Slab*> slabs;
+};
+static_assert(sizeof(SpkVmmInfo) == 32, "SpkVmmInfo is part of the C interface");
 
 /* A failure leaves no CUDA error pending: spk_launched would take it for one of the next kernel's. */
 SpkStatus spk_fail(SpkRt* rt, SpkStatus st, const char* fmt, ...) {
@@ -34,6 +43,26 @@ SpkStatus spk_fail(SpkRt* rt, SpkStatus st, const char* fmt, ...) {
     va_end(ap);
   }
   return st;
+}
+
+/* The runtime's memory on demand, made and opened by the first call that asks. NULL if there is no room for it. */
+static SpkVmm* vmm_of(SpkRt* rt) {
+  if (!rt->vmm) {
+    rt->vmm = new (std::nothrow) SpkVmm();
+    if (rt->vmm) rt->vmm->context.open();
+  }
+  return rt->vmm;
+}
+
+/* The reserved range that begins at `dev`, or NULL: memory that was allocated whole. */
+static spk_vmm::Slab* slab_at(SpkRt* rt, const void* dev) {
+  if (!rt->vmm) return nullptr;
+  const auto at = rt->vmm->slabs.find(const_cast<void*>(dev));
+  return at == rt->vmm->slabs.end() ? nullptr : at->second;
+}
+
+static SpkStatus vmm_failed(SpkRt* rt, const char* what, const spk_vmm::Result& r) {
+  return spk_fail(rt, r.status, "%s: %s failed (%d)", what, r.call, r.code);
 }
 
 /* Waits for both lanes: inside a fork the stream does not wait for the side's work. */
@@ -230,6 +259,14 @@ extern "C" void spk_rt_destroy(SpkRt* rt) {
   if (rt->capturing) spk_rt_graph_end(rt, nullptr);
   wait_for_lanes(rt);
   trace_report(rt);
+  if (rt->vmm) {
+    for (auto& held : rt->vmm->slabs) {
+      held.second->destroy();
+      delete held.second;
+    }
+    rt->vmm->context.close();
+    delete rt->vmm;
+  }
   cudaFree(rt->probe_out);
   cudaFree(rt->pick_parts);
   cudaFree(rt->screen_scratch);
@@ -335,11 +372,131 @@ extern "C" SpkStatus spk_rt_free(SpkRt* rt, void* dev, uint32_t mem_class) {
   /* To wait for a stream that is captured ends the capture. */
   if (rt->capturing) return spk_fail(rt, SPK_E_CAPTURE, "memory freed during a graph capture");
   SPK_CUDA(rt, wait_for_lanes(rt));
+  if (spk_vmm::Slab* slab = slab_at(rt, dev)) {
+    /* A reserved range, whatever class the caller names: its memory goes, and then its addresses. */
+    const spk_vmm::Result r = slab->destroy();
+    if (!r.ok()) return vmm_failed(rt, "spk_rt_free", r);
+    rt->vmm->slabs.erase(dev);
+    delete slab;
+    return SPK_OK;
+  }
   if (mem_class == SPK_MEM_STAGING) {
     SPK_CUDA(rt, cudaFreeHost(dev));
   } else {
     SPK_CUDA(rt, cudaFree(dev));
   }
+  return SPK_OK;
+}
+
+extern "C" SpkStatus spk_rt_alloc_demand(SpkRt* rt, uint64_t bytes, uint32_t mem_class, void** dev, uint64_t* chunk_bytes) {
+  if (!rt || !dev || !chunk_bytes) return spk_fail(rt, SPK_E_INVALID, "spk_rt_alloc_demand: null argument");
+  if (rt->capturing) return spk_fail(rt, SPK_E_CAPTURE, "allocation during a graph capture");
+  *dev = nullptr;
+  *chunk_bytes = 0;
+  if (mem_class != SPK_MEM_STATE) return spk_fail(rt, SPK_E_INVALID, "memory class %u does not come on demand", mem_class);
+  SpkVmm* vmm = vmm_of(rt);
+  if (vmm && vmm->context.supported && bytes >= vmm->context.chunk) {
+    spk_vmm::Result why;
+    spk_vmm::Slab* slab = spk_vmm::Slab::reserve(vmm->context, bytes, &why);
+    if (slab) {
+      try {
+        vmm->slabs.emplace(slab->base(), slab);
+      } catch (const std::bad_alloc&) {
+        slab->destroy();
+        delete slab;
+        return spk_fail(rt, SPK_E_OOM, "spk_rt_alloc_demand: no room for the books of a range");
+      }
+      *dev = slab->base();
+      *chunk_bytes = slab->chunk_bytes();
+      return SPK_OK;
+    }
+    /* No addresses to reserve: the memory is asked for whole, and that call says what it has to say. */
+  }
+  void* host = nullptr;
+  SPK_TRY(spk_rt_alloc(rt, bytes, SPK_MEM_STATE, &host, dev));
+  /* As memory on demand is when it comes. */
+  const cudaError_t e = cudaMemsetAsync(*dev, 0, bytes ? bytes : 1, rt->stream);
+  if (e != cudaSuccess) {
+    cudaGetLastError();
+    cudaFree(*dev);
+    *dev = nullptr;
+    return spk_fail(rt, SPK_E_CUDA, "cudaMemsetAsync: %s", cudaGetErrorString(e));
+  }
+  return SPK_OK;
+}
+
+extern "C" SpkStatus spk_rt_commit_range(SpkRt* rt, void* dev, uint64_t offset, uint64_t bytes) {
+  if (!rt || !dev) return spk_fail(rt, SPK_E_INVALID, "spk_rt_commit_range: null argument");
+  spk_vmm::Slab* slab = slab_at(rt, dev);
+  if (!slab) return SPK_OK;
+  if (!slab->holds(offset, bytes))
+    return spk_fail(rt, SPK_E_INVALID, "spk_rt_commit_range: %llu + %llu bytes of a range of %llu", (unsigned long long)offset,
+                    (unsigned long long)bytes, (unsigned long long)slab->bytes());
+  if (bytes == 0 || slab->mapped_in_front(offset, bytes)) return SPK_OK;
+  if (rt->capturing || rt->forked) {
+    /* Nothing may be mapped or zeroed now. A range that needs neither is as good as committed. */
+    if (slab->mapped(offset, bytes)) return SPK_OK;
+    return rt->capturing ? spk_fail(rt, SPK_E_CAPTURE, "memory committed during a graph capture")
+                         : spk_fail(rt, SPK_E_INVALID, "memory committed inside a fork");
+  }
+  const spk_vmm::Result r = slab->ensure_mapped(offset, bytes, rt->stream);
+  return r.ok() ? SPK_OK : vmm_failed(rt, "spk_rt_commit_range", r);
+}
+
+extern "C" SpkStatus spk_rt_release_range(SpkRt* rt, void* dev, uint64_t offset, uint64_t bytes) {
+  if (!rt || !dev) return spk_fail(rt, SPK_E_INVALID, "spk_rt_release_range: null argument");
+  spk_vmm::Slab* slab = slab_at(rt, dev);
+  if (!slab) return SPK_OK;
+  if (!slab->holds(offset, bytes))
+    return spk_fail(rt, SPK_E_INVALID, "spk_rt_release_range: %llu + %llu bytes of a range of %llu", (unsigned long long)offset,
+                    (unsigned long long)bytes, (unsigned long long)slab->bytes());
+  /* To wait for a stream that is captured ends the capture. */
+  if (rt->capturing) return spk_fail(rt, SPK_E_CAPTURE, "memory released during a graph capture");
+  /* Both lanes: the side's kernels read the same state. */
+  SPK_CUDA(rt, wait_for_lanes(rt));
+  const spk_vmm::Result r = slab->release_range(offset, bytes, rt->stream);
+  return r.ok() ? SPK_OK : vmm_failed(rt, "spk_rt_release_range", r);
+}
+
+extern "C" SpkStatus spk_rt_zero_range(SpkRt* rt, void* dev, uint64_t offset, uint64_t bytes) {
+  if (!rt || !dev) return spk_fail(rt, SPK_E_INVALID, "spk_rt_zero_range: null argument");
+  if (bytes == 0) return SPK_OK;
+  if (rt->capturing) return spk_fail(rt, SPK_E_CAPTURE, "memory zeroed during a graph capture");
+  const cudaStream_t stream = rt->lane ? rt->side : rt->stream;
+  if (spk_vmm::Slab* slab = slab_at(rt, dev)) {
+    const spk_vmm::Result r = slab->zero_range(offset, bytes, stream);
+    return r.ok() ? SPK_OK : vmm_failed(rt, "spk_rt_zero_range", r);
+  }
+  SPK_CUDA(rt, cudaMemsetAsync(static_cast<char*>(dev) + offset, 0, bytes, stream));
+  return SPK_OK;
+}
+
+extern "C" SpkStatus spk_rt_vmm_probe(SpkRt* rt, SpkVmmInfo* out) {
+  if (!rt || !out) return spk_fail(rt, SPK_E_INVALID, "spk_rt_vmm_probe: null argument");
+  *out = SpkVmmInfo{};
+  const SpkVmm* vmm = vmm_of(rt);
+  if (!vmm) return spk_fail(rt, SPK_E_OOM, "spk_rt_vmm_probe: no room for the driver's entry points");
+  if (!vmm->context.supported) {
+    /* Not an error; spk_rt_last_error says why for whoever asks. */
+    snprintf(rt->err, sizeof rt->err, "memory on demand: %s", vmm->context.why);
+    return SPK_OK;
+  }
+  out->supported = 1;
+  out->chunk_bytes = vmm->context.chunk;
+  out->slabs = (uint32_t)vmm->slabs.size();
+  for (const auto& held : vmm->slabs) {
+    out->reserved_bytes += held.second->reserved_bytes();
+    out->committed_bytes += held.second->committed_bytes();
+  }
+  return SPK_OK;
+}
+
+extern "C" SpkStatus spk_rt_vmm_limit(SpkRt* rt, uint64_t bytes) {
+  if (!rt) return SPK_E_INVALID;
+  SpkVmm* vmm = vmm_of(rt);
+  if (!vmm) return spk_fail(rt, SPK_E_OOM, "spk_rt_vmm_limit: no room for the driver's entry points");
+  /* A device that allocates everything whole has nothing to limit. */
+  if (vmm->context.supported) vmm->context.limit.store(bytes ? bytes / vmm->context.chunk : UINT64_MAX, std::memory_order_relaxed);
   return SPK_OK;
 }
 

@@ -51,13 +51,7 @@ impl Room {
     fn admit(&mut self, plan: &Plan) -> Result<()> {
         let Some(MemInfo { total, available, .. }) = (self.machine)() else { return Ok(()) };
         let spare = memory::spare(total);
-        tracing::info!(
-            "memory for the engine: {} of {} available, {} in its plan, {} to stay free",
-            size(available),
-            size(total),
-            size(plan.total()),
-            size(spare)
-        );
+        tracing::info!("memory for the engine: {} of {} available, {} in its plan, {} to stay free", size(available), size(total), plan.sizes(), size(spare));
         let Some(short) = plan.shortage(total, available, spare) else {
             self.first.get_or_insert(available);
             return Ok(());
@@ -87,7 +81,7 @@ pub(crate) mod tests {
     }
 
     /// An engine of a 30 GB artifact in device memory, as the single-stream suites open it.
-    const ENGINE: Plan = Plan { weights: 30 * GIB, slots: GIB, checkpoints: GIB, ram_tier: 0, scratch: 2 * GIB, comes_with_use: false };
+    const ENGINE: Plan = Plan { weights: 30 * GIB, slots: GIB, on_demand: 0, checkpoints: GIB, ram_tier: 0, scratch: 2 * GIB, comes_with_use: false };
 
     /// How many of these engines get in one after the other, and what the first that does not is told.
     fn sweep(mut room: Room, engines: usize) -> (usize, Option<String>) {

@@ -15,6 +15,12 @@ All notable changes to this project are documented in this file. The format is b
   their members, tuples (`prefixItems`), records (`propertyNames` with a list of names), and `not` with `{}` or `true`.
   `discriminator` is an annotation, so a schema that has one can be strict
   ([docs/V2_GRAMMAR_CONSTRAINED.md](docs/V2_GRAMMAR_CONSTRAINED.md) §4).
+- `--on-demand-kv`, off by default: on CUDA the KV rows and indexer keys of the slots get their address space at the
+  start and their device memory in chunks when requests reach them. A slot that is released gives back the chunks it does
+  not keep for the prefix cache. A request for which the device has no memory gets 429 `memory_full` and ends alone, and
+  the other streams go on. `/metrics` has what is reserved, what is mapped and the requests refused
+  (`kv_on_demand_reserved_bytes`, `kv_on_demand_mapped_bytes`, `kv_out_of_memory_total`), and
+  `memory_plan_on_demand_bytes` for the part of the plan that the start only reserves.
 - `ignore_eos` for measurements, on the three endpoints that generate.
 - `usage.completion_tokens_details` says how many tokens of a `prediction` the answer had, and how many not.
 - A `prediction` is drafted from the first token of the answer on. Its drafts have a `source` of their own in the

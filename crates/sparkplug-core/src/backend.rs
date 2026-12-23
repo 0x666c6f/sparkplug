@@ -1457,6 +1457,28 @@ impl Buf {
     }
 }
 
+/// What a backend holds as memory on demand ([`Backend::alloc_demand`]): the addresses it has reserved, and
+/// how many of them have memory behind them now. All zero on a backend that has none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DemandMemoryStats {
+    /// Whether [`Backend::alloc_demand`] reserves addresses and takes their memory later. Where it is `false`,
+    /// such a buffer is an [`Backend::alloc`] like any other.
+    pub enabled: bool,
+    /// The unit in which memory comes and goes; 0 where none does.
+    pub chunk_bytes: u64,
+    /// Addresses reserved, in bytes. They cost no memory.
+    pub reserved_bytes: u64,
+    /// Bytes of them that have memory now.
+    pub committed_bytes: u64,
+    /// The most that had memory at once.
+    pub peak_committed_bytes: u64,
+    /// Chunks that were given memory, and chunks that gave it back.
+    pub chunks_committed: u64,
+    pub chunks_released: u64,
+    /// Commits that found no memory. Each left its buffer as it was.
+    pub commits_refused: u64,
+}
+
 /// A byte range of device-addressable memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BufSlice {
@@ -1570,6 +1592,38 @@ pub trait Backend: Send {
     fn write(&mut self, dst: Dev, data: &[u8]) -> Result<(), BackendError>;
     /// M0 addition: host read of backend memory after `sync`.
     fn read(&mut self, src: Dev, out: &mut [u8]) -> Result<(), BackendError>;
+
+    /// Memory on demand: `bytes` of addresses that keep their place for as long as the buffer lives, so that a
+    /// captured graph may name them, and that get their memory range by range ([`Backend::commit_range`]). Until
+    /// then no kernel and no copy may touch them. A backend without such memory allocates it all, as these
+    /// defaults do, and the other calls have nothing to do.
+    fn alloc_demand(&mut self, bytes: u64, class: MemClass) -> Result<Buf, BackendError> {
+        self.alloc(bytes, class)
+    }
+    /// Gives `[offset, offset + bytes)` of a buffer of [`Backend::alloc_demand`] its memory, as far as it has none
+    /// yet. What is new reads as zeros. [`BackendError::OutOfMemory`] if the machine has none left: the buffer is
+    /// then as it was before the call, and so is every other one.
+    fn commit_range(&mut self, buf: Buf, offset: u64, bytes: u64) -> Result<(), BackendError> {
+        let _ = (buf, offset, bytes);
+        Ok(())
+    }
+    /// Gives back the memory of `[offset, offset + bytes)`, in whole chunks: one that the range covers only in
+    /// part keeps its memory, and what it holds. The addresses stay the buffer's. Waits for enqueued work first.
+    fn release_range(&mut self, buf: Buf, offset: u64, bytes: u64) -> Result<(), BackendError> {
+        let _ = (buf, offset, bytes);
+        Ok(())
+    }
+    /// Zeroes what `[offset, offset + bytes)` of a buffer of [`Backend::alloc_demand`] has in memory; the rest
+    /// of the range comes back zeroed when it is committed. Ordered after enqueued work. A buffer that is not on
+    /// demand is its owner's to write before it is read, as ever: nothing happens.
+    fn zero_range(&mut self, buf: Buf, offset: u64, bytes: u64) -> Result<(), BackendError> {
+        let _ = (buf, offset, bytes);
+        Ok(())
+    }
+    /// What the backend holds on demand.
+    fn demand_memory_stats(&self) -> DemandMemoryStats {
+        DemandMemoryStats::default()
+    }
 
     /// Dual stream (ADR-013 §3): the launches after `fork` and `lane(true)` may run beside the
     /// ones after `lane(false)`, until `join`, after which everything waits for both. A program

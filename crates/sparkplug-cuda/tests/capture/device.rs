@@ -3,6 +3,7 @@ use super::*;
 
 mod lanes;
 mod memory;
+mod vmm;
 
 #[cfg(capture_stub_failed)]
 compile_error!("CPU capture tests require the host C++17 shim. See the build script warning.");

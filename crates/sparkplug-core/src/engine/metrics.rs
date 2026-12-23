@@ -15,6 +15,13 @@ pub struct EngineStats {
     pub failed: u64,
     /// Of these, the requests whose logits were not numbers: each ended by itself ([`EngineError::Numeric`](crate::error::EngineError::Numeric)).
     pub numeric_faults: u64,
+    /// And those whose slot found no memory to grow: each ended by itself ([`EngineError::OutOfMemory`](crate::error::EngineError::OutOfMemory)).
+    pub out_of_memory: u64,
+    /// What the backend holds as memory on demand now ([`DemandMemoryStats`](crate::backend::DemandMemoryStats)):
+    /// the addresses reserved for KV rows and indexer keys, and the bytes of them that have memory. Both 0 on a
+    /// backend that has no such memory.
+    pub kv_on_demand_reserved_bytes: u64,
+    pub kv_on_demand_mapped_bytes: u64,
     pub prompt_tokens: u64,
     pub cached_tokens: u64,
     pub generated_tokens: u64,

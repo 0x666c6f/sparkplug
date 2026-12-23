@@ -16,6 +16,7 @@ mod device;
 pub mod ffi;
 #[cfg(feature = "cuda")]
 pub mod shadow;
+pub mod vmm;
 
 // M2 (additive): step graphs and the levers L1–L4. docs/M2_STEPGRAPH_NOTES.md.
 pub mod levers;
@@ -87,6 +88,12 @@ pub struct CudaBackend {
     inner: device::Device,
     #[cfg(feature = "cuda")]
     profile: Option<ProfileHandle>,
+    /// The ranges of [`CudaBackend::with_on_demand_kv`]; `None` when every allocation is whole.
+    #[cfg(feature = "cuda")]
+    demand: Option<vmm::Slabs>,
+    /// Why memory on demand was asked for and is not there.
+    #[cfg(feature = "cuda")]
+    demand_refused: Option<String>,
     #[cfg(not(feature = "cuda"))]
     _never: std::convert::Infallible,
 }
@@ -96,7 +103,7 @@ impl CudaBackend {
     pub fn new() -> Result<CudaBackend, BackendError> {
         #[cfg(feature = "cuda")]
         {
-            Ok(CudaBackend { inner: device::Device::create()?, profile: None })
+            Ok(CudaBackend { inner: device::Device::create()?, profile: None, demand: None, demand_refused: None })
         }
         #[cfg(not(feature = "cuda"))]
         {
@@ -116,6 +123,76 @@ impl CudaBackend {
         #[cfg(not(feature = "cuda"))]
         {
             Err(unsupported())
+        }
+    }
+
+    /// With `on`, state that is asked for with `Backend::alloc_demand` (the KV rows and indexer keys of a slot)
+    /// is a reserved range of addresses whose memory comes with `commit_range` and goes with `release_range`, in
+    /// the device's chunks. Off by default: `alloc_demand` is `alloc` then, and the other calls do nothing.
+    ///
+    /// A device that cannot map memory to reserved addresses, and a host-visible backend, stay as they are;
+    /// [`CudaBackend::on_demand_kv`] says what came of it, and [`CudaBackend::on_demand_kv_refused`] why.
+    pub fn with_on_demand_kv(self, on: bool) -> CudaBackend {
+        #[cfg(feature = "cuda")]
+        {
+            let mut b = self;
+            (b.demand, b.demand_refused) = (None, None);
+            if on && b.inner.host_visible {
+                b.demand_refused = Some("a host-visible backend allocates pinned memory, which is there whole".into());
+            } else if on {
+                match b.inner.vmm_info() {
+                    Ok(info) => b.demand = Some(vmm::Slabs::with_chunk(info.chunk_bytes)),
+                    Err(e) => b.demand_refused = Some(e.to_string()),
+                }
+            }
+            b
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = on;
+            match self._never {}
+        }
+    }
+
+    /// Lets no more than `bytes` bytes of state on demand have memory at once (`None`: as much as the machine has).
+    /// A `commit_range` past it is refused with `OutOfMemory`, as on a machine that has run out, and whoever asked
+    /// ends as there: one request, in an engine that goes on. Without [`CudaBackend::with_on_demand_kv`] there is
+    /// nothing to limit.
+    pub fn limit_on_demand_kv(&mut self, bytes: Option<u64>) -> Result<(), BackendError> {
+        #[cfg(feature = "cuda")]
+        {
+            // A limit under one chunk is a limit of none: 0 would mean that there is no limit.
+            let chunk = self.inner.vmm_info().map_or(1, |info| info.chunk_bytes.max(1));
+            self.inner.vmm_limit(bytes.map_or(0, |b| b.max(chunk)))
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = bytes;
+            match self._never {}
+        }
+    }
+
+    /// Whether the state of slots comes on demand.
+    pub fn on_demand_kv(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        {
+            self.demand.is_some()
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            match self._never {}
+        }
+    }
+
+    /// Why [`CudaBackend::with_on_demand_kv`] left the backend as it was, if it did.
+    pub fn on_demand_kv_refused(&self) -> Option<&str> {
+        #[cfg(feature = "cuda")]
+        {
+            self.demand_refused.as_deref()
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            match self._never {}
         }
     }
 
@@ -190,7 +267,28 @@ impl sparkplug_core::backend::Backend for CudaBackend {
         self.inner.alloc(bytes, class)
     }
     fn free(&mut self, buf: sparkplug_core::backend::Buf) {
+        if let Some(slabs) = &mut self.demand {
+            slabs.forget(buf.dev);
+        }
         self.inner.free(buf)
+    }
+    fn alloc_demand(&mut self, bytes: u64, class: sparkplug_core::backend::MemClass) -> Result<sparkplug_core::backend::Buf, BackendError> {
+        match &mut self.demand {
+            Some(slabs) if class == sparkplug_core::backend::MemClass::State => slabs.reserve(&mut self.inner, bytes, class),
+            _ => self.inner.alloc(bytes, class),
+        }
+    }
+    fn commit_range(&mut self, buf: sparkplug_core::backend::Buf, offset: u64, bytes: u64) -> Result<(), BackendError> {
+        self.demand.as_mut().map_or(Ok(()), |slabs| slabs.commit(&mut self.inner, buf, offset, bytes))
+    }
+    fn release_range(&mut self, buf: sparkplug_core::backend::Buf, offset: u64, bytes: u64) -> Result<(), BackendError> {
+        self.demand.as_mut().map_or(Ok(()), |slabs| slabs.release(&mut self.inner, buf, offset, bytes))
+    }
+    fn zero_range(&mut self, buf: sparkplug_core::backend::Buf, offset: u64, bytes: u64) -> Result<(), BackendError> {
+        self.demand.as_mut().map_or(Ok(()), |slabs| slabs.zero(&mut self.inner, buf, offset, bytes))
+    }
+    fn demand_memory_stats(&self) -> sparkplug_core::backend::DemandMemoryStats {
+        self.demand.as_ref().map(|slabs| slabs.stats()).unwrap_or_default()
     }
     fn adopt(&mut self, region: sparkplug_core::weights::HostRegion, read_only: bool) -> Result<sparkplug_core::backend::Dev, BackendError> {
         self.inner.adopt(region, read_only)
