@@ -23,6 +23,8 @@ DOCUMENT = json.loads(DESCRIPTION.read_text())
 SCHEMAS = Schemas(DOCUMENT)
 PATHS = DOCUMENT["paths"]
 CHAT, COMPLETIONS, RESPONSES = "/v1/chat/completions", "/v1/completions", "/v1/responses"
+# Anthropic's, whose errors have a form of their own and no code.
+MESSAGES, COUNT = "/v1/messages", "/v1/messages/count_tokens"
 MODEL = "nemochonk-nano"
 USER = {"role": "user", "content": "x"}
 
@@ -74,7 +76,7 @@ class Asker:
     def send(self, method: str, path: str, body: Any = None, key: Optional[str] = None) -> Reply:
         """The reply to a request. An `AssertionError` if the file does not describe it."""
         connection = http.client.HTTPConnection(urlsplit(self.server.url).netloc, timeout=60)
-        headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {key}"} if key else {})}
+        headers = {"Content-Type": "application/json", "Anthropic-Version": "2023-06-01", **({"Authorization": f"Bearer {key}"} if key else {})}
         data = body if body is None or isinstance(body, bytes) else json.dumps(body).encode()
         try:
             connection.request(method, path, data, headers)
@@ -235,6 +237,11 @@ def in_place(items: Dict[str, Any], value: Any) -> List[Any]:
         if value.get("type") == "function_call_output":
             return [USER, {"type": "function_call", "call_id": "x", "name": "x", "arguments": "{}"}, value]
         return [USER, value, USER]
+    if kind == "MessagesMessage" and isinstance(value, dict):
+        content = value.get("content")
+        if isinstance(content, list) and any(isinstance(block, dict) and block.get("type") == "tool_result" for block in content):
+            return [USER, {"role": "assistant", "content": [{"type": "tool_use", "id": "x", "name": "x", "input": {}}]}, value]
+        return [USER, value, USER]
     return [value]
 
 
@@ -250,6 +257,8 @@ REQUESTS = {
     CHAT: {"model": MODEL, "messages": [USER], "max_tokens": 1, **SHORT},
     COMPLETIONS: {"model": MODEL, "prompt": "x", "max_tokens": 1, **SHORT},
     RESPONSES: {"model": MODEL, "input": "x", "max_output_tokens": 1, **SHORT},
+    MESSAGES: {"model": MODEL, "messages": [USER], "max_tokens": 1, **SHORT},
+    COUNT: {"model": MODEL, "messages": [USER]},
     "/tokenize": {"messages": [USER]},
     "/detokenize": {"tokens": [1]},
 }
@@ -260,6 +269,9 @@ NEEDS = {
     (CHAT, "tool_choice"): {"tools": [{"function": {"name": "x"}}]},
     ("/tokenize", "tool_choice"): {"tools": [{"function": {"name": "x"}}]},
     (RESPONSES, "tool_choice"): {"tools": [{"type": "function", "name": "x"}]},
+    (MESSAGES, "tool_choice"): {"tools": [{"name": "x", "input_schema": {}}]},
+    (COUNT, "tool_choice"): {"tools": [{"name": "x", "input_schema": {}}]},
+    (MESSAGES, "thinking"): {"max_tokens": 2048},
     ("/tokenize", "prompt"): {"messages": None},
 }
 # The server takes anything here and does nothing with it; the file says what makes sense.
@@ -267,6 +279,8 @@ NOT_LOOKED_AT = {
     CHAT: {"user", "metadata", "store", "chat_template_kwargs"},
     COMPLETIONS: {"user", "metadata", "store"},
     RESPONSES: {"store", "chat_template_kwargs"},
+    MESSAGES: set(),
+    COUNT: set(),
     "/tokenize": {"chat_template_kwargs"},
     "/detokenize": set(),
 }
@@ -280,6 +294,9 @@ RULES = (
     "Duplicate tool call id",
     "names the function .* which is not in `tools`",
     "continue_final_message=True requires final message to be an assistant",
+    "`thinking.budget_tokens` must be less than `max_tokens`",
+    r"what a conversation begins with is the `system` of the request",
+    "the schema of `output_config.format` cannot be enforced",
 )
 
 
@@ -322,6 +339,12 @@ class Requests(unittest.TestCase):
 
     def test_responses(self):
         self.compare(RESPONSES)
+
+    def test_messages(self):
+        self.compare(MESSAGES)
+
+    def test_counts_of_messages(self):
+        self.compare(COUNT)
 
     def test_tokenize(self):
         self.compare("/tokenize")
@@ -378,6 +401,13 @@ RESULT_ITEMS = {**QUESTION_ITEMS, "input": [
     {"type": "function_call", "call_id": "a", "name": "get_weather", "arguments": '{"city": "Paris"}'},
     {"type": "function_call_output", "call_id": "a", "output": "18"},
 ]}
+ASK_WEATHER = {"name": "get_weather", "description": GET_WEATHER["description"], "input_schema": GET_WEATHER["parameters"]}
+QUESTION_BLOCKS = {"messages": [USER], "tools": [ASK_WEATHER], "thinking": {"type": "adaptive"}}
+RESULT_BLOCKS = {**QUESTION_BLOCKS, "cache_control": {"type": "ephemeral"}, "messages": [
+    USER,
+    {"role": "assistant", "content": [{"type": "tool_use", "id": "a", "name": "get_weather", "input": {"city": "Paris"}}]},
+    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a", "content": "18"}]},
+]}
 # The letter `a` again and again, until the budget is used up.
 LONG = {"temperature": 0, "logit_bias": {"113": 100}}
 
@@ -387,7 +417,9 @@ UNSEEN = {
     '= "not_ready"$|NotReady/oneOf/0/properties/status = "starting"$': "`sparkplug serve` listens once the model is loaded: until then there is no connection",
     '= "memory_full"$': "the machine would have to be short of memory",
     "NotReady/oneOf/1": "the process ends with the answers to the requests that failed",
-    'StreamError/.*(= "invalid_value"|= "invalid_request_error")$': "the tokenizers of the tests have a token for every byte, so no answer comes to an end too early",
+    'StreamError/.*= "rate_limit_error"$': "the machine would have to be short of memory once the answer has begun",
+    "MessagesPingEvent|MessagesStreamEvent/oneOf/6$": "the first one comes after 15 s without a token",
+    '(StreamError/.*|Response/properties/error/.*)(= "invalid_value"|= "invalid_request_error")$': "the tokenizers of the tests have a token for every byte, so no answer comes to an end too early",
 }
 
 
@@ -475,7 +507,7 @@ class Replies(unittest.TestCase):
 
     def both_ways(self, it: Asker, path: str, body: Dict[str, Any]) -> Tuple[Reply, Reply]:
         """Asks for an answer in one piece, and for the same as a stream."""
-        streamed = {**body, "stream": True, "stream_options": {"include_usage": True}}
+        streamed = {**body, "stream": True, **({} if path == MESSAGES else {"stream_options": {"include_usage": True}})}
         return it.ask(path, body), it.ask(path, streamed)
 
     def answers(self) -> None:
@@ -489,11 +521,16 @@ class Replies(unittest.TestCase):
         for body, budgets in [(QUESTION_ITEMS, (2, 8, None)), ({**RESULT_ITEMS, **likely_items}, (2, None))]:
             for budget in budgets:
                 self.both_ways(weather, RESPONSES, {**body, "max_output_tokens": budget})
+        for body, budgets in [(QUESTION_BLOCKS, (2, 8, 64)), (RESULT_BLOCKS, (2, 64))]:
+            for budget in budgets:
+                self.both_ways(weather, MESSAGES, {**body, "max_tokens": budget})
+            weather.ask(COUNT, body)
         weather.send("GET", "/v1/models")
 
         tiny = self.serve(tiny_fixture())
         self.both_ways(tiny, CHAT, {"messages": [USER], **LONG, "max_tokens": 3, "n": 2, **likely})
         self.both_ways(tiny, CHAT, {"messages": [USER], **LONG, "stop": "aa"})
+        self.both_ways(tiny, MESSAGES, {"messages": [USER], **LONG, "max_tokens": 9, "stop_sequences": ["aa"]})
         self.both_ways(tiny, COMPLETIONS, {"prompt": "x", **LONG, "max_tokens": 3, "logprobs": 2})
         self.both_ways(tiny, COMPLETIONS, {"prompt": ["x", [1, 2]], **SHORT, "n": 2, "echo": True})
         self.both_ways(tiny, COMPLETIONS, {"prompt": "xyz", **LONG, "max_tokens": 0, "echo": True, "logprobs": 1})
@@ -530,7 +567,7 @@ class Replies(unittest.TestCase):
                 if "requestBody" in operation:
                     example = operation["requestBody"]["content"]["application/json"]["example"]
                     self.assertEqual(SCHEMAS.check(example, body_of(path), closed=True).errors, [])
-                    self.assertEqual(tiny.send("POST", path, {**example, **(SHORT if path.startswith("/v1") else {})}).status, 200)
+                    self.assertEqual(tiny.send("POST", path, {**example, **(SHORT if path.startswith("/v1") and path != COUNT else {})}).status, 200)
 
     def tokens_and_models(self) -> None:
         tiny = self.serve(tiny_fixture(), "--served-model-name", MODEL, "org/tiny", "--profile", "moe")
@@ -568,7 +605,9 @@ class Replies(unittest.TestCase):
                 (413, "request_too_large", {**body, "user": "x" * 20000}),
             ]:
                 reply = tiny.send("POST", path, bad)
-                self.assertEqual((reply.status, reply.json["error"]["code"]), (status, code), f"{path} {bad!r:.200}")
+                self.assertEqual(reply.status, status, f"{path} {bad!r:.200}")
+                if path not in (MESSAGES, COUNT):
+                    self.assertEqual(reply.json["error"]["code"], code, f"{path} {bad!r:.200}")
         long = [1] * 4096
         picture = {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}
         for path, code, body in [
@@ -592,7 +631,7 @@ class Replies(unittest.TestCase):
         server = self.serve(tiny_fixture(), "--client-timeout", "1")
         for path in REQUESTS:
             with socket.create_connection(urlsplit(server.server.url).netloc.split(":"), 10) as connection:
-                connection.sendall(f"POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\n{{".encode())
+                connection.sendall(f"POST {path} HTTP/1.1\r\nHost: x\r\nAnthropic-Version: 2023-06-01\r\nContent-Length: 9\r\n\r\n{{".encode())
                 response = http.client.HTTPResponse(connection, method="POST")
                 response.begin()
                 reply = Reply(response.status, {name.lower(): value for name, value in response.getheaders()}, response.read())
@@ -600,7 +639,7 @@ class Replies(unittest.TestCase):
 
     def a_full_queue_and_the_end(self) -> None:
         one = self.serve(tiny_fixture(), "--max-concurrency", "1", "--slots", "1", "--queue-capacity", "1", "--shutdown-grace", "2")
-        generating = [path for path in REQUESTS if path.startswith("/v1")]
+        generating = [path for path in REQUESTS if path.startswith("/v1") and path != COUNT]
         endless = {**LONG, "stream": True}
         with ThreadPoolExecutor(2) as pool:
             running = pool.submit(one.ask, CHAT, {"messages": [USER], **endless})
@@ -614,7 +653,7 @@ class Replies(unittest.TestCase):
             wait_until(lambda: one.send("GET", "/healthz").status == 503)
             self.assertEqual(one.send("GET", "/healthz").json, {"status": "draining"})
             for path in generating:
-                self.assertEqual(one.ask(path, REQUESTS[path], 503).headers["connection"], "close")
+                self.assertEqual(one.ask(path, REQUESTS[path], 529 if path == MESSAGES else 503).headers["connection"], "close")
             self.assertEqual(json.loads(running.result().events[-1][1])["error"]["code"], "shutting_down")
             self.assertEqual(waiting.result().events[-1][0], "response.failed")
         self.assertEqual(one.server.wait(), 0)
@@ -622,22 +661,23 @@ class Replies(unittest.TestCase):
     def a_long_wait(self) -> None:
         """Whoever waits for a slot for longer than `--queue-timeout`. A stream has begun by then, and says so at its end."""
         one = self.serve(tiny_fixture(), "--max-concurrency", "1", "--slots", "1", "--queue-timeout", "1", "--shutdown-grace", "0")
-        generating = [path for path in REQUESTS if path.startswith("/v1")]
+        generating = [path for path in REQUESTS if path.startswith("/v1") and path != COUNT]
         with ThreadPoolExecutor(1 + 2 * len(generating)) as pool:
             running = pool.submit(one.ask, CHAT, {"messages": [USER], **LONG, "stream": True})
             wait_until(lambda: one.send("GET", "/healthz").json["active"] == 1)
             # All at once: that one takes a second, and the answer they wait for several.
-            waiting = [(path, stream, pool.submit(one.ask, path, {**REQUESTS[path], "stream": stream}, 200 if stream else 503)) for path in generating for stream in (False, True)]
+            waiting = [(path, stream, pool.submit(one.ask, path, {**REQUESTS[path], "stream": stream}, 200 if stream else 529 if path == MESSAGES else 503)) for path in generating for stream in (False, True)]
             for path, stream, reply in waiting:
-                self.assertEqual(self.code_of(path, stream, reply.result()), "server_error" if path == RESPONSES and stream else "queue_timeout")
+                self.assertEqual(self.code_of(path, stream, reply.result()), "overloaded_error" if path == MESSAGES else "server_error" if path == RESPONSES and stream else "queue_timeout")
             one.server.terminate()
             running.result()
         self.assertEqual(one.server.wait(), 0)
 
     def code_of(self, path: str, stream: bool, reply: Reply) -> str:
-        """The error that a request ended with. In a stream it is the last event, and `/v1/responses` has codes of its own."""
+        """The error that a request ended with. In a stream it is the last event, and `/v1/responses` has codes of its own.
+        Anthropic's API has none: there it is the type of the error."""
         said = json.loads(reply.events[-1][1]) if stream else reply.json
-        return (said["response"]["error"] if path == RESPONSES and stream else said["error"])["code"]
+        return (said["response"]["error"] if path == RESPONSES and stream else said["error"])["type" if path == MESSAGES else "code"]
 
     def the_self_check(self) -> None:
         self.assertEqual(self.serve(tiny_fixture()).send("POST", "/selfcheck").status, 404)
@@ -653,7 +693,7 @@ class Replies(unittest.TestCase):
     def a_wrong_answer(self) -> None:
         """It ends all that is open: the requests of every kind, and a self-check that waits for the one that finds it."""
         artifact = with_known_answers()
-        endless = {path: {**body, **LONG, "max_output_tokens" if path == RESPONSES else "max_tokens": 4000} for path, body in REQUESTS.items() if path.startswith("/v1")}
+        endless = {path: {**body, **LONG, "max_output_tokens" if path == RESPONSES else "max_tokens": 4000} for path, body in REQUESTS.items() if path.startswith("/v1") and path != COUNT}
         ways = [(path, stream) for path in endless for stream in (False, True)]
         full = self.serve(artifact, "--max-concurrency", str(len(ways) + 1), "--slots", str(len(ways) + 1))
         one_more = http.client.HTTPConnection(urlsplit(full.server.url).netloc, timeout=60)
@@ -668,7 +708,7 @@ class Replies(unittest.TestCase):
                 one_more.close()
                 self.assertEqual(sorted(check.result().json["error"]["code"] for check in checks), ["device_fault", "self_check_failed"])
                 for (path, stream), reply in zip(ways, running):
-                    self.assertEqual(self.code_of(path, stream, reply.result()), "server_error" if path == RESPONSES and stream else "device_fault")
+                    self.assertEqual(self.code_of(path, stream, reply.result()), "api_error" if path == MESSAGES else "server_error" if path == RESPONSES and stream else "device_fault")
                 self.assertEqual(full.server.wait(), 9)
 
     def no_numbers(self) -> None:

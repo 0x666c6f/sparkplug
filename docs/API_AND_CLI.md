@@ -1161,7 +1161,7 @@ headers are ignored.
 | `temperature`, `top_p`, `top_k`, `stream` | as in §6.1, on both versions |
 | `metadata` | accepted; `user_id` must be a string |
 | `cache_control` | at the top, on a `system` block, a tool, or a block of a message: `{"type": "ephemeral"}` with a `ttl` of `"5m"` or `"1h"`; anything else is refused. See below |
-| `seed`, `min_p`, `x_cache`, `x_mtp_k`, `ignore_eos`, the penalties | Sparkplug's own, as in §6.1 |
+| `seed`, `min_p`, `x_cache`, `x_mtp_k`, `ignore_eos`, `logit_bias`, the penalties | Sparkplug's own, as in §6.1 |
 
 **Refused with 400, by type and place** (`` `messages[0].content[1]` is of type "image": … ``), never left out: `image`,
 `document`, `container_upload`, `search_result`, `redacted_thinking`, `server_tool_use`, every `…_tool_result` of a server

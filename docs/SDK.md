@@ -161,6 +161,7 @@ python3 json_output.py "Ada Lovelace was born in London in 1815."
 | `models`, `model` | `GET /v1/models`, `GET /v1/models/{id}` | the names of the model. `raw["x_sparkplug"]` says which artifact it is and how it runs |
 | `health` | `GET /healthz`, also as `GET /health` | whether the server is ready, and how many requests are running and waiting |
 | `metrics` | `GET /metrics` | counters and measurements, as Prometheus reads them |
+| no method | `POST /v1/messages`, `POST /v1/messages/count_tokens` | the same by Anthropic's endpoint, for clients that speak it |
 | no method | `POST /selfcheck` | whether the server still computes the right tokens: for whoever runs it |
 
 ```python
