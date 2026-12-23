@@ -1388,6 +1388,7 @@ with the most of it per ms is found, and what was tried and left out. What matte
   fewer drafts of its own is padded.
 - **Who can share a program**: streams that agree in all four fields of `StepClass`: whether the host samples, whether
   the screen serves the step, whether the MTP drafter runs, and whether there is room behind the slot for the padding.
+  Those that agree in the last two can share one that the host samples, if that is faster than a program for each kind.
 - **No stream sees another one's drafts.** An active request has a drafter to itself, and what that one offers is a
   function of the request's own tokens, of where its steps ended, and of how often each kind of copy held so far
   (ISO-11 in `isolation.rs`).

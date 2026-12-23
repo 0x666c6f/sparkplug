@@ -5,6 +5,8 @@
 //! the kernels of a build, and [`StepCosts::of`] takes it from whoever read the file. Without one the engine
 //! goes by the table below; [`CostLine`] makes one out of six numbers.
 //!
+//! These are programs whose tokens K14 draws. What it adds if the host draws them is in [`HostCosts`].
+//!
 //! Only what the times are in proportion to each other decides a K. A machine that is slower by the same
 //! factor everywhere picks the same one.
 use std::sync::LazyLock;
@@ -53,12 +55,35 @@ fn column(drafter: Drafter) -> usize {
     }
 }
 
+/// What a step program takes longer, in ms, if the host draws its tokens.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HostCosts {
+    /// Once: the full head reads almost twice the bytes that the Q2 screen does, and the program runs in two
+    /// halves with the host between them.
+    pub program_ms: f64,
+    /// For every row of its windows: one thread reads its logits and draws a token from them. That several may draw
+    /// side by side (`workers`) is left out.
+    pub row_ms: f64,
+}
+
+impl Default for HostCosts {
+    /// Those of a GB10. The full head takes 0.95 ms longer than the screen, for one row as for three
+    /// `[MEASURED: M2_NOTES §8]`, and 0.1 ms are for the second half `[ASSUMPTION]`. A row of 262,144 logits is
+    /// read in 0.09 ms, and at temperature 1 with `min_p` 0.005 its token is drawn in 0.06 `[MEASURED-CPU: one
+    /// X925 core, 24 rows]`.
+    fn default() -> Self {
+        HostCosts { program_ms: 1.05, row_ms: 0.15 }
+    }
+}
+
 /// A time for every step program. A process goes by one such table for as long as it runs, or by a few that it
 /// compares, and every rule and every program refers to it: so its 9 KB are never given back.
 #[derive(Clone, Copy, PartialEq)]
 pub struct StepCosts {
     /// By slots, then rows of a window, each from 1 on.
     ms: &'static [[Times; WINDOWS]; SLOTS],
+    /// `None`: no program has slots that K14 samples beside slots that the host samples.
+    host: Option<HostCosts>,
 }
 
 impl std::fmt::Debug for StepCosts {
@@ -86,7 +111,23 @@ fn onwards(a: f64, b: f64) -> f64 {
 
 impl StepCosts {
     fn kept(ms: [[Times; WINDOWS]; SLOTS]) -> StepCosts {
-        StepCosts { ms: Box::leak(Box::new(ms)) }
+        StepCosts { ms: Box::leak(Box::new(ms)), host: Some(HostCosts::default()) }
+    }
+
+    /// The same programs with other costs of the host's sampling. A table comes with those of a GB10, whoever
+    /// made it.
+    pub fn with_host(self, host: HostCosts) -> StepCosts {
+        StepCosts { host: Some(host), ..self }
+    }
+
+    /// The same programs, none of which has slots that K14 samples beside slots that the host samples.
+    pub fn apart(self) -> StepCosts {
+        StepCosts { host: None, ..self }
+    }
+
+    /// Whether a slot that K14 samples may share a program with one that the host samples.
+    pub(super) fn mixes(&self) -> bool {
+        self.host.is_some()
     }
 
     /// The table of `shapes`, corrected by the steps that were `timed`: those take what they took, and what
@@ -135,6 +176,12 @@ impl StepCosts {
     /// The time of a program: `window` rows for each of `slots`, and what the drafter does behind them.
     pub fn program_ms(&self, slots: usize, window: usize, drafter: Drafter) -> f64 {
         self.ms[slots.clamp(1, SLOTS) - 1][window.clamp(1, WINDOWS) - 1][column(drafter)]
+    }
+
+    /// What it takes on top of that if the host draws its tokens, from `rows` rows of all its windows together.
+    pub fn host_ms(&self, rows: usize) -> f64 {
+        let HostCosts { program_ms, row_ms } = self.host.unwrap_or_default();
+        program_ms + rows as f64 * row_ms
     }
 }
 
@@ -384,6 +431,22 @@ mod tests {
         let c = StepCosts::of(&shapes(), &[twice(8, 3, 1.2), twice(8, 1, 1.0), twice(4, 2, 2.0)]).unwrap();
         assert_eq!([1, 2, 3, 8].map(|window| by(&c, 8, window)), [1.0, 1.1, 1.2, 1.2]);
         assert_eq!([by(&c, 4, 1), by(&c, 6, 1), by(&c, 6, 3), by(&c, 2, 5), by(&c, 12, 2)], [2.0, 1.5, 1.6, 2.0, 1.1]);
+    }
+
+    #[test]
+    fn a_table_has_what_the_host_adds() {
+        let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-9, "{a} for {b}");
+        let tables = [StepCosts::default(), StepCosts::of(&shapes(), &[]).unwrap(), CostLine::default().costs().unwrap()];
+        for c in tables {
+            near(c.host_ms(1), 1.05 + 0.15);
+            near(c.host_ms(24), 1.05 + 24.0 * 0.15);
+            // For all rows of a program less than half of what another pass over the weights takes.
+            assert!(2.0 * c.host_ms(SPK_STEP_ROWS as usize) < c.program_ms(1, 1, Drafter::Off));
+            let other = c.with_host(HostCosts { program_ms: 2.0, row_ms: 0.5 });
+            near(other.host_ms(3), 3.5);
+            assert!(c.mixes() && other.mixes() && !c.apart().mixes() && c.apart().with_host(HostCosts::default()) == c);
+            assert_eq!(other.program_ms(3, 2, Drafter::Track), c.program_ms(3, 2, Drafter::Track), "the programs are the same ones");
+        }
     }
 
     #[test]

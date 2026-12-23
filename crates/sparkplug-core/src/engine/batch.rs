@@ -23,6 +23,13 @@
 //! random slots into programs, the best one gets 0.04 % more done on average, and 3 % at worst
 //! `[MEASURED-CPU]`.
 //!
+//! **Who samples.** K14 samples most requests inside the program, and the host the others, from the logits of the
+//! full head. The host draws for any request the token that K14 would, so a program of the host's can take slots of
+//! K14's along. It takes longer than one of K14's, by the rest of the head and by what the host reads and draws
+//! ([`HostCosts`](super::costs::HostCosts)), but far less than another pass over the weights. So a round with both
+//! kinds is planned with them apart and with them together, and the plan that gets more done per ms runs. A round
+//! with one kind has no such choice, and the programs it always had.
+//!
 //! Slots whose requests name their K have it, or one draft in a program over many ([`drafts_for_batch`]);
 //! where all of them do, they take turns, and the same requests run the same programs every time.
 use std::ops::Range;
@@ -67,7 +74,8 @@ pub fn drafts_for_rows(entries: usize, rows: usize) -> u8 {
     k_for_batch(MAX_DRAFTS as u8, entries as u32, rows as u32)
 }
 
-/// What two slots must have in common to decode in one program.
+/// What two slots must have in common to decode in one program, but for one thing: where both sampler sites are
+/// in a round, those of the graph may go with the host's ([`StepClass::goes_with`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct StepClass {
     /// The host samples the step, from the full head's logits.
@@ -79,6 +87,14 @@ pub struct StepClass {
     /// The slot has room for a window of drafts and for the drafts made after it. Without it the
     /// padding of the others' windows would write past the slot's end.
     pub room: bool,
+}
+
+impl StepClass {
+    /// Whether a slot of this class, which K14 samples, can go through a program of the host's class `host`. The
+    /// host draws the same token for it, by the same algorithm from the same seed.
+    fn goes_with(self, host: StepClass) -> bool {
+        !self.host && host.host && (self.speculates, self.room) == (host.speculates, host.room)
+    }
 }
 
 /// A decoding slot as the plan sees it.
@@ -142,7 +158,7 @@ type Groups = SmallVec<[Group; MAX_CONCURRENCY as usize]>;
 /// The programs of a round: one or two, or for sixteen slots with nothing but copies six of three.
 pub type Plans = SmallVec<[BatchPlan; 8]>;
 
-/// Slots of one class: a stretch of the order. If their requests all name their K, they take turns.
+/// Slots that may share a program: a stretch of the order. If their requests all name their K, they take turns.
 struct Class {
     of: Range<usize>,
     turns: bool,
@@ -186,6 +202,8 @@ struct Search<'a> {
     rule: &'a KRule,
     /// The most slots of a program.
     most: usize,
+    /// Whether some that K14 samples can go with some of the host's: then it counts who samples a program.
+    both: bool,
     order: SmallVec<[usize; 16]>,
     classes: SmallVec<[Class; 4]>,
     /// The work that the slots before one of the order get done, by the drafts there are rows for.
@@ -193,7 +211,8 @@ struct Search<'a> {
 }
 
 impl<'a> Search<'a> {
-    fn new(slots: &'a [StepEntry], max_entries: usize, rule: &'a KRule) -> Self {
+    /// `together`: a class of the host's joins one that it can take into its programs.
+    fn new(slots: &'a [StepEntry], max_entries: usize, rule: &'a KRule, together: bool) -> Self {
         let most = max_entries.clamp(1, rule.rows.clamp(1, MAX_STEP_BATCH as usize));
         let work: SmallVec<[[f64; DEPTHS]; 16]> = slots
             .iter()
@@ -207,33 +226,41 @@ impl<'a> Search<'a> {
                 s.windows.map(|w| w.tokens * token_ms)
             })
             .collect();
+        let goes_with = |h: &StepEntry| slots.iter().map(|s| s.class).find(|s| s.goes_with(h.class));
+        let both = rule.costs.mixes() && slots.iter().any(|h| goes_with(h).is_some());
+        let class: SmallVec<[StepClass; 16]> = slots.iter().map(|s| goes_with(s).filter(|_| both && together).unwrap_or(s.class)).collect();
+        let host = |i: usize| slots[i].class.host;
         let mut order: SmallVec<[usize; 16]> = (0..slots.len()).collect();
-        order.sort_unstable_by_key(|&i| (slots[i].class, i));
+        order.sort_unstable_by_key(|&i| (class[i], i));
         let mut classes = SmallVec::new();
         let mut from = 0;
         while from < order.len() {
-            let class = slots[order[from]].class;
-            let of = from..from + order[from..].iter().take_while(|&&i| slots[i].class == class).count();
-            let turns = order[of.clone()].iter().all(|&i| slots[i].fixed);
+            let of = from..from + order[from..].iter().take_while(|&&i| class[i] == class[order[from]]).count();
+            let these = &mut order[of.clone()];
+            let turns = these.iter().all(|&i| slots[i].fixed);
             if turns {
-                order[of.clone()].sort_unstable_by_key(|&i| (slots[i].stepped, i));
+                // Those that ran together part only if others have left. If the first program is the host's anyway, it is
+                // the host's that move up into it, and otherwise the others.
+                let first = these.iter().map(|&i| slots[i].stepped).min();
+                let hosts = these.iter().any(|&i| host(i) && Some(slots[i].stepped) == first);
+                these.sort_unstable_by_key(|&i| (slots[i].stepped, host(i) != hosts, i));
             } else {
                 // Slots that go deep are beside their like.
                 let depth = |i: usize| work[i][MAX_DRAFTS] - work[i][0];
-                order[of.clone()].sort_unstable_by(|&a, &b| depth(b).total_cmp(&depth(a)).then(a.cmp(&b)));
+                these.sort_unstable_by(|&a, &b| host(a).cmp(&host(b)).then(depth(b).total_cmp(&depth(a))).then(a.cmp(&b)));
             }
+            classes.push(Class { of: of.clone(), turns, speculates: class[order[from]].speculates });
             from = of.end;
-            classes.push(Class { of, turns, speculates: class.speculates });
         }
         let mut before: SmallVec<[[f64; DEPTHS]; 17]> = SmallVec::from_elem([0.0; DEPTHS], 1);
         for (j, &i) in order.iter().enumerate() {
             before.push(std::array::from_fn(|k| before[j][k] + work[i][k]));
         }
-        Search { slots, rule, most, order, classes, before }
+        Search { slots, rule, most, both, order, classes, before }
     }
 
-    /// The programs that get the most done per ms.
-    fn best(&self) -> Groups {
+    /// The programs that get the most done per ms, in the order they run, and how much that is.
+    fn best(&self) -> (Groups, f64) {
         let mut groups = Groups::new();
         let mut rate = 0.0;
         for _ in 0..ROUNDS {
@@ -245,20 +272,43 @@ impl<'a> Search<'a> {
                     self.cut(class, rate, &mut groups);
                 }
             }
-            let speculates = |g: &Group| self.slots[self.order[g.of.start]].class.speculates;
             let work: f64 = groups.iter().map(|g| self.work(g.of.clone(), g.k)).sum();
-            let ms: f64 = groups.iter().map(|g| ms(self.rule, g.of.len(), g.k, speculates(g))).sum();
+            let ms: f64 = groups.iter().map(|g| self.ms(g)).sum();
             // Each round's programs do more per ms than the last one's, until there are no better ones.
             if work <= rate * ms * (1.0 + 1e-9) {
                 break;
             }
             rate = work / ms;
         }
-        groups
+        groups.sort_unstable_by_key(|g| self.order[g.of.clone()].iter().map(|&i| (self.slots[i].stepped, i)).min());
+        (groups, rate)
     }
 
     fn work(&self, of: Range<usize>, k: usize) -> f64 {
         self.before[of.end][k] - self.before[of.start][k]
+    }
+
+    /// What a program over so many slots takes longer, by its K, if the `host` samples one of them and so all of them.
+    /// It counts where a round has both kinds: one of a single kind is planned by the same times whichever that is.
+    fn host_ms(&self, slots: usize, host: bool) -> [f64; DEPTHS] {
+        if self.both && host {
+            std::array::from_fn(|k| self.rule.costs.host_ms(slots * (1 + k)))
+        } else {
+            [0.0; DEPTHS]
+        }
+    }
+
+    fn ms(&self, g: &Group) -> f64 {
+        let (n, class) = (g.of.len(), |j: usize| self.slots[self.order[j]].class);
+        ms(self.rule, n, g.k, class(g.of.start).speculates) + self.host_ms(n, g.of.clone().any(|j| class(j).host))[g.k]
+    }
+
+    /// Whether by these programs nobody waits for more of them than there are others. Behind the last step of a slot
+    /// came the rest of that round's, and before its next one come those ahead of its own.
+    fn fair(&self, groups: &[Group]) -> bool {
+        let behind = |i: usize| self.rule.programs.saturating_sub(self.slots[i].stepped) as usize;
+        let others = (0..self.slots.len()).map(behind).max().unwrap_or(0).max(groups.len() - 1);
+        groups.iter().enumerate().all(|(ahead, g)| self.order[g.of.clone()].iter().all(|&i| behind(i) + ahead <= others))
     }
 
     /// Programs of slots whose requests name their K: those that have waited longest are in the first one. By
@@ -280,12 +330,16 @@ impl<'a> Search<'a> {
         cuts.push(Cut { value: 0.0, from: start, k: 0 });
         for to in start + 1..=class.of.end {
             let mut best = Cut { value: f64::NEG_INFINITY, from: to - 1, k: 0 };
-            let mut own = Own::default();
+            let (mut own, mut host) = (Own::default(), false);
             for from in (start.max(to.saturating_sub(self.most))..to).rev() {
-                own.add(&self.slots[self.order[from]]);
+                let slot = &self.slots[self.order[from]];
+                own.add(slot);
+                host |= slot.class.host;
                 let entries = to - from;
+                let more = self.host_ms(entries, host);
+                let ms = |k: usize| ms(self.rule, entries, k, class.speculates) + more[k];
                 for k in own.least(entries, self.rule)..=self.rule.deepest(entries) {
-                    let value = cuts[from - start].value + self.work(from..to, k) - rate * ms(self.rule, entries, k, class.speculates);
+                    let value = cuts[from - start].value + self.work(from..to, k) - rate * ms(k);
                     if value > best.value {
                         best = Cut { value, from, k };
                     }
@@ -309,24 +363,29 @@ fn ms(rule: &KRule, entries: usize, k: usize, speculates: bool) -> f64 {
 }
 
 /// The programs of one round, at most `max_entries` slots of one class to each, and each slot in one of
-/// them.
+/// them. Slots that K14 samples go with some of the host's where that gets more done per ms.
 ///
 /// The first program is the one with the slot that has waited longest, and so on. So a slot never waits for
 /// more programs than there are others, whoever comes or goes in between: before its next step come only
-/// those with a slot that has waited as long, and behind its last one came the others.
+/// those with a slot that has waited as long, and behind its last one came the others. Slots of both kinds that
+/// take turns together part only if that stays so.
 pub fn plan_steps(decoding: &[StepEntry], max_entries: usize, rule: &KRule) -> Plans {
-    let search = Search::new(decoding, max_entries, rule);
-    let groups = search.best();
-    let waited = |g: &Group| search.order[g.of.clone()].iter().map(|&i| (decoding[i].stepped, i)).min();
-    let mut turns: SmallVec<[usize; 16]> = (0..groups.len()).collect();
-    turns.sort_unstable_by_key(|&g| waited(&groups[g]));
+    let mut search = Search::new(decoding, max_entries, rule, false);
+    let (mut groups, rate) = search.best();
+    if search.both {
+        let together = Search::new(decoding, max_entries, rule, true);
+        let (theirs, more) = together.best();
+        if more > rate || !search.fair(&groups) {
+            (search, groups) = (together, theirs);
+        }
+    }
     let mut plans = Plans::new();
-    for g in turns {
-        let Group { of, k } = groups[g].clone();
+    for Group { of, k } in groups {
         let mut entries: SmallVec<[usize; MAX_STEP_BATCH as usize]> = search.order[of].into();
         // In admission order, a set of slots that stays together keeps its places.
         entries.sort_unstable();
-        let class = decoding[entries[0]].class;
+        // One slot that the host samples makes it a program of the host's.
+        let class = entries.iter().map(|&i| decoding[i].class).max_by_key(|c| c.host).expect("a program has a slot");
         plans.push(BatchPlan {
             class,
             ids: entries.iter().map(|&i| decoding[i].id).collect(),
@@ -350,11 +409,12 @@ pub fn plan_steps(decoding: &[StepEntry], max_entries: usize, rule: &KRule) -> P
 
 #[cfg(test)]
 mod tests {
-    use super::super::costs::{CostLine, StepCosts};
+    use super::super::costs::{CostLine, HostCosts, StepCosts};
     use super::super::k::{Acceptance, Average};
     use super::*;
 
     const SCREENED: StepClass = StepClass { host: false, screened: true, speculates: true, room: true };
+    const HOST: StepClass = StepClass { host: true, screened: false, ..SCREENED };
     /// The rows of a step program on the device.
     const ROWS: usize = crate::backend::SPK_STEP_ROWS as usize;
 
@@ -394,6 +454,16 @@ mod tests {
 
     fn written(e: StepEntry) -> StepEntry {
         StepEntry { windows: e.windows.map(|w| Window { written: w.drafts > 0, ..w }), ..e }
+    }
+
+    /// The same slot, of a request that the host samples.
+    fn hosts(e: StepEntry) -> StepEntry {
+        StepEntry { class: StepClass { host: true, screened: false, ..e.class }, ..e }
+    }
+
+    /// The same slots, the host sampling those named.
+    fn some_hosts(e: &[StepEntry], named: &[u64]) -> Vec<StepEntry> {
+        e.iter().map(|e| if named.contains(&e.id.0) { hosts(*e) } else { *e }).collect()
     }
 
     fn rule(full: usize, programs: u64) -> KRule {
@@ -517,12 +587,12 @@ mod tests {
 
     #[test]
     fn the_slot_that_has_waited_longest_is_in_the_first_program() {
-        let host = StepClass { host: true, screened: false, ..SCREENED };
+        let plain = StepClass { speculates: false, ..SCREENED };
         let e = |id, class, stepped| StepEntry { class, stepped, ..own(id, 0, 0) };
         let order = |entries: &[StepEntry], max| -> Vec<Vec<u64>> { cut(&planned(entries, max, 8)).into_iter().map(|(ids, _)| ids).collect() };
         // Request 1 was in the first program of the last round, and 2 and 3 in the second. With
         // request 0 gone, 2 is the first in admission order.
-        assert_eq!(order(&[e(2, host, 7), e(3, host, 7), e(1, SCREENED, 6)], 8), [vec![1], vec![2, 3]]);
+        assert_eq!(order(&[e(2, plain, 7), e(3, plain, 7), e(1, SCREENED, 6)], 8), [vec![1], vec![2, 3]]);
         // Sixteen slots in programs of eight; the first one of them ends.
         let sixteen = all(16, |i| e(i, SCREENED, 1 + i / 8));
         assert_eq!(order(&sixteen, 8), [(0..8).collect::<Vec<_>>(), (8..16).collect()]);
@@ -543,8 +613,9 @@ mod tests {
     fn slots_that_need_different_programs_do_not_share_one() {
         let other = |id, class| StepEntry { class, ..own(id, 2, 2) };
         let full = StepClass { room: false, ..SCREENED };
-        let host = StepClass { host: true, screened: false, ..SCREENED };
         let plain = StepClass { speculates: false, ..SCREENED };
+        // One of the host's goes with others that need the same of the drafter and have as much room: with none here.
+        let host = StepClass { speculates: false, room: false, ..HOST };
         for fixed in [true, false] {
             // What a slot without room can run is one row.
             let cramped = StepEntry { class: full, ..own(1, 0, 0) };
@@ -553,6 +624,164 @@ mod tests {
             assert_eq!(cut(&p).into_iter().map(|(ids, _)| ids).collect::<Vec<_>>(), [vec![0, 3], vec![1], vec![2], vec![4]]);
             assert_eq!((p[1].k, p[1].drafter), (0, Drafter::Track), "no room for a window: one row, and the drafter keeps its context");
             assert_eq!(p[3].drafter, Drafter::Off);
+        }
+    }
+
+    /// What a round takes if a program for each kind of slot is one way to run it, and one for all of them is
+    /// another: `graphs` slots that K14 samples and `hosts` of the host's, with windows of `window` rows.
+    fn apart_and_together(costs: StepCosts, graphs: usize, hosts: usize, window: usize) -> (f64, f64) {
+        let ms = |slots| costs.program_ms(slots, window, Drafter::Draft(1));
+        (ms(graphs) + ms(hosts) + costs.host_ms(hosts * window), ms(graphs + hosts) + costs.host_ms((graphs + hosts) * window))
+    }
+
+    #[test]
+    fn a_slot_that_the_host_samples_takes_the_others_into_its_program() {
+        for drafts in 0..=2 {
+            for fixed in [true, false] {
+                // Seven requests with the default sampling and one, say, with log-probabilities.
+                let default = all(8, |i| StepEntry { fixed, ..own(i, drafts, drafts) });
+                let p = planned(&some_hosts(&default, &[3]), 8, 8);
+                assert_eq!((p.len(), p[0].class), (1, HOST), "{drafts} drafts at hand: one pass over the weights");
+                let (apart, together) = apart_and_together(StepCosts::default(), 7, 1, p[0].window());
+                assert!(together < apart, "{together} ms for {apart}");
+                // It is the program of eight default ones but for who samples it, and all are in their places.
+                let alike = planned(&default, 8, 8);
+                assert_eq!(alike.len(), 1);
+                assert_eq!(p[0], BatchPlan { class: HOST, ..alike[0].clone() });
+            }
+        }
+        // Whoever is the odd one, and however many there are of each kind.
+        for named in [&[0][..], &[7], &[1, 4, 6], &[0, 1, 2, 3, 4, 5, 6]] {
+            let p = planned(&some_hosts(&all(8, |i| own(i, 1, 1)), named), 8, 8);
+            assert_eq!((p.len(), p[0].class, p[0].entries()), (1, HOST, 8), "{named:?}");
+        }
+    }
+
+    #[test]
+    fn a_round_of_one_kind_is_planned_as_if_there_were_no_other() {
+        let round = |e: &[StepEntry]| planned(e, 8, 8).iter().map(|p| (p.class, p.entries(), p.k)).collect::<Vec<_>>();
+        let default = all(8, |i| own(i, 1, 1));
+        assert_eq!(round(&default), [(SCREENED, 8, 1)]);
+        assert_eq!(round(&some_hosts(&default, &[0, 1, 2, 3, 4, 5, 6, 7])), [(HOST, 8, 1)]);
+        // Whatever the host's sampling costs: the programs are those of a planner that knows nothing of it.
+        let costs = [HostCosts::default(), HostCosts { program_ms: 0.0, row_ms: 0.0 }, HostCosts { program_ms: 1e3, row_ms: 1e3 }];
+        let mut rng = Rng(31);
+        for trial in 0..500 {
+            let kind = rng.below(3);
+            let default: Vec<StepEntry> = (0..1 + rng.below(16)).map(|i| StepEntry { fixed: kind == 0 || rng.below(3) < kind, ..rng.slot(i, 1) }).collect();
+            let named: Vec<u64> = (0..16).collect();
+            let rule = rule(3, trial);
+            let want = plan_steps(&default, 8, &KRule { costs: rule.costs.apart(), ..rule });
+            assert!(want.iter().all(|p| p.class == SCREENED));
+            for host in costs {
+                let rule = KRule { costs: rule.costs.with_host(host), ..rule };
+                assert_eq!(plan_steps(&default, 8, &rule), want, "trial {trial}, {host:?}");
+                let of_the_host = plan_steps(&some_hosts(&default, &named), 8, &rule);
+                assert!(of_the_host.iter().all(|p| p.class == HOST));
+                assert_eq!(of_the_host.into_iter().map(|p| BatchPlan { class: SCREENED, ..p }).collect::<Plans>(), want, "trial {trial}, {host:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn where_another_pass_costs_less_than_the_hosts_rows_the_kinds_part() {
+        let e = some_hosts(&all(8, |i| own(i, 0, 0)), &[3]);
+        let plan = |costs| plan_steps(&e, 8, &KRule { costs, ..rule(8, 0) }).iter().map(|p| (p.class, p.entries())).collect::<Vec<_>>();
+        // Weights that are read in no time, and a head that takes long for every row.
+        let light = CostLine { pass_ms: 0.5, batch_ms: 0.1, ..CostLine::default() }.costs().unwrap();
+        assert_eq!(plan(light.with_host(HostCosts { program_ms: 2.0, row_ms: 2.0 })), [(SCREENED, 7), (HOST, 1)]);
+        // It is the table that decides, from one program to two.
+        let mut were = vec![];
+        for costs in [StepCosts::default(), light] {
+            for row_ms in [0.0, 0.05, 0.15, 0.5, 1.5, 2.5, 5.0] {
+                let costs = costs.with_host(HostCosts { row_ms, ..HostCosts::default() });
+                let (apart, together) = apart_and_together(costs, 7, 1, 1);
+                let programs = plan(costs).len();
+                assert_eq!(programs, if together < apart { 1 } else { 2 }, "{row_ms} ms a row: {together} ms for {apart}");
+                were.push(programs);
+            }
+        }
+        assert_eq!(were, [1, 1, 1, 1, 1, 2, 2, 1, 1, 1, 2, 2, 2, 2]);
+        // What the full head takes once is paid with the host's own slot already, and does not part them.
+        assert_eq!(plan(StepCosts::default().with_host(HostCosts { program_ms: 100.0, row_ms: 0.0 })), [(HOST, 8)]);
+        // An engine whose screen may miss a token has no such programs at all.
+        assert_eq!(plan(StepCosts::default().apart()), [(SCREENED, 7), (HOST, 1)]);
+    }
+
+    #[test]
+    fn a_program_of_both_kinds_keeps_to_the_bounds_of_any() {
+        let plan = |e: &[StepEntry], most| planned(e, most, 3);
+        // More slots than a program takes: no more programs than there have to be, and one is the host's.
+        let p = plan(&some_hosts(&all(12, |i| own(i, 0, 0)), &[5]), 8);
+        assert_eq!((p.len(), p.iter().filter(|p| p.class == HOST).count()), (2, 1), "{p:?}");
+        assert!(p.iter().all(|p| p.entries() <= 8));
+        assert_eq!(plan(&some_hosts(&all(3, |i| own(i, 0, 0)), &[1]), 1).len(), 3, "a program for each slot");
+        // Four copies fill the rows of a program, so another slot has to have one of its own.
+        let copies = [copy(0, 7, 0.99), copy(1, 7, 0.99), copy(2, 7, 0.99), copy(3, 7, 0.99)];
+        let p = plan(&[&copies[..], &[hosts(copy(4, 7, 0.99))]].concat(), 8);
+        assert!(p.iter().all(|p| p.entries() * p.window() <= ROWS), "{p:?}");
+        // Who names a K has it, and the others verify what they have beside it.
+        let p = &plan(&[own(0, 1, 1), hosts(own(1, 2, 2)), own(2, 0, 0)], 8)[0];
+        assert_eq!((p.class, p.k, &p.drafts[..], p.drafter), (HOST, 2, &[1, 2, 0][..], Drafter::Draft(2)));
+        // One without the drafter, or without room for a window, does not go with those that have them.
+        for other in [StepClass { speculates: false, ..HOST }, StepClass { room: false, ..HOST }] {
+            let p = plan(&[own(0, 0, 0), StepEntry { class: other, ..own(1, 0, 0) }], 8);
+            assert_eq!(p.iter().map(|p| p.class).collect::<Vec<_>>(), [SCREENED, other]);
+        }
+    }
+
+    #[test]
+    fn by_turns_programs_of_both_kinds_keep_their_slots() {
+        for named in [&[5][..], &[0, 9], &[2, 3, 11]] {
+            let mut slots = some_hosts(&all(12, |i| own(i, 1, 1)), named);
+            let mut programs = 0;
+            let mut round = |slots: &mut Vec<StepEntry>| {
+                let plans = planned(slots, 8, 3);
+                for p in &plans {
+                    programs += 1;
+                    slots.iter_mut().filter(|e| p.ids.contains(&e.id)).for_each(|e| e.stepped = programs);
+                }
+                cut(&plans)
+            };
+            round(&mut slots);
+            let second = round(&mut slots);
+            assert_eq!(second.len(), 2);
+            for _ in 0..5 {
+                assert_eq!(round(&mut slots), second, "{named:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn nobody_who_names_a_k_waits_for_more_programs_than_there_are_others() {
+        let mut rng = Rng(41);
+        // Streams come and go, and of ten so many are the host's.
+        for (most, of_the_host) in [(8, 0), (8, 1), (8, 5), (3, 4), (8, 10)] {
+            let (mut slots, mut programs, mut before, mut both): (Vec<StepEntry>, u64, u64, usize) = (vec![], 0, 0, 0);
+            for id in 0..4_000 {
+                slots.retain(|_| rng.below(40) > 0);
+                if slots.len() < 16 && rng.below(2) == 0 {
+                    let new = StepEntry { stepped: programs + 1, ..own(id, 1, 1) };
+                    slots.push(if rng.below(10) < of_the_host { hosts(new) } else { new });
+                }
+                let plans = plan_steps(&slots, most, &rule(8, programs));
+                let others = before.max(plans.len() as u64).max(1) - 1;
+                let ran = programs;
+                for p in &plans {
+                    let ahead = programs - ran;
+                    programs += 1;
+                    let mut kinds = [false; 2];
+                    for e in slots.iter_mut().filter(|e| p.ids.contains(&e.id)) {
+                        let waited = ran.saturating_sub(e.stepped) + ahead;
+                        assert!(waited <= others, "round {id}: request {} waited for {waited} programs, and there are {others} others", e.id.0);
+                        kinds[e.class.host as usize] = true;
+                        e.stepped = programs;
+                    }
+                    both += usize::from(kinds == [true; 2]);
+                }
+                before = plans.len() as u64;
+            }
+            assert_eq!(both > 500, (1..10).contains(&of_the_host), "{both} programs of both kinds");
         }
     }
 
@@ -610,6 +839,7 @@ mod tests {
         /// A slot with drafts of any kind: most are short of certain.
         fn slot(&mut self, id: u64, classes: u64) -> StepEntry {
             let class = StepClass { screened: self.below(classes) == 0, speculates: self.below(4 * classes) < 4, ..SCREENED };
+            let class = if classes > 1 && self.below(3) == 0 { StepClass { host: true, screened: false, ..class } } else { class };
             let (drafts, copies) = (self.below(MAX_DRAFTS as u64 + 1) as usize, self.below(2) == 0);
             let sure = self.unit();
             let mut right = |n: usize| {
@@ -633,18 +863,20 @@ mod tests {
     /// Work and ms of every way to put `left` into programs of up to `most` slots.
     fn every_plan(s: &Search<'_>, most: usize, left: &[usize], done: (f64, f64), each: &mut impl FnMut(f64, f64)) {
         let Some((&first, rest)) = left.split_first() else { return each(done.0, done.1) };
+        let class = s.classes.iter().find(|c| c.of.contains(&first)).unwrap();
         // The first slot's program: with any of the others.
         for with in 0..1u32 << rest.len() {
             let (mine, others): (Vec<_>, Vec<_>) = rest.iter().enumerate().partition(|(i, _)| with >> i & 1 == 1);
             let of = |slots: Vec<(usize, &usize)>| slots.into_iter().map(|(_, &j)| j).collect::<Vec<_>>();
             let (group, others) = ([vec![first], of(mine)].concat(), of(others));
-            let class = |j: usize| s.slots[s.order[j]].class;
-            if group.len() > most || group.iter().any(|&j| class(j) != class(first)) {
+            if group.len() > most || !group.iter().all(|j| class.of.contains(j)) {
                 continue;
             }
+            let more = s.host_ms(group.len(), group.iter().any(|&j| s.slots[s.order[j]].class.host));
+            let ms = |k: usize| ms(s.rule, group.len(), k, class.speculates) + more[k];
             for k in 0..=s.rule.deepest(group.len()) {
                 let work: f64 = group.iter().map(|&j| s.work(j..j + 1, k)).sum();
-                every_plan(s, most, &others, (done.0 + work, done.1 + ms(s.rule, group.len(), k, class(first).speculates)), each);
+                every_plan(s, most, &others, (done.0 + work, done.1 + ms(k)), each);
             }
         }
     }
@@ -660,11 +892,12 @@ mod tests {
                 let (mut parted, mut short, trials) = (0, 0.0, 300);
                 for trial in 0..trials {
                     let slots: Vec<StepEntry> = (0..1 + rng.below(5)).map(|i| rng.slot(i, 1 + trial % 2)).collect();
-                    let s = Search::new(&slots, 5, &rule);
-                    let groups = s.best();
-                    let speculates = |g: &Group| slots[s.order[g.of.start]].class.speculates;
+                    let s = Search::new(&slots, 5, &rule, true);
+                    let (groups, rate) = s.best();
+                    // The kinds may part here too, as they do in the plan that keeps them apart.
+                    assert!(Search::new(&slots, 5, &rule, false).best().1 <= rate * (1.0 + 1e-6), "trial {trial}");
                     let work: f64 = groups.iter().map(|g| s.work(g.of.clone(), g.k)).sum();
-                    let time: f64 = groups.iter().map(|g| ms(&rule, g.of.len(), g.k, speculates(g))).sum();
+                    let time: f64 = groups.iter().map(|g| s.ms(g)).sum();
                     let mut best = 0.0f64;
                     every_plan(&s, 5, &(0..slots.len()).collect::<Vec<_>>(), (0.0, 0.0), &mut |work, ms| best = best.max(work / ms));
                     // The order that slots part in is a guess.
@@ -692,7 +925,9 @@ mod tests {
                     w.tokens = odd[rng.below(odd.len() as u64) as usize];
                 }
             }
-            for costs in costs {
+            let of_the_host = StepCosts::default().with_host(HostCosts { program_ms: odd[trial as usize % 7], row_ms: odd[trial as usize / 7 % 7] });
+            let slots = some_hosts(&slots, &[1, 4, 5][..trial as usize % 4]);
+            for costs in costs.into_iter().chain([of_the_host]) {
                 let plans = plan_steps(&slots, 8, &KRule { costs, ..rule(3, trial) });
                 assert_eq!(plans.iter().map(|p| p.entries()).sum::<usize>(), slots.len(), "trial {trial}");
                 assert!(plans.iter().all(|p| p.entries() <= 8 && p.entries() * p.window() <= ROWS), "trial {trial}: {plans:?}");
@@ -703,7 +938,7 @@ mod tests {
     #[test]
     fn a_plan_has_every_slot_once_and_no_window_it_cannot_run() {
         let mut rng = Rng(5);
-        let mut parted = 0;
+        let (mut parted, mut mixed) = (0, 0);
         for trial in 0..2_000 {
             let slots: Vec<StepEntry> = (0..rng.below(17)).map(|i| StepEntry { fixed: rng.below(3) == 0, ..rng.slot(i, 2) }).collect();
             let (max_entries, rows) = (1 + rng.below(16) as usize, 1 + rng.below(40) as usize);
@@ -714,7 +949,10 @@ mod tests {
             for p in &plans {
                 let of: Vec<&StepEntry> = p.ids.iter().map(|id| &slots[id.0 as usize]).collect();
                 assert!(p.entries() <= max_entries && p.entries() * p.window() <= rows.max(1) && p.ids.windows(2).all(|w| w[0].0 < w[1].0));
-                assert!(of.iter().zip(&p.drafts).all(|(e, &d)| e.class == p.class && d <= p.k && d as usize == e.windows[p.k as usize].drafts));
+                // Its class is that of all its slots, or the host's with some that K14 could sample.
+                assert!(of.iter().any(|e| e.class == p.class) && of.iter().all(|e| e.class == p.class || e.class.goes_with(p.class)));
+                mixed += usize::from(of.iter().any(|e| e.class != p.class));
+                assert!(of.iter().zip(&p.drafts).all(|(e, &d)| d <= p.k && d as usize == e.windows[p.k as usize].drafts));
                 // No row that nobody uses, and no drafts that nobody may have.
                 assert_eq!(p.drafts.iter().max(), Some(&p.k), "trial {trial}: {p:?}");
                 let most = of.iter().map(|e| e.next.iter().filter(|p| **p > 0.0).count()).max().unwrap();
@@ -725,7 +963,7 @@ mod tests {
             assert!(waited.windows(2).all(|w| w[0] < w[1]), "trial {trial}: {waited:?}");
             parted += usize::from(plans.len() > 1);
         }
-        assert!(parted > 500, "{parted}");
+        assert!(parted > 500 && mixed > 500, "{parted} {mixed}");
     }
 
     #[test]

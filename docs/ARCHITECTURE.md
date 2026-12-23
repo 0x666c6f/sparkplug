@@ -437,6 +437,7 @@ pub trait Tokenizer: Send + Sync {
 | Thread | Owns | Does |
 |---|---|---|
 | **Engine thread** (one OS thread) | the CUDA context and stream, the `Backend`, the `StatePool`, the bound architecture, the slot table of active requests | every FFI call; admission and the batch tick |
+| Draw workers, up to three, from the first step on in which the host samples for several slots | a request of the engine thread's, lent for as long as its tokens are drawn | draw tokens and find log-probabilities beside the engine thread, which waits for them (§9.3) |
 | Tokio workers | HTTP connections, tokenizer use, parsers | render prompts, tokenise, detokenise, frame SSE |
 | Converter pool (`convert` only) | — | CPU quantisation and packing |
 | Flight recorder (`--trace-out` only) | the JSONL file | drains the telemetry span ring every 2 ms; never blocks the engine thread |
@@ -907,8 +908,14 @@ next tick and its slot released, whether or not it had a turn.
 | 4–8 | one of B entries | 1 | 8 to 16 rows; the second draft stops paying at 4 (ADR-003) |
 | 9–16 | one of B entries | 1 | 18 to 32 rows in one program |
 
-Slots share a program when they need the same one: host or graph sampler, screened or full head, with
-the drafter or without, and room for a window (`StepClass`).
+Slots share a program when they need the same one: with the drafter or without, and room for a window
+(`StepClass`). Who samples them need not be the same. Where the host samples some of them (§9.3), the others can
+share its program, with the full head: the host draws the tokens for them that K14 would. That costs the rest of the
+head and the host's time for every row, and saves a pass over the weights, so the planner compares the two
+([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md#what-a-row-is-worth)): one request with `logprobs` beside seven others
+takes 42 ms a round at K = 1 instead of 54 `[ESTIMATE: the built-in step costs]`. Slots of one kind have the programs
+they would have without the other. Behind a screen that is not exact (§9.3) the kinds stay apart: the full head finds
+tokens that such a screen misses, and what a request says would depend on who else is there.
 
 ---
 
@@ -1166,7 +1173,20 @@ It is not part of the M2 gate.
 fields `verify_commit` would, then `DraftOnly`. As built (M2, reference backend): with a drafter the host
 writes its samples to `ProgramOutputs::sampled` and K14 verifies them inside `DraftOnly`, after the
 drafter's pass over the window (§9.1); without one the host verifies and there is no second part. A step
-whose screen overflowed, or whose audit disagreed, is finished the same way after `HeadOnly`.
+whose screen overflowed, or whose audit disagreed, is finished the same way after `HeadOnly`. Such a step may have
+entries that K14 could sample (§7.3). The host draws for them with K14's definition of a sample, from the same seed
+and position, so the tokens are the same and there is no state to hand over: the next step may be K14's again.
+
+What the host finds for an entry depends on that entry alone. So the engine thread and up to three workers draw the
+entries of such a step side by side (`engine/workers.rs`), and find the tokens, log-probabilities and counts that one
+thread finds in turn. An entry that is alone stays with the engine thread, and the workers end with the engine.
+
+A worker runs wherever the engine thread may, on a GB10 also on the slower cores, where the log-probabilities of a token
+take 1.7 ms instead of 0.6. The engine thread therefore keeps every entry that a worker three times as slow would have
+done later than the engine thread alone would have all of them: of two slots with log-probabilities both, of three one.
+For eight of them the host needs 1.5 ms instead of 5.1 with the workers on the faster cores and 3.9 on the slower ones,
+and for one beside seven that K14 could sample 0.7 instead of 0.9 on either. Three of them are the closest call: 0.9 ms
+instead of 1.9 on the faster cores, and 2.1 on the slower ones `[MEASURED-CPU: K = 0, 262,144 made-up logits a row]`.
 
 **Exactness.** Verification accepts a draft only if the token sampled from the trunk's own distribution
 at that position equals it ([CUDA_KERNELS.md](CUDA_KERNELS.md) K14), so MTP changes speed, never the

@@ -80,7 +80,8 @@ acceptance ([SPEC.md](../SPEC.md) §4.3); a scheduler on the c1 path would eat i
   [ADR-008](ADR-008-ssd-prefix-cache.md)), the request resumes there all the same: one row of the other
   conversation can make a draft worse, but no token wrong, and costs less than reading the rest again.
 - **The batch step.** Decoding slots can share a program if they have the same sampler site, head and
-  drafter, and room for a window: up to `--step-batch` (8, at most 16) of them. A program of B entries
+  drafter, and room for a window: up to `--step-batch` (8, at most 16) of them. Those that K14 samples can also go
+  through a program of the host's, where that [gets more done](#what-a-row-is-worth). A program of B entries
   with windows of E rows runs B · E rows. The kernel families that touch only rows (K02–K04, K06–K08)
   see a longer window; the others take `entry_rows` = E: row r is row `r % E` of the window of entry
   `r / E`, whose control block and slot record are elements `r / E` of two arrays in control memory
@@ -196,6 +197,16 @@ next.
   entry, 0.09 ms for each entry, and 0.85 ms for each draft made for the next step, plus 0.11 ms for every further
   entry, which misses none of the steps of 7a314ff by more than 3 %. Only what the times are in proportion to each
   other decides a K: a machine that is slower by the same factor everywhere picks the same one.
+- **What the host's samples cost.** The host samples a request that asks for log-probabilities, a logit bias, a
+  penalty, a temperature above 1 or, above 0, a `min_p` below 0.005. One such request used to cost everybody a second
+  pass over the weights in every round. It need not: the host draws for any request the token that K14 would, by the
+  same definition from the same seed and position, so all of them can share a program of the host's. The table says what
+  that program takes longer (`HostCosts`). Once, 1.05 ms: 0.95 for the full head instead of the screen `[MEASURED:
+  M2_NOTES §8]`, and 0.1 for the second half of the step `[ASSUMPTION]`. And for each row 0.15 ms: 0.09 to read its
+  logits and 0.06 to draw from them `[MEASURED-CPU: one X925 core, 24 rows, logits in the host's memory]`. That is what
+  one thread takes; that several may draw side by side ([ARCHITECTURE.md](../ARCHITECTURE.md) §9.3) is left out. A round
+  with both kinds is planned with them apart, each program at its price, and with them together; the plan that gets more
+  done per ms runs. With one kind there is nothing to choose, and the plan is the one there always was.
 - **How often drafts are right.** For each request, each kind of draft and each place in the window, starting
   from the average (0.71 for the first MTP draft, 0.56 for the next one behind a right one) and following the
   text; half of what is known is forgotten after 34 windows. A draft counts whether a row verified it or not,
@@ -221,6 +232,19 @@ next.
 - **Probes.** One program in 17 makes one draft more than pays. Nobody verifies it unless it turns out to
   be worth a row, but the next tokens show whether it was right. So a text that has become easy to predict
   is noticed, even by a stream at K = 0.
+
+Eight streams, of which the host samples one, take in a round, in ms `[ESTIMATE: the costs above]`:
+
+| K | apart: seven, and the host's one | together | for comparison: eight that K14 samples |
+|---:|---:|---:|---:|
+| 0 | 26.0 + 15.6 = 41.6 | 29.8 | 27.6 |
+| 1 | 36.5 + 17.3 = 53.8 | 42.2 | 38.7 |
+| 2 | 47.0 + 19.7 = 66.7 | 54.8 | 50.1 |
+
+Two rules come before the price. An engine whose screen may miss a token (a margin below 10, or a cap
+below 512) has no programs with both: the full head finds what such a screen misses, so what a request says would depend
+on who else is there. And where the requests name their K, kinds that share programs part again only in a round in
+which nobody waits for more programs than there are others.
 
 At the default costs, for slots alike, the first draft pays from this acceptance on, and a second one, if it is
 right as often as the first `[ESTIMATE: the costs above]`:
