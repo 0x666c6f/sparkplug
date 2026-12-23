@@ -173,6 +173,8 @@ impl ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let mut r = (self.status, Json(self.body())).into_response();
+        // For an endpoint that says the same in the form of another API (`crate::messages`).
+        r.extensions_mut().insert(self.clone());
         let (name, value) = match self.status {
             // Whoever is not let in is told how to ask (RFC 9110 §15.5.2).
             StatusCode::UNAUTHORIZED => (header::WWW_AUTHENTICATE, "Bearer realm=\"sparkplug\""),

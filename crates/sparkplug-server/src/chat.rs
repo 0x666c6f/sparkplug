@@ -234,6 +234,11 @@ impl Turn {
         self.items.iter().map(|item| if let Item::Reasoning(t) = item { t.as_str() } else { "" }).collect()
     }
 
+    /// The stop string that ended the answer, if one did.
+    pub fn stop_string(&self) -> Option<&str> {
+        self.stop.matched()
+    }
+
     pub fn tool_calls(&self) -> impl Iterator<Item = &ToolCallOut> {
         self.items.iter().filter_map(|item| if let Item::Call(c) = item { Some(c) } else { None })
     }
@@ -532,6 +537,9 @@ pub(crate) trait Shape: Send + Sync + 'static {
 
     /// The answer in one piece.
     fn body(&mut self, run: &mut Run) -> Json;
+
+    /// What a stream says while its request waits for a slot, or for its prompt to be read.
+    const KEEP_ALIVE: &'static [u8] = SSE_KEEP_ALIVE;
 
     /// The stream is open; nothing is generated yet.
     fn open(&mut self, _run: &mut Run, _out: &mut Vec<Bytes>) {}
@@ -1315,7 +1323,7 @@ async fn deliver<S: Shape>(run: &mut Run, shape: &mut S, out: &mut Outbox, conn:
             () = tick(&mut keep_alive), if waiting => {
                 // Not for a client that has not taken the last ones.
                 if out.is_clear() {
-                    out.push(Bytes::from_static(SSE_KEEP_ALIVE))?;
+                    out.push(Bytes::from_static(S::KEEP_ALIVE))?;
                 }
                 continue;
             }

@@ -9,13 +9,15 @@ pub struct StopMatcher {
     stops: Arc<[String]>,
     /// Text not yet released: a proper prefix of at least one stop string.
     held: String,
+    /// Which of them matched, once one has.
+    matched: Option<usize>,
 }
 
 impl StopMatcher {
     /// None of `stops` is empty: that would match before anything is said.
     pub fn new(stops: Arc<[String]>) -> StopMatcher {
         debug_assert!(stops.iter().all(|s| !s.is_empty()));
-        StopMatcher { stops, held: String::new() }
+        StopMatcher { stops, held: String::new(), matched: None }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -32,14 +34,22 @@ impl StopMatcher {
         buf.push_str(text);
         // The earliest match wins: it decides what the client sees. A stop string that is longer than the
         // text is not looked for: a search begins by reading all of what it looks for.
-        if let Some(at) = self.stops.iter().filter(|s| s.len() <= buf.len()).filter_map(|s| buf.find(s.as_str())).min() {
+        // Of two that begin at the same place, the one the request names first.
+        let found = |(which, s): (usize, &String)| Some((buf.find(s.as_str())?, which));
+        if let Some((at, which)) = self.stops.iter().enumerate().filter(|(_, s)| s.len() <= buf.len()).filter_map(found).min() {
             buf.truncate(at);
+            self.matched = Some(which);
             return (buf, true);
         }
         // Keep the longest tail that begins a stop string.
         let keep = buf.char_indices().map(|(i, _)| i).find(|&i| self.stops.iter().any(|s| s.starts_with(&buf[i..]))).unwrap_or(buf.len());
         self.held = buf.split_off(keep);
         (buf, false)
+    }
+
+    /// The stop string that matched, if one has.
+    pub fn matched(&self) -> Option<&str> {
+        self.matched.map(|which| self.stops[which].as_str())
     }
 
     /// The content ended (another state, or the end of generation) without a match: what was held
@@ -123,6 +133,23 @@ mod tests {
         assert_eq!(run(&["ab", "abc"], &["za", "bc"]), ("z".into(), Some(1)));
         // Overlapping beginnings: "aab" in "aaab".
         assert_eq!(run(&["aab"], &["a", "a", "a", "b", "c"]), ("a".into(), Some(3)));
+    }
+
+    #[test]
+    fn the_stop_string_that_matched_is_known() {
+        let mut m = matcher(&["END", "STOP", "ST"]);
+        assert_eq!(m.matched(), None);
+        assert_eq!(m.push("abcS"), ("abc".into(), false));
+        assert_eq!(m.matched(), None, "held back is not matched");
+        assert_eq!(m.push("TOP and END"), (String::new(), true));
+        assert_eq!(m.matched(), Some("STOP"), "of two that begin at one place, the one named first");
+        let mut m = matcher(&["ST", "STOP"]);
+        assert_eq!(m.push("a STOP"), ("a ".into(), true));
+        assert_eq!(m.matched(), Some("ST"));
+        let mut m = matcher(&["world", "lo"]);
+        assert_eq!(m.push("hello world"), ("hel".into(), true));
+        assert_eq!(m.matched(), Some("lo"), "the earliest, wherever the request names it");
+        assert_eq!(matcher(&[]).matched(), None);
     }
 
     #[test]

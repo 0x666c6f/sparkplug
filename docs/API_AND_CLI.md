@@ -543,6 +543,7 @@ The same contract is in [sdk/openapi.json](../sdk/openapi.json) (OpenAPI 3.1), w
 | POST | `/v1/chat/completions` | generation, streaming or not |
 | POST | `/v1/responses` | the same in OpenAI's newer form: items in, items out (§6.11) |
 | POST | `/v1/completions` | a text goes on, with no conversation around it (§6.10) |
+| POST | `/v1/messages`, `/v1/messages/count_tokens` | the chat in the form of Anthropic's Messages API, for Claude Code and the Anthropic SDKs (§6.14) |
 | POST | `/tokenize`, `/detokenize` | what a text or a conversation is in tokens, and back (§6.12) |
 | GET | `/v1/models`, `/v1/models/{id}` | served model names |
 | GET | `/healthz` (alias `/health`) | liveness and readiness |
@@ -550,7 +551,7 @@ The same contract is in [sdk/openapi.json](../sdk/openapi.json) (OpenAPI 3.1), w
 | GET | `/openapi.json` | this contract as OpenAPI 3.1, the file [sdk/openapi.json](../sdk/openapi.json) |
 | POST | `/selfcheck` | the engine is asked for its known answers (§6.13) |
 
-Not provided in version 1: `/v1/embeddings`, Anthropic `/v1/messages` ([SPEC.md](SPEC.md) §11).
+Not provided: `/v1/embeddings` ([SPEC.md](SPEC.md) §11).
 
 ### 6.1 `POST /v1/chat/completions` — request
 
@@ -1129,6 +1130,101 @@ the prompt and the first token that differs, the open requests get 500 `device_f
 code 9. 503 `shutting_down`: the server drains. With `--ssd-cache` it checks itself once more before it ends, when it
 has saved the conversations (§1.3). One check runs at a time: whoever asks while one runs waits for a turn.
 
+### 6.14 `POST /v1/messages`, `POST /v1/messages/count_tokens`
+
+Anthropic's Messages API, so that Claude Code and the Anthropic SDKs can use the server as it is. The request becomes a
+chat: its prompt, checks, sampling, parser and cache are those of §6.1, §6.4 and §6.5. The server runs no tools and keeps
+no conversation.
+
+**Headers.** `anthropic-version` is required: `2023-06-01` or `2026-10-21`, answered in the same way. With `--api-key`
+the key comes as `x-api-key: KEY` or as `Authorization: Bearer KEY`, on these two paths only. `anthropic-beta` and other
+headers are ignored.
+
+| Field | Notes |
+|---|---|
+| `model` | required, a served name (§6.6); Claude Code has to be told one, see below |
+| `max_tokens` | required, ≥ 1; the budget, thinking included. `count_tokens` does not need it |
+| `messages` | required, not empty; `role` is `user` or `assistant`, `content` a string or blocks. A last message of the assistant is gone on with (Mistral's format only) |
+| `system` | a string, or `text` blocks |
+| blocks of the user | `text`; `tool_result` (`tool_use_id`, `content` as a string or `text` blocks, `is_error`), which come before the texts of their message and answer calls of the message before. An error result reaches the model as text that begins with `Error` |
+| blocks of the assistant | `text`; `tool_use` (`id`, `name`, `input` as an object); `thinking` (`thinking`; the `signature` is not checked, and an empty block is left out) |
+| `tools` | tools of the client: `name`, `input_schema`, `description`, `strict` (§6.1), with or without `"type": "custom"` |
+| `tool_choice` | `auto`, `any` (the chat's `required`), `tool` with a `name`, `none`; `disable_parallel_tool_use: true` is `parallel_tool_calls: false` |
+| `thinking` | an effort, since the model has no budget of tokens to think with. Absent or `disabled`: `reasoning_effort` `none`, whatever `--default-reasoning-effort` says; Muse-Glimmer always thinks, so there it is `low`. `adaptive`: the default. `enabled` with `budget_tokens` (≥ 1024 and below `max_tokens`): `low` below 4,096 tokens, `high` below 32,768, else `max`. `output_config.effort` decides instead where thinking is on. An effort that the model's format does not have becomes the nearest: `medium` is `low` except with Muse-Glimmer; `xhigh` is `max` in Mistral's format, `max` is `xhigh` in the other two. `display` is ignored: the thinking is always there in full |
+| `output_config.format` | `{"type": "json_schema", "schema": …}`: `response_format` of §6.1 with `strict: true` |
+| `stop_sequences` | strings, none empty, as many as wanted |
+| `temperature`, `top_p`, `top_k`, `stream` | as in §6.1, on both versions |
+| `metadata` | accepted; `user_id` must be a string |
+| `cache_control` | at the top, on a `system` block, a tool, or a block of a message: `{"type": "ephemeral"}` with a `ttl` of `"5m"` or `"1h"`; anything else is refused. See below |
+| `seed`, `min_p`, `x_cache`, `x_mtp_k`, `ignore_eos`, the penalties | Sparkplug's own, as in §6.1 |
+
+**Refused with 400, by type and place** (`` `messages[0].content[1]` is of type "image": … ``), never left out: `image`,
+`document`, `container_upload`, `search_result`, `redacted_thinking`, `server_tool_use`, every `…_tool_result` of a server
+tool, the MCP blocks, a `text` with `citations`, and block types the server does not know. Tools with another `type` than
+`custom` (`web_search_…`, `bash_…`, `text_editor_…`, `code_execution_…`, `computer_…`): the server has none of Anthropic's.
+`mcp_servers`, `container`, `thread`, and OpenAI's `stop`. Other fields it does not know are ignored unless
+`--strict-requests` is set.
+
+**The answer.**
+
+```json
+{"id": "msg_…", "type": "message", "role": "assistant", "model": "nemochonk-nano",
+ "content": [{"type": "thinking", "thinking": "…", "signature": "sparkplug-unsigned"},
+             {"type": "text", "text": "…"},
+             {"type": "tool_use", "id": "a1B2c3D4e", "name": "get_weather", "input": {"city": "Paris"}}],
+ "stop_reason": "tool_use", "stop_sequence": null,
+ "usage": {"input_tokens": 0, "cache_creation_input_tokens": 212, "cache_read_input_tokens": 9480, "output_tokens": 57}}
+```
+
+Blocks come in the order the model wrote them. Nothing is signed: `signature` is always the same word. The `id` of a
+`tool_use` is the model's own (§6.5), without a `toolu_` prefix. Arguments that are no JSON object come as
+`{"_invalid_json": "<what the model wrote>"}`. `stop_reason` is `stop_sequence` (with the one that matched),
+`max_tokens` (the budget or the context ended the answer; also if it has calls, of which the last may be cut short),
+`tool_use`, or `end_turn`.
+
+With `"stream": true` the answer is the API's named events, and no `data: [DONE]`: `message_start` once the prompt is
+read (with the usage of the prompt), then per block `content_block_start`, `content_block_delta` (`thinking_delta` and a
+last `signature_delta`, `text_delta`, `input_json_delta`) and `content_block_stop`, then `message_delta` with
+`stop_reason`, `stop_sequence` and `usage.output_tokens`, then `message_stop`. While the request waits for its first
+token, `event: ping` takes the place of the comment of §6.3. An error in the middle is a last `event: error`.
+
+**The cache.** The prefix cache works without `cache_control`: every request leaves its prompt in its slot (unless
+`x_cache` says otherwise) and the next one goes on from the longest prefix of which a slot has a checkpoint: the end of a
+turn, or a multiple of 4,096 tokens. `cache_read_input_tokens` is what
+came from it. The rest of the prompt is `cache_creation_input_tokens` if the request has a `cache_control` anywhere and
+stores its prompt, else `input_tokens`; the three add up to the tokens of the prompt. Where a `cache_control` stands
+and its `ttl` change nothing yet: the server keeps whole prompts, and for as long as it has the slot.
+
+**`count_tokens`** takes the same body and answers `{"input_tokens": N}`: the prompt laid out and tokenised as
+`/v1/messages` does it, however long, with nothing generated.
+
+**Errors** have the API's envelope on both paths, with the messages of §6.9:
+
+```json
+{"type": "error", "error": {"type": "invalid_request_error", "message": "`max_tokens` is required"}}
+```
+
+| HTTP | `error.type` | §6.9 |
+|---:|---|---|
+| 400, 405, 408 | `invalid_request_error` | the same statuses; also a missing or unknown `anthropic-version` |
+| 401 | `authentication_error` | `invalid_api_key` |
+| 404 | `not_found_error` | `model_not_found` |
+| 413 | `request_too_large` | `request_too_large` |
+| 429 | `rate_limit_error` | `queue_full`, `memory_full`, with their `Retry-After` |
+| 500 | `api_error` | every 500 |
+| 529 | `overloaded_error` | the 503s: `not_ready`, `shutting_down`, `queue_timeout` |
+
+A path below `/v1/messages` that the server does not have (`/v1/messages/batches`) is a 404 of §6.9.
+
+**Claude Code.**
+
+```bash
+sparkplug serve /models/nemochonk-nano.splug --port 18001 --api-key local-key
+export ANTHROPIC_BASE_URL=http://127.0.0.1:18001 ANTHROPIC_API_KEY=local-key
+export ANTHROPIC_MODEL=nemochonk-nano ANTHROPIC_SMALL_FAST_MODEL=nemochonk-nano
+claude
+```
+
 ## 7. Compatibility with the baseline deployment
 
 | Aspect | Baseline (`f3884eb`) `[STUDY, deploy-vllm-sanitized.json]` | sparkplug |
@@ -1140,5 +1236,5 @@ has saved the conversations (§1.3). One check runs at a time: whoever asks whil
 | K | 2 | up to 2 (`--mtp-k`); the engine picks it for every step (`--k-policy auto`) |
 | Reasoning field | `reasoning` | `reasoning` (`--reasoning-field`) |
 | Tool calls | Mistral parser, auto tool choice | §6.5 |
-| Endpoints | chat completions, completions, responses, Anthropic messages, tokenise, … | chat completions, completions, responses, tokenise, models, healthz, metrics, openapi, selfcheck |
-| `validate.py` (13 checks) | 13 / 13 | the 6 checks that use `/v1/models` and `/v1/chat/completions` (`models`, `chat`, `chat_stream`, `tools`, `tools_roundtrip`, `tools_stream`); the other 7 exercise `/v1/messages`, which is out of scope, and `/v1/responses`, which is there since W6: they have not been run against it `[UNVERIFIED]` |
+| Endpoints | chat completions, completions, responses, Anthropic messages, tokenise, … | chat completions, completions, responses, Anthropic messages, tokenise, models, healthz, metrics, openapi, selfcheck |
+| `validate.py` (13 checks) | 13 / 13 | the 6 checks that use `/v1/models` and `/v1/chat/completions` (`models`, `chat`, `chat_stream`, `tools`, `tools_roundtrip`, `tools_stream`); the other 7 exercise `/v1/messages` (§6.14) and `/v1/responses`, which came later: they have not been run against them `[UNVERIFIED]` |
