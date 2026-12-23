@@ -434,7 +434,6 @@ All notable changes to this project are documented in this file. The format is b
 - `train_hass.py --resume` says in one line that there is no state to resume, or that the file is not one of this run, and
   exits 2 before it opens a shard if there is none. It was a traceback.
 
-
 ## [0.1.0] - 2026-12-22
 
 First public version.

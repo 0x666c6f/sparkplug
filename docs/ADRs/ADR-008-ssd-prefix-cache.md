@@ -469,7 +469,7 @@ prompt would resume from what the pool has besides its slots.
 | Flag | Default | Meaning |
 |---|---|---|
 | `--ssd-cache DIR` | none | enables the SSD prefix cache in `DIR`; absent, nothing changes |
-| `--ssd-cache-budget SIZE` | `64GiB` | bytes of `DIR` the SSD prefix cache may occupy |
+| `--ssd-cache-budget SIZE` | `64GiB` | bytes of `DIR` the SSD prefix cache may occupy; a size too small for one restore point exits 2 |
 | `--ssd-cache-write-rate SIZE` | `256MiB` | bytes a second a running `serve` saves at most; 0 is no limit |
 
 Failure to open `DIR` (not an SSD prefix cache directory, locked by another process for the same
