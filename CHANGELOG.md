@@ -132,6 +132,13 @@ All notable changes to this project are documented in this file. The format is b
   published tensors and compares every stage with files of another implementation.
 - docs: `P6_PIXTRAL_VISION_SPEC.md` now holds the reference against the published code on the published weights,
   the size of the adapter's two GELUs, the precision a device encoder needs and the reference's CPU times.
+- `POST /v1/messages` and `POST /v1/messages/count_tokens`: Anthropic's Messages API over the chat, so that Claude Code and
+  the Anthropic SDKs can use the server as it is. Content blocks in both directions (`text`, `thinking`, `tool_use`,
+  `tool_result`), tools of the client with every `tool_choice`, `thinking` as a reasoning effort, the API's named SSE
+  events and its error envelope, `anthropic-version`, and the key as `x-api-key` or as a bearer token. The usage reports
+  the prefix cache (`cache_read_input_tokens`, `cache_creation_input_tokens`). `cache_control` is checked and changes what
+  the usage says, not yet what is kept. Images, documents and Anthropic's own tools are refused by their type
+  ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.14).
 
 ### Changed
 

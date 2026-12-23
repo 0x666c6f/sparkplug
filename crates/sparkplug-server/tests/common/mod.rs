@@ -342,7 +342,8 @@ pub fn scripted_over(cfg: ServerConfig, o: EngineOptions) -> Rig {
     with_script(cfg, engine, tok, gate, &sparkplug_format::fixture::SPECIALS)
 }
 
-fn with_script<T: Tokenizer + Clone + 'static>(cfg: ServerConfig, engine: Arc<Engine>, tok: T, gate: Gate, names: &'static [&'static str]) -> Rig<T> {
+/// [`scripted_over`] with this tokenizer, whose control tokens are `names` by id.
+pub fn with_script<T: Tokenizer + Clone + 'static>(cfg: ServerConfig, engine: Arc<Engine>, tok: T, gate: Gate, names: &'static [&'static str]) -> Rig<T> {
     let info = engine.info();
     let source = Arc::new(Scripted::new(info.eos, info.vocab_size));
     let state = AppState::with_source(engine.clone(), source.clone(), Arc::new(tok.clone()), cfg);

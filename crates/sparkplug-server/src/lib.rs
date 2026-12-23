@@ -8,6 +8,7 @@
 //! - `response_format`: what holds an answer to a format, and the arguments of a strict tool to its parameters;
 //! - [`stop`]: stop strings; [`chat`]: the non-streaming body and the SSE stream (§6.2, §6.3);
 //! - `completions`: `/v1/completions`; `responses`: `/v1/responses`; `tokenize`: `/tokenize` and `/detokenize`;
+//! - `messages`: `/v1/messages` and `/v1/messages/count_tokens`, for the clients of Anthropic's Messages API (§6.14);
 //! - `outbox`, `conn`: a stream's way to its client, and the client's connection — how a client
 //!   that left or stopped reading is noticed; `inbox`: the bodies of requests on their way in, and the
 //!   memory they take; `places`: the engine's places when it is the server that ends an answer; `panics`:
@@ -47,6 +48,7 @@ pub mod errors;
 pub mod guard;
 mod inbox;
 pub mod json;
+mod messages;
 pub mod metrics;
 mod openapi;
 mod outbox;
@@ -470,6 +472,7 @@ pub fn router_with(state: AppState, extra: Router<AppState>) -> Router {
         .route("/metrics", get(metrics_page))
         .method_not_allowed_fallback(method_not_allowed)
         .merge(api)
+        .merge(messages::routes(&state))
         .merge(extra)
         .fallback(|| async { ApiError::not_found() })
         .layer(axum::extract::DefaultBodyLimit::max(limit))

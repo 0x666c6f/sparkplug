@@ -638,7 +638,7 @@ async fn the_bearer_scheme_may_be_written_in_any_case_and_the_key_may_not() {
 #[tokio::test]
 async fn unknown_paths_and_oversized_bodies_use_the_error_format() {
     let app = app(None);
-    for path in ["/v1/embeddings", "/v1/responses/resp_1", "/v1/messages", "/v1/tokenize", "/"] {
+    for path in ["/v1/embeddings", "/v1/responses/resp_1", "/v1/messages/batches", "/v1/tokenize", "/"] {
         let (s, _, body) = call(&app, get(path)).await;
         assert_eq!((s, code(&body).as_str()), (StatusCode::NOT_FOUND, "not_found"), "{path}");
     }
