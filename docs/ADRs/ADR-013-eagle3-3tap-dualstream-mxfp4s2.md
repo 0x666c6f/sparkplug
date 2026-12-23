@@ -512,6 +512,11 @@ scale bytes of fallback rows only. `transcode` (MXFP4 → S2) and `to_mxfp4` (S2
 inverses. `verify_record` rejects a changed S2 byte or non-zero padding, and `validate_desc` rejects any
 descriptor whose shape, stride, offsets, `aux` or group disagree.
 
+**2026-12-23:** since 701475a `transcode` takes only the descriptor that `MXFP4` has for the shape. It had not looked at
+the offsets, `aux` and the group, so it could pack what was in the place of the exponents and describe the result as
+right. `validate_desc` also refuses sizes that do not fit 64 bits (701475a), a fourth dimension and a tile size
+(c19e9a1). An error names the field, or the expert and the row (`tests/malformed.rs`).
+
 G-MX1 (passed, CPU, 23 tests; 2026-12-23: 40) covers it. Decoded exponents are bit-identical to the original bytes for
 the real geometry and two small ones, including NaN exponents (255) and forced fallbacks. A real-geometry
 expert forward into a 64-way softmax gives a **KL of exactly 0.0**. A format-22 image passes the reader's
