@@ -894,6 +894,99 @@ except soak.Signalled as e:
             self.fail("the signal was taken, and the wait for the server went on")
         self.assertEqual((waiting.returncode, *said), (128 + signal.SIGTERM, "[]\n", ""))
 
+    def waits(self, what):
+        """A script that knows of soak.py as a soak does, with two minutes that are an hour, and waits in `what` after it has
+        said so. Meanwhile it gets a signal that wakes nobody: its exit code, and what it said after that."""
+        directory = own_directory(self)
+        go = directory / "go"
+        code = f"""
+import sys, threading, types
+from pathlib import Path
+sys.path.insert(0, {str(TESTS)!r})
+import support
+soak = support.load({str(SCRIPT)!r}, "soak")
+soak.STUCK = 3600
+soak.heed_signals()
+{taken_by_another_thread(go)}
+directory = Path({str(directory)!r})
+try:
+{what}
+    print("nobody comes here", flush=True)
+except soak.Signalled as e:
+    sys.exit(e.code)
+"""
+        waiting = program(self, [sys.executable, "-B", "-c", code])
+        while (line := waiting.stdout.readline()) not in ("it waits\n", ""):
+            pass
+        self.assertEqual((line, waiting.poll()), ("it waits\n", None), waiting.stderr.read() if not line else "")
+        time.sleep(0.3)  # from the word to the wait
+        go.touch()
+        try:
+            said = waiting.communicate(timeout=PATIENCE)
+        except subprocess.TimeoutExpired:
+            self.fail("the signal was taken, and the wait went on")
+        return (waiting.returncode, *said)
+
+    def test_a_signal_that_wakes_nobody_ends_the_wait_for_a_stream_to_begin(self):
+        # Where a soak waits for it: a conversation in every slot, and half of them in the middle of an answer that no server
+        # begins.
+        ended = self.waits(
+            """
+    class Never(threading.Thread):
+        def __init__(self, *_):
+            super().__init__(daemon=True)
+            self.begun = threading.Event()
+            print("it waits", flush=True)
+
+    soak.Stream = Never
+    server = types.SimpleNamespace(end=lambda *_: (0, 0.0), model={"max_model_len": 64}, ask=lambda *_: (("", "a"), {}))
+    soak.restarts(types.SimpleNamespace(clients=2), soak.Result(directory), server, lambda: server)
+"""
+        )
+        self.assertEqual(ended, (128 + signal.SIGTERM, "", ""))
+
+    def test_a_signal_that_wakes_nobody_ends_the_wait_for_an_answer(self):
+        # Of a server that listens and says nothing.
+        ended = self.waits(
+            """
+    with support.Mock(lambda _: None) as silent:
+        api = soak.Api("server 1", silent.address)
+        print("it waits", flush=True)
+        api.call("GET", "/healthz", timeout=3600)
+"""
+        )
+        self.assertEqual(ended, (128 + signal.SIGTERM, "", ""))
+
+    def test_a_signal_that_wakes_nobody_ends_the_wait_for_a_thread(self):
+        ended = self.waits(
+            """
+    thread = threading.Thread(target=threading.Event().wait, daemon=True)
+    thread.start()
+    print("it waits", flush=True)
+    soak.joined(thread, soak.STUCK)
+"""
+        )
+        self.assertEqual(ended, (128 + signal.SIGTERM, "", ""))
+
+    def test_no_wait_of_two_minutes_is_in_one_piece(self):
+        # A thread, an event and a server may let the soak wait for as long as that, and the signal that ends it comes when it
+        # comes. `joined`, `comes` and Api.call wait in pieces.
+        source = read(SCRIPT)
+        self.assertEqual(re.findall(r"^.*\w\.(?:join\((?!piece\))\w*\)|wait\(STUCK\)).*$", source, re.M), [])
+        thread = threading.Thread(target=lambda: None)
+        thread.start()
+        self.assertTrue(soak.joined(thread, PATIENCE))
+        waits = threading.Thread(target=(over := threading.Event()).wait, daemon=True)
+        waits.start()
+        self.addCleanup(over.set)
+        began = time.monotonic()
+        self.assertFalse(soak.joined(waits, 0.2))
+        event = threading.Event()
+        self.assertFalse(soak.comes(event, 0.2))
+        self.assertLess(time.monotonic() - began, PATIENCE)
+        event.set()
+        self.assertTrue(soak.comes(event, 0))
+
     def test_a_child_is_seen_to_end_although_a_signal_left_its_lock_taken(self):
         # The signal that ends a soak raises where Python happens to be. In Popen.wait that can be behind the line that takes
         # the lock of the Popen and before the `try` that gives it back, and poll() knows nothing from then on.
