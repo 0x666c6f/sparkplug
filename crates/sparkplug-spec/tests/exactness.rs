@@ -1,18 +1,20 @@
 //! Verification emits the trunk's distribution (docs/V2_SPEC_TREE.md §5).
 //!
 //! A toy trunk gives every context a fixed distribution over five tokens; a toy drafter gives it
-//! another. Three kinds of evidence:
+//! another. Four kinds of evidence:
 //!
 //! - under the equality rule the emitted sequence *is* the K = 0 sequence, token for token, for
 //!   any tree, any set of dropped rows and both draws;
 //! - under the rejection rule the joint distribution of the first three emitted tokens fits the
 //!   trunk's (χ² and total variation), for sampled, deterministic and mixed children;
+//! - at every temperature and whatever a drafter declares, neither rule emits a token the trunk
+//!   rules out;
 //! - the same tests reject two rules that are subtly wrong, so a pass means something.
 use sparkplug_spec::rng::{uniform53, SplitMix64, STREAM_ACCEPT};
 use sparkplug_spec::stats::fit;
 use sparkplug_spec::tree::{DraftTree, Sources};
 use sparkplug_spec::verify::{gumbel_top_k, sample_children, DenseRows, DraftDists, Draw, Row, Rule, SamplingParams, StepState, Verifier, VerifyInput};
-use sparkplug_spec::{TokenId, MAX_ROWS};
+use sparkplug_spec::{SpecError, TokenId, MAX_ROWS};
 
 const V: usize = 5;
 const IDS: [TokenId; V] = [0, 1, 2, 3, 4];
@@ -416,6 +418,72 @@ fn rejection_preserves_the_joint_distribution() {
     });
     let f = fit(&counts, &want, 5.0);
     assert!(f.p > 1e-4 && f.tv < 0.02, "dropped rows and capped steps: {f:?}");
+}
+
+/// Neither rule emits a token the trunk rules out: one that is masked, that a truncation drops, or that
+/// has no weight at the temperature. That holds at every temperature there is and whatever the drafter
+/// declares, although only a drafter that keeps the contract of `DraftDists` gets the distribution.
+#[test]
+fn no_rule_emits_a_token_the_trunk_rules_out() {
+    /// Any finite number that is not negative, small ones as often as large ones.
+    fn any(rng: &mut SplitMix64) -> f32 {
+        f32::from_bits(rng.below(f32::MAX.to_bits() as u64 + 1) as u32)
+    }
+    let mut rng = SplitMix64(0xC01D);
+    let mut v = Verifier::new(V);
+    let (mut verified, mut accepted, mut refused) = ([0u32; 2], [0usize; 2], 0u32);
+    for trial in 0..60_000u32 {
+        let params = SamplingParams {
+            temperature: [any(&mut rng), 1e-39, 0.2 + rng.unit() as f32][trial as usize % 3],
+            top_k: rng.below(4) as u32,
+            top_p: [1.0, 0.9, 0.5][rng.below(3) as usize],
+            min_p: [0.0, 0.05][rng.below(2) as usize],
+            seed: rng.next_u64(),
+            draw: [Draw::InverseCdf, Draw::GumbelMax][rng.below(2) as usize],
+        };
+        let mut tree = DraftTree::new(0);
+        for _ in 0..rng.below(8) {
+            // A token its parent row already has is refused.
+            let _ = tree.push(rng.below(tree.rows() as u64) as usize, rng.below(V as u64) as TokenId, 0.5, Sources::OTHER);
+        }
+        // Coarse logits, so that some tie, and one token in four masked, but not all of a row.
+        let logits: Vec<[f32; V]> = (0..tree.rows())
+            .map(|_| {
+                let mut row = std::array::from_fn(|_| if rng.below(4) == 0 { f32::NEG_INFINITY } else { (rng.normal() * 8.0).round() as f32 / 4.0 });
+                row[rng.below(V as u64) as usize] = 1.0;
+                row
+            })
+            .collect();
+        let dists = Dists {
+            weights: (0..tree.rows()).map(|_| std::array::from_fn(|_| if rng.below(4) == 0 { 0.0 } else { any(&mut rng) })).collect(),
+            declared: (0..tree.rows()).map(|_| rng.below(4) > 0).collect(),
+            deterministic: (0..tree.rows()).map(|_| rng.below(3) as usize).collect(),
+        };
+        for (at, rule) in [Rule::Equality, Rule::Residual(&dists)].into_iter().enumerate() {
+            let state = StepState { position: BASE, ring_base: 0, ring_entries: MAX_ROWS as u32 + 1, checkpoint_grid: 64 };
+            let input = VerifyInput { params, rule, stop_ids: &[], max_emit: MAX_ROWS, live: u64::MAX, state };
+            let out = match v.verify(&tree, &DenseRows { data: logits.as_flattened(), vocab: V }, &input) {
+                Ok(out) => out,
+                // A child said to be drawn from weights that have none for it.
+                Err(SpecError::Draft(_)) if at == 1 => {
+                    refused += 1;
+                    continue;
+                }
+                Err(e) => panic!("trial {trial}: {e}"),
+            };
+            for (&row, &token) in out.path().iter().zip(out.emitted()) {
+                let p = kept(&logits[row as usize], &params);
+                assert!(
+                    p[token as usize] > 0.0,
+                    "trial {trial}, {rule:?}, {params:?}: row {row} emits {token} of {p:?}, declared {:?}",
+                    dists.weights[row as usize]
+                );
+            }
+            verified[at] += 1;
+            accepted[at] += out.accepted();
+        }
+    }
+    assert!(verified[1] > 40_000 && refused > 5_000 && accepted.iter().all(|&a| a > 10_000), "{verified:?} verified, {refused} refused, {accepted:?} accepted");
 }
 
 #[test]
