@@ -51,7 +51,7 @@ python3 -IB tools/kernel_lab/report.py --write    # record today's numbers as th
 ```
 
 It compiles every `crates/sparkplug-cuda/kernels/*.cu` with the flags of `build.rs`, to device code only. The
-budget, `tools/kernel_lab/budget.json`, holds six numbers for each kernel, 110 today: registers, stack, spill
+budget, `tools/kernel_lab/budget.json`, holds six numbers for each kernel, 126 today: registers, stack, spill
 stores, spill loads, static shared memory, and the most dynamic shared memory a launcher gives it (from
 `limits.py`). `--check` fails if a number grew, if a kernel is not in the budget, or if a kernel in the budget is
 gone. A number that shrank is reported and passes. Another nvcc than the budget's 13.0.88 is reported too.
@@ -136,11 +136,14 @@ for t in tools/kernel_lab/test_*.py; do python3 -IB "$t" || exit 1; done    # ab
   for the CUDA built-ins and runs it on the CPU. It compares every sum of the line kernel with the model, and
   every value of the batch kernels with the line kernel's. It also looks for fused operations in the machine code,
   with nvcc and cuobjdump.
+- `test_l2_hints.py` looks at the machine code of K03, K05, K06, K08, K12 and K13: which L2 hint each kernel's loads
+  have, how many eviction policies it makes, and which loads are in front of the launch's wait. With g++ it also
+  compares K12's two ways to copy KV rows.
 - `test_plan.py` and `test_anatomy.py` make small exports with invented times (`fake_export.py`). They also read
   real ones, fifteen in `test_plan.py`, in the folders that `KLAB_EXPORTS` lists, separated by colons. Without it
   those tests are skipped.
 
-The two stand-ins, `RECORDER` and `RUNNER`, are C++ inside the tests, since they must link with the launchers and
+The stand-ins, `RECORDER` and `RUNNER`, are C++ inside the tests, since they must link with the launchers and
 the kernels. What a machine lacks is skipped, and the last line then says `OK (skipped=N)`. A `budget.json` that is
 behind the kernels skips a test as well, and the reason names them.
 
@@ -153,6 +156,7 @@ behind the kernels skips a test as well, and the reason names them.
 | the step program, or which calls `device.rs` splits by entry | Repeat it in `plan.py` (`Step`). Keep the old way as an entry of `HISTORY` while exports of it are of use |
 | the sums of `k_expert_line` or of the batch kernels | `test_k06_order.py` fails. Change `line_kernel` or `batch_kernel` |
 | the CUDA built-ins these kernels use | g++ names the missing one in `test_k06_order.py`. Add it to `RUNNER` |
+| which loads have an L2 hint, or come before the wait | `test_l2_hints.py` fails and names the kernel. If it was meant, change `HINTED` |
 | any of these, once the GPU is free | Record an export and run `plan.py --check` on it |
 
 Such changes came while the lab was being built, and since:

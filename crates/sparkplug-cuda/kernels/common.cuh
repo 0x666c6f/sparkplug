@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "../shim/rt_internal.h"
+#include "spk_l2hint.cuh"
 
 /* ---- number formats ---------------------------------------------------------------------- */
 
@@ -117,71 +118,88 @@ __device__ __forceinline__ void spk_prefetch_l2(const void* base, uint64_t bytes
   for (uint64_t o = (uint64_t)i * 128u; o < end; o += (uint64_t)n * 128u) asm volatile("prefetch.global.L2 [%0];" ::"l"(b + o));
 }
 
-/* Loads of a weight stream with an L2 hint (ADR-013 §5, gate G-L2): weights only, which no kernel
- * writes, so the asm reads no memory the compiler tracks and may move above spk_pdl_wait. MODE:
+/* Loads of a weight stream with an L2 hint (ADR-013 §5, gate G-L2), by the helpers of spk_l2hint.cuh.
+ * Weights only: no kernel writes them, so the asm reads no memory the compiler tracks and may move
+ * above spk_pdl_wait. MODE:
  *   0  __ldg (the non-coherent path, no hint)
- *   1  L1::no_allocate + L2::256B: a miss fetches the 256-byte block around the line
- *   2  as 1, and the lines leave L2 first (a createpolicy register; sm_121a rejects the policy
- *      without one on loads narrower than 256 bits)
+ *   1  spk_ld_block*: a miss fetches the 256-byte block around the line
+ *   2  spk_ld_stream*: as 1, and the lines leave L2 first
  *   3  a plain load (what the compiler emits for `*p`)
- * A family's mode is a build define (SPK_L2HINT_K03, _K06, _K13, _L1), set through
- * SPARKPLUG_NVCC_FLAGS for an A/B. K03's decode kernels and K06's line kernel take mode 2, which
- * measured +1.6% on the K = 2 step (M2_NOTES.md §9). So does K13's screen where it reads whole lines
- * (up to 8 rows, §14); the draft head's keeps mode 0, where the hint measured nothing. */
-__device__ __forceinline__ uint64_t spk_l2_policy_evict_first() {
-  uint64_t p;
-  asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
-  return p;
+ * A family's mode is a build define (SPK_L2HINT_K03, _K05, _K06, _K12, _K13, _L1), set through
+ * SPARKPLUG_NVCC_FLAGS for an A/B; -DSPK_L2_HINTS=0 makes 0, the machine code without hints, the
+ * default of them all. K03's decode kernels and K06's line kernel take mode 2, which measured +1.6% on
+ * the K = 2 step (M2_NOTES.md §9). So does K13's screen where it reads whole lines (up to 8 rows,
+ * §14); the draft head's keeps mode 0, where the hint measured nothing. K05's gate and K12's KV rows
+ * (spk_ld_gather16) have a hint that has not been measured. */
+#ifndef SPK_L2_HINTS
+#define SPK_L2_HINTS 1
+#endif
+
+/* The policy of the loads of a mode: a kernel makes it once, before spk_pdl_wait, as
+ *   const uint64_t l2_policy = spk_l2_policy<SPK_L2HINT_K06>();
+ * and every load takes it. Only mode 2 has one. */
+template <int MODE>
+__device__ __forceinline__ uint64_t spk_l2_policy() {
+  if constexpr (MODE == 2) {
+    return spk_l2_policy_evict_first();
+  } else {
+    return 0u;
+  }
 }
 template <int MODE>
-__device__ __forceinline__ uint32_t spk_ld_weight(const uint32_t* p) {
+__device__ __forceinline__ uint32_t spk_ld_weight(const uint32_t* p, uint64_t policy) {
   if constexpr (MODE == 0) {
     return __ldg(p);
   } else if constexpr (MODE == 1) {
-    uint32_t v;
-    asm("ld.global.nc.L1::no_allocate.L2::256B.b32 %0, [%1];" : "=r"(v) : "l"(p));
-    return v;
+    return spk_ld_block4(p);
   } else if constexpr (MODE == 2) {
-    uint32_t v;
-    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.b32 %0, [%1], %2;" : "=r"(v) : "l"(p), "l"(spk_l2_policy_evict_first()));
-    return v;
+    return spk_ld_stream4(p, policy);
   } else {
     return *p;
   }
 }
 template <int MODE>
-__device__ __forceinline__ uint4 spk_ld_weight(const uint4* p) {
+__device__ __forceinline__ unsigned long long spk_ld_weight(const unsigned long long* p, uint64_t policy) {
   if constexpr (MODE == 0) {
     return __ldg(p);
   } else if constexpr (MODE == 1) {
-    uint4 v;
-    asm("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
-    return v;
+    return spk_ld_block8(p);
   } else if constexpr (MODE == 2) {
-    uint4 v;
-    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
-        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-        : "l"(p), "l"(spk_l2_policy_evict_first()));
-    return v;
+    return spk_ld_stream8(p, policy);
   } else {
     return *p;
   }
 }
 template <int MODE>
-__device__ __forceinline__ unsigned long long spk_ld_weight(const unsigned long long* p) {
+__device__ __forceinline__ uint4 spk_ld_weight(const uint4* p, uint64_t policy) {
   if constexpr (MODE == 0) {
     return __ldg(p);
   } else if constexpr (MODE == 1) {
-    unsigned long long v;
-    asm("ld.global.nc.L1::no_allocate.L2::256B.b64 %0, [%1];" : "=l"(v) : "l"(p));
-    return v;
+    return spk_ld_block16(p);
   } else if constexpr (MODE == 2) {
-    unsigned long long v;
-    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.b64 %0, [%1], %2;" : "=l"(v) : "l"(p), "l"(spk_l2_policy_evict_first()));
-    return v;
+    return spk_ld_stream16(p, policy);
   } else {
     return *p;
   }
+}
+/* The same for a kernel's first weights, asked for before spk_pdl_wait. With a hint they are in front of
+ * it in the machine code too; ptxas may put mode 0's behind it (spk_l2hint.cuh). */
+template <int MODE>
+__device__ __forceinline__ uint4 spk_ld_weight_early(const uint4* p, uint64_t policy) {
+  if constexpr (MODE == 1) {
+    return spk_ld_block16_early(p);
+  } else if constexpr (MODE == 2) {
+    return spk_ld_stream16_early(p, policy);
+  } else {
+    return spk_ld_weight<MODE>(p, policy);
+  }
+}
+/* What `l2_policy` is in a function that has not made one: each of its loads makes its own. */
+enum class SpkL2PolicyPerLoad {};
+constexpr SpkL2PolicyPerLoad l2_policy{};
+template <int MODE, class T>
+__device__ __forceinline__ T spk_ld_weight(const T* p, SpkL2PolicyPerLoad = l2_policy) {
+  return spk_ld_weight<MODE>(p, spk_l2_policy<MODE>());
 }
 
 /* The stream a launch goes to: the side stream while the runtime's lane is the side (spk_rt_lane,

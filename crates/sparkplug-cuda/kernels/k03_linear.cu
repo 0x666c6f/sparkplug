@@ -99,8 +99,11 @@ __global__ void __launch_bounds__(1024) k_linear_decode(LinP p) {
 #pragma unroll
     for (uint32_t j = 0; j < 4u; j++) {
       if (gb + j < g1) {
-        load_a_raw<FMT>(rq[j][0], tile, 2u * (gb + j), lane, p.k);
-        load_a_raw<FMT>(rq[j][1], tile, 2u * (gb + j) + 1u, lane, p.k);
+        /* Made here and not once for the kernel: ptxas keeps a policy from outside this branch in
+         * ordinary registers, and moves it into uniform ones for every load. */
+        const uint64_t l2_policy = spk_l2_policy<SPK_L2HINT_K03>();
+        load_a_raw<FMT>(rq[j][0], tile, 2u * (gb + j), lane, p.k, l2_policy);
+        load_a_raw<FMT>(rq[j][1], tile, 2u * (gb + j) + 1u, lane, p.k, l2_policy);
         gq[j].load(tile, G, gb + j, r_lo);
       }
     }
@@ -213,6 +216,7 @@ __global__ void __launch_bounds__(kU4Warps * 32, 2) k_linear_u4(LinP p) {
   const uint32_t per_round = gridDim.x * TPR;
 
   /* The warp's first lines are on their way while the block stages the activations. */
+  const uint64_t l2_policy = spk_l2_policy<SPK_L2HINT_K03>();
   uint32_t n0 = 0, n1 = 0, nsc = 0, nzp = 0;
   uint32_t tile = blockIdx.x * TPR + tloc;
 #define U4_PRELOAD()                                                                    \
@@ -404,6 +408,7 @@ __global__ void __launch_bounds__(kU4RowsWarps * 32, 1) k_linear_u4_rows(LinP p)
   const uint32_t g0 = ((warp % KS) * G) / KS, g1 = ((warp % KS + 1u) * G) / KS;
   const uint32_t per_round = gridDim.x * TPR;
 
+  const uint64_t l2_policy = spk_l2_policy<SPK_L2HINT_K03>();
   uint32_t n0 = 0, n1 = 0, nsc = 0, nzp = 0;
   uint32_t tile = blockIdx.x * TPR + tloc;
 #define U4_PRELOAD()                                                                    \

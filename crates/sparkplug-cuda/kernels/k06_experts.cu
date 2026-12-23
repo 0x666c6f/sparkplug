@@ -602,6 +602,7 @@ __device__ __forceinline__ float warp_sum(float v) {
  * most kScaleLines of them. */
 template <int FMT, int STAGE, uint32_t EP, uint32_t RG>
 __global__ void __launch_bounds__(128) k_expert_line(ExpP p) {
+  const uint64_t l2_policy = spk_l2_policy<SPK_L2HINT_K06>();
   spk_pdl_entry();
   extern __shared__ uint32_t smem[];
   constexpr bool W25 = FMT == X_W25;

@@ -95,6 +95,7 @@ __device__ __forceinline__ Work work_of(const ExpP& p, const uint32_t* pre, uint
  * xs[EP][4][KW] | rs[EP][OUT] | red[EP][OUT] | slots[EP] | take | pre[2 · (maxg + 1)]. */
 template <int STAGE, uint32_t EP>
 __global__ void __launch_bounds__(128) k_s2_line(S2P s) {
+  const uint64_t l2_policy = spk_l2_policy<SPK_L2HINT_K06>();
   spk_pdl_entry();
   extern __shared__ uint32_t smem[];
   constexpr uint32_t K = STAGE == 1 ? kLat : kMid, RW = STAGE == 1 ? 16u : 4u, OUT = 4u * RW;
