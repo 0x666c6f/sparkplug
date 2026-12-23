@@ -33,7 +33,7 @@ use sparkplug_core::ArchId;
 use sparkplug_format::checksum::{blake3, crc32c_append, hex};
 use sparkplug_format::convert::inventory::parse_pattern;
 use sparkplug_format::convert::staged::Staged;
-use sparkplug_format::header::{FileFooter, FileHeader, FLAG_REPRODUCIBLE};
+use sparkplug_format::header::{FileFooter, FileHeader, ALIGN_SECTION, ALIGN_TENSOR, ALIGN_TILE, FLAG_REPRODUCIBLE};
 use sparkplug_format::reader::{Artifact, Validation};
 use sparkplug_format::tables::{encode_tensor, SectionEntry, SectionKind};
 use sparkplug_format::{FormatError, VerifyReport};
@@ -95,7 +95,8 @@ pub enum GraftError {
     Usage(String),
     /// Reading or writing failed (6).
     Io(String),
-    /// The base is not a valid artifact (3, or 6 for I/O).
+    /// The base is not a valid artifact (3, or 6 for I/O), or it is a later version's and has something in it that
+    /// this one cannot carry over (4).
     Base(FormatError),
     /// The drafter does not fit the base: names, shapes, formats, scales, taps (7).
     Mismatch(String),
@@ -392,6 +393,22 @@ fn canonical_target(p: &Path) -> Option<PathBuf> {
     Some(parent.canonicalize().ok()?.join(p.file_name()?))
 }
 
+/// Refuses a base that a graft would not leave as it is. A reader ignores a section of a kind that it does not know
+/// (WEIGHT_FORMAT.md §3.1), and so nobody would notice that it is gone, or at another place than its content says. And
+/// the index of the result is laid out for the alignments of this version.
+fn check_base(art: &Artifact) -> Result<(), GraftError> {
+    let refused = |why: String| Err(GraftError::Base(FormatError::Unsupported(why)));
+    if let Some((i, s)) = art.sections.iter().enumerate().find(|(_, s)| s.kind().is_none()) {
+        return refused(format!("section {i} is of kind {}, which this version does not know and cannot carry over", s.kind));
+    }
+    let h = &art.header;
+    let (aligned, ours) = ([h.align_tile, h.align_tensor, h.align_section].map(u64::from), [ALIGN_TILE, ALIGN_TENSOR, ALIGN_SECTION]);
+    if aligned != ours {
+        return refused(format!("tiles, tensors and sections are aligned to {aligned:?} bytes, and not to {ours:?}"));
+    }
+    Ok(())
+}
+
 fn prepare(opts: &GraftOptions) -> Result<Prepared, GraftError> {
     if opts.output.extension().and_then(|e| e.to_str()) != Some("splug") {
         return Err(GraftError::Usage(format!("output {} must end in .splug", opts.output.display())));
@@ -400,6 +417,7 @@ fn prepare(opts: &GraftOptions) -> Result<Prepared, GraftError> {
         return Err(GraftError::Usage("the output must be a new file, not the base".into()));
     }
     let (art, base) = Artifact::open(&opts.base).map_err(GraftError::Base)?;
+    check_base(&art)?;
     let mut meta = Vec::new();
     let mut provenance = None;
     let mut params = None;
@@ -748,7 +766,7 @@ fn free_bytes(dir: &Path) -> Option<u64> {
     let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
     // SAFETY: `c` is a NUL-terminated path; `statvfs` only writes the struct it is given.
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
-    (unsafe { libc::statvfs(c.as_ptr(), &mut s) } == 0).then(|| s.f_bavail as u64 * s.f_frsize as u64)
+    (unsafe { libc::statvfs(c.as_ptr(), &mut s) } == 0).then(|| (s.f_bavail as u64).saturating_mul(s.f_frsize as u64))
 }
 
 struct Copier<'a> {

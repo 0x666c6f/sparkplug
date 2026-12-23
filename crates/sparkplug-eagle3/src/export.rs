@@ -11,7 +11,8 @@
 //! Clear bits mean raw taps and BF16 logits respectively. Each sequence is a u32 length L,
 //! u32 token IDs `[L]`, BF16 taps `[L, 3, d]`, u32 teacher IDs `[L, K]` and teacher logits `[L, K]`.
 //! Arrays are row-major. The logits on row i predict the token following input i. Tap values are finite: a
-//! row with one that is not would be in the context of every row behind it.
+//! row with one that is not would be in the context of every row behind it. No teacher logit is a NaN, for the
+//! loss would be one too; [`extract_top_k_logits`] has −∞ in its place.
 
 mod capture;
 pub use capture::{capture_sequence, extract_top_k_logits, TapPrefillProvider, TapRowSink};
@@ -29,11 +30,25 @@ const UNIT_RMS: u16 = 1;
 const F16: u16 = 2;
 const HEADER_BYTES: u64 = 48;
 
+/// The values of an array that are looked at, encoded or decoded together.
+const BLOCK: usize = 2048;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LogitDtype {
     #[default]
     Bf16,
     F16,
+}
+
+impl LogitDtype {
+    /// Whether a value is a NaN: more than the infinity, whatever its sign.
+    fn is_nan(self, bits: u16) -> bool {
+        let infinity = match self {
+            LogitDtype::Bf16 => 0x7F80,
+            LogitDtype::F16 => 0x7C00,
+        };
+        bits & 0x7FFF > infinity
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,7 +87,10 @@ impl TapConfig {
 
     /// Refuses BF16 taps, the rows from `first` on, if one of them is an infinity or a NaN.
     fn check_finite(self, first: usize, taps: &[u16]) -> io::Result<()> {
-        let Some(i) = taps.iter().position(|t| t & 0x7F80 == 0x7F80) else { return Ok(()) };
+        let odd = |t: &u16| t & 0x7F80 == 0x7F80;
+        // There is hardly ever one. So a block is tested as a whole, many values at a time, and searched only if it has one.
+        let block = taps.chunks(BLOCK).enumerate().find(|(_, b)| b.iter().fold(false, |any, t| any | odd(t)));
+        let Some(i) = block.and_then(|(at, b)| Some(at * BLOCK + b.iter().position(odd)?)) else { return Ok(()) };
         let tap = i / self.hidden_size as usize;
         Err(invalid(format!("row {}: the tap of layer {} holds {}, and taps are finite", first + tap / 3, self.layers[tap % 3], bf16_to_f32(taps[i]))))
     }
@@ -169,6 +187,9 @@ impl TapSequence {
         if self.token_ids.iter().chain(&self.top_k_ids).any(|&id| id >= c.vocab_size) {
             return Err(invalid("token ID outside vocabulary"));
         }
+        if let Some(i) = self.top_k_logits.iter().position(|&l| c.logit_dtype.is_nan(l)) {
+            return Err(invalid(format!("row {}: a teacher logit is NaN", i / c.top_k as usize)));
+        }
         c.check_finite(0, &self.taps)?;
         Ok(len)
     }
@@ -208,18 +229,10 @@ impl TapShardWriter {
         next.num_sequences += 1;
         next.file_bytes()?;
         self.out.write_all(&len.to_le_bytes())?;
-        for id in &seq.token_ids {
-            self.out.write_all(&id.to_le_bytes())?;
-        }
-        for tap in &seq.taps {
-            self.out.write_all(&tap.to_le_bytes())?;
-        }
-        for id in &seq.top_k_ids {
-            self.out.write_all(&id.to_le_bytes())?;
-        }
-        for logit in &seq.top_k_logits {
-            self.out.write_all(&logit.to_le_bytes())?;
-        }
+        write_array(&mut self.out, &seq.token_ids, |v| v.to_le_bytes())?;
+        write_array(&mut self.out, &seq.taps, |v| v.to_le_bytes())?;
+        write_array(&mut self.out, &seq.top_k_ids, |v| v.to_le_bytes())?;
+        write_array(&mut self.out, &seq.top_k_logits, |v| v.to_le_bytes())?;
         self.header = next;
         Ok(())
     }
@@ -253,12 +266,24 @@ fn check_counts(sequences: u64, tokens: u64) -> io::Result<()> {
     Ok(())
 }
 
-fn read_array<T, const N: usize>(input: &mut impl Read, count: u64, decode: fn([u8; N]) -> T) -> io::Result<Vec<T>> {
+fn write_array<T, const N: usize>(out: &mut impl Write, values: &[T], encode: impl Fn(&T) -> [u8; N]) -> io::Result<()> {
+    let mut bytes = vec![[0; N]; BLOCK.min(values.len())];
+    for values in values.chunks(BLOCK) {
+        bytes.iter_mut().zip(values).for_each(|(b, v)| *b = encode(v));
+        out.write_all(bytes[..values.len()].as_flattened())?;
+    }
+    Ok(())
+}
+
+fn read_array<T, const N: usize>(input: &mut impl Read, count: u64, decode: impl Fn([u8; N]) -> T) -> io::Result<Vec<T>> {
     let mut values = Vec::new();
     let count = usize::try_from(count).map_err(|_| invalid("array length overflow"))?;
     values.try_reserve_exact(count).map_err(io::Error::other)?;
-    for _ in 0..count {
-        values.push(decode(read_bytes(input)?));
+    let mut bytes = vec![[0; N]; BLOCK.min(count)];
+    while values.len() < count {
+        let bytes = &mut bytes[..BLOCK.min(count - values.len())];
+        input.read_exact(bytes.as_flattened_mut())?;
+        values.extend(bytes.iter().map(|b| decode(*b)));
     }
     Ok(values)
 }

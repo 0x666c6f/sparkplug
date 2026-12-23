@@ -23,6 +23,7 @@
 //! frozen head. In sparkplug that head is `MTP_DRAFT_HEAD` (the shortlisted rows of the INT4 head)
 //! and its row → token map is `MTP_SHORTLIST_IDS`; the overlay changes neither. A file that does
 //! carry such tensors is refused by name ([`check_header`]).
+use std::collections::HashSet;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -242,16 +243,18 @@ pub struct TrainingMeta {
 
 impl TrainingMeta {
     /// Whether the record contradicts the tensors: a fusion matrix in a file that says it has no
-    /// 3-tap fusion, or the reverse. A file without metadata (a test's) contradicts nothing.
+    /// 3-tap fusion, or the reverse. A plain drafter is trained on one tap, and its file may say so. A file
+    /// without metadata (a test's) contradicts nothing.
     pub fn check(&self, kind: DrafterKind) -> Result<(), HfError> {
         let three = kind == DrafterKind::ThreeTap;
         if self.use_3tap.is_some_and(|u| u != three) {
             return Err(HfError::Inventory(format!("metadata use_3tap = {:?}, but the file is a {} drafter", self.use_3tap, kind.name())));
         }
-        if three && self.n_taps != 0 && self.n_taps != 3 {
-            return Err(HfError::Inventory(format!("metadata n_taps = {}, but mtp_fc_3tap.weight fuses 3 taps", self.n_taps)));
+        match (self.n_taps, kind) {
+            (0, _) | (3, DrafterKind::ThreeTap) | (1, DrafterKind::Plain) => Ok(()),
+            (n, DrafterKind::ThreeTap) => Err(HfError::Inventory(format!("metadata n_taps = {n}, but mtp_fc_3tap.weight fuses 3 taps"))),
+            (n, DrafterKind::Plain) => Err(HfError::Inventory(format!("metadata n_taps = {n}, but there is no mtp_fc_3tap.weight to fuse them"))),
         }
-        Ok(())
     }
 }
 
@@ -282,15 +285,47 @@ pub struct Header {
     pub meta: serde_json::Map<String, serde_json::Value>,
 }
 
+/// Refuses JSON in which an object has two values for one key, as the format does: `serde_json` keeps the last of them
+/// and does not tell, and another reader may keep the first. `json` has been parsed, so a string before a colon is a key.
+fn check_keys(json: &[u8]) -> Result<(), HfError> {
+    // The keys so far of every object that is open. An array has none.
+    let mut open: Vec<HashSet<String>> = vec![];
+    let mut at = 0;
+    while at < json.len() {
+        let begin = at;
+        at += 1;
+        match json[begin] {
+            b'{' | b'[' => open.push(HashSet::new()),
+            b'}' | b']' => drop(open.pop()),
+            b'"' => {
+                while at < json.len() && json[at] != b'"' {
+                    at += if json[at] == b'\\' { 2 } else { 1 };
+                }
+                at += 1;
+                if json.get(at..).is_some_and(|behind| behind.trim_ascii_start().starts_with(b":")) {
+                    let key: String = serde_json::from_slice(&json[begin..at]).map_err(|e| HfError::Header(e.to_string()))?;
+                    if let Some(key) = open.last_mut().and_then(|keys| keys.replace(key)) {
+                        return Err(HfError::Header(format!("{key} is there twice")));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Parses the JSON of a SafeTensors header (the bytes after the 8-byte length).
 pub fn parse_header(json: &[u8]) -> Result<Header, HfError> {
     let v: serde_json::Value = serde_json::from_slice(json).map_err(|e| HfError::Header(e.to_string()))?;
+    check_keys(json)?;
     let obj = v.as_object().ok_or_else(|| HfError::Header("not an object".into()))?;
     let mut entries = Vec::new();
     let mut meta = serde_json::Map::new();
     for (name, t) in obj {
         if name == "__metadata__" {
-            meta = t.as_object().cloned().unwrap_or_default();
+            let strings = t.as_object().filter(|m| m.values().all(|v| v.is_string()));
+            meta = strings.ok_or_else(|| HfError::Header("__metadata__ is not a map from strings to strings".into()))?.clone();
             continue;
         }
         let bad = || HfError::Header(format!("malformed entry {name}"));
@@ -449,6 +484,7 @@ impl QscaleCheck {
 pub fn check_qscale(name: &str, w: &[f32], qscale: &[f32]) -> QscaleCheck {
     use sparkplug_core::numerics::on_e4m3_grid;
     use sparkplug_format::formats::mxfp8::{online_exponent, pow2_e8m0};
+    assert_eq!(w.len(), qscale.len() * 32, "{name}: a scale for every 32 weights");
     let mut c = QscaleCheck { name: name.to_string(), scales: qscale.len(), weights: w.len(), min_exp: i32::MAX, max_exp: i32::MIN, ..Default::default() };
     for (g, &s) in w.chunks(32).zip(qscale) {
         let amax = g.iter().fold(0f32, |m, x| m.max(x.abs()));
@@ -464,7 +500,6 @@ pub fn check_qscale(name: &str, w: &[f32], qscale: &[f32]) -> QscaleCheck {
         c.reference += (reference_qscale(amax).to_bits() == s.to_bits()) as usize;
         c.online += (f32::from_bits(((online_exponent(amax) + 127) as u32) << 23).to_bits() == s.to_bits()) as usize;
     }
-    debug_assert_eq!(w.len(), qscale.len() * 32);
     c
 }
 
@@ -487,6 +522,7 @@ impl std::fmt::Debug for HfOverlay {
 
 impl HfOverlay {
     pub fn open(path: &Path, a: &Eagle3Arch) -> Result<HfOverlay, HfError> {
+        a.check().map_err(HfError::Inventory)?;
         let io = |e: std::io::Error| HfError::Io(format!("{}: {e}", path.display()));
         let file = File::open(path).map_err(io)?;
         let len = file.metadata().map_err(io)?.len();
@@ -687,6 +723,123 @@ mod tests {
         // Without the fusion matrix the file is a plain MTP drafter.
         let h = parse(&header_of(&a, DrafterKind::Plain));
         assert_eq!(check_header(&a, &h).unwrap().0, DrafterKind::Plain);
+    }
+
+    /// One reader takes the first of the two and another the last. The format allows neither.
+    #[test]
+    fn a_header_that_says_something_twice_is_refused() {
+        let a = Eagle3Arch::tiny();
+        let json = serde_json::to_string(&header_of(&a, DrafterKind::ThreeTap)).unwrap();
+        let (name, entry) = ("mtp_norm.weight", &header_of(&a, DrafterKind::ThreeTap)["mtp_norm.weight"]);
+        // The entry once more, as it is or with its name spelled in another way, and what else a header may have twice.
+        for (more, twice) in [
+            (format!(r#""{name}":{entry}"#), name),
+            (format!(r#""\u006dtp_norm.weight" : {entry}"#), name),
+            (format!("\"mtp_norm\\u002eweight\"\n\t:{entry}"), name),
+            (r#""other":{"dtype":"BF16","shape":[4],"dtype":"F32","data_offsets":[0,8]}"#.into(), "dtype"),
+            (r#""__metadata__":{"n_taps":"3"},"__metadata__":{}"#.into(), "__metadata__"),
+            (r#""__metadata__":{"n_taps":"3","n_taps":"1"}"#.into(), "n_taps"),
+        ] {
+            let header = json.replacen('{', &format!("{{{more},"), 1);
+            assert_eq!(parse_header(header.as_bytes()).unwrap_err(), HfError::Header(format!("{twice} is there twice")), "{more}");
+        }
+        // Strings that are no keys, keys of other objects, and brackets, colons and quotes inside of strings.
+        let odd = r#"{"n_taps": "3", "a": "a", "b": "n_taps", "{": "}", "c\"": "\"c\": {", "c": "\\", "d\\": ":", "d": "d\\"}"#;
+        let header = parse_header(json.replacen('{', &format!("{{\"__metadata__\": {odd},"), 1).as_bytes()).unwrap();
+        assert_eq!((header.entries.len(), header.meta.len()), (25, 8));
+        assert_eq!((header.meta["c\""].as_str(), header.meta["d\\"].as_str()), (Some("\"c\": {"), Some(":")));
+        assert_eq!(check_keys(br#"[{"a": 1}, {"a": [{"a": 2}, "a"], "b": {"a": 3, "b": 4}}]"#), Ok(()));
+        assert!(check_keys(br#"[{"a": 1}, {"a": [{"b": 2}, "a", {"b": 1, "c": 3, "b": 1}]}]"#).is_err());
+        // What is no JSON was refused before. It is no reason to read beyond the end.
+        for cut in ["{\"a", "{\"a\\", "{\"a\"", "}}", "\"a\":1"] {
+            assert_eq!(check_keys(cut.as_bytes()), Ok(()), "{cut}");
+        }
+    }
+
+    /// `safetensors` does not open such a file. Read as one without metadata, it would contradict nothing.
+    #[test]
+    fn metadata_that_is_no_map_of_strings_is_refused() {
+        let a = Eagle3Arch::tiny();
+        let mut header = header_of(&a, DrafterKind::ThreeTap);
+        let mut parsed = |meta: serde_json::Value| {
+            header.insert("__metadata__".into(), meta);
+            parse_header(&serde_json::to_vec(&header).unwrap())
+        };
+        assert_eq!(parsed(serde_json::json!({})).unwrap().meta.len(), 0);
+        assert_eq!(parsed(serde_json::json!({"n_taps": "3"})).unwrap().meta.len(), 1);
+        for meta in [
+            serde_json::json!(null),
+            serde_json::json!("n_taps"),
+            serde_json::json!(["n_taps", "3"]),
+            serde_json::json!({"method": "v7", "n_taps": 3}),
+            serde_json::json!({"use_3tap": true}),
+            serde_json::json!({"val_alpha": [0.6]}),
+            serde_json::json!({"base_model": null}),
+        ] {
+            assert_eq!(parsed(meta.clone()).unwrap_err(), HfError::Header("__metadata__ is not a map from strings to strings".into()), "{meta}");
+        }
+    }
+
+    /// A fusion matrix that got lost leaves a drafter that opens as a plain one, but was trained on other inputs.
+    #[test]
+    fn a_record_of_other_taps_than_the_file_fuses_is_refused() {
+        // What the file says, and whether a 3-tap drafter's and a plain one's may.
+        for (n_taps, use_3tap, three, plain) in [
+            (None, None, true, true),
+            (Some("3"), Some("True"), true, false),
+            (Some("1"), Some("False"), false, true),
+            (Some("3"), None, true, false),
+            (Some("1"), None, false, true),
+            (None, Some("True"), true, false),
+            (None, Some("False"), false, true),
+            (Some("2"), None, false, false),
+            (Some("4"), None, false, false),
+            (Some("3"), Some("False"), false, false),
+            (Some("1"), Some("True"), false, false),
+        ] {
+            let meta = [("n_taps", n_taps), ("use_3tap", use_3tap)].into_iter().filter_map(|(k, v)| Some((k.to_string(), v?.into()))).collect();
+            let record = training_meta(&Header { entries: vec![], meta });
+            for (kind, fits) in [(DrafterKind::ThreeTap, three), (DrafterKind::Plain, plain)] {
+                assert_eq!(record.check(kind).is_ok(), fits, "n_taps {n_taps:?}, use_3tap {use_3tap:?}, {kind:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_damaged_file_is_refused_wherever_it_ends() {
+        let a = Eagle3Arch::tiny();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("eagle3.safetensors");
+        let whole = crate::fixture::safetensors(&a, DrafterKind::ThreeTap, &crate::fixture::drafter(&a, DrafterKind::ThreeTap, 1), &[]);
+        let open = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            HfOverlay::open(&path, &a)
+        };
+        assert!(open(&whole).is_ok());
+        let header = 8 + u64::from_le_bytes(whole[..8].try_into().unwrap()) as usize;
+        // In the length, in the header, right behind it, and in the last tensor.
+        for end in [0, 7, 8, 9, header - 9, header - 1, header, header + 1, whole.len() - 1] {
+            let why = open(&whole[..end]).unwrap_err();
+            assert!(matches!(why, HfError::Header(_) | HfError::Inventory(_)), "{end} bytes: {why}");
+        }
+        assert!(matches!(open(&[&whole[..], &[0]].concat()), Err(HfError::Inventory(_))), "one byte more");
+        // A length that no file of this size has, up to the one that wraps around.
+        for n in [0, whole.len() as u64 - 7, 1 << 20, 1 << 40, u64::MAX - 7, u64::MAX] {
+            let mut bad = whole.clone();
+            bad[..8].copy_from_slice(&n.to_le_bytes());
+            assert!(matches!(open(&bad), Err(HfError::Header(_))), "a header of {n} bytes");
+        }
+        // Dimensions that nothing has are the caller's, and no reason to go down with them.
+        for d_model in [0, usize::MAX / 2] {
+            let bad = HfOverlay::open(&path, &Eagle3Arch { d_model, ..a.clone() }).unwrap_err();
+            assert_eq!(bad, HfError::Inventory(format!("d_model is {d_model}")));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "x.qscale_weight: a scale for every 32 weights")]
+    fn scales_of_other_weights_are_a_mistake() {
+        check_qscale("x.qscale_weight", &[1.0; 65], &[1.0; 2]);
     }
 
     #[test]
