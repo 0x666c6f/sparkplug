@@ -9,7 +9,7 @@
 //!
 //! Nobody waits for a viewer. The source puts a frame in the place of the one before, and an event into a ring,
 //! and goes on. A viewer's stream only runs while its connection has room; then it takes the events it has not
-//! had, and of the frames the newest. A viewer that the ring has overtaken begins again with a `hello`.
+//! had, and after them of the frames the newest. A viewer that the ring has overtaken begins again with a `hello`.
 //!
 //! A server that stops waits for its open responses. So a stream ends by itself as soon as the engine is over,
 //! and tells whoever comes after that the same.
@@ -122,7 +122,9 @@ impl Viewer {
                 }
                 Turn::News => tokio::select! {
                     biased;
-                    frame = newest(&mut self.sub.frames, self.pace.next) => match frame {
+                    // Not while an event waits: on a line that is slower than the frames the next one is always there
+                    // already, and the events would come later and later.
+                    frame = newest(&mut self.sub.frames, self.pace.next), if self.sub.events.is_empty() => match frame {
                         Some(json) => {
                             let frame = read::<Frame>(&json);
                             self.has_had(&frame);

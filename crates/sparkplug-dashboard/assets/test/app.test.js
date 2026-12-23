@@ -1,6 +1,7 @@
 // The stream, the reconnecting, and what the page keeps. Run with `node --test crates/sparkplug-dashboard/assets/test/`.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import test from 'node:test';
 import * as app from '../app.js';
 
@@ -51,7 +52,7 @@ test('an event comes with its last byte, and not before', () => {
 });
 
 test('the next try comes after 1, 2, 4, 8 and then always 15 s', () => {
-  const backoff = new app.Backoff();
+  const backoff = new app.Backoff(() => 0);
   const next = n => Array.from({ length: n }, () => backoff.next() / 1_000);
   assert.deepEqual(next(7), [1, 2, 4, 8, 15, 15, 15]);
   backoff.reset();
@@ -59,15 +60,27 @@ test('the next try comes after 1, 2, 4, 8 and then always 15 s', () => {
   for (let i = 0; i < 2_000; i++) assert.ok(backoff.next() <= 15_000);
 });
 
-/** A server that plays `answers` one after the other, and a clock that does not wait. An answer is a function, or
- *  {status, body} in which the body is a text, an object, or a list of texts that end with the connection, or with
- *  'open' stay. */
-function play(answers) {
+test('a try waits for as long as the server asks, and up to a quarter longer', () => {
+  const first = (chance, asked) => new app.Backoff(() => chance).next(asked);
+  assert.deepEqual([first(0), first(0.5), first(1)], [1_000, 1_125, 1_250]);
+  assert.deepEqual([first(0, 5_000), first(1, 5_000), first(0, 200)], [5_000, 6_250, 1_000], 'never less than the server asks for');
+  const pages = Array.from({ length: 100 }, () => new app.Backoff().next());
+  assert.ok(pages.every(wait => wait >= 1_000 && wait <= 1_250));
+  assert.ok(new Set(pages.map(Math.round)).size > 30, 'pages that lost the server together do not come back together');
+});
+
+/** A server that plays `answers` one after the other, and a clock that does not wait. An answer is 'down', or
+ *  {status, headers, body} in which the body is a text, an object, or a list of texts that end with the connection, or
+ *  with 'open' stay. A number among them is so many ms that go by. */
+function play(answers, options = {}) {
   const log = [];
   let now = 0;
-  const snapshots = [];
   const link = new app.Link({
     silence: 40,
+    chance: () => 0,
+    check: () => true,
+    ...options,
+    clock: () => now,
     async get(path, signal) {
       log.push(`GET ${path.replace('v1/telemetry/', '')} at ${now / 1_000}`);
       const next = answers.shift();
@@ -76,11 +89,12 @@ function play(answers) {
         throw new Error('nothing more is planned');
       }
       if (next === 'down') throw new TypeError('NetworkError');
-      const { status = 200, body } = next;
-      if (!Array.isArray(body)) return new Response(typeof body === 'string' ? body : JSON.stringify(body), { status });
+      const { status = 200, headers, body } = next;
+      if (!Array.isArray(body)) return new Response(typeof body === 'string' ? body : JSON.stringify(body), { status, headers });
       const pieces = body.slice();
       return new Response(new ReadableStream({
         pull(c) {
+          while (typeof pieces[0] === 'number') now += pieces.shift();
           if (!pieces.length) return c.close();
           if (pieces[0] === 'open') {
             signal.addEventListener('abort', () => c.error(new Error('aborted')));
@@ -88,17 +102,16 @@ function play(answers) {
           }
           c.enqueue(bytes(pieces.shift()));
         },
-      }), { status });
+      }, { highWaterMark: 0 }), { status, headers });
     },
     async wait(time) {
       now += time;
     },
     event(name, data) {
       log.push(`${name} ${data.frame?.seq ?? data.seq ?? ''}`.trim());
-      if (name === 'hello') snapshots.push(data);
     },
     state(state, more) {
-      log.push(`-> ${state}${more.reason ? ` (${more.reason})` : ''}${more.why ? `: ${more.why}` : ''}${more.wait ? `, ${more.wait / 1_000} s` : ''}`);
+      log.push(`-> ${state}${more.garbled ? ' (garbled)' : ''}${more.reason ? ` (${more.reason})` : ''}${more.why ? `: ${more.why}` : ''}${more.wait ? `, ${more.wait / 1_000} s` : ''}`);
     },
   });
   return new Promise(done => {
@@ -117,16 +130,43 @@ const one = seq => `event: frame\ndata: {"seq":${seq}}\n\n`;
 const bye = reason => `event: bye\ndata: {"reason":"${reason}"}\n\n`;
 const refusal = (code, message) => ({ error: { type: 'x', param: null, code, message } });
 
-test('a connection that breaks is opened again, later each time, and at once again after one that worked', async () => {
-  const log = await play(['down', 'down', { status: 502, body: 'Bad Gateway' }, { body: [hello(1), one(2)] }, 'down', { body: [hello(9)] }]);
+/** How long the page waited each time it had lost the connection. */
+const waits = log => log.filter(line => line.startsWith('-> lost')).map(line => Number(/([\d.]+) s$/.exec(line)[1]));
+
+test('a connection that breaks is opened again, later each time, and at once again after one that has lasted', async () => {
+  const log = await play(['down', 'down', { status: 502, body: 'Bad Gateway' }, { body: [hello(1), 10_000, one(2), 5_000, one(3)] }, 'down', { body: [hello(9)] }]);
   assert.deepEqual(log, [
     '-> connecting', 'GET stream at 0', '-> lost, 1 s',
     '-> connecting', 'GET stream at 1', '-> lost, 2 s',
     '-> connecting', 'GET stream at 3', '-> lost, 4 s',
-    '-> connecting', 'GET stream at 7', '-> live', 'hello 1', 'frame 2', '-> lost, 1 s',
-    '-> connecting', 'GET stream at 8', '-> lost, 2 s',
-    '-> connecting', 'GET stream at 10', '-> live', 'hello 9', '-> lost, 1 s',
-    '-> connecting', 'GET stream at 11', '-> closed',
+    '-> connecting', 'GET stream at 7', '-> live', 'hello 1', 'frame 2', 'frame 3', '-> lost, 1 s',
+    '-> connecting', 'GET stream at 23', '-> lost, 2 s',
+    '-> connecting', 'GET stream at 25', '-> live', 'hello 9', '-> lost, 4 s',
+    '-> connecting', 'GET stream at 29', '-> closed',
+  ]);
+});
+
+test('a stream that breaks soon after its hello counts as one that never came', async () => {
+  const streams = (n, ...pieces) => Array.from({ length: n }, (_, i) => ({ body: [hello(i), ...pieces] }));
+  assert.deepEqual(waits(await play(streams(7))), [1, 2, 4, 8, 15, 15, 15]);
+  assert.deepEqual(waits(await play(streams(7, 14_900, one(1)))), [1, 2, 4, 8, 15, 15, 15]);
+  // A second hello is not a new stream.
+  assert.deepEqual(waits(await play(streams(3, 14_000, hello(1), 2_000, one(2)))), [1, 1, 1]);
+});
+
+test('a server that asks for time gets it, up to a minute', async () => {
+  const busy = (after, body = 'busy') => ({ status: 503, headers: { 'retry-after': after }, body });
+  assert.deepEqual(waits(await play([busy('20'), busy('soon'), busy('86400'), busy('-7'), busy('3')])), [20, 2, 60, 8, 15]);
+  const full = refusal('too_many_viewers', '8 are watching');
+  const log = await play([busy('5', full), 'down', busy('12', full), 'down', { status: 503, body: full }, 'down']);
+  assert.deepEqual(log.filter(line => line.startsWith('GET stream')), ['GET stream at 0', 'GET stream at 5', 'GET stream at 17', 'GET stream at 22']);
+});
+
+test('every pause may be a quarter longer, also those between two looks', async () => {
+  const full = { status: 503, body: refusal('too_many_viewers', '8 are watching') };
+  const log = await play(['down', full, 'down', { body: [hello(1), bye('draining')] }, 'down', { body: snapshot(3) }], { chance: () => 1 });
+  assert.deepEqual(log.filter(line => line.startsWith('GET')), [
+    'GET stream at 0', 'GET stream at 1.25', 'GET snapshot at 1.25', 'GET stream at 7.5', 'GET snapshot at 10', 'GET snapshot at 12.5', 'GET stream at 12.5',
   ]);
 });
 
@@ -165,6 +205,7 @@ test('a server that wants a key is not asked again before there is one', async (
   let key = null;
   let open;
   const link = new app.Link({
+    check: () => true,
     async get(path) {
       asked.push(key);
       return key === 'right' ? new Response(new ReadableStream({ start: c => c.enqueue(bytes(hello(1))) })) : new Response(JSON.stringify(refusal('invalid_api_key', 'no')), { status: 401 });
@@ -199,10 +240,112 @@ test('a refusal is passed on in the words of the server', async () => {
   assert.deepEqual(log.slice(0, 3), ['-> connecting', 'GET stream at 0', '-> lost: set --api-key, 1 s']);
 });
 
+test('what nobody can read ends the stream, and the page says so', async () => {
+  const check = (name, what) => name !== 'frame' || what?.seq > 0;
+  for (const data of ['{"seq":', '', 'NaN', '{"seq":Infinity}', '<html>', 'null', '{}', '[]', '"text"']) {
+    const log = await play([{ body: [hello(1), one(2), `event: frame\ndata: ${data}\n\n`, one(3)] }, { body: [hello(4)] }], { check });
+    assert.deepEqual(log, [
+      '-> connecting', 'GET stream at 0', '-> live', 'hello 1', 'frame 2', '-> lost (garbled), 1 s',
+      '-> connecting', 'GET stream at 1', '-> live', 'hello 4', '-> lost, 2 s', '-> connecting', 'GET stream at 3', '-> closed',
+    ], data);
+  }
+  // Somebody else answers: a proxy whose user has to sign in again, or one that has nothing to say.
+  for (const body of ['<!doctype html>\n<title>Sign in</title>\n', '', [one(1)]]) {
+    assert.deepEqual((await play([{ body }], { check })).slice(0, 5).filter(line => line.startsWith('->')), ['-> connecting', '-> lost (garbled), 1 s', '-> connecting']);
+  }
+});
+
+test('a server that is back and speaks another language is not taken for one that has stopped', async () => {
+  const check = name => name !== 'hello';
+  assert.deepEqual(await play([{ body: [bye('stopped')] }, { body: snapshot(1) }, { body: [hello(1)] }], { check }), [
+    '-> connecting', 'GET stream at 0', '-> gone (stopped)', 'GET snapshot at 2', '-> connecting', 'GET stream at 2', '-> lost (garbled), 1 s',
+    '-> connecting', 'GET stream at 3', '-> closed',
+  ]);
+});
+
+test('the page looks at each frame before it takes the place of the last', async () => {
+  const say = (name, what) => `event: ${name}\ndata: ${JSON.stringify(what)}\n\n`;
+  const whole = { build: {}, engine: {}, series: {}, recent: [], anomalies: [], frame };
+  const pieces = [say('hello', whole), say('frame', { ...frame, seq: 7 }), say('series', {}), say('frame', { ...frame, seq: 8, decode: undefined })];
+  // The link is given no other check, as by the page.
+  const log = await play([{ body: pieces }], { check: undefined });
+  assert.deepEqual(log.slice(2, 7), ['-> live', `hello ${frame.seq}`, 'frame 7', 'series', '-> lost (garbled), 1 s']);
+});
+
+/** For tests that would otherwise wait for ever if the page did. */
+const STUCK = { timeout: 5_000 };
+
+/** An answer that never comes, or that stops in the middle. It ends with its request, as that of a browser does. */
+const never = signal => new Promise((_, fail) => signal.addEventListener('abort', () => fail(signal.reason)));
+const half = signal => new Response(new ReadableStream({
+  start(c) {
+    c.enqueue(bytes('{"frame":'));
+    signal.addEventListener('abort', () => c.error(signal.reason));
+  },
+}));
+
+test('a snapshot that does not come is asked for again, and the request for it ends', STUCK, async t => {
+  // Node does not wait for the timers of a signal.
+  const awake = setInterval(() => {}, 1_000);
+  t.after(() => clearInterval(awake));
+  const requests = [];
+  await new Promise(done => {
+    const link = new app.Link({
+      check: () => true,
+      silence: 20,
+      wait: async () => {},
+      async get(path, signal) {
+        requests.push({ path, signal });
+        if (requests.length === 1) return new Response(hello(1) + bye('stopped'));
+        if (requests.length === 2) return never(signal);
+        if (requests.length === 3) return half(signal);
+        if (path.endsWith('snapshot')) return new Response(JSON.stringify(snapshot(1)));
+        link.close();
+        done();
+        return never(signal);
+      },
+      event() {},
+      state() {},
+    });
+    link.open();
+  });
+  assert.deepEqual(requests.map(r => r.path.split('/').pop()), ['stream', 'snapshot', 'snapshot', 'snapshot', 'stream']);
+  assert.deepEqual(requests.map(r => r.signal.aborted), [true, true, true, true, true], 'none is left behind');
+});
+
+test('a request that gets no answer, or half of one, is given up', STUCK, async t => {
+  const closed = new Set();
+  const server = createServer((req, res) => {
+    res.on('close', () => closed.add(req.url));
+    if (req.url === '/half') res.write('{"a":');
+    if (req.url === '/key') res.end(JSON.stringify([req.headers.authorization ?? null]));
+    if (req.url === '/later') setTimeout(() => res.end('7'), 150);
+  });
+  await new Promise(done => server.listen(0, 'localhost', done));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+  });
+  const at = path => `http://localhost:${server.address().port}${path}`;
+  const impatient = app.asker(() => null, 50);
+  await assert.rejects(impatient(at('/none')), { name: 'TimeoutError' });
+  await assert.rejects(impatient(at('/half')).then(answer => answer.json()), { name: 'TimeoutError' });
+  // Whoever has a signal of their own, or wants none, waits for as long as it takes.
+  assert.equal(await (await impatient(at('/later'), null)).json(), 7);
+  assert.equal(await (await impatient(at('/later'), new AbortController().signal)).json(), 7);
+  assert.deepEqual([...closed].sort(), ['/half', '/later', '/none'], 'the server knows of it too');
+  let key = null;
+  const get = app.asker(() => key);
+  assert.deepEqual(await (await get(at('/key'))).json(), [null]);
+  key = 's3cret';
+  assert.deepEqual(await (await get(at('/key'))).json(), ['Bearer s3cret']);
+});
+
 test('a page that is closed says and asks nothing more', async () => {
   const log = [];
   let ended = null;
   const link = new app.Link({
+    check: () => true,
     get: async (path, signal) => {
       log.push(path);
       signal.addEventListener('abort', () => (ended = path));
@@ -224,6 +367,7 @@ test('a mistake of the page does not end the connection', async t => {
   const said = t.mock.method(console, 'error', () => {});
   let states = [];
   const link = new app.Link({
+    check: () => true,
     get: async () => new Response(new ReadableStream({ start: c => c.enqueue(bytes(hello(1) + one(2))) })),
     event: name => {
       if (name === 'hello') throw new Error('a mistake');
@@ -252,6 +396,29 @@ test('a frame has all 24 columns of the history', () => {
   for (const name of ['temperature_c', 'bandwidth_bytes_per_s', 'itl_p99_us', 'ttft_p50_us', 'kv_used_bytes', 'restored_tokens_per_s']) assert.equal(bare[name], null, name);
 });
 
+test('the page can work with a frame, and with nothing else in its place', () => {
+  const whole = { build: { git_sha: 'a' }, engine: { model: 'm' }, series: {}, recent: [], anomalies: [], frame };
+  assert.ok(app.legible('frame', frame) && app.legible('hello', whole));
+  // What a server cannot know, or would not be a number, is null.
+  const bare = {
+    ...frame, gpu: null, bandwidth: null, uptime_s: null, latency: { itl_us: null, ttft_us: {}, steps: [] }, memory: { ...frame.memory, rows: [] },
+    decode: { ...frame.decode, tokens_per_s: { now: null, ewma10: null, mean60: null } },
+  };
+  assert.ok(app.legible('frame', bare) && app.legible('hello', { ...whole, frame: bare }));
+  const others = [
+    undefined, null, 7, 'text', true, [], {}, whole, { ...frame, decode: null }, { ...frame, latency: {} }, { ...frame, memory: { rows: null } },
+    { ...frame, unix_ms: null }, { ...frame, unix_ms: String(frame.unix_ms) }, { ...frame, state: null },
+  ];
+  for (const other of others) {
+    assert.equal(app.legible('frame', other), false, JSON.stringify(other)?.slice(0, 80));
+    assert.equal(app.legible('hello', { ...whole, frame: other }), false);
+  }
+  for (const part in whole) assert.equal(app.legible('hello', { ...whole, [part]: null }), false, part);
+  for (const other of [null, 7, 'text', [], {}, frame]) assert.equal(app.legible('hello', other), false);
+  // On these nothing hangs, and there may be new ones.
+  for (const name of ['series', 'anomaly', 'done', 'bye', 'some_day']) assert.ok(app.legible(name, {}));
+});
+
 const history = (end_unix_ms, values, res_s = 1) => ({ schema: 1, res_s, end_unix_ms, columns: { a: values } });
 
 test('the past has a row for each second, a gap where nothing is known, and an end', () => {
@@ -276,6 +443,20 @@ test('a history takes the place of what is as old, and leaves what is newer', ()
   assert.deepEqual(past.columns, { a: [5, 6, null, 8, 100], b: [null, null, null, null, 100] });
   past.fill(history(12_000, [1, 2, 3, 4, 5, 6, 7]));
   assert.deepEqual([past.t[0], past.columns.a, past.columns.b], [8_000, [3, 4, 5, 6, 7], [null, null, null, null, null]]);
+});
+
+test('the server is asked for a past only once it has more of it', () => {
+  const past = new app.Past(60_000, 5, ['a']);
+  assert.ok(past.lags(0), 'there was no answer yet');
+  past.fill(history(120_000, [1, 2], 60));
+  assert.deepEqual([past.lags(119_000), past.lags(179_999), past.lags(180_000)], [false, false, true]);
+  // Rows of the page's own do not make up for those of the server.
+  past.add(180_000, { a: 3 });
+  assert.ok(past.lags(185_000));
+  past.fill(history(180_500, [1, 2, 3], 60));
+  assert.ok(!past.lags(185_000));
+  past.add(180_000 - 3_600_000, { a: 9 });
+  assert.ok(past.lags(180_000 - 3_600_000), 'nor is an answer worth anything after the clock was set back');
 });
 
 test('a part of the past, and all of it in one row', () => {

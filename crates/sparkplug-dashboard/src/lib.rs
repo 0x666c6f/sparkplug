@@ -143,7 +143,8 @@ pub struct Readiness {
 pub struct Access {
     /// `--api-key`: all data needs it. Without one, a request has to name an IP address or this machine itself.
     pub key: Option<String>,
-    /// The most streams at a time.
+    /// The most streams at a time. One whose viewer has stopped reading counts until its connection is closed, which is
+    /// up to the server that these routes are part of: `sparkplug-server` does it after `--client-timeout`.
     pub viewers: usize,
 }
 
