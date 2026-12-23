@@ -59,6 +59,9 @@ pub struct Device {
     /// later registration of the same addresses (a new store in memory the allocator reuses)
     /// does not find them "already mapped".
     adopted: Vec<u64>,
+    /// What `alloc` handed out and nobody has freed: device address and the class (`SPK_MEM_*`) the shim allocated it
+    /// as. Freed on drop, since the CUDA context would keep it until the process ends. Adopted memory is never in here.
+    live: BTreeMap<Dev, u32>,
     /// Host address and size of every host-visible allocation (STAGING), by device address.
     /// Everything else is device memory the host reaches with `spk_rt_copy`.
     host_of: BTreeMap<Dev, (u64, u64)>,
@@ -101,6 +104,7 @@ impl Device {
             graphs: vec![],
             capture: None,
             adopted: vec![],
+            live: BTreeMap::new(),
             host_of: BTreeMap::new(),
             forked: false,
             probe_blocks: 0,
@@ -142,7 +146,10 @@ impl Device {
         };
         let (mut host, mut dev) = (std::ptr::null_mut(), std::ptr::null_mut());
         // SAFETY: valid out pointers; `rt` is live.
-        self.check(unsafe { ffi::spk_rt_alloc(self.rt, bytes, mc, &mut host, &mut dev) }, "spk_rt_alloc")?;
+        self.check(unsafe { ffi::spk_rt_alloc(self.rt, bytes, mc, &mut host, &mut dev) }, "spk_rt_alloc").map_err(|e| match e {
+            BackendError::OutOfMemory(_) => BackendError::OutOfMemory(bytes),
+            e => e,
+        })?;
         if !host.is_null() {
             self.host_of.insert(dev as u64, (host as u64, bytes.max(1)));
             if self.host_visible && matches!(class, MemClass::Scratch | MemClass::Control) {
@@ -151,20 +158,19 @@ impl Device {
                 unsafe { std::ptr::write_bytes(host as *mut u8, 0, bytes as usize) };
             }
         }
+        self.live.insert(dev as u64, mc);
         Ok(Buf { dev: dev as u64, bytes, class })
     }
 
+    /// Does nothing for memory that is not `alloc`'s, or that has been freed.
     pub fn free(&mut self, buf: Buf) {
-        // Host-visible allocations are pinned host memory whatever their class.
-        let mc = match buf.class {
-            _ if self.host_of.remove(&buf.dev).is_some() => SPK_MEM_STAGING,
-            MemClass::State => SPK_MEM_STATE,
-            MemClass::Scratch => SPK_MEM_SCRATCH,
-            MemClass::Control => SPK_MEM_CONTROL,
-            MemClass::Staging => SPK_MEM_STAGING,
-        };
-        // SAFETY: `buf` came from `alloc` on this runtime.
-        let _ = unsafe { ffi::spk_rt_free(self.rt, buf.dev as *mut c_void, mc) };
+        let Some(&mc) = self.live.get(&buf.dev) else { return };
+        // SAFETY: `buf` came from `alloc` on this runtime and has not been freed.
+        if unsafe { ffi::spk_rt_free(self.rt, buf.dev as *mut c_void, mc) } == SPK_OK {
+            self.live.remove(&buf.dev);
+            self.host_of.remove(&buf.dev);
+        }
+        // What could not be freed stays on the list, for the drop to try again.
     }
 
     pub fn adopt(&mut self, region: HostRegion, read_only: bool) -> Result<Dev, BackendError> {
@@ -459,6 +465,11 @@ impl Drop for Device {
             // SAFETY: registered by `adopt` on this runtime; the owner of the memory outlives the
             // backend (the engine drops its backend before its weight store).
             unsafe { ffi::spk_rt_unregister(self.rt, addr as *mut c_void) };
+        }
+        for (dev, mc) in std::mem::take(&mut self.live) {
+            // SAFETY: allocated by `alloc` on this runtime and not freed since. No capture is open any more, and the shim
+            // waits for both lanes before it frees.
+            unsafe { ffi::spk_rt_free(self.rt, dev as *mut c_void, mc) };
         }
         // SAFETY: `rt` came from `spk_rt_create` and is destroyed once.
         unsafe { ffi::spk_rt_destroy(self.rt) };
