@@ -5,8 +5,9 @@
 //! the other, in W1, a carry into the exponent of another block.
 //!
 //! So [`S2Tensor::open`] holds the descriptor to the one that its shape implies, and [`S2Tensor::record`] a record to
-//! its own exponents before it hands it out. An exponent of 255 is not damage here. It is the NaN of E8M0 and comes
-//! back as one; what refuses it is `sparkplug_format::finite`.
+//! its own exponents before it hands it out. Of the codes a record has no second copy: only the tensor's checksum shows
+//! damage to those, and nothing here reads that. An exponent of 255 is not damage. It is the NaN of E8M0 and comes back
+//! as one; what refuses it is `sparkplug_format::finite`.
 use sparkplug_core::weights::{TensorDesc, TensorFormat};
 
 use crate::error::S2Error;
