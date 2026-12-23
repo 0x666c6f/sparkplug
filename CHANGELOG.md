@@ -75,7 +75,8 @@ All notable changes to this project are documented in this file. The format is b
   not run on a GPU yet ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §5.1).
 - `tools/eagle3_hass_train` makes a set of prompts, collects a running server's answers to them, and trains a 3-tap
   EAGLE-3 drafter on them, for `sparkplug convert --eagle3`. Its drafts are those of the engine, and `--resume` goes on
-  with a run that broke off. It is not ready for a model of full size: nothing loads the tensors of the model for it yet.
+  with a run that broke off. It turns the shards of `export-taps` into its own and loads the trunk from a `.splug`
+  artifact, tested on tiny synthetic models only: no drafter of a model of full size has been trained with it yet.
 - `sparkplug-eagle3` replays exported texts with a drafter and counts the drafts that the model would have accepted, at a
   fixed K and at the one that the engine picks (`examples/replay.rs`).
 - `sparkplug-dashboard` says what keeps the server from being faster, and what requests waited for before their first
