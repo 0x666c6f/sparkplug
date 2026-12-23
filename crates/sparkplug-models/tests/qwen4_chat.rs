@@ -4,7 +4,7 @@ mod common;
 
 use common::chat::*;
 use common::dense::same_bits;
-use common::qwen4::{stock, Reference, SEED};
+use common::qwen4::{fp8, Reference, SEED};
 use common::slots::{Options, Seen};
 use sparkplug_core::backend_v3::Elem;
 use sparkplug_core::ids::RecipeId;
@@ -14,7 +14,7 @@ use sparkplug_format::convert::qwen4::Form;
 use sparkplug_format::fixture::qwen4 as fx;
 
 fn speaker() -> Speaker {
-    Speaker::of(stock().as_ref())
+    Speaker::of(fp8().as_ref())
 }
 
 /// A conversation is written as `encoding_qwen4.py` writes it, and every message of the assistant is read
@@ -33,7 +33,7 @@ fn every_special_token_comes_back() {
 /// turn as the reference reads the whole, and each turn goes on from what its slot has read of the ones before.
 #[test]
 fn chats_go_through_the_engine() {
-    let model = Reference::stock(Elem::Bf16);
+    let model = Reference::fp8(Elem::Bf16);
     let slots = model.slots(Options { capacity: 1024, ..Default::default() });
     chats_go_through(&speaker(), &slots, &conversations(ChatFormat::Qwen4)[..4], |text, from| model.scores(text, from), Seen::kept);
 }
@@ -43,7 +43,7 @@ fn chats_go_through_the_engine() {
 /// them again. With the thoughts, it goes on from the last position that is kept.
 #[test]
 fn a_question_without_the_thoughts_before_it_goes_back_to_before_them() {
-    let (s, model) = (speaker(), Reference::stock(Elem::Bf16));
+    let (s, model) = (speaker(), Reference::fp8(Elem::Bf16));
     // Calls, their results and an answer; then another question.
     let chat = &conversations(ChatFormat::Qwen4)[1];
     let turns = s.turns(chat);

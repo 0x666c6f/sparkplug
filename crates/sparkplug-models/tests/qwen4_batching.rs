@@ -47,7 +47,7 @@ fn requests(lengths: &[(usize, u32)]) -> Vec<GenerateRequest> {
 fn one_request_at_a_time_or_four_is_the_reference() {
     let requests = requests(&[(3, 70), (17, 50), (70, 30), (130, 12)]);
     for e in BOTH {
-        let model = Reference::stock(e);
+        let model = Reference::fp8(e);
         for at_a_time in [1, 4] {
             let s = model.slots(options(512, at_a_time));
             let done = s.run_all(requests.clone());
@@ -80,7 +80,7 @@ fn at_the_released_widths_four_requests_are_the_reference_too() {
 fn prompts_are_read_in_passes_beside_slots_that_decode() {
     let requests = requests(&[(12, 80), (133, 20), (9, 50), (75, 30)]);
     for e in BOTH {
-        let model = Reference::stock(e);
+        let model = Reference::fp8(e);
         let s = model.slots(options(10, 4));
         let held = [15, 18, 22].map(|n| s.hold(move |m| m == Moment::Commits(0, n)));
         let mut running = vec![s.submit(requests[0].clone())];
@@ -138,7 +138,7 @@ impl HostDrafter for Drafts {
 fn windows_of_drafts_are_the_reference_in_every_batch() {
     let requests = requests(&[(20, 90), (66, 40), (9, 25), (31, 70)]);
     for e in BOTH {
-        let model = Reference::stock(e);
+        let model = Reference::fp8(e);
         let whole = |r: &GenerateRequest| (r.prompt.clone(), [r.prompt.as_slice(), &model.greedy(&r.prompt, r.max_new_tokens as usize)].concat());
         let texts = Arc::new(requests.iter().map(whole).collect::<HashMap<_, _>>());
         let (windows, accepted) = (Arc::new([const { AtomicUsize::new(0) }; 4]), Arc::new(AtomicUsize::new(0)));
@@ -166,7 +166,7 @@ fn each_request_of_a_batch_is_sampled_as_it_asks() {
     requests[2].logprobs = Some(255);
     requests[3].sampling = SamplingParams { temperature: 1.3, seed: 6, ..drawn };
     requests[3].logprobs = Some(4);
-    let model = Reference::stock(Elem::Bf16);
+    let model = Reference::fp8(Elem::Bf16);
     let s = model.slots(options(512, 4));
     let done = s.run_all(requests.clone());
     check_all(model, "sampled", &requests, &done);

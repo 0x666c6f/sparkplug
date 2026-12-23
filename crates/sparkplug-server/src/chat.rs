@@ -1467,7 +1467,7 @@ impl Shape for Chat {
         body
     }
 
-    /// The role chunk: prefill has produced the first token.
+    /// The role chunk: the first token is there, from the first step behind the prompt.
     fn begin(&mut self, run: &mut Run, i: usize, out: &mut Vec<Bytes>) {
         let role = Json::object([("role", "assistant".into()), ("content", "".into())]);
         out.push(sse(&chunk_json(&run.meta, i, role, None, None)));

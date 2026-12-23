@@ -65,10 +65,10 @@ fn next(r: &GenerateRequest, d: &Done, seed: u32, n: usize) -> Vec<TokenId> {
 fn a_slot_starts_a_new_text_from_nothing() {
     let mut requests = requests(&[(150, 150), (60, 8), (70, 30), (90, 3), (7, 25), (3, 44), (33, 40), (1, 20), (40, 40), (2, 31)]);
     for i in [2, 6, 8] {
-        let answer = Reference::stock(Elem::Bf16).greedy(&requests[i].prompt, 12);
+        let answer = Reference::fp8(Elem::Bf16).greedy(&requests[i].prompt, 12);
         requests[i].stop_token_ids.push(answer[5 + i % 5]);
     }
-    let model = Reference::stock(Elem::Bf16);
+    let model = Reference::fp8(Elem::Bf16);
     let s = model.slots(options(512));
     let done = s.run_all(requests.clone());
     check_all(model, "ten in four slots", &requests, &done);
@@ -84,7 +84,7 @@ fn a_slot_starts_a_new_text_from_nothing() {
 #[test]
 fn the_next_turn_goes_on_from_the_last_checkpoint() {
     for e in BOTH {
-        let model = Reference::stock(e);
+        let model = Reference::fp8(e);
         let s = model.slots(options(512));
         let mut asked = requests(&[(40, 30), (63, 20), (5, 64), (90, 7)]);
         let mut said = s.run_all(asked.clone());
@@ -114,7 +114,7 @@ fn a_text_is_copied_out_of_a_busy_slot() {
     let ask = |seed: u32, n: usize, answer: u32| fixed(&[system.as_slice(), &text(seed, n)].concat(), answer);
     let requests = [ask(21, 8, 70), ask(22, 5, 60), ask(23, 30, 20), ask(24, 1, 9)];
     for e in BOTH {
-        let model = Reference::stock(e);
+        let model = Reference::fp8(e);
         let s = model.slots(options(32));
         let held = s.hold(|m| m == Moment::Commits(0, 160));
         let mut running = vec![s.submit(requests[0].clone())];
@@ -142,7 +142,7 @@ fn a_text_is_copied_out_of_a_busy_slot() {
 #[test]
 fn a_text_goes_back_and_another_way() {
     for e in BOTH {
-        let model = Reference::stock(e);
+        let model = Reference::fp8(e);
         let s = model.slots(options(512));
         let run = |what: &str, r: &GenerateRequest| {
             let d = s.run(r.clone());
@@ -182,7 +182,7 @@ fn a_text_goes_back_and_another_way() {
 fn a_cancelled_text_goes_on_from_its_last_checkpoint() {
     let requests = requests(&[(10, 60), (200, 10), (50, 80), (40, 45)]);
     for e in BOTH {
-        let model = Reference::stock(e);
+        let model = Reference::fp8(e);
         let s = model.slots(options(48));
         let held = [(1, 144), (2, 100)].map(|(request, n)| (request, s.hold(move |m| m == Moment::Commits(request, n))));
         let running = s.submit_all(requests.clone());
@@ -215,7 +215,7 @@ fn a_cancelled_text_goes_on_from_its_last_checkpoint() {
 /// than it went on from.
 #[test]
 fn a_request_uses_the_cache_and_adds_to_it_as_it_asks() {
-    let model = Reference::stock(Elem::Bf16);
+    let model = Reference::fp8(Elem::Bf16);
     let s = model.slots(options(512));
     let stored = fixed(&text(1, 100), 40);
     let with = |cache: CachePolicy| GenerateRequest { cache, ..stored.clone() };
@@ -236,7 +236,7 @@ fn a_request_uses_the_cache_and_adds_to_it_as_it_asks() {
 /// what is left, or begins again, and says the same.
 #[test]
 fn with_room_for_few_checkpoints_every_turn_is_still_right() {
-    let model = Reference::stock(Elem::Bf16);
+    let model = Reference::fp8(Elem::Bf16);
     let s = model.slots(Options { checkpoint_budget: 0, ..options(512) });
     let mut asked = requests(&[(70, 30), (100, 50), (40, 20), (130, 10)]);
     let mut said = s.run_all(asked.clone());
@@ -261,7 +261,7 @@ fn with_room_for_few_checkpoints_every_turn_is_still_right() {
 /// leaves it anywhere goes on from the one before.
 #[test]
 fn a_text_leaves_a_long_one_anywhere() {
-    let model = Reference::stock(Elem::Bf16);
+    let model = Reference::fp8(Elem::Bf16);
     let capacity = 448;
     let s = model.slots(Options { anchor_interval: 64, capacity: capacity as u32, ..options(512) });
     let long = text(1, 420);

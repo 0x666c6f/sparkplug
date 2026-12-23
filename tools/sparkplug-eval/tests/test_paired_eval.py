@@ -667,7 +667,7 @@ class StrangeServerTest(ShortRunTest):
             self.assertEqual(self.go(server, "--compare", "none", "--overwrite"), kit.OK, self.err)
             self.assertEqual((self.whole["target"]["server"], self.whole["label"]), ("5", "5-nemochonk"))
         for told, code, said in (
-            ({"arch": "nemochonk_nano", "recipe": ["w25"]}, kit.USAGE, "`['w25']` is not a stock recipe"),
+            ({"arch": "nemochonk_nano", "recipe": ["w25"]}, kit.USAGE, "`['w25']` is not a judged recipe"),
             (json.dumps({"data": [{"id": "m", "deep": nested(150)}]}).encode(), kit.RUN_FAILED,
              "/v1/models: the reply is no list of models"),
             (b'{"data": 5}', kit.RUN_FAILED, "/v1/models lists no model"),
