@@ -23,6 +23,7 @@
 //! rows, whose drafter KV entries this writes, and the commit row that yields the first draft. The
 //! chained drafts after the first pair the block's own normed output, as today, and use no taps.
 use sparkplug_core::layouts::ExpertGeom;
+use sparkplug_core::weights::LAYER_GLOBAL;
 
 /// Where a tap reads the trunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,9 +120,9 @@ impl Eagle3Arch {
     }
 
     /// The tap points in tap order. A tap on the last layer reads `fin`; any other on layer `l`
-    /// reads block `l + 1`'s mixer input.
+    /// reads block `l + 1`'s mixer input, which is there for taps that [`Self::check_taps`] accepts.
     pub fn tap_points(&self) -> [TapPoint; 3] {
-        self.taps.map(|l| if l + 1 == self.n_layers { TapPoint::Final } else { TapPoint::MixerInput { block: l + 1 } })
+        self.taps.map(|l| if l.checked_add(1) == Some(self.n_layers) { TapPoint::Final } else { TapPoint::MixerInput { block: l.saturating_add(1) } })
     }
 
     /// Query columns of the drafter's attention.
@@ -135,18 +136,84 @@ impl Eagle3Arch {
     }
 
     /// Checks the taps describe what the fusion expects: two mixer-input taps in increasing
-    /// order, then the final hidden state.
+    /// order, then the final hidden state. The engine opens an artifact by the same rule.
     pub fn check_taps(&self) -> Result<(), String> {
-        match self.tap_points() {
-            [TapPoint::MixerInput { block: a }, TapPoint::MixerInput { block: b }, TapPoint::Final] if a < b => Ok(()),
-            p => Err(format!("taps {:?} → {p:?}: need two mixer-input taps in order, then the final layer", self.taps)),
+        let [a, b, last] = self.taps;
+        if a < b && b < last && last.checked_add(1) == Some(self.n_layers) {
+            return Ok(());
         }
+        Err(format!("taps {:?} of a trunk of {} layers: need two mixer-input taps in order, then the final layer", self.taps, self.n_layers))
+    }
+
+    /// Checks that a drafter can have these dimensions: none is zero or more than a tensor's shape holds, the
+    /// weights they make fit in memory as FP32, so that no size or offset computed from them overflows, and
+    /// what the norms and the clamp divide by is a positive number. The taps are left to
+    /// [`Self::check_taps`]: a plain drafter has none.
+    pub fn check(&self) -> Result<(), String> {
+        let ExpertGeom { n_mid, k_lat } = self.expert;
+        let dims = [
+            ("d_model", self.d_model),
+            ("vocab", self.vocab),
+            ("heads", self.heads),
+            ("head_dim", self.head_dim),
+            ("idx_heads", self.idx_heads),
+            ("idx_dim", self.idx_dim),
+            ("experts", self.experts),
+            ("expert.n_mid", n_mid),
+            ("expert.k_lat", k_lat),
+            ("shared_hidden", self.shared_hidden),
+            ("top_k", self.top_k),
+            ("idx_topk", self.idx_topk),
+        ];
+        if let Some((name, n)) = dims.into_iter().find(|&(_, n)| n == 0 || u32::try_from(n).is_err()) {
+            return Err(format!("{name} is {n}"));
+        }
+        if self.n_layers == 0 || self.n_layers == LAYER_GLOBAL {
+            return Err(format!("n_layers is {}", self.n_layers));
+        }
+        if self.top_k > self.experts {
+            return Err(format!("top_k is {} of {} experts", self.top_k, self.experts));
+        }
+        for (name, x) in [("eps", self.eps), ("routed_scale", self.routed_scale), ("clamp", self.clamp)] {
+            if !(x.is_finite() && x > 0.0) {
+                return Err(format!("{name} is {x}"));
+            }
+        }
+        let [d, vocab, heads, head, idx_heads, idx, experts, mid, lat, shared, ..] = dims.map(|(_, n)| n as u128);
+        let (qkv, idx_q) = ((heads + 2) * head, idx_heads * idx);
+        // Embedding and head, `eagle` and `fc_3tap`, attention, the indexer, the MoE around the experts, norms.
+        let block = d * (2 * vocab + 5 * d + 2 * qkv + idx_q + idx_heads + idx + experts + 2 * lat + 2 * shared + 8);
+        let weights = block + 2 * experts * mid * lat;
+        if qkv.max(idx_q) > u32::MAX.into() || 4 * weights > isize::MAX as u128 {
+            return Err(format!("{weights} weights, {qkv} rows of queries, keys and values and {idx_q} of the indexer's queries: {self:?}"));
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use sparkplug_format::fixture::Rng;
+
     use super::*;
+    use crate::inventory::hf_tensors;
+    use crate::splug::{plan, Precision};
+
+    type Dim = fn(&mut Eagle3Arch) -> &mut usize;
+    const DIMS: [(&str, Dim); 12] = [
+        ("d_model", |a| &mut a.d_model),
+        ("vocab", |a| &mut a.vocab),
+        ("heads", |a| &mut a.heads),
+        ("head_dim", |a| &mut a.head_dim),
+        ("idx_heads", |a| &mut a.idx_heads),
+        ("idx_dim", |a| &mut a.idx_dim),
+        ("idx_topk", |a| &mut a.idx_topk),
+        ("experts", |a| &mut a.experts),
+        ("top_k", |a| &mut a.top_k),
+        ("expert.n_mid", |a| &mut a.expert.n_mid),
+        ("expert.k_lat", |a| &mut a.expert.k_lat),
+        ("shared_hidden", |a| &mut a.shared_hidden),
+    ];
 
     #[test]
     fn v7_taps_read_blocks_3_and_21_and_the_final_hidden() {
@@ -160,5 +227,72 @@ mod tests {
         assert!(bad.check_taps().is_err());
         bad.taps = [2, 20, 38];
         assert!(bad.check_taps().is_err());
+    }
+
+    /// An artifact with other taps does not open in the engine (`hybrid.rs` `TapPlan`).
+    #[test]
+    fn taps_are_layers_of_the_trunk_in_order_and_the_last_of_them() {
+        let with = |taps| Eagle3Arch { taps, ..Eagle3Arch::tiny() }.check_taps();
+        for taps in [[0, 1, 5], [1, 3, 5], [3, 4, 5]] {
+            assert_eq!(with(taps), Ok(()), "{taps:?}");
+        }
+        for taps in [[3, 1, 5], [1, 1, 5], [0, 5, 5], [0, 2, 4], [1, 6, 5], [1, 9, 5], [1, 3, 6], [1, u16::MAX, 5], [1, 3, u16::MAX], [0; 3]] {
+            let why = with(taps).expect_err(&format!("{taps:?}"));
+            assert!(why.contains("two mixer-input taps in order, then the final layer"), "{taps:?}: {why}");
+        }
+    }
+
+    #[test]
+    fn dimensions_that_no_drafter_can_have_are_refused() {
+        for a in [Eagle3Arch::nemochonk_nano(), Eagle3Arch::tiny()] {
+            assert_eq!(a.check(), Ok(()));
+            // A plain drafter has no taps, and one with the full head no shortlist.
+            assert_eq!(Eagle3Arch { taps: [0; 3], shortlist: 0, ..a }.check(), Ok(()));
+        }
+        let why = |change: &dyn Fn(&mut Eagle3Arch)| {
+            let mut a = Eagle3Arch::tiny();
+            change(&mut a);
+            a.check().unwrap_err()
+        };
+        for (name, dim) in DIMS {
+            for n in [0, 1 << 32, usize::MAX] {
+                assert_eq!(why(&|a| *dim(a) = n), format!("{name} is {n}"));
+            }
+        }
+        for n in [0, u16::MAX] {
+            assert_eq!(why(&|a| a.n_layers = n), format!("n_layers is {n}"));
+        }
+        assert_eq!(why(&|a| a.top_k = a.experts + 1), "top_k is 9 of 8 experts");
+        for x in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(why(&|a| a.eps = x), format!("eps is {x}"));
+            assert_eq!(why(&|a| a.routed_scale = x), format!("routed_scale is {x}"));
+            assert_eq!(why(&|a| a.clamp = x), format!("clamp is {x}"));
+        }
+        // Each in its bounds, and together too much: rows for a shape, and weights for the memory.
+        assert!(why(&|a| a.head_dim = 1 << 31).contains(" 8589934592 rows of queries, keys and values"));
+        assert!(why(&|a| a.d_model = 1 << 31).contains(" weights, 128 rows of queries, keys and values"));
+    }
+
+    /// An overflow is a panic in a test.
+    #[test]
+    fn dimensions_that_pass_have_sizes() {
+        let some = [1, 7, 32, 1 << 10, 1 << 16, 1 << 24, 1 << 31, u32::MAX as usize];
+        let (mut rng, mut passed) = (Rng::new(1), 0);
+        for _ in 0..50_000 {
+            let mut a = Eagle3Arch::tiny();
+            for (_, dim) in DIMS {
+                *dim(&mut a) = some[rng.next_u64() as usize % some.len()];
+            }
+            if a.check().is_err() {
+                continue;
+            }
+            passed += 1;
+            for t in plan(&a, Precision::Production) {
+                let shape: Vec<usize> = t.desc(a.mtp_layer()).dims().iter().map(|&n| n as usize).collect();
+                assert_eq!(shape, t.shape, "{} of {a:?}", t.name);
+            }
+            assert!(hf_tensors(&a).iter().map(|t| t.bytes()).sum::<u64>() > 0);
+        }
+        assert!(passed > 1_000, "{passed}");
     }
 }

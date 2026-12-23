@@ -119,13 +119,13 @@ pub fn sha256_file(path: &Path) -> std::io::Result<[u8; 32]> {
     let mut s = Sha256::new();
     let mut buf = vec![0u8; 8 << 20];
     loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
+        match f.read(&mut buf) {
+            Ok(0) => return Ok(s.finalize()),
+            Ok(n) => s.update(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => (),
+            Err(e) => return Err(e),
         }
-        s.update(&buf[..n]);
     }
-    Ok(s.finalize())
 }
 
 pub fn hex(d: &[u8]) -> String {

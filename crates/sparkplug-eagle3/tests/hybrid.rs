@@ -33,8 +33,11 @@ fn arch(s: &MemStore) -> HybridArch {
 #[test]
 fn the_pair_is_validated_at_open_and_again_at_bind() {
     let bad = |p: Parts, role: &str| {
-        let error = HybridArch::from_store(&store(&p), Routing::unpruned()).unwrap_err();
+        let s = store(&p);
+        let error = HybridArch::from_store(&s, Routing::unpruned()).unwrap_err();
         assert!(error.to_string().contains(role), "{error}");
+        // What the engine does not run, the reference does not draft with.
+        assert!(load(&s, &fixture::tiny()).is_err(), "the loader has nothing against it: {error}");
     };
     let p = base();
     let graft = |t| p.clone().with_three_taps(TensorFormat::RawBf16, t);

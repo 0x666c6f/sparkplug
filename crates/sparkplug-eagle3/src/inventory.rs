@@ -31,6 +31,7 @@ use sparkplug_core::numerics::{bf16_slice_to_f32, f32_slice};
 use sparkplug_format::{finite, FormatError};
 
 use crate::arch::Eagle3Arch;
+use crate::sha256::Sha256;
 
 pub const HF_REPO: &str = "andginja/Mistral-5-Nano-95B-A7B-EAGLE3-3Tap";
 pub const HF_REVISION: &str = "5d434e0318b4f472a320b29fa1c497232aeb57e4";
@@ -295,8 +296,8 @@ pub fn parse_header(json: &[u8]) -> Result<Header, HfError> {
         let bad = || HfError::Header(format!("malformed entry {name}"));
         let dtype = t["dtype"].as_str().ok_or_else(bad)?.to_string();
         let shape = t["shape"].as_array().ok_or_else(bad)?.iter().map(|x| x.as_u64().map(|v| v as usize).ok_or_else(bad)).collect::<Result<Vec<_>, _>>()?;
-        let o = t["data_offsets"].as_array().ok_or_else(bad)?;
-        let (b, e) = (o.first().and_then(|x| x.as_u64()).ok_or_else(bad)?, o.get(1).and_then(|x| x.as_u64()).ok_or_else(bad)?);
+        let offsets = t["data_offsets"].as_array().ok_or_else(bad)?.iter().map(|x| x.as_u64().ok_or_else(bad)).collect::<Result<Vec<_>, _>>()?;
+        let [b, e] = offsets[..] else { return Err(bad()) };
         entries.push((name.clone(), dtype, shape, b, e));
     }
     entries.sort_by_key(|e| (e.3, e.4));
@@ -430,6 +431,8 @@ pub struct QscaleCheck {
     pub online: usize,
     pub weights: usize,
     pub on_grid: usize,
+    /// Of the scales that are powers of two, the smallest and the largest exponent; the other way round if
+    /// there are none.
     pub min_exp: i32,
     pub max_exp: i32,
 }
@@ -469,6 +472,7 @@ pub fn check_qscale(name: &str, w: &[f32], qscale: &[f32]) -> QscaleCheck {
 pub struct HfOverlay {
     file: File,
     path: PathBuf,
+    bytes: u64,
     data_start: u64,
     header: Header,
     kind: DrafterKind,
@@ -504,7 +508,7 @@ impl HfOverlay {
         }
         training_meta(&header).check(kind)?;
         let published = is_published_layout(a, &header, kind);
-        Ok(HfOverlay { file, path: path.to_path_buf(), data_start: 8 + n, header, kind, published })
+        Ok(HfOverlay { file, path: path.to_path_buf(), bytes: len, data_start: 8 + n, header, kind, published })
     }
 
     pub fn header(&self) -> &Header {
@@ -513,6 +517,11 @@ impl HfOverlay {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The file's length.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
     }
 
     pub fn kind(&self) -> DrafterKind {
@@ -528,9 +537,19 @@ impl HfOverlay {
         training_meta(&self.header)
     }
 
-    /// The file's SHA-256 (reads the whole file).
+    /// The file's SHA-256 (reads the whole file): of the one that is open and that the tensors come from,
+    /// whatever has its name by now.
     pub fn sha256(&self) -> Result<[u8; 32], HfError> {
-        crate::sha256::sha256_file(&self.path).map_err(|e| HfError::Io(format!("{}: {e}", self.path.display())))
+        let mut digest = Sha256::new();
+        let mut buf = vec![0u8; 8 << 20];
+        let mut at = 0;
+        while at < self.bytes {
+            let n = (self.bytes - at).min(buf.len() as u64) as usize;
+            self.file.read_exact_at(&mut buf[..n], at).map_err(|e| HfError::Io(format!("{}: {e}", self.path.display())))?;
+            digest.update(&buf[..n]);
+            at += n as u64;
+        }
+        Ok(digest.finalize())
     }
 
     /// A tensor's raw bytes.
@@ -647,6 +666,14 @@ mod tests {
         let mut o = obj.clone();
         o["mtp_norm_h.weight"]["data_offsets"] = serde_json::json!([0, 128]);
         assert!(check_header(&a, &parse(&o)).is_err());
+        // A range is two numbers.
+        let [begin, end] = [0, 1].map(|i| obj["mtp_norm_h.weight"]["data_offsets"][i].clone());
+        for range in [serde_json::json!([begin]), serde_json::json!([begin, end, end]), serde_json::json!([begin, "end"]), serde_json::json!(null)] {
+            let mut o = obj.clone();
+            o["mtp_norm_h.weight"]["data_offsets"] = range;
+            let why = parse_header(&serde_json::to_vec(&o).unwrap()).unwrap_err();
+            assert_eq!(why, HfError::Header("malformed entry mtp_norm_h.weight".into()));
+        }
         // Another serializer's order is valid SafeTensors: accepted, but not the published layout.
         let mut o = obj.clone();
         let mut off = 0u64;

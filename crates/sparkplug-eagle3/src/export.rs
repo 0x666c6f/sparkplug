@@ -10,7 +10,8 @@
 //!
 //! Clear bits mean raw taps and BF16 logits respectively. Each sequence is a u32 length L,
 //! u32 token IDs `[L]`, BF16 taps `[L, 3, d]`, u32 teacher IDs `[L, K]` and teacher logits `[L, K]`.
-//! Arrays are row-major. The logits on row i predict the token following input i.
+//! Arrays are row-major. The logits on row i predict the token following input i. Tap values are finite: a
+//! row with one that is not would be in the context of every row behind it.
 
 mod capture;
 pub use capture::{capture_sequence, extract_top_k_logits, TapPrefillProvider, TapRowSink};
@@ -19,6 +20,7 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
+use sparkplug_core::numerics::bf16_to_f32;
 use tempfile::NamedTempFile;
 
 const MAGIC: &[u8; 8] = b"SPK3TAPS";
@@ -44,8 +46,8 @@ pub struct TapConfig {
     pub logit_dtype: LogitDtype,
 }
 
-fn invalid(message: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
 impl TapConfig {
@@ -66,6 +68,13 @@ impl TapConfig {
 
     fn row_bytes(self) -> u64 {
         4 + 2 * self.tap_width() + 6 * u64::from(self.top_k)
+    }
+
+    /// Refuses BF16 taps, the rows from `first` on, if one of them is an infinity or a NaN.
+    fn check_finite(self, first: usize, taps: &[u16]) -> io::Result<()> {
+        let Some(i) = taps.iter().position(|t| t & 0x7F80 == 0x7F80) else { return Ok(()) };
+        let tap = i / self.hidden_size as usize;
+        Err(invalid(format!("row {}: the tap of layer {} holds {}, and taps are finite", first + tap / 3, self.layers[tap % 3], bf16_to_f32(taps[i]))))
     }
 }
 
@@ -160,6 +169,7 @@ impl TapSequence {
         if self.token_ids.iter().chain(&self.top_k_ids).any(|&id| id >= c.vocab_size) {
             return Err(invalid("token ID outside vocabulary"));
         }
+        c.check_finite(0, &self.taps)?;
         Ok(len)
     }
 }
@@ -188,6 +198,11 @@ impl TapShardWriter {
 
     pub fn write_sequence(&mut self, seq: &TapSequence) -> io::Result<()> {
         let len = seq.validate(self.header.config)?;
+        self.append(seq, len)
+    }
+
+    /// Writes a sequence that has been validated, of `len` tokens.
+    fn append(&mut self, seq: &TapSequence, len: u32) -> io::Result<()> {
         let mut next = self.header;
         next.total_tokens = next.total_tokens.checked_add(len.into()).ok_or_else(|| invalid("token count overflow"))?;
         next.num_sequences += 1;
@@ -226,6 +241,8 @@ pub struct TapShardReader {
     header: TapShardHeader,
     remaining_sequences: u64,
     remaining_tokens: u64,
+    /// A sequence could not be read, and where the next one begins is not known.
+    lost: bool,
 }
 
 // Every unread sequence must still fit a nonzero u32 length.
@@ -254,14 +271,24 @@ impl TapShardReader {
         if header.file_bytes()? != input.get_ref().metadata()?.len() {
             return Err(invalid("SPK3TAPS file size does not match header"));
         }
-        Ok(Self { input, header, remaining_sequences: header.num_sequences, remaining_tokens: header.total_tokens })
+        Ok(Self { input, header, remaining_sequences: header.num_sequences, remaining_tokens: header.total_tokens, lost: false })
     }
 
     pub fn header(&self) -> &TapShardHeader {
         &self.header
     }
 
+    /// The next sequence, or `None` behind the last. An error is the end of the shard: every later call fails.
     pub fn read_sequence(&mut self) -> io::Result<Option<TapSequence>> {
+        if self.lost {
+            return Err(invalid("an earlier SPK3TAPS sequence could not be read"));
+        }
+        let next = self.next_sequence();
+        self.lost = next.is_err();
+        next
+    }
+
+    fn next_sequence(&mut self) -> io::Result<Option<TapSequence>> {
         if self.remaining_sequences == 0 {
             return Ok(None);
         }
@@ -313,6 +340,8 @@ impl RotatingTapShardWriter {
     }
 
     pub fn write_sequence(&mut self, seq: &TapSequence) -> io::Result<()> {
+        // First, so that a sequence that is refused does not begin a shard.
+        let len = seq.validate(self.config)?;
         let writer = match &mut self.current {
             Some(writer) => writer,
             slot => {
@@ -321,7 +350,7 @@ impl RotatingTapShardWriter {
                 slot.insert(TapShardWriter::create(path, self.config)?)
             }
         };
-        writer.write_sequence(seq)?;
+        writer.append(seq, len)?;
         if writer.header.total_tokens >= self.shard_tokens {
             self.close_shard()?;
         }

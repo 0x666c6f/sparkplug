@@ -59,6 +59,8 @@ pub fn capture_sequence(provider: &mut dyn TapPrefillProvider, token_ids: Vec<u3
         if rows >= seq.token_ids.len() || raw.len() as u64 != config.tap_width() || logits.len() != config.vocab_size as usize {
             return Err(invalid("wrong prefill row count or tap/logit dimensions"));
         }
+        // As the trunk left them: the norm makes a NaN of an infinity, and zeros of all that is beside it.
+        config.check_finite(rows, raw)?;
         if config.unit_rms {
             for tap in raw.chunks_exact(config.hidden_size as usize) {
                 let x: Vec<_> = tap.iter().copied().map(bf16_to_f32).collect();

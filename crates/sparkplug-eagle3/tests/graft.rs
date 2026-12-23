@@ -59,6 +59,10 @@ fn store(p: &Path) -> MemStore {
     MemStore::open(p).unwrap()
 }
 
+fn hf_shape(a: &Eagle3Arch, name: &str) -> Vec<usize> {
+    sparkplug_eagle3::inventory::hf_tensors(a).into_iter().find(|t| t.name == name).unwrap().shape
+}
+
 fn mat_int4(w: &[f32], n: usize, k: usize) -> Mat {
     Mat::Group(int4_decode(&int4::pack(&int4::quantize(w, n, k)), n, k))
 }
@@ -174,7 +178,8 @@ fn a_3tap_graft_is_the_drafter_through_the_converter_s_quantizers() {
     assert_eq!(std::fs::metadata(&out).unwrap().len(), r.plan.file_bytes);
     assert!(r.verify.is_some());
     // The file's identity and training record are what the provenance says.
-    assert_eq!(r.plan.drafter.sha256, sparkplug_eagle3::sha256::sha256(&std::fs::read(&file).unwrap()));
+    let of_file = std::fs::read(&file).unwrap();
+    assert_eq!((r.plan.drafter.bytes, r.plan.drafter.sha256), (of_file.len() as u64, sparkplug_eagle3::sha256::sha256(&of_file)));
     assert!(r.plan.drafter.published.is_none() && r.plan.drafter.published_layout);
     assert_eq!(r.plan.drafter.meta.method, "eagle3_v7_3tap_hass_onpolicy");
     assert!(r.plan.qscales.iter().all(|q| q.exact()), "{:?}", r.plan.qscales);
@@ -356,9 +361,8 @@ fn drafters_that_do_not_fit_are_refused_and_nothing_is_left_behind() {
     assert!(!out.exists());
 }
 
-/// The tiny fixture's artifact as the converter writes it, and its checkpoint.
 /// Scales that are not those of the weights halve them or worse, and a NaN is an ordinary number once
-/// it is an INT4 code. Neither is grafted.
+/// it is an INT4 code. Neither is grafted, nor does a dry run have it that they would be.
 #[test]
 fn stale_scales_and_weights_that_are_not_finite_are_refused() {
     let f = Files::new();
@@ -367,18 +371,28 @@ fn stale_scales_and_weights_that_are_not_finite_are_refused() {
     let out = f.path("out.splug");
     for kind in [DrafterKind::Plain, DrafterKind::ThreeTap] {
         let m = fixture::drafter(&a, kind, 22);
-        let run = |m: &HashMap<String, Vec<f32>>| {
+        let of = |m: &HashMap<String, Vec<f32>>| {
             let taps = (kind == DrafterKind::ThreeTap).then_some([1, 3, 5]);
-            graft(&GraftOptions { taps, ..opts(&base, &f.drafter(&a, kind, m, "d.safetensors"), &out) })
+            GraftOptions { taps, ..opts(&base, &f.drafter(&a, kind, m, "d.safetensors"), &out) }
         };
+        let run = |m: &HashMap<String, Vec<f32>>| graft(&of(m));
         let refusal = |m: &HashMap<String, Vec<f32>>| match run(m) {
-            Err(GraftError::Mismatch(why)) => why,
+            Err(GraftError::Mismatch(why)) => {
+                assert_eq!(dry_run(&of(m)).map(|plan| plan.file_bytes), Err(GraftError::Mismatch(why.clone())), "{kind:?}: a dry run");
+                why
+            }
             other => panic!("{kind:?}: {:?}", other.map(|r| r.plan.file_bytes)),
         };
         let mut stale = m.clone();
         stale.iter_mut().filter(|(n, _)| n.ends_with(".qscale_weight")).for_each(|(_, s)| s.iter_mut().for_each(|x| *x /= 64.0));
         let why = refusal(&stale);
         assert!(why.contains("does not fit its weights"), "{why}");
+        for name in m.keys().filter(|name| name.ends_with(".qscale_weight")) {
+            let mut bad = m.clone();
+            bad.get_mut(name).unwrap()[3] = 0.3;
+            let why = refusal(&bad);
+            assert!(why.contains("power of two"), "{name}: {why}");
+        }
         for name in m.keys() {
             let mut bad = m.clone();
             *bad.get_mut(name).unwrap().last_mut().unwrap() = f32::NAN;
@@ -388,6 +402,36 @@ fn stale_scales_and_weights_that_are_not_finite_are_refused() {
         assert!(!out.exists());
         run(&m).unwrap();
         std::fs::remove_file(&out).unwrap();
+    }
+}
+
+/// The exporter gives a group of zeros the scale 0. Such a drafter is grafted, and its zeros stay zeros.
+#[test]
+fn a_drafter_with_a_dead_row_is_grafted() {
+    let f = Files::new();
+    let a = a();
+    let base = f.base(&a, ArchId::TINY_FIXTURE, 23);
+    let mut m = fixture::drafter(&a, DrafterKind::ThreeTap, 24);
+    // A row of each matrix that has scales.
+    for name in m.keys().filter(|name| name.ends_with(".qscale_weight")).cloned().collect::<Vec<_>>() {
+        let weight = name.replace(".qscale_weight", ".weight");
+        let k = hf_shape(&a, &weight)[1];
+        m.get_mut(&weight).unwrap()[3 * k..4 * k].fill(0.0);
+        m.get_mut(&name).unwrap()[3 * k / 32..4 * k / 32].fill(0.0);
+    }
+    let out = f.path("out.splug");
+    let o = opts(&base, &f.drafter(&a, DrafterKind::ThreeTap, &m, "d.safetensors"), &out);
+    let plan = dry_run(&o).unwrap();
+    assert!(plan.qscales.iter().all(|q| q.zero > 0 && q.reference == q.scales), "{:?}", plan.qscales);
+    graft(&o).unwrap();
+    let w = load(&store(&out), &Eagle3Arch { taps: [1, 3, 5], ..a.clone() }).unwrap();
+    let x = vec![1.0; a.dsa_q().max(2 * a.d_model)];
+    for (name, mat) in
+        [("qkv", &w.block.qkv), ("o_proj", &w.block.o_proj), ("eagle", &w.block.eagle), ("shared.w1", &w.block.shared_w1), ("shared.w2", &w.block.shared_w2)]
+    {
+        let y = mat.matvec(&x[..mat.k()]);
+        assert_eq!(y[3], 0.0, "{name}");
+        assert!(y[..3].iter().all(|y| *y != 0.0), "{name}: {:?}", &y[..4]);
     }
 }
 
@@ -413,6 +457,7 @@ fn a_graft_that_does_not_verify_replaces_nothing() {
     assert!(left.is_empty(), "{left:?}");
 }
 
+/// The tiny fixture's artifact as the converter writes it, and its checkpoint.
 fn tiny_fixture(dir: &Path, recipe: RecipeId) -> (sparkplug_format::fixture::TinyPaths, PathBuf) {
     let (paths, r) = sparkplug_format::fixture::build_artifact(dir, 7, recipe).unwrap();
     (paths, r.output)
@@ -434,6 +479,68 @@ fn the_base_s_architecture_is_what_the_engine_reads() {
     assert_eq!((a.eps, a.clamp, a.routed_scale, a.top_k as u32, a.experts as u32), (e.eps, e.clamp, e.routed_scale, e.top_k, e.experts));
     assert_eq!(a.taps, [0; 3], "no default taps off NemoChonk-Nano");
     assert_eq!(sparkplug_eagle3::graft::default_taps(ArchId::NEMOCHONK_NANO, 40), Some([2, 20, 39]));
+}
+
+/// What a base says of itself is read before anything is checked against it, so any of it can be wrong.
+#[test]
+fn a_base_whose_dimensions_are_none_is_refused() {
+    use sparkplug_format::fixture::parts::Parts;
+    use sparkplug_format::tables::SectionKind;
+    let whole = Parts::of(&fixture::base_artifact(&a(), ArchId::TINY_FIXTURE, 51)).unwrap();
+    let read = |p: &Parts| {
+        let s = MemStore::from_bytes(&p.seal().unwrap()).unwrap();
+        arch_of(s.artifact(), s.metadata(MetaKind::Params).unwrap())
+    };
+    assert_eq!(read(&whole), Ok(Eagle3Arch { taps: [0; 3], ..a() }));
+    let refused = |p: &Parts, what: &str| match read(p) {
+        Err(GraftError::Mismatch(why)) => why,
+        other => panic!("{what}: {other:?}"),
+    };
+    // Tensors whose shapes the dimensions are taken from.
+    for name in ["mtp.norms", "mtp.moe.experts", "mtp.moe.shared.w1", "mtp.draft_head"] {
+        for rank in [0, 1] {
+            let mut p = whole.clone();
+            p.tensor(name).0.rank = rank;
+            let why = refused(&p, name);
+            assert!(why.contains(name), "{name} of rank {rank}: {why}");
+        }
+    }
+    // A width that no product holds, nothing at all, more experts to a token than there are, and norms of nothing.
+    for (key, value) in [
+        ("/head_dim", serde_json::json!(1u64 << 62)),
+        ("/n_heads", serde_json::json!(u64::MAX)),
+        ("/dsa/topk", serde_json::json!(0)),
+        ("/dsa/n_heads", serde_json::json!(0)),
+        ("/moe/num_experts_per_tok", serde_json::json!(0)),
+        ("/moe/num_experts_per_tok", serde_json::json!(a().experts + 1)),
+        ("/moe/routed_scale", serde_json::json!(1e300)),
+        ("/norm_eps", serde_json::json!(-1e-5)),
+        ("/squared_relu_tanh_clamp_scale", serde_json::json!(0.0)),
+    ] {
+        let mut p = whole.clone();
+        let params = p.meta.iter_mut().find(|m| m.0 == SectionKind::MetaParams).unwrap();
+        let mut v: serde_json::Value = serde_json::from_slice(&params.1).unwrap();
+        *v.pointer_mut(key).unwrap() = value.clone();
+        params.1 = serde_json::to_vec(&v).unwrap();
+        refused(&p, &format!("{key} = {value}"));
+    }
+}
+
+/// A trainer that has a better drafter puts it in the place of the last one, whoever is reading that.
+#[test]
+fn a_drafter_file_is_identified_by_what_was_read_of_it() {
+    use sparkplug_eagle3::inventory::HfOverlay;
+    use sparkplug_eagle3::sha256::sha256_file;
+    let f = Files::new();
+    let a = a();
+    let write = |seed, name: &str| f.drafter(&a, DrafterKind::Plain, &fixture::drafter(&a, DrafterKind::Plain, seed), name);
+    let (path, next) = (write(1, "best.safetensors"), write(2, "next.safetensors"));
+    let (sha256, opened) = (sha256_file(&path).unwrap(), HfOverlay::open(&path, &a).unwrap());
+    let gate = opened.read_bytes("mtp_layers.0.gate.weight").unwrap();
+    std::fs::rename(next, &path).unwrap();
+    assert_ne!(sha256_file(&path).unwrap(), sha256);
+    assert_eq!(opened.read_bytes("mtp_layers.0.gate.weight").unwrap(), gate);
+    assert_eq!(opened.sha256().unwrap(), sha256);
 }
 
 /// The checkpoint with the drafter's tensors in place of its own (those it has: it holds no

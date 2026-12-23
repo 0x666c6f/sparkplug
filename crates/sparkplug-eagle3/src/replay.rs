@@ -5,16 +5,24 @@
 //! if it is the token that the trunk gives at its position, be it the likeliest or drawn with the request's
 //! seed: the token that the text has there. So [`replay`] drafts behind every row of the text with the
 //! engine's drafter ([`crate::forward`]), and [`walk`] takes the steps that the engine would have taken with
-//! any number of drafts. `tests/engine.rs` compares them with those it does take.
+//! any number of drafts to a window, [`walk_priced`] those that it takes if it picks the number itself, as it
+//! does unless told otherwise. `tests/engine.rs` compares them with those it does take.
 //!
 //! One export serves every drafter of its trunk: the plain MTP head, which reads the last tap alone, and
 //! 3-tap drafters in any format. They are all judged by the same text, so [`Walk::gain`] compares them block
 //! by block of it and knows its own error.
 use rayon::prelude::*;
+use sparkplug_core::arch::Drafter;
+use sparkplug_core::backend::{SPK_FULL_K_ENTRIES, SPK_STEP_ROWS};
+use sparkplug_core::engine::batch::{plan_steps, StepClass, StepEntry};
+use sparkplug_core::engine::k::{KRule, Need, MAX_DRAFTS};
+use sparkplug_core::engine::window::Drafting;
+use sparkplug_core::engine::StepCosts;
+use sparkplug_core::ids::RequestId;
 use sparkplug_core::numerics::bf16_to_f32;
 
 use crate::export::{TapConfig, TapSequence};
-use crate::forward::{chain, enter, trunk_hidden, DrafterWeights, Entered, KvRow, Taps, TrunkRow};
+use crate::forward::{argmax, chain, enter, trunk_hidden, DrafterWeights, Entered, KvRow, Taps, TrunkRow};
 use crate::splug::DrafterError;
 
 /// The candidates of the draft head that are told apart, as `sparkplug-spec`'s census does.
@@ -32,6 +40,8 @@ pub struct Replay {
     /// draft head each token was, up to the first that was not the draft. 1 is the draft itself, and 0 none
     /// of the first [`RANKS`].
     windows: Vec<Vec<u8>>,
+    /// Rows that the drafter had no numbers for ([`Replay::not_finite`]).
+    not_finite: usize,
 }
 
 /// Whether a shard has what the drafter reads: the taps of its trunk, as the trunk left them.
@@ -49,7 +59,7 @@ pub fn check(w: &DrafterWeights, shard: &TapConfig) -> Result<(), DrafterError> 
     }
     let (reads, fits) = match w.fc_3tap {
         Some(_) => (format!("{:?}", a.taps), shard.layers == a.taps),
-        None => (format!("the last one, {}", a.n_layers - 1), shard.layers[2] + 1 == a.n_layers),
+        None => (format!("the last one of {}", a.n_layers), shard.layers[2].checked_add(1) == Some(a.n_layers)),
     };
     if !fits {
         return Err(DrafterError::Taps(format!("the shard has layers {:?}, the drafter reads {reads}", shard.layers)));
@@ -68,12 +78,16 @@ pub fn greedy_prompt(seq: &TapSequence) -> Option<usize> {
     (own > 0).then(|| n - own)
 }
 
-/// Which candidate of the draft head `token` is, by these logits. Of two that score alike the first is
-/// ahead, as in the head's argmax.
+/// Which candidate of the draft head `token` is, by these logits: 1 if and only if it is the draft, the head's
+/// argmax. Of two that score alike the first is ahead, and one without a score is none.
 fn rank(head_ids: Option<&[u32]>, logits: &[f32], token: u32) -> u8 {
     let Some(row) = head_ids.map_or(Some(token as usize), |ids| ids.iter().position(|&id| id == token)) else { return 0 };
-    let ahead = logits.iter().enumerate().filter(|&(i, l)| *l > logits[row] || (*l == logits[row] && i < row)).count();
-    if ahead < RANKS {
+    let draft = argmax(logits);
+    if row == draft {
+        return 1;
+    }
+    let ahead = logits.iter().enumerate().filter(|&(i, l)| i == draft || *l > logits[row] || (*l == logits[row] && i < row)).count();
+    if ahead < RANKS && !logits[row].is_nan() {
         ahead as u8 + 1
     } else {
         0
@@ -84,7 +98,7 @@ fn rank(head_ids: Option<&[u32]>, logits: &[f32], token: u32) -> u8 {
 /// `prompt` tokens are the prompt and the model wrote the others.
 pub fn replay(w: &DrafterWeights, shard: &TapConfig, seq: &TapSequence, prompt: usize, k: usize) -> Result<Replay, DrafterError> {
     check(w, shard)?;
-    seq.validate(*shard).map_err(|e| DrafterError::Shape(e.to_string()))?;
+    seq.validate(*shard).map_err(|e| DrafterError::Format(e.to_string()))?;
     let (ids, d) = (&seq.token_ids, w.arch.d_model);
     if prompt == 0 || prompt > ids.len() {
         return Err(DrafterError::Shape(format!("a prompt of {prompt} tokens in a text of {}", ids.len())));
@@ -100,21 +114,22 @@ pub fn replay(w: &DrafterWeights, shard: &TapConfig, seq: &TapSequence, prompt: 
         })
         .collect();
     let context: Vec<&KvRow> = rows.iter().map(|r| &r.kv).collect();
-    let windows = (prompt - 1..rows.len())
+    let (windows, finite): (Vec<Vec<u8>>, Vec<bool>) = (prompt - 1..rows.len())
         .into_par_iter()
         .map(|p| {
-            let mut ranks = vec![];
+            let (mut ranks, mut finite) = (vec![], true);
             // The engine never drafts the last token that it may emit: the trunk gives that one anyway.
             for (&token, out) in ids[p + 2..ids.len() - 1].iter().take(k).zip(chain(w, &rows[p], &context[..=p])) {
+                finite &= out.logits.iter().all(|l| l.is_finite());
                 ranks.push(rank(w.head_ids.as_deref(), &out.logits, token));
                 if ranks.last() != Some(&1) {
                     break;
                 }
             }
-            ranks
+            (ranks, finite)
         })
-        .collect();
-    Ok(Replay { k, windows })
+        .unzip();
+    Ok(Replay { k, windows, not_finite: finite.into_iter().filter(|f| !f).count() })
 }
 
 /// How many drafts of a window hold.
@@ -129,10 +144,21 @@ impl Replay {
         self.windows.len()
     }
 
+    /// Of those tokens, the ones behind which the draft head scored a candidate with an infinity or a NaN.
+    /// The engine takes such a drafter as it is and rejects its drafts, so its walks are right. But they are
+    /// of weights that overflow, and not of what was trained.
+    pub fn not_finite(&self) -> usize {
+        self.not_finite
+    }
+
+    fn covers(&self, k: usize) {
+        assert!(k <= self.k, "a replay with {} drafts says nothing of {k}", self.k);
+    }
+
     /// The steps of the engine with `k` drafts in every window that has room for them: the token that each
     /// begins behind, its drafts, and the ranks that are known of them.
     fn steps(&self, k: usize) -> impl Iterator<Item = (usize, usize, &[u8])> {
-        assert!(k <= self.k, "a replay with {} drafts says nothing of {k}", self.k);
+        self.covers(k);
         let mut next = 0;
         std::iter::from_fn(move || {
             let (at, ranks) = (next, self.windows.get(next)?);
@@ -147,6 +173,43 @@ impl Replay {
     /// window that has a draft.
     pub fn ranks(&self, k: usize) -> impl Iterator<Item = &[u8]> {
         self.steps(k).filter(|s| s.1 > 0).map(|s| s.2)
+    }
+
+    /// The steps of the engine with as many drafts as `rule` has it, up to `most`: the token that each begins
+    /// behind, its drafts, and those that hold. It is the engine's loop over one request (`engine/step.rs`),
+    /// with its own [`Drafting`] and its own plan, and the text in the model's place.
+    fn priced(&self, most: usize, rule: &mut KRule) -> Vec<(usize, usize, usize)> {
+        self.covers(most);
+        let class = StepClass { host: false, screened: true, speculates: most > 0, room: true };
+        let mut drafting = Drafting::new(most as u8, 0, None);
+        let (mut steps, mut at, mut left) = (vec![], None, 1 + self.tokens() as u32);
+        loop {
+            let (windows, next) = drafting.look(left, true, at.is_none());
+            let plan = plan_steps(&[StepEntry { id: RequestId(0), class, windows, next, fixed: false, stepped: 0 }], 1, rule).remove(0);
+            rule.programs += 1;
+            let drafts = usize::from(plan.drafts[0]);
+            // The first program reads the prompt's last row and has no drafts. The token that it emits is not a step's.
+            let kept = at.map_or(0, |at: usize| held(&self.windows[at][..drafts.min(self.windows[at].len())]));
+            steps.extend(at.map(|at| (at, drafts, kept)));
+            // Of the tokens it matters only which drafts are among them: a 0 is one that is right.
+            drafting.observe(drafts, kept, false, &[0; MAX_DRAFTS + 1][..=kept]);
+            left -= 1 + kept as u32;
+            if left == 0 {
+                return steps;
+            }
+            // A program that made no drafts is asked for some once more, by what has become of its window.
+            let made = match plan.drafter {
+                Drafter::Track => {
+                    let (windows, right) = drafting.behind(left, true);
+                    rule.make(&[Need::behind(&windows, right, false)], false)
+                }
+                made => made.drafts(),
+            };
+            let behind = at.map_or(0, |at| at + 1 + kept);
+            let ranks = &self.windows[behind];
+            drafting.leave(&std::array::from_fn(|i| u32::from(i > 0 && ranks.get(i - 1) != Some(&1))), made);
+            at = Some(behind);
+        }
     }
 }
 
@@ -169,17 +232,27 @@ pub struct Walk {
 /// Goes through `texts` as the engine does with `k` drafts to a window. Each has to have been replayed with
 /// as many, or more.
 pub fn walk(texts: &[Replay], k: usize) -> Walk {
-    let mut w = Walk { drafted: vec![0; k], accepted: vec![0; k], ..Default::default() };
+    let mut w = Walk::of(k);
     for text in texts {
-        let first = w.blocks.len();
-        w.blocks.extend(text.windows.chunks(BLOCK).map(|b| (b.len() as f64, 0.0)));
-        w.tokens += text.tokens() as u64;
-        for (at, drafts, ranks) in text.steps(k) {
-            w.steps += 1;
-            w.blocks[first + at / BLOCK].1 += 1.0;
-            w.drafted[..drafts].iter_mut().for_each(|n| *n += 1);
-            w.accepted[..held(ranks)].iter_mut().for_each(|n| *n += 1);
-        }
+        w.add(text, text.steps(k).map(|(at, drafts, ranks)| (at, drafts, held(ranks))));
+    }
+    w
+}
+
+/// Goes through `texts` as the engine does if nobody names a K (`KPolicy::Priced`): with up to `most` drafts to
+/// a window, as many as pay by `costs` and by what became of the text's drafts so far. Each text has to have
+/// been replayed with `most`, or more.
+///
+/// The number depends on who shares the program. Here it is nobody: the texts are requests to an engine that
+/// was just opened, one after the other, each in a slot with room for it and without drafts from the host. A
+/// text that ends with a stop token may have other windows close to its end, for the engine does not see that
+/// coming.
+pub fn walk_priced(texts: &[Replay], most: usize, costs: StepCosts) -> Walk {
+    assert!(most <= MAX_DRAFTS, "a window has {MAX_DRAFTS} drafts at the most, not {most}");
+    let mut rule = KRule { full: SPK_FULL_K_ENTRIES as usize, rows: SPK_STEP_ROWS as usize, costs, programs: 0 };
+    let mut w = Walk::of(most);
+    for text in texts {
+        w.add(text, text.priced(most, &mut rule));
     }
     w
 }
@@ -202,6 +275,25 @@ fn ratio(blocks: &[(f64, f64)]) -> Estimate {
 }
 
 impl Walk {
+    /// One that has not begun, with windows of up to `most` drafts.
+    fn of(most: usize) -> Walk {
+        Walk { drafted: vec![0; most], accepted: vec![0; most], ..Default::default() }
+    }
+
+    /// Goes on through another text, by these steps: the token that each begins behind, its drafts, and those it
+    /// keeps.
+    fn add(&mut self, text: &Replay, steps: impl IntoIterator<Item = (usize, usize, usize)>) {
+        let first = self.blocks.len();
+        self.blocks.extend(text.windows.chunks(BLOCK).map(|b| (b.len() as f64, 0.0)));
+        self.tokens += text.tokens() as u64;
+        for (at, drafts, kept) in steps {
+            self.steps += 1;
+            self.blocks[first + at / BLOCK].1 += 1.0;
+            self.drafted[..drafts].iter_mut().for_each(|n| *n += 1);
+            self.accepted[..kept].iter_mut().for_each(|n| *n += 1);
+        }
+    }
+
     /// Tokens to a step, ADR-013's `E[L]`.
     pub fn per_step(&self) -> Estimate {
         ratio(&self.blocks)
@@ -283,7 +375,7 @@ mod tests {
             let (n, prompt, k) = (60, 5, 4);
             let seq = text(&w, &shard, n, 3);
             let r = replay(&w, &shard, &seq, prompt, k).unwrap();
-            assert_eq!(r.tokens(), n - prompt - 1);
+            assert_eq!((r.tokens(), r.not_finite()), (n - prompt - 1, 0));
             let mut kv = DraftKv::default();
             for p in 0..n - 2 {
                 let (fin, taps) = row(&w, &seq, p);
@@ -346,7 +438,9 @@ mod tests {
             assert!(refused(w, TapConfig { unit_rms: true, ..shard }, &seq, 4).contains("export raw taps"));
             assert!(refused(w, TapConfig { hidden_size: 32, ..shard }, &seq, 4).contains("(32, 512)"));
             assert!(refused(w, TapConfig { vocab_size: 1024, ..shard }, &seq, 4).contains("(64, 1024)"));
-            assert!(refused(w, TapConfig { layers: [1, 3, 4], ..shard }, &seq, 4).contains("[1, 3, 4]"), "the readout is not among them");
+            for last in [4, 6, u16::MAX] {
+                assert!(refused(w, TapConfig { layers: [1, 3, last], ..shard }, &seq, 4).contains(&format!("[1, 3, {last}]")), "the readout is not among them");
+            }
             for prompt in [0, 9] {
                 assert!(refused(w, shard, &seq, prompt).contains("a text of 8"));
             }
@@ -373,6 +467,39 @@ mod tests {
         assert_eq!(rank(None, &logits, 2), 3, "a head over the vocabulary has a row for every token");
     }
 
+    /// The engine drafts on whatever the head gives: its argmax begins with the first row and moves on to what is
+    /// larger, which a NaN never is, and beside which nothing is.
+    #[test]
+    fn a_rank_is_that_of_the_engine_s_draft_whatever_the_logits_are() {
+        let (nan, inf) = (f32::NAN, f32::INFINITY);
+        let ranks = |logits: &[f32]| (0..logits.len() as u32).map(|t| rank(None, logits, t)).collect::<Vec<_>>();
+        assert_eq!(ranks(&[1.0, nan, 3.0, nan]), [2, 0, 1, 0], "a NaN is never drafted");
+        assert_eq!(ranks(&[nan, 1.0, 3.0, nan]), [1, 3, 2, 0], "but in the first row");
+        assert_eq!(ranks(&[nan; 3]), [1, 0, 0]);
+        assert_eq!(ranks(&[-inf, inf, 0.0, inf]), [4, 1, 3, 2]);
+        assert_eq!(ranks(&[0.0, -0.0, 0.0]), [1, 2, 3], "zeros are alike");
+    }
+
+    #[test]
+    fn a_drafter_that_gives_no_numbers_does_not_pass_for_one_that_is_always_right() {
+        for three_tap in [false, true] {
+            let (mut w, shard) = drafter(three_tap);
+            let (n, prompt, k) = (60, 5, 4);
+            let seq = text(&w, &shard, n, 3);
+            w.block.out_norm.fill(f32::NAN);
+            let r = replay(&w, &shard, &seq, prompt, k).unwrap();
+            // Its drafts are the token of the head's first row, all of them.
+            let first = w.head_ids.as_ref().unwrap()[0];
+            for (at, ranks) in r.windows.iter().enumerate() {
+                let there = &seq.token_ids[prompt + at + 1..n - 1];
+                assert_eq!(held(ranks), there.iter().take(k).take_while(|&&t| t == first).count(), "window {at}");
+            }
+            assert!(walk(from_ref(&r), k).accepted[0] < 5);
+            // The last window has no room for a draft.
+            assert_eq!(r.not_finite(), r.tokens() - 1);
+        }
+    }
+
     #[test]
     fn a_greedy_text_shows_where_its_prompt_ends() {
         // What the teacher says behind each row, and its second choices.
@@ -392,7 +519,7 @@ mod tests {
 
     /// A replay with 3 drafts that knows these ranks.
     fn known(windows: &[&[u8]]) -> Replay {
-        Replay { k: 3, windows: windows.iter().map(|w| w.to_vec()).collect() }
+        Replay { k: 3, windows: windows.iter().map(|w| w.to_vec()).collect(), not_finite: 0 }
     }
 
     #[test]
@@ -423,27 +550,82 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "a replay with 3 drafts says nothing of 4")]
+    fn nor_does_the_engine_pick_more_than_were_replayed() {
+        walk_priced(&[known(&[&[1, 1, 1], &[1, 1], &[1], &[]])], 4, StepCosts::default());
+    }
+
+    #[test]
+    #[should_panic(expected = "a window has 7 drafts at the most, not 8")]
+    fn nor_more_than_a_window_has() {
+        walk_priced(&[Replay { k: 9, ..known(&[&[]]) }], 8, StepCosts::default());
+    }
+
+    /// A text of `n` tokens behind the first one, replayed with 7 drafts: of three drafts `right` hold.
+    fn drafted(n: usize, right: u64, rng: &mut Rng) -> Replay {
+        let mut window = |i: usize| {
+            let mut ranks = vec![];
+            while ranks.len() < 7.min(n - 1 - i) && ranks.last().is_none_or(|&r| r == 1) {
+                ranks.push(if rng.next_u64() % 3 < right { 1 } else { [0, 2, 3, 8][rng.next_u64() as usize % 4] });
+            }
+            ranks
+        };
+        Replay { k: 7, windows: (0..n).map(&mut window).collect(), not_finite: 0 }
+    }
+
+    #[test]
     fn a_walk_emits_every_token_once() {
         let mut rng = Rng::new(9);
         for n in [1, 2, 63, 64, 65, 500] {
-            // Any drafts at all, most of them right.
-            let window = |i: usize, rng: &mut Rng| {
-                let mut ranks = vec![];
-                while ranks.len() < 3.min(n - 1 - i) && ranks.last().is_none_or(|&r| r == 1) {
-                    ranks.push(if rng.next_u64() % 3 > 0 { 1 } else { rng.next_u64() as u8 % 9 });
+            for right in 0..=3 {
+                let r = drafted(n, right, &mut rng);
+                for k in 0..=7 {
+                    for w in [walk(from_ref(&r), k), walk_priced(from_ref(&r), k, StepCosts::default())] {
+                        assert_eq!(w.steps + w.accepted.iter().sum::<u64>(), n as u64);
+                        assert_eq!((w.tokens, w.blocks.iter().map(|b| b.0).sum::<f64>()), (n as u64, n as f64));
+                        assert_eq!(w.blocks.iter().map(|b| b.1).sum::<f64>(), w.steps as f64);
+                        assert_eq!(w.blocks.len(), n.div_ceil(BLOCK));
+                        assert_eq!(w.per_step().value, n as f64 / w.steps as f64);
+                        assert_eq!((w.drafted.len(), w.accepted.len()), (k, k));
+                        // A draft is there if the one before it is, and kept if that one is.
+                        assert!(w.drafted.iter().zip(&w.accepted).all(|(drafted, kept)| kept <= drafted) && w.drafted.is_sorted_by(|a, b| a >= b));
+                    }
                 }
-                ranks
-            };
-            let r = Replay { k: 3, windows: (0..n).map(|i| window(i, &mut rng)).collect() };
-            for k in 0..=3 {
-                let w = walk(from_ref(&r), k);
-                assert_eq!(w.steps + w.accepted.iter().sum::<u64>(), n as u64);
-                assert_eq!((w.tokens, w.blocks.iter().map(|b| b.0).sum::<f64>()), (n as u64, n as f64));
-                assert_eq!(w.blocks.iter().map(|b| b.1).sum::<f64>(), w.steps as f64);
-                assert_eq!(w.blocks.len(), n.div_ceil(BLOCK));
-                assert_eq!(w.per_step().value, n as f64 / w.steps as f64);
             }
         }
+    }
+
+    /// What the engine knows of a drafter it has from the text's own steps, so the same drafter gets as many drafts
+    /// as it is good for.
+    #[test]
+    fn a_drafter_is_given_the_drafts_that_it_is_worth() {
+        let mut rng = Rng::new(10);
+        let steps = |right: u64, rng: &mut Rng| {
+            let r = drafted(2_000, right, rng);
+            let (fixed, priced) = (walk(from_ref(&r), 7), walk_priced(from_ref(&r), 7, StepCosts::default()));
+            assert_eq!(walk_priced(from_ref(&r), 0, StepCosts::default()), walk(from_ref(&r), 0), "no drafts leave nothing to pick");
+            assert!(priced.steps >= fixed.steps && priced.steps <= 2_000);
+            (priced.drafted[0] as f64 / priced.steps as f64, priced.drafted[6] as f64 / priced.steps as f64)
+        };
+        // Always right: full windows once that is known. Two of three: a draft in every step, and hardly ever seven.
+        let [never, often, always] = [0, 2, 3].map(|right| steps(right, &mut rng));
+        assert!(always.0 > 0.99 && always.1 > 0.9, "{always:?}");
+        assert!(often.0 > 0.99 && often.1 < 0.1, "{often:?}");
+        // Never right: one draft now and then, to see whether it still is not.
+        assert!(never.0 > 0.0 && never.0 < 0.2 && never.1 == 0.0, "{never:?}");
+    }
+
+    /// The engine counts its programs from the first request on, and one in 17 tries a draft more.
+    #[test]
+    fn texts_follow_one_another_in_one_engine() {
+        let mut rng = Rng::new(11);
+        let texts: Vec<Replay> = (0..20).map(|_| drafted(100, 1, &mut rng)).collect();
+        let together = walk_priced(&texts, 7, StepCosts::default());
+        let alone: Vec<Walk> = texts.iter().map(|t| walk_priced(from_ref(t), 7, StepCosts::default())).collect();
+        assert_eq!((together.tokens, together.blocks.len()), (2_000, 40));
+        assert_eq!(walk_priced(&texts[..1], 7, StepCosts::default()), alone[0]);
+        // Each text has a drafter's average to begin with, whatever the last one was like, but not the first count.
+        assert_ne!(together.drafted, (0..7).map(|p| alone.iter().map(|w| w.drafted[p]).sum()).collect::<Vec<u64>>());
     }
 
     #[test]

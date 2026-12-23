@@ -24,6 +24,13 @@
 //!
 //! So [`draft`] is the engine's drafter to the bit, as the reference kernels run it. `tests/engine.rs`
 //! compares the two: what the engine stores of every row, and the output and the logits of every draft.
+//!
+//! A drafter whose values run out of a format's range is one that drafts badly, and nothing worse: the trunk
+//! rejects what it does not say itself. So values that are no numbers go through the block, and where they are
+//! ranked it is as the device's kernels rank them: behind every number, and never the head's choice but in its
+//! first row. What the caller gets wrong, a token without an embedding or a vector of another length, panics.
+use std::cmp::Ordering;
+
 use sparkplug_core::layouts::GroupMatrix;
 use sparkplug_core::numerics::{clamped_relu2_bf16, clamped_relu2_f32, e4m3_to_f32, f32_to_e4m3, round_bf16, round_f16, sigmoid};
 
@@ -187,6 +194,8 @@ impl Taps {
 /// `h_fused = bf16(bf16(fc · h_cat) + fin)`: the linear writes BF16, the residual add is FP32
 /// then rounded (`plain_residual_add_bf16_kernel`).
 pub fn fuse(fc: &Mat, taps: &Taps, fin: &[f32], eps: f32) -> Vec<f32> {
+    let d = fc.n();
+    assert_eq!([taps.t0.len(), taps.t1.len(), taps.t2.len(), fin.len()], [d; 4], "the taps and the readout of a trunk with {d} dimensions");
     let f = bf16(fc.matvec(&taps.hcat(eps)));
     bf16(add(&f, fin))
 }
@@ -213,7 +222,10 @@ impl DraftKv {
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
+    /// Rolls the context back to its first `n` rows. That is all it takes to undo a window whose drafts were
+    /// rejected: a row depends on nothing behind it, and what was drafted from it is not in the context.
     pub fn truncate(&mut self, n: usize) {
+        assert!(n <= self.len(), "a context of {} rows does not go back to {n}", self.len());
         self.rows.truncate(n);
     }
 }
@@ -228,19 +240,26 @@ pub struct BlockOut {
     pub token: u32,
 }
 
+/// The larger one first and what is no number last, in an order that is total but for zeros and NaNs, which
+/// are alike.
+fn descending(a: f32, b: f32) -> Ordering {
+    b.partial_cmp(&a).unwrap_or_else(|| a.is_nan().cmp(&b.is_nan()))
+}
+
 /// K05 without pruning (the drafter's MoE routes all `top_k`): `σ(logit) + bias` picks, `σ(logit)`
 /// weighs, the kept weights renormalised to sum 1 and scaled by `routed_scale`. Ties go to the
-/// lower expert.
+/// lower expert, and a key that is no number is −∞.
 pub fn select_routes(logits: &[f32], bias: &[f32], top_k: usize, routed_scale: f32) -> Vec<(usize, f32)> {
     let mut order: Vec<usize> = (0..logits.len()).collect();
-    let key = |e: usize| sigmoid(logits[e]) + bias[e];
-    order.sort_by(|&a, &b| key(b).partial_cmp(&key(a)).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
+    let key = |e: usize| Some(sigmoid(logits[e]) + bias[e]).filter(|k| !k.is_nan()).unwrap_or(f32::NEG_INFINITY);
+    order.sort_by(|&a, &b| descending(key(a), key(b)).then(a.cmp(&b)));
     let routes: Vec<(usize, f32)> = order[..top_k].iter().map(|&e| (e, sigmoid(logits[e]))).collect();
     let kept: f32 = routes.iter().map(|r| r.1).sum();
     routes.into_iter().map(|(e, w)| (e, w / kept * routed_scale)).collect()
 }
 
-/// Index of the largest value; the lowest index on ties.
+/// Index of the largest value; the lowest index on ties. A NaN is larger than nothing, and nothing is larger
+/// than a NaN that comes first: that one is the pick, as it is the engine's.
 pub fn argmax(v: &[f32]) -> usize {
     let mut best = 0;
     for (i, &x) in v.iter().enumerate() {
@@ -283,7 +302,7 @@ fn layer_norm(x: &[f32], [w, b]: &[Vec<f32>; 2]) -> Vec<f32> {
 }
 
 /// K11's top-k: the rows of `context` that the last of them attends to, in order. Of two that score alike
-/// it is the later one.
+/// it is the later one, and one whose score is no number comes after all others.
 fn select<'a>(w: &DrafterWeights, row: &Entered, context: &[&'a KvRow]) -> Vec<&'a KvRow> {
     let (ix, dim) = (&w.block.indexer, w.arch.idx_dim);
     if context.len() <= w.arch.idx_topk {
@@ -292,7 +311,7 @@ fn select<'a>(w: &DrafterWeights, row: &Entered, context: &[&'a KvRow]) -> Vec<&
     let q = bf16(ix.wq.matvec(&row.x_ln));
     let score = |key: &[f32]| q.chunks(dim).zip(&row.head_w).map(|(q, w)| w * dot(q, key).max(0.0)).sum::<f32>();
     let mut order: Vec<(f32, usize)> = context.iter().enumerate().map(|(i, r)| (score(&r.key), i)).collect();
-    order.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(b.1.cmp(&a.1)));
+    order.sort_by(|a, b| descending(a.0, b.0).then(b.1.cmp(&a.1)));
     order.truncate(w.arch.idx_topk);
     order.sort_unstable_by_key(|&(_, i)| i);
     order.into_iter().map(|(_, i)| context[i]).collect()
@@ -334,6 +353,8 @@ pub struct Entered {
 pub fn enter(w: &DrafterWeights, token: u32, hidden: &[f32]) -> Entered {
     let (a, b, ix) = (&w.arch, &w.block, &w.block.indexer);
     let (d, hd, q) = (a.d_model, a.head_dim, a.dsa_q());
+    assert!((token as usize) < a.vocab, "token {token} in a vocabulary of {}", a.vocab);
+    assert_eq!(hidden.len(), d, "the hidden vector beside token {token}");
     let emb = &w.embed[token as usize * d..(token as usize + 1) * d];
     let mut pair = bf16(rms_norm(emb, &b.norm_e, a.eps));
     pair.extend(bf16(rms_norm(hidden, &b.norm_h, a.eps)));
@@ -434,7 +455,12 @@ pub fn draft(w: &DrafterWeights, kv: &mut DraftKv, rows: &[TrunkRow], k: usize) 
 
 #[cfg(test)]
 mod tests {
+    use sparkplug_core::ArchId;
+    use sparkplug_format::fixture::Rng;
+    use sparkplug_format::MemStore;
+
     use super::*;
+    use crate::{fixture, load};
 
     #[test]
     fn unit_rms_is_scale_free_and_normalised() {
@@ -489,5 +515,58 @@ mod tests {
         assert!((s - 3.16).abs() < 1e-5);
         assert!((r[0].1 / r[1].1 - sigmoid(-1.0) / sigmoid(2.0)).abs() < 1e-6, "weights are σ(logit), not the key");
         assert_eq!(argmax(&[1.0, 3.0, 3.0, -1.0]), 1);
+    }
+
+    /// Sorting panics over an order that is none, which it is if a NaN is as good as every number.
+    #[test]
+    fn experts_whose_logits_are_no_numbers_come_last() {
+        let mut rng = Rng::new(3);
+        for of in [2, 3, 20, 200] {
+            let logits: Vec<f32> = (0..512).map(|_| if rng.next_u64() % of == 0 { f32::NAN } else { rng.normal() }).collect();
+            let mut want: Vec<usize> = (0..512).filter(|&e| !logits[e].is_nan()).collect();
+            want.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+            let routes = select_routes(&logits, &[0.0; 512], 10, 3.16);
+            assert_eq!(routes.iter().map(|r| r.0).collect::<Vec<_>>(), want[..10], "one NaN in {of}");
+            assert!((routes.iter().map(|r| r.1).sum::<f32>() - 3.16).abs() < 1e-4);
+        }
+        // With too few others, the first of them.
+        let mut logits = [f32::NAN; 40];
+        logits[7] = -3.0;
+        assert_eq!(select_routes(&logits, &[0.0; 40], 3, 1.0).iter().map(|r| r.0).collect::<Vec<_>>(), [7, 0, 1]);
+    }
+
+    /// Where a score is in the order of the device's K11 (`k11_dsa.cu`, `okey`).
+    fn device_key(score: f32) -> u32 {
+        match score.to_bits() {
+            b if b << 1 == 0 => 1 << 31,
+            _ if score.is_nan() => 0,
+            b if b >> 31 == 1 => !b,
+            b => b | 1 << 31,
+        }
+    }
+
+    /// A head whose weight overflows makes an infinity of every score but 0, and a NaN of that.
+    #[test]
+    fn the_rows_attended_to_are_those_of_the_device_whatever_their_scores_are() {
+        let a = fixture::tiny();
+        let mut w = load(&MemStore::from_bytes(&fixture::base_artifact(&a, ArchId::TINY_FIXTURE, 7)).unwrap(), &a).unwrap();
+        // The first head asks for what a key begins with, and the other one for nothing.
+        let first = |n: usize| (0..n).map(|i| if i == 0 { 1.0 } else { 0.0 }).collect::<Vec<f32>>();
+        w.block.indexer.wq = Mat::dense(a.idx_heads * a.idx_dim, a.d_model, first(a.idx_heads * a.idx_dim * a.d_model));
+        let mut rng = Rng::new(4);
+        for weight in [1.0, -1.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            for n in [a.idx_topk + 1, 40, 200] {
+                let begins: Vec<f32> = (0..n).map(|_| (rng.next_u64() % 9) as f32 - 4.0).collect();
+                let rows: Vec<KvRow> = begins.iter().map(|&b| KvRow { k: vec![], v: vec![], key: first(a.idx_dim).iter().map(|x| b * x).collect() }).collect();
+                let row = Entered { x: vec![], q: vec![], x_ln: first(a.d_model), head_w: vec![weight, 0.0], kv: rows[n - 1].clone() };
+                let mut order: Vec<usize> = (0..n).collect();
+                order.sort_by_key(|&i| std::cmp::Reverse((device_key(weight * begins[i].max(0.0)), i)));
+                let mut want = order[..a.idx_topk].to_vec();
+                want.sort_unstable();
+                let context: Vec<&KvRow> = rows.iter().collect();
+                let at = |r: &KvRow| rows.iter().position(|x| std::ptr::eq(x, r)).unwrap();
+                assert_eq!(select(&w, &row, &context).into_iter().map(at).collect::<Vec<_>>(), want, "{n} rows by {weight}");
+            }
+        }
     }
 }
