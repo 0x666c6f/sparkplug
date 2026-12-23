@@ -133,6 +133,18 @@ class RunTest(PairedTest):
             code = self.run_paired(server, "--compare", "constraint", "--suites", "tools", "--must-see", 60, "--gate")
             self.assertEqual(code, kit.OK, self.err)
 
+    def test_a_constraint_is_compared_for_every_model(self):
+        """sparkplug holds all three chat formats to a schema (adef490: `Layout` in sparkplug-grammar has Mistral's,
+        Qwen4's and Muse-Glimmer's). So no model's file may say that the axis does not apply to it."""
+        for arch, recipe in (("nemochonk_nano", "w25-int4-mxfp8"), ("dense_gqa", "packed-int4"), ("qwen4_moe", "fp8")):
+            with self.subTest(arch), nemo(arch=arch, recipe=recipe) as server:
+                code = self.run_paired(server, "--compare", "constraint", "--gate")
+                self.assertEqual(code, kit.OK, self.err)
+                self.assertEqual(self.results["skipped"], {})
+                self.assertEqual([*self.results["arms"]], ["served", "held"])
+                gates = ("answers@constraint", "conforms@constraint", "requests")
+                self.assertEqual(self.verdicts, dict.fromkeys(gates, kit.PASS))
+
     def test_a_server_that_was_started_without_drafts(self):
         with nemo(mtp_k=0) as server:
             self.assertEqual(self.run_paired(server, "--compare", "k"), kit.OK, self.err)
@@ -686,7 +698,8 @@ class PlanTest(PairedTest):
         read = {arm: int(row[1].replace(",", "")) for arm, row in whole.items()}
         self.assertGreater(read["cold"], 2 * read["served"], "without the cache every document is read twelve times")
         self.assertEqual([*self.planned("--compare", "none")], ["served", "all"])
-        self.assertEqual([*self.planned("--profile", "qwen4")], ["served", "cold", "alone", "all"])
+        # Its file leaves out `k`. A constraint applies to it as to the others.
+        self.assertEqual([*self.planned("--profile", "qwen4")], ["served", "held", "cold", "alone", "all"])
         self.assertEqual(self.planned("--compare", "none", "--gsm8k", "test.jsonl")["all"][0], "1,740")
 
     def test_what_a_run_is_like_unless_told_otherwise(self):

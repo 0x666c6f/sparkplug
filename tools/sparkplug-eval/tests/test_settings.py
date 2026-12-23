@@ -49,7 +49,7 @@ class FilesTest(unittest.TestCase):
     def test_every_comparison_applies_or_says_why_not(self):
         for one in model_settings.every():
             reasons = {name for name, applies in one.comparisons.items() if applies is not True}
-            expected = {"nemochonk-nano": set(), "muse-glimmer": {"constraint"}, "qwen4": {"k", "constraint"}}
+            expected = {"nemochonk-nano": set(), "muse-glimmer": set(), "qwen4": {"k"}}
             self.assertEqual(reasons, expected[one.name], one.name)
 
 

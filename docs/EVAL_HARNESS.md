@@ -191,8 +191,8 @@ unknown or a missing setting is refused.
 | End tokens | `</s>` (2) | `<\|end_of_text\|>` (200001), `<\|eot\|>` (200008) | `<\|im_end\|>` (248046), `<\|endoftext\|>` (248044) |
 | Suites | `tools`, `json`, `quote`, GSM8K | the same | the same |
 | Tokens for an answer | 1,024 | 2,048; GSM8K 1,024 | 2,048; GSM8K 1,024 |
-| Axes | all | `k`, `streams`, `cache` | `streams`, `cache` |
-| Why not the others | – | `constraint`: the file is from when the server held only NemoChonk's chat format to a schema. Since adef490 it holds all three | the same; and sparkplug opens it without its draft layer |
+| Axes | all | all | `streams`, `cache`, `constraint` |
+| Why not the others | – | – | `k`: the release has a draft layer, but sparkplug opens the model without it |
 
 The sources of each figure are in the files. An answer that has one of the model's control tokens in it is wrong.
 
