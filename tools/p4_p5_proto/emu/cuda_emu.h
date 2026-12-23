@@ -51,6 +51,9 @@ struct dim3 {
   dim3(uint32_t a = 1, uint32_t b = 1, uint32_t c = 1) : x(a), y(b), z(c) {}
 };
 struct alignas(16) uint4 { uint32_t x, y, z, w; };
+struct alignas(16) float4 { float x, y, z, w; };
+inline uint4 make_uint4(uint32_t x, uint32_t y, uint32_t z, uint32_t w) { return {x, y, z, w}; }
+inline float4 make_float4(float x, float y, float z, float w) { return {x, y, z, w}; }
 
 /* The running thread. */
 extern dim3 threadIdx, blockIdx, gridDim, blockDim;
@@ -153,6 +156,7 @@ inline uint32_t __shfl_xor_sync(uint32_t mask, uint32_t v, uint32_t o) { return 
 inline float __shfl_xor_sync(uint32_t mask, float v, uint32_t o) { return __uint_as_float(__shfl_xor_sync(mask, __float_as_uint(v), o)); }
 inline float __fmul_rn(float x, float y) { return x * y; }
 inline float __fadd_rn(float x, float y) { return x + y; }
+inline float __fmaf_rn(float x, float y, float z) { return std::fmaf(x, y, z); }
 template <class T>
 inline T __ldg(const T* p) { return emu::load(p); }
 inline uint32_t __cvta_generic_to_shared(const void* p) { return (uint32_t)((const char*)p - emu::smem()); }
@@ -162,6 +166,31 @@ inline half __ushort_as_half(uint16_t v) { return emu::bits<half>(v); }
 inline uint16_t __half_as_ushort(half v) { return emu::bits<uint16_t>(v); }
 inline float __half2float(half v) { return (float)v; }
 inline half __float2half_rn(float v) { return (half)v; }
+
+namespace emu {
+/* ex2.approx, rcp.approx and rsqrt.approx: here the nearest float, on the device one close to it. */
+inline float ex2(float v) { return std::exp2f(v); }
+inline float rcp(float v) { return 1.0f / v; }
+inline float rsqrt(float v) { return (float)(1.0 / std::sqrt((double)v)); }
+/* cvt.rn.f16x2.f32 and cvt.rn.bf16x2.f32: the first operand goes to the upper half. */
+inline uint32_t f16x2(float hi, float lo) { return (uint32_t)__half_as_ushort((half)hi) << 16 | __half_as_ushort((half)lo); }
+inline uint32_t bf16(float v) {
+  const uint32_t u = bits<uint32_t>(v);
+  return v != v ? 0x7FFFu : (u + 0x7FFFu + (u >> 16 & 1u)) >> 16;
+}
+inline uint32_t bf16x2(float hi, float lo) { return bf16(hi) << 16 | bf16(lo); }
+/* tanhf in the steps of CUDA's, which a kernel may take itself (ClampP in common.cuh): then both have the same bits here
+ * too. The C library's rounds some values the other way. */
+inline float tanh_of_cuda(float v) {
+  const float a = std::fabs(v), z = v * v;
+  if (a >= 0x1.333334p-1f) return std::copysign(std::fmaf(rcp(ex2(a * 0x1.715476p+1f) + 1.0f), -2.0f, 1.0f), v);
+  float t = std::fmaf(z, 0x1.01e104p-6f, -0x1.ac795cp-5f);
+  t = std::fmaf(t, z, 0x1.10b282p-3f);
+  t = std::fmaf(t, z, -0x1.5553dap-2f);
+  return std::fmaf(t * z, v, v);
+}
+}  // namespace emu
+#define tanhf emu::tanh_of_cuda
 
 /* ---- the host's side ------------------------------------------------------------------------ */
 
