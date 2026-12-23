@@ -4,6 +4,8 @@
 //! round: a `shared_w2` that adds `lat_up` before `latent_up` has written it adds the last block's, on one stream as
 //! on two, and there is no race in that. [`sources`] names the launch behind every byte read. So a program can
 //! be held to what it is there to compute, or to the one-stream program that it was split from.
+use std::collections::BTreeMap;
+
 use crate::ir::{NodeId, Program, Range};
 use crate::validate::{check, Rejected};
 
@@ -24,36 +26,60 @@ pub struct Source {
 pub fn sources(p: &Program) -> Result<Vec<Vec<Source>>, Rejected> {
     check(p)?;
     let mut found = vec![vec![]; p.nodes.len()];
-    let mut written: Vec<(Range, NodeId)> = vec![];
+    let mut written = vec![Written::default(); p.resources.len()];
     for (_, node) in p.launches() {
         let n = &p.nodes[node];
-        for &read in &n.reads {
-            let mut parts = vec![];
-            // What the later writes leave open, the earlier ones may have written.
-            let mut open = vec![read];
-            for &(w, writer) in written.iter().rev() {
-                if open.is_empty() {
-                    break;
-                }
-                let mut left = vec![];
-                for o in open {
-                    if !o.overlaps(&w) {
-                        left.push(o);
-                        continue;
-                    }
-                    let at = Range { start: o.start.max(w.start), end: o.end.min(w.end), ..o };
-                    parts.push(Source { at, writer: Some(writer) });
-                    left.extend([Range { end: at.start, ..o }, Range { start: at.end, ..o }].into_iter().filter(|r| r.start < r.end));
-                }
-                open = left;
-            }
-            parts.extend(open.into_iter().map(|at| Source { at, writer: None }));
-            parts.sort_by_key(|s| s.at.start);
-            found[node].extend(parts);
+        for &at in &n.reads {
+            written[at.res].read(at, &mut found[node]);
         }
-        written.extend(n.writes.iter().map(|&w| (w, node)));
+        for &at in &n.writes {
+            written[at.res].write(at, node);
+        }
     }
     Ok(found)
+}
+
+/// Who wrote the bytes of a resource last: ranges that do not overlap, by their starts, each with its end and its launch.
+/// A byte in none of them has not been written.
+#[derive(Clone, Default)]
+struct Written(BTreeMap<u64, (u64, NodeId)>);
+
+impl Written {
+    /// The parts of `at`, in order.
+    fn read(&self, at: Range, parts: &mut Vec<Source>) {
+        // Of the ranges that start before `at` only the last can reach into it.
+        let before = self.0.range(..at.start).next_back().filter(|(_, (end, _))| *end > at.start);
+        let mut open = at.start;
+        for (&start, &(end, writer)) in before.into_iter().chain(self.0.range(at.start..at.end)) {
+            let part = Range { start: start.max(at.start), end: end.min(at.end), ..at };
+            if open < part.start {
+                parts.push(Source { at: Range { start: open, end: part.start, ..at }, writer: None });
+            }
+            parts.push(Source { at: part, writer: Some(writer) });
+            open = part.end;
+        }
+        if open < at.end {
+            parts.push(Source { at: Range { start: open, ..at }, writer: None });
+        }
+    }
+
+    /// `at` is `writer`'s from now on. The ranges that it overlaps keep what lies outside it.
+    fn write(&mut self, at: Range, writer: NodeId) {
+        let mut last = None;
+        if let Some((_, (end, by))) = self.0.range_mut(..at.start).next_back().filter(|(_, (end, _))| *end > at.start) {
+            last = Some((*end, *by));
+            *end = at.start;
+        }
+        while let Some((&start, &inside)) = self.0.range(at.start..at.end).next() {
+            self.0.remove(&start);
+            last = Some(inside);
+        }
+        // Only the last of them can reach beyond `at`.
+        if let Some((end, by)) = last.filter(|&(end, _)| end > at.end) {
+            self.0.insert(at.end, (end, by));
+        }
+        self.0.insert(at.start, (at.end, writer));
+    }
 }
 
 #[cfg(test)]

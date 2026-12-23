@@ -79,7 +79,7 @@ pub fn schedule(p: &Program, m: &TimeModel) -> Result<Schedule, Rejected> {
     check(p)?;
     m.check()?;
     let bandwidth = m.bytes_per_us();
-    let alone = |n: &Node| n.us.max(n.bytes as f64 / bandwidth);
+    let alone = |n: &Node| m.alone(n);
     // Nothing below exceeds this sum, so every time is a number.
     let longest: f64 = p.nodes.iter().map(|n| alone(n) + m.pdl_us).sum::<f64>() + p.ops.len() as f64 * m.edge_us;
     if !longest.is_finite() {
