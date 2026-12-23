@@ -435,6 +435,13 @@ class Texts(unittest.TestCase):
         overdue = next(rule for rule in rules if rule["alert"] == "SparkplugSelfCheckOverdue")
         self.assertIn(f"> {2 * int(interval.default)}\n", overdue["expr"])
 
+    def test_one_rejection_is_forgotten_before_the_alert_fires(self):
+        # A server that turns one request away is a server under load. The alert is for one that goes on with it.
+        rejecting = next(rule for rule in rules if rule["alert"] == "SparkplugRejecting")
+        (minutes,) = re.findall(r"^increase\(sparkplug_requests_total\{outcome=\"rejected\"\}\[(\d+)m\]\) > 0$", rejecting["expr"])
+        self.assertLess(int(minutes), int(re.fullmatch(r"(\d+)m", rejecting["for"])[1]))
+        self.assertIn(f"for {rejecting['for'][:-1]} minutes and more", rejecting["annotations"]["description"])
+
     def test_the_numbers_are_those_of_the_source(self):
         named = {rule["alert"]: rule for rule in rules}
         told = {alert: rule["annotations"]["description"] for alert, rule in named.items()}

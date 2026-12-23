@@ -149,19 +149,47 @@ tests:
         exp_samples: [{labels: '{alertname="SparkplugEngineStuck",instance="a"}', value: 1}]
 
   # ---------------------------------------------------------------------------- what clients see
-  # On b the count is what it was when the server came into view.
-  - name: requests that are turned away, and a count that stands still
+  # On b the count is what it was when the server came into view. c turns one request away, d five within a minute, and e
+  # one every three minutes: a full queue under load, after which the client comes again. Only a goes on with it.
+  - name: requests that are turned away for minutes, a count that stands still, one rejection, a burst, and one now and then
     interval: 15s
     input_series:
       - {series: 'sparkplug_requests_total{job="sparkplug",instance="a",outcome="rejected"}', values: '0x21 1+1x58'}
       - {series: 'sparkplug_requests_total{job="sparkplug",instance="a",outcome="stop"}', values: '0+3x80'}
       - {series: 'sparkplug_requests_total{job="sparkplug",instance="b",outcome="rejected"}', values: '7x80'}
       - {series: 'sparkplug_requests_total{job="sparkplug",instance="b",outcome="stop"}', values: '0+3x80'}
+      - {series: 'sparkplug_requests_total{job="sparkplug",instance="c",outcome="rejected"}', values: '0x21 1x58'}
+      - {series: 'sparkplug_requests_total{job="sparkplug",instance="c",outcome="stop"}', values: '0+3x80'}
+      - {series: 'sparkplug_requests_total{job="sparkplug",instance="d",outcome="rejected"}', values: '0x21 1 2 3 4 5x54'}
+      - {series: 'sparkplug_requests_total{job="sparkplug",instance="d",outcome="stop"}', values: '0+3x80'}
+      - {series: 'sparkplug_requests_total{job="sparkplug",instance="e",outcome="rejected"}', values: '0x21 1x11 2x11 3x11 4x11 5x10'}
+      - {series: 'sparkplug_requests_total{job="sparkplug",instance="e",outcome="stop"}', values: '0+3x80'}
     promql_expr_test:
       - {eval_time: 10m, expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})', exp_samples: []}
       - eval_time: 11m
         expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
         exp_samples: [{labels: '{alertname="SparkplugRejecting",instance="a"}', value: 1}]
+      - eval_time: 13m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugRejecting",instance="a"}', value: 1}]
+      - eval_time: 20m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugRejecting",instance="a"}', value: 1}]
+
+  # a turns requests away for six minutes and then no more: two minutes after the last one the alert is silent again.
+  - name: requests that are turned away for a while
+    interval: 15s
+    input_series:
+      - {series: 'sparkplug_requests_total{job="sparkplug",instance="a",outcome="rejected"}', values: '0x21 1+1x23 24x56'}
+    promql_expr_test:
+      - {eval_time: 10m, expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})', exp_samples: []}
+      - eval_time: 11m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugRejecting",instance="a"}', value: 1}]
+      - eval_time: 12m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugRejecting",instance="a"}', value: 1}]
+      - {eval_time: 13m, expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})', exp_samples: []}
 
   # ---------------------------------------------------------------------------- is it still fast
   # A day at 10 ms a step, then 12 ms. On a the shape of 4 streams has 6000 steps an hour, and the alert names it; its shape
