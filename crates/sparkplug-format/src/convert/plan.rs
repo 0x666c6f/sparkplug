@@ -49,7 +49,12 @@ pub struct Plan {
 
 impl Plan {
     /// `meta` are the sizes of `params.json`, `tekken.json` and `META_TOKTAB`.
-    pub fn layout(dims: Dims, recipe: RecipeId, mut tensors: Vec<Planned>, meta: [u64; 3]) -> Plan {
+    pub fn layout(dims: Dims, recipe: RecipeId, tensors: Vec<Planned>, meta: [u64; 3]) -> Plan {
+        Plan::layout_with_room(dims, recipe, tensors, meta, 0)
+    }
+
+    /// [`Plan::layout`], with room for `provenance` bytes of `META_PROVENANCE` or for all it may have.
+    pub fn layout_with_room(dims: Dims, recipe: RecipeId, mut tensors: Vec<Planned>, meta: [u64; 3], provenance: u64) -> Plan {
         // Payload order of §3: TRUNK, HEAD, MTP, EMBED, EXPERTS in block order, NGRAM.
         tensors.sort_by_key(|t| t.section);
         let mut keys: Vec<SecKey> = tensors.iter().map(|t| t.section).collect();
@@ -71,7 +76,7 @@ impl Plan {
         }
         let index_bytes = off;
         let mut payload_offset = up(index_bytes, ALIGN_SECTION);
-        if payload_offset - index_bytes < PROVENANCE_MAX.min(64 * 1024) {
+        if payload_offset - index_bytes < provenance.clamp(64 * 1024, PROVENANCE_MAX) {
             payload_offset += ALIGN_SECTION;
         }
         let provenance_capacity = (payload_offset - index_bytes).min(PROVENANCE_MAX);

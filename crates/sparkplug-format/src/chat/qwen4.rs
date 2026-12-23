@@ -15,6 +15,8 @@
 //! The effort is a system message of its own, before the client's; tools go into it. What a client
 //! writes is tokenised apart from the format's own words, so a `<think>` in it is seven letters and
 //! signs, and the words around it are tokens of their own.
+use std::collections::HashMap;
+
 use super::json::Json;
 use super::{call, fail, list, role, texts, ChatError, Prompt, Request};
 
@@ -103,21 +105,13 @@ pub fn render(r: &Request) -> Result<Prompt, ChatError> {
 
 /// The parts of a content without the blanks around the whole.
 fn trimmed(mut parts: Vec<&str>) -> Vec<&str> {
+    let says = |t: &&str| !t.trim_matches(blank).is_empty();
+    let (Some(first), Some(last)) = (parts.iter().position(says), parts.iter().rposition(says)) else { return Vec::new() };
+    parts[first] = parts[first].trim_start_matches(blank);
+    parts[last] = parts[last].trim_end_matches(blank);
+    parts.truncate(last + 1);
+    parts.drain(..first);
     parts.retain(|t| !t.is_empty());
-    while let Some(first) = parts.first_mut() {
-        *first = first.trim_start_matches(blank);
-        if !first.is_empty() {
-            break;
-        }
-        parts.remove(0);
-    }
-    while let Some(last) = parts.last_mut() {
-        *last = last.trim_end_matches(blank);
-        if !last.is_empty() {
-            break;
-        }
-        parts.pop();
-    }
     parts
 }
 
@@ -200,29 +194,36 @@ fn tools(p: &mut Prompt, tools: &[Json]) -> Result<(), ChatError> {
 /// every one of them names its call; as they come otherwise.
 fn in_call_order(messages: &[Json]) -> Result<Vec<&Json>, ChatError> {
     let mut out: Vec<&Json> = Vec::with_capacity(messages.len());
-    // The calls' ids of the last assistant message.
-    let mut ids: Vec<Option<String>> = Vec::new();
+    // The ids of the last assistant message's calls, each with the place of the first that has it.
+    let mut ids: HashMap<String, usize> = HashMap::new();
+    let named = |id: Option<&Json>| id.filter(|id| !matches!(id, Json::Null)).map(Json::text);
     let mut rest = messages;
     while let Some((m, after)) = rest.split_first() {
         if role(m)? != "tool" {
             if role(m)? == "assistant" {
-                ids = list(m, "tool_calls")?.iter().map(|c| c.get("id").filter(|id| !matches!(id, Json::Null)).map(Json::text)).collect();
+                ids.clear();
+                for (i, c) in list(m, "tool_calls")?.iter().enumerate() {
+                    if let Some(id) = named(c.get("id")) {
+                        ids.entry(id).or_insert(i);
+                    }
+                }
             }
             out.push(m);
             rest = after;
             continue;
         }
         let run = rest.iter().take_while(|m| m.get("role").and_then(Json::as_str) == Some("tool")).count();
-        let place = |m: &Json| {
-            let id = m.get("tool_call_id").or(m.get("id")).filter(|id| !matches!(id, Json::Null))?.text();
-            ids.iter().position(|i| i.as_ref() == Some(&id))
-        };
-        let mut results: Vec<&Json> = rest[..run].iter().collect();
-        if results.iter().all(|m| place(m).is_some()) {
-            results.sort_by_key(|m| place(m));
+        let (results, after) = rest.split_at(run);
+        let place = |m: &Json| ids.get(&named(m.get("tool_call_id").or(m.get("id")))?).copied();
+        match results.iter().map(place).collect::<Option<Vec<usize>>>() {
+            Some(places) => {
+                let mut order: Vec<usize> = (0..run).collect();
+                order.sort_by_key(|&i| places[i]);
+                out.extend(order.into_iter().map(|i| &results[i]));
+            }
+            None => out.extend(results),
         }
-        out.extend(results);
-        rest = &rest[run..];
+        rest = after;
     }
     Ok(out)
 }

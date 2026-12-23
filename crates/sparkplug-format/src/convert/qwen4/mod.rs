@@ -102,7 +102,19 @@ fn modelopt(q: &Keys, c: &Config) -> Result<Form, FormatError> {
 
 /// A checkpoint that is complete and understood: its parameters, its form, and what is left out.
 pub fn check(ckpt: &Checkpoint) -> Result<(Config, Form, Option<LeftOut>), FormatError> {
-    let (config, form) = declared(&ckpt.file("config.json")?, ckpt.file("generation_config.json").ok().as_deref())?;
+    let (config, form) = declared(&ckpt.file("config.json")?, ckpt.file_if_any("generation_config.json")?.as_deref())?;
+    // A routed expert, unless they are all in one, has tensors of its own, and so has a part of the n-gram table. They are
+    // named one by one, for a checkpoint that can have them.
+    let experts = if form == Form::Bf16 { 0 } else { config.moe.experts * config.mixers.len() as u64 };
+    let parts = config.ngram.as_ref().map_or(0, |n| n.parts);
+    if experts + parts > ckpt.tensors.len() as u64 {
+        return Err(FormatError::Inventory(format!(
+            "config.json: {} experts in each of {} layers and {parts} parts of an n-gram table, and the checkpoint has {} tensors",
+            config.moe.experts,
+            config.mixers.len(),
+            ckpt.tensors.len()
+        )));
+    }
     let wanted = inventory(&config, form);
     for w in &wanted {
         ckpt.expect(&w.name, &w.shape, w.dtype)?;

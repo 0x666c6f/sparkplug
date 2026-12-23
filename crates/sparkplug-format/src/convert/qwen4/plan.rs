@@ -315,7 +315,7 @@ pub(in crate::convert) fn tensors(
     c.ngram.as_ref().map_or(Ok(()), |n| l.ngram(n))?;
     let last = Place { name: "final.".into(), param: "final_residual.".into(), layer: LAYER_GLOBAL, sec: SecKey::Trunk };
     l.residual(&last, [R::FinalNorm, R::FinalMixIn, R::FinalMixOut], false)?;
-    l.b.rope_table(c.rope_table());
+    l.b.rope_table(c.rope_table())?;
     let (head, tensors) = ("head.lm".into(), vec!["lm_head.weight".into()]);
     if l.int4 {
         l.b.int4(head, R::HeadInt4, LAYER_GLOBAL, SecKey::Head, c.vocab, c.dim, Src::Int4(tensors))?;

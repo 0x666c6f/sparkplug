@@ -50,8 +50,10 @@ impl Elem {
 
     /// How many elements of `b` are not finite. Tests bits, not values: it runs over whole tensors.
     fn count(self, b: &[u8]) -> u64 {
+        // A byte counts up to 128 elements, and a register has room for sixteen bytes and not for as many `u64`.
         fn n<const N: usize>(b: &[u8], bad: impl Fn([u8; N]) -> bool) -> u64 {
-            b.chunks_exact(N).map(|c| bad(c.try_into().unwrap()) as u64).sum()
+            let few = |b: &[u8]| b.chunks_exact(N).map(|c| bad(c.try_into().unwrap()) as u8).sum::<u8>();
+            b.chunks(128 * N).map(|b| few(b) as u64).sum()
         }
         match self {
             Elem::Bf16 => n(b, |c| u16::from_le_bytes(c) & 0x7F80 == 0x7F80),
@@ -66,6 +68,15 @@ impl Elem {
     fn first(self, b: &[u8]) -> Option<(u64, f32)> {
         b.chunks_exact(self.bytes()).map(|c| self.value(c)).enumerate().find(|(_, v)| !v.is_finite()).map(|(i, v)| (i as u64, v))
     }
+}
+
+/// The first value of little-endian floats — BF16 if `width` is 2, F32 if 4 — that is NaN or infinite, and its index.
+pub(crate) fn first_of(bytes: &[u8], width: usize) -> Option<(usize, f32)> {
+    let elem = if width == 2 { Elem::Bf16 } else { Elem::F32 };
+    if elem.count(bytes) == 0 {
+        return None;
+    }
+    elem.first(bytes).map(|(i, v)| (i as usize, v))
 }
 
 /// Refuses source values that are not finite. `bytes` are rows `[r0, …)` of the checkpoint tensor
@@ -201,6 +212,23 @@ mod tests {
         }
         for v in [0.0, -0.0, 1.5, f32::MAX, f32::MIN_POSITIVE, 1e-42, f32::NAN, -f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert_eq!(Elem::F32.count(&v.to_le_bytes()) == 1, !v.is_finite(), "{v}");
+        }
+    }
+
+    /// Elements are counted in blocks, whose size no length has to meet and no count may pass.
+    #[test]
+    fn every_element_of_a_tensor_may_be_bad() {
+        let bad = [(Elem::Bf16, &[0xC0, 0x7F][..]), (Elem::F16, &[0x00, 0x7C]), (Elem::F32, &[0, 0, 0x80, 0xFF]), (Elem::E4m3, &[0x7F]), (Elem::E8m0, &[0xFF])];
+        for (elem, bytes) in bad {
+            for n in [0, 1, 127, 128, 129, 255, 256, 257, 1000] {
+                let mut b = bytes.repeat(n);
+                assert_eq!(elem.count(&b), n as u64, "{elem:?}");
+                // One good element among them, in each block.
+                for i in (0..n).step_by(100) {
+                    b[i * bytes.len()..][..bytes.len()].fill(0);
+                }
+                assert_eq!(elem.count(&b), (n - n.div_ceil(100)) as u64, "{elem:?}");
+            }
         }
     }
 

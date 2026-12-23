@@ -1,13 +1,13 @@
 //! The parameters of a Qwen4 MoE `config.json`, read strictly ([`Keys`]), and the canonical form an
 //! artifact stores.
 use serde_json::{json, Value};
-use sparkplug_core::weights::LAYER_GLOBAL;
 use sparkplug_core::ArchId;
 
 use super::hash::NgramHash;
 use crate::convert::dense::HF_INERT;
+use crate::convert::inventory::{check_shape, product, MOST_BLOCKS};
 use crate::convert::keys::{eos_ids, Keys};
-use crate::convert::rope::Rope;
+use crate::convert::rope::{check_head, Rope};
 use crate::FormatError;
 
 /// What mixes the positions of a block.
@@ -101,6 +101,12 @@ pub struct Ngram {
     pub eos: u64,
     /// Tensors the checkpoint splits the table's rows into. An artifact has the table in one.
     pub parts: u64,
+}
+
+/// The heads of an n-gram table, `heads_per_n` for every length from two tokens to `max_n`. `None` is no head at all,
+/// or more than there are numbers.
+fn ngram_heads(max_n: u64, heads_per_n: u64) -> Option<u64> {
+    max_n.checked_sub(1)?.checked_mul(heads_per_n).filter(|heads| *heads > 0)
 }
 
 impl Ngram {
@@ -203,6 +209,9 @@ impl Config {
         }
 
         let blocks = positive(&t, "num_hidden_layers")?;
+        if blocks > MOST_BLOCKS as u64 {
+            return t.shape_error(format!("{blocks} layers"));
+        }
         let mixers = match t.list("layer_types")? {
             Some(l) if l.len() as u64 != blocks => return t.shape_error(format!("`layer_types` has {} entries for {blocks} layers", l.len())),
             Some(l) => l.iter().map(|v| mixer(&t, v)).collect::<Result<Vec<_>, _>>()?,
@@ -218,11 +227,11 @@ impl Config {
         let attention = sparse_attention(&t)?;
         let vocab = positive(&t, "vocab_size")?;
         let dim = positive(&t, "hidden_size")?;
-        Ok(Config {
+        Config {
             arch,
             vocab,
             dim,
-            norm_eps: t.num("rms_norm_eps")?.unwrap_or(1e-6),
+            norm_eps: t.factor("rms_norm_eps")?.unwrap_or(1e-6),
             max_position: or_default(&t, "max_position_embeddings", 32_768)?,
             bos: t.int("bos_token_id")?,
             eos: eos_ids(&t, generation)?,
@@ -234,7 +243,42 @@ impl Config {
             draft: draft(&t, attention.rope_theta)?,
             attention,
             mixers,
-        })
+        }
+        .checked(&t)
+    }
+
+    /// A list of tensors is made of these numbers. Each is a side of one, or two of them multiplied are, and a side
+    /// has 32 bits: what a list adds to that, or doubles, stays a number. So does the size of a table of rows. And a
+    /// head has an entry for each element in tables that are made at once ([`Config::rope_table`]).
+    fn checked(self, k: &Keys) -> Result<Config, FormatError> {
+        let (d, a, m) = (&self.delta_net, &self.attention, &self.moe);
+        let mut sides = vec![
+            ("the vocabulary", [self.vocab, 1]),
+            ("the streams of the residual", [self.branches, self.dim]),
+            ("the rank of the residual", [self.rank, 1]),
+            ("the rows of the key heads", [d.key_heads, d.key_dim]),
+            ("the rows of the value heads", [d.value_heads, d.value_dim]),
+            ("the tokens of a convolution", [d.conv, 1]),
+            ("the rows of the q heads", [a.q_heads, a.head_dim]),
+            ("the rows of the KV heads", [a.kv_heads, a.head_dim]),
+            ("the rows of the index heads", [a.index_heads, a.index_dim]),
+            ("the routed experts", [m.experts, 1]),
+            ("the rows of a routed expert", [m.hidden, 1]),
+            ("the rows of the shared expert", [m.shared_hidden, 1]),
+        ];
+        if let Some(n) = &self.ngram {
+            sides.extend([
+                ("the tokens of the n-gram convolution", [n.conv, 1]),
+                ("the n-gram values of a token", [n.embed_dim, 1]),
+                ("the rows of the n-gram table", [n.table_rows, 1]),
+            ]);
+        }
+        for (what, factors) in sides {
+            let what = format!("{}: {what}", k.what());
+            check_shape(&what, &[product(&what, &factors)?])?;
+        }
+        check_head(k.what(), a.head_dim.max(a.index_dim))?;
+        Ok(self)
     }
 
     /// What a program reads (`docs/ADRs/ADR-014-muse-qwen4.md` §4). Nothing in it depends on how the
@@ -285,7 +329,7 @@ impl Config {
             _ => p.refuse(format!("a mixer of type {m}")),
         });
         let mixers = mixers.collect::<Result<Vec<_>, _>>()?;
-        if mixers.is_empty() || mixers.len() >= LAYER_GLOBAL as usize {
+        if mixers.is_empty() || mixers.len() > MOST_BLOCKS {
             return p.shape_error(format!("{} blocks", mixers.len()));
         }
         let residual = part(&p, "residual", &["branches", "rank"])?;
@@ -308,7 +352,7 @@ impl Config {
         if turned % 2 != 0 || [attention.head_dim, attention.index_dim].iter().any(|h| h % 2 != 0 || turned > *h) {
             return a.shape_error(format!("{turned} elements turn, of heads of {} and {}", attention.head_dim, attention.index_dim));
         }
-        Ok(Config {
+        Config {
             arch,
             vocab: positive(&p, "vocab_size")?,
             dim: positive(&p, "dim")?,
@@ -336,7 +380,8 @@ impl Config {
             ngram: p.object("ngram")?.map(|n| canonical_ngram(&n, &mixers)).transpose()?,
             draft: p.flag("draft")?.map_or_else(|| p.refuse("no `draft`"), Ok)?,
             mixers,
-        })
+        }
+        .checked(&p)
     }
 
     /// The inverse frequencies of the elements of a head that turn, then zeros for those that do not:
@@ -375,7 +420,8 @@ fn canonical_ngram(n: &Keys, mixers: &[Mixer]) -> Result<Ngram, FormatError> {
         parts: 1,
         hash,
     };
-    if g.max_n < 2 || g.hash.head_rows.len() as u64 != g.heads() || g.embed_dim % g.heads() != 0 {
+    let heads = ngram_heads(g.max_n, g.heads_per_n).filter(|heads| g.embed_dim % heads == 0);
+    if heads != Some(g.hash.head_rows.len() as u64) {
         return n.shape_error(format!("{} heads for n-grams of up to {} tokens, {} values", g.hash.head_rows.len(), g.max_n, g.embed_dim));
     }
     if mixers.get(g.block as usize) != Some(&Mixer::DeltaNet) {
@@ -481,15 +527,23 @@ fn ngram(t: &Keys, vocab: u64, dim: u64, mixers: &[Mixer]) -> Result<Option<Ngra
     };
     let (max_n, heads_per_n) = (or_default(t, "ngram_size", 3)?, or_default(t, "heads_per_ngram", 8)?);
     let embed_dim = or_default(t, "ple_embed_dim", dim)?;
-    let heads = (max_n - 1) * heads_per_n;
-    if heads == 0 || embed_dim % heads != 0 {
-        return t.shape_error(format!("{embed_dim} n-gram values over {heads} heads"));
-    }
+    let heads = match ngram_heads(max_n, heads_per_n) {
+        Some(heads) if embed_dim % heads == 0 => heads,
+        Some(heads) => return t.shape_error(format!("{embed_dim} n-gram values over {heads} heads")),
+        None => return t.shape_error(format!("n-grams of up to {max_n} tokens with {heads_per_n} heads for each length")),
+    };
     let seed = match t.names().any(|n| n == "seed") {
         true => t.need_int("seed")?,
         false => 1234,
     };
-    let hash = NgramHash::derive(vocab, max_n, heads, positive(t, "ngram_vocab_size_base")?, seed);
+    // The heads have distinct numbers of rows, from this one on. So many of them are at least so many rows, and those of
+    // a tensor have 32 bits. Above that nothing is searched: the search would be as long as the numbers say.
+    let from = positive(t, "ngram_vocab_size_base")?;
+    let least = heads.checked_mul(from).zip(heads.checked_mul(heads - 1)).and_then(|(rows, more)| rows.checked_add(more / 2));
+    if least.is_none_or(|rows| rows > u32::MAX as u64) {
+        return t.shape_error(format!("an n-gram table with {heads} heads of {from} rows or more each: the tensor table does not hold so many rows"));
+    }
+    let hash = NgramHash::derive(vocab, max_n, heads, from, seed);
     let parts = positive(t, "split_ngram_parts")?;
     let table_rows = hash.rows().next_multiple_of(or_default(t, "make_ngram_vocab_size_divisible_by", 128)?);
     if table_rows % parts != 0 {

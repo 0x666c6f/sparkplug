@@ -27,6 +27,9 @@ use super::muse::MuseBlock;
 use super::rope::Rope;
 use crate::FormatError;
 
+/// The most layers of a dense model. A drafter's are numbered after them.
+pub(super) const MOST_LAYERS: u64 = u16::MAX as u64 / 2;
+
 /// The default context of a consolidated checkpoint whose `params.json` names none.
 pub const DEFAULT_MAX_POSITION: u64 = 32_768;
 
@@ -272,7 +275,10 @@ fn context(k: &Keys, max: u64, window_if_absent: Option<u64>) -> Result<u64, For
         }
         Some(_) => vec![k.int("sliding_window")?],
     };
-    Ok(windows.into_iter().flatten().filter(|w| *w > 0).fold(max, u64::min))
+    match windows.into_iter().flatten().filter(|w| *w > 0).fold(max, u64::min) {
+        0 => k.shape_error("a context of 0 tokens"),
+        n => Ok(n),
+    }
 }
 
 const QUANTIZED: &str = "the dense converter reads BF16 weights and quantizes them itself";
@@ -317,7 +323,7 @@ pub fn canonical_from_consolidated(v: &Value) -> Result<Vec<u8>, FormatError> {
     };
     let rope = Rope::from_consolidated(&k, max)?;
     let tied = k.flag("tied_embeddings")?.unwrap_or(false);
-    Ok(bytes(canonical(arch_name(&k)?, shape, k.num("norm_eps")?.unwrap_or(1e-5), &rope, context(&k, max, None)?, tied)))
+    Ok(bytes(canonical(arch_name(&k)?, shape, k.factor("norm_eps")?.unwrap_or(1e-5), &rope, context(&k, max, None)?, tied)))
 }
 
 /// What a `config.json` means when it leaves a key out: the defaults of transformers'
@@ -419,7 +425,7 @@ pub fn canonical_from_hf(json: &[u8]) -> Result<Vec<u8>, FormatError> {
     let rope = Rope::from_hf(&k, max)?;
     let tied = k.flag("tie_word_embeddings")?.unwrap_or(false);
     let context = context(&k, max, absent.sliding_window)?;
-    Ok(bytes(canonical(arch_name(&k)?, shape, k.num("rms_norm_eps")?.unwrap_or(absent.eps), &rope, context, tied)))
+    Ok(bytes(canonical(arch_name(&k)?, shape, k.factor("rms_norm_eps")?.unwrap_or(absent.eps), &rope, context, tied)))
 }
 
 /// `(arch, d_model, vocab, hidden, dense dims)` from canonical parameters.
@@ -437,6 +443,14 @@ pub fn parse(v: &Value) -> Result<(ArchId, u64, u64, u64, DenseDims), FormatErro
     let (dim, n_heads) = (k.need_int("dim")?, k.need_int("n_heads")?);
     let (layers, vocab) = (k.need_int("n_layers")?, k.need_int("vocab_size")?);
     let block = k.object("block")?.map(|b| MuseBlock::from_canonical(&b, layers)).transpose()?;
+    // Nothing here depends on these. A runtime has its own for what it cannot read, and they are another model's.
+    k.int("bos_token_id")?;
+    if let Some(id) = k.list("eos_token_ids")?.unwrap_or(&[]).iter().find(|id| !id.is_u64()) {
+        return k.shape_error(format!("`eos_token_ids` holds {id}"));
+    }
+    if let Some(l) = k.str("rope_layout")?.filter(|l| *l != "rotate_half") {
+        return k.refuse(format!("rope_layout {l:?} (the rows of an artifact are \"rotate_half\")"));
+    }
     let head_dim = k.int("head_dim")?.unwrap_or(dim / n_heads.max(1));
     let drafter = k.object("drafter")?.map(|r| Drafter::from_canonical(&r, Model { d: dim, vocab, layers, head_dim })).transpose()?;
     let dd = DenseDims {
@@ -451,7 +465,7 @@ pub fn parse(v: &Value) -> Result<(ArchId, u64, u64, u64, DenseDims), FormatErro
         block,
         drafter,
     };
-    if dd.layers == 0 || dd.kv_heads == 0 || dd.q_heads % dd.kv_heads != 0 || dd.head_dim % 2 != 0 || dd.layers > u16::MAX as u64 / 2 {
+    if dd.layers == 0 || dd.kv_heads == 0 || dd.q_heads % dd.kv_heads != 0 || dd.head_dim % 2 != 0 || dd.layers > MOST_LAYERS {
         return k.shape_error(format!("{} q heads over {} KV heads of {} in {} layers", dd.q_heads, dd.kv_heads, dd.head_dim, dd.layers));
     }
     Ok((arch, dim, vocab, k.need_int("hidden_dim")?, dd))

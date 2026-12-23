@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use sparkplug_core::weights::{TensorFormat, TensorRole, LAYER_GLOBAL};
 
 use super::dense::HF_INERT;
-use super::inventory::{account, Builder, Dims, Planned, SecKey, Src};
+use super::inventory::{account, product, Builder, Dims, Planned, SecKey, Src};
 use super::keys::Keys;
 use super::muse_packed::{self, DRAFTER_RELEASE};
 use super::rope::Rope;
@@ -204,7 +204,7 @@ impl Drafter {
                 format!("{} q heads over {} KV heads of {}", self.q_heads, self.kv_heads, self.head_dim),
             ),
             (
-                self.taps.is_empty() || self.taps.windows(2).any(|w| w[0] >= w[1]) || self.taps.iter().any(|t| t + 1 >= model.layers),
+                self.taps.is_empty() || self.taps.windows(2).any(|w| w[0] >= w[1]) || self.taps.iter().any(|t| *t >= model.layers.saturating_sub(1)),
                 format!("target layers {:?} of a model of {} layers", self.taps, model.layers),
             ),
             (self.mask_token >= model.vocab, format!("mask token {} in a vocabulary of {}", self.mask_token, model.vocab)),
@@ -221,10 +221,19 @@ impl Drafter {
             ),
             (self.norm_eps <= 0.0, format!("a norm epsilon of {}", self.norm_eps)),
         ];
-        match wrong.into_iter().find(|(wrong, _)| *wrong) {
-            Some((_, what)) => k.shape_error(what),
-            None => Ok(self),
+        if let Some((_, what)) = wrong.into_iter().find(|(wrong, _)| *wrong) {
+            return k.shape_error(what);
         }
+        // What the list of its tensors multiplies. The sides that come out of it are looked at there.
+        for (what, factors) in [
+            ("n_heads × head_dim", vec![self.q_heads, self.head_dim]),
+            ("n_kv_heads × head_dim", vec![self.kv_heads, self.head_dim]),
+            ("the rows of the kernels, 4 × conv_taps × conv_groups", vec![4, self.conv_taps, self.conv_groups]),
+            ("target layers × the model's columns", vec![self.taps.len() as u64, model.d]),
+        ] {
+            product(&format!("{}: {what}", k.what()), &factors)?;
+        }
+        Ok(self)
     }
 
     /// Rows of the fused projection: the q heads, the k heads, the v heads.

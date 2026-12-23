@@ -251,3 +251,105 @@ fn the_format_comes_from_the_artifact() {
         assert!(e.to_string().contains("the tokenizer has no <|"), "{e}");
     }
 }
+
+/// A generator of small numbers, the same ones every time.
+struct Dice(u64);
+
+impl Dice {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+}
+
+/// Which call a result belongs to, for calls and results with ids that come twice, that belong to no call or to one of
+/// the turn before, and that are missing: Muse-Glimmer names the function of the last call with the id, and Qwen4 sorts
+/// the results of a turn by the first of its calls.
+#[test]
+fn results_find_their_calls_by_id() {
+    let mut dice = Dice(0x5EED);
+    let (mut sorted, mut kept) = (0, 0);
+    for round in 0..300 {
+        let ids = 1 + dice.below(12);
+        let mut some = || -> Vec<Option<String>> {
+            let id = |dice: &mut Dice| {
+                dice.below(ids + 1).checked_sub(usize::from(round % 3 == 0)).map(|i| if i % 5 == 4 { format!("{i}") } else { format!("\"c{i}\"") })
+            };
+            (0..1 + dice.below(10)).map(|_| id(&mut dice)).collect()
+        };
+        let turns = [[some(), some()], [some(), some()]];
+        let member = |key: &str, id: &Option<String>| id.as_ref().map_or(String::new(), |id| format!(", \"{key}\": {id}"));
+        // Calls and results are numbered through both turns.
+        let (mut calls, mut order, mut messages) = (vec![], vec![], vec!["{\"role\": \"user\", \"content\": \"go\"}".to_string()]);
+        for [these, results] in &turns {
+            let call = |(i, id): (usize, &Option<String>)| {
+                format!("{{\"function\": {{\"name\": \"f{}\", \"arguments\": {{}}}}{}}}", calls.len() + i, member("id", id))
+            };
+            messages.push(format!("{{\"role\": \"assistant\", \"tool_calls\": [{}]}}", these.iter().enumerate().map(call).collect::<Vec<_>>().join(", ")));
+            let from = order.len();
+            let result =
+                |(i, id): (usize, &Option<String>)| format!("{{\"role\": \"tool\", \"content\": \"result {};\"{}}}", from + i, member("tool_call_id", id));
+            messages.extend(results.iter().enumerate().map(result));
+            calls.extend(these.iter());
+            order.extend(from..from + results.len());
+            let first = |id: &Option<String>| id.as_ref().and_then(|id| these.iter().position(|c| c.as_ref() == Some(id)));
+            if results.iter().all(|id| first(id).is_some()) {
+                order[from..].sort_by_key(|&i| first(&results[i - from]));
+                sorted += 1;
+            } else {
+                kept += 1;
+            }
+        }
+        let text = format!("{{\"messages\": [{}]}}", messages.join(", "));
+        let request = request(&text);
+        let prompt = ChatFormat::Qwen4.render(&request).unwrap().to_string();
+        let got: Vec<usize> = prompt.split("result ").skip(1).map(|r| r.split(';').next().unwrap().parse().unwrap()).collect();
+        assert_eq!(got, order, "{text}");
+
+        let results: Vec<&Option<String>> = turns.iter().flat_map(|[_, results]| results).collect();
+        let last = |id: &Option<String>| id.as_ref().and_then(|id| calls.iter().rposition(|c| c.as_ref() == Some(id)));
+        match ChatFormat::MuseGlimmer.render(&request) {
+            Ok(p) => {
+                let p = p.to_string();
+                let got: Vec<&str> = p.split("<tool_output name=\"").skip(1).map(|r| r.split('"').next().unwrap()).collect();
+                let want: Vec<String> =
+                    results.iter().map(|id| last(id).map_or_else(|| id.as_ref().unwrap().trim_matches('"').to_string(), |i| format!("f{i}"))).collect();
+                assert_eq!(got, want, "{text}");
+            }
+            Err(e) => assert!(results.contains(&&None) && e.0.contains("no `tool_call_id`"), "{text}: {e}"),
+        }
+    }
+    assert!(sorted > 100 && kept > 100, "{sorted} runs of results are sorted, {kept} are not");
+}
+
+/// The server takes requests of 32 MB. These come close, and each held a thread for minutes or hours: it looked through
+/// all keys of an object for each key, through all calls for each result, and moved all parts of a text for each blank.
+#[test]
+fn the_largest_requests_are_rendered_in_seconds() {
+    let joined = |n: usize, one: &dyn Fn(usize) -> String| (0..n).map(one).collect::<Vec<_>>().join(",");
+    let user = r#"{"role":"user","content":"go"}"#;
+    let arguments = format!(
+        r#"{{"messages":[{user},{{"role":"assistant","tool_calls":[{{"id":"c","function":{{"name":"f","arguments":{{{}}}}}}}]}}]}}"#,
+        joined(1_000_000, &|i| format!("\"key {i}\":{i}"))
+    );
+    const CALLS: usize = 200_000;
+    let results = format!(
+        r#"{{"messages":[{user},{{"role":"assistant","tool_calls":[{}]}},{}]}}"#,
+        joined(CALLS, &|i| format!(r#"{{"id":"c{i}","function":{{"name":"f","arguments":{{}}}}}}"#)),
+        joined(CALLS, &|i| format!(r#"{{"role":"tool","tool_call_id":"c{}","content":"r"}}"#, CALLS - 1 - i))
+    );
+    let blanks = format!(r#"{{"messages":[{user},{{"role":"assistant","content":[{}]}}]}}"#, joined(900_000, &|_| r#"{"type":"text","text":" "}"#.into()));
+    for (what, text) in [("arguments", arguments), ("results", results), ("blanks", blanks)] {
+        assert!((16 << 20..32 << 20).contains(&text.len()), "{what}: {} bytes", text.len());
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let r = request(&text);
+            let lengths = [ChatFormat::MuseGlimmer, ChatFormat::Qwen4].map(|f| f.render(&r).unwrap().segments.len());
+            let _ = done.send(lengths);
+        });
+        let lengths = finished.recv_timeout(std::time::Duration::from_secs(60)).unwrap_or_else(|e| panic!("{what}: no prompt after a minute ({e})"));
+        assert!(lengths.iter().all(|n| *n > 10), "{what}: {lengths:?}");
+    }
+}

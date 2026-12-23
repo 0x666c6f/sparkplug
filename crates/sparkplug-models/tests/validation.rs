@@ -1,11 +1,11 @@
 //! Starting on an artifact with a number in it that is wrong (`tests/inventory.rs` has those that lack a
 //! tensor). The format holds the tensors of a file to the shapes that its parameters give, so it says nothing
-//! about a parameter that is in no shape, and a tensor of no rows is as good as another. Such a file verifies
-//! and opens. The program used to divide by the number, to have a kernel fail every request, or to answer as
-//! another model than the file describes.
+//! about a parameter that is in no shape. Such a file verifies and opens. The program used to divide by the
+//! number, to have a kernel fail every request, or to answer as another model than the file describes.
 //!
 //! What a file cannot be made to say to `MmapStore`, a store of another kind can: those tests go through
-//! `MemStore`, which compares nothing with the parameters.
+//! `MemStore`, which compares nothing with the parameters. A tensor of no rows is one of these, and so are end
+//! tokens that are no list (`refused_past_the_format`): the converter makes no such file, and none opens.
 mod common;
 
 use std::path::{Path, PathBuf};
@@ -69,6 +69,25 @@ fn refused_by_name(params: &Value, recipe: RecipeId, changes: &[(&str, Value, &s
     assert!(started.is_empty(), "{started:#?}");
 }
 
+/// What the format refuses for itself, the model has to refuse as well: not every store is a file. For each change
+/// the converter's inventory has no artifact of such parameters and a file that has them neither verifies nor opens,
+/// both with the format's words; and the model that is given them all the same refuses them by name, with its own.
+fn refused_past_the_format(params: &Value, recipe: RecipeId, changes: &[(&str, Value, &str, &str)]) {
+    let good = wide::artifact(params, recipe, 7).unwrap();
+    for (at, value, says, format_says) in changes {
+        let what = format!("{at} = {value}");
+        let made = wide::artifact(&with(params, at, value), recipe, 7).map(|_| ());
+        assert!(matches!(&made, Err(FormatError::Inventory(m)) if m.contains(format_says)), "{what}, expected `{format_says}`: {made:?}");
+        let store = reparametrised(Parts::of(&good).unwrap(), |p| *p.pointer_mut(at).unwrap() = value.clone());
+        let (_dir, path) = file(store.bytes());
+        for opened in [verify(&path, None).map(|_| ()), MmapStore::open(&path, ResidencyPolicy::Auto).map(|_| ())] {
+            assert!(matches!(&opened, Err(FormatError::Invalid(m)) if m.contains(format_says)), "{what}, expected `{format_says}`: {opened:?}");
+        }
+        let said = model_from_store(&store, &RouterConfig::default()).map(|a| a.spec().clone()).map_err(|e| e.to_string());
+        assert!(matches!(&said, Err(e) if e.contains(says)), "{what}, expected `{says}`: {said:?}");
+    }
+}
+
 fn hybrid() -> Value {
     serde_json::from_str(&params_json()).unwrap()
 }
@@ -79,7 +98,9 @@ fn dense() -> Value {
     serde_json::from_slice(store.metadata(MetaKind::Params).unwrap()).unwrap()
 }
 
-/// The converter reads none of the first four, and takes a shape of no rows from the others.
+/// The converter reads none of the first four, and the two of the GDP mixer are rows of tensors that have others.
+/// The last three are a tensor of no rows, which the converter refuses by the tensor's name: the model says which
+/// number it was.
 #[test]
 fn a_size_the_hybrid_cannot_run_with_is_refused_by_its_name() {
     refused_by_name(
@@ -91,11 +112,17 @@ fn a_size_the_hybrid_cannot_run_with_is_refused_by_its_name() {
             ("/moe/num_experts_per_tok", json!(9), "9 of 8 experts"),
             ("/moe/num_experts_per_tok", json!(200_000_000), "200000000 of 8 experts"),
             ("/dsa/topk", json!(0), "dsa.topk is 0"),
-            ("/dsa/n_heads", json!(0), "dsa.n_heads is 0"),
-            ("/dsa/head_dim", json!(0), "dsa.head_dim is 0"),
             ("/gdp/qk_head_dim", json!(0), "gdp.qk_head_dim is 0"),
             ("/gdp/num_householder", json!(0), "gdp.num_householder is 0"),
-            ("/moe/num_experts", json!(0), "moe.num_experts is 0"),
+        ],
+    );
+    refused_past_the_format(
+        &hybrid(),
+        HYBRID,
+        &[
+            ("/dsa/n_heads", json!(0), "dsa.n_heads is 0", "blk.1.dsa.indexer.wq_b: a side of [0, 64] is 0"),
+            ("/dsa/head_dim", json!(0), "dsa.head_dim is 0", "blk.1.dsa.indexer.wq_b: a side of [0, 64] is 0"),
+            ("/moe/num_experts", json!(0), "moe.num_experts is 0", "blk.1.moe.gate: a side of [0, 64] is 0"),
         ],
     );
     // The converter makes no file that has a 0 in one of these. A store can say so all the same.
@@ -216,7 +243,8 @@ fn a_router_that_keeps_no_route_or_cuts_at_no_number_is_refused() {
     }
 }
 
-/// The converter takes any finite `norm_eps`, a context of nothing, and end tokens of any type.
+/// Of canonical parameters (WEIGHT_FORMAT.md §5.1) the converter takes any finite `norm_eps` and a context of nothing.
+/// End tokens that are no list, and a layout of the rotation that is no string, it refuses as the model does.
 #[test]
 fn a_number_the_dense_model_cannot_run_with_is_refused_by_its_name() {
     let mut params = dense();
@@ -234,9 +262,15 @@ fn a_number_the_dense_model_cannot_run_with_is_refused_by_its_name() {
             ("/norm_eps", json!(1e300), "norm_eps is 1e+300"),
             ("/norm_eps", json!(1e-60), "norm_eps is "),
             ("/max_position_embeddings", json!(0), "max_position_embeddings is 0"),
-            ("/eos_token_ids", json!(7), "eos_token_ids is 7"),
-            ("/eos_token_ids", json!("2"), "eos_token_ids is "),
-            ("/rope_layout", json!(["interleaved"]), "rope_layout ["),
+        ],
+    );
+    refused_past_the_format(
+        &params,
+        RecipeId::INT4,
+        &[
+            ("/eos_token_ids", json!(7), "eos_token_ids is 7", "params.json: `eos_token_ids` is 7, expected a list"),
+            ("/eos_token_ids", json!("2"), "eos_token_ids is ", "params.json: `eos_token_ids` is \"2\", expected a list"),
+            ("/rope_layout", json!(["interleaved"]), "rope_layout [", "params.json: `rope_layout` is [\"interleaved\"], expected a string"),
         ],
     );
     assert!(made_of(&params, RecipeId::INT4, &RouterConfig::default()).is_ok());
