@@ -518,6 +518,13 @@ class AgainstTheLaunchers(unittest.TestCase):
         self.compare(calls_of(replace(NANO, d_model=3104), "dsa 1"))
         self.compare(calls_of(replace(NANO, idx_dim=252, head_dim=4), "dsa "))
 
+    def test_a_router_that_k05_has_no_kernel_for(self):
+        """limits.py launched it for any number of experts and routes, and read a gate of any width sixteen bytes at a time."""
+        for other in (dict(experts=1025), dict(top_k=33), dict(experts=9)):
+            self.refuse("router ", **other)
+        for other in (dict(experts=1024, top_k=32), dict(experts=10), dict(d_model=3068), dict(d_model=3064)):
+            self.compare(calls_of(replace(NANO, **other), "router "))
+
     def test_random_geometries(self):
         rng = random.Random(6)
         calls = []
@@ -555,6 +562,8 @@ class Constants(unittest.TestCase):
         (limits.GDP_SMEM, "sparkplug-cuda/kernels/k09_decode.cu", r" kSmemLimit = (\d+)"),
         (limits.GDP_MAX_ROWS, "sparkplug-cuda/kernels/k09_decode.cu", r" kMaxRows = (\d+)"),
         (limits.GDP_MAX_ROWS - limits.GDP_MAX_CHAIN, "sparkplug-cuda/kernels/k09_decode.cu", r" kMaxChain = kMaxRows - (\d+)"),
+        (limits.ROUTER_EXPERTS, "sparkplug-cuda/kernels/k05_router.cu", r" kMaxExperts = (\d+)"),
+        (limits.ROUTER_ROUTES, "sparkplug-cuda/kernels/k05_router.cu", r" kMaxTopK = (\d+)"),
         (limits.LINE_ROWS["k06"], "sparkplug-cuda/kernels/k06_experts.cu", r" kStepRows = (\d+)"),
         (limits.LINE_ROWS["k07"], "sparkplug-cuda/kernels/k06_experts.cu", r" kLineRows = (\d+)"),
         (limits.BATCH_ROWS, "sparkplug-cuda/kernels/k06_batch.cu", r" kBatchRows = (\d+)"),

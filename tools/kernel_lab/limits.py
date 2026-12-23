@@ -349,6 +349,8 @@ def linear(m, rows, steps=True, commit=False, hint=1, wide_window=True, warps=16
 
 # ---- K05 ------------------------------------------------------------------------------------------
 
+ROUTER_EXPERTS, ROUTER_ROUTES = 1024, 32  # that a lane's mask holds; and of a row, one a lane
+
 
 def router_gate(g, rows, in_flight=True):
     """The gate for up to eight rows. `in_flight`: False for the builds before 919bb23, whose kernel had twice the
@@ -360,7 +362,9 @@ def router_gate(g, rows, in_flight=True):
 
 def k05(g, rows, entry_rows=0, gate_once=True, in_flight=True):
     """`gate_once`: False for the builds up to 411c82a, which read the gate of a batch once per eight rows."""
-    if rows > 8 and entry_rows and gate_once and 8 * g.d_model * 2 <= BLOCK_SHARED_DEFAULT:
+    if g.top_k > min(g.experts, ROUTER_ROUTES) or g.experts > ROUTER_EXPERTS:
+        raise DoesNotFit(f"K05: top-{g.top_k} of {g.experts} experts; at most {ROUTER_ROUTES} of {ROUTER_EXPERTS}")
+    if rows > 8 and entry_rows and gate_once and g.d_model % 8 == 0 and 8 * g.d_model * 2 <= BLOCK_SHARED_DEFAULT:
         out = [launch("k_router_gate_rows", (ceil_div(g.experts, 32), ceil_div(rows, 8)), 512, 8 * g.d_model * 2)]
     elif rows <= 8 or entry_rows:
         out = [router_gate(g, r, in_flight) for r in split_rows(rows, 8)]
