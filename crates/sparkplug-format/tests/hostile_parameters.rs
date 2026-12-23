@@ -275,6 +275,35 @@ fn sizes_that_no_model_has_are_refused_though_the_w25_file_agrees() {
     assert!(!m.contains("W25"), "{m}");
 }
 
+/// A W25 file that ends before its header or its directory does is whole on the disk, and is no W25 file. Read all
+/// the same, its end came back as a failure to read it.
+#[test]
+fn a_w25_file_that_ends_before_its_directory_is_no_failure_to_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = fixture::write_checkpoint(dir.path(), 7).unwrap();
+    let whole = std::fs::read(&paths.w25).unwrap();
+    let layers = W25File::open(&paths.w25).unwrap().header.num_layers as usize;
+    let directory = 64 + 64 * layers;
+    let mut o = options(&paths.checkpoint, RecipeId::W25_INT4_MXFP8);
+    (o.w25, o.shortlist) = (Some(paths.w25.clone()), Some(paths.shortlist));
+    dry_run(&o).unwrap();
+    let of_layers = format!("the directory of its {layers} layers takes {directory}");
+    for (len, says) in [(0, "its header takes 64"), (10, "its header takes 64"), (63, "its header takes 64"), (64, &of_layers), (directory - 1, &of_layers)] {
+        std::fs::write(&paths.w25, &whole[..len]).unwrap();
+        let e = W25File::open(&paths.w25).map(|_| ()).unwrap_err();
+        assert!(matches!(&e, FormatError::Inventory(m) if m.contains(&format!("{len} bytes")) && m.contains(says)), "{len} bytes: {e:?}");
+        assert_eq!(dry_run(&o).map(|_| ()), Err(e), "{len} bytes");
+    }
+    // The header and the directory alone are read, and then do not agree with the size of the file.
+    std::fs::write(&paths.w25, &whole[..directory]).unwrap();
+    W25File::open(&paths.w25).unwrap();
+    let m = refusal("without its records", dry_run(&o));
+    assert!(m.contains(&format!("file is {directory} bytes")), "{m}");
+    // A file that is not there is one that cannot be read.
+    std::fs::remove_file(&paths.w25).unwrap();
+    assert!(matches!(W25File::open(&paths.w25).map(|_| ()), Err(FormatError::Io(_))));
+}
+
 /// The numbers that no tensor has for a side, which only the engine reads. An artifact with one of these converted and
 /// verified, and then did not start, or ran with a number of the engine's own instead.
 #[test]
