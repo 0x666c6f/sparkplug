@@ -90,7 +90,7 @@ class Core:
         self._path = quote(url.path.rstrip("/").removesuffix("/v1").rstrip("/"), safe="/%:@!$&'()*+,;=")
         self.base_url = f"{url.scheme}://{url.netloc}{self._path}"
         netloc = url.netloc if url.netloc.isascii() else f"{host}:{port}"
-        self._headers = {"Host": netloc, "User-Agent": f"sparkplug-client/{VERSION}", "Connection": "keep-alive" if self._pool else "close"}
+        self._headers = {"Host": netloc, "User-Agent": f"sparkplug-client/{VERSION}", "Connection": "keep-alive" if self._pool is not None else "close"}
         if api_key is not None:
             if not api_key.isascii() or not api_key.isprintable():
                 raise ValueError("api_key has characters that no HTTP header can have")
@@ -102,7 +102,7 @@ class Core:
     # -- Requests -------------------------------------------------------------------------------------
 
     def close(self) -> None:
-        if self._pool:
+        if self._pool is not None:
             self._pool.close()
 
     def begin(self) -> Optional[float]:
@@ -111,7 +111,7 @@ class Core:
 
     async def _connect(self, until: Optional[float]) -> "tuple[Any, bool]":
         """A connection for the next request, and whether it is one that was kept."""
-        while self._pool and (connection := self._pool.take()):
+        while self._pool is not None and (connection := self._pool.take()):
             # The server may have closed it meanwhile. Then it has seen nothing of this request, which goes over a new one.
             if await connection.alive():
                 connection.until = until
