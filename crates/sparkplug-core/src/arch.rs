@@ -170,7 +170,7 @@ impl GridBitmap {
     }
 }
 
-/// One prefill pass over `len` positions starting at `start`. Prefill ends before the prompt's last
+/// One segment of a prefill pass over `len` positions starting at `start`. Prefill ends before the prompt's last
 /// token: that token is row 0 of the request's first decode step, which samples the first token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrefillRows {
@@ -180,10 +180,77 @@ pub struct PrefillRows {
     /// Ring entry holding the state before the pass, and the entry receiving the state after it.
     pub ring_in: u32,
     pub ring_out: u32,
-    /// Also write the MTP block's KV rows and indexer keys of the pass (a request that
-    /// speculates). Row `r` pairs the final hidden vector of its position with the token after
-    /// it, so the id buffer then holds `len + 1` ids.
+    /// Also write the MTP block's KV rows and indexer keys. Each hidden row pairs
+    /// with the next id of this prompt, including at the end of a segment.
     pub mtp: bool,
+}
+
+/// A single traversal of the weights. Token ids and activation rows are consecutive in
+/// segment order. Each segment has its own slot record, bitmap and absolute KV positions.
+/// Only the first decode step consumes the final prompt token and produces logits.
+#[derive(Clone, Copy, Debug)]
+pub struct PrefillPass<'a> {
+    prompts: &'a [PrefillRows],
+    rows: u32,
+    entry: usize,
+}
+
+/// Offsets into the packed activations, slot records and checkpoint staging, respectively.
+#[derive(Clone, Copy, Debug)]
+pub struct PrefillSegment {
+    pub prompt: PrefillRows,
+    pub first: u32,
+    pub entry: usize,
+    pub record: usize,
+}
+
+impl PrefillSegment {
+    pub fn slot(self, control: &ControlAddrs) -> Dev {
+        control.slot + (self.entry * crate::backend::SpkSlotView::BYTES) as u64
+    }
+}
+
+impl<'a> PrefillPass<'a> {
+    pub fn new(prompts: &'a [PrefillRows]) -> Result<Self, ArchError> {
+        if prompts.is_empty() || prompts.iter().any(|p| p.len == 0) {
+            return Err(ArchError::Unsupported("empty prefill pass or segment".into()));
+        }
+        let rows = prompts.iter().try_fold(0u32, |n, p| n.checked_add(p.len)).ok_or_else(|| ArchError::Unsupported("prefill row count overflow".into()))?;
+        Ok(Self { prompts, rows, entry: 0 })
+    }
+
+    pub fn rows(self) -> u32 {
+        self.rows
+    }
+
+    pub fn prompts(self) -> &'a [PrefillRows] {
+        self.prompts
+    }
+
+    /// Consecutive segments that track the drafter share its projections too. Each
+    /// run uses scratch from row zero and the original slot records. The returned
+    /// offset selects its hidden rows and successor ids in the parent pass.
+    pub fn mtp_runs(self) -> impl Iterator<Item = (u32, Self)> + 'a {
+        let (mut first, mut entry) = (0, self.entry);
+        self.prompts.chunk_by(|a, b| a.mtp == b.mtp).filter_map(move |prompts| {
+            let rows = prompts.iter().map(|p| p.len).sum::<u32>();
+            let run = Self { prompts, rows, entry };
+            let offset = first;
+            first += rows;
+            entry += prompts.len();
+            prompts[0].mtp.then_some((offset, run))
+        })
+    }
+
+    pub fn segments(self) -> impl Iterator<Item = PrefillSegment> + Clone + 'a {
+        let (mut first, mut record) = (0, 0);
+        self.prompts.iter().enumerate().map(move |(i, &prompt)| {
+            let segment = PrefillSegment { prompt, first, entry: self.entry + i, record };
+            first += prompt.len;
+            record += prompt.checkpoints.count() as usize;
+            segment
+        })
+    }
 }
 
 /// A (role, layer, format) the architecture needs.
@@ -225,11 +292,12 @@ impl ScratchPlan {
 pub struct ControlAddrs {
     /// The step control blocks (`SpkStepCtl`), one per entry of a step program.
     pub ctl: Dev,
-    /// The slot records (`SpkSlotView`), one per entry; prefill runs on the first.
+    /// The slot records (`SpkSlotView`), one per step entry or prefill segment.
     pub slot: Dev,
-    /// u32 token ids of the current prefill pass.
+    /// Consecutive u32 ids. For MTP, one extra id on a single segment, or a second
+    /// array of per-row successors after the packed ids on multiple segments.
     pub ids: Dev,
-    /// The 16-byte (two little-endian u64 words) checkpoint bitmap of the current prefill pass.
+    /// One 16-byte little-endian checkpoint bitmap per prefill segment.
     pub checkpoint_bitmap: Dev,
     /// Staging for GDP checkpoints emitted by prefill (one ring-entry-sized record per set bit).
     pub checkpoint_out: Dev,
@@ -298,6 +366,16 @@ pub trait ModelArch: Send + Sync + 'static {
 
 pub trait BoundArch: Send {
     fn emit_prefill(&self, rows: PrefillRows, sink: &mut dyn Backend) -> Result<(), ArchError>;
+    /// Only programs that isolate every segment in their stateful kernels opt in.
+    fn packs_prefill(&self) -> bool {
+        false
+    }
+    fn emit_prefill_pass(&self, pass: PrefillPass<'_>, sink: &mut dyn Backend) -> Result<(), ArchError> {
+        match pass.prompts() {
+            &[rows] => self.emit_prefill(rows, sink),
+            _ => Err(ArchError::Unsupported("packed prefill".into())),
+        }
+    }
     fn emit_step(&self, shape: StepShape, sink: &mut dyn Backend) -> Result<(), ArchError>;
     fn outputs(&self) -> ProgramOutputs;
     /// Turns the Q2 screen on for later `HeadMode::Screen` steps, with its margin and candidate
@@ -349,6 +427,21 @@ pub struct PackedScales {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn segments_and_drafter_runs_keep_their_slot_offsets() {
+        let row = PrefillRows { start: 17, len: 50, checkpoints: GridBitmap(1), ring_in: 0, ring_out: 1, mtp: true };
+        let skip = PrefillRows { start: 0, len: 7, checkpoints: GridBitmap(0), mtp: false, ..row };
+        let prompts = [skip, row, row, skip, row];
+        let pass = PrefillPass::new(&prompts).unwrap();
+        assert_eq!(pass.rows(), 164);
+        let offsets = pass.segments().map(|s| (s.first, s.entry, s.record)).collect::<Vec<_>>();
+        assert_eq!(offsets, [(0, 0, 0), (7, 1, 0), (57, 2, 1), (107, 3, 2), (114, 4, 2)]);
+        let runs = pass.mtp_runs().map(|(first, r)| (first, r.rows(), r.segments().next().unwrap().entry)).collect::<Vec<_>>();
+        assert_eq!(runs, [(7, 100, 1), (114, 50, 4)]);
+        assert!(PrefillPass::new(&[]).is_err());
+        assert!(PrefillPass::new(&[row, PrefillRows { len: 0, ..row }]).is_err());
+    }
 
     #[test]
     fn grid_bitmap_positions() {

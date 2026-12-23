@@ -1,8 +1,8 @@
 //! Random traffic over `SsdStatePool`.
 //!
 //! `state_pool.rs` tests the situations its author thought of. Here the traffic is random:
-//! conversations that share documents, branch, take turns and overlap on a few slots, under every
-//! cache policy, cancelled half-way or not, with idle work in between, with a RAM tier behind the
+//! conversations that share documents, branch, take turns and overlap on a few slots, with drafts or
+//! without, under every cache policy, cancelled half-way or not, with idle work in between, with a RAM tier behind the
 //! slots or without, under budgets for GDP checkpoints, for the tier and for the drive that are often
 //! too small. The engine stops cleanly, is killed or loses its power, in the middle of a commit too;
 //! records rot; the drive fails a call, or the device does, or a check finds that the device computes
@@ -227,6 +227,8 @@ impl World<'_> {
         response.truncate(self.e().setup.pool.capacity_tokens as usize - prompt.len());
         response.reverse();
         let policy = *self.rng.pick(&[UseAndStore, UseAndStore, UseAndStore, UseAndStore, UseAndStore, UseAndStore, UseOnly, Bypass]);
+        let drafts = !self.rng.one_in(3);
+        self.e().drafts = drafts;
         let expected = (self.lockstep && self.sound).then(|| self.expected(&prompt, policy));
         let (before, tier) = (self.e().ssd(), self.e().pool.stats().tier.restores);
         let request = match self.e().acquire(&prompt, policy) {
@@ -237,7 +239,7 @@ impl World<'_> {
         let (slot, at) = (request.lease.slot, request.restored);
         let from_drive = after.restores > before.restores;
         self.note(format_args!(
-            "request on slot {slot}: {policy:?}, {} tokens, resumed at {at}{}",
+            "request on slot {slot}: {policy:?}, drafts: {drafts}, {} tokens, resumed at {at}{}",
             prompt.len(),
             if from_drive { " from the drive" } else { "" }
         ));
@@ -259,7 +261,8 @@ impl World<'_> {
     }
 
     /// Where a lease for `prompt` has to start: at the deepest restore point RAM has for it, in a slot
-    /// or in the RAM tier, and at the better one of that and the deepest on the drive.
+    /// or in the RAM tier, and at the better one of that and the deepest on the drive. For a request that
+    /// drafts, only those with the drafter's KV rows count.
     fn expected(&mut self, prompt: &[TokenId], policy: CachePolicy) -> (Position, Position) {
         if policy == Bypass {
             return (0, 0);
@@ -269,21 +272,26 @@ impl World<'_> {
         let mut ram = 0;
         for slot in 0..e.setup.pool.slots {
             let shared = e.pool.history(slot).iter().zip(prompt).take_while(|(a, b)| a == b).count() as Position;
+            let shared = if e.drafts { shared.min(e.pool.drafted(slot)) } else { shared };
             ram = e.pool.checkpoints(slot).iter().map(|c| c.0).filter(|&at| at <= shared.min(limit)).fold(ram, Position::max);
         }
-        for prefix in e.pool.inner().ram_tier_prefixes() {
+        for prefix in e.pool.inner().ram_tier_prefixes(e.drafts) {
             let at = prefix.len() as Position;
             if at <= limit && prompt.starts_with(&prefix) {
                 ram = ram.max(at);
             }
         }
-        // Every record on the drive that is of a prefix of the prompt.
-        let starts_it = |r: &Entry| {
-            let (tokens, at) = &e.paths[&r.key];
-            *at <= limit && prompt[..*at as usize] == tokens[..*at as usize]
+        // Every record on the drive that is of a prefix of the prompt, under the name that leads further.
+        let under = |name: Vec<TokenId>| {
+            let starts_it = |r: &Entry| {
+                let (tokens, at) = &e.paths[&r.key];
+                *at <= limit && name[..*at as usize] == tokens[..*at as usize]
+            };
+            let records: Vec<Entry> = e.cache().entries().into_iter().filter(starts_it).collect();
+            (records.iter().filter(|r| r.kind == Kind::Checkpoint).map(|r| r.position).max().unwrap_or(0), records)
         };
-        let records: Vec<Entry> = e.cache().entries().into_iter().filter(starts_it).collect();
-        let drive = records.iter().filter(|r| r.kind == Kind::Checkpoint).map(|r| r.position).max().unwrap_or(0);
+        let names = [bare(prompt), prompt.to_vec()].into_iter().skip(e.drafts as usize);
+        let (drive, records) = names.map(under).max_by_key(|found| found.0).unwrap();
         let worth_it = drive >= ram + e.setup.ssd.min_gain.max(1) || drive == limit && drive > ram;
         // Of the KV strips, only those beyond the prefix in RAM are read, and of those that end off
         // the grid, only the one that ends there.
@@ -370,17 +378,17 @@ impl World<'_> {
         let e = self.engine.as_ref().unwrap();
         let on_drive: HashSet<Key> = e.cache().entries().iter().filter(|r| r.kind == Kind::Checkpoint).map(|r| r.key).collect();
         for slot in (0..e.setup.pool.slots).filter(|&s| self.keeps[s as usize]) {
-            let (history, held) = (e.pool.history(slot), e.pool.checkpoints(slot));
+            let (history, mut held) = (e.pool.history(slot), e.pool.checkpoints(slot));
             let deepest = held.iter().map(|c| c.0).max();
+            // Off the grid is where a prompt ended. A path longer than the whole budget is not
+            // written.
+            held.retain(|&(at, kind, _)| (at % GRID != 0 || kind != CheckpointKind::Tail || Some(at) == deepest) && e.cache().fits_path(at));
+            let whole = held.iter().all(|c| c.0 <= e.pool.drafted(slot));
+            let name = if whole { history } else { bare(&history) };
             for (at, kind, _) in held {
-                // Off the grid is where a prompt ended. A path longer than the whole budget is not
-                // written.
-                let kept = (at % GRID != 0 || kind != CheckpointKind::Tail || Some(at) == deepest) && e.cache().fits_path(at);
-                if kept {
-                    let key = key_of(e.cache().root(), &history[..at as usize], GRID as usize);
-                    assert!(on_drive.contains(&key), "the {kind:?} checkpoint of slot {slot} at {at} is not on the drive");
-                    count(&self.tally.complete, 1);
-                }
+                let key = key_of(e.cache().root(), &name[..at as usize], GRID as usize);
+                assert!(on_drive.contains(&key), "the {kind:?} checkpoint of slot {slot} at {at} is not on the drive");
+                count(&self.tally.complete, 1);
             }
         }
     }
@@ -613,7 +621,7 @@ fn random_traffic_resumes_where_it_should_and_never_sees_a_wrong_byte() {
             ("requests that resumed from the drive", &t.from_drive, histories),
             ("requests that resumed from the RAM tier", &t.from_tier, histories / 10),
             ("restores on top of a prefix in RAM", &t.extended, histories / 10),
-            ("restores to the end of the very prompt", &t.whole, histories / 10),
+            ("restores to the end of the very prompt", &t.whole, histories / 15),
             ("restores to the end of another prompt", &t.ends, histories / 10),
             ("failed restores", &t.failed_restores, histories / 10),
             ("aborted spills", &t.aborted_spills, histories / 4),

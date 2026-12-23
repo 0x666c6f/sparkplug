@@ -50,7 +50,7 @@ struct Held {
     checkpoints: Vec<Position>,
 }
 
-/// What the slots hold of a prompt: the search [`StatePool::acquire`] makes, ahead of it.
+/// What the slots hold of a prompt: the search [`StatePool::acquire_for`] makes, ahead of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Offer {
     slots: Vec<Held>,
@@ -62,11 +62,13 @@ pub(super) struct Offer {
 
 impl Offer {
     /// `next[slot]` is the token after the last one of the slot's history, where the engine knows it:
-    /// the one the drafter's last KV row there was made with.
-    pub fn of(pool: &dyn StatePool, next: &[Option<TokenId>], prompt: &[TokenId]) -> Offer {
+    /// the one the drafter's last KV row there was made with. To a request that `drafts`, a slot offers what
+    /// it has the drafter's KV rows of.
+    pub fn of(pool: &dyn StatePool, next: &[Option<TokenId>], prompt: &[TokenId], drafts: bool) -> Offer {
         let held = |(slot, next): (usize, &Option<TokenId>)| {
             let history = pool.history(slot as SlotId);
-            let shared = common_prefix(&history, prompt);
+            let usable = if drafts { pool.drafted(slot as SlotId) as usize } else { history.len() };
+            let shared = common_prefix(&history[..usable], prompt);
             let parts = history.get(shared).or(next.as_ref()) != prompt.get(shared);
             let checkpoints = if shared == 0 { vec![] } else { pool.checkpoints(slot as SlotId).iter().map(|c| c.0).collect() };
             Held { shared: shared as Position, parts, checkpoints }
