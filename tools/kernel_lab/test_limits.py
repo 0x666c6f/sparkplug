@@ -540,6 +540,13 @@ class AgainstTheLaunchers(unittest.TestCase):
             with self.subTest(**other):
                 self.compare(calls_of(replace(NANO, **other), "experts ", "format22 ", "packed ", sparse, ring))
 
+    def test_values_of_an_odd_dimension(self):
+        """K10 takes them and K09 does not. limits.py refused both."""
+        self.refuse("gdp ", value_dim=63)
+        _, refused = self.compare(calls_of(replace(NANO, value_dim=63), "gdp_prefill "))
+        self.assertEqual(refused, 0)
+        self.compare(calls_of(replace(NANO, value_dim=62), "gdp ", "gdp_prefill "))
+
     def test_random_geometries(self):
         rng = random.Random(6)
         calls = []
@@ -713,17 +720,30 @@ class Model(unittest.TestCase):
                 self.assertRegex(out, rf"(?m)^{most + 8} +refused +NO$")
                 self.assertEqual(len(self.printed(name, "--rows", str(most + 8)).splitlines()), 4)  # no table of K09's parts
 
+    def test_a_geometry_without_a_block_of_k09(self):
+        """What fills the block is shown for a geometry that K09 takes, at some number of rows."""
+        for other in (["value_dim=300", "key_dim=8"], ["value_dim=63"], ["value_dim=2", "key_dim=8"], ["key_dim=12"]):
+            with self.subTest(other):
+                out = self.printed("k09", "--rows", "1", *(x for name in other for x in ("--set", name)))
+                self.assertRegex(out, r"(?m)^1 +refused +NO$")
+                self.assertNotIn("part of a block", out)
+        self.assertIn("part of a block", self.printed("k09", "--rows", "8", "--set", "d_model=4096"))  # which eight rows do not fit
+
     def test_what_a_refused_call_was_allowed(self):
         """K03 has another limit than K09: a call that needed less than was allowed, as it seemed, did not fit."""
         self.assertRegex(self.printed("k03 mlp_w1", "--rows", "1", "--set", "d_model=31072"), r"(?m)^1 +refused +98,336 +98,304 +NO$")
         self.assertRegex(self.printed("k09", "--rows", "8", "--set", "d_model=4096"), r"(?m)^8 +refused +\d{3},\d{3} +101,376 +NO$")
+        # Values wider than the block has threads for are refused for that, not for their memory: they had room to spare.
+        self.assertRegex(self.printed("k09", "--rows", "1", "--set", "value_dim=300", "--set", "key_dim=8"), r"(?m)^1 +refused +NO$")
+        rng = random.Random(9)
+        others = [{name: rng.choice((8, 32, 100, 256, 300, getattr(NANO, name) * 8)) for name in rng.sample(list(vars(NANO)), 3)} for _ in range(300)]
         for name, (_, plan) in limits.launchers().items():
-            for d_model in 4096, 31072:
+            for other in (dict(d_model=4096), dict(d_model=31072), *others):
                 try:
-                    plan(replace(NANO, d_model=d_model), 8)
+                    plan(replace(NANO, **other), 8)
                 except DoesNotFit as e:  # with both numbers or none, and never with room to spare
-                    self.assertEqual(e.need is None, e.allowed is None, name)
-                    self.assertGreater(e.need or 1, e.allowed or 0, name)
+                    self.assertEqual(e.need is None, e.allowed is None, (name, other))
+                    self.assertGreater(e.need or 1, e.allowed or 0, (name, other))
 
     def test_any_geometry(self):
         """The command line takes any numbers from 1 on: it shows a table or says why not."""

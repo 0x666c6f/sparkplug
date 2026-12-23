@@ -529,8 +529,18 @@ STATE_PER_THREAD, SCAN_THREADS, PREP_WARPS = 8, 1024, 8
 def gdp_threads(g):
     per_row = g.key_dim // STATE_PER_THREAD
     threads = up(g.value_dim * per_row, 32)
-    if g.key_dim % STATE_PER_THREAD or per_row & (per_row - 1) or per_row > 32 or threads > SCAN_THREADS or g.value_dim % 2 or g.d_model % 2:
+    if g.key_dim % STATE_PER_THREAD or per_row & (per_row - 1) or per_row > 32 or threads > SCAN_THREADS or g.d_model % 2:
         raise DoesNotFit(f"K09/K10: key dimension {g.key_dim}, value dimension {g.value_dim} or d_model {g.d_model}")
+    return per_row, threads
+
+
+def k09_threads(g, factor=True):
+    """`gdp_threads` of a geometry that K09 takes, at some number of rows at least."""
+    per_row, threads = gdp_threads(g)
+    if g.value_dim % 2 or g.value_dim > PREP_WARPS * 32:
+        raise DoesNotFit(f"K09: value dimension {g.value_dim}; an even one, of at most {PREP_WARPS * 32}")
+    if factor and g.householder * (g.key_dim + g.value_dim) + 1 > g.value_dim * g.key_dim:
+        raise DoesNotFit("K09: a factor record does not fit a head's state")
     return per_row, threads
 
 
@@ -578,13 +588,11 @@ def k09_layout(g, rows, factor=True):
 
 
 def k09(g, rows, entries=1, factor=True):
-    per_row, threads = gdp_threads(g)
+    per_row, threads = k09_threads(g, factor)
     if rows > GDP_MAX_ROWS:
         raise DoesNotFit(f"K09: {rows} rows per entry; a window has at most {GDP_MAX_ROWS}")
-    if factor and g.householder * (g.key_dim + g.value_dim) + 1 > g.value_dim * g.key_dim:
-        raise DoesNotFit("K09: a factor record does not fit a head's state")
     need = k09_layout(g, rows, factor)[1]
-    if g.value_dim > PREP_WARPS * 32 or need > GDP_SMEM:
+    if need > GDP_SMEM:
         raise DoesNotFit(f"K09: {rows} rows need {need:,} B of shared memory; a block has {GDP_SMEM:,}", need, GDP_SMEM)
     special = per_row == 16 and rows <= 3
     return [launch(f"k_gdp_step<{16 if special else 0},{rows if special else 0}>", (g.gdp_heads, entries), threads, need, GDP_SMEM)]
@@ -979,8 +987,8 @@ def k09_table(g, rows):
     """What fills a k_gdp_step block, by the rows of a window. None if K09 has no block for any of them."""
     rows = [r for r in rows if r <= GDP_MAX_ROWS]
     try:
-        gdp_threads(g)
-    except DoesNotFit:  # a geometry it does not take, whatever the rows
+        k09_threads(g)
+    except DoesNotFit:
         rows = []
     if not rows:
         return None
