@@ -191,10 +191,15 @@ class Unit:
             connection.close()
 
     def ready(self):
+        """Whether the server says that it is ready, as sparkplug-wait-ready asks. Its 200 alone is not enough: for http.client
+        headers that stop where the connection ends are a whole answer with that status, and whoever else has the port may
+        have a 200 as well."""
         try:
-            return self.call("GET", "/healthz", timeout=2)[0] == 200
-        except (OSError, http.client.HTTPException):
+            status, said = self.call("GET", "/healthz", timeout=2)
+            said = json.loads(said) if status == 200 else None
+        except (OSError, http.client.HTTPException, ValueError, RecursionError):
             return False
+        return isinstance(said, dict) and said.get("status") == "ready"
 
     def ask(self, text, tokens, **more):
         """The body of a chat request."""

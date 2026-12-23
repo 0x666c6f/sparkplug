@@ -565,7 +565,24 @@ class TrialServer(TrialCase):
             self.trial.wait("it is there", 0.1, lambda: next(looks))
 
     def test_whether_it_is_ready(self):
-        for said, ready in (((200, {"status": "ready"}), True), ((503, {"status": "starting"}), False), (b"", False), (b"no HTTP\r\n\r\n", False)):
+        head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+        for said, ready in (
+            ((200, {"status": "ready"}), True),
+            ((200, {"status": "ready", "state": "Busy", "queue_depth": 3}), True),
+            ((503, {"status": "starting"}), False),
+            (b"", False),
+            (b"no HTTP\r\n\r\n", False),
+            # A 200 is not enough: headers that stop where the connection ends, nothing, other words, another server.
+            (head, False),
+            (head[:-9], False),
+            (head + b"Content-Length: 0\r\n\r\n", False),
+            ((200, {"status": "starting"}), False),
+            ((200, {"state": "ready"}), False),
+            ((200, ["ready"]), False),
+            ((200, "ready"), False),
+            ((200, "<html>It works!</html>"), False),
+            ((200, "[" * 100_000), False),
+        ):
             with Mock(lambda _: said) as server:
                 unit = self.unit(server)
                 # It gives up after two seconds and is asked again, as by those who wait for it.
