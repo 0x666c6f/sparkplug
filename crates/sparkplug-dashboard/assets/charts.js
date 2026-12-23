@@ -533,7 +533,9 @@ class Chart {
   show(i, pointer, aloud = false) {
     this.index = i;
     const at = this.mark(i);
-    if (!at || !(pointer || aloud || tip.owner === this)) return;
+    // There are fewer values than there were.
+    if (!at) return this.leave();
+    if (!(pointer || aloud || tip.owner === this)) return;
     const [title, rows] = this.read(i);
     const box = this.plot.getBoundingClientRect();
     tip.show(this, pointer?.clientX ?? box.left + at[0], pointer?.clientY ?? box.top + at[1], title, rows);

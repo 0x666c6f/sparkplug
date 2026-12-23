@@ -21,6 +21,8 @@ const SCHEMA: u32 = 1;
 const BUSY_S: f64 = 10.0;
 /// The time that a frame's percentiles of the first token are over, in s.
 const FIRST_TOKENS_S: f64 = 300.0;
+/// Longer than any request has waited, in ms: three thousand years. Sums of such times and shares of them are numbers still.
+const LONGEST_WAIT_MS: f64 = 1e14;
 /// The most rows of prompts that one pass can have (`--max-prefill-rows`).
 const PASS_ROWS: u64 = 8_192;
 /// The most requests that can run at a time (`--max-concurrency`).
@@ -286,7 +288,7 @@ impl Request {
     fn wait(&self) -> Option<[f64; 4]> {
         let until = self.ttft_ms.or(self.cache.is_none().then_some(self.age_ms as f64))?;
         let others = until - self.queue_ms - self.restore_ms - self.prefill_ms;
-        Some([self.queue_ms, self.restore_ms, self.prefill_ms, others].map(|ms| ms.max(0.0)))
+        Some([self.queue_ms, self.restore_ms, self.prefill_ms, others].map(|ms| ms.clamp(0.0, LONGEST_WAIT_MS)))
     }
 }
 
@@ -925,6 +927,83 @@ mod tests {
             let id = id.as_str().unwrap();
             assert!(page.contains(&format!(" {id}: ['")), "{id}");
         }
+    }
+
+    /// One of a list after the other in no order, but in the same one each time (SplitMix64).
+    struct Pick(u64);
+
+    impl Pick {
+        fn from(&mut self, list: &[Value]) -> Value {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let z = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            let z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            list[((z ^ (z >> 31)) % list.len() as u64) as usize].clone()
+        }
+    }
+
+    #[test]
+    fn whatever_numbers_a_snapshot_has_the_answer_has_none_that_is_not_one() {
+        let float = [0.0, -0.0, 5e-324, 0.3, 1.0, 4_000.0, 1e300, 1.7e308, -7.0, -1.7e308].map(|v| json!(v));
+        let whole = [0, 1, 4_000, NOW - 4_000, NOW, u64::MAX].map(|v| json!(v));
+        let short = [0, 1, 4_000, u32::MAX].map(|v| json!(v));
+        let mut pick = Pick(0);
+        let mut found_limits = 0;
+        for round in 0..4_000 {
+            let mut request = || {
+                let mut r = json!({
+                    "state": pick.from(&["queued", "prefilling", "decoding", "done"].map(|v| json!(v))),
+                    "cache": pick.from(&[Value::Null, json!("miss")]), "finish": pick.from(&[Value::Null, json!("stop"), json!("rejected")]),
+                });
+                for (names, list) in [
+                    (&["submitted_unix_ms", "age_ms"][..], &whole[..]),
+                    (&["prompt_tokens", "cached_tokens", "prefilled_tokens"], &short),
+                    (&["queue_ms", "restore_ms", "prefill_ms"], &float),
+                    (&["ttft_ms"], &[&float[..], &[Value::Null]].concat()),
+                ] {
+                    names.iter().for_each(|name| r[*name] = pick.from(list));
+                }
+                r
+            };
+            let mut changes = vec![("/recent", json!([request(), request(), request()])), ("/frame/requests", json!([request(), request()]))];
+            for (places, list) in [
+                (
+                    &[
+                        "/build/started_unix_ms",
+                        "/engine/kv_bytes_per_slot",
+                        "/engine/ring_bytes_per_slot",
+                        "/frame/unix_ms",
+                        "/frame/memory/total_bytes",
+                        "/frame/memory/available_bytes",
+                    ][..],
+                    &whole[..],
+                ),
+                (&["/engine/slots", "/engine/max_concurrency", "/frame/latency/itl_us/p50"], &short),
+                (
+                    &[
+                        "/engine/peak_bytes_per_s",
+                        "/engine/sustained_bytes_per_s",
+                        "/frame/uptime_s",
+                        "/frame/load/streams_per_step",
+                        "/frame/decode/busy_ratio",
+                        "/frame/prefill/busy_ratio",
+                        "/frame/prefill/tokens_per_s/ewma10",
+                        "/frame/bandwidth/bytes_per_s",
+                    ],
+                    &float,
+                ),
+            ] {
+                changes.extend(places.iter().map(|at| (*at, pick.from(list))));
+            }
+            let Bottlenecks { throughput: t, first_token: f, .. } = with(&changes);
+            assert!(t.window_s > 0.0 && t.window_s <= 10.0 && f.mean_ms.is_none_or(|ms| ms.is_finite() && ms >= 0.0), "{round}: {t:?} {f:?}");
+            for (limit, shares, text) in [(t.limit.is_some(), shares(&t), &t.text), (f.finding.limit.is_some(), shares(&f.finding), &f.finding.text)] {
+                let whole = shares.iter().all(|share| (0.0..=1.0).contains(share)) && (shares.iter().sum::<f64>() - 1.0).abs() < 1e-5;
+                assert!(if limit { whole } else { shares.is_empty() }, "{round}: {shares:?} {changes:?}");
+                assert!(!text.contains("NaN") && !text.contains("inf"), "{round}: {text}");
+                found_limits += u32::from(limit);
+            }
+        }
+        assert!(found_limits > 5_000, "most of them have something to say: {found_limits}");
     }
 
     #[test]
