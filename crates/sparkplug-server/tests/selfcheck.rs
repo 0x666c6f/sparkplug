@@ -120,16 +120,14 @@ async fn a_device_that_computes_something_else_is_found_out() {
     let trusted = guard.trusted();
 
     armed.store(true, SeqCst);
-    let (app, request) = (rig.app.clone(), chat(&chat_for("hello", 900, true)));
-    let open = tokio::spawn(async move { call(&app, request).await });
-    until("a stream is open", || rig.engine.stats().steps > 0).await;
+    let open = open_stream(&rig.app, chat(&chat_for("hello", 900, true))).await;
     let (status, v) = ask_for_a_check(&rig).await;
     assert_eq!((status, error_code(&v).as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "self_check_failed"), "{v}");
     let how = v["error"]["message"].as_str().unwrap();
     assert!(how.starts_with("the answer to the prompt \"counting\" is wrong: token ") && how.contains(" of 24 is "), "{how}");
 
     assert_eq!(guard.condemned().await, format!("the self-check failed: {how}"));
-    let (_, _, streamed) = tokio::time::timeout(STUCK, open).await.expect("the stream hangs").unwrap();
+    let streamed = tokio::time::timeout(STUCK, open).await.expect("the stream hangs").unwrap();
     let events = sse_events(&streamed);
     let Some(SseEvent::Data(last)) = events.last() else { panic!("{streamed}") };
     assert_eq!(error_code(last), "device_fault", "{streamed}");
@@ -227,14 +225,12 @@ async fn a_numeric_fault_of_a_device_that_computes_wrong_ends_the_server() {
     let rig = guarded(server_config(), EngineOptions { slots: 4, max_concurrency: 4, after: Some(after), ..Default::default() }, checking);
     let guard = rig.state.guard().clone();
     let checks = meanwhile(&guard, check_after_faults);
-    let (app, request) = (rig.app.clone(), chat(&chat_for("hello", 900, true)));
-    let open = tokio::spawn(async move { call(&app, request).await });
-    until("a stream is open", || rig.engine.stats().steps > 0).await;
+    let open = open_stream(&rig.app, chat(&chat_for("hello", 900, true))).await;
     armed.store(true, SeqCst);
     ends_in_a_numeric_fault(&rig, "somebody else").await;
     let why = tokio::time::timeout(STUCK, guard.condemned()).await.expect("nobody notices");
     assert!(why.starts_with("the self-check failed: the answer to the prompt ") && why.contains(" of 24 is "), "{why}");
-    let (_, _, streamed) = tokio::time::timeout(STUCK, open).await.expect("the stream hangs").unwrap();
+    let streamed = tokio::time::timeout(STUCK, open).await.expect("the stream hangs").unwrap();
     let events = sse_events(&streamed);
     let Some(SseEvent::Data(last)) = events.last() else { panic!("{streamed}") };
     assert_eq!(error_code(last), "device_fault", "{streamed}");

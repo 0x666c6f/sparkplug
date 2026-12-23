@@ -607,6 +607,13 @@ pub async fn call(app: &axum::Router, req: Request<Body>) -> (StatusCode, Vec<(S
     (status, headers, body)
 }
 
+/// Sends a request for a stream and comes back once the stream is open. The task reads it to its end.
+pub async fn open_stream(app: &axum::Router, req: Request<Body>) -> tokio::task::JoinHandle<String> {
+    let r = tokio::time::timeout(STUCK, app.clone().oneshot(req)).await.expect("the stream does not open").unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    tokio::spawn(async move { String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap() })
+}
+
 pub fn get(path: &str) -> Request<Body> {
     Request::get(path).body(Body::empty()).unwrap()
 }
