@@ -15,6 +15,8 @@
 //! breaks what looks like one in a client's text (`<|` becomes `< |`), and the text between two control
 //! tokens is tokenised in one go. Here no text can make a control token, but the escapes stay: they are
 //! part of the prompt the model knows.
+use std::collections::HashMap;
+
 use super::json::Json;
 use super::{call, fail, list, role, texts, ChatError, Prompt, Request};
 
@@ -210,6 +212,7 @@ pub fn render(r: &Request) -> Result<Prompt, ChatError> {
     };
     p.control("<|begin_of_text|>");
     message(&mut p, "system", &system(r, &instructions, strength)?, "<|eot|>");
+    let mut called = None;
     for (i, m) in rest.iter().enumerate() {
         let who = role(m)?;
         match who {
@@ -221,7 +224,7 @@ pub fn render(r: &Request) -> Result<Prompt, ChatError> {
                 message(&mut p, "user", &content(m)?, "<|eot|>");
             }
             "tool" => {
-                let name = tool_name(m, &r.messages)?;
+                let name = tool_name(m, || called.get_or_insert_with(|| Called::of(&r.messages)))?;
                 let body = format!("<tool_output name=\"{}\">\n{}\n</tool_output>", esc_attr(&name), content(m)?);
                 message(&mut p, &format!("tool {}", esc_header(&name)), &body, "<|eot|>");
             }
@@ -274,18 +277,27 @@ fn assistant(m: &Json, goes_on: bool, mut message: impl FnMut(&str, &str, &'stat
     Ok(())
 }
 
+/// The function that each id of a call stands for: that of the last call with it, or what is wrong with that call. A
+/// conversation may have as many results as calls, so they are gone through once.
+struct Called(HashMap<String, Result<String, ChatError>>);
+
+impl Called {
+    fn of(messages: &[Json]) -> Called {
+        let calls = messages.iter().filter_map(|m| list(m, "tool_calls").ok()).flatten();
+        Called(calls.filter_map(|c| Some((c.get("id")?.dump(), call(c).map(|(name, _)| name.to_string())))).collect())
+    }
+}
+
 /// Whose result a tool message is: its own `name`, else the function of the last call with its id, else
 /// the id itself.
-fn tool_name(m: &Json, messages: &[Json]) -> Result<String, ChatError> {
+fn tool_name<'a>(m: &Json, called: impl FnOnce() -> &'a mut Called) -> Result<String, ChatError> {
     if let Some(name) = m.get("name").filter(|n| n.truthy()) {
         return Ok(name.text());
     }
     let id = m.get("tool_call_id").filter(|id| !matches!(id, Json::Null));
-    let mut name = id.filter(|id| id.truthy()).map(Json::text);
-    for c in messages.iter().filter_map(|m| list(m, "tool_calls").ok()).flatten() {
-        if id.is_some() && c.get("id") == id {
-            name = Some(call(c)?.0.to_string());
-        }
-    }
+    let name = match id.and_then(|id| called().0.get(&id.dump())) {
+        Some(name) => Some(name.clone()?),
+        None => id.filter(|id| id.truthy()).map(Json::text),
+    };
     name.filter(|n| !n.is_empty()).ok_or_else(|| ChatError("a tool message with no name and no `tool_call_id` of a call".into()))
 }
