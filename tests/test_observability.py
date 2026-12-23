@@ -358,7 +358,8 @@ class Scenarios(Named):
         self.assertEqual([given["series"] for case in cases for given in case["input_series"]], [text for text, _ in self.given])
         self.assertEqual(len({case["name"] for case in cases}), len(cases))
         for case in cases:
-            self.assertEqual(set(case), {"name", "interval", "input_series", "promql_expr_test"}, case["name"])
+            # start_timestamp: on the clock of a real Prometheus, where a gauge that is still 0 is 56 years old.
+            self.assertEqual(set(case) - {"start_timestamp"}, {"name", "interval", "input_series", "promql_expr_test"}, case["name"])
             self.assertTrue(all(set(look) == {"eval_time", "expr", "exp_samples"} for look in case["promql_expr_test"]), case["name"])
 
     def test_a_server_has_what_they_give(self):
@@ -434,6 +435,26 @@ class Texts(unittest.TestCase):
         interval = flags()["--self-check-interval"][0]
         overdue = next(rule for rule in rules if rule["alert"] == "SparkplugSelfCheckOverdue")
         self.assertIn(f"> {2 * int(interval.default)}\n", overdue["expr"])
+
+    def test_a_server_with_known_answers_has_passed_a_check_before_anybody_can_ask_it(self):
+        # SparkplugSelfCheckOverdue takes the 0 of a server that has passed no check for one that passed in 1970, and fires
+        # five minutes later (a scenario shows it). That is no false alert as long as no server shows this 0 with known
+        # answers: it checks itself before it listens, and without known answers the rule does not look.
+        source = rust()["crates/sparkplug-cli/src/serve.rs"]
+        check, listen = (source.index(call) for call in ("check_at_start(&m, &guard, &a, stall).await?", "socket.listen(BACKLOG)"))
+        self.assertLess(check, listen)
+        self.assertIn("if guard.known_answers() == 0 {\n        return Ok(0.0);", source)
+        self.assertIn('"When a self-check last passed, in seconds since 1970; 0 if none has.", checks.last_pass', rust()["crates/sparkplug-server/src/metrics.rs"])
+        overdue = next(rule for rule in rules if rule["alert"] == "SparkplugSelfCheckOverdue")
+        self.assertIn("and sparkplug_self_check_prompts > 0", overdue["expr"])
+        self.assertIn("    start_timestamp: 17", read(SCENARIOS))
+
+    def test_one_rejection_is_forgotten_before_the_alert_fires(self):
+        # A server that turns one request away is a server under load. The alert is for one that goes on with it.
+        rejecting = next(rule for rule in rules if rule["alert"] == "SparkplugRejecting")
+        (minutes,) = re.findall(r"^increase\(sparkplug_requests_total\{outcome=\"rejected\"\}\[(\d+)m\]\) > 0$", rejecting["expr"])
+        self.assertLess(int(minutes), int(re.fullmatch(r"(\d+)m", rejecting["for"])[1]))
+        self.assertIn(f"for {rejecting['for'][:-1]} minutes and more", rejecting["annotations"]["description"])
 
     def test_the_numbers_are_those_of_the_source(self):
         named = {rule["alert"]: rule for rule in rules}

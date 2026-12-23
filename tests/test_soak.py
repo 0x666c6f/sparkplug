@@ -26,7 +26,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from support import DEPLOY, PATIENCE, SERVE, SYSTEMD, TESTS, Mock, constant, flags, heed_signals, load, own_directory, program, read, rust, series, until
+from support import DEPLOY, PATIENCE, SERVE, SYSTEMD, TESTS, Mock, constant, flags, heed_signals, load, own_directory, program, read, rust, series, taken_by_another_thread, until
 
 SCRIPT = DEPLOY / "soak/soak.py"
 soak = load(SCRIPT, "soak")
@@ -101,6 +101,11 @@ class Requests(Case):
             with self.assertRaises(error) as caught:
                 api.call("GET", "/metrics")
             self.assertIsInstance(caught.exception, (OSError, http.client.HTTPException), "soak.py catches these two")
+        # Headers that stop where the connection ends: for http.client that is a whole answer, a 200 that says nothing.
+        for raw in (b"HTTP/1.1 200 OK", b"HTTP/1.1 200 OK\r\n", head[:-2], head[:-9], head[:-2].replace(b"9", b"0")):
+            _, api = self.server(lambda _: raw)
+            with self.assertRaisesRegex(http.client.RemoteDisconnected, "the headers of the answer end with the connection", msg=raw):
+                api.call("GET", "/healthz")
         # Nothing is an answer as well, if the server says so, and what is no UTF-8 can still be shown.
         for raw, said in ((head.replace(b"9", b"0"), ""), (head + b"\xff no text", "\ufffd no text")):
             _, api = self.server(lambda _: raw)
@@ -465,6 +470,43 @@ class Surroundings(Case):
         for line in lines:
             self.assertEqual(set(line), {"t", 'sparkplug_process_memory_bytes{kind="committed"}'})
 
+    def test_a_200_is_no_health_without_the_word_of_a_server_that_is_ready(self):
+        # Whoever else has the port may have a 200 as well, and a server that drains should not have one.
+        said = [{"status": "ready", "state": "Busy", "queue_depth": 3}]
+        _, api = self.server(lambda r: (200, "sparkplug_queue_depth 3\n") if r.path == "/metrics" else (200, said[0]))
+        api.started, api.alive = time.monotonic(), lambda: True
+        sampler = self.sampler(api)
+        until(lambda: len(sampler.samples) > 3)
+        self.assertEqual(sampler.problems, [])
+        for other, told in (
+            ({"status": "draining"}, "/healthz: 200 {'status': 'draining'}"),
+            ({"state": "ready"}, "/healthz: 200 {'state': 'ready'}"),
+            (["ready"], "/healthz: 200 ['ready']"),
+            ("ready", "/healthz: 200 ready"),
+            ("", "/healthz: 200 "),
+            ("<html>" + "It works! " * 100, "/healthz: 200 <html>" + ("It works! " * 100)[:194]),
+        ):
+            del sampler.problems[:]
+            said[0] = other
+            until(lambda: len(sampler.problems) > 1)
+            self.assertEqual(sampler.problems[-1], told)
+
+    def test_the_samples_go_on_after_an_answer_that_no_parser_follows(self):
+        # Brackets a hundred thousand deep. An error that the thread does not expect ends it without a word, and the soak
+        # judges what it has up to there.
+        deep = [True]
+        _, api = self.server(lambda r: (200, "sparkplug_queue_depth 3\n") if r.path == "/metrics" else (200, "[" * 100_000 if deep[0] else {"status": "ready"}))
+        api.started, api.alive = time.monotonic(), lambda: True
+        died = []
+        with mock.patch.object(threading, "excepthook", lambda given: died.append(given.exc_type.__name__)):
+            sampler = self.sampler(api)
+            until(lambda: sampler.problems or died)
+            self.assertEqual(died, [], "the thread that takes the samples")
+            self.assertRegex(sampler.problems[0], r"^/healthz or /metrics: RecursionError\(")
+            deep[0], taken = False, len(sampler.samples)
+            until(lambda: len(sampler.samples) > taken + 2)
+            self.assertTrue(sampler.is_alive())
+
     def test_the_samples_of_a_server_that_is_gone(self):
         there, api = self.server(lambda _: (200, "sparkplug_queue_depth 3\n"))
         lives, asked = [True], []
@@ -704,22 +746,6 @@ class Whole:
         self.temporary.cleanup()
 
 
-def taken_by_another_thread(go):
-    """Code for a script: once the file `go` is there, it gets a SIGTERM that wakes nobody. Python looks for a signal between
-    two of its steps, so one that comes in the moment before it goes to sleep is taken, and the sleep goes on. Nobody can aim
-    at that moment. Here another thread takes the signal, and for the one that waits it is the same: nothing interrupts it."""
-    return f"""
-import os, signal, threading, time
-
-def late():
-    while not os.path.exists({str(go)!r}):
-        time.sleep(0.02)
-    signal.raise_signal(signal.SIGTERM)
-
-threading.Thread(target=late, daemon=True).start()
-"""
-
-
 def left_by_another(whole):
     """What an earlier soak and somebody else have left in the directory."""
     for name in ("soak.json", "bench.json", "server-1.log", "server-9.log", "server-notes.log", "notes.txt"):
@@ -909,6 +935,99 @@ except soak.Signalled as e:
         except subprocess.TimeoutExpired:
             self.fail("the signal was taken, and the wait for the server went on")
         self.assertEqual((waiting.returncode, *said), (128 + signal.SIGTERM, "[]\n", ""))
+
+    def waits(self, what):
+        """A script that knows of soak.py as a soak does, with two minutes that are an hour, and waits in `what` after it has
+        said so. Meanwhile it gets a signal that wakes nobody: its exit code, and what it said after that."""
+        directory = own_directory(self)
+        go = directory / "go"
+        code = f"""
+import sys, threading, types
+from pathlib import Path
+sys.path.insert(0, {str(TESTS)!r})
+import support
+soak = support.load({str(SCRIPT)!r}, "soak")
+soak.STUCK = 3600
+soak.heed_signals()
+{taken_by_another_thread(go)}
+directory = Path({str(directory)!r})
+try:
+{what}
+    print("nobody comes here", flush=True)
+except soak.Signalled as e:
+    sys.exit(e.code)
+"""
+        waiting = program(self, [sys.executable, "-B", "-c", code])
+        while (line := waiting.stdout.readline()) not in ("it waits\n", ""):
+            pass
+        self.assertEqual((line, waiting.poll()), ("it waits\n", None), waiting.stderr.read() if not line else "")
+        time.sleep(0.3)  # from the word to the wait
+        go.touch()
+        try:
+            said = waiting.communicate(timeout=PATIENCE)
+        except subprocess.TimeoutExpired:
+            self.fail("the signal was taken, and the wait went on")
+        return (waiting.returncode, *said)
+
+    def test_a_signal_that_wakes_nobody_ends_the_wait_for_a_stream_to_begin(self):
+        # Where a soak waits for it: a conversation in every slot, and half of them in the middle of an answer that no server
+        # begins.
+        ended = self.waits(
+            """
+    class Never(threading.Thread):
+        def __init__(self, *_):
+            super().__init__(daemon=True)
+            self.begun = threading.Event()
+            print("it waits", flush=True)
+
+    soak.Stream = Never
+    server = types.SimpleNamespace(end=lambda *_: (0, 0.0), model={"max_model_len": 64}, ask=lambda *_: (("", "a"), {}))
+    soak.restarts(types.SimpleNamespace(clients=2), soak.Result(directory), server, lambda: server)
+"""
+        )
+        self.assertEqual(ended, (128 + signal.SIGTERM, "", ""))
+
+    def test_a_signal_that_wakes_nobody_ends_the_wait_for_an_answer(self):
+        # Of a server that listens and says nothing.
+        ended = self.waits(
+            """
+    with support.Mock(lambda _: None) as silent:
+        api = soak.Api("server 1", silent.address)
+        print("it waits", flush=True)
+        api.call("GET", "/healthz", timeout=3600)
+"""
+        )
+        self.assertEqual(ended, (128 + signal.SIGTERM, "", ""))
+
+    def test_a_signal_that_wakes_nobody_ends_the_wait_for_a_thread(self):
+        ended = self.waits(
+            """
+    thread = threading.Thread(target=threading.Event().wait, daemon=True)
+    thread.start()
+    print("it waits", flush=True)
+    soak.joined(thread, soak.STUCK)
+"""
+        )
+        self.assertEqual(ended, (128 + signal.SIGTERM, "", ""))
+
+    def test_no_wait_of_two_minutes_is_in_one_piece(self):
+        # A thread, an event and a server may let the soak wait for as long as that, and the signal that ends it comes when it
+        # comes. `joined`, `comes` and Api.call wait in pieces.
+        source = read(SCRIPT)
+        self.assertEqual(re.findall(r"^.*\w\.(?:join\((?!piece\))\w*\)|wait\(STUCK\)).*$", source, re.M), [])
+        thread = threading.Thread(target=lambda: None)
+        thread.start()
+        self.assertTrue(soak.joined(thread, PATIENCE))
+        waits = threading.Thread(target=(over := threading.Event()).wait, daemon=True)
+        waits.start()
+        self.addCleanup(over.set)
+        began = time.monotonic()
+        self.assertFalse(soak.joined(waits, 0.2))
+        event = threading.Event()
+        self.assertFalse(soak.comes(event, 0.2))
+        self.assertLess(time.monotonic() - began, PATIENCE)
+        event.set()
+        self.assertTrue(soak.comes(event, 0))
 
     def test_a_child_is_seen_to_end_although_a_signal_left_its_lock_taken(self):
         # The signal that ends a soak raises where Python happens to be. In Popen.wait that can be behind the line that takes

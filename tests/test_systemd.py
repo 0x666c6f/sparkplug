@@ -19,12 +19,13 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from support import DEPLOY, PATIENCE, SYSTEMD, Mock, constant, heed_signals, load, own_directory, program, read, rust, serve_flags, size, until
+from support import DEPLOY, PATIENCE, SYSTEMD, TESTS, Mock, constant, heed_signals, load, own_directory, program, read, rust, serve_flags, size, taken_by_another_thread, until
 
 SERVE_RS = "crates/sparkplug-cli/src/serve.rs"
 FAIL_RS = "crates/sparkplug-cli/src/fail.rs"
@@ -345,6 +346,10 @@ class TrialCase(unittest.TestCase):
         pipes = {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
         return subprocess.run(command, **pipes, text=True, timeout=PATIENCE, **more)
 
+    def loaded(self):
+        """Code for a script of its own: try-as-user-unit as the module `trial`."""
+        return f"import sys; sys.path.insert(0, {str(TESTS)!r}); import support; trial = support.load({str(self.SCRIPT)!r}, 'trial')"
+
     def programs(self, **scripts):
         """The programs of systemd, each a script that does what the test says, and the environment that finds them."""
         there = self.directory / "bin"
@@ -360,11 +365,13 @@ class TrialCase(unittest.TestCase):
     # before it goes to sleep is noticed when it wakes up, and with a silent program that would be never.
     BUSY = 'while [ -e "$0" ]; do echo; sleep 0.1; done'
 
-    def begin(self, env, *through):
-        """A trial of the start, up to where it waits for systemd-run, and the file with what it has called so far."""
+    def begin(self, env, *through, first=None):
+        """A trial of the start, up to where it waits for systemd-run, and the file with what it has called so far. With
+        `first` it is the same script, which does that before."""
         calls = self.directory / "calls"
         calls.unlink(missing_ok=True)
-        command = [*through, sys.executable, "-B", self.SCRIPT, "--sparkplug", "/bin/true", "--artifact", self.artifact, "--only", "start"]
+        script = ["-c", f"{self.loaded()}\n{first}\nsys.exit(trial.main())"] if first else [self.SCRIPT]
+        command = [*through, sys.executable, "-B", *script, "--sparkplug", "/bin/true", "--artifact", self.artifact, "--only", "start"]
         trial = program(self, command, env=env)
         until(lambda: calls.exists() and "systemd-run" in read(calls) or trial.poll() is not None)
         return trial, calls
@@ -454,6 +461,63 @@ class Trial(TrialCase):
         self.assertEqual(ends, ["kill", "stop", "reset-failed"])
         self.assertEqual(list(self.directory.glob("sparkplug-unit-*")), [])
 
+    def test_a_signal_that_wakes_nobody_takes_the_unit_away(self):
+        # systemd-run says nothing while a server starts, and the trial would wait ten minutes for it. Nobody can aim at the
+        # moment before Python goes to sleep, so another thread of the trial takes the signal.
+        self.addCleanup(heed_signals())
+        go = self.directory / "go"
+        silent = 'while [ -e "$0" ]; do sleep 0.1; done'
+        env = self.programs(systemd_run=silent, systemctl="echo ActiveState=activating")
+        trial, calls = self.begin(env, first=taken_by_another_thread(go))
+        time.sleep(0.5)  # from the start of systemd-run to the wait for it
+        go.touch()
+        try:
+            said = trial.communicate(timeout=PATIENCE)
+        except subprocess.TimeoutExpired:
+            self.fail("the signal was taken, and the wait for systemd-run went on")
+        self.assertEqual((trial.returncode, said), (128 + signal.SIGTERM, ("", "")))
+        for what in ("kill --signal=SIGKILL", "stop", "reset-failed"):
+            self.assertIn(f"systemctl --user {what} sparkplug-try-{trial.pid}-1\n", read(calls))
+        self.assertEqual(list(self.directory.glob("sparkplug-unit-*")), [])
+
+    def test_a_signal_that_leaves_the_lock_of_a_command_taken_ends_the_wait_for_it(self):
+        # The signal raises where Python happens to be. In Popen.wait that can be behind the line that takes the lock of the
+        # Popen and before the `try` that gives it back. Nobody can aim at that either, so the wait itself does here what the
+        # handler does there: it leaves with the lock taken, and whoever waits for the lock after that waits for ever.
+        if not hasattr(subprocess.Popen, "_wait") or not hasattr(program(self, ["true"]), "_waitpid_lock"):
+            self.skipTest("the Popen of this Python has no lock that could be left taken")
+        code = f"""{self.loaded()}
+import subprocess
+
+class Raced(subprocess.Popen):
+    def _wait(self, timeout):
+        if timeout is not None and self._waitpid_lock.acquire(False):
+            print("the lock is taken", flush=True)
+            sys.exit(143)
+        return super()._wait(timeout)
+
+subprocess.Popen = Raced
+trial.run("true", timeout=30)
+print("nobody comes here", flush=True)
+"""
+        raced = program(self, [sys.executable, "-B", "-c", code])
+        try:
+            said = raced.communicate(timeout=PATIENCE)
+        except subprocess.TimeoutExpired:
+            self.fail("the command has ended, and the trial waits for the lock of its Popen")
+        self.assertEqual((raced.returncode, *said), (143, "the lock is taken\n", ""))
+
+    def test_a_command_gives_what_it_said_and_how_it_ended(self):
+        trial = load(self.SCRIPT, "try_run")
+        done = trial.run("sh", "-c", "echo out; sleep 0.7; echo err >&2; read word || exit 3")
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (3, "out\n", "err\n"), "it waits in pieces and loses nothing")
+        with self.assertRaises(subprocess.CalledProcessError):
+            trial.run("false", check=True)
+        began = time.monotonic()
+        with self.assertRaisesRegex(subprocess.TimeoutExpired, "timed out after 0.2 seconds"):
+            trial.run("sleep", "600", timeout=0.2)
+        self.assertLess(time.monotonic() - began, 10, "one that takes too long is killed, and nobody waits for it")
+
     def test_only_the_main_thread_takes_signals(self):
         # The kernel chooses which thread gets a signal, so the test above sees a wrong choice only now and then. Here the other
         # thread says what it leaves to the main one.
@@ -501,7 +565,24 @@ class TrialServer(TrialCase):
             self.trial.wait("it is there", 0.1, lambda: next(looks))
 
     def test_whether_it_is_ready(self):
-        for said, ready in (((200, {"status": "ready"}), True), ((503, {"status": "starting"}), False), (b"", False), (b"no HTTP\r\n\r\n", False)):
+        head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+        for said, ready in (
+            ((200, {"status": "ready"}), True),
+            ((200, {"status": "ready", "state": "Busy", "queue_depth": 3}), True),
+            ((503, {"status": "starting"}), False),
+            (b"", False),
+            (b"no HTTP\r\n\r\n", False),
+            # A 200 is not enough: headers that stop where the connection ends, nothing, other words, another server.
+            (head, False),
+            (head[:-9], False),
+            (head + b"Content-Length: 0\r\n\r\n", False),
+            ((200, {"status": "starting"}), False),
+            ((200, {"state": "ready"}), False),
+            ((200, ["ready"]), False),
+            ((200, "ready"), False),
+            ((200, "<html>It works!</html>"), False),
+            ((200, "[" * 100_000), False),
+        ):
             with Mock(lambda _: said) as server:
                 unit = self.unit(server)
                 # It gives up after two seconds and is asked again, as by those who wait for it.
