@@ -81,7 +81,7 @@ fn a_range_is_reserved_without_memory_and_holds_what_is_written_once_it_has_some
         before >> 20,
         reserved >> 20,
         available() >> 20,
-        5 * chunk >> 20
+        (5 * chunk) >> 20
     );
     b.free(buf);
     assert_eq!(
