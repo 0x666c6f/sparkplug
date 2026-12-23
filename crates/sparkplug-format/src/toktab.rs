@@ -11,6 +11,8 @@ pub const MAGIC: [u8; 8] = *b"SPTOKTAB";
 pub const HEADER_BYTES: usize = 64;
 pub const SPECIAL_RECORD_BYTES: usize = 64;
 pub const SPECIAL_TEXT_MAX: usize = 56;
+/// The highest id a token may have: [`TokTab::vocab_size`] is one more, and has to be a `u32` too.
+pub const TOKEN_ID_MAX: u32 = u32::MAX - 1;
 
 /// Where the special tokens have their ids: the one thing the two versions of the table differ in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,10 +112,11 @@ impl TokTab {
         }
     }
 
-    /// One more than the highest id of a token. A model's vocabulary may be larger.
+    /// One more than the highest id of a token. A model's vocabulary may be larger. No table that was read
+    /// has an id above [`TOKEN_ID_MAX`]; for one that was put together with such an id, this is `u32::MAX`.
     pub fn vocab_size(&self) -> u32 {
-        let regular = self.first_regular() + self.n_regular();
-        self.specials.last().map_or(regular, |s| regular.max(s.id + 1))
+        let regular = self.first_regular().saturating_add(self.n_regular());
+        self.specials.last().map_or(regular, |s| regular.max(s.id.saturating_add(1)))
     }
 
     /// The table of a tokenizer file, whichever of the two it is: a `tekken.json` has a `config`, a
@@ -234,7 +237,13 @@ impl TokTab {
         let n_special = u32_at(b, 16) as usize;
         let (oo, bo, so, po) = (u64_at(b, 24) as usize, u64_at(b, 32) as usize, u64_at(b, 40) as usize, u64_at(b, 48) as usize);
         let pattern_bytes = u32_at(b, 56) as usize;
-        if oo != HEADER_BYTES || bo != oo + 4 * (n_regular + 1) || so < bo || po != so + SPECIAL_RECORD_BYTES * n_special || po + pattern_bytes != b.len() {
+        // `so` is any number the file likes: nothing may be added to it before it is known to lie in the table.
+        if oo != HEADER_BYTES
+            || bo != oo + 4 * (n_regular + 1)
+            || !(bo..=b.len()).contains(&so)
+            || po != so + SPECIAL_RECORD_BYTES * n_special
+            || po + pattern_bytes != b.len()
+        {
             return Err(bad("inconsistent offsets"));
         }
         let offsets: Vec<u32> = (0..=n_regular).map(|i| u32_at(b, oo + 4 * i)).collect();
@@ -255,9 +264,14 @@ impl TokTab {
             }
             specials.push(Special { id: u32_at(r, 0), is_control: flags & 1 != 0, is_text: flags & 2 != 0, text: text.to_string() });
         }
+        // In either layout, no id is above `TOKEN_ID_MAX`: `vocab_size` counts on it.
         let placed = match layout {
-            IdLayout::SpecialsFirst => specials.iter().enumerate().all(|(i, s)| s.id as usize == i),
-            IdLayout::RegularFirst => specials.first().is_none_or(|s| s.id as usize >= n_regular) && specials.windows(2).all(|w| w[0].id < w[1].id),
+            IdLayout::SpecialsFirst => specials.iter().enumerate().all(|(i, s)| s.id as usize == i) && n_special + n_regular <= u32::MAX as usize,
+            IdLayout::RegularFirst => {
+                specials.first().is_none_or(|s| s.id as usize >= n_regular)
+                    && specials.windows(2).all(|w| w[0].id < w[1].id)
+                    && specials.last().is_none_or(|s| s.id <= TOKEN_ID_MAX)
+            }
         };
         if !placed {
             return Err(bad("special token ids out of place"));

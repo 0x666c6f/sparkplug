@@ -2,7 +2,8 @@
 //! parameters call for, re-read the whole file, check every CRC32C and BLAKE3 and all zero padding,
 //! check `META_TOKTAB` against `META_TOKENIZER_JSON`, and re-derive a deterministic sample of every
 //! tensor from its sources (exact equality: the converter is deterministic). Codes that a release made
-//! are compared to the last one.
+//! are compared to the last one. A section of an unknown kind is ignored, as every reader does (§3.1): its
+//! bytes are no padding, and nothing is said of them.
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -16,7 +17,7 @@ use sparkplug_core::weights::{TensorDesc, TensorFormat, TensorRole};
 use super::inventory::{tensors, Dims, Planned, SecKey, Src};
 use super::safetensors::Checkpoint;
 use super::{dflash, muse, muse_packed, qwen4, tokenizer};
-use crate::checksum::{blake3, crc32c_append};
+use crate::checksum::crc32c_append;
 use crate::finite::Scan;
 use crate::formats::int4;
 use crate::formats::packed_int4::{rms_factor, unpack_row, unpack_tile};
@@ -232,13 +233,13 @@ pub fn verify_with_drafter(path: &Path, sources: Option<&VerifySources>, drafter
     r.zeros(256, 4096 - 256, "the header page")?;
     r.zeros(h.footer_offset + FOOTER_BYTES as u64, h.file_bytes - h.footer_offset - FOOTER_BYTES as u64, "the footer page")?;
 
-    // Index region: zero outside the tables and blobs.
+    // Index region: zero outside the tables and the sections.
     let mut used: Vec<(u64, u64)> = vec![
         (h.section_table_offset, h.section_count as u64 * 64),
         (h.tensor_table_offset, h.tensor_count as u64 * 128),
         (h.string_table_offset, h.string_table_bytes),
     ];
-    for s in art.sections.iter().filter(|s| s.kind().is_some_and(|k| k.is_meta())) {
+    for s in art.sections.iter().filter(|s| !art.is_payload(s)) {
         used.push((s.offset, s.bytes));
     }
     used.sort_unstable();
@@ -252,15 +253,18 @@ pub fn verify_with_drafter(path: &Path, sources: Option<&VerifySources>, drafter
     r.zeros(pos, h.payload_offset - pos, "the index region")?;
 
     // Payload: per section, tensor CRCs, zero gaps, section BLAKE3; then payload_blake3.
-    let mut payload: Vec<(usize, &_)> = art.sections.iter().enumerate().filter(|(_, s)| s.kind().is_some_and(|k| !k.is_meta())).collect();
+    let mut payload: Vec<(usize, &_)> = art.sections.iter().enumerate().filter(|(_, s)| art.is_payload(s)).collect();
     payload.sort_by_key(|(_, s)| s.offset);
-    let mut digests: HashMap<usize, [u8; 32]> = HashMap::new();
     let mut prev_end = h.payload_offset;
     for (i, s) in &payload {
-        if s.offset < prev_end {
-            return Err(FormatError::Invalid(format!("section {i} overlaps its predecessor")));
+        // The reader has seen that they do not overlap. An empty one takes no bytes, wherever it starts.
+        if s.bytes > 0 {
+            r.zeros(prev_end, s.offset - prev_end, "inter-section padding")?;
+            prev_end = s.offset + s.bytes;
         }
-        r.zeros(prev_end, s.offset - prev_end, "inter-section padding")?;
+        if s.kind().is_none() {
+            continue;
+        }
         let mut hasher = blake3::Hasher::new();
         let mut cur = s.offset;
         for t in art.tensors.iter().filter(|t| t.section_index as usize == *i) {
@@ -299,18 +303,19 @@ pub fn verify_with_drafter(path: &Path, sources: Option<&VerifySources>, drafter
         if *hasher.finalize().as_bytes() != s.blake3 {
             return Err(bad(format!("section {i} ({}) BLAKE3", s.kind().map(|k| k.name()).unwrap_or("?"))));
         }
-        digests.insert(*i, s.blake3);
-        prev_end = s.offset + s.bytes;
     }
     r.zeros(prev_end, h.footer_offset - prev_end, "the padding before the footer")?;
-    let mut cat = Vec::new();
-    for (i, _) in art.sections.iter().enumerate() {
-        if let Some(d) = digests.get(&i) {
-            cat.extend_from_slice(d);
-        }
-    }
-    if blake3(&cat) != h.payload_blake3 {
+    if !art.payload_digest_agrees() {
         return Err(bad("payload_blake3".into()));
+    }
+    // A tensor in any other section has a role that this version does not know: `contents` refuses the others.
+    // The report names it and says that its checksum agrees.
+    for t in art.tensors.iter().filter(|t| art.sections[t.section_index as usize].kind().is_none_or(|k| k.is_meta())) {
+        let mut crc = 0u32;
+        r.stream(t.offset, t.bytes, &mut |b| crc = crc32c_append(crc, b))?;
+        if crc != t.crc32c {
+            return Err(bad(format!("tensor {} CRC32C", t.name)));
+        }
     }
 
     // META_TOKTAB against META_TOKENIZER_JSON, and the tokenizer against the model.

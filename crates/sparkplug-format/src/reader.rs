@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use sparkplug_core::backend::{Backend, Buf, MemClass};
+use sparkplug_core::backend::{Backend, Buf, MemClass, SpkDeviceInfo};
 use sparkplug_core::error::BackendError;
 use sparkplug_core::layouts::W25_SIGN_MASK;
 use sparkplug_core::weights::{HostRegion, MetaKind, Residency, TensorDesc, TensorFormat, TensorRole, TensorView, WeightStore, LAYER_GLOBAL};
@@ -35,6 +35,35 @@ fn invalid<T>(m: impl Into<String>) -> Result<T, FormatError> {
 /// `off + len`, or `Invalid` when a hostile length wraps around.
 fn end_of(off: u64, len: u64, what: &str) -> Result<u64, FormatError> {
     off.checked_add(len).ok_or_else(|| FormatError::Invalid(format!("{what}: offset + bytes overflows")))
+}
+
+/// A section, for a message: its place in the table and its kind.
+fn section_name(sections: &[SectionEntry], i: usize) -> String {
+    match sections[i].kind() {
+        Some(k) => format!("section {i} ({})", k.name()),
+        None => format!("section {i} (kind {})", sections[i].kind),
+    }
+}
+
+/// Refuses a second section of a metadata kind, since one reader would take the first and another the last,
+/// and a section that starts inside another, whatever their kinds. The caller has seen that no end overflows.
+fn check_distinct(sections: &[SectionEntry]) -> Result<(), FormatError> {
+    let mut seen = HashMap::new();
+    for (i, s) in sections.iter().enumerate() {
+        if let Some(k) = s.kind().filter(|k| k.is_meta()) {
+            if let Some(first) = seen.insert(k, i) {
+                return invalid(format!("duplicate {}: sections {first} and {i}", k.name()));
+            }
+        }
+    }
+    // In the order of the file, where an empty section comes before what starts at the same byte, a section that
+    // overlaps any later one overlaps the next. An empty one of an unknown kind is nowhere in the file.
+    let mut order: Vec<usize> = (0..sections.len()).filter(|&i| sections[i].kind().is_some() || sections[i].bytes > 0).collect();
+    order.sort_by_key(|&i| (sections[i].offset, sections[i].bytes > 0));
+    match order.windows(2).find(|w| sections[w[0]].offset + sections[w[0]].bytes > sections[w[1]].offset) {
+        Some(w) => invalid(format!("{} overlaps {}", section_name(sections, w[1]), section_name(sections, w[0]))),
+        None => Ok(()),
+    }
 }
 
 /// How much of the index a reader recomputes.
@@ -131,8 +160,13 @@ impl Artifact {
         }
         for (i, s) in sections.iter().enumerate() {
             let meta = s.kind().is_some_and(|k| k.is_meta());
-            let align = if meta { at } else { asec };
-            let end = end_of(s.offset, s.bytes, "section")?;
+            // A section of an unknown kind is ignored (§3.1): it may start at any byte.
+            let align = match s.kind() {
+                Some(_) if meta => at,
+                Some(_) => asec,
+                None => 1,
+            };
+            let end = end_of(s.offset, s.bytes, &format!("section {i}"))?;
             if s.offset % align != 0 || end > header.footer_offset {
                 return invalid(format!("section {i}: offset {} / bytes {}", s.offset, s.bytes));
             }
@@ -147,8 +181,11 @@ impl Artifact {
             } else if s.kind().is_some() && s.offset < header.payload_offset {
                 // The loader advises, populates and locks section ranges: they are payload.
                 return invalid(format!("payload section {i} starts inside the index region"));
+            } else if s.offset < header.payload_offset && s.bytes > 0 && (s.offset < 4096 || end > header.payload_offset) {
+                return invalid(format!("{} lies neither in the index region nor in the payload", section_name(&sections, i)));
             }
         }
+        check_distinct(&sections)?;
         // Rules 3–6, per tensor.
         let mut idx = HashMap::new();
         let mut prev_end = 0u64;
@@ -255,6 +292,24 @@ impl Artifact {
     /// Bytes of the payload region `[payload_offset, footer_offset)`.
     pub fn payload_span(&self) -> u64 {
         self.header.footer_offset - self.header.payload_offset
+    }
+
+    /// Whether `s` is a payload section: its kind says so, and where the kind is unknown, its place.
+    pub(crate) fn is_payload(&self, s: &SectionEntry) -> bool {
+        s.kind().map_or(s.offset >= self.header.payload_offset, |k| !k.is_meta())
+    }
+
+    /// Whether `payload_blake3` is the digest of the payload sections' digests. A writer that knows more kinds
+    /// than this version counts in all of them (§3.1); one that does not leaves out the ones it ignores.
+    pub(crate) fn payload_digest_agrees(&self) -> bool {
+        let digest = |unknown: bool| {
+            let mut h = blake3::Hasher::new();
+            for s in self.sections.iter().filter(|s| self.is_payload(s) && (unknown || s.kind().is_some())) {
+                h.update(&s.blake3);
+            }
+            *h.finalize().as_bytes()
+        };
+        digest(true) == self.header.payload_blake3 || digest(false) == self.header.payload_blake3
     }
 }
 
@@ -825,7 +880,7 @@ impl MmapStore {
     /// `serve --verify-payload`: the BLAKE3 of every payload section, the CRC32C of every tensor
     /// and `payload_blake3`, read through the mapping — the bytes checked are the bytes served,
     /// and a cold file comes in through the huge-page mapping. Returns the payload bytes hashed.
-    /// Padding is `convert --verify`'s to check.
+    /// Sections of an unknown kind are not served and not read. Padding is `convert --verify`'s to check.
     pub fn verify_payload(&self) -> Result<u64, FormatError> {
         use rayon::prelude::*;
         let (art, bytes) = (&self.art, self.map.bytes());
@@ -850,8 +905,7 @@ impl MmapStore {
             .build()
             .map_err(|e| FormatError::Io(e.to_string()))?;
         pool.install(|| sections.par_iter().try_for_each(check))?;
-        let digests: Vec<u8> = sections.iter().flat_map(|(_, s)| s.blake3).collect();
-        if blake3(&digests) != art.header.payload_blake3 {
+        if !art.payload_digest_agrees() {
             return Err(FormatError::Checksum("payload_blake3".into()));
         }
         Ok(sections.iter().map(|(_, s)| s.bytes).sum())
@@ -878,7 +932,8 @@ impl MmapStore {
     }
 
     /// Steps 5–8 of §7.4 on `backend`, for a store and report that come from
-    /// [`MmapStore::prepare`]: populate beside the device allocations, register or copy, lock.
+    /// [`MmapStore::prepare`]: populate beside the device allocations, register or copy, lock. A load
+    /// that fails has given back all it took: the backend may be asked for another tier next.
     pub fn place_on(self, opts: OpenOptions, backend: &mut dyn Backend, mut rep: LoadReport) -> Result<(MmapStore, LoadReport), FormatError> {
         let t0 = Instant::now();
         let info = backend.device_info();
@@ -891,121 +946,13 @@ impl MmapStore {
             (p, Some(_)) => p,
         };
         let info = info.expect("checked above");
-        let pageable = info.pageable_memory_access != 0 && info.pageable_uses_host_page_tables != 0;
         let mut store = self;
-        let sections = store.payload_sections();
-        let (copied, zero_copy): (Vec<_>, Vec<_>) = match policy {
-            ResidencyPolicy::Device | ResidencyPolicy::Pinned => (sections, vec![]),
-            ResidencyPolicy::Hybrid => sections.into_iter().partition(|(_, s)| s.flags & SECTION_HOT != 0),
-            _ => (vec![], sections),
-        };
-        match policy {
-            ResidencyPolicy::Registered if info.host_register_supported == 0 => {
-                return Err(FormatError::Unsupported("this device cannot register host memory (tier A)".into()));
-            }
-            ResidencyPolicy::Pageable | ResidencyPolicy::Hybrid if !pageable => {
-                return Err(FormatError::Unsupported("this device cannot read pageable host memory through the host's page tables (tier A′)".into()));
-            }
-            _ => {}
-        }
-        let pinned = policy == ResidencyPolicy::Pinned;
-        // Page-cache population and device allocation are independent and each costs up to a
-        // second for the whole artifact: run them side by side. Sections the device reads through
-        // the mapping (zero-copy tiers, and the kernel copy into device memory) are populated;
-        // `pread` (pinned) and `cudaMemcpy` (devices without pageable access) want no populated
-        // mapping — the latter is 2.5× slower from one on the GB10.
-        let kernel_copy = !pinned && pageable;
-        let t = Instant::now();
-        let to_populate: Vec<(usize, SectionEntry)> = zero_copy.iter().chain(copied.iter().filter(|_| kernel_copy)).cloned().collect();
-        let (bufs, populated) = std::thread::scope(|sc| {
-            let pop = (!to_populate.is_empty()).then(|| sc.spawn(|| store.populate(&to_populate, opts.populate_threads).map(|()| t.elapsed().as_secs_f64())));
-            let mut bufs = Vec::with_capacity(copied.len());
-            for (_, s) in &copied {
-                // Padded to the kernels' 16-byte loads; State memory is not zero-filled by the shim.
-                bufs.push(backend.alloc(s.bytes.next_multiple_of(4096), if pinned { MemClass::Staging } else { MemClass::State }));
-            }
-            if !copied.is_empty() {
-                rep.alloc_s = t.elapsed().as_secs_f64();
-            }
-            (bufs, pop.map(|h| h.join().expect("populate thread")))
-        });
-        // Record every allocation before failing on any, so that `unload` frees them all.
-        let mut failed = None;
-        for ((i, _), buf) in copied.iter().zip(bufs) {
-            match buf {
-                Ok(buf) => store.places[*i] = Place::Copy(buf),
-                Err(e) => failed = Some(backend_err(e)),
-            }
-        }
-        if let Some(e) = failed.or(populated.as_ref().and_then(|p| p.as_ref().err().cloned())) {
-            store.unload(backend)?;
+        if let Err(e) = store.place(policy, &info, &opts, backend, &mut rep) {
+            // `unload` asks for a backend with no work in flight, and the step that failed may have left some.
+            // Whatever comes of the clean-up, what the caller has to know is why the load failed.
+            let _ = backend.sync();
+            let _ = store.unload(backend);
             return Err(e);
-        }
-        if let Some(Ok(p)) = populated {
-            rep.populate_s = p;
-        }
-        if !zero_copy.is_empty() {
-            if policy == ResidencyPolicy::Registered {
-                // One registration from the start of the payload to the end of the last section served,
-                // rounded up to a page. Registering reads the pages in where a device walks the host's
-                // page tables, so the n-gram table, which comes after them all, is left out of it.
-                let t = Instant::now();
-                let end = zero_copy.iter().map(|(_, s)| s.offset + s.bytes).max().expect("there are some");
-                let p0 = store.art.header.payload_offset;
-                let span = (end - p0).next_multiple_of(4096);
-                let region = HostRegion { addr: store.map.base as u64 + p0, bytes: span.min(store.map.len as u64 - p0) };
-                let dev = backend.adopt(region, true).map_err(backend_err)?;
-                if dev != region.addr {
-                    let _ = backend.release(region);
-                    return Err(FormatError::Unsupported("the device address of registered memory differs from its host address".into()));
-                }
-                store.registered = Some(region);
-                rep.register_s = t.elapsed().as_secs_f64();
-            }
-            rep.zero_copy_bytes = zero_copy.iter().map(|(_, s)| s.bytes).sum();
-            // With host page tables `cudaHostRegister` populates but does not page-lock (§7.1), and
-            // tier A′ registers nothing: the page-cache pages the device reads stay evictable.
-            let unpinned = policy != ResidencyPolicy::Registered || info.pageable_uses_host_page_tables != 0;
-            if opts.mlock == MlockPolicy::On || (opts.mlock == MlockPolicy::Auto && unpinned) {
-                (rep.mlocked_bytes, rep.mlock_s) = store.lock(&zero_copy, opts.mlock == MlockPolicy::On)?;
-            }
-            if opts.prefault {
-                let t = Instant::now();
-                for (_, s) in &zero_copy {
-                    let addr = store.map.base as u64 + s.offset;
-                    if policy != ResidencyPolicy::Registered {
-                        // Advisory; a device that walks the host's page tables may not implement it.
-                        let _ = backend.advise_read_mostly(addr, s.bytes);
-                    }
-                    backend.stream_read(addr, s.bytes / 16 * 16).map_err(backend_err)?;
-                }
-                rep.prefault_s = t.elapsed().as_secs_f64();
-            }
-        }
-        if !copied.is_empty() {
-            let t = Instant::now();
-            for (i, s) in &copied {
-                let Place::Copy(buf) = store.places[*i] else { unreachable!() };
-                if pinned {
-                    let host = backend
-                        .host_ptr(buf.dev, s.bytes)
-                        .ok_or_else(|| FormatError::Unsupported("pinned memory is not host-visible on this backend".into()))?;
-                    store.fill_pinned(host, s)?;
-                } else {
-                    store.copy_section(backend, buf.dev, s, kernel_copy)?;
-                    rep.check_s += store.check_copy(backend, buf.dev, *i, s, kernel_copy)?;
-                }
-                if opts.drop_page_cache {
-                    crate::pagecache::drop_range(&store.file, s.offset, s.bytes);
-                }
-            }
-            rep.copy_s = t.elapsed().as_secs_f64() - rep.check_s;
-            let total: u64 = copied.iter().map(|(_, s)| s.bytes).sum();
-            if pinned {
-                rep.pinned_bytes = total;
-            } else {
-                rep.device_bytes = total;
-            }
         }
         store.advise_random_access();
         store.residency = match policy {
@@ -1037,6 +984,130 @@ impl MmapStore {
             "artifact resident"
         );
         Ok((store, rep))
+    }
+
+    /// The steps of [`MmapStore::place_on`] that can fail. A buffer or a registration is recorded in the store
+    /// before anything else can go wrong, so that [`MmapStore::unload`] knows of it.
+    fn place(
+        &mut self,
+        policy: ResidencyPolicy,
+        info: &SpkDeviceInfo,
+        opts: &OpenOptions,
+        backend: &mut dyn Backend,
+        rep: &mut LoadReport,
+    ) -> Result<(), FormatError> {
+        let pageable = info.pageable_memory_access != 0 && info.pageable_uses_host_page_tables != 0;
+        let sections = self.payload_sections();
+        let (copied, zero_copy): (Vec<_>, Vec<_>) = match policy {
+            ResidencyPolicy::Device | ResidencyPolicy::Pinned => (sections, vec![]),
+            ResidencyPolicy::Hybrid => sections.into_iter().partition(|(_, s)| s.flags & SECTION_HOT != 0),
+            _ => (vec![], sections),
+        };
+        match policy {
+            ResidencyPolicy::Registered if info.host_register_supported == 0 => {
+                return Err(FormatError::Unsupported("this device cannot register host memory (tier A)".into()));
+            }
+            ResidencyPolicy::Pageable | ResidencyPolicy::Hybrid if !pageable => {
+                return Err(FormatError::Unsupported("this device cannot read pageable host memory through the host's page tables (tier A′)".into()));
+            }
+            _ => {}
+        }
+        let pinned = policy == ResidencyPolicy::Pinned;
+        // Page-cache population and device allocation are independent and each costs up to a
+        // second for the whole artifact: run them side by side. Sections the device reads through
+        // the mapping (zero-copy tiers, and the kernel copy into device memory) are populated;
+        // `pread` (pinned) and `cudaMemcpy` (devices without pageable access) want no populated
+        // mapping — the latter is 2.5× slower from one on the GB10.
+        let kernel_copy = !pinned && pageable;
+        let t = Instant::now();
+        let to_populate: Vec<(usize, SectionEntry)> = zero_copy.iter().chain(copied.iter().filter(|_| kernel_copy)).cloned().collect();
+        let store = &*self;
+        let (bufs, allocated, populated) = std::thread::scope(|sc| {
+            let pop = (!to_populate.is_empty()).then(|| sc.spawn(|| store.populate(&to_populate, opts.populate_threads).map(|()| t.elapsed().as_secs_f64())));
+            let mut bufs = Vec::with_capacity(copied.len());
+            let allocated = copied.iter().try_for_each(|(i, s)| {
+                // Padded to the kernels' 16-byte loads; State memory is not zero-filled by the shim.
+                let buf = backend.alloc(s.bytes.next_multiple_of(4096), if pinned { MemClass::Staging } else { MemClass::State })?;
+                bufs.push((*i, buf));
+                Ok(())
+            });
+            if !copied.is_empty() {
+                rep.alloc_s = t.elapsed().as_secs_f64();
+            }
+            let populated = pop.map(|h| h.join().unwrap_or_else(|_| Err(FormatError::Io("the thread that populates the page cache panicked".into()))));
+            (bufs, allocated, populated)
+        });
+        // The buffers there are, before the reason why there are no more.
+        for (i, buf) in bufs {
+            self.places[i] = Place::Copy(buf);
+        }
+        allocated.map_err(backend_err)?;
+        if let Some(seconds) = populated {
+            rep.populate_s = seconds?;
+        }
+        if !zero_copy.is_empty() {
+            if policy == ResidencyPolicy::Registered {
+                // One registration from the start of the payload to the end of the last section served,
+                // rounded up to a page. Registering reads the pages in where a device walks the host's
+                // page tables, so the n-gram table, which comes after them all, is left out of it.
+                let t = Instant::now();
+                let end = zero_copy.iter().map(|(_, s)| s.offset + s.bytes).max().expect("there are some");
+                let p0 = self.art.header.payload_offset;
+                let span = (end - p0).next_multiple_of(4096);
+                let region = HostRegion { addr: self.map.base as u64 + p0, bytes: span.min(self.map.len as u64 - p0) };
+                let dev = backend.adopt(region, true).map_err(backend_err)?;
+                self.registered = Some(region);
+                if dev != region.addr {
+                    return Err(FormatError::Unsupported("the device address of registered memory differs from its host address".into()));
+                }
+                rep.register_s = t.elapsed().as_secs_f64();
+            }
+            rep.zero_copy_bytes = zero_copy.iter().map(|(_, s)| s.bytes).sum();
+            // With host page tables `cudaHostRegister` populates but does not page-lock (§7.1), and
+            // tier A′ registers nothing: the page-cache pages the device reads stay evictable.
+            let unpinned = policy != ResidencyPolicy::Registered || info.pageable_uses_host_page_tables != 0;
+            if opts.mlock == MlockPolicy::On || (opts.mlock == MlockPolicy::Auto && unpinned) {
+                (rep.mlocked_bytes, rep.mlock_s) = self.lock(&zero_copy, opts.mlock == MlockPolicy::On)?;
+            }
+            if opts.prefault {
+                let t = Instant::now();
+                for (_, s) in &zero_copy {
+                    let addr = self.map.base as u64 + s.offset;
+                    if policy != ResidencyPolicy::Registered {
+                        // Advisory; a device that walks the host's page tables may not implement it.
+                        let _ = backend.advise_read_mostly(addr, s.bytes);
+                    }
+                    backend.stream_read(addr, s.bytes / 16 * 16).map_err(backend_err)?;
+                }
+                rep.prefault_s = t.elapsed().as_secs_f64();
+            }
+        }
+        if !copied.is_empty() {
+            let t = Instant::now();
+            for (i, s) in &copied {
+                let Place::Copy(buf) = self.places[*i] else { unreachable!() };
+                if pinned {
+                    let host = backend
+                        .host_ptr(buf.dev, s.bytes)
+                        .ok_or_else(|| FormatError::Unsupported("pinned memory is not host-visible on this backend".into()))?;
+                    self.fill_pinned(host, s)?;
+                } else {
+                    self.copy_section(backend, buf.dev, s, kernel_copy)?;
+                    rep.check_s += self.check_copy(backend, buf.dev, *i, s, kernel_copy)?;
+                }
+                if opts.drop_page_cache {
+                    crate::pagecache::drop_range(&self.file, s.offset, s.bytes);
+                }
+            }
+            rep.copy_s = t.elapsed().as_secs_f64() - rep.check_s;
+            let total: u64 = copied.iter().map(|(_, s)| s.bytes).sum();
+            if pinned {
+                rep.pinned_bytes = total;
+            } else {
+                rep.device_bytes = total;
+            }
+        }
+        Ok(())
     }
 
     /// Fills pinned memory from the file with parallel `pread` (tier B).
