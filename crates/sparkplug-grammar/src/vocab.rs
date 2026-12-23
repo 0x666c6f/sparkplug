@@ -214,7 +214,7 @@ impl Walk<'_> {
 /// Tokens that close a string after the same bytes.
 #[derive(Debug, Clone, Copy)]
 struct Content {
-    /// Where the quote is.
+    /// Where the quote is, or what ends a name in a tag.
     quote: u32,
     /// The tokens, in the list of the owner.
     tokens: (u32, u32),
@@ -349,8 +349,13 @@ struct Between {
     scalars: Vec<(u32, u32)>,
     /// A mask of those that can stand in a name which the schema does not declare.
     in_name: Vec<u64>,
-    /// Those that end such a name.
-    after_name: Vec<u32>,
+    /// Those that end such a name: what follows it.
+    after_name: Trie,
+    /// The same tokens by what they have of the name.
+    names: Vec<Content>,
+    by_name: Vec<u32>,
+    /// Those that go on to where another name can be.
+    more_names: Vec<u32>,
 }
 
 impl Between {
@@ -358,7 +363,11 @@ impl Between {
         let text = Inside::new(after_bare, PLAIN, index, index.all.all(), 0);
         let (tag, ends_name) = (tags.after_value(), tags.texts()[OPENED][0]);
         let whole = (0..index.tokens() as u32).filter(|t| contains(index.bytes(*t), tag)).collect();
-        let mut between = Between { text, whole, tails: vec![], swallowed: vec![], scalars: vec![], in_name: vec![0; index.words()], after_name: vec![] };
+        let (tails, swallowed, scalars, in_name) = (vec![], vec![], vec![], vec![0; index.words()]);
+        let (after_name, names, by_name, more_names) = (Trie::default(), vec![], vec![], vec![]);
+        let mut between = Between { text, whole, tails, swallowed, scalars, in_name, after_name, names, by_name, more_names };
+        // What follows the name, the token, and what it has of the name.
+        let mut ending: Vec<(&[u8], u32, &[u8])> = vec![];
         // From the shortest text on.
         for n in 0..between.text.need.len() - 1 {
             for i in between.text.need[n]..between.text.need[n + 1] {
@@ -376,10 +385,19 @@ impl Between {
                 let is_plain = |b: &u8| *b >= 0x80 || tags.is_plain_in_name(*b as u32);
                 match bytes.iter().position(|b| !is_plain(b)) {
                     None => put(&mut between.in_name, token, true),
-                    Some(at) if bytes[at] == ends_name => between.after_name.push(token),
+                    Some(_) if contains(bytes, tag) => between.more_names.push(token),
+                    Some(at) if bytes[at] == ends_name => ending.push((&bytes[at + 1..], token, &bytes[..at])),
                     Some(_) => {}
                 }
             }
+        }
+        ending.sort_unstable();
+        between.after_name = Trie::new(ending.iter().map(|(rest, token, _)| (*rest, *token)));
+        ending.sort_by_key(|(_, _, name)| *name);
+        for same in ending.chunk_by(|a, b| a.2 == b.2) {
+            let from = between.by_name.len() as u32;
+            between.by_name.extend(same.iter().map(|(_, token, _)| *token));
+            between.names.push(Content { quote: same[0].2.len() as u32, tokens: (from, between.by_name.len() as u32) });
         }
         between
     }
@@ -560,8 +578,36 @@ impl VocabMaskIndex {
         let Some(tagged) = &on.grammar.tagged else { return };
         let between = self.between(tagged.tags);
         mask.copy_from_slice(&between.in_name);
-        for token in &between.after_name {
-            put(mask, *token, on.allows(at, self.bytes(*token)));
+        between.more_names.iter().for_each(|t| put(mask, *t, on.allows(at, self.bytes(*t))));
+
+        // Most names are like any other that is new to the state: what may follow them is found once for all.
+        let (base, ends_name) = (on.heap.len(), tagged.tags.texts()[OPENED][0]);
+        let close = |on: &mut Walk, text: Text| {
+            let mut closed = Cursor { at: At::InTagName(text), ..at };
+            on.grammar.step(on.heap, &mut closed, ends_name).then_some(closed)
+        };
+        if let Some(closed) = close(on, on.grammar.unknown(&at, text, 0)) {
+            between.after_name.set_first(1, mask);
+            if !between.after_name.all().is_empty() {
+                self.walk(on, &between.after_name, between.after_name.all(), closed, 1, mask);
+            }
+        }
+        on.heap.truncate(base);
+        for name in &between.names {
+            let tokens = &between.by_name[name.tokens.0 as usize..name.tokens.1 as usize];
+            let end = name.quote as usize;
+            let mut text = *text;
+            for b in &self.bytes(tokens[0])[..end] {
+                text.step_bare(*b, &on.grammar.strings);
+            }
+            if !on.grammar.is_known(on.heap, &at, &text) {
+                continue;
+            }
+            let closed = close(on, text);
+            for token in tokens {
+                put(mask, *token, closed.is_some_and(|closed| on.allows(closed, &self.bytes(*token)[end + 1..])));
+            }
+            on.heap.truncate(base);
         }
         if text.node != NONE {
             // Of a declared name the tag may have more characters than of the others.

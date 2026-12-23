@@ -516,6 +516,24 @@ fn a_mask_has_exactly_the_tokens_that_can_follow() {
     assert!(states > 25_000 && in_values > 4000 && limited > 300, "{states} states, {in_values} in values, {limited} of limited length");
 }
 
+/// A token can end a name and go on to the end of another. That one may be the same, which only the token itself says.
+#[test]
+fn a_token_that_gives_a_name_twice_is_in_no_mask() {
+    for (tags, open, opened, close) in
+        [(Tags::Qwen4, "<parameter=", ">\n", "\n</parameter>\n"), (Tags::Muse, "<atem:parameter name=\"", "\">", "</atem:parameter>\n")]
+    {
+        let grammar = Arc::new(Grammar::tagged_arguments(r#"{"type": "object"}"#, &GrammarOptions::complete(), tags).unwrap());
+        let vocab: Vec<Vec<u8>> = ["x", "y", ""].map(|second| format!("x{opened}1{close}{open}{second}{opened}").into_bytes()).into();
+        let index = VocabMaskIndex::new(&vocab);
+        for (before, allowed) in [("", vec![1, 2]), ("a", vec![0, 1, 2])] {
+            let (mut state, mut mask) = (GrammarState::new(&grammar), vec![0; index.words()]);
+            assert!(state.advance(format!("{open}{before}").as_bytes()));
+            index.mask(&mut state, &mut mask);
+            assert_eq!(mask_tokens(&mask).collect::<Vec<_>>(), allowed, "after {open}{before}");
+        }
+    }
+}
+
 #[test]
 fn certain_text_is_the_only_text_there_is() {
     let mut certain = [0, 0];

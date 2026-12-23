@@ -424,6 +424,9 @@ All notable changes to this project are documented in this file. The format is b
   something, and the time that took.
 - `--memory-reserve`: a prompt whose tokens are listed (`echo` with `logprobs`) counts in full. Of a longer one only 4,096
   tokens were counted.
+- With hundreds of tools or types whose arguments may have names that the schema does not list, the mask at a parameter tag
+  of Qwen4 and Muse-Glimmer is made about as fast as with one type. It grew with their number: 5.7 ms with 400 types.
+
 
 ## [0.1.0] - 2026-12-22
 

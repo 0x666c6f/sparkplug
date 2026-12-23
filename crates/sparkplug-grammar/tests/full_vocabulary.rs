@@ -317,6 +317,11 @@ fn the_strings_of_many_types_cost_little_more_than_those_of_one() {
     // Between the tags of a chat format a constant has no quotes, and a name is within a tag.
     compare(&constants, Some(Tags::Qwen4), &["<parameter=v>\n"]);
     compare(&names, Some(Tags::Qwen4), &["<parameter="]);
+    // Where a name may be any, tokens end it by the hundred. Few of them make one that some type declares.
+    let any_name = |_: usize, own: &[&str]| format!(r#"{{"type": "object", "properties": {{{}}}}}"#, list(own, ": {}"));
+    let declared = format!("<parameter={}", strings[0]);
+    compare(&any_name, Some(Tags::Qwen4), &["<parameter=", "<parameter=x", &declared]);
+    compare(&any_name, Some(Tags::Muse), &["<atem:parameter name=\"", "<atem:parameter name=\"x"]);
 }
 
 /// Types that all know the same two long strings, beside one that has a string for every other letter wherever these
