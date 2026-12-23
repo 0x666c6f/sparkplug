@@ -121,24 +121,26 @@ impl Runner {
     }
 
     /// Finds the prompts still being read that the last request of `active` shares a prefix with. A
-    /// request that caches nothing for others is not waited for.
+    /// request that caches nothing for others is not waited for, nor, by one that drafts, is one that
+    /// leaves no KV rows of the drafter.
     pub(super) fn line_up(&self, active: &mut [Active]) {
         let Some((a, ahead)) = active.split_last_mut() else { return };
         if a.q.req.cache == CachePolicy::Bypass {
             return;
         }
         let reading = ahead.iter().filter(|x| x.phase != Phase::Decode && x.q.req.cache == CachePolicy::UseAndStore);
+        let reading = reading.filter(|x| x.speculates || !a.speculates);
         let shares = reading.map(|x| Shares { with: x.q.id, upto: meeting_point(&x.q.req.prompt, &a.q.req.prompt) });
         a.wait.shares = shares.filter(|s| s.upto >= WORTH_WAITING).collect();
         if !a.wait.shares.is_empty() {
             let cached = self.offer(a).best(a.speculates).0;
-            a.wait.cached = self.pool.beyond_slots(&a.q.req.prompt, cached).unwrap_or(cached);
+            a.wait.cached = self.pool.beyond_slots(&a.q.req.prompt, cached, a.speculates).unwrap_or(cached);
         }
     }
 
     /// What the slots hold of the prompt of `a`.
     fn offer(&self, a: &Active) -> Offer {
-        Offer::of(self.pool.as_ref(), &self.next_token, &a.q.req.prompt)
+        Offer::of(self.pool.as_ref(), &self.next_token, &a.q.req.prompt, a.speculates)
     }
 
     /// How many tokens of its prompt the pool gets to see: all of them, unless the best its slots have for a
@@ -152,7 +154,7 @@ impl Runner {
         }
         let offer = self.offer(a);
         let shown = offer.best(true).1;
-        if shown < prompt.len() && self.pool.beyond_slots(prompt, offer.best(false).0).is_some() {
+        if shown < prompt.len() && self.pool.beyond_slots(prompt, offer.best(false).0, true).is_some() {
             return prompt.len();
         }
         shown
@@ -199,9 +201,9 @@ impl Runner {
         let lease = if shown < prompt.len() {
             let mut less = prompt.clone();
             less[shown] = TokenId::MAX;
-            self.pool.acquire(&less, a.q.req.cache, self.backend.as_mut())?
+            self.pool.acquire_for(&less, a.q.req.cache, a.speculates, self.backend.as_mut())?
         } else {
-            self.pool.acquire(prompt, a.q.req.cache, self.backend.as_mut())?
+            self.pool.acquire_for(prompt, a.q.req.cache, a.speculates, self.backend.as_mut())?
         };
         a.slot = lease.slot;
         a.view = self.pool.slot_view(&lease);

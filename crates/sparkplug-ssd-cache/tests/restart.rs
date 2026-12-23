@@ -238,11 +238,11 @@ fn a_restarted_engine_generates_what_one_that_never_stopped_generates() {
     }
 }
 
-/// The KV strips of a request that drafts nothing hold no rows for the MTP block. That can cost the
-/// next request some accepted drafts, but never a token.
+/// The KV strips of a request that drafts nothing hold no rows for the MTP block. One that drafts does not
+/// resume from them. The other way round there is all that the next request needs.
 #[test]
-fn a_request_resumes_what_one_with_another_k_left() {
-    for (before, after) in [(Mode::Greedy, Mode::Drafted), (Mode::Drafted, Mode::Greedy)] {
+fn a_request_resumes_what_one_with_another_k_left_if_it_is_enough() {
+    for (before, after, resumes_at) in [(Mode::Greedy, Mode::Drafted, 0), (Mode::Drafted, Mode::Greedy, 320)] {
         let dir = tempfile::tempdir().unwrap();
         let never_stopped = Life::start(0, 1, None);
         let prompt = prompt_of(&[&stream(1, 299)]);
@@ -253,7 +253,7 @@ fn a_request_resumes_what_one_with_another_k_left() {
 
         let next = after.request(&[&prompt[..], &answer.tokens, &stream(2, 20)].concat(), 60);
         let got = Life::start(0, 1, Some(dir.path())).run(&next);
-        assert_eq!(got.cached, 320);
+        assert_eq!(got.cached, resumes_at, "{before:?}, then {after:?}");
         got.assert_same_as(&never_stopped.run(&next), &format!("{before:?}, then {after:?}"));
     }
 }
@@ -261,6 +261,7 @@ fn a_request_resumes_what_one_with_another_k_left() {
 /// Three conversations that share a system prompt, in three slots, with a restart between any two
 /// turns: each goes on from the end of its own last turn, also when all three do so at once. That is
 /// the last multiple of 64 tokens of the answer, or the end of the prompt if a short answer has none.
+/// A turn with drafts goes on from the last one that had drafts too.
 #[test]
 fn every_conversation_goes_on_after_every_restart() {
     let dir = tempfile::tempdir().unwrap();
@@ -268,10 +269,13 @@ fn every_conversation_goes_on_after_every_restart() {
     // Too short for one request to wait until another has read it.
     let system = stream(1, 189);
     let mut prompts: Vec<_> = (0..3).map(|c| prompt_of(&[&system, &stream(10 + c, 70 + 30 * c as usize)])).collect();
-    let mut resumes_at = [0u64; 3];
+    // Without drafts, and with them. The first conversation has drafts from its third turn on. By then the second has
+    // read the system prompt with drafts, and left a checkpoint in it.
+    let mut resumes_at = [[0u64, 128], [0, 0], [0, 0]];
     for turn in 0..4 {
         let life = Life::start(0, 3, Some(dir.path()));
         let request = |c: usize| MODES[(turn + c) % MODES.len()].request(&prompts[c], 40 + 13 * c as u32);
+        let drafts = [0, 1, 2].map(|c| (request(c).k > Some(0)) as usize);
         // The engine cannot start the first before the pool is free again, and by then the others are in
         // the queue. One that came later would resume from the system prompt the first has computed.
         let running: Vec<_> = {
@@ -281,14 +285,14 @@ fn every_conversation_goes_on_after_every_restart() {
         let replies: Vec<_> = running.into_iter().map(|r| Reply::of(&r.collect_blocking())).collect();
         for (c, got) in replies.iter().enumerate() {
             got.assert_same_as(&never_stopped.run(&request(c)), &format!("conversation {c}, turn {turn}"));
-            assert_eq!(got.cached, resumes_at[c], "conversation {c}, turn {turn}");
+            assert_eq!(got.cached, resumes_at[c][drafts[c]], "conversation {c}, turn {turn}");
         }
         for (c, got) in replies.iter().enumerate() {
             let context = (prompts[c].len() + got.tokens.len() - 1) as u64;
-            resumes_at[c] = floor64(context).max(prompts[c].len() as u64 - 1);
+            resumes_at[c][..=drafts[c]].fill(floor64(context).max(prompts[c].len() as u64 - 1));
             prompts[c].extend(got.tokens.iter().copied().chain(stream(100 + 10 * turn as u32 + c as u32, 25)));
         }
-        assert_eq!(life.stats().restores, if turn == 0 { 0 } else { 3 });
+        assert_eq!(life.stats().restores, replies.iter().filter(|got| got.cached > 0).count() as u64);
         life.shut_down();
     }
 }
