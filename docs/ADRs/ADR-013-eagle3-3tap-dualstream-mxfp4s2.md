@@ -7,6 +7,7 @@ integrate them. The CPU halves exist: `crates/sparkplug-eagle3`, `crates/sparkpl
 crates, and nothing in this document was measured on a GPU: another worker owned the GB10 while it was
 written. Since then `main` has built two of the ideas into the M2 step and measured them on the device,
 the load hints (051b4fb) and dual stream (dbc4368, 1a637e5, 5150fc1): [M2_NOTES.md](../M2_NOTES.md) §9.
+The hints of K05 and K12 came later (§8.6) and have not run on a GPU.
 K08 has kernels for format 22 as well (§8.5), checked on the CPU and by the compiler only.
 The 3-tap drafter and MXFP4-S2 have still not run on a GPU. The changes to existing crates are additive:
 two tensor roles (`MtpFc3Tap` 0x0075, `MtpTaps` 0x0076), one tensor format (`MXFP4_S2` = 22), a
@@ -46,8 +47,9 @@ onto an artifact (§2.6). Tags as in [SPEC.md](../SPEC.md), plus:
    grows 31.5 MB per MoE layer.
 4. **L2 hints: adopt the helper header and its selection rule.** That is `.L2::256B` on contiguous
    weight streams and evict-first on streams of 4 MiB or more per step. The 528-byte KV-row gather keeps
-   32-byte sectors. Every form the generator emits assembles and keeps its hint in SASS `[PTXAS]`. Speed
-   is `[UNVERIFIED]`.
+   32-byte sectors. Every form the generator emits assembles and keeps its hint in SASS `[PTXAS]`. In K03
+   and K06 the hints gave +1.6% tok/s, and K13 took them later ([M2_NOTES.md](../M2_NOTES.md) §9, §14).
+   Their speed in K05 and K12 is `[UNVERIFIED]`.
 
 ## 1. Context
 
@@ -519,11 +521,19 @@ disassembled:
 | `ld.global.nc.L1::no_allocate.L2::evict_first.L2::256B.v8.b32` | `LDG.E.NA.EFL2.LTC256B.256.CONSTANT` (`ELL2`, `ENL2`) |
 | `….L2::evict_first.….v4.u32` | **rejected**: "requires '.v8.b32/.v4.b64' type" |
 
-On a 128-bit load, evict-first therefore needs a policy register. `blueprint/spk_l2hint.cuh` holds five
-helpers: `spk_ld_stream16`, `spk_ld_stream32`, `spk_ld_gather16`, `spk_ld_block16` and the experimental
-`spk_ld_keep16`, plus the two policy makers. Its strings are the generator's (a test fails if they
-drift). With `SPARKPLUG_CUDA_BIN` set, nvcc compiles the header for `sm_121a` and the SASS keeps every
-hint (G-L1, passed).
+A load of 128 bits or fewer therefore needs a policy register for evict-first.
+`crates/sparkplug-cuda/kernels/spk_l2hint.cuh` holds the two policy makers and the loads, named by the
+bytes a thread gets: `spk_ld_stream4` to `spk_ld_stream32` (256 B, evict-first), `spk_ld_block4` to
+`spk_ld_block16` (256 B), `spk_ld_gather16` (sectors, evict-first) and the experimental `spk_ld_keep16`.
+Its strings are the generator's (a test fails if they drift). With `SPARKPLUG_CUDA_BIN` set, nvcc
+compiles the header for `sm_121a` and the SASS keeps every hint (G-L1, passed).
+
+**ptxas moves `.nc` loads behind the launch's wait** `[PTXAS]`. The PTX memory model does not cover
+`ld.global.nc`, so nothing orders such a load with `griddepcontrol.wait` (`ACQBULK` in SASS). Where the
+two are in one basic block, the load comes out behind the wait, also as `asm volatile` and with a
+`__syncwarp()` in between. The same load without `.nc` stays where it was written. `spk_ld_stream16_early`
+and `spk_ld_block16_early` are such loads, for the first weights a kernel asks for before its wait. (K03's
+stay in front as `.nc` loads, since they are in a branch of their own.)
 
 ### 5.2 Which access gets which hint
 
@@ -541,8 +551,10 @@ persisting-L2 carve-out on GB10 is `[UNVERIFIED]`.
 | **DSA KV rows** | **528 B at a 528 B stride** | 30.3 MB | **sectors only** (64 B blocks: +6.1%; 256 B: +42%), evict-first |
 | activations | rows × 6,144 B | small, re-read | 256 B, normal |
 
-Use the hints for weights only. No kernel writes a weight, so these loads may be issued before
-`spk_pdl_wait()`. Activations keep their loads, after the wait.
+Use the hints for weights and for the KV rows. No kernel writes a weight, so these loads may be issued
+before `spk_pdl_wait()`. The KV rows are state: K11 appends to them, and K12 may start before it is
+done. They are loaded after the wait and without `.nc`, whose cache is not coherent. Activations keep
+their loads, after the wait.
 
 ### 5.3 What it can gain
 
@@ -568,7 +580,7 @@ Until December 2026 the gates G-TAP, G-MX and G-DS were called G-E, G-S and G-D 
 | G-DS1 | CPU | the split validates; every variant of §3.2 is caught | **passed** |
 | G-DS2 | GPU | the dual-stream graph captures and instantiates, its outputs equal the one-stream graph's bit for bit, and the step is ≥ 2% faster after L4 and the hints; otherwise not built | open |
 | G-L1 | CPU | every generated form assembles; the SASS keeps the hint; the blueprint header compiles | **passed** |
-| G-L2 | GPU | per kernel (K03, K06/K08, K05, K13) A/B: ≥ 1% faster, else that kernel keeps plain loads | open |
+| G-L2 | GPU | per kernel (K03, K06/K08, K05, K12, K13) A/B: ≥ 1% faster, else that kernel keeps plain loads | K03 and K06 together +1.6%, kept ([M2_NOTES.md](../M2_NOTES.md) §9); K13 kept (§14 there); K05 and K12 open |
 
 ## 7. Order of work
 
@@ -667,10 +679,31 @@ Built, and checked on the CPU and by nvcc. It has not run on a GPU, and G-MX2 an
 
 ### 8.6 L2 hints
 
-Include `blueprint/spk_l2hint.cuh` from `common.cuh`. Make the policy once per kernel, before
-`spk_pdl_wait()`. Weight loads in K03 (tile words), K05 (gate), K06/K08 (records) and K13 (Q2 screen)
-become `spk_ld_stream16`, and K12's KV rows `spk_ld_gather16`. Do one kernel at a time, each with its
-own A/B (G-L2).
+Built. `common.cuh` includes `kernels/spk_l2hint.cuh`, and `spk_ld_weight<MODE>` there picks the load by a
+define for each family: `SPK_L2HINT_K03`, `_K05`, `_K06` (also K08), `_K13`, `_L1`. `SPK_L2HINT_K12` picks
+one of two ways to copy the KV rows. A kernel makes the policy once, before `spk_pdl_wait()`.
+
+| Kernel | Loads |
+|---|---|
+| K03's tiles, K06's and K08's records | `spk_ld_stream4`, and `spk_ld_stream8` for MXFP8 tiles |
+| K05 `k_router_gate`; K13 up to 8 rows | `spk_ld_stream16`; the first ones, before the wait, `spk_ld_stream16_early` |
+| K05 `k_router_gate_rows` | `spk_ld_block16` |
+| K12 `k_smqa_tc`, the KV rows | `spk_ld_gather16` |
+
+Four things differ from the plan:
+
+- **K03, K06 and K08 load 4 or 8 bytes a thread, not 16.** That word is the thread's part of an MMA operand,
+  so 16 bytes would have to be passed on between the threads. A warp is served one 128-byte line at a time
+  for either width ([CUDA_KERNELS.md](../CUDA_KERNELS.md) §1.2, rule 10), and the hint is the same.
+- **`k_linear_decode` makes its policy in the branch that loads.** ptxas kept one from outside in ordinary
+  registers and moved it into uniform ones for every load, up to 64 moves a pass of the loop.
+- **`k_router_gate_rows` does not evict first.** The blocks of the other rows read the gate from L2 again.
+- **K13 above 8 rows has no hint.** It does not read its parameters by the line there.
+
+K05 and K12 still need their A/B (G-L2). `SPARKPLUG_NVCC_FLAGS=-DSPK_L2HINT_K05=0` builds the side without
+the hint, `-DSPK_L2_HINTS=0` that of all families. For K05 the two sides differ in more than the hint: without
+it ptxas puts the first loads behind the wait (§5.1). `tools/kernel_lab/test_l2_hints.py` holds the machine
+code to this section.
 
 ### 8.7 From the published file to a benchmark: the commands
 
@@ -742,7 +775,7 @@ plan alone. `splug::load(store, &arch)` returns the drafter weights that the CPU
 - Three CPU crates are the references a GPU kernel must reproduce. `sparkplug-eagle3`: architecture,
   HF inventory, `.splug` mapping and loader, forward, budget, graft, tap export and replay (57 tests,
   plus 4 ignored ones that read the published file). `sparkplug-mxfp4s2`: packing, record, budget (12).
-  `sparkplug-dualstream`: IR, validator, MoE programs, L2 hints (13; two are gated on
+  `sparkplug-dualstream`: IR, validator, MoE programs, L2 hints (11; two are gated on
   `SPARKPLUG_CUDA_BIN`).
 - Additive codes: roles 0x0075 and 0x0076, and format 22 (an expert format, not tiled). The reader
   treats format 22 as an expert format; `sparkplug_mxfp4s2::validate_desc` and `verify_record` add the

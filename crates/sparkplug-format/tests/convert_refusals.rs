@@ -4,9 +4,9 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use sparkplug_core::RecipeId;
-use sparkplug_format::convert::safetensors::Checkpoint;
+use sparkplug_format::convert::safetensors::{encode, Checkpoint};
 use sparkplug_format::fixture::{self, TinyPaths};
-use sparkplug_format::{convert, ConvertOptions, ConvertReport, FormatError};
+use sparkplug_format::{convert, dry_run, verify, ConvertOptions, ConvertReport, FormatError, VerifySources};
 
 /// A tiny checkpoint a test may damage, and where its artifact goes.
 struct Tiny {
@@ -106,4 +106,50 @@ fn checkpoint_scales_that_do_not_fit_the_weights_are_refused() {
     assert_eq!(t.artifacts(), Vec::<String>::new());
     t.poke(name, 0, &good);
     t.convert().expect("the scales were put back");
+}
+
+/// A directory that still has a shard of another checkpoint. Both have the norm, and that of the file whose name
+/// sorts last went into the artifact; it verified too, against the same directory.
+#[test]
+fn shards_of_two_checkpoints_are_refused() {
+    let t = Tiny::new();
+    t.convert().unwrap();
+    let old = std::fs::read(t.output()).unwrap();
+    let ck = &t.paths.checkpoint;
+    let d = Checkpoint::open(ck).unwrap().entry("norm.weight").unwrap().shape[0];
+    let twos = 0x4000u16.to_le_bytes().repeat(d as usize);
+    std::fs::write(ck.join("consolidated-00002-of-00002.safetensors"), encode(&[("norm.weight".into(), "BF16", vec![d], twos)])).unwrap();
+
+    let mut o = t.options();
+    o.force = true;
+    let sources = VerifySources { checkpoint: Some(ck.clone()), w25: None };
+    for (what, r) in [("dry run", dry_run(&o).map(|_| ())), ("verify", verify(&t.output(), Some(&sources)).map(|_| ())), ("convert", convert(&o).map(|_| ()))] {
+        let Err(FormatError::Inventory(m)) = r else { panic!("{what}: {r:?}") };
+        let (second, first) =
+            (m.find("consolidated-00002-of-00002.safetensors: norm.weight is in "), m.find("consolidated-00001-of-00001.safetensors as well"));
+        assert!(second.is_some() && second < first, "{what}: {m}");
+    }
+    assert!(std::fs::read(t.output()).unwrap() == old);
+    assert_eq!(t.artifacts(), ["out.splug"]);
+}
+
+/// A header that gives an expert the codes of another. The artifact had that expert twice, and verified: the
+/// check reads the checkpoint by the same header.
+#[test]
+fn a_tensor_with_the_bytes_of_another_is_refused() {
+    let t = Tiny::new();
+    let shard = t.paths.checkpoint.join("consolidated-00001-of-00001.safetensors");
+    let whole = std::fs::read(&shard).unwrap();
+    let data = 8 + u64::from_le_bytes(whole[..8].try_into().unwrap()) as usize;
+    let mut header: serde_json::Value = serde_json::from_slice(&whole[8..data]).unwrap();
+    header["layers.2.experts.1.w1.weight"]["data_offsets"] = header["layers.2.experts.0.w1.weight"]["data_offsets"].clone();
+    let header = header.to_string();
+    std::fs::write(&shard, [&(header.len() as u64).to_le_bytes(), header.as_bytes(), &whole[data..]].concat()).unwrap();
+
+    let e = t.convert().map(|_| ()).unwrap_err();
+    let (named, inside) = ("layers.2.experts.1.w1.weight begins at byte ", " of the data, inside layers.2.experts.0.w1.weight");
+    assert!(matches!(&e, FormatError::Inventory(m) if m.contains(named) && m.ends_with(inside)), "{e}");
+    assert_eq!(t.artifacts(), Vec::<String>::new());
+    std::fs::write(&shard, whole).unwrap();
+    t.convert().expect("the header was put back");
 }

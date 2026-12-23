@@ -13,10 +13,20 @@ python3 -IB tools/step_sim/step_sim.py --streams 8 --k 1 --build 3a718e6 --if ex
 python3 -IB tools/step_sim/step_sim.py --check                       # against the steps timed so far
 python3 -IB tools/step_sim/step_sim.py --against <export.sqlite>     # against the steps of an nsys export
 python3 -IB tools/step_sim/step_sim.py --json <file>                 # the costs of all steps
+python3 -IB tools/step_sim/step_sim.py --json <file> --build 816f28d # the same by older kernels
 ```
 
 Every time it prints is an `[ESTIMATE]` for a quiet host, by the kernels of 6562d82 unless `--build` names
 another commit: e9a437f, eb5799b, 3a718e6, bbb05c4, 5b6fe71, 7a314ff, 816f28d or 5fcf539.
+
+It refuses what it has no answer to, with exit status 2 and a line that says why:
+
+- A step that no program takes: one of less than one stream, of more than 16 streams, 32 rows or 8 rows a window (4 on
+  e9a437f and eb5799b), or one that makes more drafts than the next window has room for. A table leaves out the steps
+  that are too large and says which, or how many, unless no step is left.
+- An option that means nothing beside the others. `--json` takes `--build` alone. `--check` goes through every build and
+  `--against` reads the build off the export, so they take none of `--streams`, `--k`, `--drafts`, `--same-text`, `--if`
+  and `--build`.
 
 ## The model
 
@@ -122,8 +132,8 @@ M2_NOTES.md §12; all others stand in docs/PERF_LEDGER.md.
 
 ## The costs, as JSON
 
-`step_costs.json` is what `--json` writes; a test fails when it is no longer what the model gives. For the engine's
-choice of K:
+`step_costs.json` is what `--json` writes for today's kernels; a test fails when it is no longer what the model gives.
+For the engine's choice of K:
 
 ```json
 {
@@ -142,9 +152,13 @@ choice of K:
   the host needs. `draft[n - 1]`: the MTP drafter makes `n` drafts for the next step, as many as the next window has
   room for.
 - What a draft costs is a difference: `draft[1] - draft[0]` for the second one, `window` + 1 for its row.
-- `measured` holds steps timed on the kernels of `kernels` and a calm host, with different prompts, each shape once.
-  `drafts` is 0 for a step without a drafter, that is of `off`, and `n` for one of `draft[n - 1]`. Use these in place of
-  the model's times where both are there, or scale.
+- `kernels`: the commit whose kernels the times are of, as `--build` names it. The engine does not compare it with the
+  kernels it runs, and the difference counts: at the average acceptance a second draft pays up to two streams by the
+  table of 3a718e6, and up to five by that of 6562d82 `[ESTIMATE: the engine's KRule::make over both]`. There is no table
+  for e9a437f and eb5799b: their windows end at four rows, and the engine refuses a table with a hole.
+- `measured` holds steps timed on the kernels of `kernels` and a calm host (a load of up to 6), with different prompts,
+  each shape once. bbb05c4 and 5b6fe71 have none. `drafts` is 0 for a step without a drafter, that is of `off`, and `n`
+  for one of `draft[n - 1]`. Use these in place of the model's times where both are there, or scale.
 - The choice of K rests on the ratios between steps. A busy host shifted those between c1 and c8 by up to 8 %. Those
   between values of K have only been timed on calm hosts.
 - A reader should refuse another `format`, and may ignore keys it does not know.

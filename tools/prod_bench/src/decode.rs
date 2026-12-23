@@ -287,10 +287,6 @@ impl Stream {
                     return false;
                 }
             };
-            if let Some(e) = v.get("error") {
-                bad = Some(format!("the stream carried an error: {e}"));
-                return false;
-            }
             if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
                 self.usage = Some(Usage {
                     prompt_tokens: u["prompt_tokens"].as_u64(),
@@ -309,7 +305,8 @@ impl Stream {
                     self.finish_reason = Some(f.to_string());
                 }
             }
-            true
+            bad = openai::failure(&v);
+            bad.is_none()
         };
         let out = conn.and_then(|c| c.post_sse("/v1/chat/completions", body, &mut event));
         self.end = epoch.elapsed().as_secs_f64();
@@ -810,7 +807,12 @@ pub fn run(t: &Target, cfg: &DecodeConfig, log: &mut dyn FnMut(String)) -> Resul
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+    use std::time::Duration;
+
     use super::*;
+    use crate::http::testing::{chunked, serve};
+    use crate::http::Endpoint;
 
     fn stream(sent: f64, chunks: Vec<f64>, tokens: u64, end: f64) -> Stream {
         Stream {
@@ -822,6 +824,33 @@ mod tests {
             finish_reason: Some("length".into()),
             ..Stream::default()
         }
+    }
+
+    #[test]
+    fn a_stream_has_failed_if_the_server_gave_it_up_or_broke_off() {
+        let ask = |events: &[&Value], end: &str| {
+            let wire: String = events.iter().map(|e| format!("data: {e}\n\n")).chain([end.to_string()]).collect();
+            let url = serve(move |_, mut s| {
+                let _ = s.write_all(chunked("text/event-stream", &[&wire]).as_bytes());
+            });
+            let mut stream = Stream::default();
+            stream.ask(Endpoint::parse(&url, None).unwrap().connect(Duration::from_secs(5)), "{}", Instant::now());
+            stream
+        };
+        let event = |delta: Value, reason: Value| json!({"error": null, "choices": [{"index": 0, "delta": delta, "finish_reason": reason}]});
+        let (text, usage) = (event(json!({"content": "four"}), Value::Null), json!({"choices": [], "usage": {"completion_tokens": 3}}));
+        let (ended, aborted) = (event(json!({}), json!("length")), event(json!({"content": " or"}), json!("abort")));
+        const DONE: &str = "data: [DONE]\n\n";
+
+        let whole = ask(&[&text, &ended, &usage], DONE);
+        assert_eq!((whole.error, whole.finish_reason.as_deref(), whole.usage.and_then(|u| u.completion_tokens)), (None, Some("length"), Some(3)));
+        // It ends as a whole one does. What there was of it stays in the result.
+        let gone = ask(&[&text, &aborted, &usage], DONE);
+        assert_eq!(gone.error.as_deref(), Some("the server gave the request up (finish_reason `abort`)"));
+        assert_eq!((gone.finish_reason.as_deref(), gone.content.as_str(), gone.chunks.len()), (Some("abort"), "four or", 2));
+        let error = json!({"error": {"code": "device_fault"}});
+        assert_eq!(ask(&[&text, &error], "").error.as_deref(), Some(r#"the answer carries an error: {"code":"device_fault"}"#));
+        assert_eq!(ask(&[&text, &ended], "").error.as_deref(), Some("the stream ended without [DONE]"));
     }
 
     #[test]
@@ -919,11 +948,11 @@ mod tests {
     #[test]
     fn a_request_names_its_k_and_the_start_of_its_answer() {
         let target = |kind: ServerKind| Target {
-            ep: crate::http::Endpoint::parse("http://h:1", None).unwrap(),
+            ep: Endpoint::parse("http://h:1", None).unwrap(),
             model: "m".into(),
             kind,
             entry: Value::Null,
-            timeout: std::time::Duration::from_secs(1),
+            timeout: Duration::from_secs(1),
         };
         let cfg = DecodeConfig::protocol();
         let body =

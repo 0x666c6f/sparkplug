@@ -24,17 +24,27 @@
 //! NaN in every value it does not compute. A value that should have been exchanged and was not,
 //! or a weight outside the view, therefore ends in a wrong token and not in a small difference.
 //!
+//! **Two ranks stay in step, or say that they do not.** Much of a step both ranks compute, each for itself:
+//! the input of every part that is cut, the KV rows, what the indexer and the router pick. ADR-009 relies on
+//! the same bits in both. So a rank folds all that its part of a sum is computed from into its witness
+//! ([`crate::seal`]), in front of the first message that rests on it, and refuses a message whose sender had
+//! other bits. A partial sum over other experts, or for another prompt, is therefore never added. Two things
+//! stay unseen: what a rank makes of that with its own half of the weights, and, without a drafter, a token
+//! that the leader itself picks wrongly. That one is given out before the next message.
+//!
 //! **A request outlives the follower** (ADR-009 "Fallback to TP = 1"). A pass changes the request at its
 //! very end, so one that fails has given nothing out. The leader then takes the newest state of
 //! [`crate::mirror`], replays the tokens since with all weights, runs the pass that failed again and
-//! goes on as one rank. `tests/fixture_fallback.rs` cuts the link in front of every message of a
-//! generation.
+//! goes on as one rank. If the two have parted, nobody knows which of them had it right. But they agreed on
+//! that state, and the leader makes all that came after it again. `tests/fixture_fallback.rs` cuts the link in
+//! front of every message of a generation, and has the ranks part behind every exchange.
 use crate::collective::{channel, channels, Collectives, Op, BANKS};
 use crate::fixture::{size::*, Drafter, Dsa, Expert, Fixture, Gdp, Grouped, Moe};
 use crate::mirror::{self, Checkpoint, Mirror, GRID};
 use crate::rankops::{half, merge_candidates, pack_candidates, rms_norm, top_candidates, unpack_candidates, Matrix};
 use crate::rankview::{Exchanges, Head, Plan, Site, StepShape, CANDIDATES};
 use crate::scalar::{bf16, fp16, fp8_row, relu2_bf16, relu2_f32, sigmoid, silu, softplus, wht64};
+use crate::seal::{self, bits};
 use crate::transport::Transport;
 use crate::TpError;
 use std::ops::Range;
@@ -162,16 +172,16 @@ fn capacities(plan: &Plan) -> Vec<usize> {
     plan.exchange_points(&FULL_GRAPH).iter().map(|p| p.width as usize * rows(p.rows)).collect()
 }
 
-/// The mailboxes a transport needs for [`Decoder::rank`], per direction: the most values each carries.
-/// The last [`mirror::REGIONS`] are those of the mirror. On a link of two rails they belong on the
-/// one that does not carry the exchanges.
+/// The mailboxes a transport needs for [`Decoder::rank`], per direction: the most values each carries,
+/// its seal included. The last [`mirror::REGIONS`] are those of the mirror. On a link of two rails they
+/// belong on the one that does not carry the exchanges.
 pub fn mailboxes(plan: &Plan) -> Vec<usize> {
     let capacities = capacities(plan);
     let mut mailboxes = vec![0; channels(capacities.len())];
     for (point, &capacity) in capacities.iter().enumerate() {
-        (0..BANKS).for_each(|bank| mailboxes[channel(point, bank)] = capacity);
+        (0..BANKS).for_each(|bank| mailboxes[channel(point, bank)] = capacity + seal::WORDS);
     }
-    mailboxes.extend([mirror::WORDS; mirror::REGIONS]);
+    mailboxes.extend([mirror::MESSAGE; mirror::REGIONS]);
     mailboxes
 }
 
@@ -242,9 +252,10 @@ pub struct Fallback {
     pub position: usize,
     /// Tokens of the state it was rebuilt from: a multiple of [`GRID`]. Those between the two were replayed.
     pub restored: usize,
-    /// KV rows of the trunk that the replay wrote otherwise than two ranks had. None if the leader goes
-    /// on in their order; as built, a sum may round to another BF16 value.
-    pub changed: usize,
+    /// KV rows of the trunk, and of the drafter, that the replay wrote otherwise than they were. None if
+    /// the leader had them right and goes on in the order of two ranks; as built, a sum may round to
+    /// another BF16 value.
+    pub changed: [usize; 2],
 }
 
 /// A request between two passes. No fault takes anything of it.
@@ -315,7 +326,7 @@ impl<'t> Decoder<'t> {
     /// TP = 1: [`Decoder::fallback`] says so. TP = 2 comes back between two requests, with a new
     /// transport and a new decoder on both ranks.
     pub fn rank(weights: &Arc<Fixture>, plan: &Plan, transport: &'t dyn Transport, timeout: Duration) -> Result<Decoder<'t>, TpError> {
-        let exchange = Collectives::new(transport, &capacities(plan))?;
+        let exchange = Collectives::sealed(transport, &capacities(plan))?;
         let mirror = Mirror::new(transport, mailboxes(plan).len() - mirror::REGIONS);
         let rank = exchange.rank();
         let paired = Paired { rank, transport, exchange, mirror, timeout };
@@ -385,6 +396,8 @@ impl<'t> Decoder<'t> {
     pub fn generate(&mut self, prompt: &[u32], max_new: usize, k: usize) -> Result<Generated, TpError> {
         assert!(!prompt.is_empty() && max_new > 0 && k <= MAX_DRAFTS);
         self.reset();
+        // Two ranks with another number of drafts would wait for messages that never come.
+        self.agree([prompt.len(), max_new, k].map(|n| n as u32));
         let mut request = Request { text: prompt.to_vec(), prompt: prompt.len(), max_new, k, drafts: Vec::new(), out: Generated::default() };
         while request.left() > 0 {
             let at = self.state.position;
@@ -436,11 +449,11 @@ impl<'t> Decoder<'t> {
     fn absorb(&mut self, text: &[u32], end: usize, k: usize) -> Result<(), TpError> {
         let at = self.state.position;
         let hidden = self.trunk(&text[at..end])?;
-        self.commit(end - at - 1)?;
         if k > 0 {
+            // In front of the mirror, whose witness then stands for the drafter's KV rows too.
             self.feed_drafter(0, &text[at + 1..=end], &hidden, at)?;
         }
-        Ok(())
+        self.commit(end - at - 1)
     }
 
     /// The pass from position `at` on failed with `cause`. The leader brings the state back to `at` and is
@@ -459,13 +472,14 @@ impl<'t> Decoder<'t> {
         self.held.fill(None);
         self.state.gdp = gdp;
         self.state.position = restored;
-        // Only the recurrent state has to be made again. The KV rows are all here, since both ranks compute
-        // them: the trunk writes its own once more, and the drafter, which has nothing else, sits this out.
-        let before = self.state.kv[0][restored..at].to_vec();
+        // The KV rows since are all here, but are made again with the recurrent state. If the ranks have
+        // parted, the leader's may be the wrong ones. And it does not always learn that they have: the follower
+        // may have seen it first, and gone.
+        let before = self.state.kv.clone();
         while self.state.position < at {
-            self.absorb(&request.text, at.min(self.state.position + MAX_ROWS), 0)?;
+            self.absorb(&request.text, at.min(self.state.position + MAX_ROWS), request.k)?;
         }
-        let changed = self.state.kv[0][restored..at].iter().zip(&before).filter(|(row, before)| row != before).count();
+        let changed = [0, 1].map(|layer| self.state.kv[layer].iter().zip(&before[layer]).skip(restored).filter(|(row, before)| row != before).count());
         self.fallback = Some(Fallback { cause, position: at, restored, changed });
         Ok(())
     }
@@ -502,14 +516,15 @@ impl<'t> Decoder<'t> {
         self.state.position += row + 1;
         let point = self.state.position / GRID * GRID;
         match &mut self.mode {
-            Mode::Rank(paired) if point > at => paired.mirror.record(point, &self.ring[point - at - 1]),
+            Mode::Rank(paired) if point > at => paired.mirror.record(point, &self.ring[point - at - 1], paired.exchange.witness()),
             _ => Ok(()),
         }
     }
 
     /// The token after each row of `hidden`: the highest logit of the full head (K13, K14).
     fn sample(&mut self, hidden: &[f32]) -> Result<Vec<u32>, TpError> {
-        let mut logits = self.logits(&self.weights.head, hidden);
+        let w = self.weights.clone();
+        let mut logits = self.logits(&w.head, hidden);
         self.show(Shown::Logits, &mut logits);
         self.best(self.points.head, &logits, VOCAB)
     }
@@ -564,6 +579,7 @@ impl<'t> Decoder<'t> {
             [normed(w.embed.row(token as usize), d.norms.row(Drafter::NORM_E)), normed(hidden, d.norms.row(Drafter::NORM_H))].concat()
         };
         let pairs: Vec<f32> = next.iter().zip(hidden.chunks(D)).flat_map(pair).collect();
+        self.agree(bits(&pairs));
         let fused = self.cut(|share| columns(&d.eagle, &pairs, share));
         let fused = round(self.sum(self.points.draft[step][0], fused)?);
         let x = normed(&fused, d.norms.row(Drafter::NORM_ATTENTION));
@@ -640,6 +656,7 @@ impl<'t> Decoder<'t> {
             }
         };
         let latent: Vec<f32> = latent.chunks(LATENT).flat_map(|sum| rms_norm(sum, &moe.latent_norm.values)).map(bf16).collect();
+        self.agree(bits(&latent));
         let residual = residual.unwrap_or_else(|| vec![0.0; latent.len() / LATENT * D]);
         let up = |share| columns(&moe.latent_up, &latent, share);
         let shared = |share| columns(&moe.shared.w2, &hidden, share);
@@ -659,6 +676,13 @@ impl<'t> Decoder<'t> {
     fn show(&mut self, what: Shown, values: &mut [f32]) {
         if let Some(observer) = &mut self.observer {
             observer(what, values);
+        }
+    }
+
+    /// Both ranks have `words`, each for itself, and compute what they send next from them.
+    fn agree(&mut self, words: impl IntoIterator<Item = u32>) {
+        if let Mode::Rank(paired) = &mut self.mode {
+            paired.exchange.agree(words);
         }
     }
 
@@ -726,19 +750,22 @@ impl<'t> Decoder<'t> {
     }
 
     /// The logits of this rank's rows of `head` for every row of `x`.
-    fn logits(&self, head: &Grouped, x: &[f32]) -> Vec<f32> {
+    fn logits(&mut self, head: &Grouped, x: &[f32]) -> Vec<f32> {
+        self.agree(bits(x));
         let mine = self.mine(head.rows);
         x.chunks(D).flat_map(|x| fill(head.rows, &mine, |row| head.dot(row, x, 0..D))).collect()
     }
 
     /// The hidden units of a dense network that this rank computes.
-    fn hidden(&self, w1: &Grouped, x: &[f32]) -> Vec<f32> {
+    fn hidden(&mut self, w1: &Grouped, x: &[f32]) -> Vec<f32> {
+        self.agree(bits(x));
         let mine = self.mine(w1.rows);
         x.chunks(w1.cols).flat_map(|x| fill(w1.rows, &mine, |unit| relu2_bf16(bf16(w1.dot(unit, x, 0..w1.cols)), CLAMP))).collect()
     }
 
     /// The GDP mixer up to its output projection (K03, K09): row after row, the heads of this rank.
     fn gdp(&mut self, x: &[f32]) -> Vec<f32> {
+        self.agree(bits(x));
         let heads = self.mine(GDP_HEADS);
         let mut state = self.state.gdp.clone();
         self.ring.clear();
@@ -779,6 +806,7 @@ impl<'t> Decoder<'t> {
             queries.head_weights.extend(projected[IDX_DIM..].iter().map(|v| v * scale));
             queries.index_q.extend(round(w.wq_b.rows_of(0..IDX_HEADS * IDX_DIM, &round(layer_norm(x, &w.q_norm)))));
         }
+        self.agree(bits(x).chain(rows.iter().flat_map(|row| [&row.key, &row.value, &row.index]).flat_map(|values| bits(values))));
         let kv = &mut self.state.kv[layer];
         assert!(at <= kv.len(), "a gap in the KV rows");
         kv.truncate(at);
@@ -787,52 +815,50 @@ impl<'t> Decoder<'t> {
     }
 
     /// Attention of the rows `rows` of a pass that started at position `at`, with its output projection.
-    fn attention(&self, layer: usize, queries: &Queries, rows: Range<usize>, at: usize) -> Vec<f32> {
-        let out: Vec<f32> = rows.flat_map(|row| self.attend(&self.state.kv[layer][..at + row + 1], queries, row)).collect();
+    fn attention(&mut self, layer: usize, queries: &Queries, rows: Range<usize>, at: usize) -> Vec<f32> {
+        let kv = &self.state.kv[layer];
+        let picked: Vec<Vec<usize>> = rows.clone().map(|row| pick(&kv[..at + row + 1], queries, row)).collect();
+        self.agree(picked.iter().flatten().map(|&position| position as u32));
+        let out: Vec<f32> = rows.zip(&picked).flat_map(|(row, picked)| self.attend(layer, picked, queries, row)).collect();
         self.cut(|share| columns(&self.dsa(layer).o_proj, &out, share))
     }
 
-    /// The heads of this rank for one row, over the visible positions that the indexer picks (K11, K12).
-    fn attend(&self, visible: &[KvRow], queries: &Queries, row: usize) -> Vec<f32> {
-        let index_q = &queries.index_q[row * IDX_HEADS * IDX_DIM..][..IDX_HEADS * IDX_DIM];
-        let head_weights = &queries.head_weights[row * IDX_HEADS..][..IDX_HEADS];
-        let mut picked: Vec<usize> = (0..visible.len()).collect();
-        if visible.len() > TOP_K {
-            let score = |kv: &KvRow| -> f32 { index_q.chunks(IDX_DIM).zip(head_weights).map(|(q, w)| w * dot(q, &kv.index).max(0.0)).sum() };
-            let scores: Vec<f32> = visible.iter().map(score).collect();
-            // The highest scores, ties to the later position; then in order of position.
-            picked.sort_by(|&a, &b| compare(scores[b], scores[a]).then(b.cmp(&a)));
-            picked.truncate(TOP_K);
-            picked.sort_unstable();
-        }
+    /// The heads of this rank for one row, over the positions `picked` (K12).
+    fn attend(&self, layer: usize, picked: &[usize], queries: &Queries, row: usize) -> Vec<f32> {
+        let kv = &self.state.kv[layer];
         let mut out = vec![f32::NAN; HEADS * HEAD_DIM];
         for h in self.mine(HEADS) {
             let q = &queries.q[(row * HEADS + h) * HEAD_DIM..][..HEAD_DIM];
-            let scores: Vec<f32> = picked.iter().map(|&p| dot(&visible[p].key, q) * (1.0 / (HEAD_DIM as f32).sqrt())).collect();
+            let scores: Vec<f32> = picked.iter().map(|&p| dot(&kv[p].key, q) * (1.0 / (HEAD_DIM as f32).sqrt())).collect();
             let highest = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let shares: Vec<f32> = scores.iter().map(|v| (v - highest).exp()).collect();
             let total: f32 = shares.iter().sum();
             let head = &mut out[h * HEAD_DIM..][..HEAD_DIM];
             head.fill(0.0);
-            for (share, &p) in shares.iter().zip(&picked) {
-                head.iter_mut().zip(&visible[p].value).for_each(|(o, v)| *o += share / total * v);
+            for (share, &p) in shares.iter().zip(picked) {
+                head.iter_mut().zip(&kv[p].value).for_each(|(o, v)| *o += share / total * v);
             }
         }
         round(out)
     }
 
     /// The routed experts of the rows `x`, up to the sum over the experts of a row (K05, K03, K06 or K08).
-    fn routed(&self, moe: &Moe, x: &[f32]) -> Vec<f32> {
-        let mine = self.mine(HIDDEN);
-        let row = |x: &[f32]| {
+    fn routed(&mut self, moe: &Moe, x: &[f32]) -> Vec<f32> {
+        let routes: Vec<Vec<(usize, f32)>> = x.chunks(D).map(|x| route(moe, x)).collect();
+        let input = |x: &[f32]| {
             let mut input = moe.latent_down.rows_of(0..LATENT, x);
             if moe.rotated {
                 wht64(&mut input, SIGN_MASK);
             }
-            input.iter_mut().for_each(|v| *v = fp16(*v));
-            let experts = route(moe, x).into_iter().map(|(expert, weight)| {
+            input.iter().map(|&v| fp16(v)).collect::<Vec<f32>>()
+        };
+        let inputs: Vec<f32> = x.chunks(D).flat_map(input).collect();
+        self.agree(bits(&inputs).chain(routes.iter().flatten().flat_map(|&(expert, weight)| [expert as u32, weight.to_bits()])));
+        let mine = self.mine(HIDDEN);
+        let row = |(input, route): (&[f32], &Vec<(usize, f32)>)| {
+            let experts = route.iter().map(|&(expert, weight)| {
                 let expert = &moe.experts[expert];
-                let mut hidden = fill(HIDDEN, &mine, |unit| relu2_f32(dot(expert.w1.row(unit), &input), CLAMP) * 0.25);
+                let mut hidden = fill(HIDDEN, &mine, |unit| relu2_f32(dot(expert.w1.row(unit), input), CLAMP) * 0.25);
                 if moe.rotated {
                     // Whole blocks of 64 hidden units: a rank rotates its own.
                     wht64(&mut hidden[mine.clone()], SIGN_MASK);
@@ -849,7 +875,7 @@ impl<'t> Decoder<'t> {
                 (0..LATENT).map(|latent| experts.iter().map(|e| of(latent, e)).sum()).collect()
             })
         };
-        x.chunks(D).flat_map(row).collect()
+        inputs.chunks(LATENT).zip(&routes).flat_map(row).collect()
     }
 }
 
@@ -922,6 +948,22 @@ fn gdp_head(w: &Gdp, state: &mut GdpState, h: usize, x: &[f32]) -> [f32; DV] {
     let scale = 1.0 / (y.iter().map(|v| v * v).sum::<f32>() / DV as f32 + 1e-5).sqrt();
     y.iter_mut().zip(&w.o_norm.values[h * DV..]).for_each(|(y, norm)| *y = bf16(*y * scale * norm));
     y
+}
+
+/// The visible positions that row `row` of `queries` attends to (K11): all of them, or the indexer's best.
+fn pick(visible: &[KvRow], queries: &Queries, row: usize) -> Vec<usize> {
+    let index_q = &queries.index_q[row * IDX_HEADS * IDX_DIM..][..IDX_HEADS * IDX_DIM];
+    let head_weights = &queries.head_weights[row * IDX_HEADS..][..IDX_HEADS];
+    let mut picked: Vec<usize> = (0..visible.len()).collect();
+    if visible.len() > TOP_K {
+        let score = |kv: &KvRow| -> f32 { index_q.chunks(IDX_DIM).zip(head_weights).map(|(q, w)| w * dot(q, &kv.index).max(0.0)).sum() };
+        let scores: Vec<f32> = visible.iter().map(score).collect();
+        // The highest scores, ties to the later position; then in order of position.
+        picked.sort_by(|&a, &b| compare(scores[b], scores[a]).then(b.cmp(&a)));
+        picked.truncate(TOP_K);
+        picked.sort_unstable();
+    }
+    picked
 }
 
 /// The experts of one token and their weights (K05): the highest `sigmoid(logit) + bias`, ties to the lower id.

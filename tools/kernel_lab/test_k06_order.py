@@ -206,6 +206,7 @@ using std::min;
 #define __shared__
 #define __launch_bounds__(n)
 #define SPK_MAX_ENTRIES 16
+#define SPK_L2HINT_K06 0
 #define K06_LDW(at) (*(at))
 
 constexpr int kMostThreads = 256;
@@ -252,6 +253,7 @@ uint32_t __shfl_xor_sync(uint32_t, uint32_t v, int o) { const uint32_t w[1] = {v
 float __shfl_xor_sync(uint32_t m, float v, int o) { return __uint_as_float(__shfl_xor_sync(m, bits<uint32_t>(v), o)); }
 float __fmul_rn(float x, float y) { return x * y; }
 void spk_pdl_entry() {}
+template <int> uint64_t spk_l2_policy() { return 0; }
 float f16_to_f32(uint16_t h) { return bits<_Float16>(h); }
 
 // The epilogue lets the sums through: * 0.25f follows the first, and an FP16 store the second.

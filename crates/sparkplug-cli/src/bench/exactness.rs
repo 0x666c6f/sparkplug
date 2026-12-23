@@ -200,7 +200,7 @@ fn gate(c: Compared, unjudged: Option<Why>) -> Gate {
 pub fn run(a: &BenchArgs) -> Result<Section> {
     let artifact = a.artifact.as_deref().ok_or_else(|| Fail::new(USAGE, "bench --suite exactness needs an artifact: it compares two runs of one engine"))?;
     let (texts, source) = prompts(a)?;
-    let m = model::open_ready(artifact, &with_the_gates_heads(&a.engine), &PoolArgs::single())?;
+    let mut m = model::open_ready(artifact, &with_the_gates_heads(&a.engine), &PoolArgs::single())?;
     let info = target::local_info(&m, artifact);
     // `--mtp-k 0` names what every K is held against, so the gate's is held against it.
     let k = Some(K::of(&a.engine)).filter(|k| *k != K::Fixed(0)).unwrap_or(k::GATE_K).on(m.engine.info().max_k);
@@ -235,6 +235,7 @@ pub fn run(a: &BenchArgs) -> Result<Section> {
         }));
     }
     s.tables.push(t);
+    s.lost = m.finish_trace().err();
     let screens = Screens::of(&m, artifact)?;
     s.headline = format!(
         "sparkplug bench · suite exactness · {} · K = {k} against K = 0 · temperature 0 · {screens} · {} prompts × {} tokens",

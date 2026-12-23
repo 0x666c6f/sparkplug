@@ -5,6 +5,7 @@ use std::time::Duration;
 use clap::Parser;
 
 use super::k::{self, K};
+use super::outputs::Results;
 use super::report::{gate_outcome, GateOutcome, Section, Verdict, Why};
 use super::stub::{Fault, Options, Stub};
 use super::{check_axis, decode, decode_over, prefill, soak};
@@ -73,10 +74,11 @@ fn decode_over_http_times_every_pass_and_judges_the_gate_of_what_ran() {
 
 /// The decode suite over an axis of K, one section for each.
 fn over(mut a: BenchArgs, axis: &[K]) -> Vec<Section> {
-    let mut sections = vec![];
     check_axis(&a, axis).expect("the server takes the axis");
-    decode_over(&mut a, axis, 0.0, "decode", &mut |s| sections.push(s)).expect("the suite runs");
-    sections
+    let mut text = std::io::sink();
+    let mut results = Results::new(&a, &mut text);
+    decode_over(&mut a, axis, 0.0, "decode", &mut results).expect("the suite runs");
+    results.sections
 }
 
 fn asked(stub: &Stub) -> Vec<Option<u64>> {

@@ -13,7 +13,8 @@ const MAX_MESSAGE: usize = 200;
 /// Whose panic it was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Where {
-    /// The thread that computes: every request is affected.
+    /// The thread that computes, or one that draws tokens for it, whose panics go on there: every request is
+    /// affected.
     Engine,
     /// A handler or another task of the async runtime: one connection is.
     Http,
@@ -32,7 +33,7 @@ impl Where {
     }
 
     fn of_thread(name: &str) -> Where {
-        if name == "sparkplug-engine" {
+        if ["sparkplug-engine", "sparkplug-draw"].contains(&name) {
             Where::Engine
         } else if name.starts_with("tokio-") {
             Where::Http
@@ -214,7 +215,13 @@ mod tests {
 
     #[test]
     fn a_thread_says_whose_panic_it_is() {
-        for (thread, place) in [("sparkplug-engine", "engine"), ("tokio-rt-worker", "http"), ("sparkplug-trace", "background"), ("main", "background")] {
+        for (thread, place) in [
+            ("sparkplug-engine", "engine"),
+            ("sparkplug-draw", "engine"),
+            ("tokio-rt-worker", "http"),
+            ("sparkplug-trace", "background"),
+            ("main", "background"),
+        ] {
             assert_eq!(Where::of_thread(thread).name(), place);
         }
     }

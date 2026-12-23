@@ -13,6 +13,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::{json, Map, Value};
 
+use crate::gsm8k::failed;
 use crate::openai::Target;
 use crate::report::{self, Gate, Verdict};
 use crate::stats;
@@ -73,7 +74,7 @@ pub fn run(t: &Target, cfg: &RealBenchConfig, label: &str, api_key: Option<&str>
 
 /// Whether a task counts: a request that failed passed nothing, whatever the verifier made of the rest.
 fn passed(row: &Value) -> bool {
-    row["passed"] == true && row["error"].is_null()
+    row["passed"] == true && !failed(row)
 }
 
 /// The configuration and the results of an envelope, from a run file: what the harness says it did,
@@ -100,7 +101,7 @@ pub fn from_run_file(run: &Value) -> (Value, Value) {
         run["results"].as_array().into_iter().flatten().map(|r| Value::Object(KEPT.iter().map(|k| (k.to_string(), r[*k].clone())).collect())).collect();
     let count = |f: &dyn Fn(&Value) -> bool| rows.iter().filter(|r| f(r)).count();
     let summary = json!({
-        "n": rows.len(), "passed": count(&passed), "errors": count(&|r| !r["error"].is_null()), "truncated": count(&|r| r["finish_reason"] == "length"),
+        "n": rows.len(), "passed": count(&passed), "errors": count(&failed), "truncated": count(&|r| r["finish_reason"] == "length"),
         "completion_tokens": rows.iter().filter_map(|r| r["completion_tokens"].as_u64()).sum::<u64>(), "wall_s": meta["run_wall_s"],
     });
     let mut config: Map<String, Value> =
@@ -371,8 +372,9 @@ pub(crate) mod tests {
         let judge_runs = |e: Value, runs: &[Value]| judge(e, &runs.iter().map(envelope_of_run_file).collect::<Vec<_>>());
         assert_eq!(judge_runs(on_sparkplug(&good()), &base()).0, Verdict::Pass);
         type Change = fn(&mut Value);
-        let candidate: [(Change, Verdict, &str); 6] = [
+        let candidate: [(Change, Verdict, &str); 7] = [
             (|r| r["results"][3]["error"] = json!("HTTP 500"), Verdict::Fail, "1 request(s) failed"),
+            (|r| r["results"][3]["finish_reason"] = json!("abort"), Verdict::Fail, "1 request(s) failed"),
             (|r| r["meta"]["params"]["max_tokens"] = json!(16384), Verdict::NotJudged, "max_tokens 16384, not 4096"),
             (|r| r["meta"]["params"]["temperature"] = json!(0.6), Verdict::NotJudged, "temperature 0.6, not 0"),
             (|r| r["meta"]["params"]["concurrency"] = json!(8), Verdict::NotJudged, "concurrency 8, not 1"),
@@ -385,8 +387,13 @@ pub(crate) mod tests {
             let (verdict, why) = judge_runs(on_sparkplug(&r), &base());
             assert!(verdict == want && why.contains(reason), "{reason}: {verdict:?} {why}");
         }
-        let one_baseline_run: [(Change, &str); 5] = [
+        let mut aborted = good();
+        aborted["results"][3]["finish_reason"] = json!("abort");
+        let e = on_sparkplug(&aborted);
+        assert_eq!((count(&e, "n"), count(&e, "passed"), count(&e, "errors")), (30, 29, 1), "whatever the verifier made of half an answer");
+        let one_baseline_run: [(Change, &str); 6] = [
             (|r| r["results"][3]["error"] = json!("HTTP 500"), "baseline run 2: 1 request(s) failed, which is not a wrong answer"),
+            (|r| r["results"][3]["finish_reason"] = json!("abort"), "baseline run 2: 1 request(s) failed, which is not a wrong answer"),
             (|r| r["meta"]["suite_fingerprint"] = json!("other"), "baseline run 2: not this run's tasks"),
             (|r| r["results"][0]["task_id"] = json!("other"), "baseline run 2: not this run's tasks"),
             (|r| r["meta"]["params"]["max_tokens"] = json!(16), "baseline run 2: max_tokens 16, not 4096"),

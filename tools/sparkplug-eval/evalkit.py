@@ -2,8 +2,8 @@
 
 Only the standard library is used, so the harness runs wherever Python 3.10 or later does. The
 definitions are those of ``tools/prod_bench``: when a request's clock starts, which chunks carry
-text, what an exit code means. A number from one tool can therefore stand next to a number from the
-other.
+text, what breaks the silence of a stream, what an exit code means. A number from one tool can
+therefore stand next to a number from the other.
 """
 
 from __future__ import annotations
@@ -260,6 +260,10 @@ class SseStream:
     Iterating yields ``(event, at)``, where ``at`` is the ``time.perf_counter()`` reading taken as soon
     as the bytes that completed the event were read. A reply that is not an event stream yields nothing
     and is in ``reply``.
+
+    A stream may stay silent for the client's timeout, and only an event breaks the silence. The
+    ``: keep-alive`` comments a server sends while a request waits do not, so a request that it never
+    starts ends in an error, however alive its connection looks.
     """
 
     def __init__(self, client: Client, path: str, body):
@@ -271,6 +275,8 @@ class SseStream:
         self.parser = SseParser()
         self._request = (client.prefix + path, encode(body), client.headers("text/event-stream"))
         self._resp = None
+        self._limit = client.timeout
+        """How long the stream may stay silent, in seconds."""
         try:
             self._conn = client.connect()
         except OSError as e:
@@ -301,18 +307,34 @@ class SseStream:
             if resp.status != 200 or not self.headers.get("content-type", "").startswith("text/event-stream"):
                 self.reply = Reply(resp.status, self.headers, resp.read(), time.perf_counter() - self.sent)
                 return
-            while data := resp.read1(65536):
+            silent_since = time.perf_counter()
+            while data := self._read(resp, silent_since):
                 at = time.perf_counter()
                 for event in self.parser.feed(data):
+                    silent_since = at
                     yield event, at
         except (OSError, HTTPException) as e:
             raise RunFailed(f"{self.where}: {explain(e)}") from e
         except UnicodeDecodeError:
             raise RunFailed(f"{self.where}: an event is not UTF-8") from None
 
+    def _read(self, resp: HTTPResponse, silent_since: float) -> bytes:
+        """The next bytes, empty at the end. They are waited for as long as the silence may still last."""
+        if resp.isclosed():
+            return b""  # A reply of known length closes itself, and its socket, with its last byte.
+        left = silent_since + self._limit - time.perf_counter()
+        try:
+            if left <= 0:
+                raise TimeoutError
+            self._sock.settimeout(left)
+            return resp.read1(65536)
+        except TimeoutError as e:
+            silence = f"no event for {self._limit:g} s, keep-alive comments aside"
+            raise RunFailed(f"{self.where}: {explain(e)}: {silence}") from e
+
     def expect_end(self) -> None:
         """Nothing more is due: a server that leaves the reply open is not waited for as long as a slow one."""
-        self._sock.settimeout(END_TIMEOUT)
+        self._limit = END_TIMEOUT
 
     def close(self) -> None:
         """Hangs up, whether or not the reply was read to its end."""
@@ -1037,7 +1059,7 @@ def parser(description: str) -> argparse.ArgumentParser:
     p.add_argument("--label", help="this side's name in the report (default: <server>-<model>)")
     p.add_argument(
         "--request-timeout", type=float, default=900.0, metavar="S",
-        help="seconds a request may stay silent (default: %(default)g)",
+        help="seconds a request may stay silent, keep-alive comments aside (default: %(default)g)",
     )
     p.add_argument("--extra-body", type=json_object, default={}, metavar="JSON", help="fields added to every request")
     p.add_argument("--out-dir", metavar="DIR", help="where to write the JSON and Markdown reports")

@@ -23,7 +23,9 @@ use sparkplug_core::layouts::{mxfp4_matrix_decode, ExpertGeom};
 use sparkplug_core::weights::{TensorDesc, TensorFormat};
 use sparkplug_format::FormatError;
 
-use crate::scales::{pack_w1_row, pack_w2_row, w1_exponent, w1_is_fallback, w2_exponent, W2_FALLBACK, W2_LANES};
+use crate::error::{RecordFault, S2Error};
+use crate::scales::{pack_w1_row, pack_w2_row, w1_exponent, w1_is_fallback, w2_exponent, W1_FALLBACK, W1_MAX_BLOCKS, W2_BLOCKS, W2_FALLBACK, W2_LANES};
+use crate::tensor::S2Tensor;
 
 /// The `.splug` format code of an MXFP4-S2 expert tensor.
 pub const FORMAT_ID: u16 = TensorFormat::Mxfp4S2 as u16;
@@ -46,10 +48,28 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// For a geometry that the caller knows to be good. For the shape in a file there is [`Layout::try_new`]: where a
+    /// record has more bytes than 64 bits can count, this panics or returns numbers that mean nothing, depending on the
+    /// build.
     pub fn new(geom: ExpertGeom) -> Layout {
         let (sub_offsets, mxfp4_bytes) = geom.mxfp4_sub_offsets();
         let at = geom.mxfp4_s2_offsets();
         Layout { geom, sub_offsets, mxfp4_bytes, s1_words: at.words, s2_bases: at.bases, s2_deltas: at.deltas, s2_end: at.end, record_bytes: at.record }
+    }
+
+    /// The layout of any geometry that has one: whole blocks of 32 columns, and a record whose size fits 64 bits.
+    pub fn try_new(geom: ExpertGeom) -> Result<Layout, S2Error> {
+        let ExpertGeom { n_mid, k_lat } = geom;
+        if n_mid == 0 || k_lat == 0 || n_mid % 32 != 0 || k_lat % 32 != 0 {
+            return Err(S2Error::Geometry { n_mid, k_lat });
+        }
+        // The record is the largest number of a layout. A descriptor has 32 bits for a dimension, and with two of those
+        // no term here leaves 128.
+        let record = |n: u128, k: u128| (n * k + n * k / 16 + 8 * n + 33 * k).next_multiple_of(4096);
+        if n_mid.max(k_lat) > u32::MAX as usize || record(n_mid as u128, k_lat as u128) > u64::MAX as u128 {
+            return Err(S2Error::TooLarge { experts: 1, n_mid, k_lat });
+        }
+        Ok(Layout::new(geom))
     }
 
     /// Bytes per expert a kernel that decodes through the S2 region streams when no row falls
@@ -104,16 +124,18 @@ fn planes<'a>(rec: &'a [u8], lay: &Layout) -> (&'a [u8], &'a [u8], &'a [u8], &'a
     (&rec[so[0]..so[1]], &rec[so[1]..so[2]], &rec[so[2]..so[3]], &rec[so[3]..lay.mxfp4_bytes as usize])
 }
 
-fn check_geom(g: ExpertGeom) -> Result<(), FormatError> {
-    if g.n_mid == 0 || g.k_lat == 0 || g.n_mid % 32 != 0 || g.k_lat % 32 != 0 {
-        return Err(FormatError::Invalid(format!("MXFP4 geometry [{}, {}] is not a multiple of 32", g.n_mid, g.k_lat)));
+/// Whether records can be cut by `lay`: its fields are public, and [`Layout::new`] takes any geometry.
+fn check_layout(lay: &Layout) -> Result<(), FormatError> {
+    match Layout::try_new(lay.geom) {
+        Ok(want) if want == *lay => Ok(()),
+        Ok(_) => Err(FormatError::Invalid(format!("not the MXFP4_S2 layout of [{}, {}]", lay.geom.n_mid, lay.geom.k_lat))),
+        Err(e) => Err(FormatError::Invalid(e.to_string())),
     }
-    Ok(())
 }
 
 /// The S2 region of one `MXFP4` record (`s2_end − mxfp4_bytes` bytes) and its statistics.
 pub fn s2_region(lay: &Layout, mxfp4_record: &[u8]) -> Result<(Vec<u8>, PackStats), FormatError> {
-    check_geom(lay.geom)?;
+    check_layout(lay)?;
     if mxfp4_record.len() as u64 != lay.mxfp4_bytes {
         return Err(FormatError::Invalid(format!("MXFP4 record of {} bytes, expected {}", mxfp4_record.len(), lay.mxfp4_bytes)));
     }
@@ -150,26 +172,59 @@ pub fn encode_record(lay: &Layout, mxfp4_record: &[u8], out: &mut Vec<u8>) -> Re
 
 /// Checks that a record's S2 region and padding are exactly what its `MXFP4` planes pack to: the
 /// condition under which decoding through the region is decoding the checkpoint.
+///
+/// The error says which row is wrong. [`S2Tensor`] says which expert as well.
 pub fn verify_record(lay: &Layout, rec: &[u8]) -> Result<PackStats, FormatError> {
+    check_layout(lay)?;
     if rec.len() as u64 != lay.record_bytes {
         return Err(FormatError::Invalid(format!("MXFP4_S2 record of {} bytes, expected {}", rec.len(), lay.record_bytes)));
     }
-    let m = lay.mxfp4_bytes as usize;
-    let (want, st) = s2_region(lay, &rec[..m])?;
-    let got = &rec[m..lay.s2_end as usize];
-    if let Some(i) = want.iter().zip(got).position(|(a, b)| a != b) {
-        return Err(FormatError::Checksum(format!("S2 region byte {} differs from the packing of the record's own exponents", m + i)));
+    Ok(check_record(lay, rec)?)
+}
+
+/// [`verify_record`] for a layout that [`Layout::try_new`] has made and a record of its size.
+pub(crate) fn check_record(lay: &Layout, rec: &[u8]) -> Result<PackStats, RecordFault> {
+    let (n, k) = (lay.geom.n_mid, lay.geom.k_lat);
+    let (_, s1, _, s2) = planes(rec, lay);
+    let (b1, b2) = (k / 32, n / 32);
+    let [words, bases, deltas, end] = [lay.s1_words, lay.s2_bases, lay.s2_deltas, lay.s2_end].map(|v| v as usize);
+    let mut st = PackStats { w1_rows: n as u64, w2_rows: k as u64, ..Default::default() };
+    for (row, (exponents, word)) in s1.chunks_exact(b1).zip(rec[words..bases].chunks_exact(8)).enumerate() {
+        let (got, want) = (u64::from_le_bytes(word.try_into().unwrap()), pack_w1_row(exponents));
+        if got != want {
+            return Err(RecordFault::W1Word { row, got, want });
+        }
+        st.w1_fallback += w1_is_fallback(want) as u64;
     }
-    if rec[lay.s2_end as usize..].iter().any(|&b| b != 0) {
-        return Err(FormatError::Invalid("non-zero MXFP4_S2 record padding".into()));
+    let packed = rec[bases..deltas].iter().zip(rec[deltas..end].chunks_exact(W2_LANES));
+    for (row, (exponents, (&base, stored))) in s2.chunks_exact(b2).zip(packed).enumerate() {
+        let (want, d) = pack_w2_row(exponents);
+        if base != want {
+            return Err(RecordFault::W2Base { row, got: base, want });
+        }
+        if let Some(lane) = (0..W2_LANES).find(|&l| stored[l] != d[l]) {
+            return Err(RecordFault::W2Deltas { row, lane, got: stored[lane], want: d[lane] });
+        }
+        st.w2_fallback += (want == W2_FALLBACK) as u64;
     }
-    Ok(st)
+    match rec[end..].iter().position(|&b| b != 0) {
+        Some(i) => Err(RecordFault::Padding { at: end + i, got: rec[end + i] }),
+        None => Ok(st),
+    }
 }
 
 /// The exponent planes `(S1, S2)` as a kernel decoding through the S2 region sees them: from the
 /// words, bases and deltas, reading an original row only for a fallback row.
+///
+/// Does not check the record. One that [`verify_record`] refuses has exponents here too, the same in every build but not
+/// always those that a kernel reads: a sum above 255 wraps, and in a geometry without a packed form no row counts as
+/// packed.
+///
+/// # Panics
+/// If `rec` ends before its S2 region does.
 pub fn decode_exponents(lay: &Layout, rec: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let (n, k) = (lay.geom.n_mid, lay.geom.k_lat);
+    assert!(rec.len() as u64 >= lay.s2_end, "{} bytes are no MXFP4_S2 record of [{n}, {k}], which has {}", rec.len(), lay.record_bytes);
     let (_, s1, _, s2) = planes(rec, lay);
     let (b1, b2) = (k / 32, n / 32);
     let word = |r: usize| {
@@ -178,14 +233,14 @@ pub fn decode_exponents(lay: &Layout, rec: &[u8]) -> (Vec<u8>, Vec<u8>) {
     };
     let mut e1 = Vec::with_capacity(n * b1);
     for r in 0..n {
-        let w = word(r);
+        let w = if b1 <= W1_MAX_BLOCKS { word(r) } else { W1_FALLBACK };
         // A packed row never touches its original exponents: pass an empty row to prove it.
         let orig: &[u8] = if w1_is_fallback(w) { &s1[r * b1..(r + 1) * b1] } else { &[] };
         e1.extend((0..b1).map(|b| w1_exponent(w, orig, b)));
     }
     let mut e2 = Vec::with_capacity(k * b2);
     for r in 0..k {
-        let base = rec[lay.s2_bases as usize + r];
+        let base = if b2 == W2_BLOCKS { rec[lay.s2_bases as usize + r] } else { W2_FALLBACK };
         let d = &rec[lay.s2_deltas as usize + r * W2_LANES..lay.s2_deltas as usize + (r + 1) * W2_LANES];
         let orig: &[u8] = if base == W2_FALLBACK { &s2[r * b2..(r + 1) * b2] } else { &[] };
         e2.extend((0..b2).map(|b| w2_exponent(base, d, orig, b)));
@@ -194,57 +249,55 @@ pub fn decode_exponents(lay: &Layout, rec: &[u8]) -> (Vec<u8>, Vec<u8>) {
 }
 
 /// `(W1 [n_mid, k_lat], W2 [k_lat, n_mid])` in FP32, decoded through the S2 region.
+///
+/// Does not check the record: that is [`verify_record`], or [`S2Tensor::expert`], which does both.
+///
+/// # Panics
+/// If `rec` ends before its S2 region does.
 pub fn expert_decode(lay: &Layout, rec: &[u8]) -> (Vec<f32>, Vec<f32>) {
     let (n, k) = (lay.geom.n_mid, lay.geom.k_lat);
-    let (c1, _, c2, _) = planes(rec, lay);
     let (e1, e2) = decode_exponents(lay, rec);
+    let (c1, _, c2, _) = planes(rec, lay);
     (mxfp4_matrix_decode(c1, &e1, n, k), mxfp4_matrix_decode(c2, &e2, k, n))
 }
 
-fn expert_geom_of(d: &TensorDesc) -> Result<(u64, ExpertGeom), FormatError> {
-    if d.rank != 3 {
-        return Err(FormatError::Invalid(format!("{}: expert tensors are rank 3 [experts, n_mid, k_lat]", d.name)));
+/// The layout of the records behind `d`, after comparing every field that says where something is with what `format` has
+/// for the shape. `format` is `MXFP4_S2`, or the `MXFP4` it is made from.
+pub(crate) fn check_desc(d: &TensorDesc, format: TensorFormat) -> Result<Layout, S2Error> {
+    let same = |field, got: u64, want: u64| if got == want { Ok(()) } else { Err(S2Error::Field { format, field, got, want }) };
+    same("format", d.format as u64, format as u64)?;
+    same("rank", d.rank as u64, 3)?;
+    let (experts, n_mid, k_lat) = (d.shape[0] as u64, d.shape[1] as usize, d.shape[2] as usize);
+    let lay = Layout::try_new(ExpertGeom { n_mid, k_lat })?;
+    // The larger of the two formats: what this one can count, `MXFP4` can as well.
+    if experts.checked_mul(lay.record_bytes).is_none() {
+        return Err(S2Error::TooLarge { experts, n_mid, k_lat });
     }
-    let g = ExpertGeom { n_mid: d.shape[1] as usize, k_lat: d.shape[2] as usize };
-    check_geom(g)?;
-    Ok((d.shape[0] as u64, g))
+    let (stride, aux) = if format == TensorFormat::Mxfp4S2 { (lay.record_bytes, lay.s1_words) } else { (lay.mxfp4_bytes, 0) };
+    same("stride_bytes", d.stride_bytes, stride)?;
+    same("bytes", d.bytes, experts * stride)?;
+    for (i, field) in ["sub_offsets[0]", "sub_offsets[1]", "sub_offsets[2]", "sub_offsets[3]"].into_iter().enumerate() {
+        same(field, d.sub_offsets[i], lay.sub_offsets[i])?;
+    }
+    same("aux", d.aux, aux)?;
+    same("group", d.group as u64, 32)?;
+    Ok(lay)
 }
 
 /// Checks an `MXFP4_S2` descriptor against the layout its shape implies; returns the layout.
 pub fn validate_desc(d: &TensorDesc) -> Result<Layout, FormatError> {
-    if d.format != FORMAT_ID {
-        return Err(FormatError::Invalid(format!("{}: format {} is not MXFP4_S2", d.name, d.format)));
-    }
-    let (experts, g) = expert_geom_of(d)?;
-    let lay = Layout::new(g);
-    let bad = |what: &str| Err(FormatError::Invalid(format!("{}: MXFP4_S2 {what}", d.name)));
-    if d.stride_bytes != lay.record_bytes {
-        return bad("stride is not the record size");
-    }
-    if Some(d.bytes) != experts.checked_mul(lay.record_bytes) {
-        return bad("bytes ≠ experts × record");
-    }
-    if d.sub_offsets != lay.sub_offsets {
-        return bad("sub_offsets are not the MXFP4 planes");
-    }
-    if d.aux != lay.s1_words {
-        return bad("aux is not the S2 region offset");
-    }
-    if d.group != 32 {
-        return bad("group is not 32");
-    }
-    Ok(lay)
+    check_desc(d, TensorFormat::Mxfp4S2).map_err(|e| e.in_tensor(&d.name))
 }
 
 /// An `MXFP4` expert tensor (descriptor and bytes) as `MXFP4_S2`: same name, role, layer, shape,
 /// flags; new format, stride, size and `aux`. Requantizes nothing.
+///
+/// Refuses a descriptor that is not the one `MXFP4` has for its shape. The new one describes the planes where `MXFP4`
+/// has them, so what was wrong about the old one could not be seen any more.
 pub fn transcode(d: &TensorDesc, bytes: &[u8]) -> Result<(TensorDesc, Vec<u8>, PackStats), FormatError> {
-    if d.format != TensorFormat::Mxfp4 as u16 {
-        return Err(FormatError::Invalid(format!("{}: format {} is not MXFP4", d.name, d.format)));
-    }
-    let (experts, g) = expert_geom_of(d)?;
-    let lay = Layout::new(g);
-    if d.stride_bytes != lay.mxfp4_bytes || bytes.len() as u64 != experts * lay.mxfp4_bytes {
+    let lay = check_desc(d, TensorFormat::Mxfp4).map_err(|e| e.in_tensor(&d.name))?;
+    let experts = d.shape[0] as u64;
+    if bytes.len() as u64 != d.bytes {
         return Err(FormatError::Invalid(format!("{}: MXFP4 tensor of {} bytes for {experts} records", d.name, bytes.len())));
     }
     let mut out = Vec::with_capacity((experts * lay.record_bytes) as usize);
@@ -256,9 +309,7 @@ pub fn transcode(d: &TensorDesc, bytes: &[u8]) -> Result<(TensorDesc, Vec<u8>, P
     nd.format = FORMAT_ID;
     nd.stride_bytes = lay.record_bytes;
     nd.bytes = out.len() as u64;
-    nd.sub_offsets = lay.sub_offsets;
     nd.aux = lay.s1_words;
-    nd.group = 32;
     nd.crc32c = 0;
     Ok((nd, out, st))
 }
@@ -266,19 +317,18 @@ pub fn transcode(d: &TensorDesc, bytes: &[u8]) -> Result<(TensorDesc, Vec<u8>, P
 /// The inverse of [`transcode`]: the `MXFP4` tensor inside an `MXFP4_S2` one, after checking every
 /// record's S2 region.
 pub fn to_mxfp4(d: &TensorDesc, bytes: &[u8]) -> Result<(TensorDesc, Vec<u8>, PackStats), FormatError> {
-    let lay = validate_desc(d)?;
-    if bytes.len() as u64 != d.bytes {
-        return Err(FormatError::Truncated(format!("{}: {} of {} bytes", d.name, bytes.len(), d.bytes)));
-    }
-    let mut out = Vec::with_capacity((d.shape[0] as u64 * lay.mxfp4_bytes) as usize);
+    let tensor = S2Tensor::open(d, bytes).map_err(|err| err.in_tensor(&d.name))?;
+    let size = tensor.layout().mxfp4_bytes as usize;
+    let mut out = Vec::with_capacity(tensor.experts() * size);
     let mut st = PackStats::default();
-    for rec in bytes.chunks(lay.record_bytes as usize) {
-        st.add(verify_record(&lay, rec)?);
-        out.extend_from_slice(&rec[..lay.mxfp4_bytes as usize]);
+    for e in 0..tensor.experts() {
+        let (rec, found) = tensor.record(e).map_err(|err| err.in_tensor(&d.name))?;
+        st.add(found);
+        out.extend_from_slice(&rec[..size]);
     }
     let mut nd = d.clone();
     nd.format = TensorFormat::Mxfp4 as u16;
-    nd.stride_bytes = lay.mxfp4_bytes;
+    nd.stride_bytes = size as u64;
     nd.bytes = out.len() as u64;
     nd.aux = 0;
     nd.crc32c = 0;
@@ -288,6 +338,9 @@ pub fn to_mxfp4(d: &TensorDesc, bytes: &[u8]) -> Result<(TensorDesc, Vec<u8>, Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sparkplug_core::weights::TensorRole;
+    use sparkplug_format::fixture::Rng;
+    use sparkplug_format::image::desc;
 
     const REAL: ExpertGeom = ExpertGeom { n_mid: 4096, k_lat: 768 };
 
@@ -311,5 +364,63 @@ mod tests {
     #[test]
     fn geometry_must_be_whole_blocks() {
         assert!(s2_region(&Layout::new(ExpertGeom { n_mid: 48, k_lat: 32 }), &[]).is_err());
+        for (n_mid, k_lat) in [(48, 32), (32, 48), (0, 32), (32, 0)] {
+            assert_eq!(Layout::try_new(ExpertGeom { n_mid, k_lat }), Err(S2Error::Geometry { n_mid, k_lat }));
+        }
+        // A dimension that no descriptor can say.
+        let (n_mid, k_lat) = (1 << 32, 32);
+        assert_eq!(Layout::try_new(ExpertGeom { n_mid, k_lat }), Err(S2Error::TooLarge { experts: 1, n_mid, k_lat }));
+        assert_eq!(Layout::try_new(REAL), Ok(Layout::new(REAL)));
+    }
+
+    /// The descriptor of a shape with every number worked out in 128 bits, then cut to the 64 of its field; and whether
+    /// a tensor of format 22 loses nothing by that.
+    fn in_128_bits(format: TensorFormat, shape: [u32; 3]) -> (TensorDesc, bool) {
+        let [experts, n, k] = shape.map(u128::from);
+        let (codes, exponents) = (n * k / 2, n * k / 32);
+        let mxfp4 = 2 * (codes + exponents);
+        let record = (mxfp4 + 8 * n + k + 32 * k).div_ceil(4096) * 4096;
+        let (stride, aux) = if format == TensorFormat::Mxfp4S2 { (record, mxfp4) } else { (mxfp4, 0) };
+        let mut d = desc("blk.3.moe.experts", TensorRole::MoeExperts as u16, 3, format as u16, &shape, (experts * stride) as u64);
+        d.sub_offsets = [0, codes, codes + exponents, 2 * codes + exponents].map(|v| v as u64);
+        (d.stride_bytes, d.aux, d.group) = (stride as u64, aux as u64, 32);
+        (d, record.max(experts * record) <= u64::MAX as u128)
+    }
+
+    /// All numbers of these descriptors are right modulo 2^64. That is not enough: the first two shapes make records of 4
+    /// and of 11 pages that way, and the third one 64 experts of no bytes.
+    #[test]
+    fn a_descriptor_whose_sizes_do_not_fit_64_bits_is_refused_even_where_it_agrees_with_itself() {
+        let mut shapes = vec![[1, 4_117_581_760, 4_216_465_472], [1, 4_132_526_368, 4_201_217_312], [64, 1 << 31, 1 << 31]];
+        let wrapped = |i: usize, format| in_128_bits(format, shapes[i]).0;
+        assert_eq!([0, 1].map(|i| wrapped(i, TensorFormat::Mxfp4S2).stride_bytes), [4 * 4096, 11 * 4096]);
+        assert_eq!(wrapped(2, TensorFormat::Mxfp4).bytes, 0);
+        // The most blocks of 32 columns that two geometries can have, and one more.
+        for n in [4_117_581_760, u32::MAX - 31] {
+            let (mut most, mut more) = (1, u32::MAX / 32);
+            while more - most > 1 {
+                let k = most.midpoint(more);
+                *(if in_128_bits(TensorFormat::Mxfp4S2, [1, n, 32 * k]).1 { &mut most } else { &mut more }) = k;
+            }
+            shapes.extend([[1, n, 32 * most], [1, n, 32 * more]]);
+        }
+        let mut rng = Rng::new(22);
+        // Numbers of any length: one shape in five has too many bytes.
+        let mut number = || (rng.next_u64() >> (32 + rng.next_u64() % 32)) as u32;
+        shapes.extend((0..20_000).map(|_| [number(), number() / 32 * 32, number() / 32 * 32]).filter(|s| s[1] > 0 && s[2] > 0));
+
+        let mut seen = [0; 2];
+        for shape in shapes {
+            for format in [TensorFormat::Mxfp4, TensorFormat::Mxfp4S2] {
+                let (d, fits) = in_128_bits(format, shape);
+                match check_desc(&d, format) {
+                    Ok(lay) => assert!(fits && (lay.geom.n_mid, lay.geom.k_lat) == (shape[1] as usize, shape[2] as usize), "{d:?}"),
+                    Err(S2Error::TooLarge { .. }) => assert!(!fits, "{d:?}"),
+                    Err(e) => panic!("{e}: {d:?}"),
+                }
+                seen[fits as usize] += 1;
+            }
+        }
+        assert!(seen.iter().all(|&n| n > 5_000), "{seen:?}");
     }
 }

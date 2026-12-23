@@ -1580,7 +1580,10 @@ async fn a62_the_engine_tells_its_drafter_what_a_request_predicts() {
     let rig = real(server_config(), EngineOptions { host: Some(host), ..Default::default() });
     rig.complete(&body(r#""max_tokens": 2"#)).await;
     assert!(told.lock().unwrap().is_empty(), "a request that predicts nothing");
-    let v = rig.complete(&body(r#""max_tokens": 2, "n": 2, "prediction": {"type": "content", "content": "fn main() {}"}"#)).await;
+    // Greedy, and not left to a fresh seed: at a temperature the tiny model begins a tool call now and then. There the
+    // server ends the answer itself, and nobody knows what came of its prediction.
+    let v = rig.complete(&body(r#""temperature": 0, "max_tokens": 2, "n": 2, "prediction": {"type": "content", "content": "fn main() {}"}"#)).await;
+    assert!(v["choices"].as_array().unwrap().iter().all(|c| c["finish_reason"] == "length"), "the engine ends both: {v}");
     assert_eq!(*told.lock().unwrap(), vec![rig.tok_text("fn main() {}"); 2]);
     assert_eq!(v["usage"]["completion_tokens_details"], json!({"reasoning_tokens": 0, "accepted_prediction_tokens": 6, "rejected_prediction_tokens": 8}));
 }

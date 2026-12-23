@@ -9,6 +9,9 @@
     python3 -IB tools/step_sim/step_sim.py --against <export.sqlite>  against the steps of an nsys export
     python3 -IB tools/step_sim/step_sim.py --json <file>              the costs of all steps, for the engine
 
+--build names the commit whose kernels these are, in a table, for one step and in the costs alike. A step that no program
+takes is refused, and so is an option that means nothing beside the others.
+
 The calls, launches and bytes of a step come from tools/kernel_lab/plan.py. A call alone takes 2 µs a launch,
 its bytes at 233 GB/s, and what its kernel computes on top. The two lanes of a fork share the memory, so a fork
 takes as long as its longer lane, or as the bytes of both and a few µs in which not both lanes read.
@@ -20,7 +23,7 @@ import argparse
 import itertools
 import json
 import sys
-from collections import namedtuple
+from collections import Counter, namedtuple
 from dataclasses import replace
 from pathlib import Path
 
@@ -30,7 +33,7 @@ import anatomy  # noqa: E402
 import limits  # noqa: E402
 from exports import BadExport, Export  # noqa: E402
 from lab import table  # noqa: E402
-from plan import FAMILY_OF, MAX_ENTRIES, MAX_WINDOW, NANO, STEP_ROWS, Build, DoesNotFit, Shape, Step, most_k, numbers  # noqa: E402
+from plan import FAMILY_OF, MAX_ENTRIES, MAX_WINDOW, NANO, STEP_ROWS, Build, DoesNotFit, Shape, Step, most_k, numbers, step_or_none  # noqa: E402
 
 KERNELS = "6562d82"  # the commit whose kernels the tables are for
 TOLERANCE = 0.05
@@ -155,7 +158,7 @@ class Timed:
         if change == "once":
             call = call._replace(read=call.once)
         moved, us = cost(call, rows, self.step.streams, reread, self.step.build)
-        factor = change if isinstance(change, float) else 1.0
+        factor = 1.0 if change in (None, "once") else change
         return factor * moved, factor * us
 
     def by_part(self):
@@ -181,10 +184,40 @@ class Timed:
         return sum(moved for p in self.parts for _, moved, _ in p.shares) / 1e6
 
 
+def widest(build):
+    """The most rows of a stream's window that the kernels of a build take: four before 3a718e6."""
+    return max(w for w in range(1, MAX_WINDOW + 1) if step_or_none(Shape(1, w - 1, -1), build))
+
+
+def exceeded(streams, window, drafts, build):
+    """The limit that such a step goes beyond, as "32 rows", or None if a program takes it. `plan.py` plans some that none
+    takes, such as eight streams with seven drafts each, or minus one stream."""
+    if streams < 1 or window < 1:
+        raise ValueError(f"streams {streams}, K {window - 1}: a step has at least one stream, and K is at least 0")
+    deepest = widest(build)
+    for n, most, what in (
+        (streams, MAX_ENTRIES, "streams"),
+        (window, MAX_WINDOW, "rows a window"),
+        (streams * window, STEP_ROWS, "rows"),
+        (window, deepest, "rows a window on these kernels"),
+        (drafts, min(most_k(streams), deepest - 1), "drafts a stream, as many as the next window has room for"),
+    ):
+        if n > most:
+            return f"{most} {what}"
+    return None
+
+
+def planned(streams, window, drafts, build=Build(), same_text=False):
+    """The step whose streams have `window` rows each and whose drafter makes `drafts`: -1 without a drafter, 0 where
+    it only keeps its KV rows. ValueError if there is no such program."""
+    if limit := exceeded(streams, window, drafts, build):
+        raise ValueError(f"streams {streams}, K {window - 1}, drafts {drafts}: a step has at most {limit}")
+    return Step(Shape(streams, window - 1, drafts), build, same_text=same_text)
+
+
 def step_ms(streams, window, drafts, build=Build(), same_text=False):
-    """ms of a step whose streams have `window` rows each and whose drafter makes `drafts`: -1 without a drafter,
-    0 where it only keeps its KV rows."""
-    return Timed(Step(Shape(streams, window - 1, drafts), build, same_text=same_text)).ms
+    """ms of such a step."""
+    return Timed(planned(streams, window, drafts, build, same_text)).ms
 
 
 # ---- against what was timed ------------------------------------------------------------------------------------
@@ -206,6 +239,7 @@ BUILDS = {
 # the quiet one says how much slower everything ran. within: the error allowed, more only for one that README.md explains.
 Case = namedtuple("Case", "what shape ms commit load c1 same_text source within", defaults=(None, False, "", TOLERANCE))
 QUIET_C1 = 18.15
+CALM_LOAD = 6  # of the 20 cores. Every session above it reached 16 or more, and there ratios between steps shift
 SWEEP, GATES, NOTES, LEDGER = "docs/M2_NOTES.md §12", "docs/M2_NOTES.md §1", "docs/M2_NOTES.md §10", "docs/PERF_LEDGER.md"
 CASES = [
     Case("c1, K = 2", (1, 3, 2), 18.15, "3a718e6", "3–4", source=SWEEP),
@@ -333,30 +367,39 @@ ABOUT = {
 }
 
 
-def shapes():
+def shapes(build=Build()):
     """(streams, window) of every step a program has room for."""
-    return [(n, w) for n in range(1, MAX_ENTRIES + 1) for w in range(1, MAX_WINDOW + 1) if n * w <= STEP_ROWS]
+    return [(n, w) for n in range(1, MAX_ENTRIES + 1) for w in range(1, MAX_WINDOW + 1) if not exceeded(n, w, -1, build)]
 
 
-def costs():
-    """What --json writes. The drafts go as far as the next window has room for them."""
-    r = lambda ms: round(ms, 2)
+def calm(case):
+    """Whether a step was timed on a host with little else to do, by the highest load of the session."""
+    return float(case.load.split("–")[-1]) <= CALM_LOAD
+
+
+def costs(commit=KERNELS):
+    """What --json writes, for the kernels of `commit`. The drafts go as far as the next window has room for them."""
+    build = BUILDS[commit]
+    if missing := len(shapes()) - len(shapes(build)):  # the engine refuses a table with a hole
+        raise ValueError(f"no costs of all steps by the kernels of {commit}: they take windows of at most {widest(build)} rows, which leaves out {missing} of {len(shapes())} shapes")
+    ms = lambda *shape: round(step_ms(*shape, build), 2)
     steps = [
-        {"streams": n, "window": w, "rows": n * w, "off": r(step_ms(n, w, -1)), "track": r(step_ms(n, w, 0)), "draft": [r(step_ms(n, w, d)) for d in range(1, most_k(n) + 1)]}
+        {"streams": n, "window": w, "rows": n * w, "off": ms(n, w, -1), "track": ms(n, w, 0), "draft": [ms(n, w, d) for d in range(1, most_k(n) + 1)]}
         for n, w in shapes()
     ]
     # A reader takes a measured step in place of the model's. So each stands there once, with the first timing in CASES.
-    today = {}
+    timed = {}
     for c in CASES:
-        if c.commit == KERNELS and c.shape[2] and not c.same_text:  # 0 would be a drafter that only keeps its KV rows
-            today.setdefault(c.shape, c)
+        if c.commit == commit and c.shape[2] and not c.same_text and calm(c):  # 0 would be a drafter that only keeps its KV rows
+            timed.setdefault(c.shape, c)
+    good = f"within {TOLERANCE:.0%} of the steps under `measured`" if timed else "none of its steps has been timed on one"
     return {
         "format": FORMAT,
         "unit": "ms",
-        "kind": f"[ESTIMATE: tools/step_sim, bytes at {GB_S:.0f} GB/s and times of single kernels] on a quiet host; within {TOLERANCE:.0%} of the steps under `measured`",
-        "kernels": KERNELS,
+        "kind": f"[ESTIMATE: tools/step_sim, bytes at {GB_S:.0f} GB/s and times of single kernels] on a quiet host; {good}",
+        "kernels": commit,
         "about": ABOUT,
-        "measured": [{"streams": n, "window": w, "drafts": max(d, 0), "ms": c.ms, "load": c.load, "source": c.source} for (n, w, d), c in sorted(today.items())],
+        "measured": [{"streams": n, "window": w, "drafts": max(d, 0), "ms": c.ms, "load": c.load, "source": c.source} for (n, w, d), c in sorted(timed.items())],
         "steps": steps,
     }
 
@@ -377,14 +420,17 @@ def written(costs):
 def grid(streams, ks, build):
     rows, refused = [], []
     for n, k in itertools.product(streams, ks):
-        if n * (1 + k) > STEP_ROWS or n > MAX_ENTRIES or k >= MAX_WINDOW:
-            refused.append(f"streams {n}, K {k}: a step has at most {STEP_ROWS} rows, {MAX_ENTRIES} streams and windows of {MAX_WINDOW} rows")
+        if limit := exceeded(n, 1 + k, k, build):
+            refused.append((n, k, limit))
             continue
         off, track, mtp = (step_ms(n, 1 + k, d, build) for d in (-1, 0, k))
         rows.append([n, k, n * (1 + k), f"{off:.1f}", f"{track:.1f}", f"{mtp:.1f}" if k else "-"])
-    asked = len(streams) * len(ks) > len(refused)
-    said = refused if len(refused) <= 3 or not asked else [f"{len(refused)} steps left out: more than {STEP_ROWS} rows"]
-    return "\n".join([table(["streams", "K", "rows", "no drafter", "host drafts", "MTP makes K"], rows, left=0), *said]) if rows else "\n".join(refused)
+    said = [f"streams {n}, K {k}: a step has at most {limit}" for n, k, limit in refused]
+    if not rows:
+        raise ValueError("\n".join(said))
+    if len(said) > 3:
+        said = [f"{left} step{'s' * (left > 1)} left out: more than {limit}" for limit, left in Counter(limit for _, _, limit in refused).most_common()]
+    return "\n".join([table(["streams", "K", "rows", "no drafter", "host drafts", "MTP makes K"], rows, left=0), *said])
 
 
 def one_step(t, before=None):
@@ -409,33 +455,42 @@ def change(text):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--streams", type=numbers, default=[1, 2, 3, 4, 6, 8], help="one or more, as in 1,8")
-    ap.add_argument("--k", type=numbers, default=list(range(MAX_WINDOW)), help="drafts each stream verifies")
+    ap.add_argument("--streams", type=numbers, help="one or more, as in 1,8")
+    ap.add_argument("--k", type=numbers, help="drafts each stream verifies")
     ap.add_argument("--drafts", type=int, choices=range(-1, MAX_WINDOW), metavar="N", help="drafts the MTP drafter makes: K unless given; 0 if the host drafts, -1 without a drafter")
     ap.add_argument("--same-text", action="store_true", help="all streams run one text, half of them a step ahead, so they need fewer experts")
-    ap.add_argument("--build", choices=BUILDS, default=KERNELS, metavar="COMMIT", help=f"the kernels of {', '.join(BUILDS)}")
+    ap.add_argument("--build", choices=BUILDS, metavar="COMMIT", help=f"the kernels of {', '.join(BUILDS)}: the last unless given")
     ap.add_argument("--if", dest="changes", type=change, action="append", default=[], metavar="CALL=once|FACTOR", help="a call that reads every byte once, or takes FACTOR times as long")
-    ap.add_argument("--check", action="store_true", help="the model against the steps timed so far")
-    ap.add_argument("--against", nargs="+", metavar="EXPORT", help="nsys exports to sqlite, traced with --cuda-graph-trace=node")
-    ap.add_argument("--json", type=Path, metavar="FILE", help="write the costs of all steps")
+    other = ap.add_mutually_exclusive_group()
+    other.add_argument("--check", action="store_true", help="the model against the steps timed so far, on every build")
+    other.add_argument("--against", nargs="+", metavar="EXPORT", help="nsys exports to sqlite, traced with --cuda-graph-trace=node; they tell their build")
+    other.add_argument("--json", type=Path, metavar="FILE", help="write the costs of all steps, by the kernels of --build")
     a = ap.parse_args(argv)
+    given = {"--streams": a.streams, "--k": a.k, "--drafts": a.drafts, "--same-text": a.same_text or None, "--if": a.changes or None}
+    for mode, on, also in ("--check", a.check, {"--build": a.build}), ("--against", a.against, {"--build": a.build}), ("--json", a.json, {}):
+        if on and (idle := [option for option, value in (given | also).items() if value is not None]):
+            ap.error(f"{mode} takes no {' or '.join(idle)}")
+    changes = dict(a.changes)
+    if len(changes) < len(a.changes):
+        ap.error("--if names a call twice")
+    commit, streams, ks = a.build or KERNELS, a.streams or [1, 2, 3, 4, 6, 8], a.k or list(range(MAX_WINDOW))
     try:
         if a.check:
             return 0 if check() else 1
         if a.against:
             return 0 if all([against(path) for path in a.against]) else 2
         if a.json:
-            a.json.write_text(written(costs()), encoding="utf-8")
-            print(f"{a.json}: {len(shapes())} shapes")
+            a.json.write_text(written(costs(commit)), encoding="utf-8")
+            print(f"{a.json}: {len(shapes())} shapes" + (f" by the kernels of {commit}" if a.build else ""))
             return 0
-        if len(a.streams) == len(a.k) == 1:
-            k = a.k[0]
-            step = Step(Shape(a.streams[0], k, a.drafts if a.drafts is not None else k or -1), BUILDS[a.build], same_text=a.same_text)
-            print(one_step(Timed(step, dict(a.changes)), Timed(step) if a.changes else None))
+        if len(streams) == len(ks) == 1:
+            k = ks[0]
+            step = planned(streams[0], 1 + k, a.drafts if a.drafts is not None else k or -1, BUILDS[commit], a.same_text)
+            print(one_step(Timed(step, changes), Timed(step) if changes else None))
         elif a.drafts is not None or a.changes or a.same_text:
             ap.error("--drafts, --if and --same-text take one --streams and one --k")
         else:
-            print(grid(a.streams, a.k, BUILDS[a.build]) + f"\n\nms on a quiet host by the kernels of {a.build} [ESTIMATE]. K: drafts each stream verifies. host drafts: the drafter only keeps its KV rows.")
+            print(grid(streams, ks, BUILDS[commit]) + f"\n\nms on a quiet host by the kernels of {commit} [ESTIMATE]. K: drafts each stream verifies. host drafts: the drafter only keeps its KV rows.")
         return 0
     except (BadExport, DoesNotFit, ValueError, OSError) as e:
         print(f"step_sim: {e}", file=sys.stderr)

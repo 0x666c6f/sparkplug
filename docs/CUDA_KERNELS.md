@@ -86,6 +86,10 @@ operands) works on `sm_121a` and is used by K03.
     2,304 are needed to reach the DRAM bound, and a small matrix must be split by columns to occupy
     them. Data that several lanes need (scales, zero points) is loaded as whole lines and passed
     through per-warp shared scratch.
+11. **Weight loads carry an L2 hint** (`spk_ld_weight` in `common.cuh`;
+    [ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §5): fetch 256-byte blocks, and evict first
+    what a step reads once. A kernel makes the policy once, before the wait. ptxas may move weights that
+    are asked for before the wait behind it; `spk_ld_weight_early` stays in front.
 
 ### 1.3 Launch cost model
 
@@ -393,7 +397,8 @@ chains of such loads: twelve in the gate, sixteen in the select.
 - `k_router_gate` (up to eight rows) now has a lane's whole share of a gate row in flight at once. The
   words are requested before the wait for the activations, and those come into the SM's L1 as whole lines,
   all together. Its grid is `<<<128, 128>>>`: a block of four warps still fits an SM beside a block of
-  `k_linear_u4_rows`.
+  `k_linear_u4_rows`. (Until the words got their L2 hint, ptxas had in fact put these requests behind the
+  wait. That they are in front of it now has not been timed.)
 - `k_router_select` loads the keys of all its rows with the threads of the block together. One selecting
   row is ranked by the whole block, a window's rows by a warp each. It also groups the routes of up to
   eight rows; `k_router_fill` does that for more.
@@ -847,6 +852,11 @@ reference by rounding only (rel ≤ 1e-4 holds as a stored-BF16 bound, §6.1). A
 negative entries and entries past the capacity count for nothing, in any order. Limits: `head_dim` ≤
 256 and a multiple of 4, at most 16 heads. Measured per mixer: 28 µs in decode at 300 positions and
 about 45 µs with all 2,048 selections in use; 53 ms for a 5,961-row prefill (the first kernel: 410 ms).
+
+**KV rows by the sector.** A `head_dim` that is a multiple of 32, as the model's is, takes `k_smqa_tc`. It copies
+the rows in 16-byte pieces, and only the 17 sectors of 32 bytes that a row touches, 544 bytes and not the 640
+of its five lines: the rest of them belongs to other positions. L2 evicts these lines first
+(`spk_ld_gather16`; `-DSPK_L2HINT_K12=0` copies whole lines as before). This has not been timed.
 
 ### K13 `head_screen`
 

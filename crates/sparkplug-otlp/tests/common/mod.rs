@@ -16,6 +16,10 @@ use serde_json::Value;
 pub enum Do {
     /// Reads it and sends these bytes.
     Answer(String),
+    /// Reads it and sends these bytes one at a time.
+    Drip(String),
+    /// Sends these bytes without having read it, and keeps the connection open.
+    Early(String),
     /// Reads it, keeps the connection open and never says anything.
     Hang,
     /// Does not even read it.
@@ -61,11 +65,25 @@ impl Collector {
                 }
                 let mut stream = stream.unwrap();
                 let what = react(n);
-                if !matches!(what, Do::Ignore) {
-                    p.lock().unwrap().push(read_post(&mut stream));
+                if !matches!(what, Do::Ignore | Do::Early(_)) {
+                    let post = read_post(&mut stream);
+                    p.lock().unwrap().push(post);
                 }
                 match what {
                     Do::Answer(bytes) => drop(stream.write_all(bytes.as_bytes())),
+                    Do::Drip(bytes) => {
+                        stream.set_nodelay(true).unwrap();
+                        for b in bytes.bytes() {
+                            if stream.write_all(&[b]).is_err() {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                    Do::Early(bytes) => {
+                        let _ = stream.write_all(bytes.as_bytes());
+                        c.lock().unwrap().push(stream);
+                    }
                     Do::Close => {}
                     Do::Hang | Do::Ignore => c.lock().unwrap().push(stream),
                 }
@@ -119,10 +137,28 @@ fn read_post(s: &mut TcpStream) -> Post {
     Post { head, body: String::from_utf8(bytes[end..].to_vec()).unwrap(), at: Instant::now() }
 }
 
-/// An address nothing listens on.
+/// An address nothing listens on, nor will: its port is one end of a connection that lasts as long as the
+/// process. A port that was only free for a moment may be the next test's collector.
 pub fn nobody() -> String {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().to_string()
+    let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let address = s.local_addr().unwrap().to_string();
+    std::mem::forget((l, s));
+    address
+}
+
+/// An address that says nothing, not even that nobody is there, as behind a firewall: Linux lets a
+/// connection wait whose listener has a full backlog.
+pub fn silence() -> String {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = l.local_addr().unwrap();
+    let mut backlog = vec![];
+    while let Ok(s) = TcpStream::connect_timeout(&address, Duration::from_millis(300)) {
+        backlog.push(s);
+        assert!(backlog.len() < 10_000, "the backlog has no end");
+    }
+    std::mem::forget((l, backlog));
+    address.to_string()
 }
 
 pub fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
@@ -224,7 +260,8 @@ fn check(at: &str, v: &Value, message: Message) {
             Is::Fixed64 => v.as_str().is_some_and(|s| digits(s) && s.parse::<u64>().is_ok()),
             Is::Int64 => v.as_str().is_some_and(|s| s.parse::<i64>().is_ok()),
             Is::Uint(max) => v.as_u64().is_some_and(|n| n <= max),
-            Is::Double => v.is_number(),
+            // A number, or one of the three that JSON has none for.
+            Is::Double => v.is_number() || ["NaN", "Infinity", "-Infinity"].iter().any(|s| v == s),
             Is::Bool => v.is_boolean(),
             Is::One(m) => {
                 check(&at, v, m());

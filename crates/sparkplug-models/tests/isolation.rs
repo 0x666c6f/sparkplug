@@ -59,8 +59,8 @@ use sparkplug_format::fixture::{Rng, VOCAB};
 use sparkplug_format::MemStore;
 use sparkplug_models::arch_with_window;
 
-/// Which requests a case has. Only slots that are alike share a program: a case of one kind has
-/// programs over every slot, a mixed one has several programs side by side.
+/// Which requests a case has. Only slots that are alike share a program, but for who samples them: a case of one
+/// kind has programs over every slot, a mixed one has several programs side by side, and some of both samplers.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Kind {
     /// Sampled in the program, which drafts and verifies up to two tokens for each.
@@ -149,7 +149,7 @@ struct Step {
     state: Vec<u64>,
     /// The GDP state after each row of the window.
     after: Vec<u64>,
-    /// For each row of the window, the trunk's readout and the logits or candidates from it.
+    /// For each row of the window, the trunk's readout and the logits from it ([`Watch::readout`]).
     readout: Vec<u64>,
     /// Where the next step starts, and the drafter's own drafts for it, each with the hidden state it
     /// was read from.
@@ -231,8 +231,10 @@ struct Watch {
     /// The request that decoded last in each slot.
     last: HashMap<SlotId, u64>,
     program: Program,
-    /// Step programs by their number of entries.
+    /// Step programs by their number of entries, and those that the host samples though K14 could sample some of their
+    /// entries.
     programs: BTreeMap<usize, usize>,
+    shared: usize,
     blank_padding: bool,
     /// The rows of the programs that no entry verified.
     padding: usize,
@@ -300,6 +302,7 @@ impl Watch {
     fn begin(&mut self, ctl: Dev, entries: usize, b: &SharedBackend) {
         self.program = Program { ctl, ..Default::default() };
         *self.programs.entry(entries).or_default() += 1;
+        let mut in_graph = 0;
         for e in 0..entries {
             let c = block(b, ctl, e);
             let k = c.k_drafts as usize;
@@ -311,14 +314,17 @@ impl Watch {
             self.steps.entry(c.request_seed).or_default().push(step);
             self.last.insert(c.slot_id, c.request_seed);
             self.program.seeds.push(c.request_seed);
+            let request = &self.asks[&c.request_seed].0.request;
+            in_graph += request.sampling.in_graph(request.logprobs) as usize;
             // Its client goes away here, not whenever a thread gets to it: a case is the same
             // each time it runs.
-            let emitted = c.position as usize + 1 - self.asks[&c.request_seed].0.request.prompt.len();
+            let emitted = c.position as usize + 1 - request.prompt.len();
             if self.leaving.get(&c.request_seed).is_some_and(|(n, _)| emitted >= *n) {
                 let (_, mut client) = self.leaving.remove(&c.request_seed).unwrap();
                 self.gone.insert(c.request_seed, std::iter::from_fn(|| client.events.try_recv().ok()).collect());
             }
         }
+        self.shared += (in_graph > 0 && in_graph < entries) as usize;
     }
 
     fn step(&mut self, entry: usize) -> &mut Step {
@@ -340,7 +346,10 @@ impl Watch {
         Ok(())
     }
 
-    /// The rows an entry verifies. The trunk is done with them when the head is.
+    /// The rows an entry verifies. The trunk is done with them when the head is. What a head has for them is written
+    /// down by token, and a screen has nothing for those it drops. One that is not lossy keeps all the tokens of the
+    /// fixture, so a row is the same whichever head a program has: a request that K14 samples from the candidates
+    /// when it is alone may be with some that the host samples from all logits.
     fn readout(&mut self, a: &SpkHeadArgs, b: &SharedBackend) {
         self.program.head_done = true;
         let entries = self.program.seeds.len();
@@ -349,14 +358,19 @@ impl Watch {
             let row = |r: usize| {
                 let at = |dev: Dev, width: usize| dev + ((e * a.rows as usize / entries + r) * width) as u64;
                 let (x, n) = (a.head.k as usize * 2, a.head.n as usize * 4);
-                let mut parts = vec![b.read_bytes(at(a.x, x), x)];
-                if a.ops & SPK_HEAD_SCREEN != 0 {
+                let logits = if a.ops & SPK_HEAD_SCREEN != 0 {
                     let (cap, kept) = (a.cap as usize * 4, c.cand_count[r].min(a.cap) as usize * 4);
-                    parts.extend([a.cand_ids, a.cand_logits].map(|dev| b.read_bytes(at(dev, cap), kept)));
+                    let [ids, exact] = [a.cand_ids, a.cand_logits].map(|dev| b.read_bytes(at(dev, cap), kept));
+                    let mut logits = vec![0xff; n];
+                    for (id, logit) in ids.chunks_exact(4).zip(exact.chunks_exact(4)) {
+                        let id = u32::from_le_bytes(id.try_into().unwrap()) as usize;
+                        logits[id * 4..][..4].copy_from_slice(logit);
+                    }
+                    logits
                 } else {
-                    parts.push(b.read_bytes(at(a.logits, n), n));
-                }
-                digest(&parts.iter().map(|p| &p[..]).collect::<Vec<_>>())
+                    b.read_bytes(at(a.logits, n), n)
+                };
+                digest(&[&b.read_bytes(at(a.x, x), x), &logits])
             };
             let after = self.after(b, &c);
             let step = self.step(e);
@@ -575,6 +589,7 @@ fn run(s: &Setup, asks: &[Ask], fault: Option<Fault>, guarded: bool) -> Result<R
         last: HashMap::new(),
         program: Program::default(),
         programs: BTreeMap::new(),
+        shared: 0,
         blank_padding: s.blank_padding,
         padding: 0,
         fault,
@@ -673,6 +688,7 @@ fn run(s: &Setup, asks: &[Ask], fault: Option<Fault>, guarded: bool) -> Result<R
         ("accepted drafts", accepted as u64),
         ("rejected drafts", (drafted.saturating_sub(accepted)) as u64),
         ("steps the host sampled", st.host_sampler_steps),
+        ("programs of both samplers' requests", w.shared as u64),
         ("screens that overflowed", t.head_fallbacks(HeadFallback::Overflow)),
         ("audits that disagreed", t.head_fallbacks(HeadFallback::Audit)),
         ("prefixes forked", p.forks),
@@ -1148,7 +1164,8 @@ fn hold(slots: u32, cases: usize, named: bool) {
     println!("{slots} slots: {seen:?}");
     // A lone slot has no neighbour that pads its windows, forks from it or reads for it, and its few requests leave
     // room for their checkpoints.
-    let of_others = ["rows no entry verifies", "prefixes forked", "documents read by another request", "checkpoints evicted"];
+    let of_others =
+        ["rows no entry verifies", "programs of both samplers' requests", "prefixes forked", "documents read by another request", "checkpoints evicted"];
     let missing: Vec<_> = seen.iter().filter(|(what, n)| **n == 0 && (slots > 1 || !of_others.contains(what))).collect();
     assert!(missing.is_empty(), "{slots} slots: the cases have no {missing:?}");
 }

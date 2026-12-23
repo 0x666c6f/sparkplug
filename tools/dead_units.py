@@ -17,8 +17,11 @@ An E2M1 nibble is zero when its three low bits are zero (+0 and −0); two nibbl
 """
 import argparse
 import json
-import struct
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ckpt_inventory import read_headers  # noqa: E402
 
 HID, LAT, EXPERTS = 4096, 768, 512
 MAGNITUDE = int.from_bytes(b"\x77" * (HID // 2), "little")
@@ -40,25 +43,12 @@ def moe_blocks(pattern):
     return [(b, sub) for b, sub, ffn in blocks if ffn == "E"]
 
 
-def expert_index(root):
-    index = {}
-    for shard in sorted(root.glob("consolidated-*.safetensors")):
-        with open(shard, "rb") as f:
-            (n,) = struct.unpack("<Q", f.read(8))
-            header = json.loads(f.read(n))
-        for name, v in header.items():
-            if name != "__metadata__" and ".experts." in name and name.endswith(".weight"):
-                begin, end = v["data_offsets"]
-                index[name] = (shard, 8 + n + begin, end - begin, tuple(v["shape"]), v["dtype"])
-    return index
-
-
-def read(index, files, name, shape):
-    shard, offset, nbytes, got, dtype = index[name]
-    assert (got, dtype) == (shape, "U8"), (name, got, dtype)
-    f = files.setdefault(shard, open(shard, "rb"))
-    f.seek(offset)
-    return f.read(nbytes)
+def read(root, tensors, name, shape):
+    t = tensors[name]
+    assert (tuple(t["shape"]), t["dtype"]) == (shape, "U8"), (name, t)
+    with open(root / t["shard"], "rb") as f:
+        f.seek(t["offset"])
+        return f.read(t["bytes"])
 
 
 def dead_columns(w2):
@@ -81,12 +71,13 @@ def main():
     ap.add_argument("--per-block", type=int, default=64, help="experts read per latent MoE (a divisor of 512; 512 = all)")
     ap.add_argument("--w1", action="store_true", help="also count all-zero rows of w1")
     args = ap.parse_args()
-    assert EXPERTS % args.per_block == 0, "--per-block must divide 512"
+    if args.per_block < 1 or EXPERTS % args.per_block:
+        ap.error("--per-block has to be a divisor of 512")
     root = Path(args.ckpt_dir)
     params = json.loads((root / "params.json").read_text())
     assert (params["moe"]["num_experts"], params["moe"]["expert_hidden_dim"], params["moe"]["expert_latent_dim"]) == (EXPERTS, HID, LAT)
     blocks = moe_blocks(params["hybrid_layer_pattern"])
-    index, files = expert_index(root), {}
+    tensors, _ = read_headers(root)
     stride, scale = EXPERTS // args.per_block, EXPERTS / args.per_block
 
     print(f"experts read per block: {args.per_block} of {EXPERTS} (ids {stride // 2}, {stride // 2 + stride}, …)")
@@ -98,9 +89,9 @@ def main():
         counts, zero_rows = [], 0
         for i in range(args.per_block):
             e = stride // 2 + i * stride
-            counts.append(dead_columns(read(index, files, f"layers.{sub}.experts.{e}.w2.weight", (LAT, HID // 2))))
+            counts.append(dead_columns(read(root, tensors, f"layers.{sub}.experts.{e}.w2.weight", (LAT, HID // 2))))
             if args.w1:
-                zero_rows += dead_rows(read(index, files, f"layers.{sub}.experts.{e}.w1.weight", (HID, LAT // 2)))
+                zero_rows += dead_rows(read(root, tensors, f"layers.{sub}.experts.{e}.w1.weight", (HID, LAT // 2)))
         # With live units first: w1 keeps whole 16-row tiles, w2 whole 64-column rotation groups.
         saved = sum((HID - up(HID - d, 16)) + (HID - up(HID - d, 64)) for d in counts) / (2 * HID * len(counts))
         removable.append(saved)

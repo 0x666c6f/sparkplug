@@ -90,7 +90,7 @@ class Eagle3Arch:
             k_lat=64,
             shared_hidden=128,
             clamp=16.0,
-            shortlist=96,
+            shortlist=32,
         )
 
 
@@ -388,16 +388,42 @@ if HAS_TORCH:
         sq = r * r
         return sq.to(torch.bfloat16) if bf16_intermediate else sq
 
+    class _Linear(nn.Linear):
+        """FP32 master weights over BF16 rows. Autocast, where it is on, rounds both to BF16."""
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return F.linear(x.to(self.weight.dtype), self.weight)
+
     @dataclass
     class FrozenTrunkHooks:
         """Frozen trunk tensors read by the drafter during training (never updated/exported)."""
 
         embed: torch.Tensor  # [vocab, d_model]
-        lm_head: torch.Tensor  # [vocab_or_shortlist, d_model]
+        lm_head: torch.Tensor  # [vocab_or_shortlist, d_model], held in FP32: the engine's logits are FP32
         router_bias: torch.Tensor  # [experts]
         expert_w1: Optional[torch.Tensor] = None  # [experts, n_mid, k_lat]
         expert_w2: Optional[torch.Tensor] = None  # [experts, k_lat, n_mid]
-        head_ids: Optional[torch.Tensor] = None  # [shortlist] int64
+        head_ids: Optional[torch.Tensor] = None  # [shortlist] int64: the token of each row of a shortlist head
+
+        def __post_init__(self) -> None:
+            self.lm_head = self.lm_head.float()
+            rows, ids = self.lm_head.shape[0], self.head_ids
+            if ids is None:
+                if rows != self.embed.shape[0]:
+                    raise ValueError(f"lm_head has {rows} rows for {self.embed.shape[0]} tokens: head_ids has to name them")
+            elif ids.shape != (rows,) or not bool((ids[1:] > ids[:-1]).all()):
+                raise ValueError(f"head_ids must be {rows} strictly increasing token ids, one for each row of lm_head")
+
+        def token_of(self, rows: torch.Tensor) -> torch.Tensor:
+            """The token ids that rows of the head stand for."""
+            return rows if self.head_ids is None else self.head_ids[rows]
+
+        def rows_of(self, ids: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+            """The head's row of each token id, and whether it has one: where it has none, the row means nothing."""
+            if self.head_ids is None:
+                return ids, torch.ones_like(ids, dtype=torch.bool)
+            rows = torch.searchsorted(self.head_ids, ids.contiguous()).clamp_(max=self.head_ids.shape[0] - 1)
+            return rows, self.head_ids[rows] == ids
 
         @classmethod
         def random_synthetic(cls, arch: Eagle3Arch, device: torch.device, seed: int = 0) -> "FrozenTrunkHooks":
@@ -409,7 +435,9 @@ if HAS_TORCH:
                 router_bias=torch.zeros(arch.experts, device=device, dtype=torch.float32),
                 expert_w1=(torch.randn(arch.experts, arch.n_mid, arch.k_lat, generator=g) * scale).to(device=device, dtype=torch.bfloat16),
                 expert_w2=(torch.randn(arch.experts, arch.k_lat, arch.n_mid, generator=g) * scale).to(device=device, dtype=torch.bfloat16),
-                head_ids=None,
+                head_ids=None
+                if arch.shortlist == arch.vocab
+                else torch.randperm(arch.vocab, generator=g)[: arch.shortlist].sort().values.to(device),
             )
 
     class _MtpAttention(nn.Module):
@@ -418,18 +446,19 @@ if HAS_TORCH:
             d = arch.d_model
             self.heads = arch.heads
             self.head_dim = arch.head_dim
-            self.wq = nn.Linear(d, arch.dsa_q, bias=False)
-            self.wk = nn.Linear(d, arch.head_dim, bias=False)
-            self.wv = nn.Linear(d, arch.head_dim, bias=False)
-            self.wo = nn.Linear(arch.dsa_q, d, bias=False)
+            self.wq = _Linear(d, arch.dsa_q, bias=False)
+            self.wk = _Linear(d, arch.head_dim, bias=False)
+            self.wv = _Linear(d, arch.head_dim, bias=False)
+            self.wo = _Linear(arch.dsa_q, d, bias=False)
 
         def forward(
             self,
             xa: torch.Tensor,
             kv_cache: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
             is_causal: bool = True,
+            attn_mask: Optional[torch.Tensor] = None,
         ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
-            # xa: [B, T, d]
+            # xa: [B, T, d]; attn_mask: bool [T, rows of the cache + T], in place of the causal one
             bsz, seqlen, _ = xa.shape
             q = self.wq(xa).to(torch.bfloat16).view(bsz, seqlen, self.heads, self.head_dim).transpose(1, 2)
             k = self.wk(xa).to(torch.bfloat16).view(bsz, seqlen, 1, self.head_dim).transpose(1, 2)
@@ -445,7 +474,9 @@ if HAS_TORCH:
             v_exp = v.expand(-1, self.heads, -1, -1)
 
             # Causal mask when seqlen > 1 and no pre-filled cache offset mismatch
-            if seqlen > 1 and is_causal and kv_cache is None:
+            if attn_mask is not None:
+                att = F.scaled_dot_product_attention(q, k_exp, v_exp, attn_mask=attn_mask)
+            elif seqlen > 1 and is_causal and kv_cache is None:
                 att = F.scaled_dot_product_attention(q, k_exp, v_exp, is_causal=True)
             elif seqlen > 1 and is_causal and kv_cache is not None:
                 total_k = k.shape[2]
@@ -463,11 +494,11 @@ if HAS_TORCH:
         def __init__(self, arch: Eagle3Arch) -> None:
             super().__init__()
             self.clamp = arch.clamp
-            self.w1 = nn.Linear(arch.d_model, arch.shared_hidden, bias=False)
-            self.w2 = nn.Linear(arch.shared_hidden, arch.d_model, bias=False)
+            self.w1 = _Linear(arch.d_model, arch.shared_hidden, bias=False)
+            self.w2 = _Linear(arch.shared_hidden, arch.d_model, bias=False)
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
-            h = clamped_relu2_torch(self.w1(x), self.clamp, bf16_intermediate=True)
+            h = clamped_relu2_torch(self.w1(x).to(torch.bfloat16), self.clamp, bf16_intermediate=True)
             return self.w2(h)
 
     class _MtpLayer(nn.Module):
@@ -479,10 +510,10 @@ if HAS_TORCH:
             self.attention = _MtpAttention(arch)
             self.ffn_norm = nn.Parameter(torch.ones(d))
             self.shortcut_moe_pre_norm = nn.Parameter(torch.ones(d))
-            self.gate = nn.Linear(d, arch.experts, bias=False)
-            self.routed_expert_down_proj = nn.Linear(d, arch.k_lat, bias=False)
+            self.gate = _Linear(d, arch.experts, bias=False)
+            self.routed_expert_down_proj = _Linear(d, arch.k_lat, bias=False)
             self.routed_expert_norm = nn.Parameter(torch.ones(arch.k_lat))
-            self.routed_expert_up_proj = nn.Linear(arch.k_lat, d, bias=False)
+            self.routed_expert_up_proj = _Linear(arch.k_lat, d, bias=False)
             self.shared_experts = _SharedExperts(arch)
 
         def _routed_moe(
@@ -533,9 +564,10 @@ if HAS_TORCH:
             hooks: FrozenTrunkHooks,
             kv_cache: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
             is_causal: bool = True,
+            attn_mask: Optional[torch.Tensor] = None,
         ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
             xa = rms_norm_torch(x, self.attention_norm, self.arch.eps)
-            att_out, new_kv = self.attention(xa, kv_cache=kv_cache, is_causal=is_causal)
+            att_out, new_kv = self.attention(xa, kv_cache=kv_cache, is_causal=is_causal, attn_mask=attn_mask)
             r1 = (att_out.float() + x.float()).to(torch.bfloat16)
 
             shared_x = rms_norm_torch(r1, self.ffn_norm, self.arch.eps)
@@ -555,13 +587,13 @@ if HAS_TORCH:
             self.use_3tap = use_3tap
             d = arch.d_model
 
-            self.mtp_fc_3tap: Optional[nn.Linear] = nn.Linear(3 * d, d, bias=False) if use_3tap else None
+            self.mtp_fc_3tap: Optional[nn.Linear] = _Linear(3 * d, d, bias=False) if use_3tap else None
             if self.mtp_fc_3tap is not None:
                 nn.init.zeros_(self.mtp_fc_3tap.weight)
 
             self.mtp_norm_e = nn.Parameter(torch.ones(d))
             self.mtp_norm_h = nn.Parameter(torch.ones(d))
-            self.mtp_linear = nn.Linear(2 * d, d, bias=False)
+            self.mtp_linear = _Linear(2 * d, d, bias=False)
             self.mtp_layers = nn.ModuleList([_MtpLayer(arch)])
             self.mtp_norm = nn.Parameter(torch.ones(d))
 
@@ -581,20 +613,25 @@ if HAS_TORCH:
             hooks: FrozenTrunkHooks,
             kv_cache: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
             is_causal: bool = True,
+            attn_mask: Optional[torch.Tensor] = None,
         ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
-            """Run one pass of the MTP block, returning (out_normed, new_kv)."""
+            """Run one pass of the MTP block, returning (out_normed, new_kv).
+
+            Row i pairs hidden[i] with token_ids[i]: for a row of the trunk, the token after the one the trunk read.
+            """
             emb = F.embedding(token_ids, hooks.embed).to(torch.bfloat16)
             ne = rms_norm_torch(emb, self.mtp_norm_e, self.arch.eps)
             nh = rms_norm_torch(hidden, self.mtp_norm_h, self.arch.eps)
             pair = torch.cat([ne, nh], dim=-1)
             x = self.mtp_linear(pair).to(torch.bfloat16)
-            out, new_kv = self.mtp_layers[0](x, hooks=hooks, kv_cache=kv_cache, is_causal=is_causal)
+            out, new_kv = self.mtp_layers[0](x, hooks=hooks, kv_cache=kv_cache, is_causal=is_causal, attn_mask=attn_mask)
             normed = rms_norm_torch(out, self.mtp_norm, self.arch.eps)
             return normed, new_kv
 
         def project_logits(self, normed: torch.Tensor, hooks: FrozenTrunkHooks) -> torch.Tensor:
-            """Project normed hidden state through frozen trunk LM head."""
-            return F.linear(normed.to(hooks.lm_head.dtype), hooks.lm_head).float()
+            """FP32 logits of the frozen head. Autocast's would be BF16: 0.125 apart from 16 on, so that close ones tie."""
+            with torch.autocast(device_type=normed.device.type, enabled=False):
+                return F.linear(normed.float(), hooks.lm_head)
 
         def export_tensors_raw(self) -> Dict[str, Tuple[str, Tuple[int, ...], bytes]]:
             """Collect all 25 (or 24) tensors in exact BF16 / F32 SafeTensors format."""

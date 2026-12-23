@@ -309,7 +309,10 @@ baseline*), and use the historical table only as context.
   tokens is flagged and its setting is reported as not comparable, so the harness never silently
   averages short streams.
 - **vLLM** honours `ignore_eos`. It streams reasoning as `reasoning_content` or `reasoning`, and
-  both count as text.
+  both count as text. When it shuts down or is paused, it ends the requests it still has like any other: HTTP 200,
+  the text so far, `[DONE]`. Only the `finish_reason` tells: `abort`. The server gave the request up, so every
+  command counts it as failed and not as answered. The same goes for `finish_reason` `error`, and for an HTTP 200
+  with an `error` in it or without a message.
 
 ## Load
 
@@ -348,7 +351,7 @@ requests have their first token within 2 s, and 95 % of the later ones come with
 | TTFT | from the moment the request was due to its first token, with the wait for a slot. Where the client itself is late, that is in it, and the report says how much |
 | between tokens | the gaps between two chunks of a stream, all requests together, as ITL above |
 | refused | answered with HTTP 429 or 503, over all requests sent. sparkplug refuses what its queue has no room for (`--queue-capacity`) |
-| failed | anything else that went wrong, an answer without text among it |
+| failed | anything else that went wrong: a connection that broke off, an answer without text, one that the server [gave up](#server-notes). None of its times count |
 
 **The highest rate.** A rate keeps the limits if the percentile of `--limit-at` (95) does for both times, and
 no request was refused or failed. The search starts from the given rates. It doubles the highest that kept
@@ -356,6 +359,11 @@ the limits, or halves the lowest that didn't, then tries rates between the two u
 A rate that kept the limits above one that didn't was lucky, and doesn't count. If a rate breaks them
 although its requests hardly ever met another one, no lower rate would help, and the search ends. Without a
 rate that keeps them the command exits 8. `--no-search` measures the given rates only.
+
+**A server that dies.** The search goes up until something breaks, and that may be the server. A rate at which
+every request fails ends the run with exit code 1. What was measured before it is written and reported all the same,
+with the rate where the run was cut short (`results.cut_short`), and `compare` warns of it. If it is the first rate,
+there is no result.
 
 **How many requests.** One rate takes (100 + 20) ÷ rate seconds: two minutes at one a second. The p95 of 100
 requests is the fifth-slowest, and their p99 the slowest but one: for a p99 to rely on, take
@@ -385,7 +393,8 @@ gives no verdict: a rate is measured once, so nothing says how much of a differe
   items gives p = min(1, 2 · Σ_{k ≤ min(b,c)} C(b+c, k) ÷ 2^(b+c)).
 - **Failed requests.** A failure never counts in the candidate's favour. An item whose request failed
   on the baseline isn't a wrong answer: it is left out of the pairing, listed, and keeps G-Q1 from
-  being judged. An item the candidate failed is a wrong answer.
+  being judged. An item the candidate failed is a wrong answer. The rows of the baseline harness have no `error`:
+  there a request failed if its `finish_reason` is `abort` or `error`.
 - **Concurrency.** `--gsm8k-concurrency` defaults to 1, a sequential run, which G-Q1 is judged on. A run with 8 is
   held to the same limits as `G-Q1@c8`. The W25 v3 run used 16.
   Greedy outputs can still change with batch composition, so pair runs made at the same

@@ -20,6 +20,8 @@ pub struct EngineStats {
     pub generated_tokens: u64,
     pub prefill_passes: u64,
     pub steps: u64,
+    /// Steps of a request whose tokens the host drew: of one that needs its sampler, of one that shared a
+    /// program with such a request, and of one that K14 could not serve in that step.
     pub host_sampler_steps: u64,
     /// Tokens drawn again because a [`Constraint`](super::Constraint) does not allow the first one.
     pub redrawn: u64,

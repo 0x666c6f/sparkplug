@@ -255,7 +255,8 @@ pub fn repack_to<W: Sink>(source: &dyn ExpertSource, masks: MaskSource, out: W, 
     Ok((out, RepackReport { header, layers, seconds: started.elapsed().as_secs_f64() }))
 }
 
-/// Repacks into a file. The file appears under its name only once it is complete and durable.
+/// Repacks into a file. The file appears under its name only once it is complete and durable. It takes
+/// the place of an earlier pack of that name; any other file there is refused before an expert is read.
 pub fn repack(source: &dyn ExpertSource, masks: MaskSource, dst: &Path, opts: &RepackOptions) -> Result<RepackReport> {
     let file = PackFile::begin(dst)?;
     let (file, report) = repack_to(source, masks, file, opts)?;

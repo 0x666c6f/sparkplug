@@ -105,6 +105,11 @@ def said(form, v, digits=1):
     return [form.format(n)] if n else []
 
 
+def failures(n):
+    """How many requests failed, if any did: without that, an answer that never came reads like a wrong one."""
+    return [f"{n} failed"] if n else []
+
+
 def named(name, v):
     """`K = 2`, or None for a report that does not say."""
     return None if v is None else f"{name} = {v}"
@@ -163,8 +168,10 @@ def load_rows(report):
                 x = r.get(key) or {}
                 if number(x.get("p50")):
                     of.append(f"{name} p50/p95/p99 {'/'.join(number(x[p], digits) for p in ('p50', 'p95', 'p99'))} ms")
-            of += [f"{r['refused']} of {r['sent']} refused", *([f"{r['failed']} failed"] if r["failed"] else [])]
+            of += [f"{r['refused']} of {r['sent']} refused", *failures(r["failed"])]
             numbers.append(f"at {r['rate']:g}/s: {', '.join(of)}")
+    if results.get("cut_short"):
+        numbers.append(f"cut short at {results['cut_short']['rate']:g}/s, where every request failed")
     slots = (report["target"].get("x_sparkplug") or {}).get("max_concurrency")
     shared = f"{100 * cfg['shared']:g} % behind {cfg['prefixes']} shared texts of {cfg['prefix_tokens']} tokens" if cfg["shared"] else "nothing shared"
     method = joined("prod-bench load", f"prompts {cfg['prompt_tokens']} tokens", shared, f"answers {cfg['max_tokens']}", f"T = {cfg['temperature']:g}",
@@ -172,23 +179,28 @@ def load_rows(report):
     yield method, "; ".join(numbers)
 
 
+def found(cases):
+    return [f"{sum(c['passed'] for c in cases)} of {len(cases)} found", *failures(sum(bool(c.get("error")) for c in cases))]
+
+
 def needle_rows(report):
     cases = report["results"]["cases"]
     tokens = [c["prompt_tokens"] for c in cases if c.get("prompt_tokens")]
     size = f"prompts of up to {max(tokens):,} tokens" if tokens else None
-    yield joined("prod-bench needle", size), f"{sum(c['passed'] for c in cases)} of {len(cases)} found"
+    yield joined("prod-bench needle", size), ", ".join(found(cases))
 
 
 def long_rows(report):
-    cases, decode = report["results"]["cases"], (report["results"].get("decode") or {}).get("summary") or {}
-    numbers = [f"{sum(c['passed'] for c in cases)} of {len(cases)} found", *said("first prompt read in {} s", cases[0].get("ttft_s") if cases else None, 2)]
-    numbers += said("decode {} tok/s", (decode.get("decode_tok_s") or {}).get("mean"))
+    cases, decode = report["results"]["cases"], report["results"].get("decode") or {}
+    numbers = [*found(cases), *said("first prompt read in {} s", cases[0].get("ttft_s") if cases else None, 2)]
+    numbers += said("decode {} tok/s", ((decode.get("summary") or {}).get("decode_tok_s") or {}).get("mean"))
+    numbers += ["decode failed"] if decode.get("error") else []
     yield joined("prod-bench long", f"window {report['config']['window']:,} tokens", k_of(report)), ", ".join(numbers)
 
 
 def gsm8k_rows(report):
     cfg, x, pair = report["config"], report["results"]["summary"], report["results"].get("paired")
-    numbers = [f"{x['correct']} of {x['n']} correct", *said("{} tok/s", x.get("agg_tok_s"))]
+    numbers = [f"{x['correct']} of {x['n']} correct", *failures(x.get("errors")), *said("{} tok/s", x.get("agg_tok_s"))]
     if pair:
         numbers.append(f"McNemar p = {pair['exact_two_sided_p']:.4f} against {pair['control_correct']} ({pair['control_label']})")
     yield joined("prod-bench gsm8k", f"T = {cfg['temperature']:g}", k_of(report), f"c{cfg['concurrency']}", f"max_tokens {cfg['max_tokens']}"), ", ".join(numbers)

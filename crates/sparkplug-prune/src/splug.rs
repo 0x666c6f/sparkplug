@@ -170,6 +170,10 @@ impl ExpertSource for SplugSource {
     fn source_id(&self) -> [u8; 16] {
         self.uuid
     }
+
+    fn files(&self) -> Vec<PathBuf> {
+        vec![self.path.clone()]
+    }
 }
 
 #[cfg(test)]
@@ -244,7 +248,7 @@ mod tests {
         let src = open(&good).unwrap();
         let seen: Vec<_> = src.layers().iter().map(|l| (l.layer_id, l.name.as_str(), l.kind, l.geom, l.n_experts)).collect();
         assert_eq!(seen, vec![(7, "blocks.7.experts", PayloadKind::W25Q2, w25, 2), (40, "mtp.experts", PayloadKind::Mxfp4, mx, 3)], "in layer order");
-        assert_eq!(src.source_id(), [0xA5; 16]);
+        assert_eq!((src.source_id(), src.files()), ([0xA5; 16], vec![dir.join("a.splug")]));
         let mut record = vec![1u8; 7];
         src.read(1, 2, Parts::All, &mut record).unwrap();
         assert!(record.len() == RecordLayout::dense(PayloadKind::Mxfp4, mx).unwrap().bytes && record.iter().all(|&b| b == 0));

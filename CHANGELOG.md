@@ -69,6 +69,11 @@ All notable changes to this project are documented in this file. The format is b
 - `--host-drafter off|hybrid` is now `--drafter mtp|hybrid`. The old flag still works. The variable is now
   `SPARKPLUG_DRAFTER`, and the key in a configuration file `drafter`.
 - `--k-policy auto` plans the steps of all requests together: which of them share a step, and how many drafts it checks.
+- A request with `logprobs`, `logit_bias`, a penalty, a temperature above 1 or a small `min_p` no longer makes the other
+  requests wait for a step of its own: they share its step when that is faster. Every request gets the same tokens as
+  before.
+- Up to four threads draw the tokens of a step whose sampling the CPU does, and find their log-probabilities: for eight
+  requests with `logprobs` in 1.5 ms instead of 5.1, on the fast cores of a DGX Spark. The results are the same.
 - Diagnostic bundles hold no IP address and no name given with `--host` any more: they become `address` and `host`. The
   addresses that every machine has stay, such as 127.0.0.1 and 0.0.0.0.
 - A bundle that is written after a fault has 6 s to get to the disk, not 2 s (`Shelf::FAULT_GRACE` in `sparkplug-diag`),
@@ -83,6 +88,10 @@ All notable changes to this project are documented in this file. The format is b
   the one for one question at a time.
 - A stop has 20 s to save conversations to the SSD (`--ssd-cache`), not 10 s: a drive that others keep busy needs them.
 - `sparkplug doctor` warns when so little of the drive is free that the SSD prefix cache would save nothing.
+- Two more kinds of loads tell the L2 cache what they read: the router's weights, and the rows that sparse attention
+  gathers from the KV cache, as the weight matrices, the experts and the screen of the LM head did before. Building with
+  `SPARKPLUG_NVCC_FLAGS=-DSPK_L2_HINTS=0` leaves all of these hints out. What the new ones are worth has not been
+  measured on a GPU yet ([ADR-013](docs/ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §8.6).
 - A request whose logits are not numbers ends alone, with 500 `numeric_fault`, and the others go on. It used to end them
   all, and the server with them. The server asks for its known answers at once (`--self-check`), and still exits with
   code 9 if one of them is wrong, or with the fourth such request within five minutes. `/metrics` counts them in

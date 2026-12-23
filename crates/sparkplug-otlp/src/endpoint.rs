@@ -1,9 +1,14 @@
 //! Where the collector listens.
 use std::fmt;
+use std::net::Ipv6Addr;
 use std::str::FromStr;
 
 /// The port of OTLP over HTTP.
 const PORT: u16 = 4318;
+/// The port of OTLP over gRPC, which is easily taken for the other.
+pub(crate) const GRPC_PORT: u16 = 4317;
+/// The port of an `http` URL that names none. The `Host` field leaves it out.
+const DEFAULT_OF_HTTP: u16 = 80;
 /// Where a collector takes traces, below the address it is given by.
 const TRACES: &str = "/v1/traces";
 
@@ -11,7 +16,8 @@ const TRACES: &str = "/v1/traces";
 /// Traces go to `/v1/traces` below it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {
-    /// A name or an address, an IPv6 address without its brackets.
+    /// A name or an address. An IPv6 address is without its brackets, a link-local one with the
+    /// interface it is behind (`fe80::1%eth0`).
     pub(crate) host: String,
     pub(crate) port: u16,
     pub(crate) path: String,
@@ -23,8 +29,8 @@ impl FromStr for Endpoint {
     fn from_str(s: &str) -> Result<Endpoint, String> {
         let rest = match s.split_once("://") {
             None => s,
-            Some(("http", rest)) => rest,
-            Some(("https", _)) => {
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => rest,
+            Some((scheme, _)) if scheme.eq_ignore_ascii_case("https") => {
                 return Err("this exporter speaks plain HTTP only; send to a collector on this machine and let that one use TLS".into());
             }
             Some((scheme, _)) => return Err(format!("unknown scheme {scheme:?}; give HOST[:PORT] or http://HOST[:PORT]")),
@@ -38,37 +44,69 @@ impl FromStr for Endpoint {
             Some(v6) => {
                 let (host, after) = v6.split_once(']').ok_or("an IPv6 address needs its closing bracket")?;
                 match after.strip_prefix(':') {
-                    None if after.is_empty() => (host, None),
+                    None if after.is_empty() => (in_brackets(host)?, None),
                     None => return Err(format!("{after:?} after the address")),
-                    port => (host, port),
+                    port => (in_brackets(host)?, port),
                 }
             }
             None => match authority.split_once(':') {
-                None => (authority, None),
+                None => (name(authority)?, None),
                 Some((_, port)) if port.contains(':') => return Err("write an IPv6 address in brackets, as in [::1]:4318".into()),
-                Some((host, port)) => (host, Some(port)),
+                Some((host, port)) => (name(host)?, Some(port)),
             },
         };
-        if host.is_empty() {
-            return Err("no host".into());
-        }
         let port = match port {
             None => PORT,
-            Some(p) => p.parse().ok().filter(|&p| p != 0).ok_or_else(|| format!("{p:?} is not a port"))?,
+            // `parse` alone would take a sign.
+            Some(p) => p.parse().ok().filter(|&n| n != 0 && !p.starts_with('+')).ok_or_else(|| format!("{p:?} is not a port"))?,
         };
         let base = base.trim_end_matches('/');
         let path = if base.ends_with(TRACES) { base.to_string() } else { format!("{base}{TRACES}") };
-        Ok(Endpoint { host: host.to_string(), port, path })
+        Ok(Endpoint { host, port, path })
     }
 }
 
+/// The name of a machine, or its IPv4 address.
+fn name(s: &str) -> Result<String, String> {
+    match s.chars().find(|c| !c.is_ascii_alphanumeric() && !"-._".contains(*c)) {
+        _ if s.is_empty() => Err("no host".into()),
+        Some(c) => Err(format!("{c:?} cannot be part of a host's name")),
+        None => Ok(s.into()),
+    }
+}
+
+/// An IPv6 address, and behind a `%` the interface that a link-local one is to be reached over. In a
+/// URL that `%` is written `%25`.
+fn in_brackets(s: &str) -> Result<String, String> {
+    let (address, zone) = s.split_once('%').map_or((s, None), |(address, zone)| (address, Some(zone)));
+    if address.parse::<Ipv6Addr>().is_err() || zone == Some("") {
+        return Err(format!("{s:?} is not an IPv6 address, and only one of those has brackets"));
+    }
+    Ok(match zone {
+        None => address.into(),
+        Some(zone) => format!("{address}%{}", zone.strip_prefix("25").filter(|z| !z.is_empty()).unwrap_or(zone)),
+    })
+}
+
 impl Endpoint {
-    /// `HOST:PORT`, as in the `Host` field.
-    pub(crate) fn authority(&self) -> String {
+    /// `HOST:PORT`, to be read.
+    fn authority(&self) -> String {
         if self.host.contains(':') {
             format!("[{}]:{}", self.host, self.port)
         } else {
             format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    /// The value of the `Host` field: as in a URL, so without the port that is the scheme's, and
+    /// without the interface, which means nothing on another machine.
+    pub(crate) fn host_field(&self) -> String {
+        let host = self.host.split('%').next().unwrap_or_default();
+        let host = if host.contains(':') { format!("[{host}]") } else { host.to_string() };
+        if self.port == DEFAULT_OF_HTTP {
+            host
+        } else {
+            format!("{host}:{}", self.port)
         }
     }
 }
@@ -89,13 +127,36 @@ mod tests {
             ("127.0.0.1", "http://127.0.0.1:4318/v1/traces"),
             ("collector:9999", "http://collector:9999/v1/traces"),
             ("http://collector", "http://collector:4318/v1/traces"),
+            ("HTTP://Collector", "http://Collector:4318/v1/traces"),
+            ("http://otel_collector.ns.svc.:4318", "http://otel_collector.ns.svc.:4318/v1/traces"),
             ("http://collector:80/", "http://collector:80/v1/traces"),
             ("http://gateway:8080/otel/", "http://gateway:8080/otel/v1/traces"),
             ("http://gateway/otel/v1/traces", "http://gateway:4318/otel/v1/traces"),
+            ("http://gateway/otel/v1/traces/", "http://gateway:4318/otel/v1/traces"),
+            ("http://gateway/v1/traces/otel", "http://gateway:4318/v1/traces/otel/v1/traces"),
             ("[::1]", "http://[::1]:4318/v1/traces"),
             ("http://[fe80::1]:4319", "http://[fe80::1]:4319/v1/traces"),
+            ("[fe80::1%eth0]:4319", "http://[fe80::1%eth0]:4319/v1/traces"),
+            ("http://[fe80::1%25eth0]/otel", "http://[fe80::1%eth0]:4318/otel/v1/traces"),
+            ("[fe80::1%25]", "http://[fe80::1%25]:4318/v1/traces"),
         ] {
-            assert_eq!(given.parse::<Endpoint>().unwrap().to_string(), want, "{given}");
+            let e = given.parse::<Endpoint>().unwrap();
+            assert_eq!(e.to_string(), want, "{given}");
+            assert_eq!(want.parse::<Endpoint>().unwrap(), e, "what is shown can be given");
+        }
+    }
+
+    #[test]
+    fn the_host_field_is_what_a_url_has() {
+        for (given, want) in [
+            ("collector", "collector:4318"),
+            ("http://collector:80", "collector"),
+            ("http://collector:8080/otel", "collector:8080"),
+            ("[::1]", "[::1]:4318"),
+            ("[::1]:80", "[::1]"),
+            ("[fe80::1%eth0]:4319", "[fe80::1]:4319"),
+        ] {
+            assert_eq!(given.parse::<Endpoint>().unwrap().host_field(), want, "{given}");
         }
     }
 
@@ -104,18 +165,30 @@ mod tests {
         for (given, why) in [
             ("", "no host"),
             (":4318", "no host"),
+            ("http:///otel", "no host"),
             ("https://collector", "plain HTTP only"),
+            ("HTTPS://collector", "plain HTTP only"),
             ("grpc://collector", "unknown scheme"),
             ("collector:port", "not a port"),
+            ("collector:", "not a port"),
             ("collector:0", "not a port"),
+            ("collector:+4318", "not a port"),
             ("collector:70000", "not a port"),
             ("::1", "brackets"),
             ("[::1", "closing bracket"),
             ("[::1]4318", "after the address"),
+            ("[]", "not an IPv6 address"),
+            ("[collector]:4318", "not an IPv6 address"),
+            ("[127.0.0.1]:4318", "not an IPv6 address"),
+            ("[fe80::1%]", "not an IPv6 address"),
+            ("collector,4318", "host's name"),
+            ("fe80%eth0", "host's name"),
             ("user:secret@collector", "cannot be part"),
             ("collector/a b", "cannot be part"),
             ("collector\r\nX-Evil: 1", "cannot be part"),
             ("collector?x=1", "cannot be part"),
+            ("collector/otel#here", "cannot be part"),
+            ("collectör", "cannot be part"),
         ] {
             let e = given.parse::<Endpoint>().unwrap_err();
             assert!(e.contains(why), "{given:?}: {e}");

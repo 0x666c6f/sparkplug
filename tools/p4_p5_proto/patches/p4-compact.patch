@@ -147,7 +147,7 @@ index 279ccc3..8f6ddb6 100644
 +++ b/crates/sparkplug-cuda/kernels/k06_experts.cuh
 @@ -10,6 +10,15 @@
  #endif
- #define K06_LDW(ptr) spk_ld_weight<SPK_L2HINT_K06>(ptr)
+ #define K06_LDW(ptr) spk_ld_weight<SPK_L2HINT_K06>(ptr, l2_policy)
  
 +/* 1: a step keeps h and y by the entries of its Groups record, one after another, and not by (row, slot):
 + * a pruned slot takes no room and is not filled with zeros, and block 0 of W1 leaves the entry of every

@@ -28,7 +28,7 @@
 //! Everything a kernel needs for expert `e` of a layer is found with arithmetic on the layer
 //! entry: its mask words at `mask_offset + e·mask_stride`, its index table at `ait_offset +
 //! e·ait_stride`, its record through expert-table entry `first_expert + e`. Nothing is parsed.
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::bits::{LiveMask, BLOCK};
@@ -928,9 +928,32 @@ pub struct PackFile {
     dst: PathBuf,
 }
 
+/// Checks that a finished pack may take the place of what is at `dst`: of nothing, of an empty file or
+/// of an earlier pack. Whatever else has that name keeps it. `model.sppr` is one slip away from the
+/// `model.splug` it is made from, and nothing is left of a file that another is renamed over.
+fn check_place(dst: &Path) -> Result<()> {
+    let io = |e| PruneError::io(dst.display(), e);
+    match std::fs::metadata(dst) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io(e)),
+        // Not opened to see what it is: a pipe would wait for its writer.
+        Ok(there) if !there.is_file() => return Err(PruneError::invalid(format!("{} is not a regular file", dst.display()))),
+        Ok(_) => {}
+    }
+    let mut head = Vec::new();
+    std::fs::File::open(dst).and_then(|f| f.take(MAGIC.len() as u64).read_to_end(&mut head)).map_err(io)?;
+    if head.is_empty() || head == MAGIC {
+        return Ok(());
+    }
+    Err(PruneError::invalid(format!("{} exists and is not a prune pack: give the pack another name, or remove that file first", dst.display())))
+}
+
 impl PackFile {
+    /// Starts a pack that [`commit`](Self::commit) will call `dst`. An earlier pack of that name, or an
+    /// empty file, will make way for it. Any other file is refused here, before there is work to lose.
     pub fn begin(dst: &Path) -> Result<PackFile> {
         let mut name = dst.file_name().ok_or_else(|| PruneError::invalid(format!("{} is not a file path", dst.display())))?.to_os_string();
+        check_place(dst)?;
         name.push(format!(".tmp.{}", std::process::id()));
         let tmp = dst.with_file_name(name);
         let file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp).map_err(|e| PruneError::io(tmp.display(), e))?;
@@ -941,12 +964,15 @@ impl PackFile {
         self.file.as_mut().expect("the file is open until commit")
     }
 
+    /// Syncs the pack and gives it its name. A file that [`begin`](Self::begin) would have refused may
+    /// have taken that name since; it keeps it, and the pack is removed.
     pub fn commit(mut self) -> Result<()> {
         let file = self.file.take().expect("the file is open until commit");
-        let renamed = file.sync_all().and_then(|()| std::fs::rename(&self.tmp, &self.dst));
-        if let Err(e) = renamed {
+        let io = |e| PruneError::io(self.dst.display(), e);
+        let placed = file.sync_all().map_err(io).and_then(|()| check_place(&self.dst)).and_then(|()| std::fs::rename(&self.tmp, &self.dst).map_err(io));
+        if let Err(e) = placed {
             let _ = std::fs::remove_file(&self.tmp);
-            return Err(PruneError::io(self.dst.display(), e));
+            return Err(e);
         }
         if let Some(dir) = self.dst.parent().filter(|d| !d.as_os_str().is_empty()) {
             // Makes the rename durable; a directory that cannot be opened is not an error.
@@ -1626,5 +1652,100 @@ mod tests {
         assert!(PackWriter::new(Cursor::new(Vec::new()), &[spec(0, W25, 100, 1)], PackOptions::default()).is_err());
         let twice = PackWriter::new(Cursor::new(Vec::new()), &[spec(3, MX, 128, 1), spec(4, MX, 128, 1), spec(3, W25, 128, 2)], PackOptions::default());
         assert!(twice.err().is_some_and(|e| e.to_string().contains("two layers with the id 3")), "a pack is addressed by (layer id, expert)");
+    }
+
+    /// Writes a pack file of `bytes`, as [`PackWriter`] does: all of it under the temporary name.
+    fn write_pack(dst: &Path, bytes: &[u8]) -> Result<()> {
+        let mut file = PackFile::begin(dst)?;
+        file.write_all(bytes).unwrap();
+        file.commit()
+    }
+
+    /// The names in a directory, in order.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_pack_file_takes_the_place_of_a_pack_or_of_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("model.sppr");
+        let pack = |rest: &str| [&MAGIC[..], rest.as_bytes()].concat();
+        let there = || (std::fs::read(&dst).unwrap(), names(dir.path()));
+        let alone = |bytes: &[u8]| (bytes.to_vec(), vec!["model.sppr".to_string()]);
+        write_pack(&dst, &pack("the first")).unwrap();
+        assert_eq!(there(), alone(&pack("the first")));
+        write_pack(&dst, &pack("the second")).unwrap();
+        assert_eq!(there(), alone(&pack("the second")), "an earlier pack makes way");
+        std::fs::write(&dst, b"").unwrap();
+        write_pack(&dst, &pack("the third")).unwrap();
+        assert_eq!(there(), alone(&pack("the third")), "an empty file has nothing to lose");
+        // Anything else stays, however close it comes to a pack: another container, a text, less
+        // than a magic, a magic in another place, the magic of a footer.
+        let shard = [&2u64.to_le_bytes()[..], b"{}"].concat();
+        let others: [&[u8]; 6] = [&crate::splug::MAGIC, &shard, b"{}", &MAGIC[..7], b"\0SPPRMASK", &MAGIC_END];
+        for other in others {
+            std::fs::write(&dst, other).unwrap();
+            let refusal = write_pack(&dst, &pack("the fourth")).unwrap_err();
+            assert!(matches!(&refusal, PruneError::Invalid(m) if m.contains("is not a prune pack")), "{other:?}: {refusal}");
+            assert_eq!(there(), alone(other));
+        }
+    }
+
+    #[test]
+    fn a_file_that_comes_while_a_pack_is_written_keeps_its_name() {
+        // The name was free when the repack began. A model is 50 GB to read, and by the time the pack is
+        // complete a converter has put an artifact there.
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("model.splug");
+        let begun = || {
+            let mut file = PackFile::begin(&dst).unwrap();
+            file.write_all(&MAGIC).unwrap();
+            file
+        };
+        let file = begun();
+        std::fs::write(&dst, crate::splug::MAGIC).unwrap();
+        let refusal = file.commit().unwrap_err();
+        assert!(refusal.to_string().contains("is not a prune pack"), "{refusal}");
+        assert_eq!((std::fs::read(&dst).unwrap(), names(dir.path())), (crate::splug::MAGIC.to_vec(), vec!["model.splug".to_string()]));
+        // A pack that another process has finished makes way, as it would have at the start.
+        std::fs::remove_file(&dst).unwrap();
+        let file = begun();
+        std::fs::write(&dst, [&MAGIC[..], b" of another process"].concat()).unwrap();
+        file.commit().unwrap();
+        assert_eq!((std::fs::read(&dst).unwrap(), names(dir.path())), (MAGIC.to_vec(), vec!["model.splug".to_string()]));
+    }
+
+    #[test]
+    fn a_name_that_leads_elsewhere_is_judged_by_what_is_there() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::write(at("model.splug"), crate::splug::MAGIC).unwrap();
+        std::fs::write(at("monday.sppr"), MAGIC).unwrap();
+        for (link, target) in [("artifact", "model.splug"), ("latest", "monday.sppr"), ("dangling", "nowhere")] {
+            symlink(at(target), at(link)).unwrap();
+        }
+        let refused = |name: &str, why: &str| {
+            let before = names(dir.path());
+            let refusal = PackFile::begin(&at(name)).unwrap_err();
+            assert!(matches!(&refusal, PruneError::Invalid(m) if m.contains(why)), "{name}: {refusal}");
+            assert_eq!(names(dir.path()), before, "{name}");
+        };
+        refused("artifact", "is not a prune pack");
+        assert_eq!(std::fs::read_link(at("artifact")).unwrap(), at("model.splug"));
+        // A pack takes the place of the link and not of the pack that the link leads to.
+        for link in ["latest", "dangling"] {
+            write_pack(&at(link), &[&MAGIC[..], b" of today"].concat()).unwrap();
+            assert!(std::fs::symlink_metadata(at(link)).unwrap().is_file(), "{link}");
+        }
+        assert_eq!(std::fs::read(at("monday.sppr")).unwrap(), MAGIC);
+        // What is no file at all is refused at once and not by the rename at the end.
+        std::fs::create_dir(at("folder")).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(at("socket")).unwrap();
+        refused("folder", "is not a regular file");
+        refused("socket", "is not a regular file");
     }
 }

@@ -9,9 +9,15 @@
 //!
 //! - [`scales`]: the W1 and W2 row packings, bit for bit those of spark.cu v7.
 //! - [`record`]: the `MXFP4_S2` record (format 22), its descriptor, transcoding from and to `MXFP4`.
+//! - [`tensor`]: a tensor of format 22 for a loader, which gets no record that has not been checked.
+//! - [`error`]: what is wrong with one that is refused, and where.
 //! - [`budget`]: what the smaller exponent planes save per decode step `[ROOFLINE]`.
 pub mod budget;
+pub mod error;
 pub mod record;
 pub mod scales;
+pub mod tensor;
 
+pub use error::{RecordFault, S2Error};
 pub use record::{expert_decode, to_mxfp4, transcode, validate_desc, verify_record, Layout, PackStats, FORMAT_ID};
+pub use tensor::S2Tensor;

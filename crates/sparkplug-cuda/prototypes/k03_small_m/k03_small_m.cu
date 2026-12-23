@@ -52,6 +52,7 @@ __global__ void __launch_bounds__(1024, 1) k_small_rows(SmallP p) {
   const uint8_t* w = p.l.w + (uint64_t)tile * p.l.stride;
   const uint32_t* x = nullptr; /* the lane's column of the B fragments, tq words into activation row mb */
   uint32_t row0 = 0;
+  const uint64_t l2_policy = spk_l2_policy<SPK_L2HINT_K03>();
   float tot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   for (uint32_t gb = g0; gb < g1 || gb == g0; gb += kFlight) {
     const uint32_t q = gb < g1 ? min(kFlight, g1 - gb) : 0u;
@@ -63,8 +64,8 @@ __global__ void __launch_bounds__(1024, 1) k_small_rows(SmallP p) {
 #pragma unroll
       for (uint32_t j = 0; j < kFlight; j++) {
         if (j < q && (j < rot) == (turn == 1u)) {
-          load_a_raw<W_MXFP8>(aw[j][0], w, 2u * (gb + j), lane, p.l.k);
-          load_a_raw<W_MXFP8>(aw[j][1], w, 2u * (gb + j) + 1u, lane, p.l.k);
+          load_a_raw<W_MXFP8>(aw[j][0], w, 2u * (gb + j), lane, p.l.k, l2_policy);
+          load_a_raw<W_MXFP8>(aw[j][1], w, 2u * (gb + j) + 1u, lane, p.l.k, l2_policy);
           s[j].load(w, G, gb + j, mb);
         }
       }
