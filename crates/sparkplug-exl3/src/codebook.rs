@@ -15,6 +15,19 @@ pub enum Codebook {
 }
 
 impl Codebook {
+    /// The id of the code in the directory of a tensor ([`crate::tensor`]).
+    pub const fn id(self) -> u8 {
+        match self {
+            Codebook::Inst3 => 1,
+            Codebook::Mad1 => 2,
+        }
+    }
+
+    /// The code of an id. 0 is the id of none, so that zeroed bytes describe no record.
+    pub fn from_id(id: u8) -> Option<Self> {
+        [Codebook::Inst3, Codebook::Mad1].into_iter().find(|c| c.id() == id)
+    }
+
     /// The raw value of `state`. The decoder multiplies it by the stored scales and by nothing else.
     #[inline]
     pub fn raw(self, state: u32) -> f32 {
@@ -56,6 +69,25 @@ pub struct CodeTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sparkplug_core::numerics::round_f16;
+
+    #[test]
+    fn ids_name_one_code_each() {
+        assert_eq!((Codebook::from_id(1), Codebook::from_id(2)), (Some(Codebook::Inst3), Some(Codebook::Mad1)));
+        assert!((0..=255).filter_map(Codebook::from_id).all(|c| Codebook::from_id(c.id()) == Some(c)));
+        assert_eq!((0..=255).filter_map(Codebook::from_id).count(), 2);
+    }
+
+    /// The A operand of a tensor-core MMA is FP16, the sum of the two halves is not always.
+    #[test]
+    fn rounding_a_value_to_fp16_is_far_below_the_error_of_the_code() {
+        let raw = Codebook::Inst3.table(16).raw;
+        let rounded: Vec<f32> = raw.iter().map(|&v| round_f16(v)).collect();
+        let inexact = raw.iter().zip(&rounded).filter(|(a, b)| a != b).count() as f64 / raw.len() as f64;
+        assert!((inexact - 0.423).abs() < 5e-4, "{inexact} of the values are not FP16 numbers");
+        let noise = crate::metrics::sqnr_db(&raw, &rounded);
+        assert!((noise - 72.8).abs() < 0.05, "rounding them is noise at {noise} dB; the code itself has 23.3 dB at 4.0 bits");
+    }
 
     #[test]
     fn inst3_halves_are_bounded_fp16_values() {

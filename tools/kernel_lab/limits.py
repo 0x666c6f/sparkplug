@@ -370,12 +370,12 @@ def k05(g, rows, entry_rows=0, gate_once=True, in_flight=True):
 
 # ---- K06, K07, K08: k06_experts.cu, k06_batch.cu -----------------------------------------------------
 
-W25, MXFP4 = 0, 1
+W25, MXFP4, MXFP4_S2 = 0, 1, 2  # what the kernels are called with; the last is format 22, records with packed scales
 LINE_ROWS = {"k06": 32, "k07": 4, "k08": MAX_ENTRIES}
 BATCH_ROWS = 5  # from here on a step's W25 experts of this shape take k06_batch.cu
 BATCH_SHAPE, BATCH_ROUTES = (4096, 768), 8  # the only [n_mid, k_lat] it has; the routes of an expert that share one read
 BATCH_BLOCKS = {1: 4, 2: 1}  # blocks an SM, by stage
-S2_SHAPE = (4096, 768)  # the only [n_mid, k_lat] whose scales k08_s2.cu packs
+S2_SHAPE = (4096, 768)  # the only [n_mid, k_lat] whose packed scales k08_s2.cu reads
 
 
 def expert_parts(fmt, n_mid, k_lat):
@@ -384,7 +384,10 @@ def expert_parts(fmt, n_mid, k_lat):
         code, s1, s2 = n_mid * k_lat // 4, n_mid * (k_lat // 64) * 2, k_lat * (n_mid // 64) * 2
     else:
         code, s1, s2 = n_mid * k_lat // 2, n_mid * (k_lat // 32), k_lat * (n_mid // 32)
-    return (0, code, code + s1, 2 * code + s1), 2 * code + s1 + s2
+    record = 2 * code + s1 + s2
+    if fmt == MXFP4_S2:  # and the packed scales, up to a page
+        record = up(record + 8 * n_mid + 33 * k_lat, 4096)
+    return (0, code, code + s1, 2 * code + s1), record
 
 
 def lines_fit(fmt, n_mid, k_lat):
@@ -443,10 +446,13 @@ def expert_batch(g, rows):
 def experts(g, fmt, rows, line_rows, queue=True, batch=False, packed=False):
     """queue: k_expert_line's blocks take their items from a queue and hold the next one in a word of shared
     memory. Before 2c9914d each block had its items from the start. batch: k06_batch.cu may take the call.
-    packed: MXFP4 experts with S2 planes (--packed-scales), whose kernels k08_s2.cu has for one shape."""
+    packed: MXFP4 experts with S2 planes (--packed-scales), whose kernels k08_s2.cu has for one shape. Records of
+    MXFP4_S2 have them in every shape, and in another one the kernels for MXFP4 read the scales they kept."""
     n_mid, k_lat, routes = g.expert_hidden, g.expert_latent, rows * g.top_k
     if packed and (n_mid, k_lat) != S2_SHAPE:
         raise DoesNotFit(f"K08 S2: experts [{n_mid}, {k_lat}] have no S2 planes")
+    s2 = packed or fmt == MXFP4_S2 and (n_mid, k_lat) == S2_SHAPE
+    general = W25 if fmt == W25 else MXFP4
     maxg = min(g.experts, routes)
     groups = 2 * (maxg + 1)
     out = []
@@ -458,7 +464,8 @@ def experts(g, fmt, rows, line_rows, queue=True, batch=False, packed=False):
             out_rows = 64 if stage == 1 else 16
             share = 3 if stage == 1 and rows > 1 else 1
             starts = 2 if (k // (64 if fmt == W25 else 32)) % 8 else 1
-            kernel = f"k_s2_line<{stage},{share}>" if packed else f"k_expert_line<{fmt},{stage},{share},{starts}>"
+            # W2's kernels are the same for both kinds of packed scales.
+            kernel = f"k_s2_line<{fmt if stage == 1 else MXFP4},{stage},{share}>" if s2 else f"k_expert_line<{general},{stage},{share},{starts}>"
             smem = 4 * (share * (k // 2 + 2 * out_rows) + share + int(queue) + groups)
             held = g.sm_count * max(blocks_per_sm(compiled(kernel)["registers"], 128, smem), 1)
             out.append(launch(kernel, min(routes * (n // out_rows), held), 128, smem))
@@ -472,7 +479,8 @@ def experts(g, fmt, rows, line_rows, queue=True, batch=False, packed=False):
         for stage, subs, tiles in ((1, ceil_div(n_mid, 64), 4), (2, k_lat // 16, 1)):
             worst = (maxg + routes // (8 * nb)) * subs
             smem = 4 * (256 + 4 * 32 * nb * 4 + 8 * nb * 16 * tiles + groups)
-            out.append(launch(f"k_s2_wide<{stage}>" if packed else f"k_expert<{fmt},{stage},{nb}>", min(worst, g.sm_count * 8), 128, smem))
+            kernel = f"k_s2_wide<{fmt if stage == 1 else MXFP4},{stage}>" if s2 else f"k_expert<{general},{stage},{nb}>"
+            out.append(launch(kernel, min(worst, g.sm_count * 8), 128, smem))
     out.append(launch("k_expert_reduce", rows, 256, 4 * (k_lat + 8)))
     return out
 
@@ -486,8 +494,8 @@ def k07(g, rows):
     return experts(g, W25, rows, LINE_ROWS["k07"])
 
 
-def k08(g, rows, queue=True, packed=False):
-    return experts(g, MXFP4, rows, LINE_ROWS["k08"], queue, packed=packed)
+def k08(g, rows, queue=True, packed=False, fmt=MXFP4):
+    return experts(g, fmt, rows, LINE_ROWS["k08"], queue, packed=packed)
 
 
 # ---- K09, K10 ---------------------------------------------------------------------------------------
@@ -793,6 +801,7 @@ STEP = (
         "k06 W25 experts": ("step", lambda g, n, w: k06(g, n * w)),
         "k08 MXFP4 experts": ("entries", lambda g, n, w: k08(g, n)),
         "k08 packed scales": ("entries", lambda g, n, w: k08(g, n, packed=True)),
+        "k08 MXFP4_S2 experts": ("entries", lambda g, n, w: k08(g, n, fmt=MXFP4_S2)),
         "k09 gdp": ("window", lambda g, n, w: k09(g, w, n)),
         "k11 append": ("step", lambda g, n, w: k11_append(g, n * w, entry_rows=_each(n, w))),
         "k11 top-k": ("step", lambda g, n, w: k11_topk(g, n * w, entry_rows=_each(n, w))),

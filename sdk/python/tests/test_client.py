@@ -10,6 +10,7 @@ import threading
 import time
 import unittest
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, List
 
@@ -406,6 +407,26 @@ class Reading(unittest.TestCase):
             self.assertEqual((first.text, len(stub.received)), ("Hello", 1))
             self.assertEqual(repr(second), "RuntimeError('another task waits for the next piece of this stream')")
 
+    def test_only_one_thread_reads_a_stream(self):
+        """At a time, that is: one may go on where another has stopped."""
+        go_on = threading.Event()
+
+        def in_two_parts(connection: Any, received: Any) -> None:
+            connection.sendall(stream(chunk("Hel")))
+            go_on.wait(10)
+            connection.sendall(stream(chunk("lo", "stop"), "[DONE]").partition(b"\r\n\r\n")[2])
+
+        with Stub(in_two_parts) as stub, ThreadPoolExecutor(1) as other:
+            pieces = Client(stub.url, model="m").chat_stream("Hi")
+            self.assertEqual(next(pieces).text, "Hel")
+            reading = other.submit(pieces.read)
+            wait_until(pieces._waiting.locked)
+            with self.assertRaisesRegex(RuntimeError, "^another thread waits for the next piece of this stream$"):
+                next(pieces)
+            go_on.set()
+            self.assertEqual(reading.result(10).text, "Hello")
+            self.assertEqual(list(pieces), [])
+
 
 class Leaving(unittest.TestCase):
     """Closing a stream cancels the request. The server has one slot here, so whoever comes next can only
@@ -527,14 +548,6 @@ class Leaving(unittest.TestCase):
             self.assertRegex((await reading).text, "^a+$")
             return stream
 
-        async def close_it_before_the_answer_begins() -> Any:
-            stream = client.chat_stream("Hi", **LONG)
-            reading = asyncio.create_task(stream.read())
-            await asyncio.sleep(0)  # The task is connecting now.
-            stream.close()
-            self.assertIsNone(await reading)
-            return stream
-
         async def cancel_the_task_that_reads() -> None:
             started = asyncio.Event()
 
@@ -561,8 +574,8 @@ class Leaving(unittest.TestCase):
                 await asyncio.wait_for(client.chat("Hi", **LONG), 0.3)
 
         for leave in (
-            close, leave_a_with_statement, leave_a_loop, close_it_in_another_task, close_it_before_the_answer_begins,
-            cancel_the_task_that_reads, cancel_one_that_waits_for_a_whole_answer, run_out_of_time,
+            close, leave_a_with_statement, leave_a_loop, close_it_in_another_task, cancel_the_task_that_reads,
+            cancel_one_that_waits_for_a_whole_answer, run_out_of_time,
         ):
             with self.subTest(leave.__name__):
                 self.begin()
@@ -600,6 +613,39 @@ class Leaving(unittest.TestCase):
 
         self.assertEqual(asyncio.run(read()), [])
         self.assertEqual(self.count("cancelled"), self.cancelled)
+
+    def test_a_stream_that_is_closed_before_it_connects_asks_for_nothing(self):
+        async def read() -> Any:
+            stream = AsyncClient(self.server.url, model="nemochonk-nano").chat_stream("Hi", **LONG)
+            reading = asyncio.create_task(stream.read())
+            await asyncio.sleep(0)  # The task has begun it now.
+            stream.close()
+            return await reading
+
+        self.assertIsNone(asyncio.run(asyncio.wait_for(read(), 10)))
+        self.assertEqual(self.client.chat("Hi", max_tokens=2, **LONG).text, "aa")  # Its turn would come after the other.
+        self.assertEqual(self.count("cancelled"), self.cancelled)
+
+    def test_a_full_server_is_not_asked_again_for_a_stream_that_is_closed(self):
+        """Whoever reads it waits neither for the end of the pause nor for a place on the server."""
+        running, waiting = self.endless(), self.client.chat_stream("Hi", **LONG)
+        self.addCleanup(waiting.close)
+        wait_until(lambda: self.client.health()["queue_depth"] == 1)
+        rejected = self.count("rejected")
+
+        async def close_it_when_the_server_has_said_no() -> Any:
+            stream = AsyncClient(self.server.url, model="nemochonk-nano").chat_stream("Hi", **LONG)
+            reading = asyncio.create_task(stream.read())
+            while self.count("rejected") == rejected:
+                await asyncio.sleep(0.005)
+            stream.close()
+            return await reading
+
+        self.assertIsNone(asyncio.run(asyncio.wait_for(close_it_when_the_server_has_said_no(), 10)))
+        self.assertEqual((self.client.health()["queue_depth"], self.count("rejected")), (1, rejected + 1))
+        waiting.close()
+        running.close()
+        wait_until(lambda: self.count("cancelled") == self.cancelled + 2)
 
 
 class ThePackage(unittest.TestCase):

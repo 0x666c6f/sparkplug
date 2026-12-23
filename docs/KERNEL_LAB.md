@@ -51,7 +51,7 @@ python3 -IB tools/kernel_lab/report.py --write    # record today's numbers as th
 ```
 
 It compiles every `crates/sparkplug-cuda/kernels/*.cu` with the flags of `build.rs`, to device code only. The
-budget, `tools/kernel_lab/budget.json`, holds six numbers for each kernel, 126 today: registers, stack, spill
+budget, `tools/kernel_lab/budget.json`, holds six numbers for each kernel, 129 today: registers, stack, spill
 stores, spill loads, static shared memory, and the most dynamic shared memory a launcher gives it (from
 `limits.py`). `--check` fails if a number grew, if a kernel is not in the budget, or if a kernel in the budget is
 gone. A number that shrank is reported and passes. Another nvcc than the budget's 13.0.88 is reported too.
@@ -70,7 +70,7 @@ python3 -IB tools/kernel_lab/limits.py --steps 16x1,16x2        # who refuses st
 
 One function per launcher repeats its launch plan: kernel, grid, threads and shared memory, and whether it
 refuses the rows. A `?` marks a kernel that is newer than `budget.json`: the file is where the tool has a kernel's
-static shared memory from. The file is behind today (§4).
+static shared memory from.
 
 ### 1.3 `plan.py`: launches and bytes of a step
 
@@ -361,12 +361,12 @@ Spills, bytes per thread, stores and loads `[MEASURED: nvcc 13.0.88]`. They say 
 | `k_expert_gemm`, W2 and W1 | 188, 76 | 172, 44 | prefill |
 | `k_linear_gemm`, the worst of three | 32 | 24 | prefill |
 | `k_router_gate_rows`, `k_router_gate<1,12>` | 12 | 16 | steps of more than 8 rows, and of 1 |
-| `k_head_screen<3>`, `<4>`, and `<2>` | 16, 8 | 16, 8 | steps of 2 to 4 rows |
 
-K03's `k_linear_u4_batch<4,24>`, for 7 and 8 rows, spills 8 and 12 bytes. The index scan no longer spills (6562d82),
-and the shapes of K13 and K03 that spilled the most are gone (7a314ff, 5b6fe71). The head screen's few bytes are the
-price of 6687771, which keeps a line of parameters in registers and is faster all the same: three rows 1,194 → 1,098
-µs. K13 uses 240 registers a thread for 17–24 rows and 255 for 25–32.
+K03's `k_linear_u4_batch<4,24>`, for 7 and 8 rows, spills 4 and 8 bytes. The index scan no longer spills (6562d82),
+nor does the head screen at 2 to 4 rows (0423966), and the shapes of K13 and K03 that spilled the most are gone
+(7a314ff, 5b6fe71). The head screen's few bytes were the price of 6687771, which keeps a line of parameters in
+registers and was faster all the same: three rows 1,194 → 1,098 µs. K13 uses 240 registers a thread for 17–24 rows
+and 255 for 25–32.
 
 ### 3.7 Steps of 16 streams and of 32 rows
 
@@ -377,7 +377,7 @@ The table combines the Nano launch shapes with `ptxas` output for `sm_121a` in `
 | Kernel | Shared bytes per block | Threads per block | Registers per thread |
 |---|---:|---:|---:|
 | K03 U4, 25–32 rows | up to 75,776 | 256 | 204 |
-| K03 FP16, 25–32 rows, INT4 / MXFP8 | up to 70,656 / 66,560 | 512 | 124 / 109 |
+| K03 FP16, 25–32 rows, INT4 / MXFP8 | up to 70,656 / 66,560 | 512 | 128 / 109 |
 | K11 two-row index scan | 37,920 | 256 | 64 |
 | K13 screen, 25–32 rows | (768 + 8) × 32 × 4 = 99,328 | 256 | 255 |
 | L1 screen, 8 entries, 44,800 tokens | (3,072 + 32) × 8 × 4 = 99,328 | 960 | 64 |

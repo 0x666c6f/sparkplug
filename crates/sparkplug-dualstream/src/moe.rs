@@ -16,12 +16,20 @@
 //! | K03 `latent_up` | `lat_out` | `lat_up` |
 //! | K03 `shared_w1` | `xa` | `shared_h` |
 //! | K03 `shared_w2`, epilogue `+ lat_up` | `shared_h`, `lat_up` | `upd` |
+//! | the same in a dual-stream step: no sum, f32 | `shared_h` | `shared_y` |
+//! | K02 behind such a block | `streams`, `shared_y`, `lat_up` | `streams`, `xa`, `xb` |
 //!
 //! The routed path (K05 … `latent_up`) reads only `xb`, which the block's first K02 writes, so it
-//! can run beside the mixer and the shared expert. `shared_w2` adds `lat_up` in its epilogue, so the
-//! side stream rejoins before it. The reference engine (`spark.cu` v7 `model.cu`) splits the same
-//! way: fork after its `dual_read_rmsnorm`, routed MoE on `gdp_stream_`, join before the block's
-//! write. [`Split::DUAL`] is that split; the other knobs make the mistakes it must not have.
+//! can run beside the mixer and the shared expert. What has to wait for it is whoever adds the two
+//! halves ([`Sum`]). [`Split::DUAL`] is what hybrid.rs emits: the K02 behind the block adds them, so the
+//! whole shared expert runs beside the routed path and the side stream rejoins behind it.
+//! [`Split::EPILOGUE`] is the split ADR-013 §3.1 began with, and the reference engine's (`spark.cu` v7
+//! `model.cu`: fork after its `dual_read_rmsnorm`, routed MoE on `gdp_stream_`, join before the block's
+//! write): `shared_w2` adds `lat_up` in its epilogue, and the side rejoins before it. The other knobs make
+//! the mistakes that neither may have.
+//!
+//! hybrid.rs does not take this model's word for it. It has its own launches checked, by the same
+//! validator, before it forks (`sparkplug_core::backend::lanes`).
 //!
 //! The launches are the device kernels CUDA_KERNELS.md §4.1 counts (a GDP block with a latent MoE
 //! is 14, a DSA block 17); L4 fuses the gate with `latent_down` (a two-job launch) and the reduce
@@ -48,12 +56,20 @@ pub enum Mixer {
 /// Where the side stream rejoins the origin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Join {
-    /// Before `shared_w2`, whose epilogue reads `lat_up`.
     BeforeSharedW2,
-    /// After it: `shared_w2` races `latent_up` on `lat_up`.
     AfterSharedW2,
     /// Never: the capture ends with the side stream unjoined.
     Never,
+}
+
+/// Who adds the routed experts' output, `lat_up`, to the shared expert's: the side has to have
+/// rejoined before that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sum {
+    /// `shared_w2`, in its epilogue.
+    SharedW2,
+    /// The K02 behind the block, from `shared_w2`'s f32 output.
+    NextK02,
 }
 
 /// The buffer the routed path reads.
@@ -69,6 +85,7 @@ pub enum RoutedInput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Split {
     pub join: Join,
+    pub sum: Sum,
     pub routed_input: RoutedInput,
     /// The side stream waits on an event the origin records after the block's first K02.
     pub fork: bool,
@@ -77,8 +94,10 @@ pub struct Split {
 }
 
 impl Split {
-    /// Fork after the first K02, join before `shared_w2`.
-    pub const DUAL: Split = Split { join: Join::BeforeSharedW2, routed_input: RoutedInput::Shortcut, fork: true, l4: false };
+    /// What hybrid.rs emits: fork after the first K02, join after `shared_w2`; the next K02 adds.
+    pub const DUAL: Split = Split { join: Join::AfterSharedW2, sum: Sum::NextK02, routed_input: RoutedInput::Shortcut, fork: true, l4: false };
+    /// The split ADR-013 §3.1 began with: join before `shared_w2`, which adds.
+    pub const EPILOGUE: Split = Split { join: Join::BeforeSharedW2, sum: Sum::SharedW2, ..Split::DUAL };
 }
 
 /// Bytes each launch streams (stored sizes, recipe `w25-int4-mxfp8`).
@@ -218,6 +237,7 @@ pub struct Bufs {
     pub lat_out: ResId,
     pub lat_up: ResId,
     pub shared_h: ResId,
+    pub shared_y: ResId,
     pub ctl: ResId,
 }
 
@@ -253,6 +273,7 @@ impl Bufs {
             lat_out: p.resource("lat_out", m * d.latent as u64 * bf16),
             lat_up: p.resource("lat_up", m * dm * bf16),
             shared_h: p.resource("shared_h", m * d.hidden as u64 * bf16),
+            shared_y: p.resource("shared_y", m * dm * f32b),
             ctl: p.resource("ctl", SpkStepCtl::BYTES as u64),
         }
     }
@@ -378,13 +399,29 @@ pub fn blocks(d: &Dims, mixers: &[Mixer], split: Option<Split>) -> Blocks {
     let mut p = Program::new();
     let b = Bufs::new(&mut p, d);
     let side = split.map(|_| p.stream());
+    let sum = split.map_or(Sum::SharedW2, |s| s.sum);
     let mut out = vec![];
-    for &m in mixers {
-        let k02 = |p: &mut Program, name: &str, shortcut: bool| {
-            let n = Node::new(name, "K02").updates(p.all(b.streams)).reads(p.all(b.upd)).writes(p.all(b.xa));
-            p.launch(ORIGIN, timed(if shortcut { n.writes(p.all(b.xb)) } else { n }, 0))
+    // K02: what the sublayer before it computed goes into `streams`, and `xa` (and `xb`) are read off them.
+    let k02 = |p: &mut Program, name: &str, update: &[ResId], shortcut: bool| {
+        let n = Node::new(name, "K02").updates(p.all(b.streams)).writes(p.all(b.xa));
+        let n = update.iter().fold(n, |n, u| n.reads(p.all(*u)));
+        p.launch(ORIGIN, timed(if shortcut { n.writes(p.all(b.xb)) } else { n }, 0))
+    };
+    let shared_w1 = |p: &mut Program| {
+        let n = Node::new("moe.shared.w1", "K03").reads(p.all(b.xa)).writes(p.all(b.shared_h));
+        p.launch(ORIGIN, timed(n, d.bytes.shared_w1))
+    };
+    let shared_w2 = |p: &mut Program| {
+        let n = match sum {
+            Sum::SharedW2 => Node::new("moe.shared.w2 + lat_up", "K03").reads(p.all(b.shared_h)).reads(p.all(b.lat_up)).writes(p.all(b.upd)),
+            Sum::NextK02 => Node::new("moe.shared.w2", "K03").reads(p.all(b.shared_h)).writes(p.all(b.shared_y)),
         };
-        let mixer_read = k02(&mut p, "mixer read ‖ shortcut read", true);
+        p.launch(ORIGIN, timed(n, d.bytes.shared_w2))
+    };
+    for (i, &m) in mixers.iter().enumerate() {
+        let halves = [b.shared_y, b.lat_up];
+        let before: &[ResId] = if i > 0 && sum == Sum::NextK02 { &halves } else { &[b.upd] };
+        let mixer_read = k02(&mut p, "mixer read ‖ shortcut read", before, true);
         let launches = match (split, side) {
             (Some(sp), Some(s)) => {
                 if sp.fork {
@@ -396,26 +433,23 @@ pub fn blocks(d: &Dims, mixers: &[Mixer], split: Option<Split>) -> Blocks {
                 };
                 let r = routed(&mut p, s, d, &b, x, sp.l4);
                 mixer(&mut p, d, &b, m);
-                let ffn_read = k02(&mut p, "ffn read", false);
-                let shared_w1 = p.launch(ORIGIN, timed(Node::new("moe.shared.w1", "K03").reads(p.all(b.xa)).writes(p.all(b.shared_h)), d.bytes.shared_w1));
+                let ffn_read = k02(&mut p, "ffn read", &[b.upd], false);
+                let w1 = shared_w1(&mut p);
                 if sp.join == Join::BeforeSharedW2 {
                     p.edge(s, ORIGIN);
                 }
-                let w2 = Node::new("moe.shared.w2 + lat_up", "K03").reads(p.all(b.shared_h)).reads(p.all(b.lat_up)).writes(p.all(b.upd));
-                let shared_w2 = p.launch(ORIGIN, timed(w2, d.bytes.shared_w2));
+                let w2 = shared_w2(&mut p);
                 if sp.join == Join::AfterSharedW2 {
                     p.edge(s, ORIGIN);
                 }
-                launches(mixer_read, ffn_read, r, shared_w1, shared_w2)
+                launches(mixer_read, ffn_read, r, w1, w2)
             }
             _ => {
                 mixer(&mut p, d, &b, m);
-                let ffn_read = k02(&mut p, "ffn read", false);
+                let ffn_read = k02(&mut p, "ffn read", &[b.upd], false);
                 let r = routed(&mut p, ORIGIN, d, &b, b.xb, false);
-                let shared_w1 = p.launch(ORIGIN, timed(Node::new("moe.shared.w1", "K03").reads(p.all(b.xa)).writes(p.all(b.shared_h)), d.bytes.shared_w1));
-                let w2 = Node::new("moe.shared.w2 + lat_up", "K03").reads(p.all(b.shared_h)).reads(p.all(b.lat_up)).writes(p.all(b.upd));
-                let shared_w2 = p.launch(ORIGIN, timed(w2, d.bytes.shared_w2));
-                launches(mixer_read, ffn_read, r, shared_w1, shared_w2)
+                let w1 = shared_w1(&mut p);
+                launches(mixer_read, ffn_read, r, w1, shared_w2(&mut p))
             }
         };
         out.push(launches);
@@ -443,21 +477,29 @@ mod tests {
         let one = blocks(&d, &BOTH, None);
         let r = validate(&one.program);
         assert!(r.ok() && r.cross_edges == 0 && r.warnings.is_empty(), "{r:?}");
-        for l4 in [false, true] {
-            let two = blocks(&d, &BOTH, Some(Split { l4, ..Split::DUAL }));
+        for (split, l4) in [(Split::DUAL, false), (Split::DUAL, true), (Split::EPILOGUE, false), (Split::EPILOGUE, true)] {
+            let two = blocks(&d, &BOTH, Some(Split { l4, ..split }));
             let r = validate(&two.program);
             assert!(r.ok(), "{r:?}\n{}", two.program);
             // A fork and a join per block.
             assert_eq!(r.cross_edges, 2 * BOTH.len());
+            let mut after_a_wait = 0;
             for (i, bl) in two.blocks.iter().enumerate() {
                 // The router follows the fork; from the second block on it also follows the previous
-                // block's last side launch. `shared_w2` follows the join and `shared_w1`.
-                assert!(r.warnings.contains(&Warning::PdlAfterWait { node: bl.router }));
-                assert_eq!(r.warnings.contains(&Warning::MixedInEdges { node: bl.router }), i > 0);
-                assert!(r.warnings.contains(&Warning::PdlAfterWait { node: bl.shared_w2 }));
-                assert!(r.warnings.contains(&Warning::MixedInEdges { node: bl.shared_w2 }));
+                // block's last side launch. Whoever adds the two halves follows the join, and the origin's
+                // launch before it: `shared_w2`, or the next block's K02.
+                let adds = match split.sum {
+                    Sum::SharedW2 => Some(bl.shared_w2),
+                    Sum::NextK02 => two.blocks.get(i + 1).map(|next| next.mixer_read),
+                };
+                for (node, mixed) in [(Some(bl.router), i > 0), (adds, true)] {
+                    let Some(node) = node else { continue };
+                    assert!(r.warnings.contains(&Warning::PdlAfterWait { node }));
+                    assert_eq!(r.warnings.contains(&Warning::MixedInEdges { node }), mixed);
+                    after_a_wait += 1 + mixed as usize;
+                }
             }
-            assert_eq!(r.warnings.len(), 4 * BOTH.len() - 1);
+            assert_eq!(r.warnings.len(), after_a_wait);
             // L4 takes two launches per block off the side stream.
             assert_eq!(two.program.nodes.len(), one.program.nodes.len() - if l4 { 2 * BOTH.len() } else { 0 });
         }
@@ -466,34 +508,40 @@ mod tests {
     #[test]
     fn each_misplaced_edge_is_caught() {
         let d = Dims::nemochonk_nano(3);
-        // Joined after shared_w2: its epilogue reads lat_up while latent_up writes it.
-        let late = blocks(&d, &BOTH, Some(Split { join: Join::AfterSharedW2, ..Split::DUAL }));
+        // Joined after shared_w2 when its epilogue adds: it reads lat_up while latent_up writes it.
+        let late = blocks(&d, &BOTH, Some(Split { join: Join::AfterSharedW2, ..Split::EPILOGUE }));
         let r = validate(&late.program);
         for bl in &late.blocks {
             let at = hazard(&r, HazardKind::Raw, bl.latent_up, bl.shared_w2).expect("lat_up race");
             assert_eq!(at, late.program.all(late.bufs.lat_up));
         }
-        // The routed path fed from xa: the FFN read rewrites it under the router and latent_down.
-        let xa = blocks(&d, &BOTH, Some(Split { routed_input: RoutedInput::FfnRead, ..Split::DUAL }));
-        let r = validate(&xa.program);
-        for bl in &xa.blocks {
-            assert_eq!(hazard(&r, HazardKind::War, bl.router, bl.ffn_read), Some(xa.program.all(xa.bufs.xa)));
-            assert!(hazard(&r, HazardKind::War, bl.latent_down, bl.ffn_read).is_some());
+        // When the next K02 adds, a join before shared_w2 only comes early.
+        assert!(validate(&blocks(&d, &BOTH, Some(Split { join: Join::BeforeSharedW2, ..Split::DUAL })).program).ok());
+        for split in [Split::DUAL, Split::EPILOGUE] {
+            // The routed path fed from xa: the FFN read rewrites it under the router and latent_down.
+            let xa = blocks(&d, &BOTH, Some(Split { routed_input: RoutedInput::FfnRead, ..split }));
+            let r = validate(&xa.program);
+            for bl in &xa.blocks {
+                assert_eq!(hazard(&r, HazardKind::War, bl.router, bl.ffn_read), Some(xa.program.all(xa.bufs.xa)));
+                assert!(hazard(&r, HazardKind::War, bl.latent_down, bl.ffn_read).is_some());
+            }
+            // No fork: the side stream's work is outside the capture, its record binds nothing.
+            let unforked = blocks(&d, &BOTH, Some(Split { fork: false, ..split }));
+            let r = validate(&unforked.program);
+            let s = unforked.side.unwrap();
+            assert!(r.violations.iter().any(|v| matches!(v, Violation::Uncaptured { stream, .. } if *stream == s)));
+            assert!(r.violations.iter().any(|v| matches!(v, Violation::WaitBeforeRecord { stream: ORIGIN, .. })));
+            // No join: unjoined at the end, the next block's K02 rewrites xb under the router, and who adds
+            // lat_up reads it while latent_up writes it.
+            let open = blocks(&d, &BOTH, Some(Split { join: Join::Never, ..split }));
+            let r = validate(&open.program);
+            assert!(r.violations.contains(&Violation::Unjoined { stream: open.side.unwrap() }));
+            for w in open.blocks.windows(2) {
+                assert_eq!(hazard(&r, HazardKind::War, w[0].router, w[1].mixer_read), Some(open.program.all(open.bufs.xb)));
+                let adds = if split.sum == Sum::NextK02 { w[1].mixer_read } else { w[0].shared_w2 };
+                assert_eq!(hazard(&r, HazardKind::Raw, w[0].latent_up, adds), Some(open.program.all(open.bufs.lat_up)));
+            }
         }
-        // No fork: the side stream's work is outside the capture, its record binds nothing.
-        let unforked = blocks(&d, &BOTH, Some(Split { fork: false, ..Split::DUAL }));
-        let r = validate(&unforked.program);
-        let s = unforked.side.unwrap();
-        assert!(r.violations.iter().any(|v| matches!(v, Violation::Uncaptured { stream, .. } if *stream == s)));
-        assert!(r.violations.iter().any(|v| matches!(v, Violation::WaitBeforeRecord { stream: ORIGIN, .. })));
-        // No join: unjoined at the end, and the next block's K02 rewrites xb under the router.
-        let open = blocks(&d, &BOTH, Some(Split { join: Join::Never, ..Split::DUAL }));
-        let r = validate(&open.program);
-        assert!(r.violations.contains(&Violation::Unjoined { stream: open.side.unwrap() }));
-        for w in open.blocks.windows(2) {
-            assert_eq!(hazard(&r, HazardKind::War, w[0].router, w[1].mixer_read), Some(open.program.all(open.bufs.xb)));
-        }
-        assert!(hazard(&r, HazardKind::Raw, open.blocks[0].latent_up, open.blocks[0].shared_w2).is_some());
     }
 
     #[test]
@@ -524,27 +572,35 @@ mod tests {
         // Event edges at half the M1 eager fork/join pair (5.5 µs) [MEASURED, eager]; a PDL edge lost
         // costs a launch gap [ESTIMATE].
         let m = TimeModel { gb_s: MEASURED_GB_S, edge_us: 2.75, pdl_us: LAUNCH_US };
-        // (mixer, bytes, one stream µs, longest path µs, floor µs) — the 20 GDP and 8 DSA MoE blocks.
-        let pins = [(Mixer::Gdp, 101_141_729u64, 484.519, 275.370, 434.085), (Mixer::Dsa, 95_802_725, 468.290, 275.370, 411.170)];
+        // (mixer, bytes, one stream µs, floor µs) — the 20 GDP and 8 DSA MoE blocks — and the longest path (µs)
+        // when shared_w2 adds, then when the next K02 does.
+        let pins = [(Mixer::Gdp, 101_141_729u64, 484.519, 434.085, [275.370, 256.979]), (Mixer::Dsa, 95_802_725, 468.290, 411.170, [275.370, 240.751])];
         let mut step_gain = 0.0;
-        for (mx, bytes, one_us, path_us, floor_us) in pins {
+        for (mx, bytes, one_us, floor_us, path_us) in pins {
             let one = blocks(&d, &[mx], None);
             // The device kernels of CUDA_KERNELS.md §4.1: mixer (with its K02) + latent MoE.
             assert_eq!(one.program.nodes.len(), if mx == Mixer::Gdp { 4 + 10 } else { 7 + 10 });
-            let two = blocks(&d, &[mx], Some(Split::DUAL));
-            let (e1, e2) = (estimate(&one.program, &m), estimate(&two.program, &m));
+            let e1 = estimate(&one.program, &m);
             let b: u64 = one.program.nodes.iter().map(|n| n.bytes).sum();
-            assert_eq!((b, two.program.nodes.iter().map(|n| n.bytes).sum::<u64>()), (bytes, bytes));
+            assert_eq!(b, bytes);
             // One stream is the step model: bytes ÷ 225 GB/s + 2.5 µs a launch.
             assert!((e1.serial_us - (b as f64 / 225e3 + one.program.nodes.len() as f64 * LAUNCH_US)).abs() < 1e-6);
             assert!((e1.us - one_us).abs() < 1e-3 && e1.us == e1.serial_us, "{e1:?}");
-            // Two streams: the longest path is far below what the bytes need at 233 GB/s.
-            assert!((e2.critical_us - path_us).abs() < 1e-3 && (e2.floor_us - floor_us).abs() < 1e-3, "{e2:?}");
-            assert_eq!(e2.us, e2.floor_us);
-            // What is left to gain: the launch gaps and 225 → 233 GB/s, nothing more.
-            let gain = e1.us - e2.us;
-            assert!((gain - (b as f64 * (1.0 / 225e3 - 1.0 / 233e3) + one.program.nodes.len() as f64 * LAUNCH_US)).abs() < 1e-6);
-            step_gain += gain * if mx == Mixer::Gdp { 20.0 } else { 8.0 };
+            for (split, path_us) in [Split::EPILOGUE, Split::DUAL].into_iter().zip(path_us) {
+                let two = blocks(&d, &[mx], Some(split));
+                let e2 = estimate(&two.program, &m);
+                assert_eq!(two.program.nodes.iter().map(|n| n.bytes).sum::<u64>(), bytes);
+                // Two streams: the longest path is far below what the bytes need at 233 GB/s.
+                assert!((e2.critical_us - path_us).abs() < 1e-3 && (e2.floor_us - floor_us).abs() < 1e-3, "{mx:?} {split:?}: {e2:?}");
+                assert_eq!(e2.us, e2.floor_us);
+                // What is left to gain: the launch gaps and 225 → 233 GB/s, nothing more. So the longest path
+                // that the later join saves is not in it.
+                let gain = e1.us - e2.us;
+                assert!((gain - (b as f64 * (1.0 / 225e3 - 1.0 / 233e3) + one.program.nodes.len() as f64 * LAUNCH_US)).abs() < 1e-6);
+                if split == Split::DUAL {
+                    step_gain += gain * if mx == Mixer::Gdp { 20.0 } else { 8.0 };
+                }
+            }
         }
         // At most 1.47 ms of the 19.31 ms K = 2 design step [ROOFLINE].
         assert!((step_gain / 1e3 - 1.466).abs() < 1e-3, "{step_gain}");

@@ -573,6 +573,126 @@ fn k06_w25_single_route_matches_a_hand_decoded_expert() {
     assert!(b.mem().bf16(out, 64).unwrap().iter().all(|&v| (v - 1.0).abs() < 1e-2));
 }
 
+/// K08's experts for the tests below: three of [4096, 64], as records of `MXFP4` and of `MXFP4_S2`. Of the rows of
+/// either matrix every fourth is a far one, and the scales are small enough for sums that no clamp levels.
+fn k08_experts() -> (crate::layouts::ExpertGeom, Vec<u8>, Vec<u8>) {
+    let g = crate::layouts::ExpertGeom { n_mid: 4096, k_lat: 64 };
+    let far = |r: usize| r % 4 == 1;
+    let (mut mxfp4, mut s2) = (Vec::new(), Vec::new());
+    for expert in 0..3usize {
+        let codes = |seed: usize| (0..4096 * 64 / 2).map(move |i| ((i + (expert << 20) + seed).wrapping_mul(0x9E37_79B9) >> 13) as u8);
+        let plane = |rows: usize, blocks: usize, least: usize| {
+            (0..rows * blocks).map(move |i| (least + (i / blocks + expert) % 3 + if far(i / blocks) { 7 * (i % 2) } else { (i % blocks) % 4 }) as u8)
+        };
+        let record: Vec<u8> = codes(1).chain(plane(4096, 2, 121)).chain(codes(2)).chain(plane(64, 128, 119)).collect();
+        s2.extend(crate::layouts::mxfp4_s2_record(g, &record));
+        mxfp4.extend(record);
+    }
+    (g, mxfp4, s2)
+}
+
+/// A K08 call for `experts` over two rows, two routes each: expert 2 serves both rows, expert 0 one.
+fn k08_call(b: &mut ReferenceBackend, experts: SpkWeight) -> SpkExpertArgs {
+    let lay = GroupsLayout::new(3, 2, 2);
+    let groups = buf(b, lay.bytes());
+    let m = b.mem_mut();
+    m.put_i32(groups, &[2]).unwrap();
+    m.put_i32(groups + lay.expert_off(), &[2, 0]).unwrap();
+    m.put_i32(groups + lay.count_off(), &[2, 1]).unwrap();
+    m.put_i32(groups + lay.token_off(), &[0, 1, 0]).unwrap();
+    m.put_i32(groups + lay.slot_off(), &[1, 0, 0]).unwrap();
+    m.put_f32(groups + lay.weight_off(), &[0.375, 0.75, 0.625]).unwrap();
+    let a = buf(b, 2 * 64 * 2);
+    let x: Vec<f32> = (0..2 * 64).map(|i| ((i * 37 % 61) as f32 - 30.0) / 64.0).collect();
+    b.write(a, &f32_to_f16_bytes(&x)).unwrap();
+    let latent_norm_weight = bf16_buf(b, &(0..64).map(|i| 0.5 + i as f32 / 64.0).collect::<Vec<_>>());
+    let (h, y, out) = (buf(b, 4 * 4096 * 2), buf(b, 4 * 64 * 4), buf(b, 2 * 64 * 2));
+    SpkExpertArgs { experts, a, groups, h, y, out, latent_norm_weight, eps: 1e-5, clamp: 16.0, rows: 2, top_k: 2, ..Default::default() }
+}
+
+/// `h`, `y` and `out` of a K08 call, or why there are none.
+fn k08_run(b: &mut ReferenceBackend, a: &SpkExpertArgs) -> Result<[Vec<u8>; 3], String> {
+    for (at, bytes) in [(a.h, 4 * 4096 * 2), (a.y, 4 * 64 * 4), (a.out, 2 * 64 * 2)] {
+        b.write(at, &vec![0xA5; bytes]).unwrap();
+    }
+    b.launch(&KernelCall::Mxfp4Moe(a)).map_err(|e| e.to_string())?;
+    let m = b.mem();
+    Ok([m.read(a.h, 4 * 4096 * 2).unwrap(), m.read(a.y, 4 * 64 * 4).unwrap(), m.read(a.out, 2 * 64 * 2).unwrap()])
+}
+
+fn k08_weight(b: &mut ReferenceBackend, format: TensorFormat) -> SpkWeight {
+    let (g, mxfp4, s2) = k08_experts();
+    let (sub_offsets, stride) = g.mxfp4_sub_offsets();
+    let (bytes, stride_bytes, aux) = match format {
+        TensorFormat::Mxfp4S2 => (s2, g.mxfp4_s2_offsets().record, g.mxfp4_s2_offsets().words),
+        _ => (mxfp4, stride, 0),
+    };
+    let dev = buf(b, bytes.len() as u64);
+    b.write(dev, &bytes).unwrap();
+    SpkWeight { dev, bytes: bytes.len() as u64, format: format as u32, n: 4096, k: 64, group: 32, stride_bytes, sub_offsets, aux, ..Default::default() }
+}
+
+/// ADR-013 §8.5: the scales come from the S2 region of a record, and every bit of the call is the one that the
+/// `MXFP4` tensor gives.
+#[test]
+fn k08_with_format_22_is_k08_with_format_19_bit_for_bit() {
+    let mut b = ReferenceBackend::new();
+    let old = k08_weight(&mut b, TensorFormat::Mxfp4);
+    let a = k08_call(&mut b, old);
+    let want = k08_run(&mut b, &a).unwrap();
+    assert!(b.mem().f32s(a.y, 64).unwrap().iter().any(|&v| v != 0.0) && want[2].iter().any(|&v| v != 0), "the call computes something");
+
+    let new = k08_weight(&mut b, TensorFormat::Mxfp4S2);
+    let a = SpkExpertArgs { experts: new, ..a };
+    assert!(k08_run(&mut b, &a).unwrap() == want);
+
+    // The packed rows' own exponents are not read: with others there, the call is the same.
+    let plane = |at: u64, rows: u64, blocks: u64| {
+        (0..3 * rows).filter(move |i| i % rows % 4 != 1).map(move |i| (i / rows * new.stride_bytes + at + i % rows * blocks, blocks))
+    };
+    for (at, blocks) in plane(new.sub_offsets[1], 4096, 2).chain(plane(new.sub_offsets[3], 64, 128)) {
+        b.write(new.dev + at, &vec![0x42; blocks as usize]).unwrap();
+    }
+    assert!(k08_run(&mut b, &a).unwrap() == want);
+
+    // The far rows' are: row 5 of W1 of expert 2, which serves both rows of the call.
+    b.write(new.dev + 2 * new.stride_bytes + new.sub_offsets[1] + 5 * 2, &[0x42, 0x42]).unwrap();
+    assert!(k08_run(&mut b, &a).unwrap() != want);
+}
+
+/// A descriptor that is not format 22's is refused by what is wrong with it; so is format 22 where only another
+/// format can be.
+#[test]
+fn k08_refuses_a_tensor_of_format_22_that_is_not_laid_out_as_one() {
+    let mut b = ReferenceBackend::new();
+    let good = k08_weight(&mut b, TensorFormat::Mxfp4S2);
+    let a = k08_call(&mut b, good);
+    k08_run(&mut b, &a).unwrap();
+    let words = good.aux;
+    let cases = [
+        (SpkWeight { aux: 0, ..good }, "S2 region of a record is at"),
+        (SpkWeight { aux: words + 128, ..good }, "S2 region of a record is at"),
+        // The device address of planes made at load, which is what `aux` is for format 19.
+        (SpkWeight { aux: good.dev + words, ..good }, "S2 region of a record is at"),
+        (SpkWeight { stride_bytes: words, bytes: 3 * words, ..good }, "record size does not match"),
+        (SpkWeight { stride_bytes: good.stride_bytes - 4096, bytes: 3 * (good.stride_bytes - 4096), ..good }, "record size does not match"),
+        (SpkWeight { bytes: good.bytes - 4096, ..good }, "record size does not match"),
+        (SpkWeight { k: 32, ..good }, "S2 region of a record is at"),
+        (SpkWeight { format: TensorFormat::Mxfp4 as u32, ..good }, "MXFP4 experts with S2 planes"),
+        (SpkWeight { format: TensorFormat::Mxfp4 as u32, aux: 0, ..good }, "record size does not match"),
+        (SpkWeight { format: TensorFormat::W25Q2 as u32, ..good }, "given format 18"),
+        (SpkWeight { format: 22 + (1 << 16), ..good }, "given format 65558"),
+    ];
+    for (experts, why) in cases {
+        let e = k08_run(&mut b, &SpkExpertArgs { experts, ..a }).unwrap_err();
+        assert!(e.contains(why), "{experts:?}: {e}");
+    }
+    for call in [KernelCall::W25Decode(&a), KernelCall::W25Prefill(&a)] {
+        let e = b.launch(&call).unwrap_err().to_string();
+        assert!(e.contains("given format 22"), "{}: {e}", call.family());
+    }
+}
+
 /// Only K07 has a ring for the hidden activations; K06 and K08 write a slot of `h` for every route.
 #[test]
 fn k06_and_k08_refuse_a_call_whose_h_has_too_few_slots() {

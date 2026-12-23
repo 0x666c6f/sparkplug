@@ -77,8 +77,10 @@ pub struct Fabric {
     world: usize,
     channels: usize,
     boxes: Vec<Mailbox>,
-    abort: AtomicBool,
+    /// One in the memory of every rank.
+    abort: Vec<AtomicBool>,
     dead: Vec<AtomicBool>,
+    severed: AtomicBool,
     epoch: Instant,
     link: Link,
     puts: AtomicU64,
@@ -89,6 +91,7 @@ impl Fabric {
     /// A fabric of `world` ranks; every ordered pair of ranks gets `channels` mailboxes of `capacity` values.
     pub fn new(world: usize, channels: usize, capacity: usize, link: Link) -> Arc<Self> {
         assert!(world >= 1 && channels >= 1);
+        let flags = || (0..world).map(|_| AtomicBool::new(false)).collect();
         let mailbox = || Mailbox {
             seq: AtomicU64::new(0),
             visible_at_ns: AtomicU64::new(0),
@@ -99,8 +102,9 @@ impl Fabric {
             world,
             channels,
             boxes: (0..world * world * channels).map(|_| mailbox()).collect(),
-            abort: AtomicBool::new(false),
-            dead: (0..world).map(|_| AtomicBool::new(false)).collect(),
+            abort: flags(),
+            dead: flags(),
+            severed: AtomicBool::new(false),
             epoch: Instant::now(),
             link,
             puts: AtomicU64::new(0),
@@ -114,9 +118,16 @@ impl Fabric {
         MockEndpoint { fabric: Arc::clone(self), rank }
     }
 
-    /// From now on nothing rank `rank` puts arrives: its link is down or its process is gone.
+    /// From now on nothing of rank `rank` arrives, an abort neither: its link is down or its process is gone.
     pub fn kill(&self, rank: usize) {
         self.dead[rank].store(true, Ordering::Release);
+    }
+
+    /// Cuts the link, and every rank knows, as after `TcpTransport::sever`: puts fail, a wait for what
+    /// has not arrived ends with [`TpError::Unavailable`], and what arrived stays readable. An abort
+    /// stays with the rank that raises it.
+    pub fn sever(&self) {
+        self.severed.store(true, Ordering::Release);
     }
 
     /// Messages delivered so far.
@@ -139,6 +150,10 @@ impl Fabric {
     fn now_ns(&self) -> u64 {
         self.epoch.elapsed().as_nanos() as u64
     }
+
+    fn cut(&self) -> TpError {
+        TpError::Unavailable("the link is cut".into())
+    }
 }
 
 /// One rank's view of a [`Fabric`].
@@ -159,7 +174,7 @@ impl Transport for MockEndpoint {
 
     fn put(&self, dst: usize, channel: usize, seq: u64, payload: &[f32]) -> Result<(), TpError> {
         let f = &self.fabric;
-        if f.abort.load(Ordering::Acquire) {
+        if self.is_aborted() {
             return Err(TpError::Aborted);
         }
         let mailbox = f.mailbox(dst, self.rank, channel)?;
@@ -168,6 +183,9 @@ impl Transport for MockEndpoint {
         }
         if seq == 0 || seq <= mailbox.seq.load(Ordering::Relaxed) {
             return Err(TpError::Protocol(format!("sequence {seq} does not advance channel {channel} to rank {dst}")));
+        }
+        if f.severed.load(Ordering::Acquire) {
+            return Err(f.cut());
         }
         if f.dead[self.rank].load(Ordering::Acquire) {
             // The sender cannot tell: the write was posted and went nowhere.
@@ -191,15 +209,20 @@ impl Transport for MockEndpoint {
         let start = Instant::now();
         let mut spins = 0u32;
         loop {
-            if f.abort.load(Ordering::Acquire) {
+            if self.is_aborted() {
                 return Err(TpError::Aborted);
             }
+            // Before the flag: what was put before the cut is there after it.
+            let severed = f.severed.load(Ordering::Acquire);
             let seen = mailbox.seq.load(Ordering::Acquire);
             if seen > seq {
                 return Err(TpError::Protocol(format!("channel {channel} from rank {src} is at {seen}, past {seq}")));
             }
             if seen == seq && f.now_ns() >= mailbox.visible_at_ns.load(Ordering::Relaxed) {
                 break;
+            }
+            if severed && seen < seq {
+                return Err(f.cut());
             }
             let waited = start.elapsed();
             if waited >= timeout {
@@ -240,11 +263,17 @@ impl Transport for MockEndpoint {
     }
 
     fn abort(&self) {
-        self.fabric.abort.store(true, Ordering::Release);
+        let f = &self.fabric;
+        let arrives = !f.severed.load(Ordering::Acquire) && !f.dead[self.rank].load(Ordering::Acquire);
+        for (rank, flag) in f.abort.iter().enumerate() {
+            if rank == self.rank || arrives {
+                flag.store(true, Ordering::Release);
+            }
+        }
     }
 
     fn is_aborted(&self) -> bool {
-        self.fabric.abort.load(Ordering::Acquire)
+        self.fabric.abort[self.rank].load(Ordering::Acquire)
     }
 }
 
@@ -327,5 +356,30 @@ mod tests {
         let mut out = [0f32; 1];
         assert!(matches!(b.get(0, 0, 1, &mut out, Duration::from_millis(10)), Err(TpError::Timeout { .. })));
         assert_eq!(fabric.puts(), 0);
+        a.abort();
+        assert_eq!((a.is_aborted(), b.is_aborted()), (true, false), "nor an abort");
+        b.abort();
+        assert!(b.is_aborted());
+    }
+
+    #[test]
+    fn a_severed_link_ends_every_wait_but_for_what_had_been_put() {
+        let fabric = Fabric::new(2, 2, 1, Link { latency: Duration::from_millis(20) });
+        let (a, b) = (fabric.endpoint(0), fabric.endpoint(1));
+        a.put(1, 0, 1, &[7.0]).unwrap();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| a.get(1, 0, 1, &mut [0.0], WAIT));
+            fabric.sever();
+            assert!(matches!(waiter.join().unwrap(), Err(TpError::Unavailable(_))));
+        });
+        assert!(matches!(a.put(1, 1, 1, &[1.0]), Err(TpError::Unavailable(_))));
+        assert!(matches!(b.get(0, 1, 1, &mut [0.0], WAIT), Err(TpError::Unavailable(_))));
+        // On its way when the link was cut, and still in time.
+        let mut out = [0f32; 1];
+        b.get(0, 0, 1, &mut out, WAIT).unwrap();
+        assert_eq!(out, [7.0]);
+        assert_eq!(b.peek(0, 0, &mut Vec::new()), Some(1));
+        a.abort();
+        assert_eq!((a.is_aborted(), b.is_aborted()), (true, false));
     }
 }

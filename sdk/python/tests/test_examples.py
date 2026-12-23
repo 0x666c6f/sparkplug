@@ -102,8 +102,7 @@ class Examples(unittest.TestCase):
             ["Sure: ", '{"name": "Ada', ' Lovelace"', ', "born": ', "in ", "1815}"],
         ]:
             done, _ = self.run_example("json_output.py", "Ada Lovelace was born in London in 1815.", model=scripted_model(says))
-            self.assertEqual(done.returncode, 0, done.stderr)
-            self.assertRegex(done.stdout, r"(?s)^.*, born in -?\d+\n$" if says[0] == "Sure: " else "^Ada Lovelace, born in 1815\n$")
+            self.assertEqual((done.returncode, done.stdout), (0, "Ada Lovelace, born in 1815\n"), done.stderr)
 
 
 if __name__ == "__main__":

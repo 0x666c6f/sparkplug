@@ -170,9 +170,10 @@ ADR-013 put the table into a new weight format, 22, and rejected deriving it at 
   which the loader has checked before.
 - **Beside format 22.** The crate `sparkplug-mxfp4s2` is the ADR's CPU half: it writes and checks records of format 22,
   and the reader of EAGLE-3 drafters uses it. `--packed-scales` needs nothing of it. Only tensors of format `MXFP4`
-  are packed. The kernels here do not read format 22, whose far W1 rows
-  have zero in the word's low half and their exponents in W1's scale plane. If P5 passes, the ADR's decision 3, format
-  22 for every MXFP4 tensor, is no longer needed for K08.
+  are packed. A record of format 22 is an MXFP4 record with the same table behind it, 61,440 B more in the file and in
+  memory, and K08 reads it with the same kernels (§2.3): `aux` is then the table's place in a record. It still has W1's
+  scale plane, so its far W1 rows are read from there, and their words have zero in the low half. If P5 passes, the
+  ADR's decision 3, format 22 for every MXFP4 tensor, is no longer needed for K08.
 - **Dropping W1's and W2's scale planes from the records** would free 138,496 B an expert, 1.85 GiB over 28 layers.
   That needs another record layout in memory and therefore a loader that copies parts of records. Not built; worth it
   only if §6 shows that nearly all rows are packed.
@@ -184,9 +185,11 @@ installed.
 
 ### 2.3 The kernels (`kernels/k08_s2.cu`)
 
-- `k_s2_line<STAGE, EP>`, up to eight rows: `k_expert_line` with other scale loads. A warp held three (W1) or four
-  (W2) lines of scales; now it holds one.
-- `k_s2_wide<STAGE>`, more rows and prefill: `k_expert<MXFP4, STAGE, 4>` with other scale loads.
+- `k_s2_line<FMT, STAGE, EP>`, a step's rows (up to 16): `k_expert_line` with other scale loads. A warp held three (W1)
+  or four (W2) lines of scales; now it holds one.
+- `k_s2_wide<FMT, STAGE>`, more rows and prefill: `k_expert<MXFP4, STAGE, 4>` with other scale loads.
+- `FMT` says where W1's far rows are: 1, in the plane's own list (§2.2); 2, in the scale plane of a record of format 22.
+  W2's far rows are in its scale plane either way, so W2 has one kernel of each, with `FMT` 1.
 - `k_s2_pack` and `k_s2_check`, one block an expert.
 
 The MMAs, the sums and their order are those of the kernels they stand for. That matters: the line kernel and
@@ -218,8 +221,8 @@ tables of this document and checks them against it.
 - **Recipe `mxfp4`:** the whole trunk gains, 0.33 ms a step at c1, about 1.6% of the bytes of such a step
   `[ESTIMATE: 3.8 GB a step with W25, M2_NOTES.md §14, and 850 MB more for MXFP4]`. The drafter adds 10 routes ×
   138,496 B = 1.4 MB a draft. Even so a step reads 775 MB more from its experts than one of recipe W25. Far rows are
-  read twice, as a word and as bytes: with 15% of them the saving is 3.24% instead of 4.14%
-  `[MEASURED-CPU: the lines the kernels read]`.
+  read twice, as a word and as bytes: with 15% of them the saving is 3.24% instead of 4.14%, and 1.88% in format 22,
+  where a far row of W1 brings a line of 128 B for its 24 B `[MEASURED-CPU: the lines the kernels read]`.
 - **Recipe W25** (`w25-int4-mxfp8`): S2 does not apply to the trunk. Its scales are FP16 with mantissas, not powers of
   two. Only the drafter's experts are MXFP4: 2.77 MB or 0.012 ms of a K = 2 step. Not worth switching on.
 - **NVFP4:** its scales are E4M3 per 16 columns, and one FP32 a matrix, which the table leaves out. A base and two
@@ -241,11 +244,14 @@ the far rows of W1 and W2, over all experts and in the worst one, at start-up.
 
 | New kernel | Registers | Stack, B | Spill stores / loads, B | In place of | Registers | Stack, B | Spill stores / loads, B |
 |---|---:|---:|---:|---|---:|---:|---:|
-| `k_s2_line<1,1>` (W1, one row) | 40 | 0 | 0 / 0 | `k_expert_line<1,1,1,1>` | 40 | 0 | 0 / 0 |
-| `k_s2_line<1,3>` (W1, 2 to 8 rows) | 47 | 0 | 0 / 0 | `k_expert_line<1,1,3,1>` | 48 | 0 | 0 / 0 |
-| `k_s2_line<2,1>` (W2) | 40 | 0 | 0 / 0 | `k_expert_line<1,2,1,1>` | 40 | 0 | 0 / 0 |
-| `k_s2_wide<1>` | 70 | 0 | 0 / 0 | `k_expert<1,1,4>` | 68 | 0 | 0 / 0 |
-| `k_s2_wide<2>` | 70 | 0 | 0 / 0 | `k_expert<1,2,4>` | 80 | 0 | 0 / 0 |
+| `k_s2_line<1,1,1>` (W1, one row) | 40 | 0 | 0 / 0 | `k_expert_line<1,1,1,1>` | 40 | 0 | 0 / 0 |
+| `k_s2_line<1,1,3>` (W1, 2 to 16 rows) | 47 | 0 | 0 / 0 | `k_expert_line<1,1,3,1>` | 48 | 0 | 0 / 0 |
+| `k_s2_line<1,2,1>` (W2) | 40 | 0 | 0 / 0 | `k_expert_line<1,2,1,1>` | 40 | 0 | 0 / 0 |
+| `k_s2_wide<1,1>` | 70 | 0 | 0 / 0 | `k_expert<1,1,4>` | 68 | 0 | 0 / 0 |
+| `k_s2_wide<1,2>` | 70 | 0 | 0 / 0 | `k_expert<1,2,4>` | 80 | 0 | 0 / 0 |
+| `k_s2_line<2,1,1>` (format 22) | 40 | 0 | 0 / 0 | `k_expert_line<1,1,1,1>` | 40 | 0 | 0 / 0 |
+| `k_s2_line<2,1,3>` (format 22) | 47 | 0 | 0 / 0 | `k_expert_line<1,1,3,1>` | 48 | 0 | 0 / 0 |
+| `k_s2_wide<2,1>` (format 22) | 70 | 0 | 0 / 0 | `k_expert<1,1,4>` | 68 | 0 | 0 / 0 |
 | `k_s2_pack` | 64 | 0 | 0 / 0 | | | | |
 | `k_s2_check` | 39 | 0 | 0 / 0 | | | | |
 | `k_expert_ring` | 80 | 56 | 112 / 80 | `k_expert_gemm<1,1,256,1>` and | 80 | 40 | 76 / 44 |
@@ -257,6 +263,10 @@ the far rows of W1 and W2, over all experts and in the worst one, at start-up.
   loops around the MMAs have no spill instruction `[MEASURED-COMPILE: the SASS]`.
 - The lint of `build.rs` (a 32-bit uniform LEA used as an address) finds nothing in any object.
 - The hooks change no figure of `main`'s 25 expert kernels.
+- W1 of one row takes 40 registers in format 22 as well, so an SM holds twelve of its blocks, as with planes made at
+  load `[ESTIMATE: 65,536 registers, 128 threads a block]`. It took 48, room for ten, while every load made an eviction
+  policy of its own. Eight other ways to write the far rows' address did not change that; one policy for the whole
+  kernel did (ADR-013 §8.6).
 - Shared memory of a block: `k_expert_ring` 80,912 B with 512 experts; the S2 kernels as much as those they stand for
   (2,144 to 8,976 B in a step).
 
@@ -269,10 +279,12 @@ C++, and `emu/` runs its threads as fibers, with warps, shuffles, barriers, `cp.
 |---|---|---|
 | `s2_exhaustive` | the decision "packed or far" for all 32,896 pairs of a least and a greatest exponent wherever they stand (18,164,736 rows of W1; for W2 the spans 3 and 4 wherever they stand, 8,466,461 rows); every delta of every group at every base between neighbours of 0 and of 3 (308,560 rows); 200,000 random rows of each matrix | every exponent reads back or its row is marked; byte for byte the table of ADR-013's own code (`scales.rs` in `sparkplug-mxfp4s2`) |
 | | the scale of all 256 exponents, and 331,776 products with a sum of MMAs | the number `main` has, fused into the sum or not |
-| `s2_kernels` | 1, 2, 3, 4, 8, 9, 16 and 24 rows × experts with 0, 19 and 37% far rows × 3 rounding rules; planes in place and beside; the original bytes of packed rows overwritten; routes outside the window | `h`, `y` and `out` bit for bit `main`'s. **KL(main ‖ S2) = 0.00000, exactly 0**, between next-token distributions made from both outputs; without the far rows' own bytes it would be 1.25 |
+| `s2_kernels` | 1, 2, 3, 4, 8, 16, 17 and 24 rows × experts with 0, 19 and 37% far rows × 3 rounding rules; planes in place, beside, and in records of format 22; the original bytes of packed rows overwritten; routes outside the window | `h`, `y` and `out` bit for bit `main`'s. **KL(main ‖ S2) = 0.00000, exactly 0**, between next-token distributions made from both outputs; without the far rows' own bytes it would be 1.25 |
 | | 1,862 far rows of W1 in one expert | not usable, and nothing is installed |
-| | bytes read, by line | 3,203,840 an expert instead of 3,342,336 (−4.14%); with 15% far rows −3.24% |
-| | 3 and 16 rows with slots in `h` for one row less | an error, and nothing is written |
+| | bytes read, by line | 3,203,840 an expert instead of 3,342,336 (−4.14%); with 15% far rows −3.24%, and −1.88% in format 22 |
+| | 3 and 17 rows with slots in `h` for one row less | an error, and nothing is written |
+| | format 22 off a line boundary, and experts [2048, 256], with garbage where the packed scales are | `h`, `y` and `out` bit for bit `main`'s |
+| | format 22 with another offset, stride or size, or handed to K07 | an error, and nothing is written |
 | `p4_layouts` | 240 random routings, 2,240 rows, 13,907 routes, four layouts of `y` | one sum for all of them, bit for bit; another order of adding changes 1,704 rows |
 | `p4_compact` | 42 step calls of 1 to 24 rows, W25 and MXFP4, 915 routes in 1,548 slots | `out` bit for bit, `h` and `y` of each route too, KL exactly 0 |
 | `p4_ring`, `p4_ring3`, `p4_ring1` | rings of 24, 3 and 1 places: chunks at their limits, empty groups, more than one lap; 1 to 7 blocks, also with only 2 of 6 resident; blocks that fall behind at random; 3 rounding rules; every call twice | `y` and `out` bit for bit `main`'s, the state back at zero |
@@ -280,7 +292,7 @@ C++, and `emu/` runs its threads as fibers, with warps, shuffles, barriers, `cp.
 | `p4_order` | the ring's waits, counts and fences, read from the kernel's text, in *every* order in which ten small rings (1 to 3 blocks, 1 or 2 places) can run where a thread's writes come out late and in any order, a read may give any value since the thread's last fence, and not every block is resident: 6.5 million states | W2 reads its chunk and nothing else, no sum in `y` is lost, the counters end at zero, and some block can always go on |
 | `emulator` | a diverged warp, a write past shared memory, data used before `cp.async` is done, a missing barrier | each is seen |
 | | `main`'s kernels against the plain definition of an expert | within 1.7e-3 (BF16) |
-| `proto.py mutants` | 24 kernels with one bug each: 9 of S2, 3 of variant A, 12 of the ring | all 24 are caught |
+| `proto.py mutants` | 30 kernels with one bug each: 15 of S2, 3 of variant A, 12 of the ring | all 30 are caught |
 
 **The crates** `[MEASURED-CPU]`. With both leads the stages fmt, clippy, cuda, kernels and sdk of `tools/ci/ci.sh
 --no-model-files` pass. In its stage `test` 3,162 tests passed and one failed on a busy machine, which has no part in
@@ -302,16 +314,19 @@ The kernels are `kernels/k07_ring.cu` and `kernels/k08_s2.cu` of `crates/sparkpl
 
 - **P5.** `Backend::s2_pack(experts, image, install)` (default: "not me"), `BoundArch::pack_scales`, called once at
   start-up and only for residency `device`; `EngineConfig::packed_scales`; `EngineStats::packed_scales`;
-  `--packed-scales` / `SPARKPLUG_PACKED_SCALES`. The reference backend refuses `aux ≠ 0`. `sparkplug_s2.h` was new; no
-  struct of `sparkplug_cuda.h` changed and its ABI version stayed 1.
+  `--packed-scales` / `SPARKPLUG_PACKED_SCALES`. The reference backend refuses an `MXFP4` tensor with `aux ≠ 0`.
+  `sparkplug_s2.h` was new; no struct of `sparkplug_cuda.h` changed and its ABI version stayed 1.
+- **Format 22** needs no switch: the format of a tensor says it. K08 of both backends takes it, and L4 with it. No
+  program asks for it yet: `HybridArch::required_tensors` accepts `W25Q2` and `MXFP4` experts only (ADR-013 §8.5).
 - **P4.** `Backend::expert_ring()` says how many slots a ring needs and for which experts; `ModelArch::plan_for_ring`
   shrinks `moe_h` to that, but never below a step's rows; `EngineConfig::expert_ring`; `--expert-ring` /
   `SPARKPLUG_EXPERT_RING`. A pass with more rows than `moe_h` has slots for says so through
   `SpkExpertArgs::chunk_rows`, a field that exists and until now always was `rows`. That is what makes K07 take the
   ring.
 - With both switches off no launch changes; `k06_batch.cu` and the kernels of `k06_experts.cu` were not touched.
-  P5's hook is two lines of `k06_experts.cu`; P4's is four at the top of `launch_experts`, with seven lines of
-  declarations in `k06_experts.cuh`.
+  P5's hook is two lines of `k06_experts.cu`, and format 22 took some more there and in `expert_stages`
+  (`k06_experts.cuh`); P4's is four at the top of `launch_experts`, with seven lines of declarations in
+  `k06_experts.cuh`.
 - K06 and K08 write a slot of `h` for every route, and used not to look at `chunk_rows`. Now that it can be
   less than `rows`, they refuse such a call instead of writing behind `h`, and so does the reference backend, so that a
   CPU test would see one. The engine makes none: a step's rows always have their slots, and only recipes whose trunk is
@@ -326,7 +341,7 @@ to know when measuring:
 
 - `k06-w2-no-spill.patch` makes `k_expert_gemm` faster, which the ring replaces in long passes. If it goes in, it is the
   baseline for the ring.
-- `k08-prefill-grid.patch` launches fewer blocks for K08 above eight rows. If it goes in, take
+- `k08-prefill-grid.patch` launches fewer blocks for K08 above 16 rows. If it goes in, take
   `s2-prefill-grid.patch` too: otherwise packed and unpacked scales are compared on two different grids.
 - P1 would compute K08's prefill with other MMAs and so with other bits. The kernels here have the bits of today's
   K08 and would have to follow.
@@ -353,7 +368,7 @@ SPARKPLUG_NO_PDL=1 cargo test --release -p sparkplug-cuda --features cuda --test
 | Gate | Passes if | If not |
 |---|---|---|
 | K-1 | `tests/experts.rs` and all others give what they gave before | a hook is wrong: stop |
-| K-2 | `packed_scales`: `h`, `y`, `out` bit for bit, planes beside and in place, 1 to 24 rows and 120 | P5 stops here |
+| K-2 | `packed_scales`: `h`, `y`, `out` bit for bit, planes beside, in place and in format 22, 1 to 24 rows and 120 | P5 stops here |
 | K-3 | `expert_ring`: `y` and `out` bit for bit in every one of the 25 runs, nothing written behind the ring | P4 stops here. One failure in 25 runs is a failure: it means §1.3's order in memory does not hold |
 | K-4 | without a switch: G-X1 with 32 of 32, and the rates of the last commit without the two leads, measured in turn with the commands of §6.2 on `$W` | something is not behind its switch: stop |
 
@@ -389,7 +404,7 @@ target/release/prod-bench decode --url http://127.0.0.1:8000 --prompts suite --c
 
 | Gate | Passes if |
 |---|---|
-| T-1 (a call alone) | packed is not slower at any number of rows, and at 3 rows at least 2.1% faster (half of the bytes' 4.14%) |
+| T-1 (a call alone) | packed is not slower at any number of rows, and at 3 rows at least 2.1% faster (half of the bytes' 4.14%). The last column is format 22 |
 | G-MX2 | the log's `packed` equals its `tensors`, so no expert has more than 1,674 far rows in W1; and the far rows are at most 0.1% of 72,220,672 (29 × 512 × 4,864). If they are more, repeat T-1 with `SPK_TIME_FAR` at their share in whole percent |
 | G-X1 | 32 of 32 prompts identical; and `same tokens` above |
 | G-MX3 | the K = 2 step at c1 is at least 0.17 ms shorter (ITL p50), half of what its bytes promise. The ADR says 0.19, with 22.2 experts a layer instead of the 19.3 counted since |

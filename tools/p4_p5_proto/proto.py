@@ -70,11 +70,17 @@ MUTANTS = [
     ("line kernel, W1: groups of a far row change places", "s2_kernels", "k08_s2.cu", "(uint32_t)__ldg(o + 8) << 8 | (uint32_t)__ldg(o + 16) << 16", "(uint32_t)__ldg(o + 8) << 16 | (uint32_t)__ldg(o + 16) << 8"),
     ("line kernel, W2: a far row is read as a packed one", "s2_kernels", "k08_s2.cu", "} else if (base[h] == kFarBase) {", "} else if (false) {"),
     ("line kernel, W2: a delta of the next code line", "s2_kernels", "k08_s2.cu", "e = base[h] + w2_delta(ex[h], l);", "e = base[h] + w2_delta(ex[h], l ^ 1u);"),
-    ("wide kernel, W1: a far row is read as a packed one", "s2_kernels", "k08_s2.cu", "o.far = (hi & kFar) ? plane + kOver + lo * kG1 : nullptr;", "o.far = nullptr;"),
+    ("wide kernel, W1: a far row is read as a packed one", "s2_kernels", "k08_s2.cu", "o.far = (hi & kFar) ? w1_far<kKept<FMT>>(plane, r, lo) : nullptr;", "o.far = nullptr;"),
     ("wide kernel, W2: the deltas of the next quarter", "s2_kernels", "k08_s2.cu", "o.deltas = w2_deltas(d, part);", "o.deltas = w2_deltas(d, part ^ 1u);"),
     ("packing: a span of four counts as near", "s2_kernels", "k08_s2.cuh", "return hi - lo <= kSpan;", "return hi - lo <= kSpan + 1u;"),
     ("packing: deltas of W2 in the wrong order", "s2_kernels", "k08_s2.cuh", "(e[i + 8u] - lo) << 2 | (e[i + 16u] - lo) << 4", "(e[i + 8u] - lo) << 4 | (e[i + 16u] - lo) << 2"),
     ("K08 with packed scales takes a call whose h has too little room", "s2_kernels", "k08_s2.cu", "a->chunk_rows == 0 || a->chunk_rows >= a->rows", "true"),
+    ("format 22, W1: a far row is looked for behind the S2 table", "s2_kernels", "k08_s2.cu", "kKept = FMT == X_MXFP4_S2;", "kKept = false;"),
+    ("format 22, W1: a far row has the exponents of row 0", "s2_kernels", "k08_s2.cuh", "plane - kBack + r * kG1", "plane - kBack + lo * kG1"),
+    ("format 22: S2 regions side by side, not a record apart", "s2_kernels", "k08_s2.cu", "FMT == X_MXFP4_S2 || plane == s1.e.rec", "plane == s1.e.rec"),
+    ("format 22: records off a line boundary go to the S2 kernels", "s2_kernels", "k08_s2.cu", "return has_shape(w) && (((uintptr_t)w.dev | w.stride_bytes | w.aux) & 127u) == 0;", "return has_shape(w);"),
+    ("format 22: K08 reads the scales that are not packed", "s2_kernels", "k06_experts.cu", "if (spk_s2_takes(a)) return", "if (a->experts.format == SPK_FMT_MXFP4 && spk_s2_takes(a)) return"),
+    ("format 22: an S2 region in another place is taken", "s2_kernels", "k06_experts.cuh", "SPK_REQUIRE(rt, w.aux == record,", "SPK_REQUIRE(rt, true,"),
     ("a slot without a route counts as the first entry", "p4_compact", "k06_experts.cuh", "p.entry_of[i] = -1;", "p.entry_of[i] = 0;"),
     ("a row's slots are added from the last to the first", "p4_compact", "k06_experts.cu", "const int32_t e = entry[s];", "const int32_t e = entry[p.top_k - 1u - s];"),
     ("the slots are marked empty while the entries are mapped", "p4_compact", "k06_experts.cu", "if (STAGE == 1 && blockIdx.x == 0) mark_absent(p, tid);\n  __syncthreads();", "__syncthreads();\n  if (STAGE == 1 && blockIdx.x == 0) mark_absent(p, tid);"),
@@ -93,8 +99,8 @@ MUTANTS = [
 ]
 # What a launcher file exports, renamed per tree: spk_k_mxfp4_moe is main_k_mxfp4_moe in the tree main.
 EXPORTS = """spk_k_w25_decode spk_k_w25_prefill spk_k_mxfp4_moe spk_expert_batch_takes spk_expert_batch
-spk_expert_reduce_launch spk_s2_experts spk_rt_s2_pack spk_expert_ring_slots spk_expert_ring_takes
-spk_expert_ring""".split()
+spk_expert_reduce_launch spk_s2_takes spk_s2_experts spk_rt_s2_pack spk_expert_ring_slots
+spk_expert_ring_takes spk_expert_ring""".split()
 GXX = ["g++", "-std=c++17", "-O3", "-mcpu=native", "-ffp-contract=off", "-fno-strict-aliasing", "-Wall", "-Wno-unknown-pragmas", "-Wno-unused-function", "-Wno-unused-variable"]
 NVCC_FLAGS = ["-arch=sm_121a", "-O3", "-std=c++17", "-Xcompiler", "-fPIC", "-Xptxas", "-v"]  # build.rs, and ptxas's report
 

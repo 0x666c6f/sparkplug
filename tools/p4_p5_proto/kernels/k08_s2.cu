@@ -10,9 +10,10 @@
  * less of an expert, and every weight has the scale it had. The codes are read as k06_experts.cu reads
  * them:
  *
- *   k_s2_line   up to eight rows: k_expert_line<X_MXFP4>, for this geometry alone. A warp held three or
- *               four lines of scales and took a scale by one shuffle a code line; here it holds one line
- *               and shuffles once or twice a row (W1), four times (W2: a row is sixteen code lines).
+ *   k_s2_line   a step's rows (kDraftRows): k_expert_line<X_MXFP4>, for this geometry alone. A warp
+ *               held three or four lines of scales and took a scale by one shuffle a code line; here it
+ *               holds one line and shuffles once or twice a row (W1), four times (W2: a row is sixteen
+ *               code lines).
  *   k_s2_wide   more rows, and prefill: k_expert<X_MXFP4, STAGE, 4>. Each lane read two scale bytes a
  *               group, one request each; here it reads the scales of its two rows at the start of a tile.
  *
@@ -21,7 +22,12 @@
  *
  * SpkWeight.aux of an MXFP4 tensor says where the S2 planes are: 0, nowhere (k06_experts.cu); the address of
  * the first record's W1 scale plane, in place of those planes; any other, side by side in a buffer of their
- * own. spk_rt_s2_pack makes them. */
+ * own. spk_rt_s2_pack makes them.
+ *
+ * The records of an MXFP4_S2 tensor (format 22; ADR-013 §4.2) come with theirs, `aux` bytes into each record.
+ * They have both scale planes as well, and W1's far rows are read from there and not from a list in the S2
+ * plane: that is all that FMT, X_MXFP4 or X_MXFP4_S2, changes in W1's kernels. W2's read either format as they
+ * are, and there is one of each, with FMT = X_MXFP4. */
 #include "k06_experts.cuh"
 
 #include "k08_s2.cuh"
@@ -37,7 +43,7 @@ __device__ __forceinline__ uint32_t code_pair(uint32_t b) {
   const uint32_t mag = __byte_perm(0x3E3C3800u, 0x46444240u, ((b & 7u) << 4) | ((b & 0x70u) << 8));
   return mag | ((b & 8u) << 12) | ((b & 0x80u) << 24);
 }
-__device__ __forceinline__ float scale_of(uint32_t e) { return e == 255u ? __uint_as_float(0x7FC00000u) : __uint_as_float(e ? e << 23 : 0x00400000u); }
+__device__ __forceinline__ float scale_of(uint32_t e) { return __uint_as_float(scale_bits(e)); }
 __device__ __forceinline__ float sum_of_warp(float v) {
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
@@ -89,11 +95,15 @@ __device__ __forceinline__ Work work_of(const ExpP& p, const uint32_t* pre, uint
   return w;
 }
 
+/* W1's far rows: whether records of the format still have the scale plane they are read from. */
+template <int FMT>
+constexpr bool kKept = FMT == X_MXFP4_S2;
+
 /* A stage of an expert as whole lines: k_expert_line<X_MXFP4, STAGE, EP, 1> (see there), whose steps and
  * sums these are. STAGE 1: an item is 64 rows of W1 for up to EP routes, a warp takes 16 rows. STAGE 2: 16
  * rows of W2 for one route, a warp takes 4. Shared, 4-byte words:
  * xs[EP][4][KW] | rs[EP][OUT] | red[EP][OUT] | slots[EP] | take | pre[2 · (maxg + 1)]. */
-template <int STAGE, uint32_t EP>
+template <int FMT, int STAGE, uint32_t EP>
 __global__ void __launch_bounds__(128) k_s2_line(S2P s) {
   const uint64_t l2_policy = spk_l2_policy<SPK_L2HINT_K06>();
   spk_pdl_entry();
@@ -172,7 +182,7 @@ __global__ void __launch_bounds__(128) k_s2_line(S2P s) {
           const uint32_t lo = __shfl_sync(0xFFFFFFFFu, sw, 2u * (r + h)), hi = __shfl_sync(0xFFFFFFFFu, sw, 2u * (r + h) + 1u);
           base[h] = 0u;
           if (hi & kFar) {
-            const uint8_t* const o = plane + kOver + lo * kG1 + q;
+            const uint8_t* const o = w1_far<kKept<FMT>>(plane, r_a + r + h, lo) + q;
             ex[h] = (uint32_t)__ldg(o) | (uint32_t)__ldg(o + 8) << 8 | (uint32_t)__ldg(o + 16) << 16;
           } else {
             ex[h] = w1_three(lo, hi, q);
@@ -268,7 +278,7 @@ __device__ __forceinline__ float scale_at(const RowScales& r, uint32_t g) {
   return scale_of(r.far ? (uint32_t)__ldg(r.far + g) : r.base + ((uint32_t)(r.deltas >> (2u * g)) & 3u));
 }
 /* Row `r` of W1 (all 24 groups), or of W2 (its quarter `part`: 32 groups). */
-template <int STAGE>
+template <int FMT, int STAGE>
 __device__ __forceinline__ RowScales row_scales(const uint8_t* plane, const uint8_t* scales, uint32_t r, uint32_t part) {
   RowScales o;
   if (STAGE == 1) {
@@ -276,7 +286,7 @@ __device__ __forceinline__ RowScales row_scales(const uint8_t* plane, const uint
     const uint32_t lo = (uint32_t)w, hi = (uint32_t)(w >> 32);
     o.base = lo & 255u;
     o.deltas = w1_deltas(lo, hi);
-    o.far = (hi & kFar) ? plane + kOver + lo * kG1 : nullptr;
+    o.far = (hi & kFar) ? w1_far<kKept<FMT>>(plane, r, lo) : nullptr;
   } else {
     const uint4 a = __ldg((const uint4*)(plane + kDeltas) + 2u * r), b = __ldg((const uint4*)(plane + kDeltas) + 2u * r + 1u);
     const uint32_t d[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
@@ -292,7 +302,7 @@ __device__ __forceinline__ RowScales row_scales(const uint8_t* plane, const uint
  * lut[256] | part[4 · 32 · 4 · 4] | red[32][OUT] | pre[2 · (maxg + 1)]. */
 constexpr uint32_t kWide = 4, kWideCap = 8u * kWide; /* batches of eight routes */
 
-template <int STAGE>
+template <int FMT, int STAGE>
 __global__ void __launch_bounds__(128) k_s2_wide(S2P s) {
   spk_pdl_entry();
   extern __shared__ uint32_t smem[];
@@ -338,7 +348,7 @@ __global__ void __launch_bounds__(128) k_s2_wide(S2P s) {
         }
       }
     }
-    const RowScales lo = row_scales<STAGE>(plane, rec + p.off_scales, r0, kp), hi = row_scales<STAGE>(plane, rec + p.off_scales, r0 + 8u, kp);
+    const RowScales lo = row_scales<FMT, STAGE>(plane, rec + p.off_scales, r0, kp), hi = row_scales<FMT, STAGE>(plane, rec + p.off_scales, r0 + 8u, kp);
     const uint32_t* const cl = (const uint32_t*)(rec + p.off_codes) + r0 * (K / 8u) + kp * G * 4u;
     const uint32_t* const ch = cl + K; /* eight rows on */
     for (uint32_t g = 0; g < G; g++) {
@@ -510,9 +520,9 @@ __global__ void __launch_bounds__(256) k_s2_check(PackP p) {
 
 /* ---- launchers ------------------------------------------------------------------------------- */
 
-bool packs(const SpkWeight& w) { return w.format == SPK_FMT_MXFP4 && w.n == kMid && w.k == kLat; }
+bool has_shape(const SpkWeight& w) { return w.n == kMid && w.k == kLat; }
 
-template <int STAGE, uint32_t EP>
+template <int FMT, int STAGE, uint32_t EP>
 SpkStatus launch_s2_line(SpkRt* rt, const S2P& s) {
   constexpr uint32_t K = STAGE == 1 ? kLat : kMid, OUT = STAGE == 1 ? 64u : 16u, N = STAGE == 1 ? kMid : kLat;
   const ExpP& p = s.e;
@@ -520,18 +530,18 @@ SpkStatus launch_s2_line(SpkRt* rt, const S2P& s) {
   const uint32_t smem = 4u * (EP * (K / 2u + 2u * OUT) + EP + 1u + 2u * (p.maxg + 1u));
   /* The grid of launch_line_ep (k06_experts.cu). */
   int per_sm = 0;
-  SPK_CUDA(rt, cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k_s2_line<STAGE, EP>, 128, smem));
+  SPK_CUDA(rt, cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k_s2_line<FMT, STAGE, EP>, 128, smem));
   const uint32_t cap = (uint32_t)rt->sm_count * (uint32_t)(per_sm > 0 ? per_sm : 1);
   const uint32_t blocks = (uint32_t)(worst < cap ? worst : cap);
   if (p.rows > 1u) {
-    spk_launch_alone(rt, k_s2_line<STAGE, EP>, blocks, 128, smem, s);
+    spk_launch_alone(rt, k_s2_line<FMT, STAGE, EP>, blocks, 128, smem, s);
   } else {
-    spk_launch(rt, k_s2_line<STAGE, EP>, blocks, 128, smem, s);
+    spk_launch(rt, k_s2_line<FMT, STAGE, EP>, blocks, 128, smem, s);
   }
   return spk_launched(rt, STAGE == 1 ? "expert W1 S2 lines" : "expert W2 S2 lines");
 }
 
-template <int STAGE>
+template <int FMT, int STAGE>
 SpkStatus launch_s2_wide(SpkRt* rt, const S2P& s) {
   constexpr uint32_t OUT = STAGE == 1 ? 64u : 16u, N = STAGE == 1 ? kMid : kLat;
   const ExpP& p = s.e;
@@ -539,33 +549,42 @@ SpkStatus launch_s2_wide(SpkRt* rt, const S2P& s) {
   const uint64_t worst = ((uint64_t)p.maxg + (uint64_t)p.rows * p.top_k / kWideCap) * (N / OUT);
   const uint32_t cap = (uint32_t)rt->sm_count * 8u;
   const uint32_t smem = 4u * (256u + 4u * 32u * kWide * 4u + kWideCap * OUT + 2u * (p.maxg + 1u));
-  spk_launch_alone(rt, k_s2_wide<STAGE>, (uint32_t)(worst < cap ? worst : cap), 128, smem, s);
+  spk_launch_alone(rt, k_s2_wide<FMT, STAGE>, (uint32_t)(worst < cap ? worst : cap), 128, smem, s);
   return spk_launched(rt, STAGE == 1 ? "expert W1 S2" : "expert W2 S2");
+}
+
+/* K08 up to the reduction, for the experts of `FMT`. */
+template <int FMT>
+SpkStatus launch_s2(SpkRt* rt, const SpkExpertArgs* a, uint32_t line_rows) {
+  S2P s1, s2;
+  SPK_TRY(expert_stages<FMT>(rt, a, "K08 S2", s1.e, s2.e));
+  const SpkWeight& w = a->experts;
+  SPK_REQUIRE(rt, has_shape(w), "K08 S2: experts [%u, %u] have no S2 planes", w.n, w.k);
+  SPK_REQUIRE(rt, a->chunk_rows == 0 || a->chunk_rows >= a->rows, "K08 S2: h has room for %u of %u rows", a->chunk_rows, a->rows);
+  const uint8_t* const plane = FMT == X_MXFP4_S2 ? s1.e.rec + w.aux : (const uint8_t*)(uintptr_t)w.aux;
+  s1.plane = s2.plane = plane;
+  s1.plane_stride = s2.plane_stride = FMT == X_MXFP4_S2 || plane == s1.e.rec + s1.e.off_scales ? s1.e.stride : kPlane;
+  if (((uintptr_t)w.dev | (uintptr_t)plane) & 127u) return spk_fail(rt, SPK_E_UNSUPPORTED, "K08 S2: experts or S2 planes are not line-aligned");
+  if (a->rows > line_rows) {
+    SPK_TRY((launch_s2_wide<FMT, 1>(rt, s1)));
+    return launch_s2_wide<X_MXFP4, 2>(rt, s2);
+  }
+  SpkStatus s = a->rows > 1u ? launch_s2_line<FMT, 1, 3u>(rt, s1) : launch_s2_line<FMT, 1, 1u>(rt, s1);
+  if (s == SPK_OK) s = launch_s2_line<X_MXFP4, 2, 1u>(rt, s2);
+  if (s != SPK_OK && !rt->capturing) (void)cudaMemsetAsync(s1.e.next, 0, 2u * SPK_EXPERT_NEXT_BYTES, spk_stream(rt)); /* W1's queue is W2's to set back */
+  return s;
 }
 
 }  // namespace
 
-SpkStatus spk_s2_experts(SpkRt* rt, const SpkExpertArgs* a, uint32_t line_rows) {
-  S2P s1, s2;
-  SPK_TRY(expert_stages<X_MXFP4>(rt, a, "K08 S2", s1.e, s2.e));
+bool spk_s2_takes(const SpkExpertArgs* a) {
   const SpkWeight& w = a->experts;
-  SPK_REQUIRE(rt, packs(w), "K08 S2: experts [%u, %u] have no S2 planes", w.n, w.k);
-  SPK_REQUIRE(rt, a->chunk_rows == 0 || a->chunk_rows >= a->rows, "K08 S2: h has room for %u of %u rows", a->chunk_rows, a->rows);
-  const uint8_t* const plane = (const uint8_t*)(uintptr_t)w.aux;
-  s1.plane = s2.plane = plane;
-  s1.plane_stride = s2.plane_stride = plane == s1.e.rec + s1.e.off_scales ? s1.e.stride : kPlane;
-  if (((uintptr_t)w.dev | (uintptr_t)plane) & 127u) return spk_fail(rt, SPK_E_UNSUPPORTED, "K08 S2: experts or S2 planes are not line-aligned");
-  if (a->rows > line_rows) {
-    SPK_TRY(launch_s2_wide<1>(rt, s1));
-    SPK_TRY(launch_s2_wide<2>(rt, s2));
-  } else {
-    SpkStatus s = a->rows > 1u ? launch_s2_line<1, 3u>(rt, s1) : launch_s2_line<1, 1u>(rt, s1);
-    if (s == SPK_OK) s = launch_s2_line<2, 1u>(rt, s2);
-    if (s != SPK_OK) { /* W1's queue is W2's to set back */
-      if (!rt->capturing) (void)cudaMemsetAsync(s1.e.next, 0, 2u * SPK_EXPERT_NEXT_BYTES, spk_stream(rt));
-      return s;
-    }
-  }
+  if (w.format != SPK_FMT_MXFP4_S2) return w.aux != 0; /* planes made at load: they are where `aux` says, or the call is wrong */
+  return has_shape(w) && (((uintptr_t)w.dev | w.stride_bytes | w.aux) & 127u) == 0;
+}
+
+SpkStatus spk_s2_experts(SpkRt* rt, const SpkExpertArgs* a, uint32_t line_rows) {
+  SPK_TRY(a->experts.format == SPK_FMT_MXFP4_S2 ? launch_s2<X_MXFP4_S2>(rt, a, line_rows) : launch_s2<X_MXFP4>(rt, a, line_rows));
   return spk_expert_reduce_launch(rt, a, kLat);
 }
 
@@ -573,7 +592,8 @@ extern "C" SpkStatus spk_rt_s2_pack(SpkRt* rt, const SpkWeight* w, void* image, 
   if (!rt || !w || !image || !out) return spk_fail(rt, SPK_E_INVALID, "spk_rt_s2_pack: null argument");
   if (rt->capturing) return spk_fail(rt, SPK_E_CAPTURE, "packing scales during a graph capture");
   const uint64_t codes = (uint64_t)kMid * kLat / 2u, record = 2u * (codes + kPlane);
-  SPK_REQUIRE(rt, packs(*w) && w->dev && w->stride_bytes == record && w->bytes > 0 && w->bytes % record == 0, "spk_rt_s2_pack: not MXFP4 experts [%u, %u]", kMid, kLat);
+  SPK_REQUIRE(rt, w->format == SPK_FMT_MXFP4 && has_shape(*w) && w->dev && w->stride_bytes == record && w->bytes > 0 && w->bytes % record == 0,
+              "spk_rt_s2_pack: not MXFP4 experts [%u, %u]", kMid, kLat);
   SPK_REQUIRE(rt, (((uintptr_t)w->dev | (uintptr_t)image) & 127u) == 0, "spk_rt_s2_pack: experts and image must be line-aligned");
   const uint32_t n = (uint32_t)(w->bytes / record);
   PackP p;

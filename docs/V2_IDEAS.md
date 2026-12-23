@@ -87,6 +87,10 @@ Adaptive pruning set so that the mean active k is 7.0 instead of 8.46.
   The occupancy model of [SPEC.md](SPEC.md) §4.2 agrees: 621.0 → 525.7 routed-expert records, −168.7 MB.
 - **Costs** nothing to build. The pruning threshold is a router setting, and `lossy` is defined as "a
   router or head setting more aggressive than the defaults".
+- **Which setting** is a choice among many that keep 7.0 routes. `sparkplug-prune calibrate` finds the one
+  whose route weights diverge least from the unpruned ones, on the recorded routes of a run
+  ([V2_DEAD_NEURON_PRUNING.md](V2_DEAD_NEURON_PRUNING.md) §11). The engine does not record routes yet;
+  E-M3 needs that too.
 - **Risk**: every row loses 1.5 routes on average. The effect on G-Q1 and G-Q2 is not known for this
   recipe; G-Q2 has no baseline result at all, which blocks every `lossy` idea on this page.
 - **A second use.** The bytes L6 frees can be spent on precision instead of speed: at 7.0 routes

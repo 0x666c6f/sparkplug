@@ -8,6 +8,7 @@ crates, and nothing in this document was measured on a GPU: another worker owned
 written. Since then `main` has built two of the ideas into the M2 step and measured them on the device,
 the load hints (051b4fb) and dual stream (dbc4368, 1a637e5, 5150fc1): [M2_NOTES.md](../M2_NOTES.md) §9.
 The hints of K05 and K12 came later (§8.6) and have not run on a GPU.
+K08 has kernels for format 22 as well (§8.5), checked on the CPU and by the compiler only.
 The 3-tap drafter and MXFP4-S2 have still not run on a GPU. The changes to existing crates are additive:
 two tensor roles (`MtpFc3Tap` 0x0075, `MtpTaps` 0x0076), one tensor format (`MXFP4_S2` = 22), a
 test-only image writer, and `sparkplug convert --base … --eagle3 …`, which grafts the published drafter
@@ -519,7 +520,7 @@ Until December 2026 the gates G-TAP, G-MX and G-DS were called G-E, G-S and G-D 
 | G-TAP3 | GPU | on the bench prompt, with the INT4 and the BF16 `fc_3tap`: `E[L]`₂ beats the MTP head by ≥ 0.43%, and K = 3 beats the MTP head's K = 2 L1–L4 tok/s by ≥ 2% measured (the estimate is +1.9%) | open |
 | G-MX1 | CPU | exponents bit-identical, KL exactly 0, `.splug` round trip | **passed** |
 | G-MX2 | CPU | packable fraction over the real 29 × 512 MXFP4 experts (`PackStats`) ≥ 99.9% | open (needs the checkpoint, read-only) |
-| G-MX3 | GPU | K08 with format 22 decodes the same exponents as `decode_exponents`; recipe `mxfp4` K = 2 step −0.19 ms or better (half the roofline) | open |
+| G-MX3 | GPU | K08 with format 22 decodes the same exponents as `decode_exponents`; recipe `mxfp4` K = 2 step −0.19 ms or better (half the roofline) | open; the kernels exist, and their unpacking gives the exponents of `decode_exponents` on the CPU (§8.5) |
 | G-DS1 | CPU | the split validates; every variant of §3.2 is caught | **passed** |
 | G-DS2 | GPU | the dual-stream graph captures and instantiates, its outputs equal the one-stream graph's bit for bit, and the step is ≥ 2% faster after L4 and the hints; otherwise not built | open |
 | G-L1 | CPU | every generated form assembles; the SASS keeps the hint; the blueprint header compiles | **passed** |
@@ -528,7 +529,7 @@ Until December 2026 the gates G-TAP, G-MX and G-DS were called G-E, G-S and G-D 
 ## 7. Order of work
 
 1. **G-MX2 (CPU)**: run `PackStats` over the checkpoint's experts, read-only. It decides whether
-   MXFP4-S2 is worth a kernel.
+   MXFP4-S2 is worth a kernel. (The kernel came first, §8.5. G-MX2 now decides whether it is worth using.)
 2. **L2 hints in K03 (GPU, G-L2)**: one kernel, one A/B, no format change. It is the cheapest
    experiment and it calibrates §3's bound.
 3. **MXFP4-S2 in K08 (GPU, G-MX3)**, for the drafter's experts and recipe `mxfp4`.
@@ -593,18 +594,32 @@ is a budget assumption, and G-TAP2 and G-TAP3 remain open.
   It rounds the dot to BF16, adds `fin` in FP32, then rounds again. Only trunk rows reach
   `mtp_append`. Chained drafts keep calling `mtp_input` with the block's own output.
 
-### 8.5 MXFP4-S2 in K08 (`kernels/k06_experts.cu`, where K06–K08 share `launch_experts<FMT>`)
+### 8.5 MXFP4-S2 in K08 (`kernels/k08_s2.cu`; the entry point is in `kernels/k06_experts.cu`)
+
+Built, and checked on the CPU and by nvcc. It has not run on a GPU, and G-MX2 and G-MX3 are open.
 
 - **Constants:** `SPK_FMT_MXFP4_S2 = 22` in `include/sparkplug_cuda.h`, and its row in the constant
   table of `build.rs`, which checks the header against `TensorFormat`.
-- **Dispatch:** a third `FMT` (`X_MXFP4_S2`) next to `X_W25` and `X_MXFP4`. Today the format
-  `SPK_REQUIRE` of `launch_experts` is what keeps a format-22 tensor out, so loading one before the
-  kernel exists fails at launch instead of decoding wrong. `levers/l4_fusion.rs::expand` sends every
-  expert format other than MXFP4 to the W25 decode, and needs the same third arm.
-- **Decode:** the codes and their offsets are identical, and `SpkWeight.aux` is the S2 offset. W1: one
-  `u64` load per row before the K loop replaces 24 scale bytes, and only fallback rows (bit 56) read
-  their bytes. W2: lane `l` loads its delta byte once, and the row's base is one byte. The decode must
-  equal `sparkplug_mxfp4s2::record::decode_exponents` (G-MX3).
+- **Dispatch:** a third `FMT` (`X_MXFP4_S2`) next to `X_W25` and `X_MXFP4`. `expert_stages<FMT>` refuses a call
+  whose format, record size or `aux` is not the one of §4.2. `spk_k_mxfp4_moe` sends line-aligned records of
+  [4096, 768] to `k08_s2.cu` (`spk_s2_takes`) and reads any others by the scales of the MXFP4 record that each
+  begins with. L4 (`levers/l4_fusion.rs::expand` and `kernels/l4_fused.cu`) sends formats 19 and 22 to K08 and
+  the rest to the W25 decode.
+- **Decode:** the codes and their offsets are identical, and `SpkWeight.aux` is the S2 offset. A warp loads one
+  line of S2 words or deltas for its rows and hands it out with shuffles. W1: a row's `u64` replaces 24 scale
+  bytes, and only fallback rows (bit 56) read their bytes, from the scale plane that the record kept. W2: four
+  delta bytes a lane and the row's base. The kernels are the ones that K08 runs over planes made at start-up
+  (`--packed-scales`, [P4_P5_SPECS.md](../P4_P5_SPECS.md) §2); a template parameter says where W1's fallback rows
+  are.
+- **What was checked `[MEASURED-CPU]`:** `sparkplug-cuda/tests/mxfp4_s2.rs` compiles the kernels' own unpacking
+  for the host and compares it with `sparkplug_mxfp4s2::record::decode_exponents` and with the reference
+  backend's decoder, exponent by exponent. `tools/p4_p5_proto` runs the kernels in an emulator: `h`, `y` and `out`
+  are those of K08 over the same experts in format 19, bit for bit, and a tensor whose S2 offset, stride or size is
+  not the one of §4.2 is refused. (What is in the S2 region no kernel checks: that is `verify_record`'s part.) The
+  device tests (`tests/packed_scales.rs`, `tests/experts.rs`) have format 22 beside format 19 and wait for G-MX3.
+- **Not wired:** `sparkplug-models` asks for `W25Q2` or `MXFP4` experts when it opens an artifact
+  (`HybridArch::required_tensors`), so one with format 22 is refused by name before anything runs. Its inventory
+  has to accept format 22 wherever it accepts `MXFP4`. The loader of `sparkplug-eagle3` already does.
 
 ### 8.6 L2 hints
 
@@ -701,9 +716,9 @@ plan alone. `splug::load(store, &arch)` returns the drafter weights the CPU forw
 ## 10. Consequences
 
 - Three CPU crates are the references a GPU kernel must reproduce. `sparkplug-eagle3`: architecture,
-  HF inventory, `.splug` mapping and loader, forward, budget and graft (30 tests, plus 4 ignored ones
+  HF inventory, `.splug` mapping and loader, forward, budget and graft (45 tests, plus 4 ignored ones
   that read the published file). `sparkplug-mxfp4s2`: packing,
-  record, budget (12). `sparkplug-dualstream`: IR, validator, MoE programs, L2 hints (13; two are gated
+  record, budget (12). `sparkplug-dualstream`: IR, validator, MoE programs, L2 hints (11; two are gated
   on `SPARKPLUG_CUDA_BIN`).
 - Additive codes: roles 0x0075 and 0x0076, and format 22 (an expert format, not tiled). The reader
   treats format 22 as an expert format; `sparkplug_mxfp4s2::validate_desc` and `verify_record` add the
@@ -755,7 +770,7 @@ proven: the decoded exponents equal the original bytes for every row, fallbacks 
 receives identical weights. Whatever produced 0.00037 in the reference, it was not the packing.
 
 **6. What if the real checkpoint has many fallback rows?** The format stays exact; only the saving
-shrinks, linearly in the packed fraction. G-MX2 measures that on CPU before any kernel work.
+shrinks, linearly in the packed fraction. G-MX2 measures that on the CPU.
 
 **7. Why evict-first on weights the next step reads again?** A step streams 4 GB through a 24 MiB L2,
 so no weight line survives to the next step either way. Evict-first decides what else survives within
