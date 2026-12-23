@@ -12,6 +12,7 @@ use sparkplug_core::{EngineError, SamplingParams};
 
 use crate::chat_format::specials;
 use crate::cli::{ReasoningEffort, RunArgs};
+use crate::export_taps::{compared, Parity};
 use crate::fail::{message_of, print, say, Fail, Result, DEVICE_FAULT, IO, OK};
 use crate::model::{self, next_event, Loaded, PoolArgs};
 
@@ -20,9 +21,24 @@ const SAVE_GRACE: Duration = Duration::from_secs(30);
 
 /// The end of a run and of a chat, whatever `came` of it: the flight record gets its last lines and, with
 /// `--ssd-cache`, the next one resumes from what this one leaves on the drive. Of two failures the first one counts.
-pub fn end(mut m: Loaded, a: &RunArgs, came: Result<()>) -> Result<u8> {
+pub fn end(m: Loaded, a: &RunArgs, came: Result<()>) -> Result<u8> {
+    let parity = compared(&m.parity);
+    end_as(m, a, came, parity)
+}
+
+/// [`end`], with what `--backend shadow` has compared. That backend counts a comparison that is out of tolerance and
+/// goes on with the device's result: the answer is printed, and a run that does not look here ends with 0. So the table
+/// and the verdict go to stderr whatever came of the run, and one whose kernels disagree with the reference, or run on
+/// the reference alone, is a device fault. Nothing of it is saved for the next run.
+fn end_as(mut m: Loaded, a: &RunArgs, came: Result<()>, parity: Option<Parity>) -> Result<u8> {
     let traced = m.finish_trace();
+    if let Some(parity) = &parity {
+        parity.say();
+    }
     came?;
+    if let Some(parity) = &parity {
+        parity.verdict("this is no answer of the device alone")?;
+    }
     let saved = match a.engine.ssd_cache.dir {
         Some(_) => m.engine.drain(SAVE_GRACE).map_err(|e| Fail::new(DEVICE_FAULT, format!("--ssd-cache: {}", message_of(&e)))),
         None => Ok(()),
@@ -245,6 +261,35 @@ mod tests {
         assert_eq!((f.code, f.message.as_str(), shown.as_str()), (DEVICE_FAULT, "generation failed: the engine has stopped", "hi"));
         let (answer, _) = follow(vec![started(), Event::Failed(EngineError::Numeric("non-finite logits".into())), tokens("hi")]);
         assert_eq!(answer.unwrap_err().message, "generation failed: non-finite logits");
+    }
+
+    /// `run --backend shadow` never read what the shadow backend had compared: a run whose kernels disagreed with the
+    /// reference printed its answer and ended with 0.
+    #[test]
+    fn a_run_whose_kernels_disagree_with_the_reference_is_a_device_fault() {
+        use clap::Parser;
+        let dir = tempfile::tempdir().unwrap();
+        let recipe = sparkplug_core::RecipeId::W25_INT4_MXFP8;
+        sparkplug_format::fixture::build_artifact(dir.path(), 7, recipe).unwrap();
+        let artifact = dir.path().join(format!("tiny-{}.splug", recipe.name()));
+        let argv = ["sparkplug", "run", artifact.to_str().unwrap(), "-p", "x", "--cpu-affinity", "off"];
+        let crate::cli::Command::Run(a) = crate::cli::Cli::try_parse_from(argv).unwrap().command else { unreachable!() };
+        let ends = |came: Result<()>, parity: Option<Parity>| {
+            let m = model::open_ready(&a.artifact, &a.engine, &PoolArgs::single()).unwrap();
+            end_as(m, &a, came, parity).map_err(|f| (f.code, f.message))
+        };
+        let sound = Parity { launches: 40, table: "fam   output\n".into(), ..Default::default() };
+        assert_eq!((ends(Ok(()), None), ends(Ok(()), Some(sound.clone()))), (Ok(OK), Ok(OK)), "no shadow backend, and one that agrees");
+
+        let failures = vec!["K13 logits: rel 3.1e-2 > 2.0e-3".to_string(), "K03 y: cos 0.9 < 0.999".to_string()];
+        let wrong = Parity { failed: 2, failures, ..sound.clone() };
+        let said = "kernel parity: 2 comparisons out of tolerance, the first: K13 logits: rel 3.1e-2 > 2.0e-3";
+        assert_eq!(ends(Ok(()), Some(wrong.clone())), Err((DEVICE_FAULT, said.into())));
+        let lacking = Parity { reference_only: vec!["K07", "K12"], ..sound };
+        let said = "kernel parity: the device does not run K07, K12, so this is no answer of the device alone";
+        assert_eq!(ends(Ok(()), Some(lacking)), Err((DEVICE_FAULT, said.into())));
+        // Of two failures the first one counts.
+        assert_eq!(ends(Err(Fail::new(IO, "stdout: Broken pipe (os error 32)")), Some(wrong)).unwrap_err().0, IO);
     }
 
     #[test]

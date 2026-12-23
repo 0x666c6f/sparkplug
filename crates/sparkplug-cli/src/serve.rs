@@ -25,6 +25,7 @@ use tokio::signal::unix::{signal, Signal, SignalKind};
 
 use crate::chat_format;
 use crate::cli::{ReasoningEffortArg, ReasoningFieldArg, ServeArgs, StreamGranularityArg};
+use crate::export_taps::{compared, Parity};
 use crate::fail::{leave, message_of, say, Fail, Result, DEVICE_FAULT, IO, OK, UNCLASSIFIED};
 use crate::memory;
 use crate::model::{self, next_event, Loaded, PoolArgs};
@@ -62,6 +63,9 @@ const DISTRUST_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often what found no room on the drive of `--ssd-cache` is tried again: soon after somebody has made
 /// room it is safe, and until then a try costs an idle engine a few milliseconds.
 const ROOM_RETRY: Duration = Duration::from_secs(30);
+
+/// How often a server on `--backend shadow` looks at what that backend has compared.
+const PARITY_LOOK: Duration = Duration::from_secs(5);
 
 /// The end of a server that may not go on: exit code 9, which a supervisor restarts. Starts the clock
 /// on [`FAULT_EXIT`] as well: closing connections, the flight record and the device's own teardown
@@ -221,6 +225,34 @@ async fn check_at_intervals(guard: &Guard, interval: Option<Duration>) -> Infall
         Some(interval) => guard.check_every(interval).await,
         None => std::future::pending().await,
     }
+}
+
+/// What a server on `--backend shadow` has to say of `parity` when more comparisons are out of tolerance than the `told`
+/// it has spoken of.
+fn parity_news(parity: &Parity, told: &mut u64) -> Option<String> {
+    if parity.failed <= *told {
+        return None;
+    }
+    *told = parity.failed;
+    let first = parity.failures.first().map_or_else(String::new, |f| format!(", the first: {f}"));
+    Some(format!(
+        "--backend shadow: {} comparisons out of tolerance{first}; the answers are the device's all the same, and the table comes at the end",
+        parity.failed
+    ))
+}
+
+/// `--backend shadow` counts a comparison that is out of tolerance and goes on with the device's result, and so does
+/// the server: it is run to find such kernels, and a supervisor that restarts it would find nothing. It warns when
+/// there are more of them than before. On any other backend there is nothing to look at.
+async fn watch_parity(m: &Loaded) -> Infallible {
+    let mut told = 0;
+    while let Some(parity) = compared(&m.parity) {
+        if let Some(news) = parity_news(&parity, &mut told) {
+            tracing::warn!("{news}");
+        }
+        tokio::time::sleep(PARITY_LOOK).await;
+    }
+    std::future::pending().await
 }
 
 /// The self-check of a server that is not ready yet: the seconds it took.
@@ -411,6 +443,7 @@ pub fn run(a: ServeArgs) -> Result<u8> {
             why = doomed(&guard, stall) => Some(device_fault(why)),
             never = check_at_intervals(&guard, a.guard.check_interval()) => match never {},
             never = guard.check_after_faults() => match never {},
+            never = watch_parity(&m) => match never {},
         };
         if let Some(failed) = failed {
             // The requests it had are getting their errors: let the responses out, then go.
@@ -455,6 +488,10 @@ pub fn run(a: ServeArgs) -> Result<u8> {
     // The flight record is complete however the server ended; the fault matters more than a record
     // that could not be written.
     let traced = m.finish_trace();
+    // What `--backend shadow` compared, however the server ended: the table of `bench --suite parity` and its verdict.
+    if let Some(parity) = compared(&m.parity) {
+        parity.say();
+    }
     if let (Err(f), Some(_)) = (&ended, guard.verdict()) {
         // Its engine hangs, or would only save what is wrong: nobody waits for it.
         f.say();
@@ -485,6 +522,20 @@ mod tests {
         let mut page = String::new();
         s.read_to_string(&mut page).ok()?;
         page.starts_with("HTTP/1.1 200").then_some(page)
+    }
+
+    /// A server on `--backend shadow` said nothing of a comparison out of tolerance, while it ran or when it stopped.
+    #[test]
+    fn a_shadow_server_warns_when_more_comparisons_are_out_of_tolerance() {
+        let mut told = 0;
+        let mut parity = Parity { launches: 40, ..Default::default() };
+        assert_eq!(parity_news(&parity, &mut told), None, "nothing is wrong");
+        (parity.failed, parity.failures) = (2, vec!["K13 logits: rel 3.1e-2 > 2.0e-3".into()]);
+        let news = parity_news(&parity, &mut told).expect("two are new");
+        assert!(news.starts_with("--backend shadow: 2 comparisons out of tolerance, the first: K13 logits: rel 3.1e-2 > 2.0e-3; "), "{news}");
+        assert_eq!((parity_news(&parity, &mut told), told), (None, 2), "said once");
+        parity.failed = 3;
+        assert!(parity_news(&parity, &mut told).is_some_and(|news| news.contains(": 3 comparisons")));
     }
 
     fn panics(page: &str, place: &str) -> u64 {
