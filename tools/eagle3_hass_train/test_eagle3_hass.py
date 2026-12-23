@@ -222,10 +222,9 @@ class TestThreeTapFusionAndMetrics(unittest.TestCase):
         self.assertAlmostEqual(cosine_lr_multiplier(9, 100, 10, 0.1), 1.0)
         self.assertAlmostEqual(cosine_lr_multiplier(100, 100, 10, 0.1), 0.1)
 
-        el = expected_accepted_length([0.8, 0.5, 0.5])
-        self.assertAlmostEqual(el[1], 1.8)
-        self.assertAlmostEqual(el[2], 2.2)
-        self.assertAlmostEqual(el[3], 2.4)
+        # The π of ADR-013 §2.2, how many of the chains still stand at each draft, and the E[L] that go with it.
+        el = expected_accepted_length([0.6439, 0.4111, 0.2722, 0.1868, 0.1333])
+        self.assertEqual({k: round(v, 3) for k, v in el.items()}, {1: 1.644, 2: 2.055, 3: 2.327, 4: 2.514, 5: 2.647})
 
 
 class TestShardDatasetAndCollector(unittest.TestCase):
