@@ -41,7 +41,7 @@ test('every view can be drawn, whatever the server knows', async () => {
   const known = { ...found, limit: 'idle', advice: 'Ask for something.', parts: [{ id: 'idle', share: 1 }, { id: 'some_day', share: 0 }] };
   const more = {
     past: { '1s': [1, null, 3], '1m': [null, 2] },
-    findings: { schema: 1, unix_ms: START, throughput: known, first_token: { ...found, requests: 0, waiting: 0, refused: 1, mean_ms: null } },
+    findings: { schema: 1, unix_ms: START, throughput: known, first_token: { ...found, requests: 0, waiting: 0, refused: 1, mean_ms: null }, pauses: { ...known, limit: 'prompt', advice: null, text: 'Streams lost 5 %.', parts: [{ id: 'prompt', share: 0.75 }, { id: 'moon', share: 0.25 }], pauses: 20, lost_ms: 6_000, of_writing: 0.05 } },
     // Two blocks of eight experts: in one of them two did all the work, and the other had none.
     experts: {
       schema: 1, phase: 'decode', window_s: 60, blocks: [1, 2], experts: 8, rows: [4, 0], launches: [2, 0], distinct: [4, 0],
@@ -58,6 +58,7 @@ test('every view can be drawn, whatever the server knows', async () => {
         const text = page.text(`#${view}`);
         assert.ok(text.length > 300 && !/NaN|Infinity|undefined|null|\[object/.test(text), `${name}, ${view}, ${range}: ${text}`);
         if (view === 'overview' && name !== 'without telemetry') assert.match(text, /Nobody can say\.100 %No request 100 %some_day 0 %Ask for something\./);
+        if (view === 'overview' && name !== 'without telemetry') assert.match(text, /Where streams stood stillStreams lost 5 %\..*Prompts of others 75 %moon 25 %/);
         if (view === 'weights' && s.engine.moe) assert.match(text, /4 positions seen, with 2 experts each\. A step uses 2\.00 different ones of the 8 in a block/);
       }
     }
@@ -68,8 +69,9 @@ test('every view can be drawn, whatever the server knows', async () => {
 test('a server that was started again has requests of its own', async () => {
   const step = { kind: 'decode_step', at_ms: 40, ms: 25, rows: 3, tokens: 2, streams: 1 };
   const detail = (at, more) => ({ request: ended(7, at, more), spans: [step] });
-  const page = await open({ details: { 7: detail(START - 5_000, { prompt_tokens: 1_111 }) } }, { hash: '#requests/7' });
+  const page = await open({ details: { 7: detail(START - 5_000, { prompt_tokens: 1_111, pauses: [{ at_ms: 1_000, ms: 320, cause: 'prompt', lost_ms: { prompt: 300 }, rows: 4_096, streams: 2 }] }) } }, { hash: '#requests/7' });
   assert.match(page.text('#r-one-facts'), /1,111 tokens/);
+  assert.equal(page.text('#r-one-pauses'), 'Longest pauses while it wroteafter 1.00 s320 ms: prompts of others 300 ms (4,096 rows)');
   assert.match(page.text('#r-one'), /Writing/);
 
   await page.hide(60_000);
@@ -78,6 +80,7 @@ test('a server that was started again has requests of its own', async () => {
   page.server.details = { 7: detail(START + 60_000, { state: 'decoding', finish: null, prompt_tokens: 2_222 }) };
   await page.show();
   assert.match(page.text('#r-one-facts'), /2,222 tokens/);
+  assert.equal(page.text('#r-one-pauses'), '');
   page.server.details = {};
   page.server.snapshot = restarted(START + 120_000, SHA);
   await page.hide();

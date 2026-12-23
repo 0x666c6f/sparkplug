@@ -154,6 +154,15 @@ pub struct Latency {
     pub ttft_us: BTreeMap<String, Dist>, // all, miss, repeat, continuation
     pub itl_columns: Option<Columns>,    // the last 60 s
     pub steps: Vec<ShapeDist>,           // the last 60 s; a step counts once per stream, as on /metrics
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pauses: Option<PauseSplit>, // the long pauses of the last 60 s; None where no stream wrote
+}
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct PauseSplit {
+    pub n: u32,
+    pub lost_ms: BTreeMap<String, f64>, // prompt, slot, restore_ram, restore_ssd, graph, slow_step, other_steps, client, unknown
+    pub written_ms: f64,                // from token to token, summed over the streams
+    pub window_s: u32,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Columns {
@@ -281,6 +290,17 @@ pub struct Request {
     pub prefill_ms: f64,
     pub decode_ms: f64,
     pub finish: Option<String>, // stop, length, cancelled, rejected, failed
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pauses: Vec<StreamPause>, // of 0.1 s or more, at most five, the longest first
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StreamPause {
+    pub at_ms: f64, // when the token before it was there, from the request's arrival on
+    pub ms: f64,
+    pub cause: String,
+    pub lost_ms: BTreeMap<String, f64>,
+    pub rows: u32, // prompt rows of others that were read in it
+    pub streams: u32,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RequestDetail {

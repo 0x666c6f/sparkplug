@@ -106,6 +106,8 @@ impl Cell {
 /// What the minute says.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Minute {
+    /// The times between tokens, added up over all streams.
+    pub written_us: u64,
     pub itl: Option<Dist>,
     pub columns: Option<Columns>,
     pub shapes: Vec<ShapeDist>,
@@ -184,7 +186,8 @@ impl Steps {
         scratch.clear();
         scratch.extend((self.tail..self.written).map(|i| self.at(i).gap));
         let itl = dist(&mut scratch, window_s);
-        let mut out = Minute { columns: columns(&scratch, itl.map_or(0, |d| d.p99)), itl, ..Default::default() };
+        let mut out =
+            Minute { written_us: scratch.iter().map(|g| *g as u64).sum(), columns: columns(&scratch, itl.map_or(0, |d| d.p99)), itl, ..Default::default() };
 
         let (rounds, emitted) = self.by_shape(&mut scratch, self.tail, |s| s.took);
         for (i, c) in self.cells.iter().enumerate().filter(|(_, c)| c.n > 0) {

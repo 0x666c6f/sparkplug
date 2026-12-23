@@ -1,5 +1,5 @@
 //! Spans to events. The only file that knows `SpanKind`, how a span packs its arguments, and which kinds are new.
-use sparkplug_core::telemetry::{CacheOutcome, DraftSource, Ending, Mode, Span, SpanKind, StepShapeWord};
+use sparkplug_core::telemetry::{CacheOutcome, DraftSource, Ending, Mode, RestoreNote, Span, SpanKind, StepNote, StepShapeWord};
 /// Flags of a request, as its first span carries them.
 pub(crate) use sparkplug_core::telemetry::{
     SUBMITTED_CONSTRAINED as CONSTRAINED, SUBMITTED_IGNORE_EOS as IGNORE_EOS, SUBMITTED_LOGPROBS as LOGPROBS, SUBMITTED_STREAM as STREAM,
@@ -60,9 +60,7 @@ pub(crate) fn event(s: &Span) -> Option<Event> {
     let small = |v: u64| v.min(u32::MAX as u64) as u32;
     let what = match s.kind {
         SpanKind::QueueWait => What::Admitted { prompt: small(a[0]) },
-        SpanKind::Restore => {
-            What::Restored { cached: small(a[0]), prompt: small(a[2]), cache: CacheOutcome::ALL.get(a[3] as usize).copied().unwrap_or_default() }
-        }
+        SpanKind::Restore => What::Restored { cached: small(a[0]), prompt: small(a[2]), cache: RestoreNote::unpack(a[3]).cache },
         SpanKind::PrefillChunk => What::Prefilled { reached: small(a[0].saturating_add(a[1])), rows: small(a[1]) },
         SpanKind::FirstToken => What::First { positions: small(a[0].saturating_add(1)) },
         SpanKind::DecodeStep => {
@@ -75,7 +73,7 @@ pub(crate) fn event(s: &Span) -> Option<Event> {
                 // A window that the host or a constraint wrote may be of K = 0 and still say how many of its drafts were kept.
                 accepted: w.n_acc.min(w.k) as u32,
                 emitted: w.n_emit as u32,
-                source: DraftSource::ALL.get(a[3] as usize).copied().unwrap_or_default(),
+                source: StepNote::unpack(a[3]).source,
             })
         }
         SpanKind::BatchStep => What::Tick,

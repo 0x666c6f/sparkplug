@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sparkplug_core::engine::{Engine, Generation};
-use sparkplug_core::telemetry::{Span, SpanKind, StepShapeWord};
+use sparkplug_core::telemetry::{PauseCause, Pauses, Span, SpanKind, StepShapeWord};
 
 use super::*;
 use crate::events::Step;
@@ -447,6 +447,35 @@ fn an_engine_is_not_stuck_because_the_whole_process_stood_still() {
     assert_eq!(b.opened, ["engine_stuck"]);
 }
 
+/// 300 ms of a stream's second go to the prompt of somebody else. The frame says so for a minute, the row of the request as long
+/// as there is one, and nobody else's row.
+#[test]
+fn a_long_pause_is_on_the_row_of_its_request_and_in_the_frame() {
+    let mut b = Bench::new();
+    let (a, c) = (b.fake.begin(100, 5_000), b.fake.begin(100, 100_000));
+    b.run(2, 250_000, &mut |f| f.round(2, took));
+    let quiet = b.s.frame().latency.pauses.unwrap();
+    assert_eq!((quiet.n, quiet.lost_ms.len(), quiet.window_s), (0, 0, 60));
+    assert!(quiet.written_ms > 1_000.0, "two streams for most of a second: {quiet:?}");
+    let mut by = [0; PauseCause::COUNT];
+    by[PauseCause::Prompt as usize] = 300_000;
+    b.input.pauses = vec![Pause { request: a, end_us: b.now, gap_us: 320_000, by, rows: 4_096, streams: 2 }];
+    b.run(1, SECOND, &mut |f| f.round(2, took));
+    b.input.pauses.clear();
+    b.run(1, SECOND, &mut |f| f.round(2, took));
+    let f = b.s.frame();
+    let split = f.latency.pauses.clone().unwrap();
+    assert_eq!((split.n, split.lost_ms), (1, BTreeMap::from([("prompt".to_string(), 300.0)])));
+    let shown = &f.requests[0].pauses;
+    assert_eq!((shown.len(), shown[0].ms, shown[0].cause.as_str(), shown[0].rows), (1, 320.0, "prompt", 4_096));
+    assert_eq!((b.s.request(a).unwrap().pauses, b.s.request(c).unwrap().pauses.len()), (shown.clone(), 0));
+    b.fake.end(0, "stop");
+    b.run(1, SECOND, &mut |f| f.round(2, took));
+    assert_eq!(b.s.requests().1[0].pauses, *shown, "also when it is over");
+    b.run(60, SECOND, &mut |f| f.round(2, took));
+    assert_eq!(b.s.frame().latency.pauses.unwrap().n, 0, "a minute later");
+}
+
 /// Whoever asks for one request gets the row that the frame has.
 #[test]
 fn the_page_of_a_request_and_the_table_say_the_same() {
@@ -723,6 +752,7 @@ impl Watching {
             profile_mem: false,
             cursor: 0,
             spans: vec![],
+            pauses: Pauses::default(),
             at: None,
         };
         Watching { s: Sampler::new(fixed), probe, input: Input::new() }

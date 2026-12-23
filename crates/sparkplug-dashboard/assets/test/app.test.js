@@ -631,6 +631,12 @@ test('a finished request is there once, and the list has an end', () => {
   assert.deepEqual(app.withFinished(app.withFinished([ended(6, 4_000)], long), short).map(r => r.id), [7, 8, 6]);
 });
 
+test('a long pause says what took how much of it, the most first', () => {
+  const pause = { at_ms: 1_000, ms: 320, cause: 'prompt', lost_ms: { restore_ram: 12, prompt: 288 }, rows: 4_096, streams: 2 };
+  assert.equal(app.pauseText(pause), '320 ms: prompts of others 288 ms (4,096 rows), restoring from RAM 12.0 ms');
+  assert.equal(app.pauseText({ ...pause, lost_ms: { some_day: 300 } }), '320 ms: some day 300 ms', 'a cause that has no name here');
+});
+
 test('a request whose end the server has missed is not counted as answered', () => {
   assert.equal(app.ending(null), null);
   const e = new app.Endings();

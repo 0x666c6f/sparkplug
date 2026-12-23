@@ -6,6 +6,7 @@
 //! |---|---|---|
 //! | `throughput` | the last 10 s of the engine | [`Work`] |
 //! | `first_token` | what requests waited for their first token in the last 5 min | [`Wait`] |
+//! | `pauses` | what streams lost in long pauses between two tokens in the last 60 s | [`Cause`] |
 //!
 //! The engine runs one program at a time, and a request does one thing at a time. So the parts add up to all of the
 //! time, and the largest one is the limit. No threshold is needed for that: if a part takes the share `s`, all work on
@@ -13,6 +14,8 @@
 //!
 //! Nothing is measured here. It is worked out from a `Snapshot`, and where that does not know enough, the answer says
 //! so instead of guessing.
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 /// Of the answer.
@@ -21,6 +24,8 @@ const SCHEMA: u32 = 1;
 const BUSY_S: f64 = 10.0;
 /// The time that a frame's percentiles of the first token are over, in s.
 const FIRST_TOKENS_S: f64 = 300.0;
+/// The time that a frame's pauses are over, in s.
+const PAUSES_S: f64 = 60.0;
 /// Longer than any request has waited, in ms: three thousand years. Sums of such times and shares of them are numbers still.
 const LONGEST_WAIT_MS: f64 = 1e14;
 /// The most rows of prompts that one pass can have (`--max-prefill-rows`).
@@ -40,6 +45,7 @@ pub(crate) struct Bottlenecks {
     unix_ms: u64,
     throughput: Finding<Work>,
     first_token: FirstToken,
+    pauses: Pauses,
 }
 
 /// Where a time went.
@@ -98,6 +104,40 @@ impl Wait {
     const ALL: [Wait; 4] = [Wait::Queue, Wait::Restore, Wait::Prompt, Wait::Others];
 }
 
+/// What the engine did while a stream stood still. The names are those of `sparkplug_stream_pauses_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Cause {
+    /// It read the prompts of others.
+    Prompt,
+    /// It gave a request a slot, out of the slots or with nothing in it.
+    Slot,
+    RestoreRam,
+    RestoreSsd,
+    /// It captured a step program as a graph.
+    Graph,
+    /// A step took longer than usual.
+    SlowStep,
+    /// It ran the usual steps of streams in other programs.
+    OtherSteps,
+    /// The client had not read what was there.
+    Client,
+    /// Nobody knows, or this version has no name for it.
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+struct Pauses {
+    #[serde(flatten)]
+    finding: Finding<Cause>,
+    /// How many long pauses there were: 0.1 s or more, at least half of it lost.
+    pauses: u32,
+    /// The time lost in them, over all streams, and its share of the time in which these wrote.
+    lost_ms: f64,
+    of_writing: Option<f64>,
+}
+
 #[derive(Debug, PartialEq, Serialize)]
 struct FirstToken {
     #[serde(flatten)]
@@ -115,7 +155,7 @@ struct FirstToken {
 /// What holds the server back, by one of its snapshots.
 pub(crate) fn find(snapshot: &str) -> serde_json::Result<Bottlenecks> {
     let s: Snapshot = serde_json::from_str(snapshot)?;
-    Ok(Bottlenecks { schema: SCHEMA, unix_ms: s.frame.unix_ms, throughput: throughput(&s), first_token: first_token(&s) })
+    Ok(Bottlenecks { schema: SCHEMA, unix_ms: s.frame.unix_ms, throughput: throughput(&s), first_token: first_token(&s), pauses: pauses(&s) })
 }
 
 fn throughput(s: &Snapshot) -> Finding<Work> {
@@ -185,6 +225,48 @@ fn first_token(s: &Snapshot) -> FirstToken {
         refused: s.recent.iter().filter(|r| r.refused() && r.ended() >= since).count(),
         mean_ms,
     }
+}
+
+fn pauses(s: &Snapshot) -> Pauses {
+    let nothing = |window_s, why| Pauses { finding: Finding::unknown(window_s, why), pauses: 0, lost_ms: 0.0, of_writing: None };
+    let split = match &s.frame.latency.pauses {
+        _ if !s.records() => return nothing(PAUSES_S, NOT_RECORDED),
+        None => return nothing(PAUSES_S, "No stream wrote in the last 60 s."),
+        Some(split) => split,
+    };
+    // One that is not a time, or less than none, is none.
+    let times: Vec<(Cause, f64)> = split.lost_ms.iter().map(|(&c, &ms)| (c, ms.clamp(0.0, LONGEST_WAIT_MS))).collect();
+    let lost_ms: f64 = times.iter().map(|t| t.1).sum();
+    let of_writing = (split.written_ms > 0.0).then(|| (lost_ms / split.written_ms).min(1.0));
+    let finding = match of_writing {
+        Some(of) if lost_ms > 0.0 => longest_pause(s, split.n, of, &times),
+        _ => Finding { parts: vec![], ..Finding::unknown(PAUSES_S, "No stream paused for 0.1 s or more in the last 60 s.") },
+    };
+    Pauses { finding, pauses: split.n, lost_ms, of_writing }
+}
+
+fn longest_pause(s: &Snapshot, n: u32, of_writing: f64, times: &[(Cause, f64)]) -> Finding<Cause> {
+    let (parts, most) = divide(times);
+    let (what, advice) = match most.id {
+        Cause::Prompt => (
+            "the engine read prompts of other requests",
+            Some("With fewer --interleaved-prefill-rows each of these pauses is shorter, and there are more of them: a prompt then takes more passes."),
+        ),
+        Cause::Slot => ("the engine gave other requests a slot", None),
+        Cause::RestoreRam => ("the engine brought prefixes back from RAM", None),
+        Cause::RestoreSsd => (
+            "the engine brought prefixes back from the SSD",
+            on(s.series.ssd_cache).then_some("What is in RAM comes back sooner than what is on the SSD: a larger --ram-tier keeps more there."),
+        ),
+        Cause::Graph => ("the engine captured programs as graphs, which happens once for each shape of a step", None),
+        Cause::SlowStep => ("their own steps took longer than usual", None),
+        Cause::OtherSteps => ("the engine ran steps of other streams", None),
+        Cause::Client => ("their clients did not read what was there", None),
+        Cause::Unknown => ("no record says what the engine did", None),
+    };
+    let pauses = if n == 1 { "one long pause".into() } else { format!("{n} long pauses") };
+    let text = format!("Streams lost {} of their writing time in {pauses}. For {} of that {what}.", percent(of_writing), percent(most.share));
+    Finding { limit: Some(most.id), text, advice: advice.map(Into::into), window_s: PAUSES_S, parts }
 }
 
 /// A request and what it waited for, in ms, in the order of [`Wait::ALL`].
@@ -466,7 +548,8 @@ read! {
     Decode { busy_ratio: Option<f64> }
     Prefill { busy_ratio: Option<f64>, tokens_per_s: Rate }
     Rate { ewma10: Option<f64> }
-    Latency { itl_us: Option<Gap> }
+    Latency { itl_us: Option<Gap>, pauses: Option<PauseSplit> }
+    PauseSplit { n: u32, lost_ms: BTreeMap<Cause, f64>, written_ms: f64 }
     Gap { p50: u32 }
     Memory { total_bytes: u64, available_bytes: u64, vram: Option<Vram> }
     Vram { total_bytes: u64, free_bytes: u64 }
@@ -617,6 +700,34 @@ mod tests {
             let t = with(&[&at[..], &[("/frame/bandwidth/bytes_per_s", bytes_per_s), ("/frame/requests", requests)]].concat()).throughput;
             assert_eq!((t.limit, shares(&t), t.text.as_str(), t.window_s), (Some(limit), parts, text, 10.0));
         }
+    }
+
+    /// Two streams that wrote for a minute lost 6 s of 120 in 20 long pauses, 4.5 s of it to prompts.
+    #[test]
+    fn the_long_pauses_of_the_streams_are_divided_by_what_the_engine_did() {
+        let split = |lost: Value| json!({"itl_us": {"p50": 25_000}, "pauses": {"n": 20, "lost_ms": lost, "written_ms": 120_000.0, "window_s": 60}});
+        let p = with(&[("/frame/latency", split(json!({"prompt": 4_500.0, "restore_ram": 900.0, "unknown": 600.0})))]).pauses;
+        assert_eq!((p.pauses, p.lost_ms, p.of_writing, p.finding.limit), (20, 6_000.0, Some(0.05), Some(Cause::Prompt)));
+        assert_eq!(p.finding.parts.iter().map(|p| p.id).collect::<Vec<_>>(), [Cause::Prompt, Cause::RestoreRam, Cause::Unknown]);
+        assert_eq!(shares(&p.finding), [0.75, 0.15, 0.1]);
+        assert_eq!(p.finding.text, "Streams lost 5 % of their writing time in 20 long pauses. For 75 % of that the engine read prompts of other requests.");
+        assert!(p.finding.advice.unwrap().contains("--interleaved-prefill-rows"));
+        for cause in ["prompt", "slot", "restore_ram", "restore_ssd", "graph", "slow_step", "other_steps", "client", "unknown"] {
+            let p = with(&[("/frame/latency", split(json!({ cause: 100.0 })))]).pauses;
+            assert_eq!(serde_json::to_value(p.finding.limit).unwrap(), cause);
+        }
+        // A cause that a later version has.
+        let p = with(&[("/frame/latency", split(json!({"moon": 100.0})))]).pauses;
+        assert_eq!(p.finding.limit, Some(Cause::Unknown));
+        let none = with(&[("/frame/latency", split(json!({})))]).pauses;
+        assert_eq!(
+            (none.finding.limit, none.finding.text.as_str(), none.of_writing),
+            (None, "No stream paused for 0.1 s or more in the last 60 s.", Some(0.0))
+        );
+        let quiet = with(&[]).pauses;
+        assert_eq!((quiet.finding.text.as_str(), quiet.of_writing), ("No stream wrote in the last 60 s.", None));
+        let off = with(&[("/series/sparkplug_telemetry_enabled", json!(0.0))]).pauses;
+        assert_eq!(off.finding.text, NOT_RECORDED);
     }
 
     #[test]

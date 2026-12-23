@@ -547,8 +547,8 @@ export function headFigures(n) {
 }
 
 /** The parts of a finding as those of a bar. `whole` is the time that they share, in ms. */
-export const partsOf = (finding, whole) => finding.parts.map(({ id, share }) => {
-  const [name, color] = LIMITS[id] ?? [id, 'c-grey'];
+export const partsOf = (finding, whole, names = LIMITS) => finding.parts.map(({ id, share }) => {
+  const [name, color] = names[id] ?? [id, 'c-grey'];
   return { name, color, value: share, text: ms(share * whole) };
 });
 
@@ -593,6 +593,11 @@ const LIMITS = {
   idle: ['No request', 'c-free'], host: ['Between programs', 'c-grey'], prompts: ['Reading prompts', 'c-orange'],
   memory: ['Steps, reading memory', 'c-blue'], compute: ['Steps, computing', 'c-p50'], steps: ['Steps', 'c-blue'],
   queue: ['In the queue', 'c-grey'], restore: ['Restoring', 'c-aqua'], prompt: ['Reading the prompt', 'c-orange'], others: ['First step, turns of others', 'c-violet'],
+};
+/** What the engine did while a stream stood still (`sparkplug_stream_pauses_total`). */
+const CAUSES = {
+  prompt: ['Prompts of others', 'c-orange'], slot: ['Giving out a slot', 'c-slots'], restore_ram: ['Restoring from RAM', 'c-ram'], restore_ssd: ['Restoring from the SSD', 'c-ssd'],
+  graph: ['Capturing a graph', 'c-violet'], slow_step: ['A slow step', 'c-red'], other_steps: ['Steps of others', 'c-blue'], client: ['The client did not read', 'c-aqua'], unknown: ['Not known', 'c-grey'],
 };
 const WORK = { queued: 'waiting', restoring: 'restoring', prefilling: 'reading', decoding: 'writing', finalizing: 'finishing', done: 'done' };
 const ENDED = { stop: 'answered', tool_calls: 'answered', length: 'length limit', cancelled: 'cancelled', rejected: 'refused', failed: 'failed' };
@@ -865,18 +870,22 @@ function limits(d) {
   if (off) return;
   if (!data || !records(d)) {
     put('o-throughput', nothing(absent(d, 'Asking the server …')));
-    return put('o-first');
+    put('o-first');
+    return put('o-pauses');
   }
-  const finding = (id, title, f, whole, note) => {
-    const parts = partsOf(f, whole);
+  const finding = (id, title, f, whole, note, names) => {
+    const parts = partsOf(f, whole, names);
     put(id, ['h4', null, title], f.limit === null ? nothing(f.text) : ['p', null, f.text],
       ...(parts.length ? [segments(parts, $(id).clientWidth),
         ['ul', { class: 'legend' }, ...parts.map(p => ['li', { key: p.name }, ['i', { class: `key ${p.color}` }], `${p.name} `, ['b', null, percent(p.value)]])]] : []),
       f.advice && ['p', null, f.advice], note && ['p', { class: 'note' }, note]);
   };
-  const { throughput, first_token: first } = data;
+  const { throughput, first_token: first, pauses } = data;
   finding('o-throughput', 'The time of the engine', throughput, throughput.window_s * 1_000);
   finding('o-first', 'The wait for the first token', first, first.mean_ms, whose(first));
+  // A server of an earlier version does not say.
+  $('o-pauses').hidden = !pauses;
+  if (pauses) finding('o-pauses', 'Where streams stood still', pauses, pauses.lost_ms, 'Over the last 60 s: gaps of 0.1 s or more between two tokens of a stream.', CAUSES);
 }
 
 /** One row for each slot, the bars side by side in time, and then who waits. */
@@ -1213,6 +1222,15 @@ function finished(d) {
       { n: fixed(r.output_tokens) }, { n: ms(r.ttft_ms) }, { n: us(r.itl_p95_us) }, { n: rate(r.tokens_per_s) }, { n: ms(r.age_ms) }, phaseBar(r)] })), { class: 'wide' }) : nothing(d.finished.length ? 'None of the last requests ended like this.' : absent(d, 'No request has ended yet.')));
 }
 
+/** A long pause of a stream: how long it was, and what took how much of it, the most first. */
+export function pauseText(p) {
+  const parts = Object.entries(p.lost_ms).sort((a, b) => b[1] - a[1]).map(([id, lost]) => {
+    const name = (CAUSES[id]?.[0] ?? id.replaceAll('_', ' ')).replace(/^[A-Z](?=[a-z ])/, c => c.toLowerCase());
+    return `${name} ${ms(lost)}${id === 'prompt' ? ` (${many(p.rows, 'row')})` : ''}`;
+  });
+  return `${ms(p.ms)}: ${parts.join(', ')}`;
+}
+
 /** What the server writes down about a request that is no work on it. */
 const MARKS = new Set(['submitted', 'finished', 'trace_parent', 'batch_step']);
 
@@ -1225,6 +1243,7 @@ function requestCard(d) {
   $('r-one').hidden = !spans.length;
   put('r-one-title', `Request #${place.request}`);
   put('r-one-note', detail.data && !spans.length ? 'Its passes and steps are no longer kept: only those of about the last minute are.' : '');
+  if (!r) put('r-one-pauses');
   if (!r) return put('r-one-facts', nothing(detail.missing ?? 'Asking the server …'));
   const over = r.state === 'done';
   const time = phases(r);
@@ -1236,6 +1255,7 @@ function requestCard(d) {
     ['Kind', kindOf(r)]]),
   ['ul', { class: 'legend' }, ...PHASES.filter(([key]) => time[key] > 0).map(([key, name, color]) => ['li', { key }, ['i', { class: `key ${color}` }], `${name} `, ['b', null, ms(time[key])],
     key === 'read' && turns(r) && `(${ms(r.prefill_ms)} without the turns of others)`])], phaseBar(r));
+  put('r-one-pauses', ...(r.pauses?.length ? [['h4', null, 'Longest pauses while it wrote'], ['ul', { class: 'past' }, ...r.pauses.map(p => ['li', { key: p.at_ms }, ['span', null, `after ${ms(p.at_ms)}`], ['span', null, pauseText(p)]])]] : []));
   if (!spans.length) return;
   const all = chart('r-one', SpanChart, {});
   if (all.shown === detail.data) return;
@@ -1565,7 +1585,7 @@ function start() {
   addEventListener('hashchange', go);
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => charts['w-experts-card']?.draw());
   document.addEventListener('visibilitychange', () => (document.hidden ? link.close() : link.open()));
-  for (const id of ['o-tiles', 'o-throughput', 'o-first', 'o-streams', 'm-where', 'm-cache', 'r-now', 'r-finished', 'r-one-facts']) tipsFor($(id));
+  for (const id of ['o-tiles', 'o-throughput', 'o-first', 'o-pauses', 'o-streams', 'm-where', 'm-cache', 'r-now', 'r-finished', 'r-one-facts']) tipsFor($(id));
   setInterval(banner, 1_000);
   setInterval(askFindings, 2_000);
   setInterval(askExperts, 2_000);

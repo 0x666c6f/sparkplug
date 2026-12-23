@@ -185,6 +185,22 @@ pub struct Latency {
     pub itl_columns: Option<Columns>,
     /// The last 60 s; a step counts once per stream, as on `/metrics`.
     pub steps: Vec<ShapeDist>,
+    /// The long pauses of the last 60 s; `None` where no stream wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pauses: Option<PauseSplit>,
+}
+
+/// What streams lost in their long pauses: gaps between two tokens of 0.1 s or more, of which at least half was not the
+/// usual time of the stream's own step.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct PauseSplit {
+    pub n: u32,
+    /// By what the engine did meanwhile: `prompt`, `slot`, `restore_ram`, `restore_ssd`, `graph`, `slow_step`, `other_steps`,
+    /// `client`, `unknown`. Two streams that wait for the same thing both count.
+    pub lost_ms: BTreeMap<String, f64>,
+    /// The time that streams wrote, long pauses included: from token to token, summed over them.
+    pub written_ms: f64,
+    pub window_s: u32,
 }
 
 /// At most 48 columns of equal width; the last one holds everything above.
@@ -340,6 +356,24 @@ pub struct Request {
     pub decode_ms: f64,
     /// `stop`, `length`, `cancelled`, `rejected`, `failed`.
     pub finish: Option<String>,
+    /// Its longest pauses of 0.1 s or more, at most five, the longest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pauses: Vec<StreamPause>,
+}
+
+/// A long pause between two tokens, as [`PauseSplit`] counts them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StreamPause {
+    /// When the token before it was there, from the request's arrival on.
+    pub at_ms: f64,
+    pub ms: f64,
+    /// What took the most of it.
+    pub cause: String,
+    /// All that took part of it. The rest is the usual time of its own step.
+    pub lost_ms: BTreeMap<String, f64>,
+    /// Prompt rows of others that were read in it.
+    pub rows: u32,
+    pub streams: u32,
 }
 
 /// `/debug/requests/{id}`: at most 512 spans.

@@ -596,6 +596,7 @@ impl World {
                 prefill_ms: 0.0,
                 decode_ms: 0.0,
                 finish: None,
+                pauses: vec![],
             };
             let s = Running { r, client: i, wants, ends, written: 0.0, reading: 0.0, lately: VecDeque::new() };
             if self.queue.len() < QUEUE {
@@ -911,6 +912,12 @@ impl World {
                 ttft_us,
                 itl_columns: (steps >= 1.0).then(|| columns(&itl)),
                 steps: shapes.iter().map(shape).collect(),
+                // Every stream but the one whose prompt it is waits for a pass.
+                pauses: mean_streams.map(|n| {
+                    let lost = (n - 1.0).max(0.0) * all.reading_ms;
+                    let lost_ms = BTreeMap::from([("prompt".into(), lost), ("restore_ram".into(), 0.03 * lost), ("unknown".into(), 0.01 * lost)]);
+                    PauseSplit { n: (lost / 290.0) as u32, lost_ms, written_ms: n * all_ms, window_s: 60 }
+                }),
             },
             memory: self.memory(),
             bandwidth,
@@ -1326,7 +1333,7 @@ fn unrecorded(f: Frame) -> Frame {
             ..f.decode
         },
         prefill: Prefill { tokens_per_s: never(), busy_ratio: 0.0, ..f.prefill },
-        latency: Latency { itl_us: None, tpot_us: None, ttft_us: BTreeMap::new(), itl_columns: None, steps: vec![] },
+        latency: Latency { itl_us: None, tpot_us: None, ttft_us: BTreeMap::new(), itl_columns: None, steps: vec![], pauses: None },
         memory: Memory { rows, slots, ..f.memory },
         bandwidth: None,
         requests: vec![],

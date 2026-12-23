@@ -8,6 +8,7 @@ use sparkplug_core::telemetry::{CacheOutcome, DraftSource, Mode};
 
 use crate::dist::dist;
 use crate::events::{Event, Step, What, CONSTRAINED, IGNORE_EOS, LOGPROBS, STREAM};
+use crate::pauses::Worst;
 use crate::rates::SECOND;
 use crate::schema::{Dist, Phase, Request, SlotUse};
 
@@ -207,6 +208,8 @@ pub(crate) struct Table {
     /// Tokens of finished requests that no span told.
     missed: i64,
     restored: u64,
+    /// The long pauses of the open rows.
+    pub worst: Worst,
     scratch: Vec<u32>,
 }
 
@@ -226,6 +229,7 @@ impl Table {
             stepped: 0,
             missed: 0,
             restored: 0,
+            worst: Worst::default(),
             scratch: Vec::with_capacity(GAPS),
         }
     }
@@ -404,6 +408,7 @@ impl Table {
         }
         let mut done = self.show(&row, at, at, false);
         (done.state, done.finish) = (Phase::Done, finish.map(Into::into));
+        self.worst.forget(row.id);
         if let Some(slot) = row.slot.and_then(|s| self.slots.get_mut(s as usize)).filter(|s| s.request == Some(row.id)) {
             (slot.active, slot.positions) = (false, row.positions);
         }
@@ -493,6 +498,8 @@ impl Table {
     /// The percentiles of the open rows. Once a second is often enough.
     pub fn percentiles(&mut self) {
         (0..self.open.len()).for_each(|i| self.p95(i));
+        let open = &self.open;
+        self.worst.keep(|id| open.binary_search_by_key(&id, |r| r.id).is_ok());
     }
 
     fn show(&self, r: &Row, now: u64, known: u64, repeats: bool) -> Request {
@@ -538,6 +545,7 @@ impl Table {
             prefill_ms: ms(r.prefill),
             decode_ms: r.first.map_or(0.0, |first| ms(now.max(first) - first)),
             finish: None,
+            pauses: self.worst.show(r.id, r.submitted),
         }
     }
 

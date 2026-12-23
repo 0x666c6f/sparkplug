@@ -177,6 +177,12 @@ All notable changes to this project are documented in this file. The format is b
 - [docs/CODING_AGENTS.md](docs/CODING_AGENTS.md): how to use Claude Code and Codex CLI with a Sparkplug server.
 - `cargo run -p sparkplug-server --example scripted`: a server whose answers come from a file, for trying a client without a
   model. No program that is built for use has any of it.
+- `/metrics` says why streams pause: `stream_pauses_total` and `stream_pause_lost_seconds_total` divide the long gaps between
+  two tokens (0.1 s or more) by what the engine did meanwhile: read another prompt, gave out a slot, restored from RAM or
+  the SSD, captured a graph, ran a slow step or the steps of others, waited for the client, or unknown. The page of a
+  request has its worst pauses with their causes, the bottleneck answer has a part `pauses`, and the spans `restore`,
+  `first_token` and `decode_step` of the flight record have `from`, `graph_us` and `client_waited` where they apply
+  ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.8).
 
 ### Changed
 
