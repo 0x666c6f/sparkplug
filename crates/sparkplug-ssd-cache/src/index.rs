@@ -51,6 +51,8 @@ pub(crate) struct Ckpt {
     pub rec: Rec,
     /// Logical time of the last use; the smallest is evicted first.
     pub tick: u64,
+    /// A read of it failed: no lookup returns it, the writer deletes it.
+    quarantined: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -66,8 +68,9 @@ pub(crate) struct Node {
     pub ends: Vec<(u64, Key)>,
     /// Restores and transactions that need this node to stay.
     pub pins: u32,
-    /// A read of this node failed verification: no lookup returns it, the writer deletes it.
-    pub quarantined: bool,
+    /// A read of the KV strip failed: no lookup gets here or past here, the writer deletes the node with
+    /// all that hangs from it.
+    quarantined: bool,
 }
 
 impl Node {
@@ -77,6 +80,11 @@ impl Node {
 
     fn is_leaf(&self) -> bool {
         self.children.is_empty() && self.ends.is_empty()
+    }
+
+    /// The GDP checkpoint, if a lookup may use it.
+    pub fn restore_point(&self) -> Option<Rec> {
+        self.ckpt.filter(|c| !c.quarantined).map(|c| c.rec)
     }
 
     /// Whether nothing needs this node: neither what hangs from it nor a GDP checkpoint nor a pin.
@@ -137,7 +145,7 @@ impl Index {
         self.nodes.get(key)
     }
 
-    /// A node a lookup may use.
+    /// A node a lookup may use. Its GDP checkpoint is another question: [`Node::restore_point`].
     pub fn usable(&self, key: &Key) -> Option<&Node> {
         self.nodes.get(key).filter(|n| !n.quarantined)
     }
@@ -216,7 +224,7 @@ impl Index {
         }
         // Ticks are unique: a replayed tick that is already taken moves to a fresh one.
         let tick = if tick == 0 || self.lru.contains_key(&tick) { self.clock + 1 } else { tick };
-        n.ckpt = Some(Ckpt { rec, tick });
+        n.ckpt = Some(Ckpt { rec, tick, quarantined: false });
         *self.positions.entry(n.position).or_default() += 1;
         self.lru.insert(tick, key);
         self.clock = self.clock.max(tick);
@@ -260,17 +268,16 @@ impl Index {
         }
     }
 
-    pub fn quarantine(&mut self, key: &Key) {
-        if let Some(n) = self.nodes.get_mut(key) {
-            n.quarantined = true;
-        }
-    }
-
-    /// The node's bad record is gone and the node survived it: lookups may use it again.
-    pub fn release_quarantine(&mut self, key: &Key) {
-        if let Some(n) = self.nodes.get_mut(key) {
-            n.quarantined = false;
-        }
+    /// Hides the record `rec` from every lookup, and with a KV strip what hangs from it. Returns whether this
+    /// call did: another reader may have been faster, or another record may have come in its place since.
+    pub fn quarantine(&mut self, kind: Kind, key: &Key, rec: &Rec) -> bool {
+        let Some(n) = self.nodes.get_mut(key) else { return false };
+        let hidden = match (kind, &mut n.ckpt) {
+            (Kind::Kv, _) if n.kv == Some(*rec) => &mut n.quarantined,
+            (Kind::Checkpoint, Some(c)) if c.rec == *rec => &mut c.quarantined,
+            _ => return false,
+        };
+        !std::mem::replace(hidden, true)
     }
 
     /// The node whose GDP checkpoint was used least recently and that nothing pins.
@@ -708,12 +715,52 @@ mod tests {
     }
 
     #[test]
-    fn quarantined_nodes_are_invisible_to_lookups_but_still_there() {
+    fn a_quarantined_strip_is_invisible_to_lookups_but_still_there() {
         let mut ix = tree();
-        ix.quarantine(&key(4));
+        assert!(ix.quarantine(Kind::Kv, &key(4), &rec(4, 10)));
+        assert!(!ix.quarantine(Kind::Kv, &key(4), &rec(4, 10)), "once is enough");
         assert!(ix.usable(&key(4)).is_none());
         assert!(ix.get(&key(4)).is_some());
         assert!(!ix.pin(&key(4)));
         assert!(ix.usable(&key(5)).is_some(), "the walk never gets here, but the flag is per node");
+        // Its neighbour below the same node is as good as ever.
+        assert!(ix.usable(&key(3)).is_some_and(|n| n.restore_point() == Some(rec(6, 100))));
+    }
+
+    #[test]
+    fn a_quarantined_checkpoint_does_not_stand_in_the_way_of_what_hangs_below() {
+        let mut ix = tree();
+        let tick = ix.next_tick();
+        ix.set_ckpt(key(4), rec(8, 100), tick).unwrap();
+        assert_eq!(ix.usable(&key(4)).unwrap().restore_point(), Some(rec(8, 100)));
+        assert!(ix.quarantine(Kind::Checkpoint, &key(4), &rec(8, 100)));
+        assert!(!ix.quarantine(Kind::Checkpoint, &key(4), &rec(8, 100)), "once is enough");
+        let node = ix.usable(&key(4)).expect("a lookup gets past it");
+        assert!(node.ckpt.is_some() && node.restore_point().is_none());
+        assert!(ix.pin(&key(4)), "a transaction can still hang something from it");
+        ix.unpin(&key(4));
+        ix.check().unwrap();
+        // The quarantine goes with the record: the next one is another.
+        let mut out = vec![];
+        assert!(ix.remove_ckpt(&key(4), &mut out));
+        ix.set_ckpt(key(4), rec(9, 100), tick + 1).unwrap();
+        assert_eq!(ix.usable(&key(4)).unwrap().restore_point(), Some(rec(9, 100)));
+        ix.check().unwrap();
+    }
+
+    #[test]
+    fn only_the_very_record_that_was_read_is_quarantined() {
+        let mut ix = tree();
+        // The same place and another number, the same number in another place, another kind, another node.
+        let elsewhere = Rec { loc: Loc { segment: 2, ..rec(4, 10).loc }, seq: 4 };
+        for (kind, k, rec) in
+            [(Kind::Kv, 4, Rec { seq: 9, ..rec(4, 10) }), (Kind::Kv, 4, elsewhere), (Kind::Checkpoint, 4, rec(4, 10)), (Kind::Kv, 9, rec(4, 10))]
+        {
+            assert!(!ix.quarantine(kind, &key(k), &rec), "{kind:?} {rec:?} under {k}");
+        }
+        assert!(!ix.quarantine(Kind::Kv, &key(0), &rec(4, 10)), "the root holds nothing");
+        assert!(!ix.quarantine(Kind::Checkpoint, &key(3), &rec(7, 100)));
+        assert!([3, 4, 5].iter().all(|k| ix.usable(&key(*k)).is_some()));
+        assert!([3, 5].iter().all(|k| ix.get(&key(*k)).unwrap().restore_point().is_some()));
     }
 }

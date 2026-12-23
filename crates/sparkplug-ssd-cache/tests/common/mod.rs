@@ -543,6 +543,13 @@ impl Engine {
         bytes[e.loc.offset as usize + RECORD_HEADER_BYTES + 300] ^= 1;
         self.fs.overwrite(&path, bytes);
     }
+
+    /// The drive cannot read a sector of a record any more.
+    pub fn spoil(&mut self, e: &Entry) {
+        self.damaged.insert((e.kind, e.key));
+        let path = Path::new(DIR).join(names(&self.setup.geometry).dir_name()).join(segment_file_name(e.loc.segment));
+        self.fs.spoil(&path, e.loc.offset..e.loc.offset + 1, std::io::ErrorKind::Other);
+    }
 }
 
 pub fn names(g: &StateGeometry) -> Namespace {

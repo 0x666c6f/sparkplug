@@ -13,6 +13,9 @@
 //! failed, everybody still reads what was written, and no later flush brings it to the drive: Linux takes
 //! such pages for written. Only direct I/O shows what the drive has.
 //!
+//! A fault fires once. Sectors that have gone bad ([`SimFs::spoil`]) fail every read that touches them,
+//! until somebody writes them again.
+//!
 //! Direct handles check what `O_DIRECT` demands (block-aligned offset, length and buffer), so the
 //! simulation also catches I/O the real drive would refuse.
 use std::collections::{BTreeMap, BTreeSet};
@@ -97,10 +100,25 @@ struct FileObj {
     /// The blocks written since the last flush: the drive may be at any of them when the power goes, also at one
     /// that says the same as before.
     written: BTreeSet<usize>,
+    /// The blocks the drive cannot read, and what it answers.
+    bad: BTreeMap<usize, io::ErrorKind>,
     modified: u64,
 }
 
 impl FileObj {
+    fn new(modified: u64) -> FileObj {
+        let (stranded, written, bad) = Default::default();
+        FileObj { data: vec![], durable: vec![], alloc: vec![], stranded, written, bad, modified }
+    }
+
+    /// Fails if a block of `bytes` has gone bad.
+    fn readable(&self, bytes: std::ops::Range<usize>) -> io::Result<()> {
+        match self.bad.range(bytes.start / B..bytes.end.div_ceil(B)).next() {
+            Some((_, error)) => Err(io::Error::new(*error, "a bad sector")),
+            None => Ok(()),
+        }
+    }
+
     /// The blocks in which the process sees something else than the drive has.
     fn unflushed(&self) -> impl Iterator<Item = usize> + '_ {
         let block = |of: &[u8], i: usize| of.get(i * B..).map(|rest| rest[..rest.len().min(B)].to_vec()).unwrap_or_default();
@@ -247,7 +265,7 @@ impl CrashImage {
                 Unsynced::Noise(seed) => tear(f, &mut Rng::new(seed ^ (id as u64) << 32), true),
             };
             let alloc = content.chunks(B).map(|b| b.iter().any(|&x| x != 0)).collect();
-            files.push(FileObj { durable: content.clone(), data: content, alloc, stranded: BTreeSet::new(), written: BTreeSet::new(), modified: f.modified });
+            files.push(FileObj { durable: content.clone(), data: content, alloc, bad: f.bad.clone(), ..FileObj::new(f.modified) });
         }
         let tree = Tree { files, durable_names: names.clone(), names, dirs: self.tree.dirs.clone(), journal: vec![] };
         SimFs::from_tree(tree)
@@ -449,7 +467,8 @@ impl SimFs {
         g.tree.names.get(path).map(|&id| g.tree.files[id].data.clone())
     }
 
-    /// Replaces a file's bytes behind the store's back, durably (bit rot, a lost write, an edit).
+    /// Replaces a file's bytes behind the store's back, durably (bit rot, a lost write, an edit). Sectors that
+    /// have gone bad stay as they are.
     pub fn overwrite(&self, path: &Path, bytes: Vec<u8>) {
         let mut g = self.inner.lock().unwrap();
         let id = *g.tree.names.get(path).expect("overwrite of a file that does not exist");
@@ -459,6 +478,15 @@ impl SimFs {
         f.data = bytes;
         f.stranded.clear();
         f.written.clear();
+    }
+
+    /// The sectors that hold `bytes` of a file go bad: from now on every read that touches one of them fails with
+    /// `error`, until they are written again or punched.
+    pub fn spoil(&self, path: &Path, bytes: std::ops::Range<u64>, error: io::ErrorKind) {
+        let mut g = self.inner.lock().unwrap();
+        let id = *g.tree.names.get(path).expect("bad sectors in a file that does not exist");
+        let blocks = bytes.start as usize / B..(bytes.end as usize).div_ceil(B);
+        g.tree.files[id].bad.extend(blocks.map(|i| (i, error)));
     }
 
     /// Storage occupied by every file under `dir`.
@@ -580,7 +608,7 @@ impl Vfs for SimFs {
                 g.begin(OpKind::Create, path)?;
                 let id = g.tree.files.len();
                 let modified = g.clock;
-                g.tree.files.push(FileObj { data: vec![], durable: vec![], alloc: vec![], stranded: BTreeSet::new(), written: BTreeSet::new(), modified });
+                g.tree.files.push(FileObj::new(modified));
                 g.tree.names.insert(path.to_path_buf(), id);
                 g.tree.journal.push(DirOp::Create(path.to_path_buf(), id));
                 id
@@ -601,7 +629,8 @@ impl Vfs for SimFs {
         let Some(&id) = g.tree.names.get(path) else { return false };
         let f = &g.tree.files[id];
         let there = |at: usize| if f.stranded.contains(&(at / B)) { f.durable.get(at) } else { f.data.get(at) };
-        bytes.iter().enumerate().all(|(i, byte)| there(offset as usize + i) == Some(byte))
+        let start = offset as usize;
+        f.readable(start..start + bytes.len()).is_ok() && bytes.iter().enumerate().all(|(i, byte)| there(start + i) == Some(byte))
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -686,6 +715,7 @@ impl VFile for SimFile {
         if end > f.data.len() {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "read past the end of the file"));
         }
+        f.readable(start..end)?;
         buf.copy_from_slice(&f.data[start..end]);
         Ok(())
     }
@@ -715,6 +745,7 @@ impl VFile for SimFile {
             f.data[start..done].copy_from_slice(&data[..done - start]);
             f.allocate(start / B..done.div_ceil(B));
             f.stranded.retain(|i| !(start / B..done.div_ceil(B)).contains(i));
+            f.bad.retain(|i, _| !(start / B..done.div_ceil(B)).contains(i));
             f.written.extend(start / B..done.div_ceil(B));
             f.modified = clock;
         }
@@ -750,6 +781,7 @@ impl VFile for SimFile {
         let blocks = f.data.len().div_ceil(B);
         f.alloc.resize(blocks, false);
         f.stranded.retain(|&i| i < blocks);
+        f.bad.retain(|&i, _| i < blocks);
         Ok(())
     }
 
@@ -782,6 +814,7 @@ impl VFile for SimFile {
         if first < last {
             f.alloc[first..last].fill(false);
             f.stranded.retain(|i| !(first..last).contains(i));
+            f.bad.retain(|i, _| !(first..last).contains(i));
         }
         Ok(true)
     }
@@ -1050,6 +1083,37 @@ mod tests {
         fs.set_direct_supported(false);
         assert!(!has(0, &[1; B]));
         assert!(!fs.open(&path, OpenOpts::READ.direct(true)).unwrap().is_direct());
+    }
+
+    #[test]
+    fn a_bad_sector_fails_every_read_that_touches_it_until_it_is_written_again() {
+        let (fs, dir) = fs_with_dir();
+        let path = dir.join("seg");
+        let f = fs.open(&path, OpenOpts::CREATE).unwrap();
+        f.write_at(0, &[1; 6 * B]).unwrap();
+        f.sync_data().unwrap();
+        fs.sync_dir(&dir).unwrap();
+        fs.spoil(&path, 2 * BLOCK + 100..3 * BLOCK + 1, io::ErrorKind::Other);
+        // Which of the blocks can be read, one by one.
+        let good = |f: &Arc<dyn VFile>| (0..6).filter(|i| f.read_at(i * BLOCK, &mut [0; B]).is_ok()).collect::<Vec<u64>>();
+        assert_eq!((good(&f), good(&f)), (vec![0, 1, 4, 5], vec![0, 1, 4, 5]), "again and again");
+        assert!(f.read_at(BLOCK, &mut [0; 2 * B]).is_err() && f.read_at(BLOCK, &mut [0; B]).is_ok());
+        assert!(!fs.on_drive(&path, 2 * BLOCK, &[1; B]) && fs.on_drive(&path, BLOCK, &[1; B]));
+        // Neither a crash nor a new process mends it. What was there is still in the file for whoever looks past the drive.
+        for next in [fs.image().materialize(Unsynced::Dropped, DirOps::Undone), SimFs::resume(&fs.image())] {
+            let f = next.open(&path, OpenOpts::WRITE).unwrap();
+            assert_eq!(good(&f), [0, 1, 4, 5]);
+            f.write_at(2 * BLOCK, &[2; B]).unwrap();
+            assert_eq!(good(&f), [0, 1, 2, 4, 5]);
+            assert!(f.punch(3 * BLOCK, BLOCK).unwrap());
+            assert_eq!(good(&f), [0, 1, 2, 3, 4, 5]);
+        }
+        fs.spoil(&path, 5 * BLOCK..6 * BLOCK, io::ErrorKind::Other);
+        f.set_len(5 * BLOCK).unwrap();
+        f.set_len(6 * BLOCK).unwrap();
+        assert_eq!(good(&f), [0, 1, 4, 5], "a sector that was cut off is not the one that comes in its place");
+        fs.overwrite(&path, vec![3; 6 * B]);
+        assert_eq!(good(&f), [0, 1, 4, 5]);
     }
 
     /// The drive does not look at what it writes: a block that says the same as before is lost like any other.
