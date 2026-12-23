@@ -545,11 +545,9 @@ impl<'a> Schemas<'a> {
             }
             return Ok(Rule { lists: true, members, undeclared: Some(NEVER), ..Rule::free() });
         }
-        if self.is_any_text(place, 0, depth)? {
-            return Ok(Rule::free());
-        }
-        if self.is_any_text(place, 1, depth)? {
-            return Ok(Rule { members: vec![("", NEVER)], ..Rule::free() });
+        if self.is_any_text(place, depth)? {
+            let empty = self.conforms(place, &Value::String(String::new()), depth)?;
+            return Ok(if empty { Rule::free() } else { Rule { members: vec![("", NEVER)], ..Rule::free() } });
         }
         fail(pointer, Reason::Unsupported("propertyNames".into()))
     }
@@ -582,25 +580,25 @@ impl<'a> Schemas<'a> {
         Ok(None)
     }
 
-    /// Whether it is certain that every string of `least` characters or more conforms to a place.
-    fn is_any_text(&mut self, place: Place, least: u32, depth: usize) -> Result<bool, SchemaError> {
+    /// Whether it is certain that every string but the empty one conforms to a place.
+    fn is_any_text(&mut self, place: Place, depth: usize) -> Result<bool, SchemaError> {
         if let Source::Names(_) = self.sources[place as usize].0 {
             return Ok(true);
         }
         let rule = self.rule(place)?;
         self.ask(place, 1, depth)?;
-        let any = rule.length.0 <= least && rule.length.1 == u32::MAX && rule.values.is_none() && rule.one_of.is_none();
+        let any = rule.length.0 <= 1 && rule.length.1 == u32::MAX && rule.values.is_none() && rule.one_of.is_none();
         if rule.kinds & STRING == 0 || !any {
             return Ok(false);
         }
         for place in &rule.all_of {
-            if !self.is_any_text(*place, least, depth + 1)? {
+            if !self.is_any_text(*place, depth + 1)? {
                 return Ok(false);
             }
         }
         let Some(places) = &rule.any_of else { return Ok(true) };
         for place in places {
-            if self.is_any_text(*place, least, depth + 1)? {
+            if self.is_any_text(*place, depth + 1)? {
                 return Ok(true);
             }
         }

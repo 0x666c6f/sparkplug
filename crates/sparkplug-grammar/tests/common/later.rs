@@ -81,6 +81,7 @@ fn names(rng: &mut Rng, object: &Map<String, Schema>) -> Schema {
         0 => json!({"type": "string"}),
         1 => json!({"type": "string", "minLength": rng.below(2)}),
         2 => rng.pick(&[json!({}), json!(true), json!({"anyOf": [{"const": "a"}, {"type": "string"}]}), json!({"$ref": "#"})]).clone(),
+        10 => json!({"anyOf": [{"type": "string", "minLength": rng.below(3)}, {"const": rng.pick(&WORDS)}, {"maxLength": rng.below(2)}]}),
         3 => rng.pick(&[json!(false), json!({"type": "integer"}), json!({"$ref": "#/definitions/none"})]).clone(),
         4 => json!({"$ref": "#/definitions/names"}),
         5 => json!({"enum": list, "maxLength": 3}),
