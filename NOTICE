@@ -32,6 +32,10 @@ spark.cu (https://github.com/andginja/spark.cu)
     tools/p4_p5_proto/kernels/k08_s2.cu
     tools/p4_p5_proto/kernels/k08_s2.cuh
 
+  tools/p4_p5_proto/patches/p4-compact.patch is a patch to three of the kernels
+  above. It holds lines of them, the codebook and the lookup in it among these,
+  and does not say so at its head: this entry is its notice.
+
     MIT License
     Copyright (c) 2026 André Ginja
 
