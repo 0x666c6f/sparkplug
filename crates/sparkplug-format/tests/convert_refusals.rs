@@ -261,3 +261,32 @@ fn a_tokenizer_without_tokens_is_refused_by_name() {
     let r = dry_run(&t.options()).map(|p| p.tensors.len());
     assert!(matches!(&r, Err(FormatError::Inventory(m)) if m.contains("tekken.json") && m.contains("no tokens")), "{r:?}");
 }
+
+/// A tekken.json whose pattern does not compile, or in which a byte is no token: every text has to be a list of
+/// tokens. No runtime loads such an artifact, and it converted and verified. (A tokenizer.json with either was
+/// refused already.)
+#[test]
+fn a_tekken_file_that_no_runtime_loads_is_refused_before_a_conversion() {
+    let t = Tiny::new();
+    let file = t.paths.checkpoint.join("tekken.json");
+    let good: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let refused = |v: &serde_json::Value, says: &str| {
+        std::fs::write(&file, v.to_string()).unwrap();
+        let r = dry_run(&t.options()).map(|p| p.tensors.len());
+        assert!(matches!(&r, Err(FormatError::Inventory(m)) if m.contains("tekken.json: ") && m.contains(says)), "{says}: {r:?}");
+        assert!(t.convert().is_err(), "{says}");
+        assert_eq!(t.artifacts(), Vec::<String>::new(), "{says}");
+    };
+    let mut v = good.clone();
+    v["config"]["pattern"] = "(".into();
+    refused(&v, "tokenizer pattern: ");
+    // The token `A` gives its place to three bytes that are no other token's.
+    let mut v = good.clone();
+    assert_eq!(v["vocab"][0x41]["token_bytes"], "QQ==");
+    v["vocab"][0x41]["token_bytes"] = "9fb3".into();
+    v["vocab"][0x41]["token_str"] = serde_json::Value::Null;
+    refused(&v, "no token for byte 0x41");
+    // As it was.
+    std::fs::write(&file, good.to_string()).unwrap();
+    t.convert().unwrap();
+}
