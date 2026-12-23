@@ -34,6 +34,11 @@
 //! them, interleaved like everything else. The prompts run alone at the first. Speculation changes no
 //! token at temperature 0, so that one reference holds for all of them.
 //!
+//! A request at K = 0 writes no KV rows of the drafter. One that drafts and goes on from its prefix has drafts
+//! like no user of the server gets, and so has whatever goes on from that. The prompts alone at K = 0 therefore
+//! leave the prefix cache as it is, and a sweep ends where the server resumes a request with drafts from what only
+//! K = 0 has computed ([`Undrafted`]).
+//!
 //! **Kinds of text.** With [`PromptSet::Kinds`] one stream decodes each of five kinds of text
 //! ([`prompts::KINDS`]), from a file copied with two edits to code that was never written.
 use std::collections::{BTreeMap, BTreeSet};
@@ -707,6 +712,41 @@ impl Sweep {
     }
 }
 
+/// The prompts that only requests at K = 0 have computed since a sweep began, and how much of each the server had
+/// cached before that. A request with drafts that finds more of one goes on from KV rows its drafter never wrote.
+#[derive(Default)]
+struct Undrafted(BTreeMap<String, Option<u64>>);
+
+impl Undrafted {
+    /// Takes note of the last pass of a setting, or says what is wrong with it.
+    fn check(&mut self, s: &Setting) -> Result<(), String> {
+        let Some(pass) = s.passes.last() else { return Ok(()) };
+        // Streams with one prompt may go on from each other, so the one that found the least counts.
+        let mut found: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+        for (prompt, stream) in s.prompts.iter().zip(&pass.streams) {
+            let Some((cached, tokens)) = stream.usage.as_ref().and_then(|u| u.cached_tokens.zip(u.prompt_tokens)) else { continue };
+            let least = found.entry(prompt.fingerprint()).or_insert((cached, tokens));
+            least.0 = least.0.min(cached);
+        }
+        for (prompt, (cached, tokens)) in found {
+            if s.k == Some(K::Fixed(0)) {
+                self.0.entry(prompt).or_insert(Some(cached));
+                continue;
+            }
+            // Two prompts may begin alike, with the template or the task: that much of one may come from the other.
+            let before = self.0.insert(prompt, None).flatten();
+            if before.is_some_and(|before| cached > before) && 2 * cached > tokens {
+                return Err(format!(
+                    "{} pass {}: {cached} of {tokens} prompt tokens came from what a request at K = 0 left in the prefix cache. \
+                     The drafter's KV rows are not among it, so this server's drafts cannot be measured after K = 0",
+                    s.key, pass.number
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// One pass of a setting, and a line of progress.
 fn logged_pass(
     t: &Target,
@@ -733,11 +773,13 @@ fn logged_pass(
 /// Every warm-up pass, then warm pass p of every setting before pass p + 1.
 fn interleaved(t: &Target, cfg: &DecodeConfig, settings: &mut [Setting], log: &mut dyn FnMut(String)) -> Result<(), String> {
     let total = cfg.warmup_passes + cfg.warm_passes;
+    let mut undrafted = Undrafted::default();
     for number in 0..total {
         let warmup = number < cfg.warmup_passes;
         let seed = if warmup { cfg.seeds[0] } else { cfg.seeds[(number - cfg.warmup_passes) % cfg.seeds.len()] };
         for s in settings.iter_mut() {
             logged_pass(t, cfg, s, seed, (number, total - 1), warmup, log)?;
+            undrafted.check(s)?;
         }
     }
     Ok(())
@@ -753,9 +795,13 @@ pub fn run(t: &Target, cfg: &DecodeConfig, log: &mut dyn FnMut(String)) -> Resul
     }
     let first = cfg.axis()[0];
     let mut solo: Vec<Setting> = (0..cfg.solo_prompts()).map(|i| Setting::new(format!("solo_p{i}"), vec![cfg.prompt(i)], 0.0, first)).collect();
+    let mut alone = cfg.clone();
+    if first == Some(K::Fixed(0)) {
+        alone.extra_body.insert("x_cache".into(), json!("bypass"));
+    }
     for s in solo.iter_mut() {
-        logged_pass(t, cfg, s, cfg.seeds[0], (0, 1), true, log)?;
-        logged_pass(t, cfg, s, cfg.seeds[0], (1, 1), false, log)?;
+        logged_pass(t, &alone, s, cfg.seeds[0], (0, 1), true, log)?;
+        logged_pass(t, &alone, s, cfg.seeds[0], (1, 1), false, log)?;
     }
     let mut settings = cfg.settings();
     interleaved(t, cfg, &mut settings, log)?;
