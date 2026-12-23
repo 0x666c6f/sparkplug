@@ -6,8 +6,7 @@ use clap::Args;
 /// What only a graft uses, and what only a command that makes an artifact does. clap forgets what a flag `requires` once
 /// that conflicts with another one: each conflict has to be said.
 const GRAFT: [&str; 5] = ["eagle3", "base", "eagle3_fc", "eagle3_taps", "drop_base_cache"];
-const MAKE: [&str; 10] =
-    ["output", "recipe", "shortlist", "shortlist_rows", "threads", "dry_run", "reproducible", "no_verify", "no_q2_screen", "force"];
+const MAKE: [&str; 10] = ["output", "recipe", "shortlist", "shortlist_rows", "threads", "dry_run", "reproducible", "no_verify", "no_q2_screen", "force"];
 
 #[derive(Debug, Args)]
 pub struct ConvertArgs {
@@ -100,12 +99,17 @@ mod tests {
             ("--inspect a.splug", "json"),
             ("--verify a.splug --from-safetensors ck", "drafter w25"),
             ("--from-safetensors ck -o b.splug", "drafter w25 shortlist recipe threads dry-run reproducible no-verify no-q2-screen force json"),
-            ("--from-safetensors ck -o b.splug --dry-run", "drafter w25 shortlist shortlist-rows recipe threads reproducible no-verify no-q2-screen force json"),
+            (
+                "--from-safetensors ck -o b.splug --dry-run",
+                "drafter w25 shortlist shortlist-rows recipe threads reproducible no-verify no-q2-screen force json",
+            ),
             ("--base a.splug --eagle3 d.st -o b.splug", "eagle3-fc eagle3-taps drop-base-cache threads dry-run reproducible no-verify force json"),
         ];
         let cli = Cli::command();
         for (command, uses) in commands {
-            let argv = |more: &[&str]| ["sparkplug", "convert"].iter().copied().chain(command.split(' ')).chain(more.iter().copied()).map(String::from).collect::<Vec<_>>();
+            let argv = |more: &[&str]| {
+                ["sparkplug", "convert"].iter().copied().chain(command.split(' ')).chain(more.iter().copied()).map(String::from).collect::<Vec<_>>()
+            };
             assert!(Cli::try_parse_from(argv(&[])).is_ok(), "{command}");
             let mut taken = vec![];
             for flag in cli.find_subcommand("convert").unwrap().get_arguments() {
@@ -134,7 +138,9 @@ mod tests {
         let e = Cli::try_parse_from(["sparkplug", "convert"].into_iter().chain(both.split(' '))).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::ArgumentConflict, "the plan is for the one or the other");
         // What a conversion has to say it says in words. This is known before it looks for its checkpoint, which is not there.
-        let Command::Convert(a) = Cli::parse_from(["sparkplug", "convert", "--from-safetensors", "/nonexistent", "-o", "b.splug", "--json"]).command else { panic!() };
+        let Command::Convert(a) = Cli::parse_from(["sparkplug", "convert", "--from-safetensors", "/nonexistent", "-o", "b.splug", "--json"]).command else {
+            panic!()
+        };
         let f = crate::convert::run(a).unwrap_err();
         assert!(f.code == USAGE && f.message.contains("--json"), "{f:?}");
     }
