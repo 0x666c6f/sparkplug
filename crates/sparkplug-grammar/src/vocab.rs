@@ -25,6 +25,8 @@ use std::sync::OnceLock;
 const TOKEN_BITS: u32 = 26;
 /// Tokens with more characters before the quote are looked at one by one.
 const MOST_BEFORE: usize = 62;
+/// Texts that a mask looks for among the names of an object without sorting these.
+const UNSORTED: usize = 16;
 /// Masks by number of characters are made until no more tokens than this need more.
 const FEW: usize = 512;
 /// Nodes below a quote that make it worth not to walk them.
@@ -654,14 +656,7 @@ impl VocabMaskIndex {
         }
 
         // The tokens for which that may be wrong, one by one.
-        let mut known = known & inside.lengths & fitting & !1;
-        while known != 0 {
-            let n = known.trailing_zeros() as usize;
-            known &= known - 1;
-            for content in &inside.contents[inside.before[n] as usize..inside.before[n + 1] as usize] {
-                self.close_as_known(on, at, text, inside, content, mask);
-            }
-        }
+        self.close_as_known(on, at, text, inside, known & inside.lengths & fitting & !1, mask);
         for token in &inside.long {
             put(mask, *token, on.allows(at, &self.bytes(*token)[inside.start..]));
         }
@@ -693,24 +688,37 @@ impl VocabMaskIndex {
         on.heap.truncate(base);
     }
 
-    /// Corrects the bits of the tokens that have the same bytes before a closing quote, if these
-    /// make the text one that the grammar knows.
-    fn close_as_known(&self, on: &mut Walk, at: Cursor, text: &Text, inside: &Inside, content: &Content, mask: &mut [u64]) {
-        let tokens = &inside.by_content[content.tokens.0 as usize..content.tokens.1 as usize];
-        let quote = content.quote as usize;
-        let mut text = *text;
-        for b in &self.bytes(tokens[0])[inside.start..quote] {
-            text.step(*b, &on.grammar.strings);
+    /// Corrects the bits of the tokens that close the text after as many characters as `lengths` has bits for,
+    /// where these make it one that the grammar knows. Many tokens have the same bytes before the quote.
+    fn close_as_known(&self, on: &mut Walk, at: Cursor, text: &Text, inside: &Inside, lengths: u64, mask: &mut [u64]) {
+        let contents = |n: usize| &inside.contents[inside.before[n] as usize..inside.before[n + 1] as usize];
+        let contents = (0..=MOST_BEFORE).filter(|n| lengths >> n & 1 != 0).flat_map(contents);
+        let bottom = on.heap.len();
+        // An object may have thousands of names. To sort them takes as long as to look for a few texts in them.
+        let sorted = contents.clone().nth(UNSORTED).is_some();
+        if sorted {
+            on.grammar.sort_names(on.heap, &at);
         }
-        if !on.grammar.is_known(on.heap, &at, &text) {
-            return;
+        let (names, base) = (bottom..on.heap.len(), on.heap.len());
+        for content in contents {
+            let tokens = &inside.by_content[content.tokens.0 as usize..content.tokens.1 as usize];
+            let quote = content.quote as usize;
+            let mut text = *text;
+            for b in &self.bytes(tokens[0])[inside.start..quote] {
+                text.step(*b, &on.grammar.strings);
+            }
+            let known = if sorted { on.grammar.may_be_known(&text, &on.heap[names.clone()]) } else { on.grammar.is_known(on.heap, &at, &text) };
+            if !known {
+                continue;
+            }
+            let mut closed = at;
+            let closes = on.grammar.close_text(on.heap, &mut closed, &text);
+            for token in tokens {
+                put(mask, *token, closes && on.allows(closed, &self.bytes(*token)[quote + 1..]));
+            }
+            on.heap.truncate(base);
         }
-        let (base, mut closed) = (on.heap.len(), at);
-        let closes = on.grammar.close_text(on.heap, &mut closed, &text);
-        for token in tokens {
-            put(mask, *token, closes && on.allows(closed, &self.bytes(*token)[quote + 1..]));
-        }
-        on.heap.truncate(base);
+        on.heap.truncate(bottom);
     }
 
     /// Writes the text that must follow as tokens, each the longest that fits, and returns how

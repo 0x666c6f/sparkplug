@@ -186,6 +186,23 @@ fn an_object_of_many_names_takes_no_room_in_others() {
 }
 
 #[test]
+fn a_level_without_room_takes_none() {
+    // One member may be an object of many names, or one of many objects of few. Each has room by itself, but with
+    // the first beside them all the others would take as many words as it does.
+    let list = |n: usize, item: &dyn Fn(usize) -> String| (0..n).map(item).collect::<Vec<_>>().join(", ");
+    let small = list(2000, &|i| format!(r#"{{"type": "object", "properties": {{"n{i}": {{}}}}, "required": ["n{i}"]}}"#));
+    let large = format!(r#"{{"type": "object", "properties": {{{}}}}}"#, list(32_000, &|i| format!(r#""n{i}": {{}}"#)));
+    let one = |name: &str, member: &str| format!(r#"{{"type": "object", "properties": {{"v": {member}}}, "required": ["{name}"]}}"#);
+    let schema = format!(r#"{{"anyOf": [{}, {}]}}"#, one("a", &format!(r#"{{"anyOf": [{small}]}}"#)), one("b", &large));
+    let grammar = Grammar::json_schema(&schema, &GrammarOptions::complete()).unwrap();
+    assert_eq!(grammar.obstacle().map(|e| &e.reason), Some(&Reason::TooComplex));
+    let mut state = GrammarState::new(&Arc::new(grammar));
+    assert!(state.advance(br#"{"v": "#));
+    let (begun, counted) = measured(|| state.advance(b"{"));
+    assert!(!begun && counted.held < 1 << 20, "{begun}, {} bytes", counted.held);
+}
+
+#[test]
 fn going_back_and_forth_does_not_pile_up() {
     let mut state = GrammarState::new(&Arc::new(Grammar::json_schema(REPORT_SCHEMA, &GrammarOptions::canonical()).unwrap()));
     let document = REPORT.as_bytes();

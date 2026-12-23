@@ -276,11 +276,7 @@ impl Grammar {
 
     /// Whether the value now being written, if it ends, conforms to what some thread expects.
     fn some_thread_passes(&self, heap: &[u32], level: u32, leaf_passes: impl Fn(&Leaf) -> bool) -> bool {
-        let mut last = NONE;
-        self.level(heap, level).threads().any(|t| {
-            let node = heap[t + 1];
-            std::mem::replace(&mut last, node) != node && self.passes(node, |leaf| leaf_passes(&self.leaves[leaf as usize]))
-        })
+        self.nodes_expected(heap, level).any(|node| self.passes(node, |leaf| leaf_passes(&self.leaves[leaf as usize])))
     }
 
     /// Visits the bytes that may follow between tags, each once, and perhaps some that may not.

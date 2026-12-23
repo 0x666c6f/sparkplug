@@ -253,6 +253,9 @@ fn a_schema_that_no_value_conforms_to_is_refused() {
         r#"{"type": "number", "minimum": 2, "maximum": 1}"#,
         r#"{"type": "number", "minimum": 1, "exclusiveMaximum": 1}"#,
         r#"{"type": "integer", "minimum": 1.1, "maximum": 1.9}"#,
+        // No double can hold it.
+        r#"{"const": 1e400}"#,
+        r#"{"enum": [[-1e309], {"a": 1e309}]}"#,
         r#"{"type": "string", "minLength": 3, "maxLength": 2}"#,
         r#"{"type": "array", "minItems": 3, "maxItems": 2}"#,
         r#"{"type": "array", "items": false, "minItems": 1}"#,
@@ -363,6 +366,10 @@ fn alternatives_do_not_multiply_without_end() {
     // Thousands of alternatives for objects of thousands of names.
     let names = |prefix: &str| list(5000, |i| format!(r#""{prefix}{i}": {{}}"#));
     too_complex(format!(r#"{{"anyOf": [{{"properties": {{{}}}}}, {}]}}"#, names("n"), list(2000, |i| format!(r#"{{"required": ["r{i}"]}}"#))));
+    // Types that each cut thousands of ranges of numbers in a way of their own.
+    let ranges = list(1000, |i| format!(r#"{{"minimum": {i}.25, "maximum": {i}.5}}"#));
+    let of_ranges = |i: usize| format!(r##"{{"type": "object", "properties": {{"v": {{"$ref": "#/definitions/ranges", "minimum": {i}}}}}}}"##);
+    too_complex(format!(r#"{{"anyOf": [{}], "definitions": {{"ranges": {{"type": "number", "anyOf": [{ranges}]}}}}}}"#, list(10, of_ranges)));
     // A long name is part of all the pointers below it.
     too_complex(format!(r#"{{"properties": {{"{}": {{"properties": {{{}}}}}}}}}"#, "x".repeat(20_000), names("n")));
 }
@@ -465,6 +472,9 @@ fn what_is_only_large_is_compiled() {
     let properties = list(5000, |i| format!(r#""n{i}": {{"minimum": {i}}}"#));
     let schema = format!(r#"{{"type": "object", "properties": {{{properties}}}, "required": [{}]}}"#, list(5000, |i| format!("\"n{i}\"")));
     compiles(schema, members(5000), members(4999));
+    // As many ranges of numbers as a node can have alternatives.
+    let ranges = list(5000, |i| format!(r#"{{"minimum": {i}.25, "maximum": {i}.5}}"#));
+    compiles(format!(r#"{{"type": "number", "anyOf": [{ranges}]}}"#), few("4999.3"), few("4999.51"));
     // Many types told apart by one member. Comparing each with each would take too long.
     let tagged = |i: usize| format!(r#"{{"type": "object", "properties": {{"kind": {{"const": "k{i}"}}, "v": {{"const": {i}}}}}, "required": ["kind", "v"]}}"#);
     compiles(format!(r#"{{"oneOf": [{}]}}"#, list(3000, tagged)), few(r#"{"v":2999,"kind":"k2999"}"#), few(r#"{"v":2999,"kind":"k2998"}"#));
@@ -553,4 +563,12 @@ fn a_one_of_that_stays_undecided_is_still_exact() {
     let schema = format!(r#"{{"type": "object", "oneOf": [{}]}}"#, list(200, |i| format!(r#"{{"required": ["a{i}"]}}"#)));
     let grammar = Arc::new(compile(&schema).unwrap());
     assert!(takes(&grammar, br#"{"a7":1,"b":2}"#) && !takes(&grammar, br#"{"a7":1,"a8":2}"#) && !takes(&grammar, b"{}"));
+    // The same with branches that require many names each.
+    let required = |name: char, n: usize| format!(r#"{{"required": [{}]}}"#, list(n, |i| format!(r#""{name}{i}""#)));
+    let schema = format!(r#"{{"type": "object", "oneOf": [{}, {}, {}]}}"#, required('a', 1), required('b', 64), required('c', 100));
+    let grammar = Arc::new(compile(&schema).unwrap());
+    assert_eq!(grammar.obstacle().map(|e| &e.reason), Some(&Reason::Undecided));
+    let all_of_b = list(64, |i| format!(r#""b{i}":0"#));
+    let (one, two) = (format!("{{{all_of_b}}}"), format!(r#"{{"a0":0, {all_of_b}}}"#));
+    assert!(takes(&grammar, br#"{"a0":0,"b1":0,"c99":0}"#) && takes(&grammar, one.as_bytes()) && !takes(&grammar, two.as_bytes()));
 }

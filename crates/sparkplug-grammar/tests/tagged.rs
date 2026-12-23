@@ -7,6 +7,8 @@ mod finisher;
 mod tagged;
 #[path = "common/unions.rs"]
 mod unions;
+#[path = "common/wide.rs"]
+mod wide;
 
 use common::*;
 use finisher::*;
@@ -15,6 +17,7 @@ use sparkplug_grammar::*;
 use std::sync::Arc;
 use tagged::*;
 use unions::union;
+use wide::wide;
 
 /// `GRAMMAR_FUZZ=n` tries n times as many schemas, and `GRAMMAR_SEED` others.
 fn setting(name: &str, default: usize) -> usize {
@@ -46,6 +49,15 @@ fn tools(seed: u64, count: usize, parameters: impl Fn(&mut Rng) -> Schema, optio
     .take(count)
 }
 
+/// Parameters of a tool, or many sets of them.
+fn one_or_many(rng: &mut Rng) -> Schema {
+    if rng.one_in(12) {
+        wide(rng)
+    } else {
+        parameters(rng)
+    }
+}
+
 /// Whether the grammar takes a text, cut at random.
 fn takes_cut(rng: &mut Rng, start: &GrammarState, text: &[u8]) -> bool {
     let mut state = start.fork();
@@ -55,7 +67,7 @@ fn takes_cut(rng: &mut Rng, start: &GrammarState, text: &[u8]) -> bool {
 #[test]
 fn a_call_is_accepted_if_and_only_if_what_is_read_conforms() {
     let (mut accepted, mut refused, mut unsure) = ([0, 0], [0, 0], 0);
-    for (form, schema, grammar, mut rng) in tools(1, 6000, parameters, |_| GrammarOptions::complete()) {
+    for (form, schema, grammar, mut rng) in tools(1, 6000, one_or_many, |_| GrammarOptions::complete()) {
         let start = GrammarState::new(&grammar);
         for round in 0..24 {
             let mut arguments = value(&mut rng, &schema, &schema, 6);
@@ -461,7 +473,7 @@ fn vocabulary(rng: &mut Rng, form: &Form, schema: &Schema) -> Vec<Vec<u8>> {
 #[test]
 fn a_mask_has_exactly_the_tokens_that_can_follow() {
     let (mut states, mut in_values, mut limited) = (0, 0, 0);
-    for (form, schema, grammar, mut rng) in tools(3, 1600, parameters, some_options) {
+    for (form, schema, grammar, mut rng) in tools(3, 1600, one_or_many, some_options) {
         let vocab = vocabulary(&mut rng, form, &schema);
         let index = VocabMaskIndex::new(&vocab);
         let mut mask = vec![0; index.words()];

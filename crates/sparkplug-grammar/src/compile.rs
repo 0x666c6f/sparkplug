@@ -35,6 +35,9 @@ const MAX_COMPARING: usize = 200_000;
 const LOOK_DEPTH: usize = 6;
 /// The same for a `oneOf` of names.
 const MAX_WAYS: usize = 100_000;
+/// Ranges of numbers beyond the first of each leaf. A byte of a number asks about all that the value may be in,
+/// and a union of types multiplies them. This is as many as one node can have.
+const MAX_RANGES: usize = MAX_CELLS;
 
 const LITERALS: u8 = NULL | FALSE | TRUE;
 
@@ -283,6 +286,7 @@ struct Compiler<'a> {
     undecided: Option<Place>,
     work: usize,
     comparing: usize,
+    ranges: usize,
 }
 
 /// `tags`: the object is not written as JSON but as arguments between tags.
@@ -302,6 +306,7 @@ pub(crate) fn compile(schema: &str, options: &GrammarOptions, objects_only: bool
         undecided: None,
         work: 0,
         comparing: 0,
+        ranges: 0,
     };
     let root = c.schemas.root()?;
     let mut set = vec![root];
@@ -441,6 +446,9 @@ impl<'a> Compiler<'a> {
                     return Ok(None);
                 }
                 let lacking: Vec<Place> = other.required.iter().filter(|n| !has.contains(**n)).map(|n| self.schemas.without(n)).collect();
+                if alternatives.len() + ways.len() * lacking.len() > MAX_CELLS {
+                    return Ok(None);
+                }
                 ways = ways.iter().flat_map(|w| lacking.iter().map(|l| union(w, &[*l]))).collect();
                 ways.sort_unstable();
                 ways.dedup();
@@ -542,7 +550,8 @@ impl<'a> Compiler<'a> {
         if let Some(source) = rules.iter().position(|r| r.values.is_some()) {
             let mut kept: Vec<&'a Value> = vec![];
             for value in rules[source].values.iter().flatten() {
-                let mut follows = true;
+                // A number that no double holds is not written, whoever spells it out.
+                let mut follows = !matches!(value, Value::Number(n) if !m.range.contains(n));
                 for (i, rule) in rules.iter().enumerate() {
                     follows = follows && (i == source || rule.has(value)) && self.schemas.follows(rule, value, 0)?;
                 }
@@ -923,6 +932,10 @@ impl<'a> Compiler<'a> {
                 let object = if cell.kinds & OBJECT != 0 { Some(self.object(&m, exact)?) } else { None };
                 add(&mut leaves, array, object);
             }
+        }
+        self.ranges += scalars.intervals.len().saturating_sub(1);
+        if self.ranges > MAX_RANGES {
+            return self.too_complex(&cells[0].parts);
         }
         if scalars.has_scalars() {
             join(&mut scalars.lengths);
