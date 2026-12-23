@@ -409,12 +409,17 @@ def test(names, quick):
     return 1 if failed else 0
 
 
+# The signals a test brings on itself: a fault of its own, or the limit of execute() on blocks that never stop. Any
+# other is somebody's: `kill` and `timeout` send SIGTERM, a terminal SIGHUP, SIGINT and SIGQUIT, the kernel SIGKILL.
+CRASHES = frozenset({signal.SIGSEGV, signal.SIGBUS, signal.SIGFPE, signal.SIGILL, signal.SIGABRT, signal.SIGTRAP, signal.SIGSYS, signal.SIGXCPU})
+
+
 def verdict(out, code):
     """Whether a test saw the bug, and its words for it. A test that could not run, or that somebody killed, saw nothing."""
     if code == 0:
         return "SURVIVED", out.strip()[-200:]
     said = [line for line in out.splitlines() if "FAILED" in line or line.startswith("emulator:")]
-    saw = code in (1, 70) or (code < 0 and code != -signal.SIGKILL)  # a CHECK, the emulator, or a crash
+    saw = code in (1, 70) or -code in CRASHES  # a CHECK, the emulator, or a crash
     return ("caught" if saw and said else "NOT RUN"), said[0] if said else ended(code)
 
 
