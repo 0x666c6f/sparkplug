@@ -550,7 +550,8 @@ impl<'a> Compiler<'a> {
         if let Some(source) = rules.iter().position(|r| r.values.is_some()) {
             let mut kept: Vec<&'a Value> = vec![];
             for value in rules[source].values.iter().flatten() {
-                let mut follows = true;
+                // A number that no double holds is not written, whoever spells it out.
+                let mut follows = !matches!(value, Value::Number(n) if !m.range.contains(n));
                 for (i, rule) in rules.iter().enumerate() {
                     follows = follows && (i == source || rule.has(value)) && self.schemas.follows(rule, value, 0)?;
                 }

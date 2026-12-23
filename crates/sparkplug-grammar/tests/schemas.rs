@@ -515,6 +515,10 @@ fn a_number_is_one_that_a_double_can_hold() {
         &["1e308", "-1.7976931348623157e308", &written_out(292), "1e-400", "0e99999"],
         &["1.7976931348623158e308", "1e309", "-2e308", &written_out(293), "1e99999"],
     );
+    // One that a schema spells out as well, also within a container.
+    let listed = r#"{"enum": [1e400, 1, [1e309], [2], {"a": -1e309}, 1.7976931348623157e308]}"#;
+    let refused = ["1e400", "10e399", "[1e309]", r#"{"a":-1e309}"#, "-1", "[1]"];
+    check_with(&GrammarOptions::complete(), listed, &["1", "[2]", "1.7976931348623157e308"], &refused);
 }
 
 #[test]

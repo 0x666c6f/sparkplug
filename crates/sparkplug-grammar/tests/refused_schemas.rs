@@ -253,6 +253,9 @@ fn a_schema_that_no_value_conforms_to_is_refused() {
         r#"{"type": "number", "minimum": 2, "maximum": 1}"#,
         r#"{"type": "number", "minimum": 1, "exclusiveMaximum": 1}"#,
         r#"{"type": "integer", "minimum": 1.1, "maximum": 1.9}"#,
+        // No double can hold it.
+        r#"{"const": 1e400}"#,
+        r#"{"enum": [[-1e309], {"a": 1e309}]}"#,
         r#"{"type": "string", "minLength": 3, "maxLength": 2}"#,
         r#"{"type": "array", "minItems": 3, "maxItems": 2}"#,
         r#"{"type": "array", "items": false, "minItems": 1}"#,
