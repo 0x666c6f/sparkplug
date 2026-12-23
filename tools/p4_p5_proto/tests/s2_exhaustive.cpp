@@ -81,6 +81,7 @@ static bool check2(const Row2& r, uint32_t& base, uint32_t d[8]) {
 }
 
 int main(int argc, char** argv) {
+  CHECK(argc == 1 || argc == 3, "%d arguments: s2_exhaustive [ROWS_OUT PACKED_OUT]", argc - 1);
   uint64_t rows = 0, packed = 0, word;
   uint32_t base, d[8];
 

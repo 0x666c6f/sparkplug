@@ -74,7 +74,7 @@ static void too_little_room() {
 }
 
 int main(int argc, char** argv) {
-  const bool quick = argc > 1 && !strcmp(argv[1], "--quick");
+  const bool quick = options(argc, argv, {"--quick"})[0];
   std::vector<std::function<void()>> parts = {too_little_room};
   if (quick) {
     for (uint32_t seed = 1; seed <= 6; seed++) parts.push_back([=] { compare(seed, seed % 3, 2 + seed % 4, 5, {5, 100, 3, 17, 0, 9, 2, 30}, 240, 10, "a few chunks"); });

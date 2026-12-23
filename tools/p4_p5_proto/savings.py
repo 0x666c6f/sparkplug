@@ -2,7 +2,7 @@
 """The byte tables of docs/P4_P5_SPECS.md: arithmetic, no device and no model.
 
     savings.py                 print the tables
-    savings.py --check FILE    exit 1 unless FILE has every table as it is printed here
+    savings.py --check FILE    exit 1 unless FILE has every table as it is printed here, row for row; 2 if it cannot be read
 
 Bytes are what the layouts say. How many different experts of a layer a step reads was counted on real text for
 1 × 3 and 8 × 2 rows [MEASURED: docs/KERNEL_LAB.md §3.4]. For other steps it is that section's fit
@@ -10,6 +10,7 @@ Bytes are what the layouts say. How many different experts of a layer a step rea
 among 112. Milliseconds are bytes at 225 GB/s [ROOFLINE].
 """
 import argparse
+import itertools
 import math
 import sys
 from pathlib import Path
@@ -97,20 +98,42 @@ def ring():
 TABLES = {"Bytes of an expert": formats, "Expert bytes of a step or pass, 28 layers": steps, "Scratch of a step's experts, a layer": scratch, "Scratch of a prefill pass": ring}
 
 
-def main():
+def difference(want, tables):
+    """Where the Markdown tables `tables` of a file differ from `want`, or None. A table is known by its header, and
+    every one that has it must be the same to its last row: one that has a row more says something that is not so."""
+    want = want.splitlines()
+    mine = [t for t in tables if t[0] == want[0]]
+    if not mine:
+        return f"no table begins with {want[0]}"
+    for have in mine:
+        for n, (w, h) in enumerate(itertools.zip_longest(want, have)):
+            if h is None:
+                return f"line {n + 1} is missing, {w}"
+            if w is None:
+                return f"it has a line too many, {h}"
+            if w != h:
+                return f"line {n + 1} is {h}\n  and not {w}"
+    return None
+
+
+def main(argv):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--check", type=Path, metavar="FILE")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
     if not a.check:
         print("\n\n".join(f"{name}\n\n{make()}" for name, make in TABLES.items()))
         return 0
-    text = a.check.read_text()
-    missing = [name for name, make in TABLES.items() if make() not in text]
-    for name in missing:
-        print(f"{a.check}: the table '{name}' is not the one savings.py prints")
-    print(f"{len(TABLES) - len(missing)} of {len(TABLES)} tables agree")
-    return 1 if missing else 0
+    try:
+        lines = a.check.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError) as e:
+        ap.error(f"cannot read {a.check}: {e}")
+    tables = [list(rows) for is_table, rows in itertools.groupby(lines, lambda line: line.startswith("|")) if is_table]
+    wrong = {name: said for name, make in TABLES.items() if (said := difference(make(), tables))}
+    for name, said in wrong.items():
+        print(f"{a.check}: the table '{name}' is not the one savings.py prints: {said}")
+    print(f"{len(TABLES) - len(wrong)} of {len(TABLES)} tables agree")
+    return 1 if wrong else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include <string>
 
 #include "rt_internal.h"
 
@@ -37,28 +38,33 @@ struct Rng {
   double unit() { return (double)(next() >> 11) * 0x1p-53; }
 };
 
-/* Memory on a page of its own, garbage to begin with, between two guards. */
+/* Memory on a page of its own, garbage to begin with, between two guards: one ends where it begins, and one begins
+ * where it ends, to the byte. */
 class Memory {
  public:
-  explicit Memory(size_t bytes) : bytes_(bytes), room_((bytes + 127) / 128 * 128) {
-    base_ = (uint8_t*)aligned_alloc(4096, 2 * kGuard + (room_ + 4095) / 4096 * 4096);
+  explicit Memory(size_t bytes) : bytes_(bytes), all_(2 * kGuard + (bytes + 4095) / 4096 * 4096), base_((uint8_t*)aligned_alloc(4096, all_)) {
+    CHECK(base_, "no memory for a buffer of %zu bytes", bytes_);
+    memset(base_, kMark, kGuard);
+    memset(base_ + kGuard + bytes_, kMark, all_ - kGuard - bytes_);
     fill(0xC5);
-    memset(base_, 0xA7, kGuard);
-    memset(base_ + kGuard + room_, 0xA7, kGuard);
   }
   Memory(const Memory&) = delete;
   ~Memory() {
-    for (size_t i = 0; i < kGuard; i++) CHECK(base_[i] == 0xA7 && base_[kGuard + room_ + i] == 0xA7, "something wrote outside a buffer of %zu bytes", bytes_);
+    for (size_t i = 0; i < all_; i++) {
+      if (i == kGuard) i += bytes_;
+      CHECK(base_[i] == kMark, "something wrote byte %td of a buffer of %zu", (ptrdiff_t)i - (ptrdiff_t)kGuard, bytes_);
+    }
     free(base_);
   }
-  void fill(int byte) { memset(base_ + kGuard, byte, room_); }
+  void fill(int byte) { memset(base_ + kGuard, byte, bytes_); }
   template <class T = uint8_t>
   T* as() const { return (T*)(base_ + kGuard); }
   size_t bytes() const { return bytes_; }
 
  private:
   static constexpr size_t kGuard = 4096;
-  size_t bytes_, room_;
+  static constexpr uint8_t kMark = 0xA7;
+  size_t bytes_, all_;
   uint8_t* base_;
 };
 
@@ -88,8 +94,8 @@ struct Groups {
   uint32_t slot_of(size_t entry) const { return routes[entry].token * top_k + routes[entry].slot; }
 };
 
-/* Every row draws between `least` and top_k experts of the first `pool`; they take its first slots, as the
- * router leaves them, or (`scattered`) any. */
+/* Every row draws between `least` and `most` experts of the first `pool`, no more than top_k; they take its first
+ * slots, as the router leaves them, or (`scattered`) any. */
 std::vector<Route> random_routes(Rng& rng, uint32_t rows, uint32_t top_k, uint32_t pool, uint32_t least, uint32_t most, bool scattered);
 
 enum Format { W25, MXFP4 };
@@ -136,7 +142,8 @@ double kl_of_outputs(const Memory& p, const Memory& q, uint32_t rows);
 DECLARE_LAUNCHERS(main)
 typedef SpkStatus (*Launcher)(SpkRt*, const SpkExpertArgs*);
 
-/* Runs a launcher; anything but SPK_OK, or a work queue in a state the next call cannot use, ends the test. */
+/* Runs a launcher on a call whose `out` is garbage; anything but SPK_OK, a work queue in a state the next call cannot
+ * use, or a write of less or more of `out` than the call's rows, ends the test. */
 void run(Runtime& rt, Launcher launch, Call& c, const char* what);
 
 /* A call that cannot be right must be an error that says `why`, before anything is written. One whose h has too little
@@ -147,6 +154,13 @@ void refused(Runtime& rt, Launcher launch, Call& c, const char* what, const char
 bool same(const Memory& a, const Memory& b, size_t bytes, const char* what);
 
 void ok(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+
+/* Which of the options `known` the command line has. Anything else on it is an error. */
+std::vector<bool> options(int argc, char** argv, const std::vector<const char*>& known);
+
+/* How `body` ends in a process of its own, as wait() tells it, and what it says on both of its outputs. */
+struct End { int status; std::string said; };
+End end_of(const std::function<void()>& body);
 
 /* Runs the parts of a test, which share nothing, in processes of their own, a few at a time (P4P5_JOBS); a part
  * that fails, or that computes for ten minutes (blocks that wait for each other never stop), fails the test. */

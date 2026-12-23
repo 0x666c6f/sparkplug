@@ -17,5 +17,6 @@ fn main() {
         n += 1;
     }
     assert_eq!((rows.len(), packed.len()), (n * 152, n * 41), "a file is cut short");
+    assert!(n > 0, "no rows: nothing was compared");
     println!("ok  {n} rows of each matrix, {far} of them far: byte for byte what ADR-013's code packs");
 }
