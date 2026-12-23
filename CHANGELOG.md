@@ -416,6 +416,8 @@ All notable changes to this project are documented in this file. The format is b
   answer behind them goes on past its end.
 - `/metrics` has `constraint_masks_total` and `constraint_mask_seconds_total`: the masks made for answers that are held to
   something, and the time that took.
+- `--memory-reserve`: a prompt whose tokens are listed (`echo` with `logprobs`) counts in full. Of a longer one only 4,096
+  tokens were counted.
 
 ## [0.1.0] - 2026-12-22
 

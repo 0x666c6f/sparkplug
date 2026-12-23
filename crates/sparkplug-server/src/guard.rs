@@ -203,10 +203,11 @@ impl Guard {
     /// Hands a request to the engine if the machine has the memory for it.
     fn take(&self, req: GenerateRequest) -> Result<Generation, Rejected> {
         let promise = match &self.memory {
-            Some(memory) => match memory.admit(req.prompt.len(), req.max_new_tokens) {
+            // Tokens that are dictated are those of the client's prompt, though the engine hears of an answer.
+            Some(memory) => match memory.admit(req.prompt.len(), req.dictated, req.max_new_tokens.saturating_sub(req.dictated)) {
                 Ok(promise) => Some(promise),
                 Err(short) => {
-                    tracing::warn!(prompt_tokens = req.prompt.len(), "a request is refused: {short}");
+                    tracing::warn!(prompt_tokens = req.prompt.len() + req.dictated as usize, "a request is refused: {short}");
                     why_no_place(Some(short));
                     // The server's way to say no for now: 429, and Retry-After.
                     return Err(Rejected::QueueFull);
@@ -414,20 +415,27 @@ impl Memory {
         rows * self.row + self.ring + ((anchors + KEPT_CHECKPOINTS) * self.checkpoint).min(self.checkpoint_budget)
     }
 
-    fn admit(self: &Arc<Self>, prompt: usize, answer: u32) -> Result<Promise, Shortage> {
-        let prompt = self.state(prompt as u64);
-        let answer = u64::from(answer.min(ANSWER_ROWS)) * self.row;
+    /// `dictated`: tokens behind the prompt that are said and not read ([`GenerateRequest::dictated`]). All of them come,
+    /// so they are counted like those of a prompt, and written like those of an answer.
+    fn admit(self: &Arc<Self>, prompt: usize, dictated: u32, answer: u32) -> Result<Promise, Shortage> {
+        let said = u64::from(dictated) * self.row;
+        let all = self.state(prompt as u64 + u64::from(dictated));
+        // The checkpoints of a prompt that is read are there with its first token, those of one that is said come one by
+        // one: that room is kept until the end.
+        let late = if dictated > 0 { all - said - prompt as u64 * self.row - self.ring } else { 0 };
+        let (prompt, answer) = (all - late - said, said + u64::from(answer.min(ANSWER_ROWS)) * self.row);
+        let needs = prompt + late + answer;
         // Held over the look, or two requests would be given the same room.
         let mut promised = self.promised.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(room) = (self.room)() {
-            let takes = (*promised + prompt + answer).min(room.untouched);
+            let takes = (*promised + needs).min(room.untouched);
             if takes > self.reserve / SMALL && takes + self.reserve > room.available {
                 self.refused.fetch_add(1, Relaxed);
-                return Err(Shortage { needs: prompt + answer, takes, reserve: self.reserve, available: room.available });
+                return Err(Shortage { needs, takes, reserve: self.reserve, available: room.available });
             }
         }
-        *promised += prompt + answer;
-        Ok(Promise { memory: self.clone(), prompt, answer })
+        *promised += needs;
+        Ok(Promise { memory: self.clone(), prompt, answer, late })
     }
 }
 
@@ -436,6 +444,8 @@ pub(crate) struct Promise {
     memory: Arc<Memory>,
     prompt: u64,
     answer: u64,
+    /// Goes back with the last event.
+    late: u64,
 }
 
 impl Promise {
@@ -460,7 +470,7 @@ impl Promise {
 
 impl Drop for Promise {
     fn drop(&mut self) {
-        self.give_back(self.prompt + self.answer);
+        self.give_back(self.prompt + self.answer + self.late);
     }
 }
 
@@ -534,9 +544,9 @@ mod tests {
     fn a_long_prompt_is_refused_where_a_short_one_still_fits() {
         // 3 GiB free, of which 2 GiB are to stay.
         let (m, room) = memory(2048 * MIB, Room { available: 3072 * MIB, untouched: 20_480 * MIB });
-        let short = m.admit(200, 100).unwrap();
+        let short = m.admit(200, 0, 100).unwrap();
         drop(short);
-        let refused = m.admit(131_000, 71).map(drop).unwrap_err();
+        let refused = m.admit(131_000, 0, 71).map(drop).unwrap_err();
         assert_eq!((refused.needs, refused.takes), (refused.takes, m.state(131_000) + 71 * m.row));
         assert_eq!(
             refused.to_string(),
@@ -544,23 +554,23 @@ mod tests {
         );
         assert_eq!((m.refused(), m.promised()), (1, 0), "a refused request is promised nothing");
         room.lock().unwrap().available = 4096 * MIB;
-        assert!(m.admit(131_000, 71).is_ok());
+        assert!(m.admit(131_000, 0, 71).is_ok());
     }
 
     #[test]
     fn room_is_given_once_and_comes_back_with_what_was_not_written() {
         let (m, room) = memory(1024 * MIB, Room { available: 3072 * MIB, untouched: 20_480 * MIB });
-        let mut first = m.admit(131_000, 71).unwrap();
+        let mut first = m.admit(131_000, 0, 71).unwrap();
         let all = m.promised();
         assert_eq!(all, m.state(131_000) + 71 * m.row);
-        assert!(m.admit(131_000, 71).is_err(), "the same room twice");
+        assert!(m.admit(131_000, 0, 71).is_err(), "the same room twice");
         // It has written its prompt: the kernel says so, and the promise is what is left of the answer.
         first.see(&Event::Started { prompt_tokens: 131_000, cached_tokens: 0, queue_wait: Duration::ZERO });
         assert_eq!(m.promised(), 71 * m.row);
         first.see(&tokens(3));
         assert_eq!(m.promised(), 68 * m.row);
         *room.lock().unwrap() = Room { available: 1246 * MIB, untouched: 18_000 * MIB };
-        assert!(m.admit(131_000, 71).is_err(), "and what it wrote is not free");
+        assert!(m.admit(131_000, 0, 71).is_err(), "and what it wrote is not free");
         // An answer may get longer than what was counted for it.
         for _ in 0..100 {
             first.see(&tokens(1));
@@ -573,20 +583,40 @@ mod tests {
     /// On a server that has run for a while every page of the state is there: a request needs nothing, however
     /// long it is and however little is free.
     #[test]
+    fn a_text_that_is_dictated_takes_what_it_takes_as_a_prompt() {
+        let (m, _) = memory(0, Room { available: 1 << 40, untouched: 1 << 40 });
+        let read = m.admit(131_000, 0, 71).unwrap();
+        let all = m.promised();
+        drop(read);
+        let mut said = m.admit(1, 130_999, 71).unwrap();
+        assert_eq!(m.promised(), all);
+        // It is written like an answer, a row with each token, and a checkpoint now and then.
+        said.see(&Event::Started { prompt_tokens: 1, cached_tokens: 0, queue_wait: Duration::ZERO });
+        assert_eq!(m.promised(), all - m.row - m.ring);
+        for _ in 0..130_999 {
+            said.see(&tokens(1));
+        }
+        assert_eq!(m.promised(), 71 * m.row + (31 + KEPT_CHECKPOINTS) * m.checkpoint);
+        said.see(&last());
+        drop(said);
+        assert_eq!(m.promised(), 0);
+    }
+
+    #[test]
     fn a_process_that_cannot_grow_is_not_held_up() {
         let (m, room) = memory(2048 * MIB, Room { available: 100 * MIB, untouched: 200 * MIB });
-        assert!(m.admit(131_000, 71).is_ok());
+        assert!(m.admit(131_000, 0, 71).is_ok());
         room.lock().unwrap().untouched = 300 * MIB;
-        assert!(m.admit(131_000, 71).is_err());
+        assert!(m.admit(131_000, 0, 71).is_err());
         // Where the kernel says nothing there is nothing to go by.
         let blind = Arc::new(Memory::new(&nano(), 4_096, 4 << 30, 2048 * MIB).with_room(|| None));
-        assert!(blind.admit(131_000, 71).is_ok());
+        assert!(blind.admit(131_000, 0, 71).is_ok());
     }
 
     #[test]
     fn an_answer_without_a_limit_counts_as_one_of_4096_tokens() {
         let (m, _) = memory(0, Room { available: 1 << 40, untouched: 1 << 40 });
-        let open = m.admit(100, 130_972).unwrap();
+        let open = m.admit(100, 0, 130_972).unwrap();
         assert_eq!(m.promised(), m.state(100) + 4_096 * m.row);
         drop(open);
         assert_eq!(m.promised(), 0);
