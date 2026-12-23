@@ -487,6 +487,8 @@ if HAS_TORCH:
             # Parameters of a loaded model would collect a gradient that nothing uses or clears.
             for name in ("embed", "lm_head", "router_bias", "expert_w1", "expert_w2", "head_ids"):
                 value = getattr(self, name)
+                if value is not None and name != "head_ids" and not value.is_floating_point():
+                    raise ValueError(f"{name} of the trunk is {value.dtype}: bit patterns or codes, and not the values they stand for")
                 setattr(self, name, None if value is None else value.detach())
             # Once, here: the backward pass would keep an FP32 copy for each pass of the rollout.
             for name in ("lm_head", "expert_w1", "expert_w2"):

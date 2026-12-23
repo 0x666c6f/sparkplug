@@ -246,6 +246,13 @@ class TestTrunkHooks(unittest.TestCase):
             FrozenTrunkHooks(**self._tensors(head_ids=ids[:0], lm_head=torch.zeros(0, a.d_model)))
         self.assertEqual(FrozenTrunkHooks(**self._tensors(head_ids=ids.int())).head_ids.dtype, torch.int64)
 
+    def test_bit_patterns_are_not_taken_for_values(self) -> None:
+        """NumPy has no BF16, so that a table read with it is one of integers until someone views it as BF16."""
+        for name in ("embed", "lm_head", "router_bias", "expert_w1", "expert_w2"):
+            patterns = self._tensors()[name].to(torch.bfloat16).view(torch.int16)
+            with self.subTest(name), self.assertRaisesRegex(ValueError, f"{name} of the trunk is torch.int16"):
+                FrozenTrunkHooks(**self._tensors(**{name: patterns}))
+
     def test_half_of_the_experts_are_not_taken_for_none(self) -> None:
         for name in ("expert_w1", "expert_w2"):
             with self.subTest(name), self.assertRaisesRegex(ValueError, "belong together"):
