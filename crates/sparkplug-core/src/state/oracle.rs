@@ -24,6 +24,11 @@
 //!   up, it holds everything the slots lost;
 //! - tree, frames, counters and budget are right, counted from scratch.
 //!
+//! In half of the histories some requests compute wrong values from some point on, until the engine finds
+//! out and ends them as [`Outcome::Faulted`]. Others may copy from them meanwhile. So of every wrong byte
+//! the pool holds it has to know that one of those had part in it, and after the last of them has faulted
+//! nobody resumes from a wrong byte.
+//!
 //! `SPARKPLUG_TREE_HISTORIES` sets the number of histories, `SPARKPLUG_TREE_SEED` the first one.
 use std::collections::HashMap;
 
@@ -129,6 +134,8 @@ struct Request {
     /// The token the next step is fed.
     next: TokenId,
     steps: u64,
+    /// What it computes is wrong from here on. It ends as [`Outcome::Faulted`], however it ends.
+    wrong: bool,
 }
 
 /// What the histories covered, so that a test that proves nothing fails.
@@ -147,6 +154,12 @@ struct Covered {
     refused: u64,
     never_full: u64,
     refused_states: u64,
+    /// Requests that resumed from wrong bytes: whoever computed them had not faulted yet.
+    resumed_wrong: u64,
+    /// Slots of running requests that nobody else resumed from any more, after another's fault.
+    doubted: u64,
+    /// Restore points of the RAM tier that went with a fault.
+    emptied: u64,
     bytes: u64,
 }
 
@@ -161,6 +174,8 @@ struct World {
     most_steps: u64,
     /// Whether draft rows leave factors in the ring.
     factors: bool,
+    /// Whether requests go wrong.
+    faulty: bool,
     running: Vec<Request>,
     /// Everything ever said: prompts are made from it.
     texts: Vec<Vec<TokenId>>,
@@ -212,6 +227,7 @@ impl World {
         // Most of the traffic is short answers: they bring more turns, and more to evict.
         let most_steps = rng.pick(&[2, 8, 60]);
         let factors = !rng.one_in(3);
+        let faulty = rng.one_in(2);
         World {
             seed,
             rng,
@@ -221,6 +237,7 @@ impl World {
             max_rows,
             most_steps,
             factors,
+            faulty,
             running: vec![],
             texts: vec![],
             prompts: vec![],
@@ -305,7 +322,7 @@ impl World {
         self.check_everything();
         let s = self.p.stats();
         assert_eq!(s.checkpoints_refused, self.refused_states, "the pool refuses what is no whole state, and nothing else");
-        (self.covered.evicted, self.covered.refused) = (s.tier.evicted, s.tier.refused);
+        (self.covered.evicted, self.covered.refused) = (s.tier.evicted - self.covered.emptied, s.tier.refused);
         self.covered.never_full = (s.tier.budget_bytes > 0 && s.tier.evicted + s.tier.refused == 0) as u64;
         self.covered.refused_states = s.checkpoints_refused;
     }
@@ -319,8 +336,31 @@ impl World {
 
     fn holds(&self) -> Vec<Holds> {
         let points = |i: usize| self.p.owned(i as SlotId).map(|(_, o)| (o.at, o.roles)).collect();
-        let of = |(i, s): (usize, &Slot)| Holds { history: s.history.clone(), points: points(i), stored: s.stored, drafted: s.drafted };
+        let of = |(i, s): (usize, &Slot)| match s.doubtful {
+            // Another's fault is in it: nobody resumes from there.
+            true => Holds { history: vec![], points: vec![], stored: 0, drafted: 0 },
+            false => Holds { history: s.history.clone(), points: points(i), stored: s.stored, drafted: s.drafted },
+        };
         self.p.slots.iter().enumerate().map(of).collect()
+    }
+
+    /// Whether one of `leases` is a request that computes wrong values.
+    fn one_is_wrong(&self, leases: &[u64]) -> bool {
+        self.running.iter().any(|r| r.wrong && leases.contains(&self.p.slots[r.lease.slot as usize].lease))
+    }
+
+    /// Whether the pool knows that `slot` may hold wrong bytes. Those of a request that has faulted since are nobody's
+    /// to resume from any more.
+    fn may_be_wrong(&self, slot: SlotId) -> bool {
+        self.p.slots[slot as usize].doubtful || self.one_is_wrong(&self.p.computed_by(slot))
+    }
+
+    /// What request `r` leaves where `right` belongs.
+    fn computed(&self, r: usize, mut right: Vec<u8>) -> Vec<u8> {
+        if self.running[r].wrong {
+            right.iter_mut().for_each(|b| *b = !*b);
+        }
+        right
     }
 
     /// Every restore point of the RAM tier, its bytes checked. Read off the tree, not looked up in it.
@@ -328,16 +368,18 @@ impl World {
         let Some(tier) = &self.p.tier else { return vec![] };
         let b = &self.b;
         let all = tier.contents(&self.p.tree, &|s| b.mem().read(s.dev, s.bytes as usize).unwrap());
+        let may_be_wrong = self.one_is_wrong(&self.p.in_tier);
         for tier::Held { tokens, drafted, layers, state } in &all {
             let prefixes = Model::prefixes(tokens);
             for (l, parts) in layers.iter().enumerate() {
                 for (part, bytes) in parts.iter().enumerate() {
                     let want = self.model.rows(self.model.there(&prefixes, *drafted, l), 0, l, part);
-                    assert!(bytes.starts_with(&want), "RAM tier: layer {l}, part {part} of {} tokens", tokens.len());
+                    let right = bytes.starts_with(&want);
+                    assert!(right || may_be_wrong, "RAM tier: layer {l}, part {part} of {} tokens", tokens.len());
                 }
             }
             if self.p.grid() {
-                assert!(*state == self.model.state(tokens), "RAM tier: the state after {} tokens", tokens.len());
+                assert!(*state == self.model.state(tokens) || may_be_wrong, "RAM tier: the state after {} tokens", tokens.len());
             }
         }
         all.into_iter().map(|held| (held.tokens, held.drafted)).collect()
@@ -378,14 +420,17 @@ impl World {
                 for part in 0..2 {
                     let dev = self.p.slots[slot].arena.layers[l][part].dev;
                     let want = self.model.rows(self.model.there(&prefixes, drafted, l), 0, l, part);
-                    assert!(self.read(dev, want.len()) == want, "slot {slot}: layer {l}, part {part} of {} tokens", history.len());
+                    let right = self.read(dev, want.len()) == want;
+                    assert!(right || self.may_be_wrong(slot as SlotId), "slot {slot}: layer {l}, part {part} of {} tokens", history.len());
                 }
             }
             for (at, _, dev) in self.p.checkpoints(slot as SlotId) {
                 let want = self.model.state(&history[..at as usize]);
-                assert!(self.read(dev, want.len()) == want, "I7: slot {slot}, the checkpoint at {at} of {} tokens", history.len());
+                let right = self.read(dev, want.len()) == want;
+                assert!(right || self.may_be_wrong(slot as SlotId), "I7: slot {slot}, the checkpoint at {at} of {} tokens", history.len());
             }
         }
+        assert!(self.p.slots.iter().all(|s| s.leased || !s.doubtful), "a slot nobody may resume from, and nobody has it");
         for r in &self.running {
             assert_eq!(self.p.history(r.lease.slot), r.text, "a running request keeps its slot to itself");
         }
@@ -466,15 +511,21 @@ impl World {
         let prefixes = Model::prefixes(&prompt[..at as usize]);
         let drafted = self.p.drafted(lease.slot);
         assert!(drafted == at || !drafts && drafted < at, "{what}: the drafter's rows of {drafted} tokens");
+        let may_be_wrong = self.may_be_wrong(lease.slot);
+        let mut resumed_wrong = false;
         for l in 0..self.model.0.kv_layers as usize {
             for (part, dev) in [view.kv_rows[l], view.index_keys[l]].into_iter().enumerate() {
                 let want = self.model.rows(self.model.there(&prefixes, drafted, l), 0, l, part);
-                assert!(self.read(dev, want.len()) == want, "{what}: layer {l}, part {part}");
+                let right = self.read(dev, want.len()) == want;
+                assert!(right || may_be_wrong, "{what}: layer {l}, part {part}");
+                resumed_wrong |= !right;
             }
         }
         if self.p.grid() {
             let want = self.model.state(&prompt[..at as usize]);
-            assert!(self.read(self.p.ring_entry(lease.slot, lease.ring_base).dev, want.len()) == want, "{what}: the GDP state");
+            let right = self.read(self.p.ring_entry(lease.slot, lease.ring_base).dev, want.len()) == want;
+            assert!(right || may_be_wrong, "{what}: the GDP state");
+            resumed_wrong |= !right;
         }
 
         // Who it came from, and what the slot lost for it.
@@ -493,12 +544,13 @@ impl World {
         self.covered.from_tier += from_tier;
         self.covered.into_own_slot += (from_tier > 0 && own_slot) as u64;
         self.covered.at_prompt_end += (from_tier > 0 && at % 64 != 0) as u64;
+        self.covered.resumed_wrong += resumed_wrong as u64;
 
         let text = prompt[..at as usize].to_vec();
         let base = lease.ring_base;
         let stores = policy == CachePolicy::UseAndStore;
         self.prompts.push(prompt.clone());
-        self.running.push(Request { lease, view, prompt, stores, drafts, text, base, next: 0, steps: self.rng.below(self.most_steps) });
+        self.running.push(Request { lease, view, prompt, stores, drafts, text, base, next: 0, steps: self.rng.below(self.most_steps), wrong: false });
         self.check_everything();
         if self.rng.one_in(8) {
             self.restored_further();
@@ -510,13 +562,13 @@ impl World {
     }
 
     /// Writes the KV rows of the positions after `r.text` as if `tokens` were fed there.
-    fn write_rows(&mut self, r: usize, tokens: &[TokenId]) {
-        let r = &self.running[r];
+    fn write_rows(&mut self, i: usize, tokens: &[TokenId]) {
+        let r = &self.running[i];
         let from = r.text.len();
         let prefixes = Model::prefixes(&[&r.text[..], tokens].concat());
         for l in 0..self.model.0.kv_layers as usize {
             for (part, dev) in [r.view.kv_rows[l], r.view.index_keys[l]].into_iter().enumerate() {
-                let mut rows = self.model.rows(&prefixes, from, l, part);
+                let mut rows = self.computed(i, self.model.rows(&prefixes, from, l, part));
                 if self.model.is_drafters(l) && !r.drafts {
                     rows.fill(RUBBISH);
                 }
@@ -557,6 +609,10 @@ impl World {
     fn advance(&mut self, i: usize) {
         let r = &self.running[i];
         let (len, prompt) = (r.text.len(), r.prompt.len());
+        // What others copy is a prompt, more often than an answer.
+        let wrong = self.faulty && self.rng.one_in(if len + 1 < prompt { 5 } else { 20 });
+        self.running[i].wrong |= wrong;
+        let r = &self.running[i];
         if self.rng.one_in(60) {
             let outcome = if self.rng.one_in(2) { Outcome::Cancelled } else { Outcome::Faulted };
             self.close(i, outcome);
@@ -579,11 +635,11 @@ impl World {
         self.write_rows(i, &tokens);
         let positions = self.p.wanted_checkpoints(&self.running[i].lease, start, len).positions(start);
         for (k, &at) in positions.iter().enumerate() {
-            let state = self.model.state(&self.running[i].prompt[..at as usize]);
+            let state = self.computed(i, self.model.state(&self.running[i].prompt[..at as usize]));
             self.b.write(self.p.checkpoint_staging() + (k * state.len()) as u64, &state).unwrap();
         }
         let entry = (self.running[i].base + 1) % 4;
-        let state = self.model.state(&self.running[i].prompt[..upto]);
+        let state = self.computed(i, self.model.state(&self.running[i].prompt[..upto]));
         self.write_ring(i, entry, &state);
         if self.rng.one_in(40) {
             // It ran, and nobody will know: the client is gone, before the commit or before the
@@ -625,7 +681,7 @@ impl World {
         for row in 0..window.len() {
             let after = [&self.running[i].text[..], &window[..=row]].concat();
             let whole = !self.factors || row == 0 || after.len() % 64 == 0;
-            let state = if whole { self.model.state(&after) } else { vec![FACTORS; self.model.0.recurrent_bytes as usize] };
+            let state = if whole { self.computed(i, self.model.state(&after)) } else { vec![FACTORS; self.model.0.recurrent_bytes as usize] };
             self.write_ring(i, (base + 1 + row as u32) % 4, &state);
         }
         let upto = (from + kept) as Position;
@@ -665,6 +721,8 @@ impl World {
 
     fn close(&mut self, i: usize, outcome: Outcome) {
         let r = self.running.swap_remove(i);
+        // Now at the latest the engine finds out.
+        let outcome = if r.wrong { Outcome::Faulted } else { outcome };
         let from = if outcome == Outcome::Faulted { 0 } else { r.text.len() as u64 };
         // A step that was still running when the request ended, or whatever a fault leaves.
         for l in 0..self.model.0.kv_layers as usize {
@@ -677,7 +735,15 @@ impl World {
             (0..4).for_each(|e| self.b.write(self.p.ring_entry(r.lease.slot, e).dev, &ring).unwrap());
         }
         self.texts.push(r.text);
+        let (slot, in_tier) = (r.lease.slot, self.p.stats().tier.points);
+        let doubted = |p: &HostStatePool| p.slots.iter().filter(|s| s.doubtful).count() as u64;
+        let before = doubted(&self.p);
         self.p.release(r.lease, outcome);
+        if outcome == Outcome::Faulted {
+            assert!(self.p.history(slot).is_empty() && self.p.checkpoints(slot).is_empty(), "slot {slot} still holds what a faulted request has left");
+            self.covered.doubted += doubted(&self.p).saturating_sub(before);
+            self.covered.emptied += in_tier - self.p.stats().tier.points;
+        }
         self.check_everything();
     }
 }
@@ -716,12 +782,16 @@ fn every_restore_is_the_longest_prefix_there_is_and_byte_for_byte_a_cold_run() {
         all.refused += c.refused;
         all.never_full += c.never_full;
         all.refused_states += c.refused_states;
+        all.resumed_wrong += c.resumed_wrong;
+        all.doubted += c.doubted;
+        all.emptied += c.emptied;
         all.bytes += c.bytes;
     }
     println!("prefix cache oracle: {histories} histories, {all:?}");
     if histories >= 100 {
         let c = &all;
         let every = [c.from_slots, c.from_tier, c.into_own_slot, c.at_prompt_end, c.held_back, c.evicted, c.refused, c.never_full, c.refused_states];
-        assert!(every.iter().all(|&n| n > 0), "some case never came up: {all:?}");
+        let faults = [c.resumed_wrong, c.doubted, c.emptied];
+        assert!(every.iter().chain(&faults).all(|&n| n > 0), "some case never came up: {all:?}");
     }
 }

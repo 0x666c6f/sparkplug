@@ -84,6 +84,7 @@ async fn a_device_fault_fails_the_request_and_then_the_health_check() {
         "sparkplug_engine_state{state=\"ready\"} 0\n",
         "sparkplug_requests_total{outcome=\"failed\"} 1\n",
         "sparkplug_device_errors_total 1\n",
+        "sparkplug_numeric_faults_total 0\n",
     ] {
         assert!(m.contains(line), "missing {line:?} in\n{m}");
     }
@@ -779,6 +780,7 @@ async fn metrics_expose_the_series_of_the_contract() {
         ("prefix_cache_recomputed_tokens_total", "counter"),
         ("tool_call_invalid_json_total", "counter"),
         ("device_errors_total", "counter"),
+        ("numeric_faults_total", "counter"),
         ("decode_tokens_total", "counter"),
         ("prefill_rows_total", "counter"),
         ("router_routes_total", "counter"),
@@ -834,6 +836,7 @@ async fn metrics_expose_the_series_of_the_contract() {
         "sparkplug_itl_seconds_bucket{le=\"0.0005\"} ",
         "sparkplug_decode_step_seconds_bucket{le=\"0.0001\"} ",
         "sparkplug_device_errors_total 0\n",
+        "sparkplug_numeric_faults_total 0\n",
         "sparkplug_decode_tokens_total 16\n",
         "sparkplug_panics_total{where=\"engine\"} 0\n",
         "sparkplug_panics_total{where=\"http\"} 0\n",

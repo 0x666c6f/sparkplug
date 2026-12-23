@@ -69,6 +69,9 @@ pub struct RigOptions {
     pub artifact: Option<Vec<u8>>,
     /// Not-a-number in the artifact's final norm: no pass computes a finite logit.
     pub nan_norm: bool,
+    /// Not-a-number in the embedding of this token: no text goes on behind it, and no other text is touched. Unlike a
+    /// hook, it leaves the step programs to run as graphs.
+    pub nan_token: Option<TokenId>,
     /// `EngineConfig::runtime_profile` (default `auto`).
     pub runtime_profile: RuntimeProfile,
     pub max_prefill_rows: u32,
@@ -137,6 +140,7 @@ impl Default for RigOptions {
             dense: None,
             artifact: None,
             nan_norm: false,
+            nan_token: None,
             runtime_profile: RuntimeProfile::Auto,
             max_prefill_rows: 8_192,
             interleaved_prefill_rows: None,
@@ -199,6 +203,15 @@ pub fn rig_with(o: RigOptions) -> Rig {
     if o.nan_norm {
         let at = MemStore::from_bytes(&bytes).unwrap().tensor(TensorRole::FinalNorm, None).unwrap().desc.offset as usize;
         bytes[at..at + 2].copy_from_slice(&0x7fc0u16.to_le_bytes());
+    }
+    if let Some(token) = o.nan_token {
+        let row = {
+            let store = MemStore::from_bytes(&bytes).unwrap();
+            let d = store.tensor(TensorRole::EmbedTok, None).unwrap().desc;
+            assert_eq!((d.shape[0], d.stride_bytes), (512, 2 * d.shape[1] as u64), "a row of BF16 for every token");
+            (d.offset + token as u64 * d.stride_bytes) as usize
+        };
+        bytes[row..row + 2].copy_from_slice(&0x7fc0u16.to_le_bytes());
     }
     let store = Arc::new(MemStore::from_bytes(&bytes).unwrap());
     let tokenizer = Tekken::from_store(store.as_ref()).unwrap();

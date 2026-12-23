@@ -822,6 +822,7 @@ impl Run {
             Some(Event::Failed(e)) => {
                 let (outcome, error) = match e {
                     EngineError::Device(m) => (Outcome::Failed, ApiError::device_fault(m)),
+                    EngineError::Numeric(m) => (Outcome::Failed, ApiError::numeric_fault(m)),
                     // No fault: it drains, and does not take a further choice.
                     EngineError::Stopped => (Outcome::Cancelled, ApiError::shutting_down()),
                     // Nor is this, or the request's own: it is refused, though it has begun.

@@ -198,6 +198,11 @@ impl Tree {
         (0..).zip(&self.nodes).filter(|(_, n)| n.as_ref().is_some_and(|n| n.point.is_some())).map(|(id, _)| id)
     }
 
+    /// The strips the RAM tier holds.
+    pub fn held(&self) -> impl Iterator<Item = NodeId> + '_ {
+        (0..).zip(&self.nodes).filter(|(_, n)| n.as_ref().is_some_and(|n| n.frame.is_some())).map(|(id, _)| id)
+    }
+
     /// Every node but the root.
     #[cfg(test)]
     pub fn iter(&self) -> impl Iterator<Item = (NodeId, &Node)> {

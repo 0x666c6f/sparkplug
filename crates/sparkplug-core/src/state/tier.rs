@@ -65,7 +65,7 @@ pub struct TierStats {
     pub restored_tokens: u64,
     /// Restore points taken over from slots.
     pub saved: u64,
-    /// Restore points given up to make room.
+    /// Restore points given up: to make room, or because something a faulted request had computed was among them.
     pub evicted: u64,
     /// Restore points not taken over: there was no room for them but at the cost of more.
     pub refused: u64,
@@ -86,7 +86,7 @@ impl TierStats {
             ("restores_total", "Requests that resumed from the RAM tier.", restores),
             ("restored_tokens_total", "Prompt tokens the RAM tier saved, beyond what a slot would have.", restored_tokens),
             ("saved_total", "Restore points the RAM tier took over from slots.", saved),
-            ("evicted_total", "Restore points the RAM tier gave up to make room.", evicted),
+            ("evicted_total", "Restore points the RAM tier gave up, to make room or after a fault.", evicted),
             ("refused_total", "Restore points not taken over: the room they need is worth more as it is used.", refused),
         ];
         for (kind, series) in [("gauge", &gauges[..]), ("counter", &counters[..])] {
@@ -540,6 +540,25 @@ impl Tier {
             self.counts.points.fetch_sub(1, Relaxed);
         }
         self.counts.evicted.fetch_add(1, Relaxed);
+    }
+
+    /// Gives up all there is.
+    pub fn clear(&mut self, tree: &mut Tree) {
+        let mut held: Vec<NodeId> = tree.held().collect();
+        // The deepest first: a node goes once nothing hangs below it.
+        held.sort_unstable_by_key(|&n| std::cmp::Reverse(tree[n].end));
+        for n in held {
+            if let Some(point) = tree[n].point.take() {
+                point.state.into_iter().for_each(|run| self.frames.give(run));
+                self.counts.points.fetch_sub(1, Relaxed);
+                self.counts.evicted.fetch_add(1, Relaxed);
+            }
+            let frame = tree[n].frame.take().expect("a strip of the tier");
+            tree[n].drafted = false;
+            self.frames.give(frame..frame + 1);
+            self.counts.strips.fetch_sub(1, Relaxed);
+            tree.prune(n);
+        }
     }
 
     /// Everything the tier holds, read off the tree and not looked up in it.
@@ -1326,6 +1345,35 @@ mod tests {
         }
         println!("RAM tier against its policy: {histories} histories, {evicted} given up, {refused} refused, {touched} resumed");
         assert!(histories < 100 || evicted > 10 * histories && refused > histories && touched > histories);
+    }
+
+    /// After a fault: every frame comes back, and the strips that a slot has too stay in the tree for that slot.
+    #[test]
+    fn a_cleared_tier_begins_again() {
+        for state_frames in [0, 3] {
+            let mut r = Rig::new(64, state_frames);
+            let sys = seq(1, 640);
+            let (a, b, c) = (cat(&[&sys, &seq(2, 100)]), cat(&[&sys, &seq(3, 200)]), seq(4, 70));
+            let fill = |r: &mut Rig| {
+                // One way with a restore point in the middle and one off the grid, one that parts from it, one apart.
+                r.lose(&a, &[704, 299, 640]);
+                r.lose(&b, &[832]);
+                r.lose(&c, &[69]);
+                (r.counts().0, r.counts().1, r.end(&a), r.end(&b), r.find(&c), r.tier.frames.left())
+            };
+            let full = fill(&mut r);
+            assert_eq!((full.2, full.3, full.4), (704, 832, 69));
+            let other = cat(&[&sys, &seq(5, 64)]);
+            r.tree.sync(1, &other);
+            r.tier.clear(&mut r.tree);
+            r.tier.check(&r.tree);
+            r.tree.check(&[vec![], other]);
+            let (strips, points, _, evicted, refused) = r.counts();
+            assert_eq!((strips, points, evicted, refused), (0, 0, full.1, 0), "{state_frames} frames a state");
+            assert_eq!((r.tier.frames.left(), r.tier.stats().used_bytes), (64, 0));
+            assert_eq!((r.end(&a), r.end(&b), r.find(&c)), (0, 0, 0));
+            assert_eq!(fill(&mut r), full);
+        }
     }
 
     /// Without GDP states any position resumes, and a conversation is given up from its end.
