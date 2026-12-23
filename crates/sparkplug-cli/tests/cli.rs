@@ -7,6 +7,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Child, Output, Stdio};
 use std::ptr::null_mut;
@@ -14,8 +15,8 @@ use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
 
 use common::{
-    bin, code, dense_fixture, fixture, full_disk, http_get, http_post, qwen4_fixture, qwen4_nvfp4_fixture, revision, run, s, stderr, stdout,
-    three_tap_artifact, Server,
+    bin, bin_under, code, dense_fixture, fixture, full_disk, http_get, http_post, qwen4_fixture, qwen4_nvfp4_fixture, revision, run, s,
+    signalled_while_it_writes, stderr, stdout, three_tap_artifact, Server,
 };
 use serde_json::Value;
 use sparkplug_core::ids::{RecipeId, TokenId};
@@ -377,6 +378,25 @@ fn convert_force_replaces_an_artifact_only_by_one_that_verified() {
     assert!(std::fs::read(&target).unwrap() != old);
     assert_eq!(std::fs::read_dir(&out).unwrap().count(), 1);
     assert_eq!(code(&run(&["convert", "--verify", s(&target), "--from-safetensors", s(&second)])), 0);
+}
+
+/// Ctrl-C ends a conversion at once, and what it had written stayed: as large as the artifact, under a name that no later one
+/// uses.
+#[test]
+fn an_interrupted_conversion_leaves_nothing_behind() {
+    let f = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let new = dir.path().join("new.splug");
+    let args = ["convert", "--from-safetensors", s(&f.paths.checkpoint), "--w25", s(&f.paths.w25), "-o", s(&new), "--threads", "1"];
+    let names = || std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>();
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        let ended = signalled_while_it_writes(bin().args(args), dir.path(), signal);
+        // It is the signal that ends it, as whoever sent that expects.
+        assert_eq!((ended.signal(), names()), (Some(signal), vec![]));
+    }
+    // `nohup sparkplug convert …`: the terminal closes, and the conversion goes on.
+    let ended = signalled_while_it_writes(bin_under("trap '' HUP").args(args), dir.path(), libc::SIGHUP);
+    assert_eq!((ended.code(), names()), (Some(0), vec!["new.splug".to_owned()]));
 }
 
 #[test]

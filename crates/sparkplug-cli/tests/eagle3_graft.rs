@@ -4,9 +4,10 @@
 //! and (ignored) the published drafter onto a base with NemoChonk-Nano's drafter interface.
 mod common;
 
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 
-use common::{code, fixture, revision, run, s, stderr, stdout};
+use common::{bin, code, fixture, revision, run, s, signalled_while_it_writes, stderr, stdout};
 use serde_json::Value;
 use sparkplug_core::weights::{MetaKind, WeightStore};
 use sparkplug_core::ArchId;
@@ -196,6 +197,18 @@ fn refusals_map_to_exit_codes_and_leave_nothing_behind() {
     assert!(!out.exists());
     let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).filter(|n| n.contains(".tmp.")).collect();
     assert!(left.is_empty(), "{left:?}");
+}
+
+/// Like a conversion: what it writes is as large as the base, and stayed when somebody stopped it.
+#[test]
+fn an_interrupted_graft_leaves_nothing_behind() {
+    let base = &fixture().artifact;
+    let (from, to) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let plain = drafter(from.path(), &arch(base), DrafterKind::Plain, 35);
+    let mut graft = bin();
+    graft.args(["convert", "--base", s(base), "--eagle3", s(&plain), "-o", s(&to.path().join("new.splug")), "--threads", "1"]);
+    let ended = signalled_while_it_writes(&mut graft, to.path(), libc::SIGTERM);
+    assert_eq!((ended.signal(), std::fs::read_dir(to.path()).unwrap().count()), (Some(libc::SIGTERM), 0));
 }
 
 /// The command of ADR-013 §2.6 on the published file, onto a base with NemoChonk-Nano's drafter
