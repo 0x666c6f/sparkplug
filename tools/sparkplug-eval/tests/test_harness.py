@@ -301,6 +301,13 @@ class ClientTest(unittest.TestCase):
         self.assertEqual((stream.error, stream.message["content"]), (None, "x"))
         self.assertRegex(stream.chunks.problems[0], "did not end properly after .DONE.: .*no answer within the timeout")
 
+    def test_a_stream_of_known_length_ends_with_its_last_byte(self):
+        text = json.dumps(chunk({"role": "assistant", "content": "x"}))
+        head, blank, events = sse(text, "[DONE]").partition(b"\r\n\r\n")
+        with RawServer(head + b"\r\nContent-Length: %d" % len(events) + blank + events) as server:
+            stream = kit.stream_chat(kit.Client(server.url, timeout=5), {})
+        self.assertEqual((stream.error, stream.chunks.problems, stream.message["content"]), (None, [], "x"))
+
     def test_leaving_on_purpose(self):
         with MockServer(step_s=0.001) as server:
             body = {"model": "mock", "stream": True, "messages": [{"role": "user", "content": "Hi"}]}
@@ -340,6 +347,90 @@ class ClientTest(unittest.TestCase):
         stream = kit.stream_chat(kit.Client(f"http://127.0.0.1:{port}"), {}, ready=lambda: called.append(True))
         self.assertIn("Connection refused", stream.error)
         self.assertEqual(called, [True], "or a barrier would wait for this stream for ever")
+
+
+class PacedReply:
+    """An event stream on a clock of its own, and its connection and socket too. Each piece takes so many seconds to
+    come, or the timeout is over first."""
+
+    status = 200
+
+    def __init__(self, timeout: float, pieces):
+        self.sock = self
+        self.timeout = timeout
+        self.pieces = iter(pieces)
+        self.now = 0.0
+
+    def getresponse(self) -> "PacedReply":
+        return self
+
+    def getheaders(self) -> list[tuple[str, str]]:
+        return [("Content-Type", "text/event-stream")]
+
+    def settimeout(self, timeout: float) -> None:
+        self.timeout = timeout
+
+    def read1(self, _size: int) -> bytes:
+        seconds, data = next(self.pieces, (0, b""))
+        self.now += min(seconds, self.timeout)
+        if seconds >= self.timeout:
+            raise TimeoutError
+        return data
+
+    def isclosed(self) -> bool:
+        return False
+
+    def request(self, *_args, **_kwargs) -> None:
+        pass
+
+    shutdown = close = request
+
+
+class SilenceTest(unittest.TestCase):
+    TEXT = b"data: " + json.dumps(chunk({"role": "assistant", "content": "x"})).encode() + b"\n\n"
+    DONE = b"data: [DONE]\n\n"
+    KEEP_ALIVE = b": keep-alive\n\n"
+
+    def watch(self, *pieces: tuple[float, bytes]) -> tuple[kit.ChatStream, float]:
+        """A stream as a client saw it that allows 900 s of silence, and when it had seen enough."""
+        client = kit.Client("http://server", timeout=900)
+        reply = PacedReply(client.timeout, pieces)
+        with (mock.patch.object(client, "connect", return_value=reply),
+              mock.patch.object(time, "perf_counter", lambda: reply.now)):
+            return kit.stream_chat(client, {}), reply.now
+
+    def test_only_an_event_breaks_it(self):
+        waiting = [(15, self.KEEP_ALIVE)] * 1000
+        silence = "no answer within the timeout: no event for 900 s, keep-alive comments aside"
+        for what, pieces, seconds in (
+            ("a request that is never started", [(10, self.KEEP_ALIVE), *waiting], 900),
+            ("a stream that gets stuck", [(10, self.TEXT), *waiting], 910),
+            ("fields that make no event", [(15, b"event: ping\nid: 7\nretry: 10\n\n")] * 1000, 900),
+            ("a line that never ends", [(15, b"data: ")] * 1000, 900),
+            ("not a byte", [(10**6, b"")], 900),
+        ):
+            with self.subTest(what):
+                stream, now = self.watch(*pieces)
+                self.assertEqual((stream.error, now), (f"POST http://server:80{kit.CHAT}: {silence}", seconds))
+
+    def test_it_can_be_over_before_the_client_asks_for_more(self):
+        with RawServer(sse("x"), hold=True) as server, kit.Client(server.url, timeout=0.2).stream("/x", {}) as stream:
+            events = iter(stream)
+            self.assertEqual(next(events)[0].data, "x")
+            time.sleep(0.3)  # Less than nothing is left then, and a socket refuses that as a timeout.
+            with self.assertRaisesRegex(kit.RunFailed, "no event for 0.2 s"):
+                next(events)
+
+    def test_a_stream_with_an_event_in_time_may_go_on_for_longer(self):
+        slow = [*[(15, self.KEEP_ALIVE)] * 59, (14, self.TEXT)]
+        stream, now = self.watch(*(slow * 3), (899, self.DONE))
+        self.assertEqual((stream.error, stream.chunks.problems), (None, []))
+        self.assertEqual((stream.text_at, stream.end, now), ([899, 1798, 2697], 3596, 3596))
+
+    def test_after_the_end_it_may_not_last(self):
+        stream, now = self.watch((10, self.TEXT), (1, self.DONE), *[(3, self.KEEP_ALIVE)] * 1000)
+        self.assertEqual((stream.error, stream.end, now), (None, 11, 11 + kit.END_TIMEOUT))
+        self.assertRegex(stream.chunks.problems[0], "did not end properly after .DONE.: .* no event for 10 s")
 
 
 class StatisticsTest(unittest.TestCase):
@@ -632,6 +723,12 @@ class NeedleRunTest(HarnessTest):
         self.assertEqual(self.results["cases"][0]["outcome"], "failed")
         self.assertIn("the connection closed before the reply ended", self.out)
 
+    def test_a_request_that_is_never_started_is_a_failure(self):
+        with MockServer(max_concurrency=0) as server:
+            code = self.run_needle(server, "--contexts", "2k", "--depths", "50", "--request-timeout", 0.5)
+        self.assertEqual((code, self.results["cases"][0]["outcome"]), (kit.GATE_FAILED, "failed"))
+        self.assertIn("no event for 0.5 s, keep-alive comments aside", self.out)
+
     def test_a_cached_prompt_is_not_passed_off_as_a_cold_one(self):
         stream = kit.ChatStream(sent=0.0, end=3.0, text_at=[2.0, 3.0])
         stream.chunks.usage = {
@@ -774,6 +871,14 @@ class ProbeRunTest(HarnessTest):
                 self.assertEqual(code, kit.GATE_FAILED)
                 self.assertEqual(self.verdicts, {"streams@c4": kit.PASS, "aborts@c4": kit.FAIL})
                 self.assertIn(reason, self.out)
+
+    def test_a_slot_that_is_never_freed_does_not_hang_the_probe(self):
+        with (mock.patch.object(probe, "DRAIN_TIMEOUT", 0.3),
+              MockServer(step_s=0.001, max_concurrency=1, faults=["leaks_slots"]) as server):
+            code = self.run_probe(server, "--levels", 1, "--max-tokens", 200, "--request-timeout", 1)
+        self.assertEqual((code, self.verdicts), (kit.GATE_FAILED, {"streams@c1": kit.PASS, "aborts@c1": kit.FAIL}))
+        self.assertIn("slots still taken 0.3 s later; next round, stream 0: ", self.out)
+        self.assertIn("no event for 1 s, keep-alive comments aside", self.out)
 
     def test_streams_that_break_and_requests_that_are_refused(self):
         with MockServer(faults=["cut_streams"]) as server:
@@ -978,6 +1083,17 @@ class ParityTest(HarnessTest):
             self.assertEqual(self.run_tool(parity, *args), kit.GATE_FAILED)
             self.assertEqual(self.run_tool(parity, *args, "--wire-only"), kit.NOT_JUDGED)
         self.assertIn("parity: not judged**: 2 not judged", self.out)
+
+    def test_a_stream_that_is_never_started_fails_its_check(self):
+        silence = "no event for 0.5 s, keep-alive comments aside"
+        with MockServer(max_concurrency=0) as server:
+            suite = parity.Suite(kit.connect(kit.Client(server.url, timeout=0.5)))
+            (check,) = (one for one in parity.CHECKS if one.name == "chat.stream")
+            result = parity.run_check(check, suite)
+            with self.assertRaisesRegex(kit.RunFailed, silence):
+                suite.events(parity.RESPONSES, {"input": "Hi"})
+        self.assertEqual(result["outcome"], kit.FAIL)
+        self.assertIn(silence, result["problems"][0])
 
     def test_the_command_line(self):
         with MockServer(api_key="k", max_model_len=2000, without=["format"]) as server:

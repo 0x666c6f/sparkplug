@@ -62,6 +62,10 @@ FEATURES = frozenset("model_page n format prediction completions responses token
 MAIN_LACKS = FEATURES
 """What the server did not have at eb5799b. Since Wave 6 it only lacks ``format``."""
 
+KEPT_ALIVE_S = 10.0
+"""How long the mock keeps a stream alive that gets no slot. sparkplug has no such limit; here it makes a client that
+would wait for ever fail its test instead of hanging it."""
+
 
 class ApiError(Exception):
     def __init__(self, status: int, code: str, message: str, param: str | None = None, headers: dict | None = None):
@@ -499,6 +503,7 @@ class Handler(BaseHTTPRequestHandler):
         return fault in self.server.faults
 
     def dispatch(self, method: str) -> None:
+        self.begun = None  # When the reply began as an event stream.
         raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         path = unquote(urlsplit(self.path).path)
         try:
@@ -564,6 +569,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(e.body, 200 if self.bad("error_200") else e.status, e.headers)
 
     def begin_events(self) -> None:
+        if self.begun is not None:
+            return  # It began in the queue.
+        self.begun = time.perf_counter()
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Transfer-Encoding", "chunked")
@@ -589,6 +597,20 @@ class Handler(BaseHTTPRequestHandler):
             return bool(readable) and not self.connection.recv(1, socket.MSG_PEEK)
         except (OSError, ValueError):
             return True
+
+    def waits(self) -> bool:
+        """``gone`` for a stream in the queue. As on sparkplug, it begins before it has a slot, and comments keep it
+        alive until then (docs/API_AND_CLI.md §6.3)."""
+        try:
+            self.begin_events()
+            self.write_chunk(b": keep-alive\n\n")
+        except (Gone, OSError):
+            return True
+        return time.perf_counter() - self.begun > KEPT_ALIVE_S
+
+    def slot(self, body: dict):
+        """A lane of the engine for a request."""
+        return self.server.slot(self.waits if body.get("stream") else self.gone)
 
     # Pages.
 
@@ -796,7 +818,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.end_events()
             raise
         server = self.server
-        with server.slot(self.gone):
+        with self.slot(body):
             if server.prefill_s:
                 time.sleep(server.prefill_s)
             request.cached = server.look_up(request)
@@ -922,7 +944,7 @@ class Handler(BaseHTTPRequestHandler):
         order = [(text, index) for text in texts for index in range(n)]
         if self.bad("completion_order"):
             order.sort(key=lambda one: one[1])
-        with self.server.slot(self.gone):
+        with self.slot(body):
             choices = []
             for text, index in order:
                 request = Request([], text, budget, temperature, body.get("seed"), reasons=False)
@@ -1001,7 +1023,7 @@ class Handler(BaseHTTPRequestHandler):
             "response_format": None if self.bad("response_format_ignored") else form,
             "reasoning_effort": (body.get("reasoning") or {}).get("effort"),
         }, "input")
-        with self.server.slot(self.gone):
+        with self.slot(body):
             choice = self.server.choose(request, 0)
             for group in steps(choice.tokens):
                 self.run_step(group)
