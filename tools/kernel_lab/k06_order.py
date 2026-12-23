@@ -526,7 +526,8 @@ def main(argv=None):
     wide, narrow = rotations(128, rng)
     print(f"\nW25's W1 ends with a rotation. k_expert_line adds its 64 terms in order, k_expert_gemm uses butterflies: of")
     print(f"{128 * 64:,} outputs that changes {wide:,} as FP32, and {narrow} once they are FP16 [MEASURED: the same].")
-    print("\nR4's sums are the line kernel's for every number of rows." if good else "\nNOT THE SAME: see the first table.")
+    compared = "every number of rows" if a.rows is None else "one row" if a.rows == 1 else f"{a.rows} rows"
+    print(f"\nR4's sums are the line kernel's for {compared}." if good else "\nNOT THE SAME: see the first table.")
     return 0 if good else 1
 
 
