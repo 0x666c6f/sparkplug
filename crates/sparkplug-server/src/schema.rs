@@ -113,6 +113,19 @@ pub(crate) struct Range {
     pub holds: fn(f64) -> bool,
 }
 
+impl Range {
+    /// A number of this range for the engine. What an `f32` cannot tell from zero is zero only if that is in the
+    /// range, and what is beyond the largest one is not infinite.
+    fn narrow(&self, f: f64) -> f32 {
+        let near = f as f32;
+        if (self.holds)(near.into()) {
+            near
+        } else {
+            near.clamp(f32::MIN_POSITIVE, f32::MAX)
+        }
+    }
+}
+
 pub(crate) const TEMPERATURE: Range = Range { says: "in [0, 2]", holds: |t| (0.0..=2.0).contains(&t) };
 pub(crate) const TOP_P: Range = Range { says: "in (0, 1]", holds: |p| p > 0.0 && p <= 1.0 };
 pub(crate) const MIN_P: Range = Range { says: "in [0, 1)", holds: |p| (0.0..1.0).contains(&p) };
@@ -223,7 +236,7 @@ impl Fields {
         match self.get(key) {
             None => Ok(None),
             Some(x) => match number(x) {
-                Some(f) if (range.holds)(f) => Ok(Some(f as f32)),
+                Some(f) if (range.holds)(f) => Ok(Some(range.narrow(f))),
                 _ => Err(ApiError::invalid_value(key, format!("`{key}` must be a number {}", range.says))),
             },
         }
@@ -759,6 +772,17 @@ mod tests {
         ] {
             assert!(with(ok).is_ok(), "{ok}");
         }
+        // What is in a range is not refused by the engine either, however small or large it is.
+        for ok in [
+            r#""top_p": 1e-46"#,
+            r#""min_p": 0.99999999999"#,
+            r#""repetition_penalty": 1e-320"#,
+            r#""repetition_penalty": 1e308"#,
+            r#""temperature": 1e-320, "presence_penalty": -1e-320"#,
+        ] {
+            assert_eq!(with(ok).unwrap().common.sampling(&ServerConfig::default()).validate(), Ok(()), "{ok}");
+        }
+        assert_eq!(with(r#""temperature": 1e-320"#).unwrap().common.temperature, Some(0.0), "the most probable token");
         for (bad, param) in [
             (r#""max_tokens": 0"#, "max_tokens"),
             (r#""max_tokens": "many""#, "max_tokens"),

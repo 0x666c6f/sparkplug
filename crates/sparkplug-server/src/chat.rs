@@ -20,6 +20,7 @@ use sparkplug_core::engine::{Dictation, Event, FinishReason, GenerateRequest, Ge
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::telemetry::TraceContext;
 use sparkplug_core::{CachePolicy, EngineError, Health, Rejected, Tokenizer};
+use tokio::time::{Interval, MissedTickBehavior};
 
 use crate::conn::{self, Conn};
 use crate::errors::ApiError;
@@ -730,7 +731,7 @@ impl Run {
             match asked {
                 Ok(()) => {}
                 Err(Rejected::QueueFull) => self.ask_again = Some(Instant::now() + ASK_AGAIN),
-                Err(Rejected::NotAccepting) if self.s.engine().health() == Health::Failed => return Some((i, None)),
+                Err(Rejected::NotAccepting) if self.s.guard().health() == Health::Failed => return Some((i, None)),
                 Err(Rejected::NotAccepting) => return Some((i, Some(Event::Failed(EngineError::Stopped)))),
                 // It took the first choice of the prompt, which differs in the seed only.
                 Err(refused) => {
@@ -835,7 +836,7 @@ impl Run {
             // Every request the engine takes ends with an event; one it failed misses it only if its
             // reader was a channel's length behind.
             None => {
-                let error = match self.s.engine().health() {
+                let error = match self.s.guard().health() {
                     Health::Failed => ApiError::engine_failed(),
                     _ => ApiError::internal("the engine dropped the request"),
                 };
@@ -1006,8 +1007,11 @@ impl Drop for Run {
 /// Whether the server takes a request now, as far as it can tell before it has read it. That the queue is
 /// full it says only of a `large` one: any other is as soon read. One that it does not take is counted
 /// like one the engine refuses.
+///
+/// It is the guard that knows, here and wherever a request is refused: an engine that hangs, or gives wrong
+/// answers, does not say so of itself.
 fn accepting(s: &AppState, name: &str, large: bool) -> Result<(), ApiError> {
-    let error = match s.engine().health() {
+    let error = match s.guard().health() {
         Health::Ready | Health::Busy if large && s.is_full() => ApiError::queue_full(),
         Health::Ready | Health::Busy => return Ok(()),
         Health::Starting => ApiError::not_ready(),
@@ -1031,14 +1035,12 @@ impl FromRequest<AppState> for Received {
 
     async fn from_request(req: Request, s: &AppState) -> Result<Received, Response> {
         let conn = conn::of(&req);
-        if let Some(conn) = &conn {
-            conn.arriving();
-        }
         let body = s.inbox().receive(req.into_body(), left(conn.as_ref())).await.map_err(|lost| match lost {
             Lost::TooLarge => ApiError::request_too_large(s.config().max_body_bytes).into_response(),
             Lost::Late => ApiError::request_timeout().into_response(),
             Lost::Broken(_) if conn.as_ref().is_some_and(Conn::late) => ApiError::request_timeout().into_response(),
-            Lost::Broken(e) => ApiError::invalid_json(format!("the body cannot be read: {e}")).into_response(),
+            // Where it ends nobody knows, nor where another request would begin.
+            Lost::Broken(e) => ([(header::CONNECTION, "close")], ApiError::invalid_json(format!("the body cannot be read: {e}"))).into_response(),
             Lost::Left => nobody_there(),
         })?;
         if let Some(conn) = &conn {
@@ -1154,7 +1156,7 @@ async fn start<S: Shape>(s: &AppState, caller: Option<TraceContext>, asked: Aske
         let error = match r {
             Rejected::QueueFull => ApiError::queue_full(),
             // It failed after the look above, or a drain began.
-            Rejected::NotAccepting if s.engine().health() == Health::Failed => ApiError::engine_failed(),
+            Rejected::NotAccepting if s.guard().health() == Health::Failed => ApiError::engine_failed(),
             Rejected::NotAccepting => ApiError::shutting_down(),
             Rejected::TooLong { prompt, max_context } => return ApiError::context_length_exceeded(S::PROMPT, prompt, max_context),
             Rejected::Invalid(m) => return ApiError { param: None, ..ApiError::invalid_value("", m) },
@@ -1273,12 +1275,28 @@ async fn drive_stream<S: Shape>(mut run: Run, mut shape: S, mut out: Outbox, con
 
 const SSE_KEEP_ALIVE: &[u8] = b": keep-alive\n\n";
 
+/// The ticks of an interval, the first when it is over once. `None` if there are none: it is nothing, or longer
+/// than the clock goes.
+fn every(interval: Duration) -> Option<Interval> {
+    let first = tokio::time::Instant::now().checked_add(interval).filter(|_| !interval.is_zero())?;
+    let mut ticks = tokio::time::interval_at(first, interval);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    Some(ticks)
+}
+
+async fn tick(ticks: &mut Option<Interval>) {
+    match ticks {
+        Some(ticks) => {
+            ticks.tick().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
 async fn deliver<S: Shape>(run: &mut Run, shape: &mut S, out: &mut Outbox, conn: Option<&Conn>) -> Result<(), Gone> {
     let mut left = pin!(left(conn));
-    let every = run.s.config().keep_alive;
+    let mut keep_alive = every(run.s.config().keep_alive);
     let telemetry = run.s.engine().telemetry().clone();
-    let mut keep_alive = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
-    keep_alive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let (mut pieces, mut frames) = (vec![], vec![]);
     shape.open(run, &mut frames);
     // The engine's events are taken as they come, whatever the client does with them.
@@ -1291,7 +1309,7 @@ async fn deliver<S: Shape>(run: &mut Run, shape: &mut S, out: &mut Outbox, conn:
             next = run.next_event() => next,
             gone = out.gone() => return Err(gone),
             _ = &mut left => return Err(Gone::Left),
-            _ = keep_alive.tick(), if waiting => {
+            () = tick(&mut keep_alive), if waiting => {
                 // Not for a client that has not taken the last ones.
                 if out.is_clear() {
                     out.push(Bytes::from_static(SSE_KEEP_ALIVE))?;

@@ -174,6 +174,8 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let mut r = (self.status, Json(self.body())).into_response();
         let (name, value) = match self.status {
+            // Whoever is not let in is told how to ask (RFC 9110 §15.5.2).
+            StatusCode::UNAUTHORIZED => (header::WWW_AUTHENTICATE, "Bearer realm=\"sparkplug\""),
             // Memory comes back with the end of an answer, or when somebody else lets go of it.
             StatusCode::TOO_MANY_REQUESTS if self.code == MEMORY_FULL => (header::RETRY_AFTER, "5"),
             StatusCode::TOO_MANY_REQUESTS => (header::RETRY_AFTER, "1"),
@@ -229,6 +231,8 @@ mod tests {
         assert_eq!(header(ApiError::queue_full(), header::RETRY_AFTER).as_deref(), Some("1"));
         assert_eq!(header(ApiError::memory_full("x"), header::RETRY_AFTER).as_deref(), Some("5"));
         assert_eq!(header(ApiError::not_ready(), header::RETRY_AFTER), None);
+        assert_eq!(header(ApiError::invalid_api_key(), header::WWW_AUTHENTICATE).as_deref(), Some("Bearer realm=\"sparkplug\""));
+        assert_eq!(header(ApiError::not_found(), header::WWW_AUTHENTICATE), None);
         for (e, close) in [(ApiError::request_timeout(), Some("close")), (ApiError::request_too_large(1), Some("close")), (ApiError::queue_full(), None)] {
             assert_eq!(header(e, header::CONNECTION).as_deref(), close);
         }
