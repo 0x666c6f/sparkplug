@@ -14,6 +14,7 @@
 //! - [`export`]: prefill taps, top-K teacher logits and SPK3TAPS shards,
 //! - [`fixture`]: synthetic drafters, drafter files and base artifacts for tests;
 //! - [`forward`]: the CPU reference: capture, fusion, block, head, chained drafts;
+//! - [`mod@replay`]: the drafts that a drafter would have made of an exported text, and the steps they save;
 //! - [`budget`]: the step's bytes for any K, `[ROOFLINE]` and `[ESTIMATE]` times.
 pub mod arch;
 pub mod budget;
@@ -22,6 +23,7 @@ pub mod fixture;
 pub mod forward;
 pub mod graft;
 pub mod inventory;
+pub mod replay;
 pub mod sha256;
 pub mod splug;
 
@@ -32,4 +34,5 @@ pub use export::{
 };
 pub use forward::{draft, BlockOut, DraftKv, DrafterWeights, Taps, TrunkRow};
 pub use graft::{graft, GraftError, GraftOptions, GraftReport};
+pub use replay::{replay, walk, Estimate, Replay, Walk};
 pub use splug::{convert, load, plan, FcFormat, Precision};

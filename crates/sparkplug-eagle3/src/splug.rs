@@ -18,7 +18,7 @@ use sparkplug_format::formats::{int4, mxfp8};
 use sparkplug_format::image::desc;
 
 use crate::arch::Eagle3Arch;
-use crate::forward::{BlockWeights, DrafterWeights, Expert, Mat};
+use crate::forward::{BlockWeights, DrafterWeights, Expert, Indexer, Mat};
 use crate::inventory::{hf_tensors_of, DrafterKind, BLOCK, FC_3TAP};
 
 /// `TensorDesc.flags` bit 0.
@@ -226,7 +226,7 @@ pub fn unused_with(a: &Eagle3Arch, f: Formats) -> Vec<String> {
     hf_tensors_of(a, f.kind).into_iter().map(|t| t.name).filter(|n| !used.contains(n)).collect()
 }
 
-/// Errors of conversion and loading.
+/// Errors of conversion, loading and replay.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DrafterError {
     Missing(String),
@@ -454,6 +454,16 @@ pub fn load(s: &dyn WeightStore, a: &Eagle3Arch) -> Result<DrafterWeights, Draft
     let norms = vector(&view(s, TensorRole::MtpNorms, l)?, 6 * d, TensorFormat::RawBf16)?;
     let row = |i: usize| norms[i * d..(i + 1) * d].to_vec();
     let lat = a.expert.k_lat;
+    let (ih, idim) = (a.idx_heads, a.idx_dim);
+    // A row of weights and one of biases, the queries' input before the keys.
+    let ln = vector(&view(s, TensorRole::MtpIdxNorms, l)?, 2 * (d + idim), TensorFormat::RawBf16)?;
+    let ln = |at: usize, len: usize| [at, d + idim + at].map(|i| ln[i..i + len].to_vec());
+    let indexer = Indexer {
+        wq: matrix(&view(s, TensorRole::DsaIdxWq, l)?, ih * idim, d)?,
+        wk_wp: vector(&view(s, TensorRole::DsaIdxWkWp, l)?, (idim + ih) * d, TensorFormat::RawBf16)?,
+        q_norm: ln(0, d),
+        k_norm: ln(d, idim),
+    };
     let block = BlockWeights {
         norm_e: row(0),
         norm_h: row(1),
@@ -463,6 +473,7 @@ pub fn load(s: &dyn WeightStore, a: &Eagle3Arch) -> Result<DrafterWeights, Draft
         out_norm: row(5),
         eagle: matrix(&view(s, TensorRole::MtpEagle, l)?, d, 2 * d)?,
         qkv: matrix(&view(s, TensorRole::DsaQkv, l)?, q + 2 * hd, d)?,
+        indexer,
         o_proj: matrix(&view(s, TensorRole::DsaOproj, l)?, d, q)?,
         gate: matrix(&view(s, TensorRole::MoeGate, l)?, a.experts, d)?,
         router_bias: vector(&view(s, TensorRole::MoeRouterBias, l)?, a.experts, TensorFormat::RawF32)?,

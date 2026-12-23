@@ -108,7 +108,7 @@ pub fn params_json(a: &Eagle3Arch, arch: ArchId, pattern: Option<&str>) -> Strin
         "n_heads": a.heads, "n_kv_heads": 1, "norm_eps": a.eps, "vocab_size": a.vocab,
         "max_position_embeddings": 4096, "hybrid_layer_pattern": p,
         "squared_relu_tanh_clamp_scale": a.clamp,
-        "dsa": {"topk": 16, "n_heads": a.idx_heads, "head_dim": a.idx_dim, "norm_eps": 1e-6},
+        "dsa": {"topk": a.idx_topk, "n_heads": a.idx_heads, "head_dim": a.idx_dim, "norm_eps": 1e-6},
         "moe": {"num_experts": a.experts, "num_experts_per_tok": a.top_k, "routed_scale": a.routed_scale,
                 "expert_hidden_dim": a.shared_hidden, "expert_latent_dim": a.expert.k_lat},
         "gdp": {"n_qk_heads": 4, "n_v_heads": 4, "qk_head_dim": 16, "v_head_dim": 8, "conv_kernel_size": 4, "num_householder": 3},

@@ -226,6 +226,7 @@ fn the_real_drafter_grafts_and_loads_exactly() {
             q + 2 * hd,
             d,
         ),
+        indexer: frozen.block.indexer.clone(),
         o_proj: mat_scaled(&b("attention.wo.weight"), &b("attention.wo.qscale_weight"), d, q),
         gate: Mat::dense(a.experts, d, b("gate.weight")),
         router_bias: frozen.block.router_bias.clone(),
