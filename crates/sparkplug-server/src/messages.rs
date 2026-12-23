@@ -443,6 +443,27 @@ impl History {
         Ok(())
     }
 
+    /// An instruction in the middle of the conversation, a `system` message among the others: Claude Code sends its
+    /// environment that way, and what changes on the way. A model with a chat format of its own is told as it is.
+    /// Mistral's has no system message behind the results of tools, so there it is a text of the user's side, in the
+    /// marks that Claude Code itself puts around such a text.
+    fn instruction(&mut self, at: &str, content: Value, native: bool) -> Result<(), ApiError> {
+        let text = match content {
+            Value::Str(text) => text,
+            Value::Array(blocks) => {
+                let texts = self.texts(at, blocks, "an instruction is text")?;
+                texts.iter().filter_map(|part| part.get("text")?.as_str()).collect()
+            }
+            other => return Err(ApiError::invalid_value("messages", format!("`{at}` must be a string or an array of text blocks, not {}", article(&other)))),
+        };
+        match native {
+            _ if text.is_empty() => {}
+            true => self.push("system", Value::Str(text)),
+            false => self.push("user", Value::Str(format!("<system-reminder>\n{text}\n</system-reminder>"))),
+        }
+        Ok(())
+    }
+
     /// A message of the assistant, as the server answered it. `last`: the answer is to be the rest of it.
     fn assistant(&mut self, at: &str, content: Value, last: bool) -> Result<(), ApiError> {
         let mut said = Said::default();
@@ -534,7 +555,8 @@ impl History {
                 Err(ApiError::unsupported_parameter("messages", message))
             }
             Some("assistant") => self.assistant(&at, content, last),
-            Some("system") => Err(part.wrong("role", "is \"system\": the system prompt is the `system` of the request")),
+            Some("system") if i > 0 => self.instruction(&at, content, native),
+            Some("system") => Err(part.wrong("role", "is \"system\": what a conversation begins with is the `system` of the request")),
             _ => Err(part.wrong("role", "must be \"user\" or \"assistant\"")),
         }
     }
@@ -662,7 +684,7 @@ fn effort(body: &Fields, budget: Option<u32>) -> Result<Option<Effort>, ApiError
             }
             Ok(Some(asked.unwrap_or(match tokens {
                 ..4_096 => Effort::Low,
-                ..32_768 => Effort::High,
+                4_096..32_768 => Effort::High,
                 _ => Effort::Max,
             })))
         }

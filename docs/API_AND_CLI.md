@@ -1144,7 +1144,7 @@ headers are ignored.
 |---|---|
 | `model` | required, a served name (§6.6); Claude Code has to be told one, see below |
 | `max_tokens` | required, ≥ 1; the budget, thinking included. `count_tokens` does not need it |
-| `messages` | required, not empty; `role` is `user` or `assistant`, `content` a string or blocks. A last message of the assistant is gone on with (Mistral's format only) |
+| `messages` | required, not empty; `role` is `user` or `assistant`, `content` a string or blocks. A last message of the assistant is gone on with (Mistral's format only). A `system` message (text) may stand anywhere but first, as Claude Code sends them; in Mistral's format it becomes a text of the user's side between `<system-reminder>` marks |
 | `system` | a string, or `text` blocks |
 | blocks of the user | `text`; `tool_result` (`tool_use_id`, `content` as a string or `text` blocks, `is_error`), which come before the texts of their message and answer calls of the message before. An error result reaches the model as text that begins with `Error` |
 | blocks of the assistant | `text`; `tool_use` (`id`, `name`, `input` as an object); `thinking` (`thinking`; the `signature` is not checked, and an empty block is left out) |
@@ -1162,8 +1162,9 @@ headers are ignored.
 `document`, `container_upload`, `search_result`, `redacted_thinking`, `server_tool_use`, every `…_tool_result` of a server
 tool, the MCP blocks, a `text` with `citations`, and block types the server does not know. Tools with another `type` than
 `custom` (`web_search_…`, `bash_…`, `text_editor_…`, `code_execution_…`, `computer_…`): the server has none of Anthropic's.
-`mcp_servers`, `container`, `thread`, and OpenAI's `stop`. Other fields it does not know are ignored unless
-`--strict-requests` is set.
+`mcp_servers`, `container`, `thread`, and OpenAI's `stop`. Other fields it does not know (`context_management`,
+`service_tier`, a tool's `defer_loading`) are ignored; at the top of a request `--strict-requests` refuses them, and with
+them Claude Code.
 
 **The answer.**
 
@@ -1177,7 +1178,7 @@ tool, the MCP blocks, a `text` with `citations`, and block types the server does
 ```
 
 Blocks come in the order the model wrote them. Nothing is signed: `signature` is always the same word. The `id` of a
-`tool_use` is the model's own (§6.5), without a `toolu_` prefix. Arguments that are no JSON object come as
+`tool_use` is that of a call in §6.5, nine characters without a `toolu_` prefix. Arguments that are no JSON object come as
 `{"_invalid_json": "<what the model wrote>"}`. `stop_reason` is `stop_sequence` (with the one that matched),
 `max_tokens` (the budget or the context ended the answer; also if it has calls, of which the last may be cut short),
 `tool_use`, or `end_turn`.
@@ -1190,7 +1191,7 @@ token, `event: ping` takes the place of the comment of §6.3. An error in the mi
 
 **The cache.** The prefix cache works without `cache_control`: every request leaves its prompt in its slot (unless
 `x_cache` says otherwise) and the next one goes on from the longest prefix of which a slot has a checkpoint: the end of a
-turn, or a multiple of 4,096 tokens. `cache_read_input_tokens` is what
+turn, or a multiple of `--anchor-interval`. `cache_read_input_tokens` is what
 came from it. The rest of the prompt is `cache_creation_input_tokens` if the request has a `cache_control` anywhere and
 stores its prompt, else `input_tokens`; the three add up to the tokens of the prompt. Where a `cache_control` stands
 and its `ttl` change nothing yet: the server keeps whole prompts, and for as long as it has the slot.
@@ -1221,9 +1222,14 @@ A path below `/v1/messages` that the server does not have (`/v1/messages/batches
 ```bash
 sparkplug serve /models/nemochonk-nano.splug --port 18001 --api-key local-key
 export ANTHROPIC_BASE_URL=http://127.0.0.1:18001 ANTHROPIC_API_KEY=local-key
-export ANTHROPIC_MODEL=nemochonk-nano ANTHROPIC_SMALL_FAST_MODEL=nemochonk-nano
+export ANTHROPIC_MODEL=nemochonk-nano ANTHROPIC_DEFAULT_HAIKU_MODEL=nemochonk-nano
+export ENABLE_TOOL_SEARCH=false CLAUDE_CODE_ATTRIBUTION_HEADER=0
 claude
 ```
+
+Without `ENABLE_TOOL_SEARCH=false` it loads some of its tools on demand, by `tool_reference` blocks that the server
+refuses. The last variable leaves out a line at the head of the system prompt that differs between conversations, so
+that they can share what the cache has of it.
 
 ## 7. Compatibility with the baseline deployment
 

@@ -491,6 +491,77 @@ async fn a_conversation_of_many_turns_is_the_chat_it_would_be() {
     assert!(prompt.ends_with("[INST]Why?[/INST]"), "{prompt}");
 }
 
+/// An instruction in the middle of the conversation, as Claude Code sends them: behind the first question, and behind
+/// the results of tools.
+#[tokio::test]
+async fn a_system_message_in_the_middle_reaches_the_model_where_it_stands() {
+    let messages = |blocks: Value| {
+        json!([
+            {"role": "user", "content": "q"},
+            {"role": "system", "content": blocks},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "a1B2c3D4e", "name": "get_weather", "input": {"city": "Paris"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a1B2c3D4e", "content": "18"}]},
+            {"role": "system", "content": "Be quick."},
+        ])
+    };
+    let blocks = json!([{"type": "text", "text": "Linux", "cache_control": {"type": "ephemeral"}}, {"type": "text", "text": ", bash"}]);
+    let rig = scripted(server_config());
+    let v = answer(&rig, json!({"messages": messages(blocks.clone()), "tools": [weather()]})).await;
+    let prompt = rig.show(&rig.source.last().prompt);
+    let told = |text: &str| format!("<system-reminder>\n{text}\n</system-reminder>");
+    assert!(prompt.contains(&format!("[INST]q\n\n{}[/INST][TOOL_CALLS]", told("Linux, bash"))), "{prompt}");
+    assert!(prompt.ends_with(&format!("[TOOL_RESULTS]18[/TOOL_RESULTS][INST]{}[/INST]", told("Be quick."))), "{prompt}");
+    assert_eq!(
+        (&v["usage"]["input_tokens"], &v["usage"]["cache_creation_input_tokens"]),
+        (&json!(0), &json!(rig.source.last().prompt.len())),
+        "its `cache_control` counts"
+    );
+    let rig = native(Grammar::Qwen4, server_config());
+    answer(&rig, json!({"messages": messages(blocks), "tools": [weather()]})).await;
+    let prompt = rig.show(&rig.source.last().prompt);
+    assert!(
+        prompt.contains("<|im_start|>system\nLinux, bash<|im_end|>") && prompt.contains("<|im_start|>system\nBe quick.<|im_end|><|im_start|>assistant"),
+        "{prompt}"
+    );
+    for (content, says) in [
+        (json!(7), "`messages[1].content` must be a string or an array of text blocks, not a number"),
+        (json!([{"type": "image", "source": {}}]), "`messages[1].content[0]` is of type \"image\": the model is served for text only"),
+        (json!([{"type": "tool_result", "tool_use_id": "x"}]), "`messages[1].content[0]` is of type \"tool_result\": an instruction is text"),
+    ] {
+        assert_eq!(invalid(&rig, PATH, &message(json!({"messages": messages(content)}))).await, says);
+    }
+}
+
+/// A request in the shape of those that Claude Code sends, with all that it has besides the conversation.
+#[tokio::test]
+async fn a_request_of_claude_code_is_taken_as_it_is() {
+    let rig = scripted(server_config());
+    let bash = json!({"name": "Bash", "description": "Runs a command", "input_schema": {"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object",
+        "properties": {"command": {"type": "string"}, "timeout": {"type": "number"}}, "required": ["command"], "additionalProperties": false}});
+    let ask = json!({
+        "model": "spark", "max_tokens": 32000, "stream": true, "metadata": {"user_id": "{\"device_id\":\"d\",\"session_id\":\"s\"}"},
+        "thinking": {"type": "adaptive", "display": "updates"}, "output_config": {"effort": "high"},
+        "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
+        "system": [{"type": "text", "text": "You are an agent.", "cache_control": {"type": "ephemeral"}}],
+        "tools": [bash, {"name": "Placeholder", "description": "", "input_schema": {"type": "object", "properties": {}}, "defer_loading": true}],
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "<system-reminder>\nx\n</system-reminder>\n"}, {"type": "text", "text": "Read note.txt"}]},
+            {"role": "system", "content": [{"type": "text", "text": "# Environment", "cache_control": {"type": "ephemeral"}}]},
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": "Hm", "signature": SIGNATURE}, {"type": "tool_use", "id": "a1B2c3D4e", "name": "Bash", "input": {"command": "cat note.txt"}},
+                {"type": "tool_use", "id": "f5G6h7I8j", "name": "Bash", "input": {"command": "exit 3"}}]},
+            {"role": "user", "content": [{"tool_use_id": "a1B2c3D4e", "type": "tool_result", "content": "hello", "is_error": false},
+                {"type": "tool_result", "content": "Exit code 3", "is_error": true, "tool_use_id": "f5G6h7I8j", "cache_control": {"type": "ephemeral"}}]},
+        ],
+    });
+    let headers = [VERSION, ("anthropic-beta", "claude-code-20250219,effort-2025-11-24"), ("x-app", "cli"), ("x-api-key", "local-test-key")];
+    rig.say(&[&["It says hello.", "</s>"]]);
+    let (status, _, text) = call(&rig.app, sent("/v1/messages?beta=true", &headers, &ask.to_string())).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(assembled(&events_of(&text))["content"], json!([{"type": "text", "text": "It says hello."}]));
+    let prompt = rig.show(&rig.source.last().prompt);
+    assert!(prompt.contains("Read note.txt") && prompt.ends_with("hello[/TOOL_RESULTS][TOOL_RESULTS]Error: Exit code 3[/TOOL_RESULTS]"), "{prompt}");
+}
+
 /// What the server answered comes back as it was, and is the same prompt again.
 #[tokio::test]
 async fn an_answer_can_be_sent_back() {
@@ -903,7 +974,10 @@ async fn a_request_that_is_not_one_is_refused_in_the_words_of_the_api() {
         (json!({"messages": ["q"]}), "`messages[0]` must be an object, not a string"),
         (json!({"messages": [{"content": "q"}]}), "`messages[0].role` must be \"user\" or \"assistant\""),
         (json!({"messages": [{"role": "tool", "content": "q"}]}), "`messages[0].role` must be \"user\" or \"assistant\""),
-        (json!({"messages": [{"role": "system", "content": "q"}]}), "`messages[0].role` is \"system\": the system prompt is the `system` of the request"),
+        (
+            json!({"messages": [{"role": "system", "content": "q"}]}),
+            "`messages[0].role` is \"system\": what a conversation begins with is the `system` of the request",
+        ),
         (json!({"messages": [{"role": "user"}]}), "`messages[0].content` is required"),
         (json!({"messages": [{"role": "user", "content": 7}]}), "`messages[0].content` must be a string or an array of content blocks, not a number"),
         (json!({"messages": [{"role": "user", "content": []}]}), "`messages[0].content` must not be empty"),
@@ -1254,7 +1328,9 @@ async fn cache_control_is_checked_wherever_it_stands() {
     let rig = scripted(server_config());
     let tool = |control: Value| json!([with(&weather(), json!({"cache_control": control}))]);
     let call = json!({"type": "tool_use", "id": "a1B2c3D4e", "name": "get_weather", "input": {}});
-    let places: [(&str, Box<dyn Fn(Value) -> Value>); 7] = [
+    /// A place that a `cache_control` can have, and a request that has one there.
+    type Place = (&'static str, Box<dyn Fn(Value) -> Value>);
+    let places: [Place; 7] = [
         ("cache_control", Box::new(|c| json!({"messages": user("q"), "cache_control": c}))),
         ("system[0].cache_control", Box::new(|c| json!({"messages": user("q"), "system": [{"type": "text", "text": "s", "cache_control": c}]}))),
         ("tools[0].cache_control", Box::new(move |c| json!({"messages": user("q"), "tools": tool(c)}))),
