@@ -449,7 +449,9 @@ async fn a_request_waits_for_a_slot_no_longer_than_it_may() {
     assert_eq!(first.await.unwrap().0, StatusCode::OK, "it had its slot");
     assert_eq!(post(CHAT, json!({"messages": ask, "max_tokens": 2})).await.unwrap().0, StatusCode::OK);
     until("the queue is empty", || rig.engine.stats().queued == 0).await;
-    assert_eq!((rig.state.metrics().outcome(Outcome::Cancelled), rig.engine.stats().cancelled), (told, told));
+    // The server refused them: no client went away. For the engine, which was told to forget them, it is all one.
+    let ended = |o| rig.state.metrics().outcome(o);
+    assert_eq!((ended(Outcome::Rejected), ended(Outcome::Cancelled), rig.engine.stats().cancelled), (told, 0, told));
 }
 
 /// Nor does it wait longer for a place that is on its way back from the engine.

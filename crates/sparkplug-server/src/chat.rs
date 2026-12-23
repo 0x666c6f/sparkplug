@@ -771,7 +771,8 @@ impl Run {
                 _ = at(slot_by), if slot_by.is_some() => {
                     self.slot_by = None;
                     if !self.has_a_slot() {
-                        return Err(self.fail(Outcome::Cancelled, ApiError::queue_timeout()));
+                        // The client waits still, and it is the server that ends this: like a queue that is full.
+                        return Err(self.fail(Outcome::Rejected, ApiError::queue_timeout()));
                     }
                 }
             }

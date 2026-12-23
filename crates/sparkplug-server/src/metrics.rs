@@ -21,7 +21,8 @@ pub enum Outcome {
     ToolCalls,
     /// The client went away, or the server cancelled the request while shutting down.
     Cancelled,
-    /// Refused before admission: the queue was full, the machine's memory was, or the engine was not accepting.
+    /// Refused: the queue was full, the wait in it too long, the machine's memory was full, or the engine was not
+    /// accepting. Also one that had begun, for which there was no memory or no token that it may go on with.
     Rejected,
     /// The engine failed after admission.
     Failed,

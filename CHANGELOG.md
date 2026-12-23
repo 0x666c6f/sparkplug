@@ -412,6 +412,7 @@ All notable changes to this project are documented in this file. The format is b
 - An error of an answer that has begun names the field of its endpoint: `text.format` in `/v1/responses`,
   `output_config.format` in `/v1/messages`.
 - `/metrics`: `device_errors_total` no longer counts requests that were refused with 400 or 429 after they had begun.
+- `/metrics`: a request that got 503 `queue_timeout` is `rejected` in `requests_total`, and no longer `cancelled`.
 
 ## [0.1.0] - 2026-12-22
 

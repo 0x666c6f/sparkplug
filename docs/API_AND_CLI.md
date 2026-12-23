@@ -936,7 +936,7 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `self_check_last_pass_timestamp_seconds` | gauge | | when one last passed, in seconds since 1970; 0 if none has |
 | `self_check_seconds` | gauge | | what the last one that passed took |
 | `checkpoints` | gauge | `kind` (`tail`, `turn`, `anchor`) | |
-| `requests_total` | counter | `outcome` (`stop`, `length`, `tool_calls`, `cancelled`, `rejected`, `failed`) | |
+| `requests_total` | counter | `outcome` (`stop`, `length`, `tool_calls`, `cancelled`, `rejected`, `failed`) | `cancelled`: the client went away, or a shutdown ended the request. `rejected`: the server refused it, before it began (`queue_full`, `queue_timeout`, `memory_full`, or it came during a shutdown) or after (no memory, or no token for what it is held to) |
 | `streams_stalled_total` | counter | | streams broken off because the client did not read them (§6.3) |
 | `queue_depth` | gauge | | requests not admitted yet, those on their way into a free slot included |
 | `active_requests` | gauge | | requests between admission and finish |
