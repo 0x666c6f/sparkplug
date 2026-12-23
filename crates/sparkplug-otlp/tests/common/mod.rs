@@ -147,6 +147,20 @@ pub fn nobody() -> String {
     address
 }
 
+/// An address that says nothing, not even that nobody is there, as behind a firewall: Linux lets a
+/// connection wait whose listener has a full backlog.
+pub fn silence() -> String {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = l.local_addr().unwrap();
+    let mut backlog = vec![];
+    while let Ok(s) = TcpStream::connect_timeout(&address, Duration::from_millis(300)) {
+        backlog.push(s);
+        assert!(backlog.len() < 10_000, "the backlog has no end");
+    }
+    std::mem::forget((l, backlog));
+    address.to_string()
+}
+
 pub fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     let t = Instant::now();
     while !done() {

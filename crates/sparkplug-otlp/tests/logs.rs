@@ -4,7 +4,7 @@ mod common;
 
 use std::io::Write;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::*;
 use sparkplug_core::telemetry::{Mode, RequestRecord, SpanKind, Telemetry};
@@ -45,7 +45,7 @@ fn config(address: &str) -> ExporterConfig {
 
 /// A request that was cancelled in its queue: two spans.
 fn serve(t: &Telemetry, request: u64) {
-    t.span(SpanKind::QueueWait, Mode::LosslessK0, request, 0, std::time::Instant::now(), Duration::from_millis(1), [3, 0, 0, 0]);
+    t.span(SpanKind::QueueWait, Mode::LosslessK0, request, 0, Instant::now(), Duration::from_millis(1), [3, 0, 0, 0]);
     t.finish_request(RequestRecord { request, finish: "cancelled", ..Default::default() });
 }
 
@@ -106,6 +106,23 @@ fn what_is_lost_at_the_end_is_logged() {
     let lines = lines_about(&address);
     assert_eq!(lines.len(), 1, "{lines:#?}");
     assert!(lines[0].contains("WARN") && lines[0].contains("not delivered") && lines[0].contains("spans=6") && lines[0].contains("refused"), "{lines:#?}");
+}
+
+/// Nothing breaks off a connection that is being set up, so the exporter may have to end without its sender.
+/// What that one still had is not lost in silence.
+#[test]
+fn what_waits_for_a_connection_at_the_end_is_logged() {
+    let address = silence();
+    let t = Arc::new(Telemetry::default());
+    let x = Exporter::start(t.clone(), config(&address)).unwrap();
+    serve(&t, 1);
+    std::thread::sleep(Duration::from_millis(300)); // the sender has it and waits for the connection
+    serve(&t, 2);
+    let t0 = Instant::now();
+    x.finish(Duration::from_millis(500));
+    assert!(t0.elapsed() < Duration::from_secs(5), "one attempt may take ten: {:?}", t0.elapsed());
+    let lines = lines_about(&address);
+    assert!(!lines.is_empty() && lines.iter().all(|l| l.contains("WARN") && l.contains("not delivered") && l.contains("spans=4")), "{lines:#?}");
 }
 
 /// The key to a collector is in no line, whatever the collector does, nor in the configuration when that is

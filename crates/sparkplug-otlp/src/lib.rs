@@ -31,7 +31,7 @@ mod trace;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
@@ -106,6 +106,8 @@ impl ExporterConfig {
 pub struct Exporter {
     stop: Arc<OnceLock<Instant>>,
     collector: Thread,
+    queue: Arc<Queue>,
+    cfg: Arc<ExporterConfig>,
     /// Ends when the sender thread does.
     done: Receiver<()>,
 }
@@ -123,23 +125,30 @@ impl Exporter {
         let stop = Arc::new(OnceLock::new());
         let (alive, done) = mpsc::channel::<()>();
         let cfg = Arc::new(cfg);
-        let (c, t) = (cfg.clone(), tel.clone());
+        let (q, c, t) = (queue.clone(), cfg.clone(), tel.clone());
         thread::Builder::new().name("otlp-send".into()).spawn(move || {
-            send_all(&queue, &c, &t.trace_export);
+            send_all(&q, &c, &t.trace_export);
             drop(alive);
         })?;
-        let s = stop.clone();
-        let collector = thread::Builder::new().name("otlp-collect".into()).spawn(move || collect_all(traces, &filler, &cfg, &tel.trace_export, &s))?;
-        Ok(Exporter { stop, collector: collector.thread().clone(), done })
+        let (c, s) = (cfg.clone(), stop.clone());
+        let collector = thread::Builder::new().name("otlp-collect".into()).spawn(move || collect_all(traces, &filler, &c, &tel.trace_export, &s))?;
+        Ok(Exporter { stop, collector: collector.thread().clone(), queue, cfg, done })
     }
 
     /// Sends the traces that are left and stops. Returns after `grace` at the latest, whatever the
     /// collector does. One that asks for a moment gets it, if the grace has it; one that does not
-    /// answer is not waited for a second time.
+    /// answer is not waited for a second time. The log says how many spans were not delivered.
     pub fn finish(self, grace: Duration) {
         // The last attempt ends a little earlier, so that its spans have been counted on return.
         self.halt(grace - (grace / 10).min(Duration::from_millis(100)));
-        let _ = self.done.recv_timeout(grace);
+        if self.done.recv_timeout(grace) == Err(RecvTimeoutError::Timeout) {
+            // Nothing breaks off the lookup of a name, nor a connection that is being set up. When they
+            // end the process may be gone, and the sender with it.
+            let spans = self.queue.left();
+            if spans > 0 {
+                Log::new(&self.cfg.endpoint).lost(spans, "it was not reached in time");
+            }
+        }
     }
 
     fn halt(&self, grace: Duration) {
@@ -178,6 +187,8 @@ struct Queue {
 struct Waiting {
     batches: VecDeque<Batch>,
     bytes: usize,
+    /// Spans of the batch that the sender is busy with.
+    in_hand: u64,
     /// The exporter stops, and nothing may be sent after this time.
     until: Option<Instant>,
     /// Nothing more will come.
@@ -224,12 +235,15 @@ impl Queue {
         self.changed.notify_all();
     }
 
-    /// The oldest batch, once there is one; `None` when there is none and will not be.
+    /// The oldest batch, once there is one; `None` when there is none and will not be. Whoever asks has
+    /// dealt with the one before.
     fn pop(&self) -> Option<Batch> {
         let mut w = self.lock();
+        w.in_hand = 0;
         loop {
             if let Some(b) = w.batches.pop_front() {
                 w.bytes -= b.body.len();
+                w.in_hand = b.spans;
                 return Some(b);
             }
             if w.complete {
@@ -242,6 +256,12 @@ impl Queue {
     /// Takes out all that is left, and what is still to come; returns its spans.
     fn drain(&self) -> u64 {
         std::iter::from_fn(|| self.pop()).map(|b| b.spans).sum()
+    }
+
+    /// The spans that have not been dealt with.
+    fn left(&self) -> u64 {
+        let w = self.lock();
+        w.in_hand + w.batches.iter().map(|b| b.spans).sum::<u64>()
     }
 
     /// Lets `wait` pass before the next attempt. If the exporter is stopped meanwhile, that attempt is
@@ -354,6 +374,10 @@ struct Log<'a> {
 }
 
 impl Log<'_> {
+    fn new(to: &Endpoint) -> Log<'_> {
+        Log { to, state: None, last: BTreeMap::new() }
+    }
+
     /// The collector is in `state`. Returns whether that is to be logged.
     fn enter(&mut self, state: State, now: Instant) -> bool {
         if self.state == Some(state) || self.last.get(&state).is_some_and(|last| now.duration_since(*last) < AGAIN) {
@@ -402,7 +426,7 @@ impl Log<'_> {
 
 /// Delivers the batches, the oldest first, until there are no more, or the time for them is over.
 fn send_all(queue: &Queue, cfg: &ExporterConfig, count: &TraceExport) {
-    let mut log = Log { to: &cfg.endpoint, state: None, last: BTreeMap::new() };
+    let mut log = Log::new(&cfg.endpoint);
     let mut ids = Ids::default();
     // Before the next attempt, whichever batch it is for, and what that would be after one more failure.
     let (mut wait, mut delay) = (Duration::ZERO, DELAY.0);
@@ -470,6 +494,16 @@ mod tests {
         assert_eq!((bytes(), q.pop().unwrap().spans, bytes()), (10, 32, 0));
     }
 
+    #[test]
+    fn what_is_left_is_what_waits_and_what_the_sender_has() {
+        let q = Queue::new(100);
+        assert_eq!((q.left(), [1, 2, 4].map(|spans| q.push(batch(spans, 10)))), (0, [0; 3]));
+        assert_eq!((q.left(), q.pop().unwrap().spans, q.left()), (7, 1, 7), "it has not dealt with it yet");
+        assert_eq!((q.pop().unwrap().spans, q.left()), (2, 6), "but it has when it asks for the next");
+        q.close();
+        assert_eq!((q.drain(), q.left()), (4, 0));
+    }
+
     /// The sender may give up before the last traces are there. They are lost as well, and counted.
     #[test]
     fn draining_a_queue_waits_for_the_last_traces() {
@@ -526,7 +560,7 @@ mod tests {
     #[test]
     fn a_state_is_logged_once_and_again_after_a_while() {
         let (to, t) = ("collector".parse().unwrap(), Instant::now());
-        let mut log = Log { to: &to, state: None, last: BTreeMap::new() };
+        let mut log = Log::new(&to);
         let mut enter = |state, seconds| log.enter(state, t + Duration::from_secs(seconds));
         assert!(enter(State::Away, 0) && !enter(State::Away, 1) && !enter(State::Away, 100_000), "once, however long it lasts");
         assert!(enter(State::Refuses(401), 100_001) && enter(State::Refuses(403), 100_002), "each status is one of its own");
