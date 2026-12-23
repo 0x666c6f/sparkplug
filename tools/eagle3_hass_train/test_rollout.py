@@ -12,6 +12,7 @@ Verifies:
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import io
 import math
 import os
@@ -19,7 +20,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Callable, Dict, List, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -29,7 +30,7 @@ if str(TOOL_DIR) not in sys.path:
 os.environ.setdefault("OMP_NUM_THREADS", "1")  # Before torch loads: for such small models more threads only cost time.
 
 from dataset import ShardWriter  # noqa: E402
-from model import HAS_TORCH, Eagle3Arch, read_safetensors_header, round_bf16_np  # noqa: E402
+from model import HAS_TORCH, Eagle3Arch, read_safetensors_header, round_bf16_np, unit_rms_bf16_np  # noqa: E402
 
 if HAS_TORCH:
     import torch
@@ -310,11 +311,12 @@ class TestShortlistHead(unittest.TestCase):
 
 @unittest.skipUnless(HAS_TORCH, "PyTorch is not installed in this environment")
 class TestTrainEndToEnd(unittest.TestCase):
-    def _shard(self, folder: Path, hooks: "FrozenTrunkHooks", seqs: int, seed: int) -> None:
+    def _shard(self, folder: Path, hooks: "FrozenTrunkHooks", seqs: int, seed: int, change: Optional[Callable[[np.ndarray], np.ndarray]] = None) -> None:
         """A trunk with a favourite for each token, which its readout names. It says the favourite half of the time.
 
         So the token after row t is a coin toss for whoever knows only row t, and with it row t + 1 is certain: a
         drafter that pairs a row with the token it read, not with the next one, stays near alpha = 0.5.
+        `change` makes other taps of a sequence's, as a converter with a mistake does.
         """
         a, length = Eagle3Arch.tiny(), 16
         rng = np.random.default_rng(seed)
@@ -328,10 +330,10 @@ class TestTrainEndToEnd(unittest.TestCase):
                 said.append(int(favourite[said[-1]] if rng.random() < 0.5 else rng.choice(rows)))
             best = favourite[said]
             taps = rng.standard_normal((length, 3, a.d_model)).astype(np.float32)
-            readout = head[best] / np.sqrt(np.square(head[best]).mean(axis=-1, keepdims=True))
-            taps[:, 2] = readout + 0.1 * taps[:, 2]
+            readout = 8 * head[best] / np.square(head[best]).sum(axis=-1, keepdims=True)  # The head makes the teacher's 8 of it
+            taps[:, 2] = readout + 0.6 * taps[:, 2]
             topk = np.stack([(best + i) % a.shortlist for i in range(4)], axis=-1)
-            writer.add_sequence(ids[said], taps, ids[topk], np.tile(np.array([8, 1, 0, 0], np.float16), (length, 1)))
+            writer.add_sequence(ids[said], change(taps) if change else taps, ids[topk], np.tile(np.array([8, 1, 0, 0], np.float16), (length, 1)))
         writer.write(folder / "shard_0000.e3hs")
 
     def test_it_learns_what_the_engine_asks_and_says_so_in_the_file(self) -> None:
@@ -347,6 +349,31 @@ class TestTrainEndToEnd(unittest.TestCase):
         val_alpha = [float(x) for x in meta["val_alpha"].strip("[]").split(",")]
         self.assertGreater(min(val_alpha), 0.9)
         self.assertGreater(float(meta["val_E_L_K3"]), 3.7)
+
+    def test_a_head_that_did_not_make_the_teachers_logits_is_refused(self) -> None:
+        """A run with one has fine metrics, and a drafter for a trunk that does not exist."""
+        cfg = HassConfig(arch="tiny", device="cpu", k_steps=3, batch_size=8, grad_accum=1, epochs=1, save_every=0)
+        right = FrozenTrunkHooks.random_synthetic(Eagle3Arch.tiny(), torch.device("cpu"), seed=1)
+        head, ids = right.lm_head, right.head_ids
+        noise = torch.randn(head.shape, generator=torch.Generator().manual_seed(0))
+        for what, trunk, train_taps, val_taps, refused in (
+            ("the weights before they were rounded to INT4", {"lm_head": head * (1.0 + 0.1 * noise)}, None, None, None),
+            ("no row for most of the teacher's tokens", {"lm_head": head[::3], "head_ids": ids[::3].clone()}, None, None, None),
+            ("rows of other tokens", {"lm_head": head.roll(1, dims=0)}, None, None, "train"),
+            ("the readouts of the rows before", {}, lambda taps: np.roll(taps, 1, axis=0), None, "train"),
+            ("normed readouts", {}, None, unit_rms_bf16_np, "val"),
+        ):
+            with self.subTest(what), tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+                root = Path(tmp)
+                self._shard(root / "train", right, seqs=8, seed=0, change=train_taps)
+                self._shard(root / "val", right, seqs=8, seed=1, change=val_taps)
+                call = (cfg, root / "train", root / "val", root / "out", None, 0, dataclasses.replace(right, **trunk))
+                if refused is None:
+                    train(*call)
+                    continue
+                with self.assertRaisesRegex(ValueError, f"{refused}: in .* rows, the head of the hooks makes another logit"):
+                    train(*call)
+                self.assertFalse((root / "out").exists())
 
     def test_shards_of_a_real_trunk_need_its_frozen_tensors(self) -> None:
         a = Eagle3Arch.nemochonk_nano()

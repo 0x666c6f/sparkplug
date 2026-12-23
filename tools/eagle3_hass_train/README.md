@@ -69,7 +69,7 @@ train(
 )
 ```
 
-Without `hooks`, and so from the command line, `--arch nemochonk` refuses shards: a random trunk would teach the drafter nothing. Hooks without the experts are refused for the same reason, and so are tables of bit patterns or codes instead of values.
+Without `hooks`, and so from the command line, `--arch nemochonk` refuses shards: a random trunk would teach the drafter nothing. Hooks without the experts are refused for the same reason, and so are tables of bit patterns or codes instead of values. The head has to make the teacher's logits of the readouts in the shards: one of another trunk, or with its rows in another order than `head_ids`, is refused. Nothing checks the values of the embedding, the router biases and the experts.
 
 The hooks hold the routed experts in FP32, 12.9 GB for `expert_w1` and `expert_w2` together. In a pass each expert runs once, over all rows that go to it, and the backward pass keeps no copy of its matrices. No step of full size has run yet, so what one needs in memory is not known.
 

@@ -388,8 +388,26 @@ if HAS_TORCH:
             "mask": mask.to(device),
         }
 
-    def _open_shards(shard_dir: Path, cfg: HassConfig, arch: Eagle3Arch) -> MmapShardDataset:
-        """The shards of a directory, once they are known to come from a trunk of this architecture."""
+    def _check_head(ds: MmapShardDataset, hooks: FrozenTrunkHooks, shard_dir: Path) -> None:
+        """Raises a ValueError where the head of the hooks does not make the teacher's logits of the readouts.
+
+        The trunk's head does. A run with another one looks good, but its drafter is for a trunk that does not exist.
+        """
+        rows = off = 0
+        for i in range(0, len(ds), max(1, len(ds) // 32)):  # A mistake of whoever made the shards or the hooks is in all rows
+            item = {name: value.to(hooks.lm_head.device) for name, value in ds[i].items()}
+            row, held = hooks.rows_of(item["teacher_topk_ids"][:, 0])
+            made, best = (hooks.lm_head[row] * item["taps"][:, 2]).sum(dim=-1), item["teacher_topk_logits"][:, 0]
+            rows += int(held.sum())
+            off += int((held & ((made - best).abs() > 0.1 * best.abs())).sum())
+        if off > rows // 2:
+            raise ValueError(
+                f"{shard_dir}: in {off} of {rows} rows, the head of the hooks makes another logit of the readout than the teacher's best. "
+                "It is another trunk's, its rows are not those of head_ids, or the readouts are normed or those of other rows"
+            )
+
+    def _open_shards(shard_dir: Path, cfg: HassConfig, arch: Eagle3Arch, trunk: Optional[FrozenTrunkHooks]) -> MmapShardDataset:
+        """The shards of a directory, once they are known to come from a trunk of this architecture, and from the given one."""
         ds = MmapShardDataset.from_dir(shard_dir, max_seq_len=cfg.max_seq_len, return_torch=True)
         if (ds.d_model, ds.n_taps, ds.taps) != (arch.d_model, len(arch.taps), arch.taps):
             raise ValueError(
@@ -399,6 +417,8 @@ if HAS_TORCH:
         ds.check_teacher(arch.vocab)
         if ds.longest - 1 > arch.idx_topk:
             raise ValueError(f"{shard_dir}: sequences of {ds.longest} tokens. max_seq_len can be {arch.idx_topk + 1} at most")
+        if trunk is not None:
+            _check_head(ds, trunk, shard_dir)
         return ds
 
     def _batches(ds: MmapShardDataset, order: Sequence[int], cfg: HassConfig, which: Iterable[int]) -> Iterator[Dict[str, torch.Tensor]]:
@@ -497,6 +517,7 @@ if HAS_TORCH:
             print("[warn] CUDA is not available: this runs on the CPU", file=sys.stderr)
             device = torch.device("cpu")
         torch.manual_seed(cfg.seed)
+        trunk = hooks  # None if it is a random one, which no shards are from
         if hooks is None:
             hooks = FrozenTrunkHooks.random_synthetic(arch, device=device, seed=cfg.seed)
         hooks.check(arch)
@@ -504,10 +525,10 @@ if HAS_TORCH:
         train_ds = val_ds = None
         per_epoch, epochs, accum = synthetic_steps, 1, 1
         if synthetic_steps == 0:
-            train_ds = _open_shards(train_dir, cfg, arch)
+            train_ds = _open_shards(train_dir, cfg, arch, trunk)
             per_epoch, epochs, accum = len(train_ds) // cfg.batch_size, cfg.epochs, cfg.grad_accum
             if val_dir is not None:
-                val_ds = _open_shards(val_dir, cfg, arch)
+                val_ds = _open_shards(val_dir, cfg, arch, trunk)
                 if val_ds.longest <= cfg.k_steps:
                     raise ValueError(f"{val_dir}: no sequence is longer than k_steps={cfg.k_steps}, so none judges a chain")
             run = {k: v for k, v in asdict(cfg).items() if k not in ("device", "log_every", "save_every", "extra_args")}
