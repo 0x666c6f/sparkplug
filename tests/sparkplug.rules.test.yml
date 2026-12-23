@@ -293,6 +293,38 @@ tests:
         expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
         exp_samples: [{labels: '{alertname="SparkplugNoKnownAnswers",instance="b"}', value: 1}, {labels: '{alertname="SparkplugSelfCheckOverdue",instance="a"}', value: 1}]
 
+  # The same on the clock of a real Prometheus (start_timestamp, which promtool 3.17 knows), for which a gauge that is still
+  # 0 is a check that passed in 1970. a has known answers and has passed none: the alert fires after its five minutes, and
+  # says 56 years. No `sparkplug serve` shows that: one with known answers listens when its first check has passed
+  # (crates/sparkplug-cli/src/serve.rs, and test_observability.py holds this to it). b has no known answers, and its 0 is
+  # nobody's concern. c passed its check at the start and each hour since. d did so at the start and never again.
+  - name: a gauge that is still 0 in this century, with and without known answers, and checks that pass and pass no more
+    interval: 1m
+    start_timestamp: 1798000000
+    input_series:
+      - {series: 'sparkplug_self_check_prompts{job="sparkplug",instance="a"}', values: '6x140'}
+      - {series: 'sparkplug_self_check_last_pass_timestamp_seconds{job="sparkplug",instance="a"}', values: '0x140'}
+      - {series: 'sparkplug_self_check_prompts{job="sparkplug",instance="b"}', values: '0x140'}
+      - {series: 'sparkplug_self_check_last_pass_timestamp_seconds{job="sparkplug",instance="b"}', values: '0x140'}
+      - {series: 'sparkplug_self_check_prompts{job="sparkplug",instance="c"}', values: '6x140'}
+      - {series: 'sparkplug_self_check_last_pass_timestamp_seconds{job="sparkplug",instance="c"}', values: '1797999990x59 1798003590x59 1798007190x20'}
+      - {series: 'sparkplug_self_check_prompts{job="sparkplug",instance="d"}', values: '6x140'}
+      - {series: 'sparkplug_self_check_last_pass_timestamp_seconds{job="sparkplug",instance="d"}', values: '1797999990x140'}
+    promql_expr_test:
+      - {eval_time: 4m, expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})', exp_samples: []}
+      - eval_time: 5m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugSelfCheckOverdue",instance="a"}', value: 1}]
+      - eval_time: 5m
+        expr: 'ALERTS_FOR_STATE{alertname="SparkplugSelfCheckOverdue"} * 0 + on (instance) group_left () (time() - sparkplug_self_check_last_pass_timestamp_seconds)'
+        exp_samples: [{labels: '{alertname="SparkplugSelfCheckOverdue",instance="a",job="sparkplug",severity="warning"}', value: 1798000300}]
+      - eval_time: 2h4m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugNoKnownAnswers",instance="b"}', value: 1}, {labels: '{alertname="SparkplugSelfCheckOverdue",instance="a"}', value: 1}]
+      - eval_time: 2h6m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugNoKnownAnswers",instance="b"}', value: 1}, {labels: '{alertname="SparkplugSelfCheckOverdue",instance="a"}', value: 1}, {labels: '{alertname="SparkplugSelfCheckOverdue",instance="d"}', value: 1}]
+
   - name: a head screen that lost a token, which is forgotten after an hour, and a count that stands still
     interval: 1m
     input_series:
