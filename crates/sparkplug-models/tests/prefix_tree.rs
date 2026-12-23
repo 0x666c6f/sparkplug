@@ -263,9 +263,12 @@ fn a_conversation_the_tier_has_does_not_wait_for_another_prompt_to_be_read() {
 
 /// Two requests arrive together and begin alike. One that drafts does not wait until another at K = 0 has read that:
 /// the drafter's rows would not be there. The other way round one waits, and starts behind it.
+///
+/// Both arrive while the engine reads a third prompt. If neither waits, one more pass reads the two of them whole. If
+/// one waits, a pass reads what they share, and the next one the rest of both.
 #[test]
 fn a_request_that_drafts_does_not_wait_for_one_at_k_0() {
-    for (ks, cached, passes) in [([0, 2], 0, 3), ([2, 0], 448, 4)] {
+    for (ks, cached, passes) in [([0, 2], 0, 2), ([2, 0], 448, 3)] {
         let on = Arc::new(AtomicBool::new(false));
         let w = Warm::new(Setup { slots: 3, tier: (0, 0), hold: Some(armed(&on, prefill_start())), ..Default::default() });
         let [first, second] = [0, 1].map(|c| {
