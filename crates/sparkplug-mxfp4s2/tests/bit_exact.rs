@@ -2,7 +2,7 @@
 //! round trip through the reader's checks (ADR-013 gate G-MX1).
 use sparkplug_core::layouts::{mxfp4_expert_decode, ExpertGeom};
 use sparkplug_core::numerics::clamped_relu2_f32;
-use sparkplug_core::weights::{TensorFormat, TensorRole, WeightStore};
+use sparkplug_core::weights::{TensorDesc, TensorFormat, TensorRole, WeightStore};
 use sparkplug_core::{ArchId, RecipeId};
 use sparkplug_format::fixture::Rng;
 use sparkplug_format::image::{desc, ImageBuilder};
@@ -43,8 +43,9 @@ fn mxfp4_record(rng: &mut Rng, g: ExpertGeom, wide_share: f32, nan: bool) -> Vec
     rec
 }
 
+/// The bits of every weight, and the same ones for every NaN: which of them a product is, Rust leaves open.
 fn bits(v: &[f32]) -> Vec<u32> {
-    v.iter().map(|x| x.to_bits()).collect()
+    v.iter().map(|x| if x.is_nan() { f32::NAN.to_bits() } else { x.to_bits() }).collect()
 }
 
 #[test]
@@ -78,6 +79,58 @@ fn decoding_through_the_s2_region_is_bit_identical_including_fallbacks_and_nan()
             assert!(st.w1_fallback > 0 && st.w1_fallback < st.w1_rows, "{st:?}");
         }
     }
+}
+
+/// What the statistics say a kernel reads of the scales, against the bytes that decoding does read: those of the planes
+/// that change an exponent when they change.
+#[test]
+fn the_statistics_count_the_scales_that_decoding_reads() {
+    let mut rng = Rng::new(13);
+    for (g, wide) in [(REAL, 0.1), (REAL, 0.0), (REAL, 1.0), (ExpertGeom { n_mid: 4096, k_lat: 800 }, 0.3), (ExpertGeom { n_mid: 64, k_lat: 32 }, 0.5)] {
+        let lay = Layout::new(g);
+        let mut rec = Vec::new();
+        let st = encode_record(&lay, &mxfp4_record(&mut rng, g, wide, false), &mut rec).unwrap();
+        let before = decode_exponents(&lay, &rec);
+        for (from, to) in [(lay.sub_offsets[1], lay.sub_offsets[2]), (lay.sub_offsets[3], lay.mxfp4_bytes)] {
+            rec[from as usize..to as usize].iter_mut().for_each(|e| *e = !*e);
+        }
+        let after = decode_exponents(&lay, &rec);
+        let read = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(a, b)| a != b).count() as u64;
+        let (region, planes) = (lay.scale_bytes().1, read(&before.0, &after.0) + read(&before.1, &after.1));
+        assert_eq!(st.streamed_scale_bytes_per_expert(&lay, 1), (region + planes) as f64, "{g:?}, {wide}: {st:?}");
+        // Of three such records the mean is the same, and so is the share of packed rows.
+        let mut three = st;
+        (0..2).for_each(|_| three.add(st));
+        assert_eq!((three.w1_rows, three.w2_rows), (3 * g.n_mid as u64, 3 * g.k_lat as u64));
+        assert_eq!(three.streamed_scale_bytes_per_expert(&lay, 3), (region + planes) as f64);
+        assert_eq!(three.packed_fraction(), st.packed_fraction());
+        if g == REAL && wide == 0.0 {
+            assert_eq!((planes, st.packed_fraction()), (0, 1.0));
+            assert_eq!(lay.streamed_bytes(), 2 * (4096 * 768 / 2) + region);
+        }
+    }
+    // Every row far: a kernel reads all there is. No row at all: none is packed.
+    let (lay, all) = (Layout::new(REAL), PackStats { w1_rows: 4096, w1_fallback: 4096, w2_rows: 768, w2_fallback: 768 });
+    let (orig, region) = lay.scale_bytes();
+    assert_eq!((all.packed_fraction(), all.streamed_scale_bytes_per_expert(&lay, 1)), (0.0, (orig + region) as f64));
+    let none = PackStats::default();
+    assert_eq!((none.packed_fraction(), none.streamed_scale_bytes_per_expert(&lay, 0)), (0.0, region as f64));
+}
+
+/// A record goes behind what the buffer has, and one that is refused leaves the buffer as it was.
+#[test]
+fn records_are_appended() {
+    let g = ExpertGeom { n_mid: 4096, k_lat: 64 };
+    let (mut rng, lay) = (Rng::new(17), Layout::new(g));
+    let src: Vec<Vec<u8>> = (0..2).map(|_| mxfp4_record(&mut rng, g, 0.2, true)).collect();
+    let mut out = b"abc".to_vec();
+    for src in &src {
+        encode_record(&lay, src, &mut out).unwrap();
+        let before = out.clone();
+        assert!(encode_record(&lay, &src[1..], &mut out).is_err() && out == before);
+    }
+    let one = |src: &[u8]| [src, &s2_region(&lay, src).unwrap().0, &vec![0; (lay.record_bytes - lay.s2_end) as usize]].concat();
+    assert!(out == [&b"abc"[..], &one(&src[0]), &one(&src[1])].concat());
 }
 
 #[test]
@@ -200,6 +253,21 @@ fn an_mxfp4_artifact_transcodes_to_mxfp4_s2_and_back_byte_for_byte() {
         assert_eq!(back, orig.host, "the MXFP4 tensor comes back unchanged");
         assert_eq!((d0.format, d0.stride_bytes, d0.bytes, d0.sub_offsets, d0.aux), (19, orig.desc.stride_bytes, orig.desc.bytes, orig.desc.sub_offsets, 0));
     }
+}
+
+/// What the new descriptor does not take over is what the format says, and the checksum of bytes that are no more.
+#[test]
+fn a_descriptor_keeps_what_the_format_does_not_say() {
+    let g = ExpertGeom { n_mid: 4096, k_lat: 64 };
+    let (lay, src) = (Layout::new(g), mxfp4_record(&mut Rng::new(19), g, 0.2, false));
+    let mut from = desc("blk.7.moe.experts", TensorRole::MoeExperts as u16, 7, TensorFormat::Mxfp4 as u16, &[1, 4096, 64], lay.mxfp4_bytes);
+    (from.stride_bytes, from.sub_offsets, from.group) = (lay.mxfp4_bytes, lay.sub_offsets, 32);
+    (from.flags, from.offset, from.section_index, from.crc32c) = (1, 5 * 4096, 2, 0x1234_5678);
+    let (to, bytes, _) = transcode(&from, &src).unwrap();
+    let size = lay.record_bytes;
+    assert_eq!(to, TensorDesc { format: FORMAT_ID, stride_bytes: size, bytes: size, aux: lay.s1_words, crc32c: 0, ..from.clone() });
+    let (back, same, _) = to_mxfp4(&TensorDesc { crc32c: 0x8765_4321, ..to }, &bytes).unwrap();
+    assert!(back == TensorDesc { crc32c: 0, ..from } && same == src, "{back:?}");
 }
 
 #[test]

@@ -35,9 +35,10 @@ pub fn trunk_saving(rows: u32) -> f64 {
     distinct_experts(rows) * MOE_LAYERS as f64 * saved_per_expert() as f64
 }
 
-/// Bytes a step saves on the drafter's MXFP4 experts (both recipes): `drafts` one-row passes.
+/// Bytes a step saves on the drafter's MXFP4 experts (both recipes): `drafts` one-row passes. `u64::MAX` where that many
+/// save more.
 pub fn drafter_saving(drafts: u64) -> u64 {
-    drafts * DRAFTER_ROUTES * saved_per_expert()
+    drafts.saturating_mul(DRAFTER_ROUTES * saved_per_expert())
 }
 
 /// Milliseconds `bytes` take at `gb_s`.
@@ -66,6 +67,19 @@ mod tests {
         // The drafter: 2 drafts × 10 routes.
         assert_eq!(drafter_saving(2), 2_769_920);
         assert!((ms(drafter_saving(2) as f64, PRACTICAL_GB_S) - 0.0123).abs() < 0.0001);
+    }
+
+    #[test]
+    fn the_model_holds_at_the_ends_of_its_range() {
+        // No rows route to no experts, one row to no more than its routes, and no window to more than there are.
+        assert_eq!((distinct_experts(0), trunk_saving(0), drafter_saving(0)), (0.0, 0.0, 0));
+        assert!(distinct_experts(1) < MEAN_ACTIVE_K);
+        assert!((1..200).all(|rows| distinct_experts(rows) > distinct_experts(rows - 1) && distinct_experts(rows) < EXPERTS));
+        assert_eq!(distinct_experts(u32::MAX), EXPERTS);
+        // More drafts than there are bytes to save: a release build gave a small number, a debug build none.
+        let most = u64::MAX / drafter_saving(1);
+        assert_eq!(drafter_saving(most), most * 1_384_960);
+        assert_eq!([most + 1, 1 << 50, u64::MAX].map(drafter_saving), [u64::MAX; 3]);
     }
 
     #[test]

@@ -10,3 +10,7 @@ rust-version.workspace = true
 [dependencies]
 sparkplug-core = { workspace = true }
 sparkplug-format = { workspace = true }
+
+[[bench]]
+name = "record"
+harness = false

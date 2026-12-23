@@ -19,12 +19,13 @@
 //! `MXFP4` kernel reads. `K08`'s kernels for S2 (`kernels/k08_s2.cu`) read 3,203,840 B per expert
 //! instead (−4.14 %). The reference backend decodes these records too, with a decoder of its own
 //! (`ExpertGeom::mxfp4_s2_exponents`), to which the tests hold [`decode_exponents`].
-use sparkplug_core::layouts::{mxfp4_matrix_decode, ExpertGeom};
+use sparkplug_core::layouts::ExpertGeom;
+use sparkplug_core::numerics::{e2m1_to_f32, e8m0_to_f32};
 use sparkplug_core::weights::{TensorDesc, TensorFormat};
 use sparkplug_format::FormatError;
 
 use crate::error::{RecordFault, S2Error};
-use crate::scales::{pack_w1_row, pack_w2_row, w1_exponent, w1_is_fallback, w2_exponent, W1_FALLBACK, W1_MAX_BLOCKS, W2_BLOCKS, W2_FALLBACK, W2_LANES};
+use crate::scales::{pack_w1_row, pack_w2_row, w1_exponent, w1_is_fallback, W1_MAX_BLOCKS, W2_BLOCKS, W2_FALLBACK, W2_LANES};
 use crate::tensor::S2Tensor;
 
 /// The `.splug` format code of an MXFP4-S2 expert tensor.
@@ -133,41 +134,53 @@ fn check_layout(lay: &Layout) -> Result<(), FormatError> {
     }
 }
 
-/// The S2 region of one `MXFP4` record (`s2_end − mxfp4_bytes` bytes) and its statistics.
-pub fn s2_region(lay: &Layout, mxfp4_record: &[u8]) -> Result<(Vec<u8>, PackStats), FormatError> {
+/// [`check_layout`], and that `mxfp4_record` has the size of one.
+fn check_mxfp4(lay: &Layout, mxfp4_record: &[u8]) -> Result<(), FormatError> {
     check_layout(lay)?;
     if mxfp4_record.len() as u64 != lay.mxfp4_bytes {
         return Err(FormatError::Invalid(format!("MXFP4 record of {} bytes, expected {}", mxfp4_record.len(), lay.mxfp4_bytes)));
     }
-    let (n, k) = (lay.geom.n_mid, lay.geom.k_lat);
-    let (_, s1, _, s2) = planes(mxfp4_record, lay);
-    let (b1, b2) = (k / 32, n / 32);
-    let mut out = Vec::with_capacity((lay.s2_end - lay.s1_words) as usize);
-    let mut st = PackStats { w1_rows: n as u64, w2_rows: k as u64, ..Default::default() };
-    for r in 0..n {
-        let w = pack_w1_row(&s1[r * b1..(r + 1) * b1]);
-        st.w1_fallback += w1_is_fallback(w) as u64;
-        out.extend_from_slice(&w.to_le_bytes());
-    }
-    let mut deltas = Vec::with_capacity(k * W2_LANES);
-    for r in 0..k {
-        let (base, d) = pack_w2_row(&s2[r * b2..(r + 1) * b2]);
-        st.w2_fallback += (base == W2_FALLBACK) as u64;
-        out.push(base);
-        deltas.extend_from_slice(&d);
-    }
-    out.extend_from_slice(&deltas);
-    Ok((out, st))
+    Ok(())
 }
 
-/// One `MXFP4_S2` record from one `MXFP4` record: the record, its S2 region, zero padding.
+/// Writes the S2 region of a record that [`check_mxfp4`] has seen to `region`, all of its bytes.
+fn pack(lay: &Layout, mxfp4_record: &[u8], region: &mut [u8]) -> PackStats {
+    let (n, k) = (lay.geom.n_mid, lay.geom.k_lat);
+    let (_, s1, _, s2) = planes(mxfp4_record, lay);
+    let (words, rest) = region.split_at_mut((lay.s2_bases - lay.s1_words) as usize);
+    let (bases, deltas) = rest.split_at_mut((lay.s2_deltas - lay.s2_bases) as usize);
+    let mut st = PackStats { w1_rows: n as u64, w2_rows: k as u64, ..Default::default() };
+    for (exponents, word) in s1.chunks_exact(k / 32).zip(words.chunks_exact_mut(8)) {
+        let w = pack_w1_row(exponents);
+        st.w1_fallback += w1_is_fallback(w) as u64;
+        word.copy_from_slice(&w.to_le_bytes());
+    }
+    for (exponents, (base, stored)) in s2.chunks_exact(n / 32).zip(bases.iter_mut().zip(deltas.chunks_exact_mut(W2_LANES))) {
+        let (b, d) = pack_w2_row(exponents);
+        st.w2_fallback += (b == W2_FALLBACK) as u64;
+        *base = b;
+        stored.copy_from_slice(&d);
+    }
+    st
+}
+
+/// The S2 region of one `MXFP4` record (`s2_end − mxfp4_bytes` bytes) and its statistics.
+pub fn s2_region(lay: &Layout, mxfp4_record: &[u8]) -> Result<(Vec<u8>, PackStats), FormatError> {
+    check_mxfp4(lay, mxfp4_record)?;
+    let mut region = vec![0; (lay.s2_end - lay.s1_words) as usize];
+    let st = pack(lay, mxfp4_record, &mut region);
+    Ok((region, st))
+}
+
+/// Appends one `MXFP4_S2` record made from one `MXFP4` record to `out`: that record, its S2 region, zero padding. An
+/// error leaves `out` as it was.
 pub fn encode_record(lay: &Layout, mxfp4_record: &[u8], out: &mut Vec<u8>) -> Result<PackStats, FormatError> {
-    let (s2, st) = s2_region(lay, mxfp4_record)?;
+    check_mxfp4(lay, mxfp4_record)?;
     let start = out.len();
+    out.reserve(lay.record_bytes as usize);
     out.extend_from_slice(mxfp4_record);
-    out.extend_from_slice(&s2);
     out.resize(start + lay.record_bytes as usize, 0);
-    Ok(st)
+    Ok(pack(lay, mxfp4_record, &mut out[start..][lay.s1_words as usize..lay.s2_end as usize]))
 }
 
 /// Checks that a record's S2 region and padding are exactly what its `MXFP4` planes pack to: the
@@ -202,7 +215,8 @@ pub(crate) fn check_record(lay: &Layout, rec: &[u8]) -> Result<PackStats, Record
         if base != want {
             return Err(RecordFault::W2Base { row, got: base, want });
         }
-        if let Some(lane) = (0..W2_LANES).find(|&l| stored[l] != d[l]) {
+        if stored != d {
+            let lane = (0..W2_LANES).find(|&l| stored[l] != d[l]).expect("a byte differs");
             return Err(RecordFault::W2Deltas { row, lane, got: stored[lane], want: d[lane] });
         }
         st.w2_fallback += (want == W2_FALLBACK) as u64;
@@ -221,31 +235,55 @@ pub(crate) fn check_record(lay: &Layout, rec: &[u8]) -> Result<PackStats, Record
 /// packed.
 ///
 /// # Panics
-/// If `rec` ends before its S2 region does.
+/// If `lay` is not the layout of its geometry, or `rec` ends before its S2 region does.
 pub fn decode_exponents(lay: &Layout, rec: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    if let Err(e) = check_layout(lay) {
+        panic!("{e}");
+    }
     let (n, k) = (lay.geom.n_mid, lay.geom.k_lat);
     assert!(rec.len() as u64 >= lay.s2_end, "{} bytes are no MXFP4_S2 record of [{n}, {k}], which has {}", rec.len(), lay.record_bytes);
     let (_, s1, _, s2) = planes(rec, lay);
     let (b1, b2) = (k / 32, n / 32);
-    let word = |r: usize| {
-        let o = lay.s1_words as usize + 8 * r;
-        u64::from_le_bytes(rec[o..o + 8].try_into().unwrap())
-    };
+    let [words, bases, deltas, end] = [lay.s1_words, lay.s2_bases, lay.s2_deltas, lay.s2_end].map(|v| v as usize);
+    // A packed row never touches its original exponents: what decodes it is not given them.
     let mut e1 = Vec::with_capacity(n * b1);
-    for r in 0..n {
-        let w = if b1 <= W1_MAX_BLOCKS { word(r) } else { W1_FALLBACK };
-        // A packed row never touches its original exponents: pass an empty row to prove it.
-        let orig: &[u8] = if w1_is_fallback(w) { &s1[r * b1..(r + 1) * b1] } else { &[] };
-        e1.extend((0..b1).map(|b| w1_exponent(w, orig, b)));
+    for (original, word) in s1.chunks_exact(b1).zip(rec[words..bases].chunks_exact(8)) {
+        let word = u64::from_le_bytes(word.try_into().unwrap());
+        if b1 > W1_MAX_BLOCKS || w1_is_fallback(word) {
+            e1.extend_from_slice(original);
+        } else {
+            let row: [u8; W1_MAX_BLOCKS] = std::array::from_fn(|b| w1_exponent(word, &[], b));
+            e1.extend_from_slice(&row[..b1]);
+        }
     }
     let mut e2 = Vec::with_capacity(k * b2);
-    for r in 0..k {
-        let base = if b2 == W2_BLOCKS { rec[lay.s2_bases as usize + r] } else { W2_FALLBACK };
-        let d = &rec[lay.s2_deltas as usize + r * W2_LANES..lay.s2_deltas as usize + (r + 1) * W2_LANES];
-        let orig: &[u8] = if base == W2_FALLBACK { &s2[r * b2..(r + 1) * b2] } else { &[] };
-        e2.extend((0..b2).map(|b| w2_exponent(base, d, orig, b)));
+    for (original, (&base, d)) in s2.chunks_exact(b2).zip(rec[bases..deltas].iter().zip(rec[deltas..end].chunks_exact(W2_LANES))) {
+        if b2 != W2_BLOCKS || base == W2_FALLBACK {
+            e2.extend_from_slice(original);
+        } else {
+            // `w2_exponent` of the blocks in their order: every lane's first, then every lane's second.
+            (0..4).for_each(|iter| e2.extend(d.iter().map(|d| base.wrapping_add((d >> (2 * iter)) & 3))));
+        }
     }
     (e1, e2)
+}
+
+/// A matrix from its codes and the exponents of its blocks: the products of `mxfp4_matrix_decode` of `sparkplug-core`, bit
+/// for bit. That one works out the value and the scale of every weight; here a byte of codes is looked up once, and a
+/// scale serves its 32 columns. Where the exponent is 255 both have a NaN, and which one, Rust leaves open.
+fn matrix_decode(codes: &[u8], exponents: &[u8]) -> Vec<f32> {
+    debug_assert_eq!(codes.len(), 16 * exponents.len());
+    // Of each byte the values of its two codes, that of the even column first.
+    let values: [[f32; 2]; 256] = std::array::from_fn(|byte| [byte & 15, byte >> 4].map(|code| e2m1_to_f32(code as u8)));
+    let mut w = vec![0.0; 2 * codes.len()];
+    for ((block, codes), &e) in w.chunks_exact_mut(32).zip(codes.chunks_exact(16)).zip(exponents) {
+        let scale = e8m0_to_f32(e);
+        for (pair, &byte) in block.chunks_exact_mut(2).zip(codes) {
+            let [even, odd] = values[byte as usize];
+            (pair[0], pair[1]) = (even * scale, odd * scale);
+        }
+    }
+    w
 }
 
 /// `(W1 [n_mid, k_lat], W2 [k_lat, n_mid])` in FP32, decoded through the S2 region.
@@ -253,20 +291,21 @@ pub fn decode_exponents(lay: &Layout, rec: &[u8]) -> (Vec<u8>, Vec<u8>) {
 /// Does not check the record: that is [`verify_record`], or [`S2Tensor::expert`], which does both.
 ///
 /// # Panics
-/// If `rec` ends before its S2 region does.
+/// If `lay` is not the layout of its geometry, or `rec` ends before its S2 region does.
 pub fn expert_decode(lay: &Layout, rec: &[u8]) -> (Vec<f32>, Vec<f32>) {
-    let (n, k) = (lay.geom.n_mid, lay.geom.k_lat);
     let (e1, e2) = decode_exponents(lay, rec);
     let (c1, _, c2, _) = planes(rec, lay);
-    (mxfp4_matrix_decode(c1, &e1, n, k), mxfp4_matrix_decode(c2, &e2, k, n))
+    (matrix_decode(c1, &e1), matrix_decode(c2, &e2))
 }
 
 /// The layout of the records behind `d`, after comparing every field that says where something is with what `format` has
-/// for the shape. `format` is `MXFP4_S2`, or the `MXFP4` it is made from.
+/// for the shape. `format` is `MXFP4_S2`, or the `MXFP4` it is made from. Neither has tiles: `tile_rows` is 0
+/// (WEIGHT_FORMAT.md §3.3). With `rank` 3 the fourth entry of `shape` means nothing, and every writer leaves 0 there.
 pub(crate) fn check_desc(d: &TensorDesc, format: TensorFormat) -> Result<Layout, S2Error> {
     let same = |field, got: u64, want: u64| if got == want { Ok(()) } else { Err(S2Error::Field { format, field, got, want }) };
     same("format", d.format as u64, format as u64)?;
     same("rank", d.rank as u64, 3)?;
+    same("shape[3]", d.shape[3] as u64, 0)?;
     let (experts, n_mid, k_lat) = (d.shape[0] as u64, d.shape[1] as usize, d.shape[2] as usize);
     let lay = Layout::try_new(ExpertGeom { n_mid, k_lat })?;
     // The larger of the two formats: what this one can count, `MXFP4` can as well.
@@ -281,6 +320,7 @@ pub(crate) fn check_desc(d: &TensorDesc, format: TensorFormat) -> Result<Layout,
     }
     same("aux", d.aux, aux)?;
     same("group", d.group as u64, 32)?;
+    same("tile_rows", d.tile_rows as u64, 0)?;
     Ok(lay)
 }
 
@@ -291,6 +331,9 @@ pub fn validate_desc(d: &TensorDesc) -> Result<Layout, FormatError> {
 
 /// An `MXFP4` expert tensor (descriptor and bytes) as `MXFP4_S2`: same name, role, layer, shape,
 /// flags; new format, stride, size and `aux`. Requantizes nothing.
+///
+/// Who places the tensor in a file fills in the rest, as `ImageBuilder` does: `crc32c` is 0, and `offset` and
+/// `section_index` still say where the old one was.
 ///
 /// Refuses a descriptor that is not the one `MXFP4` has for its shape. The new one describes the planes where `MXFP4`
 /// has them, so what was wrong about the old one could not be seen any more.
@@ -315,7 +358,7 @@ pub fn transcode(d: &TensorDesc, bytes: &[u8]) -> Result<(TensorDesc, Vec<u8>, P
 }
 
 /// The inverse of [`transcode`]: the `MXFP4` tensor inside an `MXFP4_S2` one, after checking every
-/// record's S2 region.
+/// record's S2 region. The descriptor lacks what that of [`transcode`] lacks.
 pub fn to_mxfp4(d: &TensorDesc, bytes: &[u8]) -> Result<(TensorDesc, Vec<u8>, PackStats), FormatError> {
     let tensor = S2Tensor::open(d, bytes).map_err(|err| err.in_tensor(&d.name))?;
     let size = tensor.layout().mxfp4_bytes as usize;
@@ -338,6 +381,7 @@ pub fn to_mxfp4(d: &TensorDesc, bytes: &[u8]) -> Result<(TensorDesc, Vec<u8>, Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sparkplug_core::layouts::mxfp4_matrix_decode;
     use sparkplug_core::weights::TensorRole;
     use sparkplug_format::fixture::Rng;
     use sparkplug_format::image::desc;
@@ -359,6 +403,21 @@ mod tests {
         assert!((98_304.0f64 / (768.0 + 24_576.0) - 3.879).abs() < 1e-3);
         // Plane offsets the kernel loads with 8-, 16- and 128-byte vectors are 128-aligned.
         assert!([l.s1_words, l.s2_bases, l.s2_deltas].iter().all(|o| o % 128 == 0));
+    }
+
+    /// All 256 bytes of codes at all 256 exponents, against the reference's decoder.
+    #[test]
+    fn a_matrix_decodes_to_the_bits_of_the_reference() {
+        // Row `e` has the exponent `e` in its 16 blocks, and the bytes in their order.
+        let codes: Vec<u8> = (0..256 * 256).map(|i| i as u8).collect();
+        let exponents: Vec<u8> = (0..256 * 16).map(|i| (i / 16) as u8).collect();
+        let (got, want) = (matrix_decode(&codes, &exponents), mxfp4_matrix_decode(&codes, &exponents, 256, 512));
+        assert_eq!((got.len(), want.len()), (256 * 512, 256 * 512));
+        for (i, (got, want)) in got.iter().zip(&want).enumerate() {
+            // Which NaN a product is, Rust leaves open; that it is one, it does not.
+            assert!(got.to_bits() == want.to_bits() || got.is_nan() && want.is_nan(), "exponent {}, column {}: {got:e}, not {want:e}", i / 512, i % 512);
+            assert_eq!(got.is_nan(), i / 512 == 255);
+        }
     }
 
     #[test]
@@ -385,6 +444,39 @@ mod tests {
         d.sub_offsets = [0, codes, codes + exponents, 2 * codes + exponents].map(|v| v as u64);
         (d.stride_bytes, d.aux, d.group) = (stride as u64, aux as u64, 32);
         (d, record.max(experts * record) <= u64::MAX as u128)
+    }
+
+    /// Fields of a descriptor get other numbers, near ones and far ones. It passes if it still is the one of the shape it
+    /// has, and nothing in it makes the check panic.
+    #[test]
+    fn of_all_descriptors_of_a_shape_one_passes() {
+        let mut rng = Rng::new(23);
+        let mut seen = [0; 2];
+        for i in 0..200_000 {
+            let format = [TensorFormat::Mxfp4, TensorFormat::Mxfp4S2][i % 2];
+            let (mut d, _) = in_128_bits(format, [[2, 4096, 768], [1, 64, 32], [0, 32, 1024]][i % 3]);
+            for _ in 0..rng.next_u64() % 3 {
+                let x = [0, 1, 2, 16, 32, 1024, 4096, 1 << 32, u64::MAX, rng.next_u64()][(rng.next_u64() % 10) as usize];
+                match (rng.next_u64() % 15) as usize {
+                    0 => d.format = x as u16,
+                    1 => d.rank = x as u16,
+                    at @ 2..=5 => d.shape[at - 2] = x as u32,
+                    at @ 6..=9 => d.sub_offsets[at - 6] = x,
+                    10 => d.stride_bytes = x,
+                    11 => d.bytes = x,
+                    12 => d.aux = x,
+                    13 => d.group = x as u32,
+                    _ => d.tile_rows = x as u32,
+                }
+            }
+            let [experts, n, k, _] = d.shape;
+            let whole = n > 0 && k > 0 && n % 32 == 0 && k % 32 == 0;
+            let (want, fits) = in_128_bits(format, [experts, n, k]);
+            let passes = check_desc(&d, format).is_ok();
+            assert_eq!(passes, whole && fits && d == want, "{d:?}");
+            seen[passes as usize] += 1;
+        }
+        assert!(seen.iter().all(|&n| n > 20_000), "{seen:?}");
     }
 
     /// All numbers of these descriptors are right modulo 2^64. That is not enough: the first two shapes make records of 4
