@@ -54,6 +54,7 @@ except ImportError:  # pragma: no cover
     HAS_TORCH = False
 
 
+LONG_SEQUENCES = ("error", "truncate", "skip")  # what becomes of a sequence of more than max_seq_len tokens
 SHARD_MAGIC = b"E3HS"
 SHARD_VERSION = 1
 HEADER_STRUCT = struct.Struct("<4sIIIIQQIII16s")
@@ -302,7 +303,12 @@ class MmapShard:
 
 
 class MmapShardDataset:
-    """Multi-shard trajectory dataset compatible with PyTorch DataLoader and pure NumPy."""
+    """Multi-shard trajectory dataset compatible with PyTorch DataLoader and pure NumPy.
+
+    A sequence of more than max_seq_len tokens is an error unless `long_sequences` says what to do with it: "truncate"
+    reads its first max_seq_len tokens, and "skip" none of it. Either way `long` and `tokens_left_out` count what that
+    took: most of a long sequence is what the trunk wrote, and its end is all of it that a cut leaves out.
+    """
 
     def __init__(
         self,
@@ -310,9 +316,12 @@ class MmapShardDataset:
         max_seq_len: int = 1024,
         min_seq_len: int = 8,
         return_torch: bool = False,
+        long_sequences: str = "error",
     ) -> None:
         if max_seq_len < 1:
             raise ValueError(f"max_seq_len must be at least 1, not {max_seq_len}")
+        if long_sequences not in LONG_SEQUENCES:
+            raise ValueError(f"long_sequences must be one of {', '.join(LONG_SEQUENCES)}, not {long_sequences!r}")
         self.shards: List[MmapShard] = [MmapShard(p) for p in shard_paths]
         if not self.shards:
             raise ValueError("No shard files provided")
@@ -325,17 +334,39 @@ class MmapShardDataset:
         self.min_seq_len = int(min_seq_len)
         self.return_torch = bool(return_torch)
 
+        self.long_sequences = long_sequences
+
         self._index: List[Tuple[int, int]] = []
         self.longest = 0  # tokens of the longest sequence, as it is read
+        self.tokens = 0  # of all sequences, as they are read
+        self.long = 0  # sequences of more than max_seq_len tokens, among those of min_seq_len or more
+        self.tokens_left_out = 0  # of them: what a cut or a skip takes
+        longest_there_is = 0
         for s_idx, shard in enumerate(self.shards):
             h = shard.header
             if (h.d_model, h.top_k, h.n_taps, h.taps) != (self.d_model, self.top_k, self.n_taps, self.taps):
                 raise ValueError(f"Shard header mismatch in {shard.path}: {h}, and the first shard has {first}")
             lengths = np.diff(shard.seq_offsets)
-            long_enough = np.flatnonzero(lengths >= self.min_seq_len)
-            self._index += [(s_idx, seq_i) for seq_i in long_enough.tolist()]
-            if len(long_enough):
-                self.longest = max(self.longest, min(int(lengths.max()), self.max_seq_len))
+            read = lengths >= self.min_seq_len
+            long = read & (lengths > self.max_seq_len)
+            self.long += int(long.sum())
+            longest_there_is = max(longest_there_is, int(lengths[read].max(initial=0)))
+            if long_sequences == "skip":
+                self.tokens_left_out += int(lengths[long].sum())
+                read &= ~long
+            else:
+                self.tokens_left_out += int((lengths[long] - self.max_seq_len).sum())
+            as_read = np.minimum(lengths[read], self.max_seq_len)
+            self._index += [(s_idx, seq_i) for seq_i in np.flatnonzero(read).tolist()]
+            self.tokens += int(as_read.sum())
+            self.longest = max(self.longest, int(as_read.max(initial=0)))
+        if self.long and long_sequences == "error":
+            self.close()
+            raise ValueError(
+                f"{self.long} of {len(self._index)} sequences are longer than max_seq_len={self.max_seq_len}, the longest of "
+                f"{longest_there_is} tokens. A larger max_seq_len reads them whole. long_sequences='truncate' reads the first "
+                f"{self.max_seq_len} tokens of each and leaves out {self.tokens_left_out} tokens, and 'skip' reads none of them"
+            )
 
     @classmethod
     def from_dir(

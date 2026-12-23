@@ -229,7 +229,7 @@ class TestReader(_InTempDir):
         np.testing.assert_array_equal(kept["tokens"], sequence(4)["tokens"])
 
     def test_a_worker_process_gets_the_path_and_not_the_data(self) -> None:
-        with MmapShardDataset([self.shard(4000)]) as ds:
+        with MmapShardDataset([self.shard(4000)], max_seq_len=4000) as ds:
             sent = pickle.dumps(ds)
             self.assertLess(len(sent), 2000)
             np.testing.assert_array_equal(pickle.loads(sent)[0]["taps_u16"], ds[0]["taps_u16"])
@@ -249,14 +249,49 @@ class TestReader(_InTempDir):
         self.shard(3, 12, 8, name="a.e3hs")
         self.shard(30, 7, name="b.e3hs")
         for longest, max_seq_len in ((30, 1024), (20, 20), (10, 10)):
-            ds = MmapShardDataset.from_dir(self.dir, max_seq_len=max_seq_len)  # those of eight tokens or more
+            ds = MmapShardDataset.from_dir(self.dir, max_seq_len=max_seq_len, long_sequences="truncate")  # those of eight tokens or more
             lengths: List[int] = [len(ds[i]["tokens"]) for i in range(len(ds))]
             self.assertEqual((ds.longest, lengths), (longest, [min(n, max_seq_len) for n in (12, 8, 30)]))
+            self.assertEqual(ds.tokens, sum(lengths))
         self.assertEqual(MmapShardDataset.from_dir(self.dir, min_seq_len=31).longest, 0)
         with self.assertRaises(ValueError):
             MmapShardDataset.from_dir(self.dir, max_seq_len=0)
         with self.assertRaisesRegex(ValueError, "no \\*.parquet in"):
             MmapShardDataset.from_dir(self.dir, pattern="*.parquet")
+
+    def test_a_sequence_that_is_too_long_is_not_cut_without_a_word(self) -> None:
+        """It used to be: a set read the first max_seq_len tokens of each, and nothing said that there were more."""
+        self.shard(3, 12, 8, name="a.e3hs")
+        self.shard(30, 7, 21, name="b.e3hs")
+        before = len(os.listdir(OPEN_FILES)) if OPEN_FILES.is_dir() else 0
+        with self.assertRaisesRegex(ValueError, r"2 of 4 sequences are longer than max_seq_len=20, the longest of 30 tokens.*leaves out 11 tokens") as refused:
+            MmapShardDataset.from_dir(self.dir, max_seq_len=20)
+        self.assertRegex(str(refused.exception), "long_sequences='truncate'.*'skip'")
+        if OPEN_FILES.is_dir():
+            self.assertEqual(len(os.listdir(OPEN_FILES)), before)  # The set that is refused holds no shard open.
+        with self.assertRaisesRegex(ValueError, "1 of 5 sequences are longer than max_seq_len=29"):
+            MmapShardDataset.from_dir(self.dir, max_seq_len=29, min_seq_len=7)
+
+        def read(**settings: object) -> List[int]:
+            with MmapShardDataset.from_dir(self.dir, **settings) as ds:
+                lengths = [len(ds[i]["tokens"]) for i in range(len(ds))]
+                self.assertEqual((ds.tokens, ds.longest), (sum(lengths), max(lengths, default=0)))
+                return [lengths, ds.long, ds.tokens_left_out]
+
+        # A sequence of exactly max_seq_len tokens is not a long one, and one below min_seq_len is none at all.
+        self.assertEqual(read(max_seq_len=30), [[12, 8, 30, 21], 0, 0])
+        self.assertEqual(read(max_seq_len=21, long_sequences="truncate"), [[12, 8, 21, 21], 1, 9])
+        self.assertEqual(read(max_seq_len=20, long_sequences="truncate"), [[12, 8, 20, 20], 2, 11])
+        self.assertEqual(read(max_seq_len=20, long_sequences="skip"), [[12, 8], 2, 51])
+        self.assertEqual(read(max_seq_len=8, long_sequences="skip"), [[8], 3, 63])
+        self.assertEqual(read(max_seq_len=2, min_seq_len=31, long_sequences="skip"), [[], 0, 0])
+        cut = MmapShardDataset.from_dir(self.dir, max_seq_len=20, long_sequences="truncate")
+        whole = MmapShardDataset.from_dir(self.dir, max_seq_len=30)
+        for name in ("tokens", "taps_u16", "teacher_topk_ids", "teacher_topk_logits"):
+            np.testing.assert_array_equal(cut[2][name], whole[2][name][:20])  # the first tokens, with their rows
+        for policy in ("", "cut", "Truncate", None):
+            with self.subTest(policy), self.assertRaisesRegex(ValueError, "long_sequences must be one of error, truncate, skip"):
+                MmapShardDataset.from_dir(self.dir, long_sequences=policy)
 
     @unittest.skipUnless(HAS_TORCH, "PyTorch is not installed in this environment")
     def test_a_batch_is_padded_to_its_longest_sequence(self) -> None:

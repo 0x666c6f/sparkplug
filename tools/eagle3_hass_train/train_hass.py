@@ -33,7 +33,7 @@ from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from dataset import MmapShardDataset, collate_trajectories_torch
+from dataset import LONG_SEQUENCES, MmapShardDataset, collate_trajectories_torch
 from files import atomic_write
 from model import (
     HAS_TORCH,
@@ -50,6 +50,8 @@ if HAS_TORCH:
 
 ARCHS = {"nemochonk": Eagle3Arch.nemochonk_nano, "tiny": Eagle3Arch.tiny}
 STATE_FILE = "eagle3_hass_state.pt"  # in the output directory, while a run is unfinished
+# What a run did before it had a setting for it. A state without the setting is from such a run.
+BEFORE_THE_SETTING = {"long_sequences": "truncate"}
 MAX_BAD_STEPS = 10  # in a row, before a run gives up
 
 
@@ -77,6 +79,7 @@ class HassConfig:
     grad_accum: int = 4
     batch_size: int = 4
     max_seq_len: int = 1024
+    long_sequences: str = "error"  # of more than max_seq_len tokens: "error", "truncate" to their first ones, or "skip"
     epochs: int = 3
     warmup_ratio: float = 0.05
     seed: int = 42
@@ -94,6 +97,7 @@ class HassConfig:
             (("arch",), lambda v: v in ARCHS, f"one of {', '.join(ARCHS)}"),
             (("k_steps", "batch_size", "grad_accum", "epochs"), lambda v: v >= 1, "at least 1"),
             (("max_seq_len",), lambda v: v >= 2, "at least 2"),
+            (("long_sequences",), lambda v: v in LONG_SEQUENCES, f"one of {', '.join(LONG_SEQUENCES)}"),
             (("log_every", "save_every"), lambda v: v >= 0, "0 (never) or more"),
             (("ss_start", "ss_end", "min_lr_ratio", "warmup_ratio"), lambda v: 0.0 <= v <= 1.0, "from 0 to 1"),
             (("lr",), lambda v: 0.0 < v < math.inf, "positive and finite"),
@@ -425,7 +429,12 @@ if HAS_TORCH:
 
     def _open_shards(shard_dir: Path, cfg: HassConfig, arch: Eagle3Arch, trunk: Optional[FrozenTrunkHooks]) -> MmapShardDataset:
         """The shards of a directory, once they are known to come from a trunk of this architecture, and from the given one."""
-        ds = MmapShardDataset.from_dir(shard_dir, max_seq_len=cfg.max_seq_len, return_torch=True)
+        try:
+            ds = MmapShardDataset.from_dir(shard_dir, max_seq_len=cfg.max_seq_len, return_torch=True, long_sequences=cfg.long_sequences)
+        except ValueError as exc:
+            if str(shard_dir) in str(exc):
+                raise
+            raise ValueError(f"{shard_dir}: {exc}") from exc
         if (ds.d_model, ds.n_taps, ds.taps) != (arch.d_model, len(arch.taps), arch.taps):
             raise ValueError(
                 f"{shard_dir}: {ds.n_taps} taps of layers {ds.taps} with {ds.d_model} values each, and a drafter of "
@@ -433,7 +442,18 @@ if HAS_TORCH:
             )
         ds.check_teacher(arch.vocab)
         if ds.longest - 1 > arch.idx_topk:
-            raise ValueError(f"{shard_dir}: sequences of {ds.longest} tokens. max_seq_len can be {arch.idx_topk + 1} at most")
+            raise ValueError(
+                f"{shard_dir}: sequences of {ds.longest} tokens. max_seq_len can be {arch.idx_topk + 1} at most, and "
+                "long_sequences says what becomes of the longer ones"
+            )
+        if ds.long:  # which long_sequences allows, or the set would not be open
+            done = "cut to their first tokens" if cfg.long_sequences == "truncate" else "left out"
+            share = ds.tokens_left_out / (ds.tokens + ds.tokens_left_out)
+            print(
+                f"[data] {shard_dir}: {ds.long} sequences of more than max_seq_len={cfg.max_seq_len} tokens are {done}. "
+                f"That takes {ds.tokens_left_out} tokens, {share:.1%} of what the set has",
+                file=sys.stderr,
+            )
         if trunk is not None:
             _check_head(ds, trunk, shard_dir)
         return ds
@@ -482,7 +502,7 @@ if HAS_TORCH:
             if damaged is not None:
                 raise ValueError(f"{damaged} in it is damaged")
             state = torch.load(path, map_location="cpu", weights_only=True)
-            before = dict(state["run"])
+            before = {**BEFORE_THE_SETTING, **state["run"]}
         except Exception as exc:  # torch has no one error for a file that it cannot read
             raise ValueError(f"{path} is not the state of a run: {exc}") from exc
         changed = [name for name in run if before.get(name) != run[name]]
@@ -705,6 +725,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--batch-size", type=int, default=4)
     ap.add_argument("--grad-accum", type=int, default=4)
     ap.add_argument("--max-seq-len", type=int, default=1024)
+    ap.add_argument(
+        "--long-sequences",
+        choices=LONG_SEQUENCES,
+        default="error",
+        help="What becomes of a sequence of more than --max-seq-len tokens: an error, its first tokens alone, or nothing",
+    )
     ap.add_argument("--epochs", type=int, default=3)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--no-bf16-autocast", action="store_true")
@@ -730,6 +756,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         batch_size=args.batch_size,
         grad_accum=args.grad_accum,
         max_seq_len=args.max_seq_len,
+        long_sequences=args.long_sequences,
         epochs=args.epochs,
         device=args.device,
         use_bf16_autocast=not args.no_bf16_autocast,

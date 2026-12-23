@@ -70,6 +70,7 @@ class TestConfig(unittest.TestCase):
             "batch_size": (0,),
             "epochs": (0,),
             "max_seq_len": (1,),
+            "long_sequences": ("", "cut", None),
             "log_every": (-1,),
             "save_every": (-1,),
         }.items():
@@ -177,8 +178,41 @@ class TestRefusals(_WithShards):
             with self.subTest(message), self.assertRaisesRegex(ValueError, message):
                 self.train()
             self.assertFalse(self.out.exists())
-        self.shard(4, length=TINY.idx_topk + 2)
-        self.train(max_seq_len=TINY.idx_topk + 1)  # which cuts them to what the rollout can take
+
+    def test_sequences_that_are_too_long_are_refused_or_cut_or_left_out_as_the_run_is_told(self) -> None:
+        """A run used to cut them to max_seq_len tokens without a word, and with them most of what the trunk wrote."""
+        long = TINY.idx_topk + 1
+        self.shard(4, length=[long, 10, 12, 9])
+        self.shard(3, folder="val", length=[long + 5, 10, 11])
+        with self.assertRaisesRegex(ValueError, f"{self.root / 'val'}: 1 of 3 sequences are longer"):
+            self.train(val=True, max_seq_len=long)
+        self.shard(6, length=[long + 1, 10, long + 3, 12, long, 9])
+        with self.assertRaisesRegex(ValueError, f"{self.root / 'train'}: 2 of 6 sequences are longer than max_seq_len={long}, the longest of {long + 3}"):
+            self.train(max_seq_len=long)
+        with self.assertRaisesRegex(ValueError, f"max_seq_len can be {long} at most, and long_sequences says"):
+            self.train()  # 1,024 tokens are more than the rollout takes
+        self.assertFalse(self.out.exists())
+
+        read: List[int] = []
+
+        def step(model: Any, hooks: Any, batch: Dict[str, Any], *args: Any, **kwargs: Any) -> Any:
+            read.extend(batch["mask"].sum(dim=1).tolist())
+            return hass_unroll_step(model, hooks, batch, *args, **kwargs)
+
+        with mock.patch.object(train_hass, "hass_unroll_step", side_effect=step):
+            self.train(max_seq_len=long, long_sequences="truncate", ss_end=0.0)
+        self.assertEqual(sorted(read), sorted([long, 10, long, 12, long, 9]))
+        self.assertRegex(self.stderr, rf"\[data\] .*train: 2 sequences of more than max_seq_len={long} tokens are cut to their first tokens. That takes 4 tokens, 4\.7% of what the set has")
+        read.clear()
+        with mock.patch.object(train_hass, "hass_unroll_step", side_effect=step):
+            self.train(max_seq_len=long, long_sequences="skip", out=self.root / "skipped", ss_end=0.0)
+        self.assertEqual(sorted(read), sorted([10, 12, long, 9]))
+        self.assertRegex(self.stderr, rf"2 sequences of more than max_seq_len={long} tokens are left out. That takes {2 * long + 4} tokens")
+        self.shard(4, length=[long, 10, 12, 9])
+        self.train(max_seq_len=long, out=self.root / "whole")
+        self.assertNotIn("[data]", self.stderr)  # Nothing to say where nothing is left out.
+        with self.assertRaisesRegex(ValueError, "long_sequences must be one of error, truncate, skip, not 'cut'"):
+            self.train(long_sequences="cut")
 
     def test_a_validation_set_without_a_chain_is_refused_before_hours_of_training(self) -> None:
         self.shard(4)
@@ -399,10 +433,22 @@ class TestResume(_WithShards):
         resumed = self.train(**{**self.RUN, "save_every": 0, "log_every": 1}, call={"resume": True})
         self.assertEqual(resumed.read_bytes(), whole)
 
+    def test_a_state_from_before_a_setting_goes_on_with_what_a_run_did_then(self) -> None:
+        """A run that had no word for long sequences cut them."""
+        whole = self.train(**self.RUN, long_sequences="truncate", out=self.root / "whole").read_bytes()
+        self.interrupted(5, True, long_sequences="truncate")
+        path = self.out / STATE_FILE
+        state = torch.load(path, weights_only=True)
+        self.assertEqual(state["run"].pop("long_sequences"), "truncate")
+        torch.save(state, path)
+        with self.assertRaisesRegex(ValueError, "other long_sequences:"):
+            self.train(**self.RUN, call={"resume": True})
+        self.assertEqual(self.train(**self.RUN, long_sequences="truncate", call={"resume": True}).read_bytes(), whole)
+
     def test_only_the_same_run_goes_on(self) -> None:
         self.interrupted(5, True)
         state = (self.out / STATE_FILE).read_bytes()
-        for changed in ({"lr": 1e-3}, {"seed": 1}, {"batch_size": 1}, {"step_weights": (1.0, 0.5)}):
+        for changed in ({"lr": 1e-3}, {"seed": 1}, {"batch_size": 1}, {"step_weights": (1.0, 0.5)}, {"long_sequences": "skip"}):
             with self.subTest(changed), self.assertRaisesRegex(ValueError, f"other {next(iter(changed))}:"):
                 self.train(**{**self.RUN, **changed}, call={"resume": True})
         self.shard(11)
