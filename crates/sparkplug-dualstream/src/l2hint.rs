@@ -16,7 +16,8 @@
 //!   control block).
 //!
 //! Beside its hints a load has an [`Order`]: weights go through `ld.global.nc`, unless a load has to
-//! stay on its side of the launch's wait.
+//! stay on its side of the launch's wait. One of bytes that a kernel writes ([`Access::written`]) always
+//! has to: in front of the wait the kernel before may still be writing them, and what is read there is stale.
 //!
 //! What ptxas 13.0.88 makes of each form on `sm_121a`. This was read from the cuobjdump output, on
 //! CPU only; `ptxas_accepts_every_generated_form` re-checks it when `SPARKPLUG_CUDA_BIN` names a
@@ -29,10 +30,12 @@
 //! | `ld.global.nc.L1::no_allocate.L2::evict_first.L2::256B.v8.b32` | `LDG.E.NA.EFL2.LTC256B.256.CONSTANT` (`ELL2` evict-last, `ENL2` plain) |
 //! | any of them without `.nc` | the same without `.CONSTANT` |
 //!
-//! 256-byte blocks with evict-first made a K = 2 step 1.6% faster on the tiles and the experts
-//! (M2_NOTES.md §9). On the router gate and the KV rows they are `[UNVERIFIED]`. The hints remove no
-//! bytes from a stream. At best they move it from the practical 225 GB/s toward the measured 233.
-//! That is the same gap a second stream closes (ADR-013 §3), so the two gains do not add.
+//! 256-byte blocks with evict-first made a K = 2 step 1.6% faster on the tiles and the experts: 96.96 tok/s
+//! against 95.39. In another comparison it was 97.20 with both hints, 97.08 with the prefetch size alone and
+//! 95.86 with neither (M2_NOTES.md §9) `[MEASURED]`. The Q2 screen took them later (§14 there). On the
+//! router gate and the KV rows they are `[UNVERIFIED]`, and evict-last and 256-bit loads are in no kernel.
+//! The hints remove no bytes from a stream. At best they move it from the practical 225 GB/s toward the
+//! measured 233. That is the same gap a second stream closes (ADR-013 §3), so the two gains do not add.
 
 /// The L2 fetch granularity a load asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -110,6 +113,16 @@ impl Width {
         }
     }
 
+    /// What one load reads, and what its address is a multiple of.
+    pub const fn bytes(self) -> u64 {
+        match self {
+            Width::B32 => 4,
+            Width::B64 => 8,
+            Width::B128 => 16,
+            Width::B256 => 32,
+        }
+    }
+
     const fn ptx_type(self) -> &'static str {
         match self {
             Width::B32 => ".b32",
@@ -123,8 +136,9 @@ impl Width {
 /// Whether a load stays on its side of the launch's wait (`griddepcontrol.wait`; `ACQBULK` in SASS).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Order {
-    /// `ld.global.nc`: weights. The PTX memory model leaves non-coherent loads out, and ptxas puts
-    /// them behind the wait where it finds both in one basic block, `asm volatile` or not.
+    /// `ld.global.nc`: weights. The PTX memory model leaves non-coherent loads out, and ptxas takes
+    /// them over the wait where it finds both in one basic block, `asm volatile` or not: mostly behind
+    /// it, but in front of it beside a load whose value is used there.
     Free,
     /// `ld.global`: state that an earlier launch wrote, which is there only behind the wait, and
     /// weights that a kernel wants on their way in front of it.
@@ -133,12 +147,26 @@ pub enum Order {
 
 impl Order {
     pub const ALL: [Order; 2] = [Order::Free, Order::Kept];
+
+    /// The statement that such a load has to be in. The compiler before ptxas takes a plain `asm` for a function of its
+    /// operands: it may move it over the wait, and it makes one load of two from the same address, whatever is in between.
+    /// Volatile statements it keeps in their order, and `spk_pdl_wait()` is one.
+    pub const fn asm_keyword(self) -> &'static str {
+        match self {
+            Order::Free => "asm",
+            Order::Kept => "asm volatile",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Hint {
     pub prefetch: Prefetch,
     pub evict: Evict,
+}
+
+impl Hint {
+    pub const NONE: Hint = Hint { prefetch: Prefetch::None, evict: Evict::Normal };
 }
 
 /// A load of width `w` with hint `h` takes a policy operand (made by [`policy_ptx`]).
@@ -175,24 +203,47 @@ pub struct Access {
     pub run: u64,
     /// Every run starts at a multiple of this.
     pub align: u64,
-    /// Bytes of the tensor a step reads.
+    /// Bytes of the tensor a step reads, each counted once.
     pub step_bytes: u64,
     /// Read again later in the same step.
     pub reread: bool,
+    /// State or activations, which another kernel writes: a load has to stay behind the wait for that kernel.
+    pub written: bool,
+}
+
+impl Access {
+    /// The order that every load of these bytes needs. A kernel's first weights may be [`Order::Kept`] as well, so that
+    /// they are on their way before the wait.
+    pub const fn order(&self) -> Order {
+        if self.written {
+            Order::Kept
+        } else {
+            Order::Free
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rules {
-    /// The most extra DRAM traffic a prefetch size may add over 32-byte sectors (a fraction).
+    /// The most extra DRAM traffic a prefetch size may add over 32-byte sectors (a fraction). A negative number, or
+    /// none at all (NaN), allows no extra traffic.
     pub max_extra: f64,
     /// A read-once stream at least this large in a step is evict-first.
     pub evict_first_from: u64,
     /// L2 capacity: 24 MiB on GB10 (CUDA_KERNELS.md).
     pub l2_bytes: u64,
-    /// Let small re-read tensors be evict-last. Off by default: whether a PTX evict-last line
-    /// needs the persisting-L2 carve-out (`cudaLimitPersistingL2CacheSize`) to stay longer is
-    /// `[UNVERIFIED]` on GB10, and lines kept that way must later be released.
+    /// Let small re-read tensors be evict-last: together at most a quarter of L2 ([`plan`]). Off by default: whether a PTX
+    /// evict-last line needs the persisting-L2 carve-out (`cudaLimitPersistingL2CacheSize`) to stay longer is
+    /// `[UNVERIFIED]` on GB10, and lines kept that way must later be released. Nor has `spk_l2hint.cuh` a load for it that
+    /// activations can take: `spk_ld_keep16` is [`Order::Free`].
     pub evict_last: bool,
+}
+
+impl Rules {
+    /// The bytes that may be evict-last at a time.
+    const fn kept_bytes(&self) -> u64 {
+        self.l2_bytes / 4
+    }
 }
 
 impl Default for Rules {
@@ -211,13 +262,18 @@ const fn gcd(a: u64, b: u64) -> u64 {
 
 /// DRAM bytes fetched per byte used when runs of `a` are fetched at `p`'s granularity: the mean over
 /// the run starts `align` allows, which modulo the granularity are the multiples of
-/// `gcd(align, granularity)`, equally often.
+/// `gcd(align, granularity)`, equally often. 1 for an access without bytes, which fetches none in vain.
 pub fn fetched_per_used(a: &Access, p: Prefetch) -> f64 {
+    if a.run == 0 {
+        return 1.0;
+    }
     let g = p.bytes();
     let step = gcd(a.align.max(1), g);
     let starts = g / step;
-    let fetched: u64 = (0..starts).map(|i| (i * step + a.run).div_ceil(g) * g).sum();
-    fetched as f64 / (starts * a.run) as f64
+    // At most 256 starts, and a run may be all of an address space.
+    let (block, run) = (g as u128, a.run as u128);
+    let fetched: u128 = (0..starts).map(|i| ((i * step) as u128 + run).div_ceil(block) * block).sum();
+    fetched as f64 / (starts as u128 * run) as f64
 }
 
 /// The extra traffic `p` adds over 32-byte sectors, as a fraction of the bytes used.
@@ -225,11 +281,25 @@ pub fn extra(a: &Access, p: Prefetch) -> f64 {
     fetched_per_used(a, p) - fetched_per_used(a, Prefetch::None)
 }
 
-/// The largest prefetch size within `max_extra`; evict-first for large read-once streams.
+/// The widest load of which whole ones make up every run of `a`: one at a multiple of its size and up to the last byte.
+/// `None` if a 32-bit load would already start in between two multiples, which faults, or read past the end of a run.
+pub fn widest(a: &Access) -> Option<Width> {
+    Width::ALL.into_iter().rev().find(|w| a.align.max(1) % w.bytes() == 0 && a.run % w.bytes() == 0)
+}
+
+/// The largest prefetch size within `max_extra`; evict-first for large read-once streams. No hint for an access
+/// without bytes.
+///
+/// This goes by one tensor alone. What several of them may ask L2 to keep is [`plan`]'s to say.
 pub fn choose(a: &Access, r: &Rules) -> Hint {
-    let prefetch = [Prefetch::B256, Prefetch::B128, Prefetch::B64].into_iter().find(|&p| extra(a, p) <= r.max_extra + 1e-12).unwrap_or(Prefetch::None);
+    if a.run == 0 {
+        return Hint::NONE;
+    }
+    // `max` takes the 0 beside a NaN.
+    let allowed = r.max_extra.max(0.0) + 1e-12;
+    let prefetch = [Prefetch::B256, Prefetch::B128, Prefetch::B64].into_iter().find(|&p| extra(a, p) <= allowed).unwrap_or(Prefetch::None);
     let evict = match (a.reread, a.step_bytes) {
-        (true, b) if r.evict_last && b <= r.l2_bytes / 4 => Evict::Last,
+        (true, b) if r.evict_last && b <= r.kept_bytes() => Evict::Last,
         (true, _) => Evict::Normal,
         (false, b) if b >= r.evict_first_from => Evict::First,
         (false, _) => Evict::Normal,
@@ -237,21 +307,45 @@ pub fn choose(a: &Access, r: &Rules) -> Hint {
     Hint { prefetch, evict }
 }
 
+/// The hints of all the accesses of a step: for each what [`choose`] says, as long as those that are evict-last fit
+/// together into the quarter of L2 that is for them. The smallest go in first, which keeps the most tensors. The others
+/// are left to the normal policy.
+pub fn plan(step: &[Access], r: &Rules) -> Vec<Hint> {
+    let mut hints: Vec<Hint> = step.iter().map(|a| choose(a, r)).collect();
+    let mut kept: Vec<usize> = (0..step.len()).filter(|&i| hints[i].evict == Evict::Last).collect();
+    kept.sort_by_key(|&i| step[i].step_bytes);
+    let mut room = r.kept_bytes();
+    for i in kept {
+        match room.checked_sub(step[i].step_bytes) {
+            Some(left) => room = left,
+            None => hints[i].evict = Evict::Normal,
+        }
+    }
+    hints
+}
+
 /// The reads of a decode step at K = 2 (3 rows), with sizes from WEIGHT_FORMAT.md and the step
 /// model (SPEC §4.5). Tensors start 4 KiB-aligned; experts start 64 KiB-aligned (a W25 record is
 /// 27 × 64 KiB).
 pub const DECODE_K2: [Access; 11] = [
-    Access { name: "K03 weight tiles (INT4G32_T16, MXFP8_T16)", run: 2_433_024, align: 4096, step_bytes: 2_086_600_000, reread: false },
-    Access { name: "routed experts (W25Q2 records)", run: 1_769_472, align: 65_536, step_bytes: 1_098_918_045, reread: false },
-    Access { name: "routed experts (MXFP4-S2, shortest streamed run: the S2 bases)", run: 768, align: 256, step_bytes: 1_989_722_125, reread: false },
-    Access { name: "router gate (RAW_BF16 [512, 3072])", run: 3_145_728, align: 4096, step_bytes: 88_080_384, reread: false },
-    Access { name: "head Q2 screen (codes, params)", run: 50_331_648, align: 4096, step_bytes: 251_658_240, reread: false },
-    Access { name: "head rescore tiles (INT4 T16, 16 rows)", run: 28_416, align: 28_416, step_bytes: 3 * 40 * 28_416, reread: false },
-    Access { name: "DSA KV rows (FP8, 528 B)", run: 528, align: 528, step_bytes: 28 * 2048 * 528, reread: false },
-    Access { name: "DSA index keys (132 B, scanned)", run: 5633 * 132, align: 4096, step_bytes: 10 * 5633 * 132, reread: false },
-    Access { name: "GDP recurrent state (one mixer)", run: 786_432, align: 4096, step_bytes: 25_165_824, reread: false },
-    Access { name: "embedding rows (BF16, 6,144 B)", run: 6144, align: 6144, step_bytes: 3 * 6144, reread: false },
-    Access { name: "activations (xa, xb, upd, lat_up, …)", run: 3 * 6144, align: 256, step_bytes: 3 * 6144, reread: true },
+    Access { name: "K03 weight tiles (INT4G32_T16, MXFP8_T16)", run: 2_433_024, align: 4096, step_bytes: 2_086_600_000, reread: false, written: false },
+    Access { name: "routed experts (W25Q2 records)", run: 1_769_472, align: 65_536, step_bytes: 1_098_918_045, reread: false, written: false },
+    Access {
+        name: "routed experts (MXFP4-S2, shortest streamed run: the S2 bases)",
+        run: 768,
+        align: 256,
+        step_bytes: 1_989_722_125,
+        reread: false,
+        written: false,
+    },
+    Access { name: "router gate (RAW_BF16 [512, 3072])", run: 3_145_728, align: 4096, step_bytes: 88_080_384, reread: false, written: false },
+    Access { name: "head Q2 screen (codes, params)", run: 50_331_648, align: 4096, step_bytes: 251_658_240, reread: false, written: false },
+    Access { name: "head rescore tiles (INT4 T16, 16 rows)", run: 28_416, align: 28_416, step_bytes: 3 * 40 * 28_416, reread: false, written: false },
+    Access { name: "DSA KV rows (FP8, 528 B)", run: 528, align: 528, step_bytes: 28 * 2048 * 528, reread: false, written: true },
+    Access { name: "DSA index keys (132 B, scanned)", run: 5633 * 132, align: 4096, step_bytes: 10 * 5633 * 132, reread: false, written: true },
+    Access { name: "GDP recurrent state (one mixer)", run: 786_432, align: 4096, step_bytes: 25_165_824, reread: false, written: true },
+    Access { name: "embedding rows (BF16, 6,144 B)", run: 6144, align: 6144, step_bytes: 3 * 6144, reread: false, written: false },
+    Access { name: "activations (xa, xb, upd, lat_up, …)", run: 3 * 6144, align: 256, step_bytes: 3 * 6144, reread: true, written: true },
 ];
 
 #[cfg(test)]
@@ -304,9 +398,13 @@ mod tests {
         all
     }
 
+    fn access(run: u64, align: u64) -> Access {
+        Access { name: "", run, align, step_bytes: run, reread: false, written: false }
+    }
+
     #[test]
     fn over_fetch_is_exact_for_aligned_runs_and_counted_for_gathers() {
-        let a = |run, align| Access { name: "", run, align, step_bytes: 0, reread: false };
+        let a = access;
         // Aligned runs of whole blocks fetch nothing extra at any size.
         for p in Prefetch::ALL {
             assert_eq!(fetched_per_used(&a(28_416, 28_416), p), 1.0);
@@ -345,9 +443,108 @@ mod tests {
         for ((a, g), (p, e)) in DECODE_K2.iter().zip(&got).zip(want) {
             assert_eq!(*g, Hint { prefetch: p, evict: e }, "{}", a.name);
         }
+        assert_eq!(plan(&DECODE_K2, &r), got);
         // With evict-last allowed, re-read activations ask L2 to keep them.
         let keep = Rules { evict_last: true, ..r };
         assert_eq!(choose(&DECODE_K2[10], &keep).evict, Evict::Last);
+        assert_eq!(plan(&DECODE_K2, &keep)[..10], got[..10]);
+        assert_eq!(plan(&DECODE_K2, &keep)[10], choose(&DECODE_K2[10], &keep));
+    }
+
+    /// The mean over the starts, counted block by block over a whole period of them.
+    #[test]
+    fn over_fetch_is_what_the_touched_blocks_add_up_to() {
+        for run in [1, 2, 15, 16, 31, 32, 33, 63, 64, 100, 132, 255, 256, 257, 528, 768, 1000, 4097] {
+            for align in [1, 2, 3, 4, 8, 12, 16, 24, 32, 48, 64, 96, 100, 128, 132, 256, 300, 512, 528] {
+                let a = access(run, align);
+                for p in Prefetch::ALL {
+                    let g = p.bytes();
+                    let touched: u64 = (0..g).map(|i| (i * align + run - 1) / g - i * align / g + 1).sum();
+                    let mean = (touched * g) as f64 / (g * run) as f64;
+                    assert!((fetched_per_used(&a, p) - mean).abs() < 1e-12 * mean, "{run} bytes at multiples of {align}, {p:?}");
+                    assert!(extra(&a, p) > -1e-12, "a sector is in a block of any size");
+                }
+                // The largest size that is let through, whatever is.
+                for max_extra in [0.0, 0.01, 0.03, 0.1, 1.0, 1e9] {
+                    let got = choose(&a, &Rules { max_extra, ..Rules::default() }).prefetch;
+                    let fits = |p: &Prefetch| *p == Prefetch::None || extra(&a, *p) <= max_extra + 1e-12;
+                    assert_eq!(Some(got), Prefetch::ALL.into_iter().rev().find(fits));
+                }
+            }
+        }
+    }
+
+    /// No bytes at all used to give an infinite ratio and an extra that is no number, and a run near the end of the
+    /// address space one of nothing.
+    #[test]
+    fn a_run_of_any_length_has_a_ratio() {
+        for align in [0, 1, 3, 132, 1 << 63, u64::MAX] {
+            for p in Prefetch::ALL {
+                assert_eq!((fetched_per_used(&access(0, align), p), extra(&access(0, align), p)), (1.0, 0.0));
+                for run in [1 << 58, 1 << 60, u64::MAX - 255, u64::MAX] {
+                    let ratio = fetched_per_used(&access(run, align), p);
+                    assert!((1.0..1.0 + 1e-12).contains(&ratio), "{run} bytes at multiples of {align}, {p:?}: {ratio}");
+                }
+            }
+            assert_eq!(choose(&access(0, align), &Rules::default()), Hint::NONE);
+            assert_eq!(choose(&access(u64::MAX, align), &Rules::default()), Hint { prefetch: Prefetch::B256, evict: Evict::First });
+        }
+        // A start at any byte is what an alignment of nothing means.
+        assert_eq!(fetched_per_used(&access(100, 0), Prefetch::B64), fetched_per_used(&access(100, 1), Prefetch::B64));
+    }
+
+    #[test]
+    fn a_limit_that_is_no_number_allows_no_extra_traffic() {
+        for max_extra in [f64::NAN, -1.0, f64::NEG_INFINITY, 0.0] {
+            let r = Rules { max_extra, ..Rules::default() };
+            // Whole blocks add none, and a KV row adds some at every size.
+            assert_eq!(choose(&access(4096, 4096), &r).prefetch, Prefetch::B256);
+            assert_eq!(choose(&access(528, 528), &r).prefetch, Prefetch::None);
+        }
+        assert_eq!(choose(&access(1, 1), &Rules { max_extra: f64::INFINITY, ..Rules::default() }).prefetch, Prefetch::B256);
+    }
+
+    /// A 256-bit load at a multiple of 16 faults, and one that starts in the last bytes of a tensor reads what is behind it.
+    #[test]
+    fn a_load_is_no_wider_than_the_runs_are_aligned_and_long() {
+        assert_eq!(Width::ALL.map(Width::bytes), [4, 8, 16, 32]);
+        let [b32, b64, b128, b256] = Width::ALL.map(Some);
+        let of = |run, align| widest(&access(run, align));
+        assert_eq!([of(64, 32), of(64, 16), of(64, 8), of(64, 4), of(64, 2), of(64, 0)], [b256, b128, b64, b32, None, None]);
+        assert_eq!([of(64, 64), of(48, 64), of(40, 64), of(36, 64), of(34, 64), of(0, 64)], [b256, b128, b64, b32, None, b256]);
+        for a in &DECODE_K2 {
+            let want = match a.name.split(' ').nth(1) {
+                // 528 bytes are 33 loads of 16.
+                Some("KV") => b128,
+                // The last of 5,633 keys ends 4 bytes into a load of 8 or 16.
+                Some("index") => b32,
+                _ => b256,
+            };
+            assert_eq!(widest(a), want, "{}", a.name);
+        }
+    }
+
+    /// One tensor at a time, each of these would be kept, and together they are more than all of L2.
+    #[test]
+    fn what_is_to_stay_in_l2_fits_there_together() {
+        let r = Rules { evict_last: true, ..Rules::default() };
+        let mib = |n: u64| Access { step_bytes: n << 20, reread: true, written: true, ..access(4096, 4096) };
+        let evict = |step: &[Access]| plan(step, &r).into_iter().map(|h| h.evict).collect::<Vec<_>>();
+        let (last, normal, first) = (Evict::Last, Evict::Normal, Evict::First);
+        assert!([5, 6].into_iter().all(|n| choose(&mib(n), &r).evict == last) && choose(&mib(7), &r).evict == normal);
+        assert_eq!(evict(&[mib(5); 5]), [last, normal, normal, normal, normal]);
+        // The smallest first, wherever they are; to the last byte, and what is read once has no part in it.
+        let once = Access { reread: false, ..mib(5) };
+        assert_eq!(evict(&[mib(4), once, mib(3), mib(1), mib(2)]), [normal, first, last, last, last]);
+        assert_eq!(evict(&[mib(6), Access { step_bytes: 0, ..mib(0) }]), [last, last]);
+        assert_eq!(evict(&[mib(6), Access { step_bytes: 1, ..mib(0) }]), [normal, last]);
+        assert_eq!(evict(&[]), []);
+        // From 4 MiB on, what is read once leaves first.
+        let of = |step_bytes| choose(&Access { step_bytes, ..access(4096, 4096) }, &r).evict;
+        assert_eq!([of((4 << 20) - 1), of(4 << 20)], [normal, first]);
+        // Nothing that is kept is let go for the prefetch size, or the other way round.
+        let step = [mib(4), once, mib(3), Access { run: 528, align: 528, ..mib(2) }];
+        assert!(plan(&step, &r).iter().zip(&step).all(|(h, a)| h.prefetch == choose(a, &r).prefetch));
     }
 
     /// ADR-013 §8's blueprint, now a header of the kernels.
@@ -379,9 +576,7 @@ mod tests {
         for (name, hint, w, o) in HELPERS {
             let at = h.find(&format!(" {name}(")).unwrap_or_else(|| panic!("{name} missing"));
             let body = &h[at..at + h[at..].find("\n}\n").unwrap()];
-            // `volatile` is for the compiler before ptxas, which would move the asm otherwise.
-            let asm = if o == Order::Kept { "asm volatile" } else { "asm" };
-            let load = format!(" {asm}(\"{}\"", load_ptx(hint, w, o));
+            let load = format!(" {}(\"{}\"", o.asm_keyword(), load_ptx(hint, w, o));
             assert!(body.contains(&load), "{name}:{load}");
         }
         for e in [Evict::First, Evict::Last] {
@@ -394,6 +589,29 @@ mod tests {
             let c = choose(a, &Rules::default());
             assert!(HELPERS.iter().any(|(_, hint, ..)| *hint == c), "{}", a.name);
         }
+    }
+
+    /// Each access of the decode step has a 128-bit helper with its hint, and one that stays behind the wait if a kernel writes
+    /// the bytes. `_early` names what a kernel loads in front of the wait, and that is the same load.
+    #[test]
+    fn every_access_has_a_helper_that_the_compiler_leaves_where_it_has_to_be() {
+        let helpers = |r: &Rules| {
+            let with = |(a, h): (&Access, Hint)| HELPERS.iter().find(|x| (x.1, x.2, x.3) == (h, Width::B128, a.order())).map(|x| x.0);
+            DECODE_K2.iter().zip(plan(&DECODE_K2, r)).map(with).collect::<Vec<_>>()
+        };
+        let (stream, block, gather) = (Some("spk_ld_stream16"), Some("spk_ld_block16"), Some("spk_ld_gather16"));
+        let (state, activations) = (Some("spk_ld_stream16_early"), Some("spk_ld_block16_early"));
+        let want = [stream, stream, stream, stream, stream, block, gather, state, state, block, activations];
+        assert_eq!(helpers(&Rules::default()), want);
+        // `spk_ld_keep16` has the hint that activations get if evict-last is allowed. But it is a load for weights, so there is
+        // none for them: a second one of the same address, behind the wait, is what was read in front of it.
+        let mut keep = want;
+        keep[10] = None;
+        assert_eq!(helpers(&Rules { evict_last: true, ..Rules::default() }), keep);
+        // What K09 and K11 write, and what every kernel does.
+        let written: Vec<&str> = DECODE_K2.iter().filter(|a| a.written).map(|a| a.name.split(" (").next().unwrap()).collect();
+        assert_eq!(written, ["DSA KV rows", "DSA index keys", "GDP recurrent state", "activations"]);
+        assert_eq!(Order::ALL.map(Order::asm_keyword), ["asm", "asm volatile"]);
     }
 
     fn cuda_bin() -> Option<PathBuf> {
@@ -487,7 +705,8 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    /// The header compiles for sm_121a, and each helper keeps its hint in SASS.
+    /// The header compiles for sm_121a, each helper keeps its hint in SASS, and those that are [`Order::Kept`] stay on their side
+    /// of the wait.
     #[test]
     fn nvcc_compiles_the_blueprint_header() {
         let Some(bin) = cuda_bin() else {
@@ -496,7 +715,7 @@ mod tests {
         };
         let dir = scratch("cuh");
         let (src, cubin) = (dir.join("use.cu"), dir.join("use.cubin"));
-        // One kernel per helper.
+        // Two kernels per helper: one load, and the same address in front of a wait and behind it.
         let mut cu = format!("#include \"{}\"\n", blueprint().canonicalize().unwrap().display());
         for (name, h, w, _) in HELPERS {
             let policy = match (takes_policy(h, w), h.evict) {
@@ -504,17 +723,24 @@ mod tests {
                 (true, Evict::Last) => ", spk_l2_policy_evict_last()",
                 (true, _) => ", spk_l2_policy_evict_first()",
             };
-            cu += &format!(
-                "extern \"C\" __global__ void use_{name}(const uint8_t* w, void* out) {{ *(decltype({name}(w{policy}))*)out = {name}(w{policy}); }}\n"
-            );
+            let load = format!("{name}(w{policy})");
+            cu += &format!("extern \"C\" __global__ void use_{name}(const uint8_t* w, void* out) {{ *(decltype({load})*)out = {load}; }}\n");
+            cu += &format!("extern \"C\" __global__ void twice_{name}(const uint8_t* w, void* out) {{\n  auto* o = (decltype({load})*)out;\n");
+            cu += &format!("  o[0] = {load};\n  asm volatile(\"griddepcontrol.wait;\" ::: \"memory\");\n  o[1] = {load};\n}}\n");
         }
         std::fs::write(&src, cu).unwrap();
         let out = Command::new(bin.join("nvcc")).args(["-arch=sm_121a", "-cubin", "-O3", "-o"]).arg(&cubin).arg(&src).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let text = sass(&bin, &cubin);
         for (name, h, w, o) in HELPERS {
-            let body = text.split("Function : ").find(|f| f.starts_with(&format!("use_{name}\n"))).unwrap_or_else(|| panic!("{name}"));
+            let body =
+                |kernel: &str| text.split("Function : ").find(|f| f.starts_with(&format!("{kernel}_{name}\n"))).unwrap_or_else(|| panic!("{kernel}_{name}"));
             let load = format!(" {} ", ldg_name(h, w, o));
+            // Behind the wait only a load that is kept reads again. That is one load less for a weight, and stale for anything else.
+            let (before, behind) = body("twice").split_once("ACQBULK").unwrap();
+            let loads = [before, behind].map(|side| side.matches(&load).count());
+            assert_eq!(loads, [1, (o == Order::Kept) as usize], "{name}\n{before}ACQBULK{behind}");
+            let body = body("use");
             assert_eq!(body.matches(&load).count(), 1, "{name}:{load}\n{body}");
             for (e, word) in [(Evict::First, "0x120"), (Evict::Last, "0x140")] {
                 assert_eq!(policy_in(body, word), takes_policy(h, w) && h.evict == e, "{name}\n{body}");

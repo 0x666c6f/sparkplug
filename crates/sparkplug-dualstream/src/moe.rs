@@ -5,19 +5,26 @@
 //! | launch | reads | writes |
 //! |---|---|---|
 //! | K02, mixer read ‖ shortcut read | `streams`, `upd` | `streams`, `xa`, `xb` |
-//! | GDP: K03 `wqkv_gate`, K09, K03 `o_proj` | `xa`, state; ctl inputs | `gdp_u`, `gdp_o`, state, `upd`; `ctl.flags_out` (K09 `atomicOr` on a fault) |
-//! | DSA: K03 `qkv`, K11 append, K03 `wq_b`, K11 top-k, K12, K03 `o_proj` | `xa`, KV, index keys; ctl inputs | `qkv` … `attn`, KV, `upd` |
+//! | GDP: K03 `wqkv_gate`, K09, K03 `o_proj` | `xa`, state; ctl inputs and `ctl.commit_row` | `gdp_u`, `gdp_o`, `gdp_rec`, state, `upd`; `ctl.flags_out` (K09 `atomicOr` on a fault) |
+//! | DSA: K03 `qkv`, K11 append, K03 `wq_b`, K11 top-k, K12, K03 `o_proj` | `xa`, KV, index keys; ctl inputs | `qkv` … `attn`, KV, index keys, `upd`; scratch: `idx_scores` (both K11), `attn_parts` (K12) |
 //! | K02, FFN read | `streams`, `upd` | `streams`, `xa` |
-//! | K05 `k_router_gate` | `xb` | `router_logits` |
-//! | K05 `k_router_select` | `router_logits`; ctl inputs | `route_ids`, `route_w`, `groups`; `ctl.active_routes` (`atomicAdd`) |
+//! | K05 `k_router_gate` | `xb` | `router_logits`; of more than 8 rows in a batch, the counters in `groups` |
+//! | K05 `k_router_select` | `router_logits` | `route_ids`, `route_w`, `groups`; `ctl.active_routes` (`atomicAdd`) |
 //! | K03 `latent_down` | `xb` | `lat_a` |
-//! | K06 W1, K06 W2 (without PDL for more than one row: `spk_launch_alone`) | `lat_a`, `groups` → `moe_h` | `moe_h`, `moe_y` |
-//! | K06 `k_expert_reduce` (slot sum, latent norm) | `moe_y`, `groups` | `lat_out` |
+//! | K06 W1 (without PDL for more than one row, as W2: `spk_launch_alone`) | `lat_a`, `groups` | `moe_h`; `moe_y`, a mark in each slot |
+//! | K06 W2 | `moe_h`, `groups` | `moe_y`, the slots that have a route |
+//! | K06 `k_expert_reduce` (slot sum, latent norm) | `moe_y` | `lat_out`; `moe_y`, zeros in the slots still marked |
 //! | K03 `latent_up` | `lat_out` | `lat_up` |
 //! | K03 `shared_w1` | `xa` | `shared_h` |
 //! | K03 `shared_w2`, epilogue `+ lat_up` | `shared_h`, `lat_up` | `upd` |
 //! | the same in a dual-stream step: no sum, f32 | `shared_h` | `shared_y` |
 //! | K02 behind such a block | `streams`, `shared_y`, `lat_up` | `streams`, `xa`, `xb` |
+//! | K02 behind the last block ([`trunk`]) | `streams`, `upd` or `shared_y`, `lat_up` | `streams`, `fin` |
+//!
+//! K09, K11 and K12 also read the slot records. The weights are in no range: no kernel writes one.
+//!
+//! A step may be of several slots ([`Dims::entries`]), each with rows, state and a control block of its own. K05 and K09 then
+//! find an entry's words in the entry's block.
 //!
 //! The routed path (K05 … `latent_up`) reads only `xb`, which the block's first K02 writes, so it
 //! can run beside the mixer and the shared expert. What has to wait for it is whoever adds the two
@@ -29,7 +36,8 @@
 //! the mistakes that neither may have.
 //!
 //! hybrid.rs does not take this model's word for it. It has its own launches checked, by the same
-//! validator, before it forks (`sparkplug_core::backend::lanes`).
+//! validator, before it forks (`sparkplug_core::backend::lanes`). `tests/gate.rs` holds the model to the table of that
+//! gate, launch by launch.
 //!
 //! The launches are the device kernels CUDA_KERNELS.md §4.1 counts (a GDP block with a latent MoE
 //! is 14, a DSA block 17); L4 fuses the gate with `latent_down` (a two-job launch) and the reduce
@@ -37,8 +45,11 @@
 //! `bytes ÷ 225 GB/s + 2.5 µs`, with the stored sizes of recipe `w25-int4-mxfp8` (WEIGHT_FORMAT.md)
 //! and the expert occupancy model.
 use crate::ir::{Node, NodeId, Program, Range, ResId, StreamId, ORIGIN};
-use sparkplug_core::backend::SpkStepCtl;
+use crate::validate::TimeModel;
+use sparkplug_core::arch::WindowLimits;
+use sparkplug_core::backend::{smqa_parts_floats, SpkSlotView, SpkStepCtl, SPK_MAX_ENTRIES, SPK_STEP_ROWS};
 use sparkplug_core::geometry::{index_key_bytes, kv_row_bytes, GdpGeom, GroupsLayout};
+use std::fmt;
 use std::mem::offset_of;
 
 /// Bytes ÷ this, plus [`LAUNCH_US`], is a launch's time alone (the step model).
@@ -46,6 +57,9 @@ pub const PRACTICAL_GB_S: f64 = 225.0;
 pub const LAUNCH_US: f64 = 2.5;
 /// Measured streaming bandwidth (M1): the floor of any overlap.
 pub const MEASURED_GB_S: f64 = 233.0;
+/// The time model of ADR-013 §3.3. An event edge costs half the M1 eager fork/join pair (5.5 µs) `[MEASURED, eager]`, a
+/// lost PDL edge a launch gap `[ESTIMATE]`.
+pub const GB10: TimeModel = TimeModel { gb_s: MEASURED_GB_S, edge_us: 2.75, pdl_us: LAUNCH_US };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mixer {
@@ -123,8 +137,10 @@ pub struct Bytes {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Dims {
-    /// Rows of the pass (`K + 1` in a decode step).
+    /// Rows of the pass, those of every entry together.
     pub rows: u32,
+    /// Slots in the step, with a window of as many rows each (`K + 1` in a decode step).
+    pub entries: u32,
     pub d_model: u32,
     pub experts: u32,
     pub top_k: u32,
@@ -147,6 +163,7 @@ impl Dims {
     pub fn nemochonk_nano(rows: u32) -> Dims {
         Dims {
             rows,
+            entries: 1,
             d_model: 3072,
             experts: 512,
             top_k: 10,
@@ -178,9 +195,65 @@ impl Dims {
         }
     }
 
+    /// Whether a decode step of `mixers` can have these dimensions. Those of a mixer that is not among them may be
+    /// zero.
+    ///
+    /// Entries, windows and rows are bounded as in the engine, experts and routes as in K05. The other bounds lie far
+    /// above any model, and below them no size that is computed here overflows.
+    pub fn check(&self, mixers: &[Mixer]) -> Result<(), BadDims> {
+        let Dims { rows, entries, d_model, experts, top_k, latent, hidden, gdp, attn_heads, head_dim, idx_heads, idx_dim, idx_topk, context, .. } = *self;
+        let b = &self.bytes;
+        let mixer_bytes = [b.gdp_wqkv, b.gdp_small, b.gdp_o, b.dsa_qkv, b.dsa_wk, b.dsa_wq_b, b.dsa_o];
+        let moe_bytes = [b.gate, b.latent_down, b.latent_up, b.shared_w1, b.shared_w2, b.expert_record];
+        let most_bytes = mixer_bytes.into_iter().chain(moe_bytes).fold(0, u64::max);
+        let (g, a) = (mixers.contains(&Mixer::Gdp) as u32, mixers.contains(&Mixer::Dsa) as u32);
+        const WIDTH: u32 = 1 << 15;
+        const COUNT: u32 = 1 << 7;
+        const POSITIONS: u32 = 1 << 24;
+        #[rustfmt::skip]
+        let bounds = [
+            // What, how many, the fewest and the most.
+            ("entries", entries, 1, SPK_MAX_ENTRIES),
+            ("rows", rows, 1, SPK_STEP_ROWS),
+            ("rows of an entry", rows.div_ceil(entries.max(1)), 1, WindowLimits::MAX_ROWS),
+            ("d_model", d_model, 1, WIDTH),
+            ("experts", experts, 1, 1024),
+            ("top_k", top_k, 1, experts.min(32)),
+            ("latent", latent, 1, WIDTH),
+            ("hidden", hidden, 1, WIDTH),
+            ("gdp.heads", gdp.heads, g, COUNT),
+            ("gdp.key_dim", gdp.key_dim, g, WIDTH),
+            ("gdp.value_dim", gdp.value_dim, g, WIDTH),
+            ("gdp.householder", gdp.householder, g, COUNT),
+            ("attn_heads", attn_heads, a, COUNT),
+            ("head_dim", head_dim, a, WIDTH),
+            ("idx_heads", idx_heads, a, COUNT),
+            ("idx_dim", idx_dim, a, WIDTH),
+            ("idx_topk", idx_topk, a, POSITIONS),
+            ("context", context, a, POSITIONS),
+        ]
+        .map(|(what, is, least, most)| (what, is as u64, least as u64, most as u64));
+        for (what, is, least, most) in bounds.into_iter().chain([("bytes", most_bytes, 0, 1 << 48)]) {
+            if !(least..=most).contains(&is) {
+                return Err(BadDims::Outside { what, is, least, most });
+            }
+        }
+        if rows % entries != 0 {
+            return Err(BadDims::Uneven { rows, entries });
+        }
+        let (most, per_row) = self.occupancy;
+        if !(most > 0.0 && most.is_finite() && per_row > 0.0 && per_row.is_finite()) {
+            return Err(BadDims::Occupancy(most, per_row));
+        }
+        Ok(())
+    }
+
+    /// The different experts that the routes of all rows go to: what the occupancy model says, but no more than there
+    /// are routes, or experts.
     pub fn distinct_experts(&self) -> f64 {
         let (a, b) = self.occupancy;
-        a * (1.0 - (-b * self.rows as f64 / a).exp())
+        let routes = self.rows as f64 * self.top_k as f64;
+        (a * (1.0 - (-b * self.rows as f64 / a).exp())).min(routes).min(self.experts as f64)
     }
 
     /// The experts' bytes of one block.
@@ -188,13 +261,36 @@ impl Dims {
         (self.distinct_experts() * self.bytes.expert_record as f64).round() as u64
     }
 
-    /// K09's bytes: its small weights, and the recurrent state read once and written per row.
+    /// K09's bytes: its small weights, and the recurrent state read once an entry and written per row.
     pub fn gdp_scan_bytes(&self) -> u64 {
-        self.bytes.gdp_small + (self.rows as u64 + 1) * self.gdp.recurrent_bytes()
+        self.bytes.gdp_small + (self.rows as u64 + self.entries as u64) * self.gdp.recurrent_bytes()
     }
 }
 
-/// Byte ranges of `SpkStepCtl` (512 B) the block's kernels touch.
+/// Why no decode step has the [`Dims`] it was asked for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BadDims {
+    /// `what` is not in `least..=most`.
+    Outside { what: &'static str, is: u64, least: u64, most: u64 },
+    /// The entries cannot have the same number of rows each.
+    Uneven { rows: u32, entries: u32 },
+    /// The numbers of the occupancy model are not both above zero and finite, and no number of experts comes out.
+    Occupancy(f64, f64),
+}
+
+impl fmt::Display for BadDims {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            BadDims::Outside { what, is, least, most } => write!(f, "{what}: {is}, outside {least} to {most}"),
+            BadDims::Uneven { rows, entries } => write!(f, "{rows} rows are not the same number for each of {entries} entries"),
+            BadDims::Occupancy(most, per_row) => write!(f, "an occupancy of ({most}, {per_row}) gives no number of experts"),
+        }
+    }
+}
+
+impl std::error::Error for BadDims {}
+
+/// Byte ranges of `SpkStepCtl` (512 B, one for each entry) the block's kernels touch.
 pub mod ctl {
     use super::*;
     /// What the host writes before a step and every kernel may read: `request_seed` … `pad0`.
@@ -203,6 +299,8 @@ pub mod ctl {
     pub const ACTIVE_ROUTES: (u64, u64) = field(offset_of!(SpkStepCtl, active_routes));
     /// K09, K13 and the L1 screen `atomicOr` a fault bit.
     pub const FLAGS_OUT: (u64, u64) = field(offset_of!(SpkStepCtl, flags_out));
+    /// The row that the step before committed (K14): K09 goes back to that row's state.
+    pub const COMMIT_ROW: (u64, u64) = field(offset_of!(SpkStepCtl, commit_row));
     const fn field(at: usize) -> (u64, u64) {
         (at as u64, at as u64 + 4)
     }
@@ -225,6 +323,10 @@ pub struct Bufs {
     pub q_idx: ResId,
     pub sel: ResId,
     pub attn: ResId,
+    /// Scratch of K11: the indexer's projection in the append, a score for each position in the top-k.
+    pub idx_scores: ResId,
+    /// Scratch of K12, for the rows that it splits over several blocks.
+    pub attn_parts: ResId,
     pub kv: ResId,
     pub index_keys: ResId,
     pub router_logits: ResId,
@@ -238,14 +340,25 @@ pub struct Bufs {
     pub lat_up: ResId,
     pub shared_h: ResId,
     pub shared_y: ResId,
+    /// What the head reads: the final norm of the last block's streams.
+    pub fin: ResId,
+    /// The control block of each entry.
     pub ctl: ResId,
+    /// The slot record of each entry. The state it points to is `gdp_state`, `kv` and `index_keys`.
+    pub slots: ResId,
 }
 
 impl Bufs {
+    /// The buffers for `d`, which has passed [`Dims::check`].
     fn new(p: &mut Program, d: &Dims) -> Bufs {
-        let m = d.rows.max(1) as u64;
+        /// Rows of `idx_scores` (hybrid.rs).
+        const SCORE_ROWS: u64 = 256;
+        let m = d.rows as u64;
         let (dm, k, bf16, f32b) = (d.d_model as u64, d.top_k as u64, 2u64, 4u64);
         let g = d.gdp;
+        // Every entry's window behind the positions it has: a row of KV and of index keys for each.
+        let (entries, positions) = (d.entries as u64, d.context as u64 + (d.rows / d.entries) as u64);
+        let parts = smqa_parts_floats(d.rows.max(WindowLimits::MAX_ROWS), d.idx_topk.div_ceil(32), d.attn_heads, d.head_dim);
         Bufs {
             streams: p.resource("streams", m * 3 * dm * bf16),
             xa: p.resource("xa", m * dm * bf16),
@@ -254,19 +367,21 @@ impl Bufs {
             gdp_u: p.resource("gdp_u", m * (g.conv_channels() + g.o_dim()) as u64 * bf16),
             gdp_o: p.resource("gdp_o", m * g.o_dim() as u64 * bf16),
             gdp_rec: p.resource("gdp_rec", m * g.record_bytes()),
-            gdp_state: p.resource("gdp state ring", (m + 1) * g.state_bytes()),
+            gdp_state: p.resource("gdp state rings", (m + entries) * g.state_bytes()),
             qkv: p.resource("qkv", m * ((d.attn_heads + 2) * d.head_dim) as u64 * bf16),
             x_ln: p.resource("x_ln", m * dm * bf16),
             head_w: p.resource("head_w", m * d.idx_heads as u64 * f32b),
             q_idx: p.resource("q_idx", m * (d.idx_heads * d.idx_dim) as u64 * bf16),
             sel: p.resource("sel", m * d.idx_topk as u64 * 4),
             attn: p.resource("attn", m * (d.attn_heads * d.head_dim) as u64 * bf16),
-            kv: p.resource("kv rows", (d.context as u64 + m) * kv_row_bytes(d.head_dim) as u64),
-            index_keys: p.resource("index keys", (d.context as u64 + m) * index_key_bytes(d.idx_dim) as u64),
+            idx_scores: p.resource("idx_scores", SCORE_ROWS * positions * f32b),
+            attn_parts: p.resource("attn_parts", parts * f32b),
+            kv: p.resource("kv rows", entries * positions * kv_row_bytes(d.head_dim) as u64),
+            index_keys: p.resource("index keys", entries * positions * index_key_bytes(d.idx_dim) as u64),
             router_logits: p.resource("router_logits", m * d.experts as u64 * f32b),
             route_ids: p.resource("route_ids", m * k * 4),
             route_w: p.resource("route_w", m * k * 4),
-            groups: p.resource("groups", GroupsLayout::new(d.experts, m as u32, d.top_k).bytes()),
+            groups: p.resource("groups", GroupsLayout::new(d.experts, d.rows, d.top_k).bytes()),
             lat_a: p.resource("lat_a", m * d.latent as u64 * bf16),
             moe_h: p.resource("moe_h", m * k * d.hidden as u64 * 2),
             moe_y: p.resource("moe_y", m * k * d.latent as u64 * f32b),
@@ -274,7 +389,9 @@ impl Bufs {
             lat_up: p.resource("lat_up", m * dm * bf16),
             shared_h: p.resource("shared_h", m * d.hidden as u64 * bf16),
             shared_y: p.resource("shared_y", m * dm * f32b),
-            ctl: p.resource("ctl", SpkStepCtl::BYTES as u64),
+            fin: p.resource("fin", m * dm * bf16),
+            ctl: p.resource("ctl", entries * SpkStepCtl::BYTES as u64),
+            slots: p.resource("slots", entries * SpkSlotView::BYTES as u64),
         }
     }
 }
@@ -317,36 +434,46 @@ pub struct Blocks {
     pub blocks: Vec<BlockLaunches>,
     /// The side stream, when split.
     pub side: Option<StreamId>,
+    /// The K02 behind the last block, in a [`trunk`].
+    pub readout: Option<NodeId>,
 }
 
 fn timed(n: Node, bytes: u64) -> Node {
     n.cost(bytes, bytes as f64 / (PRACTICAL_GB_S * 1e3) + LAUNCH_US)
 }
 
-fn ctl_range(p: &Program, b: &Bufs, (start, end): (u64, u64)) -> Range {
-    p.range(b.ctl, start, end - start)
+/// Bytes of the control block, in that of each entry.
+fn ctl_ranges(p: &Program, b: &Bufs, (start, end): (u64, u64)) -> Vec<Range> {
+    let block = SpkStepCtl::BYTES as u64;
+    (0..p.resources[b.ctl].bytes / block).map(|e| p.range(b.ctl, e * block + start, end - start)).collect()
 }
 
 fn mixer(p: &mut Program, d: &Dims, b: &Bufs, m: Mixer) {
-    let inputs = ctl_range(p, b, ctl::INPUTS);
+    // What leads a kernel to the state of an entry.
+    let entries = |n: Node| ctl_ranges(p, b, ctl::INPUTS).into_iter().fold(n, Node::reads).reads(p.all(b.slots));
     match m {
         Mixer::Gdp => {
+            let scan = entries(Node::new("gdp scan", "K09")).reads(p.all(b.gdp_u)).reads(p.all(b.xa)).updates(p.all(b.gdp_state));
+            let scan = ctl_ranges(p, b, ctl::COMMIT_ROW).into_iter().fold(scan, Node::reads);
+            let scan = ctl_ranges(p, b, ctl::FLAGS_OUT).into_iter().fold(scan, Node::updates);
+            let scan = scan.writes(p.all(b.gdp_o)).writes(p.all(b.gdp_rec));
             p.launch(ORIGIN, timed(Node::new("gdp.wqkv_gate", "K03").reads(p.all(b.xa)).writes(p.all(b.gdp_u)), d.bytes.gdp_wqkv));
-            let scan = Node::new("gdp scan", "K09").reads(p.all(b.gdp_u)).reads(p.all(b.xa)).reads(inputs).updates(p.all(b.gdp_state));
-            let scan = scan.writes(p.all(b.gdp_o)).writes(p.all(b.gdp_rec)).updates(ctl_range(p, b, ctl::FLAGS_OUT));
             p.launch(ORIGIN, timed(scan, d.gdp_scan_bytes()));
             p.launch(ORIGIN, timed(Node::new("gdp.o_proj", "K03").reads(p.all(b.gdp_o)).writes(p.all(b.upd)), d.bytes.gdp_o));
         }
         Mixer::Dsa => {
-            let rows = d.rows as u64;
+            let append = entries(Node::new("dsa append", "K11")).reads(p.all(b.qkv)).reads(p.all(b.xa)).writes(p.all(b.kv)).writes(p.all(b.index_keys));
+            let append = append.writes(p.all(b.head_w)).writes(p.all(b.x_ln)).writes(p.all(b.idx_scores));
+            let topk = entries(Node::new("dsa top-k", "K11")).reads(p.all(b.q_idx)).reads(p.all(b.head_w)).reads(p.all(b.index_keys));
+            let topk = topk.writes(p.all(b.sel)).writes(p.all(b.idx_scores));
+            let attend = entries(Node::new("dsa attend", "K12")).reads(p.all(b.qkv)).reads(p.all(b.kv)).reads(p.all(b.sel));
+            let attend = attend.writes(p.all(b.attn)).writes(p.all(b.attn_parts));
             p.launch(ORIGIN, timed(Node::new("dsa.qkv_proj", "K03").reads(p.all(b.xa)).writes(p.all(b.qkv)), d.bytes.dsa_qkv));
-            let append = Node::new("dsa append", "K11").reads(p.all(b.qkv)).reads(p.all(b.xa)).reads(inputs).writes(p.all(b.kv)).writes(p.all(b.index_keys));
-            p.launch(ORIGIN, timed(append.writes(p.all(b.head_w)).writes(p.all(b.x_ln)), d.bytes.dsa_wk));
+            p.launch(ORIGIN, timed(append, d.bytes.dsa_wk));
             p.launch(ORIGIN, timed(Node::new("dsa.indexer.wq_b", "K03").reads(p.all(b.x_ln)).writes(p.all(b.q_idx)), d.bytes.dsa_wq_b));
-            let topk = Node::new("dsa top-k", "K11").reads(p.all(b.q_idx)).reads(p.all(b.head_w)).reads(p.all(b.index_keys)).reads(inputs).writes(p.all(b.sel));
-            p.launch(ORIGIN, timed(topk, d.context as u64 * index_key_bytes(d.idx_dim) as u64));
-            let attend = Node::new("dsa attend", "K12").reads(p.all(b.qkv)).reads(p.all(b.kv)).reads(p.all(b.sel)).reads(inputs).writes(p.all(b.attn));
-            p.launch(ORIGIN, timed(attend, rows * d.idx_topk as u64 * kv_row_bytes(d.head_dim) as u64));
+            // Each entry has keys of its own to scan.
+            p.launch(ORIGIN, timed(topk, d.entries as u64 * d.context as u64 * index_key_bytes(d.idx_dim) as u64));
+            p.launch(ORIGIN, timed(attend, d.rows as u64 * d.idx_topk as u64 * kv_row_bytes(d.head_dim) as u64));
             p.launch(ORIGIN, timed(Node::new("dsa.o_proj", "K03").reads(p.all(b.attn)).writes(p.all(b.upd)), d.bytes.dsa_o));
         }
     }
@@ -355,19 +482,23 @@ fn mixer(p: &mut Program, d: &Dims, b: &Bufs, m: Mixer) {
 /// K05 … `latent_up` on stream `s`, reading `x`.
 fn routed(p: &mut Program, s: StreamId, d: &Dims, b: &Bufs, x: ResId, l4: bool) -> Routed {
     let gate = Node::new("router gate", "K05").reads(p.all(x)).writes(p.all(b.router_logits));
+    let gate = if d.rows > 8 { gate.writes(p.all(b.groups)) } else { gate };
     let down = Node::new("moe.latent_down", "K03").reads(p.all(x)).writes(p.all(b.lat_a));
-    let select =
-        Node::new("router select", "K05").reads(p.all(b.router_logits)).reads(ctl_range(p, b, ctl::INPUTS)).updates(ctl_range(p, b, ctl::ACTIVE_ROUTES));
-    let select = select.writes(p.all(b.route_ids)).writes(p.all(b.route_w)).writes(p.all(b.groups));
+    let select = ctl_ranges(p, b, ctl::ACTIVE_ROUTES).into_iter().fold(Node::new("router select", "K05"), Node::updates);
+    let select = select.reads(p.all(b.router_logits)).writes(p.all(b.route_ids)).writes(p.all(b.route_w)).writes(p.all(b.groups));
     // W1 and W2 each stream half of every record; a window of several rows launches them alone.
     let alone = |n: Node| if d.rows > 1 { n.no_pdl() } else { n };
-    let w1 = alone(Node::new("experts W1", "K06").reads(p.all(b.lat_a)).reads(p.all(b.groups)).writes(p.all(b.moe_h)));
-    let w2 = alone(Node::new("experts W2", "K06").reads(p.all(b.moe_h)).reads(p.all(b.groups)).writes(p.all(b.moe_y)));
-    let reduce = Node::new("experts reduce + latent norm", "K06").reads(p.all(b.moe_y)).reads(p.all(b.groups)).writes(p.all(b.lat_out));
+    let w1 = alone(Node::new("experts W1", "K06").reads(p.all(b.lat_a)).reads(p.all(b.groups)).writes(p.all(b.moe_h)).writes(p.all(b.moe_y)));
+    // Which slots have a route is not known here. What W2 leaves of `moe_y`, the marks of W1, the reduction finds.
+    let w2 = alone(Node::new("experts W2", "K06").reads(p.all(b.moe_h)).reads(p.all(b.groups)).updates(p.all(b.moe_y)));
+    let reduce = Node::new("experts reduce + latent norm", "K06").updates(p.all(b.moe_y)).writes(p.all(b.lat_out));
     let up = Node::new("moe.latent_up", "K03").reads(p.all(b.lat_out)).writes(p.all(b.lat_up));
     let (half, rest) = (d.expert_bytes() / 2, d.expert_bytes() - d.expert_bytes() / 2);
-    let merge =
-        |name: &str, a: Node, b: Node| Node { name: name.into(), family: "L4", reads: [a.reads, b.reads].concat(), writes: [a.writes, b.writes].concat(), ..a };
+    // One launch for two: what the second reads of the first's is no longer read from before the launch.
+    let merge = |name: &str, a: Node, mut b: Node| {
+        b.reads.retain(|r| !a.reads.contains(r) && !a.writes.contains(r));
+        Node { name: name.into(), family: "L4", reads: [a.reads, b.reads].concat(), writes: [a.writes, b.writes].concat(), ..a }
+    };
     let (router, select, latent_down) = if l4 {
         let r = p.launch(s, timed(merge("router gate ‖ latent_down", gate, down), d.bytes.gate + d.bytes.latent_down));
         (r, p.launch(s, timed(select, 0)), r)
@@ -394,19 +525,43 @@ fn launches(mixer_read: NodeId, ffn_read: NodeId, r: Routed, shared_w1: NodeId, 
 }
 
 /// `mixers.len()` consecutive MoE blocks: on the origin alone in hybrid.rs's order (`split` none),
-/// or with each block's routed path on one side stream.
+/// or with each block's routed path on one side stream. Where the next K02 adds a block's halves ([`Sum::NextK02`]), those
+/// of the last block are left as they are: it is a [`trunk`] that has a K02 behind it.
+///
+/// # Panics
+/// With the reason, for dimensions that [`try_blocks`] refuses.
 pub fn blocks(d: &Dims, mixers: &[Mixer], split: Option<Split>) -> Blocks {
+    try_blocks(d, mixers, split).unwrap_or_else(|why| panic!("no blocks: {why}"))
+}
+
+/// [`blocks`], for dimensions that may be wrong.
+pub fn try_blocks(d: &Dims, mixers: &[Mixer], split: Option<Split>) -> Result<Blocks, BadDims> {
+    d.check(mixers)?;
+    Ok(emit(d, mixers, split, false))
+}
+
+/// The blocks, and the K02 that reads the streams behind them for the head: what hybrid.rs launches from the embedding to
+/// the head, of a trunk in which every block has experts.
+pub fn trunk(d: &Dims, mixers: &[Mixer], split: Option<Split>) -> Result<Blocks, BadDims> {
+    d.check(mixers)?;
+    Ok(emit(d, mixers, split, true))
+}
+
+fn emit(d: &Dims, mixers: &[Mixer], split: Option<Split>, readout: bool) -> Blocks {
     let mut p = Program::new();
     let b = Bufs::new(&mut p, d);
     let side = split.map(|_| p.stream());
     let sum = split.map_or(Sum::SharedW2, |s| s.sum);
     let mut out = vec![];
-    // K02: what the sublayer before it computed goes into `streams`, and `xa` (and `xb`) are read off them.
-    let k02 = |p: &mut Program, name: &str, update: &[ResId], shortcut: bool| {
-        let n = Node::new(name, "K02").updates(p.all(b.streams)).writes(p.all(b.xa));
-        let n = update.iter().fold(n, |n, u| n.reads(p.all(*u)));
-        p.launch(ORIGIN, timed(if shortcut { n.writes(p.all(b.xb)) } else { n }, 0))
+    // K02: what the sublayer before it computed goes into `streams`, and the inputs of the next are read off them.
+    let k02 = |p: &mut Program, name: &str, update: &[ResId], out: &[ResId]| {
+        let n = update.iter().fold(Node::new(name, "K02").updates(p.all(b.streams)), |n, &u| n.reads(p.all(u)));
+        let n = out.iter().fold(n, |n, &x| n.writes(p.all(x)));
+        p.launch(ORIGIN, timed(n, 0))
     };
+    let halves = [b.shared_y, b.lat_up];
+    // What the block before block `i` left for its K02.
+    let before = |i: usize| if i > 0 && sum == Sum::NextK02 { &halves[..] } else { std::slice::from_ref(&b.upd) };
     let shared_w1 = |p: &mut Program| {
         let n = Node::new("moe.shared.w1", "K03").reads(p.all(b.xa)).writes(p.all(b.shared_h));
         p.launch(ORIGIN, timed(n, d.bytes.shared_w1))
@@ -419,9 +574,7 @@ pub fn blocks(d: &Dims, mixers: &[Mixer], split: Option<Split>) -> Blocks {
         p.launch(ORIGIN, timed(n, d.bytes.shared_w2))
     };
     for (i, &m) in mixers.iter().enumerate() {
-        let halves = [b.shared_y, b.lat_up];
-        let before: &[ResId] = if i > 0 && sum == Sum::NextK02 { &halves } else { &[b.upd] };
-        let mixer_read = k02(&mut p, "mixer read ‖ shortcut read", before, true);
+        let mixer_read = k02(&mut p, "mixer read ‖ shortcut read", before(i), &[b.xa, b.xb]);
         let launches = match (split, side) {
             (Some(sp), Some(s)) => {
                 if sp.fork {
@@ -433,7 +586,7 @@ pub fn blocks(d: &Dims, mixers: &[Mixer], split: Option<Split>) -> Blocks {
                 };
                 let r = routed(&mut p, s, d, &b, x, sp.l4);
                 mixer(&mut p, d, &b, m);
-                let ffn_read = k02(&mut p, "ffn read", &[b.upd], false);
+                let ffn_read = k02(&mut p, "ffn read", &[b.upd], &[b.xa]);
                 let w1 = shared_w1(&mut p);
                 if sp.join == Join::BeforeSharedW2 {
                     p.edge(s, ORIGIN);
@@ -446,7 +599,7 @@ pub fn blocks(d: &Dims, mixers: &[Mixer], split: Option<Split>) -> Blocks {
             }
             _ => {
                 mixer(&mut p, d, &b, m);
-                let ffn_read = k02(&mut p, "ffn read", &[b.upd], false);
+                let ffn_read = k02(&mut p, "ffn read", &[b.upd], &[b.xa]);
                 let r = routed(&mut p, ORIGIN, d, &b, b.xb, false);
                 let w1 = shared_w1(&mut p);
                 launches(mixer_read, ffn_read, r, w1, shared_w2(&mut p))
@@ -454,13 +607,17 @@ pub fn blocks(d: &Dims, mixers: &[Mixer], split: Option<Split>) -> Blocks {
         };
         out.push(launches);
     }
-    Blocks { program: p, bufs: b, blocks: out, side }
+    let readout = readout.then(|| k02(&mut p, "readout", before(mixers.len()), &[b.fin]));
+    Blocks { program: p, bufs: b, blocks: out, side, readout }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::validate::{estimate, validate, HazardKind, TimeModel, Violation, Warning};
+    use crate::flow::{sources, Source};
+    use crate::ir::Op;
+    use crate::schedule::schedule;
+    use crate::validate::{check, estimate, validate, HazardKind, Rejected, Violation, Warning};
 
     const BOTH: [Mixer; 3] = [Mixer::Gdp, Mixer::Dsa, Mixer::Gdp];
 
@@ -500,8 +657,10 @@ mod tests {
                 }
             }
             assert_eq!(r.warnings.len(), after_a_wait);
-            // L4 takes two launches per block off the side stream.
+            // L4 takes two launches per block off the side stream, and no bytes.
             assert_eq!(two.program.nodes.len(), one.program.nodes.len() - if l4 { 2 * BOTH.len() } else { 0 });
+            let bytes = |b: &Blocks| b.program.nodes.iter().map(|n| n.bytes).sum::<u64>();
+            assert_eq!(bytes(&two), bytes(&one));
         }
     }
 
@@ -569,9 +728,7 @@ mod tests {
     fn at_k2_overlap_gains_at_most_what_the_bandwidth_floor_leaves() {
         let d = Dims::nemochonk_nano(3);
         assert!((d.distinct_experts() - 22.18).abs() < 0.01);
-        // Event edges at half the M1 eager fork/join pair (5.5 µs) [MEASURED, eager]; a PDL edge lost
-        // costs a launch gap [ESTIMATE].
-        let m = TimeModel { gb_s: MEASURED_GB_S, edge_us: 2.75, pdl_us: LAUNCH_US };
+        let m = GB10;
         // (mixer, bytes, one stream µs, floor µs) — the 20 GDP and 8 DSA MoE blocks — and the longest path (µs)
         // when shared_w2 adds, then when the next K02 does.
         let pins = [(Mixer::Gdp, 101_141_729u64, 484.519, 434.085, [275.370, 256.979]), (Mixer::Dsa, 95_802_725, 468.290, 411.170, [275.370, 240.751])];
@@ -604,5 +761,350 @@ mod tests {
         }
         // At most 1.47 ms of the 19.31 ms K = 2 design step [ROOFLINE].
         assert!((step_gain / 1e3 - 1.466).abs() < 1e-3, "{step_gain}");
+    }
+
+    /// The table at the head of this file, launch by launch in the order of issue: what each reads, then what it writes.
+    #[test]
+    fn each_launch_touches_what_the_table_says() {
+        #[rustfmt::skip]
+        let table = [
+            ("mixer read ‖ shortcut read", "streams, upd", "streams, xa, xb"),
+            ("router gate", "xb", "router_logits"),
+            ("router select", "ctl[376..380], router_logits", "ctl[376..380], route_ids, route_w, groups"),
+            ("moe.latent_down", "xb", "lat_a"),
+            ("experts W1", "lat_a, groups", "moe_h, moe_y"),
+            ("experts W2", "moe_h, groups, moe_y", "moe_y"),
+            ("experts reduce + latent norm", "moe_y", "moe_y, lat_out"),
+            ("moe.latent_up", "lat_out", "lat_up"),
+            ("gdp.wqkv_gate", "xa", "gdp_u"),
+            ("gdp scan", "ctl[0..256], slots, gdp_u, xa, gdp state rings, ctl[328..332], ctl[332..336]", "gdp state rings, ctl[332..336], gdp_o, gdp_rec"),
+            ("gdp.o_proj", "gdp_o", "upd"),
+            ("ffn read", "streams, upd", "streams, xa"),
+            ("moe.shared.w1", "xa", "shared_h"),
+            ("moe.shared.w2", "shared_h", "shared_y"),
+            ("mixer read ‖ shortcut read", "streams, shared_y, lat_up", "streams, xa, xb"),
+            ("dsa.qkv_proj", "xa", "qkv"),
+            ("dsa append", "ctl[0..256], slots, qkv, xa", "kv rows, index keys, head_w, x_ln, idx_scores"),
+            ("dsa.indexer.wq_b", "x_ln", "q_idx"),
+            ("dsa top-k", "ctl[0..256], slots, q_idx, head_w, index keys", "sel, idx_scores"),
+            ("dsa attend", "ctl[0..256], slots, qkv, kv rows, sel", "attn, attn_parts"),
+            ("dsa.o_proj", "attn", "upd"),
+            ("readout", "streams, shared_y, lat_up", "streams, fin"),
+        ]
+        .map(|(name, reads, writes)| (name.to_string(), reads.to_string(), writes.to_string()));
+        // Launches that are alike are listed once.
+        let spelled = |d: &Dims, split: Split| {
+            let p = trunk(d, &[Mixer::Gdp, Mixer::Dsa], Some(split)).unwrap().program;
+            let name = |r: &Range| if *r == p.all(r.res) { String::new() } else { format!("[{}..{}]", r.start, r.end) };
+            let names = |ranges: &[Range]| ranges.iter().map(|r| p.resources[r.res].name.clone() + &name(r)).collect::<Vec<_>>().join(", ");
+            let mut all = vec![];
+            for n in &p.nodes {
+                let row = (n.name.clone(), names(&n.reads), names(&n.writes));
+                if !all.contains(&row) {
+                    all.push(row);
+                }
+            }
+            all
+        };
+        let differs = |d: &Dims, split| spelled(d, split).into_iter().filter(|row| !table.contains(row)).collect::<Vec<_>>();
+        assert_eq!(spelled(&nano(1, 3), Split::DUAL), table);
+        let adds = ("moe.shared.w2 + lat_up", "shared_h, lat_up", "upd");
+        let reads = ("readout", "streams, upd", "streams, fin");
+        assert_eq!(differs(&nano(1, 3), Split::EPILOGUE), [adds, reads].map(|(n, r, w)| (n.to_string(), r.to_string(), w.to_string())));
+        // From nine rows on the gate of K05 clears the counters that the selection adds to.
+        assert_eq!(differs(&nano(1, 8), Split::DUAL), []);
+        let gate = differs(&nano(9, 1), Split::DUAL).into_iter().find(|row| row.0 == "router gate");
+        assert_eq!(gate.map(|row| row.2), Some("router_logits, groups".to_string()));
+        // K06 launches the two stages of a window of several rows alone, everything else as a dependent launch.
+        let alone = |d: &Dims| {
+            let p = blocks(d, &[Mixer::Gdp, Mixer::Dsa], None).program;
+            p.nodes.into_iter().filter(|n| !n.pdl).map(|n| n.name).collect::<Vec<_>>()
+        };
+        assert_eq!(alone(&nano(1, 1)), Vec::<String>::new());
+        assert_eq!(alone(&nano(1, 2)), ["experts W1", "experts W2"].repeat(2));
+    }
+
+    /// The splits whose launches do what one stream does, and that one stream.
+    fn sound() -> Vec<Option<Split>> {
+        let early = Split { join: Join::BeforeSharedW2, ..Split::DUAL };
+        let two = [Split::DUAL, Split::EPILOGUE, early].into_iter().flat_map(|s| [Some(s), Some(Split { l4: true, ..s })]);
+        [None].into_iter().chain(two).collect()
+    }
+
+    /// Entries, and rows of each.
+    const STEPS: [(u32, u32); 7] = [(1, 1), (1, 3), (1, 8), (3, 3), (8, 2), (16, 2), (4, 8)];
+
+    fn nano(entries: u32, window: u32) -> Dims {
+        Dims { entries, ..Dims::nemochonk_nano(entries * window) }
+    }
+
+    /// What the launches of the trunk `b`, issued in the order of `p`, read that is not what they are there to read.
+    fn miswired(b: &Blocks, p: &Program) -> Vec<String> {
+        let Bufs { streams, xa, upd, gdp_state, kv, index_keys, groups, moe_y, lat_up, shared_y, ctl, slots, .. } = b.bufs;
+        let found = sources(p).unwrap();
+        let (name, buffer) = (|n: NodeId| &p.nodes[n].name[..], |s: &Source| &p.resources[s.at.res].name[..]);
+        let after = |i: usize| b.blocks.get(i + 1).map(|l| l.mixer_read).or(b.readout).unwrap();
+        let mut wrong = vec![];
+        for (i, l) in b.blocks.iter().enumerate() {
+            // A launch reads what its own block has computed. The streams and the state outlive a block, and the first
+            // K02 takes what the block before has left.
+            let own = l.mixer_read..after(i);
+            for n in own.clone().skip(1) {
+                let scratch = found[n].iter().filter(|s| ![streams, gdp_state, kv, index_keys, ctl, slots].contains(&s.at.res));
+                let others = scratch.filter(|s| !s.writer.is_some_and(|w| own.contains(&w)));
+                wrong.extend(others.map(|s| format!("{} reads {} of another block", name(n), buffer(s))));
+            }
+            let added = found.iter().flatten().filter(|s| s.at.res == lat_up && s.writer == Some(l.latent_up)).count();
+            if added != 1 {
+                wrong.push(format!("the experts of block {i} are added {added} times"));
+            }
+        }
+        // Where a buffer has several writers, or is read in the next block: the one that it has to be.
+        let mut expect = |n: NodeId, res: ResId, writer: Option<NodeId>| {
+            let others = found[n].iter().filter(|s| s.at.res == res && s.writer != writer);
+            wrong.extend(others.map(|s| format!("{} reads {} of {:?}, not of {:?}", name(n), buffer(s), s.writer.map(name), writer.map(name))));
+        };
+        let mut last_k02 = None;
+        for (i, l) in b.blocks.iter().enumerate() {
+            for n in l.mixer_read..after(i) {
+                expect(n, xa, Some(if n == l.shared_w1 { l.ffn_read } else { l.mixer_read }));
+            }
+            expect(l.expert_w1, groups, Some(l.select));
+            expect(l.expert_w2, groups, Some(l.select));
+            expect(l.expert_w2, moe_y, Some(l.expert_w1));
+            expect(l.reduce, moe_y, Some(l.expert_w2));
+            // The halves of the block: in the epilogue of `shared_w2`, or in the next K02.
+            expect(l.shared_w2, lat_up, Some(l.latent_up));
+            expect(after(i), upd, Some(l.shared_w2));
+            expect(after(i), lat_up, Some(l.latent_up));
+            expect(after(i), shared_y, Some(l.shared_w2));
+            expect(l.mixer_read, streams, last_k02);
+            expect(l.ffn_read, streams, Some(l.mixer_read));
+            last_k02 = Some(l.ffn_read);
+        }
+        expect(b.readout.unwrap(), streams, last_k02);
+        wrong
+    }
+
+    /// The experts of a block get its own routes and latents, and what comes of them is added to its own shared expert.
+    #[test]
+    fn every_block_computes_from_what_it_has_computed() {
+        for (entries, window) in STEPS {
+            for split in sound() {
+                let b = trunk(&nano(entries, window), &BOTH, split).unwrap();
+                let r = check(&b.program).unwrap();
+                assert_eq!(r.cross_edges, if split.is_some() { 2 * BOTH.len() } else { 0 });
+                assert_eq!(miswired(&b, &b.program), Vec::<String>::new(), "{entries} × {window} {split:?}");
+                // The K02 behind the last block writes for the head. The blocks before it are those of `blocks`.
+                let k02 = b.readout.unwrap();
+                assert!(b.program.nodes[k02].writes.contains(&b.program.all(b.bufs.fin)));
+                let without = blocks(&nano(entries, window), &BOTH, split);
+                assert_eq!((without.readout, &without.program.nodes[..]), (None, &b.program.nodes[..k02]));
+            }
+        }
+    }
+
+    /// On one stream nothing races, so the validator passes any order. Two neighbours that can change places are not
+    /// both in the routed path, or both beside it, but for `latent_down`, which has no use for the routes.
+    #[test]
+    fn a_launch_that_changes_places_on_one_stream_is_told_by_what_it_reads() {
+        let b = trunk(&nano(1, 3), &BOTH, None).unwrap();
+        let mut harmless = vec![];
+        for i in 1..b.program.ops.len() {
+            let mut p = b.program.clone();
+            p.ops.swap(i - 1, i);
+            assert!(check(&p).is_ok());
+            if miswired(&b, &p).is_empty() {
+                harmless.push([i - 1, i].map(|n| &b.program.nodes[n].name[..]));
+            }
+        }
+        let pairs = [["ffn read", "router gate"], ["router select", "moe.latent_down"], ["moe.latent_up", "moe.shared.w1"]];
+        assert_eq!(harmless, pairs.repeat(BOTH.len()));
+    }
+
+    /// A block has two edges, so four events. Each is needed, and none can order one launch less.
+    #[test]
+    fn every_event_is_where_it_has_to_be() {
+        for split in [Split::DUAL, Split::EPILOGUE].into_iter().flat_map(|s| [s, Split { l4: true, ..s }]) {
+            let whole = trunk(&nano(1, 3), &BOTH, Some(split)).unwrap().program;
+            let mut events = 0;
+            for (i, &(s, op)) in whole.ops.iter().enumerate() {
+                let launch = |&(at, op): &(StreamId, Op)| at == s && matches!(op, Op::Launch(_));
+                // A record goes in front of the last launch before it, a wait behind the next one after it.
+                let to = match op {
+                    Op::Launch(_) => continue,
+                    Op::Record(_) => whole.ops[..i].iter().rposition(launch),
+                    Op::Wait(_) => whole.ops[i..].iter().position(launch).map(|n| i + n),
+                };
+                events += 1;
+                let mut p = whole.clone();
+                p.ops.remove(i);
+                assert!(matches!(check(&p), Err(Rejected::Unsafe(_))), "{split:?} without op {i}, {op:?}");
+                p.ops.insert(to.expect("a launch to hold back"), (s, op));
+                assert!(matches!(check(&p), Err(Rejected::Unsafe(_))), "{split:?} with op {i}, {op:?}, a launch away");
+            }
+            assert_eq!(events, 4 * BOTH.len());
+        }
+    }
+
+    #[test]
+    fn dimensions_that_no_step_has_are_refused_by_name() {
+        type Set = fn(&mut Dims, u32);
+        let bounds: [(&str, Set, u32); 17] = [
+            ("entries", |d, x| d.entries = x, 16),
+            ("rows", |d, x| d.rows = x, 32),
+            ("d_model", |d, x| d.d_model = x, 32_768),
+            ("experts", |d, x| d.experts = x, 1024),
+            ("top_k", |d, x| d.top_k = x, 32),
+            ("latent", |d, x| d.latent = x, 32_768),
+            ("hidden", |d, x| d.hidden = x, 32_768),
+            ("gdp.heads", |d, x| d.gdp.heads = x, 128),
+            ("gdp.key_dim", |d, x| d.gdp.key_dim = x, 32_768),
+            ("gdp.value_dim", |d, x| d.gdp.value_dim = x, 32_768),
+            ("gdp.householder", |d, x| d.gdp.householder = x, 128),
+            ("attn_heads", |d, x| d.attn_heads = x, 128),
+            ("head_dim", |d, x| d.head_dim = x, 32_768),
+            ("idx_heads", |d, x| d.idx_heads = x, 128),
+            ("idx_dim", |d, x| d.idx_dim = x, 32_768),
+            ("idx_topk", |d, x| d.idx_topk = x, 1 << 24),
+            ("context", |d, x| d.context = x, 1 << 24),
+        ];
+        let base = Dims { entries: 16, ..Dims::nemochonk_nano(32) };
+        let outside = |what, is: u32, most: u32| Err(BadDims::Outside { what, is: is as u64, least: 1, most: most as u64 });
+        // All of them as large as they may be: in a test an overflow panics.
+        let mut largest = base;
+        for (what, set, most) in bounds {
+            for is in [0, most + 1, u32::MAX] {
+                let mut d = base;
+                set(&mut d, is);
+                assert_eq!(d.check(&BOTH), outside(what, is, most));
+                assert_eq!(try_blocks(&d, &BOTH, None).err(), d.check(&BOTH).err());
+                assert_eq!(trunk(&d, &BOTH, Some(Split::DUAL)).err(), d.check(&BOTH).err());
+            }
+            set(&mut largest, most);
+            assert_eq!(largest.check(&BOTH), Ok(()), "{what}");
+        }
+        largest.bytes = Bytes { gdp_small: 1 << 48, gate: 1 << 48, latent_down: 1 << 48, latent_up: 1 << 48, expert_record: 1 << 48, ..largest.bytes };
+        largest.occupancy = (f64::MAX, f64::MAX);
+        assert_eq!(largest.distinct_experts(), 1024.0);
+        for split in sound() {
+            let p = trunk(&largest, &BOTH, split).unwrap().program;
+            assert!(p.resources.iter().all(|r| r.bytes > 0));
+            assert!(estimate(&p, &GB10).us <= schedule(&p, &GB10).unwrap().us);
+        }
+        let mut d = base;
+        d.bytes.latent_up = (1 << 48) + 1;
+        assert_eq!(d.check(&BOTH), Err(BadDims::Outside { what: "bytes", is: (1 << 48) + 1, least: 0, most: 1 << 48 }));
+
+        // More routes than experts, a window longer than the engine's, and rows that are no whole windows.
+        assert_eq!(Dims { experts: 9, ..base }.check(&BOTH), outside("top_k", 10, 9));
+        assert_eq!(Dims::nemochonk_nano(9).check(&BOTH), outside("rows of an entry", 9, 8));
+        let uneven = Dims { entries: 3, ..Dims::nemochonk_nano(8) }.check(&BOTH).unwrap_err();
+        assert_eq!(uneven, BadDims::Uneven { rows: 8, entries: 3 });
+        assert_eq!(uneven.to_string(), "8 rows are not the same number for each of 3 entries");
+        assert_eq!(outside("top_k", 0, 32).unwrap_err().to_string(), "top_k: 0, outside 1 to 32");
+        for (a, b) in [(0.0, 8.46), (92.0, 0.0), (-92.0, 8.46), (f64::NAN, 8.46), (92.0, f64::NAN), (f64::INFINITY, 8.46), (92.0, f64::INFINITY)] {
+            let why = Dims { occupancy: (a, b), ..base }.check(&BOTH).unwrap_err();
+            assert!(matches!(why, BadDims::Occupancy(..)));
+            assert_eq!(why.to_string(), format!("an occupancy of ({a}, {b}) gives no number of experts"));
+        }
+    }
+
+    #[test]
+    fn a_trunk_does_not_have_the_dimensions_of_a_mixer_that_it_lacks() {
+        let d = Dims::nemochonk_nano(3);
+        let no_gdp = Dims { gdp: GdpGeom { heads: 0, key_dim: 0, value_dim: 0, householder: 0 }, ..d };
+        let no_dsa = Dims { attn_heads: 0, head_dim: 0, idx_heads: 0, idx_dim: 0, idx_topk: 0, context: 0, ..d };
+        for (lacks, has, not) in [(no_gdp, Mixer::Dsa, Mixer::Gdp), (no_dsa, Mixer::Gdp, Mixer::Dsa)] {
+            let b = trunk(&lacks, &[has; 2], Some(Split::DUAL)).unwrap();
+            assert!(check(&b.program).is_ok());
+            assert_eq!(b.program.nodes, trunk(&d, &[has; 2], Some(Split::DUAL)).unwrap().program.nodes);
+            assert!(matches!(lacks.check(&[has, not]), Err(BadDims::Outside { is: 0, .. })));
+        }
+        // Without a block there is only the K02 in front of the head.
+        let none = trunk(&d, &[], Some(Split::DUAL)).unwrap();
+        assert!(check(&none.program).is_ok_and(|r| r.launches == 1) && none.readout == Some(0));
+    }
+
+    #[test]
+    #[should_panic(expected = "no blocks: rows: 0, outside 1 to 32")]
+    fn blocks_of_no_rows_panic_with_the_reason() {
+        blocks(&Dims::nemochonk_nano(0), &BOTH, None);
+    }
+
+    #[test]
+    fn the_routes_and_the_experts_bound_how_many_experts_are_read() {
+        // The occupancy model on its own passes 8 experts, and 2 routes.
+        assert_eq!(Dims { experts: 8, top_k: 8, ..Dims::nemochonk_nano(3) }.distinct_experts(), 8.0);
+        assert_eq!(Dims { top_k: 2, ..Dims::nemochonk_nano(1) }.distinct_experts(), 2.0);
+        let mut last = 0.0;
+        for rows in 1..=32 {
+            let d = Dims::nemochonk_nano(rows);
+            let distinct = d.distinct_experts();
+            assert!(distinct > last && distinct <= (10 * rows).min(512) as f64, "{rows}: {distinct}");
+            assert_eq!(d.expert_bytes(), (distinct * 1_769_472.0).round() as u64);
+            last = distinct;
+        }
+    }
+
+    /// What more entries cost: K09 reads a state for each, and K11 scans the keys of each.
+    #[test]
+    fn a_batch_reads_the_state_of_every_entry() {
+        let bytes = |d: &Dims, family: &str| {
+            let b = blocks(d, &[Mixer::Gdp, Mixer::Dsa], None);
+            b.program.nodes.iter().filter(|n| n.family == family).map(|n| n.bytes).sum::<u64>()
+        };
+        let (one, batch) = (nano(1, 8), nano(4, 2));
+        assert_eq!(bytes(&batch, "K09") - bytes(&one, "K09"), 3 * 786_432);
+        assert_eq!(bytes(&batch, "K11") - bytes(&one, "K11"), 3 * 5633 * 132);
+        for family in ["K03", "K05", "K06", "K12"] {
+            assert_eq!(bytes(&batch, family), bytes(&one, family));
+        }
+        let buffers = |d: &Dims| {
+            let b = blocks(d, &BOTH, None);
+            [b.bufs.gdp_state, b.bufs.kv, b.bufs.index_keys, b.bufs.ctl, b.bufs.slots].map(|r| b.program.resources[r].bytes)
+        };
+        // A ring holds the state before the window and one behind each of its rows.
+        assert_eq!(buffers(&one), [9 * 887_808, 5641 * 528, 5641 * 132, 512, SpkSlotView::BYTES as u64]);
+        assert_eq!(buffers(&batch), [4 * 3 * 887_808, 4 * 5635 * 528, 4 * 5635 * 132, 4 * 512, 4 * SpkSlotView::BYTES as u64]);
+        // K12 can split the rows of the longest window, however few there are.
+        let parts = |entries, window| {
+            let b = blocks(&nano(entries, window), &BOTH, None);
+            b.program.resources[b.bufs.attn_parts].bytes
+        };
+        assert_eq!([parts(1, 1), parts(4, 2), parts(2, 8)], [parts(1, 8), parts(1, 8), 2 * parts(1, 8)]);
+    }
+
+    /// Two splits of the same bytes: the bounds of [`estimate`] are the same for both, the schedules are not.
+    #[test]
+    fn a_later_join_leaves_the_mixer_nothing_to_wait_for() {
+        let d = Dims::nemochonk_nano(3);
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-3;
+        // For each mixer, in µs: the time when `shared_w2` adds and how long the origin waits in it, then the time when
+        // the next K02 adds. In both the origin has some time alone.
+        let pins = [(Mixer::Gdp, (449.084, 15.891, 42.581), (439.637, 29.440)), (Mixer::Dsa, (429.429, 32.120, 42.581), (415.193, 13.211))];
+        for (mx, early, late) in pins {
+            let one = blocks(&d, &[mx], None).program;
+            let s = schedule(&one, &GB10).unwrap();
+            let serial = estimate(&one, &GB10).serial_us;
+            assert!(near(s.us, serial) && near(s.lanes[ORIGIN].alone_us, serial));
+            let [epilogue, dual] = [Split::EPILOGUE, Split::DUAL].map(|split| {
+                let p = blocks(&d, &[mx], Some(split)).program;
+                let (s, e) = (schedule(&p, &GB10).unwrap(), estimate(&p, &GB10));
+                assert!(e.us == e.floor_us && s.us > e.us && s.us < serial, "{mx:?} {split:?}: {s:?}");
+                s
+            });
+            let origin = |s: &crate::Schedule| (s.us, s.lanes[ORIGIN].wait_us, s.lanes[ORIGIN].alone_us);
+            let (us, wait, alone) = origin(&epilogue);
+            assert!(near(us, early.0) && near(wait, early.1) && near(alone, early.2), "{epilogue:?}");
+            let (us, wait, alone) = origin(&dual);
+            assert!(near(us, late.0) && wait == 0.0 && near(alone, late.1), "{dual:?}");
+            // The side waits for the K02 in front of the fork, and is never alone.
+            assert!(near(dual.lanes[1].wait_us, LAUNCH_US + GB10.edge_us) && dual.lanes[1].alone_us == 0.0);
+        }
+        // The 28 blocks of a step.
+        let mixers: Vec<Mixer> = (0..28).map(|i| if i % 7 < 5 { Mixer::Gdp } else { Mixer::Dsa }).collect();
+        let us = [Split::EPILOGUE, Split::DUAL].map(|split| schedule(&blocks(&d, &mixers, Some(split)).program, &GB10).unwrap().us);
+        assert!(near(us[0], 12_417.103) && near(us[1], 12_181.790), "{us:?}");
     }
 }
