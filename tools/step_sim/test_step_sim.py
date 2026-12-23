@@ -738,14 +738,15 @@ class Exports(unittest.TestCase):
             self.assertEqual(run("--against", good, "--against", good)[1], 2 * run("--against", good)[1])
 
     def test_a_damaged_export(self):
-        """Of these exports.py says nothing, and what comes after it stumbles."""
-        for damage in (
-            "delete from StringIds where id = 3",
-            "update StringIds set value = null where id = 3",
-            f"update {KERNEL_TABLE} set end = null where rowid = 7",
-            f"update {KERNEL_TABLE} set end = 9e999 where rowid = 7",  # inf: the step took inf ms, and its parts nan
-            f"update {KERNEL_TABLE} set start = 'soon' where rowid = 7",
-            f"update {KERNEL_TABLE} set end = start",
+        """exports.py says which kernels have no name or no time, and which step took none."""
+        for damage, why in (
+            ("delete from StringIds where id = 3", "a kernel without a name (StringIds has none for 3)"),
+            ("update StringIds set value = null where id = 3", "a kernel without a name (StringIds has none for 3)"),
+            (f"update {KERNEL_TABLE} set end = null where rowid = 7", "no end in 1 of its kernels"),
+            (f"update {KERNEL_TABLE} set end = 9e999 where rowid = 7", "no end in 1 of its kernels"),  # inf: the step took inf ms, and its parts nan
+            (f"update {KERNEL_TABLE} set start = 'soon' where rowid = 7", "no start in 1 of its kernels"),
+            (f"update {KERNEL_TABLE} set end = start", "no times (0 is what CUPTI writes then) in 1 of its kernels"),  # the first starts at 0
+            (f"update {KERNEL_TABLE} set start = start + 1, end = start + 1", "a step whose "),
         ):
             with self.subTest(damage), tempfile.TemporaryDirectory() as d:
                 path = fake_export.write(Path(d) / "x.sqlite", fake_export.play(Step(Shape(1, 2, 2))))
@@ -755,7 +756,7 @@ class Exports(unittest.TestCase):
                 db.close()
                 status, out, err = run("--against", path)
                 self.assertEqual((status, out), (2, ""))
-                self.assertIn(f"step_sim: {path}: damaged, as if its kernels had no names or times (", err)
+                self.assertIn(f"step_sim: {path}: {why}", err)
 
     def test_the_recorded_steps(self):
         """By steps that ran often. nsys makes a step up to 4 % longer, so the model has rather less."""
