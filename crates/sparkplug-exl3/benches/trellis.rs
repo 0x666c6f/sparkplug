@@ -151,7 +151,7 @@ fn main() {
         dec.decode(black_box(&stream), &mut out);
         black_box(&out);
     }
-    let table_ns = start.elapsed().as_secs_f64() * 1e9 / (reps * SEQ) as f64;
+    let decode_ns = start.elapsed().as_secs_f64() * 1e9 / (reps * SEQ) as f64;
     let start = Instant::now();
     let mut acc = 0f32;
     for s in 0..(reps * SEQ / 8) as u32 {
@@ -159,7 +159,7 @@ fn main() {
     }
     black_box(acc);
     let hash_ns = start.elapsed().as_secs_f64() * 1e9 / (reps * SEQ / 8) as f64;
-    println!("| window read + table | 3INST hash alone (soft-float FP16) |\n|---|---|\n| {table_ns:.2} ns/weight | {hash_ns:.2} ns/weight |");
+    println!("| the decoder, four weights at a time | 3INST hash alone, one at a time |\n|---|---|\n| {decode_ns:.2} ns/weight | {hash_ns:.2} ns/weight |");
 
     println!("\n## 7. Lever L8: INT4-g32 against the trellis on shared experts and dense MLPs (L = {l})\n");
     println!("| format | stored bpw | MB/step | MB saved | tok/s @225 | SQNR Gaussian | SQNR expert-like, as stored | SQNR expert-like, other basis |");
