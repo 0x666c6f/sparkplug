@@ -88,6 +88,7 @@ inline void launch_bounds(uint32_t most) {
 }
 struct Launch { uint32_t blocks, threads; size_t smem_bytes; };
 extern std::vector<Launch> launches;
+extern std::function<void()> before_launch;         /* a test's own, if it has one: what happens to memory between two launches */
 
 /* Loads of weights (__ldg and spk_ld_weight) from watched ranges, by the 128-byte line. */
 struct Watch {
@@ -115,6 +116,7 @@ inline T load(const T* p) {
   loaded(p, sizeof(T));
   return *p;
 }
+struct alignas(32) Words8 { uint32_t w[8]; };        /* what one load of 32 bytes brings (spk_ld_stream32) */
 
 }  // namespace emu
 

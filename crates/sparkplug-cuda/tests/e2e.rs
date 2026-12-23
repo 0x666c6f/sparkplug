@@ -59,7 +59,9 @@ fn with_a_nan_at(recipe: RecipeId, token: TokenId) -> Vec<u8> {
 
 /// ARCHITECTURE.md §9.4: four requests side by side, and one token whose embedding is not a number. The second request has
 /// it in its prompt, where prefill computes the rows that are none, or says it, and the step that is fed it does. That
-/// request ends there, and nobody else, whatever the head and the drafts: the others say what the reference says.
+/// request ends there, and nobody else, whatever the head and the drafts: the others say what the device says to each of them
+/// alone, without the NaN. What the reference says is no measure of that. The two backends' logits agree to the kernels'
+/// tolerances, not bit for bit, and the third request comes to two tokens that are closer than that, NaN or not.
 #[test]
 fn a_request_without_numbers_ends_alone_on_the_device() {
     let recipe = RecipeId::W25_INT4_MXFP8;
@@ -70,17 +72,20 @@ fn a_request_without_numbers_ends_alone_on_the_device() {
     // None of them begins as another one does: nobody copies from anybody.
     let requests = [ask(&text[1..61]), ask(&second), ask(&text[105..138]), ask(&text[210..300])];
     let say = |r: &Rig, q: &GenerateRequest| emitted_tokens(&r.run(q.clone()));
-    let whole = requests.each_ref().map(|q| say(&sound, q));
+    // What each of them says alone, without the NaN: on the device, and on the reference.
+    let alone = |r: &Rig| requests.each_ref().map(|q| say(r, q));
+    let (whole, reference) = (alone(&rig(Which::Cuda, recipe, 8_192)), alone(&sound));
     let no_numbers = |ev: &[Event]| matches!(ev.last(), Some(Event::Failed(EngineError::Numeric(_))));
 
     let full = HeadConfig { screen: false, ..Default::default() };
     for (head, k) in [(HeadConfig::default(), 0), (HeadConfig::default(), 2), (full, 0)] {
         let cfg = EngineConfig { head, default_k: k, k_policy: KPolicy::Fixed, ..Default::default() };
-        // A token that the second request says after a while, and that no other one is ever fed, not as a draft either.
+        // A token that the second request says after a while, and that no other one is ever fed, not as a draft either. The
+        // reference finds it: what the device makes of a NaN has no say in where it gets one.
         let new = |j: usize| !second.contains(&whole[1][j]) && !whole[1][..j].contains(&whole[1][j]);
         let harmless = |bad: TokenId| {
             let r = rig_of(Box::new(ReferenceBackend::new()), &with_a_nan_at(recipe, bad), cfg.clone());
-            [0, 2, 3].iter().all(|&i| say(&r, &requests[i]) == whole[i])
+            [0, 2, 3].iter().all(|&i| !whole[i].contains(&bad) && say(&r, &requests[i]) == reference[i])
         };
         let (at, bad) = (4..30).map(|j| (j, whole[1][j])).find(|&(j, t)| new(j) && harmless(t)).unwrap();
         let mut inside = requests.clone();

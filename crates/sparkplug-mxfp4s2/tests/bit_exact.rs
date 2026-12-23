@@ -4,6 +4,7 @@ use sparkplug_core::layouts::{mxfp4_expert_decode, ExpertGeom};
 use sparkplug_core::numerics::clamped_relu2_f32;
 use sparkplug_core::weights::{TensorDesc, TensorFormat, TensorRole, WeightStore};
 use sparkplug_core::{ArchId, RecipeId};
+use sparkplug_format::checksum::crc32c;
 use sparkplug_format::fixture::Rng;
 use sparkplug_format::image::{desc, ImageBuilder};
 use sparkplug_format::tables::SectionKind;
@@ -262,11 +263,11 @@ fn a_descriptor_keeps_what_the_format_does_not_say() {
     let (lay, src) = (Layout::new(g), mxfp4_record(&mut Rng::new(19), g, 0.2, false));
     let mut from = desc("blk.7.moe.experts", TensorRole::MoeExperts as u16, 7, TensorFormat::Mxfp4 as u16, &[1, 4096, 64], lay.mxfp4_bytes);
     (from.stride_bytes, from.sub_offsets, from.group) = (lay.mxfp4_bytes, lay.sub_offsets, 32);
-    (from.flags, from.offset, from.section_index, from.crc32c) = (1, 5 * 4096, 2, 0x1234_5678);
+    (from.flags, from.offset, from.section_index, from.crc32c) = (1, 5 * 4096, 2, crc32c(&src));
     let (to, bytes, _) = transcode(&from, &src).unwrap();
     let size = lay.record_bytes;
     assert_eq!(to, TensorDesc { format: FORMAT_ID, stride_bytes: size, bytes: size, aux: lay.s1_words, crc32c: 0, ..from.clone() });
-    let (back, same, _) = to_mxfp4(&TensorDesc { crc32c: 0x8765_4321, ..to }, &bytes).unwrap();
+    let (back, same, _) = to_mxfp4(&TensorDesc { crc32c: crc32c(&bytes), ..to }, &bytes).unwrap();
     assert!(back == TensorDesc { crc32c: 0, ..from } && same == src, "{back:?}");
 }
 

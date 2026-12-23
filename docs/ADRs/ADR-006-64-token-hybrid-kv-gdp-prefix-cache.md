@@ -56,7 +56,13 @@ a previous one.
 - **Restore.** Longest common token prefix `H` over all slots; restore point = largest checkpoint position
   `≤ min(H, prompt length − 1)`; reuse the slot in place if the shared prefix is at least half of it,
   otherwise fork (copy the shared prefix into a fresh slot) so conversations sharing only a system prompt
-  do not evict each other.
+  do not evict each other. (2026-12-23: the slot with the deepest restore point wins. It is reused in place only
+  if the prompt also contains the first prompt of its conversation, or if a cold start would evict it anyway. The
+  engine adds two rules, in `engine/prefix.rs`. A request that drafts does not resume at the very position where a
+  slot's conversation parts from its prompt, but at the checkpoint before: the drafter's KV row there was made with
+  the other's next token. And a request whose prompt shares at least 192 tokens with one that is still being read,
+  beyond what is cached, waits for that prefix instead of computing it. [ARCHITECTURE.md](../ARCHITECTURE.md) §7.3
+  and §8.3 have the whole of it.)
 - **Correctness rests on one invariant**: a checkpoint at `P` equals the GDP state after exactly tokens
   `[0, P)`. It holds because sparkplug's GDP prefill performs the same operations as its decode
   ([CUDA_KERNELS.md](../CUDA_KERNELS.md) K10), so a checkpoint is valid whichever path produced it.

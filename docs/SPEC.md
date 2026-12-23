@@ -1,6 +1,6 @@
 # sparkplug — Master specification
 
-Status: the specification that the project was built from, brought up to `main` at `02575bf`: what was built
+Status: the specification that the project was built from, brought up to `main` at `359a852`: what was built
 otherwise says so where it stands. Date: 2026-12-23. Licence of the project: Apache-2.0.
 Vocabulary: [GLOSSARY.md](GLOSSARY.md). Companion documents: [ARCHITECTURE.md](ARCHITECTURE.md),
 [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md), [CUDA_KERNELS.md](CUDA_KERNELS.md),
@@ -60,8 +60,9 @@ for the GB10 and nothing else, serving one user's requests with multi-slot conti
   memory at start: that streams faster and is what `--residency auto` came to choose
   ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §7.6). 31,794,925,568 bytes for the default recipe `[TOOL]`.
 - **A step that is one graph.** A decode **step** — trunk over the window, LM head, sampling,
-  verification, drafting — is a single CUDA Graph whose only host interaction is launching it and reading
-  a 512-byte control block ([ARCHITECTURE.md](ARCHITECTURE.md) §9).
+  verification, drafting — is a single CUDA Graph whose only host interaction is launching it, in two parts so
+  that the device starts while the rest is submitted ([M2_NOTES.md](M2_NOTES.md) §5), and reading a 512-byte
+  control block for each slot ([ARCHITECTURE.md](ARCHITECTURE.md) §9).
 - **Weight-stationary kernels.** Each weight byte is read once per step and applied to all rows of the
   window, so K = 2 drafting costs the dense trunk once ([CUDA_KERNELS.md](CUDA_KERNELS.md)).
 - **State shaped for a hybrid model.** Position-indexed KV arenas plus sparse GDP checkpoints on a
@@ -259,17 +260,19 @@ The required improvement is **+6.4%** (3,291 → 3,500) and **+6.8%** (3,276 →
 a measured basis — a single 8,192-row W25 chunk instead of 3,200-row chunks — projects to 3,459–3,510
 tok/s on the 5,960-token probe and 3,523–3,603 on the 8,139-token probe if everything else merely
 equalled the baseline `[ESTIMATE, CUDA_KERNELS.md §5]`. That is on the gate for the short probe, not
-safely above. The remaining margin depends on three things nobody has measured: the register-resident
-dense GEMM (K04), the sequential GDP scan (K10), and the absence of a Python scheduler. **Risk R-3.**
+safely above. The remaining margin depends on three things nobody had measured when this was written: the
+register-resident dense GEMM (K04), the sequential GDP scan (K10), and the absence of a Python scheduler.
+**Risk R-3.** Both probes pass by now (§4.10).
 
 ### 4.9 Cold start
 
 The baseline's 86.07 s is dominated by copying weights into device allocations. sparkplug's design makes
 the page-cache pages of the artifact the GPU's pages. Whether the GB10 permits that through host
-registration or pageable access is `[UNVERIFIED]`, and the time to populate and register 31.8 GB of
-mappings is unmeasured ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §7.5). The fallback tiers are known to work
+registration or pageable access was `[UNVERIFIED]` when this was written, and the time to populate and register
+31.8 GB of mappings unmeasured ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §7.5). The fallback tiers are known to work
 (they are what both existing engines do) but their floor is a 31.8 GB memory copy. **Risk R-1**, resolved
-by a measurement in M0 before kernel work starts.
+by a measurement in M0 before kernel work started: both ways work, but device memory streams faster, so the weights
+are copied there at start ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §7.6).
 
 ### 4.10 Verdict
 
@@ -305,12 +308,12 @@ extends the open-source project).
 2. As an operator, I want the server ready in under three seconds when the artifact is in the page cache, so that restarting it is not an event.
 3. As an operator, I want start-up to print each stage with its duration and the residency tier it chose and why, so that I can see where a slow start went.
 4. As an operator, I want a clear error and a distinct exit code when the artifact is corrupt, truncated, for another architecture, or too large for the configured memory, so that I never debug a half-started server.
-5. As an operator, I want the server to refuse to start rather than start slow when the default step graph cannot be captured, unless I ask otherwise, so that degraded performance is never silent.
+5. As an operator, I want the server to refuse to start rather than start slow when the default step graph cannot be captured, unless I ask otherwise, so that degraded performance is never silent. (Not built: nothing is captured at start, and a step that cannot be captured runs kernel by kernel, [ARCHITECTURE.md](ARCHITECTURE.md) §9.3.)
 6. As an operator, I want a graceful shutdown that finishes the active response within a deadline, so that a restart does not truncate an answer mid-sentence.
 7. As an operator, I want every tunable available as a flag, an environment variable and a config-file key with one documented precedence, so that I can script deployments.
 8. As an operator, I want to choose the context limit up to 524,288 tokens with a default of 131,072, so that I trade memory for context deliberately.
 9. As an operator, I want the memory plan (weights, arenas, checkpoints, scratch) printed at start-up, so that I know what the machine has left.
-10. As an operator, I want the process to hold exactly one copy of the weights in RAM, so that the freed memory is usable for context.
+10. As an operator, I want the process to hold exactly one copy of the weights in RAM, so that the freed memory is usable for context. (So it is in the zero-copy tiers. In the `device` tier, which `auto` takes, the file's pages stay in the page cache beside the copy until the system needs the memory, [ADR-002](ADRs/ADR-002-gb10-unified-memory-mmap-format.md).)
 11. As an operator, I want the server to exit non-zero after a device fault instead of limping on, so that my supervisor restarts it into a known state.
 
 ### Generating
@@ -325,7 +328,7 @@ extends the open-source project).
 19. As a client developer, I want `max_tokens` to default to the remaining context and to be clamped rather than rejected, so that long answers are not cut by an arbitrary default.
 20. As a client developer, I want a precise 400 error naming the offending field when my request is invalid, so that I can fix it without reading server logs.
 21. As a client developer, I want a 429 with `Retry-After` when the queue is full, so that my client backs off correctly.
-22. As a client developer, I want my request cancelled when I disconnect, so that I do not block the single active position.
+22. As a client developer, I want my request cancelled when I disconnect, so that I do not block a slot.
 23. As a client developer, I want logprobs, logit bias and penalties to work even if they are slower, so that a rarely used parameter is never a hard failure.
 24. As a client developer, I want image and audio content rejected with a clear error, so that I learn immediately that version 1 is text-only.
 25. As a client developer, I want `/v1/models` to list the served names and the context limit, so that tools that probe the endpoint work.
@@ -347,7 +350,7 @@ extends the open-source project).
 
 36. As an operator, I want `sparkplug run` to answer a prompt in the terminal through the same engine and template as the server, so that I can test a model without a client.
 37. As an operator, I want an interactive mode that keeps the conversation, so that I can chat from the terminal.
-38. As an operator, I want `run --stats` to show TTFT, decode tokens per second, acceptance rate and cached tokens, so that a quick sanity check is one command.
+38. As an operator, I want `run --stats` to show TTFT, decode tokens per second, acceptance rate and cached tokens, so that a quick sanity check is one command. (The acceptance it shows is `mean_a`, the tokens committed per step.)
 39. As an operator, I want `run --json` to emit one machine-readable object, so that I can script evaluations.
 
 ### Converting
@@ -380,11 +383,11 @@ extends the open-source project).
 ### Building kernels
 
 61. As a kernel developer, I want every kernel family to have a scalar CPU reference with the same inputs and outputs, so that a kernel is wrong or right against a definition, not against another kernel.
-62. As a kernel developer, I want to run a single family in isolation on real tensors and compare it with the reference, so that I can develop one kernel at a time.
+62. As a kernel developer, I want to run a single family in isolation on real tensors and compare it with the reference, so that I can develop one kernel at a time. (As built the device tests run a family alone on made-up tensors of the model's shapes; on the real ones `bench --suite parity` compares all families in one generation.)
 63. As a kernel developer, I want the same emission code to drive eager launches, graph capture and the reference backend, so that there is no second code path to keep in sync.
-64. As a kernel developer, I want eager mode to dump any intermediate buffer between launches, so that a model-level mismatch can be bisected to a kernel.
+64. As a kernel developer, I want eager mode to dump any intermediate buffer between launches, so that a model-level mismatch can be bisected to a kernel. (Not built: `--backend shadow` compares the outputs of every launch with the reference instead.)
 65. As a kernel developer, I want each known numerical pitfall of the GDP recurrence to have its own failing-if-wrong test, so that a subtle transcription error cannot hide inside a tolerance.
-66. As a kernel developer, I want the FFI to be one small header checked against the Rust structs at build time, so that an ABI mismatch is a compile error.
+66. As a kernel developer, I want the FFI to be one small header checked against the Rust structs at build time, so that an ABI mismatch is a compile error. (It is three small headers by now, [ARCHITECTURE.md](ARCHITECTURE.md) §5.)
 67. As a kernel developer, I want tolerances written down per family with their rationale, so that a tolerance is never widened quietly.
 
 ### Extending
@@ -396,7 +399,7 @@ extends the open-source project).
 72. As a contributor, I want one glossary whose terms are used identically in code, docs, logs and metrics, so that I can search for a concept and find all of it.
 73. As a contributor, I want each hard-to-reverse decision recorded with the alternatives that were rejected, so that I do not reopen it by accident.
 74. As a contributor, I want the project under Apache-2.0 with the weights' separate licence stated plainly, so that I know what I may do with each.
-75. As an operator, I want the state layout not to rule out a second concurrent request later, so that version 1's simplicity is not a dead end.
+75. As an operator, I want the state layout not to rule out a second concurrent request later, so that version 1's simplicity is not a dead end. (Version 1 came to serve up to 16 itself, §7, item 3.)
 
 ---
 
@@ -405,7 +408,7 @@ extends the open-source project).
 Detail: [ARCHITECTURE.md](ARCHITECTURE.md). The shape, in one paragraph: a deep **Engine** module turns
 a token prompt into a stream of token events; it is wired from four adapters — an architecture (a program
 over kernel families), a weight store (the artifact), a backend (who executes kernel calls) and a state
-pool (slots). Text handling sits above the engine; CUDA sits below one small C header.
+pool (slots). Text handling sits above the engine; CUDA sits below a small C interface.
 
 ### 6.1 Crates
 
@@ -418,8 +421,8 @@ pool (slots). Text handling sits above the engine; CUDA sits below one small C h
 | `sparkplug-server` | OpenAI schema, chat template, reasoning and tool-call parsers, SSE, metrics |
 | `sparkplug-cli` | the `sparkplug` binary: `serve`, `run`, `bench`, `convert`, `doctor`, `export-taps` |
 
-These six are the design's. The crates that came with version 2's tracks and with operations are in
-[ARCHITECTURE.md](ARCHITECTURE.md) §2.
+These six are the design's. The crates that came with version 2's tracks and with operations are in the table of
+[README.md](../README.md#workspace-architecture).
 
 ### 6.2 The three seams tests are written at
 
@@ -465,14 +468,14 @@ Recorded decisions with their rejected alternatives are in the ADRs; this list s
 2. Version 1 is text-only. The vision encoder is not converted, stored or served.
 3. Multi-slot continuous batching: up to `--max-concurrency` requests (default 8, 1 … 16) are active at
    once, one slot each, admitted in arrival order from a bounded FIFO queue; one engine thread runs, per
-   tick, one prefill pass, or a few short ones, and then one decode step of every decoding slot. Decode
-   runs a CUDA graph per step shape (B = 1 … 16 slots, at most 32 rows). The engine picks K program by program, up
-   to `--mtp-k`, by what pays; with `--k-policy fixed`, and for a request that names it, K is 2 for up to three slots
-   and 1 for more. A single active request runs the dedicated B = 1 fast path. No
-   pre-emption or priority ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised).
+   tick, one prefill pass at most, which several prompts can share, and then one decode step of every decoding
+   slot. Decode runs a CUDA graph per step shape (B = 1 … 16 slots, at most 32 rows). The engine picks K program by
+   program, up to `--mtp-k`, by what pays; with `--k-policy fixed`, and for a request that names it, K is 2 for up to
+   three slots and 1 for more. A single active request runs the dedicated B = 1 fast path. No pre-emption or
+   priority ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised).
 4. The host is Rust; CUDA is confined to fourteen kernel families and one runtime shim behind a C
-   interface of 36 functions, and 8 more for the levers and the step-graph scaffold
-   ([ADR-001](ADRs/ADR-001-rust-host-cuda-ffi.md)).
+   interface of 36 functions, and 9 more for the levers, the step-graph scaffold and the packing of expert
+   scales ([ADR-001](ADRs/ADR-001-rust-host-cuda-ffi.md)).
 5. The engine is token-in, token-out; chat templates, parsers and stop strings live in the server crate.
 
 **Weights**
@@ -504,14 +507,15 @@ Recorded decisions with their rejected alternatives are in the ADRs; this list s
 16. GDP prefill is a sequential scan performing the same operations as decode, so prefill and decode
     states are bit-identical; the chunked formulation is the fallback.
 17. A decode step is one CUDA Graph for requests the in-graph sampler supports; requests needing
-    logprobs, bias or penalties run as two graphs with the host sampler in between
-    ([ADR-005](ADRs/ADR-005-two-milestone-m1-m2-mtp-cuda-graph.md)).
+    logprobs, bias or penalties, and those that share a program with them, run as two graphs with the host
+    sampler in between ([ADR-005](ADRs/ADR-005-two-milestone-m1-m2-mtp-cuda-graph.md)).
 18. MTP uses K ∈ {0, 1, 2}, default 2 (`--mtp-k` goes up to 7 by now), greedy drafts over the shortlist, and
     verification by equality with the token sampled from the trunk's distribution. Speculation never changes the
     output distribution.
 19. Random numbers are counter-based and keyed by seed and position.
 20. The Q2 screen is used only under the baseline's eligibility rule; margin 10.0, cap 512; overflow
-    falls back to the full head for that step.
+    falls back to the full head for that step. Every 128th screened step is checked against the full head
+    (`--head-audit`).
 21. The router reproduces the baseline's effective behaviour by default, including leaving only block 27
     unpruned; the exemption list is configuration.
 22. Delivery is in two execution milestones: M1 exact decode with parity, then M2 MTP and the step graph.
@@ -519,8 +523,9 @@ Recorded decisions with their rejected alternatives are in the ADRs; this list s
 **State**
 
 23. Each slot owns contiguous, position-indexed KV arenas; rollback is a length.
-24. GDP checkpoints exist only on a 64-token grid and are retained sparsely (tail, turn, anchor) under
-    one byte budget ([ADR-006](ADRs/ADR-006-64-token-hybrid-kv-gdp-prefix-cache.md)).
+24. GDP checkpoints exist only on a 64-token grid and before the last token of a prompt, and are retained
+    sparsely (tail, turn, branch, anchor) under one byte budget
+    ([ADR-006](ADRs/ADR-006-64-token-hybrid-kv-gdp-prefix-cache.md)).
 25. A prefix hit resumes at the latest checkpoint not beyond the shared prefix; conversations that share
     only a short prefix are forked rather than overwritten.
 26. All memory is allocated at start-up; the serving path does not allocate.
@@ -612,7 +617,7 @@ Plan, verification seams and effort: [ROADMAP.md](ROADMAP.md).
 | T-TOK | server | golden corpus: rendered token ids equal `mistral_common`'s for every case | no |
 | E-1…E-8 | S1 | invariants I1–I8 of the request state machine, including cancellation at every state | no |
 | B-1…B-17 | S1 | multi-slot batching: interleaved requests equal isolated runs, admission bounded by slots, `max_concurrency = 1` is strict FIFO, prefix fork from a busy slot, slot id in the control block, batch size and mode recorded; step programs that slots share: each gets the tokens it gets alone at K = 0, 1 and 2, whichever site samples, with its own fallbacks and its own number of drafts, and when another entry is cancelled | no |
-| S-1…S-13 | S1 | scheduling at c4, c8 and c16: one short prefill pass at most between two tokens of a stream, or short prompts that share its time, full passes when nobody waits, turns that neither hold a short prompt up nor starve a long one, bursts and closed loops of slots + queue never refused, mixed traffic with cancellations equal to isolated runs, sixteen streams that step together, a document that several requests share read once, a client that stops reading holding nobody up | no |
+| S-1…S-13 | S1 | scheduling at c4, c8 and c16: one short prefill pass at most between two tokens of a stream, which short prompts can share, full passes when nobody waits, turns that neither hold a short prompt up nor starve a long one, bursts and closed loops of slots + queue never refused, mixed traffic with cancellations equal to isolated runs, sixteen streams that step together, a document that several requests share read once, a client that stops reading holding nobody up | no |
 | T-1…T-11 | S1 | telemetry: mode / `mean_a` / ITL per request, cache outcomes split TTFT, JSONL flight record, sub-ms Prometheus buckets, off switch; steps counted by K, source of the drafts and slots in the tick; a first and a last span for every request, also for one that never ran; totals that move while requests run | no |
 | E-9 | S1 | prefix cache: restore point, tail recompute, fork vs in-place, eviction order, budget | no |
 | E-10 | S1 | resumed generation is token-identical to uninterrupted generation | no (and yes, repeated on GPU) |
@@ -670,7 +675,7 @@ promise a rate, or the tokens of K = 0, and not a K.
 | Gate | Criterion |
 |---|---|
 | **G-X1** | At temperature 0 with the full head, K = 2 and K = 0 emit identical tokens on 32 prompts × 256 tokens. |
-| **G-D1** | **Decode at c1 ≥ 110 tok/s**: `bench --suite decode`, the baseline's bench prompt, temperature 0, K = 2, 256 tokens, seeds 42–46, mean of 5 warm passes, tokens ÷ wall time including TTFT. Baseline 92.94. Acceptance rate, mean active k and cached tokens are reported with it. |
+| **G-D1** | **Decode at c1 ≥ 110 tok/s**: `bench --suite decode`, the baseline's bench prompt, temperature 0, K = 2, 256 tokens, seeds 42–46, mean of 5 warm passes, tokens ÷ wall time including TTFT. Baseline 92.94. Acceptance rate, mean active k and cached tokens are reported with it. (Mean active k is only in `/metrics` so far, as `router_routes_total` ÷ `router_rows_total`.) |
 | **G-D2** | Same at temperature 0.6: **≥ 79.74 tok/s** (no regression against the baseline); the value is reported. |
 | **G-Q1** | **GSM8K-300 quality parity**: paired against the baseline's per-item results, exact two-sided McNemar **p ≥ 0.05**, and **≥ 285 correct** `[GATE: the baseline's 289 minus 4; 285–287 is the range the study calls a visible trend, STUDY §2.5]`. Tokens generated are reported next to accuracy. The harness is run with `--concurrency 1`; the baseline's run used 16 `[MEASURED: <baseline-run>/SUMMARY.md:18]`. |
 | **G-Q2** | **`spark-real-bench` quality parity**: the baseline is first measured three times with the same harness (no result exists today); sparkplug's pass count is **≥ the baseline's median − 2** `[GATE]` and paired McNemar **p ≥ 0.05**. |
@@ -704,11 +709,11 @@ G-Q1 and G-Q2 still pass with it.
 | W25 calibration (Hessians, LDLQ) inside the converter | the W25 file is an input |
 | Quality-changing byte reductions (L6–L8) as defaults | available only behind the quality gates |
 | LoRA, fine-tuning, training | |
-| A web UI | by decision |
+| A web UI | by decision. `sparkplug-dashboard` is a page with the server's telemetry, a library that `serve` does not mount |
 | Windows, macOS, x86 hosts | |
 | Encrypted, compressed, streamed or partially downloaded artifacts | |
 | Decode throughput gates at contexts beyond the bench prompt | reported (§4.6) |
-| In-process recovery from device faults | the process exits |
+| In-process recovery from device faults | the process exits. Logits that are not numbers end only the request they belong to, unless that keeps happening ([ARCHITECTURE.md](ARCHITECTURE.md) §9.4) |
 
 ---
 
@@ -718,7 +723,7 @@ G-Q1 and G-Q2 still pass with it.
 
 | | Risk | Why it is real | Mitigation | Decided at |
 |---|---|---|---|---|
-| **R-1** | Zero-copy loading does not work, or is slow, on the GB10 | host registration of a read-only file mapping, pageable access and the cost of populating 7.75 M pages are all `[UNVERIFIED]`; spark.cu documents registration but does not do it `[SCU]` | four residency tiers; measure in M0 before kernels (G-C0); fallback floor is a 31.8 GB copy | M0 |
+| **R-1** | Zero-copy loading does not work, or is slow, on the GB10 | host registration of a read-only file mapping, pageable access and the cost of populating 7.75 M pages are all `[UNVERIFIED]`; spark.cu documents registration but does not do it `[SCU]` | four residency tiers (a fifth, `hybrid`, came with the measurement); measure in M0 before kernels (G-C0); fallback floor is a 31.8 GB copy | M0 |
 | **R-2** | 110 tok/s has almost no margin | §4.3: on the gate with no lever; needs a 4× cut in non-streaming time and 225 GB/s everywhere | levers L1–L4 planned from the start; per-step trace; G-D0 gives an early bandwidth reading; default-on telemetry decomposes every step from M0 (ADR-007); L6 exists behind quality gates (L7 closed by Track 3) | M2 |
 | **R-3** | 3,500 tok/s prefill is not reached | needs +6.4% over a baseline that already uses tensor cores; K04 and K10 are unmeasured | single-chunk W25 has a measured basis; chunked GDP fallback; register-resident expert kernel (P2) | M1 |
 | **R-4** | Model parity cannot be met | sparkplug's GDP prefill and INT4 arithmetic differ numerically from the baseline's; 40 blocks compound | calibration against the baseline's self-noise; bisection by buffer dumps in eager mode; quality gates are the binding ones | M1 |
@@ -734,8 +739,11 @@ G-Q1 and G-Q2 still pass with it.
 | **R-14** | The baseline's acceptance figures disagree | 57.14% (step model), 55.66% (sweep), 52.71% (live) `[STUDY §1.7, §3.2]` | every throughput number is reported with its acceptance rate; §4 shows all three | M2 |
 
 What became of those that are decided: R-1, the tiers all load, and device memory was chosen because it streams
-faster ([M0_NOTES.md](M0_NOTES.md) §4.2); R-2 and R-3, the gates pass on a calm host (§4.10); R-8, the probe reads both
-numbers, and they are the assumed ones. R-6 is open: there are no three runs of the baseline.
+faster ([M0_NOTES.md](M0_NOTES.md) §4.2); R-2 and R-3, the gates pass on a calm host (§4.10); R-7, the quantizers give
+what the baseline's own code gives, MXFP8 bit for bit and INT4 but for exact ties ([M0_NOTES.md](M0_NOTES.md) §4.3);
+R-8, the probe reads both numbers, and they are the assumed ones; R-13, nothing is captured at start, and a step shape
+costs 2.2–2.5 ms the first time it runs ([M2_NOTES.md](M2_NOTES.md) §5). R-6 is open: there are no three runs of the
+baseline.
 
 ### 12.2 Open questions for the maintainer
 

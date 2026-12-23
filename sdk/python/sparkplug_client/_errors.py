@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Mapping, Optional
 
 
@@ -15,7 +16,8 @@ class SparkplugError(Exception):
 
 
 class TransportError(SparkplugError):
-    """The server was not reached, or the connection broke before the answer was complete."""
+    """The server was not reached, the connection broke before the answer was complete, or it is no sparkplug server that
+    answers there."""
 
 
 class TimedOut(TransportError, TimeoutError):
@@ -104,29 +106,35 @@ _BY_STATUS = {
 }
 # An error inside a stream has no status of its own: the stream began with a 200.
 _STATUS_IN_A_STREAM = {
-    "invalid_value": 400, "queue_full": 429, "memory_full": 429, "queue_timeout": 503, "shutting_down": 503, "not_ready": 503,
+    **dict.fromkeys(["invalid_value", *_BY_CODE], 400),
+    "queue_full": 429, "memory_full": 429, "queue_timeout": 503, "shutting_down": 503, "not_ready": 503,
 }
 
 
-def error_of_reply(status: int, body: bytes, retry_after: Optional[float]) -> ApiError:
-    """The error in a reply that is not a 200."""
+def error_of_reply(status: int, body: bytes, retry_after: Optional[float], location: Optional[str] = None) -> ApiError:
+    """The error in a reply that is not a 200. `location`: where it sends the client, which does not go there by itself: the key
+    is for this server alone."""
+    if location and 300 <= status < 400:
+        return _make(status, f"this has moved to {location}, and base_url has to say so", "", None)
     try:
         error = json.loads(body)["error"]
-        fields = {name: error[name] for name in ("message", "type", "code", "param")}
-    except (ValueError, LookupError, TypeError):
-        # Not from sparkplug: a proxy in front of it, or another server altogether.
-        text = " ".join(body.decode("utf-8", "replace").split())[:200]
-        fields = {"message": text or "an error without an explanation"}
-    return _make(status, fields, retry_after)
+    except (ValueError, LookupError, TypeError, RecursionError):
+        error = None  # Not from sparkplug: a proxy in front of it, or another server altogether.
+    text = " ".join(body.decode("utf-8", "replace").split())[:200]
+    return _make(status, error, text or "an error without an explanation", retry_after)
 
 
-def error_of_event(error: Mapping[str, Any]) -> ApiError:
+def error_of_event(error: Any) -> ApiError:
     """The error that ends a stream."""
-    fields = {name: error[name] for name in ("message", "type", "code", "param") if name in error}
-    fields.setdefault("message", "the answer failed")
-    return _make(_STATUS_IN_A_STREAM.get(fields.get("code"), 500), fields, None)
+    return _make(None, error, "the answer failed", None)
 
 
-def _make(status: int, fields: Mapping[str, Any], retry_after: Optional[float]) -> ApiError:
-    kind = _BY_CODE.get(fields.get("code")) or _BY_STATUS.get(status) or (ServerError if status >= 500 else ApiError)
-    return kind(status=status, retry_after=retry_after, **fields)
+def _make(status: Optional[int], error: Any, otherwise: str, retry_after: Optional[float]) -> ApiError:
+    """`error` is what the server says of it. sparkplug says everything, others leave something out, have a number for the `code`, or
+    have only a text. `otherwise` is the message if there is none."""
+    fields = error if isinstance(error, Mapping) else {"message": error if isinstance(error, str) else None}
+    message, type, code, param = (None if fields.get(name) is None else str(fields[name]) for name in ("message", "type", "code", "param"))
+    if status is None:
+        status = _STATUS_IN_A_STREAM.get(code) or (int(code) if code and re.fullmatch("[45][0-9]{2}", code) else 500)
+    kind = _BY_CODE.get(code) or _BY_STATUS.get(status) or (ServerError if status >= 500 else ApiError)
+    return kind(message or otherwise, status, type or "", code or "", param, retry_after)

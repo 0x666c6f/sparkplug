@@ -14,7 +14,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Union
 
-from ._formats import ChatFormat, Control, Message, Pieces, Prompt, Said, conversation, described, dumps, list_of, text_of
+from ._formats import ChatFormat, Control, Message, Pieces, Prompt, Said, conversation, described, dumps, list_of, schema_of, text_of
 from ._tools import Tool
 
 #: What may follow a message of a role, once neighbours of one role are merged.
@@ -299,9 +299,7 @@ def _check(turns: Sequence[_Turn]) -> None:
 
 def _function(tool: Mapping[str, Any]) -> Dict[str, Any]:
     """A tool, as the model knows them."""
-    function = tool.get("function")
-    if tool.get("type", "function") != "function" or not isinstance(function, Mapping) or not isinstance(function.get("name"), str):
-        raise ValueError(f"a tool is a `function` with a `name`, not {tool!r:.200}")
+    function = tool["function"]
     if not re.match(r"[a-zA-Z0-9_-]{1,64}$", function["name"]):
         raise ValueError(f"the name of a function is made of 1 to 64 letters, digits, _ and -, unlike {function['name']!r}")
     parameters = {} if function.get("parameters") is None else function["parameters"]
@@ -312,17 +310,11 @@ def _function(tool: Mapping[str, Any]) -> Dict[str, Any]:
 
 def _settings(effort: Optional[str], format: Optional[Mapping[str, Any]]) -> Dict[str, Any]:
     settings: Dict[str, Any] = {}
-    format = format or {}
-    kind = format.get("type", "text")
+    kind, schema = schema_of(format)
     if kind == "json_object":
         settings["json_schema"] = {"anyOf": [{"type": "object"}, {"type": "array"}]}
-    elif kind == "json_schema":
-        schema = (format.get("json_schema") or {}).get("schema")
-        if not isinstance(schema, Mapping):
-            raise ValueError("a `response_format` of the type `json_schema` has its schema in `json_schema.schema`")
+    elif schema is not None:
         settings["json_schema"] = schema
-    elif kind != "text":
-        raise ValueError(f"a `response_format` is text, json_object or json_schema, not {kind!r}")
     if effort not in (None, "none", "low", "high", "max"):
         raise ValueError(f"NemoChonk knows the reasoning efforts low, high and max, and none for no word of it, but not {effort!r}")
     if effort != "none":

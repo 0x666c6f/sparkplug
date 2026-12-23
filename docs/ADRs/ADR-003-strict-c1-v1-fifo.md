@@ -8,6 +8,11 @@ shares it ([what a row is worth](#what-a-row-is-worth)), to give every stream on
 a document once for all requests that arrive with it. The filename is kept so that every
 existing link resolves; the original decision is summarised under [History](#history).
 
+**2026-12-23:** the decision stands. Two things around it have changed. A step program takes 16 entries and 32 rows since
+c533a09, where it took 8 and 24: [Decision details](#decision-details) has the new limits, and the replays of [how the rule
+was chosen](#what-a-row-is-worth) are of the old ones. And since ba361fc the MTP drafter's own score of a draft counts too
+where the engine picks K ([how often drafts are right](#what-a-row-is-worth)).
+
 Version 1 generates for up to `--max-concurrency` requests at once (default **8**, configurable
 **1 … 16**), each in its own state slot, advanced together by one engine thread: **continuous
 batching**. A request arriving while others decode is admitted in the next round if a slot is
@@ -215,6 +220,12 @@ next.
   from the average (0.71 for the first MTP draft, 0.56 for the next one behind a right one) and following the
   text; half of what is known is forgotten after 34 windows. A draft counts whether a row verified it or not,
   because the tokens that came tell. The hybrid drafter says of each of its drafts how likely it is right.
+  (2026-12-23: since ba361fc the MTP drafter does so too, where the engine picks K. Its screened head writes a score for
+  each draft into `SpkStepCtl::draft_confidence`: the winner's share of the softmax over the candidates it has rescored, or 0
+  for none. For the window at hand the score stands in place of the history. As long as a request has no history, the first
+  draft of its window takes the harmonic mean of the score and the average, if the score is the lower one. For the drafts to
+  be made next, score and history count half each. The history still learns from the tokens that came, and from nothing
+  else.)
 - **What a slot can do with a window.** It may have several chains of drafts for the same tokens: the MTP
   drafts that the last program left, and up to two copies that the host drafter proposes, each cut by the
   request's constraint and carried on where that is certain. For each depth from 0 to 7 the window begins the
@@ -268,7 +279,8 @@ in the program that its slot was in, with the slots in the order they had waited
 alone what to propose. `sparkplug-spec` had a coordinator, which searched as above and which no engine called. Both ran
 over the same requests, beside the same stand-in for the MTP drafter and at the same step times (`compare_policies`,
 1d47228); the search went into the engine and was compared once more (62ffaa6). Tokens per second of all streams
-`[ESTIMATE]`, with the hybrid drafter and up to 7 of its drafts in a window:
+`[ESTIMATE]`, with the hybrid drafter and up to 7 of its drafts in a window (2026-12-23: this table and the figures below
+it are of programs with 8 entries and 24 rows at most, and have not been made again; the limits did not bind one stream):
 
 | Text | Streams | MTP drafts alone | The engine's first rule | The coordinator | The engine now |
 |---|---:|---:|---:|---:|---:|
@@ -314,7 +326,8 @@ text.
 - **Copies are paid for by the new text beside them.** The plan is the best for all streams together, and not
   for each. Beside one stream of any kind of text, one that writes new prose is 8 % slower than if nobody copied, and
   7 % among four, because the others' copies make the windows deeper; among eight and sixteen it is about 1 % slower or
-  less, or up to 10 % beside an MTP drafter that is no better at copies than elsewhere `[ESTIMATE]`. No option bounds
+  less, or up to 10 % beside an MTP drafter that is no better at copies than elsewhere `[ESTIMATE]` (2026-12-23: for four
+  streams and more, in programs of 24 rows at most). No option bounds
   that yet. One would go into `plan_steps`, right behind `Search::best`, and has to hold for the round: the time of
   all its programs for each token of a stream without a copy, against the same in the plan of a round without the
   copies; while it is too much, the search is made again with windows one draft less deep. A bound for each program
@@ -334,4 +347,5 @@ sampling parameters — are exactly what this revision builds on.
 
 The rule for K has had four forms: K = 0 above two slots, on the strength of the `oMLX` finding; `--mtp-k` up to three
 slots and 1 above, from measurements (d97241c), which is what `KPolicy::Fixed` still does; a price for each draft in the
-program that its slot is in (1755e1a to 8949f34); and the plan of a whole round, above.
+program that its slot is in (1755e1a to 8949f34); and the plan of a whole round, above. (2026-12-23: the plan stayed. Since
+ba361fc it also goes by the MTP drafter's scores.)

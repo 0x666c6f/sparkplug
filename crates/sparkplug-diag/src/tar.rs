@@ -112,12 +112,28 @@ mod tests {
         assert_eq!((&header(&long, 0, 0)[..100], header(&long, 0, 0)[100]), (long.as_bytes(), b'0'));
     }
 
+    /// Eleven octal digits hold a size of nearly 8 GiB and a time in the year 2242. A later one becomes that.
+    #[test]
+    fn a_number_never_leaves_its_field() {
+        let h = header("a", MAX_NUMBER, MAX_NUMBER);
+        assert_eq!((&h[116..124], &h[124..136], &h[136..148]), (&b"0000000\0"[..], &b"77777777777\0"[..], &b"77777777777\0"[..]));
+        for unix_s in [MAX_NUMBER + 1, u64::MAX] {
+            let mut out = vec![];
+            put(&mut out, "a", b"b", unix_s).unwrap();
+            assert_eq!((out.len(), &out[..BLOCK]), (2 * BLOCK, &header("a", 1, MAX_NUMBER)[..]));
+        }
+        for (bytes, more) in [(0, 0), (1, 511), (511, 1), (512, 0), (513, 511), (1024, 0)] {
+            assert_eq!(padding(bytes), more, "{bytes}");
+        }
+    }
+
     #[test]
     fn paths_stay_below_where_the_archive_is_unpacked() {
         for p in ["manifest.json", "host/meminfo", "a/b/c", ".hidden", "x..y", &"x".repeat(100)] {
             assert!(is_path(p), "{p}");
         }
-        for p in ["", "/etc/passwd", "..", "../x", "a/../b", "a//b", "a/", ".", "a b", "a\nb", "é", "a\\b", &"x".repeat(101)] {
+        let long = "x".repeat(101);
+        for p in ["", "/etc/passwd", "..", "../x", "a/../b", "a//b", "a/", "/", ".", "a b", "a\nb", "a\0b", "\u{1b}[31m", "é", "\u{202e}a", "a\\b", &long] {
             assert!(!is_path(p), "{p}");
             assert_eq!(put(&mut vec![], p, b"", 0).unwrap_err().kind(), io::ErrorKind::InvalidInput);
         }

@@ -191,6 +191,10 @@ HF layout → `.splug` (`ImageBuilder`) → reader checks → loader → forward
 values bit for bit. The loader refuses wrong taps, missing tensors and wrong formats. MXFP4-S2 drafter
 experts change no draft.
 
+**2026-12-23:** a qscale of 0, which the exporter gives to zeros, passes too. The plain MTP drafter has neither
+`fc_3tap` nor `MtpTaps`. The loader refuses a drafter with half of the pair, and a tensor that is not as long as its
+shape and format make it (`tests/loader.rs`).
+
 ### 2.5 Bytes, time and what 130 / 180 tok/s would need (`budget.rs`)
 
 The model reproduces the design point (4,049.7 MB, 526 launches, 19.31 ms, 111.0 tok/s) and L1–L4
@@ -315,7 +319,9 @@ through it with any K. **They are the engine's steps** `[MEASURED-CPU: tests/eng
 drafters at K = 2, 3 and 7, on greedy texts and on one drawn with a seed, a replay of the shard gives the
 engine's number of steps and its counts of drafts made and kept at every position, without a difference.
 A text that ends with a stop token has the same steps as well, but the engine does not see the end coming,
-and also counts the drafts beyond it. With the artifacts of §8.7:
+and also counts the drafts beyond it. (2026-12-23: `walk_priced` takes the steps of an engine that picks K itself,
+`--k-policy auto`, for a stream that has the program to itself and a draft head without its Q2 screen.
+`tests/engine.rs` holds it to such an engine.) With the artifacts of §8.7:
 
 ```
 cargo run --release -p sparkplug-eagle3 --example replay -- $A/nemochonk-nano.splug \
@@ -327,7 +333,8 @@ It prints the tokens per step at every K, and by how much they beat the first ar
 at K = 2, each with a standard error. The errors come from the differences between blocks of 64 tokens of
 the same text. It also counts how often the second candidate of the draft head was right where the first
 was not. [V2_SPEC_TREE.md](../V2_SPEC_TREE.md) §7.8 waits for that number before trees are built, and
-`--ranks` writes the records that its census reads.
+`--ranks` writes the records that its census reads. (2026-12-23: the rows `≤ K` have the tokens per step with the K
+that the engine picks.)
 
 **One prompt is too short for the 0.43% of G-TAP3** `[ESTIMATE]`. With the published acceptance a K = 2 step
 emits 2.055 ± 0.874 tokens. Between two unrelated runs, 0.43% is two standard errors after 161,000 tokens
@@ -343,6 +350,10 @@ engine: its default prices K step by step, and a walk has one K. What the Q2 scr
 misses: the replay takes the exact argmax. And a shard has the taps of a prefill, which on a device may
 differ from a step's in the last bits. No shard of the real trunk exists yet either: `sparkplug export-taps`
 checks its input and then stops, because no capture hook is attached to it.
+
+**2026-12-23:** `walk_priced` prices K too. What it cannot say is which K the engine picks where other streams share the
+program, or where the draft head has its Q2 screen. Since ba361fc the screen says how likely each draft is right, and the
+engine goes by that as well. `walk_priced` goes by what became of the drafts before.
 
 ## 3. Dual-stream MoE ∥ mixer capture
 
@@ -369,6 +380,9 @@ the block's write. The reference uses it only for passes of up to 16 rows, and s
 GDP block with a latent MoE and 17 for a DSA block, 7 of them on the side stream. L4 fuses the gate with
 `latent_down` and the reduce with `latent_up`, leaving 5.
 
+**2026-12-23:** K05 reads nothing of the control block here, it only adds to `active_routes`. The mixer reads the inputs
+[0, 256), and K09 `ctl.commit_row` [328, 332) as well.
+
 **As built since 7b47199**, the join comes one launch later. `shared_w2` runs before it and leaves FP32 rows in
 `shared_y`, and the next K02 adds them to `lat_up` (`SPK_RN_SUM`). `moe.rs` calls that order `Split::DUAL`, and the one
 in the table `Split::EPILOGUE`. A step forks at any number of rows, and there can be 32 of them now (`SPK_STEP_ROWS`).
@@ -391,6 +405,11 @@ The validator works over ops in issue order, the way stream capture builds the g
 - **PDL.** A programmatic launch after a cross-stream wait gets a full dependency from the other
   stream. That is two per block: the router after the fork and `shared_w2` after the join (as built, the next
   K02). How capture treats mixed programmatic and event in-edges is `[UNVERIFIED]` on CUDA 13, so these are warnings.
+
+**2026-12-23:** the validator takes the form of a program for granted. A node that is launched twice, or a range
+with its ends the wrong way round, can hide a race from it. `check` in `sparkplug-dualstream` looks at the form
+first (`well_formed`). `sources` names the launch that wrote each byte that another one reads: that finds launches
+that are ordered the wrong way round, which is no race.
 
 G-DS1 (passed, CPU) covers it. `Split::DUAL` validates over GDP and DSA blocks, with and without L4, and
 one stream needs no edges. Each wrong variant is caught where it should be:
@@ -432,6 +451,11 @@ step of §2.5 then goes from 20.55 to about 19.2 ms, about 121 tok/s at the publ
 (85 to 213 GB/s by matrix, the head at 224 `[MEASURED: M1_NOTES.md §3]`), so an overlap measured on such
 kernels can win more, and the excess shrinks as they improve. G-DS2 therefore measures after L4 and the
 hints.
+
+**2026-12-23:** `schedule` in the same crate says when each launch runs by this time model, and which lane waits.
+By it a K = 2 GDP block takes 449 µs if `shared_w2` adds the experts and 440 µs if the next K02 does, and a DSA
+block 429 and 415 µs `[ESTIMATE]`. Over the 28 blocks that is 0.24 ms a step. On the device the later join was
+within noise ([M2_NOTES.md](../M2_NOTES.md) §9).
 
 Four things can take it away:
 
@@ -488,7 +512,12 @@ scale bytes of fallback rows only. `transcode` (MXFP4 → S2) and `to_mxfp4` (S2
 inverses. `verify_record` rejects a changed S2 byte or non-zero padding, and `validate_desc` rejects any
 descriptor whose shape, stride, offsets, `aux` or group disagree.
 
-G-MX1 (passed, CPU, 23 tests) covers it. Decoded exponents are bit-identical to the original bytes for
+**2026-12-23:** since 701475a `transcode` takes only the descriptor that `MXFP4` has for the shape. It had not looked at
+the offsets, `aux` and the group, so it could pack what was in the place of the exponents and describe the result as
+right. `validate_desc` also refuses sizes that do not fit 64 bits (701475a), a fourth dimension and a tile size
+(c19e9a1). An error names the field, or the expert and the row (`tests/malformed.rs`).
+
+G-MX1 (passed, CPU, 23 tests; 2026-12-23: 40) covers it. Decoded exponents are bit-identical to the original bytes for
 the real geometry and two small ones, including NaN exponents (255) and forced fallbacks. A real-geometry
 expert forward into a 64-way softmax gives a **KL of exactly 0.0**. A format-22 image passes the reader's
 checks and its expert rule, and `to_mxfp4` gives back the original bytes.
@@ -541,7 +570,8 @@ compiles the header for `sm_121a` and the SASS keeps every hint (G-L1, passed).
 **ptxas moves `.nc` loads behind the launch's wait** `[PTXAS]`. The PTX memory model does not cover
 `ld.global.nc`, so nothing orders such a load with `griddepcontrol.wait` (`ACQBULK` in SASS). Where the
 two are in one basic block, the load comes out behind the wait, also as `asm volatile` and with a
-`__syncwarp()` in between. The same load without `.nc` stays where it was written. `spk_ld_stream16_early`
+`__syncwarp()` in between. (2026-12-23: mostly behind it. Beside a load whose value is used in front of the wait,
+it comes out in front.) The same load without `.nc` stays where it was written. `spk_ld_stream16_early`
 and `spk_ld_block16_early` are such loads, for the first weights a kernel asks for before its wait. (K03's
 stay in front as `.nc` loads, since they are in a branch of their own.)
 
@@ -616,6 +646,7 @@ and §8.6 (051b4fb, 0423966).
 
 - `SpkRt` gains `cudaStream_t side`, `uint32_t lane`, and a pool of `cudaEventDisableTiming` events. The
   side stream is created `cudaStreamNonBlocking` at `spk_rt_create`, since 1a637e5 at the device's greatest priority.
+  (2026-12-23: `lane` is an `int`.)
 - `spk_launch_as` launches on `rt->lane ? rt->side : rt->stream`. A helper `spk_stream(rt)` returns the
   same, and every launcher that names `rt->stream` directly takes it: K05's memset, and the `<<<…>>>`
   launches of the lever and step-graph kernels.
@@ -646,7 +677,9 @@ order.
 
 As built, the join comes after `shared_w2` (§3.1), and the drafter's MoE forks as well (5150fc1). There is no
 `moe_shared`, and no test compares with `moe::blocks`: the gate of §3.2 judges the launches themselves, and in
-`sparkplug-models` X-18 (`tests/speculation.rs`) checks which launches go to which lane.
+`sparkplug-models` X-18 (`tests/speculation.rs`) checks which launches go to which lane. (2026-12-23: `tests/gate.rs` in
+`sparkplug-dualstream` now holds the block model to the table of that gate, launch by launch, for all 69 step shapes.
+The emitted launches are still not compared with it.)
 
 ### 8.4 Taps and fusion
 
@@ -796,7 +829,8 @@ plan alone. `splug::load(store, &arch)` returns the drafter weights that the CPU
   HF inventory, `.splug` mapping and loader, forward, budget, graft, tap export and replay (58 tests,
   plus 4 ignored ones that read the published file). `sparkplug-mxfp4s2`: packing, record, a checked reader
   (`S2Tensor`), budget (23). `sparkplug-dualstream`: MoE programs and their time model, L2 hints (11; two are gated on
-  `SPARKPLUG_CUDA_BIN`). Its IR and validator are in `sparkplug_core::backend::lanes` (§3.2).
+  `SPARKPLUG_CUDA_BIN`). Its IR and validator are in `sparkplug_core::backend::lanes` (§3.2). (2026-12-23: 99, 40 and
+  44 tests. `sparkplug-dualstream` has the schedule of §3.3 too.)
 - Additive codes: roles 0x0075 and 0x0076, and format 22 (an expert format, not tiled). The reader
   treats format 22 as an expert format; `sparkplug_mxfp4s2::validate_desc` and `verify_record` add the
   S2 checks, and the drafter loader calls both.

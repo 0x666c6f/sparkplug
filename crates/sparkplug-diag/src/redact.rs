@@ -10,8 +10,10 @@
 //! do the addresses that every machine has, such as 127.0.0.1.
 //!
 //! JSON is read as JSON, so that a value ends where it ends. Anything else, and JSON that cannot be read, is
-//! searched as text. What is not private stays as it is, byte for byte.
+//! searched as text. What is known is also seen as it is written in a URL or in a string: `%2F`, `\/`. What is not private
+//! stays as it is, byte for byte.
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::net::IpAddr;
 use std::ops::Range;
 use std::path::Path;
@@ -24,6 +26,13 @@ const ADDRESS: &[u8] = b"address";
 const MAX_DEPTH: u32 = 64;
 /// Values found beside a name that are then looked for everywhere. A server has one or two.
 const MAX_FOUND: usize = 256;
+/// The longest of them, in bytes. A token of a megabyte is none, and looking for one takes time.
+const MAX_SOUGHT: usize = 8 << 10;
+/// No word of a sentence is longer than this, and no name of a host.
+const MAX_WORD: usize = 1 << 10;
+/// How much may be compared to find what is known where it is written with escapes, in bytes for each byte of a part. A usual text
+/// needs one or two. When they are used up, what is known is still found as it is: only a text that was made for it needs more.
+const STEPS: usize = 64;
 
 /// What is private on this machine, and the rules for the rest.
 #[derive(Clone, Default)]
@@ -55,8 +64,8 @@ impl Redactor {
         if let Some(home) = std::env::var_os("HOME") {
             r = r.home(home);
         }
-        if let Ok(name) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
-            r = r.host(name.trim());
+        if let Some(name) = crate::host::name_of(Path::new("/"), std::env::var_os("HOSTNAME")) {
+            r = r.host(name);
         }
         // As /proc has them: one after the other, with a zero between two.
         let mut all = Vec::new();
@@ -88,11 +97,12 @@ impl Redactor {
     }
 
     /// The name that becomes `host`, with or without its domain. One of a single letter or two gives nobody away
-    /// and would take the words out of every text.
+    /// and would take the words out of every text, as a short number would take the numbers.
     pub fn host(mut self, name: impl AsRef<str>) -> Redactor {
         let name = name.as_ref().split('.').next().unwrap_or_default();
-        let ours = ["localhost", "sparkplug", "host"].iter().any(|n| name.eq_ignore_ascii_case(n));
-        self.host = if name.len() < 3 || ours { vec![] } else { name.into() };
+        // The last one is what the kernel calls a machine that has no name.
+        let ours = ["localhost", "sparkplug", "host", "(none)"].iter().any(|n| name.eq_ignore_ascii_case(n));
+        self.host = if name.len() < 3 || ours || is_number(name.as_bytes()) { vec![] } else { name.into() };
         self
     }
 
@@ -132,8 +142,20 @@ impl Name {
     /// By the last word, and the one before it where that decides: `SPARKPLUG_API_KEY`, `apiKey`, `x-api-key`.
     fn of(name: &[u8]) -> Name {
         // These also with something before them in the same word: `PGPASSWORD`, `dbpassword`.
-        const ENDS: [&[u8]; 10] =
-            [b"password", b"passwd", b"passphrase", b"passcode", b"secret", b"credential", b"apikey", b"secretkey", b"accesskey", b"privatekey"];
+        const ENDS: [&[u8]; 12] = [
+            b"password",
+            b"passwd",
+            b"passphrase",
+            b"passcode",
+            b"secret",
+            b"credential",
+            b"apikey",
+            b"authkey",
+            b"secretkey",
+            b"accesskey",
+            b"masterkey",
+            b"privatekey",
+        ];
         let mut buf = [0; 16];
         let (word, rest) = last_word(name, &mut buf);
         let one = word.strip_suffix(b"s").unwrap_or(word);
@@ -141,7 +163,7 @@ impl Name {
             return Name::Secret;
         }
         match word {
-            b"authtoken" | b"accesstoken" | b"authorization" | b"auth" | b"bearer" | b"cookie" | b"cookies" | b"jwt" | b"signature" | b"headers" => {
+            b"authtoken" | b"accesstoken" | b"authorization" | b"auth" | b"bearer" | b"cookie" | b"cookies" | b"creds" | b"jwt" | b"signature" | b"headers" => {
                 Name::Secret
             }
             // PWD and OLDPWD are directories, and an engine has passes.
@@ -163,7 +185,7 @@ impl Name {
                 }
             }
             b"user" | b"username" | b"logname" | b"email" => Name::Person,
-            b"host" => Name::Host,
+            b"host" | b"hostname" | b"nodename" => Name::Host,
             b"prompt" | b"prompts" | b"messages" | b"content" | b"contents" | b"completion" | b"completions" | b"input" | b"inputs" | b"arguments"
             | b"instructions" | b"reasoning" | b"refusal" | b"delta" | b"logprobs" => Name::Text,
             // What an answer is expected to say, and how many of the drafts that were made of it.
@@ -187,6 +209,16 @@ impl Name {
             Name::Key => Name::Token,
             Name::Tokens => Name::Nothing,
             _ => self,
+        }
+    }
+
+    /// How long a value can be that only goes if it looks like one. Nothing is read beyond that, as it may be read again for the
+    /// next name.
+    fn longest(self) -> usize {
+        match self {
+            Name::Key => MAX_SOUGHT,
+            Name::Host => MAX_WORD,
+            _ => usize::MAX,
         }
     }
 
@@ -300,8 +332,16 @@ impl<'a> Edits<'a> {
 #[derive(Clone, PartialEq, Eq)]
 struct Needle {
     text: Vec<u8>,
+    /// Whether it has signs, which a URL and a string write in other ways.
+    signs: bool,
     found: Found,
     with: &'static [u8],
+}
+
+impl Needle {
+    fn new(text: &[u8], found: Found, with: &'static [u8]) -> Needle {
+        Needle { text: text.into(), signs: !text.iter().all(|b| in_name(*b)), found, with }
+    }
 }
 
 /// Where a needle counts.
@@ -321,13 +361,16 @@ struct Search<'r> {
     host: &'r [u8],
     /// The bytes at which a rule may begin. Most of a text is passed over by this table alone.
     starts: [bool; 256],
+    /// What is left of [`STEPS`] for the part at hand.
+    steps: Cell<usize>,
 }
 
 impl<'r> Search<'r> {
     fn new(r: &'r Redactor, found: &[Needle]) -> Search<'r> {
-        let mut s = Search { needles: std::array::from_fn(|_| Vec::new()), home: &r.home, host: &r.host, starts: [false; 256] };
+        let needles = std::array::from_fn(|_| Vec::new());
+        let mut s = Search { needles, home: &r.home, host: &r.host, starts: [false; 256], steps: Cell::new(usize::MAX) };
         // Of the flags, headers and paths, of the shapes, and the digits of an address. A JWT and `Bearer` begin with one of those.
-        for b in (0..=u8::MAX).filter(|b| b"=:-/".contains(b) || b.is_ascii_hexdigit() || SHAPES.iter().any(|(prefix, ..)| prefix[0] == *b)) {
+        for b in (0..=u8::MAX).filter(|b| b"=:-/%\\".contains(b) || b.is_ascii_hexdigit() || SHAPES.iter().any(|(prefix, ..)| prefix[0] == *b)) {
             s.starts[b as usize] = true;
         }
         if let Some(first) = r.host.first() {
@@ -347,33 +390,31 @@ impl<'r> Search<'r> {
                 s.add(user, Found::AsWord, b"*");
             }
         }
-        if !r.home.is_empty() {
-            for in_a_url in percent(&r.home) {
-                s.add(&in_a_url, Found::Anywhere, b"~");
-            }
-        }
         for of_a_byte in &mut s.needles {
             of_a_byte.sort_by_key(|n| std::cmp::Reverse(n.text.len()));
         }
         s
     }
 
-    /// `text` itself, and as it stands in a URL and in a JSON string.
+    /// `text` itself, and what JSON makes of it where it is no UTF-8. [`spelled`] knows the other ways to write it.
     fn add(&mut self, text: &[u8], found: Found, with: &'static [u8]) {
-        let quoted = serde_json::to_string(&String::from_utf8_lossy(text)).unwrap_or_default();
-        let quoted = quoted.trim_start_matches('"').strip_suffix('"').unwrap_or_default();
-        let [large, small] = percent(text);
-        for text in [text, &large, &small, quoted.as_bytes()] {
+        let in_json = String::from_utf8_lossy(text);
+        for text in [text, in_json.as_bytes()] {
             let Some(first) = text.first() else { continue };
-            let same = &mut self.needles[*first as usize];
-            if !same.iter().any(|n| n.text == text) {
-                same.push(Needle { text: text.into(), found, with });
-                self.starts[*first as usize] = true;
+            // A sign may be written as an escape, which begins with one of these.
+            let begins = [*first, b'%', b'\\'];
+            for b in &begins[..if in_name(*first) { 1 } else { 3 }] {
+                let same = &mut self.needles[*b as usize];
+                if !same.iter().any(|n| n.text == text) {
+                    same.push(Needle::new(text, found, with));
+                    self.starts[*b as usize] = true;
+                }
             }
         }
     }
 
     fn part<'a>(&self, part: &'a [u8], found: &mut Vec<Needle>) -> Cow<'a, [u8]> {
+        self.steps.set(part.len().saturating_mul(STEPS).max(1 << 20));
         let seen = found.len();
         let json = std::str::from_utf8(part).ok().and_then(|_| Json { search: self, at: 0, out: Edits::new(part), found }.document());
         json.unwrap_or_else(|| {
@@ -394,9 +435,9 @@ impl<'r> Search<'r> {
             // What is known may stand between here and there, as in the name of a flag,
             while i < at.start {
                 match self.known(t, i, words) {
-                    Some(n) => {
-                        out.put(i..i + n.text.len(), n.with);
-                        i += n.text.len();
+                    Some((end, with)) => {
+                        out.put(i..end, with);
+                        i = end;
                     }
                     None => i += 1,
                 }
@@ -405,7 +446,7 @@ impl<'r> Search<'r> {
             let mut end = at.end.max(i);
             let mut j = i;
             while j < end {
-                end = end.max(self.known(t, j, words).map_or(0, |n| j + n.text.len()));
+                end = end.max(self.known(t, j, words).map_or(0, |(end, _)| end));
                 j += 1;
             }
             if end > i {
@@ -416,14 +457,19 @@ impl<'r> Search<'r> {
         out.finish()
     }
 
-    /// The needle that begins at byte `i`.
-    fn known(&self, t: &[u8], i: usize, words: bool) -> Option<&Needle> {
-        let counts = |n: &&Needle| {
+    /// Where the needle ends that begins at byte `i`, and what takes its place.
+    fn known(&self, t: &[u8], i: usize, words: bool) -> Option<(usize, &'static [u8])> {
+        self.needles[t[i] as usize].iter().find_map(|n| {
+            let left = self.steps.get();
+            let end = if n.signs && left > 0 {
+                spelled(t, i, &n.text).map_err(|fits| self.steps.set(left.saturating_sub(fits))).ok()?
+            } else {
+                t[i..].starts_with(&n.text).then_some(i + n.text.len())?
+            };
             let joined = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_' && n.found == Found::AsWord;
-            let alone = !(i > 0 && joined(&t[i - 1])) && !t.get(i + n.text.len()).is_some_and(joined);
-            t[i..].starts_with(&n.text) && (n.found == Found::Anywhere || alone && (words || n.found == Found::Apart))
-        };
-        self.needles[t[i] as usize].iter().find(counts)
+            let alone = || !before(t, i).as_ref().is_some_and(joined) && !t.get(end).is_some_and(joined);
+            (n.found == Found::Anywhere || (words || n.found == Found::Apart) && alone()).then_some((end, n.with))
+        })
     }
 
     /// What has to go that is found out at byte `i`. It never begins before that byte.
@@ -432,33 +478,34 @@ impl<'r> Search<'r> {
         if let Some(end) = address(t, i) {
             return Some((i..end, ADDRESS));
         }
-        if let Some(n) = self.known(t, i, words) {
-            return Some((i..i + n.text.len(), n.with));
+        if let Some((end, with)) = self.known(t, i, words) {
+            return Some((i..end, with));
         }
         let rest = &t[i..];
-        let before = i.checked_sub(1).map(|p| &t[p]);
+        let before = before(t, i);
+        let url = if matches!(rest[0], b':' | b'%') { spelled(t, i, b"://").ok() } else { None };
         match rest[0] {
-            b'/' => self.path(t, i),
-            b':' if rest.starts_with(b"://") => login(t, i + 3, found),
-            b'=' | b':' => named(t, i, found),
+            _ if url.is_some() => login(t, url?, found),
+            b':' | b'=' => named(t, i, found),
+            b'%' if rest.get(1..3).is_some_and(|code| code.eq_ignore_ascii_case(b"3D")) => named(t, i, found),
+            b'/' | b'%' | b'\\' => self.path(t, i),
             b'-' if rest.starts_with(b"-----BEGIN ") => pem(t, i),
-            b'-' if !before.is_some_and(|b| in_name(*b)) => flag(t, i, found),
-            _ if before.is_some_and(u8::is_ascii_alphanumeric) => None,
+            b'-' if !before.is_some_and(in_name) => flag(t, i, found),
+            _ if before.is_some_and(|b| b.is_ascii_alphanumeric()) => None,
             _ => shape(t, i).map(|at| (at, SET)).or_else(|| if words { self.name_of_host(t, i) } else { None }),
         }
     }
 
-    /// The home directory, or the name of another one.
+    /// The home directory, or the name of another one. Its slashes may be `%2F` or `\/`.
     fn path(&self, t: &[u8], i: usize) -> Option<(Range<usize>, &'static [u8])> {
-        let rest = &t[i..];
         // A dot at the end of a sentence is not part of the name.
-        let ends = |n: usize| !rest[n..].iter().copied().find(|b| *b != b'.').is_some_and(in_name);
-        if !self.home.is_empty() && rest.starts_with(self.home) && ends(self.home.len()) {
-            return Some((i..i + self.home.len(), b"~"));
+        let ends = |end: &usize| *end > i && !t[*end..].iter().copied().find(|b| *b != b'.').is_some_and(in_name);
+        if let Some(end) = spelled(t, i, self.home).ok().filter(ends) {
+            return Some((i..end, b"~"));
         }
-        let start = [&b"/home/"[..], b"/Users/", b"/media/"].iter().find(|p| rest.starts_with(p))?.len();
-        let name = rest[start..].iter().take_while(|b| in_name(**b) || !b.is_ascii()).count();
-        (name > 0).then_some((i + start..i + start + name, b"*"))
+        let start = [&b"/home/"[..], b"/Users/", b"/media/"].iter().find_map(|p| spelled(t, i, p).ok())?;
+        let name = t[start..].iter().take_while(|b| in_name(**b) || !b.is_ascii()).count();
+        (name > 0).then_some((start..start + name, b"*"))
     }
 
     fn name_of_host(&self, t: &[u8], i: usize) -> Option<(Range<usize>, &'static [u8])> {
@@ -470,7 +517,7 @@ impl<'r> Search<'r> {
         // `spark` is not in `spark_up`, but dgx-lab7 is in `log_dgx-lab7_1`.
         let odd = n >= 6 && self.host.iter().any(|b| !b.is_ascii_alphabetic());
         let goes_on = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_' && !odd;
-        if t.get(end).is_some_and(goes_on) || i > 0 && goes_on(&t[i - 1]) {
+        if t.get(end).is_some_and(goes_on) || before(t, i).as_ref().is_some_and(goes_on) {
             return None;
         }
         // The domain behind it.
@@ -485,19 +532,107 @@ impl<'r> Search<'r> {
     }
 }
 
-/// As it stands in a URL: `%2F`, or `%2f`.
-fn percent(text: &[u8]) -> [Vec<u8>; 2] {
-    let written = |escape: fn(u8) -> String| {
-        let mut out = Vec::with_capacity(text.len());
-        for b in text {
-            match b {
-                b if b.is_ascii_alphanumeric() || b"-_.~".contains(b) => out.push(*b),
-                b => out.extend(escape(*b).bytes()),
-            }
-        }
-        out
+/// The number that these digits are in base 16.
+fn hex(digits: &[u8]) -> Option<u32> {
+    let digits = std::str::from_utf8(digits).ok().filter(|d| d.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    u32::from_str_radix(digits, 16).ok()
+}
+
+/// What the letters behind a backslash stand for, and how many of them there are.
+fn letters(t: &[u8]) -> Option<(char, usize)> {
+    match t.first()? {
+        b'n' => Some(('\n', 1)),
+        b'r' => Some(('\r', 1)),
+        b't' => Some(('\t', 1)),
+        b'u' => Some((char::from_u32(hex(t.get(1..5)?)?)?, 5)),
+        _ => None,
+    }
+}
+
+/// The sign that an escape before byte `i` stands for. Its letters are not part of what follows: `%2F` in a URL, `\n` and `\u0026`
+/// in a text within a text.
+fn escape(t: &[u8], i: usize) -> Option<u8> {
+    let start = match &t[..i] {
+        [.., b'%', a, b] => return hex(&[*a, *b]).map(|c| c as u8),
+        [.., b'\\', _] => i - 1,
+        [.., b'\\', b'u', _, _, _, _] => i - 5,
+        _ => return None,
     };
-    [written(|b| format!("%{b:02X}")), written(|b| format!("%{b:02x}"))]
+    // One that a byte cannot hold is no letter and no digit of a name.
+    letters(&t[start..i]).map(|(c, _)| u8::try_from(c).unwrap_or(0xff))
+}
+
+/// What is before byte `i`, as it is meant.
+fn before(t: &[u8], i: usize) -> Option<u8> {
+    escape(t, i).or_else(|| t[..i].last().copied())
+}
+
+/// Where `what` ends if it begins at byte `i`: as it is, or as it is written in a URL (`%2F`), in a form (`+`), in a string (`\"`,
+/// `\/`, `\u00e9`) or in one that is within another. If it does not, how many bytes of it are there.
+fn spelled(t: &[u8], mut i: usize, what: &[u8]) -> Result<usize, usize> {
+    /// More backslashes than this are no escape.
+    const MANY: usize = 64;
+    let same = same(&t[i..], what);
+    if same < what.len() {
+        // Nearly everywhere there is no escape. A backslash and a plus would stand where it differs, and a `%` may be before that.
+        if !matches!(t.get(i + same), Some(b'%' | b'\\' | b'+')) && !what[..same].contains(&b'%') {
+            return Err(same);
+        }
+    } else if !what.ends_with(b"\\") {
+        return Ok(i + same);
+    }
+    let slashes = |t: &[u8]| t.iter().take(MANY).take_while(|b| **b == b'\\').count();
+    let mut rest = what;
+    while let Some(b) = rest.first() {
+        let differs = Err(what.len() - rest.len());
+        // Each string around it doubles the backslashes, and puts one before what it cannot hold.
+        let (own, all) = (slashes(rest), slashes(&t[i..]));
+        if all == MANY {
+            return differs;
+        } else if all > own && own == rest.len() {
+            // Behind it there may be a quote, which has some of its own.
+            return Ok(i + (own << (all / own).ilog2()));
+        } else if all > own {
+            (i, rest) = (i + all, &rest[own..]);
+            let sign = letters(&t[i..]).and_then(|(c, n)| Some((rest.strip_prefix(c.encode_utf8(&mut [0; 4]).as_bytes())?, n)));
+            match (sign, rest.first()) {
+                (Some((after, n)), _) => (i, rest) = (i + n, after),
+                (None, Some(b)) if own == 0 && b.is_ascii_alphanumeric() => return differs,
+                _ => {}
+            }
+            continue;
+        }
+        i += match t.get(i) {
+            Some(b'%') if t.get(i + 1..i + 3).and_then(hex) == Some(u32::from(*b)) => 3,
+            Some(b'+') if *b == b' ' => 1,
+            Some(same) if same == b => 1,
+            _ => return differs,
+        };
+        rest = &rest[1..];
+    }
+    Ok(i)
+}
+
+/// How many bytes both begin with.
+fn same(a: &[u8], b: &[u8]) -> usize {
+    let n = 64 * a.chunks_exact(64).zip(b.chunks_exact(64)).take_while(|(a, b)| a == b).count();
+    n + a[n..].iter().zip(&b[n..]).take_while(|(a, b)| a == b).count()
+}
+
+/// `text` without the escapes of a URL or of a string, but for those that are letters.
+fn meant(text: &[u8]) -> Vec<u8> {
+    let (mut out, mut rest) = (Vec::with_capacity(text.len()), text);
+    while let [b, after @ ..] = rest {
+        let sign = match (b, after) {
+            (b'%', [a, b, ..]) => hex(&[*a, *b]).map(|c| (c as u8, 2)),
+            (b'\\', [sign, ..]) if !sign.is_ascii_alphanumeric() => Some((*sign, 1)),
+            _ => None,
+        };
+        let (sign, n) = sign.unwrap_or((*b, 0));
+        out.push(sign);
+        rest = &after[n..];
+    }
+    out
 }
 
 /// The word before the secret in `Authorization: Bearer …`.
@@ -508,20 +643,35 @@ fn is_scheme(word: &[u8]) -> bool {
 /// Notes what stands beside a name of this kind, so that it goes from the other places too: a secret, without the word
 /// before it in a header, or a host, without its port. Not one that might be a word.
 fn find(found: &mut Vec<Needle>, value: &[u8], kind: Name) {
-    let mut v = value.trim_ascii();
-    let needle = if kind == Name::Host {
-        v = &v[..until(v, 0, |b| b == b':')];
-        let odd = v.len() >= 4 && !v.iter().all(u8::is_ascii_alphabetic);
-        odd.then(|| Needle { text: v.into(), found: Found::AsWord, with: HOST })
-    } else {
+    let v = value.trim_ascii();
+    let mut note = |text: &[u8], how: Found, with: &'static [u8]| {
+        let needle = Needle::new(text, how, with);
+        if found.len() < MAX_FOUND && !found.contains(&needle) {
+            found.push(needle);
+        }
+    };
+    if kind == Name::Host {
+        let name = &v[..until(v, 0, |b| b == b':')];
+        if name.len() >= 4 && !name.iter().all(u8::is_ascii_alphabetic) {
+            note(name, Found::AsWord, HOST);
+        }
+        return;
+    }
+    let without_scheme = |v: &[u8]| {
         let first = until(v, 0, |b| b.is_ascii_whitespace());
         if is_scheme(&v[..first]) {
-            v = v[first..].trim_ascii();
+            v[first..].trim_ascii().to_vec()
+        } else {
+            v.to_vec()
         }
-        is_distinct(v).then(|| Needle { text: v.into(), found: Found::Anywhere, with: SET })
     };
-    if let Some(needle) = needle.filter(|n| found.len() < MAX_FOUND && !found.contains(n)) {
-        found.push(needle);
+    // Beside its name it may have the escapes of a URL or a string, and more behind it that has gone with it.
+    let whole = without_scheme(v);
+    let start = &whole[..until(&whole, 0, |b| is_quote(b) || b == b'\\')];
+    for v in [&whole[..], start, &without_scheme(&meant(v))] {
+        if is_distinct(v) && v.len() <= MAX_SOUGHT {
+            note(v, Found::Anywhere, SET);
+        }
     }
 }
 
@@ -550,13 +700,34 @@ fn line_end(t: &[u8], start: usize) -> usize {
     until(t, start, |b| matches!(b, b'\n' | b'\r' | 0))
 }
 
+/// The same for a line that begins at byte `from`. In a text within a text the next escape of the kind before it ends it.
+fn end_of_line(t: &[u8], from: usize, start: usize) -> usize {
+    let slashes = |i: usize| t[..i].iter().rev().take_while(|b| **b == b'\\').count();
+    let own = if from > 0 && matches!(t[from - 1], b'n' | b'r') { slashes(from - 1) } else { 0 };
+    if own == 0 {
+        return line_end(t, start);
+    }
+    let ends = |i: &usize| matches!(t[*i], b'\n' | b'\r' | 0) || matches!(t[*i], b'n' | b'r') && slashes(*i) == own;
+    (start..t.len()).find(ends).map_or(t.len(), |i| if t[i].is_ascii_alphabetic() { i - own } else { i })
+}
+
 fn until(t: &[u8], start: usize, ends: impl Fn(u8) -> bool) -> usize {
     t[start..].iter().position(|b| ends(*b)).map_or(t.len(), |n| start + n)
 }
 
-/// A word, without the punctuation behind it.
+/// The end of a value at byte `end`, without the backslashes that belong to a quote there.
+fn before_quote(t: &[u8], start: usize, end: usize) -> usize {
+    match t.get(end) {
+        Some(b) if is_quote(*b) => start.max(end + 1 - (1 << depth(t, end))),
+        _ => end,
+    }
+}
+
+/// A word, without the punctuation behind it. A blank with a backslash before it does not end one.
 fn word_end(t: &[u8], start: usize) -> usize {
-    let mut end = until(t, start, |b| b.is_ascii_whitespace() || is_quote(b) || b == 0);
+    let blank = |i: usize| t[i].is_ascii_whitespace() && !(i > start && t[i - 1] == b'\\' && matches!(t[i], b' ' | b'\t'));
+    let end = (start..t.len()).find(|i| blank(*i) || is_quote(t[*i]) || t[*i] == 0).unwrap_or(t.len());
+    let mut end = before_quote(t, start, end);
     while end > start && b",;)]}>".contains(&t[end - 1]) {
         end -= 1;
     }
@@ -580,9 +751,10 @@ fn words_end(t: &[u8], start: usize) -> usize {
     (start..t.len()).find(|i| matches!(t[*i], b'\n' | b'\r' | 0) || t[*i..].starts_with(b" --")).unwrap_or(t.len())
 }
 
-/// The value of `name=value`, `name: value`, `"name":"value"` and the like, with the separator at `i`.
+/// The value of `name=value`, `name: value`, `"name":"value"` and the like, with the separator at `i`. That may also be `=>`,
+/// `:=` or `==`, and `%3D` in a URL that is part of another one.
 fn named(t: &[u8], i: usize, found: &mut Vec<Needle>) -> Option<(Range<usize>, &'static [u8])> {
-    let colon = t[i] == b':';
+    let colon = t[i] == b':' && t.get(i + 1) != Some(&b'=');
     // `auth::check` is a path of Rust.
     if colon && (t.get(i + 1) == Some(&b':') || i > 0 && t[i - 1] == b':') {
         return None;
@@ -594,29 +766,38 @@ fn named(t: &[u8], i: usize, found: &mut Vec<Needle>) -> Option<(Range<usize>, &
     if quoted {
         end = t[..end - 1].iter().rposition(|b| *b != b'\\')? + 1;
     }
-    let from = t[..end].iter().rposition(|b| !in_name(*b)).map_or(0, |p| p + 1);
-    let name = &t[from..end];
-    let mut kind = Name::of(name);
+    let word = t[..end].iter().rposition(|b| !in_name(*b)).map_or(0, |p| p + 1);
+    let of = |from: usize| {
+        let name = &t[from..end];
+        let given = !colon && !name.iter().any(u8::is_ascii_lowercase) || name.starts_with(b"-");
+        let kind = Name::of(name);
+        (from, given, if given { kind.given() } else { kind })
+    };
+    // The letters of an escape before a name are not part of it, unless that says nothing without them: `\nMY_KEY=`, but `\token=`.
+    let behind = [1, 2, 5].iter().map(|n| word + n).find(|from| *from < end && escape(t, *from).is_some());
+    let (from, given, kind) = behind.map(of).filter(|(.., kind)| *kind != Name::Nothing).unwrap_or_else(|| of(word));
     if kind == Name::Nothing {
         return None;
     }
-    let before = from.checked_sub(1).map(|p| t[p]);
-    let variable = !colon && !name.iter().any(u8::is_ascii_lowercase);
-    let given = variable || name.starts_with(b"-");
-    if given {
-        kind = kind.given();
-    }
+    let (name, before) = (&t[from..end], before(t, from));
 
-    let mut start = i + 1;
+    let mut start = match t[i..] {
+        [b'%', ..] => i + 3,
+        [b':', b'=', ..] | [b'=', b'>', ..] => i + 2,
+        [b'=', b'=', ..] => until(t, i, |b| b != b'='),
+        _ => i + 1,
+    };
     // `NAME= other` is an empty value.
-    if colon || spaced || quoted {
+    if colon || spaced || quoted || start == i + 2 {
         start += t[start..].iter().take_while(|b| blank(b)).count();
     }
     if t[start..].starts_with(b"Some(") {
         start = next_line(t, start + 5);
     }
+    let all = t.len();
+    let t = &t[..all.min(start.saturating_add(kind.longest()))];
     // Of /proc/<pid>/environ: whatever is in it, it ends at the zero.
-    let to_zero = matches!(before, None | Some(0)) && t[start..].contains(&0);
+    let to_zero = matches!(t[..from].last(), None | Some(0)) && t[start..].contains(&0);
     // What is in a list has names of its own.
     let lists = !matches!(kind, Name::Key | Name::Host);
     let typed = if to_zero { None } else { typed(t, start, lists).filter(|p| kind.hides(&t[p.inner.clone()])) };
@@ -631,7 +812,8 @@ fn named(t: &[u8], i: usize, found: &mut Vec<Needle>) -> Option<(Range<usize>, &
     }
 
     let list = !opened && matches!(t.get(start), Some(b'[' | b'{'));
-    let in_url = matches!(before, Some(b'?' | b'&'));
+    let within = t[i] == b'%';
+    let in_url = within || matches!(before, Some(b'?' | b'&')) || from == word + 2;
     let parameter = in_url && !colon && !spaced && !quoted;
     match kind {
         _ if typed.is_some() => {}
@@ -643,6 +825,15 @@ fn named(t: &[u8], i: usize, found: &mut Vec<Needle>) -> Option<(Range<usize>, &
         _ if list && !lists => return None,
         _ => {}
     }
+    // `HF_TOKEN: …` is a setting, and "invalid token: …" a sentence.
+    let setting = colon && kind == Name::Token && !matches!(name, b"token" | b"Token");
+    let begins = |b: Option<u8>| matches!(b, None | Some(b'\n' | b'\r'));
+    // The same in YAML, further in or in a list, unless it counts tokens.
+    let in_yaml = || begins(before) || begins(t[..from].iter().rfind(|b| !matches!(b, b' ' | b'\t' | b'-')).copied());
+    let counts = || {
+        let line = &t[..end_of_line(t, from, start)];
+        is_number(&line[start..word_end(line, start)])
+    };
     let mut end = if opened {
         closing(t, start)
     } else if list {
@@ -651,26 +842,34 @@ fn named(t: &[u8], i: usize, found: &mut Vec<Needle>) -> Option<(Range<usize>, &
         until(t, start, |b| b == 0)
     } else if in_url {
         let ends = |b: u8| b.is_ascii_whitespace() || is_quote(b) || b"&#".contains(&b);
-        let end = until(t, start, ends);
-        // No URL has a blank in it, but one that has been decoded for a log may.
+        let end = if within {
+            // The `&` before the next one is written like the `=`.
+            (start..t.len()).find(|i| ends(t[*i]) || t[*i..].starts_with(b"%26")).unwrap_or(t.len())
+        } else {
+            until(t, start, ends)
+        };
         if is_scheme(&t[start..end]) && t.get(end) == Some(&b' ') {
+            // No URL has a blank in it, but one that has been decoded for a log may.
             until(t, end + 1, ends)
         } else {
-            end
+            before_quote(t, start, end)
         }
     } else if kind == Name::Host {
         word_end(t, start)
     } else if !quoted && before.is_some_and(is_quote) && (!colon || kind == Name::Secret) {
-        // "DB_PASSWORD=a b" and 'X-API-Key: a b': the quotes are around the whole of it.
-        closing(t, from).clamp(start, line_end(t, start))
-    } else if given && matches!(before, None | Some(b'\n')) || colon && kind == Name::Secret && !quoted {
+        // "DB_PASSWORD=a b" and 'X-API-Key: a b': the quotes are around the whole of it. As escapes they do not say where it ends.
+        line_end(&t[..if from == word { closing(t, from).max(start) } else { t.len() }], start)
+    } else if given && begins(before) || colon && kind == Name::Secret && !quoted || setting && in_yaml() && !counts() {
         // A line of its own, an argument of its own or a header: several words.
-        line_end(t, start)
+        end_of_line(t, from, start)
     } else if given && kind.mark() == REMOVED {
         words_end(t, start)
     } else {
         value_end(t, start)
     };
+    if end == t.len() && end < all {
+        return None;
+    }
     let mut value = &t[start..end];
     if let Some(p) = &typed {
         // The types go as well. A password may look like that too: then all goes that would go without them, unless this is
@@ -680,8 +879,8 @@ fn named(t: &[u8], i: usize, found: &mut Vec<Needle>) -> Option<(Range<usize>, &
     }
     // "invalid token: expected a string", and "a stop token: `x`"
     let printed = typed.is_some() || opened && t[start - 1] != b'`';
-    let prose = colon && !quoted && !printed && kind == Name::Token && !(is_distinct(value) && value.iter().any(u8::is_ascii_digit));
-    if prose || !kind.hides(value.trim_ascii()) {
+    let sentence = colon && !quoted && !printed && !setting && kind == Name::Token && value.len() < MAX_WORD;
+    if sentence && !(is_distinct(value) && value.iter().any(u8::is_ascii_digit)) || !kind.hides(value.trim_ascii()) {
         return None;
     }
     if kind.mark() != REMOVED && !typed.map_or(list, |p| p.list) {
@@ -778,6 +977,8 @@ fn flag(t: &[u8], i: usize, found: &mut Vec<Needle>) -> Option<(Range<usize>, &'
     if kind == Name::Nothing {
         return None;
     }
+    let all = t.len();
+    let t = &t[..all.min(name_end.saturating_add(kind.longest()))];
     let (start, end);
     if t.get(name_end) == Some(&0) {
         start = name_end + 1;
@@ -801,7 +1002,7 @@ fn flag(t: &[u8], i: usize, found: &mut Vec<Needle>) -> Option<(Range<usize>, &'
         end = if quoted { word } else { value_end(t, start) };
     }
     let value = &t[start..end];
-    if !kind.hides(value) {
+    if end == t.len() && end < all || !kind.hides(value) {
         return None;
     }
     if kind.mark() != REMOVED {
@@ -815,6 +1016,16 @@ fn login(t: &[u8], start: usize, found: &mut Vec<Needle>) -> Option<(Range<usize
     /// How far one is looked for that a `/` does not end.
     const FAR: usize = 512;
     let ends = |b: u8| b.is_ascii_whitespace() || is_quote(b) || b"\\<>".contains(&b) || b == 0;
+    if t[start - 1] != b'/' {
+        // In a URL within another one all of these signs may be escapes, as its slashes are. An escape of its own is one twice.
+        let sign = |i: &usize| if t[*i] == b'%' { t.get(i + 1..i + 3).and_then(hex).map_or(b'%', |c| c as u8) } else { t[*i] };
+        let end = (start..t.len()).find(|i| t[*i] == b'&' || ends(sign(i)) || b"/?#".contains(&sign(i))).unwrap_or(t.len());
+        let at = (start..end).rev().find(|i| sign(i) == b'@')?;
+        if let Some(colon) = (start..at).find(|i| sign(i) == b':') {
+            find(found, &t[colon + if t[colon] == b'%' { 3 } else { 1 }..at], Name::Secret);
+        }
+        return (at > start).then_some((start..at, SET));
+    }
     let last = |t: &[u8]| t.iter().rposition(|b| *b == b'@');
     let host = &t[start..until(t, start, |b| ends(b) || b"/?#".contains(&b))];
     // One of these three in a password has to be escaped. Where somebody forgot that, what is before it is no host with a port.
@@ -862,9 +1073,8 @@ fn address(t: &[u8], i: usize) -> Option<usize> {
     };
     let begins = match &t[..i] {
         [] => true,
-        // An escape: `\n10.0.0.5`, `%2F10.0.0.5`.
-        [.., b'\\', b'n' | b'r' | b't'] => true,
-        [.., b'%', a, b] if a.is_ascii_hexdigit() && b.is_ascii_hexdigit() => true,
+        // `\n10.0.0.5`, `%2F10.0.0.5`
+        _ if escape(t, i).is_some() => true,
         // The rest of a number, or of a path in Rust: `1.3.6.1.4.1`, `foo::dead::beef`, `<f32 as Add>::add`.
         [.., before, b'.'] if !v6 => !before.is_ascii_alphanumeric(),
         [.., b':', b':'] => t[i].is_ascii_digit(),
@@ -937,12 +1147,21 @@ fn shape(t: &[u8], i: usize) -> Option<Range<usize>> {
             return Some(i..i + prefix.len() + run(prefix.len(), more));
         }
     }
-    // A JSON web token: `{"` in base64, and two dots.
+    // A JSON web token: `{"` in base64, and two dots. One that is encrypted has four, and there may be nothing between the first two.
     if rest.starts_with(b"eyJ") {
-        let head = run(0, b"-_");
-        let body = if rest.get(head) == Some(&b'.') { run(head + 1, b"-_") } else { 0 };
-        if head >= 10 && body >= 10 {
-            return Some(i..i + head + 1 + body + if rest.get(head + 1 + body) == Some(&b'.') { 1 + run(head + body + 2, b"-_") } else { 0 });
+        // Where the next one begins in the same word, this one has ended. It has its own turn.
+        let next = |n: usize| !rest[n - 1].is_ascii_alphanumeric() && rest[n..].starts_with(b"eyJ");
+        let head = (1..rest.len()).find(|n| !(rest[*n].is_ascii_alphanumeric() || b"-_".contains(&rest[*n])) || next(*n)).unwrap_or(rest.len());
+        let (mut end, mut longest) = (head, 0);
+        for _ in 0..4 {
+            if head >= 10 && rest.get(end) == Some(&b'.') {
+                let part = run(end + 1, b"-_");
+                (end, longest) = (end + 1 + part, longest.max(part));
+            }
+        }
+        if longest >= 10 {
+            // Without the dot of a sentence.
+            return Some(i..i + rest[..end].iter().rposition(|b| *b != b'.')? + 1);
         }
     }
     // "Bearer authentication" is a phrase.

@@ -36,8 +36,8 @@ Tags as in [SPEC.md](SPEC.md), plus `[PUBLISHED: source]` as in [V2_IDEAS.md](V2
   by the steps main has timed on the device: §2.6 has those, §4.5, §7.4 and §7.8 count with the lines through them, and §7.6
   and §7.7 with the engine's table ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md#what-a-row-is-worth)). M1 as built runs
   exact decode at 60.9 tok/s where the step model gives 66.1 ([M1_NOTES.md](M1_NOTES.md)).
-- **Every figure is pinned.** `crates/sparkplug-spec/tests/figures.rs` computes each table as printed,
-  and a unit test of the module `hybrid` those of §7.4; the tests are named after the sections.
+- **Every figure is pinned**, but for the second table of §7.7. `crates/sparkplug-spec/tests/figures.rs` computes each table
+  as printed, and a unit test of the module `hybrid` those of §7.4; the tests are named after the sections.
   `[MEASURED-CPU]` figures are host timings (§9), `[MEASURED-CPU-REPLAY]` ones are counted in a replay, and
   `[MEASURED]` ones come from a device. Figures from elsewhere say so: those of
   [V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md), whose commands print them, and what main or the baseline
@@ -93,7 +93,7 @@ lets any accepted path, not only a prefix of the window, become the committed st
   it is accepted more often than **0.10** of the time for a stream alone, 0.30 for four and **0.39** for eight; a second one
   that is right as often from 0.45, 0.62 and 0.71 on `[ESTIMATE]`. The engine picks K by that, anew for every step (§7.6). On
   edits and JSON the best windows have 7 drafts at 1 stream, 5 at 4, and 2 at 8; on all other text 2 to 4, 1 or 2, and 1
-  (§7.7).
+  (§7.7). Those of 4 and 8 streams were replayed with programs of 8 streams and 24 rows, the device's until c533a09.
 - **The lookup drafter is the cheapest long draft.** It adds no weight bytes and no launch: a step with
   K lookup drafts is the K = 0 step plus K rows (§2.1). It drafts only what the sequence already holds:
   quoted text, records, tool calls, code.
@@ -125,7 +125,8 @@ lets any accepted path, not only a prefix of the window, become the committed st
   engine plans a round for all of them: who shares a program, how deep its windows are, and whose drafts are in them. With the
   hybrid drafter that makes 8 %, 3 % and 6 % more than MTP drafts alone at 4, 8 and 16 streams on this repository's texts, and
   0.3 % to 0.6 % on the model's own. Without a plan the same drafts lose up to 12 % `[ESTIMATE]`
-  ([V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md) §7).
+  ([V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md) §7). These replays had programs of 8 streams and 24 rows as well; the
+  device takes 16 and 32 since c533a09.
 - **200 tok/s at c1** is reached by a chain of 6 or 7 lookup drafts on one Spark where the conditional
   acceptance is at least **0.85** on the step model, **0.86** by the engine's table and **0.90** by the line (§2.6), and under
   TP = 2 by 3 to 5 drafts where it is at least **0.66** (§2.1, §2.5). In the replays a stream alone passes it on whole-file
@@ -545,8 +546,8 @@ what `accepted_prediction_tokens` and `rejected_prediction_tokens` in OpenAI's u
 
 **What it is worth** `[ESTIMATE]` ([V2_LOOKUP_ACCEPTANCE.md](V2_LOOKUP_ACCEPTANCE.md) §7.6): nothing where the prompt has
 the text, since lookup finds it there. Where only the client has it, as with a file, a task or a question that is answered
-again, 58 % to 153 % more tokens per second at one stream, 50 % to 93 % at four and 24 % to 47 % at eight. One that is
-wrong costs up to 1.4 %.
+again, 58 % to 153 % more tokens per second at one stream, 50 % to 93 % at four and 24 % to 47 % at eight, the last two in
+programs of 24 rows, the device's until c533a09. One that is wrong costs up to 1.4 %.
 
 **What calls it.** The engine, right behind `begin`: `HostDrafter::predict`, with `GenerateRequest::prediction`, which the
 server fills from the body's `prediction` (§7.4). The step that emits the first token already verifies a window of it. A
@@ -720,7 +721,7 @@ position from Philox4x32-10 keyed by the request seed. A candidate's weight is
 and the device's K14 all run (`rng::exp64`, the bits of `sparkplug_core::numerics::exp64`). `min_p`
 keeps the candidates of weight at least `min_p`, `top_k` the first k of them by logit, and `top_p` the
 shortest prefix whose share of the weight still kept reaches `top_p`; after `min_p`, nothing depends on
-the candidates it dropped.
+the candidates it dropped. A candidate without a weight, masked or too far behind the best one, is never kept.
 
 ### 5.1 The equality rule on a tree
 
@@ -768,7 +769,8 @@ above 0 a greedy draft `d` is accepted with probability `p(d)`, however good the
   `min_p`, `top_k` or `top_p` draws among the candidates it keeps, and a draft outside them is never
   accepted. `Verifier::coupled_drafts` ranks what the same parameters keep of the drafter's row: given
   the trunk's row its first draft is the trunk's sample under every truncation
-  (`coupled_drafts_follow_the_truncation_of_the_sampler`).
+  (`coupled_drafts_follow_the_truncation_of_the_sampler`). Like the sampler it refuses a row that is broken, at every
+  temperature: one with a logit that is no number or +∞, or with every token masked. `gumbel_top_k` leaves such logits out.
 - The rule stays equality, so §5.1 applies unchanged: any tree, and the sequence does not depend on the
   drafter `[PUBLISHED: Daliri, Musco and Suresh, arXiv 2408.07978]`.
 
@@ -797,7 +799,8 @@ does the sequence. The drafter's side of the
 contract is `DraftDists`: the first `deterministic(row)` children involved no randomness, every later
 child was drawn from `dist(row)` restricted to the tokens that are not yet a child (`sample_children`
 does exactly that), and whether a row gets another child never depends on the token that would be
-drawn. `tests/exactness.rs` shows that the tests see a drafter that breaks the contract. Such a drafter changes the
+drawn. A token that `dist(row)` lists more than once has the sum of its weights. `tests/exactness.rs` shows
+that the tests see a drafter that breaks the contract. Such a drafter changes the
 distribution, but whatever it declares, no rule emits a token that the trunk rules out: one that is masked, or that a
 truncation dropped (230f219).
 
@@ -860,6 +863,8 @@ Conventions, with `p` the position of row 0, `b` the ring base and `E` the entri
 - A stop token ends the emission with itself (`stop_hit`); `max_emit` ends it at the request's budget.
 - A ring with fewer than `rows + 1` entries, a ring base outside the ring, a `max_emit` of 0 and
   sampling parameters out of range are refused before anything is sampled.
+- A row of `SparseRows` whose count is over the stride, or that the lists end before, has no candidates. Nothing is
+  sampled from it: the step is refused.
 
 ## 6. Co-routing
 
@@ -872,6 +877,7 @@ routed experts its rows do not share.
 - `route()` is the selection of K05: `key = σ(logit) + bias`, the 10 largest keys, `w = σ(logit)`,
   adaptive pruning (`min_k = 6`, `cum_mass = 0.90`), weights renormalised to `routed_scale = 3.16`.
   Given the same logits the ids and the weights are those of the reference backend, bit for bit.
+  A row whose experts all weigh 0 is refused, because K05 divides by their sum.
   `set_routes()` takes the `ids` and `w` K05 wrote instead.
 - `plan()` builds the **expert union**: each distinct routed expert once, in increasing id, with the
   `(row, slot, weight)` entries it serves in (row, slot) order (`union()`, `entries()`), and for every
@@ -915,15 +921,15 @@ with the rows above them.
 |---|---|---|
 | `Exact` | always | `speculative` |
 | `DropRows { max_experts }` | the expert union stays within `max_experts`, or the row adds nothing to it | `speculative` |
-| `DropByValue { experts_per_token }` | it adds at most `path probability × experts_per_token` routed experts to the union; 40.9 at the published operating point (§2.2) | `speculative` |
+| `DropByValue { experts_per_token }` | it adds at most `path probability × experts_per_token` routed experts to the union, or none; 40.9 at the published operating point (§2.2) | `speculative` |
 | `TrimRoutes { max_experts, min_keep }` | at least `min_keep` of its routes fit, or all of them when it has fewer; routes to routed experts beyond the budget are removed and the rest rescaled to the same total | **`lossy`** |
 
 - **Dropping a row changes no distribution.** A dropped row runs no routed expert, and it and every row
   below it are dead. No live row reads a dead row's KV rows (attention sets) or GDP state (parent
   rows), and the verifier never uses a dead row's logits (§5.5). The step emits the tokens it would
   have emitted, possibly fewer of them.
-- **Trimming does.** A trimmed row no longer computes the model. Such rows are reported in `altered()`:
-  a `speculative` step must clear them from the live set, and a step that keeps them is `lossy` and
+- **Trimming does.** A trimmed row no longer computes the model. Such rows are reported in `altered()`, however little
+  the lost route weighed: a `speculative` step must clear them from the live set, and a step that keeps them is `lossy` and
   waits for G-Q1 and G-Q2 like every lever that changes outputs.
 - **The planner is the reference of a device kernel, not a host stage.** Router logits exist in the
   middle of a step; reading them on the host would cost a synchronisation per latent MoE. On the device
@@ -1158,7 +1164,8 @@ n is never 0, because a drafter that does not run cannot show that it has recove
   occurrences agree on it if it is the first of its chain, and what became of the token it is copied from; in a
   broken copy, by how many of its tokens have come back.
 - An MTP draft is rated by its depth. Its prior is the published acceptance. (The engine keeps its own count of them for
-  every request, and starts from what main's decode suite had: `k::Acceptance`.)
+  every request, and starts from what main's decode suite had: `k::Acceptance`. Where it picks K it goes by the draft head's
+  score of each draft too, which this drafter is not shown.)
 - A prior weighs as much as 8 observations. Each observation fades the earlier ones of its kind, by 0.98 for
   lookup drafts and 0.97 for MTP drafts.
 - **Every chain on offer is compared with the tokens that were emitted, whether or not the step ran it.** The
@@ -1216,8 +1223,8 @@ one request has at hand is in `engine/window.rs`), as follows:
 
 | Part of the turn | Where |
 |---|---|
-| What a window can hold | `Drafting::look`, from `step_entry`, once for every slot and step, before the plan. It asks the drafter for its proposals. For every depth from 0 to 7 the window then begins the chain that is expected to emit the most tokens: a proposal, or the MTP drafts that the last program left. The request's constraint cuts each where it breaks the rules, and carries it on where the text is certain. |
-| How likely the drafts are right | The hybrid drafter says so. For the MTP drafts, the certain text and a drafter that cannot tell, the engine goes by how often such drafts for the request were right so far (`k::Acceptance`), whether a row verified them or not. |
+| What a window can hold | `Drafting::look_with_confidence`, from `step_entry`, once for every slot and step, before the plan (`look` is the same without the draft head's scores, for the replays). It asks the drafter for its proposals. For every depth from 0 to 7 the window then begins the chain that is expected to emit the most tokens: a proposal, or the MTP drafts that the last program left. The request's constraint cuts each where it breaks the rules, and carries it on where the text is certain. |
+| How likely the drafts are right | The hybrid drafter says so. For the MTP drafts, the certain text and a drafter that cannot tell, the engine goes by how often such drafts for the request were right so far (`k::Acceptance`), whether a row verified them or not. Of an MTP draft the screened draft head has a score as well (`SpkStepCtl::draft_confidence`, since ba361fc). Where the engine picks K, the score stands in place of the count for the drafts at hand, and is averaged with it for those to be made next ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md#what-a-row-is-worth)). |
 | Which slots share a program, and how deep it is | `plan_steps`, for all slots of the round together (§7.6). |
 | The window | `Drafting::write` puts the drafts into the entry's control block, unless they are the MTP drafts that are there already. `place` writes the blocks before every program with a window that the host wrote, also where rows and K are those of the step before. |
 | MTP drafts for the step after | `KRule::make`, for each program of the plan: as many for all of its slots as pay for them together. A slot that copies counts as likely as its copy breaks. None where all windows are copies. |
@@ -1381,7 +1388,7 @@ can, which knows who shares the program:
 
 | Question | Who answers it | What by |
 |---|---|---|
-| What could a stream's next window hold, at each depth from 0 to 7, and how many tokens would it emit? | `Drafting::look`, from the proposals of the stream's drafter, the MTP drafts at hand and its constraint | the text (§3.2, §3.3), and how often such drafts were right for this request |
+| What could a stream's next window hold, at each depth from 0 to 7, and how many tokens would it emit? | `Drafting::look_with_confidence`, from the proposals of the stream's drafter, the MTP drafts at hand and its constraint | the text (§3.2, §3.3), how often such drafts were right for this request, and the draft head's score of each MTP draft (§7.4) |
 | Who shares a program, and how deep are its windows? | `plan_steps`, for all streams of the round at once | those tokens, and the table |
 | How many MTP drafts are made for the step after? | `KRule::make`, for each program | how often they were right, how likely each slot has use for them, and the table |
 | Which tokens come? | verification, and nobody else (§5.1) | the trunk |
@@ -1445,7 +1452,8 @@ The programs of these replays have 8 streams and 24 rows at most, as the device'
 
 ### 7.7 How deep windows go
 
-The tables of this section are for programs of 8 streams and 24 rows at most, the device's until c533a09.
+The tables of this section are for programs of 8 streams and 24 rows at most, the device's until c533a09, but for the
+second one: it has the copies in programs of 16 streams and 32 rows.
 
 **Copies.** What the plan makes of a round in which every stream copies, by the engine's table: how many drafts a window has,
 where a draft behind right ones is right as often as the first column says, and in brackets how many streams share a program
@@ -1460,8 +1468,24 @@ if it takes more than one `[ESTIMATE]`:
 | 0.8 and 0.9 | 7 | 7 | 5 | 3 | 2 | 2 (8 + 8) |
 | always | 7 | 7 | 5 | 7 (3 + 3) | 5 (4 + 4) | 7 and 5 (3 + 3 + 3 + 3 + 4) |
 
-- **From four streams on it is the 24 rows of a program that bound them**: 6 for each of four windows, 4 for each of six, 3
-  for each of eight.
+The same with 16 streams and 32 rows to a program, as `plan_steps` has it now `[ESTIMATE]`. The engine's table has no times
+of its own for more than eight streams. It carries on the last two in a straight line, by which a second row costs 0.81 ms a
+stream at sixteen and 1.13 at eight. So the last column says less than the others. By the table of `tools/step_sim`
+(`step_costs.json`, kernels of 6562d82), which has such programs, it is 0 at 0.3 and the same from 0.5 on. No test holds this
+table. It comes from a copy of the plan in Python that gives every cell of the first one:
+
+| A copy goes on | 1 stream | 2 | 4 | 6 | 8 | 16 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0.3 | 1 | 1 | 1 | 1 | 0 | 1 |
+| 0.5 | 2 | 2 | 1 | 1 | 1 | 1 |
+| 0.6 | 2 | 3 | 2 | 1 | 1 | 1 |
+| 0.7 | 4 | 3 | 3 | 4 | 2 | 1 |
+| 0.8 | 7 | 7 | 6 | 4 | 3 | 1 |
+| 0.9 | 7 | 7 | 7 | 4 | 3 | 1 |
+| always | 7 | 7 | 7 | 4 | 7 (4 + 4) | 7 (4 + 4 + 4 + 4) |
+
+- **From four streams on it is the rows of a program that bound them.** 24 rows are 6 for each of four windows, 4 for each
+  of six and 3 for each of eight. 32 are 8, 5, 4, and 2 for each of sixteen.
 - **Another pass over the weights for deeper windows pays only for copies that are nearly certain**, as those of a prediction
   that has held for a while.
 
@@ -1718,11 +1742,17 @@ cores; every figure is of one run, the quietest of eight on both cores.
   emitted. `replay_engine` does it, with a request for every stream: records, quoted text, code and text that does not
   repeat, a quarter of them each. With the hybrid drafter that is 0.8 to 1.3 µs per stream on an X925 core. These two rows
   need the feature (`--features engine`), and are of later runs on a busier machine, at load averages of 44 to 77: of each
-  figure the least median of sixteen.
+  figure the least median of sixteen. They are from before c533a09: a program had 8 streams at most, so sixteen took two or
+  more.
 - **A busy memory costs more than a busy core.** In the other runs, at load averages of 14 to 27, the rows that read large
   tables took up to 1.5 times as long as here. Three rows in four stayed within 6 %.
 - **The co-routing planner** over the 28 latent MoEs of a step is 308 µs at 8 rows and 622 µs at 16 on an X925
   core: a reference, not a host stage (§6.3).
+- **Verification has become faster since this table was made** (92fdafe). Old and new taking turns on one machine
+  `[MEASURED-CPU]`, a greedy step of 8 rows takes 0.3 µs instead of 0.5 with 40 candidates each, and 2.9 instead of 5.9 with
+  512. A row of 512 candidates of which a grammar leaves 50 is sampled in 0.9 µs instead of 4.5. The rejection rule takes
+  14 µs instead of 48 with 512 tokens declared and 512 kept. The benchmark has a line for a masked row and one for a long
+  declared list, which the table has not.
 
 Memory, fixed at construction (`a_structure_holds_the_bytes_it_reports`):
 
@@ -1791,18 +1821,18 @@ lookup.extend(out.emitted());                                     // out.rollbac
 
 ### 10.2 Tests and what they establish
 
-`cargo test -p sparkplug-spec`: 129 unit tests and 44 integration tests, CPU only, and with the feature `engine`
+`cargo test -p sparkplug-spec`: 152 unit tests and 47 integration tests, CPU only, and with the feature `engine`
 6 more for the seam of §7.4 and the replay of the engine's loop. The engine's host windows, the hybrid drafter in the
 engine and the step of a draft tree are tested in `sparkplug-models` (§7.1, §7.4, §7.5).
 
 | File | Establishes | Size |
 |---|---|---|
-| `tests/exactness.rs` | Equality emits the K = 0 sequence for any tree, any dead rows and both draws. Rejection preserves the joint distribution of the first three emitted tokens for drawn, deterministic and mixed children. Greedy is exact under both rules. Acceptance matches theory. Two wrong rules fail the same tests. | 1,500 sequences × 5 draft styles, over 20,000 accepting steps; 150,000 trials per histogram: χ² p > 10⁻⁴, total variation < 0.02; the wrong rules at p < 10⁻¹² |
+| `tests/exactness.rs` | Equality emits the K = 0 sequence for any tree, any dead rows and both draws. Rejection preserves the joint distribution of the first three emitted tokens for drawn, deterministic and mixed children. Greedy is exact under both rules. Acceptance matches theory. The rejection rule is the one written out over lists, in whatever order the drafter's tokens stand and however often one is listed. Two wrong rules fail the same tests. | 1,500 sequences × 5 draft styles, over 20,000 accepting steps; 150,000 trials per histogram: χ² p > 10⁻⁴, total variation < 0.02; the wrong rules at p < 10⁻¹² |
 | `tests/rollback.rs` | I3, I6, I7 and I8 through the whole pipeline on a toy model that reads only the window record: lookup drafter and a second drafter merged, rows dropped under a budget, verification, rollback, GDP checkpoints. The rejection rule leaves the state of what it emitted. | 36,000 tokens at mean_a above 2.0; over 15,000 jumps, 8,000 dropped rows, 800 live cuts, 400 KV moves |
 | `tests/hybrid.rs` | The hybrid drafter's windows, filled from both drafters over a toy trunk: under equality the K = 0 sequence, at temperature 0 and above it; under rejection the joint distribution of the first tokens, each draft accepted as often as under equality. A rule that accepts likely drafts outright fails the same test. Whatever a request predicts (§3.6), it emits the K = 0 sequence, and the right prediction fills every window. | 240 settings of two 400-token requests, over 10,000 accepted drafts; 192 requests of 300 tokens with four kinds of prediction; 120,000 trials per histogram: χ² p > 10⁻⁴, total variation < 0.02; the wrong rule at p < 10⁻⁹ |
 | `tests/seam.rs` | Parity with the engine's reference backend (§7.3). | see §7.3 |
-| `tests/no_alloc.rs` | No allocation after construction, predictions included; the bytes every structure reports. | 2,000 steps per loop |
-| `tests/figures.rs` | Every figure of this document that was not measured on a machine, those of §7.4 excepted (`hybrid`). | 11 tests, one per section with figures |
+| `tests/no_alloc.rs` | No allocation after construction, predictions included, nor for what a step meets rarely: a masked row, a long declared list, a full builder, refused input; the bytes every structure reports. | 2,000 steps per loop, 200 of the rare ones |
+| `tests/figures.rs` | Every figure of this document that was not measured on a machine, those of §7.4 (`hybrid`) and the second table of §7.7 excepted. | 11 tests, one per section with figures |
 | `lookup` unit tests | The longest match is the longest there is; a running match runs no search; overlapping copies; `truncate`; fixed memory and forgetting; wrap at 2³²; candidate ranking and confidences, whatever the room for them and past 64 continuations; the calibrator. A prediction is what comes next, whatever else would match, in rings of 16 to 4,096 tokens; behind it the index is that of the same tokens pushed. | 15,000 positions against brute force |
 | `automaton` unit tests | The suffix link leads to the longest match there is, and the hash index finds the same one; runs and periods; a cleared automaton is as new. | |
 | `acceptance`, `trace`, `offer`, `shape` unit tests | A rate starts at its prior and follows the text; tokens are marked with what their copy said of them; a copy that broke goes on behind the change, and three tokens are no copy; what was on offer is learned from whether it ran or not; what came of a prediction is what a search over the two texts says; the shape follows the confidence, a prefix of the ranking is priced as the window it is, and a branch learns from the steps that break the spine. | |

@@ -1,12 +1,14 @@
 """Functions as tools: how they are described to the model, and how its calls are run."""
 import asyncio
+import functools
 import time
 import unittest
+import warnings
 from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
 from support import CLIENTS  # noqa: F401  First: it says where the client is.
 
-from sparkplug_client import Response, function_tool
+from sparkplug_client import Response, ToolCall, function_tool
 from sparkplug_client._answers import ChatAnswer
 from sparkplug_client._tools import tool_for_chat, tool_for_response
 
@@ -119,6 +121,7 @@ class Run(unittest.TestCase):
             ("divide", '{"a": 1, "c": 2}', "Error: TypeError: .*unexpected keyword argument 'c'"),
             ("divide", '{"a": 1, "b"', "Error: JSONDecodeError: "),
             ("divide", "[1, 2]", r"Error: ValueError: the arguments are not a JSON object: \[1, 2\]"),
+            ("divide", "[" * 100_000, "Error: ValueError: the arguments are nested too deeply"),
             ("table", "{}", "Error: TypeError: keys must be str"),
             ("multiply", "{}", "Error: there is no function 'multiply'; there are: divide, table"),
         ]:
@@ -153,6 +156,33 @@ class Run(unittest.TestCase):
         self.assertEqual([result["content"] for result in results], ["1", "2", "3"])
         with self.assertRaisesRegex(TypeError, "slow is a coroutine function.*arun_tools"):
             answer.run_tools([slow, quick])
+
+    def test_a_coroutine_function_that_does_not_look_like_one(self):
+        """With a decorator around it that shows only when it is called. The model is not to read that there is `<coroutine object>`."""
+
+        def decorated(function: Any) -> Any:
+            @functools.wraps(function)
+            def wrapper(*args: Any, **kwargs: Any) -> Any:
+                return function(*args, **kwargs)
+
+            return wrapper
+
+        @decorated
+        async def slow(n: int) -> int:
+            return n
+
+        answer = chat_answer(("slow", '{"n": 1}'))
+        with warnings.catch_warnings(record=True) as warned:
+            warnings.simplefilter("always")
+            with self.assertRaisesRegex(TypeError, "^slow is a coroutine function: .*arun_tools"):
+                answer.run_tools([slow])
+        self.assertEqual(warned, [], "none was left that nobody waits for")
+        self.assertEqual(asyncio.run(answer.arun_tools([slow]))[0]["content"], "1")
+
+    def test_the_arguments(self):
+        for arguments, message in [("[" * 100_000, "^the arguments are nested too deeply$"), ('"x"', "^the arguments are not a JSON object: "), ("", "Expecting value")]:
+            with self.assertRaisesRegex(ValueError, message):
+                ToolCall("id0", "f", arguments).kwargs()
 
 
 if __name__ == "__main__":

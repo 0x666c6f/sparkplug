@@ -18,15 +18,15 @@ mod writer;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 
-use crate::format::{align_up, Kind, Layout, Loc, RecordError, RecordHeader, BLOCK, RECORD_HEADER_BYTES};
-use crate::index::{Index, Node, Rec};
+use crate::format::{align_up, Kind, Layout, Loc, RecordError, RecordHeader, BLOCK, DEL_BYTES, EMPTY_FRAME_BYTES, RECORD_HEADER_BYTES};
+use crate::index::{Index, Node, Pin, Rec};
 use crate::key::{child_key, Key, Namespace};
 use crate::vfs::{AlignedBuf, VFile, Vfs};
 use crate::SsdCacheError;
@@ -37,6 +37,8 @@ pub trait Observer: Send + Sync {
     fn committed(&self, _records: &[(Kind, Key)]) {}
     /// Records about to be deleted (evicted, or dropped as corrupt): they may be gone from now on.
     fn deleting(&self, _records: &[(Kind, Key)]) {}
+    /// Those of them that stay on the drive, because that could not be recorded: a later open may find them again.
+    fn left(&self, _records: &[(Kind, Key)]) {}
 }
 
 /// How log segments are opened.
@@ -68,11 +70,12 @@ pub struct SsdCacheConfig {
     pub hash_threads: usize,
     /// The manifest is rewritten as a snapshot once it exceeds twice a snapshot's size by this much. It
     /// also holds storage for that much more, on top of the budget: a filesystem that has nothing left
-    /// must still take the frame that says what is deleted, or nothing could ever be given back.
+    /// must still take the frame that says what is deleted, or nothing could ever be given back. With 0 it
+    /// holds none, and the first frame that finds no room ends the writing.
     pub manifest_slack_bytes: u64,
     /// Deletions the manifest records at a time. Their storage goes back before the next ones are recorded.
-    /// A frame of them (56 B each) has to fit into a quarter of `manifest_slack_bytes`: without that much in
-    /// hand nothing is deleted.
+    /// At most as many as fit into a quarter of `manifest_slack_bytes`, 56 B each: without that much in hand
+    /// nothing is deleted.
     pub deletions_per_frame: usize,
     pub io: IoMode,
     pub observer: Option<Arc<dyn Observer>>,
@@ -158,6 +161,11 @@ impl Sizes {
             return Err(SsdCacheError::Config(format!("a budget of {} B cannot hold one restore point ({floor} B)", cfg.budget_bytes)));
         }
         let chunk = align_up(cfg.chunk_bytes, BLOCK).max(record);
+        // What the manifest has in hand at least when it is to record deletions. Without any it holds nothing for them.
+        let in_hand = match cfg.manifest_slack_bytes / 4 {
+            0 => usize::MAX,
+            quarter => (quarter as usize).saturating_sub(EMPTY_FRAME_BYTES) / DEL_BYTES,
+        };
         Ok(Sizes {
             budget: cfg.budget_bytes,
             min_free: cfg.min_free_bytes,
@@ -165,7 +173,7 @@ impl Sizes {
             chunk,
             read_buffer: align_up(cfg.read_buffer_bytes, BLOCK).max(record),
             manifest_slack: cfg.manifest_slack_bytes,
-            del_frame: cfg.deletions_per_frame.max(1),
+            del_frame: cfg.deletions_per_frame.min(in_hand).max(1),
         })
     }
 }
@@ -217,8 +225,8 @@ counters! {
     /// Transactions that did not commit: aborted by the caller, refused for want of room, left
     /// without a parent by an eviction or a damaged record, malformed, or stopped by a write error.
     txns_aborted,
-    /// Transactions refused because no room could be made for them within the budget and above
-    /// the free-space reserve.
+    /// Transactions refused for want of room: none could be made within the budget and above the
+    /// free-space reserve, or the filesystem took no more.
     txns_refused,
     /// Records a transaction carried that the index already held.
     duplicate_records,
@@ -271,7 +279,7 @@ pub(crate) struct State {
     pub segments: HashMap<u32, Segment>,
     /// Records a reader found corrupt; the writer deletes them.
     pub drops: Vec<(Kind, Key)>,
-    /// GDP checkpoints used since the last manifest frame (their new LRU ticks are not durable yet).
+    /// GDP checkpoints used since a manifest frame last said so (their new LRU ticks are not durable yet).
     pub touched: Vec<Key>,
     /// Nodes a reader unpinned that may now lead nowhere; the writer prunes them.
     pub prune: Vec<Key>,
@@ -307,13 +315,20 @@ impl State {
         }
     }
 
+    /// How many restore points are in `touched`, now that each is there once, and none that is gone.
+    fn count_touched(&mut self) -> usize {
+        self.touched.sort_unstable();
+        self.touched.dedup();
+        let index = &self.index;
+        self.touched.retain(|key| index.get(key).is_some_and(|n| n.ckpt.is_some()));
+        self.touched.len()
+    }
+
     /// Pins the restore point `key`, which counts as used now.
-    fn hold(&mut self, key: &Key) -> bool {
-        let held = self.index.pin(key);
-        if held {
-            self.touch(key);
-        }
-        held
+    fn hold(&mut self, key: &Key) -> Option<Pin> {
+        let pin = self.index.pin(key)?;
+        self.touch(key);
+        Some(pin)
     }
 }
 
@@ -466,6 +481,7 @@ pub(crate) enum Msg {
     Begin {
         txn: u64,
         parent: Key,
+        bytes: u64,
         promise: Promise,
     },
     Data {
@@ -489,15 +505,21 @@ pub(crate) enum Msg {
     Shutdown,
 }
 
-struct Handle {
+/// The way to the writer thread, and what it shares with everybody else. It does not keep the store open.
+pub(crate) struct Link {
     sh: Arc<Shared>,
     tx: SyncSender<Msg>,
+}
+
+/// Keeps the store open: the last one who lets go of it stops the writer thread, and waits for it.
+struct Handle {
+    link: Arc<Link>,
     writer: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        let _ = self.tx.send(Msg::Shutdown);
+        let _ = self.link.tx.send(Msg::Shutdown);
         if let Some(t) = self.writer.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = t.join();
         }
@@ -512,6 +534,9 @@ pub struct OpenReport {
     /// The generation replayed, if there was one.
     pub replayed_generation: Option<u64>,
     pub replayed_frames: u64,
+    /// Frames of the replayed manifest that have been damaged since they were written. What they said is lost,
+    /// with everything that hangs from it, unless the generation before was still there to say it.
+    pub lost_frames: u64,
     /// The replayed manifest ended in bytes that were not a valid frame.
     pub torn_tail: bool,
     pub strips: u64,
@@ -609,6 +634,8 @@ pub struct Restore {
     have: u64,
     /// KV strips in ascending order, then the GDP checkpoint.
     plan: Vec<Planned>,
+    /// Keeps the node of that one, until this is dropped.
+    pin: Option<Pin>,
 }
 
 impl Restore {
@@ -739,11 +766,10 @@ impl Restore {
         let sh = self.sh.clone();
         let mut st = sh.lock();
         let Some(plan) = sh.walk(&st, tokens, self.have, lost - 1, self.enough) else { return false };
-        if !plan.last().is_some_and(|checkpoint| st.hold(&checkpoint.key)) {
-            return false;
-        }
-        let before = std::mem::replace(&mut self.plan, plan);
-        self.let_go(st, &before);
+        let Some(pin) = plan.last().and_then(|checkpoint| st.hold(&checkpoint.key)) else { return false };
+        self.plan = plan;
+        let before = self.pin.replace(pin);
+        self.let_go(st, before);
         true
     }
 
@@ -758,13 +784,14 @@ impl Restore {
         }
     }
 
-    /// Unpins the restore point of `plan`.
-    fn let_go(&self, mut st: MutexGuard<'_, State>, plan: &[Planned]) {
-        let Some(checkpoint) = plan.last() else { return };
+    /// Unpins a restore point.
+    fn let_go(&self, mut st: MutexGuard<'_, State>, pin: Option<Pin>) {
+        let Some(pin) = pin else { return };
+        let key = pin.key;
         // It may have been dropped as corrupt while this held the node: readers do not change the tree,
         // so the node is handed to the writer.
-        if st.index.unpin(&checkpoint.key) {
-            st.prune.push(checkpoint.key);
+        if st.index.unpin(pin) {
+            st.prune.push(key);
             drop(st);
             let _ = self.tx.try_send(Msg::Wake);
         }
@@ -773,7 +800,8 @@ impl Restore {
 
 impl Drop for Restore {
     fn drop(&mut self) {
-        self.let_go(self.sh.lock(), &self.plan);
+        let pin = self.pin.take();
+        self.let_go(self.sh.lock(), pin);
     }
 }
 
@@ -876,18 +904,22 @@ impl Drop for Chunk {
     }
 }
 
-/// The writer's side of a [`Receipt`]. Dropped without an answer, the answer is no.
+/// The writer's side of a [`Receipt`]. The first answer counts. Dropped without one, the answer is no.
 pub(crate) struct Promise(Arc<OnceLock<bool>>);
 
 impl Promise {
     pub fn keep(&self) {
         let _ = self.0.set(true);
     }
+
+    pub fn refuse(&self) {
+        let _ = self.0.set(false);
+    }
 }
 
 impl Drop for Promise {
     fn drop(&mut self) {
-        let _ = self.0.set(false);
+        self.refuse();
     }
 }
 
@@ -901,6 +933,11 @@ impl Receipt {
     /// room for it, the node it was to hang from has gone or goes next, or writing has stopped.
     pub fn committed(&self) -> Option<bool> {
         self.0.get().copied()
+    }
+
+    /// Whether the answer is no.
+    pub fn refused(&self) -> bool {
+        self.committed() == Some(false)
     }
 }
 
@@ -916,6 +953,11 @@ pub struct SpillTxn {
 }
 
 impl SpillTxn {
+    /// Whether the writer has given it up already. Then whatever else is copied for it is copied for nothing.
+    pub fn refused(&self) -> bool {
+        self.receipt.refused()
+    }
+
     /// Hands a filled chunk to the writer.
     pub fn submit(&mut self, chunk: Chunk) {
         if !chunk.is_empty() && !self.broken && self.tx.try_send(Msg::Data { txn: self.id, chunk }).is_err() {
@@ -942,13 +984,63 @@ impl Drop for SpillTxn {
     }
 }
 
+/// For whoever watches a store that is not theirs. What they get is no handle: with the last one of these goes the wait
+/// for the writer, which is for the thread that closes the store and not for the one that reads its counters.
 #[derive(Clone)]
-pub(crate) struct WeakSsdPrefixCache(std::sync::Weak<Handle>);
+pub(crate) struct WeakSsdPrefixCache(std::sync::Weak<Link>);
 
 impl WeakSsdPrefixCache {
     /// `None` once the store is closed.
-    pub fn upgrade(&self) -> Option<SsdPrefixCache> {
-        self.0.upgrade().map(|inner| SsdPrefixCache { inner })
+    pub fn upgrade(&self) -> Option<Arc<Link>> {
+        self.0.upgrade()
+    }
+}
+
+impl Link {
+    /// [`SsdPrefixCache::writes_enabled`].
+    fn writes_enabled(&self) -> bool {
+        !self.sh.writes_disabled.load(Ordering::Relaxed) && !self.sh.distrusted.load(Ordering::Relaxed)
+    }
+
+    /// [`SsdPrefixCache::stats`].
+    pub fn stats(&self) -> Stats {
+        let mut s = self.sh.counters.snapshot();
+        s.writes_disabled = !self.writes_enabled();
+        s.budget_bytes = self.sh.sizes.budget;
+        s
+    }
+
+    /// [`SsdPrefixCache::mark`].
+    pub fn mark(&self) -> u64 {
+        self.sh.next_record.load(Ordering::Acquire)
+    }
+
+    /// [`SsdPrefixCache::distrust`].
+    pub fn distrust(&self, mark: u64, timeout: Duration) -> Result<u64, SsdCacheError> {
+        let sh = &self.sh;
+        // What is on its way to the writer does not commit.
+        sh.distrusted.store(true, Ordering::SeqCst);
+        let failed = |why: &str| SsdCacheError::Io(format!("{why}; records that are in doubt may still be in {}", sh.dir.display()));
+        self.ask(|done| Msg::Distrust { since: mark, done }, timeout).unwrap_or_else(|why| Err(failed(why)))
+    }
+
+    /// Hands the writer a question and waits for the answer, but for no longer than `timeout`: the writer may be stuck
+    /// in a write, and its queue full.
+    fn ask<T>(&self, question: impl FnOnce(std::sync::mpsc::Sender<T>) -> Msg, timeout: Duration) -> Result<T, &'static str> {
+        const LATE: &str = "the writer did not get to it in time";
+        const GONE: &str = "the writer is gone";
+        let started = Instant::now();
+        let (done, answer) = std::sync::mpsc::channel();
+        let mut msg = question(done);
+        while let Err(refused) = self.tx.try_send(msg) {
+            msg = match refused {
+                TrySendError::Full(msg) if started.elapsed() < timeout => msg,
+                TrySendError::Full(_) => return Err(LATE),
+                TrySendError::Disconnected(_) => return Err(GONE),
+            };
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        answer.recv_timeout(timeout.saturating_sub(started.elapsed())).map_err(|e| if e == RecvTimeoutError::Timeout { LATE } else { GONE })
     }
 }
 
@@ -968,7 +1060,7 @@ impl SsdPrefixCache {
 
     /// As [`SsdPrefixCache::open`], on any filesystem (the simulation, in tests).
     pub fn open_on(vfs: Arc<dyn Vfs>, dir: &Path, ns: &Namespace, cfg: SsdCacheConfig) -> Result<(SsdPrefixCache, OpenReport), SsdCacheError> {
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let layout = ns.layout();
         let sizes = Sizes::resolve(&cfg, &layout)?;
         let hash_pool = rayon::ThreadPoolBuilder::new()
@@ -1015,16 +1107,20 @@ impl SsdPrefixCache {
         let writer =
             std::thread::Builder::new().name("spk-ssd-writer".into()).spawn(move || w.run()).map_err(|e| SsdCacheError::io("spawning the writer thread", e))?;
         report.open_micros = started.elapsed().as_micros() as u64;
-        Ok((SsdPrefixCache { inner: Arc::new(Handle { sh, tx, writer: Mutex::new(Some(writer)) }) }, report))
+        Ok((SsdPrefixCache { inner: Arc::new(Handle { link: Arc::new(Link { sh, tx }), writer: Mutex::new(Some(writer)) }) }, report))
+    }
+
+    fn link(&self) -> &Arc<Link> {
+        &self.inner.link
     }
 
     fn sh(&self) -> &Arc<Shared> {
-        &self.inner.sh
+        &self.link().sh
     }
 
     /// A reference that does not keep the store open.
     pub(crate) fn downgrade(&self) -> WeakSsdPrefixCache {
-        WeakSsdPrefixCache(Arc::downgrade(&self.inner))
+        WeakSsdPrefixCache(Arc::downgrade(self.link()))
     }
 
     pub fn namespace(&self) -> &Namespace {
@@ -1058,12 +1154,10 @@ impl SsdPrefixCache {
         add(&sh.counters.lookups, 1);
         // The limit itself is worth it, however little that gains.
         let plan = sh.walk(&st, tokens, floor, limit, enough.min(limit))?;
-        if !st.hold(&plan.last()?.key) {
-            return None;
-        }
+        let pin = st.hold(&plan.last()?.key)?;
         drop(st);
         add(&sh.counters.lookup_hits, 1);
-        Some(Restore { sh: sh.clone(), tx: self.inner.tx.clone(), enough, have: floor, plan })
+        Some(Restore { sh: sh.clone(), tx: self.link().tx.clone(), enough, have: floor, plan, pin: Some(pin) })
     }
 
     /// How many of `keys` — `key(stride)`, `key(2·stride)`, … of one path — are nodes, counted
@@ -1085,16 +1179,16 @@ impl SsdPrefixCache {
     }
 
     /// Whether the store still writes. It stops for good at the first write or flush error, and with
-    /// [`SsdPrefixCache::distrust`].
+    /// [`SsdPrefixCache::distrust`]. A lack of room is no such error, unless the filesystem holds no storage for
+    /// the manifest.
     pub fn writes_enabled(&self) -> bool {
-        let sh = self.sh();
-        !sh.writes_disabled.load(Ordering::Relaxed) && !sh.distrusted.load(Ordering::Relaxed)
+        self.link().writes_enabled()
     }
 
     /// A mark in the order of the writes: every record handed over from now on has this number or a
     /// higher one.
     pub fn mark(&self) -> u64 {
-        self.sh().next_record.load(Ordering::Acquire)
+        self.link().mark()
     }
 
     /// The state in the records written since `mark` is in doubt: whoever computed it turned out to compute
@@ -1104,24 +1198,7 @@ impl SsdPrefixCache {
     /// An error means that a later open can: the drive took nothing any more, or did not answer within
     /// `timeout`. Then the namespace has to be deleted by hand.
     pub fn distrust(&self, mark: u64, timeout: Duration) -> Result<u64, SsdCacheError> {
-        let sh = self.sh();
-        // What is on its way to the writer does not commit.
-        sh.distrusted.store(true, Ordering::SeqCst);
-        let deadline = std::time::Instant::now() + timeout;
-        let failed = |why: &str| SsdCacheError::Io(format!("{why}; records that are in doubt may still be in {}", sh.dir.display()));
-        let (done, answer) = std::sync::mpsc::channel();
-        let mut msg = Msg::Distrust { since: mark, done };
-        // The queue may be full, and its writer stuck in a write.
-        while let Err(refused) = self.inner.tx.try_send(msg) {
-            msg = match refused {
-                TrySendError::Full(msg) if std::time::Instant::now() < deadline => msg,
-                TrySendError::Full(_) => return Err(failed("the writer did not get to it in time")),
-                TrySendError::Disconnected(_) => return Err(failed("the writer is gone")),
-            };
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        answer.recv_timeout(left).unwrap_or_else(|_| Err(failed("the writer did not get to it in time")))
+        self.link().distrust(mark, timeout)
     }
 
     /// A free chunk to fill, if there is one. With none, the writer is behind: try again later.
@@ -1134,14 +1211,20 @@ impl SsdPrefixCache {
     /// Starts a transaction whose first new node hangs below `parent` (an existing node, or
     /// [`SsdPrefixCache::root`]). `None` once writes are disabled.
     pub fn begin(&self, parent: Key) -> Option<SpillTxn> {
+        self.begin_sized(parent, 0)
+    }
+
+    /// As [`SsdPrefixCache::begin`], for a transaction whose records take `bytes` on the drive. If they cannot fit,
+    /// whatever is evicted for them, it is refused before anything is.
+    pub fn begin_sized(&self, parent: Key, bytes: u64) -> Option<SpillTxn> {
         if !self.writes_enabled() {
             return None;
         }
         let id = self.sh().next_txn.fetch_add(1, Ordering::Relaxed);
-        let tx = self.inner.tx.clone();
+        let tx = self.link().tx.clone();
         // A full queue means the writer is far behind: the caller tries again later.
         let answer = Arc::new(OnceLock::new());
-        tx.try_send(Msg::Begin { txn: id, parent, promise: Promise(answer.clone()) }).ok()?;
+        tx.try_send(Msg::Begin { txn: id, parent, bytes, promise: Promise(answer.clone()) }).ok()?;
         Some(SpillTxn { id, tx, receipt: Receipt(answer), open: true, broken: false })
     }
 
@@ -1149,26 +1232,17 @@ impl SsdPrefixCache {
     /// fits the budget at all. A spill that cannot fit is not worth starting.
     pub fn fits_path(&self, position: u64) -> bool {
         let sh = self.sh();
-        let strips = position.div_ceil(sh.layout.stride as u64);
-        strips.saturating_mul(sh.layout.stored_bytes(Kind::Kv)).saturating_add(sh.layout.stored_bytes(Kind::Checkpoint)) <= sh.sizes.budget
+        sh.layout.path_bytes(0, position) <= sh.sizes.budget
     }
 
     /// Returns once the writer has finished everything handed to it before this call. `false` if
     /// it did not within `timeout`.
     pub fn flush(&self, timeout: Duration) -> bool {
-        let (tx, rx) = std::sync::mpsc::channel();
-        if self.inner.tx.send(Msg::Barrier(tx)).is_err() {
-            return false;
-        }
-        rx.recv_timeout(timeout).is_ok()
+        self.link().ask(Msg::Barrier, timeout).is_ok()
     }
 
     pub fn stats(&self) -> Stats {
-        let sh = self.sh();
-        let mut s = sh.counters.snapshot();
-        s.writes_disabled = !self.writes_enabled();
-        s.budget_bytes = sh.sizes.budget;
-        s
+        self.link().stats()
     }
 
     /// Every record the index holds, in no particular order.
@@ -1188,7 +1262,15 @@ impl SsdPrefixCache {
 
     /// Checks both tree invariants and the index's counters from scratch.
     pub fn check(&self) -> Result<(), String> {
-        self.sh().lock().index.check()
+        let st = self.sh().lock();
+        st.index.check_but(&st.prune)
+    }
+
+    /// How many deletions readers have asked the writer for that it has not come to. After a [`SsdPrefixCache::flush`]
+    /// there is none, unless there is no storage to record it.
+    pub fn waiting_deletions(&self) -> usize {
+        let st = self.sh().lock();
+        st.drops.len() + st.prune.len()
     }
 
     /// Reads and verifies one record and returns its payload (tools and tests; a restore goes

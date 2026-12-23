@@ -21,6 +21,15 @@ its way out.
 A stream is one request, however many tasks begin it, and it has one reader at a time. A second thread or task that asks
 for the next piece meanwhile gets a `RuntimeError`.
 
+## Where the Python client connects to
+
+`timeout` and `connect_timeout` are seconds above 0, or `None` to wait for ever. Anything else is a `ValueError` when
+the client is made. If the host has several addresses, each gets `connect_timeout`, with `AsyncClient` as with `Client`.
+
+The client talks to the server at `base_url` alone, since the key is for that one. A redirect is an `ApiError` that says
+where it leads. A reply that no sparkplug server gives is a `TransportError` with the beginning of what came, and so is
+one whose length is wrong or which breaks off: nothing that is incomplete passes for the whole.
+
 ## Tests
 
 The tests start real servers with tiny models on the CPU. They build `sparkplug` with cargo if it is not built yet:

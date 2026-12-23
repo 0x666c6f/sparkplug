@@ -240,6 +240,14 @@ class Trees(Case):
         with mock.patch.dict(proto.TREES, both=({**proto.S2, **proto.RING}, ["p5-hook.patch", "p4-ring-hook.patch"], [], [])):
             self.same(proto.tree("both"), proto.CRATE)
 
+    def test_a_patch_the_crate_lacks_applies_to_it(self):
+        """And not only to a tree of the tests, which lacks a hook or both."""
+        lacks = {p.name for p in (HERE / "patches").iterdir()} - set(proto.IN_CRATE)
+        self.assertEqual(lacks, {"p4-compact.patch", "s2-prefill-grid.patch"})
+        for p in lacks:
+            with self.subTest(p), mock.patch.dict(proto.TREES, crate=({**proto.S2, **proto.RING}, ["p5-hook.patch", "p4-ring-hook.patch", p], [], [])):
+                proto.tree("crate")
+
     def test_the_two_halves_of_the_prefill_grid_apply_to_the_crate(self):
         with mock.patch.dict(proto.TREES, grid=({}, ["p5-hook.patch", "p4-ring-hook.patch", "s2-prefill-grid.patch", proto.CRATE / "prototypes/patches/k08-prefill-grid.patch"], [], [])):
             out = proto.tree("grid") / "kernels"
@@ -317,6 +325,20 @@ class Tables(Case):
         self.assertEqual(changed, [{("exit", "0")}, {("announce", "zero")}, {("await", "0")}, {("early", "1")}])
         self.assertEqual(options(RING.replace("await(&p.st->free[place], kItems2 * lap, seen);", ""))["w1"], "0")
         self.fails("`await` is in no form p4_order knows", proto.order, RING.replace("} while (!there);", "} while (there == 0);"), [])
+
+    def test_p4_order_misses_no_fence_and_no_count(self):
+        """A kernel that lacks one of them must not pass for the one that p4_order went through."""
+        self.patch(execute=lambda exe, *args: self.fail(f"p4_order took it for {args}"))
+        marks = "for (uint32_t i = item * kThreads + tid; i < p.rows * p.top_k; i += kMarks * kThreads) ((uint32_t*)p.y)[(uint64_t)i * kLat] = kAbsent;\n"
+        lacking = [("== gridDim.x) {\n      __threadfence();\n", "== gridDim.x) {\n", "`exit` is in no form p4_order knows")]
+        for count in "marked", "full[place]", "free[place]":
+            says = f"announce(&p.st->{count});`, which p4_order takes for granted"
+            lacking.append((f"announce(&p.st->{count});", f"__syncthreads(); if (tid == 0) atomicAdd(&p.st->{count}, 1u);", says))  # no fence
+        lacking.append((marks + "      announce(&p.st->marked);", "announce(&p.st->marked);\n      " + marks, "announce(&p.st->marked);`, which"))
+        for old, new, says in lacking:
+            with self.subTest(new):
+                self.assertEqual(RING.count(old), 1)
+                self.fails(says, proto.order, RING.replace(old, new), [])
 
 
 @unittest.skipUnless(shutil.which("g++"), "needs g++")

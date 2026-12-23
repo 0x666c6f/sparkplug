@@ -410,7 +410,7 @@ fn section_7_6_what_a_program_takes() {
         (8, 1, Mtp::Draft(1), 16, "38.7"),
         (8, 2, Mtp::Draft(2), 24, "50.1"),
     ];
-    // The device's programs: 8 entries and 24 rows.
+    // The programs of the document's tables: 8 entries and 24 rows, what the device took before it took 16 and 32.
     let entries = |k: usize| 8.min(24 / (1 + k));
     for (streams, k, mtp, rows, ms) in want {
         assert_eq!(streams * (1 + k), rows);
@@ -424,7 +424,8 @@ fn section_7_6_what_a_program_takes() {
 }
 
 /// The programs of `streams` streams that all copy, where a draft behind right ones is right with probability
-/// `goes_on`: the drafts of their windows, and how many streams share each if there are several.
+/// `goes_on`: the drafts of their windows, and how many streams share each if there are several. They are the
+/// document's, of up to 8 entries and 24 rows.
 fn programs_of_copies(streams: u64, goes_on: f64) -> String {
     let mut windows = [engine::k::Window::PLAIN; 8];
     for (k, w) in windows.iter_mut().enumerate().skip(1) {
@@ -531,7 +532,7 @@ fn section_7_8_what_a_tree_has_to_show() {
     // The experts of three rows, drawn at random, for as many routes as the baseline had at T = 0 and 0.6.
     let gauges = [(8.614, 19.92), (8.468, 18.76)].map(|(routes, distinct)| {
         let mut c = Census::default();
-        c.routed(&format!("vllm:moe_active_k {routes}\nvllm:moe_distinct_experts_per_step {distinct}\n"), 3);
+        c.routed(&format!("vllm:moe_active_k {routes}\nvllm:moe_distinct_experts_per_step {distinct}\n"), 3).unwrap();
         let expected = c.expected_distinct(3).unwrap();
         [fig(expected, 2), format!("{:+.1}", 100.0 * (distinct / expected - 1.0))]
     });

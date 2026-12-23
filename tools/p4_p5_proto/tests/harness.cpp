@@ -87,6 +87,7 @@ void parallel(const std::vector<std::function<void()>>& parts) {
       int status = 0;
       CHECK(wait(&status) > 0, "wait: %s", strerror(errno));
       if (WIFSIGNALED(status)) printf("FAILED: a part ended with signal %d (%s)\n", WTERMSIG(status), strsignal(WTERMSIG(status)));
+      fflush(stdout); /* or the parts to come would say it again */
       failed = failed || !WIFEXITED(status) || WEXITSTATUS(status) != 0;
       running--;
     }
@@ -161,6 +162,11 @@ std::vector<Route> random_routes(Rng& rng, uint32_t rows, uint32_t top_k, uint32
     for (uint32_t i = 0; i < n; i++) r.push_back({t, experts[i], slots[i], 0.02f + 0.3f * (float)rng.unit()});
   }
   return r;
+}
+
+void add_strays(std::vector<Route>& routes, uint32_t rows, uint32_t top_k, uint32_t n_experts) {
+  for (const Route& r : routes) CHECK(r.expert < n_experts - 3, "expert %u of %u has a route", r.expert, n_experts);
+  routes.insert(routes.end(), {{rows, 0, 0, 0.5f}, {0xFFFFFFF0u, 1, 1, 0.5f}, {0, 2, top_k, 0.5f}, {0, n_experts, top_k - 1, 0.5f}, {rows - 1, 0xFFFFFFFFu, 0, 0.5f}});
 }
 
 static uint16_t f16(float v) { return emu::bits<uint16_t>((half)v); }

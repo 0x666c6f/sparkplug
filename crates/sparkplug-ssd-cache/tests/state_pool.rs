@@ -688,9 +688,11 @@ fn a_spill_whose_path_was_evicted_before_it_got_there_is_planned_again() {
     hand_over(&mut e, &barrier);
     barrier.open();
     e.idle();
-    // Both restore points of it: the end of the prompt hangs from the grid position before it.
+    // Both restore points of it: the end of the prompt hangs from the grid position before it. If the writer gives up
+    // the first one soon enough, the other is not begun.
     let s = e.ssd();
-    assert_eq!((s.store.txns_aborted, s.store.txns_refused, s.unsaved_slots), (2, 0, 0));
+    assert!((1..=2).contains(&s.store.txns_aborted), "{}", s.store.txns_aborted);
+    assert_eq!((s.store.txns_refused, s.unsaved_slots), (0, 0));
     assert!(s.store.evicted_checkpoints > 0);
     let mut e = e.restart();
     assert_eq!(e.request(&next, &[]), 1_199);
@@ -760,6 +762,33 @@ fn a_spill_there_is_no_room_for_is_given_up_and_stays_counted() {
     assert!(monitor.has_work());
     e.idle();
     assert_eq!((e.restore_points(), e.ssd().unsaved_slots), (vec![960, 999, 1_088, 1_099], 0));
+}
+
+/// As long as the drive is full, all that is unsaved is tried again and again. That must not cost a copy of it each time.
+#[test]
+fn what_the_writer_has_refused_is_not_copied_any_further() {
+    // The writer sees that the drive is full when it gets the first chunk. That the budget has room for the conversation
+    // and for nothing else, not even the manifest, it sees before that.
+    let all_of_it = Engine::new().cache().layout().path_bytes(0, 8_960);
+    for (free, budget) in [(1 << 20, 64 << 20), (64 << 20, all_of_it)] {
+        let mut setup = Setup { anchor_interval: 1 << 20, ..Setup::default() };
+        setup.pool.capacity_tokens = 16_384;
+        (setup.ssd.min_free_bytes, setup.ssd.budget_bytes) = (1 << 20, budget);
+        let chunk = setup.ssd.chunk_bytes;
+        let mut e = Engine::with(setup);
+        e.fs.set_capacity(free);
+        e.request(&stream(1, 9_000), &[]);
+        e.device.read.clear();
+        while let Some(wait) = e.unit() {
+            std::thread::sleep(wait);
+            // A writer that keeps up.
+            assert!(e.cache().flush(WAIT));
+        }
+        let s = e.ssd();
+        assert_eq!((s.store.txns_refused, s.unsaved_slots, s.store.writes_disabled), (2, 1, false), "planned twice");
+        let copied: u64 = e.device.read.iter().map(|r| r.1).sum();
+        assert!(copied > 0 && copied <= 2 * 2 * chunk && all_of_it > 8 * chunk, "{copied} B in chunks of {chunk} B");
+    }
 }
 
 /// Whoever serves for weeks sees a full drive come and go. What was refused meanwhile is saved without a

@@ -247,7 +247,7 @@ __global__ void __launch_bounds__(1024) k_sample_verify(SpkStepCtl* ctl, const u
   }
   if (ops & SPK_SV_VERIFY) {
     uint32_t k = ctl->k_drafts;
-    if (k + 1u > rows) { /* fewer is a window padded to the length of its batch's */
+    if (k >= rows) { /* fewer is a window padded to the length of its batch's */
       fault = SPK_CTL_NUMERIC_FAULT;
       k = rows - 1u;
     }

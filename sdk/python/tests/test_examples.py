@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from typing import Any, List
 
-from support import DESCRIPTION, PYTHON, Received, Server, Stub, forward, new_directory, scripted_model
+from support import DESCRIPTION, PYTHON, Received, Server, Stub, forward, new_directory, reply, scripted_model
 
 from schema import Schemas
 from test_openapi import body_of
@@ -80,6 +80,30 @@ class Examples(unittest.TestCase):
         file.write_text("```sh\nsleep 5\n```\n")
         self.run_example("edit_file.py", file, "Double it", "--write", model=scripted_model(["```sh\n", "sleep 10\n", "```"]))
         self.assertEqual(file.read_text(), "```sh\nsleep 10\n```\n")
+
+    def test_the_last_line_of_a_file(self):
+        """It ends as it did, and the difference that is shown is the one that is written, line by line."""
+        no_end = "\\ No newline at end of file"
+        for before, answer, after, shown in [
+            (b"a\r\nb\r\n", "a\r\nc", b"a\r\nc\r\n", [" a\r", "-b\r", "+c\r"]),
+            (b"a\r\nb\r\n", "```\r\na\r\nc\r\n```", b"a\r\nc\r\n", [" a\r", "-b\r", "+c\r"]),
+            (b"a\nb\n", "a\nc", b"a\nc\n", [" a", "-b", "+c"]),
+            # Between ``` lines there is a line end in any case.
+            (b"a\nb", "```\na\nc\n```\n", b"a\nc", [" a", "-b", no_end, "+c", no_end]),
+            (b"a\r\nb", "```\r\na\r\nc\r\n```", b"a\r\nc", [" a\r", "-b", no_end, "+c", no_end]),
+            (b"a\nb", "a\nc", b"a\nc", [" a", "-b", no_end, "+c", no_end]),
+            (b"a\nb", "a\nb\n", b"a\nb\n", [" a", "-b", no_end, "+b"]),
+            # A form feed is no line end.
+            (b"a\n\x0cb\n", "a\n\x0cc\n", b"a\n\x0cc\n", [" a", "-\x0cb", "+\x0cc"]),
+        ]:
+            file = new_directory() / "file"
+            file.write_bytes(before)
+            models = reply(200, {"data": [{"id": "m", "max_model_len": 1}]})
+            with self.subTest(before=before, answer=answer), Stub(models, reply(200, {"choices": [{"message": {"content": answer}, "finish_reason": "stop"}]})) as stub:
+                env = {**os.environ, "SPARKPLUG_BASE_URL": stub.url, "PYTHONPATH": str(PYTHON), "PYTHONDONTWRITEBYTECODE": "1"}
+                done = subprocess.run([sys.executable, str(PYTHON / "examples/edit_file.py"), str(file), "Change it", "--write"], env=env, capture_output=True)
+                self.assertEqual((done.returncode, done.stderr, file.read_bytes()), (0, b"", after))
+                self.assertEqual(done.stdout.decode().split("\n")[3:], [*shown, ""])
 
     def test_twenty_questions(self):
         document = new_directory() / "report.txt"

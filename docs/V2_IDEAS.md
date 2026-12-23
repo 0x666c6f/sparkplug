@@ -259,7 +259,7 @@ Qwen3-30B-A3B reads 8 of 128 routed experts per block per token.
 
 **What exists**: K01, K03 and K04 for every projection, K05 with other parameters (top-8 of 128, no
 adaptive pruning), K13 (Q2 screen and rescore for any vocabulary), K14, and a `StateGeometry` with
-`recurrent_bytes = 0` and `checkpoint_grid = 1`, under which the prefix cache is plain KV-prefix reuse
+`recurrent_bytes = 0`, under which the prefix cache is plain KV-prefix reuse
 ([ARCHITECTURE.md](ARCHITECTURE.md) §3.2).
 
 **What does not**:

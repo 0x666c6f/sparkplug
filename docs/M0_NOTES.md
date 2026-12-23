@@ -97,7 +97,8 @@ cold-start plan is revised in §4.2).**
     The golden corpus remains the arbiter (T-TOK).
 14. **HTTP**: valid chat requests get 501 `not_implemented` (a code not in §6.9) until generation over
     HTTP exists; `/metrics` exports the counters the engine has today (build info, engine state, request
-    outcomes, queue depth, token counters, sampler sites).
+    outcomes, queue depth, token counters, sampler sites). (2026-12-23: generation is there, streamed too, and the
+    series are those of [API_AND_CLI.md](API_AND_CLI.md) §6.8.)
 15. **Pass 2 decisions.** (a) The ABI version stays 1: `slot_id`, `batch_index` and `batch` occupy the
     first 16 bytes of the former `pad0[64]` of `SpkStepCtl`; every size and offset is still asserted.
     (b) The default slot count follows `--max-concurrency` (8), so the default memory plan grows by four

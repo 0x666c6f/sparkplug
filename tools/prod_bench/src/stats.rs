@@ -184,7 +184,7 @@ mod tests {
 
     #[test]
     fn mcnemar_matches_the_baselines_pairings() {
-        // W25 v3 against production: lost 5, gained 3 -> p = 0.7265625 (evidence/paired.json).
+        // The vLLM fork at commit f3884eb against production: lost 5, gained 3 -> p = 0.7265625 (evidence/paired.json).
         assert!((mcnemar_exact(5, 3) - 0.7265625).abs() < 1e-12);
         // Stage 1 "turbo": baseline only 9, candidate only 3 -> p = 0.14599609375.
         assert!((mcnemar_exact(9, 3) - 0.14599609375).abs() < 1e-12);

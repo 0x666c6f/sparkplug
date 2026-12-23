@@ -9,10 +9,11 @@ use sparkplug_core::engine::{Event, GenerateRequest};
 
 use super::k::K;
 use super::report::{Cmp, Criterion, Gate, Section, Started, Why};
+use super::room::Room;
 use super::{decode, target};
 use crate::cli::BenchArgs;
 use crate::fail::{message_of, print, Fail, Result, DEVICE_FAULT, DEVICE_UNSUPPORTED, IO, USAGE};
-use crate::model::{self, next_event, PoolArgs};
+use crate::model::{next_event, PoolArgs};
 
 /// `bench --suite parity`: a short generation on the shadow backend (greedy, or sampled by K14
 /// at `--temperature`). Every launch runs on
@@ -22,11 +23,10 @@ use crate::model::{self, next_event, PoolArgs};
 ///
 /// A failed comparison fails the run (exit 9). None is no more than part of the evidence for G-N1,
 /// which is made of the device tests KP-01…KP-14 and P-11, so `--gate` never passes on this suite.
-pub fn parity(mut a: BenchArgs) -> Result<Gate> {
+pub fn parity(mut a: BenchArgs, room: &mut Room) -> Result<Gate> {
     let artifact = a.artifact.clone().ok_or_else(|| Fail::new(USAGE, "bench --suite parity needs an artifact"))?;
     a.engine.backend = crate::cli::BackendChoice::Shadow;
-    let pool = PoolArgs::single();
-    let m = model::open_ready(&artifact, &a.engine, &pool)?;
+    let m = room.open(&artifact, &a.engine, &PoolArgs::single())?;
     let handle = m.parity.clone().ok_or_else(|| Fail::new(DEVICE_UNSUPPORTED, "the shadow backend did not open"))?;
     let text = a.prompt.clone().unwrap_or_else(|| "The quick brown fox".to_string());
     let prompt = crate::chat::render(&m.tokenizer, None, &text, None);
@@ -100,12 +100,12 @@ pub fn parity(mut a: BenchArgs) -> Result<Gate> {
 ///
 /// G-D0 also bounds a rate, which a profile cannot give: with `--gate` the decode suite measures it
 /// first, on an engine of its own, and the gate is judged on both ([`decode::kernels_gate`]).
-pub fn kernels(mut a: BenchArgs) -> Result<Gate> {
+pub fn kernels(mut a: BenchArgs, room: &mut Room) -> Result<Gate> {
     let artifact = a.artifact.clone().ok_or_else(|| Fail::new(USAGE, "bench --suite kernels needs an artifact"))?;
     let rate = if a.gate && K::of(&a.engine) == K::Fixed(0) && a.temperature == 0.0 {
         // One trace file holds one engine's run: the profile's.
         let trace = a.engine.trace_out.take();
-        let s = decode::run(&a, None, a.temperature, "decode");
+        let s = decode::run(&a, None, a.temperature, "decode", room);
         a.engine.trace_out = trace;
         let s = s?;
         print(format_args!("{}\n", Section { gates: vec![], ..s.clone() }.text()))?;
@@ -114,7 +114,7 @@ pub fn kernels(mut a: BenchArgs) -> Result<Gate> {
         None
     };
     let pool = PoolArgs { profile: true, ..PoolArgs::single() };
-    let m = model::open_ready(&artifact, &a.engine, &pool)?;
+    let m = room.open(&artifact, &a.engine, &pool)?;
     let profile = m.profile.clone().ok_or_else(|| Fail::new(DEVICE_UNSUPPORTED, "bench --suite kernels measures the CUDA backend"))?;
     let (text, source) = target::bench_prompt(&a)?;
     let prompt = crate::chat::render(&m.tokenizer, None, &text, None);

@@ -63,7 +63,7 @@ constexpr uint32_t kTile = 256;                    /* latent columns per block: 
 constexpr uint32_t kRound = 32;                    /* active rows per round */
 constexpr uint32_t kRowsPerWarp = kRound / kWarps; /* 2 */
 constexpr uint32_t kAhead = 4;                     /* rounds whose loads are in flight */
-constexpr uint32_t kMaxRows = 16, kMaxTopK = 64;
+constexpr uint32_t kMaxRows = 16, kMaxTopK = 32;   /* k_expert_reduce knows a row's slots by the bits of a word */
 constexpr uint32_t kReduceMaxLat = 8192;           /* k_expert_reduce keeps a row of y in shared memory */
 
 static_assert(kRound % kWarps == 0 && kTile == 8u * 32u, "a lane takes 8 columns, a warp whole rows");

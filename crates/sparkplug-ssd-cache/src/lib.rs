@@ -69,3 +69,8 @@ pub(crate) fn is_full(e: &std::io::Error) -> bool {
     use std::io::ErrorKind::{FileTooLarge, QuotaExceeded, StorageFull};
     matches!(e.kind(), StorageFull | QuotaExceeded | FileTooLarge)
 }
+
+/// Whether it may succeed once something has been given up. A limit on the length of a file stays where it is.
+pub(crate) fn wants_room(e: &std::io::Error) -> bool {
+    is_full(e) && e.kind() != std::io::ErrorKind::FileTooLarge
+}

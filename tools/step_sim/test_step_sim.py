@@ -738,7 +738,8 @@ class Exports(unittest.TestCase):
             self.assertEqual(run("--against", good, "--against", good)[1], 2 * run("--against", good)[1])
 
     def test_a_damaged_export(self):
-        """exports.py says which kernels have no name or no time, and which step took none."""
+        """exports.py says which kernels have no name or no time, and anatomy.py which step took none. The whole line is
+        held against it: a start of it would also be the start of a traceback's last line, or of another message."""
         for damage, why in (
             ("delete from StringIds where id = 3", "a kernel without a name (StringIds has none for 3)"),
             ("update StringIds set value = null where id = 3", "a kernel without a name (StringIds has none for 3)"),
@@ -746,7 +747,7 @@ class Exports(unittest.TestCase):
             (f"update {KERNEL_TABLE} set end = 9e999 where rowid = 7", "no end in 1 of its kernels"),  # inf: the step took inf ms, and its parts nan
             (f"update {KERNEL_TABLE} set start = 'soon' where rowid = 7", "no start in 1 of its kernels"),
             (f"update {KERNEL_TABLE} set end = start", "no times (0 is what CUPTI writes then) in 1 of its kernels"),  # the first starts at 0
-            (f"update {KERNEL_TABLE} set start = start + 1, end = start + 1", "a step whose "),
+            (f"update {KERNEL_TABLE} set start = start + 1, end = start + 1", r"a step whose \d+ kernels all took no time"),
         ):
             with self.subTest(damage), tempfile.TemporaryDirectory() as d:
                 path = fake_export.write(Path(d) / "x.sqlite", fake_export.play(Step(Shape(1, 2, 2))))
@@ -756,7 +757,8 @@ class Exports(unittest.TestCase):
                 db.close()
                 status, out, err = run("--against", path)
                 self.assertEqual((status, out), (2, ""))
-                self.assertIn(f"step_sim: {path}: {why}", err)
+                said = why if why.startswith("a step whose") else re.escape(why)
+                self.assertRegex(err, rf"\Astep_sim: {re.escape(str(path))}: {said}\n\Z")
 
     def test_the_recorded_steps(self):
         """By steps that ran often. nsys makes a step up to 4 % longer, so the model has rather less."""

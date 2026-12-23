@@ -190,7 +190,11 @@ impl Reader<'_> {
             let _ = self.take(b'+') || self.take(b'-');
             self.digits()?;
         }
-        Ok(Json::Number(self.text[from..self.at].parse().expect("a JSON number is a Rust one")))
+        let number: f64 = self.text[from..self.at].parse().expect("a JSON number is a Rust one");
+        if number.is_infinite() {
+            return Err(JsonError { at: from, expected: "a number that 64 bits hold" });
+        }
+        Ok(Json::Number(number))
     }
 
     fn string(&mut self) -> Result<String, JsonError> {
@@ -276,6 +280,16 @@ mod tests {
         // Half a pair, alone, before another character and before another half.
         assert_eq!(of(r#""\ud83d""#).unwrap(), "\u{fffd}");
         assert_eq!(of(r#""\ud83d\u0041\ude00x""#).unwrap(), "\u{fffd}A\u{fffd}x");
+    }
+
+    /// Read as an infinite one, a number too large would pass for a time or a count further on.
+    #[test]
+    fn a_number_is_one_that_64_bits_hold() {
+        assert_eq!(Json::parse("[1.7976931348623157e308, -1e-999]"), Ok(Json::Array(vec![Json::Number(f64::MAX), Json::Number(-0.0)])));
+        for (text, at) in [("1.8e308", 0), ("[1, -1e999]", 4)] {
+            assert_eq!(Json::parse(text), Err(JsonError { at, expected: "a number that 64 bits hold" }), "{text}");
+        }
+        assert_eq!(Json::parse(&"9".repeat(400)).unwrap_err().at, 0);
     }
 
     #[test]

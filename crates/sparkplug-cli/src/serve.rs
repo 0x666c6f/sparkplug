@@ -343,7 +343,7 @@ pub fn run(a: ServeArgs) -> Result<u8> {
     let bind_failed = |e: std::io::Error| Fail::new(IO, format!("bind {}:{}: {e}", a.host, a.port));
     let socket = take_port(&a.host, a.port).map_err(bind_failed)?;
     let known = selfcheck::find(&a.guard.self_check, artifact)?;
-    let mut m = model::open(artifact, &a.engine, &pool, Some(reserve))?;
+    let mut m = model::open(artifact, &a.engine, &pool, &mut |plan| memory::check(plan, reserve))?;
     if let Some(ssd) = &m.ssd {
         ssd.set_write_rate(a.guard.ssd_cache_write_rate);
         ssd.retry_every(ROOM_RETRY);
