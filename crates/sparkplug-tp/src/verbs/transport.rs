@@ -556,7 +556,14 @@ fn swap_ends(control: &TcpTransport, options: &RdmaOptions, window: &Window, rai
     let theirs: Vec<u32> = swap(control, 0, &sent, options.connect_timeout)?.into_iter().map(f32::to_bits).collect();
     if theirs[..PREFIX] != ours[..PREFIX] {
         let say = |w: &[u32]| format!("{} mailboxes on {} rails in {} pages, version {}", w[2], w[1], w[3], w[0]);
-        return Err(unavailable(format!("the exchange windows differ: {} here, {} there", say(&ours), say(&theirs))));
+        let (here, there) = (say(&ours), say(&theirs));
+        // The fingerprint has no words of its own: what it is of does.
+        let which = if here == there {
+            format!("both have {here}, and the sizes of the mailboxes or their rails are not the same")
+        } else {
+            format!("{here} here, {there} there")
+        };
+        return Err(unavailable(format!("the exchange windows differ: {which}")));
     }
     Ok(theirs[PREFIX..].chunks_exact(RailEnd::WORDS).take(rails.len()).map(|w| RailEnd::decode(w.try_into().expect("10 words"))).collect())
 }
