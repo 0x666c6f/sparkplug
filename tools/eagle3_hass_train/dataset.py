@@ -41,7 +41,7 @@ import operator
 import struct
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple, Union
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -205,6 +205,80 @@ class ShardWriter:
                 for part in parts:
                     f.write(np.ascontiguousarray(part, dtype=dtype))
         return out
+
+
+def write_shard_in_blocks(
+    path: Union[str, Path],
+    d_model: int,
+    top_k: int,
+    taps: Tuple[int, int, int],
+    lengths: Sequence[int],
+    prompt_lens: Optional[Sequence[int]],
+    tokens: Iterable[np.ndarray],
+    taps_u16: Iterable[np.ndarray],
+    teacher_topk_ids: Iterable[np.ndarray],
+    teacher_topk_logits: Iterable[np.ndarray],
+) -> Path:
+    """Writes one .e3hs shard whose rows come in blocks, so that no more than a block of them is in memory.
+
+    `lengths` are the tokens of each sequence, and `prompt_lens` how many of them were given to the trunk, or None for a
+    shard of version 1. The four iterables are read one after the other, as the file has its arrays: each gives blocks of
+    rows, of any sizes, that together are the rows of all sequences in order. Tokens and ids are integers, taps BF16 bit
+    patterns in uint16, logits float16. The values are held to what ShardWriter holds them to, and the file takes the
+    place of `path` only when all of it is written: an error leaves no trace of it.
+    """
+    lengths = [operator.index(n) for n in lengths]
+    total = sum(lengths)
+    if not lengths or min(lengths) < 1:
+        raise ValueError("a shard has one sequence or more, each of one token or more")
+    if min(d_model, top_k) < 1 or len(taps) != 3 or min(taps) < 0:
+        raise ValueError(f"no shard has d_model={d_model}, top_k={top_k}, taps={taps}")
+    if prompt_lens is not None:
+        prompt_lens = [operator.index(p) for p in prompt_lens]
+        if len(prompt_lens) != len(lengths) or any(not 0 <= p <= n for p, n in zip(prompt_lens, lengths)):
+            raise ValueError("prompt_lens are one for each sequence, from 0 to its length")
+
+    def ids(name: str, block: np.ndarray) -> np.ndarray:
+        if block.dtype.kind not in "iu" or (block.size and (block.min() < 0 or block.max() > np.iinfo(np.int32).max)):
+            raise ValueError(f"{name} must be token ids: integers from 0 to 2**31 - 1")
+        return block.astype("<i4")
+
+    def bits(name: str, block: np.ndarray) -> np.ndarray:
+        if block.dtype != np.uint16:
+            raise ValueError(f"{name} must be BF16 bit patterns in uint16, not {block.dtype}")
+        if ((block & 0x7F80) == 0x7F80).any():
+            raise ValueError(f"{name} that are not finite in BF16")
+        return block.astype("<u2")
+
+    def logits(name: str, block: np.ndarray) -> np.ndarray:
+        if block.dtype != np.float16:
+            raise ValueError(f"{name} must be float16, not {block.dtype}")
+        if not (block < np.inf).all():
+            raise ValueError(f"{name} that are not numbers, or beyond float16")
+        return block.astype("<f2")
+
+    version = SHARD_VERSION if prompt_lens is None else SHARD_VERSION_PROMPTS
+    out = Path(path)
+    with atomic_write(out) as f:
+        f.write(HEADER_STRUCT.pack(SHARD_MAGIC, version, d_model, top_k, 3, len(lengths), total, *taps, b"\x00" * 16))
+        f.write(np.concatenate([[0], np.cumsum(lengths)]).astype("<i8"))
+        f.write(np.asarray(prompt_lens or [], dtype="<i8"))
+        for name, blocks, row, checked in (
+            ("tokens", tokens, (), ids),
+            ("taps", taps_u16, (3, d_model), bits),
+            ("teacher_topk_ids", teacher_topk_ids, (top_k,), ids),
+            ("teacher_topk_logits", teacher_topk_logits, (top_k,), logits),
+        ):
+            rows = 0
+            for block in blocks:
+                block = np.asarray(block)
+                if block.shape[1:] != row:
+                    raise ValueError(f"a block of {name} has the shape {block.shape}, and a row of them {row}")
+                f.write(checked(name, block))
+                rows += len(block)
+            if rows != total:
+                raise ValueError(f"{rows} rows of {name} for sequences of {total} tokens")
+    return out
 
 
 class MmapShard:

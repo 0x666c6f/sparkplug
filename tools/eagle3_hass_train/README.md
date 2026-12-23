@@ -58,9 +58,36 @@ python3 tools/eagle3_hass_train/taps_input.py \
 
 No real server was asked while this was written: the tests run against a stand-in with the layout rules of `crates/sparkplug-server`.
 
+### 2.2 `sparkplug export-taps`
+
+```bash
+sparkplug export-taps --model nemochonk-nano.splug --input taps_input.jsonl --output taps/ --raw-taps
+```
+
+`--raw-taps` is needed: without it the engine norms all three taps to unit RMS, the readout too, and the drafter is given the readout as the trunk left it. The command is the engine's (`docs/API_AND_CLI.md` §5.1), and nothing here runs it.
+
+### 2.3 `convert_taps.py`: SPK3TAPS shards to `.e3hs` shards
+
+```bash
+python3 tools/eagle3_hass_train/convert_taps.py \
+  --input taps/ \
+  --manifest taps_input.jsonl.manifest.jsonl \
+  --output data/shards/train \
+  --val-output data/shards/val --val-every 20
+```
+
+- **A row**: the token ids stay. Taps 0 and 1 become `u(x)`, bit for bit the engine's `unit_rms_bf16`, and tap 2, the readout, stays bit for bit. The teacher's ids and logits stay in their row, since in both formats those of row `i` are for token `i + 1`. BF16 logits become FP16, which has every BF16 value from 2^-14 to 65504.
+- **Shards**: a new one begins when the next sequence would take it beyond `--shard-tokens` (262,144). A sequence is never split. Every `--val-every`'th sequence of the run goes to `--val-output`. `convert_taps.json` in each directory says what is there and from which files.
+- **Memory**: `--block-rows` rows (1,024) are in memory at a time, and one input file is mapped at a time, whatever the sizes of the files.
+- **Prompts**: with `--manifest` each sequence is held against its line there, by its length and the SHA-256 of its ids, and the shards are of version 2. Without it they are of version 1, every row counts in the loss, and the tool says so.
+- **What is refused**, with the file, the sequence and the row: a file that is no SPK3TAPS file of version 1, that is cut off or goes on behind its last sequence, or whose lengths do not add up; a token or a teacher's token outside the vocabulary; a NaN logit, a logit that FP16 does not have, and a row that is not best first; a tap that is not finite; taps that the engine normed (no `--raw-taps`); files of two exports in one run; a manifest of another input; an output directory that has shards; and a shard that the trainer would refuse. Then nothing is left in the output directories: the shards are written beside their place and moved there when all of them are written and read back.
+- **What cannot be seen**: SPK3TAPS has no checksum. A changed bit that leaves a tap or a logit a number passes.
+
+`taps.py` is the reader. `test_convert_taps.py` builds SPK3TAPS files byte by byte from the documented format and holds them against the engine: `golden_taps.rs` writes the same rows with `sparkplug_eagle3::export`, raw and normed, and prints the digests that the test has. Run it again when `export.rs` writes something else.
+
 ## 3. Binary Mmap Shard Format (`.e3hs`)
 
-`dataset.py` provides `ShardWriter` and `MmapShardDataset` for prefill-extracted trajectories:
+`dataset.py` provides `ShardWriter`, `write_shard_in_blocks`, which writes the same file from rows that come a block at a time, and `MmapShardDataset` for prefill-extracted trajectories:
 
 | Array | Dtype | Shape | Notes |
 |---|---|---|---|
@@ -163,4 +190,4 @@ pytest tools/eagle3_hass_train
 python3 -m unittest discover -s tools/eagle3_hass_train -p "test_*.py"
 ```
 
-They take under half a minute on the CPU. Without PyTorch the tests that need it are skipped, and `tools/ci/ci.sh` runs none of them. The drafts that `test_rollout.py` compares with come from `golden_rollout.rs`: run it again when `forward.rs` computes something else.
+They take under half a minute on the CPU. Without PyTorch the tests that need it are skipped, and `tools/ci/ci.sh` runs none of them. The drafts that `test_rollout.py` compares with come from `golden_rollout.rs`: run it again when `forward.rs` computes something else. The shards that `test_convert_taps.py` compares with come from `golden_taps.rs` in the same way.
