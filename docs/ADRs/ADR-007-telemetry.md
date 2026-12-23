@@ -61,8 +61,8 @@ speculative or lossy ones.
   = `1 + mean accepted drafts` (exactly 1.0 at K = 0); head rescore candidates; KV bytes held; largest
   batch and effective K; the mode tag.
 - **Mode tag.** `lossless_k0`: K = 0 with the recipe's reference numerics (the parity configuration).
-  `speculative`: at least one step ran with K > 0 (exact verification: the distribution is unchanged,
-  the speed is not). `lossy`: an approximation beyond the recipe is enabled — router pruning more
+  `speculative`: at least one step ran with K > 0, or carried the drafter (exact verification: the distribution is
+  unchanged, the speed is not). `lossy`: an approximation beyond the recipe is enabled — router pruning more
   aggressive than `min_k 6 / cum_mass 0.90`, or a head screen with a margin below 10 or a cap below 512
   — and outputs may differ from the parity reference. Lossy dominates. The tag is in every span, every
   request record, `Event::Finished` timings, `run --json`, every `bench` pass and report, and the
@@ -79,17 +79,16 @@ speculative or lossy ones.
   the step's tick (`streams`), the drafts in its program's window (`k`) and who proposed them
   (`source`: `none`, `mtp`, `lookup`, `prediction`, `forced`), the two counters also with the draft
   `position`. The engine names the source when it records the step (`Telemetry::step_from`): the shape
-  cannot tell, because a window of rejected host drafts looks like that of a slot that had none. A
+  cannot tell, because a window of host drafts looks like one of the MTP drafter's. A
   cell for each of the 640 shapes is allocated at start-up (0.6 MB); `/metrics` shows those that ran.
-  The time is the program's: above 8 streams a tick runs several programs, and `batch_step_seconds`
-  has their sum.
+  The time is the program's: a tick can run several programs, and `batch_step_seconds` has their sum.
 - **Client-side smoothness.** `GapTracker` records the gap between consecutive events of one stream —
   SSE events over HTTP, or `Tokens` events in-process — and reports p50/p95/p99/max. `sparkplug bench`
   reports it per pass next to engine-side ITL; the server exports `sparkplug_sse_event_gap_seconds`.
 - **Prometheus `/metrics`**, on by default, carries every histogram and counter, state-pool gauges
   (KV used / reserved, GDP rings, checkpoints, leased slots), unified-memory figures from
-  `/proc/meminfo` (total, available, page cache, dirty) and the HTTP connection counters
-  (`TCP_NODELAY` applied). Names: [API_AND_CLI.md](../API_AND_CLI.md) §6.8.
+  `/proc/meminfo` (total, available, page cache, dirty, anonymous, committed, swap used) and the HTTP connection
+  counters (`TCP_NODELAY` applied). Names: [API_AND_CLI.md](../API_AND_CLI.md) §6.8.
 - **Dashboard and alerts** (`deploy/observability`): a Grafana dashboard and Prometheus alert rules. A
   renamed series would leave an empty panel and an alert that never fires, so a test runs a server and
   checks every query against its page: that the series, labels and label values exist, that `rate` gets a
@@ -130,11 +129,13 @@ speculative or lossy ones.
   - *Metrics stay on `/metrics`.* This ADR first had them sent over OTLP as well. A collector can scrape
     the Prometheus text; a second way out for the same numbers would only have to be kept equal to it.
   - *Plain HTTP only.* `https://` is refused with a pointer to a collector on the same machine.
-- **GPU and kernel instrumentation (M1–M3).** NVTX ranges are compiled in by default around every
+- **GPU and kernel instrumentation (M1–M3, not built).** NVTX ranges are to be compiled in by default around every
   launcher (`K01`–`K14`), every graph launch and every engine phase; with no profiler attached NVTX
-  calls are no-ops (zero overhead when detached). `--profile-kernels` records CUDA events around each
+  calls are no-ops (zero overhead when detached). `--profile-kernels` is to record CUDA events around each
   launch in eager mode — and around per-kernel-family subgraphs of a profiling capture in graph mode —
-  and reports a µs breakdown per kernel family `K01`–`K14` and per layer, into the same records.
+  and to report a µs breakdown per kernel family `K01`–`K14` and per layer, into the same records. As built,
+  `bench --suite kernels` and `SPARKPLUG_KERNEL_TRACE=1` time the launches, with a sync after each
+  ([ARCHITECTURE.md](../ARCHITECTURE.md) §10).
 - **Off switch.** `--no-telemetry` disables recording (the histograms stay empty, the ring is not
   written); it exists for A/B overhead measurement, not as a recommended setting.
 
@@ -147,5 +148,5 @@ speculative or lossy ones.
 - Quantiles in `/metrics` are histogram estimates; exact quantiles are per request (records, `bench`).
 - Records lost by a slow reader are counted, not hidden.
 - M0 implements the core (`sparkplug-core::telemetry`), the engine wiring, `/metrics`, `--trace-out`
-  and `bench --suite decode` on the reference backend; NVTX and `--profile-kernels` are M1. Traces came
-  with `sparkplug-otlp`.
+  and `bench --suite decode` on the reference backend; NVTX and `--profile-kernels` were planned for M1 and
+  are not built. Traces came with `sparkplug-otlp`.

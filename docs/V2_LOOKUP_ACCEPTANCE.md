@@ -1,7 +1,7 @@
 # sparkplug — Lookup acceptance on real text
 
 How often the drafts of the lookup drafter ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §3) would be accepted on real text,
-and what the hybrid drafter ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.4) would make of them beside the stock MTP
+and what the hybrid drafter ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.4) would make of them beside the model's MTP
 drafter. There are two sources of text:
 
 - **this repository** at one revision: its sources and documents, the edits of its history, and code, JSON and
@@ -101,7 +101,7 @@ the engine.
 | Hybrid without MTP | `HybridDrafter` in a request that does not speculate with MTP: windows as deep as they pay against plain steps (68.2 tok/s). |
 | Hybrid | `HybridDrafter` beside the simulated MTP drafter: lookup windows where they beat the MTP drafter's, windows of one or two MTP drafts elsewhere, and MTP drafts on demand behind a copy. |
 | Gate | What the engine had before: `LookupDrafter::economic_over` the MTP drafter's rate, without MTP drafts on demand. The step after a lookup window has no drafts at hand: it emits one token in 14.66 ms. |
-| MTP alone | Two MTP drafts in every step, as the engine runs without a host drafter. |
+| MTP alone | Two MTP drafts in every step, as the engine runs without a host drafter at a fixed K (`--k-policy fixed`). |
 
 **The simulated MTP drafter** is right at random. There are two of them:
 
@@ -169,7 +169,7 @@ sequences are drawn with fixed `SplitMix64` seeds; the others take everything th
 | | `file-md` | the first quarter of a `.md` file, whole | the rest of the file |
 | Prose, edited | `edit-md`, `blocks-md` | as `edit-rs` and `blocks-rs`, for `.md` files | the same |
 
-**What the model itself wrote.** The stock checkpoint, in files that benches and quality runs left on Spark A
+**What the model itself wrote.** The released checkpoint, in files that benches and quality runs left on Spark A
 (their names are in §9; they are not part of this repository): two runs of 30 tasks on the baseline at T = 0,
 a bench of the baseline at T = 0 and 0.6, answers
 to 300 questions of GSM8K, and one pass of eight greedy streams of sparkplug.
@@ -739,6 +739,10 @@ come from a model of its kernels ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md#wh
 24.7 ms for a window of 7 lookup drafts, where the line of §2.2 has 28.05. ADR-003 also has the comparison of all kinds of text
 at the step times of newer kernels, with other draws, and beside the simple stand-in.
 
+**A program had 8 streams and 24 rows at most** when the tables of this section were made. Since c533a09 it has 16 and 32,
+on the device and in the replays. So with four streams or more, windows can be deeper today than they are here, and 16
+streams fit into one pass over the weights. The tables have not been made again since.
+
 **The vocabulary is another one than in the sections above**: the public Tekken vocabulary of `mistral_common`
 (`tekken_240911.json`), which cuts these texts into 5 % to 16 % more tokens than the checkpoint's own. That changes little:
 with it the geometric means over one stream (K ≤ 3 and K ≤ 7) are 138.8 and 156.4 tok/s for this repository, where §4.2 has
@@ -785,9 +789,10 @@ drafter alone `[ESTIMATE]`:
 - **The plan is worth something without lookup.** Where the MTP drafter is good at a text, two of its drafts pay in larger
   programs as well. On this repository's texts that makes 5.3 %, 1.7 % and 3.2 % at 4, 8 and 16 streams. A stream alone has
   two drafts under either rule, and the plan is 0.2 % to 0.5 % behind there, since it gives them up now and then.
-- **From eight streams on 3 rows to a window are enough**, because a program has three for each of its entries. Four streams
-  use 6, and a stream alone uses all 8.
-- **Streams beyond a program take another one**: 16 streams need two passes over the weights and make hardly more than 8.
+- **From eight streams on 3 rows to a window are enough**, because a program of 24 rows has three for each of its entries.
+  Four streams use 6, and a stream alone uses all 8.
+- **Streams beyond a program take another one**: 16 streams need two passes over the weights here and make hardly more than
+  8. Since c533a09 one is enough for them (§7.1).
 - **Draws.** Two other sets move a gain by 0.4 points or less.
 
 ### 7.3 By kind of text
@@ -842,7 +847,7 @@ d97241c ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §2.6). The code for it is gone sinc
 - **Windows as deep as each stream asks for**, without the padding to the deepest of the program, would add 10 % to 12 % at four
   streams and 7 % to 9 % at eight. The kernels would have to look up the entry of a row in a table.
 - **More than 24 rows** are worth nothing, since they take another pass over the weights.
-- **16 entries** would add 8 % to 14 % at 16 streams.
+- **16 entries** would add 8 % to 14 % at 16 streams. The device has them since c533a09, and 32 rows in one pass.
 
 ### 7.5 The best K by kind of text
 
@@ -1079,7 +1084,8 @@ What the examples take:
 
 `replay_batch`, `replay_rows` and `replay_prediction` run the engine's own planner, and need the feature `engine` for it. They
 go by its table of step costs. Instead they take `--step-costs FILE`, a table that `tools/step_sim --json` wrote, or `--line`,
-the line of ADR-003.
+the line of ADR-003. Their programs are those of today, with 16 streams and 32 rows, so from four streams on they print other
+figures than §7 has (§7.1).
 
 `replay_corpus` also takes:
 

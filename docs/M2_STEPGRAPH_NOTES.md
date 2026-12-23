@@ -25,7 +25,7 @@ levers:
 - **L3**, which moved into K09 itself. The entry points and the ring bookkeeping of §5 are gone; what is
   left of them is the flag `SPK_GDP_FACTOR_COMMIT` (411c82a).
 
-L2 is not in the step because the stock artifact carries no sparse copy. L4 is not in it because a replayed
+L2 is not in the step because the artifact carries no sparse copy. L4 is not in it because a replayed
 graph gains nothing from the fused entry points (§6). The engine captures its step graphs itself
 (`Runner::run_step`, since 9f6d1cd), one a step shape, with one entry a decoding slot and no padding entries
 ([CUDA_KERNELS.md](CUDA_KERNELS.md) §1.4). It does not drive the control memory, graph keys and graph table
@@ -68,9 +68,10 @@ The layouts are held equal three ways: `SPK_M2_ASSERT`s in the header, which the
 compare with the `#[repr(C)]` mirrors in `step_graph/glue.rs` (so they hold without nvcc); `static_assert`s
 in `step_graph_ffi.cu`; and `spk_m2_abi_table`, nvcc's own `sizeof`/`offsetof`, which `tests/m2_glue.rs`
 compares with `glue::abi_layout()`. The constants of the header (`SPK_NO_DRAFT`, `SPK_SG_*`,
-`SPK_BV_FIRST_*`, `SPK_CTL_IN_PADDING`, `SPK_SG_RING_OFFSET`, `SPK_SG_MAX_ENTRIES`, the L1–L3 constants)
+`SPK_BV_FIRST_*`, `SPK_CTL_IN_PADDING`, `SPK_SG_RING_OFFSET`, `SPK_SG_MAX_ENTRIES`, the L1 and L2 constants)
 are parsed out of the header by unit tests and compared with the Rust ones; another test checks that every
-`M2Call` has exactly one declaration and every declaration an `M2Call`.
+`M2Call` has exactly one declaration and every declaration an `M2Call`, but for `spk_m2_sample_weights`
+(5b86c77), with which the tests read K14's weights.
 
 On the Rust side the M2 calls are their own type (`M2Call`) and their own trait (`M2Backend: Backend`)
 rather than new variants of `sparkplug-core`'s `KernelCall`: nothing in `sparkplug-core` changed, and a
@@ -123,7 +124,7 @@ lane 0 does the scalar bookkeeping, and a record is the 32 words of one line, on
 integer logic transcribed from `glue.rs`, which is the definition. `tests/m2_glue.rs` compares the two
 byte for byte: every record, every working and batch control block (with the one stored device address,
 `ctl.batch`, cleared) and the batch window, for B = 1 at K, L ∈ {0, 1, 2}, B = 2 at K = 2, L ∈ {0, 1, 2},
-B = 4, 8 and 16 at K = 0, on 1 to 16 slots over 6 steps; and the pair captured once and replayed for 11
+B = 4 and 8 at K = 0, B = 16 at K = L = 1, on 1 to 16 slots over 6 steps; and the pair captured once and replayed for 11
 slots on the B = 8 graph.
 
 ### 2.3 Which graph runs a step (`step_graph/key.rs`)
@@ -247,7 +248,10 @@ route are the first knob.
 **Replaced (411c82a).** Factor commit is now a flag of K09, `SPK_GDP_FACTOR_COMMIT`, which every step
 program sets; [CUDA_KERNELS.md](CUDA_KERNELS.md) K09 describes it. The entry points, the files
 `levers/l3_factor_commit.rs` and `kernels/l3_gdp_factor.cu` and the test `tests/m2_l3.rs` that this section
-names no longer exist. A later step needs no materialised state: a state on the checkpoint grid is always
+names no longer exist. `kernels/k09_gdp.cu` is `k10_prefill.cu` now and holds K10 alone. The decode step is one
+kernel, `k_gdp_step` in `kernels/k09_decode.cu`, and `kernels/k09_gdp.cuh` still has the factor layout and
+`gdp::replay`. `tests/gdp_factor.rs` has taken the place of `m2_l3.rs`.
+A later step needs no materialised state: a state on the checkpoint grid is always
 stored in full, and those are the only ones the engine copies out. The section stays because its argument
 for bit identity is still the kernel's.
 
@@ -348,7 +352,8 @@ item 5. Item 4 was not built (§6).
 
 1. Run the device tests on the GPU: `cargo test -p sparkplug-cuda --features cuda --test m2_glue --test
    m2_l1 --test m2_l2 --test m2_l3`. Each file's header says what it compares; §3–§5 say what to look at
-   first if one fails. *Done when the branch was merged into `main` (see the note at the top).*
+   first if one fails. *Done when the branch was merged into `main` (see the note at the top).
+   `gdp_factor` has taken the place of `m2_l3` (§5).*
 2. Wire the engine to `StepGraphs` with the drafter program (items 1, 2), so that G-X1 can run: K = 2
    against K = 0 at temperature 0 on the full head. *Still open for `StepGraphs`. On `main`, G-X1 runs
    without it (408e7b2, `bench --suite exactness`), and step shapes are captured as CUDA graphs by

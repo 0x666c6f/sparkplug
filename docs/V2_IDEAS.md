@@ -3,9 +3,11 @@
 What could follow version 1, ranked by what it buys on the two DGX Sparks: tok/s first, utility second.
 This is a catalog, not a plan. Nothing here is scheduled, nothing changes a version 1 interface, and an
 idea that changes model outputs ships only behind the quality gates of [SPEC.md](SPEC.md) §10.
-[ROADMAP.md](ROADMAP.md) §10 and §11 name the directions; two of them have a decision record:
-[ADR-009](ADRs/ADR-009-tp2-connectx7-gpu-rdma.md) (TP = 2) and
-[ADR-010](ADRs/ADR-010-exl3-trellis-quantization.md) (trellis recipes).
+[ROADMAP.md](ROADMAP.md) §10 and §11 name the directions; every track of §11 has a decision record:
+[ADR-009](ADRs/ADR-009-tp2-connectx7-gpu-rdma.md) (TP = 2), [ADR-008](ADRs/ADR-008-ssd-prefix-cache.md)
+(SSD prefix cache), [ADR-010](ADRs/ADR-010-exl3-trellis-quantization.md) (trellis recipes),
+[ADR-011](ADRs/ADR-011-dual-runtime-profiles-moe-dense.md) (runtime profiles) and
+[ADR-012](ADRs/ADR-012-200tps-c1-roofline-and-rd-plan.md) (200 tok/s at c1).
 
 Tags as in [SPEC.md](SPEC.md), plus `[PUBLISHED: source]` for a fact read from a public document and not
 checked on Spark A. Vocabulary: [GLOSSARY.md](GLOSSARY.md).
@@ -19,7 +21,8 @@ checked on Spark A. Vocabulary: [GLOSSARY.md](GLOSSARY.md).
   streamed bytes are 0.44 ms and 2.6 tok/s; the 76 launches of lever L4 are 0.19 ms and 1.1 tok/s.
 - **Every figure is a bound of the step model** unless it is tagged `[MEASURED]`. M1 as built reaches 92%
   of its own bound: 60.9 of 66.1 tok/s at K = 0 ([M1_NOTES.md](M1_NOTES.md) §3; 52.1, 79%, before its
-  performance pass). No idea below outranks closing that gap, and closing it is version 1 work.
+  performance pass). No idea below outranks closing that gap, and closing it is version 1 work. Since then
+  6562d82 has made 72.4 tok/s at K = 0 `[MEASURED: M2_NOTES.md §1, 2026-12-22]`.
 - **"Changes output"** is *no* (the same emitted distribution), *tolerance* (the same within the kernel
   tolerances of [CUDA_KERNELS.md](CUDA_KERNELS.md) §6) or *yes*: mode tag `lossy`, and G-Q1 and G-Q2
   before it may be a default.
@@ -31,12 +34,12 @@ checked on Spark A. Vocabulary: [GLOSSARY.md](GLOSSARY.md).
 
 | # | Idea | tok/s at the reference point | What else it buys | Changes output | Needs first | Where |
 |---:|---|---|---|---|---|---|
-| 1 | **TP = 2 over ConnectX-7** | 111.0 → **175.9** (+64.9) | c8 `lossless_k0` 308.5 → 504.5; cold prefill × 1.95 | tolerance | G-D1; Spark B, the link, G-T0 and G-T1 | [ADR-009](ADRs/ADR-009-tp2-connectx7-gpu-rdma.md), §3.1 |
+| 1 | **TP = 2 over ConnectX-7** | 111.0 → **175.9** (+64.9) | c8 `lossless_k0` 308.5 → 504.5; cold prefill × 1.95 | tolerance | G-D1 (passed); Spark B, the link, G-T0 and G-T1 | [ADR-009](ADRs/ADR-009-tp2-connectx7-gpu-rdma.md), §3.1 |
 | 2 | **L6**: mean active k 8.46 → 7.0 | **+4.5** (115.5) | +5.6 under TP = 2 | yes | a G-Q2 result for the baseline; nothing to build | [SPEC.md](SPEC.md) §4.5, §3.2 |
 | 3 | **`exl3-2.0`**: routed experts as a 2.0-bit trellis | **+2.2** (113.2) | artifact −2.0 GB; a ladder between W25 and MXFP4 if W25 fails G-Q2 | yes | G-D0 for K06; G-E0, G-E1 | [ADR-010](ADRs/ADR-010-exl3-trellis-quantization.md), §3.3 |
 | 4 | **L8 as a trellis ladder**: shared experts and dense MLPs at 4.0 … 3.0 bits | **+1.8 … +5.2** | at 4.0 bits more weight SQNR than INT4-g32 has today | yes | the trellis kernel of #3; an input rotation in K03 | §3.4 |
 | 5 | **Coarser indexer**: sketch scan, exact rescore | 0; **+2.9** at 131,072 tokens, **+12.3** at 524,288 | under TP = 2: +7.0 and +28.3 | MTP drafter: no; trunk: yes | recorded indexer keys of a long context | §4 |
-| 6 | **Crash-safe SSD prefix cache** | 0 | warm TTFT instead of a cold prefill after a restart: 37 s for a 131,072-token conversation | no | — | [ROADMAP.md](ROADMAP.md) §11 track 2, §5.1 |
+| 6 | **Crash-safe SSD prefix cache** | 0 | warm TTFT instead of a cold prefill after a restart: 37 s for a 131,072-token conversation | no | — (built) | §5.1 below, [ADR-008](ADRs/ADR-008-ssd-prefix-cache.md) |
 | 7 | **Qwen3-MoE adapter** | a second model: ≈ 92 tok/s `lossless_k0` for Qwen3-30B-A3B | Qwen3-235B-A22B on one Spark at 3.0 bits: ≈ 20 tok/s, ≈ 35 on the pair | — | a dense-attention kernel family; a quantizer without calibration (#3) | §5.2 |
 | 8 | **Llama adapter** | a third model: ≈ 44 tok/s for 8 B parameters, ≈ 5 for 70 B | the family most tools assume | — | the attention kernel of #7 | §5.3 |
 | 9 | **Vision input** | 0 | images in requests; +3.3 GB resident | no (text requests) | the attention kernel of #7, without the causal mask | §5.4 |
@@ -70,7 +73,7 @@ transport seam and its verifier are `crates/sparkplug-tp`.
   149.6 tok/s at three times the assumed base. G-T0 and G-T1 measure it before anything is built.
 - It buys speed, not capacity: both Sparks map the whole artifact, which is what makes the fallback to
   TP = 1 possible.
-- The last row is why it waits for G-D1: a second machine divides only the time a step spends streaming
+- The last row is why it waited for G-D1, passed since: a second machine divides only the time a step spends streaming
   at the bound. Its TP = 1 column is measured ([M1_NOTES.md](M1_NOTES.md) §3: 16.4 ms, 12.7 ms of it at
   the bound); TP = 2 is ADR-009's first formula on that step `[ESTIMATE]`.
 - **Revised 2026-12-22.** This table and every "under TP = 2" on this page use ADR-009 as first written. It now
@@ -120,7 +123,8 @@ Specified in [ADR-010](ADRs/ADR-010-exl3-trellis-quantization.md); the quantizer
   W25 code structure. It is not in the ADR's family. It becomes interesting only if 2.0 bits passes every
   gate with room and stage 2 (LDLQ around the trellis) exists.
 - **Needs**: K06 passing G-D0 with W25 first, a K06 variant at ≥ 200 GB/s (G-E0), and 19–27 hours of
-  encoding on one Spark at 14 state bits.
+  encoding on one Spark at 14 state bits. This and the encoding times of §5.2 and §6 are those of the encoder
+  before 9ee1d4c (2026-12-23); the present one is three to five times as fast (ADR-010, "Encoding cost").
 
 ### 3.4 L8 as a ladder (rank 4)
 
@@ -164,7 +168,8 @@ time.
 
 ### 3.6 What the levers add up to
 
-`[ESTIMATE]`, each row on top of the one above. L1–L4 are version 1 (M2) and change no output.
+`[ESTIMATE]`, each row on top of the one above. L1–L4 are version 1 (M2) and change no output. L1 and L3 are in
+the engine's step; L2 and L4 are not ([M2_NOTES.md](M2_NOTES.md) §9, "What is left").
 
 | Stack | MB per step | TP = 1 | TP = 2 |
 |---|---:|---:|---:|
@@ -182,8 +187,8 @@ G-Q2 on the stack, not by three runs that each pass at 285 of 300.
 ## 4. Long contexts: a coarser indexer (rank 5)
 
 **Today.** The indexer scores every earlier position: 132 B per position per DSA mixer, ten scans per
-K = 2 step (eight trunk mixers, two draft steps of the MTP block). The decode gate is measured at 5,633
-tokens, where this is 7.4 MB ([SPEC.md](SPEC.md) §4.6, R-11).
+K = 2 step (eight trunk mixers, two draft steps of the MTP block). At the 5,633 tokens of the reference
+point this is 7.4 MB ([SPEC.md](SPEC.md) §4.6, R-11).
 
 **The idea.** Select in two stages. Keep a 16-byte **sketch** of every indexer key next to it (the signs
 of its 128 values are one candidate). Scan the sketches, keep 8,192 candidates per row, rescore those
@@ -229,9 +234,11 @@ of the 10 scans]`. All columns in tok/s unless a unit is given.
 
 ### 5.1 Crash-safe SSD prefix cache (rank 6)
 
-[ROADMAP.md](ROADMAP.md) §11 track 2; no decision record yet. No tok/s. After a restart a repeated prompt
+[ROADMAP.md](ROADMAP.md) §11 track 2. Built since, as `--ssd-cache DIR`: [ADR-008](ADRs/ADR-008-ssd-prefix-cache.md),
+[API_AND_CLI.md](API_AND_CLI.md) §2. No tok/s. After a restart a repeated prompt
 costs a warm TTFT — one restore and a tail recompute — instead of a cold prefill: 1.703 s for the
-5,960-token probe at its gate, 7.9 s as built today, and 37 s for a 131,072-token conversation at the
+5,960-token probe at its gate, 7.9 s before M1's performance pass (1.624 s on 6562d82,
+[M2_NOTES.md](M2_NOTES.md) §1), and 37 s for a 131,072-token conversation at the
 gate's 3,500 tok/s `[ESTIMATE]`. It is the first of the utility ideas because it changes every restart of
 the model already served, where an adapter adds a model. It composes with ADR-009's prefill split for
 the prompts that still miss.
@@ -265,6 +272,11 @@ adaptive pruning), K13 (Q2 screen and rescore for any vocabulary), K14, and a `S
    MXFP4 round to nearest and stage 1 of ADR-010's trellis are the two formats that need neither.
 4. **No MTP drafter**: K = 0, `lossless_k0` only.
 5. A second tokenizer and chat dialect in `sparkplug-server`.
+
+Since then the reference backend has item 1 (K15 and K16, [ADR-011](ADRs/ADR-011-dual-runtime-profiles-moe-dense.md))
+and full-width SwiGLU experts for Qwen4-35B-A3B ([ADR-014](ADRs/ADR-014-muse-qwen4.md)), the converter reads a
+`tokenizer.json`, and the server has two more chat formats. The device has none of these kernels, and there is no
+Qwen3-MoE adapter.
 
 **What it would run at** `[ESTIMATE: step model at 225 GB/s; attention INT4-g32, Q2 screen, 10 launches
 per block assumed; BF16 KV rows, every row read by every step]`:
@@ -305,7 +317,9 @@ MLPs of 14,336 and 28,672; vocabulary 128,256; 8.03 B and 70.55 B parameters.
   format and the step graph. That is why it ranks last among the models.
 - It is also where TP = 2 comes closest to × 2, because almost nothing is read by both ranks.
 - A trellis at 4.0 bits on its MLPs would be +8% (47.5 tok/s for 8 B) at the weight SQNR of §3.4.
-- Beyond §5.2 it needs a tokenizer, a dialect and a SwiGLU epilogue for K03.
+- Beyond §5.2 it needs a tokenizer, a dialect and a SwiGLU epilogue for K03. Since then the reference backend runs
+  this family, that epilogue included (`DenseArch`, [ADR-011](ADRs/ADR-011-dual-runtime-profiles-moe-dense.md)); the
+  device does not, and there is no Llama chat dialect.
 
 ### 5.4 Vision input (rank 9)
 
@@ -326,7 +340,8 @@ MLPs of 14,336 and 28,672; vocabulary 128,256; 8.03 B and 70.55 B parameters.
 [ROADMAP.md](ROADMAP.md) §10. The FIFO queue and the slot table are the only ordering in version 1
 ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md)). Nothing here moves c1, and for total throughput the pair
 has a better answer first: TP = 2 at c8 is 504.5 tok/s against 391.0 for two independent engines with
-four slots each `[ESTIMATE: ADR-009]`. Not estimated further.
+four slots each `[ESTIMATE: ADR-009]`. Not estimated further. As revised, ADR-009 finds those two nearly as fast
+with today's step, and for many streams it ships them (question 7).
 
 ## 6. Smaller ideas found while specifying tracks 1 and 3
 
@@ -336,10 +351,10 @@ four slots each `[ESTIMATE: ADR-009]`. Not estimated further.
 | GPU-rung doorbell (NCCL's device-side interface) instead of the proxy thread | 18.0 → 16.7 µs per round trip `[PUBLISHED: arXiv 2511.15076, H100, InfiniBand]`; one core back | not known to work on a GB10; a build-time option of the kernel library |
 | Indexer scan split by position under TP = 2 | exact; +3.3 tok/s at 131,072 tokens, +14.3 at 524,288 (§4) | pays only above 45,000 positions |
 | A device-side Viterbi encoder | a recipe in hours instead of 76–108 hours at 16 state bits `[UNVERIFIED]` | the first artifact is encoded at 14 state bits in a day on the CPU |
-| Rate per routed expert by route frequency | bytes per step are weighted by how often an expert is routed, the artifact by nothing: rarely routed experts can keep more bits at no cost in tok/s | needs route statistics from a served workload and a per-record rate in the header |
+| Rate per routed expert by route frequency | bytes per step are weighted by how often an expert is routed, the artifact by nothing: rarely routed experts can keep more bits at no cost in tok/s | needs route statistics from a served workload; the rate per record is in the directory of `TRELLIS_T16` since aff3763 (ADR-010, "The tensor") |
 | LDLQ around the trellis (ADR-010's stage 2) | output error instead of weight error; what makes 1.5 bits thinkable | needs a calibration pass only an M2 engine can run |
 | A rank maps only its rank view | a model larger than one Spark's memory (§5.2) | removes the fallback to TP = 1; no use for a 31.8 GB artifact |
-| FP8 KV rows for dense-attention adapters | half the KV term of §5.2 and §5.3 | `lossy`; no adapter exists |
+| FP8 KV rows for dense-attention adapters | half the KV term of §5.2 and §5.3 | `lossy`; no such adapter runs on the device |
 
 ## 7. Considered and left out
 
@@ -356,6 +371,7 @@ four slots each `[ESTIMATE: ADR-009]`. Not estimated further.
 ## 8. Order of work
 
 1. **Version 1 first.** G-D0, G-D1, G-P1 and G-P2. Every figure above is a multiple of that outcome.
+   On 6562d82 the last three pass, and G-D0 on tok/s but not on its bandwidth clause ([M2_NOTES.md](M2_NOTES.md) §1).
 2. **Four measurements that need no engine work and decide the most**: the link between the Sparks (G-T0
    and G-T1 decide rank 1); `spark-real-bench` on the baseline (G-Q2 has no baseline result, and every
    `lossy` idea waits for it); G-E1 on a sample of real routed experts with the CPU prototype (decides
@@ -366,4 +382,4 @@ four slots each `[ESTIMATE: ADR-009]`. Not estimated further.
 6. **The coarser indexer**, MTP block first.
 7. **Adapters**: Qwen3-MoE, then Llama; vision after their attention kernel exists.
 
-The SSD prefix cache is its own track and depends on none of the above.
+The SSD prefix cache is its own track and depends on none of the above. It is built (§5.1).

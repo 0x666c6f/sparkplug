@@ -14,7 +14,7 @@ sparkplug crate; its tests hold it against `sparkplug-format` and `sparkplug-cor
 §11 is about the lever beside this one, L6: a row that reads fewer experts, instead of smaller ones. It
 is not lossless, and the crate finds the setting that loses least.
 
-Tags as in [SPEC.md](SPEC.md) §0, plus `[ROOFLINE]` and `[ESTIMATE]` for projections, defined in §6.1.
+Tags as in [SPEC.md](SPEC.md), plus `[ROOFLINE]` and `[ESTIMATE]` for projections, defined in §6.1.
 Byte counts without a tag are exact arithmetic on the layouts of §3 and §5, pinned by tests.
 
 ## 1. Summary
@@ -654,8 +654,10 @@ every checksum recomputed:
 
 **Writing.** `PackWriter` streams records as they arrive, then writes the index region and the footer,
 syncs, and writes the header last. `PackFile` writes under a temporary name and renames after a final
-sync: a pack exists under its name only once it is complete and durable. The bytes are a function of the
-source and the options alone: no timestamp, and the same bytes for any number of threads.
+sync: a pack exists under its name only once it is complete and durable. It takes the place of an earlier
+pack or of an empty file. Anything else under that name is refused, before the first expert is read and
+again before the rename. The bytes are a function of the source and the options alone: no timestamp, and
+the same bytes for any number of threads.
 
 ### 5.9 As a section of a `.splug` artifact
 
@@ -821,7 +823,8 @@ error.
 | `selftest [--reference-shape]` | 40 synthetic cases: every payload kind, gated and not, both granularities, with and without records, through analyze, repack and verify |
 
 Every command takes `--help`; the options that only size a run (`--threads`, `--seed`, `--layers`) are
-left out of this table.
+left out of this table. `repack -o`, `analyze --json` and `calibrate --json` refuse a file that the
+command reads, whatever name leads to it (exit status 1).
 
 ### 8.2 Sources
 
@@ -858,7 +861,7 @@ on the machine, as ADR-012 asks of its E-M1.
 
 ## 9. Evidence
 
-`cargo test -p sparkplug-prune`: 103 unit tests and four integration suites, 145 tests in all.
+`cargo test -p sparkplug-prune`: 107 unit tests and five integration suites, 153 tests in all.
 
 | Suite | Tests | What it pins |
 |---|---:|---|
@@ -866,6 +869,7 @@ on the machine, as ADR-012 asks of its E-M1.
 | `tests/parity.rs` | 13 | §4 as tests: every kind, shape, granularity and policy; every mask against the masked reference; the W25 whole-block rule; epsilon masks; every class of input bit pattern through the clamped activation; the SwiGLU overflow case; non-finite weights; routed slot sums; the two records of §3.3 at the reference shape; the byte counts of §3.3 and §7, as layouts and as policy decisions; packs of an 8-layer model of every kind; the routes of calibrated thresholds over its compact records, with the bytes that they read counted by hand. |
 | `tests/mask_codec.rs` | 9 | §5 as bytes: a second reader written from this document reads every live row and stored column of a pack; alignment under a mapping; determinism and relocation; damage, crafted fields and random resealed damage (below); a description that trusts no flag; the 17,592,320 B of §5.1. |
 | `tests/cli.rs` | 8 | The binary: a checkpoint through every command, masks travelling between packs, exit codes, and the labelled projections of §6 reproducing 110.95 and 132.69 tok/s; a trace calibrated and its setting scored again, traces that are refused, and the figures of §11.3. |
+| `tests/outputs.rs` | 4 | What may be at the place of an output: no command writes over a file that it reads, be it named by a detour, a symlink or a hard link; a pack takes the place of an earlier pack or of an empty file and of nothing else; a refusal comes before the first expert is read and leaves the directory as it was, byte for byte. |
 
 - **Damage.** Every one of the 262,144 single-bit flips of an 8-page masks-only pack is rejected, as are
   random flips and truncations of packs with records, and 21 packs tampered with and resealed with all

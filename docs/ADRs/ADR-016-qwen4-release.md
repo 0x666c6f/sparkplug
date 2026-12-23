@@ -140,7 +140,7 @@ K = 0, 32,768 tokens of context ([ADR-014](ADR-014-muse-qwen4.md) §4.6 has the 
 | At 233 GB/s and no fixed cost | 40 tok/s | 43 tok/s | `[ROOFLINE]` |
 
 **NVFP4 halves the experts and shortens the step by 7%.** 4.6 GB of BF16 are the same in both, and they are what makes
-this model slow in any stock form.
+this model slow in either released form.
 
 ### 5.2 Drafts of the model's own
 

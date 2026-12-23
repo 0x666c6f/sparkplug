@@ -50,7 +50,7 @@ processes on one machine. The crate still depends on `libc` alone and links neit
 | `src/tcp/mod.rs` | `TcpTransport`, `TcpOptions`, `RecvMode`, `pin_current_thread`: connection set-up, receive threads, waits, faults |
 | `src/tcp/wire.rs` | the hello and the frame header, byte by byte; `digest_of` |
 | `src/tcp/mailbox.rs` | the receive mailbox: two slots and a reader count per (source rank, channel) |
-| `src/tcp/tests.rs` | 23 tests over 127.0.0.1 inside one process (plus 7 in `wire` and `mailbox`) |
+| `src/tcp/tests.rs` | 24 tests over 127.0.0.1 inside one process (plus 7 in `wire` and `mailbox`) |
 | `tests/tcp_two_process.rs` | 7 tests in which each rank is its own process |
 | `src/verbs/ffi.rs` (feature `rdma`) | mirrors of 19 structs and unions of rdma-core 50.0's `verbs.h`, its constants, the function types, `post_send` and `poll_cq` through the context's function table, `layout()`, `constants()` |
 | `src/verbs/mod.rs` (feature `rdma`) | `Verbs`: 18 functions resolved by name; `discover()`: PCIe functions, verbs devices, ports, GIDs, the rails that are up |
@@ -61,6 +61,7 @@ processes on one machine. The crate still depends on `libc` alone and links neit
 | `tests/verbs_layout.rs` (feature `rdma`) | 241 `_Static_assert`s against the installed header, and a check that a wrong number fails |
 | `tests/rdma_mock.rs` (feature `rdma`) | 26 tests of the data plane, two ranks on mock adapters |
 | `tests/fixture_step.rs` | the decode step of the engine's tiny fixture on two ranks: over the mock fabric, over TCP in threads and in two processes, and with the feature `rdma` over the data plane on mock adapters ([V2_TP2_NOTES.md](V2_TP2_NOTES.md) §4.5) |
+| `tests/fixture_fallback.rs` | the same step over the same transports, when the link is lost or brings what cannot be used ([V2_TP2_NOTES.md](V2_TP2_NOTES.md) §4.6) |
 | `src/bench.rs` | `Case`, `Pattern`, `run`, `Summary`: the measurement, over any `Transport` |
 | `src/histogram.rs` | `Histogram`: the samples of a run of any length in 114 KiB |
 | `src/bin/sparkplug-tp-bench.rs` | the binary: one command for two processes, or `--listen` / `--connect` for two machines |
@@ -314,6 +315,9 @@ per mailbox   send area      [ descriptor line ][ payload, padded to a line ]
 ```
 
 - The descriptor holds the sequence number and the number of FP32 values.
+- A message of the decode step has four values more than its exchange, a seal of 16 B
+  ([V2_TP2_NOTES.md](V2_TP2_NOTES.md) §3.1). To the transport they are values like the others. `step::mailboxes`
+  makes room for them; the window sizes below do not count them.
 - For the step graph's 222 mailboxes (111 exchange points, two banks) and the default deployment the window
   is 62.9 MB: 0.13% more than the plan accounts for, which counts no descriptors `[MEASURED:
   "the_window_of_the_step_graph_has_the_size_the_plan_accounts_for"]`. That is with the exchanges as ADR-009
@@ -372,6 +376,7 @@ checked at bring-up]`.
 | The same, in the middle of a decode loop | The leader restores the follower's state from its mirror in the window, replays and goes on alone; its output does not change (the toy session of `session.rs`) | `a_session_survives_a_cut_cable_with_its_output_unchanged` |
 | The peer closes, or drops its end | `Unavailable("rank 1 has closed its end …")` for waits; messages to it still arrive until this rank has closed too | `a_peer_that_goes_away_shows_in_polls_and_in_waits`, `a_goodbye_does_not_stop_the_messages_on_their_way_to_it` |
 | A descriptor that cannot be right, from a kernel | The session ends with `Unavailable` on both ranks; nothing is posted | `a_doorbell_with_an_impossible_message_is_refused` |
+| The last packet of a message is lost, or a bit of it flips, behind a descriptor and a flag that are right | The transport does not see it. The benchmark does, since it checks every value. In the decode step the seal of the message is wrong: `Damaged`, and rank 0 goes on alone ([V2_TP2_NOTES.md](V2_TP2_NOTES.md) §4.6) | `the_benchmark_finds_a_torn_and_a_corrupted_message`; in `tests/fixture_fallback.rs`, `a_message_that_an_adapter_damages_changes_no_bit_of_the_generation` |
 | A port that is down, no GID, too few work requests, a call that fails | An error that names the rail and the call, before a peer is waited for; nothing stays allocated | `a_rail_that_cannot_work_says_why` |
 
 After the peer is known to be gone a wait goes on for 1 ms, since its last writes may still be on their way from
@@ -401,7 +406,8 @@ the peer's goodbye for a loss.
 **What only hardware can show:**
 
 - that a flag written by the adapter becomes visible to a CPU's `Acquire` load and to a GPU's `ld.acquire.sys`
-  after its payload (ADR-009, grill question 3). The mock's writes are ordered by construction;
+  after its payload (ADR-009, grill question 3). The mock's writes are ordered by construction. Should a flag come
+  early, the descriptor shows it or, in the decode step, the seal of the message: a fault and not a wrong sum;
 - that a completion comes before, or after, the data is visible at the far side: the mock has no such gap;
 - registration of up to 88 MB under the machine's limit on locked memory, and of the same pages with CUDA;
 - the firmware's reading of the timeouts, congestion, PCIe limits, and every latency and rate.
@@ -450,7 +456,7 @@ sparkplug-tp-bench --transport rdma --connect A:7400 --rail rocep1s0f0
   - 1,536 B, the head's candidates;
   - 9,216 B, the latent sum;
   - 36,864 B, a mixer or MLP update (G-T1);
-  - 40,448 B, a draft step's exchanges together (ADR-009's sum);
+  - 40,448 B, a draft step's exchanges together, as ADR-009 first had them;
   - 147,456 B, an update at c4, K = 2.
 
   Then 1 MiB and 4 MiB for the payload rate.
@@ -490,7 +496,8 @@ rdma:    --rail DEVICE[:PORT[:GID_INDEX]]  --peer-rail ...  --posting direct|pro
   that a proxy has to watch: a step graph has 222 in all.
 - `--json` prints one object per case with these fields: `transport`, `pattern`, `bytes`, `warmup`,
   `iters`, `recv`, `spin_us`, `posting`, `idle`, `min_us`, `p50_us`, `p90_us`, `p99_us`, `p999_us`, `max_us`,
-  `mean_us` and `gbit_s_p50`. A field that does not apply to the transport is `null`.
+  `mean_us` and `gbit_s_p50`. A field that does not apply to the transport is `null`, and so is `spin_us` when a
+  wait spins to its end, the default.
 - Rank 1 only echoes in ping-pong, so it prints all-reduce rows only.
 - The exit code is 0 on success, 1 when a case fails, and 2 for a usage error or when `--transport rdma` has no
   rail to run on: it then prints the probe and the reason.
@@ -644,6 +651,7 @@ to CPUs 16–19 on a machine with a load average of 21 `[MEASURED-CPU: 2026-12-2
 | `src/histogram.rs` | 5 | the buckets partition the range; percentiles against sorted samples of three distributions; a run in parts; 10⁹ samples |
 | `src/verbs/*`, `tests/verbs_layout.rs` (feature `rdma`) | 15 | sizes, offsets and constants against the header; discovery over a fake sysfs tree; models, rates and the choice of the GID; agreement with the provider probe; the window's areas, its size against the plan, a message through it, a child that does not inherit it; the names and ends of rails; the proxy gives its core back |
 | `tests/fixture_step.rs` | 8 | the engine's decode step on two ranks, 80 generations of 256 tokens over the mock fabric and four of them over TCP, between two processes and over the data plane on mock adapters, posted by the caller and by the proxy: every bit of one rank, and the engine's tokens |
+| `tests/fixture_fallback.rs` | 13 (14 with `rdma`) | a generation that rank 0 finishes alone: the link cut, a message damaged or the ranks apart on the mock fabric; a closed connection and a killed follower over TCP; a cut rail and a damaged message on mock adapters, with both ways of posting |
 | `tests/rdma_mock.rs` (feature `rdma`) | 26 | messages of every size on every mailbox, both ways of posting; the protocol checks; the collectives bit for bit; thousands of rounds of one exchange point; a message packet by packet; overwritten and overtaken messages; peek against a writer that does not wait; reuse of a send area; aborts, a cut cable, a lost peer, a goodbye; the fallback of the toy session; two rails; a kernel's use of the window; every refusal at start; MTU and GID; all 222 mailboxes in flight |
 
 Repeated runs with no failure `[MEASURED]`, each a test binary run on its own, three at a time, one of the

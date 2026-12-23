@@ -29,7 +29,7 @@ server's address, `$B` a directory with results of the baseline.
 | Do they cost GSM8K answers? | sparkplug-eval, which has prod-bench ask | the same, with `--gsm8k test.jsonl` | the same |
 | Is GSM8K as good as the baseline's? | prod-bench | `prod-bench gsm8k --url $U --dataset test.jsonl --gsm8k-baseline $B/gsm.jsonl --gate` | G-Q1 |
 | Are practical tasks solved as well as by the baseline? | prod-bench | `prod-bench real-bench --url $U --harness DIR --baseline $B --out-dir NEW --gate` | G-Q2 |
-| Is another quantization of Qwen4 as good as its stock form? | prod-bench | the last two, with the stock form as the baseline ([§4.2](#42-g-qw4-int4-fp8-against-the-stock-form)) | the p of G-QW4 |
+| Is another quantization of Qwen4 as good as its released form? | prod-bench | the last two, with the released form as the baseline ([§4.2](#42-g-qw4-int4-fp8-against-the-released-form)) | the p of G-QW4 |
 | Does the model find a sentence in 32K tokens? | prod-bench | `prod-bench needle --url $U --gate` | G-A2 |
 | In 64K, at five depths? | sparkplug-eval | `$E/needle_suite.py --url $U --gate` | `needle-64k` |
 | In 131,072 or 524,288? | prod-bench | `prod-bench long --url $U --context 131072 --gate` | G-L128, G-L512 |
@@ -182,25 +182,26 @@ unknown or a missing setting is refused.
 | Suites | `tools`, `json`, `quote`, GSM8K | the same | the same |
 | Tokens for an answer | 1,024 | 2,048; GSM8K 1,024 | 2,048; GSM8K 1,024 |
 | Axes | all | `k`, `streams`, `cache` | `streams`, `cache` |
-| Why not the others | – | constraints know only NemoChonk's chat format | the same; sparkplug opens it without its draft layer |
+| Why not the others | – | `constraint`: the file is from when the server held only NemoChonk's chat format to a schema. Since adef490 it holds all three | the same; and sparkplug opens it without its draft layer |
 
 The sources of each figure are in the files. An answer that has one of the model's control tokens in it is wrong.
 
-### 4.1 Stock only
+### 4.1 Which recipes are judged
 
-A recipe that is not stock is refused: exit code 2, before the first question. `--reference-only` runs it all the
-same. Then the report has every figure and **every criterion is "not judged"**.
+Those in the table's row "Stock recipe": the project's own for NemoChonk, the released forms of the others. Any other
+is refused: exit code 2, before the first question. `--reference-only` runs it all the same. Then the report has every
+figure and **every criterion is "not judged"**.
 
-- **Qwen4 `int4-fp8`** is sparkplug's own re-quantization, so it is out of the stock-only scope. It is there for gate
-  G-QW4 and for nothing else.
-- **Muse-Glimmer `int4`** is one too: sparkplug's converter made it from the BF16 release, and refuses to now. The stock
-  form is `packed-int4`, the INT4 release of its makers with every number unchanged ([MUSE_W7](MUSE_W7.md) §1). `k` needs
-  their drafter in the artifact (`convert --drafter`); without it the server says K = 0, and `k` is not judged.
+- **Qwen4 `int4-fp8`** is sparkplug's own re-quantization, so it is not judged. It is there for gate G-QW4 and for
+  nothing else.
+- **Muse-Glimmer `int4`** is one too: sparkplug's converter made it from the BF16 release, and refuses to now. The one
+  that is judged is `packed-int4`, the INT4 release of its makers with every number unchanged ([MUSE_W7](MUSE_W7.md) §1).
+  `k` needs their drafter in the artifact (`convert --drafter`); without it the server says K = 0, and `k` is not judged.
 - **NemoChonk `mxfp4`** is another quantization than the baseline's, to which G-Q1 and G-Q2 are held.
 
-### 4.2 G-QW4: `int4-fp8` against the stock form
+### 4.2 G-QW4: `int4-fp8` against the released form
 
-[ADR-014](ADRs/ADR-014-muse-qwen4.md) asks for the harnesses of G-Q1 and G-Q2 with the stock form in the baseline's
+[ADR-014](ADRs/ADR-014-muse-qwen4.md) asks for the harnesses of G-Q1 and G-Q2 with the released form in the baseline's
 place, and p ≥ 0.05 on both. prod-bench has both. Its `--gate` would judge G-Q1 and G-Q2, which are about NemoChonk, so
 it is left out here, and the p in the report counts. One server at a time:
 
@@ -222,7 +223,7 @@ The last line of each block is not part of the gate: it adds the loss that would
 today. There are no device kernels for the model (G-QW3), and sparkplug converts `int4-fp8` but does not run it.
 
 **G-QW9** ([ADR-016](ADRs/ADR-016-qwen4-release.md) §6) asks the same of `nvfp4`, NVIDIA's release. The commands are those above
-with that artifact, without `--reference-only`: it is a stock recipe.
+with that artifact, without `--reference-only`: it is a released form.
 
 ## 5. On the GPU: commands and token budgets
 
@@ -295,7 +296,7 @@ python3 $E/paired_eval.py --plan --items 480 --compare k --profile nemochonk-nan
 | `--overwrite` | replace an earlier run's files in that directory |
 | `--gate` | exit 4 if a criterion could not be judged |
 | `--label TEXT` | this side's name in the report; default `<server>-<model>` |
-| `--request-timeout S` | how long a request may stay silent; default 900 s |
+| `--request-timeout S` | how long a request may stay silent; default 900 s. A keep-alive comment does not end a silence, an event does |
 
 **Files.** `<kind>.json` and `<kind>.md`, where the kind is `paired`, `parity`, `needle` or `probe`. `paired.jsonl` has
 every reply, one a line, written as it comes in. The JSON has the server's own description, its build, the
@@ -428,7 +429,8 @@ under a constraint, and switches that the server takes and ignores. Each shows o
   with tiny models of random weights. They show that the protocol holds, that every switch switches what it is named
   after, and that the text is the same either way. They say nothing about how many questions a model gets right, or
   about speed.
-- **The constraint axis has only met the mock.** No server here holds replies to a schema yet.
+- **The constraint axis has only met the mock.** `sparkplug serve` holds replies to a schema since adef490; no run of
+  this axis against it is recorded.
 - **G-Q1, G-Q2, G-A2 and the speed gates** are prod-bench's and `sparkplug bench`'s
   ([§1](#1-which-question-which-tool-which-command)).
 - **Whether the model is good.** The paired runs ask whether two ways of running it differ. How many answers are right

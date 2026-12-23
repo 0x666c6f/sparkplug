@@ -28,6 +28,10 @@ The patches are in
 and their commands in [`crates/sparkplug-cuda/prototypes`](../crates/sparkplug-cuda/prototypes/README.md), the audit
 in [PTXAS_SPILL_AUDIT_SM121A.md](PTXAS_SPILL_AUDIT_SM121A.md).
 
+**On `main` of 2026-12-23 (02575bf)** a plain `git apply` takes only the patches for K06 and K08. Those for P2 and P3 were
+made against 6562d82 and have to be brought up to date first. P3's bit 64 of K02's `ops`, `SPK_RN_HOLD` (§5.2), is
+`SPK_RN_TAP` since 6a232c7.
+
 ## 2. P1: MXFP4 on the FP4 tensor core
 
 The instruction is `mma.sync.aligned.kind::mxf4.block_scale.scale_vec::2X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue8m0`:
@@ -35,7 +39,7 @@ The instruction is `mma.sync.aligned.kind::mxf4.block_scale.scale_vec::2X.m16n8k
 
 ### 2.1 Which weights it can take
 
-| Stock format | Where | As an operand |
+| Stored format | Where | As an operand |
 |---|---|---|
 | MXFP4 | trunk experts of recipe `mxfp4`; the drafter's experts in every recipe, which a prefill does not run | **exactly, without touching a bit** |
 | W25Q2 | trunk experts of `w25-int4-mxfp8` | not representable: its levels are ±0.4529 and ±1.5107, a ratio of 3.34 that no two E2M1 values have. It would be a requantisation |
@@ -329,8 +333,9 @@ P1 result needs a baseline of its own: recipe `mxfp4`, the same binary, the swit
    $B small; $B small --rows 3                           # K03, independent of P1
    git apply -R $P/patches/k08-prefill-grid.patch        # unless it is to stay
    ```
+   On 02575bf `build.sh` has to link `k07_ring.cu` and `k08_s2.cu` as well: `k06_experts.cu` calls both (3198d6b, 7e57e95).
 3. **Only then in the engine**, behind a switch and only for MXFP4 experts over more than 8 rows, so that decode and
-   the production recipe keep their code.
+   the production recipe keep their code. Since c533a09 that is more than 16: K08's line kernels take up to 16 rows.
 4. **A/B/A with one binary**: `bench --suite prefill --warm-passes 4` with the switch off, on, off. If the two outer
    runs differ by more than the effect, the host was not quiet.
 5. **After every merge the gates again**, on the production artifact: G-P1, G-P2, G-X1 and G-D1. P1 must change none
@@ -354,7 +359,7 @@ All of it on the CPU, on the reference backend, on 2026-12-22.
 | Kernel with P3 | no spill in any variant: 54 registers for the new one, 63 for d above 4,096. **The one a step runs is the same machine code as today**, line for line |
 | The device tests that come with the patches | compile (types only) |
 
-P3 changes one more thing: for d above 4,096, which no stock model has, K02 takes the block's width as a constant. The
+P3 changes one more thing: for d above 4,096, which the model does not have, K02 takes the block's width as a constant. The
 new variant spilled 12 bytes there without it.
 
 **Not done, because it needs the GPU:** any run of a kernel, a prototype or a device test; any time; G-X1, parity, the

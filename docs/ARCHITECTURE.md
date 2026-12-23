@@ -1,6 +1,6 @@
 # sparkplug — Architecture
 
-Status: specification, implementation-ready. Date: 2026-12-20.
+Status: as built on `main` at `02575bf`; what is specified and not built is marked where it stands. Date: 2026-12-23.
 Vocabulary: [GLOSSARY.md](GLOSSARY.md). Artifact: [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md). Kernels:
 [CUDA_KERNELS.md](CUDA_KERNELS.md). Requirements and gates: [SPEC.md](SPEC.md). Source tags are defined
 in [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §0.
@@ -12,7 +12,7 @@ in [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §0.
 ```
                     ┌──────────────────────────────────────────────────────────────┐
   HTTP clients ───► │ sparkplug-server   OpenAI schema · chat template · parsers   │
-  terminal    ───►  │ sparkplug-cli      serve · run · bench · convert             │
+  terminal    ───►  │ sparkplug-cli      serve · run · bench · convert · doctor    │
                     └───────────────┬──────────────────────────────────────────────┘
                                     │  Engine::submit(GenerateRequest) → Generation        ◄── seam S1
                     ┌───────────────▼──────────────────────────────────────────────┐
@@ -32,14 +32,14 @@ in [WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §0.
 
 **Dependency rule.** Arrows point down. `sparkplug-core` depends on no other sparkplug crate and on no
 CUDA symbol; everything above the FFI compiles and tests on a machine without a GPU. Only
-`sparkplug-cuda` contains `unsafe` FFI and `.cu` files.
+`sparkplug-cuda` calls CUDA and contains `.cu` files.
 
 **Three seams** (each has two adapters, so each is a real seam, not a hypothetical one):
 
 | Seam | Interface | Production adapter | Second adapter |
 |---|---|---|---|
 | S1 | `Engine` (token prompt in, token events out) | the engine on the CUDA backend | the same engine on the reference backend with `TinyFixture` |
-| S2 | `Backend` (14 launcher calls + runtime calls) | `CudaBackend` | `ReferenceBackend` |
+| S2 | `Backend` (14 launcher calls + runtime calls, and optional ones: §3.6) | `CudaBackend` | `ReferenceBackend` |
 | S3 | the `.splug` format behind `WeightStore` | `MmapStore` | `MemStore` |
 
 Further trait seams, with two adapters or more each: `ModelArch` (`HybridArch`, `DenseArch`,
@@ -60,31 +60,43 @@ sparkplug/
 ├── sdk/                             # openapi.json python/
 ├── tests/golden/                    # what prompts and tokens are held to
 ├── tools/                           # ckpt_inventory.py, byte_budget.py, kernel_lab/, step_sim/ (CPU-only, stdlib-only),
-│                                    # prod_bench/, sparkplug-eval/, ci/
+│                                    # prod_bench/, sparkplug-eval/, ci/; tok_golden.py, ptxas_spill_audit.py,
+│                                    # dead_units.py, cv4_baseline_quant.py, roofline_200tps.py, p4_p5_proto/,
+│                                    # eagle3_hass_train/
 └── crates/
     ├── sparkplug-core/
     │   └── src/
     │       ├── lib.rs  ids.rs  error.rs
-    │       ├── arch.rs              # ModelArch, ArchSpec, StateGeometry, StepShape
+    │       ├── arch.rs              # ModelArch, ArchSpec, StateGeometry, StepShape   geometry.rs  # sizes of state records
+    │       ├── profile.rs           # RuntimeProfile (ADR-011)        cpu_affinity.rs  # the cores of the engine thread
     │       ├── weights.rs           # WeightStore, TensorView, roles, formats
+    │       ├── layouts/             # decoders of the packed formats              numerics.rs  # scalar number formats
     │       ├── state.rs             # StatePool, SlotLease, HostStatePool, checkpoint policy
+    │       ├── state/               # arena.rs tree.rs (the prefix tree) tier.rs (the RAM tier)
     │       ├── sampler.rs           # Sampler, SamplingParams, HostSampler, GraphSampler
-    │       ├── backend.rs           # Backend, KernelCall, *Args (#[repr(C)]), StepCtl
-    │       ├── tokenizer.rs         # Tokenizer, ByteTokenizer
-    │       ├── engine/              # mod.rs fifo.rs admit.rs request.rs prefill.rs batch.rs step.rs host.rs metrics.rs
+    │       ├── constraint.rs        # Constraint: what structured output may say (ADR-015)
+    │       ├── speculation.rs       # windows of drafts                           tree.rs  # draft trees
+    │       ├── backend.rs           # Backend, KernelCall, Spk*Args (#[repr(C)]), SpkStepCtl
+    │       ├── backend/lanes.rs     # whether the lanes of a fork may overlap     backend_v3/  # Qwen4 MoE, Muse-Glimmer
+    │       ├── tokenizer.rs         # Tokenizer, ByteTokenizer                    chat.rs  # prompts without tools
+    │       ├── engine/              # mod.rs fifo.rs admit.rs request.rs prefix.rs prefill.rs batch.rs k.rs costs.rs
+    │       │                        # draft.rs window.rs constraint.rs dictation.rs step.rs host.rs workers.rs fault.rs metrics.rs
     │       ├── telemetry/           # the span ring, histograms, the JSONL sink
-    │       └── reference/           # ReferenceBackend: k01.rs … k16.rs
+    │       ├── reference/           # ReferenceBackend: k01.rs … k16.rs tree.rs v3/ guard.rs
+    │       └── testing.rs           # adapters that watch or disturb a real one
     ├── sparkplug-diag/
     │   └── src/                     # lib.rs tar.rs gzip.rs redact.rs shelf.rs spans.rs host.rs panics.rs
     │                                # read.rs examine.rs report.rs
     ├── sparkplug-format/
     │   └── src/
-    │       ├── lib.rs  header.rs  tables.rs  checksum.rs
+    │       ├── lib.rs  header.rs  tables.rs  checksum.rs  contents.rs  finite.rs  pagecache.rs
     │       ├── formats/             # raw.rs int4.rs mxfp8.rs w25.rs mxfp4.rs fp8.rs nvfp4.rs packed_int4.rs q2.rs
     │       ├── reader.rs            # MmapStore (residency tiers)     memstore.rs  # MemStore
     │       ├── tekken.rs  toktab.rs # the tokenizer over META_TOKTAB  tokenizer_json.rs  # Hugging Face's file
     │       ├── chat/                # muse.rs qwen4.rs: the prompts of the models without Mistral's format
-    │       └── convert/             # safetensors.rs plan.rs write.rs verify.rs inspect.rs
+    │       ├── image.rs  fixture.rs # small artifacts for tests; the tiny fixture
+    │       └── convert/             # safetensors.rs keys.rs inventory.rs plan.rs staged.rs write.rs verify.rs inspect.rs
+    │                                # tokenizer.rs rope.rs; by family: dense.rs muse.rs muse_packed.rs dflash.rs qwen4/
     ├── sparkplug-cuda/
     │   ├── build.rs                 # nvcc -arch=sm_121a -O3 -std=c++17 → libsparkplug_kernels.a
     │   ├── include/                 # the whole C interface (§5): sparkplug_cuda.h, sparkplug_m2.h (the step graph),
@@ -102,21 +114,25 @@ sparkplug/
     │   │   ├── k13_head.cu          k13_screen.cu
     │   │   ├── k14_sample.cu        step_graph_ffi.cu   # sampling; the step graph's own kernels
     │   │   ├── l1_draft_screen.cu   l2_sparse_w2.cu     l4_fused.cu   # levers of ROADMAP.md §5
-    │   │   └── stream.cu                                # the residency probe, the loader's bulk copy
-    │   └── src/                     # lib.rs ffi.rs abi.rs device.rs step_graph.rs levers.rs shadow.rs
+    │   │   ├── eagle3.cu                                # the EAGLE-3 drafter's forms of K02 and K03 (ADR-013 §2)
+    │   │   └── stream.cu                                # the residency probe, the loader's bulk copy, CRC32C
+    │   └── src/                     # lib.rs ffi.rs abi.rs device.rs step_graph/ levers/ shadow.rs
     ├── sparkplug-models/
     │   └── src/
     │       ├── lib.rs               # model_from_store: the program that an artifact's architecture names
     │       ├── hybrid.rs            # HybridArch: NemoChonk-Nano, the tiny fixture
-    │       ├── dense.rs  dflash.rs  # DenseArch: dense GQA models, Muse-Glimmer and its drafter
-    │       └── qwen4/               # Qwen4Arch: Qwen4 MoE
+    │       ├── dense.rs  dense/     # DenseArch: dense GQA models, Muse-Glimmer    dflash.rs  # its drafter
+    │       ├── qwen4/               # Qwen4Arch: Qwen4 MoE
+    │       └── rope.rs              # the rotation of an artifact's parameters
     ├── sparkplug-server/
-    │   └── src/                     # lib.rs schema.rs template/ prompt.rs parser.rs response_format.rs chat.rs
-    │                                # completions.rs responses.rs tokenize.rs outbox.rs metrics.rs errors.rs
+    │   └── src/                     # lib.rs schema.rs template/ prompt.rs parser.rs response_format.rs stop.rs json.rs
+    │                                # chat.rs completions.rs responses.rs tokenize.rs openapi.rs selfcheck.rs metrics.rs
+    │                                # conn.rs places.rs guard.rs outbox.rs errors.rs panics.rs
     ├── sparkplug-otlp/
-    │   └── src/                     # lib.rs trace.rs http.rs endpoint.rs
+    │   └── src/                     # lib.rs trace.rs http.rs endpoint.rs headers.rs
     ├── sparkplug-cli/
-    │   └── src/                     # main.rs cli/ config.rs serve.rs run.rs convert.rs doctor.rs bench/
+    │   └── src/                     # main.rs cli/ config.rs serve.rs run.rs interactive.rs convert.rs export_taps.rs
+    │                                # doctor.rs bench/ residency.rs model.rs wire/ memory.rs startup.rs selfcheck.rs …
     └── …                            # the other crates: the table in README.md, "Workspace Architecture"
 ```
 
@@ -125,7 +141,7 @@ sparkplug/
 | `sparkplug-core` | `Engine::open/submit/stats/health/shutdown`; the six traits; `KernelCall` | FIFO admission, slot table and batch planning, request state machine, prefill planning, step loop, MTP bookkeeping, prefix-cache policy, checkpoint retention, telemetry (ADR-007); the CPU oracle |
 | `sparkplug-diag` | `write(parts, meta, redactor, out)`; `Shelf::put`; `count_panics`; `read`, `examine`, `Report` | the bundle of a server that somebody has to understand: tar and gzip without a compressor, what is private and goes, the newest five on disk, the limits for a file from elsewhere, the rules over its trace and snapshot |
 | `sparkplug-format` | `MmapStore::open(path, ResidencyPolicy)`; `convert(&ConvertOptions)`; `Tekken::from_store` | every byte offset, alignment, checksum, quantizer, tile packing, residency tiering, `madvise`/`mmap` calls |
-| `sparkplug-cuda` | `CudaBackend::new()` | all `unsafe`, all CUDA API use, graph handles, registration bookkeeping, the build of `.cu` files |
+| `sparkplug-cuda` | `CudaBackend::new()` | the C interface and its `unsafe` calls, all CUDA API use, graph handles, registration bookkeeping, the build of `.cu` files |
 | `sparkplug-models` | `model_from_store(&dyn WeightStore, &RouterConfig)` | the block program: which kernel family runs with which tensors, scratch buffers and epilogues, in what order |
 | `sparkplug-server` | `serve(TcpListener, AppState, shutdown)`; `router(AppState)` | OpenAI JSON schema, Tekken v15 prompt rendering, reasoning and tool-call parsing, SSE framing, stop strings, Prometheus text |
 | `sparkplug-otlp` | `Exporter::start(Arc<Telemetry>, ExporterConfig)`, `finish(grace)` | OpenTelemetry traces from the span ring, OTLP over HTTP with JSON, batching, retries, a bounded queue (ADR-007) |
@@ -133,7 +149,8 @@ sparkplug/
 
 **External dependencies** (deliberately few): `tokio`, `axum`, `serde`/`serde_json`, `clap`, `libc`
 (`mmap`, `mlock2`, `madvise`), `blake3`, `crc32c`, `fancy-regex` (the Tekken split pattern uses look-ahead),
-`rayon`, `tracing`. Build-time: `cc` to drive `nvcc`. No Python, no PyTorch, no bindgen (the C
+`rayon`, `tracing` and `tracing-subscriber`, `smallvec`, `socket2`, `base64`. Build-time: `cc` for the layout
+check; `build.rs` runs `nvcc` itself. No Python, no PyTorch, no bindgen (the C
 header is small enough to mirror by hand and is checked by size/offset assertions generated in `build.rs`).
 
 **Build.** `build.rs` compiles each `kernels/*.cu` and `shim/rt.cpp` with
@@ -141,14 +158,17 @@ header is small enough to mirror by hand and is checked by size/offset assertion
 them into one static library, and links `cudart`. The feature `cuda` is off by default; without it the
 workspace builds with the reference backend only (CI on machines without a GPU, and all seam-S1 and
 seam-S3 tests). With it, `SPARKPLUG_CUDA_CHECK_ONLY=1` skips `nvcc` and type-checks the Rust code behind the
-feature, as CI does ([tools/ci](../tools/ci/README.md)); the kernels are then not compiled.
+feature, as CI does ([tools/ci](../tools/ci/README.md)); the kernels are then not compiled. `NVCC`, `CUDA_HOME`
+or `CUDA_PATH` say where the toolkit is (default `/usr/local/cuda`), `SPARKPLUG_CUDA_ARCH` names another
+architecture, and `SPARKPLUG_NVCC_FLAGS` adds flags. Every kernel object is disassembled and checked for a known
+miscompile of `ptxas`, which fails the build; `SPARKPLUG_SKIP_SASS_LINT=1` skips the check.
 
 ---
 
 ## 3. Interfaces
 
-Signatures below are the specification. Types elided for brevity (`TokenId = u32`, `Position = u64`,
-`BlockIdx = u16`) live in `sparkplug-core::ids`.
+Signatures below are those of `sparkplug-core`, whose doc comments say more. Types elided for brevity
+(`TokenId = u32`, `Position = u64`, `BlockIdx = u16`) live in `sparkplug-core::ids`.
 
 ### 3.1 `Engine` — the deep module
 
@@ -158,15 +178,30 @@ pub struct Engine { /* handle: bounded command channel to the engine thread + sh
 impl Engine {
     /// Loads nothing itself: wiring is done by the caller, so tests can inject any adapter.
     pub fn open(cfg: EngineConfig, parts: EngineParts) -> Result<Engine, EngineError>;
+    /// The same with a drafter on the host, which proposes tokens from the text (V2_SPEC_TREE.md §7.1).
+    pub fn open_with_drafter(cfg: EngineConfig, parts: EngineParts, drafter: Option<HostDrafterFactory>)
+        -> Result<Engine, EngineError>;
     /// Enqueues a request. Fails immediately if the FIFO admission queue is full or the engine is not Ready/Busy.
     pub fn submit(&self, req: GenerateRequest) -> Result<Generation, Rejected>;
     pub fn info(&self) -> &ModelInfo;
+    pub fn config(&self) -> &EngineConfig;
+    /// Whether the engine thread runs on `EngineConfig::engine_cpus`, or why not; `None` if it was given none.
+    pub fn pinned(&self) -> Option<&std::io::Result<()>>;
     pub fn health(&self) -> Health;
+    /// Resolves with the fault once the engine has failed (§7.1).
+    pub async fn failed(&self) -> EngineError;
+    /// Resolves once more than `seen` requests have ended for a numeric fault (§9.4).
+    pub async fn numeric_faults(&self, seen: u64) -> u64;
     pub fn stats(&self) -> EngineStats;
     /// Telemetry registry: histograms, counters, span ring (ADR-007). Shared with `/metrics` and `--trace-out`.
     pub fn telemetry(&self) -> &Arc<Telemetry>;
+    /// Whether a request still waits in the queue, and the transitions it has made (§7.2).
+    pub fn is_queued(&self, id: RequestId) -> bool;
+    pub fn request_log(&self, id: RequestId) -> Vec<RequestState>;
     /// Stops admitting, lets the active requests finish until `deadline`, then cancels them.
     pub fn shutdown(self, deadline: Duration) -> Result<(), EngineError>;
+    /// `shutdown` for an engine that is shared.
+    pub fn drain(&self, deadline: Duration) -> Result<(), EngineError>;
 }
 
 pub struct EngineParts {
@@ -179,34 +214,47 @@ pub struct EngineParts {
 pub struct EngineConfig {
     pub max_context: u32,          // default 131_072; at most 524_288
     pub default_k: u8,             // 0..=7, within the model's max_k; default 2
-    pub queue_capacity: usize,     // default 8: requests waiting beside the active ones (§7.3)
     pub max_concurrency: u32,      // default 8, 1..=16: requests active at once (ADR-003 revised)
+    pub step_batch: u32,           // default 16, 1..=16: the most decoding slots one step program advances
+    pub k_policy: KPolicy,         // Priced (default): the engine picks K, up to default_k, program by program | Fixed
+    pub full_k_batch: u32,         // default 3: under Fixed, a program over more slots makes one draft for each
+    pub host_drafts: HostDraftConfig, // max_k 7: the longest window of drafts from the host
+    pub queue_capacity: usize,     // default 8: requests waiting beside the active ones (§7.3)
     pub max_prefill_rows: u32,     // default 8_192 (Spark A Track 2: +4.25 % at 8K prefill)
     pub interleaved_prefill_rows: u32, // default 1_024: rows read between two tokens of the streams (§7.3)
+    pub expert_ring: bool,         // default false: K07 through a ring that stays in the L2 (CUDA_KERNELS.md K07)
     pub precapture: Precapture,    // Default | All | None
-    pub router: RouterConfig,      // min_k 6, cum_mass 0.90, unpruned_blocks [27]
-    pub head: HeadConfig,          // screen margin 10.0, cap 512, audit_every 128
-    pub cache: CacheConfig,        // slots 8, checkpoint_budget 4 GiB, anchor_interval 4_096, turn_keep 8
+    pub router: RouterConfig,      // pruning on: min_k 6, cum_mass 0.90, unpruned_blocks [27]
+    pub head: HeadConfig,          // screen and draft_screen on: margin 10.0, cap 512, audit_every 128
+    pub cache: CacheConfig,        // slots 8, checkpoint_budget 4 GiB, anchor_interval 4_096, turn_keep 8, fork_threshold 0.5
     pub telemetry: TelemetryConfig,// enabled: true, ring_capacity 16_384 spans (ADR-007)
+    pub runtime_profile: RuntimeProfile, // Auto (default) | Moe | Dense (ADR-011)
+    pub packed_scales: bool,       // default false: pack the scales of MXFP4 experts at start (ADR-013 §4)
+    pub dual_stream: bool,         // default true: routed experts beside the mixer (ADR-013 §3)
+    pub engine_cpus: Option<CpuSet>, // default None: the cores of the engine thread (§4)
 }
 
 pub struct GenerateRequest {
     pub prompt: Vec<TokenId>,           // fully rendered, BOS included
+    pub prediction: Vec<TokenId>,       // a text the answer will repeat, for the drafter on the host; may be empty
     pub max_new_tokens: u32,
     pub sampling: SamplingParams,       // temperature, top_p, top_k, min_p, seed, penalties, logit_bias
     pub stop_token_ids: SmallVec<[TokenId; 4]>,
-    pub k: Option<u8>,                  // None → EngineConfig::default_k
+    pub k: Option<u8>,                  // None → EngineConfig::k_policy, up to default_k
     pub logprobs: Option<u8>,           // top-N logprobs per emitted token; forces the host sampler
     pub cache: CachePolicy,             // UseAndStore | UseOnly | Bypass
     pub ignore_eos: bool,               // benches only: run to max_new_tokens
+    pub constraint: Option<Box<dyn Constraint>>, // what the text may be: structured output (ADR-015)
+    pub trace: Option<TraceContext>,    // the caller's span, which the exported trace continues (ADR-007)
+    pub stream: bool,                   // the client reads while it is written; only the telemetry uses it
 }
 
-/// Dropping a `Generation` cancels the request.
-pub struct Generation { pub id: RequestId, pub events: tokio::sync::mpsc::Receiver<Event> }
+/// Dropping a `Generation` cancels the request, as does `cancel()`.
+pub struct Generation { pub id: RequestId, pub events: tokio::sync::mpsc::Receiver<Event>, /* private */ }
 
 pub enum Event {
     Started  { prompt_tokens: u32, cached_tokens: u32, queue_wait: Duration },
-    Tokens   { ids: SmallVec<[TokenId; 4]>, logprobs: Option<Vec<TokenLogprobs>> },   // one per step
+    Tokens   { ids: SmallVec<[TokenId; 8]>, logprobs: Option<Vec<TokenLogprobs>> },   // one per step
     Finished { reason: FinishReason, usage: Usage, timings: Timings },
     Failed   (EngineError),
 }
@@ -232,6 +280,8 @@ pub trait ModelArch: Send + Sync + 'static {
     fn state_geometry(&self) -> StateGeometry;
     /// Sizes of all activation scratch for the given limits; allocated once at start-up.
     fn scratch_plan(&self, limits: &Limits) -> ScratchPlan;
+    /// Shrinks a plan to what K07's ring needs (`--expert-ring`); by default nothing changes.
+    fn plan_for_ring(&self, plan: &mut ScratchPlan, limits: &Limits, ring: ExpertRing) { }
     /// Resolves tensors and scratch into a bound program. Fails if a tensor of this structure is missing. The structure
     /// was read from the tensors present, so it is the check at open that finds every missing one.
     fn bind(&self, weights: &dyn WeightStore, scratch: &ScratchMap, recipe: RecipeId)
@@ -239,6 +289,12 @@ pub trait ModelArch: Send + Sync + 'static {
     /// The most slots one step program advances (`StepShape::entries`): 1 unless the architecture says more, because a
     /// program that overlooks the entries would leave the other slots whatever its scratch held.
     fn max_step_entries(&self) -> u32 { 1 }
+    /// Whether every row of the recurrent state stands where its position says, as in a ring of the K and V of layers
+    /// with a window: then a refused draft leaves nothing to put back, and the state ring has one entry.
+    fn state_by_position(&self) -> bool { false }
+    /// What the program launches beyond K01–K14 (§3.6). An engine does not open on a backend that lacks it.
+    fn needs_dense_kernels(&self) -> bool { false }
+    fn needs_v3(&self) -> Vec<V3Op> { vec![] }
 }
 
 pub trait BoundArch: Send {
@@ -253,6 +309,12 @@ pub trait BoundArch: Send {
     fn outputs(&self) -> ProgramOutputs;
     /// Turns the Q2 screen on for `Screen` and `Audit` steps; false when the artifact has none.
     fn enable_screen(&mut self, margin: f32, cap: u32) -> bool;
+    /// The same for the drafter's head (lever L1), for which the program may build a screen through `backend`.
+    fn enable_draft_screen(&mut self, backend: &mut dyn Backend, margin: f32, cap: u32) -> Result<bool, ArchError>;
+    /// Steps fork the backend around what may run beside a block's mixer (ADR-013 §3); false when there is nothing.
+    fn enable_dual_stream(&mut self) -> bool;
+    /// Packs the scales of MXFP4 experts where they are (`--packed-scales`, ADR-013 §4).
+    fn pack_scales(&mut self, backend: &mut dyn Backend) -> Result<PackedScales, ArchError>;
 }
 
 pub struct ArchSpec {
@@ -261,7 +323,8 @@ pub struct ArchSpec {
     pub d_model: u32,                // 3_072
     pub n_blocks: u16,               // 40
     pub max_context: u32,            // 1_048_576 (params.json max_position_embeddings)
-    pub max_k: u8,                   // 2 by default, up to 7 (WindowLimits, --mtp-k)
+    pub max_k: u8,                   // 2 by default, up to 7 (WindowLimits, --mtp-k); 0 without a drafter
+    pub max_window_k: u8,            // the most drafts a window holds, whoever makes them; at least max_k
     pub bos: TokenId, pub eos: TokenId,
     pub dialect: ChatDialect,        // MistralV15
 }
@@ -271,7 +334,7 @@ pub struct StateGeometry {
     pub kv_row_bytes: u32,           // 528
     pub index_key_bytes: u32,        // 132
     pub recurrent_bytes: u64,        // 28_409_856 (all 32 GDP mixers); 0 for a pure-attention model
-    pub checkpoint_grid: u32,        // 64; 1 when recurrent_bytes == 0
+    pub checkpoint_grid: u32,        // 64
     pub ring_entries: u8,            // max_k + 2, at least 4 (WindowLimits)
 }
 
@@ -290,9 +353,9 @@ step that wants no drafts. `PrefillRows.mtp` does the same for one prefill segme
 uses one extra id ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §2.2). A packed pass with MTP puts a second
 array after the input ids. Each row there holds the next token of its own prompt, including at a split.
 
-`StateGeometry` is what makes the trait honest about version 2: a Qwen3-MoE or Llama adapter reports
-`recurrent_bytes = 0` and `checkpoint_grid = 1`, and the prefix cache degenerates to plain KV-prefix
-reuse without a line of change in `sparkplug-core`.
+`StateGeometry` is what makes the trait honest about version 2: an architecture without recurrent state, as
+the dense GQA models are, reports `recurrent_bytes = 0`. Then there are no checkpoints, a prefix resumes at any
+position, and the prefix cache is plain KV-prefix reuse without a line of change in `sparkplug-core`.
 
 ### 3.3 `WeightStore`
 
@@ -304,14 +367,15 @@ pub trait WeightStore: Send + Sync {
     fn tensor(&self, role: TensorRole, layer: Option<BlockIdx>) -> Result<TensorView<'_>, WeightError>;
     fn tensors(&self) -> &[TensorDesc];
     fn metadata(&self, kind: MetaKind) -> Option<&[u8]>;      // Params | TokenizerJson | TokTab | Provenance
-    fn residency(&self) -> Residency;                         // Registered | Pageable | Pinned | Device | HostOnly
+    fn residency(&self) -> Residency;                         // Registered | Pageable | Pinned | Device | Hybrid | HostOnly
     fn total_bytes(&self) -> u64;
+    fn payload_region(&self) -> HostRegion;                   // what a backend adopts before kernels read tensors
 }
 
 pub struct TensorView<'a> {
     pub desc: &'a TensorDesc,       // the 128-byte record of WEIGHT_FORMAT.md §3.3
     pub host: &'a [u8],             // readable by the CPU (reference backend, verification); empty for Device residency
-    pub device_addr: u64,           // address a kernel dereferences; 0 for HostOnly
+    pub device_addr: u64,           // address a kernel dereferences; for HostOnly that of `host`
 }
 ```
 
@@ -328,12 +392,25 @@ pub trait StatePool: Send {
     /// A request that `drafts` resumes only where the prefix has the drafter's KV rows.
     fn acquire_for(&mut self, prompt: &[TokenId], policy: CachePolicy, drafts: bool, sink: &mut dyn Backend)
         -> Result<SlotLease, StateError>;
+    /// `acquire_for` a request that writes every row there is.
+    fn acquire(&mut self, prompt: &[TokenId], policy: CachePolicy, sink: &mut dyn Backend) -> Result<SlotLease, StateError>;
+    /// Where the prompt would resume from a RAM tier or an SSD, if that is further than `at`, where a slot has it.
+    fn beyond_slots(&self, prompt: &[TokenId], at: Position, drafts: bool) -> Option<Position> { None }
     /// How much of a slot's history, from its first token on, has the drafter's KV rows.
     fn drafted(&self, slot: SlotId) -> Position;
     /// Records that positions `< upto` of the leased slot are final, with their token ids.
     fn commit(&mut self, lease: &mut SlotLease, tokens: &[TokenId], upto: Position);
+    /// Rows of the prefill pass at `start`: fewer than `max_rows` if it would cross more checkpoints than it can write.
+    fn prefill_pass_rows(&self, lease: &SlotLease, start: Position, max_rows: u32) -> u32;
     /// Which grid positions inside `[start, start+len)` the pool wants a GDP checkpoint for.
     fn wanted_checkpoints(&self, lease: &SlotLease, start: Position, len: u32) -> GridBitmap;
+    /// Where a prefill pass writes them, and how they get from there into the store: those of a segment of a
+    /// packed pass start at `record`.
+    fn checkpoint_staging(&self) -> Dev;
+    fn absorb_checkpoints(&mut self, lease: &mut SlotLease, positions: &[Position], sink: &mut dyn Backend)
+        -> Result<(), StateError>;
+    fn absorb_checkpoints_at(&mut self, lease: &mut SlotLease, record: usize, positions: &[Position], sink: &mut dyn Backend)
+        -> Result<(), StateError>;
     /// Stores the GDP state currently in ring entry `ring_entry` as the checkpoint at grid position `at`.
     fn store_checkpoint(&mut self, lease: &mut SlotLease, at: Position, kind: CheckpointKind,
                         ring_entry: u8, sink: &mut dyn Backend) -> Result<(), StateError>;
@@ -342,11 +419,13 @@ pub trait StatePool: Send {
     /// One bounded unit of the work the pool keeps for idle time (ADR-008); by default there is none.
     /// Returns how long the engine may wait for a request before it calls again, `None` if nothing is left.
     fn maintain(&mut self, backend: &mut dyn Backend) -> Option<Duration> { None }
-    fn slot_view(&self, lease: &SlotLease) -> SlotView;        // device addresses written to the slot's record
+    fn slot_view(&self, lease: &SlotLease) -> SpkSlotView;     // device addresses written to the slot's record
     fn stats(&self) -> PoolStats;
+    fn history(&self, slot: SlotId) -> Vec<TokenId>;           // the committed tokens of a slot
+    fn checkpoints(&self, slot: SlotId) -> Vec<(Position, CheckpointKind, Dev)>;
 }
 
-pub struct SlotLease { pub slot: SlotId, pub restored_to: Position, pub shared_prefix: Position, /* private */ }
+pub struct SlotLease { pub slot: SlotId, pub restored_to: Position, pub shared_prefix: Position, pub ring_base: u32, /* private */ }
 pub enum CheckpointKind { Tail, Turn, Anchor }
 ```
 
@@ -359,15 +438,21 @@ behind another pool. The retention and matching *policy* is in `sparkplug-core::
 ```rust
 pub trait Sampler: Send {
     /// Can this sampler honour these parameters? (The graph sampler declines logprobs, logit bias, penalties,
-    /// temperature > 1, min_p < 0.005 with temperature > 0, and non-greedy sampling from full logits.)
+    /// temperature > 1, and min_p < 0.005 with temperature > 0.)
     fn supports(&self, p: &SamplingParams, logprobs: Option<u8>) -> bool;
     fn site(&self) -> SamplerSite;                              // InGraph | Host
     /// Writes the per-request fields of the step control block.
-    fn configure(&mut self, p: &SamplingParams, ctl: &mut StepCtl);
+    fn configure(&mut self, p: &SamplingParams, ctl: &mut SpkStepCtl);
     /// Host site only: turn the rows' logits into tokens. `history` — the prompt and the emitted tokens
     /// before row 0 — is for penalties; a row counts the tokens sampled for the rows before it.
     fn sample(&mut self, logits: LogitRows<'_>, positions: &[Position], history: History<'_>)
         -> SmallVec<[Sampled; 4]>;
+    /// The same tokens without their log-probabilities, which can take less time.
+    fn tokens(&mut self, logits: LogitRows<'_>, positions: &[Position], history: History<'_>)
+        -> SmallVec<[TokenId; 8]>;
+    /// Host site only: a token for one row from those of `mask` alone; `None` if it has none (ADR-015).
+    fn token_among(&mut self, logits: &[f32], mask: &[u64], position: Position, history: History<'_>)
+        -> Option<TokenId>;
 }
 ```
 
@@ -393,27 +478,43 @@ come from one `numerics::exp64`, so they draw the same token from the same logit
 ```rust
 pub trait Backend: Send {
     fn caps(&self) -> &DeviceCaps;
-    fn alloc(&mut self, bytes: u64, class: MemClass) -> Result<Buf, BackendError>;     // State | Scratch | Control
+    fn alloc(&mut self, bytes: u64, class: MemClass) -> Result<Buf, BackendError>;     // State | Scratch | Control | Staging
     fn free(&mut self, buf: Buf);
-    fn adopt(&mut self, region: HostRegion, read_only: bool) -> Result<u64, BackendError>;  // → device address
+    fn adopt(&mut self, region: HostRegion, read_only: bool) -> Result<Dev, BackendError>;  // → device address
     fn copy(&mut self, dst: BufSlice, src: BufSlice) -> Result<(), BackendError>;      // enqueued, ordered
+    fn write(&mut self, dst: Dev, data: &[u8]) -> Result<(), BackendError>;            // from the host, ordered
+    fn read(&mut self, src: Dev, out: &mut [u8]) -> Result<(), BackendError>;          // to the host, after a sync
     fn launch(&mut self, call: &KernelCall<'_>) -> Result<(), BackendError>;           // enqueue one launcher
     fn begin_graph(&mut self) -> Result<(), BackendError>;
     fn end_graph(&mut self) -> Result<GraphId, BackendError>;
     fn run_graph(&mut self, g: GraphId) -> Result<(), BackendError>;
     fn sync(&mut self) -> Result<(), BackendError>;
+    // The others have a default, for a backend that has nothing better:
+    //   capture                     abort_graph
+    //   dual stream (ADR-013 §3)    fork, lane(side), join, lanes_overlap
+    //   loading                     device_info, host_ptr, release, advise_read_mostly, stream_read, stream_copy, crc32c
+    //   what the kernels take       max_window_rows, max_program_rows, expert_ring
+    //   packed scales (ADR-013 §4)  s2_pack
+    //   dense models (K15, K16)     has_dense_kernels, launch_dense
+    //   draft trees                 has_tree_kernels, launch_tree
+    //   Qwen4 MoE, Muse-Glimmer     supports_v3, launch_v3
 }
 
-pub enum KernelCall<'a> {                      // 14 variants ↔ 14 kernel families ↔ 14 spk_k_* functions
-    EmbedGather(&'a EmbedGatherArgs),   ResidNorm(&'a ResidNormArgs),
-    LinearDecode(&'a LinearArgs),       LinearPrefill(&'a LinearArgs),
-    RouterTopk(&'a RouterArgs),         W25Decode(&'a ExpertArgs),
-    W25Prefill(&'a ExpertArgs),         Mxfp4Moe(&'a ExpertArgs),
-    GdpDecode(&'a GdpDecodeArgs),       GdpPrefill(&'a GdpPrefillArgs),
-    DsaIndex(&'a DsaIndexArgs),         SmqaAttend(&'a SmqaArgs),
-    HeadScreen(&'a HeadArgs),           SampleVerify(&'a SampleArgs),
+pub enum KernelCall<'a> {                      // 14 variants ↔ 14 kernel families
+    EmbedGather(&'a SpkEmbedGatherArgs),   ResidNorm(&'a SpkResidNormArgs),
+    LinearDecode(&'a SpkLinearArgs),       LinearPrefill(&'a SpkLinearArgs),
+    RouterTopk(&'a SpkRouterArgs),         W25Decode(&'a SpkExpertArgs),
+    W25Prefill(&'a SpkExpertArgs),         Mxfp4Moe(&'a SpkExpertArgs),
+    GdpDecode(&'a SpkGdpDecodeArgs),       GdpPrefill(&'a SpkGdpPrefillArgs),
+    DsaIndex(&'a SpkDsaIndexArgs),         SmqaAttend(&'a SpkSmqaArgs),
+    HeadScreen(&'a SpkHeadArgs),           SampleVerify(&'a SpkSampleArgs),
 }
 ```
+
+The last three rows of the list are the reference backend's alone: the CUDA backend has no kernels for dense
+models, draft trees, Qwen4 MoE or Muse-Glimmer yet ([ADR-011](ADRs/ADR-011-dual-runtime-profiles-moe-dense.md),
+[ADR-014](ADRs/ADR-014-muse-qwen4.md), [V2_SPEC_TREE.md](V2_SPEC_TREE.md)), and an engine for such a model does
+not open on it.
 
 `ReferenceBackend` executes each call immediately in scalar Rust and treats `begin_graph`/`end_graph`/
 `run_graph` as record-and-replay of the call list, so graph-shaped control flow is testable without a GPU.
@@ -427,6 +528,7 @@ pub trait Tokenizer: Send + Sync {
     fn decode_stream(&self) -> Box<dyn StreamDecoder>;                    // holds back incomplete UTF-8
     fn is_special(&self, id: TokenId) -> bool;
     fn vocab_size(&self) -> u32;
+    fn token_bytes(&self, id: TokenId) -> Vec<u8>;                        // of a regular token; empty for specials
 }
 ```
 
@@ -450,8 +552,8 @@ prompt is not read yet, or for a few with little left to read, then a decode ste
 decodes (§7.3). The decoding requests of a tick share as few step programs as their needs allow, a
 `BatchPlan` each (slot ids, window, drafter) — continuous batching without a separate scheduler thread
 ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md), revised). With one active
-request the tick is the **B = 1 fast path**: nothing is re-planned, the control block and slot record are
-rewritten only when the resident request changes. Telemetry is recorded by the engine thread into
+request the tick is the **B = 1 fast path**: nothing is re-planned, the slot record is rewritten only when the
+resident request changes, and the control block then or when the host has changed something in it. Telemetry is recorded by the engine thread into
 lock-free atomics and a seqlock span ring (< 0.5 % overhead, [ADR-007](ADRs/ADR-007-telemetry.md)). All CUDA calls come from one thread, so no CUDA object is ever shared. The baseline pins
 its server to cores 5–9 and 15–19 (`taskset -c 5-9,15-19` `[STUDY, deploy-vllm-sanitized.json]`), the ten
 cores that report CPU part `0xd85` `[MEASURED: /proc/cpuinfo]`. sparkplug pins only where it is asked to
@@ -465,11 +567,14 @@ other, and the engine thread takes its own before anything else. What that is wo
 ## 5. The FFI
 
 The C interface is one header, `crates/sparkplug-cuda/include/sparkplug_cuda.h`: **20 runtime
-functions + 14 launchers = 34 functions** (15 runtime functions as designed, the residency probe's
+functions + 16 launchers = 36 functions** (15 runtime functions as designed, the residency probe's
 `spk_rt_stream_read`, added in M0 pass 3, three for the dual stream, added in M2, and `spk_rt_crc32c`, with
-which the loader checks device copies of the weights). `sparkplug_m2.h` beside it adds eight: the step-graph
+which the loader checks device copies of the weights; a launcher for each of the 14 kernel families, and two for
+the EAGLE-3 drafter's forms of K02 and of K03 and K04). `sparkplug_m2.h` beside it adds eight: the step-graph
 glue, the variants of levers L1, L2 and L4 and a test's view of K14's weights
-([M2_STEPGRAPH_NOTES.md](M2_STEPGRAPH_NOTES.md)). Nothing else crosses the language line. All structs are plain
+([M2_STEPGRAPH_NOTES.md](M2_STEPGRAPH_NOTES.md)). `sparkplug_s2.h` adds one, `spk_rt_s2_pack`, which packs the
+scales of MXFP4 experts when a model is loaded
+([ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §4). Nothing else crosses the language line. All structs are plain
 old data, fixed layout, little-endian, with explicit padding; `build.rs` emits `static_assert`s for every
 size and field offset against the Rust `#[repr(C)]` mirrors in `sparkplug-core::backend`.
 
@@ -487,7 +592,7 @@ typedef int32_t SpkStatus;
 enum { SPK_OK = 0, SPK_E_CUDA = 1, SPK_E_UNSUPPORTED = 2, SPK_E_OOM = 3,
        SPK_E_INVALID = 4, SPK_E_CAPTURE = 5, SPK_E_FAULT = 6 };
 
-typedef struct SpkRt    SpkRt;      /* opaque: context, one stream, capture state, last error */
+typedef struct SpkRt    SpkRt;      /* opaque: context, the stream and its side stream, capture state, last error */
 typedef struct SpkGraph SpkGraph;   /* opaque: cudaGraph_t + cudaGraphExec_t */
 
 typedef struct SpkDeviceInfo {
@@ -498,7 +603,7 @@ typedef struct SpkDeviceInfo {
            can_use_host_pointer_for_registered_mem,
            pageable_memory_access, pageable_uses_host_page_tables,
            concurrent_managed_access, direct_managed_mem_access_from_host;
-  uint32_t reserved[6];
+  uint32_t reserved[6];             /* registers/SM, shared memory/SM, shared memory/block, threads/SM, L2 bytes, 0 */
   char     name[64];
 } SpkDeviceInfo;
 
@@ -510,20 +615,31 @@ typedef struct SpkWeight {
   uint32_t tile_rows, reserved;
   uint64_t stride_bytes;
   uint64_t sub_offsets[4];
-  uint64_t aux;
+  uint64_t aux;                     /* by format. W25Q2: the WHT's sign mask. MXFP4_S2: byte of a record at which its
+                                     * S2 region begins. MXFP4: 0, or the address of the S2 planes of record 0 */
 } SpkWeight;
+
+/* SpkWeight.format: the TensorFormat values of WEIGHT_FORMAT.md §3.3 that kernels read. */
+enum { SPK_FMT_RAW_BF16 = 1, SPK_FMT_RAW_F32 = 2, SPK_FMT_RAW_U32 = 3, SPK_FMT_INT4G32_T16 = 16,
+       SPK_FMT_MXFP8_T16 = 17, SPK_FMT_W25Q2 = 18, SPK_FMT_MXFP4 = 19, SPK_FMT_Q2G64_CODES = 20,
+       SPK_FMT_Q2G64_PARAMS = 21, SPK_FMT_MXFP4_S2 = 22 };
+enum { SPK_CTL_SCREEN_OVERFLOW = 1u, SPK_CTL_STOP_HIT = 2u, SPK_CTL_NUMERIC_FAULT = 4u };   /* SpkStepCtl.flags_out */
 
 enum { SPK_REG_MAPPED = 1u, SPK_REG_READ_ONLY = 2u };
 enum { SPK_MEM_STATE = 0, SPK_MEM_SCRATCH = 1, SPK_MEM_CONTROL = 2,    /* CONTROL: exchanged with the host by spk_rt_copy */
        SPK_MEM_STAGING = 3 };                                           /* pinned: one address valid on both sides */
 enum { SPK_ADVISE_READ_MOSTLY = 1 };
+
+enum { SPK_MAX_BATCH = 16, SPK_FULL_K_ENTRIES = 3 };    /* slots that decode at once; the most that draft at the requests' K */
+enum { SPK_MAX_ENTRIES = 16, SPK_STEP_ROWS = 32 };      /* entries of one step program, and the rows of all its windows */
+#define SPK_STAGING_BYTES 16777216ull
 ```
 
-### 5.2 Runtime functions (19)
+### 5.2 Runtime functions (20)
 
 ```c
 SpkStatus   spk_rt_probe(SpkDeviceInfo* out);                    /* cudaDeviceGetAttribute only; no context */
-SpkStatus   spk_rt_create(uint32_t flags, SpkRt** out);          /* context on device 0, one stream */
+SpkStatus   spk_rt_create(uint32_t flags, SpkRt** out);          /* context on device 0, the stream and its side stream */
 void        spk_rt_destroy(SpkRt* rt);
 SpkStatus   spk_rt_register(SpkRt* rt, void* host, uint64_t bytes, uint32_t flags, void** dev);
                                                                  /* cudaHostRegister + cudaHostGetDevicePointer */
@@ -533,7 +649,8 @@ SpkStatus   spk_rt_free(SpkRt* rt, void* dev, uint32_t mem_class);
 SpkStatus   spk_rt_copy(SpkRt* rt, void* dst, const void* src, uint64_t bytes);   /* cudaMemcpyAsync on the stream */
 SpkStatus   spk_rt_advise(SpkRt* rt, const void* dev, uint64_t bytes, uint32_t advice);  /* cudaMemAdvise; tier A' only */
 SpkStatus   spk_rt_graph_begin(SpkRt* rt);                       /* cudaStreamBeginCapture */
-SpkStatus   spk_rt_graph_end(SpkRt* rt, SpkGraph** out);         /* cudaStreamEndCapture + cudaGraphInstantiate */
+SpkStatus   spk_rt_graph_end(SpkRt* rt, SpkGraph** out);         /* cudaStreamEndCapture + cudaGraphInstantiate;
+                                                                  * out == NULL: discards the capture */
 SpkStatus   spk_rt_graph_launch(SpkRt* rt, SpkGraph* g);         /* cudaGraphLaunch */
 void        spk_rt_graph_destroy(SpkRt* rt, SpkGraph* g);
 SpkStatus   spk_rt_sync(SpkRt* rt);                              /* cudaStreamSynchronize */
@@ -544,6 +661,8 @@ SpkStatus   spk_rt_join(SpkRt* rt);                              /* join the sid
 SpkStatus   spk_rt_stream_read(SpkRt* rt, const void* dev, uint64_t bytes, uint32_t blocks,
                                void* copy_to, uint64_t* checksum, double* seconds);
                                                                  /* streaming read (and copy) of a range; waits */
+SpkStatus   spk_rt_crc32c(SpkRt* rt, const void* dev, uint64_t bytes, uint32_t* crc);
+                                                                 /* CRC32C of a range as a kernel reads it; waits */
 ```
 
 **As built (M0 pass 3, M1).** STATE, SCRATCH and CONTROL are `cudaMalloc` memory: a kernel that touches
@@ -556,8 +675,8 @@ STAGING is pinned memory for bulk transfers. `spk_rt_stream_read` is the residen
 ### 5.3 The step control block, the slot records and the batch view
 
 All three live in `SPK_MEM_CONTROL` memory at addresses fixed for the life of the engine; step graphs bake
-those addresses in. The host writes the "in" part once per request (and the device advances it every
-step); the device writes the "out" part every step.
+those addresses in. The host writes the "in" part when a request takes the entry and when it has changed
+something there, such as the drafts of a window; the device advances it every step and writes the "out" part.
 
 ```c
 typedef struct SpkStepCtl {                 /* 512 bytes */
@@ -597,7 +716,7 @@ typedef struct SpkStepCtl {                 /* 512 bytes */
   float    draft_confidence[7]; /* 484  L1 top probability for window_ids[1..7], zero if absent */
 } SpkStepCtl;
 
-typedef struct SpkSlotView {                /* one per slot, rewritten by the host when the slot's request changes */
+typedef struct SpkSlotView {                /* 288 bytes; one per entry, rewritten by the host when its request changes */
   void*    kv_rows[16];         /* per KV layer: base of the 528-byte rows, indexed by position */
   void*    index_keys[16];      /* per KV layer: base of the 132-byte keys */
   void*    ring;                /* ring_entries × recurrent_bytes */
@@ -630,18 +749,23 @@ typedef struct SpkStagingView {             /* 64 bytes: the pinned host staging
 } SpkStagingView;
 ```
 
-Kernels never assume slot 0 or B = 1: every per-row access goes through `slot_of_row[]` or the batch view's
-`slot_ids[]`, so the B = 1 fast path is the batched code with `batch_size = 1`, not a second code path.
+Kernels never assume slot 0 or B = 1. As built, a step program takes arrays of control blocks and slot records at
+`ctl` and `slot`, an element for each entry, and `entry_rows` in the arguments (§5.4) says which entry a row
+belongs to, so the B = 1 fast path is the batched code with one entry, not a second code path. No kernel family
+reads `slot_of_row[]` or the batch view: the view belongs to the step-graph glue of `sparkplug_m2.h`, which the
+engine does not run ([M2_STEPGRAPH_NOTES.md](M2_STEPGRAPH_NOTES.md)).
 The ABI version stays 1: the new fields occupy what was `pad0`, and `build.rs` asserts every offset.
 
-**Pinned staging buffer.** One 16 MiB `SPK_MEM_STAGING` buffer (`cudaHostAlloc`, mapped) is allocated
+**Pinned staging buffer (as designed).** One 16 MiB `SPK_MEM_STAGING` buffer (`cudaHostAlloc`, mapped) is allocated
 at start-up. The device appends one fixed-size record per step — emitted token ids, `n_emit`/`n_acc`,
 flags, per-slot — and bumps `write_seq`; the host consumes records in order and bumps `read_seq`. The
 SSE writer therefore reads emitted tokens from pinned memory without a pageable copy or a stream
 synchronisation per slot, and host-sampler logits (16 rows × 262,144 × 4 B = exactly 16 MiB) fit the same
-buffer. It is counted in §6.
+buffer. It is counted in §6. As built the engine has no such buffer: after a program it reads the control blocks of
+the entries with `spk_rt_copy`, and the logits too when the host samples. The step-graph glue has one, and the
+loader takes memory of this class for residency tier B ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §7.3).
 
-### 5.4 Launchers (14)
+### 5.4 Launchers (16)
 
 ```c
 SpkStatus spk_k_embed_gather  (SpkRt*, const SpkEmbedGatherArgs*);    /* K01 */
@@ -658,10 +782,14 @@ SpkStatus spk_k_dsa_index     (SpkRt*, const SpkDsaIndexArgs*);       /* K11 */
 SpkStatus spk_k_smqa_attend   (SpkRt*, const SpkSmqaArgs*);           /* K12 */
 SpkStatus spk_k_head_screen   (SpkRt*, const SpkHeadArgs*);           /* K13 */
 SpkStatus spk_k_sample_verify (SpkRt*, const SpkSampleArgs*);         /* K14 */
+SpkStatus spk_k_eagle3_tap    (SpkRt*, const SpkResidNormArgs*);      /* K02 with SPK_RN_TAP */
+SpkStatus spk_k_eagle3_fuse   (SpkRt*, const SpkLinearArgs*);         /* K03 and K04 with SPK_EPI_ADD_ROUNDED_BF16 */
 ```
 
 Argument structs. `rows` is the row count of the pass; `row_sel` selects which rows a drafter kernel acts
-on (`SPK_ROWS_ALL`, or `SPK_ROWS_COMMIT` = the single row `ctl->commit_row`).
+on (`SPK_ROWS_ALL`, or `SPK_ROWS_COMMIT` = the single row `ctl->commit_row`). `entry_rows` = E makes row `r` the
+row `r % E` of the window of entry `r / E`, whose control block and slot record are the elements `r / E` of the
+arrays at `ctl` and `slot`; 0 means one entry, every row of `*ctl` and `*slot`.
 
 ```c
 enum { SPK_ROWS_ALL = 0, SPK_ROWS_COMMIT = 1 };
@@ -671,9 +799,14 @@ typedef struct SpkEmbedGatherArgs {
   SpkWeight table;                                   /* EMBED_TOK */
   void* streams;  void* plain;                       /* BF16 [rows,3,d] and/or BF16 [rows,d]; either may be NULL */
   uint32_t rows, d_model;
+  uint32_t entry_rows, ids_stride, id_step;          /* ids: bytes from one row's id to the next (0: 4); added r times */
+  uint32_t reserved;
 } SpkEmbedGatherArgs;
 
-enum { SPK_RN_WRITE = 1, SPK_RN_READ_A = 2, SPK_RN_READ_B = 4, SPK_RN_PLAIN = 8 };
+enum { SPK_RN_WRITE = 1, SPK_RN_READ_A = 2, SPK_RN_READ_B = 4, SPK_RN_PLAIN = 8,
+       SPK_RN_PAIR = 16,                             /* with PLAIN: the normed plain_in and update side by side in out_a */
+       SPK_RN_SUM = 32,                              /* with WRITE: the update is BF16(plain_in + update), plain_in f32 */
+       SPK_RN_TAP = 64 };                            /* an EAGLE-3 tap: out_a at a pitch of 3 · d_model */
 typedef struct SpkResidNormArgs {
   void* streams;  const void* update;  void* out_a;  void* out_b;   /* BF16 */
   const void* plain_in;                               /* SPK_RN_PLAIN */
@@ -684,12 +817,13 @@ typedef struct SpkResidNormArgs {
 } SpkResidNormArgs;
 
 enum { SPK_EPI_NONE = 0, SPK_EPI_CLAMPED_RELU2_BF16 = 1, SPK_EPI_ADD_BF16 = 2,
-       SPK_EPI_WHT64_HALF = 3, SPK_EPI_F32 = 4 };
+       SPK_EPI_WHT64_HALF = 3, SPK_EPI_F32 = 4, SPK_EPI_HALF = 5,
+       SPK_EPI_ADD_ROUNDED_BF16 = 7 };                       /* adds after the projection is rounded to BF16 (EAGLE-3) */
 typedef struct SpkLinearArgs {
-  SpkWeight w;  const void* x;  void* y;  const void* add;  /* x BF16 [rows,K]; y [rows,N]; add for EPI_ADD */
+  SpkWeight w;  const void* x;  void* y;  const void* add;  /* x BF16 [rows,K]; y [rows,N]; add for SPK_EPI_ADD_* */
   const SpkStepCtl* ctl;                                     /* row_sel resolution */
-  uint64_t wht_sign_mask;  float clamp;                      /* EPI_WHT64_HALF; clamped ReLU² scale (16) */
-  uint32_t epilogue, rows, row_sel, ksplit;
+  uint64_t wht_sign_mask;  float clamp;                      /* SPK_EPI_WHT64_HALF; clamped ReLU² scale (16) */
+  uint32_t epilogue, rows, row_sel, ksplit, reserved;
 } SpkLinearArgs;
 
 typedef struct SpkRouterArgs {
@@ -698,47 +832,59 @@ typedef struct SpkRouterArgs {
   void* logits;  void* ids;  void* weights;  void* groups;   /* f32 [rows,512]; i32 [rows,10]; f32 [rows,10]; Groups */
   SpkStepCtl* ctl;                                     /* active_routes accumulation; row_sel */
   float routed_scale, cum_mass;  uint32_t top_k, min_k, prune, rows, row_sel, group_width;
+  uint32_t entry_rows, reserved;                       /* whose active_routes a row counts in */
 } SpkRouterArgs;
 
 typedef struct SpkExpertArgs {                        /* K06, K07, K08 */
-  SpkWeight experts;                                  /* MOE_EXPERTS: W25Q2 or MXFP4 */
+  SpkWeight experts;                                  /* MOE_EXPERTS: W25Q2, MXFP4 or MXFP4_S2 */
   const void* a;  const void* groups;                 /* latent input [rows,768] (FP16; rotated for W25); Groups */
   void* h;  void* y;  void* out;                      /* FP16 [rows,10,4096]; f32 [rows,10,768]; BF16 [rows,768] */
   const void* latent_norm_weight;  float eps, clamp;
-  uint32_t rows, chunk_rows, flags;                   /* flags: bit 0 skip reduce+norm */
+  uint32_t rows, chunk_rows, flags;                   /* flags: bit 0 skip reduce+norm. chunk_rows: h has
+                                                       * chunk_rows · top_k slots; 0: one for every route */
+  uint32_t top_k;                                     /* routes per row */
 } SpkExpertArgs;
 
+enum { SPK_GDP_FACTOR_COMMIT = 1 };                   /* SpkGdpDecodeArgs.flags: lever L3 (CUDA_KERNELS.md K09) */
 typedef struct SpkGdpDecodeArgs {
   const void* u;  const void* x;  void* out;          /* BF16 [rows,18432]; BF16 [rows,3072]; BF16 [rows,1536] */
   const void* decay_beta;  const void* conv;  const void* decay_params;  const void* o_norm_weight;
   const SpkStepCtl* ctl;  const SpkSlotView* slot;
   uint64_t ring_offset;                               /* this mixer's offset inside one ring entry */
-  uint32_t rows, heads, key_dim, value_dim, householder, flags;   /* flags: bit 0 factor commit (L3) */
+  uint32_t rows, heads, key_dim, value_dim, householder, flags;
+  uint32_t d_model, reserved;
+  void* records;                                      /* f32 scratch of the CUDA kernels, 67,968 B a row for NemoChonk-Nano */
+  uint32_t entry_rows, reserved2;
 } SpkGdpDecodeArgs;
 
 typedef struct SpkGdpPrefillArgs {
-  const void* u;  const void* x;  void* out;  void* records;      /* records: scratch [rows,24,708] f32 */
+  const void* u;  const void* x;  void* out;  void* records;      /* records: scratch [rows,24,708] f32, as in decode */
   const void* decay_beta;  const void* conv;  const void* decay_params;  const void* o_norm_weight;
   const SpkSlotView* slot;  uint64_t ring_offset;  uint32_t ring_in, ring_out;
   const uint64_t* checkpoint_bitmap;  void* checkpoint_out;       /* one 887,808-byte record per set bit */
   uint64_t start_position;
-  uint32_t rows, heads, key_dim, value_dim, householder, reserved;
+  uint32_t rows, heads, key_dim, value_dim, householder, d_model;
 } SpkGdpPrefillArgs;
 
-enum { SPK_DSA_APPEND = 1, SPK_DSA_TOPK = 2 };
+enum { SPK_DSA_APPEND = 1, SPK_DSA_TOPK = 2,
+       SPK_DSA_PACKED_NORMS = 4 };                                /* with APPEND: both norms in one tensor (the drafter's) */
 typedef struct SpkDsaIndexArgs {
   const void* qkv;  const void* x;  const void* q_idx;            /* BF16 [rows,4608]; [rows,3072]; [rows,512] */
   SpkWeight wk_wp;  const void* q_norm;  const void* k_norm;
   void* head_w;  void* x_ln;  void* sel;                          /* f32 [rows,4]; BF16 [rows,3072]; i32 [rows,2048] */
   const SpkStepCtl* ctl;  const SpkSlotView* slot;
-  uint64_t start_position;                                        /* prefill; decode uses ctl->position */
+  uint64_t start_position;                                        /* prefill; with from_ctl, added to ctl->position */
   uint32_t ops, rows, kv_layer, topk, from_ctl, row_sel;
+  uint32_t q_heads, head_dim, idx_heads, idx_dim;
+  void* scores;  uint32_t scores_stride, scores_rows;             /* f32 scratch of the CUDA kernels */
+  uint32_t entry_rows, reserved;
 } SpkDsaIndexArgs;
 
 typedef struct SpkSmqaArgs {
   const void* qkv;  const void* sel;  void* out;                  /* out BF16 [rows,4096] */
   const SpkStepCtl* ctl;  const SpkSlotView* slot;
   uint32_t rows, kv_layer, heads, head_dim, topk, row_sel;
+  void* parts;  uint32_t parts_floats, entry_rows;                /* parts: f32 scratch for a row's partial sums */
 } SpkSmqaArgs;
 
 enum { SPK_HEAD_SCREEN = 1, SPK_HEAD_RESCORE = 2, SPK_HEAD_FULL = 4, SPK_HEAD_ARGMAX = 8 };
@@ -748,12 +894,15 @@ typedef struct SpkHeadArgs {
   uint32_t* cand_ids;  float* cand_logits;  uint32_t* argmax_out;
   SpkStepCtl* ctl;  float margin;
   uint32_t ops, rows, cap, min_rank, row_sel, reserved;
+  uint32_t entry_rows, argmax_stride, reserved2;                  /* bytes from one row's argmax_out to the next (0: 4) */
 } SpkHeadArgs;
 
 enum { SPK_SV_SAMPLE = 1, SPK_SV_VERIFY = 2 };
+enum { SPK_SV_KEEP_MAX = 2048 };                                  /* a draw over more tokens is the host's */
 typedef struct SpkSampleArgs {
   SpkStepCtl* ctl;  const uint32_t* cand_ids;  const float* cand_logits;  const void* logits;
   uint32_t* sampled;  uint32_t ops, rows, cap, vocab;
+  uint32_t ring_entries, entry_rows;                              /* an entry may hold fewer drafts than rows - 1 */
 } SpkSampleArgs;
 
 #ifdef __cplusplus
@@ -781,7 +930,7 @@ There is one physical pool; the design decides *who owns which pages*, not where
 | State rings | per slot: 4 entries × 28,409,856 B (K + 2 entries when `--mtp-k` is above 2) | 113,639,424 B per slot; 909,115,392 B for 8 | once |
 | Prefill scratch | W25 936.6 MB + GDP records 556.8 MB + activations | ≈ 2.5 GB `[ESTIMATE: sum of the buffers listed in CUDA_KERNELS.md K07, K10 plus [8192 × 18432] BF16 302 MB, wide residual 151 MB, dense hidden 201 MB, selection lists 67 MB and smaller ones]` | once |
 | Decode scratch, control | for 24 rows at these defaults (8 slots × 3 rows, up to `SPK_STEP_ROWS` = 32 with other settings): logits and the screen's approximate logits, 24 × 262,144 × 4 B each, the attention's partial sums, the drafter's rows, 8 control blocks and slot records; other activations share the prefill scratch | ≈ 79 MB `[ESTIMATE: sum of the buffers in hybrid.rs, scratch_plan]` | once |
-| Staging | pinned host buffer (§5.3) | 16,777,216 B | once |
+| Staging | pinned host buffer (§5.3); as built the engine allocates none | 16,777,216 B | once |
 
 Total ≈ 29.6 GiB of weights + ≈ 13.1 GiB of state and scratch `[ESTIMATE: 5.80 + 4.00 + 0.85 + 2.33 + 0.07 + 0.02 GiB]`, against 51.1 GiB of GPU memory
 held by the baseline's engine process `[STUDY §4.1]`. At the 524,288-token maximum a slot's arena is
@@ -794,9 +943,8 @@ Rules:
    does not fit the configured context is rejected before it is queued.
 2. **Arenas are position-indexed and contiguous.** Position `p` of KV layer `l` is at
    `kv_rows[l] + 528·p`; there is no block table, no paging, no indirection. Rollback is a length.
-3. **Tier-dependent allocation of state.** With residency tier A or A′, state is anonymous `mmap`
-   memory with `MADV_HUGEPAGE`, registered (or pageable) like the weights; with tiers B and C it is
-   `cudaHostAlloc`/`cudaMalloc`. `Backend::alloc` hides the difference.
+3. **State is device memory in every tier.** Whatever the residency of the weights, state, scratch and control
+   are `cudaMalloc` memory (§5.2). `Backend::alloc` hides it: on the reference backend they are heap memory.
 4. **Unused weights can be reclaimed by the kernel.** Under tier A′, and under tier A where registration
    does not pin, page-cache pages of the artifact stay evictable; `--mlock` decides whether that is allowed.
 
@@ -945,7 +1093,7 @@ token — 75 times the KV arena's 5,940 B per token — so retention is sparse a
 | Kind | Where | Kept | Purpose |
 |---|---|---|---|
 | **Tail** | the two most recent grid positions reached during decode | while the slot lives | continue the same conversation: the next turn's prompt extends this response |
-| **Turn** | `L − 1` and `floor64(prompt end)` of each request, `L` its prompt's length | last `turn_keep` (8) turns per slot | regenerate (`L − 1`: the repeat starts with a decode step, no prefill pass), edit the last message |
+| **Turn** | `L − 1`, `floor64(prompt end)` and `floor64(response end)` of each request, `L` its prompt's length | last `turn_keep` (8) turns per slot | regenerate (`L − 1`: the repeat starts with a decode step, no prefill pass), edit the last message |
 | **Branch** | `floor64` of the point where a prompt parts from a cached history that goes on another way | as the request's turn checkpoints, of which it is one, but it outlives the anchors | the next prompt that begins the same way |
 | **Anchor** | every `anchor_interval` (4,096) tokens | within budget | deep rewind without recomputing from 0 |
 
@@ -980,9 +1128,10 @@ On `acquire(prompt)`:
    drafts, `R` also stays within the part that has the drafter's KV rows: a request at K = 0 writes none.
 4. **In place or fork.** If the best slot is leased by another active request, its prefix is always
    *forked* into a free slot (KV rows `[0, R)` plus the checkpoint at `R`), never shared in place — the
-   64-token prefix cache is shared across slots without aliasing mutable state. Otherwise, if
-   `H ≥ fork_threshold × slot.len` (default 0.5) the slot is reused in place:
-   `context_len ← R`, later checkpoints dropped. Otherwise the request gets a fresh slot and the shared
+   64-token prefix cache is shared across slots without aliasing mutable state. Otherwise the slot is reused in
+   place (`context_len ← R`, later checkpoints dropped) if the prompt continues its conversation: it contains the
+   conversation's first prompt, and `H ≥ fork_threshold × slot.len` (default 0.5). So is the slot that a cold start
+   would evict anyway. Otherwise the request gets the least recently used idle slot and the shared
    prefix is copied into it — `R × 5,940` B of arena plus one checkpoint — so that two conversations
    sharing only a system prompt do not destroy each other's state.
 5. Copy the checkpoint at `R` into ring entry `ring_base`; write the slot's `SpkSlotView` record.
@@ -1095,7 +1244,7 @@ greedy argmax. The exact pairing of embeddings and hidden states per row in the 
 the baseline's `target_dependent_ar/speculator.py:339-389` and is transcribed, not redesigned, in M2;
 parity test P-12 pins it. The program that exists was written from this description, without the
 baseline's source: until P-12 runs, the pairing is an `[ASSUMPTION]`
-([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §4.3).
+([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §4, item 3).
 
 ### 9.2 M1 — exact decode
 
@@ -1214,7 +1363,7 @@ for by that margin. `--head-audit` measures how often the screen would have chan
 As built, an audited step that disagrees is also finished from the full logits, and "sampling" above means
 the definition of `sampler::sample_candidates`, in which `top_p` is measured over what `min_p` and `top_k`
 keep — the definition under which the restriction is exact bit for bit
-([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §4.6, §4.7).
+([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §4, items 6 and 7).
 
 ### 9.4 Faults
 
@@ -1267,14 +1416,15 @@ the recording off (the `/metrics` endpoint stays, reporting `sparkplug_telemetry
   and accepted per position (0 … 6), `mean_a`, head rescore candidates, the **mode tag**
   (`lossless_k0`, `speculative`, `lossy`). Per step: decode wall time, the batch shape (B, graph B, K,
   rows, `n_emit`, `n_acc`) and who proposed its drafts. State: KV bytes used/reserved, ring and checkpoint
-  bytes, leased slots, and unified-memory totals from `/proc/meminfo` (available, page cache, dirty).
+  bytes, leased slots, and the machine's memory from `/proc/meminfo` (total, available, page cache, dirty,
+  anonymous, committed, swap used).
   Overhead budget < 0.5 % of a decode step; measured per record in the unit tests.
 - **Prometheus (M0).** `/metrics` exports all of the above with sub-millisecond buckets (100 µs resolution
   below 1 ms), step times and acceptance also by decoding slots, K and draft source. Series names are in
   [API_AND_CLI.md](API_AND_CLI.md) §6.8, a Grafana dashboard and alert rules in
   [deploy/observability](../deploy/observability/README.md).
 - **Flight recorder (M0).** `--trace-out FILE.jsonl` on `run`, `serve` and `bench` streams every span and a
-  per-request record as JSON lines from a separate thread; replaces the binary `--trace-steps` sketch. It
+  per-request record as JSON lines from a separate thread. It
   is the instrument for decomposing the **step residual** `[STUDY §5, open questions]`.
 - **Client side (M0).** `sparkplug bench` measures the SSE/event inter-arrival gap p50/p95/p99/max as the
   client sees it, next to the engine's ITL, so transport stalls (Nagle, buffering) are visible; the server

@@ -28,10 +28,10 @@ printed by examples/tp2_report.rs]`:
 - **On the roofline at 225 GB/s**, c1 `speculative` goes from 111.0 to 174.1 tok/s with the launch order of
   TP = 1 and to 183.5 with a better one (19.31 → 12.31 and 11.68 ms), and c8 `lossless_k0` from 308.5 to
   491.5 and 515.8.
-- **For eight streams** today's engine would gain about 6% over two independent engines, not the 15% that
+- **For eight streams** the engine of e9a437f would gain about 6% over two independent engines, not the 15% that
   gate G-T4 asks for.
 
-`crates/sparkplug-tp` (CPU only; 200 tests, 241 with its feature `rdma`) has the rank views, the exchange
+`crates/sparkplug-tp` (CPU only; 214 tests, 256 with its feature `rdma`) has the rank views, the exchange
 protocol, an RDMA data plane, the fallback logic, and the whole decode step of the engine's tiny fixture on
 two ranks, which emits the engine's tokens, also if the link is cut in the middle of a generation. **No network
 adapter, no GPU kernel and no second Spark has taken part in any of it**, and nothing in the engine depends on
@@ -91,7 +91,7 @@ GPU. Here the writer of a received flag is a network adapter; grill question 3 i
 | **Rank views of one artifact; one-shot all-reduce fused into the producing and consuming kernels; flags in registered memory; providers by `dlopen`; fallback to TP = 1** | **chosen** |
 | Host-initiated `ncclAllReduce` at each exchange | 111 host round trips per step, each a stream synchronisation and a library call: at 30–50 µs each `[ASSUMPTION]` they cost 3.3–5.6 ms of the 8.3 ms of streaming TP saves, and the step is no longer one graph |
 | Pipeline parallelism: blocks 0–19 on A, 20–39 on B | one hand-off per step, but every token still streams every byte once: c1 does not move. It doubles throughput only with two requests in flight, which two independent engines also do |
-| Two independent engines behind a balancer | the baseline to beat, not a design: 0% at c1. For eight requests the roofline has 391.0 tok/s against 491.5–515.8 for TP = 2 `[ESTIMATE]`, because TP = 2 streams the dense trunk once per step instead of once per machine. On today's engine the lead is about 6% (question 7) |
+| Two independent engines behind a balancer | the baseline to beat, not a design: 0% at c1. For eight requests the roofline has 391.0 tok/s against 491.5–515.8 for TP = 2 `[ESTIMATE]`, because TP = 2 streams the dense trunk once per step instead of once per machine. On the engine of e9a437f the lead is about 6% (question 7) |
 | Half the weights on each machine | no fallback (neither machine can serve alone), a new artifact layout, and nothing gained: 31.8 GB fits each Spark four times |
 | Routed experts split by expert id | the 22 experts of a step fall unevenly on two ranks (binomial: about 17% mean imbalance `[ESTIMATE: √(2 ÷ (π · 22.18))]`). The link hides a third of what that costs, and 0.20 ms per K = 2 step is left; a split along the hidden dimension is exact |
 | Whole experts dealt out by the step's own routes | possible, because both ranks run the router and know the routes before any expert is read. On paper 0.135 ms per K = 2 step *faster* than the hidden split, whose half-used scale lines it avoids `[ESTIMATE]`. Not chosen on paper: to be decided on a GB10 when K06 has a rank view |
@@ -125,7 +125,8 @@ GPU. Here the writer of a received flag is a network adapter; grill question 3 i
 - A K = 0 step has **101** exchanges, a K = 2 step **111**. One rank sends 4,100,608 B per K = 2 step at c1:
   44 × 36,864 for the mixers and dense MLPs, 28 × (9,216 + 73,728) for the latent MoEs, 1,536 for the head,
   101,888 and 52,736 for the two draft steps `[MEASURED-CPU: rankview test
-  "the_exchanges_as_run_carry_two_sums_and_the_window_of_the_first_draft"]`.
+  "the_exchanges_as_run_carry_two_sums_and_the_window_of_the_first_draft"]`. The seals (below) add 16 B a
+  message, 1,776 B a step.
 - **Behind a latent MoE the ranks exchange two sums, not their total.** The engine rounds `latent_up` to BF16
   before it adds the shared expert, and a rank that sends the total of its two partials leaves the other no
   way to do that. With one sum a *correct* TP = 2 keeps the engine's 256 tokens on 14 of the fixture's 32
@@ -135,7 +136,8 @@ GPU. Here the writer of a received flag is a network adapter; grill question 3 i
   the engine drafts before the verification says which row counts. With the second sums that costs 0.09 ms per
   K = 2 step `[ESTIMATE]`.
 - Both ranks add in rank order, `p0 + p1`, once, in FP32; the consuming K02 rounds to BF16. Both ranks
-  therefore continue from identical bits, which the duplicated router, indexer and sampler rely on.
+  therefore continue from identical bits, which the duplicated router, indexer and sampler rely on. The seal of
+  each message shows whether they still do (below).
 - TP = 2 equals TP = 1 **bit for bit if TP = 1 adds in rank-root order**, every cut sum as (rank 0's part) +
   (rank 1's part). Against the orders the engine uses today it agrees within the kernel tolerances of
   [CUDA_KERNELS.md](../CUDA_KERNELS.md) §6: two half sums added at the end are not one sum. The fixture's whole
@@ -160,6 +162,14 @@ GPU. Here the writer of a received flag is a network adapter; grill question 3 i
   and has run on mock adapters `[MEASURED-CPU: tests/rdma_mock.rs]`; NCCL's path is not written.
 - Receive: the consuming kernel's prologue spins on its receive flag with `ld.acquire.sys` until it
   equals the sequence number, checking the abort word and an iteration budget.
+- **Seal.** A flag says that a message has come, not that it is whole, nor that the two ranks still compute the
+  same. A damaged sum, or one over other experts, is a number like any other: the generation would go on, with
+  other tokens. So a message has four words behind its values: a checksum of the message and its flag value, and
+  a witness, a digest of what the sender's part rests on and the receiver must have computed too (the input of
+  every part that is cut, the KV rows, what the indexer and the router pick). The receiver looks at both before
+  it uses a value; a wrong one is a fault. A seal does not show what a rank gets wrong with its own half of the
+  weights, since both ranks add the same wrong sum. So far only the fixture's decoder has it, on a CPU
+  `[MEASURED-CPU: tests/fixture_fallback.rs]`. No kernel computes a digest yet, and its cost is not measured.
 - **Reuse rule.** A mailbox holds one message and nothing acknowledges it. Round `u` of a point uses bank
   `u mod 2`. A rank writes a bank again only after it has completed the round in between, and that needed a
   message the peer sent after it had read the bank. So no message is overwritten unread, in any order of the
@@ -197,14 +207,15 @@ GPU. Here the writer of a received flag is a network adapter; grill question 3 i
 - *In a step:* a wait that exhausts its budget (2 ms, about 170 mean exchanges) sets the fault word and
   falls through with zeros; the abort word is sticky, so every later wait of the graph returns at once and
   the graph ends in bounded time. The host discards the step — rollback is two integers, as for a
-  rejected draft.
+  rejected draft. A message behind a wrong seal is the same fault.
 - *State:* the follower's half of the GDP state (14.2 MB per slot, the convolution windows included) is
   mirrored to the leader on the 64-token grid, into two alternating regions; 1.16 ms of one rail per GDP
   checkpoint `[ESTIMATE: 14,204,928 B at 98 Gb/s]`. **The second rail is required for it.** On the rail of the
   exchanges one mirror stalls a step by 1.06 ms, and eight slots at the same grid point would hold the rail for
   9.3 ms, past the budget of a wait `[ESTIMATE]`. A mirror that is not there when the next one may be due is a
   fault, like an exchange that does not come: otherwise the exchanges could go on over one rail while the other
-  delivers nothing, and nothing would bound the replay. The KV arenas and the indexer are on both ranks already.
+  delivers nothing, and nothing would bound the replay. A mirror has a seal too, and behind a wrong one it counts
+  as not there. The KV arenas and the indexer are on both ranks already.
 - *Prefix cache:* a GDP checkpoint of the leader holds both halves. A slot restored from it at TP = 2 needs
   the follower's half sent over: 14.2 MB, 1.16 ms of one rail `[ESTIMATE]`. The alternative, a pool on the
   follower, takes 2.1 GB for the same 151 GDP checkpoints and is not planned.
@@ -217,7 +228,9 @@ GPU. Here the writer of a received flag is a network adapter; grill question 3 i
   generation `[MEASURED-CPU: tests/fixture_fallback.rs]`, and the mock the same values for a fault before any
   exchange of a step and with a lost GDP checkpoint
   `[MEASURED-CPU: session tests, 6 fault positions, 2 algorithms, 2 and 3 ranks; tests/rdma_mock.rs with a cut
-  cable]`.
+  cable]`. A damaged message and two ranks that have parted end here too, with the same bits on the fixture. The
+  replay therefore writes the KV rows since that GDP checkpoint again: after such a fault the leader's may be the
+  wrong ones.
 - TP = 2 is re-armed only between requests and only by a passed bring-up check; there is no flapping.
 - If rank 0 fails, serving stops, as at TP = 1. This design adds speed, not availability.
 
@@ -293,7 +306,7 @@ Where they stand before any hardware:
 - **G-T3** needs the engine's two lanes: on one lane the measured kernels miss 165 tok/s over any link. On two
   it holds up to an exchange base of 26–30 µs at K = 2 and 43–47 µs at K = 0 `[ESTIMATE]`.
 - **G-T4** has a first clause that the estimates meet (× 1.64) and a second that they miss: two engines at c4
-  make 2 × 225.8 tok/s today `[MEASURED: docs/M2_NOTES.md §10 on main, e9a437f]`, so it asks for × 1.77 over one
+  make 2 × 225.8 tok/s on e9a437f `[MEASURED: docs/M2_NOTES.md §10 as of 1582b84]`, so it asks for × 1.77 over one
   Spark at c8 (question 7).
 - **G-T5** passes on the tiny fixture but for its 0.5 s, about which a CPU says nothing. With the link cut once
   in each of 80 generations of 256 tokens, a leader that goes on adding as the engine does today emits the
@@ -320,6 +333,7 @@ Where they stand before any hardware:
 - Unverified today and first on the bring-up list: the ConnectX-7 is not enumerated on Spark A; no latency
   figure exists for the link; the data plane has met no real adapter; visibility of an adapter-written flag to
   `ld.acquire.sys` (question 3); what a kernel takes for half of its bytes, since no rank view has run on a GPU;
+  what the digests of the seals cost in a kernel;
   whether NCCL's GPU-rung doorbell works on a GB10 at all.
 
 ## Adversarial grill-me Q&A
@@ -348,7 +362,9 @@ And `ld.acquire.sys` keeps the load in the spin loop from being hoisted and orde
 after it. The device-to-proxy direction *is* covered: release store on the device, acquire load on the
 host thread. The adapter-to-device direction is G-T0: 10⁹ checksummed exchanges. No test of the data plane
 answers it before that, since the mock adapters write in order by construction. If one read is stale, the
-receive side moves to `.mmio` loads or to NCCL's signals, which exist for this, and the rest stands.
+receive side moves to `.mmio` loads or to NCCL's signals, which exist for this, and the rest stands. Since
+2026-12-23 the protocol has an answer for such a read: its seal is wrong, so it is a fault and not a sum, and the
+request goes on at TP = 1. Whether it happens is still for G-T0 to say.
 
 **4. Ring or one-shot? TensorRT-LLM has a selector with three strategies.** One-shot. At two ranks the
 two give the same bits; the ring needs two writes in sequence, one-shot one round of two concurrent
@@ -379,11 +395,12 @@ nothing, and c1 is what this project is measured on. At eight requests it is a b
 version of this record said. The roofline gives two engines with four slots each 391.0 tok/s and TP = 2
 491.5–515.8 (× 1.26–1.32): a TP = 2 step streams the 2,204.4 MB dense trunk once for eight rows, two engines
 stream it twice. Today's engine spends its time differently. Its step takes 13 ms and 2.0 ms more for every row,
-from 3 rows to 16 `[MEASURED: c1, c4 and c8 in docs/M2_NOTES.md §10 on main, e9a437f]`: every row brings
+from 3 rows to 16 `[MEASURED: c1, c4 and c8 on e9a437f, docs/M2_NOTES.md §10 as of 1582b84]`: every row brings
 experts of its own, its recurrent state and its attention. Two engines share the rows and lose only the 13 ms.
 At c4 each they make 2 × 225.8 = 452 tok/s; TP = 2 at c8 would make about 480 `[ESTIMATE: 292.6 × 1.64]`, and
 G-T4 wants 519. **So for many streams replication is what ships** until that changes, and G-T4 is defined
-against it for that reason. TP = 2 is worth its link for the speed of one stream.
+against it for that reason. TP = 2 is worth its link for the speed of one stream. (Since 9563432 that §10 has a
+later build, 6562d82; nothing here was redone with it.)
 
 **8. 185–191 tok/s rests on an exchange nobody has measured on this hardware.** Yes. The published figure
 is from H100s and InfiniBand; Spark threads report throughput only. So the table carries the sensitivity:

@@ -5,7 +5,8 @@ ADR:** the profile type, its resolution from the artifact, `--profile` on `serve
 the validation, and the telemetry label — CPU side only, every change additive. **Built since, on the
 reference backend:** a dense tenant — the `dense_gqa` architecture (Llama-3 / Mistral-dense: RMSNorm,
 RoPE, GQA, SwiGLU), its converter and recipe `int4`, the `dense` row rule, chain and tree windows of up
-to 16 rows, and the `tiny_dense` fixture (§ "The dense architecture"). **Specified, not built:**
+to 16 rows, and the `tiny_dense` fixture (§ "The dense architecture"); then Muse-Glimmer with its
+DFlash-2 drafter (3003815, [MUSE_W7.md](../MUSE_W7.md)). **Specified, not built:**
 everything a profile does differently on the device, starting with a CUDA build of the dense attention
 kernels K15 and K16. No version 1 interface changes meaning.
 Tags as in [GLOSSARY.md](../GLOSSARY.md); every projection below is `[ESTIMATE]` or `[ROOFLINE]` and
@@ -35,7 +36,7 @@ right for both.
 Version 1 has one architecture and one path. NemoChonk-Nano has 28 latent MoE blocks, 4 dense MLP blocks
 and 8 blocks with no FFN; its step program is the fourteen kernel families of
 [CUDA_KERNELS.md](../CUDA_KERNELS.md), K05 to K08 being the router and the routed experts. The
-`ModelArch` trait exists "for Qwen3 MoE and Llama later" ([README](../../README.md)); nothing says how
+`ModelArch` trait exists "for Qwen3 MoE and Llama later" (README before e0840bd); nothing says how
 the engine should treat a model without routed experts.
 
 Three decisions are profile-shaped and are made implicitly today:
@@ -51,7 +52,7 @@ Three decisions are profile-shaped and are made implicitly today:
   table 12).
 
 And one vocabulary problem: [GLOSSARY.md](../GLOSSARY.md) bans "profile" for a recipe, and the CLI
-already has `--profile-kernels`. The term here is always **runtime profile**; "the profile" below is
+keeps `--profile-kernels` for the time per kernel (planned, not built). The term here is always **runtime profile**; "the profile" below is
 short for it and for nothing else.
 
 ## Considered options
@@ -113,15 +114,15 @@ Everything else is specified here and built only behind the gate in the last col
 | **Step program** | K01–K14: router `K05`, routed experts `K06`/`K07` (W25) or `K08` (MXFP4) | no K05–K08: no gate scores, no top-k, no route grouping, no expert gather, no `w25_reduce_norm` | built on the reference backend: `DenseArch` emits K01–K04, K13, K14 and the dense attention families K15, K16, and a test pins that set. No CUDA K15 / K16 yet (ADR-012 E-D1) |
 | **Dense linears** | `K03` for the trunk: one row through the 4-bit integer tensor core, more rows through the FP16 path | the same family is the whole FFN: GEMV for one row, GEMM over the window, the next launch's first lines issued behind the current one's | v1 kernels; ≥ 200 GB/s over 8 and 16 rows is ADR-012's G-W8 and G-W16 |
 | **Rows of a step** | a row must pay for itself: π(row) > row bytes ÷ bytes per emitted token | the operand is filled: concurrency first, speculation with what is left | marginal-row rule: ADR-012 §2 |
-| **K per batch** | requested K for B ≤ 3, else at most 1 (ADR-003's rule: rows of different slots share few experts) | `min(requested K, ⌊R ÷ B⌋ − 1)`, R = 8 rows with one activation operand, 16 with two | built: `speculation::k_for_batch` over the rows of a step program, `speculation::program_rows`: R under `dense`, the backend's (`Backend::max_program_rows`) under `moe`. The engine's dense K is 0 until a dense drafter exists, and a dense program takes one slot (`ModelArch::max_step_entries`) |
-| **Window at B = 1** | a chain, K = 2 (v1). Up to K = 7 in one operand, only with a drafter that earns it | K = 6…7 in one operand, K = 8…12 (up to 15) in two | `moe`: built, K ≤ 7 over a state ring of K + 2 entries (`--mtp-k`, `WindowLimits`); 2 is the default, and the fastest with the MTP drafter ([M2_NOTES.md](../M2_NOTES.md)). `dense`: windows of up to 16 rows built at the architecture seam (`BoundDense::emit_window`, `SpeculationConfig::dense_default` = a deep tree of K = 12), equal bit for bit to sequential decoding on the reference backend; nothing drafts them yet. Beyond: ADR-012 E-S1, E-S3, E-S5 |
+| **K per batch** | requested K for B ≤ 3, else at most 1 (ADR-003's rule for a fixed K: rows of different slots share few experts); where K is not fixed, the engine picks it by what a row costs | `min(requested K, ⌊R ÷ B⌋ − 1)`, R = 8 rows with one activation operand, 16 with two | built: `speculation::k_for_batch` over the rows of a step program, `speculation::program_rows`: R under `dense`, the backend's (`Backend::max_program_rows`) under `moe`. The engine's dense K is 0 unless the artifact has a drafter (DFlash-2 beside Muse-Glimmer: up to 7), and a dense program takes one slot (`ModelArch::max_step_entries`) |
+| **Window at B = 1** | a chain, K = 2 (v1). Up to K = 7 in one operand, only with a drafter that earns it | K = 6…7 in one operand, K = 8…12 (up to 15) in two | `moe`: built, K ≤ 7 over a state ring of K + 2 entries (`--mtp-k`, `WindowLimits`); 2 is the default, and the fastest with the MTP drafter ([M2_NOTES.md](../M2_NOTES.md)). `dense`: windows of up to 16 rows built at the architecture seam (`BoundDense::emit_window`, `SpeculationConfig::dense_default` = a deep tree of K = 12), equal bit for bit to sequential decoding on the reference backend; the engine runs up to 8 rows, where DFlash-2 drafts them, and nothing drafts longer ones yet. Beyond: ADR-012 E-S1, E-S3, E-S5 |
 | **Draft trees** | closed until sibling rows are shown to co-route ≥ 50% | allowed: a sibling costs no weight bytes | `dense`: built on the reference backend — K16 attends each row to its ancestors (a parent list), `speculation::verify_tree` picks the accepted path, K15 moves its KV rows into place. `moe`: closed (ADR-012 E-S4) |
-| **Drafter** | the MTP block, one pass per draft token (125.1 MB each with levers L1 and L2 `[ESTIMATE]`); lookup drafts where a suffix match pays | a dedicated light drafter: one pass per step for the whole window (the shape of DFlash), a chained block where K is small (the shape of the MTP block and of EAGLE-3), or a small model of the same family; lookup drafts | ADR-012 E-S2, E-S3 |
+| **Drafter** | the MTP block, one pass per draft token (125.1 MB each with levers L1 and L2 `[ESTIMATE]`); lookup drafts where a suffix match pays | a dedicated light drafter: one pass per step for the whole window (the shape of DFlash), a chained block where K is small (the shape of the MTP block and of EAGLE-3), or a small model of the same family; lookup drafts | ADR-012 E-S2, E-S3; `dense`: DFlash-2 for Muse-Glimmer built on the reference backend ([MUSE_W7.md](../MUSE_W7.md) §4) |
 | **Routing** | adaptive pruning per row (`--router-min-k 6`, `--router-cum-mass 0.90`; mean active k 8.46); each distinct expert of a window read once | none; the router flags are refused | v1 |
 | **Union-aware routing** | optional and `lossy`: rows after the first prefer experts already in the window | not applicable | ADR-012 E-B1 |
 | **Expert formats** | `W25Q2` 2.25 bpw (default), `MXFP4` 4.25 bpw, trellis `exl3-2.0` 2.07 bpw and the 1.5 / 2.0-bit hybrid, 1.82 bpw; a live-tile count per expert where dead hidden units were removed | none | v1 for the first two; ADR-010, ADR-012 E-B2, E-B3 |
 | **Trunk formats** | `INT4G32_T16` 4.625 bpw; `MXFP8_T16` 8.25 bpw for DSA and latent projections, protected ([ADR-004](ADR-004-w25-int4-mxfp8-quantization-recipe.md)); router gates BF16 | `INT4G32_T16` (default). Candidates, each a new format id with its own K03 entry point and quality gates: `MXFP4` as a linear format, an EXL3-style trellis at 3.0 to 4.0 bits, NVFP4 `[UNVERIFIED: its layout, and a tensor-core path for it on sm_121a]` | v1 for INT4-g32 and MXFP8; candidates not built |
-| **LM head** | Q2 screen once per window, exact INT4 rescore; the draft head on its shortlist | the same, without a draft head | v1 (M2: the screen runs on the reference backend, the draft head's screen is lever L1); `dense`: the screen and the exact rescore built, a test holds them to the full head; ADR-012 E-B4 |
+| **LM head** | Q2 screen once per window, exact INT4 rescore; the draft head on its shortlist | the same, without a draft head | v1 (M2: the screen, and the draft head's as lever L1, run on the device); `dense`: the screen and the exact rescore built, a test holds them to the full head; ADR-012 E-B4 |
 | **L2 cache** | persistence window on router gates, if the device offers one | nothing small and hot enough to pin | ADR-012 E-B5; worth ≤ 0.6% `[ROOFLINE]` |
 | **Telemetry** | `runtime_profile="moe"` | `runtime_profile="dense"` | built |
 
@@ -150,7 +151,7 @@ over the verification rows (K per batch, window), a dedicated light drafter (dra
 
 Nothing about ticks, the FIFO queue or the batch changes ([ADR-003](ADR-003-strict-c1-v1-fifo.md)):
 
-- B = 1…16 as ADR-003 has it: step programs of up to 8 slots and 24 rows, and as many programs a tick as
+- B = 1…16 as ADR-003 has it: step programs of up to 16 slots and 32 rows, and as many programs a tick as
   the slots need. A profile adds no shape of a step program, so none to the graphs that are kept for
   them: an engine has one profile, so the profile is a property of the whole table of graphs.
 - The requests of a batch are never reordered or grouped by profile, by routes or by anything else. An
@@ -183,7 +184,8 @@ down projection with a residual epilogue. Then the final norm, the INT4 head wit
 - **State.** One KV arena per slot whose position-major rows pack every layer's K and V in BF16, so a
   model may have any number of layers. A prefix resumes at any position; rolling back is moving
   `context_len`. The prefix cache works unchanged.
-- **Windows.** The engine runs a dense artifact at K = 0: it has no drafter, and K14 verifies at most 8
+- **Windows.** The engine runs a dense artifact at K = 0, or at up to K = 7 if it has a drafter, as
+  Muse-Glimmer's may ([MUSE_W7.md](../MUSE_W7.md) §4); K14 verifies at most 8
   rows of the control block's window. `BoundDense::emit_window` runs up to 16 rows — a chain or a tree,
   ids from a buffer of its own — and `emit_kv_moves` commits an accepted tree path. Tests hold a chain
   of K = 6, 7, 12 and 15 to sequential decoding bit for bit, KV arena included, and three trees — a deep
@@ -221,6 +223,7 @@ One info series, not a new label on every existing series: the profile is consta
 existing series keep their names and label sets, and a dashboard joins on it as it does on `build_info`.
 When the per-profile windows exist, three series follow (specified): rows per step as a histogram,
 `mtp_drafted_total` and `mtp_accepted_total` with positions beyond 1, and a `source` label for drafts.
+The last two exist since e41fb5e: seven positions, and `source` on `draft_tokens_total`.
 
 ### Tests (built)
 
@@ -245,7 +248,7 @@ windows (`sparkplug-models/tests/dense.rs`); `convert`, `run --profile dense|aut
 - Every throughput number now says which path produced it. A `moe` number and a `dense` number are not
   comparable without saying so, and reports make that visible.
 - "Profile" has three meanings in the project and the glossary separates them: **runtime profile**
-  (this ADR), the kernel profiler (`--profile-kernels`, `bench --suite kernels`), and — banned — a recipe.
+  (this ADR), the kernel profiler (`bench --suite kernels`; `--profile-kernels` is not built), and — banned — a recipe.
 - `dense` has a tenant, on the reference backend only: `DenseArch`. The seam was in place before the
   second architecture and it took it without a change to the resolution, the flag or the label.
 - An explicit `moe` on a dense artifact is a supported control arm: it measures what the router and

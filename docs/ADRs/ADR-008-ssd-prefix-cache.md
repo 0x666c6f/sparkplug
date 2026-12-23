@@ -2,7 +2,7 @@
 
 **Status:** accepted (2026-12-21), decided on the maintainer's behalf in a non-interactive session; amended
 (2026-12-22: the end of a prompt is stored too, format version 2; the store opens beside the weights;
-2026-12-23: a damaged record costs what hangs from it, not the whole restore). The ten answers of
+2026-12-23: a damaged record costs what hangs from it, not the whole restore). The answers of
 [Adversarial Grill-Me Q&A](#adversarial-grill-me-qa) are the decisions; overturning one means changing its
 answer and the consequences listed under it. Roadmap: [ROADMAP.md](../ROADMAP.md) §11, Version 2 Track 2
 (`--ssd-cache DIR`).
@@ -29,7 +29,8 @@ Tags as in [SPEC.md](../SPEC.md): `[MEASURED: src]`, `[TOOL]`, `[ESTIMATE: deriv
   §7.1), a power cut — turns every conversation into a cold prefill: 5,633 tokens cost 1.61 s at the
   prefill gate `[ESTIMATE: 5,633 ÷ 3,500 tok/s]`, a full 131,072-token context 37.4 s
   `[ESTIMATE: 131,072 ÷ 3,500]`. As measured today M1's prefill is slower than the gate: 7.9 s for 5,960
-  tokens `[MEASURED: ROADMAP.md status, G-P1]`.
+  tokens `[MEASURED: ROADMAP.md status, G-P1]`. (That was before M1's performance pass. G-P1 passes since
+  5743359: [M1_NOTES.md](../M1_NOTES.md) §1.)
 - **The state is two kinds of bytes** (ADR-006): positional KV rows and indexer keys, 5,940 B per token
   `[TOOL]`, valid for any continuation; and cumulative GDP state, 28,409,856 B per copy `[TOOL]`, valid at
   exactly one position. A prefix can be resumed only where a GDP checkpoint exists.
@@ -111,7 +112,7 @@ key(P)     = SHA-256("SPKN" ‖ key(G) ‖ le32(token[G]) ‖ … ‖ le32(token
 
 - State geometry is `kv_layers`, `kv_row_bytes`, `index_key_bytes`, `recurrent_bytes`,
   `checkpoint_grid`. The labels are everything else the bytes of a slot depend on: the backend
-  (`reference`, `cuda`), the build, the router configuration. A rebuilt binary is a different namespace
+  (`DeviceCaps::name`), the build, the router configuration. A rebuilt binary is a different namespace
   on purpose: a kernel fix changes state bytes, and nobody remembers to bump a number (Q1).
 - The build is the BLAKE3 of the running executable (`pool::this_build`), not `version+git sha` as first
   decided: `SPARKPLUG_GIT_SHA` is the last commit's also for a tree with changes on top of it, and Cargo
@@ -343,7 +344,8 @@ The storage engine is its own crate, `sparkplug-ssd-cache`, in two parts: a **st
 keys, token ids and bytes, and `SsdStatePool`, a decorator over any `StatePool` that connects a slot's KV
 arena and GDP checkpoints to the store. `sparkplug-core` does not depend on it. The one addition to a
 version 1 interface is a defaulted method, `StatePool::maintain`, called by the engine thread when it
-has no active request and an empty queue.
+has no active request and an empty queue. A second one came with 4f92596, `StatePool::beyond_slots`: where a
+prompt would resume from what the pool has besides its slots.
 
 - **Restore (in `acquire`, state `Restoring`).** The inner pool acquires first and reports its restore
   point `R_ram`. If the prompt leaves at least `min_gain` (128) tokens to recompute beyond it, the
@@ -516,7 +518,8 @@ drive is typically rated for 600 TB written `[ASSUMPTION: no rating was read fro
 prompts write nothing (the keys exist). The price: after a restart, branching from the *middle* of an
 old turn recomputes from the previous turn checkpoint. The SSD prefix cache inherits the prefix cache's
 restore points and adds none; when M3 adds anchors every 4,096 tokens, they are spilled like turn
-checkpoints and bound a deep rewind after a restart to 4,095 tokens too.
+checkpoints and bound a deep rewind after a restart to 4,095 tokens too. (They are there since b92df0c;
+`--anchor-interval` sets the distance.)
 
 **Amended (2026-12-22).** The prefix cache in RAM keeps the state before a prompt's last token now
 (ADR-006), and so does the SSD. A turn has up to three GDP checkpoints then: `floor64(L − 1)`, `L − 1`, and

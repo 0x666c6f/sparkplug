@@ -75,4 +75,5 @@ secondary recipe cannot meet the decode gate; it exists for comparison and as a 
   is closed for version 1 by the Track 3 NO-GO.
 - Two expert formats mean two expert kernel families (K06/K07 and K08); K08 is needed anyway for the
   drafter.
-- Reproducing the baseline's quantizers exactly is a converter obligation with its own test (CV-4).
+- Reproducing the baseline's quantizers exactly is a converter obligation with its own test (CV-4). MXFP8 meets it;
+  INT4 differs in exact-tie cells, which is accepted for now ([M0_NOTES.md](../M0_NOTES.md) §4.3).

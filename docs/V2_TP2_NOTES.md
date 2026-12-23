@@ -4,7 +4,8 @@ Status of the CPU side of TP = 2 ([ADR-009](ADRs/ADR-009-tp2-connectx7-gpu-rdma.
 §11 track 1) as implemented in `crates/sparkplug-tp`, 2026-12-21. Updated on 2026-12-22 (branch
 `feat/w6-tp2-dataplane`) with the whole step of the tiny fixture on two ranks (§4.5), the step on measured
 kernel times (§5.8) and two more corrections (§6), and on 2026-12-23 with the loss of the link in the middle
-of a generation (§4.6) and a correction that came of it; ADR-009 itself has all of them now.
+of a generation (§4.6), a seal on every message (§3.1) and the two corrections that came of them; ADR-009
+itself has all of them now.
 Everything below was computed or tested on the CPU of Spark A. **This work ran no kernel on a GPU, used no
 link and measured nothing on two Sparks**: the ConnectX-7 is still not enumerated on Spark A (ADR-009,
 "Context"). §5.8 starts from kernel times that the GPU lane measured. The crate still depends on `libc`
@@ -61,35 +62,38 @@ repository's ([GLOSSARY.md](GLOSSARY.md)):
    256 tokens on only 14 of 32 prompts (§4.5).
 8. **On the measured kernel times of today's engine** a second Spark would take c1 at K = 2 from 111–117 to
    185–191 tok/s `[ESTIMATE]`. G-T3 then holds, but only on the engine's two lanes. For eight streams two
-   Sparks as one engine would make about 6% more than two engines, and G-T4 asks for 15% (§5.8).
+   Sparks as one engine would make about 6% more than two engines at e9a437f, and G-T4 asks for 15% (§5.8).
 9. **A generation outlives the link.** Rank 0 finishes it with the engine's tokens, wherever the link is cut:
    in front of every message of two generations of the fixture, and once in each of the 80. ADR-009's bound
    of 127 replayed tokens needs a rule that it did not have: a mirror that is late is a fault (§4.6).
-10. Fifteen points at which ADR-009 had to change or say more are listed in §6.
+   A damaged message, and two ranks that no longer compute the same, now end the same way and not in other
+   tokens: every message has a seal (§3.1).
+10. Sixteen points at which ADR-009 had to change or say more are listed in §6.
 
 ## 1. What exists
 
 | Module | What | Tests |
 |---|---|---:|
 | `src/rankview.rs` | the rank-view plan: every tensor role of the artifact with its split, the rows and columns of each rank, the step ledger (streamed bytes per stage at TP = 1 and per rank, exact and in whole lines), launches, exchange points (as ADR-009 first had them, and as the engine's roundings need them), the state partition, resident memory per rank, a digest; NemoChonk-Nano and the tiny fixture | 20 |
-| `src/collective.rs` | `Collectives`: all-reduce, reduce-scatter and all-gather of two ranks, double-buffered, as `post` / `poll` / `wait` over any `Transport` | 10 |
+| `src/collective.rs` | `Collectives`: all-reduce, reduce-scatter and all-gather of two ranks, double-buffered, as `post` / `poll` / `wait` over any `Transport`, with or without a seal on every message | 13 |
+| `src/seal.rs` | the seal on a message: a checksum of it, and a witness of what both ranks must have computed alike (§3.1) | 5 |
 | `src/simlink.rs` | `SimFabric`: a two-rank loopback `Transport` in virtual time (picoseconds), one FIFO rail per direction | 3 |
 | `src/rankops.rs` | the CPU reference of what a rank view cuts, on one rank and as one rank of two: row and column splits of a projection, the two-matrix feed-forward network, the latent MoE (router, dispatch, three expert splits, combine), a recurrent-state mixer cut by head, the head with its candidate merge, a chained tiny model with a greedy sampler | 8 |
 | `src/overlap.rs` | the timing simulator: a step as a program of work, posts and waits; a max-plus recurrence and a trace through the real `Collectives`; two schedules; jitter, a slower rank, drawn expert counts, link sensitivity, break-even, gate margins; the tables of ADR-009 | 14 |
 | `src/measured.rs` | the same step on measured kernel times: the launches of a K = 2 and a K = 0 step on a GB10, one lane or the engine's two, one Spark or two (§5.8) | 13 |
 | `src/step.rs`, `src/fixture.rs`, `src/scalar.rs` | the whole decode step of the engine's tiny fixture on one rank or on one of two: prefill, window, verification, rollback, drafter, with the engine's weights, number formats and roundings (§4.5); rank 0 goes on alone if rank 1 is lost (§4.6) | 8 |
-| `src/mirror.rs` | rank 1's half of the recurrent state on rank 0, every 64 tokens: what a request needs to outlive rank 1 (§4.6) | 5 |
+| `src/mirror.rs` | rank 1's half of the recurrent state on rank 0, every 64 tokens: what a request needs to outlive rank 1 (§4.6) | 6 |
 | `tests/parity.rs` | two ranks on two threads over the in-process `Fabric` against the single-rank reference, operation by operation | 13 |
 | `tests/fixture_step.rs` | the step of the fixture: one rank against values recorded from the engine, two ranks against one | 8 |
-| `tests/fixture_fallback.rs` | the link is lost in the middle of a generation of the fixture: rank 0 against one rank that never had a peer, and against the engine's tokens (§4.6) | 8 |
+| `tests/fixture_fallback.rs` | in the middle of a generation of the fixture the link is lost, a message is damaged, or the two ranks part: rank 0 against one rank that never had a peer, and against the engine's tokens (§4.6) | 13 (14 with `rdma`) |
 | `examples/tp2_report.rs` | prints the tables of this document and of ADR-009, but for those of §4.5 and §4.6 and the kernel rates of §5.8, which are test results | — |
 
 The other modules — `dl`, `provider`, `transport`, `allreduce`, `session`, `projection`, and what belongs
 to the transports and their benchmark — are described in ADR-009 and in V2_RDMA_TRANSPORT.md.
 
 ```
-cargo test -p sparkplug-tp --locked                         # 200 tests
-cargo test -p sparkplug-tp --features rdma --locked         # 241: also the RDMA data plane, on mock adapters
+cargo test -p sparkplug-tp --locked                         # 214 tests
+cargo test -p sparkplug-tp --features rdma --locked         # 256: also the RDMA data plane, on mock adapters
 cargo clippy -p sparkplug-tp --all-targets --locked -- -D warnings
 cargo run --release -p sparkplug-tp --example tp2_report    # a few seconds; the numbers below
 ```
@@ -275,6 +279,9 @@ The trunk's 101 points keep their index when the draft steps are added. 51 of th
 are *hard*: the last exchange of a block, the head merge and three of the five of a draft step, where a
 rank has nothing left to do until the sum is there. The other 60 (56) can hide (§5.2).
 
+The table counts values alone. The seals of §3.1 add 16 B to each of the 111 messages that a rank sends: 1,776 B
+per K = 2 step.
+
 ## 3. The collective protocol
 
 ### 3.1 Banks, flags and the state machine
@@ -294,6 +301,19 @@ rank has nothing left to do until the sum is there. The other 60 (56) can hide (
   timeout the point is still posted and can be waited for again; the sticky abort of the transport ends
   every wait and refuses every post `[MEASURED: collective tests "the_protocol_is_checked",
   "a_dead_peer_times_out_and_an_abort_ends_every_wait"]`.
+- **A message can carry a seal** (`Collectives::sealed`, `src/seal.rs`), four words behind its values:
+  `[ values ][ witness, 2 words ][ checksum, 2 words ]`. Every message of the step of §4.5 does. The receiver
+  looks at the checksum, then at the witness, before it uses a value:
+  - The **checksum** is a digest of 64 bits over all words in front of it, and it starts from the flag value. A
+    flipped bit, a missing tail or an earlier message of the bank, behind a flag that is right, is
+    `TpError::Damaged`. One changed word never passes; several do by chance, once in 2⁶⁴.
+  - The **witness** is a digest of what the sender's values rest on and the receiver must have computed too: the
+    size of the request, the input of every part that is cut, the KV rows, and the positions, the experts and
+    their weights that were picked. If it is not the receiver's own, the two ranks have parted:
+    `TpError::Diverged`.
+
+  The sums are the same with a seal and without `[MEASURED-CPU: collective test
+  "a_seal_changes_no_value_and_adds_four_words_to_a_message"]`. The benchmark's messages have none.
 - Over `Loopback` (a world of one) every operation is the identity and sends nothing: when
   `provider::plan` returns `Tp1`, the same calls run and no second code path exists.
 
@@ -471,7 +491,7 @@ recurrent state:
 
 | Transport | Generations | Schedules |
 |---|---|---|
-| in-process fabric, two threads | all 80 | the two of §5.2, in turns over the prompts |
+| in-process fabric, two threads | all 80 | the two of §5.2, in turns over the prompts, on each rank for itself |
 | TCP, two threads | 4: K = 0, K = 2 and two with scripted drafts, 117 tokens of prompt | both |
 | TCP, two processes | the same 4 | overlapped |
 | RDMA data plane on mock adapters (`--features rdma`) | the same 4 | blocking, posted by the caller; overlapped, posted by the proxy thread |
@@ -535,8 +555,12 @@ decoder of §4.5: gate G-T5 on a CPU, but for the time it takes.
   sends its half of the recurrent state there, as soon as the verification says which rows count and ahead of
   the drafts. Rank 0 keeps its own half of the same moment.
 - **After a fault** rank 0 raises the abort flag, takes the newest state of which it has both halves, replays
-  the tokens since with all weights, runs the failed pass again and goes on as one rank. The replay needs
-  the trunk alone: the KV rows are on both ranks, and the drafter has no other state.
+  the tokens since with all weights, runs the failed pass again and goes on as one rank. It has all KV rows,
+  the drafter's too, but the replay makes the rows since that state again: if the two ranks have parted, its
+  own may be the wrong ones.
+- **A message behind a wrong seal is a fault too** (§3.1), whether it was damaged or the two ranks have parted.
+  The mirror has a seal as well. Behind a wrong one it is as good as none: a fault when it is due, and after a
+  fault the one before it counts.
 - **TP = 2 comes back between two requests**, with a new link and new decoders.
 
 `[MEASURED-CPU: tests/fixture_fallback.rs]`. *Every bit* is the tokens, the counts, all logits since rank 0
@@ -552,6 +576,25 @@ is alone, and the state at the end, against one rank that adds in rank-root orde
 | the TCP connection, closed at either end | 12 | every bit |
 | the process of rank 1, killed in the second of four requests, over TCP | 12 | the engine's tokens: the second request is finished alone, the third given alone, the fourth given on two ranks with a new process |
 | one rail of two, that of the exchanges or that of the mirror (RDMA data plane on mock adapters) | 10 | every bit |
+
+**A damaged message, and ranks that part.** Before f056fde nothing looked at either, and the generation went on
+with what came. The same runs without seals and with them `[MEASURED-CPU: 2026-12-23, f056fde]`:
+
+| What is wrong | Runs | Without seals | With seals |
+|---|---:|---|---|
+| one of the 360 messages of rank 1 in the two generations above, in a bit or in its tail | 720 | 80 generations with other tokens, 121 that ended in another state, one panic; an error in none | every damaged message that is used is refused; every bit |
+| on rank 1 alone, one row of a weight that both ranks compute with | 409 | other tokens in 192 of the trunk's 210; an error in none | all refused; every bit |
+
+The tests also damage each message of rank 0, give rank 1 another request, change on one of the ranks what comes
+out of an exchange, and have the mock adapters lose the last packet of a message or flip a bit of it, on either
+rail.
+
+**What a seal does not show:**
+
+- what a rank makes with its own half of the weights: both ranks add the same wrong sum and stay in step;
+- without a drafter, a token that rank 0 itself picks wrongly: it is given out before the next message;
+- whether a kernel can see the flag of an adapter before the payload. That is question 3 of ADR-009, open until
+  gate G-T0. A seal only turns such a read into a fault instead of a wrong sum.
 
 **What ADR-009 did not say.**
 
@@ -571,7 +614,8 @@ is alone, and the state at the end, against one rank that adds in rank-root orde
    the last mirror of one may arrive in the next.
 
 **Not covered:** how long a fallback takes, several streams in one step, a prefill split by position, a slot
-restored from the prefix cache, the budget of a wait inside a CUDA graph, a real adapter.
+restored from the prefix cache, the budget of a wait inside a CUDA graph, what the digests of the seals cost on
+a GPU, a real adapter.
 
 ## 5. The step on one time axis
 
@@ -613,8 +657,8 @@ its consumer, so a rank waits at every exchange.
 
 **Overlapped** reorders the launches inside a latent MoE block; nothing is added or removed. The routed
 path — router, `latent_down`, routed experts — reads the **shortcut**, which the block's first K02 takes
-from the streams before the mixer's write (CUDA_KERNELS.md K02; `hybrid.rs`: "routed experts on the
-shortcut read `xb`, shared experts on the FFN read `xa`"). It does not need the mixer's sum:
+from the streams before the mixer's write (CUDA_KERNELS.md K02; `hybrid.rs`: "The routed experts read the
+shortcut (`xb`) alone, which the read above wrote"). It does not need the mixer's sum:
 
 ```
 blocking:    mixer ▸ post mix ▸ wait mix ▸ K02, router, latent_down, experts ▸ post lat ▸ wait lat
@@ -874,13 +918,16 @@ where the first token is a step of its own: the 411c82a row then reads 114.9 →
 
 **Several streams: gate G-T4.** At c8 the gate asks two Sparks for 1.5 × one Spark and for 1.15 × two
 independent engines at c4 each. This is what one Spark serves on `main` at e9a437f, with different prompts, two
-drafts a slot at c1 and one from c4 on `[MEASURED: GPU lane; docs/M2_NOTES.md §10 on main]`:
+drafts a slot at c1 and one from c4 on `[MEASURED: GPU lane; docs/M2_NOTES.md §10 as of 1582b84]`:
 
 | Streams | Rows per step | ms between events, median | Decode tok/s of all streams |
 |---:|---:|---:|---:|
 | 1 | 3 | 19.18 | 111.6 |
 | 4 | 8 | 29.25 | 225.8 |
 | 8 | 16 | 45.55 | 292.6 |
+
+At 1582b84, M2_NOTES.md calls this build by its older name, 617613d. Since 9563432 its §10 has a later build,
+6562d82, on a calm host. Nothing below was redone with it.
 
 A step takes 12.95 ms, and 2.04 ms more for every row. Two engines share the rows and lose only the first
 part: at c4 each they make 451.6 tok/s. So the gate wants 519 tok/s at c8. What two Sparks can be expected to
@@ -907,7 +954,7 @@ gain is the part that the rows share. Today a second Spark is worth its link for
 ## 6. What ADR-009 had to change
 
 Nothing here contradicts the decision. These are corrections and additions; the text of ADR-009 has all of
-them, the last one since 2026-12-23.
+them, the last two since 2026-12-23.
 
 | # | ADR-009 had | Found here | Section |
 |---:|---|---|---|
@@ -922,10 +969,11 @@ them, the last one since 2026-12-23.
 | 9 | mirror "over the second rail" | required, not preferred: on the exchanges' rail one mirror stalls a step by 1.06 ms and eight trip the fallback | §5.6 |
 | 10 | restore from the prefix cache at TP = 2: not covered | a GDP checkpoint on the leader holds both halves; restoring a slot must send the follower its half (14.2 MB, 1.16 ms of one rail per restore), or the follower needs its own pool (2.1 GB for 151 GDP checkpoints). The memory plan of §2.6 assumes the first | §2.6 |
 | 11 | G-T2: "within the tolerances of CUDA_KERNELS.md §6" | holds on partial sums and logits by three to five orders of magnitude; fails on a residual at K02's 1e-5 once one BF16 value flips. Name what is compared, or make TP = 1 sum in the rank-root order and compare exactly | §4.3, §4.4 |
-| 12 | as built: 52.1 → 69.8 tok/s; "29 tests" | on the measured kernels of today's engine 111–117 → 185–191 at K = 2 and 70–73 → 116–120 at K = 0; the crate has 200 tests, 241 with the RDMA data plane | §5.8, §1 |
+| 12 | as built: 52.1 → 69.8 tok/s; "29 tests" | on the measured kernels of today's engine 111–117 → 185–191 at K = 2 and 70–73 → 116–120 at K = 0; the crate has 214 tests, 256 with the RDMA data plane | §5.8, §1 |
 | 13 | the exchanges of a draft step carry one row per slot | in the first draft step the Eagle fusion and the mixer carry all 1 + K rows: the engine drafts before the verification says which row counts | §4.5 |
 | 14 | one sum for the update of a latent MoE | **two**: `latent_up` and the shared expert. The engine rounds the first before it adds the second; with one sum a correct TP = 2 emits other tokens on 18 of 32 prompts. With 13: 4,100,608 B per K = 2 step instead of 2,994,688, and 86.4 MB of exchange window instead of 62.8 | §4.5 |
 | 15 | a replay has at most 127 tokens | only if a mirror that is not there when the next one may be due is a fault; and behind a prefill window of more than 64 rows the window counts instead, unless the first token waits for the mirror of the prompt (1.16 ms) | §4.6 |
+| 16 | the flag publishes the payload, and both ranks continue from identical bits | nothing checked either: a damaged message, or a rank with another weight, ended in other tokens and in no error. Now every message and every mirror has a seal, and a wrong one is a fault like a lost link: 16 B a message, 1,776 B per rank and K = 2 step | §3.1, §4.6 |
 
 Two more that are no corrections, and in the text as well. The handshake should compare the plan digest too,
 beside `payload_blake3`, the engine version and the kernel build hash; both transports already compare a digest

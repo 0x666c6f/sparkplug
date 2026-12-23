@@ -26,7 +26,8 @@ The step runs levers L1 and L3. Its routed experts run on a second stream beside
 M1's gates on the same code: G-D0 passes on tok/s, with 72.4 decode tok/s, but its bandwidth clause is still
 not met. G-P1 passes at 1.624 s and G-P2 at 2.235 s, the latter by 4%, which a busy host loses (§1).
 
-Through the server, up to eight decoding slots advance in one step program on the device. On distinct prompts
+Through the server, up to eight decoding slots (sixteen since c533a09) advance in one step program on the
+device. On distinct prompts
 prod-bench measured, including TTFT, 117.54 tok/s at c1, 250.07 at c4 and 345.65 at c8. On its bench prompt, the
 same text in every stream, it was 113.06, 318.71 and 505.06: equal streams choose the same experts, and the
 device reads each of them once (§10).
@@ -107,24 +108,24 @@ engine's step.
 | 2 | Speculation in the engine | Device: windows of 1 + K rows, verification by equality, commit and rollback; G-X1 passes |
 | 3 | Step graph | Device: one CUDA graph per `StepShape`, captured on first use and replayed (9f6d1cd), launched as a head of 16 calls and the rest (cdba11b, §5). `--precapture none` runs eagerly. A step's MoE blocks and its drafts fork a second stream (dbc4368, 5150fc1, §9); a capture is not cut inside a fork. The scaffold's control memory, graph keys and graph table (`sparkplug-cuda/src/step_graph/`) pass their device tests, but the engine does not drive them |
 | 3a | Verification graph per draft length | A window of 1 + L rows with L < K has its own `StepShape` and its own capture. That happens when fewer drafts are at hand, or at a request's last tokens. The capture is not a continuation of the K = 2 graph |
-| 3b | Graphs per batch size | Device (3682102 … d97241c, §10): a step program advances up to eight decoding slots, and every batch size 1 … 8 is a shape with its own graph. Programs of up to three slots make K drafts a slot, larger ones one ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md)) |
+| 3b | Graphs per batch size | Device (3682102 … d97241c, §10): a step program advances up to eight decoding slots (sixteen since c533a09), and every batch size is a shape with its own graph. Programs of up to three slots make K drafts a slot, larger ones one ([ADR-003](ADRs/ADR-003-strict-c1-v1-fifo.md)); since 5d4feb6 that is `--k-policy fixed` (§10) |
 | 4 | Q2 screen in the step, with its audit | Device (0c38706, §8) |
 | 5 | Host sampler | Host ([M2_CPU_NOTES.md](M2_CPU_NOTES.md)). K14 draws on the device at 0 < T ≤ 1 with `min_p ≥ 0.005` (5b86c77, §4). Logprobs, logit bias, penalties and T > 1 stay on the host |
 | 6 | Step trace | `bench --suite kernels` (time and GB/s per family and per weight matrix, `--prompt-file`) and nsys over graph replay (§9). The binary does not report a per-launch cost inside a graph |
 | 7 | L1, draft-head screen | Device (02f3a8b, §9): the draft head reads through the LM head's Q2 copy gathered at its rows; `--no-draft-screen` turns it off |
-| 8 | L2, sparse-W2 drafter experts | Kernel and `tests/m2_l2.rs` pass, but the step does not use them: the stock artifact carries no sparse copy |
+| 8 | L2, sparse-W2 drafter experts | Kernel and `tests/m2_l2.rs` pass, but the step does not use them: the artifact carries no sparse copy |
 | 9 | L3, factor commit | Device (411c82a, §9): a flag of K09 that every step program sets. The lever's own entry points are gone |
 | 10 | L4, launch fusion | Not in the step. The fused entry points ([M2_STEPGRAPH_NOTES.md](M2_STEPGRAPH_NOTES.md) §6) save launcher calls, which a replayed graph does not make; merged kernels were not built (§9, "What is left") |
 | 11 | Golden corpus and prompt renderer | Built (9d58300) |
 | 12 | Chat-completions slice | Built (c698217); measured on the device through prod-bench: GSM8K, the Needle and the c1/c4/c8 decode sweep (§10) |
 | 13 | Quality runs | G-Q1 passes, and so does the Needle at 32K (§10); G-Q2 is owed |
-| 14 | Decode tuning to the gate | Done: §3–§9. G-D1 passes with 112.8 tok/s against 110, and G-D2 with 107.9 against 79.74 |
+| 14 | Decode tuning to the gate | Done: §3–§9. G-D1 passes with 112.8 tok/s against 110, and G-D2 with 107.9 against 79.74, on e9a437f; §1 has the later 6562d82 |
 
 ## 3. The drafter's pairing, measured
 
 A draft pass `j ≥ 1` pairs the previous pass's output with the embedding of draft `j − 1`
 (`MtpPlan`, `sparkplug-models/src/hybrid.rs`). The CPU work paired the output *before* `mtp_norm`.
-That was an `[ASSUMPTION]` ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §4.3), and nothing in the study or the
+That was an `[ASSUMPTION]` ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §4, item 3), and nothing in the study or the
 weight names settles it. On the device both pairings were measured on the real model:
 
 - **18 prompts** (408e7b2): the output *after* `mtp_norm` (what the draft head read, just as the first
@@ -176,7 +177,7 @@ from 118.8 to 13.1 µs.
 ## 5. Step graphs, measured
 
 The engine keeps one CUDA graph per `StepShape` it has run, captured the first time that shape runs
-(9f6d1cd, [ARCHITECTURE.md](ARCHITECTURE.md) §8). A capture costs 2.2–2.5 ms per shape. The bench prompt
+(9f6d1cd, [ARCHITECTURE.md](ARCHITECTURE.md) §9.3). A capture costs 2.2–2.5 ms per shape. The bench prompt
 uses 1 shape at K = 0 and 3 at K = 2, and the device tests capture 17 graphs per recipe. With three
 interleaved rounds of 2 warm passes against eager launches:
 
@@ -473,7 +474,8 @@ screen, K = 2 still emits K = 0's tokens, and the drafts are the full draft head
 K03's decode kernels and K06's `k_expert_line` default to mode 2. The two Q2 screens keep mode 0 (K13's took
 mode 2 later, §14), and
 prefill and K08's `k_expert` are unchanged. A family's mode is a build define (`SPK_L2HINT_{K03,K06,K13,L1}`)
-for A/B builds. G-D1 protocol:
+for A/B builds. Since 0423966 K05's gate and K12's KV rows have a hint too (`SPK_L2HINT_K05`, `_K12`), which has not
+been measured, and `-DSPK_L2_HINTS=0` builds without any. G-D1 protocol:
 
 | Build | Rounds | tok/s incl. TTFT | ITL p50 |
 |---|---:|---|---|
@@ -491,7 +493,8 @@ stream:
 - **side:** K05, `latent_down`, the experts (K06) and `latent_up`;
 - **origin:** the mixer, the FFN read and the shared expert's first matrix.
 
-The join comes before the shared expert's second matrix, which adds `latent_up`. The routed buffers are
+The join comes before the shared expert's second matrix, which adds `latent_up` (since 7b47199 that matrix runs
+before the join too, and the next K02 adds `latent_up`). The routed buffers are
 separate allocations, and the only control-block word the side writes is K05's route count, an atomic
 add. So issue order computes what the device computes.
 
@@ -542,7 +545,7 @@ G-X1 passes on every one of these builds. G-P1 and G-P2 on dbc4368: 1.618 s and 
   `k_expert`'s table.
 - A scale line serves sixteen code lines, and W1 skips the W25 rotation.
 
-A window of up to four rows takes the line path when the records are line-aligned and a warp's rows end
+A window of up to four rows (16 since c533a09) takes the line path when the records are line-aligned and a warp's rows end
 on a scale line (`lines_fit<FMT>`); otherwise K08 stays on `k_expert`. Every route keeps its own MMAs and
 sums, so a window's row is bit for bit the row alone (`tests/experts.rs`, now at NemoChonk-Nano's
 geometry for K08 too).
@@ -611,7 +614,7 @@ host took more than that (§1).
   which a replay does not make. Merging the kernels themselves would help only where a block does not keep
   the memory busy, and the blocks with experts already stream at 88% of its rate. Not built.
 - **L2, sparse W2 for the drafter's experts.** It needs a second copy of their weights in the artifact
-  (855.6 MB), which the stock file does not carry. SPEC's estimate is 0.13 ms a step.
+  (855.6 MB), which the file does not carry. SPEC's estimate is 0.13 ms a step.
 - **The mixer lane of the attention blocks.** For the last 100 µs of each of the eight blocks it streams the
   shared expert alone, after the experts' lane has finished. Nothing of it can move to the other lane,
   because every kernel in it reads the result of the one before. What would shorten it is a faster chain of
@@ -621,7 +624,8 @@ host took more than that (§1).
   `[ESTIMATE]`.
 - **The dense blocks' second matrix**, `[3072 × 12288]`, runs on FP16 arithmetic, because it has too many
   columns for the integer path: about 12 µs in each of four blocks `[ESTIMATE]`.
-- **The number of drafts.** K follows the size of the batch, not a stream's acceptance (ADR-003).
+- **The number of drafts.** K follows the size of the batch, not a stream's acceptance (ADR-003). Since 5d4feb6 that
+  is `--k-policy fixed`; `auto`, the default of `serve`, weighs the acceptance too.
 
 ## 10. Quality, and decode through the server
 
@@ -718,7 +722,7 @@ above two slots.
   a calm host, with 113.06 here; on e9a437f and a busy host it failed with 105.30. The gate as SPEC defines
   it is the one of §1, on the baseline's c1 prompt; that prompt makes 117.54 through HTTP (the suite's c1).
 
-For context only, the W25 v3 study's vLLM baseline made 92.94 / 180.69 / 237.96 tok/s at c1 / c4 / c8.
+For context only, the study's vLLM baseline (commit `f3884eb`) made 92.94 / 180.69 / 237.96 tok/s at c1 / c4 / c8.
 Its `measure()` differs: stream i sends suite prompt i, without `ignore_eos`, non-streaming, the mean of
 two warm passes. So these are not a control; prod-bench's own rule is to measure both sides in one
 session.
@@ -738,6 +742,10 @@ session.
   tokens.
 - **Prefill beside decode.** A tick runs one prefill pass, for the prompt that has had the fewest, so a
   running stream waits for one pass at most.
+- **Since then** a program takes up to sixteen slots and 32 rows, and `--step-batch` is 16 by default (c533a09). Slots
+  that K14 samples and slots that the host samples can share one (37f8d42). `serve` picks K by what a draft costs and
+  how often it was right (`--k-policy auto`, 5d4feb6); the rule above is `--k-policy fixed`. A prefill pass can hold
+  rows of several prompts (3959f9b). [ARCHITECTURE.md](ARCHITECTURE.md) §7.3 describes the tick as it is now.
 
 The aggregate rate with distinct prompts grew in this order (`sparkplug serve`, T = 0, 128 tokens a stream,
 decode tok/s, runs at different host loads):
@@ -796,8 +804,9 @@ together for 23.6 ms of the step, the mixer's alone for 10.0 and the experts' al
 6. **Speed that is left.** A c1 step takes 18.0 ms and a c8 step 35.9; what they move takes 16.3 and 30.9 ms at
    233 GB/s `[ESTIMATE]` (§13, §14). So faster kernels have little left to give, and only fewer bytes a token help.
    For one stream that means more tokens a step, from drafts that cost nothing: windows of up to eight rows take them
-   (§12), and `--host-drafter hybrid` supplies them, but nobody has timed that on the device. For sixteen streams it means
-   one program instead of two, so that the weights stream once. Smaller things that were seen and not built: K09 could
+   (§12), and `--drafter hybrid` supplies them, but nobody has timed that on the device. For sixteen streams it means
+   one program instead of two, so that the weights stream once (built since, c533a09). Smaller things that were seen
+   and not built: K09 could
    store its full states less often, about 1% of a c8 step `[ESTIMATE]`; the 16 launches of `k_sample_verify` in a c8
    step, 0.06 ms in all, could be fewer.
 
@@ -805,7 +814,7 @@ together for 23.6 ms of the step, the mixer's alone for 10.0 and the experts' al
 
 A window now has up to eight rows, one token and K = 7 drafts, which is what a control block holds
 (`window_ids`, `emit_ids`, `cand_count`). `--mtp-k` takes 0 … 7 and sizes the state ring with it (K + 2
-entries). A step program still has at most 24 rows. What changed in the kernels is in
+entries). A step program still has at most 24 rows (32 since c533a09). What changed in the kernels is in
 [CUDA_KERNELS.md](CUDA_KERNELS.md) under K03, K09, K12 and K13.
 
 **The tokens stay those of K = 0.** `bench --suite exactness` with the full head, 32 prompts × 256 tokens at
@@ -835,7 +844,7 @@ for each K, host load 3.3–4.0:
 A row costs about 2.3 ms of the step, the pass that drafts it included, and the drafter's third and later
 drafts are seldom kept. So the default stays at 2. Longer windows pay when the drafts cost nothing and most
 of them are right, as when a text copies its context. A drafter that looks the context up came later
-(`--host-drafter`, [V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.4) and was not measured here.
+(`--drafter hybrid`, [V2_SPEC_TREE.md](V2_SPEC_TREE.md) §7.4) and was not measured here.
 
 **Nothing else moved.** eb5799b against this change, runs in turn. c1 is the G-D1 protocol with 3 warm passes
 (tok/s including TTFT). The others are decode tok/s through the server on eight different prompts, 128 tokens
@@ -966,7 +975,7 @@ Through the server, together with the head screen's change, in turn with 7a314ff
 has no norm before it and no wait, and could not show the difference.
 
 **In a batch the experts start earlier** (K03, K05, K09; [CUDA_KERNELS.md](CUDA_KERNELS.md) K05). An SM offers its
-blocks 65,536 registers, 2,048 threads and 100 KB of shared memory in all, and a block of the mixer's
+blocks 65,536 registers, 1,536 threads and 100 KB of shared memory in all, and a block of the mixer's
 in-projection takes nearly all of the registers. With one on every SM the router's four short kernels, which lead
 to the experts, had to wait for blocks of the in-projection to end. The in-projection now leaves 12 SMs free, no
 other kernel is placed on them early only to wait there, and the router's chain has one node less. Three rounds in
@@ -1035,5 +1044,5 @@ calm host (load 1.7–3.0). The first five rows are medians, those of prod-bench
 
 At c1 the gain is small, because a step was already close to what its bytes take. The rows with one prompt in every
 stream show how much the expert kernel saves when all streams choose the same experts, and not what a mixed load gets
-(§10). What §12 is for, long windows from a drafter that costs nothing, does not show in this table: the drafter on
-`main` is the model's own.
+(§10). What §12 is for, long windows from a drafter that costs nothing, does not show in this table: the default
+drafter is the model's own.
