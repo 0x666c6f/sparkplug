@@ -18,8 +18,8 @@
 //!   file get its name ([`Staged`]).
 //!
 //! The engine needs nothing new to open the result: the tensors it binds for the MTP block are
-//! where it looks for them, and it does not look for the two new roles (ADR-013 §11 for what the
-//! device side has to add to use them). For a plain drafter, the graft writes the payload that
+//! where it looks for them, and so are the two new roles, which its hybrid program reads at the
+//! MTP layer and takes only together (`TapPlan` in `sparkplug-models`). For a plain drafter, the graft writes the payload that
 //! converting the checkpoint with the drafter's MTP tensors writes: every section digest is the
 //! same (`tests/graft.rs`).
 use std::fs::File;

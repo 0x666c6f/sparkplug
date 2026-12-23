@@ -2,7 +2,7 @@
 //! and how many more than with the first (ADR-013 §2.7).
 //!
 //! ```text
-//! cargo run --release -p sparkplug-eagle3 --example replay -- stock.splug eagle3.splug
+//! cargo run --release -p sparkplug-eagle3 --example replay -- plain.splug eagle3.splug
 //!   --shard FILE [--shard FILE]... [--k 3] [--prompt N] [--ranks FILE]
 //! ```
 //!
@@ -30,7 +30,7 @@ use sparkplug_eagle3::splug::taps;
 use sparkplug_eagle3::{load, replay, walk, walk_priced, DrafterWeights, Estimate, Replay, TapShardReader, Walk};
 use sparkplug_format::{MlockPolicy, MmapStore, OpenOptions, ResidencyPolicy};
 
-const USAGE: &str = "usage: replay <stock.splug> [<eagle3.splug>]... --shard FILE [--shard FILE]... [--k 1..7] [--prompt N] [--ranks FILE]";
+const USAGE: &str = "usage: replay <plain.splug> [<eagle3.splug>]... --shard FILE [--shard FILE]... [--k 1..7] [--prompt N] [--ranks FILE]";
 /// The most drafts that a window of the engine holds, and as many as it makes unless told otherwise.
 const MOST: usize = 7;
 const DEFAULT: usize = 2;
