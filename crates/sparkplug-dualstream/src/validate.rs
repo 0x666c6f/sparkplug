@@ -14,13 +14,21 @@ pub use sparkplug_core::backend::lanes::validate::{validate, HazardKind, Report,
 
 use std::fmt;
 
-use crate::ir::{EventId, NodeId, Op, Program, Range, StreamId};
+use crate::ir::{EventId, Node, NodeId, Op, Program, Range, StreamId};
+
+/// The most streams, events and ops that a program may have. The validator keeps a place for each stream and each event,
+/// whether an op names it or not, and a bit for every two ops, which is 8 MiB for as many ops as this. A trunk of 28 blocks
+/// has some 530.
+pub const MOST: usize = 1 << 13;
 
 /// What is wrong with the form of a program.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Malformed {
     /// It has no stream, so no origin either: [`Program::default`], where [`Program::new`] was meant.
     NoOrigin,
+    /// It has more than [`MOST`] streams, events or ops. The first two are only counts, and the validator would ask for memory
+    /// for whatever they say.
+    TooMany { what: &'static str, is: usize },
     /// An op is on a stream that the program does not have.
     NoStream { op: usize, stream: StreamId },
     /// An op records or waits for an event that the program does not have.
@@ -45,6 +53,7 @@ impl fmt::Display for Malformed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Malformed::NoOrigin => f.write_str("the program has no stream"),
+            Malformed::TooMany { what, is } => write!(f, "the program has {is} {what}, and {MOST} is the most"),
             Malformed::NoStream { op, stream } => write!(f, "op {op} is on stream {stream}, which the program does not have"),
             Malformed::NoEvent { op, event } => write!(f, "op {op} names event {event}, which the program does not have"),
             Malformed::NoNode { op, node } => write!(f, "op {op} launches node {node}, which the program does not have"),
@@ -59,12 +68,17 @@ impl fmt::Display for Malformed {
 
 impl std::error::Error for Malformed {}
 
-/// Whether [`validate`] can judge `p`: every index names something, every node is launched once, every range has
-/// bytes and lies in its resource, and every time is one. The first thing that is wrong, in the order of the ops
-/// and then of the nodes.
+/// Whether [`validate`] can judge `p`: there are no more streams, events and ops than it has room for, every index names
+/// something, every node is launched once, every range has bytes and lies in its resource, and every time is one. The first
+/// thing that is wrong, in the order of the counts, the ops and then the nodes.
 pub fn well_formed(p: &Program) -> Result<(), Malformed> {
     if p.streams == 0 {
         return Err(Malformed::NoOrigin);
+    }
+    for (what, is) in [("streams", p.streams), ("events", p.events), ("ops", p.ops.len())] {
+        if is > MOST {
+            return Err(Malformed::TooMany { what, is });
+        }
     }
     let mut launched = vec![false; p.nodes.len()];
     for (op, &(stream, what)) in p.ops.iter().enumerate() {
@@ -141,10 +155,11 @@ pub fn check(p: &Program) -> Result<Report, Rejected> {
     Err(Rejected::Unsafe(r.violations.iter().map(|v| v.explain(p)).collect()))
 }
 
-/// A time model for a validated program `[ESTIMATE]`: each launch takes its `us` alone; launches
-/// on different streams overlap, but device memory is one resource, so the program cannot beat
-/// its bytes ÷ bandwidth. Cross-stream event edges cost `edge_us` each; a PDL launch after a
-/// cross-stream wait loses `pdl_us` of overlap with its predecessor.
+/// A time model for a validated program `[ESTIMATE]`: each launch takes its `us` alone, or what its
+/// bytes take at full bandwidth if that is longer; launches on different streams overlap, but device
+/// memory is one resource, so the program cannot beat its bytes ÷ bandwidth. Cross-stream event edges
+/// cost `edge_us` each; a PDL launch after a cross-stream wait loses `pdl_us` of overlap with its
+/// predecessor.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TimeModel {
     /// Above zero. Infinite leaves the times of the launches and the edges.
@@ -166,11 +181,16 @@ impl TimeModel {
     pub(crate) fn bytes_per_us(&self) -> f64 {
         self.gb_s * 1e3
     }
+
+    /// How long `n` takes when no other launch runs.
+    pub(crate) fn alone(&self, n: &Node) -> f64 {
+        n.us.max(n.bytes as f64 / self.bytes_per_us())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Estimate {
-    /// Σ us: the program on one stream.
+    /// The launches one after the other: the program on one stream.
     pub serial_us: f64,
     /// Longest path through stream order and event edges.
     pub critical_us: f64,
@@ -197,6 +217,7 @@ pub fn try_estimate(p: &Program, m: &TimeModel) -> Result<Estimate, Rejected> {
     let mut last_on: Vec<Option<usize>> = vec![None; p.streams];
     let mut recorded: Vec<Option<(StreamId, usize)>> = vec![None; p.events];
     let mut cross_pending = vec![false; p.streams];
+    let mut serial_us = 0.0;
     for (i, &(s, op)) in p.ops.iter().enumerate() {
         let start = last_on[s].map_or(0.0, |j| finish[j]);
         finish[i] = match op {
@@ -215,14 +236,16 @@ pub fn try_estimate(p: &Program, m: &TimeModel) -> Result<Estimate, Rejected> {
             Op::Launch(nd) => {
                 let lost = if p.nodes[nd].pdl && cross_pending[s] { m.pdl_us } else { 0.0 };
                 cross_pending[s] = false;
-                start + p.nodes[nd].us + lost
+                let alone = m.alone(&p.nodes[nd]);
+                serial_us += alone;
+                start + alone + lost
             }
         };
         last_on[s] = Some(i);
     }
-    let serial_us: f64 = p.nodes.iter().map(|x| x.us).sum();
     let critical_us = finish.iter().cloned().fold(0.0, f64::max);
-    let floor_us = p.nodes.iter().map(|x| x.bytes as f64).sum::<f64>() / m.bytes_per_us();
+    // Not `sum`, which makes −0 of nothing.
+    let floor_us = p.nodes.iter().fold(0.0, |sum, x| sum + x.bytes as f64) / m.bytes_per_us();
     let us = critical_us.max(floor_us);
     if !(serial_us + us).is_finite() {
         return Err(Rejected::Model(*m));
@@ -344,6 +367,63 @@ mod tests {
         p.nodes[reader].reads[0] = Range { res: x, start: 32, end: 32 };
         assert!(!validate(&p).ok());
         assert!(matches!(well_formed(&p), Err(Malformed::BadRange { .. })));
+    }
+
+    /// Two of the counts are numbers that anyone can write down. The validator panicked over them, or asked for all the memory there is.
+    #[test]
+    fn a_count_that_no_program_has_is_refused_before_there_is_a_place_for_each() {
+        let refused = |p: &Program, what, is| {
+            let why = Malformed::TooMany { what, is };
+            assert_eq!(well_formed(p), Err(why));
+            assert_eq!(why.to_string(), format!("the program has {is} {what}, and 8192 is the most"));
+            let why = Rejected::Malformed(why);
+            assert_eq!(check(p), Err(why.clone()));
+            assert_eq!(try_estimate(p, &PLAIN), Err(why.clone()));
+            assert_eq!(crate::schedule(p, &PLAIN), Err(why.clone()));
+            assert_eq!(crate::sources(p), Err(why));
+        };
+        for is in [MOST + 1, 1 << 40, usize::MAX] {
+            refused(&Program { streams: is, ..fork() }, "streams", is);
+            refused(&Program { events: is, ..fork() }, "events", is);
+        }
+        // As many as there may be, of streams and events that no op names and of ops.
+        let mut p = Program { streams: MOST, events: MOST, ..fork() };
+        (p.ops.len()..MOST).for_each(|_| p.record(ORIGIN, 0));
+        assert!(check(&p).is_ok_and(|r| r.cross_edges == 2));
+        assert_eq!(crate::schedule(&p, &PLAIN).unwrap().lanes.len(), MOST);
+        assert_eq!(estimate(&p, &PLAIN), estimate(&fork(), &PLAIN));
+        p.record(ORIGIN, 0);
+        refused(&p, "ops", MOST + 1);
+    }
+
+    /// The schedule had such a launch take as long as its bytes do, and the estimate as long as it says: 100 µs here, for a
+    /// program that takes 200.
+    #[test]
+    fn a_launch_takes_no_less_than_its_bytes_do() {
+        let mut p = Program::new();
+        p.launch(ORIGIN, Node::new("computes", "K05").cost(0, 100.0));
+        // 100 µs at 233 GB/s.
+        p.launch(ORIGIN, Node::new("streams", "K03").cost(23_300_000, 1.0));
+        let e = estimate(&p, &PLAIN);
+        assert_eq!((e.serial_us, e.critical_us, e.floor_us, e.us), (200.0, 200.0, 100.0, 200.0));
+        assert_eq!(crate::schedule(&p, &PLAIN).unwrap().us, 200.0);
+    }
+
+    #[test]
+    fn a_program_without_launches_takes_the_time_of_its_edges() {
+        let m = TimeModel { edge_us: 2.75, ..PLAIN };
+        let mut p = Program::new();
+        // In words, where a 0 below zero shows.
+        assert_eq!(format!("{:?}", estimate(&p, &m)), "Estimate { serial_us: 0.0, critical_us: 0.0, floor_us: 0.0, us: 0.0 }");
+        assert_eq!(crate::schedule(&p, &m), Ok(crate::Schedule { spans: vec![], lanes: vec![crate::Lane::default()], us: 0.0 }));
+        assert_eq!(crate::sources(&p), Ok(vec![]));
+        let side = p.stream();
+        p.edge(ORIGIN, side);
+        p.edge(side, ORIGIN);
+        let e = estimate(&p, &m);
+        assert_eq!((e.serial_us, e.critical_us, e.floor_us, e.us), (0.0, 5.5, 0.0, 5.5));
+        let s = crate::schedule(&p, &m).unwrap();
+        assert_eq!((s.us, s.lanes[ORIGIN].wait_us, s.lanes[side].wait_us), (5.5, 5.5, 2.75));
     }
 
     #[test]
