@@ -160,7 +160,7 @@ fn a_listening_rank_and_a_dialing_rank_measure_together() {
     let (ours, theirs) = (rows(&leader), rows(&follower));
     let patterns = |rows: &[String]| rows.iter().map(|r| format!("{} {}", field(r, "pattern"), field(r, "bytes"))).collect::<Vec<_>>();
     assert_eq!(patterns(&ours), ["\"pingpong\" 4", "\"pingpong\" 9216", "\"allreduce\" 4", "\"allreduce\" 9216"]);
-    // Rank 1 only echoes in ping-pong: it times its all-reduce calls and nothing else.
+    // Rank 1 only echoes in ping-pong. Of the all-reduce both ranks have the samples: the mean of their two calls.
     assert_eq!(patterns(&theirs), ["\"allreduce\" 4", "\"allreduce\" 9216"]);
 }
 

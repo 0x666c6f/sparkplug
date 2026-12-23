@@ -367,7 +367,7 @@ asked for. --peer-pin and --peer-rail are for the rank that this command starts.
         }
         println!("pins: {}; timeout {} ms", pins_text(args), args.timeout.as_millis());
         println!("load average at start: {} ({cpus} CPUs)", load.split_whitespace().take(3).collect::<Vec<_>>().join(" "));
-        println!("every exchange is checked bit for bit; µs per exchange (pingpong: half the round trip); Gb/s: payload of one direction at p50\n");
+        println!("every exchange is checked bit for bit; µs per exchange (pingpong: half the round trip; allreduce: the mean of the two ranks' calls); Gb/s: payload of one direction at p50\n");
         println!(
             "{:<10} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>8}",
             "pattern", "bytes", "iters", "min", "p50", "p90", "p99", "p99.9", "max", "mean", "Gb/s"
@@ -770,7 +770,10 @@ asked for. --peer-pin and --peer-rail are for the rank that this command starts.
             }
             (Network::Tcp | Network::Rdma, Role::Connect(addr)) => {
                 let rail = rail_text(adapter);
-                print_preamble(&args, &format!("{network}, rank 1 dialing {addr}{rail} (rows: this rank's samples; pingpong has none here)"));
+                print_preamble(
+                    &args,
+                    &format!("{network}, rank 1 dialing {addr}{rail} (rows: the all-reduce, as on rank 0; the samples of pingpong are there)"),
+                );
                 run_rank(&args, adapter, End::Follower(addr), &mut || None)
             }
         };
