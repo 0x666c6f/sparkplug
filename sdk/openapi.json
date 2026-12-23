@@ -6155,7 +6155,7 @@
                   }
                 },
                 "additionalProperties": true,
-                "description": "Accepted, without effect."
+                "description": "`user_id` must be a string: the group whose requests share one allowance in the cache, as `prompt_cache_key`."
               },
               "min_p": {
                 "$ref": "#/components/schemas/GenerationOptions/properties/min_p"
@@ -6183,6 +6183,15 @@
               },
               "x_cache": {
                 "$ref": "#/components/schemas/GenerationOptions/properties/x_cache"
+              },
+              "prompt_cache_key": {
+                "$ref": "#/components/schemas/GenerationOptions/properties/prompt_cache_key"
+              },
+              "x_cache_ttl_s": {
+                "$ref": "#/components/schemas/GenerationOptions/properties/x_cache_ttl_s"
+              },
+              "x_cache_priority": {
+                "$ref": "#/components/schemas/GenerationOptions/properties/x_cache_priority"
               }
             }
           }

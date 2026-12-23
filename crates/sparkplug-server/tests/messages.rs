@@ -1382,6 +1382,9 @@ async fn a_mark_reaches_the_engine_as_a_lifetime() {
         let (status, _, text) = call(&rig.app, sent(PATH, headers, &message(large.clone()))).await;
         assert_eq!((status, rig.source.last().retention.ttl), (StatusCode::OK, ttl), "{text}");
     }
+    // The header counts by its name: one sent empty still names a sub-agent.
+    let (status, _, text) = call(&rig.app, sent(PATH, &[VERSION, (SUB_AGENT.0, "")], &message(block(five.clone())))).await;
+    assert_eq!((status, rig.source.last().retention), (StatusCode::OK, none), "{text}");
     // A count is that of the prompt, whatever is marked and whoever asks, and the engine hears nothing of it.
     let before = rig.source.requests.lock().unwrap().len();
     let mut counts = vec![];
