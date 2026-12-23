@@ -363,6 +363,10 @@ fn alternatives_do_not_multiply_without_end() {
     // Thousands of alternatives for objects of thousands of names.
     let names = |prefix: &str| list(5000, |i| format!(r#""{prefix}{i}": {{}}"#));
     too_complex(format!(r#"{{"anyOf": [{{"properties": {{{}}}}}, {}]}}"#, names("n"), list(2000, |i| format!(r#"{{"required": ["r{i}"]}}"#))));
+    // Types that each cut thousands of ranges of numbers in a way of their own.
+    let ranges = list(1000, |i| format!(r#"{{"minimum": {i}.25, "maximum": {i}.5}}"#));
+    let of_ranges = |i: usize| format!(r##"{{"type": "object", "properties": {{"v": {{"$ref": "#/definitions/ranges", "minimum": {i}}}}}}}"##);
+    too_complex(format!(r#"{{"anyOf": [{}], "definitions": {{"ranges": {{"type": "number", "anyOf": [{ranges}]}}}}}}"#, list(10, of_ranges)));
     // A long name is part of all the pointers below it.
     too_complex(format!(r#"{{"properties": {{"{}": {{"properties": {{{}}}}}}}}}"#, "x".repeat(20_000), names("n")));
 }
@@ -465,6 +469,9 @@ fn what_is_only_large_is_compiled() {
     let properties = list(5000, |i| format!(r#""n{i}": {{"minimum": {i}}}"#));
     let schema = format!(r#"{{"type": "object", "properties": {{{properties}}}, "required": [{}]}}"#, list(5000, |i| format!("\"n{i}\"")));
     compiles(schema, members(5000), members(4999));
+    // As many ranges of numbers as a node can have alternatives.
+    let ranges = list(5000, |i| format!(r#"{{"minimum": {i}.25, "maximum": {i}.5}}"#));
+    compiles(format!(r#"{{"type": "number", "anyOf": [{ranges}]}}"#), few("4999.3"), few("4999.51"));
     // Many types told apart by one member. Comparing each with each would take too long.
     let tagged = |i: usize| format!(r#"{{"type": "object", "properties": {{"kind": {{"const": "k{i}"}}, "v": {{"const": {i}}}}}, "required": ["kind", "v"]}}"#);
     compiles(format!(r#"{{"oneOf": [{}]}}"#, list(3000, tagged)), few(r#"{"v":2999,"kind":"k2999"}"#), few(r#"{"v":2999,"kind":"k2998"}"#));
