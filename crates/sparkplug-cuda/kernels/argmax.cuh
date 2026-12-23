@@ -20,7 +20,7 @@ __device__ __forceinline__ Pick pick_none() { return Pick{-INFINITY, 0xFFFFFFFFu
 /* The fold of every thread's pick over the block; every thread of the block must call it (it
  * contains barriers) and every thread gets the result. On the non-NaN candidates pick_better is a
  * total order (value descending, id ascending), so the fold does not depend on which thread held
- * which candidate. `red` is shared scratch for 32 picks. */
+ * which candidate. `red` is shared scratch for a pick per warp of the block. */
 __device__ __forceinline__ Pick block_fold_pick(Pick best, Pick* red) {
   for (int o = 16; o > 0; o >>= 1) {
     Pick other;
@@ -40,8 +40,8 @@ __device__ __forceinline__ Pick block_fold_pick(Pick best, Pick* red) {
 __device__ __forceinline__ Pick pick_or_first(Pick all, Pick first) { return (isnan(first.v) || all.id == 0xFFFFFFFFu) ? first : all; }
 
 /* Block-wide greedy pick of `n` candidates, with its logit; every thread of the block must call it
- * (it contains barriers). `ids` == NULL means candidate i has id i. `red` is shared scratch for 32
- * picks. */
+ * (it contains barriers). `ids` == NULL means candidate i has id i. `red` is shared scratch for a
+ * pick per warp of the block. */
 __device__ __forceinline__ Pick block_pick(const float* logits, const uint32_t* ids, uint32_t n, Pick* red) {
   Pick best = pick_none();
   for (uint32_t i = threadIdx.x; i < n; i += blockDim.x) {

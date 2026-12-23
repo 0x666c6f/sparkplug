@@ -151,7 +151,7 @@
       "k_sample_weights": {"registers": 24, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 0, "dynamic_smem": null}
     },
     "l1_draft_screen.cu": {
-      "k_pick": {"registers": 30, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 256, "dynamic_smem": 0},
+      "k_pick": {"registers": 30, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 48, "dynamic_smem": 0},
       "k_q2_screen<1>": {"registers": 64, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 128, "dynamic_smem": 12288},
       "k_q2_screen<2>": {"registers": 63, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 256, "dynamic_smem": 24576},
       "k_q2_screen<3>": {"registers": 64, "stack": 0, "spill_stores": 0, "spill_loads": 0, "static_smem": 384, "dynamic_smem": 49152},

@@ -314,22 +314,25 @@ struct PickP {
   uint32_t entry_rows, draft_index;
 };
 
+/* Where the top probability of the draft at `out` goes, or NULL. Only the MTP caller supplies a window
+ * index: `out` is that entry of window_ids then, and the fault reporting pointer stays null. To be called
+ * where the value is written: held through the pick, the pointer would cost two registers. */
+__device__ __forceinline__ float* confidence_of(uint32_t* out, uint32_t draft_index) {
+  if (!draft_index) return nullptr;
+  SpkStepCtl* window = (SpkStepCtl*)((uintptr_t)out - offsetof(SpkStepCtl, window_ids) - sizeof(uint32_t) * draft_index);
+  return window->flags_in & SPK_CTL_IN_DRAFT_CONFIDENCE ? &window->draft_confidence[draft_index - 1u] : nullptr;
+}
+
 __global__ void __launch_bounds__(kPickThreads) k_pick(PickP p) {
-  __shared__ Pick red[32];
+  __shared__ Pick red[kPickThreads / 32];
   const uint32_t m = blockIdx.x, tid = threadIdx.x;
   const uint32_t n = *row_at(p.count, p.count_stride, m);
   uint32_t* out = row_at(p.out, p.out_stride, m);
   SpkStepCtl* ctl = p.ctl ? row_at(p.ctl, p.ctl_stride, m / p.entry_rows) : nullptr;
-  // Only the MTP caller supplies a window index. Its fault reporting pointer stays null.
-  float* confidence = nullptr;
-  if (p.draft_index) {
-    SpkStepCtl* window = (SpkStepCtl*)((uintptr_t)out - offsetof(SpkStepCtl, window_ids) - sizeof(uint32_t) * p.draft_index);
-    if (window->flags_in & SPK_CTL_IN_DRAFT_CONFIDENCE) confidence = &window->draft_confidence[p.draft_index - 1u];
-  }
   if (n == 0u) {
     if (tid == 0) {
       *out = SPK_NO_DRAFT;
-      if (confidence) *confidence = 0.0f;
+      if (float* confidence = confidence_of(out, p.draft_index)) *confidence = 0.0f;
       if (ctl) atomicOr(&ctl->flags_out, (uint32_t)SPK_CTL_NUMERIC_FAULT);
     }
     return;
@@ -337,9 +340,10 @@ __global__ void __launch_bounds__(kPickThreads) k_pick(PickP p) {
   const float* l = row_at(p.logits, p.cand_stride, m);
   uint32_t bad = 0;
   for (uint32_t i = tid; i < n; i += blockDim.x) bad |= (uint32_t)!isfinite(l[i]);
+  if (bad && ctl) atomicOr(&ctl->flags_out, (uint32_t)SPK_CTL_NUMERIC_FAULT);
   const Pick best = block_pick(l, row_at(p.ids, p.cand_stride, m), n, red);
   if (tid == 0) *out = p.shortlist ? p.shortlist[best.id] : best.id;
-  if (bad && ctl) atomicOr(&ctl->flags_out, (uint32_t)SPK_CTL_NUMERIC_FAULT);
+  float* confidence = confidence_of(out, p.draft_index);
   if (!confidence) return;
 
   // Max-shifted softmax. The winner contributes exactly one, even for extreme logits.
