@@ -1392,7 +1392,9 @@ def main(argv: list[str] | None = None) -> int:
     args = arguments(argv)
     if args.plan:
         settings = model_settings.named("nemochonk-nano" if args.profile == "auto" else args.profile)
-        wanted = {"served", *(AXES[name].arm for name in args.compare if settings.comparisons[name] is True)}
+        # As `choose`, as far as it needs no server: one stream at a time is the arm `alone` already.
+        asked = [name for name in args.compare if not (name == "streams" and args.streams == 1)]
+        wanted = {"served", *(AXES[name].arm for name in asked if settings.comparisons[name] is True)}
         arms = [arm for name, arm in ARMS.items() if name in wanted]
         kit.say(plan(Questions(args, settings), arms, args.streams, args.gsm8k_items if args.gsm8k else 0))
         return kit.OK
