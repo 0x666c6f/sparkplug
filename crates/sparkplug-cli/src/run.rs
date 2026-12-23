@@ -10,6 +10,7 @@ use sparkplug_core::ids::TokenId;
 use sparkplug_core::tokenizer::{StreamDecoder, Tokenizer};
 use sparkplug_core::{EngineError, SamplingParams};
 
+use crate::chat_format::specials;
 use crate::cli::{ReasoningEffort, RunArgs};
 use crate::fail::{message_of, print, say, Fail, Result, DEVICE_FAULT, IO, OK};
 use crate::model::{self, next_event, Loaded, PoolArgs};
@@ -152,7 +153,8 @@ impl Answer {
 fn answer(m: &Loaded, a: &RunArgs, text: &str) -> Result<()> {
     let t: &dyn Tokenizer = &m.tokenizer;
     let prompt = if a.raw { crate::chat::raw(t, text) } else { crate::chat::render(t, a.system.as_deref(), text, effort(a)) };
-    let req = GenerateRequest { sampling: sampling(a, 0), ..GenerateRequest::greedy(prompt, a.max_tokens.unwrap_or(512)) };
+    let stop_token_ids = specials(m.engine.info().eos, m.artifact(), t).ends.into_iter().collect();
+    let req = GenerateRequest { sampling: sampling(a, 0), stop_token_ids, ..GenerateRequest::greedy(prompt, a.max_tokens.unwrap_or(512)) };
     let submitted = Instant::now();
     let mut g = m.engine.submit(req)?;
     let answer = Answer::follow(submitted, || g.next_blocking(), t.decode_stream(), |text| if a.json { Ok(()) } else { print(text) })?;

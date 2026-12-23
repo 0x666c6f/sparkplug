@@ -10,7 +10,7 @@
 use std::io::{BufRead, IsTerminal, Write};
 use std::time::Instant;
 
-use sparkplug_core::engine::{Event, FinishReason, GenerateRequest, ModelInfo};
+use sparkplug_core::engine::{Event, FinishReason, GenerateRequest};
 use sparkplug_core::error::Rejected;
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::tokenizer::Tokenizer;
@@ -19,6 +19,7 @@ use sparkplug_server::prompt::{Specials, Start};
 use tokio::signal::unix::{signal, Signal, SignalKind};
 use tokio::sync::mpsc;
 
+use crate::chat_format::specials;
 use crate::cli::RunArgs;
 use crate::fail::{print, say, Fail, Result, IO, UNCLASSIFIED, USAGE};
 use crate::model::{self, next_event, Loaded, PoolArgs};
@@ -206,8 +207,8 @@ struct Conversation<'a> {
 }
 
 impl<'a> Conversation<'a> {
-    fn new(t: &'a dyn Tokenizer, info: &ModelInfo, a: &'a RunArgs) -> Conversation<'a> {
-        Conversation { t, system: a.system.as_deref(), effort: effort(a), sp: Specials::of(t, &[info.eos]), ids: vec![] }
+    fn new(t: &'a dyn Tokenizer, sp: Specials, a: &'a RunArgs) -> Conversation<'a> {
+        Conversation { t, system: a.system.as_deref(), effort: effort(a), sp, ids: vec![] }
     }
 
     /// Adds a message of the user: `ids` is then the prompt of its answer.
@@ -305,7 +306,7 @@ pub fn run(a: &RunArgs, first: Option<String>, colour: bool) -> Result<u8> {
 async fn chat(m: &Loaded, a: &RunArgs, first: Option<String>, colour: bool) -> Result<()> {
     let info = m.engine.info();
     let mut input = Input::open()?;
-    let mut talk = Conversation::new(&m.tokenizer, info, a);
+    let mut talk = Conversation::new(&m.tokenizer, specials(info.eos, m.artifact(), &m.tokenizer), a);
     let mut screen = Screen { colour, terminal: std::io::stdout().is_terminal(), at: To::Answer };
     let mut first = first.filter(|text| !text.trim().is_empty());
     let mut answers = 0;
