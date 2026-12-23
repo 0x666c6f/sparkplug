@@ -15,6 +15,7 @@ the report says how small a loss it would have found in 80 % of runs.
 
     paired_eval.py --out-dir results/before                                  # before a change to the engine
     paired_eval.py --out-dir results/after --before results/before --gate    # after it
+    paired_eval.py --out-dir results/after --before results/before --resume  # goes on with a run that was cut off
     paired_eval.py --plan                                                    # what that asks for, without a server
 """
 
@@ -23,6 +24,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -31,9 +33,14 @@ import tempfile
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # Windows has no such locks.
+    fcntl = None
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import evalkit as kit  # noqa: E402
@@ -45,6 +52,8 @@ MUST_SEE = 5.0
 """A run that would miss a loss of so many points passes nothing. G-Q1 sees about as much with its 300 questions."""
 GIVE_UP = 16
 """After so many failures in a row the server is taken for dead."""
+COUNT_EVERY = 5.0
+"""After so many seconds the server's counters are read and saved once more, for the case that the run is cut off."""
 CACHED = 0.9
 """The share of the prompts that has to come from the cache before a run says something about it."""
 ANSWER_TOKENS = 305
@@ -137,6 +146,15 @@ class Questions:
             "reasoning_effort": self.effort, "max_tokens": {suite: settings.suites[suite] for suite in asked},
             "extra_body": args.extra_body, "questions": suites.fingerprint(self.items),
         }
+        try:
+            kit.encode({**self.sampling, **args.extra_body})
+            clean(args.extra_body)
+        except (RecursionError, ValueError) as e:
+            raise kit.UsageError(f"--extra-body or the sampling has a value that no request can carry: {e}") from None
+
+    def of(self, arm: Arm) -> list[suites.Item]:
+        """What an arm asks. A constraint applies to some of the suites only."""
+        return [item for item in self.items if not arm.held or item.suite in suites.CONSTRAINED]
 
     def body(self, item: suites.Item, arm: Arm) -> dict:
         body = {
@@ -148,72 +166,264 @@ class Questions:
         return body
 
 
-# --- Asking -------------------------------------------------------------------------------------
+# --- What a server says -------------------------------------------------------------------------
+
+KINDS = {dict: "an object", list: "a list", str: "a text"}
+DEEPEST = 100
+"""No reply that means something is nested deeper. Python's own limit depends on its version and on who is asking."""
+TOO_DEEP = "it is nested too deeply to be read"
 
 
-def ask(target: kit.Target, questions: Questions, arm: Arm, item: suites.Item) -> tuple[dict, dict]:
-    """One question: its row for the report, and the message that answered it."""
-    row = {"id": item.id, "kind": item.kind, "digest": item.digest, "right": False}
-    body = target.body(**questions.body(item, arm))
-    refusals = 0
-    try:
-        if arm.primed:
-            reply, refusals = target.client.post_patiently(kit.CHAT, {**body, "max_tokens": 1})
-            if reply.status != 200:
-                return {**row, "refusals": refusals, "error": reply.describe()}, {}
-        reply, more = target.client.post_patiently(kit.CHAT, body)
-        refusals += more
-        if reply.status != 200:
-            return {**row, "refusals": refusals, "error": reply.describe()}, {}
-        message, finish, usage = parts_of(reply)
-    except kit.RunFailed as e:
-        return {**row, "refusals": refusals, "error": str(e)}, {}
-    verdict = suites.judge(item, message, finish, questions.settings.markers)
-    row.update(right=verdict.right, reason=verdict.reason, detail=verdict.detail, finish_reason=finish, **usage)
-    row.update(text=text_of(message), seconds=round(reply.seconds, 3), refusals=refusals)
-    if arm.held and finish != "length":
-        row["broken"] = suites.nonconforming(item, message)
-    return row, message
+class Malformed(kit.RunFailed):
+    """A reply with HTTP 200 that is no chat completion. The server is there, so it costs a question and not the run."""
+
+
+def clean(value, depth: int = 0):
+    """The value as JSON and UTF-8 can have it: null for NaN and the infinities, and half a surrogate pair spelled out.
+
+    Python reads both from a reply. Written down as they are, the one makes a file that other programs refuse, and the
+    other makes none at all.
+    """
+    if depth > DEEPEST:
+        raise RecursionError(TOO_DEEP)
+    if isinstance(value, dict):
+        return {clean(name): clean(inner, depth + 1) for name, inner in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [clean(inner, depth + 1) for inner in value]
+    if isinstance(value, str):
+        return value.encode("utf-8", "backslashreplace").decode()
+    return None if isinstance(value, float) and not math.isfinite(value) else value
+
+
+def expect(value, kind: type, path: str):
+    """The value, if it is what the API says it is."""
+    if not isinstance(value, kind):
+        raise Malformed(f"`{path}` is {suites.show(value)}, not {KINDS[kind]}")
+    return value
+
+
+def member(whole: dict, name: str, kind: type, path: str = "", needed: bool = True):
+    """What a part of a reply has under a name. What is not needed may be missing or null."""
+    if needed and name not in whole:
+        raise Malformed(f"`{path}{name}` is missing")
+    if not needed and whole.get(name) is None:
+        return None
+    return expect(whole[name], kind, path + name)
+
+
+def tally(whole: dict, name: str, path: str = "") -> int | None:
+    """A number of things that were counted, or ``None`` if the server does not say it."""
+    value = whole.get(name)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < 2**53 or value % 1:
+        raise Malformed(f"`{path}{name}` is {suites.show(value)}, not a count")
+    return int(value)
+
+
+def unpack(answer) -> tuple[dict, str | None, dict]:
+    """A completion's message, why it ended, and its tokens. ``Malformed`` names the first thing that is not as the API
+    has it."""
+    if not isinstance(answer, dict):
+        raise Malformed(f"it is {suites.show(answer)}, not an object")
+    choices = member(answer, "choices", list)
+    if not choices:
+        raise Malformed("`choices` is empty")
+    choice = expect(choices[0], dict, "choices[0]")
+    message = member(choice, "message", dict, "choices[0].")
+    for name in ("content", "reasoning_content", "reasoning"):
+        member(message, name, str, "message.", needed=False)
+    for index, call in enumerate(member(message, "tool_calls", list, "message.", needed=False) or []):
+        path = f"message.tool_calls[{index}]"
+        function = member(expect(call, dict, path), "function", dict, f"{path}.")
+        for name in ("name", "arguments"):
+            member(function, name, str, f"{path}.function.")
+    finish = member(choice, "finish_reason", str, "choices[0].", needed=False)
+    usage = member(answer, "usage", dict, needed=False) or {}
+    details = member(usage, "prompt_tokens_details", dict, "usage.", needed=False) or {}
+    counts = {name: tally(usage, name, "usage.") for name in ("prompt_tokens", "completion_tokens")}
+    counts["cached_tokens"] = tally(details, "cached_tokens", "usage.prompt_tokens_details.")
+    return clean(message), clean(finish), counts
 
 
 def parts_of(reply: kit.Reply) -> tuple[dict, str | None, dict]:
-    """A completion's message, why it ended, and its tokens."""
-    answer = reply.json()
+    """``unpack`` for a reply as it came."""
     try:
-        choice, usage = answer["choices"][0], answer.get("usage") or {}
-        message = {**choice["message"]}
-        counts = {name: usage.get(name) for name in ("prompt_tokens", "completion_tokens")}
-        counts["cached_tokens"] = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
-        return message, choice.get("finish_reason"), counts
-    except (AttributeError, IndexError, KeyError, TypeError):
-        raise kit.RunFailed(f"the reply is not a chat completion: {kit.shorten(reply.body)}") from None
+        return unpack(reply.json())
+    except Malformed as e:
+        why = clean(str(e))
+    except RecursionError:
+        why = TOO_DEEP
+    except kit.RunFailed as e:
+        raise Malformed(str(e)) from None  # It is not even JSON.
+    raise Malformed(f"the reply is not a chat completion: {why}: {kit.shorten(reply.body)}")
+
+
+def complaint(reply: kit.Reply) -> str:
+    """What a reply with another status than 200 says."""
+    try:
+        return clean(reply.describe())
+    except RecursionError:
+        return f"HTTP {reply.status}: {TOO_DEEP}"
 
 
 def text_of(message: dict) -> str:
     """A name for everything the model wrote, without the ids that the server made up."""
-    calls = [call.get("function") for call in message.get("tool_calls") or []]
+    calls = [call["function"] for call in message.get("tool_calls") or []]
     written = [kit.reasoning_of(message), message.get("content") or "", calls]
     return hashlib.sha256(json.dumps(written, sort_keys=True).encode()).hexdigest()[:12]
 
 
-def run_arm(target: kit.Target, questions: Questions, arm: Arm, streams: int, sink, gsm8k: "Gsm8k | None") -> dict:
-    """Asks every question the one way. Rows go to ``sink`` as they come in."""
-    items = [item for item in questions.items if not arm.held or item.suite in suites.CONSTRAINED]
+STEPS = "sparkplug_batch_size_count"
+"""How many steps the engine has made. A mean over the steps of several sessions needs their number."""
+
+
+def counted(before: kit.Metrics | None, after: kit.Metrics | None) -> dict:
+    """What the server's own counters say of the time between two scrapes. If one of them cannot be, none is believed:
+    it is no number, or the server was started again in between and counts from zero."""
+    try:
+        found = kit.counted(before, after)
+        if "mean_batch" in found:
+            found["steps"] = after.total(STEPS) - (before.total(STEPS) or 0.0)
+    except (ArithmeticError, TypeError, ValueError):
+        return {}
+    numbers = [value for value in found.values() if isinstance(value, (int, float))]
+    return found if all(0 <= value < math.inf for value in numbers) else {}
+
+
+def together(parts: list[dict]) -> dict:
+    """What the server counted in an arm that took several sessions."""
+    out = {name: value for part in parts for name, value in part.items()}
+    for name in {"wall_s", "steps", "drafted", "cancelled"} & out.keys():
+        out[name] = sum(part.get(name, 0) for part in parts)
+    for name, weight in (("mean_batch", "steps"), ("acceptance", "drafted")):
+        known = [part for part in parts if name in part]
+        if whole := sum(part[weight] for part in known):
+            out[name] = sum(part[name] * part[weight] for part in known) / whole
+    if "modes" in out:
+        out["modes"] = sorted({str(mode) for part in parts for mode in part.get("modes", [])})
+    return out
+
+
+# --- Asking -------------------------------------------------------------------------------------
+
+
+def blank(item: suites.Item) -> dict:
+    """The row of a question that has no answer yet."""
+    return {"id": item.id, "kind": item.kind, "digest": item.digest, "right": False}
+
+
+def ask(target: kit.Target, questions: Questions, arm: Arm, item: suites.Item) -> tuple[dict, dict]:
+    """One question: its row for the report, and the message that answered it."""
+    body = target.body(**questions.body(item, arm))
+    refusals = 0
+
+    def failed(error: str, **more) -> tuple[dict, dict]:
+        return {**blank(item), "refusals": refusals, "error": clean(error), **more}, {}
+
+    try:
+        if arm.primed:
+            reply, refusals = target.client.post_patiently(kit.CHAT, {**body, "max_tokens": 1})
+            if reply.status != 200:
+                return failed(complaint(reply))
+        reply, more = target.client.post_patiently(kit.CHAT, body)
+        refusals += more
+        if reply.status != 200:
+            return failed(complaint(reply))
+        parts = parts_of(reply)
+        return score(questions, arm, item, parts, round(reply.seconds, 3), refusals), parts[0]
+    except Malformed as e:
+        return failed(str(e), malformed=True)
+    except kit.RunFailed as e:
+        return failed(str(e))
+    except Exception as e:  # noqa: BLE001 - whatever else is wrong with a reply costs one question, and not the run
+        return failed(f"nothing could be made of the reply: {type(e).__name__}: {e}")
+
+
+def score(
+    questions: Questions, arm: Arm, item: suites.Item, parts: tuple[dict, str | None, dict], seconds: float,
+    refusals: int,
+) -> dict:
+    """The row of a question that was answered."""
+    message, finish, usage = parts
+    verdict = verdict_on(item, message, finish, questions.settings.markers)
+    row = {
+        **blank(item), "right": verdict.right, "reason": verdict.reason, "detail": verdict.detail,
+        "finish_reason": finish, **usage, "text": text_of(message), "seconds": seconds, "refusals": refusals,
+    }
+    if arm.held and finish != "length":
+        row["broken"] = broken_in(item, message)
+    return row
+
+
+def verdict_on(item: suites.Item, message: dict, finish: str | None, markers: list[str]) -> suites.Verdict:
+    """``suites.judge``, also for a model that has lost its way and opens one bracket after the other. That is an
+    answer, and a wrong one."""
+    try:
+        return suites.judge(item, message, finish, markers)
+    except RecursionError:
+        if finish == "length":
+            return suites.Verdict("cut off", f"max_tokens ended the reply; {TOO_DEEP}")
+        return suites.Verdict("arguments are not JSON" if item.tools else "not JSON", TOO_DEEP)
+
+
+def broken_in(item: suites.Item, message: dict) -> str | None:
+    """``suites.nonconforming``, for such an answer too."""
+    try:
+        return suites.nonconforming(item, message)
+    except RecursionError:
+        return TOO_DEEP
+
+
+def reread(questions: Questions, arm: Arm, item: suites.Item, line: dict) -> tuple[dict, dict]:
+    """The same as ``ask`` from a line that an earlier session wrote. The reply is judged once more, so that one set of
+    rules holds for the whole run."""
+    if line["digest"] != item.digest:
+        raise ValueError(f"{item.id} was another question")
+    refusals = tally(line, "refusals") or 0
+    if line.get("malformed"):
+        error = member(line, "error", str)
+        return {**blank(item), "refusals": refusals, "error": error, "malformed": True}, {}
+    usage = {name: line[name] for name in ("prompt_tokens", "completion_tokens")}
+    usage["prompt_tokens_details"] = {"cached_tokens": line["cached_tokens"]}
+    choice = {"message": line["message"], "finish_reason": line["finish_reason"]}
+    parts = unpack({"choices": [choice], "usage": usage})
+    return score(questions, arm, item, parts, round(line["seconds"], 3), refusals), parts[0]
+
+
+def run_arm(
+    target: kit.Target, questions: Questions, arm: Arm, streams: int, journal: "Journal | None", gsm8k: "Gsm8k | None",
+) -> dict:
+    """Asks every question the one way. Rows go to ``journal`` as they come in. What it has from an earlier session is
+    not asked again."""
+    items = questions.of(arm)
     streams = 1 if arm.alone else streams
-    kit.log(f"{arm.name}: {arm.about}, {len(items)} questions, {streams} at a time")
-    before, started = target.metrics(), time.perf_counter()
-    rows, failed = {}, 0
+    rows = journal.answered(arm) if journal else {}
+    left = [item for item in items if item.id not in rows]
+    known = f", {len(rows)} of them answered before" if rows else ""
+    kit.log(f"{arm.name}: {arm.about}, {len(items)} questions{known}, {streams} at a time")
+    before, started, failed = target.metrics(), time.perf_counter(), 0
+    facts: dict = {}
+
+    def count() -> dict:
+        """What the server has counted in this arm by now. Once it is gone, what it said last holds."""
+        facts.update(counted(before, target.metrics()), wall_s=time.perf_counter() - started)
+        return journal.count(arm, facts) if journal else facts
+
     pool = ThreadPoolExecutor(streams)
     try:
-        for future in as_completed([pool.submit(ask, target, questions, arm, item) for item in items]):
+        for future in as_completed([pool.submit(ask, target, questions, arm, item) for item in left]):
             row, message = future.result()
             rows[row["id"]] = row
-            if sink is not None:
-                sink.write(json.dumps({"arm": arm.name, **row, "message": message}, ensure_ascii=False) + "\n")
-                sink.flush()
-            failed = failed + 1 if "error" in row else 0
-            if failed:
+            if journal:
+                # Before the last answer in any case, so that an arm whose answers are all there has its counters too.
+                if len(rows) == len(items) or time.perf_counter() - started - facts.get("wall_s", 0) > COUNT_EVERY:
+                    count()
+                journal.add(arm, row, message)
+            if "error" in row:
                 kit.log(f"{arm.name} {row['id']} failed: {row['error']}")
+            # A server that sends nonsense is not dead.
+            failed = failed + 1 if "error" in row and "malformed" not in row else 0
             if failed == GIVE_UP:
                 raise kit.RunFailed(f"{GIVE_UP} requests failed in a row, the last with {row['error']}")
             if len(rows) % 60 == 0 or len(rows) == len(items):
@@ -221,16 +431,20 @@ def run_arm(target: kit.Target, questions: Questions, arm: Arm, streams: int, si
     finally:
         # After an interrupt only the requests in flight are waited for, not the ones never sent.
         pool.shutdown(cancel_futures=True)
+        if journal and len(rows) < len(items):
+            count()
     rows = [rows[item.id] for item in items]
     own = {name: sum(row.get(name) or 0 for row in rows) for name in
            ("prompt_tokens", "cached_tokens", "completion_tokens", "refusals")}
     if gsm8k is not None and arm.gsm8k:
-        rows += gsm8k.run(target, arm, streams)
+        rows += (journal and journal.gsm8k_of(arm, gsm8k)) or gsm8k.run(target, arm, streams)
         own["completion_tokens"] = sum(row.get("completion_tokens") or 0 for row in rows)
+        if journal:
+            journal.has_gsm8k(arm)
     facts = {
         "streams": streams, "requests": len(items) * (2 if arm.primed else 1) + len(rows) - len(items),
-        "failed": sum("error" in row for row in rows), "wall_s": time.perf_counter() - started, **own,
-        **kit.counted(before, target.metrics()),
+        "failed": sum("error" in row for row in rows), "malformed": sum("malformed" in row for row in rows), **own,
+        **count(),
     }
     return {"rows": rows, "facts": facts}
 
@@ -265,7 +479,7 @@ class Gsm8k:
     def run(self, target: kit.Target, arm: Arm, streams: int) -> list[dict]:
         kit.log(f"{arm.name}: GSM8K through prod-bench, {self.count} questions, {streams} at a time")
         with nullcontext(self.folder) if self.folder else tempfile.TemporaryDirectory() as folder:
-            rows = Path(folder) / f"gsm8k-{arm.name}.jsonl"
+            rows = self.rows_of(arm, folder)
             key = target.client.api_key
             env = {**os.environ, **({"PROD_BENCH_API_KEY": key} if key else {})}
             done = subprocess.run(
@@ -274,10 +488,22 @@ class Gsm8k:
             if done.returncode != 0:
                 said = kit.shorten((done.stderr.strip().splitlines() or ["nothing"])[-1])
                 raise kit.RunFailed(f"prod-bench gsm8k ended with exit code {done.returncode} and said: {said}")
-            found = [json.loads(line) for line in rows.read_text(encoding="utf-8").split("\n") if line.strip()]
-        if len(found) != self.count:
-            raise kit.RunFailed(f"prod-bench gsm8k wrote {len(found)} rows, not {self.count}")
-        return [self.row(one) for one in sorted(found, key=lambda one: one["idx"])]
+            return self.read(rows)
+
+    @staticmethod
+    def rows_of(arm: Arm, folder: Path | str) -> Path:
+        return Path(folder) / f"gsm8k-{arm.name}.jsonl"
+
+    def read(self, path: Path) -> list[dict]:
+        """The rows that prod-bench wrote to a file."""
+        try:
+            found = [json.loads(line) for line in path.read_text(encoding="utf-8").split("\n") if line.strip()]
+            rows = [self.row(one) for one in sorted(found, key=lambda one: one["idx"])]
+        except (OSError, KeyError, TypeError, ValueError) as e:
+            raise kit.RunFailed(f"prod-bench gsm8k wrote rows that cannot be read: {type(e).__name__}: {e}") from e
+        if len(rows) != self.count:
+            raise kit.RunFailed(f"prod-bench gsm8k wrote {len(rows)} rows, not {self.count}")
+        return rows
 
     @staticmethod
     def row(one: dict) -> dict:
@@ -294,6 +520,215 @@ class Gsm8k:
             out["reason"] = "cut off" if one["truncated"] else "no answer" if one["pred"] is None else "wrong answer"
             out["detail"] = f"{one['pred']}, not {one['gold']}"
         return out
+
+
+# --- Going on with a run that was cut off -------------------------------------------------------
+
+
+class Journal:
+    """What a run writes down as it goes, so that ``--resume`` can go on with it.
+
+    ``paired.jsonl`` has a line for every answer. ``paired.run.json`` has what the lines do not say: how the questions
+    were asked, and what the server counted in each arm. One start of this tool is a session of the run.
+    """
+
+    def __init__(self, report: kit.Report, questions: Questions, asked: dict):
+        self.lines, self.file = report.path("jsonl"), report.path("run.json")
+        self.questions = questions
+        self.asked: dict = json.loads(json.dumps(clean(asked)))
+        self.kept: dict[tuple[str, str], tuple[dict, dict]] = {}
+        """The rows and the messages of earlier sessions, by arm and question."""
+        self.earlier: dict[str, dict] = {}
+        """What the server counted in them, by arm."""
+        self.state = {"asked": self.asked, "sessions": [], "sent_again": 0, "counted": {}, "gsm8k": []}
+        self.sink = None
+
+    def resume(self) -> None:
+        """Takes up what earlier sessions have written, or refuses to. Either way the files stay as they are for now."""
+        where = f"--resume {self.lines.parent}"
+        try:
+            data = self.lines.read_bytes() if self.lines.exists() else b""
+            if not data.strip():
+                kit.log(f"{where}: no answer is there yet, so the run starts from its beginning")
+                return
+            state = json.loads(self.file.read_text(encoding="utf-8"))
+            self.earlier = {arm: together([facts]) for arm, facts in state["counted"].items()}
+            asked, there = state["asked"], state["asked"]["questions"]
+            self.state = {
+                **self.state, "sessions": [*state["sessions"]], "sent_again": state["sent_again"],
+                "counted": dict(self.earlier), "gsm8k": [*map(str, state["gsm8k"])],
+            }
+            counts = [value for facts in self.earlier.values() for name, value in facts.items() if name != "modes"]
+            numbers = [*self.state["sessions"], self.state["sent_again"], *counts]
+            if not self.state["sessions"] or not all(0 <= number < 2**53 for number in numbers):
+                raise ValueError("no session wrote that")
+        except FileNotFoundError:
+            raise kit.UsageError(f"{where}: {self.file.name}, which says how the answers there were asked for, is "
+                                 f"missing. {START_OVER}") from None
+        except OSError as e:
+            raise kit.UsageError(f"{where}: {e.strerror}") from e
+        except (ArithmeticError, AttributeError, KeyError, RecursionError, TypeError, ValueError):
+            raise kit.UsageError(f"{where}: {self.file.name} cannot be read. {START_OVER}") from None
+        # Other questions follow from another seed or suite, which says more.
+        if changed := changes({**asked, "questions": None}, {**self.asked, "questions": None}):
+            raise kit.UsageError(f"{where}: {'; '.join(changed)}. {START_OVER}")
+        if there != self.asked["questions"]:
+            raise kit.UsageError(f"{where}: these were other questions: suites.py has changed since. {START_OVER}")
+        self.read(data)
+
+    def read(self, data: bytes) -> None:
+        """The answers among the lines. What is no answer is asked for again: a line that nothing can be read from, and
+        a request that failed. Of two answers to one question the later one counts."""
+        known = {(arm.name, item.id): (arm, item) for arm in ARMS.values() for item in self.questions.of(arm)}
+        broken, failed, twice, number = [], set(), 0, 0
+        for number, line in enumerate(data.removesuffix(b"\n").split(b"\n"), 1):
+            if not line.strip():
+                continue
+            try:
+                found = json.loads(line.decode())
+                key = found["arm"], found["id"]
+                arm, item = known[key]
+                if "error" in found and not found.get("malformed"):
+                    failed.add(key)
+                    continue
+                answer = reread(self.questions, arm, item, found)
+            except Exception:  # noqa: BLE001 - whatever is wrong with a line, its question can be asked again
+                broken.append(number)
+                continue
+            twice += key in self.kept
+            self.kept[key] = answer
+        again = len(failed - self.kept.keys())
+        said = [f"{len(self.kept)} answers are there"]
+        if again:
+            said.append(f"{again} requests that failed are sent again")
+        if twice:
+            said.append(f"{twice} answers were given twice, and the later one counts")
+        if broken[-1:] == [number] and not data.endswith(b"\n"):
+            said.append(f"line {broken.pop()}, the last, was cut off")
+        if broken:
+            shown = [*map(str, broken[:8]), *([f"{len(broken) - 8} more"] if len(broken) > 8 else [])]
+            said.append(f"nothing can be read from line {join(shown)}")
+        self.state["sent_again"] += again
+        kit.log(f"going on with {self.lines}: {'; '.join(said)}")
+
+    def __enter__(self) -> "Journal":
+        """From here on the files are this session's. The lines come first: where there are none, no later session asks
+        how they were made."""
+        text = b"".join(self.line(ARMS[arm], *answer) for (arm, _), answer in self.kept.items())
+        self.state["sessions"].append(int(time.time()))
+        try:
+            if not self.lines.exists() or self.lines.read_bytes() != text:
+                write_whole(self.lines, text)
+            write_whole(self.file, self.dump())
+            self.sink = self.lines.open("ab")
+        except OSError as e:
+            raise kit.UsageError(f"--out-dir {self.lines.parent}: {e.strerror}") from e
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        with suppress(OSError):  # Every line was written out when it came, or its failure was reported then.
+            self.sink.close()
+
+    @staticmethod
+    def line(arm: Arm, row: dict, message: dict) -> bytes:
+        text = json.dumps(clean({"arm": arm.name, **row, "message": message}), ensure_ascii=False, allow_nan=False)
+        return f"{text}\n".encode()
+
+    def dump(self) -> bytes:
+        return json.dumps(clean(self.state), ensure_ascii=False, allow_nan=False, indent=1).encode()
+
+    def answered(self, arm: Arm) -> dict[str, dict]:
+        """The rows of an arm that earlier sessions have, by question."""
+        return {name: row for (way, name), (row, _) in self.kept.items() if way == arm.name}
+
+    def add(self, arm: Arm, row: dict, message: dict) -> None:
+        """Writes an answer down."""
+        try:
+            self.sink.write(self.line(arm, row, message))
+            self.sink.flush()
+        except OSError as e:
+            raise kit.RunFailed(f"{self.lines} could not be written: {e.strerror}") from e
+
+    def count(self, arm: Arm, facts: dict) -> dict:
+        """Saves what the server has counted in an arm in this session. Returns it together with the earlier ones'."""
+        whole = self.state["counted"][arm.name] = together([self.earlier.get(arm.name, {}), facts])
+        try:
+            write_whole(self.file, self.dump())
+        except OSError as e:
+            raise kit.RunFailed(f"{self.file} could not be written: {e.strerror}") from e
+        return whole
+
+    def gsm8k_of(self, arm: Arm, gsm8k: Gsm8k) -> list[dict] | None:
+        """The rows that prod-bench wrote for an arm in an earlier session of this run, if they are all there."""
+        if arm.name not in self.state["gsm8k"]:
+            return None
+        try:
+            return gsm8k.read(gsm8k.rows_of(arm, gsm8k.folder))
+        except kit.RunFailed as e:
+            kit.log(f"{arm.name}: GSM8K is asked again: {e}")
+            return None
+
+    def has_gsm8k(self, arm: Arm) -> None:
+        """Notes that prod-bench is through with an arm. The next ``count`` saves it."""
+        self.state["gsm8k"] = [*dict.fromkeys([*self.state["gsm8k"], arm.name])]
+
+    def history(self) -> dict | None:
+        """What the report says about earlier sessions; ``None`` if there was none."""
+        if len(self.state["sessions"]) < 2:
+            return None
+        return {"sessions": self.state["sessions"], "kept": len(self.kept), "sent_again": self.state["sent_again"]}
+
+
+START_OVER = "Choose another --out-dir, or start over with --overwrite instead"
+
+
+@contextmanager
+def only_one(folder: Path | None):
+    """Keeps a second run out of an ``--out-dir``: it would take the files from under the first. The lock is the
+    system's, so it is gone with the process, however that ends."""
+    handle = None
+    try:
+        if folder is not None and fcntl is not None:
+            with suppress(OSError):  # Not every file system has locks.
+                handle = os.open(folder, os.O_RDONLY)
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise kit.UsageError(f"--out-dir {folder}: another run is writing there") from None
+        yield
+    finally:
+        if handle is not None:
+            os.close(handle)
+
+
+def write_whole(path: Path, data: bytes) -> None:
+    """Writes a file at one stroke: if this is cut short, the old one is still there."""
+    fresh = path.with_name(f"{path.name}.tmp")
+    with fresh.open("wb") as file:
+        file.write(data)
+        file.flush()
+        os.fsync(file.fileno())
+    os.replace(fresh, path)
+
+
+def asked_as(target: dict, args: argparse.Namespace, questions: Questions, gsm8k: Gsm8k | None,
+             before: dict | None) -> dict:
+    """All that shapes the answers of a run, and what they are compared with: ``--resume`` wants it unchanged. The
+    server may have moved to another address, though, and what is applied at the end may be another: ``--must-see``,
+    ``--gate`` and ``--label``."""
+    server = {name: value for name, value in target.items() if name not in ("url", "mtp_k")}
+    return {
+        "server": server, **questions.config, "compare": sorted(args.compare), "gsm8k": gsm8k and gsm8k.config,
+        "before": before and {name: before["about"][name] for name in ("label", "started_unix")},
+    }
+
+
+def changes(there, here, path: str = "") -> list[str]:
+    """What differs between two configurations, name by name."""
+    if isinstance(there, dict) and isinstance(here, dict):
+        return [said for name in dict.fromkeys([*there, *here])
+                for said in changes(there.get(name), here.get(name), f"{path}.{name}" if path else name)]
+    return [] if there == here else [f"`{path}` was {suites.show(there)} there and is {suites.show(here)} here"]
 
 
 # --- Whether an arm was what its name says ------------------------------------------------------
@@ -315,17 +750,23 @@ PROBES = {
 def unheld(target: kit.Target, questions: Questions, suite: str) -> str | None:
     """Why the server does not hold replies to a schema; ``None`` if it does."""
     probe = PROBES[suite]
-    reply, _ = target.client.post_patiently(kit.CHAT, target.body(**questions.body(probe, ARMS["held"])))
+    try:
+        reply, _ = target.client.post_patiently(kit.CHAT, target.body(**questions.body(probe, ARMS["held"])))
+    except (ArithmeticError, MemoryError, ValueError) as e:  # A header that no client can follow.
+        raise kit.RunFailed(f"{target.client.url}{kit.CHAT}: {type(e).__name__}: {e}") from e
     if reply.status in (400, 422):
-        return f"the server refuses {'`response_format`' if suite == 'json' else 'strict tools'}: {reply.describe()}"
+        return f"the server refuses {'`response_format`' if suite == 'json' else 'strict tools'}: {complaint(reply)}"
     if reply.status != 200:
-        raise kit.RunFailed(f"{target.client.url}{kit.CHAT}: {reply.describe()}")
-    message, finish, _ = parts_of(reply)
+        raise kit.RunFailed(f"{target.client.url}{kit.CHAT}: {complaint(reply)}")
+    try:
+        message, finish, _ = parts_of(reply)
+    except Malformed as e:
+        return f"asked for {suite} that is held to a schema, the server sent something else: {e}"
     if finish == "length":
         return "the reply that should show whether the server holds it to a schema was cut off"
     if suite == "tools" and not message.get("tool_calls"):
         return "no call was made that could show whether the server holds calls to their schema"
-    broken = suites.nonconforming(probe, message)
+    broken = broken_in(probe, message)
     return broken and f"the server does not hold {suite} to a schema: {broken}"
 
 
@@ -386,6 +827,7 @@ def pair(plain: list[dict], changed: list[dict], alpha: float) -> dict:
         "changed_right": sum(b["right"] for _, b in both), "lost": lost, "gained": gained, "p": p, "alpha": alpha,
         "worse": worse, "better": better,
         "visible_loss": None if worse or better or not both else kit.detectable_loss(len(both), churn, alpha),
+        "texts": sum("error" not in b for _, b in both),
         "changed_text": [b["id"] for a, b in both if "error" not in b and a["text"] != b["text"]],
     }
 
@@ -418,19 +860,34 @@ def worse_in(found: dict) -> list[str]:
 # --- An earlier run -----------------------------------------------------------------------------
 
 
+def comparable(row: dict) -> bool:
+    """Whether a row of an earlier report has what a comparison takes from it."""
+    judged = isinstance(row.get("right"), bool) and isinstance(row.get("text"), str)
+    return isinstance(row["id"], str) and "digest" in row and (judged or "error" in row)
+
+
 def load_before(path: str, questions: Questions, gsm8k: Gsm8k | None, dry: bool) -> dict:
     """The served arm of an earlier report, if it asked the same questions in the same way."""
     file = Path(path) / "paired.json" if Path(path).is_dir() else Path(path)
     try:
-        report = json.loads(file.read_text(encoding="utf-8"))
+        report = clean(json.loads(file.read_text(encoding="utf-8")))
         config, target, served = report["config"], report["target"], report["results"]["arms"]["served"]
+        # All that the report will need is tried now, so that what is missing is said before an arm is asked.
+        served = {name: served[name] for name in ("rows", "facts")}
+        if not all(map(comparable, served["rows"])):
+            raise ValueError("a row lacks something")
         rows = {row["id"]: row for row in served["rows"]}
-        there = {name: config[name] for name in questions.config}
+        there = {**{name: config[name] for name in questions.config}, "max_tokens": {**config["max_tokens"]}}
+        build_of(target)
+        arch = (target.get("x_sparkplug") or {}).get("arch")
+        asked_gsm8k = config.get("gsm8k") and config["gsm8k"]["sha256"]
+        about = {"label": report.get("label"), "started_unix": int(report["started_unix"])}
+        moment(about["started_unix"])
     except OSError as e:
         raise kit.UsageError(f"--before {file}: {e.strerror}") from e
-    except (KeyError, TypeError, ValueError):
+    except (ArithmeticError, AttributeError, KeyError, RecursionError, TypeError, ValueError):
         raise kit.UsageError(f"--before {file}: not a report of paired_eval.py with its first arm finished") from None
-    if ((target.get("x_sparkplug") or {}).get("arch") == model_settings.DRY) != dry:
+    if (arch == model_settings.DRY) != dry:
         raise kit.UsageError(f"--before {file}: one of the two runs is a dry run on the mock server")
     here = questions.config
     # A shorter run asks the first questions of a longer one, and a field may be what is to be tried.
@@ -446,10 +903,9 @@ def load_before(path: str, questions: Questions, gsm8k: Gsm8k | None, dry: bool)
             raise kit.UsageError(f"--before {file}: {item.id} was not asked there")
         if rows[item.id]["digest"] != item.digest:
             raise kit.UsageError(f"--before {file}: {item.id} was another question there: suites.py has changed since")
-    if gsm8k and config.get("gsm8k") and config["gsm8k"]["sha256"] != gsm8k.config["sha256"]:
+    if gsm8k and asked_gsm8k and asked_gsm8k != gsm8k.config["sha256"]:
         raise kit.UsageError(f"--before {file}: GSM8K was another file there")
-    about = {name: report.get(name) for name in ("label", "started_unix")}
-    about["lacks_gsm8k"] = bool(gsm8k and not config.get("gsm8k"))
+    about["lacks_gsm8k"] = bool(gsm8k and not asked_gsm8k)
     return {**served, "about": {**about, "target": target, "extra_body": there["extra_body"]}}
 
 
@@ -474,8 +930,8 @@ def judge(axis: Axis, found: dict, must_see: float, off: str | None) -> kit.Gate
     if share is not None:
         value += f"; a loss of {points(share)} points would show in 80 % of runs"
     criterion = (
-        f"{axis.about}: no loss by exact McNemar, at {ALPHA} over all or {ALPHA}/{len(found['suites'])} in a suite, "
-        f"and one of {must_see:g} points would show"
+        f"{axis.about}: no loss by exact McNemar, at {ALPHA} over all or {ALPHA}/{len(found['suites']) or 1} in a "
+        f"suite, and one of {must_see:g} points would show"
     )
 
     def verdict(verdict: str, reason: str | None = None) -> kit.Gate:
@@ -490,7 +946,8 @@ def judge(axis: Axis, found: dict, must_see: float, off: str | None) -> kit.Gate
     if whole["better"]:
         return verdict(kit.PASS)
     if share is None or 100 * share > must_see:
-        return verdict(kit.UNJUDGED, f"too few questions to see a loss of {must_see:g} points: raise --items")
+        cure = "raise --items" if whole["items"] else "none was answered both ways"
+        return verdict(kit.UNJUDGED, f"too few questions to see a loss of {must_see:g} points: {cure}")
     if whole["plain_right"] < share * whole["items"]:
         return verdict(kit.UNJUDGED, f"only {whole['plain_right']} answers were right to begin with")
     return verdict(kit.PASS)
@@ -498,15 +955,17 @@ def judge(axis: Axis, found: dict, must_see: float, off: str | None) -> kit.Gate
 
 def judge_text(axis: Axis, found: dict, off: str | None) -> kit.Gate:
     """Whether the engine wrote the same text both ways, as sparkplug promises."""
-    changed, items = found["all"]["changed_text"], found["all"]["items"]
+    changed, texts = found["all"]["changed_text"], found["all"]["texts"]
     verdict, reason = kit.PASS, None
     if off or found["spoiled"]:
         verdict, reason = kit.UNJUDGED, off or found["spoiled"]
     elif changed:
         verdict, reason = kit.FAIL, f"changed: {', '.join(changed[:8])}{' …' if len(changed) > 8 else ''}"
+    elif not texts:
+        verdict, reason = kit.UNJUDGED, "no question was answered both ways"
     return kit.Gate(
         f"same-text@{axis.name}", f"{axis.about}: the same text to the letter (ARCHITECTURE §7.2, I8)",
-        f"{items - len(changed)} of {items} texts are the same", verdict, reason,
+        f"{texts - len(changed)} of {texts} texts are the same", verdict, reason,
     )
 
 
@@ -521,21 +980,26 @@ def judge_all(
     for name, reason in unasked.items():
         gates.append(kit.Gate(f"answers@{name}", AXES[name].about, "not compared", kit.UNJUDGED, reason))
     if "held" in arms:
-        rows = arms["held"]["rows"]
-        broken = [row for row in rows if row.get("broken")]
-        verdict = kit.UNJUDGED if off else kit.FAIL if broken else kit.PASS
-        first = f"{broken[0]['id']}: {broken[0]['broken']}" if broken else None
+        # A reply that was cut off, or never came, has not been looked at.
+        rows = [row for row in arms["held"]["rows"] if "broken" in row]
+        broken = [row for row in rows if row["broken"]]
+        verdict = kit.UNJUDGED if off or not rows else kit.FAIL if broken else kit.PASS
+        first = f"{broken[0]['id']}: {broken[0]['broken']}" if broken else None if rows else "there was none"
         gates.append(kit.Gate(
             "conforms@constraint", "every held reply that was not cut off conforms to its schema",
             f"{len(rows) - len(broken)} of {len(rows)} do", verdict, off or first,
         ))
     failed = {name: arm["facts"]["failed"] for name, arm in arms.items() if arm["facts"]["failed"]}
     asked = sum(arm["facts"]["requests"] for arm in arms.values())
-    errors = [f"{row['id']}: {row['error']}" for arm in arms.values() for row in arm["rows"] if "error" in row]
+    errors = [row for arm in arms.values() for row in arm["rows"] if "error" in row]
+    value = f"{sum(failed.values())} of {asked:,} failed"
+    if malformed := sum("malformed" in row for row in errors):
+        value += f", {malformed} of them with a reply that is no chat completion"
     gates.append(kit.Gate(
-        "requests", "no request failed", f"{sum(failed.values())} of {asked:,} failed",
-        kit.UNJUDGED if off else kit.FAIL if failed else kit.PASS,
-        off or (f"in {join([*failed])}; the first was {errors[0]}" if failed else None),
+        "requests", "no request failed", value,
+        kit.UNJUDGED if off or not asked else kit.FAIL if failed else kit.PASS,
+        off or (f"in {join([*failed])}; the first was {errors[0]['id']}: {errors[0]['error']}" if failed else
+                None if asked else "nothing was asked"),
     ))
     return gates
 
@@ -551,6 +1015,8 @@ def answer(compared: dict, gates: list[kit.Gate], saved: bool, stopped: str | No
     """The first line of the report: whether the answers got worse."""
     verdicts = {gate.id: gate for gate in gates}
     out = [f"**The run stopped before its end**: {stopped}."] if stopped else []
+    if stopped and saved:
+        out.append("The same command with `--resume` goes on with it.")
     if found := compared.get("before"):
         gate, whole = verdicts["answers@before"], found["all"]
         counts = (f"Of {whole['items']} questions, {len(whole['lost'])} were right before and are wrong now, and "
@@ -581,14 +1047,17 @@ def mark_of(one: dict) -> str:
     return " **worse**" if one["worse"] else " better" if one["better"] else ""
 
 
-def render(first: str, target: dict, arms: dict, compared: dict, skipped: dict[str, str], before: dict | None) -> str:
+def render(
+    first: str, target: dict, arms: dict, compared: dict, skipped: dict[str, str], before: dict | None,
+    history: dict | None = None,
+) -> str:
     """The Markdown page."""
     page = [first]
     rows = [
         [
             AXES[name].about if suite == "all" else "", suite, one["items"], one["changed_right"], one["plain_right"],
             len(one["lost"]), len(one["gained"]), p_of(one).removeprefix("p = ") + mark_of(one),
-            points(one["visible_loss"]), f"{one['items'] - len(one['changed_text'])} of {one['items']}",
+            points(one["visible_loss"]), f"{one['texts'] - len(one['changed_text'])} of {one['texts']}",
         ]
         for name, found in compared.items() for suite, one in (("all", found["all"]), *found["suites"].items())
     ]
@@ -603,6 +1072,8 @@ def render(first: str, target: dict, arms: dict, compared: dict, skipped: dict[s
             "much coming and going as there was here, would have shown in 80 % of runs."
         )
     page.append(f"The server: {build_of(target)}.{about_before(target, before) if before else ''}")
+    if history:
+        page.append(about_sessions(history))
     page += (f"Not compared: {AXES[name].about}. {reason[0].upper()}{reason[1:]}." for name, reason in skipped.items())
     page.append(kit.table(
         ["Arm", "What", "At once", "Requests", "Failed", "429s", "Right", "Prompt tokens", "From cache",
@@ -624,13 +1095,27 @@ def render(first: str, target: dict, arms: dict, compared: dict, skipped: dict[s
 def build_of(target: dict) -> str:
     own, build = target.get("x_sparkplug") or {}, target.get("build_info") or {}
     known = {"build": build.get("git_sha"), "recipe": own.get("recipe"), "K": own.get("mtp_k")}
-    return ", ".join(f"{name} `{value}`" for name, value in known.items() if value is not None) or target["server"]
+    said = [f"{name} `{value}`" for name, value in known.items() if value is not None]
+    return ", ".join(said) or str(target.get("server", "unknown"))
+
+
+def moment(unix: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(unix))
+
+
+def about_sessions(history: dict) -> str:
+    """That a run was gone on with, and what was asked twice because of it."""
+    sessions, again = history["sessions"], history["sent_again"]
+    out = (f"This run took {len(sessions)} sessions (`--resume`): the first began at {moment(sessions[0])}, and "
+           f"{history['kept']:,} answers are from before the last one.")
+    if again:
+        out += f" {again:,} requests that had failed in an earlier one were sent again, and only the last try counts."
+    return out
 
 
 def about_before(target: dict, before: dict) -> str:
     there = before["about"]
-    when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(there["started_unix"]))
-    out = f" The run before, `{there['label']}` of {when}: {build_of(there['target'])}."
+    out = f" The run before, `{there['label']}` of {moment(there['started_unix'])}: {build_of(there['target'])}."
     build = (target.get("build_info") or {}).get("git_sha")
     if build and build == (there["target"].get("build_info") or {}).get("git_sha"):
         out += " **That is the same build as now**, so only a flag can have changed. Is the new one running?"
@@ -642,7 +1127,9 @@ def about_before(target: dict, before: dict) -> str:
 
 
 def reason_of(row: dict) -> str:
-    return "the request failed" if "error" in row else row["reason"] or ""
+    if "error" in row:
+        return "a malformed reply" if "malformed" in row else "the request failed"
+    return row["reason"] or ""
 
 
 def arm_row(name: str, arm: dict) -> list:
@@ -693,7 +1180,7 @@ def tokens_to_read(items: list[suites.Item], cached: bool) -> int:
 def plan(questions: Questions, arms: list[Arm], streams: int, gsm8k_items: int) -> str:
     rows = []
     for arm in arms:
-        items = [item for item in questions.items if not arm.held or item.suite in suites.CONSTRAINED]
+        items = questions.of(arm)
         more = gsm8k_items if arm.gsm8k else 0
         budgets = [questions.settings.suites[item.suite] for item in items]
         rows.append([
@@ -718,6 +1205,8 @@ def plan(questions: Questions, arms: list[Arm], streams: int, gsm8k_items: int) 
 
 # --- Command line -------------------------------------------------------------------------------
 
+LONGEST_WAIT = 1e6
+"""In seconds. A socket takes no timeout of more than 2³¹ ms."""
 OWN_FIELDS = frozenset("""messages tools tool_choice response_format max_tokens max_completion_tokens temperature seed
     reasoning_effort x_mtp_k x_cache stream n""".split())
 """What the arms and the suites set themselves."""
@@ -738,6 +1227,17 @@ def suite(text: str) -> str:
     return text
 
 
+def loss(text: str) -> float:
+    """So many points. ``nan`` is a number to Python, and no loss is smaller or larger."""
+    try:
+        value = float(text)
+    except ValueError:
+        value = math.nan
+    if not 0 <= value < math.inf:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number of points")
+    return value
+
+
 def arguments(argv: list[str] | None) -> argparse.Namespace:
     p = kit.parser("Asks the same questions in two ways and says whether answers were lost.")
     every = ",".join(model_settings.COMPARISONS)
@@ -756,7 +1256,7 @@ def arguments(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--sampling", choices=("greedy", "stock"), default="greedy",
                    help="temperature 0, or what the model's makers advise, with a seed (default: %(default)s)")
     p.add_argument("--effort", help="reasoning_effort (default: the profile's)")
-    p.add_argument("--must-see", type=float, default=MUST_SEE, metavar="POINTS",
+    p.add_argument("--must-see", type=loss, default=MUST_SEE, metavar="POINTS",
                    help="nothing passes that could have missed a loss of so many points (default: %(default)g)")
     p.add_argument("--gsm8k", metavar="FILE", help="also ask GSM8K's test set, through prod-bench")
     p.add_argument("--prod-bench", metavar="BINARY", default="prod-bench", help="(default: %(default)s)")
@@ -764,25 +1264,65 @@ def arguments(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--reference-only", action="store_true",
                    help="allow a recipe that is not stock; nothing is judged then")
     p.add_argument("--plan", action="store_true", help="say how many requests and tokens this takes, and ask nothing")
+    p.add_argument("--resume", action="store_true",
+                   help="go on with the run in --out-dir that was cut off, and ask only what has no answer there. A "
+                        "run that was not like this one is refused, and nothing is deleted, even with --overwrite")
     args = p.parse_args(argv)
     if own := OWN_FIELDS & args.extra_body.keys():
         p.error(f"--extra-body: {', '.join(sorted(own))} is set by the runs themselves")
+    if not 0 < args.request_timeout <= LONGEST_WAIT:
+        p.error(f"--request-timeout: {args.request_timeout:g} is not between 0 and {LONGEST_WAIT:,.0f} seconds")
+    if args.resume and not args.out_dir:
+        p.error("--resume goes on with what is in --out-dir: name it")
     return args
+
+
+def reported(args: argparse.Namespace) -> kit.Report:
+    """The report of this run. The files that ``--resume`` goes on with are not in its way."""
+    folder = Path(args.out_dir) if args.out_dir else None
+    going_on = args.resume and (folder / "paired.jsonl").exists()
+    try:
+        return kit.Report("paired", argparse.Namespace(**{
+            **vars(args), "label": args.label and clean(args.label), "overwrite": args.overwrite or going_on,
+        }))
+    except kit.UsageError as e:
+        if not args.resume and (folder / "paired.run.json").exists():
+            raise kit.UsageError(f"{e}, or go on with that run by --resume") from None
+        raise
+
+
+def reached(args: argparse.Namespace) -> kit.Target:
+    """The server that is asked. What it says of itself goes into reports, so it is cleaned at once."""
+    try:
+        target = kit.target_of(args)
+        target.entry = clean(target.entry)
+    except (RecursionError, TypeError):
+        raise kit.RunFailed(f"{args.url}/v1/models: the reply is no list of models") from None
+    return target
 
 
 DRY_RUN = "a dry run on the mock server"
 
 
+def told(whole: dict, name: str) -> int | None:
+    """A number that a server gives of itself; ``None`` if it gives none, or something else."""
+    try:
+        return tally(whole, name)
+    except Malformed:
+        return None
+
+
 def check_server(target: kit.Target, args: argparse.Namespace, settings: model_settings.Settings) -> str | None:
     """Refuses a server that this run cannot be made on. Returns why the run is not judged, if it is not."""
-    limit = target.max_model_len or settings.context
+    limit = told(target.entry, "max_model_len") or settings.context
     if "quote" in args.suites and limit < args.document_tokens + settings.suites["quote"] + 500:
         raise kit.UsageError(f"the server takes {limit} tokens: choose a smaller --document-tokens")
-    if target.max_concurrency and target.max_concurrency < args.streams:
-        raise kit.UsageError(f"the server runs {target.max_concurrency} requests at once: give --streams that many")
+    if (lanes := told(target.x_sparkplug, "max_concurrency")) and lanes < args.streams:
+        raise kit.UsageError(f"the server runs {lanes} requests at once: give --streams that many")
     if target.x_sparkplug.get("arch") == model_settings.DRY:
         return DRY_RUN
     recipe = target.x_sparkplug.get("recipe")
+    recipe = None if recipe is None else str(recipe)
     why = settings.not_stock(recipe)
     if why and not args.reference_only:
         raise kit.UsageError(f"`{recipe}` is not a stock recipe of {settings.title}: {why}. --reference-only runs it "
@@ -827,30 +1367,45 @@ def main(argv: list[str] | None = None) -> int:
         arms = [arm for name, arm in ARMS.items() if name in wanted]
         print(plan(Questions(args, settings), arms, args.streams, args.gsm8k_items if args.gsm8k else 0))
         return kit.OK
-    report = kit.Report("paired", args)
-    target = kit.target_of(args)
+    report = reported(args)
+    with only_one(report.out_dir):
+        return run(args, report)
+
+
+def run(args: argparse.Namespace, report: kit.Report) -> int:
+    """Asks, compares and reports. Returns the exit code."""
+    target = reached(args)
     settings = model_settings.of(target) if args.profile == "auto" else model_settings.named(args.profile)
     questions = Questions(args, settings)
     off = check_server(target, args, settings)
     gsm8k = Gsm8k(args, settings.suites["gsm8k"], report.out_dir) if args.gsm8k else None
     before = load_before(args.before, questions, gsm8k, off == DRY_RUN) if args.before else None
+    # Asked now, because at the end of a run that stops there may be no server to ask.
+    described = {**clean(target.describe()), "server": str(target.server)}
+    journal = None
+    if report.out_dir:
+        journal = Journal(report, questions, asked_as(described, args, questions, gsm8k, before))
+        if args.resume:
+            journal.resume()
     axes, skipped, unasked = choose(target, args, questions)
 
     arms: dict[str, dict] = {}
     compared: dict[str, dict] = {}
     stopped: BaseException | None = None
-    with report.path("jsonl").open("w", encoding="utf-8") if report.out_dir else nullcontext() as sink:
+    with journal or nullcontext():
         try:
-            arms["served"] = run_arm(target, questions, ARMS["served"], args.streams, sink, gsm8k)
+            arms["served"] = run_arm(target, questions, ARMS["served"], args.streams, journal, gsm8k)
             if before:
                 compared["before"] = compare(AXES["before"], before, arms["served"])
             for axis in sorted(axes, key=lambda axis: [*ARMS].index(axis.arm)):
                 if why := lacking(axis.name, arms["served"]["facts"]):
                     unasked[axis.name] = why
                     continue
-                arms[axis.arm] = run_arm(target, questions, ARMS[axis.arm], args.streams, sink, gsm8k)
+                arms[axis.arm] = run_arm(target, questions, ARMS[axis.arm], args.streams, journal, gsm8k)
                 compared[axis.name] = compare(axis, arms[axis.plain], arms[axis.changed])
         except (kit.RunFailed, KeyboardInterrupt) as e:
+            if journal:
+                kit.log(f"what was answered is in {journal.lines}: the same command with --resume goes on from there")
             if not arms:
                 raise
             # What is known by now took minutes to find out, so it is still reported.
@@ -862,12 +1417,13 @@ def main(argv: list[str] | None = None) -> int:
     said = stopped and (str(stopped) or "interrupted")
     gates = judge_all(target, arms, compared, unasked, args.must_see, off)
     first = answer(compared, gates, report.out_dir is not None, said)
+    history = journal and journal.history()
     config = {**questions.config, "compare": args.compare, "must_see": args.must_see,
               "reference_only": args.reference_only, "gsm8k": gsm8k and gsm8k.config, "settings": asdict(settings)}
     results = {"answer": first, "arms": arms, "compared": compared, "skipped": skipped, "unasked": unasked,
-               "before": before and before["about"], "stopped": said}
-    described = target.describe()
-    report.finish(described, config, results, gates, render(first, described, arms, compared, skipped, before))
+               "before": before and before["about"], "stopped": said, "resumed": history}
+    page = render(first, described, arms, compared, skipped, before, history)
+    report.finish(described, clean(config), clean(results), gates, page)
     if stopped:
         raise stopped
     return kit.exit_code(gates, args.gate)
