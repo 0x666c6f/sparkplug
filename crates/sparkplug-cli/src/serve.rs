@@ -15,15 +15,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sparkplug_core::engine::{Event, GenerateRequest};
-use sparkplug_core::telemetry::MemInfo;
+use sparkplug_core::telemetry::{MemInfo, PanicSite, Telemetry};
 use sparkplug_core::tokenizer::Tokenizer;
 use sparkplug_core::EngineError;
+use sparkplug_diag::Where;
 use sparkplug_server::{Checked, Guard, KnownAnswer, Memory, ReasoningEffort, ReasoningField, ServerConfig, StreamGranularity};
 use tokio::net::TcpSocket;
 use tokio::signal::unix::{signal, Signal, SignalKind};
 
 use crate::chat_format;
 use crate::cli::{ReasoningEffortArg, ReasoningFieldArg, ServeArgs, StreamGranularityArg};
+use crate::export_taps::{compared, Parity};
 use crate::fail::{leave, message_of, say, Fail, Result, DEVICE_FAULT, IO, OK, UNCLASSIFIED};
 use crate::memory;
 use crate::model::{self, next_event, Loaded, PoolArgs};
@@ -62,6 +64,9 @@ const DISTRUST_TIMEOUT: Duration = Duration::from_secs(5);
 /// room it is safe, and until then a try costs an idle engine a few milliseconds.
 const ROOM_RETRY: Duration = Duration::from_secs(30);
 
+/// How often a server on `--backend shadow` looks at what that backend has compared.
+const PARITY_LOOK: Duration = Duration::from_secs(5);
+
 /// The end of a server that may not go on: exit code 9, which a supervisor restarts. Starts the clock
 /// on [`FAULT_EXIT`] as well: closing connections, the flight record and the device's own teardown
 /// are done long before it, unless the device no longer answers.
@@ -76,6 +81,18 @@ fn device_fault(why: impl Into<String>) -> Fail {
 
 fn engine_failed(context: &str, e: &EngineError) -> Fail {
     device_fault(format!("{context}: {}", message_of(e)))
+}
+
+/// Counts the panics of this process from here on. `sparkplug_panics_total` gets those of the HTTP runtime and of
+/// every other thread; the engine counts its own, and those of the threads that draw for it go on on its thread.
+/// `sparkplug_diag::panics` has what and where the last ones were, whoever they were. A panic is printed as before.
+fn count_panics(telemetry: &Arc<Telemetry>) {
+    let telemetry = telemetry.clone();
+    sparkplug_diag::count_panics(move |place| match place {
+        Where::Engine => {}
+        Where::Http => telemetry.panicked(PanicSite::Http),
+        Where::Background => telemetry.panicked(PanicSite::Background),
+    });
 }
 
 /// `--warmup`: one decode step before ready, so that the first request does not pay for what the
@@ -208,6 +225,34 @@ async fn check_at_intervals(guard: &Guard, interval: Option<Duration>) -> Infall
         Some(interval) => guard.check_every(interval).await,
         None => std::future::pending().await,
     }
+}
+
+/// What a server on `--backend shadow` has to say of `parity` when more comparisons are out of tolerance than the `told`
+/// it has spoken of.
+fn parity_news(parity: &Parity, told: &mut u64) -> Option<String> {
+    if parity.failed <= *told {
+        return None;
+    }
+    *told = parity.failed;
+    let first = parity.failures.first().map_or_else(String::new, |f| format!(", the first: {f}"));
+    Some(format!(
+        "--backend shadow: {} comparisons out of tolerance{first}; the answers are the device's all the same, and the table comes at the end",
+        parity.failed
+    ))
+}
+
+/// `--backend shadow` counts a comparison that is out of tolerance and goes on with the device's result, and so does
+/// the server: it is run to find such kernels, and a supervisor that restarts it would find nothing. It warns when
+/// there are more of them than before. On any other backend there is nothing to look at.
+async fn watch_parity(m: &Loaded) -> Infallible {
+    let mut told = 0;
+    while let Some(parity) = compared(&m.parity) {
+        if let Some(news) = parity_news(&parity, &mut told) {
+            tracing::warn!("{news}");
+        }
+        tokio::time::sleep(PARITY_LOOK).await;
+    }
+    std::future::pending().await
 }
 
 /// The self-check of a server that is not ready yet: the seconds it took.
@@ -344,6 +389,8 @@ pub fn run(a: ServeArgs) -> Result<u8> {
     let socket = take_port(&a.host, a.port).map_err(bind_failed)?;
     let known = selfcheck::find(&a.guard.self_check, artifact)?;
     let mut m = model::open(artifact, &a.engine, &pool, &mut |plan| memory::check(plan, reserve))?;
+    // As soon as there is something to count them in, and before the engine has run a step: nothing was counted.
+    count_panics(m.engine.telemetry());
     if let Some(ssd) = &m.ssd {
         ssd.set_write_rate(a.guard.ssd_cache_write_rate);
         ssd.retry_every(ROOM_RETRY);
@@ -396,6 +443,7 @@ pub fn run(a: ServeArgs) -> Result<u8> {
             why = doomed(&guard, stall) => Some(device_fault(why)),
             never = check_at_intervals(&guard, a.guard.check_interval()) => match never {},
             never = guard.check_after_faults() => match never {},
+            never = watch_parity(&m) => match never {},
         };
         if let Some(failed) = failed {
             // The requests it had are getting their errors: let the responses out, then go.
@@ -440,6 +488,10 @@ pub fn run(a: ServeArgs) -> Result<u8> {
     // The flight record is complete however the server ended; the fault matters more than a record
     // that could not be written.
     let traced = m.finish_trace();
+    // What `--backend shadow` compared, however the server ended: the table of `bench --suite parity` and its verdict.
+    if let Some(parity) = compared(&m.parity) {
+        parity.say();
+    }
     if let (Err(f), Some(_)) = (&ended, guard.verdict()) {
         // Its engine hangs, or would only save what is wrong: nobody waits for it.
         f.say();
@@ -449,4 +501,113 @@ pub fn run(a: ServeArgs) -> Result<u8> {
     traced?;
     say("stopped");
     Ok(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    use clap::Parser;
+    use sparkplug_core::RecipeId;
+
+    use super::*;
+    use crate::cli::{Cli, Command};
+
+    /// The page of `/metrics`, once the server on `port` answers.
+    fn metrics(port: u16) -> Option<String> {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).ok()?;
+        s.write_all(b"GET /metrics HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n").ok()?;
+        let mut page = String::new();
+        s.read_to_string(&mut page).ok()?;
+        page.starts_with("HTTP/1.1 200").then_some(page)
+    }
+
+    /// A server on `--backend shadow` said nothing of a comparison out of tolerance, while it ran or when it stopped.
+    #[test]
+    fn a_shadow_server_warns_when_more_comparisons_are_out_of_tolerance() {
+        let mut told = 0;
+        let mut parity = Parity { launches: 40, ..Default::default() };
+        assert_eq!(parity_news(&parity, &mut told), None, "nothing is wrong");
+        (parity.failed, parity.failures) = (2, vec!["K13 logits: rel 3.1e-2 > 2.0e-3".into()]);
+        let news = parity_news(&parity, &mut told).expect("two are new");
+        assert!(news.starts_with("--backend shadow: 2 comparisons out of tolerance, the first: K13 logits: rel 3.1e-2 > 2.0e-3; "), "{news}");
+        assert_eq!((parity_news(&parity, &mut told), told), (None, 2), "said once");
+        parity.failed = 3;
+        assert!(parity_news(&parity, &mut told).is_some_and(|news| news.contains(": 3 comparisons")));
+    }
+
+    fn panics(page: &str, place: &str) -> u64 {
+        let series = format!("sparkplug_panics_total{{where=\"{place}\"}} ");
+        page.lines().find_map(|line| line.strip_prefix(&series)).unwrap_or_else(|| panic!("no {series}in {page}")).trim().parse().unwrap()
+    }
+
+    /// `serve` as the program starts it, in this process, until a signal ends it. Nothing in the program called
+    /// `sparkplug_diag::count_panics`: `sparkplug_panics_total` stayed at 0 for every panic but the engine's own, and
+    /// what a diagnostic bundle is to say of panics was empty.
+    #[test]
+    fn serve_counts_the_panics_beside_its_engine_and_they_are_printed_as_before() {
+        const MESSAGE: &str = "a thread beside the engine gave up";
+        // What a panic did before `serve` came: here that counts it, and goes on to what the test harness does.
+        static PRINTED: AtomicU64 = AtomicU64::new(0);
+        let before = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if info.payload().downcast_ref::<&str>() == Some(&MESSAGE) {
+                PRINTED.fetch_add(1, Relaxed);
+            }
+            before(info)
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let recipe = RecipeId::W25_INT4_MXFP8;
+        sparkplug_format::fixture::build_artifact(dir.path(), 7, recipe).unwrap();
+        let artifact = dir.path().join(format!("tiny-{}.splug", recipe.name()));
+        // A port that was free a moment ago.
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port().to_string();
+        let small = ["--max-context", "1024", "--checkpoint-budget", "64MiB", "--cpu-affinity", "off", "--shutdown-grace", "5"];
+        let argv = ["sparkplug", "serve", artifact.to_str().unwrap(), "--host", "127.0.0.1", "--port", &port].into_iter().chain(small);
+        let Command::Serve(args) = Cli::try_parse_from(argv).unwrap().command else { unreachable!() };
+        let port: u16 = port.parse().unwrap();
+        // What this process does on the signals that the server takes for itself, to put it back afterwards.
+        // SAFETY: `sigaction` fills in the record it is given, for which zero is a value, and changes nothing.
+        let disposition = |signal| unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            assert_eq!(libc::sigaction(signal, std::ptr::null(), &mut old), 0);
+            old
+        };
+        let dispositions = [libc::SIGINT, libc::SIGTERM].map(|signal| (signal, disposition(signal)));
+        let server = std::thread::spawn(move || run(args));
+        let up = Instant::now() + Duration::from_secs(120);
+        let page = loop {
+            if let Some(page) = metrics(port) {
+                break page;
+            }
+            assert!(!server.is_finished() && Instant::now() < up, "the server did not come up");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!((panics(&page, "engine"), panics(&page, "http")), (0, 0));
+        let background = panics(&page, "background");
+
+        // The runtime's threads have this name. Any other thread is in the background.
+        for name in ["tokio-runtime-worker", "sparkplug-test"] {
+            let thread = std::thread::Builder::new().name(name.into()).spawn(|| std::panic::panic_any(MESSAGE)).unwrap();
+            assert!(thread.join().is_err());
+        }
+        let page = metrics(port).unwrap();
+        assert_eq!((panics(&page, "engine"), panics(&page, "http")), (0, 1), "the engine counts its own");
+        // Another test of this binary may panic meanwhile, on a thread of its own name.
+        assert!(panics(&page, "background") > background);
+        assert_eq!(PRINTED.load(Relaxed), 2, "what a panic did before is still done");
+        let noted = sparkplug_diag::panics().last;
+        assert!(noted.iter().any(|note| note.place == Where::Http && note.thread == "tokio-runtime-worker" && note.message == MESSAGE), "{noted:?}");
+
+        // SAFETY: the server has its handler for this signal since before it listened, so nothing else happens to the process.
+        assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGTERM) }, 0);
+        assert_eq!(server.join().unwrap().map_err(|f| f.message), Ok(OK));
+        // The runtime leaves its handlers in the process, and nobody would listen to them: a ^C is to end these tests again.
+        for (signal, old) in dispositions {
+            // SAFETY: the record is the one that `sigaction` filled in above.
+            assert_eq!(unsafe { libc::sigaction(signal, &old, std::ptr::null_mut()) }, 0);
+        }
+    }
 }

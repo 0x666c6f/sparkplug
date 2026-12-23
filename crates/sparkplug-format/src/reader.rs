@@ -642,14 +642,14 @@ pub struct LoadReport {
     pub pmd_mapped_bytes: u64,
 }
 
-/// A backend's failure as this crate's error. `FormatError` has no kind for a device that is out of memory or
-/// has failed, and whoever matches it in full would not compile with one more: such a failure stays `Io`, the
-/// only kind left that does not blame the artifact, and its text says that it is the device's and not the file's.
+/// A backend's failure as this crate's error. A device that is out of memory or has failed keeps a kind of its
+/// own: whoever reads `Io` as a file that cannot be read would send the operator to the file, and a command would
+/// end with the exit code of an I/O error.
 fn backend_err(e: BackendError) -> FormatError {
     match e {
         BackendError::Unsupported(m) => FormatError::Unsupported(m),
-        BackendError::OutOfMemory(_) => FormatError::Io(format!("the device is out of memory, the file is not at fault: {e}")),
-        other => FormatError::Io(format!("the device failed, the file is not at fault: {other}")),
+        BackendError::OutOfMemory(_) => FormatError::OutOfMemory(e.to_string()),
+        other => FormatError::Device(other.to_string()),
     }
 }
 

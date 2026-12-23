@@ -35,6 +35,10 @@ pub enum FormatError {
     /// The checkpoint, W25 file or shortlist differs from what the architecture declares.
     Inventory(String),
     Unsupported(String),
+    /// A device has no memory left for the weights. The file is not at fault.
+    OutOfMemory(String),
+    /// A device failed while weights were placed on it or taken off it. The file is not at fault.
+    Device(String),
 }
 
 impl std::fmt::Display for FormatError {
@@ -48,6 +52,8 @@ impl std::fmt::Display for FormatError {
             FormatError::Invalid(s) => write!(f, "invalid artifact: {s}"),
             FormatError::Inventory(s) => write!(f, "input inventory: {s}"),
             FormatError::Unsupported(s) => write!(f, "unsupported: {s}"),
+            FormatError::OutOfMemory(s) => write!(f, "the device is out of memory, the file is not at fault: {s}"),
+            FormatError::Device(s) => write!(f, "the device failed, the file is not at fault: {s}"),
         }
     }
 }

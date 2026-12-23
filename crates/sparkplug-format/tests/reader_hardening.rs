@@ -648,9 +648,9 @@ fn a_load_that_fails_at_any_step_gives_back_all_it_took() {
             let e = MmapStore::open_on(&path, tier(policy), &mut device).map(|_| ()).expect_err(&what);
             assert!(device.holds_nothing(), "{what}: {} buffers and {} regions are lost", device.buffers.len(), device.regions.len());
             match call {
-                Alloc => assert!(matches!(&e, FormatError::Io(m) if m.contains("OutOfMemory")), "{what}: {e}"),
+                Alloc => assert!(matches!(&e, FormatError::OutOfMemory(m) if m.contains("OutOfMemory")), "{what}: {e}"),
                 HostPtr => assert!(matches!(&e, FormatError::Unsupported(m) if m.contains("not host-visible")), "{what}: {e}"),
-                _ => assert!(matches!(&e, FormatError::Io(m) if m.contains(&format!("{call:?} was refused"))), "{what}: {e}"),
+                _ => assert!(matches!(&e, FormatError::Device(m) if m.contains(&format!("{call:?} was refused"))), "{what}: {e}"),
             }
         }
     }
@@ -678,7 +678,7 @@ fn a_load_that_fails_for_another_reason_gives_back_all_it_took() {
     assert!(matches!(&e, FormatError::Unsupported(m) if m.contains("differs from its host address")), "{e}");
     // The reason that the load failed, not the one that its clean-up did.
     let e = fails(R::Registered, true, &|d| (d.keeps, d.fails) = (true, Some((Call::StreamRead, 1))), OpenOptions::default());
-    assert!(matches!(&e, FormatError::Io(m) if m.contains("StreamRead was refused")), "{e}");
+    assert!(matches!(&e, FormatError::Device(m) if m.contains("StreamRead was refused")), "{e}");
 
     // The file loses its end between the two halves of a load. The kernel says so where it is told to
     // populate; one that does not know how (before Linux 5.14) would be asked to read the pages instead.
@@ -726,32 +726,35 @@ fn a_load_that_may_not_lock_its_memory_gives_back_all_it_took() {
     unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit) };
 }
 
-/// A device that has no memory left, or that fails, is not a file that cannot be read: the error has no kind for
-/// it, so that its text has to say whose failure it is. It said `I/O error: OutOfMemory(4096)`.
+/// A device that has no memory left, or that fails, is not a file that cannot be read: each has a kind of its own,
+/// by which a command ends as it does for a device, and a text that says whose failure it is. Both were `Io`, and
+/// the first said `I/O error: OutOfMemory(4096)`.
 #[test]
 fn a_device_that_fails_is_not_taken_for_a_file_that_cannot_be_read() {
     use ResidencyPolicy as R;
     let dir = tempfile::tempdir().unwrap();
     let path = tiny(dir.path());
-    let says = |policy, call, n| {
+    let fails = |policy, call, n| {
         let mut device = Device::new(true);
         device.fails = Some((call, n));
-        MmapStore::open_on(&path, tier(policy), &mut device).map(|_| ()).expect_err("the device refuses").to_string()
+        MmapStore::open_on(&path, tier(policy), &mut device).map(|_| ()).expect_err("the device refuses")
     };
     for policy in [R::Device, R::Pinned, R::Hybrid] {
-        let m = says(policy, Call::Alloc, 0);
-        assert!(m.contains("the device is out of memory, the file is not at fault") && m.contains("OutOfMemory("), "{policy:?}: {m}");
+        let e = fails(policy, Call::Alloc, 0);
+        assert!(matches!(&e, FormatError::OutOfMemory(m) if m.contains("OutOfMemory(")), "{policy:?}: {e:?}");
+        assert!(e.to_string().starts_with("the device is out of memory, the file is not at fault: "), "{policy:?}: {e}");
     }
     for (policy, call) in [(R::Device, Call::StreamCopy), (R::Device, Call::Crc32c), (R::Registered, Call::Adopt), (R::Pageable, Call::StreamRead)] {
-        let m = says(policy, call, 0);
-        assert!(m.contains("the device failed, the file is not at fault") && m.contains(&format!("{call:?} was refused")), "{policy:?}: {m}");
+        let e = fails(policy, call, 0);
+        assert!(matches!(&e, FormatError::Device(m) if m.contains(&format!("{call:?} was refused"))), "{policy:?}: {e:?}");
+        assert!(e.to_string().starts_with("the device failed, the file is not at fault: "), "{policy:?}: {e}");
     }
     // Memory that a device does not hand back: the same when the store is taken off it.
     let mut device = Device::new(true);
     let (mut store, _) = MmapStore::open_on(&path, tier(R::Registered), &mut device).unwrap();
     device.keeps = true;
-    let m = store.unload(&mut device).unwrap_err().to_string();
-    assert!(m.contains("the device failed, the file is not at fault") && m.contains("cudaHostUnregister"), "{m}");
+    let e = store.unload(&mut device).unwrap_err();
+    assert!(matches!(&e, FormatError::Device(m) if m.contains("cudaHostUnregister")), "{e:?}");
     // What the device cannot do at all keeps its own kind, and a file that is not there its own text.
     let mut device = Device::new(true);
     device.fails = Some((Call::HostPtr, 0));

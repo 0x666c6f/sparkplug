@@ -66,34 +66,39 @@ type Sequence = (usize, Vec<u32>);
 /// out of tolerance and goes on with the device's result, so an export that does not look here writes that result into
 /// a shard and ends with 0.
 #[derive(Debug, Clone, Default, PartialEq)]
-struct Parity {
+pub(crate) struct Parity {
     /// Launches that the shadow backend has seen.
-    launches: u64,
+    pub launches: u64,
     /// Comparisons out of tolerance, and the first of them in words.
-    failed: u64,
-    failures: Vec<String>,
+    pub failed: u64,
+    pub failures: Vec<String>,
     /// Kernel families that the device does not run: what they wrote is the reference backend's.
-    reference_only: Vec<&'static str>,
+    pub reference_only: Vec<&'static str>,
     /// The table of `bench --suite parity`.
-    table: String,
+    pub table: String,
 }
 
 impl Parity {
     /// Refuses what the device computed out of tolerance, and what it did not compute at all.
     fn held(&self) -> Result<()> {
+        self.verdict("these are no taps of the device")
+    }
+
+    /// [`Parity::held`] for any command: `so` is what follows from a kernel family that the device does not run.
+    pub(crate) fn verdict(&self, so: &str) -> Result<()> {
         if self.failed > 0 {
             let first = self.failures.first().map_or_else(String::new, |f| format!(", the first: {f}"));
             return Err(Fail::new(DEVICE_FAULT, format!("kernel parity: {} comparisons out of tolerance{first}", self.failed)));
         }
         if !self.reference_only.is_empty() {
             let families = self.reference_only.join(", ");
-            return Err(Fail::new(DEVICE_FAULT, format!("kernel parity: the device does not run {families}, so these are no taps of the device")));
+            return Err(Fail::new(DEVICE_FAULT, format!("kernel parity: the device does not run {families}, so {so}")));
         }
         Ok(())
     }
 
-    /// The table and the verdict, on stderr: stdout has the shards.
-    fn say(&self) {
+    /// The table and the verdict, on stderr: stdout has what the command was asked for.
+    pub(crate) fn say(&self) {
         say(self.table.trim_end());
         self.failures.iter().for_each(|f| say(format_args!("FAIL {f}")));
         say(format_args!(
@@ -108,7 +113,7 @@ impl Parity {
 
 /// The report of the shadow backend that the engine runs on, and `None` on every other backend.
 #[cfg(feature = "cuda")]
-fn compared(shadow: &Option<ParityHandle>) -> Option<Parity> {
+pub(crate) fn compared(shadow: &Option<ParityHandle>) -> Option<Parity> {
     let report = shadow.as_ref()?.snapshot();
     Some(Parity {
         launches: report.families.values().map(|f| f.launches).sum(),
@@ -121,7 +126,7 @@ fn compared(shadow: &Option<ParityHandle>) -> Option<Parity> {
 
 /// A build without the kernels has no shadow backend.
 #[cfg(not(feature = "cuda"))]
-fn compared(_: &Option<ParityHandle>) -> Option<Parity> {
+pub(crate) fn compared(_: &Option<ParityHandle>) -> Option<Parity> {
     None
 }
 
