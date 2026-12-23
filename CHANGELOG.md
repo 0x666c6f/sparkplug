@@ -261,6 +261,9 @@ All notable changes to this project are documented in this file. The format is b
   of them. Steps that no program takes, and factors that make no sense, are refused.
 - The checks of `tools/kernel_lab`, `tools/p4_p5_proto` and `tools/ci`, and those of the scripts that go through a
   checkpoint or the compiled kernels, fail where they could not look. Several had passed without having checked anything.
+- The memory plan of `serve`, `run`, `bench` and `doctor` has the scratch memory of `--expert-ring` as the engine
+  allocates it. It had planned 622 MiB more for the real model, the scratch without the ring, and could refuse a start
+  that fits.
 
 ## [0.1.0] - 2026-12-22
 

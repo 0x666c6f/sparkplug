@@ -280,7 +280,7 @@ fn plan_for(store: &MmapStore, backend: &dyn Backend, e: &EngineArgs, p: &PoolAr
     let (arch, router, profile, max_context) = architecture(store, e)?;
     let profile = resolve_runtime_profile(profile, &router, store.tensors()).map_err(|err| Fail::usage(err.to_string()))?.resolved;
     let step = memory::step_size(arch.as_ref(), profile, backend.caps().step_entries, backend.max_program_rows());
-    Ok(Plan { comes_with_use: backend.caps().is_reference, ..Plan::new(store, arch.as_ref(), step, e, p, max_context) })
+    Ok(Plan { comes_with_use: backend.caps().is_reference, ..Plan::new(store, arch.as_ref(), step, backend.expert_ring(), e, p, max_context) })
 }
 
 /// Makes the backend and places the weights on it. `checked` runs between the two, when the artifact

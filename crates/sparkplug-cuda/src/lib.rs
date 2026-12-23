@@ -21,6 +21,10 @@ pub mod shadow;
 pub mod levers;
 pub mod step_graph;
 
+/// The ring that K07 has for the experts of a prefill pass (`kernels/k07_ring.cu`): 24 places of 96 routes. A
+/// build without the kernels knows it too, for what a start on the device would take of its memory.
+pub const EXPERT_RING: sparkplug_core::backend::ExpertRing = sparkplug_core::backend::ExpertRing { n_mid: 4096, k_lat: 768, slots: 24 * 96 };
+
 /// Whether this build links the CUDA kernels.
 pub const fn compiled_with_cuda() -> bool {
     cfg!(feature = "cuda")
@@ -255,9 +259,8 @@ impl sparkplug_core::backend::Backend for CudaBackend {
     fn max_window_rows(&self) -> u32 {
         sparkplug_core::arch::WindowLimits::MAX_ROWS
     }
-    /// `kernels/k07_ring.cu`: 24 places of 96 routes.
     fn expert_ring(&self) -> Option<sparkplug_core::backend::ExpertRing> {
-        Some(sparkplug_core::backend::ExpertRing { n_mid: 4096, k_lat: 768, slots: 24 * 96 })
+        Some(EXPERT_RING)
     }
     fn host_ptr(&self, dev: sparkplug_core::backend::Dev, bytes: u64) -> Option<*mut u8> {
         self.inner.host_range(dev, bytes)
