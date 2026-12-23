@@ -69,11 +69,11 @@ warmup = true
 | 2 | usage error (bad flag, bad value, missing file argument, a result that would overwrite a file the command reads) |
 | 3 | invalid artifact (magic, version, checksum, truncated, an architecture or recipe id that does not exist, a header that names another architecture than the parameters, a tensor missing or not the one its parameters call for) |
 | 4 | device unsupported or CUDA initialisation failed. Also a model that the backend has no kernels for, a parameter, a recipe or a router setting that this version has no program for, and in `convert` a recipe that is not the checkpoint's and an architecture, a key or a tensor that it does not know ([WEIGHT_FORMAT.md](WEIGHT_FORMAT.md) §8.2) |
-| 5 | insufficient memory for the requested configuration, `--memory-reserve` included |
+| 5 | insufficient memory for the requested configuration, `--memory-reserve` included. Also a device that runs out of memory while the weights are placed on it |
 | 6 | I/O error: a file that cannot be read or written, a port that cannot be bound, a stdout that takes nothing |
 | 7 | conversion source mismatch (shape, dtype, count or magic differs from what the architecture declares, a weight is NaN or infinite, or a quantisation scale does not fit its weights) |
 | 8 | verification failed (`convert --verify`), or a gate failed or was not established (`bench --gate`) |
-| 9 | device fault during serving: a device error, a crash of the engine or non-finite logits that keep coming (the fourth request within 5 minutes, [ARCHITECTURE.md](ARCHITECTURE.md) §9.4), while answering requests or while draining; any fault in the `--warmup` step; an engine that hangs (`--stall-timeout`); a wrong answer in a self-check (`--self-check`). Also a request of `run` or `bench` that the engine gave up, as for non-finite logits, and a kernel that `bench --suite parity` finds wrong |
+| 9 | device fault during serving: a device error, a crash of the engine or non-finite logits that keep coming (the fourth request within 5 minutes, [ARCHITECTURE.md](ARCHITECTURE.md) §9.4), while answering requests or while draining; any fault in the `--warmup` step; an engine that hangs (`--stall-timeout`); a wrong answer in a self-check (`--self-check`). Also a device that fails while the weights are placed on it; a request of `run` or `bench` that the engine gave up, as for non-finite logits; and a kernel that `bench --suite parity` finds wrong |
 | 130 / 143 | terminated by SIGINT / SIGTERM after a second signal |
 
 The first SIGINT or SIGTERM starts a graceful drain; the second exits immediately. While `serve` drains,

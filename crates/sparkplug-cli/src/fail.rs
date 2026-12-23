@@ -69,6 +69,9 @@ impl From<FormatError> for Fail {
             FormatError::Io(_) => IO,
             FormatError::Inventory(_) => SOURCE_MISMATCH,
             FormatError::Unsupported(_) => DEVICE_UNSUPPORTED,
+            // The device's, while the weights were placed: not a file that cannot be read.
+            FormatError::OutOfMemory(_) => OUT_OF_MEMORY,
+            FormatError::Device(_) => DEVICE_FAULT,
             FormatError::BadMagic | FormatError::Version(_) | FormatError::Truncated(_) | FormatError::Checksum(_) | FormatError::Invalid(_) => {
                 INVALID_ARTIFACT
             }
@@ -161,6 +164,11 @@ mod tests {
     #[test]
     fn the_exit_code_says_whose_fault_it_is() {
         let of = |f: Fail| (f.code, f.message);
+        // A device that has no memory for the weights, or fails under them, used to end a start with 6, as a file
+        // that cannot be read does.
+        assert_eq!(of(FormatError::OutOfMemory("OutOfMemory(4096)".into()).into()).0, OUT_OF_MEMORY);
+        assert_eq!(of(FormatError::Device("Device(\"cudaMemcpy\")".into()).into()).0, DEVICE_FAULT);
+        assert_eq!(of(FormatError::Io("m.splug: No such file or directory".into()).into()).0, IO);
         assert_eq!(of(StateError::Exhausted("no slot".into()).into()).0, OUT_OF_MEMORY);
         assert_eq!(of(StateError::Backend(BackendError::OutOfMemory(7)).into()).0, OUT_OF_MEMORY);
         assert_eq!(of(StateError::Backend(BackendError::Unsupported("a pool".into())).into()).0, DEVICE_UNSUPPORTED);
