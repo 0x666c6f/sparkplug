@@ -190,7 +190,7 @@ path.line { fill: none; stroke: var(--c); stroke-width: 2; stroke-linejoin: roun
 .segment.c-free { color: var(--ink); }
 .segment.c-aqua, .segment.c-orange, .segment.c-grey, .segment.c-ram { color: #0b0b0b; }
 .segment.c-slots { color: light-dark(#ffffff, #0b0b0b); }
-.segment.c-ssd { color: light-dark(#0b0b0b, #ffffff); }
+.segment.c-ssd, .segment.c-p50 { color: light-dark(#0b0b0b, #ffffff); }
 .parts { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 6px 24px; margin-top: 14px; }
 .parts li { color: var(--ink-2); }
 .parts b { margin-left: auto; white-space: nowrap; font-variant-numeric: tabular-nums; }
@@ -259,6 +259,10 @@ td small { display: block; }
 .level { white-space: nowrap; }
 #r-now tbody tr:hover, #r-finished tbody tr:hover { background: var(--plane); cursor: pointer; }
 .pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 8px 32px; margin-top: 12px; }
+/* The two bars are on one line, whichever of the sentences above them is longer. */
+#o-limits .pair { margin-top: 0; }
+#o-limits .pair > div { display: grid; grid-row: span 6; grid-template-rows: subgrid; align-items: start; gap: 8px; }
+#o-limits .pair > div > * { margin: 0; }
 
 @media (max-width: 1180px) {
   .w4, .w5, .w6, .w7, .w8 { grid-column: span 12; }

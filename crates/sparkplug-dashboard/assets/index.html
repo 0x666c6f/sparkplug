@@ -63,7 +63,7 @@
 
 <section id="overview" aria-labelledby="overview-title" hidden>
   <h2 id="overview-title">Overview</h2>
-  <p class="lead">Is the server well, and how fast is it?</p>
+  <p class="lead">Is the server well, how fast is it, and what holds it back?</p>
   <div id="o-tiles" class="tiles"></div>
   <div class="cards">
     <section id="o-decode" class="card w8">
@@ -77,6 +77,10 @@
     <section id="o-prefill" class="card w8">
       <div class="card-head"><div><h3>Prefill</h3><p>Prompt tokens read per second, while a prompt is read</p></div></div>
       <div class="plot"></div>
+    </section>
+    <section id="o-limits" class="card w12">
+      <div class="card-head"><div><h3>What holds it back</h3><p>Where the time goes. The largest part is worth working on first.</p></div></div>
+      <div class="pair"><div id="o-throughput"></div><div id="o-first"></div></div>
     </section>
     <section class="card w12">
       <div class="card-head"><div><h3>Streams</h3><p>A row for each slot: its request, and where the time of that request went</p></div>
