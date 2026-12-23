@@ -8,11 +8,15 @@ Usage:
 Reads no file and touches no device. Byte counts are recomputed from tensor shapes with the layout
 rules of docs/WEIGHT_FORMAT.md §8 (the rules tools/byte_budget.py applies to the checkpoint headers).
 The step model is docs/SPEC.md §4.1. The TP = 2 terms are the split and the link model of
-docs/ADRs/ADR-009; the trellis records are those of docs/ADRs/ADR-010; the lever stacks and the dense
-models are those of docs/V2_IDEAS.md §3.6 and §5.3.
+docs/ADRs/ADR-009 as first written (2026-12-21); the trellis records are those of docs/ADRs/ADR-010; the
+lever stacks and the dense models are those of docs/V2_IDEAS.md §3.6 and §5.3.
 
 `check()` reproduces the figures those documents publish before anything is printed, so a table can
-differ from them only where it goes beyond them. Everything printed is a projection: [ROOFLINE] where
+differ from them only where it goes beyond them. Of ADR-009 these are the figures of its first version,
+which ADR-012 and V2_IDEAS.md quote: 12.18 ms and 175.9 tok/s at c1, K = 2. ADR-009 as revised counts a
+rank's bytes in whole 128-byte lines and its waits on one time axis, and has 12.31 ms and 174.1 tok/s with
+the launch order of TP = 1; `check()` holds that figure against the revised terms too, and no table here
+is made from it. Everything printed is a projection: [ROOFLINE] where
 only bytes ÷ bandwidth is counted, [ESTIMATE] where launches, exchanges or an acceptance model are
 added. The only measurements are the constants M1_* below, quoted from docs/M1_NOTES.md, and the rows
 that say so.
@@ -85,6 +89,9 @@ TRELLIS = {h: 393216 * h + 58880 for h in (3, 4, 5, 6, 7, 8)}  # ADR-010 record,
 HYBRID_175 = (TRELLIS[3] + TRELLIS[4]) // 2  # half the routed-expert traffic at 1.5 bits, half at 2.0
 MAC_ROW = 4_875_221_729  # multiply-accumulates per row, CUDA_KERNELS.md §5 [TOOL]
 MAC_RATE = 1.60e13  # the baseline's average over a prefill pass, CUDA_KERNELS.md §5 [ESTIMATE]
+# ADR-009 as revised, c1 at K = 2 with the launch order of TP = 1: what a rank streams in whole 128-byte lines, and
+# how long it waits at the 111 exchanges of the step. Held by check(); the tables use the first version's terms.
+ADR009_REVISED_RANK_BYTES, ADR009_REVISED_WAIT_S = 2181.6e6, 1.30e-3
 
 same((DENSE_TRUNK, Q2, HEAD_FULL), (2_204_368_896, 251_658_240, 465_567_744))
 same((W25_EXPERT, MXFP4_EXPERT, DRAFT_FIXED, GDP_STATE), (1_769_472, 3_342_336, 143_044_608, L2_BYTES))
@@ -175,14 +182,15 @@ def step_s(c, bw=PRACTICAL, launch_s=LAUNCH_S):
 
 
 def tp2_rank_bytes(c):
-    """What one rank streams: half of what splits, all of what both ranks read (ADR-009, Context)."""
+    """What one rank streams: half of what splits, all of what both ranks read (ADR-009 as first written, Context)."""
     p = parts(c)
     both = 28 * GATE + 28 * LATENT + 8 * (DSA_KV + DSA_WQB + DSA_WK) + p["KV gather"] + p["indexer scan"] + c.passes * DRAFT_BOTH_RANKS
     return (streamed(c) - both) / 2 + both
 
 
 def tp2_link_s(c, base_s=9.7e-6, rail=98e9 / 8):
-    """ADR-009's link model: 8.7 µs one way plus 1 µs of skew per exchange, payload on one 98 Gb/s rail."""
+    """The link model of ADR-009 as first written: 8.7 µs one way plus 1 µs of skew per exchange, payload on one
+    98 Gb/s rail. The revised ADR-009 has no allowance for skew and counts the waits of a schedule instead."""
     draft_rows = c.k if c.drafter == "one-pass" else 1
     exchanges = 101 + 5 * c.passes
     payload = 72 * c.m * 12288 + 28 * c.m * 3072 + 1536 + c.passes * draft_rows * 40448
@@ -252,7 +260,8 @@ STACKS = [("as specified", AS_SPECIFIED), ("L1–L4", LOSSLESS), ("+ L6, exl3-2.
 
 
 def check():
-    """The figures SPEC.md §4, CUDA_KERNELS.md §4, ADR-009, ADR-010 and V2_IDEAS.md §3.6 and §5.3 publish."""
+    """The figures SPEC.md §4, CUDA_KERNELS.md §4, ADR-009 (as first written: ADR-012 and V2_IDEAS.md quote those),
+    ADR-010 and V2_IDEAS.md §3.6 and §5.3 publish."""
     a2, a2_live = A2, A2_LIVE
     k2, k0 = Cfg(), Cfg(k=0, full_head=True)
     near(streamed(k2) / MB, 4049.7, 0.05)
@@ -266,10 +275,14 @@ def check():
     near(step_s(LOSSLESS) * 1e3, 18.48, 0.006)
     near(a2 / step_s(LOSSLESS), 116.0, 0.06)
     near(a2_live / step_s(LOSSLESS), 111.1, 0.1)  # the document divides by the rounded 18.48 ms
-    near(tp2_rank_bytes(k2) / MB, 2147.7, 0.06)  # ADR-009
+    near(tp2_rank_bytes(k2) / MB, 2147.7, 0.06)  # ADR-009 as first written
     near(tp2_step_s(k2) * 1e3, 12.18, 0.006)
     near(a2 / tp2_step_s(k2), 175.9, 0.06)
     near(1 / tp2_step_s(k0), 103.3, 0.06)
+    same(101 + 5 * k2.passes, 111)  # ADR-009 as revised: the same step and exchanges, 12.31 ms and 174.1 tok/s
+    revised = ADR009_REVISED_RANK_BYTES / PRACTICAL + launches(k2) * LAUNCH_S + ADR009_REVISED_WAIT_S
+    near(revised * 1e3, 12.31, 0.006)
+    near(a2 / revised, 174.1, 0.06)
     exl3 = replace(k2, expert=TRELLIS[4])
     near(parts(exl3)["routed experts"] / MB, 1013.4, 0.05)  # ADR-010
     near(a2 / step_s(exl3), 113.2, 0.06)
