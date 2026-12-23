@@ -78,7 +78,8 @@ stage() {
       return $code
       ;;
     sdk) python_tests sdk/python/tests ;;
-    # What takes seconds and needs no more than Python, the longest first. The Kernel Lab's suites are there without
+    # What needs no more than the standard library of Python, the longest first: the eval harness's test_paired.py takes
+    # most of a minute, the rest seconds. Of the drafter trainer only the suites without NumPy and PyTorch: CI installs neither. The Kernel Lab's suites are there without
     # nvcc and recordings, so that this stage does the same on every machine, and without the two for which that is too
     # little: test_l2_hints.py has nothing left then, and test_k06_order.py takes half a minute. `kernels` runs all of them.
     tools)
@@ -88,8 +89,9 @@ stage() {
       shopt -s nullglob
       direct=(tools/test_*.py)
       shopt -u nullglob
-      printf '%s\0' tests/test_*.py tools/ci/test_ci.py tools/kernel_lab/test_{plan,anatomy,report,limits,exports,fake_export,lab}.py \
-        "${direct[@]}" tools/p4_p5_proto/test_*.py tools/step_sim/test_*.py tools/ci/test_analysis.py tools/prod_bench/test_*.py |
+      printf '%s\0' tools/sparkplug-eval/tests/test_*.py tests/test_*.py tools/ci/test_ci.py tools/kernel_lab/test_{plan,anatomy,report,limits,exports,fake_export,lab}.py \
+        "${direct[@]}" tools/p4_p5_proto/test_*.py tools/step_sim/test_*.py tools/ci/test_analysis.py tools/prod_bench/test_*.py \
+        tools/eagle3_hass_train/test_{taps_input,build_prompts,files,generate_onpolicy}.py |
         NVCC=/nvcc-is-for-the-kernels-stage KLAB_EXPORTS='' xargs -0 -n 1 -P "$jobs" bash -c 'python_tests "$1"' _ || code=1
       python3 -IB tools/prod_bench/ledger.py check || code=1
       return $code

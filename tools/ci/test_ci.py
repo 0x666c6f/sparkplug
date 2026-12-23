@@ -46,8 +46,11 @@ NOT_IN_TOOLS = {
     "tools/ci/test_hygiene.py": "hygiene",
     "tools/kernel_lab/test_k06_order.py": "kernels",  # half a minute of g++ and what it makes
     "tools/kernel_lab/test_l2_hints.py": "kernels",  # all of its tests need a compiler
-    "tools/eagle3_hass_train/": None,  # NumPy and PyTorch, for all but one
-    "tools/sparkplug-eval/": None,  # a minute
+    # The drafter trainer's suites that import NumPy or PyTorch, which CI does not install. Its others run in `tools`.
+    **dict.fromkeys(
+        f"tools/eagle3_hass_train/test_{name}.py"
+        for name in ("taps", "convert_taps", "dataset", "trunk", "pipeline", "model", "rollout", "train", "eagle3_hass")
+    ),
 }
 IN_TOOLS = [suite for suite in SUITES if not suite.startswith(tuple(NOT_IN_TOOLS))]
 
