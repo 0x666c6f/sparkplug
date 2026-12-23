@@ -26,8 +26,7 @@ use crate::collective::{channels, Collectives, Op, Stats};
 use crate::projection::PRACTICAL_GB_S;
 use crate::rankops::Rng;
 use crate::rankview::{
-    stage_launches, stage_launches_head, Accounting, Collective, ExchangePoint, Ffn, Head, Mixer, Plan, Read, Site, Split, Stage, StepShape, Tensor,
-    DRAFT_EXPERTS, RANKS,
+    stage_launches, stage_launches_head, Accounting, Collective, ExchangePoint, Ffn, Head, Mixer, Plan, Read, Site, Split, Stage, StepShape, Tensor, RANKS,
 };
 use crate::simlink::{ms_from_ps, Ps, SimFabric, Wire};
 use crate::TpError;
@@ -192,8 +191,7 @@ impl Program {
             let instances = plan.stage_instances(at, shape) as f64;
             let mean: [f64; RANKS] =
                 std::array::from_fn(|rank| ledger.entries.iter().filter(|e| e.name == role).map(|e| e.rank(rank, accounting)).sum::<f64>() / instances);
-            let distinct =
-                if t.read == Read::Experts { plan.distinct_experts(shape.rows()) } else { ((DRAFT_EXPERTS * shape.slots) as f64).min(t.rows as f64) };
+            let distinct = if t.read == Read::Experts { plan.distinct_experts(shape.rows()) } else { plan.draft_experts(shape.slots) };
             let drawn = expert_bytes(plan, t, draw_count(distinct, rng), accounting, rng);
             std::array::from_fn(|rank| (all[rank] - mean[rank]).max(0.0) + drawn[rank])
         };
