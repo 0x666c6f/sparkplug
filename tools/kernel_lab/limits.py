@@ -602,15 +602,20 @@ def k10(g, rows):
 SCORE_ROWS = 256  # hybrid.rs: the rows of scores the scratch holds
 MAX_CONTEXT = 524288  # hybrid.rs MAX_CONTEXT_CAP; the engine may serve less
 SMQA_DECODE_ROWS, SMQA_CHUNK, SMQA_HEADS = 8, 32, 16
+MAX_HEAD_DIM, MAX_IDX, MAX_IDX_HEADS = 256, 256, 8  # of attention; an indexer's key and head weights together; its heads
 
 
-def k11_entries(rows, entry_rows):
+def check_k11(g, rows, entry_rows):
     if entry_rows and (rows % entry_rows or rows // entry_rows > MAX_ENTRIES):
         raise DoesNotFit(f"K11: {rows // entry_rows} entries; a step has at most {MAX_ENTRIES} (SPK_MAX_ENTRIES)")
+    if g.head_dim > MAX_HEAD_DIM or g.head_dim % 4 or g.idx_dim % 4 or g.idx_heads > MAX_IDX_HEADS or g.idx_dim + g.idx_heads > MAX_IDX:
+        raise DoesNotFit(f"K11: {g.idx_heads} indexer heads of {g.idx_dim}, or head dimension {g.head_dim}")
 
 
 def k11_append(g, rows, from_ctl=True, max_context=MAX_CONTEXT, entry_rows=0):
-    k11_entries(rows, entry_rows)
+    check_k11(g, rows, entry_rows)
+    if g.d_model % 64:
+        raise DoesNotFit(f"K11: d_model {g.d_model} is no multiple of 64")
     nout = g.idx_dim + g.idx_heads
     out = []
     for group in split_rows(rows, SCORE_ROWS * max_context // nout):
@@ -629,7 +634,7 @@ def k11_topk(g, rows, start=None, entry_rows=0, pairs=True):
     def fits(share):
         return keys + share * q <= BLOCK_SHARED_DEFAULT
 
-    k11_entries(rows, entry_rows)
+    check_k11(g, rows, entry_rows)
     span = 256 if 256 * (g.idx_dim + 4) <= 40 * 1024 else 128
     keys, q = span * (g.idx_dim + 4), g.idx_heads * (g.idx_dim + pairs) * 4
     out, first = [], 0
@@ -656,7 +661,7 @@ def k12(g, rows, parts_floats=None, entry_rows=0):
     """`parts_floats`: the scratch for partial sums; by default what hybrid.rs plans for a batched engine.
     A row of a batch is split over as many blocks as if its entry were the whole call: that split is the
     order of its sums."""
-    if g.head_dim % 4 or g.head_dim > 256 or g.attn_heads > SMQA_HEADS:
+    if g.head_dim % 4 or g.head_dim > MAX_HEAD_DIM or g.attn_heads > SMQA_HEADS:
         raise DoesNotFit(f"K12: {g.attn_heads} heads of {g.head_dim}")
     chunks = ceil_div(g.idx_topk, SMQA_CHUNK)
     if parts_floats is None:

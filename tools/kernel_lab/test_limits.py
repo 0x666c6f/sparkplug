@@ -410,6 +410,11 @@ def prefill_calls(g, passes=(1, 3, 4, 8, 9, 15, 16, 97, 255, 256, 2047, 2049, 49
         yield f"smqa {rows} 0 {g.attn_heads} {g.head_dim} {g.idx_topk} {parts}", lambda r=rows: limits.k12(g, r)
 
 
+def calls_of(g, *ops):
+    """Those calls of steps and prefill whose line starts with one of `ops`."""
+    return [c for c in (*step_calls(g), *prefill_calls(g)) if c[0].startswith(ops)]
+
+
 def random_geometry(rng):
     """A geometry the launchers do not reject for its divisibility, though the mixers may not take it. Its experts have
     the one shape of the batch kernel now and then, or one side of it."""
@@ -498,6 +503,21 @@ class AgainstTheLaunchers(unittest.TestCase):
         self.assertEqual(status, 0, message)
         self.assertEqual((launches[0].kernel, launches[0].shared), ("k_head_screen_rows<32,2,8>", 99_328))
 
+    def refuse(self, *ops, **other):
+        """Both refuse each of these calls, of the model with other dimensions."""
+        with self.subTest(ops, **other):
+            made, refused = self.compare(calls_of(replace(NANO, **other), *ops))
+            self.assertGreater(made, 0)
+            self.assertEqual(refused, made)
+
+    def test_an_indexer_that_k11_has_no_kernel_for(self):
+        """It fitted, said limits.py of any indexer; and of one that is wider than the scratch for scores, a traceback."""
+        for other in (dict(head_dim=260), dict(head_dim=30), dict(idx_dim=126), dict(idx_heads=9), dict(idx_dim=252, idx_heads=5), dict(idx_dim=2**28)):
+            self.refuse("dsa ", **other)
+        self.refuse("dsa 0", d_model=3104)  # only the append reads the weights, in whole lines
+        self.compare(calls_of(replace(NANO, d_model=3104), "dsa 1"))
+        self.compare(calls_of(replace(NANO, idx_dim=252, head_dim=4), "dsa "))
+
     def test_random_geometries(self):
         rng = random.Random(6)
         calls = []
@@ -543,6 +563,10 @@ class Constants(unittest.TestCase):
         (limits.RING_PLACES, "sparkplug-cuda/kernels/k07_ring.cu", r"define SPK_K07_RING (\d+)"),
         (limits.RING_ROUTES, "sparkplug-cuda/kernels/k07_ring.cu", r" kChunk = (\d+)"),
         (limits.SMQA_DECODE_ROWS, "sparkplug-cuda/kernels/k11_dsa.cu", r" kSmqaDecodeRows = (\d+)"),
+        (limits.SMQA_HEADS, "sparkplug-cuda/kernels/k11_dsa.cu", r" kSmqaHeads = (\d+)"),
+        (limits.MAX_HEAD_DIM, "sparkplug-cuda/kernels/k11_dsa.cu", r" kMaxHeadDim = (\d+)"),
+        (limits.MAX_IDX, "sparkplug-cuda/kernels/k11_dsa.cu", r" kMaxIdx = (\d+)"),
+        (limits.MAX_IDX_HEADS, "sparkplug-cuda/kernels/k11_dsa.cu", r" kMaxIdxHeads = (\d+)"),
         (limits.BLOCK_SHARED, "sparkplug-cuda/kernels/k13_screen.cu", r" kRowsSmem = (\d+)"),
         (limits.SCREEN_THREADS, "sparkplug-cuda/kernels/k13_screen.cu", r" kScreenThreads = (\d+)"),
         (limits.SCREEN_BLOCKS, "sparkplug-cuda/shim/rt_internal.h", r"define SPK_SCREEN_MAX_BLOCKS (\d+)"),
