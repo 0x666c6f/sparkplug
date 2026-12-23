@@ -22,11 +22,15 @@
 //! - **Time between tokens**: the gaps between the chunks of a stream, as in [`crate::decode`].
 //! - **Served**: requests answered, and tokens received, a second, between the arrival of the first request that counts
 //!   and of the first after those that do.
-//! - **Refused**: answered with HTTP 429 or 503. Whatever else goes wrong is a failure.
+//! - **Refused**: answered with HTTP 429 or 503. Whatever else goes wrong is a failure, and so is an answer that the server
+//!   gave up: none of its times count.
 //!
 //! **Limits.** With a limit for the TTFT and one for the time between tokens, a rate keeps them if a
 //! percentile of both does and every request was answered. [`next_rate`] then looks for the highest such
 //! rate.
+//!
+//! **A server that dies.** The search goes up until something breaks, and that may be the server. A rate at which every
+//! request fails ends the run, and what was measured before it is still a result ([`cut_short`]).
 use std::fmt::{self, Write as _};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
@@ -440,10 +444,12 @@ pub fn next_rate(tried: &[(f64, bool)]) -> Option<f64> {
     format!("{next:.2e}").parse().ok()
 }
 
-/// Measures every rate, then looks for the highest that keeps the limits, if there are limits.
+/// Measures every rate, then looks for the highest that keeps the limits, if there are limits. It ends at a rate at which
+/// every request fails: that says nothing about the rate, and the next one would go the same way. If it is the first, there
+/// is no result.
 pub fn run(t: &Target, cfg: &LoadConfig, log: &mut dyn FnMut(String)) -> Result<Value, String> {
     let (mut rounds, mut tried): (Vec<Value>, Vec<(f64, bool)>) = (vec![], vec![]);
-    let mut alone = false;
+    let (mut alone, mut cut_short) = (false, Value::Null);
     loop {
         let round = rounds.len();
         let searches = cfg.limits.is_some() && cfg.search && !alone && round < cfg.rates.len() + MOST_SEARCHED;
@@ -452,8 +458,12 @@ pub fn run(t: &Target, cfg: &LoadConfig, log: &mut dyn FnMut(String)) -> Result<
         log(format!("load: {rate} a second: {} requests in {:.0} s", plan.len(), plan.len() as f64 / rate));
         let r = Round { rate, edge: cfg.edge, sent: send(t, cfg, plan) };
         if r.failed() == r.sent.len() {
-            let why = r.sent.iter().find_map(|s| s.stream.error.as_deref()).unwrap_or("?");
-            return Err(format!("load: at {rate} a second every request failed: {why}"));
+            let error = r.sent.iter().find_map(|s| s.stream.error.as_deref()).unwrap_or("?");
+            if rounds.is_empty() {
+                return Err(all_failed(rate, error));
+            }
+            cut_short = json!({"rate": rate, "error": error});
+            break;
         }
         let broken = cfg.limits.as_ref().map(|l| r.broken(l));
         let p95 = |xs: Vec<f64>| report::num(stats::percentile(&xs, 95.0), 0);
@@ -477,7 +487,17 @@ pub fn run(t: &Target, cfg: &LoadConfig, log: &mut dyn FnMut(String)) -> Result<
         rounds.push(r.json(cfg.limits.as_ref()));
     }
     let (kept, broken) = bracket(&tried);
-    Ok(json!({"rates": rounds, "highest": cfg.limits.as_ref().map(|_| json!({"kept": kept, "broken": broken}))}))
+    Ok(json!({"rates": rounds, "highest": cfg.limits.as_ref().map(|_| json!({"kept": kept, "broken": broken})), "cut_short": cut_short}))
+}
+
+fn all_failed(rate: f64, error: &str) -> String {
+    format!("at {rate} a second every request failed: {error}")
+}
+
+/// Where a run ended before its time, and why; `None` if it measured all it set out to.
+pub fn cut_short(e: &Value) -> Option<String> {
+    let cut = &e["results"]["cut_short"];
+    Some(all_failed(cut["rate"].as_f64()?, cut["error"].as_str()?))
 }
 
 /// The rates of a result, from the lowest.
@@ -606,9 +626,12 @@ pub fn markdown(e: &Value) -> String {
             (Some(kept), Some(broken)) => {
                 writeln!(md, "\n**Highest rate within the limits: {kept} requests a second** ({limits}). The next one tried, {broken}, is beyond.")
             }
-            (Some(kept), None) => writeln!(md, "\n**{kept} requests a second are within the limits** ({limits}), and no higher rate was tried."),
+            (Some(kept), None) => writeln!(md, "\n**{kept} requests a second are within the limits** ({limits}), and no higher rate was measured."),
             _ => writeln!(md, "\n**No rate that was tried is within the limits** ({limits})."),
         };
+    }
+    if let Some(why) = cut_short(e) {
+        let _ = writeln!(md, "\n**The run was cut short**: {}. What is here was measured before that.", report::cell(&why, 300));
     }
     // The TTFT of a mix is mostly the length of the prompts, so each kind has its own.
     let kinds = |r: &Value| -> Vec<(bool, u64)> {
@@ -635,7 +658,7 @@ pub fn markdown(e: &Value) -> String {
 
 /// Two results side by side at the rates both have, what they do not have in common, and the numbers.
 pub fn comparison(control: &Value, candidate: &Value) -> (String, Vec<String>, Value) {
-    let mut md = String::from("| requests/s | served/s control | candidate | TTFT p95 ms ctl / cand | between tokens p95 ms ctl / cand | refused ctl / cand |\n|---:|---:|---:|---:|---:|---:|\n");
+    let mut md = String::from("| requests/s | served/s control | candidate | TTFT p95 ms ctl / cand | between tokens p95 ms ctl / cand | refused ctl / cand | failed ctl / cand |\n|---:|---:|---:|---:|---:|---:|---:|\n");
     let mut rows = vec![];
     for y in rates(candidate) {
         let Some(x) = rates(control).into_iter().find(|x| x["rate"] == y["rate"]) else { continue };
@@ -643,13 +666,14 @@ pub fn comparison(control: &Value, candidate: &Value) -> (String, Vec<String>, V
         let served = |r: &Value| report::num(r["served_per_s"].as_f64(), 2);
         let _ = writeln!(
             md,
-            "| {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} |",
             plain(&y["rate"]),
             served(x),
             served(y),
             both(&|r| report::num(r["ttft_ms"]["p95"].as_f64(), 0)),
             both(&|r| report::num(r["itl_ms"]["p95"].as_f64(), 1)),
-            both(&|r| r["refused"].to_string())
+            both(&|r| r["refused"].to_string()),
+            both(&|r| r["failed"].to_string())
         );
         let side = |r: &Value| json!({"served_per_s": r["served_per_s"], "ttft_ms": r["ttft_ms"], "itl_ms": r["itl_ms"], "refused": r["refused"], "failed": r["failed"]});
         rows.push(json!({"rate": y["rate"], "control": side(x), "candidate": side(y)}));
@@ -664,8 +688,12 @@ pub fn comparison(control: &Value, candidate: &Value) -> (String, Vec<String>, V
         let (x, y) = (&control["config"][*field], &candidate["config"][*field]);
         (x != y).then(|| format!("load: `{field}` differs ({x} against {y}): not the same requests"))
     };
+    let mut warnings: Vec<String> = same.iter().filter_map(warning).collect();
+    for (side, e) in [("control", control), ("candidate", candidate)] {
+        warnings.extend(cut_short(e).map(|why| format!("load: the {side}'s run was cut short, {why}")));
+    }
     let j = json!({"rates": rows, "highest": {"control": highest(control), "candidate": highest(candidate)}});
-    (md, same.iter().filter_map(warning).collect(), j)
+    (md, warnings, j)
 }
 
 #[cfg(test)]
@@ -891,7 +919,21 @@ mod tests {
         assert!(!md.contains("- At 1 "), "nothing to say about the other: {md}");
         assert!(!md.contains("by the tokens of the prompt"), "one kind of prompt needs no table: {md}");
 
-        assert!(markdown(&result(&[slow], limits)).contains("**No rate that was tried is within the limits**"));
+        assert!(markdown(&result(&[slow], limits.clone())).contains("**No rate that was tried is within the limits**"));
+        // One that every request failed at was tried as well, and tells nothing about the rates.
+        let mut cut = result(&[round(steady(), 2)], limits);
+        cut["results"]["cut_short"] = json!({"rate": 2.0, "error": "cannot connect: h:1"});
+        let md = markdown(&cut);
+        assert!(
+            md.contains(
+                "**1 requests a second are within the limits** (TTFT p95 ≤ 250 ms, time between tokens p95 ≤ 150 ms), and no higher rate was measured."
+            ),
+            "{md}"
+        );
+        assert!(
+            md.contains("**The run was cut short**: at 2 a second every request failed: cannot connect: h:1. What is here was measured before that."),
+            "{md}"
+        );
         let free = markdown(&result(&[round(steady(), 2)], None));
         assert!(!free.contains("within the limits") && free.contains("| 0 | 0 | — |"), "{free}");
     }
@@ -932,10 +974,19 @@ mod tests {
         let slow = Round { rate: 1.0, edge: 2, sent: (0..10).map(|i| answered(f64::from(i), 0.4, 0.1)).collect() };
         let mut b = result(&[slow, Round { rate: 3.0, ..round(steady(), 2) }], limits);
         let (md, warnings, j) = comparison(&a, &b);
-        assert!(md.contains("| 1 | 1.00 | 1.00 | 200 / 400 | 100.0 / 100.0 | 0 / 0 |"), "{md}");
+        assert!(md.contains("| 1 | 1.00 | 1.00 | 200 / 400 | 100.0 / 100.0 | 0 / 0 | 0 / 0 |"), "{md}");
         assert!(!md.contains("| 3 |") && md.contains("control 1, candidate none."), "{md}");
         assert_eq!((warnings.len(), j["rates"].as_array().unwrap().len(), j["highest"]["control"].as_f64()), (0, 1, Some(1.0)));
         b["config"]["seed"] = json!(43);
         assert_eq!(comparison(&a, &b).1, ["load: `seed` differs (42 against 43): not the same requests"]);
+
+        // The numbers of a server that fails some and answers the others in time look as good as any.
+        let mut sent = steady();
+        (sent[3], sent[4], sent[5]) = (failed(3.0, None), failed(4.0, Some(429)), failed(5.0, None));
+        let mut c = result(&[round(sent, 2)], None);
+        c["results"]["cut_short"] = json!({"rate": 2.0, "error": "cannot connect: h:1"});
+        let (md, warnings, _) = comparison(&a, &c);
+        assert!(md.contains("| 1 | 1.00 | 0.50 | 200 / 200 | 100.0 / 100.0 | 0 / 1 | 0 / 2 |"), "{md}");
+        assert!(warnings.contains(&"load: the candidate's run was cut short, at 2 a second every request failed: cannot connect: h:1".into()), "{warnings:?}");
     }
 }

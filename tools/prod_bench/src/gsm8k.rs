@@ -23,7 +23,7 @@ use std::time::Instant;
 use fancy_regex::Regex;
 use serde_json::{json, Map, Value};
 
-use crate::openai::Target;
+use crate::openai::{self, Target};
 use crate::stats;
 
 pub const INSTRUCTION: &str =
@@ -241,10 +241,11 @@ pub fn run(t: &Target, items: &[Item], cfg: &GsmConfig, out: Option<&mut (dyn Wr
     (rows, wall_s)
 }
 
-/// The harness's summary of a run's rows (`wall_s` as measured by the caller), plus `errors`.
+/// The harness's summary of a run's rows (`wall_s` as measured by the caller), plus `errors`. What came of a failed request
+/// is no correct answer, whatever its row says.
 pub fn summary(rows: &[Value], wall_s: Option<f64>) -> Value {
     let n = rows.len();
-    let correct = rows.iter().filter(|r| r["correct"] == true).count();
+    let correct = rows.iter().filter(|r| r["correct"] == true && !failed(r)).count();
     let tokens: u64 = rows.iter().filter_map(|r| r["completion_tokens"].as_u64()).sum();
     json!({
         "n": n, "correct": correct, "accuracy_pct": if n > 0 { 100.0 * correct as f64 / n as f64 } else { 0.0 },
@@ -270,9 +271,10 @@ pub fn load_rows(path: &Path) -> Result<Vec<Value>, String> {
     Ok(rows)
 }
 
-/// Whether a row stands for a request that failed rather than for an answer.
+/// Whether a row stands for a request that failed rather than for an answer. A harness that took what the server sent for
+/// one has written no error, and the `finish_reason` still tells.
 pub fn failed(row: &Value) -> bool {
-    row.get("error").is_some_and(|e| !e.is_null()) || row["finish_reason"] == "error"
+    row.get("error").is_some_and(|e| !e.is_null()) || row["finish_reason"].as_str().is_some_and(openai::gave_up)
 }
 
 /// Rows keyed by `idx`, with the compact fields a pairing and a report need.
@@ -464,7 +466,14 @@ mod tests {
         // loses 12 others. Counted as wrong answers the 12 failures would hide the loss: p = 1.
         let row = |idx: u64, correct: bool| json!({"idx": idx, "gold": "1", "correct": correct, "finish_reason": "stop"});
         let error = |idx: u64| json!({"idx": idx, "gold": "1", "correct": false, "finish_reason": "error", "error": "HTTP 500"});
-        let control: Vec<Value> = (0..300).map(|i| if i < 12 { error(i) } else { row(i, true) }).collect();
+        // The row of a harness that took for an answer what vLLM sent when it shut down.
+        let aborted = |idx: u64| json!({"idx": idx, "gold": "1", "correct": false, "finish_reason": "abort"});
+        let one = |i: u64| match i {
+            0..=5 => error(i),
+            6..=11 => aborted(i),
+            _ => row(i, true),
+        };
+        let control: Vec<Value> = (0..300).map(one).collect();
         let candidate: Vec<Value> = (0..300).map(|i| row(i, !(100..112).contains(&i))).collect();
         assert_eq!(mcnemar_as_wrong_answers(&control, &candidate), 1.0);
         let p = pair(&control, &candidate).unwrap();
@@ -476,6 +485,8 @@ mod tests {
         broken[50] = json!({"idx": 50, "gold": "1", "correct": true, "finish_reason": "error"});
         let p = pair(&(0..300).map(|i| row(i, true)).collect::<Vec<_>>(), &broken).unwrap();
         assert_eq!((p.items, p.lost.len(), p.control_failed.len()), (300, 13, 0));
+        let counts = |rows: &[Value]| ["correct", "errors"].map(|k| summary(rows, None)[k].as_u64().unwrap());
+        assert_eq!((counts(&control), counts(&candidate), counts(&broken)), ([288, 12], [288, 0], [287, 1]));
         assert!(!failed(&json!({"idx": 1, "error": null, "finish_reason": "length"})) && failed(&json!({"finish_reason": "error"})));
     }
 

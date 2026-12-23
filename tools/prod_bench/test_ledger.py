@@ -107,6 +107,20 @@ class OfProdBench(unittest.TestCase):
         results["highest"]["kept"] = None
         self.assertIn("60 ms: none; at 0.5/s", row(prod("load", {**config, "shared": 0.0}, results))[1])
         self.assertIn("nothing shared", row(prod("load", {**config, "shared": 0.0}, results))[0])
+        # A server that died in the search: what was measured until then is a row, and the row says so.
+        results["cut_short"] = {"rate": 2.8, "error": "cannot connect: h:8011: Connection refused"}
+        results["rates"][-1]["failed"] = 60
+        self.assertEqual(row(prod("load", config, results))[1].split(" ms, ")[-1], "7 of 100 refused, 60 failed; cut short at 2.8/s, where every request failed")
+
+    def test_a_request_that_failed_is_not_a_wrong_answer(self):
+        cases = [{"passed": True, "ttft_s": 7.5, "error": None}, {"passed": False, "error": "HTTP 500"}]
+        self.assertEqual(row(prod("needle", {}, {"cases": cases}))[1], "1 of 2 found, 1 failed")
+        long = [{"cases": cases, "decode": None}, {"cases": cases[:1], "decode": {"error": "HTTP 500"}}]
+        self.assertEqual([row(prod("long", {"window": 131072}, r))[1] for r in long],
+                         ["1 of 2 found, 1 failed, first prompt read in 7.50 s", "1 of 1 found, first prompt read in 7.50 s, decode failed"])
+        config, summary = {"temperature": 0.0, "concurrency": 1, "max_tokens": 1024}, {"correct": 288, "n": 300, "errors": 12}
+        self.assertEqual(row(prod("gsm8k", config, {"summary": summary}))[1], "288 of 300 correct, 12 failed")
+        self.assertEqual(row(prod("gsm8k", config, {"summary": {**summary, "errors": 0}}))[1], "288 of 300 correct")
 
     def test_quality(self):
         cases = [{"passed": True, "prompt_tokens": 31729, "ttft_s": 7.5}, {"passed": False, "prompt_tokens": 31730, "ttft_s": 7.6}]
