@@ -127,10 +127,10 @@ computed for a text that will not be. Verification stops at the first row whose 
 draft, so nothing they say is emitted.
 
 **4. Can the first draw be allowed and still be wrong for the text as a whole?** No. The grammar has no
-dead ends (`is_free_of_dead_ends`), except for an undecided `oneOf` or thousands of alternatives, so whatever is
-allowed can be completed. Where that does not hold, the request can end with an error, and the server refuses such a
-schema before it starts, with the keyword and its place. What is left are models that have no token for a text
-that conforms, such as one for a digit.
+dead ends (`is_free_of_dead_ends`), except for an undecided `oneOf`, so whatever is
+allowed can be completed. (2026-12-23: thousands of alternatives are an exception as well.) Where that does not
+hold, the request can end with an error, and the server refuses such a schema before it starts, with the keyword
+and its place. What is left are models that have no token for a text that conforms, such as one for a digit.
 
 **5. What if the answer runs into `max_tokens`?** Then it is cut, and `finish_reason` is `length`, as with
 OpenAI. A grammar does not make a text shorter.

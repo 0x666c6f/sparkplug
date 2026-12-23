@@ -132,12 +132,14 @@ key(P)     = SHA-256("SPKN" ‖ key(G) ‖ le32(token[G]) ‖ … ‖ le32(token
 
 ```
 DIR/
-  SPARKPLUG-SSD-PREFIX-CACHE     marker; a DIR without it that has more than ns-* and lost+found is refused, never adopted
+  SPARKPLUG-SSD-PREFIX-CACHE     marker; a non-empty DIR without it is refused, never adopted
   ns-<32 hex>/                   one namespace (the first 16 bytes of its digest)
     LOCK                         flock(LOCK_EX | LOCK_NB): one process per namespace
     MANIFEST-<generation>        snapshot + appended transactions; the only source of truth
     seg-<id>.log                 log segments: append-only, written with O_DIRECT
 ```
+
+(2026-12-23: a `DIR` that has nothing but `ns-*` directories and `lost+found` counts as empty, and gets the marker.)
 
 **Record** (in a log segment). Starts on a 4,096 B boundary and occupies whole 4,096 B blocks,
 little-endian:
@@ -148,7 +150,7 @@ little-endian:
 | 8 | 4 | `version` | 2 (1 had no prompt ends) |
 | 12 | 4 | `header_bytes` | 256 |
 | 16 | 4 | `kind` | 1 = KV strip, 2 = GDP checkpoint |
-| 20 | 4 | `segment` | the log segment this record was written to |
+| 20 | 4 | `segment_id` | the log segment this record was written to (2026-12-23: the code calls it `segment`) |
 | 24 | 8 | `offset` | its own offset in that segment (a record read from the wrong place fails here) |
 | 32 | 8 | `stored_bytes` | header + payload + zero padding |
 | 40 | 8 | `payload_bytes` | |
@@ -300,9 +302,10 @@ What the damage left is used (amendment of 2026-12-23, Q13):
   restore point.
 - **No write amplification.** Records are immutable and block-aligned; space returns by hole punching
   and by unlinking empty log segments. Nothing is ever rewritten.
-- **Stale namespaces first.** Other `ns-*` directories of `DIR` count against the budget and are emptied
+- **Stale namespaces first.** Other `ns-*` directories of `DIR` count against the budget and are deleted
   oldest first, whole, when the active namespace needs their room — never while another process holds
-  their lock, and only files of this format are removed. The directory and its `LOCK` stay.
+  their lock, and only files of this format are removed. (2026-12-23: so they are emptied. The directory and its
+  `LOCK` stay, because two processes could serve one namespace if the lock file went.)
 - **A free-space reserve** (default 16 GiB): no chunk is written that would leave the filesystem with
   less, and restore points are given up for it as for the budget, also by an open. `DIR` shares the root
   filesystem on Spark A, and when others fill that, the SSD prefix cache makes way.

@@ -183,15 +183,17 @@ the acceptance A/B of G-TAP3.
 | **`mtp.eagle3.fc_3tap`** | **`MtpFc3Tap` 0x0075** | INT4G32_T16 | [3072, 9216] | **16,367,616** | `mtp_fc_3tap` |
 | **`mtp.eagle3.taps`** | **`MtpTaps` 0x0076** | RAW_U32 | [3] | 12 | {2, 20, 39} |
 
-The overlay is 77.5 MB, of which 16.4 MB is new. Three F32 qscales are checked to be powers of two, or the 0
-that the exporter gives to zeros, and then dropped, because the INT4 quantizer derives its own scales:
-`mtp_linear` and shared `w1`/`w2`.
+The overlay is 77.5 MB, of which 16.4 MB is new. Three F32 qscales are checked to be powers of two and
+then dropped, because the INT4 quantizer derives its own scales: `mtp_linear` and shared `w1`/`w2`.
 **Loader rule:** `fc_3tap` is used only when `MtpTaps` is present and equals the taps the trunk captures.
-A drafter with neither is the plain MTP drafter, and one with half of the pair is refused. Eight integration
-tests cover the path (G-TAP1, passed): HF layout → `.splug` (`ImageBuilder`) → reader checks → loader →
-forward equals the forward on the HF values bit for bit. The loader refuses wrong taps, missing tensors, wrong
-formats, and a tensor that is not as long as its shape and format make it (`tests/loader.rs`). MXFP4-S2 drafter
+A drafter without it is the plain MTP drafter. Eight integration tests cover the path (G-TAP1, passed):
+HF layout → `.splug` (`ImageBuilder`) → reader checks → loader → forward equals the forward on the HF
+values bit for bit. The loader refuses wrong taps, missing tensors and wrong formats. MXFP4-S2 drafter
 experts change no draft.
+
+**2026-12-23:** a qscale of 0, which the exporter gives to zeros, passes too. The plain MTP drafter has neither
+`fc_3tap` nor `MtpTaps`. The loader refuses a drafter with half of the pair, and a tensor that is not as long as its
+shape and format make it (`tests/loader.rs`).
 
 ### 2.5 Bytes, time and what 130 / 180 tok/s would need (`budget.rs`)
 
@@ -317,9 +319,9 @@ through it with any K. **They are the engine's steps** `[MEASURED-CPU: tests/eng
 drafters at K = 2, 3 and 7, on greedy texts and on one drawn with a seed, a replay of the shard gives the
 engine's number of steps and its counts of drafts made and kept at every position, without a difference.
 A text that ends with a stop token has the same steps as well, but the engine does not see the end coming,
-and also counts the drafts beyond it. `walk_priced` takes the steps of an engine that picks K itself
-(`--k-policy auto`), for a stream that has the program to itself and a draft head without its Q2 screen, and
-`tests/engine.rs` holds it to such an engine. With the artifacts of §8.7:
+and also counts the drafts beyond it. (2026-12-23: `walk_priced` takes the steps of an engine that picks K itself,
+`--k-policy auto`, for a stream that has the program to itself and a draft head without its Q2 screen.
+`tests/engine.rs` holds it to such an engine.) With the artifacts of §8.7:
 
 ```
 cargo run --release -p sparkplug-eagle3 --example replay -- $A/nemochonk-nano.splug \
@@ -327,11 +329,12 @@ cargo run --release -p sparkplug-eagle3 --example replay -- $A/nemochonk-nano.sp
   --shard shard_000000.spk3taps --k 3 --ranks ranks.jsonl
 ```
 
-It prints the tokens per step at every K and, as `≤ K`, with the K that the engine picks, and by how much they
-beat the first artifact's at the same K and at K = 2, each with a standard error. The errors come from the
-differences between blocks of 64 tokens of the same text. It also counts how often the second candidate of the
-draft head was right where the first was not. [V2_SPEC_TREE.md](../V2_SPEC_TREE.md) §7.8 waits for that number
-before trees are built, and `--ranks` writes the records that its census reads.
+It prints the tokens per step at every K, and by how much they beat the first artifact's at the same K and
+at K = 2, each with a standard error. The errors come from the differences between blocks of 64 tokens of
+the same text. It also counts how often the second candidate of the draft head was right where the first
+was not. [V2_SPEC_TREE.md](../V2_SPEC_TREE.md) §7.8 waits for that number before trees are built, and
+`--ranks` writes the records that its census reads. (2026-12-23: the rows `≤ K` have the tokens per step with the K
+that the engine picks.)
 
 **One prompt is too short for the 0.43% of G-TAP3** `[ESTIMATE]`. With the published acceptance a K = 2 step
 emits 2.055 ± 0.874 tokens. Between two unrelated runs, 0.43% is two standard errors after 161,000 tokens
@@ -342,12 +345,15 @@ the same places. The replay measures how much that is, and its texts can be as l
 2 G a second. A replay stops behind the first wrong draft, so a row takes about two passes at K = 3, and
 10,000 tokens take some three minutes on 20 idle cores. A decoded drafter takes 17 GB of memory.
 
-**What it does not say.** How long a step takes: that is for the device. Which K the engine picks where other
-streams share the program, or where the draft head has its Q2 screen (L1): since ba361fc the screen says how
-likely each draft is right, and the engine goes by that too, while `walk_priced` goes by what became of the
-drafts before. What the screen misses: the replay takes the exact argmax. And a shard has the taps of a prefill,
-which on a device may differ from a step's in the last bits. No shard of the real trunk exists yet either:
-`sparkplug export-taps` checks its input and then stops, because no capture hook is attached to it.
+**What it does not say.** How long a step takes: that is for the device. What `--mtp-k` leaves to the
+engine: its default prices K step by step, and a walk has one K. What the Q2 screen of the draft head (L1)
+misses: the replay takes the exact argmax. And a shard has the taps of a prefill, which on a device may
+differ from a step's in the last bits. No shard of the real trunk exists yet either: `sparkplug export-taps`
+checks its input and then stops, because no capture hook is attached to it.
+
+**2026-12-23:** `walk_priced` prices K too. What it cannot say is which K the engine picks where other streams share the
+program, or where the draft head has its Q2 screen. Since ba361fc the screen says how likely each draft is right, and the
+engine goes by that as well. `walk_priced` goes by what became of the drafts before.
 
 ## 3. Dual-stream MoE ∥ mixer capture
 
@@ -361,9 +367,9 @@ the real `SpkStepCtl` offsets:
 |---|---|---|---|
 | origin | K02 mixer read ‖ shortcut read | `streams`, `upd` | `streams`, `xa`, **`xb`** |
 | *fork* | record on the origin, the side waits | | |
-| side | K05 `k_router_gate` → `k_router_select` | `xb` | `router_logits`, route buffers, `groups`, `ctl.active_routes` [376, 380) (`atomicAdd`) |
+| side | K05 `k_router_gate` → `k_router_select` | `xb`; ctl inputs [0, 256) | `router_logits`, route buffers, `groups`, `ctl.active_routes` [376, 380) (`atomicAdd`) |
 | side | K03 `latent_down` → K06 W1 → K06 W2 (no PDL above one row: `spk_launch_alone`) → K06 reduce + latent norm → K03 `latent_up` | `xb` → `lat_a` → `moe_h` → `moe_y` → `lat_out` | `lat_up` |
-| origin | mixer (GDP: `wqkv_gate`, K09, `o_proj`; DSA: six launches) | `xa`, state, ctl inputs [0, 256); K09 also `ctl.commit_row` [328, 332) | `upd`; `ctl.flags_out` [332, 336) (K09 `atomicOr`) |
+| origin | mixer (GDP: `wqkv_gate`, K09, `o_proj`; DSA: six launches) | `xa`, state, ctl inputs | `upd`; `ctl.flags_out` [332, 336) (K09 `atomicOr`) |
 | origin | K02 FFN read, K03 `shared_w1` | `streams`, `upd`, `xa` | `streams`, `xa`, `shared_h` |
 | *join* | record on the side, the origin waits | | |
 | origin | K03 `shared_w2`, epilogue `+ lat_up` | `shared_h`, **`lat_up`** | `upd` |
@@ -373,6 +379,9 @@ the block's write. The reference uses it only for passes of up to 16 rows, and s
 `Pass::Step` only, never prefill. These are the device kernels CUDA_KERNELS.md §4.1 counts: 14 for a
 GDP block with a latent MoE and 17 for a DSA block, 7 of them on the side stream. L4 fuses the gate with
 `latent_down` and the reduce with `latent_up`, leaving 5.
+
+**2026-12-23:** K05 reads nothing of the control block here, it only adds to `active_routes`. The mixer reads the inputs
+[0, 256), and K09 `ctl.commit_row` [328, 332) as well.
 
 **As built since 7b47199**, the join comes one launch later. `shared_w2` runs before it and leaves FP32 rows in
 `shared_y`, and the next K02 adds them to `lat_up` (`SPK_RN_SUM`). `moe.rs` calls that order `Split::DUAL`, and the one
@@ -503,7 +512,7 @@ scale bytes of fallback rows only. `transcode` (MXFP4 → S2) and `to_mxfp4` (S2
 inverses. `verify_record` rejects a changed S2 byte or non-zero padding, and `validate_desc` rejects any
 descriptor whose shape, stride, offsets, `aux` or group disagree.
 
-G-MX1 (passed, CPU, 40 tests) covers it. Decoded exponents are bit-identical to the original bytes for
+G-MX1 (passed, CPU, 23 tests; 2026-12-23: 40) covers it. Decoded exponents are bit-identical to the original bytes for
 the real geometry and two small ones, including NaN exponents (255) and forced fallbacks. A real-geometry
 expert forward into a 64-way softmax gives a **KL of exactly 0.0**. A format-22 image passes the reader's
 checks and its expert rule, and `to_mxfp4` gives back the original bytes.
@@ -630,8 +639,9 @@ and §8.6 (051b4fb, 0423966).
 
 ### 8.1 Lanes in the runtime (`shim/rt.cpp`, `kernels/common.cuh`)
 
-- `SpkRt` gains `cudaStream_t side`, `int lane`, and a pool of `cudaEventDisableTiming` events. The
+- `SpkRt` gains `cudaStream_t side`, `uint32_t lane`, and a pool of `cudaEventDisableTiming` events. The
   side stream is created `cudaStreamNonBlocking` at `spk_rt_create`, since 1a637e5 at the device's greatest priority.
+  (2026-12-23: `lane` is an `int`.)
 - `spk_launch_as` launches on `rt->lane ? rt->side : rt->stream`. A helper `spk_stream(rt)` returns the
   same, and every launcher that names `rt->stream` directly takes it: K05's memset, and the `<<<…>>>`
   launches of the lever and step-graph kernels.
@@ -661,10 +671,10 @@ stream. A test on main records the emitted launches and checks them against
 order.
 
 As built, the join comes after `shared_w2` (§3.1), and the drafter's MoE forks as well (5150fc1). There is no
-`moe_shared`, and no test compares the emitted launches with `moe::blocks`: the gate of §3.2 judges the launches
-themselves. `tests/gate.rs` in `sparkplug-dualstream` holds the block model to the table of that gate, launch by
-launch, for all 69 step shapes, and in `sparkplug-models` X-18 (`tests/speculation.rs`) checks which launches go to
-which lane.
+`moe_shared`, and no test compares with `moe::blocks`: the gate of §3.2 judges the launches themselves, and in
+`sparkplug-models` X-18 (`tests/speculation.rs`) checks which launches go to which lane. (2026-12-23: `tests/gate.rs` in
+`sparkplug-dualstream` now holds the block model to the table of that gate, launch by launch, for all 69 step shapes.
+The emitted launches are still not compared with it.)
 
 ### 8.4 Taps and fusion
 
@@ -811,10 +821,11 @@ plan alone. `splug::load(store, &arch)` returns the drafter weights that the CPU
 ## 10. Consequences
 
 - Three CPU crates are the references a GPU kernel must reproduce. `sparkplug-eagle3`: architecture,
-  HF inventory, `.splug` mapping and loader, forward, budget, graft, tap export and replay (99 tests,
+  HF inventory, `.splug` mapping and loader, forward, budget, graft, tap export and replay (58 tests,
   plus 4 ignored ones that read the published file). `sparkplug-mxfp4s2`: packing, record, a checked reader
-  (`S2Tensor`), budget (40). `sparkplug-dualstream`: MoE programs, their time model and schedule, L2 hints (44; two
-  are gated on `SPARKPLUG_CUDA_BIN`). Its IR and validator are in `sparkplug_core::backend::lanes` (§3.2).
+  (`S2Tensor`), budget (23). `sparkplug-dualstream`: MoE programs and their time model, L2 hints (11; two are gated on
+  `SPARKPLUG_CUDA_BIN`). Its IR and validator are in `sparkplug_core::backend::lanes` (§3.2). (2026-12-23: 99, 40 and
+  44 tests. `sparkplug-dualstream` has the schedule of §3.3 too.)
 - Additive codes: roles 0x0075 and 0x0076, and format 22 (an expert format, not tiled). The reader
   treats format 22 as an expert format; `sparkplug_mxfp4s2::validate_desc` and `verify_record` add the
   S2 checks, and the drafter loader calls both.

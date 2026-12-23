@@ -31,7 +31,7 @@ printed by examples/tp2_report.rs]`:
 - **For eight streams** the engine of e9a437f would gain about 6% over two independent engines, not the 15% that
   gate G-T4 asks for.
 
-`crates/sparkplug-tp` (CPU only; 257 tests, 308 with its feature `rdma`) has the rank views, the exchange
+`crates/sparkplug-tp` (CPU only; 214 tests, 256 with its feature `rdma`; 2026-12-23: 257 and 308) has the rank views, the exchange
 protocol, an RDMA data plane, the fallback logic, and the whole decode step of the engine's tiny fixture on
 two ranks, which emits the engine's tokens, also if the link is cut in the middle of a generation. **No network
 adapter, no GPU kernel and no second Spark has taken part in any of it**, and nothing in the engine depends on
@@ -220,9 +220,11 @@ GPU. Here the writer of a received flag is a network adapter; grill question 3 i
 - *Prefix cache:* a GDP checkpoint of the leader holds both halves. A slot restored from it at TP = 2 needs
   the follower's half sent over: 14.2 MB, 1.16 ms of one rail `[ESTIMATE]`. The alternative, a pool on the
   follower, takes 2.1 GB for the same 151 GDP checkpoints and is not planned.
-- *Recovery:* the leader restores both halves at the newest GDP checkpoint that it has of both ranks,
+- *Recovery:* the leader restores both halves at the newest GDP checkpoint the follower delivered,
   replays at most 63 tokens (127 if the last one was still in flight) with the prefill kernels — the
-  path of a prefix-cache restore — and continues the request at TP = 1. Behind a prefill window of more than
+  path of a prefix-cache restore — and continues the request at TP = 1. (2026-12-23: at the newest one that the
+  leader has of both ranks. The follower can be one ahead, and for that one the leader has no half of its own.)
+  Behind a prefill window of more than
   64 rows the window takes the place of the 64. The first token should therefore wait for the mirror of the
   prompt, 1.16 ms `[ESTIMATE]`, so that this cannot happen to an answer that has begun; the fixture, with
   windows of 16 rows, does not show it. The fixture gives the same bits for a cut in front of any message of a
@@ -302,8 +304,9 @@ Where they stand before any hardware:
 
 - **G-T2** names what it compares, because "within tolerance" on every tensor would fail a correct TP = 2: a sum
   that differs in its last bits rounds to another BF16 value about once in 2,000 to 30,000, and one such value in
-  a row of the residual can exceed the 1e-5 that K02 is held to before its store `[MEASURED-CPU: tests/parity.rs]`.
-  The tiny fixture passes the gate on a CPU, in its strict form too.
+  a row of the residual exceeds the 1e-5 that K02 is held to `[MEASURED-CPU: tests/parity.rs]`. (2026-12-23: it can
+  exceed it, and need not. And K02 is held to the 1e-5 before it stores the row.) The tiny fixture passes the gate
+  on a CPU, in its strict form too.
 - **G-T3** needs the engine's two lanes: on one lane the measured kernels miss 165 tok/s over any link. On two
   it holds up to an exchange base of 26–30 µs at K = 2 and 43–47 µs at K = 0 `[ESTIMATE]`.
 - **G-T4** has a first clause that the estimates meet (× 1.64) and a second that they miss: two engines at c4

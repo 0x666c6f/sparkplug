@@ -45,10 +45,11 @@ speculative or lossy ones.
 - **Spans:** `submitted` (a request has come in: prompt tokens, `max_new_tokens`, K, and whether it
   streams, has a constraint, wants logprobs, ignores EOS), `queue_wait`, `restore` (prefix-cache lookup and restore), `prefill_chunk` (every pass:
   start, rows), `first_token`, `decode_step` (position, batch size, graph batch, K, rows, `n_emit`,
-  `n_acc`, head rescore candidates, who proposed the drafts, mode), `batch_step` (the decode steps of one engine
+  `n_acc`, head rescore candidates, mode), `batch_step` (the decode steps of one engine
   tick: B, graph batch, K), `finished` (from submit to end: how it ended, completion and cached tokens, KV bytes).
   `submitted` and `finished` are the first and the last span of every request that got an id, one that never ran
-  included, so that a reader of the ring knows at any time which requests there are.
+  included, so that a reader of the ring knows at any time which requests there are. (2026-12-23: a `decode_step` also
+  says who proposed the drafts.)
 - **Live counters** (`Telemetry::live`): tokens, prefill rows, routes and the positions the slots hold, for
   whoever turns them into rates while requests run. The engine's thread is their only writer, so an update
   is a load and a store on one cache line.
