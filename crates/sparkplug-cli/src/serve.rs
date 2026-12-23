@@ -6,7 +6,9 @@
 //! the end of the engine. A fault of the engine ends the process with exit code 9 as soon as the requests it failed
 //! are answered: there is no recovery inside the process (ARCHITECTURE.md §7.1), so whatever
 //! supervises it has to see it end. An engine that hangs, or that gives wrong answers, does not say
-//! so itself; the server's guard finds out, and the process ends the same way.
+//! so itself; the server's guard finds out, and the process ends the same way. A request whose logits are not
+//! numbers ends alone (§9.4): the known answers then tell whether the server may go on, at once and also while it
+//! drains.
 use std::convert::Infallible;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
@@ -74,7 +76,7 @@ fn device_fault(why: impl Into<String>) -> Fail {
 
 fn engine_failed(context: &str, e: &EngineError) -> Fail {
     let reason = match e {
-        EngineError::Device(m) => m.clone(),
+        EngineError::Device(m) | EngineError::Numeric(m) => m.clone(),
         other => other.to_string(),
     };
     device_fault(format!("{context}: {reason}"))
@@ -254,14 +256,20 @@ fn given_up(grace_ends: Instant, stall: Option<Duration>) -> Option<Instant> {
 /// server because of its answers must not get them back from the drive. In this order, because a check takes
 /// slots like any request, and what it evicts before it is saved is lost.
 async fn save(m: &Loaded, guard: &Guard, a: &ServeArgs, grace_ends: Instant, stall: Option<Duration>) {
-    let Some(ssd) = &m.ssd else { return };
-    // Nobody else is served any more.
-    ssd.set_write_rate(0);
-    // The engine saves only while it has nothing else to do.
+    // The engine saves only while it has nothing else to do, and nothing before a self-check has looked into a fault.
     let idle = || {
         let now = m.engine.stats();
-        now.active + now.queued == 0
+        now.active + now.queued == 0 && !guard.owes_a_check()
     };
+    let Some(ssd) = &m.ssd else {
+        // An engine that is told to stop takes no request any more, and a self-check is made of requests.
+        if guard.known_answers() > 0 {
+            becomes(idle, grace_ends).await;
+        }
+        return;
+    };
+    // Nobody else is served any more.
+    ssd.set_write_rate(0);
     if !becomes(idle, grace_ends).await {
         guard.cut_off();
     }
@@ -389,6 +397,7 @@ pub fn run(a: ServeArgs) -> Result<u8> {
             fault = m.engine.failed() => Some(engine_failed("the engine failed", &fault)),
             why = doomed(&guard, stall) => Some(device_fault(why)),
             never = check_at_intervals(&guard, a.guard.check_interval()) => match never {},
+            never = guard.check_after_faults() => match never {},
         };
         if let Some(failed) = failed {
             // The requests it had are getting their errors: let the responses out, then go.
@@ -405,6 +414,7 @@ pub fn run(a: ServeArgs) -> Result<u8> {
                 // Nothing of it is worth saving. What has happened is said below.
                 _ = guard.condemned() => {}
                 _ = m.engine.failed() => {}
+                never = guard.check_after_faults() => match never {},
             }
             let ended = match guard.verdict() {
                 Some(why) => Err(device_fault(why)),

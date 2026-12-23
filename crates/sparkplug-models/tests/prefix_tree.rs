@@ -265,7 +265,8 @@ fn a_conversation_the_tier_has_does_not_wait_for_another_prompt_to_be_read() {
 /// the drafter's rows would not be there. The other way round one waits, and starts behind it.
 #[test]
 fn a_request_that_drafts_does_not_wait_for_one_at_k_0() {
-    for (ks, cached, passes) in [([0, 2], 0, 3), ([2, 0], 448, 4)] {
+    // Behind the pass of the third prompt: one over both, or one to where they part and one over the rest of both.
+    for (ks, cached, passes) in [([0, 2], 0, 2), ([2, 0], 448, 3)] {
         let on = Arc::new(AtomicBool::new(false));
         let w = Warm::new(Setup { slots: 3, tier: (0, 0), hold: Some(armed(&on, prefill_start())), ..Default::default() });
         let [first, second] = [0, 1].map(|c| {

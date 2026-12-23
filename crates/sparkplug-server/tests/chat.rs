@@ -368,8 +368,8 @@ async fn a12_the_engine_refusing_or_failing_maps_to_429_503_and_500() {
         }
     };
     let started = Event::Started { prompt_tokens: 5, cached_tokens: 0, queue_wait: Duration::ZERO };
-    let (status, v) = run(vec![started.clone(), Event::Failed(EngineError::Device("non-finite logits".into()))], 0).await;
-    assert_eq!((status, error_code(&v).as_str(), v["error"]["type"].as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "device_fault", Some("server_error")));
+    let (status, v) = run(vec![started.clone(), Event::Failed(EngineError::Numeric("non-finite logits".into()))], 0).await;
+    assert_eq!((status, error_code(&v).as_str(), v["error"]["type"].as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "numeric_fault", Some("server_error")));
     assert_eq!(v["error"]["message"], "non-finite logits");
     // The server shut down and cancelled the request.
     let cancelled = Event::Finished { reason: FinishReason::Cancelled, usage: Usage::default(), timings: Timings::default() };
@@ -1373,9 +1373,9 @@ async fn a56_a_failure_or_a_client_that_leaves_ends_every_choice() {
     rig.source.feed(0).await.send(started(5)).await.unwrap();
     let second = rig.source.feed(1).await;
     second.send(started(5)).await.unwrap();
-    second.send(Event::Failed(EngineError::Device("non-finite logits".into()))).await.unwrap();
+    second.send(Event::Failed(EngineError::Numeric("non-finite logits".into()))).await.unwrap();
     let (status, _, text) = answer.await.unwrap();
-    assert_eq!((status, error_code(&serde_json::from_str(&text).unwrap()).as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "device_fault"));
+    assert_eq!((status, error_code(&serde_json::from_str(&text).unwrap()).as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "numeric_fault"));
     assert!(rig.source.cancelled(0).await, "the choice that was fine is given up");
     assert_eq!(settled(&rig).await, 2, "and the third is not asked for any more");
 
