@@ -223,7 +223,7 @@ fn muses_verifies_and_a_nan_in_its_last_tile_is_found() {
     assert!(m.contains("blk.1.mlp.w1") && m.contains(&format!("byte {at}")), "{m}");
 }
 
-/// The same model from its INT4 release, with the drafter: 0.7 GB.
+/// The same model from its INT4 release, with the drafter: 0.8 GB (819,658,816 bytes).
 #[test]
 fn muses_release_verifies_and_an_offset_that_is_infinite_is_found() {
     let bytes = verifies(&wide::muse_with_drafter(), RecipeId::PACKED_INT4);
