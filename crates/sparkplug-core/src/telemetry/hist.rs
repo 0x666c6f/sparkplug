@@ -32,11 +32,12 @@ pub struct Histogram {
     /// `bounds.len() + 1` counters; the last is `+Inf`.
     counts: Box<[AtomicU64]>,
     sum: AtomicU64,
-    count: AtomicU64,
     max: AtomicU64,
 }
 
-/// A consistent-enough copy of a histogram (each counter is read once).
+/// A copy of a histogram, each counter read once. `count` is the sum of `counts` as they were read, so the two
+/// agree also while values are recorded, and neither goes down from one copy to the next. `sum` and `max` are
+/// read on their own: they may have a value more, or one less, than the buckets, of those recorded meanwhile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistSnapshot {
     pub bounds: &'static [u64],
@@ -50,31 +51,22 @@ pub struct HistSnapshot {
 impl Histogram {
     pub fn new(bounds: &'static [u64]) -> Histogram {
         debug_assert!(bounds.windows(2).all(|w| w[0] < w[1]), "bounds must increase");
-        Histogram {
-            bounds,
-            counts: (0..=bounds.len()).map(|_| AtomicU64::new(0)).collect(),
-            sum: AtomicU64::new(0),
-            count: AtomicU64::new(0),
-            max: AtomicU64::new(0),
-        }
+        Histogram { bounds, counts: (0..=bounds.len()).map(|_| AtomicU64::new(0)).collect(), sum: AtomicU64::new(0), max: AtomicU64::new(0) }
     }
 
     pub fn observe(&self, v: u64) {
         let i = self.bounds.partition_point(|&b| b < v);
         self.counts[i].fetch_add(1, Relaxed);
         self.sum.fetch_add(v, Relaxed);
-        self.count.fetch_add(1, Relaxed);
         self.max.fetch_max(v, Relaxed);
     }
 
     pub fn snapshot(&self) -> HistSnapshot {
-        HistSnapshot {
-            bounds: self.bounds,
-            counts: self.counts.iter().map(|c| c.load(Relaxed)).collect(),
-            sum: self.sum.load(Relaxed),
-            count: self.count.load(Relaxed),
-            max: self.max.load(Relaxed),
-        }
+        let counts: Vec<u64> = self.counts.iter().map(|c| c.load(Relaxed)).collect();
+        // Not a counter of its own: read at another moment than the buckets, it would be another number than their
+        // sum, and a `_count` that is not the `+Inf` bucket is no histogram to Prometheus.
+        let count = counts.iter().sum();
+        HistSnapshot { bounds: self.bounds, counts, sum: self.sum.load(Relaxed), count, max: self.max.load(Relaxed) }
     }
 }
 
@@ -149,6 +141,45 @@ mod tests {
         let s = h.snapshot();
         assert_eq!(s.counts, vec![2, 2, 0, 2]);
         assert_eq!((s.count, s.sum, s.max), (6, 1072, 1000));
+    }
+
+    /// A page of `/metrics` is written while steps are recorded. Prometheus takes a histogram whose `+Inf` bucket
+    /// is its `_count`, and whose buckets and count never go down from one scrape to the next.
+    #[test]
+    fn a_snapshot_taken_while_values_are_recorded_is_one_histogram() {
+        use std::sync::atomic::AtomicBool;
+        /// The recording threads end also when an assertion has failed.
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Relaxed);
+            }
+        }
+        let (h, stop) = (Histogram::new(STEP_BUCKETS_US), AtomicBool::new(false));
+        std::thread::scope(|s| {
+            let _stop = Stop(&stop);
+            for thread in 0..3 {
+                let (h, stop) = (&h, &stop);
+                s.spawn(move || {
+                    let mut v = thread;
+                    while !stop.load(Relaxed) {
+                        h.observe(v % 1_100_000);
+                        v += 7_919;
+                    }
+                });
+            }
+            let (mut before, mut moved) = (h.snapshot(), 0);
+            while moved < 200 {
+                let now = h.snapshot();
+                assert_eq!(now.counts.iter().sum::<u64>(), now.count, "the +Inf bucket is not the count");
+                assert!(now.counts.iter().zip(&before.counts).all(|(now, before)| now >= before), "a bucket went down");
+                assert!(now.count >= before.count && now.sum >= before.sum && now.max >= before.max);
+                moved += u64::from(now.count > before.count);
+                before = now;
+            }
+        });
+        let s = h.snapshot();
+        assert!(s.count >= 200 && s.counts.iter().sum::<u64>() == s.count, "{s:?}");
     }
 
     #[test]

@@ -377,6 +377,12 @@ All notable changes to this project are documented in this file. The format is b
   stops. Nothing read the record before.
 - The help of `convert --verify` names exit code 6 for a file that cannot be read.
 - The documentation of `artifact_bytes` in `sparkplug-exl3` says that it is a lower bound of the file's size.
+- `/metrics`: the `_count` of a histogram is its `+Inf` bucket also when the page is written while values are recorded.
+- `logit_bias`: a key is digits only (`"+5"` is refused), and what several spellings of one token id (`"5"`, `"05"`) add
+  up to has to be in [-100, 100].
+- `/v1/completions` with `--strict-requests` takes `response_format` `{"type": "text"}` and `null` as it does without
+  the option, and refuses a JSON format with the same error in both.
+- `/v1/completions`: `echo` with `logprobs` and `ignore_eos` is refused with `param: "ignore_eos"`; the error had no `param`.
 
 ## [0.1.0] - 2026-12-22
 
