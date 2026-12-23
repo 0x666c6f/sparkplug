@@ -114,7 +114,8 @@ class Run(Case):
         self.assertEqual(sorted(out["overall"]["acceptance"]),
                          ["acceptance_length", "acceptance_length_drafted_steps", "acceptance_length_eq1", "acceptance_rate", "accepted_draft_tokens",
                           "by_source", "drafted_steps", "exact", "gamma", "positions", "proposed_draft_tokens", "server_decode_tokens",
-                          "server_decode_tokens_per_second", "server_mean_accepted_tokens", "source", "steps_by_k", "verify_steps"])
+                          "server_decode_tokens_per_second", "server_mean_accepted_tokens", "source", "step_ms_by_k", "steps_by_k",
+                          "verify_steps"])
         self.assertEqual(sorted(out["requests"][0]),
                          ["cached_tokens", "category", "chunks", "completion_tokens", "decode_tps", "done_s", "error", "finish_reason", "first_s", "last_s", "ok",
                           "prompt_tokens", "question_id", "sent_s", "status", "tokens_estimated", "ttft_s", "turn"])

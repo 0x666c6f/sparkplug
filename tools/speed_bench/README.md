@@ -163,6 +163,7 @@ From the differences of these series between the two scrapes of a category:
 | Series | |
 |---|---|
 | `sparkplug_decode_step_by_shape_seconds_count{streams,k,source}` | decode steps, by the drafts `k` in their window and who drafted |
+| `sparkplug_decode_step_by_shape_seconds_sum{streams,k,source}` | the seconds those steps took |
 | `sparkplug_draft_tokens_total{streams,k,source,position}` | drafts verified at a position (from 0) |
 | `sparkplug_draft_tokens_accepted_total{streams,k,source,position}` | drafts accepted at a position |
 | `sparkplug_mtp_drafted_total{position}`, `sparkplug_mtp_accepted_total{position}` | the same for the MTP drafter alone, without `k`: the fallback (`"source": "mtp_totals"`) |
@@ -237,6 +238,8 @@ acceptance                       null with --no-metrics or after a failed scrape
   gamma                          the deepest position that was drafted
   verify_steps, drafted_steps    decode steps; those with at least one draft
   steps_by_k                     {"0": n, "1": n, …} steps by the drafts in their window (null with the fallback)
+  step_ms_by_k                   {"0": ms, …} mean time of such a step, as one stream sees it: a step over eight streams
+                                 counts eight times, each time in full
   proposed_draft_tokens, accepted_draft_tokens, acceptance_rate
   acceptance_length, acceptance_length_drafted_steps, acceptance_length_eq1
   exact

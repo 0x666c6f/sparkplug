@@ -156,6 +156,17 @@ class Acceptance(unittest.TestCase):
         # What two drafts in every step would make at these rates.
         self.assertAlmostEqual(a["acceptance_length_eq1"], 1 + 0.65 + 0.65 * 0.5)
         self.assertEqual(a["steps_by_k"], {"0": 50, "1": 100, "2": 100})
+        self.assertEqual({k: round(ms, 6) for k, ms in a["step_ms_by_k"].items()}, {"0": 17.1, "1": 17.1, "2": 17.1})
+
+    def test_the_time_of_a_step_is_that_between_the_scrapes(self):
+        name = 'sparkplug_decode_step_by_shape_seconds_{}{{streams="1",k="{}",source="mtp"}} {}\n'
+        before = metrics.snapshot(name.format("count", 1, 10) + name.format("sum", 1, 5.0))
+        after = metrics.snapshot(name.format("count", 1, 14) + name.format("sum", 1, 5.08) + name.format("count", 2, 2) + name.format("sum", 2, 0.06))
+        d = metrics.delta(before, after)
+        self.assertEqual({k: round(ms, 6) for k, ms in metrics.acceptance(d)["step_ms_by_k"].items()}, {"1": 20.0, "2": 30.0})
+        twice = metrics.acceptance(metrics.add([d, d]))
+        self.assertEqual({k: round(ms, 6) for k, ms in twice["step_ms_by_k"].items()}, {"1": 20.0, "2": 30.0})
+        self.assertEqual(twice["steps_by_k"], {"1": 8, "2": 4})
 
     def test_each_drafter_has_its_own_view(self):
         a = accept(scrape([(1, 2, "mtp", 100, [100, 100], [60, 30]), (1, 7, "lookup", 10, [10] * 7, [9, 9, 8, 8, 8, 7, 7]), (1, 0, "none", 10, [], [])]))
@@ -172,7 +183,7 @@ class Acceptance(unittest.TestCase):
 
     def test_the_totals_of_the_mtp_drafter_are_the_fallback(self):
         a = accept(scrape(totals=[(100, 60), (100, 30)], all_steps=100))
-        self.assertEqual((a["source"], a["verify_steps"], a["steps_by_k"]), ("mtp_totals", 100, None))
+        self.assertEqual((a["source"], a["verify_steps"], a["steps_by_k"], a["step_ms_by_k"]), ("mtp_totals", 100, None, None))
         self.assertEqual([p["conditional"] for p in a["positions"]], [0.6, 0.5])
         self.assertAlmostEqual(a["acceptance_length"], 1.9)
         self.assertTrue(a["exact"])

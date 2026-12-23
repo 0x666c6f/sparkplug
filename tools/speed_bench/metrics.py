@@ -13,6 +13,7 @@ must serve nobody else in between.
 Series read, in order of preference:
 
   sparkplug_decode_step_by_shape_seconds_count{streams,k,source}     decode steps by window
+  sparkplug_decode_step_by_shape_seconds_sum{streams,k,source}       and the seconds they took
   sparkplug_draft_tokens_total{streams,k,source,position}            drafts verified, position from 0
   sparkplug_draft_tokens_accepted_total{streams,k,source,position}   drafts accepted
   sparkplug_mtp_drafted_total{position} / sparkplug_mtp_accepted_total{position}
@@ -23,6 +24,7 @@ import re
 
 PREFIX = "sparkplug_"
 STEPS = PREFIX + "decode_step_by_shape_seconds_count"
+STEP_TIME = PREFIX + "decode_step_by_shape_seconds_sum"
 DRAFTED = PREFIX + "draft_tokens_total"
 ACCEPTED = PREFIX + "draft_tokens_accepted_total"
 MTP_DRAFTED = PREFIX + "mtp_drafted_total"
@@ -75,18 +77,19 @@ def _int(label, what):
 def snapshot(text):
     """What a scrape says about steps and drafts.
 
-    {"steps": {(source, k): n}, "drafted" / "accepted": {(source, k, position from 1): n},
+    {"steps": {(source, k): n}, "step_s": {(source, k): seconds}, "drafted" / "accepted": {(source, k, position from 1): n},
      "mtp_drafted" / "mtp_accepted": {position from 1: n}, "all_steps", "decode_tokens", "mean_accepted_tokens",
      "decode_tokens_per_second": number or None}
     """
     samples = parse(text)
-    snap = {"steps": {}, "drafted": {}, "accepted": {}, "mtp_drafted": {}, "mtp_accepted": {}}
+    snap = {"steps": {}, "step_s": {}, "drafted": {}, "accepted": {}, "mtp_drafted": {}, "mtp_accepted": {}}
     totals = {MTP_DRAFTED: [], MTP_ACCEPTED: []}
     for (name, labels), value in samples.items():
         labels = dict(labels)
-        if name == STEPS:
+        if name in (STEPS, STEP_TIME):
             key = (labels.get("source", "none"), _int(labels.get("k"), name))
-            snap["steps"][key] = snap["steps"].get(key, 0) + value
+            which = snap["steps" if name == STEPS else "step_s"]
+            which[key] = which.get(key, 0) + value
         elif name in (DRAFTED, ACCEPTED):
             key = (labels.get("source", "none"), _int(labels.get("k"), name), _int(labels.get("position"), name) + 1)
             which = snap["drafted" if name == DRAFTED else "accepted"]
@@ -113,6 +116,7 @@ def delta(before, after):
                 raise MetricsError(f"a counter went down between two scrapes ({key} {k}): the server was restarted during the run")
             if d:
                 out[key][k] = int(round(d))
+    out["step_s"] = {k: after["step_s"].get(k, 0) - before["step_s"].get(k, 0) for k in out["steps"]}
     for key in ("all_steps", "decode_tokens"):
         a, b = after[key], before[key]
         out[key] = None if a is None else int(round(a - (b or 0)))
@@ -125,10 +129,10 @@ def delta(before, after):
 
 def add(deltas):
     """The sum of several deltas: the counts of a whole run from those of its categories."""
-    out = {"steps": {}, "drafted": {}, "accepted": {}, "mtp_drafted": {}, "mtp_accepted": {}, "all_steps": None, "decode_tokens": None,
+    out = {"steps": {}, "step_s": {}, "drafted": {}, "accepted": {}, "mtp_drafted": {}, "mtp_accepted": {}, "all_steps": None, "decode_tokens": None,
            "mean_accepted_tokens": None, "decode_tokens_per_second": None}
     for d in deltas:
-        for key in ("steps", "drafted", "accepted", "mtp_drafted", "mtp_accepted"):
+        for key in ("steps", "step_s", "drafted", "accepted", "mtp_drafted", "mtp_accepted"):
             for k, v in d[key].items():
                 out[key][k] = out[key].get(k, 0) + v
         for key in ("all_steps", "decode_tokens"):
@@ -196,9 +200,10 @@ def acceptance(d):
     if d["steps"]:
         source = "by_shape"
         steps = sum(d["steps"].values())
-        by_k = {}
-        for (_, k), n in d["steps"].items():
+        by_k, seconds = {}, {}
+        for (src, k), n in d["steps"].items():
             by_k[k] = by_k.get(k, 0) + n
+            seconds[k] = seconds.get(k, 0) + d["step_s"].get((src, k), 0)
         groups = {}
         for which in ("drafted", "accepted"):
             for (src, k, i), n in d[which].items():
@@ -218,6 +223,7 @@ def acceptance(d):
         "source": source,
         "verify_steps": steps,
         "steps_by_k": None if by_k is None else {str(k): by_k[k] for k in sorted(by_k)},
+        "step_ms_by_k": None if by_k is None else {str(k): 1e3 * seconds[k] / by_k[k] for k in sorted(by_k)},
         "by_source": {src: _view(cells, steps) for src, cells in sorted(groups.items())},
         "server_decode_tokens": d["decode_tokens"],
         "server_mean_accepted_tokens": d["mean_accepted_tokens"],
