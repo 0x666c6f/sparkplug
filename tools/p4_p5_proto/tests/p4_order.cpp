@@ -19,7 +19,9 @@
  *
  *   p4_order [--quick] [announce=all|zero|none] [await=0|1] [exit=0|1] [w1=0|1] [w2=0|1] [marks=0|1] [early=0|1]
  *
- * The options say which fences and waits there are. proto.py reads them out of the kernel's text. */
+ * The options say which fences and waits there are. proto.py reads them out of the kernel's text, and refuses a kernel
+ * without the fence between the last sign-out and the zeros. That one has no option: here a sign-out reaches memory at
+ * once, so nothing would come of its absence, while PTX orders the other blocks' counts before the zeros by it alone. */
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
