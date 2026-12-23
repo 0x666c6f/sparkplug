@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import http.server
 import json
+import os
 import re
 import struct
 import sys
@@ -34,6 +35,7 @@ TOOL_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TOOL_DIR.parent.parent
 if str(TOOL_DIR) not in sys.path:
     sys.path.insert(0, str(TOOL_DIR))
+os.environ.setdefault("OMP_NUM_THREADS", "1")  # Before torch loads: for such small models more threads only cost time.
 
 from dataset import MmapShardDataset, ShardWriter  # noqa: E402
 from generate_onpolicy import collect_trajectories  # noqa: E402

@@ -11,6 +11,8 @@ Key features:
   - AdamW + cosine LR schedule with warmup, BF16 autocast, gradient accumulation & clipping.
   - Validation metrics: per-position acceptance val_alpha[0..K-1], and E[L] at K=1..5 from the chains that
     were accepted as a whole.
+  - Leaves out a batch whose loss is not finite, and a step whose gradient is not.
+  - Resumes an interrupted run from its last saved step, to the same file that it would have written.
   - Exports exact 25-tensor SafeTensors overlays ready for:
       sparkplug convert --base model.splug --eagle3 drafter.safetensors -o out.splug
 """
@@ -20,25 +22,36 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import random
+import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+
+import numpy as np
 
 from dataset import MmapShardDataset, collate_trajectories_torch
+from files import atomic_write
 from model import (
     HAS_TORCH,
     Eagle3Arch,
     Eagle3ThreeTapDrafter,
     FrozenTrunkHooks,
     build_default_metadata,
+    expected_inventory,
 )
 
 if HAS_TORCH:
     import torch
     import torch.nn.functional as F
-    from torch.utils.data import DataLoader
+
+ARCHS = {"nemochonk": Eagle3Arch.nemochonk_nano, "tiny": Eagle3Arch.tiny}
+STATE_FILE = "eagle3_hass_state.pt"  # in the output directory, while a run is unfinished
+MAX_BAD_STEPS = 10  # in a row, before a run gives up
+
+
+def _are_weights(values: Sequence[float]) -> bool:
+    return all(0.0 <= v < math.inf for v in values) and sum(values) > 0.0
 
 
 @dataclass
@@ -69,6 +82,28 @@ class HassConfig:
     log_every: int = 10
     save_every: int = 200
     extra_args: Dict[str, object] = field(default_factory=dict)
+
+    def validate(self) -> None:
+        """Raises a ValueError for the first setting that no run can have."""
+        steps = self.step_weights[: max(self.k_steps, 0)]
+        losses = (self.kl_weight, self.ce_weight, self.cos_weight, self.l1_weight)
+        for names, ok, rule in (
+            (("arch",), lambda v: v in ARCHS, f"one of {', '.join(ARCHS)}"),
+            (("k_steps", "batch_size", "grad_accum", "epochs"), lambda v: v >= 1, "at least 1"),
+            (("max_seq_len",), lambda v: v >= 2, "at least 2"),
+            (("log_every", "save_every"), lambda v: v >= 0, "0 (never) or more"),
+            (("ss_start", "ss_end", "min_lr_ratio", "warmup_ratio"), lambda v: 0.0 <= v <= 1.0, "from 0 to 1"),
+            (("lr",), lambda v: 0.0 < v < math.inf, "positive and finite"),
+            (("weight_decay",), lambda v: 0.0 <= v < math.inf, "finite and not negative"),
+            (("grad_clip",), lambda v: v > 0.0, "positive"),
+        ):
+            for name in names:
+                if not ok(getattr(self, name)):
+                    raise ValueError(f"{name} must be {rule}, not {getattr(self, name)!r}")
+        if len(steps) != self.k_steps or not _are_weights(steps):
+            raise ValueError(f"step_weights must be a weight for each of {self.k_steps} passes, not {self.step_weights!r}")
+        if not _are_weights(losses):
+            raise ValueError(f"the weights of KL, CE, cosine and L1 must be finite, not negative, and not all 0: {losses}")
 
 
 def scheduled_sampling_prob(step: int, total_steps: int, ss_start: float = 0.0, ss_end: float = 0.35) -> float:
@@ -134,9 +169,12 @@ if HAS_TORCH:
           - attends to what is in the drafter's KV cache by then: rows 0..t of the trunk, and passes 1..j of its own
             chain.
         A pass j > 0 reads the chain's own last draft instead of the recorded token with probability ss_prob. At 1 the
-        rollout is forward.rs::draft from each row.
+        rollout is forward.rs::draft from each row. That holds as long as the engine attends to the whole context: of
+        more than idx_topk rows its indexer selects some, and here nothing does.
         """
         rows = tokens.shape[1] - 1
+        if rows > model.arch.idx_topk:
+            raise ValueError(f"a context of {rows} rows: the rollout is the engine's up to {model.arch.idx_topk}")
         t0, t1, fin = taps[:, :rows].unbind(dim=2)
         hidden = model.fuse_taps(t0, t1, fin)
         visible = torch.ones(rows, rows, dtype=torch.bool, device=tokens.device).tril()
@@ -164,8 +202,12 @@ if HAS_TORCH:
         valid_mask: torch.Tensor,  # [N] bool
         hooks: FrozenTrunkHooks,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Top-K teacher KL divergence and top-1 CE loss, over those of the teacher's tokens that the head has."""
+        """Top-K teacher KL divergence and top-1 CE loss, over those of the teacher's tokens that the head has.
+
+        A logit of -inf stands for a token that the trunk cannot say. It has no part in the loss either.
+        """
         rows, held = hooks.rows_of(teacher_topk_ids)
+        held = held & (teacher_topk_logits > float("-inf"))
         valid = valid_mask & held.any(dim=-1)
         if not bool(valid.any()):
             zero = pred_logits.sum() * 0.0
@@ -212,6 +254,8 @@ if HAS_TORCH:
 
         total_loss = torch.zeros((), dtype=torch.float32, device=tokens.device)
         step_weights = cfg.step_weights[:k_steps]
+        if len(step_weights) < k_steps:
+            raise ValueError(f"{len(step_weights)} step_weights for {k_steps} passes")
         weight_sum = sum(step_weights)
 
         counted = mask[:, cfg.k_steps :]  # the chain from row t counts if row t + K is there
@@ -270,7 +314,7 @@ if HAS_TORCH:
     def evaluate_hass(
         model: Eagle3ThreeTapDrafter,
         hooks: FrozenTrunkHooks,
-        loader: DataLoader,
+        loader: Iterable[Dict[str, torch.Tensor]],
         cfg: HassConfig,
         device: torch.device,
     ) -> Tuple[List[float], Dict[int, float]]:
@@ -279,21 +323,24 @@ if HAS_TORCH:
         The chains read the recorded tokens, since a row of the trunk judges a draft only after those. That changes
         nothing for a chain that is still accepted: on a greedy trajectory its drafts are the recorded tokens.
         """
+        was_training = model.training
         model.eval()
         chains, agreed, accepted = 0.0, [0.0] * cfg.k_steps, [0.0] * cfg.k_steps
+        try:
+            for batch in loader:
+                batch = {k: v.to(device) for k, v in batch.items()}
+                with bf16_autocast(cfg, device):
+                    _, m = hass_unroll_step(model, hooks, batch, cfg, ss_prob=0.0)
+                chains += m["chains"]
+                for j in range(cfg.k_steps):
+                    agreed[j] += m.get(f"alpha_k{j+1}", 0.0) * m["chains"]
+                    accepted[j] += m.get(f"accepted_k{j+1}", 0.0) * m["chains"]
+        finally:
+            model.train(was_training)
 
-        for batch in loader:
-            batch = {k: v.to(device) for k, v in batch.items()}
-            with bf16_autocast(cfg, device):
-                _, m = hass_unroll_step(model, hooks, batch, cfg, ss_prob=0.0)
-            chains += m["chains"]
-            for j in range(cfg.k_steps):
-                agreed[j] += m.get(f"alpha_k{j+1}", 0.0) * m["chains"]
-                accepted[j] += m.get(f"accepted_k{j+1}", 0.0) * m["chains"]
-
-        model.train()
-        val_alpha = [n / max(1.0, chains) for n in agreed]
-        return val_alpha, expected_accepted_length([n / max(1.0, chains) for n in accepted])
+        if not chains:
+            raise ValueError(f"no sequence of the validation set is longer than k_steps={cfg.k_steps}: it judges no chain")
+        return [n / chains for n in agreed], expected_accepted_length([n / chains for n in accepted])
 
     def make_synthetic_batch(
         arch: Eagle3Arch,
@@ -319,6 +366,72 @@ if HAS_TORCH:
             "mask": mask.to(device),
         }
 
+    def _open_shards(shard_dir: Path, cfg: HassConfig, arch: Eagle3Arch) -> MmapShardDataset:
+        """The shards of a directory, once they are known to come from a trunk of this architecture."""
+        ds = MmapShardDataset.from_dir(shard_dir, max_seq_len=cfg.max_seq_len, return_torch=True)
+        if (ds.d_model, ds.n_taps, ds.taps) != (arch.d_model, len(arch.taps), arch.taps):
+            raise ValueError(
+                f"{shard_dir}: {ds.n_taps} taps of layers {ds.taps} with {ds.d_model} values each, and a drafter of "
+                f"{cfg.arch} reads {arch.taps} with {arch.d_model}"
+            )
+        ds.check_teacher(arch.vocab)
+        if ds.longest - 1 > arch.idx_topk:
+            raise ValueError(f"{shard_dir}: sequences of {ds.longest} tokens. max_seq_len can be {arch.idx_topk + 1} at most")
+        return ds
+
+    def _batches(ds: MmapShardDataset, order: Sequence[int], cfg: HassConfig, which: Iterable[int]) -> Iterator[Dict[str, torch.Tensor]]:
+        """The batches of the given numbers, of a data set in the given order."""
+        for n in which:
+            yield collate_trajectories_torch([ds[i] for i in order[n * cfg.batch_size : (n + 1) * cfg.batch_size]])
+
+    def _load_init(model: Eagle3ThreeTapDrafter, path: Path) -> None:
+        """Starts from the MTP block of a base checkpoint, or from a drafter's file with its fusion."""
+        try:
+            from safetensors import SafetensorError, safe_open
+        except ImportError as exc:
+            raise ImportError("Install safetensors to load --init-from-checkpoint") from exc
+        wanted = {n for s in expected_inventory(model.arch, model.use_3tap) if s.dtype == "BF16" for n in (s.name, s.name.removesuffix(".weight"))}
+        try:
+            with safe_open(str(path), framework="pt", device="cpu") as f:  # only what the drafter has: a base file has more
+                tensors = {name: f.get_tensor(name) for name in wanted.intersection(f.keys())}
+        except SafetensorError as exc:
+            raise ValueError(f"{path}: {exc}") from exc
+        loaded, missing = model.load_base_mtp_weights(tensors, with_fusion="mtp_fc_3tap.weight" in tensors)
+        if missing:
+            raise ValueError(f"{path} lacks {len(missing)} of the drafter's {len(loaded) + len(missing)} tensors: {', '.join(missing)}")
+        print(f"[init] loaded {len(loaded)} MTP tensors from {path}")
+
+    def _save_state(path: Path, run: Dict[str, object], opt_step: int, model: Eagle3ThreeTapDrafter, optimizer: torch.optim.Optimizer, device: torch.device) -> None:
+        state = {
+            "run": run,
+            "opt_step": opt_step,
+            "model": model.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "rng": torch.get_rng_state(),
+            "cuda_rng": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+        }
+        with atomic_write(path) as f:
+            torch.save(state, f)
+
+    def _load_state(path: Path, run: Dict[str, object], model: Eagle3ThreeTapDrafter, optimizer: torch.optim.Optimizer, device: torch.device) -> int:
+        """Goes on where _save_state was, and returns the steps that are done."""
+        if not path.exists():
+            raise ValueError(f"nothing to resume: there is no {path}")
+        try:
+            state = torch.load(path, map_location="cpu", weights_only=True)
+            before = dict(state["run"])
+        except Exception as exc:  # torch has no one error for a file that it cannot read
+            raise ValueError(f"{path} is not the state of a run: {exc}") from exc
+        changed = [name for name in run if before.get(name) != run[name]]
+        if changed:
+            raise ValueError(f"{path} is from a run with other {', '.join(changed)}: only the same run can go on")
+        model.load_state_dict(state["model"])
+        optimizer.load_state_dict(state["optimizer"])
+        torch.set_rng_state(state["rng"])
+        if device.type == "cuda" and state["cuda_rng"] is not None:
+            torch.cuda.set_rng_state(state["cuda_rng"], device)
+        return state["opt_step"]
+
     def train(
         cfg: HassConfig,
         train_dir: Optional[Path],
@@ -327,173 +440,171 @@ if HAS_TORCH:
         init_checkpoint: Optional[Path] = None,
         synthetic_steps: int = 0,
         hooks: Optional[FrozenTrunkHooks] = None,
+        resume: bool = False,
     ) -> Path:
+        """Trains a drafter on the shards of train_dir, or on random batches, and returns the file with its weights.
+
+        Every save_every steps it writes a drafter and, for a run on shards, the state that `resume` goes on from.
+        """
+        cfg.validate()
+        # A sweep has NumPy's numbers for settings. In a state they would keep torch.load from reading it.
+        cfg = replace(cfg, **{name: value.item() for name, value in vars(cfg).items() if isinstance(value, np.generic)})
+        if synthetic_steps < 0:
+            raise ValueError(f"synthetic_steps must be 0 or more, not {synthetic_steps}")
         if hooks is None and synthetic_steps == 0 and cfg.arch != "tiny":
             raise ValueError(
                 "training on shards needs hooks: the embedding, head, router biases and experts of the trunk that made "
                 "them. Random ones would train a drafter for a trunk that does not exist"
             )
-        random.seed(cfg.seed)
+        if synthetic_steps == 0 and train_dir is None:
+            raise ValueError("train_dir is required unless synthetic_steps > 0")
+        if synthetic_steps > 0 and resume:
+            raise ValueError("a synthetic run saves no state to resume from")
+        output_dir = Path(output_dir)
+        state_path, run = output_dir / STATE_FILE, {}
+        if state_path.exists() and not resume:
+            raise ValueError(f"{state_path} is from an unfinished run: resume it, or delete the file to start again")
+
+        arch = ARCHS[cfg.arch]()
+        device = torch.device(cfg.device)
+        if device.type == "cuda" and not torch.cuda.is_available():
+            print("[warn] CUDA is not available: this runs on the CPU", file=sys.stderr)
+            device = torch.device("cpu")
         torch.manual_seed(cfg.seed)
-
-        arch = Eagle3Arch.nemochonk_nano() if cfg.arch == "nemochonk" else Eagle3Arch.tiny()
-        device = torch.device(cfg.device if (cfg.device == "cpu" or torch.cuda.is_available()) else "cpu")
-
-        model = Eagle3ThreeTapDrafter(arch, use_3tap=cfg.use_3tap).to(device)
-        if init_checkpoint is not None:
-            try:
-                from safetensors.torch import load_file
-            except ImportError as exc:
-                raise ImportError("Install safetensors to load --init-from-checkpoint") from exc
-            sd = load_file(str(init_checkpoint), device="cpu")
-            loaded, missing = model.load_base_mtp_weights(sd)
-            print(f"[init] loaded {len(loaded)} base MTP tensors, missing={len(missing)}")
-
         if hooks is None:
             hooks = FrozenTrunkHooks.random_synthetic(arch, device=device, seed=cfg.seed)
+        hooks.check(arch)
 
+        train_ds = val_ds = None
+        per_epoch, epochs, accum = synthetic_steps, 1, 1
+        if synthetic_steps == 0:
+            train_ds = _open_shards(train_dir, cfg, arch)
+            per_epoch, epochs, accum = len(train_ds) // cfg.batch_size, cfg.epochs, cfg.grad_accum
+            if val_dir is not None:
+                val_ds = _open_shards(val_dir, cfg, arch)
+                if val_ds.longest <= cfg.k_steps:
+                    raise ValueError(f"{val_dir}: no sequence is longer than k_steps={cfg.k_steps}, so none judges a chain")
+            run = {k: v for k, v in asdict(cfg).items() if k not in ("device", "log_every", "save_every", "extra_args")}
+            run["step_weights"] = [float(w) for w in cfg.step_weights[: cfg.k_steps]]
+            run["shards"] = [[shard.path.name, shard.header.file_bytes] for shard in train_ds.shards]
+        total_opt_steps = per_epoch * epochs // accum
+        if total_opt_steps == 0:
+            raise ValueError(
+                f"{train_dir}: {len(train_ds)} sequences are {per_epoch} batches of {cfg.batch_size}, and {epochs} epochs of "
+                f"them not one step of {accum}"
+            )
+        warmup_steps = int(total_opt_steps * cfg.warmup_ratio)
+
+        model = Eagle3ThreeTapDrafter(arch, use_3tap=cfg.use_3tap).to(device)
+        if init_checkpoint is not None and not resume:
+            _load_init(model, init_checkpoint)
         optimizer = torch.optim.AdamW(
             model.parameters(),
             lr=cfg.lr,
             betas=(0.9, 0.95),
             weight_decay=cfg.weight_decay,
         )
-
+        opt_step = _load_state(state_path, run, model, optimizer, device) if resume else 0
+        if resume:
+            print(f"[resume] {opt_step} of {total_opt_steps} steps are done")
         output_dir.mkdir(parents=True, exist_ok=True)
 
-        if synthetic_steps > 0:
-            total_opt_steps = synthetic_steps
-            warmup_steps = max(1, int(total_opt_steps * cfg.warmup_ratio))
-            for opt_step in range(1, total_opt_steps + 1):
-                ss = scheduled_sampling_prob(opt_step - 1, total_opt_steps, cfg.ss_start, cfg.ss_end)
-                lr_mult = cosine_lr_multiplier(opt_step - 1, total_opt_steps, warmup_steps, cfg.min_lr_ratio)
-                for pg in optimizer.param_groups:
-                    pg["lr"] = cfg.lr * lr_mult
+        def ss_prob(step: int) -> float:
+            return scheduled_sampling_prob(step, total_opt_steps, cfg.ss_start, cfg.ss_end)
 
-                batch = make_synthetic_batch(
-                    arch, batch_size=cfg.batch_size, seq_len=min(cfg.max_seq_len, 16), top_k=min(16, arch.shortlist), device=device, seed=cfg.seed + opt_step
-                )
-                optimizer.zero_grad(set_to_none=True)
-                with bf16_autocast(cfg, device):
-                    loss, m = hass_unroll_step(model, hooks, batch, cfg, ss_prob=ss)
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
-                optimizer.step()
-                if opt_step % max(1, cfg.log_every) == 0 or opt_step == total_opt_steps:
-                    print(f"[step {opt_step}/{total_opt_steps}] ss={ss:.3f} lr={cfg.lr*lr_mult:.2e} loss={m['loss']:.4f} E[L@K5]={m.get('E_L_K5', 0.0):.3f}")
-
-            out_file = output_dir / "eagle3_hass_final.safetensors"
+        def export(name: str, epoch: int, val_alpha: Optional[List[float]] = None, val_e_l: Optional[Dict[int, float]] = None) -> Path:
             meta = build_default_metadata(
                 base_model=cfg.base_model,
-                epoch=1,
-                opt_step=total_opt_steps,
-                ss_prob=cfg.ss_end,
+                epoch=epoch,
+                opt_step=opt_step,
+                ss_prob=ss_prob(opt_step - 1),
                 kl_weight=cfg.kl_weight,
                 ce_weight=cfg.ce_weight,
                 cos_weight=cfg.cos_weight,
-                step_weights=cfg.step_weights,
+                step_weights=cfg.step_weights[: cfg.k_steps],
+                val_alpha=val_alpha,
+                val_e_l=val_e_l,
                 use_3tap=cfg.use_3tap,
+                l1_weight=cfg.l1_weight,
             )
-            return model.export_safetensors(out_file, metadata=meta)
+            return model.export_safetensors(output_dir / name, metadata=meta)
 
-        assert train_dir is not None, "--train-dir is required unless --synthetic-steps > 0"
-        train_ds = MmapShardDataset.from_dir(train_dir, max_seq_len=cfg.max_seq_len, return_torch=True)
-        train_loader = DataLoader(
-            train_ds,
-            batch_size=cfg.batch_size,
-            shuffle=True,
-            collate_fn=collate_trajectories_torch,
-            drop_last=True,
-        )
-        val_loader = None
-        if val_dir is not None:
-            val_ds = MmapShardDataset.from_dir(val_dir, max_seq_len=cfg.max_seq_len, return_torch=True)
-            val_loader = DataLoader(
-                val_ds,
-                batch_size=cfg.batch_size,
-                shuffle=False,
-                collate_fn=collate_trajectories_torch,
-            )
+        def batches(epoch: int, which: range) -> Iterator[Dict[str, torch.Tensor]]:
+            if train_ds is not None:
+                g = torch.Generator().manual_seed(cfg.seed)
+                order = [torch.randperm(len(train_ds), generator=g) for _ in range(epoch)][-1].tolist()
+                yield from _batches(train_ds, order, cfg, which)
+                return
+            for n in which:
+                yield make_synthetic_batch(
+                    arch, batch_size=cfg.batch_size, seq_len=min(cfg.max_seq_len, 16), top_k=min(16, arch.shortlist), device=device, seed=cfg.seed + n + 1
+                )
 
-        steps_per_epoch = max(1, len(train_loader) // max(1, cfg.grad_accum))
-        total_opt_steps = steps_per_epoch * cfg.epochs
-        warmup_steps = int(total_opt_steps * cfg.warmup_ratio)
-
-        opt_step = 0
-        micro_step = 0
-        last_ss = cfg.ss_start
+        done = opt_step * accum  # batches
+        good = bad_steps = 0
         val_alpha: Optional[List[float]] = None
         val_e_l: Optional[Dict[int, float]] = None
         t0 = time.monotonic()
-
         optimizer.zero_grad(set_to_none=True)
-        for epoch in range(1, cfg.epochs + 1):
+        # A run that resumes after the last batch of an epoch goes back to it, for the validation that is still to come.
+        for epoch in range(max(done - 1, 0) // per_epoch + 1, epochs + 1):
             model.train()
-            for batch in train_loader:
+            for batch in batches(epoch, range(done - (epoch - 1) * per_epoch, per_epoch)):
+                if opt_step == total_opt_steps:
+                    break  # What is left does not fill a step.
                 batch = {k: v.to(device) for k, v in batch.items()}
-                ss = scheduled_sampling_prob(opt_step, total_opt_steps, cfg.ss_start, cfg.ss_end)
-                last_ss = ss
+                ss = ss_prob(opt_step)
                 with bf16_autocast(cfg, device):
                     loss, m = hass_unroll_step(model, hooks, batch, cfg, ss_prob=ss)
-                    scaled_loss = loss / float(cfg.grad_accum)
-                scaled_loss.backward()
-                micro_step += 1
+                done += 1
+                if math.isfinite(m["loss"]):
+                    (loss / float(accum)).backward()
+                    good += 1
+                else:
+                    print(f"[warn] epoch {epoch}: the loss of a batch is {m['loss']}. It is left out", file=sys.stderr)
+                if done % accum != 0:
+                    continue
 
-                if micro_step % cfg.grad_accum == 0:
-                    opt_step += 1
-                    lr_mult = cosine_lr_multiplier(opt_step - 1, total_opt_steps, warmup_steps, cfg.min_lr_ratio)
-                    for pg in optimizer.param_groups:
-                        pg["lr"] = cfg.lr * lr_mult
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+                lr = cfg.lr * cosine_lr_multiplier(opt_step, total_opt_steps, warmup_steps, cfg.min_lr_ratio)
+                opt_step += 1
+                for pg in optimizer.param_groups:
+                    pg["lr"] = lr
+                if good and math.isfinite(float(torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip))):
                     optimizer.step()
-                    optimizer.zero_grad(set_to_none=True)
+                    bad_steps = 0
+                else:
+                    bad_steps += 1
+                    print(f"[warn] step {opt_step} has no finite gradient. It changes nothing", file=sys.stderr)
+                    if bad_steps == MAX_BAD_STEPS:
+                        raise RuntimeError(f"{bad_steps} steps in a row had no finite gradient")
+                optimizer.zero_grad(set_to_none=True)
+                good = 0
 
-                    if opt_step % cfg.log_every == 0:
-                        dt = time.monotonic() - t0
-                        print(
-                            f"[ep {epoch}/{cfg.epochs} step {opt_step}/{total_opt_steps}] "
-                            f"ss={ss:.3f} lr={cfg.lr*lr_mult:.2e} loss={m['loss']:.4f} "
-                            f"E[L@K3]={m.get('E_L_K3', 0.0):.3f} E[L@K5]={m.get('E_L_K5', 0.0):.3f} ({dt:.1f}s)"
-                        )
-                    if cfg.save_every > 0 and opt_step % cfg.save_every == 0:
-                        ckpt_path = output_dir / f"eagle3_hass_step{opt_step:06d}.safetensors"
-                        meta = build_default_metadata(
-                            base_model=cfg.base_model,
-                            epoch=epoch,
-                            opt_step=opt_step,
-                            ss_prob=ss,
-                            kl_weight=cfg.kl_weight,
-                            ce_weight=cfg.ce_weight,
-                            cos_weight=cfg.cos_weight,
-                            step_weights=cfg.step_weights,
-                            val_alpha=val_alpha,
-                            val_e_l=val_e_l,
-                            use_3tap=cfg.use_3tap,
-                        )
-                        model.export_safetensors(ckpt_path, metadata=meta)
+                if cfg.log_every > 0 and (opt_step % cfg.log_every == 0 or opt_step == total_opt_steps):
+                    e_l = " ".join(f"E[L@K{k}]={m.get(f'E_L_K{k}', 0.0):.3f}" for k in sorted({min(3, cfg.k_steps), cfg.k_steps}))
+                    print(
+                        f"[ep {epoch}/{epochs} step {opt_step}/{total_opt_steps}] ss={ss:.3f} lr={lr:.2e} "
+                        f"loss={m['loss']:.4f} {e_l} ({time.monotonic() - t0:.1f}s)"
+                    )
+                if train_ds is not None and cfg.save_every > 0 and opt_step % cfg.save_every == 0:
+                    export(f"eagle3_hass_step{opt_step:06d}.safetensors", epoch)
+                    _save_state(state_path, run, opt_step, model, optimizer, device)
 
-            if val_loader is not None:
-                val_alpha, val_e_l = evaluate_hass(model, hooks, val_loader, cfg, device)
+            if val_ds is not None:
+                in_order = _batches(val_ds, range(len(val_ds)), cfg, range(-(-len(val_ds) // cfg.batch_size)))
+                val_alpha, val_e_l = evaluate_hass(model, hooks, in_order, cfg, device)
                 print(
                     f"[val ep {epoch}] alpha={[round(a, 4) for a in val_alpha]} "
                     f"E[L]={json.dumps({f'K{k}': round(v, 4) for k, v in val_e_l.items()})}"
                 )
 
-        final_path = output_dir / "eagle3_hass_final.safetensors"
-        meta = build_default_metadata(
-            base_model=cfg.base_model,
-            epoch=cfg.epochs,
-            opt_step=opt_step,
-            ss_prob=last_ss,
-            kl_weight=cfg.kl_weight,
-            ce_weight=cfg.ce_weight,
-            cos_weight=cfg.cos_weight,
-            step_weights=cfg.step_weights,
-            val_alpha=val_alpha,
-            val_e_l=val_e_l,
-            use_3tap=cfg.use_3tap,
-        )
-        return model.export_safetensors(final_path, metadata=meta)
+        final_path = export("eagle3_hass_final.safetensors", epochs, val_alpha, val_e_l)
+        state_path.unlink(missing_ok=True)
+        return final_path
+
+
+def _step_weights(text: str) -> Tuple[float, ...]:
+    return tuple(float(w) for w in text.split(","))
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -508,6 +619,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--arch", choices=["nemochonk", "tiny"], default="nemochonk")
     ap.add_argument("--base-model", default="NemoChonk-Nano-95B-A7B-Preview")
     ap.add_argument("--k-steps", type=int, default=5)
+    ap.add_argument("--step-weights", type=_step_weights, default=HassConfig.step_weights, help="Loss weight of each pass, separated by commas")
     ap.add_argument("--kl-weight", type=float, default=0.65)
     ap.add_argument("--ce-weight", type=float, default=0.35)
     ap.add_argument("--cos-weight", type=float, default=0.05)
@@ -522,7 +634,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--no-bf16-autocast", action="store_true")
     ap.add_argument("--log-every", type=int, default=10)
-    ap.add_argument("--save-every", type=int, default=200)
+    ap.add_argument("--save-every", type=int, default=200, help="Steps between two saved drafters and states, 0 for none")
+    ap.add_argument("--resume", action="store_true", help="Go on with the unfinished run in --output-dir")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--synthetic-steps", type=int, default=0, help="Run N synthetic smoke steps instead of reading shards")
     args = ap.parse_args(argv)
@@ -531,6 +644,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         arch=args.arch,
         base_model=args.base_model,
         k_steps=args.k_steps,
+        step_weights=args.step_weights,
         kl_weight=args.kl_weight,
         ce_weight=args.ce_weight,
         cos_weight=args.cos_weight,
@@ -548,6 +662,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         save_every=args.save_every,
         seed=args.seed,
     )
+    try:
+        cfg.validate()
+    except ValueError as exc:
+        ap.error(str(exc))
+    if args.synthetic_steps < 0:
+        ap.error(f"--synthetic-steps must be 0 or more, not {args.synthetic_steps}")
+    if args.synthetic_steps == 0 and args.train_dir is None:
+        ap.error("--train-dir is required unless --synthetic-steps > 0")
     out = train(
         cfg=cfg,
         train_dir=args.train_dir,
@@ -555,6 +677,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         output_dir=args.output_dir,
         init_checkpoint=args.init_from_checkpoint,
         synthetic_steps=args.synthetic_steps,
+        resume=args.resume,
     )
     print(f"Exported drafter overlay: {out}")
     return 0
