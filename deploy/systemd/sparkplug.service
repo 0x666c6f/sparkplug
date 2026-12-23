@@ -66,6 +66,9 @@ RestartPreventExitStatus=2 3 4 5 6 7
 # --mlock auto locks the pages the device reads from the page cache only if RLIMIT_MEMLOCK allows it.
 LimitMEMLOCK=infinity
 LimitNOFILE=65536
+# No core dumps, whatever the machine's default is: one would hold the conversations and the API key, and it can be as
+# large as the server's memory, so that writing it holds up the restart and fills the drive.
+LimitCORE=0
 
 # Not set: Linux may run the server on any CPU. On a GB10 the ten fast ones (Cortex-X925) are 5-9 and 15-19, one
 # range to an L3, and this line keeps all processes of the unit on them. The numbers are for a GB10 alone: on
@@ -74,25 +77,41 @@ LimitNOFILE=65536
 # thread and the other to the rest, and goes together with this line (OPS_DEPLOY.md section 4).
 #CPUAffinity=5-9 15-19
 
+# /var/lib/sparkplug, /var/cache/sparkplug and /var/log/sparkplug: with a /tmp of its own, all that the server can write
+# to. Nobody else looks into them: the SSD prefix cache holds conversations.
 StateDirectory=sparkplug
 StateDirectoryMode=0750
 CacheDirectory=sparkplug
+CacheDirectoryMode=0750
 LogsDirectory=sparkplug
+LogsDirectoryMode=0750
 SyslogIdentifier=sparkplug
 
-# Sandboxing that leaves CUDA working. Not here, on purpose: PrivateDevices= (hides /dev/nvidia*),
-# MemoryDenyWriteExecute= (the driver maps executable memory), DevicePolicy=, SystemCallFilter=.
+# Sandboxing that leaves CUDA working. The server needs no capability, no other user's processes and no namespace, and
+# no sockets but those of IP and of local daemons. What sparkplug.env may ask for beyond that needs a drop-in:
+# ReadWritePaths=DIR for an SSD prefix cache on another drive, ProtectHome=read-only for an artifact in a home directory.
 NoNewPrivileges=yes
-ProtectSystem=full
-ProtectHome=read-only
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
 PrivateTmp=yes
+ProtectProc=invisible
+ProtectHostname=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
 ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
 RestrictSUIDSGID=yes
 RestrictRealtime=yes
 LockPersonality=yes
+SystemCallArchitectures=native
+# Not here, on purpose:
+#   PrivateDevices=, DevicePolicy=, ProtectClock=   close /dev/nvidia*; ProtectClock= because it implies a DeviceAllow=
+#   MemoryDenyWriteExecute=                         the driver maps executable memory
+#   ProcSubset=pid                                  hides /proc/meminfo and /proc/driver/nvidia
+#   SystemCallFilter=                               which calls the driver makes is not known
 
 [Install]
 WantedBy=multi-user.target

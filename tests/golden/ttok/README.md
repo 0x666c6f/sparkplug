@@ -14,7 +14,7 @@ renderer (`sparkplug_server::template`) and tokenizer (`sparkplug_format::tekken
 | `tokenizer.jsonl` | One raw string per line with its token ids. |
 | `numbers.jsonl` | JSON number literals and `json.dumps(json.loads(literal))`: tool-call arguments go through that. |
 | `long.jsonl` | Long texts (up to 3 MB) as `(string, repetitions)` parts with, per tokenizer, the number of ids, their CRC-32 (ids as little-endian `u32`) and both ends. Two texts the reference cannot encode carry its error instead. |
-| `tekken_mini.json` | A small Tekken v15 tokenizer (256 bytes + 765 merges trained on the case texts) with the model's split pattern, 1,000 special tokens and settings builder. It makes the id checks hermetic. |
+| `tekken_mini.json` | A small Tekken v15 tokenizer: 765 regular tokens (the 256 bytes, and 509 merges trained on the case texts), with the model's split pattern, 1,000 special tokens and settings builder. It makes the id checks hermetic. |
 | `manifest.json` | Versions of the reference, hash and size of the model's `tekken.json`, counts, hashes of the fixtures. |
 
 A line of `corpus.jsonl`:
@@ -55,6 +55,9 @@ $PY -I -B tests/golden/ttok/generate.py --check              # verify they are r
 $PY -I -B tests/golden/ttok/generate.py --check --mini-only  # the same without the model's tekken.json
 ```
 
+`--mini-only` compares everything but the ids that the model's tokenizer gives. For these it looks only whether
+the files are still the ones whose hashes the manifest has.
+
 A run takes about ten seconds. The two texts of `long.jsonl` that the reference refuses make
 tiktoken print a Rust panic ("RuntimeError(StackOverflow)") on stderr: that is the expected outcome,
 recorded as their `error`.
@@ -68,10 +71,12 @@ tokenizer copies. Output is deterministic: no timestamps, fixed seeds, `ensure_a
 ```sh
 cargo test -p sparkplug-server --test ttok -- --nocapture
 SPARKPLUG_TTOK_REQUIRE_MODEL=1 cargo test -p sparkplug-server --test ttok   # fail if tekken.json is absent
+python3 -B -m unittest discover -s tests -p 'test_ttok*.py'                 # are these files as they were written?
 ```
 
-The layout, rejection and mini-tokenizer tests need nothing but this directory. The test with the
-model's tokenizer reads the file that `SPARKPLUG_TEKKEN_JSON` names and is skipped, with a message, when
-it is not there.
+The layout, rejection and mini-tokenizer tests need nothing but this directory. The two tests with the
+model's tokenizer read the file that `SPARKPLUG_TEKKEN_JSON` names and are skipped, with a message, when
+it is not there. The Python tests need neither `mistral_common` nor the model: they hold the files to the
+manifest, to `cases.py`, and to each other.
 
 Findings and the deliberate differences from the reference: `docs/M3_SERVER_NOTES.md` §3.3.
