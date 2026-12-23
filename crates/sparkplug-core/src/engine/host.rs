@@ -5,10 +5,11 @@ use std::sync::Arc;
 use smallvec::SmallVec;
 
 use super::constraint::{allowed, redrawn};
+use super::fault::faulted;
 use super::step::Active;
 use super::workers::Workers;
 use super::*;
-use crate::backend::{Backend, Dev, SpkStepCtl};
+use crate::backend::{Backend, Dev, SpkStepCtl, CTL_NUMERIC_FAULT};
 use crate::ids::{Position, TokenId};
 use crate::sampler::{model_logprobs, History, LogitRows, RowSampler, Sampler, SamplerSite};
 
@@ -18,6 +19,8 @@ pub(super) struct HostHead {
     /// The logits as the device has them.
     bytes: Vec<u8>,
     logits: Arc<Logits>,
+    /// Which of the rows read last are all numbers.
+    finite: Vec<bool>,
     /// Samples the rows of requests whose sampler is K14.
     rows: RowSampler,
     workers: Workers,
@@ -49,13 +52,15 @@ pub(super) struct Entry<'a> {
 }
 
 /// What the host found for an entry.
+#[derive(Default)]
 pub(super) struct Drawn {
     pub path: Path,
     /// About each token of the path, if the client asked for that.
     pub logprobs: Option<Vec<TokenLogprobs>>,
 }
 
-/// The tokens the host found for a window: one for each row that its step emits a token of.
+/// The tokens the host found for a window: one for each row that its step emits a token of. None: nobody drew any.
+#[derive(Default)]
 pub(super) struct Path {
     pub tokens: SmallVec<[TokenId; 8]>,
     /// The request's constraint allows none behind them.
@@ -66,10 +71,12 @@ pub(super) struct Path {
 
 impl HostHead {
     pub fn new(vocab: usize) -> HostHead {
-        HostHead { bytes: vec![], logits: Arc::new(Logits { data: vec![], vocab }), rows: RowSampler::default(), workers: Workers::new() }
+        let logits = Arc::new(Logits { data: vec![], vocab });
+        HostHead { bytes: vec![], logits, finite: vec![], rows: RowSampler::default(), workers: Workers::new() }
     }
 
-    /// Reads `rows` rows of the full head's logits from `src` on. They have to be numbers.
+    /// Reads `rows` rows of the full head's logits from `src` on. Before anybody samples from them, they have to be
+    /// numbers ([`sound`](Self::sound)).
     pub fn read(&mut self, backend: &mut dyn Backend, src: Dev, rows: usize) -> Result<(), EngineError> {
         // Nobody else has them between two steps, so nothing is copied here.
         let logits = Arc::make_mut(&mut self.logits);
@@ -80,16 +87,25 @@ impl HostHead {
             logits.data.resize(n, 0.0);
         }
         backend.read(src, &mut self.bytes[..n * 4])?;
-        let mut finite = true;
-        for (l, b) in logits.data[..n].iter_mut().zip(self.bytes[..n * 4].chunks_exact(4)) {
-            *l = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-            finite &= l.is_finite();
+        self.finite.clear();
+        for (row, bytes) in logits.data[..n].chunks_exact_mut(logits.vocab).zip(self.bytes[..n * 4].chunks_exact(logits.vocab * 4)) {
+            let mut finite = true;
+            for (l, b) in row.iter_mut().zip(bytes.chunks_exact(4)) {
+                *l = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                finite &= l.is_finite();
+            }
+            self.finite.push(finite);
         }
-        if finite {
-            Ok(())
-        } else {
-            Err(numeric_fault())
+        Ok(())
+    }
+
+    /// Whether the entry of `ctl` can be sampled: its logits are numbers. The head has looked at them on the device; the
+    /// host looks at `n` of the rows it read last, from row `first` on, and raises the same flag.
+    pub fn sound(&self, first: usize, n: usize, ctl: &mut SpkStepCtl) -> bool {
+        if self.finite[first..first + n].contains(&false) {
+            ctl.flags_out |= CTL_NUMERIC_FAULT;
         }
+        !faulted(ctl)
     }
 
     /// Asks the request's constraint what may come at each row of the window that `ctl` was the control block
@@ -110,10 +126,15 @@ impl HostHead {
     }
 
     /// What the host finds for each entry of the program that began with the control blocks `pre`, in their
-    /// order. Its windows have `window` rows, and the rows read last are all of theirs.
-    pub fn draw(&mut self, run: &mut [&mut Active], pre: &[SpkStepCtl], window: usize) -> SmallVec<[Drawn; MAX_STEP_BATCH as usize]> {
-        let entries = run.iter_mut().zip(pre).enumerate().map(|(b, (a, ctl))| Entry { first: b * window, ctl, drawing: a.drawing() });
-        self.workers.draw(&self.logits, &mut self.rows, &mut entries.collect::<SmallVec<[Entry<'_>; MAX_STEP_BATCH as usize]>>())
+    /// order. Its windows have `window` rows, and the rows read last are all of theirs. Nobody draws for an entry whose
+    /// logits are not numbers: its block in `ctls`, those that the head left, says so then ([`sound`](Self::sound)).
+    pub fn draw(&mut self, run: &mut [&mut Active], pre: &[SpkStepCtl], ctls: &mut [SpkStepCtl], window: usize) -> SmallVec<[Drawn; MAX_STEP_BATCH as usize]> {
+        let sound: SmallVec<[bool; MAX_STEP_BATCH as usize]> = ctls.iter_mut().enumerate().map(|(b, ctl)| self.sound(b * window, window, ctl)).collect();
+        let entries = run.iter_mut().zip(pre).enumerate().filter(|&(b, _)| sound[b]);
+        let entries = entries.map(|(b, (a, ctl))| Entry { first: b * window, ctl, drawing: a.drawing() });
+        let drawn = self.workers.draw(&self.logits, &mut self.rows, &mut entries.collect::<SmallVec<[Entry<'_>; MAX_STEP_BATCH as usize]>>());
+        let mut drawn = drawn.into_iter();
+        sound.iter().map(|&sound| if sound { drawn.next().expect("one for each of them") } else { Drawn::default() }).collect()
     }
 }
 
@@ -228,9 +249,4 @@ impl Logits {
         let logprobs = e.drawing.req.logprobs.map(about);
         Drawn { path, logprobs }
     }
-}
-
-/// A head that gave something else than numbers.
-pub(super) fn numeric_fault() -> EngineError {
-    EngineError::Device("non-finite logits".into())
 }

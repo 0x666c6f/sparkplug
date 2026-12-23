@@ -68,20 +68,25 @@ pub fn rig_cfg(backend: Box<dyn Backend>, recipe: RecipeId, cfg: EngineConfig) -
 
 /// [`rig_cfg`] with windows of `window` over the state ring they need.
 pub fn rig_window(backend: Box<dyn Backend>, recipe: RecipeId, window: WindowLimits, cfg: EngineConfig) -> Rig {
-    rig_over(backend, artifact(recipe), window, cfg)
+    rig_over(backend, artifact(recipe), window, 1, cfg)
 }
 
 /// The rig over the bytes of any artifact.
 pub fn rig_of(backend: Box<dyn Backend>, bytes: &[u8], cfg: EngineConfig) -> Rig {
-    rig_over(backend, bytes, WindowLimits::V1, cfg)
+    rig_slots(backend, bytes, 1, cfg)
 }
 
-fn rig_over(mut backend: Box<dyn Backend>, bytes: &[u8], window: WindowLimits, cfg: EngineConfig) -> Rig {
+/// [`rig_of`] for so many requests side by side.
+pub fn rig_slots(backend: Box<dyn Backend>, bytes: &[u8], slots: u32, cfg: EngineConfig) -> Rig {
+    rig_over(backend, bytes, WindowLimits::V1, slots, cfg)
+}
+
+fn rig_over(mut backend: Box<dyn Backend>, bytes: &[u8], window: WindowLimits, slots: u32, cfg: EngineConfig) -> Rig {
     let store = Arc::new(MemStore::from_bytes(bytes).unwrap());
     let tokenizer = Tekken::from_store(store.as_ref()).unwrap();
     let arch = arch_with_window(store.as_ref(), &RouterConfig::default(), window).unwrap();
     let geom = arch.state_geometry();
-    let pool_cfg = PoolConfig { slots: 1, capacity_tokens: 1024, checkpoint_budget: 64 << 20, turn_keep: 8 };
+    let pool_cfg = PoolConfig { slots, capacity_tokens: 1024, checkpoint_budget: 64 << 20, turn_keep: 8 };
     let pool = HostStatePool::new(geom, pool_cfg, backend.as_mut()).unwrap();
     let cfg = EngineConfig { max_context: 1024, queue_capacity: 8, ..cfg };
     let parts = EngineParts { arch, weights: store, backend, pool: Box::new(pool) };
