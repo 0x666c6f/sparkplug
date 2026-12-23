@@ -407,6 +407,8 @@ All notable changes to this project are documented in this file. The format is b
   a tool of the request, also if none is `strict`. `ignore_eos` with such a request is 400 `invalid_value`; only a named
   function with `parallel_tool_calls: false` still takes it.
 - `sdk/openapi.json` describes `/v1/messages` and `/v1/messages/count_tokens`, and all that a 429 can mean.
+- `/v1/responses`: the `response.failed` of a request that found no memory has the code `memory_full`, and that of an answer
+  that cannot go on `invalid_value`. Both were `server_error`.
 
 ## [0.1.0] - 2026-12-22
 

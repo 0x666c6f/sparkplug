@@ -161,7 +161,10 @@ impl Responses {
     /// The response as it is now, and why if it has failed.
     fn response(&self, run: &Run, status: Status, output: Vec<Json>, error: Option<&ApiError>) -> Json {
         let over = matches!(status, Status::Completed | Status::Incomplete);
-        let error = error.map(|e| Json::object([("code", "server_error".into()), ("message", e.message.as_str().into())]));
+        // The one word of this API for a fault of the server; but what is refused, for now or for good, is none. The client
+        // that would come back in five seconds has only this to go by: a stream has begun with 200.
+        let code = |e: &ApiError| if e.status.is_client_error() { e.code } else { "server_error" };
+        let error = error.map(|e| Json::object([("code", code(e).into()), ("message", e.message.as_str().into())]));
         // The end of the context is reported as that of the budget: there is no word of its own for it.
         let details = (status == Status::Incomplete).then(|| Json::object([("reason", "max_output_tokens".into())]));
         let mut response = Json::object([

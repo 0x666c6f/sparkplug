@@ -4210,7 +4210,12 @@
                 "properties": {
                   "code": {
                     "type": "string",
-                    "const": "server_error"
+                    "enum": [
+                      "server_error",
+                      "memory_full",
+                      "invalid_value"
+                    ],
+                    "description": "`memory_full`: there was no memory for the state of this request; send it again after a while. `invalid_value`: the model has no token for what the answer is held to. `server_error`: everything else."
                   },
                   "message": {
                     "type": "string"
@@ -5029,7 +5034,7 @@
             ]
           }
         },
-        "description": "The server failed; `response.output` is what there was until then. The last event."
+        "description": "The response failed; `response.error` says of what, and `response.output` is what there was until then. The last event."
       },
       "ResponseStreamEvent": {
         "oneOf": [

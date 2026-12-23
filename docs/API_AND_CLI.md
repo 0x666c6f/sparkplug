@@ -1110,6 +1110,10 @@ response.output_item.done
 response.completed | response.incomplete | response.failed              the whole response
 ```
 
+The stream has begun with 200, so `response.error.code` of `response.failed` says what went wrong: `memory_full` (§6.9)
+if there was no memory for the request, which can be sent again after a while; `invalid_value` if the model has no token
+for what the answer is held to; `server_error` for everything else.
+
 ### 6.12 `POST /tokenize`, `POST /detokenize`
 
 In the shapes of vLLM's endpoints. `/tokenize` takes `{"prompt": "…"}` (with `add_special_tokens`,

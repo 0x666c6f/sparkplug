@@ -199,9 +199,9 @@ async fn a_request_the_device_has_no_memory_for_is_refused_on_every_endpoint() {
             let last = text.trim_end().rsplit("\n\n").next().unwrap();
             let last: Value = serde_json::from_str(last.split_once("data: ").unwrap().1).unwrap();
             if *path == POSTED[2] {
-                // `sdk/openapi.json` has one code for a response that failed, whatever it failed of.
+                // Its code is all that tells the client to come back: the status was 200.
                 let error = &last["response"]["error"];
-                assert_eq!((&last["type"], &last["response"]["status"], &error["code"]), (&json!("response.failed"), &json!("failed"), &json!("server_error")));
+                assert_eq!((&last["type"], &last["response"]["status"], &error["code"]), (&json!("response.failed"), &json!("failed"), &json!("memory_full")));
                 assert!(error["message"].as_str().unwrap().contains(why), "{last}");
             } else {
                 is_full(&last["error"]);
