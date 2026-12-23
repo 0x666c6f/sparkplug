@@ -47,9 +47,11 @@ pub struct Eagle3Arch {
     /// DSA: `heads × head_dim` query columns, one K and one V head of `head_dim`.
     pub heads: usize,
     pub head_dim: usize,
-    /// The frozen indexer (byte accounting only): `idx_heads × idx_dim` query columns.
+    /// The frozen indexer: `idx_heads × idx_dim` query columns, and the most rows it selects for a row to
+    /// attend to.
     pub idx_heads: usize,
     pub idx_dim: usize,
+    pub idx_topk: usize,
     pub experts: usize,
     pub top_k: usize,
     pub routed_scale: f32,
@@ -76,6 +78,7 @@ impl Eagle3Arch {
             head_dim: 256,
             idx_heads: 4,
             idx_dim: 128,
+            idx_topk: 2048,
             experts: 512,
             top_k: 10,
             routed_scale: 3.16,
@@ -99,6 +102,7 @@ impl Eagle3Arch {
             head_dim: 32,
             idx_heads: 2,
             idx_dim: 16,
+            idx_topk: 16,
             experts: 8,
             top_k: 2,
             routed_scale: 3.16,

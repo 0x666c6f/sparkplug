@@ -68,9 +68,9 @@ decided on the way in §3.4 and §3.5, what is missing at the end of §4.
 - **Eviction.** A new checkpoint takes a free record; else, slot by slot from the least recently used
   (the requesting slot last): plain turn checkpoints oldest first, then anchors, finest spacing first (an
   anchor at an odd multiple of the interval goes before one at a multiple of 2, 4, 8 … intervals), then branch
-  checkpoints oldest first, and last the deepest checkpoint before the tails (decision 8). A tail then
-  replaces its own slot's older tail, and as the last resort evicts the least recently used *idle* slot
-  whole. Anything else is dropped and counted (`PoolStats::checkpoints_dropped`).
+  checkpoints oldest first, and last the deepest checkpoint before the end of the slot's last prompt
+  (decision 8). A tail then replaces its own slot's older tail, and as the last resort evicts the least
+  recently used *idle* slot whole. Anything else is dropped and counted (`PoolStats::checkpoints_dropped`).
 - **Prefill.** `StatePool::prefill_pass_rows` (new, with a default) lets the pool end a pass early, so
   that a pass never crosses more checkpoints it must keep than there are staging records
   (`MAX_PASS_CHECKPOINTS` = 4). The engine plans its passes with it (`engine::prefill::passes_with`).
@@ -226,10 +226,14 @@ what the references read in them, in `tests/common/answers`.
 8. **Eviction details the text leaves open.** "Anchors, coarsest spacing last" is implemented as: by the
    number of times the anchor's position divides by two intervals, lowest first; among equals, the lowest
    position first. A checkpoint that is both a turn checkpoint and an anchor is evicted as an anchor, and a branch
-   checkpoint as a branch checkpoint, also where there is an anchor. The deepest checkpoint before a slot's tails
-   goes last, whatever its kind: agents send long prompts that differ only near the end, and with that checkpoint
-   gone such a prompt starts at a coarse anchor, or at 0. "Before the tails" is before the lower of the two: a
-   checkpoint at a prompt's last token can lie above it, and only a prompt that contains that one resumes there.
+   checkpoint as a branch checkpoint, also where there is an anchor. The deepest checkpoint before the end of
+   a slot's last prompt goes last, whatever its kind: agents send long prompts that differ only near the end, and
+   with that checkpoint gone such a prompt starts at a coarse anchor, or at 0. After a short answer it is the
+   deepest one before the tails. An answer of more than 64 to 128 tokens has moved the tails on, and the deepest one
+   before them is at the end of the prompt, where only a prompt that contains all of that one can resume. Eviction
+   still goes slot by slot, so an idle slot gives up this checkpoint too before the next one gives up anything: of
+   eight conversations of 131,008 tokens, the default budget leaves the three or four used longest ago only their
+   tails.
    An anchor never evicts another checkpoint of its own slot. A leased slot's tails are never evicted;
    its other checkpoints can be. Tests: `sibling_divergence_retains_last_pre_tail_anchor_under_budget_pressure`,
    `sibling_branch_checkpoint_survives_anchor_eviction`,
