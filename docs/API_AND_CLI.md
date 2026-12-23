@@ -1183,9 +1183,9 @@ headers are ignored.
 | `output_config.format` | `{"type": "json_schema", "schema": …}`: `response_format` of §6.1 with `strict: true` |
 | `stop_sequences` | strings, none empty, as many as wanted |
 | `temperature`, `top_p`, `top_k`, `stream` | as in §6.1, on both versions |
-| `metadata` | accepted; `user_id` must be a string |
+| `metadata` | `user_id` must be a string: the group whose requests share one allowance in the cache, as `prompt_cache_key` in §6.1 |
 | `cache_control` | at the top, on a `system` block, a tool, or a block of a message: `{"type": "ephemeral"}` with a `ttl` of `"5m"` or `"1h"`; anything else is refused. See below |
-| `seed`, `min_p`, `x_cache`, `x_mtp_k`, `ignore_eos`, `logit_bias`, the penalties | Sparkplug's own, as in §6.1 |
+| `seed`, `min_p`, `x_cache`, `x_cache_ttl_s`, `x_cache_priority`, `prompt_cache_key`, `x_mtp_k`, `ignore_eos`, `logit_bias`, the penalties | Sparkplug's own, as in §6.1. A lifetime or key said here wins over `cache_control` and `metadata.user_id`; `x_cache_ttl_s: 0` takes a mark back |
 
 **Refused with 400, by type and place** (`` `messages[0].content[1]` is of type "image": … ``), never left out: `image`,
 `document`, `container_upload`, `search_result`, `redacted_thinking`, `server_tool_use`, every `…_tool_result` of a server
@@ -1225,8 +1225,26 @@ where it stands and read no further.
 `x_cache` says otherwise) and the next one goes on from the longest prefix of which a slot has a checkpoint: the end of a
 turn, or a multiple of `--anchor-interval`. `cache_read_input_tokens` is what
 came from it. The rest of the prompt is `cache_creation_input_tokens` if the request has a `cache_control` anywhere and
-stores its prompt, else `input_tokens`; the three add up to the tokens of the prompt. Where a `cache_control` stands
-and its `ttl` change nothing yet: the server keeps whole prompts, and for as long as it has the slot.
+stores its prompt, else `input_tokens`; the three add up to the tokens of the prompt. Where a `cache_control` stands changes nothing: the server keeps whole prompts.
+
+**What `cache_control` keeps.** For its `ttl` after the request has ended, five minutes or an hour, the state of the
+request is given up after that of requests that ask for nothing (§6.1, "Keeping the state of a conversation that
+waits", with priority `normal`). The longest `ttl` in the request counts, `--cache-retention-max` cuts it, and all
+requests of one `metadata.user_id` keep half of the slots at most. A request without `cache_control` asks for nothing.
+
+Claude Code marks every request alike, those of its sub-agents too, with one `user_id` for all. If all marks counted,
+the conversation that waits for its sub-agents would still be the first to go. So the marks of a request with the
+header `x-claude-code-agent-id` keep nothing; its state goes by its last use. Claude Code sends that header by itself,
+and [its gateway guide](https://code.claude.com/docs/en/llm-gateway-protocol) says that only the requests of
+sub-agents have it. What follows from that:
+
+- The main conversation keeps its slot while its sub-agents run, as long as its next request comes within the `ttl` and
+  there is another idle slot to take. The default is five minutes; for longer waits set `ENABLE_PROMPT_CACHING_1H=1` for Claude Code.
+- Its sub-agents are not protected, neither from one another nor from other clients.
+- Requests of Claude Code that are not a sub-agent's and are marked count as the main conversation's.
+- A proxy in between has to pass the header on. Without it, and with other clients that mark sub-agents and main
+  conversation alike, the order among them is that of last use. Such a client can say `x_cache_priority` or
+  `x_cache_ttl_s`.
 
 **`count_tokens`** takes the same body and answers `{"input_tokens": N}`: the prompt laid out and tokenised as
 `/v1/messages` does it, however long, with nothing generated.
@@ -1256,11 +1274,12 @@ sparkplug serve /models/nemochonk-nano.splug --port 18001 --api-key local-key
 export ANTHROPIC_BASE_URL=http://127.0.0.1:18001 ANTHROPIC_API_KEY=local-key
 export ANTHROPIC_MODEL=nemochonk-nano ANTHROPIC_DEFAULT_HAIKU_MODEL=nemochonk-nano
 export ENABLE_TOOL_SEARCH=false CLAUDE_CODE_ATTRIBUTION_HEADER=0
+export ENABLE_PROMPT_CACHING_1H=1   # sub-agents and tools that take longer than five minutes
 claude
 ```
 
 Without `ENABLE_TOOL_SEARCH=false` it loads some of its tools on demand, by `tool_reference` blocks that the server
-refuses. The last variable leaves out a line at the head of the system prompt that differs between conversations, so
+refuses. `CLAUDE_CODE_ATTRIBUTION_HEADER=0` leaves out a line at the head of the system prompt that differs between conversations, so
 that they can share what the cache has of it.
 
 ## 7. Compatibility with the baseline deployment

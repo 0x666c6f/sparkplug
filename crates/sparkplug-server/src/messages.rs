@@ -12,6 +12,8 @@
 //! - [`Messages`]: the answer as content blocks, in one piece or as named events.
 //!
 //! The server keeps nothing between requests and runs no tools: a tool is one of the client's.
+use std::time::Duration;
+
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -20,7 +22,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
 use sparkplug_core::engine::GenerateRequest;
-use sparkplug_core::CachePolicy;
+use sparkplug_core::{CacheKey, CachePolicy};
 
 use crate::chat::{answer, json_response, max_tool_calls, read, unless_left, Asked, Choice, Item, Reading, Received, Run, Shape, UsageOut};
 use crate::errors::ApiError;
@@ -165,10 +167,9 @@ pub(crate) enum Ttl {
 /// Sparkplug's prefix cache needs none of it to work. Every request leaves the state of its prompt in its slot
 /// unless it says otherwise (`x_cache`), and the next one goes on from the longest prefix that any slot has. So a
 /// client that marks nothing still reads from the cache, and `cache_read_input_tokens` says so. The hints change
-/// one thing today: what a prompt had beyond the cache is reported as written to it
-/// (`cache_creation_input_tokens`) only for a request that asked for that; for any other it is `input_tokens`.
-///
-/// What they do not do yet is keep anything alive. [`apply_cache_control_hints`] is where they will.
+/// two things. What a prompt had beyond the cache is reported as written to it (`cache_creation_input_tokens`)
+/// only for a request that asked for that; for any other it is `input_tokens`. And the state of the request is kept
+/// in preference to that of others for as long as it asks ([`apply_cache_control_hints`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct CacheControlHints {
     /// `cache_control` at the top of the request: all of the prompt is worth keeping, wherever it ends.
@@ -211,20 +212,41 @@ impl CacheControlHints {
     }
 }
 
-/// The one place where the cache hints of a request reach the engine's request.
+/// The header by which Claude Code names the sub-agent that a request is from. Its gateway guide has it as "present
+/// only on requests from an agent Claude Code spawned inside the session": the main conversation has none.
+const AGENT_ID: &str = "x-claude-code-agent-id";
+
+/// Who a request is from, as far as that decides what is worth keeping of it.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Caller<'a> {
+    /// `metadata.user_id`.
+    pub user_id: Option<&'a str>,
+    /// It has the header [`AGENT_ID`].
+    pub sub_agent: bool,
+}
+
+/// The one place where the cache hints of a request reach the engine's request, as its
+/// [`CacheRetention`](sparkplug_core::CacheRetention).
 ///
-/// Nothing is set here yet. The engine evicts the prefix of a slot by its own rule when it needs the slot, and a
-/// [`GenerateRequest`] has no field that says how long a prefix is worth keeping, or how much more than another's.
-/// Once it has, this is where they are filled in:
+/// - [`CacheControlHints::longest`] is how long the state of the request is kept in preference to that of others,
+///   once it has ended. The pool cuts it to `--cache-retention-max`. The priority stays the normal one, and a
+///   request that marks nothing asks for nothing.
+/// - `metadata.user_id` is the group whose requests share one allowance. By itself it asks for nothing.
+/// - The marks of a sub-agent keep nothing. Claude Code marks every request alike, and if all of them counted, the
+///   conversation that waits for its sub-agents would be the first to go again, as the one used longest ago. The
+///   state of a sub-agent goes by its last use, like that of a request without marks, which is also what lets one
+///   that waits for a tool of its own outlive those that have ended.
 ///
-/// - [`CacheControlHints::longest`] becomes the retention of the prefix that the request leaves behind: five
-///   minutes or an hour during which eviction passes it by while another slot will do;
-/// - [`CacheControlHints::automatic`] and [`CacheControlHints::breakpoints`] become its priority: a request that
-///   marks its prompt says that it comes again, and one that marks nothing makes no such promise.
-///
-/// The request's own `x_cache` stays what decides whether anything is stored at all.
-pub(crate) fn apply_cache_control_hints(hints: &CacheControlHints, request: &mut GenerateRequest) {
-    let _ = (hints, request);
+/// What the request says in the server's own fields (`x_cache_ttl_s`, `prompt_cache_key` and the others) is more
+/// exact and stays. Its `x_cache` still decides whether anything is stored at all.
+pub(crate) fn apply_cache_control_hints(hints: &CacheControlHints, caller: Caller<'_>, request: &mut GenerateRequest) {
+    let kept = &mut request.retention;
+    kept.key = kept.key.or_else(|| caller.user_id.map(|id| CacheKey::of(id.as_bytes())));
+    let asked = hints.longest.filter(|_| !caller.sub_agent).map(|ttl| match ttl {
+        Ttl::FiveMinutes => Duration::from_secs(300),
+        Ttl::OneHour => Duration::from_secs(3_600),
+    });
+    kept.ttl = kept.ttl.or(asked);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -716,10 +738,10 @@ fn stop_sequences(body: &Fields) -> Result<Vec<String>, ApiError> {
     }
 }
 
-/// `metadata`: an object, whose `user_id` is a string. Nothing is done with either.
-fn metadata(body: &Fields) -> Result<(), ApiError> {
-    let Some(metadata) = section(body, "metadata")? else { return Ok(()) };
-    metadata.string("user_id").map(|_| ())
+/// `metadata`: an object, whose `user_id` is a string. Returns that: whose state it is in the prefix cache.
+fn metadata(body: &Fields) -> Result<Option<String>, ApiError> {
+    let Some(metadata) = section(body, "metadata")? else { return Ok(None) };
+    Ok(metadata.string("user_id")?.map(str::to_owned))
 }
 
 /// Refuses what would need a server that is not this one, and the name another API has for a field of this one.
@@ -980,14 +1002,14 @@ impl Shape for Messages {
 // From a request to its response.
 // ---------------------------------------------------------------------------------------------
 
-fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Messages>, ApiError> {
+fn ask(s: &AppState, body: &[u8], sub_agent: bool) -> Result<Asked<Messages>, ApiError> {
     let limits = s.limits();
     let mut body = Fields::read(body)?;
     served(&body)?;
     let mut common = Common::read(&body, &limits, &[MESSAGE_FIELDS, limits.grammar.map_or(&[], |_| NATIVE_FIELDS)])?;
     let budget = body.budget("max_tokens")?.ok_or_else(|| ApiError::invalid_value("max_tokens", "`max_tokens` is required"))?;
     common.stop = stop_sequences(&body)?;
-    metadata(&body)?;
+    let user_id = metadata(&body)?;
     let Chat { mut fields, parallel, cache } = chat(&mut body, Some(budget), &limits)?;
 
     // The chat.
@@ -998,14 +1020,19 @@ fn ask(s: &AppState, body: &[u8]) -> Result<Asked<Messages>, ApiError> {
     let Prompt { tokens, start, markup } = rendered;
 
     let mut generate = GenerateRequest { constraint, ..s.generate(tokens, Some(budget), None, &common) };
-    apply_cache_control_hints(&cache, &mut generate);
+    apply_cache_control_hints(&cache, Caller { user_id: user_id.as_deref(), sub_agent }, &mut generate);
     let shape = Messages { writes: cache.any() && common.cache == CachePolicy::UseAndStore, begun: 0, open: None };
     let Common { model, stream, stop, logit_bias, .. } = common;
     let reading = Reading { markup, start, max_calls, stop: stop.into(), logprobs: None };
     Ok(Asked { shape, model, stream, prompts: vec![generate], listed: vec![], logit_bias, n: 1, prediction: vec![], reading })
 }
 
-async fn messages(received: Received) -> Response {
+async fn messages(headers: HeaderMap, received: Received) -> Response {
+    // Functions and no closure over the headers: the body may be read on another thread.
+    let ask: fn(&AppState, &[u8]) -> _ = match headers.contains_key(AGENT_ID) {
+        true => |s, body| ask(s, body, true),
+        false => |s, body| ask(s, body, false),
+    };
     answer(received, ask).await
 }
 
@@ -1030,6 +1057,8 @@ async fn count_tokens(Received { s, conn, body }: Received) -> Response {
 
 #[cfg(test)]
 mod tests {
+    use sparkplug_core::{CachePriority, CacheRetention};
+
     use super::*;
 
     fn fields(body: &str) -> Fields {
@@ -1227,6 +1256,35 @@ mod tests {
         }
         let block = r#"{"messages": [{"role": "user", "content": [{"type": "text", "text": "q", "cache_control": {"type": "ephemeral", "ttl": "10m"}}]}]}"#;
         assert_eq!(hints(block), Err("`messages[0].content[0].cache_control.ttl` must be \"5m\" or \"1h\"".to_owned()));
+    }
+
+    #[test]
+    fn a_mark_is_a_lifetime_and_what_the_request_says_itself_is_more_exact() {
+        let secs = |n| Some(Duration::from_secs(n));
+        let marked = |longest| CacheControlHints { longest, ..Default::default() };
+        let applied = |hints: &CacheControlHints, caller: Caller<'_>, own: CacheRetention| {
+            let mut request = GenerateRequest { retention: own, ..GenerateRequest::greedy(vec![1], 1) };
+            apply_cache_control_hints(hints, caller, &mut request);
+            request.retention
+        };
+        let (main, sub) = (Caller::default(), Caller { sub_agent: true, ..Default::default() });
+        let none = CacheRetention::default();
+        assert_eq!(applied(&marked(None), main, none), none, "no mark, no hint");
+        assert_eq!(applied(&marked(Some(Ttl::FiveMinutes)), main, none), CacheRetention { ttl: secs(300), ..none });
+        assert_eq!(applied(&marked(Some(Ttl::OneHour)), main, none), CacheRetention { ttl: secs(3_600), ..none });
+        assert_eq!(applied(&marked(Some(Ttl::OneHour)), sub, none), none, "the marks of a sub-agent keep nothing");
+        // Whose it is: a bound, which asks for nothing.
+        let named = Caller { user_id: Some("u"), ..main };
+        let key = Some(CacheKey::of(b"u"));
+        let unmarked = applied(&marked(None), named, none);
+        assert_eq!((unmarked, unmarked.asks()), (CacheRetention { key, ..none }, false));
+        assert_eq!(applied(&marked(Some(Ttl::FiveMinutes)), named, none), CacheRetention { key, ttl: secs(300), ..none });
+        // The server's own fields win, for a sub-agent too.
+        let own = CacheRetention { key: Some(CacheKey::of(b"k")), priority: CachePriority::High, ttl: secs(60) };
+        assert_eq!(applied(&marked(Some(Ttl::OneHour)), named, own), own);
+        assert_eq!(applied(&marked(Some(Ttl::OneHour)), sub, own), own);
+        let nothing = CacheRetention { ttl: secs(0), ..none };
+        assert!(!applied(&marked(Some(Ttl::OneHour)), main, nothing).asks(), "`x_cache_ttl_s: 0` takes the mark back");
     }
 
     #[test]
