@@ -102,6 +102,13 @@ fn usage_errors_exit_2() {
         assert!(!new.exists(), "{other:?}");
     }
 
+    // The artifact had other experts than the ones that were named, and nobody said so.
+    for dry in [&[][..], &["--dry-run"]] {
+        let o = run(&[&["convert", "--from-safetensors", s(&f.paths.checkpoint), "--w25", s(&f.paths.w25), "--recipe", "mxfp4", "-o", s(&new)], dry].concat());
+        assert!(code(&o) == 2 && stderr(&o).contains("--w25 holds the experts of recipe w25-int4-mxfp8"), "exit {}: {}", code(&o), stderr(&o));
+        assert!(!new.exists());
+    }
+
     // The serve flags of the M3 contract are checked before the artifact is opened.
     for bad in [
         &["--anchor-interval", "100"][..],

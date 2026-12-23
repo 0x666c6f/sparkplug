@@ -53,6 +53,9 @@ pub fn run(a: ConvertArgs) -> Result<u8> {
         name => RecipeId::from_name(name)
             .ok_or_else(|| Fail::usage(format!("unknown recipe {name:?} (auto, w25-int4-mxfp8, mxfp4, int4, packed-int4, fp8, nvfp4 or int4-fp8)")))?,
     };
+    if a.w25.is_some() && recipe == RecipeId::MXFP4 {
+        return Err(Fail::usage("--w25 holds the experts of recipe w25-int4-mxfp8: mxfp4 takes those of the checkpoint"));
+    }
     let mut o = ConvertOptions::new(&ckpt, &out);
     o.drafter = a.drafter.clone();
     o.w25 = a.w25.clone();
