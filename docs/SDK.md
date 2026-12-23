@@ -308,8 +308,8 @@ A client opens a connection for each request, and a request may take as long as 
 - **The same `seed` gives the same answer** to the same request. OpenAI's API makes no promise of that.
 - **Fields the server does not know are ignored**, unless it runs with `--strict-requests`. The client checks the names
   of its options for that reason. `extra={...}` sends a field that it does not know.
-- **There is more**: `top_k`, `min_p`, `repetition_penalty`, `continue_final_message`, the prefix cache (`x_cache`), the
-  number of drafted tokens (`x_mtp_k`), `/tokenize` and `/detokenize`.
+- **There is more**: `top_k`, `min_p`, `repetition_penalty`, `continue_final_message`, the prefix cache (`x_cache`,
+  `x_cache_priority`, `x_cache_ttl_s`), the number of drafted tokens (`x_mtp_k`), `/tokenize` and `/detokenize`.
 - **Every model answers with NemoChonk's settings**: `top_p` is 1 and `min_p` 0.005 unless a request, `--default-top-p` or
   `--default-min-p` says otherwise. Qwen4 comes with `top_p=0.95, top_k=20`; for that, send both with each request.
 

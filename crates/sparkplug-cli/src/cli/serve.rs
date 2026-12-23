@@ -62,6 +62,10 @@ pub struct ServeArgs {
     /// Reuse a slot in place if the shared prefix is at least this fraction of it.
     #[arg(long, env = "SPARKPLUG_FORK_THRESHOLD", default_value_t = 0.5, value_parser = parse_fraction)]
     pub fork_threshold: f32,
+    /// The longest a request can have its cached state kept in preference to that of others after it has
+    /// ended, in seconds (`prompt_cache_retention`, `x_cache_ttl_s`); 0 ignores what requests say about it.
+    #[arg(long, env = "SPARKPLUG_CACHE_RETENTION_MAX", default_value_t = 3600, value_name = "SECS", value_parser = clap::value_parser!(u64).range(..=u32::MAX as u64))]
+    pub cache_retention_max: u64,
     /// Requests that may wait while --max-concurrency others are active; the next one gets 429.
     #[arg(long, env = "SPARKPLUG_QUEUE_CAPACITY", default_value_t = 8, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=u32::MAX as u64))]
     pub queue_capacity: usize,

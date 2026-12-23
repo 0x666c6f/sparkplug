@@ -115,6 +115,7 @@ fn usage_errors_exit_2() {
     for bad in [
         &["--anchor-interval", "100"][..],
         &["--fork-threshold", "1.5"],
+        &["--cache-retention-max", "1h"],
         &["--default-reasoning-effort", "medium"],
         &["--reasoning-field", "thoughts"],
         &["--stream-granularity", "byte"],

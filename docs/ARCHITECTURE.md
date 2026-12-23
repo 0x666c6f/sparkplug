@@ -421,6 +421,8 @@ pub trait StatePool: Send {
                         ring_entry: u8, sink: &mut dyn Backend) -> Result<(), StateError>;
     /// Ends the lease. `Outcome::Faulted` evicts the slot, and whatever was copied out of it (§9.4).
     fn release(&mut self, lease: SlotLease, outcome: Outcome);
+    /// What the request of the lease says about keeping its state once it has ended (§8.2); by default nobody listens.
+    fn retain(&mut self, lease: &SlotLease, hint: &CacheRetention) {}
     /// One bounded unit of the work the pool keeps for idle time (ADR-008); by default there is none.
     /// Returns how long the engine may wait for a request before it calls again, `None` if nothing is left.
     fn maintain(&mut self, backend: &mut dyn Backend) -> Option<Duration> { None }
@@ -1132,7 +1134,10 @@ recently used, eviction takes the plain turn checkpoints, oldest first; then the
 last; then the branch checkpoints, oldest first. The deepest checkpoint before the end of a slot's last prompt
 goes after all of these, whatever its kind: a prompt that begins like that one and ends in another way can resume
 from nothing nearer. The tails go only with the slot. Slots themselves are evicted least recently used when a
-new slot is needed. For a 131,072-token conversation, 32 anchors are 0.91 GB `[ESTIMATE: 32 × 28,409,856 B]`.
+new slot is needed. A request can change that order for a time after it has ended (`CacheRetention`, API_AND_CLI.md
+§6.1): what it calls `low` goes before everything else, what it asks to keep goes after what nobody asked to keep.
+The hint changes the order only, for slots, checkpoints and the RAM tier alike, and no request ever waits for it to
+run out. For a 131,072-token conversation, 32 anchors are 0.91 GB `[ESTIMATE: 32 × 28,409,856 B]`.
 
 How checkpoints are produced:
 

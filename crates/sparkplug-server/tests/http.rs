@@ -15,7 +15,9 @@ use sparkplug_core::engine::request::Usage;
 use sparkplug_core::engine::{FinishReason, KPolicy, Timings};
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::testing::CallFilter;
-use sparkplug_core::{Engine, EngineError, Event, GenerateRequest, Generation, Health, Rejected, StreamDecoder, Tokenizer};
+use sparkplug_core::{
+    CacheKey, CachePriority, CacheRetention, Engine, EngineError, Event, GenerateRequest, Generation, Health, Rejected, StreamDecoder, Tokenizer,
+};
 use sparkplug_format::Tekken;
 use sparkplug_server::{metrics, router, router_with, serve_with, AppState, Grammar, Outcome, ServerConfig, TokenSource};
 
@@ -969,6 +971,64 @@ async fn metrics_expose_the_series_of_the_contract() {
         assert!(name.starts_with("sparkplug_"), "{line}");
         assert!(value.parse::<f64>().is_ok(), "{line}");
     }
+}
+
+/// What a request says about keeping its state reaches the engine from each endpoint, and is no matter of
+/// `--strict-requests`.
+#[tokio::test]
+async fn every_endpoint_passes_on_what_is_worth_keeping() {
+    let rig = scripted(ServerConfig { strict_requests: true, ..server_config() });
+    let prompts = [
+        ("/v1/chat/completions", json!({"messages": [{"role": "user", "content": "hi"}]})),
+        ("/v1/completions", json!({"prompt": "hi"})),
+        ("/v1/responses", json!({"input": "hi"})),
+    ];
+    let hour = Some(Duration::from_secs(3_600));
+    for (path, prompt) in prompts {
+        for (said, want) in [
+            (json!({}), CacheRetention::default()),
+            (json!({"prompt_cache_key": "a"}), CacheRetention { key: Some(CacheKey::of(b"a")), ..Default::default() }),
+            (json!({"prompt_cache_retention": "1h"}), CacheRetention { ttl: hour, ..Default::default() }),
+            (
+                json!({"prompt_cache_key": "a", "x_cache_priority": "high", "x_cache_ttl_s": 3600}),
+                CacheRetention { key: Some(CacheKey::of(b"a")), priority: CachePriority::High, ttl: hour },
+            ),
+        ] {
+            let mut fields = prompt.clone();
+            fields.as_object_mut().unwrap().extend(said.as_object().unwrap().clone());
+            rig.answer(path, &body(fields)).await;
+            assert_eq!(rig.source.last().retention, want, "{path} {said}");
+        }
+        for (name, value) in [("prompt_cache_retention", json!("soon")), ("x_cache_priority", json!("top")), ("x_cache_ttl_s", json!(-1))] {
+            let mut fields = prompt.clone();
+            fields[name] = value;
+            let (status, _, param) = rig.refusal(path, &body(fields)).await;
+            assert_eq!((status, param.as_deref()), (400, Some(name)), "{path}");
+        }
+    }
+}
+
+/// Two slots, a conversation that waits for a tool, and two sub-agents one after the other: only what the
+/// conversation asked for decides whether its next turn finds its state. The answers are the same.
+#[tokio::test]
+async fn a_conversation_that_waits_keeps_its_slot_if_it_asks() {
+    let mut answers = Vec::new();
+    for (hint, kept) in [("", false), (r#", "prompt_cache_key": "main", "prompt_cache_retention": "1h""#, true)] {
+        let rig = real(server_config(), EngineOptions::default());
+        let ask = |text: &str, hint: &str| {
+            format!(r#"{{"model": "spark", "messages": [{{"role": "user", "content": "{text}"}}], "max_tokens": 6, "temperature": 0{hint}}}"#)
+        };
+        let cached = |v: &Value| v["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap();
+        let main = long_text();
+        let first = rig.complete(&ask(&main, hint)).await;
+        for sub in ["Read the first file. ", "Look at the other one. "] {
+            assert_eq!(cached(&rig.complete(&ask(&sub.repeat(20), "")).await), 0);
+        }
+        let next = rig.complete(&ask(&format!("{main} And then?"), hint)).await;
+        assert_eq!(cached(&next) > 0, kept, "{hint}: {}", next["usage"]);
+        answers.push([first, next].map(|v| v["choices"][0]["message"].clone()));
+    }
+    assert_eq!(answers[0], answers[1]);
 }
 
 #[tokio::test]

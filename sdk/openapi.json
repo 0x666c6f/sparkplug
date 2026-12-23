@@ -1840,6 +1840,44 @@
             ],
             "description": "What the request does with the prefix cache: read and store (the default), only read, or neither.",
             "x-sparkplug-extension": true
+          },
+          "prompt_cache_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Names the requests that belong together, such as the turns of one conversation. It bounds what one key can keep; what a prompt finds in the cache is a matter of its tokens."
+          },
+          "prompt_cache_retention": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^(in_memory|in-memory|[0-9]+[smhd])$",
+            "description": "How long after its end the state of the request is kept in preference to that of others: `in_memory` (five minutes), or a whole number with `s`, `m`, `h` or `d`, such as `24h`. The server cuts it to its own limit."
+          },
+          "x_cache_priority": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "low",
+              "normal",
+              "high",
+              null
+            ],
+            "description": "What the state of the request is worth beside that of others when something has to be given up: `low` goes first, `high` last.",
+            "x-sparkplug-extension": true
+          },
+          "x_cache_ttl_s": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "description": "`prompt_cache_retention` in seconds. It wins over that field.",
+            "x-sparkplug-extension": true
           }
         },
         "description": "What every request that generates text has. `null` is the same as leaving a field out."
@@ -3784,20 +3822,6 @@
                 "description": "Accepted, without effect."
               },
               "safety_identifier": {
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "description": "Accepted, without effect."
-              },
-              "prompt_cache_key": {
-                "type": [
-                  "string",
-                  "null"
-                ],
-                "description": "Accepted, without effect: the cache finds prompts by what is in them."
-              },
-              "prompt_cache_retention": {
                 "type": [
                   "string",
                   "null"

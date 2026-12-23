@@ -41,8 +41,6 @@ const RESPONSE_FIELDS: &[&str] = &[
     "background",
     "service_tier",
     "safety_identifier",
-    "prompt_cache_key",
-    "prompt_cache_retention",
 ];
 
 /// What `include` can ask for. Only the log-probabilities are something this server has; the rest is
@@ -653,9 +651,7 @@ fn echo(body: &Fields) -> Result<Vec<(&'static str, Json)>, ApiError> {
     if let Some(verbosity) = word(body, "text", "verbosity", &["low", "medium", "high"])? {
         text.insert("verbosity", verbosity.into());
     }
-    for name in ["service_tier", "prompt_cache_retention"] {
-        body.string(name)?;
-    }
+    body.string("service_tier")?;
     Ok(vec![
         ("instructions", body.string("instructions")?.into()),
         ("max_output_tokens", body.budget("max_output_tokens")?.into()),

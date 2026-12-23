@@ -372,7 +372,7 @@ impl AppState {
             generate.stop_token_ids = self.0.specials.ends.iter().copied().collect();
         }
         (generate.k, generate.logprobs, generate.cache) = (common.mtp_k, logprobs, common.cache);
-        (generate.ignore_eos, generate.stream) = (common.ignore_eos, common.stream);
+        (generate.ignore_eos, generate.stream, generate.retention) = (common.ignore_eos, common.stream, common.retention);
         generate
     }
 

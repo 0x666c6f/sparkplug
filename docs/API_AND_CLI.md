@@ -138,6 +138,7 @@ Loads the artifact and serves the HTTP contract of §6. A **step graph** is capt
 | `--anchor-interval N` | `4096` | tokens between anchors; multiple of 64; 0 disables anchors |
 | `--turn-keep N` | `8` | turn checkpoints kept per slot |
 | `--fork-threshold F` | `0.5` | reuse a slot in place if the shared prefix is at least this fraction of it |
+| `--cache-retention-max SECS` | `3600` | the longest a request can have its state kept in preference to that of others after it has ended (§6.1, `prompt_cache_retention`); 0 ignores what requests say about it |
 | `--queue-capacity N` | `8` | requests that may wait beside the active ones, N ≥ 1. A request gets 429 only when there is one for every slot and N more wait ([ARCHITECTURE.md](ARCHITECTURE.md) §7.3) |
 | `--queue-timeout SECS` | `0` | how long a request may wait there before it gets 503 `queue_timeout`; 0 is as long as its client waits |
 | `--max-prefill-rows N` | `8192` | rows per prefill pass, 1 ≤ N ≤ 8,192 (Spark A Track 2: +4.25 % at 8K prefill against 4,096) |
@@ -586,6 +587,22 @@ Not provided: `/v1/embeddings` ([SPEC.md](SPEC.md) §11).
 | `user`, `metadata`, `store` | | accepted, ignored | |
 | `x_mtp_k` | 0 \| 1 \| 2 | extension | per-request K; without it the server's `mtp_k` (§6.6). A request with drafts reuses nothing that only requests at 0 have computed |
 | `x_cache` | `"use_and_store"` \| `"use_only"` \| `"bypass"` | extension | prefix-cache policy |
+| `prompt_cache_key` | string | yes | names the requests that belong together, such as the turns of one conversation. It asks for nothing by itself; it bounds what one key can keep (below). It does not decide what a prompt finds in the cache: that is a matter of its tokens |
+| `prompt_cache_retention` | `"in_memory"` \| `"24h"` \| `"30m"` \| `"90s"` … | yes | how long after its end the state of the request is kept in preference to that of others; `"in_memory"` is five minutes. Cut to `--cache-retention-max` |
+| `x_cache_ttl_s` | integer ≥ 0 | extension | the same in seconds; it wins over `prompt_cache_retention` |
+| `x_cache_priority` | `"low"` \| `"normal"` \| `"high"` | extension | `low` is given up before anything else, `high` after everything else. Without a time it holds for five minutes |
+
+**Keeping the state of a conversation that waits.** While an agent waits for a tool, the sub-agents it started use
+the slots more recently than it did, so it would be the first to lose its own. A request that names a time or a
+priority changes that order: idle state is given up `low` first, then what no request asked to keep, then `normal`
+with a time that has not run out, then `high`; what runs out first goes first, and otherwise the least recently used.
+This holds for slots, their GDP checkpoints and `--ram-tier`; what is on `--ssd-cache` goes by its last use. The time
+begins when the request ends, and the next request that uses the slot replaces what the last one said. It is a
+preference and no reservation: a request gets its slot also when everything idle is kept. All requests of one
+`prompt_cache_key` keep half of the slots and half of the RAM tier at most, and so do all requests without a key
+together; of more, the lowest priority loses its preference, and of one priority what was used longest ago. What is
+`low` is not counted. The bound is per key, not per client: the server does not know which keys belong to one client.
+A request with none of these fields is treated as if they did not exist.
 
 Requests whose sampling parameters the in-graph sampler supports (temperature 0, or 0 < temperature ≤ 1
 with `min_p ≥ 0.005`; no logprobs, bias or penalties) take the fast path: Q2 screen, fused step graph.
@@ -1041,7 +1058,7 @@ for these series are in [deploy/observability](../deploy/observability/README.md
 ### 6.10 `POST /v1/completions`
 
 A text goes on. Sampling, `stop`, `ignore_eos`, `seed`, `stream`, `stream_options`, `logit_bias`, the penalties,
-`x_mtp_k` and `x_cache` are those of §6.1; there is no reasoning and there are no tool calls, and
+`x_mtp_k`, `x_cache` and the fields about keeping its state are those of §6.1; there is no reasoning and there are no tool calls, and
 control tokens are left out of the text. The rest:
 
 | Field | Type | Notes |
@@ -1083,7 +1100,8 @@ sampling, cache and usage are those of §6.1 and §6.4.
 | `reasoning.effort` | as `reasoning_effort` in §6.1. `reasoning.summary` is accepted; there are no summaries |
 | `include`, `top_logprobs` | log-probabilities of the tokens of the texts with `"message.output_text.logprobs"`; the other values of OpenAI's list are accepted and have no effect |
 | sampling, `stream`, `metadata`, `user`, `stop`, `ignore_eos`, `seed`, `x_mtp_k`, `x_cache`, … | as in §6.1 |
-| `store`, `service_tier`, `text.verbosity`, `safety_identifier`, `prompt_cache_key`, `prompt_cache_retention`, `max_tool_calls` | accepted without effect; `store` is always `false` in the answer |
+| `prompt_cache_key`, `prompt_cache_retention` | as in §6.1; the response repeats the key |
+| `store`, `service_tier`, `text.verbosity`, `safety_identifier`, `max_tool_calls` | accepted without effect; `store` is always `false` in the answer |
 
 **Items in**: `message` (roles `user`, `system`, `developer`, `assistant`), `reasoning`,
 `function_call`, `function_call_output`. Reasoning, a message and calls that follow each other are one
