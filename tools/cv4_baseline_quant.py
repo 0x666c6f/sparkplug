@@ -19,7 +19,7 @@ a sample of real layers." For each sampled tensor this script
      (docs/WEIGHT_FORMAT.md §6.2-§6.4) and compares them bit for bit.
 
 One line per tensor, followed by its first differing (row, group) cells with their source values,
-then a summary. Exit status 0 only if everything compared is identical.
+then a summary. Exit status 0 only if something was compared and all of it is identical.
 
 Usage (needs torch, numpy and safetensors, e.g. in a venv: `python3 -m venv /tmp/spk-cv4/venv &&
 /tmp/spk-cv4/venv/bin/pip install torch numpy safetensors`; `-B` keeps Python from writing
@@ -522,6 +522,8 @@ def main():
                     help="diagnostic: also compare the INT4 tensors with the baseline quantizer whose error sum adds in index order")
     ap.add_argument("--keep-page-cache", action="store_true", help="do not drop the checkpoint pages read")
     args = ap.parse_args()
+    if args.sample is not None and args.sample < 1:
+        ap.error("--sample has to be at least 1")
 
     started = time.time()
     torch.set_num_threads(args.threads)
@@ -544,6 +546,8 @@ def main():
     ckpt = Checkpoint(ckpt_dir, args.keep_page_cache)
     sources = source_map(json.loads((ckpt_dir / "params.json").read_text()))
     candidates = [t for t in inspect["tensors"] if t["format"] in (INT4, MXFP8)]
+    if not candidates:
+        sys.exit(f"nothing to compare: {args.artifact} has no INT4G32_T16 or MXFP8_T16 tensor")
     for t in candidates:
         kind = sources.get(t["name"], (None,))[0]
         if kind is None or (t["format"] == INT4) != (kind in ("int4", "draft")):

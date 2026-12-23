@@ -16,18 +16,22 @@ No stage uses the GPU. `kernels` uses the CUDA toolkit where there is one; no ot
 | `kernels` | the tests of the [Kernel Lab](../../docs/KERNEL_LAB.md), and the registers and spills of the CUDA kernels against its budget. This one compiles the kernels with nvcc; without nvcc it says what it leaves out |
 | `soak` | [deploy/soak/soak.py](../../deploy/soak/soak.py) for five minutes on the reference backend and a tiny model: gate G-S1 but for its last clause, the speed, which means something on a device only. `test` has the same for half a minute |
 | `sdk` | the Python client and `sdk/openapi.json` against the real `sparkplug serve`, on tiny models |
-| `tools` | the tests of [step_sim](../step_sim) and of the [ledger](../prod_bench/ledger.py), whose rows are checked too |
+| `tools` | the tests of [ci.sh](test_ci.py), of the [scripts in `tools/`](test_analysis.py), of [step_sim](../step_sim) and of the [ledger](../prod_bench/ledger.py), whose rows are checked too. All of it is Python alone: the scripts get toy checkpoints and a toy compiler |
 | `hygiene` | [hygiene.py](hygiene.py) over every tracked file, after [its tests](test_hygiene.py): the documents of an open-source project are there, the files derived from spark.cu carry its MIT notice and are listed in [NOTICE](../../NOTICE), and no file names somebody's home directory or an address in a Tailscale network. It takes a second and needs neither Rust nor the toolkit |
 
 ## Skipping is a failure
 
 libtest counts a test that finds its input missing and returns as passed. `cpu_suite.py` reads the output
-of the passing tests, and fails when one says that it was skipped, when a test is ignored, and when a file
-under `tests/` runs no test at all. The files for the `cuda` feature are exempt from the last rule: they
-need the device.
+of the passing tests, and fails when one says that it was skipped, when a test is ignored, when a file
+under `tests/` runs no test at all, and when a test binary ends without the result of its tests. The files
+for the `cuda` feature are exempt from the third rule: they need the device.
 
 - **A test that cannot run prints a line with the word `skipped`, and why, before it returns.** One that
   returns without a word counts as passed here too.
+- **No test ends the process.** `std::process::exit(0)` takes the rest of the binary's tests with it, and cargo is
+  content. clap's `parse_from` does that on `--help` and `--version`; `try_parse_from` returns.
+- **A Python test file has a test in it and ends in `unittest.main()`.** Without that call Python defines the tests,
+  runs none and exits with 0, so `ci.sh` fails a file that does not print `Ran N tests`.
 - **A crate with opt-in features is tested twice**: with the workspace, then by itself with all its features
   but `cuda`. A file or a test that needs one of them may be left out of the first run, and is judged in the
   second. `rdma` of `sparkplug-tp` needs a C compiler and the header `<infiniband/verbs.h>`
