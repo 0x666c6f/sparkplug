@@ -303,7 +303,7 @@ So `main` had 110 kernels: 11 spill, and 2 more keep an array on the stack. The 
 ptxas 13.5 gives 101 of the 110 the same registers and spills, and spills more in 3.
 
 Later commits added `eagle3.cu`, `k07_ring.cu` and `k08_s2.cu`, and shapes for steps of 32 rows. Today's kernels are in
-`tools/kernel_lab/budget.json`, to which `tools/kernel_lab/report.py --check` holds the build: 129 at 02575bf. 9 spill:
+`tools/kernel_lab/budget.json`, to which `tools/kernel_lab/report.py --check` holds the build: 129 at 359a852. 9 spill:
 `k_head_screen` no longer does, and `k_expert_ring` is new. The same 2 keep an array on the stack.
 
 M2_NOTES.md §14 (9563432) said that an SM offers its blocks 2,048 threads. The device reports 1,536 (M0_NOTES.md §4.2), and
