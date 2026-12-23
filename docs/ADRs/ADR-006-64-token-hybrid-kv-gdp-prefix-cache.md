@@ -112,6 +112,23 @@ follow:
   tails and anchors, the restore rule, the fork — is unchanged: `StatePool` never needed positions to be on
   the grid, only the prefill scan does.
 
+Measured on the GB10 with the 95B model (2026-12-23), one request at a time `[MEASURED]`:
+
+- A follow-up of a conversation of 8,000 or of 32,000 tokens has its first token after 66 to 72 ms, of which
+  the queue and the restore are 0.2 ms, one prefill pass of 27 to 31 rows 50 to 54 ms and the first step 16
+  to 17 ms. Its cold run takes 2.0 s and 8.5 to 8.7 s. Beside a stream that decodes it is 83 to 93 ms, and that
+  stream has one step period of 68 to 71 ms instead of 18.
+- A pass of 8 to 84 rows takes 36.4 ms and 0.50 ms for each row (11 passes, none further than 2.3 ms from
+  that line). So the pass is the cost of a warm request, and the cache around it is not: the copies of GDP
+  states that a request enqueues, 28.4 MB each, add 0.3 to 0.5 ms to the step that follows one.
+- A client that sends the reasoning back, or whose model wrote none, shares the whole answer with the slot.
+  Its follow-up resumes on the grid below the end of the answer, because the turn checkpoint of a response
+  is `floor64` of its end: 61 and 25 rows were read again in two such turns, 30 and 12 ms of first-token
+  times of 107 and 86 ms `[ESTIMATE: rows × 0.50 ms]`. A checkpoint at the end of the response, as there is
+  one at the end of the prompt, would save them. It is not built. The rows it keeps were made by decode
+  steps, where today's follow-up makes them again in a prefill pass, and on the device the two are not known
+  to agree in every bit.
+
 ## Amendment (2026-12-22): one prefix tree over all slots, and a RAM tier for what they lose
 
 A prefix lived only in the slot that had computed it, and a slot holds one conversation, however short. So

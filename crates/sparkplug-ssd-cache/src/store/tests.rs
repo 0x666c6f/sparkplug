@@ -3209,6 +3209,45 @@ fn a_long_path_spans_chunks_and_log_segments_and_restores_in_several_reads() {
     assert_eq!(restored(&cache, &tokens), Some(800));
 }
 
+/// How many reads the drive had made when each record was delivered.
+struct ReadsSoFar<'a> {
+    sim: &'a SimFs,
+    at_delivery: Vec<u64>,
+}
+
+impl RestoreSink for ReadsSoFar<'_> {
+    fn strip(&mut self, _position: u64, _state: &[u8]) -> Result<(), String> {
+        self.at_delivery.push(self.sim.reads());
+        Ok(())
+    }
+
+    fn checkpoint(&mut self, _position: u64, _state: &[u8]) -> Result<(), String> {
+        self.at_delivery.push(self.sim.reads());
+        Ok(())
+    }
+}
+
+/// A restore runs on the thread that steps every stream, which waits for it. So the drive reads the next run of
+/// records while the hashes of this one are checked: by the time a run is delivered, the read after it has been
+/// made. Still one read for each run, and nothing is delivered that was not verified.
+#[test]
+fn a_restore_reads_the_next_run_while_it_verifies_this_one() {
+    let rig = Rig::new();
+    let (cache, _) = rig.open(cfg(1 << 20));
+    let tokens = path(5, 12);
+    assert_eq!(spill(&cache, &tokens, &[96]), 1);
+    let before = rig.sim.reads();
+    let mut seen = ReadsSoFar { sim: &rig.sim, at_delivery: Vec::new() };
+    assert_eq!(cache.find(&tokens, 0, 98, STRIDE).unwrap().run(&tokens, &mut seen), Ok(96));
+    // Twelve KV strips of one block and a GDP checkpoint of two, through a read buffer of four blocks.
+    let made: Vec<u64> = seen.at_delivery.iter().map(|reads| reads - before).collect();
+    assert_eq!(made, [2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 4]);
+    assert_eq!(rig.sim.reads() - before, 4);
+    let (position, got) = restore(&cache, &tokens, 0, 98, STRIDE).unwrap().unwrap();
+    assert_eq!(position, 96);
+    exact(&cache, &tokens, 0, 96, &got).unwrap();
+}
+
 #[test]
 fn readers_and_the_writer_never_see_each_others_half_done_work() {
     let rig = Rig::new();
