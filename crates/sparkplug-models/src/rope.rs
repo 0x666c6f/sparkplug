@@ -44,8 +44,9 @@ impl RopeParams {
     /// Reads `rope_theta`, `rope_scaling` and `rope_layout`. A scaling this runtime does not know
     /// is an error, whatever the table next to it looks like.
     pub fn from_params(v: &Value) -> Result<RopeParams, ArchError> {
-        if let Some(l) = v["rope_layout"].as_str().filter(|l| *l != "rotate_half") {
-            return Err(ArchError::Unsupported(format!("rope_layout {l:?} (the kernels rotate halves)")));
+        let layout = &v["rope_layout"];
+        if !layout.is_null() && layout != "rotate_half" {
+            return Err(ArchError::Unsupported(format!("rope_layout {layout} (the kernels rotate halves)")));
         }
         let s = &v["rope_scaling"];
         let n = |key: &str| number(s, key);
@@ -74,6 +75,21 @@ impl RopeParams {
         let theta = number(v, "rope_theta")?;
         if theta <= 1.0 {
             return bad(format!("rope_theta {theta}"));
+        }
+        // Beyond these the formulae give frequencies that are negative, infinite or no numbers, and the table that
+        // was made by them is the same.
+        let defined = match scaling {
+            RopeScaling::None => true,
+            RopeScaling::Linear { factor } => factor >= 1.0,
+            RopeScaling::Llama3 { factor, low_freq_factor: low, high_freq_factor: high, original_context: old } => {
+                factor >= 1.0 && low > 0.0 && high > low && old > 0.0
+            }
+            RopeScaling::Yarn { factor, original_context: old, beta_fast, beta_slow, attention_factor, .. } => {
+                factor >= 1.0 && old > 0.0 && beta_slow > 0.0 && beta_fast >= beta_slow && attention_factor > 0.0
+            }
+        };
+        if !defined {
+            return bad(format!("rope_scaling {s} is no rotation"));
         }
         Ok(RopeParams { theta, scaling })
     }
@@ -163,8 +179,40 @@ mod tests {
             json!({"rope_theta": 1e6, "rope_scaling": {"rope_type": "longrope"}}),
             json!({"rope_theta": 1e6, "rope_scaling": {}}),
             json!({"rope_theta": 1e6, "rope_scaling": null, "rope_layout": "interleaved"}),
+            json!({"rope_theta": 1e6, "rope_scaling": null, "rope_layout": ["interleaved"]}),
+            json!({"rope_theta": 1e6, "rope_scaling": null, "rope_layout": 0}),
         ] {
             assert!(RopeParams::from_params(&v).is_err(), "{v}");
+        }
+    }
+
+    /// Their formulae have a table too, and an artifact that was made by them has the same one.
+    #[test]
+    fn a_scaling_that_is_no_rotation_is_refused() {
+        let read = |s: &Value| RopeParams::from_params(&json!({"rope_theta": 1e6, "rope_scaling": s})).map_err(|e| e.to_string());
+        let linear = json!({"rope_type": "linear", "factor": 1.0});
+        let llama3 = json!({"rope_type": "llama3", "factor": 8.0, "low_freq_factor": 1.0, "high_freq_factor": 4.0, "original_max_position_embeddings": 8192.0});
+        let yarn = json!({"rope_type": "yarn", "factor": 16.0, "original_max_position_embeddings": 256.0, "beta_fast": 4.0, "beta_slow": 1.0,
+            "truncate": true, "attention_factor": 1.25});
+        for (scaling, key, wrong) in [
+            (&linear, "factor", [0.0, -2.0]),
+            (&llama3, "factor", [0.0, 0.5]),
+            (&llama3, "low_freq_factor", [0.0, 4.0]),
+            (&llama3, "high_freq_factor", [-4.0, 1.0]),
+            (&llama3, "original_max_position_embeddings", [0.0, -8192.0]),
+            (&yarn, "factor", [0.0, -16.0]),
+            (&yarn, "original_max_position_embeddings", [0.0, -256.0]),
+            (&yarn, "beta_slow", [0.0, 8.0]),
+            (&yarn, "beta_fast", [-4.0, 0.5]),
+            (&yarn, "attention_factor", [0.0, -1.25]),
+        ] {
+            read(scaling).unwrap();
+            for x in wrong {
+                let mut s = scaling.clone();
+                s[key] = json!(x);
+                let said = read(&s);
+                assert!(matches!(&said, Err(e) if e.contains("is no rotation")), "{key} = {x}: {said:?}");
+            }
         }
     }
 

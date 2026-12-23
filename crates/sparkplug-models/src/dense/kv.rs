@@ -81,7 +81,7 @@ impl DenseDims {
     pub fn kv_ring_rows(&self, rows: u32) -> u32 {
         let own = (0..self.layers).filter_map(|l| self.window(l));
         let drafters = self.drafter.iter().flat_map(|d| d.windows.iter().copied().flatten());
-        rows + own.chain(drafters).max().unwrap_or(1) - 1
+        rows.saturating_add(own.chain(drafters).max().unwrap_or(1) - 1)
     }
 }
 
@@ -190,5 +190,9 @@ mod tests {
         assert!(refused(edited(|d| d.block.as_mut().unwrap().windows.fill(Some(8))), 4096).contains("nothing would be left for the arena"));
         assert!(refused(edited(|d| d.drafter.as_mut().unwrap().windows[3] = None), 4096).contains("layer 3 of the drafter has no window"));
         assert!(refused(edited(|d| d.drafter.as_mut().unwrap().windows[3] = Some(4097)), 4096).contains("a row looks back over 4097"));
+        // The parameters may name a window of any length. No ring is longer than this one, and no pass fits it.
+        let longest = edited(|d| d.block.as_mut().unwrap().windows[0] = Some(u32::MAX));
+        assert!(refused(longest.clone(), 4096).contains("a row looks back over 4294967295"));
+        assert_eq!(longest.dims.kv_ring_rows(1024), u32::MAX);
     }
 }
