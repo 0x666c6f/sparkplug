@@ -2,71 +2,101 @@
 //! specification's "OTLP/HTTP Response").
 //!
 //! HTTP/1.1 with a connection per request: there is at most one a second, mostly to a collector on
-//! the same machine. Everything ends at a deadline, however slowly the other side reads or writes.
+//! the same machine, and a connection that was kept might be gone when it is needed. Everything ends
+//! at a deadline, however slowly the other side reads or writes; only the lookup of a name takes as
+//! long as the system lets it.
 use std::borrow::Cow;
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::time::{Duration, Instant};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::Endpoint;
+use crate::endpoint::GRPC_PORT;
+use crate::{from_now, Endpoint, Headers};
 
-/// The most that is read of an answer. A collector's is a few bytes.
-const MAX_ANSWER: usize = 64 << 10;
+/// The most that is read of an answer: what the specification recommends. A collector's is a few bytes.
+const MAX_ANSWER: usize = 4 << 20;
+/// The longest that a single read or write waits: how soon an attempt sees that it is to end.
+const WAIT: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Answer {
-    /// The collector has the spans, except `rejected` of them, which it will not take.
-    Taken { rejected: u64, note: String },
-    /// No answer, or one that says to come back: the same request may be sent again.
+    /// The collector has the spans, except `rejected` of them, which it will not take. `note` is what
+    /// it has to say about them, if anything.
+    Taken { rejected: u64, note: Option<String> },
+    /// It asks to come back, and may say when: the same request may be sent again.
     Later { why: String, after: Option<Duration> },
+    /// There is no answer: the same request may be sent again.
+    Away { why: String },
     /// The collector will not take this request, however often it is sent.
-    Refused { why: String },
+    Refused { status: u16, why: String },
 }
 
-/// Sends `body` and returns what became of it, within `limit`.
-pub(crate) fn post(to: &Endpoint, body: &str, limit: Duration) -> Answer {
+/// Sends `body` and returns what became of it, within `limit`. The exporter may be told to stop in the
+/// middle of an attempt, so once there is a connection `stop` is asked at every wait for an end before
+/// that.
+pub(crate) fn post(to: &Endpoint, headers: &Headers, body: &str, limit: Duration, stop: &dyn Fn() -> Option<Instant>) -> Answer {
+    let begun = Instant::now();
     let mut answer = Vec::new();
-    let r = exchange(to, body, Instant::now() + limit, &mut answer);
-    match (parse(&answer), r) {
-        (Some(reply), _) => reply.meaning(),
-        (None, Err(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-            Answer::Later { why: format!("no answer within {:.1} s", limit.as_secs_f64()), after: None }
+    let r = exchange(to, headers, body, &Deadline { at: from_now(limit), stop }, &mut answer);
+    let mut why = match (parse(&answer), r) {
+        (Some(reply), _) => return reply.meaning(),
+        (None, _) if is_foreign(&answer) => "what answers there does not speak HTTP/1.1".into(),
+        (None, Err(e)) if has_waited(&e) => format!("no answer within {:.1} s", begun.elapsed().min(limit).as_secs_f64()),
+        (None, Err(e)) => e.to_string(),
+        (None, Ok(())) if answer.len() >= MAX_ANSWER => "the head of the answer has no end".into(),
+        (None, Ok(())) => "the connection ended without an answer".into(),
+    };
+    if to.port == GRPC_PORT {
+        why += "; port 4317 is mostly OTLP over gRPC, and this exporter speaks HTTP, whose port is 4318";
+    }
+    Answer::Away { why }
+}
+
+/// When an attempt has to be over.
+struct Deadline<'a> {
+    at: Instant,
+    stop: &'a dyn Fn() -> Option<Instant>,
+}
+
+impl Deadline<'_> {
+    /// The time that is left, which no wait may pass. An error once there is none.
+    fn left(&self) -> io::Result<Duration> {
+        let at = (self.stop)().map_or(self.at, |stop| stop.min(self.at));
+        let left = at.saturating_duration_since(Instant::now());
+        if left < Duration::from_millis(1) {
+            return Err(ErrorKind::TimedOut.into());
         }
-        (None, Err(e)) => Answer::Later { why: e.to_string(), after: None },
-        (None, Ok(())) => Answer::Later { why: "the connection ended without an answer".into(), after: None },
+        Ok(left)
     }
 }
 
-fn exchange(to: &Endpoint, body: &str, deadline: Instant, answer: &mut Vec<u8>) -> io::Result<()> {
-    let mut s = connect(to, deadline)?;
+fn exchange(to: &Endpoint, headers: &Headers, body: &str, deadline: &Deadline, answer: &mut Vec<u8>) -> io::Result<()> {
+    deadline.left()?;
+    let addresses: Vec<SocketAddr> = (to.host.as_str(), to.port).to_socket_addrs()?.collect();
+    let mut s = connect(&addresses, deadline)?;
     s.set_nodelay(true)?;
     let head = format!(
-        "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: sparkplug-otlp/{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: sparkplug-otlp/{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{}\r\n",
         to.path,
-        to.authority(),
+        to.host_field(),
         env!("CARGO_PKG_VERSION"),
-        body.len()
+        body.len(),
+        headers.lines()
     );
-    let sent = send(&mut s, head.as_bytes(), deadline).and_then(|()| send(&mut s, body.as_bytes(), deadline));
+    let sent = send(&mut s, head.as_bytes(), deadline, answer).and_then(|()| send(&mut s, body.as_bytes(), deadline, answer));
     // A collector that refuses a request may answer before it has read all of it, and close: what
     // it said counts more than the write that failed.
     let received = receive(&mut s, deadline, answer);
     sent.and(received)
 }
 
-/// The time to the deadline, which no wait may pass.
-fn left(deadline: Instant) -> io::Result<Duration> {
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left < Duration::from_millis(1) {
-        return Err(ErrorKind::TimedOut.into());
-    }
-    Ok(left)
-}
-
-fn connect(to: &Endpoint, deadline: Instant) -> io::Result<TcpStream> {
+/// A connection to the first address that takes one. An address that does not answer uses up its
+/// share of the time and leaves the others theirs: a name may have one that nothing reaches.
+fn connect(addresses: &[SocketAddr], deadline: &Deadline) -> io::Result<TcpStream> {
     let mut last = io::Error::new(ErrorKind::NotFound, "the host has no address");
-    for addr in (to.host.as_str(), to.port).to_socket_addrs()? {
-        match TcpStream::connect_timeout(&addr, left(deadline)?) {
+    for (i, address) in addresses.iter().enumerate() {
+        let share = deadline.left()? / (addresses.len() - i) as u32;
+        match TcpStream::connect_timeout(address, share) {
             Ok(s) => return Ok(s),
             Err(e) => last = e,
         }
@@ -74,64 +104,103 @@ fn connect(to: &Endpoint, deadline: Instant) -> io::Result<TcpStream> {
     Err(last)
 }
 
-fn send(s: &mut TcpStream, mut bytes: &[u8], deadline: Instant) -> io::Result<()> {
+/// Sends `bytes`, unless the collector stops reading and answers: then it does not want the rest.
+fn send(s: &mut TcpStream, mut bytes: &[u8], deadline: &Deadline, answer: &mut Vec<u8>) -> io::Result<()> {
     while !bytes.is_empty() {
-        s.set_write_timeout(Some(left(deadline)?))?;
+        s.set_write_timeout(Some(deadline.left()?.min(WAIT)))?;
         match s.write(bytes) {
             Ok(0) => return Err(ErrorKind::WriteZero.into()),
             Ok(n) => bytes = &bytes[n..],
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) if has_waited(&e) => {
+                read(s, Duration::from_millis(1), answer)?;
+                if parse(answer).is_some() || is_enough(answer) {
+                    return Ok(());
+                }
+            }
             Err(e) => return Err(e),
         }
     }
     Ok(())
 }
 
-fn receive(s: &mut TcpStream, deadline: Instant, answer: &mut Vec<u8>) -> io::Result<()> {
-    let mut buf = [0u8; 4096];
-    while answer.len() < MAX_ANSWER && !parse(answer).is_some_and(|r| r.complete) {
-        s.set_read_timeout(Some(left(deadline)?))?;
-        match s.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => answer.extend_from_slice(&buf[..n]),
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
+fn receive(s: &mut TcpStream, deadline: &Deadline, answer: &mut Vec<u8>) -> io::Result<()> {
+    while !is_enough(answer) {
+        if !read(s, deadline.left()?.min(WAIT), answer)? {
+            break;
         }
     }
     Ok(())
+}
+
+/// Adds what arrives within `wait`, if anything does. `false` at the end of the connection.
+fn read(s: &mut TcpStream, wait: Duration, answer: &mut Vec<u8>) -> io::Result<bool> {
+    let mut buf = [0u8; 16 << 10];
+    s.set_read_timeout(Some(wait))?;
+    match s.read(&mut buf) {
+        Ok(n) => {
+            answer.extend_from_slice(&buf[..n]);
+            Ok(n > 0)
+        }
+        Err(e) if e.kind() == ErrorKind::Interrupted || has_waited(&e) => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether a wait came to its end. Systems have two names for that.
+fn has_waited(e: &io::Error) -> bool {
+    matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+}
+
+/// Whether there is nothing to be gained from reading on.
+fn is_enough(answer: &[u8]) -> bool {
+    answer.len() >= MAX_ANSWER || is_foreign(answer) || parse(answer).is_some_and(|r| r.complete || r.too_long)
+}
+
+/// Whether this cannot be how an answer in HTTP/1 begins.
+fn is_foreign(answer: &[u8]) -> bool {
+    answer.iter().zip(b"HTTP/1.").any(|(a, b)| a != b)
 }
 
 /// An answer as far as it has arrived: at least its head.
-#[derive(Debug, PartialEq, Eq)]
-struct Reply {
+#[derive(Debug)]
+struct Reply<'a> {
     status: u16,
-    retry_after: Option<Duration>,
-    body: Vec<u8>,
+    /// The lines of its head.
+    head: Cow<'a, str>,
+    body: Cow<'a, [u8]>,
     /// Nothing more belongs to it.
     complete: bool,
+    /// It is longer than what is read of it, or says that it will be.
+    too_long: bool,
 }
 
 /// `None` until the head is there, and for what is not HTTP.
-fn parse(bytes: &[u8]) -> Option<Reply> {
+fn parse(bytes: &[u8]) -> Option<Reply<'_>> {
     let (mut status, mut head, mut rest) = split_head(bytes)?;
     while (100..200).contains(&status) {
         (status, head, rest) = split_head(rest)?; // interim: the answer follows
     }
-    let field = |name: &str| {
-        let value = |l: &'_ str| l.split_once(':').filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string());
-        head.split("\r\n").skip(1).find_map(value)
-    };
-    // A date is allowed here too; it counts as nothing said, and the exporter's own delay applies.
-    let retry_after = field("retry-after").and_then(|v| v.parse().ok()).map(Duration::from_secs);
-    let (body, complete) = if field("transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
-        dechunk(rest)
+    let mut too_long = bytes.len() >= MAX_ANSWER;
+    let (body, complete) = if field(&head, "transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
+        let (data, complete) = dechunk(rest);
+        (Cow::Owned(data), complete)
     } else {
-        match field("content-length").and_then(|v| v.parse::<usize>().ok()) {
-            Some(n) => (rest[..n.min(rest.len())].to_vec(), rest.len() >= n),
-            None => (rest.to_vec(), status == 204), // ends with the connection
+        match field(&head, "content-length").and_then(|v| v.parse::<usize>().ok()) {
+            Some(n) => {
+                too_long |= n > MAX_ANSWER;
+                (Cow::Borrowed(&rest[..n.min(rest.len())]), rest.len() >= n)
+            }
+            None => (Cow::Borrowed(rest), status == 204), // ends with the connection
         }
     };
-    Some(Reply { status, retry_after, body, complete })
+    Some(Reply { status, head, body, complete, too_long: too_long && !complete })
+}
+
+/// The value of a field of a head.
+fn field<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    let mut fields = head.split("\r\n").skip(1).filter_map(|l| l.split_once(':'));
+    fields.find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim())
 }
 
 /// The status of a head, its lines, and what follows it.
@@ -169,45 +238,144 @@ fn find(b: &[u8], what: &[u8]) -> Option<usize> {
     b.windows(what.len()).position(|w| w == what)
 }
 
-impl Reply {
+impl Reply<'_> {
     fn meaning(self) -> Answer {
-        let text: String = String::from_utf8_lossy(&self.body).chars().map(|c| if c.is_control() { ' ' } else { c }).take(300).collect();
-        let why = if text.trim().is_empty() { format!("HTTP {}", self.status) } else { format!("HTTP {}: {}", self.status, text.trim()) };
+        if self.too_long {
+            // Whatever its status, the specification has this be an error that is not to be tried again.
+            return Answer::Refused { status: self.status, why: format!("HTTP {}, and more of an answer than {} MiB", self.status, MAX_ANSWER >> 20) };
+        }
+        let text = printable(&String::from_utf8_lossy(&self.body));
+        let mut why = format!("HTTP {}", self.status);
+        // Traces are not sent on to where a redirect points: that is mostly the same address with TLS.
+        if let Some(to) = field(&self.head, "location").filter(|_| (300..400).contains(&self.status)) {
+            why += &format!(", which points to {}", printable(to));
+        }
+        if !text.is_empty() {
+            why += &format!(": {text}");
+        }
         match self.status {
-            200..=299 => Answer::Taken { rejected: rejected_spans(&self.body), note: text.trim().to_string() },
-            408 | 429 | 502 | 503 | 504 => Answer::Later { why, after: self.retry_after },
-            _ => Answer::Refused { why },
+            200..=299 => {
+                let rejected = rejected_spans(&self.body);
+                Answer::Taken { rejected, note: (rejected > 0 || has_message(&self.body)).then_some(text) }
+            }
+            408 | 429 | 502 | 503 | 504 => Answer::Later { why, after: self.retry_after() },
+            status => Answer::Refused { status, why },
         }
     }
+
+    /// How long the collector wants to be left alone: seconds, or a date by its own clock if the answer
+    /// tells that. A date that is over says nothing.
+    fn retry_after(&self) -> Option<Duration> {
+        let value = field(&self.head, "retry-after")?;
+        if let Ok(seconds) = value.parse() {
+            return Some(Duration::from_secs(seconds));
+        }
+        let now = || SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let now = field(&self.head, "date").and_then(unix_time).unwrap_or_else(now);
+        unix_time(value)?.checked_sub(now).filter(|&seconds| seconds > 0).map(Duration::from_secs)
+    }
+}
+
+/// What a line of the log takes of a collector's words.
+fn printable(s: &str) -> String {
+    let line: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).take(300).collect();
+    line.trim().into()
+}
+
+/// The seconds since 1970 of a date in HTTP, in each of the forms that a recipient has to read:
+/// `Sun, 06 Nov 1994 08:49:37 GMT`, `Sunday, 06-Nov-94 08:49:37 GMT` and `Sun Nov  6 08:49:37 1994`.
+fn unix_time(date: &str) -> Option<u64> {
+    const MONTHS: [&str; 12] = ["Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec", "Jan", "Feb"];
+    let mut words = date.split([' ', ',', '-']).filter(|w| !w.is_empty()).skip(1);
+    let (a, b, c, d) = (words.next()?, words.next()?, words.next()?, words.next()?);
+    let (day, month, year, time) = if a.starts_with(|c: char| c.is_ascii_digit()) { (a, b, c, d) } else { (b, a, d, c) };
+    // Years from March on, so that a leap day is the last of its year.
+    let month = MONTHS.iter().position(|m| *m == month)? as u64;
+    let (day, year) = (day.parse::<u64>().ok()?, year.parse::<u64>().ok()?);
+    let year = match year {
+        0..=69 => 2_000 + year,
+        70..=99 => 1_900 + year,
+        _ => year,
+    };
+    let mut time = time.split(':').map(|n| n.parse::<u64>().ok());
+    let (hour, minute, second) = (time.next()??, time.next()??, time.next()??);
+    if !(1..=31).contains(&day) || !(1_970..=9_999).contains(&year) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let year = if month < 10 { year } else { year - 1 };
+    let days = 365 * year + year / 4 - year / 100 + year / 400 + (153 * month + 2) / 5 + day - 1 - 719_468;
+    Some(((days * 24 + hour) * 60 + minute) * 60 + second)
+}
+
+/// What follows `"key":` in a JSON text.
+fn value_of<'a>(json: &'a [u8], key: &str) -> Option<&'a [u8]> {
+    let key = format!("\"{key}\"");
+    let after = &json[find(json, key.as_bytes())? + key.len()..];
+    after.iter().position(|c| !b" \t\r\n:".contains(c)).map(|i| &after[i..])
 }
 
 /// `partialSuccess.rejectedSpans` of an answer, 0 if it has none. JSON of 64-bit integers is a
 /// string or a number.
 fn rejected_spans(body: &[u8]) -> u64 {
-    let key = b"\"rejectedSpans\"";
-    let Some(at) = find(body, key) else { return 0 };
-    let digits = body[at + key.len()..].iter().skip_while(|c| b" \t\r\n:\"".contains(c)).take_while(|c| c.is_ascii_digit());
+    let digits = value_of(body, "rejectedSpans").unwrap_or_default().iter().skip_while(|c| **c == b'"').take_while(|c| c.is_ascii_digit());
     digits.fold(0u64, |n, d| n.saturating_mul(10).saturating_add((d - b'0') as u64))
+}
+
+/// Whether there is a `partialSuccess.errorMessage`. A collector may send one with a warning although
+/// it took every span.
+fn has_message(body: &[u8]) -> bool {
+    value_of(body, "errorMessage").is_some_and(|v| v.starts_with(b"\"") && !v.starts_with(b"\"\""))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{Shutdown, TcpListener};
+    use std::thread::{sleep, spawn};
+
+    /// Long enough for a test to fail by it, and longer than any limit here.
+    const LONG: Duration = Duration::from_secs(20);
 
     fn meaning(answer: &str) -> Option<Answer> {
         parse(answer.as_bytes()).map(Reply::meaning)
     }
-    fn taken(rejected: u64, note: &str) -> Option<Answer> {
-        Some(Answer::Taken { rejected, note: note.into() })
+    fn taken(rejected: u64, note: Option<&str>) -> Option<Answer> {
+        Some(Answer::Taken { rejected, note: note.map(Into::into) })
+    }
+    fn never() -> Option<Instant> {
+        None
     }
 
-    /// `post` to a peer that does `with` to the connection.
-    fn post_to(body: &str, limit: Duration, with: fn(TcpStream)) -> (Answer, Duration) {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    /// `post` to a peer that does `with` to the connection, and how long it took.
+    fn post_to(body: &str, limit: Duration, stop: &dyn Fn() -> Option<Instant>, with: impl FnOnce(TcpStream) + Send + 'static) -> (Answer, Duration) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let to = l.local_addr().unwrap().to_string().parse().unwrap();
-        std::thread::spawn(move || with(l.accept().unwrap().0));
+        spawn(move || with(l.accept().unwrap().0));
         let t = Instant::now();
-        (post(&to, body, limit), t.elapsed())
+        (post(&to, &Headers::default(), body, limit, stop), t.elapsed())
+    }
+
+    /// Reads a request whose body is `{}`. Whoever closes a connection before that resets it.
+    fn read_request(s: &mut TcpStream) -> String {
+        let (mut got, mut buf) = (vec![], [0u8; 1024]);
+        while !got.ends_with(b"\r\n\r\n{}") {
+            let n = s.read(&mut buf).unwrap();
+            assert!(n > 0, "it ended after {} bytes", got.len());
+            got.extend_from_slice(&buf[..n]);
+        }
+        String::from_utf8(got).unwrap()
+    }
+    /// Reads nothing and says nothing.
+    fn deaf(s: TcpStream) {
+        sleep(LONG);
+        drop(s);
+    }
+    /// Begins an answer whose head never ends.
+    fn dripping(mut s: TcpStream) {
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nX: ");
+        while s.write_all(b"x").is_ok() {
+            sleep(Duration::from_millis(20));
+        }
     }
 
     /// The deadline is of the whole exchange: neither a peer that reads nothing of a body larger
@@ -215,47 +383,197 @@ mod tests {
     #[test]
     fn an_exchange_ends_at_its_deadline() {
         let limit = Duration::from_millis(400);
-        let deaf = |s: TcpStream| {
-            std::thread::sleep(Duration::from_secs(5));
-            drop(s);
-        };
-        let dripping = |mut s: TcpStream| {
-            while s.write_all(b"H").is_ok() {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        };
-        for (body, with) in [("x".repeat(32 << 20), deaf as fn(TcpStream)), ("x".into(), dripping)] {
-            let (answer, took) = post_to(&body, limit, with);
-            assert_eq!(answer, Answer::Later { why: "no answer within 0.4 s".into(), after: None });
-            assert!(took >= limit && took < Duration::from_secs(4), "{took:?}");
+        for (body, with) in [("x".repeat(32 << 20), deaf as fn(TcpStream)), ("x".into(), deaf), ("x".into(), dripping)] {
+            let (answer, took) = post_to(&body, limit, &never, with);
+            assert_eq!(answer, Answer::Away { why: "no answer within 0.4 s".into() });
+            assert!(took + Duration::from_millis(1) >= limit && took < LONG / 4, "{took:?}");
         }
     }
 
-    /// A collector may refuse a request before it has read all of it.
+    /// Whoever stops the exporter does not wait for the end of an attempt that has begun.
+    #[test]
+    fn an_exchange_ends_earlier_when_it_is_told_to() {
+        for (body, with) in [("x".repeat(32 << 20), deaf as fn(TcpStream)), ("x".into(), deaf), ("x".into(), dripping)] {
+            let begun = Instant::now();
+            let told = || (begun.elapsed() > Duration::from_millis(150)).then_some(begun + Duration::from_millis(300));
+            let (answer, took) = post_to(&body, 100 * LONG, &told, with);
+            assert!(matches!(&answer, Answer::Away { why } if why.starts_with("no answer within 0.")), "{answer:?}");
+            assert!(took < LONG / 4, "{took:?}");
+        }
+    }
+
+    /// A collector may refuse a request before it has read all of it, and then close the connection or
+    /// leave it as it is.
     #[test]
     fn an_early_refusal_is_heard() {
-        let (answer, _) = post_to(&"x".repeat(32 << 20), Duration::from_secs(10), |mut s| {
-            let mut head = [0u8; 1024];
-            let _ = s.read(&mut head);
-            s.write_all(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n").unwrap();
-            // Stop sending but keep the connection for a moment, as a server does that lingers.
-            s.shutdown(std::net::Shutdown::Write).unwrap();
-            std::thread::sleep(Duration::from_millis(300));
+        for closes in [true, false] {
+            let (answer, took) = post_to(&"x".repeat(32 << 20), LONG, &never, move |mut s| {
+                let _ = s.read(&mut [0u8; 1024]);
+                s.write_all(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n").unwrap();
+                if closes {
+                    // Stop sending but keep the connection for a moment, as a server does that lingers.
+                    s.shutdown(Shutdown::Write).unwrap();
+                    sleep(Duration::from_millis(300));
+                } else {
+                    sleep(LONG);
+                }
+            });
+            assert_eq!(answer, Answer::Refused { status: 413, why: "HTTP 413".into() });
+            assert!(took < LONG / 4, "{took:?}");
+        }
+    }
+
+    /// The specification's rule for an answer that is longer than a client takes: whatever its status, it
+    /// is an error, and the request is not sent again.
+    #[test]
+    fn an_answer_without_end_is_an_error_and_not_read_to_the_last() {
+        let endless = |head: &'static str, piece: Vec<u8>| {
+            post_to("{}", LONG, &never, move |mut s| {
+                let _ = s.write_all(head.as_bytes());
+                while s.write_all(&piece).is_ok() {}
+            })
+        };
+        let chunk = format!("4000\r\n{}\r\n", "x".repeat(0x4000)).into_bytes();
+        for (status, head, piece) in [
+            (200, "HTTP/1.1 200 OK\r\n\r\n", vec![b'x'; 1 << 16]),
+            (503, "HTTP/1.1 503 X\r\nRetry-After: 1\r\nTransfer-Encoding: chunked\r\n\r\n", chunk),
+            // One that says so beforehand is not read at all.
+            (200, "HTTP/1.1 200 OK\r\nContent-Length: 4194305\r\n\r\n", vec![]),
+        ] {
+            let (answer, took) = endless(head, piece);
+            assert_eq!(answer, Answer::Refused { status, why: format!("HTTP {status}, and more of an answer than 4 MiB") });
+            assert!(took < LONG / 4, "{took:?}");
+        }
+        let (answer, _) = endless("HTTP/1.1 200 OK\r\nX: ", vec![b'x'; 1 << 16]);
+        assert_eq!(answer, Answer::Away { why: "the head of the answer has no end".into() });
+    }
+
+    /// A long answer is read to its last byte: what it says of the spans may be there.
+    #[test]
+    fn a_long_answer_is_read() {
+        let body = format!("{{\"partialSuccess\":{{\"errorMessage\":\"{}\",\"rejectedSpans\":\"7\"}}}}", "x".repeat(3 << 20));
+        let answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let (answer, _) = post_to("{}", LONG, &never, move |mut s| {
+            s.write_all(answer.as_bytes()).unwrap();
+            sleep(LONG);
         });
-        assert_eq!(answer, Answer::Refused { why: "HTTP 413".into() });
+        assert!(matches!(&answer, Answer::Taken { rejected: 7, note: Some(note) } if note.len() == 300), "{answer:?}");
+    }
+
+    /// Of an answer that breaks off the status counts: the collector has dealt with the request by then.
+    #[test]
+    fn an_answer_that_breaks_off_counts_by_its_status() {
+        let cut = |answer: &'static str| {
+            let breaks_off = |mut s: TcpStream| {
+                read_request(&mut s);
+                s.write_all(answer.as_bytes()).unwrap();
+            };
+            post_to("{}", LONG, &never, breaks_off).0
+        };
+        assert_eq!(Some(cut("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"partial")), taken(0, None));
+        assert_eq!(cut("HTTP/1.1 400 X\r\nContent-Length: 100\r\n\r\nno, bec"), Answer::Refused { status: 400, why: "HTTP 400: no, bec".into() });
+        let chunked = "HTTP/1.1 503 X\r\nRetry-After: 9\r\nTransfer-Encoding: chunked\r\n\r\n8\r\nbusy";
+        assert_eq!(cut(chunked), Answer::Later { why: "HTTP 503: busy".into(), after: Some(Duration::from_secs(9)) });
+        assert_eq!(cut("HTTP/1.1 200 OK\r\nContent-Le"), Answer::Away { why: "the connection ended without an answer".into() });
+    }
+
+    /// A write that waits, or takes only a part, loses nothing of the body.
+    #[test]
+    fn a_slow_reader_gets_all_of_it() {
+        let body = (0..100_003).map(|i| format!("{i:08}")).collect::<String>().repeat(40) + "the end";
+        let want = body.clone();
+        let (answer, _) = post_to(&body, LONG, &never, move |mut s| {
+            let (mut got, mut buf) = (vec![], vec![0; 1 << 20]);
+            while !got.ends_with(b"the end") {
+                if got.len() < 4 << 20 {
+                    sleep(WAIT / 2 * 3);
+                }
+                let n = s.read(&mut buf).unwrap();
+                assert!(n > 0, "it ended after {} bytes", got.len());
+                got.extend_from_slice(&buf[..n]);
+            }
+            let head = got.len() - want.len();
+            assert!(got[..head].ends_with(b"\r\n\r\n") && got[head..] == *want.as_bytes());
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").unwrap();
+        });
+        assert_eq!(Some(answer), taken(0, None));
+    }
+
+    /// Of a name with several addresses one may be out of reach, such as the IPv6 one.
+    #[test]
+    fn an_address_that_nothing_reaches_leaves_the_others_their_time() {
+        // Linux lets a connection to a listener wait whose backlog is full.
+        let full = TcpListener::bind("127.0.0.1:0").unwrap();
+        let unreached = full.local_addr().unwrap();
+        let mut waiting = vec![];
+        while let Ok(s) = TcpStream::connect_timeout(&unreached, Duration::from_millis(300)) {
+            waiting.push(s);
+            assert!(waiting.len() < 10_000, "the backlog has no end");
+        }
+        let there = TcpListener::bind("127.0.0.1:0").unwrap();
+        let good = there.local_addr().unwrap();
+        let t = Instant::now();
+        let s = connect(&[unreached, good], &Deadline { at: from_now(Duration::from_secs(2)), stop: &never }).unwrap();
+        assert_eq!(s.peer_addr().unwrap(), good);
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        let e = connect(&[unreached; 2], &Deadline { at: from_now(Duration::from_millis(200)), stop: &never }).unwrap_err();
+        assert!(has_waited(&e), "{e}");
+        assert_eq!(connect(&[], &Deadline { at: from_now(LONG), stop: &never }).unwrap_err().kind(), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn an_ipv6_address_has_brackets_in_the_host_field() {
+        let Ok(l) = TcpListener::bind("[::1]:0") else {
+            return eprintln!("not tested: this machine has no IPv6");
+        };
+        let address = l.local_addr().unwrap().to_string();
+        let heard = spawn(move || {
+            let mut s = l.accept().unwrap().0;
+            let heard = read_request(&mut s);
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").unwrap();
+            heard
+        });
+        let answer = post(&address.parse().unwrap(), &Headers::default(), "{}", LONG, &never);
+        assert_eq!(Some(answer), taken(0, None));
+        let heard = heard.join().unwrap();
+        assert!(address.starts_with("[::1]:") && heard.contains(&format!("\r\nHost: {address}\r\n")), "{heard}");
+    }
+
+    /// The mistake that is made most: the collector's port for gRPC, which begins with a frame of HTTP/2.
+    #[test]
+    fn what_speaks_another_protocol_is_told_apart() {
+        for greeting in [&b"\0\0\x06\x04\0\0\0\0\0\0\x05\0\0@\0"[..], b"\x15\x03\x01\0\x02\x02\x16", b"HTTP/2 200\r\n", b"SSH-2.0-OpenSSH_9.6\r\n"] {
+            let (answer, took) = post_to("{}", LONG, &never, move |mut s| {
+                s.write_all(greeting).unwrap();
+                sleep(LONG);
+            });
+            assert_eq!(answer, Answer::Away { why: "what answers there does not speak HTTP/1.1".into() });
+            assert!(took < LONG / 4, "{took:?}");
+        }
+        // Without a moment to do it in nothing is sent, and so nothing on this machine is disturbed.
+        let nowhere = |port: u16| match post(&format!("127.0.0.1:{port}").parse().unwrap(), &Headers::default(), "{}", Duration::ZERO, &never) {
+            Answer::Away { why } => why,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(nowhere(4318), "no answer within 0.0 s");
+        assert_eq!(nowhere(4317), "no answer within 0.0 s; port 4317 is mostly OTLP over gRPC, and this exporter speaks HTTP, whose port is 4318");
     }
 
     #[test]
     fn success_and_partial_success() {
-        assert_eq!(meaning("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"), taken(0, "{}"));
-        assert_eq!(meaning("HTTP/1.1 200 OK\r\n\r\n"), taken(0, ""));
+        for body in ["", "{}", "{\"partialSuccess\":{}}", "{\"partialSuccess\":null}", "{\"partialSuccess\":{\"rejectedSpans\":\"0\",\"errorMessage\":\"\"}}"] {
+            assert_eq!(meaning(&format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len())), taken(0, None), "{body}");
+        }
         for n in ["\"3\"", "3", " \"3\""] {
             let body = format!("{{\"partialSuccess\":{{\"rejectedSpans\":{n},\"errorMessage\":\"too old\"}}}}");
-            assert_eq!(meaning(&format!("HTTP/1.1 200 OK\r\n\r\n{body}")), taken(3, &body));
+            assert_eq!(meaning(&format!("HTTP/1.1 200 OK\r\n\r\n{body}")), taken(3, Some(&body)));
         }
-        assert_eq!(meaning("HTTP/1.1 200 OK\r\n\r\n{\"partialSuccess\":{\"rejectedSpans\":\"99999999999999999999999\"}}").unwrap(), {
-            taken(u64::MAX, "{\"partialSuccess\":{\"rejectedSpans\":\"99999999999999999999999\"}}").unwrap()
-        });
+        // More than it was sent, or than a number holds, is all of it.
+        let body = "{\"partialSuccess\":{\"rejectedSpans\":\"99999999999999999999999\"}}";
+        assert_eq!(meaning(&format!("HTTP/1.1 200 OK\r\n\r\n{body}")), taken(u64::MAX, Some(body)));
+        // It took everything, and has something to say.
+        let body = "{\"partialSuccess\": {\"errorMessage\": \"use the other port\"}}";
+        assert_eq!(meaning(&format!("HTTP/1.1 202 Accepted\r\n\r\n{body}\r\n")), taken(0, Some(body)));
     }
 
     /// The specification's list: these and no other failures may be tried again.
@@ -266,22 +584,70 @@ mod tests {
             let why = format!("HTTP {status}");
             let want = match status {
                 408 | 429 | 502 | 503 | 504 => Answer::Later { why, after: Some(Duration::from_secs(7)) },
-                _ => Answer::Refused { why },
+                _ => Answer::Refused { status, why },
             };
             assert_eq!(a, want);
         }
-        // A date instead of seconds: the exporter's own delay.
-        let dated = meaning("HTTP/1.1 503 X\r\nretry-after: Fri, 31 Dec 1999 23:59:59 GMT\r\n\r\nbusy\r\n").unwrap();
-        assert_eq!(dated, Answer::Later { why: "HTTP 503: busy".into(), after: None });
+    }
+
+    #[test]
+    fn a_time_to_come_back_is_a_number_or_a_date() {
+        let after = |fields: &str| match meaning(&format!("HTTP/1.1 503 X\r\n{fields}\r\n\r\nbusy\r\n")).unwrap() {
+            Answer::Later { why, after } if why == "HTTP 503: busy" => after,
+            other => panic!("{other:?}"),
+        };
+        let clock = "Date: Sun, 06 Nov 1994 08:49:37 GMT";
+        assert_eq!(after("retry-after: 0"), Some(Duration::ZERO));
+        assert_eq!(after(&format!("{clock}\r\nRetry-After: Sun, 06 Nov 1994 08:50:07 GMT")), Some(Duration::from_secs(30)), "by the collector's own clock");
+        assert!(after("Retry-After: Fri, 31 Dec 9999 23:59:59 GMT").is_some_and(|d| d > Duration::from_secs(86_400)), "or by ours");
+        // What says nothing leaves the exporter to its own delay.
+        for value in ["Fri, 31 Dec 1999 23:59:59 GMT", "", "soon", "-1", "1.5", "99999999999999999999999"] {
+            assert_eq!(after(&format!("Retry-After: {value}")), None, "{value}");
+        }
+        assert_eq!(after(&format!("{clock}\r\nRetry-After: Sun, 06 Nov 1994 08:49:37 GMT")), None);
+    }
+
+    #[test]
+    fn a_date_is_read_in_each_of_its_forms() {
+        for (date, seconds) in [
+            ("Sun, 06 Nov 1994 08:49:37 GMT", 784_111_777),
+            ("Sunday, 06-Nov-94 08:49:37 GMT", 784_111_777),
+            ("Sun Nov  6 08:49:37 1994", 784_111_777),
+            ("Thu, 01 Jan 1970 00:00:00 GMT", 0),
+            ("Tue, 29 Feb 2000 23:59:59 GMT", 951_868_799),
+            ("Wed, 01 Mar 2000 00:00:00 GMT", 951_868_800),
+            ("Mon, 01 Mar 2100 00:00:00 GMT", 4_107_542_400),
+        ] {
+            assert_eq!(unix_time(date), Some(seconds), "{date}");
+        }
+        for date in [
+            "Sun, 06 Nov 1994",
+            "Sun, 06 Now 1994 08:49:37 GMT",
+            "Sun, 00 Nov 1994 08:49:37 GMT",
+            "Sun, 06 Nov 1994 24:00:00 GMT",
+            "Sun, 06 Nov 1994 08:49 GMT",
+        ] {
+            assert_eq!(unix_time(date), None, "{date}");
+        }
+    }
+
+    #[test]
+    fn a_redirect_is_not_followed_and_says_where_it_points() {
+        let refused =
+            |fields: &str, why: &str| assert_eq!(meaning(&format!("HTTP/1.1 308 X\r\n{fields}\r\n")), Some(Answer::Refused { status: 308, why: why.into() }));
+        refused("", "HTTP 308");
+        refused("location: https://collector/v1/traces\r\n", "HTTP 308, which points to https://collector/v1/traces");
+        refused("Location: a\u{1b}[2Jb\r\nContent-Length: 4\r\n\r\nmove", "HTTP 308, which points to a [2Jb: move");
     }
 
     #[test]
     fn an_answer_is_complete_when_its_framing_says_so() {
-        let complete = |a: &str| parse(a.as_bytes()).map(|r| (String::from_utf8(r.body).unwrap(), r.complete));
+        let complete = |a: &str| parse(a.as_bytes()).map(|r| (String::from_utf8(r.body.into_owned()).unwrap(), r.complete));
         assert_eq!(complete("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n"), None, "no head yet");
         assert_eq!(complete("HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nab"), Some(("ab".into(), false)));
         assert_eq!(complete("HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nabcd"), Some(("abcd".into(), true)));
         assert_eq!(complete("HTTP/1.1 200 OK\r\n\r\nabcd"), Some(("abcd".into(), false)), "ends with the connection");
+        assert_eq!(complete("HTTP/1.1 204 No Content\r\n\r\n"), Some(("".into(), true)));
         let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;x=y\r\nabc\r\nA\r\n0123456789\r\n";
         assert_eq!(complete(chunked), Some(("abc0123456789".into(), false)));
         assert_eq!(complete(&format!("{chunked}0\r\n\r\n")), Some(("abc0123456789".into(), true)));
@@ -300,7 +666,7 @@ mod tests {
     fn interim_answers_without_end_are_no_answer() {
         let flood = "HTTP/1.1 100 X\r\n\r\n".repeat(100_000);
         assert_eq!(meaning(&flood), None);
-        assert_eq!(meaning(&format!("{flood}HTTP/1.1 200 OK\r\n\r\n")), taken(0, ""));
+        assert_eq!(meaning(&format!("{flood}HTTP/1.1 200 OK\r\n\r\n")), taken(0, None));
     }
 
     /// Whatever a peer sends, reading it ends and does not panic.
@@ -308,10 +674,19 @@ mod tests {
     fn no_answer_breaks_the_parser() {
         let pieces = [
             "HTTP/1.1 200 OK\r\n",
+            "HTTP/1.1 503 X\r\n",
+            "HTTP/1.1 302 X\r\n",
             "HTTP/1.1 100 X\r\n\r\n",
             "Transfer-Encoding: chunked\r\n",
             "Content-Length: 18446744073709551615\r\n",
             "Content-Length: -1\r\n",
+            "Location: é\u{1b}\r\n",
+            "Retry-After: ",
+            "Date: ",
+            "18446744073709551615\r\n",
+            "Sun, 31 Dec 9999 23:59:60 GMT\r\n",
+            "Sun Jan  1 00:00:00 1970\r\n",
+            "Sunday, 06-Nov-94 08:49:37 GMT\r\n",
             "\r\n",
             "\r\n\r\n",
             "ffffffffffffffff\r\n",
@@ -319,13 +694,14 @@ mod tests {
             "5\r\nab",
             "0\r\n",
             "\"rejectedSpans\"",
+            "\"errorMessage\"",
             ":\"12",
             "\u{0}é",
             ";",
             "HTTP/1.1 é00",
         ];
         let mut x = 0x9e37_79b9_7f4a_7c15u64;
-        for _ in 0..20_000 {
+        for _ in 0..40_000 {
             let mut s = String::new();
             for _ in 0..(x % 9) {
                 x ^= x << 13;
