@@ -36,7 +36,7 @@ use std::borrow::Cow;
 
 use sparkplug_core::ids::{Position, TokenId};
 use sparkplug_core::numerics::uniform_at;
-use sparkplug_core::sampler::{self, sample_candidates, sample_logits};
+use sparkplug_core::sampler::{self, sample_logits};
 
 use crate::fp::{widen, SLACK};
 use crate::head::{ExactHead, TILE_ROWS};
@@ -387,8 +387,10 @@ impl<'s> Rescored<'s> {
 
     /// The decision the candidates prove, if they do.
     fn certified(&self, request: &Request) -> Option<Decision> {
-        let safe = self.candidates.iter().take_while(|c| c.1 > self.theta).count();
-        let found = certify(&self.candidates, safe, self.theta, self.screened, &self.order[self.candidates.len()..], request)?;
+        let left_out = &self.order[self.candidates.len()..];
+        // With no row left out every candidate is safe, one at −∞ too.
+        let safe = self.candidates.iter().take_while(|c| left_out.is_empty() || c.1 > self.theta).count();
+        let found = certify(&self.candidates, safe, self.theta, self.screened, left_out, request)?;
         Some(self.decision(self.candidates[found.index].0, found.logprob, Some(found.proof), found.kept))
     }
 
@@ -487,8 +489,9 @@ impl<'a> TwoStageHead<'a> {
             order.select_nth_unstable_by(ranked - 1, by_upper);
         }
         order[..ranked].sort_unstable_by(by_upper);
-        let floor = lower.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let needed = upper.iter().filter(|&&u| u >= floor).count();
+        // After the cast, as the certificate compares: bounds that round to one logit are a tie, and that proves nothing.
+        let floor = lower.iter().copied().fold(f64::NEG_INFINITY, f64::max) as f32;
+        let needed = upper.iter().filter(|&&u| u as f32 >= floor).count();
         Ok(Screened { head: self.digest, h, score, radius, upper, lower, joint, order, ranked, needed })
     }
 
@@ -585,9 +588,10 @@ impl<'a> TwoStageHead<'a> {
         if chosen.len() > cap {
             return Ok(None);
         }
-        let candidates: Vec<(TokenId, f32)> = chosen.iter().copied().zip(self.exact.rescore(&chosen, &screened.h)).collect();
-        let sampled = sample_candidates(&candidates, request.temperature, request.top_k, request.top_p, request.min_p, request.seed, request.position);
-        Ok(Some((sampled.token, chosen.len())))
+        // By their ids, so that the reference sampler breaks ties among them as it does in the whole vocabulary.
+        chosen.sort_unstable();
+        let token = request.reference(&self.exact.rescore(&chosen, &screened.h));
+        Ok(Some((chosen[token as usize], chosen.len())))
     }
 }
 
@@ -1110,6 +1114,56 @@ mod tests {
         for margin in [f64::NAN, -1.0, f64::NEG_INFINITY] {
             assert!(matches!(two.margin_rule(&screened, margin, 16, 512, &request), Err(ShortlistError::Request(_))), "a margin of {margin}");
         }
+    }
+
+    #[test]
+    fn the_margin_rule_is_the_reference_sampler_on_its_candidates_at_any_temperature() {
+        let (head, h) = context(13, 900, 40, 4, 35.0);
+        // A logit beyond a single, whose quotient by any temperature is infinite.
+        let beyond = ExactHead::new(3, 1, vec![-3e38, 2.0, 3e38]).unwrap();
+        for (head, h) in [(&head, &h), (&beyond, &vec![3e38])] {
+            let screen = QuantizedScreen::uniform(head, 4).unwrap();
+            let two = TwoStageHead::new(head, &screen).unwrap();
+            let (screened, full, vocab) = (two.screen(h).unwrap(), head.logits(h), head.vocab());
+            let greedy = Request::greedy().reference(&full);
+            for temperature in [f32::from_bits(1), 1e-38, 1e-30, 0.7, 1.0, 100.0, f32::MAX] {
+                for request in requests(6).into_iter().map(|r| Request { temperature, ..r }) {
+                    // Every row is a candidate: the full head.
+                    let all = two.margin_rule(&screened, f64::INFINITY, 1, vocab, &request).unwrap();
+                    assert_eq!(all, Some((request.reference(&full), vocab)), "{request:?}");
+                    // So cold that the quotients overflow, or nearly: nothing but the best candidate is left.
+                    if temperature < 1e-29 {
+                        assert_eq!(two.margin_rule(&screened, 0.0, vocab.min(16), vocab, &request).unwrap().unwrap().0, greedy, "{request:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn logits_that_are_one_single_are_a_tie_however_far_apart_their_sums_are() {
+        // Three rows, a hidden vector, the rows that share the best logit, and that logit. In exact rows the bounds are the sums.
+        for (rows, h, ties, best) in [
+            ([[1.0, 0.0], [1.0, 1e-10], [0.5, 0.0]], [1.0, 1.0], 2, 1.0),
+            ([[2e38, 0.0], [3e38, 0.0], [1.0, 0.0]], [3e38, 0.0], 2, f32::INFINITY),
+            ([[-2e38, 0.0], [-3e38, 0.0], [-1e38, 0.0]], [3e38, 0.0], 3, f32::NEG_INFINITY),
+            ([[1e-30, 0.0], [2e-30, 0.0], [-1.0, 0.0]], [1e-30, 0.0], 2, 0.0),
+        ] {
+            let head = ExactHead::new(3, 2, rows.concat()).unwrap();
+            let screen = ExactRows::new(&head, 0..3, 16.0).unwrap();
+            let of = |ladder: usize| TwoStageHead::new(&head, &screen).unwrap().with_ladder(&[ladder]).unwrap();
+            let step = of(ties).screen(&h).unwrap();
+            assert_eq!((step.needed(), step.enough(best)), (ties, ties), "{rows:?}");
+            // As many candidates prove the argmax, also where they are all rows and every logit is −∞; one fewer leaves a tie out.
+            let decision = of(ties).step(&h, &Request::greedy()).unwrap();
+            assert_eq!((decision.token, decision.proof, decision.best), (0, Some(Proof::Top1), best), "{rows:?}");
+            assert!(check(&of(ties - 1), &head, &h, &Request::greedy()).fallback(), "{rows:?}");
+        }
+        // A row at −∞ is kept like any other where nothing is cut, and with no row left out the set is proven.
+        let head = ExactHead::new(2, 1, vec![1e-38, -3e38]).unwrap();
+        let screen = ExactRows::new(&head, 0..2, 16.0).unwrap();
+        let decision = check(&TwoStageHead::new(&head, &screen).unwrap(), &head, &[3e38], &Request::nucleus(1.0, 1.0, 1, 1));
+        assert_eq!((decision.token, decision.proof, decision.kept), (0, Some(Proof::Set), (2, 2)));
     }
 
     #[test]
