@@ -546,6 +546,15 @@ fn expert_buffers_off_their_boundary_are_refused() {
     }
 }
 
+/// K07's GEMM writes `h` and `y` by 16 bytes: other buffers take the kernel that writes them value by value.
+#[test]
+fn expert_buffers_off_a_16_byte_boundary_take_the_plain_kernel() {
+    let e = experts(W25Q2, 256);
+    for other in [SpkExpertArgs { h: e.h + 8, ..e }, SpkExpertArgs { y: e.y + 8, ..e }] {
+        launches("spk_k_w25_prefill", &other, &["k_expert", "k_expert", "k_expert_reduce"]);
+    }
+}
+
 /// K10's scan over a window copies records by 16 bytes and gates by 4: other buffers take the scan that loads by words.
 #[test]
 fn records_off_a_16_byte_boundary_take_the_plain_scan() {
