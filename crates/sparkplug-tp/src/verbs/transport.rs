@@ -385,6 +385,18 @@ impl RdmaTransport {
         Self::establish(0, verbs, options, |control| TcpTransport::leader(listener, control))
     }
 
+    /// Rank 0, for a caller that can tell when rank 1 will not come: `gone` ends the wait for it on
+    /// `listener`, as in [`TcpTransport::establish_unless`]. The rails of this rank are opened first
+    /// all the same, so what they lack is said before anything of rank 1.
+    pub fn leader_unless(
+        verbs: &Verbs,
+        listener: &TcpListener,
+        options: &RdmaOptions,
+        gone: &mut dyn FnMut() -> Option<String>,
+    ) -> Result<RdmaTransport, TpError> {
+        Self::establish(0, verbs, options, |control| TcpTransport::leader_unless(listener, control, gone))
+    }
+
     /// Rank 1: dials rank 0's control address.
     pub fn follower(verbs: &Verbs, leader: SocketAddr, options: &RdmaOptions) -> Result<RdmaTransport, TpError> {
         Self::establish(1, verbs, options, |control| TcpTransport::follower(leader, control))

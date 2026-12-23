@@ -307,7 +307,7 @@ fn a_rank_that_ends_before_it_dials_is_not_waited_for() {
     let out = run(&["--transport", "tcp", "--json", "--sizes", "4", "--iters", "20", "--peer-pin", "1023", "--timeout-ms", "2000"]);
     let (why, took) = (text(&out.stderr), start.elapsed());
     assert_eq!(out.status.code(), Some(1), "{why}");
-    assert!(why.contains("to CPU 1023") && why.contains("rank 1 ended with exit status: 1 before it dialed rank 0"), "{why}");
+    assert!(why.contains("to CPU 1023") && why.contains("rank 1 ended with exit status: 1 before it had met rank 0"), "{why}");
     assert!(took < Duration::from_secs(20), "rank 0 waited {took:?} for a rank that had ended");
     assert!(out.stdout.is_empty(), "a row of a case that failed");
 }
