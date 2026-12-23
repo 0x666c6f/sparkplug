@@ -5,12 +5,13 @@
 
 It reads the unit beside it and hands what the unit says about starting, restarting and stopping to `systemd-run
 --user`. So no root is needed, nothing is installed, and systemd reads no file again: each unit is there for one case,
-under a name of its own. Left out is what only the system's manager can do: User=, the sandbox, the directories.
+under a name of its own. Of the sandbox it takes what a filter on system calls does. Left out is what only the system's
+manager can do: User=, what the sandbox does to files, processes and capabilities, the directories.
 
 The cases: a start is over when the server is ready; a wrong answer, a fault and a kill bring it back; a fault that
 stays and a mistake in the configuration do not; a stop drains; a restart costs no conversation. They take about two
-minutes. The exit code is 0 if systemd did what the unit is written for, 1 if not, and 2 if there is no user manager
-to ask.
+minutes. The exit code is 0 if systemd did what the unit is written for, 1 if not, and 2 if nothing was tried: a wrong
+argument, or no user manager to ask. A signal ends it with 128 and its number, once the unit of the case is gone.
 
 The artifact is copied, and the copy is damaged. A tiny one:
     cargo run --release -p sparkplug-format --example loadprobe -- make TINY.splug --index-mib 1 --sections 0
@@ -31,14 +32,20 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-UNIT = (HERE / "sparkplug.service").read_text()
+UNIT = (HERE / "sparkplug.service").read_text(encoding="utf-8")
 
 # What the user's manager takes from the unit as it stands.
 TAKEN = """Type KillSignal TimeoutStartSec TimeoutStopSec Restart RestartSec RestartPreventExitStatus StartLimitIntervalSec
-StartLimitBurst LimitMEMLOCK LimitNOFILE UMask SyslogIdentifier""".split()
+StartLimitBurst LimitMEMLOCK LimitNOFILE LimitCORE UMask SyslogIdentifier NoNewPrivileges RestrictAddressFamilies
+RestrictNamespaces RestrictSUIDSGID RestrictRealtime LockPersonality SystemCallArchitectures""".split()
 
 # Role of the tensor whose sign turns every answer into another one (`TensorRole::FinalNorm`).
 FINAL_NORM = "0x0002"
+
+
+def run(*command, **more):
+    """A command that asks nothing, and what it says."""
+    return subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace", **more)
 
 
 def says(key):
@@ -75,7 +82,8 @@ class Unit:
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]
         # As the example has it, which wins over the unit; then what this machine and the case need.
-        env = [line for line in (HERE / "sparkplug.env.example").read_text().splitlines() if line and not line.startswith("#")]
+        example = (HERE / "sparkplug.env.example").read_text(encoding="utf-8").splitlines()
+        env = [line for line in example if line and not line.startswith("#")]
         own = {"SPARKPLUG_MODEL": self.artifact, "SPARKPLUG_PORT": self.port, "CUDA_VISIBLE_DEVICES": "", **variables}
         (self.dir / "sparkplug.env").write_text("".join(f"{line}\n" for line in [*env, *(f"{k}={v}" for k, v in own.items())]))
         # systemd runs it whenever the server has ended, and tells it how.
@@ -86,17 +94,19 @@ class Unit:
         _, *arguments = says("ExecStart")[0].split()
         _, *limit = says("ExecStartPost")[0].split()
         properties = [f"{key}={value}" for key in TAKEN for value in says(key)] + [f"Environment={value}" for value in says("Environment")]
-        properties += [f"EnvironmentFile={self.dir}/sparkplug.env", " ".join([f"ExecStartPost={HERE}/sparkplug-wait-ready", *limit]), f"ExecStopPost={ended}"]
+        # The path of a file stands as it is, that of a program in quotes: systemd splits a command into words.
+        probe = " ".join([f'"{HERE}/sparkplug-wait-ready"', *limit])
+        properties += [f"EnvironmentFile={self.dir}/sparkplug.env", f"ExecStartPost={probe}", f'ExecStopPost="{ended}"']
         self.command = ["systemd-run", "--user", "--quiet", "--unit", self.name, *(f"--property={p}" for p in properties), o.sparkplug, *arguments]
 
     def start(self):
         """`systemctl start`: whether it worked."""
-        done = subprocess.run(self.command, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        done = run(*self.command)
         self.said = done.stderr
         return done.returncode == 0
 
     def systemctl(self, *arguments):
-        return subprocess.run(["systemctl", "--user", *arguments, self.name], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        return run("systemctl", "--user", *arguments, self.name)
 
     def show(self):
         names = "ActiveState,Result,NRestarts,MainPID,ExecMainStatus"
@@ -110,7 +120,7 @@ class Unit:
         return self.record.read_text().splitlines() if self.record.exists() else []
 
     def journal(self):
-        return subprocess.run(["journalctl", "--user", "--no-pager", "-o", "cat", "-u", self.name], capture_output=True, text=True).stdout
+        return run("journalctl", "--user", "--no-pager", "-o", "cat", "-u", self.name).stdout
 
     def remove(self):
         self.systemctl("kill", "--signal=SIGKILL")
@@ -148,28 +158,36 @@ class Unit:
         """A long answer in a thread of its own, and what comes of it. One letter is all it may say, so that nothing ends
         it before."""
         letter = json.loads(self.call("POST", "/tokenize", {"prompt": "a", "add_special_tokens": False})[1])["tokens"][0]
-        body, came = self.ask(text, tokens, stream=True, logit_bias={str(letter): 100}), {}
+        body, came = self.ask(text, tokens, stream=True, logit_bias={str(letter): 100}), {"status": None, "end": "no end"}
 
         def read():
-            came["status"], events = self.call("POST", "/v1/chat/completions", body, timeout=120)
+            try:
+                came["status"], events = self.call("POST", "/v1/chat/completions", body, timeout=120)
+            except (OSError, http.client.HTTPException) as e:
+                came["end"] = f"no end: {e!r}"
+                return
             came["end"] = "length" if '"finish_reason":"length"' in events else "cut off" if '"error"' in events else "no end"
 
-        reader = threading.Thread(target=read)
+        reader = threading.Thread(target=read, daemon=True)
         reader.start()
         return reader, came
 
     def metric(self, series):
-        return next(float(line.split()[-1]) for line in self.call("GET", "/metrics")[1].splitlines() if line.startswith(series + " "))
+        found = [float(line.split()[-1]) for line in self.call("GET", "/metrics")[1].splitlines() if line.startswith(series + " ")]
+        assert found, f"there is no {series} on /metrics"
+        return found[0]
 
     def record_answers(self, o):
         """The file of known answers, beside the artifact, where the server looks for it."""
-        env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
-        subprocess.run([o.sparkplug, "serve", self.artifact, "--self-check-record"], check=True, capture_output=True, env=env)
+        # Without the caller's own SPARKPLUG_* variables, which the server in the unit does not have either.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("SPARKPLUG_")}
+        done = run(o.sparkplug, "serve", self.artifact, "--self-check-record", env={**env, "CUDA_VISIBLE_DEVICES": ""})
+        assert done.returncode == 0, f"--self-check-record: exit code {done.returncode}: {done.stderr[-2000:]}"
 
     def turn(self, o):
         """Turns the sign of the final norm under the running server, which has the file mapped: from its next step on it
         gives other answers. Done twice, everything is as it was."""
-        shown = subprocess.run([o.sparkplug, "convert", "--inspect", self.artifact, "--json"], capture_output=True, text=True, check=True).stdout
+        shown = run(o.sparkplug, "convert", "--inspect", self.artifact, "--json", check=True).stdout
         norm = next(t for t in json.loads(shown)["tensors"] if t["role"] == FINAL_NORM)
         width = norm["bytes"] // norm["shape"][0]
         with open(self.artifact, "r+b") as file:
@@ -192,7 +210,7 @@ def starts(o, unit):
         while not over.wait(0.02):
             states.add(unit.state())
 
-    watching = threading.Thread(target=watch)
+    watching = threading.Thread(target=watch, daemon=True)
     watching.start()
     began = time.monotonic()
     started = unit.start()
@@ -285,7 +303,7 @@ def drain(o, unit):
     wait("all of them run", 30, lambda: unit.metric("sparkplug_active_requests") == len(streams))
     time.sleep(0.5)
     began = time.monotonic()
-    stopping = threading.Thread(target=unit.systemctl, args=("stop",))
+    stopping = threading.Thread(target=unit.systemctl, args=("stop",), daemon=True)
     stopping.start()
     refused = wait("it drains", 10, lambda: (a := unit.call("GET", "/healthz", timeout=5))[0] == 503 and a)
     late = unit.call("POST", "/v1/chat/completions", hello)
@@ -297,7 +315,7 @@ def drain(o, unit):
     assert unit.ends() == ["exited 0"], f"{unit.ends()}: {unit.journal()}"
     assert "draining" in refused[1] and late[0] == 503 and "shutting_down" in late[1], f"{refused} {late}"
     assert took < grace + 10 < limit, f"{took:.1f} s"
-    assert all(came["status"] == 200 and came["end"] != "no end" for _, came in streams), streams
+    assert all(came["status"] == 200 and not came["end"].startswith("no end") for _, came in streams), [came for _, came in streams]
     cut = sum(came["end"] == "cut off" for _, came in streams)
     ended = f"of 8 streams {8 - cut} ended by themselves, {cut} were cut off and told so"
     return f"stopped after {took:.1f} s with exit code 0 (grace {grace} s, TimeoutStopSec={limit}); {ended}"
@@ -337,32 +355,54 @@ CASES = [
 ]
 
 
-def main():
+def options():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--sparkplug", required=True, metavar="BIN", help="the program, built for the CPU or not")
     p.add_argument("--artifact", required=True, type=Path, metavar="FILE", help="a tiny model")
     p.add_argument("--only", metavar="WORD", help="the cases whose names have this word")
     o = p.parse_args()
-    o.sparkplug = str(Path(o.sparkplug).resolve())
+    if not __debug__:
+        p.error("python -O leaves out the assertions, and they are what this looks at")
+    o.cases = [case for case in CASES if not o.only or o.only in case[0]]
+    if not o.cases:
+        p.error(f"--only {o.only}: the cases are {', '.join(name for name, _, _ in CASES)}")
+    o.sparkplug = shutil.which(Path(o.sparkplug).resolve())
+    if not o.sparkplug:
+        p.error("--sparkplug: there is no such program")
+    if not o.artifact.is_file():
+        p.error(f"--artifact {o.artifact}: there is no such file")
     if o.artifact.stat().st_size > 1 << 30:
         p.error("the artifact is copied for each case, so take a tiny one")
-    if subprocess.run(["systemctl", "--user", "show-environment"], capture_output=True).returncode != 0:
+    return o
+
+
+def stopped(signum, _):
+    """Ctrl-C, SIGTERM, a terminal that closes: the unit goes as after a case, and no second signal keeps it."""
+    for each in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(each, signal.SIG_IGN)
+    sys.exit(128 + signum)
+
+
+def main():
+    o = options()
+    if not shutil.which("systemd-run") or run("systemctl", "--user", "show-environment").returncode != 0:
         print("no systemd user manager answers (systemctl --user): log in with a session of your own, or loginctl enable-linger", file=sys.stderr)
         return 2
+    for each in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(each) != signal.SIG_IGN:  # as `nohup` has it
+            signal.signal(each, stopped)
     failed = 0
     with tempfile.TemporaryDirectory(prefix="sparkplug-unit-") as directory:
         o.dir = Path(directory)
-        for name, case, variables in CASES:
-            if o.only and o.only not in name:
-                continue
+        for name, case, variables in o.cases:
             o.grace = variables.get("SPARKPLUG_SHUTDOWN_GRACE")
             here = {k: o.dir / name.replace(" ", "-") / v if k == "SPARKPLUG_SSD_CACHE" else v for k, v in variables.items()}
             unit = Unit(o, name.replace(" ", "-"), **here)
             try:
                 print(f"ok    {name}: {case(o, unit)}", flush=True)
-            except AssertionError as e:
+            except Exception as e:  # noqa: BLE001 (a server that is gone shows in many ways; the next case has its own)
                 failed += 1
-                print(f"FAIL  {name}: {e}\n{unit.journal()}", flush=True)
+                print(f"FAIL  {name}: {e if isinstance(e, AssertionError) else repr(e)}\n{unit.journal()}", flush=True)
             finally:
                 unit.remove()
     return 1 if failed else 0

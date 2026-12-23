@@ -1,54 +1,63 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # ExecStartPost of sparkplug.service: waits until `sparkplug serve` answers 200 on /healthz, so that the
 # unit turns active only when the server is ready (serve has no sd_notify).
 #
 # Usage: sparkplug-wait-ready [SECONDS]   (default 290; the unit's TimeoutStartSec bounds it as well)
 # Reads SPARKPLUG_HOST and SPARKPLUG_PORT from the unit's environment, and the server's process id from
 # MAINPID, which systemd sets. Exits 0 when ready; 1 when the server has exited or reports `failed`, or
-# when the time is up. /healthz needs no API key.
-set -u
+# when the time is up; 2 when it is called with something else than a number of seconds. /healthz needs no
+# API key.
+set -euo pipefail
 
-limit=${1:-290}
+fail() {
+    echo "sparkplug-wait-ready: $2" >&2
+    exit "$1"
+}
+
+# Seconds on a clock that only goes forward. This runs soon after a boot, when the time of day may still be set.
+now() {
+    local up
+    if read -r up _ 2>/dev/null </proc/uptime; then
+        echo "${up%%.*}"
+    else
+        date +%s
+    fi
+}
+
+[[ $# -le 1 && ${1:-290} =~ ^[0-9]{1,9}$ ]] || fail 2 "SECONDS is a whole number, not '$*' (usage: sparkplug-wait-ready [SECONDS])"
+limit=$((10#${1:-290}))
 host=${SPARKPLUG_HOST:-127.0.0.1}
 port=${SPARKPLUG_PORT:-8000}
 case "$host" in
-    ''|0.0.0.0) host=127.0.0.1 ;;
-    ::|'[::]') host='[::1]' ;;
+    0.0.0.0) host=127.0.0.1 ;;
+    :: | '[::]') host='[::1]' ;;
     '['*) ;;
     *:*) host="[$host]" ;;
 esac
 url="http://$host:$port/healthz"
 
-if ! command -v curl >/dev/null 2>&1; then
-    echo "sparkplug-wait-ready: curl is not installed" >&2
-    exit 1
-fi
+command -v curl >/dev/null || fail 1 "curl is not installed"
 
-start=$(date +%s)
+start=$(now)
 while :; do
     # A server that is gone will not get ready, and systemd restarts it only once this script ends.
-    if [ -n "${MAINPID:-}" ] && ! kill -0 "$MAINPID" 2>/dev/null; then
-        echo "sparkplug-wait-ready: the server (pid $MAINPID) exited before it was ready" >&2
-        exit 1
+    if [[ -n ${MAINPID:-} ]] && ! kill -0 "$MAINPID" 2>/dev/null; then
+        fail 1 "the server (pid $MAINPID) exited before it was ready"
     fi
-    # The body, then the status code on a line of its own.
-    reply=$(curl -s --max-time 2 -w '\n%{http_code}' "$url" 2>/dev/null) || reply=''
-    code=$(printf '%s\n' "$reply" | tail -n 1)
-    case "$code" in
-        200)
-            echo "sparkplug-wait-ready: ready after $(( $(date +%s) - start )) s ($url)"
-            exit 0
-            ;;
-    esac
-    case "$reply" in
-        *'"failed"'*)
-            echo "sparkplug-wait-ready: the server failed to start: $(printf '%s\n' "$reply" | head -n 1)" >&2
-            exit 1
-            ;;
-    esac
-    if [ $(( $(date +%s) - start )) -ge "$limit" ]; then
-        echo "sparkplug-wait-ready: not ready after $limit s (last status: ${code:-none}, $url)" >&2
-        exit 1
+    # The body, then the status code on a line of its own. This machine is asked and nobody else: no .curlrc (-q has
+    # to come first) and no proxy, which the unit may have for other things.
+    reply=$(curl -q --silent --noproxy '*' --max-time 2 --write-out '\n%{http_code}' "$url" 2>/dev/null) || reply=''
+    code=${reply##*$'\n'}
+    waited=$(($(now) - start))
+    if [[ $code == 200 ]]; then
+        echo "sparkplug-wait-ready: ready after $waited s ($url)"
+        exit 0
+    fi
+    if [[ $reply == *'"failed"'* ]]; then
+        fail 1 "the server failed to start: ${reply%%$'\n'*}"
+    fi
+    if ((waited >= limit)); then
+        fail 1 "not ready after $limit s (last status: ${code:-none}, $url)"
     fi
     sleep 1
 done

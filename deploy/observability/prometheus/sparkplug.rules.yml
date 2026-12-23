@@ -1,8 +1,10 @@
 # Prometheus alert rules for sparkplug. ../README.md has the scrape job and what to do about each alert.
 #
-# crates/sparkplug-server/tests/metrics.rs reads this file: every series, label and label value an
-# expression names must be on /metrics. It knows the YAML used here (a rule starts with `- alert:`,
-# an expression is one line or a `|` block) and no Grafana variables.
+# crates/sparkplug-server/tests/metrics.rs reads this file, and so does tests/test_observability.py: every series,
+# label and label value an expression names must be on /metrics. They know the YAML used here (a rule starts with
+# `- alert:`, an expression is one line or a `|` block) and no Grafana variables.
+#
+# No expression names a value of the label `le`: Prometheus 3 stores le="1" as le="1.0", and Prometheus 2 as it stands.
 #
 # severity: critical, nobody is served; warning, clients notice; info, worth a look.
 groups:
@@ -39,6 +41,7 @@ groups:
           summary: "The engine on {{ $labels.instance }} makes no progress"
           description: "Requests are active, but no prefill pass and no decode step has ended for 5 minutes. A pass takes 2 to 3 seconds. A server ends itself after --stall-timeout (120 seconds) of this; that one does not or cannot. Look for a hung device (nvidia-smi, dmesg)."
 
+      # A counter that starts again. It cannot show the restart of a server that has done nothing since the start before.
       - alert: SparkplugRestarts
         expr: resets(sparkplug_telemetry_spans_total[1h]) > 1
         labels:
@@ -57,24 +60,34 @@ groups:
           summary: "sparkplug on {{ $labels.instance }} turns requests away"
           description: "The queue is full or the machine has no memory for another request (429), or the engine is not accepting (503). More slots (--max-concurrency) cost each stream speed, a longer queue (--queue-capacity) costs waiting time. sparkplug_memory_refused_total counts the ones refused for memory."
 
+      # `for` and not a range of 10 minutes: a server that has been up for less than that would raise it at once.
       - alert: SparkplugBacklog
-        expr: min_over_time(sparkplug_queue_depth[10m]) > 0
+        expr: min_over_time(sparkplug_queue_depth[2m]) > 0
+        for: 10m
         labels:
           severity: info
         annotations:
           summary: "Requests on {{ $labels.instance }} always wait"
           description: "The queue has not been empty for 10 minutes. The wait is part of every client's time to first token."
 
+      # The buckets end at 1 s: a quantile beyond them is reported as 1.
       - alert: SparkplugStreamsStall
-        expr: |
-          1 - rate(sparkplug_itl_seconds_bucket{le="1"}[15m])
-            / ignoring (le) rate(sparkplug_itl_seconds_count[15m]) > 0.05
+        expr: histogram_quantile(0.95, rate(sparkplug_itl_seconds_bucket[15m])) >= 1
         for: 15m
         labels:
           severity: warning
         annotations:
           summary: "Streams on {{ $labels.instance }} stall"
-          description: "{{ $value | humanizePercentage }} of the gaps between tokens are longer than a second. Running streams wait for the prefill passes of long prompts; a smaller --max-prefill-rows shortens each wait."
+          description: "One gap between tokens in 20 is longer than a second, or more of them are. Running streams wait for the prefill passes of long prompts; a smaller --interleaved-prefill-rows shortens each wait."
+
+      # The engine or the server failed them; a client that leaves, a stop and a full queue count as something else.
+      - alert: SparkplugRequestsFailed
+        expr: increase(sparkplug_requests_total{outcome="failed"}[15m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Requests on {{ $labels.instance }} fail"
+          description: "They were admitted and ended with an error of the server. The log has the reason: logits that were not numbers (sparkplug_numeric_faults_total counts those, and the other requests go on), a fault of the device, after which the server ends itself with exit code 9, or a bug."
 
       # ------------------------------------------------------------------------- is it still fast
       # The mean, which no bucket rounds, of each shape against its own day before: a change of load

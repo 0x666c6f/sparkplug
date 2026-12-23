@@ -48,7 +48,7 @@
         "hide": false,
         "iconColor": "#d28e05",
         "datasource": {"type": "prometheus", "uid": "${datasource}"},
-        "expr": "resets(sparkplug_generation_tokens_total{instance=\"$instance\"}[1m]) > 0",
+        "expr": "resets(sparkplug_telemetry_spans_total{instance=\"$instance\"}[10m]) - resets(sparkplug_telemetry_spans_total{instance=\"$instance\"}[10m] offset 1m) > 0",
         "step": "60s",
         "titleFormat": "Restarted"
       }
@@ -188,7 +188,7 @@
       "id": 5,
       "type": "stat",
       "title": "Tokens per second",
-      "description": "Tokens the decode steps commit: one a step and its accepted drafts. sparkplug_generation_tokens_total counts a request's tokens only when it ends.",
+      "description": "Tokens the engine emits, counted step by step. sparkplug_generation_tokens_total counts a request's tokens only when it ends.",
       "gridPos": {"h": 4, "w": 3, "x": 9, "y": 1},
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "fieldConfig": {
@@ -212,7 +212,7 @@
         {
           "refId": "A",
           "datasource": {"type": "prometheus", "uid": "${datasource}"},
-          "expr": "(sum(rate(sparkplug_decode_step_seconds_count{instance=\"$instance\"}[$__rate_interval])) + (sum(rate(sparkplug_draft_tokens_accepted_total{instance=\"$instance\"}[$__rate_interval])) or vector(0)))",
+          "expr": "rate(sparkplug_decode_tokens_total{instance=\"$instance\"}[$__rate_interval])",
           "legendFormat": "tokens",
           "range": true,
           "instant": false
@@ -932,7 +932,7 @@
       "id": 21,
       "type": "timeseries",
       "title": "Decoding slots per tick",
-      "description": "Mean over the engine's ticks. Up to 8 slots run in one program; a tick of more runs several, one after the other.",
+      "description": "Mean over the engine's ticks. Up to --step-batch slots (8) run in one program; a tick of more runs several, one after the other.",
       "gridPos": {"h": 8, "w": 8, "x": 8, "y": 33},
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "fieldConfig": {
@@ -969,7 +969,7 @@
       "id": 22,
       "type": "timeseries",
       "title": "One prefill pass",
-      "description": "One pass runs between two decode steps, and every running stream waits for it. --max-prefill-rows bounds it.",
+      "description": "One pass runs between two decode steps, and every running stream waits for it. --interleaved-prefill-rows bounds it then, and --max-prefill-rows while nothing decodes.",
       "gridPos": {"h": 8, "w": 8, "x": 16, "y": 33},
       "datasource": {"type": "prometheus", "uid": "${datasource}"},
       "fieldConfig": {
@@ -1899,6 +1899,68 @@
           "datasource": {"type": "prometheus", "uid": "${datasource}"},
           "expr": "sparkplug_ssd_prefix_cache_writes_disabled{instance=\"$instance\"}",
           "legendFormat": "saving is off"
+        }
+      ]
+    },
+    {
+      "id": 45,
+      "type": "timeseries",
+      "title": "Why requests end badly, per hour",
+      "description": "Some of the failed, rejected and cancelled ones: answers whose logits were not numbers, requests that the machine had no memory for, and streams broken off because the client did not read them for --client-timeout.",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 86},
+      "datasource": {"type": "prometheus", "uid": "${datasource}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "color": {"mode": "fixed", "fixedColor": "#338ced"},
+          "custom": {
+            "drawStyle": "line",
+            "lineInterpolation": "linear",
+            "lineWidth": 2,
+            "fillOpacity": 0,
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {"mode": "none", "group": "A"}
+          },
+          "min": 0
+        },
+        "overrides": [
+          {
+            "matcher": {"id": "byName", "options": "not numbers"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#dc3c3d"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "no memory"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#9887ef"}}]
+          },
+          {
+            "matcher": {"id": "byName", "options": "not read"},
+            "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#d28e05"}}]
+          }
+        ]
+      },
+      "options": {
+        "legend": {"showLegend": true, "displayMode": "table", "placement": "bottom", "calcs": ["lastNotNull", "max"]},
+        "tooltip": {"mode": "multi", "sort": "none"}
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "increase(sparkplug_numeric_faults_total{instance=\"$instance\"}[1h])",
+          "legendFormat": "not numbers"
+        },
+        {
+          "refId": "B",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "increase(sparkplug_memory_refused_total{instance=\"$instance\"}[1h])",
+          "legendFormat": "no memory"
+        },
+        {
+          "refId": "C",
+          "datasource": {"type": "prometheus", "uid": "${datasource}"},
+          "expr": "increase(sparkplug_streams_stalled_total{instance=\"$instance\"}[1h])",
+          "legendFormat": "not read"
         }
       ]
     }

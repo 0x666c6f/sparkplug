@@ -1,0 +1,92 @@
+# What the alerts do as time passes: promtool test rules tests/sparkplug.rules.test.yml
+# test_observability.py runs this where there is a promtool. Each case looks at all alerts that fire, so one that should
+# not is noticed as well.
+rule_files:
+  - ../deploy/observability/prometheus/sparkplug.rules.yml
+evaluation_interval: 1m
+tests:
+  - name: a server that is well
+    interval: 15s
+    input_series:
+      - {series: 'up{job="sparkplug",instance="a"}', values: '1x480'}
+      - {series: 'sparkplug_engine_state{job="sparkplug",instance="a",state="failed"}', values: '0x480'}
+      - {series: 'sparkplug_active_requests{job="sparkplug",instance="a"}', values: '4x480'}
+      - {series: 'sparkplug_telemetry_enabled{job="sparkplug",instance="a"}', values: '1x480'}
+      - {series: 'sparkplug_telemetry_spans_total{job="sparkplug",instance="a"}', values: '0+400x480'}
+      - {series: 'sparkplug_queue_depth{job="sparkplug",instance="a"}', values: '0 2 1 0x477'}
+      - {series: 'sparkplug_requests_total{job="sparkplug",instance="a",outcome="completed"}', values: '0+3x480'}
+      - {series: 'sparkplug_requests_total{job="sparkplug",instance="a",outcome="cancelled"}', values: '0+1x480'}
+      - {series: 'sparkplug_requests_total{job="sparkplug",instance="a",outcome="rejected"}', values: '0x480'}
+      - {series: 'sparkplug_requests_total{job="sparkplug",instance="a",outcome="failed"}', values: '0x480'}
+      - {series: 'sparkplug_mtp_drafted_total{job="sparkplug",instance="a",position="0"}', values: '0+100x480'}
+      - {series: 'sparkplug_mtp_accepted_total{job="sparkplug",instance="a",position="0"}', values: '0+65x480'}
+      - {series: 'sparkplug_unified_memory_bytes{job="sparkplug",instance="a",kind="available"}', values: '60e9x480'}
+      - {series: 'sparkplug_unified_memory_bytes{job="sparkplug",instance="a",kind="total"}', values: '128e9x480'}
+      - {series: 'sparkplug_process_memory_bytes{job="sparkplug",instance="a",kind="anonymous"}', values: '2e9x480'}
+      - {series: 'sparkplug_self_check_prompts{job="sparkplug",instance="a"}', values: '6x480'}
+      - {series: 'sparkplug_self_check_last_pass_timestamp_seconds{job="sparkplug",instance="a"}', values: '0x240 3600x240'}
+      - {series: 'sparkplug_head_audit_disagreements_total{job="sparkplug",instance="a"}', values: '0x480'}
+      - {series: 'sparkplug_ssd_prefix_cache_writes_disabled{job="sparkplug",instance="a"}', values: '0x480'}
+      - {series: 'sparkplug_ssd_prefix_cache_txns_refused_total{job="sparkplug",instance="a"}', values: '0x480'}
+      - {series: 'sparkplug_telemetry_records_dropped_total{job="sparkplug",instance="a"}', values: '0x480'}
+      - {series: 'sparkplug_trace_export_spans_total{job="sparkplug",instance="a",result="dropped"}', values: '0x480'}
+    promql_expr_test:
+      - {eval_time: 5m, expr: 'ALERTS{alertstate="firing"}', exp_samples: []}
+      - {eval_time: 1h, expr: 'ALERTS{alertstate="firing"}', exp_samples: []}
+      - {eval_time: 2h, expr: 'ALERTS{alertstate="firing"}', exp_samples: []}
+
+  - name: a queue that is never empty, on a server that comes up into it, and one that is empty once
+    interval: 15s
+    input_series:
+      - {series: 'sparkplug_queue_depth{job="sparkplug",instance="a"}', values: '3x80'}
+      - {series: 'sparkplug_queue_depth{job="sparkplug",instance="b"}', values: '3x20 0 3x60'}
+    promql_expr_test:
+      - {eval_time: 9m, expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})', exp_samples: []}
+      - eval_time: 11m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugBacklog",instance="a"}', value: 1}]
+
+  # `le` as Prometheus 3 stores it. A gap beyond the last bucket: 10 in 100 on a, 1 in 100 on b; c is idle.
+  - name: streams that stall
+    interval: 15s
+    input_series:
+      - {series: 'sparkplug_itl_seconds_bucket{job="sparkplug",instance="a",le="0.5"}', values: '0+80x200'}
+      - {series: 'sparkplug_itl_seconds_bucket{job="sparkplug",instance="a",le="1.0"}', values: '0+90x200'}
+      - {series: 'sparkplug_itl_seconds_bucket{job="sparkplug",instance="a",le="+Inf"}', values: '0+100x200'}
+      - {series: 'sparkplug_itl_seconds_bucket{job="sparkplug",instance="b",le="0.5"}', values: '0+80x200'}
+      - {series: 'sparkplug_itl_seconds_bucket{job="sparkplug",instance="b",le="1.0"}', values: '0+99x200'}
+      - {series: 'sparkplug_itl_seconds_bucket{job="sparkplug",instance="b",le="+Inf"}', values: '0+100x200'}
+      - {series: 'sparkplug_itl_seconds_bucket{job="sparkplug",instance="c",le="0.5"}', values: '7x200'}
+      - {series: 'sparkplug_itl_seconds_bucket{job="sparkplug",instance="c",le="1.0"}', values: '7x200'}
+      - {series: 'sparkplug_itl_seconds_bucket{job="sparkplug",instance="c",le="+Inf"}', values: '7x200'}
+    promql_expr_test:
+      - {eval_time: 10m, expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})', exp_samples: []}
+      - eval_time: 20m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugStreamsStall",instance="a"}', value: 1}]
+
+  - name: one request that fails, and is forgotten after a quarter of an hour
+    interval: 15s
+    input_series:
+      - {series: 'sparkplug_requests_total{job="sparkplug",instance="a",outcome="failed"}', values: '0x20 1x100'}
+      - {series: 'sparkplug_requests_total{job="sparkplug",instance="a",outcome="cancelled"}', values: '0+1x120'}
+    promql_expr_test:
+      - {eval_time: 4m, expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})', exp_samples: []}
+      - eval_time: 6m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugRequestsFailed",instance="a"}', value: 1}]
+      - {eval_time: 25m, expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})', exp_samples: []}
+
+  # The server is away for four minutes each time. The second expression counts the marks of the dashboard: one a restart.
+  - name: two restarts
+    interval: 15s
+    input_series:
+      - {series: 'sparkplug_telemetry_spans_total{job="sparkplug",instance="a"}', values: '10+5x40 _x16 3+5x40 _x16 3+5x40'}
+    promql_expr_test:
+      - {eval_time: 20m, expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})', exp_samples: []}
+      - eval_time: 35m
+        expr: 'count by (alertname, instance) (ALERTS{alertstate="firing"})'
+        exp_samples: [{labels: '{alertname="SparkplugRestarts",instance="a"}', value: 1}]
+      - eval_time: 40m
+        expr: 'count_over_time((resets(sparkplug_telemetry_spans_total{instance="a"}[10m]) - resets(sparkplug_telemetry_spans_total{instance="a"}[10m] offset 1m) > 0)[40m:1m])'
+        exp_samples: [{labels: '{instance="a",job="sparkplug"}', value: 2}]

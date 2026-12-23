@@ -42,7 +42,7 @@ HTTP with JSON). A request that carries a `traceparent` header joins its caller'
   once it is accepted more often than `tokens per step × streams × 1.913 ms ÷ step time`. At 2.1 tokens per step
   that is 0.22 with 1 stream, 0.45 with 4 and 0.55 with 8.
 - **Live and final counts.** `sparkplug_generation_tokens_total` takes a request's tokens when it ends. The panel
-  "Tokens per second" adds up steps and accepted drafts instead, which move with every step.
+  "Tokens per second" reads `sparkplug_decode_tokens_total` instead, which moves with every step.
 - **Quantiles are estimates** from buckets. Between 5 and 150 ms no step bucket is wider than a tenth of its lower
   bound. The mean is exact, and `SparkplugStepSlower` uses it.
 
@@ -55,10 +55,11 @@ Critical: nobody is served. Warning: clients notice. Info: worth a look.
 | `SparkplugDown` | critical | `systemctl status sparkplug`, then its journal. The exit codes are in [OPS_DEPLOY.md](../../docs/OPS_DEPLOY.md). |
 | `SparkplugEngineFailed` | critical | Read the reason in the log. The server ends itself with exit code 9 and its supervisor starts it again; if the alert stays, restart it by hand. |
 | `SparkplugEngineStuck` | critical | Look for a hung device with `nvidia-smi` and `dmesg`, then restart. A server with `--stall-timeout` (120 s on a GPU) ends itself before this alert. |
-| `SparkplugRestarts` | warning | The journal has how each run ended. A signal 9 is the kernel's, for want of memory; exit code 9 is the server's own, and its last line says why. |
+| `SparkplugRestarts` | warning | The journal has how each run ended. A signal 9 is the kernel's, for want of memory; exit code 9 is the server's own, and its last line says why. A restart shows only if the server had something to do since the one before. |
 | `SparkplugRejecting` | warning | Fewer clients, more slots (`--max-concurrency`) or a longer queue (`--queue-capacity`). If `sparkplug_memory_refused_total` grows, the machine is short of memory. |
 | `SparkplugBacklog` | info | As above, before clients are turned away. |
-| `SparkplugStreamsStall` | warning | See "One prefill pass". Running streams wait for each pass of a long prompt; lower `--max-prefill-rows`. |
+| `SparkplugStreamsStall` | warning | See "One prefill pass". Running streams wait for each pass of a long prompt; lower `--interleaved-prefill-rows`. (`--max-prefill-rows` bounds the passes while nobody decodes.) |
+| `SparkplugRequestsFailed` | warning | Read the reason in the log. If `sparkplug_numeric_faults_total` grew and the self-check still passes, look for what these requests have in common ([OPS_DEPLOY.md](../../docs/OPS_DEPLOY.md) §6). |
 | `SparkplugStepSlower` | warning | Look at the shape it names in "Steps by shape". Longer contexts, other load on the machine and a lower clock come before a slower build. |
 | `SparkplugDraftsRejected` | warning | Try the same prompts with `x_mtp_k` 0 and 2. If the text is not to blame, the drafter is broken. |
 | `SparkplugLowMemory` | warning | Find what else uses the unified memory; `--max-context` and `--max-concurrency` set the KV space. |
@@ -66,7 +67,7 @@ Critical: nobody is served. Warning: clients notice. Info: worth a look.
 | `SparkplugSelfCheckOverdue` | warning | `curl -X POST` its `/selfcheck`. If the answer comes, the server was busy; if it does not, the engine hangs. |
 | `SparkplugNoKnownAnswers` | info | Record them once ([OPS_DEPLOY.md](../../docs/OPS_DEPLOY.md) §6). Without them a server that computes nonsense goes on. |
 | `SparkplugSsdCacheNotSaving` | info | Make room on the drive (16 GiB have to stay free) or raise `--ssd-cache-budget`: saving goes on by itself within 30 s. If `writes_disabled` is 1, a write failed or the start found no room at all, and it takes a restart. |
-| `SparkplugHeadScreenWrong` | warning | Serve with `--no-head-screen` and keep the prompt. Only a server with `--head-audit N` can notice. |
+| `SparkplugHeadScreenWrong` | warning | Serve with `--no-head-screen` and keep the prompt. The audit looks at every 128th screened step; `--head-audit N` changes that, and 0 turns it off, this alert with it. |
 | `SparkplugRecordsLost` | info | The disk of `--trace-out` or the trace exporter is too slow. Serving is not affected. |
 | `SparkplugTracesLost` | info | The collector's address and its own log. Serving is not affected. |
 
@@ -80,5 +81,10 @@ become the day before.
 label value that the dashboard or the rules name must be there, and every query must be one that can match. The test
 is a check of names and labels, not a Prometheus: it does not say whether a threshold is right. `cargo test -p
 sparkplug-cli --test deploy` looks for the same names on the page of `sparkplug serve`, which adds some of them.
+
+`python3 -B -m unittest discover -s tests` checks the same files without a build: the names against the source, the
+layout of the dashboard, the flags that the texts name. With `promtool` on the path it plays the alerts through as well.
+It refuses a query that picks a bucket by its bound, such as `le="1"`: Prometheus 3 stores that one as `le="1.0"`, and
+Prometheus 2 as it stands.
 
 Edit the dashboard in Grafana, export it with "Export for sharing externally" off, and replace the file.
