@@ -322,6 +322,40 @@ fn w25_experts_with_a_side_that_is_no_multiple_of_64_are_refused() {
     list(&[("/moe/expert_hidden_dim", json!(192)), ("/moe/expert_latent_dim", json!(128))], RecipeId::W25_INT4_MXFP8).unwrap();
 }
 
+/// The numbers of the Muse-Glimmer block and the norm epsilon of a drafter were held positive as the file writes
+/// them, in 64 bits. A kernel has them in FP32, where 1e-60 is 0 and 1e39 is infinite: the other epsilons were held
+/// to that already.
+#[test]
+fn a_number_of_muse_glimmer_or_of_its_drafter_that_is_none_in_fp32_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let ck = muse_packed::write_checkpoint(dir.path(), 7, muse_packed::Favourites::None, muse_packed::Form::Int4).unwrap();
+    let drafter = muse_packed::write_drafter(dir.path(), 7, muse_packed::Form::Int4).unwrap();
+    let mut o = options(&ck, RecipeId::PACKED_INT4);
+    o.drafter = Some(drafter.clone());
+    let cases = [
+        (ck.join("config.json"), "/text_config/post_norm_eps", "the post-norm epsilon is "),
+        (ck.join("config.json"), "/text_config/qk_scale_factor", "the query scale is "),
+        (ck.join("config.json"), "/text_config/output_multiplier", "the output multiplier is "),
+        (ck.join("config.json"), "/text_config/final_logit_softcapping", "the logit softcap is "),
+        (drafter.join("config.json"), "/rms_norm_eps", "a norm epsilon of "),
+    ];
+    for (file, at, says) in cases {
+        let good = read(&file);
+        dry_run(&o).unwrap_or_else(|e| panic!("{at}: {e}"));
+        for value in [json!(0), json!(-1e-5), json!(1e-60), json!(1e39), json!(1e300)] {
+            std::fs::write(&file, with(&good, &[(at, value.clone())]).to_string()).unwrap();
+            let m = refusal(&format!("{at} = {value}"), dry_run(&o));
+            assert!(m.contains(says), "{at} = {value}: {m}");
+        }
+        // The least and the most that FP32 has are numbers.
+        for value in [json!(1e-45), json!(3e38)] {
+            std::fs::write(&file, with(&good, &[(at, value.clone())]).to_string()).unwrap();
+            dry_run(&o).unwrap_or_else(|e| panic!("{at} = {value}: {e}"));
+        }
+        std::fs::write(&file, good.to_string()).unwrap();
+    }
+}
+
 /// The numbers that no tensor has for a side, which only the engine reads. An artifact with one of these converted and
 /// verified, and then did not start, or ran with a number of the engine's own instead.
 #[test]
