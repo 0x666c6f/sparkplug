@@ -1,4 +1,4 @@
-//! The decode benchmark, W25 v3 protocol: for each concurrency c (1, 4, 8) and temperature, one
+//! The decode benchmark, by the protocol of the baseline study (vLLM fork at commit f3884eb): for each concurrency c (1, 4, 8) and temperature, one
 //! discarded warm-up pass, then N warm passes (5, seeds 42–46). A pass sends c streaming chat
 //! completions at once — connected first, released together by a barrier — each asking for
 //! `max_tokens` 256 with `ignore_eos`, on the 5,633-token bench prompt that the warm-up pass has
@@ -126,7 +126,7 @@ pub struct DecodeConfig {
 }
 
 impl DecodeConfig {
-    /// The W25 v3 protocol: c1/c4/c8, temperature 0, 1 + 5 passes, seeds 42–46, 256 tokens, `ignore_eos`.
+    /// The protocol of the baseline study (vLLM fork at commit f3884eb): c1/c4/c8, temperature 0, 1 + 5 passes, seeds 42–46, 256 tokens, `ignore_eos`.
     pub fn protocol() -> DecodeConfig {
         DecodeConfig {
             concurrency: vec![1, 4, 8],
@@ -212,8 +212,10 @@ impl DecodeConfig {
     pub fn prompt_source(&self) -> String {
         match (&self.prompts, &self.prompt_text) {
             (PromptSet::Same, Some((_, source))) => source.clone(),
-            (PromptSet::Same, None) => format!("builtin: W25 v3 bench prompt (suite prompt {})", prompts::BENCH_PROMPT_INDEX),
-            (PromptSet::Suite, _) => "builtin: W25 v3 suite prompts, stream i sends prompt i".into(),
+            (PromptSet::Same, None) => {
+                format!("builtin: bench prompt of the baseline study, vLLM fork at commit f3884eb (suite prompt {})", prompts::BENCH_PROMPT_INDEX)
+            }
+            (PromptSet::Suite, _) => "builtin: suite prompts of the baseline study, vLLM fork at commit f3884eb; stream i sends prompt i".into(),
             (PromptSet::Kinds, _) => "builtin: five kinds of text, one setting for each".into(),
         }
     }
@@ -816,6 +818,16 @@ pub fn run(t: &Target, cfg: &DecodeConfig, log: &mut dyn FnMut(String)) -> Resul
         logged_pass(t, &alone, s, cfg.seeds[0], (1, 1), false, log)?;
     }
     let mut settings = cfg.settings();
+    // `_suite` names a prompt of its own for each stream. Beyond the last suite prompt the first ones are sent again.
+    for s in settings.iter().filter(|s| cfg.prompts == PromptSet::Suite && s.prompts.len() > prompts::SUITE_PROMPTS) {
+        log(format!(
+            "{}: {} streams on {} suite prompts: some of them share one, and with it its tokens. This is not the rate of {} texts",
+            s.key,
+            s.prompts.len(),
+            prompts::SUITE_PROMPTS,
+            s.prompts.len()
+        ));
+    }
     interleaved(t, cfg, &mut settings, log)?;
     Ok(Sweep { solo, settings, again: vec![] })
 }

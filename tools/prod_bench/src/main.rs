@@ -47,7 +47,7 @@ fn at_least_1<T: TryFrom<u64>>() -> RangedU64ValueParser<T> {
 #[command(
     name = "prod-bench",
     version = concat!(env!("CARGO_PKG_VERSION"), " (git ", env!("PROD_BENCH_GIT_SHA"), ")"),
-    about = "Apples-to-apples benchmark and quality gates for OpenAI-compatible servers (sparkplug serve, vLLM), W25 v3 protocol"
+    about = "Apples-to-apples benchmark and quality gates for OpenAI-compatible servers (sparkplug serve, vLLM), by the protocol of the baseline study (vLLM fork at commit f3884eb)"
 )]
 struct Cli {
     #[command(subcommand)]
