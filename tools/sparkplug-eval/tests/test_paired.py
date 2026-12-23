@@ -689,6 +689,14 @@ class PlanTest(PairedTest):
         self.assertEqual([*self.planned("--profile", "qwen4")], ["served", "cold", "alone", "all"])
         self.assertEqual(self.planned("--compare", "none", "--gsm8k", "test.jsonl")["all"][0], "1,740")
 
+    def test_a_plan_for_one_stream_leaves_out_the_arm_that_a_run_skips(self):
+        """It counted `alone`, 1,440 requests of 6,000: a run with --streams 1 skips that arm, "--streams is 1"."""
+        alone = self.planned("--streams", 1)
+        self.assertEqual({arm: row[0] for arm, row in alone.items()}, {
+            "served": "1,440", "held": "960", "k0": "1,440", "cold": "720", "all": "4,560",
+        })
+        self.assertIn("alone", self.planned("--streams", 2))
+
     def test_what_a_run_is_like_unless_told_otherwise(self):
         usual = paired.arguments([])
         self.assertEqual((usual.items, usual.streams, usual.sampling, usual.must_see), (240, 8, "greedy", 5.0))

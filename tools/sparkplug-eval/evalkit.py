@@ -434,7 +434,7 @@ class SseStream:
             if resp.status != 200 or not kind.startswith("text/event-stream"):
                 self.reply = Reply(resp.status, self.headers, resp.read(), time.perf_counter() - self.sent)
                 return
-            silent_since = time.perf_counter()
+            silent_since = self.sent  # the headers of a reply are no event
             while data := self._read(resp, silent_since):
                 at = time.perf_counter()
                 for event in self.parser.feed(data):

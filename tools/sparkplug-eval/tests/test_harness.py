@@ -495,13 +495,15 @@ class PacedReply:
 
     status = 200
 
-    def __init__(self, timeout: float, pieces):
+    def __init__(self, timeout: float, pieces, head: float = 0.0):
         self.sock = self
         self.timeout = timeout
         self.pieces = iter(pieces)
         self.now = 0.0
+        self.head = head
 
     def getresponse(self) -> "PacedReply":
+        self.now += self.head  # the status line and the headers take so long to come
         return self
 
     def getheaders(self) -> list[tuple[str, str]]:
@@ -531,10 +533,10 @@ class SilenceTest(unittest.TestCase):
     DONE = b"data: [DONE]\n\n"
     KEEP_ALIVE = b": keep-alive\n\n"
 
-    def watch(self, *pieces: tuple[float, bytes]) -> tuple[kit.ChatStream, float]:
+    def watch(self, *pieces: tuple[float, bytes], head: float = 0.0) -> tuple[kit.ChatStream, float]:
         """A stream as a client saw it that allows 900 s of silence, and when it had seen enough."""
         client = kit.Client("http://server", timeout=900)
-        reply = PacedReply(client.timeout, pieces)
+        reply = PacedReply(client.timeout, pieces, head)
         with (mock.patch.object(client, "connect", return_value=reply),
               mock.patch.object(time, "perf_counter", lambda: reply.now)):
             return kit.stream_chat(client, {}), reply.now
@@ -552,6 +554,15 @@ class SilenceTest(unittest.TestCase):
             with self.subTest(what):
                 stream, now = self.watch(*pieces)
                 self.assertEqual((stream.error, now), (f"POST http://server:80{kit.CHAT}: {silence}", seconds))
+
+    def test_the_headers_of_a_reply_are_no_event(self):
+        """The silence was counted from the headers on: a request whose headers came after 600 s could stay without an
+        event for 1,500 s, where 900 are allowed."""
+        silence = "no answer within the timeout: no event for 900 s, keep-alive comments aside"
+        stream, now = self.watch(*[(15, self.KEEP_ALIVE)] * 1000, head=600)
+        self.assertEqual((stream.error, now), (f"POST http://server:80{kit.CHAT}: {silence}", 900))
+        stream, now = self.watch((299, self.TEXT), (899, self.DONE), head=600)
+        self.assertEqual((stream.error, stream.ttft_ms, now), (None, 899_000, 1798), "an event in time, and the next one")
 
     def test_it_can_be_over_before_the_client_asks_for_more(self):
         with RawServer(sse("x"), hold=True) as server, kit.Client(server.url, timeout=0.2).stream("/x", {}) as stream:
@@ -1141,6 +1152,20 @@ class ProbeVerdictTest(unittest.TestCase):
                   mock.patch.object(kit.Target, "health", lambda _self: next(health))):
                 self.assertEqual(probe.wait_idle(target) is not None, idle, replies)
 
+    def test_rest_that_is_heard_of_too_late_is_not_rest_in_time(self):
+        """The time was looked at before /healthz was asked, not after: an answer that took longer than all the time
+        there is counted as rest, and `aborts` passed with "slots still taken 15 s later" untold."""
+        target = kit.Target(kit.Client("http://127.0.0.1:9"), {"id": "m"})
+
+        def late(_self):
+            time.sleep(0.4)
+            return {"active": 0, "queue_depth": 0}
+
+        with mock.patch.object(probe, "DRAIN_TIMEOUT", 0.2), mock.patch.object(kit.Target, "health", late):
+            self.assertIsNone(probe.wait_idle(target))
+        with mock.patch.object(probe, "DRAIN_TIMEOUT", 5), mock.patch.object(kit.Target, "health", late):
+            self.assertAlmostEqual(probe.wait_idle(target), 0.4, delta=0.3)
+
     def test_a_server_that_goes_silent_when_clients_hang_up_has_not_come_to_rest(self):
         fine, left, hung_up = finished(), kit.ChatStream(status=200, left=True), []
 
@@ -1341,6 +1366,7 @@ CAUGHT = {
     "response_event_name": "responses.stream",
     "response_done_marker": "responses.stream",
     "response_text_differs": "responses.stream",
+    "response_pieces_differ": "responses.stream",
     "response_says_completed": "responses.incomplete",
     "response_no_text": "responses.sync",
     "silent": "chat.stream responses.sync",

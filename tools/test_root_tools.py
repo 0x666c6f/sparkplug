@@ -1008,6 +1008,23 @@ class Roofline(Files):
                 passed = not old
                 self.assertEqual((p.returncode == 0, "passed" in p.stdout), (passed, passed), (what, options, p.stderr))
 
+    def test_the_tp2_figures_say_which_adr_009_they_follow(self):
+        """The file said that it reproduces what ADR-009 publishes: 12.18 ms and 175.9 tok/s are those of its first
+        version, and the revised one has 12.31 ms and 174.1 tok/s, which follow from its own bytes and waits."""
+        self.assertIn("ADR-009 as first written", roofline.__doc__)
+        self.assertIn("12.31 ms and 174.1 tok/s", roofline.__doc__)
+        k2 = roofline.Cfg()
+        self.assertAlmostEqual(roofline.tp2_step_s(k2) * 1e3, 12.18, delta=0.006)
+        self.assertAlmostEqual(roofline.A2 / roofline.tp2_step_s(k2), 175.9, delta=0.06)
+        revised = roofline.ADR009_REVISED_RANK_BYTES / roofline.PRACTICAL + roofline.launches(k2) * roofline.LAUNCH_S + roofline.ADR009_REVISED_WAIT_S
+        self.assertAlmostEqual(revised * 1e3, 12.31, delta=0.006)
+        self.assertAlmostEqual(roofline.A2 / revised, 174.1, delta=0.06)
+        source = Path(roofline.__file__).read_text(encoding="utf-8")
+        copy = self.root / "roofline.py"
+        copy.write_text(source.replace("2181.6e6, 1.30e-3", "2181.6e6, 1.40e-3", 1), encoding="utf-8")
+        p = subprocess.run([sys.executable, "-IB", str(copy), "--check"], capture_output=True, text=True)
+        self.assertEqual((p.returncode == 0, "passed" in p.stdout), (False, False), p.stderr)
+
     def test_a_block_that_fits_in_the_time_takes_that_time(self):
         """Of one more MB of a block, each of two ranks streams half: but of what both read, all. The column said 110.0 MB
         for K = 2 under TP = 2, which would take 312 µs."""
