@@ -9,6 +9,7 @@ mod cpu_affinity;
 mod doctor;
 mod export_taps;
 mod fail;
+mod files;
 mod interactive;
 mod memory;
 mod model;

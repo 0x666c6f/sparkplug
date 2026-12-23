@@ -143,6 +143,10 @@ fn bench_compare_prints_deltas_and_names_what_differs() {
     assert_eq!(r["compare"]["against"].as_str(), Some(s(&first)));
     let d = &r["compare"]["deltas"]["decode.warm.decode_tok_s"];
     assert!((d["now"].as_f64().unwrap() - d["saved"].as_f64().unwrap() - d["delta"].as_f64().unwrap()).abs() < 1e-9, "{d}");
+    // The next report may take the place of the one it is held against.
+    let o = bench(&f.artifact, "decode", &["--max-tokens", "5", "--passes", "1", "--report", s(&second), "--compare", s(&second)]);
+    assert!(code(&o) == 0 && stdout(&o).contains("differs: config.max_tokens: 4 → 5"), "{}\n{}", stdout(&o), stderr(&o));
+    assert_eq!(json(&second)["config"]["max_tokens"], 5);
     // Another suite is another measurement.
     let o = bench(&f.artifact, "prefill", &["--prefill-tokens", "64", "--passes", "1", "--compare", s(&first)]);
     assert_eq!(code(&o), 0, "{}", stderr(&o));
@@ -616,6 +620,105 @@ fn bench_over_http_records_the_k_a_sparkplug_server_drafted_at() {
         r["k"].clone()
     };
     assert_eq!((silent("fixed"), silent("auto")), (2.into(), "auto".into()));
+}
+
+/// A mistyped `--report` would else be found when the soak is over, and its results with it.
+#[test]
+fn bench_says_what_is_wrong_with_its_files_before_it_measures() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
+    let (old, other, new, nowhere) = (at("old.json"), at("other.json"), at("new.json"), at("no/such.json"));
+    std::fs::write(&old, "{\"suite\": \"decode\"}").unwrap();
+    std::fs::write(&other, "{}").unwrap();
+    let stub = Stub::start(Options::default());
+    for (flags, exit, says) in [
+        (["--report", &nowhere, "--report-md", &new], 6, format!("sparkplug: --report {nowhere}: No such file or directory")),
+        (["--report", &new, "--report-md", s(dir.path())], 6, format!("sparkplug: --report-md {}: Is a directory", s(dir.path()))),
+        (["--report", &new, "--report-md", &new], 2, format!("sparkplug: --report-md {new}: this is also --report, and would overwrite it")),
+        (["--report", &old, "--compare", &nowhere], 6, format!("sparkplug: --compare {nowhere}: No such file or directory")),
+        (["--report", &old, "--compare", &other], 2, format!("sparkplug: --compare {other}: not a bench report: it names no suite")),
+        (["--report", &old, "--temperature", "nan"], 2, "the temperature is a finite number, 0 or more".into()),
+        (["--report", &old, "--duration", "0"], 2, "invalid value '0' for '--duration <SECS>'".into()),
+    ] {
+        // Neither the server that would answer is asked, nor the artifact looked for that is not there.
+        for o in [bench_url(&stub.url, "all", &flags), bench(Path::new("/no/such.splug"), "all", &flags)] {
+            assert!(code(&o) == exit && stderr(&o).contains(&says) && stdout(&o).is_empty(), "{flags:?}: {}\n{}", stdout(&o), stderr(&o));
+        }
+    }
+    assert_eq!((stub.completions(), std::fs::read_to_string(&old).unwrap().as_str()), (0, "{\"suite\": \"decode\"}"));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2, "and none is made");
+}
+
+/// The exit code is that of the suite that failed. What was measured before it is in the reports, which say that the
+/// run is not whole.
+#[test]
+fn bench_keeps_what_was_measured_before_a_suite_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (report, md) = (dir.path().join("all.json"), dir.path().join("all.md"));
+    let small = ["--max-tokens", "4", "--passes", "1", "--prefill-tokens", "64", "--report", s(&report), "--report-md", s(&md)];
+    let suites = |r: &Value| r["suites"].as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    // `serve` has no such flag, which only cold-start finds out.
+    let flags = [&small[..], &["--no-cold-disk", "--serve-arg=--no-such-flag", "--gate"]].concat();
+    let o = bench(&fixture().artifact, "all", &flags);
+    assert_eq!(code(&o), 2, "{}\n{}", stdout(&o), stderr(&o));
+    let err = stderr(&o);
+    assert!(err.contains("sparkplug: cold-start: the server exited with Some(2) before it was ready: "), "{err}");
+    assert!(err.contains(&format!("\nmeasured before that, and in {} and {}: decode, decode-t0.6, prefill\n", s(&report), s(&md))), "{err}");
+    let r = json(&report);
+    assert_eq!((suites(&r), r["verdict"].as_str()), (["decode", "decode-t0.6", "prefill"].map(String::from).to_vec(), Some("not_judged")));
+    assert!(r["metrics"]["prefill.64.ttft_median_s"].is_number(), "{}", r["metrics"]);
+    assert_eq!(r["incomplete"]["exit_code"], 2);
+    assert!(r["incomplete"]["why"].as_str().unwrap().starts_with("cold-start: the server exited with Some(2)"), "{}", r["incomplete"]);
+    let text = std::fs::read_to_string(&md).unwrap();
+    assert!(text.contains("\n| incomplete | cold-start: the server exited with Some(2)") && text.contains("## Suite `prefill`"), "{text}");
+    // Nothing was measured: the reports that are there stay.
+    let o = bench(Path::new("/no/such.splug"), "all", &flags);
+    assert!(code(&o) == 6 && !stderr(&o).contains("measured before that"), "{}", stderr(&o));
+    assert_eq!((json(&report), std::fs::read_to_string(&md).unwrap()), (r.clone(), text));
+
+    // One suite over several K: a server that answers the cold and the warm pass of the first, and then no more.
+    let over_k = |extra: &[&str]| {
+        let stub = Stub::start(Options { fault: Fault::BrokenAfter(2), ..Options::default() });
+        let o = bench_over_k("0,1,2", &[&["--url", &stub.url, "--suite", "decode"], &small[..], extra].concat());
+        assert!(stderr(&o).contains("sparkplug: K = 1: bench pass 0: "), "{}", stderr(&o));
+        (code(&o) as i64, stderr(&o), json(&report))
+    };
+    // What such a run is held against stays.
+    let (exit, err, kept) = over_k(&["--compare", s(&report)]);
+    assert_eq!(kept, r, "{err}");
+    assert!(err.contains(&format!("\n--report {}: this is also --compare, and a run that ended early does not replace it\n", s(&report))), "{err}");
+    let (again, err, r) = over_k(&[]);
+    assert_eq!((again, r["incomplete"]["exit_code"].as_i64(), suites(&r)), (exit, Some(exit), vec!["decode-k0".to_string()]), "{err}");
+}
+
+/// A full disk shows when something is written to it. It costs the run its exit code, and of the rest nothing.
+#[test]
+fn bench_loses_no_more_than_what_there_was_no_room_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let (report, md) = (dir.path().join("r.json"), dir.path().join("r.md"));
+    let full = "No space left on device (os error 28)";
+    let artifact = &fixture().artifact;
+    let short = ["--max-tokens", "4", "--passes", "1", "--prefill-tokens", "64", "--prompt", "One two", "--duration", "1"];
+    // The trace, of every suite that writes one.
+    for suite in ["decode", "prefill", "exactness", "soak"] {
+        let o = bench(artifact, suite, &[&short[..], &["--trace-out", "/dev/full", "--report", s(&report)]].concat());
+        assert!(code(&o) == 6 && stderr(&o).ends_with(&format!("sparkplug: --trace-out: {full}\n")), "{suite}: {}\n{}", stdout(&o), stderr(&o));
+        let r = json(&report);
+        assert!(r["suite"] == suite && r.get("incomplete").is_none() && !r["metrics"].as_object().unwrap().is_empty(), "{r}");
+        std::fs::remove_file(&report).unwrap();
+    }
+    // One report of two. The verdict of the gates is said too, and has the exit code.
+    let o = bench(artifact, "decode", &[&short[..], &["--report", "/dev/full", "--report-md", s(&md), "--gate"]].concat());
+    let err = stderr(&o);
+    assert!(code(&o) == 4 && err.contains("judged on the CUDA backend only") && err.ends_with(&format!("\n--report /dev/full: {full}\n")), "{err}");
+    assert!(std::fs::read_to_string(&md).unwrap().contains("## Suite `decode`"));
+    // The text: with a report the run goes on, and without one nobody would see what it measures.
+    for flags in [&["--report", s(&report)][..], &[]] {
+        let stdout = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+        let o = bin().args(["bench", s(artifact), "--suite", "decode"]).args(SMALL).args(short).args(flags).stdout(stdout).output().unwrap();
+        assert!(code(&o) == 6 && stderr(&o).ends_with(&format!("sparkplug: stdout: {full}\n")), "{flags:?}: {}", stderr(&o));
+    }
+    assert_eq!(json(&report)["passes"].as_array().unwrap().len(), 2);
 }
 
 #[test]

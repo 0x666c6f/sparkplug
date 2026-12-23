@@ -12,6 +12,9 @@
 //!
 //! `--gate` exits 0 only when at least one gate was judged and all of them passed. A run no gate
 //! applies to, or one that left the protocol of its gate, establishes nothing and exits 8.
+//!
+//! What was measured is kept whatever fails after it. Where several things did, the exit code is that of
+//! the gravest: a suite, then a gate, then a file that could not be written ([`outputs`]).
 mod coldstart;
 mod decode;
 #[cfg(feature = "cuda")]
@@ -19,6 +22,7 @@ mod device;
 mod exactness;
 pub mod http;
 pub mod k;
+mod outputs;
 mod prefill;
 #[cfg(test)]
 mod remote_tests;
@@ -36,8 +40,9 @@ use sparkplug_core::cpu_affinity::CpuAffinity;
 
 use crate::cli::{BenchArgs, EngineArgs, PrecaptureArg, Suite};
 use crate::cpu_affinity;
-use crate::fail::{Fail, Result, DEVICE_UNSUPPORTED, GATE_FAILED, IO, OK, UNCLASSIFIED, USAGE};
+use crate::fail::{say, Fail, Result, DEVICE_UNSUPPORTED, GATE_FAILED, OK, UNCLASSIFIED, USAGE};
 use k::K;
+use outputs::Results;
 use report::{GateOutcome, Section};
 use target::Remote;
 
@@ -174,7 +179,7 @@ fn device_suite(a: BenchArgs) -> Result<u8> {
 fn gate_exit(sections: &[Section]) -> Result<u8> {
     match report::gate_outcome(sections) {
         GateOutcome::Passed(n) => {
-            eprintln!("bench --gate: {n} gate(s) judged, all passed");
+            say(format_args!("bench --gate: {n} gate(s) judged, all passed"));
             Ok(OK)
         }
         GateOutcome::NoGates => Err(Fail::new(GATE_FAILED, "bench --gate: no gate applies to what was run, so none was judged")),
@@ -205,9 +210,9 @@ fn check_axis(a: &BenchArgs, axis: &[K]) -> Result<()> {
 /// The decode suite once for each K of the axis, or once at the target's own K. In process each K gets
 /// an engine of its own, which makes its section what `--mtp-k` alone would give; a server is asked for
 /// it in every request.
-fn decode_over(a: &mut BenchArgs, axis: &[K], temperature: f32, name: &str, emit: &mut dyn FnMut(Section)) -> Result<()> {
+fn decode_over(a: &mut BenchArgs, axis: &[K], temperature: f32, name: &str, results: &mut Results) -> Result<()> {
     if axis.is_empty() {
-        emit(decode::run(a, None, temperature, name)?);
+        results.add(decode::run(a, None, temperature, name)?)?;
     }
     let (own, gated, mut side_by_side) = (a.engine.clone(), k::gated_of(axis), vec![]);
     for k in axis {
@@ -216,7 +221,7 @@ fn decode_over(a: &mut BenchArgs, axis: &[K], temperature: f32, name: &str, emit
             a.engine.mtp_k = own.mtp_k;
             k.configure(&mut a.engine)?;
         }
-        let mut s = decode::run(a, Some(*k), temperature, &format!("{name}-k{k}"))?;
+        let mut s = decode::run(a, Some(*k), temperature, &format!("{name}-k{k}")).map_err(during(&format!("K = {k}")))?;
         // One K carries the gate, the one its users get. The others are there to be held against it, and
         // would leave every `--gate` open: no run follows the protocols of K = 0 and of K = 2 at once.
         if let Some(gated) = gated.filter(|g| g != k && !s.gates.is_empty()) {
@@ -225,11 +230,11 @@ fn decode_over(a: &mut BenchArgs, axis: &[K], temperature: f32, name: &str, emit
         }
         let rate = |of: &str| s.metrics.iter().find(|(name, _)| name.ends_with(of)).map_or("—".into(), |(_, v)| format!("{v:.1}"));
         side_by_side.push(format!("K = {k}: {} ({} decode)", rate("warm.tok_s_incl_ttft"), rate("warm.decode_tok_s")));
-        emit(s);
+        results.add(s)?;
         a.engine.trace_out = None;
     }
     if !side_by_side.is_empty() {
-        println!("suite {name} over K, warm tok/s incl. TTFT: {}\n", side_by_side.join(" · "));
+        results.print(&format!("suite {name} over K, warm tok/s incl. TTFT: {}\n", side_by_side.join(" · ")))?;
     }
     // One trace file holds one engine's run: the first.
     a.engine = EngineArgs { trace_out: None, ..own };
@@ -245,6 +250,52 @@ fn exactness_of_all(a: &mut BenchArgs) -> Result<Section> {
     s
 }
 
+/// Says of a failure which part of the run it ended.
+fn during(part: &str) -> impl FnOnce(Fail) -> Fail + '_ {
+    move |f| Fail::new(f.code, format!("{part}: {}", f.message))
+}
+
+/// Runs what `--suite` asks for. When a suite fails, those before it are in `results`.
+fn suites(a: &mut BenchArgs, axis: &[K], results: &mut Results) -> Result<()> {
+    let temperature = a.temperature;
+    match a.suite {
+        Suite::Decode => decode_over(a, axis, temperature, "decode", results),
+        Suite::Prefill => results.add(prefill::run(a)?),
+        Suite::ColdStart => results.add(coldstart::run(a)?),
+        Suite::Soak => results.add(soak::run(a)?),
+        Suite::Exactness if a.url.is_some() => Err(Fail::usage("bench --suite exactness is local only: it compares K = 0 and K = 2 on one engine")),
+        Suite::Exactness => results.add(exactness::run(a)?),
+        _ => {
+            decode_over(a, axis, temperature, "decode", results).map_err(during("decode"))?;
+            if (temperature - 0.6).abs() > 1e-6 {
+                decode_over(a, axis, 0.6, "decode-t0.6", results).map_err(during("decode-t0.6"))?;
+            }
+            results.add(prefill::run(a).map_err(during("prefill"))?)?;
+            if a.url.is_none() {
+                results.add(coldstart::run(a).map_err(during("cold-start"))?)?;
+                results.add(exactness_of_all(a).map_err(during("exactness"))?)?;
+            }
+            results.add(soak::run(a).map_err(during("soak"))?)?;
+            results.print(&format!(
+                "suite all ran decode (temperature {} and 0.6), prefill, {}soak; kernels, parity and residency profile, shadow or reload the device and are run on their own{}\n",
+                a.temperature,
+                if a.url.is_none() { "cold-start, exactness, " } else { "" },
+                if a.url.is_none() { "" } else { ", and cold-start and exactness need the artifact" }
+            ))
+        }
+    }
+}
+
+/// The end of a run in which more than one thing may have failed, the gravest first: every failure is said, and the
+/// exit code is that of the first.
+fn conclude(failures: impl IntoIterator<Item = Fail>) -> Result<u8> {
+    let failures: Vec<Fail> = failures.into_iter().collect();
+    match failures.first() {
+        Some(first) => Err(Fail::new(first.code, failures.iter().map(|f| f.message.as_str()).collect::<Vec<_>>().join("\n"))),
+        None => Ok(OK),
+    }
+}
+
 pub fn run(mut a: BenchArgs) -> Result<u8> {
     if a.seeds.is_empty() {
         return Err(Fail::new(USAGE, "--seeds needs at least one seed"));
@@ -255,80 +306,31 @@ pub fn run(mut a: BenchArgs) -> Result<u8> {
             format!("--ref-dir {}: model parity against reference logits is owed (CUDA_KERNELS.md §6.2); `--suite parity` runs the kernel half", dir.display()),
         ));
     }
-    if matches!(a.suite, Suite::Kernels | Suite::Parity | Suite::Residency) {
-        if a.url.is_some() {
-            return Err(Fail::new(USAGE, format!("bench --suite {} is local only: it measures the device, not a server", name_of(&a.suite))));
-        }
+    let of_the_device = matches!(a.suite, Suite::Kernels | Suite::Parity | Suite::Residency);
+    if of_the_device && a.url.is_some() {
+        return Err(Fail::new(USAGE, format!("bench --suite {} is local only: it measures the device, not a server", name_of(&a.suite))));
+    }
+    let saved = outputs::check(&a)?;
+    if of_the_device {
         return device_suite(a);
     }
     let axis = k::axis(&a.k)?;
     check_axis(&a, &axis)?;
     let started = report::Started::now();
     let config = config(&a, &axis);
-    let mut sections: Vec<Section> = vec![];
-    let mut emit = |s: Section| {
-        println!("{}", s.text());
-        sections.push(s);
-    };
-    let temperature = a.temperature;
-    match a.suite {
-        Suite::Decode => decode_over(&mut a, &axis, temperature, "decode", &mut emit)?,
-        Suite::Prefill => emit(prefill::run(&a)?),
-        Suite::ColdStart => emit(coldstart::run(&a)?),
-        Suite::Soak => emit(soak::run(&a)?),
-        Suite::Exactness => {
-            if a.url.is_some() {
-                return Err(Fail::new(USAGE, "bench --suite exactness is local only: it compares K = 0 and K = 2 on one engine"));
-            }
-            emit(exactness::run(&a)?)
-        }
-        _ => {
-            decode_over(&mut a, &axis, temperature, "decode", &mut emit)?;
-            if (temperature - 0.6).abs() > 1e-6 {
-                decode_over(&mut a, &axis, 0.6, "decode-t0.6", &mut emit)?;
-            }
-            emit(prefill::run(&a)?);
-            if a.url.is_none() {
-                emit(coldstart::run(&a)?);
-                emit(exactness_of_all(&mut a)?);
-            }
-            emit(soak::run(&a)?);
-            println!(
-                "suite all ran decode (temperature {} and 0.6), prefill, {}soak; kernels, parity and residency profile, shadow or reload the device and are run on their own{}\n",
-                a.temperature,
-                if a.url.is_none() { "cold-start, exactness, " } else { "" },
-                if a.url.is_none() { "" } else { ", and cold-start and exactness need the artifact" }
-            );
-        }
-    }
+    let mut stdout = std::io::stdout();
+    let mut results = Results::new(&a, &mut stdout);
+    let mut ended = suites(&mut a, &axis, &mut results);
     // The report names the CPUs of the host, and not what `--cpu-affinity` left this thread of them.
     cpu_affinity::give_back();
-    let run = report::Run { suite: &name_of(&a.suite), config, stamp: started.stamp() };
-    let mut json = report::build(&run, &sections);
-    let comparison = match &a.compare {
-        Some(path) => {
-            let text = std::fs::read_to_string(path).map_err(|e| Fail::new(IO, format!("--compare {}: {e}", path.display())))?;
-            let old: Value = serde_json::from_str(&text).map_err(|e| Fail::new(USAGE, format!("--compare {}: not a bench report: {e}", path.display())))?;
-            let c = report::compare(&old, &json, &path.display().to_string());
-            println!("{}", c.text());
-            json["compare"] = c.json.clone();
-            Some(c)
-        }
-        None => None,
-    };
-    if let Some(path) = &a.report {
-        std::fs::write(path, serde_json::to_string_pretty(&json).unwrap_or_default())
-            .map_err(|e| Fail::new(IO, format!("--report {}: {e}", path.display())))?;
+    let run = report::Run { suite: &name_of(&a.suite), config, stamp: started.stamp(), incomplete: ended.as_ref().err() };
+    let written = results.report(&a, &run, saved.as_ref());
+    if let (Err(f), false) = (&mut ended, written.is_empty()) {
+        let measured: Vec<&str> = results.sections.iter().map(|s| s.name.as_str()).collect();
+        f.message += &format!("\nmeasured before that, and in {}: {}", written.join(" and "), measured.join(", "));
     }
-    if let Some(path) = &a.report_md {
-        std::fs::write(path, report::markdown(&json, &sections, comparison.as_ref()))
-            .map_err(|e| Fail::new(IO, format!("--report-md {}: {e}", path.display())))?;
-    }
-    if a.gate {
-        gate_exit(&sections)
-    } else {
-        Ok(OK)
-    }
+    let gates = if a.gate && ended.is_ok() { gate_exit(&results.sections).err() } else { None };
+    conclude(ended.err().into_iter().chain(gates).chain(results.lost))
 }
 
 #[cfg(test)]
@@ -346,6 +348,15 @@ mod tests {
         assert_ne!(v, (0..100).collect::<Vec<_>>());
         v.sort_unstable();
         assert_eq!(v, (0..100).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn every_failure_is_said_and_the_gravest_has_the_exit_code() {
+        assert!(matches!(conclude([]), Ok(OK)));
+        let late = Fail::new(6, "--report r.json: No space left on device");
+        let e = conclude([during("soak")(Fail::new(9, "the device is gone")), late.clone()]).unwrap_err();
+        assert_eq!((e.code, e.message.as_str()), (9, "soak: the device is gone\n--report r.json: No space left on device"));
+        assert_eq!(conclude([late]).unwrap_err().code, 6);
     }
 
     #[test]

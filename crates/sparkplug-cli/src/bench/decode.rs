@@ -88,6 +88,7 @@ struct Measured {
     modes: Vec<String>,
     extra: Map<String, Value>,
     notes: Vec<String>,
+    lost: Option<Fail>,
 }
 
 fn local(a: &BenchArgs, asked: Option<K>, text: &str, temperature: f32) -> Result<Measured> {
@@ -100,7 +101,7 @@ fn local(a: &BenchArgs, asked: Option<K>, text: &str, temperature: f32) -> Resul
             .map_err(|f| Fail::new(f.code, format!("bench pass {i}: {}", f.message)))?;
         passes.push(p);
     }
-    m.finish_trace()?;
+    let lost = m.finish_trace().err();
     let l = &m.load;
     let (pmd, payload) = (m.pmd_mapped_bytes(), m.payload_bytes());
     let mut extra = Map::new();
@@ -143,7 +144,7 @@ fn local(a: &BenchArgs, asked: Option<K>, text: &str, temperature: f32) -> Resul
         }
     }
     let drafts = Drafts::of(m.engine.telemetry());
-    Ok(Measured { info: target::local_info(&m, artifact), passes, prompt_tokens: prompt.len() as u64, k: Some(k), drafts, modes, extra, notes })
+    Ok(Measured { info: target::local_info(&m, artifact), passes, prompt_tokens: prompt.len() as u64, k: Some(k), drafts, modes, extra, notes, lost })
 }
 
 fn remote(a: &BenchArgs, asked: Option<K>, text: &str, temperature: f32) -> Result<Measured> {
@@ -178,7 +179,7 @@ fn remote(a: &BenchArgs, asked: Option<K>, text: &str, temperature: f32) -> Resu
         }
     }
     let prompt_tokens = passes.first().map_or(0, |p| p.prompt_tokens);
-    Ok(Measured { info: r.info.clone(), passes, prompt_tokens, k, drafts, modes, extra, notes })
+    Ok(Measured { info: r.info.clone(), passes, prompt_tokens, k, drafts, modes, extra, notes, lost: None })
 }
 
 /// G-D0 out of its two halves: a rate of the decode suite and the bandwidths of the kernels suite.
@@ -334,7 +335,7 @@ pub fn run(a: &BenchArgs, asked: Option<K>, temperature: f32, name: &str) -> Res
     let warm = || m.passes.iter().skip(1);
     let (warm_ttft_ms, warm_incl, warm_decode) =
         (mean(warm().map(|p| p.ttft_s * 1e3)), mean(warm().map(Pass::tok_s_incl_ttft)), mean(warm().map(Pass::decode_tok_s)));
-    let mut s = Section { name: name.into(), target: m.info.clone(), mode: mode.clone(), k: m.k, ..Section::default() };
+    let mut s = Section { name: name.into(), target: m.info.clone(), mode: mode.clone(), k: m.k, lost: m.lost.clone(), ..Section::default() };
     s.headline = format!(
         "sparkplug bench · suite decode · {} · mode {mode} · k {k} · concurrency 1 · temperature {temperature} · prompt {} tokens · max_tokens {}",
         m.info.describe(),
@@ -496,7 +497,7 @@ mod tests {
         let modes = vec![if k == Some(0) { "lossless_k0" } else { "speculative" }.to_string()];
         let pass = Pass { completion_tokens: 256, ttft_s: 0.1, total_s: 2.0, counted: true, graphs: Some((0, 0, 0)), ..Pass::default() };
         let (k, info) = (k.map(K::Fixed), TargetInfo::of_the_gates());
-        Measured { info, passes: vec![pass; 6], prompt_tokens: 100, k, drafts: None, modes, extra: Map::new(), notes: vec![] }
+        Measured { info, passes: vec![pass; 6], prompt_tokens: 100, k, drafts: None, modes, extra: Map::new(), notes: vec![], lost: None }
     }
 
     /// `decode` and `incl` tok/s on the prompt with this fingerprint.

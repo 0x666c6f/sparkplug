@@ -754,6 +754,7 @@ struct Measured {
     plan_bytes: Option<u64>,
     extra: Map<String, Value>,
     notes: Vec<String>,
+    lost: Option<Fail>,
 }
 
 /// Runs `client(i)` on `clients` threads until `duration` has passed, with `sample` called at a
@@ -845,7 +846,7 @@ fn local(a: &BenchArgs, ledger: &Ledger, duration: Duration) -> Result<Measured>
         format!("the drain at the end returned {drained:?} and left the engine {:?}", m.engine.health())
     });
     let drain_s = t.elapsed().as_secs_f64();
-    m.finish_trace()?;
+    let lost = m.finish_trace().err();
     let k = K::of(&a.engine).on(m.engine.info().max_k);
     let modes = ledger.inner.lock().unwrap().modes.clone();
     let mode = match modes.len() {
@@ -860,7 +861,7 @@ fn local(a: &BenchArgs, ledger: &Ledger, duration: Duration) -> Result<Measured>
     extra.insert("queue_capacity".into(), json!(QUEUE_CAPACITY));
     extra.insert("long_prompt_tokens".into(), json!(long_tokens));
     let notes = vec![format!("in-process: {clients} clients on an engine of {mc} slots and a queue of {QUEUE_CAPACITY}; long prompts of {long_tokens} tokens")];
-    Ok(Measured { info, mode, k: Some(k), clients, samples, plan_bytes: Some(m.state_plan_bytes), extra, notes })
+    Ok(Measured { info, mode, k: Some(k), clients, samples, plan_bytes: Some(m.state_plan_bytes), extra, notes, lost })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1222,7 +1223,8 @@ fn remote(a: &BenchArgs, ledger: &Ledger, duration: Duration) -> Result<Measured
         extra.insert("mtp".into(), d.to_json());
     }
     let notes = vec![format!("over HTTP: {clients} client streams (--max-concurrency); a client does not see the server's memory plan")];
-    Ok(Measured { info: r.info.clone(), mode, k: k::of_run(r.k, drafts.map(|d| d.k()), a.max_concurrency), clients, samples, plan_bytes: None, extra, notes })
+    let k = k::of_run(r.k, drafts.map(|d| d.k()), a.max_concurrency);
+    Ok(Measured { info: r.info.clone(), mode, k, clients, samples, plan_bytes: None, extra, notes, lost: None })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1345,9 +1347,6 @@ fn off_protocol(a: &BenchArgs, k: Option<K>) -> Vec<String> {
 }
 
 pub fn run(a: &BenchArgs) -> Result<Section> {
-    if a.duration == 0 {
-        return Err(Fail::new(USAGE, "--duration must be at least 1 second"));
-    }
     let duration = Duration::from_secs(a.duration);
     let ledger = Ledger::new();
     let m = if a.url.is_some() { remote(a, &ledger, duration)? } else { local(a, &ledger, duration)? };
@@ -1356,7 +1355,7 @@ pub fn run(a: &BenchArgs) -> Result<Section> {
     let inner = ledger.inner.into_inner().unwrap();
     let win = windows(&inner.done, duration.as_secs_f64(), WINDOWS.max((a.duration / WINDOW_S) as usize));
     let drift = drift_pct(&win);
-    let mut s = Section { name: "soak".into(), target: m.info.clone(), mode: m.mode.clone(), k: m.k, ..Section::default() };
+    let mut s = Section { name: "soak".into(), target: m.info.clone(), mode: m.mode.clone(), k: m.k, lost: m.lost.clone(), ..Section::default() };
     s.headline = format!(
         "sparkplug bench · suite soak · {} · mode {} · k {} · {} clients · max_concurrency {} · {} s",
         m.info.describe(),

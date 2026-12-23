@@ -24,13 +24,14 @@ pub struct BenchArgs {
     /// backend cannot be judged (the reference backend).
     #[arg(long)]
     pub gate: bool,
-    /// Machine-readable results.
+    /// Machine-readable results. If a suite fails, those of the suites before it, and why the run is
+    /// `incomplete`.
     #[arg(long, value_name = "FILE.json")]
     pub report: Option<PathBuf>,
     /// The same results as Markdown.
     #[arg(long, value_name = "FILE.md")]
     pub report_md: Option<PathBuf>,
-    /// Print deltas against a saved report.
+    /// Print deltas against a saved report, which --report may then replace.
     #[arg(long, value_name = "FILE.json")]
     pub compare: Option<PathBuf>,
     /// The benchmark prompt inline (default: a fixed bench text).
@@ -39,7 +40,7 @@ pub struct BenchArgs {
     /// The benchmark prompt from a file.
     #[arg(long, value_name = "FILE")]
     pub prompt_file: Option<PathBuf>,
-    #[arg(long, default_value_t = 256)]
+    #[arg(long, default_value_t = 256, value_parser = clap::value_parser!(u32).range(1..))]
     pub max_tokens: u32,
     /// Warm passes after the cold one; timed starts of cold-start; runs per prefill probe.
     #[arg(long, visible_alias = "passes", default_value_t = 5)]
@@ -48,7 +49,7 @@ pub struct BenchArgs {
     #[arg(long, value_delimiter = ',', default_value = "42,43,44,45,46", value_name = "LIST")]
     pub seeds: Vec<u64>,
     /// Sampling temperature of the decode suite; `--suite all` also runs it at 0.6.
-    #[arg(long, default_value_t = 0.0)]
+    #[arg(long, default_value_t = 0.0, value_parser = parse_temperature, allow_negative_numbers = true)]
     pub temperature: f32,
     /// Runs the decode suite once for each K of the list: 0, 1, 2, or auto for the engine's choice
     /// (default: once, at --mtp-k or at the server's own).
@@ -58,7 +59,7 @@ pub struct BenchArgs {
     #[arg(long, value_delimiter = ',', default_value = "5960,8139", value_name = "LIST")]
     pub prefill_tokens: Vec<u32>,
     /// Soak length in seconds.
-    #[arg(long, default_value_t = 1800, value_name = "SECS")]
+    #[arg(long, default_value_t = 1800, value_name = "SECS", value_parser = clap::value_parser!(u64).range(1..=u32::MAX as u64))]
     pub duration: u64,
     /// Reference logits for model parity.
     #[arg(long, value_name = "DIR")]
@@ -80,6 +81,15 @@ pub struct BenchArgs {
     pub engine: EngineArgs,
 }
 
+/// `--temperature`. JSON has no NaN and no infinity: a server would be sent `null`, and sample at a temperature of its own.
+fn parse_temperature(s: &str) -> Result<f32, String> {
+    let t: f32 = s.parse().map_err(|e| format!("{e}"))?;
+    if !t.is_finite() || t < 0.0 {
+        return Err("the temperature is a finite number, 0 or more".into());
+    }
+    Ok(t)
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum Suite {
     Decode,
@@ -93,4 +103,31 @@ pub enum Suite {
     /// K = 2 against K = 0, token for token, at temperature 0 with the full head (gate G-X1).
     Exactness,
     All,
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::cli::{Cli, Command};
+    use clap::Parser;
+
+    #[test]
+    fn a_number_that_no_suite_could_use_is_refused_with_the_command() {
+        let parse = |flag: &str, value: &str| match Cli::try_parse_from(["sparkplug", "bench", "x.splug", "--suite", "all", flag, value]) {
+            Ok(Cli { command: Command::Bench(a), .. }) => Ok((a.temperature, a.max_tokens, a.duration)),
+            Ok(other) => panic!("{other:?}"),
+            Err(e) => Err(e.to_string()),
+        };
+        // `1e39` is a number, and too large for an `f32`.
+        for value in ["nan", "inf", "1e39", "-1", "-0.1"] {
+            let e = parse("--temperature", value).unwrap_err();
+            assert!(e.contains(&format!("invalid value '{value}' for '--temperature <TEMPERATURE>': the temperature is a finite number, 0 or more")), "{e}");
+        }
+        for (flag, value) in [("--max-tokens", "0"), ("--duration", "0"), ("--duration", "4294967296"), ("--duration", "18446744073709551615")] {
+            let e = parse(flag, value).unwrap_err();
+            assert!(e.contains(&format!("invalid value '{value}' for '{flag} ")), "{e}");
+        }
+        assert_eq!(parse("--temperature", "0.6"), Ok((0.6, 256, 1800)));
+        assert_eq!(parse("--max-tokens", "1"), Ok((0.0, 1, 1800)));
+        assert_eq!(parse("--duration", "4294967295"), Ok((0.0, 256, 4_294_967_295)));
+    }
 }
