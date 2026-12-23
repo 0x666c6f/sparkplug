@@ -840,6 +840,10 @@ mod mock_adapters {
         );
         // The same size and number of mailboxes, in another order.
         both(&|o| o.mailboxes.reverse(), ["the exchange windows differ"; 2]);
+        // What can be counted is the same then, and the refusal does not show it twice as if it were not.
+        let same = "the exchange windows differ: both have 2 mailboxes on 1 rails in 0 pages, version 1, and the sizes of the mailboxes or their rails are not the same";
+        both(&|o| o.mailboxes.reverse(), [same; 2]);
+        both(&|o| o.mailboxes[0].capacity = 65, [same; 2]);
         both(&|o| o.digest = [1; 32], ["the digest differs"; 2]);
     }
 

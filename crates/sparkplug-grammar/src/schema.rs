@@ -607,12 +607,14 @@ impl<'a> Schemas<'a> {
 
     /// Counts a question about a place, which takes so much and came up so deep within others.
     fn ask(&mut self, place: Place, size: usize, depth: usize) -> Result<(), SchemaError> {
+        // The schemas that are only `true` or `false` have no place of their own: the refusal is of the document.
+        let at = |schemas: &Self| if schemas.pointer(place).is_empty() { "#".to_string() } else { schemas.pointer(place).to_string() };
         if depth > MAX_FOLLOWED {
-            return fail(self.pointer(place), Reason::Circular);
+            return fail(&at(self), Reason::Circular);
         }
         self.asked += size;
         if self.asked > MAX_ASKED {
-            return fail(self.pointer(place), Reason::TooComplex);
+            return fail(&at(self), Reason::TooComplex);
         }
         Ok(())
     }

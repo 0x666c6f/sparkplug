@@ -636,6 +636,19 @@ pub fn unpack_candidates(values: &[f32]) -> Vec<Candidate> {
     values.chunks_exact(2).map(|pair| Candidate { token: pair[0] as u32, logit: pair[1] }).collect()
 }
 
+/// The candidates that an exchange brought, if each of them is a token of a vocabulary of `vocab`. The other rank
+/// wrote half of them, and the first is the next token: an index into the embeddings. A value that is no such index,
+/// because it is damaged or because the ranks do not run the same model, is refused here and not cast into one.
+pub fn candidates_of(values: &[f32], vocab: usize) -> Result<Vec<Candidate>, TpError> {
+    let candidates = unpack_candidates(values);
+    for (pair, c) in values.chunks_exact(2).zip(&candidates) {
+        if pair[0] != c.token as f32 || c.token as usize >= vocab {
+            return Err(TpError::Protocol(format!("a candidate with token {} came for a vocabulary of {vocab} tokens", pair[0])));
+        }
+    }
+    Ok(candidates)
+}
+
 /// The head on one rank: the `k` best candidates of the whole vocabulary.
 pub fn head_reference(head: &Matrix, x: &[f32], k: usize) -> Vec<Candidate> {
     top_candidates(&gemv(head, x, SumOrder::ONE_SUM), 0, k)
@@ -651,7 +664,7 @@ pub fn head_rank(head: &Matrix, x: &[f32], k: usize, c: &mut Collectives<'_>, po
     let mut gathered = vec![0f32; 2 * (mine.len() + theirs)];
     c.all_gather(point, &pack_candidates(&mine), &mut gathered, timeout)?;
     // Rank 0's candidates, then rank 1's: the same list on both ranks, so the same merge.
-    Ok(merge_candidates(&unpack_candidates(&gathered), &[], k))
+    Ok(merge_candidates(&candidates_of(&gathered, head.rows)?, &[], k))
 }
 
 /// The feed-forward sublayer of a block of the tiny model.
@@ -1038,6 +1051,32 @@ mod tests {
                 assert_eq!(want.len(), k.min(rows));
                 assert_eq!((&zero, &one), (&want, &want), "{rows} tokens, {k} candidates");
             }
+        }
+    }
+
+    /// A candidate of the other rank that is no token of the vocabulary is refused: it would be the next token, and
+    /// the row of the embeddings that the next step reads.
+    #[test]
+    fn a_candidate_that_is_no_token_is_refused_and_not_taken_for_one() {
+        let (rows, k) = (8usize, 2usize);
+        let head = Matrix::random(rows, 6, &mut Rng::new(5), 1.0);
+        let x = Rng::new(6).vector(6, 1.0);
+        let said = |token: f32| {
+            let fabric = Fabric::new(2, channels(1), 2 * k, Link { latency: Duration::ZERO });
+            std::thread::scope(|scope| {
+                let (zero, one) = (fabric.endpoint(0), fabric.endpoint(1));
+                let (head, x) = (&head, &x);
+                let honest = scope.spawn(move || head_rank(head, x, k, &mut Collectives::new(&zero, &[2 * k]).unwrap(), 0, WAIT));
+                // The other rank, with the highest logit there is for its first candidate.
+                let forged = [token, f32::INFINITY, 5.0, 0.0];
+                Collectives::new(&one, &[2 * k]).unwrap().all_gather(0, &forged, &mut [0f32; 8], WAIT).unwrap();
+                honest.join().unwrap()
+            })
+        };
+        assert_eq!(said(4.0).unwrap()[0], Candidate { token: 4, logit: f32::INFINITY });
+        for (token, shown) in [(8.0, "8"), (1e9, "1000000000"), (-1.0, "-1"), (4.5, "4.5"), (f32::NAN, "NaN"), (f32::INFINITY, "inf")] {
+            let want = TpError::Protocol(format!("a candidate with token {shown} came for a vocabulary of 8 tokens"));
+            assert_eq!(said(token), Err(want), "{token}");
         }
     }
 

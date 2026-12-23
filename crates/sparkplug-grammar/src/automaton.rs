@@ -715,7 +715,9 @@ impl Grammar {
         }
         c.at = if kind == ARRAY { At::FirstItem } else { At::FirstName };
         c.level = at as u32;
-        c.depth += 1;
+        // A container that nothing opens, for want of a level, is refused below: at the deepest nesting that the
+        // options have a number for, it is not one level more.
+        c.depth = c.depth.saturating_add(1);
         threads > 0
     }
 

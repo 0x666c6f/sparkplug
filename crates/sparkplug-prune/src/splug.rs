@@ -62,7 +62,12 @@ impl SplugSource {
             return Err(PruneError::invalid("endian tag"));
         }
         if u32_at(&h, 8) != 1 {
-            return Err(PruneError::Version(u32_at(&h, 8)));
+            // Not `PruneError::Version`: that one is of a prune pack, and says so.
+            return Err(PruneError::unsupported(format!(
+                "{} is a .splug artifact of major version {}, and this reads version 1",
+                path.display(),
+                u32_at(&h, 8)
+            )));
         }
         if u32_at(&h, 16) != HEADER_BYTES as u32 || u32_at(&h, 76) != TENSOR_DESC_BYTES as u32 {
             return Err(PruneError::invalid("header or tensor descriptor size"));
@@ -347,6 +352,11 @@ mod tests {
         let mut other = good.clone();
         other[PAGE + 8] ^= 1;
         assert!(matches!(open(&other), Err(PruneError::Checksum(m)) if m.contains("index")));
+        // An artifact of a version that is not read is refused as that, and not as a prune pack of that version.
+        let mut newer = good.clone();
+        newer[8..12].copy_from_slice(&2u32.to_le_bytes());
+        let refused = open(&newer).unwrap_err().to_string();
+        assert_eq!(refused, format!("unsupported: {} is a .splug artifact of major version 2, and this reads version 1", dir.join("a.splug").display()));
         seal(&mut other);
         assert_eq!(open(&other).unwrap().layers()[0].layer_id, 6, "as if it had been written like that");
         // A table is in the region that the digest covers, or it is none.

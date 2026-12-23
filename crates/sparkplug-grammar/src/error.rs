@@ -5,7 +5,8 @@ use std::fmt;
 /// A schema that cannot be compiled, and the place in it that is the reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaError {
-    /// A JSON pointer into the schema, as a `$ref` writes it: `#/properties/age`.
+    /// A JSON pointer into the schema, as a `$ref` writes it: `#/properties/age`. Empty if the reason is in no
+    /// schema: the name of a tool that a call cannot write ([`AnswerRules::tool`](crate::AnswerRules::tool)).
     pub pointer: String,
     pub reason: Reason,
 }
@@ -52,6 +53,9 @@ impl fmt::Display for SchemaError {
             }
             Reason::Unwritable(text) => write!(f, "{text:?} cannot be written in a call of this model")?,
             Reason::TooComplex => write!(f, "the schema is too complex: too many alternatives, or too deep")?,
+        }
+        if self.pointer.is_empty() {
+            return Ok(());
         }
         write!(f, " (at {})", self.pointer)
     }

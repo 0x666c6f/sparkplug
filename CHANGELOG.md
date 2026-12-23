@@ -194,6 +194,11 @@ All notable changes to this project are documented in this file. The format is b
   and the verifier of `sparkplug-spec` takes less for long lists of candidates.
 - The documents in `docs/` have been held against the code. Dated decisions keep their text and have notes on what has
   changed since.
+- `sparkplug-grammar` refuses a name or constant that cannot be written between the tags of a call at its place in the
+  schema, for example `#/properties/a>b`, and no longer at `#`. The refusal of a tool's name has no place in a schema
+  and names none.
+- The drafter trainer in `tools/eagle3_hass_train` does not step the optimizer for a step whose batches have no row to
+  learn from (only prompt rows): it says so on stderr, and the log has `loss=none` for it. Not run yet with PyTorch.
 
 ### Fixed
 
@@ -342,6 +347,17 @@ All notable changes to this project are documented in this file. The format is b
   size too large to count is the largest size and no longer what is left of it. Decoding with a code that the format
   does not have ends with what is wrong with the code, and no longer with states of zero
   ([ADR-010](docs/ADRs/ADR-010-exl3-trellis-quantization.md)).
+- `sparkplug-grammar`: a refusal that ended at a `false` schema had an empty place, "(at )". With `max_depth` 65535,
+  a bracket behind the last level overflowed the level count (a panic in debug builds).
+- `sparkplug-prune`: `--epsilon inf` and `--epsilon NaN` are told that an epsilon is a finite non-negative number, by
+  `analyze` and by `repack`. `calibrate` refuses a `--target-k` that no thresholds meet also with `--max-kl`, instead
+  of reporting that the cap keeps it out of reach. A `.splug` of an unknown major version is refused as that, with its
+  path, and not as a prune pack.
+- `sparkplug-dualstream check` counts the findings beyond the 65,536 that the validator keeps.
+- `sparkplug-tp`: a candidate from the other rank that is no token of the vocabulary is a protocol error, not the next
+  token. With `rdma`, exchange windows that differ only in the sizes or rails of their mailboxes are no longer described
+  twice with the same words.
+- `taps_input.py` refuses an `--output` that names no file in one line instead of a traceback.
 
 ## [0.1.0] - 2026-12-22
 

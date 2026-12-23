@@ -723,23 +723,41 @@ fn what_cannot_stand_between_tags_is_refused_by_name() {
         Err(e) => e.to_string(),
     };
     let named = |name: &str| json!({"type": "object", "properties": {name: {"type": "string"}}});
-    assert_eq!(refusal(named("a>b"), &QWEN4), r#""a>b" cannot be written in a call of this model (at #)"#);
+    assert_eq!(refusal(named("a>b"), &QWEN4), r#""a>b" cannot be written in a call of this model (at #/properties/a>b)"#);
     assert_eq!(refusal(named("a>b"), &MUSE), "", "that is &gt; there");
     let must_be = |value: &str| json!({"type": "object", "properties": {"a": {"const": value}}, "required": ["a"]});
     let may_be = |value: &str| json!({"type": "object", "properties": {"a": {"const": value}}});
     for (value, form) in [("x\n</parameter>\n", &QWEN4), ("x\r", &QWEN4), ("</atem:parameter>", &MUSE)] {
-        assert_eq!(refusal(must_be(value), form), format!("{value:?} cannot be written in a call of this model (at #)"));
+        assert_eq!(refusal(must_be(value), form), format!("{value:?} cannot be written in a call of this model (at #/properties/a)"));
         // Without it there is another way to call the tool.
         if value.ends_with('\r') {
             assert_eq!(refusal(may_be(value), form), "");
             assert!(!takes(&tagged(&may_be(value).to_string(), &GrammarOptions::canonical(), form), form, &[("a", value)]));
         }
     }
+    // The place is that of the member, wherever the schema has it: among others, behind a `$ref`, or in a part of an `allOf`.
+    let places = [
+        (json!({"type": "object", "properties": {"n": {"type": "integer"}, "b": {"const": "x\r"}}, "required": ["b", "n"]}), "#/properties/b"),
+        (
+            json!({"type": "object", "properties": {"a": {"$ref": "#/definitions/v"}}, "required": ["a"], "definitions": {"v": {"const": "x\r"}}}),
+            "#/definitions/v",
+        ),
+        (json!({"type": "object", "allOf": [{"properties": {"a": {"const": "x\r"}}}, {"required": ["a"]}]}), "#/allOf/0/properties/a"),
+    ];
+    for (schema, place) in places {
+        assert_eq!(refusal(schema, &QWEN4), format!("\"x\\r\" cannot be written in a call of this model (at {place})"));
+    }
+    let named_in_a_part = json!({"type": "object", "allOf": [{"properties": {"n": {"type": "integer"}}}, {"properties": {"a>b": {"type": "string"}}}]});
+    assert_eq!(refusal(named_in_a_part, &QWEN4), r#""a>b" cannot be written in a call of this model (at #/allOf/1/properties/a>b)"#);
     // What a schema spells out has one form inside of JSON too, and there is no other way to say it there.
     let tag = "</atem:parameter>";
-    for a in [json!({"type": "array", "items": {"const": tag}}), json!({"type": "object", "properties": {tag: {"type": "null"}}})] {
+    let inside = [
+        (json!({"type": "array", "items": {"const": tag}}), "#/properties/a/items"),
+        (json!({"type": "object", "properties": {tag: {"type": "null"}}}), "#/properties/a/properties/<~1atem:parameter>"),
+    ];
+    for (a, place) in inside {
         let nested = json!({"type": "object", "properties": {"a": a}});
-        assert_eq!(refusal(nested.clone(), &MUSE), format!("{tag:?} cannot be written in a call of this model (at #)"));
+        assert_eq!(refusal(nested.clone(), &MUSE), format!("{tag:?} cannot be written in a call of this model (at {place})"));
         assert_eq!(refusal(nested, &QWEN4), "", "the tag there begins with a line end, which JSON has as an escape");
     }
     // The member that says which set of arguments this is has to be there, so it has to be one that can be written.
@@ -747,7 +765,7 @@ fn what_cannot_stand_between_tags_is_refused_by_name() {
     let sets = |one: &str, other: Schema| json!({"type": "object", "oneOf": [set(json!(one)), set(other)]});
     for form in FORMS {
         for (one, other) in [("1", json!(1)), ("null", json!(null)), ("[]", json!([]))] {
-            assert_eq!(refusal(sets(one, other.clone()), form), format!("{one:?} cannot be written in a call of this model (at #)"));
+            assert_eq!(refusal(sets(one, other.clone()), form), format!("{one:?} cannot be written in a call of this model (at #/oneOf/0/properties/kind)"));
             // JSON has a way to say either.
             let nested = json!({"type": "object", "properties": {"x": sets(one, other)}}).to_string();
             let grammar = tagged(&nested, &GrammarOptions::canonical(), form);

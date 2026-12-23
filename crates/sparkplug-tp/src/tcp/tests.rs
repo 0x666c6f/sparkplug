@@ -937,6 +937,202 @@ fn close_after_a_lost_link_reports_the_loss_at_once() {
     }
 }
 
+/// Rank 0 of two, and the connection of a peer that has said hello as rank 1: what it sends from here on is the test's.
+fn with_raw_peer(options: &TcpOptions) -> (TcpTransport, TcpStream) {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::scope(|scope| {
+        let peer = scope.spawn(|| silent_peer(addr, options));
+        (TcpTransport::leader(&listener, options).unwrap(), peer.join().unwrap())
+    })
+}
+
+/// A data frame as a rank writes it.
+fn frame(channel: u32, seq: u64, values: &[f32]) -> Vec<u8> {
+    let header = Header { kind: Kind::Data, channel, len: values.len() as u32, seq };
+    [&header.encode()[..], as_bytes(values)].concat()
+}
+
+/// After the hello a header is checked like one: its magic, its version, its kind, its reserved bytes, and that
+/// it names a mailbox, a length and a sequence number that the receiver has. The first one that does not ends the
+/// connection with the reason, for the waits and for the peer. What arrived before it stays.
+#[test]
+fn a_damaged_frame_header_ends_the_connection_and_says_why() {
+    let good = Header { kind: Kind::Data, channel: 0, len: 1, seq: 2 }.encode();
+    let with = |at: usize, byte: u8| {
+        let mut bytes = good;
+        bytes[at] = byte;
+        bytes
+    };
+    let of = |channel, len, seq| Header { kind: Kind::Data, channel, len, seq }.encode();
+    let damaged = [
+        (with(0, b'X'), "bad magic [58, 50, 54, 50]: the peer does not speak this format, or the stream lost its framing"),
+        (with(4, 2), "format version 2, this side speaks 1"),
+        (with(6, 9), "unknown frame kind 9"),
+        (with(31, 1), "the reserved bytes of a frame header are not zero"),
+        (of(2, 1, 2), "1 values for mailbox 2, of 2 mailboxes of 4 values"),
+        (of(0, 5, 2), "5 values for mailbox 0, of 2 mailboxes of 4 values"),
+        (of(0, 1, 1), "sequence 1 does not advance mailbox 0 from 1"),
+        (of(0, 1, 0), "sequence 0 does not advance mailbox 0 from 1"),
+        (Header { kind: Kind::Bye, channel: 0, len: 0, seq: 3 }.encode(), "a Bye frame with channel 0, 0 values and sequence 3"),
+        (Header { kind: Kind::Abort, channel: 0, len: 1, seq: 0 }.encode(), "a Abort frame with channel 0, 1 values and sequence 0"),
+    ];
+    for recv in [RecvMode::Block, RecvMode::Spin] {
+        for (header, reason) in damaged {
+            let (leader, mut peer) = with_raw_peer(&TcpOptions { recv, ..options(2, 4) });
+            peer.write_all(&frame(0, 1, &[1.0, 2.0])).unwrap();
+            // The values that a frame of this header would have: they are not read.
+            peer.write_all(&[&header[..], as_bytes(&[9.0f32; 4])].concat()).unwrap();
+            let mut out = [0f32; 2];
+            leader.get(1, 0, 1, &mut out, WAIT).unwrap();
+            let start = Instant::now();
+            let refused = leader.get(1, 0, 2, &mut [0f32], WAIT);
+            assert_eq!(refused, Err(TpError::Protocol(format!("rank 1 broke the wire format: {reason}"))), "{recv:?}");
+            assert!(start.elapsed() < WAIT / 3, "{reason}: known after {:?}", start.elapsed());
+            assert!(!leader.is_aborted(), "{reason}: a broken connection is not an abort");
+            // The other mailbox of the peer has the same end, and the message before it is still there.
+            assert!(matches!(leader.get(1, 1, 1, &mut [0f32], WAIT), Err(TpError::Protocol(_))), "{reason}");
+            let mut seen = Vec::new();
+            assert_eq!((leader.peek(1, 0, &mut seen), &seen[..], leader.delivered()), (Some(1), &[1.0, 2.0][..], 1), "{reason}");
+            // The connection is cut: the peer finds its end, and nothing is put into it any more.
+            eventually("the peer is cut off", || is_closed(&peer));
+            assert!(matches!(leader.put(1, 0, 1, &[1.0]), Err(TpError::Unavailable(_))), "{reason}");
+            let closed = leader.close(WAIT);
+            assert!(matches!(&closed, Err(TpError::Unavailable(why)) if why.contains(reason)), "{closed:?}");
+        }
+    }
+}
+
+/// The frame has no checksum of its own: TCP has one for the bytes, and a message that needs more has a seal
+/// (`crate::seal`). So a payload that the sender wrote wrongly is delivered as it came, and the seal refuses it.
+#[test]
+fn a_damaged_payload_is_delivered_and_refused_by_its_seal() {
+    use crate::seal::{self, Witness};
+    let (leader, mut peer) = with_raw_peer(&options(1, 8));
+    let mut message = vec![1.0f32, 2.0, 3.0];
+    seal::close(&mut message, 1, Witness::default());
+    let mut damaged = message.clone();
+    damaged[1] = f32::from_bits(damaged[1].to_bits() ^ 1);
+    peer.write_all(&frame(0, 1, &damaged)).unwrap();
+    let mut out = vec![0f32; message.len()];
+    leader.get(1, 0, 1, &mut out, WAIT).unwrap();
+    assert_eq!(out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), damaged.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+    assert_eq!(seal::open(&out, 1, 0, 1, Witness::default()), Err(TpError::Damaged { src: 1, channel: 0, seq: 1 }));
+    assert_eq!(seal::open(&message, 1, 0, 1, Witness::default()), Ok(&[1.0, 2.0, 3.0][..]));
+}
+
+/// A frame of which only a part has come is no message: no flag is raised for it, a wait for it runs out, and
+/// the message before it is still the newest. When the rest comes it is one.
+#[test]
+fn half_a_frame_is_no_message_until_the_rest_has_come() {
+    let second = frame(0, 2, &[5.0, 6.0, 7.0, 8.0]);
+    for recv in [RecvMode::Block, RecvMode::Spin] {
+        // In the header, at its end, and in the payload.
+        for sent in [HEADER_BYTES / 2, HEADER_BYTES, HEADER_BYTES + 6] {
+            let (leader, mut peer) = with_raw_peer(&TcpOptions { recv, ..options(1, 4) });
+            peer.write_all(&frame(0, 1, &[1.0, 2.0])).unwrap();
+            peer.write_all(&second[..sent]).unwrap();
+            let mut out = [0f32; 4];
+            leader.get(1, 0, 1, &mut out[..2], WAIT).unwrap();
+            let waited = leader.get(1, 0, 2, &mut out, SHORT);
+            assert!(matches!(waited, Err(TpError::Timeout { src: 1, channel: 0, seq: 2, .. })), "{recv:?}, {sent} bytes: {waited:?}");
+            let mut seen = Vec::new();
+            assert_eq!((leader.peek(1, 0, &mut seen), &seen[..], leader.delivered()), (Some(1), &[1.0, 2.0][..], 1), "{recv:?}, {sent} bytes");
+            peer.write_all(&second[sent..]).unwrap();
+            leader.get(1, 0, 2, &mut out, WAIT).unwrap();
+            assert_eq!((out, leader.delivered(), leader.bytes_received()), ([5.0, 6.0, 7.0, 8.0], 2, 24), "{recv:?}, {sent} bytes");
+        }
+    }
+}
+
+/// A connection that ends in the middle of a frame has lost its peer, and that is what a wait is told: at once,
+/// and not that a message has come. The half of the payload that arrived is in no mailbox.
+#[test]
+fn a_frame_that_is_cut_off_is_the_loss_of_the_peer() {
+    let second = frame(0, 2, &[5.0, 6.0, 7.0, 8.0]);
+    for recv in [RecvMode::Block, RecvMode::Spin] {
+        for sent in [1, HEADER_BYTES - 1, HEADER_BYTES, HEADER_BYTES + 6, second.len() - 1] {
+            let (leader, mut peer) = with_raw_peer(&TcpOptions { recv, ..options(1, 4) });
+            peer.write_all(&frame(0, 1, &[1.0, 2.0])).unwrap();
+            peer.write_all(&second[..sent]).unwrap();
+            drop(peer);
+            let start = Instant::now();
+            let lost = leader.get(1, 0, 2, &mut [0f32; 4], WAIT);
+            assert!(matches!(&lost, Err(TpError::Unavailable(why)) if why.starts_with("rank 1 is gone: ")), "{recv:?}, {sent} bytes: {lost:?}");
+            assert!(start.elapsed() < WAIT / 3, "{recv:?}, {sent} bytes: known after {:?}", start.elapsed());
+            let mut seen = Vec::new();
+            assert_eq!((leader.peek(1, 0, &mut seen), &seen[..], leader.delivered()), (Some(1), &[1.0, 2.0][..], 1), "{recv:?}, {sent} bytes");
+            let mut out = [0f32; 2];
+            leader.get(1, 0, 1, &mut out, WAIT).unwrap();
+            assert_eq!(out, [1.0, 2.0]);
+        }
+    }
+}
+
+/// `send_timeout` runs out: a put into a peer that has stopped reading fails after it, and no later than twice
+/// that. The connection has lost its framing with the frame that was cut off, so it is cut, for the puts after it
+/// and for the peer.
+#[test]
+fn a_put_into_a_peer_that_has_stopped_reading_fails_when_the_send_timeout_runs_out() {
+    let send_timeout = Duration::from_millis(300);
+    // 32 MB: far more than the send buffer and the pinned receive buffer hold.
+    let values = 8 << 20;
+    let (leader, mut silent) = with_raw_peer(&TcpOptions { send_timeout, ..options(1, values) });
+    pin_buffer(&silent, libc::SO_RCVBUF, 1 << 18);
+    let payload = vec![1.0f32; values];
+    let start = Instant::now();
+    let result = leader.put(1, 0, 1, &payload);
+    let took = start.elapsed();
+    let timed_out =
+        |result: &Result<(), TpError>| matches!(result, Err(TpError::Unavailable(why)) if why.ends_with("the peer stopped reading: the send timed out"));
+    assert!(timed_out(&result), "{result:?}");
+    assert!(took >= send_timeout && took < WAIT / 3, "a send timeout of {send_timeout:?} ran out after {took:?}");
+    assert_eq!((leader.puts(), leader.bytes_sent()), (0, 0), "a frame that was cut off is no put");
+    assert!(!leader.is_aborted());
+    // The next put does not wait for the timeout again, and says the same.
+    let start = Instant::now();
+    let result = leader.put(1, 0, 1, &[1.0]);
+    assert!(timed_out(&result) && start.elapsed() < send_timeout, "{result:?} after {:?}", start.elapsed());
+    // A wait for the peer ends too: there is no connection to hear it on.
+    let waited = leader.get(1, 0, 1, &mut [0f32], WAIT);
+    assert!(matches!(&waited, Err(TpError::Unavailable(_))), "{waited:?}");
+    // When the peer reads again it finds the part of the frame that was sent, and then the end.
+    silent.set_read_timeout(Some(WAIT)).unwrap();
+    let mut read = Vec::new();
+    let end = silent.read_to_end(&mut read);
+    assert!(matches!(end, Ok(n) if n > 0 && n < HEADER_BYTES + 4 * values), "{end:?}");
+    assert_eq!(Header::decode(read[..HEADER_BYTES].try_into().unwrap()), Ok(Header { kind: Kind::Data, channel: 0, len: values as u32, seq: 1 }));
+}
+
+/// The send timeout is for a write that moves nothing, not for a frame: a peer that reads slowly, so that the
+/// frame takes several times as long, gets all of it.
+#[test]
+fn a_peer_that_reads_slowly_is_not_cut_off_by_the_send_timeout() {
+    let send_timeout = Duration::from_secs(1);
+    let values = 8 << 20;
+    let (leader, mut slow) = with_raw_peer(&TcpOptions { send_timeout, ..options(1, values) });
+    pin_buffer(&slow, libc::SO_RCVBUF, 1 << 18);
+    slow.set_read_timeout(Some(WAIT)).unwrap();
+    let payload: Vec<f32> = (0..values).map(|i| i as f32).collect();
+    let (took, read) = std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            // 1 MB, then a pause: thirty-two of them are several times the send timeout.
+            let mut read = vec![0u8; HEADER_BYTES + 4 * values];
+            for part in read.chunks_mut(1 << 20) {
+                slow.read_exact(part).unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            read
+        });
+        let start = Instant::now();
+        leader.put(1, 0, 1, &payload).unwrap();
+        (start.elapsed(), reader.join().unwrap())
+    });
+    assert!(took > send_timeout, "the put took {took:?}: no longer than the send timeout of {send_timeout:?}, so nothing was shown");
+    assert_eq!((leader.puts(), leader.bytes_sent()), (1, 4 * values as u64));
+    assert!(read == frame(0, 1, &payload), "the frame arrived whole");
+}
+
 #[test]
 fn a_long_wait_sleeps_and_is_woken() {
     let (a, b) = pair(&TcpOptions { spin: Duration::ZERO, ..options(1, 1) });

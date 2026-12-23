@@ -162,7 +162,8 @@ impl LayerReport {
         self.dead_units() as f64 / (self.sampled().max(1) as f64 * self.geom.hidden as f64)
     }
 
-    /// Smallest, median and largest dead count of one expert.
+    /// Smallest, median and largest dead count of one expert. Of an even number of experts the median is the upper
+    /// of the two counts in the middle, as `tools/dead_units.py` has it: a count that an expert has, not a mean of two.
     pub fn min_median_max(&self) -> (u32, u32, u32) {
         let mut c: Vec<u32> = self.experts.iter().map(|e| e.dead_units).collect();
         c.sort_unstable();
@@ -310,7 +311,7 @@ pub(crate) fn in_order<T: Sync, R: Send>(workers: &rayon::ThreadPool, items: &[T
 pub fn analyze(source: &dyn ExpertSource, opts: &AnalyzeOptions) -> Result<ModelReport> {
     if let Some(eps) = opts.epsilon {
         if !eps.is_finite() || eps < 0.0 {
-            return Err(PruneError::invalid(format!("epsilon {eps} is not a non-negative number")));
+            return Err(PruneError::invalid(format!("epsilon {eps} is not a finite non-negative number")));
         }
     }
     if opts.per_layer == Some(0) {
@@ -735,6 +736,17 @@ mod tests {
         assert!(analyze(&src, &AnalyzeOptions { epsilon: Some(-1.0), ..AnalyzeOptions::default() }).is_err());
     }
 
+    /// An epsilon without an end is a number, and not below zero: what it lacks is an end. It was told that it is
+    /// "not a non-negative number".
+    #[test]
+    fn an_epsilon_that_is_refused_is_told_what_it_lacks() {
+        let src = FixtureSource::new(vec![("layers.5".into(), layer_of(PayloadKind::Mxfp4, &[Planted::mixed()]))]);
+        for (epsilon, said) in [(f32::INFINITY, "inf"), (f32::NAN, "NaN"), (-1.0, "-1")] {
+            let e = analyze(&src, &AnalyzeOptions { epsilon: Some(epsilon), ..AnalyzeOptions::default() }).unwrap_err();
+            assert!(matches!(&e, PruneError::Invalid(m) if m == &format!("epsilon {said} is not a finite non-negative number")), "{e}");
+        }
+    }
+
     #[test]
     fn the_whole_tile_bound_is_the_census_formula() {
         // 3,101 dead of 4,096: w1 keeps ceil16(995) = 1,008 rows, w2 keeps ceil64(995) = 1,024 columns.
@@ -755,6 +767,11 @@ mod tests {
         let l = LayerReport { name: "layers.5".into(), layer_id: 3, kind: PayloadKind::Mxfp4, geom, n_experts: 512, experts: vec![e] };
         assert_eq!(l.whole_tile_share(), ((4096 - 1008) + (4096 - 1024)) as f64 / 8192.0);
         assert_eq!((l.scale(), l.dead_units_scaled(), l.units()), (512.0, 3101.0 * 512.0, 2_097_152));
+        // The median of an even number of experts is the upper of the two in the middle, as in tools/dead_units.py.
+        let of =
+            |dead: &[u32]| LayerReport { experts: dead.iter().map(|&dead_units| ExpertReport { dead_units, ..l.experts[0].clone() }).collect(), ..l.clone() };
+        assert_eq!((of(&[]).min_median_max(), of(&[7]).min_median_max(), of(&[9, 1, 5]).min_median_max()), ((0, 0, 0), (7, 7, 7), (1, 5, 9)));
+        assert_eq!((of(&[4, 1, 3, 2]).min_median_max(), of(&[1, 100]).min_median_max()), ((1, 3, 4), (1, 100, 100)));
         assert_eq!(thousands(1_248_176.0), "1,248,176");
         assert_eq!((thousands(999.0), thousands(1000.0), thousands(-1234.4)), ("999".to_string(), "1,000".to_string(), "-1,234".to_string()));
     }
