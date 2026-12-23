@@ -206,8 +206,8 @@ def k02(g, rows):
 LINEAR_SMEM = 98304
 U4_WARPS, U4_BLOCKS, U4_ROWS_BLOCKS, U4_MAX_ROWS = 24, 96, 48, 4
 FMT = {"int4": 0, "mxfp8": 1, "bf16": 2}
-GEMM_ROWS, GEMM_WARPS = 96, 24
-GEMM_SMEM = 4 * (4096 + GEMM_WARPS * 64) + GEMM_ROWS * 256 * 2
+GEMM_ROWS, GEMM_WARPS, GEMM_SLAB_BYTES = 144, 16, 6 << 20
+GEMM_SMEM = 4 * (512 + GEMM_WARPS * 64) + GEMM_ROWS * 256 * 2
 LINEAR_PARTS_BYTES = 4 * STEP_ROWS * 16 * 2304
 
 
@@ -284,7 +284,7 @@ def launch_tiles(m, rows, commit, steps, hint=1):
         kernel = f"k_linear_decode<{FMT[m.fmt]}>"
         return [launch(kernel, ceil_div(tiles, 4), 128 * ks, decode_smem(m.fmt, ks, r, m.k), LINEAR_SMEM) for r in split_rows(1 if commit else rows, per)]
     blocks = ceil_div(rows, GEMM_ROWS)
-    slab = min(blocks, max((12 << 20) // (2 * m.k) // GEMM_ROWS, 1))
+    slab = min(blocks, max(GEMM_SLAB_BYTES // (2 * m.k) // GEMM_ROWS, 1))
     return [launch(f"k_linear_gemm<{FMT[m.fmt]}>", (slab, ceil_div(tiles, GEMM_WARPS), ceil_div(blocks, slab)), GEMM_WARPS * 32, GEMM_SMEM, LINEAR_SMEM)]
 
 
