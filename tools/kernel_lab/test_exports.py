@@ -94,6 +94,12 @@ class Refusing(Made):
                 with self.subTest(column, value=value):
                     self.refused(self.write([ONE, ONE, ONE], f"update {KERNELS} set {column} = {value} where rowid < 3"), f"no {column} in 2 of its kernels")
 
+    def test_a_graph_node_that_is_no_number(self):
+        """Only a kernel that no graph launched has none. Any other value was a traceback, or another place in the graph."""
+        for value in "'many'", "1.5", "x'00'":
+            with self.subTest(value):
+                self.refused(self.write(graph(1, "k_a", "k_b", "k_c"), f"update {KERNELS} set graphNodeId = {value} where rowid < 3"), "no number as graphNodeId in 2 of its kernels")
+
     def test_times_and_sizes_that_cannot_be(self):
         for change, says in [
             ("start = 0, end = 0", "no times"),
@@ -129,6 +135,27 @@ class Refusing(Made):
         self.path.write_bytes(b"")
         self.refused(self.path, "not an nsys export")
 
+    def test_an_export_that_is_still_written(self):
+        """SQLite keeps what is not in the file yet, or would be taken back, in another beside it. That was ignored: a run
+        whose broken step was there was as planned."""
+        more, path = f"insert into {KERNELS} select * from {KERNELS}", self.write([ONE])
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("pragma journal_mode = wal")
+            db.execute(more)
+            db.commit()
+            self.refused(path, "run.sqlite-wal")
+            link = path.with_name("link.sqlite")
+            link.symlink_to(path)
+            self.refused(link, "run.sqlite-wal")
+        self.assertEqual(len(Export(path).kernels), 2)  # the writer has closed it, so all is in the file
+        with closing(sqlite3.connect(path)) as db:
+            for change in "pragma journal_mode = persist", "pragma synchronous = off", more:
+                db.execute(change)
+            self.refused(path, "run.sqlite-journal")
+            db.commit()
+            self.assertGreater(Path(f"{path}-journal").stat().st_size, 0)  # which is over, by its first byte
+            self.assertEqual(len(Export(path).kernels), 4)
+
     @unittest.skipIf(os.geteuid() == 0, "root may read everything")
     def test_a_file_it_may_not_read(self):
         path = self.write([ONE])
@@ -141,7 +168,7 @@ class Refusing(Made):
     def test_the_tools_say_that_they_could_not_do_their_work(self):
         """Exit status 2 with the reason, and no traceback: that ends with 1, which is plan.py's `not as planned`."""
         step = fake_export.play(Step(Shape(1, 0, -1)), at=100)
-        for change in "end = null", "correlationId = null", "gridY = null", "blockX = null", "dynamicSharedMemory = null", "demangledName = 0", "end = start - 1", "start = 0, end = 0":
+        for change in "end = null", "graphNodeId = 'x'", "correlationId = null", "gridY = null", "blockX = null", "dynamicSharedMemory = null", "demangledName = 0", "end = start - 1", "start = 0, end = 0":
             path = self.write(step, f"update {KERNELS} set {change} where rowid = 30")
             for tool, args in (plan, ["--check", path]), (anatomy, [path]), (anatomy, [path, "--lanes", "name"]):
                 with self.subTest(change, tool=tool.__name__):

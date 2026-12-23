@@ -11,7 +11,7 @@
 crates/sparkplug-cuda/src/device.rs does with it; limits.py gives the launches of each call. --check holds
 the plan against runs: every kernel of every step, in program order, with its grid, threads and shared
 memory; for a build whose kernels had other blocks, the kernels and their order alone, and it says so.
-Exit status: 0 if all steps are as planned, 1 if not, 2 if there was nothing to compare or plan.
+Exit status: 0 if all steps are as planned, 1 if not, 2 if an export could not be read or there was nothing to plan.
 
 Launches are what the source does. Bytes follow from the tensors' sizes, except the experts': how many
 different ones the rows pick is an [ESTIMATE], `routes_of_an_expert`.
@@ -125,6 +125,7 @@ class Shape:
     streams: int = 1
     k: int = 2  # drafts the step verifies
     drafts: int = 2  # drafts it makes for the next step; 0: the drafter only stores its KV rows; -1: no drafter
+    head: str = "screen"  # arch.rs `HeadMode`: the Q2 screen, "full", or "audit": both, in every 128th step (--head-audit)
 
     @property
     def window(self):
@@ -136,7 +137,8 @@ class Shape:
 
     def __str__(self):
         drafter = {-1: "no drafter", 0: "no drafts", 1: "1 draft"}.get(self.drafts, f"{self.drafts} drafts")
-        return f"{self.streams} x {self.window} row{'s' * (self.window > 1)}, {drafter}"
+        head = {"screen": "", "full": ", whole head", "audit": ", audited"}[self.head]
+        return f"{self.streams} x {self.window} row{'s' * (self.window > 1)}, {drafter}{head}"
 
 
 # lane: "main" or "side". forked: between a fork and its join, of which a block has at most one. once: bytes
@@ -245,7 +247,7 @@ class Program:
 
 
 class Step(Program):
-    def __init__(self, shape, build=Build(), g=NANO, head="screen", context=5633, same_text=False):
+    def __init__(self, shape, build=Build(), g=NANO, context=5633, same_text=False):
         """`same_text`: the streams run one text, half of them a step ahead, as they do if prod-bench sends every
         stream the same prompt and seed. Their rows are then those of two windows."""
         if shape.streams < 1 or shape.k < 0 or shape.drafts < -1 or context < 0:
@@ -253,7 +255,7 @@ class Step(Program):
         if shape.rows > STEP_ROWS or shape.streams > MAX_ENTRIES:
             raise ValueError(f"{shape.streams} x {shape.window} rows: a step has at most {STEP_ROWS} rows and {MAX_ENTRIES} streams")
         super().__init__(g, build, shape.rows, shape.window, steps=True)
-        self.shape, self.head_mode, self.context = shape, head, context
+        self.shape, self.context = shape, context
         self.streams = shape.streams
         self.same_text = same_text and shape.streams > 1
         self.trunk()
@@ -401,24 +403,28 @@ class Step(Program):
     # ---- the head and the sampler
 
     def head(self):
-        g, w = self.g, self.window
-        if self.head_mode != "screen":
-            whole = weight_bytes(self.m["head"])
-            launches = self.per_entry(limits.k13_full(g, w))
-            self.call("whole head", launches, whole, whole * sum(x.kernel != "k_head_post" for x in launches))
-        if self.head_mode != "full":
-            older = {} if self.build.heads == "once" else {"threads": 512}
-            if self.build.heads in ("spilling", "by entry"):
-                older["shapes"] = limits.SCREEN_ROWS_THAT_SPILL
-            launches = self.by_batch(functools.partial(limits.k13_screen, **older), w, self.build.heads != "by entry")
-            q2 = self.q2_bytes(g.vocab)
-            self.call("head screen", launches, q2, q2 * sum(x.kernel.startswith("k_head_screen") for x in launches))
+        """One call, also of an audited step. device.rs splits one with the whole head by entry, and its screen with it."""
+        g, w, mode = self.g, self.window, self.shape.head
+        older = {} if self.build.heads == "once" else {"threads": 512}
+        if self.build.heads in ("spilling", "by entry"):
+            older["shapes"] = limits.SCREEN_ROWS_THAT_SPILL
+        screen = functools.partial(limits.k13_screen, **older)
+        if mode == "screen":
+            what, launches = "head screen", self.by_batch(screen, w, self.build.heads != "by entry")
+        elif mode == "full":
+            what, launches = "whole head", self.per_entry(limits.k13_full(g, w))
+        else:
+            what, launches = "whole head + screen", self.per_entry([*limits.k13_full(g, w), *screen(g, w)])
+        whole, q2 = weight_bytes(self.m["head"]), self.q2_bytes(g.vocab)
+        read = sum(whole * x.kernel.startswith("k_linear") + q2 * x.kernel.startswith("k_head_screen") for x in launches)
+        self.call(what, launches, whole * (mode != "screen") + q2 * (mode != "full"), read)
 
     def q2_bytes(self, rows):
         return rows * self.g.d_model // 4 + rows * self.g.d_model // 16
 
     def sample(self, what):
-        self.call(what, self.per_entry(limits.k14(self.g, self.window, logits=self.head_mode == "full")))
+        """From the screen's candidates if there are any. To verify, K14 looks at no logits."""
+        self.call(what, self.per_entry(limits.k14(self.g, self.window, logits=self.shape.head == "full" and what != "verify")))
 
     # ---- the drafter
 
@@ -594,10 +600,16 @@ def drafts_made(kernels):
     return embeddings - 3 if embeddings > 3 else embeddings - 2
 
 
+def head_of(kernels):
+    """The head a step ran, by its kernels up to the sampler: the drafter may have a whole head too."""
+    ran = {k.name for k in itertools.takewhile(lambda k: k.name != "k_sample_verify", kernels)}
+    return "screen" if "k_head_post" not in ran else "audit" if STEP_BOUNDARY in ran else "full"
+
+
 def shapes_of(kernels):
     """What a step may be by its first embedding, the trunk's, which tells its rows."""
-    rows, drafts = kernels[0].grid[1], drafts_made(kernels)
-    return [Shape(rows // window, window - 1, drafts) for window in range(MAX_WINDOW, 0, -1) if rows % window == 0]
+    rows, drafts, head = kernels[0].grid[1], drafts_made(kernels), head_of(kernels)
+    return [Shape(rows // window, window - 1, drafts, head) for window in range(MAX_WINDOW, 0, -1) if rows % window == 0]
 
 
 def nearest_build(kernels, build, fit=EXACT):
@@ -640,8 +652,27 @@ def planned_step(kernels, build, fit=EXACT):
     return None, closest
 
 
+def cut_off(kernels, build, fit=EXACT):
+    """Whether a step of `build` starts with these kernels and has more of them: the trace may have ended while it ran.
+    If a fork ran then, either lane has only its first kernels, and those of the side lane come first in the program."""
+    for shape in shapes_of(kernels):
+        for drafts in 0, most_k(shape.streams):  # a step of fewer drafts, or without a drafter, starts as that of the most does
+            if not (step := step_or_none(replace(shape, drafts=drafts), build)):
+                continue
+            planned, calls = step.launches, step.call_of_each
+            at = first_difference(kernels, planned, fit)
+            if at == len(kernels):
+                return True
+            if at is not None and at < len(planned) and calls[at].lane == "side":
+                main = [x for x, c in zip(planned[at:], calls[at:]) if c.block == calls[at].block and c.forked and c.lane == "main"]
+                if first_difference(kernels[at:], main[: len(kernels) - at], fit) is None:
+                    return True
+    return False
+
+
 class Reading:
-    """The steps of an export beside the plan of each.
+    """The steps of an export beside the plan of each. The last one is left out if the trace ended in its sampler or drafter;
+    if it ended sooner, `Export.steps` has done so.
 
     build: the nearest to today's that plans every kind of step, but for those no build plans; None if it is
     all of them. steps: [(kernels by graph, Step or None)]. fits: how closely each step is as planned, None if it
@@ -654,9 +685,16 @@ class Reading:
             kernels = [k for nodes in step for k in nodes]
             kinds.setdefault(tuple(map(shape_of, kernels)), kernels)
         self.build, fits = self.find_build(sorted(kinds.values(), key=lambda ks: -ks[0].grid[1]))
-        plans = {kind: planned_step(ks, self.build or Build(), fits.get(id(ks), ALIKE)) for kind, ks in kinds.items()}
-        self.why = list(dict.fromkeys(differs[1] for _, differs in plans.values() if differs))
+        build = self.build or Build()
+        plans = {kind: planned_step(ks, build, fits.get(id(ks), ALIKE)) for kind, ks in kinds.items()}
         ran = [tuple(shape_of(k) for nodes in step for k in nodes) for step in graphs]
+        # Between two entries' samplers it can look like a whole step of fewer streams, but for template arguments.
+        last, others = kinds[ran[-1]], max((fits.get(id(kinds[kind]), EXACT) for kind in ran[:-1]), default=EXACT)
+        if fits.get(id(last), ALIKE + 1) > others and cut_off(last, build, others):
+            graphs, ran = graphs[:-1], ran[:-1]
+            if not graphs:
+                raise BadExport(f"{export.path}: the trace ended in the only step, so there is no whole decode step")
+        self.why = list(dict.fromkeys(plans[kind][1][1] for kind in dict.fromkeys(ran) if plans[kind][1]))
         self.steps = [(step, plans[kind][0]) for step, kind in zip(graphs, ran)]
         self.fits = [fits.get(id(kinds[kind])) for kind in ran]
 
@@ -686,6 +724,15 @@ class Reading:
         }
 
 
+@functools.lru_cache(maxsize=None)
+def prefill_plans(rows, build):
+    """The launches of each pass there may be over so many rows, [(with the drafter's rows, launches)]. Where a pass starts
+    only shows in how many of its first groups of rows need no scan, as they see no more positions than the indexer picks."""
+    groups = min(ceil_div(rows, limits.SCORE_ROWS), NANO.idx_topk // limits.SCORE_ROWS)
+    starts = [NANO.idx_topk - n * limits.SCORE_ROWS for n in range(groups + 1)]
+    return [(mtp, Prefill(rows, mtp, start, build=build).launches) for mtp, start in itertools.product((True, False), starts)]
+
+
 def prefill_passes(eager, fit=EXACT, build=Build()):
     """The prefill passes among the kernels launched one by one, [(rows, with the drafter's rows, kernels)],
     and a count of the kernels that are in none."""
@@ -693,10 +740,8 @@ def prefill_passes(eager, fit=EXACT, build=Build()):
     while at < len(eager):
         k = eager[at]
         found = 0
-        if k.name == "k_embed_gather" and k.grid[1] > STEP_ROWS:
-            # Where the pass starts only shows in whether its first rows have too few positions to need a scan.
-            for mtp, start in itertools.product((True, False), (0, NANO.idx_topk)):
-                planned = Prefill(k.grid[1], mtp, start, build=build).launches
+        if k.name == "k_embed_gather":
+            for mtp, planned in prefill_plans(k.grid[1], build):
                 if first_difference(eager[at : at + len(planned)], planned, fit) is None:
                     found = len(planned)
                     passes.append((k.grid[1], mtp, found))
@@ -743,6 +788,19 @@ def check(path):
     return good == len(reading.steps)
 
 
+def check_all(paths):
+    """The exit status of --check. An export that cannot be read keeps no other back."""
+    status = 0
+    for path in paths:
+        try:
+            status = max(status, 0 if check(path) else 1)
+            print()
+        except BadExport as e:
+            print(f"plan: {e}", file=sys.stderr)
+            status = 2
+    return status
+
+
 # ---- tables ----------------------------------------------------------------------------------------------------
 
 FAMILY = {
@@ -754,7 +812,7 @@ FAMILY = {
     "K09 gdp": ("gdp",),
     "K11 dsa index": ("dsa append", "dsa top-k"),
     "K12 attention": ("attention",),
-    "K13 head": ("head screen", "whole head"),
+    "K13 head": ("head screen", "whole head", "whole head + screen"),
     "K14 sampler": ("sample", "verify", "sample + verify"),
     "L1 draft head": ("draft head",),
 }
@@ -828,11 +886,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     try:
         if a.check:
-            good = []
-            for path in a.check:
-                good.append(check(path))
-                print()
-            return 0 if all(good) else 1
+            return check_all(a.check)
         one = len(a.streams) == len(a.k) == 1
         if a.list or a.drafts is not None or one:
             if not one:
@@ -846,7 +900,7 @@ def main(argv=None):
         else:
             print(grid_table(a.streams, a.k, a.context) + "\n" + NOTES)
         return 0
-    except (BadExport, DoesNotFit, ValueError) as e:
+    except (DoesNotFit, ValueError) as e:
         print(f"plan: {e}", file=sys.stderr)
         return 2
 
