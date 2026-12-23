@@ -10,7 +10,7 @@ use axum::http::StatusCode;
 use common::*;
 use serde_json::{json, Value};
 use sparkplug_core::arch::StateGeometry;
-use sparkplug_core::backend::KernelCall;
+use sparkplug_core::backend::{KernelCall, SpkStepCtl};
 use sparkplug_core::testing::CallFilter;
 use sparkplug_core::Health;
 use sparkplug_server::guard::Room;
@@ -57,6 +57,21 @@ fn ended_with(code: &str, (path, stream): (&str, bool), status: StatusCode, body
         let events = sse_events(body);
         let Some(SseEvent::Data(last)) = events.last() else { panic!("{path}: {body}") };
         assert_eq!(error_code(last), code, "{path}: {body}");
+    }
+}
+
+/// The text of an answer that is whole.
+fn text_of((path, stream): (&str, bool), status: StatusCode, body: &str) -> String {
+    assert_eq!(status, StatusCode::OK, "{path}: {body}");
+    let part = |v: &Value| {
+        let choice = &v["choices"][0];
+        let places = [&choice["message"]["content"], &choice["delta"]["content"], &choice["text"], &v["output"][0]["content"][0]["text"]];
+        places.iter().find_map(|text| text.as_str()).unwrap_or_default().to_owned()
+    };
+    match (path, stream) {
+        (_, false) => part(&serde_json::from_str(body).unwrap()),
+        ("/v1/responses", true) => part(&response_events(body).last().unwrap()["response"]),
+        (_, true) => chunks_of(&sse_events(body)).iter().map(part).collect(),
     }
 }
 
@@ -118,6 +133,49 @@ async fn a_fault_in_a_shared_step_reaches_every_client() {
         ended_with("device_fault", way, status, &body);
     }
     assert_eq!(rig.state.metrics().outcome(Outcome::Failed), 8);
+}
+
+/// In the same step the logits of one of them are not numbers. That client is told, in the format of its endpoint, and
+/// nobody else notices: the answers are whole, and the server is as ready as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_numeric_fault_reaches_the_client_whose_it_is() {
+    let run = |hit: Option<usize>| async move {
+        let mut steps = 0;
+        let whose = move |ctl: &SpkStepCtl| {
+            steps += u32::from(Some(ctl.slot_id as usize) == hit);
+            Some(ctl.slot_id as usize) == hit && steps == 20
+        };
+        let rig = real(server_config(), EngineOptions { slots: 6, max_concurrency: 6, after: Some(no_numbers(whose)), ..Default::default() });
+        let mut answers = vec![];
+        for (i, way) in WAYS.into_iter().enumerate() {
+            answers.push(post(&rig, way, "hi", 60));
+            until("it has a slot", || rig.engine.stats().admitted > i as u64).await;
+        }
+        let mut ended = vec![];
+        for answer in answers {
+            ended.push(answer.await.unwrap());
+        }
+        (rig, ended)
+    };
+    let (_, whole) = run(None).await;
+    for hit in 0..WAYS.len() {
+        let (rig, ended) = run(Some(hit)).await;
+        for (i, (way, (status, body))) in WAYS.into_iter().zip(ended).enumerate() {
+            if i == hit {
+                ended_with("numeric_fault", way, status, &body);
+            } else {
+                let text = text_of(way, status, &body);
+                assert!(!text.is_empty() && text == text_of(way, whole[i].0, &whole[i].1), "{way:?} beside {:?}: {text:?}", WAYS[hit]);
+            }
+        }
+        assert_eq!(health(&rig).await, (StatusCode::OK, "ready".into()));
+        let m = rig.metrics().await;
+        for line in ["sparkplug_requests_total{outcome=\"failed\"} 1\n", "sparkplug_device_errors_total 1\n", "sparkplug_numeric_faults_total 1\n"] {
+            assert!(m.contains(line), "missing {line:?} in\n{m}");
+        }
+        let (status, body) = post(&rig, WAYS[hit], "hi", 60).await.unwrap();
+        assert_eq!(text_of(WAYS[hit], status, &body), text_of(WAYS[hit], whole[hit].0, &whole[hit].1), "the same once more");
+    }
 }
 
 /// A step that never comes back: the engine says nothing any more, and does not know that it hangs.
