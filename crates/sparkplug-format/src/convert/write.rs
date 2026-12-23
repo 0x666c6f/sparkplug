@@ -17,6 +17,7 @@ use super::staged;
 use super::verify::{verify_with_drafter, VerifyReport, VerifySources};
 use super::{muse, muse_packed, prepare, qwen4, ConvertOptions, Inputs};
 use crate::checksum::{blake3, blake3_update, crc32c, crc32c_append, hex};
+use crate::finite::Scan;
 use crate::formats::int4::{self, Int4Matrix};
 use crate::formats::{mxfp4, mxfp8, packed_int4, q2, raw};
 use crate::header::*;
@@ -72,6 +73,17 @@ fn measured(t: &Planned, crc: u32, lossless: bool, max_abs_err: f32) -> Result<W
         return Err(FormatError::Inventory(format!("{}: a weight is too large for {}", t.name, t.format.name())));
     }
     Ok(Written { crc, lossless, max_abs_err })
+}
+
+/// Refuses values that were computed from finite ones and are not finite themselves: the format holds less than the
+/// source.
+fn check_computed(t: &Planned, bytes: &[u8]) -> Result<(), FormatError> {
+    let mut scan = Scan::new(Some(t.format), t.bytes, t.stride, &t.sub_offsets);
+    scan.feed(bytes);
+    match scan.found() {
+        Some(what) => Err(FormatError::Inventory(format!("{}: a value is too large for {} ({what})", t.name, t.format.name()))),
+        None => Ok(()),
+    }
 }
 
 pub(crate) fn select_rows(head: &Int4Matrix, ids: &[u32]) -> Int4Matrix {
@@ -234,6 +246,7 @@ fn write_tensor(t: &Planned, inp: &Inputs, hd: Option<&HeadDerived>, file: &File
         Src::Q2Codes | Src::Q2Params => {
             let (codes, params) = hd.and_then(|h| h.q2.as_ref()).ok_or_else(|| FormatError::Invalid("Q2 screen without the LM head".into()))?;
             let b = if t.src == Src::Q2Codes { codes } else { params };
+            check_computed(t, b)?;
             Ok(Written { crc: put(file, path, t, b)?, lossless: false, max_abs_err: f32::NAN })
         }
         Src::Shortlist => {
@@ -249,13 +262,34 @@ fn hash_range(file: &File, path: &Path, off: u64, len: u64) -> Result<[u8; 32], 
     Ok(*h.finalize().as_bytes())
 }
 
-fn hash_file(path: &Path) -> Result<(u64, String), FormatError> {
+/// The length of a file and its BLAKE3 in hexadecimal digits.
+type Digest = (u64, String);
+
+fn hash_file(path: &Path) -> Result<Digest, FormatError> {
     let f = File::open(path).map_err(io(path))?;
     let len = f.metadata().map_err(io(path))?.len();
     Ok((len, hex(&hash_range(&f, path, 0, len)?)))
 }
 
-fn provenance(opts: &ConvertOptions, inp: &Inputs, plan: &Plan, written: &[Written]) -> Result<Vec<u8>, FormatError> {
+/// The least and the most that `META_PROVENANCE` can take, before a tensor is converted or a source is hashed.
+/// Its place is in front of the payload, so that it cannot be found too small once the payload is written.
+pub(super) fn provenance_sizes(opts: &ConvertOptions, inp: &Inputs, plan: &Plan) -> Result<[u64; 2], FormatError> {
+    let size = |bytes: u64, lossless: bool| {
+        let written = vec![Written { crc: 0, lossless, max_abs_err: f32::NAN }; plan.tensors.len()];
+        Ok(provenance(opts, inp, plan, &written, &|_| Ok((bytes, hex(&[0; 32]))))?.len() as u64)
+    };
+    // An error is `null` here. As a number it has up to 24 characters.
+    Ok([size(0, true)?, size(u64::MAX, false)? + 20 * plan.tensors.len() as u64])
+}
+
+/// The record of what went into the artifact (§5.4).
+fn provenance(
+    opts: &ConvertOptions,
+    inp: &Inputs,
+    plan: &Plan,
+    written: &[Written],
+    hash_file: &dyn Fn(&Path) -> Result<Digest, FormatError>,
+) -> Result<Vec<u8>, FormatError> {
     let named = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
     let checkpoint = |dir: &Path, ck: &Checkpoint| -> Result<serde_json::Value, FormatError> {
         let mut shards = Vec::new();
@@ -340,11 +374,7 @@ fn provenance(opts: &ConvertOptions, inp: &Inputs, plan: &Plan, written: &[Writt
         },
         "notes": notes,
     });
-    let b = serde_json::to_vec(&v).map_err(|e| FormatError::Invalid(e.to_string()))?;
-    if b.len() as u64 > plan.provenance_capacity {
-        return Err(FormatError::Invalid(format!("META_PROVENANCE is {} bytes; capacity {}", b.len(), plan.provenance_capacity)));
-    }
-    Ok(b)
+    serde_json::to_vec(&v).map_err(|e| FormatError::Invalid(e.to_string()))
 }
 
 pub(crate) fn section_flags(key: SecKey) -> u32 {
@@ -395,7 +425,7 @@ impl Staged {
 /// Whether an artifact may take the name `out`.
 fn may_write(out: &Path, force: bool, verified: bool) -> Result<(), FormatError> {
     let refuse = |why: &str| Err(FormatError::Io(format!("{} exists ({why})", out.display())));
-    match (out.exists(), force, verified) {
+    match (staged::taken(out)?, force, verified) {
         (true, false, _) => refuse("use --force to overwrite"),
         (true, true, false) => refuse("only an artifact that has verified replaces it: convert without --no-verify, or to another file"),
         _ => Ok(()),
@@ -452,7 +482,7 @@ pub fn stage(opts: &ConvertOptions) -> Result<Staged, FormatError> {
     let written: Vec<Written> = pool.install(|| plan.tensors.par_iter().map(|t| write_tensor(t, &inp, hd.as_ref(), &file, &tmp)).collect::<Result<_, _>>())?;
     drop(hd);
     if opts.crash_before_seal {
-        std::mem::forget(staged);
+        staged.leave();
         return Err(FormatError::Io(format!("simulated crash before seal; {} left unsealed", tmp.display())));
     }
     let payload_blake3 = pool.install(|| seal(opts, &inp, &plan, &written, &file, &tmp))?;
@@ -467,7 +497,8 @@ pub fn stage(opts: &ConvertOptions) -> Result<Staged, FormatError> {
         payload_blake3,
         verify: None,
     };
-    let sources = VerifySources { checkpoint: Some(opts.checkpoint.clone()), w25: opts.w25.clone() };
+    // A recipe that leaves the W25 file alone leaves nothing to compare with it.
+    let sources = VerifySources { checkpoint: Some(opts.checkpoint.clone()), w25: opts.w25.clone().filter(|_| inp.w25.is_some()) };
     Ok(Staged { file: staged, force: opts.force, threads: opts.threads, sources, drafter: opts.drafter.clone(), report })
 }
 
@@ -480,7 +511,10 @@ fn damage(file: &File, path: &Path, plan: &Plan) -> Result<(), FormatError> {
 
 fn seal(opts: &ConvertOptions, inp: &Inputs, plan: &Plan, written: &[Written], file: &File, path: &Path) -> Result<[u8; 32], FormatError> {
     let page = ALIGN_TENSOR;
-    let prov = provenance(opts, inp, plan, written)?;
+    let prov = provenance(opts, inp, plan, written, &hash_file)?;
+    if prov.len() as u64 > plan.provenance_capacity {
+        return Err(FormatError::Invalid(format!("META_PROVENANCE is {} bytes; capacity {}", prov.len(), plan.provenance_capacity)));
+    }
     let toktab = inp.toktab.encode();
     let mut index = vec![0u8; (plan.payload_offset - page) as usize];
     let at = |off: u64| (off - page) as usize;

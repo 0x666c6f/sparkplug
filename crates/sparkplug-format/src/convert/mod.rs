@@ -27,6 +27,7 @@ pub use write::{convert, stage, ConvertReport, Staged};
 
 use crate::formats::raw::check_shortlist;
 use crate::formats::w25::{W25Expect, W25File};
+use crate::header::{ALIGN_TENSOR, MAX_INDEX_BYTES};
 use crate::toktab::TokTab;
 use crate::FormatError;
 use safetensors::Checkpoint;
@@ -272,11 +273,74 @@ pub fn prepare(opts: &ConvertOptions, dry: bool) -> Result<(Inputs, Plan), Forma
     };
     let meta = [params.len() as u64, tokenizer_json.len() as u64, toktab.encoded_len() as u64];
     let plan = Plan { left_out, ..Plan::layout(dims.clone(), opts.recipe, tensors, meta) };
-    Ok((Inputs { ckpt, drafter, dims, params, tokenizer_json, toktab, w25, shortlist }, plan))
+    let inputs = Inputs { ckpt, drafter, dims, params, tokenizer_json, toktab, w25, shortlist };
+    let plan = with_room(opts, plan, &inputs, meta)?;
+    Ok((inputs, plan))
+}
+
+/// The plan with room for `META_PROVENANCE`, whose size is known when everything is converted and whose place
+/// has to be known before.
+fn with_room(opts: &ConvertOptions, plan: Plan, inputs: &Inputs, meta: [u64; 3]) -> Result<Plan, FormatError> {
+    let [least, most] = write::provenance_sizes(opts, inputs, &plan)?;
+    if least > plan::PROVENANCE_MAX {
+        let most = plan::PROVENANCE_MAX;
+        return Err(FormatError::Unsupported(format!(
+            "the record of {} tensors and their sources takes {least} bytes, and META_PROVENANCE has {most}",
+            plan.tensors.len()
+        )));
+    }
+    let plan = if most > plan.provenance_capacity {
+        Plan { left_out: plan.left_out, ..Plan::layout_with_room(plan.dims, plan.recipe, plan.tensors, meta, most) }
+    } else {
+        plan
+    };
+    readable(&plan)?;
+    Ok(plan)
+}
+
+/// Refuses a plan that no reader would take, or whose sections no descriptor could name. The end of a conversion
+/// is late to find out.
+fn readable(plan: &Plan) -> Result<(), FormatError> {
+    let index = plan.payload_offset - ALIGN_TENSOR;
+    if index > MAX_INDEX_BYTES {
+        return Err(FormatError::Unsupported(format!("the tables and the tokenizer take {index} bytes, and a reader takes {MAX_INDEX_BYTES}")));
+    }
+    if plan.sections.len() > usize::from(u16::MAX) + 1 {
+        return Err(FormatError::Unsupported(format!("{} sections, and a tensor names one of 65,536", plan.sections.len())));
+    }
+    Ok(())
 }
 
 /// `convert --dry-run`: the plan, nothing written. Reads SafeTensors headers, the parameters, the
 /// tokenizer file and the W25 header and directory only.
 pub fn dry_run(opts: &ConvertOptions) -> Result<Plan, FormatError> {
     Ok(prepare(opts, true)?.1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plan_that_no_reader_takes_is_refused() {
+        let params = crate::fixture::params_json();
+        let plan = |meta| {
+            let dims = Dims::from_params(params.as_bytes()).unwrap();
+            let list = inventory::tensors(&dims, RecipeId::MXFP4, None, None).unwrap();
+            Plan::layout(dims, RecipeId::MXFP4, list, meta)
+        };
+        // With the tables, the longest tokenizer that still has a reader.
+        let room = MAX_INDEX_BYTES - (2 << 20);
+        assert_eq!(readable(&plan([4096, room, 4096])), Ok(()));
+        let r = readable(&plan([4096, MAX_INDEX_BYTES, 4096]));
+        assert!(matches!(&r, Err(FormatError::Unsupported(m)) if m.contains("a reader takes 1073741824")), "{r:?}");
+
+        let mut many = plan([4096; 3]);
+        let last = many.sections.last().unwrap().clone();
+        many.sections.resize(1 << 16, last.clone());
+        assert_eq!(readable(&many), Ok(()));
+        many.sections.push(last);
+        let r = readable(&many);
+        assert!(matches!(&r, Err(FormatError::Unsupported(m)) if m.starts_with("65537 sections")), "{r:?}");
+    }
 }

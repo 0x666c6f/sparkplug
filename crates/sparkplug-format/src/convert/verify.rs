@@ -13,6 +13,7 @@ use rayon::prelude::*;
 use sparkplug_core::layouts::{int4_decode, mxfp8_decode, packed_int4, GroupMatrix};
 use sparkplug_core::numerics::{bf16_slice_to_f32, f32_slice, round_bf16};
 use sparkplug_core::weights::{TensorDesc, TensorFormat, TensorRole};
+use sparkplug_core::RecipeId;
 
 use super::inventory::{tensors, Dims, Planned, SecKey, Src};
 use super::safetensors::Checkpoint;
@@ -22,7 +23,6 @@ use crate::finite::Scan;
 use crate::formats::int4;
 use crate::formats::packed_int4::{rms_factor, unpack_row, unpack_tile};
 use crate::formats::raw::{self, check_shortlist};
-use crate::formats::w25::W25File;
 use crate::formats::{mxfp4, mxfp8, q2};
 use crate::header::FOOTER_BYTES;
 use crate::pagecache::{self, CHUNK};
@@ -274,12 +274,16 @@ fn check_file(path: &Path, sources: Option<&VerifySources>, drafter: Option<&Pat
         let mut hasher = blake3::Hasher::new();
         let mut cur = s.offset;
         for t in art.tensors.iter().filter(|t| t.section_index as usize == *i) {
+            // Less than a page, unless the file is not one of this converter's: then as long as the file says.
             if t.offset > cur {
-                let gap = r.at(cur, t.offset - cur)?;
-                if gap.iter().any(|&x| x != 0) {
+                let mut padding = true;
+                r.stream(cur, t.offset - cur, &mut |b| {
+                    blake3_update(&mut hasher, b);
+                    padding &= zero(b);
+                })?;
+                if !padding {
                     return Err(FormatError::Invalid(format!("non-zero padding before {}", t.name)));
                 }
-                hasher.update(&gap);
             }
             let mut crc = 0u32;
             let mut scan = Scan::new(t.format(), t.bytes, t.stride_bytes, &t.sub_offsets);
@@ -376,9 +380,8 @@ fn sample_check(
         Some(p) => Some(Checkpoint::open(p)?),
         None => None,
     };
-    // The sources of an artifact with canonical parameters are named as the checkpoint at hand names
-    // them, and the parameters are the ones the checkpoint's own file gives.
-    if let (false, Some(ck)) = (dims.is_hybrid(), &ck) {
+    // The parameters are the ones that the checkpoint's own file gives, and the sources are named as it names them.
+    if let Some(ck) = &ck {
         // What the artifact says of its drafter, the model's checkpoint does not know.
         let (source, read) = match &own {
             Some(own) => dflash::attach(super::read_params(ck)?, own)?,
@@ -387,16 +390,22 @@ fn sample_check(
         same_params(params, &source)?;
         dims = read;
     }
-    let planned = tensors(&dims, art.recipe(), shortlist.map(|s| s.len() as u64), None)?;
+    // Each source is what the converter would have taken for its tensor, by type and by shape: what follows reads the
+    // rows that a tensor of this shape has.
+    let planned = tensors(&dims, art.recipe(), shortlist.map(|s| s.len() as u64), ck.as_ref())?;
     let of: HashMap<&str, &Planned> = planned.iter().map(|p| (p.name.as_str(), p)).collect();
     let w25 = match sources.and_then(|s| s.w25.as_ref()) {
-        Some(p) => Some(W25File::open(p)?),
+        Some(_) if art.recipe() != RecipeId::W25_INT4_MXFP8 => {
+            return Err(FormatError::Inventory("the artifact has no W25 experts to compare with this file's".into()));
+        }
+        Some(p) => Some(super::open_w25(p, &dims)?),
         None => None,
     };
     let head = art.tensors.iter().find(|t| t.role == TensorRole::HeadInt4 as u16).cloned();
     let mismatch = |t: &TensorDesc, what: String| FormatError::Checksum(format!("{}: sampled dequantisation differs from the source ({what})", t.name));
     for (ti, t) in art.tensors.iter().enumerate() {
-        let Some(p) = of.get(t.name.as_str()) else { continue };
+        // A tensor of a role that is not known may have the name of one that this artifact was made without.
+        let Some(p) = of.get(t.name.as_str()).filter(|p| p.role as u16 == t.role) else { continue };
         let src = &p.src;
         // A drafter for a dense model comes from a checkpoint of its own.
         let ck = if own.is_some() && p.section == SecKey::Mtp { &drafter } else { &ck };

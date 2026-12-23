@@ -564,6 +564,26 @@ fn a_replacement_that_does_not_verify_replaces_nothing() {
     verify(&out, Some(&VerifySources { checkpoint: Some(other), w25: None })).unwrap();
 }
 
+/// An hour of work would be lost on a name that the artifact cannot have. So it is looked at before anything is read: the
+/// checkpoint of these conversions is not there.
+#[test]
+fn an_output_that_cannot_be_written_is_refused_before_anything_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("model.splug");
+    let refused = |force: bool| {
+        let mut o = options(&dir.path().join("no checkpoint"), &out, RecipeId::INT4);
+        o.force = force;
+        stage(&o).map(|_| ()).unwrap_err().to_string()
+    };
+    assert!(refused(false).contains("no checkpoint"));
+    // A link that leads nowhere has the name all the same.
+    std::os::unix::fs::symlink(dir.path().join("gone"), &out).unwrap();
+    assert!(refused(false).contains("model.splug exists") && refused(true).contains("no checkpoint"));
+    std::fs::remove_file(&out).unwrap();
+    std::fs::create_dir(&out).unwrap();
+    assert!([false, true].into_iter().all(|force| refused(force).contains("model.splug is a directory")));
+}
+
 /// The same under a new name: a file that did not verify never has it.
 #[test]
 fn an_artifact_that_does_not_verify_never_has_the_output_s_name() {
