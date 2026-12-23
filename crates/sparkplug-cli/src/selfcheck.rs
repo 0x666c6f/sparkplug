@@ -13,13 +13,14 @@ use serde_json::{json, Value};
 use sparkplug_core::engine::{Event, GenerateRequest};
 use sparkplug_core::ids::TokenId;
 use sparkplug_core::state::CachePolicy;
-use sparkplug_core::{EngineError, Tokenizer};
+use sparkplug_core::Tokenizer;
 use sparkplug_server::{Checked, Guard, KnownAnswer};
 
 use crate::cli::serve::guard::SelfCheckArg;
 use crate::cli::{EngineArgs, ServeArgs};
-use crate::fail::{Fail, Result, DEVICE_FAULT, IO, OK, UNCLASSIFIED};
-use crate::model::{self, Loaded, PoolArgs};
+use crate::fail::{message_of, print, Fail, Result, DEVICE_FAULT, IO, OK, UNCLASSIFIED};
+use crate::files;
+use crate::model::{self, next_event, Loaded, PoolArgs};
 
 /// The version of the file's layout.
 const VERSION: u64 = 1;
@@ -123,17 +124,21 @@ pub fn beside(artifact: &Path) -> PathBuf {
     artifact.with_extension(SUFFIX)
 }
 
+/// The file that the flag means, be it there or not.
+pub fn file(arg: &SelfCheckArg, artifact: &Path) -> Option<PathBuf> {
+    match arg {
+        SelfCheckArg::Off => None,
+        SelfCheckArg::File(path) => Some(path.clone()),
+        SelfCheckArg::Auto => Some(beside(artifact)),
+    }
+}
+
 /// The file that the flag means, if it means one that is there, and what it says.
 pub fn find(arg: &SelfCheckArg, artifact: &Path) -> Result<Option<(PathBuf, KnownAnswers)>> {
-    let path = match arg {
-        SelfCheckArg::Off => return Ok(None),
-        SelfCheckArg::File(path) => path.clone(),
-        SelfCheckArg::Auto => match beside(artifact) {
-            path if path.exists() => path,
-            _ => return Ok(None),
-        },
-    };
-    KnownAnswers::read(&path).map(|known| Some((path, known)))
+    match file(arg, artifact) {
+        Some(path) if *arg != SelfCheckArg::Auto || path.exists() => KnownAnswers::read(&path).map(|known| Some((path, known))),
+        _ => Ok(None),
+    }
 }
 
 impl KnownAnswers {
@@ -181,10 +186,7 @@ impl KnownAnswers {
 
     /// Writes the file whole or not at all.
     fn write(&self, path: &Path, tokenizer: &dyn Tokenizer) -> std::io::Result<()> {
-        let mut unfinished = path.as_os_str().to_owned();
-        unfinished.push(".tmp");
-        std::fs::write(&unfinished, format!("{:#}\n", self.to_json(tokenizer)))?;
-        std::fs::rename(&unfinished, path)
+        files::replace(path, &format!("{:#}\n", self.to_json(tokenizer)))
     }
 
     pub fn prompts(&self) -> usize {
@@ -263,10 +265,10 @@ fn encode(m: &Loaded, text: &str) -> Vec<TokenId> {
 fn clear_answer(m: &Loaded, prompt: &[TokenId], margin: f32) -> Result<Vec<TokenId>> {
     let greedy = GenerateRequest::greedy(prompt.to_vec(), WANTED);
     let request = GenerateRequest { k: Some(0), logprobs: Some(2), cache: CachePolicy::Bypass, ignore_eos: true, ..greedy };
-    let mut answer = m.engine.submit(request).map_err(|e| Fail::usage(format!("--self-check-record: {e}")))?;
+    let mut answer = m.engine.submit(request).map_err(|e| Fail::from(e).of("--self-check-record:"))?;
     let mut tokens = vec![];
-    while let Some(event) = answer.next_blocking() {
-        match event {
+    loop {
+        match next_event(answer.next_blocking()) {
             Event::Tokens { logprobs, .. } => {
                 for t in logprobs.unwrap_or_default() {
                     if let [first, second, ..] = t.top[..] {
@@ -277,22 +279,21 @@ fn clear_answer(m: &Loaded, prompt: &[TokenId], margin: f32) -> Result<Vec<Token
                     tokens.push(t.token);
                 }
             }
-            Event::Failed(e) => return Err(Fail::new(DEVICE_FAULT, format!("--self-check-record: {e}"))),
+            Event::Failed(e) => return Err(Fail::new(DEVICE_FAULT, format!("--self-check-record: {}", message_of(&e)))),
             Event::Finished { .. } => return Ok(tokens),
             Event::Started { .. } => {}
         }
     }
-    Err(Fail::new(UNCLASSIFIED, format!("--self-check-record: {}", EngineError::Stopped)))
 }
 
 /// `--self-check-record`: opens the model as `serve` would, asks for the answers, and writes the file.
 pub fn record(a: &ServeArgs, pool: &PoolArgs, reserve: u64) -> Result<u8> {
     let artifact = a.artifact.as_deref().expect("clap requires it of serve");
-    let path = match &a.guard.self_check {
-        SelfCheckArg::File(path) => path.clone(),
-        SelfCheckArg::Auto => beside(artifact),
-        SelfCheckArg::Off => return Err(Fail::usage("--self-check-record: --self-check off names no file to write")),
-    };
+    let path = file(&a.guard.self_check, artifact).ok_or_else(|| Fail::usage("--self-check-record: --self-check off names no file to write"))?;
+    let unwritten = |e: std::io::Error| Fail::new(IO, format!("--self-check-record {}: {e}", path.display()));
+    // Every checksum of the artifact and all of the answers come before the file. Whether it can be written is known now.
+    files::spares(&path, [("the artifact", artifact)]).map_err(|f| f.of("--self-check-record"))?;
+    files::replaceable(&path).map_err(unwritten)?;
     // A file that is there may have prompts of its own, and one that is something else is not to be lost.
     let texts = if path.exists() { KnownAnswers::read(&path)?.answers.into_iter().map(|a| (a.known.name, a.text)).collect() } else { prompts() };
     // The answers are worth as much as the weights that gave them.
@@ -323,9 +324,9 @@ pub fn record(a: &ServeArgs, pool: &PoolArgs, reserve: u64) -> Result<u8> {
     let info = m.engine.info();
     let recorded_with = json!({"version": env!("CARGO_PKG_VERSION"), "git_sha": env!("SPARKPLUG_GIT_SHA"), "backend": info.backend});
     let known = KnownAnswers { uuid: m.uuid_hex.clone(), settings: settings(&a.engine), recorded_with, answers };
-    known.write(&path, &m.tokenizer).map_err(|e| Fail::new(IO, format!("--self-check-record {}: {e}", path.display())))?;
+    known.write(&path, &m.tokenizer).map_err(unwritten)?;
     let tokens: usize = known.answers.iter().map(|a| a.known.tokens.len()).sum();
-    println!("{}: {} prompts, {tokens} tokens", path.display(), known.prompts());
+    print(format_args!("{}: {} prompts, {tokens} tokens\n", path.display(), known.prompts()))?;
     m.finish_trace()?;
     Ok(OK)
 }

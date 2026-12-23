@@ -5,7 +5,8 @@ mod common;
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::fd::FromRawFd;
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Child, Output, Stdio};
 use std::ptr::null_mut;
@@ -13,7 +14,8 @@ use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
 
 use common::{
-    bin, code, dense_fixture, fixture, http_get, http_post, qwen4_fixture, qwen4_nvfp4_fixture, revision, run, s, stderr, stdout, three_tap_artifact, Server,
+    bin, code, dense_fixture, fixture, full_disk, http_get, http_post, qwen4_fixture, qwen4_nvfp4_fixture, revision, run, s, stderr, stdout,
+    three_tap_artifact, Server,
 };
 use serde_json::Value;
 use sparkplug_core::ids::{RecipeId, TokenId};
@@ -133,6 +135,8 @@ fn serve_refuses_what_could_not_work_before_it_reads_the_artifact() {
         ("SPARKPLUG_QUEUE_CAPACITY", "18446744073709551615", "--queue-capacity"),
         ("SPARKPLUG_MAX_CONTEXT", "10", "--max-context"),
         ("SPARKPLUG_SHUTDOWN_GRACE", "18446744073709551615", "--shutdown-grace"),
+        ("SPARKPLUG_ROUTER_MIN_K", "0", "--router-min-k"),
+        ("SPARKPLUG_ROUTER_CUM_MASS", "nan", "--router-cum-mass"),
     ] {
         let (exit, said) = serve(&[port_0, (variable, value)], &[]);
         assert!(exit == 2 && said.contains(flag), "{variable}={value:?}, exit {exit}: {said}");
@@ -394,6 +398,84 @@ fn run_reads_the_prompt_from_stdin() {
     assert_eq!(from_stdin["token_ids"], from_flag["token_ids"]);
 }
 
+/// As for `serve`: there is no artifact here, which is what would be said next.
+#[test]
+fn run_refuses_what_could_not_work_before_it_reads_the_artifact() {
+    for (flags, exit, says) in [
+        (&[][..], 6, "/nonexistent.splug: No such file or directory"),
+        (&["--trace-out", "/nonexistent/t.jsonl"], 6, "--trace-out /nonexistent/t.jsonl: No such file or directory"),
+        (&["--max-tokens", "0"], 2, "'--max-tokens <N>': 0 is not in 1.."),
+        (&["--temperature", "-1"], 2, "'--temperature <TEMPERATURE>': the temperature is a finite number, 0 or more"),
+        (&["--top-p", "0"], 2, "'--top-p <TOP_P>': it is a share, above 0 and up to 1"),
+        (&["-i", "--min-p", "nan"], 2, "'--min-p <MIN_P>': it is a share, from 0 to 1"),
+    ] {
+        let o = run(&[&["run", "/nonexistent.splug", "-p", "x"], flags].concat());
+        assert!(code(&o) == exit && stderr(&o).contains(says), "{flags:?}, exit {}: {}", code(&o), stderr(&o));
+    }
+    // How many tokens a prompt has only the model knows.
+    let o = run(&["run", s(&fixture().artifact), "--raw", "-p", &"x".repeat(100), "--max-context", "64"]);
+    let says = "sparkplug: the prompt is 101 tokens long: it and an answer do not fit into a context of 64\n";
+    assert!(code(&o) == 2 && stderr(&o).ends_with(says), "exit {}: {}", code(&o), stderr(&o));
+}
+
+/// The flight recorder empties its file, and an artifact is mapped by then: whoever reads it after that dies of it.
+#[test]
+fn run_writes_no_trace_over_what_it_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let (model, link, prompt) = (dir.path().join("own.splug"), dir.path().join("link"), dir.path().join("prompt.txt"));
+    std::fs::copy(&fixture().artifact, &model).unwrap();
+    std::os::unix::fs::symlink(&model, &link).unwrap();
+    std::fs::write(&prompt, "The quick brown fox").unwrap();
+    let read = || (std::fs::read(&model).unwrap(), std::fs::read(&prompt).unwrap());
+    let before = read();
+    for (trace, name) in [(&model, "the artifact"), (&link, "the artifact"), (&prompt, "--prompt-file")] {
+        for chat in [&[][..], &["-i"]] {
+            let o = run(&[&["run", s(&model), "--prompt-file", s(&prompt), "--max-tokens", "2", "--trace-out", s(trace)], chat].concat());
+            let says = format!("sparkplug: --trace-out {}: this is also {name}, and would overwrite it\n", s(trace));
+            assert_eq!((code(&o), stderr(&o)), (2, says), "{chat:?}");
+        }
+    }
+    assert!(read() == before, "a file that is read was changed");
+}
+
+/// A result that went to a full disk, or to a program that is gone, is not there: that is a failure, and no panic.
+#[test]
+fn what_could_not_be_printed_is_no_success() {
+    let f = fixture();
+    let (model, dir) = (s(&f.artifact), tempfile::tempdir().unwrap());
+    let (new, trace) = (dir.path().join("new.splug"), dir.path().join("trace.jsonl"));
+    let generate = ["run", model, "-p", "The quick brown fox", "--temperature", "0", "--max-tokens", "4"];
+    for args in [
+        &generate[..],
+        &[&generate[..], &["--json"]].concat(),
+        &[&generate[..], &["-i", "--trace-out", s(&trace)]].concat(),
+        &["convert", "--inspect", model],
+        &["convert", "--inspect", model, "--json"],
+        &["convert", "--verify", model],
+        &["convert", "--dry-run", "--from-safetensors", s(&f.paths.checkpoint), "-o", s(&new)],
+        &["doctor", model, "--port", "0"],
+        &["doctor", model, "--port", "0", "--json"],
+    ] {
+        let o = bin().args(args).stdin(Stdio::null()).stdout(full_disk()).output().unwrap();
+        let says = "sparkplug: stdout: No space left on device (os error 28)\n";
+        assert!(code(&o) == 6 && stderr(&o).ends_with(says), "{args:?}, exit {}: {}", code(&o), stderr(&o));
+    }
+    let last: Value = serde_json::from_str(std::fs::read_to_string(&trace).unwrap().lines().last().unwrap()).unwrap();
+    assert!(last["type"].is_string(), "the flight record is whole all the same: {last}");
+    // `sparkplug run … | head`, when `head` has what it wants.
+    let (reader, pipe) = UnixStream::pair().unwrap();
+    drop(reader);
+    let o = bin().args(generate).stdout(OwnedFd::from(pipe)).output().unwrap();
+    assert!(code(&o) == 6 && stderr(&o).ends_with("sparkplug: stdout: Broken pipe (os error 32)\n"), "exit {}: {}", code(&o), stderr(&o));
+
+    // What is said beside the answer may be lost.
+    let answer = stdout(&run(&generate));
+    for more in [&["--stats"][..], &["--stats", "-i"]] {
+        let o = bin().args(generate).args(more).stdin(Stdio::null()).stderr(full_disk()).output().unwrap();
+        assert_eq!((code(&o), stdout(&o)), (0, answer.clone()), "{more:?}");
+    }
+}
+
 /// `run -i` with these messages on stdin.
 fn chat(args: &[&str], messages: &str) -> Output {
     let mut c = bin();
@@ -456,6 +538,14 @@ fn a_chat_ends_when_the_context_is_full() {
     assert!(counts.len() == 1 && counts[0].0 + counts[0].2 == 64, "{err}");
     assert!(err.contains("(cut after ") && err.contains(": the context is full)"), "{err}");
     assert!(err.contains("tokens long, and the context holds 64"), "{err}");
+}
+
+/// A folder opens as a file does, and only reading it fails. No message was read, so there is no chat that has ended.
+#[test]
+fn a_chat_whose_input_breaks_is_an_io_error() {
+    let folder = File::open(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let o = bin().args(["run", "-i", s(&fixture().artifact)]).stdin(folder).output().unwrap();
+    assert!(code(&o) == 6 && stderr(&o).ends_with("sparkplug: stdin: Is a directory (os error 21)\n"), "exit {}: {}", code(&o), stderr(&o));
 }
 
 /// `run -i` with a person at the terminal, who is the test. The terminal is stdin alone, and a Ctrl-C is

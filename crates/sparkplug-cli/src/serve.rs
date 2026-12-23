@@ -24,9 +24,9 @@ use tokio::signal::unix::{signal, Signal, SignalKind};
 
 use crate::chat_format;
 use crate::cli::{ReasoningEffortArg, ReasoningFieldArg, ServeArgs, StreamGranularityArg};
-use crate::fail::{leave, say, Fail, Result, DEVICE_FAULT, IO, OK, UNCLASSIFIED, USAGE};
+use crate::fail::{leave, message_of, say, Fail, Result, DEVICE_FAULT, IO, OK, UNCLASSIFIED};
 use crate::memory;
-use crate::model::{self, Loaded, PoolArgs};
+use crate::model::{self, next_event, Loaded, PoolArgs};
 use crate::selfcheck;
 use crate::wire::drafter::KPolicyArg;
 use crate::wire::telemetry::{export_traces, EXPORT_GRACE};
@@ -75,11 +75,7 @@ fn device_fault(why: impl Into<String>) -> Fail {
 }
 
 fn engine_failed(context: &str, e: &EngineError) -> Fail {
-    let reason = match e {
-        EngineError::Device(m) | EngineError::Numeric(m) => m.clone(),
-        other => other.to_string(),
-    };
-    device_fault(format!("{context}: {reason}"))
+    device_fault(format!("{context}: {}", message_of(e)))
 }
 
 /// `--warmup`: one decode step before ready, so that the first request does not pay for what the
@@ -90,13 +86,12 @@ fn warm_up(m: &Loaded) -> Result<()> {
     let bos = m.engine.info().bos;
     let id = ["<pad>", "</s>", "<unk>"].iter().filter_map(|s| t.special(s)).find(|&id| id != bos).unwrap_or(0);
     let req = GenerateRequest { ignore_eos: true, ..GenerateRequest::greedy(vec![id], 1) };
-    let mut g = m.engine.submit(req).map_err(|e| Fail::new(USAGE, format!("warm-up step: {e}")))?;
+    let mut g = m.engine.submit(req).map_err(|e| Fail::from(e).of("warm-up step:"))?;
     loop {
-        match g.next_blocking() {
-            Some(Event::Finished { .. }) => return Ok(()),
-            Some(Event::Failed(e)) => return Err(engine_failed("warm-up step", &e)),
-            Some(_) => {}
-            None => return Err(engine_failed("warm-up step", &EngineError::Stopped)),
+        match next_event(g.next_blocking()) {
+            Event::Finished { .. } => return Ok(()),
+            Event::Failed(e) => return Err(engine_failed("warm-up step", &e)),
+            _ => {}
         }
     }
 }
@@ -328,16 +323,19 @@ fn forget_what_is_in_doubt(m: &Loaded, guard: &Guard) {
     }
 }
 
+/// Refuses the file of `--trace-out` if `serve` could not write it, or reads it.
+pub fn check_trace(a: &ServeArgs) -> Result<()> {
+    let known = a.artifact.as_deref().and_then(|artifact| selfcheck::file(&a.guard.self_check, artifact));
+    model::check_trace(&a.engine, [("the artifact", a.artifact.as_deref()), ("--self-check", known.as_deref())])
+}
+
 pub fn run(a: ServeArgs) -> Result<u8> {
     let reserve = memory::reserve(a.guard.memory_reserve, MemInfo::read().map_or(0, |machine| machine.total));
     let pool = pool_args(&a);
     // What can be known to be wrong is said now, and not when the model has been read.
     let cfg = server_config(&a);
     cfg.validate().map_err(Fail::usage)?;
-    if let Some(trace) = &a.engine.trace_out {
-        let writable = std::fs::OpenOptions::new().append(true).create(true).open(trace);
-        writable.map_err(|e| Fail::new(IO, format!("--trace-out {}: {e}", trace.display())))?;
-    }
+    check_trace(&a).map_err(|f| f.of("--trace-out"))?;
     if a.guard.self_check_record {
         return selfcheck::record(&a, &pool, reserve);
     }

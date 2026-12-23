@@ -106,6 +106,30 @@ pub fn parse_size(s: &str) -> Result<u64, String> {
     n.checked_mul(mul).ok_or_else(|| format!("{s:?} overflows"))
 }
 
+/// A number that `fits`, as no NaN does; `rule` says which ones do.
+fn number(s: &str, fits: impl Fn(f32) -> bool, rule: &str) -> Result<f32, String> {
+    let n: f32 = s.parse().map_err(|e| format!("{e}"))?;
+    if !fits(n) {
+        return Err(rule.into());
+    }
+    Ok(n)
+}
+
+/// `--temperature`. JSON has no NaN and no infinity: a server would be sent `null`, and sample at a temperature of its own.
+fn parse_temperature(s: &str) -> Result<f32, String> {
+    number(s, |t| t.is_finite() && t >= 0.0, "the temperature is a finite number, 0 or more")
+}
+
+/// A share that may be nothing: `--min-p`, `--fork-threshold`.
+fn parse_fraction(s: &str) -> Result<f32, String> {
+    number(s, |f| (0.0..=1.0).contains(&f), "it is a share, from 0 to 1")
+}
+
+/// A share of something that must not be lost altogether: `--top-p`, `--router-cum-mass`.
+fn parse_share(s: &str) -> Result<f32, String> {
+    number(s, |f| f > 0.0 && f <= 1.0, "it is a share, above 0 and up to 1")
+}
+
 #[cfg(test)]
 mod tests {
     use super::engine::ProfileChoice;

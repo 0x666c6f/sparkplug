@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use clap::{Args, ValueEnum};
 
-use super::{boolean, parse_size, EngineArgs};
+use super::{boolean, parse_fraction, parse_size, EngineArgs};
 
 pub mod guard;
 
@@ -126,13 +126,4 @@ fn parse_anchor_interval(s: &str) -> Result<u32, String> {
         return Err(format!("{n} is not a multiple of 64"));
     }
     Ok(n)
-}
-
-/// `--fork-threshold`: a fraction in [0, 1].
-fn parse_fraction(s: &str) -> Result<f32, String> {
-    let f: f32 = s.parse().map_err(|e| format!("{e}"))?;
-    if !(0.0..=1.0).contains(&f) {
-        return Err(format!("{f} is not in [0, 1]"));
-    }
-    Ok(f)
 }

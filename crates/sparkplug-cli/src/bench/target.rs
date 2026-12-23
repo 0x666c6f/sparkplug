@@ -15,8 +15,9 @@ use super::http::{Endpoint, HttpError, SseEnd};
 use super::k::K;
 use super::report::TargetInfo;
 use crate::cli::BenchArgs;
-use crate::fail::{Fail, Result, DEVICE_FAULT, IO, UNCLASSIFIED, USAGE};
-use crate::model::Loaded;
+use crate::fail::{Fail, Result, IO, UNCLASSIFIED, USAGE};
+use crate::model::{next_event, Loaded};
+use crate::run::failed;
 
 /// The default user message of the decode suite.
 pub const BENCH_PROMPT: &str = "Write a detailed, step-by-step explanation of how a hybrid state-space and attention language model \
@@ -315,22 +316,21 @@ pub fn generate_local(m: &Loaded, prompt: &[TokenId], max_tokens: u32, temperatu
     let before = m.engine.stats();
     let host_before = before.host_sampler_steps;
     let t0 = Instant::now();
-    let mut g = m.engine.submit(req).map_err(|e| Fail::new(USAGE, e.to_string()))?;
-    let (mut gaps, mut ttft, mut n, mut cached, mut fin) = (GapTracker::new(), None, 0u64, 0u32, None);
-    while let Some(ev) = g.next_blocking() {
-        match ev {
+    let mut g = m.engine.submit(req)?;
+    let (mut gaps, mut ttft, mut n, mut cached) = (GapTracker::new(), None, 0u64, 0u32);
+    let (reason, t) = loop {
+        match next_event(g.next_blocking()) {
             Event::Started { cached_tokens, .. } => cached = cached_tokens,
             Event::Tokens { ids, .. } => {
                 gaps.event();
                 ttft.get_or_insert_with(|| t0.elapsed());
                 n += ids.len() as u64;
             }
-            Event::Finished { reason, timings, .. } => fin = Some((reason, timings)),
-            Event::Failed(e) => return Err(Fail::new(DEVICE_FAULT, e.to_string())),
+            Event::Finished { reason, timings, .. } => break (reason, timings),
+            Event::Failed(e) => return Err(failed(&e)),
         }
-    }
+    };
     let total_s = t0.elapsed().as_secs_f64();
-    let (reason, t) = fin.ok_or_else(|| Fail::new(DEVICE_FAULT, "the generation ended without a finish event"))?;
     let after = m.engine.stats();
     Ok(Pass {
         prompt_tokens: prompt.len() as u64,

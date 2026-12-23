@@ -1,4 +1,7 @@
 //! The `sparkplug` binary: serve, run, bench, convert, export-taps, doctor (API_AND_CLI.md).
+// The macros panic where they cannot write. `fail::print` makes that a failure, and `fail::say` gives the line up.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 mod bench;
 mod chat;
 mod chat_format;

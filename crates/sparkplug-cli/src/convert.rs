@@ -6,7 +6,7 @@ use sparkplug_format::convert::{stage, Staged};
 use sparkplug_format::{dry_run, verify_with_drafter, ConvertOptions, ConvertReport, FormatError, VerifySources};
 
 use crate::cli::ConvertArgs;
-use crate::fail::{Fail, Result, GATE_FAILED, IO, OK, SOURCE_MISMATCH, USAGE};
+use crate::fail::{print, Fail, Result, GATE_FAILED, IO, OK, SOURCE_MISMATCH, USAGE};
 
 /// `--verify` failures are gate failures (8); a file that cannot be read stays an I/O error (6).
 fn verification(e: FormatError) -> Fail {
@@ -18,23 +18,20 @@ fn verification(e: FormatError) -> Fail {
 
 pub fn run(a: ConvertArgs) -> Result<u8> {
     if let Some(path) = &a.inspect {
-        if a.json {
-            println!("{}", serde_json::to_string_pretty(&inspect_json(path)?).unwrap());
-        } else {
-            print!("{}", inspect_text(path)?);
-        }
+        print(if a.json { format!("{:#}\n", inspect_json(path)?) } else { inspect_text(path)? })?;
         return Ok(OK);
     }
     let sources = VerifySources { checkpoint: a.from_safetensors.clone(), w25: a.w25.clone() };
     if let Some(path) = &a.verify {
         let r = verify_with_drafter(path, Some(&sources), a.drafter.as_deref()).map_err(verification)?;
-        println!(
-            "ok: {} tensors in {} sections, {} bytes checked, {} tensors re-derived from sources ({} rows)",
+        let mut out = format!(
+            "ok: {} tensors in {} sections, {} bytes checked, {} tensors re-derived from sources ({} rows)\n",
             r.tensors, r.sections, r.bytes_read, r.sampled_tensors, r.sampled_rows
         );
         if !r.unknown.is_empty() {
-            println!("only the checksums of tensors with a role this version does not know: {}", r.unknown.join(", "));
+            out += &format!("only the checksums of tensors with a role this version does not know: {}\n", r.unknown.join(", "));
         }
+        print(out)?;
         return Ok(OK);
     }
     if a.eagle3.is_some() {
@@ -66,20 +63,17 @@ pub fn run(a: ConvertArgs) -> Result<u8> {
     (o.force, o.verify) = (a.force, !a.no_verify);
     if a.dry_run {
         let plan = dry_run(&o)?;
-        if a.json {
-            println!("{}", serde_json::to_string_pretty(&plan.to_json()).unwrap());
-        } else {
-            print!("{}", plan.render());
-        }
+        print(if a.json { format!("{:#}\n", plan.to_json()) } else { plan.render() })?;
         return Ok(OK);
     }
     o.verify = !a.no_verify;
     let r = publish(stage(&o)?, o.verify)?;
-    println!("wrote {} ({} bytes, {} tensors, {} lossless)", r.output.display(), r.file_bytes, r.tensors, r.lossless_tensors);
-    println!("payload_blake3 {}", sparkplug_format::checksum::hex(&r.payload_blake3));
+    let mut out = format!("wrote {} ({} bytes, {} tensors, {} lossless)\n", r.output.display(), r.file_bytes, r.tensors, r.lossless_tensors);
+    out += &format!("payload_blake3 {}\n", sparkplug_format::checksum::hex(&r.payload_blake3));
     if let Some(v) = &r.verify {
-        println!("verified: {} tensors, {} sections, {} tensors re-derived from sources", v.tensors, v.sections, v.sampled_tensors);
+        out += &format!("verified: {} tensors, {} sections, {} tensors re-derived from sources\n", v.tensors, v.sections, v.sampled_tensors);
     }
+    print(out)?;
     Ok(OK)
 }
 
@@ -109,28 +103,27 @@ fn graft(a: &ConvertArgs) -> Result<u8> {
     o.git_sha = env!("SPARKPLUG_GIT_SHA").into();
     if a.dry_run {
         let plan = sparkplug_eagle3::graft::dry_run(&o).map_err(graft_failure)?;
-        if a.json {
-            println!("{}", serde_json::to_string_pretty(&plan.to_json()).unwrap());
-        } else {
-            print!("{}", plan.render());
-        }
+        print(if a.json { format!("{:#}\n", plan.to_json()) } else { plan.render() })?;
         return Ok(OK);
     }
     let r = sparkplug_eagle3::graft(&o).map_err(graft_failure)?;
     if a.json {
-        println!("{}", serde_json::to_string_pretty(&r.to_json()).unwrap());
+        print(format_args!("{:#}\n", r.to_json()))?;
         return Ok(OK);
     }
-    print!("{}", r.plan.render());
+    let mut text = r.plan.render();
     for t in &r.tensors {
         let err = if t.lossless { "exact".to_string() } else { format!("max |stored - HF| {:.3e}", t.max_abs_err) };
-        println!("  {} {} {:?} {} bytes, {err}", t.name, t.format, t.shape, t.bytes);
+        text += &format!("  {} {} {:?} {} bytes, {err}\n", t.name, t.format, t.shape, t.bytes);
     }
-    println!("wrote {} ({} bytes; convert {:.2} s, write {:.2} s, verify {:.2} s)", out.display(), r.plan.file_bytes, r.seconds[0], r.seconds[1], r.seconds[2]);
-    println!("payload_blake3 {} (base {})", sparkplug_format::checksum::hex(&r.payload_blake3), sparkplug_format::checksum::hex(&r.base_payload_blake3));
+    let [convert, write, verify] = r.seconds;
+    text += &format!("wrote {} ({} bytes; convert {convert:.2} s, write {write:.2} s, verify {verify:.2} s)\n", out.display(), r.plan.file_bytes);
+    let hex = sparkplug_format::checksum::hex;
+    text += &format!("payload_blake3 {} (base {})\n", hex(&r.payload_blake3), hex(&r.base_payload_blake3));
     if let Some(v) = &r.verify {
-        println!("verified: {} tensors, {} sections, {} bytes read", v.tensors, v.sections, v.bytes_read);
+        text += &format!("verified: {} tensors, {} sections, {} bytes read\n", v.tensors, v.sections, v.bytes_read);
     }
+    print(text)?;
     Ok(OK)
 }
 

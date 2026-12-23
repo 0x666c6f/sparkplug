@@ -1,7 +1,8 @@
 //! Failures and their exit codes (API_AND_CLI.md §1.3).
+use std::fmt::Display;
 use std::io::Write;
 
-use sparkplug_core::error::{ArchError, BackendError, EngineError, StateError};
+use sparkplug_core::error::{ArchError, BackendError, EngineError, Rejected, StateError};
 use sparkplug_format::FormatError;
 use sparkplug_ssd_cache::SsdCacheError;
 
@@ -30,6 +31,10 @@ impl Fail {
     pub fn usage(message: impl Into<String>) -> Fail {
         Fail::new(USAGE, message)
     }
+    /// The failure of `flag`, whose value the message begins with.
+    pub fn of(self, flag: &str) -> Fail {
+        Fail { message: format!("{flag} {}", self.message), ..self }
+    }
     /// The last line on stderr.
     pub fn say(&self) {
         say(format_args!("sparkplug: {}", self.message));
@@ -38,8 +43,15 @@ impl Fail {
 
 /// A line on stderr. If it cannot be written it is lost: `eprintln!` would panic, and the exit code of a server
 /// whose log is on a full disk would be that of the panic.
-pub fn say(line: impl std::fmt::Display) {
+pub fn say(line: impl Display) {
     let _ = std::io::stderr().write_all(format!("{line}\n").as_bytes());
+}
+
+/// `text` on stdout, all of it and now. It is what the command was asked for, so a command that cannot write it has
+/// failed: `println!` would panic, and whoever ignores the error calls half a file a success.
+pub fn print(text: impl Display) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    out.write_all(text.to_string().as_bytes()).and_then(|()| out.flush()).map_err(|e| Fail::new(IO, format!("stdout: {e}")))
 }
 
 /// Ends the process now. Nothing is waited for: not a thread that hangs in the driver, and not what the driver
@@ -88,7 +100,11 @@ impl From<ArchError> for Fail {
 
 impl From<StateError> for Fail {
     fn from(e: StateError) -> Fail {
-        Fail::new(OUT_OF_MEMORY, e.to_string())
+        match e {
+            // The device refused, and not only for want of memory.
+            StateError::Backend(b) => b.into(),
+            StateError::Exhausted(_) => Fail::new(OUT_OF_MEMORY, e.to_string()),
+        }
     }
 }
 
@@ -97,6 +113,14 @@ impl From<SsdCacheError> for Fail {
     fn from(e: SsdCacheError) -> Fail {
         let code = if matches!(e, SsdCacheError::Config(_)) { USAGE } else { IO };
         Fail::new(code, e.to_string())
+    }
+}
+
+/// What an engine says of its error, without the name of the variant that `Display` puts around it.
+pub fn message_of(e: &EngineError) -> &str {
+    match e {
+        EngineError::Device(why) | EngineError::Numeric(why) | EngineError::Config(why) | EngineError::Arch(why) => why,
+        EngineError::Stopped => "the engine has stopped",
     }
 }
 
@@ -109,6 +133,44 @@ impl From<EngineError> for Fail {
             EngineError::Arch(_) => INVALID_ARTIFACT,
             EngineError::Stopped => UNCLASSIFIED,
         };
-        Fail::new(code, e.to_string())
+        Fail::new(code, message_of(&e))
+    }
+}
+
+/// A request that a command makes of its flags. Only what is wrong with the flags is a usage error. An engine that takes no
+/// more requests has failed: no command stops its engine before the last one.
+impl From<Rejected> for Fail {
+    fn from(e: Rejected) -> Fail {
+        match e {
+            Rejected::TooLong { prompt, max_context } => {
+                Fail::usage(format!("the prompt is {prompt} tokens long: it and an answer do not fit into a context of {max_context}"))
+            }
+            Rejected::Invalid(why) => Fail::usage(why),
+            Rejected::QueueFull => Fail::new(UNCLASSIFIED, "the queue of the engine is full"),
+            Rejected::NotAccepting => Fail::new(DEVICE_FAULT, message_of(&EngineError::Stopped)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_exit_code_says_whose_fault_it_is() {
+        let of = |f: Fail| (f.code, f.message);
+        assert_eq!(of(StateError::Exhausted("no slot".into()).into()).0, OUT_OF_MEMORY);
+        assert_eq!(of(StateError::Backend(BackendError::OutOfMemory(7)).into()).0, OUT_OF_MEMORY);
+        assert_eq!(of(StateError::Backend(BackendError::Unsupported("a pool".into())).into()).0, DEVICE_UNSUPPORTED);
+
+        assert_eq!(of(EngineError::Config("--mtp-k 9".into()).into()), (USAGE, "--mtp-k 9".into()));
+        assert_eq!(of(EngineError::Numeric("non-finite logits".into()).into()), (DEVICE_FAULT, "non-finite logits".into()));
+        assert_eq!(of(EngineError::Stopped.into()), (UNCLASSIFIED, "the engine has stopped".into()));
+
+        let too_long = Rejected::TooLong { prompt: 4096, max_context: 4096 };
+        assert_eq!(of(too_long.into()), (USAGE, "the prompt is 4096 tokens long: it and an answer do not fit into a context of 4096".into()));
+        assert_eq!(of(Rejected::Invalid("empty prompt".into()).into()), (USAGE, "empty prompt".into()));
+        assert_eq!(of(Rejected::NotAccepting.into()), (DEVICE_FAULT, "the engine has stopped".into()), "nothing is wrong with the flags");
+        assert_eq!(of(Fail::new(IO, "x.jsonl: no room").of("--trace-out")), (IO, "--trace-out x.jsonl: no room".into()));
     }
 }

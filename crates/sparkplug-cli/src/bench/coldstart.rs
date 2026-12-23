@@ -6,21 +6,21 @@
 //!
 //! The child is this binary, with the engine flags of this command and `serve`'s defaults for
 //! everything else; `--serve-arg` passes one more argument through.
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use clap::ValueEnum;
+use clap::{CommandFactory, ValueEnum};
 use serde_json::{json, Value};
 use sparkplug_core::ids::RecipeId;
 
 use super::http::Endpoint;
-use super::k::K;
 use super::report::{Cmp, Criterion, Gate, Section, Table, TargetInfo};
 use super::{min_median_max, off_default, target, DEFAULT_CHECKPOINT_BUDGET, DEFAULT_CONCURRENCY};
-use crate::cli::{BenchArgs, EngineArgs};
+use crate::cli::{BenchArgs, Cli, EngineArgs};
 use crate::fail::{Fail, Result, IO, UNCLASSIFIED, USAGE};
 use crate::startup::{Startup, STAGES, TOTAL_BUDGET_S};
 
@@ -53,7 +53,7 @@ fn engine_argv(e: &EngineArgs) -> Vec<String> {
         "--max-context".into(),
         e.max_context.to_string(),
         "--mtp-k".into(),
-        K::of(e).to_string(),
+        e.mtp_k.to_string(),
         "--residency".into(),
         e.residency.name().into(),
         "--mlock".into(),
@@ -72,7 +72,12 @@ fn engine_argv(e: &EngineArgs) -> Vec<String> {
         e.mtp_full_batch.to_string(),
         "--cpu-affinity".into(),
         e.cpu_affinity.to_string(),
+        "--ram-tier".into(),
+        e.ram_tier.to_string(),
     ];
+    if let Some(dir) = &e.ssd_cache.dir {
+        v.extend(["--ssd-cache".into(), dir.display().to_string(), "--ssd-cache-budget".into(), e.ssd_cache.budget.to_string()]);
+    }
     v.extend(e.drafts.argv());
     if !e.router_unpruned_blocks.is_empty() {
         v.extend(["--router-unpruned-blocks".into(), e.router_unpruned_blocks.iter().map(u16::to_string).collect::<Vec<_>>().join(",")]);
@@ -92,6 +97,14 @@ fn engine_argv(e: &EngineArgs) -> Vec<String> {
         }
     }
     v
+}
+
+/// The variables that `serve` reads its flags from. The child gets none of them: it runs with what its command line says,
+/// which is what the report lists, whatever else is set in the shell that measures.
+fn variables_of_serve() -> Vec<OsString> {
+    let cli = Cli::command();
+    let serve = cli.find_subcommand("serve").expect("a command of this binary");
+    serve.get_arguments().filter_map(|flag| flag.get_env().map(OsString::from)).collect()
 }
 
 /// The command line of the child, after the program name.
@@ -189,13 +202,10 @@ fn last_lines(tail: &[String]) -> String {
 /// One start, given `deadline` to answer.
 fn start_once(exe: &Path, argv: &[String], kind: &'static str, deadline: Duration) -> Result<Start> {
     let mut cmd = Command::new(exe);
-    cmd.args(argv)
-        .env_remove("SPARKPLUG_MODEL")
-        .env_remove("SPARKPLUG_PORT")
-        .env_remove("SPARKPLUG_HOST")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+    cmd.args(argv).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    for variable in variables_of_serve() {
+        cmd.env_remove(variable);
+    }
     // A suite before this one may have opened an engine under `--cpu-affinity`. A server that somebody else
     // starts has all CPUs to begin with, whatever it does with them.
     crate::cpu_affinity::give_back();
@@ -458,14 +468,14 @@ pub fn run(a: &BenchArgs) -> Result<Section> {
 mod tests {
     use super::*;
     use clap::Parser;
+    use std::collections::BTreeSet;
 
     #[test]
     fn the_child_gets_the_engine_flags_of_this_command() {
         let argv =
             ["sparkplug", "bench", "x.splug", "--suite", "cold-start", "--max-context", "1024", "--no-head-screen", "--mlock", "off", "--backend", "reference"];
-        let a = match crate::cli::Cli::parse_from(argv.iter().chain(&["--serve-arg=--warmup", "--checkpoint-budget", "64MiB", "--cpu-affinity", "5-9,15-19"]))
-            .command
-        {
+        let more = ["--serve-arg=--warmup", "--checkpoint-budget", "64MiB", "--cpu-affinity", "5-9,15-19", "--ram-tier", "1MiB", "--ssd-cache", "/a/cache"];
+        let a = match crate::cli::Cli::parse_from(argv.iter().chain(&more)).command {
             crate::cli::Command::Bench(a) => a,
             _ => unreachable!(),
         };
@@ -474,7 +484,6 @@ mod tests {
         let has = |flag: &str, value: &str| v.windows(2).any(|w| w[0] == flag && w[1] == value);
         assert!(has("--max-context", "1024") && has("--mlock", "off") && has("--backend", "reference") && has("--residency", "auto"), "{v:?}");
         assert!(has("--max-concurrency", "8") && has("--checkpoint-budget", "67108864") && has("--router-unpruned-blocks", "27"), "{v:?}");
-        assert!(has("--cpu-affinity", "5-9,15-19"), "{v:?}");
         assert!(v.contains(&"--no-head-screen".to_string()) && !v.contains(&"--no-telemetry".to_string()));
         assert_eq!(v.last().unwrap(), "--warmup");
         // `serve` parses what was built.
@@ -483,10 +492,36 @@ mod tests {
         assert!(matches!(crate::cli::Cli::try_parse_from(full).map(|c| c.command), Ok(crate::cli::Command::Serve(_))));
         // A smaller server starts sooner: its start is not the gate's.
         let off = off_protocol(&a, GATE_RUNS);
-        assert!(off.len() == 1 && off[0].ends_with("changed --max-context, --no-head-screen, --cpu-affinity, --checkpoint-budget, --serve-arg"), "{off:?}");
+        let changed = "changed --max-context, --no-head-screen, --cpu-affinity, --ram-tier, --ssd-cache, --checkpoint-budget, --serve-arg";
+        assert!(off.len() == 1 && off[0].ends_with(changed), "{off:?}");
         let crate::cli::Command::Bench(plain) = crate::cli::Cli::parse_from(&argv[..5]).command else { unreachable!() };
         assert!(off_protocol(&plain, GATE_RUNS).is_empty());
         assert_eq!(off_protocol(&plain, 2), ["the gate is the median of 5 starts; this run made 2"]);
+    }
+
+    /// The report lists the engine flags of this command. One that the child does not get is not measured, as `--ram-tier`
+    /// and `--ssd-cache` were not, and one that it cannot read ends it: with `--k-policy auto` it was given `--mtp-k auto`.
+    #[test]
+    fn the_child_runs_with_every_engine_flag_that_there_is() {
+        let given = "--backend reference --profile moe --max-context 1024 --mtp-k 3 --k-policy auto --drafter hybrid --host-drafts 5 --step-costs row=1.6 \
+                     --residency pageable --mlock off --serial-start --cpu-affinity 5-9,15-19 --router-min-k 4 --router-cum-mass 0.5 \
+                     --router-unpruned-blocks 1,2 --no-router-pruning --no-head-screen --no-draft-screen --packed-scales --no-dual-stream --step-batch 2 \
+                     --mtp-full-batch 3 --expert-ring --head-audit 7 --precapture none --no-telemetry --ram-tier 1MiB --ssd-cache /a/cache \
+                     --ssd-cache-budget 2MiB";
+        let given: Vec<&str> = given.split_whitespace().collect();
+        let cli = Cli::command();
+        let flags = |command: &str| cli.find_subcommand(command).unwrap().get_arguments().filter_map(|a| a.get_long()).collect::<BTreeSet<_>>();
+        // The key is for the server at --url, the trace of an engine in this process, and the other two are no engine flags.
+        let elsewhere = ["api-key", "checkpoint-budget", "max-concurrency", "trace-out"];
+        let left_out: Vec<_> = flags("bench").intersection(&flags("serve")).copied().filter(|flag| !given.contains(&format!("--{flag}").as_str())).collect();
+        assert_eq!(left_out, elsewhere, "an engine flag that this test does not know");
+
+        let bench = Cli::try_parse_from(["sparkplug", "bench", "x.splug", "--suite", "cold-start"].iter().chain(&given)).unwrap();
+        let crate::cli::Command::Bench(a) = bench.command else { unreachable!() };
+        let child = serve_argv(&a, Path::new("x.splug"));
+        let serve = Cli::try_parse_from(["sparkplug".to_string()].iter().chain(&child)).unwrap();
+        let crate::cli::Command::Serve(serve) = serve.command else { unreachable!() };
+        assert_eq!(format!("{:#?}", serve.engine), format!("{:#?}", a.engine), "{child:?}");
     }
 
     /// `/bin/sh -c script`, as a server that starts `kind`.
@@ -516,6 +551,18 @@ mod tests {
         assert_eq!((e.code, e.message.as_str()), (IO, "the server exited with Some(6) before it was ready: no such artifact"));
         let (e, _) = sh("exit 77", Duration::from_secs(60));
         assert_eq!((e.code, e.message.as_str()), (UNCLASSIFIED, "the server exited with Some(77) before it was ready: it wrote nothing"));
+    }
+
+    /// `SPARKPLUG_SELF_CHECK_RECORD=1` in the shell made the child write known answers beside the artifact, and
+    /// `SPARKPLUG_WARMUP=1` timed a start that the report did not describe.
+    #[test]
+    fn no_variable_of_serve_reaches_the_child() {
+        let gone = variables_of_serve();
+        for name in ["MODEL", "HOST", "PORT", "WARMUP", "TRACE_OUT", "SELF_CHECK_RECORD", "API_KEY", "SSD_CACHE", "RAM_TIER", "MTP_K"] {
+            assert!(gone.contains(&OsString::from(format!("SPARKPLUG_{name}"))), "{name}: {gone:?}");
+        }
+        // What the child logs, and how, is no setting of what is measured.
+        assert!(!gone.iter().any(|name| name.to_string_lossy().starts_with("SPARKPLUG_LOG_")), "{gone:?}");
     }
 
     /// Under `--cpu-affinity` an engine that ran here before has left this thread some of the CPUs. A server
