@@ -120,6 +120,11 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Changed
 
+- A conversion of a hybrid checkpoint names the vision encoder that it leaves out, in the plan and in the notes of
+  `META_PROVENANCE`.
+- A conversion refuses what no runtime can use: a norm epsilon or a factor of Muse-Glimmer or of a drafter that is 0 or
+  infinite in FP32, a context of 0 tokens, W25 experts with a side that is no multiple of 64, a `tekken.json` that does
+  not load, and a shortlist for a hybrid checkpoint without a draft layer.
 - When its memory is full, the prefix cache keeps longest what the next request with the same beginning resumes from: the
   points where requests have parted from a cached conversation go after its regular checkpoints, and the deepest
   checkpoint before the end of its last prompt goes last.
@@ -192,6 +197,9 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- A device that runs out of memory or fails while weights are placed is no longer reported as an error of the file.
+- `convert --verify` calls an artifact whose tokenizer does not parse an invalid artifact, and a W25 file that is cut
+  short no W25 file, instead of an I/O error.
 - `sparkplug export-taps --backend shadow` holds the capture to what it compares. It used to compare every launch and
   ask for none of it: an export ended with 0 and its shards, whatever the device had made. A comparison out of
   tolerance, or a kernel family that the device does not run, now ends it with 9 before the sequence is written, and
