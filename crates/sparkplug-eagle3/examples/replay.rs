@@ -8,7 +8,9 @@
 //!
 //! - The artifacts have the trunk that the shards were exported from (`sparkplug export-taps --raw-taps`),
 //!   and an MTP drafter each, a plain one or a 3-tap one.
-//! - `--k`: the most drafts to a window, 1 to 7.
+//! - `--k`: the most drafts to a window, 1 to 7. Beside the steps with exactly so many there are those that the
+//!   engine takes if it picks the number itself, as it does unless a request names one: `≤ K` in the table, for
+//!   a stream that has the device to itself.
 //! - `--prompt`: how many tokens of every text are its prompt. Not needed for texts that were written
 //!   greedily: their teacher tells.
 //! - `--ranks`: writes down which candidate the tokens were, window by window, with the last artifact at the
@@ -20,11 +22,12 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use sparkplug_core::engine::StepCosts;
 use sparkplug_core::weights::{MetaKind, WeightStore};
 use sparkplug_eagle3::graft::arch_of;
 use sparkplug_eagle3::replay::{check, greedy_prompt};
 use sparkplug_eagle3::splug::taps;
-use sparkplug_eagle3::{load, replay, walk, DrafterWeights, Estimate, Replay, TapShardReader, Walk};
+use sparkplug_eagle3::{load, replay, walk, walk_priced, DrafterWeights, Estimate, Replay, TapShardReader, Walk};
 use sparkplug_format::{MlockPolicy, MmapStore, OpenOptions, ResidencyPolicy};
 
 const USAGE: &str = "usage: replay <stock.splug> [<eagle3.splug>]... --shard FILE [--shard FILE]... [--k 1..7] [--prompt N] [--ranks FILE]";
@@ -89,6 +92,9 @@ fn texts(w: &DrafterWeights, args: &Args) -> Result<Vec<Replay>, Box<dyn Error>>
             let prompt = prompt.ok_or_else(|| at(&"a text that was not written greedily: --prompt has to say how long its prompt is"))?;
             let text = replay(w, &shard.header().config, &seq, prompt, args.k).map_err(|e| at(&e))?;
             eprintln!("text {}: {} tokens behind a prompt of {prompt}, {:.1} s", out.len() + 1, seq.token_ids.len() - prompt, began.elapsed().as_secs_f64());
+            if text.not_finite() > 0 {
+                eprintln!("  behind {} of them the drafter had no finite scores: its weights overflow", text.not_finite());
+            }
             out.push(text);
         }
     }
@@ -97,6 +103,12 @@ fn texts(w: &DrafterWeights, args: &Args) -> Result<Vec<Replay>, Box<dyn Error>>
 
 fn percent(e: Estimate) -> String {
     format!("{:+.1} ± {:.1} %", 100.0 * e.value, 100.0 * e.error)
+}
+
+/// Of the drafts at each place in the window those that were kept, if there were any.
+fn kept(w: &Walk) -> String {
+    let share = |(kept, all): (&u64, &u64)| if *all > 0 { format!("{:.3}", *kept as f64 / *all as f64) } else { "–".into() };
+    w.accepted.iter().zip(&w.drafted).map(share).collect::<Vec<_>>().join(" ")
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -118,12 +130,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("Tokens that steps emit: {tokens}. Texts: {}.\n", base.len());
     println!("| drafter | K | tokens per step | against {first} | against {first} at K = {usual} | drafts kept, by position |");
     println!("|---|--:|--:|--:|--:|---|");
+    let at_usual = walk(base, usual);
     for (name, texts) in &drafters {
+        let row = |k: String, w: Walk, same: Walk| {
+            let e = w.per_step();
+            println!("| {name} | {k} | {:.3} ± {:.3} | {} | {} | {} |", e.value, e.error, percent(w.gain(&same)), percent(w.gain(&at_usual)), kept(&w));
+        };
         for k in 1..=args.k {
-            let w: Walk = walk(texts, k);
-            let (e, same, usual) = (w.per_step(), percent(w.gain(&walk(base, k))), percent(w.gain(&walk(base, usual))));
-            let kept: Vec<String> = w.accepted.iter().zip(&w.drafted).map(|(a, d)| format!("{:.3}", *a as f64 / *d as f64)).collect();
-            println!("| {name} | {k} | {:.3} ± {:.3} | {same} | {usual} | {} |", e.value, e.error, kept.join(" "));
+            row(k.to_string(), walk(texts, k), walk(base, k));
+        }
+        for most in usual..=args.k {
+            let priced = |texts: &[Replay]| walk_priced(texts, most, StepCosts::default());
+            row(format!("≤ {most}"), priced(texts), priced(base));
         }
     }
     println!("\nA gain is gone once a step takes that much longer.\n");

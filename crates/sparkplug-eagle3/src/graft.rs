@@ -40,7 +40,7 @@ use sparkplug_format::{FormatError, VerifyReport};
 
 use crate::arch::Eagle3Arch;
 use crate::inventory::{known_file, DrafterKind, HfError, HfFile, HfOverlay, QscaleCheck, TrainingMeta, HF_REPO, HF_REVISION};
-use crate::splug::{convert_with, plan_with, unused_with, Converted, DrafterError, FcFormat, Formats, Precision};
+use crate::splug::{check_scales, checked_plan, convert_with, plan_with, unused_with, Converted, DrafterError, FcFormat, Formats, Precision};
 
 /// What to graft onto what.
 #[derive(Debug, Clone)]
@@ -162,7 +162,8 @@ fn dims(t: &TensorDesc) -> Vec<usize> {
 /// read with the engine's defaults (`HybridDims::from_params`: `norm_eps` 1e-5,
 /// `squared_relu_tanh_clamp_scale` 16, `moe.routed_scale` 1); the MTP layer, the routed-expert
 /// geometry, the shared expert's width and the shortlist come from the MTP tensors. The taps are
-/// [`default_taps`], or `[0, 0, 0]` (none) where there is no default.
+/// [`default_taps`], or `[0, 0, 0]` (none) where there is no default. Everything else is checked
+/// ([`Eagle3Arch::check`]).
 pub fn arch_of(art: &Artifact, params: &[u8]) -> Result<Eagle3Arch, GraftError> {
     let v: serde_json::Value = serde_json::from_slice(params).map_err(|e| GraftError::Base(FormatError::Invalid(format!("META_PARAMS: {e}"))))?;
     let at = |path: &str| -> &serde_json::Value {
@@ -191,16 +192,21 @@ pub fn arch_of(art: &Artifact, params: &[u8]) -> Result<Eagle3Arch, GraftError> 
     if int("n_kv_heads")? != 1 {
         return Err(GraftError::Mismatch("DSA with more than one KV head".into()));
     }
-    let ex = dims(find(TensorRole::MoeExperts, "the routed experts")?);
-    let shared = dims(find(TensorRole::MoeSharedW1, "the shared expert")?);
-    let head = dims(find(TensorRole::MtpDraftHead, "the draft head: convert the base with --shortlist")?);
+    let ex = find(TensorRole::MoeExperts, "the routed experts")?;
+    let shared = find(TensorRole::MoeSharedW1, "the shared expert")?;
+    let head = find(TensorRole::MtpDraftHead, "the draft head: convert the base with --shortlist")?;
     find(TensorRole::MtpShortlistIds, "the shortlist")?;
     find(TensorRole::MoeRouterBias, "the router biases")?;
     find(TensorRole::MtpIdxNorms, "the indexer norms")?;
     let experts = int("moe.num_experts")?;
-    if ex.len() != 3 || ex[0] != experts {
-        return Err(GraftError::Mismatch(format!("routed experts {ex:?}, META_PARAMS has {experts} experts")));
-    }
+    let (n_mid, k_lat) = match dims(ex)[..] {
+        [e, n_mid, k_lat] if e == experts => (n_mid, k_lat),
+        ref other => return Err(GraftError::Mismatch(format!("{} is {other:?}; META_PARAMS has {experts} experts", ex.name))),
+    };
+    let rows = |t: &TensorDesc| match dims(t)[..] {
+        [n, k] if k == d => Ok(n),
+        ref other => Err(GraftError::Mismatch(format!("{} is {other:?}, and no matrix of {d} columns", t.name))),
+    };
     if let Some(p) = v["hybrid_layer_pattern"].as_str() {
         let blocks = parse_pattern(p).map_err(GraftError::Base)?.len();
         if blocks != ml as usize {
@@ -221,11 +227,12 @@ pub fn arch_of(art: &Artifact, params: &[u8]) -> Result<Eagle3Arch, GraftError> 
         experts,
         top_k: int("moe.num_experts_per_tok")?,
         routed_scale: float("moe.routed_scale", 1.0),
-        expert: ExpertGeom { n_mid: ex[1], k_lat: ex[2] },
-        shared_hidden: shared[0],
+        expert: ExpertGeom { n_mid, k_lat },
+        shared_hidden: rows(shared)?,
         clamp: float("squared_relu_tanh_clamp_scale", 16.0),
-        shortlist: head[0],
+        shortlist: rows(head)?,
     };
+    a.check().map_err(|why| GraftError::Mismatch(format!("no drafter has the base's dimensions: {why}")))?;
     if let Some(e) = art.find(TensorRole::EmbedTok, None) {
         if dims(e) != [a.vocab, d] {
             return Err(GraftError::Mismatch(format!("{} is {:?}; META_PARAMS has vocab {} and dim {d}", e.name, dims(e), a.vocab)));
@@ -436,11 +443,11 @@ fn prepare(opts: &GraftOptions) -> Result<Prepared, GraftError> {
         DrafterKind::Plain => {}
     }
     let formats = Formats { precision: Precision::Production, fc: opts.fc.unwrap_or_default(), kind };
-    let len = std::fs::metadata(&opts.drafter).map_err(io(&opts.drafter))?.len();
+    let plan = checked_plan(&arch, formats)?;
     let sha256 = overlay.sha256()?;
     let identity = DrafterIdentity {
         path: opts.drafter.clone(),
-        bytes: len,
+        bytes: overlay.bytes(),
         sha256,
         published: known_file(&sha256),
         published_layout: overlay.is_published_layout(),
@@ -457,7 +464,6 @@ fn prepare(opts: &GraftOptions) -> Result<Prepared, GraftError> {
         return Err(GraftError::Base(FormatError::Invalid("two MTP sections".into())));
     }
     let ml = arch.mtp_layer();
-    let plan = plan_with(&arch, formats);
     let planned: Vec<TensorDesc> = plan.iter().map(|t| t.desc(ml)).collect();
     let fresh = |role: u16| role == TensorRole::MtpFc3Tap as u16 || role == TensorRole::MtpTaps as u16;
     let (mut replaced, mut added, mut removed, mut kept) = (vec![], vec![], vec![], vec![]);
@@ -724,10 +730,12 @@ fn capacity(estimate: &[u8], page: u64) -> u64 {
     up(estimate.len() as u64 + PROVENANCE_SLACK, page)
 }
 
-/// What [`graft`] would write, without converting or writing anything. Reads the base's index and
-/// metadata and the drafter's header, scales and weights (for the SHA-256 and the scale checks).
+/// What [`graft`] would write, without writing anything, or why it would refuse the drafter. Reads the
+/// base's index and metadata and the drafter's header, scales and weights (for the SHA-256 and to see that
+/// they are finite and that the scales fit them).
 pub fn dry_run(opts: &GraftOptions) -> Result<GraftPlan, GraftError> {
     let p = prepare(opts)?;
+    check_scales(&p.arch, p.formats, &p.overlay)?;
     let est = provenance(&p, &opts.git_sha, None);
     let cap = capacity(&est, p.art.header.align_tensor as u64);
     let lay = layout(&p, None, est, cap)?;

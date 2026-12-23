@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use sparkplug_core::arch::WindowLimits;
 use sparkplug_core::backend::{Backend, Dev, KernelCall, SpkSlotView, SpkStepCtl, SPK_DSA_APPEND, SPK_RN_TAP, SPK_SV_VERIFY};
-use sparkplug_core::engine::{emitted_tokens, Engine, EngineConfig, EngineParts, GenerateRequest, HeadConfig, KPolicy, RouterConfig};
+use sparkplug_core::engine::{emitted_tokens, CostLine, Engine, EngineConfig, EngineParts, GenerateRequest, HeadConfig, KPolicy, RouterConfig, StepCosts};
 use sparkplug_core::geometry::{index_key_bytes, kv_row_bytes};
 use sparkplug_core::numerics::{bf16_slice_to_f32, bf16_to_f32, e4m3_to_f32, f32_slice, f32_to_bf16, f32_to_bf16_bytes};
 use sparkplug_core::sampler::SamplingParams;
@@ -78,6 +78,11 @@ impl Rig {
 
     /// The answer to `request`, with `k` drafts in every window that has room for them.
     fn run(&self, artifact: &[u8], request: GenerateRequest, k: u8) -> Run {
+        self.serve(artifact, vec![request], k, KPolicy::Fixed)
+    }
+
+    /// The answers of one engine to `requests`, one after the other, with up to `k` drafts to a window.
+    fn serve(&self, artifact: &[u8], requests: Vec<GenerateRequest>, k: u8, k_policy: KPolicy) -> Run {
         let store = Arc::new(MemStore::from_bytes(artifact).unwrap());
         let arch = model_with_window(store.as_ref(), &RouterConfig::default(), WindowLimits::for_k(k.max(2)).unwrap()).unwrap();
         let mut shared = SharedBackend::new();
@@ -86,10 +91,13 @@ impl Rig {
         let seen = Arc::new(Mutex::new(Seen::default()));
         let backend = InterposedBackend::new(shared).after(watch(&self.a, seen.clone()));
         let head = HeadConfig { screen: false, ..Default::default() };
-        let cfg = EngineConfig { max_context: 256, default_k: k, k_policy: KPolicy::Fixed, head, ..Default::default() };
+        let cfg = EngineConfig { max_context: 256, default_k: k, k_policy, head, ..Default::default() };
         let engine = Engine::open(cfg, EngineParts { arch, weights: store, backend: Box::new(backend), pool: Box::new(pool) }).unwrap();
-        let mut text = request.prompt.clone();
-        text.extend(emitted_tokens(&engine.submit(request).unwrap().collect_blocking()));
+        let mut text = vec![];
+        for request in requests {
+            text.extend(&request.prompt);
+            text.extend(emitted_tokens(&engine.submit(request).unwrap().collect_blocking()));
+        }
         let t = engine.telemetry();
         let by = |of: &dyn Fn(usize) -> u64| (0..k as usize).map(of).collect();
         let (drafted, accepted) = (by(&|p| t.mtp_drafted(p)), by(&|p| t.mtp_accepted(p)));
@@ -133,9 +141,9 @@ impl TapPrefillProvider for Trunk<'_> {
     }
 }
 
-/// A request that ran.
+/// What an engine ran.
 struct Run {
-    /// The prompt and what the engine emitted behind it.
+    /// The prompt and what the engine emitted behind it, request after request.
     text: Vec<u32>,
     seen: Seen,
     steps: u64,
@@ -212,6 +220,15 @@ fn watch(a: &Eagle3Arch, seen: Arc<Mutex<Seen>>) -> AfterLaunch {
             }
             _ => {}
         }
+    })
+}
+
+/// What `of` makes of each of them. They have nothing to do with one another, so each has a thread: not one of
+/// rayon's, whose pool the kernels of the engines that they wait for need.
+fn side_by_side<T: Sync, R: Send>(all: &[T], of: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    std::thread::scope(|s| {
+        let threads: Vec<_> = all.iter().map(|one| s.spawn(|| of(one))).collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
     })
 }
 
@@ -307,17 +324,16 @@ fn a_replay_of_an_export_takes_the_steps_of_the_engine() {
     let requests = [(prompt(1, 9), 60, SamplingParams::greedy()), (prompt(2, 3), 30, SamplingParams::greedy()), (prompt(3, 20), 40, drawn)];
     let texts = requests.each_ref().map(|(first, n, sampling)| rig.run(&trunk, ask(first, *n, sampling), 0).text);
     let (shard, seqs) = rig.exported(&trunk, &texts.each_ref().map(|t| &t[..]));
-    let (mut held, mut kept_stops) = (vec![0; 7], 0);
-    for drafter in DRAFTERS {
-        let artifact = rig.grafted(drafter);
-        let w = rig.weights(&artifact);
+    let counts = side_by_side(&DRAFTERS.map(|drafter| (drafter, rig.grafted(drafter))), |(drafter, artifact)| {
+        let (mut held, mut kept_stops) = ([0; 7], 0);
+        let w = rig.weights(artifact);
         for ((first, n, sampling), seq) in requests.iter().zip(&seqs) {
             let whole = replay(&w, &shard, seq, first.len(), 7).unwrap();
             let short = stopped(seq, first.len());
             let ended = replay(&w, &shard, &short, first.len(), 7).unwrap();
             for k in [2, 3, 7] {
                 let at = format!("{drafter:?}, K = {k}, a prompt of {}", first.len());
-                let r = rig.run(&artifact, ask(first, *n, sampling), k);
+                let r = rig.run(artifact, ask(first, *n, sampling), k);
                 let walked = walk(std::slice::from_ref(&whole), k as usize);
                 assert_eq!(r.text, seq.token_ids, "{at}");
                 assert_eq!((walked.steps, &walked.drafted, &walked.accepted), (r.steps, &r.drafted, &r.accepted), "{at}");
@@ -327,7 +343,7 @@ fn a_replay_of_an_export_takes_the_steps_of_the_engine() {
                 // The engine does not see a stop token coming: its windows are full ones up to the end, and the
                 // stop token may be a draft that it keeps. It takes the same steps all the same.
                 let stop = GenerateRequest { stop_token_ids: short.token_ids.last().copied().into_iter().collect(), ..ask(first, n + 8, sampling) };
-                let r = rig.run(&artifact, stop, k);
+                let r = rig.run(artifact, stop, k);
                 let walked = walk(std::slice::from_ref(&ended), k as usize);
                 assert_eq!((&r.text, r.steps), (&short.token_ids, walked.steps), "{at}, ended by a stop token");
                 assert_eq!(r.drafted, vec![r.steps; k as usize], "{at}");
@@ -336,11 +352,52 @@ fn a_replay_of_an_export_takes_the_steps_of_the_engine() {
                 kept_stops += more;
             }
         }
-    }
+        (held, kept_stops)
+    });
+    let held: [u64; 7] = std::array::from_fn(|p| counts.iter().map(|c| c.0[p]).sum());
     assert!(held[0] > 300 && held[3] > 0, "there was something to accept, at every depth up to the fourth: {held:?}");
-    assert!(kept_stops > 0, "no stop token was a draft");
+    assert!(counts.iter().any(|c| c.1 > 0), "no stop token was a draft");
     // The teacher tells where the prompt of a greedy text ends, and not where that of a drawn one does.
     for ((first, _, sampling), seq) in requests.iter().zip(&seqs) {
         assert_eq!(greedy_prompt(seq) == Some(first.len()), sampling.temperature == 0.0);
     }
+}
+
+/// Unless a request names a K, the engine weighs every draft: by what a step takes, and by what became of the
+/// last ones.
+#[test]
+fn a_priced_walk_takes_the_steps_that_the_engine_picks() {
+    let rig = Rig::new(fixture::tiny());
+    let trunk = rig.grafted(DRAFTERS[0]);
+    let drawn = SamplingParams { temperature: 0.3, seed: 5, ..SamplingParams::greedy() };
+    // One engine answers them all and counts its programs. The shortest answers there are stand between long ones.
+    let requests = [(1, 9, 200), (2, 3, 1), (4, 5, 2), (3, 20, 150), (5, 7, 3)].map(|(seed, n, answer)| {
+        let sampling = if seed == 3 { drawn.clone() } else { SamplingParams::greedy() };
+        ask(&prompt(seed, n), answer, &sampling)
+    });
+    let texts = requests.each_ref().map(|request| rig.run(&trunk, request.clone(), 0).text);
+    let (shard, seqs) = rig.exported(&trunk, &texts.each_ref().map(|t| &t[..]));
+    // Beside the usual costs those of an engine whose rows cost next to nothing, and of one that does little else.
+    let line = |line: CostLine| line.costs().unwrap();
+    let costs =
+        [StepCosts::default(), line(CostLine { row_ms: 0.1, ..Default::default() }), line(CostLine { pass_ms: 2.0, row_ms: 2.0, ..Default::default() })];
+    // Two drafters that are often right, and the base's own, which hardly ever is.
+    let base = std::fs::read(rig.dir.path().join("base.splug")).unwrap();
+    let seen = side_by_side(&[rig.grafted(DRAFTERS[0]), rig.grafted(DRAFTERS[3]), base], |artifact| {
+        let w = rig.weights(artifact);
+        let replays: Vec<Replay> = requests.iter().zip(&seqs).map(|(r, seq)| replay(&w, &shard, seq, r.prompt.len(), 7).unwrap()).collect();
+        [(2, costs[0]), (7, costs[0]), (7, costs[1]), (7, costs[2])].map(|(most, costs)| {
+            let r = rig.serve(artifact, requests.to_vec(), most, KPolicy::Priced(costs));
+            let walked = walk_priced(&replays, most as usize, costs);
+            assert_eq!(r.text, texts.concat());
+            assert_eq!((walked.steps, &walked.drafted, &walked.accepted), (r.steps, &r.drafted, &r.accepted), "K <= {most}, {costs:?}");
+            r.drafted
+        })
+    });
+    // There was something to pick: more drafts the less a row costs, and few of a drafter that is never right.
+    for drafts in &seen {
+        let [usual, cheap, dear] = [1, 2, 3].map(|costs| drafts[costs].iter().sum::<u64>());
+        assert!(dear < usual && usual < cheap, "{drafts:?}");
+    }
+    assert!(seen[0][2][3] > 0 && 5 * seen[2][3][0] < seen[0][3][0], "{seen:?}");
 }

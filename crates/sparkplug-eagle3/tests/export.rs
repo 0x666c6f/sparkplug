@@ -133,6 +133,47 @@ fn rotation_keeps_whole_sequences_and_never_opens_an_empty_tail() {
 }
 
 #[test]
+fn refused_sequences_leave_no_shard_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("shards");
+    let mut writer = RotatingTapShardWriter::new(&out, config(), 4).unwrap();
+    assert!(writer.write_sequence(&sequence(0)).is_err());
+    assert_eq!(writer.finish().unwrap(), []);
+    assert!(!out.exists());
+    // Nor one more behind the last.
+    let mut writer = RotatingTapShardWriter::new(&out, config(), 4).unwrap();
+    writer.write_sequence(&sequence(4)).unwrap();
+    assert!(writer.write_sequence(&sequence(0)).is_err());
+    assert_eq!(writer.finish().unwrap().len(), 1);
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+}
+
+#[test]
+fn a_reader_does_not_go_on_behind_a_sequence_that_it_could_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.spk3taps");
+    let mut writer = TapShardWriter::create(&path, config()).unwrap();
+    for _ in 0..3 {
+        writer.write_sequence(&sequence(2)).unwrap();
+    }
+    writer.finish().unwrap();
+    // The length of the second sequence, or its first token: with the other length, every number behind it would
+    // be read as another one.
+    let bytes = fs::read(&path).unwrap();
+    let second = 48 + (bytes.len() - 48) / 3;
+    for (offset, value) in [(second, 0), (second, 3), (second + 4, 8)] {
+        let mut bad = bytes.clone();
+        bad[offset] = value;
+        fs::write(&path, bad).unwrap();
+        let mut reader = TapShardReader::open(&path).unwrap();
+        assert_eq!(reader.read_sequence().unwrap(), Some(sequence(2)));
+        for _ in 0..4 {
+            assert!(reader.read_sequence().is_err(), "byte {offset} is {value}");
+        }
+    }
+}
+
+#[test]
 fn top_k_ranks_before_rounding_and_breaks_cutoff_ties_by_id() {
     let scores = [-2.0, -1.0, -0.9999, -1.0, -1.0, -10.0];
     let (ids, bits) = extract_top_k_logits(&scores, 3, LogitDtype::Bf16);
@@ -150,6 +191,58 @@ fn top_k_clamps_and_orders_infinities_nan_and_signed_zero() {
         assert_eq!(ids, [2, 6, 1, 3, 4, 0, 5]);
         assert_eq!(bits, [f32::INFINITY, 2.0, -0.0, 0.0, -4.5, f32::NEG_INFINITY, f32::NEG_INFINITY].map(f32_to_f16));
     }
+}
+
+/// The text's rows, each with a bit pattern of its own for a value of some tap.
+struct Rows(Vec<[u16; 6]>);
+
+impl TapPrefillProvider for Rows {
+    fn prefill(&mut self, _: &[u32], _: [u16; 3], emit: &mut TapRowSink<'_>) -> io::Result<()> {
+        self.0.iter().try_for_each(|row| emit(row, &[0.5; 8]))
+    }
+}
+
+/// The engine ends a request whose trunk gives no numbers, so a text of its own has none in the taps. One in a
+/// shard is all that a drafter reads from there on: the row stays in its context.
+#[test]
+fn taps_that_are_no_numbers_are_refused_wherever_they_come_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.spk3taps");
+    let expect = |e: io::Error, at: &str| {
+        let why = e.to_string();
+        assert!(e.kind() == io::ErrorKind::InvalidData && why.contains("row 1") && why.contains("layer 20") && why.contains("finite"), "{at}: {why}");
+    };
+    // Both infinities, the usual NaN and others.
+    for bits in [0x7f80, 0xff80, 0x7fc0, 0xffff, 0x7f81] {
+        for unit_rms in [false, true] {
+            let c = TapConfig { unit_rms, ..config() };
+            let mut rows = [[0x3f80; 6]; 3];
+            assert!(capture_sequence(&mut Rows(rows.to_vec()), vec![1, 2, 3], c, 1e-5).is_ok());
+            // The first value of the second tap, of the second row.
+            rows[1][2] = bits;
+            expect(capture_sequence(&mut Rows(rows.to_vec()), vec![1, 2, 3], c, 1e-5).unwrap_err(), "captured");
+
+            let mut seq = sequence(3);
+            let mut writer = TapShardWriter::create(&path, c).unwrap();
+            writer.write_sequence(&seq).unwrap();
+            seq.taps[6 + 2] = bits;
+            expect(writer.write_sequence(&seq).unwrap_err(), "written");
+            assert_eq!(writer.finish().unwrap().num_sequences, 1);
+            // The header, the length and three tokens lie before the taps.
+            let mut shard = fs::read(&path).unwrap();
+            shard[48 + 4 + 12 + 2 * (6 + 2)..][..2].copy_from_slice(&bits.to_le_bytes());
+            fs::write(&path, shard).unwrap();
+            expect(TapShardReader::open(&path).unwrap().read_sequence().unwrap_err(), "read");
+            fs::remove_file(&path).unwrap();
+        }
+    }
+    // The largest numbers there are, and the smallest: they are none of these.
+    let mut seq = sequence(1);
+    seq.taps.copy_from_slice(&[0x7f7f, 0xff7f, 0x0001, 0x8001, 0x8000, 0]);
+    let mut writer = TapShardWriter::create(&path, config()).unwrap();
+    writer.write_sequence(&seq).unwrap();
+    writer.finish().unwrap();
+    assert_eq!(TapShardReader::open(&path).unwrap().read_sequence().unwrap(), Some(seq));
 }
 
 #[test]

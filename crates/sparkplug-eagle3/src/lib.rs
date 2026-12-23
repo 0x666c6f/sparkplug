@@ -34,5 +34,5 @@ pub use export::{
 };
 pub use forward::{draft, BlockOut, DraftKv, DrafterWeights, Taps, TrunkRow};
 pub use graft::{graft, GraftError, GraftOptions, GraftReport};
-pub use replay::{replay, walk, Estimate, Replay, Walk};
+pub use replay::{replay, walk, walk_priced, Estimate, Replay, Walk};
 pub use splug::{convert, load, plan, FcFormat, Precision};
