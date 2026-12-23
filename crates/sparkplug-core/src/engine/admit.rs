@@ -20,7 +20,7 @@ use crate::ids::{Position, TokenId};
 use crate::sampled_drafts::{self, Coupled};
 use crate::sampler::{GraphSampler, HostSampler, Sampler};
 use crate::state::{CachePolicy, CheckpointKind, MAX_PASS_CHECKPOINTS};
-use crate::telemetry::{CacheOutcome, ChunkRecord, LiveCounters, SpanKind};
+use crate::telemetry::{CacheOutcome, ChunkRecord, LiveCounters, RestoreNote, SpanKind};
 
 /// Names the stop tokens of `req` in its control block, each once and the architecture's EOS first. Returns those the
 /// block has no room for, in order.
@@ -271,6 +271,7 @@ impl Runner {
         a.tr.cache = CacheOutcome::classify(restored, lease.shared_prefix, l);
         // The recompute is `[restore point, L − 1)`: the prompt's last token is the first step's.
         a.read = restored;
+        let note = RestoreNote { cache: a.tr.cache, from: lease.from };
         a.lease = Some(lease);
         a.usage.cached_tokens = restored as u32;
         sh.stat(|s| {
@@ -279,7 +280,7 @@ impl Runner {
         });
         let dur = t.elapsed();
         a.tr.restore_us = dur.as_micros() as u64;
-        sh.tel.span(SpanKind::Restore, a.mode(self.lossy), a.q.id.0, a.slot, t, dur, [restored, a.tr.shared_prefix, l, a.tr.cache as u64]);
+        sh.tel.span(SpanKind::Restore, a.mode(self.lossy), a.q.id.0, a.slot, t, dur, [restored, a.tr.shared_prefix, l, note.pack()]);
         self.publish_state(sh);
         a.check(sh)?;
         a.state(sh, RequestState::Prefilling);

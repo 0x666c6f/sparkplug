@@ -43,6 +43,7 @@ use sparkplug_core::engine::RouterConfig;
 use sparkplug_core::error::{BackendError, StateError};
 use sparkplug_core::ids::{ArchId, Position, RecipeId, SlotId, TokenId};
 use sparkplug_core::state::{CachePolicy, CacheRetention, CheckpointKind, Outcome, PoolStats, SlotLease, StatePool};
+use sparkplug_core::telemetry::RestoreSource;
 
 use crate::format::strip_start;
 use crate::key::{chain, child_key};
@@ -728,7 +729,7 @@ impl Ssd {
         }
         // The slot has it all. The inner pool learns of it as it does of a prefill that ended here.
         inner.commit(lease, &prompt[ram as usize..at as usize], at);
-        lease.restored_to = at;
+        (lease.restored_to, lease.from) = (at, RestoreSource::Ssd);
         lease.shared_prefix = lease.shared_prefix.max(at);
         lease.ring_base = entry;
         add(&self.counters.restores, 1);

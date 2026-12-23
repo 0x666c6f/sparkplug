@@ -5,8 +5,10 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use smallvec::SmallVec;
 
-use super::ring::{Span, SpanKind, StepShapeWord, SUBMITTED_CONSTRAINED, SUBMITTED_IGNORE_EOS, SUBMITTED_LOGPROBS, SUBMITTED_STREAM};
-use super::{CacheOutcome, DraftSource, Ending};
+use super::ring::{
+    RestoreNote, RestoreSource, Span, SpanKind, StepNote, StepShapeWord, SUBMITTED_CONSTRAINED, SUBMITTED_IGNORE_EOS, SUBMITTED_LOGPROBS, SUBMITTED_STREAM,
+};
+use super::Ending;
 
 /// The caller's span a request belongs to, as the `traceparent` header of W3C Trace Context names
 /// it.
@@ -73,25 +75,36 @@ pub enum Field {
     Name(&'static str),
 }
 
+/// The fields of a [`StepNote`] that say something.
+fn on_the_way(n: StepNote) -> impl Iterator<Item = (&'static str, Field)> {
+    let graph = (n.graph_us > 0).then_some(("graph_us", Field::Int(n.graph_us)));
+    graph.into_iter().chain(n.waited.then_some(("client_waited", Field::Int(1))))
+}
+
 impl Span {
     /// What this kind of span carries besides its time, request, slot and mode. The flight record
-    /// and the exported traces use these names.
-    pub fn fields(&self) -> SmallVec<[(&'static str, Field); 9]> {
+    /// and the exported traces use these names. What was not there has no field: a graph that was captured, a client
+    /// that was waited for, a place that tokens were restored from.
+    pub fn fields(&self) -> SmallVec<[(&'static str, Field); 11]> {
         use Field::{Int, Name};
         let a = self.args;
         let mut f = SmallVec::new();
         match self.kind {
             SpanKind::QueueWait => f.push(("prompt_tokens", Int(a[0]))),
-            SpanKind::Restore => f.extend([
-                ("cached_tokens", Int(a[0])),
-                ("shared_prefix", Int(a[1])),
-                ("prompt_tokens", Int(a[2])),
-                ("cache", Name(CacheOutcome::from_code(a[3]).name())),
-            ]),
+            SpanKind::Restore => {
+                let note = RestoreNote::unpack(a[3]);
+                f.extend([("cached_tokens", Int(a[0])), ("shared_prefix", Int(a[1])), ("prompt_tokens", Int(a[2])), ("cache", Name(note.cache.name()))]);
+                if note.from != RestoreSource::Nothing {
+                    f.push(("from", Name(note.from.name())));
+                }
+            }
             SpanKind::PrefillChunk => f.extend([("start", Int(a[0])), ("rows", Int(a[1])), ("index", Int(a[2]))]),
-            SpanKind::FirstToken => f.push(("position", Int(a[0]))),
+            SpanKind::FirstToken => {
+                f.push(("position", Int(a[0])));
+                f.extend(on_the_way(StepNote::unpack(a[3])));
+            }
             SpanKind::DecodeStep => {
-                let w = StepShapeWord::unpack(a[1]);
+                let (w, note) = (StepShapeWord::unpack(a[1]), StepNote::unpack(a[3]));
                 f.extend([
                     ("position", Int(a[0])),
                     ("batch", Int(w.batch as u64)),
@@ -101,8 +114,9 @@ impl Span {
                     ("n_emit", Int(w.n_emit as u64)),
                     ("n_acc", Int(w.n_acc as u64)),
                     ("candidates", Int(a[2])),
-                    ("source", Name(DraftSource::from_code(a[3]).name())),
+                    ("source", Name(note.source.name())),
                 ]);
+                f.extend(on_the_way(note));
             }
             SpanKind::BatchStep => f.extend([("batch", Int(a[0])), ("graph_batch", Int(a[1])), ("k", Int(a[2]))]),
             SpanKind::TraceParent => {}
@@ -226,6 +240,21 @@ mod tests {
         assert_eq!(from(&[]), None);
         assert_eq!(from(&["nonsense"]), None);
         assert_eq!(from(&[EXAMPLE, EXAMPLE]), None);
+    }
+
+    /// Who reads the fields sees what a step had to wait for only where it did.
+    #[test]
+    fn a_note_adds_fields_only_where_it_says_something() {
+        use crate::telemetry::{CacheOutcome, DraftSource};
+        let fields = |kind, last: u64| Span { kind, mode: 0, slot: 0, request: 7, start_us: 1, dur_us: 0, args: [0, 0, 0, last] }.fields();
+        let plain = fields(SpanKind::DecodeStep, DraftSource::Mtp as u64);
+        assert_eq!((plain.len(), plain[8]), (9, ("source", Field::Name("mtp"))));
+        let noted = fields(SpanKind::DecodeStep, StepNote { source: DraftSource::Mtp, waited: true, graph_us: 40 }.pack());
+        assert_eq!((&noted[..9], &noted[9..]), (&plain[..], &[("graph_us", Field::Int(40)), ("client_waited", Field::Int(1))][..]));
+        assert_eq!(fields(SpanKind::FirstToken, 0).len(), 1);
+        let restore = |from| fields(SpanKind::Restore, RestoreNote { cache: CacheOutcome::Repeat, from }.pack());
+        assert_eq!(restore(RestoreSource::Nothing).last(), Some(&("cache", Field::Name("repeat"))));
+        assert_eq!(restore(RestoreSource::Ssd).last(), Some(&("from", Field::Name("ssd"))));
     }
 
     #[test]

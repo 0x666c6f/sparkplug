@@ -14,8 +14,8 @@ use serde_json::Value;
 use sparkplug_core::engine::{emitted_tokens, Event, GenerateRequest, Precapture};
 use sparkplug_core::ids::RecipeId;
 use sparkplug_core::telemetry::{
-    CacheOutcome, DraftSource, Ending, FlightRecorder, Mode, Span, SpanKind, Telemetry, MTP_POSITIONS, SUBMITTED_CONSTRAINED, SUBMITTED_IGNORE_EOS,
-    SUBMITTED_LOGPROBS, SUBMITTED_STREAM,
+    CacheOutcome, DraftSource, Ending, FlightRecorder, Mode, Pause, PauseCause, Pauses, RestoreNote, RestoreSource, Span, SpanKind, StepNote, Telemetry,
+    MTP_POSITIONS, SUBMITTED_CONSTRAINED, SUBMITTED_IGNORE_EOS, SUBMITTED_LOGPROBS, SUBMITTED_STREAM,
 };
 use sparkplug_core::testing::CallFilter;
 use sparkplug_core::weights::{TensorRole, WeightStore};
@@ -405,4 +405,87 @@ fn t10_the_live_totals_are_those_of_the_records() {
             assert!(page.contains(&format!("\nsparkplug_{name} {}\n", of(c))), "{name} in\n{page}");
         }
     }
+}
+
+/// The long pauses of the ring's spans.
+fn pauses(t: &Telemetry) -> Vec<Pause> {
+    let (mut spans, mut of) = (vec![], Pauses::default());
+    assert_eq!(t.ring.read_from(&mut 0, &mut spans), 0, "the ring holds them all");
+    spans.iter().filter_map(|s| of.apply(s)).filter(Pause::is_long).collect()
+}
+
+/// T-12: a prompt of 150 tokens comes while a stream writes, and its one pass takes at least 200 ms. The stream's
+/// pause has that prompt as its cause, with its 149 rows, and `/metrics` says so too.
+#[test]
+fn t12_a_prompt_that_is_read_between_two_tokens_is_the_cause_of_the_pause() {
+    let on = Arc::new(AtomicBool::new(false));
+    let r = rig_with(RigOptions { slots: 2, pause_on: Some(armed(&on, prefill_start())), ..Default::default() });
+    let mut writes = r.engine.submit(fixed(&long_prompt(&r, 20), 900)).unwrap();
+    while !matches!(writes.next_blocking(), Some(Event::Tokens { .. })) {}
+    on.store(true, Ordering::SeqCst);
+    let reads = r.engine.submit(fixed(&distinct_prompt(&r, 150), 1)).unwrap();
+    r.gate.wait_paused();
+    std::thread::sleep(Duration::from_millis(200));
+    on.store(false, Ordering::SeqCst);
+    r.gate.release();
+    reads.collect_blocking();
+    writes.cancel();
+    let id = writes.id.0;
+    writes.collect_blocking();
+    let t = r.engine.telemetry();
+    let all = pauses(t);
+    let p = all.iter().find(|p| p.request == id && p.cause() == PauseCause::Prompt).unwrap_or_else(|| panic!("{all:?}"));
+    let read = p.by[PauseCause::Prompt as usize];
+    assert_eq!(p.rows, 149, "{p:?}");
+    assert!((200_000..=p.gap_us).contains(&read) && p.gap_us - read < read, "{p:?}");
+    let totals = t.pauses();
+    assert!(totals.pauses[PauseCause::Prompt as usize] == 1 && totals.lost_us[PauseCause::Prompt as usize] >= 200_000, "{totals:?}");
+}
+
+/// No prefix in common with [`long_prompt`]'s but the first token.
+fn distinct_prompt(r: &Rig, n: usize) -> Vec<sparkplug_core::ids::TokenId> {
+    let mut p = r.prompt(&"Another text, which begins in another way and is long enough. ".repeat(20));
+    p.truncate(n);
+    p
+}
+
+/// T-13: what no other span says is on the spans of the steps and the restore: graphs that were captured, a client
+/// that did not read, the slot that the tokens came from.
+#[test]
+fn t13_graphs_clients_and_the_source_of_a_restore_are_on_the_spans() {
+    let r = rig_with(RigOptions { slots: 2, max_context: 4_352, ..Default::default() });
+    let t = r.engine.telemetry();
+    let p = long_prompt(&r, 150);
+    r.greedy(&p, 4);
+    r.greedy(&p, 4);
+    let spans = || {
+        let mut spans = vec![];
+        t.ring.read_from(&mut 0, &mut spans);
+        spans
+    };
+    let from = |s: &Span| (s.kind == SpanKind::Restore).then(|| RestoreNote::unpack(s.args[3]));
+    let (miss, repeat) = (RestoreNote::default(), RestoreNote { cache: CacheOutcome::Repeat, from: RestoreSource::Slot });
+    assert_eq!(spans().iter().filter_map(from).collect::<Vec<_>>(), [miss, repeat]);
+    let graphs = |s: &Span| matches!(s.kind, SpanKind::FirstToken | SpanKind::DecodeStep).then(|| StepNote::unpack(s.args[3]).graph_us);
+    let stats = r.engine.stats();
+    assert!(stats.step_graphs > 0);
+    assert_eq!(spans().iter().filter_map(graphs).sum::<u64>(), stats.graph_capture_us, "one stream: a span for each program");
+
+    // The stream has 4,096 places, and its request stops when two are left.
+    let mut deaf = r.engine.submit(fixed(&r.prompt(""), 4_100)).unwrap();
+    let t0 = std::time::Instant::now();
+    while deaf.events.len() < 4_094 {
+        assert!(t0.elapsed() < Duration::from_secs(100), "{} events", deaf.events.len());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(Duration::from_millis(250));
+    while deaf.next_blocking().is_some() {}
+    let waited = |s: &&Span| s.kind == SpanKind::DecodeStep && StepNote::unpack(s.args[3]).waited;
+    let all = spans();
+    let waited: Vec<_> = all.iter().filter(waited).collect();
+    assert_eq!(waited.first().map(|s| s.request), Some(deaf.id.0));
+    let all = pauses(t);
+    let p = all.iter().max_by_key(|p| p.gap_us).unwrap();
+    assert_eq!((p.request, p.cause(), p.by[PauseCause::Client as usize]), (deaf.id.0, PauseCause::Client, p.lost_us()), "{p:?}");
+    assert!(p.gap_us >= 200_000, "{p:?}");
 }

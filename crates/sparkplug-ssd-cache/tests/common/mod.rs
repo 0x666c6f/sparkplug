@@ -20,6 +20,7 @@ use sparkplug_core::error::{BackendError, StateError};
 use sparkplug_core::ids::{ArchId, Position, RecipeId, SlotId, TokenId};
 use sparkplug_core::reference::ReferenceBackend;
 use sparkplug_core::state::{CachePolicy, CheckpointKind, HostStatePool, Outcome, PoolConfig, SlotLease, StatePool};
+use sparkplug_core::telemetry::RestoreSource;
 use sparkplug_core::weights::HostRegion;
 
 use sparkplug_ssd_cache::format::{segment_file_name, strip_start, RECORD_HEADER_BYTES};
@@ -327,9 +328,11 @@ impl Engine {
         // Prefill ends before the last token, and the state there is kept.
         self.learn(&prompt[..prompt.len() - 1]);
         let drafts = self.drafts;
+        let before = self.ssd().restores;
         let lease = self.pool.acquire_for(prompt, policy, drafts, &mut self.device)?;
         let (view, at) = (self.pool.slot_view(&lease), lease.restored_to);
         self.views[lease.slot as usize] = Some(view);
+        assert_eq!((lease.from == RestoreSource::Nothing, lease.from == RestoreSource::Ssd), (at == 0, self.ssd().restores > before), "{lease:?}");
         assert!(at < prompt.len() as Position && lease.shared_prefix >= at, "{lease:?}");
         assert_eq!(self.pool.history(lease.slot), prompt[..at as usize], "the history of a fresh lease is what it restored");
         self.check_slot(lease.slot);

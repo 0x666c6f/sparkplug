@@ -79,6 +79,7 @@ use crate::arch::{GridBitmap, StateGeometry};
 use crate::backend::{Backend, Buf, BufSlice, Dev, MemClass, SpkSlotView};
 use crate::error::{BackendError, StateError};
 use crate::ids::{floor64, Position, SlotId, TokenId};
+use crate::telemetry::RestoreSource;
 
 use arena::Arena;
 use retain::{standing, Kept, Standing, NOTHING_TO_LOSE};
@@ -137,6 +138,8 @@ pub struct SlotLease {
     pub restored_to: Position,
     /// The longest prefix the prompt shares with the history the lease was restored from.
     pub shared_prefix: Position,
+    /// Where they came from: whoever restores more sets it.
+    pub from: RestoreSource,
     /// The ring entry holding the restored (or zero) GDP state.
     pub ring_base: u32,
     prompt_len: Position,
@@ -1186,10 +1189,15 @@ impl StatePool for HostStatePool {
             s.drafted = s.drafted.min(restored_to.saturating_sub(1));
         }
         self.stats.restored_tokens += restored_to;
+        let from = match deeper {
+            Some(_) => RestoreSource::Ram,
+            None if restored_to > 0 => RestoreSource::Slot,
+            None => RestoreSource::Nothing,
+        };
         // Where the prompt leaves the closest cached history. If it resumes from there, that checkpoint
         // may be a mere tail, and gone two grid positions later.
         let branch = if stores && self.grid() { floor64(found.longest.min(l.saturating_sub(1))) } else { 0 };
-        let lease = SlotLease { slot, restored_to, shared_prefix, ring_base: 0, prompt_len: l, policy, branch, parts: found.parts, drafts };
+        let lease = SlotLease { slot, restored_to, shared_prefix, from, ring_base: 0, prompt_len: l, policy, branch, parts: found.parts, drafts };
         if stores && restored_to > 0 {
             // The restore point may be this request's own prompt-end turn checkpoint, or its branch checkpoint.
             let roles = self.roles_at(&lease, restored_to) & (TURN | BRANCH);
@@ -1616,7 +1624,7 @@ mod tests {
         let mut p = pool(&mut b, 8);
         let prompt: Vec<u32> = (0..100).collect();
         let mut lease = p.acquire(&prompt, CachePolicy::UseAndStore, &mut b).unwrap();
-        assert_eq!(lease.restored_to, 0);
+        assert_eq!((lease.restored_to, lease.from), (0, RestoreSource::Nothing));
         // Pretend prefill left a recognisable state in ring entry 1 and commit the prompt.
         let ring1 = p.ring_entry(lease.slot, 1);
         b.write(ring1.dev, &[7u8; 256]).unwrap();
@@ -1628,7 +1636,7 @@ mod tests {
         let mut longer = prompt.clone();
         longer.extend(500..520);
         let l2 = p.acquire(&longer, CachePolicy::UseAndStore, &mut b).unwrap();
-        assert_eq!((l2.slot, l2.restored_to, l2.shared_prefix), (slot, 64, 100));
+        assert_eq!((l2.slot, l2.restored_to, l2.shared_prefix, l2.from), (slot, 64, 100, RestoreSource::Slot));
         assert_eq!(b.mem().read(p.ring_entry(slot, 0).dev, 256).unwrap(), vec![7u8; 256]);
         assert_eq!(p.history(slot).len(), 64);
         assert_eq!((p.stats().in_place, p.stats().cold, p.stats().restored_tokens), (1, 1, 64));

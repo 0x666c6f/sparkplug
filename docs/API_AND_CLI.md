@@ -979,6 +979,9 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `decode_tokens_total`, `prefill_rows_total` | counter | | emitted tokens and rows of the prefill passes, counted step by step: they move while a request runs. `generation_tokens_total` moves when it ends, the two of the prompt when it gets its slot |
 | `ttft_seconds` | histogram | `cache` (`miss`, `repeat`, `continuation`) | repeat vs continuation TTFT |
 | `itl_seconds` | histogram | | engine-side ITL |
+| `stream_pauses_total` | counter | `cause` (`prompt`, `slot`, `restore_ram`, `restore_ssd`, `graph`, `slow_step`, `other_steps`, `client`, `unknown`) | long pauses between two tokens of a stream, by what took the most of each (below) |
+| `stream_pause_lost_seconds_total` | counter | `cause` | the time lost in them, every part under its own cause, summed over the streams |
+| `stream_pause_spans_missed_total` | counter | | spans that were overwritten before a scrape read them; pauses among them are in neither figure |
 | `tpot_seconds` | histogram | | per-request mean time per output token after the first |
 | `sse_event_gap_seconds` | histogram | | server-side gap between SSE events |
 | `request_seconds` | histogram | | admission to finish |
@@ -1021,6 +1024,27 @@ step takes ≈ 18 ms with one stream and ≈ 44 ms with eight, and one 10 % slow
 explicit bounds (the Spark A Track 1 repeat-TTFT figures). Exact bounds are in
 `sparkplug-core::telemetry::hist`; the quantiles that `bench` and `run` report are exact
 nearest-rank quantiles of the recorded samples, not bucket interpolations.
+
+**Pauses.** A *gap* is the time from the end of the step that made a stream's last token to the end of the step that
+makes its next one; a step that emits several tokens ends one gap. What a stream's own step usually takes (the median
+of the last 15 programs with as many entries and rows) is no loss; the rest of the gap is *lost*. A **long pause** is
+a gap of 0.1 s or more of which at least half is lost. Lost time is divided by what the engine did in it:
+
+| `cause` | The engine |
+|---|---|
+| `prompt` | read prompts of other requests |
+| `slot` | gave a request a slot: the look-up, a copy within the slots, saving what the slot held |
+| `restore_ram`, `restore_ssd` | the same, and brought the prefix back from the RAM tier or the SSD |
+| `graph` | captured a step program as a graph, once for each shape |
+| `slow_step` | needed longer for a step than its shape usually takes |
+| `other_steps` | ran the usual steps of streams in other programs |
+| `client` | left the stream out because its client had not read what was there; then the whole loss counts here |
+| `unknown` | did something that no span covers: the end of another request, memory for a slot, the machine's own scheduling |
+
+Two streams that wait for the same prompt lose its time twice. The figures are worked out from the span ring when the
+page is asked for, not on the engine's thread. The ring holds 16,384 spans: about 70 s of eight streams at 25 steps a
+second. A server that is scraped less often than that, or for the first time after a while, misses pauses and says how
+many spans it missed. A scrape every 15 s, as in deploy/observability, misses none.
 
 The acceptance rate (`mtp_accepted_total ÷ mtp_drafted_total`), the mean active k and the cached-token
 ratio are the three numbers the study had to dig out of the baseline's counters to explain its

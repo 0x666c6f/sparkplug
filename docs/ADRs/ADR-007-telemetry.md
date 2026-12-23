@@ -2,7 +2,8 @@
 
 **Status:** accepted (2026-12-21), amended (2026-12-22: step buckets as fine up to 150 ms, steps by
 streams, K and draft source, traces over OTLP/HTTP with JSON where this ADR said gRPC, and a dashboard
-and alert rules that a test holds to `/metrics`)
+and alert rules that a test holds to `/metrics`; 2026-12-24: what the engine did in each long pause of a
+stream)
 
 sparkplug measures itself all the time, not only in a profiling build: every request and every step
 is recorded with microsecond timestamps into a lock-free ring off the engine's hot path, aggregated
@@ -43,9 +44,10 @@ speculative or lossy ones.
   records and counts them; the engine never waits. Budget: **< 0.5 % of a step** (45 µs of a 9 ms
   step); a record costs well under 1 µs (unit-tested bound: 5 µs).
 - **Spans:** `submitted` (a request has come in: prompt tokens, `max_new_tokens`, K, and whether it
-  streams, has a constraint, wants logprobs, ignores EOS), `queue_wait`, `restore` (prefix-cache lookup and restore), `prefill_chunk` (every pass:
+  streams, has a constraint, wants logprobs, ignores EOS), `queue_wait`, `restore` (prefix-cache lookup and restore, and the place the tokens came from), `prefill_chunk` (every pass:
   start, rows), `first_token`, `decode_step` (position, batch size, graph batch, K, rows, `n_emit`,
-  `n_acc`, head rescore candidates, mode), `batch_step` (the decode steps of one engine
+  `n_acc`, head rescore candidates, mode; the time in it that went to capturing a graph, and whether its stream
+  had been left out for its client, where there is any), `batch_step` (the decode steps of one engine
   tick: B, graph batch, K), `finished` (from submit to end: how it ended, completion and cached tokens, KV bytes).
   `submitted` and `finished` are the first and the last span of every request that got an id, one that never ran
   included, so that a reader of the ring knows at any time which requests there are. (2026-12-23: a `decode_step` also
@@ -86,6 +88,18 @@ speculative or lossy ones.
 - **Client-side smoothness.** `GapTracker` records the gap between consecutive events of one stream —
   SSE events over HTTP, or `Tokens` events in-process — and reports p50/p95/p99/max. `sparkplug bench`
   reports it per pass next to engine-side ITL; the server exports `sparkplug_sse_event_gap_seconds`.
+- **The cause of a pause.** The spans say what the engine did between two tokens of a stream, because its thread
+  does one thing at a time. `Pauses` (`telemetry/pauses.rs`) keeps one sum per cause of the work done so far, and
+  a gap is the difference of two such sums; it needs no search in the ring and a fixed amount of memory per
+  stream. Three causes no span told: which tier a restore read, whether a step captured its graph, and whether a
+  stream was left out because its client did not read. They went into free bits of the words that the spans carry
+  already (`RestoreNote`, `StepNote`), so the engine writes no span more and no span is larger. The pauses are
+  worked out by whoever reads the ring: the `/metrics` page when it is asked for, and `sparkplug-live` for the
+  page of a request, the frame and the bottleneck answer. What is not covered by a span is `unknown`, a cause of
+  its own. The definitions are in [API_AND_CLI.md](../API_AND_CLI.md) §6.8.
+  - *Why not on the engine's thread,* where the same sums would cost an addition or two: the spans have it all, and
+    work on that thread needs a reason. The price is that a server nobody scrapes for longer than the ring lasts
+    misses pauses, which `stream_pause_spans_missed_total` counts.
 - **Prometheus `/metrics`**, on by default, carries every histogram and counter, state-pool gauges
   (KV used / reserved, GDP rings, checkpoints, leased slots), unified-memory figures from
   `/proc/meminfo` (total, available, page cache, dirty, anonymous, committed, swap used) and the HTTP connection

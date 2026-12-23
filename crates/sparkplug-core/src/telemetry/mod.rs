@@ -10,6 +10,7 @@ mod hist;
 mod jsonl;
 mod live;
 mod meminfo;
+mod pauses;
 mod ring;
 mod shape;
 mod trace;
@@ -25,7 +26,11 @@ pub use hist::{us_to_secs, HistSnapshot, Histogram, Quantiles, BATCH_BUCKETS, LA
 pub use jsonl::FlightRecorder;
 pub use live::LiveCounters;
 pub use meminfo::{MemInfo, ProcessMemory};
-pub use ring::{Span, SpanKind, SpanRing, StepShapeWord, SUBMITTED_CONSTRAINED, SUBMITTED_IGNORE_EOS, SUBMITTED_LOGPROBS, SUBMITTED_STREAM};
+pub use pauses::{Pause, PauseCause, PauseTotals, Pauses, LONG_PAUSE_US};
+pub use ring::{
+    RestoreNote, RestoreSource, Span, SpanKind, SpanRing, StepNote, StepShapeWord, SUBMITTED_CONSTRAINED, SUBMITTED_IGNORE_EOS, SUBMITTED_LOGPROBS,
+    SUBMITTED_STREAM,
+};
 use shape::ShapeTable;
 pub use shape::{DraftSource, ShapeSteps};
 pub use trace::{Field, TraceContext, TraceExport};
@@ -420,6 +425,8 @@ pub struct Telemetry {
     records_dropped: AtomicU64,
     panics: [AtomicU64; 3],
     pub trace_export: TraceExport,
+    /// What the spans say about pauses, up to where the last page read them. No thread of the engine's comes here.
+    pauses: Mutex<pauses::Follower>,
     /// Gauges the embedding binary sets at start-up (cold-start stages, weight bytes by tier).
     startup: Mutex<Vec<StartupGauge>>,
     sources: Sources,
@@ -498,6 +505,7 @@ impl Telemetry {
             records_dropped: AtomicU64::new(0),
             panics: Default::default(),
             trace_export: TraceExport::default(),
+            pauses: Default::default(),
             startup: Mutex::new(Vec::new()),
             sources: Sources::default(),
         }
@@ -572,12 +580,12 @@ impl Telemetry {
         self.step_from(source, mode, request, slot, start, dur, position, shape, candidates);
     }
 
-    /// One decode step of one slot, with who proposed its `shape.k` drafts. The `mtp_*` counters
-    /// take the MTP drafter's only.
+    /// One decode step of one slot, with who proposed its `shape.k` drafts and what it had to wait for. The
+    /// `mtp_*` counters take the MTP drafter's only.
     #[allow(clippy::too_many_arguments)]
     pub fn step_from(
         &self,
-        source: DraftSource,
+        note: impl Into<StepNote>,
         mode: Mode,
         request: u64,
         slot: u32,
@@ -590,8 +598,9 @@ impl Telemetry {
         if !self.enabled {
             return;
         }
-        let us = dur.as_micros() as u64;
-        self.span(SpanKind::DecodeStep, mode, request, slot, start, dur, [position, shape.pack(), candidates, source as u64]);
+        let note = note.into();
+        let (source, us) = (note.source, dur.as_micros() as u64);
+        self.span(SpanKind::DecodeStep, mode, request, slot, start, dur, [position, shape.pack(), candidates, note.pack()]);
         self.decode_step.observe(us);
         self.by_shape.observe(source, shape, us);
         self.decode_steps.fetch_add(1, Relaxed);
@@ -769,6 +778,12 @@ impl Telemetry {
             self.committed_tokens.load(Relaxed) as f64 / n as f64
         }
     }
+    /// The long pauses of the streams so far, by cause. Reads what the ring has since the last call, so whoever wants
+    /// them all asks before it has gone round once; [`PauseTotals::spans_lost`] says what was missed.
+    pub fn pauses(&self) -> PauseTotals {
+        self.pauses.lock().unwrap_or_else(|e| e.into_inner()).follow(&self.ring)
+    }
+
     /// Decode steps by streams, K and draft source, for the shapes that ran.
     pub fn steps_by_shape(&self) -> Vec<ShapeSteps> {
         self.by_shape.steps()
@@ -853,6 +868,7 @@ impl Telemetry {
         render_hist(out, "tpot_seconds", "", &self.tpot.snapshot(), true);
         histogram_header(out, "batch_size", "Decoding slots per engine tick.");
         render_hist(out, "batch_size", "", &self.batch_size.snapshot(), false);
+        self.pauses().render(out);
         histogram_header(out, "sse_event_gap_seconds", "Gap between consecutive SSE events of a stream.");
         render_hist(out, "sse_event_gap_seconds", "", &self.sse_gap.snapshot(), true);
         counter(

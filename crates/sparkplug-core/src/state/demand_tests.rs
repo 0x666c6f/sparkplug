@@ -3,6 +3,7 @@
 use super::oracle::{mix, Rng};
 use super::*;
 use crate::reference::ReferenceBackend;
+use crate::telemetry::RestoreSource;
 use crate::testing::{DemandBackend, DemandMemory, UNCOMMITTED};
 
 const CHUNK: u64 = 4096;
@@ -397,7 +398,7 @@ fn the_ram_tier_is_not_on_demand_and_fills_a_slot_that_is() {
     assert_eq!(r.mem.stats().committed_bytes, chunks_of(200));
     let again = [&a[..], &seq(3, 20)[..]].concat();
     let lease = r.p.acquire(&again, CachePolicy::UseAndStore, &mut r.b).unwrap();
-    assert_eq!((lease.restored_to, r.p.stats().tier.restores), (256, 1));
+    assert_eq!((lease.restored_to, lease.from, r.p.stats().tier.restores), (256, RestoreSource::Ram, 1));
     assert!(r.holds(lease.slot, 256, 0xAA) && r.committed(lease.slot) >= 256);
     r.nothing_left_from(lease.slot, 256);
     r.b.audit();

@@ -54,6 +54,11 @@ HTTP with JSON). A request that carries a `traceparent` header joins its caller'
 - **Quantiles are estimates** from buckets. Between 5 and 150 ms no step bucket is wider than a tenth of its lower
   bound. The mean is exact, and `SparkplugStepSlower` uses it.
 
+- **Why a stream stands still.** The row "Smoothness" divides the time that streams lost in long pauses by what the engine
+  did meanwhile ([API_AND_CLI.md](../../docs/API_AND_CLI.md) §6.8). `prompt`: lower `--interleaved-prefill-rows`.
+  `restore_ssd`: a larger `--ram-tier`. `client`: not the server's to change. The counters are made at each scrape from the
+  last 16,384 spans, so keep the interval at 15 s.
+
 ## Alerts
 
 Critical: nobody is served. Warning: clients notice. Info: worth a look.
