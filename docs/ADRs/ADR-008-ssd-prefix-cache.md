@@ -287,7 +287,9 @@ Three rules, each found by a review or by the random crash histories of G-K2:
 ### Reading
 
 A restore reads the records it needs in path order, coalescing neighbours into one `O_DIRECT` `pread`
-per run (the KV strips a transaction wrote are adjacent). Each record must pass, in this order: header
+per run (the KV strips a transaction wrote are adjacent). While the records of one run are verified, the
+drive reads the next run into a second buffer (2026-12-23): the restore runs on the engine thread, and
+every stream waits for it. Each record must pass, in this order: header
 CRC32C; magic, version, kind; namespace; key, parent, position, `seq`, segment id and offset equal to the
 index's; lengths equal to the namespace's geometry; BLAKE3 of the payload (large payloads hashed in
 parallel on a small dedicated pool); and, for a KV strip, the stored token ids equal to the prompt's.
@@ -412,7 +414,13 @@ prompt would resume from what the pool has besides its slots.
   copy ≤ 8 MiB of KV strips or one GDP checkpoint out of the slot into a chunk — one of three
   preallocated, block-aligned 32 MiB buffers — and hand full chunks to the writer. The queue is checked
   between units, so a request arriving during a spill waits for at most one unit: one GDP checkpoint
-  copy, about 3 ms `[ESTIMATE: 28.4 MB ÷ 10 GB/s]` `[UNVERIFIED on the CUDA backend]`. A spill goes on
+  copy, about 3 ms `[ESTIMATE: 28.4 MB ÷ 10 GB/s]`. (2026-12-23, on the GB10 `[MEASURED]`: a GDP checkpoint
+  out of device memory takes 0.50 ms and 8 MiB of KV strips 0.33 ms, and a call of `maintain` that has work
+  0.49 ms at p90 and 1.06 ms at p99, over 597 calls. Not every unit is that short: of 98 GDP checkpoints in
+  three runs 11 took 3.4 to 29 ms, and the first copies of KV strips after a start 17 to 52 ms. 90 requests
+  that arrived while a conversation of 32,010 or of 7,990 tokens was being saved waited 0.10 ms in the
+  queue, 0.48 ms at most, the same as 16 that arrived with nothing to save. One request of an earlier run
+  waited 64 ms.) A spill goes on
   after a request on another slot, and is planned anew if a request took its slot or evicted one of its
   GDP checkpoints. `maintain` returns how long the engine may wait for a request before it calls again;
   `None` means that everything that can be on the drive is durable. At shutdown the engine thread goes on
@@ -444,7 +452,7 @@ prompt would resume from what the pool has besides its slots.
   cache exists. A slot released as `Faulted` is never spilled, and neither is one that began with a copy of its
   rows (ARCHITECTURE.md §9.4). `CachePolicy::Bypass` neither looks up nor spills; `UseOnly` restores but does not
   spill.
-- **Memory.** Everything is allocated when the store opens: three 32 MiB chunks, one 32 MiB read buffer,
+- **Memory.** Everything is allocated when the store opens: three 32 MiB chunks, two 32 MiB read buffers,
   8 MiB of copy staging, and the index: 365 B per KV strip, 65 MB for 64 GiB of them
   ([Measured](#measured-on-spark-a)).
 - **Not built for.** An architecture with no recurrent state (`recurrent_bytes = 0`): the decorator
@@ -646,6 +654,17 @@ prefix cache degrades to "spilled later", never to "engine blocked". The index m
 `acquire` and per idle unit, never per step, and never across file I/O. With `--ssd-cache` absent the
 default `maintain` returns immediately and the engine blocks on its queue exactly as before. Gate G-K5
 holds this to a number on the GPU; it is owed.
+
+(2026-12-23, (a) on the GB10 with the 95B model `[MEASURED]`: a restore of 8,073 tokens, 76.8 MB, took
+47 ms, and three of about 32,000 tokens, 219 MB, took 110, 123 and 205 ms. A stream that was decoding
+beside them, at a step period of 18 ms, had one period of 113 ms for the first and of 173 and 277 ms for
+two of the others. Without a restore such a prompt has its first token after 2.0 s at 7,990 tokens and
+after 8.5 to 8.7 s at 32,010, alone. The drive and the hashes are nearly all of a restore: writing to
+device memory was 2.2 ms of the 47 and 7.2 to 7.6 ms of the others. Reading the next run during the
+verification of this one came after these runs. Into host memory, by turns with the code before, it
+took a restore of 77.2 MB from 47.6 to 39.0 ms and one of 223.4 MB from 136.0 to 107.9 ms
+`[MEASURED-CPU: medians of 8]`. On the GB10, in 7 pairs whose order alternated `[MEASURED]`, it took the median restore of 8,096 tokens from 37.6 to 29.0 ms (8.4 ms shorter, 4.6 to 21.3 in the pairs) and that of 32,130 tokens from 98.2 to 78.3 ms (27.2 ms shorter, 9.4 to 46.8); the longest step period of a stream decoding beside it went from 57.2 to 47.4 ms and from 117.6 to 97.5 ms. The answers, compared in one pair, were the same bytes. What is left of the stall would go
+with a restore that reads and verifies on another thread while the engine steps, which is not built.)
 
 ❓ **Q7 — Lookup latency.** Sub-millisecond lookup has to survive a 131,072-token prompt, whose prefix
 is 524 KB of token ids. Is the right definition *the whole index is in RAM; a lookup hashes one link and
@@ -851,7 +870,9 @@ By the bench of this track, on the same machine, with a load average of about 9 
   busy one.
 - **The index** of the large store takes 65 MB of RAM, 365 B per KV strip.
 - **A restore** is a read, a check and a copy into the slot of the reference backend, in the order of
-  "Reading". The copy into device memory is not measured yet (G-K6).
+  "Reading". (2026-12-23: the copy into device memory was 2.2 to 2.8 ms of 47 to 49 ms for 77 to 88 MB,
+  and 7.2 to 7.6 ms of 110 to 205 ms for 219 MB `[MEASURED on the GB10]`. G-K6 itself, with its prompt
+  and its comparison of tokens, is still owed.)
 - **G-K4's walk is not far from its limit when the machine is busy.** At a load average of 13 its p99 was 1.02
   and 1.14 ms in two runs; it has held in every run since.
 
