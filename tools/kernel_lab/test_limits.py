@@ -525,6 +525,21 @@ class AgainstTheLaunchers(unittest.TestCase):
         for other in (dict(experts=1024, top_k=32), dict(experts=10), dict(d_model=3068), dict(d_model=3064)):
             self.compare(calls_of(replace(NANO, **other), "router "))
 
+    def test_experts_that_have_no_kernel(self):
+        """limits.py launched experts of any size, which the launchers read in groups of 32 or 64 columns and rows, and any
+        number of routes a row."""
+        w25, mxfp4, sparse, ring = "experts 6", ("experts 8", "format22 "), "sparse ", "ring "
+        self.refuse(w25, "experts 7", ring, *mxfp4, "packed ", sparse, expert_hidden=4112)
+        self.refuse(w25, "experts 7", ring, *mxfp4, "packed ", sparse, expert_latent=784)
+        self.refuse(w25, "experts 7", ring, *mxfp4, "packed ", sparse, expert_latent=8256)
+        self.refuse(w25, "experts 7", ring, *mxfp4, "packed ", top_k=33)
+        self.refuse(w25, "experts 7", ring, expert_hidden=4128)  # W25's groups are 64 wide
+        self.refuse(sparse, top_k=65)
+        self.refuse(sparse, expert_hidden=4128)
+        for other in (dict(expert_hidden=2080), dict(expert_latent=8192), dict(top_k=32), dict(experts=2700), dict(expert_hidden=64, expert_latent=64)):
+            with self.subTest(**other):
+                self.compare(calls_of(replace(NANO, **other), "experts ", "format22 ", "packed ", sparse, ring))
+
     def test_random_geometries(self):
         rng = random.Random(6)
         calls = []
@@ -566,9 +581,14 @@ class Constants(unittest.TestCase):
         (limits.ROUTER_ROUTES, "sparkplug-cuda/kernels/k05_router.cu", r" kMaxTopK = (\d+)"),
         (limits.LINE_ROWS["k06"], "sparkplug-cuda/kernels/k06_experts.cu", r" kStepRows = (\d+)"),
         (limits.LINE_ROWS["k07"], "sparkplug-cuda/kernels/k06_experts.cu", r" kLineRows = (\d+)"),
+        (limits.MOST_ROUTES, "sparkplug-cuda/kernels/k06_experts.cuh", r"a->top_k <= (\d+)u"),
+        (limits.MOST_LATENT, "sparkplug-cuda/kernels/k06_experts.cuh", r"kl <= (\d+)u"),
         (limits.BATCH_ROWS, "sparkplug-cuda/kernels/k06_batch.cu", r" kBatchRows = (\d+)"),
         (limits.BATCH_ROUTES, "sparkplug-cuda/kernels/k06_batch.cu", r" kRoutes = (\d+)"),
         (limits.W2_MAX_ROWS, "sparkplug-cuda/kernels/l2_sparse_w2.cu", r"\bkMaxRows = (\d+)"),
+        (limits.W2_MOST_ROUTES, "sparkplug-cuda/kernels/l2_sparse_w2.cu", r"\bkMaxTopK = (\d+)"),
+        (limits.MOST_LATENT, "sparkplug-cuda/kernels/l2_sparse_w2.cu", r"\bkReduceMaxLat = (\d+)"),
+        (limits.W2_MOST_HIDDEN, "sparkplug-cuda/include/sparkplug_m2.h", r"SPK_M2_W2_MAX_MID = (\d+)"),
         (limits.RING_PLACES, "sparkplug-cuda/kernels/k07_ring.cu", r"define SPK_K07_RING (\d+)"),
         (limits.RING_ROUTES, "sparkplug-cuda/kernels/k07_ring.cu", r" kChunk = (\d+)"),
         (limits.SMQA_DECODE_ROWS, "sparkplug-cuda/kernels/k11_dsa.cu", r" kSmqaDecodeRows = (\d+)"),

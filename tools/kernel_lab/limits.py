@@ -385,6 +385,7 @@ BATCH_ROWS = 5  # from here on a step's W25 experts of this shape take k06_batch
 BATCH_SHAPE, BATCH_ROUTES = (4096, 768), 8  # the only [n_mid, k_lat] it has; the routes of an expert that share one read
 BATCH_BLOCKS = {1: 4, 2: 1}  # blocks an SM, by stage
 S2_SHAPE = (4096, 768)  # the only [n_mid, k_lat] whose packed scales k08_s2.cu reads
+MOST_ROUTES, MOST_LATENT = 32, 8192  # of a row; and the floats of a row that k_expert_reduce adds up in shared memory
 
 
 def expert_parts(fmt, n_mid, k_lat):
@@ -397,6 +398,13 @@ def expert_parts(fmt, n_mid, k_lat):
     if fmt == MXFP4_S2:  # and the packed scales, up to a page
         record = up(record + 8 * n_mid + 33 * k_lat, 4096)
     return (0, code, code + s1, 2 * code + s1), record
+
+
+def check_experts(what, g, group, routes=MOST_ROUTES):
+    """Refuses experts that are not whole groups of `group` rows and columns, whose latent rows k_expert_reduce cannot
+    hold, or that have more than `routes` a row."""
+    if g.expert_hidden % group or g.expert_latent % group or g.expert_latent > MOST_LATENT or g.top_k > routes:
+        raise DoesNotFit(f"{what}: top-{g.top_k} of experts [{g.expert_hidden}, {g.expert_latent}]")
 
 
 def lines_fit(fmt, n_mid, k_lat):
@@ -427,11 +435,14 @@ def expert_ring(g, rows):
     for. Shorter passes are K07's as before."""
     if rows <= ring_rows(g):
         return k07(g, rows)
+    check_experts("K07 ring", g, 64)
     if (g.expert_hidden, g.expert_latent) != BATCH_SHAPE:
         raise DoesNotFit(f"K07 ring: experts [{g.expert_hidden}, {g.expert_latent}]")
-    groups = 2 * (min(g.experts, rows * g.top_k) + 1)
+    need = 4 * (RING_STAGE + 2 + 2 * (min(g.experts, rows * g.top_k) + 1))
+    if need > LINEAR_SMEM:
+        raise DoesNotFit(f"K07 ring: {g.experts} experts need {need:,} B of shared memory; a block has {LINEAR_SMEM:,}", need, LINEAR_SMEM)
     return [
-        launch("k_expert_ring", g.sm_count, 768, 4 * (RING_STAGE + 2 + groups), LINEAR_SMEM),
+        launch("k_expert_ring", g.sm_count, 768, need, LINEAR_SMEM),
         launch("k_expert_reduce", rows, 256, 4 * (g.expert_latent + 8)),
     ]
 
@@ -458,6 +469,7 @@ def experts(g, fmt, rows, line_rows, queue=True, batch=False, packed=False):
     packed: MXFP4 experts with S2 planes (--packed-scales), whose kernels k08_s2.cu has for one shape. Records of
     MXFP4_S2 have them in every shape, and in another one the kernels for MXFP4 read the scales they kept."""
     n_mid, k_lat, routes = g.expert_hidden, g.expert_latent, rows * g.top_k
+    check_experts("K06/K07" if fmt == W25 else "K08", g, 64 if fmt == W25 else 32)
     if packed and (n_mid, k_lat) != S2_SHAPE:
         raise DoesNotFit(f"K08 S2: experts [{n_mid}, {k_lat}] have no S2 planes")
     s2 = packed or fmt == MXFP4_S2 and (n_mid, k_lat) == S2_SHAPE
@@ -776,12 +788,16 @@ def k14(g, rows, logits=False):
     return out
 
 
-W2_ROUND, W2_TILE, W2_MAX_ROWS = 32, 256, 16  # l2_sparse_w2.cu kRound, kTile, kMaxRows
+W2_ROUND, W2_TILE, W2_MAX_ROWS, W2_MOST_ROUTES = 32, 256, 16, 64  # l2_sparse_w2.cu kRound, kTile, kMaxRows, kMaxTopK
+W2_MOST_HIDDEN = 4096  # SPK_M2_W2_MAX_MID
 
 
 def l2(g, rows):
     if rows > W2_MAX_ROWS:
         raise DoesNotFit(f"L2: {rows} rows; at most {W2_MAX_ROWS} (kMaxRows)")
+    check_experts("L2", g, 32, W2_MOST_ROUTES)
+    if g.expert_hidden > W2_MOST_HIDDEN:
+        raise DoesNotFit(f"L2: experts [{g.expert_hidden}, {g.expert_latent}]; n_mid is at most {W2_MOST_HIDDEN} (SPK_M2_W2_MAX_MID)")
     smem = 4 * g.expert_hidden + 4 * W2_ROUND * W2_TILE
     return [launch("k_w2_sparse", (rows * g.top_k, ceil_div(g.expert_latent, W2_TILE)), 512, smem), launch("k_expert_reduce", rows, 256, 4 * (g.expert_latent + 8))]
 
