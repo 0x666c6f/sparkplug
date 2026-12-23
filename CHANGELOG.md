@@ -46,7 +46,9 @@ All notable changes to this project are documented in this file. The format is b
   less scratch memory, and the same tokens. It is off by default until its order in memory has been reviewed, and has
   not run on a GPU yet ([docs/P4_P5_SPECS.md](docs/P4_P5_SPECS.md)).
 - [docs/PERF_LEDGER.md](docs/PERF_LEDGER.md) lists what was measured, each number with its commit and the load of the
-  machine. `tools/prod_bench/ledger.py` makes a row from a report.
+  machine. `tools/prod_bench/ledger.py` makes a row from a report. Its rows of 2026-12-23 hold 6562d82 against baffcc4:
+  with 16 streams of a prompt each, 367.09 and 430.33 tok/s decode, 17.2 % more; with 8 streams no difference
+  `[MEASURED]`. The machine was busy, and which step program the 16 streams ran was not verified.
 - `tools/step_sim` tells how long a decode step takes, from the bytes it reads and the kernels it launches.
 - `prod-bench load` sends requests at random times, so many a second, and looks for the highest rate that keeps a limit
   for the first token and one for the time between tokens.
@@ -149,6 +151,10 @@ All notable changes to this project are documented in this file. The format is b
   of a kind that this version does not know may start at any byte.
 - `sparkplug bench` looks at its files and flags before the first suite. A run that fails later keeps what it has
   measured: `incomplete` in the report says why it ended, and its verdict is never `pass`.
+- `sparkplug bench` holds each engine that it opens against the memory that is available, before it takes any, and
+  leaves a twentieth of the machine free. A run over several K or suites that has no memory for its next engine ends
+  there with exit code 5, keeps what it has measured, and names the `--k` that measure the rest in a process of
+  their own ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §4).
 - The systemd unit gives the server less: no capability, no home directories, no other user's processes, no core dumps, and
   only three directories of its own to write to. An artifact in a home directory and an SSD prefix cache on another drive
   need a drop-in ([docs/OPS_DEPLOY.md](docs/OPS_DEPLOY.md) §4).
@@ -260,6 +266,22 @@ All notable changes to this project are documented in this file. The format is b
   of them. Steps that no program takes, and factors that make no sense, are refused.
 - The checks of `tools/kernel_lab`, `tools/p4_p5_proto` and `tools/ci`, and those of the scripts that go through a
   checkpoint or the compiled kernels, fail where they could not look. Several had passed without having checked anything.
+- `sparkplug-prune` takes an MXFP4 weight for non-finite also where its code and its scale give an infinity in FP32, and
+  never drops the column of one. It numbers layers by the number in their name, so that block 10 comes after block 2,
+  and reads a release that has its weights in two layouts from the consolidated shards alone. A SafeTensors header with
+  a name in it twice, with tensors that overlap, or of more than 256 MiB is refused. A standard output that cannot be
+  written is an error with exit code 1, and the file of `--json` is there all the same.
+- A damaged block in the manifest of the SSD prefix cache (`--ssd-cache`) costs the transactions in it and what hangs
+  from them, and no longer every transaction behind it. A write that finds no room where the store had seen some, under
+  a quota or because another program was faster, costs its transaction and not the saving
+  ([ADR-008](docs/ADRs/ADR-008-ssd-prefix-cache.md)).
+- `tools/kernel_lab/plan.py --check` knows the steps that audit the head, finds prefill passes of any length and start,
+  leaves out a last step that the trace cut off, and goes on after an export that it cannot read. An export that is
+  still being written is refused ([docs/KERNEL_LAB.md](docs/KERNEL_LAB.md) §1.3).
+- `tools/p4_p5_proto/patches/p4-compact.patch` applies to the crate as it is. It gives no entry to the routes of an
+  expert that is not there, and `k_expert_batch_w1` takes 74 registers with it, 72 without.
+- `paired_eval.py` compares Muse-Glimmer and Qwen4 under a constraint too. Their files still said that the server holds
+  only NemoChonk's chat format to a schema, so the axis was skipped for them.
 
 ## [0.1.0] - 2026-12-22
 
