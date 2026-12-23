@@ -16,6 +16,9 @@ Shard layout (.e3hs, little-endian):
   Arrays (contiguous, immediately following header):
     seq_offsets        : int64  [num_seqs + 1]
     tokens             : int32  [total_tokens]
+                         tokens[i] is what the trunk read at row i, not what it answered. The teacher's logits of row i
+                         are for the token after it, tokens[i + 1], as in the SPK3TAPS files of
+                         crates/sparkplug-eagle3/src/export.rs
     taps_bf16          : uint16 [total_tokens, n_taps, d_model]
                          taps[:, 0] = unit_rms_bf16(xa_3)   (layer 2 output)
                          taps[:, 1] = unit_rms_bf16(xa_21)  (layer 20 output)

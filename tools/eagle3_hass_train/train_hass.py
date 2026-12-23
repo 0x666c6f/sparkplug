@@ -2,12 +2,15 @@
 """HASS (Harmonized Speculative Sampling) trainer for 3-tap EAGLE-3 drafter (ADR-013).
 
 Key features:
-  - K=5 BPTT unrolling with configurable per-step weights [1.0, 0.95, 0.9, 0.65, 0.45].
-  - Scheduled sampling probability ramping linearly from 0.0 -> 0.35 across training.
+  - K=5 BPTT through the engine's own draft chain (draft_rollout), with configurable per-step weights
+    [1.0, 0.95, 0.9, 0.65, 0.45].
+  - Scheduled sampling of the token a chained pass reads: the chain's own draft instead of the recorded token,
+    with a probability ramping linearly from 0.0 -> 0.35 across training.
   - Loss = kl_weight * top-K teacher KL + ce_weight * top-1 CE
            + cos_weight * (1 - cosine_sim(h_pred, h_target)) + l1_weight * L1(h_pred, h_target).
   - AdamW + cosine LR schedule with warmup, BF16 autocast, gradient accumulation & clipping.
-  - Validation metrics: per-position acceptance val_alpha[0..K-1] and E[L] at K=1..5.
+  - Validation metrics: per-position acceptance val_alpha[0..K-1], and E[L] at K=1..5 from the chains that
+    were accepted as a whole.
   - Exports exact 25-tensor SafeTensors overlays ready for:
       sparkplug convert --base model.splug --eagle3 drafter.safetensors -o out.splug
 """
@@ -21,7 +24,7 @@ import random
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 from dataset import MmapShardDataset, collate_trajectories_torch
 from model import (
@@ -87,49 +90,100 @@ def cosine_lr_multiplier(step: int, total_steps: int, warmup_steps: int, min_lr_
     return min_lr_ratio + (1.0 - min_lr_ratio) * cosine
 
 
-def expected_accepted_length(alphas: Sequence[float]) -> Dict[int, float]:
-    """Compute E[L] at K=1..len(alphas) from per-position acceptance probabilities.
+def expected_accepted_length(chain_rates: Sequence[float]) -> Dict[int, float]:
+    """E[L] at K=1..len(chain_rates): the trunk's own token, and each draft as often as it is accepted.
 
-    E[L_K] = 1 + sum_{j=1..K} prod_{i=1..j} alpha_i.
+    chain_rates[j] is the share of the chains whose drafts 0..j were all accepted. The product of the per-position
+    rates (val_alpha) is less than that: a chain that began well tends to go on well. On the published drafter's
+    val_alpha the product gives 2.215 at K=3, and its file says 2.3272 (ADR-013 §2.2).
     """
     out: Dict[int, float] = {}
-    prod = 1.0
     acc = 1.0
-    for k, a in enumerate(alphas, start=1):
-        prod *= float(a)
-        acc += prod
+    for k, rate in enumerate(chain_rates, start=1):
+        acc += float(rate)
         out[k] = acc
     return out
 
 
 if HAS_TORCH:
 
+    @dataclass
+    class DraftPass:
+        """One pass of the chains that start at rows 0 .. span-1 of the trunk."""
+
+        normed: torch.Tensor  # [B, span, d]: what the head reads, and the hidden input of the next pass
+        logits: torch.Tensor  # [B, span, rows of the head]
+        drafts: torch.Tensor  # [B, span] token ids
+
+    def draft_rollout(
+        model: Eagle3ThreeTapDrafter,
+        hooks: FrozenTrunkHooks,
+        tokens: torch.Tensor,  # [B, T]
+        taps: torch.Tensor,  # [B, T, 3, d]
+        k_steps: int,
+        ss_prob: float,
+    ) -> Iterator[DraftPass]:
+        """The engine's draft chain (forward.rs::draft), k_steps passes from every row of the trunk at once.
+
+        Row t of the trunk read tokens[t]. Its hidden state is paired with the token after it, so pass j of the chain
+        that starts at row t
+          - reads tokens[t+1+j], which is what row t+1+j of the trunk read: that row's readout and logits are the
+            teacher's for this pass;
+          - takes h_fused of row t for its hidden state if j == 0, and otherwise the output of pass j-1. That one is
+            never the trunk's: the engine has no trunk row there yet when it drafts;
+          - attends to what is in the drafter's KV cache by then: rows 0..t of the trunk, and passes 1..j of its own
+            chain.
+        A pass j > 0 reads the chain's own last draft instead of the recorded token with probability ss_prob. At 1 the
+        rollout is forward.rs::draft from each row.
+        """
+        rows = tokens.shape[1] - 1
+        t0, t1, fin = taps[:, :rows].unbind(dim=2)
+        hidden = model.fuse_taps(t0, t1, fin)
+        visible = torch.ones(rows, rows, dtype=torch.bool, device=tokens.device).tril()
+        cache = drafts = None
+        for j in range(k_steps):
+            span = rows - j
+            read = tokens[:, 1 + j :]
+            if j > 0:
+                hidden = hidden[:, :span]
+                if ss_prob > 0.0:
+                    own = torch.rand(read.shape, device=read.device) < ss_prob
+                    read = torch.where(own, drafts[:, :span], read)
+                # The cache grows by a row per chain, and each chain sees only its own.
+                itself = torch.eye(span, dtype=torch.bool, device=tokens.device)
+                visible = torch.cat([visible[:span], itself], dim=1)
+            hidden, cache = model.forward_block(read, hidden, hooks=hooks, kv_cache=cache, attn_mask=visible)
+            logits = model.project_logits(hidden, hooks=hooks)
+            drafts = hooks.token_of(logits.detach().argmax(dim=-1))
+            yield DraftPass(hidden, logits, drafts)
+
     def topk_kl_and_ce_loss(
-        pred_logits: torch.Tensor,  # [N, V]
-        teacher_topk_ids: torch.Tensor,  # [N, K_top]
+        pred_logits: torch.Tensor,  # [N, rows of the head]
+        teacher_topk_ids: torch.Tensor,  # [N, K_top] token ids
         teacher_topk_logits: torch.Tensor,  # [N, K_top]
         valid_mask: torch.Tensor,  # [N] bool
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Compute top-K teacher KL divergence, top-1 CE loss, and top-1 greedy agreement."""
-        if not bool(valid_mask.any()):
+        hooks: FrozenTrunkHooks,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Top-K teacher KL divergence and top-1 CE loss, over those of the teacher's tokens that the head has."""
+        rows, held = hooks.rows_of(teacher_topk_ids)
+        valid = valid_mask & held.any(dim=-1)
+        if not bool(valid.any()):
             zero = pred_logits.sum() * 0.0
-            return zero, zero, zero
+            return zero, zero
 
-        p_logits = pred_logits[valid_mask].float()  # [M, V]
-        t_ids = teacher_topk_ids[valid_mask].long()  # [M, K_top]
-        t_logits = teacher_topk_logits[valid_mask].float()  # [M, K_top]
+        rows, held = rows[valid], held[valid]  # [M, K_top]
+        t_logits = teacher_topk_logits[valid].float().masked_fill(~held, float("-inf"))
 
-        # Student log-probs gathered at teacher top-K token ids
-        log_probs_full = F.log_softmax(p_logits, dim=-1)
-        student_topk_logp = torch.gather(log_probs_full, dim=-1, index=t_ids)  # [M, K_top]
-        teacher_topk_probs = F.softmax(t_logits, dim=-1)
+        # Student log-probs gathered at the head's rows of the teacher's top-K tokens
+        log_probs_full = F.log_softmax(pred_logits[valid].float(), dim=-1)
+        student_topk_logp = torch.gather(log_probs_full, dim=-1, index=rows)
         teacher_topk_logp = F.log_softmax(t_logits, dim=-1)
 
-        kl = (teacher_topk_probs * (teacher_topk_logp - student_topk_logp)).sum(dim=-1).mean()
-        top1_target = t_ids[:, 0]
-        ce = F.nll_loss(log_probs_full, top1_target)
-        agree = (p_logits.argmax(dim=-1) == top1_target).float().mean()
-        return kl, ce, agree
+        terms = teacher_topk_logp.exp() * (teacher_topk_logp - student_topk_logp)
+        kl = terms.masked_fill(~held, 0.0).sum(dim=-1).mean()
+        top1 = held[:, 0]
+        ce = -(student_topk_logp[:, 0] * top1).sum() / top1.sum().clamp_min(1)
+        return kl, ce
 
     def hass_unroll_step(
         model: Eagle3ThreeTapDrafter,
@@ -138,90 +192,49 @@ if HAS_TORCH:
         cfg: HassConfig,
         ss_prob: float,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
-        """Run K-step HASS BPTT unrolling over a batch of on-policy trajectories.
+        """The HASS loss of a batch of on-policy trajectories, K steps of BPTT through draft_rollout.
 
-        At unroll step j (0 <= j < K):
-          - Position t predicts target token/hidden at position t + 1 + j.
-          - For j == 0: input hidden is h_fused(taps[:, t]) and input token is tokens[:, t].
-          - For j > 0: scheduled sampling mixes teacher-forced trunk hidden/token at t+j
-            with the drafter's own predicted hidden/token from step j-1 (with prob ss_prob),
-            preserving gradient flow through the drafter's predicted hidden state.
+        Pass j of the chain from row t is held against row t+1+j of the trunk. Acceptance is counted over the chains
+        that have such a row for every pass: alpha_k{j+1} is how many of them agree with it at pass j, whatever came
+        before, and accepted_k{j+1} how many agree at each pass up to j, so that E_L_K{k} is 1 + the mean number of
+        drafts before the first that is refused.
         """
         tokens = batch["tokens"]  # [B, T]
-        taps = batch["taps"]  # [B, T, 3, d]
         topk_ids = batch["teacher_topk_ids"]  # [B, T, K_top]
         topk_logits = batch["teacher_topk_logits"]  # [B, T, K_top]
         mask = batch["mask"]  # [B, T]
+        fin = batch["taps"][:, :, 2, :]  # [B, T, d]
 
-        bsz, seqlen = tokens.shape
+        seqlen = tokens.shape[1]
         k_steps = min(cfg.k_steps, seqlen - 1)
         if k_steps <= 0:
             raise ValueError(f"Sequence length {seqlen} too short for HASS unrolling")
 
-        # Trunk fused hidden states for all positions
-        t0, t1, fin = taps[:, :, 0, :], taps[:, :, 1, :], taps[:, :, 2, :]
-        h_fused_all = model.fuse_taps(t0, t1, fin)  # [B, T, d]
-
-        total_loss = h_fused_all.new_zeros((), dtype=torch.float32)
+        total_loss = torch.zeros((), dtype=torch.float32, device=tokens.device)
         step_weights = cfg.step_weights[:k_steps]
         weight_sum = sum(step_weights)
 
-        prev_hidden: Optional[torch.Tensor] = None
-        prev_pred_tok: Optional[torch.Tensor] = None
+        counted = mask[:, cfg.k_steps :]  # the chain from row t counts if row t + K is there
+        chains = int(counted.sum())
+        accepted = counted
+        metrics: Dict[str, float] = {"chains": chains}
 
-        metrics: Dict[str, float] = {}
-        alphas: List[float] = []
+        for j, out in enumerate(draft_rollout(model, hooks, tokens, batch["taps"], k_steps, ss_prob)):
+            valid = mask[:, 1 + j :]
+            t_ids = topk_ids[:, 1 + j :]
+            t_logits = topk_logits[:, 1 + j :]
 
-        for j in range(k_steps):
-            # Predict position (t + 1 + j) from state at (t + j)
-            span = seqlen - 1 - j
-            if span <= 0:
-                break
-
-            target_idx_start = 1 + j
-            target_idx_end = 1 + j + span
-
-            if j == 0:
-                in_tokens = tokens[:, :span]
-                in_hidden = h_fused_all[:, :span, :]
-            else:
-                assert prev_hidden is not None and prev_pred_tok is not None
-                # Slice previous predictions to match current span (drop last position)
-                pred_h = prev_hidden[:, :span, :]
-                pred_t = prev_pred_tok[:, :span]
-                teacher_h = h_fused_all[:, j : j + span, :]
-                teacher_t = tokens[:, j : j + span]
-
-                if ss_prob <= 0.0:
-                    in_hidden = teacher_h
-                    in_tokens = teacher_t
-                elif ss_prob >= 1.0:
-                    in_hidden = pred_h
-                    in_tokens = pred_t
-                else:
-                    use_pred = torch.rand(bsz, span, device=tokens.device) < ss_prob
-                    in_hidden = torch.where(use_pred.unsqueeze(-1), pred_h, teacher_h)
-                    in_tokens = torch.where(use_pred, pred_t, teacher_t)
-
-            # Causal block pass over the span
-            normed, _ = model.forward_block(in_tokens, in_hidden, hooks=hooks, kv_cache=None, is_causal=True)
-            logits = model.project_logits(normed, hooks=hooks)  # [B, span, V]
-
-            valid = mask[:, target_idx_start:target_idx_end]
-            t_ids = topk_ids[:, target_idx_start:target_idx_end, :]
-            t_logits = topk_logits[:, target_idx_start:target_idx_end, :]
-            target_h = fin[:, target_idx_start:target_idx_end, :].float()
-
-            kl, ce, agree = topk_kl_and_ce_loss(
-                logits.reshape(-1, logits.shape[-1]),
+            kl, ce = topk_kl_and_ce_loss(
+                out.logits.reshape(-1, out.logits.shape[-1]),
                 t_ids.reshape(-1, t_ids.shape[-1]),
                 t_logits.reshape(-1, t_logits.shape[-1]),
                 valid.reshape(-1),
+                hooks,
             )
 
             # Hidden-state alignment losses (cosine + optional L1)
-            pred_h_f = normed.float()[valid]
-            targ_h_f = target_h[valid]
+            pred_h_f = out.normed.float()[valid]
+            targ_h_f = fin[:, 1 + j :].float()[valid]
             if pred_h_f.numel() > 0:
                 cos_loss = (1.0 - F.cosine_similarity(pred_h_f, targ_h_f, dim=-1)).mean()
                 l1_loss = F.l1_loss(pred_h_f, targ_h_f) if cfg.l1_weight > 0.0 else pred_h_f.new_zeros(())
@@ -238,18 +251,20 @@ if HAS_TORCH:
             w = float(step_weights[j]) / max(1e-8, float(weight_sum))
             total_loss = total_loss + w * step_loss
 
-            alphas.append(float(agree.detach().item()))
+            agree = (out.drafts == t_ids[..., 0])[:, : counted.shape[1]] & counted
+            accepted = accepted & agree
             metrics[f"kl_k{j+1}"] = float(kl.detach().item())
             metrics[f"ce_k{j+1}"] = float(ce.detach().item())
-            metrics[f"alpha_k{j+1}"] = float(agree.detach().item())
-
-            prev_hidden = normed
-            prev_pred_tok = logits.detach().argmax(dim=-1)
+            metrics[f"alpha_k{j+1}"] = int(agree.sum()) / max(1, chains)
+            metrics[f"accepted_k{j+1}"] = int(accepted.sum()) / max(1, chains)
 
         metrics["loss"] = float(total_loss.detach().item())
-        for k, el in expected_accepted_length(alphas).items():
+        for k, el in expected_accepted_length([metrics[f"accepted_k{j+1}"] for j in range(k_steps)]).items():
             metrics[f"E_L_K{k}"] = el
         return total_loss, metrics
+
+    def bf16_autocast(cfg: HassConfig, device: torch.device) -> torch.autocast:
+        return torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=cfg.use_bf16_autocast)
 
     @torch.no_grad()
     def evaluate_hass(
@@ -259,25 +274,26 @@ if HAS_TORCH:
         cfg: HassConfig,
         device: torch.device,
     ) -> Tuple[List[float], Dict[int, float]]:
-        """Evaluate per-position acceptance val_alpha[0..K-1] and E[L] at K=1..K."""
+        """val_alpha[0..K-1] and E[L] at K=1..K over all chains of the set, as the published files give them.
+
+        The chains read the recorded tokens, since a row of the trunk judges a draft only after those. That changes
+        nothing for a chain that is still accepted: on a greedy trajectory its drafts are the recorded tokens.
+        """
         model.eval()
-        alpha_sums = [0.0] * cfg.k_steps
-        n_batches = 0
+        chains, agreed, accepted = 0.0, [0.0] * cfg.k_steps, [0.0] * cfg.k_steps
 
         for batch in loader:
             batch = {k: v.to(device) for k, v in batch.items()}
-            # Pure autoregressive evaluation (ss_prob = 1.0)
-            _, m = hass_unroll_step(model, hooks, batch, cfg, ss_prob=1.0)
+            with bf16_autocast(cfg, device):
+                _, m = hass_unroll_step(model, hooks, batch, cfg, ss_prob=0.0)
+            chains += m["chains"]
             for j in range(cfg.k_steps):
-                alpha_sums[j] += m.get(f"alpha_k{j+1}", 0.0)
-            n_batches += 1
+                agreed[j] += m.get(f"alpha_k{j+1}", 0.0) * m["chains"]
+                accepted[j] += m.get(f"accepted_k{j+1}", 0.0) * m["chains"]
 
         model.train()
-        if n_batches == 0:
-            val_alpha = [0.0] * cfg.k_steps
-        else:
-            val_alpha = [s / n_batches for s in alpha_sums]
-        return val_alpha, expected_accepted_length(val_alpha)
+        val_alpha = [n / max(1.0, chains) for n in agreed]
+        return val_alpha, expected_accepted_length([n / max(1.0, chains) for n in accepted])
 
     def make_synthetic_batch(
         arch: Eagle3Arch,
@@ -290,7 +306,7 @@ if HAS_TORCH:
         g = torch.Generator(device="cpu").manual_seed(seed)
         tokens = torch.randint(0, arch.vocab, (batch_size, seq_len), generator=g, dtype=torch.long)
         taps = (torch.randn(batch_size, seq_len, 3, arch.d_model, generator=g) * 0.5).to(torch.bfloat16)
-        topk_ids = torch.randint(0, arch.shortlist, (batch_size, seq_len, top_k), generator=g, dtype=torch.long)
+        topk_ids = torch.randint(0, arch.vocab, (batch_size, seq_len, top_k), generator=g, dtype=torch.long)
         topk_logits = torch.randn(batch_size, seq_len, top_k, generator=g, dtype=torch.float32) * 2.0
         topk_logits, order = torch.sort(topk_logits, dim=-1, descending=True)
         topk_ids = torch.gather(topk_ids, dim=-1, index=order)
@@ -310,7 +326,13 @@ if HAS_TORCH:
         output_dir: Path,
         init_checkpoint: Optional[Path] = None,
         synthetic_steps: int = 0,
+        hooks: Optional[FrozenTrunkHooks] = None,
     ) -> Path:
+        if hooks is None and synthetic_steps == 0 and cfg.arch != "tiny":
+            raise ValueError(
+                "training on shards needs hooks: the embedding, head, router biases and experts of the trunk that made "
+                "them. Random ones would train a drafter for a trunk that does not exist"
+            )
         random.seed(cfg.seed)
         torch.manual_seed(cfg.seed)
 
@@ -327,7 +349,8 @@ if HAS_TORCH:
             loaded, missing = model.load_base_mtp_weights(sd)
             print(f"[init] loaded {len(loaded)} base MTP tensors, missing={len(missing)}")
 
-        hooks = FrozenTrunkHooks.random_synthetic(arch, device=device, seed=cfg.seed)
+        if hooks is None:
+            hooks = FrozenTrunkHooks.random_synthetic(arch, device=device, seed=cfg.seed)
 
         optimizer = torch.optim.AdamW(
             model.parameters(),
@@ -337,7 +360,6 @@ if HAS_TORCH:
         )
 
         output_dir.mkdir(parents=True, exist_ok=True)
-        autocast_device = "cuda" if device.type == "cuda" else "cpu"
 
         if synthetic_steps > 0:
             total_opt_steps = synthetic_steps
@@ -352,7 +374,7 @@ if HAS_TORCH:
                     arch, batch_size=cfg.batch_size, seq_len=min(cfg.max_seq_len, 16), top_k=min(16, arch.shortlist), device=device, seed=cfg.seed + opt_step
                 )
                 optimizer.zero_grad(set_to_none=True)
-                with torch.amp.autocast(device_type=autocast_device, dtype=torch.bfloat16, enabled=cfg.use_bf16_autocast):
+                with bf16_autocast(cfg, device):
                     loss, m = hass_unroll_step(model, hooks, batch, cfg, ss_prob=ss)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
@@ -411,7 +433,7 @@ if HAS_TORCH:
                 batch = {k: v.to(device) for k, v in batch.items()}
                 ss = scheduled_sampling_prob(opt_step, total_opt_steps, cfg.ss_start, cfg.ss_end)
                 last_ss = ss
-                with torch.amp.autocast(device_type=autocast_device, dtype=torch.bfloat16, enabled=cfg.use_bf16_autocast):
+                with bf16_autocast(cfg, device):
                     loss, m = hass_unroll_step(model, hooks, batch, cfg, ss_prob=ss)
                     scaled_loss = loss / float(cfg.grad_accum)
                 scaled_loss.backward()
