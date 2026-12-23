@@ -495,6 +495,39 @@ fn what_could_not_be_printed_is_no_success() {
     }
 }
 
+/// What the model says goes into a file as it is. A terminal would obey it: the bell, a cursor that moves, another set of
+/// characters for all that follows.
+#[test]
+fn a_terminal_gets_no_control_characters_of_an_answer() {
+    let control = |c: char| c.is_control() && !matches!(c, '\n' | '\t');
+    let whole = (1..=32).find_map(|seed| {
+        // So warm, the tiny model says every byte now and then.
+        let sampling = ["--temperature", "2", "--seed", &seed.to_string(), "--max-tokens", "300"].map(String::from);
+        let o = run(&[&["run", s(&fixture().artifact), "-p", "hello"], &sampling.each_ref().map(String::as_str)[..]].concat());
+        assert_eq!(code(&o), 0, "{}", stderr(&o));
+        stdout(&o).contains(control).then(|| (sampling, stdout(&o)))
+    });
+    let (sampling, whole) = whole.expect("a control character in one of 32 answers");
+
+    let (mut screen, mut its_end) = (0, 0);
+    // SAFETY: two places for descriptors, and null for everything `openpty` may be given beyond that.
+    let opened = unsafe { libc::openpty(&mut screen, &mut its_end, null_mut(), null_mut(), null_mut()) };
+    assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: `openpty` succeeded, and nothing else owns the two descriptors.
+    let (mut screen, its_end) = unsafe { (File::from_raw_fd(screen), File::from_raw_fd(its_end)) };
+    let mut command = bin();
+    command.args(["run", s(&fixture().artifact), "-p", "hello"]).args(sampling).stdin(Stdio::null()).stdout(its_end);
+    let mut answer = command.spawn().unwrap();
+    // Reading ends with an error once nobody is left who could write, and the command holds the other end as well.
+    drop(command);
+    let mut shown = vec![];
+    let _ = screen.read_to_end(&mut shown);
+    assert_eq!(answer.wait().unwrap().code(), Some(0));
+    // A terminal begins a line at its left edge.
+    let shown = String::from_utf8(shown).unwrap().replace("\r\n", "\n");
+    assert_eq!(shown, whole.replace(control, ""));
+}
+
 /// `run -i` with these messages on stdin.
 fn chat(args: &[&str], messages: &str) -> Output {
     let mut c = bin();

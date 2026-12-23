@@ -1,7 +1,7 @@
 //! `sparkplug run` (API_AND_CLI.md §3): one-shot generation through the engine, and what the chat of
 //! `run -i` shares with it.
 use std::fmt;
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -149,15 +149,27 @@ impl Answer {
     }
 }
 
+/// A text of the model for a terminal, which gets no control characters of it: what the model repeats from elsewhere is not
+/// to move the cursor, or worse.
+pub fn for_a_terminal(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
+}
+
 /// Has the model answer `text`, and prints the answer: as it comes, or with `--json` when it is whole.
 fn answer(m: &Loaded, a: &RunArgs, text: &str) -> Result<()> {
     let t: &dyn Tokenizer = &m.tokenizer;
     let prompt = if a.raw { crate::chat::raw(t, text) } else { crate::chat::render(t, a.system.as_deref(), text, effort(a)) };
     let stop_token_ids = specials(m.engine.info().eos, m.artifact(), t).ends.into_iter().collect();
     let req = GenerateRequest { sampling: sampling(a, 0), stop_token_ids, ..GenerateRequest::greedy(prompt, a.max_tokens.unwrap_or(512)) };
+    let terminal = std::io::stdout().is_terminal();
+    let show = |text: &str| match terminal {
+        _ if a.json => Ok(()),
+        true => print(for_a_terminal(text)),
+        false => print(text),
+    };
     let submitted = Instant::now();
     let mut g = m.engine.submit(req)?;
-    let answer = Answer::follow(submitted, || g.next_blocking(), t.decode_stream(), |text| if a.json { Ok(()) } else { print(text) })?;
+    let answer = Answer::follow(submitted, || g.next_blocking(), t.decode_stream(), show)?;
     let profile = m.engine.info().runtime_profile.resolved.name();
     print(if a.json { format!("{}\n", answer.to_json(profile)) } else { "\n".into() })?;
     if a.stats {

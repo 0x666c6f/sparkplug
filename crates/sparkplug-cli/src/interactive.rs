@@ -23,7 +23,7 @@ use crate::chat_format::specials;
 use crate::cli::RunArgs;
 use crate::fail::{print, say, Fail, Result, IO, UNCLASSIFIED, USAGE};
 use crate::model::{self, next_event, Loaded, PoolArgs};
-use crate::run::{effort, end, failed, sampling, Stats};
+use crate::run::{effort, end, failed, for_a_terminal, sampling, Stats};
 
 const HELP: &str = "\
 /reset         a new conversation
@@ -260,10 +260,7 @@ impl Screen {
                 Piece::ToolCall { name, .. } => (To::Aside, format!("[TOOL_CALLS]{name}")),
             };
             texts.extend(self.turn(to));
-            // A terminal gets no control characters: what the model repeats from elsewhere is not to
-            // move the cursor, or worse.
-            let plain = |c: &char| !c.is_control() || matches!(c, '\n' | '\t');
-            texts.push((to, if self.terminal || to == To::Aside { text.chars().filter(plain).collect() } else { text }));
+            texts.push((to, if self.terminal || to == To::Aside { for_a_terminal(&text) } else { text }));
         }
         texts
     }
