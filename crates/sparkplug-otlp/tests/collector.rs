@@ -325,6 +325,25 @@ fn finishing_sends_what_is_left() {
     assert!(sizes.len() > 1 && sizes.iter().all(|&n| n <= 1 << 20), "what a proxy takes by default: {sizes:?}");
 }
 
+/// A collector may take longer for a request than the traces for the next ones take to come. With a request for
+/// each batch it would fall behind for good, however short they are, and the last ones would be lost.
+#[test]
+fn a_slow_collector_gets_every_trace() {
+    let c = Collector::start(|_| {
+        std::thread::sleep(Duration::from_millis(500));
+        ok()
+    });
+    let t = Arc::new(Telemetry::default());
+    let x = Exporter::start(t.clone(), quick(&c.address)).unwrap();
+    for request in 0..40 {
+        serve(&t, request, 3, None);
+        std::thread::sleep(Duration::from_millis(60)); // a batch for every other one
+    }
+    x.finish(GRACE / 2);
+    assert_eq!(counts(&t), (40 * spans_of(3), 0, 0, 0));
+    assert_eq!(c.spans().len() as u64, 40 * spans_of(3));
+}
+
 /// A trace that is longer than a request is meant to be goes alone, and whole.
 #[test]
 fn a_trace_longer_than_a_request_has_one_to_itself() {
