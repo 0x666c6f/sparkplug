@@ -9,6 +9,9 @@
 //! | `up_proj.weight`, `down_proj.weight`, optional `gate_proj.weight` | `F16` / `BF16` / `F32` | raw | as named |
 //! | `w1.weight`, `w2.weight`, `w3.weight` | float | raw, gated | gate = `w1`, down = `w2`, up = `w3` |
 //! | `w1.weight`, `w2.weight` | float | raw | up = `w1`, down = `w2` |
+//!
+//! An expert with any other tensor (a bias, a zero point) computes something that the record would not
+//! describe. Its layer is left out, and the source says so.
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -16,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{PruneError, Result};
 use crate::payload::{FfnGeom, PayloadKind, Plane, RecordLayout};
-use crate::source::{ExpertSource, Parts, SourceLayer};
+use crate::source::{left_out, ExpertSource, Parts, SourceLayer};
 
 /// A header larger than this is not a SafeTensors header.
 const MAX_HEADER_BYTES: u64 = 1 << 30;
@@ -129,12 +132,8 @@ impl Checkpoint {
             }
             shards.push((p, f));
         }
-        let params = is_dir.then(|| path.join("params.json")).filter(|p| p.is_file());
-        let pattern = params
-            .as_ref()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .and_then(|v| v.get("hybrid_layer_pattern").and_then(|p| p.as_str()).map(str::to_string));
+        let params = is_dir.then(|| path.join("params.json")).filter(|p| p.symlink_metadata().is_ok());
+        let pattern = params.as_deref().map(pattern_of).transpose()?.flatten();
         let mut id = [0u8; 16];
         id.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
         Ok(Checkpoint { root: path.to_path_buf(), shards, tensors, id, params, pattern })
@@ -179,6 +178,19 @@ impl Checkpoint {
         }
         let (path, file) = &self.shards[t.shard];
         file.read_exact_at(dst, t.offset).map_err(|e| PruneError::io(path.display(), e))
+    }
+}
+
+/// `hybrid_layer_pattern` of a `params.json`, `None` if it has none. A file that is there and cannot be
+/// read is an error: without its pattern the layers would be numbered by their names, and a pack
+/// would hold them under the ids of other blocks.
+fn pattern_of(params: &Path) -> Result<Option<String>> {
+    let text = std::fs::read(params).map_err(|e| PruneError::io(params.display(), e))?;
+    let json: serde_json::Value = serde_json::from_slice(&text).map_err(|e| PruneError::invalid(format!("{} is not JSON: {e}", params.display())))?;
+    match json.get("hybrid_layer_pattern") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(pattern)) => Ok(Some(pattern.clone())),
+        Some(_) => Err(PruneError::invalid(format!("{}: hybrid_layer_pattern is not a string", params.display()))),
     }
 }
 
@@ -227,6 +239,18 @@ struct Wiring {
     down_scale: Option<usize>,
 }
 
+impl Wiring {
+    /// Checks that every tensor of the expert feeds a plane. With one left over, the record would be
+    /// that of another function: of a gated FFN without its gate, for example.
+    fn takes_all(&self, slots: &Slots) -> Result<()> {
+        let taken = [Some(self.up), self.up_scale, self.gate, Some(self.down), self.down_scale];
+        match (0..SLOTS.len()).find(|&i| slots[i].is_some() && !taken.contains(&Some(i))) {
+            Some(i) => Err(PruneError::unsupported(format!("{} next to {} and {} has no place in the record", SLOTS[i], SLOTS[self.up], SLOTS[self.down]))),
+            None => Ok(()),
+        }
+    }
+}
+
 type Slots = [Option<TensorInfo>; 8];
 
 fn resolve(slots: &Slots) -> Result<(PayloadKind, FfnGeom, Wiring)> {
@@ -245,7 +269,9 @@ fn resolve(slots: &Slots) -> Result<(PayloadKind, FfnGeom, Wiring)> {
         if half_hidden * 2 != hidden || shape2(W1S)? != (hidden, geom.d_in / 32) || shape2(W2S)? != (d_out, hidden / 32) {
             return Err(PruneError::unsupported(format!("packed MXFP4 tensors of inconsistent shapes for {geom:?}")));
         }
-        return Ok((PayloadKind::Mxfp4, geom, Wiring { up: W1, up_scale: Some(W1S), gate: None, down: W2, down_scale: Some(W2S) }));
+        let wiring = Wiring { up: W1, up_scale: Some(W1S), gate: None, down: W2, down_scale: Some(W2S) };
+        wiring.takes_all(slots)?;
+        return Ok((PayloadKind::Mxfp4, geom, wiring));
     }
     let wiring = if has(UP) && has(DOWN) {
         Wiring { up: UP, up_scale: None, gate: has(GATE).then_some(GATE), down: DOWN, down_scale: None }
@@ -256,6 +282,7 @@ fn resolve(slots: &Slots) -> Result<(PayloadKind, FfnGeom, Wiring)> {
     } else {
         return Err(PruneError::unsupported("no up and down projection among the expert's tensors"));
     };
+    wiring.takes_all(slots)?;
     let kind = match dtype(wiring.down) {
         "F16" => PayloadKind::RawF16,
         "BF16" => PayloadKind::RawBf16,
@@ -286,7 +313,7 @@ fn build_layer(prefix: &str, layer_id: u32, experts: &BTreeMap<u32, Slots>) -> R
     }
     let (kind, geom, wiring) = resolve(&experts[&0])?;
     for (e, slots) in experts {
-        if resolve(slots).map_err(|err| PruneError::invalid(format!("expert {e}: {err}")))? != (kind, geom, wiring) {
+        if resolve(slots).map_err(|err| err.within(format!("expert {e}")))? != (kind, geom, wiring) {
             return Err(PruneError::invalid(format!("expert {e} differs from expert 0 in kind or shape")));
         }
     }
@@ -311,10 +338,18 @@ impl SafetensorsSource {
 
     pub fn from_checkpoint(ckpt: Checkpoint) -> Result<SafetensorsSource> {
         let mut by_prefix: BTreeMap<String, BTreeMap<u32, Slots>> = BTreeMap::new();
+        let mut skipped: BTreeMap<String, String> = BTreeMap::new();
         for (name, info) in ckpt.tensors() {
             let Some((prefix, e, tail)) = split_expert_name(name) else { continue };
-            let Some(slot) = SLOTS.iter().position(|s| *s == tail) else { continue };
-            by_prefix.entry(prefix.to_string()).or_default().entry(e).or_default()[slot] = Some(info.clone());
+            let Some(slot) = SLOTS.iter().position(|s| *s == tail) else {
+                let why = || PruneError::unsupported(format!("expert {e}: {tail} has no place in the record")).to_string();
+                skipped.entry(prefix.to_string()).or_insert_with(why);
+                continue;
+            };
+            // `experts.1` and `experts.01` are one expert, and the weights of only one can be its.
+            if by_prefix.entry(prefix.to_string()).or_default().entry(e).or_default()[slot].replace(info.clone()).is_some() {
+                return Err(PruneError::invalid(format!("{prefix}: expert {e} has {tail} twice, under two spellings of its number")));
+            }
         }
         // `layers.<s>` are numbered by sublayer; with a pattern they map to blocks, and anything
         // else (the MTP drafter's `mtp_layers.<i>`) follows the last block.
@@ -343,21 +378,25 @@ impl SafetensorsSource {
         if let Some(w) = order.windows(2).find(|w| w[0].0 == w[1].0) {
             return Err(PruneError::invalid(format!("{} and {} both map to layer id {}", w[0].1, w[1].1, w[0].0)));
         }
-        let (mut layers, mut wired, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
+        // A layer that is left out keeps its id, so that the others have the same with it and without.
+        order.retain(|(_, prefix)| !skipped.contains_key(prefix));
+        let (mut layers, mut wired) = (Vec::new(), Vec::new());
         for (layer_id, prefix) in order {
             match build_layer(&prefix, layer_id, &by_prefix[&prefix]) {
                 Ok((l, w)) => {
                     layers.push(l);
                     wired.push(w);
                 }
-                Err(e) => skipped.push((prefix, e.to_string())),
+                Err(e) => {
+                    skipped.insert(prefix, e.to_string());
+                }
             }
         }
         if layers.is_empty() {
-            let why = skipped.first().map_or(String::new(), |(p, e)| format!(" ({p}: {e})"));
+            let why = skipped.first_key_value().map_or(String::new(), |(p, e)| format!(" ({p}: {e})"));
             return Err(PruneError::invalid(format!("no expert layer found in {}{why}", ckpt.root().display())));
         }
-        Ok(SafetensorsSource { ckpt, layers, wired, skipped })
+        Ok(SafetensorsSource { ckpt, layers, wired, skipped: skipped.into_iter().collect() })
     }
 
     pub fn checkpoint(&self) -> &Checkpoint {
@@ -373,11 +412,12 @@ impl ExpertSource for SafetensorsSource {
     fn describe(&self) -> String {
         let experts: u64 = self.layers.iter().map(|l| l.n_experts as u64).sum();
         format!(
-            "SafeTensors checkpoint {} ({} shards, {} tensors, {} expert layers, {experts} experts)",
+            "SafeTensors checkpoint {} ({} shards, {} tensors, {} expert layers, {experts} experts){}",
             self.ckpt.root().display(),
             self.ckpt.shard_count(),
             self.ckpt.tensors().len(),
-            self.layers.len()
+            self.layers.len(),
+            left_out(&self.skipped)
         )
     }
 
@@ -582,6 +622,112 @@ mod tests {
         ];
         write("a.safetensors", &encode_safetensors(&t));
         assert!(SafetensorsSource::open(&dir).unwrap_err().to_string().contains("not 0..2"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Opens a checkpoint of one shard with these tensors.
+    fn open_tensors(tag: &str, tensors: &[(String, &str, Vec<u64>, Vec<u8>)]) -> Result<SafetensorsSource> {
+        let dir = tmp(tag);
+        std::fs::write(dir.join("model.safetensors"), encode_safetensors(tensors)).unwrap();
+        let source = SafetensorsSource::open(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        source
+    }
+
+    /// One tensor of expert 0 of `prefix`, all zero: its slot, its dtype and its shape.
+    fn zeros(prefix: &str, slot: &str, dtype: &'static str, shape: [u64; 2]) -> (String, &'static str, Vec<u64>, Vec<u8>) {
+        let bytes = shape[0] * shape[1] * dtype_bytes(dtype).unwrap();
+        (format!("{prefix}.experts.0.{slot}"), dtype, shape.to_vec(), vec![0u8; bytes as usize])
+    }
+
+    #[test]
+    fn a_tensor_that_the_record_has_no_place_for_is_not_passed_over() {
+        // A gated expert read without its gate is another function, and its parity proof would hold for that.
+        let packed = |prefix: &str| {
+            vec![
+                zeros(prefix, "w1.weight", "U8", [64, 16]),
+                zeros(prefix, "w1.weight_scale", "U8", [64, 1]),
+                zeros(prefix, "w2.weight", "U8", [8, 32]),
+                zeros(prefix, "w2.weight_scale", "U8", [8, 2]),
+            ]
+        };
+        let named = |prefix: &str| vec![zeros(prefix, "up_proj.weight", "F32", [4, 2]), zeros(prefix, "down_proj.weight", "F32", [2, 4])];
+        let numbered = |prefix: &str| vec![zeros(prefix, "w1.weight", "F32", [4, 2]), zeros(prefix, "w2.weight", "F32", [2, 4])];
+        let cases = [
+            (packed("a"), zeros("a", "w3.weight", "U8", [64, 16])),
+            (packed("a"), zeros("a", "gate_proj.weight", "F32", [64, 32])),
+            (named("a"), zeros("a", "w3.weight", "F32", [4, 2])),
+            (numbered("a"), zeros("a", "w1.weight_scale", "F32", [4, 1])),
+            (numbered("a"), zeros("a", "down_proj.weight", "F32", [2, 4])),
+            // Names that no expert this reader knows has: a bias, and a zero point of another format.
+            (named("a"), zeros("a", "up_proj.bias", "F32", [1, 4])),
+            (packed("a"), zeros("a", "w1.weight_zero_point", "U8", [64, 1])),
+        ];
+        for (i, (expert, extra)) in cases.into_iter().enumerate() {
+            assert!(open_tensors(&format!("extra-{i}"), &expert).is_ok(), "case {i} without it");
+            let slot = extra.0.strip_prefix("a.experts.0.").unwrap().to_string();
+            let e = open_tensors(&format!("extra-{i}"), &[expert.clone(), vec![extra.clone()]].concat()).unwrap_err().to_string();
+            assert!(e.contains("no expert layer") && e.contains(&slot), "case {i}: {e}");
+            // Next to a layer that can be read, it is left out, and the source says so.
+            let src = open_tensors(&format!("extra-{i}"), &[expert, vec![extra], named("b")].concat()).unwrap();
+            assert_eq!((src.layers().len(), src.skipped().len()), (1, 1), "case {i}");
+            let line = src.describe();
+            assert!(line.contains("left out: a (") && line.contains(&slot) && !line.contains('\n'), "case {i}: {line}");
+        }
+        let whole = open_tensors("extra-none", &named("a")).unwrap();
+        assert!(!whole.describe().contains("left out"), "{}", whole.describe());
+        // Experts with nothing but such names are named too. They are no layer, so they take no id either.
+        let other = vec![zeros("a", "up_proj.qweight", "I32", [1, 2])];
+        let e = open_tensors("extra-only", &other).unwrap_err().to_string();
+        assert!(e.contains("no expert layer") && e.contains("a: ") && e.contains("up_proj.qweight"), "{e}");
+        let src = open_tensors("extra-only", &[other, named("b")].concat()).unwrap();
+        assert_eq!((src.layers()[0].layer_id, src.layers()[0].name.as_str()), (0, "b"));
+        assert!(src.describe().contains("left out: a (") && src.describe().contains("up_proj.qweight"), "{}", src.describe());
+        // One that has the known ones as well is a layer, and the layer after it keeps its number.
+        let src = open_tensors("extra-id", &[named("a"), vec![zeros("a", "up_proj.bias", "F32", [1, 4])], named("b")].concat()).unwrap();
+        assert_eq!((src.layers()[0].layer_id, src.layers()[0].name.as_str()), (1, "b"));
+    }
+
+    #[test]
+    fn an_expert_that_is_there_twice_is_refused() {
+        // Expert 0 and expert 00 are one expert with two sets of weights, and only one can be read.
+        let named = |e: &str| ["up_proj", "down_proj"].map(|m| (format!("l.experts.{e}.{m}.weight"), "F32", vec![2u64, 2], vec![0u8; 16])).to_vec();
+        for twin in ["00", "+0"] {
+            let e = open_tensors("twice", &[named("0"), named(twin)].concat()).unwrap_err().to_string();
+            assert!(e.contains("expert 0") && e.contains("twice"), "{e}");
+        }
+        // Zero padding on its own is a way to write a number.
+        let src = open_tensors("padded", &[named("00"), named("01")].concat()).unwrap();
+        assert_eq!(src.layers()[0].n_experts, 2);
+    }
+
+    #[test]
+    fn layer_ids_do_not_fall_back_if_the_pattern_cannot_be_read() {
+        // `layers.6` is block 3 of the pattern. Under a guess it would be layer 6, which is another block's
+        // number to everything that takes the pack.
+        let dir = tmp("params");
+        let tensors: Vec<_> = ["up_proj", "down_proj"].map(|m| (format!("layers.6.experts.0.{m}.weight"), "F32", vec![2u64, 2], vec![0u8; 16])).to_vec();
+        std::fs::write(dir.join("model.safetensors"), encode_safetensors(&tensors)).unwrap();
+        let id_with = |params: &str| {
+            std::fs::write(dir.join("params.json"), params).unwrap();
+            SafetensorsSource::open(&dir).map(|s| s.layers()[0].layer_id)
+        };
+        assert_eq!(id_with(r#"{"hybrid_layer_pattern": "M-M-M*EMEM"}"#), Ok(3));
+        for (params, why) in
+            [(r#"{"hybrid_layer_pattern": "M-M-M*EM"#, "is not JSON"), ("", "is not JSON"), (r#"{"hybrid_layer_pattern": ["M", "-"]}"#, "is not a string")]
+        {
+            let e = id_with(params).unwrap_err();
+            assert!(matches!(&e, PruneError::Invalid(m) if m.contains("params.json") && m.contains(why)), "{params}: {e}");
+        }
+        // Without a pattern, layers go by the number in their name.
+        for params in ["{}", r#"{"dim": 32}"#, r#"{"hybrid_layer_pattern": null}"#] {
+            assert_eq!(id_with(params), Ok(6), "{params}");
+        }
+        // A link whose target has not come is not the same as no file.
+        std::fs::remove_file(dir.join("params.json")).unwrap();
+        assert_eq!(SafetensorsSource::open(&dir).unwrap().layers()[0].layer_id, 6);
+        std::os::unix::fs::symlink(dir.join("blobs/params"), dir.join("params.json")).unwrap();
+        assert!(matches!(SafetensorsSource::open(&dir), Err(PruneError::Io(m)) if m.contains("params.json")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

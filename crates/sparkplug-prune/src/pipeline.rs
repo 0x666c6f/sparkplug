@@ -11,16 +11,15 @@ use rayon::prelude::*;
 
 use crate::analyze::pool;
 use crate::bits::LiveMask;
-use crate::codec::scan_record_columns;
 use crate::error::{PruneError, Result};
 use crate::eval::{DenseExpert, DenseLayer, FfnSpec, Parity, PrunedExpert, PrunedLayer};
 use crate::fixture::{input, Rng};
 use crate::mask::{Criterion, LayerSpec, LayerView, PackFile, PackHeader, PackOptions, PackView, PackWriter, Sink};
 use crate::payload::{FfnGeom, PayloadKind, ALIGN_TILE};
-use crate::plan::{epsilon_mask, lossless_mask, PrunePlan};
+use crate::plan::PrunePlan;
 use crate::policy::Policy;
-use crate::repack::{check_droppable, check_lossless, compact};
-use crate::source::{sample_ids, ExpertSource, Parts, SourceLayer};
+use crate::repack::{compact, compact_checked, UnitScan};
+use crate::source::{sample_ids, select, ExpertSource, Parts, SourceLayer};
 
 /// Where the dead units of an expert come from.
 #[derive(Debug, Clone, Copy)]
@@ -76,6 +75,12 @@ impl LayerSummary {
     }
 }
 
+/// The share of `dense` bytes that `compact` ones do without, in percent. It is negative where the
+/// padding of the planes of a small record outweighs what was dropped from it.
+fn percent_removed(dense: u64, compact: u64) -> f64 {
+    100.0 * (dense as f64 - compact as f64) / dense.max(1) as f64
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RepackReport {
     pub header: PackHeader,
@@ -116,16 +121,12 @@ impl RepackReport {
                 l.pruned_units,
                 l.dense_bytes,
                 l.compact_bytes,
-                100.0 * (l.dense_bytes - l.compact_bytes) as f64 / l.dense_bytes.max(1) as f64,
+                percent_removed(l.dense_bytes, l.compact_bytes),
                 100.0 * l.net_share()
             );
         }
         let (dense, compact) = (self.dense_bytes(), self.compact_bytes());
-        s += &format!(
-            "\nrecords: {dense} → {compact} bytes ({:.3}% removed) in {:.1} s\n",
-            100.0 * (dense - compact) as f64 / dense.max(1) as f64,
-            self.seconds
-        );
+        s += &format!("\nrecords: {dense} → {compact} bytes ({:.3}% removed) in {:.1} s\n", percent_removed(dense, compact), self.seconds);
         s
     }
 }
@@ -140,7 +141,8 @@ struct Done {
     index_bytes: usize,
 }
 
-fn external_mask(view: &PackView, layer: &SourceLayer, expert: u32) -> Result<LiveMask> {
+/// The layer of a mask pack that holds the masks of `layer`.
+fn masks_of<'a>(view: &PackView<'a>, layer: &SourceLayer) -> Result<LayerView<'a>> {
     let l = view.find_layer(layer.layer_id).ok_or_else(|| PruneError::invalid(format!("the mask pack has no layer {}", layer.layer_id)))?;
     if l.entry().geom.hidden != layer.geom.hidden || l.entry().n_experts != layer.n_experts {
         return Err(PruneError::invalid(format!(
@@ -152,7 +154,7 @@ fn external_mask(view: &PackView, layer: &SourceLayer, expert: u32) -> Result<Li
             layer.geom.hidden
         )));
     }
-    l.expert(expert)?.live_mask()
+    Ok(l)
 }
 
 fn process(
@@ -164,35 +166,23 @@ fn process(
     opts: &RepackOptions,
     buf: &mut Vec<u8>,
 ) -> Result<Done> {
-    let ctx = |e: PruneError| match e {
-        PruneError::NotLossless(m) => PruneError::NotLossless(format!("{} expert {expert}: {m}", layer.name)),
-        other => PruneError::invalid(format!("{} expert {expert}: {other}", layer.name)),
-    };
+    let ctx = |e: PruneError| e.within(format!("{} expert {expert}", layer.name));
     source.read(li, expert, Parts::All, buf).map_err(ctx)?;
-    let layout = layer.layout()?;
-    let dead = match masks {
-        MaskSource::Scan { epsilon } => {
-            let scan = scan_record_columns(buf, &layout, epsilon.is_some()).map_err(ctx)?;
-            match epsilon {
-                Some(eps) => epsilon_mask(layer.kind, &scan, *eps)?,
-                None => lossless_mask(layer.kind, &scan),
-            }
-        }
-        MaskSource::Pack(view) => external_mask(view, layer, expert).map_err(ctx)?,
+    let max_abs = matches!(masks, MaskSource::Scan { epsilon: Some(epsilon) } if *epsilon > 0.0);
+    let scan = UnitScan::of(buf, &layer.layout()?, max_abs).map_err(ctx)?;
+    let mask = match masks {
+        MaskSource::Scan { epsilon } => scan.live_mask(*epsilon)?,
+        MaskSource::Pack(view) => masks_of(view, layer)?.expert(expert).and_then(|x| x.live_mask()).map_err(ctx)?,
     };
-    let decision = opts.policy.decide(layer.kind, layer.geom, &dead)?;
-    let lossless = match check_lossless(buf, &decision.plan) {
+    let decision = opts.policy.decide(layer.kind, layer.geom, &mask)?;
+    let lossless = match scan.check_lossless(&decision.plan) {
         Ok(()) => true,
         Err(PruneError::NotLossless(_)) if opts.allow_lossy => false,
         Err(e) => return Err(ctx(e)),
     };
+    scan.check_droppable(&decision.plan).map_err(ctx)?;
     let compact_bytes = decision.plan.compact_layout()?.bytes;
-    let record = if opts.masks_only {
-        check_droppable(buf, &decision.plan).map_err(ctx)?;
-        None
-    } else {
-        Some(compact(buf, &decision.plan).map_err(ctx)?)
-    };
+    let record = if opts.masks_only { None } else { Some(compact_checked(buf, &decision.plan).map_err(ctx)?) };
     Ok(Done { index_bytes: decision.index_bytes, plan: decision.plan, record, source_crc32c: crc32c::crc32c(buf), lossless, compact_bytes })
 }
 
@@ -207,10 +197,10 @@ fn criterion_of(masks: &MaskSource) -> (Criterion, f32) {
 /// Repacks the experts of `source` into a prune pack written to `out`.
 pub fn repack_to<W: Sink>(source: &dyn ExpertSource, masks: MaskSource, out: W, opts: &RepackOptions) -> Result<(W, RepackReport)> {
     let started = Instant::now();
-    let selected: Vec<(usize, &SourceLayer)> =
-        source.layers().iter().enumerate().filter(|(_, l)| opts.layers.as_ref().is_none_or(|ids| ids.contains(&l.layer_id))).collect();
-    if selected.is_empty() {
-        return Err(PruneError::invalid("no layer of the source matches the selection"));
+    let selected = select("the source", source.layers().iter().enumerate(), |(_, l)| l.layer_id, opts.layers.as_deref())?;
+    if let MaskSource::Pack(view) = &masks {
+        // All of them before the first record is read: the last layer's turn is hours away.
+        selected.iter().try_for_each(|(_, l)| masks_of(view, l).map(drop))?;
     }
     let specs: Vec<LayerSpec> =
         selected.iter().map(|(_, l)| LayerSpec { layer_id: l.layer_id, kind: l.kind, geom: l.geom, n_experts: l.n_experts, aux: l.aux }).collect();
@@ -283,6 +273,16 @@ impl Default for ParityOptions {
     }
 }
 
+impl ParityOptions {
+    /// Outputs that agree are a proof only if there are some.
+    fn check(&self) -> Result<()> {
+        if self.inputs == 0 || self.per_layer == Some(0) {
+            return Err(PruneError::invalid("a parity check over no expert or no input proves nothing"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ParityReport {
     pub experts: u64,
@@ -319,7 +319,7 @@ impl ParityReport {
             self.seconds,
             self.dense_bytes,
             self.compact_bytes,
-            100.0 * (self.dense_bytes as f64 - self.compact_bytes as f64) / self.dense_bytes.max(1) as f64,
+            percent_removed(self.dense_bytes, self.compact_bytes),
             self.masked_vs_pruned,
             self.reference_vs_pruned,
             self.layer_reference_vs_pruned,
@@ -368,7 +368,7 @@ fn pair_of(
 
 /// Expert `expert` of a pack next to its dense source record.
 fn load_pair(source: &dyn ExpertSource, li: usize, layer: &SourceLayer, view: &LayerView, expert: u32, buf: &mut Vec<u8>) -> Result<Pair> {
-    let ctx = |e: PruneError| PruneError::invalid(format!("{} expert {expert}: {e}", layer.name));
+    let ctx = |e: PruneError| e.within(format!("{} expert {expert}", layer.name));
     source.read(li, expert, Parts::All, buf).map_err(ctx)?;
     let x = view.expert(expert)?;
     if x.entry.source_crc32c != crc32c::crc32c(buf) {
@@ -391,15 +391,12 @@ fn load_pair(source: &dyn ExpertSource, li: usize, layer: &SourceLayer, view: &L
 /// Expert `expert` of a source, decided by `policy` on its exactly-zero columns, checked lossless
 /// and compacted in memory.
 fn make_pair(source: &dyn ExpertSource, li: usize, layer: &SourceLayer, policy: &Policy, expert: u32, buf: &mut Vec<u8>) -> Result<Pair> {
-    let ctx = |e: PruneError| match e {
-        PruneError::NotLossless(m) => PruneError::NotLossless(format!("{} expert {expert}: {m}", layer.name)),
-        other => PruneError::invalid(format!("{} expert {expert}: {other}", layer.name)),
-    };
+    let ctx = |e: PruneError| e.within(format!("{} expert {expert}", layer.name));
     source.read(li, expert, Parts::All, buf).map_err(ctx)?;
-    let scan = scan_record_columns(buf, &layer.layout()?, false).map_err(ctx)?;
-    let plan = policy.decide(layer.kind, layer.geom, &lossless_mask(layer.kind, &scan))?.plan;
-    check_lossless(buf, &plan).map_err(ctx)?;
-    let small = compact(buf, &plan).map_err(ctx)?;
+    let scan = UnitScan::of(buf, &layer.layout()?, false).map_err(ctx)?;
+    let plan = policy.decide(layer.kind, layer.geom, &scan.live_mask(None)?)?.plan;
+    scan.check_lossless(&plan).and_then(|()| scan.check_droppable(&plan)).map_err(ctx)?;
+    let small = compact_checked(buf, &plan).map_err(ctx)?;
     pair_of(layer, buf, &plan, &small, plan.mask().words(), &plan.ait()).map_err(ctx)
 }
 
@@ -458,30 +455,28 @@ fn check_layer(
 
 /// Evaluates dense records of `source` against the experts of `pack` on random inputs.
 pub fn verify_parity(source: &dyn ExpertSource, pack: &PackView, opts: &ParityOptions) -> Result<ParityReport> {
+    opts.check()?;
     let started = Instant::now();
-    let workers = pool(opts.threads)?;
-    let mut report = ParityReport { lossless_claimed: pack.header().is_lossless(), ..ParityReport::default() };
-    let mut seen = 0usize;
-    for view in pack.layers() {
+    // Every layer finds its records before the first one is evaluated.
+    let mut layers = Vec::new();
+    for view in select("the pack", pack.layers(), |l| l.entry().layer_id, opts.layers.as_deref())? {
         let entry = *view.entry();
-        if opts.layers.as_ref().is_some_and(|ids| !ids.contains(&entry.layer_id)) {
-            continue;
-        }
         let (li, layer) = source
             .layers()
             .iter()
             .enumerate()
             .find(|(_, l)| l.layer_id == entry.layer_id)
             .ok_or_else(|| PruneError::invalid(format!("the source has no layer {}", entry.layer_id)))?;
-        if (layer.kind, layer.geom, layer.n_experts) != (entry.kind, entry.geom, entry.n_experts) {
-            return Err(PruneError::invalid(format!("layer {}: the pack and the source disagree on kind, shape or expert count", entry.layer_id)));
+        if (layer.kind, layer.geom, layer.n_experts, layer.aux) != (entry.kind, entry.geom, entry.n_experts, entry.aux) {
+            return Err(PruneError::invalid(format!("layer {}: the pack and the source disagree on kind, shape, expert count or sign mask", entry.layer_id)));
         }
-        seen += 1;
-        let ids = sample_ids(entry.n_experts, opts.per_layer);
-        check_layer(&mut report, &workers, entry.layer_id, layer.geom, &ids, opts, &|e, buf| load_pair(source, li, layer, &view, e, buf))?;
+        layers.push((view, li, layer));
     }
-    if seen == 0 {
-        return Err(PruneError::invalid("no layer of the pack matches the selection"));
+    let workers = pool(opts.threads)?;
+    let mut report = ParityReport { lossless_claimed: pack.header().is_lossless(), ..ParityReport::default() };
+    for (view, li, layer) in &layers {
+        let ids = sample_ids(layer.n_experts, opts.per_layer);
+        check_layer(&mut report, &workers, layer.layer_id, layer.geom, &ids, opts, &|e, buf| load_pair(source, *li, layer, view, e, buf))?;
     }
     report.seconds = started.elapsed().as_secs_f64();
     Ok(report)
@@ -491,20 +486,14 @@ pub fn verify_parity(source: &dyn ExpertSource, pack: &PackView, opts: &ParityOp
 /// expert is scanned for exactly-zero columns, planned by `policy`, checked lossless, compacted in
 /// memory and evaluated against its dense record. Reads only the sampled records.
 pub fn prove_parity(source: &dyn ExpertSource, policy: &Policy, opts: &ParityOptions) -> Result<ParityReport> {
+    opts.check()?;
     let started = Instant::now();
+    let selected = select("the source", source.layers().iter().enumerate(), |(_, l)| l.layer_id, opts.layers.as_deref())?;
     let workers = pool(opts.threads)?;
     let mut report = ParityReport { lossless_claimed: true, ..ParityReport::default() };
-    let mut seen = 0usize;
-    for (li, layer) in source.layers().iter().enumerate() {
-        if opts.layers.as_ref().is_some_and(|ids| !ids.contains(&layer.layer_id)) {
-            continue;
-        }
-        seen += 1;
+    for (li, layer) in selected {
         let ids = sample_ids(layer.n_experts, opts.per_layer);
         check_layer(&mut report, &workers, layer.layer_id, layer.geom, &ids, opts, &|e, buf| make_pair(source, li, layer, policy, e, buf))?;
-    }
-    if seen == 0 {
-        return Err(PruneError::invalid("no layer of the source matches the selection"));
     }
     report.seconds = started.elapsed().as_secs_f64();
     Ok(report)
@@ -568,10 +557,12 @@ pub fn describe_pack(view: &PackView) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fixture::LayerFixture;
+    use crate::analyze::{analyze, AnalyzeOptions};
+    use crate::fixture::{ExpertFixture, LayerFixture, Planted};
     use crate::policy::Granularity;
     use crate::source::{small_geom, FixtureSource};
     use std::io::Cursor;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn source(kinds: &[PayloadKind], gated: bool) -> FixtureSource {
         FixtureSource::new(
@@ -723,6 +714,186 @@ mod tests {
             ("b".into(), LayerFixture::generate(1, PayloadKind::RawF16, small_geom(PayloadKind::RawF16, false), 6, 78, 0.3)),
         ]);
         assert!(matches!(verify_parity(&other, &view, &ParityOptions::default()), Err(PruneError::Checksum(_))));
+    }
+
+    #[test]
+    fn a_pack_that_is_larger_than_its_dense_records_is_reported_as_that() {
+        // Every plane of a compact record is padded to 128 B and those of a `.splug` record are not. With
+        // nothing dead, a tiny expert gets larger, and the report has to say so and not wrap below zero.
+        let geom = FfnGeom::new(64, 32, 8);
+        let experts = vec![ExpertFixture::generate(PayloadKind::Mxfp4, geom, 1, &Planted::none())];
+        let src = FixtureSource::new(vec![("layers.0".into(), LayerFixture { layer_id: 0, kind: PayloadKind::Mxfp4, geom, experts })]);
+        let (_, rep) = pack(&src, EXACT, &RepackOptions::default()).unwrap();
+        assert_eq!((rep.dense_bytes(), rep.compact_bytes()), (1360, 1536));
+        let text = rep.to_markdown();
+        assert!(text.contains("| 1360 | 1536 | -12.941% | -12.941% |") && text.contains("1360 → 1536 bytes (-12.941% removed)"), "{text}");
+    }
+
+    #[test]
+    fn a_parity_check_of_nothing_is_refused() {
+        // No output differs among none. That is not what PASS means.
+        let src = source(&[PayloadKind::Mxfp4], false);
+        let (blob, _) = pack(&src, EXACT, &RepackOptions::default()).unwrap();
+        let view = PackView::parse(&blob).unwrap();
+        for nothing in [ParityOptions { inputs: 0, ..ParityOptions::default() }, ParityOptions { per_layer: Some(0), ..ParityOptions::default() }] {
+            for checked in [verify_parity(&src, &view, &nothing), prove_parity(&src, &Policy::default(), &nothing)] {
+                assert!(matches!(&checked, Err(PruneError::Invalid(m)) if m.contains("proves nothing")), "{nothing:?}: {checked:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_gated_expert_keeps_the_units_whose_rows_are_not_finite() {
+        for kind in PayloadKind::ALL.into_iter().filter(|k| k.supports_gate()) {
+            let mut layer = LayerFixture::generate(1, kind, small_geom(kind, true), 4, 23, 0.3);
+            // Expert 1 has blocks 0 to 2 dead: a NaN in the up_proj row of unit 70 and in the gate_proj row
+            // of unit 130, whose down_proj columns are exactly zero.
+            layer.experts[1].poison_row(70, false);
+            layer.experts[1].poison_row(130, true);
+            let dead = layer.dead_units() as u64;
+            let src = FixtureSource::new(vec![("layers.1".into(), layer)]);
+            let census = RepackOptions { policy: Policy { census: true, ..Policy::default() }, ..RepackOptions::default() };
+            let (blob, rep) = pack(&src, EXACT, &census).unwrap();
+            let view = PackView::parse(&blob).unwrap();
+            let mask = view.layer(0).unwrap().expert(1).unwrap().live_mask().unwrap();
+            assert!(mask.is_live(70) && mask.is_live(130) && !mask.is_live(71), "{kind}");
+            assert_eq!(rep.layers[0].pruned_units, dead - 2, "{kind}: every other dead unit goes");
+            // The pack says that it is lossless, and is held to it.
+            let all = ParityOptions { per_layer: None, ..ParityOptions::default() };
+            let verified = verify_parity(&src, &view, &all).unwrap();
+            assert!(verified.lossless_claimed && verified.holds(), "{kind}: {}", verified.to_markdown());
+            let proved = prove_parity(&src, &Policy::default(), &all).unwrap();
+            assert!(proved.holds(), "{kind}: {}", proved.to_markdown());
+        }
+    }
+
+    #[test]
+    fn a_lossy_mask_does_not_drop_a_column_that_is_not_finite() {
+        // The masks are those of another checkpoint. There the column of unit 70 of expert 1 is zero, and
+        // here it holds a NaN: every output of the dense record is NaN, and none of a pruned one would be.
+        for kind in PayloadKind::ALL {
+            let layer = LayerFixture::generate(1, kind, small_geom(kind, false), 4, 29, 0.3);
+            let mut other = layer.clone();
+            other.experts[1].poison_down(70);
+            let policy = Policy { census: true, ..Policy::default() };
+            let (blob, _) = pack(&FixtureSource::new(vec![("layers.1".into(), layer)]), EXACT, &RepackOptions { policy, ..RepackOptions::default() }).unwrap();
+            let masks = PackView::parse(&blob).unwrap();
+            assert!(!masks.layer(0).unwrap().expert(1).unwrap().live_mask().unwrap().is_live(70), "{kind}");
+            let src = FixtureSource::new(vec![("layers.1".into(), other)]);
+            for masks_only in [false, true] {
+                let opts = RepackOptions { policy, masks_only, allow_lossy: true, ..RepackOptions::default() };
+                let e = pack(&src, MaskSource::Pack(&masks), &opts).unwrap_err();
+                assert!(matches!(&e, PruneError::Invalid(m) if m.contains("layers.1 expert 1: ") && m.contains("cannot be dropped")), "{kind}: {e}");
+            }
+        }
+    }
+
+    /// A source that answers for one expert of every layer with an error, and counts what it is asked for.
+    struct Faulty {
+        source: FixtureSource,
+        expert: u32,
+        error: PruneError,
+        reads: AtomicUsize,
+    }
+
+    impl Faulty {
+        fn new(source: FixtureSource, expert: u32, error: PruneError) -> Faulty {
+            Faulty { source, expert, error, reads: AtomicUsize::new(0) }
+        }
+    }
+
+    impl ExpertSource for Faulty {
+        fn describe(&self) -> String {
+            self.source.describe()
+        }
+
+        fn layers(&self) -> &[SourceLayer] {
+            self.source.layers()
+        }
+
+        fn read(&self, layer: usize, expert: u32, parts: Parts, record: &mut Vec<u8>) -> Result<()> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            if expert == self.expert {
+                return Err(self.error.clone());
+            }
+            self.source.read(layer, expert, parts, record)
+        }
+
+        fn source_id(&self) -> [u8; 16] {
+            self.source.source_id()
+        }
+    }
+
+    #[test]
+    fn a_failure_says_which_expert_it_was_and_keeps_its_class() {
+        // A disk that fails under expert 2 is an I/O error, and not an invalid checkpoint.
+        let (blob, _) = pack(&source(&[PayloadKind::Mxfp4], false), EXACT, &RepackOptions::default()).unwrap();
+        let view = PackView::parse(&blob).unwrap();
+        let classes: [fn(String) -> PruneError; 3] = [PruneError::Io, PruneError::Truncated, PruneError::Unsupported];
+        for class in classes {
+            let src = Faulty::new(source(&[PayloadKind::Mxfp4], false), 2, class("as it was".into()));
+            let all = ParityOptions { per_layer: None, ..ParityOptions::default() };
+            let said = class("layers.0 expert 2: as it was".into());
+            assert_eq!(repack_to(&src, EXACT, Cursor::new(Vec::new()), &RepackOptions::default()).unwrap_err(), said);
+            assert_eq!(verify_parity(&src, &view, &all).unwrap_err(), said);
+            assert_eq!(prove_parity(&src, &Policy::default(), &all).unwrap_err(), said);
+            assert_eq!(analyze(&src, &AnalyzeOptions::default()).unwrap_err(), said);
+        }
+    }
+
+    #[test]
+    fn a_selection_names_layers_that_exist() {
+        // Of layers 1 and 7 there is only the first. A run over that one would look like what was asked for.
+        let src = source(&[PayloadKind::Mxfp4, PayloadKind::RawF16], false);
+        let (blob, _) = pack(&src, EXACT, &RepackOptions::default()).unwrap();
+        let view = PackView::parse(&blob).unwrap();
+        for ids in [vec![1, 7], vec![7]] {
+            let layers = Some(ids);
+            let parity = ParityOptions { layers: layers.clone(), ..ParityOptions::default() };
+            let refusals = [
+                pack(&src, EXACT, &RepackOptions { layers: layers.clone(), ..RepackOptions::default() }).err(),
+                verify_parity(&src, &view, &parity).err(),
+                prove_parity(&src, &Policy::default(), &parity).err(),
+                analyze(&src, &AnalyzeOptions { layers, ..AnalyzeOptions::default() }).err(),
+            ];
+            for refusal in refusals {
+                assert!(matches!(&refusal, Some(PruneError::Invalid(m)) if m.contains("no layer 7") && m.contains("0, 1")), "{refusal:?}");
+            }
+        }
+        // An empty selection is no selection of everything either.
+        assert!(prove_parity(&src, &Policy::default(), &ParityOptions { layers: Some(vec![]), ..ParityOptions::default() }).is_err());
+    }
+
+    #[test]
+    fn a_mask_pack_is_held_against_every_layer_before_an_expert_is_read() {
+        // The masks are those of layer 0. Layer 1 comes hours later in a real model, and by then the
+        // records of layer 0 would be written for nothing.
+        let both = [PayloadKind::Mxfp4, PayloadKind::RawF16];
+        let (first, _) = pack(&source(&both, false), EXACT, &RepackOptions { layers: Some(vec![0]), masks_only: true, ..RepackOptions::default() }).unwrap();
+        let masks = PackView::parse(&first).unwrap();
+        let src = Faulty::new(source(&both, false), u32::MAX, PruneError::invalid("unused"));
+        let e = repack_to(&src, MaskSource::Pack(&masks), Cursor::new(Vec::new()), &RepackOptions::default()).unwrap_err();
+        assert!(e.to_string().contains("the mask pack has no layer 1"), "{e}");
+        assert_eq!(src.reads.load(Ordering::Relaxed), 0);
+        // For the layer it has, it is taken.
+        assert!(
+            repack_to(&src, MaskSource::Pack(&masks), Cursor::new(Vec::new()), &RepackOptions { layers: Some(vec![0]), ..RepackOptions::default() }).is_ok()
+        );
+    }
+
+    #[test]
+    fn a_pack_and_a_source_with_different_sign_masks_are_not_compared() {
+        // The rotation of W25 is part of what the codes mean: with another sign mask they are another expert.
+        let src = source(&[PayloadKind::W25Q2], false);
+        let fx = &src.fixtures()[0];
+        let layer = LayerSpec { layer_id: 0, kind: fx.kind, geom: fx.geom, n_experts: 6, aux: !crate::numerics::W25_SIGN_MASK };
+        let mut writer = PackWriter::new(Cursor::new(Vec::new()), &[layer], PackOptions { store_records: false, ..PackOptions::default() }).unwrap();
+        for e in &fx.experts {
+            writer.push(&PrunePlan::dense(fx.kind, fx.geom).unwrap(), None, crc32c::crc32c(&e.record)).unwrap();
+        }
+        let blob = writer.finish().unwrap().0.into_inner();
+        let e = verify_parity(&src, &PackView::parse(&blob).unwrap(), &ParityOptions::default()).unwrap_err();
+        assert!(e.to_string().contains("sign mask"), "{e}");
     }
 
     #[test]

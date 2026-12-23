@@ -182,6 +182,23 @@ fn damage_and_misuse_exit_non_zero() {
     assert_eq!(run(&["analyze", s(&ckpt), "--target", "int8"]).code, 2);
     assert_eq!(run(&["project"]).code, 1);
     assert_eq!(run(&["project", "--saved-mb", "99999"]).code, 1);
+
+    // Work that would be less than what was asked for, or nothing at all, is no success.
+    let fails = |args: &[&str], why: &str| {
+        let out = run(args);
+        assert!(out.code == 1 && out.stderr.contains(why) && !out.stdout.contains("PASS"), "{args:?}: {} {}{}", out.code, out.stdout, out.stderr);
+    };
+    fails(&["verify", s(&pack), "--source", s(&ckpt), "--inputs", "0"], "proves nothing");
+    fails(&["prove", s(&ckpt), "--inputs", "0"], "proves nothing");
+    fails(&["analyze", s(&ckpt), "--per-layer", "0"], "at least one expert");
+    let new = dir.path().join("new.spprmask");
+    fails(&["repack", s(&ckpt), "-o", s(&new), "--layers", "0,99"], "no layer 99");
+    fails(&["prove", s(&ckpt), "--layers", "0,99"], "no layer 99");
+    fails(&["fixture", s(&dir.path().join("d")), "--dead", "10"], "a share");
+    assert!(!new.exists() && !dir.path().join("d").exists());
+    // A bar that no expert can reach leaves every expert dense.
+    let out = ok(&["repack", s(&ckpt), "-o", s(&new), "--min-gain", &usize::MAX.to_string()]);
+    assert!(out.stdout.contains("0 of 512 hidden units pruned"), "{}", out.stdout);
     assert!(std::fs::read(&pack).unwrap() == good, "a failed repack leaves the existing pack alone");
 }
 
@@ -200,6 +217,17 @@ fn projections_are_labelled_and_reproduce_the_step_model() {
     );
     let out = ok(&["project", "--saved-mb", "0"]);
     assert!(out.stdout.contains("+0.00%") || out.stdout.contains("0.00%"), "{}", out.stdout);
+    // A step that streams nothing or everything has no throughput to project, and no more than all of the
+    // routed-expert bytes can go.
+    for step in ["0", "-1", "inf", "nan"] {
+        let out = run(&["project", "--saved-mb", "0", &format!("--step-mb={step}")]);
+        assert!(out.code == 1 && out.stderr.contains("a step streams") && out.stdout.is_empty(), "{step}: {}{}", out.stdout, out.stderr);
+    }
+    for share in ["100.1", "-1", "nan"] {
+        let out = run(&["project", &format!("--routed-share={share}")]);
+        assert!(out.code == 1 && out.stderr.contains("of the routed-expert bytes") && out.stdout.is_empty(), "{share}: {}{}", out.stdout, out.stderr);
+    }
+    assert!(ok(&["project", "--routed-share", "100"]).stdout.contains("stops streaming 1098.90 MB"));
 }
 
 fn json_of(path: &Path) -> serde_json::Value {

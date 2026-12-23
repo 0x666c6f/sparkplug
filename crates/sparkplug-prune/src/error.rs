@@ -48,6 +48,22 @@ impl PruneError {
     pub fn unsupported(msg: impl Into<String>) -> PruneError {
         PruneError::Unsupported(msg.into())
     }
+
+    /// The same failure, saying where it happened. It stays in its class: a disk that fails under one
+    /// expert is an I/O error, and not an invalid checkpoint.
+    pub fn within(self, place: impl std::fmt::Display) -> PruneError {
+        let at = |s: String| format!("{place}: {s}");
+        match self {
+            PruneError::Io(s) => PruneError::Io(at(s)),
+            PruneError::BadMagic(s) => PruneError::BadMagic(at(s)),
+            PruneError::Version(v) => PruneError::Version(v),
+            PruneError::Truncated(s) => PruneError::Truncated(at(s)),
+            PruneError::Checksum(s) => PruneError::Checksum(at(s)),
+            PruneError::Invalid(s) => PruneError::Invalid(at(s)),
+            PruneError::Unsupported(s) => PruneError::Unsupported(at(s)),
+            PruneError::NotLossless(s) => PruneError::NotLossless(at(s)),
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, PruneError>;

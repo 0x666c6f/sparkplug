@@ -455,9 +455,15 @@ fn cmd_project(a: ProjectArgs) -> Result<ExitCode> {
     let mut model = StepModel::C1_K2;
     if let Some(mb) = a.step_mb {
         model.step_bytes = mb * 1e6;
+        if !(model.step_bytes.is_finite() && model.step_bytes > 0.0) {
+            return Err(PruneError::invalid(format!("a step streams {mb} MB: that is no step to project")));
+        }
     }
     let saved = match (a.saved_mb, a.routed_share, a.mean_active) {
         (Some(mb), ..) => mb * 1e6,
+        (_, Some(percent), _) if !(0.0..=100.0).contains(&percent) => {
+            return Err(PruneError::invalid(format!("{percent} % of the routed-expert bytes: a share is 0 to 100 %")));
+        }
         (_, Some(percent), _) => percent / 100.0 * model.routed_bytes,
         (.., Some(k)) => {
             let now = model.mean_active;
@@ -534,6 +540,9 @@ fn cmd_fixture(a: FixtureArgs) -> Result<ExitCode> {
     geom.validate(a.kind)?;
     if a.layers == 0 || a.experts == 0 {
         return Err(PruneError::invalid("a fixture needs at least one layer and one expert"));
+    }
+    if !(0.0..=1.0).contains(&a.dead) {
+        return Err(PruneError::invalid(format!("--dead {}: a share of the units is 0 to 1", a.dead)));
     }
     let mut layers: Vec<(String, LayerFixture)> =
         (0..a.layers).map(|i| (format!("layers.{i}"), LayerFixture::generate(i, a.kind, geom, a.experts as usize, a.seed, a.dead))).collect();

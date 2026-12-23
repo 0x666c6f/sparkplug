@@ -1,15 +1,16 @@
 //! Synthetic experts with planted dead units, in every payload kind, and synthetic checkpoints
 //! in the SafeTensors naming the analyzer reads. Everything is generated from a seed: no binary
 //! fixture is committed. Used by the tests and by `sparkplug-prune fixture` / `selftest`.
+use std::io::Write;
 use std::path::Path;
 
 use crate::bits::LiveMask;
-use crate::codec::{scan_record_columns, Int4Dense};
+use crate::codec::Int4Dense;
 use crate::error::{PruneError, Result};
 use crate::eval::Route;
 use crate::numerics::{f32_to_bf16, f32_to_f16, round_f16};
 use crate::payload::{FfnGeom, MatrixPlanes, PayloadKind, RecordLayout};
-use crate::plan::lossless_mask;
+use crate::repack::UnitScan;
 use crate::routes::RouteTrace;
 
 /// SplitMix64: a tiny deterministic generator.
@@ -254,9 +255,9 @@ impl ExpertFixture {
         RecordLayout::dense(self.kind, self.geom).expect("fixture geometry")
     }
 
-    /// The lossless mask the analyzer derives from the record itself.
+    /// The lossless mask a repack derives from the record itself.
     pub fn lossless_mask(&self) -> Result<LiveMask> {
-        Ok(lossless_mask(self.kind, &scan_record_columns(&self.record, &self.layout(), false)?))
+        UnitScan::of(&self.record, &self.layout(), false)?.live_mask(None)
     }
 
     /// The mask of the planted ground truth.
@@ -266,18 +267,29 @@ impl ExpertFixture {
 
     /// Makes one weight of `unit`'s `down_proj` column non-finite.
     pub fn poison_down(&mut self, unit: usize) {
+        self.poison(&self.layout().down, 0, unit);
+    }
+
+    /// Makes one weight of `unit`'s `up_proj` row non-finite, or of its `gate_proj` row.
+    pub fn poison_row(&mut self, unit: usize, gate: bool) {
         let l = self.layout();
+        self.poison(&if gate { l.gate.expect("a gated expert") } else { l.up }, unit, 0);
+    }
+
+    fn poison(&mut self, m: &MatrixPlanes, row: usize, col: usize) {
         match self.kind {
-            PayloadKind::RawF16 | PayloadKind::RawBf16 | PayloadKind::RawF32 => put_raw(self.kind, &mut self.record[l.down.codes.range()], unit, f32::NAN),
-            PayloadKind::Mxfp4 => self.record[l.down.scales.unwrap().offset + unit / 32] = 0xFF,
+            PayloadKind::RawF16 | PayloadKind::RawBf16 | PayloadKind::RawF32 => {
+                put_raw(self.kind, &mut self.record[m.codes.range()], row * m.cols + col, f32::NAN)
+            }
+            PayloadKind::Mxfp4 => self.record[m.scales.unwrap().offset + row * m.groups + col / 32] = 0xFF,
             PayloadKind::W25Q2 => {
-                let o = l.down.scales.unwrap().offset + 2 * (unit / 64);
+                let o = m.scales.unwrap().offset + 2 * (row * m.groups + col / 64);
                 self.record[o..o + 2].copy_from_slice(&0x7C00u16.to_le_bytes());
             }
             PayloadKind::Int4G32T16 => {
-                let mut d = Int4Dense::unpack(l.down.codes.of(&self.record), l.down.stored_rows, l.down.cols).expect("fixture tiles");
-                d.scale[unit / 32] = 0x7FC0;
-                self.record[l.down.codes.range()].copy_from_slice(&d.pack());
+                let mut d = Int4Dense::unpack(m.codes.of(&self.record), m.stored_rows, m.cols).expect("fixture tiles");
+                d.scale[row * m.groups + col / 32] = 0x7FC0;
+                self.record[m.codes.range()].copy_from_slice(&d.pack());
             }
         }
     }
@@ -423,7 +435,8 @@ pub fn layer_tensors(prefix: &str, layer: &LayerFixture) -> Result<Vec<Tensor<'s
 }
 
 /// Writes a synthetic checkpoint directory: one SafeTensors shard holding `layers`, each under
-/// its `prefix` (for example `layers.5` or `mtp_layers.0`). Returns the shard's path.
+/// its `prefix` (for example `layers.5` or `mtp_layers.0`). Returns the shard's path. A shard that is
+/// there already stays as it is: the name is also that of the only shard of a real checkpoint.
 pub fn write_checkpoint(dir: &Path, layers: &[(String, LayerFixture)]) -> Result<std::path::PathBuf> {
     std::fs::create_dir_all(dir).map_err(|e| PruneError::io(dir.display(), e))?;
     let mut tensors = Vec::new();
@@ -431,14 +444,18 @@ pub fn write_checkpoint(dir: &Path, layers: &[(String, LayerFixture)]) -> Result
         tensors.extend(layer_tensors(prefix, layer)?);
     }
     let path = dir.join("consolidated-00001-of-00001.safetensors");
-    std::fs::write(&path, encode_safetensors(&tensors)).map_err(|e| PruneError::io(path.display(), e))?;
+    let mut shard = std::fs::File::create_new(&path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => PruneError::invalid(format!("{} is there already: give the fixture a directory of its own", path.display())),
+        _ => PruneError::io(path.display(), e),
+    })?;
+    shard.write_all(&encode_safetensors(&tensors)).map_err(|e| PruneError::io(path.display(), e))?;
     Ok(path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::scan_record_rows;
+    use crate::codec::{scan_record_columns, scan_record_rows};
 
     #[test]
     fn the_analyzer_finds_exactly_what_was_planted_in_every_kind() {

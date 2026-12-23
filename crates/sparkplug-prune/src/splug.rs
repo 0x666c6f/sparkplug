@@ -1,23 +1,28 @@
 //! The routed-expert tensors of a `.splug` artifact (docs/WEIGHT_FORMAT.md §3.1, §3.3, §6.5,
 //! §6.6), found by reading the header and the tensor table. Just enough of the format to locate
-//! expert records: this crate depends on the format crate only in its tests, where
-//! `tests/conformance.rs` holds this reader against it.
+//! expert records, and all of the checks that come before a table is trusted (§9, rules 1 and 2):
+//! this crate depends on the format crate only in its tests, where `tests/conformance.rs` holds this
+//! reader against it.
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use crate::error::{PruneError, Result};
 use crate::payload::{FfnGeom, PayloadKind, RecordLayout};
-use crate::source::{ExpertSource, Parts, SourceLayer};
+use crate::source::{left_out, ExpertSource, Parts, SourceLayer};
 
 pub const MAGIC: [u8; 8] = *b"SPLUG\r\n\x1A";
+const MAGIC_END: [u8; 8] = *b"SPLUGEND";
 const HEADER_BYTES: usize = 256;
+const FOOTER_BYTES: usize = 64;
 const TENSOR_DESC_BYTES: usize = 128;
+/// The header has the first page to itself, and the index region begins with the second.
+const INDEX_AT: u64 = 4096;
 const ENDIAN_TAG: u32 = 0x0102_0304;
 /// `TensorRole::MoeExperts`: the `[experts, hidden, latent]` records of one latent MoE.
 pub const ROLE_MOE_EXPERTS: u16 = 0x0057;
-/// A table larger than this is not a `.splug` index.
-const MAX_TABLE_BYTES: u64 = 1 << 30;
+/// An index region larger than this is not one: the reference artifact has 38 MB.
+const MAX_INDEX_BYTES: u64 = 1 << 30;
 
 fn u16_at(b: &[u8], o: usize) -> u16 {
     u16::from_le_bytes(b[o..o + 2].try_into().unwrap())
@@ -71,13 +76,31 @@ impl SplugSource {
         if u64_at(&h, 24) != len {
             return Err(PruneError::Truncated(format!("the header says {} bytes, the file has {len}", u64_at(&h, 24))));
         }
-        let table = |offset: u64, bytes: u64, what: &str| -> Result<Vec<u8>> {
-            if bytes > MAX_TABLE_BYTES || offset.checked_add(bytes).is_none_or(|end| end > len) {
+        let read = |offset: u64, bytes: u64, what: &str| -> Result<Vec<u8>> {
+            if bytes > MAX_INDEX_BYTES || offset.checked_add(bytes).is_none_or(|end| end > len) {
                 return Err(PruneError::invalid(format!("{what} outside the file")));
             }
             let mut b = vec![0u8; bytes as usize];
             file.read_exact_at(&mut b, offset).map_err(io)?;
             Ok(b)
+        };
+        // The footer repeats what the header says. If a copy over another artifact was broken off, it is
+        // still that of the other one.
+        let footer = read(u64_at(&h, 216), FOOTER_BYTES as u64, "footer")?;
+        let repeats = footer[0..8] == MAGIC_END && footer[8..16] == h[24..32] && footer[16..20] == h[252..256] && footer[24..56] == h[160..192];
+        if !repeats || crc32c::crc32c(&footer[..20]) != u32_at(&footer, 20) {
+            return Err(PruneError::invalid(format!("{}: the footer does not match the header", path.display())));
+        }
+        // A bit that has flipped in a table can be another layer or another place in the file, and both
+        // would be read as if they were right.
+        let index_bytes = u64_at(&h, 96).checked_sub(INDEX_AT).ok_or_else(|| PruneError::invalid("payload offset"))?;
+        let index = read(INDEX_AT, index_bytes, "index region")?;
+        if blake3::hash(&index).as_bytes()[..] != h[128..160] {
+            return Err(PruneError::Checksum("index_blake3".into()));
+        }
+        let table = |offset: u64, bytes: u64, what: &str| {
+            let range = offset.checked_sub(INDEX_AT).and_then(|from| Some(from as usize..from.checked_add(bytes)? as usize));
+            range.and_then(|r| index.get(r)).ok_or_else(|| PruneError::invalid(format!("{what} outside the index region")))
         };
         let descs = table(u64_at(&h, 64), u32_at(&h, 72) as u64 * TENSOR_DESC_BYTES as u64, "tensor table")?;
         let strings = table(u64_at(&h, 80), u64_at(&h, 88), "string table")?;
@@ -95,7 +118,7 @@ impl SplugSource {
             let layer_id = u16_at(d, 8) as u32;
             match SplugSource::expert_tensor(d, len) {
                 Ok((kind, geom, n_experts, offset, stride)) => {
-                    found.push((SourceLayer { name, layer_id, kind, geom, n_experts, aux: u64_at(d, 96) }, (offset, stride)))
+                    found.push((SourceLayer { name, layer_id, kind, geom, n_experts, aux: kind.aux() }, (offset, stride)))
                 }
                 Err(e) => skipped.push((name, e.to_string())),
             }
@@ -122,6 +145,11 @@ impl SplugSource {
         if u16_at(d, 14) != 3 {
             return Err(PruneError::invalid("an expert tensor is [experts, hidden, latent]"));
         }
+        // The codes of W25 mean what they do under one sign mask, and MXFP4 records have nothing there.
+        let aux = u64_at(d, 96);
+        if aux != kind.aux() {
+            return Err(PruneError::unsupported(format!("{kind} records with an aux of {aux:#x}, not {:#x}", kind.aux())));
+        }
         let (n_experts, hidden, latent) = (u32_at(d, 32), u32_at(d, 36) as usize, u32_at(d, 40) as usize);
         let geom = FfnGeom::new(hidden, latent, latent);
         let layout = RecordLayout::dense(kind, geom)?;
@@ -130,10 +158,10 @@ impl SplugSource {
         if stride != layout.bytes as u64 || (0..4).any(|i| u64_at(d, 64 + 8 * i) != planes[i] as u64) {
             return Err(PruneError::invalid(format!("record stride or plane offsets differ from the {kind} record of {geom:?}")));
         }
-        if n_experts == 0
-            || (n_experts as u64).checked_mul(stride).is_none_or(|need| need > bytes)
-            || offset.checked_add(bytes).is_none_or(|end| end > file_len)
-        {
+        if n_experts == 0 || (n_experts as u64).checked_mul(stride) != Some(bytes) {
+            return Err(PruneError::invalid(format!("{n_experts} experts of {stride} bytes in a tensor of {bytes} bytes")));
+        }
+        if offset.checked_add(bytes).is_none_or(|end| end > file_len) {
             return Err(PruneError::invalid("expert tensor outside the file"));
         }
         Ok((kind, geom, n_experts, offset, stride))
@@ -147,7 +175,7 @@ impl SplugSource {
 impl ExpertSource for SplugSource {
     fn describe(&self) -> String {
         let experts: u64 = self.layers.iter().map(|l| l.n_experts as u64).sum();
-        format!(".splug artifact {} ({} expert tensors, {experts} experts)", self.path.display(), self.layers.len())
+        format!(".splug artifact {} ({} expert tensors, {experts} experts){}", self.path.display(), self.layers.len(), left_out(&self.skipped))
     }
 
     fn layers(&self) -> &[SourceLayer] {
@@ -179,6 +207,7 @@ impl ExpertSource for SplugSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::numerics::W25_SIGN_MASK;
 
     /// A `MoeExperts` descriptor of `n_experts` records of `kind` and `geom`, as the converter
     /// writes it (docs/WEIGHT_FORMAT.md §3.3).
@@ -198,16 +227,19 @@ mod tests {
         for (i, p) in planes.iter().enumerate() {
             d[64 + 8 * i..72 + 8 * i].copy_from_slice(&(*p as u64).to_le_bytes());
         }
+        d[96..104].copy_from_slice(&if kind == PayloadKind::W25Q2 { W25_SIGN_MASK } else { 0 }.to_le_bytes());
         d
     }
 
-    /// A minimal artifact: the header fields this reader looks at, the tensor table, the string
-    /// table and zeroed records, one `(name, layer, kind, geom, experts)` per tensor.
+    const PAGE: usize = INDEX_AT as usize;
+
+    /// A minimal artifact: the header fields this reader looks at, the tensor table and the string table,
+    /// zeroed records and the footer. One `(name, layer, kind, geom, experts)` per tensor.
     fn artifact(tensors: &[(&str, u16, PayloadKind, FfnGeom, u32)]) -> Vec<u8> {
-        let table_at = HEADER_BYTES;
-        let strings_at = table_at + tensors.len() * TENSOR_DESC_BYTES;
+        let strings_at = PAGE + tensors.len() * TENSOR_DESC_BYTES;
         let strings: Vec<u8> = tensors.iter().flat_map(|t| t.0.bytes()).collect();
-        let (mut name_at, mut data_at) = (0usize, strings_at + strings.len());
+        let payload_at = (strings_at + strings.len()).next_multiple_of(PAGE);
+        let (mut name_at, mut data_at) = (0usize, payload_at);
         let mut descs = Vec::new();
         for &(name, layer, kind, geom, n) in tensors {
             let bytes = n as usize * RecordLayout::dense(kind, geom).unwrap().bytes;
@@ -218,26 +250,44 @@ mod tests {
             descs.extend_from_slice(&d);
             (name_at, data_at) = (name_at + name.len(), data_at + bytes);
         }
-        let mut h = [0u8; HEADER_BYTES];
+        let footer_at = data_at.next_multiple_of(PAGE);
+        let mut h = [0u8; PAGE];
         h[0..8].copy_from_slice(&MAGIC);
         for (at, v) in [(8, 1), (16, HEADER_BYTES as u32), (20, ENDIAN_TAG), (72, tensors.len() as u32), (76, TENSOR_DESC_BYTES as u32)] {
             h[at..at + 4].copy_from_slice(&v.to_le_bytes());
         }
-        for (at, v) in [(24, data_at), (64, table_at), (80, strings_at), (88, strings.len())] {
+        for (at, v) in [(24, footer_at + PAGE), (64, PAGE), (80, strings_at), (88, strings.len()), (96, payload_at), (216, footer_at)] {
             h[at..at + 8].copy_from_slice(&(v as u64).to_le_bytes());
         }
-        h[192..208].copy_from_slice(&[0xA5; 16]);
-        let crc = crc32c::crc32c(&h[..252]);
-        h[252..256].copy_from_slice(&crc.to_le_bytes());
+        h[160..208].copy_from_slice(&[0xA5; 48]);
         let mut file = [&h[..], &descs, &strings].concat();
-        file.resize(data_at, 0);
+        file.resize(footer_at + PAGE, 0);
+        seal(&mut file);
         file
+    }
+
+    /// Computes the checksums of an artifact anew, and writes the footer that goes with its header.
+    fn seal(file: &mut [u8]) {
+        let (payload_at, footer_at) = (u64_at(file, 96) as usize, u64_at(file, 216) as usize);
+        let digest = blake3::hash(&file[PAGE..payload_at]);
+        file[128..160].copy_from_slice(digest.as_bytes());
+        let crc = crc32c::crc32c(&file[..252]);
+        file[252..256].copy_from_slice(&crc.to_le_bytes());
+        let mut footer = [&MAGIC_END[..], &file[24..32], &file[252..256]].concat();
+        footer.extend(crc32c::crc32c(&footer).to_le_bytes());
+        footer.extend_from_slice(&file[160..192]);
+        file[footer_at..footer_at + footer.len()].copy_from_slice(&footer);
+    }
+
+    fn tmp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sparkplug-prune-splug-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     #[test]
     fn an_artifact_is_opened_by_its_tables_and_two_tensors_of_one_layer_are_refused() {
-        let dir = std::env::temp_dir().join(format!("sparkplug-prune-splug-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = tmp("tables");
         let open = |bytes: &[u8]| {
             let path = dir.join("a.splug");
             std::fs::write(&path, bytes).unwrap();
@@ -254,6 +304,21 @@ mod tests {
         assert!(record.len() == RecordLayout::dense(PayloadKind::Mxfp4, mx).unwrap().bytes && record.iter().all(|&b| b == 0));
         assert!(src.read(1, 3, Parts::All, &mut record).is_err() && src.read(2, 0, Parts::Down, &mut record).is_err());
 
+        assert_eq!(src.layers().iter().map(|l| l.aux).collect::<Vec<_>>(), [W25_SIGN_MASK, 0]);
+        assert!(src.skipped().is_empty() && !src.describe().contains("left out"), "{}", src.describe());
+
+        // Codes that were rotated with another sign mask are not what this crate evaluates, and records with
+        // something of their own in `aux` are not plain ones. (WEIGHT_FORMAT.md §3.3.)
+        for (tensor, name) in [(0, "mtp.experts"), (1, "blocks.7.experts")] {
+            let mut other = good.clone();
+            other[PAGE + tensor * TENSOR_DESC_BYTES + 96] ^= 1;
+            seal(&mut other);
+            let src = open(&other).unwrap();
+            assert_eq!((src.layers().len(), src.skipped().len(), src.skipped()[0].0.as_str()), (1, 1, name));
+            assert!(src.skipped()[0].1.contains("aux"), "{:?}", src.skipped());
+            assert!(src.describe().contains(&format!("left out: {name} (")), "{}", src.describe());
+        }
+
         // A source is addressed by layer id: two expert tensors of one layer are not guessed at.
         let twice = artifact(&[("a.experts", 7, PayloadKind::W25Q2, w25, 2), ("b.experts", 7, PayloadKind::Mxfp4, mx, 1)]);
         assert!(open(&twice).unwrap_err().to_string().contains("a.experts and b.experts both hold the experts of layer 7"));
@@ -261,12 +326,58 @@ mod tests {
         // Shorter than its header says, a name outside the string table, a damaged header.
         assert!(matches!(open(&good[..good.len() - 1]), Err(PruneError::Truncated(_))));
         let mut far = good.clone();
-        far[HEADER_BYTES + 4..HEADER_BYTES + 6].copy_from_slice(&u16::MAX.to_le_bytes());
+        far[PAGE + 4..PAGE + 6].copy_from_slice(&u16::MAX.to_le_bytes());
+        seal(&mut far);
         assert!(open(&far).unwrap_err().to_string().contains("outside the string table"));
         let mut flipped = good.clone();
         flipped[72] ^= 1;
         assert!(matches!(open(&flipped), Err(PruneError::Checksum(_))));
         assert!(matches!(open(&good[..100]), Err(PruneError::Truncated(_))));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn no_table_is_trusted_that_its_digest_does_not_vouch_for() {
+        let dir = tmp("digest");
+        let open = |bytes: &[u8]| {
+            let path = dir.join("a.splug");
+            std::fs::write(&path, bytes).unwrap();
+            SplugSource::open(&path)
+        };
+        let good = artifact(&[("blocks.7.experts", 7, PayloadKind::Mxfp4, FfnGeom::new(64, 32, 32), 3)]);
+        // One bit makes the experts of layer 7 those of layer 6. Nothing about the layer is wrong then, and
+        // a pack of it would prune another block. Only the digest of the index can tell.
+        let mut other = good.clone();
+        other[PAGE + 8] ^= 1;
+        assert!(matches!(open(&other), Err(PruneError::Checksum(m)) if m.contains("index")));
+        seal(&mut other);
+        assert_eq!(open(&other).unwrap().layers()[0].layer_id, 6, "as if it had been written like that");
+        // A table is in the region that the digest covers, or it is none.
+        let footer_at = u64_at(&good, 216);
+        for (field, what) in [(64, "tensor table"), (80, "string table")] {
+            for at in [0, INDEX_AT - 8, footer_at, u64::MAX - 8] {
+                let mut other = good.clone();
+                other[field..field + 8].copy_from_slice(&at.to_le_bytes());
+                seal(&mut other);
+                assert!(open(&other).unwrap_err().to_string().contains(&format!("{what} outside the index region")), "{what} at {at}");
+            }
+        }
+        for payload_at in [0, INDEX_AT - 1, good.len() as u64 + 1, u64::MAX] {
+            let mut other = good.clone();
+            other[96..104].copy_from_slice(&payload_at.to_le_bytes());
+            let crc = crc32c::crc32c(&other[..252]).to_le_bytes();
+            other[252..256].copy_from_slice(&crc);
+            assert!(open(&other).is_err(), "a payload at {payload_at}");
+        }
+        // A copy over an older artifact of the same size that was broken off: the head is that of the new
+        // one, and the end that of the old one, or there is none yet.
+        let end = footer_at as usize;
+        let older = artifact(&[("blocks.9.experts", 9, PayloadKind::Mxfp4, FfnGeom::new(64, 32, 32), 3)]);
+        assert_eq!(older.len(), good.len());
+        for torn in [[&good[..end], &older[end..]].concat(), [&good[..end], &vec![0; good.len() - end]].concat()] {
+            assert!(matches!(open(&torn), Err(PruneError::Invalid(m)) if m.contains("footer")));
+        }
+        assert!(open(&good).is_ok() && open(&older).is_ok());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -278,6 +389,7 @@ mod tests {
             assert_eq!(SplugSource::expert_tensor(&d, 4096 + 512 * record).unwrap(), (kind, geom, 512, 4096, record));
             assert!(SplugSource::expert_tensor(&d, 4095 + 512 * record).is_err(), "{kind}: the tensor ends beyond the file");
             assert!(SplugSource::expert_tensor(&desc(kind, geom, 513, 4096, 512 * record), u64::MAX).is_err(), "{kind}: more experts than bytes");
+            assert!(SplugSource::expert_tensor(&desc(kind, geom, 511, 4096, 512 * record), u64::MAX).is_err(), "{kind}: an expert that is not listed");
             assert!(SplugSource::expert_tensor(&desc(kind, geom, 0, 4096, 512 * record), u64::MAX).is_err(), "{kind}: no expert");
             let mut other = d;
             other[56] ^= 0x80;

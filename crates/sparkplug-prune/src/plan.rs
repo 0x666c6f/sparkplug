@@ -243,11 +243,14 @@ pub fn lossless_mask(kind: PayloadKind, scan: &ColumnScan) -> LiveMask {
 }
 
 /// The lossy mask of a column scan: a unit is dead when no weight of its `down_proj` column
-/// exceeds `epsilon` in magnitude. `scan` must carry `max_abs`. With `epsilon = 0` this is
-/// [`lossless_mask`].
+/// exceeds `epsilon` in magnitude. `scan` must carry `max_abs` for an `epsilon` above zero; with
+/// `epsilon = 0` this is [`lossless_mask`].
 pub fn epsilon_mask(kind: PayloadKind, scan: &ColumnScan, epsilon: f32) -> Result<LiveMask> {
-    if epsilon.is_nan() || epsilon < 0.0 {
-        return Err(PruneError::invalid(format!("epsilon {epsilon} is not a non-negative number")));
+    if !epsilon.is_finite() || epsilon < 0.0 {
+        return Err(PruneError::invalid(format!("epsilon {epsilon} is not a finite non-negative number")));
+    }
+    if epsilon == 0.0 {
+        return Ok(lossless_mask(kind, scan));
     }
     let max_abs = scan.max_abs.as_ref().ok_or_else(|| PruneError::invalid("the column scan was made without magnitudes"))?;
     let mut dead = Bits::zeros(max_abs.len());
@@ -260,6 +263,7 @@ pub fn epsilon_mask(kind: PayloadKind, scan: &ColumnScan, epsilon: f32) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::{scan_columns, Int4Dense};
 
     fn plan(kind: PayloadKind, hidden: usize, dead: impl IntoIterator<Item = usize>) -> PrunePlan {
         let geom = FfnGeom::new(hidden, 64, 16);
@@ -408,5 +412,36 @@ mod tests {
         assert!(epsilon_mask(PayloadKind::Mxfp4, &scan, -1.0).is_err() && epsilon_mask(PayloadKind::Mxfp4, &scan, f32::NAN).is_err());
         let no_mag = ColumnScan { max_abs: None, ..scan };
         assert!(epsilon_mask(PayloadKind::Mxfp4, &no_mag, 0.1).is_err());
+    }
+
+    #[test]
+    fn no_epsilon_calls_a_non_finite_column_dead() {
+        // The magnitude of such a column is +Inf, which an infinite epsilon would not tell from a small one.
+        let mut nonfinite = Bits::zeros(64);
+        nonfinite.set(9, true);
+        let max_abs: Vec<f32> = (0..64).map(|c| if c == 9 { f32::INFINITY } else { 1e30 }).collect();
+        let scan = ColumnScan { zero: Bits::zeros(64), nonfinite, max_abs: Some(max_abs) };
+        assert!(matches!(epsilon_mask(PayloadKind::RawF32, &scan, f32::INFINITY), Err(PruneError::Invalid(_))));
+        assert_eq!(epsilon_mask(PayloadKind::RawF32, &scan, f32::MAX).unwrap().iter_live().collect::<Vec<_>>(), [9]);
+    }
+
+    #[test]
+    fn an_epsilon_of_zero_is_the_exact_criterion_under_a_zero_scale_too() {
+        // [16 rows, 64 columns] of INT4 codes 5 over zero points 0: group 0 is scaled by 1 and group 1 by
+        // ±0. The products of group 1 are zero and its codes are not, so its columns are not stored zeros.
+        let mut m = Int4Dense::zeros(16, 64);
+        m.codes.fill(5);
+        for r in 0..16 {
+            m.scale[2 * r] = 0x3F80;
+            m.scale[2 * r + 1] = if r % 2 == 0 { 0x8000 } else { 0 };
+        }
+        let kind = PayloadKind::Int4G32T16;
+        let scan = scan_columns(kind, &m.pack(), None, 16, 64, true).unwrap();
+        assert_eq!((scan.zero.count_ones(), &scan.max_abs.as_ref().unwrap()[32..]), (0, &[0.0f32; 32][..]));
+        for zero in [0.0, -0.0] {
+            assert_eq!(epsilon_mask(kind, &scan, zero).unwrap(), lossless_mask(kind, &scan), "what the record check then accepts");
+        }
+        // Any epsilon above zero is about magnitudes, and takes the group.
+        assert_eq!(epsilon_mask(kind, &scan, f32::MIN_POSITIVE).unwrap().iter_dead().collect::<Vec<_>>(), (32..64).collect::<Vec<_>>());
     }
 }

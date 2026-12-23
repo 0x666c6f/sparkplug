@@ -557,6 +557,53 @@ fn the_splug_reader_reads_what_the_format_crate_writes() {
 }
 
 #[test]
+fn the_splug_reader_refuses_what_the_format_crate_refuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, report) = ffx::build_artifact(dir.path(), 24, RecipeId::W25_INT4_MXFP8).unwrap();
+    let path = &report.output;
+    let (artifact, _) = Artifact::open(path).unwrap();
+    let h = &artifact.header;
+    // A single bit anywhere in the header, in the footer or in the index. Of the index: every field of
+    // the expert tensors, and places all over.
+    let mut rng = Rng::new(25);
+    let mut places: Vec<u64> = (0..fh::HEADER_BYTES as u64).chain(h.footer_offset..h.footer_offset + 56).collect();
+    let experts = artifact.tensors.iter().enumerate().filter(|(_, t)| t.role == TensorRole::MoeExperts as u16);
+    places.extend(experts.flat_map(|(i, _)| (0..32).map(move |k| h.tensor_table_offset + 128 * i as u64 + 4 * k)));
+    places.extend((0..32).map(|_| 4096 + rng.below((h.payload_offset - 4096) as usize) as u64));
+    let file = std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+    for at in places {
+        let (mut byte, bit) = ([0u8], 1u8 << rng.below(8));
+        file.read_exact_at(&mut byte, at).unwrap();
+        file.write_all_at(&[byte[0] ^ bit], at).unwrap();
+        assert!(Artifact::open(path).is_err(), "the format crate, bit {bit:#04x} of byte {at}");
+        assert!(SplugSource::open(path).is_err(), "bit {bit:#04x} of byte {at}");
+        file.write_all_at(&byte, at).unwrap();
+    }
+    assert!(Artifact::open(path).is_ok() && SplugSource::open(path).is_ok());
+
+    // What a converter with a bug writes: every checksum is right, and an expert tensor is not. Where the
+    // format crate refuses the artifact, this reader leaves the tensor out and says so.
+    type Bug = fn(&mut TensorDesc);
+    let name = expert_tensors(&artifact)[0].name.clone();
+    let bugs: [(&str, Bug); 4] = [
+        ("an expert that is not listed", |t| t.shape[0] -= 1),
+        ("one that is not there", |t| t.shape[0] += 1),
+        ("another stride", |t| t.stride_bytes -= 128),
+        ("another sign mask", |t| t.aux ^= 1 << 5),
+    ];
+    for (bug, change) in bugs {
+        let mut other = ffx::Unsealed::read(path).unwrap();
+        change(other.tensor(&name));
+        let other_path = dir.path().join("other.splug");
+        std::fs::write(&other_path, other.seal()).unwrap();
+        assert!(Artifact::open(&other_path).is_err(), "the format crate, {bug}");
+        let source = SplugSource::open(&other_path).unwrap();
+        assert_eq!((source.layers().len(), source.skipped().len()), (1, 1), "{bug}");
+        assert_eq!(source.skipped()[0].0, name, "{bug}");
+    }
+}
+
+#[test]
 fn the_safetensors_reader_assembles_the_records_the_converter_stores() {
     let dir = tempfile::tempdir().unwrap();
     let (paths, report) = ffx::build_artifact(dir.path(), 22, RecipeId::MXFP4).unwrap();

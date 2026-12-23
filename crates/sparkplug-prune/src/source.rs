@@ -78,6 +78,33 @@ pub fn sample_ids(n: u32, m: Option<u32>) -> Vec<u32> {
     }
 }
 
+/// The layers of `whose` that a selection names by id; every one if there is no selection. An id that
+/// no layer has is an error: a run over the others would look like the one that was asked for.
+pub fn select<L>(whose: &str, layers: impl IntoIterator<Item = L>, id: impl Fn(&L) -> u32, only: Option<&[u32]>) -> Result<Vec<L>> {
+    let mut layers: Vec<L> = layers.into_iter().collect();
+    if let Some(only) = only {
+        if let Some(missing) = only.iter().find(|&&i| layers.iter().all(|l| id(l) != i)) {
+            let there: Vec<String> = layers.iter().map(|l| id(l).to_string()).collect();
+            return Err(PruneError::invalid(format!("{whose} has no layer {missing}, its layers are {}", there.join(", "))));
+        }
+        layers.retain(|l| only.contains(&id(l)));
+    }
+    if layers.is_empty() {
+        return Err(PruneError::invalid(format!("no layer of {whose} is selected")));
+    }
+    Ok(layers)
+}
+
+/// The end of a source's one line if it holds expert layers that it does not hand out: the first with
+/// the reason, and the number of the others.
+pub(crate) fn left_out(skipped: &[(String, String)]) -> String {
+    match skipped {
+        [] => String::new(),
+        [(name, why)] => format!("; left out: {name} ({why})"),
+        [(name, why), others @ ..] => format!("; left out: {name} ({why}) and {} more", others.len()),
+    }
+}
+
 /// Opens a path as whatever it is: a directory of SafeTensors shards, one shard, or a `.splug`
 /// artifact.
 pub fn open(path: &Path) -> Result<Box<dyn ExpertSource>> {
@@ -119,8 +146,7 @@ impl FixtureSource {
             fx.experts.iter().for_each(|e| {
                 hasher.update(&e.record);
             });
-            let aux = if fx.kind == PayloadKind::W25Q2 { crate::numerics::W25_SIGN_MASK } else { 0 };
-            out.push(SourceLayer { name, layer_id: fx.layer_id, kind: fx.kind, geom: fx.geom, n_experts: fx.experts.len() as u32, aux });
+            out.push(SourceLayer { name, layer_id: fx.layer_id, kind: fx.kind, geom: fx.geom, n_experts: fx.experts.len() as u32, aux: fx.kind.aux() });
             fixtures.push(fx);
         }
         let mut id = [0u8; 16];
