@@ -23,7 +23,6 @@ use sparkplug_format::reader::{MmapStore, OpenOptions, ResidencyPolicy};
 use sparkplug_format::tables::SECTION_HOT;
 use sparkplug_ssd_cache::os::OsVfs;
 use sparkplug_ssd_cache::vfs::Vfs;
-use sparkplug_ssd_cache::SsdCacheConfig;
 
 use crate::cli::serve::guard::SelfCheckArg;
 use crate::cli::{BackendChoice, DoctorArgs, EngineArgs, Mlock, ServeArgs};
@@ -32,6 +31,7 @@ use crate::files::access;
 use crate::memory::{self, size, step_size, Plan};
 use crate::model::{self, PoolArgs};
 use crate::selfcheck::{self, KnownAnswers};
+use crate::wire::cache::{least_ram_tier, least_ssd_budget};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Status {
@@ -425,6 +425,13 @@ fn memory(machine: &Machine, a: &ServeArgs, m: Option<&Model>) -> Check {
         "weights_bytes": plan.weights, "slots_bytes": plan.slots, "checkpoints_bytes": plan.checkpoints,
         "ram_tier_bytes": plan.ram_tier, "scratch_bytes": plan.scratch, "reserve_bytes": reserve,
     });
+    let fitted = plan.fits(info.total, available, reserve);
+    let least = least_ram_tier(&m.arch.state_geometry());
+    if fitted.is_ok() && (1..least).contains(&plan.ram_tier) {
+        return Check::new(NAME, Status::Fail(USAGE), format!("--ram-tier: {} bytes cannot hold one restore point", plan.ram_tier))
+            .advise(format!("--ram-tier must be at least {least} bytes, or 0 for none"))
+            .data(data);
+    }
     // A rule of thumb: CUDA, the server and everything else on the machine live on what is left.
     let spare = reserve.max(info.total / 20);
     let fits = |slots: u32, context: u32| self::plan(m, a, slots, context).total().saturating_add(spare) <= available;
@@ -440,7 +447,7 @@ fn memory(machine: &Machine, a: &ServeArgs, m: Option<&Model>) -> Check {
         "" => "stop what else uses the memory: another model server, for one (nvidia-smi lists it)".to_string(),
         flags => format!("{flags} would fit; or stop what else uses the memory (nvidia-smi lists other model servers)"),
     };
-    let (status, detail) = match plan.fits(info.total, available, reserve) {
+    let (status, detail) = match fitted {
         Err(f) => (Status::Fail(f.code), detail),
         Ok(()) if needed.saturating_add(reserve) > available => (Status::Warn, format!("{detail}: requests that find no memory for their state get 429")),
         Ok(()) => (Status::Warn, format!("{detail}: hardly anything is left")),
@@ -495,8 +502,22 @@ fn trace_out(a: &ServeArgs) -> Option<Check> {
 
 /// Whether `--ssd-cache` could use its directory: one with its marker, an empty one, or one that it can
 /// make, and with room on its drive. Doctor makes nothing and takes no lock, so it does not see that another
-/// server has the cache open.
-fn ssd_cache(dir: &Path) -> Check {
+/// server has the cache open. The model has a say before the directory is looked at, as it has in `serve`.
+fn ssd_cache(e: &EngineArgs, m: Option<&Model>) -> Option<Check> {
+    const NAME: &str = "ssd_cache";
+    let (dir, cfg) = e.ssd_cache.config()?;
+    let data = json!({"path": dir});
+    if let Some(geometry) = m.map(|m| m.arch.state_geometry()) {
+        let least = least_ssd_budget(&geometry);
+        if geometry.recurrent_bytes == 0 {
+            let check = Check::new(NAME, Status::Warn, "not used, this architecture has no GDP state");
+            return Some(check.advise("leave --ssd-cache out: with this artifact, only --ram-tier keeps what the slots lose").data(data));
+        }
+        if cfg.budget_bytes < least {
+            let check = Check::new(NAME, Status::Fail(USAGE), format!("--ssd-cache-budget: {} bytes cannot hold one restore point", cfg.budget_bytes));
+            return Some(check.advise(format!("--ssd-cache-budget must be at least {least} bytes")).data(data));
+        }
+    }
     let there = dir.ancestors().find(|p| p.exists()).unwrap_or(Path::new("."));
     let stranger = || {
         if !there.is_dir() {
@@ -511,19 +532,19 @@ fn ssd_cache(dir: &Path) -> Check {
         Ok(names.into_iter().find(|n| !marked && n != "lost+found" && !n.as_bytes().starts_with(b"ns-")))
     };
     let shown = dir.display();
-    let (free, least) = (OsVfs.free_bytes(there).unwrap_or(u64::MAX), SsdCacheConfig::default().min_free_bytes);
-    match stranger() {
+    let (free, least) = (OsVfs.free_bytes(there).unwrap_or(u64::MAX), cfg.min_free_bytes);
+    let check = match stranger() {
         Ok(None) if free < least => {
-            Check::new("ssd_cache", Status::Warn, format!("{shown} can be used, but {} are free on its drive: nothing would be saved", size(free)))
+            Check::new(NAME, Status::Warn, format!("{shown} can be used, but {} are free on its drive: nothing would be saved", size(free)))
                 .advise(format!("make room: the SSD prefix cache leaves {} of the drive to others, and gives up what it has for that", size(least)))
         }
-        Ok(None) => Check::new("ssd_cache", Status::Ok, format!("{shown} can be used")),
-        Ok(Some(name)) => Check::new("ssd_cache", Status::Fail(IO), format!("{shown} holds {name:?} and is not an SSD prefix cache"))
+        Ok(None) => Check::new(NAME, Status::Ok, format!("{shown} can be used")),
+        Ok(Some(name)) => Check::new(NAME, Status::Fail(IO), format!("{shown} holds {name:?} and is not an SSD prefix cache"))
             .advise("--ssd-cache must name an empty directory, one that it has used before, or a new one"),
-        Err(e) => Check::new("ssd_cache", Status::Fail(IO), format!("{shown}: {e}"))
+        Err(e) => Check::new(NAME, Status::Fail(IO), format!("{shown}: {e}"))
             .advise("--ssd-cache must name a directory that the user `serve` runs as can make or write"),
-    }
-    .data(json!({"path": dir}))
+    };
+    Some(check.data(data))
 }
 
 /// Whether `serve` could listen: binds the address and lets it go.
@@ -571,7 +592,7 @@ fn examine(machine: &Machine, a: &ServeArgs) -> Vec<Check> {
     let on_device = m.is_none_or(|m| model::choose_backend(&a.engine, m.id) != BackendChoice::Reference);
     checks.push(memlock(machine, a.engine.mlock, on_device, m.map(|m| m.read_in_place(&a.engine))));
     checks.push(memory(machine, a, m));
-    checks.extend(a.engine.ssd_cache.dir.as_deref().map(ssd_cache));
+    checks.extend(ssd_cache(&a.engine, m));
     checks.extend(last);
     checks
 }

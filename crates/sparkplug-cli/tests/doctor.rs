@@ -5,7 +5,7 @@ mod common;
 use std::net::TcpListener;
 use std::path::PathBuf;
 
-use common::{bin, code, dense_fixture, fixture, full_disk, qwen4_fixture, run, s, stderr, stdout, three_tap_artifact};
+use common::{bin, code, dense_fixture, fixture, full_disk, qwen4_fixture, run, s, stderr, stdout, three_tap_artifact, Server};
 use serde_json::Value;
 use sparkplug_core::ids::ArchId;
 use sparkplug_core::telemetry::Telemetry;
@@ -94,6 +94,7 @@ fn doctor_ends_with_the_exit_code_of_serve() {
     let (cut, index) = (write("cut.splug", &|b| b.truncate(b.len() / 2)), write("index.splug", &|b| b[5000] ^= 1));
     let (weights, unknown) = (write("weights.splug", &|b| b[payload + 100] ^= 1), write("unknown.splug", &arch(0x7777)));
     let (not_ours, own) = (dir.path().join("answers.json"), write("own.splug", &|_| {}));
+    let cache = dir.path().join("cache");
     let answers = r#"{"sparkplug_self_check": 1, "artifact_uuid": "00", "prompts": [{"name": "a", "text": "a", "prompt": [1], "tokens": [2]}]}"#;
     std::fs::write(&not_ours, answers).unwrap();
     let good = &f.artifact;
@@ -117,6 +118,12 @@ fn doctor_ends_with_the_exit_code_of_serve() {
         (vec![s(good), "--self-check", s(&not_ours), "--trace-out", s(&not_ours)], 2, "trace_out"),
         (vec![s(good), "--ssd-cache", s(dir.path())], 6, "ssd_cache"),
         (vec![s(good), "--ssd-cache", s(&junk)], 6, "ssd_cache"),
+        (vec![s(good), "--ssd-cache", s(&cache), "--ssd-cache-budget", "1KiB"], 2, "ssd_cache"),
+        // `serve` knows that before it looks at the directory.
+        (vec![s(good), "--ssd-cache", s(&junk), "--ssd-cache-budget", "1KiB"], 2, "ssd_cache"),
+        (vec![s(good), "--ram-tier", "1KiB"], 2, "memory"),
+        (vec![s(&dense_fixture().artifact), "--ram-tier", "1KiB"], 2, "memory"),
+        (vec![s(good), "--ram-tier", "1KiB", "--memory-reserve", "1000000GiB"], 5, "memory"),
         (vec![s(good), "--port", &port], 6, "port"),
         (vec![s(good), "--host", "203.0.113.7"], 6, "port"),
         (vec![s(good), "--memory-reserve", "1000000GiB"], 5, "memory"),
@@ -188,6 +195,21 @@ fn the_cache_directory_is_left_alone() {
         assert_eq!((exit, check(&v, "ssd_cache")["status"].as_str()), (0, Some(expected)), "{v}");
     }
     assert!(!dir.path().join("a").exists() && std::fs::read_dir(&empty).unwrap().next().is_none());
+}
+
+/// A model without GDP state has no use for the cache: `serve` starts, whatever the directory is, and leaves it alone.
+#[test]
+fn a_cache_that_the_model_does_not_use_stops_nobody() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a file");
+    std::fs::write(&file, "of somebody else").unwrap();
+    let dense = &dense_fixture().artifact;
+    for flags in [&["--ssd-cache", s(dir.path())][..], &["--ssd-cache", s(&file), "--ssd-cache-budget", "1KiB"]] {
+        let (exit, v) = doctor(&[&[s(dense), "--port", "0"], flags].concat());
+        assert_eq!((exit, check(&v, "ssd_cache")["status"].as_str()), (0, Some("warn")), "{v}");
+        Server::try_start_on(dense, flags).unwrap_or_else(|(code, says)| panic!("exit {code:?}: {says}"));
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "nothing was made there");
 }
 
 /// More than any machine has: said, and not tried.
