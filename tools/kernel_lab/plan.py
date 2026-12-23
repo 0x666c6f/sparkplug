@@ -656,19 +656,17 @@ def cut_off(kernels, build, fit=EXACT):
     """Whether a step of `build` starts with these kernels and has more of them: the trace may have ended while it ran.
     If a fork ran then, either lane has only its first kernels, and those of the side lane come first in the program."""
     for shape in shapes_of(kernels):
-        for drafts in (-1, 0, most_k(shape.streams)):  # a step of fewer drafts is the start of one of more
+        for drafts in 0, most_k(shape.streams):  # a step of fewer drafts, or without a drafter, starts as that of the most does
             if not (step := step_or_none(replace(shape, drafts=drafts), build)):
                 continue
             planned, calls = step.launches, step.call_of_each
             at = first_difference(kernels, planned, fit)
             if at == len(kernels):
                 return True
-            if at is None or at == len(planned) or calls[at].lane == "main":
-                continue
-            here = [x for x, c in zip(planned[at:], calls[at:]) if c.block == calls[at].block and c.forked and c.lane == "main"]
-            rest = kernels[at:]
-            if len(rest) <= len(here) and first_difference(rest, here[: len(rest)], fit) is None:
-                return True
+            if at is not None and at < len(planned) and calls[at].lane == "side":
+                main = [x for x, c in zip(planned[at:], calls[at:]) if c.block == calls[at].block and c.forked and c.lane == "main"]
+                if first_difference(kernels[at:], main[: len(kernels) - at], fit) is None:
+                    return True
     return False
 
 

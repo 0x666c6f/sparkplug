@@ -10,6 +10,7 @@ to link with the launchers; it is a test aid, and without nvcc these tests are s
 """
 import contextlib
 import io
+import json
 import random
 import re
 import sys
@@ -22,7 +23,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import limits  # noqa: E402
 import plan  # noqa: E402
-from lab import CUDA_CRATE, kernel_name, wait_until_quiet_flag_clears  # noqa: E402
+from lab import CUDA_CRATE, LAB, kernel_name, wait_until_quiet_flag_clears  # noqa: E402
 from limits import NANO, DoesNotFit, Geometry, Matrix  # noqa: E402
 from report import MAX_JOBS, CannotMeasure, Toolchain, parse_ptxas, sources  # noqa: E402
 
@@ -862,6 +863,9 @@ class Model(unittest.TestCase):
         self.assertEqual(warned(NANO, 8, 5), {"k06 W25 experts": "text"})
         narrow = replace(NANO, expert_hidden=512, expert_latent=128)  # no line kernel; K08 has one order for every number of rows
         self.assertEqual([warned(narrow, *step) for step in [(1, 1), (1, 8), (8, 1), (16, 1)]], [{}, {}, {}, {"k06 W25 experts": "text"}])
+        budget = json.loads((LAB / "budget.json").read_text())["kernels"]
+        kernels = {name.partition("<")[0] for source in ("k06_experts.cu", "k06_batch.cu", "k08_s2.cu") for name in budget[source]}
+        self.assertEqual(kernels - {"k_expert_reduce", "k_s2_pack", "k_s2_check"}, limits.SUMS.keys())  # of one unknown it would say nothing
 
     def test_a_kernel_newer_than_the_budget(self):
         """The command line says what it does not know; it does not guess."""

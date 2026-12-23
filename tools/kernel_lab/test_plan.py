@@ -466,13 +466,33 @@ class AgainstAnExport(unittest.TestCase):
                 self.assertIn(f"{len(ran)} in steps cut off by the trace", out)
                 self.assertNotIn("NOT AS PLANNED", out)
 
+    def test_a_step_without_drafts_or_of_a_trial_that_the_trace_cut_off(self):
+        """Its drafter only stores the KV rows, so K14 verifies at another place; there may be none at all. And the last step
+        is held to no more than the others were."""
+        for drafts in 0, -1:
+            kernels = self.steps((8, 1, 1), (8, 1, drafts))
+            status, out = self.check(kernels[:-3])
+            self.assertEqual(status, 0, out)
+            self.assertIn("1 steps, 1 as planned", out)
+            self.path.unlink()
+        two = self.steps((1, 2, 2), (1, 2, 2))[:-3]
+        trial = [k._replace(threads=256) if k.name == "k_dsa_select" else k for k in two]
+        status, out = self.check(trial)
+        self.assertEqual(status, 0, out)
+        self.assertIn("1 steps, 1 as planned", out)
+        self.path.unlink()
+        self.assertEqual(self.check(two[:569] + trial[569:])[0], 1)
+
     def test_a_last_step_that_went_wrong_is_not_cut(self):
         """The trace ends once: nothing runs behind what it lost."""
         kernels = self.steps((1, 2, 2), (1, 2, 2))
-        fork = [569 + i for i, c in enumerate(Step(Shape(1, 2, 2)).call_of_each) if c.block == "draft 0" and c.forked]
+        side, main, side1, main1 = ([569 + i for i, c in enumerate(Step(Shape(1, 2, 2)).call_of_each) if (c.block, c.forked, c.lane) == (block, True, lane)] for block in ("draft 0", "draft 1") for lane in ("side", "main"))
         for name, ran in {
             "a kernel of the drafter is missing": [*range(569 + 520), *range(569 + 521, 1138)],
-            "the end of a side lane is, and the main one went on behind the fork": [i for i in range(fork[-1] + 2) if i != fork[4]],
+            "the end of a side lane is, and the main one went on behind the fork": [*range(side[-1]), *range(main[0], main[-1] + 2)],
+            "it is, and one of the main lane": [*range(side1[-1]), main1[0], main1[2]],
+            "it is, and all up to the next fork's main lane": [*range(side[-1]), *main, main1[0]],
+            "the last kernel in front of a fork is, and all of its side lane": [*range(side1[0] - 1), *main1[:2]],
             "the end of the step before the last is": [*range(560), *range(569, 1138)],
             "the end of both is": [*range(560), *range(569, 569 + 560)],
         }.items():
@@ -522,6 +542,7 @@ class AgainstAnExport(unittest.TestCase):
                 with self.subTest(start=start, rows=rows):
                     kernels = fake_export.eager(Prefill(rows, rows % 2 == 0, start))
                     self.assertEqual(plan.prefill_passes(kernels), ([(rows, rows % 2 == 0, len(kernels))], Counter()))
+        self.assertEqual(plan.prefill_passes(fake_export.eager(Prefill(4961, start=-256)))[0], [])  # and none before the text
         two = fake_export.eager(Prefill(1024)) + fake_export.eager(Prefill(1024, start=1536), at=10**5, correlation=10**4)
         self.assertEqual(plan.prefill_passes(two[:641] + two[642:])[0], [(1024, True, 641)])  # the second lacks a kernel
 

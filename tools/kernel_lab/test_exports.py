@@ -144,6 +144,9 @@ class Refusing(Made):
             db.execute(more)
             db.commit()
             self.refused(path, "run.sqlite-wal")
+            link = path.with_name("link.sqlite")
+            link.symlink_to(path)
+            self.refused(link, "run.sqlite-wal")
         self.assertEqual(len(Export(path).kernels), 2)  # the writer has closed it, so all is in the file
         with closing(sqlite3.connect(path)) as db:
             for change in "pragma journal_mode = persist", "pragma synchronous = off", more:
