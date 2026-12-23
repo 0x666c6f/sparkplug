@@ -15,6 +15,13 @@
 //! - [`ExactRows`]: rows kept at full precision, radius 0: a hot tier.
 //! - [`TieredScreen`]: one screen per range of rows. With token ids in frequency order this is a
 //!   frequency-tiered screen: more bits where the competition for the top is.
+//!
+//! The radii bound the rows one by one: any row may be off by its whole radius, but not all of them
+//! at once. A **joint radius** bounds them together, `‖logits − scores‖₂ ≤ Σ joint radius · gauge`,
+//! with the largest singular value of what is left out in place of the norm of one row. It is a
+//! number per screen, costs a pass over the head when it is built ([`crate::spectral`]) and nothing
+//! per step. The argmax has no use for it, where one wrong row is enough; the normalizer of a
+//! sampler, a sum over the vocabulary, lives on it ([`crate::tail`]).
 use std::ops::Range;
 
 use rayon::prelude::*;
@@ -23,6 +30,7 @@ use sparkplug_exl3::synth::normal_at;
 
 use crate::fp::{dot, norm_up, up_f32, widen, MAX_LEN, SLACK};
 use crate::head::ExactHead;
+use crate::spectral::operator_norm_up;
 use crate::ShortlistError;
 
 /// Stage 1 of the two-stage head.
@@ -37,6 +45,12 @@ pub trait Screen: Send + Sync {
     /// `S_i` is [`ExactHead::sum`] of row `i` of the head the screen was built from and `h` is the
     /// widened final hidden vector.
     fn bounds(&self, h: &[f64], score: &mut [f64], radius: &mut [f64]);
+    /// The joint radius: a bound of `‖S − score‖₂` over all rows, for the scores [`Screen::bounds`]
+    /// writes for the same `h`. Infinite for a screen that knows none, which is always true.
+    fn joint_radius(&self, h: &[f64]) -> f64 {
+        let _ = h;
+        f64::INFINITY
+    }
 }
 
 /// Level spacing of the uniform quantizer with the least error on a unit Gaussian, by bits (Max, 1960).
@@ -100,6 +114,20 @@ fn check_rows(head: &ExactHead, rows: &Range<usize>) -> Result<(), ShortlistErro
     }
 }
 
+/// Whether a screen of `rows` and `dim` can have been built from `head`.
+fn check_source(head: &ExactHead, rows: Range<usize>, dim: usize) -> Result<(), ShortlistError> {
+    check_rows(head, &rows)?;
+    if head.dim() == dim {
+        Ok(())
+    } else {
+        Err(ShortlistError::Shape(format!("a screen of dimension {dim} and a head of {}", head.dim())))
+    }
+}
+
+fn another_head() -> ShortlistError {
+    ShortlistError::Screen("the head does not give the radii of this screen: it was built from another one".into())
+}
+
 /// Bytes of `dim` codes of `bits` bits, packed.
 fn packed(dim: usize, bits: u32) -> u64 {
     (dim as u64 * bits as u64).div_ceil(8)
@@ -113,14 +141,19 @@ enum Stored {
     Decoded(Vec<f32>),
 }
 
-/// A quantized copy of the head: score `q_i · h`, radius `‖w_i − q_i‖ · ‖h‖`.
+/// A quantized copy of the head: score `q_i · h`, radius `‖w_i − q_i‖ · ‖h‖`, and with
+/// [`QuantizedScreen::with_joint_radius`] the joint radius `σ(W − Q) · ‖h‖`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct QuantizedScreen {
+    /// The row of the head the first row of the screen is.
+    first: usize,
     rows: usize,
     dim: usize,
     stored: Stored,
     /// `‖w_i − q_i‖` plus the slack of the two sums, rounded up.
     radius: Vec<f32>,
+    /// The largest singular value of `W − Q` plus the same slack over all rows; infinite until it is asked for.
+    joint: f64,
     bytes: u64,
     name: String,
     relative_error: f64,
@@ -162,7 +195,7 @@ impl QuantizedScreen {
             .collect();
         let bytes = rows.len() as u64 * (packed(dim, bits) + 2 + 4);
         let name = format!("uniform {bits}-bit");
-        Ok(Self::assemble(rows.len(), dim, Stored::Codes { codes, unit: per_row.iter().map(|r| r.0).collect() }, per_row.iter().map(|r| r.1), bytes, name))
+        Ok(Self::assemble(rows, dim, Stored::Codes { codes, unit: per_row.iter().map(|r| r.0).collect() }, per_row.iter().map(|r| r.1), bytes, name))
     }
 
     /// The code of today's Q2 screen (WEIGHT_FORMAT.md §6.7) on the rows of `head`, with a radius:
@@ -221,11 +254,11 @@ impl QuantizedScreen {
         let sums: Vec<(f64, f64, f64)> =
             decoded.par_chunks_exact(dim).enumerate().map(|(i, q)| row_sums(head.row(rows.start + i), q.iter().map(|&v| v as f64))).collect();
         let bytes = stored_bytes + 4 * rows.len() as u64;
-        Ok(Self::assemble(rows.len(), dim, Stored::Decoded(decoded), sums.into_iter(), bytes, name.into()))
+        Ok(Self::assemble(rows, dim, Stored::Decoded(decoded), sums.into_iter(), bytes, name.into()))
     }
 
-    fn assemble(rows: usize, dim: usize, stored: Stored, sums: impl Iterator<Item = (f64, f64, f64)>, bytes: u64, name: String) -> Self {
-        let mut radius = Vec::with_capacity(rows);
+    fn assemble(rows: Range<usize>, dim: usize, stored: Stored, sums: impl Iterator<Item = (f64, f64, f64)>, bytes: u64, name: String) -> Self {
+        let mut radius = Vec::with_capacity(rows.len());
         let (mut error, mut energy) = (0.0, 0.0);
         for s in sums {
             radius.push(row_radius(s));
@@ -233,7 +266,48 @@ impl QuantizedScreen {
             energy += s.1;
         }
         let relative_error = if energy > 0.0 { (error / energy).sqrt() } else { 0.0 };
-        QuantizedScreen { rows, dim, stored, radius, bytes, name, relative_error }
+        QuantizedScreen { first: rows.start, rows: rows.len(), dim, stored, radius, joint: f64::INFINITY, bytes, name, relative_error }
+    }
+
+    /// The same screen with its joint radius, from the head it was built from.
+    ///
+    /// Takes a pass over the rows for the Gram matrix of what the codes leave out, `rows · dim² / 2`
+    /// multiply-adds. A head whose rows do not give the radii of this screen is refused: a joint
+    /// radius of other rows would be a false bound.
+    pub fn with_joint_radius(mut self, head: &ExactHead) -> Result<Self, ShortlistError> {
+        check_source(head, self.first..self.first + self.rows, self.dim)?;
+        let sums: Vec<(f64, f64, f64)> = (0..self.rows)
+            .into_par_iter()
+            .map(|i| {
+                let mut q = vec![0f64; self.dim];
+                self.decode(i, &mut q);
+                row_sums(head.row(self.first + i), q.into_iter())
+            })
+            .collect();
+        if sums.iter().zip(&self.radius).any(|(&s, &radius)| row_radius(s) != radius) {
+            return Err(another_head());
+        }
+        let left_out = operator_norm_up(self.rows, self.dim, |i, out| {
+            self.decode(i, out);
+            out.iter_mut().zip(head.row(self.first + i)).for_each(|(e, &w)| *e = w as f64 - *e);
+        });
+        let (w, q) = sums.iter().fold((0.0, 0.0), |acc, s| (acc.0 + s.1, acc.1 + s.2));
+        self.joint = (left_out + SLACK * (w.sqrt() + q.sqrt())) * (1.0 + SLACK);
+        Ok(self)
+    }
+
+    /// Row `i` as the codes have it.
+    fn decode(&self, i: usize, out: &mut [f64]) {
+        let at = i * self.dim..(i + 1) * self.dim;
+        match &self.stored {
+            Stored::Codes { codes, unit } => out.iter_mut().zip(&codes[at]).for_each(|(o, &c)| *o = c as f64 * unit[i] as f64),
+            Stored::Decoded(decoded) => out.iter_mut().zip(&decoded[at]).for_each(|(o, &v)| *o = v as f64),
+        }
+    }
+
+    /// `‖h‖` as every radius of this screen is multiplied by it.
+    fn gauge(h: &[f64]) -> f64 {
+        norm_up(h) * (1.0 + SLACK)
     }
 
     /// `‖W − Q‖_F / ‖W‖_F`: the radius of a typical row as a share of its norm.
@@ -266,13 +340,22 @@ impl Screen for QuantizedScreen {
 
     fn bounds(&self, h: &[f64], score: &mut [f64], radius: &mut [f64]) {
         assert!(h.len() == self.dim && score.len() == self.rows && radius.len() == self.rows);
-        let gauge = norm_up(h) * (1.0 + SLACK);
+        let gauge = Self::gauge(h);
         radius.par_iter_mut().zip(&self.radius).for_each(|(r, &stored)| *r = stored as f64 * gauge);
         match &self.stored {
             Stored::Codes { codes, unit } => {
                 score.par_iter_mut().zip(codes.par_chunks_exact(self.dim)).zip(unit).for_each(|((s, codes), &unit)| *s = unit as f64 * dot(codes, h))
             }
             Stored::Decoded(decoded) => score.par_iter_mut().zip(decoded.par_chunks_exact(self.dim)).for_each(|(s, row)| *s = dot(row, h)),
+        }
+    }
+
+    fn joint_radius(&self, h: &[f64]) -> f64 {
+        // An infinite one stays infinite for a hidden vector of zeros.
+        if self.joint.is_finite() {
+            self.joint * Self::gauge(h)
+        } else {
+            f64::INFINITY
         }
     }
 }
@@ -389,7 +472,7 @@ impl Basis {
     /// `‖P h‖² / ‖h‖²`: the share of the energy of `h` an orthonormal basis holds.
     pub fn energy_share(&self, h: &[f32]) -> f64 {
         let h = widen(h);
-        let inside: f64 = (0..self.rank).map(|j| dot(self.vector(j), &h).powi(2)).sum();
+        let inside: f64 = self.along(&h).iter().map(|c| c.powi(2)).sum();
         let all: f64 = h.iter().map(|v| v * v).sum();
         if all > 0.0 {
             inside / all
@@ -402,13 +485,25 @@ impl Basis {
     /// left `h − Pᵀc`, and the coordinates of what is left, zero for an orthonormal basis in exact
     /// arithmetic.
     fn split(&self, h: &[f64]) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-        let along: Vec<f64> = (0..self.rank).map(|j| dot(self.vector(j), h)).collect();
-        let mut rest = h.to_vec();
-        for (j, &c) in along.iter().enumerate() {
+        let along = self.along(h);
+        let rest = self.without(h, &along);
+        let leak = self.along(&rest);
+        (along, rest, leak)
+    }
+
+    /// The coordinates `P x`.
+    fn along(&self, x: &[f64]) -> Vec<f64> {
+        (0..self.rank).map(|j| dot(self.vector(j), x)).collect()
+    }
+
+    /// `x − Pᵀc`.
+    fn without<T: Copy + Into<f64>>(&self, x: &[f64], coordinates: &[T]) -> Vec<f64> {
+        let mut rest = x.to_vec();
+        for (j, &c) in coordinates.iter().enumerate() {
+            let c = c.into();
             rest.iter_mut().zip(self.vector(j)).for_each(|(r, &p)| *r -= c * p);
         }
-        let leak = (0..self.rank).map(|j| dot(self.vector(j), &rest)).collect();
-        (along, rest, leak)
+        rest
     }
 }
 
@@ -423,9 +518,13 @@ impl Basis {
 ///
 /// holds for every `P`, orthonormal or not, because `h = Pᵀc + r` by construction. Four radii per
 /// row bound the three terms and the rounding: `‖P w_i − â_i‖`, `‖w_i − Pᵀâ_i − q_i‖`, `‖â_i‖` and
-/// a multiple of [`SLACK`]. Their gauges are `‖c‖`, `‖r‖`, `‖P r‖` and `‖h‖ + ‖c‖`.
+/// a multiple of [`SLACK`]. Their gauges are `‖c‖`, `‖r‖`, `‖P r‖` and `‖h‖ + ‖c‖`. The joint
+/// radius ([`LowRankScreen::with_joint_radius`]) has the same gauges and, for each term, the largest
+/// singular value of the matrix whose rows those are.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LowRankScreen {
+    /// The row of the head the first row of the screen is.
+    first: usize,
     rows: usize,
     dim: usize,
     basis: Basis,
@@ -434,8 +533,44 @@ pub struct LowRankScreen {
     /// Codes and units of what the basis leaves, if it is coded at all.
     rest: Option<(Vec<i8>, Vec<f32>)>,
     radii: Vec<[f32; 4]>,
+    /// The joint radii in the order of `radii`, once they are asked for.
+    joint: Option<[f64; 4]>,
     bytes: u64,
     name: String,
+}
+
+/// What a [`LowRankScreen`] leaves out of one row, and the norms its rounding is measured by.
+struct LeftOut {
+    /// `P w − â`: the rounding of the coordinates.
+    rounding: Vec<f64>,
+    /// `w − Pᵀâ − q`: what neither the basis nor the codes hold.
+    rest: Vec<f64>,
+    /// `‖w‖`, `‖â‖` and `‖q‖`.
+    norms: [f64; 3],
+}
+
+impl LeftOut {
+    /// `inside` is `P w`, `outside` is `w − Pᵀâ` and `stored` is `â`; a screen without codes gives none.
+    fn new(w: &[f64], inside: &[f64], stored: &[f32], outside: Vec<f64>, codes: &[i8], unit: f32) -> Self {
+        let coded: Vec<f64> = codes.iter().map(|&c| c as f64 * unit as f64).collect();
+        let mut rest = outside;
+        rest.iter_mut().zip(&coded).for_each(|(r, &q)| *r -= q);
+        let rounding = inside.iter().zip(stored).map(|(&a, &s)| a - s as f64).collect();
+        LeftOut { rounding, rest, norms: [norm_up(w), norm_up(stored), norm_up(&coded)] }
+    }
+
+    /// The stored radii of the row; `spread` is `(1 + ‖P‖)²`.
+    fn radii(&self, spread: f64) -> [f32; 4] {
+        let kept = [norm_up(&self.rounding), norm_up(&self.rest), self.norms[1], 0.0];
+        with_slack(kept, spread, self.norms).map(|r| up_f32(r * (1.0 + SLACK)))
+    }
+}
+
+/// Adds to the norms of the four terms what the rounding of the terms and of the two sums can come
+/// to, given `‖w‖`, `‖â‖` and `‖q‖` of a row, or for all rows together the norms of the matrices.
+fn with_slack(terms: [f64; 4], spread: f64, [w, a, q]: [f64; 3]) -> [f64; 4] {
+    let basis = spread.sqrt();
+    [terms[0] + SLACK * basis * w, terms[1] + SLACK * (w + basis * a), terms[2], terms[3] + SLACK * spread * (w + a + q)]
 }
 
 impl LowRankScreen {
@@ -453,7 +588,7 @@ impl LowRankScreen {
         if basis.dim() != dim {
             return Err(ShortlistError::Shape(format!("a basis of dimension {} for a head of {dim}", basis.dim())));
         }
-        let spread = (1.0 + norm_up(&basis.vectors)).powi(2);
+        let spread = Self::spread(&basis);
         let mut coordinates = vec![0f32; rows.len() * rank];
         let mut codes = vec![0i8; if rest_bits.is_some() { rows.len() * dim } else { 0 }];
         // Without codes every row still needs a slice to hand to the closure: an empty one.
@@ -465,24 +600,11 @@ impl LowRankScreen {
             .enumerate()
             .map(|(i, (stored, codes))| {
                 let w = widen(head.row(rows.start + i));
-                let inside: Vec<f64> = (0..rank).map(|j| dot(basis.vector(j), &w)).collect();
+                let inside = basis.along(&w);
                 stored.iter_mut().zip(&inside).for_each(|(s, &a)| *s = round_f16(a.clamp(-F16_MAX, F16_MAX) as f32));
-                let mut rest = w.clone();
-                for (j, &a) in stored.iter().enumerate() {
-                    rest.iter_mut().zip(basis.vector(j)).for_each(|(r, &p)| *r -= a as f64 * p);
-                }
-                let unit = rest_bits.map_or(0.0, |bits| quantize_row(&rest, bits, codes));
-                let coded: Vec<f64> = codes.iter().map(|&c| c as f64 * unit as f64).collect();
-                rest.iter_mut().zip(&coded).for_each(|(r, &q)| *r -= q);
-                let rounding: Vec<f64> = inside.iter().zip(stored.iter()).map(|(&a, &s)| a - s as f64).collect();
-                let (w_norm, a_norm, q_norm, basis_norm) = (norm_up(&w), norm_up(stored), norm_up(&coded), spread.sqrt());
-                let radii = [
-                    norm_up(&rounding) + SLACK * basis_norm * w_norm,
-                    norm_up(&rest) + SLACK * (w_norm + basis_norm * a_norm),
-                    a_norm,
-                    SLACK * spread * (w_norm + a_norm + q_norm),
-                ];
-                (unit, radii.map(|r| up_f32(r * (1.0 + SLACK))))
+                let outside = basis.without(&w, stored);
+                let unit = rest_bits.map_or(0.0, |bits| quantize_row(&outside, bits, codes));
+                (unit, LeftOut::new(&w, &inside, stored, outside, codes, unit).radii(spread))
             })
             .collect();
         let row_bytes = 2 * rank as u64 + rest_bits.map_or(0, |bits| packed(dim, bits) + 2) + 16;
@@ -492,15 +614,63 @@ impl LowRankScreen {
             None => format!("rank {rank} exact"),
         };
         Ok(LowRankScreen {
+            first: rows.start,
             rows: rows.len(),
             dim,
             basis,
             coordinates,
             rest: rest_bits.map(|_| (codes, per_row.iter().map(|r| r.0).collect())),
             radii: per_row.iter().map(|r| r.1).collect(),
+            joint: None,
             bytes,
             name,
         })
+    }
+
+    /// The same screen with its joint radius, from the head it was built from: see
+    /// [`QuantizedScreen::with_joint_radius`], for the cost and for what is refused.
+    pub fn with_joint_radius(mut self, head: &ExactHead) -> Result<Self, ShortlistError> {
+        check_source(head, self.first..self.first + self.rows, self.dim)?;
+        let (rank, spread) = (self.basis.rank(), Self::spread(&self.basis));
+        let norms: Option<Vec<[f64; 3]>> = (0..self.rows)
+            .into_par_iter()
+            .map(|i| {
+                let left_out = self.left_out(head, i);
+                (left_out.radii(spread) == self.radii[i]).then_some(left_out.norms)
+            })
+            .collect();
+        let norms = norms.ok_or_else(another_head)?;
+        let all_rows = [0, 1, 2].map(|k| norms.iter().map(|n| n[k] * n[k]).sum::<f64>().sqrt() * (1.0 + SLACK));
+        let terms = [
+            operator_norm_up(self.rows, rank, |i, out| out.copy_from_slice(&self.left_out(head, i).rounding)),
+            operator_norm_up(self.rows, self.dim, |i, out| out.copy_from_slice(&self.left_out(head, i).rest)),
+            operator_norm_up(self.rows, rank, |i, out| out.iter_mut().zip(self.stored(i)).for_each(|(o, &a)| *o = a as f64)),
+            0.0,
+        ];
+        self.joint = Some(with_slack(terms, spread, all_rows).map(|r| r * (1.0 + SLACK)));
+        Ok(self)
+    }
+
+    /// `(1 + ‖P‖)²`, with the Frobenius norm.
+    fn spread(basis: &Basis) -> f64 {
+        (1.0 + norm_up(&basis.vectors)).powi(2)
+    }
+
+    /// The stored coordinates of row `i`.
+    fn stored(&self, i: usize) -> &[f32] {
+        &self.coordinates[i * self.basis.rank()..(i + 1) * self.basis.rank()]
+    }
+
+    /// What the screen leaves out of its row `i`, as it was when the screen was built.
+    fn left_out(&self, head: &ExactHead, i: usize) -> LeftOut {
+        let (w, stored) = (widen(head.row(self.first + i)), self.stored(i));
+        let (codes, unit) = self.rest.as_ref().map_or((&[][..], 0.0), |(codes, unit)| (&codes[i * self.dim..(i + 1) * self.dim], unit[i]));
+        LeftOut::new(&w, &self.basis.along(&w), stored, self.basis.without(&w, stored), codes, unit)
+    }
+
+    /// The gauges of the four radii for a hidden vector and its [`Basis::split`].
+    fn gauges(h: &[f64], along: &[f64], rest: &[f64], leak: &[f64]) -> [f64; 4] {
+        [norm_up(along), norm_up(rest), norm_up(leak), norm_up(h) + norm_up(along)]
     }
 
     pub fn basis(&self) -> &Basis {
@@ -528,7 +698,7 @@ impl Screen for LowRankScreen {
     fn bounds(&self, h: &[f64], score: &mut [f64], radius: &mut [f64]) {
         assert!(h.len() == self.dim && score.len() == self.rows && radius.len() == self.rows);
         let (along, rest, leak) = self.basis.split(h);
-        let gauges = [norm_up(&along), norm_up(&rest), norm_up(&leak), norm_up(h) + norm_up(&along)];
+        let gauges = Self::gauges(h, &along, &rest, &leak);
         radius.par_iter_mut().zip(&self.radii).for_each(|(r, stored)| {
             *r = stored.iter().zip(&gauges).map(|(&radius, &gauge)| radius as f64 * gauge).sum::<f64>() * (1.0 + SLACK);
         });
@@ -540,6 +710,12 @@ impl Screen for LowRankScreen {
                 .for_each(|(((s, a), codes), &unit)| *s = dot(a, &along) + unit as f64 * dot(codes, &rest)),
             None => inside.for_each(|(s, a)| *s = dot(a, &along)),
         }
+    }
+
+    fn joint_radius(&self, h: &[f64]) -> f64 {
+        let Some(joint) = &self.joint else { return f64::INFINITY };
+        let (along, rest, leak) = self.basis.split(h);
+        joint.iter().zip(Self::gauges(h, &along, &rest, &leak)).map(|(radius, gauge)| radius * gauge).sum::<f64>() * (1.0 + SLACK)
     }
 }
 
@@ -581,6 +757,10 @@ impl Screen for ExactRows {
         assert!(h.len() == self.rows.dim() && score.len() == self.rows.vocab() && radius.len() == self.rows.vocab());
         score.par_iter_mut().enumerate().for_each(|(i, s)| *s = self.rows.sum(i, h));
         radius.fill(0.0);
+    }
+
+    fn joint_radius(&self, _h: &[f64]) -> f64 {
+        0.0
     }
 }
 
@@ -629,6 +809,11 @@ impl Screen for TieredScreen {
             tier.bounds(h, &mut score[at..end], &mut radius[at..end]);
             at = end;
         }
+    }
+
+    /// The root of the sum of the squares of the joint radii of the tiers: infinite if one has none.
+    fn joint_radius(&self, h: &[f64]) -> f64 {
+        self.tiers.iter().map(|t| t.joint_radius(h).powi(2)).sum::<f64>().sqrt() * (1.0 + SLACK)
     }
 }
 
@@ -817,6 +1002,163 @@ mod tests {
         tightness(&head, &split, &h);
         let (wide, narrow) = (radius_of(&plain), radius_of(&split));
         assert!(narrow < wide / 8.0, "mean radius {narrow} with the basis, {wide} without");
+    }
+
+    /// Checks `‖S − score‖₂ ≤ joint radius` and returns the left side over the right one.
+    fn joint_tightness(head: &ExactHead, first: usize, screen: &dyn Screen, h: &[f32]) -> f64 {
+        let wide = widen(h);
+        let (mut score, mut radius) = (vec![0.0; screen.vocab()], vec![0.0; screen.vocab()]);
+        screen.bounds(&wide, &mut score, &mut radius);
+        let errors = score.iter().enumerate().map(|(i, s)| (head.sum(first + i, &wide) - s).powi(2)).sum::<f64>().sqrt();
+        let joint = screen.joint_radius(&wide);
+        assert!(errors <= joint, "{}: errors of {errors} together, the joint radius is {joint}", screen.name());
+        // It never says more than the radii of the rows, and never less than the largest of them.
+        let radii = radius.iter().map(|r| r * r).sum::<f64>().sqrt();
+        assert!(joint <= radii * 1.02, "{}: {joint} against {radii} from the rows", screen.name());
+        if joint > 0.0 {
+            errors / joint
+        } else {
+            0.0
+        }
+    }
+
+    /// The hidden vector the errors of all rows together are largest for, by power iteration on the
+    /// errors of the unit vectors.
+    fn worst_together(head: &ExactHead, screen: &dyn Screen) -> Vec<f32> {
+        let (vocab, dim) = (screen.vocab(), screen.dim());
+        let (mut score, mut radius) = (vec![0.0; vocab], vec![0.0; vocab]);
+        let columns: Vec<Vec<f64>> = (0..dim)
+            .map(|k| {
+                let mut unit = vec![0.0; dim];
+                unit[k] = 1.0;
+                screen.bounds(&unit, &mut score, &mut radius);
+                score.iter().enumerate().map(|(i, s)| head.row(i)[k] as f64 - s).collect()
+            })
+            .collect();
+        let mut h = vec![1.0; dim];
+        for _ in 0..300 {
+            let mut errors = vec![0.0; vocab];
+            columns.iter().zip(&h).for_each(|(column, &x)| errors.iter_mut().zip(column).for_each(|(e, &c)| *e += x * c));
+            h = columns.iter().map(|column| dot(column, &errors)).collect();
+            let norm = h.iter().map(|x| x * x).sum::<f64>().sqrt();
+            h.iter_mut().for_each(|x| *x /= norm);
+        }
+        h.iter().map(|&x| x as f32).collect()
+    }
+
+    #[test]
+    fn the_joint_radius_is_reached_and_never_exceeded() {
+        let (vocab, dim) = (700, 64);
+        let head = head(51, vocab, dim);
+        for bits in [2u32, 5, 8] {
+            let plain = QuantizedScreen::uniform(&head, bits).unwrap();
+            let screen = plain.clone().with_joint_radius(&head).unwrap();
+            // Nothing but the joint radius is new, and it costs no bytes per step.
+            assert_eq!((screen.bytes_per_step(), &screen.radius, screen.name()), (plain.bytes_per_step(), &plain.radius, plain.name()));
+            let random = joint_tightness(&head, 0, &screen, &gaussian(52, dim));
+            assert!(random > 0.6 && random < 0.95, "{bits} bits: a random vector reaches {random} of the joint radius");
+            let worst = joint_tightness(&head, 0, &screen, &worst_together(&head, &screen));
+            assert!(worst > 0.985, "{bits} bits: the worst case reaches {worst} of the joint radius");
+            // Random errors: as many rows can be off by their whole radius as (1 + √(vocab / dim))², of 700.
+            let h = widen(&gaussian(53, dim));
+            let (mut score, mut radius) = (vec![0.0; vocab], vec![0.0; vocab]);
+            screen.bounds(&h, &mut score, &mut radius);
+            let mean_square = radius.iter().map(|r| r * r).sum::<f64>() / vocab as f64;
+            let (rows, edge) = (screen.joint_radius(&h).powi(2) / mean_square, (1.0 + (vocab as f64 / dim as f64).sqrt()).powi(2));
+            assert!((rows / edge - 1.0).abs() < 0.12, "{bits} bits: a budget for {rows} rows, {edge} expected");
+        }
+    }
+
+    #[test]
+    fn every_kind_of_screen_has_a_joint_radius_when_it_is_asked_for() {
+        let (vocab, dim) = (300, 128);
+        let head = head(61, vocab, dim);
+        let directions: Vec<f64> = gaussian(62, 6 * dim).iter().map(|&v| v as f64).collect();
+        let orthonormal = Basis::orthonormal(directions.clone(), dim).unwrap();
+        let skewed = Basis::raw(directions.iter().map(|v| v * 0.3).collect(), dim).unwrap();
+        let inside: Vec<f32> = (0..dim).map(|k| (30.0 * orthonormal.vector(0)[k] - 2.0 * orthonormal.vector(4)[k]) as f32).collect();
+        let vectors = [gaussian(63, dim), inside, vec![0.0; dim]];
+        let decoded: Vec<f32> = head.values().iter().map(|v| (v * 4.0).round() / 4.0).collect();
+        let mut screens: Vec<Box<dyn Screen>> = vec![
+            Box::new(QuantizedScreen::uniform(&head, 3).unwrap().with_joint_radius(&head).unwrap()),
+            Box::new(QuantizedScreen::q2_g64(&head).unwrap().with_joint_radius(&head).unwrap()),
+            Box::new(QuantizedScreen::from_decoded(&head, 0..vocab, decoded, 1_000, "quarters").unwrap().with_joint_radius(&head).unwrap()),
+            Box::new(ExactRows::new(&head, 0..vocab, 16.0).unwrap()),
+        ];
+        for (basis, bits) in [(&orthonormal, None), (&orthonormal, Some(4)), (&skewed, None), (&skewed, Some(6))] {
+            screens.push(Box::new(LowRankScreen::new(&head, basis.clone(), bits).unwrap().with_joint_radius(&head).unwrap()));
+        }
+        for screen in &screens {
+            for h in &vectors {
+                joint_tightness(&head, 0, screen.as_ref(), h);
+            }
+            assert_eq!(screen.joint_radius(&vec![0.0; dim]), 0.0, "{}: no hidden vector, no error", screen.name());
+        }
+        // Until it is asked for there is none, whatever the hidden vector.
+        let without: [Box<dyn Screen>; 2] =
+            [Box::new(QuantizedScreen::uniform(&head, 3).unwrap()), Box::new(LowRankScreen::new(&head, orthonormal.clone(), Some(3)).unwrap())];
+        assert!(without.iter().all(|s| vectors.iter().all(|h| s.joint_radius(&widen(h)) == f64::INFINITY)));
+        // The basis takes most of a hidden vector out of the joint radius as it does out of the radii.
+        let of = |screen: &dyn Screen| screen.joint_radius(&widen(&vectors[1]));
+        let codes = QuantizedScreen::uniform(&head, 4).unwrap().with_joint_radius(&head).unwrap();
+        assert!(of(screens[5].as_ref()) < of(&codes) / 50.0, "{} with the basis, {} without", of(screens[5].as_ref()), of(&codes));
+    }
+
+    #[test]
+    fn tiers_share_a_joint_radius_and_need_one_each() {
+        let (vocab, dim) = (400, 64);
+        let head = head(71, vocab, dim);
+        let basis = Basis::orthonormal(gaussian(72, 4 * dim).iter().map(|&v| v as f64).collect(), dim).unwrap();
+        let exact = || ExactRows::new(&head, 0..40, 16.0).unwrap();
+        let codes = QuantizedScreen::uniform_rows(&head, 40..240, 6).unwrap();
+        let split = LowRankScreen::rows(&head, 240..400, basis, Some(4)).unwrap();
+        let (codes_too, split_too) = (codes.clone().with_joint_radius(&head).unwrap(), split.clone().with_joint_radius(&head).unwrap());
+        for h in [gaussian(73, dim), gaussian(74, dim)] {
+            // Each tier for its own rows, then all of them.
+            joint_tightness(&head, 40, &codes_too, &h);
+            joint_tightness(&head, 240, &split_too, &h);
+            let tiered = TieredScreen::new(vec![Box::new(exact()), Box::new(codes_too.clone()), Box::new(split_too.clone())]).unwrap();
+            joint_tightness(&head, 0, &tiered, &h);
+            let wide = widen(&h);
+            let both = codes_too.joint_radius(&wide).hypot(split_too.joint_radius(&wide));
+            assert!((tiered.joint_radius(&wide) / both - 1.0).abs() < 1e-8);
+            // One tier that has none leaves the whole head without.
+            let lacking = TieredScreen::new(vec![Box::new(exact()), Box::new(codes_too.clone()), Box::new(split.clone())]).unwrap();
+            assert_eq!(lacking.joint_radius(&wide), f64::INFINITY);
+        }
+        // Rows of the head that the tier was not built from are refused, not bounded falsely.
+        let other = self::head(75, vocab, dim);
+        assert!(matches!(codes.clone().with_joint_radius(&other), Err(ShortlistError::Screen(_))));
+        assert!(matches!(split.clone().with_joint_radius(&other), Err(ShortlistError::Screen(_))));
+        // One weight is enough, as is a head of another shape.
+        let mut values = head.values().to_vec();
+        values[239 * dim + 7] += 0.5;
+        let nudged = ExactHead::new(vocab, dim, values).unwrap();
+        assert!(matches!(codes.clone().with_joint_radius(&nudged), Err(ShortlistError::Screen(_))));
+        assert!(split.clone().with_joint_radius(&nudged).is_ok(), "row 239 belongs to the tier before");
+        assert!(matches!(codes.clone().with_joint_radius(&self::head(71, 200, dim)), Err(ShortlistError::Shape(_))));
+        assert!(matches!(codes.with_joint_radius(&self::head(71, vocab, 32)), Err(ShortlistError::Shape(_))));
+        assert!(matches!(split.with_joint_radius(&self::head(71, vocab, 32)), Err(ShortlistError::Shape(_))));
+    }
+
+    #[test]
+    fn rows_that_cannot_be_coded_keep_a_valid_joint_radius() {
+        // A row of zeros, one beyond the FP16 range, one below it: errors sixty orders of magnitude apart.
+        let dim = 16;
+        let mut rows = vec![0f32; 3 * dim];
+        rows[dim..2 * dim].iter_mut().enumerate().for_each(|(k, v)| *v = 1e30 * (k as f32 - 7.5));
+        rows[2 * dim..].iter_mut().enumerate().for_each(|(k, v)| *v = 1e-30 * (k as f32 - 7.5));
+        let head = ExactHead::new(3, dim, rows).unwrap();
+        for bits in [2, 6] {
+            let screen = QuantizedScreen::uniform(&head, bits).unwrap().with_joint_radius(&head).unwrap();
+            for h in [gaussian(81, dim), (0..dim).map(|k| k as f32 - 7.5).collect()] {
+                joint_tightness(&head, 0, &screen, &h);
+            }
+        }
+        // A head of zeros has no error at all.
+        let nothing = ExactHead::new(3, dim, vec![0.0; 3 * dim]).unwrap();
+        let screen = QuantizedScreen::uniform(&nothing, 4).unwrap().with_joint_radius(&nothing).unwrap();
+        assert_eq!(screen.joint_radius(&vec![1.0; dim]), 0.0);
     }
 
     #[test]
