@@ -671,8 +671,8 @@ def cut_off(kernels, build, fit=EXACT):
 
 
 class Reading:
-    """The steps of an export beside the plan of each. The last one is left out if the trace ended in its drafter; if it
-    ended sooner, `Export.steps` has done so.
+    """The steps of an export beside the plan of each. The last one is left out if the trace ended in its sampler or drafter;
+    if it ended sooner, `Export.steps` has done so.
 
     build: the nearest to today's that plans every kind of step, but for those no build plans; None if it is
     all of them. steps: [(kernels by graph, Step or None)]. fits: how closely each step is as planned, None if it
@@ -688,7 +688,9 @@ class Reading:
         build = self.build or Build()
         plans = {kind: planned_step(ks, build, fits.get(id(ks), ALIKE)) for kind, ks in kinds.items()}
         ran = [tuple(shape_of(k) for nodes in step for k in nodes) for step in graphs]
-        if not plans[ran[-1]][0] and cut_off(kinds[ran[-1]], build, max(fits.values(), default=EXACT)):
+        # Between two entries' samplers it can look like a whole step of fewer streams, but for template arguments.
+        last, others = kinds[ran[-1]], max((fits.get(id(kinds[kind]), EXACT) for kind in ran[:-1]), default=EXACT)
+        if fits.get(id(last), ALIKE + 1) > others and cut_off(last, build, others):
             graphs, ran = graphs[:-1], ran[:-1]
             if not graphs:
                 raise BadExport(f"{export.path}: the trace ended in the only step, so there is no whole decode step")

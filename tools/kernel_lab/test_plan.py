@@ -466,6 +466,20 @@ class AgainstAnExport(unittest.TestCase):
                 self.assertIn(f"{len(ran)} in steps cut off by the trace", out)
                 self.assertNotIn("NOT AS PLANNED", out)
 
+    def test_a_step_the_trace_cut_off_between_two_samplers(self):
+        """K14 runs once for each entry. After two of eight the step has the kernels of one of two streams, whose windows
+        have as many rows together, but for template arguments or blocks: it was one more step, and not as planned."""
+        for shape in (8, 1, 1), (4, 2, 0), (4, 3, 3):
+            kernels = self.steps((1, 2, 2), shape)
+            samplers = [i for i, k in enumerate(kernels) if k.name == "k_sample_verify"][2:][: shape[0]]
+            for last in samplers[:-1]:  # behind all of them it is a whole step without a drafter, for all one can see
+                with self.subTest(shape, samplers=last - samplers[0] + 1):
+                    self.path.unlink(missing_ok=True)
+                    status, out = self.check(kernels[: last + 1])
+                    self.assertEqual(status, 0, out)
+                    self.assertIn("1 steps, 1 as planned; build: today's source\n", out)
+                    self.assertNotIn("not all their grids and blocks", out)
+
     def test_a_step_without_drafts_or_of_a_trial_that_the_trace_cut_off(self):
         """Its drafter only stores the KV rows, so K14 verifies at another place; there may be none at all. And the last step
         is held to no more than the others were."""
@@ -506,9 +520,13 @@ class AgainstAnExport(unittest.TestCase):
         self.assertEqual(self.check(other)[0], 1)
 
     def test_no_step_but_one_the_trace_cut_off(self):
-        status, out = self.check(self.steps((1, 2, 2))[:530])
+        cut = self.steps((1, 2, 2))[:530]
+        status, out = self.check(cut)
         self.assertEqual(status, 2, out)
         self.assertIn("no whole decode step", out)
+        self.path.unlink()  # with other kernels it went wrong, cut or not: there is no other step that has them too
+        status, out = self.check([k._replace(name="k_gdp_step<16,9>") if k.name == "k_gdp_step<16,3>" else k for k in cut])
+        self.assertEqual(status, 1, out)
 
     def test_a_step_that_lost_the_boundary(self):
         """It is not cut off if others follow. It was left out, and what was left was as planned."""
