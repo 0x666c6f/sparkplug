@@ -9,10 +9,18 @@ written. Since then `main` has built two of the ideas into the M2 step and measu
 the load hints (051b4fb) and dual stream (dbc4368, 1a637e5, 5150fc1): [M2_NOTES.md](../M2_NOTES.md) §9.
 The hints of K05 and K12 came later (§8.6) and have not run on a GPU.
 K08 has kernels for format 22 as well (§8.5), checked on the CPU and by the compiler only.
-The 3-tap drafter and MXFP4-S2 have still not run on a GPU. The changes to existing crates are additive:
+MXFP4-S2 has still not run on a GPU. The 3-tap drafter has since 2026-12-23
+([V2_MTP_DRAFTER.md](../V2_MTP_DRAFTER.md) §9.2). The changes to existing crates are additive:
 two tensor roles (`MtpFc3Tap` 0x0075, `MtpTaps` 0x0076), one tensor format (`MXFP4_S2` = 22), a
 test-only image writer, and `sparkplug convert --base … --eagle3 …`, which grafts the published drafter
-onto an artifact (§2.6). Tags as in [SPEC.md](../SPEC.md), plus:
+onto an artifact (§2.6).
+
+**Decision of 2026-12-23 (§12): the MTP block that ships in the model's checkpoint is the drafter I develop.
+Training a 3-tap EAGLE-3 drafter of my own is set aside.** Everything that loads, grafts, runs and trains a 3-tap
+drafter stays in the tree, off unless an artifact carries one. [V2_MTP_DRAFTER.md](../V2_MTP_DRAFTER.md) has the
+study of how the MTP block can be improved, and three drafters measured on one model.
+
+Tags as in [SPEC.md](../SPEC.md), plus:
 
 | Tag | Meaning |
 |---|---|
@@ -32,7 +40,8 @@ onto an artifact (§2.6). Tags as in [SPEC.md](../SPEC.md), plus:
    **113.3 tok/s** `[ESTIMATE]`, against 111.2 `[ESTIMATE]` for the MTP head at K = 2 with L1–L4, and
    **124.3 tok/s** `[ROOFLINE, 233 GB/s]`. **130 tok/s is above the roofline at the published
    acceptance.** 180+ is a per-category number (format, JSON) or a TP = 2 number, not a one-Spark
-   average.
+   average. (2026-12-23: a published file can still be grafted and measured, and [V2_MTP_DRAFTER.md](../V2_MTP_DRAFTER.md)
+   §9 has what one did on this engine. I train none myself: §12.)
 2. **Dual-stream MoE ∥ mixer capture: adopt the split, gated, built last.** The routed path of a MoE
    block (router, `latent_down`, experts, `latent_up`) runs on a side stream beside the mixer and the
    shared expert. It forks after the block's first K02 and joins before `shared_w2` (after it since 7b47199, §3.1).
@@ -334,7 +343,7 @@ at K = 2, each with a standard error. The errors come from the differences betwe
 the same text. It also counts how often the second candidate of the draft head was right where the first
 was not. [V2_SPEC_TREE.md](../V2_SPEC_TREE.md) §7.8 waits for that number before trees are built, and
 `--ranks` writes the records that its census reads. (2026-12-23: the rows `≤ K` have the tokens per step with the K
-that the engine picks.)
+that the engine picks. For texts of `taps_input.py`, `--manifest FILE` gives the replay the lengths of the prompts.)
 
 **One prompt is too short for the 0.43% of G-TAP3** `[ESTIMATE]`. With the published acceptance a K = 2 step
 emits 2.055 ± 0.874 tokens. Between two unrelated runs, 0.43% is two standard errors after 161,000 tokens
@@ -618,7 +627,7 @@ Until December 2026 the gates G-TAP, G-MX and G-DS were called G-E, G-S and G-D 
 | G-TAP1 | CPU | HF layout → `.splug` → loader → forward equals the forward on the HF values; the real headers match the inventory; the published file's payload: SHA-256, metadata, scales (§2.6) | **passed** |
 | G-TAP4 | CPU | the published file grafts (`convert --base … --eagle3 …`): `verify` passes, every other section keeps its digest, the loaded drafter is the HF values through the converter's quantizers bit for bit, and a plain graft is the conversion of the patched checkpoint | **passed** on a synthetic base with the real drafter interface; on `nemochonk-nano.splug`: the first step of §8.7 |
 | G-TAP2 | GPU | the CUDA drafter (captures, fusion, MTP body) matches `forward.rs` bit for bit on the synthetic artifact | open; the engine on the reference backend does (§2.3) |
-| G-TAP3 | GPU | on the bench prompt, with the INT4 and the BF16 `fc_3tap`: `E[L]`₂ beats the MTP head by ≥ 0.43%, and K = 3 beats the MTP head's K = 2 L1–L4 tok/s by ≥ 2% measured (the estimate is +1.9%) | open; a replay of an export gives the `E[L]` part and its error (§2.7) |
+| G-TAP3 | GPU | on the bench prompt, with the INT4 and the BF16 `fc_3tap`: `E[L]`₂ beats the MTP head by ≥ 0.43%, and K = 3 beats the MTP head's K = 2 L1–L4 tok/s by ≥ 2% measured (the estimate is +1.9%) | **not met** by `eagle3_v9_stock_20k.safetensors` with the INT4 `fc_3tap` and 2.25-bit experts `[MEASURED: V2_MTP_DRAFTER.md §9.2]`: `E[L]`₂ 1.931 against 2.057, and K = 3 at 100.8 tok/s against the MTP head's 114.2 at K = 2. BF16 `fc_3tap` not run. On 48 texts by replay (§2.7) `E[L]`₂ is 0.7 ± 0.4% higher |
 | G-MX1 | CPU | exponents bit-identical, KL exactly 0, `.splug` round trip | **passed** |
 | G-MX2 | CPU | packable fraction over the real 29 × 512 MXFP4 experts (`PackStats`) ≥ 99.9% | open (needs the checkpoint, read-only) |
 | G-MX3 | GPU | K08 with format 22 decodes the same exponents as `decode_exponents`; recipe `mxfp4` K = 2 step −0.19 ms or better (half the roofline) | open; the kernels exist, and their unpacking gives the exponents of `decode_exponents` on the CPU (§8.5) |
@@ -692,7 +701,7 @@ The hybrid program uses four additional launches per trunk pass that feeds the d
 prefill pass the last two, slot 2 and the projection, run once for each run of prompts that feeds it. The
 implementation in `sparkplug-cuda/kernels/eagle3.cu` preserves the FP32 addition order of
 `forward.rs`. Each activation row has its own projection work. The single weight pass in §2.5
-is a budget assumption, and G-TAP2 and G-TAP3 remain open.
+is a budget assumption. G-TAP2 remains open, and G-TAP3 has its first answer (§6).
 
 - `HybridArch::from_store` and `bind` check the pair at the MTP layer. The indices in
   `MtpTaps` must increase strictly and end at the last trunk layer. The matrix can be
@@ -825,7 +834,7 @@ plan alone. `splug::load(store, &arch)` returns the drafter weights that the CPU
 | BF16 `fc_3tap` | 56.6 MB instead of 16.4 MB per step (+0.18 ms `[ROOFLINE]`); kept as `--eagle3-fc bf16` (and `Precision::Bf16` on the CPU) to measure the INT4 loss in G-TAP3 |
 | MXFP8 `fc_3tap` | 29.2 MB; only if INT4 loses acceptance and BF16 is too slow (`--eagle3-fc mxfp8`) |
 | The Blackfrost file | trained against another checkpoint |
-| Train a new drafter on the W25 trunk | the right answer if G-TAP3 finds the published file degraded by W25's hidden states; out of scope for CPU work |
+| Train a new drafter on the W25 trunk | the right answer if G-TAP3 finds the published file degraded by W25's hidden states; out of scope for CPU work. Set aside on 2026-12-23 (§12): what is realigned to a changed trunk is the MTP block |
 | **Two streams, routed path on the side, join before `shared_w2`** | **chosen** |
 | Router on a third stream | 195 µs against 203 µs `[MEASURED: M1_NOTES.md §5.2]`, for one more fork/join and a 3 MB kernel; after the two-stream split if G-DS2 leaves room |
 | Overlap consecutive blocks | `xb`, the route buffers and `lat_up` are reused per block: the validator reports the races |
@@ -904,3 +913,76 @@ this step: the activations, routes and control-block lines the next kernels read
 points are not sparkplug's. Two examples: the fusion's double rounding needs a new K03 epilogue, and
 the reference's tap 2 is unit-normalized at concatenation, not at capture. The CPU crates pin
 sparkplug's semantics, so a ported kernel can be checked against them.
+
+## 12. Decision of 2026-12-23: the MTP block is the drafter, and I train no EAGLE-3 of my own
+
+### 12.1 The decision
+
+**The MTP block that ships in the model's checkpoint is the drafter that Sparkplug relies on and improves.
+Training a 3-tap EAGLE-3 drafter of my own is set aside.** Decision 1 above stays as it was written, for a
+drafter that somebody else publishes: such a file can be grafted and measured, and
+[V2_MTP_DRAFTER.md](../V2_MTP_DRAFTER.md) §9 has what the newest one did on this engine. What changes is where the
+work goes. `tools/eagle3_hass_train` is no longer the road to a faster one-Spark step; the block that comes with the
+model is, realigned to the trunk it runs beside when that trunk changes.
+
+### 12.2 The source
+
+NVIDIA, "Co-Designing AI Models Using Speculative Decoding for Faster LLM Inference", 2026-09-02,
+<https://developer.nvidia.com/blog/co-designing-ai-models-using-speculative-decoding-for-faster-llm-inference/>,
+read on 2026-12-23. Its Table 1 compares draft mechanisms. The two columns that this decision is about, cell for
+cell `[PUBLISHED: the article, Table 1]`:
+
+| Row of Table 1 | EAGLE-3 | MTP |
+|---|---|---|
+| Release method | "Separate post-training head" | "Part of the base model checkpoint" |
+| Training cost | "1-10B additional tokens after target training" | "Usually trained with the target during pretraining" |
+| Speculation cost per D tokens | "1 layer, serial" | "1 layer, serial" |
+| Best for | "Not recommended – lower AL than MTP" | "Best for larger models on GPUs" |
+
+AL is the article's acceptance length. Under "Selecting a draft mechanism" it says of a target that changes
+`[PUBLISHED: the article]`:
+
+> Fine-tuning the target model can change its output distribution and hidden representations. Learned drafters
+> trained for a particular target checkpoint can therefore lose acceptance even when the target model improves.
+> After changing the target, remeasure AL on representative workloads.
+
+> MTP is part of the target model and should continue to be trained during fine-tuning or be realigned in a
+> dedicated follow-up stage. Target-attached drafters such as EAGLE-3, DFlash, and DSpark use the target’s hidden
+> states and will need to be adapted to the updated checkpoint with additional training.
+
+The article gives no acceptance figure for EAGLE-3 in its text and no count of training tokens outside Table 1.
+Nothing else is taken from it here.
+
+### 12.3 Why
+
+- **The cost of the two drafters is the same, and one of them is already paid for.** Both run one layer for each
+  draft, one after the other. The MTP block is in the checkpoint; an EAGLE-3 head is 1 to 10 billion tokens of
+  training behind the target's, by the table above. The file of §2.2 was trained on 1.84 M tokens and its successor
+  on 19,996 prompts `[PUBLISHED: HF model card]`: three orders of magnitude below that range.
+- **The article's own verdict is "lower AL than MTP".** For the newest published 3-tap file on this model I measured something
+  else: level with the MTP block at K = 1, +0.7 to +1.3 % tokens a step at K = 2, and in tok/s between −9 and +11 % by the kind of
+  text ([V2_MTP_DRAFTER.md](../V2_MTP_DRAFTER.md) §9.2). So this reason does not carry the decision here. It is still no gain
+  that would pay for training a head.
+- **A drafter follows its target.** Sparkplug's trunk is not the checkpoint's: recipe `w25` stores the routed
+  experts in 2.25 bits and recipe `mxfp4` in the checkpoint's own 4 bits. A drafter that was trained beside one of
+  them is, by the passage above, to be measured again beside the other. So whatever is realigned has to start from
+  the artifact that is served, and the MTP block is the part that the passage names for it.
+
+### 12.4 What stays
+
+Nothing is deleted. `crates/sparkplug-eagle3` (inventory, graft, loader, forward, replay, export),
+`sparkplug convert --base … --eagle3 …`, the fusion in the step programs and its device test
+(`crates/sparkplug-cuda/tests/eagle3.rs`), `sparkplug export-taps` and `tools/eagle3_hass_train` stay, and stay opt-in:
+an artifact without `mtp.eagle3.fc_3tap` runs the plain MTP block, as before. The trainer and the capture are also
+what a realignment of the MTP block would use: the plain drafter is the same 24 tensors without the fusion matrix
+(`DrafterKind::Plain`, §2.6). Gate G-TAP2 stays open. G-TAP3 has its first answer, for one published file (§6).
+
+### 12.5 What follows from it
+
+- [V2_MTP_DRAFTER.md](../V2_MTP_DRAFTER.md): which weights of the MTP block could be realigned, what of the
+  existing tools serves that, what is missing, what it would cost on one GB10, what it could gain, and the gates.
+  It also assesses FuseSpec (arXiv 2612.37709), where the target drafts for itself, and compares three drafters on
+  the same model: the MTP block, a published 3-tap EAGLE-3 and a published DFlash-2.
+- [ROADMAP.md](../ROADMAP.md), track 5, and [ADR-012](ADR-012-200tps-c1-roofline-and-rd-plan.md), E-S3, name the
+  MTP block as the candidate that is pursued.
+- No training was started for this decision.

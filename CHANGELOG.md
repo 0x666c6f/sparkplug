@@ -140,7 +140,11 @@ All notable changes to this project are documented in this file. The format is b
   the usage says, not yet what is kept. Images, documents and Anthropic's own tools are refused by their type
   ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §6.14).
 - `sparkplug export-taps --streams-after L[,L…] --streams-out DIR` also writes the wide residual behind those layers, for
-  measuring a drafter that reads other taps than a shard has ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §5.1).
+  measuring a drafter that reads other taps than a shard has ([docs/API_AND_CLI.md](docs/API_AND_CLI.md) §5.1). The
+  `replay` example of `sparkplug-eagle3` takes the lengths of the prompts from the trainer's manifest (`--manifest`).
+- [docs/V2_MTP_DRAFTER.md](docs/V2_MTP_DRAFTER.md): how the built-in MTP drafter could be improved, and three drafters
+  measured on the same model. The MTP block stays the drafter, and training an EAGLE-3 drafter is set aside
+  ([ADR-013](docs/ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §12).
 
 ### Changed
 
