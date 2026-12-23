@@ -868,7 +868,7 @@ pub(crate) fn commit_path(ctl: &mut SpkStepCtl, sampled: &[TokenId], ring_entrie
         *id = sampled[r];
     }
     ctl.commit_row = commit as u32;
-    // The head's flags of this step stand: a fault is fatal, an overflow makes the host redo the head.
+    // The head's flags of this step stand: a fault ends the request, an overflow makes the host redo the head.
     ctl.flags_out = flags | (ctl.flags_out & (CTL_NUMERIC_FAULT | CTL_SCREEN_OVERFLOW));
     ctl.prev_position = ctl.position;
     ctl.prev_ring_base = ctl.ring_base;

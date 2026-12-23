@@ -134,9 +134,14 @@ impl ApiError {
         ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "internal_error", message)
     }
 
-    /// 500: a CUDA or numeric fault.
+    /// 500: a CUDA fault, or numeric faults that keep coming. The server ends itself.
     pub fn device_fault(message: impl Into<String>) -> ApiError {
         ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "device_fault", message)
+    }
+
+    /// 500: the logits of this request were not numbers. The server goes on.
+    pub fn numeric_fault(message: impl Into<String>) -> ApiError {
+        ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", "numeric_fault", message)
     }
 
     /// 500: the engine gives wrong answers. The server ends itself.
@@ -187,7 +192,7 @@ mod tests {
 
     #[test]
     fn every_row_of_the_error_table_has_its_status_type_and_code() {
-        let rows: [(ApiError, u16, &str, &str); 19] = [
+        let rows: [(ApiError, u16, &str, &str); 20] = [
             (ApiError::invalid_json("x"), 400, "invalid_request_error", "invalid_json"),
             (ApiError::invalid_value("temperature", "x"), 400, "invalid_request_error", "invalid_value"),
             (ApiError::unsupported_parameter("response_format", "x"), 400, "invalid_request_error", "unsupported_parameter"),
@@ -204,6 +209,7 @@ mod tests {
             (ApiError::memory_full("x"), 429, "rate_limit_error", "memory_full"),
             (ApiError::internal("x"), 500, "server_error", "internal_error"),
             (ApiError::device_fault("x"), 500, "server_error", "device_fault"),
+            (ApiError::numeric_fault("x"), 500, "server_error", "numeric_fault"),
             (ApiError::self_check_failed("x"), 500, "server_error", "self_check_failed"),
             (ApiError::not_ready(), 503, "server_error", "not_ready"),
             (ApiError::queue_timeout(), 503, "server_error", "queue_timeout"),

@@ -32,8 +32,9 @@ use smallvec::SmallVec;
 use super::admit::Wait;
 use super::batch::{plan_steps, BatchPlan, StepClass, StepEntry, MAX_STEP_BATCH};
 use super::draft::window_ks;
+use super::fault::{faulted, numeric_fault, too_many, Faults};
 use super::fifo::{Next, Queued};
-use super::host::{numeric_fault, HostHead, Path};
+use super::host::{HostHead, Path};
 use super::k::{KRule, Need};
 use super::prefill::Turns;
 use super::window::Drafting;
@@ -107,6 +108,8 @@ pub(super) struct Runner {
     bytes: Vec<u8>,
     /// What `EngineConfig::packed_scales` did.
     packed_scales: PackedScales,
+    /// The numeric faults of the last while: too many end the engine.
+    faults: Faults,
     // Keeps adopted weight memory alive for as long as the backend may read it.
     pub(super) _weights: Arc<dyn WeightStore>,
 }
@@ -257,6 +260,8 @@ enum After {
     Finish(FinishReason),
     /// Its constraint allows no token where its text stands, and the text is not at its end.
     DeadEnd,
+    /// Its logits were not numbers.
+    Fault,
 }
 
 /// What becomes of the entries of a step program.
@@ -268,10 +273,11 @@ type Ctls = SmallVec<[SpkStepCtl; MAX_STEP_BATCH as usize]>;
 /// The entries of a step program after sampling and verification.
 type Samples = SmallVec<[Sampled; MAX_STEP_BATCH as usize]>;
 
-/// The control block a program found, with what the trunk and the head counted in it since: for another
-/// program over the same window.
+/// The control block a program found, with what the trunk and the head counted in it since, and whether that was
+/// numbers: for another program over the same window.
 fn again((pre, after): (&SpkStepCtl, &SpkStepCtl)) -> SpkStepCtl {
-    SpkStepCtl { active_routes: after.active_routes, cand_count: after.cand_count, ..*pre }
+    let flags_out = pre.flags_out | (after.flags_out & CTL_NUMERIC_FAULT);
+    SpkStepCtl { active_routes: after.active_routes, cand_count: after.cand_count, flags_out, ..*pre }
 }
 
 /// One entry of a step program after sampling and verification.
@@ -294,6 +300,10 @@ impl Sampled {
     }
     fn stopped(&self) -> bool {
         self.ctl.flags_out & CTL_STOP_HIT != 0
+    }
+    /// What the program made of its window counts: its logits were numbers, and its constraint allows the tokens.
+    fn stands(&self) -> bool {
+        !faulted(&self.ctl) && self.dead_end.is_none()
     }
     /// How many of the `k` drafts its window had were kept.
     fn kept(&self, k: u8) -> usize {
@@ -556,6 +566,7 @@ impl Runner {
             graphs: HashMap::new(),
             bytes: vec![],
             packed_scales,
+            faults: Faults::default(),
             _weights: weights,
         })
     }
@@ -691,16 +702,12 @@ impl Runner {
         (cap as usize) < self.vocab && ctl.cand_count[..=last].iter().any(|&n| n >= cap)
     }
 
-    /// The control blocks of the first `n` entries after a program ran; a numeric fault of its
-    /// head is the engine's.
+    /// The control blocks of the first `n` entries after a program ran. The one of an entry whose logits were not
+    /// numbers says so ([`faulted`]): that ends its request, and is no error of the program.
     fn ctls_after(&mut self, n: usize) -> Result<Ctls, Stop> {
         self.bytes.resize(n * SpkStepCtl::BYTES, 0);
         self.backend.read(self.control.ctl, &mut self.bytes)?;
-        let ctls: Ctls = self.bytes.chunks_exact(SpkStepCtl::BYTES).map(SpkStepCtl::from_bytes).collect();
-        if ctls.iter().any(|c| c.flags_out & CTL_NUMERIC_FAULT != 0) {
-            return Err(numeric_fault().into());
-        }
-        Ok(ctls)
+        Ok(self.bytes.chunks_exact(SpkStepCtl::BYTES).map(SpkStepCtl::from_bytes).collect())
     }
 
     /// Puts the slot records and step control blocks of `run` behind the control addresses, entry
@@ -830,6 +837,7 @@ impl Runner {
                 Err(Stop::Cancelled) => unreachable!("a client gone ends its own request"),
             };
             drop(run);
+            let mut one_too_many = false;
             for (id, after) in outcomes {
                 if let After::Step = after {
                     continue;
@@ -838,8 +846,13 @@ impl Runner {
                 let a = active.remove(i);
                 match after {
                     After::Finish(reason) => self.finalize(sh, a, reason),
+                    After::Fault => one_too_many |= self.isolate(sh, a),
                     _ => self.refuse(sh, a),
                 }
+            }
+            // Whose answer is complete with this step has it by now.
+            if one_too_many {
+                return Err(too_many());
             }
         }
         let (entries, k) = plans.iter().map(|p| (p.entries() as u32, p.k)).max().unwrap_or_default();
@@ -925,7 +938,7 @@ impl Runner {
         let shape = StepShape { entries: run.len() as u8, k: plan.k, head, part: StepPart::Whole, drafter: plan.drafter };
         let mut sampled = if plan.class.host { self.host_sampled(sh, run, &pre, shape)? } else { self.graph_sampled(sh, run, &pre, shape)? };
         self.programs += 1;
-        for ((a, e), &k) in run.iter_mut().zip(&sampled).zip(&plan.drafts).filter(|((_, e), _)| e.dead_end.is_none()) {
+        for ((a, e), &k) in run.iter_mut().zip(&sampled).zip(&plan.drafts).filter(|((_, e), _)| e.stands()) {
             a.drafting.observe(k as usize, e.kept(k), e.stopped(), e.emitted());
         }
         let left = match plan.drafter {
@@ -941,6 +954,11 @@ impl Runner {
         }
         let mut out = Outcomes::new();
         for (b, (a, e)) in run.iter_mut().zip(sampled).enumerate() {
+            if faulted(&e.ctl) {
+                // Nothing of the window is kept or said.
+                out.push((a.q.id, After::Fault));
+                continue;
+            }
             if let Some(last) = e.dead_end {
                 a.keep(sh, &last);
                 if !last.is_empty() {
@@ -978,7 +996,7 @@ impl Runner {
     /// drafts follow the token each slot emitted last.
     fn draft_on_demand(&mut self, sh: &Shared, run: &mut [&mut Active], pre: &[SpkStepCtl], sampled: &mut [Sampled], plan: &BatchPlan) -> Result<u8, Stop> {
         let need = |(a, e): (&mut &mut Active, &Sampled)| {
-            if e.stopped() || e.dead_end.is_some() {
+            if e.stopped() || !e.stands() {
                 return Need::none(a.fixed_k);
             }
             let left = Self::tokens_left(a).saturating_sub(e.ctl.n_emit);
@@ -1098,10 +1116,16 @@ impl Runner {
         self.run_step(sh, StepShape { part: StepPart::TargetOnly, ..shape })?;
         run.iter_mut().zip(pre).for_each(|(a, pre)| self.head.ask(a, pre));
         self.backend.sync()?;
-        let ctls = self.ctls_after(n)?;
+        let mut ctls = self.ctls_after(n)?;
         self.read_logits(0, n * window)?;
         let mut tokens = vec![0; n * window];
-        let draw = |(b, a): (usize, &mut &mut Active)| self.draw(sh, b * window, &[], a, &pre[b], &mut tokens[b * window..]);
+        let draw = |(b, a): (usize, &mut &mut Active)| {
+            if !self.head.sound(b * window, window, &mut ctls[b]) {
+                // Its tokens stay 0: the rest of the program takes them as it takes any others.
+                return Path::default();
+            }
+            self.draw(sh, b * window, &[], a, &pre[b], &mut tokens[b * window..])
+        };
         let paths: SmallVec<[Path; MAX_STEP_BATCH as usize]> = run.iter_mut().enumerate().map(draw).collect();
         let ctls = self.verify(sh, ctls, &tokens, shape)?;
         let sampled = |(b, (ctl, path)): (usize, (SpkStepCtl, Path))| {
@@ -1128,12 +1152,14 @@ impl Runner {
         // that kept more tokens than its working set, or a screen whose tokens are not the full
         // head's, does not serve this step. Nor does K14 where the request's constraint refuses a
         // token: then those it drew stand, as far as they are allowed. For each entry that is not
-        // served, how many of them do.
+        // served, how many of them do. (No other head makes numbers of an entry that has none.)
         let mut failed: SmallVec<[Option<usize>; MAX_STEP_BATCH as usize]> = SmallVec::from_elem(None, n);
         for b in 0..n {
-            let reason = if self.overflow_is_emitted(head, &ctls[b]) {
+            let reason = if faulted(&ctls[b]) {
+                continue;
+            } else if self.overflow_is_emitted(head, &ctls[b]) {
                 HeadFallback::Overflow
-            } else if head == HeadMode::Audit && self.audit_disagrees(sh, run[b], b * window, &pre[b], &ctls[b])? {
+            } else if head == HeadMode::Audit && self.audit_disagrees(sh, run[b], b * window, &pre[b], &mut ctls[b])? {
                 HeadFallback::Audit
             } else {
                 let drawn = ctls[b].n_emit as usize;
@@ -1166,7 +1192,12 @@ impl Runner {
             }
             let mut tokens = self.read_sampled(n * window)?;
             for (b, drawn) in failed.iter().enumerate().filter_map(|(b, drawn)| Some((b, (*drawn)?))) {
-                self.read_logits(b * window, 1 + pre[b].k_drafts as usize)?;
+                let rows = 1 + pre[b].k_drafts as usize;
+                self.read_logits(b * window, rows)?;
+                // The full head has made logits that the screen left out.
+                if !self.head.sound(0, rows, &mut redo[b]) {
+                    continue;
+                }
                 let path = self.draw(sh, 0, &ctls[b].emit_ids[..drawn], run[b], &pre[b], &mut tokens[b * window..]);
                 dead_ends[b] = path.dead_end.then_some(path.tokens);
             }
@@ -1193,9 +1224,12 @@ impl Runner {
     /// The audit of a screened step (`--head-audit`) for the entry whose window starts at `row`:
     /// the tokens K14 emitted from the screen's candidates against the host's samples from the
     /// full logits of the same rows.
-    fn audit_disagrees(&mut self, sh: &Shared, a: &mut Active, row: usize, pre: &SpkStepCtl, ctl: &SpkStepCtl) -> Result<bool, Stop> {
+    fn audit_disagrees(&mut self, sh: &Shared, a: &mut Active, row: usize, pre: &SpkStepCtl, ctl: &mut SpkStepCtl) -> Result<bool, Stop> {
         let n = ctl.n_emit as usize;
         self.read_logits(row, n)?;
+        if !self.head.sound(0, n, ctl) {
+            return Ok(false);
+        }
         let disagrees = (0..n).any(|r| self.head.token(r, a, pre.position + 1 + r as Position) != ctl.emit_ids[r]);
         sh.tel.head_audit(disagrees);
         Ok(disagrees)
@@ -1217,7 +1251,10 @@ impl Runner {
         self.backend.write(self.outputs.sampled, &bytes)?;
         self.run_step(sh, StepShape { part: StepPart::DraftOnly, ..shape })?;
         self.backend.sync()?;
-        self.ctls_after(ctls.len())
+        let mut verified = self.ctls_after(ctls.len())?;
+        // The device has not heard of a fault that only the host saw.
+        verified.iter_mut().zip(&ctls).for_each(|(v, c)| v.flags_out |= c.flags_out & CTL_NUMERIC_FAULT);
+        Ok(verified)
     }
 
     /// The record of a request that ran, and before it the request's last span: whoever has the record finds
@@ -1313,6 +1350,16 @@ impl Runner {
     fn refuse(&mut self, sh: &Shared, mut a: Active) {
         self.vacate(sh, &mut a, Outcome::Ok);
         self.fail(sh, &a, &EngineError::Config("the request's constraint allows no token after the text so far".into()));
+    }
+
+    /// Ends a request whose logits were not numbers. That can have begun in any row it has computed, so nobody goes on
+    /// from one of them: its slot is cleared, and so is whatever was copied out of it ([`Outcome::Faulted`]). Returns
+    /// whether there have been too many of these lately ([`Faults`]).
+    fn isolate(&mut self, sh: &Shared, mut a: Active) -> bool {
+        self.vacate(sh, &mut a, Outcome::Faulted);
+        sh.count_numeric_fault();
+        self.fail(sh, &a, &numeric_fault());
+        self.faults.one_too_many(a.t_admit, Instant::now())
     }
 
     /// Finalizing → Done for a request that an error ends, the engine's or its own: recorded, counted
