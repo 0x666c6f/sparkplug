@@ -11,6 +11,7 @@ use super::workers::Workers;
 use super::*;
 use crate::backend::{Backend, Dev, SpkStepCtl, CTL_NUMERIC_FAULT};
 use crate::ids::{Position, TokenId};
+use crate::sampled_drafts::{coupled_token, Coupled};
 use crate::sampler::{model_logprobs, History, LogitRows, RowSampler, Sampler, SamplerSite};
 
 /// The logits of a step on the host, and who draws tokens from them. Their memory is kept from one step to the
@@ -38,6 +39,8 @@ pub(super) struct Drawing<'a> {
     pub constraint: &'a mut Option<Box<dyn Constraint>>,
     pub masks: &'a mut Vec<u64>,
     pub emitted: &'a mut Vec<TokenId>,
+    /// The sampled drafts of its window: a row behind one is sampled against it, as K14 does.
+    pub coupled: &'a mut Coupled,
 }
 
 /// An entry of a step program whose tokens the host draws.
@@ -180,6 +183,7 @@ impl Drawing<'_> {
         std::mem::swap(self.constraint, other.constraint);
         std::mem::swap(self.masks, other.masks);
         std::mem::swap(self.emitted, other.emitted);
+        std::mem::swap(self.coupled, other.coupled);
     }
 }
 
@@ -193,7 +197,10 @@ impl Logits {
     fn token(&self, rows: &mut RowSampler, row: usize, d: &mut Drawing<'_>, at: Position) -> TokenId {
         let logits = self.row(row);
         if d.sampler.site() == SamplerSite::InGraph {
-            return rows.token(logits, &d.req.sampling, at);
+            return match d.coupled.at(at) {
+                Some(draft) => coupled_token(logits, &d.req.sampling, at, draft),
+                None => rows.token(logits, &d.req.sampling, at),
+            };
         }
         d.sampler.tokens(LogitRows { data: logits, vocab: self.vocab }, &[at], History { prompt: &d.req.prompt, emitted: d.emitted })[0]
     }

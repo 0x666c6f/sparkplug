@@ -18,7 +18,7 @@ use sparkplug_core::backend::{
 };
 use sparkplug_core::cpu_affinity::CpuSet;
 use sparkplug_core::engine::{
-    emitted_tokens, finish_reason, Constraint, Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, Generation, HeadConfig,
+    emitted_tokens, finish_reason, Constraint, DraftRule, Engine, EngineConfig, EngineParts, Event, FinishReason, GenerateRequest, Generation, HeadConfig,
     HostDraftConfig, HostDrafter, HostDrafterFactory, KPolicy, Precapture, Predicted, Proposal, RouterConfig, Timings, Usage, MAX_PROPOSALS,
 };
 use sparkplug_core::geometry::GdpGeom;
@@ -133,6 +133,8 @@ pub struct RigOptions {
     pub prefill_fp8: PrefillFp8,
     /// `EngineConfig::engine_cpus`.
     pub engine_cpus: Option<CpuSet>,
+    /// `EngineConfig::draft_rule` (greedy drafts by default).
+    pub draft_rule: DraftRule,
 }
 
 impl Default for RigOptions {
@@ -178,6 +180,7 @@ impl Default for RigOptions {
             expert_ring: None,
             prefill_fp8: PrefillFp8::NONE,
             engine_cpus: None,
+            draft_rule: DraftRule::Greedy,
         }
     }
 }
@@ -277,6 +280,7 @@ pub fn rig_with(o: RigOptions) -> Rig {
         prefill_fp8: o.prefill_fp8,
         dual_stream: o.dual_stream,
         engine_cpus: o.engine_cpus,
+        draft_rule: o.draft_rule,
         ..Default::default()
     };
     if let Some(c) = o.max_concurrency {

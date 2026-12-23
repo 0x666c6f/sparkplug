@@ -17,6 +17,7 @@ use crate::arch::{PrefillPass, PrefillRows, PrefillSegment};
 use crate::backend::{SpkSlotView, SpkStepCtl, CTL_IN_DRAFT_CONFIDENCE};
 use crate::engine::fifo::Queued;
 use crate::ids::{Position, TokenId};
+use crate::sampled_drafts::{self, Coupled};
 use crate::sampler::{GraphSampler, HostSampler, Sampler};
 use crate::state::{CachePolicy, CheckpointKind, MAX_PASS_CHECKPOINTS};
 use crate::telemetry::{CacheOutcome, ChunkRecord, LiveCounters, SpanKind};
@@ -98,7 +99,21 @@ impl Runner {
         let k_requested = q.req.k.unwrap_or(self.cfg.default_k);
         let fixed_k = q.req.k.is_some() || self.costs.is_none();
         let mtp_k = k_requested.min(self.k_max);
-        if !fixed_k && mtp_k > 0 {
+        // Sampled drafts (`sampled_drafts`), for a request whose every step K14 can sample from the screens'
+        // candidates and whose windows nobody but the MTP drafter writes. Decided here, once: whether a row is
+        // sampled against its draft must not depend on what was drawn.
+        let sampled_drafts = match self.cfg.draft_rule {
+            DraftRule::Residual { scale } => {
+                let may = self.draft_records != 0 && in_graph && !greedy && self.screen && mtp_k > 0 && more_stops.is_empty() && q.req.constraint.is_none();
+                Some(q.req.sampling.temperature * scale).filter(|td| may && *td > 0.0 && td.is_finite())
+            }
+            DraftRule::Greedy => None,
+        };
+        ctl.draft_temperature = sampled_drafts.unwrap_or(0.0);
+        let sampled_drafts = sampled_drafts.is_some();
+        // The scores of sampled drafts depend on the drafts drawn before them: the K of such a request goes by how
+        // often its drafts were kept, never by what the next ones are.
+        if !fixed_k && mtp_k > 0 && !sampled_drafts {
             ctl.flags_in |= CTL_IN_DRAFT_CONFIDENCE;
         }
         // The host writes as many drafts as the engine allows, and the K of a request that names one: at
@@ -114,6 +129,7 @@ impl Runner {
             speculates: mtp_k > 0,
             drafting: Drafting::new(mtp_k, host_k, q.req.constraint.take()),
             masks: vec![],
+            coupled: Coupled::default(),
             stepped: 0,
             lease: None,
             slot: 0,
@@ -239,6 +255,14 @@ impl Runner {
         a.view = self.pool.slot_view(&lease);
         a.ctl.slot_id = lease.slot;
         a.ctl.slot_of_row = [lease.slot; 8];
+        if a.ctl.draft_temperature > 0.0 {
+            // The slot's draft records, with nothing in them of whoever had the slot before.
+            a.ctl.draft_records = self.draft_records + lease.slot as u64 * sampled_drafts::SLOT_BYTES;
+            a.ctl.draft_gen = 0;
+            for gen in 0..2 {
+                self.backend.write(a.ctl.draft_records + gen * sampled_drafts::GEN_BYTES as u64, &[0xFF; sampled_drafts::HEADER_BYTES])?;
+            }
+        }
         let restored = lease.restored_to;
         let l = prompt.len() as Position;
         self.next_token[lease.slot as usize] = prompt.get(restored as usize).copied();

@@ -196,7 +196,10 @@ typedef struct SpkStepCtl {                 /* 512 bytes */
   uint32_t slot_id;             /* 192  the slot this block drives; never implicitly 0 */
   uint32_t batch_index;         /* 196  entry in the batch view; 0 on the B = 1 fast path */
   const struct SpkBatchView* batch; /* 200  NULL = B = 1 fast path */
-  uint8_t  pad0[48];            /* 208 */
+  uint8_t  pad0[32];            /* 208 */
+  uint64_t draft_records;       /* 240  SpkDraftGen[2] of this slot, or 0: greedy drafts, K14's plain draw */
+  float    draft_temperature;   /* 248  the drafter's temperature for a sampled draft */
+  uint32_t draft_gen;           /* 252  which SpkDraftGen the window's drafts are in; the draft head moves it */
   uint32_t n_emit;              /* 256  1 + n_acc, truncated at a stop token */
   uint32_t n_acc;               /* 260 */
   uint32_t emit_ids[8];         /* 264 */
@@ -215,6 +218,32 @@ typedef struct SpkStepCtl {                 /* 512 bytes */
 static_assert(sizeof(SpkStepCtl) == 512 && alignof(SpkStepCtl) == 8, "step control block layout");
 static_assert(offsetof(SpkStepCtl, window_ids) == 24 && offsetof(SpkStepCtl, pad1) == 384 &&
               offsetof(SpkStepCtl, draft_confidence) == 484, "draft offsets");
+static_assert(offsetof(SpkStepCtl, draft_records) == 240 && offsetof(SpkStepCtl, draft_temperature) == 248 &&
+              offsetof(SpkStepCtl, draft_gen) == 252 && offsetof(SpkStepCtl, n_emit) == 256, "sampled-draft fields");
+#endif
+
+/* Sampled drafts (sparkplug-core `sampled_drafts`). The draft head, asked with SPK_HEAD_DRAW, draws the
+ * draft of an entry whose control block names records, and leaves here what it drew and from which
+ * distribution; K14, asked with SPK_SV_COUPLED, samples the row behind such a draft by the residual rule
+ * against it. A slot has two generations: draft 0 begins the one that is not current and makes it
+ * current, so the one a step began with outlives the drafts that step makes. */
+enum { SPK_DRAFT_SLOTS = 7,            /* drafts of a generation: window_ids[1..7] */
+       SPK_DRAFT_KEEP = 512,           /* most tokens of a draft's distribution: the draft screen's cap */
+       SPK_DRAFT_GEN_BYTES = 28800 };
+typedef struct SpkDraft {                   /* 4104 bytes */
+  uint32_t token;                           /* the draft */
+  uint32_t n;                               /* tokens of its distribution; 0: the head's best token, coupled to no row */
+  uint32_t ids[SPK_DRAFT_KEEP];             /* by logit descending, id ascending */
+  float    weights[SPK_DRAFT_KEEP];         /* K14's weight at the drafter's temperature, in single precision */
+} SpkDraft;
+typedef struct SpkDraftGen {                /* SPK_DRAFT_GEN_BYTES */
+  uint64_t position;                        /* ctl.position when the drafts were made: draft j is for position + 1 + j */
+  uint64_t reserved;
+  SpkDraft drafts[SPK_DRAFT_SLOTS];
+  uint8_t  pad[SPK_DRAFT_GEN_BYTES - 16 - SPK_DRAFT_SLOTS * 4104];
+} SpkDraftGen;
+#ifdef __cplusplus
+static_assert(sizeof(SpkDraft) == 4104 && sizeof(SpkDraftGen) == SPK_DRAFT_GEN_BYTES && offsetof(SpkDraftGen, drafts) == 16, "draft records");
 #endif
 
 /* A KV page (ADR-017 §4): 1 << SPK_KV_PAGE_SHIFT consecutive positions of a slot, in every KV layer. */
@@ -413,7 +442,8 @@ typedef struct SpkSmqaArgs {
   void* parts;  uint32_t parts_floats, entry_rows;
 } SpkSmqaArgs;
 
-enum { SPK_HEAD_SCREEN = 1, SPK_HEAD_RESCORE = 2, SPK_HEAD_FULL = 4, SPK_HEAD_ARGMAX = 8 };
+enum { SPK_HEAD_SCREEN = 1, SPK_HEAD_RESCORE = 2, SPK_HEAD_FULL = 4, SPK_HEAD_ARGMAX = 8,
+       SPK_HEAD_DRAW = 16 };   /* the draft screen: a sampled draft for the entries with draft records */
 typedef struct SpkHeadArgs {
   SpkWeight head;  SpkWeight q2_codes;  SpkWeight q2_params;  const uint32_t* shortlist;
   const void* x;  void* logits;  void* approx;
@@ -430,7 +460,8 @@ typedef struct SpkHeadArgs {
  * more than `cap`, when K14 draws from the logits (cand_ids == NULL) and cap != 0 — takes the
  * greedy token and sets SCREEN_OVERFLOW: the host samples that step. Drawing from the logits,
  * K14 clears SCREEN_OVERFLOW first; a screened head's overflow stands. */
-enum { SPK_SV_SAMPLE = 1, SPK_SV_VERIFY = 2 };
+enum { SPK_SV_SAMPLE = 1, SPK_SV_VERIFY = 2,
+       SPK_SV_COUPLED = 4 };   /* with SAMPLE over candidates: the residual rule for the rows behind sampled drafts */
 enum { SPK_SV_KEEP_MAX = 2048 };
 typedef struct SpkSampleArgs {
   SpkStepCtl* ctl;  const uint32_t* cand_ids;  const float* cand_logits;  const void* logits;

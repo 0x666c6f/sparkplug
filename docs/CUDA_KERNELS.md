@@ -190,8 +190,8 @@ Entry points: 1 + 1 + 3 + 3 + 2 + 3 + 2 + 4 + 1 + 2 + 2 + 1 + 3 + 2 = **30**.
 | K11 | `spk_k_dsa_index` | `k11_dsa.cu` | `k_dsa_dots`, `k_dsa_dots_rows`, `k_dsa_append`, `k_dsa_scan`, `k_dsa_select` |
 | K12 | `spk_k_smqa_attend` | `k11_dsa.cu` | `k_smqa_tc`, `k_smqa`, `k_smqa_merge` |
 | K13 | `spk_k_head_screen` | `k13_head.cu`, `k13_screen.cu`, `head_rescore.cuh` | full head: K03's and `k_head_post`; screen: `k_head_screen`, `k_head_screen_rows`, `k_head_collect`, `k_head_order`, `k_rescore_u4`, `k_rescore_mma` |
-| K13, draft head | `spk_m2_draft_head_screen` | `l1_draft_screen.cu`, `head_rescore.cuh` | `k_q2_screen`, `k_q2_select`, `k_pick`, and the rescore kernels |
-| K14 | `spk_k_sample_verify` | `k14_sample.cu` | `k_pick_parts`, `k_sample_verify`; `k_sample_weights` is there for a test |
+| K13, draft head | `spk_m2_draft_head_screen` | `l1_draft_screen.cu`, `head_rescore.cuh` | `k_q2_screen`, `k_q2_select`, `k_pick`, `k_pick_draw`, and the rescore kernels |
+| K14 | `spk_k_sample_verify` | `k14_sample.cu` | `k_pick_parts`, `k_sample_verify`, `k_sample_coupled`; `k_sample_weights` is there for a test |
 | EAGLE-3 | `spk_k_eagle3_tap`, `spk_k_eagle3_fuse` | `eagle3.cu` | `k_tap`; `k_fc_bf16`, `k_fc_group` ([ADR-013](ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §2) |
 | L2 | `spk_m2_mxfp4_w2_sparse` | `l2_sparse_w2.cu` | `k_w2_sparse`; the engine's step does not use it ([M2_STEPGRAPH_NOTES.md](M2_STEPGRAPH_NOTES.md)) |
 | Graph glue | `spk_sg_begin`, `spk_sg_end` | `step_graph_ffi.cu` | `k_sg_begin`, `k_sg_end`; nor these ([ARCHITECTURE.md](ARCHITECTURE.md) §5.3) |
@@ -1158,6 +1158,17 @@ has `SPK_CTL_IN_DRAFT_CONFIDENCE`, `k_pick` also stores the probability of the d
 of the entry's control block; 0 if the row has no candidate or a logit that is not finite. The engine asks for it
 where it picks the number of drafts itself (§1.4). The whole draft head (`--no-draft-screen`) gives none.
 
+**As built (sampled drafts, `--draft-rule residual`).** With `SPK_HEAD_DRAW` in `ops` and a draft index, the
+launcher starts `k_pick_draw` in the place of `k_pick`: the same grid, a block a row, the same arguments. An entry
+whose control block has no `draft_records` or a `draft_temperature` of 0 gets exactly what `k_pick` gives it. For
+the others the block weighs the candidates at the drafter's temperature (`exp64`, as K14 does), keeps those of
+`min_p`, ranks them by (logit descending, id ascending), draws the draft with the variate of its position and the
+stream `SPK_STREAM_DRAFT`, and writes the token, the kept ids and their single-precision weights to the entry's
+record: `SpkDraft`, 4,104 bytes, seven to a generation (`SpkDraftGen`). Draft 1 writes the generation that the
+step did not begin with, stamps it with the position after the commit and flips `ctl->draft_gen`: a host that
+samples the step again still finds the drafts it began with. A program without the option launches `k_pick`, the
+kernel it launched before; nothing in a captured graph changes for it.
+
 ### K14 `sample_verify`
 
 **`sample_rows`** — one token per row of the window, from the candidates (screen mode) or by argmax
@@ -1223,6 +1234,20 @@ What makes that exact, not approximately equal to the host sampler ([M2_NOTES.md
   with `logit/T − best/T < −8` weigh less than `e^-8 < 0.005 ≤ min_p` and are not weighed.
 - *One order of summation.* One thread adds the kept weights front to back in double precision for
   `top_k`, `top_p` and the inverse-CDF draw, as `sampler::draw` does.
+
+**As built (sampled drafts, `--draft-rule residual`).** With `SPK_SV_COUPLED` beside `SPK_SV_SAMPLE`, over
+candidates, the launcher starts `k_sample_coupled` in the place of `k_sample_verify`. It ranks and truncates a row
+as `k_sample_verify` does: the same steps, as functions of its own, so that `k_sample_verify` is compiled to the
+instructions it had. A row behind a sampled draft is then drawn against the draft's
+record: with `r` the row's kept distribution and `q` the record's weights over their sum, both in double precision
+and summed front to back, the draft `d` stays if `r_d ≥ q_d` or `u_a < r_d ÷ q_d`; otherwise the token is the
+inverse-CDF draw with `u_r` over `max(r − q, 0)`. `u_a` and `u_r` are the variates of the position in the streams
+`SPK_STREAM_ACCEPT` and `SPK_STREAM_RESIDUAL`. A row has a sampled draft if the temperature is above 0, the record
+is stamped with the step's position, the row is under `k_drafts`, the drafts up to it are the tokens of
+`window_ids`, and its record lists a token; every other row is drawn as before. `tests/sample.rs` holds the
+kernel against `sampled_drafts::coupled_bounded` of the reference bit for bit, and `tests/m2_l1.rs` the draw of
+`k_pick_draw` against `sampled_drafts::draw_draft` over the backend's own candidates. The verification and the
+commit are unchanged: a draft is accepted where the row's token equals it.
 
 Limits, the same on the reference backend so that the shadow backend compares `sampled` and the control
 block byte for byte: K14 draws at `0 < T ≤ 1` with `0.005 ≤ min_p ≤ 1` (anything else it is asked to

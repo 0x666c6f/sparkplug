@@ -11,8 +11,9 @@
 //! the entries beside this one go on.
 use super::common::{invalid, read_ctl, write_ctl};
 use super::Mem;
-use crate::backend::{SpkSampleArgs, CTL_NUMERIC_FAULT, CTL_SCREEN_OVERFLOW, SPK_SV_KEEP_MAX, SPK_SV_SAMPLE, SPK_SV_VERIFY};
+use crate::backend::{SpkSampleArgs, CTL_NUMERIC_FAULT, CTL_SCREEN_OVERFLOW, SPK_SV_COUPLED, SPK_SV_KEEP_MAX, SPK_SV_SAMPLE, SPK_SV_VERIFY};
 use crate::error::BackendError;
+use crate::sampled_drafts::{coupled_bounded, Records};
 use crate::sampler::{sample_bounded, verify_commit, SCREEN_MIN_P};
 use crate::tree::{verify_commit_tree, SpkTreeWindow};
 
@@ -36,6 +37,12 @@ pub(super) fn sample_verify_rows(m: &mut Mem, a: &SpkSampleArgs, tree: Option<&S
             ctl.flags_out &= !CTL_SCREEN_OVERFLOW;
         }
         let keep_max = if a.cand_ids == 0 && a.cap != 0 { a.cap.min(SPK_SV_KEEP_MAX) } else { SPK_SV_KEEP_MAX };
+        // The drafts of the window that were sampled, and what from (`sampled_drafts`).
+        let coupled = a.ops & SPK_SV_COUPLED != 0 && a.cand_ids != 0 && tree.is_none();
+        let records = match Records::current(&ctl).filter(|_| coupled) {
+            Some(at) => Some(Records::read(at, ctl.k_drafts as usize, |at, out| m.read_into(at, out))?),
+            None => None,
+        };
         let mut out = vec![];
         for r in 0..rows {
             let cands: Vec<(u32, f32)> = if a.cand_ids != 0 {
@@ -55,7 +62,10 @@ pub(super) fn sample_verify_rows(m: &mut Mem, a: &SpkSampleArgs, tree: Option<&S
             }
             let depth = tree.map_or(r as u64, |t| t.depth[r] as u64);
             let at = ctl.position + depth + 1;
-            let (token, fits) = sample_bounded(cands.iter().copied(), &ctl, at, keep_max);
+            let (token, fits) = match records.as_ref().and_then(|rec| rec.vouched(&ctl, r)) {
+                Some(draft) => coupled_bounded(cands.iter().copied(), &ctl, at, keep_max, draft),
+                None => sample_bounded(cands.iter().copied(), &ctl, at, keep_max),
+            };
             if !fits {
                 ctl.flags_out |= CTL_SCREEN_OVERFLOW;
             }

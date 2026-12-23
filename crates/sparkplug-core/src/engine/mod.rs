@@ -33,6 +33,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub use crate::constraint::Constraint;
+pub use crate::sampled_drafts::DraftRule;
 pub use batch::{drafts_for_batch, drafts_for_rows, DEFAULT_MAX_CONCURRENCY, DEFAULT_STEP_BATCH, MAX_CONCURRENCY, MAX_STEP_BATCH};
 pub use costs::{CostLine, HostCosts, ShapeCosts, StepCosts, TimedStep};
 pub use dictation::Dictation;
@@ -146,6 +147,10 @@ pub struct EngineConfig {
     pub full_k_batch: u32,
     /// Windows of drafts the host writes.
     pub host_drafts: HostDraftConfig,
+    /// How MTP drafts are made and verified (`--draft-rule`; greedy). `Residual` changes which tokens a
+    /// seed gives at a temperature above 0, not their distribution; it applies to the requests K14
+    /// samples from the screens' candidates without a constraint, in an engine without a host drafter.
+    pub draft_rule: DraftRule,
     /// Requests that may wait while every slot is in use; `submit` refuses the next.
     pub queue_capacity: usize,
     /// Rows per prefill pass, 1 ..= 8,192.
@@ -199,6 +204,7 @@ impl Default for EngineConfig {
             k_policy: KPolicy::default(),
             full_k_batch: SPK_FULL_K_ENTRIES,
             host_drafts: HostDraftConfig::default(),
+            draft_rule: DraftRule::Greedy,
             queue_capacity: 8,
             max_prefill_rows: DEFAULT_PREFILL_CHUNK_ROWS,
             interleaved_prefill_rows: DEFAULT_INTERLEAVED_PREFILL_ROWS,

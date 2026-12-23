@@ -354,6 +354,142 @@ fn a_nan_row_alone_on_the_integer_path() {
     assert_eq!(check(&c).candidates, vec![0]);
 }
 
+/// What the entries of a draft-head call with SPK_HEAD_DRAW asked for: a control block each, with
+/// its records where it has any.
+struct Drawn {
+    ctls: Vec<SpkStepCtl>,
+    /// Per entry, the two generations of its records.
+    records: Vec<Vec<u8>>,
+    ids: Vec<Vec<u32>>,
+    logits: Vec<Vec<f32>>,
+}
+
+/// Runs the draft head for drafts `0 .. drafts` of `c.rows` entries, as the step program does (one
+/// row an entry, the draft into `window_ids[1 + j]` of its control block), and checks after every
+/// draft what `sampled_drafts` defines, over the candidates the backend itself rescored: the token
+/// is the draw of the draft's stream over what `min_p` keeps at the drafter's temperature, the
+/// record holds the token and that distribution bit for bit, draft 0 begins the other generation
+/// and leaves the one the step began with alone, and an entry without records gets the best token.
+///
+/// `by_entry`: one call an entry, which is how a CPU backend takes a call for several
+/// (`KernelCall::split_entries`); the device takes them in one.
+fn check_drawn<B: M2Backend>(b: &mut B, c: &Case, drafts: usize, td: f32, min_p: f32, by_entry: bool) -> Drawn {
+    use sparkplug_core::sampled_drafts::{draft_dist, draw_draft, Draft, Records, DRAFT_BYTES, GEN_BYTES, HEADER_BYTES, SLOT_BYTES};
+    let h = host(c);
+    let (entries, cap) = (c.rows as usize, c.cap as usize);
+    let stride = SpkStepCtl::BYTES as u64;
+    let mut a = place(b, &h, c);
+    let records = put(b, &vec![0xFFu8; entries * SLOT_BYTES as usize]);
+    // The last entry has no records, the first asks for the confidence too, the second starts in generation 1.
+    let before: Vec<SpkStepCtl> = (0..entries)
+        .map(|e| SpkStepCtl {
+            request_seed: 0x9E37_79B9_7F4A_7C15 ^ (c.seed + e as u64),
+            position: 1_000 + 77 * e as u64,
+            min_p,
+            temperature: 1.0,
+            draft_temperature: td,
+            draft_records: if e + 1 == entries && entries > 1 { 0 } else { records + e as u64 * SLOT_BYTES },
+            draft_gen: (e == 1) as u32,
+            flags_in: if e == 0 { CTL_IN_DRAFT_CONFIDENCE } else { 0 },
+            cand_count: [7; 8],
+            ..Default::default()
+        })
+        .collect();
+    let ctls = put(b, &before.iter().flat_map(|c| c.to_bytes()).collect::<Vec<u8>>());
+    let mut out = Drawn { ctls: vec![], records: vec![], ids: vec![], logits: vec![] };
+    for j in 0..drafts {
+        (a.ctl, a.entry_rows, a.argmax_stride, a.draft_index) = (0, 1, stride as u32, 1 + j as u32);
+        a.argmax_out = ctls + SpkStepCtl::window_id_offset(1 + j);
+        a.ops = SPK_HEAD_SCREEN | SPK_HEAD_RESCORE | SPK_HEAD_ARGMAX | SPK_HEAD_DRAW;
+        a.reserved = SPK_M2_HEAD_DRAFT;
+        let calls = if by_entry { KernelCall::HeadScreen(&a).split_entries().unwrap().unwrap() } else { vec![OwnedCall::HeadScreen(a)] };
+        for call in calls {
+            let OwnedCall::HeadScreen(one) = call else { unreachable!() };
+            b.launch_m2(&M2Call::DraftHeadScreen(one)).unwrap();
+        }
+        let ids = u32s(&read(b, a.cand_ids, entries * cap * 4));
+        let logits = f32s(&read(b, a.cand_logits, entries * cap * 4));
+        for e in 0..entries {
+            let what = format!("[{} x {}], entry {e}, draft {j}", c.v, c.d);
+            let ctl = SpkStepCtl::from_bytes(&read(b, ctls + e as u64 * stride, stride as usize));
+            let n = ids[e * cap..(e + 1) * cap].iter().position(|&i| i == SPK_NO_DRAFT).unwrap_or(cap);
+            let map = |id: u32| if c.shortlist { 1000 + 3 * id } else { id };
+            let cands: Vec<(u32, f32)> = (0..n).map(|i| (map(ids[e * cap + i]), logits[e * cap + i])).collect();
+            let exact: Vec<f32> = cands.iter().map(|c| c.1).collect();
+            let best = if n == 0 { SPK_NO_DRAFT } else { cands[pick(&exact)].0 };
+            if before[e].draft_records == 0 {
+                assert_eq!(ctl.window_ids[1 + j], best, "{what}: without records, the best token");
+                assert_eq!(ctl.draft_gen, before[e].draft_gen, "{what}: the generation of an entry without records");
+                continue;
+            }
+            let dist = if n > 0 && exact.iter().all(|l| l.is_finite()) { draft_dist(cands.iter().copied(), td, min_p) } else { vec![] };
+            let token = if dist.is_empty() { best } else { draw_draft(&dist, ctl.request_seed, ctl.position + 1 + j as u64) };
+            assert_eq!(ctl.window_ids[1 + j], token, "{what}: the draft ({} candidates, {} kept)", n, dist.len());
+            let gen = (before[e].draft_gen ^ 1) as u64;
+            assert_eq!(ctl.draft_gen as u64, gen, "{what}: draft 0 moved to the other generation, once");
+            let at = before[e].draft_records + gen * GEN_BYTES as u64;
+            let header = read(b, at, HEADER_BYTES);
+            assert_eq!(header[..8], ctl.position.to_le_bytes(), "{what}: the position the drafts were made at");
+            let record = read(b, at + (HEADER_BYTES + j * DRAFT_BYTES) as u64, DRAFT_BYTES);
+            let want = Records::draft_bytes(&Draft { token, dist: dist.clone() });
+            let filled = 8 + 4 * dist.len();
+            assert_eq!(record[..filled], want[..filled], "{what}: the token, the count and the ids");
+            assert_eq!(record[8 + 4 * 512..8 + 4 * (512 + dist.len())], want[8 + 4 * 512..8 + 4 * (512 + dist.len())], "{what}: the weights");
+            // The later drafts of the generation hold nothing until they are made.
+            for later in j + 1..7 {
+                assert_eq!(u32s(&read(b, at + (HEADER_BYTES + later * DRAFT_BYTES + 4) as u64, 4)), [0], "{what}: draft {later} is empty");
+            }
+            let other = before[e].draft_records + (gen ^ 1) * GEN_BYTES as u64;
+            assert!(read(b, other, GEN_BYTES).iter().all(|&x| x == 0xFF), "{what}: the generation the step began with was written");
+            if e == 0 {
+                assert!(n == 0 || ctl.draft_confidence[j] > 0.0, "{what}: the confidence");
+            } else {
+                assert_eq!(ctl.draft_confidence, [0.0; 7], "{what}: no confidence was asked for");
+            }
+            assert_eq!(ctl.cand_count, [7; 8], "{what}: the trunk's candidate counts");
+        }
+        if j + 1 == drafts {
+            out.ids = (0..entries).map(|e| ids[e * cap..(e + 1) * cap].to_vec()).collect();
+            out.logits = (0..entries).map(|e| logits[e * cap..(e + 1) * cap].to_vec()).collect();
+        }
+    }
+    out.ctls = (0..entries).map(|e| SpkStepCtl::from_bytes(&read(b, ctls + e as u64 * stride, stride as usize))).collect();
+    out.records = (0..entries).map(|e| read(b, records + e as u64 * SLOT_BYTES, SLOT_BYTES as usize)).collect();
+    out
+}
+
+/// SPK_HEAD_DRAW on the device and on the CPU: each draws what `sampled_drafts` defines over its
+/// own candidates (`check_drawn`). Their exact logits differ in the last places (K13's gate), so
+/// the tokens are compared only through that definition. Over the cases, drafts other than the
+/// best token are drawn: the rule is at work.
+#[test]
+fn a_sampled_draft_is_the_cpu_draw_over_the_candidates_of_the_backend() {
+    let mut dev = CudaBackend::new().unwrap();
+    let mut cpu = RefM2::new();
+    let cases = [
+        (Case::new(1024, 1024, 4, 64, 2.0, 41), 0.8, 0.005),
+        (Case::new(2048, 512, 2, 512, 3.0, 42), 1.0, 0.005),
+        (Case::new(2048, 512, 3, 512, 3.0, 43), 0.48, 0.02),
+        (Case { shortlist: false, ..Case::new(1024, 576, 4, 64, 2.0, 44) }, 0.8, 0.005),
+        (Case::new(512, 512, 2, 8, 100.0, 45), 0.25, 0.3),
+        (Case { nan_row: Some(1), zero_row: Some(2), ..Case::new(256, 512, 4, 16, 2.0, 46) }, 0.8, 0.005),
+        (Case::new(512, 1024, 1, 64, 2.0, 47), 0.8, 1.0),
+    ];
+    let mut not_the_best = 0;
+    for (c, td, min_p) in cases {
+        let got = check_drawn(&mut dev, &c, 3, td, min_p, false);
+        check_drawn(&mut cpu, &c, 3, td, min_p, true);
+        for (e, ctl) in got.ctls.iter().enumerate() {
+            let n = got.ids[e].iter().position(|&i| i == SPK_NO_DRAFT).unwrap_or(c.cap as usize);
+            if ctl.draft_records != 0 && n > 0 {
+                let map = |id: u32| if c.shortlist { 1000 + 3 * id } else { id };
+                not_the_best += (ctl.window_ids[3] != map(got.ids[e][pick(&got.logits[e][..n])])) as u32;
+            }
+        }
+    }
+    assert!(not_the_best >= 3, "{not_the_best} drafts were not the best token");
+}
+
 /// A random INT4G32_T16 head straight from bytes (random codes, zero points and positive BF16
 /// scales): the draft head's shape without the quantizer's cost.
 fn random_head_bytes(rng: &mut Rng, v: usize, d: usize) -> Vec<u8> {

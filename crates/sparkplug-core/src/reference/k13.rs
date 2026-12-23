@@ -6,6 +6,7 @@ use crate::backend::*;
 use crate::error::BackendError;
 use crate::layouts::{int4_decode, int4_stride, q2_decode, GroupMatrix};
 use crate::numerics::round_f16;
+use crate::sampled_drafts::{draft_dist, draw_draft, store_draft, Draft};
 use crate::weights::TensorFormat;
 
 pub fn head(m: &mut Mem, a: &SpkHeadArgs) -> Result<(), BackendError> {
@@ -234,10 +235,8 @@ pub fn draft_screen(m: &mut Mem, a: &SpkHeadArgs) -> Result<(), BackendError> {
         let exact: Vec<f32> = ids.iter().map(|&i| exact_logit(&w, i as usize, &x)).collect();
         fault |= ids.is_empty() || exact.iter().any(|l| !l.is_finite());
         let best = (!ids.is_empty()).then(|| pick(&exact));
-        let token = best.map_or(SPK_NO_DRAFT, |i| {
-            let id = ids[i];
-            shortlist.as_ref().map_or(id, |s| s[id as usize])
-        });
+        let through = |id: u32| shortlist.as_ref().map_or(id, |s| s[id as usize]);
+        let mut token = best.map_or(SPK_NO_DRAFT, |i| through(ids[i]));
         if let Some((addr, j)) = output {
             let mut ctl = read_ctl(m, addr)?;
             if ctl.flags_in & CTL_IN_DRAFT_CONFIDENCE != 0 {
@@ -245,6 +244,21 @@ pub fn draft_screen(m: &mut Mem, a: &SpkHeadArgs) -> Result<(), BackendError> {
                     let sum: f32 = exact.iter().map(|x| (x - exact[i]).exp()).sum();
                     sum.recip()
                 });
+                write_ctl(m, addr, &ctl)?;
+            }
+        }
+        if let Some((addr, j)) = output.filter(|_| a.ops & SPK_HEAD_DRAW != 0) {
+            let mut ctl = read_ctl(m, addr)?;
+            if ctl.draft_records != 0 && ctl.draft_temperature > 0.0 {
+                // A sampled draft (`sampled_drafts`), with what it was drawn from; of a row without numbers,
+                // the best token as before, which no row is coupled to.
+                let cands: Vec<(u32, f32)> = ids.iter().zip(&exact).map(|(&id, &l)| (through(id), l)).collect();
+                let sound = best.is_some() && exact.iter().all(|l| l.is_finite());
+                let dist = if sound { draft_dist(cands.into_iter(), ctl.draft_temperature, ctl.min_p) } else { vec![] };
+                if !dist.is_empty() {
+                    token = draw_draft(&dist, ctl.request_seed, ctl.position + 1 + j as u64);
+                }
+                store_draft(&mut ctl, j, &Draft { token, dist }, |at, bytes| m.write(at, bytes))?;
                 write_ctl(m, addr, &ctl)?;
             }
         }

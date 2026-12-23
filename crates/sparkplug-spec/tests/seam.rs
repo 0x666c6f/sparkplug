@@ -5,6 +5,8 @@
 //! - a weight is the one K14 computes: `exp64` and `weight`, bit for bit;
 //! - a row is sampled as `sample_rows` samples it, bit for bit;
 //! - a chain is committed as `verify_commit` commits it, field by field of the step control block;
+//! - a chain of sampled drafts under the rejection rule emits the tokens of the engine's residual
+//!   rule (`sampled_drafts`), and the drafts are drawn as the engine's draft head draws them;
 //! - a draft tree is described by the record the engine's tree launches read, byte for byte, and
 //!   committed as `verify_commit_tree` commits it;
 //! - routes are selected as K05 selects them and grouped into the same `Groups` bytes, by the
@@ -18,6 +20,7 @@ use sparkplug_core::backend::{
 };
 use sparkplug_core::geometry::{index_key_bytes, kv_row_bytes, GdpGeom, GroupsLayout};
 use sparkplug_core::reference::ReferenceBackend;
+use sparkplug_core::sampled_drafts::{coupled_bounded, draft_dist, draw_draft, Draft};
 use sparkplug_core::sampler::{sample_candidates, sample_logits, verify_commit};
 use sparkplug_core::speculation::WindowShape;
 use sparkplug_core::telemetry::{Mode, StepShapeWord, Telemetry};
@@ -27,7 +30,7 @@ use sparkplug_spec::coroute::{CoRoutePolicy, CoRouter, ExpertFormat, RouterConfi
 use sparkplug_spec::projection::{Head, StepModel, NEMOCHONK};
 use sparkplug_spec::rng::{exp64, uniform_at, weight, SplitMix64};
 use sparkplug_spec::tree::{self, DraftTree, SPK_TREE_WINDOW_BYTES};
-use sparkplug_spec::verify::{DenseRows, Row, Rule, SamplingParams, StepState, Verifier, VerifyInput};
+use sparkplug_spec::verify::{sample_children, DenseRows, DraftDists, Row, Rule, SamplingParams, StepState, Verifier, VerifyInput};
 use sparkplug_spec::{TokenId, MAX_ROWS};
 
 #[test]
@@ -255,6 +258,95 @@ fn a_chain_is_committed_as_verify_commit_commits_it() {
         multi += (n > 2) as u32;
     }
     assert!(stops > 1_000 && multi > 3_000, "{stops} stops, {multi} steps of three tokens or more");
+}
+
+/// What a chain of sampled drafts declares to the rejection rule: the distribution each draft was
+/// drawn from, and no deterministic child.
+struct Drawn(Vec<(Vec<TokenId>, Vec<f32>)>);
+
+impl DraftDists for Drawn {
+    fn dist(&self, row: usize) -> Option<(&[TokenId], &[f32])> {
+        self.0.get(row).map(|d| (&d.0[..], &d.1[..]))
+    }
+}
+
+/// `--draft-rule residual` is `Rule::Residual` on a chain with one drawn child a row, variate for
+/// variate: the draft head's draw is `sample_children`'s, and the tokens K14 samples behind the
+/// drafts (`coupled_bounded`), committed by equality, are the tokens the verifier emits: the same
+/// accept test, the same residual, the same draw from it. The drafter's rows are the trunk's with
+/// noise, at a temperature of their own, so that drafts are kept, refused and replaced.
+#[test]
+fn a_chain_of_sampled_drafts_is_verified_as_the_engine_samples_it() {
+    const VOCAB: usize = 24;
+    let mut rng = SplitMix64(58);
+    let mut v = Verifier::new(VOCAB);
+    let (mut kept, mut refused, mut whole) = (0u32, 0u32, 0u32);
+    for trial in 0..20_000u64 {
+        // What K14 draws at: a temperature in (0, 1] and min_p from 0.005.
+        let p = SamplingParams { temperature: [0.3, 0.6, 1.0][rng.below(3) as usize], min_p: [0.005, 0.02, 0.1][rng.below(3) as usize], ..params(&mut rng) };
+        let k = 1 + rng.below(3) as usize;
+        let position = rng.next_u64() >> 24;
+        let spread = [0.7, 2.0, 5.0][rng.below(3) as usize];
+        let data: Vec<f32> = (0..(k + 1) * VOCAB).map(|_| ((rng.normal() * spread * 8.0).round() / 8.0) as f32).collect();
+        let ctl =
+            SpkStepCtl { request_seed: p.seed, position, temperature: p.temperature, min_p: p.min_p, top_k: p.top_k, top_p: p.top_p, ..SpkStepCtl::default() };
+        let td = p.temperature * [0.8, 1.0, 0.5][rng.below(3) as usize];
+        // The drafts, each drawn from the drafter's row behind the drafts before it.
+        let noise = [0.0, 0.5, 2.0][rng.below(3) as usize];
+        let mut drafts: Vec<Draft> = vec![];
+        for r in 0..k {
+            let row = &data[r * VOCAB..(r + 1) * VOCAB];
+            let mut cands: Vec<(TokenId, f32)> = vec![];
+            for (i, &l) in row.iter().enumerate() {
+                // A token the drafter does not have, now and then.
+                if rng.below(9) > 0 {
+                    cands.push((i as TokenId, l + (noise * rng.normal()) as f32));
+                }
+            }
+            if cands.is_empty() {
+                cands.push((0, row[0]));
+            }
+            let dist = draft_dist(cands.into_iter(), td, p.min_p);
+            let at = position + 1 + r as u64;
+            let token = draw_draft(&dist, p.seed, at);
+            let (ids, weights): (Vec<TokenId>, Vec<f32>) = dist.iter().copied().unzip();
+            let mut theirs = [0; 1];
+            assert_eq!(sample_children(&ids, &weights, &[], p.seed, at, &mut theirs), 1, "trial {trial}");
+            assert_eq!(theirs[0], token, "trial {trial}, draft {r}: the draw of the draft");
+            drafts.push(Draft { token, dist });
+        }
+        // The engine: K14 samples every row behind its draft, the last one plainly, and commits by equality.
+        let mut mine = vec![];
+        for r in 0..=k {
+            let row = data[r * VOCAB..(r + 1) * VOCAB].iter().enumerate().map(|(i, &l)| (i as TokenId, l));
+            let at = position + 1 + r as u64;
+            let token = match drafts.get(r) {
+                Some(draft) => coupled_bounded(row, &ctl, at, 2048, draft).0,
+                None => sample_logits(&data[r * VOCAB..(r + 1) * VOCAB], p.temperature, p.top_k, p.top_p, p.min_p, p.seed, at).token,
+            };
+            mine.push(token);
+            if drafts.get(r).is_none_or(|d| d.token != token) {
+                break;
+            }
+        }
+        let drawn: Vec<TokenId> = drafts.iter().map(|d| d.token).collect();
+        let tree = DraftTree::chain(99, &drawn).unwrap();
+        let declared = Drawn(drafts.iter().map(|d| d.dist.iter().copied().unzip()).collect());
+        let input = VerifyInput {
+            params: p,
+            rule: Rule::Residual(&declared),
+            stop_ids: &[],
+            max_emit: 8,
+            live: u64::MAX,
+            state: StepState { position, ring_base: 0, ring_entries: 8, checkpoint_grid: 64 },
+        };
+        let out = v.verify(&tree, &DenseRows { data: &data, vocab: VOCAB }, &input).unwrap();
+        assert_eq!(out.emitted(), &mine[..], "trial {trial}: {p:?}, drafter at {td}, drafts {drawn:?}");
+        kept += out.accepted() as u32;
+        refused += (out.accepted() < k) as u32;
+        whole += (out.accepted() == k) as u32;
+    }
+    assert!(kept > 10_000 && refused > 5_000 && whole > 2_000, "{kept} drafts kept, {refused} windows cut, {whole} kept whole");
 }
 
 /// A random draft tree over few tokens, so that a walk goes deep and siblings compete.

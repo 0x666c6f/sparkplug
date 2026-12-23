@@ -44,7 +44,7 @@ fn main() {
     use sparkplug_core::backend as b;
     use sparkplug_core::weights::TensorFormat as f;
     use std::mem::offset_of;
-    let constants: [(&str, i64); 73] = [
+    let constants: [(&str, i64); 78] = [
         ("SPK_ABI_VERSION", b::SPK_ABI_VERSION as i64),
         ("SPK_OK", b::SPK_OK as i64),
         ("SPK_E_CUDA", b::SPK_E_CUDA as i64),
@@ -94,8 +94,13 @@ fn main() {
         ("SPK_HEAD_RESCORE", b::SPK_HEAD_RESCORE as i64),
         ("SPK_HEAD_FULL", b::SPK_HEAD_FULL as i64),
         ("SPK_HEAD_ARGMAX", b::SPK_HEAD_ARGMAX as i64),
+        ("SPK_HEAD_DRAW", b::SPK_HEAD_DRAW as i64),
         ("SPK_SV_SAMPLE", b::SPK_SV_SAMPLE as i64),
         ("SPK_SV_VERIFY", b::SPK_SV_VERIFY as i64),
+        ("SPK_SV_COUPLED", b::SPK_SV_COUPLED as i64),
+        ("SPK_DRAFT_SLOTS", sparkplug_core::sampled_drafts::DRAFTS as i64),
+        ("SPK_DRAFT_KEEP", sparkplug_core::sampled_drafts::KEEP as i64),
+        ("SPK_DRAFT_GEN_BYTES", sparkplug_core::sampled_drafts::GEN_BYTES as i64),
         ("SPK_SV_KEEP_MAX", b::SPK_SV_KEEP_MAX as i64),
         ("SPK_CTL_IN_DRAFT_CONFIDENCE", b::CTL_IN_DRAFT_CONFIDENCE as i64),
         ("SPK_CTL_SCREEN_OVERFLOW", b::CTL_SCREEN_OVERFLOW as i64),

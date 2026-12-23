@@ -42,9 +42,10 @@ use super::*;
 use crate::arch::{
     BoundArch, ControlAddrs, Drafter, HeadMode, Limits, PackedScales, ProgramOutputs, ScratchMap, StepPart, StepShape, WindowLimits, FP8_SCRATCH,
 };
-use crate::backend::{Backend, GraphCapture, GraphId, MemClass, SpkSlotView, SpkStepCtl, CTL_NUMERIC_FAULT, CTL_SCREEN_OVERFLOW, CTL_STOP_HIT};
+use crate::backend::{Backend, Dev, GraphCapture, GraphId, MemClass, SpkSlotView, SpkStepCtl, CTL_NUMERIC_FAULT, CTL_SCREEN_OVERFLOW, CTL_STOP_HIT};
 use crate::ids::{Position, SlotId, TokenId};
 use crate::profile::ResolvedProfile;
+use crate::sampled_drafts::{self, Coupled, Records};
 use crate::sampler::{verify_commit, Sampler, SamplerSite};
 use crate::speculation::{program_rows, Operands};
 use crate::state::{CheckpointKind, Outcome, SlotLease, StatePool};
@@ -101,6 +102,8 @@ pub(super) struct Runner {
     pub(super) drafters: Vec<Box<dyn HostDrafter>>,
     /// The Q2 screen serves the steps of eligible requests.
     pub(super) screen: bool,
+    /// The draft records of all slots, `sampled_drafts::SLOT_BYTES` each; 0: every request has greedy drafts.
+    pub(super) draft_records: Dev,
     /// Screened steps since the last audited one.
     pub(super) since_audit: u32,
     /// The step programs captured as graphs, by shape; `None` for a shape the backend could not
@@ -342,6 +345,8 @@ pub(super) struct Active {
     /// What its constraint allows at each row of the window that runs. Empty: nobody has asked
     /// ([`HostHead::ask`]).
     pub(super) masks: Vec<u64>,
+    /// The sampled drafts of the window that runs, where the host samples its rows.
+    pub(super) coupled: Coupled,
     /// The number of its last program (`Runner::programs`); of the next one when its prompt was read.
     pub(super) stepped: u64,
     pub(super) usage: Usage,
@@ -362,6 +367,7 @@ impl Active {
             constraint: &mut self.drafting.constraint,
             masks: &mut self.masks,
             emitted: &mut self.emitted,
+            coupled: &mut self.coupled,
         }
     }
     fn interrupted(&self, sh: &Shared) -> bool {
@@ -563,6 +569,17 @@ impl Runner {
                 bound.enable_prefill_fp8(cfg.prefill_fp8);
             }
         }
+        // Sampled drafts need both screens and K14's draw, and windows that only the MTP drafter writes: a
+        // host drafter's choice between its drafts and those depends on what was drawn.
+        let sampled = matches!(cfg.draft_rule, DraftRule::Residual { .. }) && screen && k_max > 0 && stochastic_in_graph && drafter.is_none();
+        let draft_records = if sampled && bound.enable_sampled_drafts() {
+            let bytes = held.slots as u64 * sampled_drafts::SLOT_BYTES;
+            let records = backend.alloc(bytes, MemClass::Scratch)?.dev;
+            backend.write(records, &vec![0xFF; bytes as usize])?;
+            records
+        } else {
+            0
+        };
         Ok(Runner {
             capacity,
             turns: Turns::default(),
@@ -595,6 +612,7 @@ impl Runner {
             host_k_max,
             drafters: drafter.filter(|_| host_k_max > 0).map_or(vec![], |new| (0..slots).map(|_| new()).collect()),
             screen,
+            draft_records,
             since_audit: 0,
             graphs: HashMap::new(),
             bytes: vec![],
@@ -706,6 +724,17 @@ impl Runner {
     /// Reads the full head's logits of `rows` rows from row `first` on into `self.head`.
     fn read_logits(&mut self, first: usize, rows: usize) -> Result<(), Stop> {
         Ok(self.head.read(self.backend.as_mut(), self.outputs.logits + (first * self.vocab * 4) as u64, rows)?)
+    }
+
+    /// The sampled drafts of the window that `pre` was the control block of when its step began, for the host's
+    /// samples of its rows: from the generation of the slot's records that the step began with, which the drafts
+    /// made since have left alone.
+    fn read_drafts(&mut self, a: &mut Active, pre: &SpkStepCtl) -> Result<(), Stop> {
+        a.coupled = match Records::current(pre).filter(|_| pre.k_drafts > 0) {
+            Some(at) => Coupled::of(&Records::read(at, pre.k_drafts as usize, |at, out| self.backend.read(at, out))?, pre),
+            None => Coupled::default(),
+        };
+        Ok(())
     }
 
     /// The tokens K14 sampled for the first `rows` rows.
@@ -947,7 +976,7 @@ impl Runner {
         let host = a.sampler.site() == SamplerSite::Host;
         let room = self.room_to_speculate(a.ctl.position);
         let first = a.emitted.is_empty() && a.q.req.prediction.is_empty();
-        let confidence = (!a.fixed_k).then_some(&a.ctl.draft_confidence);
+        let confidence = (!a.fixed_k && a.ctl.draft_records == 0).then_some(&a.ctl.draft_confidence);
         let (windows, next) = a.drafting.look_with_confidence(Self::tokens_left(a), room, first, confidence);
         let class = StepClass { host, screened: a.screened, speculates: a.speculates, room };
         StepEntry { id: a.q.id, class, windows, next, fixed: a.fixed_k, stepped: a.stepped }
@@ -975,6 +1004,7 @@ impl Runner {
             changed |= a.drafting.write(&mut a.ctl.window_ids, k as usize);
             // They were those of another window.
             a.masks.clear();
+            a.coupled.clear();
         }
         self.place(run.iter().map(|a| &**a), changed)?;
         let pre: Ctls = run.iter().map(|a| a.ctl).collect();
@@ -1170,6 +1200,9 @@ impl Runner {
         self.backend.sync()?;
         let mut ctls = self.ctls_after(n)?;
         self.read_logits(0, n * window)?;
+        for (a, pre) in run.iter_mut().zip(pre) {
+            self.read_drafts(a, pre)?;
+        }
         let drawn = self.head.draw(run, pre, &mut ctls, window);
         // Those of an entry whose logits are not numbers stay 0: the rest of the program takes them as it takes any others.
         let mut tokens = vec![0; n * window];
@@ -1244,6 +1277,7 @@ impl Runner {
                 if !self.head.sound(0, rows, &mut redo[b]) {
                     continue;
                 }
+                self.read_drafts(run[b], &pre[b])?;
                 let path = self.head.path(&ctls[b].emit_ids[..drawn], run[b], &pre[b]);
                 Self::take(sh, &path, &mut tokens[b * window..]);
                 dead_ends[b] = path.dead_end.then_some(path.tokens);
@@ -1285,6 +1319,7 @@ impl Runner {
         if !self.head.sound(0, n, ctl) {
             return Ok(false);
         }
+        self.read_drafts(a, pre)?;
         let disagrees = (0..n).any(|r| self.head.token(r, a, pre.position + 1 + r as Position) != ctl.emit_ids[r]);
         sh.tel.head_audit(disagrees);
         Ok(disagrees)

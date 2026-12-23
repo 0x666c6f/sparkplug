@@ -858,6 +858,7 @@ impl ModelArch for HybridArch {
             q2,
             screen: None,
             draft_screen: None,
+            sampled_drafts: false,
             dual: false,
             fp8: PrefillFp8::NONE,
             fp8_bytes: scratch.buffers.get(FP8_SCRATCH).map_or(0, |b| b.bytes),
@@ -1094,6 +1095,9 @@ struct BoundHybrid {
     screen: Option<Screen>,
     /// The draft head's screen (lever L1) as the engine enabled it.
     draft_screen: Option<Screen>,
+    /// The draft head draws for the entries that have draft records, and K14 samples the rows behind such
+    /// drafts by the residual rule (`sparkplug_core::sampled_drafts`).
+    sampled_drafts: bool,
     /// Dual stream (ADR-013 §3): a step's MoE blocks run their routed experts on the side lane, each
     /// if its lanes pass the gate ([`Self::two_lanes`]).
     dual: bool,
@@ -1755,6 +1759,8 @@ impl BoundHybrid {
     fn sample_verify(&self, sink: &mut dyn Backend, ops: u32, pass: Pass, candidates: bool) -> Result<(), ArchError> {
         let b = &self.bufs;
         let cap = self.screen.filter(|_| candidates).map_or(0, |s| s.cap);
+        // The rule is one of K14's sampling from the screen's candidates.
+        let ops = if self.sampled_drafts && candidates && ops & SPK_SV_SAMPLE != 0 { ops | SPK_SV_COUPLED } else { ops };
         let a = SpkSampleArgs {
             ctl: self.control.ctl,
             cand_ids: if candidates { b.cand_ids } else { 0 },
@@ -1935,6 +1941,9 @@ impl BoundHybrid {
             (a.q2_codes, a.q2_params, a.approx, a.cand_ids, a.cand_logits) = (codes, params, b.mtp_approx, b.mtp_cand_ids, b.mtp_cand_logits);
             (a.margin, a.cap) = (s.margin, s.cap);
             a.draft_index = 1 + u32::from(j);
+            if self.sampled_drafts {
+                a.ops |= SPK_HEAD_DRAW;
+            }
         }
         sink.launch(&KernelCall::HeadScreen(&a))?;
         Ok(())
@@ -2066,6 +2075,12 @@ impl BoundArch for BoundHybrid {
             self.screen = Some(Screen { margin, cap });
         }
         fits
+    }
+
+    fn enable_sampled_drafts(&mut self) -> bool {
+        // The draft is drawn from the draft screen's candidates, and K14 holds it against the LM head's.
+        self.sampled_drafts = self.mtp.is_some() && self.draft_screen.is_some() && self.screen.is_some();
+        self.sampled_drafts
     }
 
     fn enable_dual_stream(&mut self) -> bool {

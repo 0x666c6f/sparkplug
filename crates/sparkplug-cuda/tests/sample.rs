@@ -53,6 +53,8 @@ struct Case {
     cap: u32,
     ctl: SpkStepCtl,
     ops: u32,
+    /// The two generations of the slot's draft records (`sampled_drafts`), for SPK_SV_COUPLED.
+    records: Option<Vec<u8>>,
 }
 
 /// A control block as a launch left it; equal when every byte is.
@@ -82,6 +84,9 @@ fn launch<B: Backend>(b: &mut B, c: &Case) -> (Vec<u32>, Ctl) {
         cand_logits = put(b, &f32_bytes(lg), MemClass::Scratch);
         ctl.cand_count[..c.rows].copy_from_slice(counts);
     }
+    if let Some(records) = &c.records {
+        ctl.draft_records = put(b, records, MemClass::Scratch);
+    }
     let ctl_dev = put(b, &ctl.to_bytes(), MemClass::Control);
     let a = SpkSampleArgs {
         ctl: ctl_dev,
@@ -102,7 +107,9 @@ fn launch<B: Backend>(b: &mut B, c: &Case) -> (Vec<u32>, Ctl) {
     b.read(sampled, &mut s).unwrap();
     let mut cb = vec![0u8; SpkStepCtl::BYTES];
     b.read(ctl_dev, &mut cb).unwrap();
-    (s.chunks_exact(4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]])).collect(), Ctl(SpkStepCtl::from_bytes(&cb)))
+    // Where a backend put the records is its own business.
+    let after = SpkStepCtl { draft_records: 0, ..SpkStepCtl::from_bytes(&cb) };
+    (s.chunks_exact(4).map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]])).collect(), Ctl(after))
 }
 
 /// Logits of one of a few shapes: spread out, peaked, on a coarse grid (exact ties), or flat.
@@ -214,7 +221,16 @@ fn k14_draws_the_token_of_the_reference_from_full_logits() {
                 drawn += usize::from(kept > 1);
             }
         }
-        let c = Case { logits, vocab, rows, cands: None, cap: 0, ctl, ops: if case % 7 == 0 { SPK_SV_SAMPLE } else { SPK_SV_SAMPLE | SPK_SV_VERIFY } };
+        let c = Case {
+            logits,
+            vocab,
+            rows,
+            cands: None,
+            cap: 0,
+            ctl,
+            ops: if case % 7 == 0 { SPK_SV_SAMPLE } else { SPK_SV_SAMPLE | SPK_SV_VERIFY },
+            records: None,
+        };
         let want = launch(&mut ReferenceBackend::new(), &c);
         let got = launch(&mut dev, &c);
         assert_eq!(
@@ -263,7 +279,16 @@ fn k14_draws_the_token_of_the_reference_from_candidates() {
             }
         }
         let ctl = params(&mut rng, rows);
-        let c = Case { logits: vec![0.0; 4], vocab: vocab as usize, rows, cands: Some((ids, lg, counts)), cap, ctl, ops: SPK_SV_SAMPLE | SPK_SV_VERIFY };
+        let c = Case {
+            logits: vec![0.0; 4],
+            vocab: vocab as usize,
+            rows,
+            cands: Some((ids, lg, counts)),
+            cap,
+            ctl,
+            ops: SPK_SV_SAMPLE | SPK_SV_VERIFY,
+            records: None,
+        };
         let want = launch(&mut ReferenceBackend::new(), &c);
         let got = launch(&mut dev, &c);
         assert_eq!(got, want, "case {case}: rows {rows}, cap {cap}, T {}, min_p {}, top_k {}, top_p {}", ctl.temperature, ctl.min_p, ctl.top_k, ctl.top_p);
@@ -282,7 +307,7 @@ fn a_row_that_keeps_more_than_the_working_set_overflows_to_the_greedy_token() {
     for (i, v) in logits[vocab..].iter_mut().enumerate() {
         *v = if i == 4321 { 30.0 } else { 0.0 };
     }
-    let flat = Case { logits: logits.clone(), vocab, rows: 2, cands: None, cap: 0, ctl: base, ops: SPK_SV_SAMPLE | SPK_SV_VERIFY };
+    let flat = Case { logits: logits.clone(), vocab, rows: 2, cands: None, cap: 0, ctl: base, ops: SPK_SV_SAMPLE | SPK_SV_VERIFY, records: None };
     let want = launch(&mut ReferenceBackend::new(), &flat);
     let got = launch(&mut dev, &flat);
     assert_eq!(got, want);
@@ -293,7 +318,8 @@ fn a_row_that_keeps_more_than_the_working_set_overflows_to_the_greedy_token() {
     for (n, fits) in [(SPK_SV_KEEP_MAX as usize, true), (SPK_SV_KEEP_MAX as usize + 1, false)] {
         let mut lg = vec![-40.0f32; 3000];
         lg[..n].fill(2.0);
-        let c = Case { logits: lg, vocab: 3000, rows: 1, cands: None, cap: 0, ctl: SpkStepCtl { rows: 1, k_drafts: 0, ..base }, ops: SPK_SV_SAMPLE };
+        let c =
+            Case { logits: lg, vocab: 3000, rows: 1, cands: None, cap: 0, ctl: SpkStepCtl { rows: 1, k_drafts: 0, ..base }, ops: SPK_SV_SAMPLE, records: None };
         let want = launch(&mut ReferenceBackend::new(), &c);
         let got = launch(&mut dev, &c);
         assert_eq!(got, want, "{n} tokens kept");
@@ -306,7 +332,7 @@ fn a_row_that_keeps_more_than_the_working_set_overflows_to_the_greedy_token() {
     lg[..17].fill(0.5);
     let stale = SpkStepCtl { rows: 1, k_drafts: 0, flags_out: CTL_SCREEN_OVERFLOW, ..base };
     for (cap, fits) in [(16u32, false), (17, true), (0, true)] {
-        let c = Case { logits: lg.clone(), vocab: 64, rows: 1, cands: None, cap, ctl: stale, ops: SPK_SV_SAMPLE | SPK_SV_VERIFY };
+        let c = Case { logits: lg.clone(), vocab: 64, rows: 1, cands: None, cap, ctl: stale, ops: SPK_SV_SAMPLE | SPK_SV_VERIFY, records: None };
         let want = launch(&mut ReferenceBackend::new(), &c);
         let got = launch(&mut dev, &c);
         assert_eq!(got, want, "cap {cap}");
@@ -320,16 +346,125 @@ fn a_draw_k14_does_not_make_is_a_fault_not_a_different_token() {
     let logits = vec![0.0f32, 2.0, 1.0, 2.0];
     for (temperature, min_p) in [(1.5f32, 0.005f32), (0.6, 0.0), (0.6, 0.001), (-1.0, 0.005), (f32::NAN, 0.005), (0.6, 1.5)] {
         let ctl = SpkStepCtl { temperature, min_p, top_p: 1.0, rows: 1, k_drafts: 0, ..Default::default() };
-        let c = Case { logits: logits.clone(), vocab: 4, rows: 1, cands: None, cap: 0, ctl, ops: SPK_SV_SAMPLE | SPK_SV_VERIFY };
+        let c = Case { logits: logits.clone(), vocab: 4, rows: 1, cands: None, cap: 0, ctl, ops: SPK_SV_SAMPLE | SPK_SV_VERIFY, records: None };
         let (sampled, after) = launch(&mut dev, &c);
         assert_ne!(after.flags_out & CTL_NUMERIC_FAULT, 0, "T {temperature}, min_p {min_p}");
         assert_eq!(sampled, vec![1], "the greedy token stands in");
     }
     // The same parameters at temperature 0 are greedy and no fault.
     let ctl = SpkStepCtl { temperature: 0.0, min_p: 0.0, top_p: 1.0, rows: 1, k_drafts: 0, ..Default::default() };
-    let c = Case { logits, vocab: 4, rows: 1, cands: None, cap: 0, ctl, ops: SPK_SV_SAMPLE | SPK_SV_VERIFY };
+    let c = Case { logits, vocab: 4, rows: 1, cands: None, cap: 0, ctl, ops: SPK_SV_SAMPLE | SPK_SV_VERIFY, records: None };
     let (sampled, after) = launch(&mut dev, &c);
     assert_eq!((sampled, after.flags_out), (vec![1], 0));
+}
+
+/// The residual rule (SPK_SV_COUPLED): a row behind a sampled draft is `sampled_drafts::
+/// coupled_bounded` on the device, bit for bit the reference backend's — the accept test and its
+/// variate, the residual and its draw — and every other row is the plain draw: a window whose
+/// records are of another position, a draft that is not the one drawn, a record without a
+/// distribution or without its draft, a row behind a broken chain, temperature 0.
+///
+/// The drafts' distributions are the rows' own candidates with other logits and a temperature of
+/// their own, with tokens the row does not have and without some it has. Over the cases every
+/// branch is taken: drafts kept, residual draws, and plain draws.
+#[test]
+fn k14_samples_a_row_behind_a_sampled_draft_as_the_reference_does() {
+    use sparkplug_core::sampled_drafts::{draft_dist, draw_draft, Draft, Records, DRAFT_BYTES, GEN_BYTES, HEADER_BYTES, SLOT_BYTES};
+    let mut dev = CudaBackend::new().unwrap();
+    let mut rng = Rng(77);
+    let (mut kept_drafts, mut other_tokens, mut coupled_rows, mut plain_rows, mut changed) = (0u32, 0u32, 0u32, 0u32, 0u32);
+    for case in 0..400u32 {
+        let rows = 1 + (rng.next() % 8) as usize;
+        let cap = rng.pick(&[8u32, 64, 256, 512]);
+        let vocab = 50_000u32;
+        let (mut ids, mut lg, mut counts) = (vec![0u32; rows * cap as usize], vec![0f32; rows * cap as usize], vec![0u32; rows]);
+        let spread = rng.pick(&[0.7f32, 1.5, 3.0]);
+        for r in 0..rows {
+            let n = 1 + (rng.next() % cap as u64) as usize;
+            counts[r] = n as u32;
+            let mut id = rng.next() as u32 % 7;
+            let coarse = case % 5 == 0;
+            for i in 0..n {
+                ids[r * cap as usize + i] = id;
+                id += 1 + (rng.next() % (vocab as u64 / cap as u64)) as u32;
+                let v = rng.bell() * spread;
+                lg[r * cap as usize + i] = if coarse { (v * 2.0).round() * 0.5 } else { v };
+            }
+        }
+        let mut ctl = params(&mut rng, rows);
+        if case % 9 != 0 && ctl.temperature == 0.0 {
+            ctl.temperature = 1.0;
+        }
+        ctl.draft_temperature = ctl.temperature.max(0.05) * rng.pick(&[0.8f32, 1.0, 0.5]);
+        ctl.draft_gen = (rng.next() % 2) as u32;
+        // The records of the window: draft r is for the token of row r.
+        let mut records = vec![0xFFu8; SLOT_BYTES as usize];
+        let at = ctl.draft_gen as usize * GEN_BYTES;
+        records[at..at + HEADER_BYTES].fill(0);
+        let stale = case % 11 == 3;
+        records[at..at + 8].copy_from_slice(&(ctl.position + stale as u64).to_le_bytes());
+        for r in 0..rows - 1 {
+            let n = counts[r] as usize;
+            // The drafter's view of the row: its logits moved a little, some tokens gone, some new.
+            let noise = rng.pick(&[0.0f32, 0.3, 1.0]);
+            let mut cands: Vec<(u32, f32)> = vec![];
+            for i in 0..n {
+                if rng.next() % 8 != 0 {
+                    cands.push((ids[r * cap as usize + i], lg[r * cap as usize + i] + noise * rng.bell()));
+                }
+            }
+            for _ in 0..rng.next() % 3 {
+                cands.push((vocab + (rng.next() % 1000) as u32, rng.bell() * spread));
+            }
+            cands.truncate(512);
+            let dist = draft_dist(cands.iter().copied(), ctl.draft_temperature, ctl.min_p);
+            let mut draft = Draft { token: 9, dist };
+            if !draft.dist.is_empty() {
+                draft.token = draw_draft(&draft.dist, ctl.request_seed, ctl.position + 1 + r as u64);
+            }
+            match rng.next() % 16 {
+                // A record without its draft, and one without a distribution.
+                0 => draft.token = vocab + 5_000,
+                1 => draft.dist.clear(),
+                _ => {}
+            }
+            // The window holds the draft, or now and then another token: the chain ends there.
+            ctl.window_ids[r + 1] = if rng.next() % 12 == 0 { draft.token + 1 } else { draft.token };
+            let to = at + HEADER_BYTES + r * DRAFT_BYTES;
+            records[to..to + DRAFT_BYTES].copy_from_slice(&Records::draft_bytes(&draft));
+        }
+        let ops = SPK_SV_SAMPLE | SPK_SV_VERIFY | SPK_SV_COUPLED;
+        let c = Case { logits: vec![0.0; 4], vocab: vocab as usize, rows, cands: Some((ids, lg, counts)), cap, ctl, ops, records: Some(records) };
+        let want = launch(&mut ReferenceBackend::new(), &c);
+        let got = launch(&mut dev, &c);
+        assert_eq!(got, want, "case {case}: rows {rows}, cap {cap}, T {}, min_p {}, top_k {}, top_p {}", ctl.temperature, ctl.min_p, ctl.top_k, ctl.top_p);
+        // What the rule did, from the reference: the plain draws of the same rows beside it.
+        let plain = launch(&mut ReferenceBackend::new(), &Case { ops: SPK_SV_SAMPLE, ..c.clone() }).0;
+        let coupled = launch(&mut ReferenceBackend::new(), &Case { ops: SPK_SV_SAMPLE | SPK_SV_COUPLED, ..c.clone() }).0;
+        let off = launch(&mut dev, &Case { ops: SPK_SV_SAMPLE, records: None, ..c.clone() }).0;
+        assert_eq!(off, plain, "case {case}: without the rule, the plain draw");
+        assert_eq!(launch(&mut dev, &Case { ops: SPK_SV_SAMPLE | SPK_SV_COUPLED, ..c.clone() }).0, coupled, "case {case}: SAMPLE alone");
+        if stale || ctl.temperature == 0.0 {
+            assert_eq!(coupled, plain, "case {case}: records of another window, or temperature 0, vouch for nothing");
+            plain_rows += rows as u32;
+            continue;
+        }
+        for r in 0..rows {
+            changed += (coupled[r] != plain[r]) as u32;
+            if r + 1 < rows && coupled[r] == ctl.window_ids[r + 1] {
+                kept_drafts += 1;
+            } else if coupled[r] != plain[r] {
+                other_tokens += 1;
+            }
+        }
+        coupled_rows += rows as u32 - 1;
+        plain_rows += 1;
+    }
+    assert!(
+        kept_drafts > 300 && other_tokens > 100 && changed > 200,
+        "{kept_drafts} drafts kept, {other_tokens} residual draws, {changed} of {coupled_rows} rows differ from the plain draw"
+    );
+    assert!(plain_rows > 400);
 }
 
 /// The greedy pick over full logits runs on every SM first, a slice of each row per block, and
@@ -375,7 +510,7 @@ fn the_greedy_pick_over_slices_of_a_row_is_the_pick_of_the_whole_row() {
                 }
             }
             let ctl = SpkStepCtl { rows: rows as u32, k_drafts: rows as u32 - 1, ..greedy };
-            let c = Case { logits, vocab, rows, cands: None, cap: 0, ctl, ops: SPK_SV_SAMPLE };
+            let c = Case { logits, vocab, rows, cands: None, cap: 0, ctl, ops: SPK_SV_SAMPLE, records: None };
             let want = launch(&mut ReferenceBackend::new(), &c);
             let got = launch(&mut dev, &c);
             assert_eq!(got, want, "vocab {vocab}, case {case}");

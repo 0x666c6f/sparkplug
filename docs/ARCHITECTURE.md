@@ -712,7 +712,10 @@ typedef struct SpkStepCtl {                 /* 512 bytes */
   uint32_t slot_id;             /* 192  slot this control block drives */
   uint32_t batch_index;         /* 196  its index in the batch view (0 at B = 1) */
   const struct SpkBatchView* batch; /* 200  NULL on the B = 1 fast path */
-  uint8_t  pad0[48];            /* 208 */
+  uint8_t  pad0[32];            /* 208 */
+  uint64_t draft_records;       /* 240  SpkDraftGen[2] of this slot, 0 without sampled drafts */
+  float    draft_temperature;   /* 248  of the draft head; 0 = drafts are the most likely token */
+  uint32_t draft_gen;           /* 252  in/out: which of the two holds the drafts in window_ids */
   /* out: device, every step */
   uint32_t n_emit;              /* 256  1 + n_acc, truncated at a stop token */
   uint32_t n_acc;               /* 260 */
@@ -903,7 +906,8 @@ typedef struct SpkSmqaArgs {
   void* parts;  uint32_t parts_floats, entry_rows;                /* parts: f32 scratch for a row's partial sums */
 } SpkSmqaArgs;
 
-enum { SPK_HEAD_SCREEN = 1, SPK_HEAD_RESCORE = 2, SPK_HEAD_FULL = 4, SPK_HEAD_ARGMAX = 8 };
+enum { SPK_HEAD_SCREEN = 1, SPK_HEAD_RESCORE = 2, SPK_HEAD_FULL = 4, SPK_HEAD_ARGMAX = 8,
+       SPK_HEAD_DRAW = 16 };                                      /* L1: draw the draft, keep its distribution */
 typedef struct SpkHeadArgs {
   SpkWeight head;  SpkWeight q2_codes;  SpkWeight q2_params;  const uint32_t* shortlist;
   const void* x;  void* logits;  void* approx;                    /* BF16 [rows,d]; f32 [rows,V]; f32 [rows,V] */
@@ -914,7 +918,7 @@ typedef struct SpkHeadArgs {
   uint32_t draft_index;                                           /* L1 only, 0 or the index in window_ids of argmax_out */
 } SpkHeadArgs;
 
-enum { SPK_SV_SAMPLE = 1, SPK_SV_VERIFY = 2 };
+enum { SPK_SV_SAMPLE = 1, SPK_SV_VERIFY = 2, SPK_SV_COUPLED = 4 }; /* COUPLED: rows behind a sampled draft */
 enum { SPK_SV_KEEP_MAX = 2048 };                                  /* a draw over more tokens is the host's */
 typedef struct SpkSampleArgs {
   SpkStepCtl* ctl;  const uint32_t* cand_ids;  const float* cand_logits;  const void* logits;
@@ -1037,7 +1041,9 @@ the fault at the latest if the device no longer answers its own teardown.
 - **I8** The token emitted at a position depends only on the prompt, the sampling parameters and the
   seed — not on K, not on which drafts were accepted (at temperature 0 this holds up to the documented
   numerical tolerance between the screen and full head; with a seed it holds for the sampler by the
-  counter-based generator).
+  counter-based generator). `--draft-rule residual` gives I8 up for the requests it applies to, at a
+  temperature above 0: the distribution of their text is the one of K = 0, the tokens of a seed are not
+  ([V2_SPEC_TREE.md](V2_SPEC_TREE.md) §5.3). It is off unless asked for.
   **With `--prefill-fp8` this is a statement about one configuration, not across the switch.** The switch
   changes the state a prefill pass leaves (FP8 activations for the classes named, [CUDA_KERNELS.md](CUDA_KERNELS.md)
   K04), so the tokens of a prompt may differ from those without it, and a position that a prefill pass computed
