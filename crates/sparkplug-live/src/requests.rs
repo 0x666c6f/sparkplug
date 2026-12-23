@@ -57,10 +57,13 @@ impl Trail {
         }
     }
 
+    /// The newest point is always the newest step. It stays once it is far enough from the one before it: steps that are shorter than
+    /// that would otherwise replace each other for ever.
     fn point(&mut self, at: u64, output: u32) {
-        if self.points.back().is_some_and(|p| at < p.0 + POINT_EVERY) && self.points.len() > 1 {
-            self.points.pop_back(); // the newest point is always the newest step
-        } else if self.points.len() == POINTS {
+        let n = self.points.len();
+        if n > 1 && self.points[n - 1].0 < self.points[n - 2].0 + POINT_EVERY {
+            self.points.pop_back();
+        } else if n == POINTS {
             self.points.pop_front();
         }
         self.points.push_back((at, output));
@@ -102,11 +105,14 @@ struct Row {
     steps: u32,
     /// Positions that its slot holds.
     positions: u32,
+    /// When it came. Until a span has told that, only since when it is known: after a loss a row may begin in the middle.
     submitted: u64,
+    came: bool,
     admitted: Option<u64>,
     first: Option<u64>,
-    /// End of its last token.
+    /// End of its last token, and whether spans were lost since: then it may have had others.
     last: u64,
+    unsure: bool,
     /// Its last sign of life.
     seen: u64,
     restore: u64,
@@ -136,9 +142,11 @@ impl Row {
             steps: 0,
             positions: 0,
             submitted: at,
+            came: false,
             admitted: None,
             first: None,
             last: at,
+            unsure: false,
             seen: at,
             restore: 0,
             prefill: 0,
@@ -224,10 +232,10 @@ impl Table {
         let mut gap = None;
         match e.what {
             What::Submitted { prompt, max_new, k, flags } => {
-                (r.prompt, r.max_new, r.k, r.flags, r.submitted) = (prompt, max_new, k, flags, e.start);
+                (r.prompt, r.max_new, r.k, r.flags, r.submitted, r.came) = (prompt, max_new, k, flags, e.start, true);
             }
             What::Admitted { prompt } => {
-                (r.prompt, r.submitted, r.admitted, r.phase) = (prompt, e.start, Some(e.end), Phase::Restoring);
+                (r.prompt, r.submitted, r.came, r.admitted, r.phase) = (prompt, e.start, true, Some(e.end), Phase::Restoring);
             }
             What::Restored { cached, prompt, cache } => {
                 (r.prompt, r.cached, r.reached, r.positions, r.cache) = (prompt, cached, cached, cached, Some(cache));
@@ -243,12 +251,14 @@ impl Table {
                 (r.reached, r.positions, r.phase, r.output) = (positions, positions, Phase::Decoding, 1);
                 r.prompt = r.prompt.max(positions);
                 r.counted += 1;
-                (r.first, r.last) = (Some(e.end), e.end);
+                (r.first, r.last, r.unsure) = (Some(e.end), e.end, false);
                 let cache = r.cache.unwrap_or_default();
                 r.trail.get_or_insert_with(|| self.spare.pop().unwrap_or_else(Trail::new)).point(e.end, 1);
                 self.stepped = self.stepped.max(e.end);
                 let us = micros(e.end - r.submitted.min(e.end));
-                keep(&mut self.first_tokens, Wait { at: e.end, us, cache });
+                if r.came {
+                    keep(&mut self.first_tokens, Wait { at: e.end, us, cache });
+                }
             }
             What::Step(s) => gap = Some(self.step(i, e, &s)),
             What::Tick | What::Finished { .. } => {}
@@ -261,15 +271,20 @@ impl Table {
         gap
     }
 
+    /// Spans are missing before those that come next.
+    pub fn lost(&mut self) {
+        self.open.iter_mut().for_each(|r| r.unsure = true);
+    }
+
     fn step(&mut self, i: usize, e: &Event, s: &Step) -> u32 {
         let r = &mut self.open[i];
         r.phase = Phase::Decoding;
-        r.positions = s.position + s.emitted;
+        r.positions = s.position.saturating_add(s.emitted);
         // A prompt of `n` tokens and an answer of `m` hold n + m − 1 positions: the last token is not in the slot yet. So the position
         // says how long the answer is, also after some of its steps were lost.
         r.output = match r.prompt {
             0 => r.output + s.emitted,
-            prompt => (s.position + 1).saturating_sub(prompt) + s.emitted,
+            prompt => s.position.saturating_add(1).saturating_sub(prompt).saturating_add(s.emitted),
         };
         r.counted += s.emitted;
         r.k = r.k.max(s.drafted);
@@ -277,7 +292,9 @@ impl Table {
         if s.source != DraftSource::Forced {
             (r.drafted, r.accepted) = (r.drafted + s.drafted, r.accepted + s.accepted);
         }
-        let gap = micros(e.end.saturating_sub(r.last));
+        // After a loss nobody knows when the token before it was: at least as long ago as this step took.
+        let before = if std::mem::take(&mut r.unsure) { e.start } else { r.last };
+        let gap = micros(e.end.saturating_sub(before));
         r.last = e.end;
         let trail = r.trail.get_or_insert_with(|| self.spare.pop().unwrap_or_else(Trail::new));
         trail.gap(gap);
@@ -317,8 +334,7 @@ impl Table {
             return;
         };
         let r = &mut self.open[i];
-        self.missed += tokens as i64 - r.counted as i64;
-        (r.output, r.cached, r.submitted) = (tokens, cached, e.start);
+        (r.output, r.cached, r.submitted, r.came) = (tokens, cached, e.start, true);
         if let Some(positions) = kv_bytes.checked_div(self.sizes.kv_per_position) {
             r.positions = positions as u32;
         }
@@ -329,6 +345,7 @@ impl Table {
     fn close(&mut self, i: usize, at: u64, finish: Option<&'static str>) {
         self.p95(i);
         let row = self.open.remove(i);
+        self.missed += row.output as i64 - row.counted as i64;
         if let Some(first) = row.first.filter(|&first| row.output > 1 && row.last > first) {
             let us = micros((row.last - first) / (row.output as u64 - 1));
             keep(&mut self.answers, Wait { at, us, cache: row.cache.unwrap_or_default() });
@@ -405,6 +422,11 @@ impl Table {
         let ms = |us: u64| us as f64 / 1000.0;
         let now = now.max(r.submitted);
         let stalled = r.phase == Phase::Decoding && r.last + STALLED < now && r.last + STALLED < self.stepped;
+        let queued = match r.admitted {
+            Some(admitted) => admitted - r.submitted.min(admitted),
+            None if r.phase == Phase::Queued => now - r.submitted,
+            None => 0,
+        };
         let flags = [
             (r.flags & STREAM != 0, "stream"),
             (r.flags & CONSTRAINED != 0, "constrained"),
@@ -430,11 +452,11 @@ impl Table {
             flags: flags.iter().filter(|(on, _)| *on).map(|(_, name)| name.to_string()).collect(),
             tokens_per_s: r.trail.as_ref().and_then(|t| t.rate(known)),
             acceptance: (r.drafted > 0).then(|| r.accepted as f64 / r.drafted as f64),
-            ttft_ms: r.first.map(|first| ms(first - r.submitted.min(first))),
+            ttft_ms: r.first.filter(|_| r.came).map(|first| ms(first - r.submitted.min(first))),
             itl_p95_us: r.itl_p95,
             kv_bytes: r.positions as u64 * self.sizes.kv_per_position,
             ring_bytes: r.slot.map_or(0, |_| self.sizes.ring_per_slot),
-            queue_ms: ms(r.admitted.unwrap_or(now) - r.submitted.min(r.admitted.unwrap_or(now))),
+            queue_ms: ms(queued),
             restore_ms: ms(r.restore),
             prefill_ms: ms(r.prefill),
             decode_ms: r.first.map_or(0.0, |first| ms(now.max(first) - first)),
@@ -458,9 +480,15 @@ impl Table {
         self.done.drain(..)
     }
 
-    pub fn request(&self, id: u64, now: u64) -> Option<Request> {
-        let open = self.open.iter().find(|r| r.id == id).map(|r| self.show(r, now, now, false));
+    /// One request: as [`Table::open`] shows it, or as it ended.
+    pub fn find(&self, id: u64, now: u64, known: u64, repeats: bool) -> Option<Request> {
+        let open = self.open.iter().find(|r| r.id == id).map(|r| self.show(r, now, known, repeats));
         open.or_else(|| self.recent.iter().find(|r| r.id == id).cloned())
+    }
+
+    #[cfg(test)]
+    pub fn request(&self, id: u64, now: u64) -> Option<Request> {
+        self.find(id, now, now, false)
     }
 
     /// One entry per slot.
@@ -489,10 +517,10 @@ impl Table {
         self.open.len()
     }
 
-    /// Whether some open request could only be waiting for the engine. One whose answer has gone on for `events` steps may be waiting
-    /// for its own client: that many the engine holds for it, and then it stops.
+    /// Whether some request that runs could only be waiting for the engine. One whose answer has gone on for `events` steps may be
+    /// waiting for its own client: that many the engine holds for it, and then it stops.
     pub fn waits_for_the_engine(&self, events: u32) -> bool {
-        self.open.iter().any(|r| r.phase != Phase::Decoding || r.steps < events)
+        self.open.iter().filter(|r| r.phase != Phase::Queued).any(|r| r.phase != Phase::Decoding || r.steps < events)
     }
 
     /// Times to the first token of the last five minutes, by what the cache had.
@@ -732,6 +760,105 @@ mod tests {
         t.percentiles();
         assert_eq!(row(&t, 1, at).itl_p95_us, Some(20_000), "the slow beginning is out of sight");
         assert_eq!(row(&t, 1, at).tokens_per_s, Some(50.0));
+    }
+
+    /// A stream alone takes a step every 18 ms, which is less than the time between two points of its course.
+    #[test]
+    fn the_rate_of_an_answer_does_not_depend_on_how_long_its_steps_are() {
+        for every in [1, 3, 18, 19, 20, 21, 45, 300] {
+            let mut t = table();
+            begin(&mut t, 1, 0, 0);
+            let (mut at, mut position) = (30, 100);
+            while at < 9_000 {
+                t.apply(&event(1, 0, [at, at + every], step(position, 2)));
+                (at, position) = (at + every, position + 2);
+                let (got, want) = (row(&t, 1, at).tokens_per_s.unwrap(), 2_000.0 / every as f64);
+                assert!((got / want - 1.0).abs() < 1e-9, "{got} is not {want}: a step every {every} ms, at {at} ms");
+            }
+            assert!(t.open[0].trail.as_ref().unwrap().points.len() <= POINTS);
+        }
+    }
+
+    /// Two seconds of the shortest steps have to fit, and older ones must not count.
+    #[test]
+    fn the_rate_of_an_answer_is_that_of_its_last_two_seconds() {
+        for every in [2, 18] {
+            let mut t = table();
+            begin(&mut t, 1, 0, 0);
+            let (mut at, mut position) = (30, 100);
+            // Eight tokens a step for five seconds, and then one.
+            while at < 7_500 {
+                let tokens = if at < 5_000 { 8 } else { 1 };
+                t.apply(&event(1, 0, [at, at + every], step(position, tokens)));
+                (at, position) = (at + every, position + tokens);
+            }
+            let got = row(&t, 1, at).tokens_per_s.unwrap();
+            assert!((got * every as f64 / 1_000.0 - 1.0).abs() < 1e-9, "{got} tokens a second in steps of {every} ms");
+        }
+    }
+
+    /// Whoever closes the row: the tokens that no span told are not forgotten.
+    #[test]
+    fn tokens_that_were_lost_count_whether_the_log_or_a_span_ends_the_request() {
+        let lossy = |ends: &dyn Fn(&mut Table)| {
+            let mut t = table();
+            begin(&mut t, 1, 0, 0);
+            t.apply(&event(1, 0, [30, 40], step(100, 1)));
+            t.apply(&event(1, 0, [600, 610], step(151, 2))); // 50 tokens that nobody saw
+            ends(&mut t);
+            assert_eq!((t.rows(), row(&t, 1, 5_000).output_tokens), (0, 54));
+            t.missed()
+        };
+        let last = |t: &mut Table| _ = t.apply(&event(1, 0, [0, 611], What::Finished { finish: "length", tokens: 54, cached: 40, kv_bytes: 1530 }));
+        let log = |t: &mut Table| t.reconcile(700 * MS, 0, true, &|_| Some(Some("length")));
+        assert_eq!([lossy(&last), lossy(&log)], [50, 50]);
+        assert_eq!(lossy(&|t| (log(t), last(t)).0), 50, "the last span comes after all, and says the same");
+    }
+
+    /// After a loss, or where the ring does not go back far enough, a request may turn up in the middle of its answer.
+    #[test]
+    fn nobody_knows_how_long_a_request_waited_whose_beginning_was_lost() {
+        let mut t = table();
+        t.apply(&event(1, 0, [500, 600], What::Prefilled { reached: 100, rows: 60 }));
+        t.apply(&event(1, 0, [600, 610], What::First { positions: 100 }));
+        t.apply(&event(1, 0, [610, 620], step(100, 1)));
+        let r = row(&t, 1, 2_000);
+        assert_eq!((r.state, r.ttft_ms, r.queue_ms, r.prefill_ms), (Phase::Decoding, None, 0.0, 100.0));
+        assert!(t.first_tokens(2 * SECOND).is_empty(), "110 ms would be a guess");
+        // Its last span says when it came.
+        t.apply(&event(1, 0, [20, 630], What::Finished { finish: "stop", tokens: 2, cached: 0, kv_bytes: 1010 }));
+        assert_eq!((row(&t, 1, 2_000).ttft_ms, row(&t, 1, 2_000).age_ms), (Some(590.0), 610));
+        // One whose place in the queue is on record is known, whoever told of it.
+        t.apply(&event(2, 1, [700, 730], What::Admitted { prompt: 100 }));
+        t.apply(&event(2, 1, [740, 750], What::First { positions: 100 }));
+        let r = row(&t, 2, 2_000);
+        assert_eq!((r.ttft_ms, r.queue_ms, t.first_tokens(2 * SECOND)["all"].p50), (Some(50.0), 30.0, 50_000));
+    }
+
+    /// What ran before a loss says nothing about how long a token took that came after it.
+    #[test]
+    fn the_time_of_a_loss_is_no_time_between_tokens() {
+        let mut t = table();
+        begin(&mut t, 1, 0, 0);
+        begin(&mut t, 2, 1, 0);
+        assert_eq!(t.apply(&event(1, 0, [40, 50], step(100, 1))), Some(20_000));
+        t.lost();
+        assert_eq!(t.apply(&event(1, 0, [9_000, 9_010], step(400, 1))), Some(10_000), "at least as long as the step itself");
+        assert_eq!(t.apply(&event(1, 0, [9_015, 9_025], step(401, 1))), Some(15_000), "and the next one is known again");
+        // The first token of a request ends the doubt as well.
+        begin(&mut t, 2, 1, 9_000);
+        assert_eq!(t.apply(&event(2, 1, [9_040, 9_050], step(100, 1))), Some(20_000));
+        t.percentiles();
+        assert_eq!(row(&t, 1, 9_050).itl_p95_us, Some(20_000));
+    }
+
+    #[test]
+    fn a_position_beyond_its_range_does_not_wrap() {
+        let mut t = table();
+        begin(&mut t, 1, 0, 0);
+        t.apply(&event(1, 0, [30, 40], step(u32::MAX, 3)));
+        let r = row(&t, 1, 40);
+        assert_eq!((r.output_tokens, r.kv_bytes), (u32::MAX - 100 + 3, u32::MAX as u64 * 10));
     }
 
     #[test]

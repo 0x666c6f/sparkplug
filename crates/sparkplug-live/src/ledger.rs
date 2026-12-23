@@ -116,6 +116,13 @@ pub(crate) struct Readings<'a> {
     pub cached: &'a [Option<u64>],
 }
 
+impl Readings<'_> {
+    /// With all file descriptors in use nothing of `/proc` can be read. That is not a machine or a process without memory.
+    fn know_the_memory(&self) -> bool {
+        self.machine.total > 0 && self.process != Process::default()
+    }
+}
+
 pub(crate) struct Ledger {
     plan: MemoryPlan,
     parts: Parts,
@@ -163,7 +170,7 @@ impl Ledger {
         if self.plan.on_device {
             out.extend([all("shim", Place::Device, SHIM_BYTES), all("staging", Place::Host, SPK_STAGING_BYTES)]);
         }
-        out.push(row("host_anon", Place::Host, 0, Some(r.process.anonymous)));
+        out.push(row("host_anon", Place::Host, 0, (r.process != Process::default()).then_some(r.process.anonymous)));
         for (id, place, [budget, used]) in [("prefix_ram", place, RAM_TIER), ("prefix_ssd", Place::Ssd, SSD_TIER)] {
             if let Some(budget) = r.page.get(budget).filter(|b| *b > 0.0) {
                 out.push(row(id, place, budget as u64, r.page.get(used).map(|v| v as u64)));
@@ -178,6 +185,9 @@ impl Ledger {
     /// The fall of `MemAvailable` since before the first allocation that no row explains: what CUDA and its graphs took, the driver,
     /// and every other program on the machine.
     fn unexplained(&self, r: &Readings) -> Option<i64> {
+        if !r.know_the_memory() {
+            return None;
+        }
         let reserved = self.reserved(ram_tier(r.page));
         // A GPU with memory of its own holds the engine's rows there.
         let device = if r.vram.is_some() { SPK_STAGING_BYTES.min(reserved) } else { reserved };
@@ -204,7 +214,7 @@ impl Ledger {
     /// the process and grows as it is first used, which is no leak: nothing is taken down for it.
     pub fn second(&mut self, now: u64, r: &Readings, worked: bool) {
         let first = worked && !self.worked;
-        if !self.plan.on_device || self.next_minute > now && !first {
+        if !self.plan.on_device || self.next_minute > now && !first || !r.know_the_memory() {
             return;
         }
         (self.worked, self.next_minute) = (worked, now + 60 * SECOND);
@@ -242,9 +252,14 @@ impl Ledger {
         }
         let (slots, context) = (self.plan.slots, self.plan.limits.max_context);
         let tier = memory.rows.iter().find(|r| r.id == "prefix_ram").map_or(0, |r| r.reserved_bytes);
-        // What a new start would find: what is available now, and what this one would give back.
-        let free = memory.available_bytes + self.reserved(tier);
-        let fits = |slots, context| self.plan.parts(slots, context).total() + tier + memory.total_bytes / 20 <= free;
+        // What a new start would find: what is available now, and what this one would give back. On a GPU with memory of its own that
+        // is all but the pinned buffer.
+        let held = self.reserved(tier);
+        let (total, free) = match memory.vram {
+            Some(card) => (card.total_bytes, card.free_bytes + held.saturating_sub(SPK_STAGING_BYTES)),
+            None => (memory.total_bytes, memory.available_bytes + held),
+        };
+        let fits = |slots, context| self.plan.parts(slots, context).total() + tier + total / 20 <= free;
         let longest = self.plan.arch.spec().max_context / 1024;
         let page = Page {
             schema: SCHEMA,
@@ -545,6 +560,51 @@ pub(crate) mod tests {
         let vram = Some(Vram { total_bytes: 80 << 30, used_bytes: 45 << 30, free_bytes: 35 << 30 });
         let m = l.memory(Readings { vram, ..readings(&page) });
         assert_eq!((m.vram, m.unexplained_bytes), (vram, Some((1i64 << 30) - (16 << 20) - (400 << 20))));
+    }
+
+    /// 24 GB on the card and 512 GB in the machine: what else would fit has to fit on the card.
+    #[test]
+    fn what_fits_is_asked_of_the_memory_that_holds_the_rows() {
+        let small = Flags { slots: 2, max_concurrency: 2, max_context: 8_192, checkpoint_budget: 1 << 30, ..DEFAULTS };
+        let span = 12 << 30;
+        let l = ledger(plan(stock(), span, &small));
+        let page = Page::default();
+        let machine = Machine { total: 512 << 30, available: 400 << 30, ..Default::default() };
+        let (total, held) = (24u64 << 30, l.reserved(0) - SPK_STAGING_BYTES);
+        let vram = Some(Vram { total_bytes: total, used_bytes: held, free_bytes: total - held });
+        let m = l.memory(Readings { machine, vram, ..readings(&page) });
+        let v: Value = serde_json::from_str(&l.json(&m, &[])).unwrap();
+        let needed = |flags: &Flags| doctor(stock().as_ref(), span - weights().in_file(), flags).iter().sum::<u64>();
+        let fits = |slots, max_context| needed(&Flags { slots, max_context, ..small }) + total / 20 <= total;
+        let slots = v["fits"]["slots"].as_u64().unwrap() as u32;
+        assert!(fits(slots, 8_192) && !fits(slots + 1, 8_192) && (3..64).contains(&slots), "{slots}");
+        let context = v["fits"]["max_context"].as_u64().unwrap() as u32;
+        assert!(fits(2, context) && (context == 131_072 || !fits(2, context + 1024)), "{context}");
+    }
+
+    /// With all file descriptors in use nothing of `/proc` can be read. That is no memory of zero bytes.
+    #[test]
+    fn a_proc_that_cannot_be_read_is_unknown_and_leaves_no_trace_in_the_trend() {
+        let page = Page::default();
+        let fine = || readings(&page);
+        let no_process = || Readings { process: Process::default(), ..fine() };
+        let no_machine = || Readings { machine: Machine::default(), ..fine() };
+        let mut l = ledger(stock_plan(8));
+        for unread in [no_process(), no_machine()] {
+            assert_eq!(l.memory(unread).unexplained_bytes, None);
+        }
+        let anon = |m: Memory| m.rows.iter().find(|r| r.id == "host_anon").unwrap().used_bytes;
+        assert_eq!((anon(l.memory(fine())), anon(l.memory(no_process()))), (Some(400 << 20), None));
+        // The first request comes in just such a second.
+        l.second(0, &no_process(), true);
+        l.second(SECOND, &no_machine(), true);
+        (2..40).for_each(|i| l.second(i * 60 * SECOND, &fine(), true));
+        assert_eq!(l.leak(), Leak { half_hour: Some((0.0, false)), since_first: Some(0.0), machine: None });
+        // And one later costs a second, not a minute.
+        l.second(40 * 60 * SECOND, &no_process(), true);
+        let before = l.trend.host.minutes.len();
+        l.second(40 * 60 * SECOND + SECOND, &Readings { process: Process { anonymous: 900 << 20, ..Default::default() }, ..fine() }, true);
+        assert_eq!((l.trend.host.minutes.len(), l.trend.host.last), (before, 900.0 * MIB));
     }
 
     /// A page of `/metrics` with a RAM tier of 8 GB that holds so many bytes.

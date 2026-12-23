@@ -1,6 +1,7 @@
 //! The series that only the sampler has, as text for `/metrics`.
 //!
 //! A sensor that does not exist leaves its series out: not a number would break every sum over it.
+use std::borrow::Cow;
 use std::fmt::{Display, Write as _};
 
 use crate::anomaly::{Kind, Rules};
@@ -20,6 +21,15 @@ fn series<V: Display>(out: &mut String, name: &str, kind: &str, help: &str, line
     }
 }
 
+/// The value of a label as it stands between its quotes.
+fn quoted(v: &str) -> Cow<'_, str> {
+    if v.contains(['\\', '"', '\n']) {
+        v.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").into()
+    } else {
+        v.into()
+    }
+}
+
 /// A series without labels.
 fn one<V>(v: Option<V>) -> [(String, Option<V>); 1] {
     [(String::new(), v)]
@@ -31,7 +41,8 @@ pub(crate) const OURS: &str = "\n# TYPE sparkplug_weights_component_bytes ";
 /// What does not change while the server runs.
 pub(crate) fn weights(w: &Weights) -> String {
     let mut out = String::new();
-    let lines = w.components().into_iter().map(|(component, format, bytes)| (format!("{{component=\"{component}\",format=\"{format}\"}}"), Some(bytes)));
+    let labels = |component, format| format!("{{component=\"{}\",format=\"{}\"}}", quoted(component), quoted(format));
+    let lines = w.components().into_iter().map(|(component, format, bytes)| (labels(component, format), Some(bytes)));
     series(&mut out, "sparkplug_weights_component_bytes", "gauge", "Bytes of the weights by what they are for.", lines);
     out
 }
@@ -39,7 +50,8 @@ pub(crate) fn weights(w: &Weights) -> String {
 pub(crate) fn render(out: &mut String, m: &Memory, sensors: Option<&Sensors>, p: &Process, rules: &Rules) {
     const GAUGE: &str = "gauge";
     let kinds = |r: &crate::schema::MemoryRow| {
-        [("reserved", Some(r.reserved_bytes)), ("used", r.used_bytes)].map(|(kind, v)| (format!("{{component=\"{}\",kind=\"{kind}\"}}", r.id), v))
+        let id = quoted(&r.id);
+        [("reserved", Some(r.reserved_bytes)), ("used", r.used_bytes)].map(|(kind, v)| (format!("{{component=\"{id}\",kind=\"{kind}\"}}"), v))
     };
     series(out, "sparkplug_memory_bytes", GAUGE, "Memory that the server holds, by what it is for.", m.rows.iter().flat_map(kinds));
     let headroom = [("excluded", m.available_bytes), ("included", m.available_bytes + m.swap_free_bytes)];
@@ -141,6 +153,26 @@ mod tests {
         known.sort();
         known.dedup();
         assert_eq!((known.len(), n), (n, 17));
+    }
+
+    /// The caller names the files of a plan, and a name may hold anything.
+    #[test]
+    fn a_name_cannot_break_the_page() {
+        let odd = "tables\\\"n\" }\n# 1";
+        let mut m = memory();
+        m.rows[1] = MemoryRow { id: odd.into(), used_bytes: Some(3), ..m.rows[1].clone() };
+        let part = |component: &str, bytes| crate::schema::WeightPart { component: component.into(), block: None, format: odd.into(), tensors: 1, bytes };
+        let w = Weights { parts: vec![part("a", 5), part(odd, 7)], ..crate::model::tests::weights() };
+        let mut out = weights(&w);
+        render(&mut out, &m, None, &Process::default(), &Rules::default());
+        let mut page = Page::default();
+        page.read(&out);
+        assert_eq!(page.len(), out.lines().filter(|l| !l.starts_with('#')).count(), "{out}");
+        assert_eq!((page.sum("sparkplug_memory_bytes"), page.sum("sparkplug_weights_component_bytes")), (Some(70.0 + 9.0 + 30.0 + 3.0), Some(12.0)));
+        let keys: Vec<String> = page.all().into_keys().filter(|k| k.contains("tables")).collect();
+        assert_eq!(keys.len(), 4, "{keys:?}");
+        let named = |label: &str| keys.iter().filter(|k| crate::prom::label(k, label).as_deref() == Some(odd)).count();
+        assert_eq!((named("component"), named("format")), (3, 2));
     }
 
     #[test]

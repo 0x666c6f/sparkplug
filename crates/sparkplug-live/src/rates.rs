@@ -36,6 +36,16 @@ struct Sum {
     bytes: u64,
 }
 
+impl Sum {
+    fn add(&mut self, r: Run) {
+        *self = Sum { time: self.time + (r.end - r.start), amount: self.amount + r.amount, bytes: self.bytes + r.bytes };
+    }
+
+    fn take(&mut self, r: Run) {
+        *self = Sum { time: self.time - (r.end - r.start), amount: self.amount - r.amount, bytes: self.bytes - r.bytes };
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct Window {
     /// The oldest run that is not wholly before the window, counted from the first run ever, and the sum of the runs from there on.
@@ -80,9 +90,19 @@ impl Track {
         self.total.amount
     }
 
-    /// Runs come in the order they ran.
+    #[cfg(test)]
+    pub fn runs(&self) -> u64 {
+        self.written
+    }
+
+    /// Runs come in the order they ran. Those that begin together are parts of one, whose time counts once: a pass over several
+    /// prompts is on record once for each of them.
     pub fn push(&mut self, r: Run) {
-        let r = Run { end: r.end.max(r.start + 1), ..r };
+        let mut r = Run { end: r.end.max(r.start + 1), ..r };
+        if self.written > 0 && r.start == self.last.start {
+            let before = self.take_back();
+            r = Run { start: r.start, end: r.end.max(before.end), amount: before.amount + r.amount, bytes: before.bytes + r.bytes };
+        }
         for i in 0..self.windows.len() {
             if self.written - self.windows[i].tail == CAPACITY as u64 {
                 self.forget(i);
@@ -91,19 +111,35 @@ impl Track {
             if self.written == 0 || r.start >= self.last.end + SPANS[i] {
                 w.began = r.start;
             }
-            w.sum = Sum { time: w.sum.time + (r.end - r.start), amount: w.sum.amount + r.amount, bytes: w.sum.bytes + r.bytes };
+            w.sum.add(r);
         }
-        self.total = Sum { time: self.total.time + (r.end - r.start), amount: self.total.amount + r.amount, bytes: self.total.bytes + r.bytes };
+        self.total.add(r);
         self.runs[self.written as usize % CAPACITY] = r;
         self.written += 1;
         self.last = r;
+    }
+
+    /// The last run, which is as if it had not come.
+    fn take_back(&mut self) -> Run {
+        let r = self.last;
+        self.written -= 1;
+        for w in &mut self.windows {
+            if w.tail > self.written {
+                w.tail = self.written; // it had left this window already
+            } else {
+                w.sum.take(r);
+            }
+        }
+        self.total.take(r);
+        self.last = if self.written > 0 { self.run(self.written - 1) } else { Run::default() };
+        r
     }
 
     /// Takes the oldest run out of window `i`.
     fn forget(&mut self, i: usize) {
         let r = self.run(self.windows[i].tail);
         let w = &mut self.windows[i];
-        w.sum = Sum { time: w.sum.time - (r.end - r.start), amount: w.sum.amount - r.amount, bytes: w.sum.bytes - r.bytes };
+        w.sum.take(r);
         w.tail += 1;
     }
 
@@ -315,6 +351,45 @@ mod tests {
         let r = p.read(5 * SECOND);
         near(r.rate.now, 2048.0);
         assert_eq!((r.now.time, r.now.amount, r.now.bytes), (1e6, 2048.0, 25.0));
+    }
+
+    /// A pass over the ends of several prompts is on record once for each of them: from the same beginning, and until its rows were
+    /// taken over, one prompt after the other.
+    #[test]
+    fn a_pass_over_several_prompts_is_one_pass() {
+        let (mut whole, mut parts) = (Prompts::default(), Prompts::default());
+        for i in 0..40 {
+            let (start, took) = (i * 500_000, 100_000);
+            whole.track.push(Run { start, end: start + took + 30, amount: 800, bytes: 80 });
+            for (late, amount) in [(0, 100), (10, 500), (20, 150), (30, 50)] {
+                parts.track.push(Run { start, end: start + took + late, amount, bytes: amount / 10 });
+                // Whoever looks in between has no part twice.
+                if i % 7 == 0 {
+                    parts.read(start + took + late);
+                }
+            }
+            let now = start + took + 1_000;
+            let (want, got) = (whole.read(now), parts.read(now));
+            assert_eq!((got.rate.now, got.rate.mean60, got.busy_ratio, got.now), (want.rate.now, want.rate.mean60, want.busy_ratio, want.now), "pass {i}");
+        }
+        assert_eq!((parts.track.total(), parts.track.written), (40 * 800, 40));
+        near(parts.read(20 * SECOND).rate.mean60, 800.0 / 0.100_030);
+        near(Some(parts.read(20 * SECOND).busy_ratio), 0.200_06);
+    }
+
+    /// The rest of a program may come when its beginning has left the window already.
+    #[test]
+    fn a_part_that_comes_late_brings_the_whole_run_back() {
+        let mut d = Decoding::default();
+        d.track.push(Run { start: SECOND, end: 2 * SECOND, amount: 10, bytes: 100 });
+        assert_eq!(d.read(5 * SECOND, true).now, Within { span: 2e6, ..Default::default() });
+        d.track.push(Run { start: SECOND, end: 4 * SECOND, amount: 20, bytes: 200 });
+        // Of its three seconds the last one is within the last two.
+        assert_eq!(d.read(5 * SECOND, true).now, Within { time: 1e6, amount: 10.0, bytes: 100.0, span: 2e6 });
+        assert_eq!(d.track.total(), 30);
+        // And it leaves again.
+        assert_eq!(d.read(7 * SECOND, true).now.amount, 0.0);
+        near(d.read(9 * SECOND, true).rate.mean60, 30.0 / 8.0);
     }
 
     /// More programs than the track holds: the window is what is left, and the rate is still right.

@@ -87,7 +87,7 @@ pub(crate) fn event(s: &Span) -> Option<Event> {
         8 => What::Finished { finish: ENDINGS.get(a[0] as usize).copied().unwrap_or("failed"), tokens: small(a[1]), cached: small(a[2]), kv_bytes: a[3] },
         _ => return None,
     };
-    Some(Event { request: s.request, slot: s.slot, mode: Mode::from_code(s.mode), start: s.start_us, end: s.start_us + s.dur_us, what })
+    Some(Event { request: s.request, slot: s.slot, mode: Mode::from_code(s.mode), start: s.start_us, end: s.start_us.saturating_add(s.dur_us), what })
 }
 
 /// The passes and steps of one request, the last 512, for a page about it that knows when it came.

@@ -24,6 +24,9 @@ use crate::watch::REPEATS;
 const LATE: u64 = 5_000;
 /// Events that the engine holds for a client that does not read; then its stream stands still.
 const HELD_FOR_A_CLIENT: u32 = 4096;
+/// The totals of `/metrics` whose rise is a sign, in the order of [`Totals`].
+const WATCHED: [&str; 4] =
+    ["sparkplug_head_audit_disagreements_total", "sparkplug_panics_total", "sparkplug_streams_stalled_total", "sparkplug_telemetry_records_dropped_total"];
 
 /// What was gathered for one tick.
 pub(crate) struct Input {
@@ -35,8 +38,9 @@ pub(crate) struct Input {
     /// Whether this is the first tick of a second: what follows is of now.
     pub second: bool,
     pub sensed: Sensed,
-    /// The text of `/metrics`, where it was read this time.
+    /// The text of `/metrics`, where it was read this time, and otherwise the room for it.
     pub page: Option<String>,
+    pub room: String,
     /// Bytes in memory of the plan's files, and the mappings of the process, where they were counted.
     pub mapped: Option<Mapped>,
 }
@@ -44,7 +48,8 @@ pub(crate) struct Input {
 impl Input {
     pub fn new() -> Input {
         let events = Vec::with_capacity(1024);
-        Input { unix_ms: 0, state: EngineState::Starting, events, lost: 0, second: false, sensed: Sensed::default(), page: None, mapped: None }
+        let (sensed, room) = (Sensed::default(), String::new());
+        Input { unix_ms: 0, state: EngineState::Starting, events, lost: 0, second: false, sensed, page: None, room, mapped: None }
     }
 }
 
@@ -141,7 +146,10 @@ pub(crate) struct Sampler {
     /// The longest step of this second and of the one before, and the graphs at the end of the last two.
     stalls: [Option<Stall>; 2],
     graphs: [u64; 2],
-    restored_before: Option<u64>,
+    /// When the last column was made, and the restored tokens until then.
+    restored_before: Option<(u64, u64)>,
+    /// [`WATCHED`], each as `/metrics` had it last.
+    told: [f64; 4],
 }
 
 impl Sampler {
@@ -188,6 +196,7 @@ impl Sampler {
             stalls: [None; 2],
             graphs: [0; 2],
             restored_before: None,
+            told: [0.0; 4],
         }
     }
 
@@ -195,6 +204,9 @@ impl Sampler {
     pub fn tick(&mut self, now: u64, input: &mut Input, ending: &Ending) {
         self.seq += 1;
         (self.now, self.unix_ms, self.state) = (now, input.unix_ms, input.state);
+        if input.lost > 0 {
+            self.table.lost();
+        }
         input.events.iter().for_each(|e| self.take(e));
         if self.program.end + LATE < now {
             self.flush();
@@ -275,12 +287,14 @@ impl Sampler {
         self.step_bytes = self.model.bytes(&p.shape);
         self.decoding.track.push(Run { start: p.start, end: p.end, amount: p.tokens, bytes: self.step_bytes.unwrap_or(0) });
         let per_us = self.facts.sustained_bytes_per_s.unwrap_or(f64::INFINITY) / SECOND as f64;
-        let keys = (self.model.keys(&p.shape) as f64 / per_us) as u16;
+        let keys = (self.model.keys(&p.shape) as f64 / per_us) as u32;
         for s in p.samples.drain(..) {
             let (streams, k) = (s.streams as u32, s.rows.saturating_sub(1) as u32);
             let usual = self.minute.shapes.iter().find(|x| x.streams == streams && x.k == k && x.source == DraftSource::ALL[s.source as usize].name());
             if let Some(usual) = usual {
-                let stall = Stall { streams, k, took: s.took, usual: usual.us.p50 };
+                // A longer context than those of the last minute takes its time as well.
+                let explained = usual.best_p50_us.unwrap_or(usual.us.p50).saturating_add(keys);
+                let stall = Stall { streams, k, took: s.took, usual: usual.us.p50.max(explained) };
                 self.stalls[0] = Some(self.stalls[0].filter(|x| x.times() >= stall.times()).unwrap_or(stall));
             }
             self.steps.push(Sample { keys, ..s });
@@ -357,21 +371,22 @@ impl Sampler {
     fn judge(&mut self, running: usize) {
         let runs = matches!(self.state, EngineState::Ready | EngineState::Busy | EngineState::Draining);
         let silent = self.work_since.filter(|_| self.records && runs && running > 0).map(|since| self.now.saturating_sub(since.max(self.heard)));
-        let unread = self.table.rows() > 0 && !self.table.waits_for_the_engine(HELD_FOR_A_CLIENT);
+        // One that waits for a place waits for the engine as long as there is one, and then for the clients of those that run.
+        let [active, queued] = self.table.counts();
+        let full = active >= self.facts.max_concurrency.min(self.facts.slots);
+        let unread = active > 0 && (queued == 0 || full) && !self.table.waits_for_the_engine(HELD_FOR_A_CLIENT);
         // A graph that was captured in the same second explains a long step, and is counted once the step is on record.
         let captured = self.sensed.graphs > self.graphs[1];
         self.graphs = [self.sensed.graphs, self.graphs[0]];
         let [this, before] = self.stalls;
         self.stalls = [None, this];
         let stall = before.filter(|_| !captured);
-        let of = |name: &str| self.page.sum(name).unwrap_or(0.0);
-        let totals = Totals {
-            head_wrong: of("sparkplug_head_audit_disagreements_total"),
-            panics: of("sparkplug_panics_total"),
-            stalled: of("sparkplug_streams_stalled_total"),
-            lost: self.lost as f64 + of("sparkplug_telemetry_records_dropped_total"),
-        };
+        // One that is missing this time has not gone back, and does not rise when it is there again.
+        self.told.iter_mut().zip(WATCHED).for_each(|(told, name)| *told = self.page.sum(name).unwrap_or(*told));
+        let [head_wrong, panics, stalled, dropped] = self.told;
+        let totals = Totals { head_wrong, panics, stalled, lost: self.lost as f64 + dropped };
         let drafted = DraftSource::ALL.iter().zip(&self.minute.by_source).filter(|(s, _)| **s != DraftSource::Forced).map(|(_, d)| d.drafted).sum();
+        let vram = self.sensed.sensors.as_ref().and_then(|s| s.vram);
         let signs = Signs {
             state: Some(self.state),
             silent,
@@ -382,7 +397,8 @@ impl Sampler {
             machine: Some(self.sensed.machine),
             leak: self.ledger.leak(),
             gpu: self.sensed.sensors.as_ref().map(|s| &s.gpu),
-            tight_start: self.ledger.tight_start(self.sensed.machine.total, &self.page),
+            // The memory of the machine says nothing about a GPU that has its own.
+            tight_start: self.ledger.tight_start(self.sensed.machine.total, &self.page).filter(|_| vram.is_none()),
             totals,
             damaged: self.weights.integrity.mismatches as f64,
             verdicts: &self.sensed.verdicts,
@@ -394,7 +410,8 @@ impl Sampler {
         let m = self.memory();
         let used = |id: &str| m.rows.iter().find(|r| r.id == id).and_then(|r| r.used_bytes).map(|b| b as f64);
         let restored = self.totals[2];
-        let restored_now = restored - self.restored_before.replace(restored).unwrap_or(restored);
+        let (at, before) = self.restored_before.replace((self.now, restored)).unwrap_or((self.now, restored));
+        let restored_per_s = (restored - before) as f64 * SECOND as f64 / self.now.saturating_sub(at).max(1) as f64;
         let us = |d: Option<&Dist>, of: fn(&Dist) -> u32| d.map(|d| of(d) as f64);
         let (ttft, itl) = (self.first_tokens.get("all"), self.minute.itl.as_ref());
         let gpu = self.sensed.sensors.as_ref().map(|s| &s.gpu);
@@ -404,7 +421,7 @@ impl Sampler {
         Second {
             decode_tokens_per_s: self.decode.rate.now.filter(|_| self.records),
             prefill_tokens_per_s: self.prefill.rate.now,
-            restored_tokens_per_s: recorded(restored_now as f64),
+            restored_tokens_per_s: recorded(restored_per_s),
             decode_busy_ratio: recorded(self.decode.busy_ratio),
             prefill_busy_ratio: recorded(self.prefill.busy_ratio),
             acceptance: self.minute.acceptance,
@@ -455,7 +472,6 @@ impl Sampler {
     pub fn frame(&self) -> Frame {
         let recorded = |r: Rate| if self.records { r } else { Rate::default() };
         let by_source = DraftSource::ALL.iter().zip(&self.minute.by_source).filter(|(_, d)| d.drafted > 0);
-        let repeats = |id: u64| self.sensed.verdicts.iter().any(|(r, v)| *r == id && v & REPEATS != 0);
         Frame {
             seq: self.seq,
             unix_ms: self.unix_ms,
@@ -488,10 +504,18 @@ impl Sampler {
             bandwidth: self.bandwidth(),
             gpu: self.sensed.sensors.as_ref().map(|s| s.gpu.clone()),
             experts: None, // nothing counts them yet
-            requests: self.table.open(self.now, self.known, repeats),
+            requests: self.open(),
             anomalies_open: self.rules.open(),
             spans_lost: self.lost,
         }
+    }
+
+    fn repeats(&self, id: u64) -> bool {
+        self.sensed.verdicts.iter().any(|(r, v)| *r == id && v & REPEATS != 0)
+    }
+
+    fn open(&self) -> Vec<Request> {
+        self.table.open(self.now, self.known, |id| self.repeats(id))
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -522,12 +546,12 @@ impl Sampler {
     }
 
     pub fn request(&self, id: u64) -> Option<Request> {
-        self.table.request(id, self.now)
+        self.table.find(id, self.now, self.known, self.repeats(id))
     }
 
     /// Open and finished requests.
     pub fn requests(&self) -> (Vec<Request>, Vec<Request>) {
-        (self.frame().requests, self.table.recent().cloned().collect())
+        (self.open(), self.table.recent().cloned().collect())
     }
 
     pub fn ledger(&self) -> String {
