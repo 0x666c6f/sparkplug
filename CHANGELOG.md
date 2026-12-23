@@ -199,6 +199,9 @@ All notable changes to this project are documented in this file. The format is b
   and names none.
 - The drafter trainer in `tools/eagle3_hass_train` does not step the optimizer for a step whose batches have no row to
   learn from (only prompt rows): it says so on stderr, and the log has `loss=none` for it. Not run yet with PyTorch.
+- `run --backend shadow` exits 9 when a comparison is out of tolerance or the device did not run a kernel. It prints
+  its answer first and puts the table and the verdict on stderr. It exited 0 before.
+- `doctor --json`: the artifact check no longer has `unfused_drafter`, which was false for every artifact.
 
 ### Fixed
 
@@ -358,6 +361,13 @@ All notable changes to this project are documented in this file. The format is b
   token. With `rdma`, exchange windows that differ only in the sizes or rails of their mailboxes are no longer described
   twice with the same words.
 - `taps_input.py` refuses an `--output` that names no file in one line instead of a traceback.
+- A device that runs out of memory while the weights are placed on it exits 5, and one that fails there exits 9. Both
+  exited 6, as if the file could not be read.
+- `serve` counts the panics of its HTTP and background threads in `panics_total`; they stayed 0.
+- `serve --backend shadow` warns in the log when more comparisons are out of tolerance, and prints the table when it
+  stops. Nothing read the record before.
+- The help of `convert --verify` names exit code 6 for a file that cannot be read.
+- The documentation of `artifact_bytes` in `sparkplug-exl3` says that it is a lower bound of the file's size.
 
 ## [0.1.0] - 2026-12-22
 
