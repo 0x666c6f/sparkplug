@@ -16,6 +16,12 @@
  * instruction numbers K. Nothing depends on that order as long as B has the same one: `k_col` is
  * the column a K index of the instruction stands for, and activations are written in it.
  *
+ * An INT4G32_T16 tile has the same order, a nibble an element (§6.3), and a code less its zero point is
+ * an integer of −15 … 15, which E4M3 holds exactly: the stored codes are an A operand too, through a
+ * table of 16 bytes a row that stays in registers, with no copy of the matrix and no rounding of a
+ * weight. Its group scale is a BF16 and no power of two, so the instruction cannot apply it: the
+ * kernel does, as K04 does.
+ *
  * Everything but the instruction wrappers compiles for host and device. */
 #ifndef SPARKPLUG_P1_MXF8_CUH
 #define SPARKPLUG_P1_MXF8_CUH
@@ -118,27 +124,110 @@ P8_HD uint32_t e4m3_encode(float x) {
   return sign | ((e << 3) + q - 8u);                                           /* 16 carries into the exponent */
 }
 
+/* ---- INT4G32_T16 codes as an A operand ----------------------------------------------------------
+ *
+ * The code of the integer d, −15 … 15: 2^e ≤ |d| < 2^(e + 1) has exponent e + 7 and the three bits
+ * of |d| below its leading one. No rounding: |d| has four bits. Zero is code 0. */
+P8_HD constexpr uint32_t e4m3_of_int(int d) {
+  const uint32_t a = d < 0 ? (uint32_t)-d : (uint32_t)d, e = a >= 8u ? 3u : a >= 4u ? 2u : a >= 2u ? 1u : 0u;
+  return a == 0u ? 0u : (d < 0 ? 0x80u : 0u) | ((e + 7u) << 3) | ((a << (3u - e)) & 7u);
+}
+/* What a code of a normal E4M3 integer stands for, 99 for any other code: (1 + m/8) · 2^(e − 7), times 8, is (8 + m) << (e − 7). */
+constexpr int int_of_e4m3(uint32_t c) {
+  const uint32_t e = (c >> 3) & 15u, m = c & 7u;
+  if (c == 0u) return 0;
+  if (e < 7u || e > 10u || ((8u + m) << (e - 7u)) % 8u != 0u) return 99;
+  const int v = (int)(((8u + m) << (e - 7u)) / 8u);
+  return (c & 0x80u) ? -v : v;
+}
+constexpr bool ints_are_exact() {
+  for (int d = -15; d <= 15; d++)
+    if (int_of_e4m3(e4m3_of_int(d)) != d) return false;
+  return true;
+}
+static_assert(ints_are_exact(), "E4M3 holds every code less a zero point");
+
+/* A row's zero point makes a table of 16 bytes: entry c is the operand of code c, (c − zp). A lane
+ * holds the table of each of its two rows in four registers, and __byte_perm looks four codes up at
+ * once: it takes the low three bits of each selector nibble, so one permutation reads entries 0 … 7,
+ * a second 8 … 15, and a third, of the selector shifted by one over zeros and ones, says which of the
+ * two each byte takes. No load, and no code leaves its register. Word 4 zp + i of the tables holds
+ * entries 4 i … 4 i + 3 of zero point zp. */
+constexpr uint32_t kInt4Tables = 16u * 4u; /* words */
+P8_HD constexpr uint32_t int4_table(uint32_t word) {
+  const int zp = (int)(word >> 2), c = (int)(4u * (word & 3u));
+  return e4m3_of_int(c - zp) | (e4m3_of_int(c + 1 - zp) << 8) | (e4m3_of_int(c + 2 - zp) << 16) | (e4m3_of_int(c + 3 - zp) << 24);
+}
+constexpr bool tables_are_codes() {
+  for (uint32_t zp = 0; zp < 16u; zp++)
+    for (uint32_t c = 0; c < 16u; c++)
+      if (int_of_e4m3((int4_table(4u * zp + c / 4u) >> (8u * (c % 4u))) & 255u) != (int)c - (int)zp) return false;
+  return true;
+}
+static_assert(tables_are_codes(), "a row's table is (code − zero point) for all 16 codes and 16 zero points");
+
+/* The row's four codes of a stored word as selector nibbles: `pick` is 0x20 for the lane's row
+ * (bytes 0 and 2 of the word: nibbles 0, 1, 4, 5) and 0x31 for the row 8 below (kPick). Then the
+ * register of A: t is the row's table. */
+#if defined(__CUDACC__)
+__device__ __forceinline__ uint32_t int4_operand(uint32_t word, uint32_t pick, const uint4& t) {
+  const uint32_t sel = __byte_perm(word, word, pick);
+  const uint32_t lo = __byte_perm(t.x, t.y, sel), hi = __byte_perm(t.z, t.w, sel), top = __byte_perm(0u, 0xFFFFFFFFu, sel >> 1);
+  return (lo & ~top) | (hi & top);
+}
+#endif
+/* The same on the host, by the definition of __byte_perm: selector nibble i, its low three bits, names the byte. */
+P8_HD constexpr uint32_t byte_perm_host(uint32_t x, uint32_t y, uint32_t s) {
+  const uint64_t v = (uint64_t)x | ((uint64_t)y << 32);
+  uint32_t r = 0;
+  for (uint32_t i = 0; i < 4u; i++) r |= (uint32_t)((v >> (8u * ((s >> (4u * i)) & 7u))) & 255u) << (8u * i);
+  return r;
+}
+constexpr bool operands_are_codes() {
+  for (uint32_t zp = 0; zp < 16u; zp++)
+    for (uint32_t word : {0x76543210u, 0xFEDCBA98u, 0x08F7A1E6u, 0x5B3C9D24u}) /* every code in every place of a row */
+      for (uint32_t row = 0; row < 2u; row++) {
+        const uint32_t sel = byte_perm_host(word, word, row ? 0x31u : 0x20u);
+        const uint32_t lo = byte_perm_host(int4_table(4u * zp), int4_table(4u * zp + 1u), sel), hi = byte_perm_host(int4_table(4u * zp + 2u), int4_table(4u * zp + 3u), sel);
+        const uint32_t top = byte_perm_host(0u, 0xFFFFFFFFu, sel >> 1), a = (lo & ~top) | (hi & top);
+        for (uint32_t j = 0; j < 4u; j++)
+          if (int_of_e4m3((a >> (8u * j)) & 255u) != (int)((word >> (4u * kPick[row][j])) & 15u) - (int)zp) return false;
+      }
+  return true;
+}
+static_assert(operands_are_codes(), "three permutations and a select make a register of A from a stored word");
+
 /* ---- activations as a B operand ------------------------------------------------------------------
  *
- * A block of 32 activations of a row takes the least scale 2^(s − 127) that brings its largest
- * magnitude to 448 or less — the rule of the checkpoint's own MXFP8 matrices (WEIGHT_FORMAT.md §6.4) —
- * and each value the nearest E4M3 code. A value is then off by at most 1/16 of itself, and by 1/17 to
- * 1/34 on average over a binade: this is a lossy operand, unlike the digits of ../p1_mxf4.
+ * A row of activations takes one scale, the least 2^(s − 127) that brings its largest magnitude to
+ * 448 or less, and each value the nearest E4M3 code. A value is then off by at most 1/16 of itself,
+ * and by 1/17 to 1/34 on average over a binade: this is a lossy operand, unlike the digits of
+ * ../p1_mxf4. E4M3 has 14 binades of normal values below the largest, so one scale a row loses
+ * nothing that a scale per 32 columns would keep: what falls below them is off by 2^-18 of the row's
+ * largest value at most.
  *
- * `a` is the magnitude of the block's largest BF16, its bits without the sign. A block with a NaN or
- * an infinity has scale 255, UE8M0's NaN: the product is NaN, and the fault is not lost. */
+ * One scale for all of a row's K leaves the sums: the instruction runs with unit scales for B, and
+ * the kernel multiplies the row's outputs by 2^(s − 127) at the end, which is exact. So an operand
+ * is its codes and nothing else: a byte a value.
+ *
+ * `a` is the magnitude of the row's largest BF16, its bits without the sign. A row with a NaN or an
+ * infinity has scale 255, and every output of it is NaN: the fault is not lost. */
 P8_HD constexpr uint32_t act_scale(uint32_t a) {
   const uint32_t e = (a + 0x1Fu) >> 7; /* the exponent, one more when the mantissa is above 1.75 */
   return (a >> 7) == 255u ? 255u : e < 9u ? 1u : e - 8u;
 }
 /* 2^(127 − s) as FP32 bits: a value times this is the number E4M3 has to hold. */
 P8_HD constexpr uint32_t act_unscale_bits(uint32_t s) { return s == 255u ? 0u : (254u - s) << 23; }
+/* 2^(s − 127) as FP32 bits, NaN for 255: what a row's sums are multiplied by. s is 1 … 255. */
+P8_HD constexpr uint32_t act_rescale_bits(uint32_t s) { return s == 255u ? 0x7FC00000u : s << 23; }
 
-/* A row of K activations is K / 32 groups of four records, one a thread of a quad: the two registers
- * of B, the scale word, and a word of padding. A lane's operands of an MMA are one 16-byte load, and
- * a row is as many bytes as its BF16. */
-constexpr uint32_t kRecord = 16u;
-P8_HD constexpr uint64_t act_bytes(uint64_t rows, uint32_t k) { return rows * (k / 32u) * 4u * kRecord; }
+/* A row of K activations is K bytes of codes and a tail of 16 bytes whose first is the row's scale.
+ * The codes of a group of 32 columns are four records of 8 bytes, one a thread of a quad: the two
+ * registers of B, K indices 4t … 4t + 3 and 16 + 4t … 19 + 4t in the order of k_col. A lane's
+ * operand of an MMA is one 8-byte load, and a row is half the bytes of its BF16. */
+constexpr uint32_t kRecord = 8u, kRowTail = 16u;
+P8_HD constexpr uint64_t act_stride(uint32_t k) { return (uint64_t)k + kRowTail; }
+P8_HD constexpr uint64_t act_bytes(uint64_t rows, uint32_t k) { return rows * act_stride(k); }
 
 /* ---- the instructions --------------------------------------------------------------------------- */
 
@@ -154,6 +243,20 @@ __device__ __forceinline__ void mma_mxf8(float c[4], const uint32_t a[4], uint32
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sa), "r"(sb));
 #else
   __trap(); /* the compute_121 pass of -arch=sm_121a: never the code that runs on sm_121a */
+#endif
+}
+
+/* C = A · B, the scales as above: a sum that something else than the instruction has to scale. */
+__device__ __forceinline__ void mma_mxf8_new(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1, uint32_t sa, uint32_t sb) {
+#if P8_HAS_MXF8
+  const float zero = 0.0f;
+  asm volatile(
+      "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10}, %11, {0,0}, %12, {0,0};\n"
+      : "=f"(c[0]), "=f"(c[1]), "=f"(c[2]), "=f"(c[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "f"(zero), "r"(sa), "r"(sb));
+#else
+  __trap();
 #endif
 }
 

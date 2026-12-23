@@ -116,34 +116,33 @@ std::vector<uint16_t> activations(const std::string& dist, uint32_t rows, uint32
   return x;
 }
 
-/* What k_mxf8_quant has to write for x, word for word; blocks with a NaN or an infinity have their scale only. */
-std::vector<uint32_t> quant_host(const std::vector<uint16_t>& x, uint32_t rows, uint32_t k) {
-  std::vector<uint32_t> q((size_t)rows * k / 2u, 0);
-  for (size_t blk = 0; blk < (size_t)rows * k / 32u; blk++) {
+/* What k_mxf8_quant has to write for x, byte for byte; a row with a NaN or an infinity has its scale only. */
+std::vector<uint8_t> quant_host(const std::vector<uint16_t>& x, uint32_t rows, uint32_t k) {
+  const size_t stride = p8::act_stride(k);
+  std::vector<uint8_t> q(rows * stride, 0);
+  for (uint32_t m = 0; m < rows; m++) {
     uint32_t top = 0;
-    for (uint32_t c = 0; c < 32u; c++) top = std::max(top, (uint32_t)x[blk * 32u + c] & 0x7FFFu);
+    for (uint32_t c = 0; c < k; c++) top = std::max(top, (uint32_t)x[(size_t)m * k + c] & 0x7FFFu);
     const uint32_t s = p8::act_scale(top), fb = p8::act_unscale_bits(s);
     float f;
     memcpy(&f, &fb, 4);
-    for (uint32_t t = 0; t < 4u; t++) {
-      uint32_t* rec = q.data() + (blk * 4u + t) * 4u;
-      rec[2] = s;
-      if (s == 255u) continue;
+    q[m * stride + k] = (uint8_t)s;
+    if (s == 255u) continue;
+    for (uint32_t g = 0; g < k / 32u; g++)
       for (uint32_t i = 0; i < 32u; i++)
-        if (((i >> 2) & 3u) == t) rec[i >> 4] |= p8::e4m3_encode(of_bf16(x[blk * 32u + p8::k_col(i)]) * f) << (8u * (i & 3u));
-    }
+        q[m * stride + g * 32u + ((i >> 2) & 3u) * 8u + (i >> 4) * 4u + (i & 3u)] = (uint8_t)p8::e4m3_encode(of_bf16(x[(size_t)m * k + g * 32u + p8::k_col(i)]) * f);
   }
   return q;
 }
 
-/* The activations the records stand for, FP32 [rows, k]. */
-std::vector<float> dequant_host(const std::vector<uint32_t>& q, uint32_t rows, uint32_t k) {
+/* The activations the operands stand for, FP32 [rows, k]. */
+std::vector<float> dequant_host(const std::vector<uint8_t>& q, uint32_t rows, uint32_t k) {
+  const size_t stride = p8::act_stride(k);
   std::vector<float> x((size_t)rows * k);
-  for (size_t blk = 0; blk < (size_t)rows * k / 32u; blk++)
-    for (uint32_t i = 0; i < 32u; i++) {
-      const uint32_t* rec = q.data() + (blk * 4u + ((i >> 2) & 3u)) * 4u;
-      x[blk * 32u + p8::k_col(i)] = (float)ldexp((double)p8::e4m3_decode((rec[i >> 4] >> (8u * (i & 3u))) & 255u), (int)rec[2] - 127);
-    }
+  for (uint32_t m = 0; m < rows; m++)
+    for (uint32_t g = 0; g < k / 32u; g++)
+      for (uint32_t i = 0; i < 32u; i++)
+        x[(size_t)m * k + g * 32u + p8::k_col(i)] = (float)ldexp((double)p8::e4m3_decode(q[m * stride + g * 32u + ((i >> 2) & 3u) * 8u + (i >> 4) * 4u + (i & 3u)]), (int)q[m * stride + k] - 127);
   return x;
 }
 
@@ -270,34 +269,37 @@ size_t check8_cvt() {
   return bad;
 }
 
-/* k_mxf8_quant against quant_host, on blocks from 2^-30 to 2^12, some of zeros, one with an infinity and one with a NaN. */
+/* k_mxf8_quant against quant_host: rows whose largest value is anywhere from 2^-30 to 2^12, their blocks of 32 columns
+ * anywhere below it, some of zeros; a row of zeros, one with an infinity and one with a NaN. */
 size_t check8_quant() {
   const uint32_t rows = 96, k = 448;
   std::vector<uint16_t> x((size_t)rows * k);
   for (size_t i = 0; i < x.size(); i++) {
-    const uint64_t hb = mix(i / 32u ^ 0xB10Cull);
-    x[i] = hb % 16u == 0 ? 0 : to_bf16((float)ldexp((double)normal(i), (int)(hb % 43u) - 30));
+    const uint64_t m = i / k, hr = mix(m ^ 0x70FFull), hb = mix(i / 32u ^ 0xB10Cull);
+    const int top = (int)(hr % 43u) - 30, below = m % 3u == 0 ? 0 : (int)(hb % 24u);
+    x[i] = hb % 16u == 0 || m == 7u ? 0 : to_bf16((float)ldexp((double)normal(i), top - below));
   }
-  x[5u * 32u + 7u] = 0x7F80u, x[9u * 32u + 30u] = 0x7FC1u;
-  uint32_t* dq = device<uint32_t>(p8::act_bytes(rows, k));
+  x[5u * k + 7u] = 0x7F80u, x[9u * k + 430u] = 0x7FC1u;
+  uint8_t* dq = device<uint8_t>(p8::act_bytes(rows, k));
   ok(spk_p1_mxf8_quant(rt, upload(x), rows, k, dq));
-  const std::vector<uint32_t> got = download<uint32_t>(dq, (size_t)rows * k / 2u), want = quant_host(x, rows, k);
+  const std::vector<uint8_t> got = download<uint8_t>(dq, p8::act_bytes(rows, k)), want = quant_host(x, rows, k);
+  const size_t stride = p8::act_stride(k);
   size_t bad = 0;
-  for (size_t r = 0; r < got.size() / 4u; r++)
-    for (uint32_t f = 0; f < 4u; f++) bad += (want[r * 4u + 2u] == 255u ? f == 2u : true) && got[r * 4u + f] != want[r * 4u + f];
+  for (size_t i = 0; i < got.size(); i++) bad += (i % stride >= k || want[i / stride * stride + k] != 255u) && got[i] != want[i];
   return bad;
 }
 
-/* The GEMM against the sums of its own operands in FP64: a matrix whose last tile group and last line of scales
- * are not whole, rows that end inside a block and inside a batch. BF16 outputs must be the FP32 ones, rounded. */
-size_t check8_gemm(uint32_t profile, double* rel) {
+/* The GEMM against the sums of its own operands in FP64: a matrix whose last tile group and last lines of scales
+ * (and zero points) are not whole, rows that end inside a block and inside a batch. BF16 outputs must be the FP32
+ * ones, rounded. INT4 tiles are the stored format, every code against every zero point: no copy is made. */
+size_t check8_gemm(uint32_t fmt, uint32_t profile, double* rel) {
   const uint32_t n = 272, k = 448, rows = 205;
-  const std::vector<uint8_t> w = random_tiles(kMx8, n, k, 0x6E44ull + profile);
+  const std::vector<uint8_t> w = random_tiles(fmt, n, k, 0x6E44ull + profile);
   const std::vector<uint16_t> x = activations("gains", rows, k, 77u + profile);
   SpkLinearArgs a = {};
-  a.w.dev = upload(w), a.w.bytes = w.size(), a.w.format = kMx8, a.w.n = n, a.w.k = k, a.w.stride_bytes = tile_stride(kMx8, k);
+  a.w.dev = upload(w), a.w.bytes = w.size(), a.w.format = fmt, a.w.n = n, a.w.k = k, a.w.stride_bytes = tile_stride(fmt, k);
   a.x = upload(x), a.rows = rows;
-  uint32_t* dq = device<uint32_t>(p8::act_bytes(rows, k));
+  uint8_t* dq = device<uint8_t>(p8::act_bytes(rows, k));
   float* y32 = device<float>((uint64_t)rows * n * 4u);
   uint16_t* y16 = device<uint16_t>((uint64_t)rows * n * 2u);
   ok(spk_p1_mxf8_quant(rt, a.x, rows, k, dq));
@@ -307,7 +309,7 @@ size_t check8_gemm(uint32_t profile, double* rel) {
   ok(spk_p1_mxf8_linear(rt, &a, dq, profile));
   const std::vector<float> got = download<float>(y32, (size_t)rows * n);
   const std::vector<uint16_t> got16 = download<uint16_t>(y16, (size_t)rows * n);
-  const std::vector<double> want = product(decode_tiles(kMx8, w.data(), a.w.stride_bytes, n, k), dequant_host(download<uint32_t>(dq, (size_t)rows * k / 2u), rows, k), rows, n, k);
+  const std::vector<double> want = product(decode_tiles(fmt, w.data(), a.w.stride_bytes, n, k), dequant_host(download<uint8_t>(dq, p8::act_bytes(rows, k)), rows, k), rows, n, k);
   const Err e = err(got, want);
   *rel = e.rel;
   size_t bad = !(e.rel <= 2e-6) + !(e.most <= 2e-5 * e.peak);
@@ -324,14 +326,15 @@ size_t check8(const std::function<void(const char*, size_t, bool)>& line) {
   take("mxf8: selectors {2,1} {3,1}", check8_mma<2, 1, 3, 1>(64));
   take("mxf8: FP32 to E4M3, every code and every tie", check8_cvt());
   take("mxf8: activations as operands, against the host", check8_quant());
-  static const char* const names[SPK_P8_PROFILES] = {"18 batches, 2 windows of 128", "18 batches, 1 window of 256", "24 batches, 2 windows of 128", "12 batches, 2 windows of 128"};
-  for (uint32_t p = 0; p < SPK_P8_PROFILES; p++) {
-    double rel = 0;
-    const size_t n = check8_gemm(p, &rel);
-    char what[128];
-    snprintf(what, sizeof what, "mxf8: GEMM [272 x 448] over 205 rows, %s: rel %.1e", names[p], rel);
-    take(what, n);
-  }
+  static const char* const names[SPK_P8_PROFILES] = {"18 batches, 2 windows of 128", "18 batches, 2 windows of 256", "24 batches, 2 windows of 128", "12 batches, 2 windows of 128"};
+  for (uint32_t f = 0; f < 2u; f++)
+    for (uint32_t p = 0; p < SPK_P8_PROFILES; p++) {
+      double rel = 0;
+      const size_t n = check8_gemm(f ? kInt4 : kMx8, p, &rel);
+      char what[160];
+      snprintf(what, sizeof what, "mxf8: GEMM [272 x 448] over 205 rows, %s, %s: rel %.1e", f ? "INT4G32_T16 as stored" : "MXFP8_T16", names[p], rel);
+      take(what, n);
+    }
   return bad;
 }
 
@@ -351,19 +354,23 @@ constexpr Shape kShapes[] = {
 struct LinOpt {
   uint32_t rows = 5960;
   int profile = -1, passes = 7;
-  bool warm = false;
+  bool warm = false, copy = false;
   std::string shape, dist = "gauss", slice;
 };
 
-/* The passes of the four things timed take turns, so that what else the machine does (its memory is the host's)
- * falls on all of them alike. Of each: the median, and the fastest pass, which is the nearest to a machine alone. */
+/* The passes of the things timed take turns, so that what else the machine does (its memory is the host's)
+ * falls on all of them alike. Of each: the median, and the fastest pass, which is the nearest to a machine alone.
+ *
+ * The FP8 GEMM reads the matrix as the artifact stores it: an MXFP8_T16 matrix as it is, an INT4G32_T16 matrix as
+ * it is too (its codes less their zero points are the operand, mxf8.cuh). `--copy` times, in the same turns, the
+ * other way for an INT4 matrix: an MXFP8_T16 copy of it, which costs its bytes and rounds its weights. */
 int cmd_linear(const LinOpt& o) {
   spin(0.5);
   printf("%u rows, activations %s; ms, median (fastest) of %d passes in turns, each from %s; T = 1e12 multiply-adds a second (TFLOP/s is twice that)\n", o.rows, o.dist.c_str(), o.passes,
          o.warm ? "the state the pass before left" : "an L2 that holds none of its data");
-  printf("x K04: the median over the turns of K04's time by that of quant + gemm of the same turn. tensor: BF16 instructions a ns and SM, before and after the row (0.62 at 2,490 MHz)\n");
-  printf("%-14s %-9s | %-21s %5s | %-15s | %-21s %5s | %-21s | %-5s | %s\n", "matrix", "cut", "K04 ms", "T", "quant ms", "gemm ms", "T", "quant + gemm ms", "x K04", "tensor");
-  static const char* const cuts[] = {"18/128x2", "18/256x1", "24/128x2", "12/128x2", "diag:noW", "diag:noX", "diag:none"};
+  printf("x K04: the median over the turns of K04's time by that of quant + gemm of the same turn (lowest and highest turn behind it). tensor: BF16 instructions a ns and SM, before and after the row (0.62 at 2,490 MHz)\n");
+  printf("%-14s %-9s | %-21s %5s | %-15s | %-21s %5s | %-21s | %-18s | %-23s | %s\n", "matrix", "cut", "K04 ms", "T", "quant ms", "gemm ms", "T", "quant + gemm ms", "x K04 (low-high)", "MXFP8 copy: ms, x K04", "tensor");
+  static const char* const cuts[SPK_P8_CUTS] = {"18/128x2", "18/256x2", "24/128x2", "12/128x2", "diag:noW", "diag:noX", "diag:none"};
   for (const Shape& s : kShapes) {
     if (!o.shape.empty() && o.shape != s.name) continue;
     const double mac = (double)o.rows * s.n * s.k / 1e12;
@@ -372,37 +379,46 @@ int cmd_linear(const LinOpt& o) {
     a.x = upload(x), a.rows = o.rows, a.epilogue = SPK_EPI_NONE, a.clamp = 16.0f;
     a.y = device((uint64_t)o.rows * s.n * 2u);
     a.w.n = s.n, a.w.k = s.k;
-    SpkLinearArgs b = a; /* the same matrix as MXFP8_T16: as stored, or the copy a prefill would keep */
     {
       const std::vector<uint8_t> w = random_tiles(s.fmt, s.n, s.k, 3u);
       a.w.dev = upload(w), a.w.bytes = w.size(), a.w.format = s.fmt, a.w.stride_bytes = tile_stride(s.fmt, s.k);
     }
-    if (s.fmt == kMx8) {
-      b.w = a.w;
-    } else {
+    const bool copy = o.copy && s.fmt == kInt4;
+    SpkLinearArgs b = a; /* the MXFP8_T16 copy of an INT4 matrix that Stage 1 timed */
+    if (copy) {
       const std::vector<uint8_t> w = random_tiles(kMx8, s.n, s.k, 4u);
       b.w.dev = upload(w), b.w.bytes = w.size(), b.w.format = kMx8, b.w.stride_bytes = tile_stride(kMx8, s.k);
     }
     void* q = device(p8::act_bytes(o.rows, s.k));
     for (uint32_t p = 0; p < SPK_P8_CUTS; p++) {
       if (o.profile >= 0 ? o.profile != (int)p : p >= SPK_P8_PROFILES) continue;
-      std::vector<double> t[4], gain;
+      std::vector<double> t[5], gain, gain_copy;
       spin(0.05);
       const double before = tensor_now();
       for (int i = 0; i <= o.passes; i++) {
-        const double v[4] = {once(o.warm, [&] { ok(spk_k_linear_prefill(rt, &a)); }), once(o.warm, [&] { ok(spk_p1_mxf8_quant(rt, a.x, o.rows, s.k, q)); }),
-                             once(o.warm, [&] { ok(spk_p1_mxf8_linear(rt, &b, q, p)); }), once(o.warm, [&] {
-                               ok(spk_p1_mxf8_quant(rt, a.x, o.rows, s.k, q));
-                               ok(spk_p1_mxf8_linear(rt, &b, q, p));
-                             })};
-        for (int j = 0; j < 4 && i; j++) t[j].push_back(v[j]);
+        double v[5] = {once(o.warm, [&] { ok(spk_k_linear_prefill(rt, &a)); }), once(o.warm, [&] { ok(spk_p1_mxf8_quant(rt, a.x, o.rows, s.k, q)); }),
+                       once(o.warm, [&] { ok(spk_p1_mxf8_linear(rt, &a, q, p)); }), once(o.warm, [&] {
+                         ok(spk_p1_mxf8_quant(rt, a.x, o.rows, s.k, q));
+                         ok(spk_p1_mxf8_linear(rt, &a, q, p));
+                       }),
+                       0.0};
+        if (copy)
+          v[4] = once(o.warm, [&] {
+            ok(spk_p1_mxf8_quant(rt, a.x, o.rows, s.k, q));
+            ok(spk_p1_mxf8_linear(rt, &b, q, p));
+          });
+        for (int j = 0; j < 5 && i; j++) t[j].push_back(v[j]);
         if (i) gain.push_back(v[0] / v[3]);
+        if (i && copy) gain_copy.push_back(v[0] / v[4]);
       }
       const double after = tensor_now();
-      double med[4], fast[4];
-      for (int j = 0; j < 4; j++) med[j] = median(t[j]), fast[j] = fastest;
-      printf("%-14s %-9s | %7.3f (%7.3f) %-4s %5.1f | %6.3f (%6.3f) | %7.3f (%7.3f) %5.1f | %7.3f (%7.3f) | %5.2f | %.2f %.2f\n", s.name, cuts[p], med[0], fast[0], s.fmt == kInt4 ? "int4" : "mx8", mac / med[0] * 1e3,
-             med[1], fast[1], med[2], fast[2], mac / med[2] * 1e3, med[3], fast[3], median(gain), before, after);
+      double med[5], fast[5];
+      for (int j = 0; j < 5; j++) med[j] = median(t[j]), fast[j] = fastest;
+      const double g = median(gain), glo = fastest, ghi = slowest;
+      char other[64] = "-";
+      if (copy) snprintf(other, sizeof other, "%7.3f (%7.3f) %5.2f", med[4], fast[4], median(gain_copy));
+      printf("%-14s %-9s | %7.3f (%7.3f) %-4s %5.1f | %6.3f (%6.3f) | %7.3f (%7.3f) %5.1f | %7.3f (%7.3f) | %5.2f (%4.2f-%4.2f) | %-23s | %.2f %.2f\n", s.name, cuts[p], med[0], fast[0],
+             s.fmt == kInt4 ? "int4" : "mx8", mac / med[0] * 1e3, med[1], fast[1], med[2], fast[2], mac / med[2] * 1e3, med[3], fast[3], g, glo, ghi, other, before, after);
       fflush(stdout);
     }
     release();
@@ -431,16 +447,15 @@ std::vector<uint8_t> read_slice(const std::string& path, Slice* h) {
 }
 
 /* The first tiles of a stored matrix, real weights, over synthetic activations: K04 and the FP8 path against the
- * product of the stored weights and the BF16 activations in FP64. An INT4 matrix is requantised for the FP8 path. */
+ * product of the stored weights and the BF16 activations in FP64. The FP8 path reads the stored tiles. For an INT4
+ * matrix that is exact in the weights; the MXFP8 copy of it that Stage 1 measured is the second path. */
 int cmd_accuracy(const LinOpt& o) {
   Slice h;
   const std::vector<uint8_t> stored = read_slice(o.slice, &h);
   if (h.format != kInt4 && h.format != kMx8) return fprintf(stderr, "%s: format %u is not a tiled matrix\n", o.slice.c_str(), h.format), 2;
-  const uint32_t n = h.n, k = h.k, rows = o.rows;
+  const uint32_t n = h.n, k = h.k, rows = o.rows, profile = o.profile < 0 ? 0u : (uint32_t)o.profile;
+  const bool i4 = h.format == kInt4;
   const std::vector<float> w = decode_tiles(h.format, stored.data(), h.stride, n, k);
-  const std::vector<uint8_t> w8 = h.format == kMx8 ? stored : encode_mxfp8(w, n, k);
-  const uint64_t stride8 = h.format == kMx8 ? h.stride : tile_stride(kMx8, k);
-  const std::vector<float> wq = decode_tiles(kMx8, w8.data(), stride8, n, k);
   const std::vector<uint16_t> x = activations(o.dist, rows, k, 11u);
   const std::vector<float> xf = widen(x);
 
@@ -450,27 +465,36 @@ int cmd_accuracy(const LinOpt& o) {
   a.y = device((uint64_t)rows * n * 4u);
   ok(spk_k_linear_prefill(rt, &a));
   const std::vector<float> y04 = download<float>(a.y, (size_t)rows * n);
-  SpkLinearArgs b = a;
-  b.w.dev = upload(w8), b.w.bytes = w8.size(), b.w.format = kMx8, b.w.stride_bytes = stride8;
-  uint32_t* dq = device<uint32_t>(p8::act_bytes(rows, k));
+  uint8_t* dq = device<uint8_t>(p8::act_bytes(rows, k));
   ok(spk_p1_mxf8_quant(rt, a.x, rows, k, dq));
-  ok(spk_p1_mxf8_linear(rt, &b, dq, o.profile < 0 ? 0u : (uint32_t)o.profile));
-  const std::vector<float> y8 = download<float>(b.y, (size_t)rows * n);
-  const std::vector<float> xq = dequant_host(download<uint32_t>(dq, (size_t)rows * k / 2u), rows, k);
+  ok(spk_p1_mxf8_linear(rt, &a, dq, profile));
+  const std::vector<float> y8 = download<float>(a.y, (size_t)rows * n);
+  const std::vector<float> xq = dequant_host(download<uint8_t>(dq, p8::act_bytes(rows, k)), rows, k);
 
   const std::vector<double> ref = product(w, xf, rows, n, k);
-  double wd = 0, wn = 0, xd = 0, xn = 0;
-  for (size_t i = 0; i < w.size(); i++) wd += ((double)wq[i] - w[i]) * ((double)wq[i] - w[i]), wn += (double)w[i] * w[i];
+  double xd = 0, xn = 0;
   for (size_t i = 0; i < xf.size(); i++) xd += ((double)xq[i] - xf[i]) * ((double)xq[i] - xf[i]), xn += (double)xf[i] * xf[i];
-  const Err e04 = err(y04, ref), e8 = err(y8, ref), ew = err(product(wq, xf, rows, n, k), ref), ex = err(product(w, xq, rows, n, k), ref), em = err(y8, product(wq, xq, rows, n, k));
-  printf("%s: its first %u rows, K = %u, stored as %s; %u rows of activations, %s; the largest |y| is %.4g\n", h.name, n, k, h.format == kInt4 ? "INT4G32_T16" : "MXFP8_T16", rows,
-         o.dist.c_str(), e04.peak);
-  printf("  %-64s %10s %12s\n", "against stored weights times BF16 activations in FP64", "rel L2", "max abs");
-  printf("  %-64s %10.2e %12.3e\n", "K04 on the stored bytes", e04.rel, e04.most);
-  printf("  %-64s %10.2e %12.3e\n", h.format == kInt4 ? "FP8 path: weights requantised to MXFP8, activations to E4M3" : "FP8 path: the stored weights, activations to E4M3", e8.rel, e8.most);
-  printf("  %-64s %10.2e %12.3e\n", "  of which the weights alone (FP64, BF16 activations)", ew.rel, ew.most);
-  printf("  %-64s %10.2e %12.3e\n", "  of which the activations alone (FP64, stored weights)", ex.rel, ex.most);
-  printf("  %-64s %10.2e %12.3e\n", "the kernel against the FP64 product of its own operands", em.rel, em.most);
-  printf("  operands: weights off by %.2e (relative L2), activations by %.2e\n", sqrt(wd / wn), sqrt(xd / xn));
+  const Err e04 = err(y04, ref), e8 = err(y8, ref), em = err(y8, product(w, xq, rows, n, k));
+  printf("%s: its first %u rows, K = %u, stored as %s; %u rows of activations, %s; the largest |y| is %.4g\n", h.name, n, k, i4 ? "INT4G32_T16" : "MXFP8_T16", rows, o.dist.c_str(), e04.peak);
+  printf("  %-76s %10s %12s\n", "against stored weights times BF16 activations in FP64", "rel L2", "max abs");
+  printf("  %-76s %10.2e %12.3e\n", "K04 on the stored bytes", e04.rel, e04.most);
+  printf("  %-76s %10.2e %12.3e\n", i4 ? "FP8 path, no copy: the stored codes less zero points, activations to E4M3" : "FP8 path: the stored weights, activations to E4M3", e8.rel, e8.most);
+  printf("  %-76s %10.2e %12.3e\n", "  the kernel against the FP64 product of its own operands", em.rel, em.most);
+  printf("  operands: weights off by 0 (the stored matrix), activations by %.2e (relative L2)\n", sqrt(xd / xn));
+  if (i4) {
+    const std::vector<uint8_t> w8 = encode_mxfp8(w, n, k);
+    const uint64_t stride8 = tile_stride(kMx8, k);
+    const std::vector<float> wq = decode_tiles(kMx8, w8.data(), stride8, n, k);
+    SpkLinearArgs b = a;
+    b.w.dev = upload(w8), b.w.bytes = w8.size(), b.w.format = kMx8, b.w.stride_bytes = stride8;
+    ok(spk_p1_mxf8_linear(rt, &b, dq, profile));
+    const std::vector<float> yc = download<float>(b.y, (size_t)rows * n);
+    double wd = 0, wn = 0;
+    for (size_t i = 0; i < w.size(); i++) wd += ((double)wq[i] - w[i]) * ((double)wq[i] - w[i]), wn += (double)w[i] * w[i];
+    const Err ec = err(yc, ref), ew = err(product(wq, xf, rows, n, k), ref);
+    printf("  %-76s %10.2e %12.3e\n", "FP8 path with an MXFP8 copy (Stage 1): weights requantised, activations to E4M3", ec.rel, ec.most);
+    printf("  %-76s %10.2e %12.3e\n", "  of which the copy's weights alone (FP64, BF16 activations)", ew.rel, ew.most);
+    printf("  operands of the copy: weights off by %.2e (relative L2)\n", sqrt(wd / wn));
+  }
   return 0;
 }

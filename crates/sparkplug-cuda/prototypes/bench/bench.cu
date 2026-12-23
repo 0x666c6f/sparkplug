@@ -8,9 +8,11 @@
  *       --top N (10) --keep PERCENT (83)  slots a row, and how many of them pruning leaves
  *       --slice FILE                      real MXFP4 records (splug_slice.py) instead of random ones, and the
  *                                         first rows against FP64
- *   proto_bench linear [options]        the FP8 GEMM of ../p1_mxf8 against production K04, random weights
+ *   proto_bench linear [options]        the FP8 GEMM of ../p1_mxf8 against production K04, random weights, each
+ *                                       matrix in the format the artifact stores (INT4 as INT4: no copy)
  *       --rows N (5960) --shape NAME (all) --profile P (the four cuts) --passes N (7) --dist D (gauss) --warm
- *   proto_bench accuracy --slice FILE   the same two on real weights, against FP64 [--rows N (432) --dist D]
+ *       --copy                            beside it, an INT4 matrix as an MXFP8_T16 copy (what Stage 1 timed)
+ *   proto_bench accuracy --slice FILE   the same on real weights, against FP64 [--rows N (432) --dist D]
  *   proto_bench small [--rows N (1)]    the K03 sketches against production K03, a [512 × 3072] MXFP8 matrix
  *   proto_bench ramp                    whether a pause of the host slows the device's next launch
  *
@@ -194,8 +196,9 @@ __global__ void __launch_bounds__(WARPS * 32, 1) k_rate(uint32_t rounds, const u
 uint32_t rate_warps = 24;
 
 /* The same with B, and for 16 bytes the scale too, from shared memory before every instruction, as a GEMM has them:
- * BYTES 8 or 16 in one load a lane. FMA: the four multiply-adds K04 spends on a group's scales after two instructions. */
-template <int KIND, uint32_t WARPS, uint32_t BYTES, bool FMA>
+ * BYTES 8 or 16 in one load a lane. FMA: after that many instructions, the four multiply-adds a group's scales take
+ * (2: K04; 1: the FP8 GEMM over INT4 codes, whose scale the instruction cannot apply); 0: none. */
+template <int KIND, uint32_t WARPS, uint32_t BYTES, uint32_t FMA>
 __global__ void __launch_bounds__(WARPS * 32, 1) k_rate_loads(uint32_t rounds, const uint32_t* in, float* out) {
   __shared__ uint4 sm[64 * 32];
   for (uint32_t i = threadIdx.x; i < 64u * 32u; i += blockDim.x) sm[i] = make_uint4(in[4], in[5], in[6], 0);
@@ -219,11 +222,18 @@ __global__ void __launch_bounds__(WARPS * 32, 1) k_rate_loads(uint32_t rounds, c
         const uint2 v = *(const uint2*)at;
         b[0] = v.x, b[1] = v.y;
       }
-      one_mma<KIND>(c[u % 4u], a, b, s);
-      if constexpr (FMA) {
-        if (u % 2u == 1u) {
+      if constexpr (FMA == 1u && KIND == MXF8_K32) { /* a sum of its own, as the GEMM has it: nothing to clear */
+        float d[4];
+        p8::mma_mxf8_new(d, a, b[0], b[1], s, s);
 #pragma unroll
-          for (uint32_t j = 0; j < 4u; j++) tot[u % 4u][j] = fmaf(scale, (float)c[u % 4u][j], tot[u % 4u][j]), c[u % 4u][j] = 0;
+        for (uint32_t j = 0; j < 4u; j++) tot[u % 4u][j] = fmaf(scale, d[j], tot[u % 4u][j]);
+      } else {
+        one_mma<KIND>(c[u % 4u], a, b, s);
+        if constexpr (FMA != 0u) {
+          if (u % FMA == FMA - 1u) {
+#pragma unroll
+            for (uint32_t j = 0; j < 4u; j++) tot[u % 4u][j] = fmaf(scale, (float)c[u % 4u][j], tot[u % 4u][j]), c[u % 4u][j] = 0;
+          }
         }
       }
     }
@@ -234,7 +244,7 @@ __global__ void __launch_bounds__(WARPS * 32, 1) k_rate_loads(uint32_t rounds, c
   out[blockIdx.x * blockDim.x + threadIdx.x] = sum;
 }
 
-template <int KIND, uint32_t BYTES, bool FMA>
+template <int KIND, uint32_t BYTES, uint32_t FMA>
 double rate_loads(const char* name, uint32_t k, double f16) {
   constexpr uint32_t rounds = 100000u;
   std::vector<uint32_t> in(8, 0x22222222u);
@@ -291,11 +301,12 @@ int cmd_rate() {
   const double mx = rate<MXF4_K64>("mxf4 e2m1 x e2m1 ue8m0 2X, m16n8k64", 64, f16);
   rate<U8S8_K32>("u8 x s8, m16n8k32 (M2_NOTES 1.2 ns)", 32, f16);
   rate<U4S4_K64>("u4 x s4, m16n8k64 (M2_NOTES 13.7 ns)", 64, f16);
-  rate_loads<BF16_K16, 8, false>("bf16, B from shared memory by 8 bytes", 16, f16);
-  rate_loads<BF16_K16, 8, true>("  and 4 multiply-adds per 2 MMAs (K04)", 16, f16);
-  rate_loads<MXF8_K32, 8, false>("mxf8, B from shared memory by 8 bytes", 32, f16);
-  rate_loads<MXF8_K32, 16, false>("mxf8, B and its scale by 16 bytes", 32, f16);
-  rate_loads<MXF4_K64, 8, false>("mxf4, B from shared memory by 8 bytes", 64, f16);
+  rate_loads<BF16_K16, 8, 0>("bf16, B from shared memory by 8 bytes", 16, f16);
+  rate_loads<BF16_K16, 8, 2>("  and 4 multiply-adds per 2 MMAs (K04)", 16, f16);
+  rate_loads<MXF8_K32, 8, 0>("mxf8, B from shared memory by 8 bytes", 32, f16);
+  rate_loads<MXF8_K32, 16, 0>("mxf8, B and its scale by 16 bytes", 32, f16);
+  rate_loads<MXF8_K32, 16, 1>("  and 4 multiply-adds per MMA (INT4 codes)", 32, f16);
+  rate_loads<MXF4_K64, 8, 0>("mxf4, B from shared memory by 8 bytes", 64, f16);
   /* 64 columns of FP16 activations are four FP16 instructions, or one FP4 instruction a digit. */
   printf("P1's tensor time over K08's: %.2f at four digits (the parity bound needs them), %.2f a digit\n", f16 / mx, f16 / mx / 4);
   /* 32 columns are two BF16 instructions, or one FP8 instruction. */
@@ -762,6 +773,10 @@ int main(int argc, char** argv) {
     }
     if (f == "--warm") {
       lin.warm = true;
+      continue;
+    }
+    if (f == "--copy") {
+      lin.copy = true;
       continue;
     }
     if (i + 1 >= argc) return fprintf(stderr, "%s needs a value\n", f.c_str()), 2;

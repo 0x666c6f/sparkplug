@@ -12,8 +12,8 @@ What the prototypes are worth, and what was measured, is in [docs/P1_P2_P3_PREP.
 | `p1_mxf4/groups.cuh` | Routes grouped by expert, padded to 16 (or 32) lanes |
 | `p1_mxf4/p1_experts.{h,cu}` | `spk_p1_mxfp4_prefill`: K08 for a prefill window, in three block shapes |
 | `p1_mxf4/probe.cuh` | Operands read back through the instruction, on the CPU and on the device |
-| `p1_mxf8/mxf8.cuh` | A stored MXFP8_T16 tile as the A operand of `mma…kind::mxf8f6f4.block_scale…m16n8k32`: two byte permutations a lane, no conversion; BF16 activations as E4M3 with a UE8M0 scale per 32 columns |
-| `p1_mxf8/p1_linear.{h,cu}` | `spk_p1_mxf8_quant` and `spk_p1_mxf8_linear`: K04 (a dense matrix over a prefill window) on the FP8 tensor core, in four cuts and three diagnostic ones. **Not K04's bits**: the activations are rounded to E4M3 |
+| `p1_mxf8/mxf8.cuh` | A stored tile as the A operand of `mma…kind::mxf8f6f4.block_scale…m16n8k32`, with no copy of the matrix: MXFP8_T16 by two byte permutations a lane; INT4G32_T16 by a row's 16 values of code minus zero point, exact in E4M3, held in four registers and picked by byte permutations. BF16 activations as E4M3 with one UE8M0 scale a row |
+| `p1_mxf8/p1_linear.{h,cu}` | `spk_p1_mxf8_quant` and `spk_p1_mxf8_linear`: K04 (a dense matrix over a prefill window) on the FP8 tensor core, in four cuts and three diagnostic ones. An INT4 group scale is applied by four multiply-adds an MMA, as K04 does. **Not K04's bits**: the activations are rounded to E4M3; the weights are the stored ones |
 | `k03_small_m/` | `spk_small_linear`: K03 for few tiles and up to 8 rows, with column slices summed in the block, split K without atomics, stagger |
 | `hosttest/` | The CPU tests. They run the kernel sources above under an emulation of the instruction and compare with `sparkplug-core` |
 | `bench/bench.cu`, `bench/mxf8.cuh` | `proto_bench`, for the lane that owns the GPU |
@@ -49,8 +49,8 @@ GPU is shared. Activations and routes are always synthetic, and so are the weigh
 | 2 | `proto_bench rate` | `mxf4` makes at least as many MMAs a nanosecond as `f16`. At a ratio r the tensor time of P1 is 1/r of K08's |
 | 3 | `proto_bench experts --alone` | a profile beats `K08`, its errors are within 5e-3, and no row differs from the same row alone |
 | 4 | `proto_bench small`, also `--rows 3` | a cut beats `K03`. Only those of 8 slices and 1 part keep its bits. Independent of steps 1 to 3 |
-| 5 | `proto_bench linear --rows N --shape NAME` | `quant + gemm` beats `K04` by 15%: the column `x K04`, a median of ratios taken turn by turn |
-| 6 | `proto_bench accuracy --slice FILE` | never by itself: it prints what the FP8 path costs in accuracy on real weights, 2.7 to 3.8% of a matrix's output, which is a decision and not a bound |
+| 5 | `proto_bench linear --rows N --shape NAME` | `quant + gemm` beats `K04` by 15%: the column `x K04`, a median of ratios taken turn by turn. `--copy` times the MXFP8 copy of an INT4 matrix in the same turns, for comparison only |
+| 6 | `proto_bench accuracy --slice FILE` | never by itself: it prints what the FP8 path costs in accuracy on real weights, about 2.7% of a matrix's output (3.8% with an MXFP8 copy of an INT4 matrix), which is a decision and not a bound |
 
 - `patches/k08-prefill-grid.patch` was meant to be applied before step 3. Measured: K08 takes the same time with and without it
   (16.0 and 16.0 ms a layer at 512 rows, 112.7 and 113.6 ms at 8,192).
