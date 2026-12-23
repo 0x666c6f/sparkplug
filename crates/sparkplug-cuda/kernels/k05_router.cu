@@ -25,6 +25,10 @@
  */
 #include "common.cuh"
 
+#ifndef SPK_L2HINT_K05
+#define SPK_L2HINT_K05 (SPK_L2_HINTS ? 2 : 0) /* spk_ld_weight: the decode kernels' 16-byte words of the gate (common.cuh) */
+#endif
+
 namespace {
 
 constexpr uint32_t kMaxExperts = 1024; /* a lane's experts fit a 32-bit mask */
@@ -68,19 +72,29 @@ __device__ __forceinline__ float gate_dot8(float s, const uint4& w, const uint4&
 /* A block is four warps, so that one fits an SM beside a block of `k_linear_u4_rows` (72 registers a
  * thread, 24 warps). WORDS: 16-byte words of a gate row a lane has in flight; 12 are all of its share
  * at d = 3072. They are requested before the wait for the activations, which arrive as whole lines,
- * all of a block's at once, in the SM's L1, where every warp then finds them. */
+ * all of a block's at once, in the SM's L1, where every warp then finds them. The launcher sets `wide`
+ * where the gate's rows and x's are whole 16-byte words at multiples of 16, as the model's are; any
+ * other gate is read by the BF16 value, without an L2 hint. */
 constexpr uint32_t kGateBlockWarps = 4;
 template <uint32_t R, uint32_t WORDS>
 __global__ void __launch_bounds__(kGateBlockWarps * 32) k_router_gate(RouterP p, uint32_t m_rows) {
   const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
   const uint32_t e = blockIdx.x * kGateBlockWarps + warp, words = p.d / 8u;
   const uint16_t* wr = p.gate + (uint64_t)e * p.d;
+  const uint64_t l2_policy = spk_l2_policy<SPK_L2HINT_K05>();
   uint4 wv[WORDS];
-  auto request = [&](uint32_t i0) {
+  auto request = [&](uint32_t i0, bool early) {
 #pragma unroll
-    for (uint32_t j = 0; j < WORDS; j++) wv[j] = p.wide && e < p.e && i0 + 32u * j < words ? __ldg((const uint4*)wr + i0 + 32u * j) : make_uint4(0u, 0u, 0u, 0u);
+    for (uint32_t j = 0; j < WORDS; j++) {
+      const uint4* at = (const uint4*)wr + i0 + 32u * j;
+      if (!p.wide || e >= p.e || i0 + 32u * j >= words) {
+        wv[j] = make_uint4(0u, 0u, 0u, 0u);
+      } else {
+        wv[j] = early ? spk_ld_weight_early<SPK_L2HINT_K05>(at, l2_policy) : spk_ld_weight<SPK_L2HINT_K05>(at, l2_policy);
+      }
+    }
   };
-  request(lane);
+  request(lane, true);
   spk_pdl_entry();
   const uint32_t row0 = p.row_sel == SPK_ROWS_COMMIT ? p.ctl->commit_row : 0u;
   const uint16_t* x = p.x + (uint64_t)row0 * p.d;
@@ -94,7 +108,7 @@ __global__ void __launch_bounds__(kGateBlockWarps * 32) k_router_gate(RouterP p,
     }
     if (e >= p.e) return;
     for (uint32_t i0 = lane; i0 < words; i0 += 32u * WORDS) {
-      if (i0 != lane) request(i0);
+      if (i0 != lane) request(i0, false);
 #pragma unroll
       for (uint32_t j = 0; j < WORDS; j++) {
         const uint32_t i = i0 + 32u * j;
@@ -126,8 +140,12 @@ __global__ void __launch_bounds__(kGateBlockWarps * 32) k_router_gate(RouterP p,
 /* router_gate for a batch: a block takes kGateRows rows and 2 · kGateWarps experts, a warp two
  * experts; the block's rows are staged in shared memory, so the grid reads the gate from memory
  * once and a weight serves kGateRows products per load. A lane adds the products router_gate's lane
- * adds, in the same order. Shared: x[kGateRows][d] BF16. */
+ * adds, in the same order. Shared: x[kGateRows][d] BF16.
+ *
+ * The blocks of the other rows read the same gate rows again, from L2. So these loads ask for 256-byte
+ * blocks as router_gate's do, but not to be evicted first. */
 constexpr uint32_t kGateRows = 8, kGateWarps = 16, kGateAhead = 4;
+constexpr int kGateRowsHint = SPK_L2HINT_K05 == 2 ? 1 : SPK_L2HINT_K05;
 __global__ void __launch_bounds__(kGateWarps * 32) k_router_gate_rows(RouterP p) {
   extern __shared__ uint8_t sm[];
   constexpr uint32_t T = kGateWarps * 32u;
@@ -156,7 +174,7 @@ __global__ void __launch_bounds__(kGateWarps * 32) k_router_gate_rows(RouterP p)
     for (uint32_t k = 0; k < 2u; k++)
 #pragma unroll
       for (uint32_t j = 0; j < kGateAhead; j++)
-        wv[k][j] = k < ne && i0 + 32u * j < words ? __ldg(w + (uint64_t)k * words + i0 + 32u * j) : make_uint4(0u, 0u, 0u, 0u);
+        wv[k][j] = k < ne && i0 + 32u * j < words ? spk_ld_weight<kGateRowsHint>(w + (uint64_t)k * words + i0 + 32u * j) : make_uint4(0u, 0u, 0u, 0u);
 #pragma unroll
     for (uint32_t j = 0; j < kGateAhead; j++) {
       const uint32_t i = i0 + 32u * j;

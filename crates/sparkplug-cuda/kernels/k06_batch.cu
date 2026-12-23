@@ -144,6 +144,7 @@ constexpr uint32_t kW1Xs = kRoutes * (kW1Pairs + 1u), kW1Scales = 96u;
 constexpr uint32_t kW1Words = kW1Xs + 4u * kW1Scales + kRoutes * 64u + 2u * kRoutes + 1u;
 
 __global__ void __launch_bounds__(128) k_expert_batch_w1(ExpP p) {
+  const uint64_t l2_policy = spk_l2_policy<SPK_L2HINT_K06>();
   spk_pdl_entry();
   extern __shared__ uint32_t smem[];
   const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, q = lane >> 2, tq = lane & 3u;
@@ -254,6 +255,7 @@ constexpr uint32_t kW2ScaleRow = 33; /* words between the scales of two rows: a 
 constexpr uint32_t kW2Words = 2u * kW2Xs + kW2Warps * 16u * kW2ScaleRow + kRoutes + 1u;
 
 __global__ void __launch_bounds__(kW2Threads) k_expert_batch_w2(ExpP p) {
+  const uint64_t l2_policy = spk_l2_policy<SPK_L2HINT_K06>();
   spk_pdl_entry();
   extern __shared__ uint32_t smem[];
   constexpr uint32_t ST = kRoutes * kLinePairs / kW2Threads; /* words of a window a thread stages */

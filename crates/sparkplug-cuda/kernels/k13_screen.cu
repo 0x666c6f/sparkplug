@@ -61,9 +61,9 @@
 #include "head_rescore.cuh"
 
 #ifndef SPK_L2HINT_K13
-#define SPK_L2HINT_K13 2 /* spk_ld_weight: the Q2 screen's code and parameter lines, where both are read whole (common.cuh) */
+#define SPK_L2HINT_K13 (SPK_L2_HINTS ? 2 : 0) /* spk_ld_weight: the Q2 screen's code and parameter lines, where both are read whole (common.cuh) */
 #endif
-#define K13_LDW(ptr) spk_ld_weight<SPK_L2HINT_K13>(ptr)
+#define K13_LDW(ptr) spk_ld_weight<SPK_L2HINT_K13>(ptr, l2_policy)
 
 namespace {
 
@@ -161,11 +161,12 @@ __global__ void __launch_bounds__(kScreenThreads, 2) k_head_screen(HScreenP p) {
   const uint4* cw = p.codes + (uint64_t)tile * p.groups * 16u + j;
   const uint4* pw = (const uint4*)(p.params + (uint64_t)tile * p.groups * 16u) + j;
   /* The first weights before the wait for x: no kernel writes them. */
+  const uint64_t l2_policy = spk_l2_policy<SPK_L2HINT_K13>();
   uint4 n0 = make_uint4(0u, 0u, 0u, 0u), n1 = n0, np = n0;
   if (live) {
-    n0 = K13_LDW(cw);
-    n1 = K13_LDW(cw + 8);
-    np = K13_LDW(pw);
+    n0 = spk_ld_weight_early<SPK_L2HINT_K13>(cw, l2_policy);
+    n1 = spk_ld_weight_early<SPK_L2HINT_K13>(cw + 8, l2_policy);
+    np = spk_ld_weight_early<SPK_L2HINT_K13>(pw, l2_policy);
   }
   spk_pdl_wait();
   if (blockIdx.x == 0u) open_call(p, tid);
@@ -281,6 +282,7 @@ __global__ void __launch_bounds__(W * 32, 1) k_head_screen_rows(HScreenP p) {
   constexpr uint32_t kPer = 4u * (uint32_t)T; /* tiles of a unit */
   constexpr bool kLines = RB <= 8;            /* parameters by the line; with more rows the sums need the registers */
   constexpr int kHint = kLines ? SPK_L2HINT_K13 : 0;
+  const uint64_t l2_policy = spk_l2_policy<kHint>();
   float* wmax = xs + p.win * (uint32_t)RB;
   const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, j = lane & 7u, nthreads = blockDim.x;
   const uint32_t u0 = (uint32_t)((uint64_t)blockIdx.x * p.units / gridDim.x), u1 = (uint32_t)((uint64_t)(blockIdx.x + 1u) * p.units / gridDim.x);
@@ -294,23 +296,24 @@ __global__ void __launch_bounds__(W * 32, 1) k_head_screen_rows(HScreenP p) {
   const uint32_t* pw[T];       /* the tile's parameters */
   uint4 n1[T], n2[T], nl[T];   /* codes and (kLines) parameters in flight */
   uint32_t np[T][2], par[T][4];
-  auto request_half = [&](uint4* dst, uint32_t h) {
+  auto request = [&](const uint4* at, bool early) { return early ? spk_ld_weight_early<kHint>(at, l2_policy) : spk_ld_weight<kHint>(at, l2_policy); };
+  auto request_half = [&](uint4* dst, uint32_t h, bool early = false) {
 #pragma unroll
-    for (int t = 0; t < T; t++) dst[t] = spk_ld_weight<kHint>(cw[t] + (uint64_t)h * 8u);
+    for (int t = 0; t < T; t++) dst[t] = request(cw[t] + (uint64_t)h * 8u, early);
   };
   /* Group g's parameters; by the line, those of g (even) and g + 1. */
-  auto request_params = [&](uint32_t g) {
+  auto request_params = [&](uint32_t g, bool early = false) {
 #pragma unroll
     for (int t = 0; t < T; t++) {
       if constexpr (kLines) {
-        nl[t] = spk_ld_weight<kHint>((const uint4*)(pw[t] + (uint64_t)g * 16u) + j);
+        nl[t] = request((const uint4*)(pw[t] + (uint64_t)g * 16u) + j, early);
       } else {
         np[t][0] = __ldg(pw[t] + (uint64_t)g * 16u + j);
         np[t][1] = __ldg(pw[t] + (uint64_t)g * 16u + j + 8u);
       }
     }
   };
-  auto open_round = [&](uint32_t r) {
+  auto open_round = [&](uint32_t r, bool early = false) {
     const uint32_t u = u0 + r * (uint32_t)W + warp;
 #pragma unroll
     for (int t = 0; t < T; t++) {
@@ -321,13 +324,13 @@ __global__ void __launch_bounds__(W * 32, 1) k_head_screen_rows(HScreenP p) {
       pw[t] = p.params + at;
     }
     if (u < u1) {
-      request_half(n1, 0u);
-      request_half(n2, 1u);
-      request_params(0u);
+      request_half(n1, 0u, early);
+      request_half(n2, 1u, early);
+      request_params(0u, early);
     }
     return u < u1;
   };
-  bool busy = open_round(0u);
+  bool busy = open_round(0u, true);
   spk_pdl_wait();
   if (blockIdx.x == 0u) open_call(p, tid);
   for (uint32_t i = tid; i < p.win * (uint32_t)RB; i += nthreads) {

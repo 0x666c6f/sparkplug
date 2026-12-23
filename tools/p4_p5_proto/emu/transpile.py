@@ -8,6 +8,7 @@ statement is replaced by the line RULES gives for its text, with the statement's
 a rule is an error, so a kernel that starts to use another instruction does not pass unseen. All other
 text stays as it is, line for line.
 """
+import itertools
 import re
 import sys
 from pathlib import Path
@@ -32,14 +33,18 @@ RULES = {
     "griddepcontrol.launch_dependents;": ";",
     "prefetch.global.L2 [%0];": "(void)({0});",
     "createpolicy.fractional.L2::evict_first.b64 %0, 1.0;": "{0} = 0;",
+    "createpolicy.fractional.L2::evict_last.b64 %0, 1.0;": "{0} = 0;",
+    "ld.global.nc.L1::no_allocate.L2::evict_first.L2::256B.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];":
+        "{{ const uint32_t* p_ = (const uint32_t*)({8}); {0} = emu::load(p_); {1} = emu::load(p_ + 1); {2} = emu::load(p_ + 2); {3} = emu::load(p_ + 3); "
+        "{4} = emu::load(p_ + 4); {5} = emu::load(p_ + 5); {6} = emu::load(p_ + 6); {7} = emu::load(p_ + 7); }}",
 }
-for hint in ("L2::256B", "L2::cache_hint.L2::256B"):
-    policy = ", %{}" if "cache_hint" in hint else ""
-    used = " (void)({{{}}});" if policy else ""
-    RULES[f"ld.global.nc.L1::no_allocate.{hint}.b32 %0, [%1]{policy.format(2)};"] = "{0} = emu::load({1});" + used.format(2).replace("{{", "{").replace("}}", "}")
-    RULES[f"ld.global.nc.L1::no_allocate.{hint}.b64 %0, [%1]{policy.format(2)};"] = "{0} = emu::load({1});" + used.format(2).replace("{{", "{").replace("}}", "}")
-    RULES[f"ld.global.nc.L1::no_allocate.{hint}.v4.u32 {{%0, %1, %2, %3}}, [%4]{policy.format(5)};"] = (
-        "{{ const uint4 v_ = emu::load({4}); {0} = v_.x; {1} = v_.y; {2} = v_.z; {3} = v_.w; }}" + used.format(5).replace("{{", "{").replace("}}", "}")
+# The other loads of spk_l2hint.cuh, from a `const void*`. The path, the hint and the policy mean nothing here.
+for path, hint in itertools.product((".nc", ""), ("L2::256B", "L2::cache_hint.L2::256B", "L2::cache_hint")):
+    ld, policy = f"ld.global{path}.L1::no_allocate.{hint}", "cache_hint" in hint
+    for width, word in (("b32", "uint32_t"), ("b64", "unsigned long long")):
+        RULES[f"{ld}.{width} %0, [%1]{', %2' * policy};"] = f"{{0}} = emu::load((const {word}*)({{1}}));" + " (void)({2});" * policy
+    RULES[f"{ld}.v4.u32 {{%0, %1, %2, %3}}, [%4]{', %5' * policy};"] = (
+        "{{ const uint4 v_ = emu::load((const uint4*)({4})); {0} = v_.x; {1} = v_.y; {2} = v_.z; {3} = v_.w; }}" + " (void)({5});" * policy
     )
 
 ASM = re.compile(r"\basm\b\s*(?:volatile\b\s*)?\(")

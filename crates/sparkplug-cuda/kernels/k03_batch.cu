@@ -117,6 +117,7 @@ __global__ void __launch_bounds__(W * 32, 1) k_linear_u4_batch(BatchP bp) {
       asm volatile("prefetch.global.L2 [%0];" ::"l"(lane + 1u < kLines ? tp + (uint64_t)line * 128u : tp + (uint64_t)G * 288u + ((g0 + (f - f / span * span)) >> 4) * 128u));
     }
   };
+  const uint64_t l2_policy = spk_l2_policy<SPK_L2HINT_K03>();
   uint32_t n0 = 0, n1 = 0, nsc = 0, nzp = 0;
   auto request = [&](uint32_t at, uint32_t g, bool first) {
     const uint32_t* tw = (const uint32_t*)(p.w + (uint64_t)at * p.stride) + lane;
@@ -290,6 +291,7 @@ __global__ void __launch_bounds__(W * 32, 1) k_linear_fp16_batch(BatchP bp) {
       if (FMT == W_INT4) spk_prefetch_l2(tp + (uint64_t)G * 288u + (uint64_t)g0 * 8u, (uint64_t)(g1 - g0) * 8u, lane, 32u);
     }
   };
+  const uint64_t l2_policy = spk_l2_policy<SPK_L2HINT_K03>();
   build_lut<FMT>(lut, tid, nthreads);
   ahead(tile);
   spk_pdl_entry();
@@ -357,8 +359,8 @@ __global__ void __launch_bounds__(W * 32, 1) k_linear_fp16_batch(BatchP bp) {
 #pragma unroll
         for (uint32_t j = 0; j < 2u; j++) {
           if (gb + j < gz) {
-            load_a_raw<FMT>(rq[j][0], tp, 2u * (gb + j), lane, p.k);
-            load_a_raw<FMT>(rq[j][1], tp, 2u * (gb + j) + 1u, lane, p.k);
+            load_a_raw<FMT>(rq[j][0], tp, 2u * (gb + j), lane, p.k, l2_policy);
+            load_a_raw<FMT>(rq[j][1], tp, 2u * (gb + j) + 1u, lane, p.k, l2_policy);
             gq[j].load(tp, G, gb + j, r_lo);
           }
         }

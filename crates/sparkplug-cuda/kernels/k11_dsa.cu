@@ -838,6 +838,68 @@ __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t codes) {
   return r;
 }
 
+#ifndef SPK_L2HINT_K12
+#define SPK_L2HINT_K12 (SPK_L2_HINTS ? 2 : 0) /* the KV rows of k_smqa_tc: 2 kv_rows_by_sector, 0 kv_rows_by_line */
+#endif
+static_assert(SPK_L2HINT_K12 == 0 || SPK_L2HINT_K12 == 2, "K12's KV rows have no other mode");
+
+/* The KV rows of a chunk, copied into shared memory so that each starts at offset 0 of its `kvb` bytes:
+ * warp w takes positions w, w + 8, w + 16 and w + 24. A row that is not selected (spos < 0) is zeros, so
+ * that its values add nothing. Rows are 4-byte aligned and have up to 528 bytes, so one lies in
+ * at most six lines.
+ *
+ * By the sector: a row of 528 bytes at a multiple of 16, as the model's are, is five lines but only 17
+ * sectors of 32 bytes. The rows beside a selected one are other positions, so a thread loads only
+ * 16-byte pieces that hold bytes of its row, and their lines leave L2 first (spk_ld_gather16;
+ * ADR-013 §5.2). A piece lies on a multiple of 16 in memory, wherever the row starts, and the thread
+ * stores the words of it that are the row's. Loads 0 … 3: the first four lines of a row, 32 threads;
+ * loads 4 and 5: the fifth and the sixth line of all four rows, eight threads each. */
+__device__ __forceinline__ void kv_rows_by_sector(uint32_t* rowsm, const int32_t* spos, const uint8_t* kv, uint32_t kvb, uint32_t warp, uint32_t lane, uint64_t l2_policy) {
+  uint4 w[6];
+  int32_t at[6]; /* the first byte of a piece, from the start of its row */
+#pragma unroll
+  for (uint32_t n = 0; n < 6u; n++) {
+    const int32_t s = spos[warp + 8u * (n < 4u ? n : lane >> 3)];
+    const uintptr_t a = (uintptr_t)(kv + (uint64_t)(s < 0 ? 0 : s) * kvb), a0 = a & ~(uintptr_t)127u;
+    const uint32_t piece = (n < 4u ? lane : n * 8u + (lane & 7u)) * 16u;
+    at[n] = (int32_t)piece - (int32_t)(a - a0);
+    w[n] = s >= 0 && at[n] > -16 && at[n] < (int32_t)kvb ? spk_ld_gather16((const void*)(a0 + piece), l2_policy) : make_uint4(0u, 0u, 0u, 0u);
+  }
+#pragma unroll
+  for (uint32_t n = 0; n < 6u; n++) {
+    uint32_t* dst = rowsm + (warp + 8u * (n < 4u ? n : lane >> 3)) * (kvb / 4u);
+    const uint32_t v[4] = {w[n].x, w[n].y, w[n].z, w[n].w};
+#pragma unroll
+    for (int32_t j = 0; j < 4; j++) {
+      const int32_t b = at[n] + 4 * j;
+      if (b >= 0 && b < (int32_t)kvb) dst[b >> 2] = v[j];
+    }
+  }
+}
+
+/* The same by whole lines, a word a thread, without a hint. */
+__device__ __forceinline__ void kv_rows_by_line(uint32_t* rowsm, const int32_t* spos, const uint8_t* kv, uint32_t kvb, uint32_t warp, uint32_t lane) {
+  int32_t s[4];
+  uint32_t o[4], w[4][6];
+#pragma unroll
+  for (uint32_t i = 0; i < 4u; i++) {
+    s[i] = spos[warp + 8u * i];
+    const uintptr_t a = (uintptr_t)(kv + (uint64_t)(s[i] < 0 ? 0 : s[i]) * kvb), a0 = a & ~(uintptr_t)127u;
+    o[i] = (uint32_t)(a - a0);
+    const uint32_t nl = (o[i] + kvb + 127u) >> 7;
+#pragma unroll
+    for (uint32_t l = 0; l < 6u; l++) w[i][l] = (s[i] >= 0 && l < nl) ? ((const uint32_t*)a0)[l * 32u + lane] : 0u;
+  }
+#pragma unroll
+  for (uint32_t i = 0; i < 4u; i++) {
+    uint32_t* dst = rowsm + (warp + 8u * i) * (kvb / 4u);
+#pragma unroll
+    for (uint32_t l = 0; l < 6u; l++) {
+      const int32_t at = (int32_t)(l * 128u + lane * 4u) - (int32_t)o[i];
+      if (at >= 0 && (uint32_t)at < kvb) dst[at >> 2] = w[i][l];
+    }
+  }
+}
 
 const uint32_t kPaStride = 40; /* BF16 per head row of the probability fragments: 32 positions + pad */
 
@@ -851,11 +913,12 @@ const uint32_t kPaStride = 40; /* BF16 per head row of the probability fragments
  * split into a BF16 high part and a BF16 low part, two products, so the weights carry 16 bits.
  * Within a k-step the tensor core's k index 2t, 2t+1, 2t+8, 2t+9 is the physical 4t … 4t+3 (any
  * order of a sum's terms is a valid order for the tensor core), which makes each lane's part of
- * an operand one contiguous load.
+ * an operand one contiguous load. Unlike `k_smqa` it copies the KV rows by the sector.
  *
  * Needs head_dim a multiple of 32, at most 256; at most 16 heads. Shared: rows[32][kvb] |
  * part[2][16][32] f32 | pa[groups][2][16][kPaStride] bf16 | pos[32] | run[3][16] | flag. */
 __global__ void __launch_bounds__(256, 2) k_smqa_tc(SmqaP p) {
+  const uint64_t l2_policy = spk_l2_policy<SPK_L2HINT_K12>();
   spk_pdl_entry();
   extern __shared__ uint32_t smw[];
   const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5, g8 = lane >> 2, t4 = lane & 3u;
@@ -919,29 +982,10 @@ __global__ void __launch_bounds__(256, 2) k_smqa_tc(SmqaP p) {
       __syncthreads();
       continue;
     }
-    /* The chunk's KV rows, line by line (warp w: positions w, w + 8, …); a row that is not
-     * selected is zeros, so that its values add nothing. */
-    {
-      int32_t s[4];
-      uint32_t o[4], w[4][6];
-#pragma unroll
-      for (uint32_t i = 0; i < 4u; i++) {
-        s[i] = spos[warp + 8u * i];
-        const uintptr_t a = (uintptr_t)(kv + (uint64_t)(s[i] < 0 ? 0 : s[i]) * kvb), a0 = a & ~(uintptr_t)127u;
-        o[i] = (uint32_t)(a - a0);
-        const uint32_t nl = (o[i] + kvb + 127u) >> 7;
-#pragma unroll
-        for (uint32_t l = 0; l < 6u; l++) w[i][l] = (s[i] >= 0 && l < nl) ? ((const uint32_t*)a0)[l * 32u + lane] : 0u;
-      }
-#pragma unroll
-      for (uint32_t i = 0; i < 4u; i++) {
-        uint32_t* dst = rowsm + (warp + 8u * i) * wpr;
-#pragma unroll
-        for (uint32_t l = 0; l < 6u; l++) {
-          const int32_t at = (int32_t)(l * 128u + lane * 4u) - (int32_t)o[i];
-          if (at >= 0 && (uint32_t)at < kvb) dst[at >> 2] = w[i][l];
-        }
-      }
+    if constexpr (SPK_L2HINT_K12 != 0) {
+      kv_rows_by_sector(rowsm, spos, kv, kvb, warp, lane, l2_policy);
+    } else {
+      kv_rows_by_line(rowsm, spos, kv, kvb, warp, lane);
     }
     __syncthreads();
 

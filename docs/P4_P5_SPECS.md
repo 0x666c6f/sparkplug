@@ -249,7 +249,7 @@ the far rows of W1 and W2, over all experts and in the worst one, at start-up.
 | `k_s2_line<1,2,1>` (W2) | 40 | 0 | 0 / 0 | `k_expert_line<1,2,1,1>` | 40 | 0 | 0 / 0 |
 | `k_s2_wide<1,1>` | 70 | 0 | 0 / 0 | `k_expert<1,1,4>` | 68 | 0 | 0 / 0 |
 | `k_s2_wide<1,2>` | 70 | 0 | 0 / 0 | `k_expert<1,2,4>` | 80 | 0 | 0 / 0 |
-| `k_s2_line<2,1,1>` (format 22) | 48 | 0 | 0 / 0 | `k_expert_line<1,1,1,1>` | 40 | 0 | 0 / 0 |
+| `k_s2_line<2,1,1>` (format 22) | 40 | 0 | 0 / 0 | `k_expert_line<1,1,1,1>` | 40 | 0 | 0 / 0 |
 | `k_s2_line<2,1,3>` (format 22) | 47 | 0 | 0 / 0 | `k_expert_line<1,1,3,1>` | 48 | 0 | 0 / 0 |
 | `k_s2_wide<2,1>` (format 22) | 70 | 0 | 0 / 0 | `k_expert<1,1,4>` | 68 | 0 | 0 / 0 |
 | `k_s2_pack` | 64 | 0 | 0 / 0 | | | | |
@@ -263,9 +263,10 @@ the far rows of W1 and W2, over all experts and in the worst one, at start-up.
   loops around the MMAs have no spill instruction `[MEASURED-COMPILE: the SASS]`.
 - The lint of `build.rs` (a 32-bit uniform LEA used as an address) finds nothing in any object.
 - The hooks change no figure of `main`'s 25 expert kernels.
-- W1 of one row takes 48 registers in format 22, and 40 with planes made at load: the registers of an SM then hold ten
-  of its blocks instead of twelve `[ESTIMATE: 65,536 registers, 128 threads a block]`. Eight other ways to write the
-  far rows' address did not change that.
+- W1 of one row takes 40 registers in format 22 as well, so an SM holds twelve of its blocks, as with planes made at
+  load `[ESTIMATE: 65,536 registers, 128 threads a block]`. It took 48, room for ten, while every load made an eviction
+  policy of its own. Eight other ways to write the far rows' address did not change that; one policy for the whole
+  kernel did (ADR-013 §8.6).
 - Shared memory of a block: `k_expert_ring` 80,912 B with 512 experts; the S2 kernels as much as those they stand for
   (2,144 to 8,976 B in a step).
 

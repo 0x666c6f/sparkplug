@@ -88,6 +88,10 @@ All notable changes to this project are documented in this file. The format is b
   the one for one question at a time.
 - A stop has 20 s to save conversations to the SSD (`--ssd-cache`), not 10 s: a drive that others keep busy needs them.
 - `sparkplug doctor` warns when so little of the drive is free that the SSD prefix cache would save nothing.
+- Two more kinds of loads tell the L2 cache what they read: the router's weights, and the rows that sparse attention
+  gathers from the KV cache, as the weight matrices, the experts and the screen of the LM head did before. Building with
+  `SPARKPLUG_NVCC_FLAGS=-DSPK_L2_HINTS=0` leaves all of these hints out. What the new ones are worth has not been
+  measured on a GPU yet ([ADR-013](docs/ADRs/ADR-013-eagle3-3tap-dualstream-mxfp4s2.md) §8.6).
 - A request whose logits are not numbers ends alone, with 500 `numeric_fault`, and the others go on. It used to end them
   all, and the server with them. The server asks for its known answers at once (`--self-check`), and still exits with
   code 9 if one of them is wrong, or with the fourth such request within five minutes. `/metrics` counts them in

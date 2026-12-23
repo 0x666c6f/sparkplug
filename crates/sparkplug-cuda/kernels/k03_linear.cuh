@@ -14,9 +14,9 @@
 #include "common.cuh"
 
 #ifndef SPK_L2HINT_K03
-#define SPK_L2HINT_K03 2 /* spk_ld_weight: the decode kernels' weight words (common.cuh); G-L2, M2_NOTES.md §9 */
+#define SPK_L2HINT_K03 (SPK_L2_HINTS ? 2 : 0) /* spk_ld_weight: the decode kernels' weight words (common.cuh); G-L2, M2_NOTES.md §9 */
 #endif
-#define K03_LDW(ptr) spk_ld_weight<SPK_L2HINT_K03>(ptr)
+#define K03_LDW(ptr) spk_ld_weight<SPK_L2HINT_K03>(ptr, l2_policy)
 
 namespace {
 
@@ -73,9 +73,9 @@ __device__ __forceinline__ void build_lut(uint32_t* lut, uint32_t tid, uint32_t 
 
 /* The A fragment of lane `lane` for sub-tile `sub` (= 2g + s) of a tile, in two halves: the
  * lane's raw words (what is in flight), then the fragment. `k` is the row length of a row-major
- * BF16 matrix. */
+ * BF16 matrix, `l2_policy` the kernel's (spk_l2_policy). */
 template <int FMT>
-__device__ __forceinline__ void load_a_raw(uint32_t r[4], const uint8_t* tile, uint32_t sub, uint32_t lane, uint32_t k) {
+__device__ __forceinline__ void load_a_raw(uint32_t r[4], const uint8_t* tile, uint32_t sub, uint32_t lane, uint32_t k, uint64_t l2_policy) {
   if (FMT == W_INT4) {
     r[0] = K03_LDW((const uint32_t*)tile + sub * 32u + lane);
   } else if (FMT == W_MXFP8) {

@@ -1,5 +1,6 @@
 //! L2 hints for streamed loads on `sm_121a` (ADR-013 §5): which hint an access pattern should
-//! carry, and the PTX that carries it.
+//! carry, and the PTX that carries it. The kernels take that PTX from
+//! `crates/sparkplug-cuda/kernels/spk_l2hint.cuh`, which the tests here hold to the generator.
 //!
 //! A global load has two independent L2 hints:
 //!
@@ -7,12 +8,15 @@
 //!   aligned block of that size around the access instead of only the 32-byte sectors it touches.
 //!   A contiguous stream uses every byte of every block, so the hint costs no bytes and makes fewer,
 //!   larger DRAM requests. A gather of short runs pays for the bytes around each run.
-//! - an **eviction priority**. A 128-bit load takes it as a 64-bit policy
+//! - an **eviction priority**. A load of up to 128 bits takes it as a 64-bit policy
 //!   (`createpolicy.fractional.L2::evict_first.b64`) passed with `.L2::cache_hint`. Only a 256-bit
 //!   load (`.v8.b32`) accepts `.L2::evict_first` / `.L2::evict_last` directly: ptxas rejects them on
 //!   `.v4.u32` ("requires '.v8.b32/.v4.b64' type"). A stream that passes through L2 once is
 //!   evict-first, so L2 keeps the small data the next kernels re-read (activations, routes, the
 //!   control block).
+//!
+//! Beside its hints a load has an [`Order`]: weights go through `ld.global.nc`, unless a load has to
+//! stay on its side of the launch's wait.
 //!
 //! What ptxas 13.0.88 makes of each form on `sm_121a`. This was read from the cuobjdump output, on
 //! CPU only; `ptxas_accepts_every_generated_form` re-checks it when `SPARKPLUG_CUDA_BIN` names a
@@ -20,12 +24,14 @@
 //!
 //! | PTX | SASS |
 //! |---|---|
-//! | `ld.global.nc.L1::no_allocate.L2::256B.v4.u32` | `LDG.E.NA.LTC256B.128.CONSTANT` (`LTC128B`, `LTC64B` likewise) |
+//! | `ld.global.nc.L1::no_allocate.L2::256B.v4.u32` | `LDG.E.NA.LTC256B.128.CONSTANT` (`LTC128B`, `LTC64B` likewise; `.64` for `.b64`, no width for `.b32`) |
 //! | `createpolicy.fractional.L2::evict_first.b64` + `… .L2::cache_hint.L2::256B.v4.u32` | `UMOV URn+1, 0x120` … `LDG.E.NA.LTC256B.128.CONSTANT R, desc[URn][…]` (`0x140` for evict-last) |
 //! | `ld.global.nc.L1::no_allocate.L2::evict_first.L2::256B.v8.b32` | `LDG.E.NA.EFL2.LTC256B.256.CONSTANT` (`ELL2` evict-last, `ENL2` plain) |
+//! | any of them without `.nc` | the same without `.CONSTANT` |
 //!
-//! Whether any of this is faster on GB10 is `[UNVERIFIED]`: none of it has run on the GPU. The hints
-//! remove no bytes. At best they move a stream from the practical 225 GB/s toward the measured 233.
+//! 256-byte blocks with evict-first made a K = 2 step 1.6% faster on the tiles and the experts
+//! (M2_NOTES.md §9). On the router gate and the KV rows they are `[UNVERIFIED]`. The hints remove no
+//! bytes from a stream. At best they move it from the practical 225 GB/s toward the measured 233.
 //! That is the same gap a second stream closes (ADR-013 §3), so the two gains do not add.
 
 /// The L2 fetch granularity a load asks for.
@@ -79,24 +85,54 @@ impl Evict {
     }
 }
 
-/// Bits per load instruction.
+/// Bits per load instruction. The address must be a multiple of the width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Width {
-    /// `.v4.u32`, 16-byte aligned (what sparkplug's kernels load today).
+    /// `.b32`: a thread's word of a tile or an expert record, its part of an MMA operand.
+    B32,
+    /// `.b64`: the same in MXFP8 tiles.
+    B64,
+    /// `.v4.u32`: the router gate, the Q2 screen, the KV rows.
     B128,
-    /// `.v8.b32`, 32-byte aligned.
+    /// `.v8.b32`. No kernel uses it yet.
     B256,
 }
 
 impl Width {
-    pub const ALL: [Width; 2] = [Width::B128, Width::B256];
+    pub const ALL: [Width; 4] = [Width::B32, Width::B64, Width::B128, Width::B256];
 
+    /// The output operands of the load.
     pub const fn regs(self) -> usize {
         match self {
+            Width::B32 | Width::B64 => 1,
             Width::B128 => 4,
             Width::B256 => 8,
         }
     }
+
+    const fn ptx_type(self) -> &'static str {
+        match self {
+            Width::B32 => ".b32",
+            Width::B64 => ".b64",
+            Width::B128 => ".v4.u32",
+            Width::B256 => ".v8.b32",
+        }
+    }
+}
+
+/// Whether a load stays on its side of the launch's wait (`griddepcontrol.wait`; `ACQBULK` in SASS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Order {
+    /// `ld.global.nc`: weights. The PTX memory model leaves non-coherent loads out, and ptxas puts
+    /// them behind the wait where it finds both in one basic block, `asm volatile` or not.
+    Free,
+    /// `ld.global`: state that an earlier launch wrote, which is there only behind the wait, and
+    /// weights that a kernel wants on their way in front of it.
+    Kept,
+}
+
+impl Order {
+    pub const ALL: [Order; 2] = [Order::Free, Order::Kept];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -107,32 +143,28 @@ pub struct Hint {
 
 /// A load of width `w` with hint `h` takes a policy operand (made by [`policy_ptx`]).
 pub fn takes_policy(h: Hint, w: Width) -> bool {
-    w == Width::B128 && h.evict != Evict::Normal
+    w != Width::B256 && h.evict != Evict::Normal
 }
 
-/// The `createpolicy` that makes the policy of a hinted 128-bit load; its result is `%0` (`"=l"`).
+/// The `createpolicy` that makes the policy of a hinted load; its result is `%0` (`"=l"`).
 pub fn policy_ptx(e: Evict) -> Option<String> {
     (e != Evict::Normal).then(|| format!("createpolicy.fractional.L2::evict_{}.b64 %0, 1.0;", e.name()))
 }
 
-/// The load, as inline-asm text: outputs `%0 … %{n−1}` (`"=r"`), the address `%n` (`"l"`), then
-/// the policy `%{n+1}` (`"l"`) when [`takes_policy`].
-pub fn load_ptx(h: Hint, w: Width) -> String {
+/// The load, as inline-asm text: outputs `%0 … %{n−1}` (`"=r"`, for 64 bits `"=l"`), the address
+/// `%n` (`"l"`), then the policy `%{n+1}` (`"l"`) when [`takes_policy`].
+pub fn load_ptx(h: Hint, w: Width, o: Order) -> String {
     let n = w.regs();
     let outs = (0..n).map(|i| format!("%{i}")).collect::<Vec<_>>().join(", ");
-    let (evict, ty) = match w {
-        Width::B128 => (if h.evict == Evict::Normal { "" } else { ".L2::cache_hint" }, ".v4.u32"),
-        Width::B256 => (
-            match h.evict {
-                Evict::Normal => "",
-                Evict::First => ".L2::evict_first",
-                Evict::Last => ".L2::evict_last",
-            },
-            ".v8.b32",
-        ),
+    let outs = if n == 1 { outs } else { format!("{{{outs}}}") };
+    let nc = if o == Order::Free { ".nc" } else { "" };
+    let (evict, policy) = match (h.evict, takes_policy(h, w)) {
+        (Evict::Normal, _) => ("", String::new()),
+        (_, true) => (".L2::cache_hint", format!(", %{}", n + 1)),
+        (Evict::First, false) => (".L2::evict_first", String::new()),
+        (Evict::Last, false) => (".L2::evict_last", String::new()),
     };
-    let policy = if takes_policy(h, w) { format!(", %{}", n + 1) } else { String::new() };
-    format!("ld.global.nc.L1::no_allocate{evict}{}{ty} {{{outs}}}, [%{n}]{policy};", h.prefetch.qualifier())
+    format!("ld.global{nc}.L1::no_allocate{evict}{}{} {outs}, [%{n}]{policy};", h.prefetch.qualifier(), w.ptx_type())
 }
 
 /// How a kernel reads one tensor in a step.
@@ -231,26 +263,45 @@ mod tests {
     #[test]
     fn the_forms_ptxas_accepts_are_the_forms_generated() {
         let h = |prefetch, evict| Hint { prefetch, evict };
-        assert_eq!(load_ptx(h(Prefetch::B256, Evict::Normal), Width::B128), "ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];");
+        let weight = |hint, w| load_ptx(hint, w, Order::Free);
+        assert_eq!(weight(h(Prefetch::B256, Evict::Normal), Width::B128), "ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4];");
         assert_eq!(
-            load_ptx(h(Prefetch::B256, Evict::First), Width::B128),
+            weight(h(Prefetch::B256, Evict::First), Width::B128),
             "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
         );
-        assert_eq!(load_ptx(h(Prefetch::None, Evict::First), Width::B128), "ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;");
+        assert_eq!(weight(h(Prefetch::B256, Evict::First), Width::B32), "ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.b32 %0, [%1], %2;");
+        assert_eq!(weight(h(Prefetch::B256, Evict::Normal), Width::B64), "ld.global.nc.L1::no_allocate.L2::256B.b64 %0, [%1];");
         assert_eq!(
-            load_ptx(h(Prefetch::B256, Evict::First), Width::B256),
+            weight(h(Prefetch::B256, Evict::First), Width::B256),
             "ld.global.nc.L1::no_allocate.L2::evict_first.L2::256B.v8.b32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+        );
+        // The KV rows, which K11 appends to: behind the wait, and no block size.
+        assert_eq!(
+            load_ptx(h(Prefetch::None, Evict::First), Width::B128, Order::Kept),
+            "ld.global.L1::no_allocate.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
         );
         assert_eq!(policy_ptx(Evict::First).unwrap(), "createpolicy.fractional.L2::evict_first.b64 %0, 1.0;");
         assert_eq!(policy_ptx(Evict::Normal), None);
-        // The direct eviction qualifier never reaches a 128-bit load.
-        for p in Prefetch::ALL {
-            for e in Evict::ALL {
-                let s = load_ptx(h(p, e), Width::B128);
-                assert!(!s.contains("evict_"), "{s}");
-                assert_eq!(s.contains("cache_hint"), takes_policy(h(p, e), Width::B128));
+        // The direct eviction qualifier reaches only the 256-bit load, a policy only the others.
+        for (hint, w, o) in forms() {
+            let s = load_ptx(hint, w, o);
+            assert_eq!(s.contains("evict_"), w == Width::B256 && hint.evict != Evict::Normal, "{s}");
+            assert_eq!(s.contains("cache_hint"), takes_policy(hint, w), "{s}");
+            assert_eq!(s.contains(".nc."), o == Order::Free, "{s}");
+        }
+    }
+
+    /// Every load the generator can make.
+    fn forms() -> Vec<(Hint, Width, Order)> {
+        let mut all = vec![];
+        for w in Width::ALL {
+            for evict in Evict::ALL {
+                for prefetch in Prefetch::ALL {
+                    all.extend(Order::ALL.map(|o| (Hint { prefetch, evict }, w, o)));
+                }
             }
         }
+        all
     }
 
     #[test]
@@ -299,34 +350,49 @@ mod tests {
         assert_eq!(choose(&DECODE_K2[10], &keep).evict, Evict::Last);
     }
 
+    /// ADR-013 §8's blueprint, now a header of the kernels.
     fn blueprint() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("blueprint/spk_l2hint.cuh")
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../sparkplug-cuda/kernels/spk_l2hint.cuh")
     }
 
-    /// The helpers of the blueprint header and the hint each one carries.
-    const HELPERS: [(&str, Hint, Width); 5] = [
-        ("spk_ld_stream16", Hint { prefetch: Prefetch::B256, evict: Evict::First }, Width::B128),
-        ("spk_ld_stream32", Hint { prefetch: Prefetch::B256, evict: Evict::First }, Width::B256),
-        ("spk_ld_gather16", Hint { prefetch: Prefetch::None, evict: Evict::First }, Width::B128),
-        ("spk_ld_block16", Hint { prefetch: Prefetch::B256, evict: Evict::Normal }, Width::B128),
-        ("spk_ld_keep16", Hint { prefetch: Prefetch::B256, evict: Evict::Last }, Width::B128),
+    const STREAM: Hint = Hint { prefetch: Prefetch::B256, evict: Evict::First };
+    const BLOCK: Hint = Hint { prefetch: Prefetch::B256, evict: Evict::Normal };
+
+    /// The helpers of the header, and the load in each.
+    const HELPERS: [(&str, Hint, Width, Order); 11] = [
+        ("spk_ld_stream4", STREAM, Width::B32, Order::Free),
+        ("spk_ld_stream8", STREAM, Width::B64, Order::Free),
+        ("spk_ld_stream16", STREAM, Width::B128, Order::Free),
+        ("spk_ld_stream16_early", STREAM, Width::B128, Order::Kept),
+        ("spk_ld_stream32", STREAM, Width::B256, Order::Free),
+        ("spk_ld_gather16", Hint { prefetch: Prefetch::None, evict: Evict::First }, Width::B128, Order::Kept),
+        ("spk_ld_block4", BLOCK, Width::B32, Order::Free),
+        ("spk_ld_block8", BLOCK, Width::B64, Order::Free),
+        ("spk_ld_block16", BLOCK, Width::B128, Order::Free),
+        ("spk_ld_block16_early", BLOCK, Width::B128, Order::Kept),
+        ("spk_ld_keep16", Hint { prefetch: Prefetch::B256, evict: Evict::Last }, Width::B128, Order::Free),
     ];
 
     #[test]
     fn the_blueprint_header_carries_the_generated_strings() {
         let h = std::fs::read_to_string(blueprint()).unwrap();
-        for (name, hint, w) in HELPERS {
+        for (name, hint, w, o) in HELPERS {
             let at = h.find(&format!(" {name}(")).unwrap_or_else(|| panic!("{name} missing"));
             let body = &h[at..at + h[at..].find("\n}\n").unwrap()];
-            assert!(body.contains(&format!("\"{}\"", load_ptx(hint, w))), "{name}: {}", load_ptx(hint, w));
+            // `volatile` is for the compiler before ptxas, which would move the asm otherwise.
+            let asm = if o == Order::Kept { "asm volatile" } else { "asm" };
+            let load = format!(" {asm}(\"{}\"", load_ptx(hint, w, o));
+            assert!(body.contains(&load), "{name}:{load}");
         }
         for e in [Evict::First, Evict::Last] {
             assert!(h.contains(&format!("\"{}\"", policy_ptx(e).unwrap())));
         }
+        let statements = h.matches("asm(\"").count() + h.matches("asm volatile(\"").count();
+        assert_eq!(statements, HELPERS.len() + 2, "a load or a policy that the generator did not make");
         // Every hint the decode step needs has a helper.
         for a in &DECODE_K2 {
             let c = choose(a, &Rules::default());
-            assert!(HELPERS.iter().any(|(_, hint, _)| *hint == c), "{}", a.name);
+            assert!(HELPERS.iter().any(|(_, hint, ..)| *hint == c), "{}", a.name);
         }
     }
 
@@ -346,6 +412,25 @@ mod tests {
         sass.lines().any(|l| l.contains("UMOV UR") && l.contains(&format!(", {word} ;")))
     }
 
+    /// The instruction ptxas makes of a load.
+    fn ldg_name(h: Hint, w: Width, o: Order) -> String {
+        let evict = match (w, h.evict) {
+            (Width::B256, Evict::Normal) => ".ENL2",
+            (Width::B256, Evict::First) => ".EFL2",
+            (Width::B256, Evict::Last) => ".ELL2",
+            _ => "",
+        };
+        let block = if h.prefetch == Prefetch::None { String::new() } else { format!(".LTC{}B", h.prefetch.bytes()) };
+        let width = match w {
+            Width::B32 => "",
+            Width::B64 => ".64",
+            Width::B128 => ".128",
+            Width::B256 => ".256",
+        };
+        let nc = if o == Order::Free { ".CONSTANT" } else { "" };
+        format!("LDG.E.NA{evict}{block}{width}{nc}")
+    }
+
     fn sass(bin: &Path, cubin: &Path) -> String {
         let out = Command::new(bin.join("cuobjdump")).arg("-sass").arg(cubin).output().unwrap();
         assert!(out.status.success());
@@ -361,29 +446,26 @@ mod tests {
         };
         let mut ptx = String::from(".version 9.0\n.target sm_121a\n.address_size 64\n");
         let mut kernels = vec![];
-        for w in Width::ALL {
-            for e in Evict::ALL {
-                for p in Prefetch::ALL {
-                    let h = Hint { prefetch: p, evict: e };
-                    let name = format!("k_{w:?}_{e:?}_{p:?}");
-                    let n = w.regs();
-                    let mut ld = load_ptx(h, w);
-                    // Operands, highest first so `%1` does not match inside `%10`.
-                    if takes_policy(h, w) {
-                        ld = ld.replace(&format!("%{}", n + 1), "%rd5");
-                    }
-                    ld = ld.replace(&format!("%{n}"), "%rd3");
-                    for i in (0..n).rev() {
-                        ld = ld.replace(&format!("%{i}"), &format!("%r{i}"));
-                    }
-                    let policy = if takes_policy(h, w) { policy_ptx(e).unwrap().replace("%0", "%rd5") } else { String::new() };
-                    let sum: String = (1..n).map(|i| format!("    add.u32 %r0, %r0, %r{i};\n")).collect();
-                    ptx += &format!(
-                        ".visible .entry {name}(.param .u64 a, .param .u64 b)\n{{\n    .reg .b64 %rd<8>;\n    .reg .b32 %r<12>;\n    ld.param.u64 %rd1, [a];\n    ld.param.u64 %rd2, [b];\n    cvta.to.global.u64 %rd3, %rd1;\n    cvta.to.global.u64 %rd4, %rd2;\n    {policy}\n    {ld}\n{sum}    st.global.u32 [%rd4], %r0;\n    ret;\n}}\n"
-                    );
-                    kernels.push((name, h, w));
-                }
+        for (h, w, o) in forms() {
+            let name = format!("k_{w:?}_{:?}_{:?}_{o:?}", h.evict, h.prefetch);
+            let n = w.regs();
+            let mut ld = load_ptx(h, w, o);
+            // Operands, highest first so `%1` does not match inside `%10`.
+            if takes_policy(h, w) {
+                ld = ld.replace(&format!("%{}", n + 1), "%rd5");
             }
+            ld = ld.replace(&format!("%{n}"), "%rd3");
+            let out = if w == Width::B64 { "%rd" } else { "%r" };
+            for i in (0..n).rev() {
+                ld = ld.replace(&format!("%{i}"), &format!("{out}{i}"));
+            }
+            let policy = if takes_policy(h, w) { policy_ptx(h.evict).unwrap().replace("%0", "%rd5") } else { String::new() };
+            let sum: String = (1..n).map(|i| format!("    add.u32 %r0, %r0, %r{i};\n")).collect();
+            ptx += &format!(
+                ".visible .entry {name}(.param .u64 a, .param .u64 b)\n{{\n    .reg .b64 %rd<8>;\n    .reg .b32 %r<12>;\n    ld.param.u64 %rd1, [a];\n    ld.param.u64 %rd2, [b];\n    cvta.to.global.u64 %rd3, %rd1;\n    cvta.to.global.u64 %rd4, %rd2;\n    {policy}\n    {ld}\n{sum}    st.global{} [%rd4], {out}0;\n    ret;\n}}\n",
+                if w == Width::B64 { ".b64" } else { ".b32" }
+            );
+            kernels.push((name, h, w, o));
         }
         let dir = scratch("ptx");
         let (src, cubin) = (dir.join("forms.ptx"), dir.join("forms.cubin"));
@@ -391,54 +473,53 @@ mod tests {
         let out = Command::new(bin.join("ptxas")).args(["-arch=sm_121a", "-o"]).arg(&cubin).arg(&src).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let text = sass(&bin, &cubin);
-        for (name, h, w) in kernels {
+        for (name, h, w, o) in kernels {
             let at = text.find(&format!("Function : {name}\n")).unwrap_or_else(|| panic!("{name}"));
             let end = text[at + 1..].find("Function : ").map_or(text.len(), |e| at + 1 + e);
             let body = &text[at..end];
             let ldg = body.lines().find(|l| l.contains("LDG")).unwrap_or_else(|| panic!("{name}: no LDG"));
-            let bits = if w == Width::B256 { ".256." } else { ".128." };
-            assert!(ldg.contains(bits), "{name}: {ldg}");
-            if h.prefetch != Prefetch::None {
-                assert!(ldg.contains(&format!(".LTC{}B.", h.prefetch.bytes())), "{name}: {ldg}");
-            } else {
-                assert!(!ldg.contains(".LTC"), "{name}: {ldg}");
-            }
-            let evict = [(Evict::First, ".EFL2."), (Evict::Last, ".ELL2."), (Evict::Normal, ".ENL2.")];
-            match (w, h.evict) {
-                (Width::B256, e) => assert!(ldg.contains(evict.iter().find(|x| x.0 == e).unwrap().1), "{name}: {ldg}"),
-                (Width::B128, Evict::Normal) => assert!(!policy_in(body, "0x120") && !policy_in(body, "0x140"), "{name}"),
-                // The policy becomes the load's descriptor: `desc[URn]` instead of the default.
-                (Width::B128, e) => assert!(policy_in(body, if e == Evict::First { "0x120" } else { "0x140" }), "{name}"),
+            assert_eq!(ldg.split_whitespace().find(|x| x.starts_with("LDG")), Some(ldg_name(h, w, o).as_str()), "{name}: {ldg}");
+            // The policy becomes the load's descriptor: `desc[URn]` instead of the default.
+            for (e, word) in [(Evict::First, "0x120"), (Evict::Last, "0x140")] {
+                assert_eq!(policy_in(body, word), takes_policy(h, w) && h.evict == e, "{name}");
             }
         }
         std::fs::remove_dir_all(dir).ok();
     }
 
-    /// The blueprint header compiles for sm_121a and its helpers keep their hints in SASS.
+    /// The header compiles for sm_121a, and each helper keeps its hint in SASS.
     #[test]
     fn nvcc_compiles_the_blueprint_header() {
         let Some(bin) = cuda_bin() else {
-            eprintln!("skipped: SPARKPLUG_CUDA_BIN is not set, so the blueprint header was not compiled");
+            eprintln!("skipped: SPARKPLUG_CUDA_BIN is not set, so spk_l2hint.cuh was not compiled");
             return;
         };
         let dir = scratch("cuh");
         let (src, cubin) = (dir.join("use.cu"), dir.join("use.cubin"));
-        let mut cu = format!("#include \"{}\"\n", blueprint().display());
-        cu += "__global__ void use_all(const uint8_t* w, uint32_t* out) {\n  const uint64_t first = spk_l2_policy_evict_first(), last = spk_l2_policy_evict_last();\n  uint32_t s = 0;\n";
-        cu += "  uint4 a = spk_ld_stream16(w, first); s += a.x + a.y + a.z + a.w;\n";
-        cu += "  spk_u32x8 b = spk_ld_stream32(w + 32); for (int i = 0; i < 8; ++i) s += b.v[i];\n";
-        cu += "  uint4 c = spk_ld_gather16(w + 64, first); s += c.x + c.y + c.z + c.w;\n";
-        cu += "  uint4 d = spk_ld_block16(w + 80); s += d.x + d.y + d.z + d.w;\n";
-        cu += "  uint4 e = spk_ld_keep16(w + 96, last); s += e.x + e.y + e.z + e.w;\n";
-        cu += "  out[threadIdx.x] = s;\n}\n";
+        // One kernel per helper.
+        let mut cu = format!("#include \"{}\"\n", blueprint().canonicalize().unwrap().display());
+        for (name, h, w, _) in HELPERS {
+            let policy = match (takes_policy(h, w), h.evict) {
+                (false, _) => "",
+                (true, Evict::Last) => ", spk_l2_policy_evict_last()",
+                (true, _) => ", spk_l2_policy_evict_first()",
+            };
+            cu += &format!(
+                "extern \"C\" __global__ void use_{name}(const uint8_t* w, void* out) {{ *(decltype({name}(w{policy}))*)out = {name}(w{policy}); }}\n"
+            );
+        }
         std::fs::write(&src, cu).unwrap();
         let out = Command::new(bin.join("nvcc")).args(["-arch=sm_121a", "-cubin", "-O3", "-o"]).arg(&cubin).arg(&src).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let text = sass(&bin, &cubin);
-        for needle in ["LTC256B.128.CONSTANT", "EFL2.LTC256B.256.CONSTANT", "LDG.E.NA.128.CONSTANT"] {
-            assert!(text.contains(needle), "{needle}\n{text}");
+        for (name, h, w, o) in HELPERS {
+            let body = text.split("Function : ").find(|f| f.starts_with(&format!("use_{name}\n"))).unwrap_or_else(|| panic!("{name}"));
+            let load = format!(" {} ", ldg_name(h, w, o));
+            assert_eq!(body.matches(&load).count(), 1, "{name}:{load}\n{body}");
+            for (e, word) in [(Evict::First, "0x120"), (Evict::Last, "0x140")] {
+                assert_eq!(policy_in(body, word), takes_policy(h, w) && h.evict == e, "{name}\n{body}");
+            }
         }
-        assert!(policy_in(&text, "0x120") && policy_in(&text, "0x140"), "{text}");
         std::fs::remove_dir_all(dir).ok();
     }
 }

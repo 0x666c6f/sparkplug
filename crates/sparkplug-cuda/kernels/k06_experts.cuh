@@ -11,9 +11,9 @@
 #include "common.cuh"
 
 #ifndef SPK_L2HINT_K06
-#define SPK_L2HINT_K06 2 /* spk_ld_weight: the code and scale lines of the line and batch kernels (common.cuh); G-L2, M2_NOTES.md §9 */
+#define SPK_L2HINT_K06 (SPK_L2_HINTS ? 2 : 0) /* spk_ld_weight: the code and scale lines of the line and batch kernels (common.cuh); G-L2, M2_NOTES.md §9 */
 #endif
-#define K06_LDW(ptr) spk_ld_weight<SPK_L2HINT_K06>(ptr)
+#define K06_LDW(ptr) spk_ld_weight<SPK_L2HINT_K06>(ptr, l2_policy)
 
 namespace {
 
