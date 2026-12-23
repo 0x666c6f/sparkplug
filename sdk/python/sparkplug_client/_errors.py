@@ -24,6 +24,11 @@ class TimedOut(TransportError, TimeoutError):
     """Nothing came from the server for as long as the client waits."""
 
 
+class DeadlineExceeded(TimedOut):
+    """The request took longer in all than the `deadline` of the client: with its connection, every time it
+    was sent again and the waiting in between, and the reading of its answer, of a stream up to its end."""
+
+
 class ApiError(SparkplugError):
     """The server answered with an error.
 

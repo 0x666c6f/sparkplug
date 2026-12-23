@@ -1,21 +1,25 @@
-"""HTTP/1.1 and server-sent events, as far as this client needs them: one request per connection."""
+"""HTTP/1.1 and server-sent events, as far as this client needs them: one request at a time per connection."""
 from __future__ import annotations
 
 import contextlib
 import math
 import re
+import threading
+import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Dict, List, Mapping, Optional, Union
 
 from ._errors import TransportError
-from ._net import AsyncConnection, BlockingConnection
+from ._net import AsyncConnection, BlockingConnection, Pool
 
 LONGEST_LINE = 65536
 #: Of the headers, and of the interim responses. A server that has more never comes to the answer.
 MOST_LINES = 1000
 
-_STATUS_LINE = re.compile(r"HTTP/1\.[0-9] ([1-9][0-9]{2})( .*)?")
+_STATUS_LINE = re.compile(r"HTTP/1\.([0-9]) ([1-9][0-9]{2})( .*)?")
+#: Seconds to wait for the end of a body of which everything that counts has been read.
+FOR_THE_END = 1.0
 
 
 def request_bytes(method: str, target: str, headers: Mapping[str, str], body: bytes) -> bytes:
@@ -59,9 +63,41 @@ class Reply:
         # Of a stream of events. It may begin with a byte order mark, and a line end may come in two parts.
         self._encoding = "utf-8-sig"
         self._after_cr = False
+        #: Whether anything of it has arrived.
+        self.begun = False
+        #: Where the connection goes when all of the reply is read; None: nowhere, it is closed.
+        self.pool: Optional[Pool] = None
+        # The server goes on with the connection after this reply.
+        self._goes_on = False
+        self._given_back = False
+        self._closing = threading.RLock()
 
     def close(self) -> None:
-        self._connection.close()
+        """Closes the connection, or keeps it for the next request if the reply is read to its end and the server keeps
+        it too. Of a reply that is not, as of a stream that is left in the middle, the connection is closed: that is
+        how the server learns that nobody wants the rest."""
+        with self._closing:
+            if self._given_back:
+                return  # Another request may have it by now.
+            keep = self.pool is not None and self._goes_on and self._over and not self._raw and self._connection.intact
+            self._given_back = keep
+        if keep:
+            self._connection.until = None
+            self.pool.give(self._connection)  # type: ignore[union-attr]
+        else:
+            self._connection.close()
+
+    async def end(self) -> None:
+        """Reads up to the end of a body of which nothing more is expected, like the last line of a stream after its last
+        event. Only then can the connection be kept. It is not waited for long, and if it does not come, so be it."""
+        if self.pool is None or self._over:
+            return
+        until = time.monotonic() + FOR_THE_END
+        self._connection.until = until if self._connection.until is None else min(until, self._connection.until)
+        with contextlib.suppress(TransportError):
+            for _ in range(4):
+                if self._over or not await self._part():
+                    break
 
     async def head(self) -> None:
         """Reads the status and the headers. An interim response (1xx) is not the one."""
@@ -69,7 +105,7 @@ class Reply:
             line = await self._line()
             if not (match := _STATUS_LINE.fullmatch(line)):
                 raise TransportError(f"this is not an HTTP server: it answers {line[:40]!r}")
-            self.status, self.headers = int(match[1]), {}
+            self.status, self.headers = int(match[2]), {}
             for line in await self._lines():
                 name, _, value = line.partition(":")
                 name, value = name.strip().lower(), value.strip()
@@ -78,6 +114,8 @@ class Reply:
                 self.headers[name] = value
             if self.status >= 200:
                 self._find_the_end()
+                said = {word.strip().lower() for word in self.headers.get("connection", "").split(",")}
+                self._goes_on = match[1] == "1" and "close" not in said
                 return
         raise TransportError("the answer is garbled: it has interim responses without an end")
 
@@ -189,6 +227,7 @@ class Reply:
             data = await self._connection.receive()
             if not data:
                 raise TransportError("the server closed the connection " + ("in the middle of its answer" if self.status else "without an answer"))
+            self.begun = True
             self._raw += data
         line = self._raw[:end].decode("latin-1").rstrip("\r")
         del self._raw[: end + 1]
