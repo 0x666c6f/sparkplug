@@ -320,11 +320,15 @@ Libraries and prototypes that `sparkplug serve` does not offer yet:
 | Decode, 1 stream | K = 2 | 118.02 tok/s | 17.96 ms |
 | Decode, 1 stream | K = 4 | 118.45 tok/s | |
 | Decode, 1 stream | K = 7 | 98.10 tok/s | |
-| Decode, 4 streams | K = 1, T = 0 | 258.7 tok/s | 25.97 ms |
+| Decode, 4 streams | K = 1, T = 0 | 258.6 tok/s | 25.97 ms |
 | Decode, 8 streams | K = 1, T = 0 | 362.5 tok/s | 37.18 ms |
 | Decode, 8 streams | 24 rows, `--mtp-full-batch 8` | 347.8 tok/s | |
-| Decode, 16 streams | distinct prompts, K = 1, T = 0 | 366.5 tok/s | 74.37 ms |
+| Decode, 16 streams | distinct prompts, K = 1, T = 0 | 366.1 tok/s | 74.37 ms |
 | `prod-bench`, 8 streams | one prompt shared by all streams | 505 tok/s | |
+
+The decode rows for 4, 8 and 16 streams are medians of three runs, which took turns with runs of commit `816f28d`. For
+16 streams that is 366.14 tok/s (362.12 to 366.77), `fin16.s` in [docs/PERF_LEDGER.md](docs/PERF_LEDGER.md). A second
+series there, `end16.s`, took turns with `eb5799b` and has a median of 366.04.
 
 On the same commit:
 
