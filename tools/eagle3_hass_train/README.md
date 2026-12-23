@@ -42,10 +42,13 @@ Each input line accepts `{"id": "...", "messages": [...]}` or `{"id": "...", "pr
 | Array | Dtype | Shape | Notes |
 |---|---|---|---|
 | `seq_offsets` | `int64` | `[num_seqs + 1]` | Prefix sums of sequence lengths |
+| `prompt_lens` | `int64` | `[num_seqs]` | Version 2 only: how many tokens of each sequence the trunk was given. The first that it wrote itself is `tokens[prompt_len]` |
 | `tokens` | `int32` | `[total_tokens]` | On-policy token IDs: token `i` is what the trunk read at row `i`, as in `export.rs` |
 | `taps_bf16` | `uint16` (BF16) | `[total_tokens, 3, d_model]` | `t0 = u(xa_3)`, `t1 = u(xa_21)`, `t2 = fin` (verbatim) |
 | `teacher_topk_ids` | `int32` | `[total_tokens, 64]` | Top-64 target logit token IDs of row `i`, which are for token `i + 1`, best first |
 | `teacher_topk_logits` | `float16` | `[total_tokens, 64]` | Top-64 target logit values. `-inf` stands for a token that the trunk cannot say |
+
+A shard whose sequences have a `prompt_len` is of version 2. One without is of version 1, byte for byte the file that the writer always wrote, and both are read. A set does not mix the two.
 
 The writer refuses what the format would change without a word (a negative or fractional id, a logit beyond FP16) and values that are not finite, apart from that `-inf`. The reader refuses a file whose size or offsets are not what its header says. `train()` also checks the tap layers, that all ids are in the vocabulary, that each row has its best token first, and that this is a guess at the next token and not at the row's own or the one after the next.
 
@@ -105,11 +108,13 @@ python3 tools/eagle3_hass_train/train_hass.py \
 - attends to rows `0..t` of the trunk and to passes `1..j` of its own chain;
 - is held against row `t + 1 + j` of the trunk: its top-64 logits (KL, CE), without the tokens that a shortlist head does not have, and its readout (cosine, L1).
 
+**Which chains count.** The engine drafts from the last row of a prompt, which pairs with the first token that the trunk wrote, and from every row behind it. A chain from an earlier row of the prompt reads tokens that somebody else wrote, and no engine asks for its drafts. Where the shards say where the prompts end (version 2), those chains count neither in the loss nor in `val_alpha` and `val_E_L`, and the file says `prompt_rows: masked`. They are still run: the rows of a prompt are context for all others. `--count-prompt-rows` counts them all the same. Shards of version 1 do not say, so every row counts as before, and the run says so on stderr.
+
 This is the engine's chain for contexts of up to `idx_topk` = 2,048 rows. Of a longer one the engine's indexer selects some rows, which nothing here does, so `max_seq_len` can be 2,049 at most.
 
 ### The metrics
 
-Both are counted over all chains of the validation set that have a row of the trunk to judge each of their K passes. These chains read the recorded tokens, not their own drafts.
+Both are counted over all chains of the validation set that have a row of the trunk to judge each of their K passes, without those that start within a prompt (see above). These chains read the recorded tokens, not their own drafts.
 
 - `val_alpha[j]`: the share of the chains whose draft at pass `j` is the target's best token, whatever came before.
 - `val_E_L_K{k}`: 1 + the mean number of drafts accepted before the first refusal, among the first `k`. The product of `val_alpha` is something else (ADR-013 §2.2).

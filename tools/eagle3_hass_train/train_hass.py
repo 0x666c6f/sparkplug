@@ -51,7 +51,7 @@ if HAS_TORCH:
 ARCHS = {"nemochonk": Eagle3Arch.nemochonk_nano, "tiny": Eagle3Arch.tiny}
 STATE_FILE = "eagle3_hass_state.pt"  # in the output directory, while a run is unfinished
 # What a run did before it had a setting for it. A state without the setting is from such a run.
-BEFORE_THE_SETTING = {"long_sequences": "truncate"}
+BEFORE_THE_SETTING = {"long_sequences": "truncate", "count_prompt_rows": True}
 MAX_BAD_STEPS = 10  # in a row, before a run gives up
 
 
@@ -80,6 +80,7 @@ class HassConfig:
     batch_size: int = 4
     max_seq_len: int = 1024
     long_sequences: str = "error"  # of more than max_seq_len tokens: "error", "truncate" to their first ones, or "skip"
+    count_prompt_rows: bool = False  # in the loss and the metrics, also where the shards say which rows those are
     epochs: int = 3
     warmup_ratio: float = 0.05
     seed: int = 42
@@ -98,6 +99,7 @@ class HassConfig:
             (("k_steps", "batch_size", "grad_accum", "epochs"), lambda v: v >= 1, "at least 1"),
             (("max_seq_len",), lambda v: v >= 2, "at least 2"),
             (("long_sequences",), lambda v: v in LONG_SEQUENCES, f"one of {', '.join(LONG_SEQUENCES)}"),
+            (("count_prompt_rows",), lambda v: isinstance(v, (bool, np.bool_)), "True or False"),
             (("log_every", "save_every"), lambda v: v >= 0, "0 (never) or more"),
             (("ss_start", "ss_end", "min_lr_ratio", "warmup_ratio"), lambda v: 0.0 <= v <= 1.0, "from 0 to 1"),
             (("lr",), lambda v: 0.0 < v < math.inf, "positive and finite"),
@@ -202,6 +204,20 @@ if HAS_TORCH:
             drafts = hooks.token_of(logits.detach().argmax(dim=-1))
             yield DraftPass(hidden, logits, drafts)
 
+    def judged(batch: Dict[str, torch.Tensor], ahead: int) -> torch.Tensor:
+        """[B, T - ahead] bool: whether the chain from each row is held against the row `ahead` rows behind it.
+
+        That row has to be there. And the engine has to draft from the row of the chain: it does from the last row of a
+        prompt, which pairs with the first token that the trunk wrote, and from every row after it. A chain from an
+        earlier row of the prompt reads tokens that somebody else wrote, and no engine ever asks for its drafts.
+        batch["prompt_len"] says where the prompts end. Without it, or with 0, every row is one to draft from.
+        """
+        mask = batch["mask"]
+        if "prompt_len" in batch:
+            at = torch.arange(mask.shape[1], device=mask.device)
+            mask = mask & (at - ahead >= batch["prompt_len"].unsqueeze(1) - 1)
+        return mask[:, ahead:]
+
     def topk_kl_and_ce_loss(
         pred_logits: torch.Tensor,  # [N, rows of the head]
         teacher_topk_ids: torch.Tensor,  # [N, K_top] token ids
@@ -244,8 +260,8 @@ if HAS_TORCH:
         counts = []
         for batch in batches:
             held = hooks.rows_of(batch["teacher_topk_ids"])[1] & (batch["teacher_topk_logits"] > float("-inf"))
-            rows = torch.stack([held.any(dim=-1), held[..., 0], torch.ones_like(batch["mask"])], dim=-1) & batch["mask"].unsqueeze(-1)
-            counts.append(torch.stack([rows[:, 1 + j :].sum(dim=(0, 1)) for j in range(k_steps)]))
+            rows = torch.stack([held.any(dim=-1), held[..., 0], torch.ones_like(batch["mask"])], dim=-1)
+            counts.append(torch.stack([(rows[:, 1 + j :] & judged(batch, 1 + j).unsqueeze(-1)).sum(dim=(0, 1)) for j in range(k_steps)]))
         n = torch.stack(counts).double()  # [batches, passes, terms]
         return (n / n.sum(dim=0).clamp_min(1.0)).tolist()
 
@@ -265,11 +281,13 @@ if HAS_TORCH:
         that have such a row for every pass: alpha_k{j+1} is how many of them agree with it at pass j, whatever came
         before, and accepted_k{j+1} how many agree at each pass up to j, so that E_L_K{k} is 1 + the mean number of
         drafts before the first that is refused.
+
+        Where the batch has a prompt_len, the chains that start before the last row of a prompt count neither in the
+        loss nor in the metrics (`judged`). They are still run: the rows of the prompt are context for all others.
         """
         tokens = batch["tokens"]  # [B, T]
         topk_ids = batch["teacher_topk_ids"]  # [B, T, K_top]
         topk_logits = batch["teacher_topk_logits"]  # [B, T, K_top]
-        mask = batch["mask"]  # [B, T]
         fin = batch["taps"][:, :, 2, :]  # [B, T, d]
 
         seqlen = tokens.shape[1]
@@ -283,13 +301,13 @@ if HAS_TORCH:
             raise ValueError(f"{len(step_weights)} step_weights for {k_steps} passes")
         weight_sum = sum(cfg.step_weights[: cfg.k_steps])  # of a batch too short for all passes, too: a pass weighs the same
 
-        counted = mask[:, cfg.k_steps :]  # the chain from row t counts if row t + K is there
+        counted = judged(batch, cfg.k_steps)  # the chain from row t counts if row t + K is there
         chains = int(counted.sum())
         accepted = counted
         metrics: Dict[str, float] = {"chains": chains}
 
         for j, out in enumerate(draft_rollout(model, hooks, tokens, batch["taps"], k_steps, ss_prob)):
-            valid = mask[:, 1 + j :]
+            valid = judged(batch, 1 + j)
             t_ids = topk_ids[:, 1 + j :]
             t_logits = topk_logits[:, 1 + j :]
 
@@ -456,12 +474,21 @@ if HAS_TORCH:
             )
         if trunk is not None:
             _check_head(ds, trunk, shard_dir)
+        if not ds.knows_prompts and not cfg.count_prompt_rows:
+            print(
+                f"[data] {shard_dir}: these shards do not say where their prompts end. The rows of the prompts count in the "
+                "loss and in the metrics like those that the trunk wrote",
+                file=sys.stderr,
+            )
         return ds
 
     def _batches(ds: MmapShardDataset, order: Sequence[int], cfg: HassConfig, which: Iterable[int]) -> Iterator[Dict[str, torch.Tensor]]:
         """The batches of the given numbers, of a data set in the given order."""
         for n in which:
-            yield collate_trajectories_torch([ds[i] for i in order[n * cfg.batch_size : (n + 1) * cfg.batch_size]])
+            batch = collate_trajectories_torch([ds[i] for i in order[n * cfg.batch_size : (n + 1) * cfg.batch_size]])
+            if cfg.count_prompt_rows:
+                del batch["prompt_len"]  # without which every row is one to draft from
+            yield batch
 
     def _load_init(model: Eagle3ThreeTapDrafter, path: Path) -> None:
         """Starts from the MTP block of a base checkpoint, or from a drafter's file with its fusion."""
@@ -561,13 +588,24 @@ if HAS_TORCH:
         if synthetic_steps == 0:
             train_ds = _open_shards(train_dir, cfg, arch, trunk)
             per_epoch, epochs, accum = len(train_ds) // cfg.batch_size, cfg.epochs, cfg.grad_accum
+            if len(train_ds) and train_ds.chains(1, cfg.count_prompt_rows) == 0:
+                raise ValueError(
+                    f"{train_dir}: no sequence has a token behind its prompt, so there is no row to learn from. "
+                    "count_prompt_rows learns from the prompts too"
+                )
             if val_dir is not None:
                 val_ds = _open_shards(val_dir, cfg, arch, trunk)
                 if val_ds.longest <= cfg.k_steps:
                     raise ValueError(f"{val_dir}: no sequence is longer than k_steps={cfg.k_steps}, so none judges a chain")
+                if val_ds.chains(cfg.k_steps, cfg.count_prompt_rows) == 0:
+                    raise ValueError(
+                        f"{val_dir}: no sequence has k_steps={cfg.k_steps} tokens behind its prompt, so none judges a chain. "
+                        "count_prompt_rows judges the chains of the prompts too"
+                    )
             run = {k: v for k, v in asdict(cfg).items() if k not in ("device", "log_every", "save_every", "extra_args")}
             run["step_weights"] = [float(w) for w in cfg.step_weights[: cfg.k_steps]]
             run["shards"] = [[shard.path.name, shard.header.file_bytes] for shard in train_ds.shards]
+        masked = train_ds is not None and train_ds.knows_prompts and not cfg.count_prompt_rows
         total_opt_steps = per_epoch * epochs // accum
         if total_opt_steps == 0:
             raise ValueError(
@@ -609,6 +647,8 @@ if HAS_TORCH:
                 use_3tap=cfg.use_3tap,
                 l1_weight=cfg.l1_weight,
             )
+            if masked:
+                meta["prompt_rows"] = "masked"  # val_alpha and val_E_L are then of the rows that the trunk wrote
             return model.export_safetensors(output_dir / name, metadata=meta)
 
         def batches(epoch: int, which: range) -> Iterator[Dict[str, torch.Tensor]]:
@@ -731,6 +771,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         default="error",
         help="What becomes of a sequence of more than --max-seq-len tokens: an error, its first tokens alone, or nothing",
     )
+    ap.add_argument(
+        "--count-prompt-rows",
+        action="store_true",
+        help="Count the chains that start within a prompt in the loss and the metrics, as shards without prompt lengths make a run do",
+    )
     ap.add_argument("--epochs", type=int, default=3)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--no-bf16-autocast", action="store_true")
@@ -757,6 +802,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         grad_accum=args.grad_accum,
         max_seq_len=args.max_seq_len,
         long_sequences=args.long_sequences,
+        count_prompt_rows=args.count_prompt_rows,
         epochs=args.epochs,
         device=args.device,
         use_bf16_autocast=not args.no_bf16_autocast,
