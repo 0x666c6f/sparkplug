@@ -14,7 +14,7 @@ tests:
       - {series: 'sparkplug_telemetry_enabled{job="sparkplug",instance="a"}', values: '1x480'}
       - {series: 'sparkplug_telemetry_spans_total{job="sparkplug",instance="a"}', values: '0+400x480'}
       - {series: 'sparkplug_queue_depth{job="sparkplug",instance="a"}', values: '0 2 1 0x477'}
-      - {series: 'sparkplug_requests_total{job="sparkplug",instance="a",outcome="completed"}', values: '0+3x480'}
+      - {series: 'sparkplug_requests_total{job="sparkplug",instance="a",outcome="stop"}', values: '0+3x480'}
       - {series: 'sparkplug_requests_total{job="sparkplug",instance="a",outcome="cancelled"}', values: '0+1x480'}
       - {series: 'sparkplug_requests_total{job="sparkplug",instance="a",outcome="rejected"}', values: '0x480'}
       - {series: 'sparkplug_requests_total{job="sparkplug",instance="a",outcome="failed"}', values: '0x480'}

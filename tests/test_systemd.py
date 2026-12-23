@@ -11,18 +11,20 @@ import ast
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
-import time
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from support import DEPLOY, SYSTEMD, constant, heed_signals, load, read, rust, serve_flags
+from support import DEPLOY, PATIENCE, SYSTEMD, Mock, constant, heed_signals, load, own_directory, program, read, rust, serve_flags, size, until
 
 SERVE_RS = "crates/sparkplug-cli/src/serve.rs"
 FAIL_RS = "crates/sparkplug-cli/src/fail.rs"
@@ -60,10 +62,20 @@ def variables(text, commented=False):
     return {key: value for off, key, value in re.findall(pattern, text, re.M) if commented or not off}
 
 
-def size(text):
-    """Bytes for `4GiB`, as `parse_size` has it."""
-    number, suffix = re.fullmatch(r"(\d+)([KMGT]iB)?", text).groups()
-    return int(number) << {None: 0, "KiB": 10, "MiB": 20, "GiB": 30, "TiB": 40}[suffix]
+class Readers(unittest.TestCase):
+    """The two above. One that took everything would find no mistake in the files."""
+
+    def test_a_unit(self):
+        found = sections("# one\n; two\n\n[Unit]\nA=1\nB=\n[Service]\nA=x=y # z\nA=2\n")
+        self.assertEqual(found, {"Unit": {"A": ["1"], "B": [""]}, "Service": {"A": ["x=y # z", "2"]}})
+        for wrong in ("A", "A B=1", " A=1", "A =1", "=1"):
+            with self.assertRaisesRegex(AssertionError, f"^no KEY=VALUE: {wrong}$"):
+                sections(f"[Unit]\n{wrong}\n")
+
+    def test_an_environment_file(self):
+        text = "# a comment\nA=1 # 2\n#B=x=y\n# C=3\nD=\nexport E=4\n"
+        self.assertEqual(variables(text), {"A": "1 # 2", "D": ""})
+        self.assertEqual(variables(text, commented=True), {"A": "1 # 2", "B": "x=y", "D": ""})
 
 
 class Unit(unittest.TestCase):
@@ -171,7 +183,8 @@ class Unit(unittest.TestCase):
             def verify(name, text):
                 file = Path(directory, name)
                 file.write_text(text.replace("/opt/sparkplug/bin/", f"{directory}/"), encoding="utf-8")
-                done = subprocess.run(["systemd-analyze", "verify", file], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                command = ["systemd-analyze", "verify", file]
+                done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=PATIENCE)
                 # It reads the units of the machine as well, and may have something to say about them.
                 return [line for line in done.stdout.splitlines() if name in line]
 
@@ -223,6 +236,13 @@ class Examples(unittest.TestCase):
             self.assertEqual(value.strip(), value, name)
             if " " in value:
                 self.assertRegex(value, r'^"[^"]*"$', name)
+
+    def test_every_other_line_is_a_comment(self):
+        # systemd leaves out a line that it cannot read, with a word in the journal, and the server starts without it.
+        for line in ENV.splitlines():
+            self.assertRegex(line, r"^(#?[A-Z_]+=.*[^\s\\]|#SPARKPLUG_API_KEY=|# \S.*|#|)$")
+        # A key that stands in an example would be everybody's.
+        self.assertEqual(variables(ENV, commented=True)["SPARKPLUG_API_KEY"], "")
 
     def test_the_ranges_in_the_comments(self):
         ranges = {name: serve_flags()[f"SPARKPLUG_{name}"].range for name in ("MAX_CONCURRENCY", "MTP_K")}
@@ -295,7 +315,7 @@ class Scripts(unittest.TestCase):
     def test_bash_can_read_them(self):
         for path, first in self.scripts.items():
             if first.endswith("bash"):
-                done = subprocess.run(["bash", "-n", path], stderr=subprocess.PIPE, text=True)
+                done = subprocess.run(["bash", "-n", path], stderr=subprocess.PIPE, text=True, timeout=PATIENCE)
                 self.assertEqual((done.returncode, done.stderr), (0, ""), path)
                 self.assertIn("\nset -euo pipefail\n", read(path), path)
 
@@ -310,22 +330,47 @@ class Scripts(unittest.TestCase):
                     self.assertLessEqual({name.split(".")[0] for name in names}, sys.stdlib_module_names, path)
 
 
-class Trial(unittest.TestCase):
+class TrialCase(unittest.TestCase):
     """try-as-user-unit, without a systemd to try it on."""
 
     SCRIPT = SYSTEMD / "try-as-user-unit"
 
     def setUp(self):
-        directory = tempfile.TemporaryDirectory(prefix="sparkplug trial ")  # the spaces are the point
-        self.addCleanup(directory.cleanup)
-        self.directory = Path(directory.name)
+        self.directory = own_directory(self, "sparkplug trial ")  # the spaces are the point
         self.artifact = self.directory / "tiny.splug"
         self.artifact.write_bytes(b"not a model")
 
     def run_it(self, *arguments, python=(), **more):
         command = [sys.executable, "-B", *python, str(self.SCRIPT), *map(str, arguments)]
-        return subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True, timeout=30, **more)
+        pipes = {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
+        return subprocess.run(command, **pipes, text=True, timeout=PATIENCE, **more)
 
+    def programs(self, **scripts):
+        """The programs of systemd, each a script that does what the test says, and the environment that finds them."""
+        there = self.directory / "bin"
+        there.mkdir()
+        for name in ("systemd-run", "systemctl", "journalctl"):
+            script = f'#!/bin/sh\necho "{name} $*" >> "{self.directory}/calls"\n{scripts.get(name.replace("-", "_"), "exit 0")}\n'
+            (there / name).write_text(script, encoding="utf-8")
+            (there / name).chmod(0o755)
+        return {**os.environ, "PATH": f"{there}:{os.environ['PATH']}", "TMPDIR": str(self.directory)}
+
+    # For one of these programs: it does not come to an end before the test does. Now and then it says something, though. What
+    # waits for it is written in Python, which looks for a signal between two of its steps: one that comes in the moment
+    # before it goes to sleep is noticed when it wakes up, and with a silent program that would be never.
+    BUSY = 'while [ -e "$0" ]; do echo; sleep 0.1; done'
+
+    def begin(self, env, *through):
+        """A trial of the start, up to where it waits for systemd-run, and the file with what it has called so far."""
+        calls = self.directory / "calls"
+        calls.unlink(missing_ok=True)
+        command = [*through, sys.executable, "-B", self.SCRIPT, "--sparkplug", "/bin/true", "--artifact", self.artifact, "--only", "start"]
+        trial = program(self, command, env=env)
+        until(lambda: calls.exists() and "systemd-run" in read(calls) or trial.poll() is not None)
+        return trial, calls
+
+
+class Trial(TrialCase):
     def test_it_tries_all_of_the_unit_that_a_user_may_ask_for(self):
         trial = load(self.SCRIPT, "try_as_user_unit")
         keys = set(service) | set(unit["Unit"])
@@ -366,16 +411,6 @@ class Trial(unittest.TestCase):
             self.assertEqual((done.returncode, done.stdout), (2, ""), done.stderr)
             self.assertIn(said, done.stderr)
 
-    def programs(self, **scripts):
-        """The programs of systemd, each a script that does what the test says, and the environment that finds them."""
-        there = self.directory / "bin"
-        there.mkdir()
-        for name in ("systemd-run", "systemctl", "journalctl"):
-            script = f'#!/bin/sh\necho "{name} $*" >> "{self.directory}/calls"\n{scripts.get(name.replace("-", "_"), "exit 0")}\n'
-            (there / name).write_text(script, encoding="utf-8")
-            (there / name).chmod(0o755)
-        return {**os.environ, "PATH": f"{there}:{os.environ['PATH']}", "TMPDIR": str(self.directory)}
-
     def test_without_a_user_manager_it_says_so(self):
         done = self.run_it("--sparkplug", "/bin/true", "--artifact", self.artifact, env=self.programs(systemctl="exit 1"))
         self.assertEqual(done.returncode, 2)
@@ -389,24 +424,35 @@ class Trial(unittest.TestCase):
 
     def test_a_signal_takes_the_unit_away(self):
         self.addCleanup(heed_signals())
-        env = self.programs(systemd_run="exec sleep 60", systemctl="echo ActiveState=activating")
-        command = [sys.executable, "-B", str(self.SCRIPT), "--sparkplug", "/bin/true", "--artifact", str(self.artifact), "--only", "start"]
+        env = self.programs(systemd_run=self.BUSY, systemctl="echo ActiveState=activating")
         for through, *signals in ([[], signal.SIGTERM], [[], signal.SIGINT], [[], signal.SIGHUP], [["nohup"], signal.SIGHUP, signal.SIGTERM]):
-            calls = self.directory / "calls"
-            calls.unlink(missing_ok=True)
-            trial = subprocess.Popen([*through, *command], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            self.addCleanup(trial.kill)
-            until = time.monotonic() + 20
-            while not (calls.exists() and "systemd-run" in read(calls)) and time.monotonic() < until:
-                time.sleep(0.02)
+            trial, calls = self.begin(env, *through)
             for signum in signals:
                 trial.send_signal(signum)
-            said = trial.communicate(timeout=20)
+            said = trial.communicate(timeout=PATIENCE)
             self.assertEqual((trial.returncode, said), (128 + signals[-1], ("", "")))
             name = f"sparkplug-try-{trial.pid}-1"
             for what in ("kill --signal=SIGKILL", "stop", "reset-failed"):
                 self.assertIn(f"systemctl --user {what} {name}\n", read(calls))
             self.assertEqual(list(self.directory.glob("sparkplug-unit-*")), [])
+
+    def test_no_second_signal_keeps_the_unit(self):
+        # Whoever presses Ctrl-C twice, and a session that ends with SIGTERM and SIGHUP.
+        self.addCleanup(heed_signals())
+        go = self.directory / "go"
+        slow = f'[ "$2" != kill ] || while [ -e "$0" ] && [ ! -e "{go}" ]; do sleep 0.05; done\necho ActiveState=activating'
+        trial, calls = self.begin(self.programs(systemd_run=self.BUSY, systemctl=slow))
+        trial.send_signal(signal.SIGINT)
+        until(lambda: "systemctl --user kill" in read(calls))
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            trial.send_signal(signum)
+        go.touch()
+        said = trial.communicate(timeout=PATIENCE)
+        self.assertEqual((trial.returncode, said), (128 + signal.SIGINT, ("", "")))
+        # A look at the state may still be on its way while the unit goes.
+        ends = [line.split()[2] for line in read(calls).splitlines() if line.startswith("systemctl") and " show" not in line]
+        self.assertEqual(ends, ["kill", "stop", "reset-failed"])
+        self.assertEqual(list(self.directory.glob("sparkplug-unit-*")), [])
 
     def test_only_the_main_thread_takes_signals(self):
         # The kernel chooses which thread gets a signal, so the test above sees a wrong choice only now and then. Here the other
@@ -423,6 +469,121 @@ class Trial(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "^started: True, ready: False"):
             load(self.SCRIPT, "try_signals").starts(None, stand_in)
         self.assertLessEqual({signal.SIGINT, signal.SIGTERM, signal.SIGHUP}, blocked)
+
+
+class TrialServer(TrialCase):
+    """What the trial asks of the server in its unit, and what it makes of the answer."""
+
+    def setUp(self):
+        super().setUp()
+        self.trial = load(self.SCRIPT, "try_as_user_unit")
+
+    def unit(self, server=None, sparkplug="/bin/true"):
+        """A unit that nobody has started. The server in it is the one of the test."""
+        self.o = types.SimpleNamespace(dir=self.directory, artifact=self.artifact, sparkplug=sparkplug)
+        unit = self.trial.Unit(self.o, f"case {self.trial.Unit.count}")
+        unit.port = server.port if server else unit.port
+        return unit
+
+    def script(self, *lines):
+        """A program in the place of `sparkplug`."""
+        script = self.directory / "sparkplug"
+        script.write_text("\n".join(("#!/bin/sh", *lines, "")), encoding="utf-8")
+        script.chmod(0o755)
+        return script
+
+    def test_it_waits_for_what_comes(self):
+        looks = iter([None, [], "it"])
+        self.assertEqual(self.trial.wait("it is there", PATIENCE, lambda: next(looks)), "it")
+        # A few looks are all that fit into the time. One that did not give up would run out of them.
+        looks = iter([None] * 100)
+        with self.assertRaisesRegex(AssertionError, "^waited 0.1 s until it is there$"):
+            self.trial.wait("it is there", 0.1, lambda: next(looks))
+
+    def test_whether_it_is_ready(self):
+        for said, ready in (((200, {"status": "ready"}), True), ((503, {"status": "starting"}), False), (b"", False), (b"no HTTP\r\n\r\n", False)):
+            with Mock(lambda _: said) as server:
+                unit = self.unit(server)
+                # It gives up after two seconds and is asked again, as by those who wait for it.
+                self.assertTrue(until(unit.ready) if ready else not unit.ready(), said)
+                until(server.paths)
+                self.assertEqual(set(server.paths()), {"/healthz"})
+        with Mock(None, listening=False) as nobody:
+            self.assertFalse(self.unit(nobody).ready())
+
+    def test_what_it_asks_for(self):
+        answers = {
+            "/v1/models": (200, {"data": [{"id": "tiny"}, {"id": "another"}]}),
+            "/v1/chat/completions": (200, {"choices": []}),
+            "/metrics": (200, "# HELP sparkplug_a A.\nsparkplug_a_total 7\nsparkplug_a 2.5\n"),
+        }
+        with Mock(lambda request: answers[request.path]) as server:
+            unit = self.unit(server)
+            self.assertEqual(unit.chat("hello", 3), {"choices": []})
+            messages = [{"role": "user", "content": "hello"}]
+            self.assertEqual(server.seen[-1].body, {"model": "tiny", "messages": messages, "max_tokens": 3, "temperature": 0})
+            self.assertEqual((unit.metric("sparkplug_a"), unit.metric("sparkplug_a_total")), (2.5, 7))
+            with self.assertRaisesRegex(AssertionError, "^there is no sparkplug_b on /metrics$"):
+                unit.metric("sparkplug_b")
+            answers["/v1/chat/completions"] = (503, {"error": {"code": "shutting_down"}})
+            with self.assertRaisesRegex(AssertionError, "^503 .*shutting_down"):
+                unit.chat("hello", 3)
+
+    def test_how_a_stream_has_ended(self):
+        word, last = (b'data: {"choices":[{"delta":{},"finish_reason":%b}]}\n\n' % reason for reason in (b"null", b'"length"'))
+        error = b'data: {"error":{"code":"shutting_down"}}\n\n'
+
+        def breaks_off():
+            yield word
+            raise ConnectionAbortedError
+
+        for said, status, end in (
+            ((200, iter([word, last, b"data: [DONE]\n\n"])), 200, "^length$"),
+            ((200, iter([word, error])), 200, "^cut off$"),
+            ((200, iter([word])), 200, "^no end$"),
+            ((200, breaks_off()), None, r"^no end: IncompleteRead\("),
+            ((429, {"error": {"code": "queue_full"}}), 429, "^cut off$"),
+            (b"", None, r"^no end: RemoteDisconnected\("),
+        ):
+            answers = {"/v1/models": (200, {"data": [{"id": "tiny"}]}), "/tokenize": (200, {"tokens": [97]}), "/v1/chat/completions": said}
+            with Mock(lambda request: answers[request.path]) as server:
+                reader, came = self.unit(server).stream("hello", 3000)
+                reader.join(PATIENCE)
+                self.assertFalse(reader.is_alive())
+            self.assertEqual(came["status"], status)
+            self.assertRegex(came["end"], end)
+            body = server.seen[-1].body
+            self.assertEqual((body["stream"], body["logit_bias"], body["max_tokens"]), (True, {"97": 100}, 3000))
+
+    def test_systemd_tells_it_how_a_server_ended(self):
+        unit = self.unit()
+        self.assertEqual(unit.ends(), [])
+        (command,) = [word.split("=", 2)[2] for word in unit.command if word.startswith("--property=ExecStopPost=")]
+        for code, status in (("exited", "9"), ("killed", "KILL")):
+            subprocess.run(shlex.split(command), env={"EXIT_CODE": code, "EXIT_STATUS": status}, check=True, timeout=PATIENCE)
+        self.assertEqual(unit.ends(), ["exited 9", "killed KILL"])
+
+    def test_a_wrong_answer_can_be_taken_back(self):
+        before = b"head" + struct.pack("<4f", 1, -2, 0.5, 0) + b"tail"
+        self.artifact.write_bytes(before)
+        norm = {"role": self.trial.FINAL_NORM, "offset": 4, "bytes": 16, "shape": [4]}
+        shown = json.dumps({"tensors": [{"role": "0x0001", "offset": 0, "bytes": 4, "shape": [1]}, norm]})
+        unit = self.unit(sparkplug=self.script(f"echo '{shown}'"))
+        for now in (b"head" + struct.pack("<4f", -1, 2, -0.5, -0.0) + b"tail", before):
+            unit.turn(self.o)
+            self.assertEqual(unit.artifact.read_bytes(), now)
+        self.assertEqual(self.artifact.read_bytes(), before, "it is the copy that is damaged")
+
+    def test_the_answers_are_recorded_without_the_callers_variables(self):
+        unit = self.unit(sparkplug=self.script(f'env > "{self.directory}/env"', f'echo "$1 $3" > "{self.directory}/words"'))
+        with mock.patch.dict(os.environ, {"SPARKPLUG_API_KEY": "of-the-shell", "CUDA_VISIBLE_DEVICES": "0"}):
+            unit.record_answers(self.o)
+        given = variables(read(self.directory / "env"))
+        self.assertEqual([name for name in given if name.startswith("SPARKPLUG_")], [])
+        self.assertEqual((given["CUDA_VISIBLE_DEVICES"], read(self.directory / "words")), ("", "serve --self-check-record\n"))
+        self.script("echo why >&2", "exit 6")
+        with self.assertRaisesRegex(AssertionError, "^--self-check-record: exit code 6: why\n$"):
+            unit.record_answers(self.o)
 
 
 if __name__ == "__main__":
