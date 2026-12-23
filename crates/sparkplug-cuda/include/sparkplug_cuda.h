@@ -108,7 +108,11 @@ void        spk_rt_graph_destroy(SpkRt* rt, SpkGraph* g);
 SpkStatus   spk_rt_sync(SpkRt* rt);
 const char* spk_rt_last_error(SpkRt* rt);
 /* Dual stream (ADR-013 §3): fork the side stream off the stream, pick the lane launches go to
- * (0 the stream, 1 the side), join the side back (which also returns to lane 0). */
+ * (0 the stream, 1 the side), join the side back (which also returns to lane 0). The side runs after
+ * what was launched before the fork, and what is launched after the join runs after the side; between
+ * the two nothing orders the lanes. SPK_E_INVALID: a fork or a graph launch inside a fork, the side lane
+ * or a join outside one. SPK_E_CAPTURE: a capture that begins or ends inside a fork, or that a fork or a
+ * join could not be recorded in. */
 SpkStatus   spk_rt_fork(SpkRt* rt);
 SpkStatus   spk_rt_lane(SpkRt* rt, uint32_t side);
 SpkStatus   spk_rt_join(SpkRt* rt);
