@@ -5,17 +5,18 @@ crates/sparkplug-server/tests/metrics.rs holds the two files to a real page of /
 take the names from the Rust source. They look at the scenarios for the alerts in the same way, which only promtool can play.
 
     python3 -B -m unittest discover -s tests -p 'test_observability.py'
+
+The promtool is the one on the path, or the one that PROMTOOL names; without either the scenarios are not played.
 """
 import collections
 import functools
 import json
 import re
-import shutil
 import subprocess
 import unittest
 
 import promql
-from support import OBSERVABILITY, PATIENCE, SYSTEMD, TESTS, constant, flags, read, rust, series
+from support import OBSERVABILITY, PATIENCE, SYSTEMD, TESTS, constant, flags, promtool, read, rust, series
 
 BOARD = OBSERVABILITY / "grafana/sparkplug.json"
 RULES = OBSERVABILITY / "prometheus/sparkplug.rules.yml"
@@ -323,11 +324,14 @@ class Rules(unittest.TestCase):
                     self.assertIn("instance", kept, "the sum mixes servers")
                 self.assertEqual(text.count("{{"), text.count("}}"))
 
-    @unittest.skipUnless(shutil.which("promtool"), "no promtool")
     def test_prometheus_takes_them_and_they_fire_when_they_should(self):
-        for command in (["check", "rules", str(RULES)], ["test", "rules", str(SCENARIOS)]):
-            done = subprocess.run(["promtool", *command], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=PATIENCE)
+        tool = promtool()
+        if not tool:
+            self.skipTest("no promtool on the path, and PROMTOOL names none")
+        for command, said in ((["check", "rules", str(RULES)], f"SUCCESS: {len(rules)} rules found"), (["test", "rules", str(SCENARIOS)], "SUCCESS")):
+            done = subprocess.run([tool, *command], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=PATIENCE)
             self.assertEqual(done.returncode, 0, done.stdout)
+            self.assertIn(said, done.stdout)
 
 
 class Scenarios(Named):

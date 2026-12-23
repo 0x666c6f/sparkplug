@@ -91,7 +91,8 @@ is a check of names and labels, not a Prometheus: it does not say whether a thre
 sparkplug-cli --test deploy` looks for the same names on the page of `sparkplug serve`, which adds some of them.
 
 `python3 -B -m unittest discover -s tests` checks the same files without a build: the names against the source, the
-layout of the dashboard, the flags that the texts name. With `promtool` on the path it plays the alerts through as well.
+layout of the dashboard, the flags that the texts name. With `promtool` on the path, or named by `PROMTOOL`, it plays
+the alerts through as well.
 It refuses a query that picks a bucket by its bound, such as `le="1"`: Prometheus 3 stores that one as `le="1.0"`, and
 Prometheus 2 as it stands.
 
