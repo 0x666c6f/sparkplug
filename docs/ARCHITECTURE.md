@@ -244,6 +244,9 @@ pub trait ModelArch: Send + Sync + 'static {
 pub trait BoundArch: Send {
     /// One prefill pass over `rows.len ≤ max_prefill_rows` positions starting at `rows.start`.
     fn emit_prefill(&self, rows: PrefillRows, sink: &mut dyn Backend) -> Result<(), ArchError>;
+    /// Programs that isolate each segment can share the projections of a packed pass.
+    fn packs_prefill(&self) -> bool;
+    fn emit_prefill_pass(&self, pass: PrefillPass<'_>, sink: &mut dyn Backend) -> Result<(), ArchError>;
     /// One decode step, or one part of it when the sampler runs on the host.
     fn emit_step(&self, shape: StepShape, sink: &mut dyn Backend) -> Result<(), ArchError>;
     /// Where a program leaves the full head's logits and the sampled tokens.
@@ -283,8 +286,9 @@ pub struct PrefillRows { pub start: Position, pub len: u32, pub checkpoints: Gri
 the trunk and the head; `DraftOnly` is everything after sampling, from the tokens the host wrote to
 `ProgramOutputs::sampled`; `HeadOnly` is the full head alone over the final hidden vectors the trunk
 left, for a step whose Q2 screen overflowed. `Drafter::Track` keeps the MTP block's KV rows whole in a
-step that wants no drafts; `PrefillRows.mtp` does the same for a prefill pass, whose id buffer then holds
-one id more than the pass has rows ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §2.2).
+step that wants no drafts. `PrefillRows.mtp` does the same for one prefill segment. A single segment
+uses one extra id ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §2.2). A packed pass with MTP puts a second
+array after the input ids. Each row there holds the next token of its own prompt, including at a split.
 
 `StateGeometry` is what makes the trait honest about version 2: a Qwen3-MoE or Llama adapter reports
 `recurrent_bytes = 0` and `checkpoint_grid = 1`, and the prefix cache degenerates to plain KV-prefix
@@ -321,8 +325,11 @@ pub trait StatePool: Send {
     fn geometry(&self) -> &StateGeometry;
     /// Finds the slot with the longest common token prefix, chooses a restore point, restores GDP state
     /// into the ring, and returns a lease. Never fails for lack of a match: it returns a cold lease.
-    fn acquire(&mut self, prompt: &[TokenId], policy: CachePolicy, sink: &mut dyn Backend)
+    /// A request that `drafts` resumes only where the prefix has the drafter's KV rows.
+    fn acquire_for(&mut self, prompt: &[TokenId], policy: CachePolicy, drafts: bool, sink: &mut dyn Backend)
         -> Result<SlotLease, StateError>;
+    /// How much of a slot's history, from its first token on, has the drafter's KV rows.
+    fn drafted(&self, slot: SlotId) -> Position;
     /// Records that positions `< upto` of the leased slot are final, with their token ids.
     fn commit(&mut self, lease: &mut SlotLease, tokens: &[TokenId], upto: Position);
     /// Which grid positions inside `[start, start+len)` the pool wants a GDP checkpoint for.
@@ -872,23 +879,22 @@ A request that a free slot is there for is therefore never refused because the e
 it. A slot is given back before the last event of its request goes out, so as many clients as the right
 side says, each with one request at a time, never see a 429.
 
-There is no priority and no pre-emption. The fairness rule is the tick:
+Each tick has at most one prefill pass followed by one decode step for every decoding request,
+including those whose prompts ended in this tick. The requests that have waited longest decode
+in the first program (§9).
 
-1. one prefill pass for one request that still has prompt to read — at most `max_prefill_rows` (8,192)
-   rows if nothing decodes, at most `interleaved_prefill_rows` (1,024) if anything does;
-2. if anything decodes, a pass for each of the shortest other prompts, as long as it ends the prompt and
-   the passes of the tick are together worth at most `interleaved_prefill_rows`. A pass is worth its rows
-   and 192 more, for what it costs whatever its length;
-3. one decode step for every decoding request, those included whose prompt ended in this tick, in as few
-   programs as their needs allow (§9). The requests that have waited longest are in the first program, so
-   nobody waits for more programs than there are others.
+The first segment alternates between the oldest request and the one with the fewest rows left.
+The hybrid and plain dense GQA programs fill the remaining rows with the shortest ready prompts
+first. A prompt can span ticks. The whole pass shares `max_prefill_rows` (8,192 by default), further
+limited to `interleaved_prefill_rows` (1,024 by default) while any stream decodes. A segment stops
+at a prefix another request needs. If its checkpoints cannot fit in the remaining staging records,
+the scheduler defers that segment to a later tick.
 
-The pass of rule 1 goes by turns to the request admitted first and to the one with the fewest rows left.
-So a stream's next token waits for one short pass at most, or for a few that take about as long, however
-many prompts arrive; prompts of one length are read one after the other, in arrival order; a short prompt
-behind a long one waits for about one pass; short ones that arrive together, such as follow-up turns whose
-history is cached, do not each wait for another step of every stream; and no prompt starves, because the
-first in line has every other turn at least.
+The pass shares projections and expert launches. Each segment has a separate slot record and
+absolute position range for attention, rotary embeddings and KV writes. Recurrent scans use the
+segment's own ring entries and bitmap and write disjoint checkpoint records. After one sync, the
+engine commits each segment to its lease. The final prompt token stays in its own first decode
+window. Statistics count the pass once and each request records its own range of rows.
 
 A client that disconnects while queued is removed; one that disconnects while active is cancelled at the
 next tick and its slot released, whether or not it had a turn.
@@ -961,7 +967,8 @@ On `acquire(prompt)`:
 2. Choose the slot with the largest restore point (step 3). If there is none, take a free or
    least-recently-used slot and start cold (`restore point = 0`).
 3. **Restore point** `R` = the largest checkpoint position `≤ min(H, prompt.len − 1)`. At least one
-   prompt token is always recomputed, because the last prompt token's logits are needed.
+   prompt token is always recomputed, because the last prompt token's logits are needed. For a request that
+   drafts, `R` also stays within the part that has the drafter's KV rows: a request at K = 0 writes none.
 4. **In place or fork.** If the best slot is leased by another active request, its prefix is always
    *forked* into a free slot (KV rows `[0, R)` plus the checkpoint at `R`), never shared in place — the
    64-token prefix cache is shared across slots without aliasing mutable state. Otherwise, if

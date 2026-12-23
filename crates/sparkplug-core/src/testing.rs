@@ -451,11 +451,11 @@ impl<P: StatePool> StatePool for SharedPool<P> {
     fn geometry(&self) -> &StateGeometry {
         &self.geom
     }
-    fn acquire(&mut self, prompt: &[TokenId], policy: CachePolicy, sink: &mut dyn Backend) -> Result<SlotLease, StateError> {
-        self.inner.lock().unwrap().acquire(prompt, policy, sink)
+    fn acquire_for(&mut self, prompt: &[TokenId], policy: CachePolicy, drafts: bool, sink: &mut dyn Backend) -> Result<SlotLease, StateError> {
+        self.inner.lock().unwrap().acquire_for(prompt, policy, drafts, sink)
     }
-    fn beyond_slots(&self, prompt: &[TokenId], at: Position) -> Option<Position> {
-        self.inner.lock().unwrap().beyond_slots(prompt, at)
+    fn beyond_slots(&self, prompt: &[TokenId], at: Position, drafts: bool) -> Option<Position> {
+        self.inner.lock().unwrap().beyond_slots(prompt, at, drafts)
     }
     fn commit(&mut self, lease: &mut SlotLease, tokens: &[TokenId], upto: Position) {
         self.inner.lock().unwrap().commit(lease, tokens, upto)
@@ -479,8 +479,8 @@ impl<P: StatePool> StatePool for SharedPool<P> {
     fn checkpoint_staging(&self) -> Dev {
         self.inner.lock().unwrap().checkpoint_staging()
     }
-    fn absorb_checkpoints(&mut self, lease: &mut SlotLease, positions: &[Position], sink: &mut dyn Backend) -> Result<(), StateError> {
-        self.inner.lock().unwrap().absorb_checkpoints(lease, positions, sink)
+    fn absorb_checkpoints_at(&mut self, lease: &mut SlotLease, record: usize, positions: &[Position], sink: &mut dyn Backend) -> Result<(), StateError> {
+        self.inner.lock().unwrap().absorb_checkpoints_at(lease, record, positions, sink)
     }
     fn release(&mut self, lease: SlotLease, outcome: Outcome) {
         self.inner.lock().unwrap().release(lease, outcome)
@@ -500,6 +500,9 @@ impl<P: StatePool> StatePool for SharedPool<P> {
     }
     fn history(&self, slot: SlotId) -> Vec<TokenId> {
         self.inner.lock().unwrap().history(slot)
+    }
+    fn drafted(&self, slot: SlotId) -> Position {
+        self.inner.lock().unwrap().drafted(slot)
     }
     fn checkpoints(&self, slot: SlotId) -> Vec<(Position, CheckpointKind, Dev)> {
         self.inner.lock().unwrap().checkpoints(slot)

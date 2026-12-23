@@ -2,7 +2,7 @@
 //! up to `min(max_concurrency, slots)` active requests. (`admit` has the way from the queue to the
 //! first step.)
 //!
-//! A round is one prefill pass, for a prompt that is not read yet, or a few short ones, and then one
+//! A round is one prefill pass, over one or more prompts, and then one
 //! step of every request that decodes: continuous batching with chunked prefill interleaved with decode
 //! (ADR-003 revised). So every stream has as many steps as any other, however many programs a round
 //! takes, and waits for no more than one pass between two of them. Which decoding slots share a step
@@ -402,6 +402,34 @@ impl Active {
     }
 }
 
+struct ControlSizes {
+    controls: usize,
+    ctl: u64,
+    slot: u64,
+    ids: u64,
+    bitmap: u64,
+}
+
+impl ControlSizes {
+    fn new(active_slots: u32, entries: u32, prefill_rows: u32) -> Self {
+        // Prefill can place more slots than a decode graph has entries.
+        let controls = active_slots.min(prefill_rows).max(entries) as u64;
+        Self {
+            controls: controls as usize,
+            ctl: controls * SpkStepCtl::BYTES as u64,
+            slot: controls * SpkSlotView::BYTES as u64,
+            ids: prefill_rows as u64 * 2 * 4, // Packed ids and their per-row successors.
+            bitmap: controls * 16,
+        }
+    }
+}
+
+/// Engine control and ID buffer bytes outside the architecture's scratch plan.
+pub fn control_bytes(active_slots: u32, entries: u32, prefill_rows: u32) -> u64 {
+    let sizes = ControlSizes::new(active_slots, entries, prefill_rows);
+    sizes.ctl + sizes.slot + sizes.ids + sizes.bitmap
+}
+
 impl Runner {
     /// `slots` requests are active at once, at most.
     fn start(
@@ -431,11 +459,11 @@ impl Runner {
         }
         let step_rows = program_rows(runtime_profile, backend.max_program_rows(), Operands::One);
         let entries = cfg.step_batch.min(backend.caps().step_entries).min(arch.max_step_entries()).min(step_rows).clamp(1, slots as u32);
-        let ctl = backend.alloc(entries as u64 * SpkStepCtl::BYTES as u64, MemClass::Control)?;
-        let slot = backend.alloc(entries as u64 * SpkSlotView::BYTES as u64, MemClass::Control)?;
-        // One id more than a pass has rows: the drafter pairs each row with the token after it.
-        let ids = backend.alloc((cfg.max_prefill_rows as u64 + 1) * 4, MemClass::Scratch)?;
-        let bitmap = backend.alloc(16, MemClass::Control)?;
+        let sizes = ControlSizes::new(slots as u32, entries, cfg.max_prefill_rows);
+        let ctl = backend.alloc(sizes.ctl, MemClass::Control)?;
+        let slot = backend.alloc(sizes.slot, MemClass::Control)?;
+        let ids = backend.alloc(sizes.ids, MemClass::Scratch)?;
+        let bitmap = backend.alloc(sizes.bitmap, MemClass::Control)?;
         let control = ControlAddrs { ctl: ctl.dev, slot: slot.dev, ids: ids.dev, checkpoint_bitmap: bitmap.dev, checkpoint_out: pool.checkpoint_staging() };
         let spec = arch.spec().clone();
         // Row `r` of a window writes ring entry `ring_base + 1 + r`, and the entry at `ring_base`
@@ -508,7 +536,7 @@ impl Runner {
                 KPolicy::Priced(costs) => Some(costs),
             },
             programs: 0,
-            residents: vec![None; entries as usize],
+            residents: vec![None; sizes.controls],
             cfg,
             backend,
             pool,
@@ -757,7 +785,7 @@ impl Runner {
         }
     }
 
-    /// One round: a prefill pass or a few short ones, then a step for every stream.
+    /// One round: one packed prefill pass at most, then a step for every stream.
     fn round(&mut self, sh: &Shared, active: &mut Vec<Active>) -> Result<(), EngineError> {
         // Requests whose client is gone leave first, whatever they were doing.
         let mut i = 0;

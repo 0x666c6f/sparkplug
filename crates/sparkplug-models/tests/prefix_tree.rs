@@ -151,18 +151,20 @@ impl Warm {
     }
 
     fn tier(&self) -> Vec<Vec<TokenId>> {
-        self.rig.pool.inner.lock().unwrap().ram_tier_prefixes()
+        self.rig.pool.inner.lock().unwrap().ram_tier_prefixes(false)
     }
 
     /// The deepest point at which this prompt can resume, by comparing its tokens with everything there
-    /// is: in a slot, and in the tier.
-    fn deepest(&self, prompt: &[TokenId]) -> (Position, Position) {
+    /// is: in a slot, and in the tier. For a request that `drafts`, with everything that has the drafter's rows.
+    fn deepest(&self, prompt: &[TokenId], drafts: bool) -> (Position, Position) {
         let limit = prompt.len() as Position - 1;
         let in_slot = |slot: SlotId| {
             let shared = self.rig.pool.history(slot).iter().zip(prompt).take_while(|(a, b)| a == b).count() as Position;
+            let shared = if drafts { shared.min(self.rig.pool.drafted(slot)) } else { shared };
             self.rig.pool.checkpoints(slot).into_iter().map(|c| c.0).filter(|&at| at <= shared.min(limit)).max().unwrap_or(0)
         };
-        let in_tier = self.tier().iter().filter(|p| p.len() as Position <= limit && prompt.starts_with(p)).map(|p| p.len() as Position).max();
+        let tier = self.rig.pool.inner.lock().unwrap().ram_tier_prefixes(drafts);
+        let in_tier = tier.iter().filter(|p| p.len() as Position <= limit && prompt.starts_with(p)).map(|p| p.len() as Position).max();
         ((0..self.slots).map(in_slot).max().unwrap(), in_tier.unwrap_or(0))
     }
 
@@ -174,6 +176,17 @@ impl Warm {
         let (trunk, drafter) = (self.rig.kv(&view, 0, ctl.context_len), self.rig.kv(&view, 1, ctl.context_len));
         let ring = self.rig.backend.read_bytes(view.ring + ctl.ring_base as u64 * self.rig.recurrent_bytes, self.rig.recurrent_bytes as usize);
         [trunk.0, trunk.1, drafter.0, drafter.1, ring]
+    }
+
+    /// After a turn that `resumed` there, the state is, byte for byte, that of a run that never stopped.
+    fn assert_never_stopped(&self, prompt: &[TokenId], n: u32, resumed: Position) {
+        let never_stopped = Warm::new(Setup { tier: (0, 0), ..Default::default() });
+        never_stopped.turn(prompt, n);
+        let (got, want) = (self.state(), never_stopped.state());
+        for (what, (got, want)) in ["the trunk's rows", "its keys", "the drafter's rows", "its keys", "the GDP state"].iter().zip(got.iter().zip(&want)) {
+            assert!(got == want, "{what}, resumed at {resumed}");
+            assert!(want.iter().any(|&b| b != 0), "{what}");
+        }
     }
 }
 
@@ -234,7 +247,7 @@ fn a_conversation_the_tier_has_does_not_wait_for_another_prompt_to_be_read() {
     for c in [4, 5] {
         w.turn(&prompt_of(&[&stream(c, 300)]), 2);
     }
-    assert_eq!((w.deepest(&known), w.deepest(&new)), ((0, 600), (0, 0)), "no slot has any of it");
+    assert_eq!((w.deepest(&known, true), w.deepest(&new, true)), ((0, 600), (0, 0)), "no slot has any of it");
     let passes = w.rig.engine.stats().prefill_passes;
     // While the engine reads a third prompt, both get into the queue.
     on.store(true, Ordering::SeqCst);
@@ -245,6 +258,28 @@ fn a_conversation_the_tier_has_does_not_wait_for_another_prompt_to_be_read() {
     assert_eq!(w.rig.engine.stats().prefill_passes - passes, 2, "the third prompt's and the new one's");
     for (req, got) in requests.iter().zip(&got) {
         w.assert_as_cold(req, got);
+    }
+}
+
+/// Two requests arrive together and begin alike. One that drafts does not wait until another at K = 0 has read that:
+/// the drafter's rows would not be there. The other way round one waits, and starts behind it.
+#[test]
+fn a_request_that_drafts_does_not_wait_for_one_at_k_0() {
+    for (ks, cached, passes) in [([0, 2], 0, 3), ([2, 0], 448, 4)] {
+        let on = Arc::new(AtomicBool::new(false));
+        let w = Warm::new(Setup { slots: 3, tier: (0, 0), hold: Some(armed(&on, prefill_start())), ..Default::default() });
+        let [first, second] = [0, 1].map(|c| {
+            let prompt = prompt_of(&[&stream(1, 500), &stream(2 + c as u32, 100)]);
+            GenerateRequest { k: Some(ks[c]), ..request(&prompt, 9) }
+        });
+        // While the engine reads a third prompt, both get into the queue.
+        on.store(true, Ordering::SeqCst);
+        let requests = [request(&prompt_of(&[&stream(6, 20)]), 1), first, second];
+        let got: Vec<Reply> = start_together(&w.rig, &on, &requests).into_iter().map(|g| reply(&g.collect_blocking())).collect();
+        assert_eq!((got[1].cached, got[2].cached, w.rig.engine.stats().prefill_passes), (0, cached, passes), "K = {ks:?}");
+        for (req, got) in requests.iter().zip(&got) {
+            w.assert_as_cold(req, got);
+        }
     }
 }
 
@@ -299,13 +334,78 @@ fn what_comes_back_is_the_state_of_a_run_that_never_stopped() {
         let next = cat(&[&prompt, &first.tokens, &stream(3, 40)]);
         let got = w.turn(&next, 30);
         assert_eq!((got.cached, w.rig.pool.stats().tier.restores), (resumes_at, 1));
-        let never_stopped = Warm::new(Setup { tier: (0, 0), ..Default::default() });
-        never_stopped.turn(&next, 30);
-        let (got, want) = (w.state(), never_stopped.state());
-        for (what, (got, want)) in ["the trunk's rows", "its keys", "the drafter's rows", "its keys", "the GDP state"].iter().zip(got.iter().zip(&want)) {
-            assert!(got == want, "{what}, resumed at {resumes_at}");
-            assert!(want.iter().any(|&b| b != 0), "{what}");
+        w.assert_never_stopped(&next, 30, got.cached);
+    }
+}
+
+/// A request at K = 0 writes no KV rows of the drafter. The same prompt with drafts takes nothing from it, in its
+/// slot or out of the tier, and leaves the rows of a run that never stopped. From then on both resume at the
+/// prompt's end.
+#[test]
+fn a_request_that_drafts_takes_no_prefix_without_the_drafters_rows() {
+    for tier in [(0, 0), (64, 32)] {
+        let w = Warm::new(Setup { tier, ..Default::default() });
+        let prompt = prompt_of(&[&stream(1, 204)]);
+        let resumed = [0, 2, 0, 2].map(|k| {
+            let got = w.run(GenerateRequest { k: Some(k), ..request(&prompt, 30) });
+            if k > 0 {
+                w.assert_never_stopped(&prompt, 30, got.cached);
+            }
+            if tier.0 > 0 {
+                // Another prompt takes the slot, and the tier has what was in it.
+                w.turn(&prompt_of(&[&stream(2, 400)]), 3);
+            }
+            got.cached
+        });
+        assert_eq!(resumed, [0, 0, 204, 204], "tier {tier:?}");
+    }
+}
+
+/// A turn at K = 0 between two with drafts: the third goes on from the last checkpoint before it.
+#[test]
+fn a_conversation_drafts_again_from_where_it_last_did() {
+    let w = Warm::new(Setup { tier: (0, 0), ..Default::default() });
+    let mut prompt = prompt_of(&[&stream(1, 99)]);
+    for (k, resumes_at) in [(2, 0), (0, 128), (2, 128)] {
+        let got = w.run(GenerateRequest { k: Some(k), ..request(&prompt, 40) });
+        assert_eq!(got.cached, resumes_at, "K = {k}");
+        if k > 0 {
+            w.assert_never_stopped(&prompt, 40, got.cached);
         }
+        prompt = cat(&[&prompt, &got.tokens, &stream(10, 8)]);
+    }
+}
+
+/// A conversation at K = 0 parts from one with drafts right at a checkpoint. The drafter's row before that place
+/// was made with the other's token, so a request that drafts goes on from the checkpoint before.
+#[test]
+fn the_drafters_last_row_before_two_conversations_part_is_not_the_second_ones() {
+    let w = Warm::new(Setup { tier: (0, 0), ..Default::default() });
+    let sys = stream(1, 191);
+    let [first, second] = [2, 3].map(|c| prompt_of(&[&sys, &stream(c, 10)]));
+    for (prompt, k, resumes_at) in [(&first, 2, 0), (&second, 0, 192), (&second, 2, 128)] {
+        let got = w.run(GenerateRequest { k: Some(k), ..request(prompt, 5) });
+        assert_eq!(got.cached, resumes_at, "K = {k}");
+    }
+    w.assert_never_stopped(&second, 5, 128);
+}
+
+/// The same where a request at K = 0 has left more of the prompt, in another slot or in the tier. That does not hide
+/// where the prompt parts from the conversation that has the drafter's rows.
+#[test]
+fn a_prefix_without_the_drafters_rows_does_not_hide_where_another_one_parts() {
+    for (slots, tier) in [(2, (0, 0)), (1, (64, 32))] {
+        let w = Warm::new(Setup { slots, tier, ..Default::default() });
+        let (sys, more) = (stream(1, 255), stream(2, 192));
+        let [first, third] = [4, 5].map(|c| prompt_of(&[&sys, &more, &stream(c, 10)]));
+        // Its two turns leave checkpoints at 199 and 256.
+        let second = prompt_of(&[&sys, &stream(3, 50)]);
+        let turns: [(&[TokenId], u8, Position); 4] = [(&first, 0, 0), (&second[..200], 2, 0), (&second, 2, 199), (&third, 2, 199)];
+        for (prompt, k, resumes_at) in turns {
+            let got = w.run(GenerateRequest { k: Some(k), ..request(prompt, 5) });
+            assert_eq!(got.cached, resumes_at, "{slots} slots, K = {k}, {} tokens", prompt.len());
+        }
+        w.assert_never_stopped(&third, 5, 199);
     }
 }
 
@@ -380,7 +480,7 @@ fn random_conversations_resume_at_the_deepest_point_there_is() {
                 SamplingParams::greedy()
             };
             let req = GenerateRequest { sampling, cache: policy, k: Some(next(3) as u8), ..request(&prompt, 1 + next(80) as u32) };
-            let (slot, tier) = w.deepest(&prompt);
+            let (slot, tier) = w.deepest(&prompt, req.k > Some(0));
             let got = w.run(req);
             let want = if policy == CachePolicy::Bypass { 0 } else { slot.max(tier) };
             assert_eq!(got.cached, want, "seed {seed}, step {step}: a slot has {slot}, the tier {tier}");
@@ -398,7 +498,7 @@ fn random_conversations_resume_at_the_deepest_point_there_is() {
         // What the tier holds in the end resumes too. Without drafts: with them, a request does not start right
         // where the conversation in a slot parts from it.
         for prefix in w.tier() {
-            if w.deepest(&cat(&[&prefix, &[17]])).1 == prefix.len() as Position {
+            if w.deepest(&cat(&[&prefix, &[17]]), false).1 == prefix.len() as Position {
                 let got = w.run(GenerateRequest { k: Some(0), ..request(&cat(&[&prefix, &[17]]), 3) });
                 assert!(got.cached >= prefix.len() as Position);
             }

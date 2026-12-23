@@ -199,8 +199,8 @@ enum Fault {
     /// In the same program, from the first launch that takes slot records up to the head, two
     /// entries have changed places: control blocks and records, which agree with each other.
     Places(usize, usize),
-    /// The `pass`-th prefill pass finds the record of `slot`.
-    Prefill { pass: usize, slot: SlotId },
+    /// The prefill segment for `source` finds the record of `slot`.
+    Prefill { source: SlotId, slot: SlotId },
 }
 
 /// By then every slot has stepped, and none is done.
@@ -231,9 +231,8 @@ struct Watch {
     /// The request that decoded last in each slot.
     last: HashMap<SlotId, u64>,
     program: Program,
-    /// Step programs, by their number of entries, and prefill passes.
+    /// Step programs by their number of entries.
     programs: BTreeMap<usize, usize>,
-    passes: usize,
     blank_padding: bool,
     /// The rows of the programs that no entry verified.
     padding: usize,
@@ -256,8 +255,7 @@ fn block(b: &SharedBackend, ctl: Dev, entry: usize) -> SpkStepCtl {
 impl Watch {
     fn launch(&mut self, call: &KernelCall<'_>, b: &mut SharedBackend) -> Result<(), BackendError> {
         match call {
-            KernelCall::EmbedGather(a) if a.streams != 0 && a.ids != 0 => self.passes += 1,
-            KernelCall::EmbedGather(a) if a.streams != 0 => self.begin(a.ctl, step_entries(call).unwrap() as usize, b),
+            KernelCall::EmbedGather(a) if a.streams != 0 && a.ids == 0 => self.begin(a.ctl, step_entries(call).unwrap() as usize, b),
             KernelCall::HeadScreen(a) if a.ctl != 0 && !self.program.head_done => self.pad(a, b)?,
             _ => {}
         }
@@ -404,7 +402,12 @@ impl Watch {
             Some(Fault::Record { launch, entry, by }) if due && ctl != 0 && p.state_launches == launch + 1 => {
                 (entry, (block(b, p.ctl, entry).slot_id + by) % self.views.len() as SlotId)
             }
-            Some(Fault::Prefill { pass, slot }) if records != 0 && ctl == 0 && self.passes == pass + 1 => (0, slot),
+            Some(Fault::Prefill { source, slot }) if records != 0 && ctl == 0 => {
+                if b.read_bytes(records, SpkSlotView::BYTES) != self.views[source as usize].to_bytes() {
+                    return Ok(None);
+                }
+                (0, slot)
+            }
             Some(Fault::Places(x, y)) if due => {
                 let head = matches!(call, KernelCall::HeadScreen(a) if a.ctl != 0 && !p.head_done);
                 if head || (ctl != 0 && p.state_launches == 1) {
@@ -572,7 +575,6 @@ fn run(s: &Setup, asks: &[Ask], fault: Option<Fault>, guarded: bool) -> Result<R
         last: HashMap::new(),
         program: Program::default(),
         programs: BTreeMap::new(),
-        passes: 0,
         blank_padding: s.blank_padding,
         padding: 0,
         fault,
@@ -1040,12 +1042,6 @@ impl Ask {
         a.request.prompt = [&base.request.prompt[..], &base.truth[..kept], &own].concat();
         a.request.prompt.truncate(s.max_context as usize - 2);
         a.request.cache = CachePolicy::UseAndStore;
-        // The drafter's rows are only there if every request of the conversation kept them.
-        a.request.k = match (base.speculates(s), s.named()) {
-            (false, _) => base.request.k,
-            (true, true) => Some(pick(r, &[1, 2])),
-            (true, false) => None,
-        };
         a
     }
 
@@ -1111,14 +1107,13 @@ fn draw(slots: u32, case: usize, named: bool) -> (Setup, Vec<Ask>, Vec<Alone>) {
         }
     }
     if !s.named() && s.max_context == 1024 && case % 2 == 0 {
-        // Half of the requests ask about one document, which ends at a grid position or behind one. The
-        // drafter's rows of it are only there if whoever reads it keeps them.
+        // Half of the requests ask about one document, which ends at a grid position or behind one.
         let n = pick(&mut r, &[256, 257, 256 + 63, 300]);
         let document = tokens(&mut r, VOCAB - 17, n);
         for a in asks.iter_mut().step_by(2) {
             a.request.prompt.truncate(40);
             a.request.prompt.splice(0..0, document.iter().copied());
-            (a.request.k, a.request.cache) = (None, CachePolicy::UseAndStore);
+            a.request.cache = CachePolicy::UseAndStore;
         }
     }
     let mut settled = settle(asks, &mut r);
@@ -1242,7 +1237,7 @@ fn iso4_a_launch_with_another_slots_record_is_found() {
 /// slot it is for.
 fn quiet_faults(slots: u32) -> [Fault; 4] {
     let (last, entry) = (slots as usize - 1, slots.min(MAX_STEP_BATCH) as usize - 1);
-    [Fault::Places(0, 1), Fault::Places(entry / 2, entry), Fault::Prefill { pass: last, slot: 0 }, Fault::Prefill { pass: 2, slot: 1 }]
+    [Fault::Places(0, 1), Fault::Places(entry / 2, entry), Fault::Prefill { source: last as SlotId, slot: 0 }, Fault::Prefill { source: 2, slot: 1 }]
 }
 
 /// ISO-5: what the guard cannot see, the comparison finds.

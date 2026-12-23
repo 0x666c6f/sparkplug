@@ -178,7 +178,8 @@ prompt i, at c4, c8 and c16 by default. Everything else is the decode protocol a
 - **Alone first.** At temperature 0 every prompt first runs alone: one discarded pass, then a
   reference pass whose text is kept (`results.solo`). Each stream of each batch is then held against
   its prompt's reference. The report counts the streams that differ and says where the first one
-  leaves its reference; the JSON keeps the text of each.
+  leaves its reference; the JSON keeps the text of each. At K = 0 they run with `"x_cache": "bypass"`,
+  so their TTFT is that of a cold prompt, and the prefix cache has nothing of them.
 - **Why it matters.** A server that hands one conversation the state of another is fast and wrong.
   No throughput number shows it, and on eight copies of one prompt no text shows it either.
 
@@ -207,6 +208,10 @@ a column called `auto` that ran at K = 2 would mislead.
 - **Same text.** Speculation changes no token at temperature 0. So the prompts of a batch run alone at
   the first K only, and the streams of every K are held against that text. Put 0 first: it is the K
   that can't be wrong.
+- **Same start.** A request at K = 0 writes no KV rows of the drafter. A server that resumes one with drafts
+  from its prefix has the drafter attend to rows that are not there: no text shows it, only the acceptance,
+  in every pass that goes on from there. The sweep ends with exit code 1 if the server reports that a setting
+  with drafts had most of a prompt cached that only K = 0 had computed.
 - **sparkplug only.** Other servers have no such field. In `compare`, a control with one K stands
   against each K of the candidate.
 

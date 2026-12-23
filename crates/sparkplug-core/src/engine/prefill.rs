@@ -37,8 +37,6 @@ pub(crate) struct Reading<T> {
     /// Rows until the first of the prompts that need them is read: this one, or a shorter one that
     /// waits for what it shares with it (`prefix`). So a reader has the turns of those who wait for it.
     pub first: Position,
-    /// Somebody waits for a part of it: its passes end there.
-    pub awaited: bool,
 }
 
 /// Whose prompts are read next when several requests have one to read. The first pass goes by turns to
@@ -51,25 +49,19 @@ pub(crate) struct Turns {
 }
 
 impl Turns {
-    /// The requests that get a pass in this round, of `prompts`, in the order they came. One of them
-    /// by turns; and if streams wait for passes worth `share` rows, the shortest of the others too, as
-    /// many as end their prompts within what is left of it. No prompt is cut to fill the rest, so if
-    /// there are several, all of them end.
-    pub fn next<T>(&mut self, prompts: impl Iterator<Item = Reading<T>>, share: Option<u32>) -> SmallVec<[T; 16]> {
+    /// The first segment alternates between oldest and shortest. Fill the rest of the
+    /// pass shortest first, keeping arrival order for ties. The pool and the row budget
+    /// decide where each segment ends.
+    pub fn next<T>(&mut self, prompts: impl Iterator<Item = Reading<T>>) -> SmallVec<[T; 16]> {
         let mut prompts: SmallVec<[Reading<T>; 16]> = prompts.collect();
-        // Of several with as few rows, `min_by_key` takes the first, and so does the sort below.
-        let turn = if self.shortest { (0..prompts.len()).min_by_key(|&i| prompts[i].first) } else { Some(0) };
-        let Some(turn) = turn.filter(|&i| i < prompts.len()) else { return SmallVec::new() };
+        if prompts.is_empty() {
+            return SmallVec::new();
+        }
+        let turn = if self.shortest { prompts.iter().enumerate().min_by_key(|(_, p)| p.first).unwrap().0 } else { 0 };
         self.shortest ^= true;
         let one = prompts.remove(turn);
-        let mut rest = share.map_or(0, Position::from).saturating_sub(one.left + PASS_ROWS);
-        prompts.retain(|p| !p.awaited);
         prompts.sort_by_key(|p| p.left);
-        let more = prompts.into_iter().map_while(|p| {
-            rest = rest.checked_sub(p.left + PASS_ROWS)?;
-            Some(p.id)
-        });
-        std::iter::once(one.id).chain(more).collect()
+        std::iter::once(one.id).chain(prompts.into_iter().map(|p| p.id)).collect()
     }
 }
 
@@ -93,7 +85,7 @@ mod tests {
     }
 
     fn alone<T>(id: T, left: Position) -> Reading<T> {
-        Reading { id, left, first: left, awaited: false }
+        Reading { id, left, first: left }
     }
 
     /// Who gets a pass in each round until the prompts of `left` are read, one letter a request, while
@@ -102,56 +94,49 @@ mod tests {
         let (mut turns, mut left, mut out) = (Turns::default(), left.to_vec(), vec![]);
         loop {
             let prompts = left.iter().copied().enumerate().filter(|w| w.1 > 0).map(|(i, rows)| alone(i, rows));
-            let round = turns.next(prompts, Some(share));
+            let mut rest = share as Position;
+            let mut round = String::new();
+            for i in turns.next(prompts) {
+                let rows = left[i].min(rest);
+                left[i] -= rows;
+                rest -= rows;
+                round.push((b'a' + i as u8) as char);
+                if rest == 0 {
+                    break;
+                }
+            }
             if round.is_empty() {
                 return out.join(" ");
             }
-            for &i in &round {
-                left[i] -= left[i].min(share as Position);
-                assert!(round.len() == 1 || left[i] == 0, "prompts share a round only if all of them end in it");
-            }
-            out.push(round.iter().map(|&i| (b'a' + i as u8) as char).collect::<String>());
+            out.push(round);
         }
     }
 
     #[test]
     fn turns_go_to_the_first_and_to_the_shortest() {
         assert_eq!(rounds(&[30], 10), "a a a");
-        assert_eq!(rounds(&[30, 30, 30], 10), "a a a b b b c c c", "prompts of one length: in the order they came");
-        assert_eq!(rounds(&[60, 10, 10], 10), "a b a c a a a a", "a short one waits for one pass, not for the whole prompt ahead of it");
-        assert_eq!(rounds(&[20, 60, 10], 10), "a a b c b b b b b", "of two as short, the one that came first");
+        assert_eq!(rounds(&[30, 30, 30], 10), "a a a b b b c c c");
+        assert_eq!(rounds(&[60, 10, 10], 10), "a b a c a a a a");
+        assert_eq!(rounds(&[20, 60, 10], 10), "a a b c b b b b b");
         assert_eq!(rounds(&[10, 50, 30], 10), "a c b c b c b b b");
-        // Nobody to serve is nobody's turn.
-        let (mut t, nobody) = (Turns::default(), std::iter::empty::<Reading<char>>);
-        assert!(t.next(nobody(), None).is_empty() && t.next(nobody(), Some(1_024)).is_empty());
-        assert_eq!(t.next([alone('a', 9), alone('b', 1)].into_iter(), None).as_slice(), ['a']);
-        assert_eq!(t.next([alone('a', 9), alone('b', 1), alone('c', 1)].into_iter(), None).as_slice(), ['b'], "one pass, if no stream waits");
     }
 
     #[test]
-    fn short_prompts_share_a_round() {
-        // As many as are worth one long pass, each counting 192 rows on top of its own.
-        assert_eq!(rounds(&[1; 8], 1_024), "abcde fgh");
-        assert_eq!(rounds(&[12; 6], 1_024), "abcde f", "5 × 204 = 1,020");
-        assert_eq!(rounds(&[13; 6], 1_024), "abcd ef", "5 × 205 = 1,025");
-        assert_eq!(rounds(&[320, 320, 320], 1_024), "ab c", "2 × 512 = 1,024");
-        assert_eq!(rounds(&[700, 700], 1_024), "a b");
-        assert_eq!(rounds(&[1, 1, 1], 385), "a b c", "a limit too low for two");
-        // The shortest of the others, and only those that end with their pass: b is never cut to fit.
-        assert_eq!(rounds(&[100, 2_000, 400, 1, 2], 1_024), "ade c b b");
-        // A long pass takes the round to itself; the long prompt gets every other one.
-        assert_eq!(rounds(&[4_000, 1, 1, 1, 1, 1, 1, 1], 1_024), "a bcdef a gh a a");
+    fn pack_until_the_budget_including_a_partial_last_segment() {
+        assert_eq!(rounds(&[1; 8], 1_024), "abcdefgh");
+        assert_eq!(rounds(&[320, 320, 320], 1_024), "abc");
+        assert_eq!(rounds(&[700, 700], 1_024), "ab b");
+        assert_eq!(rounds(&[100, 2_000, 400, 1, 2], 1_024), "adecb b b");
+        assert_eq!(rounds(&[4_000, 1, 1, 1, 1, 1, 1, 1], 1_024), "a bcdefgha a a");
     }
 
     #[test]
     fn a_reader_has_the_turns_of_those_who_wait_for_it() {
-        // c is a long prompt that somebody with a short one waits for: it is as short as that one.
-        let prompts = || [alone('a', 900), alone('b', 500), Reading { id: 'c', left: 5_000, first: 300, awaited: true }].into_iter();
+        let prompts = || [alone('a', 900), alone('b', 500), Reading { id: 'c', left: 5_000, first: 300 }].into_iter();
         let mut t = Turns::default();
-        assert_eq!([t.next(prompts(), None)[..].to_vec(), t.next(prompts(), None)[..].to_vec()], [['a'], ['c']]);
-        // Its passes end where the other waits for it, so it does not end its prompt beside others.
-        let short = || [alone('a', 10), Reading { id: 'b', left: 20, first: 20, awaited: true }, alone('c', 30)].into_iter();
-        assert_eq!(Turns::default().next(short(), Some(1_024)).as_slice(), ['a', 'c']);
+        assert!(t.next(std::iter::empty::<Reading<char>>()).is_empty());
+        assert_eq!(t.next(prompts()).as_slice(), ['a', 'b', 'c']);
+        assert_eq!(t.next(prompts()).as_slice(), ['c', 'b', 'a']);
     }
 
     #[test]
