@@ -3,7 +3,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{meta, Random};
+use common::{computed_ms, meta, Random};
 use serde_json::{json, Value};
 use sparkplug_core::telemetry::{DraftSource, Mode, Span, SpanKind, StepShapeWord, Telemetry};
 use sparkplug_diag::{examine, fault, part, read, trace, write, Bundle, Finding, Meta, Part, Reason, Redactor, Report, Severity, StepRow};
@@ -18,6 +18,8 @@ struct Server {
     doctor: Value,
     metrics: String,
     meminfo: String,
+    /// Other files.
+    others: Vec<Part>,
     tel: Telemetry,
     /// Lines of the trace that this telemetry cannot write yet.
     more: String,
@@ -36,6 +38,7 @@ fn healthy() -> Server {
         doctor: serde_json::from_str(include_str!("data/doctor.json")).unwrap(),
         metrics: "sparkplug_engine_state{state=\"busy\"} 1\nsparkplug_active_requests 2\nsparkplug_requests_total{outcome=\"failed\"} 0\n".into(),
         meminfo: "MemTotal:       127533224 kB\nMemFree:         9000000 kB\nMemAvailable:   64160156 kB\n".into(),
+        others: vec![],
         tel: Telemetry::default(),
         more: String::new(),
         now_us: 60 * SECOND,
@@ -131,6 +134,7 @@ impl Server {
         ];
         parts.extend(self.snapshot.as_ref().map(|s| Part { path: part::SNAPSHOT, bytes: s.to_string().into() }));
         parts.extend(self.fault.as_ref().map(|error| fault(error, &self.tel)));
+        parts.extend(self.others.iter().cloned());
         parts
     }
 
@@ -204,6 +208,16 @@ fn an_engine_that_failed() {
     s.metrics = String::new();
     s.set("/frame/state", json!("failed"));
     s.finding("engine_failed", Severity::Critical);
+    // A wrong answer ends the server, and a moment before that it is still busy.
+    s = healthy();
+    s.metrics += "sparkplug_self_checks_total{result=\"passed\"} 7\nsparkplug_self_checks_total{result=\"wrong\"} 1\n";
+    let wrong = "the engine has failed: it gave a wrong answer to a self-check";
+    assert_eq!(s.finding("engine_failed", Severity::Critical).text, wrong);
+    s.state("failed");
+    assert_eq!(s.finding("engine_failed", Severity::Critical).text, wrong);
+    // The error names the prompt.
+    s.reason = Reason::Fault { message: "self-check: the answer to `capital` is wrong".into() };
+    assert_eq!(s.finding("engine_failed", Severity::Critical).text, "the engine failed: self-check: the answer to `capital` is wrong");
 }
 
 #[test]
@@ -242,6 +256,33 @@ fn an_engine_that_is_stuck() {
     let found: Vec<(String, String)> = s.findings().into_iter().map(|f| (f.kind, f.text)).collect();
     let stall = "1 step took more than three times as long as usual: 12.0 s with 1 stream, K = 2, where 18.4 ms is usual";
     assert_eq!(found, [("engine_stuck".into(), text.into()), ("step_stall".to_string(), stall.to_string())]);
+}
+
+/// Whoever asks a server that hangs is refused and asks again. Two lines each, and the ring has nothing else any more.
+#[test]
+fn an_engine_that_is_stuck_behind_requests_that_were_refused() {
+    let refused = |s: &mut Server, seconds: u64| {
+        s.tel = Telemetry::default();
+        for i in 0..=100 {
+            let at = s.now_us + i * seconds * SECOND / 100;
+            s.came(5000 + i, at);
+            s.went(5000 + i, at, at, "rejected");
+        }
+        s.now_us += seconds * SECOND;
+    };
+    let mut s = healthy();
+    refused(&mut s, 100);
+    assert_eq!(s.finding("engine_stuck", Severity::Critical).text, "no sign of the engine for at least 100.0 s, and 2 requests are active");
+    s.active(0);
+    s.metrics += "sparkplug_queue_depth 3\n";
+    assert_eq!(s.finding("engine_stuck", Severity::Critical).text, "no sign of the engine for at least 100.0 s, and 3 requests are waiting");
+    // Nobody waits.
+    s.metrics = s.metrics.replace("queue_depth 3", "queue_depth 0");
+    assert_eq!(s.findings(), []);
+    // Many came at once, and what is left goes back for less than a pass may take.
+    s = healthy();
+    refused(&mut s, 2);
+    assert_eq!(s.findings(), []);
 }
 
 #[test]
@@ -460,6 +501,8 @@ fn what_the_snapshot_and_the_metrics_say() {
     assert_eq!(s.finding("spans_lost", Severity::Info).text, format!("{of_the_page}; {of_the_file}"));
     s.snapshot = None;
     assert_eq!(s.finding("spans_lost", Severity::Info).text, of_the_file);
+    s.metrics = ["accepted", "rejected", "dropped"].map(|r| format!("sparkplug_trace_export_spans_total{{result=\"{r}\"}} {}\n", r.len())).concat();
+    assert_eq!(s.finding("spans_lost", Severity::Info).text, "7 spans never reached the collector; 8 spans refused by the collector");
 
     s = healthy();
     s.set("/series/sparkplug_head_audit_disagreements_total", json!(2.0));
@@ -479,6 +522,103 @@ fn what_the_snapshot_and_the_metrics_say() {
             ("request_failed".to_string(), "3 requests failed".to_string()),
         ]
     );
+}
+
+/// What came of it before is a finding also when the machine has memory again.
+#[test]
+fn memory_that_was_too_little() {
+    let mut s = healthy();
+    let of_the_group =
+        |events: &str| Part { path: "host/cgroup", bytes: format!("0::/system.slice/sparkplug.service\nmemory.current 34359730176\n{events}").into() };
+    // A group whose weights are in the page cache is always at its limit, and gives pages back.
+    s.others = vec![of_the_group("memory.max 34359738368\nmemory.events high 0\nmemory.events max 812\nmemory.events oom 0\nmemory.events oom_kill 0\n")];
+    assert_eq!(s.findings(), []);
+    s.others = vec![of_the_group("memory.max 34359738368\nmemory.events max 812\nmemory.events oom 3\nmemory.events oom_kill 1\n")];
+    let killed = "1 program in the control group of the server killed for want of memory";
+    let of_all = format!("the control group of the server ran out of memory 3 times (its limit is 32.0 GiB); {killed}; 2 requests refused for want of memory");
+    s.metrics += "sparkplug_memory_refused_total 2\n";
+    assert_eq!(s.finding("memory_low", Severity::Warning).text, of_all);
+    // The server says that it is low now, and does not know of its group.
+    let since_unix_ms = s.meta().created_unix_ms - 8000;
+    s.set("/anomalies/0", json!({"kind": "memory_low", "severity": "critical", "since_unix_ms": since_unix_ms, "ended_unix_ms": null, "text": "It is low."}));
+    assert_eq!(s.finding("memory_low", Severity::Critical).text, format!("It is low (open for 8.0 s); {of_all}"));
+    // The machine itself had none, and there is no limit.
+    s = healthy();
+    s.others = vec![of_the_group("memory.max max\nmemory.events oom 0\nmemory.events oom_kill 1\n")];
+    assert_eq!(s.finding("memory_low", Severity::Warning).text, killed);
+    s = healthy();
+    s.metrics += "sparkplug_memory_refused_total 1\n";
+    assert_eq!(s.finding("memory_low", Severity::Info).text, "1 request refused for want of memory");
+    s.set("/frame/memory/available_bytes", json!(1_000_000_000u64));
+    let text = "0.9 of 121.6 GiB of memory are available; 1 request refused for want of memory";
+    assert_eq!(s.finding("memory_low", Severity::Critical).text, text);
+}
+
+/// The kernel and `/metrics` write `nan` and `+Inf` where they have no number.
+#[test]
+fn what_is_no_number_is_no_finding() {
+    let mut s = healthy();
+    s.snapshot = None;
+    let pressure = |n: &str| vec![Part { path: "host/pressure", bytes: format!("cpu some avg10=99.00\nmemory some avg10={n} avg60=0.00 total=5\n").into() }];
+    for n in ["nan", "NaN", "inf", "-inf", "", "x"] {
+        s.others = pressure(n);
+        s.metrics = ["requests_total{outcome=\"failed\"}", "memory_refused_total", "head_audit_disagreements_total", "active_requests", "queue_depth"]
+            .map(|name| format!("sparkplug_{name} {n}\nsparkplug_{name} +Inf\n"))
+            .concat();
+        s.later_us = 60 * SECOND;
+        assert_eq!(s.findings(), [], "{n:?}");
+        assert_eq!(Report::of(&s.bundle()).active, None, "{n:?}");
+    }
+    s.others = pressure("23.40");
+    let text = "61.2 of 121.6 GiB of memory are available, and something waited for memory 23 % of the time";
+    assert_eq!(s.finding("memory_low", Severity::Warning).text, text);
+}
+
+#[test]
+fn requests_whose_logits_were_no_numbers() {
+    let failed = |failed: u64, by_the_engine: u64, without_numbers: u64| {
+        let mut s = healthy();
+        s.metrics = s.metrics.replace("{outcome=\"failed\"} 0", &format!("{{outcome=\"failed\"}} {failed}"));
+        s.metrics += &format!("sparkplug_device_errors_total {by_the_engine}\nsparkplug_numeric_faults_total {without_numbers}\n");
+        let f = s.finding("request_failed", Severity::Serious);
+        assert_eq!(f.advice.is_some_and(|a| a.contains("self-check")), without_numbers > 0);
+        f.text
+    };
+    assert_eq!(failed(1, 1, 1), "1 request failed, because its logits were not numbers");
+    assert_eq!(failed(2, 2, 2), "2 requests failed, because their logits were not numbers");
+    assert_eq!(failed(3, 2, 1), "3 requests failed, 1 of them because its logits were not numbers");
+    assert_eq!(failed(3, 3, 2), "3 requests failed, 2 of them because their logits were not numbers");
+    // The engine has given two up, and no handler knows it yet.
+    assert_eq!(failed(0, 2, 0), "2 requests failed");
+}
+
+/// The server names what it has noticed. Where that was and what to do about it is in the other files, or known here.
+#[test]
+fn an_open_anomaly_has_the_place_and_the_advice_too() {
+    let open = |s: &mut Server, kind: &str, text: &str| {
+        let since_unix_ms = s.meta().created_unix_ms - 90_000;
+        s.set("/anomalies/0", json!({"kind": kind, "severity": "serious", "since_unix_ms": since_unix_ms, "ended_unix_ms": null, "text": text}));
+    };
+    let mut s = healthy();
+    open(&mut s, "panic", "A part of the server has panicked; the log says where (1 since the start).");
+    let said = "A part of the server has panicked; the log says where (1 since the start) (open for 90.0 s)";
+    assert_eq!(s.finding("panic", Severity::Serious).text, said);
+    let last =
+        |n: u32| json!({"where": "http", "thread": "tokio-runtime-worker", "message": format!("no\u{2028}slot {n}"), "at": "crates/a.rs:1:2", "unix_ms": 5});
+    let panics = json!({"engine": 0, "http": 1, "background": 0, "last": [last(1), last(2)]});
+    s.others = vec![Part { path: part::FAULT, bytes: json!({"panics": panics, "spans": []}).to_string().into() }];
+    let place = "; the last one at crates/a.rs:1:2 in tokio-runtime-worker: no slot 2";
+    assert_eq!(s.finding("panic", Severity::Serious).text, format!("{said}{place}"));
+    s.set("/anomalies/0/ended_unix_ms", json!(s.meta().created_unix_ms));
+    assert_eq!(s.finding("panic", Severity::Serious).text, format!("1 panic: 0 in the engine, 1 in handlers, 0 in the background{place}"));
+
+    s = healthy();
+    s.set("/weights/integrity/mismatches", json!(1));
+    let advice = s.finding("weights_damaged", Severity::Critical).advice;
+    open(&mut s, "weights_damaged", "Weights do not match.");
+    let f = s.finding("weights_damaged", Severity::Serious);
+    assert_eq!((f.text.as_str(), &f.advice), ("Weights do not match (open for 90.0 s)", &advice));
+    assert!(advice.unwrap().starts_with("restart the server"));
 }
 
 #[test]
@@ -529,12 +669,17 @@ fn the_worst_comes_first_and_files_that_cannot_be_read_last() {
     s.doctor = json!([]);
     let kinds: Vec<String> = s.findings().into_iter().map(|f| f.kind).collect();
     assert_eq!(kinds, ["engine_failed", "step_slow", "spans_lost", "unreadable"]);
+    // Nor is a page of metrics one that is no text.
+    let mut parts = healthy().parts();
+    parts.iter_mut().find(|p| p.path == part::METRICS).unwrap().bytes.push(0xff);
+    let found = examine(&read(&common::packed(&parts)[..]).unwrap());
+    assert_eq!(found.iter().map(|f| f.text.as_str()).collect::<Vec<_>>(), ["metrics.prom is not what this sparkplug can read"]);
 }
 
 #[test]
 fn a_report_is_for_a_person_and_for_a_program() {
     let mut s = healthy();
-    s.reason = Reason::Fault { message: "K05: the device\ndoes \u{1b}[31mnot answer".into() };
+    s.reason = Reason::Fault { message: "K05: the\u{61c}device\ndoes \u{1b}[31mnot\u{2029}answer".into() };
     s.state("failed");
     s.doctor["checks"][4] = json!({"check": "memlock", "status": "warn", "detail": "the limit is 8.0 MiB", "advice": "raise it", "data": {}});
     let report = Report::of(&s.bundle());
@@ -548,8 +693,18 @@ fn a_report_is_for_a_person_and_for_a_program() {
     has("critical engine_failed      the engine failed: K05: the device does  [31mnot answer");
     has("warning  doctor_memlock     the limit is 8.0 MiB");
     has("                            → raise it");
-    has("       2   2  mtp         600     25.68     26.42     26.50     2.00      50 %");
+    has("       2   2  mtp          600     25.68     26.42     26.50     2.00      50 %");
     assert!(lines[0].starts_with("bundle   of 20") && lines[0].ends_with("Z, because the engine failed"), "{}", lines[0]);
+
+    // Every row is below the heads of its columns, whoever wrote the drafts.
+    let mut of_all = healthy();
+    for source in DraftSource::ALL {
+        (0..12_000 / 8).for_each(|_| of_all.program(&[(source as u8 & 1, source); 2], 26_000));
+    }
+    let table = Report::of(&of_all.bundle()).to_string();
+    let rows: Vec<&str> = table.lines().skip_while(|l| !l.starts_with(" streams")).collect();
+    assert!(rows.len() > 5 && rows.iter().all(|r| r.chars().count() == rows[0].len()), "{}", rows.join("\n"));
+    assert!(rows[0].len() < 80, "{}", rows[0].len());
 
     let v = report.to_json();
     assert_eq!((&v["state"], &v["bundle"]["version"], &v["findings"][0]["kind"]), (&json!("failed"), &json!("0.1.0"), &json!("engine_failed")));
@@ -571,12 +726,6 @@ fn a_report_is_for_a_person_and_for_a_program() {
     assert_eq!((empty.state, empty.steps.len(), empty.findings.len()), (None, 0, 0));
 }
 
-/// How many seconds this thread has been computing. A clock would say more while the machine is busy.
-fn computed_s() -> u64 {
-    let ns = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap();
-    ns.split(' ').next().unwrap().parse::<u64>().unwrap() / 1_000_000_000
-}
-
 /// As many requests and silences as a file may have, made to keep the reader busy.
 #[test]
 fn a_long_trace_is_read_in_a_moment() {
@@ -587,9 +736,10 @@ fn a_long_trace_is_read_in_a_moment() {
         text += &line(400_000 * SECOND - i, i);
     }
     let bundle = read(&common::packed(&[Part { path: part::TRACE, bytes: text.into() }])[..]).unwrap();
-    let begin = computed_s();
+    let begin = computed_ms();
     assert_eq!(examine(&bundle).iter().map(|f| f.kind.as_str()).collect::<Vec<_>>(), ["engine_stuck"]);
-    assert!(computed_s() - begin < 10, "{} s", computed_s() - begin);
+    let took = computed_ms() - begin;
+    assert!(took < 10_000, "{took} ms");
 }
 
 /// Files that say nonsense, but whose sums are right.

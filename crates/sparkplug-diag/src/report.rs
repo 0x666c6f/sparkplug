@@ -147,7 +147,7 @@ impl fmt::Display for Report {
         writeln!(f, "\nthe steps in {:.0} s of trace, the slowest first:", self.trace_s)?;
         writeln!(
             f,
-            "{:>8}{:>4}  {:<7}{:>8}{:>10}{:>10}{:>10}{:>9}{:>10}",
+            "{:>8}{:>4}  {:<10}{:>6}{:>10}{:>10}{:>10}{:>9}{:>10}",
             "streams", "K", "drafts", "steps", "p50 ms", "p95 ms", "max ms", "tokens", "accepted"
         )?;
         for s in &self.steps {
@@ -155,7 +155,7 @@ impl fmt::Display for Report {
             let accepted = s.acceptance.map_or("-".into(), |a| format!("{:.0} %", 100.0 * a));
             writeln!(
                 f,
-                "{:>8}{:>4}  {:<7}{:>8}{:>10.2}{:>10.2}{:>10.2}{:>9.2}{accepted:>10}",
+                "{:>8}{:>4}  {:<10}{:>6}{:>10.2}{:>10.2}{:>10.2}{:>9.2}{accepted:>10}",
                 s.streams,
                 s.k,
                 s.source,

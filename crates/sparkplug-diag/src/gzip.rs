@@ -193,10 +193,11 @@ impl<R: Read> Reader<R> {
         if t[..] != sums[..] {
             return Err(ReadError::Damaged("its checksum is wrong".into()));
         }
-        match self.input.read(&mut [0]) {
-            Ok(0) => Ok(()),
-            Ok(_) => Err(ReadError::Damaged("it goes on after its end".into())),
+        // Not `read`, which a signal may interrupt here as well.
+        match self.input.read_exact(&mut [0]) {
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(()),
             Err(e) => Err(ReadError::Io(e)),
+            Ok(()) => Err(ReadError::Damaged("it goes on after its end".into())),
         }
     }
 }

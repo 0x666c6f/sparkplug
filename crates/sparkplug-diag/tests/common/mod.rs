@@ -19,6 +19,12 @@ impl Random {
     }
 }
 
+/// How many milliseconds this thread has been computing. A clock would say more while the machine is busy.
+pub fn computed_ms() -> u64 {
+    let ns = std::fs::read_to_string("/proc/thread-self/schedstat").unwrap();
+    ns.split(' ').next().unwrap().parse::<u64>().unwrap() / 1_000_000
+}
+
 pub fn meta(reason: Reason) -> Meta {
     Meta { reason, version: "0.1.0".into(), git_sha: "6d795e7".into(), created_unix_ms: 1_797_926_400_123 }
 }

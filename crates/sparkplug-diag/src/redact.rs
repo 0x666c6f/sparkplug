@@ -124,7 +124,7 @@ enum Name {
     Host,
     /// Words of a request.
     Text,
-    /// Its tokens, or how many there are: a number stays.
+    /// Its tokens, or how many there are: a number stays, also in an object.
     Tokens,
 }
 
@@ -155,8 +155,8 @@ impl Name {
                         | b"secret" | b"session" | b"signing",
                         _,
                     ) => Name::Secret,
-                    // Of a tokenizer.
-                    (b"bos" | b"eos" | b"pad" | b"stop", _) => Name::Nothing,
+                    // Of a tokenizer, and `bytes_per_token`.
+                    (b"bos" | b"eos" | b"pad" | b"stop" | b"per", _) => Name::Nothing,
                     (_, b"token") => Name::Token,
                     (_, b"tokens") => Name::Tokens,
                     _ => Name::Key,
@@ -165,11 +165,14 @@ impl Name {
             b"user" | b"username" | b"logname" | b"email" => Name::Person,
             b"host" => Name::Host,
             b"prompt" | b"prompts" | b"messages" | b"content" | b"contents" | b"completion" | b"completions" | b"input" | b"inputs" | b"arguments"
-            | b"reasoning" | b"delta" | b"logprobs" => Name::Text,
+            | b"instructions" | b"reasoning" | b"refusal" | b"delta" | b"logprobs" => Name::Text,
+            // What an answer is expected to say, and how many of the drafts that were made of it.
+            b"prediction" => Name::Tokens,
             b"text" | b"calls" | b"ids" => {
                 let mut buf = [0; 16];
                 match (last_word(rest, &mut buf).0, word) {
-                    (b"output" | b"input" | b"prompt", b"text") | (b"tool", b"calls") | (b"token" | b"input" | b"output", b"ids") => Name::Tokens,
+                    (b"tool", b"calls") | (b"token", b"ids") | (b"reasoning" | b"summary", b"text") => Name::Tokens,
+                    (b"input" | b"output" | b"prompt" | b"completion" | b"generated", b"text" | b"ids") => Name::Tokens,
                     _ => Name::Nothing,
                 }
             }
@@ -198,7 +201,7 @@ impl Name {
 
     /// Whether `value` has to go. What only says whether there is one stays.
     fn hides(self, value: &[u8]) -> bool {
-        let says_little = [&b""[..], b"none", b"null", b"true", b"false", b"on", b"off", b"yes", b"no", SET, b"unset", REMOVED];
+        let says_little = [&b""[..], b"none", b"null", b"true", b"false", b"on", b"off", b"yes", b"no", SET, b"unset", REMOVED, b"[]", b"{}"];
         if says_little.iter().any(|v| value.eq_ignore_ascii_case(v)) {
             return false;
         }
@@ -323,8 +326,8 @@ struct Search<'r> {
 impl<'r> Search<'r> {
     fn new(r: &'r Redactor, found: &[Needle]) -> Search<'r> {
         let mut s = Search { needles: std::array::from_fn(|_| Vec::new()), home: &r.home, host: &r.host, starts: [false; 256] };
-        // Of the flags, headers and paths; then the first letters of the shapes and the digits of an address.
-        for b in (0..=u8::MAX).filter(|b| b"=:-/shgxn".contains(b) || b.is_ascii_hexdigit()) {
+        // Of the flags, headers and paths, of the shapes, and the digits of an address. A JWT and `Bearer` begin with one of those.
+        for b in (0..=u8::MAX).filter(|b| b"=:-/".contains(b) || b.is_ascii_hexdigit() || SHAPES.iter().any(|(prefix, ..)| prefix[0] == *b)) {
             s.starts[b as usize] = true;
         }
         if let Some(first) = r.host.first() {
@@ -345,7 +348,9 @@ impl<'r> Search<'r> {
             }
         }
         if !r.home.is_empty() {
-            s.add(&percent(&r.home), Found::Anywhere, b"~");
+            for in_a_url in percent(&r.home) {
+                s.add(&in_a_url, Found::Anywhere, b"~");
+            }
         }
         for of_a_byte in &mut s.needles {
             of_a_byte.sort_by_key(|n| std::cmp::Reverse(n.text.len()));
@@ -357,7 +362,8 @@ impl<'r> Search<'r> {
     fn add(&mut self, text: &[u8], found: Found, with: &'static [u8]) {
         let quoted = serde_json::to_string(&String::from_utf8_lossy(text)).unwrap_or_default();
         let quoted = quoted.trim_start_matches('"').strip_suffix('"').unwrap_or_default();
-        for text in [text, &percent(text), quoted.as_bytes()] {
+        let [large, small] = percent(text);
+        for text in [text, &large, &small, quoted.as_bytes()] {
             let Some(first) = text.first() else { continue };
             let same = &mut self.needles[*first as usize];
             if !same.iter().any(|n| n.text == text) {
@@ -479,16 +485,19 @@ impl<'r> Search<'r> {
     }
 }
 
-/// As it stands in a URL.
-fn percent(text: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(text.len());
-    for b in text {
-        match b {
-            b if b.is_ascii_alphanumeric() || b"-_.~".contains(b) => out.push(*b),
-            b => out.extend(format!("%{b:02X}").bytes()),
+/// As it stands in a URL: `%2F`, or `%2f`.
+fn percent(text: &[u8]) -> [Vec<u8>; 2] {
+    let written = |escape: fn(u8) -> String| {
+        let mut out = Vec::with_capacity(text.len());
+        for b in text {
+            match b {
+                b if b.is_ascii_alphanumeric() || b"-_.~".contains(b) => out.push(*b),
+                b => out.extend(escape(*b).bytes()),
+            }
         }
-    }
-    out
+        out
+    };
+    [written(|b| format!("%{b:02X}")), written(|b| format!("%{b:02x}"))]
 }
 
 /// The word before the secret in `Authorization: Bearer …`.
@@ -516,22 +525,25 @@ fn find(found: &mut Vec<Needle>, value: &[u8], kind: Name) {
     }
 }
 
-/// Where a value ends that began with the quote before `start`: at the same quote, unless a backslash is
-/// before it. Without one, at the end of the line.
+/// In how many strings, one within the other, the quote at byte `i` stands. Each of them doubles the backslashes before it
+/// and adds one, so that their number ends with as many ones in binary. Those of the text itself are above, behind a zero.
+fn depth(t: &[u8], i: usize) -> u32 {
+    t[..i].iter().rev().take_while(|b| **b == b'\\').count().trailing_ones()
+}
+
+/// The quote that ends what the one before `start` began: the next of its kind that is not deeper within.
+fn end_quote(t: &[u8], start: usize) -> Option<usize> {
+    let (quote, within) = (t[start - 1], depth(t, start - 1));
+    (start..t.len()).find(|i| t[*i] == quote && depth(t, *i) <= within)
+}
+
+/// Where a value ends that began with the quote before `start`. Without another one, at the end of the line.
 fn closing(t: &[u8], start: usize) -> usize {
-    let quote = t[start - 1];
-    // In JSON within JSON the quotes themselves have a backslash.
-    let within = start >= 2 && t[start - 2] == b'\\';
-    let mut i = start;
-    while i < t.len() {
-        match t[i] {
-            b if b == quote => return i,
-            b'\\' if within && t.get(i + 1) == Some(&quote) => return i,
-            b'\\' => i += 2,
-            _ => i += 1,
-        }
+    match end_quote(t, start) {
+        // The backslashes that make the quote what it is are not part of the value.
+        Some(end) => end + 1 - (1 << depth(t, end)),
+        None => line_end(t, start),
     }
-    line_end(t, start)
 }
 
 fn line_end(t: &[u8], start: usize) -> usize {
@@ -563,6 +575,11 @@ fn value_end(t: &[u8], start: usize) -> usize {
     }
 }
 
+/// The end of what stands behind `--prompt=` in a command line that has lost its quotes: the next flag, or the end of the line.
+fn words_end(t: &[u8], start: usize) -> usize {
+    (start..t.len()).find(|i| matches!(t[*i], b'\n' | b'\r' | 0) || t[*i..].starts_with(b" --")).unwrap_or(t.len())
+}
+
 /// The value of `name=value`, `name: value`, `"name":"value"` and the like, with the separator at `i`.
 fn named(t: &[u8], i: usize, found: &mut Vec<Needle>) -> Option<(Range<usize>, &'static [u8])> {
     let colon = t[i] == b':';
@@ -584,6 +601,11 @@ fn named(t: &[u8], i: usize, found: &mut Vec<Needle>) -> Option<(Range<usize>, &
         return None;
     }
     let before = from.checked_sub(1).map(|p| t[p]);
+    let variable = !colon && !name.iter().any(u8::is_ascii_lowercase);
+    let given = variable || name.starts_with(b"-");
+    if given {
+        kind = kind.given();
+    }
 
     let mut start = i + 1;
     // `NAME= other` is an empty value.
@@ -591,8 +613,13 @@ fn named(t: &[u8], i: usize, found: &mut Vec<Needle>) -> Option<(Range<usize>, &
         start += t[start..].iter().take_while(|b| blank(b)).count();
     }
     if t[start..].starts_with(b"Some(") {
-        start += 5;
+        start = next_line(t, start + 5);
     }
+    // Of /proc/<pid>/environ: whatever is in it, it ends at the zero.
+    let to_zero = matches!(before, None | Some(0)) && t[start..].contains(&0);
+    // What is in a list has names of its own.
+    let lists = !matches!(kind, Name::Key | Name::Host);
+    let typed = if to_zero { None } else { typed(t, start, lists).filter(|p| kind.hides(&t[p.inner.clone()])) };
     // b"…"
     if t.get(start) == Some(&b'b') && t.get(start + 1).is_some_and(|b| is_quote(*b)) {
         start += 1;
@@ -603,64 +630,144 @@ fn named(t: &[u8], i: usize, found: &mut Vec<Needle>) -> Option<(Range<usize>, &
         start += slashes + 1;
     }
 
-    let variable = !colon && !name.iter().any(u8::is_ascii_lowercase);
-    let given = variable || name.starts_with(b"-");
-    if given {
-        kind = kind.given();
-    }
     let list = !opened && matches!(t.get(start), Some(b'[' | b'{'));
+    let in_url = matches!(before, Some(b'?' | b'&'));
+    let parameter = in_url && !colon && !spaced && !quoted;
     match kind {
-        // Prose has these words before a colon. JSON that cannot be read has quotes around them.
-        Name::Text | Name::Tokens if !quoted || !opened && !list => return None,
-        Name::Person if !quoted && !given => return None,
+        _ if typed.is_some() => {}
+        // Prose has these words before a colon. What a program prints has quotes or brackets around the value.
+        Name::Text | Name::Tokens if !opened && !list && !parameter && (colon || !name.starts_with(b"-")) => return None,
+        Name::Person if !quoted && !opened && !given && !parameter => return None,
         // `Host: x` may be prose as well.
         Name::Host if colon && !quoted && !opened => return None,
+        _ if list && !lists => return None,
         _ => {}
     }
-    let end = if opened {
+    let mut end = if opened {
         closing(t, start)
     } else if list {
-        bracket_end(t, start)
-    } else if matches!(before, None | Some(0)) && t[start..].contains(&0) {
-        // Of /proc/<pid>/environ: whatever is in it, it ends at the zero.
+        bracket_end(t, start).unwrap_or(t.len())
+    } else if to_zero {
         until(t, start, |b| b == 0)
-    } else if matches!(before, Some(b'?' | b'&')) {
-        until(t, start, |b| b.is_ascii_whitespace() || is_quote(b) || b"&#".contains(&b))
+    } else if in_url {
+        let ends = |b: u8| b.is_ascii_whitespace() || is_quote(b) || b"&#".contains(&b);
+        let end = until(t, start, ends);
+        // No URL has a blank in it, but one that has been decoded for a log may.
+        if is_scheme(&t[start..end]) && t.get(end) == Some(&b' ') {
+            until(t, end + 1, ends)
+        } else {
+            end
+        }
     } else if kind == Name::Host {
         word_end(t, start)
     } else if !quoted && before.is_some_and(is_quote) && (!colon || kind == Name::Secret) {
         // "DB_PASSWORD=a b" and 'X-API-Key: a b': the quotes are around the whole of it.
-        closing(t, from).min(line_end(t, start))
+        closing(t, from).clamp(start, line_end(t, start))
     } else if given && matches!(before, None | Some(b'\n')) || colon && kind == Name::Secret && !quoted {
         // A line of its own, an argument of its own or a header: several words.
         line_end(t, start)
+    } else if given && kind.mark() == REMOVED {
+        words_end(t, start)
     } else {
         value_end(t, start)
     };
-    let value = &t[start..end];
-    // "invalid token: expected a string"
-    let prose = colon && !quoted && kind == Name::Token && !(is_distinct(value) && value.iter().any(u8::is_ascii_digit));
+    let mut value = &t[start..end];
+    if let Some(p) = &typed {
+        // The types go as well. A password may look like that too: then all goes that would go without them, unless this is
+        // a field, and the next one or the end of them all is behind it.
+        let field = colon && matches!(&t[p.end..], [b',' | b')' | b']' | b'}', ..] | [b' ', b'}', ..]);
+        (value, end) = (&t[p.inner.clone()], if field { p.end } else { end.max(p.end) });
+    }
+    // "invalid token: expected a string", and "a stop token: `x`"
+    let printed = typed.is_some() || opened && t[start - 1] != b'`';
+    let prose = colon && !quoted && !printed && kind == Name::Token && !(is_distinct(value) && value.iter().any(u8::is_ascii_digit));
     if prose || !kind.hides(value.trim_ascii()) {
         return None;
     }
-    if kind.mark() != REMOVED && !list {
+    if kind.mark() != REMOVED && !typed.map_or(list, |p| p.list) {
         find(found, value, kind);
     }
     Some((start..end, kind.mark()))
 }
 
-/// The end of a list or an object in JSON that cannot be read. Quotes are not looked at: rather too much goes.
-fn bracket_end(t: &[u8], start: usize) -> usize {
-    let mut depth = 0;
-    for (i, b) in t.iter().enumerate().skip(start) {
+/// A value that a program has printed with its types: `Secret("…")`, `Message { … }`, or `Array [ … ]` as JSON has it.
+struct Typed {
+    /// The string without its quotes, or the list.
+    inner: Range<usize>,
+    list: bool,
+    /// Behind the last of its brackets.
+    end: usize,
+}
+
+/// The one at byte `start`, and no list without `lists`. A string has to have all of its brackets, unless the text is cut off:
+/// a quote behind a password that ends with a bracket begins none.
+fn typed(t: &[u8], start: usize, lists: bool) -> Option<Typed> {
+    let (mut i, mut open) = (start, 0);
+    loop {
+        let name = &t[i..until(t, i, |b| !b.is_ascii_alphanumeric())];
+        i += name.len();
+        match &t[i..] {
+            [b'(', ..] if !name.is_empty() => (i, open) = (next_line(t, i + 1), open + 1),
+            [b' ', b'{', ..] if !name.is_empty() => break i += 1,
+            [b' ', b'[', ..] if name == b"Array" => break i += 1,
+            [b, ..] if open > 0 && (name.is_empty() || name == b"b" && is_quote(*b)) => break,
+            _ => return None,
+        }
+    }
+    i = until(t, i, |b| b != b'\\');
+    let list = matches!(t.get(i)?, b'[' | b'{');
+    let (inner, mut end) = if list && lists {
+        let end = bracket_end(t, i).unwrap_or(t.len());
+        (i..end, end)
+    } else if is_quote(t[i]) {
+        let quote = end_quote(t, i + 1).or_else(|| Some(t.len()).filter(|end| line_end(t, i) == *end))?;
+        (i + 1..closing(t, i + 1), t.len().min(quote + 1))
+    } else {
+        return None;
+    };
+    for _ in 0..open {
+        // The last one in a line of its own has a comma behind it.
+        let mut next = next_line(t, end);
+        if t.get(next) == Some(&b',') {
+            next = next_line(t, next + 1);
+        }
+        match t.get(next) {
+            Some(b')') => end = next + 1,
+            None => end = next,
+            _ if list => break,
+            _ => return None,
+        }
+    }
+    Some(Typed { inner, list, end })
+}
+
+/// Behind the white space at byte `i`, also where the end of a line is written as `\n`.
+fn next_line(t: &[u8], mut i: usize) -> usize {
+    loop {
+        i = until(t, i, |b| !b.is_ascii_whitespace());
+        let slashes = until(t, i, |b| b != b'\\');
+        if slashes == i || t.get(slashes) != Some(&b'n') {
+            return i;
+        }
+        i = slashes + 1;
+    }
+}
+
+/// The end of a list or an object in JSON that cannot be read. A bracket in a string is part of what somebody wrote. With a
+/// string that has no end there is none.
+fn bracket_end(t: &[u8], start: usize) -> Option<usize> {
+    let (mut open, mut i) = (0, start);
+    while let Some(b) = t.get(i) {
+        i += 1;
         match b {
-            b'[' | b'{' => depth += 1,
-            b']' | b'}' if depth == 1 => return i + 1,
-            b']' | b'}' => depth -= 1,
+            b'[' | b'{' => open += 1,
+            b']' | b'}' if open == 1 => return Some(i),
+            b']' | b'}' => open -= 1,
+            b if is_quote(*b) => i = end_quote(t, i)? + 1,
             _ => {}
         }
     }
-    t.len()
+    None
 }
 
 /// The argument behind a flag such as `--api-key`, in a command line, in /proc/<pid>/cmdline or in a list
@@ -705,8 +812,24 @@ fn flag(t: &[u8], i: usize, found: &mut Vec<Needle>) -> Option<(Range<usize>, &'
 
 /// The name and the password in `scheme://name:password@host`.
 fn login(t: &[u8], start: usize, found: &mut Vec<Needle>) -> Option<(Range<usize>, &'static [u8])> {
-    let end = until(t, start, |b| b.is_ascii_whitespace() || is_quote(b) || b"/\\?#<>,".contains(&b) || b == 0);
-    let at = start + t[start..end].iter().rposition(|b| *b == b'@')?;
+    /// How far one is looked for that a `/` does not end.
+    const FAR: usize = 512;
+    let ends = |b: u8| b.is_ascii_whitespace() || is_quote(b) || b"\\<>".contains(&b) || b == 0;
+    let last = |t: &[u8]| t.iter().rposition(|b| *b == b'@');
+    let host = &t[start..until(t, start, |b| ends(b) || b"/?#".contains(&b))];
+    // One of these three in a password has to be escaped. Where somebody forgot that, what is before it is no host with a port.
+    let forgot = || {
+        let colon = host.iter().position(|b| *b == b':').filter(|_| !host.starts_with(b"["))?;
+        let word = &t[start..until(&t[..t.len().min(start + FAR)], start, ends)];
+        let next_url = word.windows(3).position(|w| w == b"://").unwrap_or(word.len());
+        let port = &host[colon + 1..];
+        if matches!(port.len(), 1..=5) && port.iter().all(u8::is_ascii_digit) {
+            None
+        } else {
+            last(&word[..next_url])
+        }
+    };
+    let at = start + last(host).or_else(forgot)?;
     if let Some(colon) = t[start..at].iter().position(|b| *b == b':') {
         find(found, &t[start + colon + 1..at], Name::Secret);
     }
@@ -780,28 +903,36 @@ fn address(t: &[u8], i: usize) -> Option<usize> {
     Some(if zone > 0 { end + 1 + zone } else { end })
 }
 
+/// How the keys and tokens of well-known services begin, what may follow besides letters and digits, and at least how much of it.
+const SHAPES: [(&[u8], &[u8], usize); 21] = [
+    (b"sk-", b"-_", 16),
+    (b"hf_", b"", 20),
+    (b"gsk_", b"", 20),
+    (b"xai-", b"", 20),
+    (b"pplx-", b"", 20),
+    (b"r8_", b"", 20),
+    (b"nvapi-", b"-_", 16),
+    (b"ghp_", b"", 20),
+    (b"gho_", b"", 20),
+    (b"ghu_", b"", 20),
+    (b"ghs_", b"", 20),
+    (b"ghr_", b"", 20),
+    (b"github_pat_", b"_", 20),
+    (b"glpat-", b"-_", 16),
+    (b"dckr_pat_", b"-_", 20),
+    (b"xoxb-", b"-", 16),
+    (b"xoxp-", b"-", 16),
+    (b"xapp-", b"-", 16),
+    (b"AKIA", b"", 16),
+    (b"ASIA", b"", 16),
+    (b"AIza", b"-_", 30),
+];
+
 /// A secret by its looks alone. `i` begins a word.
 fn shape(t: &[u8], i: usize) -> Option<Range<usize>> {
     let rest = &t[i..];
     let run = |from: usize, more: &[u8]| rest.get(from..).unwrap_or_default().iter().take_while(|b| b.is_ascii_alphanumeric() || more.contains(b)).count();
-    // The prefix, what may follow besides letters and digits, and at least how much of it.
-    let known: [(&[u8], &[u8], usize); 14] = [
-        (b"sk-", b"-_", 16),
-        (b"hf_", b"", 20),
-        (b"ghp_", b"", 20),
-        (b"gho_", b"", 20),
-        (b"ghu_", b"", 20),
-        (b"ghs_", b"", 20),
-        (b"ghr_", b"", 20),
-        (b"github_pat_", b"_", 20),
-        (b"glpat-", b"-_", 16),
-        (b"xoxb-", b"-", 16),
-        (b"xoxp-", b"-", 16),
-        (b"AKIA", b"", 16),
-        (b"AIza", b"-_", 30),
-        (b"nvapi-", b"-_", 16),
-    ];
-    for (prefix, more, least) in known {
+    for (prefix, more, least) in SHAPES {
         if rest.starts_with(prefix) && run(prefix.len(), more) >= least {
             return Some(i..i + prefix.len() + run(prefix.len(), more));
         }
@@ -823,6 +954,11 @@ fn shape(t: &[u8], i: usize) -> Option<Range<usize>> {
         }
     }
     None
+}
+
+/// Whether a member of an object names what the `value` in it is.
+fn is_label(key: &[u8]) -> bool {
+    [&b"name"[..], b"key", b"header"].iter().any(|label| key.eq_ignore_ascii_case(label))
 }
 
 /// A walk over JSON, or over JSON lines. It ends with `None` where the text is not that.
@@ -865,12 +1001,14 @@ impl<'a> Json<'_, '_, 'a> {
         let from = self.out.from;
         match self.next()? {
             b'{' | b'[' if depth == MAX_DEPTH => return None,
-            b'{' | b'[' if kind.mark() == REMOVED => {
+            b if kind == Name::Text && b == b'{' || kind.mark() == REMOVED && b == b'[' => {
                 let (len, done) = (self.out.out.len(), self.out.done);
                 self.value(Name::Nothing, depth)?;
                 self.out.out.truncate(len);
                 self.out.done = done;
-                self.out.put(start..self.at, b"\"removed\"");
+                if kind.hides(&from[start..self.at]) {
+                    self.out.put(start..self.at, b"\"removed\"");
+                }
             }
             b'{' => self.object(kind, depth)?,
             b'[' => self.array(kind, depth)?,
@@ -894,10 +1032,12 @@ impl<'a> Json<'_, '_, 'a> {
             b'-' | b'0'..=b'9' => {
                 self.at = until(from, start, |b| !(b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E')));
                 let number = &from[start..self.at];
-                if kind == Name::Secret {
+                // Eight digits and more count nothing, as in a text.
+                let secret = kind == Name::Secret || kind == Name::Token && number.iter().all(u8::is_ascii_digit) && !is_number(number);
+                if secret {
                     find(self.found, number, kind);
                 }
-                if kind == Name::Secret || (0..number.len()).any(|i| self.search.known(number, i, false).is_some()) {
+                if secret || (0..number.len()).any(|i| self.search.known(number, i, false).is_some()) {
                     self.out.put(start..self.at, b"\"set\"");
                 }
             }
@@ -938,14 +1078,43 @@ impl<'a> Json<'_, '_, 'a> {
         }
     }
 
+    /// What a member further on says of the `value` that comes next: those of an object have no order.
+    fn told_later(&self) -> Name {
+        let mut ahead = Json { search: self.search, at: self.at, out: Edits::new(self.out.from), found: &mut Vec::new() };
+        let mut open = 0i64;
+        let mut told = || loop {
+            match ahead.next()? {
+                b'}' if open == 0 => return None,
+                b',' if open == 0 => {
+                    ahead.at += 1;
+                    ahead.next()?;
+                    let key = ahead.string()?;
+                    ahead.take(b':')?;
+                    if is_label(&key) && ahead.next()? == b'"' {
+                        let name = Name::of(&ahead.string()?).given();
+                        if name != Name::Nothing {
+                            return Some(name);
+                        }
+                    }
+                }
+                b'"' => drop(ahead.string()?),
+                b => {
+                    open += matches!(b, b'{' | b'[') as i64 - matches!(b, b'}' | b']') as i64;
+                    ahead.at += 1;
+                }
+            }
+        };
+        told().unwrap_or(Name::Nothing)
+    }
+
     fn object(&mut self, kind: Name, depth: u32) -> Option<()> {
         self.at += 1;
         if self.next()? == b'}' {
             self.at += 1;
             return Some(());
         }
-        // {"name": "X_API_KEY", "value": "…"}
-        let mut told = Name::Nothing;
+        // {"name": "X_API_KEY", "value": "…"}, or the other way round
+        let (mut told, mut looked) = (Name::Nothing, false);
         loop {
             self.next()?;
             let start = self.at;
@@ -955,14 +1124,19 @@ impl<'a> Json<'_, '_, 'a> {
             self.change(start, &key, &new);
             self.take(b':')?;
             self.next()?;
+            let is_value = key.eq_ignore_ascii_case(b"value");
+            if is_value && told == Name::Nothing && !looked {
+                (told, looked) = (self.told_later(), true);
+            }
             let of_key = match Name::of(&key) {
                 _ if kind == Name::Secret => kind,
-                Name::Nothing if *key == *b"value" => told,
-                Name::Nothing if kind == Name::Person => kind,
+                Name::Nothing if is_value && told != Name::Nothing => told,
+                // It is all part of the same.
+                Name::Nothing if matches!(kind, Name::Person | Name::Token | Name::Tokens) => kind,
                 name => name,
             };
             let was = self.value(of_key, depth + 1)?;
-            if let (Some(was), b"name" | b"key" | b"header") = (was, &*key) {
+            if let Some(was) = was.filter(|_| told == Name::Nothing && is_label(&key)) {
                 told = Name::of(&was).given();
             }
             if self.next()? == b'}' {

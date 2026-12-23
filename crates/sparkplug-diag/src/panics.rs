@@ -4,7 +4,6 @@ use std::collections::VecDeque;
 use std::panic::PanicHookInfo;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, Once};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// How many panics are remembered. All are counted.
 const REMEMBERED: usize = 8;
@@ -113,7 +112,7 @@ fn note(info: &PanicHookInfo<'_>) -> PanicNote {
         _ => "a value that is no text".into(),
     };
     let at = info.location().map_or("unknown".into(), |l| format!("{}:{}:{}", in_the_source(l.file()), l.line(), l.column()));
-    let unix_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    let unix_ms = crate::unix_time().as_millis() as u64;
     PanicNote { place: Where::of_thread(thread), thread: thread.into(), message, at, unix_ms }
 }
 
