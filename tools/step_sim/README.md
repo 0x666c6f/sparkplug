@@ -27,6 +27,14 @@ It refuses what it has no answer to, with exit status 2 and a line that says why
 - An option that means nothing beside the others. `--json` takes `--build` alone. `--check` goes through every build and
   `--against` reads the build off the export, so they take none of `--streams`, `--k`, `--drafts`, `--same-text`, `--if`
   and `--build`.
+- A second value for an option, as in `--streams 1 --streams 8`. Only `--against` and `--if` take several, and `--if` one
+  for each call.
+- A factor of `--if` below 0 or above 1000, or one that is no number.
+- An export that cannot be read, or that has no step `plan.py` knows. The others given with it are compared all the same.
+
+It also ends with 2 when what it has to say cannot be written, as on a full disk. A file that `--json` was to replace
+then stays as it was. `--json /dev/stdout` writes the costs alone, for a pipe; the line about them goes to the standard
+error.
 
 ## The model
 
@@ -127,6 +135,9 @@ M2_NOTES.md §12; all others stand in docs/PERF_LEDGER.md.
 - **Windows drafted by the host have not run yet.** The nearest that has are last steps of requests: two rows and a
   drafter that only keeps its KV rows, 15.2 to 15.3 ms with nsys where the model has 15.4. Eight rows would take
   22.4 ms.
+- **On builds before e9a437f,** which only `--against` meets, the heads ran stream after stream. The model has the
+  launches and the bytes of that, but what the kernels compute on top as for one batch. By its own figures for two rows a
+  step of 8 × 2 would take 0.65 ms longer, of 46.
 - **Not in it:** what the host does between steps, prefill, windows that are trees, the full LM head, and more than
   16 streams or 32 rows, which no step program takes (docs/KERNEL_LAB.md §3.7).
 
@@ -169,4 +180,5 @@ For the engine's choice of K:
 2. `--against <export>` shows which part of the step moved. Set the constants of its kernels by
    `anatomy.py <export> --by call`.
 3. Add the build to `BUILDS`, with what it did before as an option of `plan.py`'s `Build`, and set `KERNELS`.
-4. Put the new steps into `CASES`, write `step_costs.json` again, and run `test_step_sim.py`.
+4. Put the new steps into `CASES`, write `step_costs.json` again, and run `test_step_sim.py`. It also compares the table
+   above with the model.

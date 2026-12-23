@@ -5,20 +5,30 @@ import functools
 import io
 import itertools
 import json
+import math
+import os
+import re
+import sqlite3
+import stat
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import step_sim  # noqa: E402  (it puts the kernel lab on the path)
 import fake_export  # noqa: E402
+import limits  # noqa: E402
+from exports import KERNELS as KERNEL_TABLE  # noqa: E402
 from lab import export  # noqa: E402
 from limits import launch  # noqa: E402
-from plan import Build, Call, Shape, Step  # noqa: E402
-from step_sim import BUILDS, GB_S, LAUNCH_US, PARTS, Timed, cost, costs, shapes, step_ms  # noqa: E402
+from plan import HISTORY, Build, Call, Shape, Step, most_k  # noqa: E402
+from step_sim import BEYOND, BUILDS, GB_S, LAUNCH_US, MOST_TIMES, PARTS, Timed, cost, costs, shapes, step_ms  # noqa: E402
 
 TABLE = Path(step_sim.__file__).with_name("step_costs.json")
+ROOT = TABLE.resolve().parents[2]
 costs_of = functools.lru_cache(costs)  # by commit
 WHOLE = [commit for commit, build in BUILDS.items() if shapes(build) == shapes()]  # those with every step of the table
 
@@ -32,6 +42,15 @@ def run(*args):
         except SystemExit as e:  # argparse
             status = e.code
     return status, out.getvalue(), err.getvalue()
+
+
+def processes(*of, python="-IB", **how):
+    """What `run` gives, from processes that all run at the same time. `of`: for each, a line of shell in which "$@" is the
+    tool, and the tool's arguments."""
+    how = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "encoding": "utf-8"} | how
+    started = [subprocess.Popen(["sh", "-c", line, "sh", sys.executable, python, step_sim.__file__, *map(str, args)], **how) for line, *args in of]
+    said = [p.communicate(timeout=60) for p in started]
+    return [(p.returncode, *texts) for p, texts in zip(started, said)]
 
 
 def between(points, x):
@@ -86,12 +105,36 @@ class Measured(unittest.TestCase):
             self.assertLessEqual(set(notes), {(c.shape[0], c.ms) for c in step_sim.CASES if c.commit == commit}, commit)
 
     def test_the_ledger_has_the_steps(self):
-        rows = [x for x in (TABLE.resolve().parents[2] / step_sim.LEDGER).read_text(encoding="utf-8").splitlines() if x.startswith("| 20")]
+        rows = [x for x in (ROOT / step_sim.LEDGER).read_text(encoding="utf-8").splitlines() if x.startswith("| 20")]
         cited = [c for c in step_sim.CASES if c.source in (step_sim.LEDGER, step_sim.NOTES)]
         self.assertGreater(len(cited), 40)
         for case in cited:
             with self.subTest(case.what, commit=case.commit):
-                self.assertTrue([x for x in rows if f"| {case.commit} |" in x and f"ITL p50 {case.ms:.2f} ms" in x], f"no row of {case.commit} with {case.ms:.2f} ms")
+                its_own = [x for x in rows if f"| {case.commit} |" in x and f"ITL p50 {case.ms:.2f} ms" in x]
+                self.assertTrue(its_own, f"no row of {case.commit} with {case.ms:.2f} ms")
+                # By their loads `costs` tells the calm hosts, whose steps the engine takes in place of the model's.
+                loads = [sorted(float(at) for at in re.split(" → |–", x.split("|")[3])) for x in its_own]
+                low, high = (float(case.load.split("–")[i]) for i in (0, -1))
+                self.assertTrue([x for x in loads if abs(x[0] - low) < 1 and abs(x[-1] - high) < 1], f"a load of {case.load}, and the ledger has {loads}")
+
+    def test_the_older_steps_are_those_of_the_adr(self):
+        text = (ROOT / "docs/ADRs/ADR-003-strict-c1-v1-fifo.md").read_text(encoding="utf-8")
+        rows = re.findall(r"^\| (\d) \| [^|]+ \| [^|]+ \| [\d.]+ \| ([\d.]+) / ([\d.]+) ms \|$", text, re.M)
+        self.assertEqual({at: ms for at, ms in step_sim.OLDER.items() if at[1]}, {(int(n), k): float(ms) for n, *both in rows for k, ms in enumerate(both, 1)})
+        self.assertIn("steps of 28.0 to 28.5 ms", text)
+        self.assertEqual(step_sim.OLDER[8, 0], (28.0 + 28.5) / 2)
+
+    def test_the_readme_has_the_errors_of_the_model(self):
+        """Its table, and what it says of the steps that the table leaves out. A constant that changes moves them all."""
+        text = TABLE.with_name("README.md").read_text(encoding="utf-8")
+        percent = lambda error: f"{error * 100:+.1f}".replace("-", "−")
+        found = step_sim.checked()
+        rows = {line for line in text.splitlines() if line.startswith("| c")}
+        self.assertGreater(len(rows), 20)
+        self.assertEqual(rows - {f"| {c.what} | {c.commit} | {c.shape[0]} × {c.shape[1]} | {c.load} | {c.ms:.2f} ms | {ms:.2f} ms | {percent(e)} % |" for c, ms, e in found}, set())
+        near = [e for _, _, e in found if abs(e) <= step_sim.TOLERANCE]
+        said = re.search(r"compares it with (\d+) steps timed without nsys, on nine builds\. (\d+) of the errors lie between (\S+) and (\S+) %", text)
+        self.assertEqual(said.groups(), (str(len(found)), str(len(near)), percent(min(near)), percent(max(near))))
 
     def test_an_older_build_is_missed_evenly(self):
         ratios = step_sim.older().values()
@@ -168,6 +211,41 @@ class Model(unittest.TestCase):
         t = Timed(Step(Shape(1, 0, -1)))
         self.assertAlmostEqual(t.by_call()[step_sim.BEYOND, "both"][2], 28 * step_sim.ONE_ROW_FORK_US / 1e3)
 
+    def test_only_forks_that_take_more_than_their_bytes_are_counted(self):
+        """Those of the drafter take nothing more. They were counted with the others wherever the bytes bound them."""
+        for shape, drafters in (((1, 0, -1), 0), ((1, 2, 2), 1), ((4, 1, 3), 2), ((8, 1, 1), 0)):
+            with self.subTest(shape):
+                t = Timed(Step(Shape(*shape)))
+                bound = [p.block for p in t.parts if p.forked and p.bound == "bytes"]
+                self.assertEqual(sum(block.startswith("draft") for block in bound), drafters)
+                self.assertEqual(t.by_call()[BEYOND, "both"][0], len(bound) - drafters)
+
+    def test_more_rows_than_a_kernel_was_timed_with(self):
+        """The screens have a time for each launch: the head's last kernel is wider than any timed, the draft head has two."""
+        head, draft = (next(c for c in Step(Shape(16, 1, 1)).calls if c.what == what) for what in ("head screen", "draft head"))
+        us = lambda call, rows: cost(call, rows, 16)[1] - cost(call._replace(read=0, once=0, launches=()), 1, 16)[1]
+        for rows in (25, 28, 32):
+            self.assertAlmostEqual(us(head, rows) - us(head, 24), 1740 / 3)
+        for rows, computes in ((4, 150), (8, 180), (9, 180 + 50), (12, 180 + 150), (16, 180 + 180)):
+            self.assertAlmostEqual(us(draft, rows) - us(draft, 1), computes - 50)
+            self.assertEqual(len(limits.split_rows(rows, 8)), sum(x.kernel.startswith("k_q2_screen") for c in Step(Shape(rows, 0, 1)).calls if c.what == "draft head" for x in c.launches))
+
+    def test_every_way_the_kernels_were_launched_has_a_time(self):
+        """`--against` finds builds that `BUILDS` does not have."""
+        for name, way in ((name, way) for name, ways in HISTORY.items() for way in ways):
+            with self.subTest(name, way=way):
+                t = Timed(Step(Shape(4, 1, 1), Build(**{name: way})))
+                self.assertTrue(20 < t.ms < 50, t.ms)
+                self.assertAlmostEqual(sum(ms for _, _, ms in t.by_call().values()), t.ms)
+
+    def test_more_work_with_one_text_takes_longer(self):
+        for n in (1, 2, 4, 8, 16):
+            of = [[step_ms(n, w, drafts, same_text=True) for drafts in range(-1, most_k(n) + 1)] for m, w in shapes() if m == n]
+            for line in of:
+                self.assertTrue(all(a < b for a, b in zip(line, line[1:])), n)
+            for line, wider in zip(of, of[1:]):
+                self.assertTrue(all(a < b for a, b in zip(line, wider)), n)
+
     def test_the_norm_in_front_of_a_fork_counts_with_it(self):
         """A recording is taken apart by blocks, and so is the model, or `--against` would compare two things."""
         t = Timed(Step(Shape(1, 2, 2)))
@@ -211,6 +289,33 @@ class WhatIf(unittest.TestCase):
         self.assertGreater(Timed(self.step, {"experts": 2.0}).ms, now.ms + 10)
         self.assertEqual(Timed(self.step, {"experts": 2}).ms, Timed(self.step, {"experts": 2.0}).ms)
 
+    def test_the_time_follows_the_factor(self):
+        """Whatever the call: never less for a larger factor, always a number, and never lost between the calls."""
+        now = Timed(self.step).ms
+        for call in dict.fromkeys(c.what for c in self.step.calls):
+            with self.subTest(call):
+                steps = [Timed(self.step, {call: factor}) for factor in (0, 1e-9, 0.5, 1, 1.5, MOST_TIMES)]
+                times = [t.ms for t in steps]
+                self.assertEqual(times, sorted(times))
+                self.assertTrue(times[0] < now == times[3] < times[5] < math.inf)
+                self.assertLessEqual(Timed(self.step, {call: "once"}).ms, now)
+                for t in steps:
+                    self.assertAlmostEqual(sum(ms for _, _, ms in t.by_call().values()) / t.ms, 1)
+                    self.assertGreaterEqual(min(ms for _, _, ms in t.by_call().values()), 0)
+
+    def test_a_step_whose_calls_take_nothing(self):
+        """What is left is what its forks take beyond their bytes, and no share of it is nothing by nothing."""
+        t = Timed(self.step, {c.what: 0 for c in self.step.calls})
+        self.assertAlmostEqual(t.ms, 28 * step_sim.fork_us(16, self.step.build) / 1e3)
+        self.assertEqual(t.mb, 0)
+        self.assertRegex(step_sim.one_step(t), r"\nforks, beyond their bytes +both +28 +- +2\.02 +100\.0%\n")
+
+    def test_what_is_no_change(self):
+        """A step has no time that is a number if a call takes 1e300 times as long, and one below 0 if it takes -1 times."""
+        for how in (math.nan, math.inf, -math.inf, 1e300, MOST_TIMES + 1, -1, -1e-9, "twice", "", None):
+            with self.subTest(how=how), self.assertRaisesRegex(ValueError, "^experts=.*: a call reads every byte once, or takes 0 to 1000 times as long$"):
+                Timed(self.step, {"embed": 0.5, "experts": how})
+
     def test_a_call_that_is_not_there(self):
         with self.assertRaisesRegex(ValueError, "no call expert in this step; it has embed, mixer norm"):
             Timed(self.step, {"expert": "once"})
@@ -226,6 +331,17 @@ class Costs(unittest.TestCase):
         text = step_sim.written(self.table)
         self.assertEqual(json.loads(text), self.table)
         self.assertEqual(sum(line.startswith('    {"streams": ') and '"off"' in line for line in text.splitlines()), len(shapes()))
+
+    def test_a_time_that_is_no_number_is_not_written(self):
+        """Left to itself json writes NaN and Infinity, which are no JSON: the engine would refuse the file, and not this."""
+        for ms, of in itertools.product((math.nan, math.inf, -math.inf), (lambda x: {"steps": [{"off": 1.0}, {"off": x}]}, lambda x: {"about": {"off": [x]}}, lambda x: {"off": x})):
+            with self.subTest(of(ms)), self.assertRaises(ValueError):
+                step_sim.written(of(ms))
+
+    def test_the_bytes_do_not_depend_on_how_python_adds(self):
+        """sum() carries what it rounds off since Python 3.12. No time is so near to a tie that its last digit shows it."""
+        with mock.patch.object(step_sim, "sum", lambda numbers, start=0: functools.reduce(lambda a, b: a + b, numbers, start), create=True):
+            self.assertEqual(step_sim.written(costs()), step_sim.written(self.table))
 
     def test_every_step_a_program_has_room_for(self):
         got = {(s["streams"], s["window"]): s for s in self.table["steps"]}
@@ -289,6 +405,21 @@ class Builds(unittest.TestCase):
         # These two were timed on hosts with a load of up to 22 and 16 only.
         self.assertEqual(got["bbb05c4"] + got["5b6fe71"], [])
 
+    def test_the_engine_takes_every_table(self):
+        """What `StepCosts::of` in crates/sparkplug-core/src/engine/costs.rs asks of one, and `step_costs` in
+        crates/sparkplug-spec/src/engine.rs before it."""
+        for commit in WHOLE:
+            table = json.loads(step_sim.written(costs_of(commit)))
+            with self.subTest(commit):
+                self.assertEqual((table["format"], table["unit"]), ("sparkplug-step-costs/1", "ms"))
+                ms = {(s["streams"], s["window"]): [s["off"], s["track"], *s["draft"]] for s in table["steps"]}
+                self.assertEqual(len(ms), len(table["steps"]))  # none is there twice
+                for (n, w), of in ms.items():
+                    self.assertTrue(1 <= n <= 16 and 1 <= w <= 8 and len(of) >= (3 if n > 10 else 4), (n, w))
+                    self.assertTrue(all(0 < x < math.inf for x in of), (n, w))
+                for m in table["measured"]:
+                    self.assertTrue(m["ms"] > 0 and 1 + m["drafts"] < len(ms[m["streams"], m["window"]]), m)
+
     def test_what_the_engine_makes_of_the_costs_holds_together(self):
         """A step that was timed takes what it took, and none takes less than one with fewer streams, rows or drafts."""
         for commit in WHOLE:
@@ -320,6 +451,8 @@ class Builds(unittest.TestCase):
         for streams, window in ((0, 1), (-1, 2), (1, 0)):
             with self.assertRaisesRegex(ValueError, "a step has at least one stream"):
                 step_ms(streams, window, -1)
+        with self.assertRaisesRegex(ValueError, "^drafts -2: at least 0, or -1 for a step without a drafter$"):
+            step_ms(1, 1, -2)  # was one without a drafter, by the name of "-2 drafts"
 
     def test_a_build_with_narrower_windows(self):
         """Its table has the steps that it has, and there are no costs of all."""
@@ -390,11 +523,49 @@ class CommandLine(unittest.TestCase):
             (("--against", "/nowhere.sqlite", "--k", 0, "--drafts", 0), "--against takes no --k or --drafts"),
             (("--json", "/nowhere/costs.json", "--streams", 8, "--same-text", "--if", "experts=once"), "--json takes no --streams or --same-text or --if"),
             (("--streams", 8, "--k", 1, "--if", "experts=once", "--if", "experts=0.5"), "--if names a call twice"),
+            (("--streams", 8, "--k", 1, "--if", "experts=once", "--if", " experts = 0.5"), "--if names a call twice"),
+            # The first got a step of inf ms, whose calls had shares of nan%, and the last three another number than they say.
+            (("--streams", 8, "--k", 1, "--if", "experts=1e300"), "invalid change value"),
+            (("--streams", 8, "--k", 1, "--if", "experts=1000.1"), "invalid change value"),
+            (("--streams", 8, "--k", 1, "--if", "experts=nan"), "invalid change value"),
+            (("--streams", 8, "--k", 1, "--if", "=once"), "invalid change value"),
+            (("--streams", 8, "--k", 1, "--if", "experts=0_5"), "invalid change value"),
+            (("--streams", "1_6", "--k", 0), "invalid numbers value"),
+            (("--streams", 1, "--k", 0, "--drafts", "0_1"), "invalid number value"),
         ):
             with self.subTest(args):
                 status, _, err = run(*args)
                 self.assertEqual(status, 2)
                 self.assertIn(said, err)
+
+    def test_an_option_given_twice(self):
+        """argparse goes by the last one: `--streams 1 --streams 8` was a step of eight streams, without a word."""
+        for option, first, then in (("--streams", 1, 8), ("--k", 0, 0), ("--drafts", 0, 1), ("--build", "3a718e6", "816f28d"), ("--json", "/nowhere/a", "/nowhere/b")):
+            with self.subTest(option):
+                status, out, err = run(option, first, option, then)
+                self.assertEqual((status, out), (2, ""))
+                self.assertIn(f"argument {option}: given twice\n", err)
+
+    def test_spaces_around_a_change(self):
+        """There may be some around a factor, and so there may around `once`."""
+        step = "--streams", 8, "--k", 1, "--if"
+        said = run(*step, "experts=once", "--if", "head screen=0.5")
+        self.assertEqual(said[0], 0)
+        self.assertEqual(run(*step, " experts = once ", "--if", "head screen = 0.5"), said)
+
+    def test_any_command_line_has_an_answer_or_a_reason(self):
+        """Status 0 and an answer in numbers, or 2 and a line that says why. Never 1, by which --check finds an error."""
+        changes = None, "experts=once", "experts=0", "router=1000", "gdp=1e300", "draft head=2", "gdp"
+        ran = set()
+        for streams, k, drafts, change in itertools.product(("1", "8", "17", "1,16"), ("0", "1", "-1"), (None, -1, 0, 7), changes):
+            args = "--streams", streams, "--k", k, *(() if drafts is None else ("--drafts", drafts)), *(("--if", change) if change else ())
+            with self.subTest(args):
+                status, out, err = run(*args)
+                self.assertIn(status, (0, 2))
+                self.assertEqual((bool(out), bool(err)), (status == 0, status == 2))
+                self.assertNotRegex(out, r"(?i)\b(nan|inf)\b")
+                ran.add(status)
+        self.assertEqual(ran, {0, 2})
 
     def test_json(self):
         with tempfile.TemporaryDirectory() as d:
@@ -409,6 +580,112 @@ class CommandLine(unittest.TestCase):
             self.assertEqual((status, out), (2, ""))
             self.assertIn("they take windows of at most 4 rows, which leaves out 19 of 69 shapes", err)
             self.assertEqual(json.loads(older.read_text(encoding="utf-8")), costs_of("3a718e6"))
+
+
+class Output(unittest.TestCase):
+    """Where there is no room for what the tool says, nobody who reads it, or something else than a plain file."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.file = self.folder / "costs.json"
+        self.table = TABLE.read_text(encoding="utf-8")
+        known = mock.patch.object(step_sim, "costs", costs_of)  # for `run`: how a table is written does not depend on what it says
+        known.start()
+        self.addCleanup(known.stop)
+
+    @unittest.skipUnless(Path("/dev/full").exists(), "no /dev/full")
+    def test_a_full_disk_under_the_standard_output(self):
+        """Python writes what a script left once behind it, and forgets the error. So --check ended with 0 and an empty file."""
+        of = ("--check",), ("--streams", 8, "--k", 1), ("--json", self.file), ("--json", "/dev/stdout")
+        for args, said in zip(of, processes(*(('exec "$@" > /dev/full', *args) for args in of))):
+            with self.subTest(args):
+                self.assertEqual(said, (2, "", "step_sim: [Errno 28] No space left on device\n"))
+
+    def test_a_reader_that_has_gone(self):
+        read, write = os.pipe()
+        os.close(read)
+        with open(write, "w") as pipe:
+            self.assertEqual(processes(('exec "$@"', "--check"), stdout=pipe), [(2, None, "step_sim: [Errno 32] Broken pipe\n")])
+
+    def test_no_standard_output_at_all(self):
+        self.assertEqual(processes(('exec "$@" >&-', "--json", self.file)), [(0, "", "")])
+        self.assertEqual(self.file.read_text(encoding="utf-8"), self.table)
+
+    def test_a_table_without_room_leaves_the_one_that_was_there(self):
+        """The file was cut to nothing first, and a server does not start with half a table."""
+        self.file.write_text("the old table")
+        paths = self.file, self.folder / "new.json"
+        no_room = 'ulimit -f 8; exec "$@"'  # eight blocks of 512 or 1,024 bytes, by the shell; the table has 9,770
+        for path, said in zip(paths, processes(*((no_room, "--json", path) for path in paths))):
+            with self.subTest(path.name):
+                self.assertEqual(said, (2, "", f"step_sim: [Errno 27] File too large: '{path}'\n"))
+        self.assertEqual({x.name: x.read_text() for x in self.folder.iterdir()}, {"costs.json": "the old table"})
+
+    def test_a_table_on_the_standard_output_stands_alone(self):
+        """The line about it came behind the table in a pipe, and in a file over its first bytes."""
+        said = 0, self.table, "/dev/stdout: 69 shapes\n"
+        to_file = '{ echo a line before it; "$@"; } > costs.json; code=$?; cat costs.json; exit $code'
+        self.assertEqual(processes(('exec "$@"', "--json", "/dev/stdout"), (to_file, "--json", "/dev/stdout"), cwd=self.folder), [said, (0, "a line before it\n" + self.table, said[2])])
+
+    def test_every_process_writes_the_same_bytes(self):
+        """Whatever order its sets have."""
+        paths = [self.folder / seed for seed in ("1", "2")]
+        processes(*((f'PYTHONHASHSEED={path.name}; export PYTHONHASHSEED; exec "$@"', "--json", path) for path in paths), python="-B")  # -I would ignore it
+        self.assertEqual([path.read_text(encoding="utf-8") for path in paths], [self.table] * 2)
+
+    def test_a_link_and_the_rights_of_a_file_stay(self):
+        link = self.folder / "link.json"
+        link.symlink_to(self.file)
+        umask = os.umask(0o027)
+        try:
+            for before, after in ((None, 0o640), (0o604, 0o604)):  # a new file has the rights that new files have
+                if before:
+                    self.file.write_text("the old table")
+                    self.file.chmod(before)
+                self.assertEqual(run("--json", link)[:2], (0, f"{link}: 69 shapes\n"))
+                self.assertEqual((self.file.read_text(encoding="utf-8"), stat.S_IMODE(self.file.stat().st_mode)), (self.table, after))
+        finally:
+            os.umask(umask)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(sorted(x.name for x in self.folder.iterdir()), ["costs.json", "link.json"])
+
+    def test_a_file_stays_with_its_owner(self):
+        """The one that takes its place would belong to whoever runs the tool, and /tmp does not even allow it."""
+        self.file.write_text("the old table")
+        before = self.file.stat().st_ino
+        with mock.patch.object(os, "geteuid", lambda: self.file.stat().st_uid + 1):
+            self.assertEqual(run("--json", self.file)[0], 0)
+        self.assertEqual((self.file.read_text(encoding="utf-8"), self.file.stat().st_ino), (self.table, before))
+
+    def test_a_pipe_stays_one(self):
+        """As would /dev/null, for whoever may write to /dev."""
+        pipe = self.folder / "pipe"
+        os.mkfifo(pipe)
+        read = os.open(pipe, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, read)
+        self.assertEqual(run("--json", pipe)[0], 0)
+        self.assertEqual(os.read(read, 1 << 16).decode("utf-8"), self.table)
+        self.assertTrue(pipe.is_fifo())
+
+    @unittest.skipIf(os.geteuid() == 0, "root may write everywhere")
+    def test_a_protected_file_and_a_protected_folder(self):
+        self.file.write_text("the old table")
+        self.file.chmod(0o444)
+        self.assertEqual(run("--json", self.file), (2, "", f"step_sim: [Errno 13] Permission denied: '{self.file}'\n"))
+        self.assertEqual(self.file.read_text(), "the old table")
+        self.file.chmod(0o644)
+        self.addCleanup(self.folder.chmod, 0o755)
+        self.folder.chmod(0o555)  # takes no second file, and the first can be written to all the same
+        self.assertEqual(run("--json", self.file)[0], 0)
+        self.assertEqual(self.file.read_text(encoding="utf-8"), self.table)
+
+    def test_a_long_name(self):
+        """A file may have a name of 255 bytes, and what is written first needs one too."""
+        path = self.folder / ("x" * 250 + ".json")
+        self.assertEqual(run("--json", path)[0], 0)
+        self.assertEqual([x.name for x in self.folder.iterdir()], [path.name])
 
 
 class Exports(unittest.TestCase):
@@ -439,6 +716,46 @@ class Exports(unittest.TestCase):
             status, out, err = run("--against", fake_export.write(Path(d) / "x.sqlite", kernels))
         self.assertEqual(status, 2)
         self.assertIn("nothing to compare", err)
+
+    def test_an_export_that_cannot_be_read_keeps_no_other_back(self):
+        """It ended the run, and one that may not be opened with a traceback and status 1, by which --check finds an error."""
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            good = fake_export.write(d / "good.sqlite", fake_export.play(Step(Shape(1, 2, 2))))
+            (d / "text.sqlite").write_text("no database")
+            (d / "empty.sqlite").touch()
+            (d / "closed.sqlite").touch(0o000)
+            whys = {"text": "file is not a database", "empty": "no CUPTI_ACTIVITY_KIND_KERNEL table", "nowhere": "no such file", "closed": "unable to open database file"}
+            if os.geteuid() == 0:  # which may open any file
+                del whys["closed"]
+            for name, why in whys.items():
+                with self.subTest(name):
+                    path = d / f"{name}.sqlite"
+                    status, out, err = run("--against", path, "--against", good)
+                    self.assertEqual(status, 2)
+                    self.assertRegex(err, f"^step_sim: {re.escape(str(path))}: {why}")
+                    self.assertRegex(out, r"\n1 x 3 rows, 2 drafts +1 ")
+            self.assertEqual(run("--against", good, "--against", good)[1], 2 * run("--against", good)[1])
+
+    def test_a_damaged_export(self):
+        """Of these exports.py says nothing, and what comes after it stumbles."""
+        for damage in (
+            "delete from StringIds where id = 3",
+            "update StringIds set value = null where id = 3",
+            f"update {KERNEL_TABLE} set end = null where rowid = 7",
+            f"update {KERNEL_TABLE} set end = 9e999 where rowid = 7",  # inf: the step took inf ms, and its parts nan
+            f"update {KERNEL_TABLE} set start = 'soon' where rowid = 7",
+            f"update {KERNEL_TABLE} set end = start",
+        ):
+            with self.subTest(damage), tempfile.TemporaryDirectory() as d:
+                path = fake_export.write(Path(d) / "x.sqlite", fake_export.play(Step(Shape(1, 2, 2))))
+                db = sqlite3.connect(path)
+                db.execute(damage)
+                db.commit()
+                db.close()
+                status, out, err = run("--against", path)
+                self.assertEqual((status, out), (2, ""))
+                self.assertIn(f"step_sim: {path}: damaged, as if its kernels had no names or times (", err)
 
     def test_the_recorded_steps(self):
         """By steps that ran often. nsys makes a step up to 4 % longer, so the model has rather less."""

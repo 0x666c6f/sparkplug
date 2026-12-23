@@ -17,11 +17,16 @@ its bytes at 233 GB/s, and what its kernel computes on top. The two lanes of a f
 takes as long as its longer lane, or as the bytes of both and a few µs in which not both lanes read.
 
 Every time printed here is an [ESTIMATE] for a quiet host. README.md says how good it is and where it is wrong.
-Exit status: 0; 1 if --check finds an error above 5 % that README.md does not have; 2 if there is nothing to say.
+Exit status: 0; 1 if --check finds an error above 5 % that README.md does not have; 2 if there is nothing to say, or if
+what there is to say cannot be written.
 """
 import argparse
+import functools
 import itertools
 import json
+import os
+import shutil
+import sqlite3
 import sys
 from collections import Counter, namedtuple
 from dataclasses import replace
@@ -33,10 +38,11 @@ import anatomy  # noqa: E402
 import limits  # noqa: E402
 from exports import BadExport, Export  # noqa: E402
 from lab import table  # noqa: E402
-from plan import FAMILY_OF, MAX_ENTRIES, MAX_WINDOW, NANO, STEP_ROWS, Build, DoesNotFit, Shape, Step, most_k, numbers, step_or_none  # noqa: E402
+from plan import FAMILY_OF, MAX_ENTRIES, MAX_WINDOW, NANO, STEP_ROWS, Build, DoesNotFit, Shape, Step, most_k, step_or_none  # noqa: E402
 
 KERNELS = "6562d82"  # the commit whose kernels the tables are for
 TOLERANCE = 0.05
+MOST_TIMES = 1000  # the largest factor of --if: no kernel asks for more, and with 1e300 a step has no time that is a number
 
 # ---- what the model knows --------------------------------------------------------------------------------------
 # Taken from nsys recordings of 2026-12-22 (one4, h2a-c1, c8line, x-c4-line, x-line16, x-line24, x-q8-r7; for today's
@@ -130,6 +136,11 @@ def part_of(block, forked):
     return {"head": PARTS[2], "drafter": PARTS[3]}.get(where) or PARTS[forked]
 
 
+def is_change(how):
+    """Whether a call can change so: "once", or a factor from 0 to MOST_TIMES, which NaN is not."""
+    return how == "once" or isinstance(how, (int, float)) and 0 <= how <= MOST_TIMES
+
+
 class Timed:
     """The time of a planned step. `changes`: {call: "once" or a factor}, as --if takes them."""
 
@@ -139,6 +150,8 @@ class Timed:
         unknown = set(changes) - {c.what for c in step.calls}
         if unknown:
             raise ValueError(f"no call {', '.join(sorted(unknown))} in this step; it has {', '.join(dict.fromkeys(c.what for c in step.calls))}")
+        if wrong := [f"{call}={how}" for call, how in changes.items() if not is_change(how)]:
+            raise ValueError(f"{', '.join(wrong)}: a call reads every byte once, or takes 0 to {MOST_TIMES} times as long")
         n = step.streams
         for (block, forked), calls in itertools.groupby(step.calls, key=lambda c: (c.block, c.forked)):
             rows = n if block.startswith("draft") else step.rows
@@ -170,10 +183,12 @@ class Timed:
 
     def by_call(self):
         """{(call, lane): [calls, MB, ms]}. The ms add up to the step. In a fork that the bytes bound, a call has the
-        time of its bytes, and what the fork takes beyond them stands by itself; else the lane that ends first has none."""
+        time of its bytes, and what the fork takes beyond them, if anything, stands by itself; else the lane that ends
+        first has none."""
         out = {}
         for p in self.parts:
-            beyond = [(BEYOND, "both", 0.0, p.us - sum(us for _, _, us in p.shares))] if p.bound == "bytes" else []
+            more = p.us - sum(us for _, _, us in p.shares) if p.bound == "bytes" else 0.0  # none in a fork of the drafter
+            beyond = [(BEYOND, "both", 0.0, more)] if more else []
             for what, lane, moved, us in [(c.what, c.lane, moved, us) for c, moved, us in p.shares] + beyond:
                 t = out.setdefault((what, lane), [0, 0.0, 0.0])
                 t[0], t[1], t[2] = t[0] + 1, t[1] + moved / 1e6, t[2] + us / 1e3
@@ -194,6 +209,8 @@ def exceeded(streams, window, drafts, build):
     takes, such as eight streams with seven drafts each, or minus one stream."""
     if streams < 1 or window < 1:
         raise ValueError(f"streams {streams}, K {window - 1}: a step has at least one stream, and K is at least 0")
+    if drafts < -1:
+        raise ValueError(f"drafts {drafts}: at least 0, or -1 for a step without a drafter")
     deepest = widest(build)
     for n, most, what in (
         (streams, MAX_ENTRIES, "streams"),
@@ -324,10 +341,28 @@ def check():
     return all(abs(e) <= c.within for c, _, e in found)
 
 
+def steps_of(path):
+    """(the steps of an export, what to say about their lanes, the kinds of them that plan.py knows). BadExport also for what
+    exports.py lets through: a file that may not be opened, and kernels without a name or a time."""
+    try:
+        played, said = anatomy.play(Export(path))
+        for k in itertools.chain.from_iterable(s.kernels for s in played):
+            if not (isinstance(k.start, int) and isinstance(k.end, int)):  # SQLite would even keep an infinite one
+                raise TypeError(f"{k.name} ran from {k.start} to {k.end} ns")
+        return played, said, [k for k in anatomy.kinds(played) if k.calls]
+    except sqlite3.Error as e:
+        raise BadExport(f"{path}: {e}") from None
+    except (AttributeError, LookupError, TypeError, ValueError) as e:
+        raise BadExport(f"{path}: damaged, as if its kernels had no names or times ({type(e).__name__}: {e})") from None
+
+
 def against(path):
-    """Prints how the steps of an export compare with the model. False if it has none that plan.py knows."""
-    played, said = anatomy.play(Export(path))
-    kinds = [k for k in anatomy.kinds(played) if k.calls]
+    """Prints how the steps of an export compare with the model. False, and the reason, if there is nothing to compare."""
+    try:
+        played, said, kinds = steps_of(path)
+    except (BadExport, OSError) as e:
+        print(f"step_sim: {e}", file=sys.stderr)
+        return False
     print(f"{path}: {len(played)} steps; {said}")
     if not kinds:
         print("step_sim: plan.py knows none of these steps, so there is nothing to compare", file=sys.stderr)
@@ -405,13 +440,43 @@ def costs(commit=KERNELS):
 
 
 def written(costs):
-    """JSON with one step a line, so that a diff shows which steps changed."""
+    """JSON with one step a line, so that a diff shows which steps changed. ValueError if a time is no number: JSON has no NaN."""
+    dumps = functools.partial(json.dumps, ensure_ascii=False, allow_nan=False)
     out = []
     for key, value in costs.items():
-        rows = [json.dumps(row, ensure_ascii=False) for row in value] if isinstance(value, list) else None
-        text = "[\n    " + ",\n    ".join(rows) + "\n  ]" if rows else json.dumps(value, indent=2, ensure_ascii=False).replace("\n", "\n  ")
-        out.append(f"  {json.dumps(key)}: {text}")
+        rows = [dumps(row) for row in value] if isinstance(value, list) else None
+        text = "[\n    " + ",\n    ".join(rows) + "\n  ]" if rows else dumps(value, indent=2).replace("\n", "\n  ")
+        out.append(f"  {dumps(key)}: {text}")
     return "{\n" + ",\n".join(out) + "\n}\n"
+
+
+def is_stdout(path):
+    """Whether what is written to `path` comes out of the standard output, as with /dev/stdout."""
+    try:
+        return os.path.samestat(path.stat(), os.fstat(sys.stdout.fileno()))
+    except (AttributeError, OSError, ValueError):  # there is no such file yet, or no file behind the standard output
+        return False
+
+
+def save(path, text):
+    """Writes a file whole or not at all: where there is no room for a table, the one that was there stays."""
+    to, there = Path(os.path.realpath(path)), path.exists()  # a link stays one
+    if there and not (path.is_file() and to.stat().st_uid == os.geteuid() and os.access(to, os.W_OK) and os.access(to.parent, os.W_OK)):
+        # A device, which has no table to lose; a file that would change hands; a folder that takes no second one; or this
+        # says why it cannot be written.
+        path.write_text(text, encoding="utf-8")
+        return
+    unfinished = to.with_name(f"step_sim.{os.getpid()}.tmp")
+    try:
+        with unfinished.open("x", encoding="utf-8") as file:
+            file.write(text)
+        if there:
+            shutil.copymode(to, unfinished)
+        unfinished.replace(to)
+    except OSError as e:
+        raise OSError(e.errno, e.strerror, str(path)) from None
+    finally:
+        unfinished.unlink(missing_ok=True)
 
 
 # ---- tables ----------------------------------------------------------------------------------------------------
@@ -443,28 +508,48 @@ def one_step(t, before=None):
     return "\n".join(lines) + table(["call", "lane", "calls", "MB", "ms", "share"], rows, left=2)
 
 
+def number(text):
+    """`8`. An underscore is no digit here: int() takes 1_6 for 16."""
+    if "_" in text:
+        raise ValueError(text)
+    return int(text)
+
+
+def numbers(text):
+    """`1,8`."""
+    return [number(x) for x in text.split(",")]
+
+
 def change(text):
     """`experts=once`, `head screen=0.5`."""
-    call, _, how = text.partition("=")
-    if how != "once":
-        how = float(how)
-        if not 0 <= how < float("inf"):
-            raise ValueError(text)
-    return call.strip(), how
+    call, _, given = map(str.strip, text.partition("="))
+    how = given if given == "once" else float(given)
+    if not call or "_" in given or not is_change(how):  # float() takes 0_5 for 5
+        raise ValueError(text)
+    return call, how
+
+
+class Once(argparse.Action):
+    """An option with one value. argparse itself takes the last of several, and drops the others without a word."""
+
+    def __call__(self, parser, namespace, values, option=None):
+        if getattr(namespace, self.dest) is not None:
+            raise argparse.ArgumentError(self, "given twice")
+        setattr(namespace, self.dest, values)
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--streams", type=numbers, help="one or more, as in 1,8")
-    ap.add_argument("--k", type=numbers, help="drafts each stream verifies")
-    ap.add_argument("--drafts", type=int, choices=range(-1, MAX_WINDOW), metavar="N", help="drafts the MTP drafter makes: K unless given; 0 if the host drafts, -1 without a drafter")
+    ap.add_argument("--streams", action=Once, type=numbers, help="one or more, as in 1,8")
+    ap.add_argument("--k", action=Once, type=numbers, help="drafts each stream verifies")
+    ap.add_argument("--drafts", action=Once, type=number, choices=range(-1, MAX_WINDOW), metavar="N", help="drafts the MTP drafter makes: K unless given; 0 if the host drafts, -1 without a drafter")
     ap.add_argument("--same-text", action="store_true", help="all streams run one text, half of them a step ahead, so they need fewer experts")
-    ap.add_argument("--build", choices=BUILDS, metavar="COMMIT", help=f"the kernels of {', '.join(BUILDS)}: the last unless given")
-    ap.add_argument("--if", dest="changes", type=change, action="append", default=[], metavar="CALL=once|FACTOR", help="a call that reads every byte once, or takes FACTOR times as long")
+    ap.add_argument("--build", action=Once, choices=BUILDS, metavar="COMMIT", help=f"the kernels of {', '.join(BUILDS)}: the last unless given")
+    ap.add_argument("--if", dest="changes", type=change, action="append", default=[], metavar="CALL=once|FACTOR", help=f"a call that reads every byte once, or takes FACTOR times as long, 0 to {MOST_TIMES}")
     other = ap.add_mutually_exclusive_group()
     other.add_argument("--check", action="store_true", help="the model against the steps timed so far, on every build")
-    other.add_argument("--against", nargs="+", metavar="EXPORT", help="nsys exports to sqlite, traced with --cuda-graph-trace=node; they tell their build")
-    other.add_argument("--json", type=Path, metavar="FILE", help="write the costs of all steps, by the kernels of --build")
+    other.add_argument("--against", action="extend", nargs="+", metavar="EXPORT", help="nsys exports to sqlite, traced with --cuda-graph-trace=node; they tell their build")
+    other.add_argument("--json", action=Once, type=Path, metavar="FILE", help="write the costs of all steps, by the kernels of --build")
     a = ap.parse_args(argv)
     given = {"--streams": a.streams, "--k": a.k, "--drafts": a.drafts, "--same-text": a.same_text or None, "--if": a.changes or None}
     for mode, on, also in ("--check", a.check, {"--build": a.build}), ("--against", a.against, {"--build": a.build}), ("--json", a.json, {}):
@@ -480,8 +565,13 @@ def main(argv=None):
         if a.against:
             return 0 if all([against(path) for path in a.against]) else 2
         if a.json:
-            a.json.write_text(written(costs(commit)), encoding="utf-8")
-            print(f"{a.json}: {len(shapes())} shapes" + (f" by the kernels of {commit}" if a.build else ""))
+            text, said = written(costs(commit)), f"{a.json}: {len(shapes())} shapes" + (f" by the kernels of {commit}" if a.build else "")
+            if is_stdout(a.json):  # whoever reads the table there has no use for a line behind it
+                sys.stdout.buffer.write(text.encode("utf-8"))
+                print(said, file=sys.stderr)
+            else:
+                save(a.json, text)
+                print(said)
             return 0
         if len(streams) == len(ks) == 1:
             k = ks[0]
@@ -492,10 +582,21 @@ def main(argv=None):
         else:
             print(grid(streams, ks, BUILDS[commit]) + f"\n\nms on a quiet host by the kernels of {commit} [ESTIMATE]. K: drafts each stream verifies. host drafts: the drafter only keeps its KV rows.")
         return 0
-    except (BadExport, DoesNotFit, ValueError, OSError) as e:
+    except (DoesNotFit, ValueError, OSError) as e:
         print(f"step_sim: {e}", file=sys.stderr)
         return 2
 
 
+def ended(status):
+    """`status`, or 2 if what was printed did not get out. Python itself can lose a page to a full disk and exit with 0."""
+    try:
+        print(end="", flush=True)
+    except OSError as e:
+        print(f"step_sim: {e}", file=sys.stderr)
+        sys.stdout = None  # or Python tries once more, and exits with 120
+        return 2
+    return status
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(ended(main()))
