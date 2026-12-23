@@ -104,4 +104,32 @@ mod tests {
         assert_eq!(got, want);
         assert!(f.pop().is_none());
     }
+
+    /// A best-first search takes entries out while it puts others in: at every moment the one that comes
+    /// out is the first of a sorted list.
+    #[test]
+    fn a_search_gets_the_best_entry_there_is_at_every_moment() {
+        let mut rng = crate::rng::SplitMix64(17);
+        let mut f = Frontier::with_capacity(40);
+        let mut model: Vec<(f32, u32)> = vec![];
+        let (mut refused, mut empty) = (0, 0);
+        for tie in 0..20_000u32 {
+            // Now it fills up, now it runs dry.
+            if rng.below(8) < if tie / 500 % 2 == 0 { 5 } else { 3 } {
+                // Few keys, so that ties abound, and some that are no number.
+                let key = if rng.below(16) == 0 { f32::NAN } else { rng.below(6) as f32 / 5.0 };
+                let taken = f.push(Entry { key, tie, a: tie, b: 0, aux: 0.0 });
+                assert_eq!(taken, model.len() < 40);
+                refused += u32::from(!taken);
+                if taken {
+                    model.push((if key.is_nan() { 0.0 } else { key }, tie));
+                }
+            } else {
+                let best = (0..model.len()).reduce(|b, i| if model[i].0 > model[b].0 || (model[i].0 == model[b].0 && model[i].1 < model[b].1) { i } else { b });
+                empty += u32::from(best.is_none());
+                assert_eq!(f.pop().map(|e| (e.key, e.tie)), best.map(|b| model.swap_remove(b)));
+            }
+        }
+        assert!(refused > 100 && empty > 100, "full {refused} times, empty {empty} times");
+    }
 }

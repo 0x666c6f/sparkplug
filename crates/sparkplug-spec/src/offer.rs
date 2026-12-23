@@ -152,8 +152,11 @@ impl Copies {
     }
 
     /// Tokens the sequence goes on with. The chains that were on offer for them, if they were
-    /// looked at, are compared with them.
+    /// looked at, are compared with them. Without a token nothing changes.
     pub fn extend(&mut self, tokens: &[TokenId]) {
+        if tokens.is_empty() {
+            return;
+        }
         if self.known {
             for (chain, kinds) in self.chains[..self.n].iter().zip(&self.kinds) {
                 for ((draft, &kind), token) in chain.tokens.iter().zip(kinds).zip(tokens) {
@@ -418,5 +421,26 @@ mod tests {
             }
             assert_eq!(used.acceptance(), fresh.acceptance());
         }
+    }
+
+    /// Nothing emitted is nothing seen: what was on offer still is, and the tokens that come next are held
+    /// against it.
+    #[test]
+    fn no_tokens_leave_everything_as_it_was() {
+        let doc = text(100, 40);
+        let (mut told, mut plain) = (copies(), copies());
+        for c in [&mut told, &mut plain] {
+            c.extend(&doc);
+            c.extend(&doc[..6]);
+            c.offer();
+        }
+        told.extend(&[]);
+        assert_eq!((told.offered(), told.kinds()), (plain.offered(), plain.kinds()));
+        assert_eq!(told.offered().len(), 1);
+        let before = plain.acceptance().clone();
+        for c in [&mut told, &mut plain] {
+            c.extend(&doc[6..9]);
+        }
+        assert!(told.acceptance() == plain.acceptance() && *plain.acceptance() != before);
     }
 }

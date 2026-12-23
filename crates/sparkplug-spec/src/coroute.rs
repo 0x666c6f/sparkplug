@@ -74,7 +74,7 @@ pub enum CoRoutePolicy {
     /// below it. Lossless.
     DropRows { max_experts: usize },
     /// A row is admitted when the experts it adds are worth its chance of being accepted: at most
-    /// `path probability × experts_per_token` new experts. Lossless.
+    /// `path probability × experts_per_token` new experts, or none. Lossless.
     DropByValue { experts_per_token: f32 },
     /// Routes to experts beyond a union of `max_experts` are removed and the row's remaining
     /// weights rescaled to the same total; a row left with fewer than `min_keep` routes is
@@ -208,7 +208,8 @@ impl CoRouter {
 
     /// Router selection for `rows` rows, as K05 computes it: `logits` is `[rows, n_experts]`,
     /// `bias` is `[n_experts]`. Given the same logits the ids and the weights are those of the
-    /// reference backend, bit for bit (`tests/seam.rs`).
+    /// reference backend, bit for bit (`tests/seam.rs`). A row whose experts all have weight 0 is
+    /// refused: K05 divides by their sum. After an error in a row nothing is routed.
     pub fn route(&mut self, logits: &[f32], bias: &[f32], cfg: &RouterConfig, rows: usize) -> Result<(), SpecError> {
         let (e, k) = (self.n_experts, self.top_k);
         if rows == 0 || rows > self.max_rows {
@@ -217,6 +218,8 @@ impl CoRouter {
         if logits.len() != rows * e || bias.len() != e {
             return Err(SpecError::Rows("router logits are [rows, n_experts] and the bias [n_experts]"));
         }
+        // From here on the routes of the last window are written over.
+        self.rows = 0;
         for r in 0..rows {
             let row = &logits[r * e..(r + 1) * e];
             // The `top_k` largest keys, largest first; equal keys keep the lower expert id first.
@@ -275,6 +278,9 @@ impl CoRouter {
                 if ids[s] >= 0 {
                     kept += weights[s];
                 }
+            }
+            if kept <= 0.0 {
+                return Err(SpecError::Rows("no expert of a row has any weight"));
             }
             for s in 0..k {
                 if ids[s] >= 0 {
@@ -369,7 +375,7 @@ impl CoRouter {
                 _ if protected => Some(fresh),
                 CoRoutePolicy::Exact => Some(fresh),
                 CoRoutePolicy::DropRows { max_experts } => (fresh == 0 || in_union + fresh <= max_experts).then_some(fresh),
-                CoRoutePolicy::DropByValue { experts_per_token } => (fresh as f32 <= tree.path_prob(r) * experts_per_token).then_some(fresh),
+                CoRoutePolicy::DropByValue { experts_per_token } => (fresh == 0 || fresh as f32 <= tree.path_prob(r) * experts_per_token).then_some(fresh),
                 CoRoutePolicy::TrimRoutes { max_experts, min_keep } => {
                     let room = fresh.min(max_experts.saturating_sub(in_union));
                     let routes = (0..k).filter(|&s| self.active(r, s).is_some()).count();
@@ -378,6 +384,7 @@ impl CoRouter {
             };
             let Some(mut room) = room else { continue };
             let (mut total, mut kept) = (0.0f32, 0.0f32);
+            let trimmed_before = trimmed;
             for s in 0..k {
                 let Some(x) = self.active(r, s) else { continue };
                 let w = self.weights[r * k + s];
@@ -394,9 +401,11 @@ impl CoRouter {
                 (self.plan_ids[r * k + s], self.plan_weights[r * k + s]) = (x as i32, w);
                 kept += w;
             }
-            if kept != total {
+            // The two sums do not tell: a route can weigh too little to change them. Then the others keep their
+            // weights to the bit.
+            if trimmed > trimmed_before {
                 altered |= 1 << r;
-                if kept > 0.0 {
+                if kept > 0.0 && kept != total {
                     for w in &mut self.plan_weights[r * k..(r + 1) * k] {
                         *w = *w / kept * total;
                     }
@@ -756,5 +765,56 @@ mod tests {
         assert_eq!(c.write_groups(&mut out).unwrap(), 4 * (1 + 2 * (8 + 1) + 3 * (8 * 32 + 4)));
         assert_eq!(&out[..12], &[2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
         assert!(c.write_groups(&mut out[1..]).is_err());
+    }
+
+    /// A route can weigh too little to show in the sum of its row. The row is not the model's without it
+    /// all the same, and a lossless step has to hear of it.
+    #[test]
+    fn a_row_that_lost_a_route_is_reported_however_little_it_weighed() {
+        let tree = DraftTree::chain(0, &[1]).unwrap();
+        let mut c = CoRouter::new(8, 3, 4, 16).unwrap();
+        for light in [1e-9f32, 1e-3] {
+            c.set_routes(&[0, 1, 2, 0, 1, 3], &[1.0, 1.0, 1.0, 0.7, 0.8, light], 2).unwrap();
+            let rep = c.plan(&tree, u64::MAX, CoRoutePolicy::TrimRoutes { max_experts: 3, min_keep: 1 }, 0, ExpertFormat::W25).unwrap();
+            assert_eq!((c.live_out(), c.altered(), rep.trimmed_routes), (0b11, 0b10, 1), "a route of {light}");
+            // The others are scaled to the total of the row. Where that is what it was, so are they: 0.8 over 1.5
+            // times 1.5 is more than 0.8.
+            let (kept, total) = (0.7 + 0.8f32, 0.7 + 0.8 + light);
+            let scaled = |w: f32| if kept == total { w } else { w / kept * total };
+            assert_eq!((&c.planned_routes().0[3..], &c.planned_routes().1[3..]), (&[0, 1, -1][..], &[scaled(0.7), scaled(0.8), 0.0][..]));
+            assert!(0.8 / kept * kept != 0.8);
+        }
+    }
+
+    /// `σ` of a logit under −89 is 0 in single precision: weights that are all 0 cannot be scaled to a sum.
+    #[test]
+    fn a_window_that_cannot_be_routed_leaves_no_routes_behind() {
+        let tree = DraftTree::chain(0, &[1]).unwrap();
+        let mut c = CoRouter::new(4, 2, 2, 16).unwrap();
+        for (what, bad) in [("a row without a weight", -100.0), ("a row of what is no number", f32::NAN)] {
+            c.route(&[1.0; 8], &[0.0; 4], &plain(), 2).unwrap();
+            c.plan(&tree, u64::MAX, CoRoutePolicy::Exact, 0, ExpertFormat::W25).unwrap();
+            // Row 0 is in order and was routed before row 1 was looked at.
+            let logits = [0.0, 0.0, 1.0, 1.0, bad, bad, bad, bad];
+            assert!(matches!(c.route(&logits, &[0.0; 4], &plain(), 2), Err(SpecError::Rows(_))), "{what}");
+            assert_eq!((c.rows(), c.routes().0.len()), (0, 0), "{what}: neither the last window's routes nor half of this one's");
+            assert!(matches!(c.plan(&tree, u64::MAX, CoRoutePolicy::Exact, 0, ExpertFormat::W25), Err(SpecError::Rows(_))), "{what}");
+        }
+        // Next to an expert that has some weight, one that has none is a route like any other.
+        c.route(&[0.0, -100.0, -100.0, -100.0], &[0.0; 4], &plain(), 1).unwrap();
+        assert_eq!(c.routes(), (&[0, 1][..], &[3.16, 0.0][..]));
+    }
+
+    #[test]
+    fn a_row_that_adds_no_expert_is_worth_it_at_any_price() {
+        // Row 1 can never be accepted, and reads what row 0 reads.
+        let mut tree = DraftTree::new(0);
+        tree.push(0, 1, 0.0, Sources::OTHER).unwrap();
+        let mut c = CoRouter::new(8, 2, 4, 16).unwrap();
+        c.set_routes(&[0, 1, 1, 0], &[1.0; 4], 2).unwrap();
+        for experts_per_token in [0.0, 4.0, f32::INFINITY] {
+            c.plan(&tree, u64::MAX, CoRoutePolicy::DropByValue { experts_per_token }, 0, ExpertFormat::W25).unwrap();
+            assert_eq!(c.live_out(), 0b11, "{experts_per_token} experts per token");
+        }
     }
 }

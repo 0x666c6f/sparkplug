@@ -111,8 +111,15 @@ pub fn uniform53(seed: u64, position: Position, stream: u32, index: u32) -> f64 
 #[inline]
 pub fn gumbel(seed: u64, position: Position, token: u32) -> f64 {
     let b = block(seed, position, STREAM_GUMBEL, token);
-    let u = (((((b[0] as u64) << 32) | b[1] as u64) >> 11) as f64 + 0.5) * (1.0 / 9_007_199_254_740_992.0);
-    -(-u.ln()).ln()
+    noise(((b[0] as u64) << 32) | b[1] as u64)
+}
+
+/// The noise of `u = (n + ½) ÷ 2⁵³`, `n` being the first 53 of `bits`.
+#[inline]
+fn noise(bits: u64) -> f64 {
+    let u = ((bits >> 11) as f64 + 0.5) * (1.0 / 9_007_199_254_740_992.0);
+    // The largest `n` and a half round to 2⁵³. In its place stands the largest number under 1.
+    -(-u.min(1.0 - f64::EPSILON / 2.0).ln()).ln()
 }
 
 /// SplitMix64: test data, synthetic token sequences and the benchmark. Never a sampler.
@@ -218,5 +225,39 @@ mod tests {
         let var = sq / n as f64 - mean * mean;
         assert!((mean - 0.577_215_664_9).abs() < 0.01, "mean {mean}");
         assert!((var - std::f64::consts::PI.powi(2) / 6.0).abs() < 0.03, "variance {var}");
+    }
+
+    /// The largest draw is half a part short of 2⁵³ parts, which rounds to all of them: the noise of 1 would be
+    /// infinite, and that of a masked token no number.
+    #[test]
+    fn the_noise_is_finite_at_both_ends() {
+        let [least, second, last_but_one, most] = [0, 1 << 11, u64::MAX - (1 << 11), u64::MAX].map(noise);
+        assert!(-3.7 < least && least < second && second < last_but_one && last_but_one < most && most < 37.0, "{least} to {most}");
+    }
+
+    /// Seed 0 is a seed like any other, and what the verifier draws says nothing of what a drafter drew: the
+    /// rejection rule is exact only if it does not.
+    #[test]
+    fn the_streams_of_a_position_are_independent_at_every_seed() {
+        const BINS: usize = 12;
+        let n = 60_000u64;
+        let bin = |u: f64| (u * BINS as f64) as usize;
+        for seed in [0, 1, 1 << 32, u64::MAX] {
+            let streams: [(&str, &dyn Fn(u64) -> f64); 5] = [
+                ("sample", &|p| uniform_at(seed, p) as f64),
+                ("accept", &|p| uniform53(seed, p, STREAM_ACCEPT, 0)),
+                ("the next child", &|p| uniform53(seed, p, STREAM_ACCEPT, 1)),
+                ("residual", &|p| uniform53(seed, p, STREAM_RESIDUAL, 0)),
+                ("draft", &|p| uniform53(seed, p, STREAM_DRAFT, 0)),
+            ];
+            for (i, (a, first)) in streams.iter().enumerate() {
+                for (b, second) in &streams[i + 1..] {
+                    let mut cells = [0u64; BINS * BINS];
+                    (0..n).for_each(|p| cells[bin(first(p)) * BINS + bin(second(p))] += 1);
+                    let fit = crate::stats::fit(&cells, &[1.0 / (BINS * BINS) as f64; BINS * BINS], 5.0);
+                    assert!(fit.p > 1e-4, "seed {seed}, {a} and {b}: {fit:?}");
+                }
+            }
+        }
     }
 }

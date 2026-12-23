@@ -609,3 +609,59 @@ fn the_other_entry_points_allocate_nothing() {
     assert_eq!(n, 0, "allocations outside the decode loop");
     assert!(hits > 100, "{hits} queries answered");
 }
+
+/// What a step meets rarely asks for no more than the rest: a grammar that leaves a few tokens, a declared
+/// distribution as long as the vocabulary, in no order and with one token twice, a builder that is full, and
+/// input that is refused.
+#[test]
+fn what_a_step_meets_rarely_allocates_nothing() {
+    const V: usize = 512;
+    struct Listed(Vec<TokenId>, Vec<f32>);
+    impl DraftDists for Listed {
+        fn dist(&self, _: usize) -> Option<(&[TokenId], &[f32])> {
+            Some((&self.0, &self.1))
+        }
+    }
+    let mut rng = SplitMix64(12);
+    let data: Vec<f32> = (0..3 * V).map(|_| rng.normal() as f32).collect();
+    let masked: Vec<f32> = data[..V].iter().enumerate().map(|(t, &l)| if t % 37 == 0 { l } else { f32::NEG_INFINITY }).collect();
+    // 211 is prime to 511: every token under 511 once, and token 0 again.
+    let listed = Listed((0..V).map(|i| (i * 211 % 511) as TokenId).collect(), (0..V).map(|_| rng.unit() as f32).collect());
+    let level: Vec<(TokenId, f32)> = (0..V).map(|t| (t as TokenId, 0.5)).collect();
+    let mut verifier = Verifier::new(V);
+    let mut builder = TreeBuilder::new(4);
+    let mut router = CoRouter::new(4, 2, 2, 16).unwrap();
+    let cfg = RouterConfig { prune: false, ..RouterConfig::NEMOCHONK };
+    let state = StepState { position: 7, ring_base: 0, ring_entries: 4, checkpoint_grid: 64 };
+    let (mut accepted, mut refused) = (0, 0);
+    let (n, _, ()) = measured(|| {
+        let (mut ids, mut probs, mut drafts, mut drawn) = ([0; V], [0.0; V], [(0, 0.0f32); 20], [0; 2]);
+        let mut tree = DraftTree::new(0);
+        for seed in 0..200 {
+            for temperature in [0.0, 0.7] {
+                let params = SamplingParams { draw: Draw::GumbelMax, ..SamplingParams::sampled(temperature, seed) };
+                assert_eq!(verifier.coupled_drafts(Row::Dense(&masked), &params, 8, &mut drafts), Ok(14));
+            }
+            assert_eq!(verifier.kept_distribution(Row::Dense(&masked), &SamplingParams::sampled(0.7, seed), &mut ids, &mut probs), Ok(14));
+
+            tree.reset(0);
+            assert_eq!(sample_children(&listed.0, &listed.1, &[], seed, 8, &mut drawn), 2);
+            for token in drawn {
+                tree.push(0, token, 0.5, Sources::MTP).unwrap();
+            }
+            let input =
+                VerifyInput { params: SamplingParams::sampled(1.0, seed), rule: Rule::Residual(&listed), stop_ids: &[], max_emit: 2, live: u64::MAX, state };
+            accepted += verifier.verify(&tree, &DenseRows { data: &data, vocab: V }, &input).unwrap().accepted();
+
+            builder.begin(0);
+            assert_eq!(builder.add_lattice(builder.root(), &[&level, &level], V, Sources::DFLASH), 4);
+
+            let rows = SparseRows { ids: &listed.0, logits: &data[..V], counts: &[9, 9, 9], stride: 8 };
+            refused += verifier.verify(&tree, &rows, &input).is_err() as u32;
+            refused += router.route(&[-100.0; 8], &[0.0; 4], &cfg, 2).is_err() as u32;
+            refused += verifier.coupled_drafts(Row::Dense(&[f32::NAN; 3]), &input.params, 8, &mut drafts).is_err() as u32;
+        }
+    });
+    assert_eq!(n, 0, "allocations in 200 steps out of the ordinary");
+    assert!(accepted > 50 && refused == 600, "{accepted} accepted, {refused} refused");
+}

@@ -126,7 +126,8 @@ pub struct Fit {
 }
 
 /// Tests `observed` against `probs`. Cells whose expected count is under `min_expected` are pooled
-/// into one, because Pearson's statistic is χ² only where expected counts are not small.
+/// into one, because Pearson's statistic is χ² only where expected counts are not small. A cell that
+/// cannot occur is in no pool: if it did, the statistic is infinite, as in [`chi_square`].
 pub fn fit(observed: &[u64], probs: &[f64], min_expected: f64) -> Fit {
     assert_eq!(observed.len(), probs.len());
     let n: u64 = observed.iter().sum();
@@ -134,7 +135,11 @@ pub fn fit(observed: &[u64], probs: &[f64], min_expected: f64) -> Fit {
     let (mut pooled_o, mut pooled_e) = (0u64, 0.0f64);
     for (&o, &p) in observed.iter().zip(probs) {
         let e = n as f64 * p;
-        if e >= min_expected {
+        if e <= 0.0 {
+            if o > 0 {
+                stat = f64::INFINITY;
+            }
+        } else if e >= min_expected {
             stat += (o as f64 - e).powi(2) / e;
             cells += 1;
         } else {
@@ -200,5 +205,18 @@ mod tests {
         let f = fit(&[250, 249, 1, 0, 0], &probs, 5.0);
         assert_eq!((f.n, f.dof), (500, 2.0));
         assert!(f.p > 0.5, "{f:?}");
+    }
+
+    /// Pooled with a rare cell, one that cannot occur would pass for it: here the two together come up as
+    /// often as the rare one should.
+    #[test]
+    fn a_cell_that_cannot_occur_is_not_pooled() {
+        let probs = [0.5, 508.0 / 1_024.0, 4.0 / 1_024.0, 0.0];
+        let rare = fit(&[512, 508, 4, 0], &probs, 5.0);
+        assert_eq!((rare.stat, rare.dof, rare.p), (0.0, 2.0, 1.0));
+        let impossible = fit(&[512, 508, 3, 1], &probs, 5.0);
+        assert!(impossible.stat.is_infinite() && impossible.p == 0.0, "{impossible:?}");
+        // Where no cell is pooled, one that cannot occur and did not adds nothing.
+        assert_eq!(fit(&[7, 0], &[1.0, 0.0], 0.0).stat, 0.0);
     }
 }
