@@ -33,6 +33,12 @@ report shows it.
 - **Several runs** stand as their median, with the lowest and the highest in parentheses.
 - **`serve`** is the GPU lane's own client against `sparkplug serve`; the other methods name the tool.
 - **Gates** (G-D1 and so on) are defined in [SPEC.md](SPEC.md) §10.
+- **The rows of 2026-12-23** are tagged [MEASURED] in their source. They hold 6562d82 against baffcc4, a later merge
+  commit of main, with prod-bench as the client. At c8 the two do not differ: 352.87 and 353.03 tok/s decode. At c16
+  baffcc4 decodes 17.2 % more, 430.33 against 367.09. The machine was busier than for the rows of 22 December (the c8
+  `serve` row of 6562d82 from `fin48.s` had a load of 1.5–3.2), and the scripts that drove the `serve` rows of that day
+  are gone, so hold these four rows against each other and not against those. Which step program the c16 runs took was
+  not verified.
 
 **Where the rows come from.** A row the script wrote names its report. The first ones, up to 6562d82, were entered from
 [M2_NOTES.md](M2_NOTES.md) and from the raw logs of the runs, which are not part of this repository: `MEASURED.md` and
@@ -232,3 +238,7 @@ before have the names on the left for the same commits, and `ledger.py check` ta
 | 2026-12-22 | 6562d82 | 1.4 → 2.4 | bench exactness, K = 7, T = 0, LM head in full, draft head screened, 256 tokens a prompt | 32 of 32 prompts identical to K = 0, 8,192 tokens, 2.196 tokens a step | MEASURED.md, final verification of 6562d82 |
 | 2026-12-22 | 6562d82 | 2.8 → 2.3 | prod-bench decode, prod-bench's bench prompt, 256 tokens, T = 0, K = 2 at c1 and 1 at c4 and c8, 5 warm passes, a second time | c1: 113.21 tok/s incl. TTFT, 114.59 decode, ITL p50 17.96 ms, TTFT p50 36.2 ms; c4: 318.31 tok/s incl. TTFT, 321.65 decode, ITL p50 20.61 ms, TTFT p50 58.1 ms; c8: 506.43 tok/s incl. TTFT, 511.41 decode, ITL p50 25.90 ms, TTFT p50 80.2 ms | MEASURED.md, final verification of 6562d82, `fin1-bench.md` |
 | 2026-12-22 | 6562d82 | 2.2 → 1.8 | prod-bench decode, suite prompts, 256 tokens, T = 0, K = 2 at c1 and 1 at c4 and c8, 5 warm passes, a second time | c1: 118.00 tok/s incl. TTFT, 119.50 decode, ITL p50 17.93 ms, TTFT p50 35.7 ms; c4: 251.84 tok/s incl. TTFT, 253.73 decode, ITL p50 26.11 ms, TTFT p50 57.0 ms; c8: 347.49 tok/s incl. TTFT, 349.76 decode, ITL p50 38.06 ms, TTFT p50 88.8 ms | MEASURED.md, final verification of 6562d82, `fin1-suite.md` |
+| 2026-12-23 | 6562d82 | 5.4–11.3 | prod-bench decode --prompts suite, c8, 8 distinct prompts, 128 tokens, T = 0, K = 1, warm prefix, 5 runs in turn with baffcc4, each run by its median | 352.87 tok/s decode (343.91–355.57), 349.38 incl. TTFT, ITL p50 38.13 ms | [MEASURED] 08:30–09:07 CET, entered by hand |
+| 2026-12-23 | baffcc4 | 5.8–12.0 | prod-bench decode --prompts suite, c8, 8 distinct prompts, 128 tokens, T = 0, K = 1, warm prefix, 5 runs in turn with 6562d82, each run by its median | 353.03 tok/s decode (335.57–356.85), 349.92 incl. TTFT, ITL p50 37.82 ms | [MEASURED] 08:30–09:07 CET, entered by hand |
+| 2026-12-23 | 6562d82 | 2.8–8.7 | prod-bench decode --prompts suite, c16, 16 distinct prompts, 128 tokens, T = 0, K = 1, warm prefix, serve --queue-capacity 16, 5 runs in turn with baffcc4, each run by its median | 367.09 tok/s decode (361.26–367.93), 366.50 incl. TTFT, ITL p50 74.02 ms | [MEASURED] 08:30–09:07 CET, entered by hand |
+| 2026-12-23 | baffcc4 | 2.8–12.2 | prod-bench decode --prompts suite, c16, 16 distinct prompts, 128 tokens, T = 0, K = 1, warm prefix, 7 runs in turn with 6562d82 (2 of them with serve --queue-capacity 16), each run by its median | 430.33 tok/s decode (418.33–432.82), 428.43 incl. TTFT, ITL p50 62.97 ms | [MEASURED] 08:30–09:07 CET, entered by hand |
