@@ -179,7 +179,7 @@ class DocumentTest(HarnessTest):
             applies = [f"`{name}`" for name, reason in one.comparisons.items() if reason is True]
             for name, expected in (
                 ("File", f"`{one.name}.json`"),
-                ("Stock recipe", ", ".join(f"`{name}`" for name in one.recipes["stock"]) or "none yet"),
+                ("Judged recipe", ", ".join(f"`{name}`" for name in one.recipes["stock"]) or "none yet"),
                 ("For reference only", ", ".join(f"`{name}`" for name in one.recipes["reference_only"])),
                 ("Makers' sampling", ", ".join(f"{name} {value}" for name, value in one.sampling.items())),
                 ("`reasoning_effort`", efforts),
