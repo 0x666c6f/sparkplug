@@ -4,7 +4,8 @@ do not outlive their test, and a server that says what a test tells it to.
     python3 -B -m unittest discover -s tests
 
 They need Python 3.9 and nothing else: no GPU, no model, no build. What only another program can judge (bash, curl,
-systemd-analyze, promtool, PyYAML) is skipped, with a reason, where it is missing.
+systemd-analyze, promtool, PyYAML) is skipped, with a reason, where it is missing. The promtool is the one on the path, or
+the one that $PROMTOOL names.
 
 No test counts on a time in which something has to be there: `until` waits for the thing itself. A port that nobody is to
 listen on is that of a `Mock` which does not listen: one that is only free may be another program's a moment later.
@@ -15,6 +16,7 @@ import http.server
 import importlib.machinery
 import importlib.util
 import json
+import os
 import re
 import shutil
 import signal
@@ -190,6 +192,15 @@ def program(test, command, **more):
 
     test.addCleanup(put_away)
     return process
+
+
+def promtool():
+    """The program that plays the alerts: the one that $PROMTOOL names, or the promtool on the path. None where there is
+    neither, and what needs it is skipped. One that was named and is not there is a mistake, and no reason to skip."""
+    named = os.environ.get("PROMTOOL")
+    found = shutil.which(named or "promtool")
+    assert found or not named, f"PROMTOOL={named} is no program"
+    return found
 
 
 def own_directory(test, prefix="sparkplug-test-"):

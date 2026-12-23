@@ -49,6 +49,7 @@ SAVED = 180  # until an idle server has saved what is in its slots, at the rate 
 STUCK = 120  # until a request counts as lost
 GONE = 15  # a server that ends itself takes 12 s at most, and the first request may fail at the beginning of that
 KILLED = 60  # a process that was killed is gone long before that, unless a driver holds it
+PIECE = 0.5  # of a long wait, see `pieces`
 
 # What a process may take that the plan does not name: stacks and heaps of its threads, buffers of connections.
 COMMITTED_SLACK = 256 * MIB
@@ -129,11 +130,23 @@ def spawn(command, env=None, **more):
 
 def end_children():
     """Kills what is left of them, and returns the process ids of those that are there all the same."""
-    left = [child for child in CHILDREN if child.poll() is None]
+    left = [child for child in CHILDREN if not over(child)]
     for child in left:
         child.kill()
-    becomes(lambda: all(child.poll() is not None for child in left), KILLED)
-    return [child.pid for child in left if child.poll() is None]
+    becomes(lambda: all(over(child) for child in left), KILLED)
+    return [child.pid for child in left if not over(child)]
+
+
+def over(child):
+    """Whether a process has ended. The signal that ends the soak raises where Python happens to be. In Popen.wait that can
+    be behind the line that takes the lock of the Popen and before the `try` that gives it back: poll() knows nothing from
+    then on, and the system is asked instead."""
+    if child.poll() is not None:
+        return True
+    try:
+        return os.waitpid(child.pid, os.WNOHANG)[0] == child.pid
+    except ChildProcessError:  # somebody else has asked for its exit code
+        return True
 
 
 class Api:
@@ -227,7 +240,9 @@ class Server(Api):
 
     def wait_ready(self):
         """Seconds from its start until it listens."""
-        self.listening.wait(READY)
+        for piece in pieces(READY):
+            if self.listening.wait(piece):
+                break
         if not self.address:
             # Its log ends a moment before the process does.
             code = self.gone(GONE)
@@ -296,6 +311,15 @@ def becomes(so, limit):
     return True
 
 
+def pieces(limit):
+    """The seconds to wait at a time, until `limit` of them are over: for a wait that nothing may end for minutes. Python
+    looks for a signal between two of its steps. One that comes in the moment before it goes to sleep is taken and wakes
+    nobody, and is heeded when the piece is over, not the wait."""
+    until = time.monotonic() + limit
+    while (left := until - time.monotonic()) > 0:
+        yield min(left, PIECE)
+
+
 class Stream(threading.Thread):
     """A streamed answer, read to its end."""
 
@@ -327,7 +351,9 @@ class Stream(threading.Thread):
                     elif event["choices"]:
                         self.finish = event["choices"][0].get("finish_reason") or self.finish
                         self.begun.set()
-        except (OSError, http.client.HTTPException, ValueError, LookupError, TypeError) as e:
+        # Whatever an event is made of: `{"choices":[7]}` has no finish_reason to ask for, and brackets a hundred thousand
+        # deep are more than the parser follows. One that is not caught here would end the thread without a word.
+        except (OSError, http.client.HTTPException, ValueError, LookupError, TypeError, AttributeError, RecursionError) as e:
             self.broke = repr(e)
         finally:
             connection.close()
@@ -830,10 +856,13 @@ def run(o, result, collector, disk, servers):
         shutil.copy(beside, answers)
     else:
         recorder = spawn([*command, "--self-check-record"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, encoding="utf-8", errors="replace")
-        try:
-            said = recorder.communicate(timeout=READY)[1]
-        except subprocess.TimeoutExpired:
-            raise Stop(f"the answers for the self-check are not recorded after {READY} s") from None
+        for piece in pieces(READY):
+            # While it loads the model it may say nothing, and what it has said so far is kept from one try to the next.
+            with suppress(subprocess.TimeoutExpired):
+                said = recorder.communicate(timeout=piece)[1]
+                break
+        else:
+            raise Stop(f"the answers for the self-check are not recorded after {READY} s")
         if recorder.returncode != 0:
             raise Stop(f"the answers for the self-check could not be recorded (exit code {recorder.returncode}):\n{said[-2000:]}")
     command += ["--host", "127.0.0.1", "--port", "0", "--log-level", "info", "--max-concurrency", str(o.clients)]

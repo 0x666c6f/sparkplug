@@ -8,6 +8,7 @@ sees why.
 import errno
 import http.client
 import json
+import os
 import shutil
 import signal
 import socket
@@ -289,6 +290,40 @@ class Programs(unittest.TestCase):
         self.assertEqual(ignored(), "False")
         put_back()
         self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+
+
+class Promtool(unittest.TestCase):
+    def test_it_is_the_one_that_was_named_or_the_one_on_the_path(self):
+        directory = own_directory(self)
+        for name in ("promtool", "another"):
+            (directory / name).write_text("#!/bin/sh\n", encoding="utf-8")
+            (directory / name).chmod(0o755)
+        (directory / "empty").mkdir()
+        on_the_path, another = str(directory / "promtool"), str(directory / "another")
+        for path, named, found in (
+            (directory, None, on_the_path),
+            (directory, "", on_the_path),
+            (directory, another, another),
+            (directory, "another", another),
+            (directory / "empty", another, another),
+            (directory / "empty", None, None),
+        ):
+            with mock.patch.dict(os.environ, {"PATH": str(path)}):
+                os.environ.pop("PROMTOOL", None)
+                if named is not None:
+                    os.environ["PROMTOOL"] = named
+                self.assertEqual(support.promtool(), found, (path.name, named))
+
+    def test_one_that_was_named_and_is_not_there_is_a_mistake(self):
+        # Whoever names one wants the alerts played: a test that skipped them would say that all is well.
+        directory = own_directory(self)
+        (directory / "promtool").write_text("#!/bin/sh\n", encoding="utf-8")
+        (directory / "promtool").chmod(0o755)
+        (directory / "no-program").write_text("", encoding="utf-8")
+        for named in (directory / "none", directory / "no-program", directory, "none-of-this-name"):
+            with mock.patch.dict(os.environ, {"PATH": str(directory), "PROMTOOL": str(named)}):
+                with self.assertRaisesRegex(AssertionError, r"^PROMTOOL=.* is no program$"):
+                    support.promtool()
 
 
 class Sizes(unittest.TestCase):

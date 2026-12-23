@@ -291,9 +291,7 @@ def serve(words):
     given = arguments(words[1:], SERVE)
     if "--self-check-record" in given:
         while "record-hangs" in FAULTS:
-            # The soak waits for this without a limit, and may get a signal in the moment before it goes to sleep. Python looks
-            # for one between two of its steps, so there has to be a next one.
-            say("another prompt")
+            # Without a word, as the real one while it loads a model: whoever waits for it is woken by nothing.
             time.sleep(0.1)
         Path(given["--self-check"]).write_text("{}", encoding="utf-8")
         return 0

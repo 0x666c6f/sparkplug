@@ -5,17 +5,18 @@ crates/sparkplug-server/tests/metrics.rs holds the two files to a real page of /
 take the names from the Rust source. They look at the scenarios for the alerts in the same way, which only promtool can play.
 
     python3 -B -m unittest discover -s tests -p 'test_observability.py'
+
+The promtool is the one on the path, or the one that PROMTOOL names; without either the scenarios are not played.
 """
 import collections
 import functools
 import json
 import re
-import shutil
 import subprocess
 import unittest
 
 import promql
-from support import OBSERVABILITY, PATIENCE, SYSTEMD, TESTS, constant, flags, read, rust, series
+from support import OBSERVABILITY, PATIENCE, SYSTEMD, TESTS, constant, flags, promtool, read, rust, series
 
 BOARD = OBSERVABILITY / "grafana/sparkplug.json"
 RULES = OBSERVABILITY / "prometheus/sparkplug.rules.yml"
@@ -323,11 +324,14 @@ class Rules(unittest.TestCase):
                     self.assertIn("instance", kept, "the sum mixes servers")
                 self.assertEqual(text.count("{{"), text.count("}}"))
 
-    @unittest.skipUnless(shutil.which("promtool"), "no promtool")
     def test_prometheus_takes_them_and_they_fire_when_they_should(self):
-        for command in (["check", "rules", str(RULES)], ["test", "rules", str(SCENARIOS)]):
-            done = subprocess.run(["promtool", *command], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=PATIENCE)
+        tool = promtool()
+        if not tool:
+            self.skipTest("no promtool on the path, and PROMTOOL names none")
+        for command, said in ((["check", "rules", str(RULES)], f"SUCCESS: {len(rules)} rules found"), (["test", "rules", str(SCENARIOS)], "SUCCESS")):
+            done = subprocess.run([tool, *command], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=PATIENCE)
             self.assertEqual(done.returncode, 0, done.stdout)
+            self.assertIn(said, done.stdout)
 
 
 class Scenarios(Named):
@@ -368,6 +372,19 @@ class Scenarios(Named):
         self.assertTrue(named)
         self.assertLessEqual(named, {rule["alert"] for rule in rules})
 
+    def test_every_alert_fires_in_one_of_them(self):
+        # A rule that is only ever seen silent may be one that cannot fire, and one that is only seen firing may always fire.
+        # So each scenario looks once at a time when nothing fires, and what is expected to fire stands in exp_samples.
+        firing, fire = 'ALERTS{alertstate="firing"}', set()
+        for case in re.split(r"^  - name: ", self.text, flags=re.M)[1:]:
+            name = case.splitlines()[0]
+            looks = re.findall(r"expr: '([^\n]*)'\n +exp_samples: \[(.*)\]", case) + re.findall(r"expr: '([^\n]*)', exp_samples: \[(.*)\]", case)
+            self.assertEqual(len(looks), len(re.findall(r"\bexp_samples:", case)), f"{name}: a look that this test cannot read")
+            expected = [found for expr, found in looks if firing in expr]
+            self.assertIn("", expected, f"{name}: nothing is ever silent")
+            fire.update(alert for found in expected for alert in re.findall(r'alertname="(\w+)"', found))
+        self.assertEqual({rule["alert"] for rule in rules} - fire, set())
+
     def test_every_rule_finds_what_it_looks_at(self):
         there = [(selector.name, {label: value for label, _, value in selector.matchers}) for _, selector in self.given]
         without = set()
@@ -375,8 +392,8 @@ class Scenarios(Named):
             for selector in promql.Query(rule["expr"]).selectors:
                 if not any(name == selector.name and takes(selector, labels) for name, labels in there):
                     without.add(rule["alert"])
-        # A rule that no scenario has the series for is never tried. There is one, which compares an hour with the day before it.
-        self.assertEqual(without, {"SparkplugStepSlower"})
+        # A rule that no scenario has the series for is never tried.
+        self.assertEqual(without, set())
 
 
 class Texts(unittest.TestCase):
