@@ -350,8 +350,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--timeout-s", type=float, default=60.0)
     ap.add_argument("--retries", type=int, default=3, help="tries after the first for a request that the server does not answer")
     args = ap.parse_args(argv)
-    manifest = args.manifest or args.output.with_name(args.output.name + ".manifest.jsonl")
     try:
+        if not args.output.name:  # "", "." or "/": nothing that a manifest could stand beside
+            raise ValueError(f"--output {str(args.output)!r} names no file")
+        manifest = args.manifest or args.output.with_name(args.output.name + ".manifest.jsonl")
         if args.workers < 1 or args.retries < 0 or not args.timeout_s > 0:
             raise ValueError("--workers must be 1 or more, --retries 0 or more, and --timeout-s above 0")
         tokenize = Tokenizer(args.server, os.environ.get(args.api_key_env) or None, args.timeout_s, args.retries) if args.server else None

@@ -541,6 +541,17 @@ class TestMain(_WithServer):
         self.assertEqual(self.run_main("--server", self.url, "--max-tokens", "6"), 0)
         self.assertIn("[cut] 1 sequences of more than --max-tokens 6 are cut to their first tokens. That takes 4 tokens", self.stderr)
 
+    def test_an_output_that_names_no_file_is_refused_in_a_line(self) -> None:
+        """An empty shell variable for --output is such a one. The name of the manifest is made of the output's."""
+        self.write(trajectory([user("hi")], "hello"))
+        for output in ("", ".", "/"):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = ti.main(["--trajectories", str(self.trajectories), "--output", output, "--server", self.url])
+            # As a path the first is "." too.
+            self.assertEqual((code, out.getvalue(), err.getvalue()), (1, "", f"taps_input: --output {str(Path(output))!r} names no file\n"))
+        self.assertEqual(self.requests, [])
+
     def test_settings_and_servers_that_are_none(self) -> None:
         self.write(trajectory([user("hi")], "hello"))
         for args, want in (
