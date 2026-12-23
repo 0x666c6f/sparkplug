@@ -1003,9 +1003,17 @@ def k09_table(g, rows):
     return table(["part of a block, B", *map(str, rows)], lines) + "\nlayouts: " + ", ".join(f"{i}: {what}" for i, what in enumerate(K09_LAYOUTS, 1))
 
 
-# K08 beyond its rows (kDraftRows) falls back to a kernel that adds up in another order (k06_experts.cu, at the top).
-# Only the drafter runs K08, so the text stays what it is.
-LINE_BITS = "not the line kernel, so not the bits a stream gets alone: its drafts can depend on its company"
+# The kernels of the experts add up a row's output in one of three orders (k06_experts.cu, at the top; those of k06_batch.cu
+# and k08_s2.cu keep the order of the kernel that they stand for). Beyond the rows of one, a launcher takes the next.
+SUMS = {
+    **dict.fromkeys(("k_expert_line", "k_expert_batch_w1", "k_expert_batch_w2", "k_s2_line"), "line"),
+    **dict.fromkeys(("k_expert", "k_s2_wide"), "tile"),
+    "k_expert_gemm": "gemm",
+}
+
+
+def sums(launches):
+    return [SUMS[name] for x in launches if (name := x.kernel.partition("<")[0]) in SUMS]
 
 
 def step_table(g, entries, window):
@@ -1021,7 +1029,9 @@ def step_table(g, entries, window):
         kernels = Counter(x.kernel for x in launches)
         passes = sum(n for k, n in kernels.items() if k.startswith("k_linear") and k != "k_linear_parts")
         said = [", ".join(f"{n} x {k}" if n > 1 else k for k, n in kernels.items())]
-        said += [f"{passes} passes over the matrix"] * (passes > 1) + [LINE_BITS] * any(k.startswith("k_expert<") for k in kernels)
+        said += [f"{passes} passes over the matrix"] * (passes > 1)
+        if (order := sums(launches)) and order != sums(plan(g, 1, window)):  # K08 is the drafter's alone, so the text stays what it is
+            said.append(f"not the sums of a stream alone, nor its bits: its {'drafts' if name.startswith('k08') else 'text'} can depend on its company")
         lines.append([name, len(launches), "; ".join(said)])
     return f"{entries} x {window}, {entries * window} rows: {refused} of {len(STEP)} launchers refuse\n" + table(["launcher", "launches", "kernels, or why not"], lines, left=3)
 

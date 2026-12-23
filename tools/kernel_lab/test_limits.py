@@ -798,6 +798,7 @@ class Model(unittest.TestCase):
             only = rng.choice(launchers)
             with self.subTest(only=only, args=args):
                 self.assertTrue(self.printed(*[only] * bool(only), *args, "--rows", str(rng.choice((1, 3, 8, 9, 33)))))
+                self.assertTrue(self.printed(*args, "--steps", rng.choice(("1x1", "1x9", "4x2", "16x2", "17x1", "33x8"))))
         for name in names:
             with self.subTest(name), self.assertRaisesRegex(ValueError, f"{name} 0: below 1"):
                 replace(NANO, **{name: 0})
@@ -843,6 +844,22 @@ class Model(unittest.TestCase):
         self.assertEqual([x.shared for x in limits.l1(NANO, 16, 1)[:2]], [99_328, 99_328])
         self.assertEqual([x.shared for x in limits.glue(16)], [8192, 8192])
         self.assertEqual(limits.k11_topk(NANO, 32, entry_rows=2)[0].shared, 37_920)
+
+    def test_bits_that_depend_on_the_company(self):
+        """The table of a step looked for `k_expert<` and nothing else. It said nothing of the packed scales' kernel for more
+        rows, which adds up as that one does, nor of K06's; and warned of a stream alone, where its shape has no line kernel."""
+
+        def warned(g, streams, window):
+            lines = limits.step_table(g, streams, window).splitlines()
+            return {line.partition("  ")[0]: re.search(r"its (\w+) can depend on its company", line)[1] for line in lines if "company" in line}
+
+        k08 = dict.fromkeys(("k08 MXFP4 experts", "k08 packed scales", "k08 MXFP4_S2 experts"), "drafts")
+        for streams, window in [(1, 1), (1, 8), (4, 8), (8, 4), (16, 1), (16, 2)]:
+            self.assertEqual(warned(NANO, streams, window), {}, (streams, window))
+        self.assertEqual(warned(NANO, 17, 1), k08)
+        self.assertEqual(warned(NANO, 8, 5), {"k06 W25 experts": "text"})
+        narrow = replace(NANO, expert_hidden=512, expert_latent=128)  # no line kernel; K08 has one order for every number of rows
+        self.assertEqual([warned(narrow, *step) for step in [(1, 1), (1, 8), (8, 1), (16, 1)]], [{}, {}, {}, {"k06 W25 experts": "text"}])
 
     def test_a_kernel_newer_than_the_budget(self):
         """The command line says what it does not know; it does not guess."""
