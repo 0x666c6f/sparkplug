@@ -718,9 +718,8 @@ Nothing of this is needed for a gate.
 4. **Seven drafts have to be asked for,** with `--mtp-k 7 --k-policy fixed`: `auto` prices drafts by the steps of NemoChonk-Nano,
    which are a quarter as long and get longer with every draft. Once Muse has been timed on the device, its own figures in
    `--step-costs` do as well. A request's `x_mtp_k` takes no more than 2.
-5. **A text that was read without drafts has no K and V for the drafter.** A later request with drafts that goes on from it says the
-   same text `[TEST]`, but the drafter guesses without that part of it. If this turns out to matter, passes can always do `track`,
-   for 1.2% more work.
+5. **A text that was read without drafts has no K and V for the drafter.** A later request with drafts reads that text again and
+   makes them `[TEST]`. If this turns out to matter, passes can always do `track`, for 1.2% more work.
 6. **The ring has no switch.** It needs a rule or a flag for when. With the default of 4 GiB for copies one slot saves nothing
    (§6.2), and with `--max-prefill-rows` at its default of 8,192 the ring is more than three times as long as for passes of
    1,024.

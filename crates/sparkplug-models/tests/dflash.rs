@@ -427,10 +427,10 @@ fn a_prefix_brings_the_drafters_rows_along() {
     assert_eq!((turn.seen.slot, turn.seen.restored as usize), (done.seen.slot, done.seen.history.len()));
 }
 
-/// A request without drafts leaves nothing for the drafter. One that comes after it in the same text drafts
-/// from what there is, and says what it would say anyway.
+/// A request without drafts leaves nothing for the drafter. One with drafts that comes after it in the same text
+/// reads all of it itself, and has what it would have alone.
 #[test]
-fn a_prefix_that_was_read_without_the_drafter_costs_drafts_and_no_tokens() {
+fn a_prefix_that_was_read_without_the_drafter_is_read_again() {
     let f = fixture(Favourites::Four);
     let without = requests(&[(40, 10)], 0).remove(0);
     let with = |prompt| GenerateRequest { prompt, max_new_tokens: 40, k: Some(7), ..without.clone() };
@@ -438,15 +438,15 @@ fn a_prefix_that_was_read_without_the_drafter_costs_drafts_and_no_tokens() {
     let done = s.run(without.clone());
     let next = with([without.prompt.as_slice(), &done.tokens, &text(8, 3)].concat());
     let (after, alone) = (s.run(next.clone()), slots(f, 512, 1).run(next.clone()));
-    assert_eq!((after.seen.restored, alone.seen.restored), (49, 0));
+    assert_eq!((after.seen.restored, alone.seen.restored), (0, 0));
     assert_eq!(after.tokens, alone.tokens);
     let read = after.read(&next);
     let (scores, cache, context) = f.drafter.read_all(&f.model, &read);
     after.check_answer("after a request without drafts", &next, CAPACITY, &scores);
-    let (row, model) = (row_bytes(f), 1280);
+    let row = row_bytes(f);
     let want = kv_rows(&cache, &context, read.len(), row);
     for (p, (got, want)) in after.seen.kv.chunks(row).zip(want.chunks(row)).enumerate() {
-        assert!(got[..model] == want[..model] && (got[model..] == want[model..]) == (p >= 49), "the KV row of position {p}");
+        assert!(got == want, "the KV row of position {p}");
     }
 }
 

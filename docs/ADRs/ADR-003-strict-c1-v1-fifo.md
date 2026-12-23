@@ -69,9 +69,10 @@ acceptance ([SPEC.md](../SPEC.md) §4.3); a scheduler on the c1 path would eat i
   it, when it is admitted — unless a request ahead of it is still reading a part that both prompts begin
   with, and that part saves more than the 192 rows a pass costs. Then it waits, without a slot, until the
   part is read and a checkpoint stands at the end of it. Its turns go to the reader meanwhile, so waiting
-  costs it nothing.
-- **Where a request resumes.** At a checkpoint of the longest cached prefix, as before; one that drafts
-  resumes *before* the position where a cached conversation parts from its prompt, not at it. The MTP
+  costs it nothing. A request that drafts does not wait for one at K = 0, which leaves no rows of the drafter.
+- **Where a request resumes.** At a checkpoint of the longest cached prefix, as before. For one that drafts,
+  only a prefix with the MTP drafter's KV rows counts, which requests at K = 0 do not write. It also
+  resumes *before* the position where a cached conversation parts from its prompt, not at it. The
   drafter's KV row of a position is made with the token after it, so the row at the very end of the shared
   part belongs to the other conversation. The first request to part there may have to read some rows again;
   the pool keeps a checkpoint 64 positions before that place then, and the next ones resume at it. Where the
