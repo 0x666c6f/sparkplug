@@ -411,6 +411,7 @@ pub struct Telemetry {
     head_audit_disagreements: AtomicU64,
     /// Sampling sites: `[graph, host]`.
     sampler_steps: [AtomicU64; 2],
+    redrawn: AtomicU64,
     state: [AtomicU64; 9],
     records: OnceLock<Sender<RequestRecord>>,
     /// The trace exporter's records. Bounded: a full channel drops the record.
@@ -489,6 +490,7 @@ impl Telemetry {
             head_audits: AtomicU64::new(0),
             head_audit_disagreements: AtomicU64::new(0),
             sampler_steps: Default::default(),
+            redrawn: AtomicU64::new(0),
             state: Default::default(),
             records: OnceLock::new(),
             trace_records: OnceLock::new(),
@@ -630,6 +632,13 @@ impl Telemetry {
     pub fn sampler_step(&self, host: bool) {
         if self.enabled {
             self.sampler_steps[host as usize].fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Tokens drawn again because a constraint did not allow the first one (ADR-015): `EngineStats::redrawn`.
+    pub fn redrawn(&self, tokens: u64) {
+        if self.enabled {
+            self.redrawn.fetch_add(tokens, Relaxed);
         }
     }
 
@@ -794,6 +803,11 @@ impl Telemetry {
         self.sampler_steps[host as usize].load(Relaxed)
     }
 
+    /// Tokens drawn again because a constraint did not allow the first one.
+    pub fn redrawn_tokens(&self) -> u64 {
+        self.redrawn.load(Relaxed)
+    }
+
     /// Prometheus text exposition (format 0.0.4) of every series, `sparkplug_` prefixed.
     pub fn render_prometheus(&self, out: &mut String) {
         let gauge = |out: &mut String, name: &str, help: &str, lines: &[(String, String)]| {
@@ -890,6 +904,12 @@ impl Telemetry {
             "sampler_steps_total",
             "Steps by where their tokens were sampled.",
             &[("{site=\"graph\"}".into(), self.sampler_steps(false)), ("{site=\"host\"}".into(), self.sampler_steps(true))],
+        );
+        counter(
+            out,
+            "constraint_redrawn_total",
+            "Tokens drawn again because a constraint did not allow the first one.",
+            &[(String::new(), self.redrawn_tokens())],
         );
         let one = |c: &AtomicU64| [(String::new(), c.load(Relaxed))];
         counter(out, "decode_tokens_total", "Tokens emitted, counted step by step.", &one(&self.live.decode_tokens));
@@ -1256,6 +1276,32 @@ mod tests {
         for line in s.lines().filter(|l| !l.starts_with('#')) {
             assert!(line.starts_with("sparkplug_") && line.split(' ').count() == 2, "{line}");
         }
+    }
+
+    /// ADR-015: the tokens a constraint refused are on the page, under the name the dashboard reads.
+    #[test]
+    fn tokens_drawn_again_are_a_counter_of_the_page() {
+        let page = |t: &Telemetry| {
+            let mut s = String::new();
+            t.render_prometheus(&mut s);
+            s
+        };
+        let series = |n: u64| {
+            format!(
+                "# HELP sparkplug_constraint_redrawn_total Tokens drawn again because a constraint did not allow the first one.\n\
+                 # TYPE sparkplug_constraint_redrawn_total counter\nsparkplug_constraint_redrawn_total {n}\n"
+            )
+        };
+        let t = Telemetry::default();
+        assert!(page(&t).contains(&series(0)), "{}", page(&t));
+        t.redrawn(3);
+        t.redrawn(2);
+        assert_eq!(t.redrawn_tokens(), 5);
+        assert!(page(&t).contains(&series(5)), "{}", page(&t));
+        assert_eq!(page(&t).matches("# TYPE sparkplug_constraint_redrawn_total ").count(), 1);
+        let off = Telemetry::new(TelemetryConfig { enabled: false, ..Default::default() });
+        off.redrawn(3);
+        assert!(page(&off).contains(&series(0)));
     }
 
     #[test]
