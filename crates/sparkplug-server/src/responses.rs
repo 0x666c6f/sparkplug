@@ -253,6 +253,10 @@ impl Shape for Responses {
     const ID: &'static str = "resp_";
     const PROMPT: &'static str = "input";
 
+    fn in_its_words(error: ApiError) -> ApiError {
+        renamed(error)
+    }
+
     fn body(&mut self, run: &mut Run) -> Json {
         let choice = &run.choices[0];
         choice.turn.items.iter().for_each(|item| self.begin_item(item));

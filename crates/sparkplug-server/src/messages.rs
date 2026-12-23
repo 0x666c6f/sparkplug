@@ -923,6 +923,10 @@ impl Shape for Messages {
     const PROMPT: &'static str = "messages";
     const KEEP_ALIVE: &'static [u8] = b"event: ping\ndata: {\"type\":\"ping\"}\n\n";
 
+    fn in_its_words(error: ApiError) -> ApiError {
+        renamed(error)
+    }
+
     fn body(&mut self, run: &mut Run) -> Json {
         self.message(run, true)
     }

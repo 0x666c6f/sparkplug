@@ -538,6 +538,11 @@ pub(crate) trait Shape: Send + Sync + 'static {
     /// The answer in one piece.
     fn body(&mut self, run: &mut Run) -> Json;
 
+    /// An error of a request that has begun, in the words of this endpoint: whoever finds it knows those of a chat.
+    fn in_its_words(error: ApiError) -> ApiError {
+        error
+    }
+
     /// What a stream says while its request waits for a slot, or for its prompt to be read.
     const KEEP_ALIVE: &'static [u8] = SSE_KEEP_ALIVE;
 
@@ -1227,9 +1232,9 @@ pub(crate) fn json_response(body: &Json) -> Response {
 async fn blocking<S: Shape>(mut run: Run, mut shape: S) -> Result<Response, ApiError> {
     let mut pieces = vec![];
     loop {
-        let (i, event) = run.next_event().await?;
+        let (i, event) = run.next_event().await.map_err(S::in_its_words)?;
         pieces.clear();
-        if let Step::Ended { last: true } = run.on_event(i, event, &mut pieces)? {
+        if let Step::Ended { last: true } = run.on_event(i, event, &mut pieces).map_err(S::in_its_words)? {
             return Ok(json_response(&shape.body(&mut run)));
         }
     }
@@ -1352,7 +1357,7 @@ async fn deliver<S: Shape>(run: &mut Run, shape: &mut S, out: &mut Outbox, conn:
                 }
                 shape.close(run, &mut frames);
             }
-            Err(e) => shape.fail(run, &e, &mut frames),
+            Err(e) => shape.fail(run, &S::in_its_words(e), &mut frames),
         }
         return hand_over(out, frames, conn).await;
     }

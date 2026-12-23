@@ -409,6 +409,8 @@ All notable changes to this project are documented in this file. The format is b
 - `sdk/openapi.json` describes `/v1/messages` and `/v1/messages/count_tokens`, and all that a 429 can mean.
 - `/v1/responses`: the `response.failed` of a request that found no memory has the code `memory_full`, and that of an answer
   that cannot go on `invalid_value`. Both were `server_error`.
+- An error of an answer that has begun names the field of its endpoint: `text.format` in `/v1/responses`,
+  `output_config.format` in `/v1/messages`.
 
 ## [0.1.0] - 2026-12-22
 

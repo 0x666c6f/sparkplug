@@ -219,6 +219,49 @@ async fn a_request_the_device_has_no_memory_for_is_refused_on_every_endpoint() {
     assert_eq!(next.await.unwrap().0, StatusCode::OK);
 }
 
+/// An answer that cannot go on is an error of the request, which hears of its own fields and not of those of a chat:
+/// once with the status, and once at the end of a stream.
+#[tokio::test]
+async fn an_answer_that_cannot_go_on_is_told_in_the_words_of_the_endpoint() {
+    let rig = scripted(server_config());
+    rig.source.manual();
+    let chat = json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 9});
+    let asks = [
+        (POSTED[0], chat.clone(), "`response_format`"),
+        (POSTED[2], json!({"input": "hi"}), "`text.format`"),
+        ("/v1/messages", chat, "`output_config.format`"),
+    ];
+    let mut i = 0;
+    for (path, ask, own) in asks {
+        for stream in [false, true] {
+            let mut ask = ask.clone();
+            ask["stream"] = stream.into();
+            let mut request = to(path, &body(ask));
+            request.headers_mut().insert("anthropic-version", "2023-06-01".parse().unwrap());
+            let app = rig.app.clone();
+            let asked = tokio::spawn(async move { call(&app, request).await });
+            let feed = rig.source.feed(i).await;
+            i += 1;
+            feed.send(Event::Started { prompt_tokens: 5, cached_tokens: 0, queue_wait: Duration::ZERO }).await.unwrap();
+            feed.send(Event::Tokens { ids: rig.ids(&["Hello"]).into_iter().collect(), logprobs: None }).await.unwrap();
+            let why = "the request's constraint allows no token after the text so far";
+            feed.send(Event::Failed(EngineError::Config(why.into()))).await.unwrap();
+            let (status, _, text) = asked.await.unwrap();
+            assert_eq!(status.as_u16(), if stream { 200 } else { 400 }, "{path}: {text}");
+            let last = if stream { text.trim_end().rsplit_once("data: ").unwrap().1 } else { &text };
+            let last: Value = serde_json::from_str(last).unwrap();
+            let error = if last["type"] == "response.failed" { &last["response"]["error"] } else { &last["error"] };
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains("the answer cannot go on") && message.contains(own), "{path}: {message}");
+            assert!(own == "`response_format`" || !message.contains("response_format"), "{path}: {message}");
+            if path != "/v1/messages" {
+                assert_eq!(error["code"], "invalid_value", "{path}: {last}");
+            }
+        }
+    }
+    assert_eq!((rig.state.metrics().outcome(Outcome::Rejected), rig.state.metrics().outcome(Outcome::Failed)), (6, 0));
+}
+
 /// The rig's tokenizer with two bugs: it panics over a text with `BUG` in it, and over this token in an answer.
 struct Trap(Tekken, TokenId);
 
