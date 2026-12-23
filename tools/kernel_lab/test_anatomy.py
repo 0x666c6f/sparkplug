@@ -2,6 +2,7 @@
 """Tests of anatomy.py. The last class reads the exports in lab.EXPORTS, and skips those not there."""
 import contextlib
 import io
+import json
 import random
 import sys
 import tempfile
@@ -11,10 +12,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import anatomy  # noqa: E402
 import fake_export  # noqa: E402
-import limits  # noqa: E402
 from anatomy import Kind, Played, joins, lane_by_name, parts, span, sweep  # noqa: E402
 from exports import BadExport, Export  # noqa: E402
-from lab import export  # noqa: E402
+from lab import LAB, export  # noqa: E402
 from plan import Build, Shape, Step  # noqa: E402
 
 
@@ -268,13 +268,19 @@ class Names(unittest.TestCase):
                 self.assertEqual(lane_by_name(k), c.lane, (k.name, c.what))
 
     def test_every_kernel_of_the_experts(self):
-        """The plan has none with packed scales (--packed-scales), so a step with these gets its lanes by name."""
-        one = fake_export.play(step := Step(Shape(1, 0, -1)))[0]
-        packed = limits.k08(limits.NANO, 1, packed=True), limits.k08(limits.NANO, 16, fmt=limits.MXFP4_S2), limits.k08(limits.NANO, 17, packed=True)
-        launches = [x for c in step.calls if c.what in ("experts", "router") for x in c.launches] + [x for call in packed for x in call]
-        self.assertTrue({"k_s2_line<1,1,3>", "k_s2_wide<1,1>", "k_expert_reduce"} & {x.kernel for x in launches})
-        for x in launches:
-            self.assertEqual(lane_by_name(one._replace(name=x.kernel)), "side", x.kernel)
+        """The plan has none with packed scales (--packed-scales), so a step with these gets its lanes by name. This looked
+        at the launches of a few calls, `k_expert` not among them, and asked for one of three kernels, which was the
+        reduction. Now it is every kernel in the budget but L2's, which no step of the engine launches."""
+        one = fake_export.play(Step(Shape(1, 0, -1)))[0]
+        sources = json.loads((LAB / "budget.json").read_text())["kernels"]
+        self.assertLessEqual({"k_s2_line<1,1,3>", "k_s2_wide<1,1>"}, set(sources["k08_s2.cu"]))
+        self.assertIn("k_expert<1,1,4>", sources["k06_experts.cu"])
+        for source, kernels in sources.items():
+            if source == "l2_sparse_w2.cu":
+                continue
+            lane = "side" if source.startswith(("k05_", "k06_", "k07_", "k08_")) else "main"
+            for name in kernels:
+                self.assertEqual(lane_by_name(one._replace(name=name)), lane, name)
 
 
 class Recorded(unittest.TestCase):
