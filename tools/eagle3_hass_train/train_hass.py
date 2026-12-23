@@ -329,6 +329,23 @@ if HAS_TORCH:
             metrics[f"E_L_K{k}"] = el
         return total_loss, metrics
 
+    def device_of(name: str) -> torch.device:
+        """The device of a run, or a ValueError if this machine does not have it.
+
+        A run that was asked for on a GPU does not go on on the CPU: there a step of full size takes hours, and a log
+        that says so once is read when the night is over.
+        """
+        try:
+            device = torch.device(name)
+        except (RuntimeError, TypeError) as exc:
+            raise ValueError(f"device {name!r} is none that PyTorch knows: {exc}") from exc
+        if device.type == "cuda":
+            if not torch.cuda.is_available():
+                raise ValueError(f"device {name!r} was asked for, and CUDA is not available here. --device cpu runs on the CPU")
+            if device.index is not None and device.index >= torch.cuda.device_count():
+                raise ValueError(f"device {name!r} was asked for, and this machine has {torch.cuda.device_count()} GPUs")
+        return device
+
     def bf16_autocast(cfg: HassConfig, device: torch.device) -> torch.autocast:
         return torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=cfg.use_bf16_autocast)
 
@@ -495,6 +512,7 @@ if HAS_TORCH:
         cfg.validate()
         # A sweep has NumPy's numbers for settings. In a state they would keep torch.load from reading it.
         cfg = replace(cfg, **{name: value.item() for name, value in vars(cfg).items() if isinstance(value, np.generic)})
+        device = device_of(cfg.device)
         if synthetic_steps < 0:
             raise ValueError(f"synthetic_steps must be 0 or more, not {synthetic_steps}")
         if synthetic_steps == 0 and cfg.arch != "tiny" and (hooks is None or hooks.expert_w1 is None):
@@ -512,10 +530,6 @@ if HAS_TORCH:
             raise ValueError(f"{state_path} is from an unfinished run: resume it, or delete the file to start again")
 
         arch = ARCHS[cfg.arch]()
-        device = torch.device(cfg.device)
-        if device.type == "cuda" and not torch.cuda.is_available():
-            print("[warn] CUDA is not available: this runs on the CPU", file=sys.stderr)
-            device = torch.device("cpu")
         torch.manual_seed(cfg.seed)
         trunk = hooks  # None if it is a random one, which no shards are from
         if hooks is None:
@@ -725,6 +739,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     try:
         cfg.validate()
+        device_of(cfg.device)
     except ValueError as exc:
         ap.error(str(exc))
     if args.synthetic_steps < 0:

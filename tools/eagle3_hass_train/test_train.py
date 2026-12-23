@@ -580,10 +580,35 @@ class TestCommandLine(_WithShards):
         self.assertEqual(self._main(*args, "--resume"), 0)
         self.assertEqual((self.out / FINAL).read_bytes(), whole)
 
-    @unittest.skipIf(HAS_TORCH and torch.cuda.is_available(), "this machine has a GPU")
-    def test_a_run_without_its_gpu_says_so(self) -> None:
-        self.assertEqual(self._main("--device", "cuda", "--synthetic-steps", "1"), 0)
-        self.assertIn("CUDA is not available", self.stderr)
+    def test_a_run_without_its_gpu_is_refused_and_not_moved_to_the_cpu(self) -> None:
+        """It used to go on there with a line on stderr, at a speed that no run of full size survives."""
+        self.shard(8)
+        on_shards = ["--train-dir", str(self.root / "train"), "--k-steps", "2", "--batch-size", "2", "--grad-accum", "1", "--epochs", "1"]
+        with mock.patch("torch.cuda.is_available", return_value=False), mock.patch.object(train_hass, "hass_unroll_step") as step:
+            for args in (["--device", "cuda", "--synthetic-steps", "1"], ["--device", "cuda", *on_shards], ["--device", "cuda:0", "--synthetic-steps", "1"]):
+                with self.subTest(args):
+                    self.assertEqual(self._main(*args), 2)
+                    self.assertRegex(self.stderr, r"device 'cuda(:0)?' was asked for, and CUDA is not available here")
+                    self.assertIn("--device cpu", self.stderr)
+            with self.assertRaisesRegex(ValueError, "CUDA is not available"):
+                self.train(device="cuda")
+            step.assert_not_called()
+        self.assertFalse(self.out.exists())
+        self.assertEqual(self._main("--device", "cpu", "--synthetic-steps", "1"), 0)  # The CPU is there for who names it.
+
+    def test_a_device_that_this_machine_does_not_have_is_refused(self) -> None:
+        with mock.patch("torch.cuda.is_available", return_value=True), mock.patch("torch.cuda.device_count", return_value=1):
+            self.assertEqual(train_hass.device_of("cuda:0"), torch.device("cuda:0"))
+            self.assertEqual(train_hass.device_of("cuda"), torch.device("cuda"))
+            with self.assertRaisesRegex(ValueError, "this machine has 1 GPUs"):
+                train_hass.device_of("cuda:1")
+        self.assertEqual(train_hass.device_of("cpu"), torch.device("cpu"))
+        for name in ("gpu", "", "cuda:x"):
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "none that PyTorch knows"):
+                train_hass.device_of(name)
+        self.assertEqual(self._main("--device", "gpu", "--synthetic-steps", "1"), 2)
+        self.assertIn("none that PyTorch knows", self.stderr)
+        self.assertFalse(self.out.exists())
 
 
 if __name__ == "__main__":

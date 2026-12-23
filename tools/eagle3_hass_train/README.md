@@ -85,6 +85,8 @@ A batch whose loss is not finite is left out, and so is a step whose gradient is
 
 Settings that no run can have, such as `k_steps=6` with five `step_weights`, are refused before anything is read.
 
+A run that names a GPU does not go on without one: `--device cuda`, the default, is an error on a machine without CUDA, before anything is read. `--device cpu` is the run on the CPU.
+
 Quick synthetic smoke check on CPU or GPU (no shards required):
 
 ```bash
