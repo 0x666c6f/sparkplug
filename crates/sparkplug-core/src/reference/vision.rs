@@ -1271,19 +1271,4 @@ mod tests {
             assert!((got_sum - sum).abs() <= 216.0 * 1e-5 && (got_abs - abs_sum).abs() <= 216.0 * 1e-5, "sums {got_sum} and {got_abs}");
         }
     }
-
-    /// Writes the fixture's output for `verify_vision.py` to compare value by value, as the bits of
-    /// each FP32. Does nothing unless `SPARKPLUG_VISION_DUMP_DIR` names a directory.
-    #[test]
-    #[ignore = "writes files for the Python cross-check"]
-    fn dump_for_the_python_check() {
-        let Some(dir) = std::env::var_os("SPARKPLUG_VISION_DUMP_DIR") else { return };
-        let dir = std::path::PathBuf::from(dir);
-        for (tanh, name) in [(true, "rust_encoder_tanh.txt"), (false, "rust_encoder_erf.txt")] {
-            let text: String = fixture_output(tanh).iter().map(|v| format!("{:08x}\n", v.to_bits())).collect();
-            std::fs::write(dir.join(name), text).unwrap();
-        }
-        let erf_table: String = (-700..=700).map(|i| format!("{:016x}\n", erf(f64::from(i) / 100.0).to_bits())).collect();
-        std::fs::write(dir.join("rust_erf.txt"), erf_table).unwrap();
-    }
 }

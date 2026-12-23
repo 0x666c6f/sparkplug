@@ -4,8 +4,8 @@
 //!
 //! The sizes and the token run are exact: they are integer arithmetic and one rounding. The pixels
 //! follow the same steps (white behind transparency, an area resize in FP32, CLIP normalization in
-//! FP32), but the resize is my own implementation of the area rule and has not been compared with
-//! an OpenCV build; `docs/P6_PIXTRAL_VISION_SPEC.md` says what is open.
+//! FP32). The resize is my own implementation of the area rule; it gave OpenCV's values to the bit on
+//! the pictures `docs/P6_PIXTRAL_VISION_SPEC.md` lists, which also says what is open.
 //!
 //! Decoding a file is not done here: the functions take 8-bit RGB or RGBA rows, top to bottom.
 
@@ -623,67 +623,5 @@ mod tests {
         // A transparent picture is a white one.
         let clear = preprocess_rgba(&cfg, &[0; 4 * 28 * 28], 28, 28).unwrap();
         assert_eq!(clear, preprocess_rgb(&cfg, &[255; 3 * 28 * 28], 28, 28).unwrap());
-    }
-
-    /// Writes what `verify_vision.py` compares with Python's own `round`, Pillow's paste and numpy's
-    /// FP32: token counts of many sizes, the composite of every colour and alpha, and two resized
-    /// and normalized pictures. Does nothing unless `SPARKPLUG_VISION_DUMP_DIR` names a directory.
-    #[test]
-    #[ignore = "writes files for the Python cross-check"]
-    fn dump_for_the_python_check() {
-        let Some(dir) = std::env::var_os("SPARKPLUG_VISION_DUMP_DIR") else { return };
-        let dir = std::path::PathBuf::from(dir);
-        let mut out = String::new();
-
-        let mut state = 0x1234_5678_9abc_def0_u64;
-        let mut next = move || {
-            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^ (z >> 31)
-        };
-        let mut sizes: Vec<(usize, usize)> = Vec::new();
-        for w in 1..=120 {
-            for h in [1, 27, 28, 29, 57, 113] {
-                sizes.push((w, h));
-            }
-        }
-        for long in [1539, 1540, 1541, 2047, 2048, 2049, 3079, 3080, 3081, 4620, 6160, 12320] {
-            for short in 1..=260 {
-                sizes.push((long, short));
-                sizes.push((short, long));
-            }
-        }
-        for _ in 0..20_000 {
-            sizes.push((1 + (next() % 9000) as usize, 1 + (next() % 9000) as usize));
-        }
-        for (name, cfg) in [("nano", VisionPreprocessConfig::nemochonk_nano()), ("pixtral12b", VisionPreprocessConfig::pixtral_12b())] {
-            for &(w, h) in &sizes {
-                let c = image_token_counts(&cfg, w, h).unwrap();
-                out.push_str(&format!("{name} {w} {h} {} {} {} {} {}\n", c.width_tokens, c.height_tokens, c.total_tokens, c.resized_width, c.resized_height));
-            }
-        }
-        std::fs::write(dir.join("rust_counts.txt"), &out).unwrap();
-
-        let table: Vec<u8> = (0..=255u8).flat_map(|a| (0..=255u8).flat_map(move |c| [c, 255 - c, c ^ 0x55, a])).collect();
-        let hex: String = composite_rgba_over_white(&table).iter().map(|b| format!("{b:02x}")).collect();
-        std::fs::write(dir.join("rust_composite.txt"), hex).unwrap();
-
-        // Pictures of noise: one grows in both axes, one shrinks in both, one does both.
-        let cfg = VisionPreprocessConfig::nemochonk_nano();
-        let mut out = String::new();
-        for (w, h) in [(45, 30), (1800, 1700), (3000, 20), (56, 28)] {
-            let rgb: Vec<u8> = (0..w * h * 3).map(|_| (next() >> 56) as u8).collect();
-            let c = image_token_counts(&cfg, w, h).unwrap();
-            let resized = resize_area_f32(&rgb, w, h, c.resized_width, c.resized_height);
-            let chw = normalize_clip_chw(&resized, c.resized_width, c.resized_height, cfg.mean, cfg.std);
-            out.push_str(&format!("image {w} {h} {} {}\n", c.resized_width, c.resized_height));
-            out.push_str(&format!("rgb {}\n", rgb.iter().map(|b| format!("{b:02x}")).collect::<String>()));
-            for (name, values) in [("resized", &resized), ("chw", &chw)] {
-                out.push_str(&format!("{name} {}\n", values.iter().map(|v| format!("{:08x}", v.to_bits())).collect::<String>()));
-            }
-        }
-        std::fs::write(dir.join("rust_pixels.txt"), out).unwrap();
     }
 }

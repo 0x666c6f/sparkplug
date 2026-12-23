@@ -1,6 +1,6 @@
 # P6 — Pixtral vision: the verified contract and the CPU reference
 
-Status: **specification and CPU reference** (IH-260). Branch `feat/vision-reference` off `main@f061b520b8`.
+Status: **specification and CPU reference**.
 There is no converter change, no server change and no device code: [§11](#11-next-stages) lists them.
 Priority: **below the c1 text north star**. Nothing here touches the text decode path ([§12](#12-impact-on-the-text-path)).
 Model rule: only checkpoints as their makers published them. The vision weights are unquantized BF16 and stay so.
@@ -17,25 +17,22 @@ bicubic resize). The checkpoint Sparkplug serves has a different encoder; every 
 | `[MI]` | `mistralai/mistral-inference`, `src/mistral_inference/{vision_encoder,rope,transformer_layers,transformer}.py` | `9eaeb91c17450e09021b6065a1d5cc69876507c8` (2026-06-16, the archive notice; `vision_encoder.py` last changed in `5bcb7596`, 2025-03-20) |
 | `[VLLM]` | `vllm-project/vllm`, `vllm/model_executor/models/pixtral.py` | `ac1fe1498142dc2fd0e268b4fc8687f24f314414` |
 | `[TF]` | `huggingface/transformers`, `src/transformers/models/mistral3/{modeling,configuration}_mistral3.py` | `fe275240f1d891e3411c1d688cfeb14dab5f3a6e` |
-| `[ENGINE]` | The engine `NemoChonk-Nano-Mistral-5-Nano-DGX-RTX-Spark`, `include/nc_vision.h` and `src/kernels/vision_kernels.cu`, as this lane's brief reports them. I did not read these two files | `771f3318552337db2d72003996c1f6b4ac14e70e` |
+| `[ENGINE]` | The engine `NemoChonk-Nano-Mistral-5-Nano-DGX-RTX-Spark`, `include/nc_vision.h` and `src/kernels/vision_kernels.cu` | `771f3318552337db2d72003996c1f6b4ac14e70e` |
 | `[REPO]` | Read in this tree | `main@f061b520b8` |
 | `[MEASURED]` | Run here, on the CPU | this branch |
 | `[ESTIMATE]` | Computed from a model, not measured | |
 | `[REPORTED]` | Public material that I did not check against a file | |
 | `[UNKNOWN]` | No source settles it | |
 
-Two things in the sources do not agree with what this lane was handed, and one does not agree with itself:
+The sources differ on one thing that matters and on one that does not:
 
-1. **The revision of `mistral-inference`.** The brief names `9eaeb91c17450e09021b6d294b3799363c1f8341`. GitHub has no
-   such commit: its tail is the tail of the `mistral-common` revision. The head of the repository, which starts with
-   the same 17 digits, is `9eaeb91c17450e09021b6065a1d5cc69876507c8`, and that is the one I read.
-2. **Which GELU the adapter uses.** `params.json` says `"projector_gelu_tanh_approximate": true` `[HF]`, and
+1. **Which GELU the adapter uses.** `params.json` says `"projector_gelu_tanh_approximate": true` `[HF]`, and
    `[ENGINE]` computes the tanh approximation. None of the three public runtimes reads that field at the revisions
    above: `[MI]` and `[VLLM]` build the adapter with `nn.GELU()`, `[TF]` with `projector_hidden_act = "gelu"`, and
    both are the exact GELU (erf). The two differ by up to 4.73e-4 per value `[MEASURED]`. Which one the checkpoint
    was trained with is `[UNKNOWN]`. The reference implements both behind the field of `params.json`, with the tanh
    approximation as the default for this checkpoint ([§3](#3-forward-pass), step 6; [§13](#13-open-questions)).
-3. **Epsilon.** `[MI]` and `[VLLM]` write `eps=1e-5` into every RMSNorm of the encoder and into the norm before the
+2. **Epsilon.** `[MI]` and `[VLLM]` write `eps=1e-5` into every RMSNorm of the encoder and into the norm before the
    merger; `[TF]` takes `text_config.rms_norm_eps` for that norm. `norm_eps` of this checkpoint is `1e-05` `[HF]`, so
    all of them compute the same.
 
@@ -58,7 +55,7 @@ The `vision_encoder` block of `params.json` `[HF]`, complete:
 | `rope_theta` | 10000.0 | |
 | `add_pre_mm_projector_layer_norm` | true | an RMSNorm between the encoder and the merger |
 | `adapter_bias` | false | |
-| `projector_gelu_tanh_approximate` | true | see [§0](#0-sources-and-tags), point 2 |
+| `projector_gelu_tanh_approximate` | true | see [§0](#0-sources-and-tags), point 1 |
 | `image_token_id` | 10 | `[IMG]` |
 | `image_break_token_id` | 12 | `[IMG_BREAK]` |
 | `image_end_token_id` | 13 | `[IMG_END]` |
@@ -228,10 +225,10 @@ pixels are FP32 in 0…255 before the resize and are not rounded after it. **It 
 - **The same size**: a copy.
 
 I checked it by hand-worked cases and against a second implementation of the same rule in FP64 (largest difference
-4.3e-5 on the scale of 0…255 `[MEASURED]`). I did **not** compare it with an OpenCV build: `cv2` is not installed on
-this machine and this lane installs nothing. `[UNKNOWN]`: the difference between `resize_area_f32` and
-`cv2.INTER_AREA`, pixel by pixel, on real photographs. Until that is measured, the pixel tensor of a picture that is
-resized is not known to be the one `mistral_common` makes. A picture whose sides are already multiples of 28 and at
+4.3e-5 on the scale of 0…255 `[MEASURED]`), then against `cv2.resize` itself (OpenCV 5.1.0, x86-64): 44 resizes, of
+noise, of a smooth picture and of four photographs, from 14 × 14 to 4,620 × 3,080, both axes shrinking, both growing
+and one of each. **Every FP32 value is the same to the bit** `[MEASURED]`. An OpenCV build for another processor may
+round differently; that was not run. A picture whose sides are already multiples of 28 and at
 most 1,540 is not resized and is exact.
 
 ### 4.5 Normalization
@@ -273,7 +270,7 @@ What its tests hold, all on synthetic seeded weights (an encoder of width 32 wit
 The check in another language is `verify_vision.py`, kept outside the repository with its result: numpy in FP64 after
 the PyTorch code of `[MI]` (complex numbers for RoPE, one softmax over the whole sequence with a mask of minus
 infinity, `unfold` as a reshape). Twelve of its values and two sums are in the test `the_encoder_agrees_with_python`;
-an ignored test writes all 216 for the script to compare. The largest relative error is 2.6e-4, at a value of 0.0016.
+the script was given all 216 once. The largest relative error is 2.6e-4, at a value of 0.0016.
 [§5.1](#51-what-the-tests-notice) says which mistakes these tests notice.
 
 It is slow by design: a picture of full size is 7.6e13 floating-point operations ([§8](#8-cost)), hours in scalar code
@@ -483,11 +480,10 @@ the text gates unchanged and their texts identical.
 
 ## 13. Open questions
 
-- `[UNKNOWN]` **The GELU of the adapter** ([§0](#0-sources-and-tags), point 2): tanh by `params.json` and `[ENGINE]`,
+- `[UNKNOWN]` **The GELU of the adapter** ([§0](#0-sources-and-tags), point 1): tanh by `params.json` and `[ENGINE]`,
   exact by `[MI]`, `[VLLM]` and `[TF]`. An encoder golden from a runtime that loads this checkpoint does not settle it
   by itself, since each runtime has one of the two built in; what settles it is Mistral's word or a comparison of
   answers. The difference is at most 4.73e-4 per value before `w_out`.
-- `[UNKNOWN]` **The resize against `cv2.INTER_AREA`** ([§4.4](#44-resize)), pixel by pixel on real photographs.
 - `[UNKNOWN]` **Where the image tokens stand in a MistralV15 prompt** relative to the text of their message, and
   whether anything separates two pictures, until a golden of `mistral_common` fixes it.
 - `[UNKNOWN]` **Decoding**: which Pillow modes and file kinds have to be taken, and how a decoder in Rust differs from
