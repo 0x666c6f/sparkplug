@@ -24,7 +24,9 @@ struct SpkGraph {
   cudaGraphExec_t exec;
 };
 
+/* A failure leaves no CUDA error pending: spk_launched would take it for one of the next kernel's. */
 SpkStatus spk_fail(SpkRt* rt, SpkStatus st, const char* fmt, ...) {
+  cudaGetLastError();
   if (rt) {
     va_list ap;
     va_start(ap, fmt);
@@ -45,20 +47,23 @@ static double now_seconds() { return std::chrono::duration<double>(std::chrono::
 /* SPARKPLUG_KERNEL_TRACE=1: every launch is followed by a stream synchronisation and the wall time
  * since the previous launch returned is charged to the kernel's name; the table goes to stderr
  * when the runtime is destroyed. A debugging aid — the run is slower by one sync per kernel and
- * host time between launches is counted with the kernel that follows it. */
-static void trace_launch(SpkRt* rt, const char* what) {
-  wait_for_lanes(rt);
+ * host time between launches is counted with the kernel that follows it. The sync is also where a
+ * kernel's fault comes out, under its own name. */
+static SpkStatus trace_launch(SpkRt* rt, const char* what) {
+  const cudaError_t e = wait_for_lanes(rt);
+  if (e != cudaSuccess) return spk_fail(rt, SPK_E_CUDA, "%s: %s", what, cudaGetErrorString(e));
   const double t = now_seconds();
   int i = 0;
   while (i < rt->trace_n && rt->trace[i].name != what && strcmp(rt->trace[i].name, what) != 0) i++;
   if (i == rt->trace_n) {
-    if (i == (int)(sizeof rt->trace / sizeof rt->trace[0])) return;
+    if (i == (int)(sizeof rt->trace / sizeof rt->trace[0])) return SPK_OK;
     rt->trace[i].name = what;
     rt->trace_n++;
   }
   rt->trace[i].launches++;
   rt->trace[i].seconds += t - rt->trace_last;
   rt->trace_last = t;
+  return SPK_OK;
 }
 
 static void trace_report(SpkRt* rt) {
@@ -80,8 +85,7 @@ static void trace_report(SpkRt* rt) {
 SpkStatus spk_launched(SpkRt* rt, const char* what) {
   cudaError_t e = cudaGetLastError();
   if (e != cudaSuccess) return spk_fail(rt, rt->capturing ? SPK_E_CAPTURE : SPK_E_CUDA, "%s: %s", what, cudaGetErrorString(e));
-  if (rt->tracing && !rt->capturing) trace_launch(rt, what);
-  return SPK_OK;
+  return rt->tracing && !rt->capturing ? trace_launch(rt, what) : SPK_OK;
 }
 
 static int attr(cudaDeviceAttr a) {
@@ -131,6 +135,13 @@ extern "C" SpkStatus spk_rt_probe(SpkDeviceInfo* out) {
   return SPK_OK;
 }
 
+/* Ends a spk_rt_create that failed with `e` and has given back all it had made. */
+static SpkStatus not_created(SpkRt* rt, cudaError_t e) {
+  cudaGetLastError();
+  delete rt;
+  return e == cudaErrorMemoryAllocation ? SPK_E_OOM : SPK_E_CUDA;
+}
+
 extern "C" SpkStatus spk_rt_create(uint32_t flags, SpkRt** out) {
   if (!out) return SPK_E_INVALID;
   *out = nullptr;
@@ -149,10 +160,7 @@ extern "C" SpkStatus spk_rt_create(uint32_t flags, SpkRt** out) {
   if (e != cudaSuccess) cudaGetLastError();
   e = cudaSetDevice(0);
   if (e == cudaSuccess) e = cudaStreamCreateWithFlags(&rt->stream, cudaStreamNonBlocking);
-  if (e != cudaSuccess) {
-    delete rt;
-    return SPK_E_CUDA;
-  }
+  if (e != cudaSuccess) return not_created(rt, e);
   {
     int least = 0, greatest = 0;
     if (cudaDeviceGetStreamPriorityRange(&least, &greatest) == cudaSuccess) rt->side_prio = greatest;
@@ -165,8 +173,7 @@ extern "C" SpkStatus spk_rt_create(uint32_t flags, SpkRt** out) {
       if (rt->ev[i]) cudaEventDestroy(rt->ev[i]);
     if (rt->side) cudaStreamDestroy(rt->side);
     cudaStreamDestroy(rt->stream);
-    delete rt;
-    return SPK_E_CUDA;
+    return not_created(rt, e);
   }
   e = cudaMalloc((void**)&rt->probe_out, 2 * sizeof(unsigned long long));
   if (e == cudaSuccess) {
@@ -207,8 +214,7 @@ extern "C" SpkStatus spk_rt_create(uint32_t flags, SpkRt** out) {
     for (int i = 0; i < SPK_LANE_EVENTS; i++) cudaEventDestroy(rt->ev[i]);
     cudaStreamDestroy(rt->side);
     cudaStreamDestroy(rt->stream);
-    delete rt;
-    return SPK_E_CUDA;
+    return not_created(rt, e);
   }
   const char* trace = getenv("SPARKPLUG_KERNEL_TRACE");
   rt->tracing = trace && trace[0] && trace[0] != '0';
@@ -232,6 +238,7 @@ extern "C" void spk_rt_destroy(SpkRt* rt) {
   for (int i = 0; i < SPK_LANE_EVENTS; i++) cudaEventDestroy(rt->ev[i]);
   cudaStreamDestroy(rt->side);
   cudaStreamDestroy(rt->stream);
+  cudaGetLastError();
   delete rt;
 }
 
@@ -269,6 +276,7 @@ extern "C" SpkStatus spk_rt_register(SpkRt* rt, void* host, uint64_t bytes, uint
 
 extern "C" SpkStatus spk_rt_unregister(SpkRt* rt, void* host) {
   if (!rt || !host) return spk_fail(rt, SPK_E_INVALID, "spk_rt_unregister: null argument");
+  if (rt->capturing) return spk_fail(rt, SPK_E_CAPTURE, "memory unregistered during a graph capture");
   SPK_CUDA(rt, wait_for_lanes(rt));
   SPK_CUDA(rt, cudaHostUnregister(host));
   return SPK_OK;
@@ -324,6 +332,8 @@ extern "C" SpkStatus spk_rt_alloc(SpkRt* rt, uint64_t bytes, uint32_t mem_class,
 extern "C" SpkStatus spk_rt_free(SpkRt* rt, void* dev, uint32_t mem_class) {
   if (!rt) return SPK_E_INVALID;
   if (!dev) return SPK_OK;
+  /* To wait for a stream that is captured ends the capture. */
+  if (rt->capturing) return spk_fail(rt, SPK_E_CAPTURE, "memory freed during a graph capture");
   SPK_CUDA(rt, wait_for_lanes(rt));
   if (mem_class == SPK_MEM_STAGING) {
     SPK_CUDA(rt, cudaFreeHost(dev));
@@ -472,6 +482,7 @@ extern "C" void spk_rt_graph_destroy(SpkRt* rt, SpkGraph* g) {
   if (rt) wait_for_lanes(rt);
   cudaGraphExecDestroy(g->exec);
   cudaGraphDestroy(g->graph);
+  cudaGetLastError();
   delete g;
 }
 

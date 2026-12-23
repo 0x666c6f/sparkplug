@@ -453,7 +453,7 @@ fn malformed_calls_are_rejected_as_the_cpu_definition_rejects_them() {
         (|a| SpkExpertArgs { groups: 0, ..a }, "no Groups record"),
         (|a| SpkExpertArgs { rows: 0, ..a }, "no rows"),
         (|a| SpkExpertArgs { rows: 17, ..a }, "too many rows"),
-        (|a| SpkExpertArgs { top_k: 65, ..a }, "too many routes per row"),
+        (|a| SpkExpertArgs { top_k: 33, ..a }, "too many routes per row"),
         (|a| SpkExpertArgs { out: 0, ..a }, "a reduction without an output"),
         (|a| SpkExpertArgs { latent_norm_weight: 0, ..a }, "a reduction without the norm weight"),
     ];

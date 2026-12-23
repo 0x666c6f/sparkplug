@@ -45,6 +45,8 @@ pub struct LeverSink<'a> {
     levers: Levers,
     /// Calls held back because they may start a fused run.
     pending: Vec<OwnedCall>,
+    /// What went wrong in `free`, which cannot say so: the next launch or flush returns it.
+    failed: Option<BackendError>,
     stats: SinkStats,
 }
 
@@ -56,7 +58,7 @@ impl<'a> LeverSink<'a> {
         levers: Levers,
         emit: impl FnOnce(&mut dyn Backend) -> Result<R, ArchError>,
     ) -> Result<(R, SinkStats), ArchError> {
-        let mut sink = LeverSink { inner, levers, pending: Vec::with_capacity(3), stats: SinkStats::default() };
+        let mut sink = LeverSink { inner, levers, pending: Vec::with_capacity(3), failed: None, stats: SinkStats::default() };
         let out = emit(&mut sink)?;
         sink.flush()?;
         Ok((out, sink.stats))
@@ -80,6 +82,7 @@ impl<'a> LeverSink<'a> {
 
     /// Sends the pending calls unfused.
     fn flush(&mut self) -> Result<(), BackendError> {
+        self.failed.take().map_or(Ok(()), Err)?;
         for c in std::mem::take(&mut self.pending) {
             self.single(&c)?;
         }
@@ -122,6 +125,7 @@ impl Backend for LeverSink<'_> {
         self.inner.alloc(bytes, class)
     }
     fn free(&mut self, buf: Buf) {
+        self.failed = self.flush().err();
         self.inner.free(buf)
     }
     fn adopt(&mut self, region: HostRegion, read_only: bool) -> Result<Dev, BackendError> {
@@ -132,6 +136,7 @@ impl Backend for LeverSink<'_> {
         self.inner.copy(dst, src)
     }
     fn launch(&mut self, call: &KernelCall<'_>) -> Result<(), BackendError> {
+        self.failed.take().map_or(Ok(()), Err)?;
         self.stats.emitted += 1;
         let c = OwnedCall::of(call);
         if self.levers.l4_fusion {
@@ -190,6 +195,7 @@ impl Backend for LeverSink<'_> {
         self.inner.host_ptr(dev, bytes)
     }
     fn release(&mut self, region: HostRegion) -> Result<(), BackendError> {
+        self.flush()?;
         self.inner.release(region)
     }
     fn advise_read_mostly(&mut self, dev: Dev, bytes: u64) -> Result<(), BackendError> {
@@ -211,6 +217,8 @@ impl Backend for LeverSink<'_> {
 
 #[cfg(test)]
 mod tests {
+    use sparkplug_core::weights::TensorFormat;
+
     use super::*;
     use crate::step_graph::launch::Launch;
     use crate::step_graph::reference::RefM2;
@@ -307,6 +315,71 @@ mod tests {
             let (names, stats) = list(levers, emit);
             assert_eq!(names, ["K09", "spk_m2_draft_head_screen", "K13", "spk_m2_mxfp4_w2_sparse"]);
             assert_eq!((stats.draft_screen, stats.sparse_w2), (1, 1));
+        }
+    }
+
+    /// A router call, which a sink with L4 holds back, and its input.
+    fn router(be: &mut RefM2) -> (SpkRouterArgs, Buf) {
+        let mut alloc = |bytes| be.alloc(bytes, MemClass::Scratch).unwrap();
+        let (gate, bias, x, ids, weights) = (alloc(4), alloc(8), alloc(2), alloc(4), alloc(4));
+        let gate = SpkWeight { dev: gate.dev, bytes: 4, stride_bytes: 2, format: TensorFormat::RawBf16 as u32, n: 2, k: 1, ..Default::default() };
+        (SpkRouterArgs { gate, bias: bias.dev, x: x.dev, ids: ids.dev, weights: weights.dev, top_k: 1, rows: 1, ..Default::default() }, x)
+    }
+
+    /// A launch that is held back comes before whatever the program does next: also before its memory goes.
+    #[test]
+    fn a_held_launch_comes_before_everything_else() {
+        type Op = fn(&mut LeverSink, Buf) -> Result<(), BackendError>;
+        let ops: [(&str, Op); 14] = [
+            ("free", |s, x| {
+                s.free(x);
+                Ok(())
+            }),
+            ("release", |s, x| s.release(HostRegion { addr: x.dev, bytes: x.bytes })),
+            ("copy", |s, x| s.copy(x.all(), x.all())),
+            ("write", |s, x| s.write(x.dev, &[0; 2])),
+            ("read", |s, x| s.read(x.dev, &mut [0; 2])),
+            ("sync", |s, _| s.sync()),
+            ("fork", |s, _| s.fork()),
+            ("lane", |s, _| s.lane(true)),
+            ("join", |s, _| s.join()),
+            ("begin_graph", |s, _| s.begin_graph()),
+            ("run_graph", |s, _| s.run_graph(GraphId(0))),
+            ("stream_read", |s, x| s.stream_read(x.dev, 2).map(drop)),
+            ("stream_copy", |s, x| s.stream_copy(x.dev, x.dev, 2).map(drop)),
+            ("crc32c", |s, x| s.crc32c(x.dev, 2).map(drop)),
+        ];
+        for (what, op) in ops {
+            let mut be = RefM2::new();
+            be.begin_graph().unwrap();
+            be.end_graph().unwrap();
+            let (call, x) = router(&mut be);
+            let mut sink = LeverSink { inner: &mut be, levers: Levers::ALL, pending: vec![], failed: None, stats: SinkStats::default() };
+            sink.launch(&KernelCall::RouterTopk(&call)).unwrap();
+            assert_eq!((sink.pending.len(), sink.stats.launched), (1, 0), "{what}");
+            op(&mut sink, x).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!((sink.pending.len(), sink.stats.launched, sink.failed.as_ref()), (0, 1, None), "{what}");
+            assert_eq!(be.family_counts()["K05"], 1, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_held_launch_that_fails_in_free_is_reported() {
+        for launches_again in [false, true] {
+            let mut be = RefM2::new();
+            let (call, x) = router(&mut be);
+            let bad = SpkRouterArgs { x: 0x10, ..call };
+            let r = LeverSink::with(&mut be, Levers::ALL, |sink| {
+                sink.launch(&KernelCall::RouterTopk(&bad))?;
+                sink.free(x);
+                if launches_again {
+                    // One that would not be held back.
+                    sink.launch(&KernelCall::ResidNorm(&SpkResidNormArgs::default()))?;
+                }
+                Ok(())
+            });
+            assert!(matches!(r, Err(ArchError::Backend(BackendError::Invalid(why))) if why.contains("0x10")), "{launches_again}");
+            assert_eq!(be.executed(), 1);
         }
     }
 

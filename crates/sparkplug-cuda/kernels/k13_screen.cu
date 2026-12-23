@@ -160,13 +160,17 @@ __global__ void __launch_bounds__(kScreenThreads, 2) k_head_screen(HScreenP p) {
    * uint4 per half; in each byte, bit pairs 0 and 1 are row j's, 2 and 3 row j + 8's. */
   const uint4* cw = p.codes + (uint64_t)tile * p.groups * 16u + j;
   const uint4* pw = (const uint4*)(p.params + (uint64_t)tile * p.groups * 16u) + j;
+  /* The second half of a line of parameters, lanes 4 … 7, is the next group's: with an odd number of
+   * groups a tile's last line has none, and behind the last tile that is past the tensor. A thread
+   * loads its words of the line at group g where g < par_end. */
+  const uint32_t par_end = live && (j >> 2) < p.groups ? p.groups - (j >> 2) : 0u;
   /* The first weights before the wait for x: no kernel writes them. */
   const uint64_t l2_policy = spk_l2_policy<SPK_L2HINT_K13>();
   uint4 n0 = make_uint4(0u, 0u, 0u, 0u), n1 = n0, np = n0;
   if (live) {
     n0 = spk_ld_weight_early<SPK_L2HINT_K13>(cw, l2_policy);
     n1 = spk_ld_weight_early<SPK_L2HINT_K13>(cw + 8, l2_policy);
-    np = spk_ld_weight_early<SPK_L2HINT_K13>(pw, l2_policy);
+    if (par_end > 0u) np = spk_ld_weight_early<SPK_L2HINT_K13>(pw, l2_policy);
   }
   spk_pdl_wait();
   if (blockIdx.x == 0u) open_call(p, tid);
@@ -188,7 +192,7 @@ __global__ void __launch_bounds__(kScreenThreads, 2) k_head_screen(HScreenP p) {
       const uint4 c0 = n0, c1 = n1;
       if ((g & 1u) == 0u) {
         turn_params(par, np, lane);
-        if (live && g + 2u < p.groups) np = K13_LDW(pw + (g + 2u) * 4u);
+        if (g + 2u < par_end) np = K13_LDW(pw + (g + 2u) * 4u);
       }
       if (live && g + 1u < p.groups) {
         n0 = K13_LDW(cw + (g + 1u) * 16u);
@@ -301,12 +305,12 @@ __global__ void __launch_bounds__(W * 32, 1) k_head_screen_rows(HScreenP p) {
 #pragma unroll
     for (int t = 0; t < T; t++) dst[t] = request(cw[t] + (uint64_t)h * 8u, early);
   };
-  /* Group g's parameters; by the line, those of g (even) and g + 1. */
+  /* Group g's parameters; by the line, those of g (even) and, if the head has it, g + 1. */
   auto request_params = [&](uint32_t g, bool early = false) {
 #pragma unroll
     for (int t = 0; t < T; t++) {
       if constexpr (kLines) {
-        nl[t] = request((const uint4*)(pw[t] + (uint64_t)g * 16u) + j, early);
+        if (g + (j >> 2) < p.groups) nl[t] = request((const uint4*)(pw[t] + (uint64_t)g * 16u) + j, early);
       } else {
         np[t][0] = __ldg(pw[t] + (uint64_t)g * 16u + j);
         np[t][1] = __ldg(pw[t] + (uint64_t)g * 16u + j + 8u);
@@ -720,9 +724,9 @@ SpkStatus spk_head_q2_screen(SpkRt* rt, const SpkHeadArgs* a) {
                 (uint32_t)SPK_M2_SCREEN_CAP);
     SPK_REQUIRE(rt, a->margin >= 0.0f && isfinite(a->margin), "K13 screen: margin %g", (double)a->margin);
   }
-  if (!aligned(a->head.dev, 16) || !aligned(a->q2_codes.dev, 16) || !aligned(a->q2_params.dev, 4) || !aligned(a->x, 4) || !aligned(a->approx, 4) ||
+  if (!aligned(a->head.dev, 16) || !aligned(a->q2_codes.dev, 16) || !aligned(a->q2_params.dev, 16) || !aligned(a->x, 4) || !aligned(a->approx, 4) ||
       !aligned(a->cand_ids, 4) || !aligned(a->cand_logits, 4))
-    return spk_fail(rt, SPK_E_UNSUPPORTED, "K13 screen: the head and Q2 codes must be 16-byte aligned, every other buffer 4-byte aligned");
+    return spk_fail(rt, SPK_E_UNSUPPORTED, "K13 screen: the head and the Q2 tensors must be 16-byte aligned, every other buffer 4-byte aligned");
 
   Scratch* sc = (Scratch*)rt->screen_scratch;
   HScreenP sp = {};

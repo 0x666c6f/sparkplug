@@ -7,11 +7,14 @@
  *
  * Rules of use:
  *  - The number in a name is the bytes a thread loads, and the address must be a multiple of it.
- *  - Weights, which no kernel writes, are loaded with `.nc`. The PTX memory model does not cover such
- *    loads, and ptxas moves them behind spk_pdl_wait() where it finds both in one basic block. What
- *    has to stay on its side of the wait is therefore a volatile ld.global: weights that a kernel
- *    wants on their way before it (*_early), and state that a kernel of the step wrote, after it
- *    (spk_ld_gather16). Activations keep the loads they have, after the wait.
+ *  - Weights, which no kernel writes, are loaded with `.nc`, by an asm that is not volatile. The PTX
+ *    memory model does not cover such a load: ptxas moves it over spk_pdl_wait(), mostly behind it,
+ *    but in front of it beside a load whose value is used there, and of two loads of one address, one
+ *    on each side of the wait, nvcc keeps the first. For what a kernel of the step writes
+ *    (activations, KV rows, the control block) either is a stale read: no such helper may load it.
+ *  - What has to stay on its side of the wait is a volatile ld.global: weights that a kernel wants on
+ *    their way before it (*_early), and state that a kernel of the step wrote, after it
+ *    (spk_ld_gather16, spk_ld_keep16_ordered). Activations keep the loads they have, after the wait.
  *  - A policy is a uniform 64-bit register: a kernel makes it once, before spk_pdl_wait(), and
  *    passes it to every load that takes one. */
 #pragma once
@@ -113,7 +116,8 @@ __device__ __forceinline__ uint4 spk_ld_block16_early(const void* ptr) {
   return v;
 }
 
-/* 16 bytes L2 should keep (policy from spk_l2_policy_evict_last). Experimental, see above. */
+/* 16 bytes of weights L2 should keep (policy from spk_l2_policy_evict_last). Experimental, see above.
+ * Weights only: it is `.nc`, so never activations or other state, on either side of spk_pdl_wait(). */
 __device__ __forceinline__ uint4 spk_ld_keep16(const void* ptr, uint64_t policy) {
   uint4 v;
   asm("ld.global.nc.L1::no_allocate.L2::cache_hint.L2::256B.v4.u32 {%0, %1, %2, %3}, [%4], %5;"
@@ -121,3 +125,9 @@ __device__ __forceinline__ uint4 spk_ld_keep16(const void* ptr, uint64_t policy)
       : "l"(ptr), "l"(policy));
   return v;
 }
+
+/* The same hint for what a kernel of the step wrote (activations, KV rows), loaded behind
+ * spk_pdl_wait(). Which lines L2 keeps is in the policy, so the statement is that of the evict-first
+ * stream: volatile and without `.nc`, it stays on its side of the wait, also beside a load of the same
+ * address on the other side. What this thread itself stored takes a plain load. */
+__device__ __forceinline__ uint4 spk_ld_keep16_ordered(const void* ptr, uint64_t policy) { return spk_ld_stream16_early(ptr, policy); }
