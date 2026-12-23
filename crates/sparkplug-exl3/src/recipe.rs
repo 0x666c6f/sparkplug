@@ -250,11 +250,16 @@ fn trellis_rel_mse(half_bits: u32) -> Result<f64, Exl3Error> {
         .ok_or_else(|| Exl3Error::Spec(format!("no measured SQNR for {half_bits} half-bits")))
 }
 
+/// Bytes of the record of a routed expert with `W1` at `w1` and `W2` at `w2` half-bits.
+fn trellis_record_bytes(w1: u32, w2: u32) -> Result<u64, Exl3Error> {
+    Ok(TrellisExpert::split_record_size(EXPERT, &TrellisSpec::recipe(w1)?, &TrellisSpec::recipe(w2)?))
+}
+
 impl RateOption {
     /// A trellis record with `W1` at `w1` and `W2` at `w2` half-bits, at the SQNR of [`TRELLIS_SQNR_DB`].
     /// The two matrices have the same number of weights, so the error of the record is the mean of theirs.
     pub fn trellis(w1: u32, w2: u32) -> Result<Self, Exl3Error> {
-        let record_bytes = TrellisExpert::split_record_size(EXPERT, &TrellisSpec::recipe(w1)?, &TrellisSpec::recipe(w2)?);
+        let record_bytes = trellis_record_bytes(w1, w2)?;
         let rel_mse = (trellis_rel_mse(w1)? + trellis_rel_mse(w2)?) / 2.0;
         let name = if w1 == w2 {
             format!("trellis {:.1}", w1 as f64 / 2.0)
@@ -483,6 +488,11 @@ impl RecipeProblem {
         // Up to 2^53 bytes in all: FP64 adds up the records of an artifact without an error then.
         if self.ladder.iter().any(|o| o.record_bytes == 0 || o.record_bytes > (1 << 53) / EXPERT_COUNT) {
             return Err(Exl3Error::Budget("an option has no bytes or more than an artifact can hold".into()));
+        }
+        // The rates of an option are what a tensor is written from ([`Recipe::block_specs`]) and its bytes what the budget
+        // pays: an option with the bytes of other rates is a recipe solved for one artifact and stored as another.
+        if let Some(o) = self.ladder.iter().find(|o| o.half_bits.is_some_and(|(w1, w2)| trellis_record_bytes(w1, w2) != Ok(o.record_bytes))) {
+            return Err(Exl3Error::Budget(format!("{}: a record of {} bytes is not the record of its rates, {:?}", o.name, o.record_bytes, o.half_bits)));
         }
         if self.ladder.iter().any(|o| !(o.rel_mse.is_finite() && o.rel_mse >= 0.0)) {
             return Err(Exl3Error::Budget("an option has an error that is not a finite non-negative number".into()));
@@ -923,6 +933,44 @@ mod tests {
             assert_eq!(problem.solve(1e18).map(|s| s.artifact_bytes).ok(), valid.then(|| artifact_bytes(record_bytes)), "{record_bytes} bytes");
             assert_eq!(problem.solve_artifact(u64::MAX).is_ok(), valid, "{record_bytes} bytes");
         }
+    }
+
+    /// The solver counted the bytes of an option and the tensor was written from its rates: with a record of 2.5 bits
+    /// entered as one of 100 bytes, an artifact "of 6.43 GB" had tensors of 35.46 GB, and `solve_artifact` returned `Ok`.
+    #[test]
+    fn an_option_with_the_bytes_of_other_rates_is_refused() {
+        let ladder = hybrid_ladder(7, 10).unwrap();
+        let budget = artifact_bytes(ladder[3].record_bytes);
+        let solved = RecipeProblem::new(ladder.clone()).solve_artifact(budget).unwrap();
+        // What the directories of the solved recipe hold is what it was solved for.
+        let stored: u64 = (0..MOE_BLOCKS.len())
+            .map(|b| {
+                solved.recipe.block_specs(b, 16, Codebook::Inst3).unwrap().iter().map(|(w1, w2)| TrellisExpert::split_record_size(EXPERT, w1, w2)).sum::<u64>()
+            })
+            .sum();
+        assert_eq!((solved.artifact_bytes, artifact_bytes(0) + stored), (budget, budget));
+        type Mutation = fn(&mut RateOption);
+        let mutations: [Mutation; 5] = [
+            |o| o.record_bytes = 100,
+            |o| o.record_bytes += 128,
+            |o| o.half_bits = Some((4, 4)),
+            |o| o.half_bits = Some((5, 17)),
+            |o| o.half_bits = Some((0, u32::MAX)),
+        ];
+        for (i, mutate) in mutations.into_iter().enumerate() {
+            let mut bad = ladder.clone();
+            mutate(&mut bad[3]);
+            let problem = RecipeProblem::new(bad);
+            for solved in [problem.solve_artifact(budget), problem.solve(expert_mb_at(8.0))] {
+                let solved = solved.map(|s| s.artifact_bytes);
+                assert!(matches!(&solved, Err(Exl3Error::Budget(m)) if m.starts_with("trellis 2.5: a record of")), "mutation {i}: {solved:?}");
+            }
+        }
+        // The two rates of a record cost the same in either order, and rates without a measured SQNR are rates.
+        let mut other = ladder.clone();
+        other[0].half_bits = Some((4, 3));
+        other[3] = RateOption { half_bits: Some((9, 2)), record_bytes: trellis_record_bytes(9, 2).unwrap(), ..other[3].clone() };
+        assert!(RecipeProblem::new(other).solve_artifact(budget).is_ok());
     }
 
     /// With an option that has no error the bound is zero, and rounding left it a hair below: its logarithm is a NaN.
