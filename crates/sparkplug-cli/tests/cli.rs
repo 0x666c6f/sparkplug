@@ -401,6 +401,19 @@ fn run_reads_the_prompt_from_stdin() {
     assert_eq!(from_stdin["token_ids"], from_flag["token_ids"]);
 }
 
+/// Without telemetry nothing is recorded: the flight record was a first line, a last one, and nothing in between.
+#[test]
+fn a_flight_record_needs_the_telemetry() {
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("t.jsonl");
+    for command in [&["serve", "/nonexistent.splug"][..], &["run", "/nonexistent.splug", "-p", "x"], &["bench", "/nonexistent.splug", "--suite", "decode"]] {
+        let o = run(&[command, &["--trace-out", s(&trace), "--no-telemetry"]].concat());
+        let says = "the argument '--trace-out <FILE.jsonl>' cannot be used with '--no-telemetry'";
+        assert!(code(&o) == 2 && stderr(&o).contains(says), "{command:?}, exit {}: {}", code(&o), stderr(&o));
+        assert!(!trace.exists());
+    }
+}
+
 /// As for `serve`: there is no artifact here, which is what would be said next.
 #[test]
 fn run_refuses_what_could_not_work_before_it_reads_the_artifact() {
