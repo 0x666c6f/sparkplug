@@ -529,6 +529,28 @@ mod mock_adapters {
         }
     }
 
+    /// A close that may not wait, of a rank whose last message the adapter has completed: with direct posting
+    /// nobody had asked the adapter yet. The close asked, was told, and then looked at its clock alone.
+    #[test]
+    fn a_close_without_time_counts_what_the_adapter_has_completed() {
+        let net = Net::new(Delivery::Immediate);
+        let [a, b] = pair(&net, &[4], Delivery::Immediate, |_| ());
+        std::thread::scope(|scope| {
+            // The peer says goodbye, keeps its window and waits for this rank.
+            let other = scope.spawn(|| b.close(WAIT));
+            let start = Instant::now();
+            while !matches!(a.get(1, 0, 1, &mut [0.0], Duration::ZERO), Err(TpError::Unavailable(_))) {
+                assert!(start.elapsed() < WAIT, "the goodbye of the peer did not arrive");
+                std::thread::yield_now();
+            }
+            // It lands inside the post, and its completion lies with the adapter.
+            a.put(1, 0, 1, &[3.0; 4]).unwrap();
+            assert_eq!(a.close(Duration::ZERO), Ok(()));
+            other.join().unwrap().unwrap();
+        });
+        net.check().unwrap();
+    }
+
     /// The peer has read all it wants and says goodbye while a message to it has not left yet. It keeps
     /// its window until this rank is done, so the goodbye is no reason to give the message up.
     #[test]
