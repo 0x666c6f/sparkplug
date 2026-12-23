@@ -572,10 +572,13 @@ class Sampler(threading.Thread):
         while not self.over.wait(self.every):
             try:
                 status, health = self.server.call("GET", "/healthz", timeout=30)
-                if status != 200:
-                    self.problems.append(f"/healthz: {status} {health}")
+                # The status alone is not enough: whoever else has the port may have a 200 as well.
+                if status != 200 or not isinstance(health, dict) or health.get("status") != "ready":
+                    self.problems.append(f"/healthz: {status} {str(health)[:200]}")
                 self.take()
-            except (OSError, http.client.HTTPException, ValueError, Stop) as e:
+            # RecursionError: brackets that go deeper than the parser follows them. An error that is not caught here ends
+            # the thread without a word, and the soak judges the samples that it has up to there.
+            except (OSError, http.client.HTTPException, ValueError, RecursionError, Stop) as e:
                 if self.server.alive() and not self.over.is_set():
                     self.problems.append(f"/healthz or /metrics: {e!r}")
 

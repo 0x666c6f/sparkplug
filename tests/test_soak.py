@@ -465,6 +465,43 @@ class Surroundings(Case):
         for line in lines:
             self.assertEqual(set(line), {"t", 'sparkplug_process_memory_bytes{kind="committed"}'})
 
+    def test_a_200_is_no_health_without_the_word_of_a_server_that_is_ready(self):
+        # Whoever else has the port may have a 200 as well, and a server that drains should not have one.
+        said = [{"status": "ready", "state": "Busy", "queue_depth": 3}]
+        _, api = self.server(lambda r: (200, "sparkplug_queue_depth 3\n") if r.path == "/metrics" else (200, said[0]))
+        api.started, api.alive = time.monotonic(), lambda: True
+        sampler = self.sampler(api)
+        until(lambda: len(sampler.samples) > 3)
+        self.assertEqual(sampler.problems, [])
+        for other, told in (
+            ({"status": "draining"}, "/healthz: 200 {'status': 'draining'}"),
+            ({"state": "ready"}, "/healthz: 200 {'state': 'ready'}"),
+            (["ready"], "/healthz: 200 ['ready']"),
+            ("ready", "/healthz: 200 ready"),
+            ("", "/healthz: 200 "),
+            ("<html>" + "It works! " * 100, "/healthz: 200 <html>" + ("It works! " * 100)[:194]),
+        ):
+            del sampler.problems[:]
+            said[0] = other
+            until(lambda: len(sampler.problems) > 1)
+            self.assertEqual(sampler.problems[-1], told)
+
+    def test_the_samples_go_on_after_an_answer_that_no_parser_follows(self):
+        # Brackets a hundred thousand deep. An error that the thread does not expect ends it without a word, and the soak
+        # judges what it has up to there.
+        deep = [True]
+        _, api = self.server(lambda r: (200, "sparkplug_queue_depth 3\n") if r.path == "/metrics" else (200, "[" * 100_000 if deep[0] else {"status": "ready"}))
+        api.started, api.alive = time.monotonic(), lambda: True
+        died = []
+        with mock.patch.object(threading, "excepthook", lambda given: died.append(given.exc_type.__name__)):
+            sampler = self.sampler(api)
+            until(lambda: sampler.problems or died)
+            self.assertEqual(died, [], "the thread that takes the samples")
+            self.assertRegex(sampler.problems[0], r"^/healthz or /metrics: RecursionError\(")
+            deep[0], taken = False, len(sampler.samples)
+            until(lambda: len(sampler.samples) > taken + 2)
+            self.assertTrue(sampler.is_alive())
+
     def test_the_samples_of_a_server_that_is_gone(self):
         there, api = self.server(lambda _: (200, "sparkplug_queue_depth 3\n"))
         lives, asked = [True], []
