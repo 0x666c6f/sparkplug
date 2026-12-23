@@ -26,7 +26,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from support import DEPLOY, PATIENCE, SERVE, SYSTEMD, TESTS, Mock, constant, flags, heed_signals, load, own_directory, program, read, rust, series, until
+from support import DEPLOY, PATIENCE, SERVE, SYSTEMD, TESTS, Mock, constant, flags, heed_signals, load, own_directory, program, read, rust, series, taken_by_another_thread, until
 
 SCRIPT = DEPLOY / "soak/soak.py"
 soak = load(SCRIPT, "soak")
@@ -702,22 +702,6 @@ class Whole:
                 os.kill(pid, signal.SIGKILL)
         until(lambda: not self.running(), what="the end of what a soak has left behind")
         self.temporary.cleanup()
-
-
-def taken_by_another_thread(go):
-    """Code for a script: once the file `go` is there, it gets a SIGTERM that wakes nobody. Python looks for a signal between
-    two of its steps, so one that comes in the moment before it goes to sleep is taken, and the sleep goes on. Nobody can aim
-    at that moment. Here another thread takes the signal, and for the one that waits it is the same: nothing interrupts it."""
-    return f"""
-import os, signal, threading, time
-
-def late():
-    while not os.path.exists({str(go)!r}):
-        time.sleep(0.02)
-    signal.raise_signal(signal.SIGTERM)
-
-threading.Thread(target=late, daemon=True).start()
-"""
 
 
 def left_by_another(whole):

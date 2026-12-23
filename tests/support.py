@@ -63,6 +63,22 @@ def heed_signals():
     return lambda: [signal.signal(each, signal.SIG_IGN) for each in ignored]
 
 
+def taken_by_another_thread(go):
+    """Code for a script: once the file `go` is there, it gets a SIGTERM that wakes nobody. Python looks for a signal between
+    two of its steps, so one that comes in the moment before it goes to sleep is taken, and the sleep goes on. Nobody can aim
+    at that moment. Here another thread takes the signal, and for the one that waits it is the same: nothing interrupts it."""
+    return f"""
+import os, signal, threading, time
+
+def late():
+    while not os.path.exists({str(go)!r}):
+        time.sleep(0.02)
+    signal.raise_signal(signal.SIGTERM)
+
+threading.Thread(target=late, daemon=True).start()
+"""
+
+
 # ---- the Rust source ---------------------------------------------------------------------------
 
 

@@ -43,10 +43,58 @@ RestrictNamespaces RestrictSUIDSGID RestrictRealtime LockPersonality SystemCallA
 FINAL_NORM = "0x0002"
 
 
-def run(*command, **more):
-    """A command that asks nothing, and what it says. Nothing that systemd does with the unit takes as long as the limit."""
-    more.setdefault("timeout", 2 * (seconds("TimeoutStartSec") + seconds("TimeoutStopSec")))
-    return subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", errors="replace", **more)
+PIECE = 0.5  # seconds of a wait at a time, see `run`
+
+
+def run(*command, check=False, timeout=None, **more):
+    """A command that asks nothing, and what it says. Nothing that systemd does with the unit takes as long as the limit.
+
+    It is waited for in pieces. Python looks for a signal between two of its steps: one that comes in the moment before it
+    goes to sleep is taken and wakes nobody, and systemd-run says nothing for as long as a server starts. And the signal
+    raises where Python happens to be. In Popen.wait that can be behind the line that takes the lock of the Popen and before
+    the `try` that gives it back: subprocess.run waits for that lock then, which nobody gives back. So what is left of the
+    command is put away without it (`put_away`)."""
+    limit = timeout or 2 * (seconds("TimeoutStartSec") + seconds("TimeoutStopSec"))
+    pipes = {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
+    child = subprocess.Popen(command, encoding="utf-8", errors="replace", **pipes, **more)
+    until = time.monotonic() + limit
+    try:
+        while True:
+            try:
+                # What it has said so far is kept from one piece to the next.
+                said = child.communicate(timeout=max(0, min(PIECE, until - time.monotonic())))
+                break
+            except subprocess.TimeoutExpired:
+                if time.monotonic() >= until:
+                    raise subprocess.TimeoutExpired(command, limit) from None
+    except BaseException:
+        put_away(child)
+        raise
+    done = subprocess.CompletedProcess(command, child.returncode, *said)
+    if check:
+        done.check_returncode()
+    return done
+
+
+def put_away(child):
+    """Kills a command that nobody waits for any more, and sees it go."""
+    child.kill()
+    until = time.monotonic() + 10
+    while not over(child) and time.monotonic() < until:
+        time.sleep(0.01)
+    for pipe in (child.stdout, child.stderr):
+        pipe.close()
+
+
+def over(child):
+    """Whether a process has ended. Where a signal has left the lock of its Popen taken, poll() knows nothing from then on,
+    and the system is asked instead."""
+    if child.poll() is not None:
+        return True
+    try:
+        return os.waitpid(child.pid, os.WNOHANG)[0] == child.pid
+    except ChildProcessError:  # somebody else has asked for its exit code
+        return True
 
 
 def says(key):
