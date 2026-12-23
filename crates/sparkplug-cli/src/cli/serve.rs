@@ -50,7 +50,7 @@ pub struct ServeArgs {
     #[arg(long, env = "SPARKPLUG_MAX_CONCURRENCY", default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..=16))]
     pub max_concurrency: u32,
     /// State slots; default = --max-concurrency.
-    #[arg(long, env = "SPARKPLUG_SLOTS")]
+    #[arg(long, env = "SPARKPLUG_SLOTS", value_parser = clap::value_parser!(u32).range(1..))]
     pub slots: Option<u32>,
     #[arg(long, env = "SPARKPLUG_CHECKPOINT_BUDGET", default_value = "4GiB", value_parser = parse_size)]
     pub checkpoint_budget: u64,

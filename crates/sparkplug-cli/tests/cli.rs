@@ -131,6 +131,7 @@ fn serve_refuses_what_could_not_work_before_it_reads_the_artifact() {
         ("SPARKPLUG_DEFAULT_MIN_P", "1", "--default-min-p"),
         ("SPARKPLUG_MAX_BODY_BYTES", "32", "--max-body-bytes"),
         ("SPARKPLUG_HOST", "", "--host"),
+        ("SPARKPLUG_SLOTS", "0", "--slots"),
         ("SPARKPLUG_QUEUE_CAPACITY", "0", "--queue-capacity"),
         ("SPARKPLUG_QUEUE_CAPACITY", "18446744073709551615", "--queue-capacity"),
         ("SPARKPLUG_MAX_CONTEXT", "10", "--max-context"),

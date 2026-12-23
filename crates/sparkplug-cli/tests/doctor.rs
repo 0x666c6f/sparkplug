@@ -143,6 +143,7 @@ fn doctor_ends_with_the_exit_code_of_serve() {
     assert_eq!(std::fs::read_to_string(&not_ours).unwrap(), answers);
     let ranges = [
         ["--max-concurrency", "17"],
+        ["--slots", "0"],
         ["--max-context", "10"],
         ["--max-prefill-rows", "0"],
         ["--max-prefill-rows", "8193"],
