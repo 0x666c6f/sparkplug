@@ -370,9 +370,8 @@ The step graph (items 3, 3a, 3b) is untouched. What it will capture is what `emi
   HTTP arrives later); mapping the request's fields onto `chat::Conversation` is its job (§7).
 - Tools: tool rendering and the rest of the golden corpus are M3 item 2.
 - Known limits of what was built:
-  - only a request that speculates writes the MTP block's KV rows. A prefix that a K = 0 request wrote
-    and a speculating request restores from the prefix cache has none: the drafter attends over
-    whatever those rows hold. Draft quality only — verification decides the tokens (X-11);
+  - only a request that speculates writes the MTP block's KV rows. So a speculating request reuses nothing
+    that only K = 0 requests have written: it computes that part of its prompt again;
   - the tiny fixture cannot say anything about acceptance rates;
   - `read_logits` checks every logit it hands to the host sampler for finiteness on the host.
 
