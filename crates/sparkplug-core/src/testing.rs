@@ -820,6 +820,145 @@ impl<P: StatePool> StatePool for SharedPool<P> {
     }
 }
 
+/// Which page a position's rows lie in, for a [`PageTabledPool`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageOrder {
+    /// Page `i` of a slot is page `i` of its arena: every row lies where it lies without a table.
+    InOrder,
+    /// The pages of a slot's arena in an order that this seed fixes, the same for every slot.
+    Shuffled(u64),
+}
+
+impl PageOrder {
+    /// The table of a slot of `pages` pages: entry `i` is the page of the arena that holds page `i`.
+    pub fn table(self, pages: u32) -> Vec<u32> {
+        let mut table: Vec<u32> = (0..pages).collect();
+        if let PageOrder::Shuffled(seed) = self {
+            // Fisher-Yates over SplitMix64: any seed gives a permutation, and the same one every time.
+            let mut state = seed;
+            let mut next = || {
+                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let z = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            };
+            for i in (1..table.len()).rev() {
+                table.swap(i, (next() % (i as u64 + 1)) as usize);
+            }
+        }
+        table
+    }
+}
+
+/// A pool whose slots tell the kernels to find their rows through a page table (ADR-017, stage 1). The slots,
+/// their arenas and everything the pool does are the inner pool's: only the slot record differs, by the one
+/// table that all slots share. No engine is given this pool outside a test or a measurement.
+///
+/// [`PageOrder::InOrder`] changes no address, so everything that works on the inner pool works on this one.
+/// With [`PageOrder::Shuffled`] the kernels write a position's rows where the table says, and what reads or
+/// copies rows by position on the host does not know: a fork, the RAM tier, the SSD cache, the shadow backend
+/// and memory on demand are not for such a pool.
+pub struct PageTabledPool {
+    inner: Box<dyn StatePool>,
+    table: Buf,
+    entries: Vec<u32>,
+    /// A request's slot record names the table only if this file exists when the request is admitted.
+    only_while: Option<std::path::PathBuf>,
+}
+
+impl PageTabledPool {
+    /// `capacity_tokens` is the inner pool's: the table gets an entry for each of its pages.
+    pub fn new(inner: Box<dyn StatePool>, capacity_tokens: u64, order: PageOrder, backend: &mut dyn Backend) -> Result<Self, BackendError> {
+        let pages = u32::try_from(capacity_tokens.div_ceil(1 << SPK_KV_PAGE_SHIFT))
+            .map_err(|_| BackendError::Invalid("a slot of more pages than a table names".into()))?;
+        let entries = order.table(pages);
+        let table = backend.alloc((entries.len().max(1) * 4) as u64, MemClass::Control)?;
+        backend.write(table.dev, &entries.iter().flat_map(|e| e.to_le_bytes()).collect::<Vec<u8>>())?;
+        Ok(PageTabledPool { inner, table, entries, only_while: None })
+    }
+
+    /// The table is in a slot record only while `file` exists, asked when a request is admitted: one engine then
+    /// serves requests with and without a table by turns, which is how two step times are compared closely.
+    /// For a table in order only: any other one puts the rows of the two kinds of request in different places.
+    pub fn only_while(mut self, file: std::path::PathBuf) -> Self {
+        self.only_while = Some(file);
+        self
+    }
+
+    /// The table of every slot: entry `i` is the page of positions `[i << SPK_KV_PAGE_SHIFT, ..)`.
+    pub fn table(&self) -> &[u32] {
+        &self.entries
+    }
+}
+
+impl StatePool for PageTabledPool {
+    fn geometry(&self) -> &StateGeometry {
+        self.inner.geometry()
+    }
+    fn acquire_for(&mut self, prompt: &[TokenId], policy: CachePolicy, drafts: bool, sink: &mut dyn Backend) -> Result<SlotLease, StateError> {
+        self.inner.acquire_for(prompt, policy, drafts, sink)
+    }
+    fn beyond_slots(&self, prompt: &[TokenId], at: Position, drafts: bool) -> Option<Position> {
+        self.inner.beyond_slots(prompt, at, drafts)
+    }
+    fn commit(&mut self, lease: &mut SlotLease, tokens: &[TokenId], upto: Position) {
+        self.inner.commit(lease, tokens, upto)
+    }
+    fn prefill_pass_rows(&self, lease: &SlotLease, start: Position, max_rows: u32) -> u32 {
+        self.inner.prefill_pass_rows(lease, start, max_rows)
+    }
+    fn wanted_checkpoints(&self, lease: &SlotLease, start: Position, len: u32) -> GridBitmap {
+        self.inner.wanted_checkpoints(lease, start, len)
+    }
+    fn store_checkpoint(
+        &mut self,
+        lease: &mut SlotLease,
+        at: Position,
+        kind: CheckpointKind,
+        ring_entry: u8,
+        sink: &mut dyn Backend,
+    ) -> Result<(), StateError> {
+        self.inner.store_checkpoint(lease, at, kind, ring_entry, sink)
+    }
+    fn checkpoint_staging(&self) -> Dev {
+        self.inner.checkpoint_staging()
+    }
+    fn absorb_checkpoints_at(&mut self, lease: &mut SlotLease, record: usize, positions: &[Position], sink: &mut dyn Backend) -> Result<(), StateError> {
+        self.inner.absorb_checkpoints_at(lease, record, positions, sink)
+    }
+    fn release(&mut self, lease: SlotLease, outcome: Outcome) {
+        self.inner.release(lease, outcome)
+    }
+    fn ensure_kv(&mut self, lease: &SlotLease, upto: Position, backend: &mut dyn Backend) -> Result<(), StateError> {
+        self.inner.ensure_kv(lease, upto, backend)
+    }
+    fn release_with_backend(&mut self, lease: SlotLease, outcome: Outcome, backend: &mut dyn Backend) {
+        self.inner.release_with_backend(lease, outcome, backend)
+    }
+    fn maintain(&mut self, backend: &mut dyn Backend) -> Option<Duration> {
+        self.inner.maintain(backend)
+    }
+    fn slot_view(&self, lease: &SlotLease) -> SpkSlotView {
+        let view = self.inner.slot_view(lease);
+        match &self.only_while {
+            Some(file) if !file.exists() => view,
+            _ => SpkSlotView { page_table: self.table.dev, ..view },
+        }
+    }
+    fn stats(&self) -> PoolStats {
+        self.inner.stats()
+    }
+    fn history(&self, slot: SlotId) -> Vec<TokenId> {
+        self.inner.history(slot)
+    }
+    fn drafted(&self, slot: SlotId) -> Position {
+        self.inner.drafted(slot)
+    }
+    fn checkpoints(&self, slot: SlotId) -> Vec<(Position, CheckpointKind, Dev)> {
+        self.inner.checkpoints(slot)
+    }
+}
+
 /// The feeding end of a [`Generation`] that no engine runs: a test of a layer above seam S1 (the
 /// HTTP server) scripts the events its consumer receives, and sees whether it cancelled.
 pub struct ScriptedGeneration {

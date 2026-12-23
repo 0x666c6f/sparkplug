@@ -82,6 +82,8 @@ WAIVED = {
     "a_range_is_reserved_without_memory_and_holds_what_is_written_once_it_has_some",
     "memory_that_was_given_back_comes_back_zeroed_and_the_chunk_before_it_is_whole",
     "without_the_option_state_is_allocated_whole",
+    # `#[ignore]`, and built with `--features cuda` only: it asserts little, and times K11 and K12 on the device.
+    "time_k11_and_k12_through_a_table",
 }
 
 BINARY = re.compile(r"^ +(?:Running (.*\((.+)\))|(Doc-tests .*))$")

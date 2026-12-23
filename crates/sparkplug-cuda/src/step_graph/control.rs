@@ -5,9 +5,9 @@
 //! | Record | Size | Who writes |
 //! |---|---|---|
 //! | working control blocks `SpkStepCtl[16]` | 8,192 B | the graph (entry 0 is the fast path's own block) |
-//! | working slot records `SpkSlotView[16]` | 4,608 B | `spk_sg_begin`; the host for entry 0 on the fast path |
+//! | working slot records `SpkSlotView[16]` | 4,736 B | `spk_sg_begin`; the host for entry 0 on the fast path |
 //! | batch control blocks `SpkStepCtl[16]` | 8,192 B | `spk_sg_end`; the host when a slot joins |
-//! | slot table `SpkSlotView[slots]` | 288 B per slot | the host, once per slot |
+//! | slot table `SpkSlotView[slots]` | 296 B per slot | the host, once per slot |
 //! | batch view `SpkBatchView` | 256 B | the host when the batch changes; `spk_sg_end` (window) |
 //! | staging: `SpkStagingView`, then the record ring | 128 B + 128 B per record | `spk_sg_end`; pinned, the host reads in place |
 //!
@@ -316,7 +316,7 @@ mod tests {
         let c = StepControl::new(&mut be, 4, 16).unwrap();
         let map = c.map();
         assert_eq!(map.ctl(3) - map.ctl(0), 3 * 512);
-        assert_eq!(map.slot(7) - map.slot(0), 7 * 288);
+        assert_eq!(map.slot(7) - map.slot(0), 7 * 296);
         let prefill = ControlAddrs { ids: 0x10, checkpoint_bitmap: 0x20, checkpoint_out: 0x30, ..Default::default() };
         let e = map.entry(2, &prefill);
         assert_eq!((e.ctl, e.slot, e.ids, e.checkpoint_out), (map.ctl(2), map.slot(2), 0x10, 0x30));
@@ -413,7 +413,7 @@ mod tests {
         c.write_fast(&mut be, &ctl).unwrap();
         let back = c.read_fast(&mut be).unwrap();
         assert_eq!((back.slot_id, back.window_ids[0], back.batch, back.next_drafts[0]), (2, 99, 0, SPK_NO_DRAFT));
-        let slot0 = SpkSlotView::from_bytes(&be.mem().read(c.map().slot(0), 288).unwrap());
+        let slot0 = SpkSlotView::from_bytes(&be.mem().read(c.map().slot(0), SpkSlotView::BYTES).unwrap());
         assert_eq!(slot0.ring, 0x1002);
         // The batch grows: the fast slot becomes entry 0, another slot entry 1.
         c.fast_to_batch(&mut be, 0).unwrap();
@@ -428,7 +428,7 @@ mod tests {
         // And shrinks again onto the other slot.
         let ctl = c.batch_to_fast(&mut be, 1).unwrap();
         assert_eq!(ctl.slot_id, 3);
-        assert_eq!(SpkSlotView::from_bytes(&be.mem().read(c.map().slot(0), 288).unwrap()).ring, 0x1003);
+        assert_eq!(SpkSlotView::from_bytes(&be.mem().read(c.map().slot(0), SpkSlotView::BYTES).unwrap()).ring, 0x1003);
     }
 
     #[test]

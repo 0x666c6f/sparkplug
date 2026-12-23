@@ -990,6 +990,28 @@ norms come from the one `[2, 3200]` tensor `MTP_IDX_NORMS` (weights `q ‖ k`, t
 bias is 3,200 values after its weight instead of directly behind it. The M1 device kernel ignored both
 ([M2_CPU_NOTES.md](M2_CPU_NOTES.md) §5); the device kernel has had them since M2.
 
+**As built (page tables, [ADR-017](ADRs/ADR-017-shared-paged-kv-pool.md) stage 1).** A slot record may name a
+page table, `SpkSlotView.page_table`. Without one, which is how the engine writes every record, position `p` is
+record `p` of the slot's KV rows and keys, as it always was. With one, it is record
+`page_table[p >> 8] << 8 | p & 255` (`spk_kv_row` in `common.cuh`), the same in every layer: a page is 256
+consecutive positions (`SPK_KV_PAGE_SHIFT`). A table changes where a record lies and nothing else. Positions,
+`sel` and the order of every sum are as without one, so the bits are the same whichever pages a table names.
+
+- The append asks for the record of its position once a block. An entry of `0xFFFFFFFF`
+  (`SPK_KV_PAGE_UNMAPPED`) names no page: nothing is stored there, as at a position past the capacity.
+- The scan asks once an item. An item is a span of 256 or 128 positions that begins at a multiple of the span, so
+  it lies inside one page and its key records are one run, as before; the launcher refuses a page that is not
+  whole spans. The positions of a page that is not mapped score −∞ and no key is read.
+- K12 asks once for each selected position, in warp 0, where a chunk's positions are read: from there on it has
+  records where it had positions, and the gather does not know. A position in a page that is not mapped counts
+  for nothing, like a negative entry of `sel`.
+
+Registers, from `tools/kernel_lab/report.py` with nvcc 13.0.88 for sm_121a `[MEASURED-CPU]`: `k_dsa_scan<1>`
+63 → 64, `k_dsa_scan<4>` 80 → 78, `k_smqa_tc` 126 → 127, every other kernel of K11 and K12 as before; no spill, no
+larger stack. An SM counts registers in eights, so no kernel changes its blocks an SM. `tests/paged.rs` runs one script of launches
+on slots without a table, through a table in order and through shuffled tables over one pool, and compares
+every stored row, `sel` and K12's output byte for byte. What a table costs is in ADR-017 §13.
+
 Per token, per DSA mixer, the KV arena holds 528 + 132 = **660 B**; with 8 trunk DSA mixers and the MTP
 block, **5,940 B per token** (the baseline's packed row: 5,944 B per token slot `[STUDY §4.2]`).
 Indexer scan per step over the 8 trunk mixers: 5.9 MB at the bench prompt's 5,633 tokens; 138.4 MB at
@@ -1029,6 +1051,10 @@ of `k_smqa` with both products on the tensor core (BF16 operands), in 26,440 B o
 KV rows in 16-byte pieces, and only the 17 sectors of 32 bytes that a row touches, 544 bytes and not the 640
 of its five lines: the rest of them belongs to other positions. L2 evicts these lines first
 (`spk_ld_gather16`; `-DSPK_L2HINT_K12=0` copies whole lines as before). This has not been timed.
+
+**Through a page table.** A selected position's KV row is where the slot record says: `smqa_row` turns the
+chunk's positions into records as it reads them (K11 above, "As built (page tables …)"). `k_smqa` and
+`k_smqa_tc` have the same line, and `k_smqa_merge` sees no row.
 
 ### K13 `head_screen`
 

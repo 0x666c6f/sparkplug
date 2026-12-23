@@ -1,7 +1,7 @@
 /* sparkplug_s2.h — MXFP4-S2 in the C interface: packing the scales of MXFP4 experts when a model is loaded
  * (kernels/k08_s2.cu; ADR-013 §4). Experts of SPK_FMT_MXFP4_S2 were packed when their artifact was written, and
  * need nothing from here. Additive, like sparkplug_m2.h: no struct or function of sparkplug_cuda.h changes, and
- * the ABI version stays 1. */
+ * the ABI version did not change with it. */
 #ifndef SPARKPLUG_S2_H
 #define SPARKPLUG_S2_H
 

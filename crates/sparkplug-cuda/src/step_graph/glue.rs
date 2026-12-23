@@ -578,7 +578,7 @@ mod tests {
             // Entry 0 held no draft: its row 1 repeats its committed token.
             let want = if src == 0 { [7, 7] } else { [7 + src as u32, 70 + src as u32] };
             assert_eq!(&c.window_ids[..2], &want);
-            let slot = SpkSlotView::from_bytes(&r.m.read(r.slots + b * SLOT, 288).unwrap());
+            let slot = SpkSlotView::from_bytes(&r.m.read(r.slots + b * SLOT, SpkSlotView::BYTES).unwrap());
             assert_eq!(slot.ring, 0x1000 * ([4u64, 9, 2][src as usize] + 1));
         }
         // The batch's own blocks are untouched until the end of the step.

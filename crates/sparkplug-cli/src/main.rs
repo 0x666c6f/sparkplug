@@ -101,6 +101,6 @@ mod tests {
     #[test]
     fn version_string_carries_the_core_abi_version() {
         assert_eq!(env!("SPARKPLUG_ABI_VERSION"), sparkplug_core::backend::SPK_ABI_VERSION.to_string());
-        assert!(crate::cli::LONG_VERSION.contains("abi 1"));
+        assert!(crate::cli::LONG_VERSION.contains("abi 2"));
     }
 }

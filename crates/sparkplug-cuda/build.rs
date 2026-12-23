@@ -44,7 +44,7 @@ fn main() {
     use sparkplug_core::backend as b;
     use sparkplug_core::weights::TensorFormat as f;
     use std::mem::offset_of;
-    let constants: [(&str, i64); 71] = [
+    let constants: [(&str, i64); 73] = [
         ("SPK_ABI_VERSION", b::SPK_ABI_VERSION as i64),
         ("SPK_OK", b::SPK_OK as i64),
         ("SPK_E_CUDA", b::SPK_E_CUDA as i64),
@@ -88,6 +88,8 @@ fn main() {
         ("SPK_DSA_APPEND", b::SPK_DSA_APPEND as i64),
         ("SPK_DSA_TOPK", b::SPK_DSA_TOPK as i64),
         ("SPK_DSA_PACKED_NORMS", b::SPK_DSA_PACKED_NORMS as i64),
+        ("SPK_KV_PAGE_SHIFT", b::SPK_KV_PAGE_SHIFT as i64),
+        ("SPK_KV_PAGE_UNMAPPED", b::SPK_KV_PAGE_UNMAPPED as i64),
         ("SPK_HEAD_SCREEN", b::SPK_HEAD_SCREEN as i64),
         ("SPK_HEAD_RESCORE", b::SPK_HEAD_RESCORE as i64),
         ("SPK_HEAD_FULL", b::SPK_HEAD_FULL as i64),

@@ -52,6 +52,13 @@ pub fn dsa_index(m: &mut Mem, a: &SpkDsaIndexArgs) -> Result<(), BackendError> {
 /// position window row `j` was appended at. Without it row `r` sees every position up to its own.
 pub(super) fn dsa_rows(m: &mut Mem, a: &SpkDsaIndexArgs, attend: Option<&[u64]>) -> Result<(), BackendError> {
     let sv = slot(m, a.slot)?;
+    if sv.page_table != 0 {
+        // The record says where a position's rows lie (ADR-017 §4). A draft tree has no such form yet.
+        return match attend {
+            None => super::paged::dsa_index_tabled(m, a, &sv),
+            Some(_) => invalid("a draft tree does not read through a page table"),
+        };
+    }
     let l = a.kv_layer as usize;
     if l >= sv.kv_layers as usize {
         return invalid("kv_layer out of range");

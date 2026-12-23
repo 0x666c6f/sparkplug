@@ -93,7 +93,7 @@ mod tests {
         layouts! {
             SpkWeight [dev bytes format n k group tile_rows reserved stride_bytes sub_offsets aux]
             SpkRowsAt [ctl slot start_position checkpoint_bitmap checkpoint_out rows from_ctl ring_in ring_out]
-            SpkSlotView [kv_rows index_keys ring capacity_tokens kv_layers ring_entries recurrent_bytes]
+            SpkSlotView [kv_rows index_keys ring capacity_tokens kv_layers ring_entries recurrent_bytes page_table]
             SpkGatedDeltaArgs [at u x out decay_beta conv decay_params norm state_offset window_offset eps gate key_heads value_heads key_dim value_dim taps d_model elem reserved]
             SpkExpertsV3Args [experts x shared ids weights out rows top_k elem reserved]
             SpkRouteV3Args [gate x ids weights rows top_k elem reserved]

@@ -514,7 +514,7 @@ pub(crate) mod tests {
         assert_eq!(row("rings"), (Place::Device, 909_115_392, Some(227_278_848)));
         assert_eq!(row("checkpoints"), (Place::Device, 4_289_888_256, Some(85_229_568)));
         assert_eq!(row("pass_records"), (Place::Device, 142_049_280, Some(142_049_280)));
-        assert_eq!(row("control"), (Place::Device, 39_188, Some(39_188)));
+        assert_eq!(row("control"), (Place::Device, 39_252, Some(39_252)));
         assert_eq!((row("shim").1, row("staging")), (8_131_088, (Place::Host, 16_777_216, Some(16_777_216))));
         assert_eq!(row("host_anon"), (Place::Host, 0, Some(400 << 20)));
         assert_eq!(row("prefix_ram"), (Place::Device, 8_000_000_000, Some(500_000_000)));

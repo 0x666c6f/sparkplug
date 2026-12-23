@@ -81,7 +81,7 @@ for the `cuda` feature are exempt from the third rule: they need the device.
 
 ### Waived tests
 
-All but the two of `sampling.rs`, the four of Qwen4, the one of `mxfp4_s2.rs` and the five of `vmm_device.rs` came with the EAGLE-3 and dual-stream crates; a tree without
+All but the two of `sampling.rs`, the four of Qwen4, the one of `mxfp4_s2.rs`, the five of `vmm_device.rs` and the one of `paged.rs` came with the EAGLE-3 and dual-stream crates; a tree without
 those has none of them.
 
 | Tests | Need | Run by hand |
@@ -97,6 +97,7 @@ those has none of them.
 | `speculation_changes_no_token_…_widths`, two in `sparkplug-models/tests/qwen4_program.rs` | a release build, in which they are not ignored | `cargo test --release -p sparkplug-models --test qwen4_program widths` |
 | `ptxas_accepts_every_generated_form`, `nvcc_compiles_the_blueprint_header` | the CUDA toolkit, no device | `SPARKPLUG_CUDA_BIN=/usr/local/cuda/bin cargo test -p sparkplug-dualstream l2hint` |
 | Five in `sparkplug-cuda/tests/vmm_device.rs`: memory on demand for KV rows (`--on-demand-kv`) on the device. A range is reserved without memory and holds what is written once it has some; a CUDA graph captured before the memory came runs when it is there and when it is there again; memory that was given back comes back zeroed; a commit without memory is refused whole; without the option nothing changes | a build with `--features cuda`, and the device to itself: 60 GiB of the machine's memory available, and nobody timing on it | `cargo test --release -p sparkplug-cuda --features cuda --test vmm_device -- --ignored --test-threads=1` |
+| `time_k11_and_k12_through_a_table` in `sparkplug-cuda/tests/paged.rs`: K11's append and scan and K12 without a page table, with one in order and with a shuffled one, by turns ([ADR-017](../../docs/ADRs/ADR-017-shared-paged-kv-pool.md), stage 1), a timing aid | a build with `--features cuda`, the device, and nobody else timing on it; `SPARKPLUG_PAGED_LENGTHS` and `SPARKPLUG_PAGED_TURNS` choose the lengths and the turns | `cargo test --release -p sparkplug-cuda --features cuda --test paged time_k11 -- --ignored --nocapture` |
 
 ## Where it runs
 

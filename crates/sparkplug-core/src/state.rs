@@ -1546,6 +1546,40 @@ mod tests {
         assert!(p.acquire(&[1; 10], CachePolicy::Bypass, &mut b).is_ok());
     }
 
+    /// The pool that tests put around another to give its slots a page table (ADR-017, stage 1).
+    #[test]
+    fn a_tabled_pool_adds_the_table_to_a_slot_record_and_changes_nothing_else() {
+        use crate::testing::{PageOrder, PageTabledPool};
+        let mut b = ReferenceBackend::new();
+        let mut plain = pool(&mut b, 8);
+        let lease = plain.acquire(&[1; 10], CachePolicy::Bypass, &mut b).unwrap();
+        let want = plain.slot_view(&lease);
+        assert_eq!(want.page_table, 0, "a pool of arenas names no table");
+        // 1,024 positions are four pages.
+        assert_eq!(PageOrder::InOrder.table(4), [0, 1, 2, 3]);
+        let shuffled = PageOrder::Shuffled(5).table(64);
+        assert!(shuffled != PageOrder::InOrder.table(64) && shuffled == PageOrder::Shuffled(5).table(64));
+        assert_eq!(shuffled.iter().copied().collect::<std::collections::BTreeSet<u32>>().len(), 64, "a permutation");
+        let tabled = PageTabledPool::new(Box::new(plain), 1024, PageOrder::Shuffled(9), &mut b).unwrap();
+        let got = tabled.slot_view(&lease);
+        assert!(got.page_table != 0);
+        assert_eq!(SpkSlotView { page_table: 0, ..got }, want);
+        let mut raw = [0u8; 16];
+        b.read(got.page_table, &mut raw).unwrap();
+        let held: Vec<u32> = raw.chunks_exact(4).map(|e| u32::from_le_bytes(e.try_into().unwrap())).collect();
+        assert_eq!(held, tabled.table());
+        assert_eq!(held, PageOrder::Shuffled(9).table(4));
+        // Only while a file exists, asked for each record.
+        let file = std::env::temp_dir().join(format!("sparkplug-tabled-pool-{}", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let tabled = tabled.only_while(file.clone());
+        assert_eq!(tabled.slot_view(&lease), want);
+        std::fs::write(&file, b"").unwrap();
+        assert_eq!(tabled.slot_view(&lease), got);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(tabled.slot_view(&lease), want);
+    }
+
     #[test]
     fn a_busy_slots_prefix_is_forked_with_its_kv_rows_and_checkpoint() {
         let mut b = ReferenceBackend::new();

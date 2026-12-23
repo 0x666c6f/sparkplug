@@ -15,6 +15,11 @@
  * is row r % entry_rows of the window of entry r / entry_rows, at that entry's position, in that
  * entry's KV rows and keys. Every kernel here finds a row's entry through `per`, and the bits of a
  * row do not depend on the other entries (tests/batch.rs).
+ *
+ * A slot record with a page table (ADR-017 §4) says where a position's record lies, and nothing else:
+ * positions, `sel` and every sum are as without one, whichever pages the table names (tests/paged.rs).
+ * Three places make an address of a position, and each asks `spk_kv_row`: the append, the scan's item,
+ * which lies inside one page, and K12's chunk.
  */
 #include "common.cuh"
 
@@ -210,7 +215,10 @@ __global__ void __launch_bounds__(256) k_dsa_append(DsaP p) {
   const uint64_t pos = dsa_base(p, e) + r % p.per;
   const SpkSlotView* sv = row_at(p.slot, p.slot_stride, e);
   /* The reference rejects a position past the capacity; a kernel can only decline to store. */
-  const bool store = pos < sv->capacity_tokens && p.kv_layer < sv->kv_layers;
+  bool store = pos < sv->capacity_tokens && p.kv_layer < sv->kv_layers;
+  /* The position's record, and nothing stored into a page that is not mapped either. */
+  const uint64_t rec_at = store ? spk_kv_row(sv, pos) : 0u;
+  store &= rec_at >> SPK_KV_PAGE_SHIFT != SPK_KV_PAGE_UNMAPPED;
   const uint32_t hd = p.hd, ng = (hd + 127u) / 128u, d = p.d;
   const uint16_t* xr = p.x + (uint64_t)r * d;
   const uint16_t* kvs = p.qkv + (uint64_t)r * (p.qh + 2u) * hd + (uint64_t)p.qh * hd;
@@ -262,7 +270,7 @@ __global__ void __launch_bounds__(256) k_dsa_append(DsaP p) {
     }
     const float sk = fp8_pow2_scale(ak), svl = fp8_pow2_scale(av);
     if (store) {
-      uint8_t* row = (uint8_t*)sv->kv_rows[p.kv_layer] + pos * (uint64_t)(2u * hd + 8u * ng);
+      uint8_t* row = (uint8_t*)sv->kv_rows[p.kv_layer] + rec_at * (uint64_t)(2u * hd + 8u * ng);
       row[tid] = f32_to_e4m3(ek / sk);
       row[hd + tid] = f32_to_e4m3(ev / svl);
       if ((tid & 127u) == 0) {
@@ -351,7 +359,7 @@ __global__ void __launch_bounds__(256) k_dsa_append(DsaP p) {
     float amax = 0.0f;
     for (uint32_t w = 0; w < 8u; w++) amax = fmaxf(amax, red[w][4]);
     const float s = fp8_pow2_scale(amax);
-    uint8_t* rec = (uint8_t*)sv->index_keys[p.kv_layer] + pos * (uint64_t)(p.idim + 4u);
+    uint8_t* rec = (uint8_t*)sv->index_keys[p.kv_layer] + rec_at * (uint64_t)(p.idim + 4u);
     rec[tid] = f32_to_e4m3(key / s);
     if (tid == 0) *(float*)(rec + p.idim) = s;
   }
@@ -430,10 +438,20 @@ __global__ void __launch_bounds__(256, R < 4 ? 4 : 2) k_dsa_scan(DsaP p) {
       if (tid < nr * ih) hw[tid] = p.head_w[(uint64_t)ra * ih + tid];
       staged = g;
     }
-    /* The item's key records, line by line; the copy starts the first record at offset 0. */
+    /* The item's key records, line by line; the copy starts the first record at offset 0. An item lies
+     * inside one page (the launcher checks that a page is whole spans), so its records are one run from
+     * the record of its first position. */
     const uint8_t* keys = (const uint8_t*)sv->index_keys[p.kv_layer];
+    const uint64_t k0 = spk_kv_row(sv, c0);
+    if (k0 >> SPK_KV_PAGE_SHIFT == SPK_KV_PAGE_UNMAPPED) {
+      /* Of a page that is not mapped nothing is read: its positions score below every number. */
+#pragma unroll
+      for (uint32_t k = 0; k < R; k++)
+        if (((live >> k) & 1u) && tid < span && c0 + tid < vis0 + k) p.scores[(uint64_t)(ra + k - r0) * p.stride + c0 + tid] = -INFINITY;
+      continue;
+    }
     const uint32_t n = vmax - c0 < span ? (uint32_t)(vmax - c0) : span, bytes = n * ikb;
-    const uintptr_t a = (uintptr_t)(keys + c0 * ikb), a0 = a & ~(uintptr_t)127u;
+    const uintptr_t a = (uintptr_t)(keys + k0 * ikb), a0 = a & ~(uintptr_t)127u;
     const uint32_t o = (uint32_t)(a - a0), nl = (o + bytes + 127u) >> 7;
     for (uint32_t l0 = warp; l0 < nl; l0 += 8u * kScanLines) {
       uint32_t w[kScanLines];
@@ -629,6 +647,16 @@ struct SmqaP {
   uint32_t nblk, cpb; /* blocks a row is split over; chunks each of them walks */
 };
 
+/* The KV record of selected position `s`, which is `s` in a slot without a page table; −1 for none
+ * (`s` < 0), and for one in a page that is not mapped. From here on K12 has records where it had
+ * positions: every reader of `spos` wants an address, or to know whether there is one. A record is below
+ * 2^31 (ADR-017 §4). */
+__device__ __forceinline__ int32_t smqa_row(const SpkSlotView* sv, int32_t s) {
+  if (s < 0) return -1;
+  const uint64_t at = spk_kv_row(sv, (uint64_t)s);
+  return at >> 31 ? -1 : (int32_t)at;
+}
+
 /* One row's record in `parts` when a row is split over `nblk` blocks: (maximum, sum) per head and
  * block, `[heads][nblk][2]` padded to a line, then the partial sums `[nblk][heads][hd → 32]`. */
 __host__ __device__ __forceinline__ uint32_t smqa_hdr_floats(uint32_t heads, uint32_t nblk) { return (2u * heads * nblk + 31u) & ~31u; }
@@ -692,7 +720,7 @@ __global__ void __launch_bounds__(256, 2) k_smqa(SmqaP p) {
     if (warp == 0) {
       const uint32_t i = ci * kChunk + lane;
       const int32_t s = i < p.topk ? sel[i] : -1;
-      const int32_t ok = (s >= 0 && (uint64_t)s < cap) ? s : -1;
+      const int32_t ok = smqa_row(sv, (s >= 0 && (uint64_t)s < cap) ? s : -1);
       spos[lane] = ok;
       const uint32_t any = __ballot_sync(0xFFFFFFFFu, ok >= 0);
       if (lane == 0) *flag = any;
@@ -972,7 +1000,7 @@ __global__ void __launch_bounds__(256, 2) k_smqa_tc(SmqaP p) {
     if (warp == 0) {
       const uint32_t i = ci * kChunk + lane;
       const int32_t s = i < p.topk ? sel[i] : -1;
-      const int32_t ok = (s >= 0 && (uint64_t)s < cap) ? s : -1;
+      const int32_t ok = smqa_row(sv, (s >= 0 && (uint64_t)s < cap) ? s : -1);
       spos[lane] = ok;
       const uint32_t any = __ballot_sync(0xFFFFFFFFu, ok >= 0);
       if (lane == 0) *flag = any;
@@ -1249,6 +1277,7 @@ extern "C" SpkStatus spk_k_dsa_index(SpkRt* rt, const SpkDsaIndexArgs* a) {
   /* The scan keeps a span of key records in shared memory next to q (up to 8 KB a row): 256
    * positions of up to 160 bytes, or 128 of up to 260. */
   p.span = 256u * (a->idx_dim + 4u) <= 40u * 1024u ? 256u : 128u;
+  SPK_REQUIRE(rt, (1u << SPK_KV_PAGE_SHIFT) % p.span == 0, "K11: a KV page of %u positions is not whole scan spans of %u", 1u << SPK_KV_PAGE_SHIFT, p.span);
   const uint32_t blocks = commit ? 1u : a->rows;
   if (a->ops & SPK_DSA_APPEND) {
     if (a->wk_wp.format != SPK_FMT_RAW_BF16) return spk_fail(rt, SPK_E_UNSUPPORTED, "K11: wk_wp format %u (the kernel reads RAW_BF16)", a->wk_wp.format);

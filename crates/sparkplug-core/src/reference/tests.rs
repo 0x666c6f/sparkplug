@@ -212,7 +212,7 @@ fn gdp_setup(b: &mut ReferenceBackend, g: &GdpGeom, d: usize, rows: usize, entri
     let out = buf(b, (rows * g.o_dim() as usize * 2) as u64);
     let ring = buf(b, entries as u64 * g.state_bytes());
     let sv = SpkSlotView { ring, ring_entries: entries, recurrent_bytes: g.state_bytes(), ..Default::default() };
-    let slot = buf(b, 288);
+    let slot = buf(b, SpkSlotView::BYTES as u64);
     b.write(slot, &sv.to_bytes()).unwrap();
     let a = SpkGdpDecodeArgs {
         u,
@@ -373,7 +373,7 @@ fn k11_k12_single_visible_position_attends_to_its_own_value() {
     let mut sv = SpkSlotView { capacity_tokens: 4, kv_layers: 1, ..Default::default() };
     sv.kv_rows[0] = kv;
     sv.index_keys[0] = ik;
-    let slot = buf(&mut b, 288);
+    let slot = buf(&mut b, SpkSlotView::BYTES as u64);
     b.write(slot, &sv.to_bytes()).unwrap();
     // qkv = [q (64) | k (32) | v (32)], v = 0.5, 1.0, … exactly representable.
     let mut row = vec![0.25f32; qh * hd + hd];
@@ -450,7 +450,7 @@ fn k11_topk_keeps_the_highest_scores_in_position_order() {
     let mut sv = SpkSlotView { capacity_tokens: 8, kv_layers: 1, ..Default::default() };
     sv.index_keys[0] = ik;
     sv.kv_rows[0] = buf(&mut b, 8 * 72);
-    let slot = buf(&mut b, 288);
+    let slot = buf(&mut b, SpkSlotView::BYTES as u64);
     b.write(slot, &sv.to_bytes()).unwrap();
     let mut q = vec![0.0; idim];
     q[0] = 1.0;
@@ -902,7 +902,7 @@ fn k11_append(b: &mut ReferenceBackend, at: u64, set: impl FnOnce(&mut Reference
     let (kv, ik) = (buf(b, 8 * kvb), buf(b, 8 * 20));
     let mut sv = SpkSlotView { capacity_tokens: 8, kv_layers: 1, ..Default::default() };
     (sv.kv_rows[0], sv.index_keys[0]) = (kv, ik);
-    let slot = buf(b, 288);
+    let slot = buf(b, SpkSlotView::BYTES as u64);
     b.write(slot, &sv.to_bytes()).unwrap();
     let qkv = bf16_buf(b, &(0..qh * hd + 2 * hd).map(|i| (i % 7) as f32 * 0.25 - 0.5).collect::<Vec<_>>());
     let x = bf16_buf(b, &(0..d).map(|i| i as f32 * 0.25 - 1.0).collect::<Vec<_>>());
@@ -1279,7 +1279,7 @@ fn a_batched_call_is_the_calls_of_its_entries() {
         assert_eq!(calls.len(), 4);
         calls[b as usize]
     };
-    let (ctl, slot) = (0x1000 + b * 512, 0x9000 + b * 288);
+    let (ctl, slot) = (0x1000 + b * 512, 0x9000 + b * SpkSlotView::BYTES as u64);
     let g = GdpGeom { heads: 2, key_dim: 16, value_dim: 8, householder: 3 };
     let gdp = SpkGdpDecodeArgs {
         u: 1 << 20,

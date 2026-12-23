@@ -22,7 +22,7 @@
 namespace {
 
 constexpr uint32_t kCtlWords = sizeof(SpkStepCtl) / 4;    /* 128 */
-constexpr uint32_t kSlotWords = sizeof(SpkSlotView) / 4;  /* 72 */
+constexpr uint32_t kSlotWords = sizeof(SpkSlotView) / 4;  /* 74 */
 constexpr uint32_t kMaxDrafts = 7;                        /* drafts a window holds besides the committed token */
 
 static_assert(sizeof(SpkStepCtl) == 512 && sizeof(SpkSgRecord) == 128, "glue record sizes");
