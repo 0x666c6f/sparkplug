@@ -224,19 +224,19 @@ static SpkStatus call(SpkRt* rt, const char* op) {
     return spk_k_smqa_attend(rt, &a);
   }
   if (!std::strcmp(op, "head") || !std::strcmp(op, "draft")) {
-    const uint32_t v = u(), d = u(), rows = u(), entry_rows = u(), cap = u(), full = u();
+    const uint32_t v = u(), d = u(), rows = u(), entry_rows = u(), cap = u(), full = u(); /* 0: the screen; 2: both */
     SpkHeadArgs a = head(v, d, rows, entry_rows, cap);
     const bool draft = op[0] == 'd';
-    if (full) a.ops = SPK_HEAD_FULL | (draft ? SPK_HEAD_ARGMAX : 0);
-    else a.ops = SPK_HEAD_SCREEN | SPK_HEAD_RESCORE | (draft ? SPK_HEAD_ARGMAX : 0), a.reserved = draft ? SPK_M2_HEAD_DRAFT : 0;
+    a.ops = (full ? SPK_HEAD_FULL : 0) | (full != 1 ? SPK_HEAD_SCREEN | SPK_HEAD_RESCORE : 0) | (draft ? SPK_HEAD_ARGMAX : 0);
+    if (!full) a.reserved = draft ? SPK_M2_HEAD_DRAFT : 0;
     if (draft) a.ctl = nullptr;
     return spk_k_head_screen(rt, &a);
   }
   if (!std::strcmp(op, "sample")) {
     SpkSampleArgs a = {};
     a.rows = u(), a.vocab = u();
-    const uint32_t from_logits = u();
-    a.ctl = (SpkStepCtl*)mem(), a.sampled = (uint32_t*)mem(), a.logits = mem(), a.ops = SPK_SV_SAMPLE | SPK_SV_VERIFY, a.cap = 512, a.ring_entries = 4;
+    const uint32_t from_logits = u(), draws = u();
+    a.ctl = (SpkStepCtl*)mem(), a.sampled = (uint32_t*)mem(), a.logits = mem(), a.ops = SPK_SV_VERIFY | (draws ? SPK_SV_SAMPLE : 0), a.cap = 512, a.ring_entries = 4;
     if (!from_logits) a.cand_ids = (const uint32_t*)mem(), a.cand_logits = (const float*)mem();
     return spk_k_sample_verify(rt, &a);
   }
@@ -389,9 +389,11 @@ def step_calls(g):
                     lambda r=rows, w=window, f=factor: limits.k09(g, w or r, r // w if w else 1, bool(f)),
                 )
     for rows in range(1, MOST_STREAMS + 2):
-        yield f"sample {rows} {g.vocab} 0", lambda r=rows: limits.k14(g, r)
-        yield f"sample {rows} {g.vocab} 1", lambda r=rows: limits.k14(g, r, logits=True)
+        yield f"sample {rows} {g.vocab} 0 1", lambda r=rows: limits.k14(g, r)
+        yield f"sample {rows} {g.vocab} 1 1", lambda r=rows: limits.k14(g, r, logits=True)
+        yield f"sample {rows} {g.vocab} 1 0", lambda r=rows: limits.k14(g, r)  # verifies, and leaves the logits alone
         yield f"head {g.vocab} {g.d_model} {rows} 0 512 1", lambda r=rows: limits.k13_full(g, r)
+        yield f"head {g.vocab} {g.d_model} {rows} 0 512 2", lambda r=rows: [*limits.k13_full(g, r), *limits.k13_screen(g, r)]  # audited
         yield f"draft {g.shortlist} {g.d_model} {rows} 0 512 1", lambda r=rows: limits.l1_full(g, r)
         for drafts in (0, 7, 8):
             yield f"glue {rows} {drafts}", lambda r=rows, k=drafts: limits.glue(r, k)

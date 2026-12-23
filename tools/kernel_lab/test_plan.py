@@ -119,6 +119,23 @@ class Launches(unittest.TestCase):
             calls = {tuple((c.lane, c.block, c.what) for c in Step(Shape(n, 2, 2), build).calls) for n in range(1, 9)}
             self.assertEqual(len(calls), 1)
 
+    def test_an_audited_step(self):
+        """device.rs splits a call with the whole head by entry, and the screen in the call goes with it. The plan had one
+        screen for all entries, behind all the whole heads."""
+        entry = "k_linear_u4_rows<2>", "k_head_post", "k_head_screen<2>", "k_head_collect", "k_head_order", "k_rescore_u4"
+        for build in TODAY, HEADS_BY_ENTRY:
+            steps = [Step(Shape(8, 1, 1, head), build) for head in ("audit", "full", "screen")]
+            audited, whole, screen = (next(c for c in step.calls if c.block == "head") for step in steps)
+            self.assertEqual([x.kernel for x in audited.launches], [*entry] * 8)
+            self.assertEqual((audited.once, audited.read), (whole.once + screen.once, 8 * (whole.once + screen.once)))
+            self.assertEqual(*([c for c in step.calls if c.block != "head"] for step in steps[::2]))
+
+    def test_only_who_samples_looks_at_the_logits(self):
+        """Without the screen K14 makes a pre-pass over them. The plan had one in front of its verification too."""
+        for drafts, what in (2, "sample"), (-1, "sample + verify"):
+            step = Step(Shape(2, 2, drafts, "full"))
+            self.assertEqual([c.what for c in step.calls for x in c.launches if x.kernel == "k_pick_parts"], [what] * 2)
+
     def test_side_lane(self):
         step = Step(Shape(8, 2, 2))
         side = {c.what for c in step.calls if c.lane == "side"}
@@ -336,6 +353,32 @@ class AgainstAnExport(unittest.TestCase):
         self.assertIn("5 steps, 5 as planned; build: today's source", out)
         for step in "1 x 8 rows, 7 drafts", "1 x 6 rows, 5 drafts", "1 x 8 rows, no drafts", "4 x 6 rows, no drafter", "3 x 8 rows, 2 drafts":
             self.assertRegex(out, rf"(?m)^{step} +1 ")
+
+    def test_a_run_with_audited_steps(self):
+        """By default every 128th step computes the whole head as well (--head-audit), so a run of that many was not as
+        planned. A whole head in the drafter, as builds without its screen have one, does not make an audit."""
+        for shape, name in ((1, 2, 2), "1 x 3 rows, 2 drafts"), ((8, 1, 1), "8 x 2 rows, 1 draft"), ((1, 7, 0), "1 x 8 rows, no drafts"), ((4, 0, -1), "4 x 1 row, no drafter"):
+            for build in TODAY, replace(TODAY, draft_screen=False), replace(TODAY, heads="by entry"):
+                with self.subTest(name, build=str(build)):
+                    self.path.unlink(missing_ok=True)
+                    status, out = self.check(self.steps(shape, (*shape, "audit"), shape, build=build))
+                    self.assertEqual(status, 0, out)
+                    self.assertIn("3 steps, 3 as planned", out)
+                    self.assertRegex(out, rf"(?m)^{name} +2 ")
+                    self.assertRegex(out, rf"(?m)^{name}, audited +1 ")
+
+    def test_the_trace_cut_off_an_audited_step(self):
+        """Every entry has a boundary kernel of its own there, so the step may lack the heads of the others."""
+        kernels = self.steps((8, 1, 1), (8, 1, 1, "audit"))
+        ends = [i for i, k in enumerate(kernels) if k.name == "k_head_order"]
+        self.assertEqual(len(ends), 1 + 8)
+        for ran in ends[1] - 1, ends[1] + 1, ends[2] - 1, ends[8] + 1, ends[8] + 20:
+            with self.subTest(ran):
+                self.path.unlink(missing_ok=True)
+                status, out = self.check(kernels[:ran])
+                self.assertEqual(status, 0, out)
+                self.assertIn("1 steps, 1 as planned", out)
+                self.assertIn(f"{ran - 795} in steps cut off by the trace", out)
 
     def test_a_step_no_build_has(self):
         """It does not keep the others from being planned."""

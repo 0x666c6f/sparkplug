@@ -219,6 +219,16 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(self.anatomy("--lanes", "name", "--boundary", "k_head_collect")[0], 0)
         self.assertEqual(self.anatomy("--boundary", "k_misspelt")[0], 2)
 
+    def test_a_run_without_the_screen(self):
+        """--no-head-screen: every step has the boundary kernel k_head_post. They had no plan, so no lanes nor calls either."""
+        self.kernels = fake_export.play(Step(Shape(2, 2, 2, "full")), at=1)
+        self.assertEqual(self.anatomy()[0], 2)
+        status, out, err = self.anatomy("--boundary", "k_head_post", "--by", "call")
+        self.assertEqual((status, err), (0, ""))
+        self.assertIn("lanes from plan.py; build: today's source\n", out)
+        self.assertRegex(out, r"(?m)^ *1 +2 x 3 rows, 2 drafts, whole head +1 ")
+        self.assertRegex(out, r"(?m)^whole head +main +4 ")
+
     def test_refuses_a_boundary_outside_the_steps(self):
         self.kernels = [k._replace(node=0) if k.name == "k_head_order" else k for k in self.kernels]
         status, out, err = self.anatomy()
