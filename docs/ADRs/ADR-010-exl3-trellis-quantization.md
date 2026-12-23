@@ -21,8 +21,8 @@ The one rate that can make this model faster is **2.0 bits**: 85.5 MB fewer per 
 `[MEASURED: synthetic]`. It is the first and, for this model, possibly the only experiment. The rates
 above it are a ladder between W25 and MXFP4 for a quality gate W25 might fail.
 
-The quantizer, the decoder and the measurements below exist as `crates/sparkplug-exl3` (CPU only,
-28 tests and a micro-benchmark); nothing in the engine depends on that crate.
+The quantizer, the decoder, the tensor format and the measurements below exist as
+`crates/sparkplug-exl3` (CPU only); nothing in the engine depends on that crate.
 
 ## Context
 
@@ -81,20 +81,47 @@ unit Gaussian, sequences of 256, tail-biting, 196,608 weights]`:
   0x3B603B60`, value = `FP16(low half of y) + FP16(high half of y)`. No table. The four golden values
   of the test `the_codes_are_pinned` define it.
 - Decoded weight = `3INST(state) · sub_scale · row_scale`, the two scales FP16, in that order, in FP32.
-- `L` and the code are fields of the tensor header, so an artifact encoded at `L` = 14 is valid.
+- `L` and the code are fields of a record's directory entry (below), so an artifact encoded at `L` = 14 is
+  valid.
 
 **The layout.**
 
 - A sequence is a sub-tile; position `8 · ℓ + e` is element `e` of lane `ℓ` of the A-operand fragment
-  ([WEIGHT_FORMAT.md](../WEIGHT_FORMAT.md) §6.2). A lane's eight windows span at most 48 bits, so a lane
-  decodes its fragment from **one unaligned 64-bit read**.
+  ([WEIGHT_FORMAT.md](../WEIGHT_FORMAT.md) §6.2). A lane's eight windows start at bit `4 · ℓ · h` and span at
+  most 44 bits. A device loads aligned words only: **two 32-bit words** hold them, but at 3.5 bits lanes 1, 9,
+  17 and 25 need a third. Lane 31 reads on into the start of its bit stream. `lane.rs` is this decode.
+- The A operand of the tensor cores is FP16, and 42% of the values of 3INST are not FP16 numbers. Rounding
+  them is noise 72.8 dB below the code `[MEASURED: test]`, which itself has 23.3 dB at 4.0 bits.
 - Record: `[W1 bit streams | W1 sub-tile scales | W1 row scales | W2 bit streams | W2 sub-tile scales |
   W2 row scales]` = 196,608·h + 24,576 + 8,192 + 196,608·h + 24,576 + 1,536 = **393,216·h + 58,880 B**.
   Every plane is whole 128-byte lines; a 16-row tile of W1 is `6 · h` lines.
 - The scales cost 0.0749 bpw (W25's cost 0.25).
 - The weights are stored in W25's rotated basis (`H(sign ⊙ x) / 8` on groups of 64 input columns, the
   same sign mask), so the activation side of K06 does not change.
-- New format id (a minor version of `.splug`, as [WEIGHT_FORMAT.md](../WEIGHT_FORMAT.md) §3 allows).
+
+**The tensor.** `TRELLIS_T16`, one tensor per MoE block: `[directory | record 0 | … | record E − 1]`
+(`tensor.rs`). The proposed format id is 26, a minor version of `.splug` as
+[WEIGHT_FORMAT.md](../WEIGHT_FORMAT.md) §3 allows; `TensorFormat` lists it with the first kernel that reads it.
+
+- The directory has 8 bytes per record, padded to a line: 4,096 B for 512 routed experts.
+
+  | Offset | Type | Field |
+  |---:|---|---|
+  | 0 | u32 | first 128-byte line of the record, from the start of the tensor |
+  | 4, 5 | u8, u8 | `h` of W1, `h` of W2 |
+  | 6 | u8 | `L` |
+  | 7 | u8 | code: 1 = 3INST, 2 = 1MAD |
+
+- **Rates belong to a record**, so that one tensor can hold the hybrid recipes of
+  [V2_SHORTLIST_QUANT.md](../V2_SHORTLIST_QUANT.md) §3, down to a rate per routed expert and per matrix.
+- Records are contiguous and in the order of the experts. Their places follow from the rates alone: an encoder
+  writes them in any order, and a record encoded again at a wider `L` replaces the old one in place.
+- Descriptor: `shape` = [E, n_mid, k_lat], `group` = 16, `aux` = the sign mask of the rotation, as in `W25Q2`.
+  `stride_bytes` and `sub_offsets` are 0: records of one tensor differ in size. Rule 5 of the reader
+  ([WEIGHT_FORMAT.md](../WEIGHT_FORMAT.md) §9) does not apply to this format.
+- A reader refuses a descriptor or a directory that is not the one these rates give, a scale that is negative
+  or not finite, and padding that is not zero. Every bit stream decodes, so a damaged one is found by the
+  checksum of the tensor and by nothing else.
 
 **The encoder.**
 
@@ -110,7 +137,8 @@ unit Gaussian, sequences of 256, tail-biting, 196,608 weights]`:
 
 **Byte budget** `[ESTIMATE: crates/sparkplug-exl3/src/budget.rs, pinned by its tests; the step model of
 SPEC.md §4 with the routed-expert term replaced]`. 273 GB/s is the peak of the memory system and has
-never been observed on the device; 233 GB/s has.
+never been observed on the device; 233 GB/s has. The artifact sizes leave out the padding of each `EXPERTS`
+section to 2 MiB: 1.31 MB at every rate, and the directory fits into it.
 
 | Recipe | Stored bpw | Record B | Artifact GB | MB per step | Step at 225 GB/s | tok/s | Step at 273 GB/s | tok/s |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -163,7 +191,7 @@ hash.
 
 | Gate | Passes when |
 |---|---|
-| **G-E0** decode | a K06 variant for the format streams the routed experts of a step at ≥ 200 GB/s, the bar G-D0 sets for K06, on synthetic records, before any quality run |
+| **G-E0** decode | a K06 variant for the format streams the routed experts of a step at ≥ 200 GB/s, the bar G-D0 sets for K06, on synthetic records (`synth::trellis_expert`), before any quality run |
 | **G-E1** tensors | on real experts, the stored `w1_mean_cos` and `w2_mean_cos` of every MoE block are ≥ those of the W25 artifact (0.99125 and 0.97841 for sublayer 5) |
 | **G-Q1** | GSM8K-300 paired against the baseline: McNemar p ≥ 0.05 and ≥ 285 correct ([SPEC.md](../SPEC.md) §10) |
 | **G-Q2** | `spark-real-bench` ≥ the baseline's median − 2, McNemar p ≥ 0.05 |
@@ -182,8 +210,8 @@ Nothing else in this family is built without one of those two reasons.
   step and is not needed for the first experiment.
 - The ladder gives G-Q2 a cheaper answer than MXFP4: 2.5 bits costs 4.0 tok/s against W25, MXFP4 costs
   20.4.
-- `crates/sparkplug-exl3` is the reference: a device kernel or a device encoder is correct when it
-  reproduces its bit streams and its decoded values.
+- `crates/sparkplug-exl3` is the reference: a device encoder is correct when it reproduces its bit streams, a
+  device kernel when it reproduces its decoded values, rounded to FP16 where the tensor cores take them.
 - Unverified: everything about real experts (their statistics after rotation, the effect of dropping the
   per-64 scales, output error without LDLQ) and the decode rate of the hash on a GB10.
 

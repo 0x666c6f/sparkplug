@@ -9,6 +9,11 @@
 //! alternates between `⌊h/2⌋` and `⌈h/2⌉` bits. Decoding is one window read and one hash per
 //! weight, with no dependence between weights; encoding is a Viterbi search.
 //!
+//! - [`trellis`], [`codebook`] and [`matrix`]: the code, its Viterbi encoder, sub-tiles and records.
+//! - [`lane`]: the same decode as a kernel does it, from aligned words and without a table.
+//! - [`tensor`]: the records of a MoE block as a tensor of a `.splug` artifact, a rate per record.
+//! - [`recipe`] and [`budget`]: which routed expert gets which rate, and what a step streams then.
+//!
 //! This crate is the reference and the oracle of ADR-010, not the converter of artifacts: it has no
 //! Hessians and no LDLQ, it runs on the CPU, and nothing in the engine depends on it.
 #![forbid(unsafe_code)]
@@ -16,15 +21,18 @@
 pub mod baseline;
 pub mod budget;
 pub mod codebook;
+pub mod lane;
 pub mod matrix;
 pub mod metrics;
 pub mod recipe;
 pub mod synth;
+pub mod tensor;
 pub mod trellis;
 
 pub use codebook::Codebook;
 pub use matrix::{TrellisExpert, TrellisMatrix};
 pub use recipe::{Recipe, RecipeProblem};
+pub use tensor::TrellisTensor;
 pub use trellis::{Decoder, Encoder, TailBiting, TrellisSpec};
 
 use std::fmt;
@@ -38,10 +46,21 @@ pub enum Exl3Error {
     Shape(String),
     /// A weight is NaN or infinite.
     NonFinite,
-    /// A serialized record has the wrong size.
+    /// Bytes no writer of this crate makes: a record, a directory or the descriptor of a tensor.
     Record(String),
     /// A recipe problem no assignment can satisfy: the byte budget is below the cheapest one, or an input is not a finite positive number.
     Budget(String),
+}
+
+impl Exl3Error {
+    /// The same complaint about the bytes of `what`.
+    pub(crate) fn within(self, what: &str) -> Self {
+        let message = match self {
+            Exl3Error::Spec(m) | Exl3Error::Shape(m) | Exl3Error::Record(m) | Exl3Error::Budget(m) => m,
+            Exl3Error::NonFinite => "a weight is NaN or infinite".into(),
+        };
+        Exl3Error::Record(format!("{what}: {message}"))
+    }
 }
 
 impl fmt::Display for Exl3Error {
