@@ -679,6 +679,27 @@ async fn tools_and_the_choice_among_them_are_those_of_the_chat() {
     assert!(says.contains("a `tool_choice` of type \"any\"") && !says.contains("required\"`"), "{says}");
 }
 
+/// Over the real engine, whose model knows nothing: what it calls is a tool because it was held to that. None of
+/// the tools is strict, so nothing else holds it.
+#[tokio::test]
+async fn a_call_that_has_to_be_is_of_a_tool_there_is() {
+    let rig = real(server_config(), EngineOptions::default());
+    let tools = json!([weather(), {"name": "get_water", "input_schema": {"type": "object"}}, {"name": "now", "input_schema": {"type": "object"}}]);
+    let mut seen = std::collections::BTreeSet::new();
+    for seed in 0..24 {
+        let fields = json!({"messages": user("q"), "tools": tools, "tool_choice": {"type": "any"}, "max_tokens": 40, "temperature": 1, "seed": seed});
+        let v = answer(&rig, fields).await;
+        let calls: Vec<_> = v["content"].as_array().unwrap().iter().filter(|block| block["type"] == "tool_use").collect();
+        assert!(!calls.is_empty(), "{v}");
+        for call in calls {
+            let name = call["name"].as_str().unwrap();
+            assert!(["get_weather", "get_water", "now"].contains(&name), "{v}");
+            seen.insert(name.to_owned());
+        }
+    }
+    assert!(seen.len() > 1, "the model chooses which: {seen:?}");
+}
+
 /// A tool that Anthropic defines, or runs, is no tool of the client: it is refused by its type.
 #[tokio::test]
 async fn the_tools_of_anthropic_are_refused_by_their_type() {

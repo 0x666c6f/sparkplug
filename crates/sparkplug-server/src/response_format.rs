@@ -150,10 +150,22 @@ pub(crate) fn hold(
     prompt: &mut Prompt,
     max_calls: usize,
 ) -> Result<Option<Box<dyn Constraint>>, ApiError> {
-    let wanted = Wanted::of(conversation, &prompt.start);
-    if wanted.is_nothing() {
+    if Wanted::of(conversation, &prompt.start).is_nothing() {
         return Ok(None);
     }
+    hold_always(s, common, conversation, prompt, max_calls)
+}
+
+/// [`hold`] for an answer that is held even if nothing but its form is wanted: its calls are of tools that the
+/// model is shown, also where the prompt ends just before the name of one and none of the tools is strict.
+pub(crate) fn hold_always(
+    s: &AppState,
+    common: &Common,
+    conversation: &Conversation,
+    prompt: &mut Prompt,
+    max_calls: usize,
+) -> Result<Option<Box<dyn Constraint>>, ApiError> {
+    let wanted = Wanted::of(conversation, &prompt.start);
     if common.ignore_eos {
         let message = "`ignore_eos` does not go with `response_format`, a strict tool or a call that is required: such an answer is over when it is complete";
         return Err(ApiError::invalid_value("ignore_eos", message));
