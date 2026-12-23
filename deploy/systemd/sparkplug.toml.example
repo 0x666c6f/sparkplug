@@ -22,9 +22,9 @@ artifact = "/var/lib/sparkplug/nemochonk-nano.splug"
 served_model_name = ["nemochonk-nano", "spark"]
 
 max_concurrency = 8         # requests decoded at once, 1 to 16
-mtp_k = 2                   # drafted tokens per step, 0 to 7; 0 decodes without the drafter
+mtp_k = 2                   # drafted tokens per step at most, 0 to 7; 0 decodes without the drafter
 max_context = 131072        # tokens per slot, a multiple of 64
-checkpoint_budget = "4GiB"  # memory for the prefix cache
+checkpoint_budget = "4GiB"  # memory for the checkpoints of the prefix cache
 # With these two it is on the SSD as well, and conversations go on after a restart. The unit creates
 # /var/cache/sparkplug.
 #ssd_cache = "/var/cache/sparkplug/prefix"
