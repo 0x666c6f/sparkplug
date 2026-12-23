@@ -414,6 +414,8 @@ All notable changes to this project are documented in this file. The format is b
 - `/metrics`: a request that got 503 `queue_timeout` is `rejected` in `requests_total`, and no longer `cancelled`.
 - `/v1/completions` takes `echo` with `logprobs` and `ignore_eos` together: the tokens of the prompt are listed, and the
   answer behind them goes on past its end.
+- `/metrics` has `constraint_masks_total` and `constraint_mask_seconds_total`: the masks made for answers that are held to
+  something, and the time that took.
 
 ## [0.1.0] - 2026-12-22
 

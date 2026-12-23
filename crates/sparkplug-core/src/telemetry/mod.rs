@@ -912,6 +912,12 @@ impl Telemetry {
             &[(String::new(), self.redrawn_tokens())],
         );
         let one = |c: &AtomicU64| [(String::new(), c.load(Relaxed))];
+        counter(out, "constraint_masks_total", "Masks that constraints made, one for each row of a window.", &one(&self.live.masks));
+        let _ = writeln!(
+            out,
+            "# HELP sparkplug_constraint_mask_seconds_total Time that making them took, added up over the threads that did.\n# TYPE sparkplug_constraint_mask_seconds_total counter\nsparkplug_constraint_mask_seconds_total {}",
+            self.live.mask_ns.load(Relaxed) as f64 / 1e9
+        );
         counter(out, "decode_tokens_total", "Tokens emitted, counted step by step.", &one(&self.live.decode_tokens));
         counter(out, "prefill_rows_total", "Rows of the prefill passes.", &one(&self.live.prefill_rows));
         counter(out, "router_routes_total", "Routes the trunk's routers kept in decode steps.", &one(&self.live.routes));

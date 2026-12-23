@@ -824,6 +824,30 @@ async fn an_answer_that_cannot_go_on_is_an_error_of_its_request_alone() {
     }
 }
 
+/// What the rules cost is counted: a mask for each token of an answer that is held, and the time it took, whether the
+/// engine's thread drew it or one of its workers beside others.
+#[tokio::test]
+async fn the_masks_of_a_held_answer_are_counted() {
+    let model = &models_over(EngineOptions { slots: 4, max_concurrency: 4, ..Default::default() })[0];
+    let counted = || async {
+        let text = call(&model.app, get("/metrics")).await.2;
+        let of = |name: &str| text.lines().find_map(|l| l.strip_prefix(name)?.trim().parse::<f64>().ok()).unwrap_or_else(|| panic!("no {name} in\n{text}"));
+        (of("sparkplug_constraint_masks_total"), of("sparkplug_constraint_mask_seconds_total"))
+    };
+    model.complete(&ask(r#""seed": 1, "max_tokens": 20"#)).await;
+    assert_eq!(counted().await, (0.0, 0.0), "nobody was held to anything");
+    let held = |seed: u32| ask(&format!(r#""seed": {seed}, "max_tokens": 60, "response_format": {}, {}"#, format_of(REPORT), briefly(model)));
+    let tokens = |v: &Value| v["usage"]["completion_tokens"].as_u64().unwrap() as f64;
+    let said = tokens(&model.complete(&held(1)).await);
+    let alone = counted().await;
+    assert!(alone.0 >= said - 1.0 && alone.1 > 0.0, "{alone:?} for {said} tokens");
+    let bodies = [2, 3, 4, 5].map(held);
+    let (a, b, c, d) = tokio::join!(model.complete(&bodies[0]), model.complete(&bodies[1]), model.complete(&bodies[2]), model.complete(&bodies[3]));
+    let said: f64 = [a, b, c, d].iter().map(tokens).sum();
+    let beside = counted().await;
+    assert!(beside.0 - alone.0 >= said - 4.0 && beside.1 > alone.1, "{alone:?}, {beside:?} for {said} tokens");
+}
+
 /// For measurements an answer is as long as it may be, whatever the model says.
 #[tokio::test]
 async fn an_answer_goes_on_past_its_end_if_that_is_to_be_ignored() {

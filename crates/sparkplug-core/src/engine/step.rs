@@ -34,7 +34,7 @@ use super::batch::{plan_steps, BatchPlan, StepClass, StepEntry, MAX_STEP_BATCH};
 use super::draft::window_ks;
 use super::fault::{faulted, numeric_fault, too_many, Faults};
 use super::fifo::{Next, Queued};
-use super::host::{Drawing, Drawn, HostHead, Path};
+use super::host::{Asked, Drawing, Drawn, HostHead, Path};
 use super::k::{KRule, Need};
 use super::prefill::Turns;
 use super::window::Drafting;
@@ -1166,7 +1166,7 @@ impl Runner {
         let (n, window) = (run.len(), 1 + shape.k as usize);
         sh.stat(|s| s.host_sampler_steps += n as u64);
         self.run_step(sh, StepShape { part: StepPart::TargetOnly, ..shape })?;
-        run.iter_mut().zip(pre).for_each(|(a, pre)| self.head.ask(a, pre));
+        run.iter_mut().zip(pre).for_each(|(a, pre)| Self::count(sh, self.head.ask(a, pre)));
         self.backend.sync()?;
         let mut ctls = self.ctls_after(n)?;
         self.read_logits(0, n * window)?;
@@ -1190,7 +1190,7 @@ impl Runner {
         // With the logits there, a token refused is drawn again at once, so what may come there is found out
         // while the device is at it. Behind the screen it has a whole head to compute first (below).
         if head != HeadMode::Screen {
-            run.iter_mut().zip(pre).for_each(|(a, pre)| self.head.ask(a, pre));
+            run.iter_mut().zip(pre).for_each(|(a, pre)| Self::count(sh, self.head.ask(a, pre)));
         }
         self.backend.sync()?;
         let mut ctls = self.ctls_after(n)?;
@@ -1231,7 +1231,7 @@ impl Runner {
             if head == HeadMode::Screen {
                 self.run_step(sh, StepShape { head: HeadMode::Full, part: StepPart::HeadOnly, ..shape })?;
                 for (b, _) in failed.iter().enumerate().filter(|(_, drawn)| drawn.is_some()) {
-                    self.head.ask(run[b], &pre[b]);
+                    Self::count(sh, self.head.ask(run[b], &pre[b]));
                 }
                 self.backend.sync()?;
                 redo = self.ctls_after(n)?;
@@ -1260,9 +1260,19 @@ impl Runner {
     /// The tokens that the host found for a window, into `tokens`, which has a place for each of its rows.
     fn take(sh: &Shared, path: &Path, tokens: &mut [TokenId]) {
         tokens[..path.tokens.len()].copy_from_slice(&path.tokens);
+        Self::count(sh, path.asked);
         if path.redrawn > 0 {
             sh.stat(|s| s.redrawn += path.redrawn);
             sh.tel.redrawn(path.redrawn);
+        }
+    }
+
+    /// The masks that a constraint was asked for. Whoever asked it, on whatever thread, brings the numbers here: the
+    /// live counters are the engine's thread's alone.
+    fn count(sh: &Shared, asked: Asked) {
+        if asked.masks > 0 && sh.tel.enabled() {
+            LiveCounters::add(&sh.tel.live.masks, asked.masks);
+            LiveCounters::add(&sh.tel.live.mask_ns, asked.ns);
         }
     }
 

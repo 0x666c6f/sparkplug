@@ -978,6 +978,7 @@ Prometheus text format 0.0.4. All series are prefixed `sparkplug_`.
 | `head_audit_disagreements_total` | counter | | audited steps whose tokens the full head does not sample |
 | `sampler_steps_total` | counter | `site` (`graph`, `host`) | |
 | `constraint_redrawn_total` | counter | | tokens drawn again because a constraint did not allow the first one ([ADR-015](ADRs/ADR-015-sampling-under-a-grammar.md)) |
+| `constraint_masks_total`, `constraint_mask_seconds_total` | counter | | masks made for answers that are held to something, one for each row of a step's window, and the time that took, added up over the threads that did |
 | `prefix_cache_lookups_total` | counter | `result` (`miss`, `repeat`, `continuation`) | |
 | `prefix_cache_hit_ratio`, `prefix_cache_token_hit_ratio` | gauge | | lookups that restored ÷ lookups; cached ÷ prompt tokens |
 | `prefix_cache_restored_tokens_total` | counter | | |

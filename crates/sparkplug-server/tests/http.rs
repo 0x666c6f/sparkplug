@@ -878,6 +878,8 @@ async fn metrics_expose_the_series_of_the_contract() {
         ("head_rescore_candidates_total", "counter"),
         ("sampler_steps_total", "counter"),
         ("constraint_redrawn_total", "counter"),
+        ("constraint_masks_total", "counter"),
+        ("constraint_mask_seconds_total", "counter"),
         ("head_steps_total", "counter"),
         ("head_screen_fallback_total", "counter"),
         ("head_audits_total", "counter"),
